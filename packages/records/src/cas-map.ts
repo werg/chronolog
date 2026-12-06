@@ -212,7 +212,9 @@ export class CasMap<V> {
       return [k, v] as const
     }))].map(([k, v]) => [positionOf(k), k, v] as const).sort(byKey)
     if (sorted.length === 0) return root
-    return this.#update(cas, root === null ? null : { hash: root, count: -1 }, sorted, 0, '', writer, partition)?.hash ?? null
+    const res = this.#update(cas, root === null ? null : { hash: root, count: -1 }, sorted, 0, '', writer, partition)
+    if (res === null) return null
+    return res.leaf ? this.#write(res.entries, 0, writer)!.hash : res.child.hash
   }
 
   /** Write a whole map from scratch. */
@@ -223,11 +225,11 @@ export class CasMap<V> {
   }
 
   #read(cas: ContentAddressedStore, hash: string, partition: CasPartition | 'any', depth: number, prefix: string, claimed?: number): MapNode<V> {
+    const raw = cas.getSync(hash, partition)
+    if (raw === null) throw new CasMissingNodeError(hash, partition)
     const cacheKey = `${this.codec.kind}:${hash}`
     let node = decodedCache(cas).get(cacheKey) as MapNode<V> | undefined
     if (node === undefined) {
-      const raw = cas.getSync(hash, partition)
-      if (raw === null) throw new CasMissingNodeError(hash, partition)
       node = this.#decode(raw.bytes, raw.links)
       remember(cas, cacheKey, node)
     }
@@ -292,7 +294,7 @@ export class CasMap<V> {
   #update(
     cas: ContentAddressedStore, at: Child | null, changes: readonly Positioned<V | undefined>[],
     depth: number, prefix: string, writer: CasMapWriter, partition: CasPartition | 'any',
-  ): Child | null {
+  ): { readonly leaf: true; readonly entries: readonly Positioned<V>[] } | { readonly leaf: false; readonly child: Child } | null {
     const node = at === null ? null : this.#read(cas, at.hash, partition, depth, prefix, at.count)
     if (node === null || node.leaf) {
       const entries = new Map<string, V>(node?.entries)
@@ -300,25 +302,39 @@ export class CasMap<V> {
         if (value === undefined) entries.delete(key)
         else entries.set(key, value)
       }
-      return this.#write([...entries].map(([k, v]) => [positionOf(k), k, v] as const).sort(byKey), depth, writer)
+      if (entries.size === 0) return null
+      const positioned = [...entries].map(([k, v]) => [positionOf(k), k, v] as const).sort(byKey)
+      if (positioned.length <= CAS_MAP_LEAF_MAX) return { leaf: true, entries: positioned }
+      return { leaf: false, child: this.#write(positioned, depth, writer)! }
     }
-    const children = node.children.slice()
+    type Slot = { readonly leaf: true; readonly entries: readonly Positioned<V>[] } | { readonly leaf: false; readonly child: Child } | null
+    const slots: Slot[] = node.children.map(child => child === null ? null : { leaf: false, child })
     for (const [nibble, group] of groupByNibble(changes, depth)) {
       const n = NIBBLES.indexOf(nibble)
-      children[n] = this.#update(cas, children[n] ?? null, group, depth + 1, prefix + nibble, writer, partition)
+      slots[n] = this.#update(cas, node.children[n] ?? null, group, depth + 1, prefix + nibble, writer, partition)
     }
-    const count = children.reduce((sum, child) => sum + (child?.count ?? 0), 0)
+    let count = 0
+    for (const slot of slots) count += slot === null ? 0 : slot.leaf ? slot.entries.length : slot.child.count
     if (count === 0) return null
     if (count <= CAS_MAP_LEAF_MAX) {
-      // Shrunk to leaf size: fold the remaining children back into one leaf.
-      const out: [string, V][] = []
+      // Shrunk to leaf size: fold in-memory updated slots and untouched CAS children into one leaf
+      // without writing orphan intermediate child nodes.
+      const combined: Positioned<V>[] = []
       for (let n = 0; n < FANOUT; n++) {
-        const child = children[n]
-        if (child !== null && child !== undefined) this.#collect(cas, child.hash, partition, depth + 1, prefix + NIBBLES[n], child.count, out)
+        const slot = slots[n]
+        if (slot === null || slot === undefined) continue
+        if (slot.leaf) {
+          for (const entry of slot.entries) combined.push(entry)
+        } else {
+          const out: [string, V][] = []
+          this.#collect(cas, slot.child.hash, partition, depth + 1, prefix + NIBBLES[n], slot.child.count, out)
+          for (const [k, v] of out) combined.push([positionOf(k), k, v])
+        }
       }
-      return this.#write(out.map(([k, v]) => [positionOf(k), k, v] as const).sort(byKey), depth, writer)
+      return { leaf: true, entries: combined.sort(byKey) }
     }
-    return this.#writeBranch(children, count, writer)
+    const children = slots.map(slot => slot === null ? null : slot.leaf ? this.#write(slot.entries, depth + 1, writer)! : slot.child)
+    return { leaf: false, child: this.#writeBranch(children, count, writer) }
   }
 
   /** Write position-sorted entries (all under the current prefix) as a canonical subtree at `depth`. */

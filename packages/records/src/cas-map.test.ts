@@ -89,4 +89,37 @@ describe('CasMap', () => {
     const other = new CasMap<number>({ ...numbers.codec, kind: 'other-numbers' })
     expect(() => other.getSync(cas, root, key(1))).toThrow('CAS_MAP_INVALID')
   })
+
+  it('enforces CAS partition boundaries even after decoding a node into RAM cache', () => {
+    const cas = fresh()
+    const root = numbers.buildSync([[key(1), 42]], stagedWriter(cas, 'private'))!
+    expect(numbers.getSync(cas, root, key(1), 'private')).toBe(42)
+    expect(() => numbers.getSync(cas, root, key(1), 'public')).toThrow(CasMissingNodeError)
+    expect(() => numbers.countSync(cas, root, 'public')).toThrow(CasMissingNodeError)
+    expect(() => numbers.entriesSync(cas, root, 'public')).toThrow(CasMissingNodeError)
+  })
+
+  it('shrinks branches back into a single leaf with collectingWriter and zero orphan nodes', async () => {
+    const cas = fresh()
+    const wInit = collectingWriter()
+    const initial = Array.from({ length: 400 }, (_, i) => [key(i), i] as const)
+    const root = numbers.buildSync(initial, wInit)!
+    await persistCasMapNodes(cas, wInit.nodes.values(), 'private')
+
+    const wShrink = collectingWriter()
+    const shrunk = await hydrateCasRead(cas, () => numbers.updateSync(
+      cas,
+      root,
+      initial.slice(20).map(([k]) => [k, undefined] as const),
+      wShrink,
+      'private',
+    ))
+    const expected = numbers.buildSync(initial.slice(0, 20), collectingWriter())
+    expect(shrunk).toBe(expected)
+    expect(wShrink.nodes.size).toBe(1)
+    await persistCasMapNodes(cas, wShrink.nodes.values(), 'private')
+    expect(await hydrateCasRead(cas, () => numbers.entriesSync(cas, shrunk, 'private'))).toEqual(
+      [...initial.slice(0, 20)].sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)),
+    )
+  })
 })
