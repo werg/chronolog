@@ -1486,7 +1486,9 @@ export class TopicKernel {
       const retained = this.#outcomes.find(o => o.opId === opId) ?? this.#archive.find(o => o.opId === opId)
       if (retained !== undefined) return retained
     }
-    for (const item of [...allExecutionView(this.#executionState).partitions].reverse()) {
+    // A blind host applies only public ops and holds only public CAS: its receipts are public.
+    const partitions = allExecutionView(this.#executionState).partitions
+    for (const item of this.blindHostMode ? partitions.filter(p => p.id === PUBLIC_PARTITION) : [...partitions].reverse()) {
       const receipt = executionReceipt(this.cas, { partitions: [item] }, opId)
       if (receipt !== null) return {
         opId, logId: receipt.logId, author: receipt.stamp.author, operationId: receipt.operationId,
