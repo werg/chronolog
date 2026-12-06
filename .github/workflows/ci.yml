@@ -46,9 +46,9 @@ jobs:
           node-version: 24
           cache: pnpm
       - run: pnpm install --frozen-lockfile
-      - run: pnpm lint
+      - run: pnpm check:commit
       - run: pnpm docs:check
-      - run: pnpm typecheck
+      - run: pnpm verify:formal --skip-crypto --skip-lean --json artifacts/formal-js-summary.json
       - run: pnpm test:coverage --no-file-parallelism
       - run: pnpm build
       - name: Verify public signal, authority, and session artifacts
@@ -63,6 +63,7 @@ jobs:
         with:
           name: quality-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
+            artifacts/formal-js-summary.json
             coverage/coverage-summary.json
             artifacts/signals/*.tgz
             artifacts/signals/*.consumer.json

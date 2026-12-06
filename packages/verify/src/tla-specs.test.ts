@@ -118,19 +118,6 @@ describe('Layer 1 — Chronolog TLA+ Protocol Specifications (checked via tla-ts
     expect(res.violationName).toBe(invariant)
   })
 
-  it.each([
-    ['open partition P2 write mutating P1 settled prefix', '/\\ p2OpenWrites\' = p2OpenWrites + 1\n  /\\ UNCHANGED <<p1SettledCount, p1ClosedMs, p1PrefixHash, smrHeight, smrPrefix, crossWriteBlocked>>', '/\\ p2OpenWrites\' = p2OpenWrites + 1\n  /\\ p1PrefixHash\' = 0\n  /\\ UNCHANGED <<p1SettledCount, p1ClosedMs, smrHeight, smrPrefix, crossWriteBlocked>>', 'DisjointPartitionIsolation'],
-    ['allowing cross-scope write across P1 and P2', '/\\ crossWriteBlocked = TRUE\n  /\\ UNCHANGED vars', '/\\ crossWriteBlocked\' = FALSE\n  /\\ UNCHANGED <<p1SettledCount, p1ClosedMs, p1PrefixHash, p2OpenWrites, smrHeight, smrPrefix>>', 'NoCrossScopeWrite'],
-    ['SMR batch rewriting committed prefix', '/\\ smrHeight\' = smrHeight + 1\n  /\\ smrPrefix\' = smrPrefix + 1', '/\\ smrHeight\' = smrHeight + 1\n  /\\ smrPrefix\' = 0', 'AppendOnlyNeverReorders'],
-  ])('refutes partition/fast-interpreter mutation: %s', async (_name, guarded, weakened, invariant) => {
-    const source = await readFile(resolve(root, 'specs/tla/PartitionConsensusAndFastInterpreters.tla'), 'utf8')
-    const config = await readFile(resolve(root, 'specs/tla/PartitionConsensusAndFastInterpreters.cfg'), 'utf8')
-    expect(source).toContain(guarded)
-    const res = await runTlaCheck({ source: source.replace(guarded, weakened), config, maxStates: 100_000, maxDepth: 48 })
-    expect(res.verdict).toBe('refuted')
-    expect(res.violationName).toBe(invariant)
-  })
-
   it('refutes certifying a full cut before authenticating every required original', async () => {
     const source=await readFile(resolve(root,'specs/tla/ObservationFullCuts.tla'),'utf8')
     const config=await readFile(resolve(root,'specs/tla/ObservationFullCuts.cfg'),'utf8')
@@ -177,19 +164,6 @@ describe('Layer 1 — Chronolog TLA+ Protocol Specifications (checked via tla-ts
   ])('refutes settlement fresh-read mutation: %s', async (_name, guarded, weakened, invariant) => {
     const source = await readFile(resolve(root, 'specs/tla/SettlementAndFreshReads.tla'), 'utf8')
     const config = await readFile(resolve(root, 'specs/tla/SettlementAndFreshReads.cfg'), 'utf8')
-    expect(source).toContain(guarded)
-    const res = await runTlaCheck({ source: source.replace(guarded, weakened), config, maxStates: 100_000, maxDepth: 48 })
-    expect(res.verdict).toBe('refuted')
-    expect(res.violationName).toBe(invariant)
-  })
-
-  it.each([
-    ['open partition P2 write mutating P1 settled prefix', '/\\ p2OpenWrites\' = p2OpenWrites + 1\n  /\\ UNCHANGED <<p1SettledCount, p1ClosedMs, p1PrefixHash, smrHeight, smrPrefix, crossWriteBlocked>>', '/\\ p2OpenWrites\' = p2OpenWrites + 1\n  /\\ p1PrefixHash\' = 0\n  /\\ UNCHANGED <<p1SettledCount, p1ClosedMs, smrHeight, smrPrefix, crossWriteBlocked>>', 'DisjointPartitionIsolation'],
-    ['allowing cross-scope write across P1 and P2', '/\\ crossWriteBlocked = TRUE\n  /\\ UNCHANGED vars', '/\\ crossWriteBlocked\' = FALSE\n  /\\ UNCHANGED <<p1SettledCount, p1ClosedMs, p1PrefixHash, p2OpenWrites, smrHeight, smrPrefix>>', 'NoCrossScopeWrite'],
-    ['SMR batch rewriting committed prefix', '/\\ smrHeight\' = smrHeight + 1\n  /\\ smrPrefix\' = smrPrefix + 1', '/\\ smrHeight\' = smrHeight + 1\n  /\\ smrPrefix\' = 0', 'AppendOnlyNeverReorders'],
-  ])('refutes partition/fast-interpreter mutation: %s', async (_name, guarded, weakened, invariant) => {
-    const source = await readFile(resolve(root, 'specs/tla/PartitionConsensusAndFastInterpreters.tla'), 'utf8')
-    const config = await readFile(resolve(root, 'specs/tla/PartitionConsensusAndFastInterpreters.cfg'), 'utf8')
     expect(source).toContain(guarded)
     const res = await runTlaCheck({ source: source.replace(guarded, weakened), config, maxStates: 100_000, maxDepth: 48 })
     expect(res.verdict).toBe('refuted')

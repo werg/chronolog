@@ -47,7 +47,7 @@ Defined in `@chronolog/records` (`verification-objects.ts`):
 `@chronolog/verify` shares the same verification engines between Chronolog's own repository and downstream applications:
 
 1. **Layer 1 — TLA+ Protocol Models (`specs/tla/`, checked via bounded `tla-ts` in `pnpm test`):**
-   - `SnapshotTrust.tla`, `SpeculativePresentation.tla`, `StrictReplayAncestry.tla`, `PrivateProjectionCoverage.tla`, `SettlementAndFreshReads.tla`, `PartitionConsensusAndFastInterpreters.tla`, `EffectReleaseAndDelivery.tla`, `PartitionParity.tla`, `KeyGroupsAndRewrap.tla`, `BranchingAndInclusion.tla`, `BuildersAndSpecSeals.tla`, `UpgradeGovernance.tla` (51 passing model & negative-mutation checks).
+   - `SnapshotTrust.tla`, `SpeculativePresentation.tla`, `StrictReplayAncestry.tla`, `PrivateProjectionCoverage.tla`, `SettlementAndFreshReads.tla`, `PartitionConsensusAndFastInterpreters.tla`, `EffectReleaseAndDelivery.tla`, `PartitionParity.tla`, `KeyGroupsAndRewrap.tla`, `BranchingAndInclusion.tla`, `BuildersAndSpecSeals.tla`, `UpgradeGovernance.tla` (45 unique passing model & negative-mutation checks across 21 specs).
    - `createTlaTsDerivationRunner()` parses the checked `.cfg` (`INVARIANT`/`PROPERTY`) so any declared obligation not checked by the `.cfg` (or disabled by `livenessCheck: 'off'`) is reported `'inconclusive'` (never `'proved'`).
    - `OwnershipFences.tla` checks both stale-read rejection through A→B→A changes and non-interference from unrelated cache maintenance. Mutations refute value-only guards and guards tied to cache identity. Tendriller checks the corresponding metadata transitions and real admission notifications against DO storage.
    - `ControlMirrorDelivery.tla` checks durable intent, revision-fenced remote writes and revision-bound acknowledgments through arbitrary completion order, duplication, failure and crash (three committed revisions, including an A→B→A value cycle). Mutation checks refute unfenced writes, stale acknowledgments and non-durable intent. Tendriller exercises the corresponding SQL and transaction boundaries against real D1/DO storage; the model is a bounded protocol abstraction, not a proof of its adapter implementation.
@@ -74,6 +74,7 @@ Defined in `@chronolog/records` (`verification-objects.ts`):
 pnpm test:fast                        # Serial full suite, including scale histories with unchanged limits
 pnpm test                             # Runs Layer 1 TLA+ specs, fast-check equivalence, islands, DST, and on-log seal suites
 pnpm test:verify-determinism --require-browser # Node x2 + Chromium: verifier hashes, retirement model, production revision and effect IDs
+pnpm verify:formal                    # Machine-checked gate: generated-source freshness + TLA+ (>=45 unique) + Tamarin/ProVerif (8/8) + Lean 4 (>=46) + WASI cert
 pnpm verify:lean-export               # Checks all 46 exported core theorems against the checked Lean source
 pnpm test:protocols                   # Native protocol integration (requires the pinned Rust toolchain)
 pnpm verify:lean                      # Machine-checks all unbounded theorems in specs/lean/ChronologCore.lean (Lean 4)

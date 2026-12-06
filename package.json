@@ -24,6 +24,7 @@
     "test:verify-determinism": "node tools/test-verify-determinism.mjs",
     "verify:crypto": "node tools/verify-crypto.mjs",
     "verify:lean": "lean specs/lean/ChronologCore.lean",
+    "verify:formal": "node tools/verify-formal.mjs",
     "docs:check": "node tools/check-doc-links.mjs",
     "prepare": "husky",
     "package:signals": "node tools/package-signals.mjs",
