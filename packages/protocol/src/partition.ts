@@ -76,3 +76,8 @@ export function partitionsOverlap(a: Partition, b: Partition): boolean {
 
 /** A replay or snapshot's partition: the whole log, or only its public control partition. */
 export type ReplayPartition = Extract<Partition, 'log' | 'public'>
+
+/** The claim kind sealing a replay of a partition: `control` for the public control partition, else `state`. */
+export function replayClaimKind(partition: ReplayPartition): 'state' | 'control' {
+  return partition === 'public' ? 'control' : 'state'
+}

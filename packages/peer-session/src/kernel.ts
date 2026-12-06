@@ -137,6 +137,7 @@ export {
   MAX_CONTROL_OP_BYTES,
   signClaim,
   verifyClaim,
+  replayClaimKind,
   claimId,
   createDerivationChallenge,
   CLAIM_FORMAT,

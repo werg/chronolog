@@ -1,5 +1,5 @@
 import type { ReplayPartition } from '@chronolog/protocol'
-import { MLDSA65_PUBLIC_KEY_BYTES, MLDSA65_SIGNATURE_BYTES } from '@chronolog/protocol'
+import { MLDSA65_PUBLIC_KEY_BYTES, MLDSA65_SIGNATURE_BYTES, replayClaimKind } from '@chronolog/protocol'
 /**
  * Snapshot bundle v6: the one self-verifying format a replica adopts as its starting state (the
  * sync-v3 `snapshot` message, a host-cached `materializedSnapshot`, a checkpoint bootstrap) and
@@ -271,7 +271,7 @@ function decodeHeaderBody(raw: Uint8Array, verify = true): HeaderFields | null {
 
 /** The derivation claim a seal makes: a `control` claim for a public-partition bundle, else a `state` claim. */
 function sealClaimPayload(partition: SnapshotPartition, derivation: ComputationResult): Omit<SignedClaim<'state' | 'control'>['payload'], 'format'> {
-  return { kind: partition === 'public' ? 'control' : 'state', drvRef: derivation.drvRef, outputRef: derivation.outputRef, runtime: derivation.runtime }
+  return { kind: replayClaimKind(partition), drvRef: derivation.drvRef, outputRef: derivation.outputRef, runtime: derivation.runtime }
 }
 
 /** The partition roots must combine to the header's combined commitments (CRDT contract §4). */
