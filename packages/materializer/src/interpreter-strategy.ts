@@ -65,6 +65,16 @@ export interface InterpreterPlanResult {
   readonly selection?: readonly string[]
   readonly context: JsonValue
   readonly requirements: readonly string[]
+  /**
+   * When set (e.g. `append-only`), only the first `foldablePrefixLength` ops of the non-frontier
+   * eligible suffix are guaranteed prefix-monotonic and eligible for suffix folding.
+   */
+  readonly foldablePrefixLength?: number
+  /**
+   * True when a newly discovered settled batch (e.g. a second partition activating at a lower
+   * height) sorts at or before an already-folded prefix, requiring a clean frontier rewind.
+   */
+  readonly requiresRewind?: boolean
 }
 
 /**
@@ -279,6 +289,10 @@ export class AppendOnlyStrategy implements InterpreterStrategy {
   /** Settled facts omitted by a custom `orderBatch(facts)`: never fall through into the unsettled tail. */
   readonly #settledOmitted = new Set<string>()
   readonly #settledHeights = new Map<string, number>()
+  /** Highest settled height whose ops have been folded into the kernel frontier. */
+  #maxFoldedHeight = 0
+  /** Per-position height of the latest pass's foldable settled suffix prefix (used by `dropPrefix`). */
+  #lastSettledHeights: number[] = []
   #prepared = false
 
   constructor(host: InterpreterHostConfig) {
@@ -308,7 +322,14 @@ export class AppendOnlyStrategy implements InterpreterStrategy {
     return out
   }
 
-  dropPrefix(_k: number): void { /* append-only maintains height map */ }
+  dropPrefix(k: number): void {
+    const limit = Math.min(k, this.#lastSettledHeights.length)
+    for (let i = 0; i < limit; i++) {
+      const h = this.#lastSettledHeights[i]!
+      if (h > this.#maxFoldedHeight) this.#maxFoldedHeight = h
+    }
+    this.#lastSettledHeights = this.#lastSettledHeights.slice(k)
+  }
   resetIndex(): void { /* stateless per-pass selection */ }
 
   reset(): void {
@@ -317,6 +338,8 @@ export class AppendOnlyStrategy implements InterpreterStrategy {
     this.#settledSet.clear()
     this.#settledOmitted.clear()
     this.#settledHeights.clear()
+    this.#maxFoldedHeight = 0
+    this.#lastSettledHeights = []
   }
 
   compareBoundary(_entry: KernelOperationInput, _boundary: FoldBoundaryKey): number { return 0 }
@@ -332,6 +355,7 @@ export class AppendOnlyStrategy implements InterpreterStrategy {
       byId.set(h.opIdHexOf(input), input)
     }
     const missingDeps = new Set<string>()
+    let requiresRewind = false
     const batches = pass.settlementBatches
     if (batches !== undefined && batches.length > 0) {
       const byPartition = new Map<string, KernelSettlementBatch[]>()
@@ -396,6 +420,9 @@ export class AppendOnlyStrategy implements InterpreterStrategy {
             const id = h.opIdHexOf(item)
             if (!this.#settledSet.has(id)) this.#settledOmitted.add(id)
           }
+          if (this.#maxFoldedHeight > 0 && committed.length > 0 && batch.height <= this.#maxFoldedHeight) {
+            requiresRewind = true
+          }
           this.#settledBatches.set(`${partition}\0${batch.height}`, { partition, height: batch.height, ids: committed })
           this.#orderedBatchesCache = null
           partitionHeight = batch.height
@@ -404,23 +431,46 @@ export class AppendOnlyStrategy implements InterpreterStrategy {
       }
     }
     const settledPresent: string[] = []
+    const settledHeights: number[] = []
     const inPrefix = new Set<string>()
     if (this.#orderedBatchesCache === null) {
       this.#orderedBatchesCache = [...this.#settledBatches.values()].sort((a, b) =>
         a.height !== b.height ? a.height - b.height : (a.partition < b.partition ? -1 : a.partition > b.partition ? 1 : 0))
     }
-    for (const entry of this.#orderedBatchesCache) {
-      for (const id of entry.ids) {
-        if (byId.has(id) && !inPrefix.has(id)) { settledPresent.push(id); inPrefix.add(id) }
+    let safeFoldHeight = 0
+    if (missingDeps.size === 0 && this.#settledHeights.size > 0) {
+      if (this.#settledHeights.size === 1) safeFoldHeight = Number.POSITIVE_INFINITY
+      else {
+        safeFoldHeight = Number.POSITIVE_INFINITY
+        for (const height of this.#settledHeights.values()) if (height < safeFoldHeight) safeFoldHeight = height
       }
     }
+    let foldablePrefixLength = 0
+    let foldableOpen = safeFoldHeight > 0
+    for (const entry of this.#orderedBatchesCache) {
+      if (entry.height > safeFoldHeight) foldableOpen = false
+      for (const id of entry.ids) {
+        if (pass.frontierOpIds.has(id)) { inPrefix.add(id); continue }
+        if (byId.has(id) && !inPrefix.has(id)) {
+          settledPresent.push(id)
+          settledHeights.push(entry.height)
+          inPrefix.add(id)
+          if (foldableOpen) foldablePrefixLength++
+        }
+      }
+    }
+    this.#lastSettledHeights = settledHeights
     const tail: KernelOperationInput[] = []
-    for (const [id, item] of byId) if (!inPrefix.has(id) && !this.#settledOmitted.has(id)) tail.push(item)
+    for (const [id, item] of byId) {
+      if (!inPrefix.has(id) && !pass.frontierOpIds.has(id) && !this.#settledOmitted.has(id)) tail.push(item)
+    }
     tail.sort(h.compareChronological)
     return {
       selection: [...settledPresent, ...tail.map(item => h.opIdHexOf(item))],
       context: h.environment.views ?? {},
       requirements: [...missingDeps].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)),
+      foldablePrefixLength,
+      ...(requiresRewind ? { requiresRewind: true } : {}),
     }
   }
 }

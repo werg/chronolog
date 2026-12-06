@@ -13,7 +13,7 @@ import {
   type InterpretationEnvironment,
   type KernelInterpretation,
 } from './interpretation-program.js'
-import { createInterpreterStrategy, type InterpreterStrategy } from './interpreter-strategy.js'
+import { createInterpreterStrategy, type InterpreterPlanResult, type InterpreterStrategy } from './interpreter-strategy.js'
 import { interpretationCommitment, interpretationInputId, executionPlanId, topicRevisionId, type TopicRevision, CONTROL_FAMILIES, privateControlFamilyBinding, controlFamilyTopic, controlFamilyGroupOf, controlFamilyOf } from '@chronolog/protocol'
 import { classifyRequestAttempt, operationRequestIdentity, type CommandRequestIdentity } from '@chronolog/protocol'
 import { observationVerificationBudget } from './observation-limits.js'
@@ -2946,7 +2946,7 @@ export class TopicKernel {
   async #interpretNow(inputs: readonly KernelOperationInput[], options: KernelMaterializeOptions = {}): Promise<KernelMaterializeResult> {
     await this.#interpreter.prepare()
     const originalInputs = this.#fixedInterpretationInputs ?? inputs
-    let plan: { readonly selection?: readonly string[]; readonly context: JsonValue; readonly requirements: readonly string[] }
+    let plan: InterpreterPlanResult
     try {
       plan = await this.#interpreter.plan({
         inputs,
@@ -2964,7 +2964,7 @@ export class TopicKernel {
       return { revision: this.revision(), outcomes: this.#outcomes,
         pendingDependencies: this.pendingDependencies, skippedOpIds: [] }
     }
-    const { selection, context, requirements } = plan
+    const { selection, context, requirements, foldablePrefixLength, requiresRewind } = plan
     for (const input of originalInputs) this.#knownInputs.set(metaOf(input).opIdHex, input)
     for (const id of this.#frontierOpIds) {
       const held = options.folded?.(id)
@@ -2975,7 +2975,7 @@ export class TopicKernel {
     }
     extractCasHashes(context, this.#operationInputRoots)
     this.#executingContext = context
-    const result = await this.#materializeNow(inputs, options.folded, options.parkBeforeFrontier === true, selection, requirements)
+    const result = await this.#materializeNow(inputs, options.folded, options.parkBeforeFrontier === true, selection, requirements, foldablePrefixLength, requiresRewind === true)
     const finalContextId = context === this.#interpretationContext ? this.#interpretationContextId : interpretationCommitment('context', context)
     if (this.#interpretationContextId === finalContextId) this.#interpretationFailure = null
     return result
@@ -2996,7 +2996,15 @@ export class TopicKernel {
     return run
   }
 
-  async #materializeNow(inputs: readonly KernelOperationInput[], heldFolded?: (opId: string) => KernelOperationInput | undefined, park = false, selection?: readonly string[], requirements: readonly string[] = []): Promise<KernelMaterializeResult> {
+  async #materializeNow(
+    inputs: readonly KernelOperationInput[],
+    heldFolded?: (opId: string) => KernelOperationInput | undefined,
+    park = false,
+    selection?: readonly string[],
+    requirements: readonly string[] = [],
+    foldablePrefixLength?: number,
+    requiresStrategyRewind = false,
+  ): Promise<KernelMaterializeResult> {
     if (this.#disposed) throw new Error('SANDBOX_DISPOSED')
     // A pass that rewound into folded history failed mid-way: its live logs reach below the
     // frontier, so only a full replay by the caller is exact.
@@ -3070,12 +3078,13 @@ export class TopicKernel {
       diff = 0
       for (const index of [...this.#snapshots.keys()]) if (index !== 0) this.#snapshots.delete(index)
     }
-    // Fold the settled prefix of a long suffix (unchanged by this pass: k <= diff; also
-    // on an otherwise idle pass, so a full replay's long suffix folds on the next materialize) into the frontier.
+    // Fold the settled prefix of a long suffix (unchanged by this pass: k <= diff; for append-only,
+    // bounded strictly to prefix-monotonic settled heights via `foldablePrefixLength`) into the frontier.
     let folded = 0
-    if (selected === null && missingAt === null && !this.#logsDirty && this.#foldHigh > 0 && this.#order.length > this.#foldHigh) {
+    if (this.#interpreter.foldable && !requiresStrategyRewind && missingAt === null && !this.#logsDirty && this.#foldHigh > 0 && this.#order.length > this.#foldHigh) {
       // The latest interval-aligned snapshot at or below the bound (older snapshots are thinned).
-      const bound = Math.min(diff, this.#order.length - this.#foldKeep)
+      const maxFold = foldablePrefixLength === undefined ? diff : Math.min(diff, foldablePrefixLength)
+      const bound = Math.min(maxFold, this.#order.length - this.#foldKeep)
       let k = 0
       for (const idx of this.#snapshots.keys()) if (idx > k && idx <= bound && idx % this.#snapshotInterval === 0) k = idx
       if (k > 0) {
@@ -3120,6 +3129,9 @@ export class TopicKernel {
     }
     let snapshotAt = this.#snapshots.get(snapIndex)
     let unfold: Unfold | null = null
+    if (this.#frontierOrderLength > 0 && (requiresStrategyRewind || (selected !== null && missingAt !== null))) {
+      throw new Error('KERNEL_FRONTIER_REWIND')
+    }
     if (selected === null && this.#frontierOrderLength > 0 && (missingAt !== null || diff < eligible.length)) {
       // Folded ops are ordered precisely by the active interpreter strategy (eligible is sorted,
       // so its first changed op decides): an op that sorts at or before the last folded op rewinds

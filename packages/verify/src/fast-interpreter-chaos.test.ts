@@ -406,4 +406,85 @@ describe('fast-path interpreter chaos (order-key & append-only)', () => {
       await device.close()
     }
   })
+
+  it('folds strictly settled prefix heights in append-only mode with zero settled rewinds, GC, and warm restore', async () => {
+    const device = await openApplicationDevice({ store: new MemoryBytesStore(), create: true })
+    const authorBytes = hexToBytes(device.identity.publicKey)
+    try {
+      const genesis = await createLogGenesis({
+        privateLog: false,
+        executionEnvironment: 'on-log',
+        creator: { publicKey: device.identity.publicKey, administrator: true, writer: true, reader: true },
+        interpretation: { module: 'app/batch', export: 'feeBatchChaos', mode: 'append-only' },
+        imports: { 'app/batch': FEE_BATCH_CHAOS_INTERPRETER, 'app/list': LOG_LIST_REDUCER },
+        topics: { items: { module: 'app/list' } },
+      })
+      const logId = hexToBytes(genesis.logId)
+      // 12 ops across 6 settled heights + 2 unsettled tail ops (one with an EARLIER raw timestamp!).
+      const ops = Array.from({ length: 14 }, (_, i) =>
+        makeOp(logId, authorBytes, BigInt(i === 13 ? 1 : (i + 1) * 10), 'items', { id: `ao-${i}`, fee: 20 - i }),
+      )
+      const ids = ops.map(o => bytesToHex(o.opId))
+      const batches: KernelSettlementBatch[] = [
+        { partition: 'log', height: 1, opIds: [ids[0]!, ids[1]!] },
+        { partition: 'log', height: 2, opIds: [ids[2]!, ids[3]!] },
+        { partition: 'log', height: 3, opIds: [ids[4]!, ids[5]!] },
+        { partition: 'log', height: 4, opIds: [ids[6]!, ids[7]!] },
+        { partition: 'log', height: 5, opIds: [ids[8]!, ids[9]!] },
+        { partition: 'log', height: 6, opIds: [ids[10]!, ids[11]!] },
+      ]
+
+      const refCas = await seedGenesisCas(genesis.casNodes)
+      const ref = new TopicKernel({ genesis: genesis.genesis, cas: refCas })
+      const foldCas = await seedGenesisCas(genesis.casNodes)
+      const folded = new TopicKernel({
+        genesis: genesis.genesis,
+        cas: foldCas,
+        snapshotInterval: 2,
+        fold: { high: 6, keep: 2, checkpoint: 2 },
+      })
+      try {
+        await ref.materialize(ops, { settlementBatches: batches })
+
+        // Feed heights 1..4 (8 ops > fold.high=6), then height 5 triggers settled prefix folding!
+        await folded.materialize(ops.slice(0, 8), { settlementBatches: batches.slice(0, 4) })
+        const foldPass = await folded.materialize(ops.slice(0, 10), { settlementBatches: batches.slice(0, 5) })
+        expect(foldPass.folded).toBeGreaterThan(0)
+        // Now feed height 6 PLUS unsettled tail ops including ops[13] with timestamp=1 (earlier than all folded ops!).
+        // Must NEVER rewind the folded settled prefix and must match the cold unfolded replica identically!
+        const tailPass = await folded.materialize(ops, { settlementBatches: batches })
+        expect(tailPass.pendingDependencies).toEqual([])
+        expect(folded.revision('local').stateRoot).toBe(ref.revision('local').stateRoot)
+        expect(folded.historyDigest).toBe(ref.historyDigest)
+        expect(await folded.query('items', null)).toEqual(await ref.query('items', null))
+
+        // Commit, GC, and warm restore from folded append-only cache.
+        await folded.commitMaterializedCache()
+        await foldCas.collectGarbage([...folded.gcRoots(), ...genesis.casNodes.map(n => n.hash)])
+        const cache = decodeMaterializedCache(encodeMaterializedCache(folded.exportMaterializedCache()))
+        expect(cache).not.toBeNull()
+        expect(cache!.frontierOpIds.length).toBeGreaterThan(0)
+        const warm = new TopicKernel({ genesis: genesis.genesis, cas: foldCas })
+        try {
+          expect(await warm.restoreMaterializedCache(cache!, ops, { settlementBatches: batches })).toBe(true)
+          expect(warm.revision('local').stateRoot).toBe(ref.revision('local').stateRoot)
+          expect(warm.historyDigest).toBe(ref.historyDigest)
+        } finally {
+          warm.dispose()
+        }
+
+        // If a brand-new 2nd partition activates at height 1 (<= maxFoldedHeight), strategy requests clean rewind.
+        const secondPartOp = makeOp(logId, authorBytes, 500n, 'items', { id: 'p2-h1', fee: 99 })
+        const secondBatch: KernelSettlementBatch = { partition: 'topics:extra', height: 1, opIds: [bytesToHex(secondPartOp.opId)] }
+        await expect(
+          folded.materialize([...ops, secondPartOp], { settlementBatches: [...batches, secondBatch] }),
+        ).rejects.toThrow('KERNEL_FRONTIER_REWIND')
+      } finally {
+        ref.dispose()
+        folded.dispose()
+      }
+    } finally {
+      await device.close()
+    }
+  })
 })
