@@ -1,5 +1,6 @@
-/** Snapshot bundles are untrusted computation candidates. Only replayed original facts
- * may change readable state; seals and history-admission evidence never prove execution. */
+/** Snapshot bundles are untrusted computation candidates. Independently replayed original facts
+ * establish verified state; explicitly provisional application views may present candidate data.
+ * Seals and history-admission evidence never prove execution. */
 import {
   decodeRecord,
   encodeRecord,
@@ -67,7 +68,7 @@ export interface SessionSnapshotsOptions {
   readonly adoptedBaseKey: string
   /** Store key of the disproved `(sealer, stateRoot, historyDigest)` set (`v2/<logId>/rejected-snapshots`). */
   readonly rejectedBundlesKey?: string
-  /** Optional zero-overhead trace hook emitting structured snapshot-trust transitions for TLA+ validation. */
+  /** Optional zero-overhead trace hook emitting structured snapshot-verification transitions for TLA+ validation. */
   readonly onTrace?: (event: SnapshotTraceEvent) => void
   readonly requireOriginalHistory: (ids: readonly string[]) => void
   readonly facts: FactStore
@@ -94,9 +95,9 @@ export interface SessionSnapshotsOptions {
   /** The main kernel's frontier is a control bundle's only: an application bundle may replace it. */
   readonly mainIsControlOnly: () => boolean
   /**
-   * This client's verification mode and distrusted signers. A bundle sealed (or a checkpoint
-   * signed) by a distrusted key, or any foreign bundle under `full`, is adopted only provisionally
-   * and verified by replay; a disproved bundle distrusts its sealer.
+   * This client's derivation-verification configuration and sealer distrust records. Every
+   * snapshot candidate requires independent original-fact replay; a disproved bundle records
+   * distrust of its sealer.
    */
   readonly derivations?: DerivationVerification
 }
@@ -113,7 +114,7 @@ interface Provisional {
   readonly claim: SignedClaim | null
 }
 
-/** A provisional (or trusted, when audited) frontier ready to be verified, with its covered ops. */
+/** A pending snapshot candidate ready for independent verification, with its covered originals. */
 export interface SnapshotSettlement {
   readonly pending: Provisional
   readonly inputs: readonly KernelOperationInput[]
@@ -163,9 +164,9 @@ interface PendingBundle {
   readonly stored: boolean
 }
 
-/** Store key (under `v2/<logId>/`) of the bundle a provisional state rests on. */
 /** The adopted frontier's coverage and state base, persisted with the local cache. */
 export const ADOPTED_BASE_KEY = 'adopted-base'
+/** Store key (under `v2/<logId>/`) of a pending snapshot candidate. */
 export const PENDING_SNAPSHOT_KEY = 'pending-snapshot'
 export const REJECTED_SNAPSHOTS_KEY = 'rejected-snapshots'
 const MAX_PERSISTED_REJECTED_BUNDLES = 512
@@ -236,8 +237,8 @@ export class SessionSnapshots {
 
   get rejected(): number { return this.#rejected }
   /**
-   * Envelope digests the unsettled (provisional or trusted) frontier's bundle covers. A sync link
-   * counts them as held: a host that stored the same checkpoint keeps them only as tombstones.
+   * Snapshot bundles never substitute for held envelopes. This remains empty so sync obtains
+   * the original envelope bytes independently.
    */
   get coveredEnvelopeDigests(): readonly string[] { return [] }
   /** The latest rejections (at most 8), oldest first. */
@@ -255,8 +256,8 @@ export class SessionSnapshots {
   get adoptedCoverageRef(): string | null { return this.#coverageValid() ? this.#coverage!.ref : null }
 
   /**
-   * Op ids the adopted frontier covers, once it is settled (verified): sync counts them as held,
-   * never asking for their history. Empty while provisional or trusted (their audit needs it).
+   * Operation IDs of a matching replayed frontier. Pending candidate coverage never establishes
+   * possession of original facts.
    */
   coveredOps(): ReadonlySet<string> {
     return this.#coverageValid() ? this.#coverage!.ids : EMPTY
@@ -317,11 +318,11 @@ export class SessionSnapshots {
   /** CAS roots the adopted frontier's coverage keeps alive. */
   get coverageRoots(): readonly string[] { return this.#coverage === null ? [] : [parseCasRef(this.#coverage.ref)] }
 
-  /** True when the persisted local cache's frontier covers `opId` (a reopen restores it without the op). */
+  /** True when the persisted local cache covers `opId` and its original fact is still held. */
   persistedFrontierHas(opId: string): boolean { return this.#persistedFrontier.has(opId) && this.#o.facts.holdsOp(opId) }
-  /** Audit provenance is retained even while its state is provisional. */
+  /** Locally compiled replay provenance, independent of any pending snapshot candidate. */
   get replayBase(): ComputationResult | null { return this.#replayBase?.computation ?? null }
-  /** Only an established trust decision may seed another computation or signature. */
+  /** Only independently replayed computation may seed another computation or signature. */
   get checkpointBase(): ReplayCheckpointBase | null { return this.#replayBase }
 
   /** Emit a diagnostic trace event without ever letting an observer interrupt settlement or replay. */
@@ -331,7 +332,7 @@ export class SessionSnapshots {
     try { fn(event) } catch { /* diagnostic observer must never interfere with session state */ }
   }
 
-  /** Forget the provisional / trusted frontier (the kernel it rested on was replaced). */
+  /** Discard pending candidate presentation and cached replay provenance. */
   dropProvisional(): void {
     const had = this.#provisional !== null
     if (had) this.#storedBundle.save(null)
@@ -365,7 +366,7 @@ export class SessionSnapshots {
     }
   }
 
-  /** An externally trusted state must not become an unconditional own cache on reload. */
+  /** Discard the saved local cache and its pending presentation candidate. */
   async invalidateLocalCache(): Promise<void> {
     this.#pendingCache = null
     this.#lastPersistedDigest = ''
@@ -554,15 +555,15 @@ export class SessionSnapshots {
   }
 
   /**
-   * The settlement a provisional or trusted frontier is ready for: every op it covers is held. Null
-   * otherwise. Settlement never installs candidate state in the live kernel. Optional UI
+   * A pending candidate is ready for verification once every covered original fact is held;
+   * null otherwise. Settlement never installs candidate state in the live kernel. Optional UI
    * presentation uses a separate disposable projection while independent replay runs.
    */
   settlement(all: ReadonlyMap<string, KernelOperationInput>): SnapshotSettlement | null {
     return this.#job(this.#provisional, all)
   }
 
-  /** The audit of a frontier trusted without replay, once its covered ops are held. Null otherwise. */
+  /** Independent verification of a pending candidate once its covered originals are held; null otherwise. */
   auditJob(all: ReadonlyMap<string, KernelOperationInput>): SnapshotSettlement | null {
     return this.#job(this.#provisional, all)
   }
@@ -583,7 +584,7 @@ export class SessionSnapshots {
    * dependency is still missing; the caller commits the result with `commitSettlement`.
    */
   async replayProvisional(job: SnapshotSettlement): Promise<TopicKernel | null> {
-    // Short slices: reads of the adopted state that arrive meanwhile wait at most one slice.
+    // Short slices keep independent verification from monopolizing read handling.
     const verifier = this.#o.newKernel({ replaySliceMs: VERIFY_SLICE_MS })
     try {
       const replay = await verifier.materialize(job.inputs)
@@ -687,11 +688,9 @@ export class SessionSnapshots {
   }
 
   /**
-   * Export a bundle for peers and hosts: the state at the latest verified checkpoint (attested by
-   * its embedded evidence) when there is one, otherwise the current frontier (provisional for
-   * receivers). Private logs seal the body under the current default epoch key.
+   * Prepare the live kernel's independently replayed frontier, optionally with a replay derivation.
+   * Embedded admission evidence remains history policy data; it does not establish execution.
    */
-  /** The state a bundle exports: the latest verified checkpoint's, else the main kernel's frontier (O(state) unless `includeDerivation` is requested). */
   async #exportFrontier(includeDerivation = false): Promise<{ readonly cache: KernelMaterializedCache; readonly roots: Set<string>; readonly partitions: SnapshotBundleHeader['partitions']; readonly evidence: readonly AdmissionEvidence[]; readonly derivation: ComputationResult | null } | null> {
     const kernel = this.#o.kernel()
     if (includeDerivation) {

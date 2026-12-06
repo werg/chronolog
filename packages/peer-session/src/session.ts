@@ -209,7 +209,7 @@ export interface OpenApplicationSessionOptions<D extends ApplicationDefinition =
   readonly materializedSnapshot?: Uint8Array
   /** Allow UI owners to return a pending snapshot session before application replay completes. */
   readonly backgroundReplay?: boolean
-  /** Optional zero-overhead trace observer for snapshot-trust transitions (used by TLA+ trace validation). */
+  /** Optional zero-overhead trace observer for snapshot-verification transitions (used by TLA+ trace validation). */
   readonly onSnapshotTrace?: (event: SnapshotTraceEvent) => void
   /** Optional zero-overhead trace observer for key-group epoch/rewrap transitions (used by TLA+ trace validation). */
   readonly onKeyGroupTrace?: (event: KeyGroupTraceEvent) => void
@@ -1890,13 +1890,13 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
   }
 
   /**
-   * Audit a bundle trusted without replay (`snapshotTrust: 'administrators'`): replay the ops it
-   * covers on a separate kernel (reads keep being served) and compare. A forged bundle is
-   * discarded and reported like a failed verification, and live views re-derive.
+   * Independently replay a pending snapshot candidate's covered original operations on a separate
+   * kernel and compare. A mismatching candidate is discarded and reported; verified live state
+   * remains derived from this replica's original facts.
    */
   async auditSnapshot(): Promise<'confirmed' | 'rejected' | 'incomplete' | 'none'> {
     await this.#flushPendingMaterialization()
-    // A trusted frontier settles in the background too; a running settlement decides the outcome.
+    // A pending candidate may already be replaying in the background; that settlement decides the outcome.
     const rejectedBefore = this.#snapshots.rejected, pendingBefore = this.#snapshots.provisional
     try { await this.#settling } catch { /* the background settlement failed: audit here */ }
     if (this.#snapshots.rejected > rejectedBefore) return 'rejected'
@@ -1920,15 +1920,15 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     return this.#snapshots.provisional ? 'incomplete' : 'confirmed'
   }
 
-  /** Snapshots this replica adopted provisionally and then rejected because replay disagreed. */
+  /** Snapshot candidates this replica rejected because independent replay disagreed. */
   get rejectedSnapshots(): number { return this.#snapshots.rejected }
 
-  /** Number of times this session skipped full replay by restoring its local cache or a snapshot bundle. */
+  /** Number of local materialized caches accepted after checking retained original facts. */
   get materializedCacheHits(): number { return this.#snapshots.cacheHits }
 
   /**
-   * Give up on a provisional snapshot that cannot be confirmed yet (call after reconciliation with
-   * peers completed): drop the frontier and replay every op this replica holds.
+   * Retry independent verification of a pending snapshot after reconciling missing inputs.
+   * Re-materialize held facts without replacing the live kernel with candidate state.
    */
   async settleProvisionalSnapshot(): Promise<boolean> {
     try { await this.#settling } catch { /* the background settlement failed: settle here */ }
@@ -1945,9 +1945,8 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       return null
     })
     if (decided !== null) return decided
-    // That materialization may have started the audit of the frontier (`#maybeSettleSnapshot`:
-    // every covered op is now held). Let it finish before judging: dropping the frontier while the
-    // audit replays would replay the same history a second time on a fresh kernel.
+    // Materialization may have started candidate verification once every covered original is held.
+    // Let that independent replay finish before deciding whether another materialization is needed.
     try { await this.#settling } catch { /* the background settlement failed: settle here */ }
     return this.#serial(async () => {
       if (!this.#snapshots.provisional) return false
@@ -1956,13 +1955,6 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     })
   }
 
-  /**
-   * Export a snapshot bundle (v6, see snapshot-codec.ts) signed by this device: the state at the
-   * latest verified admission checkpoint (with the evidence embedded) when there is one, otherwise
-   * the current frontier, plus the CAS nodes reachable from it (standard modules excluded). On
-   * private logs the body is AEAD-encrypted under the current default epoch key; the header (roots,
-   * coverage, evidence) stays readable to blind hosts.
-   */
   /**
    * What a bundle of the current state would add to one this session exported earlier (C2): the
    * changed CAS pages and bytes since `sinceStateRoot` (a Merkle diff that skips shared subtrees),
@@ -1973,6 +1965,12 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     return this.#serial(() => this.#snapshots.delta(sinceStateRoot))
   }
 
+  /**
+   * Export this replica's independently replayed state as a signed v6 snapshot candidate, with
+   * reachable CAS nodes unless omitted and an optional replay derivation. Private bodies are
+   * encrypted under the current default epoch key; headers remain readable to blind hosts.
+   * Receivers independently replay original facts before treating the candidate as verified state.
+   */
   async exportMaterializedSnapshot(options: { readonly includeReachableCas?: boolean; readonly minOps?: number; readonly includeDerivation?: boolean } = {}): Promise<Uint8Array | null> {
     await this.#flushPendingMaterialization()
     return this.#serial(() => this.#snapshots.export(options))
@@ -1988,14 +1986,9 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     return this.genesis.privateLog ? this.#facts.envelopeCount === 0 : this.#facts.publicOpCount === 0
   }
 
-  /**
-   * Stage and apply a snapshot bundle; true when it was adopted. False when it does not open
-   * (malformed, other log, key missing), is not ahead of the local state, was disproved before, or
-   * the log's `snapshotTrust` is `none`.
-   */
   // ---- control snapshots (control-snapshot.ts) ----
 
-  /** How the control state rests on an adopted control bundle, or null (`status.controlSnapshot`). */
+  /** Pending public-control snapshot verification, or null (`status.controlSnapshot`). */
   get controlSnapshot(): ControlSnapshotState | null { return this.#controlSnapshots.state }
 
   /**
@@ -2073,6 +2066,10 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     return this.#controlSnapshots.provisional ? 'incomplete' : 'confirmed'
   }
 
+  /**
+   * Durably stage a snapshot candidate and schedule independent original-fact replay. True means
+   * the candidate was accepted for verification, not that it supplies verified state or permissions.
+   */
   importMaterializedSnapshot(bytes: Uint8Array): Promise<boolean> {
     return this.#serial(async () => {
       if (!await this.#snapshots.stage(bytes)) return false

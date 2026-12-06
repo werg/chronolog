@@ -14,10 +14,10 @@ export interface MaterializedRevision {
    */
   readonly eventsFrom: number
   /**
-   * What reads and access decisions rest on (`status.snapshot`, `status.controlSnapshot`): this
-   * replica's own replay, or another device's snapshot bundle adopted provisionally or trusted.
-   * A settlement, rejection or trust change moves it with the same `digest` (membership and keys
-   * may change meanwhile), so it is part of the readable revision (`sameReadableRevision`).
+   * What application reads and control decisions rest on: independently replayed state, or an
+   * explicitly provisional application snapshot view. Control state is always replayed.
+   * Candidate settlement or rejection can change this basis without changing `digest`, so it is
+   * part of the readable revision (`sameReadableRevision`).
    */
   readonly basis: RevisionBasis
 }
@@ -25,7 +25,7 @@ export interface MaterializedRevision {
 export type RevisionBasisState = 'replayed' | 'provisional'
 
 export interface RevisionBasis {
-  /** Application state: `replayed`, or a snapshot bundle's adoption. */
+  /** Application state: independently replayed, or explicitly provisional candidate presentation. */
   readonly state: RevisionBasisState
   /** Control state (`$*` topics: members, keys) that access decisions use. */
   readonly control: 'replayed'
@@ -124,7 +124,6 @@ export interface SessionStatus {
   readonly connectionRevision?: number
   readonly pendingOperations: number
   readonly materializationError: string | null
-  /** True while the state rests on a bundle trusted without replay (`snapshotTrust: 'administrators'`). */
   /** Advisory minimum Chronolog outer-shell SemVer declared on `$admission.minClientVersion`. */
   readonly minClientVersion?: string
   /** Set when this client's SemVer is older than `$admission.minClientVersion` (advisory; never blocks reads or replay). */
