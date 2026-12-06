@@ -33,9 +33,9 @@ Builds and replay checkpoints share `ComputationResult` (`{ drvRef, outputRef, r
 
 The signed operation's `encryptionContext` records its original group and authored epoch. Transport can rewrap the same signed bytes in a newer envelope epoch, including when following them into a branch. Replay group rules and epoch operation budgets use the signed context, so delivery or rewrapping cannot alter those decisions.
 
-## Private path seals
+## Partitioned control families
 
-`PRIVATE_SEALS_PREFIX` and `privateSealsTopic(group)` name the encrypted `chronolog.seals.<group>` topic that holds application-path seals on private logs.
+`reducers`, `seals` and `publications` are control families: one public `$<family>` topic and, on private logs, one encrypted `chronolog.<family>.<group>` topic per key group. `controlFamilyTopic(family, group | null)` names a family's topic in a partition (`null` is public) and `controlFamilyOf(topic)` parses one; a private log's application bindings, path seals and private releases live in the group's own family topics.
 
 ## Primitives
 

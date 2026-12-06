@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { assertValidPrivateReducersConfig, assertValidReducersConfig, privateGroupTopic, privateReducersTopic, privateSealsTopic, type JsonValue } from '@chronolog/protocol'
+import { assertValidPrivateReducersConfig, assertValidReducersConfig, privateGroupTopic, type JsonValue, controlFamilyTopic, DEFAULT_KEY_GROUP } from '@chronolog/protocol'
 import { ContentAddressedStore, MemoryBytesStore, parseCasRef } from '@chronolog/records'
 import { openApplicationDevice, type ApplicationDevice } from './device.js'
 import { createLogGenesis, type CreatedLogGenesis } from './genesis.js'
@@ -51,7 +51,7 @@ describe('forks with encrypted reducer registries', () => {
     const publicConfig = assertValidReducersConfig(branch.genesis.initialTopics.$reducers)
     expect(Object.keys(publicConfig.topics).every(topic => topic.startsWith('$'))).toBe(true)
     expect(Object.keys(publicConfig.imports).every(specifier => specifier.startsWith('chronolog/'))).toBe(true)
-    const sourceConfig = assertValidPrivateReducersConfig(parent.topic(privateReducersTopic()), publicConfig.imports, 'default')
+    const sourceConfig = assertValidPrivateReducersConfig(parent.topic(controlFamilyTopic('reducers', DEFAULT_KEY_GROUP)), publicConfig.imports, 'default')
     expect(branch.casNodes.some(node => node.hash === parseCasRef(sourceConfig.imports['app/kept']!) && node.partition === 'private')).toBe(true)
     expect(branch.casNodes.some(node => node.hash === parseCasRef(sourceConfig.imports['app/omitted']!))).toBe(false)
     for (const bytes of [branch.genesisBytes, ...branch.casNodes.filter(node => node.partition === 'public').map(node => node.bytes)]) {
@@ -60,8 +60,8 @@ describe('forks with encrypted reducer registries', () => {
     const child = await open(branch, device)
     expect(child.topic('kept')).toEqual({ count: 3 })
     expect(child.topic('omitted')).toBeNull()
-    expect(child.topic(privateSealsTopic())).toMatchObject({ reducers: { kept: true } })
-    expect(JSON.stringify(child.topic(privateSealsTopic()))).not.toContain('omitted')
+    expect(child.topic(controlFamilyTopic('seals', DEFAULT_KEY_GROUP))).toMatchObject({ reducers: { kept: true } })
+    expect(JSON.stringify(child.topic(controlFamilyTopic('seals', DEFAULT_KEY_GROUP)))).not.toContain('omitted')
     await child.initializeBranchKeys(branch.groupEpochKeys)
     expect((await (await child.updatePrivateReducers({ imports: { 'app/kept': source('changed') } })).materialized()).rejectionCode).toBe('seal:reducer_locked')
     expect((await (await child.submit({ updates: [{ topic: 'kept', input: { delta: 2 } }], awaitMaterialized: true })).materialized()).outcome).toBe('accepted')
@@ -76,13 +76,13 @@ describe('forks with encrypted reducer registries', () => {
     const copied = await parent.fork({ origin: destination.genesis, casNodes: destination.casNodes, topics: ['kept'] })
     expect((await open(copied, device)).topic('kept')).toEqual({ count: 3 })
     const pub = assertValidReducersConfig(parent.topic('$reducers'))
-    const config = assertValidPrivateReducersConfig(parent.topic(privateReducersTopic()), pub.imports, 'default')
+    const config = assertValidPrivateReducersConfig(parent.topic(controlFamilyTopic('reducers', DEFAULT_KEY_GROUP)), pub.imports, 'default')
     const clean = await parent.fork({ origin: destination.genesis, casNodes: destination.casNodes, topics: [], rewrite: {
-      [privateReducersTopic()]: { ...config, topics: { kept: config.topics.kept! } } as unknown as JsonValue,
+      [controlFamilyTopic('reducers', DEFAULT_KEY_GROUP)]: { ...config, topics: { kept: config.topics.kept! } } as unknown as JsonValue,
     } })
     const child = await open(clean, device)
     expect(child.topic('kept')).toBeNull()
-    const inherited = assertValidPrivateReducersConfig(child.topic(privateReducersTopic()), pub.imports, 'default')
+    const inherited = assertValidPrivateReducersConfig(child.topic(controlFamilyTopic('reducers', DEFAULT_KEY_GROUP)), pub.imports, 'default')
     expect(Object.keys(inherited.topics)).toEqual(['kept'])
     expect(Object.keys(inherited.imports)).toEqual(['app/kept'])
     expect(clean.casNodes.some(node => node.hash === parseCasRef(config.imports['app/omitted']!))).toBe(false)
@@ -102,11 +102,11 @@ describe('forks with encrypted reducer registries', () => {
     await cas.putManyVerified(branch.casNodes)
     const defaultOnly = await openBranchInitialState({ genesis: branch.genesis, cas, keys: (group, epoch) => group === 'default' && epoch === 0 ? [branch.groupEpochKeys.default!] : [] })
     expect(defaultOnly.topics[topic]).toBeUndefined()
-    expect(defaultOnly.topics[privateReducersTopic(groupId)]).toBeUndefined()
+    expect(defaultOnly.topics[controlFamilyTopic('reducers', groupId)]).toBeUndefined()
     const child = await open(branch, device)
     expect(child.topic(topic)).toEqual({ count: 11 })
     expect(child.topic('kept')).toBeNull()
-    expect(child.topic(privateReducersTopic())).toBeNull()
+    expect(child.topic(controlFamilyTopic('reducers', DEFAULT_KEY_GROUP))).toBeNull()
     await child.initializeBranchKeys(branch.groupEpochKeys)
     await child.followOperations(await parent.exportBranchOperations())
     expect(child.topic(topic)).toEqual({ count: 11 })
@@ -135,11 +135,11 @@ describe('forks with encrypted reducer registries', () => {
     const branch = await parent.fork({ removeTopics: ['omitted'] })
     expect(Buffer.from(branch.genesisBytes).includes('omitted')).toBe(false)
     const pub = assertValidReducersConfig(parent.topic('$reducers'))
-    const config = assertValidPrivateReducersConfig(parent.topic(privateReducersTopic()), pub.imports, 'default')
+    const config = assertValidPrivateReducersConfig(parent.topic(controlFamilyTopic('reducers', DEFAULT_KEY_GROUP)), pub.imports, 'default')
     expect(branch.casNodes.some(node => node.hash === parseCasRef(config.imports['app/omitted']!))).toBe(false)
     const child = await open(branch, device)
     expect(child.topic('omitted')).toBeNull()
-    expect(child.topic(privateSealsTopic())).toEqual({ reducers: { kept: true }, paths: {} })
+    expect(child.topic(controlFamilyTopic('seals', DEFAULT_KEY_GROUP))).toEqual({ reducers: { kept: true }, paths: {} })
   })
 
   it('keeps omitted private names out of an explicitly public destination', async () => {
@@ -154,7 +154,7 @@ describe('forks with encrypted reducer registries', () => {
       for (const marker of ['app/omitted', 'omitted-private-code']) expect(Buffer.from(bytes).includes(marker)).toBe(false)
     }
     const pub = assertValidReducersConfig(parent.topic('$reducers'))
-    const config = assertValidPrivateReducersConfig(parent.topic(privateReducersTopic()), pub.imports, 'default')
+    const config = assertValidPrivateReducersConfig(parent.topic(controlFamilyTopic('reducers', DEFAULT_KEY_GROUP)), pub.imports, 'default')
     expect(branch.casNodes.some(node => node.hash === parseCasRef(config.imports['app/omitted']!))).toBe(false)
   })
 })

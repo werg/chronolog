@@ -14,7 +14,7 @@ import { observationVerificationBudget, UnsupportedReducerRuntimeError } from '@
  */
 import { evaluateAdmission, type AdmissionDecision } from '@chronolog/authority'
 import { verifiedKeyExposures, type KeyExposure, ObservationContextTracker, observationEvidenceRefs, type VerifiedObservationContext, createPublicEvaluationStore, TopicKernel, type KernelMaterializedCache, type KernelOperationInput, type KernelTraceEvent, type QuickJsSandboxOptions, type SqliteBuiltinDriver } from '@chronolog/materializer'
-import { decodeLogGenesis, isControlTopic, PRIVATE_REDUCERS_PREFIX, type JsonValue } from '@chronolog/protocol'
+import { decodeLogGenesis, isControlTopic, type JsonValue, controlFamilyGroupOf } from '@chronolog/protocol'
 import type { ContentAddressedStore } from '@chronolog/records'
 import { admissionOpRef, finalizedInputs, materializeControl } from './control-plane.js'
 import type { FactStore } from './fact-store.js'
@@ -336,7 +336,7 @@ export class ReplicaKernels {
     const extraHashes: string[] = []
     if (!this.#o.blindHostMode && this.#o.privateLog) {
       for (const name of Object.keys(main.topics)) {
-        if (!name.startsWith(PRIVATE_REDUCERS_PREFIX)) continue
+        if (controlFamilyGroupOf('reducers', name) === null) continue
         const val = main.topic(name)
         if (val !== null) {
           extraReducers.push(val)

@@ -14,7 +14,7 @@ import {
   type KernelInterpretation,
 } from './interpretation-program.js'
 import { createInterpreterStrategy, type InterpreterStrategy } from './interpreter-strategy.js'
-import { interpretationCommitment, interpretationInputId, executionPlanId, topicRevisionId, type TopicRevision } from '@chronolog/protocol'
+import { interpretationCommitment, interpretationInputId, executionPlanId, topicRevisionId, type TopicRevision, CONTROL_FAMILIES, privateControlFamilyBinding, controlFamilyTopic, controlFamilyGroupOf, controlFamilyOf } from '@chronolog/protocol'
 import { classifyRequestAttempt, operationRequestIdentity, type CommandRequestIdentity } from '@chronolog/protocol'
 import { observationVerificationBudget } from './observation-limits.js'
 import { verifiedKeyExposures, keyExposureValues, type KeyExposure } from './key-exposure.js'
@@ -31,52 +31,7 @@ import {
   hexToBytes,
   type CborValue,
 } from '@chronolog/canonical'
-import {
-  assertValidPrivateReducersConfig,
-  assertValidReducersConfig,
-  canonicalJson,
-  checkRuntimeManifestCompatibility,
-  checkSealsMonotonicity,
-  checkSpecScopeMonotonicity,
-  claimId,
-  compareOperationOrder,
-  decodeLogGenesis,
-  DEFAULT_RUNTIME_MANIFEST,
-  encodeCanonicalJsonCbor,
-  encodeLogGenesis,
-  genesisLogId,
-  verifyClaim,
-  verifyImportedOperation,
-  verifyBranchOrigin,
-  isControlTopic,
-  isApplicationTopic,
-  isSigningPublicKeyHex,
-  MAX_PRIVATE_REDUCER_CAS_NODES,
-  MAX_PRIVATE_REDUCER_INLINE_BYTES,
-  normalizeJsonValue,
-  normalizeSealsState,
-  PRIVATE_PUBLICATIONS_PREFIX,
-  PRIVATE_REDUCERS_PREFIX,
-  PRIVATE_SEALS_PREFIX,
-  privatePublicationsTopic,
-  privateReducersGroupOf,
-  privateReducersTopic,
-  privateSealsTopic,
-  selfIdentifiedGroupOf,
-  operationIdDigest,
-  ProtocolError,
-  type ExecutionState,
-  type LogGenesis,
-  type JsonValue,
-  type NormalizedSpecSeal,
-  type OperationAssumption,
-  type OperationCore,
-  type OperationVisibility,
-  type ImportedOperation,
-  type ReducersConfig,
-  type RuntimeManifest,
-  type SignedClaim,
-} from '@chronolog/protocol'
+import { assertValidPrivateReducersConfig, assertValidReducersConfig, canonicalJson, checkRuntimeManifestCompatibility, checkSealsMonotonicity, checkSpecScopeMonotonicity, claimId, compareOperationOrder, decodeLogGenesis, DEFAULT_RUNTIME_MANIFEST, encodeCanonicalJsonCbor, encodeLogGenesis, genesisLogId, verifyClaim, verifyImportedOperation, verifyBranchOrigin, isControlTopic, isApplicationTopic, isSigningPublicKeyHex, MAX_PRIVATE_REDUCER_CAS_NODES, MAX_PRIVATE_REDUCER_INLINE_BYTES, normalizeJsonValue, normalizeSealsState, selfIdentifiedGroupOf, operationIdDigest, ProtocolError, type ExecutionState, type LogGenesis, type JsonValue, type NormalizedSpecSeal, type OperationAssumption, type OperationCore, type OperationVisibility, type ImportedOperation, type ReducersConfig, type RuntimeManifest, type SignedClaim } from '@chronolog/protocol'
 import {
   computeCasHash,
   decodeCasNode,
@@ -406,7 +361,7 @@ function groupOfTopic(topics: Readonly<Record<string, JsonValue>>, topic: string
 function extractReducerCasHashes(topics: Readonly<Record<string, JsonValue>>, out: Set<string>): void {
   if (topics.$reducers !== undefined) extractCasHashes(topics.$reducers, out)
   for (const [name, value] of Object.entries(topics)) {
-    if (name.startsWith(PRIVATE_REDUCERS_PREFIX) && value !== undefined) extractCasHashes(value, out)
+    if (controlFamilyGroupOf('reducers', name) !== null && value !== undefined) extractCasHashes(value, out)
   }
 }
 
@@ -440,14 +395,12 @@ function effectiveReducersConfigOf(
 ): ReducersConfig {
   const pub = reducersConfigOf(topics.$reducers)
   if (!privateLog || group === null) return pub
-  const privTopic = privateReducersTopic(group)
+  const privTopic = controlFamilyTopic('reducers', group)
   const privRaw = Object.hasOwn(topics, privTopic) ? topics[privTopic] : undefined
   const pubKey = topics.$reducers as object
   let byGroup = effectiveReducersMemo.get(pubKey)
   const cached = byGroup?.get(group)
   if (cached !== undefined && cached.priv === privRaw) return cached.config
-  const sealsTopic = privateSealsTopic(group)
-  const pubsTopic = privatePublicationsTopic(group)
   const priv = privRaw !== undefined && privRaw !== null
     ? assertValidPrivateReducersConfig(privRaw, pub.imports, group)
     : null
@@ -461,27 +414,11 @@ function effectiveReducersConfigOf(
       if (!Object.hasOwn(pub.topics, name)) mergedTopics[name] = binding
     }
   }
-  if (!Object.hasOwn(mergedTopics, privTopic) && Object.hasOwn(pub.imports, 'chronolog/admission')) {
-    mergedTopics[privTopic] = {
-      module: 'chronolog/admission',
-      export: 'privateReducers',
-      ...(group === DEFAULT_GROUP ? {} : { group }),
-    }
-  }
-  if (!Object.hasOwn(mergedTopics, sealsTopic) && Object.hasOwn(pub.imports, 'chronolog/seals')) {
-    mergedTopics[sealsTopic] = {
-      module: 'chronolog/seals',
-      export: 'privateSeals',
-      ...(group === DEFAULT_GROUP ? {} : { group }),
-    }
-  }
-  if (!Object.hasOwn(mergedTopics, pubsTopic) && Object.hasOwn(pub.imports, 'chronolog/publications')) {
-    mergedTopics[pubsTopic] = {
-      module: 'chronolog/publications',
-      export: 'signedReleases',
-      config: { contentGroup: group },
-      ...(group === DEFAULT_GROUP ? {} : { group }),
-    }
+  for (const family of CONTROL_FAMILIES) {
+    const topic = controlFamilyTopic(family, group)
+    if (Object.hasOwn(mergedTopics, topic)) continue
+    const binding = privateControlFamilyBinding(family, group, pub.imports)
+    if (binding !== null) mergedTopics[topic] = binding
   }
   const unmetered = priv?.unmetered !== undefined
     ? [...new Set([...(pub.unmetered ?? []), ...priv.unmetered])].sort()
@@ -1457,7 +1394,7 @@ function checkSealsEnforced(
   const seals = normalizeSealsState(beforeSealsRaw)
   const lockedReducers = Object.keys(seals.reducers)
   if (lockedReducers.length > 0) {
-    const privTopic = privateGroup !== null ? privateReducersTopic(privateGroup) : null
+    const privTopic = privateGroup !== null ? controlFamilyTopic('reducers', privateGroup) : null
     const reducersChanged = beforeTopics.$reducers !== afterTopics.$reducers
       || (privTopic !== null && beforeTopics[privTopic] !== afterTopics[privTopic])
     if (reducersChanged) {
@@ -3846,7 +3783,7 @@ export class TopicKernel {
       extractCasHashes(candidate.topics.$reducers, this.#historicalReducerRoots)
     }
     for (const [name, value] of Object.entries(candidate.topics)) {
-      if (name.startsWith(PRIVATE_REDUCERS_PREFIX) && value !== work.topics[name] && value !== undefined) {
+      if (controlFamilyGroupOf('reducers', name) !== null && value !== work.topics[name] && value !== undefined) {
         extractCasHashes(value, this.#historicalReducerRoots)
       }
     }
@@ -4470,7 +4407,7 @@ export class TopicKernel {
     const seals = normalizeSealsState(workingTopics.$seals)
     const topicSpecs = seals.specs[topic]
     if (topicSpecs === undefined) return null
-    const privateRaw = group === null ? null : (workingTopics[privateReducersTopic(group)] ?? null)
+    const privateRaw = group === null ? null : (workingTopics[controlFamilyTopic('reducers', group)] ?? null)
     const cacheKey = canonicalValueTag([workingTopics.$reducers ?? null, privateRaw, workingTopics.$seals ?? null, topic])
     if (this.#verifiedTopicSealCache.has(cacheKey)) return null
     const binding = cfg.topics[topic]
@@ -4557,7 +4494,7 @@ export class TopicKernel {
         }
         this.#assertSupportedRuntime(nextCfg)
       }
-      const privGroup = this.genesis.privateLog ? privateReducersGroupOf(update.topic) : null
+      const privGroup = this.genesis.privateLog ? controlFamilyGroupOf('reducers', update.topic) : null
       if (privGroup !== null) {
         if (privGroup !== opGroup) {
           return { kind: 'rejected', code: 'reducers:private_reducers_group_mismatch', detail: update.topic }
@@ -4695,13 +4632,13 @@ export class TopicKernel {
         // encrypt its writes under another group's key.
         const named = selfIdentifiedGroupOf(name)
         if (named !== null && groupOfTopic(after, name) !== named) {
-          return { kind: 'rejected', code: name.startsWith(PRIVATE_SEALS_PREFIX) ? 'reducers:private_seals_group_mismatch' : 'reducers:self_named_group_mismatch', detail: name }
+          return { kind: 'rejected', code: controlFamilyGroupOf('seals', name) !== null ? 'reducers:private_seals_group_mismatch' : 'reducers:self_named_group_mismatch', detail: name }
         }
       }
     }
     const group = op.core.visibility === 'encrypted' ? (op.core.encryptionContext?.group ?? groupOfTopic(before, op.core.updates[0]?.topic ?? '')) : null
     if (group === null) return null
-    const sealsTopic = PRIVATE_SEALS_PREFIX + group
+    const sealsTopic = controlFamilyTopic('seals', group)
     const mono = checkSealsMonotonicity(before[sealsTopic], after[sealsTopic])
     if (!mono.ok) return { kind: 'rejected', code: mono.code, detail: mono.detail }
     if (after[sealsTopic] !== before[sealsTopic]) {
@@ -4749,7 +4686,7 @@ export class TopicKernel {
         const binding = config.topics[topic]
         if (binding === undefined) return null
         return structuredClone({ binding, moduleRef: resolvedModuleRef(config, binding), runtime: config.runtime,
-          imports: config.imports, seals: source[group === null ? '$seals' : PRIVATE_SEALS_PREFIX + group] ?? null,
+          imports: config.imports, seals: source[controlFamilyTopic('seals', group)] ?? null,
           group, publicOnly: this.genesis.privateLog && isControlTopic(topic) })
       },
       release: () => { if (!released) { released = true; held.release() } },
@@ -4942,7 +4879,7 @@ export class TopicKernel {
     const out: Record<string, TopicBindingConfig> = { ...pub.topics }
     if (this.genesis.privateLog && !this.blindHostMode) {
       for (const [name, value] of Object.entries(this.#topics)) {
-        const group = privateReducersGroupOf(name)
+        const group = controlFamilyGroupOf('reducers', name)
         if (group === null || value === null || value === undefined) continue
         try {
           const priv = assertValidPrivateReducersConfig(value, pub.imports, group)
@@ -4973,12 +4910,12 @@ export class TopicKernel {
     }
     if (this.genesis.privateLog && !this.blindHostMode) {
       for (const name of Object.keys(sourceTopics)) {
-        const group = privateReducersGroupOf(name)
+        const group = controlFamilyGroupOf('reducers', name)
         if (group === null) continue
         let cfg: ReducersConfig
         try { cfg = effectiveReducersConfigOf(sourceTopics, group, true) } catch { continue }
         for (const [topic, binding] of Object.entries(cfg.topics)) {
-          if (seen.has(topic) || topic.startsWith(PRIVATE_REDUCERS_PREFIX) || topic.startsWith(PRIVATE_SEALS_PREFIX) || topic.startsWith(PRIVATE_PUBLICATIONS_PREFIX)) continue
+          if (seen.has(topic) || controlFamilyOf(topic) !== null) continue
           seen.add(topic)
           entries.push({ topic, binding, cfg })
         }

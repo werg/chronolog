@@ -18,7 +18,7 @@ import {
   type ContentAddressedStore,
   type PutPackageInput,
 } from '@chronolog/records'
-import { DEFAULT_KEY_GROUP, privateReducersTopic, type JsonValue } from '@chronolog/protocol'
+import { DEFAULT_KEY_GROUP, type JsonValue, controlFamilyTopic } from '@chronolog/protocol'
 import { check } from '@chronolog/authority'
 import {
   evaluateDerivation,
@@ -316,7 +316,7 @@ export class SessionContent {
         awaitMaterialized: true,
         ...opFields(options),
         updates: [{
-          topic: privateReducersTopic(group),
+          topic: controlFamilyTopic('reducers', group),
           input: {
             ...(Object.keys(pinnedImports).length > 0 ? { imports: pinnedImports } : {}),
             ...(options.topics !== undefined ? { topics: options.topics as JsonValue } : {}),

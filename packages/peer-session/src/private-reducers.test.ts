@@ -4,7 +4,7 @@ import { MemoryBytesStore } from '@chronolog/records'
 import { createSqliteCasDriver } from 'chronolog-db'
 import { openApplicationDevice } from './device.js'
 import { createLogGenesis } from './genesis.js'
-import { privateGroupTopic, privatePublicationsTopic, privateReducersTopic } from './index.js'
+import { privateGroupTopic, controlFamilyTopic } from './index.js'
 import { planPrivateReducerSync } from './reducer-sync.js'
 import { createApplicationSession } from './runtime.js'
 
@@ -125,7 +125,7 @@ describe('private app reducers (chronolog.reducers.<group>)', () => {
       expect(Object.keys(hostReducers.topics).every(t => t.startsWith('$'))).toBe(true)
       expect(Object.keys(hostReducers.imports).every(s => s.startsWith('chronolog/'))).toBe(true)
       expect(sHost.topic('notes')).toBeNull()
-      expect(sHost.topic(privateReducersTopic('default'))).toBeNull()
+      expect(sHost.topic(controlFamilyTopic('reducers', 'default'))).toBeNull()
 
       // Cold peer syncs ONLY from the blind host (publicOps + encryptedEnvelopes + public CAS only — ZERO private CAS!).
       await sPeer.mergeFacts({
@@ -180,7 +180,7 @@ describe('private app reducers (chronolog.reducers.<group>)', () => {
       expect(plan.input).not.toBeNull()
       const reg = await sAdmin.submit({
         awaitMaterialized: true,
-        updates: [{ topic: privateReducersTopic('default'), input: plan.input as unknown as JsonValue }],
+        updates: [{ topic: controlFamilyTopic('reducers', 'default'), input: plan.input as unknown as JsonValue }],
       })
       expect((await reg.materialized()).outcome).toBe('accepted')
 
@@ -281,7 +281,7 @@ describe('private app reducers (chronolog.reducers.<group>)', () => {
       // Non-exec member sees neither the subgroup reducer nor its memo, and agrees on `public` & `default` partition roots!
       await sMember.mergeFacts(blindFacts)
       expect(sMember.topic(secretTopic)).toBeNull()
-      expect(sMember.topic(privateReducersTopic(groupId))).toBeNull()
+      expect(sMember.topic(controlFamilyTopic('reducers', groupId))).toBeNull()
       expect(sMember.partitionRoots().public).toEqual(sAdmin.partitionRoots().public)
     } finally {
       await sAdmin.close()
@@ -309,7 +309,7 @@ describe('private app reducers (chronolog.reducers.<group>)', () => {
       const badOp = await sAdmin.submit({
         awaitMaterialized: true,
         updates: [{
-          topic: privateReducersTopic('default'),
+          topic: controlFamilyTopic('reducers', 'default'),
           input: {
             imports: { 'app/bad': badRef },
             topics: { bad: { module: 'app/bad' } },
@@ -367,7 +367,7 @@ describe('private app reducers (chronolog.reducers.<group>)', () => {
       const file = { path: 'app.mjs', hash, size: appBytes.byteLength, type: 'text/javascript; charset=utf-8', content: content as unknown as JsonValue }
       const pubOp = await sAdmin.submit({
         awaitMaterialized: true,
-        updates: [{ topic: privatePublicationsTopic(groupId), input: { action: 'publish', branch: 'supervisor', entry: 'app.mjs', files: [file], treeRoot: `cas:sha256-${'c'.repeat(64)}` } }],
+        updates: [{ topic: controlFamilyTopic('publications', groupId), input: { action: 'publish', branch: 'supervisor', entry: 'app.mjs', files: [file], treeRoot: `cas:sha256-${'c'.repeat(64)}` } }],
       })
       expect((await pubOp.materialized()).outcome).toBe('accepted')
 
@@ -375,13 +375,13 @@ describe('private app reducers (chronolog.reducers.<group>)', () => {
       const wrongGroup = await sAdmin.content.put(appBytes, { visibility: 'private', deduplicate: true, releaseKey: '12'.repeat(32), mediaType: 'text/javascript' })
       const mismatch = await sAdmin.submit({
         awaitMaterialized: true,
-        updates: [{ topic: privatePublicationsTopic(groupId), input: { action: 'publish', branch: 'supervisor', entry: 'app.mjs', files: [{ ...file, content: wrongGroup as unknown as JsonValue }], treeRoot: `cas:sha256-${'c'.repeat(64)}` } }],
+        updates: [{ topic: controlFamilyTopic('publications', groupId), input: { action: 'publish', branch: 'supervisor', entry: 'app.mjs', files: [{ ...file, content: wrongGroup as unknown as JsonValue }], treeRoot: `cas:sha256-${'c'.repeat(64)}` } }],
       })
       expect((await mismatch.materialized()).rejectionCode).toBe('publication_content_group_mismatch')
       // A private release names every file as content; public $publications never takes content refs.
       const bare = await sAdmin.submit({
         awaitMaterialized: true,
-        updates: [{ topic: privatePublicationsTopic(groupId), input: { action: 'publish', branch: 'supervisor', entry: 'app.mjs', files: [{ path: 'app.mjs', hash, size: appBytes.byteLength, type: 'text/javascript' }], treeRoot: `cas:sha256-${'c'.repeat(64)}` } }],
+        updates: [{ topic: controlFamilyTopic('publications', groupId), input: { action: 'publish', branch: 'supervisor', entry: 'app.mjs', files: [{ path: 'app.mjs', hash, size: appBytes.byteLength, type: 'text/javascript' }], treeRoot: `cas:sha256-${'c'.repeat(64)}` } }],
       })
       expect((await bare.materialized()).rejectionCode).toBe('invalid_publication_file')
       const leak = await sAdmin.submit({
@@ -395,13 +395,13 @@ describe('private app reducers (chronolog.reducers.<group>)', () => {
       await sExec.mergeFacts(blindFacts)
       await sMember.mergeFacts(blindFacts)
 
-      const execView = (await sExec.query(privatePublicationsTopic(groupId), { branch: 'supervisor' })).value as { revision: number; current: { entry: string; files: { content: { id: string } }[] } }
+      const execView = (await sExec.query(controlFamilyTopic('publications', groupId), { branch: 'supervisor' })).value as { revision: number; current: { entry: string; files: { content: { id: string } }[] } }
       expect(execView.revision).toBe(1)
       expect(execView.current.files[0]!.content.id).toBe(content.id)
       // The exec member opens the file with G's key; the plain member holds no G key.
       await sExec.mergeFacts({ publicOps: [], encryptedEnvelopes: [], retentions: [], evidence: [], casNodes: await sAdmin.exportCasNodes([content.id], false, { subgraph: true }) })
       expect(new TextDecoder().decode((await sExec.content.get(content))!)).toBe('export const title = "Board Review";')
-      expect(sMember.topic(privatePublicationsTopic(groupId))).toBeNull()
+      expect(sMember.topic(controlFamilyTopic('publications', groupId))).toBeNull()
       await sMember.mergeFacts({ publicOps: [], encryptedEnvelopes: [], retentions: [], evidence: [], casNodes: await sAdmin.exportCasNodes([content.id], false, { subgraph: true }) })
       await expect(sMember.content.get(content)).rejects.toThrow(/CONTENT_KEY_MISSING/u)
       // Public $publications never saw the secret branch name!
@@ -449,7 +449,7 @@ describe('private app reducers (chronolog.reducers.<group>)', () => {
       // A second group the admin alone holds: moving G's topics there would hide them from exec
       // and expose them to whoever that group's members are.
       const { groupId: other } = await sAdmin.groups.create({ members: [admin!.identity.publicKey] })
-      for (const topic of [privateGroupTopic(groupId, 'secret'), privateReducersTopic(groupId), privatePublicationsTopic(groupId)]) {
+      for (const topic of [privateGroupTopic(groupId, 'secret'), controlFamilyTopic('reducers', groupId), controlFamilyTopic('publications', groupId)]) {
         const op = await sAdmin.updateReducers({ topics: { [topic]: { module: 'app/notes', group: other } } })
         const outcome = await op.materialized()
         expect(outcome.outcome).toBe('rejected')

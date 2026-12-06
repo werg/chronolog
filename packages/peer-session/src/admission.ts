@@ -9,7 +9,7 @@ import type { ContentAddressedStore } from '@chronolog/records'
  * `session.admission.*` API (status, policies, checkpoints, evidence, checkpoint bootstrap) and
  * the `$seals` readers.
  */
-import { privateSealsTopic, isControlTopic, isSigningPublicKeyHex, type JsonValue, type TopicUpdate } from '@chronolog/protocol'
+import { isControlTopic, isSigningPublicKeyHex, type JsonValue, type TopicUpdate, controlFamilyTopic } from '@chronolog/protocol'
 import {
   check,
   computeAdmissionScopeId,
@@ -243,7 +243,7 @@ export function readSeals(kernel: TopicKernel): SealsTopicState {
 
 /** Private path seals of one key group (`chronolog.seals.<group>`); `{}` when none. */
 export function readPrivateSeals(kernel: TopicKernel, group: string): Readonly<Record<string, Readonly<Record<string, 'frozen' | 'append-only'>>>> {
-  const raw = kernel.topic(privateSealsTopic(group)) as { readonly paths?: Record<string, Record<string, string>> } | null
+  const raw = kernel.topic(controlFamilyTopic('seals', group)) as { readonly paths?: Record<string, Record<string, string>> } | null
   const out: Record<string, Record<string, 'frozen' | 'append-only'>> = {}
   for (const [t, rules] of Object.entries(raw?.paths ?? {})) {
     const clean: Record<string, 'frozen' | 'append-only'> = {}
@@ -320,7 +320,7 @@ export async function submitSeals(deps: {
       ...(options.operationId === undefined ? {} : { operationId: `${options.operationId}:${group}` }),
       ...at,
       updates: [{
-        topic: privateSealsTopic(group),
+        topic: controlFamilyTopic('seals', group),
         input: {
           action: 'seal',
           ...(reducers.length === 0 ? {} : { reducers }),

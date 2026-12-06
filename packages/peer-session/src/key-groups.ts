@@ -39,29 +39,7 @@ import {
 } from '@chronolog/crypto'
 import { casRef, decodeCasNode, hydrateCasRead, tryParseCasRef, type BytesStore, type CasPublication, type ContentAddressedStore } from '@chronolog/records'
 import { bytesToBase64 } from './reducer-sync.js'
-import {
-  ANONYMOUS_AUTHOR,
-  canonicalJson,
-  encodeEncryptedEnvelope,
-  encryptedEnvelopeDigest,
-  envelopeAad,
-  envelopeMailboxSigningBytes,
-  isControlTopic,
-  MAX_PRIVATE_REDUCER_CAS_NODES,
-  MAX_PRIVATE_REDUCER_INLINE_BYTES,
-  normalizeJsonValue,
-  normalizeReceivePermit,
-  normalizeReceiveBridge,
-  type ReceiveBridge,
-  type ReceiveEpoch,
-  type ReceivePermit,
-  selfIdentifiedGroupOf,
-  privateGroupTopic,
-  privateReducersTopic,
-  type EncryptedOperationEnvelope,
-  type JsonValue,
-  type TopicUpdate,
-} from '@chronolog/protocol'
+import { ANONYMOUS_AUTHOR, canonicalJson, encodeEncryptedEnvelope, encryptedEnvelopeDigest, envelopeAad, envelopeMailboxSigningBytes, isControlTopic, MAX_PRIVATE_REDUCER_CAS_NODES, MAX_PRIVATE_REDUCER_INLINE_BYTES, normalizeJsonValue, normalizeReceivePermit, normalizeReceiveBridge, type ReceiveBridge, type ReceiveEpoch, type ReceivePermit, selfIdentifiedGroupOf, privateGroupTopic, type EncryptedOperationEnvelope, type JsonValue, type TopicUpdate, controlFamilyTopic } from '@chronolog/protocol'
 import { check } from '@chronolog/authority'
 import { executionEpochCount, executionEpochKey, PUBLIC_PARTITION, signKeyExposure, type KeyExposure, type TopicKernel } from '@chronolog/materializer'
 import type { AdmissionEvidence } from '@chronolog/authority'
@@ -1848,7 +1826,7 @@ export class KeyGroups {
       awaitMaterialized: true,
       ...options,
       updates: [{
-        topic: privateReducersTopic(group),
+        topic: controlFamilyTopic('reducers', group),
         input: { imports: pinned, topics: bindings, ...(Object.keys(modules).length > 0 ? { modules } : {}) },
       }],
     })
@@ -1892,7 +1870,7 @@ export class KeyGroups {
    */
   async reanchorGroupMetadata(group: string, rotationId: string): Promise<void> {
     if (!this.#o.privateLog || this.#o.blindHostMode || !this.#o.isAdministrator(this.#self)) return
-    const raw = this.#o.kernel().topic(privateReducersTopic(group))
+    const raw = this.#o.kernel().topic(controlFamilyTopic('reducers', group))
     if (raw !== null && typeof raw === 'object' && !Array.isArray(raw)) {
       const rec = raw as { readonly imports?: Record<string, JsonValue>; readonly topics?: Record<string, JsonValue> }
       const imports = rec.imports && typeof rec.imports === 'object' ? rec.imports : {}
@@ -1901,7 +1879,7 @@ export class KeyGroups {
         const bindings = Object.values(topics) as readonly { readonly module?: string }[]
         const refs = [...Object.values(imports), ...bindings.map(binding => binding.module)]
         const hashes = new Set(refs.flatMap(ref => typeof ref === 'string' ? tryParseCasRef(ref) ?? [] : []))
-        const topic = privateReducersTopic(group)
+        const topic = controlFamilyTopic('reducers', group)
         const updates: TopicUpdate[] = []
         let casNodes: { hash: string; bytes: string }[] = []
         let batchBytes = 0

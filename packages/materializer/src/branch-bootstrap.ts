@@ -1,5 +1,5 @@
 import { bytesToHex, encodeCanonicalCbor, sha256Sync } from '@chronolog/canonical'
-import { assertValidPrivateReducersConfig, assertValidReducersConfig, encodeCanonicalJsonCbor, isControlTopic, isKeyGroupId, normalizeJsonValue, privatePublicationsGroupOf, privateReducersGroupOf, privateSealsGroupOf, selfIdentifiedGroupOf, type ExecutionState, type JsonValue, type LogGenesis, type TopicBinding } from '@chronolog/protocol'
+import { assertValidPrivateReducersConfig, assertValidReducersConfig, encodeCanonicalJsonCbor, isControlTopic, isKeyGroupId, normalizeJsonValue, selfIdentifiedGroupOf, type ExecutionState, type JsonValue, type LogGenesis, type TopicBinding, controlFamilyGroupOf, controlFamilyOf, privateControlFamilyBinding } from '@chronolog/protocol'
 
 /** Encrypted initial state of one branch partition. The immutable genesis commits this descriptor. */
 export interface BranchBootstrapGroup {
@@ -44,20 +44,17 @@ export function branchTopicBindings(topics: Readonly<Record<string, JsonValue>>,
   const bindings: Record<string, TopicBinding> = { ...pub.topics }
   if (!privateLog) return bindings
   for (const [name, raw] of Object.entries(topics)) {
-    const group = privateReducersGroupOf(name)
+    const group = controlFamilyGroupOf('reducers', name)
     if (group === null || raw === null) continue
     const config = assertValidPrivateReducersConfig(raw, pub.imports, group)
     for (const [topic, binding] of Object.entries(config.topics)) if (!Object.hasOwn(bindings, topic)) bindings[topic] = binding
   }
   for (const topic of Object.keys(topics)) {
     if (Object.hasOwn(bindings, topic)) continue
-    const reducers = privateReducersGroupOf(topic), seals = privateSealsGroupOf(topic), publications = privatePublicationsGroupOf(topic)
-    const group = reducers ?? seals ?? publications
-    if (group === null) continue
-    const module = reducers !== null ? 'chronolog/admission' : seals !== null ? 'chronolog/seals' : 'chronolog/publications'
-    if (!Object.hasOwn(pub.imports, module)) continue
-    bindings[topic] = { module, export: reducers !== null ? 'privateReducers' : seals !== null ? 'privateSeals' : 'signedReleases',
-      ...(publications === null ? {} : { config: { contentGroup: group } }), ...(group === 'default' ? {} : { group }) }
+    const family = controlFamilyOf(topic)
+    if (family === null || family.group === null) continue
+    const binding = privateControlFamilyBinding(family.family, family.group, pub.imports)
+    if (binding !== null) bindings[topic] = binding
   }
   return bindings
 }

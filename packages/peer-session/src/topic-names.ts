@@ -9,15 +9,7 @@
  * resolve it (the name stays unbound for it); two held groups binding the same plain name is an
  * error (`TOPIC_AMBIGUOUS`), never a guess.
  */
-import {
-  DEFAULT_KEY_GROUP,
-  isControlTopic,
-  privateGroupTopic,
-  privateReducersGroupOf,
-  privateReducersTopic,
-  selfIdentifiedGroupOf,
-  type JsonValue,
-} from '@chronolog/protocol'
+import { DEFAULT_KEY_GROUP, isControlTopic, privateGroupTopic, selfIdentifiedGroupOf, type JsonValue, controlFamilyTopic, controlFamilyGroupOf } from '@chronolog/protocol'
 
 const PLAIN_NAME = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$/u
 
@@ -54,7 +46,7 @@ function boundIn(topics: TopicSource, configTopic: string, name: string): boolea
 export function groupsBindingName(topics: TopicSource, name: string): string[] {
   const out: string[] = []
   for (const key of namesOf(topics)) {
-    const group = privateReducersGroupOf(key)
+    const group = controlFamilyGroupOf('reducers', key)
     if (group === null || group === DEFAULT_KEY_GROUP) continue
     if (boundIn(topics, key, privateGroupTopic(group, name))) out.push(group)
   }
@@ -64,7 +56,7 @@ export function groupsBindingName(topics: TopicSource, name: string): string[] {
 /** Resolve an application topic name as this replica sees it (see the module comment). */
 export function resolveTopicName(topics: TopicSource, name: string): string {
   if (typeof name !== 'string' || !PLAIN_NAME.test(name) || isControlTopic(name) || selfIdentifiedGroupOf(name) !== null) return name
-  if (hasState(topics, name) || boundIn(topics, '$reducers', name) || boundIn(topics, privateReducersTopic(DEFAULT_KEY_GROUP), name)) return name
+  if (hasState(topics, name) || boundIn(topics, '$reducers', name) || boundIn(topics, controlFamilyTopic('reducers', DEFAULT_KEY_GROUP), name)) return name
   const groups = groupsBindingName(topics, name)
   if (groups.length > 1) throw new Error(`TOPIC_AMBIGUOUS:${name}: key groups ${groups.join(', ')} both define it; address one as g.<group>.${name}`)
   return groups.length === 1 ? privateGroupTopic(groups[0]!, name) : name

@@ -1,6 +1,6 @@
 import { expect, it } from 'vitest'
 import fc from 'fast-check'
-import { createApplicationSession, createLogGenesis, MemoryBytesStore, openApplicationDevice, privatePublicationsTopic } from '@chronolog/peer-session'
+import { createApplicationSession, createLogGenesis, MemoryBytesStore, openApplicationDevice, controlFamilyTopic, DEFAULT_KEY_GROUP } from '@chronolog/peer-session'
 
 it('applies signed host path reservations to public and private releases at the first component', async () => {
   for (const reservedPathRoots of [[], ['api', '~*']]) {
@@ -17,7 +17,7 @@ it('applies signed host path reservations to public and private releases at the 
         const reserved = !nested && reservedPathRoots.length > 0 && (root === 'api' || root.startsWith('~'))
         for (const privateRelease of [true, false]) {
           const result = await session.simulate({ visibility: privateRelease ? 'encrypted' : 'public', updates: [{
-            topic: privateRelease ? privatePublicationsTopic() : '$publications',
+            topic: privateRelease ? controlFamilyTopic('publications', DEFAULT_KEY_GROUP) : '$publications',
             input: { action: 'publish', entry: path, treeRoot: 'cas:sha256-' + 'b'.repeat(64),
               files: [{ path, hash: 'a'.repeat(64), size: 1, type: 'text/plain', ...(privateRelease ? { content: { ...content } } : {}) }] },
           }] })

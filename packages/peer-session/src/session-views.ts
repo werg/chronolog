@@ -8,15 +8,7 @@ import type { ContentAddressedStore } from '@chronolog/records'
 import type { KernelReadView } from '../../materializer/src/kernel.js'
 import { check, checkedApplicationInputSchema, validateApplicationDescription, type ApplicationDescription } from '@chronolog/authority'
 import { allExecutionView, executionReceipt, executionTopicHead, type EmittedKernelEvent, type KernelMaterializeResult, type KernelOperationInput, type SpeculativeKernelView, type TopicKernel } from '@chronolog/materializer'
-import {
-  isApplicationTopic,
-  isControlTopic,
-  normalizeJsonValue,
-  privatePublicationsGroupOf,
-  privateReducersGroupOf,
-  privateSealsGroupOf,
-  type JsonValue,
-} from '@chronolog/protocol'
+import { isApplicationTopic, isControlTopic, normalizeJsonValue, type JsonValue, controlFamilyOf } from '@chronolog/protocol'
 import {
   APPLICATION_EVENT_CURSOR_LIMIT,
   type ApplicationEvent,
@@ -185,7 +177,7 @@ export async function routeNamed(
 ): Promise<{ readonly topic: string; readonly body: JsonValue } | null> {
   const topics = kernel.allReducerTopics()
   name = resolveTopicName(kernel, name)
-  if (Object.hasOwn(topics, name) || privateReducersGroupOf(name) !== null || privateSealsGroupOf(name) !== null || privatePublicationsGroupOf(name) !== null) {
+  if (Object.hasOwn(topics, name) || controlFamilyOf(name) !== null) {
     return { topic: name, body: normalizeJsonValue(input) }
   }
   const appTopics = applicationReducerTopics(kernel)

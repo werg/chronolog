@@ -5,26 +5,7 @@
  */
 import { bytesToHex } from '@chronolog/canonical'
 import { check } from '@chronolog/authority'
-import {
-  assertValidPrivateReducersConfig,
-  assertValidReducersConfig,
-  canonicalJson,
-  compareOperationOrder,
-  decodeLogGenesis,
-  decodeSignedOperation,
-  encodeEncryptedEnvelope,
-  encodeSignedOperation,
-  isApplicationTopic,
-  isControlTopic,
-  normalizeSealsState,
-  privateReducersGroupOf,
-  privateSealsTopic,
-  selfIdentifiedGroupOf,
-  verifyBranchOrigin,
-  verifySignedOperation,
-  type JsonValue,
-  type LogGenesis,
-} from '@chronolog/protocol'
+import { assertValidPrivateReducersConfig, assertValidReducersConfig, canonicalJson, compareOperationOrder, decodeLogGenesis, decodeSignedOperation, encodeEncryptedEnvelope, encodeSignedOperation, isApplicationTopic, isControlTopic, normalizeSealsState, selfIdentifiedGroupOf, verifyBranchOrigin, verifySignedOperation, type JsonValue, type LogGenesis, controlFamilyTopic, controlFamilyGroupOf } from '@chronolog/protocol'
 import {
   collectReducerModuleImports,
   putReplayHistory,
@@ -195,7 +176,7 @@ export class SessionBranches {
         // public $reducers. A supplied destination binding wins; a control-only destination
         // may inherit the selected binding in its encrypted group registry.
         if (origin.privateLog) for (const [name, raw] of Object.entries(snapshot.topics)) {
-          const group = privateReducersGroupOf(name)
+          const group = controlFamilyGroupOf('reducers', name)
           if (group === null || raw === null) continue
           const source = assertValidPrivateReducersConfig(raw, sourceConfig.imports, group)
           const inherited = Object.fromEntries(selected.filter(topic => !options.removeTopics?.includes(topic) && source.topics[topic] !== undefined && originBindings[topic] === undefined)
@@ -205,7 +186,7 @@ export class SessionBranches {
           topics[name] = { ...source, ...destination, imports: { ...source.imports, ...destination?.imports },
             topics: { ...inherited, ...destination?.topics } } as unknown as JsonValue
           inheritedMetadata.add(name)
-          const sealsName = privateSealsTopic(group)
+          const sealsName = controlFamilyTopic('seals', group)
           if (snapshot.topics[sealsName] !== undefined && topics[sealsName] === undefined) {
             const seals = normalizeSealsState(snapshot.topics[sealsName])
             topics[sealsName] = { reducers: Object.fromEntries(Object.entries(seals.reducers).filter(([topic]) => Object.hasOwn(inherited, topic))),
@@ -227,7 +208,7 @@ export class SessionBranches {
         const closure = await collectReducerModuleImports(config, Object.keys(config.topics), this.#d.cas, this.#d.sandboxOptions)
         const privateRoots = new Set<string>(), publicImports = { ...closure.imports }
         if (origin.privateLog) for (const [name, raw] of Object.entries(topics)) {
-          const group = privateReducersGroupOf(name)
+          const group = controlFamilyGroupOf('reducers', name)
           if (group === null || raw === null) continue
           const privateConfig = assertValidPrivateReducersConfig(raw, config.imports, group)
           const bindings = Object.fromEntries(Object.entries(privateConfig.topics).filter(([topic]) => !options.removeTopics?.includes(topic)))

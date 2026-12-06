@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import fc from 'fast-check'
 import { branchBootstrapGroups, verifyBranchInitialState } from '@chronolog/materializer/branch-bootstrap'
-import { assertValidPrivateReducersConfig, assertValidReducersConfig, privateGroupTopic, privateReducersTopic, privateSealsTopic } from '@chronolog/protocol'
+import { assertValidPrivateReducersConfig, assertValidReducersConfig, privateGroupTopic, controlFamilyTopic } from '@chronolog/protocol'
 import { ContentAddressedStore, MemoryBytesStore, parseCasRef } from '@chronolog/records'
 import { createApplicationSession, createLogGenesis, openApplicationDevice } from '@chronolog/peer-session'
 import { openBranchInitialState } from '../../peer-session/src/branches.js'
@@ -38,7 +38,7 @@ describe('private branch projection security island', () => {
         expect((await seal.materialized()).outcome).toBe('accepted')
       }
       const sourcePublic = assertValidReducersConfig(parent.topic('$reducers'))
-      const configs = groups.map(group => assertValidPrivateReducersConfig(parent.topic(privateReducersTopic(group)), sourcePublic.imports, group))
+      const configs = groups.map(group => assertValidPrivateReducersConfig(parent.topic(controlFamilyTopic('reducers', group)), sourcePublic.imports, group))
       const moduleHashes = modules.map((module, index) => parseCasRef(configs[Math.floor(index / 2)]!.imports[module]!))
       const destination = await createLogGenesis({ creator, privateLog: true, enableBranches: true })
       await fc.assert(fc.asyncProperty(fc.subarray([0, 1, 2, 3]), fc.boolean(), fc.subarray(groups), async (selection, suppliedOrigin, readable) => {
@@ -67,7 +67,7 @@ describe('private branch projection security island', () => {
         }
         for (let groupIndex = 0; groupIndex < groups.length; groupIndex++) {
           const group = groups[groupIndex]!, chosen = selection.filter(index => Math.floor(index / 2) === groupIndex).map(index => names[index]!).sort()
-          const registry = privateReducersTopic(group), seals = privateSealsTopic(group)
+          const registry = controlFamilyTopic('reducers', group), seals = controlFamilyTopic('seals', group)
           if (chosen.length === 0) {
             expect(all.topics[registry]).toBeUndefined()
             expect(all.topics[seals]).toBeUndefined()
