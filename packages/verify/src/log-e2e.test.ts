@@ -709,7 +709,7 @@ describe('Phase 3 Redesign E2E Acceptance Suite (Workstreams d, e, k)', () => {
     })
 
     // Subscribe ProjectLog to TeamHome's `members` export via push delivery
-    projectSession.subscribeToForeignExport({
+    await projectSession.subscribeToForeignExport({
       sourceHost: host,
       sourceLogId: teamHomeGenesis.logId,
       sourceDomain: 'directory',

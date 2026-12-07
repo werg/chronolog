@@ -2911,7 +2911,7 @@ export interface ProcessedNoticeReport {
 }
 
 export interface ForeignExportSubscription {
-  readonly sourceHost: LogService
+  readonly sourceHost: LogServiceApi
   readonly sourceLogId: string
   readonly sourceDomain: string
   readonly viewName: string
@@ -3950,19 +3950,19 @@ export class LogSession {
 
   // --- Cross-Log Export/Import Push Delivery with Exact Committed Dependency Cuts (§8.2) ---
 
-  subscribeToForeignExport(params: {
-    readonly sourceHost: LogService
+  async subscribeToForeignExport(params: {
+    readonly sourceHost: LogServiceApi
     readonly sourceLogId: string
     readonly sourceDomain: string
     readonly viewName: string
     readonly localAlias: string
     readonly trustedClaimers?: ReadonlySet<string>
-  }): ForeignExportSubscription {
-    const sourceGenesis = params.sourceHost.genesisOf(params.sourceLogId)
+  }): Promise<ForeignExportSubscription> {
+    const sourceGenesis = await params.sourceHost.genesisOf(params.sourceLogId)
     if (sourceGenesis.logId !== params.sourceLogId || computeGenesisLogId(sourceGenesis) !== params.sourceLogId) {
       throw new Error('FOREIGN_SOURCE_GENESIS_MISMATCH')
     }
-    const sub = params.sourceHost.registerSubscription(
+    const sub = await params.sourceHost.registerSubscription(
       this.#request('subscribe', params.sourceLogId, {
         group: `export:${params.viewName}`,
         opaqueTags: [],
@@ -3999,7 +3999,7 @@ export class LogSession {
     const sub = this.#foreignSubscriptions.get(localAlias)
     if (!sub) throw new Error(`FOREIGN_SUBSCRIPTION_NOT_FOUND:${localAlias}`)
 
-    const wakeups = sub.sourceHost.deliverNotices(this.#request('deliver_notices', sub.sourceLogId, { consume: true }))
+    const wakeups = await sub.sourceHost.deliverNotices(this.#request('deliver_notices', sub.sourceLogId, { consume: true }))
     const latestPos = wakeups.length > 0 ? wakeups[wakeups.length - 1]!.position : undefined
 
     const bundle = await sub.sourceHost.proveExportedViewLookup(
