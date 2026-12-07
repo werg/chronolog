@@ -48,6 +48,7 @@ import {
   encodeEnvelopeOuterPayload,
   encodeKernelCbor,
   verifyEnvelopeOuter,
+  verifyStatementSignature,
   encodeSignedFact,
   flowRulePermitsRead,
   NegentropyReconciler,
@@ -538,7 +539,11 @@ export interface ForkOriginMetadata {
 
 export interface RedesignLogGenesis {
   readonly v: 3
+  /** Hash of every other genesis field (`computeGenesisLogId`): the log id commits to them all. */
   readonly logId: string
+  readonly nonce: string
+  /** Sequencer of the authority domain's first contract; its statements carry the can root. */
+  readonly sequencerPublicKeyHex: string
   readonly creatorPublicKeyHex: string
   readonly createdAtMs: number
   readonly admissionPreset: 'attestedAdmission' | 'openAdmission'
@@ -721,6 +726,30 @@ interface HostLogState {
   deleted: boolean
 }
 
+/** A log's id: the hash of its whole genesis, so no field can be swapped under the same id. */
+export function computeGenesisLogId(genesis: Omit<RedesignLogGenesis, 'logId'> | RedesignLogGenesis): string {
+  const { logId: _ignored, ...body } = genesis as RedesignLogGenesis
+  return bytesToHex(sha256Sync(concatBytes(utf8('chronolog/genesis/v3:'), encodeKernelCbor(body))))
+}
+
+/**
+ * Check that `authorityRoot` is the can-index root named by a statement of this log's authority
+ * domain, signed by the genesis sequencer. A thin client checks this before trusting any proof
+ * against the root.
+ */
+export function verifyAuthorityBinding(
+  genesis: RedesignLogGenesis,
+  statement: SettlementStatement,
+  authorityRoot: string,
+): boolean {
+  if (computeGenesisLogId(genesis) !== genesis.logId) return false
+  if (statement.log !== genesis.logId || statement.domain !== 'authority') return false
+  if (statement.context?.['authorityRoot'] !== authorityRoot) return false
+  return statement.signatures.some(
+    sig => bytesToHex(sig.signer) === genesis.sequencerPublicKeyHex && verifyStatementSignature(statement, sig),
+  )
+}
+
 function authorityGenesisOf(genesis: RedesignLogGenesis): AuthorityGenesis {
   return {
     logId: genesis.logId,
@@ -806,23 +835,10 @@ export class RedesignHostService {
     const domains: readonly DomainSpec[] = options.domains ?? [
       { domain: 'public', label: 'public', isDefaultDomain: true, topics: ['app'], order: 'authored' },
     ]
-    const nonce = globalThis.crypto.getRandomValues(new Uint8Array(16))
-    const logId = bytesToHex(
-      sha256Sync(
-        encodeKernelCbor({
-          v: 3,
-          creator: options.creator.publicKeyHex,
-          createdAtMs,
-          domains,
-          origin: options.origin ?? null,
-          nonce,
-        }),
-      ),
-    )
-
-    const genesis: RedesignLogGenesis = {
+    const body: Omit<RedesignLogGenesis, 'logId'> = {
       v: 3,
-      logId,
+      nonce: bytesToHex(globalThis.crypto.getRandomValues(new Uint8Array(16))),
+      sequencerPublicKeyHex: this.identity.publicKeyHex,
       creatorPublicKeyHex: options.creator.publicKeyHex,
       createdAtMs,
       admissionPreset: options.admissionPreset ?? 'attestedAdmission',
@@ -837,6 +853,8 @@ export class RedesignHostService {
       ...(options.ingressRateLimit !== undefined ? { ingressRateLimit: options.ingressRateLimit } : {}),
       ...(options.origin !== undefined ? { origin: options.origin } : {}),
     }
+    const logId = computeGenesisLogId(body)
+    const genesis: RedesignLogGenesis = { ...body, logId }
 
     const domainMap = new Map<string, HostDomainRuntime>()
     // Authority domain always exists with arrival order
@@ -1291,6 +1309,7 @@ export class RedesignHostService {
         readonly ok: true
         readonly authorityHeight: number
         readonly authorityRoot: string
+        readonly authorityStatement: SettlementStatement
         readonly principalProof: ProllyProof
         readonly lockboxes: readonly GroupLockbox[]
       }
@@ -1309,10 +1328,12 @@ export class RedesignHostService {
       utf8(`can:${deviceHex}:read:${logId}`),
     )
     const deviceLockboxes = this.#collectLockboxesForPrincipal(log, deviceHex)
+    const authStatements = log.domains.get(AUTHORITY_DOMAIN)!.statements
     return {
       ok: true,
       authorityHeight: res.authorityHeight,
       authorityRoot: res.authorityRoot,
+      authorityStatement: authStatements[authStatements.length - 1]!,
       principalProof,
       lockboxes: deviceLockboxes,
     }
@@ -2578,7 +2599,10 @@ export class RedesignSession {
     this.#lastBootResponse = response
 
     let principalProofVerified = false
-    if (response.authenticated && response.principalProof !== null) {
+    const rootBound =
+      response.genesis.logId === this.logId &&
+      verifyAuthorityBinding(response.genesis, response.authorityStatement, response.authorityRoot)
+    if (rootBound && response.authenticated && response.principalProof !== null) {
       const verified = verifyProllyProof(response.authorityRoot, response.principalProof, {
         expectedKey: utf8(`can:${this.identity.publicKeyHex}:read:${this.logId}`),
         expectedKeyMode: 'hash-keyed',
@@ -2653,6 +2677,12 @@ export class RedesignSession {
     if (!res.ok) {
       return { ok: false, principalProofVerified: false, unwrappedLockboxCount: 0, reason: res.reason }
     }
+    // The root counts only when a statement signed by the genesis sequencer names it.
+    const genesis = this.#lastBootResponse?.genesis
+    const rootBound =
+      genesis !== undefined &&
+      genesis.logId === this.logId &&
+      verifyAuthorityBinding(genesis, res.authorityStatement, res.authorityRoot)
     const verified = verifyProllyProof(res.authorityRoot, res.principalProof, {
       expectedKey: utf8(`can:${this.identity.publicKeyHex}:read:${this.logId}`),
     })
@@ -2664,7 +2694,7 @@ export class RedesignSession {
     }
     return {
       ok: true,
-      principalProofVerified: verified.valid && verified.kind === 'inclusion',
+      principalProofVerified: rootBound && verified.valid && verified.kind === 'inclusion',
       unwrappedLockboxCount: unwrapped,
     }
   }

@@ -16,6 +16,7 @@ import {
   generateEpochKey,
   RedesignHostService,
   signMailboxRegistration,
+  verifyAuthorityBinding,
 } from './redesign-session.js'
 import type { RedesignPrincipalIdentity } from './redesign-session.js'
 
@@ -182,6 +183,15 @@ describe('host sequencing of authority facts', () => {
     expect(boot.authorityStatement.context?.['authorityRoot']).toBe(boot.authorityRoot)
     expect(boot.authorityStatement.from).toBe(1)
     expect(boot.authorityStatement.to).toBe(1)
+
+    // A thin client accepts the root only from the genesis sequencer's statement for this genesis
+    expect(verifyAuthorityBinding(boot.genesis, boot.authorityStatement, boot.authorityRoot)).toBe(true)
+    expect(verifyAuthorityBinding(boot.genesis, boot.authorityStatement, '0'.repeat(64))).toBe(false)
+    const swapped = { ...boot.genesis, trustedIssuers: [writer.publicKeyHex] }
+    expect(verifyAuthorityBinding(swapped, boot.authorityStatement, boot.authorityRoot)).toBe(false)
+    const otherHost = new RedesignHostService()
+    const impostor = { ...boot.genesis, sequencerPublicKeyHex: otherHost.identity.publicKeyHex }
+    expect(verifyAuthorityBinding(impostor, boot.authorityStatement, boot.authorityRoot)).toBe(false)
   })
 })
 
