@@ -637,7 +637,7 @@ export interface LogSessionTestHandle {
     readonly input?: unknown
     readonly as?: string | number
     readonly authorTimeMs?: number
-  }): void
+  }): Promise<void>
   sync(as?: string | number): Promise<void>
   syncAll(): Promise<void>
   state<T = unknown>(domain: string, topic: string, as?: string | number): T
@@ -794,8 +794,8 @@ export async function createLogSessionTest(options: CreateLogSessionTestOptions)
     privateGroupId,
     peers,
     peer: resolvePeer,
-    command(cmd) {
-      resolvePeer(cmd.as).session.authorCommand({
+    async command(cmd) {
+      await resolvePeer(cmd.as).session.authorCommand({
         domain: cmd.domain,
         topic: cmd.topic,
         command: cmd.command,

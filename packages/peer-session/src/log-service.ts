@@ -34,6 +34,8 @@ export {
   sealGroupLockbox,
   verifyAuthorityBinding,
   verifyGroupEpochProof,
+  // Topics bound on-log to pinned modules, and the authority a participant folds itself
+  LOG_SERVICE_CONTENT_BATCH_BYTES,
   // Handing a log to another sequencer
   createTakeover,
   signTakeover,
@@ -47,6 +49,8 @@ export {
   type LogExportPage,
   type TransferredCasNode,
 } from './log-session.js'
+export { ModulePrograms, createModuleProgram, DEFAULT_PROGRAM_BUILTINS, ProgramRejectedError, type ModuleProgram } from './log-programs.js'
+export { LogAuthorityView, authorityGenesisAtEpoch, type AuthorityAt } from './log-authority-view.js'
 export {
   sequencerChainOf,
   signHostRequest,

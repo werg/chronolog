@@ -176,7 +176,7 @@ describe('@chronolog/kernel consensus takeover fences, fold upgrades, fuel hooks
     if (rollbackRes.status === 'rejected') expect(rollbackRes.reason).toBe('COMMITTEE_CERTIFIED_PREFIX_PROTECTED')
   })
 
-  it('executes atomic reducer upgrade + verify rollback, sovereign FeePolicyHook on out-of-gas, cross_domain_write isolation, offline local fork, and 3-way row merge', () => {
+  it('executes atomic reducer upgrade + verify rollback, sovereign FeePolicyHook on out-of-gas, cross_domain_write isolation, offline local fork, and 3-way row merge', async () => {
     const alice = makeId('fold-alice')
     const v1Hash = bytesToHex(sha256Sync(utf8('prog:v1')))
     const v2BadHash = bytesToHex(sha256Sync(utf8('prog:v2-bad')))
@@ -260,7 +260,7 @@ describe('@chronolog/kernel consensus takeover fences, fold upgrades, fuel hooks
       },
       alice.seed,
     )
-    const badUpRes = engine.applyBatch({ facts: [badUpFact], authorityPosition: 1, authority: oracle, statementTimeMs: 100, isSettled: true, height: 1 })
+    const badUpRes = await engine.applyBatch({ facts: [badUpFact], authorityPosition: 1, authority: oracle, statementTimeMs: 100, isSettled: true, height: 1 })
     expect(badUpRes.outcomes[0]?.status).toBe('rejected')
     expect(engine.getBinding('notes')).toBe(v1Hash)
     expect((engine.getTopicState('notes') as { version: number }).version).toBe(1)
@@ -273,7 +273,7 @@ describe('@chronolog/kernel consensus takeover fences, fold upgrades, fuel hooks
       },
       alice.seed,
     )
-    const goodUpRes = engine.applyBatch({ facts: [goodUpFact], authorityPosition: 2, authority: oracle, statementTimeMs: 200, isSettled: true, height: 2 })
+    const goodUpRes = await engine.applyBatch({ facts: [goodUpFact], authorityPosition: 2, authority: oracle, statementTimeMs: 200, isSettled: true, height: 2 })
     expect(goodUpRes.outcomes[0]?.status).toBe('accepted')
     expect(engine.getBinding('notes')).toBe(v2GoodHash)
     expect((engine.getTopicState('notes') as { version: number }).version).toBe(2)
@@ -286,7 +286,7 @@ describe('@chronolog/kernel consensus takeover fences, fold upgrades, fuel hooks
       },
       alice.seed,
     )
-    const oomRes = engine.applyBatch({ facts: [oomFact], authorityPosition: 3, authority: oracle, statementTimeMs: 300, isSettled: true, height: 3 })
+    const oomRes = await engine.applyBatch({ facts: [oomFact], authorityPosition: 3, authority: oracle, statementTimeMs: 300, isSettled: true, height: 3 })
     expect(oomRes.outcomes[0]?.status).toBe('fuel_exhausted')
     expect(oomRes.outcomes[0]?.totalFuel).toBe(500)
     expect(engine.getOutcome(computeFactId(oomFact), 0)?.usage.pageWrites).toBe(100)
@@ -301,7 +301,7 @@ describe('@chronolog/kernel consensus takeover fences, fold upgrades, fuel hooks
       },
       alice.seed,
     )
-    engine.applyBatch({ facts: [offlineWrite], authorityPosition: 3, authority: oracle, statementTimeMs: 400, isSettled: false })
+    await engine.applyBatch({ facts: [offlineWrite], authorityPosition: 3, authority: oracle, statementTimeMs: 400, isSettled: false })
     const sim = engine.fork({ parentLogId: LOG_ID, scope: 'log', lifetime: 'in-memory', baseCut: 'local', following: 'none' })
     expect(sim.descriptor.provisional).toBe(true)
     expect((sim.engine.getTopicState('notes') as { items: string[] }).items).toEqual(['a', 'offline-draft'])
@@ -317,12 +317,12 @@ describe('@chronolog/kernel consensus takeover fences, fold upgrades, fuel hooks
       },
       alice.seed,
     )
-    expect(() =>
+    await expect(
       engine.applyBatch({
         facts: [crossFact], authorityPosition: 3, authority: oracle, statementTimeMs: 500, isSettled: false,
         topicDomainLookup: t => (t === 'ledger' ? 'ledger-domain' : 'default'),
       }),
-    ).toThrow(CrossDomainWriteError)
+    ).rejects.toThrow(CrossDomainWriteError)
 
     // 6. Dolt-style 3-way row state merge
     const base = new Map([['k1', { v: 1 }], ['k2', { v: 2 }], ['k3', { v: 3 }]])

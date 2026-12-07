@@ -688,7 +688,7 @@ async function benchBootCatchupAndNegentropy() {
   const REAL_ENTRIES = 200
   const CP_HEIGHT = 100
   for (let i = 0; i < REAL_ENTRIES; i++) {
-    aliceS.authorCommand({
+    await aliceS.authorCommand({
       domain: 'app',
       topic: 'counter',
       command: 'inc',
@@ -802,7 +802,7 @@ async function benchBootCatchupAndNegentropy() {
   })
   cpEngine.registerProgram(counterProg)
   cpEngine.bindInitial('counter', counterProg.hash, CHECKPOINT_AT)
-  cpEngine.applyBatch({
+  await cpEngine.applyBatch({
     facts: all10kFacts.slice(CHECKPOINT_AT),
     authorityPosition: CHECKPOINT_AT,
     authority: oracle,
@@ -824,7 +824,7 @@ async function benchBootCatchupAndNegentropy() {
   })
   fullEngine.registerProgram(counterProg)
   fullEngine.bindInitial('counter', counterProg.hash, 0)
-  fullEngine.applyBatch({
+  await fullEngine.applyBatch({
     facts: all10kFacts,
     authorityPosition: 0,
     authority: oracle,
@@ -1131,7 +1131,7 @@ async function benchFuelAndDomainFold() {
   }
 
   const tOps0 = performance.now()
-  const cmdRes = engine.applyBatch({
+  const cmdRes = await engine.applyBatch({
     facts: cmdFacts,
     authorityPosition: 1,
     authority: oracle,
@@ -1175,7 +1175,7 @@ async function benchFuelAndDomainFold() {
   }
 
   const tUp0 = performance.now()
-  const upRes = engine.applyBatch({
+  const upRes = await engine.applyBatch({
     facts: upFacts,
     authorityPosition: 2,
     authority: oracle,

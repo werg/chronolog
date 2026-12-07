@@ -32,6 +32,32 @@ export const AUTHORITY_DOMAIN = 'authority' as const
 
 export type AuthorityRole = 'owner' | 'admin' | 'writer' | 'reader'
 const ROLES: ReadonlySet<string> = new Set(['owner', 'admin', 'writer', 'reader'])
+/** Capabilities a seal can freeze. */
+export type SealableAction = 'bind'
+const SEALABLE: ReadonlySet<string> = new Set(['bind'])
+const MODULE_REF = /^cas:sha256-[0-9a-f]{64}$/u
+
+/** A topic's on-log program binding. */
+export interface BindRegister {
+  readonly topic: string
+  readonly domain: string
+  readonly module: string
+  readonly exportName: string
+  readonly imports: Readonly<Record<string, string>>
+  readonly builtins: Readonly<Record<string, string>>
+  readonly initialState: unknown
+  /** The program's identity: the hash of its module, export, imports and builtins. */
+  readonly programHash: string
+}
+
+/** The program hash a binding names: equal bindings run the same program. */
+export function bindingProgramHash(b: Pick<BindRegister, 'module' | 'exportName' | 'imports' | 'builtins'>): string {
+  const sorted = (r: Readonly<Record<string, string>>): [string, string][] => Object.entries(r).sort(([a], [b2]) => (a < b2 ? -1 : a > b2 ? 1 : 0))
+  return bytesToHex(sha256Sync(encodeKernelCbor(['chronolog/bind/v1', b.module, b.exportName, sorted(b.imports), sorted(b.builtins)])))
+}
+
+const isStringRecord = (v: unknown): v is Record<string, string> =>
+  v !== null && typeof v === 'object' && !Array.isArray(v) && Object.values(v).every(x => typeof x === 'string')
 const STRONG_ROLES: ReadonlySet<string> = new Set(['owner', 'admin'])
 
 export type AdmissionPreset = 'attestedAdmission' | 'openAdmission'
@@ -150,6 +176,26 @@ export type AuthorityAssertion =
       /** The source log's sequencer takeovers since the import's sequencer, oldest first. */
       readonly takeovers?: readonly SequencerTakeover[]
     }
+  /**
+   * Bind `topic` in `domain` to a pinned program (needs `bind`; refused once `bind` on the topic is
+   * sealed). `module` is a content address (`cas:sha256-<hex>`) resolved against `imports`;
+   * `initialState` is the topic's state before its first command.
+   */
+  | {
+      readonly relation: 'bind'
+      readonly topic: string
+      readonly domain: string
+      readonly module: string
+      readonly exportName: string
+      readonly imports: Readonly<Record<string, string>>
+      readonly builtins: Readonly<Record<string, string>>
+      readonly initialState: unknown
+    }
+  /**
+   * Seal a capability on a resource for good (needs `admin`): `bind` on a topic freezes its
+   * program, so no later `bind` or `upgrade` of it is accepted. Seals are never lifted.
+   */
+  | { readonly relation: 'seal'; readonly action: SealableAction; readonly resource: string }
   /** Report a notice whose tags do not match its pinned notification view (needs `read`). */
   | { readonly relation: 'bad_notice'; readonly group: string; readonly senderHex: string; readonly factHash: string; readonly viewHash: string }
   /** Confirm a reported bad notice after recomputing it (needs `read`). */
@@ -188,6 +234,14 @@ function assertionToPart(a: AuthorityAssertion): FactPart {
           a.takeovers === undefined || a.takeovers.length === 0 ? '' : bytesToHex(encodeKernelCbor(a.takeovers)),
         ],
       }
+    case 'bind':
+      return {
+        kind: 'assertion',
+        relation: 'bind',
+        tuple: [a.topic, a.domain, a.module, a.exportName, bytesToHex(encodeKernelCbor({ imports: a.imports, builtins: a.builtins, initialState: a.initialState ?? null }))],
+      }
+    case 'seal':
+      return { kind: 'assertion', relation: 'seal', tuple: [a.action, a.resource] }
     case 'bad_notice':
       return { kind: 'assertion', relation: 'bad_notice', tuple: [a.group, a.senderHex, a.factHash, a.viewHash] }
     case 'bad_notice_confirm':
@@ -256,6 +310,28 @@ export function partToAssertion(part: FactPart): AuthorityAssertion | null {
       } catch {
         return null
       }
+    case 'bind': {
+      if (t.length !== 5 || !isStr(t[0]) || !isStr(t[1]) || !isStr(t[2]) || !MODULE_REF.test(t[2]) || !isStr(t[3]) || !isStr(t[4])) return null
+      try {
+        const rest = decodeKernelCbor(hexToBytes(t[4])) as { imports?: unknown; builtins?: unknown; initialState?: unknown }
+        if (!isStringRecord(rest.imports) || !isStringRecord(rest.builtins)) return null
+        return {
+          relation: 'bind',
+          topic: t[0],
+          domain: t[1],
+          module: t[2],
+          exportName: t[3],
+          imports: rest.imports,
+          builtins: rest.builtins,
+          initialState: rest.initialState ?? null,
+        }
+      } catch {
+        return null
+      }
+    }
+    case 'seal':
+      if (t.length !== 2 || !isStr(t[0]) || !SEALABLE.has(t[0]) || !isStr(t[1])) return null
+      return { relation: 'seal', action: t[0] as SealableAction, resource: t[1] }
     case 'bad_notice':
       if (t.length !== 4 || !t.every(isStr)) return null
       return {
@@ -606,6 +682,8 @@ export interface AuthorityRegistersRecord {
   readonly imports: ReadonlyMap<string, ImportRegister>
   readonly badNotices: ReadonlyMap<string, BadNoticeRecord>
   readonly badNoticeConfirms: ReadonlyMap<string, BadNoticeRecord>
+  readonly bindings?: ReadonlyMap<string, BindRegister>
+  readonly seals?: ReadonlySet<string>
 }
 
 export class AuthorityRegisters {
@@ -622,6 +700,14 @@ export class AuthorityRegisters {
   /** Bad-notice evidence, keyed `${group}|${sender}|${factHash}|${reporter}`. */
   readonly badNotices = new Map<string, BadNoticeRecord>()
   readonly badNoticeConfirms = new Map<string, BadNoticeRecord>()
+  /** On-log program bindings by topic. */
+  readonly bindings = new Map<string, BindRegister>()
+  /** Seals, as `${action}:${resource}`; never removed. */
+  readonly seals = new Set<string>()
+
+  isSealed(action: string, resource: string): boolean {
+    return this.seals.has(`${action}:${resource}`)
+  }
 
   static initial(genesis: AuthorityGenesis): AuthorityRegisters {
     const r = new AuthorityRegisters()
@@ -647,6 +733,8 @@ export class AuthorityRegisters {
     for (const [k, v] of this.imports) r.imports.set(k, v)
     for (const [k, v] of this.badNotices) r.badNotices.set(k, v)
     for (const [k, v] of this.badNoticeConfirms) r.badNoticeConfirms.set(k, v)
+    for (const [k, v] of this.bindings) r.bindings.set(k, v)
+    for (const v of this.seals) r.seals.add(v)
     return r
   }
 
@@ -663,6 +751,8 @@ export class AuthorityRegisters {
       imports: this.imports,
       badNotices: this.badNotices,
       badNoticeConfirms: this.badNoticeConfirms,
+      bindings: this.bindings,
+      seals: this.seals,
     }
   }
 
@@ -678,6 +768,8 @@ export class AuthorityRegisters {
     for (const [k, v] of record.imports) r.imports.set(k, v)
     for (const [k, v] of record.badNotices) r.badNotices.set(k, v)
     for (const [k, v] of record.badNoticeConfirms) r.badNoticeConfirms.set(k, v)
+    for (const [k, v] of record.bindings ?? []) r.bindings.set(k, v)
+    for (const v of record.seals ?? []) r.seals.add(v)
     return r
   }
 
@@ -759,6 +851,7 @@ export type AuthorityRejection =
   | 'AUTHORITY_ATTESTATION_INVALID'
   | 'AUTHORITY_SELF_ADMISSION_REJECTED'
   | 'AUTHORITY_OPEN_ROLE_REJECTED'
+  | 'AUTHORITY_SEALED'
 
 export type AuthorityApplyResult =
   | { readonly ok: true; readonly registers: AuthorityRegisters; readonly evaluation: ReferenceResult }
@@ -952,6 +1045,30 @@ export function applyAuthorityFact(
         })
         break
       }
+      case 'bind': {
+        if (!has('bind')) return reject('AUTHORITY_UNAUTHORIZED', 'binding a topic needs bind')
+        if (next.isSealed('bind', a.topic)) return reject('AUTHORITY_SEALED', `bind on ${a.topic} is sealed`)
+        const bound = next.bindings.get(a.topic)
+        if (bound !== undefined && bound.domain !== a.domain) {
+          return reject('AUTHORITY_MALFORMED', `${a.topic} is bound in domain ${bound.domain}`)
+        }
+        next.bindings.set(a.topic, {
+          topic: a.topic,
+          domain: a.domain,
+          module: a.module,
+          exportName: a.exportName,
+          imports: a.imports,
+          builtins: a.builtins,
+          initialState: a.initialState,
+          programHash: bindingProgramHash(a),
+        })
+        break
+      }
+      case 'seal': {
+        if (!has('admin')) return reject('AUTHORITY_UNAUTHORIZED', 'sealing needs admin')
+        next.seals.add(`${a.action}:${a.resource}`)
+        break
+      }
       case 'bad_notice':
       case 'bad_notice_confirm': {
         if (!has('read')) return reject('AUTHORITY_UNAUTHORIZED', 'reporting a notice needs read')
@@ -1029,6 +1146,7 @@ export type HostRequestAction =
   | 'publish_export'
   | 'delete_log'
   | 'export_log'
+  | 'put_content'
 
 export interface SignedHostRequest<B = unknown> {
   readonly action: HostRequestAction

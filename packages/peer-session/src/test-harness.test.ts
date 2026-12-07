@@ -170,8 +170,8 @@ describe('@chronolog/peer-session/testing consumer harness', () => {
         { domain: 'private', topic: 'notes', programHash, initialState: [] },
       ],
     })
-    t.command({ domain: 'public', topic: 'feed', command: 'add', input: { text: 'hello' }, as: 'alice', authorTimeMs: 1_700_000_005_000 })
-    t.command({ domain: 'private', topic: 'notes', command: 'add', input: { text: 'secret' }, as: 'bob', authorTimeMs: 1_700_000_006_000 })
+    await t.command({ domain: 'public', topic: 'feed', command: 'add', input: { text: 'hello' }, as: 'alice', authorTimeMs: 1_700_000_005_000 })
+    await t.command({ domain: 'private', topic: 'notes', command: 'add', input: { text: 'secret' }, as: 'bob', authorTimeMs: 1_700_000_006_000 })
     await t.syncAll()
     expect(t.assertConverged<string[]>('public', 'feed')).toEqual(['hello'])
     expect(t.assertConverged<string[]>('private', 'notes')).toEqual(['secret'])

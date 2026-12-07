@@ -1649,12 +1649,12 @@ describe('Adversarial Chaos & Property-Fuzz Verification Suite', () => {
 
         for (let i = 0; i < off1Count; i += 1) {
           const text = `t${trial}-off1-w${i}`
-          off1S.authorCommand({ domain: 'team', topic: 'notes', command: 'add', input: { text }, authorTimeMs: (logicalTime += 100) })
+          await off1S.authorCommand({ domain: 'team', topic: 'notes', command: 'add', input: { text }, authorTimeMs: (logicalTime += 100) })
           expectedHonestTexts.add(text)
         }
         for (let i = 0; i < off2Count; i += 1) {
           const text = `t${trial}-off2-w${i}`
-          off2S.authorCommand({ domain: 'team', topic: 'notes', command: 'add', input: { text }, authorTimeMs: (logicalTime += 100) })
+          await off2S.authorCommand({ domain: 'team', topic: 'notes', command: 'add', input: { text }, authorTimeMs: (logicalTime += 100) })
           expectedHonestTexts.add(text)
         }
 
@@ -1698,14 +1698,14 @@ describe('Adversarial Chaos & Property-Fuzz Verification Suite', () => {
 
           // Admin writes a post-removal confidential message under the new epoch
           const adminText = `t${trial}-admin-ep${currentEpoch}`
-          adminS.authorCommand({ domain: 'team', topic: 'notes', command: 'add', input: { text: adminText }, authorTimeMs: (logicalTime += 100) })
+          await adminS.authorCommand({ domain: 'team', topic: 'notes', command: 'add', input: { text: adminText }, authorTimeMs: (logicalTime += 100) })
           clock.set(logicalTime)
           await adminS.syncWithHost()
           expectedHonestTexts.add(adminText)
 
           // Removed member tries to write under stale epoch AND sync -> MUST be blocked & decrypt 0 post-removal epochs!
           const remSession = remSessions[remIdx]!
-          remSession.authorCommand({
+          await remSession.authorCommand({
             domain: 'team',
             topic: 'notes',
             command: 'add',
@@ -2059,7 +2059,7 @@ describe('Adversarial Chaos & Property-Fuzz Verification Suite', () => {
   // 6. Sovereign 3-Layer Fuel & Atomic In-App Upgrade Chaos
   // =========================================================================
   describe('6. Sovereign 3-Layer Fuel & Atomic In-App Upgrade Chaos', () => {
-    it('enforces zero partial state/binding corruption, exact UsageVector preservation on rollback, and exact FeePolicyHook gas accounting across 40 randomized traces', () => {
+    it('enforces zero partial state/binding corruption, exact UsageVector preservation on rollback, and exact FeePolicyHook gas accounting across 40 randomized traces', async () => {
       const rng = mulberry32(0x60f0_e100)
       const logId = bytesToHex(sha256Sync(utf8('chaos:fuel-upgrade-log')))
       const author = ID_POOL.foldAuthor
@@ -2381,7 +2381,7 @@ describe('Adversarial Chaos & Property-Fuzz Verification Suite', () => {
             }
           }
 
-          const batchRes = engine.applyBatch({
+          const batchRes = await engine.applyBatch({
             facts: [fact],
             authorityPosition: step + 1,
             authority: oracle,
@@ -2483,7 +2483,7 @@ describe('Adversarial Chaos & Property-Fuzz Verification Suite', () => {
             author.seed,
           ),
         )
-        const heavyRes = engine.applyBatch({
+        const heavyRes = await engine.applyBatch({
           facts: heavyBatch,
           authorityPosition: 99,
           authority: oracle,
@@ -2697,7 +2697,7 @@ describe('Adversarial Chaos & Property-Fuzz Verification Suite', () => {
         const writes = randInt(rng, 4, 7)
         for (let w = 0; w < writes; w += 1) {
           const text = `p${p}-w${w}`
-          sessions[p]!.authorCommand({
+          await sessions[p]!.authorCommand({
             domain: 'mesh',
             topic: 'notes',
             command: 'add',

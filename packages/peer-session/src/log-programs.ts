@@ -1,0 +1,197 @@
+/**
+ * Pinned programs for the domain fold: a topic's on-log `bind` register names a content-addressed
+ * ES module (QuickJS, with `chronolog:sqlite`, `chronolog:wasm`, `chronolog:cas` builtins and the
+ * standard library) and the fold runs it through the reducer sandbox. Reducers keep their
+ * contract: `reduce(state, tx, ctx)` gets the command's input as `tx.payload` and answers
+ * `{ ok, state }` or `{ ok: false, code }`; `query(state, input, ctx)` answers reads.
+ */
+import { bytesToHex, sha256Sync } from '@chronolog/canonical'
+import type { DomainFoldContext, DomainProgram, UsageCounterKind } from '@chronolog/kernel'
+import type { ReducerInvocationInput, ReducerSandbox } from '@chronolog/materializer'
+import { DEFAULT_RUNTIME_MANIFEST, type JsonValue } from '@chronolog/protocol'
+import type { CasPartition, ContentAddressedStore } from '@chronolog/records'
+import { bindingProgramHash, type BindRegister } from './datalog-authority.js'
+
+/** Default memory ceiling for one reducer call. */
+export const PROGRAM_MAX_MEMORY_BYTES = 256 * 1024 * 1024
+
+/** A binding's program: what the fold runs, and what a session asks it for reads. */
+export interface ModuleProgram extends DomainProgram {
+  readonly binding: BindRegister
+  /** Run the module's `query(state, input, ctx)` against a topic state. */
+  query(state: unknown, input: unknown, options: ProgramQueryOptions): Promise<unknown>
+}
+
+export interface ProgramQueryOptions {
+  readonly topics: Readonly<Record<string, unknown>>
+  readonly label: string
+  readonly authorityGrants?: Readonly<Record<string, readonly string[]>>
+  readonly maxFuel?: number
+}
+
+export interface ModuleProgramOptions {
+  /** The binding of a program hash, so a reducer's `ctx.query(topic)` runs that topic's program. */
+  readonly bindingOf?: (programHash: string) => BindRegister | undefined
+  readonly logId: string
+  readonly cas: ContentAddressedStore
+  readonly sandbox: ReducerSandbox
+  readonly maxMemoryBytes?: number
+  /** Fuel for reads (`query`); defaults to the fold's per-fact ceiling. */
+  readonly queryFuel?: number
+}
+
+/** The builtins a binding gets when it names none: the runtime's defaults. */
+export const DEFAULT_PROGRAM_BUILTINS: Readonly<Record<string, string>> = DEFAULT_RUNTIME_MANIFEST.builtins
+
+export class ProgramRejectedError extends Error {
+  constructor(readonly code: string, readonly detail?: string) {
+    super(detail === undefined ? code : `${code}: ${detail}`)
+    this.name = 'ProgramRejectedError'
+  }
+}
+
+function partitionOf(label: string): CasPartition {
+  return label === 'public' ? 'public' : 'private'
+}
+
+const USAGE_KINDS: readonly UsageCounterKind[] = ['wasmOps', 'jsTicks', 'sqlSteps', 'pageReads', 'pageWrites', 'casBytes', 'bytesHashed', 'sigVerifies']
+
+function chargeUsage(ctx: DomainFoldContext, usage: unknown): void {
+  if (usage === null || typeof usage !== 'object') return
+  for (const kind of USAGE_KINDS) {
+    const n = (usage as Record<string, unknown>)[kind]
+    if (typeof n === 'number' && n > 0) ctx.meter.charge(kind, n)
+  }
+}
+
+/** A fold program for one on-log binding. */
+export function createModuleProgram(binding: BindRegister, options: ModuleProgramOptions): ModuleProgram {
+  if (binding.programHash !== bindingProgramHash(binding)) throw new Error('PROGRAM_BINDING_HASH_MISMATCH')
+  const maxMemoryBytes = options.maxMemoryBytes ?? PROGRAM_MAX_MEMORY_BYTES
+  const builtins = Object.keys(binding.builtins).length > 0 ? binding.builtins : DEFAULT_PROGRAM_BUILTINS
+  const topicBindings = (programs: ReadonlyMap<string, string> | undefined) => {
+    if (programs === undefined || options.bindingOf === undefined) return undefined
+    const out: Record<string, { module: string; export: string }> = {}
+    for (const [topic, hash] of programs) {
+      const b = options.bindingOf(hash)
+      // A nested program resolves through this binding's import map: only same-map bindings nest
+      if (b !== undefined && (b.imports === binding.imports || JSON.stringify(b.imports) === JSON.stringify(binding.imports))) {
+        out[topic] = { module: b.module, export: b.exportName }
+      }
+    }
+    return out
+  }
+  const base = (label: string, topics: Readonly<Record<string, unknown>>) => ({
+    imports: binding.imports,
+    builtins,
+    moduleSpecifier: binding.module,
+    exportName: binding.exportName,
+    logId: options.logId,
+    topics: topics as Readonly<Record<string, JsonValue>>,
+    executionState: null,
+    publicOnly: label === 'public',
+    cas: options.cas,
+    casPartition: partitionOf(label),
+    maxMemoryBytes,
+    reportUsage: true,
+  })
+
+  return {
+    hash: binding.programHash,
+    binding,
+    async reduce(state, command, input, ctx) {
+      const grants = ctx.authorityGrants()
+      const nested = topicBindings(ctx.topicPrograms())
+      const invocation: ReducerInvocationInput = {
+        ...base(ctx.label, ctx.readableTopics()),
+        ...(nested !== undefined ? { topicBindings: nested } : {}),
+        ...(grants !== undefined ? { authorityGrants: grants } : {}),
+        method: 'reduce',
+        state: (state ?? null) as JsonValue,
+        payload: (input ?? null) as JsonValue,
+        tx: {
+          logId: options.logId,
+          opId: ctx.factId,
+          author: ctx.authorHex,
+          authorTimestampMs: ctx.effectiveTimeMs,
+          operationId: ctx.factId,
+          intent: command,
+          visibility: ctx.label === 'public' ? 'public' : 'encrypted',
+          updates: [{ topic: ctx.topic, input: (input ?? null) as JsonValue }],
+          updateIndex: 0,
+        },
+        readOnly: false,
+        maxFuel: Math.max(1, ctx.meter.remaining),
+      }
+      const res = await options.sandbox.invoke(invocation)
+      chargeUsage(ctx, res.usage)
+      if (!res.ok) throw new ProgramRejectedError(res.code, res.detail)
+      const out = res.value
+      if (out === null || typeof out !== 'object' || Array.isArray(out) || typeof (out as Record<string, unknown>)['ok'] !== 'boolean') {
+        throw new ProgramRejectedError('vm:invalid_reducer_return')
+      }
+      const rec = out as Record<string, JsonValue>
+      if (rec['ok'] !== true) {
+        throw new ProgramRejectedError(typeof rec['code'] === 'string' && rec['code'].length > 0 ? rec['code'] : 'reducer:rejected',
+          typeof rec['detail'] === 'string' ? rec['detail'] : undefined)
+      }
+      return { state: rec['state'] === undefined ? null : rec['state'] }
+    },
+    async query(state, input, queryOptions) {
+      const res = await options.sandbox.invoke({
+        ...base(queryOptions.label, queryOptions.topics),
+        ...(queryOptions.authorityGrants !== undefined ? { authorityGrants: queryOptions.authorityGrants } : {}),
+        method: 'query',
+        state: (state ?? null) as JsonValue,
+        payload: (input ?? null) as JsonValue,
+        readOnly: true,
+        maxFuel: queryOptions.maxFuel ?? options.queryFuel ?? 10_000_000,
+      })
+      if (!res.ok) throw new ProgramRejectedError(res.code, res.detail)
+      return res.value
+    },
+  }
+}
+
+/**
+ * Programs by binding, built once each. A binding's module and imports must be in the CAS (pulled
+ * with the log's content); `missing` names what is not, so a session fetches it and asks again.
+ */
+export class ModulePrograms {
+  readonly #programs = new Map<string, ModuleProgram>()
+  readonly options: ModuleProgramOptions
+  constructor(options: ModuleProgramOptions) {
+    this.options = { ...options, bindingOf: hash => this.#programs.get(hash)?.binding }
+  }
+
+  get(programHash: string): ModuleProgram | undefined {
+    return this.#programs.get(programHash)
+  }
+
+  /** The program for `binding`, created on first use. */
+  forBinding(binding: BindRegister): ModuleProgram {
+    let program = this.#programs.get(binding.programHash)
+    if (program === undefined) {
+      program = createModuleProgram(binding, this.options)
+      this.#programs.set(binding.programHash, program)
+    }
+    return program
+  }
+
+  /** Content hashes of the binding's module and import targets absent from the CAS. */
+  async missing(binding: BindRegister): Promise<readonly string[]> {
+    const refs = new Set<string>([binding.module, ...Object.values(binding.imports)])
+    const absent: string[] = []
+    for (const ref of refs) {
+      const m = /^cas:sha256-([0-9a-f]{64})$/u.exec(ref)
+      if (m === null) continue
+      if (!(await this.options.cas.ensureLoaded(m[1]!))) absent.push(m[1]!)
+    }
+    return absent
+  }
+}
+
+/** A stable id for a bound program used outside the fold (tests, diagnostics). */
+export function programLabel(binding: Pick<BindRegister, 'topic' | 'programHash'>): string {
+  return `${binding.topic}@${bytesToHex(sha256Sync(new TextEncoder().encode(binding.programHash))).slice(0, 12)}`
+}

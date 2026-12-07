@@ -486,7 +486,7 @@ describe('host actions need signed facts or signed requests', () => {
     const honest = session()
     expect((await honest.bootFromHost()).unwrappedLockboxCount).toBe(1)
     expect(honest.getGroupKey(group, 1)?.key).toEqual(key1)
-    honest.authorCommand({ domain: 'team', topic: 'notes', command: 'add', input: { text: 'quiet' }, authorTimeMs: 1 })
+    await honest.authorCommand({ domain: 'team', topic: 'notes', command: 'add', input: { text: 'quiet' }, authorTimeMs: 1 })
     const synced = await honest.syncWithHost()
     expect(synced.rejected).toEqual([])
     expect(synced.pushedCount).toBe(1)

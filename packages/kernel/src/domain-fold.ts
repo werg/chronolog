@@ -27,6 +27,9 @@ export interface CommandOutcomeRecord {
   readonly totalFuel: number
 }
 
+/** A value, or a promise of one: sandboxed programs (QuickJS, WASM, SQLite-CAS) answer asynchronously. */
+export type MaybePromise<T> = T | Promise<T>
+
 export interface DomainProgram {
   readonly hash: string
   reduce(
@@ -34,13 +37,13 @@ export interface DomainProgram {
     command: string,
     input: unknown,
     ctx: DomainFoldContext,
-  ): { readonly state: unknown; readonly effects?: readonly DomainEffect[] }
+  ): MaybePromise<{ readonly state: unknown; readonly effects?: readonly DomainEffect[] }>
   migrate?(
     prevState: unknown,
     migrationInput: unknown,
     ctx: DomainFoldContext,
-  ): unknown
-  verify?(before: unknown, after: unknown, ctx: DomainFoldContext): boolean
+  ): MaybePromise<unknown>
+  verify?(before: unknown, after: unknown, ctx: DomainFoldContext): MaybePromise<boolean>
 }
 
 export interface DomainEffect {
@@ -55,7 +58,20 @@ export interface DomainFoldContext {
   readonly authorHex: string
   readonly factId: string
   readonly effectiveTimeMs: number
+  /** The domain the command folds in, and its label. */
+  readonly domain: string
+  readonly label: FactLabel
+  /** The topic the command targets. */
+  readonly topic: string
+  /** Settled (true) or provisional (false) evaluation. */
+  readonly settled: boolean
   readonly meter: SovereignFuelMeter
+  /** Every topic this command may read under the flow rule, by name (states are copies). */
+  readableTopics(): Readonly<Record<string, unknown>>
+  /** Each principal's capabilities at the command's authority position (absent: no authority). */
+  authorityGrants(): Readonly<Record<string, readonly string[]>> | undefined
+  /** The program hash each topic of this domain runs, for nested reads of other topics. */
+  topicPrograms(): ReadonlyMap<string, string>
   can(action: string, resource: string, principalHex?: string): boolean
   readTopic(topic: string): unknown
   importLocalView(domain: string, viewName: string, key: string): unknown
@@ -69,6 +85,8 @@ export interface AuthorityOracle {
     topic: string,
     position: number,
   ): { readonly mode: 'metered'; readonly max: number } | { readonly mode: 'unmetered' }
+  /** Each principal's capabilities at `position`, as data for sandboxed programs (`ctx.can`). */
+  grants?(position: number): Readonly<Record<string, readonly string[]>>
 }
 
 export type ForkScope = 'log' | { readonly domain: string } | { readonly topic: string }
@@ -248,6 +266,25 @@ export class DomainFoldEngine {
     this.#costSchedule = schedule
   }
 
+  /**
+   * Bind `topic` to another program outside a command (an on-log `bind` register changed). The
+   * topic keeps its state when it has one, and starts from `initialState` when it has none.
+   */
+  rebind(topic: string, programHash: string, initialState: unknown = {}): void {
+    if (!this.topics.has(topic)) (this.topics as Set<string>).add(topic)
+    this.#bindings.set(topic, programHash)
+    if (!this.#state.has(topic)) this.#state.set(topic, structuredClone(initialState))
+  }
+
+  hasProgram(programHash: string): boolean {
+    return this.#programs.has(programHash)
+  }
+
+  /** Every topic's state, by name (shared values: callers must not change them). */
+  topicStates(): ReadonlyMap<string, unknown> {
+    return this.#state
+  }
+
   getBinding(topic: string): string | undefined {
     return this.#bindings.get(topic)
   }
@@ -281,7 +318,7 @@ export class DomainFoldEngine {
    * Enforces domain isolation (`cross_domain_write`), flow rule, `perStatementMaxFuel`,
    * atomic `upgrade` + `verify(before, after)`, path seals, and deterministic `outcome` recording.
    */
-  applyBatch(params: {
+  async applyBatch(params: {
     readonly facts: readonly SignedFact[]
     readonly authorityPosition: number
     readonly authority: AuthorityOracle
@@ -291,7 +328,7 @@ export class DomainFoldEngine {
     readonly publicDefaultState?: ReadonlyMap<string, unknown>
     readonly localViewReader?: (domain: string, viewName: string, key: string) => unknown
     readonly topicDomainLookup?: (topic: string) => string
-  }): { readonly outcomes: readonly CommandOutcomeRecord[]; readonly statementFuelUsed: number } {
+  }): Promise<{ readonly outcomes: readonly CommandOutcomeRecord[]; readonly statementFuelUsed: number }> {
     const outcomes: CommandOutcomeRecord[] = []
     let statementFuelUsed = 0
     let lastAuthor: Uint8Array | null = null
@@ -411,7 +448,21 @@ export class DomainFoldEngine {
           authorHex,
           factId,
           effectiveTimeMs,
+          domain: this.domain,
+          label: this.label,
+          topic: part.topic,
+          settled: params.isSettled,
           meter,
+          authorityGrants: () => params.authority.grants?.(params.authorityPosition),
+          topicPrograms: () => this.#bindings,
+          readableTopics: () => {
+            const out: Record<string, unknown> = {}
+            if (this.isDefaultDomain && params.publicDefaultState && flowRulePermitsRead(this.label, 'public')) {
+              for (const [t, v] of params.publicDefaultState) out[t] = cloneTopicState(v)
+            }
+            for (const t of this.topics) out[t] = cloneTopicState(this.#state.get(t))
+            return out
+          },
           can: (action, resource, pHex) =>
             params.authority.can(pHex ?? authorHex, action, resource, params.authorityPosition),
           readTopic: targetTopic => {
@@ -451,13 +502,13 @@ export class DomainFoldEngine {
             if (!nextProgram) throw new Error(`UPGRADE_PROGRAM_MISSING:${part.newProgramHash}`)
             meter.charge('jsTicks', 10)
             const migrated = nextProgram.migrate
-              ? nextProgram.migrate(cloneTopicState(prevState), part.migrationInput, ctx)
+              ? await nextProgram.migrate(cloneTopicState(prevState), part.migrationInput, ctx)
               : prevState
             if (hasPathSeals) {
               const sealCheck = checkPathSeals(part.topic, prevState, migrated, this.#pathSeals)
               if (!sealCheck.ok) throw new Error(sealCheck.reason)
             }
-            if (nextProgram.verify && !nextProgram.verify(cloneTopicState(prevState), migrated, ctx)) {
+            if (nextProgram.verify && !(await nextProgram.verify(cloneTopicState(prevState), migrated, ctx))) {
               throw new Error(`UPGRADE_POSTCONDITION_FAILED:${part.topic}`)
             }
             // Commit binding and migrated state atomically!
@@ -476,12 +527,12 @@ export class DomainFoldEngine {
             const prog = progHash ? this.#programs.get(progHash) : undefined
             if (!prog) throw new Error(`TOPIC_PROGRAM_MISSING:${part.topic}`)
             meter.charge('jsTicks', 5)
-            const res = prog.reduce(cloneTopicState(prevState), part.command, part.input, ctx)
+            const res = await prog.reduce(cloneTopicState(prevState), part.command, part.input, ctx)
             if (hasPathSeals) {
               const sealCheck = checkPathSeals(part.topic, prevState, res.state, this.#pathSeals)
               if (!sealCheck.ok) throw new Error(sealCheck.reason)
             }
-            if (prog.verify && !prog.verify(cloneTopicState(prevState), res.state, ctx)) {
+            if (prog.verify && !(await prog.verify(cloneTopicState(prevState), res.state, ctx))) {
               throw new Error(`POSTCONDITION_FAILED:${part.topic}`)
             }
             this.#state.set(part.topic, res.state)

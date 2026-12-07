@@ -47,7 +47,7 @@ describe('log sync over long logs and wrong clocks', () => {
     await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: reader.publicKeyHex, role: 'reader' })
     const writer = session(host, genesis, owner, () => clock.ms)
     const total = PULL_PAGE_ENTRIES + BOOT_DELTA_ENTRIES + 100
-    for (let i = 0; i < total; i++) writer.authorCommand({ domain: 'feed', topic: 'notes', command: 'add', input: { i }, authorTimeMs: clock.ms + i })
+    for (let i = 0; i < total; i++) await writer.authorCommand({ domain: 'feed', topic: 'notes', command: 'add', input: { i }, authorTimeMs: clock.ms + i })
     expect((await writer.syncWithHost()).pushedCount).toBe(total)
 
     const page = await host.pullAfter(genesis.logId, 'feed', 0, { limit: 10 * PULL_PAGE_ENTRIES })
@@ -92,7 +92,7 @@ describe('log sync over long logs and wrong clocks', () => {
     })
     const writer = session(watched, genesis, owner, () => clock.ms)
     const blob = 'x'.repeat(200_000)
-    for (let i = 0; i < 40; i++) writer.authorCommand({ domain: 'feed', topic: 'notes', command: 'add', input: { i, blob }, authorTimeMs: clock.ms + i })
+    for (let i = 0; i < 40; i++) await writer.authorCommand({ domain: 'feed', topic: 'notes', command: 'add', input: { i, blob }, authorTimeMs: clock.ms + i })
     expect((await writer.syncWithHost()).pushedCount).toBe(40)
     expect(sizes.length).toBeGreaterThan(1)
     for (const size of sizes) expect(size).toBeLessThan(LOG_SERVICE_MAX_BODY_BYTES)
@@ -113,7 +113,7 @@ describe('log sync over long logs and wrong clocks', () => {
       const device = session(host, genesis, owner, () => clock.ms + offMs)
       const booted = await device.bootFromHost()
       expect(booted.response.authenticated).toBe(true)
-      device.authorCommand({ domain: 'feed', topic: 'notes', command: 'add', input: { offMs }, authorTimeMs: clock.ms + offMs })
+      await device.authorCommand({ domain: 'feed', topic: 'notes', command: 'add', input: { offMs }, authorTimeMs: clock.ms + offMs })
       const synced = await device.syncWithHost()
       expect(synced.rejected).toEqual([])
       expect(synced.pushedCount).toBe(1)

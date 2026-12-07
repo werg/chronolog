@@ -94,6 +94,7 @@ import type { BytesStore, BytesStoreEntry } from '@chronolog/records'
 import {
   applyAuthorityFact,
   AUTHORITY_DOMAIN,
+  type BindRegister,
   AuthorityRegisters,
   createAuthorityFact,
   evaluateAuthority,
@@ -108,6 +109,9 @@ import {
   statementInChain,
   takeoverClauseOf,
 } from './datalog-authority.js'
+import { LogAuthorityView, authorityGenesisAtEpoch, authorityViewEntries } from './log-authority-view.js'
+import { ModulePrograms, type ModuleProgram } from './log-programs.js'
+import type { ReducerSandbox } from '@chronolog/materializer'
 import type {
   AuthorityRegistersRecord,
   SequencerChain,
@@ -811,6 +815,8 @@ const LogStoreKeys = {
   rootHolders: (root: string) => `retain/root/${root}/`,
   logRoot: (logId: string, root: string) => `retain/log/${logId}/${root}`,
   logRoots: (logId: string) => `retain/log/${logId}/`,
+  /** Public content a participant put for the log (`putContent`): served to anyone who reads it. */
+  content: (logId: string, hash: string) => `log/${logId}/c/${hash}`,
   /** A log being adopted from another sequencer (`beginAdoption`), until `completeAdoption`. */
   staging: (logId: string) => `log/${logId}/staging`,
   seq: 'service/seq',
@@ -903,6 +909,8 @@ export const SUBMIT_BATCH_ENTRIES = 256
  * most twice this, plus one entry).
  */
 export const LOG_BATCH_BYTES = 2 * 1024 * 1024
+/** Most content bytes in one `putContent` call or `getContent` answer. */
+export const LOG_SERVICE_CONTENT_BATCH_BYTES = 2 * 1024 * 1024
 
 /** A fact admitted to a batch, waiting for its position and the batch's statement. */
 interface PendingEntry {
@@ -3306,6 +3314,75 @@ export class LogService {
     })
   }
 
+  /**
+   * Store public content for a log (program modules, packages, public assets): CAS nodes whose
+   * hashes are checked, retained for the log, and served by `getContent`. Needs `write`. Private
+   * content never comes here in plaintext; it travels sealed.
+   */
+  putContent(
+    request: SignedHostRequest<{ readonly nodes: readonly TransferredCasNode[]; readonly roots: readonly string[] }>,
+  ): Promise<{ readonly stored: number }> {
+    return this.#run(async () => {
+      const log = await this.#getLog(request.logId)
+      const checked = await this.#checkRequest(log, request, 'put_content', 'write')
+      if (!checked.ok) throw new Error(`CONTENT_UNAUTHORIZED:${checked.reason}`)
+      const body: unknown = request.body
+      const rawNodes: unknown = body !== null && typeof body === 'object' ? (body as Record<string, unknown>)['nodes'] : undefined
+      const rawRoots: unknown = body !== null && typeof body === 'object' ? (body as Record<string, unknown>)['roots'] : undefined
+      if (!Array.isArray(rawNodes) || !Array.isArray(rawRoots) || rawRoots.length > 4096) throw new Error('CONTENT_INVALID')
+      const nodes: TransferredCasNode[] = []
+      let bytes = 0
+      for (const raw of rawNodes as unknown[]) {
+        const n = raw as Partial<TransferredCasNode> | null
+        if (n === null || typeof n !== 'object' || typeof n.hash !== 'string' || !/^[0-9a-f]{64}$/u.test(n.hash) || !(n.encoded instanceof Uint8Array)) {
+          throw new Error('CONTENT_INVALID')
+        }
+        if (n.partition !== 'public') throw new Error('CONTENT_NOT_PUBLIC: private content travels sealed')
+        bytes += n.encoded.byteLength
+        nodes.push({ hash: n.hash, encoded: n.encoded, partition: 'public' })
+      }
+      const roots = rawRoots as unknown[]
+      if (bytes > LOG_SERVICE_CONTENT_BATCH_BYTES) throw new Error('CONTENT_BATCH_TOO_LARGE')
+      const known = new Set(nodes.map(n => n.hash))
+      const rootHashes: string[] = []
+      for (const r of roots) {
+        if (typeof r !== 'string' || !/^[0-9a-f]{64}$/u.test(r)) throw new Error('CONTENT_INVALID')
+        if (!known.has(r) && (await this.#get<number>(LogStoreKeys.content(request.logId, r))) === null) throw new Error('CONTENT_ROOT_UNKNOWN')
+        rootHashes.push(r)
+      }
+      if (nodes.length > 0) await this.cas.putManyVerified(nodes.map(n => ({ hash: n.hash, bytes: n.encoded, partition: 'public' as const })))
+      for (const n of nodes) this.#put(LogStoreKeys.content(request.logId, n.hash), 1)
+      await this.#retain(request.logId, rootHashes)
+      return { stored: nodes.length }
+    })
+  }
+
+  /** Public content of a log by hash: the nodes held, and the hashes it does not hold. */
+  getContent(
+    logId: string,
+    hashes: readonly string[],
+  ): Promise<{ readonly nodes: readonly TransferredCasNode[]; readonly absent: readonly string[] }> {
+    return this.#run(async () => {
+      await this.#getLog(logId)
+      if (!Array.isArray(hashes) || hashes.length > 4096) throw new Error('CONTENT_INVALID')
+      const nodes: TransferredCasNode[] = []
+      const absent: string[] = []
+      let bytes = 0
+      for (const hash of hashes) {
+        if (typeof hash !== 'string' || !/^[0-9a-f]{64}$/u.test(hash)) throw new Error('CONTENT_INVALID')
+        const encoded = (await this.#get<number>(LogStoreKeys.content(logId, hash))) === null ? null : await this.cas.getRaw(hash, 'public')
+        if (encoded === null) {
+          absent.push(hash)
+          continue
+        }
+        if (nodes.length > 0 && bytes + encoded.byteLength > LOG_SERVICE_CONTENT_BATCH_BYTES) break
+        nodes.push({ hash, encoded, partition: 'public' })
+        bytes += encoded.byteLength
+      }
+      return { nodes, absent }
+    })
+  }
+
   hasCasNode(hash: string): Promise<boolean> {
     return this.#run(async () => (await this.store.get(`cas/pub/${hash}`)) !== null || (await this.store.get(`cas/priv/${hash}`)) !== null)
   }
@@ -3383,6 +3460,8 @@ export const LOG_SERVICE_METHODS = [
   'abortAdoption',
   'deleteLog',
   'hasCasNode',
+  'putContent',
+  'getContent',
 ] as const satisfies readonly (keyof LogService)[]
 
 export type LogServiceMethod = (typeof LOG_SERVICE_METHODS)[number]
@@ -3887,6 +3966,12 @@ export interface LogSessionOptions {
   readonly hideMetadata?: boolean
   /** This device's wall clock (author times, request and boot-proof issue times); defaults to `Date.now`. */
   readonly now?: () => number
+  /**
+   * Run topics bound on-log (`bind` assertions) to pinned modules: the content store holding (and
+   * receiving) their code, and the reducer sandbox that runs it. Without them, only `programs`
+   * given here run.
+   */
+  readonly modules?: { readonly cas: ContentAddressedStore; readonly sandbox: ReducerSandbox; readonly maxMemoryBytes?: number }
 }
 
 export interface SessionSyncResult {
@@ -4019,12 +4104,22 @@ export class LogSession {
   #online = true
   #lastBootResponse: BootResponse | null = null
   #authorityChecker: ((principalHex: string, action: string, resource: string, foreignImports?: Readonly<Record<string, ForeignImportCutRef>>) => boolean) | null = null
+  /** This session's own fold of the log's authority domain (from the host), once it has the genesis. */
+  #authorityView: LogAuthorityView | null = null
+  #takeovers: readonly SequencerTakeover[] = []
+  readonly #modulePrograms: ModulePrograms | null
 
   constructor(options: LogSessionOptions) {
     this.logId = options.logId
     this.identity = options.identity
     this.host = options.host ?? null
     this.#now = options.now ?? Date.now
+    this.#modulePrograms = options.modules === undefined ? null : new ModulePrograms({
+      logId: options.logId,
+      cas: options.modules.cas,
+      sandbox: options.modules.sandbox,
+      ...(options.modules.maxMemoryBytes !== undefined ? { maxMemoryBytes: options.modules.maxMemoryBytes } : {}),
+    })
     this.trustAxes = {
       admission: options.trustAxes?.admission ?? 'default',
       dataPath: options.trustAxes?.dataPath ?? 'default',
@@ -4099,6 +4194,191 @@ export class LogSession {
     if (!eng) throw new Error(`SESSION_UNKNOWN_DOMAIN:${domain}`)
     return eng
   }
+  /** The log's authority as this session folded it from the host (null before the first sync). */
+  get authority(): LogAuthorityView | null {
+    return this.#authorityView
+  }
+
+  #authorityCursor = 0
+  #chainFor: { readonly takeovers: readonly SequencerTakeover[]; readonly chain: SequencerChain } | null = null
+
+  #ensureAuthorityView(genesis: DomainLogGenesis): LogAuthorityView {
+    if (this.#authorityView === null) {
+      const base = authorityGenesisOf(genesis)
+      this.#authorityView = new LogAuthorityView({
+        logId: this.logId,
+        genesisAt: epoch => {
+          if (this.#chainFor?.takeovers !== this.#takeovers) {
+            this.#chainFor = { takeovers: this.#takeovers, chain: sequencerChainOf(genesis, this.#takeovers) }
+          }
+          return authorityGenesisAtEpoch(base, this.#chainFor.chain, epoch)
+        },
+      })
+      // Folds made without the log's authority are redone under it
+      this.#settledEngines.clear()
+    }
+    return this.#authorityView
+  }
+
+  /** Pull the authority domain's new facts and fold them; returns how many were new. */
+  async #pullAuthority(): Promise<number> {
+    if (!this.host) return 0
+    const view = this.#ensureAuthorityView(await this.#logGenesis())
+    let added = 0
+    for (;;) {
+      const pulled = await this.host.pullAfter(this.logId, AUTHORITY_DOMAIN, this.#authorityCursor)
+      this.#takeovers = pulled.takeovers
+      const settling = await this.#settlingStatements(AUTHORITY_DOMAIN, pulled.entries, pulled.statements, pulled.takeovers)
+      const unsettled = pulled.entries.find(e => !settling.has(e.statementHeight))
+      if (unsettled !== undefined) throw new Error(`PULL_STATEMENT_INVALID:${AUTHORITY_DOMAIN}@${unsettled.position}`)
+      added += view.ingest(authorityViewEntries(pulled.entries, settling, computeFactId))
+      this.#authorityCursor = pulled.nextPosition
+      if (pulled.more !== true || pulled.entries.length === 0) break
+    }
+    return added
+  }
+
+  /**
+   * Bring an engine's bindings to the log's on-log bindings at authority height `height`: each
+   * topic bound in this domain runs its pinned module (fetched from the host when absent).
+   */
+  async #syncBindings(engine: DomainFoldEngine, domain: string, height: number): Promise<void> {
+    if (this.#authorityView === null || this.#modulePrograms === null) return
+    for (const b of this.#authorityView.bindings(height).values()) {
+      if (b.domain !== domain || engine.getBinding(b.topic) === b.programHash) continue
+      const program = await this.#programFor(b)
+      if (!engine.hasProgram(program.hash)) engine.registerProgram(program)
+      engine.rebind(b.topic, program.hash, b.initialState)
+    }
+  }
+
+  async #programFor(b: BindRegister): Promise<ModuleProgram> {
+    const programs = this.#modulePrograms!
+    const missing = await programs.missing(b)
+    if (missing.length > 0) await this.fetchContent(missing)
+    return programs.forBinding(b)
+  }
+
+  /** The program a topic of a domain runs now, when it is bound on-log to a module. */
+  programOf(domain: string, topic: string): ModuleProgram | undefined {
+    const hash = this.#engines.get(domain)?.getBinding(topic)
+    return hash === undefined ? undefined : this.#modulePrograms?.get(hash)
+  }
+
+  /** Read a topic through its program's `query(state, input, ctx)`. */
+  async query(domain: string, topic: string, input: unknown): Promise<unknown> {
+    const engine = this.#engines.get(domain)
+    if (!engine) throw new Error(`SESSION_UNKNOWN_DOMAIN:${domain}`)
+    const program = this.programOf(domain, topic)
+    if (program === undefined) throw new Error(`SESSION_TOPIC_NOT_QUERYABLE:${topic}`)
+    const topics: Record<string, unknown> = {}
+    for (const [t, v] of engine.topicStates()) topics[t] = v
+    return program.query(engine.getTopicState(topic), input, {
+      topics,
+      label: engine.label,
+      ...(this.#authorityView !== null ? { authorityGrants: this.#authorityView.grants(Number.MAX_SAFE_INTEGER) } : {}),
+    })
+  }
+
+  /**
+   * Fetch public content of the log (and everything it links) into the module store. Throws
+   * `CONTENT_MISSING` when the host does not hold a node.
+   */
+  async fetchContent(hashes: readonly string[]): Promise<number> {
+    const cas = this.#modulePrograms?.options.cas
+    if (cas === undefined || !this.host) return 0
+    const want = [...new Set(hashes)]
+    const seen = new Set<string>()
+    let fetched = 0
+    while (want.length > 0) {
+      const todo: string[] = []
+      for (const h of want.splice(0, 1024)) {
+        if (seen.has(h)) continue
+        seen.add(h)
+        if (!(await cas.ensureLoaded(h))) todo.push(h)
+      }
+      if (todo.length === 0) continue
+      const got = await this.host.getContent(this.logId, todo)
+      if (got.absent.length > 0) throw new Error(`CONTENT_MISSING:${got.absent[0]}`)
+      if (got.nodes.length > 0) {
+        await cas.putManyVerified(got.nodes.map(n => ({ hash: n.hash, bytes: n.encoded, partition: 'public' as const })))
+      }
+      fetched += got.nodes.length
+      const answered = new Set(got.nodes.map(n => n.hash))
+      for (const n of got.nodes) for (const link of decodeCasNode(n.encoded).links) if (!seen.has(link)) want.push(link)
+      // An answer stops at its byte budget: ask again for the rest
+      for (const h of todo) if (!answered.has(h)) { seen.delete(h); want.push(h) }
+    }
+    return fetched
+  }
+
+  /** Put public content (each root and everything it links) on the host for the log. */
+  async publishContent(roots: readonly string[]): Promise<number> {
+    const cas = this.#modulePrograms?.options.cas
+    if (cas === undefined) throw new Error('SESSION_NO_MODULE_STORE')
+    if (!this.host) throw new Error('SESSION_NO_HOST')
+    const hashes = [...(await cas.reachable(roots))]
+    let batch: TransferredCasNode[] = []
+    let bytes = 0
+    let sent = 0
+    const flush = async (last: boolean) => {
+      if (batch.length === 0 && !last) return
+      await this.host!.putContent(this.#request('put_content', this.logId, { nodes: batch, roots: last ? [...roots] : [] }))
+      sent += batch.length
+      batch = []
+      bytes = 0
+    }
+    for (const hash of hashes) {
+      const encoded = await cas.getRaw(hash, 'public')
+      if (encoded === null) throw new Error(`CONTENT_NOT_PUBLIC:${hash}`)
+      if (batch.length > 0 && bytes + encoded.byteLength > LOG_SERVICE_CONTENT_BATCH_BYTES) await flush(false)
+      batch.push({ hash, encoded, partition: 'public' })
+      bytes += encoded.byteLength
+    }
+    await flush(true)
+    return sent
+  }
+
+  /**
+   * Bind a topic to a pinned module on-log: puts the module and its imports on the host, then
+   * settles a `bind` authority fact (needs `bind`).
+   */
+  async bindTopic(params: {
+    readonly domain: string
+    readonly topic: string
+    readonly module: string
+    readonly exportName?: string
+    readonly imports?: Readonly<Record<string, string>>
+    readonly builtins?: Readonly<Record<string, string>>
+    readonly initialState?: unknown
+  }): Promise<AuthorityFactResult> {
+    if (!this.host) throw new Error('SESSION_NO_HOST')
+    const imports = params.imports ?? {}
+    const refs = [params.module, ...Object.values(imports)]
+      .map(r => /^cas:sha256-([0-9a-f]{64})$/u.exec(r)?.[1])
+      .filter((h): h is string => h !== undefined)
+    await this.publishContent([...new Set(refs)])
+    return this.submitAuthority([{
+      relation: 'bind',
+      topic: params.topic,
+      domain: params.domain,
+      module: params.module,
+      exportName: params.exportName ?? 'default',
+      imports,
+      builtins: params.builtins ?? {},
+      initialState: params.initialState ?? null,
+    }])
+  }
+
+  /** Settle authority assertions signed by this session's identity, then fold them in. */
+  async submitAuthority(assertions: readonly AuthorityAssertion[], options?: { readonly lockboxes?: readonly GroupLockbox[] }): Promise<AuthorityFactResult> {
+    if (!this.host) throw new Error('SESSION_NO_HOST')
+    const fact = createAuthorityFact({ logId: this.logId, author: this.identity, authorTimeMs: this.#hostNow(), assertions })
+    const res = await this.host.submitAuthorityFact(this.logId, fact, options)
+    if (res.ok) await this.#pullAuthority()
+    return res
+  }
+
 
   /** A group epoch's on-log entry, proven against an authority root the log's sequencer signed. */
   async #onLogGroupEpoch(group: string, epoch: number): Promise<{ readonly keyCommitment: string; readonly pseudonyms: readonly string[] }> {
@@ -4221,6 +4501,9 @@ export class LogSession {
       }
     }
 
+    // The log's authority (public) comes first: domain commands fold under the heights they link
+    await this.#pullAuthority()
+
     // Ingest delta entries returned directly in RTT #1, rebuilding each domain engine ONCE!
     for (const [dName, entries] of Object.entries(response.deltaEntries)) {
       if (!this.#domainSpecs.has(dName)) continue
@@ -4236,7 +4519,7 @@ export class LogSession {
       const reached = firstUnsettled !== undefined ? firstUnsettled.position - 1 : entries[entries.length - 1]!.position
       if ((response.deltaAfter?.[dName] ?? Infinity) <= cursor && reached > cursor) this.#cursors.set(dName, reached)
       for (const entry of settled) await this.#ingestStoredEntry(dName, entry, settling.get(entry.statementHeight), true)
-      this.#rebuildDomainEngine(dName)
+      await this.#rebuildDomainEngine(dName)
     }
 
     return { response, principalProofVerified, unwrappedLockboxCount }
@@ -4368,13 +4651,17 @@ export class LogSession {
 
   #makeAuthorityOracle(foreignImports?: Readonly<Record<string, ForeignImportCutRef>>): AuthorityOracle {
     return {
-      can: (principalHex, action, resource) => {
+      can: (principalHex, action, resource, position) => {
         if (this.#authorityChecker) {
           return this.#authorityChecker(principalHex, action, resource, foreignImports)
         }
-        return true
+        // The log's own authority at the statement's linked height; a session without a host
+        // (simulation, tests) has none and decides nothing
+        return this.#authorityView === null ? true : this.#authorityView.can(principalHex, action, resource, position)
       },
-      isSealed: () => false,
+      isSealed: (capability, resource, position) =>
+        this.#authorityView !== null && this.#authorityView.isSealed(capability, resource, position),
+      ...(this.#authorityView !== null ? { grants: (position: number) => this.#authorityView!.grants(position) } : {}),
       fuelBudget: () => ({ mode: 'metered', max: 1_000_000 }),
     }
   }
@@ -4384,7 +4671,7 @@ export class LogSession {
    * Signs an ML-DSA-65 fact immediately with zero network I/O, evaluates locally in
    * `DomainFoldEngine` (provisional), and queues for sync on reconnect.
    */
-  authorCommand(params: {
+  async authorCommand(params: {
     readonly domain: string
     readonly topic: string
     readonly command: string
@@ -4397,7 +4684,7 @@ export class LogSession {
     readonly authoredEpoch?: number
     readonly authoredView?: NotificationViewSpec
     readonly overrideNoticeTags?: readonly string[]
-  }): { readonly fact: SignedFact; readonly factId: string; readonly provisionalOutcome: CommandOutcomeRecord | undefined } {
+  }): Promise<{ readonly fact: SignedFact; readonly factId: string; readonly provisionalOutcome: CommandOutcomeRecord | undefined }> {
     const spec = this.#domainSpecs.get(params.domain)
     if (!spec) throw new Error(`SESSION_UNKNOWN_DOMAIN:${params.domain}`)
 
@@ -4435,9 +4722,10 @@ export class LogSession {
     this.#knownFacts.get(params.domain)!.set(factId, fact)
     const engine = this.#engines.get(params.domain)!
     const foreignSnapshot = Object.fromEntries(this.#latestForeignCut.entries())
-    const { outcomes } = engine.applyBatch({
+    await this.#syncBindings(engine, params.domain, Number.MAX_SAFE_INTEGER)
+    const { outcomes } = await engine.applyBatch({
       facts: [fact],
-      authorityPosition: 0,
+      authorityPosition: Number.MAX_SAFE_INTEGER,
       authority: this.#makeAuthorityOracle(foreignSnapshot),
       statementTimeMs: nowMs,
       isSettled: false,
@@ -4546,7 +4834,8 @@ export class LogSession {
     }
     this.#pendingOutbox.push(...remaining)
 
-    // 2. Sequenced catch-up via pullAfter for every domain
+    // 2. The authority first (commands fold under the authority heights they link), then every domain
+    await this.#pullAuthority()
     let pulledCount = 0
     for (const [dName] of this.#domainSpecs.entries()) {
       let clockSynced = false
@@ -4587,7 +4876,7 @@ export class LogSession {
           throw err
         }
       } finally {
-        if (domainTouched) this.#rebuildDomainEngine(dName)
+        if (domainTouched) await this.#rebuildDomainEngine(dName)
       }
     }
 
@@ -4663,7 +4952,7 @@ export class LogSession {
       this.#recordSettledCommand(domain, fact, statement, factId, entry.position)
     }
     if (!deferRebuild) {
-      this.#rebuildDomainEngine(domain)
+      await this.#rebuildDomainEngine(domain)
     }
     return isNew
   }
@@ -4721,7 +5010,7 @@ export class LogSession {
    * prefix is kept and only extended (from scratch only when a record lands before its end, or the
    * authority checker changed); provisional facts go on a copy of it.
    */
-  #rebuildDomainEngine(domain: string): void {
+  async #rebuildDomainEngine(domain: string): Promise<void> {
     let base = this.#settledEngines.get(domain)
     if (base === undefined) {
       base = { engine: this.#freshEngine(domain), applied: 0 }
@@ -4729,10 +5018,14 @@ export class LogSession {
     }
     const settled = this.#settledHistory.get(domain) ?? []
     const settledIds = this.#settledFactIds.get(domain) ?? new Set<string>()
+    let applied = base.applied
     for (let i = base.applied; i < settled.length; i++) {
       const rec = settled[i]!
+      // A command folds under the authority its statement links: wait for the authority to get there
+      if (this.#authorityView !== null && rec.links.authorityHeight > this.#authorityView.height) break
+      await this.#syncBindings(base.engine, domain, rec.links.authorityHeight)
       // Replay each settled command strictly against its exact committed `links.foreignImports` cut!
-      base.engine.applyBatch({
+      await base.engine.applyBatch({
         facts: [rec.fact],
         authorityPosition: rec.links.authorityHeight,
         authority: this.#makeAuthorityOracle(rec.links.foreignImports),
@@ -4740,9 +5033,11 @@ export class LogSession {
         isSettled: true,
         height: rec.height,
       })
+      applied = i + 1
     }
-    base.applied = settled.length
+    base.applied = applied
     const engine = base.engine.clone()
+    await this.#syncBindings(engine, domain, Number.MAX_SAFE_INTEGER)
 
     // Apply any remaining provisional (unsequenced / P2P) facts in canonical authored order
     const known = this.#knownFacts.get(domain)!
@@ -4750,12 +5045,14 @@ export class LogSession {
     for (const [id, f] of known.entries()) {
       if (!settledIds.has(id)) provisional.push(f)
     }
+    // Settled commands still waiting for their authority height go on as provisional
+    for (let i = applied; i < settled.length; i++) provisional.push(settled[i]!.fact)
     if (provisional.length > 0) {
       provisional.sort(compareFactOrder)
       const latestForeign = Object.fromEntries(this.#latestForeignCut.entries())
-      engine.applyBatch({
+      await engine.applyBatch({
         facts: provisional,
-        authorityPosition: 0,
+        authorityPosition: Number.MAX_SAFE_INTEGER,
         authority: this.#makeAuthorityOracle(latestForeign),
         statementTimeMs: provisional[provisional.length - 1]!.authorTime ?? 0,
         isSettled: false,
@@ -4787,7 +5084,7 @@ export class LogSession {
     return out
   }
 
-  ingestPeerFacts(domain: string, facts: readonly SignedFact[]): number {
+  async ingestPeerFacts(domain: string, facts: readonly SignedFact[]): Promise<number> {
     const known = this.#knownFacts.get(domain)
     if (!known) throw new Error(`SESSION_UNKNOWN_DOMAIN:${domain}`)
     let added = 0
@@ -4799,7 +5096,7 @@ export class LogSession {
         added += 1
       }
     }
-    if (added > 0) this.#rebuildDomainEngine(domain)
+    if (added > 0) await this.#rebuildDomainEngine(domain)
     return added
   }
 
@@ -4836,8 +5133,8 @@ export class LogSession {
 
     const toSend = this.getKnownFactsByIds(domain, [...peerNeeds])
     const toReceive = peer.getKnownFactsByIds(domain, [...localNeeds])
-    const sentToPeer = peer.ingestPeerFacts(domain, toSend)
-    const receivedFromPeer = this.ingestPeerFacts(domain, toReceive)
+    const sentToPeer = await peer.ingestPeerFacts(domain, toSend)
+    const receivedFromPeer = await this.ingestPeerFacts(domain, toReceive)
     return { rounds, sentToPeer, receivedFromPeer }
   }
 
@@ -4877,7 +5174,7 @@ export class LogSession {
       if (await this.#ingestStoredEntry(domain, entry, undefined, true)) downloaded += 1
     }
     if (downloaded > 0) {
-      this.#rebuildDomainEngine(domain)
+      await this.#rebuildDomainEngine(domain)
     }
     return { rounds, downloaded, hostMissingIds: [...hostNeeds] }
   }
@@ -5195,14 +5492,14 @@ export class LogSession {
    * exact committed `links.foreignImports` cut (§4.4, §8.2).
    * Guarantees a later source revocation NEVER retroactively rewrites an earlier settled prefix!
    */
-  replaySettledPrefix(
+  async replaySettledPrefix(
     domain: string,
     maxHeight?: number,
-  ): {
+  ): Promise<{
     readonly outcomes: readonly CommandOutcomeRecord[]
     readonly stateRoot: string
     readonly topicStates: Readonly<Record<string, unknown>>
-  } {
+  }> {
     const spec = this.#domainSpecs.get(domain)!
     const engine = new DomainFoldEngine({
       domain: spec.domain,
@@ -5219,7 +5516,9 @@ export class LogSession {
     const settled = this.#settledHistory.get(domain) ?? []
     for (const rec of settled) {
       if (maxHeight !== undefined && rec.height > maxHeight) break
-      const { outcomes } = engine.applyBatch({
+      if (this.#authorityView !== null && rec.links.authorityHeight > this.#authorityView.height) break
+      await this.#syncBindings(engine, domain, rec.links.authorityHeight)
+      const { outcomes } = await engine.applyBatch({
         facts: [rec.fact],
         authorityPosition: rec.links.authorityHeight,
         authority: this.#makeAuthorityOracle(rec.links.foreignImports),
@@ -5231,7 +5530,7 @@ export class LogSession {
     }
 
     const topicStates: Record<string, unknown> = {}
-    for (const t of spec.topics) {
+    for (const t of engine.topics) {
       topicStates[t] = engine.getTopicState(t)
     }
     return {
@@ -5263,7 +5562,7 @@ export class LogSession {
 
     // 2. Settled cut fork (`full-history` O(1) inherited-epoch OR `clean-fork` disclosure-scoped reconstruction)
     const forkMode = options.forkMode ?? 'full-history'
-    const settledPrefix = this.replaySettledPrefix(domainName)
+    const settledPrefix = await this.replaySettledPrefix(domainName)
     const settledRecords = this.#settledHistory.get(domainName) ?? []
     const parentHeight = settledRecords.length > 0 ? settledRecords[settledRecords.length - 1]!.height : 0
 
@@ -5277,6 +5576,14 @@ export class LogSession {
     for (const prog of this.#programs.values()) settledEngine.registerProgram(prog)
     for (const b of this.#initialBindings) {
       if (b.domain === domainName) settledEngine.bindInitial(b.topic, b.programHash, settledPrefix.topicStates[b.topic])
+    }
+    if (this.#authorityView !== null && this.#modulePrograms !== null) {
+      for (const b of this.#authorityView.latest().registers.bindings.values()) {
+        if (b.domain !== domainName) continue
+        const program = await this.#programFor(b)
+        settledEngine.registerProgram(program)
+        settledEngine.bindInitial(b.topic, program.hash, settledPrefix.topicStates[b.topic] ?? b.initialState)
+      }
     }
 
     let cleanForkResult: CleanForkReconstructionResult | undefined

@@ -1,0 +1,219 @@
+/**
+ * A participant's own fold of a log's authority domain. The service settles authority facts one
+ * per statement, applying each at the statement's time with the sequencer chain of its epoch; a
+ * participant replays the same facts the same way and gets the same registers, so `can`, seals and
+ * program bindings come from the log, not from the service's word. States are kept at sparse
+ * checkpoints; a fold walking heights upwards reads them incrementally.
+ */
+import { vString, type ReferenceResult } from '@chronolog/datalog'
+import type { DomainSettlementStatement, SignedFact } from '@chronolog/kernel'
+import {
+  AuthorityRegisters,
+  applyAuthorityFact,
+  evaluateAuthority,
+  type AuthorityGenesis,
+  type BindRegister,
+  type SequencerChain,
+} from './datalog-authority.js'
+
+/** One settled authority fact, with the statement that settled it. */
+export interface AuthorityViewEntry {
+  readonly height: number
+  readonly epoch: number
+  readonly timeMs: number
+  readonly fact: SignedFact
+  readonly factId: string
+}
+
+export interface AuthorityAt {
+  readonly height: number
+  readonly registers: AuthorityRegisters
+  readonly evaluation: ReferenceResult
+}
+
+const CHECKPOINT_EVERY = 32
+const GRANT_ACTIONS = ['admin', 'bind', 'admit', 'write', 'read'] as const
+const ACTION_WORDS: Readonly<Record<string, readonly string[]>> = {
+  admin: ['administrator'],
+  write: ['writer'],
+  read: ['reader', 'member'],
+}
+
+export class LogAuthorityView {
+  readonly #genesisAt: (epoch: number) => AuthorityGenesis
+  readonly #logId: string
+  readonly #entries: AuthorityViewEntry[] = []
+  readonly #ids = new Set<string>()
+  /** States after the first `i` entries, for `i` a multiple of CHECKPOINT_EVERY. */
+  readonly #checkpoints = new Map<number, AuthorityAt>()
+  #cursor: { count: number; at: AuthorityAt } | null = null
+  /** Facts the service settled that this replay refused (divergence evidence). */
+  readonly diverged: { readonly factId: string; readonly height: number; readonly code: string }[] = []
+
+  constructor(params: {
+    readonly logId: string
+    /** The authority genesis in force under sequencer epoch `epoch` (issuers follow takeovers). */
+    readonly genesisAt: (epoch: number) => AuthorityGenesis
+  }) {
+    this.#logId = params.logId
+    this.#genesisAt = params.genesisAt
+    const initial = AuthorityRegisters.initial(params.genesisAt(1))
+    this.#checkpoints.set(0, { height: 0, registers: initial, evaluation: evaluateAuthority(params.genesisAt(1), initial, 0) })
+  }
+
+  get height(): number {
+    return this.#entries.at(-1)?.height ?? 0
+  }
+
+  get size(): number {
+    return this.#entries.length
+  }
+
+  has(factId: string): boolean {
+    return this.#ids.has(factId)
+  }
+
+  /** Add settled authority facts (any order; already known ones are skipped). */
+  ingest(entries: readonly AuthorityViewEntry[]): number {
+    let added = 0
+    let firstChanged = Infinity
+    for (const e of entries) {
+      if (this.#ids.has(e.factId)) continue
+      this.#ids.add(e.factId)
+      const last = this.#entries.at(-1)
+      if (last !== undefined && last.height > e.height) {
+        const at = this.#entries.findIndex(x => x.height > e.height)
+        this.#entries.splice(at, 0, e)
+        firstChanged = Math.min(firstChanged, at)
+      } else {
+        this.#entries.push(e)
+      }
+      added += 1
+    }
+    if (firstChanged !== Infinity) {
+      for (const k of [...this.#checkpoints.keys()]) if (k > firstChanged) this.#checkpoints.delete(k)
+      if (this.#cursor !== null && this.#cursor.count > firstChanged) this.#cursor = null
+    }
+    return added
+  }
+
+  /** The authority after every fact settled at or below `height`. */
+  at(height: number): AuthorityAt {
+    // Entries at or below the height
+    let lo = 0
+    let hi = this.#entries.length
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1
+      if (this.#entries[mid]!.height <= height) lo = mid + 1
+      else hi = mid
+    }
+    const count = lo
+    let start: { count: number; at: AuthorityAt }
+    if (this.#cursor !== null && this.#cursor.count <= count && this.#cursor.count >= count - CHECKPOINT_EVERY) {
+      start = this.#cursor
+    } else {
+      const base = Math.floor(count / CHECKPOINT_EVERY) * CHECKPOINT_EVERY
+      let k = base
+      while (!this.#checkpoints.has(k)) k -= CHECKPOINT_EVERY
+      start = { count: k, at: this.#checkpoints.get(k)! }
+      if (this.#cursor !== null && this.#cursor.count <= count && this.#cursor.count > k) start = this.#cursor
+    }
+    let { registers, evaluation } = start.at
+    for (let i = start.count; i < count; i++) {
+      const e = this.#entries[i]!
+      const genesis = this.#genesisAt(e.epoch)
+      const current = evaluateAuthority(genesis, registers, e.timeMs)
+      const res = applyAuthorityFact(genesis, registers, current, e.fact, e.timeMs)
+      if (res.ok) {
+        registers = res.registers
+        evaluation = res.evaluation
+      } else if (!this.diverged.some(d => d.factId === e.factId)) {
+        this.diverged.push({ factId: e.factId, height: e.height, code: res.code })
+      }
+      if ((i + 1) % CHECKPOINT_EVERY === 0 && !this.#checkpoints.has(i + 1)) {
+        this.#checkpoints.set(i + 1, { height: e.height, registers, evaluation })
+      }
+    }
+    const at: AuthorityAt = { height: count === 0 ? 0 : this.#entries[count - 1]!.height, registers, evaluation }
+    this.#cursor = { count, at }
+    return at
+  }
+
+  latest(): AuthorityAt {
+    return this.at(Number.MAX_SAFE_INTEGER)
+  }
+
+  /** Whether `principalHex` may `action` on `resource` (a topic, or the log itself) at `height`. */
+  can(principalHex: string, action: string, resource: string, height: number): boolean {
+    const { evaluation } = this.at(height)
+    const p = vString(principalHex)
+    const a = vString(action)
+    return evaluation.queryCan(p, a, vString(resource)).allowed || evaluation.queryCan(p, a, vString(this.#logId)).allowed
+  }
+
+  readonly #grants = new Map<AuthorityRegisters, Readonly<Record<string, readonly string[]>>>()
+
+  /**
+   * Each member's capabilities at `height`, in the names reducers ask `ctx.can` for: Datalog
+   * actions (`admin`, `bind`, `admit`, `write`, `read`) and the role words programs use
+   * (`administrator`, `writer`, `reader`, `member`).
+   */
+  grants(height: number): Readonly<Record<string, readonly string[]>> {
+    const at = this.at(height)
+    let out = this.#grants.get(at.registers)
+    if (out !== undefined) return out
+    const log = vString(this.#logId)
+    const table: Record<string, string[]> = {}
+    const principals = new Set<string>([...at.registers.roles.keys(), ...at.registers.settledJoins.keys(), ...at.registers.openJoins.keys()])
+    for (const p of [...principals].sort()) {
+      const caps: string[] = []
+      for (const action of GRANT_ACTIONS) {
+        if (at.evaluation.queryCan(vString(p), vString(action), log).allowed) caps.push(action, ...(ACTION_WORDS[action] ?? []))
+      }
+      if (caps.length > 0) table[p] = caps
+    }
+    out = Object.freeze(table)
+    if (this.#grants.size > 64) this.#grants.delete(this.#grants.keys().next().value!)
+    this.#grants.set(at.registers, out)
+    return out
+  }
+
+  isSealed(action: string, resource: string, height: number): boolean {
+    return this.at(height).registers.isSealed(action, resource)
+  }
+
+  bindings(height: number): ReadonlyMap<string, BindRegister> {
+    return this.at(height).registers.bindings
+  }
+}
+
+/** The authority genesis under sequencer epoch `epoch`: issuers move to successors at takeovers. */
+export function authorityGenesisAtEpoch(
+  base: AuthorityGenesis,
+  chain: SequencerChain | null,
+  epoch: number,
+): AuthorityGenesis {
+  if (chain === null || epoch <= 1) return base
+  const issuers = new Set(base.trustedIssuers)
+  for (let e = 1; e < epoch; e++) {
+    const outgoing = chain.sequencers.get(e)
+    const successor = chain.sequencers.get(e + 1)
+    if (outgoing !== undefined && successor !== undefined && issuers.delete(outgoing)) issuers.add(successor)
+  }
+  return { ...base, trustedIssuers: [...issuers] }
+}
+
+/** The view entries of an authority page: each entry with the statement that settled it. */
+export function authorityViewEntries(
+  entries: readonly { readonly statementHeight: number; readonly publicFact?: SignedFact; readonly factId?: string }[],
+  statements: ReadonlyMap<number, DomainSettlementStatement>,
+  factIdOf: (fact: SignedFact) => string,
+): AuthorityViewEntry[] {
+  const out: AuthorityViewEntry[] = []
+  for (const e of entries) {
+    const st = statements.get(e.statementHeight)
+    if (st === undefined || e.publicFact === undefined) continue
+    out.push({ height: st.height, epoch: st.epoch, timeMs: st.time, fact: e.publicFact, factId: e.factId ?? factIdOf(e.publicFact) })
+  }
+  return out
+}

@@ -173,7 +173,7 @@ describe('sequencer takeover', () => {
     expect(verifyGroupEpochProof(source, group, 1, await b.proveGroupEpoch(source.logId, group, 1)).keyCommitment).toMatch(/^[0-9a-f]+$/u)
 
     // B sequences the next epoch: writes go on at the next positions
-    session.authorCommand({ domain: 'team', topic: 'notes', command: 'add', input: { text: 'after takeover' }, authorTimeMs: now() })
+    await session.authorCommand({ domain: 'team', topic: 'notes', command: 'add', input: { text: 'after takeover' }, authorTimeMs: now() })
     expect((await session.syncWithHost()).pushedCount).toBe(1)
     const pulled = await b.pullAfter(source.logId, 'scores', 0)
     expect(pulled.authorityStatement.epoch).toBe(2)
@@ -193,7 +193,7 @@ describe('sequencer takeover', () => {
     expect(await restarted.takeoversOf(source.logId)).toHaveLength(1)
     const again = memberSession(restarted, source, member)
     expect((await again.bootFromHost()).unwrappedLockboxCount).toBe(1)
-    again.authorCommand({ domain: 'team', topic: 'notes', command: 'add', input: { text: 'after restart' }, authorTimeMs: now() })
+    await again.authorCommand({ domain: 'team', topic: 'notes', command: 'add', input: { text: 'after restart' }, authorTimeMs: now() })
     expect((await again.syncWithHost()).pushedCount).toBe(1)
 
     // A, unaware, signs on in the old epoch once its freeze lapses: those cuts are void, before and after the relay
@@ -314,7 +314,7 @@ describe('sequencer takeover', () => {
     )
     const writer = memberSession(a, source, member)
     await writer.bootFromHost()
-    writer.authorCommand({ domain: 'team', topic: 'notes', command: 'add', input: { text: 'before' }, authorTimeMs: now() })
+    await writer.authorCommand({ domain: 'team', topic: 'notes', command: 'add', input: { text: 'before' }, authorTimeMs: now() })
     expect((await writer.syncWithHost()).pushedCount).toBe(1)
 
     // The owner (an admin) may export too
@@ -328,7 +328,7 @@ describe('sequencer takeover', () => {
     // The subscription carries on under the same id: B's next write wakes it too
     const onB = memberSession(b, source, member)
     await onB.bootFromHost()
-    onB.authorCommand({ domain: 'team', topic: 'notes', command: 'add', input: { text: 'after' }, authorTimeMs: now() })
+    await onB.authorCommand({ domain: 'team', topic: 'notes', command: 'add', input: { text: 'after' }, authorTimeMs: now() })
     expect((await onB.syncWithHost()).pushedCount).toBe(1)
     expect(await deliver(b)).toHaveLength(1)
     await expect(
@@ -357,7 +357,7 @@ describe('sequencer takeover', () => {
 
     const stale = memberSession(a, source, member)
     await stale.bootFromHost().catch(() => undefined)
-    stale.authorCommand({ domain: 'team', topic: 'notes', command: 'add', input: { text: 'too late' }, authorTimeMs: now() })
+    await stale.authorCommand({ domain: 'team', topic: 'notes', command: 'add', input: { text: 'too late' }, authorTimeMs: now() })
     await expect(stale.syncWithHost()).rejects.toThrow(/LOG_HANDED_OVER/u)
     // A reader of A learns where the log went from what A serves
     expect((await a.boot({ logId: source.logId })).takeovers).toHaveLength(1)
@@ -403,7 +403,7 @@ describe('sequencer takeover', () => {
     // About 6 MiB of entries: more than the 4 MiB a request body may carry
     const blob = 'x'.repeat(150_000)
     for (let i = 0; i < 40; i++) {
-      writer.authorCommand({ domain: 'feed', topic: 'feed', command: 'add', input: { i, blob }, authorTimeMs: now() })
+      await writer.authorCommand({ domain: 'feed', topic: 'feed', command: 'add', input: { i, blob }, authorTimeMs: now() })
       if (i % 5 === 4) await writer.syncWithHost()
     }
     await from.api.publishExportedView(
@@ -436,7 +436,7 @@ describe('sequencer takeover', () => {
       initialBindings: [{ domain: 'feed', topic: 'feed', programHash: notes.hash, initialState: [] }],
     })
     await reader.bootFromHost()
-    reader.authorCommand({ domain: 'feed', topic: 'feed', command: 'add', input: { i: 40 }, authorTimeMs: now() })
+    await reader.authorCommand({ domain: 'feed', topic: 'feed', command: 'add', input: { i: 40 }, authorTimeMs: now() })
     expect((await reader.syncWithHost()).pushedCount).toBe(1)
     expect((await to.api.pullAfter(genesis.logId, 'feed', 40)).entries).toHaveLength(1)
   })

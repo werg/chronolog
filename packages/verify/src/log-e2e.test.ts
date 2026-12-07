@@ -132,14 +132,14 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
     })
     ownerSession.setGroupKey(groupId, 1, epoch1Key)
 
-    ownerSession.authorCommand({ domain: 'public', topic: 'feed', command: 'add', input: { text: 'pub-1' }, authorTimeMs: 1_700_000_001_000 })
+    await ownerSession.authorCommand({ domain: 'public', topic: 'feed', command: 'add', input: { text: 'pub-1' }, authorTimeMs: 1_700_000_001_000 })
     clock.set(1_700_000_001_000)
     await ownerSession.syncWithHost()
     const pubCpRoot = await host.cas.put(utf8('public-cp-h1'), [], 'public')
     await publishCheckpointClaim(host, genesis.logId, { domain: 'public', height: 1, stateRoot: pubCpRoot, signer: owner })
 
-    ownerSession.authorCommand({ domain: 'public', topic: 'feed', command: 'add', input: { text: 'pub-2-delta' }, authorTimeMs: 1_700_000_002_000 })
-    ownerSession.authorCommand({ domain: 'private', topic: 'notes', command: 'add', input: { text: 'priv-secret' }, authorTimeMs: 1_700_000_002_500 })
+    await ownerSession.authorCommand({ domain: 'public', topic: 'feed', command: 'add', input: { text: 'pub-2-delta' }, authorTimeMs: 1_700_000_002_000 })
+    await ownerSession.authorCommand({ domain: 'private', topic: 'notes', command: 'add', input: { text: 'priv-secret' }, authorTimeMs: 1_700_000_002_500 })
     clock.set(1_700_000_002_500)
     await ownerSession.syncWithHost()
 
@@ -286,7 +286,7 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
     const peerC = makePeer(carol)
 
     // Phase 1: Alice writes initial fact and Bob catches up via sequenced pullAfter
-    peerA.authorCommand({ domain: 'app', topic: 'notes', command: 'add', input: { text: 'a-0' }, authorTimeMs: 1000 })
+    await peerA.authorCommand({ domain: 'app', topic: 'notes', command: 'add', input: { text: 'a-0' }, authorTimeMs: 1000 })
     clock.set(1000)
     await peerA.syncWithHost()
     clock.set(1001)
@@ -298,14 +298,14 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
     peerC.setOnline(false)
 
     // Alice keeps writing to host during partition
-    peerA.authorCommand({ domain: 'app', topic: 'notes', command: 'add', input: { text: 'a-1' }, authorTimeMs: 2500 })
+    await peerA.authorCommand({ domain: 'app', topic: 'notes', command: 'add', input: { text: 'a-1' }, authorTimeMs: 2500 })
     clock.set(2500)
     await peerA.syncWithHost()
 
     // Bob and Carol author concurrent interleaved offline facts (never touching sequencer positions!)
     for (let i = 0; i < 6; i++) {
-      peerB.authorCommand({ domain: 'app', topic: 'notes', command: 'add', input: { text: `b-${i}` }, authorTimeMs: 2000 + i * 200 })
-      peerC.authorCommand({ domain: 'app', topic: 'notes', command: 'add', input: { text: `c-${i}` }, authorTimeMs: 2100 + i * 200 })
+      await peerB.authorCommand({ domain: 'app', topic: 'notes', command: 'add', input: { text: `b-${i}` }, authorTimeMs: 2000 + i * 200 })
+      await peerC.authorCommand({ domain: 'app', topic: 'notes', command: 'add', input: { text: `c-${i}` }, authorTimeMs: 2100 + i * 200 })
     }
 
     // Verify Negentropy items use strictly content-intrinsic (authorTime, factId)
@@ -321,7 +321,7 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
 
     // Verify Hardened Metadata Negentropy strictly keys by (0, factId)
     const hiddenPeer = makePeer(carol, true)
-    hiddenPeer.authorCommand({ domain: 'app', topic: 'notes', command: 'add', input: { text: 'hidden-t' }, authorTimeMs: 999999 })
+    await hiddenPeer.authorCommand({ domain: 'app', topic: 'notes', command: 'add', input: { text: 'hidden-t' }, authorTimeMs: 999999 })
     expect(hiddenPeer.exportNegentropyItems('app').every(it => it.timestamp === 0)).toBe(true)
 
     // Phase 3: Partition heals — all 3 peers sync & reconcile with host and converge bit-identically!
@@ -387,8 +387,8 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
 
     // Bob goes offline and authors 2 commands at epoch 1 (provisional immediately!)
     bobSession.setOnline(false)
-    const offline1 = bobSession.authorCommand({ domain: 'team', topic: 'notes', command: 'add', input: { text: 'bob-offline-1' }, authorTimeMs: 10_000 })
-    const offline2 = bobSession.authorCommand({ domain: 'team', topic: 'notes', command: 'add', input: { text: 'bob-offline-2' }, authorTimeMs: 10_500 })
+    const offline1 = await bobSession.authorCommand({ domain: 'team', topic: 'notes', command: 'add', input: { text: 'bob-offline-1' }, authorTimeMs: 10_000 })
+    const offline2 = await bobSession.authorCommand({ domain: 'team', topic: 'notes', command: 'add', input: { text: 'bob-offline-2' }, authorTimeMs: 10_500 })
     expect(offline1.provisionalOutcome?.status).toBe('accepted')
     expect(offline2.provisionalOutcome?.status).toBe('accepted')
 
@@ -421,7 +421,7 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
     aliceSession.setGroupKey(groupId, 2, epoch2Key)
 
     // Removed member Charlie attempts to write under stale epoch 1 -> rejected with EPOCH_ROTATION_REQUIRED & no lockbox!
-    charlieSession.authorCommand({ domain: 'team', topic: 'notes', command: 'add', input: { text: 'charlie-stale' }, authorTimeMs: 11_100 })
+    await charlieSession.authorCommand({ domain: 'team', topic: 'notes', command: 'add', input: { text: 'charlie-stale' }, authorTimeMs: 11_100 })
     clock.set(11_200)
     const charlieSync = await charlieSession.syncWithHost()
     expect(charlieSync.pushedCount).toBe(0)
@@ -511,7 +511,7 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
     await captainS.subscribeNotices({ group: groupId, selectors: ['@release-captain'], layer1Wakeups: false })
 
     // Part A: Layer-2 opaque tag matching via signed OuterNoticeHeader wakes ONLY @review-pilot
-    aliceS.authorCommand({ domain: 'chat', topic: 'messages', command: 'add', input: { text: 'hey @review-pilot please check PR' }, authorTimeMs: 1000 })
+    await aliceS.authorCommand({ domain: 'chat', topic: 'messages', command: 'add', input: { text: 'hey @review-pilot please check PR' }, authorTimeMs: 1000 })
     clock.set(1000)
     await aliceS.syncWithHost()
 
@@ -572,7 +572,7 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
     // Recipient upgrades active view to v2, while honest offline Alice still authors using pinned v1!
     pilotS.registerNotificationView(viewV2, { active: true })
     aliceS.setGroupKey(groupId, 2, epoch2Key)
-    aliceS.authorCommand({
+    await aliceS.authorCommand({
       domain: 'chat',
       topic: 'messages',
       command: 'add',
@@ -597,7 +597,7 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
     const forgedTags = [...pilotSub.opaqueTags, ...captainSub.opaqueTags]
 
     // Forged bad notice #1
-    spammerS.authorCommand({
+    await spammerS.authorCommand({
       domain: 'chat',
       topic: 'messages',
       command: 'add',
@@ -618,7 +618,7 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
     expect(await host.canNotify(genesis.logId, groupId, spammer.publicKeyHex)).toBe(true)
 
     // Forged bad notice #2 -> second independent confirmation reaches K = 2 -> REVOKED!
-    spammerS.authorCommand({
+    await spammerS.authorCommand({
       domain: 'chat',
       topic: 'messages',
       command: 'add',
@@ -638,7 +638,7 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
     expect(await host.canNotify(genesis.logId, groupId, spammer.publicKeyHex)).toBe(false)
 
     // Spammer's 3rd attempt is silently dropped from Layer-2 delivery by the host!
-    spammerS.authorCommand({
+    await spammerS.authorCommand({
       domain: 'chat',
       topic: 'messages',
       command: 'add',
@@ -745,7 +745,7 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
     expect(act1.keyIncluded).toBe(true)
 
     // Alice submits cmd1 at committed dependency cut `team@1` -> ACCEPTED!
-    projectSession.authorCommand({ domain: 'app', topic: 'notes', command: 'add', input: { text: 'draft-spec-v1' }, authorTimeMs: 1100 })
+    await projectSession.authorCommand({ domain: 'app', topic: 'notes', command: 'add', input: { text: 'draft-spec-v1' }, authorTimeMs: 1100 })
     clock.set(1100)
     await projectSession.syncWithHost()
 
@@ -767,12 +767,12 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
     expect(act2.keyIncluded).toBe(false)
 
     // Alice submits cmd2 AFTER revocation -> settled against committed dependency `team@2` -> DENIED!
-    projectSession.authorCommand({ domain: 'app', topic: 'notes', command: 'add', input: { text: 'unauthorized-prod-push' }, authorTimeMs: 2100 })
+    await projectSession.authorCommand({ domain: 'app', topic: 'notes', command: 'add', input: { text: 'unauthorized-prod-push' }, authorTimeMs: 2100 })
     clock.set(2100)
     await projectSession.syncWithHost()
 
     // Replay the ENTIRE settled history strictly against each height's exact committed `links.foreignImports`!
-    const replayAll = projectSession.replaySettledPrefix('app')
+    const replayAll = await projectSession.replaySettledPrefix('app')
     expect(replayAll.outcomes).toHaveLength(2)
     expect(replayAll.outcomes[0]?.status).toBe('accepted') // cmd1 at team@1 STILL accepted!
     expect(replayAll.outcomes[1]?.status).toBe('rejected') // cmd2 at team@2 DENIED!
@@ -810,7 +810,7 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
     parentSession.setGroupKey(groupId, 1, epoch1Key)
 
     // Settled commit #1 + published checkpoint stored in host.cas
-    parentSession.authorCommand({ domain: 'repo', topic: 'commits', command: 'add', input: { text: 'initial-commit' }, authorTimeMs: 1000 })
+    await parentSession.authorCommand({ domain: 'repo', topic: 'commits', command: 'add', input: { text: 'initial-commit' }, authorTimeMs: 1000 })
     clock.set(1000)
     await parentSession.syncWithHost()
 
@@ -827,7 +827,7 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
 
     // 6a. Local provisional fork (`baseCut: 'local'`) captures unsynced offline edits with zero host I/O!
     parentSession.setOnline(false)
-    parentSession.authorCommand({ domain: 'repo', topic: 'commits', command: 'add', input: { text: 'unsynced-offline-draft' }, authorTimeMs: 1500 })
+    await parentSession.authorCommand({ domain: 'repo', topic: 'commits', command: 'add', input: { text: 'unsynced-offline-draft' }, authorTimeMs: 1500 })
     const localSim = await parentSession.fork({
       scope: 'log',
       lifetime: 'in-memory',
@@ -951,13 +951,13 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
     })
 
     // t = 1,000 ms (bucket 0): Burst 1 & 2 succeed (capacity = 2 consumed down to 0)
-    const c1 = session.authorCommand({ domain: 'app', topic: 'quotas', command: 'consume', input: { cost: 1 }, authorTimeMs: 1_000 })
+    const c1 = await session.authorCommand({ domain: 'app', topic: 'quotas', command: 'consume', input: { cost: 1 }, authorTimeMs: 1_000 })
     clock.set(1_000)
     const s1 = await session.syncWithHost()
     expect(s1.pushedCount).toBe(1)
     expect(session.getEngine('app').getOutcome(c1.factId, 0)?.status).toBe('accepted')
 
-    const c2 = session.authorCommand({ domain: 'app', topic: 'quotas', command: 'consume', input: { cost: 1 }, authorTimeMs: 1_000 })
+    const c2 = await session.authorCommand({ domain: 'app', topic: 'quotas', command: 'consume', input: { cost: 1 }, authorTimeMs: 1_000 })
     clock.set(1_000)
     const s2 = await session.syncWithHost()
     expect(s2.pushedCount).toBe(1)
@@ -965,7 +965,7 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
 
     // t = 1,000 ms (still bucket 0): Burst 3 passes Datalog ingress (3 <= 5)
     // but is REJECTED by chronolog/quotas continuous token bucket!
-    const c3 = session.authorCommand({ domain: 'app', topic: 'quotas', command: 'consume', input: { cost: 1 }, authorTimeMs: 1_000 })
+    const c3 = await session.authorCommand({ domain: 'app', topic: 'quotas', command: 'consume', input: { cost: 1 }, authorTimeMs: 1_000 })
     clock.set(1_000)
     const s3 = await session.syncWithHost()
     expect(s3.pushedCount).toBe(1) // Ingress accepted it (coarse tumbling limit = 5)
@@ -975,21 +975,21 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
 
     // t = 2,000 ms (1 sec later, STILL inside the same 60s tumbling bucket 0!):
     // Continuous refill replenished 1.0 token -> cost:1 ACCEPTED!
-    const c4 = session.authorCommand({ domain: 'app', topic: 'quotas', command: 'consume', input: { cost: 1 }, authorTimeMs: 2_000 })
+    const c4 = await session.authorCommand({ domain: 'app', topic: 'quotas', command: 'consume', input: { cost: 1 }, authorTimeMs: 2_000 })
     clock.set(2_000)
     const s4 = await session.syncWithHost()
     expect(s4.pushedCount).toBe(1)
     expect(session.getEngine('app').getOutcome(c4.factId, 0)?.status).toBe('accepted')
 
     // t = 2,000 ms: Variable cost = 2 exceeds 0 remaining tokens -> ingress #5 passes, fold rejects!
-    const c5 = session.authorCommand({ domain: 'app', topic: 'quotas', command: 'consume', input: { cost: 2 }, authorTimeMs: 2_000 })
+    const c5 = await session.authorCommand({ domain: 'app', topic: 'quotas', command: 'consume', input: { cost: 2 }, authorTimeMs: 2_000 })
     clock.set(2_000)
     const s5 = await session.syncWithHost()
     expect(s5.pushedCount).toBe(1)
     expect(session.getEngine('app').getOutcome(c5.factId, 0)?.status).toBe('rejected')
 
     // t = 2,000 ms: 6th fact in tumbling bucket 0 is REJECTED AT INGRESS by Datalog tumbling window!
-    session.authorCommand({ domain: 'app', topic: 'quotas', command: 'consume', input: { cost: 1 }, authorTimeMs: 2_000 })
+    await session.authorCommand({ domain: 'app', topic: 'quotas', command: 'consume', input: { cost: 1 }, authorTimeMs: 2_000 })
     clock.set(2_000)
     const s6 = await session.syncWithHost()
     expect(s6.pushedCount).toBe(0)
@@ -997,7 +997,7 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
     expect(s6.rejected[0]?.code).toBe('INGRESS_RATE_LIMITED')
 
     // t = 61,000 ms (tumbling bucket 1): Datalog GCs expired bucket 0 & refills token bucket back to capacity = 2!
-    const c7 = session.authorCommand({ domain: 'app', topic: 'quotas', command: 'consume', input: { cost: 2 }, authorTimeMs: 61_000 })
+    const c7 = await session.authorCommand({ domain: 'app', topic: 'quotas', command: 'consume', input: { cost: 2 }, authorTimeMs: 61_000 })
     clock.set(61_000)
     const s7 = await session.syncWithHost()
     expect(s7.pushedCount).toBe(1)

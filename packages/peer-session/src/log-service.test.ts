@@ -100,8 +100,8 @@ describe('hosted log service', () => {
       })
     const memberSession = session(client, member)
     expect((await memberSession.bootFromHost()).unwrappedLockboxCount).toBe(1)
-    memberSession.authorCommand({ domain: 'team', topic: 'notes', command: 'add', input: { text: 'hidden' }, authorTimeMs: Date.now() })
-    memberSession.authorCommand({ domain: 'feed', topic: 'feed', command: 'add', input: { text: 'public' }, authorTimeMs: Date.now() })
+    await memberSession.authorCommand({ domain: 'team', topic: 'notes', command: 'add', input: { text: 'hidden' }, authorTimeMs: Date.now() })
+    await memberSession.authorCommand({ domain: 'feed', topic: 'feed', command: 'add', input: { text: 'public' }, authorTimeMs: Date.now() })
     expect((await memberSession.syncWithHost()).pushedCount).toBe(2)
 
     const before = await first.boot({ logId: genesis.logId })
@@ -125,7 +125,7 @@ describe('hosted log service', () => {
     const { client: secondClient } = overHttp(second)
     const reader = session(secondClient, member)
     expect((await reader.bootFromHost()).unwrappedLockboxCount).toBe(1)
-    reader.authorCommand({ domain: 'feed', topic: 'feed', command: 'add', input: { text: 'after restart' }, authorTimeMs: Date.now() })
+    await reader.authorCommand({ domain: 'feed', topic: 'feed', command: 'add', input: { text: 'after restart' }, authorTimeMs: Date.now() })
     expect((await reader.syncWithHost()).pushedCount).toBe(1)
     expect(await feed(second)).toHaveLength(2)
   })
@@ -145,7 +145,7 @@ describe('hosted log service', () => {
         logId: genesis.logId, identity: owner, host: writer, domains: genesis.domains, programs: [notes],
         initialBindings: [{ domain: 'feed', topic: 'feed', programHash: notes.hash, initialState: [] }],
       })
-      for (let i = 0; i < history; i++) session.authorCommand({ domain: 'feed', topic: 'feed', command: 'add', input: { i }, authorTimeMs: Date.now() })
+      for (let i = 0; i < history; i++) await session.authorCommand({ domain: 'feed', topic: 'feed', command: 'add', input: { i }, authorTimeMs: Date.now() })
       await session.syncWithHost()
       // Reads of the domain's Negentropy index (a B+tree) grow with its height, the rest not at all
       let reads = 0

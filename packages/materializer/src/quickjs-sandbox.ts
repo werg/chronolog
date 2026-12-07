@@ -306,6 +306,12 @@ export interface ReducerInvocationInput {
   /** Logical request identity for pure stable effect IDs; never a release authorization. */
   readonly effectIdentity?: InvocationEffectIdentity | undefined
   readonly keyExposureValues?: Readonly<Record<string, JsonValue>> | undefined
+  /**
+   * The log's authority as data: each principal's capabilities at the command's authority height.
+   * When given, `ctx.can(capability, actor)` answers from it (a log with a Datalog authority);
+   * otherwise it asks the `$admission` topic.
+   */
+  readonly authorityGrants?: Readonly<Record<string, readonly string[]>> | undefined
   readonly observationValues?: Readonly<Record<string, JsonValue>> | undefined
   readonly imports: Readonly<Record<string, string>>
   readonly builtins: Readonly<Record<string, string>>
@@ -558,7 +564,8 @@ function nestedQueryMemoKey(input: ReducerInvocationInput, depth: number, payloa
   return JSON.stringify([
     depth, input.local === true, input.closedImports === true, input.executionEnvironment, input.moduleSpecifier, input.exportName, input.logId, input.casPartition,
     input.maxMemoryBytes, input.maxFuel, jsonDigest(input.state).hash, configJson(input.observationValues), configJson(input.keyExposureValues), configJson(input.publicInterpretationContext === undefined ? input.interpretationContext : [input.interpretationContext ?? null, input.publicInterpretationContext]),
-  ]) + '\u0000' + configJson(input.imports) + '\u0000' + configJson(input.builtins) + '\u0000' + configJson(input.config) + '\u0000' + payloadJson
+  ]) + '\u0000' + configJson(input.imports) + '\u0000' + configJson(input.builtins) + '\u0000' + configJson(input.config) +
+    '\u0000' + configJson(input.authorityGrants) + '\u0000' + payloadJson
 }
 
 /** Per-invocation entry module name (also what a reducer resolves `__chronolog_entry__` to). */
@@ -1009,6 +1016,7 @@ export class QuickJsSandbox {
       effectIdentity: input.effectIdentity,
       observationValues: input.observationValues,
       keyExposureValues: input.keyExposureValues,
+      ...(input.authorityGrants === undefined ? {} : { authorityGrants: input.authorityGrants }),
       state: topicState,
       payload: normalizeJsonValue(rawQueryInput),
       topics: input.topics,
@@ -1940,6 +1948,10 @@ export class QuickJsSandbox {
               const actor = actorH === undefined || ctx.typeof(actorH) === 'undefined'
                 ? (input.tx?.author ?? '')
                 : vmString(actorH)
+              if (input.authorityGrants !== undefined) {
+                fuel.charge(hostBytesFuel(utf8(capability).length + utf8(actor).length))
+                return Object.hasOwn(input.authorityGrants, actor) && input.authorityGrants[actor]!.includes(capability) ? ctx.true : ctx.false
+              }
               const qInput: Record<string, JsonValue> = {
                 kind: 'can',
                 capability,
