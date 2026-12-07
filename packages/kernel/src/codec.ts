@@ -311,6 +311,14 @@ export function signFact(fact: UnsignedFact, signingSeed: Uint8Array): SignedFac
   return { ...fact, signature: sig }
 }
 
+function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.length !== b.length) return false
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false
+  }
+  return true
+}
+
 export function verifySignedFact(fact: SignedFact): boolean {
   try {
     validateUnsignedFact(fact)
@@ -322,6 +330,7 @@ export function verifySignedFact(fact: SignedFact): boolean {
     if (fact.outerNoticeHeader !== undefined) {
       const factHash = computeFactId(fact)
       if (fact.outerNoticeHeader.factHash !== factHash) return false
+      if (!bytesEqual(fact.outerNoticeHeader.signer, fact.author)) return false
       if (!verifyOuterNoticeHeader(fact.outerNoticeHeader)) return false
     }
     return true

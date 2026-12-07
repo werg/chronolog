@@ -1,5 +1,5 @@
 /**
- * Chronolog v3 Redesign Architecture Walkthrough
+ * Chronolog Architecture Walkthrough
  *
  * Exercises:
  *   1. 1-RTT boot + Datalog authority + Prolly-tree inclusion proof verification

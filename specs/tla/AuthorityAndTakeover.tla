@@ -1,6 +1,6 @@
 ---- MODULE AuthorityAndTakeover ----
-\* Bounded formal model of Chronolog Redesign Phase 1 authority, settlement,
-\* takeover, and committed-dependency invariants (REDESIGN.md §4.1, §4.2, §4.4, §4.7):
+\* Bounded formal model of Chronolog authority, settlement,
+\* takeover, and committed-dependency invariants:
 \*   1) Height-stratified authority verification: statement h+1 is checked strictly
 \*      against the authority state settled at height h before h+1's delta is ingested.
 \*   2) Monotonic recovery fence: revoking a standby advances `recoveryFence`; any

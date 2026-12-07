@@ -51,7 +51,7 @@ function createNotesProgram(options?: { readonly requireCanWrite?: boolean }): D
   }
 }
 
-describe('Phase 3 Redesign E2E Acceptance Suite (Workstreams d, e, k)', () => {
+describe('End-to-End Log Service & Session Acceptance Suite', () => {
   beforeEach(() => clock.set(0))
 
   // =========================================================================

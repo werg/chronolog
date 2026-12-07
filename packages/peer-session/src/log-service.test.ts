@@ -21,6 +21,7 @@ import {
   decodeLogWire,
   encodeLogWire,
   openLogServiceHost,
+  signHostRequest,
   type LogServiceHost,
 } from './log-service.js'
 
@@ -104,7 +105,12 @@ describe('hosted log service', () => {
     expect((await memberSession.syncWithHost()).pushedCount).toBe(2)
 
     const before = await first.boot({ logId: genesis.logId })
-    expect(await first.service.getEntriesByFactIds(genesis.logId, 'team', [])).toEqual([])
+    await expect(first.service.getEntriesByFactIds(genesis.logId, 'team', [])).rejects.toThrow('PULL_UNAUTHORIZED')
+    expect(
+      await first.service.getEntriesByFactIds(genesis.logId, 'team', [], {
+        reader: signHostRequest({ action: 'pull', logId: genesis.logId, body: { domain: 'team' }, issuedAtMs: Date.now(), signer: member }),
+      }),
+    ).toEqual([])
 
     // Restart: a new host on the same store reads what the last one committed, signatures and all
     const second = openLogServiceHost({ identity, store })
@@ -126,7 +132,7 @@ describe('hosted log service', () => {
 
   it('opens a log by reading its head records, however long its history', async () => {
     // Count the records a fresh service reads to open a log and sequence one more entry
-    const coldStart = async (history: number): Promise<number> => {
+    const coldStart = async (history: number): Promise<{ readonly records: number; readonly index: number }> => {
       const store = new MemoryBytesStore()
       const identity = createLogIdentity()
       const owner = createLogIdentity()
@@ -141,16 +147,19 @@ describe('hosted log service', () => {
       })
       for (let i = 0; i < history; i++) session.authorCommand({ domain: 'feed', topic: 'feed', command: 'add', input: { i }, authorTimeMs: Date.now() })
       await session.syncWithHost()
+      // Reads of the domain's Negentropy index (a B+tree) grow with its height, the rest not at all
       let reads = 0
+      let indexReads = 0
+      const count = (key: string) => (key.includes('/n/') ? indexReads++ : reads++)
       const counted: BytesStore = {
         ...store,
-        get: key => (reads++, store.get(key)),
+        get: key => (count(key), store.get(key)),
         put: (key, value) => store.put(key, value),
         putMany: entries => store.putMany(entries),
         deleteMany: keys => store.deleteMany(keys),
         async *iteratePrefix(prefix: string) {
           for await (const e of store.iteratePrefix(prefix)) {
-            reads++
+            count(e.key)
             yield e
           }
         },
@@ -171,11 +180,12 @@ describe('hosted log service', () => {
       )
       expect((await reopened.submitEntry(genesis.logId, { domain: 'feed', publicFact })).ok).toBe(true)
       expect((await reopened.pullAfter(genesis.logId, 'feed', history)).entries).toHaveLength(1)
-      return reads
+      return { records: reads, index: indexReads }
     }
     const short = await coldStart(3)
     const long = await coldStart(120)
-    expect(long).toBe(short)
+    expect(long.records).toBe(short.records)
+    expect(long.index).toBeLessThanOrEqual(short.index + 1)
   })
 
   it('writes nothing for a call that fails', async () => {
@@ -244,5 +254,52 @@ describe('hosted log service', () => {
     expect((await post('/log/info', '{"a":1}'))!.status).toBe(400)
     expect((await handler(new Request('http://service.test/log/info')))!.status).toBe(405)
     expect(await handler(new Request('http://service.test/elsewhere'))).toBeNull()
+  })
+
+  it('escapes single-key wire tag collisions, strips __proto__, and enforces streaming byte cap', async () => {
+    expect(decodeLogWire(encodeLogWire({ $n: 'not-a-bigint', nested: { $b: 'plain' } }))).toEqual({
+      $n: 'not-a-bigint',
+      nested: { $b: 'plain' },
+    })
+    const decoded = decodeLogWire('{"__proto__":{"polluted":true},"ok":1}') as Record<string, unknown>
+    expect(decoded.ok).toBe(1)
+    expect(({} as Record<string, unknown>).polluted).toBeUndefined()
+    expect(Object.hasOwn(decoded, '__proto__')).toBe(false)
+
+    const host = openLogServiceHost({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const { handler } = overHttp(host, { maxBodyBytes: 64 })
+    const multiByteBody = JSON.stringify(['€'.repeat(30)]) // 30 chars -> 90 UTF-8 bytes (> 64)
+    const res = await handler(new Request('http://service.test/log/info', { method: 'POST', body: multiByteBody }))
+    expect(res!.status).toBe(413)
+  })
+
+  it('requires reader auth for reconcileUnsequenced on private domains and preserves cursor on publishExportedView', async () => {
+    const host = openLogServiceHost({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const owner = createLogIdentity()
+    const genesis = await createLog(host, {
+      creator: owner,
+      domains: [
+        { domain: 'pub', label: 'public', isDefaultDomain: true, topics: ['app'], order: 'authored' },
+        { domain: 'priv', label: 'team', isDefaultDomain: false, topics: ['secret'], order: 'authored' },
+      ],
+    })
+    const emptyMsg = { v: 1 as const, ranges: [] }
+    await expect(host.reconcileUnsequenced(genesis.logId, 'priv', emptyMsg)).rejects.toThrow('PULL_UNAUTHORIZED')
+    const reader = signHostRequest({ action: 'pull', logId: genesis.logId, body: { domain: 'priv' }, issuedAtMs: Date.now(), signer: owner })
+    const rec = await host.reconcileUnsequenced(genesis.logId, 'priv', emptyMsg, { reader })
+    expect(rec.haveIds).toEqual([])
+
+    const view = await host.publishExportedView(
+      genesis.logId,
+      signHostRequest({
+        action: 'publish_export',
+        logId: genesis.logId,
+        body: { domain: 'pub', viewName: 'items', entries: [['k1', new Uint8Array([1])]] },
+        issuedAtMs: Date.now(),
+        signer: owner,
+      }),
+    )
+    expect(view.statement.from).toBe(0)
+    expect(view.statement.to).toBe(0)
   })
 })

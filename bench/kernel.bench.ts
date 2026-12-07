@@ -1,7 +1,7 @@
 /**
- * Chronolog §11.4 Redesign Comprehensive Performance Benchmark Suite.
+ * Chronolog Comprehensive Performance Benchmark Suite.
  *
- * Measures every core redesign capability end-to-end:
+ * Measures every core capability end-to-end:
  *   1. 10k-member authority roster checks/sec (SQL/DBSP+DRed, Rust pure-WASM jet, Reference Interpreter)
  *   2. High-fan-out delegation revocation (1,000 nodes) + ordered `rank` updates (invite `maxUses`)
  *   3. Prolly-tree throughput: 10k-key build, single-key incremental mutation, O(diff) on 10k trees (10 changed keys),
@@ -12,7 +12,7 @@
  *   7. Sovereign 3-layer fuel & DomainFoldEngine: ops/sec with `SovereignFuelMeter` + `FeePolicyHook` + atomic `upgrade`
  *
  * Usage:
- *   pnpm exec tsx bench/kernel.bench.ts [--json artifacts/redesign-bench.json]
+ *   pnpm exec tsx bench/kernel.bench.ts [--json artifacts/kernel-bench.json]
  */
 import { mkdir, writeFile } from 'node:fs/promises'
 import { dirname } from 'node:path'
@@ -1205,7 +1205,8 @@ async function benchFuelAndDomainFold() {
 
 async function main() {
   const startedAt = new Date().toISOString()
-  console.log('Running Chronolog §11.4 Redesign Performance Benchmark Suite...\n')
+  const checkMode = process.argv.includes('--check')
+  console.log('Running Chronolog Kernel Performance Benchmark Suite...\n')
 
   const roster10k = await benchAuthorityRoster10k()
   console.log(
@@ -1259,9 +1260,11 @@ async function main() {
       `atomicUpgrades=${fuelAndFold.atomicUpgradesPerSec}/s (${fuelAndFold.atomicUpgradeMs}ms for ${fuelAndFold.atomicUpgrades})`,
   )
 
+  const peakRssMiB = Math.round((process.memoryUsage().rss / (1024 * 1024)) * 100) / 100
   const report = {
     startedAt,
     nodeVersion: process.version,
+    peakRssMiB,
     roster10k,
     delegationAndRank,
     prolly10k,
@@ -1276,6 +1279,34 @@ async function main() {
     await mkdir(dirname(jsonPath), { recursive: true })
     await writeFile(jsonPath, `${JSON.stringify(report, null, 2)}\n`, 'utf8')
     console.log(`\nWrote benchmark report to ${jsonPath}`)
+  }
+
+  if (checkMode) {
+    const violations: string[] = []
+    const checkMax = (label: string, actual: number, max: number) => {
+      if (!Number.isFinite(actual) || actual > max) violations.push(`${label}=${actual} > ${max}`)
+    }
+    const checkMin = (label: string, actual: number, min: number) => {
+      if (!Number.isFinite(actual) || actual < min) violations.push(`${label}=${actual} < ${min}`)
+    }
+    // Generous-for-CI-noise ceilings that still catch real algorithmic/memory regressions
+    checkMax('peakRssMiB', peakRssMiB, 1024)
+    checkMax('roster10k.wasmJet.evalMs', roster10k.wasmJet.evalMs, 2500)
+    checkMax('roster10k.sqlDbsp.incrementalDeltaMs', roster10k.sqlDbsp.incrementalDeltaMs, 500)
+    checkMax('delegationAndRank.sqlDbspFullTreeRevokeMs', delegationAndRank.sqlDbspFullTreeRevokeMs, 1500)
+    checkMax('prolly10k.singleMutationMs', prolly10k.singleMutationMs, 50)
+    checkMax('prolly10k.hashDiff10ChangedMs', prolly10k.hashDiff10ChangedMs, 50)
+    checkMax('prolly10k.verifyInclusionUs', prolly10k.verifyInclusionUs, 5000)
+    checkMax('historicalSnapshots.historicalVerifyUs', historicalSnapshots.historicalVerifyUs, 5000)
+    checkMax('bootCatchupNegentropy.negentropyRounds', bootCatchupNegentropy.negentropyRounds, 8)
+    checkMax('bootCatchupNegentropy.negentropy5k50DiffMs', bootCatchupNegentropy.negentropy5k50DiffMs, 1000)
+    checkMax('pqMls.commitVerifyDeterministicMs', pqMls.commitVerifyDeterministicMs, 500)
+    checkMin('fuelAndFold.commandOpsPerSec', fuelAndFold.commandOpsPerSec, 200)
+    if (violations.length > 0) {
+      console.error(`\nKERNEL_BENCH_REGRESSION:\n  - ${violations.join('\n  - ')}`)
+      process.exit(1)
+    }
+    console.log(`\nKernel benchmark gate PASSED (peakRssMiB=${peakRssMiB}).`)
   }
 }
 

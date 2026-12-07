@@ -8,12 +8,25 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+### On-log modules
+
+## [0.2.0] - 2026-12-07
+
+### Outer shell (SemVer: `0.2.0`)
+
+- Published all 14 zero-native-build packages on npm at `0.2.0`: umbrella `@chronolog/peer-session`, developer CLI & packer `@chronolog/pack`, `@chronolog/authority`, `@chronolog/signals`, `@chronolog/consensus-engines`, and 9 à-la-carte building blocks (`@chronolog/protocol`, `@chronolog/crypto`, `@chronolog/records`, `@chronolog/prolly`, `@chronolog/datalog`, `@chronolog/kernel`, `chronolog-db`, `@chronolog/materializer`, `@chronolog/derivations`).
+- Added the `chronolog` CLI (`init`, `pack`, `pack --watch`, `check`, `verify`, `plan-upgrade`, `pack-npm`, `inspect`) and universal `.mjs` + `.d.ts` bundle emitters in `@chronolog/pack`.
+- Shipped portable reducer TypeScript interfaces (`./reducer-types`) and 37 verified ambient module declarations (`./reducer-env`) for `chronolog:*` builtins and `chronolog/*` standard modules, guarded by `tools/check-reducer-env.mjs`.
+- Expanded `@chronolog/peer-session/testing` with `createReducerTest`, `createTestLog`, `testReplayDeterminism`, and `createLogSessionTest`.
+- Added cross-bundle `Symbol.hasInstance` brands to shared error classes (`CasMissingNodeError`, `MissingDependencyError`, `FuelExhaustedError`, etc.) for safe à-la-carte multi-package composition.
+- Unified v1 runtime: all 7 Datalog presets in `authority-jet.wasm`, sovereign 3-layer fuel, clean-fork SQLite reconstruction, PQ-MLS, O(1) prefix-XOR Negentropy sync, and `LogService`/`LogSession` HTTP & SQL host storage.
 - Node applications can carry sync-v3 and live signals over Iroh. The optional peer binding exposes its current direct or relay route. The session archive includes runnable JavaScript and two-process SQLite examples. [Iroh replication](docs/IROH.md)
 - The browser playground runs two independent SQLite replicas and supports manual one-way delivery. [Getting started](docs/GETTING_STARTED.md)
 
 ### On-log modules
 
 - New versions of `chronolog/publications` read host reservations from the public binding’s `config.reservedPathRoots`. Configure them before upgrading a host that reserves URL namespaces. Existing logs retain their pinned module until explicitly upgraded. Public and group-private releases use the same path policy. [Publication path configuration](docs/ARCHITECTURE.md)
+- Deterministic core runtime profile updated to `quickjs-ng@0.32.0-chronolog.4` and `chronolog:crypto` `crypto@5`.
 
 ## [0.1.0] - 2026-12-01
 

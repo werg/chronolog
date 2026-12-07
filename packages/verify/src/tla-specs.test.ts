@@ -239,7 +239,7 @@ describe('Layer 1 — Chronolog TLA+ Protocol Specifications (checked via tla-ts
       "CommitStatement ==\n  /\\ ~takeoverConflict\n  /\\ ~sameEpochEquivocation\n  /\\ height < MaxHeight\n  /\\ lastVerifiedHeight' = height + 1",
       'HeightStratifiedVerification',
     ],
-  ])('refutes redesign authority/takeover mutation: %s', async (_name, guarded, weakened, invariant) => {
+  ])('refutes authority/takeover mutation: %s', async (_name, guarded, weakened, invariant) => {
     const source = await readFile(resolve(root, 'specs/tla/AuthorityAndTakeover.tla'), 'utf8')
     const config = await readFile(resolve(root, 'specs/tla/AuthorityAndTakeover.cfg'), 'utf8')
     expect(source).toContain(guarded)

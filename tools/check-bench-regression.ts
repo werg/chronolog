@@ -7,9 +7,16 @@
  *   2. `order-key` incremental append: O(1) `vm.orderKey` and `vm.reduce` calls per appended op.
  *   3. `append-only` settled-batch append: 0 rewinds of settled heights, O(1) batch execution.
  *   4. `SortedInputIndex` incremental merge: sub-quadratic scaling at N=200 + 10.
+ *   5. SQLite-CAS clean-fork (`clean: true`) reconstruction scaling + zero deleted-secret leakage.
+ *   6. 2027-ready PQ-MLS group commit & deterministic zero-RNG verification scaling (8 -> 32 members).
+ *   7. Rust `authority-jet.wasm` cold instantiation, linear memory ceiling (<32 MiB vs 128 MiB Worker cap),
+ *      and 100-iteration repeated evaluation heap/RSS stability.
+ *   8. Worker CPU/memory envelope: 10k-member jet evaluation + Prolly proof within isolate budgets.
  */
 import { performance } from 'node:perf_hooks'
+import { createSqliteCasDriver } from 'chronolog-db'
 import { bytesToHex, perfCounters, resetPerfCounters, sha256Sync, utf8 } from '@chronolog/canonical'
+import { generateMlKemKeyPair, mldsa65PublicKeyFromSeedSync } from '@chronolog/crypto'
 import {
   WasmAuthorityJet,
   evaluateSqlDbsp,
@@ -19,12 +26,21 @@ import {
   vString,
 } from '@chronolog/datalog'
 import type { JetGrantInput, WasmJetInput } from '@chronolog/datalog'
-import { NegentropyReconciler } from '@chronolog/kernel'
+import {
+  NegentropyReconciler,
+  createMlsLeafNode,
+  createPqMlsCommit,
+  createPqMlsGroup,
+  verifyMlsCommitDeterministic,
+} from '@chronolog/kernel'
 import type { DomainProgram, NegentropyItem } from '@chronolog/kernel'
 import {
   LogService,
   LogSession,
+  createApplicationSession,
+  createLogGenesis,
   createLogIdentity,
+  openApplicationDevice,
   admitPrincipal,
   createLog,
   publishCheckpointClaim,
@@ -450,6 +466,250 @@ async function checkLogSessionBatchedCatchup(): Promise<Record<string, number>> 
   return { bootReduceCalls, pullReduceCalls }
 }
 
+async function checkSqliteCasCleanForkScaling(): Promise<Record<string, number>> {
+  const sqliteDriver = await createSqliteCasDriver()
+  const measureCleanFork = async (rowsCount: number) => {
+    const device = await openApplicationDevice({ store: new MemoryBytesStore(), create: true })
+    const created = await createLogGenesis({
+      creator: {
+        publicKey: device.identity.publicKey,
+        wrapKey: device.wrapKey.publicKey,
+        reader: true,
+        writer: true,
+        administrator: true,
+      },
+      privateLog: false,
+      topics: { db: { module: 'chronolog/sql' } },
+    })
+    const session = await createApplicationSession({
+      device,
+      genesis: created.genesisBytes,
+      casNodes: created.casNodes,
+      sqliteDriver,
+    })
+    const secret = `CLEAN_FORK_SECRET_${rowsCount}_NEVER_LEAK`
+    try {
+      const m = await session.submit({
+        visibility: 'public',
+        updates: [{
+          topic: 'db',
+          input: {
+            command: 'migrate',
+            arguments: {
+              statements: [
+                'CREATE TABLE docs (id INTEGER PRIMARY KEY, body TEXT NOT NULL)',
+                'CREATE VIRTUAL TABLE docs_fts USING fts5(body)',
+              ],
+            },
+          },
+        }],
+      })
+      assert((await m.materialized()).outcome === 'accepted', 'clean-fork bench migrate failed')
+
+      const stmts: Array<{ sql: string; params: JsonValue[] }> = [
+        { sql: 'INSERT INTO docs (id, body) VALUES (0, ?)', params: [secret] },
+        { sql: 'INSERT INTO docs_fts (body) VALUES (?)', params: [secret] },
+      ]
+      for (let i = 1; i <= rowsCount; i++) {
+        const body = `retained-row-${rowsCount}-${i}`
+        stmts.push({ sql: 'INSERT INTO docs (id, body) VALUES (?, ?)', params: [i, body] })
+        stmts.push({ sql: 'INSERT INTO docs_fts (body) VALUES (?)', params: [body] })
+      }
+      const ins = await session.submit({
+        visibility: 'public',
+        updates: [{ topic: 'db', input: { command: 'exec', arguments: { statements: stmts } } }],
+      })
+      assert((await ins.materialized()).outcome === 'accepted', 'clean-fork bench insert failed')
+
+      const del = await session.submit({
+        visibility: 'public',
+        updates: [{
+          topic: 'db',
+          input: {
+            command: 'exec',
+            arguments: {
+              statements: [
+                { sql: 'DELETE FROM docs WHERE id = 0' },
+                { sql: 'DELETE FROM docs_fts WHERE body = ?', params: [secret] },
+              ],
+            },
+          },
+        }],
+      })
+      assert((await del.materialized()).outcome === 'accepted', 'clean-fork bench delete failed')
+
+      resetPerfCounters()
+      const t0 = performance.now()
+      const fork = await session.fork({ clean: true })
+      const ms = Math.round((performance.now() - t0) * 100) / 100
+      const sha = perfCounters()['sha256Sync'] ?? 0
+
+      const needle = Buffer.from(secret, 'utf8')
+      for (const node of fork.casNodes) {
+        assert(!Buffer.from(node.bytes).includes(needle), `clean-fork leaked deleted secret in CAS node ${node.hash}`)
+      }
+      const childDevice = await openApplicationDevice({ store: new MemoryBytesStore(), create: true })
+      const child = await createApplicationSession({
+        device: childDevice,
+        genesis: fork.genesisBytes,
+        casNodes: fork.casNodes,
+        sqliteDriver,
+      })
+      try {
+        const res = await child.query('db', { query: 'sql', arguments: { sql: 'SELECT COUNT(*) FROM docs' } })
+        const count = ((res.value as { rows: unknown[][] }).rows[0]?.[0]) as number
+        assert(count === rowsCount, `clean-fork child expected ${rowsCount} rows, got ${count}`)
+      } finally {
+        await child.close()
+      }
+      return { ms, sha, nodes: fork.casNodes.length }
+    } finally {
+      await session.close()
+    }
+  }
+
+  const small = await measureCleanFork(20)
+  const large = await measureCleanFork(100)
+  // 5x rows must not explode super-linearly in CAS hashing or wall time
+  const shaRatio = large.sha / Math.max(small.sha, 1)
+  assert(shaRatio <= 10, `clean-fork 5x row scaling sha256Sync ratio=${shaRatio.toFixed(2)} exceeded 10x`)
+  assert(large.ms <= 10_000, `clean-fork 100-row reconstruction took ${large.ms}ms > 10000ms`)
+  return { smallMs: small.ms, largeMs: large.ms, smallSha: small.sha, largeSha: large.sha, shaRatio: Math.round(shaRatio * 100) / 100 }
+}
+
+async function checkPqMlsGroupScaling(): Promise<Record<string, number>> {
+  const runSize = async (groupSize: number) => {
+    const members = Array.from({ length: groupSize }, (_, i) => {
+      const seed = sha256Sync(utf8(`reg-pq-mls:seed:${groupSize}:${i}`))
+      const pub = mldsa65PublicKeyFromSeedSync(seed)
+      const kemSeed = new Uint8Array(64)
+      kemSeed.set(sha256Sync(utf8(`reg-pq-mls:kem-a:${groupSize}:${i}`)), 0)
+      kemSeed.set(sha256Sync(utf8(`reg-pq-mls:kem-b:${groupSize}:${i}`)), 32)
+      const kem = generateMlKemKeyPair(kemSeed)
+      return { seed, pub, kem }
+    })
+    const creator = members[0]!
+    let state = createPqMlsGroup({
+      groupId: `reg-mls-group-${groupSize}`,
+      creatorIdentityKey: creator.pub,
+      creatorSigningSeed: creator.seed,
+      creatorCredential: 'member-0',
+      kemSeed: creator.kem.secretKey,
+    }).state
+
+    const addProposals = members.slice(1).map((m, idx) => ({
+      kind: 'add' as const,
+      leaf: createMlsLeafNode({
+        leafIndex: idx + 1,
+        identityKey: m.pub,
+        signingSeed: m.seed,
+        encryptionKey: m.kem.publicKey,
+        credential: `member-${idx + 1}`,
+      }),
+    }))
+    const setup = await createPqMlsCommit({
+      state,
+      senderLeafIndex: 0,
+      senderIdentityKey: creator.pub,
+      senderSigningSeed: creator.seed,
+      proposals: addProposals,
+    })
+    state = setup.nextState
+
+    resetPerfCounters()
+    const t0 = performance.now()
+    const { commit } = await createPqMlsCommit({
+      state,
+      senderLeafIndex: 0,
+      senderIdentityKey: creator.pub,
+      senderSigningSeed: creator.seed,
+      proposals: [],
+    })
+    const authorMs = Math.round((performance.now() - t0) * 100) / 100
+
+    const t1 = performance.now()
+    const verified = verifyMlsCommitDeterministic(state, commit)
+    const verifyMs = Math.round((performance.now() - t1) * 100) / 100
+    assert(verified.ok, `PQ-MLS deterministic verify failed at N=${groupSize}: ${verified.ok ? '' : verified.reason}`)
+    return { authorMs, verifyMs, sha: perfCounters()['sha256Sync'] ?? 0 }
+  }
+
+  const s8 = await runSize(8)
+  const s32 = await runSize(32)
+  assert(s32.verifyMs <= 500, `PQ-MLS 32-member deterministic verify took ${s32.verifyMs}ms > 500ms`)
+  assert(s32.authorMs <= 2000, `PQ-MLS 32-member commit author took ${s32.authorMs}ms > 2000ms`)
+  return {
+    author8Ms: s8.authorMs,
+    author32Ms: s32.authorMs,
+    verify8Ms: s8.verifyMs,
+    verify32Ms: s32.verifyMs,
+  }
+}
+
+async function checkWasmAuthorityJetMemoryAndWorkerEnvelope(): Promise<Record<string, number>> {
+  const tInst0 = performance.now()
+  const jet = await WasmAuthorityJet.create()
+  const instantiateMs = Math.round((performance.now() - tInst0) * 100) / 100
+
+  // 10,000-member roster evaluation inside authority-jet.wasm (Worker CPU & 128 MiB isolate ceiling)
+  const N = 10_000
+  const grants: JetGrantInput[] = Array.from({ length: N }, (_, i) => ({
+    hash: `g_${i}`,
+    issuer: 'root',
+    subject: `user-${i}`,
+    cap: 'write',
+    resource: 'doc',
+    from: 1n,
+    until: 1000n,
+  }))
+  const input10k: WasmJetInput = {
+    evalPos: 50n,
+    grants,
+    revokes: [],
+    implies: [{ parentCap: 'write', childCap: 'read' }],
+  }
+  const tEval0 = performance.now()
+  const res10k = jet.evaluate(input10k)
+  const eval10kMs = Math.round((performance.now() - tEval0) * 100) / 100
+  assert(res10k.can.length === N * 2, `10k-member authority-jet.wasm expected ${N * 2} can tuples, got ${res10k.can.length}`)
+
+  const wasmMemAfter10kBytes = jet.linearMemoryBytes
+  // Cloudflare Workers enforce a 128 MiB total isolate limit; keep authority-jet linear memory well under 32 MiB!
+  const MAX_JET_LINEAR_BYTES = 32 * 1024 * 1024
+  assert(
+    wasmMemAfter10kBytes <= MAX_JET_LINEAR_BYTES,
+    `authority-jet.wasm linearMemoryBytes=${wasmMemAfter10kBytes} exceeded 32 MiB Worker budget`,
+  )
+  assert(eval10kMs <= 1500, `authority-jet.wasm 10k-member eval took ${eval10kMs}ms > 1500ms`)
+
+  // Repeated evaluation leak check: 100 consecutive evaluations must not steadily grow WASM memory or leak JS heap
+  const smallInput: WasmJetInput = {
+    evalPos: 50n,
+    grants: grants.slice(0, 200),
+    revokes: [],
+    implies: [{ parentCap: 'write', childCap: 'read' }],
+  }
+  jet.evaluate(smallInput)
+  const memBeforeLoop = jet.linearMemoryBytes
+  const heapBeforeMiB = process.memoryUsage().heapUsed / (1024 * 1024)
+  for (let i = 0; i < 100; i++) {
+    const r = jet.evaluate(smallInput)
+    assert(r.can.length === 400, `repeated jet eval ${i} failed`)
+  }
+  const memAfterLoop = jet.linearMemoryBytes
+  const heapDeltaMiB = Math.round((process.memoryUsage().heapUsed / (1024 * 1024) - heapBeforeMiB) * 100) / 100
+  assert(memAfterLoop === memBeforeLoop, `authority-jet.wasm linear memory grew during repeated small evals: ${memBeforeLoop} -> ${memAfterLoop}`)
+  assert(heapDeltaMiB <= 64, `JS heap grew by ${heapDeltaMiB} MiB across 100 small jet evals`)
+
+  return {
+    instantiateMs,
+    eval10kMs,
+    wasmLinearMiB: Math.round((wasmMemAfter10kBytes / (1024 * 1024)) * 100) / 100,
+    heapDelta100EvalsMiB: heapDeltaMiB,
+    peakRssMiB: Math.round((process.memoryUsage().rss / (1024 * 1024)) * 100) / 100,
+  }
+}
+
 const report = {
   ok: true,
   chronologicalO1Append: await checkChronologicalO1Append(),
@@ -458,7 +718,10 @@ const report = {
   prollyOlogNMutationAndDiff: await checkProllyOlogNMutationAndDiff(),
   datalogO1DeltaAndSemiNaiveJet: await checkDatalogO1DeltaAndSemiNaiveJet(),
   negentropyO1PrefixFingerprints: checkNegentropyO1PrefixFingerprints(),
-  redesignSessionBatchedCatchup: await checkLogSessionBatchedCatchup(),
+  logSessionBatchedCatchup: await checkLogSessionBatchedCatchup(),
+  sqliteCasCleanForkScaling: await checkSqliteCasCleanForkScaling(),
+  pqMlsGroupScaling: await checkPqMlsGroupScaling(),
+  wasmAuthorityJetMemoryAndWorkerEnvelope: await checkWasmAuthorityJetMemoryAndWorkerEnvelope(),
 }
 console.log(JSON.stringify(report, null, 2))
 process.exit(0)

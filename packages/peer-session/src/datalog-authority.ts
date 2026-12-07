@@ -464,6 +464,9 @@ export function followTakeovers(params: {
   readonly clause: SequencerTakeoverClause | null
   readonly from: { readonly epoch: number; readonly sequencerHex: string }
   readonly takeovers: readonly SequencerTakeover[]
+  /** Optional wall-clock reference (ms) to reject future-dated timed takeovers. */
+  readonly nowMs?: number
+  readonly maxFutureSkewMs?: number
 }): { readonly ok: true; readonly chain: SequencerChain } | { readonly ok: false; readonly reason: string } {
   const sequencers = new Map<number, string>([[params.from.epoch, params.from.sequencerHex]])
   const lastHeights = new Map<number, ReadonlyMap<string, number>>()
@@ -479,10 +482,13 @@ export function followTakeovers(params: {
     if (anchor.log !== params.logId || st.log !== params.logId || anchor.domain !== 'authority' || st.domain !== 'authority') {
       return fail('not authority statements of this log')
     }
-    if (anchor.epoch !== epoch || !validSigners(anchor).has(sequencerHex)) return fail('the anchor is not signed by the outgoing sequencer')
+    const anchorHash = computeStatementHash(anchor)
+    if (anchor.epoch !== epoch || (!validSigners(anchor).has(sequencerHex) && !takeoverHashes.has(anchorHash))) {
+      return fail('the anchor is not signed by the outgoing sequencer')
+    }
     const meta = st.takeover
     if (meta === undefined || meta.preTakeoverEpoch !== epoch || st.epoch !== epoch + 1) return fail('not a takeover from this epoch')
-    if (meta.anchorHeight !== anchor.height || st.height !== anchor.height + 1 || st.predecessor !== computeStatementHash(anchor)) {
+    if (meta.anchorHeight !== anchor.height || st.height !== anchor.height + 1 || st.predecessor !== anchorHash) {
       return fail('does not go on from its anchor')
     }
     if (st.context?.['authorityRoot'] !== anchor.context?.['authorityRoot']) return fail('changes the authority root')
@@ -490,7 +496,12 @@ export function followTakeovers(params: {
     if (tips === null || tips.has(AUTHORITY_DOMAIN)) return fail('names no domain tips')
     // `successor` commits to the new sequencer's key (`sequencerKeyHash`); the key is in the context
     const successor = st.context?.['successorKey']
-    if (typeof successor !== 'string' || !HEX_KEY.test(successor) || st.successor !== sequencerKeyHash(successor)) {
+    if (
+      typeof successor !== 'string' ||
+      successor.length % 2 !== 0 ||
+      !HEX_KEY.test(successor) ||
+      st.successor !== sequencerKeyHash(successor)
+    ) {
       return fail('names no successor')
     }
     const signers = validSigners(st)
@@ -500,6 +511,12 @@ export function followTakeovers(params: {
     } else if (meta.kind === 'timed') {
       if (clause.timedStandbys === undefined || !clause.timedStandbys.includes(successor) || !signers.has(successor)) {
         return fail('a timed takeover is signed by the standby that takes over')
+      }
+      if (!Number.isFinite(st.time) || !Number.isFinite(anchor.time)) {
+        return fail('non-finite takeover timestamp')
+      }
+      if (params.nowMs !== undefined && st.time > params.nowMs + (params.maxFutureSkewMs ?? 60_000)) {
+        return fail('timed takeover timestamp exceeds current clock')
       }
       if (st.time - anchor.time < clause.timedDelayMs!) return fail('the timed delay has not passed since the anchor')
     } else {
@@ -1001,6 +1018,7 @@ export type HostRequestAction =
   | 'deliver_notices'
   | 'publish_export'
   | 'delete_log'
+  | 'export_log'
 
 export interface SignedHostRequest<B = unknown> {
   readonly action: HostRequestAction

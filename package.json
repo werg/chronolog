@@ -47,6 +47,7 @@
     "test:external-dx": "node tools/test-external-dx.mjs",
     "release:bump": "node tools/bump-versions.mjs",
     "release:bootstrap": "node tools/bootstrap-npm.mjs",
+    "dev:sync-downstream": "node tools/sync-local-downstream.mjs",
     "demo": "node examples/playground/build.mjs --serve",
     "demo:build": "node examples/playground/build.mjs",
     "demo:test": "playwright test --config examples/playground/playwright.config.mjs",

@@ -79,6 +79,8 @@ export interface SettledPrefixRecord {
 export interface SettlementTrackerSnapshot {
   readonly contract: SettlementContract
   readonly tip: SettledPrefixRecord | null
+  readonly tipSigners?: readonly string[]
+  readonly maxIrreversibleEffectHeight?: number
   readonly recoveryFence: number
   readonly revokedRecoverySigners: readonly string[]
   readonly takeoverByAnchor: readonly (readonly [string, string])[]
@@ -114,6 +116,7 @@ export class DomainSettlementTracker {
   readonly #takeoverByAnchor = new Map<string, string>()
   #tipHeight = -1
   #tipHash: string | null = null
+  #maxIrreversibleEffectHeight = -1
   #recoveryFence = 0
   #revokedRecoverySigners = new Set<string>()
   #haltedEquivocation: EquivocationEvidence | null = null
@@ -132,9 +135,13 @@ export class DomainSettlementTracker {
    */
   snapshot(): SettlementTrackerSnapshot {
     const tip = this.#history.get(this.#tipHeight) ?? null
+    const tipSigners =
+      tip !== null ? [...(this.#byEpochHeight.get(`${tip.epoch}:${tip.height}`)?.signers ?? [])].sort() : []
     return {
       contract: this.#contract,
       tip,
+      tipSigners,
+      maxIrreversibleEffectHeight: this.#maxIrreversibleEffectHeight,
       recoveryFence: this.#recoveryFence,
       revokedRecoverySigners: [...this.#revokedRecoverySigners].sort(),
       takeoverByAnchor: [...this.#takeoverByAnchor.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)),
@@ -150,6 +157,16 @@ export class DomainSettlementTracker {
       t.#history.set(snapshot.tip.height, snapshot.tip)
       t.#tipHeight = snapshot.tip.height
       t.#tipHash = snapshot.tip.statementHash
+      t.#byEpochHeight.set(`${snapshot.tip.epoch}:${snapshot.tip.height}`, {
+        hash: snapshot.tip.statementHash,
+        signers: new Set(snapshot.tipSigners ?? []),
+      })
+      if (snapshot.tip.irreversibleEffectReleased) {
+        t.#maxIrreversibleEffectHeight = snapshot.tip.height
+      }
+    }
+    if (snapshot.maxIrreversibleEffectHeight !== undefined && snapshot.maxIrreversibleEffectHeight > t.#maxIrreversibleEffectHeight) {
+      t.#maxIrreversibleEffectHeight = snapshot.maxIrreversibleEffectHeight
     }
     t.#recoveryFence = snapshot.recoveryFence
     for (const s of snapshot.revokedRecoverySigners) t.#revokedRecoverySigners.add(s)
@@ -192,6 +209,9 @@ export class DomainSettlementTracker {
     const rec = this.#history.get(height)
     if (!rec) throw new Error(`SETTLEMENT_HEIGHT_NOT_FOUND:${height}`)
     this.#history.set(height, { ...rec, irreversibleEffectReleased: true })
+    if (height > this.#maxIrreversibleEffectHeight) {
+      this.#maxIrreversibleEffectHeight = height
+    }
   }
 
   /** Evaluate stability level & fault model for a fact at `factHeight` / `authorTimeMs`. */
@@ -285,10 +305,23 @@ export class DomainSettlementTracker {
         return { status: 'rejected', reason: 'TAKEOVER_INVALID_EPOCH_BUMP' }
       }
 
-      // Competing takeover detection at same (preTakeoverEpoch, anchorHeight)
+      // Verify takeover authorization helper (never halt on unauthenticated competing takeover!)
+      const activeSigners = [...validSigners].filter(s => !this.#revokedRecoverySigners.has(s))
+      let authorized = false
+      if (stmt.takeover.kind === 'governed') {
+        const count = activeSigners.filter(s => clause.governedSigners.has(s)).length
+        authorized = count >= clause.governedThreshold
+      } else if (stmt.takeover.kind === 'timed' && clause.timedStandbys) {
+        authorized = activeSigners.some(s => clause.timedStandbys!.has(s))
+      }
+
+      // Competing AUTHORIZED takeover detection at same (preTakeoverEpoch, anchorHeight) -> HALT!
       const anchorKey = `${stmt.takeover.preTakeoverEpoch}:${stmt.takeover.anchorHeight}`
       const existingTakeover = this.#takeoverByAnchor.get(anchorKey)
       if (existingTakeover !== undefined && existingTakeover !== stmtHash) {
+        if (!authorized) {
+          return { status: 'rejected', reason: 'TAKEOVER_UNAUTHORIZED_OR_REVOKED' }
+        }
         const evidence: TakeoverConflictEvidence = {
           kind: 'competing-takeover-conflict',
           domain: stmt.domain,
@@ -306,6 +339,9 @@ export class DomainSettlementTracker {
         if (stmt.takeover.kind === 'timed') {
           return { status: 'rejected', reason: 'COMMITTEE_TIMED_TAKEOVER_FORBIDDEN' }
         }
+        if (this.#maxIrreversibleEffectHeight > stmt.takeover.anchorHeight) {
+          return { status: 'rejected', reason: 'COMMITTEE_CERTIFIED_PREFIX_PROTECTED' }
+        }
         if (stmt.takeover.anchorHeight < this.#tipHeight) {
           for (let h = stmt.takeover.anchorHeight + 1; h <= this.#tipHeight; h++) {
             if (this.#history.get(h)?.irreversibleEffectReleased) {
@@ -320,17 +356,13 @@ export class DomainSettlementTracker {
         return { status: 'rejected', reason: 'TAKEOVER_BELOW_RECOVERY_FENCE' }
       }
 
-      // Verify takeover authorization excluding any revoked recovery signers
-      const activeSigners = [...validSigners].filter(s => !this.#revokedRecoverySigners.has(s))
-      let authorized = false
-      if (stmt.takeover.kind === 'governed') {
-        const count = activeSigners.filter(s => clause.governedSigners.has(s)).length
-        authorized = count >= clause.governedThreshold
-      } else if (stmt.takeover.kind === 'timed' && clause.timedStandbys) {
-        authorized = activeSigners.some(s => clause.timedStandbys!.has(s))
-      }
       if (!authorized) {
         return { status: 'rejected', reason: 'TAKEOVER_UNAUTHORIZED_OR_REVOKED' }
+      }
+
+      // Prevent epoch-skipping or duplicate same-epoch takeover at another anchor overwriting tip
+      if (stmt.takeover.preTakeoverEpoch !== this.#contract.epoch) {
+        return { status: 'rejected', reason: 'TAKEOVER_EPOCH_MISMATCH' }
       }
 
       this.#takeoverByAnchor.set(anchorKey, stmtHash)
@@ -352,6 +384,7 @@ export class DomainSettlementTracker {
         irreversibleEffectReleased: false,
       }
       this.#history.set(stmt.height, record)
+      this.#byEpochHeight.set(`${stmt.epoch}:${stmt.height}`, { hash: stmtHash, signers: new Set(activeSigners) })
       this.#tipHeight = stmt.height
       this.#tipHash = stmtHash
       this.#recoveryFence = record.recoveryFence

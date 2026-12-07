@@ -11,10 +11,12 @@ import { NativeBytesStore } from '@chronolog/peer-session/native'
 import { MemoryBytesStore } from '@chronolog/peer-session'
 import { replayWorkload } from './replay-workload.mjs'
 
-const [backend, lengthArg = '128', repeatArg = '5'] = process.argv.slice(2)
+const positional = process.argv.slice(2).filter(arg => !arg.startsWith('--'))
+const checkFlag = process.argv.includes('--check')
+const [backend, lengthArg = '128', repeatArg = '5'] = positional
 const length = Number(lengthArg), repeats = Number(repeatArg)
 if (!['memory', 'sqlite', 'indexeddb'].includes(backend) || ![length, repeats].every(n => Number.isSafeInteger(n) && n > 0))
-  throw Error('Usage: replay-ci.mjs memory|sqlite|indexeddb length repeats')
+  throw Error('Usage: replay-ci.mjs memory|sqlite|indexeddb length repeats [--check]')
 
 // Sample Linux resident memory from outside the measured process. Include Chromium's
 // renderers and helper processes. Summed RSS can count shared mappings more than once.
@@ -108,21 +110,52 @@ async function nodeRun() {
 if (process.env.REPLAY_CHILD === '1') await nodeChild()
 else {
   const result = backend === 'indexeddb' ? await browserRun() : await nodeRun()
-  if (process.env.GITHUB_STEP_SUMMARY) {
-    const median = values => {
-      const sorted = values.slice().sort((a, b) => a - b)
-      return (sorted[Math.floor((sorted.length - 1) / 2)] + sorted[Math.floor(sorted.length / 2)]) / 2
+  const median = values => {
+    const sorted = values.slice().sort((a, b) => a - b)
+    return (sorted[Math.floor((sorted.length - 1) / 2)] + sorted[Math.floor(sorted.length / 2)]) / 2
+  }
+  const summary = [...new Set(result.samples.map(sample => sample.replayDistance))].map(distance => {
+    const cases = result.samples.filter(sample => sample.replayDistance === distance)
+    return {
+      distance,
+      medianQueryReadyMs: median(cases.map(s => s.queryReadyMs)),
+      medianLogicalBytesWritten: median(cases.map(s => s.logicalBytesWritten)),
+      peakRssMiB: Math.max(...cases.map(s => s.peakSampledRssKiB)) / 1024,
     }
+  })
+  if (process.env.GITHUB_STEP_SUMMARY) {
     const rows = ['## ' + backend + ' · ' + length + ' prior inserts', '',
       '| Later inserts | Median query-ready ms | Median value bytes written | Largest sampled RSS MiB |',
       '| ---: | ---: | ---: | ---: |']
-    for (const distance of [...new Set(result.samples.map(sample => sample.replayDistance))]) {
-      const cases = result.samples.filter(sample => sample.replayDistance === distance)
-      rows.push('| ' + [distance, median(cases.map(s => s.queryReadyMs)).toFixed(1),
-        median(cases.map(s => s.logicalBytesWritten)), (Math.max(...cases.map(s => s.peakSampledRssKiB)) / 1024).toFixed(1)].join(' | ') + ' |')
+    for (const row of summary) {
+      rows.push('| ' + [row.distance, row.medianQueryReadyMs.toFixed(1),
+        row.medianLogicalBytesWritten, row.peakRssMiB.toFixed(1)].join(' | ') + ' |')
     }
     await appendFile(process.env.GITHUB_STEP_SUMMARY, rows.join('\n') + '\n')
   }
+  const budgets = {
+    // Browser process trees (Chromium + GPU + renderer) naturally use higher summed RSS than single-process Node.
+    maxPeakRssMiB: backend === 'indexeddb' ? 1536 : 512,
+    maxQueryReadyMs: backend === 'indexeddb' ? Math.max(20_000, length * 80) : Math.max(8_000, length * 35),
+    maxBytesPerPriorInsert: 64 * 1024,
+  }
+  const violations = []
+  for (const row of summary) {
+    if (row.peakRssMiB > budgets.maxPeakRssMiB) {
+      violations.push(`distance=${row.distance}: peakRssMiB=${row.peakRssMiB.toFixed(1)} > ${budgets.maxPeakRssMiB}`)
+    }
+    if (row.medianQueryReadyMs > budgets.maxQueryReadyMs) {
+      violations.push(`distance=${row.distance}: medianQueryReadyMs=${row.medianQueryReadyMs.toFixed(1)} > ${budgets.maxQueryReadyMs}`)
+    }
+    const bytesCeiling = Math.max(512 * 1024, (length + row.distance) * budgets.maxBytesPerPriorInsert)
+    if (row.medianLogicalBytesWritten > bytesCeiling) {
+      violations.push(`distance=${row.distance}: medianLogicalBytesWritten=${row.medianLogicalBytesWritten} > ${bytesCeiling}`)
+    }
+  }
   await writeFile('replay-' + backend + '-' + length + '.json', JSON.stringify({ backend, length, repeats, node: process.version,
-    cpu: cpus()[0].model, commit: process.env.GITHUB_SHA, ...result }, null, 2) + '\n')
+    cpu: cpus()[0].model, commit: process.env.GITHUB_SHA, budgets, summary, violations, ...result }, null, 2) + '\n')
+  if (checkFlag && violations.length > 0) {
+    console.error('REPLAY_PERF_REGRESSION:\n' + violations.join('\n'))
+    process.exit(1)
+  }
 }

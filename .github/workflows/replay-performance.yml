@@ -1,18 +1,56 @@
-name: Ordered replay performance
+name: Ordered replay & kernel performance
 on:
   workflow_dispatch:
   pull_request:
     paths:
-      - 'bench/replay-*.mjs'
+      - 'bench/**'
+      - 'packages/datalog/**'
+      - 'packages/kernel/**'
+      - 'packages/materializer/**'
+      - 'packages/peer-session/**'
+      - 'packages/prolly/**'
+      - 'packages/records/**'
+      - 'packages/sqlite-cas/**'
+      - 'rust/authority-jet/**'
+      - 'tools/check-bench-regression.ts'
       - '.github/workflows/replay-performance.yml'
   push:
     branches: [main]
     paths:
-      - 'bench/replay-*.mjs'
+      - 'bench/**'
+      - 'packages/datalog/**'
+      - 'packages/kernel/**'
+      - 'packages/materializer/**'
+      - 'packages/peer-session/**'
+      - 'packages/prolly/**'
+      - 'packages/records/**'
+      - 'packages/sqlite-cas/**'
+      - 'rust/authority-jet/**'
+      - 'tools/check-bench-regression.ts'
       - '.github/workflows/replay-performance.yml'
 permissions:
   contents: read
 jobs:
+  kernel-bench:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile --ignore-scripts
+      - run: pnpm bench:check
+      - run: pnpm bench:kernel:check --json artifacts/kernel-bench.json
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: kernel-bench-${{ github.sha }}
+          path: artifacts/kernel-bench.json
+          if-no-files-found: warn
+
   replay:
     strategy:
       fail-fast: false
@@ -33,8 +71,9 @@ jobs:
         run: |
           pnpm exec playwright install --with-deps chromium
           pnpm demo:build
-      - run: pnpm tsx bench/replay-ci.mjs ${{ matrix.backend }} ${{ matrix.length }} 5
+      - run: pnpm tsx bench/replay-ci.mjs ${{ matrix.backend }} ${{ matrix.length }} 5 --check
       - uses: actions/upload-artifact@v6
+        if: always()
         with:
           name: replay-${{ matrix.backend }}-${{ matrix.length }}-${{ github.sha }}
           path: replay-*.json

@@ -216,12 +216,22 @@ export class NegentropyReconciler {
       cursor = end
       const sliceLen = end - start
 
+      const pushSkip = (bound: NegentropyBound) => {
+        const last = outRanges[outRanges.length - 1]
+        if (last?.mode === 'skip') {
+          outRanges[outRanges.length - 1] = { upperBound: bound, mode: 'skip' }
+        } else {
+          outRanges.push({ upperBound: bound, mode: 'skip' })
+        }
+      }
+
       if (range.mode === 'skip') {
-        // Nothing to do
+        // Preserve skipped range boundary so subsequent differing ranges keep their exact lower bound!
+        pushSkip(upper)
       } else if (range.mode === 'fingerprint') {
         const myFp = this.#fingerprintRange(start, end)
         if (myFp === range.fingerprint) {
-          outRanges.push({ upperBound: upper, mode: 'skip' })
+          pushSkip(upper)
         } else if (sliceLen <= this.#idListThreshold) {
           outRanges.push({ upperBound: upper, mode: 'idlist', ids: this.#sorted.slice(start, end) })
         } else {
@@ -262,7 +272,7 @@ export class NegentropyReconciler {
           const id = remoteIds[i]!.id
           if (!localSet.has(id)) needIds.push(id)
         }
-        outRanges.push({ upperBound: upper, mode: 'skip' })
+        pushSkip(upper)
       }
       prevBound = upper
     }

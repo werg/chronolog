@@ -48,7 +48,13 @@ export interface MlsRatchetTree {
 export type MlsProposal =
   | { readonly kind: 'add'; readonly leaf: MlsLeafNode }
   | { readonly kind: 'remove'; readonly removedLeafIndex: number }
-  | { readonly kind: 'update'; readonly leafIndex: number; readonly newEncryptionKey: Uint8Array; readonly signature: Uint8Array }
+  | {
+      readonly kind: 'update'
+      readonly leafIndex: number
+      readonly newEncryptionKey: Uint8Array
+      readonly signature: Uint8Array
+      readonly leafSignature?: Uint8Array
+    }
 
 export interface MlsEncryptedPathSecret {
   readonly recipientLeafIndex: number
@@ -286,6 +292,7 @@ export function createPqMlsGroup(params: {
 function applyProposalsToTree(
   leaves: ReadonlyArray<MlsLeafNode | null>,
   proposals: readonly MlsProposal[],
+  context?: { readonly groupId: string; readonly epoch: number },
 ): Array<MlsLeafNode | null> {
   const next = [...leaves]
   for (const proposal of proposals) {
@@ -311,19 +318,26 @@ function applyProposalsToTree(
       const existing = next[proposal.leafIndex]
       if (!existing) throw new Error('PQ_MLS_UPDATE_MISSING_LEAF')
       assertPqLeafKeys(existing.identityKey, proposal.newEncryptionKey)
-      const payload = encodeKernelCbor({
+      // Bind update signature to groupId & epoch to prevent cross-epoch/cross-group downgrade replay.
+      const boundPayload = encodeKernelCbor({
         suite: PQ_MLS_CIPHERSUITE,
+        groupId: context?.groupId ?? '',
+        epoch: context?.epoch ?? 0,
         leafIndex: proposal.leafIndex,
         newEncryptionKey: proposal.newEncryptionKey,
       })
-      if (!verifyMLDSA65Sync(existing.identityKey, concatBytes(UPDATE_SIGN_DOMAIN, payload), proposal.signature)) {
+      if (!verifyMLDSA65Sync(existing.identityKey, concatBytes(UPDATE_SIGN_DOMAIN, boundPayload), proposal.signature)) {
         throw new Error('PQ_MLS_UPDATE_BAD_SIGNATURE')
       }
-      next[proposal.leafIndex] = {
+      const updatedLeaf: MlsLeafNode = {
         ...existing,
         encryptionKey: proposal.newEncryptionKey,
-        signature: proposal.signature,
+        signature: proposal.leafSignature ?? existing.signature,
       }
+      if (proposal.leafSignature !== undefined && !verifyMlsLeafNode(updatedLeaf)) {
+        throw new Error('PQ_MLS_UPDATE_BAD_LEAF_SIGNATURE')
+      }
+      next[proposal.leafIndex] = updatedLeaf
     }
   }
   return next
@@ -371,9 +385,12 @@ export async function createPqMlsCommit(params: {
       throw new Error('PQ_MLS_SENDER_NOT_IN_TREE')
     }
   }
-  const nextLeaves = applyProposalsToTree(params.state.tree.leaves, params.proposals)
-  const nextTreeHash = computeRatchetTreeHash(nextLeaves)
   const nextEpoch = params.state.epoch + 1
+  const nextLeaves = applyProposalsToTree(params.state.tree.leaves, params.proposals, {
+    groupId: params.state.groupId,
+    epoch: nextEpoch,
+  })
+  const nextTreeHash = computeRatchetTreeHash(nextLeaves)
   const commitSecret = params.commitSecret ?? globalThis.crypto.getRandomValues(new Uint8Array(32))
   const aad = encodeKernelCbor({
     suite: PQ_MLS_CIPHERSUITE,
@@ -404,7 +421,12 @@ export async function createPqMlsCommit(params: {
       }),
     ),
   )
-  const baseInitSecret = 'initSecret' in params.state ? params.state.initSecret : new Uint8Array(32)
+  const baseInitSecret =
+    params.senderLeafIndex === null
+      ? new Uint8Array(32)
+      : 'initSecret' in params.state
+        ? params.state.initSecret
+        : new Uint8Array(32)
   const secrets = deriveEpochSecrets(params.state.groupId, nextEpoch, baseInitSecret, commitSecret, nextTranscriptHash)
   const confirmationTag = hmacSha256Sync(secrets.confirmationKey, utf8(nextTranscriptHash))
   const unsigned: Omit<MlsCommit, 'signature'> = {
@@ -472,7 +494,11 @@ export function verifyMlsCommitDeterministic(
       if (commit.externalCommitAuth === undefined) {
         return { ok: false, reason: 'PQ_MLS_EXTERNAL_COMMIT_UNAUTHORIZED' }
       }
-      if (options?.authorizeExternalCommit && !options.authorizeExternalCommit(commit)) {
+      // Fail closed: External Commits require an explicit authorization policy callback!
+      if (!options?.authorizeExternalCommit) {
+        return { ok: false, reason: 'PQ_MLS_EXTERNAL_COMMIT_POLICY_REQUIRED' }
+      }
+      if (!options.authorizeExternalCommit(commit)) {
         return { ok: false, reason: 'PQ_MLS_EXTERNAL_COMMIT_REJECTED_BY_POLICY' }
       }
     } else {
@@ -485,12 +511,15 @@ export function verifyMlsCommitDeterministic(
     if (!verifyMLDSA65Sync(commit.senderIdentityKey, commitSigningBytes(unsigned), signature)) {
       return { ok: false, reason: 'PQ_MLS_INVALID_COMMIT_SIGNATURE' }
     }
-    const nextLeaves = applyProposalsToTree(publicState.tree.leaves, commit.proposals)
+    const nextLeaves = applyProposalsToTree(publicState.tree.leaves, commit.proposals, {
+      groupId: publicState.groupId,
+      epoch: commit.epoch,
+    })
     const computedTreeHash = computeRatchetTreeHash(nextLeaves)
     if (computedTreeHash !== commit.nextTreeHash) {
       return { ok: false, reason: 'PQ_MLS_TREE_HASH_MISMATCH' }
     }
-    // Verify encrypted path secrets cover ONLY active non-excluded leaves (zero secret boxed to removed members!).
+    // Verify encrypted path secrets cover ONLY active non-excluded leaves (zero duplicates, zero removed members!).
     const excluded = options?.excludedIdentityKeys
     const checkExcluded = excluded !== undefined && excluded.size > 0
     const activeLeafIndices = new Set<number>()
@@ -506,6 +535,9 @@ export function verifyMlsCommitDeterministic(
     for (const secret of commit.encryptedPathSecrets) {
       if (!activeLeafIndices.has(secret.recipientLeafIndex)) {
         return { ok: false, reason: 'PQ_MLS_PATH_SECRET_FOR_REMOVED_OR_UNKNOWN_LEAF' }
+      }
+      if (coveredIndices.has(secret.recipientLeafIndex)) {
+        return { ok: false, reason: 'PQ_MLS_DUPLICATE_PATH_SECRET' }
       }
       coveredIndices.add(secret.recipientLeafIndex)
     }

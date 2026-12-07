@@ -504,6 +504,19 @@ function preparePresetBaseFacts(
     if (defaults !== undefined) {
       for (const [rel, win] of Object.entries(defaults)) windowMap.set(rel, win)
     }
+    if (presetName === 'fuelAndNotifications') {
+      const configTuples = normalizedBase.get('config')
+      if (configTuples !== undefined) {
+        for (const tuple of configTuples) {
+          if (tuple[0]?.kind === 'string' && tuple[0].value === 'ingress_window_ms' && tuple[1]?.kind === 'int' && tuple[1].value > 0n) {
+            const cur = windowMap.get('ingress_event')
+            if (cur !== undefined) {
+              windowMap.set('ingress_event', { ...cur, windowMs: tuple[1].value })
+            }
+          }
+        }
+      }
+    }
     if (windowOverrides !== undefined) {
       for (const [rel, win] of Object.entries(windowOverrides)) windowMap.set(rel, win)
     }
@@ -1014,6 +1027,11 @@ export class WasmAuthorityJet {
     return new WasmAuthorityJet(instance)
   }
 
+  /** Current WebAssembly linear memory footprint in bytes (useful for Worker 128 MiB isolate budgeting). */
+  get linearMemoryBytes(): number {
+    return this.exports.memory.buffer.byteLength
+  }
+
   evaluate(input: WasmJetInput, options: WasmJetEvaluateOptions = {}): WasmJetResult {
     // Enforce Cloudflare Workers loud failure before executing anything.
     assertWorkerRulesetSupported(options)
@@ -1095,9 +1113,23 @@ export class WasmAuthorityJet {
             : BigInt(Math.trunc(snapshotInput.evalPos))
 
       const activeRevokes: DatalogTuple[] = []
+      const activeRevokeSet = new Set<string>()
       for (const r of snapshotInput.revokes ?? []) {
         const rFrom = typeof r.from === 'bigint' ? r.from : BigInt(Math.trunc(r.from))
-        if (rFrom <= evalPos) activeRevokes.push([vString(r.grantHash)])
+        if (rFrom <= evalPos) {
+          activeRevokes.push([vString(r.grantHash)])
+          activeRevokeSet.add(r.grantHash)
+        }
+      }
+
+      const delegateEdges: DatalogTuple[] = []
+      for (const g of snapshotInput.grants ?? []) {
+        if (g.cap !== 'delegate') continue
+        const gFrom = typeof g.from === 'bigint' ? g.from : BigInt(Math.trunc(g.from))
+        const gUntil = typeof g.until === 'bigint' ? g.until : BigInt(Math.trunc(g.until))
+        if (gFrom <= evalPos && evalPos < gUntil && !activeRevokeSet.has(g.hash)) {
+          delegateEdges.push([vString(g.issuer), vString(g.subject), vString(g.resource)])
+        }
       }
 
       const map = new Map<string, readonly DatalogTuple[]>()
@@ -1105,6 +1137,7 @@ export class WasmAuthorityJet {
         map.set(k, dedupeAndSort(tuples))
       }
       map.set('active_revoke', dedupeAndSort(activeRevokes))
+      map.set('delegate_edge', dedupeAndSort(delegateEdges))
       map.set('can', parsed.can)
       map.set('settled', parsed.settled)
       relationMap = map

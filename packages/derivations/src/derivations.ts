@@ -354,22 +354,57 @@ export function reconstructCleanForkDb(
       schemaEntries.push({ type, name, tblName, sql })
       if (type === 'table' && /^CREATE\s+VIRTUAL\s+TABLE\b/iu.test(sql)) {
         virtualTables.add(name)
-        for (const suffix of ['_data', '_idx', '_content', '_docsize', '_config']) {
-          shadowTables.add(`${name}${suffix}`)
+      }
+    }
+
+    const isShadowOfVirtualTable = (tableName: string): boolean => {
+      if (shadowTables.has(tableName)) return true
+      for (const vt of virtualTables) {
+        if (tableName !== vt && tableName.startsWith(`${vt}_`)) return true
+      }
+      return false
+    }
+
+    const generatedColsOf = (createSql: string): Set<string> => {
+      const out = new Set<string>()
+      const open = createSql.indexOf('(')
+      const close = createSql.lastIndexOf(')')
+      if (open < 0 || close <= open) return out
+      const body = createSql.slice(open + 1, close)
+      for (const part of body.split(',')) {
+        if (/\bGENERATED\s+ALWAYS\s+AS\b|\bAS\s*\(/iu.test(part)) {
+          const m = /^\s*(?:"([^"]+)"|`([^`]+)`|\[([^\]]+)\]|([A-Za-z_][A-Za-z0-9_]*))/u.exec(part)
+          const col = m?.[1] ?? m?.[2] ?? m?.[3] ?? m?.[4]
+          if (col) out.add(col.toLowerCase())
         }
       }
+      return out
     }
 
     for (const entry of schemaEntries) {
       if (entry.type !== 'table') continue
-      if (shadowTables.has(entry.name)) continue
+      if (isShadowOfVirtualTable(entry.name)) continue
       if (options.permittedTables && !options.permittedTables.has(entry.name)) continue
+      const generated = virtualTables.has(entry.name) ? new Set<string>() : generatedColsOf(entry.sql)
       const data = srcHandle.query(`SELECT * FROM ${quoteSqliteIdent(entry.name)}`)
+      const keepIdx: number[] = []
+      const writableCols: string[] = []
+      for (let i = 0; i < data.columns.length; i++) {
+        const col = data.columns[i]!
+        if (!generated.has(col.toLowerCase())) {
+          keepIdx.push(i)
+          writableCols.push(col)
+        }
+      }
+      const rows =
+        keepIdx.length === data.columns.length
+          ? data.rows
+          : data.rows.map(r => keepIdx.map(i => r[i]!))
       tableSnapshots.push({
         name: entry.name,
         sql: entry.sql,
-        columns: data.columns,
-        rows: data.rows,
+        columns: writableCols,
+        rows,
       })
     }
   } finally {
@@ -387,7 +422,6 @@ export function reconstructCleanForkDb(
     opTimeMs: 0n,
     onMissingCas: missingCas,
   })
-  let committed = false
   try {
     const tablesReconstructed: string[] = []
     let rowsCopied = 0
@@ -418,7 +452,6 @@ export function reconstructCleanForkDb(
     }
 
     const cleanDbRoot = dstHandle.commit()
-    committed = true
     if (!cleanDbRoot) {
       throw new Error('CLEAN_FORK_EMPTY_COMMIT')
     }
@@ -437,7 +470,11 @@ export function reconstructCleanForkDb(
       permittedClosureRoots: [...closure].sort(),
     }
   } finally {
-    if (!committed) dstHandle.close()
+    try {
+      dstHandle.close()
+    } catch {
+      // ignore if already closed by commit/driver
+    }
   }
 }
 

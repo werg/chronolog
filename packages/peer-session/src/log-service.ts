@@ -94,6 +94,9 @@ export function openLogServiceHost(options: {
 /** The table `createSqlLogStorage` uses; a host creates it with its own schema. */
 export const LOG_STORAGE_SCHEMA_SQL = 'CREATE TABLE IF NOT EXISTS log_store (k TEXT PRIMARY KEY, v BLOB NOT NULL);'
 
+/** Rows `createSqlLogStorage` reads at a time while iterating a prefix. */
+const ITERATE_PAGE = 256
+
 export type LogSqlValue = string | number | Uint8Array | null
 
 /** The SQL a host lends the storage: synchronous, as in Durable Objects and `node:sqlite`. */
@@ -137,9 +140,10 @@ export function createSqlLogStorage(sql: LogSqlRunner): BytesStore {
   const same = (a: Uint8Array | null, b: Uint8Array | null): boolean =>
     a === null || b === null ? a === b : a.length === b.length && a.every((x, i) => x === b[i])
   const scan = (prefix: string): BytesStoreEntry[] =>
-    sql
-      .all('SELECT k, v FROM log_store WHERE k >= ? AND k < ? ORDER BY k', [prefix, prefixEnd(prefix)])
-      .map(row => ({ key: String(row['k']), value: sqlBytes(row['v']) }))
+    (prefix === ''
+      ? sql.all('SELECT k, v FROM log_store ORDER BY k', [])
+      : sql.all('SELECT k, v FROM log_store WHERE k >= ? AND k < ? ORDER BY k', [prefix, prefixEnd(prefix)])
+    ).map(row => ({ key: String(row['k']), value: sqlBytes(row['v']) }))
   const store: BytesStore = {
     get: key => Promise.resolve(get(key)),
     getMany: keys => Promise.resolve(keys.map(get)),
@@ -175,14 +179,28 @@ export function createSqlLogStorage(sql: LogSqlRunner): BytesStore {
       ),
     keys: (prefix = '') =>
       Promise.resolve(
-        sql.all('SELECT k FROM log_store WHERE k >= ? AND k < ? ORDER BY k', [prefix, prefixEnd(prefix)]).map(r => String(r['k'])),
+        (prefix === ''
+          ? sql.all('SELECT k FROM log_store ORDER BY k', [])
+          : sql.all('SELECT k FROM log_store WHERE k >= ? AND k < ? ORDER BY k', [prefix, prefixEnd(prefix)])
+        ).map(r => String(r['k'])),
       ),
     entries: () => Promise.resolve(scan('')),
     async *iterateEntries() {
       yield* scan('')
     },
+    // A page of rows at a time, so a reader that stops early (the nonce sweep) reads only what it uses
     async *iteratePrefix(prefix: string) {
-      yield* scan(prefix)
+      const end = prefix === '' ? null : prefixEnd(prefix)
+      let after: string | null = null
+      for (;;) {
+        const rows = sql.all(
+          `SELECT k, v FROM log_store WHERE k >= ?${after === null ? '' : ' AND k > ?'}${end === null ? '' : ' AND k < ?'} ORDER BY k LIMIT ${ITERATE_PAGE}`,
+          [prefix, ...(after === null ? [] : [after]), ...(end === null ? [] : [end])],
+        )
+        for (const row of rows) yield { key: String(row['k']), value: sqlBytes(row['v']) }
+        if (rows.length < ITERATE_PAGE) return
+        after = String(rows[rows.length - 1]!['k'])
+      }
     },
   }
   return store
@@ -194,6 +212,42 @@ export function createSqlLogStorage(sql: LogSqlRunner): BytesStore {
 
 /** Largest request body the handler reads (4 MiB). */
 export const LOG_SERVICE_MAX_BODY_BYTES = 4 * 1024 * 1024
+
+/** Largest `adoptLog` body, which carries a whole log (`LogTransfer`): 32 MiB. */
+export const LOG_SERVICE_MAX_ADOPT_BYTES = 32 * 1024 * 1024
+
+async function readBoundedText(request: Request, maxBytes: number): Promise<string | null> {
+  const body = request.body
+  if (body === null) return ''
+  const reader = body.getReader()
+  const chunks: Uint8Array[] = []
+  let total = 0
+  try {
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      total += value.byteLength
+      if (total > maxBytes) {
+        try {
+          await reader.cancel()
+        } catch {
+          // ignore stream cancel errors after rejecting oversize body
+        }
+        return null
+      }
+      chunks.push(value)
+    }
+  } finally {
+    reader.releaseLock()
+  }
+  const merged = new Uint8Array(total)
+  let offset = 0
+  for (const chunk of chunks) {
+    merged.set(chunk, offset)
+    offset += chunk.byteLength
+  }
+  return new TextDecoder().decode(merged)
+}
 
 /**
  * Serve `POST {prefix}/{method}` for each allowed method: the body is the argument list in wire
@@ -207,11 +261,13 @@ export function createLogServiceHandler(
     /** The methods to serve (default `LOG_SERVICE_METHODS`); a host may withhold `openLog`, say. */
     readonly methods?: readonly LogServiceMethod[]
     readonly maxBodyBytes?: number
+    /** The `adoptLog` body limit (default `LOG_SERVICE_MAX_ADOPT_BYTES`). */
+    readonly maxAdoptBytes?: number
   },
 ): (request: Request) => Promise<Response | null> {
   const prefix = (options?.prefix ?? '/log').replace(/\/$/u, '')
   const allowed = new Set<string>(options?.methods ?? LOG_SERVICE_METHODS)
-  const maxBody = options?.maxBodyBytes ?? LOG_SERVICE_MAX_BODY_BYTES
+  const defaultMaxBody = options?.maxBodyBytes ?? LOG_SERVICE_MAX_BODY_BYTES
   const reply = (status: number, body: unknown): Response =>
     new Response(encodeLogWire(body), { status, headers: { 'content-type': 'application/json', 'cache-control': 'no-store' } })
   return async request => {
@@ -220,10 +276,14 @@ export function createLogServiceHandler(
     const method = path.slice(prefix.length + 1)
     if (!allowed.has(method)) return reply(404, { error: `LOG_METHOD_UNKNOWN: ${method}` })
     if (request.method !== 'POST') return reply(405, { error: 'LOG_METHOD_NOT_ALLOWED: use POST' })
-    const declared = Number(request.headers.get('content-length') ?? '0')
-    if (declared > maxBody) return reply(413, { error: 'LOG_BODY_TOO_LARGE' })
-    const text = await request.text()
-    if (text.length > maxBody) return reply(413, { error: 'LOG_BODY_TOO_LARGE' })
+    const maxBody = method === 'adoptLog' ? (options?.maxAdoptBytes ?? LOG_SERVICE_MAX_ADOPT_BYTES) : defaultMaxBody
+    const declaredHeader = request.headers.get('content-length')
+    if (declaredHeader !== null) {
+      const declared = Number(declaredHeader)
+      if (!Number.isFinite(declared) || declared < 0 || declared > maxBody) return reply(413, { error: 'LOG_BODY_TOO_LARGE' })
+    }
+    const text = await readBoundedText(request, maxBody)
+    if (text === null) return reply(413, { error: 'LOG_BODY_TOO_LARGE' })
     let args: unknown
     try {
       args = text === '' ? [] : decodeLogWire(text)

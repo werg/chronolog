@@ -3,7 +3,7 @@
  * bigints (`$n`) and undefined (`$u`). Requests, answers and the service's stored records use it.
  */
 
-const TAGS = new Set(['$b', '$m', '$s', '$n', '$u'])
+const TAGS = new Set(['$b', '$m', '$s', '$n', '$u', '$o'])
 
 function bytesToBase64(bytes: Uint8Array): string {
   let out = ''
@@ -34,9 +34,16 @@ function toWire(value: unknown): unknown {
   if (value instanceof Set) return { $s: [...value].map(toWire) }
   if (typeof value === 'object') {
     const out: Record<string, unknown> = {}
+    let count = 0
+    let onlyKey = ''
     for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      if (v !== undefined) out[k] = toWire(v)
+      if (v !== undefined) {
+        Object.defineProperty(out, k, { value: toWire(v), enumerable: true, writable: true, configurable: true })
+        count += 1
+        onlyKey = k
+      }
     }
+    if (count === 1 && TAGS.has(onlyKey)) return { $o: out }
     return out
   }
   throw new Error(`LOG_WIRE_UNENCODABLE: ${typeof value}`)
@@ -60,10 +67,22 @@ function fromWire(value: unknown): unknown {
         return [fromWire(pair[0]), fromWire(pair[1])] as const
       }))
     }
+    if (tag === '$o' && v !== null && typeof v === 'object' && !Array.isArray(v)) {
+      const inner = v as Record<string, unknown>
+      const out: Record<string, unknown> = {}
+      for (const k of Object.keys(inner)) {
+        if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue
+        Object.defineProperty(out, k, { value: fromWire(inner[k]), enumerable: true, writable: true, configurable: true })
+      }
+      return out
+    }
     throw new Error(`LOG_WIRE_MALFORMED: tag ${tag}`)
   }
   const out: Record<string, unknown> = {}
-  for (const k of keys) out[k] = fromWire(obj[k])
+  for (const k of keys) {
+    if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue
+    Object.defineProperty(out, k, { value: fromWire(obj[k]), enumerable: true, writable: true, configurable: true })
+  }
   return out
 }
 

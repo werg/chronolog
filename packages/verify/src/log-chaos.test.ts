@@ -367,7 +367,7 @@ function tamperAbsenceProof(proof: ProllyAbsenceProof, rng: () => number, varian
   }
 }
 
-describe('Redesign Adversarial Chaos & Property-Fuzz Verification Suite', () => {
+describe('Adversarial Chaos & Property-Fuzz Verification Suite', () => {
   beforeEach(() => clock.set(0))
 
   // =========================================================================
@@ -835,6 +835,7 @@ describe('Redesign Adversarial Chaos & Property-Fuzz Verification Suite', () => 
         // Phase E: Competing valid takeover at the SAME (preTakeoverEpoch=1, anchorHeight) -> 100% HALT!
         const competingBody: SettlementStatementBody = {
           ...takeoverBody,
+          takeover: { ...takeoverBody.takeover!, kind: 'governed' },
           delta: bytesToHex(sha256Sync(utf8(`takeover-competing:${trace}`))),
           time: takeoverBody.time + 1,
         }
@@ -1593,7 +1594,7 @@ describe('Redesign Adversarial Chaos & Property-Fuzz Verification Suite', () => 
         },
       }
 
-      // Reuse 6 redesign identities across 12 randomized chaos scenarios for speed
+      // Reuse 6 identities across 12 randomized chaos scenarios for speed
       const ids = Array.from({ length: 6 }, (_, i) => createLogIdentity({ accountId: `acct:u${i}` }))
       const admin = ids[0]!
       const honestOffline1 = ids[1]!

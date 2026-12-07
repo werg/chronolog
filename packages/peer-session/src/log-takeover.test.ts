@@ -2,6 +2,7 @@ import { MemoryBytesStore } from '@chronolog/records'
 import type { DomainProgram } from '@chronolog/kernel'
 import { describe, expect, it } from 'vitest'
 import { signHostRequest } from './datalog-authority.js'
+import { connectLogService, createLogServiceHandler, openLogServiceHost } from './log-service.js'
 import {
   LogService,
   LogSession,
@@ -28,6 +29,8 @@ const notes: DomainProgram = {
 const clock = { ms: Date.now() }
 const now = () => clock.ms
 const service = () => new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now })
+/** A signed request to export a log, as someone who may take it over (or an admin) makes it. */
+const exportRequest = (logId: string, signer: LogPrincipalIdentity) => signHostRequest({ action: 'export_log', logId, body: {}, issuedAtMs: now(), signer })
 
 /** A source log on `a` with an exported view, and a log on `c` that imports it. */
 async function setup(takeover?: { readonly governedSigners: readonly string[]; readonly governedThreshold: number; readonly timedStandbys?: readonly string[]; readonly timedDelayMs?: number }) {
@@ -100,7 +103,7 @@ describe('sequencer takeover', () => {
 
     // Two of the three governed signers hand the log to service B, as of A's latest statements
     const b = service()
-    const transfer = await a.exportLog(source.logId)
+    const transfer = await a.exportLog(exportRequest(source.logId, admins[0]!))
     clock.ms += 1_000
     const takeover = signTakeover(
       await createTakeover({ transfer, successorHex: b.identity.publicKeyHex, signers: [admins[0]!], timeMs: now() }),
@@ -152,7 +155,7 @@ describe('sequencer takeover', () => {
   it('refuses a takeover the clause does not authorise, and a transfer that is not the anchor', async () => {
     const { a, owner, admins, source } = await setup()
     const b = service()
-    const transfer = await a.exportLog(source.logId)
+    const transfer = await a.exportLog(exportRequest(source.logId, admins[0]!))
     const outsider = createLogIdentity()
     // One governed signer is below the threshold of two; an outsider never counts
     for (const signers of [[admins[0]!], [admins[0]!, outsider]]) {
@@ -165,7 +168,7 @@ describe('sequencer takeover', () => {
     // A transfer from after the anchor is not the log the takeover goes on from
     const takeover = await createTakeover({ transfer, successorHex: b.identity.publicKeyHex, signers: admins.slice(0, 2), timeMs: now() })
     await admitPrincipal(a, source.logId, { admitter: owner, principalHex: createLogIdentity().publicKeyHex, role: 'reader' })
-    const later = await a.exportLog(source.logId)
+    const later = await a.exportLog(exportRequest(source.logId, admins[0]!))
     expect(later.anchor.height).toBe(transfer.anchor.height + 1)
     await expect(b.adoptLog({ transfer: later, takeovers: [takeover] })).rejects.toThrow(/ADOPT_ANCHOR_MISMATCH/u)
     // A forged record is caught by the root it must rebuild
@@ -187,7 +190,7 @@ describe('sequencer takeover', () => {
       timedStandbys: [standby.identity.publicKeyHex],
       timedDelayMs: 60_000,
     })
-    const transfer = await a.exportLog(source.logId)
+    const transfer = await a.exportLog(exportRequest(source.logId, standby.identity))
     const early = await createTakeover({ transfer, successorHex: standby.identity.publicKeyHex, kind: 'timed', signers: [standby.identity], timeMs: transfer.anchor.time + 1_000 })
     await expect(standby.adoptLog({ transfer, takeovers: [early] })).rejects.toThrow(/timed delay/u)
     const late = await createTakeover({ transfer, successorHex: standby.identity.publicKeyHex, kind: 'timed', signers: [standby.identity], timeMs: transfer.anchor.time + 60_000 })
@@ -200,9 +203,91 @@ describe('sequencer takeover', () => {
     const owner = createLogIdentity()
     const genesis = await createLog(a, { creator: owner })
     const b = service()
-    const transfer = await a.exportLog(genesis.logId)
+    const transfer = await a.exportLog(exportRequest(genesis.logId, owner))
     const t = await createTakeover({ transfer, successorHex: b.identity.publicKeyHex, signers: [owner], timeMs: now() })
     await expect(b.adoptLog({ transfer, takeovers: [t] })).rejects.toThrow(/names no takeover clause/u)
   })
-})
 
+  it('exports only to someone who may take the log over, and moves subscriptions and undelivered notices', async () => {
+    const { a, owner, admins, member, group, source } = await setup()
+    const outsider = createLogIdentity()
+    await expect(a.exportLog(exportRequest(source.logId, outsider))).rejects.toThrow(/REQUEST_UNAUTHORIZED:export/u)
+    // The owner (an admin) may export too
+    expect((await a.exportLog(exportRequest(source.logId, owner))).genesis.logId).toBe(source.logId)
+
+    // The owner subscribes to the team group; a member's write queues a wakeup for it on A
+    const sub = await a.registerSubscription(
+      signHostRequest({ action: 'subscribe', logId: source.logId, body: { group, opaqueTags: [] }, issuedAtMs: now(), signer: owner }),
+    )
+    const writer = memberSession(a, source, member)
+    await writer.bootFromHost()
+    writer.authorCommand({ domain: 'team', topic: 'notes', command: 'add', input: { text: 'before' }, authorTimeMs: now() })
+    expect((await writer.syncWithHost()).pushedCount).toBe(1)
+
+    const b = service()
+    const transfer = await a.exportLog(exportRequest(source.logId, admins[0]!))
+    expect(transfer.notices).toHaveLength(1)
+    const takeover = await createTakeover({ transfer, successorHex: b.identity.publicKeyHex, signers: admins.slice(0, 2), timeMs: now() })
+    await b.adoptLog({ transfer, takeovers: [takeover] })
+
+    const deliver = (host: LogService) =>
+      host.deliverNotices(signHostRequest({ action: 'deliver_notices', logId: source.logId, body: { consume: true }, issuedAtMs: now(), signer: owner }))
+    expect((await deliver(b)).map(n => n.position)).toHaveLength(1)
+    // The subscription carries on under the same id: B's next write wakes it too
+    const onB = memberSession(b, source, member)
+    await onB.bootFromHost()
+    onB.authorCommand({ domain: 'team', topic: 'notes', command: 'add', input: { text: 'after' }, authorTimeMs: now() })
+    expect((await onB.syncWithHost()).pushedCount).toBe(1)
+    expect(await deliver(b)).toHaveLength(1)
+    await expect(
+      b.updateSubscriptionTags(
+        signHostRequest({ action: 'update_subscription', logId: source.logId, body: { subscriptionId: sub.subscriptionId, opaqueTags: ['t'] }, issuedAtMs: now(), signer: owner }),
+      ),
+    ).resolves.toBeUndefined()
+  })
+
+  it('tells the old sequencer it was taken over: it stops sequencing and points its readers on', async () => {
+    const { a, admins, member, source } = await setup()
+    const b = service()
+    const transfer = await a.exportLog(exportRequest(source.logId, admins[0]!))
+    const takeover = await createTakeover({ transfer, successorHex: b.identity.publicKeyHex, signers: admins.slice(0, 2), timeMs: now() })
+    await b.adoptLog({ transfer, takeovers: [takeover] })
+
+    // A takeover not signed under the clause is not taken
+    const forged = await createTakeover({ transfer, successorHex: createLogIdentity().publicKeyHex, signers: [createLogIdentity(), createLogIdentity()], timeMs: now() })
+    await expect(a.noteTakeovers(source.logId, [forged])).rejects.toThrow(/too few governed signers/u)
+
+    expect(await a.noteTakeovers(source.logId, [takeover])).toEqual({ epoch: 2, sequencerHex: b.identity.publicKeyHex })
+    // Learning it again changes nothing; a chain that drops it is refused
+    expect((await a.noteTakeovers(source.logId, [takeover])).epoch).toBe(2)
+    await expect(a.noteTakeovers(source.logId, [])).rejects.toThrow(/TAKEOVERS_DIVERGE/u)
+
+    const stale = memberSession(a, source, member)
+    await stale.bootFromHost().catch(() => undefined)
+    stale.authorCommand({ domain: 'team', topic: 'notes', command: 'add', input: { text: 'too late' }, authorTimeMs: now() })
+    await expect(stale.syncWithHost()).rejects.toThrow(/LOG_HANDED_OVER/u)
+    // A reader of A learns where the log went from what A serves
+    const boot = await a.boot({ logId: source.logId })
+    expect(boot.takeovers).toHaveLength(1)
+    const restarted = new LogService({ identity: a.identity, store: a.store, now })
+    expect(await restarted.takeoversOf(source.logId)).toHaveLength(1)
+  })
+
+  it('hands a log over between hosted services over HTTP', async () => {
+    const { a, admins, member, source } = await setup()
+    const remote = (service: LogService) => {
+      const host = openLogServiceHost({ identity: service.identity, store: service.store, now })
+      const handler = createLogServiceHandler(host, { prefix: '/log' })
+      return connectLogService('http://service.test/log', { fetch: async (input, init) => (await handler(new Request(input, init)))! })
+    }
+    const fromA = remote(a)
+    const b = service()
+    const toB = remote(b)
+    const transfer = await fromA.exportLog(exportRequest(source.logId, admins[0]!))
+    const takeover = await createTakeover({ transfer, successorHex: b.identity.publicKeyHex, signers: admins.slice(0, 2), timeMs: now() })
+    expect((await toB.adoptLog({ transfer, takeovers: [takeover] })).logId).toBe(source.logId)
+    expect((await fromA.noteTakeovers(source.logId, [takeover])).sequencerHex).toBe(b.identity.publicKeyHex)
+    const session = memberSession(b, source, member)
+    expect((await session.bootFromHost()).unwrappedLockboxCount).toBe(1)
+  })
+})

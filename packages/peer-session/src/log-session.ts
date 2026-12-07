@@ -122,6 +122,7 @@ import type {
   SignedHostRequest,
 } from './datalog-authority.js'
 import { decodeLogWire, encodeLogWire } from './log-wire.js'
+import { NegentropyIndex } from './negentropy-index.js'
 
 // ---------------------------------------------------------------------------
 // 1. Identities, PQ Lockboxes, Encryption & Notification Views
@@ -761,6 +762,8 @@ const seg = (part: string): string => encodeURIComponent(part)
 const pad = (n: number): string => String(n).padStart(15, '0')
 const LogStoreKeys = {
   log: (logId: string) => `log/${logId}/`,
+  /** A domain's persistent Negentropy index (`NegentropyIndex`); rebuilt, never transferred. */
+  negentropy: (logId: string, domain: string) => `log/${logId}/d/${seg(domain)}/n/`,
   meta: (logId: string) => `log/${logId}/meta`,
   clock: (logId: string) => `log/${logId}/clock`,
   auth: (logId: string) => `log/${logId}/auth`,
@@ -791,7 +794,7 @@ const LogStoreKeys = {
 } as const
 
 /** The parts of a log's store a successor adopts (`LogService.adoptLog`); keys are relative to the log. */
-const TRANSFERRED_RECORDS = /^(?:auth|clock|ingress|d\/[^/]+(?:\/(?:s|e|f)\/[^/]+)?|lb\/[^/]+\/[0-9]+\/[0-9a-f]+|lbr\/[0-9a-f]+\/[^/]+\/[0-9]+|xv\/[^/]+\/[0-9]+|xvl\/[^/]+)$/u
+const TRANSFERRED_RECORDS = /^(?:auth|clock|ingress|d\/[^/]+(?:\/(?:s|e|f)\/[^/]+)?|lb\/[^/]+\/[0-9]+\/[0-9a-f]+|lbr\/[0-9a-f]+\/[^/]+\/[0-9]+|xv\/[^/]+\/[0-9]+|xvl\/[^/]+|sub\/[^/]+)$/u
 
 /** Everything a successor sequencer needs to carry on a log (`LogService.exportLog`). */
 export interface LogTransfer {
@@ -806,7 +809,9 @@ export interface LogTransfer {
   readonly records: readonly BytesStoreEntry[]
   /** Roots the log retains and every CAS node under them. */
   readonly roots: readonly string[]
-  readonly nodes: readonly { readonly hash: string; readonly encoded: Uint8Array }[]
+  readonly nodes: readonly { readonly hash: string; readonly encoded: Uint8Array; readonly partition?: 'public' | 'private' }[]
+  /** Notices queued for subscribers and not yet delivered, oldest first. */
+  readonly notices: readonly { readonly subscriberHex: string; readonly notice: DeliveredNotice }[]
 }
 
 const textEncoder = new TextEncoder()
@@ -1099,11 +1104,21 @@ export class LogService {
   }
 
   async #commit(tx: Map<string, Uint8Array | null>): Promise<void> {
+    if (tx.size === 0) return
     const puts: BytesStoreEntry[] = []
     const dels: string[] = []
     for (const [key, value] of tx) {
       if (value === null) dels.push(key)
       else puts.push({ key, value })
+    }
+    if (puts.length > 0 && dels.length > 0 && this.store.conditionalBatch) {
+      // Single-transaction atomic commit across mixed puts and deletes (e.g. deleteLog, deliverNotices, nonce GC)
+      const sentinelKey = '__log_service_tx_sentinel__'
+      const expected = await this.store.get(sentinelKey)
+      const changes = [...tx.entries()].map(([key, value]) => ({ key, value }))
+      const committed = await this.store.conditionalBatch({ key: sentinelKey, expected }, changes)
+      if (!committed) throw new Error('LOG_SERVICE_TX_CONFLICT')
+      return
     }
     if (puts.length > 0) {
       if (this.store.putMany) await this.store.putMany(puts)
@@ -1290,10 +1305,16 @@ export class LogService {
     return this.#get<StoredLogEntry>(LogStoreKeys.entry(log.genesis.logId, domain, idx.position))
   }
 
-  #appendEntry(log: HostLogState, entry: StoredLogEntry): void {
+  async #appendEntry(log: HostLogState, entry: StoredLogEntry): Promise<void> {
     const logId = log.genesis.logId
     this.#put(LogStoreKeys.entry(logId, entry.domain, entry.position), entry)
     this.#put(LogStoreKeys.fact(logId, entry.domain, entry.factId), { position: entry.position, authorTime: entry.authorTime })
+    await this.#negentropy(logId, entry.domain).insert({ timestamp: entry.authorTime, id: entry.factId })
+  }
+
+  /** A domain's Negentropy index, read and written within the call in progress. */
+  #negentropy(logId: string, domain: string): NegentropyIndex {
+    return new NegentropyIndex({ get: key => this.#get(key), put: (key, value) => this.#put(key, value) }, LogStoreKeys.negentropy(logId, domain))
   }
 
   #putLockbox(log: HostLogState, lb: GroupLockbox): void {
@@ -1471,13 +1492,14 @@ export class LogService {
   ): Promise<{ readonly ok: true; readonly signerHex: string } | { readonly ok: false; readonly reason: string }> {
     if (req.action !== action || req.logId !== log.genesis.logId) return { ok: false, reason: 'REQUEST_MISMATCH' }
     if (!verifyHostRequestSignature(req)) return { ok: false, reason: 'REQUEST_SIGNATURE_INVALID' }
-    const fresh = await this.#checkFresh(`request:${req.nonce}`, req.issuedAtMs)
-    if (fresh !== null) return { ok: false, reason: `REQUEST_${fresh}` }
     const signerHex = bytesToHex(req.signer)
+    const nonceKey = `request:${log.genesis.logId}:${signerHex}:${req.nonce}`
+    const fresh = await this.#checkFresh(nonceKey, req.issuedAtMs)
+    if (fresh !== null) return { ok: false, reason: `REQUEST_${fresh}` }
     if (need !== null && !log.authorityEval.queryCan(vString(signerHex), vString(need), vString(log.genesis.logId)).allowed) {
       return { ok: false, reason: `REQUEST_UNAUTHORIZED:${need}` }
     }
-    this.#useNonce(`request:${req.nonce}`, req.issuedAtMs)
+    this.#useNonce(nonceKey, req.issuedAtMs)
     return { ok: true, signerHex }
   }
 
@@ -1485,8 +1507,10 @@ export class LogService {
   async #checkFresh(nonceKey: string, issuedAtMs: number): Promise<'STALE' | 'REPLAYED' | null> {
     const now = this.#now()
     if (!Number.isFinite(issuedAtMs) || Math.abs(now - issuedAtMs) > REQUEST_FRESHNESS_MS) return 'STALE'
-    // Forget nonces whose requests have gone stale: they can no longer be replayed
-    for (const e of await this.#scan('nonce-expiry/')) {
+    // Forget nonces whose requests have gone stale (they can no longer be replayed): the expiry
+    // index is in time order, so this reads only the stale ones and the first fresh one
+    if (!this.store.iteratePrefix) throw new Error('LOG_SERVICE_STORE: the store must iterate prefixes')
+    for await (const e of this.store.iteratePrefix('nonce-expiry/')) {
       const staleAt = Number(e.key.slice('nonce-expiry/'.length, 'nonce-expiry/'.length + 15))
       if (staleAt >= now) break
       this.#del(e.key)
@@ -1753,7 +1777,7 @@ export class LogService {
       statementHeight: authDom.tip!.height + 1,
       publicFact: fact,
     }
-    this.#appendEntry(log, entry)
+    await this.#appendEntry(log, entry)
     for (const lb of lockboxes) this.#putLockbox(log, lb)
     const committed = await this.#commitAuthorityHeight(log, nowMs, [entry])
     // Wake subscribers of every group that moved to a new epoch, so sleeping clients fetch the
@@ -2027,6 +2051,9 @@ export class LogService {
         if (outer.author === null || !equalBytes(env.outerNoticeHeader.signer, outer.author)) {
           return { ok: false, code: 'INVALID_SIGNATURE', reason: 'OuterNoticeHeader is not signed by the envelope author' }
         }
+        if (env.outerNoticeHeader.epoch !== env.epoch) {
+          return { ok: false, code: 'INVALID_SIGNATURE', reason: 'OuterNoticeHeader epoch does not match envelope epoch' }
+        }
         outerNoticeHeader = env.outerNoticeHeader
         factId = env.outerNoticeHeader.factHash
       } else {
@@ -2047,6 +2074,12 @@ export class LogService {
       if (!canWrite.allowed) {
         return { ok: false, code: 'UNAUTHORIZED', reason: `Principal ${senderHex.slice(0, 12)} lacks write capability` }
       }
+    }
+
+    // Deduplicate idempotent retries BEFORE charging the ingress rate limit!
+    const existing = await this.#entryByFactId(log, params.domain, factId)
+    if (existing !== null) {
+      return { ok: true, entry: existing, statement: (await this.#statementAt(log, params.domain, existing.statementHeight))! }
     }
 
     const nowMs = this.#tick(log)
@@ -2072,12 +2105,6 @@ export class LogService {
       }
       log.ingressEvents.push({ principal: rated, eventId: factId, time: nowMs })
       this.#put(LogStoreKeys.ingress(logId), log.ingressEvents)
-    }
-
-    // Deduplicate by factId if already sequenced
-    const existing = await this.#entryByFactId(log, params.domain, factId)
-    if (existing !== null) {
-      return { ok: true, entry: existing, statement: (await this.#statementAt(log, params.domain, existing.statementHeight))! }
     }
 
     const position = dom.nextPosition++
@@ -2126,7 +2153,7 @@ export class LogService {
       links,
       recoveryFence: dom.tracker.recoveryFence,
     })
-    this.#appendEntry(log, entry)
+    await this.#appendEntry(log, entry)
     this.#appendStatement(log, params.domain, stmt, { linkedAuthorityTimeMs: authStmt.time })
 
     // Deliver Layer-1 position wakeups & Layer-2 opaque tag notices (§9.2)
@@ -2242,6 +2269,10 @@ export class LogService {
     logId: string,
     domain: string,
     incoming: NegentropyMessage,
+    options?: {
+      /** Required for a non-public domain: a signed `pull` request by a reader of the log. */
+      readonly reader?: SignedHostRequest<{ readonly domain: string }>
+    },
   ): Promise<{
     readonly nextMessage: NegentropyMessage | null
     readonly haveIds: readonly string[]
@@ -2249,20 +2280,35 @@ export class LogService {
   }> {
     return this.#run(async () => {
       const log = await this.#getLog(logId)
-      if (!log.domains.has(domain)) throw new Error(`UNKNOWN_DOMAIN:${domain}`)
-      const prefix = LogStoreKeys.factIndex(logId, domain)
-      const items: NegentropyItem[] = (await this.#scan(prefix)).map(e => ({
-        timestamp: decodeRecord<{ readonly authorTime: number }>(e.value).authorTime,
-        id: e.key.slice(prefix.length),
-      }))
-      return new NegentropyReconciler(items).reconcile(incoming)
+      const dom = log.domains.get(domain)
+      if (!dom) throw new Error(`UNKNOWN_DOMAIN:${domain}`)
+      if (dom.spec.label !== 'public') {
+        if (options?.reader === undefined || options.reader.body.domain !== domain) throw new Error('PULL_UNAUTHORIZED')
+        const checked = await this.#checkRequest(log, options.reader, 'pull', 'read')
+        if (!checked.ok) throw new Error('PULL_UNAUTHORIZED', { cause: checked.reason })
+      }
+      return this.#negentropy(logId, domain).reconcile(incoming)
     })
   }
 
-  getEntriesByFactIds(logId: string, domain: string, factIds: readonly string[]): Promise<readonly StoredLogEntry[]> {
+  getEntriesByFactIds(
+    logId: string,
+    domain: string,
+    factIds: readonly string[],
+    options?: {
+      /** Required for a non-public domain: a signed `pull` request by a reader of the log. */
+      readonly reader?: SignedHostRequest<{ readonly domain: string }>
+    },
+  ): Promise<readonly StoredLogEntry[]> {
     return this.#run(async () => {
       const log = await this.#getLog(logId)
-      if (!log.domains.has(domain)) throw new Error(`UNKNOWN_DOMAIN:${domain}`)
+      const dom = log.domains.get(domain)
+      if (!dom) throw new Error(`UNKNOWN_DOMAIN:${domain}`)
+      if (dom.spec.label !== 'public') {
+        if (options?.reader === undefined || options.reader.body.domain !== domain) throw new Error('PULL_UNAUTHORIZED')
+        const checked = await this.#checkRequest(log, options.reader, 'pull', 'read')
+        if (!checked.ok) throw new Error('PULL_UNAUTHORIZED', { cause: checked.reason })
+      }
       const out: StoredLogEntry[] = []
       for (const id of factIds) {
         const e = await this.#entryByFactId(log, domain, id)
@@ -2288,15 +2334,29 @@ export class LogService {
     return this.#run(async () => {
       const log = await this.#getLog(request.logId)
       const isExport = request.body.group.startsWith('export:')
+      if (isExport) {
+        const viewName = request.body.group.slice('export:'.length)
+        if (viewName.length === 0 || viewName.length > 128 || !/^[a-zA-Z0-9._:-]+$/u.test(viewName)) {
+          throw new Error('SUBSCRIPTION_EXPORT_INVALID')
+        }
+      }
       const checked = await this.#checkRequest(log, request, 'subscribe', isExport ? null : 'read')
       if (!checked.ok) throw new Error(checked.reason)
+      let existingForSubscriber = 0
+      for (const s of log.subscriptions.values()) {
+        if (s.subscriberHex === checked.signerHex) existingForSubscriber += 1
+      }
+      if (existingForSubscriber >= 64) {
+        throw new Error('SUBSCRIPTION_LIMIT_EXCEEDED')
+      }
       const hardened = log.genesis.trustAxes.metadata === 'hardened'
       const sub: NoticeSubscription = {
-        subscriptionId: `sub-${await this.#nextSeq()}`,
+        // From the single-use request, so it stays unique when the log moves to another service
+        subscriptionId: `sub-${bytesToHex(sha256Sync(utf8(`${checked.signerHex}:${request.nonce}`))).slice(0, 32)}`,
         logId: request.logId,
         subscriberHex: checked.signerHex,
         group: request.body.group,
-        opaqueTags: hardened ? [] : [...new Set(request.body.opaqueTags)].sort(),
+        opaqueTags: hardened || isExport ? [] : [...new Set(request.body.opaqueTags)].sort(),
         layer1Wakeups: request.body.layer1Wakeups ?? true,
       }
       log.subscriptions.set(sub.subscriptionId, sub)
@@ -2457,8 +2517,8 @@ export class LogService {
         epoch: dom.tracker.contract.epoch,
         height: nextHeight,
         predecessor: computeStatementHash(prevStmt),
-        from: dom.nextPosition,
-        to: dom.nextPosition,
+        from: prevStmt.to,
+        to: prevStmt.to,
         throughMs: nowMs,
         delta: viewRoot,
         time: nowMs,
@@ -2569,29 +2629,68 @@ export class LogService {
     return this.#run(async () => (await this.#getLog(logId)).takeovers)
   }
 
+  /**
+   * Learn of takeovers past the ones this service holds for a log: anyone may hand them over, since
+   * each is signed under the genesis takeover clause. A service the chain moves past stops
+   * sequencing the log (`LOG_HANDED_OVER`) and serves the chain to its readers, who follow it to
+   * the new sequencer. Returns who sequences the log now.
+   */
+  noteTakeovers(logId: string, takeovers: readonly SequencerTakeover[]): Promise<{ readonly epoch: number; readonly sequencerHex: string }> {
+    return this.#run(async () => {
+      const log = await this.#getLog(logId)
+      const held = log.takeovers.map(t => computeStatementHash(t.statement))
+      if (takeovers.length < held.length || held.some((h, i) => computeStatementHash(takeovers[i]!.statement) !== h)) {
+        throw new Error('TAKEOVERS_DIVERGE: the chain does not extend the takeovers this service holds')
+      }
+      if (takeovers.length > held.length) {
+        log.chain = sequencerChainOf(log.genesis, takeovers)
+        log.takeovers = takeovers
+        this.#saveMeta(log)
+      }
+      return { epoch: log.chain.epoch, sequencerHex: log.chain.sequencerHex }
+    })
+  }
+
   // --- Sequencer takeover ---
 
   /**
    * Everything a successor needs to carry on a log (`adoptLog`): its records and the CAS nodes they
    * name, with the anchor and domain tips a takeover goes on from. A service opened over a copy of
    * a failed service's store can export it too: nothing here needs the outgoing sequencer's key.
+   * The request is signed by someone who may take the log over (a governed signer or timed
+   * standby of its takeover clause) or by an admin of the log.
    */
-  exportLog(logId: string): Promise<LogTransfer> {
+  exportLog(request: SignedHostRequest<Record<string, never>>): Promise<LogTransfer> {
     return this.#run(async () => {
+      const logId = request.logId
       const log = await this.#getLog(logId)
+      const checked = await this.#checkRequest(log, request, 'export_log', null)
+      if (!checked.ok) throw new Error(checked.reason)
+      const clause = takeoverClauseOf(log.genesis)
+      const mayTakeOver = clause !== null && (clause.governedSigners.includes(checked.signerHex) || (clause.timedStandbys ?? []).includes(checked.signerHex))
+      if (!mayTakeOver && !log.authorityEval.queryCan(vString(checked.signerHex), vString('admin'), vString(logId)).allowed) {
+        throw new Error('REQUEST_UNAUTHORIZED:export')
+      }
       const prefix = LogStoreKeys.log(logId)
       const records = (await this.#scan(prefix))
         .map(e => ({ key: e.key.slice(prefix.length), value: e.value }))
         .filter(e => TRANSFERRED_RECORDS.test(e.key))
       const roots = (await this.#scan(LogStoreKeys.logRoots(logId))).map(e => e.key.slice(LogStoreKeys.logRoots(logId).length))
-      const nodes: { hash: string; encoded: Uint8Array }[] = []
+      const nodes: { hash: string; encoded: Uint8Array; partition?: 'public' | 'private' }[] = []
       for (const hash of await this.cas.reachable(roots)) {
         const encoded = await this.cas.getRaw(hash)
-        if (encoded !== null) nodes.push({ hash, encoded })
+        if (encoded !== null) {
+          const isPublic = (await this.store.get(`cas/pub/${hash}`)) !== null
+          nodes.push({ hash, encoded, partition: isPublic ? 'public' : 'private' })
+        }
       }
       const domainTips: Record<string, { height: number; statementHash: string }> = {}
       for (const [name, dom] of log.domains) {
         if (name !== AUTHORITY_DOMAIN) domainTips[name] = { height: dom.tip!.height, statementHash: computeStatementHash(dom.tip!) }
+      }
+      const notices: { subscriberHex: string; notice: DeliveredNotice }[] = []
+      for (const sub of new Set([...log.subscriptions.values()].map(x => x.subscriberHex))) {
+        for (const e of await this.#scan(LogStoreKeys.notices(sub, logId))) notices.push({ subscriberHex: sub, notice: decodeRecord<DeliveredNotice>(e.value) })
       }
       return {
         genesis: log.genesis,
@@ -2601,6 +2700,7 @@ export class LogService {
         records,
         roots: roots.filter(r => nodes.some(n => n.hash === r)),
         nodes,
+        notices,
       }
     })
   }
@@ -2633,7 +2733,6 @@ export class LogService {
         if (!TRANSFERRED_RECORDS.test(r.key)) throw new Error(`ADOPT_RECORD_INVALID:${r.key}`)
         this.#tx_().set(`${LogStoreKeys.log(logId)}${r.key}`, Uint8Array.from(r.value))
       }
-      for (const n of transfer.nodes) await this.cas.putRaw(n.hash, n.encoded)
       const meta: StoredLogMeta = { genesis, takeovers: takeovers.slice(0, -1), deleted: false }
       this.#put(LogStoreKeys.meta(logId), meta)
       const log = await this.#load(logId)
@@ -2656,6 +2755,12 @@ export class LogService {
         if (!statementInChain(prior, dom.tip)) throw new Error(`ADOPT_TIP_UNSIGNED:${name}`)
       }
 
+      // Persist transferred CAS nodes only after validating the anchor, authority root, and domain tips
+      for (const n of transfer.nodes) {
+        const partition = (n as { readonly partition?: 'public' | 'private' }).partition ?? 'public'
+        await this.cas.putRaw(n.hash, n.encoded, partition)
+      }
+
       // Settle the takeover on the authority domain, then sequence every domain in the new epoch
       const clause = takeoverClauseOf(genesis)
       const self = this.identity.publicKeyHex
@@ -2673,6 +2778,20 @@ export class LogService {
           makeSequencerContract(logId, name, self, dom.spec.order, dom.spec.watermarkLagMs ?? 0, chain.epoch, clause),
         )
         this.#saveDomain(log, name)
+      }
+      // Rebuild each domain's Negentropy index from its facts, and queue the undelivered notices
+      for (const name of log.domains.keys()) {
+        const prefix = LogStoreKeys.factIndex(logId, name)
+        const index = this.#negentropy(logId, name)
+        for (const e of await this.#scan(prefix)) {
+          await index.insert({ timestamp: decodeRecord<{ readonly authorTime: number }>(e.value).authorTime, id: e.key.slice(prefix.length) })
+        }
+      }
+      for (const n of transfer.notices) {
+        if (n.notice.logId !== logId || ![...log.subscriptions.values()].some(x => x.subscriberHex === n.subscriberHex)) {
+          throw new Error('ADOPT_NOTICE_INVALID')
+        }
+        await this.#enqueueNotice(n.subscriberHex, n.notice)
       }
       log.takeovers = takeovers
       log.chain = chain
@@ -2833,6 +2952,9 @@ export const LOG_SERVICE_METHODS = [
   'proveGroupEpoch',
   'genesisOf',
   'takeoversOf',
+  'noteTakeovers',
+  'exportLog',
+  'adoptLog',
   'deleteLog',
   'hasCasNode',
 ] as const satisfies readonly (keyof LogService)[]
@@ -4136,7 +4258,9 @@ export class LogSession {
 
     while (msg !== null && rounds < 32) {
       rounds += 1
-      const hostRes = await this.host.reconcileUnsequenced(this.logId, domain, msg)
+      const hostRes = await this.host.reconcileUnsequenced(this.logId, domain, msg, {
+        reader: this.#request('pull', this.logId, { domain }),
+      })
       for (const id of hostRes.haveIds) needFromHost.add(id)
       for (const id of hostRes.needIds) hostNeeds.add(id)
       if (hostRes.nextMessage === null) break
@@ -4146,7 +4270,12 @@ export class LogSession {
       msg = localRes.nextMessage
     }
 
-    const missingEntries = await this.host.getEntriesByFactIds(this.logId, domain, [...needFromHost])
+    const missingEntries =
+      needFromHost.size === 0
+        ? []
+        : await this.host.getEntriesByFactIds(this.logId, domain, [...needFromHost], {
+            reader: this.#request('pull', this.logId, { domain }),
+          })
     let downloaded = 0
     for (const entry of missingEntries) {
       if (await this.#ingestStoredEntry(domain, entry, undefined, true)) downloaded += 1
@@ -4250,7 +4379,9 @@ export class LogSession {
       }
 
       // Layer-2 opaque_tag verification against pinned `notice.viewHash`!
-      const entries = await this.host.getEntriesByFactIds(this.logId, targetDomain, [notice.factHash])
+      const entries = await this.host.getEntriesByFactIds(this.logId, targetDomain, [notice.factHash], {
+        reader: this.#request('pull', this.logId, { domain: targetDomain }),
+      })
       const entry = entries[0]
       if (!entry) continue
 
