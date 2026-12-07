@@ -9,6 +9,10 @@ import { QuickJsSandbox, type QuickJsSandboxOptions, type ReducerSandbox } from 
 import { ContentAddressedStore, type BytesStore } from '@chronolog/records'
 import type { CommandOutcomeRecord } from '@chronolog/kernel'
 import { bytesToHex, hexToBytes } from '@chronolog/canonical'
+import { importSigningPrivateKey } from '@chronolog/protocol'
+import { ApplicationContent, isPrivateContentReference, type BlobReference, type ContentGetOptions, type ContentPutInput, type ContentPutOptions } from './content.js'
+import { casMirrorContentSource } from './content-mirror.js'
+import type { CasMirrorClient } from './cas-mirror.js'
 import type { AuthorityAssertion, AuthorityRole } from './datalog-authority.js'
 import {
   LogSession,
@@ -94,6 +98,44 @@ const outcomeOf = (outcomes: readonly CommandOutcomeRecord[]): LogMaterialized =
     : { outcome: 'rejected', rejectionCode: refused.reason ?? refused.status }
 }
 
+/** A content mirror over the log service's public content (`getContent`): ciphertext for private content. */
+function logContentMirror(host: LogServiceApi, logId: string): CasMirrorClient {
+  const unsupported = () => Promise.reject(new Error('LOG_CONTENT_MIRROR_READ_ONLY'))
+  return {
+    baseUrl: `log:${logId}`,
+    async fetchNode(hash) {
+      const got = await host.getContent(logId, [hash])
+      const node = got.nodes[0]
+      return node === undefined ? null : { hash: node.hash, bytes: node.encoded }
+    },
+    async fetchSubgraph(hash) {
+      const got = await host.getContent(logId, [hash])
+      return got.nodes.map(n => ({ hash: n.hash, bytes: n.encoded }))
+    },
+    pushNode: unsupported,
+    pushSubgraph: unsupported,
+    fetchDerivationAttestations: () => Promise.resolve({ attestations: [] }),
+    publishDerivationAttestation: unsupported,
+    fetchAuditAttestations: () => Promise.resolve([]),
+    publishAuditAttestation: unsupported,
+  }
+}
+
+const rootOf = (ref: BlobReference | string): string => (typeof ref === 'string' ? ref : isPrivateContentReference(ref) ? ref.id : ref.hash)
+
+/** Content of a log: put here and on the log service (ciphertext for private content), read from either. */
+export interface LogContent {
+  put(input: ContentPutInput, options?: ContentPutOptions): Promise<BlobReference>
+  get(target: BlobReference | string, options?: ContentGetOptions): Promise<Uint8Array | null>
+  has(target: BlobReference | string): Promise<boolean>
+  pin(target: BlobReference | string): Promise<void>
+  unpin(target: BlobReference | string): Promise<void>
+  isPinned(target: BlobReference | string): Promise<boolean>
+  /** Content put here and not yet on the log service (retried on every sync). */
+  readonly unpublished: number
+  readonly store: ApplicationContent
+}
+
 export class LogApplicationSession {
   readonly session: LogSession
   readonly genesis: DomainLogGenesis
@@ -111,9 +153,70 @@ export class LogApplicationSession {
   #closed = false
   readonly #intervalMs: number
   readonly #unsubscribe: () => void
+  readonly content: LogContent
+  readonly #contentStore: ApplicationContent
+  readonly #unpublished = new Set<string>()
 
-  private constructor(session: LogSession, options: OpenLogApplicationOptions, cas: ContentAddressedStore, sandbox: ReducerSandbox) {
+  private constructor(session: LogSession, options: OpenLogApplicationOptions, cas: ContentAddressedStore, sandbox: ReducerSandbox, contentKey: Awaited<ReturnType<typeof importSigningPrivateKey>>) {
     this.session = session
+    const defaultGroup = (): string | undefined => {
+      const label = options.genesis.domains.find(d => d.isDefaultDomain && d.label !== 'public')?.label
+      return label ?? this.session.authority?.latest().registers.groups.keys().next().value
+    }
+    this.#contentStore = new ApplicationContent({
+      store: options.store,
+      cas,
+      identity: { publicKey: options.identity.publicKeyHex, privateKey: contentKey },
+      storageId: `log:${options.genesis.logId}`,
+      authority: {
+        applicationId: options.genesis.logId,
+        isReader: pk => this.isReader(pk),
+        currentEpoch: group => {
+          const g = group ?? defaultGroup()
+          return g === undefined ? 0 : (this.session.authority?.latest().registers.groups.get(g)?.currentEpoch ?? 0)
+        },
+        epochKey: (epoch, group) => {
+          const g = group ?? defaultGroup()
+          if (g === undefined) return null
+          const held = this.session.getGroupKey(g, epoch)
+          return held !== null && held.epoch === epoch ? held.key : null
+        },
+      },
+    })
+    this.#contentStore.attachSource('log', casMirrorContentSource([logContentMirror(options.host, options.genesis.logId)]))
+    const store = this.#contentStore
+    const publish = async (root: string): Promise<void> => {
+      this.#unpublished.add(root)
+      try {
+        await this.session.publishContent([root])
+        this.#unpublished.delete(root)
+      } catch {
+        // Offline or refused for now: the next sync tries again
+      }
+    }
+    this.content = {
+      put: async (input, putOptions) => {
+        const ref = await store.put(input, putOptions)
+        await publish(rootOf(ref))
+        return ref
+      },
+      get: async (target, getOptions) => {
+        const local = await store.get(target, { ...(getOptions ?? {}), localOnly: true }).catch(() => null)
+        if (local !== null) return local
+        // Fetch the content's nodes (and everything they link) from the log service, then read here
+        await this.session.fetchContent([rootOf(target)]).catch(() => 0)
+        return store.get(target, getOptions ?? {})
+      },
+      has: async target => (await store.has(target)) || (await this.session.fetchContent([rootOf(target)]).then(() => store.has(target), () => false)),
+      pin: target => store.pin(target),
+      unpin: target => store.unpin(target),
+      isPinned: target => store.isPinned(target),
+      get unpublished() {
+        return publishCount()
+      },
+      store,
+    }
+    const publishCount = () => this.#unpublished.size
     this.genesis = options.genesis
     this.identity = options.identity
     this.cas = cas
@@ -140,7 +243,7 @@ export class LogApplicationSession {
       store: options.store,
       ...(options.now !== undefined ? { now: options.now } : {}),
     })
-    const app = new LogApplicationSession(session, options, cas, sandbox)
+    const app = new LogApplicationSession(session, options, cas, sandbox, await importSigningPrivateKey(options.identity.signingSeed, false))
     // Restored state is readable at once; the host catches it up in the background
     app.#kick(0)
     return app
@@ -460,6 +563,10 @@ export class LogApplicationSession {
       const res = await this.session.syncWithHost()
       await this.#ensureWrapKey()
       await this.#deliverKeys()
+      for (const root of [...this.#unpublished]) {
+        await this.session.publishContent([root])
+        this.#unpublished.delete(root)
+      }
       // Keys that arrived let the next pass read and send what waited for them
       if ((await this.session.fetchGroupKeys()) > 0) this.#syncAgain = true
       this.#lastSyncAtMs = Date.now()
@@ -479,6 +586,7 @@ export class LogApplicationSession {
     this.#unsubscribe()
     for (const w of [...this.#settleWaiters]) w()
     await this.session.flush()
+    await this.#contentStore.close()
     this.#sandbox.dispose()
     this.#emitStatus()
   }

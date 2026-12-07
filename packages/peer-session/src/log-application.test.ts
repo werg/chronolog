@@ -105,6 +105,14 @@ describe('members and keys over a log service', () => {
     await c.sync()
     expect(a.members().map(m => m.principalHex).sort()).toEqual([owner.publicKeyHex, bob.publicKeyHex, carol.publicKeyHex].sort())
 
+    // Content: a private blob from Bob (sealed under the group key) and a public one from the owner
+    const secret = new TextEncoder().encode('for members only')
+    const privateRef = await b.content.put(secret)
+    expect(b.content.unpublished).toBe(0)
+    const publicRef = await a.content.put(new TextEncoder().encode('for everyone'), { visibility: 'public' })
+    expect(await a.content.get(privateRef)).toEqual(secret)
+    expect(new TextDecoder().decode((await c.content.get(publicRef))!)).toBe('for everyone')
+
     await (await b.command('notes', 'add', { text: 'from bob' })).finalized()
     await a.sync()
     await c.sync()
