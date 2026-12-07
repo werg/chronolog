@@ -15,7 +15,7 @@ import type { ApplicationContent, ContentGetOptions } from './content.js'
 import type { casMirrorContentSource as casMirrorContentSourceFn } from './content-mirror.js'
 import { isPrivateContentReference, type BlobReference, type ContentPutInput, type ContentPutOptions } from './content-bytes.js'
 import type { CasMirrorClient } from './cas-mirror.js'
-import { inviteIdOf, signInviteRedeem, type AuthorityAssertion, type AuthorityRole, type InviteRegister } from './datalog-authority.js'
+import { inviteIdOf, signInviteRedeem, type AuthorityAssertion, type AuthorityRole, type InviteRegister, type ReleaseFile, type ReleaseRegister } from './datalog-authority.js'
 import {
   LogSession,
   createPseudonym,
@@ -732,6 +732,36 @@ export class LogApplicationSession {
   invites(): readonly (InviteRegister & { readonly inviteId: string })[] {
     const at = this.session.authority?.latest()
     return at === undefined ? [] : [...at.registers.invites].map(([inviteId, inv]) => ({ inviteId, ...inv }))
+  }
+
+  /**
+   * Publish a release on `branch` (default `main`; needs `bind`): its files' `chronolog-tree/v1`
+   * root, HTML entry, and each file's sha256, size and media type. The log's host serves it.
+   */
+  async publishRelease(params: { readonly branch?: string; readonly treeRoot: string; readonly entry: string; readonly files: Readonly<Record<string, ReleaseFile>> }): Promise<void> {
+    await this.#authority([{ relation: 'release', branch: params.branch ?? 'main', treeRoot: params.treeRoot, entry: params.entry, files: params.files }])
+  }
+
+  /** Withdraw `branch`'s release (needs `bind`). */
+  async unpublishRelease(branch: string): Promise<void> {
+    await this.#authority([{ relation: 'unrelease', branch }])
+  }
+
+  /** Route participants matching `key` (`account:…`, `pk:…`, `invite:…`, `link:…`, `default`) to `branch`; null removes it (needs `admin`). */
+  async setRoute(key: string, branch: string | null): Promise<void> {
+    await this.#authority([{ relation: 'route', key, branch }])
+  }
+
+  /** Each branch's release, as this device folded the log's authority. */
+  releases(): Readonly<Record<string, ReleaseRegister>> {
+    const at = this.session.authority?.latest()
+    return at === undefined ? {} : Object.fromEntries([...at.registers.releases])
+  }
+
+  /** The log's participant routes (key to branch). */
+  routes(): Readonly<Record<string, string>> {
+    const at = this.session.authority?.latest()
+    return at === undefined ? {} : Object.fromEntries([...at.registers.routes])
   }
 
   /**

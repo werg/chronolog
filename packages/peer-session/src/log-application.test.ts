@@ -446,3 +446,48 @@ describe('live signals pushed by the host', () => {
     expect(watchers.size).toBe(0)
   }, 60_000)
 })
+
+describe('releases and routes on the log', () => {
+  it('publishes a branch release (bind), routes participants (admin), refuses writers, and tells the service', async () => {
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const owner = createLogIdentity()
+    const writer = createLogIdentity()
+    const genesis = await createLog(host, {
+      creator: owner,
+      domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['notes'], order: 'arrival' }],
+    })
+    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.publicKeyHex, role: 'writer' })
+    const changes: { branch: string; treeRoot: string | null }[] = []
+    host.authorityListener = (logId, change) => {
+      expect(logId).toBe(genesis.logId)
+      for (const [branch, r] of change.after.releases) if (change.before.releases.get(branch) !== r) changes.push({ branch, treeRoot: r.treeRoot })
+      for (const branch of change.before.releases.keys()) if (!change.after.releases.has(branch)) changes.push({ branch, treeRoot: null })
+    }
+    const a = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+    const w = await LogApplicationSession.open({ genesis, identity: writer, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+    await a.sync()
+    await w.sync()
+    const release = {
+      treeRoot: `cas:sha256-${'1'.repeat(64)}`,
+      entry: 'index.html',
+      files: { 'index.html': { hash: '2'.repeat(64), size: 12, type: 'text/html; charset=utf-8' }, 'app.js': { hash: '3'.repeat(64), size: 40, type: 'text/javascript' } },
+    }
+    await a.publishRelease(release)
+    expect(a.releases().main).toMatchObject({ treeRoot: release.treeRoot, entry: 'index.html', author: owner.publicKeyHex })
+    expect(changes).toEqual([{ branch: 'main', treeRoot: release.treeRoot }])
+    expect((await host.authorityRegisters(genesis.logId)).releases.get('main')?.files['app.js']?.size).toBe(40)
+    // A writer does not deploy code, and a release must name its entry among its files
+    await expect(w.publishRelease({ ...release, branch: 'mine' })).rejects.toThrow(/bind/u)
+    await expect(a.publishRelease({ ...release, entry: 'missing.html' })).rejects.toThrow()
+    await a.setRoute(`pk:${writer.publicKeyHex}`, 'beta')
+    await a.setRoute('default', 'main')
+    await w.sync()
+    expect(w.routes()).toEqual({ [`pk:${writer.publicKeyHex}`]: 'beta', default: 'main' })
+    await expect(w.setRoute('default', 'beta')).rejects.toThrow(/admin/u)
+    await a.unpublishRelease('main')
+    expect(a.releases()).toEqual({})
+    expect(changes.at(-1)).toEqual({ branch: 'main', treeRoot: null })
+    await a.close()
+    await w.close()
+  }, 60_000)
+})

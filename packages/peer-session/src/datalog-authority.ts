@@ -33,8 +33,8 @@ export const AUTHORITY_DOMAIN = 'authority' as const
 export type AuthorityRole = 'owner' | 'admin' | 'writer' | 'reader'
 const ROLES: ReadonlySet<string> = new Set(['owner', 'admin', 'writer', 'reader'])
 /** Capabilities a seal can freeze. */
-export type SealableAction = 'bind'
-const SEALABLE: ReadonlySet<string> = new Set(['bind'])
+export type SealableAction = 'bind' | 'release'
+const SEALABLE: ReadonlySet<string> = new Set(['bind', 'release'])
 const MODULE_REF = /^cas:sha256-[0-9a-f]{64}$/u
 
 /** A topic's on-log program binding. */
@@ -235,6 +235,19 @@ export type AuthorityAssertion =
   | { readonly relation: 'bad_notice'; readonly group: string; readonly senderHex: string; readonly factHash: string; readonly viewHash: string }
   /** Confirm a reported bad notice after recomputing it (needs `read`). */
   | { readonly relation: 'bad_notice_confirm'; readonly group: string; readonly senderHex: string; readonly factHash: string }
+  /**
+   * Publish a release on a branch (needs `bind`: it deploys code): the `chronolog-tree/v1` root of
+   * its files, its HTML entry, and each file's content hash, size and media type. It replaces the
+   * branch's release; a later one replaces it.
+   */
+  | { readonly relation: 'release'; readonly branch: string; readonly treeRoot: string; readonly entry: string; readonly files: Readonly<Record<string, ReleaseFile>> }
+  /** Withdraw a branch's release (needs `bind`). */
+  | { readonly relation: 'unrelease'; readonly branch: string }
+  /**
+   * Route a participant key to a branch (needs `admin`): `account:<id>`, `pk:<hex>`, `invite:<id>`,
+   * `link:<id>`, or `default` for everyone else. `branch` null removes the route.
+   */
+  | { readonly relation: 'route'; readonly key: string; readonly branch: string | null }
 
 function assertionToPart(a: AuthorityAssertion): FactPart {
   switch (a.relation) {
@@ -289,7 +302,71 @@ function assertionToPart(a: AuthorityAssertion): FactPart {
       return { kind: 'assertion', relation: 'bad_notice', tuple: [a.group, a.senderHex, a.factHash, a.viewHash] }
     case 'bad_notice_confirm':
       return { kind: 'assertion', relation: 'bad_notice_confirm', tuple: [a.group, a.senderHex, a.factHash] }
+    case 'release':
+      return { kind: 'assertion', relation: 'release', tuple: [a.branch, a.treeRoot, a.entry, bytesToHex(encodeKernelCbor(sortedFiles(a.files)))] }
+    case 'unrelease':
+      return { kind: 'assertion', relation: 'unrelease', tuple: [a.branch] }
+    case 'route':
+      return { kind: 'assertion', relation: 'route', tuple: [a.key, a.branch] }
   }
+}
+
+/** One file of a release. */
+export interface ReleaseFile {
+  /** sha256 of its bytes (hex). */
+  readonly hash: string
+  readonly size: number
+  readonly type: string
+}
+
+/** A branch's release register. */
+export interface ReleaseRegister {
+  readonly treeRoot: string
+  readonly entry: string
+  readonly files: Readonly<Record<string, ReleaseFile>>
+  /** The device that published it, and the authority height it settled at is the statement's. */
+  readonly author: string
+}
+
+const BRANCH = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$/u
+/** A release path: relative, no `.`/`..` segments, no backslash or control characters, at most 512 long. */
+const RELEASE_PATH = {
+  test(path: string): boolean {
+    if (path.length < 1 || path.length > 512 || path.startsWith('/') || path.includes('\\')) return false
+    for (let i = 0; i < path.length; i++) if (path.charCodeAt(i) < 0x20) return false
+    return path.split('/').every(seg => seg !== '.' && seg !== '..' && seg !== '')
+  },
+}
+const ROUTE_KEY = /^(?:default|(?:account|pk|invite|link):[^\s]{1,4096})$/u
+const MEDIA_TYPE = /^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+(?:;[ -~]{0,200})?$/iu
+/** At most this many files in one release. */
+export const MAX_RELEASE_FILES = 10_000
+
+function sortedFiles(files: Readonly<Record<string, ReleaseFile>>): Record<string, ReleaseFile> {
+  const out: Record<string, ReleaseFile> = {}
+  for (const path of Object.keys(files).sort()) {
+    const f = files[path]!
+    out[path] = { hash: f.hash, size: f.size, type: f.type }
+  }
+  return out
+}
+
+function validRelease(branch: unknown, treeRoot: unknown, entry: unknown, files: unknown): files is Record<string, ReleaseFile> {
+  if (typeof branch !== 'string' || !BRANCH.test(branch)) return false
+  if (typeof treeRoot !== 'string' || !/^cas:sha256-[0-9a-f]{64}$/u.test(treeRoot)) return false
+  if (typeof entry !== 'string' || !RELEASE_PATH.test(entry)) return false
+  if (files === null || typeof files !== 'object' || Array.isArray(files)) return false
+  const paths = Object.keys(files)
+  if (paths.length === 0 || paths.length > MAX_RELEASE_FILES || !Object.hasOwn(files, entry)) return false
+  for (const path of paths) {
+    const f = (files as Record<string, unknown>)[path] as { hash?: unknown; size?: unknown; type?: unknown } | null
+    if (!RELEASE_PATH.test(path) || f === null || typeof f !== 'object') return false
+    if (Object.keys(f).sort().join() !== 'hash,size,type') return false
+    if (typeof f.hash !== 'string' || !HEX32.test(f.hash)) return false
+    if (typeof f.size !== 'number' || !Number.isSafeInteger(f.size) || f.size < 0) return false
+    if (typeof f.type !== 'string' || !MEDIA_TYPE.test(f.type)) return false
+  }
+  return true
 }
 
 const isStr = (v: unknown): v is string => typeof v === 'string' && v.length > 0
@@ -389,6 +466,24 @@ export function partToAssertion(part: FactPart): AuthorityAssertion | null {
     case 'seal':
       if (t.length !== 2 || !isStr(t[0]) || !SEALABLE.has(t[0]) || !isStr(t[1])) return null
       return { relation: 'seal', action: t[0] as SealableAction, resource: t[1] }
+    case 'release': {
+      if (t.length !== 4 || typeof t[3] !== 'string' || !/^(?:[0-9a-f]{2})+$/u.test(t[3])) return null
+      let files: unknown
+      try {
+        files = decodeKernelCbor(hexToBytes(t[3]))
+      } catch {
+        return null
+      }
+      if (!validRelease(t[0], t[1], t[2], files)) return null
+      return { relation: 'release', branch: t[0] as string, treeRoot: t[1] as string, entry: t[2] as string, files }
+    }
+    case 'unrelease':
+      if (t.length !== 1 || typeof t[0] !== 'string' || !BRANCH.test(t[0])) return null
+      return { relation: 'unrelease', branch: t[0] }
+    case 'route':
+      if (t.length !== 2 || typeof t[0] !== 'string' || !ROUTE_KEY.test(t[0])) return null
+      if (!(t[1] === null || (typeof t[1] === 'string' && BRANCH.test(t[1])))) return null
+      return { relation: 'route', key: t[0], branch: t[1] }
     case 'bad_notice':
       if (t.length !== 4 || !t.every(isStr)) return null
       return {
@@ -743,6 +838,8 @@ export interface AuthorityRegistersRecord {
   readonly seals?: ReadonlySet<string>
   readonly wrapKeys?: ReadonlyMap<string, string>
   readonly invites?: ReadonlyMap<string, InviteRegister>
+  readonly releases?: ReadonlyMap<string, ReleaseRegister>
+  readonly routes?: ReadonlyMap<string, string>
 }
 
 export interface InviteRegister {
@@ -776,6 +873,10 @@ export class AuthorityRegisters {
   readonly wrapKeys = new Map<string, string>()
   /** Invitations by id (sha256 of the invite key). */
   readonly invites = new Map<string, InviteRegister>()
+  /** Each branch's current release. */
+  readonly releases = new Map<string, ReleaseRegister>()
+  /** Participant routes: key (`account:…`, `pk:…`, `invite:…`, `link:…`, `default`) to branch. */
+  readonly routes = new Map<string, string>()
 
   isSealed(action: string, resource: string): boolean {
     return this.seals.has(`${action}:${resource}`)
@@ -809,6 +910,8 @@ export class AuthorityRegisters {
     for (const v of this.seals) r.seals.add(v)
     for (const [k, v] of this.wrapKeys) r.wrapKeys.set(k, v)
     for (const [k, v] of this.invites) r.invites.set(k, v)
+    for (const [k, v] of this.releases) r.releases.set(k, v)
+    for (const [k, v] of this.routes) r.routes.set(k, v)
     return r
   }
 
@@ -829,6 +932,8 @@ export class AuthorityRegisters {
       seals: this.seals,
       wrapKeys: this.wrapKeys,
       invites: this.invites,
+      releases: this.releases,
+      routes: this.routes,
     }
   }
 
@@ -848,6 +953,8 @@ export class AuthorityRegisters {
     for (const v of record.seals ?? []) r.seals.add(v)
     for (const [k, v] of record.wrapKeys ?? []) r.wrapKeys.set(k, v)
     for (const [k, v] of record.invites ?? []) r.invites.set(k, v)
+    for (const [k, v] of record.releases ?? []) r.releases.set(k, v)
+    for (const [k, v] of record.routes ?? []) r.routes.set(k, v)
     return r
   }
 
@@ -1154,6 +1261,24 @@ export function applyAuthorityFact(
       case 'seal': {
         if (!has('admin')) return reject('AUTHORITY_UNAUTHORIZED', 'sealing needs admin')
         next.seals.add(`${a.action}:${a.resource}`)
+        break
+      }
+      case 'release': {
+        if (!has('bind')) return reject('AUTHORITY_UNAUTHORIZED', 'publishing a release needs bind')
+        if (next.isSealed('release', a.branch)) return reject('AUTHORITY_UNAUTHORIZED', `branch ${a.branch} is sealed`)
+        next.releases.set(a.branch, { treeRoot: a.treeRoot, entry: a.entry, files: a.files, author })
+        break
+      }
+      case 'unrelease': {
+        if (!has('bind')) return reject('AUTHORITY_UNAUTHORIZED', 'withdrawing a release needs bind')
+        if (next.isSealed('release', a.branch)) return reject('AUTHORITY_UNAUTHORIZED', `branch ${a.branch} is sealed`)
+        next.releases.delete(a.branch)
+        break
+      }
+      case 'route': {
+        if (!has('admin')) return reject('AUTHORITY_UNAUTHORIZED', 'routing participants needs admin')
+        if (a.branch === null) next.routes.delete(a.key)
+        else next.routes.set(a.key, a.branch)
         break
       }
       case 'bad_notice':

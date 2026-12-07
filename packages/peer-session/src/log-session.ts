@@ -133,6 +133,14 @@ import { NegentropyIndex } from './negentropy-index.js'
 // 1. Identities, PQ Lockboxes, Encryption & Notification Views
 // ---------------------------------------------------------------------------
 
+/** One settled authority fact, as `LogService.authorityListener` sees it. */
+export interface AuthorityChange {
+  readonly before: AuthorityRegisters
+  readonly after: AuthorityRegisters
+  readonly factId: string
+  readonly height: number
+}
+
 export interface LogPrincipalIdentity {
   readonly publicKey: Uint8Array
   readonly publicKeyHex: string
@@ -1954,6 +1962,11 @@ export class LogService {
       const prior = before.groups.get(group)?.currentEpoch ?? 0
       if (g.currentEpoch > prior && prior > 0) wakeups += await this.#emitEpochRotation(log, group, g.currentEpoch)
     }
+    try {
+      this.authorityListener?.(logId, { before, after: log.authority, factId, height: committed.height })
+    } catch {
+      // The operator's listener never undoes a settled fact
+    }
     return {
       ok: true,
       authorityHeight: committed.height,
@@ -3399,6 +3412,15 @@ export class LogService {
    * WebSockets, say) instead of their polling.
    */
   signalListener: ((logId: string, signal: RelayedSignal) => void) | null = null
+  /**
+   * Called after each authority fact settles, with the registers before and after it: an operator
+   * serves what they name (a page host serves each branch's `releases`).
+   */
+  authorityListener: ((logId: string, change: AuthorityChange) => void) | null = null
+  /** A log's current authority registers (an operator reads releases and routes from them). */
+  async authorityRegisters(logId: string): Promise<AuthorityRegisters> {
+    return (await this.#getLog(logId)).authority
+  }
 
   #ring(logId: string): SignalRing {
     let ring = this.#signalRings.get(logId)

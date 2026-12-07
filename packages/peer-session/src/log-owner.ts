@@ -6,7 +6,7 @@
  * trip. The client offers the session's own application API (reads, read views, writes,
  * operations by id, members, invitations, content).
  */
-import type { AuthorityRole, InviteRegister } from './datalog-authority.js'
+import type { AuthorityRole, InviteRegister, ReleaseFile, ReleaseRegister } from './datalog-authority.js'
 import type { BlobReference, ContentGetOptions, ContentPutOptions } from './content.js'
 import type {
   LogApplicationSession,
@@ -91,6 +91,7 @@ export type LogOwnerAccess = 'read' | 'write' | 'admin'
 const READ_METHODS = new Set([
   'snapshot', 'query', 'members', 'invites', 'operation.get', 'operation.inspect', 'operation.materialized', 'operation.finalized',
   'content.get', 'content.has', 'content.isPinned', 'sync', 'signals.send', 'signals.subscribe', 'signals.unsubscribe',
+  'releases', 'routes',
 ])
 const WRITE_METHODS = new Set([...READ_METHODS, 'submit', 'operation.retry', 'content.put', 'content.pin', 'content.unpin', 'setOnline', 'join'])
 
@@ -187,6 +188,11 @@ export function serveLogApplication(
       })()
       return true
     },
+    releases: () => session.releases(),
+    routes: () => session.routes(),
+    publishRelease: (params: Parameters<LogApplicationSession['publishRelease']>[0]) => session.publishRelease(params),
+    unpublishRelease: (branch: string) => session.unpublishRelease(branch),
+    setRoute: (key: string, branch: string | null) => session.setRoute(key, branch),
     'signals.unsubscribe': (subscription: number) => {
       subscriptions.get(subscription)?.abort()
       return true
@@ -265,6 +271,11 @@ export interface RemoteLogApplication {
   isMember(principalHex?: string): boolean
   members(): Promise<readonly LogMember[]>
   invites(): Promise<readonly (InviteRegister & { readonly inviteId: string })[]>
+  releases(): Promise<Readonly<Record<string, ReleaseRegister>>>
+  routes(): Promise<Readonly<Record<string, string>>>
+  publishRelease(params: { readonly branch?: string; readonly treeRoot: string; readonly entry: string; readonly files: Readonly<Record<string, ReleaseFile>> }): Promise<void>
+  unpublishRelease(branch: string): Promise<void>
+  setRoute(key: string, branch: string | null): Promise<void>
   createInvite(params: { readonly role: AuthorityRole; readonly maxUses?: number; readonly expiresAtMs?: number }): Promise<LogInvitation>
   revokeInvite(inviteId: string): Promise<void>
   join(how: LogJoin): Promise<void>
@@ -461,6 +472,11 @@ export async function connectLogApplication(port: LogOwnerPort, options: { reado
     isMember: (p = first.publicKeyHex) => (grants[p]?.length ?? 0) > 0,
     members: () => call('members'),
     invites: () => call('invites'),
+    releases: () => call('releases'),
+    routes: () => call('routes'),
+    publishRelease: params => call('publishRelease', params),
+    unpublishRelease: branch => call('unpublishRelease', branch),
+    setRoute: (key, branch) => call('setRoute', key, branch),
     createInvite: params => call('createInvite', params),
     revokeInvite: inviteId => call('revokeInvite', inviteId),
     join: how => call('join', how),
