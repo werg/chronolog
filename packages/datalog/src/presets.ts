@@ -760,16 +760,18 @@ prepaid_fuel_budget(FactId, Principal, Topic, Budget) :-
   Balance >= GasLimit * MaxFeePerGas,
   Budget = min_val(GasLimit, PerFactCap).
 
-// 5. Tumbling ingress rate windows (60_000 ms tumbling window)
+// 5. Tumbling ingress rate windows of config("ingress_window_ms") ms
 ingress_bucket_event(Principal, Bucket, EventId) :-
   ingress_event(Principal, EventId, Time),
-  Bucket = bucket(Time, 60000).
+  config("ingress_window_ms", Window),
+  Bucket = bucket(Time, Window).
 
 rate_allowed(Principal, Bucket) :-
   principal_active(Principal),
   config("clock_time", Now),
+  config("ingress_window_ms", Window),
   config("ingress_rate_limit", RateLimit),
-  Bucket = bucket(Now, 60000),
+  Bucket = bucket(Now, Window),
   count(E : ingress_bucket_event(Principal, Bucket, E)) < RateLimit.
 
 // 6. Notification capability + bad_notice K-confirmation revocation (REDESIGN.md §9.2)
@@ -790,7 +792,8 @@ notify_revoked(Group, Sender) :-
 can(Sender, "notify", Group) :-
   label_holder(Group, Sender),
   config("clock_time", Now),
-  Bucket = bucket(Now, 60000),
+  config("ingress_window_ms", Window),
+  Bucket = bucket(Now, Window),
   rate_allowed(Sender, Bucket),
   not notify_revoked(Group, Sender).
 `

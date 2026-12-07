@@ -1075,6 +1075,7 @@ describe('Standard Presets end-to-end validation', () => {
       config: [
         [vString('clock_time'), vInt(125_000)],
         [vString('ingress_rate_limit'), vInt(3)],
+        [vString('ingress_window_ms'), vInt(60_000)],
         [vString('bad_notice_threshold'), vInt(2)],
         [vString('paranoid_fuel_metered'), vString('true')],
       ],

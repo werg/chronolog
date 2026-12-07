@@ -1649,6 +1649,14 @@ fn eval_fuel_and_notifications(
     current_time: Option<i128>,
     meter: &mut FuelMeter,
 ) -> Result<PresetOutput, ()> {
+    // Ingress windows come from config("ingress_window_ms", W); the fuel window is fixed at 60 s
+    let ingress_windows: Vec<i128> = config_vals(facts, "ingress_window_ms")
+        .into_iter()
+        .filter_map(|v| match v {
+            Val::Int(w) if *w > 0 => Some(*w),
+            _ => None,
+        })
+        .collect();
     if let Some(now_ms) = current_time {
         let min_bucket = now_ms.div_euclid(60_000);
         if let Some(fu) = facts.get_mut("fuel_usage") {
@@ -1661,9 +1669,11 @@ fn eval_fuel_and_notifications(
             });
         }
         if let Some(ie) = facts.get_mut("ingress_event") {
+            // Keep an event while it is in the current bucket of any ingress window
+            let windows: Vec<i128> = if ingress_windows.is_empty() { vec![60_000] } else { ingress_windows.clone() };
             ie.retain(|t| {
                 if let Some(Val::Int(ts)) = t.get(2) {
-                    ts.div_euclid(60_000) >= min_bucket
+                    windows.iter().any(|w| ts.div_euclid(*w) >= now_ms.div_euclid(*w))
                 } else {
                     true
                 }
@@ -1674,9 +1684,15 @@ fn eval_fuel_and_notifications(
     let mut out = PresetOutput::new();
 
     let mut clock_buckets = TSet::new();
+    let mut ingress_clock_buckets = TSet::new();
     for now in config_vals(facts, "clock_time") {
         if let Some(b) = now.bucket(60_000) {
             clock_buckets.insert(vec![b]);
+        }
+        for w in &ingress_windows {
+            if let Some(b) = now.bucket(*w) {
+                ingress_clock_buckets.insert(vec![b]);
+            }
         }
     }
     let rate_limits: Vec<Val> = config_vals(facts, "ingress_rate_limit")
@@ -1816,22 +1832,24 @@ fn eval_fuel_and_notifications(
         }
         meter.step()?;
         let (principal, event_id, time) = (&t[0], &t[1], &t[2]);
-        if let Some(bucket) = time.bucket(60_000) {
-            tmap_insert(
-                &mut ingress_events_by_pb,
-                vec![principal.clone(), bucket.clone()],
-                vec![event_id.clone()],
-            );
-            out.insert(
-                "ingress_bucket_event",
-                vec![principal.clone(), bucket, event_id.clone()],
-            );
+        for w in &ingress_windows {
+            if let Some(bucket) = time.bucket(*w) {
+                tmap_insert(
+                    &mut ingress_events_by_pb,
+                    vec![principal.clone(), bucket.clone()],
+                    vec![event_id.clone()],
+                );
+                out.insert(
+                    "ingress_bucket_event",
+                    vec![principal.clone(), bucket, event_id.clone()],
+                );
+            }
         }
     }
 
     let mut rate_allowed = TSet::new();
     for p_t in &principal_active {
-        for b_t in &clock_buckets {
+        for b_t in &ingress_clock_buckets {
             meter.step()?;
             let key = vec![p_t[0].clone(), b_t[0].clone()];
             let cnt = ingress_events_by_pb.get(&key).map_or(0, |s| s.len()) as i128;
@@ -1904,7 +1922,7 @@ fn eval_fuel_and_notifications(
         if notify_revoked.contains(gs) {
             continue;
         }
-        for b_t in &clock_buckets {
+        for b_t in &ingress_clock_buckets {
             meter.step()?;
             if tset_has2(&rate_allowed, &gs[1], &b_t[0]) {
                 out.insert("can", vec![gs[1].clone(), v_notify.clone(), gs[0].clone()]);

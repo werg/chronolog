@@ -541,8 +541,8 @@ export interface DomainLogGenesis {
   readonly defaultSelfAdmitRole: AuthorityRole
   readonly openRoles: readonly AuthorityRole[]
   readonly maxAttestationSkewMs: number
-  /** Most writes per principal per `INGRESS_WINDOW_MS` tumbling window. */
-  readonly ingressRateLimit?: { readonly maxPerWindow: number }
+  /** Most writes per principal per tumbling window of `windowMs` (default `DEFAULT_INGRESS_WINDOW_MS`). */
+  readonly ingressRateLimit?: { readonly maxPerWindow: number; readonly windowMs?: number }
   readonly origin?: ForkOriginMetadata
 }
 
@@ -557,8 +557,8 @@ export interface CreateDomainLogOptions {
   readonly defaultSelfAdmitRole?: AuthorityRole
   readonly openRoles?: readonly AuthorityRole[]
   readonly maxAttestationSkewMs?: number
-  /** Most writes per principal per `INGRESS_WINDOW_MS` tumbling window. */
-  readonly ingressRateLimit?: { readonly maxPerWindow: number }
+  /** Most writes per principal per tumbling window of `windowMs` (default `DEFAULT_INGRESS_WINDOW_MS`). */
+  readonly ingressRateLimit?: { readonly maxPerWindow: number; readonly windowMs?: number }
   readonly origin?: ForkOriginMetadata
   /** Key groups the creator starts, each at its first epoch (`groupEpoch`). */
   readonly initialGroups?: readonly GroupEpochSpec[]
@@ -713,8 +713,8 @@ interface HostLogState {
   deleted: boolean
 }
 
-/** The tumbling ingress window of the notifications-and-rate preset (its rules bucket by 60 s). */
-export const INGRESS_WINDOW_MS = 60_000
+/** The ingress rate window when a log names none. */
+export const DEFAULT_INGRESS_WINDOW_MS = 60_000
 
 /** How far a signed service request's `issuedAtMs` may be from the service clock. */
 export const REQUEST_FRESHNESS_MS = 5 * 60_000
@@ -921,6 +921,10 @@ export class LogService {
 
   async createLog(options: CreateDomainLogOptions): Promise<DomainLogGenesis> {
     const createdAtMs = options.createdAtMs ?? this.#now()
+    const window = options.ingressRateLimit?.windowMs
+    if (window !== undefined && (!Number.isSafeInteger(window) || window <= 0)) {
+      throw new Error('INGRESS_WINDOW_INVALID: windowMs must be a positive integer')
+    }
     const trustAxes: TrustAxesConfig = {
       admission: options.trustAxes?.admission ?? 'default',
       dataPath: options.trustAxes?.dataPath ?? 'default',
@@ -1213,13 +1217,14 @@ export class LogService {
     const rated = pool !== undefined ? [pool.principal] : [...activePrincipals]
 
     const rateLimit = pool?.rateLimit ?? log.genesis.ingressRateLimit?.maxPerWindow ?? 10_000
-    const windowMs = INGRESS_WINDOW_MS
+    const windowMs = log.genesis.ingressRateLimit?.windowMs ?? DEFAULT_INGRESS_WINDOW_MS
 
     return evaluateProgram(FUEL_AND_NOTIFICATIONS_RULES, {
       facts: {
         config: [
           [vString('clock_time'), vInt(nowMs)],
           [vString('ingress_rate_limit'), vInt(rateLimit)],
+          [vString('ingress_window_ms'), vInt(windowMs)],
           [vString('bad_notice_threshold'), vInt(log.genesis.badNoticeThreshold)],
         ],
         principal_active: rated.map(p => [vString(p)]),
@@ -1823,7 +1828,7 @@ export class LogService {
           : undefined
       const rated = pool?.principal ?? senderHex
       const rateEval = this.#evaluateNotificationsAndRateDatalog(log, label, nowMs, pool)
-      const bucket = BigInt(nowMs) / BigInt(INGRESS_WINDOW_MS)
+      const bucket = BigInt(nowMs) / BigInt(log.genesis.ingressRateLimit.windowMs ?? DEFAULT_INGRESS_WINDOW_MS)
       if (!rateEval.contains('rate_allowed', [vString(rated), vInt(bucket)])) {
         return {
           ok: false,

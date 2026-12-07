@@ -1489,6 +1489,7 @@ describe('All 7 Standard Presets: 3-way Differential Parity (Reference === SQL/D
       config: [
         [vString('clock_time'), vInt(125_000n)],
         [vString('ingress_rate_limit'), vInt(3n)],
+        [vString('ingress_window_ms'), vInt(60_000n)],
         [vString('bad_notice_threshold'), vInt(2n)],
         [vString('paranoid_fuel_metered'), vString('true')],
       ],
@@ -1551,6 +1552,37 @@ describe('All 7 Standard Presets: 3-way Differential Parity (Reference === SQL/D
     expect(jetRes.contains('notify_revoked', [vString('grp:chat'), vString('spammer')])).toBe(true)
     expect(jetRes.contains('can', [vString('alice'), vString('notify'), vString('grp:chat')])).toBe(true)
     expect(jetRes.contains('can', [vString('spammer'), vString('notify'), vString('grp:chat')])).toBe(false)
+  })
+
+  it('Preset 6 (fuelAndNotifications): the ingress window is config("ingress_window_ms"), not a fixed minute', async () => {
+    const facts: Record<string, readonly DatalogTuple[]> = {
+      config: [
+        [vString('clock_time'), vInt(125_000n)],
+        [vString('ingress_rate_limit'), vInt(3n)],
+        [vString('ingress_window_ms'), vInt(30_000n)],
+        [vString('bad_notice_threshold'), vInt(2n)],
+      ],
+      principal_active: [[vString('alice')], [vString('bob')]],
+      // Bucket 4 is [120 s, 150 s): alice has three events there, bob one; 100 s is bucket 3
+      ingress_event: [
+        [vString('alice'), vString('a0'), vInt(100_000n)],
+        [vString('alice'), vString('a1'), vInt(121_000n)],
+        [vString('alice'), vString('a2'), vInt(122_000n)],
+        [vString('alice'), vString('a3'), vInt(125_000n)],
+        [vString('bob'), vString('b0'), vInt(100_000n)],
+        [vString('bob'), vString('b1'), vInt(149_999n)],
+      ],
+      label_holder: [
+        [vString('grp:chat'), vString('alice')],
+        [vString('grp:chat'), vString('bob')],
+      ],
+    }
+    const { jetRes } = await assert3WayPresetParity('fuelAndNotifications', facts)
+    expect(jetRes.contains('ingress_bucket_event', [vString('alice'), vInt(3n), vString('a0')])).toBe(true)
+    expect(jetRes.contains('rate_allowed', [vString('alice'), vInt(4n)])).toBe(false)
+    expect(jetRes.contains('rate_allowed', [vString('bob'), vInt(4n)])).toBe(true)
+    expect(jetRes.contains('can', [vString('alice'), vString('notify'), vString('grp:chat')])).toBe(false)
+    expect(jetRes.contains('can', [vString('bob'), vString('notify'), vString('grp:chat')])).toBe(true)
   })
 
   it('Preset 7 (paranoidAxes): valid Paranoid config, downgrade guard, invalid blind-clock reject check, fuel boundary, and Worker tier guards', async () => {
@@ -1661,6 +1693,7 @@ describe('All 7 Standard Presets: 3-way Differential Parity (Reference === SQL/D
       config: [
         [vString('clock_time'), vInt(-1n)],
         [vString('ingress_rate_limit'), vInt(5n)],
+        [vString('ingress_window_ms'), vInt(60_000n)],
         [vString('bad_notice_threshold'), vInt(2n)],
       ],
       principal_active: [[vString('alice')]],

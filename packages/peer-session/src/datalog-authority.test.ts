@@ -291,6 +291,43 @@ describe('host intake of encrypted envelopes', () => {
     else expect.fail('expected INGRESS_RATE_LIMITED')
   })
 
+  it('rate-limits by the window the log names', async () => {
+    const clock = { ms: 1_000_000 }
+    const host = new LogService({ now: () => clock.ms })
+    const owner = createLogIdentity({ accountId: 'acct:owner' })
+    const genesis = await host.createLog({
+      creator: owner,
+      domains: [{ domain: 'pub', label: 'public', isDefaultDomain: true, topics: ['notes'], order: 'arrival' }],
+      ingressRateLimit: { maxPerWindow: 2, windowMs: 10_000 },
+    })
+    const post = () =>
+      host.submitEntry(genesis.logId, {
+        domain: 'pub',
+        publicFact: signFact(
+          {
+            v: 1,
+            author: owner.publicKey,
+            authorTime: clock.ms,
+            target: { kind: 'log', logId: genesis.logId },
+            label: 'public',
+            parts: [{ kind: 'command', topic: 'notes', command: 'add', input: { text: 'x' } }],
+            nonce: globalThis.crypto.getRandomValues(new Uint8Array(16)),
+          },
+          owner.signingSeed,
+        ),
+      })
+    expect((await post()).ok).toBe(true)
+    expect((await post()).ok).toBe(true)
+    const third = await post()
+    expect(third.ok).toBe(false)
+    if (!third.ok) expect(third.code).toBe('INGRESS_RATE_LIMITED')
+    clock.ms += 10_000 // the next 10 s window
+    expect((await post()).ok).toBe(true)
+    await expect(
+      host.createLog({ creator: owner, ingressRateLimit: { maxPerWindow: 2, windowMs: 0 } }),
+    ).rejects.toThrow(/INGRESS_WINDOW_INVALID/u)
+  })
+
   it('refuses a fact whose label is not its domain label', async () => {
     const { host, writer, genesis } = await privateLog()
     const publicFact = signFact(
