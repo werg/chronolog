@@ -1,18 +1,24 @@
 /**
  * Serve a `LogApplicationSession` over a message port, and the client that uses it from another
  * realm (a browser tab talking to its Worker, a host process talking to a child). The owner side
- * holds the session; the client keeps a copy of every topic state, the members' grants and the
- * status, updated by events, so reads stay synchronous and writes are one round trip.
+ * holds the session; the client keeps a copy of every topic state, the members' grants, the
+ * revision and the status, updated by events, so reads stay synchronous and writes are one round
+ * trip. The client offers the session's own application API (reads, read views, writes,
+ * operations by id, members, invitations, content).
  */
 import type { AuthorityRole, InviteRegister } from './datalog-authority.js'
 import type { BlobReference, ContentGetOptions, ContentPutOptions } from './content.js'
 import type {
   LogApplicationSession,
   LogApplicationStatus,
+  LogChange,
   LogInvitation,
   LogJoin,
   LogMaterialized,
   LogMember,
+  LogOperationInspection,
+  LogReadView,
+  LogRevision,
   LogSubmission,
 } from './log-application.js'
 
@@ -38,20 +44,36 @@ interface Snapshot {
   readonly publicKeyHex: string
   readonly topics: Readonly<Record<string, unknown>>
   readonly grants: Readonly<Record<string, readonly string[]>>
+  readonly revision: LogRevision
   readonly status: LogApplicationStatus
+}
+
+/** An operation as it crosses the port: enough to rebuild its handle on the client. */
+interface WireOperation {
+  readonly id: string
+  readonly operationId: string
 }
 
 type OwnerMessage =
   | { readonly protocol: typeof LOG_OWNER_PROTOCOL; readonly id: number; readonly ok: true; readonly value: unknown }
   | { readonly protocol: typeof LOG_OWNER_PROTOCOL; readonly id: number; readonly ok: false; readonly code: string; readonly message: string }
-  | { readonly protocol: typeof LOG_OWNER_PROTOCOL; readonly event: 'change'; readonly topics: Readonly<Record<string, unknown>>; readonly grants: Readonly<Record<string, readonly string[]>> }
+  | {
+      readonly protocol: typeof LOG_OWNER_PROTOCOL
+      readonly event: 'change'
+      readonly change: LogChange
+      readonly topics: Readonly<Record<string, unknown>>
+      readonly grants: Readonly<Record<string, readonly string[]>>
+    }
   | { readonly protocol: typeof LOG_OWNER_PROTOCOL; readonly event: 'status'; readonly status: LogApplicationStatus }
 
 /** Which methods an attachment may call: reads only, or reads and writes, or everything. */
 export type LogOwnerAccess = 'read' | 'write' | 'admin'
 
-const READ_METHODS = new Set(['snapshot', 'query', 'members', 'invites', 'finalized', 'content.get', 'content.has', 'content.isPinned', 'sync'])
-const WRITE_METHODS = new Set([...READ_METHODS, 'submit', 'content.put', 'content.pin', 'content.unpin', 'setOnline', 'join'])
+const READ_METHODS = new Set([
+  'snapshot', 'query', 'members', 'invites', 'operation.get', 'operation.inspect', 'operation.materialized', 'operation.finalized',
+  'content.get', 'content.has', 'content.isPinned', 'sync',
+])
+const WRITE_METHODS = new Set([...READ_METHODS, 'submit', 'operation.retry', 'content.put', 'content.pin', 'content.unpin', 'setOnline', 'join'])
 
 function topicsOf(session: LogApplicationSession, names?: readonly string[]): Record<string, unknown> {
   const out: Record<string, unknown> = {}
@@ -64,14 +86,15 @@ function grantsOf(session: LogApplicationSession): Record<string, readonly strin
   return { ...(session.session.authority?.grants(Number.MAX_SAFE_INTEGER) ?? {}) }
 }
 
-/**
- * Serve `session` on `port` until the returned function runs (or the session closes). Operations
- * a client submits are kept so it can wait for them to settle.
- */
+const codeOf = (err: unknown): string => {
+  const code = (err as { code?: unknown } | null)?.code
+  return typeof code === 'string' ? code : 'LOG_OWNER_ERROR'
+}
+
+/** Serve `session` on `port` until the returned function runs (or the session closes). */
 export function serveLogApplication(session: LogApplicationSession, port: LogOwnerPort, options: { readonly access?: LogOwnerAccess } = {}): () => void {
   const access = options.access ?? 'admin'
   const allowed = (method: string) => access === 'admin' || (access === 'write' ? WRITE_METHODS : READ_METHODS).has(method)
-  const operations = new Map<string, Awaited<ReturnType<LogApplicationSession['submit']>>>()
   const post = (m: OwnerMessage) => {
     try {
       port.postMessage(m)
@@ -79,20 +102,28 @@ export function serveLogApplication(session: LogApplicationSession, port: LogOwn
       // The other side is gone
     }
   }
+  const wire = (op: { readonly id: string; readonly operationId: string } | null): WireOperation | null => (op === null ? null : { id: op.id, operationId: op.operationId })
+  const op = async (operationId: string) => {
+    const found = await session.operations.get(operationId)
+    if (found === null) throw Object.assign(new Error('LOG_OPERATION_UNKNOWN'), { code: 'LOG_OPERATION_UNKNOWN' })
+    return found
+  }
   const methods: Record<string, (...args: never[]) => unknown> = {
-    snapshot: (): Snapshot => ({ logId: session.logId, publicKeyHex: session.publicKeyHex, topics: topicsOf(session), grants: grantsOf(session), status: session.status }),
+    snapshot: (): Snapshot => ({
+      logId: session.logId,
+      publicKeyHex: session.publicKeyHex,
+      topics: topicsOf(session),
+      grants: grantsOf(session),
+      revision: session.revision,
+      status: session.status,
+    }),
     query: (topic: string, input: unknown) => session.query(topic, input),
-    submit: async (submission: LogSubmission) => {
-      const op = await session.submit(submission)
-      operations.set(op.id, op)
-      if (operations.size > 1024) operations.delete(operations.keys().next().value!)
-      return { id: op.id, local: await op.materialized() }
-    },
-    finalized: async (id: string): Promise<LogMaterialized> => {
-      const op = operations.get(id)
-      if (op === undefined) throw Object.assign(new Error('LOG_OPERATION_UNKNOWN'), { code: 'LOG_OPERATION_UNKNOWN' })
-      return op.finalized()
-    },
+    submit: async (submission: LogSubmission) => wire(await session.submit(submission)),
+    'operation.get': async (operationId: string) => wire(await session.operations.get(operationId)),
+    'operation.retry': async (operationId: string) => wire(await session.operations.retry(operationId)),
+    'operation.inspect': async (operationId: string): Promise<LogOperationInspection> => (await op(operationId)).inspect(),
+    'operation.materialized': async (operationId: string): Promise<LogMaterialized> => (await op(operationId)).materialized(),
+    'operation.finalized': async (operationId: string): Promise<LogMaterialized> => (await op(operationId)).finalized(),
     members: () => session.members(),
     invites: () => session.invites(),
     createInvite: (params: { role: AuthorityRole; maxUses?: number; expiresAtMs?: number }) => session.createInvite(params),
@@ -122,20 +153,14 @@ export function serveLogApplication(session: LogApplicationSession, port: LogOwn
         const value = await (fn as (...a: readonly unknown[]) => unknown)(...(Array.isArray(req.args) ? (req.args as readonly unknown[]) : []))
         post({ protocol: LOG_OWNER_PROTOCOL, id: req.id, ok: true, value })
       } catch (err) {
-        const code = (err as { code?: unknown } | null)?.code
-        post({
-          protocol: LOG_OWNER_PROTOCOL,
-          id: req.id,
-          ok: false,
-          code: typeof code === 'string' ? code : 'LOG_OWNER_ERROR',
-          message: err instanceof Error ? err.message : String(err),
-        })
+        post({ protocol: LOG_OWNER_PROTOCOL, id: req.id, ok: false, code: codeOf(err), message: err instanceof Error ? err.message : String(err) })
       }
     })()
   }
   port.addEventListener('message', onMessage)
   port.start?.()
-  const stopChange = session.onChange(topics => post({ protocol: LOG_OWNER_PROTOCOL, event: 'change', topics: topicsOf(session, topics), grants: grantsOf(session) }))
+  const stopChange = session.onChange(change =>
+    post({ protocol: LOG_OWNER_PROTOCOL, event: 'change', change, topics: topicsOf(session, change.changedTopics), grants: grantsOf(session) }))
   const stopStatus = session.onStatus(status => post({ protocol: LOG_OWNER_PROTOCOL, event: 'status', status }))
   return () => {
     port.removeEventListener('message', onMessage)
@@ -147,19 +172,33 @@ export function serveLogApplication(session: LogApplicationSession, port: LogOwn
 /** A submitted write as a client sees it. */
 export interface RemoteLogOperation {
   readonly id: string
+  readonly operationId: string
+  readonly stored: true
+  inspect(): Promise<LogOperationInspection>
   materialized(): Promise<LogMaterialized>
+  retained(): Promise<readonly never[]>
   finalized(): Promise<LogMaterialized>
 }
 
-/** The client of a served session: the same reads and writes as `LogApplicationSession`. */
+/** The client of a served session: the session's application API. */
 export interface RemoteLogApplication {
   readonly logId: string
+  readonly applicationId: string
   readonly publicKeyHex: string
+  /** Aborts when the client closes. */
+  readonly signal: AbortSignal
+  readonly revision: LogRevision
   topic<T = unknown>(name: string): T | undefined
-  query<T = unknown>(topic: string, input: unknown): Promise<T>
-  onChange(listener: (topics: readonly string[]) => void): () => void
+  query<T = unknown>(topic: string, input?: unknown): Promise<T>
+  readView(): Promise<LogReadView>
+  onChange(listener: (change: LogChange) => void): () => void
   submit(submission: LogSubmission): Promise<RemoteLogOperation>
-  command(topic: string, name: string, input: unknown): Promise<RemoteLogOperation>
+  write(topic: string, command: string, input: unknown, options?: { readonly operationId?: string }): Promise<RemoteLogOperation>
+  readonly operations: {
+    get(operationId: string): Promise<RemoteLogOperation | null>
+    retry(operationId: string): Promise<RemoteLogOperation | null>
+    subscribe(params: { readonly operationId: string; readonly signal?: AbortSignal }): AsyncIterable<LogOperationInspection>
+  }
   can(capability: string, principalHex?: string): boolean
   isAdministrator(principalHex?: string): boolean
   isWriter(principalHex?: string): boolean
@@ -190,13 +229,23 @@ export interface RemoteLogApplication {
 /** Connect to a session served on `port`; resolves once the first snapshot arrived. */
 export async function connectLogApplication(port: LogOwnerPort, options: { readonly timeoutMs?: number } = {}): Promise<RemoteLogApplication> {
   let nextId = 1
-  let closed = false
+  const lifetime = new AbortController()
   const pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: unknown) => void }>()
   let topics: Record<string, unknown> = {}
   let grants: Readonly<Record<string, readonly string[]>> = {}
+  let revision: LogRevision
   let status: LogApplicationStatus
-  const changeListeners = new Set<(topics: readonly string[]) => void>()
+  const changeListeners = new Set<(change: LogChange) => void>()
   const statusListeners = new Set<(status: LogApplicationStatus) => void>()
+  const each = <T>(listeners: Set<(v: T) => void>, value: T) => {
+    for (const l of listeners) {
+      try {
+        l(value)
+      } catch {
+        // A listener's failure is its own
+      }
+    }
+  }
 
   const onMessage = (event: MessageEvent) => {
     const m = event.data as OwnerMessage | null
@@ -205,11 +254,11 @@ export async function connectLogApplication(port: LogOwnerPort, options: { reado
       if (m.event === 'change') {
         topics = { ...topics, ...m.topics }
         grants = m.grants
-        const names = Object.keys(m.topics)
-        for (const l of changeListeners) l(names)
+        revision = m.change.revision
+        each(changeListeners, m.change)
       } else {
         status = m.status
-        for (const l of statusListeners) l(status)
+        each(statusListeners, status)
       }
       return
     }
@@ -223,7 +272,7 @@ export async function connectLogApplication(port: LogOwnerPort, options: { reado
   port.start?.()
 
   const call = <T>(method: string, ...args: unknown[]): Promise<T> => {
-    if (closed) return Promise.reject(Object.assign(new Error('LOG_OWNER_CLOSED'), { code: 'LOG_OWNER_CLOSED' }))
+    if (lifetime.signal.aborted) return Promise.reject(Object.assign(new Error('LOG_OWNER_CLOSED'), { code: 'LOG_OWNER_CLOSED' }))
     const id = nextId++
     return new Promise<T>((resolve, reject) => {
       pending.set(id, { resolve: resolve as (v: unknown) => void, reject })
@@ -241,26 +290,90 @@ export async function connectLogApplication(port: LogOwnerPort, options: { reado
   ]).finally(() => clearTimeout(timer))
   topics = { ...first.topics }
   grants = first.grants
+  revision = first.revision
   status = first.status
 
-  const operation = (res: { id: string; local: LogMaterialized }): RemoteLogOperation => ({
-    id: res.id,
-    materialized: () => Promise.resolve(res.local),
-    finalized: () => call<LogMaterialized>('finalized', res.id),
-  })
+  const operation = (w: WireOperation | null): RemoteLogOperation | null =>
+    w === null
+      ? null
+      : {
+          id: w.id,
+          operationId: w.operationId,
+          stored: true,
+          inspect: () => call('operation.inspect', w.operationId),
+          materialized: () => call('operation.materialized', w.operationId),
+          retained: () => Promise.resolve([]),
+          finalized: () => call('operation.finalized', w.operationId),
+        }
   const can = (capability: string, principalHex: string = first.publicKeyHex) => (grants[principalHex] ?? []).includes(capability)
+  const onChange = (listener: (change: LogChange) => void) => {
+    changeListeners.add(listener)
+    return () => {
+      changeListeners.delete(listener)
+    }
+  }
+  const query = <T>(topic: string, input: unknown = null) => call<T>('query', topic, input)
 
-  return {
+  const client: RemoteLogApplication = {
     logId: first.logId,
+    applicationId: first.logId,
     publicKeyHex: first.publicKeyHex,
-    topic: <T>(name: string) => topics[name] as T | undefined,
-    query: <T>(topic: string, input: unknown) => call<T>('query', topic, input),
-    onChange(listener) {
-      changeListeners.add(listener)
-      return () => changeListeners.delete(listener)
+    signal: lifetime.signal,
+    get revision() {
+      return revision
     },
-    submit: async submission => operation(await call('submit', submission)),
-    command: async (topic, name, input) => operation(await call('submit', { updates: [{ topic, command: name, input }] })),
+    topic: <T>(name: string) => topics[name] as T | undefined,
+    query,
+    readView() {
+      const at = revision
+      const states = { ...topics }
+      let released = false
+      return Promise.resolve({
+        revision: at,
+        topic: <T>(name: string) => states[name] as T | undefined,
+        query: <T>(topic: string, input: unknown = null) => (released ? Promise.reject(new Error('READ_VIEW_RELEASED')) : query<T>(topic, input)),
+        release: () => {
+          released = true
+        },
+      })
+    },
+    onChange,
+    submit: async submission => operation(await call('submit', submission))!,
+    write: async (topic, command, input, writeOptions) =>
+      operation(await call('submit', { updates: [{ topic, command, input }], ...(writeOptions?.operationId !== undefined ? { operationId: writeOptions.operationId } : {}) }))!,
+    operations: {
+      get: async operationId => operation(await call('operation.get', operationId)),
+      retry: async operationId => operation(await call('operation.retry', operationId)),
+      subscribe: params => ({
+        async *[Symbol.asyncIterator]() {
+          let last = ''
+          for (;;) {
+            if (lifetime.signal.aborted || params.signal?.aborted === true) return
+            const got = await client.operations.get(params.operationId)
+            if (got !== null) {
+              const inspection = await got.inspect()
+              const key = JSON.stringify([inspection.materialized?.outcome, inspection.finalized])
+              if (key !== last) {
+                last = key
+                yield inspection
+              }
+              if (inspection.finalized) return
+            }
+            await new Promise<void>(resolve => {
+              const done = () => {
+                stop()
+                params.signal?.removeEventListener('abort', done)
+                lifetime.signal.removeEventListener('abort', done)
+                resolve()
+              }
+              const stop = onChange(done)
+              params.signal?.addEventListener('abort', done, { once: true })
+              lifetime.signal.addEventListener('abort', done, { once: true })
+            })
+          }
+        },
+      }),
+    },
     can,
     isAdministrator: p => can('admin', p),
     isWriter: p => can('write', p),
@@ -286,15 +399,21 @@ export async function connectLogApplication(port: LogOwnerPort, options: { reado
     },
     onStatus(listener) {
       statusListeners.add(listener)
-      return () => statusListeners.delete(listener)
+      return () => {
+        statusListeners.delete(listener)
+      }
     },
     sync: () => call('sync'),
     setOnline: online => call('setOnline', online),
     close() {
-      closed = true
+      if (lifetime.signal.aborted) return
+      lifetime.abort(new Error('LOG_OWNER_CLOSED'))
       port.removeEventListener('message', onMessage)
       for (const p of pending.values()) p.reject(Object.assign(new Error('LOG_OWNER_CLOSED'), { code: 'LOG_OWNER_CLOSED' }))
       pending.clear()
+      status = { ...status, phase: 'closed' }
+      each(statusListeners, status)
     },
   }
+  return client
 }

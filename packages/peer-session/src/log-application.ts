@@ -8,7 +8,7 @@
 import type { QuickJsSandboxOptions, ReducerSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, type BytesStore } from '@chronolog/records'
 import type { CommandOutcomeRecord } from '@chronolog/kernel'
-import { bytesToHex, hexToBytes } from '@chronolog/canonical'
+import { bytesToHex, hexToBytes, utf8 } from '@chronolog/canonical'
 import { importSigningPrivateKey } from '@chronolog/protocol'
 import type { ApplicationContent, ContentGetOptions } from './content.js'
 import type { casMirrorContentSource as casMirrorContentSourceFn } from './content-mirror.js'
@@ -66,28 +66,89 @@ export interface LogTopicUpdate {
 
 export interface LogSubmission {
   readonly updates: readonly LogTopicUpdate[]
-  /** Resolve only once the write folded (provisionally) here; it always has, so this is a no-op kept for callers. */
-  readonly awaitMaterialized?: boolean
+  /**
+   * The caller's stable id for this write: submitting the same id again (after a reload, a lost
+   * reply) returns the write already made instead of making another.
+   */
+  readonly operationId?: string
   readonly authorTimeMs?: number
 }
 
+/** A state of the application: `digest` changes whenever any topic state does. */
+export interface LogRevision {
+  readonly digest: string
+  /** `provisional` while writes made here or by peers wait for the service; `settled` otherwise. */
+  readonly basis: { readonly state: 'provisional' | 'settled' }
+}
+
 export interface LogMaterialized {
+  readonly opId: string
+  readonly revision: LogRevision
   readonly outcome: 'accepted' | 'rejected'
   readonly rejectionCode: string | null
+}
+
+/** Where one write stands. */
+export interface LogOperationInspection {
+  readonly applicationId: string
+  readonly author: string
+  readonly authorTimestampMs: string | null
+  readonly opId: string
+  readonly operationId: string
+  readonly visibility: 'public' | 'encrypted'
+  readonly stored: boolean
+  readonly pending: 'key' | null
+  /** Its outcome as folded here (provisional until finalized). */
+  readonly materialized: LogMaterialized | null
+  readonly retained: readonly never[]
+  /** Settled by the log service and folded in settled order. */
+  readonly finalized: boolean
+  readonly excluded: boolean
 }
 
 /** A submitted write: durable here, folded provisionally, settled by the service later. */
 export interface LogOperation {
   readonly id: string
+  readonly operationId: string
   readonly stored: true
+  inspect(): Promise<LogOperationInspection>
   /** The outcome of folding it here (local first; the settled outcome can differ). */
   materialized(): Promise<LogMaterialized>
+  /** Retention receipts from peers: the log service's settlement is what makes a write durable here. */
+  retained(): Promise<readonly never[]>
   /** The outcome once the log service settled it and the fold applied it in settled order. */
   finalized(options?: { readonly signal?: AbortSignal }): Promise<LogMaterialized>
 }
 
+/** A change of the application's state. */
+export interface LogChange {
+  readonly kind: 'materialized'
+  readonly changedTopics: readonly string[]
+  /** `store`: taken from the device store another session (a sibling tab) wrote. */
+  readonly source: LogChangeSource
+  readonly revision: LogRevision
+}
+
+/** One coherent read of the application at a revision. */
+export interface LogReadView {
+  readonly revision: LogRevision
+  topic<T = unknown>(name: string): T | undefined
+  query<T = unknown>(topic: string, input?: unknown): Promise<T>
+  release(): void
+}
+
+interface StoredOperation {
+  readonly domain: string
+  readonly factId: string
+  readonly parts: number
+  readonly authorTimeMs: number
+  readonly visibility: 'public' | 'encrypted'
+}
+
 export interface LogApplicationStatus {
   readonly phase: 'ready' | 'closed'
+  /** The fold's state is readable (always, once open). */
+  readonly database: 'ready'
   readonly online: boolean
   /** Writes authored here the service has not settled yet. */
   readonly pendingOperations: number
@@ -112,12 +173,14 @@ export interface OpenLogApplicationOptions {
   readonly now?: () => number
 }
 
-const outcomeOf = (outcomes: readonly CommandOutcomeRecord[]): LogMaterialized => {
+const outcomeOf = (opId: string, revision: LogRevision, outcomes: readonly CommandOutcomeRecord[]): LogMaterialized => {
   const refused = outcomes.find(o => o.status !== 'accepted')
   return refused === undefined
-    ? { outcome: 'accepted', rejectionCode: null }
-    : { outcome: 'rejected', rejectionCode: refused.reason ?? refused.status }
+    ? { opId, revision, outcome: 'accepted', rejectionCode: null }
+    : { opId, revision, outcome: 'rejected', rejectionCode: refused.reason ?? refused.status }
 }
+
+const OPERATION_ID = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/u
 
 /** A content mirror over the log service's public content (`getContent`): ciphertext for private content. */
 function logContentMirror(host: LogServiceApi, logId: string): CasMirrorClient {
@@ -163,7 +226,13 @@ export class LogApplicationSession {
   readonly identity: LogPrincipalIdentity
   readonly cas: ContentAddressedStore
   readonly #sandbox: ReducerSandbox
-  readonly #changeListeners = new Set<(topics: readonly string[], source: LogChangeSource) => void>()
+  readonly #changeListeners = new Set<(change: LogChange) => void>()
+  readonly #lifetime = new AbortController()
+  /** Aborts when the session closes. */
+  readonly signal: AbortSignal = this.#lifetime.signal
+  readonly #store: BytesStore
+  readonly #operations = new Map<string, StoredOperation>()
+  #revision = 0
   readonly #statusListeners = new Set<(status: LogApplicationStatus) => void>()
   readonly #settleWaiters = new Set<() => void>()
   #timer: ReturnType<typeof setTimeout> | null = null
@@ -251,10 +320,19 @@ export class LogApplicationSession {
     this.cas = cas
     this.#sandbox = sandbox
     this.#intervalMs = options.syncIntervalMs ?? 2_000
+    this.#store = options.store
     this.#unsubscribe = session.onChange((domains, source) => {
       const topics = new Set<string>()
       for (const d of domains) for (const t of session.getEngine(d).topics) topics.add(t)
-      for (const l of this.#changeListeners) l([...topics], source)
+      this.#revision += 1
+      const change: LogChange = { kind: 'materialized', changedTopics: [...topics], source, revision: this.revision }
+      for (const l of this.#changeListeners) {
+        try {
+          l(change)
+        } catch {
+          // A listener's failure is its own
+        }
+      }
       for (const w of [...this.#settleWaiters]) w()
     })
   }
@@ -295,6 +373,37 @@ export class LogApplicationSession {
     return this.identity.publicKeyHex
   }
 
+  /** The application's id: its log's. */
+  get applicationId(): string {
+    return this.genesis.logId
+  }
+
+  /** The current state's revision. */
+  get revision(): LogRevision {
+    return { digest: `${this.logId.slice(0, 16)}:${this.#revision}`, basis: { state: this.session.pendingCount > 0 ? 'provisional' : 'settled' } }
+  }
+
+  /** One coherent read: topic states and queries at the revision it was taken at. */
+  readView(): Promise<LogReadView> {
+    const revision = this.revision
+    const states = new Map<string, unknown>()
+    for (const d of this.genesis.domains) for (const t of d.topics) states.set(t, this.topic(t))
+    const engineTopics = (topic: string) => this.session.domainOfTopic(topic)
+    let released = false
+    return Promise.resolve({
+      revision,
+      topic: <T>(name: string) => states.get(name) as T | undefined,
+      query: async (topic: string, input: unknown = null) => {
+        if (released) throw new Error('READ_VIEW_RELEASED')
+        if (engineTopics(topic) === undefined) throw new Error(`UNKNOWN_TOPIC:${topic}`)
+        return (await this.query(topic, input))
+      },
+      release: () => {
+        released = true
+      },
+    })
+  }
+
   // --- reads ---
 
   /** A topic's current state (settled order, then this device's and peers' pending writes). */
@@ -310,7 +419,7 @@ export class LogApplicationSession {
     return (await this.session.query(domain, topic, input)) as T
   }
 
-  onChange(listener: (topics: readonly string[], source: LogChangeSource) => void): () => void {
+  onChange(listener: (change: LogChange) => void): () => void {
     this.#changeListeners.add(listener)
     return () => this.#changeListeners.delete(listener)
   }
@@ -320,6 +429,12 @@ export class LogApplicationSession {
   /** One atomic write of one or more topic updates (all in one domain). */
   async submit(submission: LogSubmission): Promise<LogOperation> {
     if (this.#closed) throw new Error('SESSION_CLOSED')
+    const operationId = submission.operationId
+    if (operationId !== undefined) {
+      if (!OPERATION_ID.test(operationId)) throw Object.assign(new Error('OPERATION_ID_INVALID'), { code: 'OPERATION_ID_INVALID' })
+      const existing = await this.operations.get(operationId)
+      if (existing !== null) return existing
+    }
     const [first, ...rest] = submission.updates
     if (first === undefined) throw new Error('SUBMIT_EMPTY')
     const domain = this.session.domainOfTopic(first.topic)
@@ -327,43 +442,142 @@ export class LogApplicationSession {
     for (const u of rest) {
       if (this.session.domainOfTopic(u.topic) !== domain) throw new Error(`CROSS_DOMAIN_WRITE:${first.topic},${u.topic}`)
     }
+    // The command a fact carries: the update's own, else its input's `command` (definition routes)
+    const commandOf = (u: LogTopicUpdate): string => {
+      const named = (u.input as { command?: unknown } | null)?.command
+      return u.command ?? (typeof named === 'string' && named.length > 0 ? named : 'update')
+    }
+    const authorTimeMs = submission.authorTimeMs ?? Date.now()
     const authored = await this.session.authorCommand({
       domain,
       topic: first.topic,
-      command: first.command ?? 'update',
+      command: commandOf(first),
       input: first.input,
-      ...(submission.authorTimeMs !== undefined ? { authorTimeMs: submission.authorTimeMs } : {}),
-      ...(rest.length > 0 ? { more: rest.map(u => ({ topic: u.topic, command: u.command ?? 'update', input: u.input })) } : {}),
+      authorTimeMs,
+      ...(rest.length > 0 ? { more: rest.map(u => ({ topic: u.topic, command: commandOf(u), input: u.input })) } : {}),
     })
-    const local = outcomeOf(authored.provisionalOutcomes)
-    const factId = authored.factId
-    const parts = authored.fact.parts.length
+    const record: StoredOperation = {
+      domain,
+      factId: authored.factId,
+      parts: authored.fact.parts.length,
+      authorTimeMs,
+      visibility: this.genesis.domains.find(d => d.domain === domain)?.label === 'public' ? 'public' : 'encrypted',
+    }
+    const id = operationId ?? authored.factId
+    this.#operations.set(id, record)
+    if (operationId !== undefined) await this.#store.put(this.#operationKey(operationId), utf8(JSON.stringify(record)))
     this.#kick(0)
-    return {
-      id: factId,
-      stored: true,
-      materialized: () => Promise.resolve(local),
-      finalized: options => this.#settled(domain, factId, parts, options?.signal),
-    }
+    return this.#operation(id, record)
   }
 
-  /** A single-topic write: the reducer gets `input` as `tx.payload`, `name` as `tx.intent`. */
-  command(topic: string, name: string, input: unknown): Promise<LogOperation> {
-    return this.submit({ updates: [{ topic, command: name, input }] })
+  /** A single-topic write: the reducer gets `input` as `tx.payload`, `command` as `tx.intent`. */
+  write(topic: string, command: string, input: unknown, options: { readonly operationId?: string } = {}): Promise<LogOperation> {
+    return this.submit({ updates: [{ topic, command, input }], ...(options.operationId !== undefined ? { operationId: options.operationId } : {}) })
   }
 
-  #settled(domain: string, factId: string, parts: number, signal?: AbortSignal): Promise<LogMaterialized> {
-    const read = (): LogMaterialized | null => {
-      if (!this.session.isSettled(domain, factId)) return null
-      const engine = this.session.getEngine(domain)
-      const outcomes: CommandOutcomeRecord[] = []
-      for (let i = 0; i < parts; i++) {
-        const o = engine.getOutcome(factId, i)
-        if (o === undefined) return null
-        outcomes.push(o)
+  #operationKey(operationId: string): string {
+    return `la/${this.logId}/op/${operationId}`
+  }
+
+  /** Writes by the caller's operation id (and by fact id, for writes made without one). */
+  readonly operations = {
+    get: async (operationId: string): Promise<LogOperation | null> => {
+      let record = this.#operations.get(operationId)
+      if (record === undefined && OPERATION_ID.test(operationId)) {
+        const raw = await this.#store.get(this.#operationKey(operationId))
+        if (raw !== null) {
+          record = JSON.parse(new TextDecoder().decode(raw)) as StoredOperation
+          this.#operations.set(operationId, record)
+        }
       }
-      return outcomeOf(outcomes)
+      return record === undefined ? null : this.#operation(operationId, record)
+    },
+    /** A stored write is retried by every sync until the service settles or refuses it: retrying syncs now. */
+    retry: async (operationId: string): Promise<LogOperation | null> => {
+      const op = await this.operations.get(operationId)
+      if (op !== null) this.#kick(0)
+      return op
+    },
+    /** Inspections of one write as it changes, until `signal` aborts or the session closes. */
+    subscribe: (params: { readonly operationId: string; readonly signal?: AbortSignal }): AsyncIterable<LogOperationInspection> => {
+      const self = this
+      return {
+        async *[Symbol.asyncIterator]() {
+          let last = ''
+          for (;;) {
+            if (self.#closed || params.signal?.aborted === true) return
+            const op = await self.operations.get(params.operationId)
+            if (op !== null) {
+              const inspection = await op.inspect()
+              const key = JSON.stringify([inspection.materialized?.outcome, inspection.finalized])
+              if (key !== last) {
+                last = key
+                yield inspection
+              }
+              if (inspection.finalized) return
+            }
+            await new Promise<void>(resolve => {
+              const done = () => {
+                stop()
+                params.signal?.removeEventListener('abort', done)
+                resolve()
+              }
+              const stop = self.onChange(done)
+              params.signal?.addEventListener('abort', done, { once: true })
+              if (self.#closed) done()
+            })
+          }
+        },
+      }
+    },
+  }
+
+  #outcomes(record: StoredOperation): LogMaterialized | null {
+    const engine = this.session.getEngine(record.domain)
+    const outcomes: CommandOutcomeRecord[] = []
+    for (let i = 0; i < record.parts; i++) {
+      const o = engine.getOutcome(record.factId, i)
+      if (o === undefined) return null
+      outcomes.push(o)
     }
+    return outcomeOf(record.factId, this.revision, outcomes)
+  }
+
+  #operation(operationId: string, record: StoredOperation): LogOperation {
+    const inspect = (): LogOperationInspection => {
+      const materialized = this.#outcomes(record)
+      return {
+        applicationId: this.applicationId,
+        author: this.publicKeyHex,
+        authorTimestampMs: String(record.authorTimeMs),
+        opId: record.factId,
+        operationId,
+        visibility: record.visibility,
+        stored: true,
+        pending: materialized === null ? 'key' : null,
+        materialized,
+        retained: [],
+        finalized: this.session.isSettled(record.domain, record.factId) && materialized !== null,
+        excluded: false,
+      }
+    }
+    return {
+      id: record.factId,
+      operationId,
+      stored: true,
+      inspect: () => Promise.resolve(inspect()),
+      materialized: async () => {
+        const got = this.#outcomes(record)
+        if (got !== null) return got
+        return this.#settled(record)
+      },
+      retained: () => Promise.resolve([]),
+      finalized: options => this.#settled(record, options?.signal),
+    }
+  }
+
+  #settled(record: StoredOperation, signal?: AbortSignal): Promise<LogMaterialized> {
+    const read = (): LogMaterialized | null => (this.session.isSettled(record.domain, record.factId) ? this.#outcomes(record) : null)
     const now = read()
     if (now !== null) return Promise.resolve(now)
     return new Promise((resolve, reject) => {
@@ -564,6 +778,7 @@ export class LogApplicationSession {
   get status(): LogApplicationStatus {
     return {
       phase: this.#closed ? 'closed' : 'ready',
+      database: 'ready',
       online: this.session.online,
       pendingOperations: this.session.pendingCount,
       lastSyncAtMs: this.#lastSyncAtMs,
@@ -671,6 +886,7 @@ export class LogApplicationSession {
   async close(): Promise<void> {
     if (this.#closed) return
     this.#closed = true
+    this.#lifetime.abort(new Error('SESSION_CLOSED'))
     if (this.#timer !== null) clearTimeout(this.#timer)
     while (this.#syncing !== null) await this.#syncing.catch(() => undefined)
     this.#unsubscribe()

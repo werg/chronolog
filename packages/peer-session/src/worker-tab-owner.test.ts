@@ -1,7 +1,7 @@
 import { afterEach, expect, it } from 'vitest'
 import { serveTabWorkerOwner, type TabWorkerScope } from './worker-tab-owner.js'
 import { TAB_OWNER_PROTOCOL } from './browser-tab-owner.js'
-import type { LogApplicationSession } from './log-application.js'
+import type { LogApplicationSession, LogChange } from './log-application.js'
 import type { LogChangeSource } from './log-session.js'
 
 const cleanups: Array<() => unknown> = []
@@ -19,17 +19,17 @@ function fakeScope(): TabWorkerScope & { readonly posted: unknown[]; deliver(dat
 }
 
 function fakeSession() {
-  const changeListeners = new Set<(topics: readonly string[], source: LogChangeSource) => void>()
+  const changeListeners = new Set<(change: LogChange) => void>()
   const syncs: Array<() => void> = []
   let syncCalls = 0
   const session = {
-    onChange: (listener: (topics: readonly string[], source: LogChangeSource) => void) => { changeListeners.add(listener); return () => changeListeners.delete(listener) },
+    onChange: (listener: (change: LogChange) => void) => { changeListeners.add(listener); return () => changeListeners.delete(listener) },
     syncFromStore: () => { syncCalls++; return new Promise<void>(resolve => { syncs.push(() => resolve()) }) },
     close: async () => {},
   }
   return {
     session: session as unknown as LogApplicationSession,
-    emit: (source: LogChangeSource) => { for (const listener of changeListeners) listener(['t'], source) },
+    emit: (source: LogChangeSource) => { for (const listener of changeListeners) listener({ kind: 'materialized', changedTopics: ['t'], source, revision: { digest: 'x', basis: { state: 'settled' } } }) },
     finishSync: () => syncs.shift()?.(),
     get syncCalls() { return syncCalls },
   }

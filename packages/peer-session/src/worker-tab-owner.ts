@@ -1,7 +1,6 @@
 import { isReducerWorkerScope } from './reducer-host-browser.js'
 import type { ReducerWorkerScope } from './reducer-worker-serve.js'
-import type { LogApplicationSession } from './log-application.js'
-import type { LogChangeSource } from './log-session.js'
+import type { LogApplicationSession, LogChange } from './log-application.js'
 import { serveLogApplication, type LogOwnerAccess } from './log-owner.js'
 import { TAB_OWNER_PROTOCOL } from './browser-tab-owner.js'
 
@@ -133,8 +132,8 @@ export function serveTabWorkerOwner<C extends object = object>(options: ServeTab
 
   // A change this Worker took from the shared store is already visible to siblings; anything
   // else (local writes, network deliveries) is announced.
-  const broadcast = (_topics: readonly string[], source: LogChangeSource): void => {
-    if (closed || source === 'store') return
+  const broadcast = (change: LogChange): void => {
+    if (closed || change.source === 'store') return
     if (broadcastQueued) return
     broadcastQueued = true
     queueMicrotask(() => {

@@ -38,13 +38,13 @@ describe('the application session over a log service', () => {
     expect(b.isAdministrator()).toBe(false)
 
     const changed: string[][] = []
-    b.onChange(topics => changed.push([...topics]))
+    b.onChange(change => { changed.push([...change.changedTopics]) })
 
-    const migrate = await a.command('tasks', 'migrate', { command: 'migrate', arguments: { statements: ['CREATE TABLE tasks (id TEXT PRIMARY KEY)'] } })
-    expect(await migrate.materialized()).toEqual({ outcome: 'accepted', rejectionCode: null })
+    const migrate = await a.write('tasks', 'migrate', { command: 'migrate', arguments: { statements: ['CREATE TABLE tasks (id TEXT PRIMARY KEY)'] } })
+    expect(await migrate.materialized()).toMatchObject({ outcome: 'accepted', rejectionCode: null })
     const insert = await a.submit({ updates: [{ topic: 'tasks', command: 'exec', input: { command: 'exec', arguments: { statements: [{ sql: 'INSERT INTO tasks(id) VALUES (?)', params: ['a1'] }] } } }] })
     expect(await rowsOf(a)).toEqual(['a1'])
-    expect(await insert.finalized()).toEqual({ outcome: 'accepted', rejectionCode: null })
+    expect(await insert.finalized()).toMatchObject({ outcome: 'accepted', rejectionCode: null })
     expect(a.status.pendingOperations).toBe(0)
 
     await b.sync()
@@ -52,7 +52,7 @@ describe('the application session over a log service', () => {
     expect(changed.some(t => t.includes('tasks'))).toBe(true)
 
     // A duplicate primary key: refused locally and when settled, on both devices
-    const dup = await b.command('tasks', 'exec', { command: 'exec', arguments: { statements: [{ sql: 'INSERT INTO tasks(id) VALUES (?)', params: ['a1'] }] } })
+    const dup = await b.write('tasks', 'exec', { command: 'exec', arguments: { statements: [{ sql: 'INSERT INTO tasks(id) VALUES (?)', params: ['a1'] }] } })
     expect((await dup.materialized()).outcome).toBe('rejected')
     expect((await dup.finalized()).outcome).toBe('rejected')
 
@@ -113,7 +113,7 @@ describe('members and keys over a log service', () => {
     expect(await a.content.get(privateRef)).toEqual(secret)
     expect(new TextDecoder().decode((await c.content.get(publicRef))!)).toBe('for everyone')
 
-    await (await b.command('notes', 'add', { text: 'from bob' })).finalized()
+    await (await b.write('notes', 'add', { text: 'from bob' })).finalized()
     await a.sync()
     await c.sync()
     expect(a.topic('notes')).toEqual([{ text: 'from bob' }])
@@ -122,7 +122,7 @@ describe('members and keys over a log service', () => {
     // Carol leaves: a new epoch for Bob and the owner only
     await a.removeMember(carol.publicKeyHex)
     await b.sync()
-    expect((await (await b.command('notes', 'add', { text: 'after carol' })).finalized()).outcome).toBe('accepted')
+    expect((await (await b.write('notes', 'add', { text: 'after carol' })).finalized()).outcome).toBe('accepted')
     await a.sync()
     await c.sync()
     expect(a.topic('notes')).toEqual([{ text: 'from bob' }, { text: 'after carol' }])
@@ -199,13 +199,29 @@ describe('a session served over a message port', () => {
     const remote = await connectLogApplication(port2)
     expect(remote.topic('notes')).toEqual([])
     expect(remote.isAdministrator()).toBe(true)
-    const changed = new Promise<readonly string[]>(resolve => { const off = remote.onChange(t => { off(); resolve(t) }) })
-    const op = await remote.command('notes', 'add', { text: 'over the port' })
-    expect(await op.materialized()).toEqual({ outcome: 'accepted', rejectionCode: null })
+    const changed = new Promise<readonly string[]>(resolve => { const off = remote.onChange(c => { off(); resolve(c.changedTopics) }) })
+    const op = await remote.write('notes', 'add', { text: 'over the port' }, { operationId: 'port-1' })
+    expect(await op.materialized()).toMatchObject({ outcome: 'accepted', rejectionCode: null })
     expect(await changed).toContain('notes')
     expect(remote.topic('notes')).toEqual([{ text: 'over the port' }])
     expect((await op.finalized()).outcome).toBe('accepted')
     expect(await remote.query('notes', { plus: 10 })).toBe(11)
+    // The same operation id is the same write; its inspection says it settled
+    expect((await remote.write('notes', 'add', { text: 'again?' }, { operationId: 'port-1' })).id).toBe(op.id)
+    expect(remote.topic('notes')).toHaveLength(1)
+    expect(await (await remote.operations.get('port-1'))!.inspect()).toMatchObject({ operationId: 'port-1', finalized: true, materialized: { outcome: 'accepted' } })
+    // Read views and live views work on the client as on the session
+    const view = await remote.readView()
+    expect(view.topic('notes')).toEqual([{ text: 'over the port' }])
+    expect(await view.query('notes', { plus: 1 })).toBe(2)
+    view.release()
+    const { createLiveView } = await import('./live-view.js')
+    const live = createLiveView(remote as never, async v => ((v as unknown as { topic(name: string): unknown[] }).topic('notes')).length)
+    expect((await live.ready()).value).toBe(1)
+    const next = new Promise<number>(resolve => { live.subscribe(snap => { if (snap.value === 2) resolve(snap.value) }) })
+    await remote.write('notes', 'add', { text: 'second' })
+    expect(await next).toBe(2)
+    live.close()
     const ref = await remote.content.put(new TextEncoder().encode('bytes'), { visibility: 'public' })
     expect(new TextDecoder().decode((await remote.content.get(ref))!)).toBe('bytes')
     expect((await remote.members()).map(m => m.principalHex)).toEqual([owner.publicKeyHex])
@@ -236,10 +252,10 @@ describe('two sessions over one device store (a profile in two tabs)', () => {
     await b.sync()
     a.setOnline(false)
     b.setOnline(false)
-    await a.command('notes', 'add', { text: 'from a' })
-    await b.command('notes', 'add', { text: 'from b' })
+    await a.write('notes', 'add', { text: 'from a' })
+    await b.write('notes', 'add', { text: 'from b' })
     const sources: string[] = []
-    b.onChange((_t, source) => sources.push(source))
+    b.onChange(change => { sources.push(change.source) })
     await b.syncFromStore()
     expect(b.topic('notes')).toEqual(['from a', 'from b'])
     expect(sources).toContain('store')
@@ -276,7 +292,7 @@ describe('a member who gets the key after writes were made', () => {
     const a = await LogApplicationSession.open({ genesis, identity: owner, host, store, syncIntervalMs: 0 })
     a.session.setGroupKey(group, 1, key)
     await a.sync()
-    for (const text of ['one', 'two', 'three']) await (await a.command('notes', 'add', { text })).finalized()
+    for (const text of ['one', 'two', 'three']) await (await a.write('notes', 'add', { text })).finalized()
     await a.admitMember({ principalHex: late.publicKeyHex, role: 'reader' })
     // It syncs before anyone sealed it the key: it sees nothing yet, and keeps its place
     const b = await LogApplicationSession.open({ genesis, identity: late, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
