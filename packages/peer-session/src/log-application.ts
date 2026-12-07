@@ -5,13 +5,14 @@
  * background. Writes are local first: `submit` resolves once the write is durable on the device
  * and folded provisionally; `finalized()` resolves when the log service has settled it.
  */
-import { QuickJsSandbox, type QuickJsSandboxOptions, type ReducerSandbox } from '@chronolog/materializer'
+import type { QuickJsSandboxOptions, ReducerSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, type BytesStore } from '@chronolog/records'
 import type { CommandOutcomeRecord } from '@chronolog/kernel'
 import { bytesToHex, hexToBytes } from '@chronolog/canonical'
 import { importSigningPrivateKey } from '@chronolog/protocol'
-import { ApplicationContent, isPrivateContentReference, type BlobReference, type ContentGetOptions, type ContentPutInput, type ContentPutOptions } from './content.js'
-import { casMirrorContentSource } from './content-mirror.js'
+import type { ApplicationContent, ContentGetOptions } from './content.js'
+import type { casMirrorContentSource as casMirrorContentSourceFn } from './content-mirror.js'
+import { isPrivateContentReference, type BlobReference, type ContentPutInput, type ContentPutOptions } from './content-bytes.js'
 import type { CasMirrorClient } from './cas-mirror.js'
 import { inviteIdOf, signInviteRedeem, type AuthorityAssertion, type AuthorityRole, type InviteRegister } from './datalog-authority.js'
 import {
@@ -177,13 +178,21 @@ export class LogApplicationSession {
   readonly #contentStore: ApplicationContent
   readonly #unpublished = new Set<string>()
 
-  private constructor(session: LogSession, options: OpenLogApplicationOptions, cas: ContentAddressedStore, sandbox: ReducerSandbox, contentKey: Awaited<ReturnType<typeof importSigningPrivateKey>>) {
+  private constructor(
+    session: LogSession,
+    options: OpenLogApplicationOptions,
+    cas: ContentAddressedStore,
+    sandbox: ReducerSandbox,
+    contentKey: Awaited<ReturnType<typeof importSigningPrivateKey>>,
+    lazy: { readonly ApplicationContent: typeof ApplicationContent; readonly casMirrorContentSource: typeof casMirrorContentSourceFn },
+  ) {
     this.session = session
+    const { ApplicationContent: Content, casMirrorContentSource } = lazy
     const defaultGroup = (): string | undefined => {
       const label = options.genesis.domains.find(d => d.isDefaultDomain && d.label !== 'public')?.label
       return label ?? this.session.authority?.latest().registers.groups.keys().next().value
     }
-    this.#contentStore = new ApplicationContent({
+    this.#contentStore = new Content({
       store: options.store,
       cas,
       identity: { publicKey: options.identity.publicKeyHex, privateKey: contentKey },
@@ -253,6 +262,12 @@ export class LogApplicationSession {
   /** Open the application session: restore the device state, then boot and sync in the background. */
   static async open(options: OpenLogApplicationOptions): Promise<LogApplicationSession> {
     const cas = options.cas ?? new ContentAddressedStore({ store: options.store })
+    // Loaded on open: the package's passive entries never pull in the reducer runtime or content store
+    const [{ QuickJsSandbox }, { ApplicationContent: Content }, { casMirrorContentSource }] = await Promise.all([
+      import('@chronolog/materializer'),
+      import('./content.js'),
+      import('./content-mirror.js'),
+    ])
     const sandbox = options.sandbox ?? new QuickJsSandbox(options.sqliteDriver !== undefined ? { sqliteDriver: options.sqliteDriver } : {})
     const session = await LogSession.open({
       logId: options.genesis.logId,
@@ -263,7 +278,10 @@ export class LogApplicationSession {
       store: options.store,
       ...(options.now !== undefined ? { now: options.now } : {}),
     })
-    const app = new LogApplicationSession(session, options, cas, sandbox, await importSigningPrivateKey(options.identity.signingSeed, false))
+    const app = new LogApplicationSession(session, options, cas, sandbox, await importSigningPrivateKey(options.identity.signingSeed, false), {
+      ApplicationContent: Content,
+      casMirrorContentSource,
+    })
     // Restored state is readable at once; the host catches it up in the background
     app.#kick(0)
     return app
