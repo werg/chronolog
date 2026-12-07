@@ -131,3 +131,48 @@ describe('members and keys over a log service', () => {
     for (const s of [a, b, c]) await s.close()
   }, 120_000)
 })
+
+describe('joining a log', () => {
+  it('joins with an invitation (uses, expiry, withdrawal) and with the host sign-in attestation', async () => {
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const owner = createLogIdentity()
+    const genesis = await createLog(host, {
+      creator: owner,
+      domains: [{ domain: 'notes', label: 'public', isDefaultDomain: true, topics: ['notes'], order: 'arrival' }],
+      admissionPreset: 'attestedAdmission',
+      trustedIssuers: [host.identity.publicKeyHex],
+      defaultSelfAdmitRole: 'writer',
+    })
+    const open = (identity: ReturnType<typeof createLogIdentity>) => LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+    const a = await open(owner)
+    await a.sync()
+    const invite = await a.createInvite({ role: 'reader', maxUses: 1 })
+    expect(a.invites()).toMatchObject([{ inviteId: invite.inviteId, role: 'reader', uses: 0, maxUses: 1 }])
+
+    const [x, y, z] = [createLogIdentity(), createLogIdentity(), createLogIdentity()]
+    const bx = await open(x)
+    await bx.join({ inviteToken: invite.token })
+    expect(bx.isReader()).toBe(true)
+    expect(bx.isWriter()).toBe(false)
+    // Its one use is spent
+    const by = await open(y)
+    await expect(by.join({ inviteToken: invite.token })).rejects.toThrow('AUTHORITY_INVITE_EXHAUSTED')
+    // A withdrawn invite admits nobody
+    const second = await a.createInvite({ role: 'writer', maxUses: 5 })
+    await a.revokeInvite(second.inviteId)
+    await expect(by.join({ inviteToken: second.token })).rejects.toThrow('AUTHORITY_INVITE_INVALID')
+    // A forged token (another key) is no invite
+    await expect(by.join({ inviteToken: 'ab'.repeat(32) })).rejects.toThrow('AUTHORITY_INVITE_INVALID')
+    // An expired one is refused at the authority clock
+    const old = await a.createInvite({ role: 'writer', expiresAtMs: Date.now() - 1 })
+    await expect(by.join({ inviteToken: old.token })).rejects.toThrow('AUTHORITY_INVITE_EXPIRED')
+
+    // The host's sign-in attestation admits with the log's default role
+    const bz = await open(z)
+    await bz.join({ accountId: 'acct:z', attestation: host.issueJoinAttestation(genesis.logId, { deviceHex: z.publicKeyHex, accountId: 'acct:z', issuedAtMs: Date.now() }) })
+    expect(bz.isWriter()).toBe(true)
+    await a.sync()
+    expect(a.members().find(m => m.principalHex === z.publicKeyHex)).toMatchObject({ accountId: 'acct:z', role: 'writer' })
+    for (const s of [a, bx, by, bz]) await s.close()
+  }, 120_000)
+})

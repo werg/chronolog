@@ -105,6 +105,27 @@ function joinAttestationMessage(body: JoinAttestationBody): Uint8Array {
   return out
 }
 
+const INVITE_REDEEM_DOMAIN = new TextEncoder().encode('chronolog/invite-redeem/v1\0')
+
+/** What an invite key signs to admit one device: the log, the invite and the device. */
+export function inviteRedeemMessage(body: { readonly logId: string; readonly inviteId: string; readonly deviceHex: string }): Uint8Array {
+  const encoded = encodeKernelCbor({ logId: body.logId, invite: body.inviteId, device: body.deviceHex })
+  const out = new Uint8Array(INVITE_REDEEM_DOMAIN.length + encoded.length)
+  out.set(INVITE_REDEEM_DOMAIN, 0)
+  out.set(encoded, INVITE_REDEEM_DOMAIN.length)
+  return out
+}
+
+/** An invite's id: the sha256 of its public key. */
+export function inviteIdOf(invitePublicKeyHex: string): string {
+  return bytesToHex(sha256Sync(hexToBytes(invitePublicKeyHex)))
+}
+
+/** The holder of an invite's secret seed signs a device into the log. */
+export function signInviteRedeem(inviteSeed: Uint8Array, body: { readonly logId: string; readonly inviteId: string; readonly deviceHex: string }): string {
+  return bytesToHex(signMLDSA65Sync(inviteSeed, inviteRedeemMessage(body)))
+}
+
 /** Issuer side: sign a join attestation. Returns the signature as hex. */
 export function signJoinAttestation(issuerSigningSeed: Uint8Array, body: JoinAttestationBody): string {
   return bytesToHex(signMLDSA65Sync(issuerSigningSeed, joinAttestationMessage(body)))
@@ -140,6 +161,15 @@ export type AuthorityAssertion =
     }
   /** Open admission by the signing device with one of the log's open roles. */
   | { readonly relation: 'open_join'; readonly role: AuthorityRole }
+  /**
+   * An invitation (needs `admit`; `admin` for strong roles): whoever holds the secret seed of
+   * `publicKeyHex` admits up to `maxUses` devices with `role` until `expiresAtMs` (authority time).
+   */
+  | { readonly relation: 'invite'; readonly publicKeyHex: string; readonly role: AuthorityRole; readonly maxUses: number; readonly expiresAtMs: number }
+  /** Withdraw an invitation (needs `admit`). */
+  | { readonly relation: 'revoke_invite'; readonly inviteId: string }
+  /** Join with an invitation: the invite key's signature over this log, the invite and the signing device. */
+  | { readonly relation: 'redeem'; readonly inviteId: string; readonly signatureHex: string }
   /**
    * Start epoch `epoch` of key group `group` (needs `admit`). `epoch` is the next one (a new group
    * may start at any epoch); writes under earlier epochs stop. Lockboxes of the epoch must carry
@@ -222,6 +252,12 @@ function assertionToPart(a: AuthorityAssertion): FactPart {
       }
     case 'open_join':
       return { kind: 'assertion', relation: 'open_join', tuple: [a.role] }
+    case 'invite':
+      return { kind: 'assertion', relation: 'invite', tuple: [a.publicKeyHex, a.role, a.maxUses, a.expiresAtMs] }
+    case 'revoke_invite':
+      return { kind: 'assertion', relation: 'revoke_invite', tuple: [a.inviteId] }
+    case 'redeem':
+      return { kind: 'assertion', relation: 'redeem', tuple: [a.inviteId, a.signatureHex] }
     case 'group_epoch':
       return { kind: 'assertion', relation: 'group_epoch', tuple: [a.group, a.epoch, a.keyCommitment, a.pseudonyms.join(',')] }
     case 'group_pseudonyms':
@@ -336,6 +372,16 @@ export function partToAssertion(part: FactPart): AuthorityAssertion | null {
         return null
       }
     }
+    case 'invite':
+      if (t.length !== 4 || typeof t[0] !== 'string' || !/^[0-9a-f]{3904}$/u.test(t[0]) || !isStr(t[1]) || !ROLES.has(t[1])
+        || !isInt(t[2]) || t[2] < 1 || !isInt(t[3])) return null
+      return { relation: 'invite', publicKeyHex: t[0], role: t[1] as AuthorityRole, maxUses: t[2], expiresAtMs: t[3] }
+    case 'revoke_invite':
+      if (t.length !== 1 || typeof t[0] !== 'string' || !HEX32.test(t[0])) return null
+      return { relation: 'revoke_invite', inviteId: t[0] }
+    case 'redeem':
+      if (t.length !== 2 || typeof t[0] !== 'string' || !HEX32.test(t[0]) || !isStr(t[1])) return null
+      return { relation: 'redeem', inviteId: t[0], signatureHex: t[1] }
     case 'wrap_key':
       // An ML-KEM-768 public key is 1184 bytes
       if (t.length !== 1 || typeof t[0] !== 'string' || !/^[0-9a-f]{2368}$/u.test(t[0])) return null
@@ -696,6 +742,16 @@ export interface AuthorityRegistersRecord {
   readonly bindings?: ReadonlyMap<string, BindRegister>
   readonly seals?: ReadonlySet<string>
   readonly wrapKeys?: ReadonlyMap<string, string>
+  readonly invites?: ReadonlyMap<string, InviteRegister>
+}
+
+export interface InviteRegister {
+  readonly publicKeyHex: string
+  readonly role: AuthorityRole
+  readonly maxUses: number
+  readonly expiresAtMs: number
+  readonly uses: number
+  readonly revoked: boolean
 }
 
 export class AuthorityRegisters {
@@ -718,6 +774,8 @@ export class AuthorityRegisters {
   readonly seals = new Set<string>()
   /** Each device's published ML-KEM wrap public key (hex). */
   readonly wrapKeys = new Map<string, string>()
+  /** Invitations by id (sha256 of the invite key). */
+  readonly invites = new Map<string, InviteRegister>()
 
   isSealed(action: string, resource: string): boolean {
     return this.seals.has(`${action}:${resource}`)
@@ -750,6 +808,7 @@ export class AuthorityRegisters {
     for (const [k, v] of this.bindings) r.bindings.set(k, v)
     for (const v of this.seals) r.seals.add(v)
     for (const [k, v] of this.wrapKeys) r.wrapKeys.set(k, v)
+    for (const [k, v] of this.invites) r.invites.set(k, v)
     return r
   }
 
@@ -769,6 +828,7 @@ export class AuthorityRegisters {
       bindings: this.bindings,
       seals: this.seals,
       wrapKeys: this.wrapKeys,
+      invites: this.invites,
     }
   }
 
@@ -787,6 +847,7 @@ export class AuthorityRegisters {
     for (const [k, v] of record.bindings ?? []) r.bindings.set(k, v)
     for (const v of record.seals ?? []) r.seals.add(v)
     for (const [k, v] of record.wrapKeys ?? []) r.wrapKeys.set(k, v)
+    for (const [k, v] of record.invites ?? []) r.invites.set(k, v)
     return r
   }
 
@@ -869,6 +930,9 @@ export type AuthorityRejection =
   | 'AUTHORITY_SELF_ADMISSION_REJECTED'
   | 'AUTHORITY_OPEN_ROLE_REJECTED'
   | 'AUTHORITY_SEALED'
+  | 'AUTHORITY_INVITE_INVALID'
+  | 'AUTHORITY_INVITE_EXPIRED'
+  | 'AUTHORITY_INVITE_EXHAUSTED'
 
 export type AuthorityApplyResult =
   | { readonly ok: true; readonly registers: AuthorityRegisters; readonly evaluation: ReferenceResult }
@@ -1100,6 +1164,39 @@ export function applyAuthorityFact(
         const key = `${a.group}|${a.senderHex}|${a.factHash}|${author}`
         if (a.relation === 'bad_notice') next.badNotices.set(key, record)
         else next.badNoticeConfirms.set(key, record)
+        break
+      }
+      case 'invite': {
+        const need = STRONG_ROLES.has(a.role) ? 'admin' : 'admit'
+        if (!has(need)) return reject('AUTHORITY_UNAUTHORIZED', `inviting a ${a.role} needs ${need}`)
+        const id = inviteIdOf(a.publicKeyHex)
+        if (next.invites.has(id)) return reject('AUTHORITY_MALFORMED', 'this invite key is already used')
+        next.invites.set(id, { publicKeyHex: a.publicKeyHex, role: a.role, maxUses: a.maxUses, expiresAtMs: a.expiresAtMs, uses: 0, revoked: false })
+        break
+      }
+      case 'revoke_invite': {
+        const inv = next.invites.get(a.inviteId)
+        if (inv === undefined) return reject('AUTHORITY_MALFORMED', 'no such invite')
+        if (!has(STRONG_ROLES.has(inv.role) ? 'admin' : 'admit')) return reject('AUTHORITY_UNAUTHORIZED', 'withdrawing this invite needs admit')
+        next.invites.set(a.inviteId, { ...inv, revoked: true })
+        break
+      }
+      case 'redeem': {
+        const inv = next.invites.get(a.inviteId)
+        if (inv === undefined || inv.revoked) return reject('AUTHORITY_INVITE_INVALID', 'no such invite, or it was withdrawn')
+        if (nowMs > inv.expiresAtMs) return reject('AUTHORITY_INVITE_EXPIRED', 'the invite expired')
+        if (inv.uses >= inv.maxUses) return reject('AUTHORITY_INVITE_EXHAUSTED', 'the invite has no uses left')
+        if (next.revoked.has(author)) return reject('AUTHORITY_UNAUTHORIZED', 'this device was removed; an admin re-admits it')
+        let valid: boolean
+        try {
+          valid = verifyMLDSA65Sync(hexToBytes(inv.publicKeyHex), inviteRedeemMessage({ logId: genesis.logId, inviteId: a.inviteId, deviceHex: author }), hexToBytes(a.signatureHex))
+        } catch {
+          valid = false
+        }
+        if (!valid) return reject('AUTHORITY_INVITE_INVALID', 'the invite signature does not cover this device and log')
+        next.invites.set(a.inviteId, { ...inv, uses: inv.uses + 1 })
+        // An existing stronger role stays
+        if (!next.roles.has(author)) next.roles.set(author, inv.role)
         break
       }
       case 'open_join': {

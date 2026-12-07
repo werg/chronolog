@@ -4678,16 +4678,21 @@ export class LogSession {
    * RTT #2 self-admission for a brand-new device after unauthenticated RTT #1 boot: the device
    * signs a `join` fact carrying the issuer's attestation; the log decides its role.
    */
-  async selfAdmit(params: {
-    readonly accountId: string
-    readonly attestation: {
-      readonly issuerHex: string
-      readonly issuedAtMs: number
-      readonly expiresAtMs: number
-      readonly signatureHex: string
-    }
-    readonly lockboxes?: readonly GroupLockbox[]
-  }): Promise<{
+  async selfAdmit(params: (
+    | {
+        readonly accountId: string
+        readonly attestation: {
+          readonly issuerHex: string
+          readonly issuedAtMs: number
+          readonly expiresAtMs: number
+          readonly signatureHex: string
+        }
+      }
+    /** Join with an invitation: the invite key's signature over this log, the invite and this device. */
+    | { readonly invite: { readonly inviteId: string; readonly signatureHex: string } }
+    /** Join an open log with one of its open roles. */
+    | { readonly openRole: AuthorityRole }
+  ) & { readonly lockboxes?: readonly GroupLockbox[] }): Promise<{
     readonly ok: boolean
     readonly principalProofVerified: boolean
     readonly unwrappedLockboxCount: number
@@ -4699,14 +4704,18 @@ export class LogSession {
       author: this.identity,
       authorTimeMs: this.#now(),
       assertions: [
-        {
-          relation: 'join',
-          accountId: params.accountId,
-          issuerHex: params.attestation.issuerHex,
-          issuedAtMs: params.attestation.issuedAtMs,
-          expiresAtMs: params.attestation.expiresAtMs,
-          signatureHex: params.attestation.signatureHex,
-        },
+        'invite' in params
+          ? { relation: 'redeem', inviteId: params.invite.inviteId, signatureHex: params.invite.signatureHex }
+          : 'openRole' in params
+            ? { relation: 'open_join', role: params.openRole }
+            : {
+                relation: 'join',
+                accountId: params.accountId,
+                issuerHex: params.attestation.issuerHex,
+                issuedAtMs: params.attestation.issuedAtMs,
+                expiresAtMs: params.attestation.expiresAtMs,
+                signatureHex: params.attestation.signatureHex,
+              },
       ],
     })
     const res = await this.host.selfAdmit(this.logId, {

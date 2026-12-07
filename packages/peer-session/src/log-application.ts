@@ -13,7 +13,7 @@ import { importSigningPrivateKey } from '@chronolog/protocol'
 import { ApplicationContent, isPrivateContentReference, type BlobReference, type ContentGetOptions, type ContentPutInput, type ContentPutOptions } from './content.js'
 import { casMirrorContentSource } from './content-mirror.js'
 import type { CasMirrorClient } from './cas-mirror.js'
-import type { AuthorityAssertion, AuthorityRole } from './datalog-authority.js'
+import { inviteIdOf, signInviteRedeem, type AuthorityAssertion, type AuthorityRole, type InviteRegister } from './datalog-authority.js'
 import {
   LogSession,
   createPseudonym,
@@ -34,6 +34,25 @@ export interface LogMember {
   /** Whether its wrap key is on-log, so members can seal group keys to it. */
   readonly wrapKey: boolean
 }
+
+/** An invitation as an admitter made it: share `token` (its secret) with whoever should join. */
+export interface LogInvitation {
+  readonly inviteId: string
+  /** The invite's secret seed, hex: anyone holding it can join, until its uses run out or it expires. */
+  readonly token: string
+  readonly role: AuthorityRole
+  readonly maxUses: number
+  readonly expiresAtMs: number
+}
+
+/** How a device not yet a member joins a log. */
+export type LogJoin =
+  /** The page host's sign-in attestation for the device's account (attested admission). */
+  | { readonly accountId: string; readonly attestation: { readonly issuerHex: string; readonly issuedAtMs: number; readonly expiresAtMs: number; readonly signatureHex: string } }
+  /** An invitation's token. */
+  | { readonly inviteToken: string }
+  /** One of an open log's open roles. */
+  | { readonly openRole: AuthorityRole }
 
 /** One write of a submission: a topic and its reducer input (the reducer's `tx.payload`). */
 export interface LogTopicUpdate {
@@ -383,7 +402,8 @@ export class LogApplicationSession {
       const accountId = at.registers.accounts.get(principalHex)
       out.push({
         principalHex,
-        role: at.registers.roles.get(principalHex) ?? at.registers.openJoins.get(principalHex) ?? (accountId !== undefined ? at.registers.accountRoles.get(accountId) ?? null : null),
+        role: at.registers.roles.get(principalHex) ?? at.registers.openJoins.get(principalHex)
+          ?? (at.registers.settledJoins.has(principalHex) ? (at.registers.accountRoles.get(at.registers.settledJoins.get(principalHex)!) ?? this.genesis.defaultSelfAdmitRole) : null),
         ...(accountId !== undefined ? { accountId } : {}),
         capabilities,
         wrapKey: at.registers.wrapKeys.has(principalHex),
@@ -435,6 +455,52 @@ export class LogApplicationSession {
     }
     await this.#authority(assertions, lockboxes)
     for (const s of started) this.session.setGroupKey(s.group, s.epoch, s.key)
+  }
+
+  /** Invite devices with a role (needs `admit`; `admin` for strong roles); returns the token to share. */
+  async createInvite(params: { readonly role: AuthorityRole; readonly maxUses?: number; readonly expiresAtMs?: number }): Promise<LogInvitation> {
+    const seed = crypto.getRandomValues(new Uint8Array(32))
+    const key = await importSigningPrivateKey(seed)
+    const publicKeyHex = bytesToHex(key.publicKey())
+    key.destroy()
+    const maxUses = params.maxUses ?? 1
+    const expiresAtMs = params.expiresAtMs ?? Date.now() + 7 * 24 * 60 * 60 * 1000
+    await this.#authority([{ relation: 'invite', publicKeyHex, role: params.role, maxUses, expiresAtMs }])
+    return { inviteId: inviteIdOf(publicKeyHex), token: bytesToHex(seed), role: params.role, maxUses, expiresAtMs }
+  }
+
+  async revokeInvite(inviteId: string): Promise<void> {
+    await this.#authority([{ relation: 'revoke_invite', inviteId }])
+  }
+
+  /** The log's invitations (ids, roles, uses), as this device folded its authority. */
+  invites(): readonly (InviteRegister & { readonly inviteId: string })[] {
+    const at = this.session.authority?.latest()
+    return at === undefined ? [] : [...at.registers.invites].map(([inviteId, inv]) => ({ inviteId, ...inv }))
+  }
+
+  /**
+   * Join the log as this device: with the host's sign-in attestation, an invitation's token, or an
+   * open role. The log decides; on success the device syncs as a member (its wrap key published, so
+   * an online admitter seals it the group keys).
+   */
+  async join(how: LogJoin): Promise<void> {
+    if (this.#needsBoot) {
+      await this.session.bootFromHost()
+      this.#needsBoot = false
+    }
+    let res
+    if ('inviteToken' in how) {
+      const seed = hexToBytes(how.inviteToken)
+      const key = await importSigningPrivateKey(seed)
+      const inviteId = inviteIdOf(bytesToHex(key.publicKey()))
+      key.destroy()
+      res = await this.session.selfAdmit({ invite: { inviteId, signatureHex: signInviteRedeem(seed, { logId: this.logId, inviteId, deviceHex: this.publicKeyHex }) } })
+    } else {
+      res = await this.session.selfAdmit(how)
+    }
+    if (!res.ok) throw Object.assign(new Error(`JOIN_REJECTED: ${res.reason ?? ''}`), { code: res.reason ?? 'JOIN_REJECTED' })
+    await this.sync()
   }
 
   /** Publish this device's wrap key once it is a member, so others can seal group keys to it. */
