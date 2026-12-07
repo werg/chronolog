@@ -68,18 +68,16 @@ Logs can fork, import reviewed operations, mount verified snapshots and exchange
 
 ## Core architecture
 
-Chronolog structures the runtime around CALM monotonicity (**sets**, clock-ordered **registers**, and stateful **folds**), using a unified Datalog authority, prolly-tree state proofs, sovereign resource metering, and 2027-ready post-quantum group messaging:
+Chronolog combines two layers in one repository: the deterministic log runtime (`TopicKernel`, `ApplicationSession`, `$*` control topics, QuickJS-NG + `sqlite-cas.wasm`, Key-Tagged TreeKEM, and `BlindHostControl`) and the modular v3 engine packages (`@chronolog/prolly`, `@chronolog/datalog`, `@chronolog/kernel`, `@chronolog/derivations`, and `LogService`/`LogSession`):
 
 - **`@chronolog/prolly`:** history-independent, content-defined Merkle search trees supporting O(Δ) diffs and selective-disclosure inclusion/absence proofs (`hash-keyed` for zero-plaintext-leakage revocations/capabilities, `order-keyed` for ranges).
-- **`@chronolog/datalog` & [Datalog Specification](docs/DATALOG_SPEC.md):** one Biscuit-style stratifiable Datalog authority evaluated with normative bit-identical parity across the Reference Interpreter, incremental SQL/DBSP + DRed engine, and the compiled Rust pure-WASM jet (`authority-jet.wasm`).
-- **`@chronolog/kernel`:** height-stratified settlement clocks with monotonic takeover fences, atomic in-fold `upgrade` commands, sovereign 3-layer fuel/gas (`CostSchedule`, `SovereignFuelMeter`, `FeePolicyHook`), content-intrinsic Negentropy set reconciliation, multi-log deterministic 2PC/sagas, pure-WASM `rich-doc.wasm` CRDT reducer, and **2027-ready PQ-MLS** (`MLS_256_MLKEM768_AES256GCM_SHA256_MLDSA65`) with zero classical Ed25519/X25519 fallback.
+- **`@chronolog/datalog` & [Datalog Specification](docs/DATALOG_SPEC.md):** one Biscuit-style stratifiable Datalog authority evaluated with bit-identical parity across the Reference Interpreter, incremental SQL/DBSP + DRed engine, and the compiled hand-written Rust pure-WASM jet (`authority-jet.wasm`).
+- **`@chronolog/kernel`:** height-stratified settlement clocks with monotonic takeover fences, atomic in-fold `upgrade` commands, sovereign 3-layer fuel/gas (`CostSchedule`, `SovereignFuelMeter`, `FeePolicyHook`), content-intrinsic Negentropy set reconciliation, multi-log deterministic 2PC/sagas, and **2027-ready PQ-MLS** (`MLS_256_MLKEM768_AES256GCM_SHA256_MLDSA65`) with zero classical Ed25519/X25519 fallback.
 - **`@chronolog/derivations`:** ML-DSA-65 signed claims, challenges, sanctions, and disclosure-scoped **clean-fork reconstruction** (`reconstructCleanForkDb`) that rebuilds only permitted live SQLite-CAS tables and FTS indexes with zero leaked deleted bytes or freeblocks.
 
 Run the end-to-end walkthrough with `pnpm exec tsx examples/walkthrough.mjs` and read [Core Architecture](docs/ARCHITECTURE.md#core-architecture).
 
----
-
-## Core architecture
+### Execution model overview
 
 Unless a section says otherwise, the behavior it describes is the default of a standard on-log module, which a log may configure, replace or govern differently. [Chronolog architecture](docs/ARCHITECTURE.md) is the full reference: wire and storage formats, every control topic and API, the standard module table, usage examples and the package map.
 

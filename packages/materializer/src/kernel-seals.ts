@@ -253,7 +253,7 @@ export function isParanoidAdmissionMode(admissionRaw: JsonValue | undefined): bo
   return (adm as Readonly<Record<string, JsonValue>>).mode === 'paranoid'
 }
 
-export function collectAdmissionAdmins(admissionRaw: JsonValue | undefined): Set<string> {
+export function collectAdmissionAdmins(admissionRaw: JsonValue | undefined, atMs?: number): Set<string> {
   const admins = new Set<string>()
   if (admissionRaw === null || admissionRaw === undefined || typeof admissionRaw !== 'object' || Array.isArray(admissionRaw)) return admins
   const obj = admissionRaw as Readonly<Record<string, JsonValue>>
@@ -261,10 +261,23 @@ export function collectAdmissionAdmins(admissionRaw: JsonValue | undefined): Set
     ? (obj.admission as Readonly<Record<string, JsonValue>>).removed
     : undefined
   const removed = new Set<string>(Array.isArray(removedRaw) ? (removedRaw as readonly JsonValue[]).filter((x): x is string => typeof x === 'string') : [])
+  const isExpired = (val: Readonly<Record<string, JsonValue>>): boolean =>
+    typeof atMs === 'number' && Number.isFinite(atMs) && atMs > 0
+    && typeof val.expiresAtMs === 'number' && Number.isFinite(val.expiresAtMs) && val.expiresAtMs <= atMs
   const addIfAdmin = (pk: string, val: JsonValue): void => {
     if (!isSigningPublicKeyHex(pk) || removed.has(pk)) return
-    if (val !== null && typeof val === 'object' && !Array.isArray(val) && (val as Readonly<Record<string, JsonValue>>).administrator === true) {
-      admins.add(pk)
+    if (val !== null && typeof val === 'object' && !Array.isArray(val)) {
+      const rec = val as Readonly<Record<string, JsonValue>>
+      if (rec.administrator === true && !isExpired(rec)) admins.add(pk)
+    }
+  }
+  // Support openAdmission (`admins: string[]`) and multisigAdmission (`signers: string[]`).
+  for (const listField of ['admins', 'signers'] as const) {
+    const list = obj[listField]
+    if (Array.isArray(list)) {
+      for (const pk of list) {
+        if (typeof pk === 'string' && isSigningPublicKeyHex(pk) && !removed.has(pk)) admins.add(pk)
+      }
     }
   }
   const members = obj.members
@@ -593,7 +606,7 @@ export function checkSealsEnforced(
 const SQLITE_FREE_STD_REFS: ReadonlySet<string> = (() => {
   const imports = new Map<string, string[]>()
   for (const [spec, src] of Object.entries(STANDARD_MODULE_SOURCES)) {
-    imports.set(spec, [...src.matchAll(/from\s+'(chronolog[/:][a-z-]+)'/gu)].map(m => m[1]!))
+    imports.set(spec, [...src.matchAll(/from\s+['"](chronolog[/:][a-z-]+)['"]/gu)].map(m => m[1]!))
   }
   const free = new Map<string, boolean>()
   const isFree = (spec: string, seen: Set<string>): boolean => {
@@ -636,7 +649,7 @@ export function controlMayUseSqlite(reducersRaw: JsonValue | undefined): boolean
         const spec = todo.pop()!
         if (seen.has(spec)) continue
         seen.add(spec)
-        for (const m of STANDARD_MODULE_SOURCES[spec]!.matchAll(/from\s+'(chronolog\/[a-z-]+)'/gu)) {
+        for (const m of STANDARD_MODULE_SOURCES[spec]!.matchAll(/from\s+['"](chronolog\/[a-z-]+)['"]/gu)) {
           const depRef = config.imports[m[1]!] ?? ''
           if (!SQLITE_FREE_STD_REFS.has(depRef)) { result = true; break }
           todo.push(SPEC_OF_STD_REF.get(depRef)!)

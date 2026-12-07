@@ -64,7 +64,7 @@ export function filterPublicTopics(topics: Readonly<Record<string, JsonValue>>):
   for (const [k, v] of Object.entries(topics)) {
     if (isControlTopic(k)) out[k] = v
   }
-  if (Object.isFrozen(topics)) publicTopicsMemo.set(topics, out)
+  if (Object.isFrozen(topics)) publicTopicsMemo.set(topics, Object.freeze(out))
   return out
 }
 
@@ -226,7 +226,7 @@ export class PartitionPolicy {
         casPartition: 'private',
         queryGroup,
         contextPartition: queryGroup,
-        visibleTopics: sourceTopics,
+        visibleTopics: filterTopicsBy(sourceTopics, t => isControlTopic(t) || this.#groupOfTopic(sourceTopics, t) === queryGroup),
       }
     }
     const scope = isControlTopic(topic) ? null : (this.topicPartitions(sourceTopics).get(topic) ?? null)

@@ -78,7 +78,7 @@ describe('rotation debt remains enforced across retained execution reload', () =
     let releasedKernel = 0, releasedState = 0
     const keys = new KeyGroups({device:{identity:{publicKey:'11'.repeat(1952)}},store:new MemoryBytesStore(),prefix:'test',
       flush:async()=>{},retainKernel:()=>()=>{releasedKernel++},kernel:()=>({
-        topic:()=>({groups:{}}),pinState:async(capture:()=>unknown)=>({value:capture(),release:()=>{releasedState++}}),
+        topic:()=>({groups:{}}),topicReadonly:()=>({groups:{}}),pinState:async(capture:()=>unknown)=>({value:capture(),release:()=>{releasedState++}}),
         topics:{},executionState:{},query:async()=>{throw failure},
       })} as unknown as KeyGroupsOptions)
     await expect(keys.keysNeedsRotation()).rejects.toBe(failure)

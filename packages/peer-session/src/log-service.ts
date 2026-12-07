@@ -165,11 +165,14 @@ export function createSqlLogStorage(sql: LogSqlRunner): BytesStore {
       })
       return Promise.resolve()
     },
-    compareAndSwap: (key, expected, next) => {
-      if (!same(get(key), expected)) return Promise.resolve(false)
-      put(key, next)
-      return Promise.resolve(true)
-    },
+    compareAndSwap: (key, expected, next) =>
+      Promise.resolve(
+        atomically(() => {
+          if (!same(get(key), expected)) return false
+          put(key, next)
+          return true
+        }),
+      ),
     conditionalBatch: (condition, changes) =>
       Promise.resolve(
         atomically(() => {

@@ -294,6 +294,7 @@ export class IndexedDbBytesStore implements BytesStore {
   async *iteratePrefix(prefix: string, options?: { readonly after?: string }): AsyncIterable<BytesStoreEntry> {
     const upper = prefix + '\uffff'
     let after: string | undefined = options?.after !== undefined && options.after >= prefix ? options.after : undefined
+    if (after !== undefined && after >= upper) return
     for (;;) {
       const items = await this.#enqueue(() => this.#readTx(TABLE, table => {
         const entries: { key: string; value: Uint8Array }[] = []

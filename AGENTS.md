@@ -37,7 +37,7 @@ pnpm package:authority    # Portable @chronolog/authority tarball
 pnpm package:session      # Universal zero-native-build @chronolog/peer-session tarball
 pnpm package:all          # All 14 modular packages (umbrella + standalone)
 pnpm test:external-dx     # External consumer smoke tests (CLI, TS types, harnesses)
-pnpm version:bump <patch|minor|major|X.Y.Z>  # Bump all 14 packages, CHRONOLOG_VERSION & cut CHANGELOG.md
+pnpm release:bump <patch|minor|major|X.Y.Z>  # Bump all 14 packages, CHRONOLOG_VERSION & cut CHANGELOG.md
 pnpm dev:sync-downstream ../tendriller --allow-dirty --prune # Build & sync local tarballs into a downstream repo
 node tools/package-peer-session.mjs --no-native-rtc # Relay-only tarball (no werift)
 ```

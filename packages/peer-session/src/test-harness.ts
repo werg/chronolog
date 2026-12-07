@@ -555,12 +555,13 @@ export async function testReplayDeterminism<TState extends JsonValue = JsonValue
         ...(step.operationId === undefined ? {} : { operationId: step.operationId }),
       })
     }
+    // Export each peer's disjoint authored facts BEFORE syncing so forward vs reverse delivery
+    // genuinely exercises out-of-order arrival and rewinds.
+    const exported = await Promise.all(forward.log.peers.map(p => p.session.exportFacts()))
     await forward.syncAll()
     const fwd = await forward.assertConverged()
     const fwdState = await forward.state()
 
-    // Now replay the exact signed facts from `forward` onto a brand-new peer set in reverse order.
-    const exported = await Promise.all(forward.log.peers.map(p => p.session.exportFacts()))
     // Deliver exported sets into two fresh sessions on the same genesis in forward vs reversed peer order.
     const freshAStore = new MemoryBytesStore()
     const freshBStore = new MemoryBytesStore()

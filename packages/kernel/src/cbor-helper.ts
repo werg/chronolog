@@ -50,11 +50,19 @@ function fromCborValue(value: CborValue): unknown {
   if (Array.isArray(value)) return value.map(fromCborValue)
   if (value instanceof Map) {
     if (value.size === 1 && value.has('$f64')) {
-      return Number(value.get('$f64'))
+      const raw: unknown = value.get('$f64')
+      if (typeof raw !== 'string' || raw.length === 0 || raw.length > 64) {
+        throw new Error('CBOR_INVALID_F64')
+      }
+      const parsed = Number(raw)
+      if (!Number.isFinite(parsed)) throw new Error('CBOR_NON_FINITE_F64')
+      return parsed
     }
-    const obj: Record<string, unknown> = {}
+    const obj: Record<string, unknown> = Object.create(null) as Record<string, unknown>
     for (const [k, v] of value.entries()) {
-      obj[String(k)] = fromCborValue(v as CborValue)
+      const key = String(k)
+      if (key === '__proto__' || key === 'constructor' || key === 'prototype') continue
+      Object.defineProperty(obj, key, { value: fromCborValue(v as CborValue), enumerable: true, writable: true, configurable: true })
     }
     return obj
   }

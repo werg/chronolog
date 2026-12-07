@@ -135,7 +135,8 @@ export class SettlementAdmission {
       const parent = statement.predecessor === null ? null : this.#accepted.get(statement.predecessor)
       if (parent === undefined) continue
       const contract = parent?.frontier.activeContract ?? this.#initial
-      if (statement.contract !== consensusContractId(contract) || statement.epoch !== contract.epoch ||
+      if (statement.contract !== consensusContractId(contract) || statement.epoch < contract.epoch ||
+          (statement.epoch > contract.epoch && (statement.next === null || statement.next.epoch !== statement.epoch)) ||
           statement.height !== (parent?.frontier.statement.height ?? 0) + 1 ||
           statement.throughMs < (parent?.frontier.statement.throughMs ?? 0) ||
           (statement.next !== null && !partitionsEqual(statement.next.partition, contract.partition)) ||

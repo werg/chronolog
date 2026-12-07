@@ -10,6 +10,18 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### On-log modules
 
+## [0.2.1] - 2026-12-07
+
+### Outer shell
+
+- Hardened `LogService`, `LogSession`, `log-wire`, `DatalogAuthorityEngine`, `DomainFoldEngine`, PQ-MLS (`welcomes`, `createMlsUpdateProposal`, transcript binding, `applicationSecret`), DRed simultaneous-negation propagation, `SovereignFuelMeter`, and `reconstructCleanForkDb` (preserving `SQLITE_BLOB` / `sqlite-vec` vectors).
+- Fixed `copyBytes` aliasing Node `Buffer` backing storage, private-log query topic/execution-state isolation in `PartitionPolicy`/`TopicKernel`, `AppendOnlyStrategy` rewind safety and height continuity, `BlindHostControl` serialization and append-only batch forwarding, `settlement-admission` takeover supersession, `WasmSandbox` fuel delta accounting, and `IndexedDbBytesStore` `compareAndSwap` atomicity.
+- Bundled `wasm/authority-jet.wasm` inside `@chronolog/authority` and added bounded paged log sync + clock-skew handling for long logs.
+
+### On-log modules
+
+- Granted `chronolog:sqlite` to `chronolog/source` in `manifest.mjs`, enforced member expiry and observation checks in `chronolog/admission` `member-quorum` and `$keys` `members` queries, and enforced `blocked` checks in `openAdmission.can('publisher' | 'member')`.
+
 ## [0.2.0] - 2026-12-07
 
 ### Outer shell (SemVer: `0.2.0`)

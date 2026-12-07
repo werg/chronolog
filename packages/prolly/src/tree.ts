@@ -528,7 +528,7 @@ export async function mutateProllyTree(
 ): Promise<string> {
   if (mutations.length === 0) return root
   const writePartition: CasPartition = options.partition ?? 'public'
-  const header = await getProllyRootInfo(store, root, { partition: 'any' })
+  const header = await getProllyRootInfo(store, root, { partition: writePartition })
 
   const deduped = new Map<string, { readonly storageKey: Uint8Array; readonly value: Uint8Array | null }>()
   for (const mutation of mutations) {
@@ -565,7 +565,7 @@ export async function mutateProllyTree(
   }
 
   // Step 1: Level 0 incremental leaf splicing
-  const leafCursor = new OldLevelCursor(store, header, 0, 'any')
+  const leafCursor = new OldLevelCursor(store, header, 0, writePartition)
   let spans: SpanReplacement[] = []
   let eIdx = 0
 
@@ -653,7 +653,7 @@ export async function mutateProllyTree(
 
   // Step 2: Propagate span replacements up through levels 1..header.height
   for (let level = 1; level <= header.height; level++) {
-    const branchCursor = new OldLevelCursor(store, header, level, 'any')
+    const branchCursor = new OldLevelCursor(store, header, level, writePartition)
     const nextSpans: SpanReplacement[] = []
     let sIdx = 0
 
@@ -759,7 +759,7 @@ export async function mutateProllyTree(
     top = topNodes[0]!
     height = header.height
     while (height > 0) {
-      const node = await loadLeafOrBranch(store, top.casHash, 'any')
+      const node = await loadLeafOrBranch(store, top.casHash, writePartition)
       if (node.kind === 'branch' && node.children.length === 1) {
         top = node.children[0]!
         height -= 1

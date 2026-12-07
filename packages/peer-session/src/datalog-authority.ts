@@ -807,7 +807,10 @@ export function applyAuthorityFact(
   for (const a of assertions) {
     switch (a.relation) {
       case 'admit': {
-        const need = STRONG_ROLES.has(a.role) ? 'admin' : 'admit'
+        if (a.principalHex === genesis.creatorPublicKeyHex && author !== genesis.creatorPublicKeyHex) {
+          return reject('AUTHORITY_UNAUTHORIZED', 'only the creator changes the creator role')
+        }
+        const need = (STRONG_ROLES.has(a.role) || isStrong(a.principalHex) || next.revoked.has(a.principalHex)) ? 'admin' : 'admit'
         if (!has(need)) return reject('AUTHORITY_UNAUTHORIZED', `admitting a ${a.role} needs ${need}`)
         next.roles.set(a.principalHex, a.role)
         next.revoked.delete(a.principalHex)
@@ -829,7 +832,11 @@ export function applyAuthorityFact(
         break
       }
       case 'account_role': {
-        const need = STRONG_ROLES.has(a.role) ? 'admin' : 'admit'
+        const existingRole = next.accountRoles.get(a.accountId)
+        if (a.accountId === genesis.creatorAccountId && existingRole === 'owner' && a.role !== 'owner' && author !== genesis.creatorPublicKeyHex) {
+          return reject('AUTHORITY_UNAUTHORIZED', 'only the creator changes the creator account role')
+        }
+        const need = (STRONG_ROLES.has(a.role) || (existingRole !== undefined && STRONG_ROLES.has(existingRole))) ? 'admin' : 'admit'
         if (!has(need)) return reject('AUTHORITY_UNAUTHORIZED', `giving an account the ${a.role} role needs ${need}`)
         next.accountRoles.set(a.accountId, a.role)
         break
@@ -923,7 +930,7 @@ export function applyAuthorityFact(
         }
         // A caller may pass the source's whole chain: takeovers the import already follows are skipped
         const pending = (a.takeovers ?? []).filter(t => typeof t?.statement?.epoch !== 'number' || t.statement.epoch > from.epoch)
-        const followed = followTakeovers({ logId: a.sourceLogId, clause, from, takeovers: pending })
+        const followed = followTakeovers({ logId: a.sourceLogId, clause, from, takeovers: pending, nowMs })
         if (!followed.ok) return reject('AUTHORITY_MALFORMED', followed.reason)
         const cut = verifyImportCut({ sourceLogId: a.sourceLogId, viewName: a.viewName, chain: followed.chain, statement: a.statement })
         if (!cut.ok) return reject('AUTHORITY_MALFORMED', cut.reason)

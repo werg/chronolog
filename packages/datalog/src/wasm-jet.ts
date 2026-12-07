@@ -667,9 +667,12 @@ function encodePresetWireInput(
   if (effectiveBudgetSteps !== undefined) {
     lines.push(`B\t${effectiveBudgetSteps.toString()}`)
   }
-  const emitMap = (m: ReadonlyMap<string, readonly DatalogTuple[]>) => {
+  const emitMap = (m: ReadonlyMap<string, readonly DatalogTuple[]>, allowReserved: boolean) => {
     const keys = Array.from(m.keys()).sort()
     for (const rel of keys) {
+      if (!allowReserved && rel.startsWith('__')) {
+        throw new Error(`DATALOG_RESERVED_RELATION: baseFacts cannot supply internal host relation ${rel}`)
+      }
       const safeRel = assertCleanWireField(rel, 'relation')
       for (const tuple of m.get(rel)!) {
         const parts = [`F`, safeRel]
@@ -678,8 +681,8 @@ function encodePresetWireInput(
       }
     }
   }
-  emitMap(baseFacts)
-  emitMap(hostBuiltinFacts)
+  emitMap(baseFacts, false)
+  emitMap(hostBuiltinFacts, true)
   return `${lines.join('\n')}\n`
 }
 
@@ -973,17 +976,37 @@ export async function loadAuthorityJetModule(
       if (!fsMod?.readFileSync || !urlMod?.fileURLToPath) {
         throw new Error('AUTHORITY_JET_WASM_SOURCE_REQUIRED: pass a pre-compiled WebAssembly.Module on non-Node runtimes')
       }
-      const wasmPath = urlMod.fileURLToPath(new URL('../wasm/authority-jet.wasm', import.meta.url))
-      const raw = fsMod.readFileSync(wasmPath)
+      const candidates = [
+        new URL('../wasm/authority-jet.wasm', import.meta.url),
+        new URL('./wasm/authority-jet.wasm', import.meta.url),
+      ]
+      let raw: Uint8Array | null = null
+      let lastErr: unknown = null
+      for (const candidate of candidates) {
+        try {
+          raw = fsMod.readFileSync(urlMod.fileURLToPath(candidate))
+          break
+        } catch (err) {
+          lastErr = err
+        }
+      }
+      if (raw === null) {
+        cachedDefaultModule = null
+        throw lastErr instanceof Error ? lastErr : new Error('AUTHORITY_JET_WASM_NOT_FOUND', { cause: lastErr })
+      }
       const bytes = new Uint8Array(raw.byteLength)
       bytes.set(raw)
       const mod = await WebAssembly.compile(bytes)
       const imports = WebAssembly.Module.imports(mod)
       if (imports.length > 0) {
+        cachedDefaultModule = null
         throw new Error(`authority-jet.wasm must be pure zero-import WASM, found ${imports.length} imports`)
       }
       return mod
-    })()
+    })().catch(err => {
+      cachedDefaultModule = null
+      throw err
+    })
   }
   return cachedDefaultModule
 }

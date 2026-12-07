@@ -95,7 +95,7 @@ describe('PartitionPolicy', () => {
     expect(privQuery.casPartition).toBe('private')
     expect(privQuery.queryGroup).toBe('g1')
     expect(privQuery.contextPartition).toBe('g1')
-    expect(privQuery.visibleTopics).toBe(topics)
+    expect(Object.keys(privQuery.visibleTopics)).toEqual(['$admission', '$keys', 'vault'])
   })
 
   it('enforces public-log settled topic-scope write and query isolation and updates across $admission transitions', () => {

@@ -78,6 +78,8 @@ export interface MlsCommit {
   }
   readonly proposals: readonly MlsProposal[]
   readonly encryptedPathSecrets: readonly MlsEncryptedPathSecret[]
+  /** Optional Welcome boxes sealing `joinerSecret` to newly added leaves so they can join without prior `initSecret`. */
+  readonly welcomes?: readonly MlsEncryptedPathSecret[]
   readonly confirmationTag: Uint8Array // 32-byte HMAC-SHA256 confirmation tag
   readonly signature: Uint8Array       // 3,309-byte ML-DSA-65 signature
 }
@@ -112,6 +114,7 @@ const INIT_INFO = utf8('chronolog/pq-mls/init/v1')
 const APP_INFO = utf8('chronolog/pq-mls/app/v1')
 const CONFIRM_INFO = utf8('chronolog/pq-mls/confirm/v1')
 const PATH_SECRET_INFO = utf8('chronolog/pq-mls/path-secret/v1')
+const WELCOME_SECRET_INFO = utf8('chronolog/pq-mls/welcome-secret/v1')
 
 const LEAF_HASH_CACHE = new WeakMap<MlsLeafNode, { readonly index: number; readonly hash: Uint8Array }>()
 const BLANK_LEAF_HASH_CACHE = new Map<number, Uint8Array>()
@@ -233,6 +236,7 @@ function deriveEpochSecrets(
   commitSecret: Uint8Array,
   transcriptHash: string,
 ): {
+  readonly joinerSecret: Uint8Array
   readonly nextInitSecret: Uint8Array
   readonly epochSecret: Uint8Array
   readonly applicationSecret: Uint8Array
@@ -244,7 +248,66 @@ function deriveEpochSecrets(
   const nextInitSecret = Uint8Array.from(hkdf(sha256, epochSecret, context, INIT_INFO, 32))
   const applicationSecret = Uint8Array.from(hkdf(sha256, epochSecret, context, APP_INFO, 32))
   const confirmationKey = Uint8Array.from(hkdf(sha256, epochSecret, context, CONFIRM_INFO, 32))
+  return { joinerSecret, nextInitSecret, epochSecret, applicationSecret, confirmationKey }
+}
+
+function deriveEpochSecretsFromJoiner(
+  groupId: string,
+  epoch: number,
+  joinerSecret: Uint8Array,
+  transcriptHash: string,
+): {
+  readonly nextInitSecret: Uint8Array
+  readonly epochSecret: Uint8Array
+  readonly applicationSecret: Uint8Array
+  readonly confirmationKey: Uint8Array
+} {
+  const context = encodeKernelCbor({ suite: PQ_MLS_CIPHERSUITE, groupId, epoch, transcriptHash })
+  const epochSecret = Uint8Array.from(hkdf(sha256, joinerSecret, context, EPOCH_INFO, 32))
+  const nextInitSecret = Uint8Array.from(hkdf(sha256, epochSecret, context, INIT_INFO, 32))
+  const applicationSecret = Uint8Array.from(hkdf(sha256, epochSecret, context, APP_INFO, 32))
+  const confirmationKey = Uint8Array.from(hkdf(sha256, epochSecret, context, CONFIRM_INFO, 32))
   return { nextInitSecret, epochSecret, applicationSecret, confirmationKey }
+}
+
+/** Construct a group- and epoch-bound ML-KEM-768 leaf key rotation proposal (for PCS). */
+export function createMlsUpdateProposal(params: {
+  readonly groupId: string
+  readonly nextEpoch: number
+  readonly leafIndex: number
+  readonly identityKey: Uint8Array
+  readonly signingSeed: Uint8Array
+  readonly credential: string
+  readonly newKemSeed?: Uint8Array
+}): { readonly proposal: Extract<MlsProposal, { readonly kind: 'update' }>; readonly newKemSeed: Uint8Array } {
+  const kemPair = params.newKemSeed
+    ? { publicKey: mlkemPublicKeyFromSeed(params.newKemSeed), secretKey: params.newKemSeed }
+    : generateMlKemKeyPair()
+  const updatedLeaf = createMlsLeafNode({
+    leafIndex: params.leafIndex,
+    identityKey: params.identityKey,
+    signingSeed: params.signingSeed,
+    encryptionKey: kemPair.publicKey,
+    credential: params.credential,
+  })
+  const boundPayload = encodeKernelCbor({
+    suite: PQ_MLS_CIPHERSUITE,
+    groupId: params.groupId,
+    epoch: params.nextEpoch,
+    leafIndex: params.leafIndex,
+    newEncryptionKey: kemPair.publicKey,
+  })
+  const signature = signMLDSA65Sync(params.signingSeed, concatBytes(UPDATE_SIGN_DOMAIN, boundPayload))
+  return {
+    proposal: {
+      kind: 'update',
+      leafIndex: params.leafIndex,
+      newEncryptionKey: kemPair.publicKey,
+      leafSignature: updatedLeaf.signature,
+      signature,
+    },
+    newKemSeed: kemPair.secretKey,
+  }
 }
 
 /** Create epoch 0 of a PQ-MLS group (uses CSPRNG outside deterministic verification). */
@@ -359,6 +422,7 @@ function commitSigningBytes(commit: Omit<MlsCommit, 'signature'>): Uint8Array {
       externalCommitAuth: commit.externalCommitAuth ?? null,
       proposals: commit.proposals,
       encryptedPathSecrets: commit.encryptedPathSecrets,
+      ...(commit.welcomes !== undefined ? { welcomes: commit.welcomes } : {}),
       confirmationTag: commit.confirmationTag,
     }),
   )
@@ -418,7 +482,11 @@ export async function createPqMlsCommit(params: {
         prevTranscriptHash: params.state.transcriptHash,
         epoch: nextEpoch,
         nextTreeHash,
+        senderLeafIndex: params.senderLeafIndex,
+        senderIdentityKey: params.senderIdentityKey,
+        externalCommitAuth: params.externalCommitAuth ?? null,
         proposals: params.proposals,
+        encryptedPathSecrets,
       }),
     ),
   )
@@ -429,6 +497,23 @@ export async function createPqMlsCommit(params: {
         ? params.state.initSecret
         : new Uint8Array(32)
   const secrets = deriveEpochSecrets(params.state.groupId, nextEpoch, baseInitSecret, commitSecret, nextTranscriptHash)
+  const addedIndices = new Set<number>()
+  for (const p of params.proposals) {
+    if (p.kind === 'add') addedIndices.add(p.leaf.leafIndex)
+  }
+  const welcomeTasks: Promise<MlsEncryptedPathSecret>[] = []
+  for (const idx of [...addedIndices].sort((a, b) => a - b)) {
+    const leaf = nextLeaves[idx]
+    if (!leaf) continue
+    welcomeTasks.push(
+      mlkemSealBase(leaf.encryptionKey, secrets.joinerSecret, WELCOME_SECRET_INFO, aad).then(sealed => ({
+        recipientLeafIndex: idx,
+        encapsulatedKey: sealed.encapsulatedKey,
+        ciphertext: sealed.ciphertext,
+      })),
+    )
+  }
+  const welcomes = welcomeTasks.length > 0 ? await Promise.all(welcomeTasks) : undefined
   const confirmationTag = hmacSha256Sync(secrets.confirmationKey, utf8(nextTranscriptHash))
   const unsigned: Omit<MlsCommit, 'signature'> = {
     v: 1,
@@ -442,6 +527,7 @@ export async function createPqMlsCommit(params: {
     ...(params.externalCommitAuth !== undefined ? { externalCommitAuth: params.externalCommitAuth } : {}),
     proposals: params.proposals,
     encryptedPathSecrets,
+    ...(welcomes !== undefined ? { welcomes } : {}),
     confirmationTag,
   }
   const signature = signMLDSA65Sync(params.senderSigningSeed, commitSigningBytes(unsigned))
@@ -523,6 +609,9 @@ export function verifyMlsCommitDeterministic(
     // Verify encrypted path secrets cover ONLY active non-excluded leaves (zero duplicates, zero removed members!).
     const excluded = options?.excludedIdentityKeys
     const checkExcluded = excluded !== undefined && excluded.size > 0
+    if (checkExcluded && excluded.has(bytesToHex(commit.senderIdentityKey))) {
+      return { ok: false, reason: 'PQ_MLS_EXCLUDED_SENDER_FORBIDDEN' }
+    }
     const activeLeafIndices = new Set<number>()
     for (let i = 0; i < nextLeaves.length; i++) {
       const leaf = nextLeaves[i]
@@ -551,7 +640,11 @@ export function verifyMlsCommitDeterministic(
           prevTranscriptHash: publicState.transcriptHash,
           epoch: commit.epoch,
           nextTreeHash: commit.nextTreeHash,
+          senderLeafIndex: commit.senderLeafIndex,
+          senderIdentityKey: commit.senderIdentityKey,
+          externalCommitAuth: commit.externalCommitAuth ?? null,
           proposals: commit.proposals,
+          encryptedPathSecrets: commit.encryptedPathSecrets,
         }),
       ),
     )
@@ -610,6 +703,59 @@ export async function processPqMlsCommit(params: {
     params.commit.epoch,
     baseInitSecret,
     commitSecret,
+    verified.nextPublicState.transcriptHash,
+  )
+  const expectedTag = hmacSha256Sync(secrets.confirmationKey, utf8(verified.nextPublicState.transcriptHash))
+  if (!equalBytes(expectedTag, params.commit.confirmationTag)) {
+    throw new Error('PQ_MLS_CONFIRMATION_TAG_MISMATCH')
+  }
+  return {
+    ...verified.nextPublicState,
+    initSecret: secrets.nextInitSecret,
+    epochSecret: secrets.epochSecret,
+    applicationSecret: secrets.applicationSecret,
+    confirmationKey: secrets.confirmationKey,
+  }
+}
+
+/** Newly added member joins a PQ-MLS group from public pre-commit state + Commit Welcome box (no prior `initSecret` needed). */
+export async function joinPqMlsGroupFromWelcome(params: {
+  readonly preCommitPublicState: MlsPublicGroupState
+  readonly commit: MlsCommit
+  readonly myLeafIndex: number
+  readonly myKemSeed: Uint8Array
+  readonly excludedIdentityKeys?: ReadonlySet<string>
+  readonly authorizeExternalCommit?: (commit: MlsCommit) => boolean
+}): Promise<MlsGroupState> {
+  const verified = verifyMlsCommitDeterministic(params.preCommitPublicState, params.commit, {
+    ...(params.excludedIdentityKeys !== undefined ? { excludedIdentityKeys: params.excludedIdentityKeys } : {}),
+    ...(params.authorizeExternalCommit !== undefined ? { authorizeExternalCommit: params.authorizeExternalCommit } : {}),
+  })
+  if (!verified.ok) throw new Error(verified.reason)
+  const welcomeBox = params.commit.welcomes?.find(entry => entry.recipientLeafIndex === params.myLeafIndex)
+  if (!welcomeBox) throw new Error('PQ_MLS_WELCOME_MISSING_FOR_LEAF')
+  const myLeaf = verified.nextPublicState.tree.leaves[params.myLeafIndex]
+  const myPub = mlkemPublicKeyFromSeed(params.myKemSeed)
+  if (!myLeaf || !equalBytes(myLeaf.encryptionKey, myPub)) {
+    throw new Error('PQ_MLS_KEM_KEY_MISMATCH')
+  }
+  const aad = encodeKernelCbor({
+    suite: PQ_MLS_CIPHERSUITE,
+    groupId: params.preCommitPublicState.groupId,
+    epoch: params.commit.epoch,
+    nextTreeHash: params.commit.nextTreeHash,
+  })
+  const joinerSecret = await mlkemOpenBase(
+    params.myKemSeed,
+    welcomeBox.encapsulatedKey,
+    welcomeBox.ciphertext,
+    WELCOME_SECRET_INFO,
+    aad,
+  )
+  const secrets = deriveEpochSecretsFromJoiner(
+    params.preCommitPublicState.groupId,
+    params.commit.epoch,
+    joinerSecret,
     verified.nextPublicState.transcriptHash,
   )
   const expectedTag = hmacSha256Sync(secrets.confirmationKey, utf8(verified.nextPublicState.transcriptHash))

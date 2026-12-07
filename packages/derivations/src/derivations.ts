@@ -328,7 +328,12 @@ export function reconstructCleanForkDb(
   // Step 1: Read schema and live visible rows from source DB, then close it before opening destination
   // (sqlite-cas Emscripten module tracks one active MerklePageFile at a time).
   const schemaEntries: Array<{ type: string; name: string; tblName: string; sql: string }> = []
-  const tableSnapshots: Array<{ name: string; sql: string; columns: readonly string[]; rows: ReadonlyArray<readonly unknown[]> }> = []
+  const tableSnapshots: Array<{
+    readonly name: string
+    readonly sql: string
+    readonly columns: readonly string[]
+    readonly rows: readonly (readonly { readonly value: unknown; readonly isBlob: boolean }[])[]
+  }> = []
   const virtualTables = new Set<string>()
   const shadowTables = new Set<string>()
 
@@ -357,10 +362,12 @@ export function reconstructCleanForkDb(
       }
     }
 
+    // SQLite FTS5 / rtree / sqlite-vec shadow suffixes; never drop arbitrary user tables sharing a prefix.
+    const SHADOW_SUFFIXES = ['_data', '_idx', '_content', '_docsize', '_config', '_rowid', '_node', '_parent', '_chunks', '_rowids', '_vector_chunks00', '_info']
     const isShadowOfVirtualTable = (tableName: string): boolean => {
       if (shadowTables.has(tableName)) return true
       for (const vt of virtualTables) {
-        if (tableName !== vt && tableName.startsWith(`${vt}_`)) return true
+        if (tableName !== vt && SHADOW_SUFFIXES.some(suffix => tableName === `${vt}${suffix}`)) return true
       }
       return false
     }
@@ -386,25 +393,33 @@ export function reconstructCleanForkDb(
       if (isShadowOfVirtualTable(entry.name)) continue
       if (options.permittedTables && !options.permittedTables.has(entry.name)) continue
       const generated = virtualTables.has(entry.name) ? new Set<string>() : generatedColsOf(entry.sql)
-      const data = srcHandle.query(`SELECT * FROM ${quoteSqliteIdent(entry.name)}`)
-      const keepIdx: number[] = []
+      const probe = srcHandle.query(`SELECT * FROM ${quoteSqliteIdent(entry.name)} LIMIT 0`)
       const writableCols: string[] = []
-      for (let i = 0; i < data.columns.length; i++) {
-        const col = data.columns[i]!
-        if (!generated.has(col.toLowerCase())) {
-          keepIdx.push(i)
-          writableCols.push(col)
-        }
+      for (const col of probe.columns) {
+        if (!generated.has(col.toLowerCase())) writableCols.push(col)
       }
-      const rows =
-        keepIdx.length === data.columns.length
-          ? data.rows
-          : data.rows.map(r => keepIdx.map(i => r[i]!))
+      let typedRows: { readonly value: unknown; readonly isBlob: boolean }[][] = []
+      if (writableCols.length > 0) {
+        const selectExprs = writableCols
+          .map(col => `typeof(${quoteSqliteIdent(col)}), ${quoteSqliteIdent(col)}`)
+          .join(', ')
+        const data = srcHandle.query(`SELECT ${selectExprs} FROM ${quoteSqliteIdent(entry.name)}`)
+        typedRows = data.rows.map(r => {
+          const out: { readonly value: unknown; readonly isBlob: boolean }[] = []
+          for (let i = 0; i < writableCols.length; i++) {
+            out.push({
+              isBlob: r[i * 2] === 'blob',
+              value: r[i * 2 + 1]!,
+            })
+          }
+          return out
+        })
+      }
       tableSnapshots.push({
         name: entry.name,
         sql: entry.sql,
         columns: writableCols,
-        rows,
+        rows: typedRows,
       })
     }
   } finally {
@@ -431,10 +446,25 @@ export function reconstructCleanForkDb(
       tablesReconstructed.push(snap.name)
       if (snap.columns.length > 0 && snap.rows.length > 0) {
         const colList = snap.columns.map(quoteSqliteIdent).join(', ')
-        const placeholders = snap.columns.map(() => '?').join(', ')
-        const insertSql = `INSERT INTO ${quoteSqliteIdent(snap.name)} (${colList}) VALUES (${placeholders})`
+        const plainPlaceholders = snap.columns.map(() => '?').join(', ')
+        const plainInsertSql = `INSERT INTO ${quoteSqliteIdent(snap.name)} (${colList}) VALUES (${plainPlaceholders})`
         for (const r of snap.rows) {
-          dstHandle.exec(insertSql, r)
+          const hasBlob = r.some(cell => cell.isBlob)
+          if (!hasBlob) {
+            dstHandle.exec(plainInsertSql, r.map(cell => cell.value))
+          } else {
+            const valuesSql: string[] = []
+            const params: unknown[] = []
+            for (const cell of r) {
+              if (cell.isBlob && typeof cell.value === 'string' && /^[0-9a-f]*$/iu.test(cell.value)) {
+                valuesSql.push(`X'${cell.value}'`)
+              } else {
+                valuesSql.push('?')
+                params.push(cell.value)
+              }
+            }
+            dstHandle.exec(`INSERT INTO ${quoteSqliteIdent(snap.name)} (${colList}) VALUES (${valuesSql.join(', ')})`, params)
+          }
           rowsCopied++
         }
       }

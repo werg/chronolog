@@ -20,14 +20,15 @@ export type ReducerCapability =
 
 export interface ReducerCommandRequestIdentity {
   readonly logId: string
-  readonly owner: string
-  readonly scope: string
+  readonly topic: string
+  readonly partition: string
   readonly author: string
   readonly commandId: string
 }
 
 export interface ReducerEvent {
-  readonly type: string
+  readonly topic: string
+  readonly type?: string
   readonly payload?: ReducerJsonValue
   readonly effectId?: string
 }

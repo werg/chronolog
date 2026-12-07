@@ -3604,6 +3604,7 @@ export class TopicKernel {
     beforeTopics: Readonly<Record<string, JsonValue>>,
     workingTopics: Readonly<Record<string, JsonValue>>,
     updateInput: JsonValue,
+    atMs: number,
   ): Promise<EvaluateResult | null> {
     const beforeSeals = normalizeSealsState(beforeTopics.$seals)
     const afterSeals = normalizeSealsState(workingTopics.$seals)
@@ -3635,7 +3636,7 @@ export class TopicKernel {
       typeof buildersObj.challenges === 'object' && !Array.isArray(buildersObj.challenges))
       ? buildersObj.challenges as Readonly<Record<string, JsonValue>>
       : {}
-    const buildersEligible = new Set<string>(collectAdmissionAdmins(workingTopics.$admission))
+    const buildersEligible = new Set<string>(collectAdmissionAdmins(workingTopics.$admission, atMs))
     for (const role of ['builders', 'auditors', 'verifiers'] as const) {
       const list = buildersObj[role]
       if (Array.isArray(list)) {
@@ -3886,7 +3887,7 @@ export class TopicKernel {
       workingTopics[update.topic] = nextTopicState
       workingHashes.set(update.topic, digest.hash)
       if (update.topic === '$reducers' || update.topic === '$seals') {
-        const specDenial = await this.#checkSpecSealsInLoop(work.topics, workingTopics, update.input)
+        const specDenial = await this.#checkSpecSealsInLoop(work.topics, workingTopics, update.input, Number(core.authorTimestampMs))
         if (specDenial !== null) return specDenial
       }
       if (Array.isArray(outRec.events)) {
@@ -4083,10 +4084,18 @@ export class TopicKernel {
         return structuredClone(hit)
       }
     }
-    const { publicOnly: isPublicOnly, casPartition, visibleTopics, contextPartition } = queryView
+    const { publicOnly: isPublicOnly, casPartition, visibleTopics, contextPartition, queryGroup } = queryView
     const executionState = executionOverride !== undefined
-      ? (isPublicOnly ? executionView(executionOverride, PUBLIC_PARTITION, this.genesis.privateLog) : allExecutionView(executionOverride))
-      : (isPublicOnly ? this.#executionViewOf(captured.state.liveExecution, captured.state.executionState, PUBLIC_PARTITION) : this.#allLiveExecutionView(captured.state.liveExecution, captured.state.executionState))
+      ? (isPublicOnly
+          ? executionView(executionOverride, PUBLIC_PARTITION, this.genesis.privateLog)
+          : queryGroup !== null
+            ? executionView(executionOverride, queryGroup, true)
+            : allExecutionView(executionOverride))
+      : (isPublicOnly
+          ? this.#executionViewOf(captured.state.liveExecution, captured.state.executionState, PUBLIC_PARTITION)
+          : queryGroup !== null
+            ? this.#executionViewOf(captured.state.liveExecution, captured.state.executionState, queryGroup)
+            : this.#allLiveExecutionView(captured.state.liveExecution, captured.state.executionState))
     const historyRows = usesSqliteHistory
       ? () => captured.outcomes
         .filter(o => !isPublicOnly || o.visibility === 'public')

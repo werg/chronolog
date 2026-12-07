@@ -230,13 +230,14 @@ describe('hosted log service', () => {
         }
       },
     }
+    const fixedNow = () => 1_750_000_000_000
     const identity = createLogIdentity()
-    const first = openLogServiceHost({ identity, store: createSqlLogStorage(runner) })
+    const first = openLogServiceHost({ identity, now: fixedNow, store: createSqlLogStorage(runner) })
     const owner = createLogIdentity()
     const genesis = await createLog(first, { creator: owner })
     await admitPrincipal(first, genesis.logId, { admitter: owner, principalHex: createLogIdentity().publicKeyHex, role: 'writer' })
     expect(transactions).toBeGreaterThanOrEqual(2)
-    const reopened = openLogServiceHost({ identity, store: createSqlLogStorage(runner) })
+    const reopened = openLogServiceHost({ identity, now: fixedNow, store: createSqlLogStorage(runner) })
     expect(await reopened.boot({ logId: genesis.logId })).toEqual(await first.boot({ logId: genesis.logId }))
     const storage = createSqlLogStorage(runner)
     await storage.put('cas/pub/x', new Uint8Array([1]))

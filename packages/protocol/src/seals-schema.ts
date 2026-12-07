@@ -110,7 +110,11 @@ export function normalizeSealsState(raw: JsonValue | undefined): NormalizedSeals
       if (Object.keys(clean).length > 0) specs[topic] = clean
     }
   }
-  const result: NormalizedSeals = { reducers, paths, specs }
+  const result: NormalizedSeals = Object.freeze({
+    reducers: Object.freeze(reducers),
+    paths: Object.freeze(paths),
+    specs: Object.freeze(specs),
+  })
   if (Object.isFrozen(raw)) normalizedSealsMemo.set(raw, result)
   return result
 }

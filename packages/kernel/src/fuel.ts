@@ -248,6 +248,9 @@ export class SovereignFuelMeter {
   }
 
   charge(kind: UsageCounterKind, count: number): void {
+    if (!Number.isFinite(count)) {
+      throw new Error(`FUEL_INVALID_COUNT:${String(count)}`)
+    }
     if (count <= 0) return
     if (this.#exhausted) {
       throw new SovereignFuelExhaustedError(this.#budget, this.snapshotUsage(), this.#totalFuel)

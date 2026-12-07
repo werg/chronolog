@@ -1619,20 +1619,8 @@ export class SqlDbspEvaluator {
 
       const deps = this.stratumDeps[sIdx]!
 
-      // Step 3a: Non-monotone head relations (aggregates / ranks) in this stratum are never
-      // recursive by stratification; recompute ONLY those specific relations when THEIR inputs change.
-      if (deps.nonMonotoneRules.length > 0 && hasChangeIn(deps.nonMonotoneRuleInputs)) {
-        const subStratum: AnalyzedProgram['strata'][number] = {
-          index: stratum.index,
-          recursive: false,
-          relations: deps.nonMonotoneRels,
-          rules: deps.nonMonotoneRules,
-        }
-        this.recomputeNonRecursiveStratum(subStratum, globalIns, globalDel, meter)
-      }
-
-      // Step 3b: Monotone / recursive rules in this stratum run true O(affected) incremental DRed
-      // ONLY when their own inputs (including any Δ emitted by Step 3a) changed!
+      // Step 3a: Monotone / recursive rules first so aggregates/ranks in the same stratum see
+      // same-stratum monotone deltas.
       if (deps.monotoneRules.length > 0 && hasChangeIn(deps.monotoneInputs)) {
         const monoStratum: AnalyzedProgram['strata'][number] =
           deps.nonMonotoneRules.length === 0
@@ -1643,6 +1631,40 @@ export class SqlDbspEvaluator {
                 relations: deps.monotoneRels,
                 rules: deps.monotoneRules,
               }
+        this.maintainStratumDred(monoStratum, globalIns, globalDel, meter)
+      }
+
+      // Step 3b: Non-monotone head relations (aggregates / ranks) in this stratum are never
+      // recursive by stratification; recompute ONLY those specific relations when THEIR inputs change.
+      let nonMonoChanged = false
+      if (deps.nonMonotoneRules.length > 0 && hasChangeIn(deps.nonMonotoneRuleInputs)) {
+        const subStratum: AnalyzedProgram['strata'][number] = {
+          index: stratum.index,
+          recursive: false,
+          relations: deps.nonMonotoneRels,
+          rules: deps.nonMonotoneRules,
+        }
+        const beforeCount = deps.nonMonotoneRels.reduce(
+          (acc, r) => acc + (globalIns.get(r)?.size ?? 0) + (globalDel.get(r)?.size ?? 0),
+          0,
+        )
+        this.recomputeNonRecursiveStratum(subStratum, globalIns, globalDel, meter)
+        const afterCount = deps.nonMonotoneRels.reduce(
+          (acc, r) => acc + (globalIns.get(r)?.size ?? 0) + (globalDel.get(r)?.size ?? 0),
+          0,
+        )
+        nonMonoChanged = afterCount !== beforeCount
+      }
+
+      // Step 3c: If non-monotone rules emitted new deltas consumed by monotone rules in the same
+      // stratum, propagate them via incremental DRed.
+      if (nonMonoChanged && deps.monotoneRules.length > 0 && hasChangeIn(deps.monotoneInputs)) {
+        const monoStratum: AnalyzedProgram['strata'][number] = {
+          index: stratum.index,
+          recursive: stratum.recursive,
+          relations: deps.monotoneRels,
+          rules: deps.monotoneRules,
+        }
         this.maintainStratumDred(monoStratum, globalIns, globalDel, meter)
       }
     }
@@ -2523,7 +2545,7 @@ export class SqlDbspEvaluator {
     for (let idx = 0; idx < body.length; idx += 1) {
       const lit = body[idx]!
       if (lit.kind === 'atom') continue
-      if (lit.kind === 'not' && (pushedNot.has(idx) || idx === skipNotOrigIdx)) continue
+      if (lit.kind === 'not' && (!allowNotPushdown || pushedNot.has(idx) || idx === skipNotOrigIdx)) continue
       if (lit.kind === 'compare' && pushedCompare.has(idx)) continue
       residualLits.push({ lit, origIdx: idx })
     }

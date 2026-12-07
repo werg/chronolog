@@ -10,6 +10,7 @@ import {
   verifiedKeyExposures, type KeyExposure, ObservationContextTracker, observationEvidenceRefs, type VerifiedObservationContext,
   decodeMaterializedCache,
   encodeMaterializedCache,
+  interpretationMode,
   seedStandardModules,
   TopicKernel,
   type KernelOperationInput,
@@ -41,7 +42,7 @@ import {
   type OperationAttestation,
   type OperationCore,
 } from '@chronolog/protocol'
-import { finalizedInputs, materializeControl } from './control-plane.js'
+import { finalizedInputs, materializeControl, publicSettlementBatches } from './control-plane.js'
 import { sandboxOptionsOf } from '../../materializer/src/sandbox-options.js'
 
 const HEX32 = /^[0-9a-f]{64}$/u
@@ -660,8 +661,10 @@ export class BlindHostControl {
    * folded op's receipt may live only in CAS, so this loads the nodes it needs.
    */
   outcome(opId: string): Promise<KernelOperationOutcome | null> {
-    const control = this.#control
-    return hydrateCasRead(this.#cas, () => control.outcomeOf(opId) ?? null)
+    return this.#serial(() => {
+      const control = this.#control
+      return hydrateCasRead(this.#cas, () => control.outcomeOf(opId) ?? null)
+    })
   }
 
   /**
@@ -768,7 +771,8 @@ export class BlindHostControl {
       if (options.includeFinalized !== false && admission.closedThroughMs !== null) {
         const finalKernel = this.#newKernel()
         try {
-          await finalKernel.materialize(finalizedInputs(publicOps, admission))
+          const batches = interpretationMode(this.genesis) === 'append-only' ? publicSettlementBatches(admission) : undefined
+          await finalKernel.materialize(finalizedInputs(publicOps, admission), batches === undefined ? undefined : { settlementBatches: batches })
           finalizedTopics = finalKernel.snapshot().topics
         } finally {
           finalKernel.dispose()

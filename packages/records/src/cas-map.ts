@@ -86,8 +86,10 @@ export async function hydrateCasRead<T>(cas: ContentAddressedStore, read: () => 
   try {
     for (;;) {
       try { return read() } catch (error) {
-        if (!(error instanceof CasMissingNodeError) || seen.has(error.hash) || !(await cas.ensureLoaded(error.hash, error.partition, { prefetch: false }))) throw error
-        seen.add(error.hash)
+        if (!(error instanceof CasMissingNodeError)) throw error
+        const key = `${error.partition}:${error.hash}`
+        if (seen.has(key) || !(await cas.ensureLoaded(error.hash, error.partition, { prefetch: false }))) throw error
+        seen.add(key)
       }
     }
   } finally {
@@ -123,9 +125,17 @@ interface StagedMapWriter extends CasMapWriter {
 }
 
 /** Stage new nodes into the CAS's synchronous RAM tier (inside a replay batch, or until flushed). */
-export function stagedWriter(cas: ContentAddressedStore, partition: CasPartition): CasMapWriter {
+export function stagedWriter(
+  cas: ContentAddressedStore,
+  partition: CasPartition,
+  onPut?: (node: CasMapPendingNode) => void,
+): CasMapWriter {
   const writer: StagedMapWriter = {
-    put: (bytes, links) => cas.putSync(bytes, links, partition),
+    put: (bytes, links) => {
+      const hash = cas.putSync(bytes, links, partition)
+      if (onPut !== undefined) onPut({ hash, bytes, links: links.length <= 1 ? [...links] : [...new Set(links)].sort() })
+      return hash
+    },
     [STAGED_CAS]: cas,
   }
   return writer

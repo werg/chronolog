@@ -360,6 +360,18 @@ export class DomainSettlementTracker {
         return { status: 'rejected', reason: 'TAKEOVER_UNAUTHORIZED_OR_REVOKED' }
       }
 
+      if (stmt.takeover.anchorHeight > this.#tipHeight && this.#tipHeight >= 0) {
+        return { status: 'rejected', reason: 'TAKEOVER_ANCHOR_BEYOND_TIP' }
+      }
+      if (stmt.height !== stmt.takeover.anchorHeight + 1) {
+        return { status: 'rejected', reason: 'TAKEOVER_INVALID_HEIGHT' }
+      }
+      const anchorRec = this.#history.get(stmt.takeover.anchorHeight)
+      if (stmt.takeover.kind === 'timed' && clause.timedDelayMs !== undefined && anchorRec !== undefined) {
+        if (stmt.time - anchorRec.time < clause.timedDelayMs) {
+          return { status: 'rejected', reason: 'TAKEOVER_TIMED_DELAY_NOT_MET' }
+        }
+      }
       // Prevent epoch-skipping or duplicate same-epoch takeover at another anchor overwriting tip
       if (stmt.takeover.preTakeoverEpoch !== this.#contract.epoch) {
         return { status: 'rejected', reason: 'TAKEOVER_EPOCH_MISMATCH' }
@@ -380,7 +392,7 @@ export class DomainSettlementTracker {
         time: stmt.time,
         deltaRoot: stmt.delta,
         links: stmt.links,
-        recoveryFence: Math.max(this.#recoveryFence, stmt.recoveryFence),
+        recoveryFence: Math.max(this.#recoveryFence, Math.min(stmt.height, stmt.recoveryFence)),
         irreversibleEffectReleased: false,
       }
       this.#history.set(stmt.height, record)

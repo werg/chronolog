@@ -5,8 +5,31 @@ import {
   type AdmissionEvidence,
   type PinnedFrontier,
 } from '@chronolog/authority'
-import type { KernelMaterializeResult, KernelOperationInput, TopicKernel } from '@chronolog/materializer'
+import type { KernelMaterializeResult, KernelOperationInput, KernelSettlementBatch, TopicKernel } from '@chronolog/materializer'
+import { interpretationMode } from '@chronolog/materializer'
 import { inputOrder } from './session-model.js'
+
+/** Resolve public-partition settlement batches for `append-only` control-plane materialization. */
+export function publicSettlementBatches(
+  admission: AdmissionDecision,
+): readonly KernelSettlementBatch[] | undefined {
+  const settlements = admission.settlements
+  if (settlements === undefined || settlements.size === 0) return undefined
+  const out: KernelSettlementBatch[] = []
+  let hasAny = false
+  for (const [scopeKey, settlement] of [...settlements.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) {
+    if (settlement.batchesSince === undefined) continue
+    hasAny = true
+    for (const batch of settlement.batchesSince()) {
+      const opIds: string[] = []
+      for (const item of batch.inputs) {
+        if (item.kind === 'operation') opIds.push(item.id)
+      }
+      out.push({ partition: scopeKey, height: batch.height, opIds })
+    }
+  }
+  return hasAny ? out : undefined
+}
 
 /** Operation facts used to apply the admission decision to a replica's local history. */
 export interface AdmissionOpRef {
@@ -110,11 +133,15 @@ export async function materializeControl(options: MaterializeControlOptions): Pr
   const admittedPublicOps = admission.excludedOpIds.size === 0
     ? probeOps
     : probeOps.filter(op => !admission.excludedOpIds.has(bytesToHex(op.opId)))
-  if (admittedPublicOps.length === probeOps.length || options.admitted === 'caller') {
+  const appendBatches = interpretationMode(options.probe.genesis) === 'append-only'
+    ? publicSettlementBatches(admission)
+    : undefined
+  const controlOpts = appendBatches === undefined ? park : { ...park, settlementBatches: appendBatches }
+  if (admittedPublicOps.length === probeOps.length && appendBatches === undefined || options.admitted === 'caller') {
     return { admission, control: options.probe, result: probeResult, admittedPublicOps }
   }
   const control = typeof options.admitted === 'function' ? options.admitted() : options.probe
-  const result = await control.materialize(admittedPublicOps, park)
+  const result = await control.materialize(admittedPublicOps, controlOpts)
   return { admission, control, result, admittedPublicOps }
 }
 

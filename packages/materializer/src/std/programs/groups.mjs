@@ -473,13 +473,14 @@ function isGuardian(ctx, author) { return ctx.can('guardian', author); }
  * one read up front, any other key on first use. Never reads the whole roster, so a grant costs
  * O(1) in the roster size.
  */
-function rosterOf(ctx, publicKeys) {
+function rosterOf(ctx, publicKeys, atMs) {
   const cache = new Map();
+  const atMsField = typeof atMs === 'number' && Number.isFinite(atMs) ? { atMs } : {};
   const prefetch = (pks) => {
     const want = [];
     for (const pk of pks) if (typeof pk === 'string' && !cache.has(pk) && !want.includes(pk)) want.push(pk);
     if (want.length === 0) return;
-    const r = ctx.query('$admission', { kind: 'members', publicKeys: want });
+    const r = ctx.query('$admission', { kind: 'members', publicKeys: want, ...atMsField });
     if (!r || typeof r !== 'object' || want.some(pk => !Object.prototype.hasOwnProperty.call(r, pk))) {
       // An `$admission` without the per-key query (an older pinned module): read the roster.
       const roster = ctx.query('$admission', { kind: 'roster' });
@@ -613,7 +614,7 @@ export const keyGroups = {
       if (!policy) return { ok: false, code: 'invalid_keys_policy' };
       const distribution = normalizeDistribution(input.distribution);
       if (!distribution) return { ok: false, code: 'invalid_keys_policy' };
-      const roster = rosterOf(ctx, boxKeys(input));
+      const roster = rosterOf(ctx, boxKeys(input), tx.authorTimestampMs);
       const rotated = rotateGroup(emptyGroup(policy, distribution), input, { scopeLogId: epochScope(tx), recipient: roster.recipient, treeMember: roster.isReader, prefetch: roster.prefetch });
       if (!rotated.ok) return rotated;
       return {
@@ -638,7 +639,7 @@ export const keyGroups = {
       if (!isAdmin(ctx, tx.author)) return { ok: false, code: 'admin_required' };
       const gid = groupIdOf(input);
       if (!isPublicGroupId(gid) || !cur.groups[gid]) return { ok: false, code: 'group_not_found' };
-      const roster = rosterOf(ctx, boxKeys(input));
+      const roster = rosterOf(ctx, boxKeys(input), tx.authorTimestampMs);
       const previous = groupView(cur.groups[gid]);
       if (gid !== DEFAULT_GROUP && previous.currentEpoch >= 0 && !epochHolders(latestEpoch(previous)).has(tx.author)) return { ok: false, code: 'group_holder_required' };
       if (previous.minimumWriteEpoch > previous.currentEpoch) {
@@ -664,7 +665,7 @@ export const keyGroups = {
       const gid = groupIdOf(input);
       if (!isPublicGroupId(gid) || !cur.groups[gid]) return { ok: false, code: 'group_not_found' };
       if (!HEX_PUBLIC_KEY.test(input.member || '')) return { ok: false, code: 'grant_boxes_invalid' };
-      const roster = rosterOf(ctx, [input.member]);
+      const roster = rosterOf(ctx, [input.member], tx.authorTimestampMs);
       const bridge=receiveBridgeRecipients(cur,gid,ctx)[input.member];
       if (!roster.isReader(input.member) && !bridge) return { ok: false, code: 'member_not_authorized' };
       const view = groupView(cur.groups[gid]);

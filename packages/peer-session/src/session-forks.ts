@@ -200,17 +200,16 @@ export class SessionForks {
         for (const topic of options.removeTopics ?? []) delete topics[topic]
         if (options.clean === true || options.permittedTablesByTopic !== undefined) {
           const driver = this.#d.sandboxOptions.sqliteDriver ?? this.#d.sqliteDriver?.()
-          if (driver !== undefined) {
-            const reconstructed = reconstructCleanForkSqlTopics({
-              driver,
-              cas: this.#d.cas,
-              topics,
-              sourcePartition: this.#d.genesis.privateLog ? 'private' : 'public',
-              targetPartition: origin.privateLog ? 'private' : 'public',
-              ...(options.permittedTablesByTopic !== undefined ? { permittedTablesByTopic: options.permittedTablesByTopic } : {}),
-            })
-            Object.assign(topics, reconstructed.topics)
-          }
+          check(driver !== undefined, 'FORK_SQLITE_DRIVER_REQUIRED')
+          const reconstructed = reconstructCleanForkSqlTopics({
+            driver,
+            cas: this.#d.cas,
+            topics,
+            sourcePartition: this.#d.genesis.privateLog ? 'private' : 'public',
+            targetPartition: origin.privateLog ? 'private' : 'public',
+            ...(options.permittedTablesByTopic !== undefined ? { permittedTablesByTopic: options.permittedTablesByTopic } : {}),
+          })
+          Object.assign(topics, reconstructed.topics)
         }
         const registry = this.#d.genesis.initialTopics.$forks as Readonly<Record<string, JsonValue>> | undefined
         const sealedKeyScopes: JsonValue = {
@@ -240,7 +239,7 @@ export class SessionForks {
         topics.$reducers = { ...config, imports: publicImports } as unknown as JsonValue
         const destinationBindings = forkTopicBindings(topics, origin.privateLog)
         for (const topic of selected) if (!options.removeTopics?.includes(topic)) {
-          check(destinationBindings[topic] !== undefined, `BRANCH_DESTINATION_REDUCER_REQUIRED:${topic}`)
+          check(destinationBindings[topic] !== undefined, `FORK_DESTINATION_REDUCER_REQUIRED:${topic}`)
         }
         const admission = topics.$admission as Readonly<Record<string, JsonValue>> | undefined
         if (options.mode !== undefined) {
@@ -355,7 +354,7 @@ export class SessionForks {
       const outcome = await op.materialized()
       await rotation.publication?.finish()
       results.push(outcome)
-      check(outcome.outcome === 'accepted', `BRANCH_KEY_INITIALIZATION_FAILED:${outcome.rejectionCode ?? 'unknown'}`)
+      check(outcome.outcome === 'accepted', `FORK_KEY_INITIALIZATION_FAILED:${outcome.rejectionCode ?? 'unknown'}`)
     }
     return results
   }
@@ -438,7 +437,7 @@ export class SessionForks {
       for (const hash of await this.#d.cas.reachable([parseCasRef(historyRef)])) {
         const publicBytes = await this.#d.cas.getRaw(hash, 'public')
         const bytes = publicBytes ?? await this.#d.cas.getRaw(hash, 'private')
-        check(bytes !== null, `BRANCH_HISTORY_DEPENDENCY_MISSING:${hash}`)
+        check(bytes !== null, `FORK_HISTORY_DEPENDENCY_MISSING:${hash}`)
         casNodes.push({ hash, bytes, partition: publicBytes === null ? 'private' : 'public' })
       }
       await publication.finish({ owners: inputOwnership(this.#d.logId, [historyRef]) })

@@ -695,10 +695,7 @@ export class LiveExecutionPartition {
       return this.#staged(this.#cachedRootRef)
     }
     const written: CasMapPendingNode[] = []
-    const staged = stagedWriter(cas, writePartition)
-    const writer: CasMapWriter = {
-      put: (bytes, links) => { const hash = staged.put(bytes, links); written.push({ hash, bytes, links: [...new Set(links)].sort() }); return hash },
-    }
+    const writer = stagedWriter(cas, writePartition, node => { written.push(node) })
     const out = this.#writeSync(writer)
     for (const node of written) this.#pending.set(node.hash, node)
     const hash = cas.putSync(out.bytes, out.links, writePartition)

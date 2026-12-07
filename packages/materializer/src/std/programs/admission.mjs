@@ -414,7 +414,7 @@ function verifyCheckpointSig(entry, payload) {
   return message !== null && verifyMLDSA65(entry.signer, message, entry.signature);
 }
 
-function verifyEvidenceForRule(rule, ev, membersOf) {
+function verifyEvidenceForRule(rule, ev, membersOf, canAtMs) {
   const payload = ev && ev.payload;
   const data = ev && ev.data && typeof ev.data === 'object' ? ev.data : {};
   if (!payload || typeof payload !== 'object') return { ok: false, signers: [] };
@@ -451,10 +451,14 @@ function verifyEvidenceForRule(rule, ev, membersOf) {
 
   if (rule.kind === 'member-quorum') {
     const members = membersOf();
+    const atMs = Number(payload.closedThroughMs || 0);
+    const capability = typeof rule.scope === 'string' ? 'scope:' + rule.scope : 'administrator';
     const eligible = new Set(
-      typeof rule.scope === 'string'
-        ? members.filter(m => memberHasCapability(m, 'scope:' + rule.scope, {})).map(m => m.publicKey)
-        : queryMembersList(members, 'administrators'),
+      typeof canAtMs === 'function'
+        ? members.filter(m => canAtMs(capability, m.publicKey, atMs)).map(m => m.publicKey)
+        : (typeof rule.scope === 'string'
+            ? members.filter(m => memberHasCapability(m, capability, { atMs })).map(m => m.publicKey)
+            : queryMembersList(members, 'administrators')),
     );
     const sigs = Array.isArray(data.signatures) ? data.signatures : [];
     const seen = new Set();
@@ -525,7 +529,7 @@ function verifyEvidenceForRule(rule, ev, membersOf) {
  * `membersOf()` lists the members (sorted by public key); only a member-quorum rule checking
  * evidence reads it, once.
  */
-function evaluateHistoryAdmission(schedule, membersOf, input) {
+function evaluateHistoryAdmission(schedule, membersOf, input, canAtMs) {
   let memberCache = null;
   const members = () => (memberCache === null ? (memberCache = membersOf()) : memberCache);
   const logId = String((input && input.logId) || '');
@@ -590,7 +594,7 @@ function evaluateHistoryAdmission(schedule, membersOf, input) {
     // includedSetDigest; unresolved coverage (missing CAS) leaves the evidence unverified.
     const opIds = input.resolvedCoverage ? input.resolvedCoverage[item.origIdx] : null;
     if (!Array.isArray(opIds)) continue;
-    const res = verifyEvidenceForRule(scope.entry.policy, ev, members);
+    const res = verifyEvidenceForRule(scope.entry.policy, ev, members, canAtMs);
     if (!res.ok) continue;
 
     for (const id of opIds) includedSet.add(id);
@@ -1472,12 +1476,12 @@ export function defineAdmission(model) {
       return base;
     },
 
-    admit(state, input) {
+    admit(state, input, ctx) {
       const cur = model.normalize(state);
       // A genesis-pinned sovereign verifier uses the same admission/result boundary.
       // Custom admission compositions may further restrict this verified input decision.
       if (input && input.settlement) return input.settlement;
-      return evaluateHistoryAdmission(cur.schedule, () => model.members(cur), input);
+      return evaluateHistoryAdmission(cur.schedule, () => model.members(cur), input, (capability, actor, atMs) => canOf(cur, capability, actor, { atMs, ctx }));
     },
 
     query(state, input, ctx) {
@@ -1505,9 +1509,10 @@ export function defineAdmission(model) {
         }
         if (input.kind === 'members' && Array.isArray(input.publicKeys)) {
           const out = {};
+          const atMs = typeof input.atMs === 'number' && Number.isFinite(input.atMs) ? input.atMs : undefined;
           for (const pk of input.publicKeys) {
             if (typeof pk !== 'string' || hasOwn(out, pk)) continue;
-            out[pk] = { member: model.member(cur, pk), reader: canOf(cur, 'reader', pk, {ctx}) };
+            out[pk] = { member: model.member(cur, pk), reader: canOf(cur, 'reader', pk, { atMs, ctx }) };
           }
           return out;
         }
@@ -2189,7 +2194,7 @@ export const openAdmission = defineAdmission({
     if (capability === 'blocked') return blocked;
     if (capability === 'administrator') return admin;
     if (capability === 'scope:moderate') return admin || (!blocked && (moderator || memberHasCapability(member(actor), 'scope:moderate', opts)));
-    if (capability === 'publisher') return admin || memberHasCapability(member(actor), 'publisher', opts);
+    if (capability === 'publisher') return admin || (!blocked && memberHasCapability(member(actor), 'publisher', opts));
     if (capability === 'writer') {
       if (blocked) return false;
       if (admin || moderator || memberHasCapability(member(actor), 'writer', opts)) return true;
@@ -2205,7 +2210,7 @@ export const openAdmission = defineAdmission({
       if (blocked) return false;
       return cur.openRead || admin || moderator || memberHasCapability(member(actor), 'reader', opts);
     }
-    if (capability === 'member') return cur.openWrite || cur.openRead || admin || moderator || memberHasCapability(member(actor), 'member', opts);
+    if (capability === 'member') return admin || (!blocked && (cur.openWrite || cur.openRead || moderator || memberHasCapability(member(actor), 'member', opts)));
     return memberHasCapability(member(actor), capability, opts);
   },
   authorize(cur, tx, ctx, canFn) {

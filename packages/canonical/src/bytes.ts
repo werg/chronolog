@@ -89,4 +89,8 @@ export function hexToBytes(value: string): Uint8Array {
   return bytes
 }
 
-export function copyBytes(value: Uint8Array): Uint8Array { return value.slice() }
+export function copyBytes(value: Uint8Array): Uint8Array {
+  const copy = new Uint8Array(value.byteLength)
+  copy.set(value)
+  return copy
+}

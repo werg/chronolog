@@ -2335,12 +2335,12 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
           // arrives, instead of rebuilding from genesis plus the few ops held.
           park = true
           try {
-            localResult = await materialize({ ...folded, parkBeforeFrontier: true })
+            localResult = await materialize({ ...folded, parkBeforeFrontier: true, ...appendBatches })
           } catch (again) {
             if (!rewind(again)) throw again
             this.#kernels.rebuildMain()
             everyOp()
-            localResult = await materialize({ parkBeforeFrontier: true })
+            localResult = await materialize({ parkBeforeFrontier: true, ...appendBatches })
           }
         } else {
           // An op sorts before state folded into a snapshot frontier: drop the frontier and replay
@@ -3588,7 +3588,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       ...(options.kemSeed === undefined ? {} : { kemSeed: options.kemSeed }),
       ...(options.initialEntropy === undefined ? {} : { initialEntropy: options.initialEntropy }),
     })
-    await this.installEpochKey(created.state.epoch, created.state.epochSecret, groupId)
+    await this.installEpochKey(created.state.epoch, created.state.applicationSecret, groupId)
     return created
   }
 }

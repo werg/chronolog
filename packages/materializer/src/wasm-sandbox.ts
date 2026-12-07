@@ -1048,8 +1048,9 @@ export class WasmSandbox {
         config: input.config ?? null,
         logId: input.logId,
       }
+      const value = this.#invokeJsonOnInstance(instance, input.method, envelope, metered)
       const withUsage = input.host.fuel.costSchedule !== null ? { usage: input.host.fuel.usage() } : {}
-      return { ok: true, value: this.#invokeJsonOnInstance(instance, input.method, envelope, metered), ...withUsage }
+      return { ok: true, value, ...withUsage }
     } catch (err) {
       if (err !== null && typeof err === 'object' && 'code' in err && (err as { code?: unknown }).code === 'MISSING_DEPENDENCY') {
         throw err

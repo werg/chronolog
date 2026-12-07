@@ -356,6 +356,10 @@ export class AppendOnlyStrategy implements InterpreterStrategy {
     }
     const missingDeps = new Set<string>()
     let requiresRewind = false
+    const stagedSet = new Set<string>()
+    const stagedOmitted = new Set<string>()
+    const stagedBatches: Array<{ readonly key: string; readonly entry: { readonly partition: string; readonly height: number; readonly ids: readonly string[] } }> = []
+    const stagedHeights = new Map<string, number>()
     const batches = pass.settlementBatches
     if (batches !== undefined && batches.length > 0) {
       const byPartition = new Map<string, KernelSettlementBatch[]>()
@@ -371,13 +375,14 @@ export class AppendOnlyStrategy implements InterpreterStrategy {
         let partitionHeight = this.#settledHeights.get(partition) ?? 0
         for (const batch of list) {
           if (batch.height <= partitionHeight) continue
+          if (batch.height > partitionHeight + 1) break
           const batchMissing: string[] = []
           if (batch.missingIds !== undefined) {
             for (const m of batch.missingIds) batchMissing.push(m)
           }
           const fresh: KernelOperationInput[] = []
           for (const id of batch.opIds) {
-            if (this.#settledSet.has(id) || this.#settledOmitted.has(id) || pass.frontierOpIds.has(id)) continue
+            if (this.#settledSet.has(id) || stagedSet.has(id) || this.#settledOmitted.has(id) || stagedOmitted.has(id) || pass.frontierOpIds.has(id)) continue
             const item = byId.get(id)
             if (item === undefined) batchMissing.push(id)
             else fresh.push(item)
@@ -411,24 +416,34 @@ export class AppendOnlyStrategy implements InterpreterStrategy {
           }
           const committed: string[] = []
           for (const id of orderedIds) {
-            if (!this.#settledSet.has(id)) {
-              this.#settledSet.add(id)
+            if (!this.#settledSet.has(id) && !stagedSet.has(id)) {
+              stagedSet.add(id)
               committed.push(id)
             }
           }
           for (const item of fresh) {
             const id = h.opIdHexOf(item)
-            if (!this.#settledSet.has(id)) this.#settledOmitted.add(id)
+            if (!this.#settledSet.has(id) && !stagedSet.has(id)) stagedOmitted.add(id)
+          }
+          if (committed.length === 0 && batch.opIds.length > 0 && batch.opIds.every(id => pass.frontierOpIds.has(id))) {
+            // Re-infer `#maxFoldedHeight` across warm cache restore from already-folded batches.
+            if (batch.height > this.#maxFoldedHeight) this.#maxFoldedHeight = batch.height
           }
           if (this.#maxFoldedHeight > 0 && committed.length > 0 && batch.height <= this.#maxFoldedHeight) {
             requiresRewind = true
           }
-          this.#settledBatches.set(`${partition}\0${batch.height}`, { partition, height: batch.height, ids: committed })
-          this.#orderedBatchesCache = null
+          stagedBatches.push({ key: `${partition}\0${batch.height}`, entry: { partition, height: batch.height, ids: committed } })
           partitionHeight = batch.height
-          this.#settledHeights.set(partition, partitionHeight)
+          stagedHeights.set(partition, partitionHeight)
         }
       }
+    }
+    if (!requiresRewind && (stagedBatches.length > 0 || stagedSet.size > 0 || stagedOmitted.size > 0)) {
+      for (const id of stagedSet) this.#settledSet.add(id)
+      for (const id of stagedOmitted) this.#settledOmitted.add(id)
+      for (const { key, entry } of stagedBatches) this.#settledBatches.set(key, entry)
+      for (const [partition, height] of stagedHeights) this.#settledHeights.set(partition, height)
+      this.#orderedBatchesCache = null
     }
     const settledPresent: string[] = []
     const settledHeights: number[] = []

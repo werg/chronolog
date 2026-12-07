@@ -850,7 +850,11 @@ export class ContentAddressedStore {
   async ensureLoaded(hash: string, allowedPartition: CasPartition | 'any' = 'any', options: { readonly siblingsOf?: string; readonly prefetch?: boolean } = {}): Promise<boolean> {
     if (!HEX32.test(hash)) return false
     const partitionOf = (): CasPartition => allowedPartition !== 'any' ? allowedPartition
-      : this.#cache.get(hash)?.partitions.has('public') === true || this.#staged.get(hash)?.partitions.has('public') === true ? 'public' : 'private'
+      : this.#cache.get(hash)?.partitions.has('public') === true
+        || this.#staged.get(hash)?.partitions.has('public') === true
+        || this.#retained.get(hash)?.partitions.has('public') === true
+        || this.#known.get(hash)?.has('public') === true
+        ? 'public' : 'private'
     const held = this.getSync(hash, allowedPartition)
     if (held !== null) { this.#retain(hash, held, partitionOf()); return true }
     const loaded = await this.get(hash, allowedPartition)
