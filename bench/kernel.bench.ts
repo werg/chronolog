@@ -66,6 +66,9 @@ import {
   groupEpoch,
   sealGroupLockbox,
   signHostRequest,
+  admitPrincipal,
+  createLog,
+  publishCheckpointClaim,
 } from '@chronolog/peer-session'
 import {
   buildProllyTree,
@@ -646,14 +649,13 @@ async function benchBootCatchupAndNegentropy() {
     },
   }
 
-  const genesis = await host.createLog({
+  const genesis = await createLog(host, {
     creator: alice,
-    createdAtMs: 1_700_000_000_000,
     admissionPreset: 'attestedAdmission',
     domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['counter'], order: 'authored' }],
     initialGroups: [groupEpoch(groupId, epoch1Key)],
   })
-  await host.admitPrincipal(genesis.logId, { admitter: alice, principalHex: bob.publicKeyHex, role: 'writer' })
+  await admitPrincipal(host, genesis.logId, { admitter: alice, principalHex: bob.publicKeyHex, role: 'writer' })
   const bobBox = await sealGroupLockbox({
     logId: genesis.logId,
     group: groupId,
@@ -698,7 +700,7 @@ async function benchBootCatchupAndNegentropy() {
   assert(syncAlice.pushedCount === REAL_ENTRIES, `expected ${REAL_ENTRIES} pushed, got ${syncAlice.pushedCount}`)
 
   const cpRoot = await host.cas.put(utf8(`cp-${CP_HEIGHT}`), [], 'public')
-  await host.publishCheckpoint(genesis.logId, { domain: 'app', height: CP_HEIGHT, stateRoot: cpRoot })
+  await publishCheckpointClaim(host, genesis.logId, { domain: 'app', height: CP_HEIGHT, stateRoot: cpRoot, signer: alice })
 
   // Benchmark 1-RTT boot (returning authenticated principal: auth proof + Prolly principal proof + lockbox + 100 delta entries)
   const bobBootS = new LogSession({

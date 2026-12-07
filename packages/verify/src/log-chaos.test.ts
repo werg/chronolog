@@ -67,6 +67,9 @@ import {
   vInt,
   vString,
   WasmAuthorityJet,
+  admitPrincipal,
+  createLog,
+  removeMemberAndRotateGroup,
 } from '@chronolog/peer-session'
 import type {
   AuthorityOracle,
@@ -1606,13 +1609,13 @@ describe('Redesign Adversarial Chaos & Property-Fuzz Verification Suite', () => 
         const groupId = bytesToHex(sha256Sync(utf8(`chaos:rewrap-group:${trial}`)))
         const epoch1Key = generateEpochKey()
 
-        const genesis = await host.createLog({
+        const genesis = await createLog(host, {
           creator: admin,
           domains: [{ domain: 'team', label: groupId, isDefaultDomain: true, topics: ['notes'], order: 'authored' }],
           initialGroups: [groupEpoch(groupId, epoch1Key)],
         })
         for (const member of ids.slice(1)) {
-          await host.admitPrincipal(genesis.logId, { admitter: admin, principalHex: member.publicKeyHex, role: 'writer' })
+          await admitPrincipal(host, genesis.logId, { admitter: admin, principalHex: member.publicKeyHex, role: 'writer' })
         }
 
         const makeSession = (identity: ReturnType<typeof createLogIdentity>) => {
@@ -1682,7 +1685,7 @@ describe('Redesign Adversarial Chaos & Property-Fuzz Verification Suite', () => 
             ),
           )
           clock.set((logicalTime += 500))
-          const rot = await host.removeMemberAndRotateGroup(genesis.logId, {
+          const rot = await removeMemberAndRotateGroup(host, genesis.logId, {
             remover: admin,
             removedPrincipalHex: removedId.publicKeyHex,
             next: groupEpoch(groupId, nextKey, currentEpoch),
@@ -2664,12 +2667,12 @@ describe('Redesign Adversarial Chaos & Property-Fuzz Verification Suite', () => 
         },
       }
 
-      const genesis = await host.createLog({
+      const genesis = await createLog(host, {
         creator: ids[0]!,
         domains: [{ domain: 'mesh', label: 'public', isDefaultDomain: true, topics: ['notes'], order: 'authored' }],
       })
       for (const id of ids.slice(1)) {
-        await host.admitPrincipal(genesis.logId, { admitter: ids[0]!, principalHex: id.publicKeyHex, role: 'writer' })
+        await admitPrincipal(host, genesis.logId, { admitter: ids[0]!, principalHex: id.publicKeyHex, role: 'writer' })
       }
 
       const sessions = ids.map(

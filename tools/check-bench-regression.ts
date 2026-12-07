@@ -25,6 +25,9 @@ import {
   LogService,
   LogSession,
   createLogIdentity,
+  admitPrincipal,
+  createLog,
+  publishCheckpointClaim,
 } from '@chronolog/peer-session'
 import {
   buildProllyTree,
@@ -394,12 +397,11 @@ async function checkLogSessionBatchedCatchup(): Promise<Record<string, number>> 
       return { state: (typeof state === 'number' ? state : 0) + 1 }
     },
   }
-  const genesis = await host.createLog({
+  const genesis = await createLog(host, {
     creator: alice,
-    createdAtMs: 1_700_000_000_000,
     domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['counter'], order: 'authored' }],
   })
-  await host.admitPrincipal(genesis.logId, { admitter: alice, principalHex: bob.publicKeyHex, role: 'writer' })
+  await admitPrincipal(host, genesis.logId, { admitter: alice, principalHex: bob.publicKeyHex, role: 'writer' })
 
   const aliceS = new LogSession({
     logId: genesis.logId,
@@ -415,7 +417,7 @@ async function checkLogSessionBatchedCatchup(): Promise<Record<string, number>> 
   }
   await aliceS.syncWithHost()
   const cpRoot = await host.cas.put(utf8('reg-cp-15'), [], 'public')
-  await host.publishCheckpoint(genesis.logId, { domain: 'app', height: 15, stateRoot: cpRoot })
+  await publishCheckpointClaim(host, genesis.logId, { domain: 'app', height: 15, stateRoot: cpRoot, signer: alice })
 
   // 1-RTT boot with 15 delta entries must run reduce ONCE per delta entry (15), NEVER O(k^2) = 120!
   const bobBoot = new LogSession({

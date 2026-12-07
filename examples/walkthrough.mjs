@@ -35,6 +35,7 @@ import {
   signFact,
   verifyMlsCommitDeterministic,
   verifyProllyProof,
+  createLog,
 } from '@chronolog/peer-session'
 
 // ---------------------------------------------------------------------------
@@ -59,9 +60,8 @@ const notesProgram = {
   },
 }
 
-const genesis = await host.createLog({
+const genesis = await createLog(host, {
   creator: alice,
-  createdAtMs: 1_700_000_000_000,
   admissionPreset: 'attestedAdmission',
   trustedIssuers: [host.identity.publicKeyHex],
   domains: [
