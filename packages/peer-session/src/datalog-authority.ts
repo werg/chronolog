@@ -196,6 +196,11 @@ export type AuthorityAssertion =
    * program, so no later `bind` or `upgrade` of it is accepted. Seals are never lifted.
    */
   | { readonly relation: 'seal'; readonly action: SealableAction; readonly resource: string }
+  /**
+   * Publish the signing device's own ML-KEM-768 wrap public key (needs `read`): members seal group
+   * epoch keys to it. A later one replaces it.
+   */
+  | { readonly relation: 'wrap_key'; readonly wrapKeyHex: string }
   /** Report a notice whose tags do not match its pinned notification view (needs `read`). */
   | { readonly relation: 'bad_notice'; readonly group: string; readonly senderHex: string; readonly factHash: string; readonly viewHash: string }
   /** Confirm a reported bad notice after recomputing it (needs `read`). */
@@ -242,6 +247,8 @@ function assertionToPart(a: AuthorityAssertion): FactPart {
       }
     case 'seal':
       return { kind: 'assertion', relation: 'seal', tuple: [a.action, a.resource] }
+    case 'wrap_key':
+      return { kind: 'assertion', relation: 'wrap_key', tuple: [a.wrapKeyHex] }
     case 'bad_notice':
       return { kind: 'assertion', relation: 'bad_notice', tuple: [a.group, a.senderHex, a.factHash, a.viewHash] }
     case 'bad_notice_confirm':
@@ -329,6 +336,10 @@ export function partToAssertion(part: FactPart): AuthorityAssertion | null {
         return null
       }
     }
+    case 'wrap_key':
+      // An ML-KEM-768 public key is 1184 bytes
+      if (t.length !== 1 || typeof t[0] !== 'string' || !/^[0-9a-f]{2368}$/u.test(t[0])) return null
+      return { relation: 'wrap_key', wrapKeyHex: t[0] }
     case 'seal':
       if (t.length !== 2 || !isStr(t[0]) || !SEALABLE.has(t[0]) || !isStr(t[1])) return null
       return { relation: 'seal', action: t[0] as SealableAction, resource: t[1] }
@@ -684,6 +695,7 @@ export interface AuthorityRegistersRecord {
   readonly badNoticeConfirms: ReadonlyMap<string, BadNoticeRecord>
   readonly bindings?: ReadonlyMap<string, BindRegister>
   readonly seals?: ReadonlySet<string>
+  readonly wrapKeys?: ReadonlyMap<string, string>
 }
 
 export class AuthorityRegisters {
@@ -704,6 +716,8 @@ export class AuthorityRegisters {
   readonly bindings = new Map<string, BindRegister>()
   /** Seals, as `${action}:${resource}`; never removed. */
   readonly seals = new Set<string>()
+  /** Each device's published ML-KEM wrap public key (hex). */
+  readonly wrapKeys = new Map<string, string>()
 
   isSealed(action: string, resource: string): boolean {
     return this.seals.has(`${action}:${resource}`)
@@ -735,6 +749,7 @@ export class AuthorityRegisters {
     for (const [k, v] of this.badNoticeConfirms) r.badNoticeConfirms.set(k, v)
     for (const [k, v] of this.bindings) r.bindings.set(k, v)
     for (const v of this.seals) r.seals.add(v)
+    for (const [k, v] of this.wrapKeys) r.wrapKeys.set(k, v)
     return r
   }
 
@@ -753,6 +768,7 @@ export class AuthorityRegisters {
       badNoticeConfirms: this.badNoticeConfirms,
       bindings: this.bindings,
       seals: this.seals,
+      wrapKeys: this.wrapKeys,
     }
   }
 
@@ -770,6 +786,7 @@ export class AuthorityRegisters {
     for (const [k, v] of record.badNoticeConfirms) r.badNoticeConfirms.set(k, v)
     for (const [k, v] of record.bindings ?? []) r.bindings.set(k, v)
     for (const v of record.seals ?? []) r.seals.add(v)
+    for (const [k, v] of record.wrapKeys ?? []) r.wrapKeys.set(k, v)
     return r
   }
 
@@ -919,6 +936,7 @@ export function applyAuthorityFact(
           if (!has(need)) return reject('AUTHORITY_UNAUTHORIZED', `removing this device needs ${need}`)
         }
         next.revoked.add(a.principalHex)
+        next.wrapKeys.delete(a.principalHex)
         next.roles.delete(a.principalHex)
         next.settledJoins.delete(a.principalHex)
         next.openJoins.delete(a.principalHex)
@@ -1062,6 +1080,11 @@ export function applyAuthorityFact(
           initialState: a.initialState,
           programHash: bindingProgramHash(a),
         })
+        break
+      }
+      case 'wrap_key': {
+        if (!has('read')) return reject('AUTHORITY_UNAUTHORIZED', 'publishing a wrap key needs read')
+        next.wrapKeys.set(author, a.wrapKeyHex)
         break
       }
       case 'seal': {

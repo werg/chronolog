@@ -65,3 +65,61 @@ describe('the application session over a log service', () => {
     await b.close()
   }, 120_000)
 })
+
+describe('members and keys over a log service', () => {
+  it('admits, delivers keys to new members, and locks a removed member out of later writes', async () => {
+    const { QuickJsSandbox } = await import('@chronolog/materializer')
+    const { utf8 } = await import('@chronolog/canonical')
+    const { generateEpochKey, groupEpoch } = await import('./log-session.js')
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const owner = createLogIdentity()
+    const bob = createLogIdentity()
+    const carol = createLogIdentity()
+    const group = 'a'.repeat(64)
+    const key = generateEpochKey()
+    const genesis = await createLog(host, {
+      creator: owner,
+      domains: [{ domain: 'notes', label: group, isDefaultDomain: true, topics: ['notes'], order: 'arrival' }],
+      initialGroups: [groupEpoch(group, key)],
+    })
+    const setupStore = new MemoryBytesStore()
+    const setupCas = new ContentAddressedStore({ store: setupStore })
+    const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas: setupCas, sandbox: new QuickJsSandbox() } })
+    await setup.bootFromHost()
+    const source = `export default { reduce(state, tx) { return { ok: true, state: [...(Array.isArray(state) ? state : []), tx.payload] }; } };`
+    const module = `cas:sha256-${await setupCas.put(utf8(source), [], 'public')}`
+    expect((await setup.bindTopic({ domain: 'notes', topic: 'notes', module, initialState: [] })).ok).toBe(true)
+
+    const open = (identity: typeof owner) => LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+    const a = await open(owner)
+    a.session.setGroupKey(group, 1, key)
+    await a.sync()
+    await a.admitMember({ principalHex: bob.publicKeyHex, role: 'writer' })
+    await a.admitMember({ principalHex: carol.publicKeyHex, role: 'reader' })
+    const b = await open(bob)
+    const c = await open(carol)
+    await b.sync() // publishes Bob's wrap key
+    await c.sync()
+    await a.sync() // seals the group key to both
+    await b.sync()
+    await c.sync()
+    expect(a.members().map(m => m.principalHex).sort()).toEqual([owner.publicKeyHex, bob.publicKeyHex, carol.publicKeyHex].sort())
+
+    await (await b.command('notes', 'add', { text: 'from bob' })).finalized()
+    await a.sync()
+    await c.sync()
+    expect(a.topic('notes')).toEqual([{ text: 'from bob' }])
+    expect(c.topic('notes')).toEqual([{ text: 'from bob' }])
+
+    // Carol leaves: a new epoch for Bob and the owner only
+    await a.removeMember(carol.publicKeyHex)
+    await b.sync()
+    expect((await (await b.command('notes', 'add', { text: 'after carol' })).finalized()).outcome).toBe('accepted')
+    await a.sync()
+    await c.sync()
+    expect(a.topic('notes')).toEqual([{ text: 'from bob' }, { text: 'after carol' }])
+    expect(c.topic('notes')).toEqual([{ text: 'from bob' }])
+    expect(c.isMember()).toBe(false)
+    for (const s of [a, b, c]) await s.close()
+  }, 120_000)
+})

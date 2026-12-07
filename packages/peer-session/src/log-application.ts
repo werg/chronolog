@@ -8,7 +8,28 @@
 import { QuickJsSandbox, type QuickJsSandboxOptions, type ReducerSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, type BytesStore } from '@chronolog/records'
 import type { CommandOutcomeRecord } from '@chronolog/kernel'
-import { LogSession, type DomainLogGenesis, type LogPrincipalIdentity, type LogServiceApi } from './log-session.js'
+import { bytesToHex, hexToBytes } from '@chronolog/canonical'
+import type { AuthorityAssertion, AuthorityRole } from './datalog-authority.js'
+import {
+  LogSession,
+  createPseudonym,
+  generateEpochKey,
+  groupEpoch,
+  sealGroupLockbox,
+  type DomainLogGenesis,
+  type GroupLockbox,
+  type LogPrincipalIdentity,
+  type LogServiceApi,
+} from './log-session.js'
+
+export interface LogMember {
+  readonly principalHex: string
+  readonly role: AuthorityRole | null
+  readonly accountId?: string
+  readonly capabilities: readonly string[]
+  /** Whether its wrap key is on-log, so members can seal group keys to it. */
+  readonly wrapKey: boolean
+}
 
 /** One write of a submission: a topic and its reducer input (the reducer's `tx.payload`). */
 export interface LogTopicUpdate {
@@ -247,6 +268,109 @@ export class LogApplicationSession {
     return this.#grants(principalHex).length > 0
   }
 
+  // --- members and keys ---
+
+  /** The log's members as this device folded its authority. */
+  members(): readonly LogMember[] {
+    const at = this.session.authority?.latest()
+    if (at === undefined) return []
+    const grants = this.session.authority!.grants(Number.MAX_SAFE_INTEGER)
+    const out: LogMember[] = []
+    for (const [principalHex, capabilities] of Object.entries(grants)) {
+      const accountId = at.registers.accounts.get(principalHex)
+      out.push({
+        principalHex,
+        role: at.registers.roles.get(principalHex) ?? at.registers.openJoins.get(principalHex) ?? (accountId !== undefined ? at.registers.accountRoles.get(accountId) ?? null : null),
+        ...(accountId !== undefined ? { accountId } : {}),
+        capabilities,
+        wrapKey: at.registers.wrapKeys.has(principalHex),
+      })
+    }
+    return out
+  }
+
+  async #authority(assertions: readonly AuthorityAssertion[], lockboxes?: readonly GroupLockbox[]): Promise<void> {
+    const res = await this.session.submitAuthority(assertions, lockboxes !== undefined ? { lockboxes } : undefined)
+    if (!res.ok) throw Object.assign(new Error(`${res.code}: ${'reason' in res ? String(res.reason) : ''}`), { code: res.code })
+    this.#emitStatus()
+  }
+
+  /** Admit a device with a role (needs `admit`; `admin` for owners and admins). */
+  async admitMember(params: { readonly principalHex: string; readonly role: AuthorityRole; readonly accountId?: string }): Promise<void> {
+    await this.#authority([{ relation: 'admit', principalHex: params.principalHex, role: params.role, ...(params.accountId !== undefined ? { accountId: params.accountId } : {}) }])
+    await this.#deliverKeys()
+  }
+
+  /**
+   * Remove a device and start the next epoch of every key group in the same fact, sealed to every
+   * remaining member whose wrap key is on-log: the removed device reads nothing written after.
+   */
+  async removeMember(principalHex: string): Promise<void> {
+    const at = this.session.authority?.latest()
+    if (at === undefined) throw new Error('SESSION_NOT_SYNCED')
+    const recipients = this.members().filter(m => m.principalHex !== principalHex && m.capabilities.includes('read') && m.wrapKey)
+    const assertions: AuthorityAssertion[] = [{ relation: 'revoke_device', principalHex }]
+    const lockboxes: GroupLockbox[] = []
+    const started: { group: string; epoch: number; key: Uint8Array }[] = []
+    for (const [group, g] of at.registers.groups) {
+      const epoch = g.currentEpoch + 1
+      const key = generateEpochKey()
+      const hidden = (g.pseudonyms.get(g.currentEpoch)?.size ?? 0) > 0
+      const seeds = new Map(recipients.map(r => [r.principalHex, hidden ? createPseudonym() : null]))
+      const spec = groupEpoch(group, key, epoch, [...seeds.values()].flatMap(p => (p === null ? [] : [p.publicKey])))
+      assertions.push({ relation: 'group_epoch', ...spec })
+      for (const r of recipients) {
+        const pseudonym = seeds.get(r.principalHex)
+        lockboxes.push(await sealGroupLockbox({
+          logId: this.logId, group, epoch, epochKey: key,
+          recipientPublicKeyHex: r.principalHex,
+          recipientWrapPublicKey: hexToBytes(at.registers.wrapKeys.get(r.principalHex)!),
+          ...(pseudonym ? { pseudonymSeed: pseudonym.seed } : {}),
+        }))
+      }
+      started.push({ group, epoch, key })
+    }
+    await this.#authority(assertions, lockboxes)
+    for (const s of started) this.session.setGroupKey(s.group, s.epoch, s.key)
+  }
+
+  /** Publish this device's wrap key once it is a member, so others can seal group keys to it. */
+  async #ensureWrapKey(): Promise<void> {
+    const at = this.session.authority?.latest()
+    if (at === undefined || !this.isReader()) return
+    const mine = bytesToHex(this.identity.wrapPublicKey)
+    if (at.registers.wrapKeys.get(this.publicKeyHex) === mine) return
+    await this.#authority([{ relation: 'wrap_key', wrapKeyHex: mine }])
+  }
+
+  readonly #delivered = new Set<string>()
+
+  /** As a member who may admit: seal each group's current key to members who have none yet. */
+  async #deliverKeys(): Promise<void> {
+    const at = this.session.authority?.latest()
+    if (at === undefined || !this.can('admit')) return
+    const members = this.members().filter(m => m.capabilities.includes('read') && m.wrapKey && m.principalHex !== this.publicKeyHex)
+    const lockboxes: GroupLockbox[] = []
+    for (const [group, g] of at.registers.groups) {
+      const key = this.session.getGroupKey(group, g.currentEpoch)
+      if (key === null || key.epoch !== g.currentEpoch) continue
+      for (const m of members) {
+        const id = `${group}@${g.currentEpoch}:${m.principalHex}:${at.registers.wrapKeys.get(m.principalHex)!.slice(0, 16)}`
+        if (this.#delivered.has(id)) continue
+        const held = await this.session.host!.fetchLockbox(this.logId, group, g.currentEpoch, m.principalHex)
+        if (held === null) {
+          lockboxes.push(await sealGroupLockbox({
+            logId: this.logId, group, epoch: g.currentEpoch, epochKey: key.key,
+            recipientPublicKeyHex: m.principalHex,
+            recipientWrapPublicKey: hexToBytes(at.registers.wrapKeys.get(m.principalHex)!),
+          }))
+        }
+        this.#delivered.add(id)
+      }
+    }
+    await this.session.storeLockboxes(lockboxes)
+  }
+
   // --- sync and status ---
 
   get status(): LogApplicationStatus {
@@ -334,6 +458,10 @@ export class LogApplicationSession {
         this.#needsBoot = false
       }
       const res = await this.session.syncWithHost()
+      await this.#ensureWrapKey()
+      await this.#deliverKeys()
+      // Keys that arrived let the next pass read and send what waited for them
+      if ((await this.session.fetchGroupKeys()) > 0) this.#syncAgain = true
       this.#lastSyncAtMs = Date.now()
       this.#syncError = res.rejected.length > 0 ? `${res.rejected[0]!.code}${res.rejected[0]!.reason !== undefined ? `: ${res.rejected[0]!.reason}` : ''}` : null
     } catch (err) {

@@ -4491,6 +4491,33 @@ export class LogSession {
     }])
   }
 
+  /** Fetch and open this device's lockbox for each key group's current epoch it lacks; returns how many opened. */
+  async fetchGroupKeys(): Promise<number> {
+    const at = this.#authorityView?.latest()
+    if (at === undefined || !this.host) return 0
+    let opened = 0
+    for (const [group, g] of at.registers.groups) {
+      if (this.getGroupKey(group, g.currentEpoch)?.epoch === g.currentEpoch) continue
+      const lb = await this.host.fetchLockbox(this.logId, group, g.currentEpoch, this.identity.publicKeyHex)
+      if (lb === null) continue
+      try {
+        await this.#openLockbox(lb, group, g.currentEpoch)
+        opened += 1
+      } catch {
+        // Not openable by this device (a stale wrap key): an admin seals a new one
+      }
+    }
+    return opened
+  }
+
+  /** Store lockboxes of started epochs on the host (members sealing keys for other members). */
+  async storeLockboxes(lockboxes: readonly GroupLockbox[]): Promise<void> {
+    if (!this.host) throw new Error('SESSION_NO_HOST')
+    if (lockboxes.length === 0) return
+    const res = await this.host.storeLockboxes(this.logId, this.#request('store_lockboxes', this.logId, { lockboxes }))
+    if (!res.ok) throw new Error(`LOCKBOXES_REJECTED:${res.reason}`)
+  }
+
   /** Settle authority assertions signed by this session's identity, then fold them in. */
   async submitAuthority(assertions: readonly AuthorityAssertion[], options?: { readonly lockboxes?: readonly GroupLockbox[] }): Promise<AuthorityFactResult> {
     if (!this.host) throw new Error('SESSION_NO_HOST')
