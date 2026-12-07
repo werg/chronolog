@@ -1,4 +1,4 @@
-import { perfCount, sha256, sha256Sync } from '@chronolog/canonical'
+import { bytesToHex, perfCount, sha256, sha256Sync } from '@chronolog/canonical'
 import { ml_dsa65 } from '@noble/post-quantum/ml-dsa.js'
 
 import { concatBytes, utf8 } from './bytes.js'
@@ -140,11 +140,24 @@ export async function signMLDSA65(privateKey: SigningPrivateKey, message: Uint8A
   try { return privateKey.sign(message) }
   catch { throw new ProtocolError('INVALID_KEY', 'Unable to sign with ML-DSA-65 key') }
 }
+/**
+ * Expanded secret keys of the seeds this process signs with, held as long as the seed object is
+ * (a long-lived identity signs many times; expanding its key costs about a third of a signature).
+ * The digest notices a seed its owner wiped or rewrote: the stale expansion is wiped, never used.
+ */
+const expandedKeys = new WeakMap<Uint8Array, { readonly seedDigest: string; readonly secretKey: Uint8Array }>()
+function expandedSecretKey(seed: Uint8Array): Uint8Array {
+  const seedDigest = bytesToHex(sha256Sync(seed))
+  const held = expandedKeys.get(seed)
+  if (held !== undefined && held.seedDigest === seedDigest) return held.secretKey
+  held?.secretKey.fill(0)
+  const { secretKey } = ml_dsa65.keygen(seed)
+  expandedKeys.set(seed, { seedDigest, secretKey })
+  return secretKey
+}
 export function signMLDSA65Sync(seed: Uint8Array, message: Uint8Array): Uint8Array {
   protocolInvariant(seed.length === MLDSA65_SEED_BYTES, 'INVALID_KEY', 'ML-DSA-65 private seed must contain 32 bytes')
-  const { secretKey } = ml_dsa65.keygen(seed)
-  try { return Uint8Array.from(ml_dsa65.sign(message, secretKey, { context: signingContext })) }
-  finally { secretKey.fill(0) }
+  return Uint8Array.from(ml_dsa65.sign(message, expandedSecretKey(seed), { context: signingContext }))
 }
 export function mldsa65PublicKeyFromSeedSync(seed: Uint8Array): Uint8Array {
   protocolInvariant(seed.length === MLDSA65_SEED_BYTES, 'INVALID_KEY', 'ML-DSA-65 private seed must contain 32 bytes')

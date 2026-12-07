@@ -254,6 +254,16 @@ describe('sequencer takeover', () => {
     await expect(b.beginAdoption({ genesis: source, takeovers: [current] })).rejects.toThrow(/LOG_EXISTS/u)
   })
 
+  it('keeps the log frozen while a successor still pulls its state, however long that takes', async () => {
+    const { a, owner, admins, source } = await setup()
+    const page = await a.exportLog(exportRequest(source.logId, admins[0]!))
+    for (let i = 0; i < 2; i++) {
+      clock.ms += HANDOVER_FREEZE_MS - 60_000
+      await a.exportCasNodes(signHostRequest({ action: 'export_log', logId: source.logId, body: { hashes: page.roots.slice(0, 1) }, issuedAtMs: now(), signer: admins[0]! }))
+    }
+    await expect(admitPrincipal(a, source.logId, { admitter: owner, principalHex: createLogIdentity().publicKeyHex, role: 'reader' })).rejects.toThrow(/FROZEN/u)
+  })
+
   it('lets a standby take over alone only after the timed delay', async () => {
     const standby = service()
     const governor = createLogIdentity()
@@ -411,8 +421,15 @@ describe('sequencer takeover', () => {
     expect(largestBody).toBeLessThan(4 * 1024 * 1024)
 
     // Every entry made it, and the successor sequences and reconciles the log
+    const seen = new Set<number>()
+    for (let cursor = 0, more = true; more; ) {
+      const page = await to.api.pullAfter(genesis.logId, 'feed', cursor)
+      for (const e of page.entries) seen.add(e.position)
+      cursor = page.nextPosition
+      more = page.more
+    }
+    expect(seen.size).toBe(40)
     const pulled = await to.api.pullAfter(genesis.logId, 'feed', 0)
-    expect(pulled.entries).toHaveLength(40)
     expect(pulled.authorityStatement.epoch).toBe(2)
     const reader = new LogSession({
       logId: genesis.logId, identity: owner, host: to.api, domains: genesis.domains, programs: [notes],

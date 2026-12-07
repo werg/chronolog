@@ -415,14 +415,14 @@ export class DomainFoldEngine {
           can: (action, resource, pHex) =>
             params.authority.can(pHex ?? authorHex, action, resource, params.authorityPosition),
           readTopic: targetTopic => {
-            if (this.topics.has(targetTopic)) return this.#state.get(targetTopic)
+            if (this.topics.has(targetTopic)) return cloneTopicState(this.#state.get(targetTopic))
             // Flow rule + domain isolation (§3.3, §3.4):
             // Non-default domains read ONLY their own topics; default private domains also read public default.
             if (this.isDefaultDomain && params.publicDefaultState?.has(targetTopic)) {
               if (!flowRulePermitsRead(this.label, 'public')) {
                 throw new FlowRuleViolationError(`Cannot read ${targetTopic}`)
               }
-              return params.publicDefaultState.get(targetTopic)
+              return cloneTopicState(params.publicDefaultState.get(targetTopic))
             }
             throw new FlowRuleViolationError(`Domain ${this.domain} cannot read topic ${targetTopic}`)
           },
@@ -432,7 +432,9 @@ export class DomainFoldEngine {
           },
         }
 
-        const prevState = cloneTopicState(this.#state.get(part.topic))
+        // The reducer works on a copy, so the live state stays as it was until the command commits:
+        // rollback keeps it, and only user hooks (`verify`) need a copy of it.
+        const prevState = this.#state.get(part.topic)
         const prevBinding = this.#bindings.get(part.topic)
 
         let outcome: CommandOutcomeRecord
@@ -449,13 +451,13 @@ export class DomainFoldEngine {
             if (!nextProgram) throw new Error(`UPGRADE_PROGRAM_MISSING:${part.newProgramHash}`)
             meter.charge('jsTicks', 10)
             const migrated = nextProgram.migrate
-              ? nextProgram.migrate(prevState, part.migrationInput, ctx)
+              ? nextProgram.migrate(cloneTopicState(prevState), part.migrationInput, ctx)
               : prevState
             if (hasPathSeals) {
               const sealCheck = checkPathSeals(part.topic, prevState, migrated, this.#pathSeals)
               if (!sealCheck.ok) throw new Error(sealCheck.reason)
             }
-            if (nextProgram.verify && !nextProgram.verify(prevState, migrated, ctx)) {
+            if (nextProgram.verify && !nextProgram.verify(cloneTopicState(prevState), migrated, ctx)) {
               throw new Error(`UPGRADE_POSTCONDITION_FAILED:${part.topic}`)
             }
             // Commit binding and migrated state atomically!
@@ -474,12 +476,12 @@ export class DomainFoldEngine {
             const prog = progHash ? this.#programs.get(progHash) : undefined
             if (!prog) throw new Error(`TOPIC_PROGRAM_MISSING:${part.topic}`)
             meter.charge('jsTicks', 5)
-            const res = prog.reduce(prevState, part.command, part.input, ctx)
+            const res = prog.reduce(cloneTopicState(prevState), part.command, part.input, ctx)
             if (hasPathSeals) {
               const sealCheck = checkPathSeals(part.topic, prevState, res.state, this.#pathSeals)
               if (!sealCheck.ok) throw new Error(sealCheck.reason)
             }
-            if (prog.verify && !prog.verify(prevState, res.state, ctx)) {
+            if (prog.verify && !prog.verify(cloneTopicState(prevState), res.state, ctx)) {
               throw new Error(`POSTCONDITION_FAILED:${part.topic}`)
             }
             this.#state.set(part.topic, res.state)
@@ -552,6 +554,32 @@ export class DomainFoldEngine {
    * Supports BOTH `local` (possibly provisional, including unsynced offline writes for `simulate`/`forkSql`)
    * and `settled` cuts!
    */
+  /**
+   * An engine in exactly this one's state, to go on from separately (a settled prefix kept apart
+   * from the provisional facts applied on top of it). Topic states are shared: commands never
+   * change a state in place (a reducer gets a copy, and the result replaces the state), unless a
+   * fee policy might, in which case they are copied.
+   */
+  clone(): DomainFoldEngine {
+    const copy = new DomainFoldEngine({
+      domain: this.domain,
+      label: this.label,
+      isDefaultDomain: this.isDefaultDomain,
+      topics: [...this.topics],
+      costSchedule: this.#costSchedule,
+      ...(this.#feePolicy !== null ? { feePolicy: this.#feePolicy } : {}),
+      ...(this.#verificationMaxFuel !== undefined ? { verificationMaxFuel: this.#verificationMaxFuel } : {}),
+    })
+    for (const [hash, prog] of this.#programs) copy.#programs.set(hash, prog)
+    for (const [topic, hash] of this.#bindings) copy.#bindings.set(topic, hash)
+    for (const [topic, state] of this.#state) copy.#state.set(topic, this.#feePolicy !== null ? structuredClone(state) : state)
+    for (const [key, outcome] of this.#outcomes) copy.#outcomes.set(key, outcome)
+    copy.#effects.push(...this.#effects)
+    copy.#pathSeals.push(...this.#pathSeals)
+    copy.#settledHeight = this.#settledHeight
+    return copy
+  }
+
   fork(options: {
     readonly parentLogId: string
     readonly scope: ForkScope

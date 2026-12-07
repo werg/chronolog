@@ -413,6 +413,11 @@ export async function encryptFactForGroup(params: {
   return { ...unsigned, authorSignature: signMLDSA65Sync(params.authorSigningSeed, outer) }
 }
 
+function targetMatchesLog(target: FactTarget, logId: string): boolean {
+  if (target.kind === 'log' || target.kind === 'lineage') return target.logId === logId
+  return target.rootLogId === logId
+}
+
 export async function decryptFactFromGroup(
   envelope: EncryptedFactEnvelope,
   groupKey: Uint8Array,
@@ -445,6 +450,14 @@ export async function decryptFactFromGroup(
   }
   if (!equalBytes(encodeKernelCbor(fact.target), encodeKernelCbor(envelope.target))) {
     throw new Error('DECRYPTED_FACT_TARGET_MISMATCH')
+  }
+  if (envelope.outerNoticeHeader !== undefined) {
+    if (envelope.outerNoticeHeader.group !== envelope.label) {
+      throw new Error('DECRYPTED_FACT_NOTICE_GROUP_MISMATCH')
+    }
+    if (envelope.outerNoticeHeader.factHash !== computeFactId(fact)) {
+      throw new Error('DECRYPTED_FACT_NOTICE_HASH_MISMATCH')
+    }
   }
   return fact
 }
@@ -636,6 +649,12 @@ export interface BootResponse {
   readonly domainStatements: Readonly<Record<string, DomainSettlementStatement>>
   readonly bestCheckpoints: Readonly<Record<string, LadderCheckpoint | null>>
   readonly deltaEntries: Readonly<Record<string, readonly StoredLogEntry[]>>
+  /** The statements that settle each domain's `deltaEntries`. */
+  readonly deltaStatements: Readonly<Record<string, readonly DomainSettlementStatement[]>>
+  /** The position each domain's `deltaEntries` follow (a checkpoint's end, or the caller's known position). */
+  readonly deltaAfter: Readonly<Record<string, number>>
+  /** The service's clock when it answered, so a device with a wrong clock signs requests it accepts. */
+  readonly nowMs: number
   readonly groupEpochs: Readonly<Record<string, { readonly currentEpoch: number; readonly minWriteEpoch: number }>>
   readonly lockboxes: readonly GroupLockbox[]
 }
@@ -872,6 +891,35 @@ export const MAX_FORK_RETAINED_ROOTS = 1024
 
 /** How far a signed service request's `issuedAtMs` may be from the service clock. */
 export const REQUEST_FRESHNESS_MS = 5 * 60_000
+/** Entries one `pullAfter` page carries at most: a reader pages through a long domain. */
+export const PULL_PAGE_ENTRIES = 1024
+/** Entries per domain a boot carries at most; the session pulls the rest page by page. */
+export const BOOT_DELTA_ENTRIES = 256
+/** Facts one `submitEntries` call sequences at most, under one statement. */
+export const SUBMIT_BATCH_ENTRIES = 256
+/**
+ * Wire bytes a session puts in one `submitEntries` call (half a hosted service's request body
+ * limit), and a page of entries carries before it finishes its last statement (so a page is at
+ * most twice this, plus one entry).
+ */
+export const LOG_BATCH_BYTES = 2 * 1024 * 1024
+
+/** A fact admitted to a batch, waiting for its position and the batch's statement. */
+interface PendingEntry {
+  readonly pendingIndex: number
+  readonly factId: string
+  readonly label: FactLabel
+  readonly authorTime: number
+  readonly senderHex: string
+  readonly outerNoticeHeader: OuterNoticeHeader | undefined
+  readonly publicFact?: SignedFact
+  readonly encryptedEnvelope?: EncryptedFactEnvelope
+}
+
+/** An entry's leaf in its statement's delta tree: anyone holding the entries recomputes the root. */
+function deltaEntryOf(e: Pick<StoredLogEntry, 'position' | 'factId' | 'label' | 'authorTime'>): { key: Uint8Array; value: Uint8Array } {
+  return { key: utf8(e.factId), value: encodeKernelCbor({ position: e.position, factId: e.factId, label: e.label, authorTime: e.authorTime }) }
+}
 
 /** One epoch of a key group as its `group_epoch` fact names it: public values derived from the epoch key. */
 export interface GroupEpochSpec {
@@ -1095,6 +1143,10 @@ export class LogService {
 
   /** Logs loaded from the store, by id. */
   readonly #logs = new Map<string, HostLogState>()
+  /** Per log being exported: the CAS nodes a successor may be sent (its roots, and links of nodes sent). */
+  readonly #exportableNodes = new Map<string, Set<string>>()
+  /** Logs whose exportable set holds the whole closure of their roots. */
+  readonly #exportableComplete = new Set<string>()
   /** The writes of the call in progress, committed together when it returns. */
   #tx: Map<string, Uint8Array | null> | null = null
   #queue: Promise<unknown> = Promise.resolve()
@@ -1336,6 +1388,44 @@ export class LogService {
     const out: StoredLogEntry[] = []
     for (const e of await this.#getMany<StoredLogEntry>(keys)) if (e !== null) out.push(e)
     return out
+  }
+
+  /**
+   * Entries after `afterPosition` in whole statements: from the start of the statement holding the
+   * next position, up to `limit` and on to the end of the last statement reached, so a reader holds
+   * every entry of each statement it gets and can recompute its delta root. Returns where they start.
+   */
+  async #statementEntriesAfter(
+    log: HostLogState,
+    domain: string,
+    afterPosition: number,
+    limit: number,
+  ): Promise<{ readonly after: number; readonly entries: StoredLogEntry[] }> {
+    const logId = log.genesis.logId
+    let after = Math.max(0, Math.floor(afterPosition))
+    const next = await this.#get<StoredLogEntry>(LogStoreKeys.entry(logId, domain, after + 1))
+    if (next !== null) {
+      const holder = await this.#statementAt(log, domain, next.statementHeight)
+      if (holder !== null) after = Math.min(after, holder.from - 1)
+    }
+    const entries: StoredLogEntry[] = []
+    let bytes = 0
+    for (let from = after; entries.length < limit && bytes < LOG_BATCH_BYTES; ) {
+      const chunk = await this.#entriesAfter(log, domain, from, Math.min(64, limit - entries.length))
+      if (chunk.length === 0) break
+      for (const e of chunk) {
+        if (entries.length > 0 && bytes >= LOG_BATCH_BYTES) break
+        entries.push(e)
+        bytes += encodeLogWire(e).length
+      }
+      from = entries[entries.length - 1]!.position
+    }
+    const last = entries.at(-1)
+    if (last !== undefined) {
+      const holder = await this.#statementAt(log, domain, last.statementHeight)
+      if (holder !== null && holder.to > last.position) entries.push(...(await this.#entriesAfter(log, domain, last.position, holder.to - last.position)))
+    }
+    return { after, entries }
   }
 
   async #entryByFactId(log: HostLogState, domain: string, factId: string): Promise<StoredLogEntry | null> {
@@ -1602,6 +1692,17 @@ export class LogService {
       const checked = await this.#checkRequest(log, request, 'store_lockboxes', 'read')
       if (!checked.ok) return checked
       const lockboxes = request.body.lockboxes
+      const canDistribute =
+        log.authorityEval.queryCan(vString(checked.signerHex), vString('admit'), vString(logId)).allowed ||
+        log.authorityEval.queryCan(vString(checked.signerHex), vString('admin'), vString(logId)).allowed
+      for (const lb of lockboxes) {
+        if (typeof lb?.recipientHex !== 'string' || !/^[0-9a-f]{3904}$/u.test(lb.recipientHex)) {
+          return { ok: false, reason: 'LOCKBOX_RECIPIENT_INVALID' }
+        }
+        if (!canDistribute && lb.recipientHex !== checked.signerHex) {
+          return { ok: false, reason: 'LOCKBOX_UNAUTHORIZED_RECIPIENT' }
+        }
+      }
       const ok = await this.#checkLockboxes(log, log.authority, lockboxes)
       if (!ok.ok) return ok
       for (const lb of lockboxes) this.#putLockbox(log, lb)
@@ -1693,6 +1794,11 @@ export class LogService {
         })
       }
     }
+    // Commit complete authority registers so handover adoption verifies accountRoles, accounts, imports & badNotices.
+    prollyEntries.push({
+      key: utf8('authority:registers'),
+      value: encodeKernelCbor(registers.toRecord()),
+    })
     return buildProllyTree(this.cas, prollyEntries, { keyMode: 'hash-keyed', domain: 'authority:can' })
   }
 
@@ -1970,6 +2076,8 @@ export class LogService {
       const domainStatements: Record<string, DomainSettlementStatement> = { authority: authStmt }
       const bestCheckpoints: Record<string, LadderCheckpoint | null> = {}
       const deltaEntries: Record<string, readonly StoredLogEntry[]> = {}
+      const deltaAfter: Record<string, number> = {}
+      const deltaStatements: Record<string, readonly DomainSettlementStatement[]> = {}
 
       for (const [dName, dom] of log.domains.entries()) {
         if (dName === AUTHORITY_DOMAIN) continue
@@ -1990,7 +2098,12 @@ export class LogService {
 
         const knownPos = request.knownPositions?.[dName] ?? 0
         const cpStmt = bestCp !== null ? await this.#statementAt(log, dName, bestCp.height) : null
-        deltaEntries[dName] = await this.#entriesAfter(log, dName, Math.max(knownPos, cpStmt?.to ?? 0))
+        const delta = await this.#statementEntriesAfter(log, dName, Math.max(knownPos, cpStmt?.to ?? 0), BOOT_DELTA_ENTRIES)
+        deltaAfter[dName] = delta.after
+        deltaEntries[dName] = delta.entries
+        const heights = [...new Set(delta.entries.map(e => e.statementHeight))]
+        deltaStatements[dName] = (await this.#getMany<DomainSettlementStatement>(heights.map(h => LogStoreKeys.statement(request.logId, dName, h))))
+          .filter((st): st is DomainSettlementStatement => st !== null)
       }
 
       return {
@@ -2005,6 +2118,9 @@ export class LogService {
         domainStatements,
         bestCheckpoints,
         deltaEntries,
+        deltaAfter,
+        deltaStatements,
+        nowMs: this.#now(),
         groupEpochs,
         lockboxes: authenticated && principalHex !== null ? await this.#lockboxesFor(log, principalHex) : [],
       }
@@ -2034,22 +2150,57 @@ export class LogService {
       readonly encryptedEnvelope?: EncryptedFactEnvelope
     },
   ): Promise<SubmitEntryResult> {
-    return this.#run(() => this.#submitEntry(logId, params))
+    return this.#run(async () => (await this.#submitEntries(logId, params.domain, [params]))[0]!)
   }
 
-  async #submitEntry(
+  /** Sequence up to `SUBMIT_BATCH_ENTRIES` facts of one domain under one statement; a result per item. */
+  submitEntries(
     logId: string,
+    params: {
+      readonly domain: string
+      readonly items: readonly { readonly publicFact?: SignedFact; readonly encryptedEnvelope?: EncryptedFactEnvelope }[]
+    },
+  ): Promise<readonly SubmitEntryResult[]> {
+    return this.#run(() => this.#submitEntries(logId, params.domain, params.items))
+  }
+
+  /**
+   * Sequence a batch of one domain's facts under one statement: each item is checked on its own
+   * (an item refused leaves the others), and the accepted ones share one delta tree and one
+   * signed statement, so a client pushing its outbox costs the service one signature, not one per fact.
+   */
+  async #submitEntries(
+    logId: string,
+    domain: string,
+    items: readonly { readonly publicFact?: SignedFact; readonly encryptedEnvelope?: EncryptedFactEnvelope }[],
+  ): Promise<SubmitEntryResult[]> {
+    const log = this.#logs.get(logId) ?? (await this.#load(logId))
+    if (!log || log.deleted) return items.map(() => ({ ok: false, code: 'UNKNOWN_LOG', reason: `Log ${logId} not found` }))
+    const dom = log.domains.get(domain)
+    if (!dom || domain === AUTHORITY_DOMAIN) return items.map(() => ({ ok: false, code: 'UNKNOWN_DOMAIN', reason: `Domain ${domain} not found` }))
+    this.#assertSequencer(log)
+    if (items.length > SUBMIT_BATCH_ENTRIES) throw new Error(`SUBMIT_BATCH_TOO_LARGE: at most ${SUBMIT_BATCH_ENTRIES} entries`)
+    const batch = new Map<string, PendingEntry>()
+    const admitted: (SubmitEntryResult | PendingEntry)[] = []
+    for (const item of items) admitted.push(await this.#admitEntry(log, logId, dom, { domain, ...item }, batch))
+    const pending = [...batch.values()]
+    if (pending.length === 0) return admitted as SubmitEntryResult[]
+    const { entries, statement } = await this.#commitEntries(log, logId, dom, domain, pending)
+    return admitted.map(a => ('pendingIndex' in a ? { ok: true as const, entry: entries[a.pendingIndex]!, statement } : a))
+  }
+
+  /** Check one fact for a batch: a refusal, an entry already sequenced, or one to sequence now. */
+  async #admitEntry(
+    log: HostLogState,
+    logId: string,
+    dom: HostDomainRuntime,
     params: {
       readonly domain: string
       readonly publicFact?: SignedFact
       readonly encryptedEnvelope?: EncryptedFactEnvelope
     },
-  ): Promise<SubmitEntryResult> {
-    const log = this.#logs.get(logId) ?? (await this.#load(logId))
-    if (!log || log.deleted) return { ok: false, code: 'UNKNOWN_LOG', reason: `Log ${logId} not found` }
-    const dom = log.domains.get(params.domain)
-    if (!dom || params.domain === AUTHORITY_DOMAIN) return { ok: false, code: 'UNKNOWN_DOMAIN', reason: `Domain ${params.domain} not found` }
-    this.#assertSequencer(log)
+    batch: Map<string, PendingEntry>,
+  ): Promise<SubmitEntryResult | PendingEntry> {
 
     let factId: string
     let authorTime: number
@@ -2059,6 +2210,9 @@ export class LogService {
     let hiddenPseudonym: string | null = null
 
     if (params.publicFact !== undefined) {
+      if (!targetMatchesLog(params.publicFact.target, logId)) {
+        return { ok: false, code: 'UNAUTHORIZED', reason: 'SignedFact target does not match this log' }
+      }
       if (!verifySignedFact(params.publicFact)) {
         return { ok: false, code: 'INVALID_SIGNATURE', reason: 'SignedFact ML-DSA-65 verification failed' }
       }
@@ -2069,6 +2223,9 @@ export class LogService {
       outerNoticeHeader = params.publicFact.outerNoticeHeader
     } else if (params.encryptedEnvelope !== undefined) {
       const env = params.encryptedEnvelope
+      if (!targetMatchesLog(env.target, logId)) {
+        return { ok: false, code: 'UNAUTHORIZED', reason: 'EncryptedFactEnvelope target does not match this log' }
+      }
       label = env.label
       const epochs = log.authority.groups.get(env.label)
       if (epochs === undefined || !epochs.commitments.has(env.epoch)) {
@@ -2103,6 +2260,9 @@ export class LogService {
         if (env.outerNoticeHeader.epoch !== env.epoch) {
           return { ok: false, code: 'INVALID_SIGNATURE', reason: 'OuterNoticeHeader epoch does not match envelope epoch' }
         }
+        if (env.outerNoticeHeader.group !== env.label) {
+          return { ok: false, code: 'INVALID_SIGNATURE', reason: 'OuterNoticeHeader group does not match envelope label' }
+        }
         outerNoticeHeader = env.outerNoticeHeader
         factId = env.outerNoticeHeader.factHash
       } else {
@@ -2126,6 +2286,8 @@ export class LogService {
     }
 
     // Deduplicate idempotent retries BEFORE charging the ingress rate limit!
+    const inBatch = batch.get(factId)
+    if (inBatch !== undefined) return inBatch
     const existing = await this.#entryByFactId(log, params.domain, factId)
     if (existing !== null) {
       return { ok: true, entry: existing, statement: (await this.#statementAt(log, params.domain, existing.statementHeight))! }
@@ -2156,29 +2318,48 @@ export class LogService {
       this.#put(LogStoreKeys.ingress(logId), log.ingressEvents)
     }
 
-    const position = dom.nextPosition++
-    const prevStmt = dom.tip!
-    const nextHeight = prevStmt.height + 1
-
-    const entry: StoredLogEntry = {
-      position,
-      domain: params.domain,
-      label,
+    const pendingEntry: PendingEntry = {
+      pendingIndex: batch.size,
       factId,
+      label,
       authorTime,
-      statementHeight: nextHeight,
+      senderHex,
+      outerNoticeHeader,
       ...(params.publicFact !== undefined ? { publicFact: params.publicFact } : {}),
       ...(params.encryptedEnvelope !== undefined ? { encryptedEnvelope: params.encryptedEnvelope } : {}),
     }
+    batch.set(factId, pendingEntry)
+    return pendingEntry
+  }
 
-    const deltaRoot = await buildProllyTree(
-      this.cas,
-      [{ key: utf8(factId), value: encodeKernelCbor({ position, factId, label, authorTime }) }],
-      { keyMode: 'hash-keyed', domain: `delta:${params.domain}` },
-    )
+  async #commitEntries(
+    log: HostLogState,
+    logId: string,
+    dom: HostDomainRuntime,
+    domain: string,
+    pending: readonly PendingEntry[],
+  ): Promise<{ readonly entries: readonly StoredLogEntry[]; readonly statement: DomainSettlementStatement }> {
+    const nowMs = this.#tick(log)
+    const first = dom.nextPosition
+    dom.nextPosition += pending.length
+    const prevStmt = dom.tip!
+    const nextHeight = prevStmt.height + 1
+    const entries: StoredLogEntry[] = pending.map((p, i) => ({
+      position: first + i,
+      domain,
+      label: p.label,
+      factId: p.factId,
+      authorTime: p.authorTime,
+      statementHeight: nextHeight,
+      ...(p.publicFact !== undefined ? { publicFact: p.publicFact } : {}),
+      ...(p.encryptedEnvelope !== undefined ? { encryptedEnvelope: p.encryptedEnvelope } : {}),
+    }))
+    const deltaRoot = await buildProllyTree(this.cas, entries.map(deltaEntryOf), { keyMode: 'hash-keyed', domain: `delta:${domain}` })
     await this.#retain(logId, [deltaRoot])
-
-    const authStmt = log.domains.get(AUTHORITY_DOMAIN)!.tip!
+    let authStmt = log.domains.get(AUTHORITY_DOMAIN)!.tip!
+    if (nowMs - authStmt.time > dom.tracker.contract.maxLinkLagMs) {
+      authStmt = (await this.#commitAuthorityHeight(log, nowMs, [])).statement
+    }
     const links: CommittedDependencyLinks = {
       authorityHeight: authStmt.height,
       authorityStatementHash: computeStatementHash(authStmt),
@@ -2189,26 +2370,27 @@ export class LogService {
     const stmt = this.#sign({
       v: 1,
       log: logId,
-      domain: params.domain,
+      domain,
       contract: dom.tracker.contract.contractId,
       epoch: dom.tracker.contract.epoch,
       height: nextHeight,
       predecessor: computeStatementHash(prevStmt),
-      from: position,
-      to: position,
+      from: first,
+      to: first + entries.length - 1,
       throughMs: Math.max(0, nowMs - watermarkLag),
       delta: deltaRoot,
       time: nowMs,
       links,
       recoveryFence: dom.tracker.recoveryFence,
     })
-    await this.#appendEntry(log, entry)
-    this.#appendStatement(log, params.domain, stmt, { linkedAuthorityTimeMs: authStmt.time })
+    for (const entry of entries) await this.#appendEntry(log, entry)
+    this.#appendStatement(log, domain, stmt, { linkedAuthorityTimeMs: authStmt.time })
 
     // Deliver Layer-1 position wakeups & Layer-2 opaque tag notices (§9.2)
-    await this.#dispatchNoticesForEntry(log, entry, outerNoticeHeader, senderHex, nowMs)
-
-    return { ok: true, entry, statement: stmt }
+    for (const [i, entry] of entries.entries()) {
+      await this.#dispatchNoticesForEntry(log, entry, pending[i]!.outerNoticeHeader, pending[i]!.senderHex, nowMs)
+    }
+    return { entries, statement: stmt }
   }
 
   getLatestCheckpoint(logId: string, domain: string): Promise<LadderCheckpoint | null> {
@@ -2265,6 +2447,29 @@ export class LogService {
     })
   }
 
+  /** A domain's settlement statement at `height`, read by key (a checkpoint claim signs over it). */
+  getStatement(
+    logId: string,
+    domain: string,
+    height: number,
+    options?: {
+      /** Required for a non-public domain: a signed `pull` request by a reader of the log. */
+      readonly reader?: SignedHostRequest<{ readonly domain: string }>
+    },
+  ): Promise<DomainSettlementStatement | null> {
+    return this.#run(async () => {
+      const log = await this.#getLog(logId)
+      const dom = log.domains.get(domain)
+      if (!dom) throw new Error(`UNKNOWN_DOMAIN:${domain}`)
+      if (dom.spec.label !== 'public') {
+        if (options?.reader === undefined || options.reader.body.domain !== domain) throw new Error('PULL_UNAUTHORIZED')
+        const checked = await this.#checkRequest(log, options.reader, 'pull', 'read')
+        if (!checked.ok) throw new Error(`PULL_UNAUTHORIZED:${checked.reason}`)
+      }
+      return this.#statementAt(log, domain, height)
+    })
+  }
+
   /** Sequenced catch-up: O(new facts) cursor pagination with settlement statements & delta roots (§11.1). */
   pullAfter(
     logId: string,
@@ -2278,6 +2483,10 @@ export class LogService {
   ): Promise<{
     readonly entries: readonly StoredLogEntry[]
     readonly nextPosition: number
+    /** Entries remain past `nextPosition`: pull again from there. */
+    readonly more: boolean
+    /** The log's takeovers, so a reader checks statements of every sequencer it has had. */
+    readonly takeovers: readonly SequencerTakeover[]
     readonly statements: readonly DomainSettlementStatement[]
     readonly deltaRoots: readonly string[]
     readonly authorityStatement: DomainSettlementStatement
@@ -2291,17 +2500,20 @@ export class LogService {
       if (dom.spec.label !== 'public') {
         if (options?.reader === undefined || options.reader.body.domain !== domain) throw new Error('PULL_UNAUTHORIZED')
         const checked = await this.#checkRequest(log, options.reader, 'pull', 'read')
-        if (!checked.ok) throw new Error('PULL_UNAUTHORIZED', { cause: checked.reason })
+        if (!checked.ok) throw new Error(`PULL_UNAUTHORIZED:${checked.reason}`)
       }
 
-      const entries = await this.#entriesAfter(log, domain, afterPosition, options?.limit)
-      const nextPosition = entries.length > 0 ? entries[entries.length - 1]!.position : afterPosition
+      const limit = Math.max(1, Math.min(PULL_PAGE_ENTRIES, Math.floor(options?.limit ?? PULL_PAGE_ENTRIES)))
+      const { entries } = await this.#statementEntriesAfter(log, domain, afterPosition, limit)
+      const nextPosition = entries.length > 0 ? Math.max(afterPosition, entries[entries.length - 1]!.position) : afterPosition
       const heights = [...new Set(entries.map(e => e.statementHeight))]
       const statements = (await this.#getMany<DomainSettlementStatement>(heights.map(h => LogStoreKeys.statement(logId, domain, h))))
         .filter((s): s is DomainSettlementStatement => s !== null)
       return {
         entries,
         nextPosition,
+        more: nextPosition < dom.nextPosition - 1,
+        takeovers: log.takeovers,
         statements,
         deltaRoots: statements.map(s => s.delta),
         authorityStatement: log.domains.get(AUTHORITY_DOMAIN)!.tip!,
@@ -2335,7 +2547,7 @@ export class LogService {
       if (dom.spec.label !== 'public') {
         if (options?.reader === undefined || options.reader.body.domain !== domain) throw new Error('PULL_UNAUTHORIZED')
         const checked = await this.#checkRequest(log, options.reader, 'pull', 'read')
-        if (!checked.ok) throw new Error('PULL_UNAUTHORIZED', { cause: checked.reason })
+        if (!checked.ok) throw new Error(`PULL_UNAUTHORIZED:${checked.reason}`)
       }
       return this.#negentropy(logId, domain).reconcile(incoming)
     })
@@ -2357,7 +2569,7 @@ export class LogService {
       if (dom.spec.label !== 'public') {
         if (options?.reader === undefined || options.reader.body.domain !== domain) throw new Error('PULL_UNAUTHORIZED')
         const checked = await this.#checkRequest(log, options.reader, 'pull', 'read')
-        if (!checked.ok) throw new Error('PULL_UNAUTHORIZED', { cause: checked.reason })
+        if (!checked.ok) throw new Error(`PULL_UNAUTHORIZED:${checked.reason}`)
       }
       const out: StoredLogEntry[] = []
       for (const id of factIds) {
@@ -2558,7 +2770,10 @@ export class LogService {
       // Advance the domain statement to anchor this settled exported cut
       const prevStmt = dom.tip!
       const nextHeight = prevStmt.height + 1
-      const authStmt = log.domains.get(AUTHORITY_DOMAIN)!.tip!
+      let authStmt = log.domains.get(AUTHORITY_DOMAIN)!.tip!
+      if (nowMs - authStmt.time > dom.tracker.contract.maxLinkLagMs) {
+        authStmt = (await this.#commitAuthorityHeight(log, nowMs, [])).statement
+      }
       const stmt = this.#sign({
         v: 1,
         log: logId,
@@ -2693,7 +2908,7 @@ export class LogService {
         throw new Error('TAKEOVERS_DIVERGE: the chain does not extend the takeovers this service holds')
       }
       if (takeovers.length > held.length) {
-        log.chain = sequencerChainOf(log.genesis, takeovers)
+        log.chain = sequencerChainOf(log.genesis, takeovers, { nowMs: this.#now() })
         log.takeovers = takeovers
         this.#saveMeta(log)
       }
@@ -2728,6 +2943,9 @@ export class LogService {
     return this.#run(async () => {
       const logId = request.logId
       const log = await this.#getLog(logId)
+      if (request.body !== null && typeof request.body === 'object' && 'hashes' in request.body) {
+        throw new Error('EXPORT_LOG_INVALID: exportCasNodes requests cannot be replayed to exportLog')
+      }
       await this.#authorizeExport(log, request)
       const anchor = log.domains.get(AUTHORITY_DOMAIN)!.tip!
       const anchorHash = computeStatementHash(anchor)
@@ -2740,6 +2958,11 @@ export class LogService {
       }
       log.frozen = { anchorHash, until: this.#now() + HANDOVER_FREEZE_MS }
       this.#saveMeta(log)
+      if (after === undefined) {
+        // A new export: its roots are read afresh when the successor starts on the state
+        this.#exportableNodes.delete(logId)
+        this.#exportableComplete.delete(logId)
+      }
 
       // Records in key order from `after`, up to a page of bytes (at least one record)
       const prefix = LogStoreKeys.log(logId)
@@ -2791,11 +3014,36 @@ export class LogService {
       if (!Array.isArray(hashes) || hashes.length > 4096 || !hashes.every((h): h is string => typeof h === 'string')) {
         throw new Error('EXPORT_CAS_INVALID')
       }
+      // The walk of a large state can outlast a freeze: each batch keeps the export's freeze on
+      if (log.frozen !== null && log.frozen.until > this.#now()) {
+        log.frozen = { anchorHash: log.frozen.anchorHash, until: this.#now() + HANDOVER_FREEZE_MS }
+        this.#saveMeta(log)
+      }
+      // Only nodes of this log's state go out. A successor walks down from the retained roots, so
+      // what it asks for is a root or a link of a node it was sent: the set grows as nodes go out,
+      // O(1) a hash. Only a service restarted mid-walk computes the whole closure, once.
+      let allowedHashes = this.#exportableNodes.get(request.logId)
+      if (allowedHashes === undefined) {
+        const retainedRoots = (await this.#scan(LogStoreKeys.logRoots(request.logId)))
+          .map(e => e.key.slice(LogStoreKeys.logRoots(request.logId).length))
+        allowedHashes = new Set(retainedRoots)
+        this.#exportableNodes.set(request.logId, allowedHashes)
+      }
+      if (hashes.some(h => !allowedHashes.has(h)) && !this.#exportableComplete.has(request.logId)) {
+        const retainedRoots = (await this.#scan(LogStoreKeys.logRoots(request.logId)))
+          .map(e => e.key.slice(LogStoreKeys.logRoots(request.logId).length))
+        for (const h of await this.cas.reachable(retainedRoots)) allowedHashes.add(h)
+        this.#exportableComplete.add(request.logId)
+      }
       const out: TransferredCasNode[] = []
       const absent: string[] = []
       let bytes = 0
       for (const hash of hashes) {
         if (!/^[0-9a-f]{64}$/u.test(hash)) throw new Error('EXPORT_CAS_INVALID')
+        if (!allowedHashes.has(hash)) {
+          absent.push(hash)
+          continue
+        }
         const encoded = await this.cas.getRaw(hash)
         if (encoded === null) {
           absent.push(hash)
@@ -2803,6 +3051,7 @@ export class LogService {
         }
         if (out.length > 0 && bytes + encoded.byteLength > HANDOVER_PAGE_BYTES) break
         const partition = (await this.store.get(`cas/pub/${hash}`)) !== null ? 'public' : 'private'
+        for (const link of decodeCasNode(encoded).links) allowedHashes.add(link)
         out.push({ hash, encoded, partition })
         bytes += encoded.byteLength
       }
@@ -2892,7 +3141,7 @@ export class LogService {
   ): Promise<DomainLogGenesis> {
     return this.#run(async () => {
       const { genesis, takeovers } = await this.#staging(logId)
-      const chain = sequencerChainOf(genesis, takeovers)
+      const chain = sequencerChainOf(genesis, takeovers, { nowMs: this.#now() })
       const takeover = takeovers[takeovers.length - 1]!
       const prior = sequencerChainOf(genesis, takeovers.slice(0, -1))
       const tips = domainTipsOf(takeover.statement)!
@@ -3110,6 +3359,8 @@ export const LOG_SERVICE_METHODS = [
   'getLatestCheckpoint',
   'publishCheckpoint',
   'pullAfter',
+  'getStatement',
+  'submitEntries',
   'reconcileUnsequenced',
   'getEntriesByFactIds',
   'registerSubscription',
@@ -3245,9 +3496,8 @@ export async function publishCheckpointClaim(
           issuedAtMs: (await service.info()).nowMs,
           signer: params.signer,
         })
-  const pulled = await service.pullAfter(logId, params.domain, 0, reader !== undefined ? { reader } : undefined)
-  const statement = pulled.statements.find(st => st.height === params.height)
-  if (statement === undefined) throw new Error(`UNKNOWN_HEIGHT:${params.height}`)
+  const statement = await service.getStatement(logId, params.domain, params.height, reader !== undefined ? { reader } : undefined)
+  if (statement === null) throw new Error(`UNKNOWN_HEIGHT:${params.height}`)
   const claim = signCheckpointClaim({ logId, domain: params.domain, statement, stateRoot: params.stateRoot, signer: params.signer })
   return service.publishCheckpoint(logId, { domain: params.domain, height: params.height, stateRoot: params.stateRoot, claim })
 }
@@ -3718,6 +3968,8 @@ interface PendingOutboxItem {
 
 interface SettledCommandRecord {
   readonly height: number
+  /** The entry's position: a statement settles a batch, in position order. */
+  readonly position: number
   readonly factId: string
   readonly fact: SignedFact
   readonly statementTimeMs: number
@@ -3745,6 +3997,8 @@ export class LogSession {
 
   readonly #domainSpecs = new Map<string, DomainSpec>()
   readonly #engines = new Map<string, DomainFoldEngine>()
+  /** Each domain's settled prefix, applied once: a sync applies only the records it added. */
+  readonly #settledEngines = new Map<string, { readonly engine: DomainFoldEngine; applied: number }>()
   readonly #initialBindings: Array<{ domain: string; topic: string; programHash: string; initialState: unknown }> = []
   readonly #programs = new Map<string, DomainProgram>()
   readonly #groupKeys = new Map<string, Map<number, Uint8Array>>() // group -> epoch -> key
@@ -3836,6 +4090,8 @@ export class LogSession {
     ) => boolean,
   ): void {
     this.#authorityChecker = checker
+    // Settled commands were decided by the old checker: replay them under the new one
+    this.#settledEngines.clear()
   }
 
   getEngine(domain: string): DomainFoldEngine {
@@ -3911,25 +4167,36 @@ export class LogSession {
   }> {
     if (!this.host) throw new Error('SESSION_NO_HOST')
     const wantAuth = options?.authenticated ?? true
-    const authProof = wantAuth
-      ? createBootAuthProof(
-          this.identity,
-          this.logId,
-          bytesToHex(globalThis.crypto.getRandomValues(new Uint8Array(12))),
-          this.#now(),
-        )
-      : undefined
-
     const knownPositions: Record<string, number> = {}
     for (const [d, pos] of this.#cursors.entries()) knownPositions[d] = pos
 
-    const response = await this.host.boot({
-      logId: this.logId,
-      ...(authProof !== undefined ? { authProof } : {}),
-      ...(options?.trustedClaimers !== undefined ? { trustedClaimers: options.trustedClaimers } : {}),
-      knownPositions,
-    })
+    const bootOnce = (): Promise<BootResponse> => {
+      const authProof = wantAuth
+        ? createBootAuthProof(
+            this.identity,
+            this.logId,
+            bytesToHex(globalThis.crypto.getRandomValues(new Uint8Array(12))),
+            this.#hostNow(),
+          )
+        : undefined
+      return this.host!.boot({
+        logId: this.logId,
+        ...(authProof !== undefined ? { authProof } : {}),
+        ...(options?.trustedClaimers !== undefined ? { trustedClaimers: options.trustedClaimers } : {}),
+        knownPositions,
+      })
+    }
+    let response: BootResponse
+    try {
+      response = await bootOnce()
+    } catch (err) {
+      // A device whose clock is off signs proofs the service finds stale: take its time and retry
+      if (!(err instanceof Error) || !err.message.startsWith('BOOT_AUTH_PROOF_STALE')) throw err
+      await this.#syncClock()
+      response = await bootOnce()
+    }
     this.#lastBootResponse = response
+    if (Number.isFinite(response.nowMs)) this.#skewMs = response.nowMs - this.#now()
 
     let principalProofVerified = false
     const rootBound =
@@ -3958,16 +4225,18 @@ export class LogSession {
     for (const [dName, entries] of Object.entries(response.deltaEntries)) {
       if (!this.#domainSpecs.has(dName)) continue
       if (entries.length === 0) continue
-      const stmt = response.domainStatements[dName]
-      let ingestedAny = false
-      for (const entry of entries) {
-        if (await this.#ingestStoredEntry(dName, entry, stmt, true)) {
-          ingestedAny = true
-        }
-      }
-      if (ingestedAny || stmt !== undefined) {
-        this.#rebuildDomainEngine(dName)
-      }
+      // Only entries whose statements check out are settled; the rest come again through sync
+      const settling = await this.#settlingStatements(dName, entries, response.deltaStatements?.[dName] ?? [], response.takeovers)
+      const settled = entries.filter(e => settling.has(e.statementHeight))
+      if (settled.length === 0) continue
+      // Deltas that go on from this session's own cursor (no checkpoint gap) move it on, up to the
+      // first entry not settled
+      const cursor = this.#cursors.get(dName) ?? 0
+      const firstUnsettled = entries.find(e => !settling.has(e.statementHeight))
+      const reached = firstUnsettled !== undefined ? firstUnsettled.position - 1 : entries[entries.length - 1]!.position
+      if ((response.deltaAfter?.[dName] ?? Infinity) <= cursor && reached > cursor) this.#cursors.set(dName, reached)
+      for (const entry of settled) await this.#ingestStoredEntry(dName, entry, settling.get(entry.statementHeight), true)
+      this.#rebuildDomainEngine(dName)
     }
 
     return { response, principalProofVerified, unwrappedLockboxCount }
@@ -4037,8 +4306,64 @@ export class LogSession {
   }
 
   /** Sign a service request as this session's principal. */
+  #genesis: DomainLogGenesis | null = null
+
+  /** The log's genesis, checked against its id (from the boot, else read once from the service). */
+  async #logGenesis(): Promise<DomainLogGenesis> {
+    if (this.#genesis !== null) return this.#genesis
+    const genesis = this.#lastBootResponse?.genesis ?? (await this.host!.genesisOf(this.logId))
+    if (genesis.logId !== this.logId || computeGenesisLogId(genesis) !== this.logId) throw new Error('SESSION_GENESIS_MISMATCH')
+    this.#genesis = genesis
+    return genesis
+  }
+
+  /**
+   * The statements of a page that settle its entries: each signed by the sequencer of its epoch
+   * (following the log's takeovers), and its delta root recomputed from the page's entries in its
+   * range. Entries without such a statement are not taken as settled.
+   */
+  async #settlingStatements(
+    domain: string,
+    entries: readonly StoredLogEntry[],
+    statements: readonly DomainSettlementStatement[],
+    takeovers: readonly SequencerTakeover[],
+  ): Promise<Map<number, DomainSettlementStatement>> {
+    const chain = sequencerChainOf(await this.#logGenesis(), takeovers)
+    const byHeight = new Map<number, StoredLogEntry[]>()
+    for (const e of entries) {
+      const list = byHeight.get(e.statementHeight) ?? []
+      list.push(e)
+      byHeight.set(e.statementHeight, list)
+    }
+    const out = new Map<number, DomainSettlementStatement>()
+    const scratch = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    for (const st of statements) {
+      const covered = byHeight.get(st.height)
+      if (covered === undefined || st.domain !== domain || !statementInChain(chain, st)) continue
+      if (covered.length !== st.to - st.from + 1 || covered.some(e => e.position < st.from || e.position > st.to || e.domain !== domain)) continue
+      const root = await buildProllyTree(scratch, covered.map(deltaEntryOf), { keyMode: 'hash-keyed', domain: `delta:${domain}` })
+      if (root === st.delta) out.set(st.height, st)
+    }
+    return out
+  }
+
+  /** How far the service's clock is ahead of this device's: requests are signed in its time. */
+  #skewMs = 0
+
+  #hostNow(): number {
+    return this.#now() + this.#skewMs
+  }
+
+  /** Learn the service's clock (after a request was refused as stale). */
+  async #syncClock(): Promise<void> {
+    if (!this.host) return
+    const sentAt = this.#now()
+    const info = await this.host.info()
+    this.#skewMs = info.nowMs - Math.round((sentAt + this.#now()) / 2)
+  }
+
   #request<B>(action: HostRequestAction, logId: string, body: B): SignedHostRequest<B> {
-    return signHostRequest({ action, logId, body, issuedAtMs: this.#now(), signer: this.identity })
+    return signHostRequest({ action, logId, body, issuedAtMs: this.#hostNow(), signer: this.identity })
   }
 
   #makeAuthorityOracle(foreignImports?: Readonly<Record<string, ForeignImportCutRef>>): AuthorityOracle {
@@ -4147,83 +4472,76 @@ export class LogSession {
     const rejected: Array<{ factId: string; code: string; reason?: string }> = []
 
     // 1. Flush offline outbox first so offline writes trigger rewrap retry if epoch rotated while offline
+    // Each domain's items go in order, a batch (one statement) at a time
     const remaining: PendingOutboxItem[] = []
-    while (this.#pendingOutbox.length > 0) {
-      const item = this.#pendingOutbox.shift()!
-      const spec = this.#domainSpecs.get(item.domain)!
-
-      if (spec.label === 'public') {
-        const res = await this.host.submitEntry(this.logId, {
-          domain: item.domain,
-          publicFact: item.fact,
+    const byDomain = new Map<string, PendingOutboxItem[]>()
+    for (const item of this.#pendingOutbox.splice(0)) {
+      const list = byDomain.get(item.domain) ?? []
+      list.push(item)
+      byDomain.set(item.domain, list)
+    }
+    const reject = (item: PendingOutboxItem, res: SubmitEntryResult & { ok: false }) =>
+      rejected.push({ factId: item.factId, code: res.code, ...('reason' in res ? { reason: res.reason } : {}) })
+    for (const [domain, items] of byDomain) {
+      const spec = this.#domainSpecs.get(domain)!
+      for (let at = 0; at < items.length; ) {
+        const chunk: { item: PendingOutboxItem; publicFact?: SignedFact; encryptedEnvelope?: EncryptedFactEnvelope }[] = []
+        let bytes = 0
+        for (; at < items.length && chunk.length < SUBMIT_BATCH_ENTRIES; at++) {
+          const item = items[at]!
+          // A batch stays well inside a request body: a large fact goes in a batch of its own
+          const size = encodeLogWire(item.fact).length
+          if (chunk.length > 0 && bytes + size > LOG_BATCH_BYTES) break
+          bytes += size
+          if (spec.label === 'public') {
+            chunk.push({ item, publicFact: item.fact })
+            continue
+          }
+          const epoch = item.authoredEpoch ?? this.getGroupKey(spec.label)?.epoch ?? 1
+          const key = this.getGroupKey(spec.label, epoch)?.key
+          if (!key) {
+            rejected.push({ factId: item.factId, code: 'MISSING_GROUP_KEY', reason: `No key for ${spec.label}@${epoch}` })
+            continue
+          }
+          chunk.push({ item, encryptedEnvelope: await this.#wrapFactForEpoch(item, spec.label, epoch, key) })
+        }
+        if (chunk.length === 0) continue
+        const results = await this.host.submitEntries(this.logId, {
+          domain,
+          items: chunk.map(c => (c.publicFact !== undefined ? { publicFact: c.publicFact } : { encryptedEnvelope: c.encryptedEnvelope! })),
         })
-        if (res.ok) {
-          pushedCount += 1
-          this.#recordSettledCommand(item.domain, item.fact, res.statement)
-        } else {
-          rejected.push({
-            factId: item.factId,
-            code: res.code,
-            ...('reason' in res ? { reason: res.reason } : {}),
+        for (const [i, res] of results.entries()) {
+          const item = chunk[i]!.item
+          if (res.ok) {
+            pushedCount += 1
+            this.#recordSettledCommand(domain, item.fact, res.statement, item.factId, res.entry.position)
+            continue
+          }
+          if (res.code !== 'EPOCH_ROTATION_REQUIRED' || spec.label === 'public') {
+            reject(item, res)
+            continue
+          }
+          // Honest offline writer: fetch the key of the epoch now required, rewrap the SAME signed fact, re-submit
+          const lb = await this.host.fetchLockbox(this.logId, spec.label, res.minWriteEpoch, this.identity.publicKeyHex)
+          if (!lb) {
+            rejected.push({ factId: item.factId, code: 'MEMBER_REMOVED_NO_KEY', reason: `No lockbox for epoch ${res.minWriteEpoch}` })
+            continue
+          }
+          const newKey = await this.#openLockbox(lb, spec.label, res.minWriteEpoch)
+          const retry = await this.host.submitEntry(this.logId, {
+            domain,
+            encryptedEnvelope: await this.#wrapFactForEpoch(item, spec.label, res.minWriteEpoch, newKey),
           })
+          if (retry.ok) {
+            pushedCount += 1
+            rewrappedCount += 1
+            this.#rewrappedTotal += 1
+            this.#recordSettledCommand(domain, item.fact, retry.statement, item.factId, retry.entry.position)
+          } else {
+            remaining.push(item)
+            rejected.push({ factId: item.factId, code: retry.code })
+          }
         }
-        continue
-      }
-
-      // Encrypted group label
-      const initialEpoch = item.authoredEpoch ?? this.getGroupKey(spec.label)?.epoch ?? 1
-      const initialKey = this.getGroupKey(spec.label, initialEpoch)?.key
-      if (!initialKey) {
-        rejected.push({ factId: item.factId, code: 'MISSING_GROUP_KEY', reason: `No key for ${spec.label}@${initialEpoch}` })
-        continue
-      }
-
-      const envelope = await this.#wrapFactForEpoch(item, spec.label, initialEpoch, initialKey)
-      const firstRes = await this.host.submitEntry(this.logId, {
-        domain: item.domain,
-        encryptedEnvelope: envelope,
-      })
-
-      if (firstRes.ok) {
-        pushedCount += 1
-        this.#recordSettledCommand(item.domain, item.fact, firstRes.statement)
-        continue
-      }
-
-      if (firstRes.code === 'EPOCH_ROTATION_REQUIRED') {
-        // Honest offline-writer automatic rewrap retry!
-        // Fetch lockbox for `firstRes.minWriteEpoch`, open new key, rewrap SAME signed fact, re-submit!
-        const lb = await this.host.fetchLockbox(this.logId, spec.label, firstRes.minWriteEpoch, this.identity.publicKeyHex)
-        if (!lb) {
-          rejected.push({
-            factId: item.factId,
-            code: 'MEMBER_REMOVED_NO_KEY',
-            reason: `No lockbox for epoch ${firstRes.minWriteEpoch}`,
-          })
-          continue
-        }
-        const newKey = await this.#openLockbox(lb, spec.label, firstRes.minWriteEpoch)
-
-        const rewrappedEnvelope = await this.#wrapFactForEpoch(item, spec.label, firstRes.minWriteEpoch, newKey)
-        const retryRes = await this.host.submitEntry(this.logId, {
-          domain: item.domain,
-          encryptedEnvelope: rewrappedEnvelope,
-        })
-        if (retryRes.ok) {
-          pushedCount += 1
-          rewrappedCount += 1
-          this.#rewrappedTotal += 1
-          this.#recordSettledCommand(item.domain, item.fact, retryRes.statement)
-        } else {
-          remaining.push(item)
-          rejected.push({ factId: item.factId, code: retryRes.code })
-        }
-      } else {
-        rejected.push({
-          factId: item.factId,
-          code: firstRes.code,
-          ...('reason' in firstRes ? { reason: firstRes.reason } : {}),
-        })
       }
     }
     this.#pendingOutbox.push(...remaining)
@@ -4231,33 +4549,45 @@ export class LogSession {
     // 2. Sequenced catch-up via pullAfter for every domain
     let pulledCount = 0
     for (const [dName] of this.#domainSpecs.entries()) {
-      const cursor = this.#cursors.get(dName) ?? 0
+      let clockSynced = false
+      let domainTouched = false
       try {
-        const pulled = await this.host.pullAfter(this.logId, dName, cursor, {
-          reader: this.#request('pull', this.logId, { domain: dName }),
-        })
-        const stmtByHeight = new Map(pulled.statements.map(s => [s.height, s]))
-        let domainTouched = false
-        for (const entry of pulled.entries) {
-          const ingested = await this.#ingestStoredEntry(
-            dName,
-            entry,
-            stmtByHeight.get(entry.statementHeight),
-            true,
-          )
-          if (ingested) pulledCount += 1
-          domainTouched = true
+        // Page through what the domain gained since the cursor
+        for (;;) {
+          const cursor = this.#cursors.get(dName) ?? 0
+          let pulled: Awaited<ReturnType<LogServiceApi['pullAfter']>>
+          try {
+            pulled = await this.host.pullAfter(this.logId, dName, cursor, {
+              reader: this.#request('pull', this.logId, { domain: dName }),
+            })
+          } catch (err) {
+            // A wrong device clock makes its requests stale: take the service's time once and retry
+            if (!clockSynced && err instanceof Error && err.message.includes('REQUEST_STALE')) {
+              clockSynced = true
+              await this.#syncClock()
+              continue
+            }
+            throw err
+          }
+          const settling = await this.#settlingStatements(dName, pulled.entries, pulled.statements, pulled.takeovers)
+          const unsettled = pulled.entries.find(e => !settling.has(e.statementHeight))
+          if (unsettled !== undefined) throw new Error(`PULL_STATEMENT_INVALID:${dName}@${unsettled.position}`)
+          for (const entry of pulled.entries) {
+            const ingested = await this.#ingestStoredEntry(dName, entry, settling.get(entry.statementHeight), true)
+            if (ingested) pulledCount += 1
+            domainTouched = true
+          }
+          this.#cursors.set(dName, pulled.nextPosition)
+          if (pulled.more !== true || pulled.entries.length === 0) break
         }
-        if (domainTouched) {
-          this.#rebuildDomainEngine(dName)
-        }
-        this.#cursors.set(dName, pulled.nextPosition)
       } catch (err) {
-        if (err instanceof Error && err.message === 'PULL_UNAUTHORIZED') {
-          rejected.push({ factId: `domain:${dName}`, code: 'PULL_UNAUTHORIZED', reason: err.message })
+        if (err instanceof Error && (err.message.startsWith('PULL_UNAUTHORIZED') || err.message.startsWith('PULL_STATEMENT_INVALID'))) {
+          rejected.push({ factId: `domain:${dName}`, code: err.message.split(':')[0]!, reason: err.message })
         } else {
           throw err
         }
+      } finally {
+        if (domainTouched) this.#rebuildDomainEngine(dName)
       }
     }
 
@@ -4309,9 +4639,11 @@ export class LogSession {
     const known = this.#knownFacts.get(domain)!
     let fact: SignedFact | null = null
     if (entry.publicFact !== undefined) {
+      if (!targetMatchesLog(entry.publicFact.target, this.logId) || !verifySignedFact(entry.publicFact)) return false
       fact = entry.publicFact
     } else if (entry.encryptedEnvelope !== undefined) {
       const env = entry.encryptedEnvelope
+      if (!targetMatchesLog(env.target, this.logId)) return false
       let keyInfo = this.getGroupKey(env.label, env.epoch)
       if (!keyInfo && this.host) {
         const lb = await this.host.fetchLockbox(this.logId, env.label, env.epoch, this.identity.publicKeyHex)
@@ -4328,7 +4660,7 @@ export class LogSession {
     const isNew = !known.has(factId)
     known.set(factId, fact)
     if (statement !== undefined) {
-      this.#recordSettledCommand(domain, fact, statement, factId)
+      this.#recordSettledCommand(domain, fact, statement, factId, entry.position)
     }
     if (!deferRebuild) {
       this.#rebuildDomainEngine(domain)
@@ -4341,26 +4673,33 @@ export class LogSession {
     fact: SignedFact,
     statement: DomainSettlementStatement,
     knownFactId?: string,
+    position?: number,
   ): void {
     const history = this.#settledHistory.get(domain)!
     const idSet = this.#settledFactIds.get(domain)!
     const factId = knownFactId ?? computeFactId(fact)
     if (idSet.has(factId)) return
     idSet.add(factId)
-    const needsSort = history.length > 0 && history[history.length - 1]!.height > statement.height
+    // A statement settles a batch: within it, entries go in position order
+    const at = position ?? statement.to
+    const last = history[history.length - 1]
+    const needsSort = last !== undefined && (last.height > statement.height || (last.height === statement.height && last.position > at))
+    if (needsSort) this.#settledEngines.delete(domain)
     history.push({
       height: statement.height,
+      position: at,
       factId,
       fact,
       statementTimeMs: statement.time,
       links: statement.links,
     })
     if (needsSort) {
-      history.sort((a, b) => a.height - b.height)
+      history.sort((a, b) => a.height - b.height || a.position - b.position)
     }
   }
 
-  #rebuildDomainEngine(domain: string): void {
+  /** An engine with the domain's programs and initial bindings, nothing applied. */
+  #freshEngine(domain: string): DomainFoldEngine {
     const spec = this.#domainSpecs.get(domain)!
     const engine = new DomainFoldEngine({
       domain: spec.domain,
@@ -4374,13 +4713,26 @@ export class LogSession {
         engine.bindInitial(b.topic, b.programHash, b.initialState)
       }
     }
+    return engine
+  }
 
+  /**
+   * The domain's state: its settled commands in order, then its provisional facts. The settled
+   * prefix is kept and only extended (from scratch only when a record lands before its end, or the
+   * authority checker changed); provisional facts go on a copy of it.
+   */
+  #rebuildDomainEngine(domain: string): void {
+    let base = this.#settledEngines.get(domain)
+    if (base === undefined) {
+      base = { engine: this.#freshEngine(domain), applied: 0 }
+      this.#settledEngines.set(domain, base)
+    }
     const settled = this.#settledHistory.get(domain) ?? []
     const settledIds = this.#settledFactIds.get(domain) ?? new Set<string>()
-    for (let i = 0; i < settled.length; i++) {
+    for (let i = base.applied; i < settled.length; i++) {
       const rec = settled[i]!
       // Replay each settled command strictly against its exact committed `links.foreignImports` cut!
-      engine.applyBatch({
+      base.engine.applyBatch({
         facts: [rec.fact],
         authorityPosition: rec.links.authorityHeight,
         authority: this.#makeAuthorityOracle(rec.links.foreignImports),
@@ -4389,6 +4741,8 @@ export class LogSession {
         height: rec.height,
       })
     }
+    base.applied = settled.length
+    const engine = base.engine.clone()
 
     // Apply any remaining provisional (unsequenced / P2P) facts in canonical authored order
     const known = this.#knownFacts.get(domain)!
