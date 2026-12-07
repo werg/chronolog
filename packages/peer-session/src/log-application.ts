@@ -28,6 +28,7 @@ import {
   type GroupLockbox,
   type LogPrincipalIdentity,
   type LogServiceApi,
+  type SettledCommand,
 } from './log-session.js'
 
 export interface LogMember {
@@ -165,6 +166,40 @@ interface StoredOperation {
   readonly parts: number
   readonly authorTimeMs: number
   readonly visibility: 'public' | 'encrypted'
+}
+
+/** One page of `LogApplicationSession.history()`. */
+export interface LogHistoryPage {
+  readonly commands: readonly SettledCommand[]
+  /** Where the next page starts (pass it as `cursor`). */
+  readonly next: string
+  /** More commands were found past this page. */
+  readonly more: boolean
+}
+
+type HistoryPlaces = Record<string, { readonly height: number; readonly position: number }>
+
+function encodeHistoryCursor(places: HistoryPlaces): string {
+  return btoa(JSON.stringify(Object.fromEntries(Object.entries(places).map(([d, p]) => [d, [p.height, p.position]]))))
+    .replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
+}
+
+function decodeHistoryCursor(cursor: string | undefined): HistoryPlaces {
+  if (cursor === undefined || cursor === '') return {}
+  let raw: unknown
+  try { raw = JSON.parse(atob(cursor.replace(/-/g, '+').replace(/_/g, '/'))) } catch { raw = null }
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) throw Object.assign(new Error('HISTORY_CURSOR_INVALID'), { code: 'HISTORY_CURSOR_INVALID' })
+  const places: HistoryPlaces = {}
+  for (const [domain, place] of Object.entries(raw as Record<string, unknown>)) {
+    const pair: unknown[] = Array.isArray(place) ? (place as unknown[]) : []
+    const [height, position] = pair
+    if (pair.length !== 2 || typeof height !== 'number' || typeof position !== 'number'
+      || !Number.isSafeInteger(height) || !Number.isSafeInteger(position) || height < 0 || position < 0) {
+      throw Object.assign(new Error('HISTORY_CURSOR_INVALID'), { code: 'HISTORY_CURSOR_INVALID' })
+    }
+    places[domain] = { height, position }
+  }
+  return places
 }
 
 export interface LogApplicationStatus {
@@ -502,6 +537,41 @@ export class LogApplicationSession {
   }
 
   /** Writes by the caller's operation id (and by fact id, for writes made without one). */
+  /**
+   * The log's settled commands in settled order, read a page at a time: `cursor` is the previous
+   * page's `next` (omit it to start at the beginning), `topics` keeps commands that touch one of
+   * them. Each command carries its author, times, parts (decrypted where this device holds the
+   * key) and each part's outcome in the settled fold. Facts this device cannot read yet are not
+   * listed until it can.
+   */
+  history({ topics, cursor, limit = 50 }: { readonly topics?: readonly string[]; readonly cursor?: string; readonly limit?: number } = {}): LogHistoryPage {
+    const max = Math.max(1, Math.min(256, Math.floor(limit)))
+    const places = decodeHistoryCursor(cursor)
+    const wanted = topics === undefined || topics.length === 0 ? null : new Set(topics)
+    const merged: SettledCommand[] = []
+    for (const { domain } of this.genesis.domains) {
+      let after = places[domain]
+      let taken = 0
+      // Scan in pages: commands of other topics are skipped but still move the place on
+      for (;;) {
+        const page = this.session.settledCommands(domain, { ...(after !== undefined ? { after } : {}), limit: 256 })
+        for (const command of page) {
+          if (wanted === null || command.parts.some(part => wanted.has(part.topic))) { merged.push(command); taken += 1 }
+          // One past the page: whether there is more
+          if (taken > max) break
+        }
+        if (page.length < 256 || taken > max) break
+        const last = page[page.length - 1]!
+        after = { height: last.height, position: last.position }
+      }
+    }
+    merged.sort((a, b) => a.statementTimeMs - b.statementTimeMs || (a.domain < b.domain ? -1 : a.domain > b.domain ? 1 : 0) || a.height - b.height || a.position - b.position)
+    const commands = merged.slice(0, max)
+    const next = { ...places }
+    for (const c of commands) next[c.domain] = { height: c.height, position: c.position }
+    return { commands, next: encodeHistoryCursor(next), more: merged.length > max }
+  }
+
   readonly operations = {
     get: async (operationId: string): Promise<LogOperation | null> => {
       let record = this.#operations.get(operationId)

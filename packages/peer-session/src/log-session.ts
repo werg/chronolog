@@ -4242,6 +4242,26 @@ interface PendingOutboxItem {
   readonly seq?: number
 }
 
+/** A settled command as `LogSession.settledCommands` reads it. */
+export interface SettledCommand {
+  readonly domain: string
+  readonly height: number
+  readonly position: number
+  readonly factId: string
+  readonly authorHex: string
+  readonly authorTimeMs: number | null
+  readonly statementTimeMs: number
+  readonly parts: readonly {
+    readonly kind: string
+    readonly topic: string
+    readonly command?: string
+    readonly input?: unknown
+    /** Its outcome in the settled fold; absent until the fold reached it. */
+    readonly outcome?: 'accepted' | 'rejected' | 'fuel_exhausted'
+    readonly reason?: string
+  }[]
+}
+
 interface SettledCommandRecord {
   readonly height: number
   /** The entry's position: a statement settles a batch, in position order. */
@@ -4444,6 +4464,43 @@ export class LogSession {
   /** Facts authored here and not yet settled by the host. */
   get pendingCount(): number {
     return this.#pendingOutbox.length
+  }
+
+  /**
+   * A domain's settled commands in settled order, after `after` (a `(height, position)` place),
+   * at most `limit`: who wrote each, when, its command parts (decrypted, for a private domain this
+   * session holds the key of) and each part's outcome in the settled fold (absent until folded).
+   */
+  settledCommands(
+    domain: string,
+    { after, limit = 100 }: { readonly after?: { readonly height: number; readonly position: number }; readonly limit?: number } = {},
+  ): readonly SettledCommand[] {
+    const history = this.#settledHistory.get(domain)
+    if (history === undefined) return []
+    const engine = this.#settledEngines.get(domain)
+    const folded = engine === undefined ? 0 : engine.applied
+    const out: SettledCommand[] = []
+    for (let i = 0; i < history.length && out.length < limit; i++) {
+      const rec = history[i]!
+      if (after !== undefined && (rec.height < after.height || (rec.height === after.height && rec.position <= after.position))) continue
+      out.push({
+        domain,
+        height: rec.height,
+        position: rec.position,
+        factId: rec.factId,
+        authorHex: bytesToHex(rec.fact.author),
+        authorTimeMs: rec.fact.authorTime,
+        statementTimeMs: rec.statementTimeMs,
+        parts: rec.fact.parts.map((part, partIndex) => {
+          const outcome = i < folded ? engine!.engine.getOutcome(rec.factId, partIndex) : undefined
+          const settled = outcome === undefined ? {} : { outcome: outcome.status, ...(outcome.reason !== undefined ? { reason: outcome.reason } : {}) }
+          return part.kind === 'command'
+            ? { kind: 'command' as const, topic: part.topic, command: part.command, input: part.input, ...settled }
+            : { kind: part.kind, topic: (part as { topic?: string }).topic ?? '', ...settled }
+        }),
+      })
+    }
+    return out
   }
 
   /** Whether a fact is settled (sequenced by the host and verified here). */

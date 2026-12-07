@@ -447,6 +447,70 @@ describe('live signals pushed by the host', () => {
   }, 60_000)
 })
 
+describe('history on the log', () => {
+  it('reads settled commands in order, decrypted for a member, with outcomes, by topic and page by page', async () => {
+    const { generateEpochKey, groupEpoch } = await import('./log-session.js')
+    const { QuickJsSandbox } = await import('@chronolog/materializer')
+    const { utf8 } = await import('@chronolog/canonical')
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const owner = createLogIdentity()
+    const reader = createLogIdentity()
+    const group = 'b'.repeat(64)
+    const key = generateEpochKey()
+    const genesis = await createLog(host, {
+      creator: owner,
+      domains: [{ domain: 'app', label: group, isDefaultDomain: true, topics: ['notes', 'tags'], order: 'arrival' }],
+      initialGroups: [groupEpoch(group, key)],
+    })
+    const setupCas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas: setupCas, sandbox: new QuickJsSandbox() } })
+    await setup.bootFromHost()
+    const source = `export default { reduce(state, tx) {
+      if (tx.payload?.text === 'refused') return { ok: false, code: 'refused' };
+      return { ok: true, state: [...(Array.isArray(state) ? state : []), tx.payload] };
+    } };`
+    const module = `cas:sha256-${await setupCas.put(utf8(source), [], 'public')}`
+    for (const topic of ['notes', 'tags']) expect((await setup.bindTopic({ domain: 'app', topic, module, initialState: [] })).ok).toBe(true)
+
+    const a = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+    a.session.setGroupKey(group, 1, key)
+    await a.sync()
+    await a.admitMember({ principalHex: reader.publicKeyHex, role: 'reader' })
+    const r = await LogApplicationSession.open({ genesis, identity: reader, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+    await r.sync()
+    await a.sync()
+    await (await a.write('notes', 'add', { text: 'first' })).finalized()
+    await (await a.write('tags', 'add', { text: 'a tag' })).finalized()
+    await (await a.write('notes', 'add', { text: 'refused' })).finalized()
+    await (await a.write('notes', 'add', { text: 'third' })).finalized()
+    await r.sync()
+
+    const all = r.history()
+    expect(all.commands.map(c => c.parts.map(p => [p.topic, p.command, (p.input as { text: string }).text, p.outcome]))).toEqual([
+      [['notes', 'add', 'first', 'accepted']],
+      [['tags', 'add', 'a tag', 'accepted']],
+      [['notes', 'add', 'refused', 'rejected']],
+      [['notes', 'add', 'third', 'accepted']],
+    ])
+    expect(all.commands.every(c => c.authorHex === owner.publicKeyHex && c.domain === 'app')).toBe(true)
+    expect(all.more).toBe(false)
+    // Nothing after the end; a later write is the next page
+    expect(r.history({ cursor: all.next }).commands).toEqual([])
+    await (await a.write('notes', 'add', { text: 'fourth' })).finalized()
+    await r.sync()
+    expect(r.history({ cursor: all.next }).commands.map(c => (c.parts[0]!.input as { text: string }).text)).toEqual(['fourth'])
+    // By topic, two at a time
+    const first = r.history({ topics: ['notes'], limit: 2 })
+    expect(first.commands.map(c => (c.parts[0]!.input as { text: string }).text)).toEqual(['first', 'refused'])
+    expect(first.more).toBe(true)
+    const second = r.history({ topics: ['notes'], limit: 2, cursor: first.next })
+    expect(second.commands.map(c => (c.parts[0]!.input as { text: string }).text)).toEqual(['third', 'fourth'])
+    expect(() => r.history({ cursor: 'not a cursor' })).toThrow(/HISTORY_CURSOR_INVALID/u)
+    await a.close()
+    await r.close()
+  })
+})
+
 describe('releases and routes on the log', () => {
   it('publishes a branch release (bind), routes participants (admin), refuses writers, and tells the service', async () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
