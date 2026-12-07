@@ -29,7 +29,7 @@ import {
   processPqMlsCommit,
   LogService,
   LogSession,
-  initialGroup,
+  groupEpoch,
   sealGroupLockbox,
   signHostRequest,
   signFact,
@@ -68,7 +68,7 @@ const genesis = await host.createLog({
     { domain: 'public', label: 'public', isDefaultDomain: true, topics: ['feed'], order: 'authored' },
     { domain: 'private', label: privateGroupId, isDefaultDomain: true, topics: ['notes'], order: 'authored' },
   ],
-  initialGroups: [initialGroup(privateGroupId, epoch1Key)],
+  initialGroups: [groupEpoch(privateGroupId, epoch1Key)],
 })
 
 // Blind host holds only 'public' (no blindHostMode flag — strictly the flow rule)
@@ -94,7 +94,7 @@ const bobBox = await sealGroupLockbox({
 })
 host.storeLockboxes(
   genesis.logId,
-  signHostRequest({ action: 'store_lockboxes', logId: genesis.logId, body: { lockboxes: [aliceBox] }, issuedAtMs: 0, signer: alice }),
+  signHostRequest({ action: 'store_lockboxes', logId: genesis.logId, body: { lockboxes: [aliceBox] }, issuedAtMs: Date.now(), signer: alice }),
 )
 
 // Alice writes one public entry and one encrypted private entry

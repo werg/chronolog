@@ -18,7 +18,7 @@ import { mkdir, writeFile } from 'node:fs/promises'
 import { dirname } from 'node:path'
 import { performance } from 'node:perf_hooks'
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
-import { epochKeyCommitment, generateMlKemKeyPair, mldsa65PublicKeyFromSeedSync } from '@chronolog/crypto'
+import { generateMlKemKeyPair, mldsa65PublicKeyFromSeedSync } from '@chronolog/crypto'
 import {
   ATTESTED_ADMISSION_RULES,
   AuthoritySnapshotStore,
@@ -63,6 +63,7 @@ import {
   LogSession,
   createLogIdentity,
   generateEpochKey,
+  groupEpoch,
   sealGroupLockbox,
   signHostRequest,
 } from '@chronolog/peer-session'
@@ -650,7 +651,7 @@ async function benchBootCatchupAndNegentropy() {
     createdAtMs: 1_700_000_000_000,
     admissionPreset: 'attestedAdmission',
     domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['counter'], order: 'authored' }],
-    initialGroups: [{ group: groupId, keyCommitment: epochKeyCommitment(epoch1Key) }],
+    initialGroups: [groupEpoch(groupId, epoch1Key)],
   })
   await host.admitPrincipal(genesis.logId, { admitter: alice, principalHex: bob.publicKeyHex, role: 'writer' })
   const bobBox = await sealGroupLockbox({
@@ -667,7 +668,7 @@ async function benchBootCatchupAndNegentropy() {
       action: 'store_lockboxes',
       logId: genesis.logId,
       body: { lockboxes: [bobBox] },
-      issuedAtMs: 1_700_000_000_500,
+      issuedAtMs: Date.now(),
       signer: alice,
     }),
   )

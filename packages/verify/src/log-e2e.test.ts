@@ -8,7 +8,7 @@ import {
   generateEpochKey,
   LogService,
   LogSession,
-  initialGroup,
+  groupEpoch,
   sealGroupLockbox,
   signHostRequest,
   signJoinAttestation,
@@ -18,7 +18,7 @@ import {
 import type { DomainProgram, HostRequestAction, LogPrincipalIdentity } from '@chronolog/peer-session'
 
 const signed = <B>(signer: LogPrincipalIdentity, action: HostRequestAction, logId: string, body: B) =>
-  signHostRequest({ action, logId, body, issuedAtMs: 0, signer })
+  signHostRequest({ action, logId, body, issuedAtMs: Date.now(), signer })
 import { createWorkerCryptoSuiteRegistry, SUITE_MLDSA65_HASH } from '../../authority/src/index.js'
 
 /** Simple deterministic append-log domain program for E2E tests. */
@@ -84,7 +84,7 @@ describe('Phase 3 Redesign E2E Acceptance Suite (Workstreams d, e, k)', () => {
         { domain: 'public', label: 'public', isDefaultDomain: true, topics: ['feed'], order: 'authored' },
         { domain: 'private', label: groupId, isDefaultDomain: true, topics: ['notes'], order: 'authored' },
       ],
-      initialGroups: [initialGroup(groupId, epoch1Key)],
+      initialGroups: [groupEpoch(groupId, epoch1Key)],
     })
 
     // Seal epoch-1 lockboxes for owner and pre-sealed lockbox for newDevice
@@ -339,7 +339,7 @@ describe('Phase 3 Redesign E2E Acceptance Suite (Workstreams d, e, k)', () => {
     const genesis = await host.createLog({
       creator: alice,
       domains: [{ domain: 'team', label: groupId, isDefaultDomain: true, topics: ['notes'], order: 'authored' }],
-      initialGroups: [initialGroup(groupId, epoch1Key)],
+      initialGroups: [groupEpoch(groupId, epoch1Key)],
     })
     await host.admitPrincipal(genesis.logId, { admitter: alice, principalHex: bob.publicKeyHex, role: 'writer' })
     await host.admitPrincipal(genesis.logId, { admitter: alice, principalHex: charlie.publicKeyHex, role: 'writer' })
@@ -388,9 +388,8 @@ describe('Phase 3 Redesign E2E Acceptance Suite (Workstreams d, e, k)', () => {
     })
     const rot = await host.removeMemberAndRotateGroup(genesis.logId, {
       remover: alice,
-      group: groupId,
       removedPrincipalHex: charlie.publicKeyHex,
-      newEpoch: 2,
+      next: groupEpoch(groupId, epoch2Key, 2),
       newLockboxes: [aliceLb2, bobLb2],
       nowMs: 11_000,
     })
@@ -453,7 +452,7 @@ describe('Phase 3 Redesign E2E Acceptance Suite (Workstreams d, e, k)', () => {
       creator: alice,
       badNoticeThreshold: 2, // K = 2 confirmed bad notices revokes `notify`
       domains: [{ domain: 'chat', label: groupId, isDefaultDomain: true, topics: ['messages'], order: 'authored' }],
-      initialGroups: [initialGroup(groupId, epoch1Key)],
+      initialGroups: [groupEpoch(groupId, epoch1Key)],
     })
     await host.admitPrincipal(genesis.logId, { admitter: alice, principalHex: reviewPilot.publicKeyHex, role: 'writer' })
     await host.admitPrincipal(genesis.logId, { admitter: alice, principalHex: releaseCaptain.publicKeyHex, role: 'writer' })
@@ -528,8 +527,7 @@ describe('Phase 3 Redesign E2E Acceptance Suite (Workstreams d, e, k)', () => {
     })
     const rot = await host.rotateGroupEpoch(genesis.logId, {
       rotator: alice,
-      group: groupId,
-      newEpoch: 2,
+      next: groupEpoch(groupId, epoch2Key, 2),
       newLockboxes: [aliceLb2, pilotLb2, captainLb2, spammerLb2],
       nowMs: 2000,
     })
@@ -625,7 +623,7 @@ describe('Phase 3 Redesign E2E Acceptance Suite (Workstreams d, e, k)', () => {
       creator: alice,
       trustAxes: { admission: 'hardened', dataPath: 'hardened', metadata: 'hardened' },
       domains: [{ domain: 'chat', label: groupId, isDefaultDomain: true, topics: ['messages'], order: 'arrival' }],
-      initialGroups: [initialGroup(groupId, epoch1Key)],
+      initialGroups: [groupEpoch(groupId, epoch1Key)],
     })
     await host.admitPrincipal(paranoidGenesis.logId, { admitter: alice, principalHex: reviewPilot.publicKeyHex, role: 'writer' })
     const pSub = host.registerSubscription(
@@ -760,7 +758,7 @@ describe('Phase 3 Redesign E2E Acceptance Suite (Workstreams d, e, k)', () => {
     const parentGenesis = await host.createLog({
       creator: alice,
       domains: [{ domain: 'repo', label: groupId, isDefaultDomain: true, topics: ['commits'], order: 'authored' }],
-      initialGroups: [initialGroup(groupId, epoch1Key)],
+      initialGroups: [groupEpoch(groupId, epoch1Key)],
     })
     const parentSession = new LogSession({
       logId: parentGenesis.logId,

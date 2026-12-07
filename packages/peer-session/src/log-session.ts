@@ -1,6 +1,7 @@
 import {
   bytesToHex,
   equalBytes,
+  hexToBytes,
   sha256Sync,
   utf8,
 } from '@chronolog/canonical'
@@ -376,31 +377,6 @@ export function groupMailboxVerifyKey(groupKey: Uint8Array): Uint8Array {
   return deriveEpochMailboxKeyPair(groupKey).publicKey
 }
 
-const MAILBOX_REGISTRATION_DOMAIN = utf8('chronolog/mailbox-key/v3:')
-
-function mailboxRegistrationMessage(logId: string, group: string, epoch: number, publicKey: Uint8Array): Uint8Array {
-  return concatBytes(MAILBOX_REGISTRATION_DOMAIN, encodeKernelCbor({ logId, group, epoch, publicKey }))
-}
-
-/** A member's signed registration of a group epoch's mailbox verify key with the service. */
-export function signMailboxRegistration(params: {
-  readonly logId: string
-  readonly group: string
-  readonly epoch: number
-  readonly groupKey: Uint8Array
-  readonly registrant: { readonly publicKey: Uint8Array; readonly signingSeed: Uint8Array }
-}): { readonly publicKey: Uint8Array; readonly registrant: Uint8Array; readonly signature: Uint8Array } {
-  const publicKey = groupMailboxVerifyKey(params.groupKey)
-  return {
-    publicKey,
-    registrant: params.registrant.publicKey,
-    signature: signMLDSA65Sync(
-      params.registrant.signingSeed,
-      mailboxRegistrationMessage(params.logId, params.group, params.epoch, publicKey),
-    ),
-  }
-}
-
 export async function decryptFactFromGroup(
   envelope: EncryptedFactEnvelope,
   groupKey: Uint8Array,
@@ -581,8 +557,8 @@ export interface CreateDomainLogOptions {
   readonly maxAttestationSkewMs?: number
   readonly ingressRateLimit?: { readonly maxPerWindow: number; readonly windowMs: number }
   readonly origin?: ForkOriginMetadata
-  /** Key groups started at epoch 1 by the creator, each with its epoch key commitment. */
-  readonly initialGroups?: readonly { readonly group: string; readonly keyCommitment: string; readonly epoch?: number }[]
+  /** Key groups the creator starts, each at its first epoch (`groupEpoch`). */
+  readonly initialGroups?: readonly GroupEpochSpec[]
   readonly initialLockboxes?: readonly GroupLockbox[]
 }
 
@@ -709,11 +685,9 @@ interface HostDomainRuntime {
   nextPosition: number
 }
 
-/** What the service holds for a key group; its epochs live in the authority registers. */
+/** What the service holds for a key group; its epochs and their keys live in the authority registers. */
 interface HostGroupState {
   readonly lockboxes: Map<string, GroupLockbox> // `${epoch}:${recipientHex}` -> lockbox
-  /** Mailbox verify key per epoch, registered once by a writer; verifies hidden-author envelopes. */
-  readonly mailboxKeys: Map<number, Uint8Array>
 }
 
 interface HostLogState {
@@ -732,13 +706,25 @@ interface HostLogState {
   deleted: boolean
 }
 
-/** An initial key group for `createLog`: the group and its first epoch key's commitment. */
-export function initialGroup(group: string, epochKey: Uint8Array, epoch = 1): {
+/** How far a signed service request's `issuedAtMs` may be from the service clock. */
+export const REQUEST_FRESHNESS_MS = 5 * 60_000
+
+/** One epoch of a key group as its `group_epoch` fact names it: public values derived from the epoch key. */
+export interface GroupEpochSpec {
   readonly group: string
-  readonly keyCommitment: string
   readonly epoch: number
-} {
-  return { group, keyCommitment: epochKeyCommitment(epochKey), epoch }
+  readonly keyCommitment: string
+  readonly mailboxKeyHex: string
+}
+
+/** The on-log spec of `group`'s epoch `epoch` under `epochKey`, for `createLog` or a rotation. */
+export function groupEpoch(group: string, epochKey: Uint8Array, epoch = 1): GroupEpochSpec {
+  return {
+    group,
+    epoch,
+    keyCommitment: epochKeyCommitment(epochKey),
+    mailboxKeyHex: bytesToHex(groupMailboxVerifyKey(epochKey)),
+  }
 }
 
 /** A log's id: the hash of its whole genesis, so no field can be swapped under the same id. */
@@ -899,10 +885,15 @@ export class LogService {
   readonly #logRetainedRoots = new Map<string, Set<string>>()
   #subSeq = 0
 
+  /** Wall clock that signed requests are checked against (not a log's logical clock). */
+  readonly #now: () => number
+
   constructor(options?: {
     readonly identity?: LogPrincipalIdentity
     readonly store?: BytesStore
+    readonly now?: () => number
   }) {
+    this.#now = options?.now ?? Date.now
     this.identity = options?.identity ?? createLogIdentity({ accountId: 'log-service' })
     this.store = options?.store ?? new MemoryBytesStore()
     this.cas = new ContentAddressedStore({ store: this.store })
@@ -1042,12 +1033,7 @@ export class LogService {
           logId,
           author: options.creator,
           authorTimeMs: createdAtMs,
-          assertions: options.initialGroups.map(g => ({
-            relation: 'group_epoch' as const,
-            group: g.group,
-            epoch: g.epoch ?? 1,
-            keyCommitment: g.keyCommitment,
-          })),
+          assertions: options.initialGroups.map(g => ({ relation: 'group_epoch' as const, ...g })),
         }),
         { nowMs: createdAtMs },
       )
@@ -1069,7 +1055,7 @@ export class LogService {
   #hostGroup(log: HostLogState, group: string): HostGroupState {
     let g = log.groups.get(group)
     if (!g) {
-      g = { lockboxes: new Map(), mailboxKeys: new Map() }
+      g = { lockboxes: new Map() }
       log.groups.set(group, g)
     }
     return g
@@ -1095,11 +1081,13 @@ export class LogService {
     return { ok: true }
   }
 
-  readonly #seenRequestNonces = new Set<string>()
+  /** Nonces of fresh requests already served, each with the time its request goes stale. */
+  readonly #seenRequestNonces = new Map<string, number>()
 
   /**
-   * Check a signed service request: signature, log, action, a nonce not seen before, and the
-   * signer's capability (`need === null` skips the capability check).
+   * Check a signed service request: signature, log, action, issued within `REQUEST_FRESHNESS_MS` of
+   * the service clock, a nonce not seen before, and the signer's capability (`need === null` skips
+   * the capability check). A nonce is kept until its request is stale, so no replay outlives it.
    */
   #checkRequest(
     log: HostLogState,
@@ -1109,16 +1097,18 @@ export class LogService {
   ): { readonly ok: true; readonly signerHex: string } | { readonly ok: false; readonly reason: string } {
     if (req.action !== action || req.logId !== log.genesis.logId) return { ok: false, reason: 'REQUEST_MISMATCH' }
     if (!verifyHostRequestSignature(req)) return { ok: false, reason: 'REQUEST_SIGNATURE_INVALID' }
+    const now = this.#now()
+    if (Math.abs(now - req.issuedAtMs) > REQUEST_FRESHNESS_MS) return { ok: false, reason: 'REQUEST_STALE' }
+    for (const [nonce, staleAt] of this.#seenRequestNonces) {
+      if (staleAt >= now) break
+      this.#seenRequestNonces.delete(nonce)
+    }
     if (this.#seenRequestNonces.has(req.nonce)) return { ok: false, reason: 'REQUEST_REPLAYED' }
     const signerHex = bytesToHex(req.signer)
     if (need !== null && !this.#authorityAt(log).queryCan(vString(signerHex), vString(need), vString(log.genesis.logId)).allowed) {
       return { ok: false, reason: `REQUEST_UNAUTHORIZED:${need}` }
     }
-    this.#seenRequestNonces.add(req.nonce)
-    if (this.#seenRequestNonces.size > 100_000) {
-      const oldest = this.#seenRequestNonces.values().next().value
-      if (oldest !== undefined) this.#seenRequestNonces.delete(oldest)
-    }
+    this.#seenRequestNonces.set(req.nonce, req.issuedAtMs + REQUEST_FRESHNESS_MS)
     return { ok: true, signerHex }
   }
 
@@ -1155,46 +1145,6 @@ export class LogService {
     const g = log.groups.get(group)
     if (!g) return null
     return g.lockboxes.get(`${epoch}:${recipientHex}`) ?? null
-  }
-
-  /**
-   * Register the mailbox verify key of a group epoch, signed by a principal who may write. The
-   * first registration of an epoch stands; repeating the same key is accepted. Hidden-author
-   * envelopes of that epoch are accepted only under this key.
-   */
-  registerGroupMailboxKey(
-    logId: string,
-    params: {
-      readonly group: string
-      readonly epoch: number
-      readonly publicKey: Uint8Array
-      readonly registrant: Uint8Array
-      readonly signature: Uint8Array
-    },
-  ): { readonly ok: true } | { readonly ok: false; readonly reason: string } {
-    const log = this.#getLog(logId)
-    const message = concatBytes(
-      utf8('chronolog/mailbox-key/v3:'),
-      encodeKernelCbor({ logId, group: params.group, epoch: params.epoch, publicKey: params.publicKey }),
-    )
-    let signed: boolean
-    try {
-      signed = verifyMLDSA65Sync(params.registrant, message, params.signature)
-    } catch {
-      signed = false
-    }
-    if (!signed) return { ok: false, reason: 'MAILBOX_REGISTRATION_SIGNATURE_INVALID' }
-    const registrantHex = bytesToHex(params.registrant)
-    if (!this.#authorityAt(log).queryCan(vString(registrantHex), vString('write'), vString(logId)).allowed) {
-      return { ok: false, reason: 'MAILBOX_REGISTRATION_UNAUTHORIZED' }
-    }
-    const g = this.#hostGroup(log, params.group)
-    const existing = g.mailboxKeys.get(params.epoch)
-    if (existing !== undefined) {
-      return equalBytes(existing, params.publicKey) ? { ok: true } : { ok: false, reason: 'MAILBOX_KEY_ALREADY_REGISTERED' }
-    }
-    g.mailboxKeys.set(params.epoch, params.publicKey)
-    return { ok: true }
   }
 
   getGroupEpochInfo(logId: string, group: string): { readonly currentEpoch: number; readonly minWriteEpoch: number } {
@@ -1641,17 +1591,16 @@ export class LogService {
     params: {
       /** Signs the fact on the caller's side. */
       readonly remover: { readonly publicKey: Uint8Array; readonly signingSeed: Uint8Array }
-      readonly group: string
       readonly removedPrincipalHex: string
-      readonly newEpoch: number
+      /** The epoch to start (`groupEpoch(group, newKey, epoch)`). */
+      readonly next: GroupEpochSpec
       readonly newLockboxes: readonly GroupLockbox[]
       readonly nowMs?: number
     },
   ): Promise<{ readonly authorityHeight: number; readonly minWriteEpoch: number; readonly layer1WakeupsEmitted: number }> {
     return this.#rotate(logId, {
       signer: params.remover,
-      group: params.group,
-      newEpoch: params.newEpoch,
+      next: params.next,
       newLockboxes: params.newLockboxes,
       removedPrincipalHex: params.removedPrincipalHex,
       ...(params.nowMs !== undefined ? { nowMs: params.nowMs } : {}),
@@ -1664,16 +1613,15 @@ export class LogService {
     params: {
       /** Signs the fact on the caller's side. */
       readonly rotator: { readonly publicKey: Uint8Array; readonly signingSeed: Uint8Array }
-      readonly group: string
-      readonly newEpoch: number
+      /** The epoch to start (`groupEpoch(group, newKey, epoch)`). */
+      readonly next: GroupEpochSpec
       readonly newLockboxes: readonly GroupLockbox[]
       readonly nowMs?: number
     },
   ): Promise<{ readonly authorityHeight: number; readonly minWriteEpoch: number; readonly layer1WakeupsEmitted: number }> {
     return this.#rotate(logId, {
       signer: params.rotator,
-      group: params.group,
-      newEpoch: params.newEpoch,
+      next: params.next,
       newLockboxes: params.newLockboxes,
       ...(params.nowMs !== undefined ? { nowMs: params.nowMs } : {}),
     })
@@ -1683,38 +1631,39 @@ export class LogService {
     logId: string,
     params: {
       readonly signer: { readonly publicKey: Uint8Array; readonly signingSeed: Uint8Array }
-      readonly group: string
-      readonly newEpoch: number
+      readonly next: GroupEpochSpec
       readonly newLockboxes: readonly GroupLockbox[]
       readonly removedPrincipalHex?: string
       readonly nowMs?: number
     },
   ): Promise<{ readonly authorityHeight: number; readonly minWriteEpoch: number; readonly layer1WakeupsEmitted: number }> {
     const log = this.#getLog(logId)
-    const commitments = new Set(params.newLockboxes.map(lb => lb.keyCommitment))
-    if (commitments.size !== 1) throw new Error('ROTATION_NEEDS_LOCKBOXES_OF_ONE_KEY')
-    const keyCommitment = [...commitments][0]!
+    const { next } = params
+    const lockboxes = params.newLockboxes.filter(lb => lb.group === next.group && lb.epoch === next.epoch)
+    if (lockboxes.length === 0 || lockboxes.length !== params.newLockboxes.length) {
+      throw new Error('ROTATION_LOCKBOXES_MISMATCH: every lockbox must be of the epoch being started')
+    }
     const nowMs = params.nowMs ?? log.clockMs + 1
     const assertions: AuthorityAssertion[] = [
       ...(params.removedPrincipalHex !== undefined
         ? [{ relation: 'revoke_device' as const, principalHex: params.removedPrincipalHex }]
         : []),
-      { relation: 'group_epoch', group: params.group, epoch: params.newEpoch, keyCommitment },
+      { relation: 'group_epoch', ...next },
     ]
-    const before = new Set([...log.subscriptions.values()].filter(sub => sub.group === params.group).map(sub => sub.subscriptionId))
+    const before = new Set([...log.subscriptions.values()].filter(sub => sub.group === next.group).map(sub => sub.subscriptionId))
     const res = await this.submitAuthorityFact(
       logId,
       createAuthorityFact({ logId, author: params.signer, authorTimeMs: nowMs, assertions }),
       { nowMs },
     )
     if (!res.ok) throw new Error(`${res.code}: ${res.reason}`)
-    const stored = this.#acceptLockboxes(log, params.newLockboxes.filter(lb => lb.group === params.group && lb.epoch === params.newEpoch))
+    const stored = this.#acceptLockboxes(log, lockboxes)
     if (!stored.ok) throw new Error(stored.reason)
-    const remaining = [...log.subscriptions.values()].filter(sub => sub.group === params.group && before.has(sub.subscriptionId))
+    const remaining = [...log.subscriptions.values()].filter(sub => sub.group === next.group && before.has(sub.subscriptionId))
     return {
       authorityHeight: res.authorityHeight,
-      minWriteEpoch: this.#groupEpochs(log, params.group).minWriteEpoch,
-      layer1WakeupsEmitted: params.newEpoch > 1 ? remaining.length : 0,
+      minWriteEpoch: this.#groupEpochs(log, next.group).minWriteEpoch,
+      layer1WakeupsEmitted: next.epoch > 1 ? remaining.length : 0,
     }
   }
 
@@ -1762,7 +1711,6 @@ export class LogService {
     } else if (params.encryptedEnvelope !== undefined) {
       const env = params.encryptedEnvelope
       label = env.label
-      const gState = log.groups.get(env.label)
       const epochs = log.authority.groups.get(env.label)
       if (epochs === undefined || !epochs.commitments.has(env.epoch)) {
         return { ok: false, code: 'UNAUTHORIZED', reason: `Group ${env.label} has no epoch ${env.epoch} on the log` }
@@ -1779,8 +1727,9 @@ export class LogService {
         }
       }
       // The sender is whoever signed the outer payload: a named author, or a holder of this
-      // epoch's mailbox key (a member who chose to hide). Claimed authors are never trusted.
-      const outer = verifyEnvelopeOuter(env, gState?.mailboxKeys.get(env.epoch))
+      // epoch's on-log mailbox key (a member who chose to hide). Claimed authors are never trusted.
+      const mailboxKeyHex = epochs.mailboxKeys.get(env.epoch)
+      const outer = verifyEnvelopeOuter(env, mailboxKeyHex === undefined ? undefined : hexToBytes(mailboxKeyHex))
       if (!outer.ok) {
         return { ok: false, code: 'INVALID_SIGNATURE', reason: outer.reason }
       }
@@ -3202,17 +3151,6 @@ export class LogSession {
     epochKey: Uint8Array,
   ): Promise<EncryptedFactEnvelope> {
     const hideMetadata = this.trustAxes.metadata === 'hardened'
-    if (hideMetadata && this.host) {
-      // Hidden-author envelopes verify under the epoch's mailbox key; register it (idempotent).
-      const registration = signMailboxRegistration({
-        logId: this.logId,
-        group,
-        epoch,
-        groupKey: epochKey,
-        registrant: this.identity,
-      })
-      this.host.registerGroupMailboxKey(this.logId, { group, epoch, ...registration })
-    }
     const header =
       !hideMetadata && item.authoredView !== undefined
         ? buildSignedOuterNoticeHeader({
@@ -3893,7 +3831,7 @@ export class LogSession {
           ? {
               initialGroups: [...inheritedGroupKeys].map(([group, byEpoch]) => {
                 const epoch = Math.max(...byEpoch.keys())
-                return { group, epoch, keyCommitment: epochKeyCommitment(byEpoch.get(epoch)!) }
+                return groupEpoch(group, byEpoch.get(epoch)!, epoch)
               }),
             }
           : {}),

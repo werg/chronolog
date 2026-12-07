@@ -38,7 +38,7 @@ import {
   executeCoupledJointStep,
   FuelExhaustedError,
   generateEpochKey,
-  initialGroup,
+  groupEpoch,
   getProllyRootInfo,
   getStandardJetAnalyzedProgram,
   mutateProllyTree,
@@ -1604,7 +1604,7 @@ describe('Redesign Adversarial Chaos & Property-Fuzz Verification Suite', () => 
         const genesis = await host.createLog({
           creator: admin,
           domains: [{ domain: 'team', label: groupId, isDefaultDomain: true, topics: ['notes'], order: 'authored' }],
-          initialGroups: [initialGroup(groupId, epoch1Key)],
+          initialGroups: [groupEpoch(groupId, epoch1Key)],
         })
         for (const member of ids.slice(1)) {
           await host.admitPrincipal(genesis.logId, { admitter: admin, principalHex: member.publicKeyHex, role: 'writer' })
@@ -1677,9 +1677,8 @@ describe('Redesign Adversarial Chaos & Property-Fuzz Verification Suite', () => 
           )
           const rot = await host.removeMemberAndRotateGroup(genesis.logId, {
             remover: admin,
-            group: groupId,
             removedPrincipalHex: removedId.publicKeyHex,
-            newEpoch: currentEpoch,
+            next: groupEpoch(groupId, nextKey, currentEpoch),
             newLockboxes: lockboxes,
             nowMs: (logicalTime += 500),
           })

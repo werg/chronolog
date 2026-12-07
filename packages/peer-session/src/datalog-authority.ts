@@ -109,9 +109,16 @@ export type AuthorityAssertion =
   | { readonly relation: 'open_join'; readonly role: AuthorityRole }
   /**
    * Start epoch `epoch` of key group `group` (needs `admit`). `epoch` is the next one (a new group
-   * may start at any epoch); writes under earlier epochs stop. Lockboxes of the epoch must carry `keyCommitment`.
+   * may start at any epoch); writes under earlier epochs stop. Lockboxes of the epoch must carry `keyCommitment`;
+   * hidden-author envelopes of the epoch verify under `mailboxKeyHex` (`groupMailboxVerifyKey(epochKey)`).
    */
-  | { readonly relation: 'group_epoch'; readonly group: string; readonly epoch: number; readonly keyCommitment: string }
+  | {
+      readonly relation: 'group_epoch'
+      readonly group: string
+      readonly epoch: number
+      readonly keyCommitment: string
+      readonly mailboxKeyHex: string
+    }
   /** Declare an import under `alias` (needs `bind`), or move it to a later cut of its source (needs `read`). */
   | {
       readonly relation: 'import'
@@ -143,7 +150,7 @@ function assertionToPart(a: AuthorityAssertion): FactPart {
     case 'open_join':
       return { kind: 'assertion', relation: 'open_join', tuple: [a.role] }
     case 'group_epoch':
-      return { kind: 'assertion', relation: 'group_epoch', tuple: [a.group, a.epoch, a.keyCommitment] }
+      return { kind: 'assertion', relation: 'group_epoch', tuple: [a.group, a.epoch, a.keyCommitment, a.mailboxKeyHex] }
     case 'import':
       return {
         kind: 'assertion',
@@ -189,8 +196,8 @@ export function partToAssertion(part: FactPart): AuthorityAssertion | null {
       if (t.length !== 1 || !isRole(t[0])) return null
       return { relation: 'open_join', role: t[0] }
     case 'group_epoch':
-      if (t.length !== 3 || !isStr(t[0]) || !isInt(t[1]) || t[1] < 1 || !isStr(t[2])) return null
-      return { relation: 'group_epoch', group: t[0], epoch: t[1], keyCommitment: t[2] }
+      if (t.length !== 4 || !isStr(t[0]) || !isInt(t[1]) || t[1] < 1 || !isStr(t[2]) || !isStr(t[3])) return null
+      return { relation: 'group_epoch', group: t[0], epoch: t[1], keyCommitment: t[2], mailboxKeyHex: t[3] }
     case 'import':
       if (t.length !== 5 || !isStr(t[0]) || !isStr(t[1]) || !isInt(t[2]) || !isStr(t[3]) || !isStr(t[4])) return null
       return { relation: 'import', alias: t[0], sourceLogId: t[1], height: t[2], statementHash: t[3], root: t[4] }
@@ -249,6 +256,8 @@ export interface GroupEpochRegister {
   currentEpoch: number
   minWriteEpoch: number
   readonly commitments: Map<number, string>
+  /** Mailbox verify key (hex) of each epoch: the only key hidden-author envelopes verify under. */
+  readonly mailboxKeys: Map<number, string>
 }
 
 export interface ImportRegister {
@@ -300,7 +309,7 @@ export class AuthorityRegisters {
     for (const [k, v] of this.openJoins) r.openJoins.set(k, v)
     for (const v of this.revoked) r.revoked.add(v)
     for (const [k, v] of this.groups) {
-      r.groups.set(k, { currentEpoch: v.currentEpoch, minWriteEpoch: v.minWriteEpoch, commitments: new Map(v.commitments) })
+      r.groups.set(k, { currentEpoch: v.currentEpoch, minWriteEpoch: v.minWriteEpoch, commitments: new Map(v.commitments), mailboxKeys: new Map(v.mailboxKeys) })
     }
     for (const [k, v] of this.imports) r.imports.set(k, v)
     for (const [k, v] of this.badNotices) r.badNotices.set(k, v)
@@ -495,11 +504,17 @@ export function applyAuthorityFact(
           return reject('AUTHORITY_MALFORMED', `group ${a.group} is at epoch ${expected - 1}; the next epoch is ${expected}`)
         }
         if (g === undefined) {
-          next.groups.set(a.group, { currentEpoch: a.epoch, minWriteEpoch: a.epoch, commitments: new Map([[a.epoch, a.keyCommitment]]) })
+          next.groups.set(a.group, {
+            currentEpoch: a.epoch,
+            minWriteEpoch: a.epoch,
+            commitments: new Map([[a.epoch, a.keyCommitment]]),
+            mailboxKeys: new Map([[a.epoch, a.mailboxKeyHex]]),
+          })
         } else {
           g.currentEpoch = a.epoch
           g.minWriteEpoch = a.epoch
           g.commitments.set(a.epoch, a.keyCommitment)
+          g.mailboxKeys.set(a.epoch, a.mailboxKeyHex)
         }
         break
       }

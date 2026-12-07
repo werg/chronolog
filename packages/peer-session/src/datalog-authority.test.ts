@@ -15,11 +15,11 @@ import {
   createLogIdentity,
   encryptFactForGroup,
   generateEpochKey,
-  initialGroup,
+  groupEpoch,
   LogService,
+  REQUEST_FRESHNESS_MS,
   sealGroupLockbox,
   signCheckpointClaim,
-  signMailboxRegistration,
   verifyAuthorityBinding,
 } from './log-session.js'
 import type { LogPrincipalIdentity } from './log-session.js'
@@ -209,7 +209,7 @@ describe('host intake of encrypted envelopes', () => {
     const genesis = await host.createLog({
       creator: owner,
       domains: [{ domain: 'private', label: group, isDefaultDomain: true, topics: ['notes'], order: 'arrival' }],
-      initialGroups: [initialGroup(group, groupKey)],
+      initialGroups: [groupEpoch(group, groupKey)],
     })
     await host.admitPrincipal(genesis.logId, { admitter: owner, principalHex: writer.publicKeyHex, role: 'writer' })
     const factBy = (author: LogPrincipalIdentity) =>
@@ -247,28 +247,15 @@ describe('host intake of encrypted envelopes', () => {
     expect((await host.submitEntry(genesis.logId, { domain: 'private', encryptedEnvelope: honest })).ok).toBe(true)
   })
 
-  it('accepts hidden-author envelopes only under a mailbox key a writer registered', async () => {
-    const { host, writer, group, genesis, groupKey, factBy } = await privateLog()
+  it('accepts hidden-author envelopes only under the epoch mailbox key named on the log', async () => {
+    const { host, writer, genesis, groupKey, factBy } = await privateLog()
     const hidden = await encryptFactForGroup({ fact: factBy(writer), groupKey, epoch: 1, hideMetadata: true })
-    const before = await host.submitEntry(genesis.logId, { domain: 'private', encryptedEnvelope: hidden })
-    expect(before.ok).toBe(false)
-
-    const outsider = createLogIdentity()
-    const bogus = host.registerGroupMailboxKey(genesis.logId, {
-      group,
-      epoch: 1,
-      ...signMailboxRegistration({ logId: genesis.logId, group, epoch: 1, groupKey: generateEpochKey(), registrant: outsider }),
-    })
-    expect(bogus.ok).toBe(false)
-
-    const registered = host.registerGroupMailboxKey(genesis.logId, {
-      group,
-      epoch: 1,
-      ...signMailboxRegistration({ logId: genesis.logId, group, epoch: 1, groupKey, registrant: writer }),
-    })
-    expect(registered.ok).toBe(true)
-    const after = await host.submitEntry(genesis.logId, { domain: 'private', encryptedEnvelope: hidden })
-    expect(after.ok).toBe(true)
+    expect((await host.submitEntry(genesis.logId, { domain: 'private', encryptedEnvelope: hidden })).ok).toBe(true)
+    // Signed under a key the log never named: rejected, whoever made it
+    const forged = await encryptFactForGroup({ fact: factBy(writer), groupKey: generateEpochKey(), epoch: 1, hideMetadata: true })
+    const res = await host.submitEntry(genesis.logId, { domain: 'private', encryptedEnvelope: forged })
+    expect(res.ok).toBe(false)
+    if (!res.ok) expect(res.code).toBe('INVALID_SIGNATURE')
   })
 
   it('refuses a fact whose label is not its domain label', async () => {
@@ -291,7 +278,8 @@ describe('host intake of encrypted envelopes', () => {
 
 describe('host actions need signed facts or signed requests', () => {
   async function teamLog() {
-    const host = new LogService()
+    const clock = { ms: Date.now() }
+    const host = new LogService({ now: () => clock.ms })
     const owner = createLogIdentity({ accountId: 'acct:owner' })
     const writer = createLogIdentity()
     const outsider = createLogIdentity()
@@ -300,7 +288,7 @@ describe('host actions need signed facts or signed requests', () => {
     const genesis = await host.createLog({
       creator: owner,
       domains: [{ domain: 'team', label: group, isDefaultDomain: true, topics: ['notes'], order: 'arrival' }],
-      initialGroups: [initialGroup(group, key1)],
+      initialGroups: [groupEpoch(group, key1)],
     })
     await host.admitPrincipal(genesis.logId, { admitter: owner, principalHex: writer.publicKeyHex, role: 'writer' })
     const box = (recipient: LogPrincipalIdentity, epochKey = key1, epoch = 1) =>
@@ -313,8 +301,8 @@ describe('host actions need signed facts or signed requests', () => {
         recipientWrapPublicKey: recipient.wrapPublicKey,
       })
     const req = <B>(signer: LogPrincipalIdentity, action: HostRequestAction, body: B, logId = genesis.logId) =>
-      signHostRequest({ action, logId, body, issuedAtMs: 0, signer })
-    return { host, owner, writer, outsider, group, key1, genesis, box, req }
+      signHostRequest({ action, logId, body, issuedAtMs: Date.now(), signer })
+    return { host, clock, owner, writer, outsider, group, key1, genesis, box, req }
   }
 
   it('stores only lockboxes from readers that match the on-log key commitment, once', async () => {
@@ -330,14 +318,28 @@ describe('host actions need signed facts or signed requests', () => {
     expect(host.storeLockboxes(genesis.logId, req(owner, 'store_lockboxes', { lockboxes: [replacement] })).ok).toBe(false)
   })
 
+  it('refuses requests issued too far from the service clock, so a replay cannot outlive its nonce', async () => {
+    const { host, clock, owner, writer, genesis, box } = await teamLog()
+    const good = await box(writer)
+    const at = (issuedAtMs: number) =>
+      signHostRequest({ action: 'store_lockboxes', logId: genesis.logId, body: { lockboxes: [good] }, issuedAtMs, signer: owner })
+    expect(host.storeLockboxes(genesis.logId, at(clock.ms - REQUEST_FRESHNESS_MS - 1))).toEqual({ ok: false, reason: 'REQUEST_STALE' })
+    expect(host.storeLockboxes(genesis.logId, at(clock.ms + REQUEST_FRESHNESS_MS + 1))).toEqual({ ok: false, reason: 'REQUEST_STALE' })
+    const request = at(clock.ms)
+    expect(host.storeLockboxes(genesis.logId, request).ok).toBe(true)
+    // Once its nonce is forgotten, the request is already stale
+    clock.ms += REQUEST_FRESHNESS_MS + 1
+    expect(host.storeLockboxes(genesis.logId, request)).toEqual({ ok: false, reason: 'REQUEST_STALE' })
+  })
+
   it('rotates groups only through principals who may admit', async () => {
     const { host, owner, writer, group, genesis, box } = await teamLog()
     const key2 = generateEpochKey()
     const boxes = [await box(owner, key2, 2), await box(writer, key2, 2)]
     await expect(
-      host.rotateGroupEpoch(genesis.logId, { rotator: writer, group, newEpoch: 2, newLockboxes: boxes }),
+      host.rotateGroupEpoch(genesis.logId, { rotator: writer, next: groupEpoch(group, key2, 2), newLockboxes: boxes }),
     ).rejects.toThrow(/AUTHORITY_UNAUTHORIZED/u)
-    const rot = await host.rotateGroupEpoch(genesis.logId, { rotator: owner, group, newEpoch: 2, newLockboxes: boxes })
+    const rot = await host.rotateGroupEpoch(genesis.logId, { rotator: owner, next: groupEpoch(group, key2, 2), newLockboxes: boxes })
     expect(rot.minWriteEpoch).toBe(2)
     expect(host.getGroupEpochInfo(genesis.logId, group)).toEqual({ currentEpoch: 2, minWriteEpoch: 2 })
   })
