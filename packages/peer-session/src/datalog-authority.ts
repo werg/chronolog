@@ -18,8 +18,15 @@ import {
   vString,
 } from '@chronolog/datalog'
 import type { DatalogTuple, ReferenceResult } from '@chronolog/datalog'
-import { encodeKernelCbor, signFact, verifySignedFact } from '@chronolog/kernel'
-import type { FactPart, SignedFact } from '@chronolog/kernel'
+import {
+  computeStatementHash,
+  decodeKernelCbor,
+  encodeKernelCbor,
+  signFact,
+  verifySignedFact,
+  verifyStatementSignature,
+} from '@chronolog/kernel'
+import type { DomainSettlementStatement, FactPart, SignedFact, StatementSignature } from '@chronolog/kernel'
 
 export const AUTHORITY_DOMAIN = 'authority' as const
 
@@ -119,14 +126,18 @@ export type AuthorityAssertion =
       readonly keyCommitment: string
       readonly mailboxKeyHex: string
     }
-  /** Declare an import under `alias` (needs `bind`), or move it to a later cut of its source (needs `read`). */
+  /**
+   * Declare an import of view `viewName` of `sourceLogId` under `alias`, pinning the source's
+   * sequencer key (needs `bind`), or move it to a later cut of the same view (needs `read`). The
+   * cut is `statement`, a source settlement statement signed by that sequencer that names the view.
+   */
   | {
       readonly relation: 'import'
       readonly alias: string
       readonly sourceLogId: string
-      readonly height: number
-      readonly statementHash: string
-      readonly root: string
+      readonly viewName: string
+      readonly sequencerHex: string
+      readonly statement: DomainSettlementStatement
     }
   /** Report a notice whose tags do not match its pinned notification view (needs `read`). */
   | { readonly relation: 'bad_notice'; readonly group: string; readonly senderHex: string; readonly factHash: string; readonly viewHash: string }
@@ -155,7 +166,7 @@ function assertionToPart(a: AuthorityAssertion): FactPart {
       return {
         kind: 'assertion',
         relation: 'import',
-        tuple: [a.alias, a.sourceLogId, a.height, a.statementHash, a.root],
+        tuple: [a.alias, a.sourceLogId, a.viewName, a.sequencerHex, bytesToHex(encodeKernelCbor(a.statement))],
       }
     case 'bad_notice':
       return { kind: 'assertion', relation: 'bad_notice', tuple: [a.group, a.senderHex, a.factHash, a.viewHash] }
@@ -199,8 +210,20 @@ export function partToAssertion(part: FactPart): AuthorityAssertion | null {
       if (t.length !== 4 || !isStr(t[0]) || !isInt(t[1]) || t[1] < 1 || !isStr(t[2]) || !isStr(t[3])) return null
       return { relation: 'group_epoch', group: t[0], epoch: t[1], keyCommitment: t[2], mailboxKeyHex: t[3] }
     case 'import':
-      if (t.length !== 5 || !isStr(t[0]) || !isStr(t[1]) || !isInt(t[2]) || !isStr(t[3]) || !isStr(t[4])) return null
-      return { relation: 'import', alias: t[0], sourceLogId: t[1], height: t[2], statementHash: t[3], root: t[4] }
+      if (t.length !== 5 || !t.every(isStr)) return null
+      try {
+        const statement = decodeKernelCbor(hexToBytes(t[4] as string)) as DomainSettlementStatement
+        return {
+          relation: 'import',
+          alias: t[0] as string,
+          sourceLogId: t[1] as string,
+          viewName: t[2] as string,
+          sequencerHex: t[3] as string,
+          statement,
+        }
+      } catch {
+        return null
+      }
     case 'bad_notice':
       if (t.length !== 4 || !t.every(isStr)) return null
       return {
@@ -262,9 +285,40 @@ export interface GroupEpochRegister {
 
 export interface ImportRegister {
   readonly sourceLogId: string
+  readonly viewName: string
+  /** The source sequencer key pinned when the import was declared. */
+  readonly sequencerHex: string
   readonly height: number
   readonly statementHash: string
   readonly root: string
+}
+
+/**
+ * Check that `statement` is a cut of view `viewName` of `sourceLogId` signed by the source
+ * sequencer `sequencerHex`; return the cut it names. Pure: the service and every replica run it.
+ */
+export function verifyImportCut(params: {
+  readonly sourceLogId: string
+  readonly viewName: string
+  readonly sequencerHex: string
+  readonly statement: DomainSettlementStatement
+}):
+  | { readonly ok: true; readonly height: number; readonly statementHash: string; readonly root: string }
+  | { readonly ok: false; readonly reason: string } {
+  const st = params.statement
+  if (typeof st !== 'object' || st === null || !Array.isArray(st.signatures)) return { ok: false, reason: 'import cut is not a statement' }
+  if (st.log !== params.sourceLogId) return { ok: false, reason: 'import cut is not a statement of the source log' }
+  const view = st.links?.localViews?.[params.viewName]
+  if (view === undefined || view.height !== st.height) return { ok: false, reason: `import cut does not settle view ${params.viewName}` }
+  const signatures: readonly StatementSignature[] = st.signatures
+  let signed: boolean
+  try {
+    signed = signatures.some(sig => bytesToHex(sig.signer) === params.sequencerHex && verifyStatementSignature(st, sig))
+  } catch {
+    signed = false
+  }
+  if (!signed) return { ok: false, reason: 'import cut is not signed by the pinned source sequencer' }
+  return { ok: true, height: st.height, statementHash: computeStatementHash(st), root: view.viewRoot }
 }
 
 export interface BadNoticeRecord {
@@ -521,9 +575,15 @@ export function applyAuthorityFact(
       case 'import': {
         // Declaring an alias, or pointing it at another source, is governance (`bind`). Moving a
         // declared alias to a later cut of the same source only relays newer data (`read`).
+        const cut = verifyImportCut(a)
+        if (!cut.ok) return reject('AUTHORITY_MALFORMED', cut.reason)
         const declared = next.imports.get(a.alias)
-        const relay = declared !== undefined && declared.sourceLogId === a.sourceLogId
-        if (relay && a.height < declared.height) {
+        const relay =
+          declared !== undefined &&
+          declared.sourceLogId === a.sourceLogId &&
+          declared.viewName === a.viewName &&
+          declared.sequencerHex === a.sequencerHex
+        if (relay && cut.height < declared.height) {
           return reject('AUTHORITY_MALFORMED', `import ${a.alias} is already at height ${declared.height}`)
         }
         if (!has(relay ? 'read' : 'bind')) {
@@ -531,9 +591,11 @@ export function applyAuthorityFact(
         }
         next.imports.set(a.alias, {
           sourceLogId: a.sourceLogId,
-          height: a.height,
-          statementHash: a.statementHash,
-          root: a.root,
+          viewName: a.viewName,
+          sequencerHex: a.sequencerHex,
+          height: cut.height,
+          statementHash: cut.statementHash,
+          root: cut.root,
         })
         break
       }

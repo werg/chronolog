@@ -413,7 +413,7 @@ async function checkLogSessionBatchedCatchup(): Promise<Record<string, number>> 
   for (let i = 0; i < N; i++) {
     aliceS.authorCommand({ domain: 'app', topic: 'counter', command: 'inc', input: {}, authorTimeMs: 1_700_000_001_000 + i })
   }
-  await aliceS.syncWithHost({ nowMs: 1_700_000_002_000 })
+  await aliceS.syncWithHost()
   const cpRoot = await host.cas.put(utf8('reg-cp-15'), [], 'public')
   await host.publishCheckpoint(genesis.logId, { domain: 'app', height: 15, stateRoot: cpRoot })
 
@@ -427,7 +427,7 @@ async function checkLogSessionBatchedCatchup(): Promise<Record<string, number>> 
     initialBindings: [{ domain: 'app', topic: 'counter', programHash: counterProg.hash, initialState: 15 }],
   })
   reduceCalls = 0
-  await bobBoot.bootFromHost({ authenticated: true, trustedClaimers: new Set([host.identity.publicKeyHex]), nowMs: 1_700_000_003_000 })
+  await bobBoot.bootFromHost({ authenticated: true, trustedClaimers: new Set([host.identity.publicKeyHex]) })
   const bootReduceCalls = reduceCalls
   assert(bootReduceCalls === 15, `1-RTT boot with 15 deltas expected reduceCalls=15 (batched O(k)), got ${bootReduceCalls}`)
 
@@ -441,7 +441,7 @@ async function checkLogSessionBatchedCatchup(): Promise<Record<string, number>> 
     initialBindings: [{ domain: 'app', topic: 'counter', programHash: counterProg.hash, initialState: 0 }],
   })
   reduceCalls = 0
-  await bobPull.syncWithHost({ nowMs: 1_700_000_003_500 })
+  await bobPull.syncWithHost()
   const pullReduceCalls = reduceCalls
   assert(pullReduceCalls === N, `sequenced pull of ${N} entries expected reduceCalls=${N} (batched O(N)), got ${pullReduceCalls}`)
 

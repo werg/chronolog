@@ -112,7 +112,7 @@ const aliceSession = new LogSession({
 aliceSession.setGroupKey(privateGroupId, 1, epoch1Key)
 aliceSession.authorCommand({ domain: 'public', topic: 'feed', command: 'add', input: { text: 'hello world' }, authorTimeMs: 1_700_000_001_000 })
 aliceSession.authorCommand({ domain: 'private', topic: 'notes', command: 'add', input: { text: 'classified-note' }, authorTimeMs: 1_700_000_002_000 })
-await aliceSession.syncWithHost({ nowMs: 1_700_000_002_000 })
+await aliceSession.syncWithHost()
 
 // Bob self-admits with a fresh host attestation + pre-sealed lockbox
 const bobFirstBoot = new LogSession({
@@ -132,10 +132,9 @@ const admitted = await bobFirstBoot.selfAdmit({
   attestation: host.issueJoinAttestation(genesis.logId, {
     deviceHex: bob.publicKeyHex,
     accountId: 'acct:bob',
-    issuedAtMs: 1_700_000_002_900,
+    issuedAtMs: Date.now(),
   }),
   lockboxes: [bobBox],
-  nowMs: 1_700_000_003_000,
 })
 assert.equal(admitted.ok, true)
 
@@ -154,7 +153,6 @@ const bobReturning = new LogSession({
 const boot = await bobReturning.bootFromHost({
   authenticated: true,
   trustedClaimers: new Set([host.identity.publicKeyHex]),
-  nowMs: 1_700_000_004_000,
 })
 assert.equal(boot.principalProofVerified, true)
 const proofCheck = verifyProllyProof(boot.response.authorityRoot, boot.response.principalProof, {

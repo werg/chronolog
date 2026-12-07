@@ -12,17 +12,19 @@ import { signHostRequest } from './datalog-authority.js'
 import type { AuthorityAssertion, AuthorityGenesis, HostRequestAction } from './datalog-authority.js'
 import { signFact } from '@chronolog/kernel'
 import {
+  createBootAuthProof,
   createLogIdentity,
   encryptFactForGroup,
   generateEpochKey,
   groupEpoch,
   LogService,
+  LogSession,
   REQUEST_FRESHNESS_MS,
   sealGroupLockbox,
   signCheckpointClaim,
   verifyAuthorityBinding,
 } from './log-session.js'
-import type { LogPrincipalIdentity } from './log-session.js'
+import type { BootRequest, BootResponse, LogPrincipalIdentity } from './log-session.js'
 
 const LOG = 'f'.repeat(64)
 
@@ -200,7 +202,7 @@ describe('host sequencing of authority facts', () => {
 })
 
 describe('host intake of encrypted envelopes', () => {
-  async function privateLog() {
+  async function privateLog(extra?: { readonly ingressRateLimit?: { readonly maxPerWindow: number } }) {
     const host = new LogService()
     const owner = createLogIdentity({ accountId: 'acct:owner' })
     const writer = createLogIdentity()
@@ -210,6 +212,7 @@ describe('host intake of encrypted envelopes', () => {
       creator: owner,
       domains: [{ domain: 'private', label: group, isDefaultDomain: true, topics: ['notes'], order: 'arrival' }],
       initialGroups: [groupEpoch(group, groupKey)],
+      ...extra,
     })
     await host.admitPrincipal(genesis.logId, { admitter: owner, principalHex: writer.publicKeyHex, role: 'writer' })
     const factBy = (author: LogPrincipalIdentity) =>
@@ -256,6 +259,36 @@ describe('host intake of encrypted envelopes', () => {
     const res = await host.submitEntry(genesis.logId, { domain: 'private', encryptedEnvelope: forged })
     expect(res.ok).toBe(false)
     if (!res.ok) expect(res.code).toBe('INVALID_SIGNATURE')
+  })
+
+  it('rate-limits hidden senders as one pool per group epoch, sized by its members', async () => {
+    const { host, owner, writer, group, genesis, groupKey, factBy } = await privateLog({ ingressRateLimit: { maxPerWindow: 2 } })
+    const lockboxes = await Promise.all(
+      [owner, writer].map(m =>
+        sealGroupLockbox({
+          logId: genesis.logId,
+          group,
+          epoch: 1,
+          epochKey: groupKey,
+          recipientPublicKeyHex: m.publicKeyHex,
+          recipientWrapPublicKey: m.wrapPublicKey,
+        }),
+      ),
+    )
+    const stored = host.storeLockboxes(
+      genesis.logId,
+      signHostRequest({ action: 'store_lockboxes', logId: genesis.logId, body: { lockboxes }, issuedAtMs: Date.now(), signer: owner }),
+    )
+    expect(stored.ok).toBe(true)
+    const hidden = () => encryptFactForGroup({ fact: factBy(writer), groupKey, epoch: 1, hideMetadata: true })
+    // Two members at two writes each: four hidden writes per window, then the pool is spent
+    for (let i = 0; i < 4; i++) {
+      expect((await host.submitEntry(genesis.logId, { domain: 'private', encryptedEnvelope: await hidden() })).ok).toBe(true)
+    }
+    const fifth = await host.submitEntry(genesis.logId, { domain: 'private', encryptedEnvelope: await hidden() })
+    expect(fifth.ok).toBe(false)
+    if (!fifth.ok && fifth.code === 'INGRESS_RATE_LIMITED') expect(fifth.principalHex).toBe(`mailbox:${group}:1`)
+    else expect.fail('expected INGRESS_RATE_LIMITED')
   })
 
   it('refuses a fact whose label is not its domain label', async () => {
@@ -332,6 +365,57 @@ describe('host actions need signed facts or signed requests', () => {
     expect(host.storeLockboxes(genesis.logId, request)).toEqual({ ok: false, reason: 'REQUEST_STALE' })
   })
 
+  it('accepts a boot proof once, and only while fresh', async () => {
+    const { host, clock, writer, genesis } = await teamLog()
+    const proof = createBootAuthProof(writer, genesis.logId, 'n1', clock.ms)
+    expect((await host.boot({ logId: genesis.logId, authProof: proof })).authenticated).toBe(true)
+    await expect(host.boot({ logId: genesis.logId, authProof: proof })).rejects.toThrow('BOOT_AUTH_PROOF_REPLAYED')
+    const old = createBootAuthProof(writer, genesis.logId, 'n2', clock.ms - REQUEST_FRESHNESS_MS - 1)
+    await expect(host.boot({ logId: genesis.logId, authProof: old })).rejects.toThrow('BOOT_AUTH_PROOF_STALE')
+  })
+
+  it('keeps an opened group key only if it is the key the log named for that epoch', async () => {
+    // A service that answers boots with a lockbox for a key of its own choosing
+    let forged: Awaited<ReturnType<typeof sealGroupLockbox>> | null = null
+    class LyingService extends LogService {
+      override async boot(request: BootRequest): Promise<BootResponse> {
+        const res = await super.boot(request)
+        return forged === null ? res : { ...res, lockboxes: [forged] }
+      }
+    }
+    const host = new LyingService()
+    const owner = createLogIdentity({ accountId: 'acct:owner' })
+    const member = createLogIdentity()
+    const group = 'c'.repeat(64)
+    const key1 = generateEpochKey()
+    const genesis = await host.createLog({
+      creator: owner,
+      domains: [{ domain: 'team', label: group, isDefaultDomain: true, topics: ['notes'], order: 'arrival' }],
+      initialGroups: [groupEpoch(group, key1)],
+    })
+    const seal = (epochKey: Uint8Array) =>
+      sealGroupLockbox({
+        logId: genesis.logId,
+        group,
+        epoch: 1,
+        epochKey,
+        recipientPublicKeyHex: member.publicKeyHex,
+        recipientWrapPublicKey: member.wrapPublicKey,
+      })
+    await host.admitPrincipal(genesis.logId, { admitter: owner, principalHex: member.publicKeyHex, role: 'writer', lockboxes: [await seal(key1)] })
+    const session = () => new LogSession({ logId: genesis.logId, identity: member, host, domains: genesis.domains })
+
+    forged = await seal(generateEpochKey())
+    const lied = session()
+    expect((await lied.bootFromHost()).unwrappedLockboxCount).toBe(0)
+    expect(lied.getGroupKey(group, 1)).toBeNull()
+
+    forged = null
+    const honest = session()
+    expect((await honest.bootFromHost()).unwrappedLockboxCount).toBe(1)
+    expect(honest.getGroupKey(group, 1)?.key).toEqual(key1)
+  })
+
   it('rotates groups only through principals who may admit', async () => {
     const { host, owner, writer, group, genesis, box } = await teamLog()
     const key2 = generateEpochKey()
@@ -357,16 +441,46 @@ describe('host actions need signed facts or signed requests', () => {
   })
 
   it('needs bind to publish exports or declare imports, read to relay an import, admin to delete', async () => {
-    const { host, owner, writer, outsider, genesis, req } = await teamLog()
+    const { host, owner, writer, genesis, req } = await teamLog()
     const body = { domain: 'team', viewName: 'v', entries: [['k', new Uint8Array([1])]] as const }
     await expect(host.publishExportedView(genesis.logId, req(writer, 'publish_export', body))).rejects.toThrow(/bind/u)
     const cut = await host.publishExportedView(genesis.logId, req(owner, 'publish_export', body))
 
-    const imp = { alias: 'self', sourceLogId: genesis.logId, height: cut.height, statementHash: cut.statementHash, root: cut.viewRoot }
-    await expect(host.activateForeignImport(genesis.logId, { activator: writer, ...imp })).rejects.toThrow(/bind/u)
-    await host.activateForeignImport(genesis.logId, { activator: owner, ...imp })
-    await host.activateForeignImport(genesis.logId, { activator: writer, ...imp, height: cut.height + 1 })
-    await expect(host.activateForeignImport(genesis.logId, { activator: writer, ...imp, height: 0 })).rejects.toThrow(/already at height/u)
+    const later = await host.publishExportedView(genesis.logId, req(owner, 'publish_export', body))
+
+    const imp = { alias: 'self', sourceLogId: genesis.logId, viewName: 'v', sequencerHex: genesis.sequencerPublicKeyHex }
+    await expect(host.activateForeignImport(genesis.logId, { activator: writer, ...imp, statement: cut.statement })).rejects.toThrow(/bind/u)
+    await host.activateForeignImport(genesis.logId, { activator: owner, ...imp, statement: cut.statement })
+    await host.activateForeignImport(genesis.logId, { activator: writer, ...imp, statement: later.statement })
+    await expect(host.activateForeignImport(genesis.logId, { activator: writer, ...imp, statement: cut.statement })).rejects.toThrow(
+      /already at height/u,
+    )
+  })
+
+  it('accepts only import cuts the pinned source sequencer signed', async () => {
+    const { host, owner, genesis, req } = await teamLog()
+    const body = { domain: 'team', viewName: 'v', entries: [['k', new Uint8Array([1])]] as const }
+    const cut = await host.publishExportedView(genesis.logId, req(owner, 'publish_export', body))
+    const imp = { activator: owner, alias: 'self', sourceLogId: genesis.logId, viewName: 'v' }
+    // A key that is not the source's sequencer cannot be pinned, nor can a cut it did not sign pass
+    await expect(
+      host.activateForeignImport(genesis.logId, { ...imp, sequencerHex: owner.publicKeyHex, statement: cut.statement }),
+    ).rejects.toThrow(/IMPORT_SEQUENCER_MISMATCH/u)
+    const forgedRoot = {
+      ...cut.statement,
+      links: { ...cut.statement.links, localViews: { v: { height: cut.height, viewRoot: 'e'.repeat(64) } } },
+    }
+    await expect(
+      host.activateForeignImport(genesis.logId, { ...imp, sequencerHex: genesis.sequencerPublicKeyHex, statement: forgedRoot }),
+    ).rejects.toThrow(/not signed by the pinned source sequencer/u)
+    await expect(
+      host.activateForeignImport(genesis.logId, { ...imp, viewName: 'other', sequencerHex: genesis.sequencerPublicKeyHex, statement: cut.statement }),
+    ).rejects.toThrow(/does not settle view other/u)
+    await host.activateForeignImport(genesis.logId, { ...imp, sequencerHex: genesis.sequencerPublicKeyHex, statement: cut.statement })
+  })
+
+  it('deletes a log only for an admin', async () => {
+    const { host, owner, writer, outsider, genesis, req } = await teamLog()
 
     await expect(host.deleteLog(req(writer, 'delete_log', {}))).rejects.toThrow(/admin/u)
     await expect(host.deleteLog(req(outsider, 'delete_log', {}))).rejects.toThrow(/admin/u)

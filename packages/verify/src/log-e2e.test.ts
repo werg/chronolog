@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { beforeEach, describe, expect, it } from 'vitest'
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import { createSqliteCasDriver } from 'chronolog-db'
 import {
@@ -18,8 +18,11 @@ import {
 import type { DomainProgram, HostRequestAction, LogPrincipalIdentity } from '@chronolog/peer-session'
 
 const signed = <B>(signer: LogPrincipalIdentity, action: HostRequestAction, logId: string, body: B) =>
-  signHostRequest({ action, logId, body, issuedAtMs: Date.now(), signer })
+  signHostRequest({ action, logId, body, issuedAtMs: clock.ms, signer })
 import { createWorkerCryptoSuiteRegistry, SUITE_MLDSA65_HASH } from '../../authority/src/index.js'
+
+/** Manual clock for the service and devices: tests set the time rather than pass it to each call. */
+const clock = { ms: 0, now: (): number => clock.ms, set(ms: number): void { clock.ms = ms } }
 
 /** Simple deterministic append-log domain program for E2E tests. */
 function createNotesProgram(options?: { readonly requireCanWrite?: boolean }): DomainProgram {
@@ -43,11 +46,13 @@ function createNotesProgram(options?: { readonly requireCanWrite?: boolean }): D
 }
 
 describe('Phase 3 Redesign E2E Acceptance Suite (Workstreams d, e, k)', () => {
+  beforeEach(() => clock.set(0))
+
   // =========================================================================
   // 1. 1-RTT Boot (brand-new device self-admission vs. returning principal)
   // =========================================================================
   it('1. 1-RTT boot: unauthenticated brand-new device self-admits in RTT #2; returning principal gets verified Prolly proof, checkpoint & deltas in RTT #1', async () => {
-    const host = new LogService()
+    const host = new LogService({ now: clock.now })
     const owner = createLogIdentity({ accountId: 'acct:alice' })
     const newDevice = createLogIdentity({ accountId: 'acct:bob' })
     const groupId = bytesToHex(sha256Sync(utf8('group:private-notes')))
@@ -108,6 +113,7 @@ describe('Phase 3 Redesign E2E Acceptance Suite (Workstreams d, e, k)', () => {
 
     // Owner writes a public entry (height 1) + checkpoint, then a second public entry (delta) + private entry
     const ownerSession = new LogSession({
+      now: clock.now,
       logId: genesis.logId,
       identity: owner,
       host,
@@ -121,16 +127,19 @@ describe('Phase 3 Redesign E2E Acceptance Suite (Workstreams d, e, k)', () => {
     ownerSession.setGroupKey(groupId, 1, epoch1Key)
 
     ownerSession.authorCommand({ domain: 'public', topic: 'feed', command: 'add', input: { text: 'pub-1' }, authorTimeMs: 1_700_000_001_000 })
-    await ownerSession.syncWithHost({ nowMs: 1_700_000_001_000 })
+    clock.set(1_700_000_001_000)
+    await ownerSession.syncWithHost()
     const pubCpRoot = await host.cas.put(utf8('public-cp-h1'), [], 'public')
     await host.publishCheckpoint(genesis.logId, { domain: 'public', height: 1, stateRoot: pubCpRoot })
 
     ownerSession.authorCommand({ domain: 'public', topic: 'feed', command: 'add', input: { text: 'pub-2-delta' }, authorTimeMs: 1_700_000_002_000 })
     ownerSession.authorCommand({ domain: 'private', topic: 'notes', command: 'add', input: { text: 'priv-secret' }, authorTimeMs: 1_700_000_002_500 })
-    await ownerSession.syncWithHost({ nowMs: 1_700_000_002_500 })
+    clock.set(1_700_000_002_500)
+    await ownerSession.syncWithHost()
 
     // --- RTT #1: Unauthenticated brand-new device boot ---
     const bobSession = new LogSession({
+      now: clock.now,
       logId: genesis.logId,
       identity: newDevice,
       host,
@@ -152,6 +161,7 @@ describe('Phase 3 Redesign E2E Acceptance Suite (Workstreams d, e, k)', () => {
     expect(boot1.response.lockboxes).toHaveLength(0)
 
     // --- RTT #2: Self-admission (reject stale attestation first, then succeed with fresh attestation) ---
+    clock.set(1_700_000_003_000)
     const stale = await bobSession.selfAdmit({
       accountId: 'acct:bob',
       // Signed long ago: older than the log's attestation skew at the authority clock
@@ -161,12 +171,12 @@ describe('Phase 3 Redesign E2E Acceptance Suite (Workstreams d, e, k)', () => {
         issuedAtMs: 1_699_000_000_000,
         ttlMs: 1_000_000_000,
       }),
-      nowMs: 1_700_000_003_000,
     })
     expect(stale.ok).toBe(false)
 
     // An attestation signed by a key the log does not trust is refused, whatever it says.
     const rogue = createLogIdentity()
+    clock.set(1_700_000_003_000)
     const forged = await bobSession.selfAdmit({
       accountId: 'acct:bob',
       attestation: {
@@ -181,10 +191,10 @@ describe('Phase 3 Redesign E2E Acceptance Suite (Workstreams d, e, k)', () => {
           expiresAtMs: 1_700_001_000_000,
         }),
       },
-      nowMs: 1_700_000_003_000,
     })
     expect(forged.ok).toBe(false)
 
+    clock.set(1_700_000_003_000)
     const admitted = await bobSession.selfAdmit({
       accountId: 'acct:bob',
       attestation: host.issueJoinAttestation(genesis.logId, {
@@ -193,7 +203,6 @@ describe('Phase 3 Redesign E2E Acceptance Suite (Workstreams d, e, k)', () => {
         issuedAtMs: 1_700_000_002_900,
       }),
       lockboxes: [bobBox],
-      nowMs: 1_700_000_003_000,
     })
     expect(admitted.ok).toBe(true)
     expect(admitted.principalProofVerified).toBe(true)
@@ -201,6 +210,7 @@ describe('Phase 3 Redesign E2E Acceptance Suite (Workstreams d, e, k)', () => {
 
     // --- Returning authenticated principal: single 1-RTT boot gets proof, private domains, checkpoint & deltas ---
     const bobReturning = new LogSession({
+      now: clock.now,
       logId: genesis.logId,
       identity: newDevice,
       host,
@@ -211,10 +221,10 @@ describe('Phase 3 Redesign E2E Acceptance Suite (Workstreams d, e, k)', () => {
         { domain: 'private', topic: 'notes', programHash: notesProg.hash, initialState: [] },
       ],
     })
+    clock.set(1_700_000_004_000)
     const bootReturn = await bobReturning.bootFromHost({
       authenticated: true,
       trustedClaimers: new Set([host.identity.publicKeyHex]),
-      nowMs: 1_700_000_004_000,
     })
     expect(bootReturn.response.authenticated).toBe(true)
     expect(bootReturn.principalProofVerified).toBe(true)
@@ -240,7 +250,7 @@ describe('Phase 3 Redesign E2E Acceptance Suite (Workstreams d, e, k)', () => {
   // 2. Multi-peer convergence over sequenced catch-up + intrinsic Negentropy
   // =========================================================================
   it('2. Multi-peer convergence over sequenced catch-up + content-intrinsic Negentropy after network partition', async () => {
-    const host = new LogService()
+    const host = new LogService({ now: clock.now })
     const alice = createLogIdentity({ accountId: 'acct:alice' })
     const bob = createLogIdentity({ accountId: 'acct:bob' })
     const carol = createLogIdentity({ accountId: 'acct:carol' })
@@ -255,6 +265,7 @@ describe('Phase 3 Redesign E2E Acceptance Suite (Workstreams d, e, k)', () => {
 
     const makePeer = (id: ReturnType<typeof createLogIdentity>, hideMetadata = false) =>
       new LogSession({
+        now: clock.now,
         logId: genesis.logId,
         identity: id,
         host,
@@ -270,8 +281,10 @@ describe('Phase 3 Redesign E2E Acceptance Suite (Workstreams d, e, k)', () => {
 
     // Phase 1: Alice writes initial fact and Bob catches up via sequenced pullAfter
     peerA.authorCommand({ domain: 'app', topic: 'notes', command: 'add', input: { text: 'a-0' }, authorTimeMs: 1000 })
-    await peerA.syncWithHost({ nowMs: 1000 })
-    const bCatchup = await peerB.syncWithHost({ nowMs: 1001 })
+    clock.set(1000)
+    await peerA.syncWithHost()
+    clock.set(1001)
+    const bCatchup = await peerB.syncWithHost()
     expect(bCatchup.pulledCount).toBe(1)
 
     // Phase 2: Network partition! Bob and Carol go offline from host and author concurrent facts
@@ -280,7 +293,8 @@ describe('Phase 3 Redesign E2E Acceptance Suite (Workstreams d, e, k)', () => {
 
     // Alice keeps writing to host during partition
     peerA.authorCommand({ domain: 'app', topic: 'notes', command: 'add', input: { text: 'a-1' }, authorTimeMs: 2500 })
-    await peerA.syncWithHost({ nowMs: 2500 })
+    clock.set(2500)
+    await peerA.syncWithHost()
 
     // Bob and Carol author concurrent interleaved offline facts (never touching sequencer positions!)
     for (let i = 0; i < 6; i++) {
@@ -307,9 +321,12 @@ describe('Phase 3 Redesign E2E Acceptance Suite (Workstreams d, e, k)', () => {
     // Phase 3: Partition heals — all 3 peers sync & reconcile with host and converge bit-identically!
     peerB.setOnline(true)
     peerC.setOnline(true)
-    await peerB.syncWithHost({ nowMs: 5000 })
-    await peerC.syncWithHost({ nowMs: 5001 })
-    await peerA.syncWithHost({ nowMs: 5002 })
+    clock.set(5000)
+    await peerB.syncWithHost()
+    clock.set(5001)
+    await peerC.syncWithHost()
+    clock.set(5002)
+    await peerA.syncWithHost()
     const hostRec = await peerA.reconcileWithHost('app')
     expect(hostRec.hostMissingIds).toHaveLength(0)
 
@@ -327,7 +344,7 @@ describe('Phase 3 Redesign E2E Acceptance Suite (Workstreams d, e, k)', () => {
   // 3. Honest offline-writer rewrap retry across member removal + rotation
   // =========================================================================
   it('3. Honest offline-writer rewrap retry across member removal & minWriteEpoch rotation (zero offline edits lost; removed member blocked)', async () => {
-    const host = new LogService()
+    const host = new LogService({ now: clock.now })
     const alice = createLogIdentity({ accountId: 'acct:alice' })
     const bob = createLogIdentity({ accountId: 'acct:bob' })
     const charlie = createLogIdentity({ accountId: 'acct:charlie' })
@@ -346,6 +363,7 @@ describe('Phase 3 Redesign E2E Acceptance Suite (Workstreams d, e, k)', () => {
 
     const makePeer = (id: ReturnType<typeof createLogIdentity>) => {
       const s = new LogSession({
+        now: clock.now,
         logId: genesis.logId,
         identity: id,
         host,
@@ -386,32 +404,35 @@ describe('Phase 3 Redesign E2E Acceptance Suite (Workstreams d, e, k)', () => {
       recipientPublicKeyHex: bob.publicKeyHex,
       recipientWrapPublicKey: bob.wrapPublicKey,
     })
+    clock.set(11_000)
     const rot = await host.removeMemberAndRotateGroup(genesis.logId, {
       remover: alice,
       removedPrincipalHex: charlie.publicKeyHex,
       next: groupEpoch(groupId, epoch2Key, 2),
       newLockboxes: [aliceLb2, bobLb2],
-      nowMs: 11_000,
     })
     expect(rot.minWriteEpoch).toBe(2)
     aliceSession.setGroupKey(groupId, 2, epoch2Key)
 
     // Removed member Charlie attempts to write under stale epoch 1 -> rejected with EPOCH_ROTATION_REQUIRED & no lockbox!
     charlieSession.authorCommand({ domain: 'team', topic: 'notes', command: 'add', input: { text: 'charlie-stale' }, authorTimeMs: 11_100 })
-    const charlieSync = await charlieSession.syncWithHost({ nowMs: 11_200 })
+    clock.set(11_200)
+    const charlieSync = await charlieSession.syncWithHost()
     expect(charlieSync.pushedCount).toBe(0)
     expect(charlieSync.rejected[0]?.code).toBe('MEMBER_REMOVED_NO_KEY')
 
     // Honest offline writer Bob reconnects -> automatic rewrap retry preserves BOTH offline edits!
     bobSession.setOnline(true)
-    const bobSync = await bobSession.syncWithHost({ nowMs: 12_000 })
+    clock.set(12_000)
+    const bobSync = await bobSession.syncWithHost()
     expect(bobSync.rewrappedCount).toBe(2)
     expect(bobSync.pushedCount).toBe(2)
     expect(bobSync.rejected).toHaveLength(0)
     expect(bobSession.getGroupKey(groupId)?.epoch).toBe(2)
 
     // Alice pulls Bob's rewrapped facts and verifies exact original factIds & content!
-    await aliceSession.syncWithHost({ nowMs: 12_100 })
+    clock.set(12_100)
+    await aliceSession.syncWithHost()
     const aliceNotes = aliceSession.getEngine('team').getTopicState('notes') as Array<{ text: string }>
     expect(aliceNotes.map(n => n.text)).toEqual(['bob-offline-1', 'bob-offline-2'])
   })
@@ -421,7 +442,7 @@ describe('Phase 3 Redesign E2E Acceptance Suite (Workstreams d, e, k)', () => {
   //    honest older-view protection, and bad_notice K-confirmation revocation
   // =========================================================================
   it('4. Notifications: Layer-2 opaque tags, Layer-1 epoch-rotation wakeup, older-view protection, and bad_notice K-confirmation revocation', async () => {
-    const host = new LogService()
+    const host = new LogService({ now: clock.now })
     const alice = createLogIdentity({ accountId: 'acct:alice' })
     const reviewPilot = createLogIdentity({ accountId: 'acct:review-pilot' })
     const releaseCaptain = createLogIdentity({ accountId: 'acct:release-captain' })
@@ -460,6 +481,7 @@ describe('Phase 3 Redesign E2E Acceptance Suite (Workstreams d, e, k)', () => {
 
     const makeChatPeer = (id: ReturnType<typeof createLogIdentity>) => {
       const s = new LogSession({
+        now: clock.now,
         logId: genesis.logId,
         identity: id,
         host,
@@ -484,7 +506,8 @@ describe('Phase 3 Redesign E2E Acceptance Suite (Workstreams d, e, k)', () => {
 
     // Part A: Layer-2 opaque tag matching via signed OuterNoticeHeader wakes ONLY @review-pilot
     aliceS.authorCommand({ domain: 'chat', topic: 'messages', command: 'add', input: { text: 'hey @review-pilot please check PR' }, authorTimeMs: 1000 })
-    await aliceS.syncWithHost({ nowMs: 1000 })
+    clock.set(1000)
+    await aliceS.syncWithHost()
 
     const pilotReport1 = await pilotS.pollAndVerifyNotices({ domain: 'chat' })
     const captainReport1 = await captainS.pollAndVerifyNotices({ domain: 'chat' })
@@ -525,11 +548,11 @@ describe('Phase 3 Redesign E2E Acceptance Suite (Workstreams d, e, k)', () => {
       recipientPublicKeyHex: spammer.publicKeyHex,
       recipientWrapPublicKey: spammer.wrapPublicKey,
     })
+    clock.set(2000)
     const rot = await host.rotateGroupEpoch(genesis.logId, {
       rotator: alice,
       next: groupEpoch(groupId, epoch2Key, 2),
       newLockboxes: [aliceLb2, pilotLb2, captainLb2, spammerLb2],
-      nowMs: 2000,
     })
     expect(rot.layer1WakeupsEmitted).toBe(2) // both pilot & captain got automatic Layer-1 wakeup!
 
@@ -551,7 +574,8 @@ describe('Phase 3 Redesign E2E Acceptance Suite (Workstreams d, e, k)', () => {
       authorTimeMs: 2500,
       authoredView: viewV1, // older pinned viewHash!
     })
-    await aliceS.syncWithHost({ nowMs: 2500 })
+    clock.set(2500)
+    await aliceS.syncWithHost()
 
     const olderViewReport = await pilotS.pollAndVerifyNotices({ domain: 'chat' })
     expect(olderViewReport.acceptedNotices).toHaveLength(1)
@@ -576,14 +600,16 @@ describe('Phase 3 Redesign E2E Acceptance Suite (Workstreams d, e, k)', () => {
       authoredView: viewV1,
       overrideNoticeTags: forgedTags,
     })
-    await spammerS.syncWithHost({ nowMs: 3000 })
+    clock.set(3000)
+    await spammerS.syncWithHost()
 
     const pilotBad1 = await pilotS.pollAndVerifyNotices({ domain: 'chat' })
     const captainBad1 = await captainS.pollAndVerifyNotices({ domain: 'chat', confirmExisting: true })
     expect(pilotBad1.flaggedBadNotices).toHaveLength(1)
     expect(captainBad1.flaggedBadNotices).toHaveLength(1)
     // After 1 confirmed bad notice (< K=2), spammer's notify capability is NOT yet revoked
-    expect(host.canNotify(genesis.logId, groupId, spammer.publicKeyHex, 3000)).toBe(true)
+    clock.set(3000)
+    expect(host.canNotify(genesis.logId, groupId, spammer.publicKeyHex)).toBe(true)
 
     // Forged bad notice #2 -> second independent confirmation reaches K = 2 -> REVOKED!
     spammerS.authorCommand({
@@ -595,13 +621,15 @@ describe('Phase 3 Redesign E2E Acceptance Suite (Workstreams d, e, k)', () => {
       authoredView: viewV1,
       overrideNoticeTags: forgedTags,
     })
-    await spammerS.syncWithHost({ nowMs: 3100 })
+    clock.set(3100)
+    await spammerS.syncWithHost()
 
     const pilotBad2 = await pilotS.pollAndVerifyNotices({ domain: 'chat' })
     const captainBad2 = await captainS.pollAndVerifyNotices({ domain: 'chat', confirmExisting: true })
     expect(pilotBad2.flaggedBadNotices).toHaveLength(1)
     expect(captainBad2.flaggedBadNotices).toHaveLength(1)
-    expect(host.canNotify(genesis.logId, groupId, spammer.publicKeyHex, 3100)).toBe(false)
+    clock.set(3100)
+    expect(host.canNotify(genesis.logId, groupId, spammer.publicKeyHex)).toBe(false)
 
     // Spammer's 3rd attempt is silently dropped from Layer-2 delivery by the host!
     spammerS.authorCommand({
@@ -613,7 +641,8 @@ describe('Phase 3 Redesign E2E Acceptance Suite (Workstreams d, e, k)', () => {
       authoredView: viewV1,
       overrideNoticeTags: forgedTags,
     })
-    await spammerS.syncWithHost({ nowMs: 3200 })
+    clock.set(3200)
+    await spammerS.syncWithHost()
     const afterRevoke = await pilotS.pollAndVerifyNotices({ domain: 'chat' })
     expect(afterRevoke.acceptedNotices).toHaveLength(0)
     expect(afterRevoke.flaggedBadNotices).toHaveLength(0)
@@ -640,7 +669,7 @@ describe('Phase 3 Redesign E2E Acceptance Suite (Workstreams d, e, k)', () => {
   // 5. Cross-log export/import push delivery with exact committed dependency cuts
   // =========================================================================
   it('5. Cross-log export/import push delivery: later source revocation denies future commands WITHOUT rewriting earlier settled prefix', async () => {
-    const host = new LogService()
+    const host = new LogService({ now: clock.now })
     const orgAdmin = createLogIdentity({ accountId: 'acct:org-admin' })
     const alice = createLogIdentity({ accountId: 'acct:alice' })
     const guardedNotesProg = createNotesProgram({ requireCanWrite: true })
@@ -659,6 +688,7 @@ describe('Phase 3 Redesign E2E Acceptance Suite (Workstreams d, e, k)', () => {
     await host.admitPrincipal(projectGenesis.logId, { admitter: orgAdmin, principalHex: alice.publicKeyHex, role: 'writer' })
 
     const projectSession = new LogSession({
+      now: clock.now,
       logId: projectGenesis.logId,
       identity: alice,
       host,
@@ -683,6 +713,7 @@ describe('Phase 3 Redesign E2E Acceptance Suite (Workstreams d, e, k)', () => {
     })
 
     // Cut #1: TeamHome includes Alice -> push wakes ProjectLog -> verified inclusion proof activated!
+    clock.set(1000)
     const exportCut1 = await host.publishExportedView(
       teamHomeGenesis.logId,
       signed(orgAdmin, 'publish_export', teamHomeGenesis.logId, {
@@ -693,16 +724,15 @@ describe('Phase 3 Redesign E2E Acceptance Suite (Workstreams d, e, k)', () => {
           [orgAdmin.publicKeyHex, utf8('role:admin')],
         ] as const,
       }),
-      { nowMs: 1000 },
     )
     // The project's owner declares the import; members then relay newer cuts of it
     await host.activateForeignImport(projectGenesis.logId, {
       activator: orgAdmin,
       alias: 'team',
       sourceLogId: teamHomeGenesis.logId,
-      height: exportCut1.height,
-      statementHash: exportCut1.statementHash,
-      root: exportCut1.viewRoot,
+      viewName: 'members',
+      sequencerHex: teamHomeGenesis.sequencerPublicKeyHex,
+      statement: exportCut1.statement,
     })
     const act1 = await projectSession.processForeignExportPush('team', utf8(alice.publicKeyHex))
     expect(act1.sourceHeight).toBe(exportCut1.height)
@@ -710,12 +740,14 @@ describe('Phase 3 Redesign E2E Acceptance Suite (Workstreams d, e, k)', () => {
 
     // Alice submits cmd1 at committed dependency cut `team@1` -> ACCEPTED!
     projectSession.authorCommand({ domain: 'app', topic: 'notes', command: 'add', input: { text: 'draft-spec-v1' }, authorTimeMs: 1100 })
-    await projectSession.syncWithHost({ nowMs: 1100 })
+    clock.set(1100)
+    await projectSession.syncWithHost()
 
     const stateAfterCmd1 = projectSession.getEngine('app').getTopicState('notes') as Array<{ text: string }>
     expect(stateAfterCmd1.map(n => n.text)).toEqual(['draft-spec-v1'])
 
     // Cut #2: TeamHome REVOKES Alice (only orgAdmin remains) -> push wakes ProjectLog -> absence proof activated!
+    clock.set(2000)
     const exportCut2 = await host.publishExportedView(
       teamHomeGenesis.logId,
       signed(orgAdmin, 'publish_export', teamHomeGenesis.logId, {
@@ -723,7 +755,6 @@ describe('Phase 3 Redesign E2E Acceptance Suite (Workstreams d, e, k)', () => {
         viewName: 'members',
         entries: [[orgAdmin.publicKeyHex, utf8('role:admin')]] as const,
       }),
-      { nowMs: 2000 },
     )
     const act2 = await projectSession.processForeignExportPush('team', utf8(alice.publicKeyHex))
     expect(act2.sourceHeight).toBe(exportCut2.height)
@@ -731,7 +762,8 @@ describe('Phase 3 Redesign E2E Acceptance Suite (Workstreams d, e, k)', () => {
 
     // Alice submits cmd2 AFTER revocation -> settled against committed dependency `team@2` -> DENIED!
     projectSession.authorCommand({ domain: 'app', topic: 'notes', command: 'add', input: { text: 'unauthorized-prod-push' }, authorTimeMs: 2100 })
-    await projectSession.syncWithHost({ nowMs: 2100 })
+    clock.set(2100)
+    await projectSession.syncWithHost()
 
     // Replay the ENTIRE settled history strictly against each height's exact committed `links.foreignImports`!
     const replayAll = projectSession.replaySettledPrefix('app')
@@ -749,7 +781,7 @@ describe('Phase 3 Redesign E2E Acceptance Suite (Workstreams d, e, k)', () => {
   // 6. Per-log reference-counted O(1) fork retention (+ local provisional cut)
   // =========================================================================
   it('6. Per-log reference-counted O(1) fork retention (parent deletion does not strand persistent child fork) + local provisional fork', async () => {
-    const host = new LogService()
+    const host = new LogService({ now: clock.now })
     const alice = createLogIdentity({ accountId: 'acct:alice' })
     const groupId = bytesToHex(sha256Sync(utf8('group:private-repo')))
     const epoch1Key = generateEpochKey()
@@ -761,6 +793,7 @@ describe('Phase 3 Redesign E2E Acceptance Suite (Workstreams d, e, k)', () => {
       initialGroups: [groupEpoch(groupId, epoch1Key)],
     })
     const parentSession = new LogSession({
+      now: clock.now,
       logId: parentGenesis.logId,
       identity: alice,
       host,
@@ -772,7 +805,8 @@ describe('Phase 3 Redesign E2E Acceptance Suite (Workstreams d, e, k)', () => {
 
     // Settled commit #1 + published checkpoint stored in host.cas
     parentSession.authorCommand({ domain: 'repo', topic: 'commits', command: 'add', input: { text: 'initial-commit' }, authorTimeMs: 1000 })
-    await parentSession.syncWithHost({ nowMs: 1000 })
+    clock.set(1000)
+    await parentSession.syncWithHost()
 
     const sharedLeaf = await host.cas.put(utf8('shared-repo-tree-blob'), [], 'public')
     const sharedCpRoot = await host.cas.put(utf8('shared-checkpoint-manifest'), [sharedLeaf], 'public')
@@ -831,12 +865,13 @@ describe('Phase 3 Redesign E2E Acceptance Suite (Workstreams d, e, k)', () => {
 
     // 6c. Clean-fork disclosure-scoped SQLite-CAS reconstruction via session.fork + @chronolog/derivations!
     const sqliteDriver = await createSqliteCasDriver()
-    const cleanHost = new LogService()
+    const cleanHost = new LogService({ now: clock.now })
     const cleanParentGenesis = await cleanHost.createLog({
       creator: alice,
       domains: [{ domain: 'repo', label: 'public', isDefaultDomain: true, topics: ['commits'], order: 'authored' }],
     })
     const cleanParentSession = new LogSession({
+      now: clock.now,
       logId: cleanParentGenesis.logId,
       identity: alice,
       host: cleanHost,
@@ -886,7 +921,7 @@ describe('Phase 3 Redesign E2E Acceptance Suite (Workstreams d, e, k)', () => {
   //    alongside Datalog tumbling ingress rate windows!
   // =========================================================================
   it('7. chronolog/quotas continuous token-bucket burst rejection works alongside Datalog tumbling ingress rate windows', async () => {
-    const host = new LogService()
+    const host = new LogService({ now: clock.now })
     const alice = createLogIdentity({ accountId: 'acct:alice' })
 
     // Application fold: continuous token bucket (capacity = 2, refill = 1 token/sec)
@@ -895,11 +930,12 @@ describe('Phase 3 Redesign E2E Acceptance Suite (Workstreams d, e, k)', () => {
     // Authority ingress: coarse O(1) Datalog tumbling window (5 facts per 60,000 ms bucket)
     const genesis = await host.createLog({
       creator: alice,
-      ingressRateLimit: { maxPerWindow: 5, windowMs: 60_000 },
+      ingressRateLimit: { maxPerWindow: 5 },
       domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['quotas'], order: 'arrival' }],
     })
 
     const session = new LogSession({
+      now: clock.now,
       logId: genesis.logId,
       identity: alice,
       host,
@@ -910,19 +946,22 @@ describe('Phase 3 Redesign E2E Acceptance Suite (Workstreams d, e, k)', () => {
 
     // t = 1,000 ms (bucket 0): Burst 1 & 2 succeed (capacity = 2 consumed down to 0)
     const c1 = session.authorCommand({ domain: 'app', topic: 'quotas', command: 'consume', input: { cost: 1 }, authorTimeMs: 1_000 })
-    const s1 = await session.syncWithHost({ nowMs: 1_000 })
+    clock.set(1_000)
+    const s1 = await session.syncWithHost()
     expect(s1.pushedCount).toBe(1)
     expect(session.getEngine('app').getOutcome(c1.factId, 0)?.status).toBe('accepted')
 
     const c2 = session.authorCommand({ domain: 'app', topic: 'quotas', command: 'consume', input: { cost: 1 }, authorTimeMs: 1_000 })
-    const s2 = await session.syncWithHost({ nowMs: 1_000 })
+    clock.set(1_000)
+    const s2 = await session.syncWithHost()
     expect(s2.pushedCount).toBe(1)
     expect(session.getEngine('app').getOutcome(c2.factId, 0)?.status).toBe('accepted')
 
     // t = 1,000 ms (still bucket 0): Burst 3 passes Datalog ingress (3 <= 5)
     // but is REJECTED by chronolog/quotas continuous token bucket!
     const c3 = session.authorCommand({ domain: 'app', topic: 'quotas', command: 'consume', input: { cost: 1 }, authorTimeMs: 1_000 })
-    const s3 = await session.syncWithHost({ nowMs: 1_000 })
+    clock.set(1_000)
+    const s3 = await session.syncWithHost()
     expect(s3.pushedCount).toBe(1) // Ingress accepted it (coarse tumbling limit = 5)
     const o3 = session.getEngine('app').getOutcome(c3.factId, 0)
     expect(o3?.status).toBe('rejected')
@@ -931,26 +970,30 @@ describe('Phase 3 Redesign E2E Acceptance Suite (Workstreams d, e, k)', () => {
     // t = 2,000 ms (1 sec later, STILL inside the same 60s tumbling bucket 0!):
     // Continuous refill replenished 1.0 token -> cost:1 ACCEPTED!
     const c4 = session.authorCommand({ domain: 'app', topic: 'quotas', command: 'consume', input: { cost: 1 }, authorTimeMs: 2_000 })
-    const s4 = await session.syncWithHost({ nowMs: 2_000 })
+    clock.set(2_000)
+    const s4 = await session.syncWithHost()
     expect(s4.pushedCount).toBe(1)
     expect(session.getEngine('app').getOutcome(c4.factId, 0)?.status).toBe('accepted')
 
     // t = 2,000 ms: Variable cost = 2 exceeds 0 remaining tokens -> ingress #5 passes, fold rejects!
     const c5 = session.authorCommand({ domain: 'app', topic: 'quotas', command: 'consume', input: { cost: 2 }, authorTimeMs: 2_000 })
-    const s5 = await session.syncWithHost({ nowMs: 2_000 })
+    clock.set(2_000)
+    const s5 = await session.syncWithHost()
     expect(s5.pushedCount).toBe(1)
     expect(session.getEngine('app').getOutcome(c5.factId, 0)?.status).toBe('rejected')
 
     // t = 2,000 ms: 6th fact in tumbling bucket 0 is REJECTED AT INGRESS by Datalog tumbling window!
     session.authorCommand({ domain: 'app', topic: 'quotas', command: 'consume', input: { cost: 1 }, authorTimeMs: 2_000 })
-    const s6 = await session.syncWithHost({ nowMs: 2_000 })
+    clock.set(2_000)
+    const s6 = await session.syncWithHost()
     expect(s6.pushedCount).toBe(0)
     expect(s6.rejected).toHaveLength(1)
     expect(s6.rejected[0]?.code).toBe('INGRESS_RATE_LIMITED')
 
     // t = 61,000 ms (tumbling bucket 1): Datalog GCs expired bucket 0 & refills token bucket back to capacity = 2!
     const c7 = session.authorCommand({ domain: 'app', topic: 'quotas', command: 'consume', input: { cost: 2 }, authorTimeMs: 61_000 })
-    const s7 = await session.syncWithHost({ nowMs: 61_000 })
+    clock.set(61_000)
+    const s7 = await session.syncWithHost()
     expect(s7.pushedCount).toBe(1)
     expect(s7.rejected).toHaveLength(0)
     expect(session.getEngine('app').getOutcome(c7.factId, 0)?.status).toBe('accepted')

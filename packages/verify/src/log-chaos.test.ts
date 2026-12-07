@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { beforeEach, describe, expect, it } from 'vitest'
 import {
   bytesToHex,
   copyBytes,
@@ -96,6 +96,9 @@ import type {
   UsageVector,
   WasmJetInput,
 } from '@chronolog/peer-session'
+
+/** Manual clock for the service and devices: tests set the time rather than pass it to each call. */
+const clock = { ms: 0, now: (): number => clock.ms, set(ms: number): void { clock.ms = ms } }
 
 // ============================================================================
 // Deterministic Mulberry32 PRNG & Chaos Utilities
@@ -362,6 +365,8 @@ function tamperAbsenceProof(proof: ProllyAbsenceProof, rng: () => number, varian
 }
 
 describe('Redesign Adversarial Chaos & Property-Fuzz Verification Suite', () => {
+  beforeEach(() => clock.set(0))
+
   // =========================================================================
   // 1. Prolly-Tree Chaos & Proof Tamper Fuzzing
   // =========================================================================
@@ -1597,7 +1602,7 @@ describe('Redesign Adversarial Chaos & Property-Fuzz Verification Suite', () => 
       let totalRemovedAttemptsBlocked = 0
 
       for (let trial = 0; trial < 12; trial += 1) {
-        const host = new LogService()
+        const host = new LogService({ now: clock.now })
         const groupId = bytesToHex(sha256Sync(utf8(`chaos:rewrap-group:${trial}`)))
         const epoch1Key = generateEpochKey()
 
@@ -1612,6 +1617,7 @@ describe('Redesign Adversarial Chaos & Property-Fuzz Verification Suite', () => 
 
         const makeSession = (identity: ReturnType<typeof createLogIdentity>) => {
           const s = new LogSession({
+            now: clock.now,
             logId: genesis.logId,
             identity,
             host,
@@ -1675,12 +1681,12 @@ describe('Redesign Adversarial Chaos & Property-Fuzz Verification Suite', () => 
               }),
             ),
           )
+          clock.set((logicalTime += 500))
           const rot = await host.removeMemberAndRotateGroup(genesis.logId, {
             remover: admin,
             removedPrincipalHex: removedId.publicKeyHex,
             next: groupEpoch(groupId, nextKey, currentEpoch),
             newLockboxes: lockboxes,
-            nowMs: (logicalTime += 500),
           })
           expect(rot.minWriteEpoch).toBe(currentEpoch)
           adminS.setGroupKey(groupId, currentEpoch, nextKey)
@@ -1689,7 +1695,8 @@ describe('Redesign Adversarial Chaos & Property-Fuzz Verification Suite', () => 
           // Admin writes a post-removal confidential message under the new epoch
           const adminText = `t${trial}-admin-ep${currentEpoch}`
           adminS.authorCommand({ domain: 'team', topic: 'notes', command: 'add', input: { text: adminText }, authorTimeMs: (logicalTime += 100) })
-          await adminS.syncWithHost({ nowMs: logicalTime })
+          clock.set(logicalTime)
+          await adminS.syncWithHost()
           expectedHonestTexts.add(adminText)
 
           // Removed member tries to write under stale epoch AND sync -> MUST be blocked & decrypt 0 post-removal epochs!
@@ -1701,7 +1708,8 @@ describe('Redesign Adversarial Chaos & Property-Fuzz Verification Suite', () => 
             input: { text: `FORBIDDEN-rem${remIdx}-ep${currentEpoch}` },
             authorTimeMs: (logicalTime += 50),
           })
-          const remSync = await remSession.syncWithHost({ nowMs: logicalTime })
+          clock.set(logicalTime)
+          const remSync = await remSession.syncWithHost()
           expect(remSync.pushedCount).toBe(0)
           expect(remSync.rejected.some(x => x.code === 'MEMBER_REMOVED_NO_KEY')).toBe(true)
           expect(remSession.getGroupKey(groupId, currentEpoch)).toBeNull()
@@ -1714,13 +1722,15 @@ describe('Redesign Adversarial Chaos & Property-Fuzz Verification Suite', () => 
         off1S.setOnline(true)
         off2S.setOnline(true)
 
-        const sync1 = await off1S.syncWithHost({ nowMs: (logicalTime += 500) })
+        clock.set((logicalTime += 500))
+        const sync1 = await off1S.syncWithHost()
         expect(sync1.rewrappedCount).toBe(off1Count)
         expect(sync1.pushedCount).toBe(off1Count)
         expect(sync1.rejected).toHaveLength(0)
         expect(off1S.getGroupKey(groupId)?.epoch).toBe(currentEpoch)
 
-        const sync2 = await off2S.syncWithHost({ nowMs: (logicalTime += 500) })
+        clock.set((logicalTime += 500))
+        const sync2 = await off2S.syncWithHost()
         expect(sync2.rewrappedCount).toBe(off2Count)
         expect(sync2.pushedCount).toBe(off2Count)
         expect(sync2.rejected).toHaveLength(0)
@@ -1729,9 +1739,12 @@ describe('Redesign Adversarial Chaos & Property-Fuzz Verification Suite', () => 
         totalOfflineWritesPreserved += off1Count + off2Count
 
         // All surviving peers sync & converge bit-identically with 100% honest writes & 0 removed writes!
-        await adminS.syncWithHost({ nowMs: (logicalTime += 100) })
-        await off1S.syncWithHost({ nowMs: (logicalTime += 100) })
-        await off2S.syncWithHost({ nowMs: logicalTime + 100 })
+        clock.set((logicalTime += 100))
+        await adminS.syncWithHost()
+        clock.set((logicalTime += 100))
+        await off1S.syncWithHost()
+        clock.set(logicalTime + 100)
+        await off2S.syncWithHost()
 
         const rootAdmin = adminS.getEngine('team').computeStateRoot()
         const rootOff1 = off1S.getEngine('team').computeStateRoot()
@@ -2636,7 +2649,7 @@ describe('Redesign Adversarial Chaos & Property-Fuzz Verification Suite', () => 
 
     it('converges a 5-peer LogSession mesh with hideMetadata=true (authorTime=0) over direct P2P Negentropy reconciliation', async () => {
       const rng = mulberry32(0x705e_5510)
-      const host = new LogService()
+      const host = new LogService({ now: clock.now })
       const ids = Array.from({ length: 5 }, (_, i) => createLogIdentity({ accountId: `acct:mesh-${i}` }))
       const notesProg: DomainProgram = {
         hash: bytesToHex(sha256Sync(utf8('chaos/mesh-notes/v1'))),
@@ -2662,6 +2675,7 @@ describe('Redesign Adversarial Chaos & Property-Fuzz Verification Suite', () => 
       const sessions = ids.map(
         id =>
           new LogSession({
+            now: clock.now,
             logId: genesis.logId,
             identity: id,
             host,

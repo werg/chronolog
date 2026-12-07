@@ -102,6 +102,7 @@ import {
   signHostRequest,
   signJoinAttestation,
   verifyHostRequestSignature,
+  verifyImportCut,
 } from './datalog-authority.js'
 import type {
   AuthorityAssertion,
@@ -540,7 +541,8 @@ export interface DomainLogGenesis {
   readonly defaultSelfAdmitRole: AuthorityRole
   readonly openRoles: readonly AuthorityRole[]
   readonly maxAttestationSkewMs: number
-  readonly ingressRateLimit?: { readonly maxPerWindow: number; readonly windowMs: number }
+  /** Most writes per principal per `INGRESS_WINDOW_MS` tumbling window. */
+  readonly ingressRateLimit?: { readonly maxPerWindow: number }
   readonly origin?: ForkOriginMetadata
 }
 
@@ -555,7 +557,8 @@ export interface CreateDomainLogOptions {
   readonly defaultSelfAdmitRole?: AuthorityRole
   readonly openRoles?: readonly AuthorityRole[]
   readonly maxAttestationSkewMs?: number
-  readonly ingressRateLimit?: { readonly maxPerWindow: number; readonly windowMs: number }
+  /** Most writes per principal per `INGRESS_WINDOW_MS` tumbling window. */
+  readonly ingressRateLimit?: { readonly maxPerWindow: number }
   readonly origin?: ForkOriginMetadata
   /** Key groups the creator starts, each at its first epoch (`groupEpoch`). */
   readonly initialGroups?: readonly GroupEpochSpec[]
@@ -636,6 +639,8 @@ export interface PublishedExportView {
   readonly viewRoot: string
   readonly keyMode: ProllyKeyMode
   readonly claim: ClaimAssertion
+  /** The source statement that settles this cut, signed by the source sequencer. */
+  readonly statement: DomainSettlementStatement
 }
 
 export interface ExportedViewLookupBundle {
@@ -647,6 +652,8 @@ export interface ExportedViewLookupBundle {
   readonly viewRoot: string
   readonly claim: ClaimAssertion
   readonly proof: ProllyProof
+  /** The source statement that settles this cut, signed by the source sequencer. */
+  readonly statement: DomainSettlementStatement
 }
 
 export type SubmitEntryResult =
@@ -706,6 +713,9 @@ interface HostLogState {
   deleted: boolean
 }
 
+/** The tumbling ingress window of the notifications-and-rate preset (its rules bucket by 60 s). */
+export const INGRESS_WINDOW_MS = 60_000
+
 /** How far a signed service request's `issuedAtMs` may be from the service clock. */
 export const REQUEST_FRESHNESS_MS = 5 * 60_000
 
@@ -715,6 +725,11 @@ export interface GroupEpochSpec {
   readonly epoch: number
   readonly keyCommitment: string
   readonly mailboxKeyHex: string
+}
+
+/** The authority-tree key of a group epoch's on-log keys (`GroupEpochSpec` minus nothing). */
+export function groupEpochLookupKey(group: string, epoch: number): Uint8Array {
+  return utf8(`group_epoch:${group}:${epoch}`)
 }
 
 /** The on-log spec of `group`'s epoch `epoch` under `epochKey`, for `createLog` or a rotation. */
@@ -905,7 +920,7 @@ export class LogService {
   }
 
   async createLog(options: CreateDomainLogOptions): Promise<DomainLogGenesis> {
-    const createdAtMs = options.createdAtMs ?? 1_700_000_000_000
+    const createdAtMs = options.createdAtMs ?? this.#now()
     const trustAxes: TrustAxesConfig = {
       admission: options.trustAxes?.admission ?? 'default',
       dataPath: options.trustAxes?.dataPath ?? 'default',
@@ -1035,7 +1050,6 @@ export class LogService {
           authorTimeMs: createdAtMs,
           assertions: options.initialGroups.map(g => ({ relation: 'group_epoch' as const, ...g })),
         }),
-        { nowMs: createdAtMs },
       )
       if (!started.ok) throw new Error(`${started.code}: ${started.reason}`)
     }
@@ -1097,19 +1111,29 @@ export class LogService {
   ): { readonly ok: true; readonly signerHex: string } | { readonly ok: false; readonly reason: string } {
     if (req.action !== action || req.logId !== log.genesis.logId) return { ok: false, reason: 'REQUEST_MISMATCH' }
     if (!verifyHostRequestSignature(req)) return { ok: false, reason: 'REQUEST_SIGNATURE_INVALID' }
-    const now = this.#now()
-    if (Math.abs(now - req.issuedAtMs) > REQUEST_FRESHNESS_MS) return { ok: false, reason: 'REQUEST_STALE' }
-    for (const [nonce, staleAt] of this.#seenRequestNonces) {
-      if (staleAt >= now) break
-      this.#seenRequestNonces.delete(nonce)
-    }
-    if (this.#seenRequestNonces.has(req.nonce)) return { ok: false, reason: 'REQUEST_REPLAYED' }
+    const fresh = this.#checkFresh(`request:${req.nonce}`, req.issuedAtMs)
+    if (fresh !== null) return { ok: false, reason: `REQUEST_${fresh}` }
     const signerHex = bytesToHex(req.signer)
     if (need !== null && !this.#authorityAt(log).queryCan(vString(signerHex), vString(need), vString(log.genesis.logId)).allowed) {
       return { ok: false, reason: `REQUEST_UNAUTHORIZED:${need}` }
     }
-    this.#seenRequestNonces.set(req.nonce, req.issuedAtMs + REQUEST_FRESHNESS_MS)
+    this.#useNonce(`request:${req.nonce}`, req.issuedAtMs)
     return { ok: true, signerHex }
+  }
+
+  /** `'STALE'` or `'REPLAYED'` if a signed proof issued at `issuedAtMs` with this nonce key is not fresh. */
+  #checkFresh(nonceKey: string, issuedAtMs: number): 'STALE' | 'REPLAYED' | null {
+    const now = this.#now()
+    if (!Number.isFinite(issuedAtMs) || Math.abs(now - issuedAtMs) > REQUEST_FRESHNESS_MS) return 'STALE'
+    for (const [nonce, staleAt] of this.#seenRequestNonces) {
+      if (staleAt >= now) break
+      this.#seenRequestNonces.delete(nonce)
+    }
+    return this.#seenRequestNonces.has(nonceKey) ? 'REPLAYED' : null
+  }
+
+  #useNonce(nonceKey: string, issuedAtMs: number): void {
+    this.#seenRequestNonces.set(nonceKey, issuedAtMs + REQUEST_FRESHNESS_MS)
   }
 
   #getLog(logId: string): HostLogState {
@@ -1118,12 +1142,23 @@ export class LogService {
     return log
   }
 
-  setClockMs(logId: string, nowMs: number): void {
-    this.#getLog(logId).clockMs = nowMs
+  /** The shared rate pool of a group epoch's hidden senders, sized by the members its lockboxes name. */
+  #hiddenSenderPool(
+    log: HostLogState,
+    group: string,
+    epoch: number,
+    perMember: number,
+  ): { readonly principal: string; readonly rateLimit: number } {
+    const prefix = `${epoch}:`
+    let members = 0
+    for (const key of log.groups.get(group)?.lockboxes.keys() ?? []) if (key.startsWith(prefix)) members += 1
+    return { principal: `mailbox:${group}:${epoch}`, rateLimit: perMember * Math.max(1, members) }
   }
 
-  getClockMs(logId: string): number {
-    return this.#getLog(logId).clockMs
+  /** The sequencing time of the next settlement: the service clock, never earlier than the last one. */
+  #tick(log: HostLogState): number {
+    log.clockMs = Math.max(log.clockMs, this.#now())
+    return log.clockMs
   }
 
   /**
@@ -1161,7 +1196,12 @@ export class LogService {
   }
 
   /** Evaluate Datalog `FUEL_AND_NOTIFICATIONS_RULES` for tumbling ingress rate windows & bad_notice revocation. */
-  #evaluateNotificationsAndRateDatalog(log: HostLogState, group: string, nowMs: number): ReferenceResult {
+  #evaluateNotificationsAndRateDatalog(
+    log: HostLogState,
+    group: string,
+    nowMs: number,
+    pool?: { readonly principal: string; readonly rateLimit: number },
+  ): ReferenceResult {
     const activePrincipals = new Set<string>()
     for (const pk of [...log.authority.roles.keys(), ...log.authority.settledJoins.keys(), ...log.authority.openJoins.keys()]) {
       if (log.authority.revoked.has(pk)) continue
@@ -1169,9 +1209,11 @@ export class LogService {
         activePrincipals.add(pk)
       }
     }
+    // A hidden-sender pool is rated alone, under its own limit; it never holds the label
+    const rated = pool !== undefined ? [pool.principal] : [...activePrincipals]
 
-    const rateLimit = log.genesis.ingressRateLimit?.maxPerWindow ?? 10_000
-    const windowMs = log.genesis.ingressRateLimit?.windowMs ?? 60_000
+    const rateLimit = pool?.rateLimit ?? log.genesis.ingressRateLimit?.maxPerWindow ?? 10_000
+    const windowMs = INGRESS_WINDOW_MS
 
     return evaluateProgram(FUEL_AND_NOTIFICATIONS_RULES, {
       facts: {
@@ -1180,7 +1222,7 @@ export class LogService {
           [vString('ingress_rate_limit'), vInt(rateLimit)],
           [vString('bad_notice_threshold'), vInt(log.genesis.badNoticeThreshold)],
         ],
-        principal_active: [...activePrincipals].map(p => [vString(p)]),
+        principal_active: rated.map(p => [vString(p)]),
         label_holder: [...activePrincipals].map(p => [vString(group), vString(p)]),
         ingress_event: log.ingressEvents.map(e => [vString(e.principal), vString(e.eventId), vInt(e.time)]),
         bad_notice: [...log.authority.badNotices.values()].map(b => [
@@ -1224,6 +1266,15 @@ export class LogService {
         value: encodeKernelCbor({ allowed: true, principal: p, action: a, resource: r }),
       }
     })
+    // Each group epoch's on-log keys, so a member can prove what it opened against a signed root
+    for (const [group, g] of log.authority.groups) {
+      for (const [epoch, keyCommitment] of g.commitments) {
+        prollyEntries.push({
+          key: groupEpochLookupKey(group, epoch),
+          value: encodeKernelCbor({ group, epoch, keyCommitment, mailboxKeyHex: g.mailboxKeys.get(epoch) ?? '' }),
+        })
+      }
+    }
     const authorityRoot = await buildProllyTree(this.cas, prollyEntries, {
       keyMode: 'hash-keyed',
       domain: 'authority:can',
@@ -1303,7 +1354,6 @@ export class LogService {
   async submitAuthorityFact(
     logId: string,
     fact: SignedFact,
-    options?: { readonly nowMs?: number },
   ): Promise<
     | { readonly ok: true; readonly authorityHeight: number; readonly authorityRoot: string; readonly factId: string }
     | { readonly ok: false; readonly code: AuthorityRejection | 'DUPLICATE_FACT'; readonly reason: string }
@@ -1314,8 +1364,7 @@ export class LogService {
     if (authDom.entriesByFactId.has(factId)) {
       return { ok: false, code: 'DUPLICATE_FACT', reason: 'this authority fact is already settled' }
     }
-    const nowMs = options?.nowMs ?? ++log.clockMs
-    log.clockMs = Math.max(log.clockMs, nowMs)
+    const nowMs = this.#tick(log)
     const genesis = authorityGenesisOf(log.genesis)
     // Time-dependent rules (attestation freshness, grant windows) read the authority clock now.
     const current = evaluateAuthority(genesis, log.authority, nowMs)
@@ -1383,15 +1432,15 @@ export class LogService {
       readonly role: AuthorityRole
       readonly accountId?: string
       readonly lockboxes?: readonly GroupLockbox[]
-      readonly nowMs?: number
+      /** The admitter's author time; defaults to the service clock. */
+      readonly authorTimeMs?: number
     },
   ): Promise<{ readonly authorityHeight: number; readonly authorityRoot: string }> {
     const log = this.#getLog(logId)
-    const nowMs = params.nowMs ?? log.clockMs + 1
     const fact = createAuthorityFact({
       logId,
       author: params.admitter,
-      authorTimeMs: nowMs,
+      authorTimeMs: params.authorTimeMs ?? this.#now(),
       assertions: [
         {
           relation: 'admit',
@@ -1401,7 +1450,7 @@ export class LogService {
         },
       ],
     })
-    const res = await this.submitAuthorityFact(logId, fact, { nowMs })
+    const res = await this.submitAuthorityFact(logId, fact)
     if (!res.ok) throw new Error(`${res.code}: ${res.reason}`)
     if (params.lockboxes) {
       const stored = this.#acceptLockboxes(log, params.lockboxes)
@@ -1440,7 +1489,6 @@ export class LogService {
     params: {
       readonly joinFact: SignedFact
       readonly lockboxes?: readonly GroupLockbox[]
-      readonly nowMs?: number
     },
   ): Promise<
     | {
@@ -1455,7 +1503,7 @@ export class LogService {
   > {
     const log = this.#getLog(logId)
     const deviceHex = bytesToHex(params.joinFact.author)
-    const res = await this.submitAuthorityFact(logId, params.joinFact, params.nowMs !== undefined ? { nowMs: params.nowMs } : {})
+    const res = await this.submitAuthorityFact(logId, params.joinFact)
     if (!res.ok) return { ok: false, reason: res.code }
     if (params.lockboxes) {
       const stored = this.#acceptLockboxes(log, params.lockboxes)
@@ -1506,6 +1554,11 @@ export class LogService {
       if (!verifyBootAuthProof(request.logId, request.authProof)) {
         throw new Error('BOOT_AUTH_PROOF_INVALID')
       }
+      // A boot proof is single-use and fresh: a captured one cannot be replayed
+      const nonceKey = `boot:${request.logId}:${bytesToHex(request.authProof.principal)}:${request.authProof.nonce}`
+      const fresh = this.#checkFresh(nonceKey, request.authProof.issuedAtMs)
+      if (fresh !== null) throw new Error(`BOOT_AUTH_PROOF_${fresh}`)
+      this.#useNonce(nonceKey, request.authProof.issuedAtMs)
       const candidateHex = bytesToHex(request.authProof.principal)
       const canRead = this.#authorityAt(log).queryCan(vString(candidateHex), vString('read'), vString(request.logId))
       if (canRead.allowed) {
@@ -1595,7 +1648,7 @@ export class LogService {
       /** The epoch to start (`groupEpoch(group, newKey, epoch)`). */
       readonly next: GroupEpochSpec
       readonly newLockboxes: readonly GroupLockbox[]
-      readonly nowMs?: number
+      readonly authorTimeMs?: number
     },
   ): Promise<{ readonly authorityHeight: number; readonly minWriteEpoch: number; readonly layer1WakeupsEmitted: number }> {
     return this.#rotate(logId, {
@@ -1603,7 +1656,7 @@ export class LogService {
       next: params.next,
       newLockboxes: params.newLockboxes,
       removedPrincipalHex: params.removedPrincipalHex,
-      ...(params.nowMs !== undefined ? { nowMs: params.nowMs } : {}),
+      ...(params.authorTimeMs !== undefined ? { authorTimeMs: params.authorTimeMs } : {}),
     })
   }
 
@@ -1616,14 +1669,14 @@ export class LogService {
       /** The epoch to start (`groupEpoch(group, newKey, epoch)`). */
       readonly next: GroupEpochSpec
       readonly newLockboxes: readonly GroupLockbox[]
-      readonly nowMs?: number
+      readonly authorTimeMs?: number
     },
   ): Promise<{ readonly authorityHeight: number; readonly minWriteEpoch: number; readonly layer1WakeupsEmitted: number }> {
     return this.#rotate(logId, {
       signer: params.rotator,
       next: params.next,
       newLockboxes: params.newLockboxes,
-      ...(params.nowMs !== undefined ? { nowMs: params.nowMs } : {}),
+      ...(params.authorTimeMs !== undefined ? { authorTimeMs: params.authorTimeMs } : {}),
     })
   }
 
@@ -1634,7 +1687,7 @@ export class LogService {
       readonly next: GroupEpochSpec
       readonly newLockboxes: readonly GroupLockbox[]
       readonly removedPrincipalHex?: string
-      readonly nowMs?: number
+      readonly authorTimeMs?: number
     },
   ): Promise<{ readonly authorityHeight: number; readonly minWriteEpoch: number; readonly layer1WakeupsEmitted: number }> {
     const log = this.#getLog(logId)
@@ -1643,7 +1696,6 @@ export class LogService {
     if (lockboxes.length === 0 || lockboxes.length !== params.newLockboxes.length) {
       throw new Error('ROTATION_LOCKBOXES_MISMATCH: every lockbox must be of the epoch being started')
     }
-    const nowMs = params.nowMs ?? log.clockMs + 1
     const assertions: AuthorityAssertion[] = [
       ...(params.removedPrincipalHex !== undefined
         ? [{ relation: 'revoke_device' as const, principalHex: params.removedPrincipalHex }]
@@ -1653,8 +1705,7 @@ export class LogService {
     const before = new Set([...log.subscriptions.values()].filter(sub => sub.group === next.group).map(sub => sub.subscriptionId))
     const res = await this.submitAuthorityFact(
       logId,
-      createAuthorityFact({ logId, author: params.signer, authorTimeMs: nowMs, assertions }),
-      { nowMs },
+      createAuthorityFact({ logId, author: params.signer, authorTimeMs: params.authorTimeMs ?? this.#now(), assertions }),
     )
     if (!res.ok) throw new Error(`${res.code}: ${res.reason}`)
     const stored = this.#acceptLockboxes(log, lockboxes)
@@ -1682,7 +1733,6 @@ export class LogService {
       readonly domain: string
       readonly publicFact?: SignedFact
       readonly encryptedEnvelope?: EncryptedFactEnvelope
-      readonly nowMs?: number
     },
   ): Promise<SubmitEntryResult> {
     const log = this.#logs.get(logId)
@@ -1690,8 +1740,7 @@ export class LogService {
     const dom = log.domains.get(params.domain)
     if (!dom) return { ok: false, code: 'UNKNOWN_DOMAIN', reason: `Domain ${params.domain} not found` }
 
-    const nowMs = params.nowMs ?? ++log.clockMs
-    log.clockMs = Math.max(log.clockMs, nowMs)
+    const nowMs = this.#tick(log)
 
     let factId: string
     let authorTime: number
@@ -1761,24 +1810,30 @@ export class LogService {
       if (!canWrite.allowed) {
         return { ok: false, code: 'UNAUTHORIZED', reason: `Principal ${senderHex.slice(0, 12)} lacks write capability` }
       }
+    }
 
-      // Check Datalog tumbling ingress rate window (`FUEL_AND_NOTIFICATIONS_RULES`, §5.1)
-      if (log.genesis.ingressRateLimit !== undefined) {
-        const rateEval = this.#evaluateNotificationsAndRateDatalog(log, label, nowMs)
-        const windowMs = BigInt(log.genesis.ingressRateLimit.windowMs)
-        const bucket = BigInt(nowMs) / windowMs
-        const allowed = rateEval.contains('rate_allowed', [vString(senderHex), vInt(bucket)])
-        if (!allowed) {
-          return {
-            ok: false,
-            code: 'INGRESS_RATE_LIMITED',
-            principalHex: senderHex,
-            bucket,
-            expiredTuples: rateEval.gcStats.expiredTuples,
-          }
+    // Datalog tumbling ingress rate window (`FUEL_AND_NOTIFICATIONS_RULES`, §5.1). Hidden senders
+    // cannot be told apart, so each group epoch's hidden writes share one pool: the per-member limit
+    // times the members the epoch's lockboxes name.
+    if (log.genesis.ingressRateLimit !== undefined) {
+      const perMember = log.genesis.ingressRateLimit.maxPerWindow
+      const pool =
+        senderHex === 'anonymous' && params.encryptedEnvelope !== undefined
+          ? this.#hiddenSenderPool(log, label, params.encryptedEnvelope.epoch, perMember)
+          : undefined
+      const rated = pool?.principal ?? senderHex
+      const rateEval = this.#evaluateNotificationsAndRateDatalog(log, label, nowMs, pool)
+      const bucket = BigInt(nowMs) / BigInt(INGRESS_WINDOW_MS)
+      if (!rateEval.contains('rate_allowed', [vString(rated), vInt(bucket)])) {
+        return {
+          ok: false,
+          code: 'INGRESS_RATE_LIMITED',
+          principalHex: rated,
+          bucket,
+          expiredTuples: rateEval.gcStats.expiredTuples,
         }
-        log.ingressEvents.push({ principal: senderHex, eventId: factId, time: nowMs })
       }
+      log.ingressEvents.push({ principal: rated, eventId: factId, time: nowMs })
     }
 
     // Deduplicate by factId if already sequenced
@@ -2074,7 +2129,7 @@ export class LogService {
     const notifyAllowed =
       !hardened &&
       outerNoticeHeader !== undefined &&
-      this.canNotify(log.genesis.logId, entry.label, senderHex, nowMs)
+      this.#canNotifyAt(log, entry.label, senderHex, nowMs)
 
     const headerTagSet = notifyAllowed && outerNoticeHeader !== undefined ? new Set(outerNoticeHeader.tags) : null
 
@@ -2131,9 +2186,13 @@ export class LogService {
     return matched
   }
 
-  canNotify(logId: string, group: string, senderHex: string, nowMs?: number): boolean {
+  canNotify(logId: string, group: string, senderHex: string): boolean {
     const log = this.#getLog(logId)
-    const evalRes = this.#evaluateNotificationsAndRateDatalog(log, group, nowMs ?? log.clockMs)
+    return this.#canNotifyAt(log, group, senderHex, Math.max(log.clockMs, this.#now()))
+  }
+
+  #canNotifyAt(log: HostLogState, group: string, senderHex: string, nowMs: number): boolean {
+    const evalRes = this.#evaluateNotificationsAndRateDatalog(log, group, nowMs)
     return evalRes.queryCan(vString(senderHex), vString('notify'), vString(group)).allowed
   }
 
@@ -2150,10 +2209,10 @@ export class LogService {
       readonly senderHex: string
       readonly factHash: string
       readonly viewHash: string
-      readonly nowMs?: number
+      readonly authorTimeMs?: number
     },
   ): Promise<{ readonly confirmedCount: number; readonly notifyRevoked: boolean }> {
-    return this.#badNoticeFact(logId, params.reporter, params.nowMs, {
+    return this.#badNoticeFact(logId, params.reporter, params.authorTimeMs, {
       relation: 'bad_notice',
       group: params.group,
       senderHex: params.senderHex,
@@ -2170,10 +2229,10 @@ export class LogService {
       readonly group: string
       readonly senderHex: string
       readonly factHash: string
-      readonly nowMs?: number
+      readonly authorTimeMs?: number
     },
   ): Promise<{ readonly confirmedCount: number; readonly notifyRevoked: boolean }> {
-    return this.#badNoticeFact(logId, params.confirmer, params.nowMs, {
+    return this.#badNoticeFact(logId, params.confirmer, params.authorTimeMs, {
       relation: 'bad_notice_confirm',
       group: params.group,
       senderHex: params.senderHex,
@@ -2184,15 +2243,13 @@ export class LogService {
   async #badNoticeFact(
     logId: string,
     signer: { readonly publicKey: Uint8Array; readonly signingSeed: Uint8Array },
-    nowMs: number | undefined,
+    authorTimeMs: number | undefined,
     assertion: AuthorityAssertion & { readonly relation: 'bad_notice' | 'bad_notice_confirm' },
   ): Promise<{ readonly confirmedCount: number; readonly notifyRevoked: boolean }> {
     const log = this.#getLog(logId)
-    const at = nowMs ?? log.clockMs + 1
     const res = await this.submitAuthorityFact(
       logId,
-      createAuthorityFact({ logId, author: signer, authorTimeMs: at, assertions: [assertion] }),
-      { nowMs: at },
+      createAuthorityFact({ logId, author: signer, authorTimeMs: authorTimeMs ?? this.#now(), assertions: [assertion] }),
     )
     if (!res.ok && res.code !== 'DUPLICATE_FACT') throw new Error(`${res.code}: ${res.reason}`)
     return this.#inspectBadNoticeStatus(log, assertion.group, assertion.senderHex)
@@ -2231,16 +2288,14 @@ export class LogService {
       readonly entries: readonly (readonly [string, Uint8Array])[]
       readonly keyMode?: ProllyKeyMode
     }>,
-    options?: { readonly nowMs?: number },
   ): Promise<PublishedExportView> {
     const log = this.#getLog(logId)
     const checked = this.#checkRequest(log, request, 'publish_export', 'bind')
     if (!checked.ok) throw new Error(checked.reason)
-    const params = { ...request.body, entries: new Map(request.body.entries), nowMs: options?.nowMs }
+    const params = { ...request.body, entries: new Map(request.body.entries) }
     const dom = log.domains.get(params.domain)
     if (!dom) throw new Error(`UNKNOWN_DOMAIN:${params.domain}`)
-    const nowMs = params.nowMs ?? ++log.clockMs
-    log.clockMs = Math.max(log.clockMs, nowMs)
+    const nowMs = this.#tick(log)
     const keyMode: ProllyKeyMode = params.keyMode ?? 'hash-keyed'
 
     const prollyEntries = [...params.entries.entries()].map(([k, v]) => ({
@@ -2311,6 +2366,7 @@ export class LogService {
       viewRoot,
       keyMode,
       claim,
+      statement: stmt,
     }
     let byHeight = log.exportedViews.get(params.viewName)
     if (!byHeight) {
@@ -2361,12 +2417,33 @@ export class LogService {
       viewRoot: view.viewRoot,
       claim: view.claim,
       proof,
+      statement: view.statement,
     }
   }
 
+  /** Prove a group epoch's on-log keys against the latest authority root. */
+  async proveGroupEpoch(
+    logId: string,
+    group: string,
+    epoch: number,
+  ): Promise<{ readonly authorityStatement: DomainSettlementStatement; readonly authorityRoot: string; readonly proof: ProllyProof }> {
+    const log = this.#getLog(logId)
+    const statements = log.domains.get(AUTHORITY_DOMAIN)!.statements
+    const authorityStatement = statements[statements.length - 1]!
+    const authorityRoot = log.authorityRootByHeight.get(authorityStatement.height)!
+    const proof = await proveProllyLookup(this.cas, authorityRoot, groupEpochLookupKey(group, epoch))
+    return { authorityStatement, authorityRoot, proof }
+  }
+
+  /** A log's genesis: anyone checks it against the log id with `computeGenesisLogId`. */
+  genesisOf(logId: string): DomainLogGenesis {
+    return this.#getLog(logId).genesis
+  }
+
   /**
-   * Commit an ordered activation of a verified foreign import into a target log's
-   * authority statement `links.foreignImports` (§4.4, §8.2).
+   * Commit an ordered activation of a foreign import cut into a target log's authority statement
+   * `links.foreignImports` (§4.4, §8.2) with a signed `import` fact. The fact carries the source's
+   * signed statement, so every replica checks the cut itself.
    */
   async activateForeignImport(
     targetLogId: string,
@@ -2375,32 +2452,37 @@ export class LogService {
       readonly activator: { readonly publicKey: Uint8Array; readonly signingSeed: Uint8Array }
       readonly alias: string
       readonly sourceLogId: string
-      readonly height: number
-      readonly statementHash: string
-      readonly root: string
-      readonly nowMs?: number
+      readonly viewName: string
+      /** The source log's sequencer key (`genesisOf(sourceLogId).sequencerPublicKeyHex`). */
+      readonly sequencerHex: string
+      /** The source statement settling the cut (`PublishedExportView.statement`). */
+      readonly statement: DomainSettlementStatement
+      readonly authorTimeMs?: number
     },
   ): Promise<DomainSettlementStatement> {
     const log = this.#getLog(targetLogId)
-    const nowMs = params.nowMs ?? log.clockMs + 1
+    // When this service also holds the source log, the pinned key must be its sequencer
+    const source = this.#logs.get(params.sourceLogId)
+    if (source !== undefined && source.genesis.sequencerPublicKeyHex !== params.sequencerHex) {
+      throw new Error('IMPORT_SEQUENCER_MISMATCH: the pinned key is not the source log sequencer')
+    }
     const res = await this.submitAuthorityFact(
       targetLogId,
       createAuthorityFact({
         logId: targetLogId,
         author: params.activator,
-        authorTimeMs: nowMs,
+        authorTimeMs: params.authorTimeMs ?? this.#now(),
         assertions: [
           {
             relation: 'import',
             alias: params.alias,
             sourceLogId: params.sourceLogId,
-            height: params.height,
-            statementHash: params.statementHash,
-            root: params.root,
+            viewName: params.viewName,
+            sequencerHex: params.sequencerHex,
+            statement: params.statement,
           },
         ],
       }),
-      { nowMs },
     )
     if (!res.ok) throw new Error(`${res.code}: ${res.reason}`)
     const statements = log.domains.get(AUTHORITY_DOMAIN)!.statements
@@ -2543,6 +2625,8 @@ export interface LogSessionOptions {
   readonly initialBindings?: readonly { readonly domain: string; readonly topic: string; readonly programHash: string; readonly initialState?: unknown }[]
   readonly trustAxes?: Partial<TrustAxesConfig>
   readonly hideMetadata?: boolean
+  /** This device's wall clock (author times, request and boot-proof issue times); defaults to `Date.now`. */
+  readonly now?: () => number
 }
 
 export interface SessionSyncResult {
@@ -2567,6 +2651,8 @@ export interface ForeignExportSubscription {
   readonly localAlias: string
   readonly trustedClaimers?: ReadonlySet<string>
   readonly subscriptionId: string
+  /** The source sequencer key, from a genesis checked against the source log id. */
+  readonly sourceSequencerHex: string
 }
 
 export interface ForeignImportActivationResult {
@@ -2642,6 +2728,7 @@ export class LogSession {
   readonly logId: string
   readonly identity: LogPrincipalIdentity
   readonly host: LogService | null
+  readonly #now: () => number
   readonly trustAxes: TrustAxesConfig
 
   readonly #domainSpecs = new Map<string, DomainSpec>()
@@ -2670,6 +2757,7 @@ export class LogSession {
     this.logId = options.logId
     this.identity = options.identity
     this.host = options.host ?? null
+    this.#now = options.now ?? Date.now
     this.trustAxes = {
       admission: options.trustAxes?.admission ?? 'default',
       dataPath: options.trustAxes?.dataPath ?? 'default',
@@ -2743,6 +2831,30 @@ export class LogSession {
     return eng
   }
 
+  /**
+   * Open a lockbox for `group`'s epoch `epoch` and keep its key only if it is the key the log named
+   * for that epoch: its commitment and mailbox key must match the epoch's entry in a signed authority root.
+   */
+  async #openLockbox(lb: GroupLockbox, group: string, epoch: number): Promise<Uint8Array> {
+    if (lb.group !== group || lb.epoch !== epoch) throw new Error(`LOCKBOX_MISMATCH:${group}@${epoch}`)
+    const key = await openGroupLockbox({ logId: this.logId, lockbox: lb, identity: this.identity })
+    if (!this.host) throw new Error('SESSION_NO_HOST')
+    const genesis = this.host.genesisOf(this.logId)
+    const { authorityStatement, authorityRoot, proof } = await this.host.proveGroupEpoch(this.logId, group, epoch)
+    if (genesis.logId !== this.logId || !verifyAuthorityBinding(genesis, authorityStatement, authorityRoot)) {
+      throw new Error('GROUP_EPOCH_PROOF_UNBOUND')
+    }
+    const lookupKey = groupEpochLookupKey(group, epoch)
+    const verified = verifyProllyProof(authorityRoot, proof, { expectedKey: lookupKey, expectedDomain: 'authority:can' })
+    if (!verified.valid || proof.kind !== 'inclusion') throw new Error(`GROUP_EPOCH_NOT_ON_LOG:${group}@${epoch}`)
+    const onLog = decodeKernelCbor(proof.value) as { keyCommitment?: unknown; mailboxKeyHex?: unknown }
+    if (onLog.keyCommitment !== epochKeyCommitment(key) || onLog.mailboxKeyHex !== bytesToHex(groupMailboxVerifyKey(key))) {
+      throw new Error(`GROUP_KEY_NOT_ON_LOG:${group}@${epoch}`)
+    }
+    this.setGroupKey(group, epoch, key)
+    return key
+  }
+
   setGroupKey(group: string, epoch: number, key: Uint8Array): void {
     let byEpoch = this.#groupKeys.get(group)
     if (!byEpoch) {
@@ -2774,7 +2886,6 @@ export class LogSession {
   async bootFromHost(options?: {
     readonly authenticated?: boolean
     readonly trustedClaimers?: ReadonlySet<string>
-    readonly nowMs?: number
   }): Promise<{
     readonly response: BootResponse
     readonly principalProofVerified: boolean
@@ -2787,7 +2898,7 @@ export class LogSession {
           this.identity,
           this.logId,
           bytesToHex(globalThis.crypto.getRandomValues(new Uint8Array(12))),
-          options?.nowMs ?? this.host.getClockMs(this.logId),
+          this.#now(),
         )
       : undefined
 
@@ -2818,8 +2929,7 @@ export class LogSession {
     let unwrappedLockboxCount = 0
     for (const lb of response.lockboxes) {
       try {
-        const key = await openGroupLockbox({ logId: this.logId, lockbox: lb, identity: this.identity })
-        this.setGroupKey(lb.group, lb.epoch, key)
+        await this.#openLockbox(lb, lb.group, lb.epoch)
         unwrappedLockboxCount += 1
       } catch {
         // Ignore lockboxes not meant for us
@@ -2858,7 +2968,6 @@ export class LogSession {
       readonly signatureHex: string
     }
     readonly lockboxes?: readonly GroupLockbox[]
-    readonly nowMs?: number
   }): Promise<{
     readonly ok: boolean
     readonly principalProofVerified: boolean
@@ -2869,7 +2978,7 @@ export class LogSession {
     const joinFact = createAuthorityFact({
       logId: this.logId,
       author: this.identity,
-      authorTimeMs: params.nowMs ?? params.attestation.issuedAtMs,
+      authorTimeMs: this.#now(),
       assertions: [
         {
           relation: 'join',
@@ -2884,7 +2993,6 @@ export class LogSession {
     const res = await this.host.selfAdmit(this.logId, {
       joinFact,
       ...(params.lockboxes !== undefined ? { lockboxes: params.lockboxes } : {}),
-      ...(params.nowMs !== undefined ? { nowMs: params.nowMs } : {}),
     })
     if (!res.ok) {
       return { ok: false, principalProofVerified: false, unwrappedLockboxCount: 0, reason: res.reason }
@@ -2900,8 +3008,7 @@ export class LogSession {
     })
     let unwrapped = 0
     for (const lb of res.lockboxes) {
-      const key = await openGroupLockbox({ logId: this.logId, lockbox: lb, identity: this.identity })
-      this.setGroupKey(lb.group, lb.epoch, key)
+      await this.#openLockbox(lb, lb.group, lb.epoch)
       unwrapped += 1
     }
     return {
@@ -2913,7 +3020,7 @@ export class LogSession {
 
   /** Sign a service request as this session's principal. */
   #request<B>(action: HostRequestAction, logId: string, body: B): SignedHostRequest<B> {
-    return signHostRequest({ action, logId, body, issuedAtMs: Date.now(), signer: this.identity })
+    return signHostRequest({ action, logId, body, issuedAtMs: this.#now(), signer: this.identity })
   }
 
   #makeAuthorityOracle(foreignImports?: Readonly<Record<string, ForeignImportCutRef>>): AuthorityOracle {
@@ -2951,7 +3058,7 @@ export class LogSession {
     const spec = this.#domainSpecs.get(params.domain)
     if (!spec) throw new Error(`SESSION_UNKNOWN_DOMAIN:${params.domain}`)
 
-    const nowMs = params.authorTimeMs ?? Date.now()
+    const nowMs = params.authorTimeMs ?? this.#now()
     const currentEpoch =
       spec.label === 'public'
         ? undefined
@@ -3012,7 +3119,7 @@ export class LogSession {
    *     `EPOCH_ROTATION_REQUIRED`!).
    *  2. Pull sequenced catch-up entries via `pullAfter`, decrypt, and converge local fold state.
    */
-  async syncWithHost(options?: { readonly nowMs?: number }): Promise<SessionSyncResult> {
+  async syncWithHost(): Promise<SessionSyncResult> {
     if (!this.host || !this.#online) {
       return { pulledCount: 0, pushedCount: 0, rewrappedCount: 0, rejected: [] }
     }
@@ -3026,13 +3133,11 @@ export class LogSession {
     while (this.#pendingOutbox.length > 0) {
       const item = this.#pendingOutbox.shift()!
       const spec = this.#domainSpecs.get(item.domain)!
-      const submitNowMs = options?.nowMs
 
       if (spec.label === 'public') {
         const res = await this.host.submitEntry(this.logId, {
           domain: item.domain,
           publicFact: item.fact,
-          ...(submitNowMs !== undefined ? { nowMs: submitNowMs } : {}),
         })
         if (res.ok) {
           pushedCount += 1
@@ -3059,7 +3164,6 @@ export class LogSession {
       const firstRes = await this.host.submitEntry(this.logId, {
         domain: item.domain,
         encryptedEnvelope: envelope,
-        ...(submitNowMs !== undefined ? { nowMs: submitNowMs } : {}),
       })
 
       if (firstRes.ok) {
@@ -3080,14 +3184,12 @@ export class LogSession {
           })
           continue
         }
-        const newKey = await openGroupLockbox({ logId: this.logId, lockbox: lb, identity: this.identity })
-        this.setGroupKey(spec.label, firstRes.minWriteEpoch, newKey)
+        const newKey = await this.#openLockbox(lb, spec.label, firstRes.minWriteEpoch)
 
         const rewrappedEnvelope = await this.#wrapFactForEpoch(item, spec.label, firstRes.minWriteEpoch, newKey)
         const retryRes = await this.host.submitEntry(this.logId, {
           domain: item.domain,
           encryptedEnvelope: rewrappedEnvelope,
-          ...(submitNowMs !== undefined ? { nowMs: submitNowMs } : {}),
         })
         if (retryRes.ok) {
           pushedCount += 1
@@ -3189,8 +3291,7 @@ export class LogSession {
       if (!keyInfo && this.host) {
         const lb = this.host.fetchLockbox(this.logId, env.label, env.epoch, this.identity.publicKeyHex)
         if (lb) {
-          const opened = await openGroupLockbox({ logId: this.logId, lockbox: lb, identity: this.identity })
-          this.setGroupKey(env.label, env.epoch, opened)
+          const opened = await this.#openLockbox(lb, env.label, env.epoch)
           keyInfo = { epoch: env.epoch, key: opened }
         }
       }
@@ -3467,8 +3568,7 @@ export class LogSession {
           // Wake up, sync new epoch key, and re-register opaque tags for the new epoch!
           const lb = this.host.fetchLockbox(this.logId, notice.group, notice.newEpoch, this.identity.publicKeyHex)
           if (lb) {
-            const newKey = await openGroupLockbox({ logId: this.logId, lockbox: lb, identity: this.identity })
-            this.setGroupKey(notice.group, notice.newEpoch, newKey)
+            const newKey = await this.#openLockbox(lb, notice.group, notice.newEpoch)
             const subMeta = this.#subscriptionsByGroup.get(notice.group)
             if (subMeta && this.trustAxes.metadata !== 'hardened') {
               const notifyKey = deriveNotifyKey(newKey, notice.group, notice.newEpoch)
@@ -3501,8 +3601,7 @@ export class LogSession {
         if (!keyInfo) {
           const lb = this.host.fetchLockbox(this.logId, notice.group, notice.epoch, this.identity.publicKeyHex)
           if (lb) {
-            const k = await openGroupLockbox({ logId: this.logId, lockbox: lb, identity: this.identity })
-            this.setGroupKey(notice.group, notice.epoch, k)
+            const k = await this.#openLockbox(lb, notice.group, notice.epoch)
             keyInfo = { epoch: notice.epoch, key: k }
           }
         }
@@ -3577,6 +3676,10 @@ export class LogSession {
     readonly localAlias: string
     readonly trustedClaimers?: ReadonlySet<string>
   }): ForeignExportSubscription {
+    const sourceGenesis = params.sourceHost.genesisOf(params.sourceLogId)
+    if (sourceGenesis.logId !== params.sourceLogId || computeGenesisLogId(sourceGenesis) !== params.sourceLogId) {
+      throw new Error('FOREIGN_SOURCE_GENESIS_MISMATCH')
+    }
     const sub = params.sourceHost.registerSubscription(
       this.#request('subscribe', params.sourceLogId, {
         group: `export:${params.viewName}`,
@@ -3592,6 +3695,7 @@ export class LogSession {
       localAlias: params.localAlias,
       ...(params.trustedClaimers !== undefined ? { trustedClaimers: params.trustedClaimers } : {}),
       subscriptionId: sub.subscriptionId,
+      sourceSequencerHex: sourceGenesis.sequencerPublicKeyHex,
     }
     this.#foreignSubscriptions.set(params.localAlias, record)
     return record
@@ -3629,6 +3733,17 @@ export class LogSession {
     if (sub.trustedClaimers && !sub.trustedClaimers.has(bytesToHex(bundle.claim.signer))) {
       throw new Error('FOREIGN_IMPORT_UNTRUSTED_CLAIMER')
     }
+    // The cut must be one the source sequencer signed; the proof is then checked against its root
+    const cut = verifyImportCut({
+      sourceLogId: sub.sourceLogId,
+      viewName: sub.viewName,
+      sequencerHex: sub.sourceSequencerHex,
+      statement: bundle.statement,
+    })
+    if (!cut.ok) throw new Error(`FOREIGN_IMPORT_CUT_INVALID:${cut.reason}`)
+    if (cut.root !== bundle.viewRoot || cut.height !== bundle.height || cut.statementHash !== bundle.statementHash) {
+      throw new Error('FOREIGN_IMPORT_CUT_MISMATCH')
+    }
     const verified = verifyProllyProof(bundle.viewRoot, bundle.proof, {
       expectedKey: lookupKey,
       expectedDomain: `export:${sub.viewName}`,
@@ -3653,9 +3768,9 @@ export class LogSession {
       activator: this.identity,
       alias: localAlias,
       sourceLogId: sub.sourceLogId,
-      height: bundle.height,
-      statementHash: bundle.statementHash,
-      root: bundle.viewRoot,
+      viewName: sub.viewName,
+      sequencerHex: sub.sourceSequencerHex,
+      statement: bundle.statement,
     })
 
     return {

@@ -694,7 +694,7 @@ async function benchBootCatchupAndNegentropy() {
       authorTimeMs: 1_700_000_001_000 + i,
     })
   }
-  const syncAlice = await aliceS.syncWithHost({ nowMs: 1_700_000_002_000 })
+  const syncAlice = await aliceS.syncWithHost()
   assert(syncAlice.pushedCount === REAL_ENTRIES, `expected ${REAL_ENTRIES} pushed, got ${syncAlice.pushedCount}`)
 
   const cpRoot = await host.cas.put(utf8(`cp-${CP_HEIGHT}`), [], 'public')
@@ -713,7 +713,6 @@ async function benchBootCatchupAndNegentropy() {
   const bootRes = await bobBootS.bootFromHost({
     authenticated: true,
     trustedClaimers: new Set([host.identity.publicKeyHex]),
-    nowMs: 1_700_000_003_000,
   })
   const oneRttBootMs = performance.now() - tBoot0
   assert(bootRes.principalProofVerified, '1-RTT principalProof verification failed')
@@ -731,7 +730,7 @@ async function benchBootCatchupAndNegentropy() {
     initialBindings: [{ domain: 'app', topic: 'counter', programHash: counterProg.hash, initialState: 0 }],
   })
   const tPull0 = performance.now()
-  const pullRes = await bobCatchupS.syncWithHost({ nowMs: 1_700_000_003_500 })
+  const pullRes = await bobCatchupS.syncWithHost()
   const sessionPull200Ms = performance.now() - tPull0
   assert(pullRes.pulledCount === REAL_ENTRIES, `expected ${REAL_ENTRIES} pulled, got ${pullRes.pulledCount}`)
   assert(bobCatchupS.getEngine('app').getTopicState('counter') === REAL_ENTRIES, 'catch-up state mismatch')
