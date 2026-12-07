@@ -10,7 +10,7 @@
  *      add, remove with deterministic zero-RNG post-removal exclusion, and external commit
  *
  * Run from `/home/werg/chronolog`:
- *   pnpm exec tsx examples/redesign-demo.mjs
+ *   pnpm exec tsx examples/walkthrough.mjs
  */
 
 import assert from 'node:assert/strict'
@@ -21,26 +21,28 @@ import {
   createMlsLeafNode,
   createPqMlsCommit,
   createPqMlsGroup,
-  createRedesignIdentity,
+  createLogIdentity,
   DEFAULT_COST_SCHEDULE,
   DomainFoldEngine,
   generateEpochKey,
   PQ_MLS_CIPHERSUITE,
   processPqMlsCommit,
-  RedesignHostService,
-  RedesignSession,
+  LogService,
+  LogSession,
+  initialGroup,
   sealGroupLockbox,
+  signHostRequest,
   signFact,
   verifyMlsCommitDeterministic,
   verifyProllyProof,
-} from '@chronolog/peer-session/redesign'
+} from '@chronolog/peer-session'
 
 // ---------------------------------------------------------------------------
 // 1. 1-RTT Boot, Datalog Authority, and Prolly-Tree Proof Verification
 // ---------------------------------------------------------------------------
-const host = new RedesignHostService()
-const alice = createRedesignIdentity({ accountId: 'acct:alice' })
-const bob = createRedesignIdentity({ accountId: 'acct:bob' })
+const host = new LogService()
+const alice = createLogIdentity({ accountId: 'acct:alice' })
+const bob = createLogIdentity({ accountId: 'acct:bob' })
 const privateGroupId = bytesToHex(sha256Sync(utf8('group:demo-private')))
 const epoch1Key = generateEpochKey()
 
@@ -66,7 +68,7 @@ const genesis = await host.createLog({
     { domain: 'public', label: 'public', isDefaultDomain: true, topics: ['feed'], order: 'authored' },
     { domain: 'private', label: privateGroupId, isDefaultDomain: true, topics: ['notes'], order: 'authored' },
   ],
-  initialGroups: [privateGroupId],
+  initialGroups: [initialGroup(privateGroupId, epoch1Key)],
 })
 
 // Blind host holds only 'public' (no blindHostMode flag — strictly the flow rule)
@@ -90,10 +92,13 @@ const bobBox = await sealGroupLockbox({
   recipientPublicKeyHex: bob.publicKeyHex,
   recipientWrapPublicKey: bob.wrapPublicKey,
 })
-host.storeLockboxes(genesis.logId, [aliceBox])
+host.storeLockboxes(
+  genesis.logId,
+  signHostRequest({ action: 'store_lockboxes', logId: genesis.logId, body: { lockboxes: [aliceBox] }, issuedAtMs: 0, signer: alice }),
+)
 
 // Alice writes one public entry and one encrypted private entry
-const aliceSession = new RedesignSession({
+const aliceSession = new LogSession({
   logId: genesis.logId,
   identity: alice,
   host,
@@ -110,7 +115,7 @@ aliceSession.authorCommand({ domain: 'private', topic: 'notes', command: 'add', 
 await aliceSession.syncWithHost({ nowMs: 1_700_000_002_000 })
 
 // Bob self-admits with a fresh host attestation + pre-sealed lockbox
-const bobFirstBoot = new RedesignSession({
+const bobFirstBoot = new LogSession({
   logId: genesis.logId,
   identity: bob,
   host,
@@ -135,7 +140,7 @@ const admitted = await bobFirstBoot.selfAdmit({
 assert.equal(admitted.ok, true)
 
 // Returning 1-RTT boot: verifies Datalog authority via Prolly-tree inclusion proof & decrypts private notes
-const bobReturning = new RedesignSession({
+const bobReturning = new LogSession({
   logId: genesis.logId,
   identity: bob,
   host,
@@ -227,7 +232,7 @@ const allowAllOracle = {
 // 2a. Failed upgrade rolls back both program binding and state
 const badUpgrade = signFact(
   {
-    v: 3, author: alice.publicKey, authorTime: 100, target: { kind: 'log', logId: genesis.logId }, label: 'public',
+    v: 1, author: alice.publicKey, authorTime: 100, target: { kind: 'log', logId: genesis.logId }, label: 'public',
     parts: [{ kind: 'upgrade', topic: 'counter', newProgramHash: v2BadHash, migrationInput: null }],
   },
   alice.signingSeed,
@@ -240,7 +245,7 @@ assert.deepEqual(engine.getTopicState('counter'), { count: 4, version: 1 })
 // 2b. Valid upgrade commits v2 binding + migrated state atomically
 const goodUpgrade = signFact(
   {
-    v: 3, author: alice.publicKey, authorTime: 200, target: { kind: 'log', logId: genesis.logId }, label: 'public',
+    v: 1, author: alice.publicKey, authorTime: 200, target: { kind: 'log', logId: genesis.logId }, label: 'public',
     parts: [{ kind: 'upgrade', topic: 'counter', newProgramHash: v2GoodHash, migrationInput: null }],
   },
   alice.signingSeed,
@@ -253,7 +258,7 @@ assert.deepEqual(engine.getTopicState('counter'), { count: 40, version: 2 })
 // 2c. Out-of-gas command rolls back state, preserves deterministic UsageVector, and still charges gas
 const oomFact = signFact(
   {
-    v: 3, author: alice.publicKey, authorTime: 300, target: { kind: 'log', logId: genesis.logId }, label: 'public',
+    v: 1, author: alice.publicKey, authorTime: 300, target: { kind: 'log', logId: genesis.logId }, label: 'public',
     parts: [{ kind: 'command', topic: 'counter', command: 'burn_gas', input: {}, gasLimit: 500 }],
   },
   alice.signingSeed,

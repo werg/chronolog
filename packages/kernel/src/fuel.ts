@@ -70,6 +70,19 @@ export const ZERO_USAGE: UsageVector = Object.freeze({
   sigVerifies: 0,
 })
 
+export function addUsage(a: UsageVector, b: UsageVector): UsageVector {
+  return {
+    wasmOps: a.wasmOps + b.wasmOps,
+    jsTicks: a.jsTicks + b.jsTicks,
+    sqlSteps: a.sqlSteps + b.sqlSteps,
+    pageReads: a.pageReads + b.pageReads,
+    pageWrites: a.pageWrites + b.pageWrites,
+    casBytes: a.casBytes + b.casBytes,
+    bytesHashed: a.bytesHashed + b.bytesHashed,
+    sigVerifies: a.sigVerifies + b.sigVerifies,
+  }
+}
+
 export function computeCostScheduleHash(schedule: CostSchedule): string {
   validateCostSchedule(schedule)
   return bytesToHex(sha256Sync(encodeKernelCbor(schedule)))
@@ -80,7 +93,10 @@ export function computeWasmWeightTableHash(schedule: CostSchedule): string {
   return bytesToHex(sha256Sync(encodeKernelCbor(schedule.wasmOpcodeWeights)))
 }
 
+const VALIDATED_SCHEDULES = new WeakSet<CostSchedule>()
+
 export function validateCostSchedule(schedule: CostSchedule): void {
+  if (VALIDATED_SCHEDULES.has(schedule)) return
   if (schedule.v !== 1 || schedule.format !== 'chronolog-cost-schedule/v1') {
     throw new Error('INVALID_COST_SCHEDULE: bad header')
   }
@@ -105,6 +121,9 @@ export function validateCostSchedule(schedule: CostSchedule): void {
   }
   if (!Number.isSafeInteger(schedule.perStatementMaxFuel) || schedule.perStatementMaxFuel < schedule.perFactMaxFuel) {
     throw new Error('INVALID_COST_SCHEDULE: perStatementMaxFuel must be >= perFactMaxFuel')
+  }
+  if (Object.isFrozen(schedule) && Object.isFrozen(schedule.weights)) {
+    VALIDATED_SCHEDULES.add(schedule)
   }
 }
 

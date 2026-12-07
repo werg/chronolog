@@ -21,8 +21,7 @@
     "./space": "./src/space.ts",
     "./consensus": "./src/consensus.ts",
     "./proofs": "./src/proofs.ts",
-    "./settlement": "./src/settlement.ts",
-    "./redesign": "./src/redesign.ts"
+    "./settlement": "./src/settlement.ts"
   },
   "dependencies": {
     "@chronolog/authority": "workspace:*",

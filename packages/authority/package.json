@@ -10,8 +10,7 @@
     "./admission": "./src/admission.ts",
     "./interpretation": "./src/interpretation.ts",
     "./effects": "./src/effects.ts",
-    "./settlement": "./src/settlement.ts",
-    "./redesign": "./src/redesign.ts"
+    "./settlement": "./src/settlement.ts"
   },
   "dependencies": {
     "@chronolog/canonical": "workspace:*",

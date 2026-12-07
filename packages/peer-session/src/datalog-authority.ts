@@ -107,6 +107,24 @@ export type AuthorityAssertion =
     }
   /** Open admission by the signing device with one of the log's open roles. */
   | { readonly relation: 'open_join'; readonly role: AuthorityRole }
+  /**
+   * Start epoch `epoch` of key group `group` (needs `admit`). `epoch` is the next one (a new group
+   * may start at any epoch); writes under earlier epochs stop. Lockboxes of the epoch must carry `keyCommitment`.
+   */
+  | { readonly relation: 'group_epoch'; readonly group: string; readonly epoch: number; readonly keyCommitment: string }
+  /** Declare an import under `alias` (needs `bind`), or move it to a later cut of its source (needs `read`). */
+  | {
+      readonly relation: 'import'
+      readonly alias: string
+      readonly sourceLogId: string
+      readonly height: number
+      readonly statementHash: string
+      readonly root: string
+    }
+  /** Report a notice whose tags do not match its pinned notification view (needs `read`). */
+  | { readonly relation: 'bad_notice'; readonly group: string; readonly senderHex: string; readonly factHash: string; readonly viewHash: string }
+  /** Confirm a reported bad notice after recomputing it (needs `read`). */
+  | { readonly relation: 'bad_notice_confirm'; readonly group: string; readonly senderHex: string; readonly factHash: string }
 
 function assertionToPart(a: AuthorityAssertion): FactPart {
   switch (a.relation) {
@@ -124,6 +142,18 @@ function assertionToPart(a: AuthorityAssertion): FactPart {
       }
     case 'open_join':
       return { kind: 'assertion', relation: 'open_join', tuple: [a.role] }
+    case 'group_epoch':
+      return { kind: 'assertion', relation: 'group_epoch', tuple: [a.group, a.epoch, a.keyCommitment] }
+    case 'import':
+      return {
+        kind: 'assertion',
+        relation: 'import',
+        tuple: [a.alias, a.sourceLogId, a.height, a.statementHash, a.root],
+      }
+    case 'bad_notice':
+      return { kind: 'assertion', relation: 'bad_notice', tuple: [a.group, a.senderHex, a.factHash, a.viewHash] }
+    case 'bad_notice_confirm':
+      return { kind: 'assertion', relation: 'bad_notice_confirm', tuple: [a.group, a.senderHex, a.factHash] }
   }
 }
 
@@ -158,6 +188,24 @@ export function partToAssertion(part: FactPart): AuthorityAssertion | null {
     case 'open_join':
       if (t.length !== 1 || !isRole(t[0])) return null
       return { relation: 'open_join', role: t[0] }
+    case 'group_epoch':
+      if (t.length !== 3 || !isStr(t[0]) || !isInt(t[1]) || t[1] < 1 || !isStr(t[2])) return null
+      return { relation: 'group_epoch', group: t[0], epoch: t[1], keyCommitment: t[2] }
+    case 'import':
+      if (t.length !== 5 || !isStr(t[0]) || !isStr(t[1]) || !isInt(t[2]) || !isStr(t[3]) || !isStr(t[4])) return null
+      return { relation: 'import', alias: t[0], sourceLogId: t[1], height: t[2], statementHash: t[3], root: t[4] }
+    case 'bad_notice':
+      if (t.length !== 4 || !t.every(isStr)) return null
+      return {
+        relation: 'bad_notice',
+        group: t[0] as string,
+        senderHex: t[1] as string,
+        factHash: t[2] as string,
+        viewHash: t[3] as string,
+      }
+    case 'bad_notice_confirm':
+      if (t.length !== 3 || !t.every(isStr)) return null
+      return { relation: 'bad_notice_confirm', group: t[0] as string, senderHex: t[1] as string, factHash: t[2] as string }
     default:
       return null
   }
@@ -172,7 +220,7 @@ export function createAuthorityFact(params: {
 }): SignedFact {
   return signFact(
     {
-      v: 3,
+      v: 1,
       author: params.author.publicKey,
       authorTime: params.authorTimeMs,
       target: { kind: 'log', logId: params.logId },
@@ -197,6 +245,27 @@ interface PendingJoin {
   readonly expires: number
 }
 
+export interface GroupEpochRegister {
+  currentEpoch: number
+  minWriteEpoch: number
+  readonly commitments: Map<number, string>
+}
+
+export interface ImportRegister {
+  readonly sourceLogId: string
+  readonly height: number
+  readonly statementHash: string
+  readonly root: string
+}
+
+export interface BadNoticeRecord {
+  readonly group: string
+  readonly sender: string
+  readonly factHash: string
+  /** Reporter or confirmer. */
+  readonly by: string
+}
+
 export class AuthorityRegisters {
   readonly roles = new Map<string, AuthorityRole>()
   readonly accounts = new Map<string, string>()
@@ -204,6 +273,13 @@ export class AuthorityRegisters {
   readonly settledJoins = new Map<string, string>()
   readonly openJoins = new Map<string, AuthorityRole>()
   readonly revoked = new Set<string>()
+  /** Key groups: current epoch, the oldest epoch still writable, and each epoch's key commitment. */
+  readonly groups = new Map<string, GroupEpochRegister>()
+  /** Active imports by alias. */
+  readonly imports = new Map<string, ImportRegister>()
+  /** Bad-notice evidence, keyed `${group}|${sender}|${factHash}|${reporter}`. */
+  readonly badNotices = new Map<string, BadNoticeRecord>()
+  readonly badNoticeConfirms = new Map<string, BadNoticeRecord>()
 
   static initial(genesis: AuthorityGenesis): AuthorityRegisters {
     const r = new AuthorityRegisters()
@@ -223,6 +299,12 @@ export class AuthorityRegisters {
     for (const [k, v] of this.settledJoins) r.settledJoins.set(k, v)
     for (const [k, v] of this.openJoins) r.openJoins.set(k, v)
     for (const v of this.revoked) r.revoked.add(v)
+    for (const [k, v] of this.groups) {
+      r.groups.set(k, { currentEpoch: v.currentEpoch, minWriteEpoch: v.minWriteEpoch, commitments: new Map(v.commitments) })
+    }
+    for (const [k, v] of this.imports) r.imports.set(k, v)
+    for (const [k, v] of this.badNotices) r.badNotices.set(k, v)
+    for (const [k, v] of this.badNoticeConfirms) r.badNoticeConfirms.set(k, v)
     return r
   }
 
@@ -403,6 +485,53 @@ export function applyAuthorityFact(
         }
         break
       }
+      case 'group_epoch': {
+        if (!has('admit')) return reject('AUTHORITY_UNAUTHORIZED', 'starting a group epoch needs admit')
+        const g = next.groups.get(a.group)
+        // A group's first epoch may be any (a fork continues its parent's numbering); after
+        // that, epochs advance one at a time.
+        const expected = g === undefined ? a.epoch : g.currentEpoch + 1
+        if (a.epoch !== expected) {
+          return reject('AUTHORITY_MALFORMED', `group ${a.group} is at epoch ${expected - 1}; the next epoch is ${expected}`)
+        }
+        if (g === undefined) {
+          next.groups.set(a.group, { currentEpoch: a.epoch, minWriteEpoch: a.epoch, commitments: new Map([[a.epoch, a.keyCommitment]]) })
+        } else {
+          g.currentEpoch = a.epoch
+          g.minWriteEpoch = a.epoch
+          g.commitments.set(a.epoch, a.keyCommitment)
+        }
+        break
+      }
+      case 'import': {
+        // Declaring an alias, or pointing it at another source, is governance (`bind`). Moving a
+        // declared alias to a later cut of the same source only relays newer data (`read`).
+        const declared = next.imports.get(a.alias)
+        const relay = declared !== undefined && declared.sourceLogId === a.sourceLogId
+        if (relay && a.height < declared.height) {
+          return reject('AUTHORITY_MALFORMED', `import ${a.alias} is already at height ${declared.height}`)
+        }
+        if (!has(relay ? 'read' : 'bind')) {
+          return reject('AUTHORITY_UNAUTHORIZED', relay ? 'relaying an import cut needs read' : 'declaring an import needs bind')
+        }
+        next.imports.set(a.alias, {
+          sourceLogId: a.sourceLogId,
+          height: a.height,
+          statementHash: a.statementHash,
+          root: a.root,
+        })
+        break
+      }
+      case 'bad_notice':
+      case 'bad_notice_confirm': {
+        if (!has('read')) return reject('AUTHORITY_UNAUTHORIZED', 'reporting a notice needs read')
+        if (a.senderHex === author) return reject('AUTHORITY_MALFORMED', 'a sender cannot report its own notice')
+        const record: BadNoticeRecord = { group: a.group, sender: a.senderHex, factHash: a.factHash, by: author }
+        const key = `${a.group}|${a.senderHex}|${a.factHash}|${author}`
+        if (a.relation === 'bad_notice') next.badNotices.set(key, record)
+        else next.badNoticeConfirms.set(key, record)
+        break
+      }
       case 'open_join': {
         if (genesis.admissionPreset !== 'openAdmission') {
           return reject('AUTHORITY_MALFORMED', 'this log does not take open joins')
@@ -453,4 +582,72 @@ export function replayAuthority(
     evaluation = res.evaluation
   }
   return { registers: regs, evaluation, rejected }
+}
+
+// ---------------------------------------------------------------------------
+// Signed service requests: actions that change what a service holds or sends, not what the log
+// means (lockbox storage, checkpoints, subscriptions, notice delivery, exported views, deletion).
+// The signer must hold the capability the action names; each nonce is accepted once.
+// ---------------------------------------------------------------------------
+
+export type HostRequestAction =
+  | 'store_lockboxes'
+  | 'pull'
+  | 'subscribe'
+  | 'update_subscription'
+  | 'deliver_notices'
+  | 'publish_export'
+  | 'delete_log'
+
+export interface SignedHostRequest<B = unknown> {
+  readonly action: HostRequestAction
+  readonly logId: string
+  readonly body: B
+  readonly issuedAtMs: number
+  readonly nonce: string
+  readonly signer: Uint8Array
+  readonly signature: Uint8Array
+}
+
+const HOST_REQUEST_DOMAIN = utf8('chronolog/host-request/v3:')
+
+function hostRequestMessage(req: Omit<SignedHostRequest, 'signature'>): Uint8Array {
+  const encoded = encodeKernelCbor({
+    action: req.action,
+    logId: req.logId,
+    body: req.body,
+    issuedAtMs: req.issuedAtMs,
+    nonce: req.nonce,
+    signer: req.signer,
+  })
+  const out = new Uint8Array(HOST_REQUEST_DOMAIN.length + encoded.length)
+  out.set(HOST_REQUEST_DOMAIN, 0)
+  out.set(encoded, HOST_REQUEST_DOMAIN.length)
+  return out
+}
+
+export function signHostRequest<B>(params: {
+  readonly action: HostRequestAction
+  readonly logId: string
+  readonly body: B
+  readonly issuedAtMs: number
+  readonly signer: { readonly publicKey: Uint8Array; readonly signingSeed: Uint8Array }
+}): SignedHostRequest<B> {
+  const unsigned = {
+    action: params.action,
+    logId: params.logId,
+    body: params.body,
+    issuedAtMs: params.issuedAtMs,
+    nonce: bytesToHex(globalThis.crypto.getRandomValues(new Uint8Array(16))),
+    signer: params.signer.publicKey,
+  }
+  return { ...unsigned, signature: signMLDSA65Sync(params.signer.signingSeed, hostRequestMessage(unsigned)) }
+}
+
+export function verifyHostRequestSignature(req: SignedHostRequest): boolean {
+  try {
+    return verifyMLDSA65Sync(req.signer, hostRequestMessage(req), req.signature)
+  } catch {
+    return false
+  }
 }

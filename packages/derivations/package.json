@@ -8,7 +8,9 @@
     "@chronolog/canonical": "workspace:*",
     "@chronolog/crypto": "workspace:*",
     "@chronolog/kernel": "workspace:*",
-    "@chronolog/records": "workspace:*",
+    "@chronolog/records": "workspace:*"
+  },
+  "devDependencies": {
     "chronolog-db": "workspace:*"
   }
 }

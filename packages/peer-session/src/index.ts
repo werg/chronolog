@@ -271,3 +271,8 @@ export {
 
 
 export * from './application-binding.js'
+
+// Unified LogService, LogSession, Datalog authority registers, and Derivations (Prolly/Datalog/Kernel re-exported via @chronolog/authority).
+export * from './log-session.js'
+export * from './datalog-authority.js'
+export * from '@chronolog/derivations'

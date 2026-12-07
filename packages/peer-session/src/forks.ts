@@ -71,6 +71,14 @@ export interface ForkOptions {
   readonly authorTimestampMs?: bigint
   /** Refuse a fork when a concurrent change invalidated the state the caller reviewed. */
   readonly expectedStateRoot?: string
+  /**
+   * Disclosure-scoped clean fork: rebuild permitted live SQLite-CAS tables, rows, and FTS5
+   * indexes into a fresh empty SQLite-CAS database so deleted rows and FTS shadow traces never
+   * leak into the child fork's CAS closure.
+   */
+  readonly clean?: boolean
+  /** Optional per-topic table allowlist used when `clean: true` reconstructs SQLite-CAS topics. */
+  readonly permittedTablesByTopic?: Readonly<Record<string, ReadonlySet<string>>>
 }
 
 export interface CreateForkGenesisOptions {

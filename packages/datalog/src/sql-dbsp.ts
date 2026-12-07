@@ -96,6 +96,9 @@ export function createNodeSqliteDriver(filename = ':memory:'): SqliteDriver {
     throw new Error('NODE_SQLITE_UNAVAILABLE: inject a SqliteDriver (SQLite-CAS or Cloudflare DO SQLite) on non-Node runtimes')
   }
   const db = new mod.DatabaseSync(filename)
+  if (filename === ':memory:') {
+    db.exec('PRAGMA synchronous = OFF; PRAGMA temp_store = MEMORY;')
+  }
   const stmtCache = new Map<string, NodeSqliteStatementLike>()
 
   const getStmt = (sql: string): NodeSqliteStatementLike => {
@@ -716,7 +719,37 @@ function buildPositiveJoinSql(
   if (selectCols.length === 0) selectCols.push('1 AS "_one"')
 
   const whereSql = whereParts.length > 0 ? ` WHERE ${whereParts.join(' AND ')}` : ''
-  const sql = `SELECT ${selectCols.join(', ')} FROM ${fromParts.join(' JOIN ')}${whereSql}`
+
+  // Drive joins from the smallest selective table (`hc` candidate table, or `delta`/`del` tables)
+  // using SQLite's `CROSS JOIN` ordering hint so SQLite never scans a 10k-row main table as outer loop!
+  let fromSql: string
+  if (headFilter !== undefined && fromParts.length > 1) {
+    // `fromParts[0]` is `"candTable" AS hc`. Place `hc` first with `CROSS JOIN` so every main table
+    // sees all `hc` columns bound and uses its multi-column index!
+    fromSql = `${fromParts[0]!} CROSS JOIN ${fromParts.slice(1).join(' JOIN ')}`
+  } else if (headFilter === undefined && fromParts.length > 1) {
+    let deltaIdx = -1
+    for (let i = 0; i < sourceSpecs.length; i += 1) {
+      const m = sourceSpecs[i]?.mode
+      if (m === 'delta' || m === 'del') {
+        deltaIdx = i
+        break
+      }
+    }
+    if (deltaIdx >= 0) {
+      const rest: string[] = []
+      for (let i = 0; i < fromParts.length; i += 1) {
+        if (i !== deltaIdx) rest.push(fromParts[i]!)
+      }
+      fromSql = `${fromParts[deltaIdx]!} CROSS JOIN ${rest.join(' JOIN ')}`
+    } else {
+      fromSql = fromParts.join(' JOIN ')
+    }
+  } else {
+    fromSql = fromParts.join(' JOIN ')
+  }
+
+  const sql = `SELECT ${selectCols.join(', ')} FROM ${fromSql}${whereSql}`
 
   return {
     sql,
@@ -778,6 +811,9 @@ export function compileProgramToSql(
     if (arity >= 3) {
       relDdl.push(`CREATE INDEX IF NOT EXISTS "idx_${tableName}_c0_c1_c2" ON "${tableName}"(c0, c1, c2);`)
       relDdl.push(`CREATE INDEX IF NOT EXISTS "idx_${tableName}_c1_c2" ON "${tableName}"(c1, c2);`)
+    }
+    if (arity >= 5) {
+      relDdl.push(`CREATE INDEX IF NOT EXISTS "idx_${tableName}_c2_c3_c4" ON "${tableName}"(c2, c3, c4);`)
     }
 
     schemas.set(relName, {
@@ -862,6 +898,64 @@ interface StratumDepIndex {
   readonly negativeInputs: ReadonlySet<string>
   readonly nonMonotoneInputs: ReadonlySet<string>
   readonly hasNonMonotoneRule: boolean
+  readonly nonMonotoneRels: readonly string[]
+  readonly nonMonotoneRules: AnalyzedProgram['strata'][number]['rules']
+  readonly nonMonotoneRuleInputs: ReadonlySet<string>
+  readonly monotoneRels: readonly string[]
+  readonly monotoneRules: AnalyzedProgram['strata'][number]['rules']
+  readonly monotoneInputs: ReadonlySet<string>
+}
+
+interface SchemaSqlCache {
+  readonly upsertMainSql: string
+  readonly deleteMainKeySql: string
+  readonly clearMainSql: string
+  readonly auxInsertSql: ReadonlyMap<string, string>
+}
+
+function buildSchemaSqlCache(schemas: ReadonlyMap<string, CompiledRelationSchema>): Map<string, SchemaSqlCache> {
+  const out = new Map<string, SchemaSqlCache>()
+  for (const [rel, schema] of schemas.entries()) {
+    const colNames = Array.from({ length: schema.arity }, (_, c) => `c${c}`)
+    const mainCols = ['tuple_key', 'tuple_cbor', 'weight', ...colNames]
+    const mainPlaceholders = mainCols.map(() => '?').join(', ')
+    const auxCols = ['tuple_key', 'tuple_cbor', ...colNames]
+    const auxPlaceholders = auxCols.map(() => '?').join(', ')
+    const auxInsertSql = new Map<string, string>([
+      [schema.deltaTableName, `INSERT OR REPLACE INTO "${schema.deltaTableName}" (${auxCols.join(', ')}) VALUES (${auxPlaceholders})`],
+      [schema.delTableName, `INSERT OR REPLACE INTO "${schema.delTableName}" (${auxCols.join(', ')}) VALUES (${auxPlaceholders})`],
+      [schema.candTableName, `INSERT OR REPLACE INTO "${schema.candTableName}" (${auxCols.join(', ')}) VALUES (${auxPlaceholders})`],
+    ])
+    out.set(rel, {
+      upsertMainSql: `INSERT OR REPLACE INTO "${schema.tableName}" (${mainCols.join(', ')}) VALUES (${mainPlaceholders})`,
+      deleteMainKeySql: `DELETE FROM "${schema.tableName}" WHERE tuple_key = ?`,
+      clearMainSql: `DELETE FROM "${schema.tableName}"`,
+      auxInsertSql,
+    })
+  }
+  return out
+}
+
+function ruleHasNonMonotone(rule: RuleStmt): boolean {
+  for (const lit of rule.body) {
+    if (lit.kind === 'aggregate' || lit.kind === 'rank') return true
+  }
+  return false
+}
+
+function collectRuleInputRels(rule: RuleStmt, out: Set<string>): void {
+  const scan = (lits: readonly BodyLiteral[]): void => {
+    for (const lit of lits) {
+      if (lit.kind === 'atom' || lit.kind === 'not') {
+        out.add(atomRelationKey(lit.atom))
+      } else if (lit.kind === 'aggregate') {
+        scan(lit.body)
+      } else if (lit.kind === 'rank' && lit.body !== undefined) {
+        scan(lit.body)
+      }
+    }
+  }
+  scan(rule.body)
 }
 
 function buildStratumDepIndices(analyzed: AnalyzedProgram): readonly StratumDepIndex[] {
@@ -870,7 +964,22 @@ function buildStratumDepIndices(analyzed: AnalyzedProgram): readonly StratumDepI
     const neg = new Set<string>()
     const nonMono = new Set<string>()
     let hasNonMonotoneRule = false
+
+    const nonMonoRelSet = new Set<string>()
     for (const { rule } of stratum.rules) {
+      if (ruleHasNonMonotone(rule)) {
+        hasNonMonotoneRule = true
+        nonMonoRelSet.add(rule.head.predicate)
+      }
+    }
+
+    const nonMonotoneRules: AnalyzedProgram['strata'][number]['rules'][number][] = []
+    const monotoneRules: AnalyzedProgram['strata'][number]['rules'][number][] = []
+    const nonMonotoneRuleInputs = new Set<string>()
+    const monotoneInputs = new Set<string>()
+
+    for (const entry of stratum.rules) {
+      const { rule } = entry
       const scanBody = (lits: readonly BodyLiteral[], inAggOrRank: boolean): void => {
         for (const lit of lits) {
           if (lit.kind === 'atom') {
@@ -893,8 +1002,31 @@ function buildStratumDepIndices(analyzed: AnalyzedProgram): readonly StratumDepI
       const hasRuleRank = rule.body.some(l => l.kind === 'rank' && l.body === undefined)
       if (hasRuleRank) hasNonMonotoneRule = true
       scanBody(rule.body, hasRuleRank)
+
+      if (nonMonoRelSet.has(rule.head.predicate)) {
+        nonMonotoneRules.push(entry)
+        collectRuleInputRels(rule, nonMonotoneRuleInputs)
+      } else {
+        monotoneRules.push(entry)
+        collectRuleInputRels(rule, monotoneInputs)
+      }
     }
-    return { positiveInputs: pos, negativeInputs: neg, nonMonotoneInputs: nonMono, hasNonMonotoneRule }
+
+    const nonMonotoneRels = stratum.relations.filter(r => nonMonoRelSet.has(r))
+    const monotoneRels = stratum.relations.filter(r => !nonMonoRelSet.has(r))
+
+    return {
+      positiveInputs: pos,
+      negativeInputs: neg,
+      nonMonotoneInputs: nonMono,
+      hasNonMonotoneRule,
+      nonMonotoneRels,
+      nonMonotoneRules,
+      nonMonotoneRuleInputs,
+      monotoneRels,
+      monotoneRules,
+      monotoneInputs,
+    }
   })
 }
 
@@ -908,9 +1040,13 @@ export class SqlDbspEvaluator {
   private readonly schedule: Readonly<CostSchedule>
   private readonly defaultRecomputeThresholdRatio: number
   private readonly stratumDeps: readonly StratumDepIndex[]
+  private readonly schemaSql: ReadonlyMap<string, SchemaSqlCache>
 
   // Fast decode cache: canonical CBOR value hex -> DatalogValue
   private readonly valueDecodeCache = new Map<string, DatalogValue>()
+
+  // In-memory active key set per relation (strictly synchronized with SQLite `weight > 0` rows)
+  private readonly activeKeys = new Map<string, Set<string>>()
 
   // Authoritative base/imported/view Z-set weights (keyed by relation -> tupleKeyHex -> { weight, tuple })
   private readonly baseZSets = new Map<string, Map<string, { weight: number; tuple: DatalogTuple }>>()
@@ -948,6 +1084,10 @@ export class SqlDbspEvaluator {
     this.schedule = options.costSchedule ?? DEFAULT_COST_SCHEDULE
     this.defaultRecomputeThresholdRatio = options.recomputeThresholdRatio ?? 0.5
     this.stratumDeps = buildStratumDepIndices(this.analyzed)
+    this.schemaSql = buildSchemaSqlCache(this.compiled.schemas)
+    for (const rel of this.compiled.schemas.keys()) {
+      this.activeKeys.set(rel, new Set())
+    }
 
     // Initialize SQLite schema
     for (const stmt of this.compiled.ddl) {
@@ -1058,24 +1198,16 @@ export class SqlDbspEvaluator {
 
   /** Returns true iff exact tuple is in `relation`. */
   contains(relation: string, tuple: DatalogTuple): boolean {
-    const schema = this.compiled.schemas.get(relation)
-    if (schema === undefined) return false
-    const keyHex = tupleKeyHex(tuple)
-    const rows = this.driver.query(
-      `SELECT 1 AS hit FROM "${schema.tableName}" WHERE tuple_key = ? AND weight > 0 LIMIT 1`,
-      [keyHex],
-    )
-    return rows.length > 0
+    const keys = this.activeKeys.get(relation)
+    if (keys === undefined) return false
+    return keys.has(tupleKeyHex(tuple))
   }
 
   /** Returns all relation names currently holding at least one tuple. */
   relationNames(): readonly string[] {
     const names: string[] = []
-    for (const [relName, schema] of this.compiled.schemas.entries()) {
-      const rows = this.driver.query(
-        `SELECT 1 AS hit FROM "${schema.tableName}" WHERE weight > 0 LIMIT 1`,
-      )
-      if (rows.length > 0) names.push(relName)
+    for (const [relName, keys] of this.activeKeys.entries()) {
+      if (keys.size > 0) names.push(relName)
     }
     names.sort()
     return names
@@ -1193,7 +1325,7 @@ export class SqlDbspEvaluator {
 
     // Restore SQLite tables from __watermarks
     for (const schema of this.compiled.schemas.values()) {
-      this.driver.run(`DELETE FROM "${schema.tableName}"`)
+      this.clearMainTable(schema)
     }
     const snapRows = this.driver.query(
       `SELECT relation, tuple_key, tuple_cbor, weight FROM "__watermarks" WHERE watermark_id = ?`,
@@ -1303,13 +1435,17 @@ export class SqlDbspEvaluator {
 
     const meter = new SqlFuelMeter(this.schedule, options.maxFuel)
     const sp = `sp_dbsp_${++this.savepointSeq}`
-    const backupBase = cloneZSetMap(this.baseZSets)
-    const backupImp = cloneSimpleMap(this.importedFacts)
-    const backupView = cloneSimpleMap(this.viewFacts)
+    const undoBase: Array<{
+      readonly relKey: string
+      readonly keyHex: string
+      readonly prev: { weight: number; tuple: DatalogTuple } | undefined
+    }> = []
+    const undoImp: Array<{ readonly relKey: string; readonly keyHex: string; readonly prev: DatalogTuple | undefined }> = []
+    const undoView: Array<{ readonly relKey: string; readonly keyHex: string; readonly prev: DatalogTuple | undefined }> = []
 
     this.driver.exec(`SAVEPOINT ${sp}`)
     try {
-      const result = this.applyDeltasIncremental(deltas, meter)
+      const result = this.applyDeltasIncremental(deltas, meter, undoBase, undoImp, undoView)
       this._checks = this.runChecks(meter)
       this.driver.exec(`RELEASE SAVEPOINT ${sp}`)
 
@@ -1330,7 +1466,31 @@ export class SqlDbspEvaluator {
     } catch (err: unknown) {
       this.driver.exec(`ROLLBACK TO SAVEPOINT ${sp}`)
       this.driver.exec(`RELEASE SAVEPOINT ${sp}`)
-      this.restoreInMemoryBase(backupBase, backupImp, backupView)
+      for (let i = undoBase.length - 1; i >= 0; i -= 1) {
+        const u = undoBase[i]!
+        const m = this.baseZSets.get(u.relKey)
+        if (m !== undefined) {
+          if (u.prev === undefined) m.delete(u.keyHex)
+          else m.set(u.keyHex, u.prev)
+        }
+      }
+      for (let i = undoImp.length - 1; i >= 0; i -= 1) {
+        const u = undoImp[i]!
+        const m = this.importedFacts.get(u.relKey)
+        if (m !== undefined) {
+          if (u.prev === undefined) m.delete(u.keyHex)
+          else m.set(u.keyHex, u.prev)
+        }
+      }
+      for (let i = undoView.length - 1; i >= 0; i -= 1) {
+        const u = undoView[i]!
+        const m = this.viewFacts.get(u.relKey)
+        if (m !== undefined) {
+          if (u.prev === undefined) m.delete(u.keyHex)
+          else m.set(u.keyHex, u.prev)
+        }
+      }
+      this.rebuildActiveKeysFromSqlite()
       throw err
     }
   }
@@ -1342,6 +1502,9 @@ export class SqlDbspEvaluator {
   private applyDeltasIncremental(
     deltas: readonly FactDelta[],
     meter: SqlFuelMeter,
+    undoBase?: Array<{ readonly relKey: string; readonly keyHex: string; readonly prev: { weight: number; tuple: DatalogTuple } | undefined }>,
+    undoImp?: Array<{ readonly relKey: string; readonly keyHex: string; readonly prev: DatalogTuple | undefined }>,
+    undoView?: Array<{ readonly relKey: string; readonly keyHex: string; readonly prev: DatalogTuple | undefined }>,
   ): Omit<DeltaApplyResult, 'usage' | 'totalFuel'> {
     const globalIns = new Map<string, Map<string, DatalogTuple>>()
     const globalDel = new Map<string, Map<string, DatalogTuple>>()
@@ -1385,6 +1548,11 @@ export class SqlDbspEvaluator {
         this.baseZSets.set(relKey, relZSet)
       }
       const prevEntry = relZSet.get(keyHex)
+      undoBase?.push({
+        relKey,
+        keyHex,
+        prev: prevEntry === undefined ? undefined : { weight: prevEntry.weight, tuple: prevEntry.tuple },
+      })
       const prevWeight = prevEntry?.weight ?? 0
       const nextWeight = prevWeight + d.weight
 
@@ -1398,11 +1566,13 @@ export class SqlDbspEvaluator {
       if (kind === 'imported') {
         let m = this.importedFacts.get(relKey)
         if (m === undefined) { m = new Map(); this.importedFacts.set(relKey, m) }
+        undoImp?.push({ relKey, keyHex, prev: m.get(keyHex) })
         if (nextWeight > 0) m.set(keyHex, fullTuple)
         else m.delete(keyHex)
       } else if (kind === 'view') {
         let m = this.viewFacts.get(relKey)
         if (m === undefined) { m = new Map(); this.viewFacts.set(relKey, m) }
+        undoView?.push({ relKey, keyHex, prev: m.get(keyHex) })
         if (nextWeight > 0) m.set(keyHex, fullTuple)
         else m.delete(keyHex)
       }
@@ -1417,7 +1587,7 @@ export class SqlDbspEvaluator {
         ensureDeltaMap(globalIns, relKey).set(keyHex, fullTuple)
         globalDel.get(relKey)?.delete(keyHex)
       } else if (wasPresent && !nowPresent) {
-        this.driver.run(`DELETE FROM "${schema.tableName}" WHERE tuple_key = ?`, [keyHex])
+        this.deleteMainRow(schema, keyHex)
         meter.charge('pageWrites', 1)
         ensureDeltaMap(globalDel, relKey).set(keyHex, fullTuple)
         globalIns.get(relKey)?.delete(keyHex)
@@ -1435,45 +1605,46 @@ export class SqlDbspEvaluator {
       if (schema !== undefined) this.replaceAuxTable(schema, schema.delTableName, delMap)
     }
 
+    const hasChangeIn = (rels: ReadonlySet<string>): boolean => {
+      for (const r of rels) {
+        if ((globalIns.get(r)?.size ?? 0) > 0 || (globalDel.get(r)?.size ?? 0) > 0) return true
+      }
+      return false
+    }
+
     // Step 3: Propagate deltas across strata in topological order (0 .. maxStratum).
     for (let sIdx = 0; sIdx < this.analyzed.strata.length; sIdx += 1) {
       const stratum = this.analyzed.strata[sIdx]!
       if (stratum.rules.length === 0) continue
 
       const deps = this.stratumDeps[sIdx]!
-      let hasRelevantChange = false
-      for (const r of deps.positiveInputs) {
-        if ((globalIns.get(r)?.size ?? 0) > 0 || (globalDel.get(r)?.size ?? 0) > 0) {
-          hasRelevantChange = true
-          break
-        }
-      }
-      if (!hasRelevantChange) {
-        for (const r of deps.negativeInputs) {
-          if ((globalIns.get(r)?.size ?? 0) > 0 || (globalDel.get(r)?.size ?? 0) > 0) {
-            hasRelevantChange = true
-            break
-          }
-        }
-      }
-      if (!hasRelevantChange) {
-        for (const r of deps.nonMonotoneInputs) {
-          if ((globalIns.get(r)?.size ?? 0) > 0 || (globalDel.get(r)?.size ?? 0) > 0) {
-            hasRelevantChange = true
-            break
-          }
-        }
-      }
-      if (!hasRelevantChange) continue
 
-      // Non-recursive strata containing aggregates or ranks: recompute stratum cleanly and diff.
-      if (!stratum.recursive && deps.hasNonMonotoneRule) {
-        this.recomputeNonRecursiveStratum(stratum, globalIns, globalDel, meter)
-        continue
+      // Step 3a: Non-monotone head relations (aggregates / ranks) in this stratum are never
+      // recursive by stratification; recompute ONLY those specific relations when THEIR inputs change.
+      if (deps.nonMonotoneRules.length > 0 && hasChangeIn(deps.nonMonotoneRuleInputs)) {
+        const subStratum: AnalyzedProgram['strata'][number] = {
+          index: stratum.index,
+          recursive: false,
+          relations: deps.nonMonotoneRels,
+          rules: deps.nonMonotoneRules,
+        }
+        this.recomputeNonRecursiveStratum(subStratum, globalIns, globalDel, meter)
       }
 
-      // General DRed (Delete-and-Rederive) for both recursive and incremental non-recursive strata!
-      this.maintainStratumDred(stratum, globalIns, globalDel, meter)
+      // Step 3b: Monotone / recursive rules in this stratum run true O(affected) incremental DRed
+      // ONLY when their own inputs (including any Δ emitted by Step 3a) changed!
+      if (deps.monotoneRules.length > 0 && hasChangeIn(deps.monotoneInputs)) {
+        const monoStratum: AnalyzedProgram['strata'][number] =
+          deps.nonMonotoneRules.length === 0
+            ? stratum
+            : {
+                index: stratum.index,
+                recursive: stratum.recursive,
+                relations: deps.monotoneRels,
+                rules: deps.monotoneRules,
+              }
+        this.maintainStratumDred(monoStratum, globalIns, globalDel, meter)
+      }
     }
 
     // Clean up auxiliary `__del` tables
@@ -1536,7 +1707,7 @@ export class SqlDbspEvaluator {
     for (const rel of stratum.relations) {
       const schema = this.compiled.schemas.get(rel)
       if (schema === undefined) continue
-      this.driver.run(`DELETE FROM "${schema.tableName}"`)
+      this.clearMainTable(schema)
       const relNext = nextByRel.get(rel) ?? new Map<string, DatalogTuple>()
       for (const [k, t] of relNext.entries()) {
         const cbor = encodeTuple(t)
@@ -1759,7 +1930,7 @@ export class SqlDbspEvaluator {
       const baseMap = this.baseZSets.get(rel)
       for (const k of delMap.keys()) {
         if (baseMap !== undefined && (baseMap.get(k)?.weight ?? 0) > 0) continue
-        this.driver.run(`DELETE FROM "${schema.tableName}" WHERE tuple_key = ?`, [k])
+        this.deleteMainRow(schema, k)
         meter.charge('pageWrites', 1)
       }
     }
@@ -2136,6 +2307,16 @@ export class SqlDbspEvaluator {
     meter: SqlFuelMeter,
     headFilter?: { readonly headArgs: readonly Expr[]; readonly candTableName: string },
   ): Map<string, DatalogTuple> {
+    // O(1) empty-relation short-circuit: a conjunctive positive join over an empty `main` table is empty.
+    for (let i = 0; i < posAtoms.length; i += 1) {
+      const spec = specs[i]
+      if (spec === undefined || spec.mode === 'main') {
+        const relKey = atomRelationKey(posAtoms[i]!.lit.atom)
+        if ((this.activeKeys.get(relKey)?.size ?? 0) === 0) {
+          return new Map()
+        }
+      }
+    }
     const bindings = this.evaluateBodyOverSqlite(
       rule.body,
       posAtoms.map(p => ({ atom: p.lit.atom, origIdx: p.origIdx })),
@@ -3205,7 +3386,7 @@ export class SqlDbspEvaluator {
         if (tVal?.kind !== 'int') continue
         if (computeBucket(tVal.value, win.windowMs) < minRetainedBucket) {
           const keyHex = tupleKeyHex(tuple)
-          this.driver.run(`DELETE FROM "${schema.tableName}" WHERE tuple_key = ?`, [keyHex])
+          this.deleteMainRow(schema, keyHex)
           zset?.delete(keyHex)
           expiredTuples += 1
         }
@@ -3223,11 +3404,32 @@ export class SqlDbspEvaluator {
     weight: number,
   ): void {
     const colHexes = tupleColHexes(tuple)
-    const colNames = Array.from({ length: schema.arity }, (_, c) => `c${c}`)
-    const allCols = ['tuple_key', 'tuple_cbor', 'weight', ...colNames]
-    const placeholders = allCols.map(() => '?').join(', ')
-    const sql = `INSERT OR REPLACE INTO "${schema.tableName}" (${allCols.join(', ')}) VALUES (${placeholders})`
+    const sql = this.schemaSql.get(schema.relation)!.upsertMainSql
     this.driver.run(sql, [keyHex, cbor, weight, ...colHexes])
+    if (weight > 0) this.activeKeys.get(schema.relation)?.add(keyHex)
+    else this.activeKeys.get(schema.relation)?.delete(keyHex)
+  }
+
+  private deleteMainRow(schema: CompiledRelationSchema, keyHex: string): void {
+    const sql = this.schemaSql.get(schema.relation)!.deleteMainKeySql
+    this.driver.run(sql, [keyHex])
+    this.activeKeys.get(schema.relation)?.delete(keyHex)
+  }
+
+  private clearMainTable(schema: CompiledRelationSchema): void {
+    const sql = this.schemaSql.get(schema.relation)!.clearMainSql
+    this.driver.run(sql)
+    this.activeKeys.get(schema.relation)?.clear()
+  }
+
+  private rebuildActiveKeysFromSqlite(): void {
+    for (const [rel, schema] of this.compiled.schemas.entries()) {
+      const keys = this.activeKeys.get(rel) ?? new Set<string>()
+      keys.clear()
+      const rows = this.driver.query(`SELECT tuple_key FROM "${schema.tableName}" WHERE weight > 0`)
+      for (const r of rows) keys.add(r.tuple_key as string)
+      this.activeKeys.set(rel, keys)
+    }
   }
 
   private replaceAuxTable(
@@ -3237,10 +3439,7 @@ export class SqlDbspEvaluator {
   ): void {
     this.driver.run(`DELETE FROM "${auxTableName}"`)
     if (entries.size === 0) return
-    const colNames = Array.from({ length: schema.arity }, (_, c) => `c${c}`)
-    const allCols = ['tuple_key', 'tuple_cbor', ...colNames]
-    const placeholders = allCols.map(() => '?').join(', ')
-    const sql = `INSERT OR REPLACE INTO "${auxTableName}" (${allCols.join(', ')}) VALUES (${placeholders})`
+    const sql = this.schemaSql.get(schema.relation)!.auxInsertSql.get(auxTableName)!
     for (const [keyHex, tuple] of entries.entries()) {
       const cbor = encodeTuple(tuple)
       const colHexes = tupleColHexes(tuple)
@@ -3249,11 +3448,7 @@ export class SqlDbspEvaluator {
   }
 
   private tableHasKey(schema: CompiledRelationSchema, keyHex: string): boolean {
-    const rows = this.driver.query(
-      `SELECT 1 AS hit FROM "${schema.tableName}" WHERE tuple_key = ? AND weight > 0 LIMIT 1`,
-      [keyHex],
-    )
-    return rows.length > 0
+    return this.activeKeys.get(schema.relation)?.has(keyHex) ?? false
   }
 
   private decodeValueCached(hex: string): DatalogValue {
@@ -3263,19 +3458,6 @@ export class SqlDbspEvaluator {
       this.valueDecodeCache.set(hex, v)
     }
     return v
-  }
-
-  private restoreInMemoryBase(
-    base: Map<string, Map<string, { weight: number; tuple: DatalogTuple }>>,
-    imp: Map<string, Map<string, DatalogTuple>>,
-    views: Map<string, Map<string, DatalogTuple>>,
-  ): void {
-    this.baseZSets.clear()
-    for (const [k, v] of base.entries()) this.baseZSets.set(k, v)
-    this.importedFacts.clear()
-    for (const [k, v] of imp.entries()) this.importedFacts.set(k, v)
-    this.viewFacts.clear()
-    for (const [k, v] of views.entries()) this.viewFacts.set(k, v)
   }
 }
 
@@ -3397,25 +3579,5 @@ function coalesceWindowDeltas(deltas: readonly FactDelta[]): FactDelta[] {
       out.push({ ...delta, weight: step })
     }
   }
-  return out
-}
-
-function cloneZSetMap(
-  src: ReadonlyMap<string, ReadonlyMap<string, { weight: number; tuple: DatalogTuple }>>,
-): Map<string, Map<string, { weight: number; tuple: DatalogTuple }>> {
-  const out = new Map<string, Map<string, { weight: number; tuple: DatalogTuple }>>()
-  for (const [rel, m] of src.entries()) {
-    const inner = new Map<string, { weight: number; tuple: DatalogTuple }>()
-    for (const [k, v] of m.entries()) inner.set(k, { weight: v.weight, tuple: v.tuple })
-    out.set(rel, inner)
-  }
-  return out
-}
-
-function cloneSimpleMap(
-  src: ReadonlyMap<string, ReadonlyMap<string, DatalogTuple>>,
-): Map<string, Map<string, DatalogTuple>> {
-  const out = new Map<string, Map<string, DatalogTuple>>()
-  for (const [rel, m] of src.entries()) out.set(rel, new Map(m))
   return out
 }

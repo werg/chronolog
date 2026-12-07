@@ -37,7 +37,7 @@ application recipient suite. External standards adapters are explicitly separate
 | Ephemeral signals and anonymous-envelope mailbox membership | ML-DSA-65 | `packages/signals/src/`, `packages/crypto/src/signatures.ts` |
 | Flat recipient lockboxes, selective sealing and recovery-share transport | ML-KEM-768 with the existing domain-bound HPKE key schedule and AES-256-GCM | `packages/crypto/src/mlkem.ts`, `packages/crypto/src/hpke.ts`, `packages/peer-session/src/social-recovery.ts` |
 | Key-Tagged TreeKEM | ML-KEM-768 copath and recipient boxes | `packages/crypto/src/keytree.ts`, `packages/peer-session/src/key-groups.ts` |
-| 2027-ready PQ-MLS group key schedule (v3) | `MLS_256_MLKEM768_AES256GCM_SHA256_MLDSA65` (RFC 9420 TreeKEM, ML-KEM-768 HPKE, ML-DSA-65, AES-256-GCM, SHA-256) | `packages/kernel/src/mls-pq.ts`, `packages/kernel/src/crypto-suites.ts` |
+| 2027-ready PQ-MLS group key schedule | `MLS_256_MLKEM768_AES256GCM_SHA256_MLDSA65` (RFC 9420 TreeKEM, ML-KEM-768 HPKE, ML-DSA-65, AES-256-GCM, SHA-256) | `packages/kernel/src/mls-pq.ts`, `packages/kernel/src/crypto-suites.ts` |
 | Operation envelopes and content encryption | HKDF-SHA256 and AES-256-GCM; authenticated log/group/epoch scope | `packages/crypto/src/epoch.ts`, `packages/peer-session/src/` |
 | Merkle/CAS identities, commitments and HMAC | Existing SHA-256/HMAC-SHA256 constructions | `packages/protocol/src/primitives.ts`, `packages/records/src/`, `packages/crypto/src/signatures.ts` |
 | Browser/native device retention and hosted wrap keys | Retained ML-DSA and ML-KEM-768 secret material, handled by the device API | `packages/peer-session/src/device.ts`, `packages/peer-session/src/browser-device.ts`, `packages/peer-session/src/native.ts`, `packages/peer-session/src/wrap-keys.ts` |
@@ -226,7 +226,7 @@ and run the applicable gates, with missing tools and unexecuted platform tests
 reported explicitly. Passing repository tests is not a cryptographic audit,
 FIPS validation or a guarantee about external infrastructure.
 
-## 2027-ready Post-Quantum MLS (v3)
+## 2027-ready Post-Quantum MLS
 
 In addition to Key-Tagged TreeKEM, `@chronolog/kernel` (`packages/kernel/src/mls-pq.ts`) implements a pure post-quantum RFC 9420 MLS group-key suite designed for arrival-ordered key domains:
 

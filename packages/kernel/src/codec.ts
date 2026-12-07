@@ -1,5 +1,6 @@
 import {
   bytesToHex,
+  createSha256,
   hexToBytes,
   sha256Sync,
   utf8,
@@ -58,7 +59,7 @@ export interface OuterNoticeHeader {
 }
 
 export interface UnsignedFact {
-  readonly v: 3
+  readonly v: 1
   readonly author: Uint8Array
   readonly authorTime: number | null
   readonly target: FactTarget
@@ -75,8 +76,8 @@ export interface SignedFact extends UnsignedFact {
 }
 
 export interface EncryptedFactEnvelope {
-  readonly v: 3
-  readonly format: 'chronolog-enc-fact/v3'
+  readonly v: 1
+  readonly format: 'chronolog-enc-fact/v1'
   readonly target: FactTarget
   readonly label: string
   readonly epoch: number
@@ -117,7 +118,7 @@ export interface TakeoverMetadata {
 }
 
 export interface SettlementStatementBody {
-  readonly v: 3
+  readonly v: 1
   readonly log: string
   readonly domain: string
   readonly contract: string
@@ -141,13 +142,13 @@ export interface StatementSignature {
   readonly signature: Uint8Array
 }
 
-export interface SettlementStatement extends SettlementStatementBody {
+export interface DomainSettlementStatement extends SettlementStatementBody {
   readonly signatures: readonly StatementSignature[]
 }
 
 export interface DerivationRecord {
-  readonly v: 3
-  readonly format: 'chronolog-drv/v3'
+  readonly v: 1
+  readonly format: 'chronolog-drv/v1'
   readonly kind: 'checkpoint' | 'index' | 'view' | 'build' | 'fork-bootstrap' | 'rewrap' | 'clean-fork'
   readonly fnHash: string
   readonly inputs: Readonly<Record<string, string>>
@@ -168,9 +169,9 @@ export class KernelCodecError extends Error {
   }
 }
 
-const FACT_SIGN_DOMAIN = utf8('chronolog/fact/v3')
+const FACT_SIGN_DOMAIN = utf8('chronolog/fact/v1')
 const NOTICE_SIGN_DOMAIN = utf8('chronolog/notice-header/v1')
-const STATEMENT_SIGN_DOMAIN = utf8('chronolog/statement/v3')
+const STATEMENT_SIGN_DOMAIN = utf8('chronolog/statement/v1')
 
 function assertHashHex(value: string, field: string): void {
   if (!HASH_HEX_RE.test(value)) {
@@ -214,7 +215,7 @@ function assertSignature(sig: Uint8Array, field: string): void {
 
 /** Validate fact invariants, including §3.2's strict rule that authority assertions must be `log`-targeted. */
 export function validateUnsignedFact(fact: UnsignedFact): void {
-  if (fact.v !== 3) throw new KernelCodecError('CODEC_INVALID_VERSION', `Expected fact v3, got ${String(fact.v)}`)
+  if (fact.v !== 1) throw new KernelCodecError('CODEC_INVALID_VERSION', `Expected fact v1, got ${String(fact.v)}`)
   assertPublicKey(fact.author, 'author')
   if (fact.authorTime !== null && (!Number.isSafeInteger(fact.authorTime) || fact.authorTime < 0)) {
     throw new KernelCodecError('CODEC_INVALID_TIME', 'authorTime must be null or a non-negative safe integer')
@@ -360,7 +361,7 @@ export function decodeSignedFact(bytes: Uint8Array): SignedFact {
 
 export function computeFactId(fact: SignedFact): string {
   const bodyBytes = encodeUnsignedFactPayload(fact)
-  return bytesToHex(sha256Sync(concatBytes(bodyBytes, fact.signature)))
+  return bytesToHex(createSha256().update(bodyBytes).update(fact.signature).digest())
 }
 
 export function signOuterNoticeHeader(
@@ -406,7 +407,7 @@ export function verifyOuterNoticeHeader(header: OuterNoticeHeader): boolean {
 }
 
 export function encodeStatementBody(body: SettlementStatementBody): Uint8Array {
-  if (body.v !== 3) throw new KernelCodecError('CODEC_INVALID_STATEMENT', 'Expected statement v3')
+  if (body.v !== 1) throw new KernelCodecError('CODEC_INVALID_STATEMENT', 'Expected statement v1')
   assertHashHex(body.log, 'statement.log')
   assertHashHex(body.contract, 'statement.contract')
   assertHashHex(body.delta, 'statement.delta')
@@ -470,14 +471,14 @@ export function verifyStatementSignature(
 }
 
 export function computeDerivationHash(record: DerivationRecord): string {
-  if (record.v !== 3 || record.format !== 'chronolog-drv/v3') {
+  if (record.v !== 1 || record.format !== 'chronolog-drv/v1') {
     throw new KernelCodecError('CODEC_INVALID_DERIVATION', 'Invalid derivation record header')
   }
   assertHashHex(record.fnHash, 'derivation.fnHash')
   return bytesToHex(sha256Sync(encodeKernelCbor(record)))
 }
 
-const ENVELOPE_OUTER_DOMAIN = utf8('chronolog/enc-fact-outer/v3:')
+const ENVELOPE_OUTER_DOMAIN = utf8('chronolog/enc-fact-outer/v1:')
 
 /**
  * The bytes an envelope's outer signature covers: everything a blind service acts on (target,

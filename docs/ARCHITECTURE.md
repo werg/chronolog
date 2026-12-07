@@ -9,9 +9,9 @@ Chronolog is a **local-first, programmable interpretation and deterministic exec
 
 ---
 
-## Redesign Architecture (v3)
+## Core Architecture
 
-The v3 redesign replaces VM-folded control topics and ad-hoc blind-host replay with a uniform architecture structured by the CALM theorem (Consistency As Logical Monotonicity). A blind host holds no decryption keys and executes the exact same public rules as any other participant via the flow rule (a fold in label `L` reads only `public` and `L`).
+Chronolog structures its runtime around the CALM theorem (Consistency As Logical Monotonicity). A zero-key host holds no decryption keys and executes the exact same public rules as any other participant via the flow rule (a fold in label `L` reads only `public` and `L`).
 
 ### Sets, Registers, and Folds
 
@@ -49,18 +49,18 @@ Resource accounting in `@chronolog/kernel` separates measurement, pricing, and e
 
 ### 2027-Ready Post-Quantum MLS (`MLS_256_MLKEM768_AES256GCM_SHA256_MLDSA65`)
 
-Alongside Key-Tagged TreeKEM, `@chronolog/kernel` ships a pure post-quantum RFC 9420 MLS group-key suite (`packages/kernel/src/mls-pq.ts`) instantiated strictly with FIPS 203 ML-KEM-768, FIPS 204 ML-DSA-65, AES-256-GCM, and HKDF-SHA256 / SHA-256—with zero classical Ed25519/X25519 fallback. `verifyMlsCommitDeterministic` validates tree transitions, ML-DSA-65 signatures, active-leaf path-secret coverage, post-removal exclusion, and policy-authorized external commits (`keyring`, `recovery`, `invite`) with zero RNG and zero wall-clock imports. See [2027-ready Post-Quantum MLS (v3)](POST_QUANTUM_CRYPTOGRAPHY.md#2027-ready-post-quantum-mls-v3).
+Alongside Key-Tagged TreeKEM, `@chronolog/kernel` ships a pure post-quantum RFC 9420 MLS group-key suite (`packages/kernel/src/mls-pq.ts`) instantiated strictly with FIPS 203 ML-KEM-768, FIPS 204 ML-DSA-65, AES-256-GCM, and HKDF-SHA256 / SHA-256—with zero classical Ed25519/X25519 fallback. `verifyMlsCommitDeterministic` validates tree transitions, ML-DSA-65 signatures, active-leaf path-secret coverage, post-removal exclusion, and policy-authorized external commits (`keyring`, `recovery`, `invite`) with zero RNG and zero wall-clock imports. See [2027-ready Post-Quantum MLS](POST_QUANTUM_CRYPTOGRAPHY.md#2027-ready-post-quantum-mls).
 
 ### Derivations & Clean-Fork Reconstruction (`@chronolog/derivations`)
 
-`@chronolog/derivations` provides v3 ML-DSA-65 signed claims (`signClaim`), challenges (`signChallenge`), quorum/replay/spot-check evaluation (`evaluateClaims`), and **disclosure-scoped clean-fork reconstruction** (`reconstructCleanForkDb`). Rather than re-encrypting raw SQLite-CAS pages—which can leak deleted rows in freeblocks, unallocated page space, or FTS shadow tables—clean-fork reconstruction copies only permitted live schema, rows, indexes, triggers, and FTS tables into a brand-new empty SQLite-CAS database, guaranteeing zero residual deleted bytes in the child's CAS closure.
+`@chronolog/derivations` provides ML-DSA-65 signed claims (`signClaim`), challenges (`signChallenge`), quorum/replay/spot-check evaluation (`evaluateClaims`), and **disclosure-scoped clean-fork reconstruction** (`reconstructCleanForkDb`). Rather than re-encrypting raw SQLite-CAS pages—which can leak deleted rows in freeblocks, unallocated page space, or FTS shadow tables—clean-fork reconstruction copies only permitted live schema, rows, indexes, triggers, and FTS tables into a brand-new empty SQLite-CAS database, guaranteeing zero residual deleted bytes in the child's CAS closure.
 
 ### Content-Intrinsic Negentropy & Multi-Log 2PC / Sagas
 
 - **Intrinsic-keyed Negentropy (`packages/kernel/src/negentropy.ts`):** `NegentropyReconciler` reconciles fact sets strictly by content-intrinsic `(authorTime, factId)` (or `(0, factId)` under Hardened Metadata)—never by local or sequencer positions—guaranteeing identical range boundaries across offline P2P peers and hosts.
 - **Multi-log atomicity (`packages/kernel/src/joint-and-saga.ts`):** mutually blind logs sharing a clock execute **deterministic 2PC** (`DeterministicTwoPhaseCoordinator`) with durable `ready` reservations preventing concurrent local double-spends and automatic deadline-based abort/release; coupled folds share `executeCoupledJointStep`; and cross-clock workflows use explicit compensating **`CrossLogSaga`** state machines.
 
-The unified barrel `@chronolog/peer-session/redesign` exports `RedesignHostService` and `RedesignSession` (1-RTT boot, self-admission, prolly-proof verification, offline sync, and encrypted notices) alongside `@chronolog/prolly`, `@chronolog/datalog`, `@chronolog/kernel`, and `@chronolog/derivations`; see `examples/redesign-demo.mjs`.
+The unified barrel `@chronolog/peer-session` exports `LogService` and `LogSession` (1-RTT boot, self-admission, prolly-proof verification, offline sync, and encrypted notices) alongside `@chronolog/prolly`, `@chronolog/datalog`, `@chronolog/kernel`, and `@chronolog/derivations`; see `examples/walkthrough.mjs`.
 
 ---
 
@@ -457,9 +457,9 @@ Chronolog requires **Node.js >= 22.15** and has **no native C/C++ build dependen
 | [`@chronolog/transport-websocket`](../packages/transport-websocket/README.md) | Two-lane WebSocket peer transport. |
 | [`@chronolog/prolly`](../packages/prolly/src/index.ts) | History-independent prolly trees, O(Δ) diffs, and `hash-keyed` / `order-keyed` inclusion and absence proofs. |
 | [`@chronolog/datalog`](../packages/datalog/src/index.ts) | Biscuit-style stratifiable Datalog authority, Reference Interpreter, SQL/DBSP + DRed evaluator, prolly commitments and `authority-jet.wasm`. |
-| [`@chronolog/kernel`](../packages/kernel/src/index.ts) | v3 signed facts, height-stratified settlement clocks and takeover fences, atomic `upgrade` folds, sovereign fuel/gas, 2027-ready PQ-MLS, intrinsic Negentropy, multi-log 2PC/sagas and `rich-doc.wasm`. |
-| [`@chronolog/derivations`](../packages/derivations/src/index.ts) | v3 signed claims, challenges, sanctions and disclosure-scoped clean-fork SQLite-CAS reconstruction. |
-| [`@chronolog/peer-session`](../packages/peer-session/README.md) | `ApplicationSession`, `RedesignSession` / `RedesignHostService` (`/redesign`), genesis builders, HTTP sync, tab owners, the blind-host kernel (`/kernel`), the CAS mirror (`/mirror`), native ownership, views and tools. |
+| [`@chronolog/kernel`](../packages/kernel/src/index.ts) | ML-DSA-65 signed facts, height-stratified settlement clocks and takeover fences, atomic `upgrade` folds, sovereign fuel/gas, 2027-ready PQ-MLS, intrinsic Negentropy, multi-log 2PC/sagas and `rich-doc.wasm`. |
+| [`@chronolog/derivations`](../packages/derivations/src/index.ts) | ML-DSA-65 signed claims, challenges, sanctions and disclosure-scoped clean-fork SQLite-CAS reconstruction. |
+| [`@chronolog/peer-session`](../packages/peer-session/README.md) | `ApplicationSession`, `LogSession`, `LogService`, genesis builders, HTTP sync, tab owners, the kernel entrypoint (`/kernel`), the CAS mirror (`/mirror`), native ownership, views and tools. |
 | [`chronolog-consensus-cores`](../protocols/README.md) | Pinned Raft/Malachite adapters, both native bridges, certified checkpoint compaction/catch-up, and actual Stateright model checking. |
 | [`@chronolog/pack`](../packages/pack/README.md) | Deterministic esbuild packer, determinism linter, tarball ingester, lockfile, registry client. |
 

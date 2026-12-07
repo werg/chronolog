@@ -28,8 +28,12 @@ function toCborValue(value: unknown): CborValue {
   }
   if (typeof value === 'object') {
     const m = new Map<CborMapKey, CborValue>()
-    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      if (v !== undefined) m.set(k, toCborValue(v))
+    const rec = value as Record<string, unknown>
+    for (const k in rec) {
+      if (Object.prototype.hasOwnProperty.call(rec, k)) {
+        const v = rec[k]
+        if (v !== undefined) m.set(k, toCborValue(v))
+      }
     }
     return m
   }

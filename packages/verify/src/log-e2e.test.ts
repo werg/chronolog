@@ -3,18 +3,23 @@ import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import { createSqliteCasDriver } from 'chronolog-db'
 import {
   createNotificationView,
-  createRedesignIdentity,
+  createLogIdentity,
   createTokenBucketQuotaProgram,
   generateEpochKey,
-  RedesignHostService,
-  RedesignSession,
+  LogService,
+  LogSession,
+  initialGroup,
   sealGroupLockbox,
+  signHostRequest,
   signJoinAttestation,
   UnsupportedSuiteOnWorkerError,
   verifyProllyProof,
-} from '@chronolog/peer-session/redesign'
-import type { DomainProgram } from '@chronolog/peer-session/redesign'
-import { createWorkerCryptoSuiteRegistry, SUITE_MLDSA65_HASH } from '../../authority/src/redesign.js'
+} from '@chronolog/peer-session'
+import type { DomainProgram, HostRequestAction, LogPrincipalIdentity } from '@chronolog/peer-session'
+
+const signed = <B>(signer: LogPrincipalIdentity, action: HostRequestAction, logId: string, body: B) =>
+  signHostRequest({ action, logId, body, issuedAtMs: 0, signer })
+import { createWorkerCryptoSuiteRegistry, SUITE_MLDSA65_HASH } from '../../authority/src/index.js'
 
 /** Simple deterministic append-log domain program for E2E tests. */
 function createNotesProgram(options?: { readonly requireCanWrite?: boolean }): DomainProgram {
@@ -42,9 +47,9 @@ describe('Phase 3 Redesign E2E Acceptance Suite (Workstreams d, e, k)', () => {
   // 1. 1-RTT Boot (brand-new device self-admission vs. returning principal)
   // =========================================================================
   it('1. 1-RTT boot: unauthenticated brand-new device self-admits in RTT #2; returning principal gets verified Prolly proof, checkpoint & deltas in RTT #1', async () => {
-    const host = new RedesignHostService()
-    const owner = createRedesignIdentity({ accountId: 'acct:alice' })
-    const newDevice = createRedesignIdentity({ accountId: 'acct:bob' })
+    const host = new LogService()
+    const owner = createLogIdentity({ accountId: 'acct:alice' })
+    const newDevice = createLogIdentity({ accountId: 'acct:bob' })
     const groupId = bytesToHex(sha256Sync(utf8('group:private-notes')))
     const epoch1Key = generateEpochKey()
     const notesProg = createNotesProgram()
@@ -79,7 +84,7 @@ describe('Phase 3 Redesign E2E Acceptance Suite (Workstreams d, e, k)', () => {
         { domain: 'public', label: 'public', isDefaultDomain: true, topics: ['feed'], order: 'authored' },
         { domain: 'private', label: groupId, isDefaultDomain: true, topics: ['notes'], order: 'authored' },
       ],
-      initialGroups: [groupId],
+      initialGroups: [initialGroup(groupId, epoch1Key)],
     })
 
     // Seal epoch-1 lockboxes for owner and pre-sealed lockbox for newDevice
@@ -99,10 +104,10 @@ describe('Phase 3 Redesign E2E Acceptance Suite (Workstreams d, e, k)', () => {
       recipientPublicKeyHex: newDevice.publicKeyHex,
       recipientWrapPublicKey: newDevice.wrapPublicKey,
     })
-    host.storeLockboxes(genesis.logId, [ownerBox])
+    expect(host.storeLockboxes(genesis.logId, signed(owner, 'store_lockboxes', genesis.logId, { lockboxes: [ownerBox] })).ok).toBe(true)
 
     // Owner writes a public entry (height 1) + checkpoint, then a second public entry (delta) + private entry
-    const ownerSession = new RedesignSession({
+    const ownerSession = new LogSession({
       logId: genesis.logId,
       identity: owner,
       host,
@@ -125,7 +130,7 @@ describe('Phase 3 Redesign E2E Acceptance Suite (Workstreams d, e, k)', () => {
     await ownerSession.syncWithHost({ nowMs: 1_700_000_002_500 })
 
     // --- RTT #1: Unauthenticated brand-new device boot ---
-    const bobSession = new RedesignSession({
+    const bobSession = new LogSession({
       logId: genesis.logId,
       identity: newDevice,
       host,
@@ -161,7 +166,7 @@ describe('Phase 3 Redesign E2E Acceptance Suite (Workstreams d, e, k)', () => {
     expect(stale.ok).toBe(false)
 
     // An attestation signed by a key the log does not trust is refused, whatever it says.
-    const rogue = createRedesignIdentity()
+    const rogue = createLogIdentity()
     const forged = await bobSession.selfAdmit({
       accountId: 'acct:bob',
       attestation: {
@@ -195,7 +200,7 @@ describe('Phase 3 Redesign E2E Acceptance Suite (Workstreams d, e, k)', () => {
     expect(admitted.unwrappedLockboxCount).toBe(1)
 
     // --- Returning authenticated principal: single 1-RTT boot gets proof, private domains, checkpoint & deltas ---
-    const bobReturning = new RedesignSession({
+    const bobReturning = new LogSession({
       logId: genesis.logId,
       identity: newDevice,
       host,
@@ -235,10 +240,10 @@ describe('Phase 3 Redesign E2E Acceptance Suite (Workstreams d, e, k)', () => {
   // 2. Multi-peer convergence over sequenced catch-up + intrinsic Negentropy
   // =========================================================================
   it('2. Multi-peer convergence over sequenced catch-up + content-intrinsic Negentropy after network partition', async () => {
-    const host = new RedesignHostService()
-    const alice = createRedesignIdentity({ accountId: 'acct:alice' })
-    const bob = createRedesignIdentity({ accountId: 'acct:bob' })
-    const carol = createRedesignIdentity({ accountId: 'acct:carol' })
+    const host = new LogService()
+    const alice = createLogIdentity({ accountId: 'acct:alice' })
+    const bob = createLogIdentity({ accountId: 'acct:bob' })
+    const carol = createLogIdentity({ accountId: 'acct:carol' })
     const notesProg = createNotesProgram()
 
     const genesis = await host.createLog({
@@ -248,8 +253,8 @@ describe('Phase 3 Redesign E2E Acceptance Suite (Workstreams d, e, k)', () => {
     await host.admitPrincipal(genesis.logId, { admitter: alice, principalHex: bob.publicKeyHex, role: 'writer' })
     await host.admitPrincipal(genesis.logId, { admitter: alice, principalHex: carol.publicKeyHex, role: 'writer' })
 
-    const makePeer = (id: ReturnType<typeof createRedesignIdentity>, hideMetadata = false) =>
-      new RedesignSession({
+    const makePeer = (id: ReturnType<typeof createLogIdentity>, hideMetadata = false) =>
+      new LogSession({
         logId: genesis.logId,
         identity: id,
         host,
@@ -322,10 +327,10 @@ describe('Phase 3 Redesign E2E Acceptance Suite (Workstreams d, e, k)', () => {
   // 3. Honest offline-writer rewrap retry across member removal + rotation
   // =========================================================================
   it('3. Honest offline-writer rewrap retry across member removal & minWriteEpoch rotation (zero offline edits lost; removed member blocked)', async () => {
-    const host = new RedesignHostService()
-    const alice = createRedesignIdentity({ accountId: 'acct:alice' })
-    const bob = createRedesignIdentity({ accountId: 'acct:bob' })
-    const charlie = createRedesignIdentity({ accountId: 'acct:charlie' })
+    const host = new LogService()
+    const alice = createLogIdentity({ accountId: 'acct:alice' })
+    const bob = createLogIdentity({ accountId: 'acct:bob' })
+    const charlie = createLogIdentity({ accountId: 'acct:charlie' })
     const groupId = bytesToHex(sha256Sync(utf8('group:engineering')))
     const epoch1Key = generateEpochKey()
     const epoch2Key = generateEpochKey()
@@ -334,13 +339,13 @@ describe('Phase 3 Redesign E2E Acceptance Suite (Workstreams d, e, k)', () => {
     const genesis = await host.createLog({
       creator: alice,
       domains: [{ domain: 'team', label: groupId, isDefaultDomain: true, topics: ['notes'], order: 'authored' }],
-      initialGroups: [groupId],
+      initialGroups: [initialGroup(groupId, epoch1Key)],
     })
     await host.admitPrincipal(genesis.logId, { admitter: alice, principalHex: bob.publicKeyHex, role: 'writer' })
     await host.admitPrincipal(genesis.logId, { admitter: alice, principalHex: charlie.publicKeyHex, role: 'writer' })
 
-    const makePeer = (id: ReturnType<typeof createRedesignIdentity>) => {
-      const s = new RedesignSession({
+    const makePeer = (id: ReturnType<typeof createLogIdentity>) => {
+      const s = new LogSession({
         logId: genesis.logId,
         identity: id,
         host,
@@ -417,11 +422,11 @@ describe('Phase 3 Redesign E2E Acceptance Suite (Workstreams d, e, k)', () => {
   //    honest older-view protection, and bad_notice K-confirmation revocation
   // =========================================================================
   it('4. Notifications: Layer-2 opaque tags, Layer-1 epoch-rotation wakeup, older-view protection, and bad_notice K-confirmation revocation', async () => {
-    const host = new RedesignHostService()
-    const alice = createRedesignIdentity({ accountId: 'acct:alice' })
-    const reviewPilot = createRedesignIdentity({ accountId: 'acct:review-pilot' })
-    const releaseCaptain = createRedesignIdentity({ accountId: 'acct:release-captain' })
-    const spammer = createRedesignIdentity({ accountId: 'acct:spammer' })
+    const host = new LogService()
+    const alice = createLogIdentity({ accountId: 'acct:alice' })
+    const reviewPilot = createLogIdentity({ accountId: 'acct:review-pilot' })
+    const releaseCaptain = createLogIdentity({ accountId: 'acct:release-captain' })
+    const spammer = createLogIdentity({ accountId: 'acct:spammer' })
     const groupId = bytesToHex(sha256Sync(utf8('group:hub-chat')))
     const epoch1Key = generateEpochKey()
     const epoch2Key = generateEpochKey()
@@ -448,14 +453,14 @@ describe('Phase 3 Redesign E2E Acceptance Suite (Workstreams d, e, k)', () => {
       creator: alice,
       badNoticeThreshold: 2, // K = 2 confirmed bad notices revokes `notify`
       domains: [{ domain: 'chat', label: groupId, isDefaultDomain: true, topics: ['messages'], order: 'authored' }],
-      initialGroups: [groupId],
+      initialGroups: [initialGroup(groupId, epoch1Key)],
     })
     await host.admitPrincipal(genesis.logId, { admitter: alice, principalHex: reviewPilot.publicKeyHex, role: 'writer' })
     await host.admitPrincipal(genesis.logId, { admitter: alice, principalHex: releaseCaptain.publicKeyHex, role: 'writer' })
     await host.admitPrincipal(genesis.logId, { admitter: alice, principalHex: spammer.publicKeyHex, role: 'writer' })
 
-    const makeChatPeer = (id: ReturnType<typeof createRedesignIdentity>) => {
-      const s = new RedesignSession({
+    const makeChatPeer = (id: ReturnType<typeof createLogIdentity>) => {
+      const s = new LogSession({
         logId: genesis.logId,
         identity: id,
         host,
@@ -522,6 +527,7 @@ describe('Phase 3 Redesign E2E Acceptance Suite (Workstreams d, e, k)', () => {
       recipientWrapPublicKey: spammer.wrapPublicKey,
     })
     const rot = await host.rotateGroupEpoch(genesis.logId, {
+      rotator: alice,
       group: groupId,
       newEpoch: 2,
       newLockboxes: [aliceLb2, pilotLb2, captainLb2, spammerLb2],
@@ -619,15 +625,16 @@ describe('Phase 3 Redesign E2E Acceptance Suite (Workstreams d, e, k)', () => {
       creator: alice,
       trustAxes: { admission: 'hardened', dataPath: 'hardened', metadata: 'hardened' },
       domains: [{ domain: 'chat', label: groupId, isDefaultDomain: true, topics: ['messages'], order: 'arrival' }],
-      initialGroups: [groupId],
+      initialGroups: [initialGroup(groupId, epoch1Key)],
     })
-    const pSub = host.registerSubscription({
-      logId: paranoidGenesis.logId,
-      subscriberHex: reviewPilot.publicKeyHex,
-      group: groupId,
-      opaqueTags: ['should-be-stripped'],
-      layer1Wakeups: true,
-    })
+    await host.admitPrincipal(paranoidGenesis.logId, { admitter: alice, principalHex: reviewPilot.publicKeyHex, role: 'writer' })
+    const pSub = host.registerSubscription(
+      signed(reviewPilot, 'subscribe', paranoidGenesis.logId, {
+        group: groupId,
+        opaqueTags: ['should-be-stripped'],
+        layer1Wakeups: true,
+      }),
+    )
     expect(pSub.opaqueTags).toHaveLength(0)
   })
 
@@ -635,9 +642,9 @@ describe('Phase 3 Redesign E2E Acceptance Suite (Workstreams d, e, k)', () => {
   // 5. Cross-log export/import push delivery with exact committed dependency cuts
   // =========================================================================
   it('5. Cross-log export/import push delivery: later source revocation denies future commands WITHOUT rewriting earlier settled prefix', async () => {
-    const host = new RedesignHostService()
-    const orgAdmin = createRedesignIdentity({ accountId: 'acct:org-admin' })
-    const alice = createRedesignIdentity({ accountId: 'acct:alice' })
+    const host = new LogService()
+    const orgAdmin = createLogIdentity({ accountId: 'acct:org-admin' })
+    const alice = createLogIdentity({ accountId: 'acct:alice' })
     const guardedNotesProg = createNotesProgram({ requireCanWrite: true })
 
     // Source log: TeamHome exporting `members` lookup view
@@ -653,7 +660,7 @@ describe('Phase 3 Redesign E2E Acceptance Suite (Workstreams d, e, k)', () => {
     })
     await host.admitPrincipal(projectGenesis.logId, { admitter: orgAdmin, principalHex: alice.publicKeyHex, role: 'writer' })
 
-    const projectSession = new RedesignSession({
+    const projectSession = new LogSession({
       logId: projectGenesis.logId,
       identity: alice,
       host,
@@ -678,14 +685,26 @@ describe('Phase 3 Redesign E2E Acceptance Suite (Workstreams d, e, k)', () => {
     })
 
     // Cut #1: TeamHome includes Alice -> push wakes ProjectLog -> verified inclusion proof activated!
-    const exportCut1 = await host.publishExportedView(teamHomeGenesis.logId, {
-      domain: 'directory',
-      viewName: 'members',
-      entries: new Map([
-        [alice.publicKeyHex, utf8('role:member')],
-        [orgAdmin.publicKeyHex, utf8('role:admin')],
-      ]),
-      nowMs: 1000,
+    const exportCut1 = await host.publishExportedView(
+      teamHomeGenesis.logId,
+      signed(orgAdmin, 'publish_export', teamHomeGenesis.logId, {
+        domain: 'directory',
+        viewName: 'members',
+        entries: [
+          [alice.publicKeyHex, utf8('role:member')],
+          [orgAdmin.publicKeyHex, utf8('role:admin')],
+        ] as const,
+      }),
+      { nowMs: 1000 },
+    )
+    // The project's owner declares the import; members then relay newer cuts of it
+    await host.activateForeignImport(projectGenesis.logId, {
+      activator: orgAdmin,
+      alias: 'team',
+      sourceLogId: teamHomeGenesis.logId,
+      height: exportCut1.height,
+      statementHash: exportCut1.statementHash,
+      root: exportCut1.viewRoot,
     })
     const act1 = await projectSession.processForeignExportPush('team', utf8(alice.publicKeyHex))
     expect(act1.sourceHeight).toBe(exportCut1.height)
@@ -699,12 +718,15 @@ describe('Phase 3 Redesign E2E Acceptance Suite (Workstreams d, e, k)', () => {
     expect(stateAfterCmd1.map(n => n.text)).toEqual(['draft-spec-v1'])
 
     // Cut #2: TeamHome REVOKES Alice (only orgAdmin remains) -> push wakes ProjectLog -> absence proof activated!
-    const exportCut2 = await host.publishExportedView(teamHomeGenesis.logId, {
-      domain: 'directory',
-      viewName: 'members',
-      entries: new Map([[orgAdmin.publicKeyHex, utf8('role:admin')]]),
-      nowMs: 2000,
-    })
+    const exportCut2 = await host.publishExportedView(
+      teamHomeGenesis.logId,
+      signed(orgAdmin, 'publish_export', teamHomeGenesis.logId, {
+        domain: 'directory',
+        viewName: 'members',
+        entries: [[orgAdmin.publicKeyHex, utf8('role:admin')]] as const,
+      }),
+      { nowMs: 2000 },
+    )
     const act2 = await projectSession.processForeignExportPush('team', utf8(alice.publicKeyHex))
     expect(act2.sourceHeight).toBe(exportCut2.height)
     expect(act2.keyIncluded).toBe(false)
@@ -729,8 +751,8 @@ describe('Phase 3 Redesign E2E Acceptance Suite (Workstreams d, e, k)', () => {
   // 6. Per-log reference-counted O(1) fork retention (+ local provisional cut)
   // =========================================================================
   it('6. Per-log reference-counted O(1) fork retention (parent deletion does not strand persistent child fork) + local provisional fork', async () => {
-    const host = new RedesignHostService()
-    const alice = createRedesignIdentity({ accountId: 'acct:alice' })
+    const host = new LogService()
+    const alice = createLogIdentity({ accountId: 'acct:alice' })
     const groupId = bytesToHex(sha256Sync(utf8('group:private-repo')))
     const epoch1Key = generateEpochKey()
     const notesProg = createNotesProgram()
@@ -738,9 +760,9 @@ describe('Phase 3 Redesign E2E Acceptance Suite (Workstreams d, e, k)', () => {
     const parentGenesis = await host.createLog({
       creator: alice,
       domains: [{ domain: 'repo', label: groupId, isDefaultDomain: true, topics: ['commits'], order: 'authored' }],
-      initialGroups: [groupId],
+      initialGroups: [initialGroup(groupId, epoch1Key)],
     })
-    const parentSession = new RedesignSession({
+    const parentSession = new LogSession({
       logId: parentGenesis.logId,
       identity: alice,
       host,
@@ -794,7 +816,7 @@ describe('Phase 3 Redesign E2E Acceptance Suite (Workstreams d, e, k)', () => {
     expect(host.getRootRefCount(sharedCpRoot)).toBe(2) // Parent + persistent child fork!
 
     // Delete parent log: parent-only blob is swept, while sharedCpRoot & sharedLeaf stay alive for child!
-    const parentDel = await host.deleteLog(parentGenesis.logId)
+    const parentDel = await host.deleteLog(signed(alice, 'delete_log', parentGenesis.logId, {}))
     expect(parentDel.preservedSharedRoots).toContain(sharedCpRoot)
     expect(host.getRootRefCount(sharedCpRoot)).toBe(1)
     expect(host.getRootRefCount(parentOnlyBlob)).toBe(0)
@@ -804,19 +826,19 @@ describe('Phase 3 Redesign E2E Acceptance Suite (Workstreams d, e, k)', () => {
     expect(await host.cas.get(sharedLeaf, 'public')).not.toBeNull()
 
     // Deleting the child fork drops the final reference -> shared roots are now cleanly swept!
-    await host.deleteLog(persistentFork.childLogId!)
+    await host.deleteLog(signed(alice, 'delete_log', persistentFork.childLogId!, {}))
     expect(host.getRootRefCount(sharedCpRoot)).toBe(0)
     expect(await host.hasCasNode(sharedCpRoot)).toBe(false)
     expect(await host.hasCasNode(sharedLeaf)).toBe(false)
 
     // 6c. Clean-fork disclosure-scoped SQLite-CAS reconstruction via session.fork + @chronolog/derivations!
     const sqliteDriver = await createSqliteCasDriver()
-    const cleanHost = new RedesignHostService()
+    const cleanHost = new LogService()
     const cleanParentGenesis = await cleanHost.createLog({
       creator: alice,
       domains: [{ domain: 'repo', label: 'public', isDefaultDomain: true, topics: ['commits'], order: 'authored' }],
     })
-    const cleanParentSession = new RedesignSession({
+    const cleanParentSession = new LogSession({
       logId: cleanParentGenesis.logId,
       identity: alice,
       host: cleanHost,
@@ -866,8 +888,8 @@ describe('Phase 3 Redesign E2E Acceptance Suite (Workstreams d, e, k)', () => {
   //    alongside Datalog tumbling ingress rate windows!
   // =========================================================================
   it('7. chronolog/quotas continuous token-bucket burst rejection works alongside Datalog tumbling ingress rate windows', async () => {
-    const host = new RedesignHostService()
-    const alice = createRedesignIdentity({ accountId: 'acct:alice' })
+    const host = new LogService()
+    const alice = createLogIdentity({ accountId: 'acct:alice' })
 
     // Application fold: continuous token bucket (capacity = 2, refill = 1 token/sec)
     const quotaProg = createTokenBucketQuotaProgram({ capacity: 2, refillPerSec: 1 })
@@ -879,7 +901,7 @@ describe('Phase 3 Redesign E2E Acceptance Suite (Workstreams d, e, k)', () => {
       domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['quotas'], order: 'arrival' }],
     })
 
-    const session = new RedesignSession({
+    const session = new LogSession({
       logId: genesis.logId,
       identity: alice,
       host,

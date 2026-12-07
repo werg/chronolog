@@ -78,7 +78,7 @@ import type {
   NegentropyMessage,
   OuterNoticeHeader,
   SettlementContract,
-  SettlementStatement,
+  DomainSettlementStatement,
   SettlementStatementBody,
   SignedFact,
 } from '@chronolog/kernel'
@@ -98,15 +98,24 @@ import {
   AuthorityRegisters,
   createAuthorityFact,
   evaluateAuthority,
+  signHostRequest,
   signJoinAttestation,
-} from './redesign-authority.js'
-import type { AuthorityGenesis, AuthorityRejection, AuthorityRole } from './redesign-authority.js'
+  verifyHostRequestSignature,
+} from './datalog-authority.js'
+import type {
+  AuthorityAssertion,
+  AuthorityGenesis,
+  AuthorityRejection,
+  AuthorityRole,
+  HostRequestAction,
+  SignedHostRequest,
+} from './datalog-authority.js'
 
 // ---------------------------------------------------------------------------
 // 1. Identities, PQ Lockboxes, Encryption & Notification Views
 // ---------------------------------------------------------------------------
 
-export interface RedesignPrincipalIdentity {
+export interface LogPrincipalIdentity {
   readonly publicKey: Uint8Array
   readonly publicKeyHex: string
   readonly signingSeed: Uint8Array
@@ -115,11 +124,11 @@ export interface RedesignPrincipalIdentity {
   readonly accountId?: string
 }
 
-export function createRedesignIdentity(options?: {
+export function createLogIdentity(options?: {
   readonly signingSeed?: Uint8Array
   readonly wrapSeed?: Uint8Array
   readonly accountId?: string
-}): RedesignPrincipalIdentity {
+}): LogPrincipalIdentity {
   const signingSeed = options?.signingSeed
     ? Uint8Array.from(options.signingSeed)
     : globalThis.crypto.getRandomValues(new Uint8Array(32))
@@ -152,7 +161,7 @@ function concatBytes(a: Uint8Array, b: Uint8Array): Uint8Array {
 }
 
 export function createBootAuthProof(
-  identity: RedesignPrincipalIdentity,
+  identity: LogPrincipalIdentity,
   logId: string,
   nonce: string,
   issuedAtMs: number,
@@ -232,7 +241,7 @@ export async function sealGroupLockbox(params: {
 export async function openGroupLockbox(params: {
   readonly logId: string
   readonly lockbox: GroupLockbox
-  readonly identity: RedesignPrincipalIdentity
+  readonly identity: LogPrincipalIdentity
 }): Promise<Uint8Array> {
   if (params.lockbox.recipientHex !== params.identity.publicKeyHex) {
     throw new Error('LOCKBOX_RECIPIENT_MISMATCH')
@@ -286,7 +295,7 @@ export function buildSignedOuterNoticeHeader(params: {
   readonly epoch: number
   readonly epochKey: Uint8Array
   readonly view: NotificationViewSpec
-  readonly signer: RedesignPrincipalIdentity
+  readonly signer: LogPrincipalIdentity
   readonly overrideTags?: readonly string[]
 }): OuterNoticeHeader {
   const factHash = computeFactId(params.fact)
@@ -341,8 +350,8 @@ export async function encryptFactForGroup(params: {
   })
   const hide = params.hideMetadata === true
   const unsigned: EncryptedFactEnvelope = {
-    v: 3,
-    format: 'chronolog-enc-fact/v3',
+    v: 1,
+    format: 'chronolog-enc-fact/v1',
     target: params.fact.target,
     label: params.fact.label,
     epoch: params.epoch,
@@ -510,7 +519,7 @@ export function createTokenBucketQuotaProgram(config?: {
 }
 
 // ---------------------------------------------------------------------------
-// 3. RedesignHostService (Log Service: sequence, index, store, deliver)
+// 3. LogService (Log Service: sequence, index, store, deliver)
 //    Zero `blindHostMode` — simply a zero-key participant running the flow rule!
 // ---------------------------------------------------------------------------
 
@@ -537,8 +546,8 @@ export interface ForkOriginMetadata {
   readonly inheritedGroups?: readonly string[]
 }
 
-export interface RedesignLogGenesis {
-  readonly v: 3
+export interface DomainLogGenesis {
+  readonly v: 1
   /** Hash of every other genesis field (`computeGenesisLogId`): the log id commits to them all. */
   readonly logId: string
   readonly nonce: string
@@ -559,8 +568,8 @@ export interface RedesignLogGenesis {
   readonly origin?: ForkOriginMetadata
 }
 
-export interface CreateRedesignLogOptions {
-  readonly creator: RedesignPrincipalIdentity
+export interface CreateDomainLogOptions {
+  readonly creator: LogPrincipalIdentity
   readonly createdAtMs?: number
   readonly admissionPreset?: 'attestedAdmission' | 'openAdmission'
   readonly trustAxes?: Partial<TrustAxesConfig>
@@ -572,7 +581,8 @@ export interface CreateRedesignLogOptions {
   readonly maxAttestationSkewMs?: number
   readonly ingressRateLimit?: { readonly maxPerWindow: number; readonly windowMs: number }
   readonly origin?: ForkOriginMetadata
-  readonly initialGroups?: readonly string[]
+  /** Key groups started at epoch 1 by the creator, each with its epoch key commitment. */
+  readonly initialGroups?: readonly { readonly group: string; readonly keyCommitment: string; readonly epoch?: number }[]
   readonly initialLockboxes?: readonly GroupLockbox[]
 }
 
@@ -598,12 +608,12 @@ export interface BootRequest {
 export interface BootResponse {
   readonly authenticated: boolean
   readonly principalHex: string | null
-  readonly genesis: RedesignLogGenesis
-  readonly authorityStatement: SettlementStatement
+  readonly genesis: DomainLogGenesis
+  readonly authorityStatement: DomainSettlementStatement
   readonly authorityRoot: string
   readonly authorityClaim: ClaimAssertion
   readonly principalProof: ProllyProof | null
-  readonly domainStatements: Readonly<Record<string, SettlementStatement>>
+  readonly domainStatements: Readonly<Record<string, DomainSettlementStatement>>
   readonly bestCheckpoints: Readonly<Record<string, LadderCheckpoint | null>>
   readonly deltaEntries: Readonly<Record<string, readonly StoredLogEntry[]>>
   readonly groupEpochs: Readonly<Record<string, { readonly currentEpoch: number; readonly minWriteEpoch: number }>>
@@ -667,7 +677,7 @@ export type SubmitEntryResult =
   | {
       readonly ok: true
       readonly entry: StoredLogEntry
-      readonly statement: SettlementStatement
+      readonly statement: DomainSettlementStatement
     }
   | {
       readonly ok: false
@@ -695,40 +705,45 @@ interface HostDomainRuntime {
   readonly ladder: CheckpointLadder
   readonly entries: StoredLogEntry[]
   readonly entriesByFactId: Map<string, StoredLogEntry>
-  readonly statements: SettlementStatement[]
+  readonly statements: DomainSettlementStatement[]
   nextPosition: number
 }
 
+/** What the service holds for a key group; its epochs live in the authority registers. */
 interface HostGroupState {
-  currentEpoch: number
-  minWriteEpoch: number
   readonly lockboxes: Map<string, GroupLockbox> // `${epoch}:${recipientHex}` -> lockbox
   /** Mailbox verify key per epoch, registered once by a writer; verifies hidden-author envelopes. */
   readonly mailboxKeys: Map<number, Uint8Array>
 }
 
 interface HostLogState {
-  readonly genesis: RedesignLogGenesis
+  readonly genesis: DomainLogGenesis
   readonly domains: Map<string, HostDomainRuntime>
   readonly groups: Map<string, HostGroupState>
   readonly authorityRootByHeight: Map<number, string>
   readonly authorityClaimByHeight: Map<number, ClaimAssertion>
   readonly exportedViews: Map<string, Map<number, PublishedExportView>> // viewName -> height -> PublishedExportView
-  readonly activeForeignImports: Map<string, ForeignImportCutRef>
   /** Authority registers after the latest authority statement, and their evaluation. */
   authority: AuthorityRegisters
   authorityEval: ReferenceResult
   readonly ingressEvents: Array<{ readonly principal: string; readonly eventId: string; readonly time: number }>
-  readonly badNoticeReports: Array<{ readonly group: string; readonly sender: string; readonly factId: string; readonly reporter: string }>
-  readonly badNoticeConfirms: Array<{ readonly group: string; readonly sender: string; readonly factId: string; readonly confirmer: string }>
   readonly subscriptions: Map<string, NoticeSubscription>
   clockMs: number
   deleted: boolean
 }
 
+/** An initial key group for `createLog`: the group and its first epoch key's commitment. */
+export function initialGroup(group: string, epochKey: Uint8Array, epoch = 1): {
+  readonly group: string
+  readonly keyCommitment: string
+  readonly epoch: number
+} {
+  return { group, keyCommitment: epochKeyCommitment(epochKey), epoch }
+}
+
 /** A log's id: the hash of its whole genesis, so no field can be swapped under the same id. */
-export function computeGenesisLogId(genesis: Omit<RedesignLogGenesis, 'logId'> | RedesignLogGenesis): string {
-  const { logId: _ignored, ...body } = genesis as RedesignLogGenesis
+export function computeGenesisLogId(genesis: Omit<DomainLogGenesis, 'logId'> | DomainLogGenesis): string {
+  const { logId: _ignored, ...body } = genesis as DomainLogGenesis
   return bytesToHex(sha256Sync(concatBytes(utf8('chronolog/genesis/v3:'), encodeKernelCbor(body))))
 }
 
@@ -738,8 +753,8 @@ export function computeGenesisLogId(genesis: Omit<RedesignLogGenesis, 'logId'> |
  * against the root.
  */
 export function verifyAuthorityBinding(
-  genesis: RedesignLogGenesis,
-  statement: SettlementStatement,
+  genesis: DomainLogGenesis,
+  statement: DomainSettlementStatement,
   authorityRoot: string,
 ): boolean {
   if (computeGenesisLogId(genesis) !== genesis.logId) return false
@@ -750,7 +765,45 @@ export function verifyAuthorityBinding(
   )
 }
 
-function authorityGenesisOf(genesis: RedesignLogGenesis): AuthorityGenesis {
+/** The derivation a checkpoint claim of `domain` at `statement` names. */
+export function checkpointDerivation(logId: string, domain: string, statement: DomainSettlementStatement): DerivationRecord {
+  return {
+    v: 1,
+    format: 'chronolog-drv/v1',
+    kind: 'checkpoint',
+    fnHash: bytesToHex(sha256Sync(utf8('chronolog/checkpoint/v3'))),
+    inputs: { logId, domain, statementHash: computeStatementHash(statement) },
+    params: { height: statement.height },
+    limits: { maxFuel: 5_000_000 },
+  }
+}
+
+/** Sign a checkpoint claim for a domain statement (a writer's claim for `publishCheckpoint`). */
+export function signCheckpointClaim(params: {
+  readonly logId: string
+  readonly domain: string
+  readonly statement: DomainSettlementStatement
+  readonly stateRoot: string
+  readonly signer: { readonly publicKey: Uint8Array; readonly signingSeed: Uint8Array }
+}): ClaimAssertion {
+  return signClaim({
+    derivation: checkpointDerivation(params.logId, params.domain, params.statement),
+    outputRoot: params.stateRoot,
+    height: params.statement.height,
+    signerPublicKey: params.signer.publicKey,
+    signingSeed: params.signer.signingSeed,
+  })
+}
+
+function foreignImportLinks(log: HostLogState): Record<string, ForeignImportCutRef> {
+  const out: Record<string, ForeignImportCutRef> = {}
+  for (const [alias, imp] of log.authority.imports) {
+    out[alias] = { height: imp.height, statementHash: imp.statementHash, root: imp.root }
+  }
+  return out
+}
+
+function authorityGenesisOf(genesis: DomainLogGenesis): AuthorityGenesis {
   return {
     logId: genesis.logId,
     creatorPublicKeyHex: genesis.creatorPublicKeyHex,
@@ -765,6 +818,41 @@ function authorityGenesisOf(genesis: RedesignLogGenesis): AuthorityGenesis {
 
 function makeContractId(logId: string, domain: string): string {
   return bytesToHex(sha256Sync(utf8(`chronolog/contract/v3:${logId}:${domain}`)))
+}
+
+function findStatementByHeight(
+  statements: readonly DomainSettlementStatement[],
+  height: number,
+): DomainSettlementStatement | undefined {
+  const direct = statements[height]
+  if (direct !== undefined && direct.height === height) return direct
+  let lo = 0
+  let hi = statements.length - 1
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1
+    const h = statements[mid]!.height
+    if (h === height) return statements[mid]
+    if (h < height) lo = mid + 1
+    else hi = mid - 1
+  }
+  return undefined
+}
+
+function sliceEntriesAfter(
+  entries: readonly StoredLogEntry[],
+  afterPosition: number,
+  limit?: number,
+): StoredLogEntry[] {
+  let lo = 0
+  let hi = entries.length
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1
+    if (entries[mid]!.position <= afterPosition) lo = mid + 1
+    else hi = mid
+  }
+  if (lo >= entries.length) return []
+  const end = limit !== undefined ? Math.min(entries.length, lo + limit) : entries.length
+  return entries.slice(lo, end)
 }
 
 function makeSequencerContract(
@@ -791,7 +879,7 @@ function makeSequencerContract(
   }
 }
 
-export class RedesignHostService {
+export class LogService {
   /** Zero `blindHostMode`: the service is simply a participant holding only `'public'`! */
   readonly heldLabels: ReadonlySet<FactLabel> = new Set<FactLabel>(['public'])
   readonly capabilities = Object.freeze({
@@ -800,7 +888,7 @@ export class RedesignHostService {
     store: true,
     deliver: true,
   })
-  readonly identity: RedesignPrincipalIdentity
+  readonly identity: LogPrincipalIdentity
   readonly store: BytesStore
   readonly cas: ContentAddressedStore
 
@@ -812,10 +900,10 @@ export class RedesignHostService {
   #subSeq = 0
 
   constructor(options?: {
-    readonly identity?: RedesignPrincipalIdentity
+    readonly identity?: LogPrincipalIdentity
     readonly store?: BytesStore
   }) {
-    this.identity = options?.identity ?? createRedesignIdentity({ accountId: 'log-service' })
+    this.identity = options?.identity ?? createLogIdentity({ accountId: 'log-service' })
     this.store = options?.store ?? new MemoryBytesStore()
     this.cas = new ContentAddressedStore({ store: this.store })
   }
@@ -825,7 +913,7 @@ export class RedesignHostService {
     return flowRulePermitsRead('public', label) && this.heldLabels.has(label)
   }
 
-  async createLog(options: CreateRedesignLogOptions): Promise<RedesignLogGenesis> {
+  async createLog(options: CreateDomainLogOptions): Promise<DomainLogGenesis> {
     const createdAtMs = options.createdAtMs ?? 1_700_000_000_000
     const trustAxes: TrustAxesConfig = {
       admission: options.trustAxes?.admission ?? 'default',
@@ -835,8 +923,8 @@ export class RedesignHostService {
     const domains: readonly DomainSpec[] = options.domains ?? [
       { domain: 'public', label: 'public', isDefaultDomain: true, topics: ['app'], order: 'authored' },
     ]
-    const body: Omit<RedesignLogGenesis, 'logId'> = {
-      v: 3,
+    const body: Omit<DomainLogGenesis, 'logId'> = {
+      v: 1,
       nonce: bytesToHex(globalThis.crypto.getRandomValues(new Uint8Array(16))),
       sequencerPublicKeyHex: this.identity.publicKeyHex,
       creatorPublicKeyHex: options.creator.publicKeyHex,
@@ -854,7 +942,7 @@ export class RedesignHostService {
       ...(options.origin !== undefined ? { origin: options.origin } : {}),
     }
     const logId = computeGenesisLogId(body)
-    const genesis: RedesignLogGenesis = { ...body, logId }
+    const genesis: DomainLogGenesis = { ...body, logId }
 
     const domainMap = new Map<string, HostDomainRuntime>()
     // Authority domain always exists with arrival order
@@ -878,9 +966,6 @@ export class RedesignHostService {
     })
 
     const groups = new Map<string, HostGroupState>()
-    for (const g of options.initialGroups ?? []) {
-      groups.set(g, { currentEpoch: 1, minWriteEpoch: 1, lockboxes: new Map(), mailboxKeys: new Map() })
-    }
     for (const spec of domains) {
       domainMap.set(spec.domain, {
         spec,
@@ -893,9 +978,6 @@ export class RedesignHostService {
         statements: [],
         nextPosition: 1,
       })
-      if (spec.label !== 'public' && !groups.has(spec.label)) {
-        groups.set(spec.label, { currentEpoch: 1, minWriteEpoch: 1, lockboxes: new Map(), mailboxKeys: new Map() })
-      }
     }
 
     const state: HostLogState = {
@@ -905,7 +987,6 @@ export class RedesignHostService {
       authorityRootByHeight: new Map(),
       authorityClaimByHeight: new Map(),
       exportedViews: new Map(),
-      activeForeignImports: new Map(),
       authority: AuthorityRegisters.initial(authorityGenesisOf(genesis)),
       authorityEval: evaluateAuthority(
         authorityGenesisOf(genesis),
@@ -913,17 +994,11 @@ export class RedesignHostService {
         createdAtMs,
       ),
       ingressEvents: [],
-      badNoticeReports: [],
-      badNoticeConfirms: [],
       subscriptions: new Map(),
       clockMs: createdAtMs,
       deleted: false,
     }
     this.#logs.set(logId, state)
-
-    if (options.initialLockboxes) {
-      this.storeLockboxes(logId, options.initialLockboxes)
-    }
 
     // Settle initial height 0 for authority and every domain + commit initial Prolly authorityRoot
     await this.#commitAuthorityHeight(state, createdAtMs, [])
@@ -934,7 +1009,7 @@ export class RedesignHostService {
       const emptyDelta = await createEmptyProllyTree(this.cas, { keyMode: 'hash-keyed', domain: `delta:${dName}` })
       this.retainRoot(logId, emptyDelta)
       const body: SettlementStatementBody = {
-        v: 3,
+        v: 1,
         log: logId,
         domain: dName,
         contract: dom.tracker.contract.contractId,
@@ -953,13 +1028,98 @@ export class RedesignHostService {
         recoveryFence: 0,
       }
       const sig = signStatement(body, this.identity.publicKey, this.identity.signingSeed)
-      const stmt: SettlementStatement = { ...body, signatures: [sig] }
+      const stmt: DomainSettlementStatement = { ...body, signatures: [sig] }
       const step = dom.tracker.applyStatement(stmt, { linkedAuthorityTimeMs: createdAtMs })
       if (step.status !== 'accepted') throw new Error(`INIT_STATEMENT_FAILED:${step.status}`)
       dom.statements.push(stmt)
     }
 
+    // The creator starts its initial key groups with a signed authority fact
+    if (options.initialGroups !== undefined && options.initialGroups.length > 0) {
+      const started = await this.submitAuthorityFact(
+        logId,
+        createAuthorityFact({
+          logId,
+          author: options.creator,
+          authorTimeMs: createdAtMs,
+          assertions: options.initialGroups.map(g => ({
+            relation: 'group_epoch' as const,
+            group: g.group,
+            epoch: g.epoch ?? 1,
+            keyCommitment: g.keyCommitment,
+          })),
+        }),
+        { nowMs: createdAtMs },
+      )
+      if (!started.ok) throw new Error(`${started.code}: ${started.reason}`)
+    }
+    if (options.initialLockboxes) {
+      const stored = this.#acceptLockboxes(state, options.initialLockboxes)
+      if (!stored.ok) throw new Error(stored.reason)
+    }
     return genesis
+  }
+
+  /** Epoch state of a key group, from the authority registers. */
+  #groupEpochs(log: HostLogState, group: string): { readonly currentEpoch: number; readonly minWriteEpoch: number } {
+    const g = log.authority.groups.get(group)
+    return g ? { currentEpoch: g.currentEpoch, minWriteEpoch: g.minWriteEpoch } : { currentEpoch: 0, minWriteEpoch: 1 }
+  }
+
+  #hostGroup(log: HostLogState, group: string): HostGroupState {
+    let g = log.groups.get(group)
+    if (!g) {
+      g = { lockboxes: new Map(), mailboxKeys: new Map() }
+      log.groups.set(group, g)
+    }
+    return g
+  }
+
+  /**
+   * Keep lockboxes whose key matches the epoch's on-log commitment. A lockbox for an epoch and
+   * recipient is kept once; all or none of a batch is accepted.
+   */
+  #acceptLockboxes(log: HostLogState, lockboxes: readonly GroupLockbox[]): { readonly ok: true } | { readonly ok: false; readonly reason: string } {
+    for (const lb of lockboxes) {
+      const commitment = log.authority.groups.get(lb.group)?.commitments.get(lb.epoch)
+      if (commitment === undefined) return { ok: false, reason: `LOCKBOX_EPOCH_UNKNOWN:${lb.group}@${lb.epoch}` }
+      if (commitment !== lb.keyCommitment) return { ok: false, reason: `LOCKBOX_COMMITMENT_MISMATCH:${lb.group}@${lb.epoch}` }
+      const existing = log.groups.get(lb.group)?.lockboxes.get(`${lb.epoch}:${lb.recipientHex}`)
+      if (existing !== undefined && !equalBytes(encodeKernelCbor(existing), encodeKernelCbor(lb))) {
+        return { ok: false, reason: `LOCKBOX_ALREADY_STORED:${lb.group}@${lb.epoch}` }
+      }
+    }
+    for (const lb of lockboxes) {
+      this.#hostGroup(log, lb.group).lockboxes.set(`${lb.epoch}:${lb.recipientHex}`, lb)
+    }
+    return { ok: true }
+  }
+
+  readonly #seenRequestNonces = new Set<string>()
+
+  /**
+   * Check a signed service request: signature, log, action, a nonce not seen before, and the
+   * signer's capability (`need === null` skips the capability check).
+   */
+  #checkRequest(
+    log: HostLogState,
+    req: SignedHostRequest,
+    action: HostRequestAction,
+    need: string | null,
+  ): { readonly ok: true; readonly signerHex: string } | { readonly ok: false; readonly reason: string } {
+    if (req.action !== action || req.logId !== log.genesis.logId) return { ok: false, reason: 'REQUEST_MISMATCH' }
+    if (!verifyHostRequestSignature(req)) return { ok: false, reason: 'REQUEST_SIGNATURE_INVALID' }
+    if (this.#seenRequestNonces.has(req.nonce)) return { ok: false, reason: 'REQUEST_REPLAYED' }
+    const signerHex = bytesToHex(req.signer)
+    if (need !== null && !this.#authorityAt(log).queryCan(vString(signerHex), vString(need), vString(log.genesis.logId)).allowed) {
+      return { ok: false, reason: `REQUEST_UNAUTHORIZED:${need}` }
+    }
+    this.#seenRequestNonces.add(req.nonce)
+    if (this.#seenRequestNonces.size > 100_000) {
+      const oldest = this.#seenRequestNonces.values().next().value
+      if (oldest !== undefined) this.#seenRequestNonces.delete(oldest)
+    }
+    return { ok: true, signerHex }
   }
 
   #getLog(logId: string): HostLogState {
@@ -976,17 +1136,18 @@ export class RedesignHostService {
     return this.#getLog(logId).clockMs
   }
 
-  storeLockboxes(logId: string, lockboxes: readonly GroupLockbox[]): void {
+  /**
+   * Store lockboxes uploaded by a reader of the log (signed `store_lockboxes` request). Each must
+   * carry its epoch's on-log key commitment; pre-sealed boxes for future devices are allowed.
+   */
+  storeLockboxes(
+    logId: string,
+    request: SignedHostRequest<{ readonly lockboxes: readonly GroupLockbox[] }>,
+  ): { readonly ok: true } | { readonly ok: false; readonly reason: string } {
     const log = this.#getLog(logId)
-    for (const lb of lockboxes) {
-      let g = log.groups.get(lb.group)
-      if (!g) {
-        g = { currentEpoch: lb.epoch, minWriteEpoch: 1, lockboxes: new Map(), mailboxKeys: new Map() }
-        log.groups.set(lb.group, g)
-      }
-      if (lb.epoch > g.currentEpoch) g.currentEpoch = lb.epoch
-      g.lockboxes.set(`${lb.epoch}:${lb.recipientHex}`, lb)
-    }
+    const checked = this.#checkRequest(log, request, 'store_lockboxes', 'read')
+    if (!checked.ok) return checked
+    return this.#acceptLockboxes(log, request.body.lockboxes)
   }
 
   fetchLockbox(logId: string, group: string, epoch: number, recipientHex: string): GroupLockbox | null {
@@ -1027,11 +1188,7 @@ export class RedesignHostService {
     if (!this.#authorityAt(log).queryCan(vString(registrantHex), vString('write'), vString(logId)).allowed) {
       return { ok: false, reason: 'MAILBOX_REGISTRATION_UNAUTHORIZED' }
     }
-    let g = log.groups.get(params.group)
-    if (!g) {
-      g = { currentEpoch: params.epoch, minWriteEpoch: 1, lockboxes: new Map(), mailboxKeys: new Map() }
-      log.groups.set(params.group, g)
-    }
+    const g = this.#hostGroup(log, params.group)
     const existing = g.mailboxKeys.get(params.epoch)
     if (existing !== undefined) {
       return equalBytes(existing, params.publicKey) ? { ok: true } : { ok: false, reason: 'MAILBOX_KEY_ALREADY_REGISTERED' }
@@ -1042,8 +1199,7 @@ export class RedesignHostService {
 
   getGroupEpochInfo(logId: string, group: string): { readonly currentEpoch: number; readonly minWriteEpoch: number } {
     const log = this.#getLog(logId)
-    const g = log.groups.get(group)
-    return g ? { currentEpoch: g.currentEpoch, minWriteEpoch: g.minWriteEpoch } : { currentEpoch: 1, minWriteEpoch: 1 }
+    return this.#groupEpochs(log, group)
   }
 
   /**
@@ -1077,17 +1233,17 @@ export class RedesignHostService {
         principal_active: [...activePrincipals].map(p => [vString(p)]),
         label_holder: [...activePrincipals].map(p => [vString(group), vString(p)]),
         ingress_event: log.ingressEvents.map(e => [vString(e.principal), vString(e.eventId), vInt(e.time)]),
-        bad_notice: log.badNoticeReports.map(b => [
+        bad_notice: [...log.authority.badNotices.values()].map(b => [
           vString(b.group),
           vString(b.sender),
-          vString(b.factId),
-          vString(b.reporter),
+          vString(b.factHash),
+          vString(b.by),
         ]),
-        bad_notice_confirm: log.badNoticeConfirms.map(b => [
+        bad_notice_confirm: [...log.authority.badNoticeConfirms.values()].map(b => [
           vString(b.group),
           vString(b.sender),
-          vString(b.factId),
-          vString(b.confirmer),
+          vString(b.factHash),
+          vString(b.by),
         ]),
       },
       windowOverrides: {
@@ -1106,7 +1262,7 @@ export class RedesignHostService {
     log: HostLogState,
     nowMs: number,
     entries: readonly StoredLogEntry[],
-  ): Promise<{ height: number; authorityRoot: string; statement: SettlementStatement; claim: ClaimAssertion }> {
+  ): Promise<{ height: number; authorityRoot: string; statement: DomainSettlementStatement; claim: ClaimAssertion }> {
     const authDom = log.domains.get('authority')!
     const canTuples = log.authorityEval.query('can')
     const prollyEntries = canTuples.map(t => {
@@ -1139,7 +1295,7 @@ export class RedesignHostService {
     const lastTo = prevStmt?.to ?? 0
 
     const body: SettlementStatementBody = {
-      v: 3,
+      v: 1,
       log: log.genesis.logId,
       domain: AUTHORITY_DOMAIN,
       contract: authDom.tracker.contract.contractId,
@@ -1156,14 +1312,12 @@ export class RedesignHostService {
         // The authority domain links to its own previous height (genesis links to itself at 0).
         authorityHeight: prevStmt ? prevStmt.height : 0,
         authorityStatementHash: predecessor ?? log.genesis.logId,
-        ...(log.activeForeignImports.size > 0
-          ? { foreignImports: Object.fromEntries(log.activeForeignImports.entries()) }
-          : {}),
+        ...(log.authority.imports.size > 0 ? { foreignImports: foreignImportLinks(log) } : {}),
       },
       recoveryFence: authDom.tracker.recoveryFence,
     }
     const sig = signStatement(body, this.identity.publicKey, this.identity.signingSeed)
-    const stmt: SettlementStatement = { ...body, signatures: [sig] }
+    const stmt: DomainSettlementStatement = { ...body, signatures: [sig] }
     const step = authDom.tracker.applyStatement(stmt)
     if (step.status !== 'accepted') {
       throw new Error(`AUTHORITY_STATEMENT_FAILED:${step.status}`)
@@ -1171,8 +1325,8 @@ export class RedesignHostService {
     authDom.statements.push(stmt)
 
     const drv: DerivationRecord = {
-      v: 3,
-      format: 'chronolog-drv/v3',
+      v: 1,
+      format: 'chronolog-drv/v1',
       kind: 'index',
       fnHash: bytesToHex(sha256Sync(utf8('chronolog/datalog/authority-index/v3'))),
       inputs: { logId: log.genesis.logId, statementHash: computeStatementHash(stmt) },
@@ -1217,8 +1371,15 @@ export class RedesignHostService {
     const current = evaluateAuthority(genesis, log.authority, nowMs)
     const res = applyAuthorityFact(genesis, log.authority, current, fact, nowMs)
     if (!res.ok) return res
+    const before = log.authority
     log.authority = res.registers
     log.authorityEval = res.evaluation
+    // A removed device loses its notice subscriptions
+    for (const [subId, sub] of [...log.subscriptions.entries()]) {
+      if (res.registers.revoked.has(sub.subscriberHex) && !before.revoked.has(sub.subscriberHex)) {
+        log.subscriptions.delete(subId)
+      }
+    }
 
     const prevStmt = authDom.statements[authDom.statements.length - 1]!
     const entry: StoredLogEntry = {
@@ -1233,7 +1394,31 @@ export class RedesignHostService {
     authDom.entries.push(entry)
     authDom.entriesByFactId.set(factId, entry)
     const committed = await this.#commitAuthorityHeight(log, nowMs, [entry])
+    // Wake subscribers of every group that moved to a new epoch, so sleeping clients fetch the
+    // new lockbox before their next write (§9.2).
+    for (const [group, g] of log.authority.groups) {
+      const prior = before.groups.get(group)?.currentEpoch ?? 0
+      if (g.currentEpoch > prior && prior > 0) this.#emitEpochRotation(log, group, g.currentEpoch)
+    }
     return { ok: true, authorityHeight: committed.height, authorityRoot: committed.authorityRoot, factId }
+  }
+
+  #emitEpochRotation(log: HostLogState, group: string, newEpoch: number): number {
+    let emitted = 0
+    const latestAuthHeight = log.domains.get(AUTHORITY_DOMAIN)!.tracker.tipHeight
+    for (const sub of log.subscriptions.values()) {
+      if (sub.group !== group) continue
+      this.#enqueueNotice(sub.subscriberHex, {
+        layer: 1,
+        kind: 'epoch_rotation',
+        logId: log.genesis.logId,
+        group,
+        position: latestAuthHeight,
+        newEpoch,
+      })
+      emitted += 1
+    }
+    return emitted
   }
 
   /**
@@ -1268,7 +1453,10 @@ export class RedesignHostService {
     })
     const res = await this.submitAuthorityFact(logId, fact, { nowMs })
     if (!res.ok) throw new Error(`${res.code}: ${res.reason}`)
-    if (params.lockboxes) this.storeLockboxes(logId, params.lockboxes)
+    if (params.lockboxes) {
+      const stored = this.#acceptLockboxes(log, params.lockboxes)
+      if (!stored.ok) throw new Error(stored.reason)
+    }
     return { authorityHeight: res.authorityHeight, authorityRoot: res.authorityRoot }
   }
 
@@ -1309,7 +1497,7 @@ export class RedesignHostService {
         readonly ok: true
         readonly authorityHeight: number
         readonly authorityRoot: string
-        readonly authorityStatement: SettlementStatement
+        readonly authorityStatement: DomainSettlementStatement
         readonly principalProof: ProllyProof
         readonly lockboxes: readonly GroupLockbox[]
       }
@@ -1320,7 +1508,8 @@ export class RedesignHostService {
     const res = await this.submitAuthorityFact(logId, params.joinFact, params.nowMs !== undefined ? { nowMs: params.nowMs } : {})
     if (!res.ok) return { ok: false, reason: res.code }
     if (params.lockboxes) {
-      this.storeLockboxes(logId, params.lockboxes)
+      const stored = this.#acceptLockboxes(log, params.lockboxes)
+      if (!stored.ok) return { ok: false, reason: stored.reason }
     }
     const principalProof = await proveProllyLookup(
       this.cas,
@@ -1355,7 +1544,7 @@ export class RedesignHostService {
     const authorityClaim = log.authorityClaimByHeight.get(authStmt.height)!
 
     const groupEpochs: Record<string, { readonly currentEpoch: number; readonly minWriteEpoch: number }> = {}
-    for (const [gName, gState] of log.groups.entries()) {
+    for (const [gName, gState] of log.authority.groups.entries()) {
       groupEpochs[gName] = { currentEpoch: gState.currentEpoch, minWriteEpoch: gState.minWriteEpoch }
     }
 
@@ -1380,7 +1569,7 @@ export class RedesignHostService {
       }
     }
 
-    const domainStatements: Record<string, SettlementStatement> = {
+    const domainStatements: Record<string, DomainSettlementStatement> = {
       authority: authStmt,
     }
     const bestCheckpoints: Record<string, LadderCheckpoint | null> = {}
@@ -1407,9 +1596,9 @@ export class RedesignHostService {
       bestCheckpoints[dName] = bestCp
 
       const knownPos = request.knownPositions?.[dName] ?? 0
-      const cpStmt = bestCp !== null ? dom.statements.find(s => s.height === bestCp.height) : undefined
+      const cpStmt = bestCp !== null ? findStatementByHeight(dom.statements, bestCp.height) : undefined
       const afterPos = Math.max(knownPos, cpStmt?.to ?? 0)
-      deltaEntries[dName] = dom.entries.filter(e => e.position > afterPos)
+      deltaEntries[dName] = sliceEntriesAfter(dom.entries, afterPos)
     }
 
     const lockboxes = authenticated && principalHex !== null
@@ -1443,14 +1632,14 @@ export class RedesignHostService {
   }
 
   /**
-   * Rotate a group epoch (optionally removing a member) and advance `minWriteEpoch`.
-   * Automatically emits a Layer-1 `epoch_rotation` wakeup to every subscriber of that group
-   * so sleeping Web Push clients and offline agents never deadlock (§9.2).
+   * Remove a device and start the group's next epoch in one signed authority fact, so the removal
+   * and the rotation settle together. Writes under earlier epochs stop (`minWriteEpoch`), and
+   * subscribers of the group get a Layer-1 `epoch_rotation` wakeup (§9.2).
    */
   async removeMemberAndRotateGroup(
     logId: string,
     params: {
-      /** Signs the `revoke_device` fact on the caller's side. */
+      /** Signs the fact on the caller's side. */
       readonly remover: { readonly publicKey: Uint8Array; readonly signingSeed: Uint8Array }
       readonly group: string
       readonly removedPrincipalHex: string
@@ -1459,78 +1648,74 @@ export class RedesignHostService {
       readonly nowMs?: number
     },
   ): Promise<{ readonly authorityHeight: number; readonly minWriteEpoch: number; readonly layer1WakeupsEmitted: number }> {
-    const log = this.#getLog(logId)
-    const nowMs = params.nowMs ?? log.clockMs + 1
-    const revocation = createAuthorityFact({
-      logId,
-      author: params.remover,
-      authorTimeMs: nowMs,
-      assertions: [{ relation: 'revoke_device', principalHex: params.removedPrincipalHex }],
-    })
-    const revoked = await this.submitAuthorityFact(logId, revocation, { nowMs })
-    if (!revoked.ok) throw new Error(`${revoked.code}: ${revoked.reason}`)
-
-    // Remove subscriptions belonging to removed principal
-    for (const [subId, sub] of [...log.subscriptions.entries()]) {
-      if (sub.subscriberHex === params.removedPrincipalHex && sub.group === params.group) {
-        log.subscriptions.delete(subId)
-      }
-    }
-
-    const rot = await this.rotateGroupEpoch(logId, {
+    return this.#rotate(logId, {
+      signer: params.remover,
       group: params.group,
       newEpoch: params.newEpoch,
       newLockboxes: params.newLockboxes,
-      nowMs,
+      removedPrincipalHex: params.removedPrincipalHex,
+      ...(params.nowMs !== undefined ? { nowMs: params.nowMs } : {}),
     })
-    return {
-      authorityHeight: revoked.authorityHeight,
-      minWriteEpoch: rot.minWriteEpoch,
-      layer1WakeupsEmitted: rot.layer1WakeupsEmitted,
-    }
   }
 
+  /** Start a group's next epoch with a signed `group_epoch` fact (needs `admit`). */
   async rotateGroupEpoch(
     logId: string,
     params: {
+      /** Signs the fact on the caller's side. */
+      readonly rotator: { readonly publicKey: Uint8Array; readonly signingSeed: Uint8Array }
       readonly group: string
       readonly newEpoch: number
       readonly newLockboxes: readonly GroupLockbox[]
       readonly nowMs?: number
     },
-  ): Promise<{ readonly minWriteEpoch: number; readonly layer1WakeupsEmitted: number }> {
-    const log = this.#getLog(logId)
-    let g = log.groups.get(params.group)
-    if (!g) {
-      g = { currentEpoch: params.newEpoch, minWriteEpoch: params.newEpoch, lockboxes: new Map(), mailboxKeys: new Map() }
-      log.groups.set(params.group, g)
-    }
-    if (params.newEpoch <= g.currentEpoch) {
-      throw new Error(`EPOCH_NOT_MONOTONIC:current=${g.currentEpoch},new=${params.newEpoch}`)
-    }
-    g.currentEpoch = params.newEpoch
-    g.minWriteEpoch = Math.max(g.minWriteEpoch, params.newEpoch)
-    for (const lb of params.newLockboxes) {
-      if (lb.group !== params.group || lb.epoch !== params.newEpoch) continue
-      g.lockboxes.set(`${lb.epoch}:${lb.recipientHex}`, lb)
-    }
+  ): Promise<{ readonly authorityHeight: number; readonly minWriteEpoch: number; readonly layer1WakeupsEmitted: number }> {
+    return this.#rotate(logId, {
+      signer: params.rotator,
+      group: params.group,
+      newEpoch: params.newEpoch,
+      newLockboxes: params.newLockboxes,
+      ...(params.nowMs !== undefined ? { nowMs: params.nowMs } : {}),
+    })
+  }
 
-    // Automatically emit Layer-1 epoch_rotation wakeup to every subscriber of this group (§9.2)!
-    let emitted = 0
-    const latestAuthHeight = log.domains.get('authority')!.tracker.tipHeight
-    for (const sub of log.subscriptions.values()) {
-      if (sub.group !== params.group) continue
-      this.#enqueueNotice(sub.subscriberHex, {
-        layer: 1,
-        kind: 'epoch_rotation',
-        logId,
-        group: params.group,
-        position: latestAuthHeight,
-        newEpoch: params.newEpoch,
-      })
-      emitted += 1
+  async #rotate(
+    logId: string,
+    params: {
+      readonly signer: { readonly publicKey: Uint8Array; readonly signingSeed: Uint8Array }
+      readonly group: string
+      readonly newEpoch: number
+      readonly newLockboxes: readonly GroupLockbox[]
+      readonly removedPrincipalHex?: string
+      readonly nowMs?: number
+    },
+  ): Promise<{ readonly authorityHeight: number; readonly minWriteEpoch: number; readonly layer1WakeupsEmitted: number }> {
+    const log = this.#getLog(logId)
+    const commitments = new Set(params.newLockboxes.map(lb => lb.keyCommitment))
+    if (commitments.size !== 1) throw new Error('ROTATION_NEEDS_LOCKBOXES_OF_ONE_KEY')
+    const keyCommitment = [...commitments][0]!
+    const nowMs = params.nowMs ?? log.clockMs + 1
+    const assertions: AuthorityAssertion[] = [
+      ...(params.removedPrincipalHex !== undefined
+        ? [{ relation: 'revoke_device' as const, principalHex: params.removedPrincipalHex }]
+        : []),
+      { relation: 'group_epoch', group: params.group, epoch: params.newEpoch, keyCommitment },
+    ]
+    const before = new Set([...log.subscriptions.values()].filter(sub => sub.group === params.group).map(sub => sub.subscriptionId))
+    const res = await this.submitAuthorityFact(
+      logId,
+      createAuthorityFact({ logId, author: params.signer, authorTimeMs: nowMs, assertions }),
+      { nowMs },
+    )
+    if (!res.ok) throw new Error(`${res.code}: ${res.reason}`)
+    const stored = this.#acceptLockboxes(log, params.newLockboxes.filter(lb => lb.group === params.group && lb.epoch === params.newEpoch))
+    if (!stored.ok) throw new Error(stored.reason)
+    const remaining = [...log.subscriptions.values()].filter(sub => sub.group === params.group && before.has(sub.subscriptionId))
+    return {
+      authorityHeight: res.authorityHeight,
+      minWriteEpoch: this.#groupEpochs(log, params.group).minWriteEpoch,
+      layer1WakeupsEmitted: params.newEpoch > 1 ? remaining.length : 0,
     }
-    return { minWriteEpoch: g.minWriteEpoch, layer1WakeupsEmitted: emitted }
   }
 
   /**
@@ -1539,7 +1724,7 @@ export class RedesignHostService {
    *  - minWriteEpoch ingress gating (`EPOCH_ROTATION_REQUIRED`),
    *  - Datalog tumbling ingress rate windows (`INGRESS_RATE_LIMITED`),
    *  - ML-DSA-65 signature / OuterNoticeHeader verification,
-   *  - canonical Prolly delta commitment & signed SettlementStatement,
+   *  - canonical Prolly delta commitment & signed DomainSettlementStatement,
    *  - Layer-1 & Layer-2 notice delivery (respecting Hardened Metadata & bad_notice revocations).
    */
   async submitEntry(
@@ -1578,7 +1763,11 @@ export class RedesignHostService {
       const env = params.encryptedEnvelope
       label = env.label
       const gState = log.groups.get(env.label)
-      const minWriteEpoch = gState?.minWriteEpoch ?? 1
+      const epochs = log.authority.groups.get(env.label)
+      if (epochs === undefined || !epochs.commitments.has(env.epoch)) {
+        return { ok: false, code: 'UNAUTHORIZED', reason: `Group ${env.label} has no epoch ${env.epoch} on the log` }
+      }
+      const minWriteEpoch = epochs.minWriteEpoch
       // Min-write-epoch ingress gating: reject writes encrypted under exposed pre-rotation epochs!
       if (env.epoch < minWriteEpoch) {
         return {
@@ -1677,14 +1866,12 @@ export class RedesignHostService {
     const links: CommittedDependencyLinks = {
       authorityHeight: authStmt.height,
       authorityStatementHash: computeStatementHash(authStmt),
-      ...(log.activeForeignImports.size > 0
-        ? { foreignImports: Object.fromEntries(log.activeForeignImports.entries()) }
-        : {}),
+      ...(log.authority.imports.size > 0 ? { foreignImports: foreignImportLinks(log) } : {}),
     }
 
     const watermarkLag = dom.spec.watermarkLagMs ?? 0
     const body: SettlementStatementBody = {
-      v: 3,
+      v: 1,
       log: logId,
       domain: params.domain,
       contract: dom.tracker.contract.contractId,
@@ -1700,7 +1887,7 @@ export class RedesignHostService {
       recoveryFence: dom.tracker.recoveryFence,
     }
     const sig = signStatement(body, this.identity.publicKey, this.identity.signingSeed)
-    const stmt: SettlementStatement = { ...body, signatures: [sig] }
+    const stmt: DomainSettlementStatement = { ...body, signatures: [sig] }
     const step = dom.tracker.applyStatement(stmt, { linkedAuthorityTimeMs: authStmt.time })
     if (step.status !== 'accepted') {
       throw new Error(`DOMAIN_STATEMENT_FAILED:${step.status}`)
@@ -1724,14 +1911,19 @@ export class RedesignHostService {
     return list.length > 0 ? list[list.length - 1]! : null
   }
 
-  /** Publish a signed checkpoint claim into the domain's logarithmic CheckpointLadder. */
+  /**
+   * Add a checkpoint claim to the domain's ladder. The service may claim its own checkpoints;
+   * anyone else's claim must be signed by a writer and name this domain's statement at `height`.
+   * Readers still choose whose claims they accept (`trustedClaimers`).
+   */
   async publishCheckpoint(
     logId: string,
     params: {
       readonly domain: string
       readonly height: number
       readonly stateRoot: string
-      readonly signer?: RedesignPrincipalIdentity
+      /** A claim signed elsewhere (`signCheckpointClaim`); omitted, the service signs its own. */
+      readonly claim?: ClaimAssertion
     },
   ): Promise<LadderCheckpoint> {
     const log = this.#getLog(logId)
@@ -1740,23 +1932,31 @@ export class RedesignHostService {
     const stmt = dom.statements.find(s => s.height === params.height)
     if (!stmt) throw new Error(`UNKNOWN_HEIGHT:${params.height}`)
 
-    const signer = params.signer ?? this.identity
-    const drv: DerivationRecord = {
-      v: 3,
-      format: 'chronolog-drv/v3',
-      kind: 'checkpoint',
-      fnHash: bytesToHex(sha256Sync(utf8('chronolog/checkpoint/v3'))),
-      inputs: { logId, domain: params.domain, statementHash: computeStatementHash(stmt) },
-      params: { height: params.height },
-      limits: { maxFuel: 5_000_000 },
+    const drv = checkpointDerivation(logId, params.domain, stmt)
+    let claim: ClaimAssertion
+    if (params.claim === undefined) {
+      claim = signClaim({
+        derivation: drv,
+        outputRoot: params.stateRoot,
+        height: params.height,
+        signerPublicKey: this.identity.publicKey,
+        signingSeed: this.identity.signingSeed,
+      })
+    } else {
+      claim = params.claim
+      if (!verifyClaimSignature(claim)) throw new Error('CHECKPOINT_CLAIM_SIGNATURE_INVALID')
+      if (
+        claim.derivationHash !== computeDerivationHash(drv) ||
+        claim.outputRoot !== params.stateRoot ||
+        claim.height !== params.height
+      ) {
+        throw new Error('CHECKPOINT_CLAIM_MISMATCH')
+      }
+      const signerHex = bytesToHex(claim.signer)
+      if (!this.#authorityAt(log).queryCan(vString(signerHex), vString('write'), vString(logId)).allowed) {
+        throw new Error('CHECKPOINT_CLAIM_UNAUTHORIZED')
+      }
     }
-    const claim = signClaim({
-      derivation: drv,
-      outputRoot: params.stateRoot,
-      height: params.height,
-      signerPublicKey: signer.publicKey,
-      signingSeed: signer.signingSeed,
-    })
     const cp: LadderCheckpoint = { height: params.height, stateRoot: params.stateRoot, claim }
     dom.ladder.add(cp)
     this.retainRoot(logId, params.stateRoot)
@@ -1768,33 +1968,41 @@ export class RedesignHostService {
     logId: string,
     domain: string,
     afterPosition: number,
-    options?: { readonly principalHex?: string; readonly limit?: number },
+    options?: {
+      /** Required for a non-public domain: a signed `pull` request by a reader of the log. */
+      readonly reader?: SignedHostRequest<{ readonly domain: string }>
+      readonly limit?: number
+    },
   ): {
     readonly entries: readonly StoredLogEntry[]
     readonly nextPosition: number
-    readonly statements: readonly SettlementStatement[]
+    readonly statements: readonly DomainSettlementStatement[]
     readonly deltaRoots: readonly string[]
-    readonly authorityStatement: SettlementStatement
+    readonly authorityStatement: DomainSettlementStatement
     readonly authorityRoot: string
   } {
     const log = this.#getLog(logId)
     const dom = log.domains.get(domain)
     if (!dom) throw new Error(`UNKNOWN_DOMAIN:${domain}`)
 
-    if (dom.spec.label !== 'public' && options?.principalHex !== undefined) {
-      const authEval = this.#authorityAt(log)
-      if (!authEval.queryCan(vString(options.principalHex), vString('read'), vString(logId)).allowed) {
-        throw new Error('PULL_UNAUTHORIZED')
-      }
+    if (dom.spec.label !== 'public') {
+      if (options?.reader === undefined || options.reader.body.domain !== domain) throw new Error('PULL_UNAUTHORIZED')
+      const checked = this.#checkRequest(log, options.reader, 'pull', 'read')
+      if (!checked.ok) throw new Error('PULL_UNAUTHORIZED', { cause: checked.reason })
     }
 
-    let entries = dom.entries.filter(e => e.position > afterPosition)
-    if (options?.limit !== undefined && entries.length > options.limit) {
-      entries = entries.slice(0, options.limit)
-    }
+    const entries = sliceEntriesAfter(dom.entries, afterPosition, options?.limit)
     const nextPosition = entries.length > 0 ? entries[entries.length - 1]!.position : afterPosition
-    const heights = new Set(entries.map(e => e.statementHeight))
-    const statements = dom.statements.filter(s => heights.has(s.height))
+    const seenHeights = new Set<number>()
+    const statements: DomainSettlementStatement[] = []
+    for (let i = 0; i < entries.length; i++) {
+      const h = entries[i]!.statementHeight
+      if (!seenHeights.has(h)) {
+        seenHeights.add(h)
+        const s = findStatementByHeight(dom.statements, h)
+        if (s !== undefined) statements.push(s)
+      }
+    }
     const deltaRoots = statements.map(s => s.delta)
     const authDom = log.domains.get('authority')!
     const authorityStatement = authDom.statements[authDom.statements.length - 1]!
@@ -1849,14 +2057,22 @@ export class RedesignHostService {
 
   // --- Notifications & Subscriptions (§9) ---
 
-  registerSubscription(params: {
-    readonly logId: string
-    readonly subscriberHex: string
-    readonly group: string
-    readonly opaqueTags: readonly string[]
-    readonly layer1Wakeups?: boolean
-  }): NoticeSubscription {
-    const log = this.#getLog(params.logId)
+  /**
+   * Subscribe the request's signer to notices of one group. A reader of the log may subscribe to
+   * its groups; anyone may follow a published export (`export:<view>`), which is public.
+   */
+  registerSubscription(
+    request: SignedHostRequest<{
+      readonly group: string
+      readonly opaqueTags: readonly string[]
+      readonly layer1Wakeups?: boolean
+    }>,
+  ): NoticeSubscription {
+    const log = this.#getLog(request.logId)
+    const isExport = request.body.group.startsWith('export:')
+    const checked = this.#checkRequest(log, request, 'subscribe', isExport ? null : 'read')
+    if (!checked.ok) throw new Error(checked.reason)
+    const params = { logId: request.logId, subscriberHex: checked.signerHex, ...request.body }
     const subscriptionId = `sub-${++this.#subSeq}`
     const hardened = log.genesis.trustAxes.metadata === 'hardened'
     const sub: NoticeSubscription = {
@@ -1871,10 +2087,17 @@ export class RedesignHostService {
     return sub
   }
 
-  updateSubscriptionTags(logId: string, subscriptionId: string, opaqueTags: readonly string[]): void {
-    const log = this.#getLog(logId)
+  /** Replace a subscription's tags; only its subscriber may. */
+  updateSubscriptionTags(
+    request: SignedHostRequest<{ readonly subscriptionId: string; readonly opaqueTags: readonly string[] }>,
+  ): void {
+    const log = this.#getLog(request.logId)
+    const checked = this.#checkRequest(log, request, 'update_subscription', null)
+    if (!checked.ok) throw new Error(checked.reason)
+    const { subscriptionId, opaqueTags } = request.body
     const existing = log.subscriptions.get(subscriptionId)
     if (!existing) throw new Error(`SUBSCRIPTION_NOT_FOUND:${subscriptionId}`)
+    if (existing.subscriberHex !== checked.signerHex) throw new Error('SUBSCRIPTION_NOT_YOURS')
     const hardened = log.genesis.trustAxes.metadata === 'hardened'
     log.subscriptions.set(subscriptionId, {
       ...existing,
@@ -1942,21 +2165,19 @@ export class RedesignHostService {
     }
   }
 
-  deliverNotices(
-    subscriberHex: string,
-    options?: { readonly logId?: string; readonly consume?: boolean },
-  ): readonly DeliveredNotice[] {
+  /** Hand the request's signer the notices queued for it from one log (and drop them, by default). */
+  deliverNotices(request: SignedHostRequest<{ readonly consume?: boolean }>): readonly DeliveredNotice[] {
+    const log = this.#getLog(request.logId)
+    const checked = this.#checkRequest(log, request, 'deliver_notices', null)
+    if (!checked.ok) throw new Error(checked.reason)
+    const subscriberHex = checked.signerHex
     const queue = this.#noticesBySubscriber.get(subscriberHex) ?? []
-    const matched = options?.logId !== undefined ? queue.filter(n => n.logId === options.logId) : [...queue]
-    if (options?.consume !== false) {
-      if (options?.logId !== undefined) {
-        this.#noticesBySubscriber.set(
-          subscriberHex,
-          queue.filter(n => n.logId !== options.logId),
-        )
-      } else {
-        this.#noticesBySubscriber.set(subscriberHex, [])
-      }
+    const matched = queue.filter(n => n.logId === request.logId)
+    if (request.body.consume !== false) {
+      this.#noticesBySubscriber.set(
+        subscriberHex,
+        queue.filter(n => n.logId !== request.logId),
+      )
     }
     return matched
   }
@@ -1967,61 +2188,65 @@ export class RedesignHostService {
     return evalRes.queryCan(vString(senderHex), vString('notify'), vString(group)).allowed
   }
 
+  /**
+   * Report a notice whose tags do not match its pinned notification view, as a signed authority
+   * fact by `reporter` (signed on the caller's side). K confirmed reports revoke the sender's
+   * `notify` (§9.2).
+   */
   async reportBadNotice(
     logId: string,
     params: {
+      readonly reporter: { readonly publicKey: Uint8Array; readonly signingSeed: Uint8Array }
       readonly group: string
       readonly senderHex: string
       readonly factHash: string
-      readonly reporterHex: string
       readonly viewHash: string
+      readonly nowMs?: number
     },
   ): Promise<{ readonly confirmedCount: number; readonly notifyRevoked: boolean }> {
-    const log = this.#getLog(logId)
-    const already = log.badNoticeReports.some(
-      r =>
-        r.group === params.group &&
-        r.sender === params.senderHex &&
-        r.factId === params.factHash &&
-        r.reporter === params.reporterHex,
-    )
-    if (!already) {
-      log.badNoticeReports.push({
-        group: params.group,
-        sender: params.senderHex,
-        factId: params.factHash,
-        reporter: params.reporterHex,
-      })
-    }
-    return this.#inspectBadNoticeStatus(log, params.group, params.senderHex)
+    return this.#badNoticeFact(logId, params.reporter, params.nowMs, {
+      relation: 'bad_notice',
+      group: params.group,
+      senderHex: params.senderHex,
+      factHash: params.factHash,
+      viewHash: params.viewHash,
+    })
   }
 
+  /** Confirm a reported bad notice after recomputing it, as a signed authority fact. */
   async confirmBadNotice(
     logId: string,
     params: {
+      readonly confirmer: { readonly publicKey: Uint8Array; readonly signingSeed: Uint8Array }
       readonly group: string
       readonly senderHex: string
       readonly factHash: string
-      readonly confirmerHex: string
+      readonly nowMs?: number
     },
   ): Promise<{ readonly confirmedCount: number; readonly notifyRevoked: boolean }> {
+    return this.#badNoticeFact(logId, params.confirmer, params.nowMs, {
+      relation: 'bad_notice_confirm',
+      group: params.group,
+      senderHex: params.senderHex,
+      factHash: params.factHash,
+    })
+  }
+
+  async #badNoticeFact(
+    logId: string,
+    signer: { readonly publicKey: Uint8Array; readonly signingSeed: Uint8Array },
+    nowMs: number | undefined,
+    assertion: AuthorityAssertion & { readonly relation: 'bad_notice' | 'bad_notice_confirm' },
+  ): Promise<{ readonly confirmedCount: number; readonly notifyRevoked: boolean }> {
     const log = this.#getLog(logId)
-    const already = log.badNoticeConfirms.some(
-      c =>
-        c.group === params.group &&
-        c.sender === params.senderHex &&
-        c.factId === params.factHash &&
-        c.confirmer === params.confirmerHex,
+    const at = nowMs ?? log.clockMs + 1
+    const res = await this.submitAuthorityFact(
+      logId,
+      createAuthorityFact({ logId, author: signer, authorTimeMs: at, assertions: [assertion] }),
+      { nowMs: at },
     )
-    if (!already) {
-      log.badNoticeConfirms.push({
-        group: params.group,
-        sender: params.senderHex,
-        factId: params.factHash,
-        confirmer: params.confirmerHex,
-      })
-    }
-    return this.#inspectBadNoticeStatus(log, params.group, params.senderHex)
+    if (!res.ok && res.code !== 'DUPLICATE_FACT') throw new Error(`${res.code}: ${res.reason}`)
+    return this.#inspectBadNoticeStatus(log, assertion.group, assertion.senderHex)
   }
 
   #inspectBadNoticeStatus(
@@ -2045,17 +2270,24 @@ export class RedesignHostService {
 
   // --- Cross-Log Exported Lookup Views & Push Delivery (§8.2) ---
 
+  /**
+   * Publish an exported lookup view of a domain (signed `publish_export` request by a principal
+   * holding `bind`; the source log's index principals in the default trust of §8.2).
+   */
   async publishExportedView(
     logId: string,
-    params: {
+    request: SignedHostRequest<{
       readonly domain: string
       readonly viewName: string
-      readonly entries: ReadonlyMap<string, Uint8Array>
+      readonly entries: readonly (readonly [string, Uint8Array])[]
       readonly keyMode?: ProllyKeyMode
-      readonly nowMs?: number
-    },
+    }>,
+    options?: { readonly nowMs?: number },
   ): Promise<PublishedExportView> {
     const log = this.#getLog(logId)
+    const checked = this.#checkRequest(log, request, 'publish_export', 'bind')
+    if (!checked.ok) throw new Error(checked.reason)
+    const params = { ...request.body, entries: new Map(request.body.entries), nowMs: options?.nowMs }
     const dom = log.domains.get(params.domain)
     if (!dom) throw new Error(`UNKNOWN_DOMAIN:${params.domain}`)
     const nowMs = params.nowMs ?? ++log.clockMs
@@ -2078,7 +2310,7 @@ export class RedesignHostService {
     const authDom = log.domains.get('authority')!
     const authStmt = authDom.statements[authDom.statements.length - 1]!
     const body: SettlementStatementBody = {
-      v: 3,
+      v: 1,
       log: logId,
       domain: params.domain,
       contract: dom.tracker.contract.contractId,
@@ -2098,15 +2330,15 @@ export class RedesignHostService {
       recoveryFence: dom.tracker.recoveryFence,
     }
     const sig = signStatement(body, this.identity.publicKey, this.identity.signingSeed)
-    const stmt: SettlementStatement = { ...body, signatures: [sig] }
+    const stmt: DomainSettlementStatement = { ...body, signatures: [sig] }
     const step = dom.tracker.applyStatement(stmt, { linkedAuthorityTimeMs: authStmt.time })
     if (step.status !== 'accepted') throw new Error(`EXPORT_STATEMENT_FAILED:${step.status}`)
     dom.statements.push(stmt)
 
     const statementHash = computeStatementHash(stmt)
     const drv: DerivationRecord = {
-      v: 3,
-      format: 'chronolog-drv/v3',
+      v: 1,
+      format: 'chronolog-drv/v1',
       kind: 'view',
       fnHash: bytesToHex(sha256Sync(utf8(`chronolog/export-view/v3:${params.viewName}`))),
       inputs: { logId, domain: params.domain, statementHash },
@@ -2190,6 +2422,8 @@ export class RedesignHostService {
   async activateForeignImport(
     targetLogId: string,
     params: {
+      /** Signs the `import` fact on the caller's side (needs `bind`). */
+      readonly activator: { readonly publicKey: Uint8Array; readonly signingSeed: Uint8Array }
       readonly alias: string
       readonly sourceLogId: string
       readonly height: number
@@ -2197,17 +2431,31 @@ export class RedesignHostService {
       readonly root: string
       readonly nowMs?: number
     },
-  ): Promise<SettlementStatement> {
+  ): Promise<DomainSettlementStatement> {
     const log = this.#getLog(targetLogId)
-    const nowMs = params.nowMs ?? ++log.clockMs
-    log.clockMs = Math.max(log.clockMs, nowMs)
-    log.activeForeignImports.set(params.alias, {
-      height: params.height,
-      statementHash: params.statementHash,
-      root: params.root,
-    })
-    const res = await this.#commitAuthorityHeight(log, nowMs, [])
-    return res.statement
+    const nowMs = params.nowMs ?? log.clockMs + 1
+    const res = await this.submitAuthorityFact(
+      targetLogId,
+      createAuthorityFact({
+        logId: targetLogId,
+        author: params.activator,
+        authorTimeMs: nowMs,
+        assertions: [
+          {
+            relation: 'import',
+            alias: params.alias,
+            sourceLogId: params.sourceLogId,
+            height: params.height,
+            statementHash: params.statementHash,
+            root: params.root,
+          },
+        ],
+      }),
+      { nowMs },
+    )
+    if (!res.ok) throw new Error(`${res.code}: ${res.reason}`)
+    const statements = log.domains.get(AUTHORITY_DOMAIN)!.statements
+    return statements[statements.length - 1]!
   }
 
   // --- Per-Log Reference-Counted CAS Retention (§8.4) ---
@@ -2303,13 +2551,17 @@ export class RedesignHostService {
    * Shared CAS roots retained by a persistent child fork under its own `childLogId` quota
    * stay completely intact and readable (§8.4)!
    */
-  async deleteLog(logId: string): Promise<{
+  /** Delete a log and release its retention (signed `delete_log` request by an owner). */
+  async deleteLog(request: SignedHostRequest<Record<string, never>>): Promise<{
     readonly deletedLogId: string
     readonly releasedRoots: readonly string[]
     readonly preservedSharedRoots: readonly string[]
     readonly sweptNodes: number
   }> {
+    const logId = request.logId
     const log = this.#getLog(logId)
+    const checked = this.#checkRequest(log, request, 'delete_log', 'admin')
+    if (!checked.ok) throw new Error(checked.reason)
     log.deleted = true
     const { releasedRoots, stillReferencedRoots } = this.releaseLogRetention(logId)
     const { sweptNodes } = await this.sweepUnretainedRoots()
@@ -2330,13 +2582,13 @@ export class RedesignHostService {
 }
 
 // ---------------------------------------------------------------------------
-// 4. RedesignSession (Client / Agent Session over RedesignHostService & P2P)
+// 4. LogSession (Client / Agent Session over LogService & P2P)
 // ---------------------------------------------------------------------------
 
-export interface RedesignSessionOptions {
+export interface LogSessionOptions {
   readonly logId: string
-  readonly identity: RedesignPrincipalIdentity
-  readonly host?: RedesignHostService
+  readonly identity: LogPrincipalIdentity
+  readonly host?: LogService
   readonly domains: readonly DomainSpec[]
   readonly programs?: readonly DomainProgram[]
   readonly initialBindings?: readonly { readonly domain: string; readonly topic: string; readonly programHash: string; readonly initialState?: unknown }[]
@@ -2359,7 +2611,7 @@ export interface ProcessedNoticeReport {
 }
 
 export interface ForeignExportSubscription {
-  readonly sourceHost: RedesignHostService
+  readonly sourceHost: LogService
   readonly sourceLogId: string
   readonly sourceDomain: string
   readonly viewName: string
@@ -2400,7 +2652,7 @@ export interface SessionForkResult {
   readonly descriptor: ForkDescriptor
   readonly engine: DomainFoldEngine
   readonly childLogId?: string
-  readonly childGenesis?: RedesignLogGenesis
+  readonly childGenesis?: DomainLogGenesis
   readonly inheritedGroupKeys?: ReadonlyMap<string, ReadonlyMap<number, Uint8Array>>
   readonly cleanForkResult?: CleanForkReconstructionResult
 }
@@ -2419,6 +2671,7 @@ interface PendingOutboxItem {
 
 interface SettledCommandRecord {
   readonly height: number
+  readonly factId: string
   readonly fact: SignedFact
   readonly statementTimeMs: number
   readonly links: CommittedDependencyLinks
@@ -2436,10 +2689,10 @@ function compareFactOrder(a: SignedFact, b: SignedFact): number {
   return ia < ib ? -1 : ia > ib ? 1 : 0
 }
 
-export class RedesignSession {
+export class LogSession {
   readonly logId: string
-  readonly identity: RedesignPrincipalIdentity
-  readonly host: RedesignHostService | null
+  readonly identity: LogPrincipalIdentity
+  readonly host: LogService | null
   readonly trustAxes: TrustAxesConfig
 
   readonly #domainSpecs = new Map<string, DomainSpec>()
@@ -2450,6 +2703,7 @@ export class RedesignSession {
   readonly #cursors = new Map<string, number>() // domain -> last sequenced position
   readonly #knownFacts = new Map<string, Map<string, SignedFact>>() // domain -> factId -> SignedFact
   readonly #settledHistory = new Map<string, SettledCommandRecord[]>() // domain -> ordered settled commands with exact links
+  readonly #settledFactIds = new Map<string, Set<string>>() // domain -> O(1) settled factId set
   readonly #pendingOutbox: PendingOutboxItem[] = []
   readonly #notificationViews = new Map<string, NotificationViewSpec>()
   #activeNotificationView: NotificationViewSpec | null = null
@@ -2463,7 +2717,7 @@ export class RedesignSession {
   #lastBootResponse: BootResponse | null = null
   #authorityChecker: ((principalHex: string, action: string, resource: string, foreignImports?: Readonly<Record<string, ForeignImportCutRef>>) => boolean) | null = null
 
-  constructor(options: RedesignSessionOptions) {
+  constructor(options: LogSessionOptions) {
     this.logId = options.logId
     this.identity = options.identity
     this.host = options.host ?? null
@@ -2489,6 +2743,7 @@ export class RedesignSession {
       this.#cursors.set(spec.domain, 0)
       this.#knownFacts.set(spec.domain, new Map())
       this.#settledHistory.set(spec.domain, [])
+      this.#settledFactIds.set(spec.domain, new Set())
     }
 
     for (const b of options.initialBindings ?? []) {
@@ -2622,11 +2877,19 @@ export class RedesignSession {
       }
     }
 
-    // Ingest delta entries returned directly in RTT #1!
+    // Ingest delta entries returned directly in RTT #1, rebuilding each domain engine ONCE!
     for (const [dName, entries] of Object.entries(response.deltaEntries)) {
       if (!this.#domainSpecs.has(dName)) continue
+      if (entries.length === 0) continue
+      const stmt = response.domainStatements[dName]
+      let ingestedAny = false
       for (const entry of entries) {
-        await this.#ingestStoredEntry(dName, entry, response.domainStatements[dName])
+        if (await this.#ingestStoredEntry(dName, entry, stmt, true)) {
+          ingestedAny = true
+        }
+      }
+      if (ingestedAny || stmt !== undefined) {
+        this.#rebuildDomainEngine(dName)
       }
     }
 
@@ -2699,6 +2962,11 @@ export class RedesignSession {
     }
   }
 
+  /** Sign a service request as this session's principal. */
+  #request<B>(action: HostRequestAction, logId: string, body: B): SignedHostRequest<B> {
+    return signHostRequest({ action, logId, body, issuedAtMs: Date.now(), signer: this.identity })
+  }
+
   #makeAuthorityOracle(foreignImports?: Readonly<Record<string, ForeignImportCutRef>>): AuthorityOracle {
     return {
       can: (principalHex, action, resource) => {
@@ -2742,7 +3010,7 @@ export class RedesignSession {
 
     const fact = signFact(
       {
-        v: 3,
+        v: 1,
         author: this.identity.publicKey,
         authorTime: nowMs,
         target: params.target ?? { kind: 'log', logId: this.logId },
@@ -2897,12 +3165,22 @@ export class RedesignSession {
       const cursor = this.#cursors.get(dName) ?? 0
       try {
         const pulled = this.host.pullAfter(this.logId, dName, cursor, {
-          principalHex: this.identity.publicKeyHex,
+          reader: this.#request('pull', this.logId, { domain: dName }),
         })
         const stmtByHeight = new Map(pulled.statements.map(s => [s.height, s]))
+        let domainTouched = false
         for (const entry of pulled.entries) {
-          const ingested = await this.#ingestStoredEntry(dName, entry, stmtByHeight.get(entry.statementHeight))
+          const ingested = await this.#ingestStoredEntry(
+            dName,
+            entry,
+            stmtByHeight.get(entry.statementHeight),
+            true,
+          )
           if (ingested) pulledCount += 1
+          domainTouched = true
+        }
+        if (domainTouched) {
+          this.#rebuildDomainEngine(dName)
         }
         this.#cursors.set(dName, pulled.nextPosition)
       } catch (err) {
@@ -2960,7 +3238,8 @@ export class RedesignSession {
   async #ingestStoredEntry(
     domain: string,
     entry: StoredLogEntry,
-    statement?: SettlementStatement,
+    statement?: DomainSettlementStatement,
+    deferRebuild = false,
   ): Promise<boolean> {
     const known = this.#knownFacts.get(domain)!
     let fact: SignedFact | null = null
@@ -2981,27 +3260,40 @@ export class RedesignSession {
       fact = await decryptFactFromGroup(env, keyInfo.key)
     }
     if (!fact) return false
-    const factId = computeFactId(fact)
+    const factId = entry.publicFact !== undefined && entry.factId ? entry.factId : computeFactId(fact)
     const isNew = !known.has(factId)
     known.set(factId, fact)
     if (statement !== undefined) {
-      this.#recordSettledCommand(domain, fact, statement)
+      this.#recordSettledCommand(domain, fact, statement, factId)
     }
-    this.#rebuildDomainEngine(domain)
+    if (!deferRebuild) {
+      this.#rebuildDomainEngine(domain)
+    }
     return isNew
   }
 
-  #recordSettledCommand(domain: string, fact: SignedFact, statement: SettlementStatement): void {
+  #recordSettledCommand(
+    domain: string,
+    fact: SignedFact,
+    statement: DomainSettlementStatement,
+    knownFactId?: string,
+  ): void {
     const history = this.#settledHistory.get(domain)!
-    const factId = computeFactId(fact)
-    if (history.some(r => computeFactId(r.fact) === factId)) return
+    const idSet = this.#settledFactIds.get(domain)!
+    const factId = knownFactId ?? computeFactId(fact)
+    if (idSet.has(factId)) return
+    idSet.add(factId)
+    const needsSort = history.length > 0 && history[history.length - 1]!.height > statement.height
     history.push({
       height: statement.height,
+      factId,
       fact,
       statementTimeMs: statement.time,
       links: statement.links,
     })
-    history.sort((a, b) => a.height - b.height)
+    if (needsSort) {
+      history.sort((a, b) => a.height - b.height)
+    }
   }
 
   #rebuildDomainEngine(domain: string): void {
@@ -3020,9 +3312,9 @@ export class RedesignSession {
     }
 
     const settled = this.#settledHistory.get(domain) ?? []
-    const settledIds = new Set<string>()
-    for (const rec of settled) {
-      settledIds.add(computeFactId(rec.fact))
+    const settledIds = this.#settledFactIds.get(domain) ?? new Set<string>()
+    for (let i = 0; i < settled.length; i++) {
+      const rec = settled[i]!
       // Replay each settled command strictly against its exact committed `links.foreignImports` cut!
       engine.applyBatch({
         facts: [rec.fact],
@@ -3036,10 +3328,12 @@ export class RedesignSession {
 
     // Apply any remaining provisional (unsequenced / P2P) facts in canonical authored order
     const known = this.#knownFacts.get(domain)!
-    const provisional = [...known.values()]
-      .filter(f => !settledIds.has(computeFactId(f)))
-      .sort(compareFactOrder)
+    const provisional: SignedFact[] = []
+    for (const [id, f] of known.entries()) {
+      if (!settledIds.has(id)) provisional.push(f)
+    }
     if (provisional.length > 0) {
+      provisional.sort(compareFactOrder)
       const latestForeign = Object.fromEntries(this.#latestForeignCut.entries())
       engine.applyBatch({
         facts: provisional,
@@ -3093,7 +3387,7 @@ export class RedesignSession {
 
   /** Multi-round content-intrinsic Negentropy reconciliation directly between two peers (§11.1). */
   async reconcileWithPeer(
-    peer: RedesignSession,
+    peer: LogSession,
     domain: string,
   ): Promise<{ readonly rounds: number; readonly sentToPeer: number; readonly receivedFromPeer: number }> {
     const localRec = new NegentropyReconciler(this.exportNegentropyItems(domain))
@@ -3129,7 +3423,7 @@ export class RedesignSession {
     return { rounds, sentToPeer, receivedFromPeer }
   }
 
-  /** Reconcile unsequenced set with `RedesignHostService.reconcileUnsequenced` using content-intrinsic keys. */
+  /** Reconcile unsequenced set with `LogService.reconcileUnsequenced` using content-intrinsic keys. */
   async reconcileWithHost(
     domain: string,
   ): Promise<{ readonly rounds: number; readonly downloaded: number; readonly hostMissingIds: readonly string[] }> {
@@ -3155,7 +3449,10 @@ export class RedesignSession {
     const missingEntries = this.host.getEntriesByFactIds(this.logId, domain, [...needFromHost])
     let downloaded = 0
     for (const entry of missingEntries) {
-      if (await this.#ingestStoredEntry(domain, entry)) downloaded += 1
+      if (await this.#ingestStoredEntry(domain, entry, undefined, true)) downloaded += 1
+    }
+    if (downloaded > 0) {
+      this.#rebuildDomainEngine(domain)
     }
     return { rounds, downloaded, hostMissingIds: [...hostNeeds] }
   }
@@ -3175,7 +3472,9 @@ export class RedesignSession {
         : []
     const existing = this.#subscriptionsByGroup.get(params.group)
     if (existing !== undefined) {
-      this.host.updateSubscriptionTags(this.logId, existing.subscriptionId, opaqueTags)
+      this.host.updateSubscriptionTags(
+        this.#request('update_subscription', this.logId, { subscriptionId: existing.subscriptionId, opaqueTags }),
+      )
       this.#subscriptionsByGroup.set(params.group, {
         subscriptionId: existing.subscriptionId,
         selectors: [...params.selectors],
@@ -3190,13 +3489,13 @@ export class RedesignSession {
         layer1Wakeups: params.layer1Wakeups ?? existing.layer1Wakeups,
       }
     }
-    const sub = this.host.registerSubscription({
-      logId: this.logId,
-      subscriberHex: this.identity.publicKeyHex,
-      group: params.group,
-      opaqueTags,
-      ...(params.layer1Wakeups !== undefined ? { layer1Wakeups: params.layer1Wakeups } : {}),
-    })
+    const sub = this.host.registerSubscription(
+      this.#request('subscribe', this.logId, {
+        group: params.group,
+        opaqueTags,
+        ...(params.layer1Wakeups !== undefined ? { layer1Wakeups: params.layer1Wakeups } : {}),
+      }),
+    )
     this.#subscriptionsByGroup.set(params.group, {
       subscriptionId: sub.subscriptionId,
       selectors: [...params.selectors],
@@ -3216,7 +3515,7 @@ export class RedesignSession {
    */
   async pollAndVerifyNotices(options?: { readonly domain?: string; readonly confirmExisting?: boolean }): Promise<ProcessedNoticeReport> {
     if (!this.host) throw new Error('SESSION_NO_HOST')
-    const notices = this.host.deliverNotices(this.identity.publicKeyHex, { logId: this.logId, consume: true })
+    const notices = this.host.deliverNotices(this.#request('deliver_notices', this.logId, { consume: true }))
     const targetDomain = options?.domain ?? [...this.#domainSpecs.keys()][0]!
 
     let epochRotationsHandled = 0
@@ -3236,7 +3535,12 @@ export class RedesignSession {
             if (subMeta && this.trustAxes.metadata !== 'hardened') {
               const notifyKey = deriveNotifyKey(newKey, notice.group, notice.newEpoch)
               const refreshedTags = subMeta.selectors.map(s => computeOpaqueNoticeTag(notifyKey, s))
-              this.host.updateSubscriptionTags(this.logId, subMeta.subscriptionId, refreshedTags)
+              this.host.updateSubscriptionTags(
+                this.#request('update_subscription', this.logId, {
+                  subscriptionId: subMeta.subscriptionId,
+                  opaqueTags: refreshedTags,
+                }),
+              )
             }
             epochRotationsHandled += 1
           }
@@ -3303,14 +3607,14 @@ export class RedesignSession {
             group: notice.group,
             senderHex: notice.senderHex,
             factHash: notice.factHash,
-            confirmerHex: this.identity.publicKeyHex,
+            confirmer: this.identity,
           })
         } else {
           await this.host.reportBadNotice(this.logId, {
             group: notice.group,
             senderHex: notice.senderHex,
             factHash: notice.factHash,
-            reporterHex: this.identity.publicKeyHex,
+            reporter: this.identity,
             viewHash: header.viewHash,
           })
         }
@@ -3328,20 +3632,20 @@ export class RedesignSession {
   // --- Cross-Log Export/Import Push Delivery with Exact Committed Dependency Cuts (§8.2) ---
 
   subscribeToForeignExport(params: {
-    readonly sourceHost: RedesignHostService
+    readonly sourceHost: LogService
     readonly sourceLogId: string
     readonly sourceDomain: string
     readonly viewName: string
     readonly localAlias: string
     readonly trustedClaimers?: ReadonlySet<string>
   }): ForeignExportSubscription {
-    const sub = params.sourceHost.registerSubscription({
-      logId: params.sourceLogId,
-      subscriberHex: this.identity.publicKeyHex,
-      group: `export:${params.viewName}`,
-      opaqueTags: [],
-      layer1Wakeups: true,
-    })
+    const sub = params.sourceHost.registerSubscription(
+      this.#request('subscribe', params.sourceLogId, {
+        group: `export:${params.viewName}`,
+        opaqueTags: [],
+        layer1Wakeups: true,
+      }),
+    )
     const record: ForeignExportSubscription = {
       sourceHost: params.sourceHost,
       sourceLogId: params.sourceLogId,
@@ -3371,10 +3675,7 @@ export class RedesignSession {
     const sub = this.#foreignSubscriptions.get(localAlias)
     if (!sub) throw new Error(`FOREIGN_SUBSCRIPTION_NOT_FOUND:${localAlias}`)
 
-    const wakeups = sub.sourceHost.deliverNotices(this.identity.publicKeyHex, {
-      logId: sub.sourceLogId,
-      consume: true,
-    })
+    const wakeups = sub.sourceHost.deliverNotices(this.#request('deliver_notices', sub.sourceLogId, { consume: true }))
     const latestPos = wakeups.length > 0 ? wakeups[wakeups.length - 1]!.position : undefined
 
     const bundle = await sub.sourceHost.proveExportedViewLookup(
@@ -3411,6 +3712,7 @@ export class RedesignSession {
     })
 
     const targetStmt = await this.host.activateForeignImport(this.logId, {
+      activator: this.identity,
       alias: localAlias,
       sourceLogId: sub.sourceLogId,
       height: bundle.height,
@@ -3553,8 +3855,8 @@ export class RedesignSession {
       )
     } else {
       const drv: DerivationRecord = {
-        v: 3,
-        format: 'chronolog-drv/v3',
+        v: 1,
+        format: 'chronolog-drv/v1',
         kind: 'fork-bootstrap',
         fnHash: bytesToHex(sha256Sync(utf8('chronolog/fork-bootstrap/v3'))),
         inputs: { parentLogId: this.logId, parentStateRoot: sharedStateRoot },
@@ -3574,7 +3876,7 @@ export class RedesignSession {
       }
     }
 
-    let childGenesis: RedesignLogGenesis | undefined
+    let childGenesis: DomainLogGenesis | undefined
     if (this.host && (options.lifetime === 'persistent' || options.lifetime === 'ephemeral')) {
       childGenesis = await this.host.createLog({
         creator: this.identity,
@@ -3586,6 +3888,15 @@ export class RedesignSession {
           forkMode,
           ...(forkMode === 'full-history' ? { inheritedGroups: [...inheritedGroupKeys.keys()] } : {}),
         },
+        // A full-history fork continues each inherited group at its parent's latest epoch
+        ...(forkMode === 'full-history' && inheritedGroupKeys.size > 0
+          ? {
+              initialGroups: [...inheritedGroupKeys].map(([group, byEpoch]) => {
+                const epoch = Math.max(...byEpoch.keys())
+                return { group, epoch, keyCommitment: epochKeyCommitment(byEpoch.get(epoch)!) }
+              }),
+            }
+          : {}),
       })
       // Retention follows references, not logs (§8.4): child retains the shared root under its own childLogId!
       this.host.retainRoot(

@@ -3,7 +3,7 @@ import {
   computeStatementHash,
   verifyStatementSignature,
   type CommittedDependencyLinks,
-  type SettlementStatement,
+  type DomainSettlementStatement,
 } from './codec.js'
 
 export type ContractKind = 'sequencer' | 'committee-raft' | 'committee-tendermint' | 'notary' | 'none'
@@ -178,7 +178,7 @@ export class DomainSettlementTracker {
   }
 
   applyStatement(
-    stmt: SettlementStatement,
+    stmt: DomainSettlementStatement,
     options?: {
       readonly linkedAuthorityTimeMs?: number
       readonly successorContract?: SettlementContract

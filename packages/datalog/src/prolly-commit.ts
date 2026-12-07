@@ -1,18 +1,22 @@
 import {
   DEFAULT_DECODE_LIMITS,
   assertCanonicalCbor,
+  bytesToHex,
   encodeCanonicalCbor,
+  equalBytes,
   utf8,
 } from '@chronolog/canonical'
 import type { CborMapKey, CborValue } from '@chronolog/canonical'
 import {
   buildProllyTree,
   getProllyEntry,
+  mutateProllyTree,
 } from '@chronolog/prolly'
 import type {
   ProllyChunkerConfig,
   ProllyEntry,
   ProllyKeyMode,
+  ProllyMutation,
   ProllyTreeOptions,
 } from '@chronolog/prolly'
 import {
@@ -333,6 +337,72 @@ function selectRelationsToCommit(
 // Public API: commitAuthorityToProlly
 // ---------------------------------------------------------------------------
 
+function encodeRelationBuckets(
+  rawTuples: readonly DatalogTuple[],
+  spec: {
+    readonly keyMode: ProllyKeyMode
+    readonly domain: string
+    readonly keyColumns: readonly number[]
+  },
+): {
+  readonly buckets: Map<string, { readonly keyBytes: Uint8Array; readonly valueBytes: Uint8Array }>
+  readonly tupleCount: number
+} {
+  // Fast path: when every column is in keyColumns in order [0..arity-1], each unique tuple IS its own bucket.
+  const firstTuple = rawTuples[0]
+  const isFullKey =
+    firstTuple !== undefined &&
+    spec.keyColumns.length === firstTuple.length &&
+    spec.keyColumns.every((c, idx) => c === idx)
+
+  if (isFullKey) {
+    const buckets = new Map<string, { readonly keyBytes: Uint8Array; readonly valueBytes: Uint8Array }>()
+    for (let i = 0; i < rawTuples.length; i += 1) {
+      const t = rawTuples[i]!
+      const keyBytes = encodeTuple(t)
+      const keyHex = bytesToHex(keyBytes)
+      if (!buckets.has(keyHex)) {
+        // Canonical CBOR of [t] (1-element array of already-encoded tuple) is `0x81 || keyBytes`!
+        const valueBytes = new Uint8Array(1 + keyBytes.length)
+        valueBytes[0] = 0x81
+        valueBytes.set(keyBytes, 1)
+        buckets.set(keyHex, { keyBytes, valueBytes })
+      }
+    }
+    return { buckets, tupleCount: buckets.size }
+  }
+
+  // General path: deduplicate tuples and group by declared proof_key columns.
+  const uniqueMap = new Map<string, DatalogTuple>()
+  for (const t of rawTuples) {
+    uniqueMap.set(tupleKeyHex(t), t)
+  }
+  const sortedTuples = Array.from(uniqueMap.values()).sort(compareTuples)
+
+  const grouped = new Map<string, { readonly keyBytes: Uint8Array; readonly tuples: DatalogTuple[] }>()
+  for (const t of sortedTuples) {
+    const keyVals = extractKeyValues(t, spec.keyColumns)
+    const keyBytes = encodeTuple(keyVals)
+    const keyHex = bytesToHex(keyBytes)
+    let bucket = grouped.get(keyHex)
+    if (bucket === undefined) {
+      bucket = { keyBytes, tuples: [] }
+      grouped.set(keyHex, bucket)
+    }
+    bucket.tuples.push(t)
+  }
+
+  const buckets = new Map<string, { readonly keyBytes: Uint8Array; readonly valueBytes: Uint8Array }>()
+  for (const [keyHex, { keyBytes, tuples }] of grouped.entries()) {
+    if (tuples.length > 1) tuples.sort(compareTuples)
+    buckets.set(keyHex, {
+      keyBytes,
+      valueBytes: encodeTupleList(tuples),
+    })
+  }
+  return { buckets, tupleCount: sortedTuples.length }
+}
+
 /**
  * Commits all proof-relevant base and derived relations from ANY evaluator
  * (Reference Interpreter, SQL/DBSP+DRed, or Rust WASM Jet) into canonical
@@ -353,36 +423,12 @@ export async function commitAuthorityToProlly(
   for (const relName of committedRelations) {
     const info = analyzed.relations.get(relName)
     const rawTuples = getRelationTuples(relations, relName)
-
-    // Deduplicate and canonically sort tuples regardless of evaluator output order.
-    const uniqueMap = new Map<string, DatalogTuple>()
-    for (const t of rawTuples) {
-      uniqueMap.set(tupleKeyHex(t), t)
-    }
-    const sortedTuples = Array.from(uniqueMap.values()).sort(compareTuples)
-    const spec = resolveRelationKeySpec(relName, info, sortedTuples)
-
-    // Group tuples by their declared proof_key so exact-key absence proofs work cleanly.
-    const grouped = new Map<string, { readonly keyBytes: Uint8Array; readonly tuples: DatalogTuple[] }>()
-    for (const t of sortedTuples) {
-      const keyVals = extractKeyValues(t, spec.keyColumns)
-      const keyBytes = encodeTuple(keyVals)
-      const keyHex = tupleKeyHex(keyVals)
-      let bucket = grouped.get(keyHex)
-      if (bucket === undefined) {
-        bucket = { keyBytes, tuples: [] }
-        grouped.set(keyHex, bucket)
-      }
-      bucket.tuples.push(t)
-    }
+    const spec = resolveRelationKeySpec(relName, info, rawTuples)
+    const { buckets, tupleCount } = encodeRelationBuckets(rawTuples, spec)
 
     const prollyEntries: ProllyEntry[] = []
-    for (const { keyBytes, tuples } of grouped.values()) {
-      tuples.sort(compareTuples)
-      prollyEntries.push({
-        key: keyBytes,
-        value: encodeTupleList(tuples),
-      })
+    for (const { keyBytes, valueBytes } of buckets.values()) {
+      prollyEntries.push({ key: keyBytes, value: valueBytes })
     }
 
     const relRoot = await buildProllyTree(cas, prollyEntries, {
@@ -398,7 +444,7 @@ export async function commitAuthorityToProlly(
       keyMode: spec.keyMode,
       domain: spec.domain,
       keyColumns: spec.keyColumns,
-      tupleCount: sortedTuples.length,
+      tupleCount,
     }
     relationRoots[relName] = committed
 
@@ -409,7 +455,7 @@ export async function commitAuthorityToProlly(
         keyMode: spec.keyMode,
         domain: spec.domain,
         keyColumns: spec.keyColumns,
-        tupleCount: sortedTuples.length,
+        tupleCount,
       }),
     })
   }
@@ -432,6 +478,15 @@ export async function commitAuthorityToProlly(
 // Public API: AuthoritySnapshotStore (Historical `@ position` queries)
 // ---------------------------------------------------------------------------
 
+interface CachedRelationSnapshotState {
+  readonly root: string
+  readonly keyMode: ProllyKeyMode
+  readonly domain: string
+  readonly chunkerKey: string
+  readonly partition: string
+  readonly buckets: Map<string, { readonly keyBytes: Uint8Array; readonly valueBytes: Uint8Array }>
+}
+
 /**
  * Retains CAS-shared `authorityRoot @ height` snapshots so linked domain folds,
  * replays, and cross-log imports can query `can(principal, action, resource) @ position`
@@ -439,6 +494,7 @@ export async function commitAuthorityToProlly(
  */
 export class AuthoritySnapshotStore {
   private readonly snapshots = new Map<bigint, AuthorityHeightSnapshot>()
+  private readonly prevRelationState = new Map<string, CachedRelationSnapshotState>()
 
   constructor(private readonly cas: ProllyCasStore) {}
 
@@ -449,10 +505,118 @@ export class AuthoritySnapshotStore {
     options: CommitAuthorityOptions = {},
   ): Promise<AuthorityHeightSnapshot> {
     const h = typeof height === 'bigint' ? height : BigInt(height)
-    const commitment = await commitAuthorityToProlly(this.cas, program, relations, options)
+    const analyzed = resolveAnalyzed(program)
+    const committedRelations = selectRelationsToCommit(analyzed, relations, options)
+    const relationRoots: Record<string, CommittedRelationRoot> = {}
+    const manifestEntries: ProllyEntry[] = []
+    const chunkerKey = options.chunker !== undefined
+      ? `${options.chunker.targetSize ?? ''}:${options.chunker.minSize ?? ''}:${options.chunker.maxSize ?? ''}`
+      : 'default'
+    const partitionKey = options.partition ?? 'public'
+
+    for (const relName of committedRelations) {
+      const info = analyzed.relations.get(relName)
+      const rawTuples = getRelationTuples(relations, relName)
+      const spec = resolveRelationKeySpec(relName, info, rawTuples)
+      const { buckets, tupleCount } = encodeRelationBuckets(rawTuples, spec)
+
+      const prev = this.prevRelationState.get(relName)
+      let relRoot: string
+      if (
+        prev !== undefined &&
+        prev.keyMode === spec.keyMode &&
+        prev.domain === spec.domain &&
+        prev.chunkerKey === chunkerKey &&
+        prev.partition === partitionKey
+      ) {
+        // Prolly trees are strictly history-independent: incremental mutateProllyTree produces
+        // the bit-identical root hash while touching only O(diff log N) CAS nodes!
+        const mutations: ProllyMutation[] = []
+        for (const [k, nextBucket] of buckets.entries()) {
+          const oldBucket = prev.buckets.get(k)
+          if (oldBucket === undefined || !equalBytes(oldBucket.valueBytes, nextBucket.valueBytes)) {
+            mutations.push({ type: 'set', key: nextBucket.keyBytes, value: nextBucket.valueBytes })
+          }
+        }
+        for (const [k, oldBucket] of prev.buckets.entries()) {
+          if (!buckets.has(k)) {
+            mutations.push({ type: 'delete', key: oldBucket.keyBytes })
+          }
+        }
+        if (mutations.length === 0) {
+          relRoot = prev.root
+        } else if (mutations.length * 4 < buckets.size + prev.buckets.size) {
+          relRoot = await mutateProllyTree(this.cas, prev.root, mutations, {
+            ...(options.partition !== undefined ? { partition: options.partition } : {}),
+          })
+        } else {
+          const prollyEntries: ProllyEntry[] = []
+          for (const { keyBytes, valueBytes } of buckets.values()) {
+            prollyEntries.push({ key: keyBytes, value: valueBytes })
+          }
+          relRoot = await buildProllyTree(this.cas, prollyEntries, {
+            keyMode: spec.keyMode,
+            domain: spec.domain,
+            ...(options.chunker !== undefined ? { chunker: options.chunker } : {}),
+            ...(options.partition !== undefined ? { partition: options.partition } : {}),
+          })
+        }
+      } else {
+        const prollyEntries: ProllyEntry[] = []
+        for (const { keyBytes, valueBytes } of buckets.values()) {
+          prollyEntries.push({ key: keyBytes, value: valueBytes })
+        }
+        relRoot = await buildProllyTree(this.cas, prollyEntries, {
+          keyMode: spec.keyMode,
+          domain: spec.domain,
+          ...(options.chunker !== undefined ? { chunker: options.chunker } : {}),
+          ...(options.partition !== undefined ? { partition: options.partition } : {}),
+        })
+      }
+
+      this.prevRelationState.set(relName, {
+        root: relRoot,
+        keyMode: spec.keyMode,
+        domain: spec.domain,
+        chunkerKey,
+        partition: partitionKey,
+        buckets,
+      })
+
+      const committed: CommittedRelationRoot = {
+        relation: relName,
+        root: relRoot,
+        keyMode: spec.keyMode,
+        domain: spec.domain,
+        keyColumns: spec.keyColumns,
+        tupleCount,
+      }
+      relationRoots[relName] = committed
+
+      manifestEntries.push({
+        key: utf8(relName),
+        value: encodeRelationDescriptor({
+          root: relRoot,
+          keyMode: spec.keyMode,
+          domain: spec.domain,
+          keyColumns: spec.keyColumns,
+          tupleCount,
+        }),
+      })
+    }
+
+    const authorityRoot = await buildProllyTree(this.cas, manifestEntries, {
+      keyMode: 'order-keyed',
+      domain: AUTHORITY_ROOT_DOMAIN,
+      ...(options.chunker !== undefined ? { chunker: options.chunker } : {}),
+      ...(options.partition !== undefined ? { partition: options.partition } : {}),
+    })
+
     const snapshot: AuthorityHeightSnapshot = {
       height: h,
-      ...commitment,
+      authorityRoot,
+      relationRoots,
+      committedRelations,
     }
     this.snapshots.set(h, snapshot)
     return snapshot
@@ -492,14 +656,24 @@ export class AuthoritySnapshotStore {
       throw new Error(`No authority snapshot retained at height ${h.toString()}`)
     }
     const partition = options.partition ?? 'any'
-    const descBytes = await getProllyEntry(this.cas, snapshot.authorityRoot, utf8('can'), { partition })
-    if (descBytes === null) {
-      return { allowed: false, height: h, authorityRoot: snapshot.authorityRoot }
+    let canRoot: string
+    let canKeyColumns: readonly number[]
+    const cachedCan = snapshot.relationRoots['can']
+    if (cachedCan !== undefined) {
+      canRoot = cachedCan.root
+      canKeyColumns = cachedCan.keyColumns
+    } else {
+      const descBytes = await getProllyEntry(this.cas, snapshot.authorityRoot, utf8('can'), { partition })
+      if (descBytes === null) {
+        return { allowed: false, height: h, authorityRoot: snapshot.authorityRoot }
+      }
+      const desc = decodeRelationDescriptor(descBytes)
+      canRoot = desc.root
+      canKeyColumns = desc.keyColumns
     }
-    const desc = decodeRelationDescriptor(descBytes)
     const targetTuple: DatalogTuple = [principal, action, resource]
-    const keyVals = extractKeyValues(targetTuple, desc.keyColumns)
-    const valueBytes = await getProllyEntry(this.cas, desc.root, encodeTuple(keyVals), { partition })
+    const keyVals = extractKeyValues(targetTuple, canKeyColumns)
+    const valueBytes = await getProllyEntry(this.cas, canRoot, encodeTuple(keyVals), { partition })
     if (valueBytes === null) {
       return { allowed: false, height: h, authorityRoot: snapshot.authorityRoot }
     }
@@ -523,10 +697,16 @@ export class AuthoritySnapshotStore {
       throw new Error(`No authority snapshot retained at height ${h.toString()}`)
     }
     const partition = options.partition ?? 'any'
-    const descBytes = await getProllyEntry(this.cas, snapshot.authorityRoot, utf8(relation), { partition })
-    if (descBytes === null) return null
-    const desc = decodeRelationDescriptor(descBytes)
-    const valueBytes = await getProllyEntry(this.cas, desc.root, encodeTuple(keyValues), { partition })
+    let relRoot: string
+    const cachedRel = snapshot.relationRoots[relation]
+    if (cachedRel !== undefined) {
+      relRoot = cachedRel.root
+    } else {
+      const descBytes = await getProllyEntry(this.cas, snapshot.authorityRoot, utf8(relation), { partition })
+      if (descBytes === null) return null
+      relRoot = decodeRelationDescriptor(descBytes).root
+    }
+    const valueBytes = await getProllyEntry(this.cas, relRoot, encodeTuple(keyValues), { partition })
     if (valueBytes === null) return null
     return decodeTupleList(valueBytes)
   }

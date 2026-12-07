@@ -1,5 +1,11 @@
 import { bytesToHex, encodeCanonicalCbor, sha256Sync } from '@chronolog/canonical'
+import {
+  reconstructCleanForkDb,
+  type CleanForkReconstructionResult,
+  type CleanForkSqliteDriver,
+} from '@chronolog/derivations'
 import { assertValidPrivateReducersConfig, assertValidReducersConfig, encodeCanonicalJsonCbor, isControlTopic, isKeyGroupId, normalizeJsonValue, selfIdentifiedGroupOf, type ExecutionState, type JsonValue, type LogGenesis, type TopicBinding, controlFamilyGroupOf, controlFamilyOf, privateControlFamilyBinding } from '@chronolog/protocol'
+import { casRef, parseCasRef, type CasPartition, type ContentAddressedStore } from '@chronolog/records'
 
 /** Encrypted initial state of one fork partition. The immutable genesis commits this descriptor. */
 export interface ForkBootstrapGroup {
@@ -87,4 +93,53 @@ export function verifyForkInitialState(genesis: LogGenesis, state: ForkInitialSt
     if (forkStateHash(values, executionState[group]) !== descriptors[group]!.stateHash) throw new Error('FORK_BOOTSTRAP_STATE_MISMATCH')
   }
   return { topics: Object.assign({}, ...Object.values(groups)) as Readonly<Record<string, JsonValue>>, executionState }
+}
+
+export { reconstructCleanForkDb, type CleanForkReconstructionResult }
+
+/**
+ * Disclosure-scoped clean-fork SQLite-CAS reconstruction for topic values containing
+ * SQLite database CAS roots (`dbRoot` / `{ dbRoot: 'cas:sha256-...' }`). Rebuilds ONLY
+ * permitted live tables, rows, indexes, triggers, views, and FTS5 tables into a fresh
+ * empty SQLite-CAS database so deleted rows and FTS shadow traces never leak into a clean fork.
+ */
+export function reconstructCleanForkSqlTopics(options: {
+  readonly driver: CleanForkSqliteDriver
+  readonly cas: ContentAddressedStore
+  readonly targetCas?: ContentAddressedStore
+  readonly topics: Readonly<Record<string, JsonValue>>
+  readonly sourcePartition?: CasPartition
+  readonly targetPartition?: CasPartition
+  readonly permittedTablesByTopic?: Readonly<Record<string, ReadonlySet<string>>>
+}): {
+  readonly topics: Readonly<Record<string, JsonValue>>
+  readonly reconstructions: Readonly<Record<string, CleanForkReconstructionResult>>
+} {
+  const outTopics: Record<string, JsonValue> = {}
+  const reconstructions: Record<string, CleanForkReconstructionResult> = {}
+  for (const [topic, value] of Object.entries(options.topics)) {
+    if (
+      value !== null &&
+      typeof value === 'object' &&
+      !Array.isArray(value) &&
+      typeof (value as Readonly<Record<string, JsonValue>>).dbRoot === 'string' &&
+      /^cas:sha256-[0-9a-f]{64}$/u.test((value as Readonly<Record<string, JsonValue>>).dbRoot as string)
+    ) {
+      const rec = value as Readonly<Record<string, JsonValue>>
+      const res = reconstructCleanForkDb({
+        driver: options.driver,
+        cas: options.cas,
+        ...(options.targetCas !== undefined ? { targetCas: options.targetCas } : {}),
+        sourceDbRoot: parseCasRef(rec.dbRoot as string),
+        ...(options.sourcePartition !== undefined ? { sourcePartition: options.sourcePartition } : {}),
+        ...(options.targetPartition !== undefined ? { targetPartition: options.targetPartition } : {}),
+        ...(options.permittedTablesByTopic?.[topic] !== undefined ? { permittedTables: options.permittedTablesByTopic[topic] } : {}),
+      })
+      reconstructions[topic] = res
+      outTopics[topic] = { ...rec, dbRoot: casRef(res.cleanDbRoot) }
+    } else {
+      outTopics[topic] = value
+    }
+  }
+  return { topics: outTopics, reconstructions }
 }

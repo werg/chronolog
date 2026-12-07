@@ -1,6 +1,12 @@
 import { bytesToHex, decodeUtf8, hexToBytes, sha256Sync, utf8 } from '@chronolog/canonical'
 import { normalizeJsonValue, type JsonValue } from '@chronolog/protocol'
 import {
+  validateCostSchedule,
+  type CostSchedule,
+  type UsageCounterKind,
+  type UsageVector,
+} from '@chronolog/kernel'
+import {
   readBlobDagSync,
   type CasPartition,
   type ContentAddressedStore,
@@ -30,25 +36,78 @@ export class FuelMeter {
   #stuck = false
   #checks = 0
   readonly #deadlineMs: number
+  readonly #costSchedule: CostSchedule | null
+  #wasmOps = 0
+  #jsTicks = 0
+  #sqlSteps = 0
+  #pageReads = 0
+  #pageWrites = 0
+  #casBytes = 0
+  #bytesHashed = 0
+  #sigVerifies = 0
   /**
    * `deadlineMs` (unmetered consensus calls only): a LOCAL wall-clock watchdog. Past it the meter
    * latches as exhausted and `stuck` (every path stops as on exhaustion) and the sandbox throws
    * `ReducerStuckError` instead of returning: no outcome is recorded.
+   *
+   * `costSchedule`: optional sovereign on-log CostSchedule register parameterizing this native
+   * FuelMeter jet directly (zero runtime double-wrapping).
    */
-  constructor(readonly limit: number, options: { readonly deadlineMs?: number } = {}) {
+  constructor(
+    readonly limit: number,
+    options: { readonly deadlineMs?: number; readonly costSchedule?: CostSchedule } = {},
+  ) {
     if (!Number.isSafeInteger(limit) || limit <= 0) throw new Error('FUEL_LIMIT_INVALID')
+    if (options.costSchedule !== undefined) validateCostSchedule(options.costSchedule)
     this.#remaining = limit
     this.#deadlineMs = options.deadlineMs ?? Infinity
+    this.#costSchedule = options.costSchedule ?? null
   }
   get remaining(): number { return this.#remaining }
   get used(): number { return this.limit - this.#remaining }
   get exhausted(): boolean { return this.#exhausted }
+  get costSchedule(): CostSchedule | null { return this.#costSchedule }
   /** The local watchdog stopped this invocation (`ReducerStuckError`); never an outcome. */
   get stuck(): boolean { return this.#stuck }
   /** Wall-clock deadline of the local watchdog (Infinity when there is none). */
   get deadlineMs(): number { return this.#deadlineMs }
+  /** Exact deterministic resource UsageVector (preserved even after `vm:fuel_exhausted` rollback). */
+  usage(): UsageVector {
+    return {
+      wasmOps: this.#wasmOps,
+      jsTicks: this.#jsTicks,
+      sqlSteps: this.#sqlSteps,
+      pageReads: this.#pageReads,
+      pageWrites: this.#pageWrites,
+      casBytes: this.#casBytes,
+      bytesHashed: this.#bytesHashed,
+      sigVerifies: this.#sigVerifies,
+    }
+  }
   /** Latch the watchdog's stop when a local wall-clock watchdog check fires. */
   trip(): void { this.#stuck = true; this.#exhausted = true }
+  /**
+   * Record a typed deterministic counter delta and debit the corresponding fuel units
+   * (using the sovereign `costSchedule` when configured, or `legacyFallbackUnits` otherwise).
+   */
+  chargeResource(kind: UsageCounterKind, delta: number, legacyFallbackUnits?: number): void {
+    if (delta > 0) {
+      switch (kind) {
+        case 'wasmOps': this.#wasmOps += delta; break
+        case 'jsTicks': this.#jsTicks += delta; break
+        case 'sqlSteps': this.#sqlSteps += delta; break
+        case 'pageReads': this.#pageReads += delta; break
+        case 'pageWrites': this.#pageWrites += delta; break
+        case 'casBytes': this.#casBytes += delta; break
+        case 'bytesHashed': this.#bytesHashed += delta; break
+        case 'sigVerifies': this.#sigVerifies += delta; break
+      }
+    }
+    const units = this.#costSchedule !== null
+      ? delta * this.#costSchedule.weights[kind]
+      : (legacyFallbackUnits ?? delta)
+    this.charge(units)
+  }
   /** Debit `units`; throws `FuelExhaustedError` (and latches exhaustion) when over budget. */
   charge(units: number): void {
     if (this.#exhausted) throw new FuelExhaustedError()
@@ -167,8 +226,8 @@ export interface WasmReducerInvocationInput {
 }
 
 export type WasmReducerInvocationResult =
-  | { readonly ok: true; readonly value: JsonValue }
-  | { readonly ok: false; readonly code: string; readonly detail?: string }
+  | { readonly ok: true; readonly value: JsonValue; readonly usage?: UsageVector }
+  | { readonly ok: false; readonly code: string; readonly detail?: string; readonly usage?: UsageVector }
 
 const ALLOWED_IMPORT_MODULE = 'chronolog'
 const ALLOWED_CHRONOLOG_IMPORTS = new Set(['sha256', 'cas_put', 'cas_get'])
@@ -861,11 +920,12 @@ export class WasmSandbox {
     const perFuel = BigInt(WASM_INSTRUCTIONS_PER_FUEL)
     const settle = (budget: bigint): void => {
       const left = g.value as bigint
+      const opsSpent = left < 0n ? Number(budget) : Number(budget - left)
       if (left < 0n) {
-        try { host.fuel.charge(host.fuel.remaining + 1) } catch { /* latched exhausted */ }
+        try { host.fuel.chargeResource('wasmOps', opsSpent, host.fuel.remaining + 1) } catch { /* latched exhausted */ }
         throw new FuelExhaustedError()
       }
-      host.fuel.charge(Number((budget - left + perFuel - 1n) / perFuel))
+      host.fuel.chargeResource('wasmOps', opsSpent, Number((budget - left + perFuel - 1n) / perFuel))
     }
     const metered = <T>(fn: () => T): T => {
       if (host.fuel.exhausted) throw new FuelExhaustedError()
@@ -972,16 +1032,18 @@ export class WasmSandbox {
         config: input.config ?? null,
         logId: input.logId,
       }
-      return { ok: true, value: this.#invokeJsonOnInstance(instance, input.method, envelope, metered) }
+      const withUsage = input.host.fuel.costSchedule !== null ? { usage: input.host.fuel.usage() } : {}
+      return { ok: true, value: this.#invokeJsonOnInstance(instance, input.method, envelope, metered), ...withUsage }
     } catch (err) {
       if (err !== null && typeof err === 'object' && 'code' in err && (err as { code?: unknown }).code === 'MISSING_DEPENDENCY') {
         throw err
       }
-      if (err instanceof FuelExhaustedError || input.host.fuel.exhausted) return { ok: false, code: 'vm:fuel_exhausted' }
-      if (err instanceof WasmStackExhaustedError) return { ok: false, code: 'vm:stack_exhausted' }
-      if (err instanceof WasmModuleRejectedError) return { ok: false, code: 'vm:module_rejected', detail: err.reason }
-      if (err instanceof Error && err.message === 'WASM_MEMORY_LIMIT_EXCEEDED') return { ok: false, code: 'vm:limit' }
-      return { ok: false, code: 'reducer:crash', detail: err instanceof Error ? err.message : String(err) }
+      const withUsage = input.host.fuel.costSchedule !== null ? { usage: input.host.fuel.usage() } : {}
+      if (err instanceof FuelExhaustedError || input.host.fuel.exhausted) return { ok: false, code: 'vm:fuel_exhausted', ...withUsage }
+      if (err instanceof WasmStackExhaustedError) return { ok: false, code: 'vm:stack_exhausted', ...withUsage }
+      if (err instanceof WasmModuleRejectedError) return { ok: false, code: 'vm:module_rejected', detail: err.reason, ...withUsage }
+      if (err instanceof Error && err.message === 'WASM_MEMORY_LIMIT_EXCEEDED') return { ok: false, code: 'vm:limit', ...withUsage }
+      return { ok: false, code: 'reducer:crash', detail: err instanceof Error ? err.message : String(err), ...withUsage }
     }
   }
 }

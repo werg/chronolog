@@ -33,7 +33,7 @@ const SPECS = [
   'SettlementAndFreshReads',
   'EffectReleaseAndDelivery',
   'PartitionConsensusAndFastInterpreters',
-  'RedesignAuthorityAndTakeover',
+  'AuthorityAndTakeover',
 ] as const
 
 describe('Layer 1 — Chronolog TLA+ Protocol Specifications (checked via tla-ts)', () => {
@@ -240,8 +240,8 @@ describe('Layer 1 — Chronolog TLA+ Protocol Specifications (checked via tla-ts
       'HeightStratifiedVerification',
     ],
   ])('refutes redesign authority/takeover mutation: %s', async (_name, guarded, weakened, invariant) => {
-    const source = await readFile(resolve(root, 'specs/tla/RedesignAuthorityAndTakeover.tla'), 'utf8')
-    const config = await readFile(resolve(root, 'specs/tla/RedesignAuthorityAndTakeover.cfg'), 'utf8')
+    const source = await readFile(resolve(root, 'specs/tla/AuthorityAndTakeover.tla'), 'utf8')
+    const config = await readFile(resolve(root, 'specs/tla/AuthorityAndTakeover.cfg'), 'utf8')
     expect(source).toContain(guarded)
     const res = await runTlaCheck({ source: source.replace(guarded, weakened), config, maxStates: 100_000, maxDepth: 48 })
     expect(res.verdict).toBe('refuted')

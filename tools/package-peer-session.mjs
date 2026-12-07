@@ -29,7 +29,7 @@ if (values.release && (!nativeRtc || values['allow-dirty'])) throw new Error('Re
 const source = git(['rev-parse', 'HEAD']).trim(), sourceTree = git(['rev-parse', 'HEAD^{tree}']).trim();
 
 const portableEntries = Object.fromEntries([
-  'index', 'native', 'browser', 'worker', 'webrtc', 'websocket', 'iroh', 'kernel', 'mirror', 'workerd-plugin', 'testing', 'reducer-worker', 'effects', 'space', 'consensus', 'proofs', 'settlement', 'redesign',
+  'index', 'native', 'browser', 'worker', 'webrtc', 'websocket', 'iroh', 'kernel', 'mirror', 'workerd-plugin', 'testing', 'reducer-worker', 'effects', 'space', 'consensus', 'proofs', 'settlement',
 ].map(name => [name, join(root, 'packages/peer-session/src', `${name}.ts`)]));
 
 const entries = {
@@ -120,7 +120,7 @@ assert(
 );
 
 // Verify browser/worker entrypoints never statically pull Node APIs or werift.
-for (const entry of ['index', 'browser', 'worker', 'webrtc', 'websocket', 'kernel', 'mirror', 'effects', 'space', 'consensus', 'proofs', 'settlement', 'redesign']) {
+for (const entry of ['index', 'browser', 'worker', 'webrtc', 'websocket', 'kernel', 'mirror', 'effects', 'space', 'consensus', 'proofs', 'settlement']) {
   const entryOut = Object.entries(bundled.metafile.outputs).find(([, value]) =>
     value.entryPoint === relative(root, entries[entry]).replaceAll('\\', '/'));
   assert(entryOut, `Missing bundled entry: ${entry}`);

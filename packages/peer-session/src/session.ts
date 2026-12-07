@@ -14,6 +14,21 @@ import { bytesToHex, hexToBytes, perfCount, perfTimeAsync, sha256Sync, utf8 } fr
 import { casMirrorContentSource } from './content-mirror.js'
 import type { KeyBoxSuite, KeyTreeSuite } from '@chronolog/crypto'
 import {
+  createPqMlsGroup as createKernelPqMlsGroup,
+  type CostSchedule,
+  type FeePolicyHook,
+  type MlsGroupState,
+  type ThreeWayMergeConflict,
+  type UsageVector,
+} from '@chronolog/kernel'
+import {
+  evaluatePresetWithWasmJet,
+  type DatalogTuple,
+  type StandardPresetName,
+  type WasmJetPresetOptions,
+} from '@chronolog/datalog'
+import type { ProllyKeyMode, ProllyProof } from '@chronolog/prolly'
+import {
   computeCasHash,
   ContentAddressedStore,
   decodeDerivationNode,
@@ -207,7 +222,13 @@ export interface OpenApplicationSessionOptions<D extends ApplicationDefinition =
   /** Fresh branch bootstrap keys by group (epoch zero). */
   readonly groupEpochKeys?: Readonly<Record<string, Uint8Array>>
   readonly definition?: D
+  /** Flow-rule visible labels (`new Set(['public'])` for a zero-key host). */
+  readonly visibleLabels?: ReadonlySet<string>
   readonly blindHostMode?: boolean
+  /** Optional sovereign on-log CostSchedule parameterizing the native FuelMeter jet. */
+  readonly costSchedule?: CostSchedule
+  /** Optional sovereign pre/post FeePolicyHook for smart-contract / prepaid gas charging. */
+  readonly feePolicy?: FeePolicyHook
   readonly sqliteWasmModule?: WebAssembly.Module
   readonly sqliteWasmLoader?: () => Promise<WebAssembly.Module>
   /** A provenance-bearing snapshot bundle to start from, typically one this device sealed earlier. */
@@ -387,7 +408,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     this.#store = options.store
     this.#prefix = `v2/${this.logId}`
     this.#release = options.release
-    this.#blindHostMode = options.blindHostMode ?? false
+    this.#blindHostMode = options.blindHostMode ?? (options.visibleLabels !== undefined && options.visibleLabels.size === 1 && options.visibleLabels.has('public'))
     this.#snapshotBootstrap = options.snapshotBootstrap ?? true
     const clientVersion = options.clientVersion ?? CHRONOLOG_VERSION
     if (!isValidSemver(clientVersion)) throw new Error('INVALID_CLIENT_VERSION')
@@ -408,7 +429,10 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       genesisBytes: this.genesisBytes,
       privateLog: this.genesis.privateLog,
       cas,
+      ...(options.visibleLabels === undefined ? {} : { visibleLabels: options.visibleLabels }),
       blindHostMode: this.#blindHostMode,
+      ...(options.costSchedule === undefined ? {} : { costSchedule: options.costSchedule }),
+      ...(options.feePolicy === undefined ? {} : { feePolicy: options.feePolicy }),
       sandboxOptions,
       ...(options.fold === undefined ? {} : { fold: options.fold }),
       ...(options.sqliteDriver === undefined ? {} : { sqliteDriver: options.sqliteDriver }),
@@ -669,6 +693,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       snapshots: this.#snapshots,
       controlSnapshots: this.#controlSnapshots,
       sandboxOptions: this.#sandboxOptions,
+      sqliteDriver: () => this.#kernels.sqliteDriver,
       kernel: () => this.#kernel,
       isReader: pk => this.isReader(pk),
       topic: name => this.topic(name),
@@ -3497,6 +3522,74 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       await this.content.close()
       await this.#release()
     })()
+  }
+
+  /**
+   * Exact deterministic sovereign UsageVector accumulated for `opId` across all metered
+   * QuickJS, WASM, and SQLite-CAS invocations (preserved even on `vm:fuel_exhausted` rollback).
+   */
+  operationUsage(opId: string): UsageVector | undefined {
+    return this.#kernel.operationUsage(opId)
+  }
+
+  /**
+   * Project a live object-valued topic into a canonical, history-independent Prolly lookup view
+   * stored in this session's CAS (`hash-keyed` for zero-leak exact-match proofs, or `order-keyed` for range proofs).
+   */
+  projectTopicToProllyView(
+    topic: string,
+    options?: { readonly mode?: ProllyKeyMode; readonly domain?: string; readonly partition?: CasPartition },
+  ): Promise<{
+    readonly rootHash: string
+    readonly mode: ProllyKeyMode
+    readonly domain: string
+    readonly prove: (key: string) => Promise<ProllyProof>
+    readonly verify: (proof: ProllyProof) => boolean
+  }> {
+    return this.#kernel.projectTopicToProllyView(topic, options)
+  }
+
+  /** Dolt-style 3-way row merge over object-valued topic maps (`base`, `ours`, `theirs`). */
+  mergeTopicRowsThreeWay(
+    base: Readonly<Record<string, JsonValue>>,
+    ours: Readonly<Record<string, JsonValue>>,
+    theirs: Readonly<Record<string, JsonValue>>,
+  ): { readonly merged: ReadonlyMap<string, JsonValue>; readonly conflicts: readonly ThreeWayMergeConflict<JsonValue>[] } {
+    return this.#kernel.mergeTopicRowsThreeWay(base, ours, theirs)
+  }
+
+  /** Evaluate any of the 7 standard Datalog authority presets via deterministic Rust `authority-jet.wasm`. */
+  async evaluateAuthorityPreset(
+    presetName: StandardPresetName,
+    baseFacts: Readonly<Record<string, readonly DatalogTuple[]>>,
+    options?: WasmJetPresetOptions,
+  ) {
+    return evaluatePresetWithWasmJet(presetName, baseFacts, options)
+  }
+
+  /**
+   * Create a 2027-ready pure post-quantum MLS group (`MLS_256_MLKEM768_AES256GCM_SHA256_MLDSA65`)
+   * scoped to this log and install its epoch-0 group secret into this session's KeyStore.
+   */
+  async createPqMlsGroup(options: {
+    readonly group?: string
+    readonly creatorIdentityKey: Uint8Array
+    readonly creatorSigningSeed: Uint8Array
+    readonly creatorCredential: string
+    readonly kemSeed?: Uint8Array
+    readonly initialEntropy?: Uint8Array
+  }): Promise<{ readonly state: MlsGroupState; readonly kemSeed: Uint8Array }> {
+    const groupId = options.group ?? DEFAULT_KEY_GROUP
+    const created = createKernelPqMlsGroup({
+      groupId: `${this.logId}:${groupId}`,
+      creatorIdentityKey: options.creatorIdentityKey,
+      creatorSigningSeed: options.creatorSigningSeed,
+      creatorCredential: options.creatorCredential,
+      ...(options.kemSeed === undefined ? {} : { kemSeed: options.kemSeed }),
+      ...(options.initialEntropy === undefined ? {} : { initialEntropy: options.initialEntropy }),
+    })
+    await this.installEpochKey(created.state.epoch, created.state.epochSecret, groupId)
+    return created
   }
 }
 

@@ -41,6 +41,119 @@ const PROLLY_NODE_MERKLE_PREFIX = utf8('chronolog-prolly-node/v1:')
 const PROLLY_EMPTY_PREFIX = utf8('chronolog-prolly-empty/v1')
 const NULL_BYTE = new Uint8Array([0])
 
+// Reusable synchronous scratch buffers for zero-allocation canonical CBOR + SHA-256 hot paths.
+const BOUNDARY_SCRATCH = new Uint8Array(PROLLY_BOUNDARY_PREFIX.length + 4 + 256)
+BOUNDARY_SCRATCH.set(PROLLY_BOUNDARY_PREFIX, 0)
+
+const ENTRY_SCRATCH = new Uint8Array(PROLLY_ENTRY_PREFIX.length + 1 + 9 + 256 + 2 + 32)
+ENTRY_SCRATCH.set(PROLLY_ENTRY_PREFIX, 0)
+
+const INNER_SCRATCH = new Uint8Array(PROLLY_INNER_PREFIX.length + 1 + 9 + 34 + 9 + 34)
+INNER_SCRATCH.set(PROLLY_INNER_PREFIX, 0)
+
+const NODE_MERKLE_SCRATCH = new Uint8Array(PROLLY_NODE_MERKLE_PREFIX.length + 1 + 9 + 9 + 34)
+NODE_MERKLE_SCRATCH.set(PROLLY_NODE_MERKLE_PREFIX, 0)
+
+const KEY_HASH_SCRATCH = new Uint8Array(PROLLY_KEY_PREFIX.length + 256)
+KEY_HASH_SCRATCH.set(PROLLY_KEY_PREFIX, 0)
+
+const DOMAIN_UTF8_CACHE = new Map<string, Uint8Array>()
+
+function getCachedDomainUtf8(domain: string): Uint8Array {
+  let cached = DOMAIN_UTF8_CACHE.get(domain)
+  if (cached === undefined) {
+    cached = utf8(domain)
+    if (DOMAIN_UTF8_CACHE.size < 256) DOMAIN_UTF8_CACHE.set(domain, cached)
+  }
+  return cached
+}
+
+function writeCborHead(buf: Uint8Array, off: number, majorType: number, n: number): number {
+  const prefix = majorType << 5
+  if (n < 24) {
+    buf[off] = prefix | n
+    return off + 1
+  }
+  if (n <= 0xff) {
+    buf[off] = prefix | 24
+    buf[off + 1] = n
+    return off + 2
+  }
+  if (n <= 0xffff) {
+    buf[off] = prefix | 25
+    buf[off + 1] = (n >>> 8) & 0xff
+    buf[off + 2] = n & 0xff
+    return off + 3
+  }
+  if (n <= 0xffff_ffff) {
+    buf[off] = prefix | 26
+    buf[off + 1] = (n >>> 24) & 0xff
+    buf[off + 2] = (n >>> 16) & 0xff
+    buf[off + 3] = (n >>> 8) & 0xff
+    buf[off + 4] = n & 0xff
+    return off + 5
+  }
+  buf[off] = prefix | 27
+  const hi = Math.floor(n / 0x1_0000_0000)
+  const lo = n >>> 0
+  buf[off + 1] = (hi >>> 24) & 0xff
+  buf[off + 2] = (hi >>> 16) & 0xff
+  buf[off + 3] = (hi >>> 8) & 0xff
+  buf[off + 4] = hi & 0xff
+  buf[off + 5] = (lo >>> 24) & 0xff
+  buf[off + 6] = (lo >>> 16) & 0xff
+  buf[off + 7] = (lo >>> 8) & 0xff
+  buf[off + 8] = lo & 0xff
+  return off + 9
+}
+
+function hexNibble(code: number): number {
+  if (code >= 48 && code <= 57) return code - 48
+  if (code >= 97 && code <= 102) return code - 87
+  return -1
+}
+
+function writeHex32Strict(buf: Uint8Array, off: number, hex: string): boolean {
+  if (hex.length !== 64) return false
+  for (let i = 0; i < 32; i++) {
+    const hi = hexNibble(hex.charCodeAt(i * 2))
+    const lo = hexNibble(hex.charCodeAt(i * 2 + 1))
+    if ((hi | lo) < 0) return false
+    buf[off + i] = (hi << 4) | lo
+  }
+  return true
+}
+
+const DECODED_NODE_CACHE_LIMIT = 4096
+const decodedNodeCaches = new WeakMap<object, Map<string, DecodedProllyNode>>()
+
+/**
+ * Decode an immutable Prolly CAS node with a bounded per-store cache keyed by CAS hash.
+ * Callers MUST still fetch through `store.get(hash, partition)` first so partition checks
+ * and missing-node errors are preserved identically.
+ */
+export function decodeProllyNodeCached(
+  storeKey: object,
+  casHash: string,
+  bytes: Uint8Array,
+): DecodedProllyNode {
+  let cache = decodedNodeCaches.get(storeKey)
+  if (cache !== undefined) {
+    const hit = cache.get(casHash)
+    if (hit !== undefined) return hit
+  }
+  const decoded = decodeProllyNode(bytes)
+  if (cache === undefined) {
+    cache = new Map()
+    decodedNodeCaches.set(storeKey, cache)
+  } else if (cache.size >= DECODED_NODE_CACHE_LIMIT) {
+    const oldest = cache.keys().next().value
+    if (oldest !== undefined) cache.delete(oldest)
+  }
+  cache.set(casHash, decoded)
+  return decoded
+}
+
 /** Canonical Merkle root hash of an empty prolly tree. */
 export const EMPTY_TREE_MERKLE_HASH: Uint8Array = sha256Sync(PROLLY_EMPTY_PREFIX)
 
@@ -84,9 +197,28 @@ export function encodeProllyKey(key: CborValue): Uint8Array {
  */
 export function hashProllyKey(keyBytes: Uint8Array, domain?: string): Uint8Array {
   const normalizedDomain = validateDomain(domain)
+  const domLen = normalizedDomain.length
+  if (domLen === 0 && keyBytes.length <= 256) {
+    const off = PROLLY_KEY_PREFIX.length
+    KEY_HASH_SCRATCH.set(keyBytes, off)
+    return sha256Sync(KEY_HASH_SCRATCH.subarray(0, off + keyBytes.length))
+  }
+  const domBytes = domLen > 0 ? getCachedDomainUtf8(normalizedDomain) : null
+  const extraLen = (domBytes !== null ? domBytes.length + 1 : 0) + keyBytes.length
+  if (extraLen <= 256) {
+    let off = PROLLY_KEY_PREFIX.length
+    if (domBytes !== null) {
+      KEY_HASH_SCRATCH.set(domBytes, off)
+      off += domBytes.length
+      KEY_HASH_SCRATCH[off++] = 0
+    }
+    KEY_HASH_SCRATCH.set(keyBytes, off)
+    off += keyBytes.length
+    return sha256Sync(KEY_HASH_SCRATCH.subarray(0, off))
+  }
   const hasher = createSha256().update(PROLLY_KEY_PREFIX)
-  if (normalizedDomain.length > 0) {
-    hasher.update(utf8(normalizedDomain)).update(NULL_BYTE)
+  if (domBytes !== null) {
+    hasher.update(domBytes).update(NULL_BYTE)
   }
   return hasher.update(keyBytes).digest()
 }
@@ -109,13 +241,27 @@ export function isProllyBoundary(
   if (!Number.isSafeInteger(level) || level < 0 || level > 0xffff_ffff) {
     throw new Error('PROLLY_LEVEL_INVALID')
   }
-  const levelBytes = new Uint8Array(4)
-  new DataView(levelBytes.buffer).setUint32(0, level, false)
-  const digest = createSha256()
-    .update(PROLLY_BOUNDARY_PREFIX)
-    .update(levelBytes)
-    .update(keyBytes)
-    .digest()
+  let digest: Uint8Array
+  if (keyBytes.length <= 256) {
+    let off = PROLLY_BOUNDARY_PREFIX.length
+    BOUNDARY_SCRATCH[off++] = (level >>> 24) & 0xff
+    BOUNDARY_SCRATCH[off++] = (level >>> 16) & 0xff
+    BOUNDARY_SCRATCH[off++] = (level >>> 8) & 0xff
+    BOUNDARY_SCRATCH[off++] = level & 0xff
+    BOUNDARY_SCRATCH.set(keyBytes, off)
+    digest = sha256Sync(BOUNDARY_SCRATCH.subarray(0, off + keyBytes.length))
+  } else {
+    const levelBytes = new Uint8Array(4)
+    levelBytes[0] = (level >>> 24) & 0xff
+    levelBytes[1] = (level >>> 16) & 0xff
+    levelBytes[2] = (level >>> 8) & 0xff
+    levelBytes[3] = level & 0xff
+    digest = createSha256()
+      .update(PROLLY_BOUNDARY_PREFIX)
+      .update(levelBytes)
+      .update(keyBytes)
+      .digest()
+  }
   const score = (
     ((digest[0]! << 24) | (digest[1]! << 16) | (digest[2]! << 8) | digest[3]!) >>> 0
   )
@@ -155,6 +301,15 @@ export function chunkItems<T>(
  * Uses only `@chronolog/canonical` (SHA-256 + canonical CBOR) with zero CAS/SQLite/WASM imports.
  */
 export function computeCasHashPure(bytes: Uint8Array, links: readonly string[] = []): string {
+  if (links.length === 0) {
+    const encoded = new Uint8Array(1 + 9 + bytes.length + 1)
+    encoded[0] = 0x82
+    let off = writeCborHead(encoded, 1, 2, bytes.length)
+    encoded.set(bytes, off)
+    off += bytes.length
+    encoded[off++] = 0x80
+    return bytesToHex(hashDomainSync('cas', encoded.subarray(0, off)))
+  }
   const unique = links.length <= 1 ? links : [...new Set(links)].sort()
   const linkBytes: CborValue[] = new Array<CborValue>(unique.length)
   for (let i = 0; i < unique.length; i++) {
@@ -187,6 +342,20 @@ export interface MerkleLeafItem {
 
 /** Per-entry leaf digest binding storageKey and 32-byte value CAS hash. */
 export function hashProllyEntry(storageKey: Uint8Array, valueHash: string): Uint8Array {
+  if (storageKey.length <= 256) {
+    let off = PROLLY_ENTRY_PREFIX.length
+    ENTRY_SCRATCH[off++] = 0x82
+    off = writeCborHead(ENTRY_SCRATCH, off, 2, storageKey.length)
+    ENTRY_SCRATCH.set(storageKey, off)
+    off += storageKey.length
+    ENTRY_SCRATCH[off++] = 0x58
+    ENTRY_SCRATCH[off++] = 32
+    if (!writeHex32Strict(ENTRY_SCRATCH, off, valueHash)) {
+      throw new Error(`PROLLY_VALUE_HASH_INVALID: ${valueHash}`)
+    }
+    off += 32
+    return sha256Sync(ENTRY_SCRATCH.subarray(0, off))
+  }
   if (!HEX32.test(valueHash)) throw new Error(`PROLLY_VALUE_HASH_INVALID: ${valueHash}`)
   return createSha256()
     .update(PROLLY_ENTRY_PREFIX)
@@ -201,6 +370,21 @@ export function hashProllyInnerBranch(
   rightCount: number,
   rightHash: Uint8Array,
 ): Uint8Array {
+  if (leftHash.length === 32 && rightHash.length === 32 && leftCount >= 0 && rightCount >= 0) {
+    let off = PROLLY_INNER_PREFIX.length
+    INNER_SCRATCH[off++] = 0x84
+    off = writeCborHead(INNER_SCRATCH, off, 0, leftCount)
+    INNER_SCRATCH[off++] = 0x58
+    INNER_SCRATCH[off++] = 32
+    INNER_SCRATCH.set(leftHash, off)
+    off += 32
+    off = writeCborHead(INNER_SCRATCH, off, 0, rightCount)
+    INNER_SCRATCH[off++] = 0x58
+    INNER_SCRATCH[off++] = 32
+    INNER_SCRATCH.set(rightHash, off)
+    off += 32
+    return sha256Sync(INNER_SCRATCH.subarray(0, off))
+  }
   return createSha256()
     .update(PROLLY_INNER_PREFIX)
     .update(encodeCanonicalCbor([BigInt(leftCount), leftHash, BigInt(rightCount), rightHash]))
@@ -209,6 +393,17 @@ export function hashProllyInnerBranch(
 
 /** Prolly node Merkle commitment binding level, total entry count, and inner binary Merkle root. */
 export function hashProllyNodeMerkle(level: number, count: number, innerRoot: Uint8Array): Uint8Array {
+  if (innerRoot.length === 32 && level >= 0 && count >= 0) {
+    let off = PROLLY_NODE_MERKLE_PREFIX.length
+    NODE_MERKLE_SCRATCH[off++] = 0x83
+    off = writeCborHead(NODE_MERKLE_SCRATCH, off, 0, level)
+    off = writeCborHead(NODE_MERKLE_SCRATCH, off, 0, count)
+    NODE_MERKLE_SCRATCH[off++] = 0x58
+    NODE_MERKLE_SCRATCH[off++] = 32
+    NODE_MERKLE_SCRATCH.set(innerRoot, off)
+    off += 32
+    return sha256Sync(NODE_MERKLE_SCRATCH.subarray(0, off))
+  }
   return createSha256()
     .update(PROLLY_NODE_MERKLE_PREFIX)
     .update(encodeCanonicalCbor([BigInt(level), BigInt(count), innerRoot]))

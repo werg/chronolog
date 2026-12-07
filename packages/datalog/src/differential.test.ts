@@ -12,29 +12,37 @@ import {
   PARANOID_AXES_RULES,
   PUBLISHING_AND_BUILDERS_RULES,
   SETTLEMENT_AND_HISTORY_RULES,
+  STANDARD_PRESETS,
   UnsupportedRulesetOnWorkerError,
   WasmAuthorityJet,
+  analyzeProgram,
   commitAuthorityToProlly,
   compileProgramToSql,
   createNodeSqliteDriver,
+  evaluatePresetWithWasmJet,
   evaluateProgram,
   evaluateSqlDbsp,
   evaluateWasmAuthorityJet,
+  fromJs,
   getStandardJetAnalyzedProgram,
   loadAuthorityJetModule,
+  parseProgram,
   proveAuthorityCan,
   standardJetInputToFacts,
   vInt,
   vRecord,
   vString,
+  valuesEqual,
   verifyAuthorityCanProof,
 } from './index.js'
 import type {
   DatalogTuple,
+  EvaluatorHooks,
   JetGrantInput,
   JetImpliesInput,
   JetRevokeInput,
   SqliteDriver,
+  StandardPresetName,
   WasmJetInput,
 } from './index.js'
 
@@ -1031,5 +1039,705 @@ describe('Phase 2 Exit Gate: Differential Parity (Reference === SQL/DBSP+DRed ==
     } finally {
       sqlEval.close()
     }
+  })
+})
+
+describe('All 7 Standard Presets: 3-way Differential Parity (Reference === SQL/DBSP+DRed === Rust WASM Jet)', () => {
+  async function assert3WayPresetParity(
+    presetName: StandardPresetName,
+    facts: Readonly<Record<string, readonly DatalogTuple[]>>,
+    options: {
+      readonly hooks?: EvaluatorHooks
+      readonly currentTime?: bigint
+      readonly tier?: 'node' | 'worker'
+    } = {},
+  ) {
+    const source = STANDARD_PRESETS[presetName]
+    const analyzed = analyzeProgram(parseProgram(source), { enforceIngressProfile: true })
+    expect(analyzed.ingressValid).toBe(true)
+
+    const evalOpts = {
+      facts,
+      ...(options.hooks !== undefined ? { hooks: options.hooks } : {}),
+      ...(options.currentTime !== undefined ? { currentTime: options.currentTime } : {}),
+    }
+
+    const refRes = evaluateProgram(analyzed, evalOpts)
+    const sqlRes = evaluateSqlDbsp(analyzed, evalOpts)
+    const jetRes = await evaluatePresetWithWasmJet(presetName, facts, {
+      ...(options.hooks !== undefined ? { hooks: options.hooks } : {}),
+      ...(options.currentTime !== undefined ? { currentTime: options.currentTime } : {}),
+      ...(options.tier !== undefined ? { tier: options.tier, rulesetId: presetName, program: source } : {}),
+    })
+
+    try {
+      // Every single declared base & derived relation must match bit-for-bit across all 3 engines!
+      for (const relName of analyzed.relations.keys()) {
+        expect(sqlRes.query(relName), `${presetName} SQL mismatch on '${relName}'`).toEqual(refRes.query(relName))
+        expect(jetRes.query(relName), `${presetName} WASM Jet mismatch on '${relName}'`).toEqual(refRes.query(relName))
+      }
+
+      // Biscuit checks / rejects must match identically
+      expect(sqlRes.checks, `${presetName} SQL checks mismatch`).toEqual(refRes.checks)
+      expect(jetRes.checks, `${presetName} WASM Jet checks mismatch`).toEqual(refRes.checks)
+      expect(jetRes.allChecksPassed).toBe(refRes.allChecksPassed)
+
+      if (options.currentTime !== undefined) {
+        expect(jetRes.gcStats).toEqual(refRes.gcStats)
+      }
+
+      // Bit-identical Prolly authorityRoot & relationRoots (both proof-relevant and all scopes!)
+      const cas = createTestCas()
+      const cRefProof = await commitAuthorityToProlly(cas, analyzed, refRes)
+      const cSqlProof = await commitAuthorityToProlly(cas, analyzed, sqlRes)
+      const cJetProof = await commitAuthorityToProlly(cas, analyzed, jetRes)
+      expect(cSqlProof.authorityRoot, `${presetName} SQL proof-relevant authorityRoot`).toBe(cRefProof.authorityRoot)
+      expect(cJetProof.authorityRoot, `${presetName} WASM Jet proof-relevant authorityRoot`).toBe(cRefProof.authorityRoot)
+      expect(cJetProof.relationRoots).toEqual(cRefProof.relationRoots)
+
+      const cRefAll = await commitAuthorityToProlly(cas, analyzed, refRes, { scope: 'all' })
+      const cSqlAll = await commitAuthorityToProlly(cas, analyzed, sqlRes, { scope: 'all' })
+      const cJetAll = await commitAuthorityToProlly(cas, analyzed, jetRes, { scope: 'all' })
+      expect(cSqlAll.authorityRoot, `${presetName} SQL full authorityRoot`).toBe(cRefAll.authorityRoot)
+      expect(cJetAll.authorityRoot, `${presetName} WASM Jet full authorityRoot`).toBe(cRefAll.authorityRoot)
+      expect(cJetAll.relationRoots).toEqual(cRefAll.relationRoots)
+
+      return { refRes, jetRes, authorityRoot: cJetAll.authorityRoot }
+    } finally {
+      sqlRes.close()
+    }
+  }
+
+  it('Preset 1 (attestedAdmission): self-admission, invite rank maxUses, guardians, rotation-on-removal, and Paranoid subject:device downgrade guard', async () => {
+    const logId = vString('log:demo-3way')
+    const validAttestPayload = fromJs({ subject: 'device', account: 'acct:alice', nonce: 'n-3way' })
+    const deviceAttestRec = fromJs({ subject: 'device', account: 'acct:alice' })
+    const agentAttestRec = fromJs({ subject: 'agent', account: 'acct:alice' })
+
+    const facts: Record<string, readonly DatalogTuple[]> = {
+      config: [
+        [vString('log_id'), logId],
+        [vString('clock_mode'), vString('sequenced')],
+        [vString('authority_time'), vInt(1000n)],
+        [vString('max_attestation_skew'), vInt(300n)],
+        [vString('default_self_admit_role'), vString('reader')],
+        [vString('downgrade_axis'), vString('admission')],
+      ],
+      trusted_issuer: [[vString('oauth:google')]],
+      owner_account: [[vString('acct:alice')]],
+      account_role: [
+        [vString('acct:alice'), vString('owner')],
+        [vString('acct:bob'), vString('writer')],
+      ],
+      resource_item: [[logId]],
+      trust_axis_target: [[vString('admission')]],
+      revoked_device: [[vString('dev-revoked')]],
+      admitted: [[vString('dev-direct-admin'), vString('admin')]],
+      join_attestation: [
+        [vString('dev-alice'), vString('acct:alice'), vString('oauth:google'), validAttestPayload, vInt(900n), vInt(1500n), logId],
+        [vString('dev-stale'), vString('acct:alice'), vString('oauth:google'), validAttestPayload, vInt(500n), vInt(950n), logId],
+        [vString('dev-wrong-log'), vString('acct:alice'), vString('oauth:google'), validAttestPayload, vInt(900n), vInt(1500n), vString('log:other')],
+      ],
+      settled_join: [
+        [vString('dev-default-role'), vString('acct:newcomer')],
+        [vString('dev-revoked'), vString('acct:alice')],
+      ],
+      device_attestation_record: [
+        [vString('dev-alice'), vString('acct:alice'), deviceAttestRec],
+        [vString('dev-agent'), vString('acct:alice'), agentAttestRec],
+      ],
+      grant: [
+        [vString('g-ok'), vString('dev-direct-admin'), vString('dev-guest'), vString('write'), logId, vInt(500n), vInt(2000n), logId],
+        [vString('g-unauth'), vString('dev-default-role'), vString('dev-guest'), vString('admit'), logId, vInt(500n), vInt(2000n), logId],
+      ],
+      scope_grant: [
+        [vString('sg-ok'), vString('dev-alice'), vString('dev-bob-rec'), vString('scope:deploy'), logId, vInt(500n), vInt(2000n), logId],
+        [vString('sg-rev'), vString('dev-alice'), vString('dev-bob-rec'), vString('scope:delete'), logId, vInt(500n), vInt(2000n), logId],
+      ],
+      revoke: [
+        [vString('sg-rev'), vString('dev-alice'), vInt(990n)],
+        [vString('g-ok'), vString('dev-default-role'), vInt(990n)], // unauthorized revoker ignored
+      ],
+      invite: [
+        [vString('inv-1'), vString('dev-alice'), vString('admin'), vInt(2n), vInt(2000n), logId],
+        [vString('inv-revoked'), vString('dev-alice'), vString('writer'), vInt(5n), vInt(2000n), logId],
+        [vString('inv-admin-forbidden'), vString('dev-direct-admin'), vString('admin'), vInt(5n), vInt(2000n), logId],
+      ],
+      invite_revoked: [[vString('inv-revoked'), vInt(500n)]],
+      invite_redemption: [
+        // Tie at Pos=100 broken deterministically by FactId ("f1" < "f2"); revoked device excluded before ranking
+        [vString('inv-1'), vString('dev-inv1'), vInt(100n), vString('f2')],
+        [vString('inv-1'), vString('dev-agent'), vInt(100n), vString('f1')],
+        [vString('inv-1'), vString('dev-revoked'), vInt(50n), vString('f0')],
+        [vString('inv-1'), vString('dev-inv2'), vInt(120n), vString('f3')], // rank 3 > maxUses 2!
+        [vString('inv-revoked'), vString('dev-nope'), vInt(100n), vString('f9')],
+        [vString('inv-admin-forbidden'), vString('dev-nope2'), vInt(100n), vString('f10')],
+      ],
+      guardian: [
+        [vString('acct:bob'), vString('g1')],
+        [vString('acct:bob'), vString('g2')],
+        [vString('acct:bob'), vString('g3')],
+      ],
+      recovery_threshold: [[vString('acct:bob'), vInt(2n)]],
+      recovery_request: [
+        [vString('dev-bob-rec'), vString('acct:bob'), logId],
+        [vString('dev-bob-fail'), vString('acct:bob'), logId],
+      ],
+      recovery_approval: [
+        [vString('acct:bob'), vString('dev-bob-rec'), vString('g1')],
+        [vString('acct:bob'), vString('dev-bob-rec'), vString('g2')],
+        [vString('acct:bob'), vString('dev-bob-fail'), vString('g1')],
+      ],
+      member_removed: [
+        [vString('grp:treekem'), vString('dev-gone'), vInt(1n)],
+        [vString('grp:unrotated'), vString('dev-gone'), vInt(1n)],
+        [vString('grp:mls'), vString('dev-gone'), vInt(1n)],
+      ],
+      group_epoch_rotated: [
+        [vString('grp:treekem'), vInt(2n), vString('treekem'), vString('ok')],
+        [vString('grp:mls'), vInt(2n), vString('sha256:pq-mls-v1'), vString('mls-commit-2')],
+      ],
+      group_write_attempt: [
+        [vString('grp:treekem'), vInt(1n)],
+        [vString('grp:unrotated'), vInt(1n)],
+        [vString('grp:mls'), vInt(1n)],
+      ],
+    }
+
+    const hooks: EvaluatorHooks = {
+      attests: (issuer, payload) =>
+        valuesEqual(issuer, vString('oauth:google')) && valuesEqual(payload, validAttestPayload),
+      suiteCheck: (suite, args) =>
+        valuesEqual(suite, vString('sha256:pq-mls-v1')) &&
+        valuesEqual(args[0]!, vString('mls_exclude')) &&
+        valuesEqual(args[1]!, vString('grp:mls')) &&
+        valuesEqual(args[2]!, vInt(2n)),
+    }
+
+    const { jetRes } = await assert3WayPresetParity('attestedAdmission', facts, {
+      hooks,
+      tier: 'worker',
+    })
+
+    // Spot-check critical decisions
+    expect(jetRes.contains('invite_admitted', [vString('dev-agent'), vString('admin'), vString('inv-1'), vInt(1n)])).toBe(true)
+    expect(jetRes.contains('invite_admitted', [vString('dev-inv1'), vString('admin'), vString('inv-1'), vInt(2n)])).toBe(true)
+    expect(jetRes.contains('can', [vString('dev-inv2'), vString('read'), logId])).toBe(false)
+    expect(jetRes.contains('can', [vString('dev-alice'), vString('downgrade_axis'), vString('admission')])).toBe(true)
+    expect(jetRes.contains('can', [vString('dev-agent'), vString('downgrade_axis'), vString('admission')])).toBe(false)
+    expect(jetRes.contains('group_epoch_valid', [vString('grp:treekem'), vInt(1n)])).toBe(true)
+    expect(jetRes.contains('group_write_blocked', [vString('grp:unrotated'), vInt(1n)])).toBe(true)
+    expect(jetRes.contains('group_epoch_valid', [vString('grp:mls'), vInt(1n)])).toBe(true)
+  })
+
+  it('Preset 2 (openAdmission): zero-OAuth open join, transitive role hierarchy, grants, revocations, and seals', async () => {
+    const logId = vString('log:public-3way')
+    const facts: Record<string, readonly DatalogTuple[]> = {
+      config: [[vString('log_id'), logId]],
+      open_role: [[vString('writer')]],
+      open_join: [
+        [vString('anon-1'), vString('writer'), vInt(1n), logId],
+        [vString('anon-banned'), vString('writer'), vInt(2n), logId],
+        [vString('anon-admin'), vString('admin'), vInt(3n), logId],
+      ],
+      admitted: [[vString('owner-1'), vString('owner')]],
+      revoked_device: [[vString('anon-banned')]],
+      grant: [
+        [vString('g-bind'), vString('owner-1'), vString('owner-1'), vString('bind'), logId, logId],
+        [vString('g-self'), vString('anon-1'), vString('anon-1'), vString('admit'), logId, logId],
+        [vString('g-write'), vString('owner-1'), vString('guest'), vString('write'), logId, logId],
+        [vString('g-revoked'), vString('owner-1'), vString('guest2'), vString('read'), logId, logId],
+      ],
+      revoke: [
+        [vString('g-write'), vString('anon-1')], // unauthorized revoker
+        [vString('g-revoked'), vString('owner-1')], // valid revoker
+      ],
+      seal: [[vString('bind'), logId]],
+    }
+
+    const { jetRes } = await assert3WayPresetParity('openAdmission', facts, { tier: 'worker' })
+    expect(jetRes.contains('can', [vString('anon-1'), vString('read'), logId])).toBe(true)
+    expect(jetRes.contains('can', [vString('owner-1'), vString('bind'), logId])).toBe(false)
+    expect(jetRes.contains('can', [vString('guest'), vString('write'), logId])).toBe(true)
+    expect(jetRes.contains('can', [vString('guest2'), vString('read'), logId])).toBe(false)
+  })
+
+  it('Preset 3 (multisigAdmission): M-of-N threshold admission and M-of-N threshold revocation', async () => {
+    const logId = vString('log:treasury-3way')
+    const facts: Record<string, readonly DatalogTuple[]> = {
+      config: [
+        [vString('log_id'), logId],
+        [vString('admission_threshold'), vInt(2n)],
+        [vString('revocation_threshold'), vInt(2n)],
+      ],
+      approver: [[vString('a1')], [vString('a2')], [vString('a3')], [vString('a-rev')]],
+      revoked_approver: [[vString('a-rev')]],
+      admit_proposal: [
+        [vString('dev-ok'), vString('writer'), logId],
+        [vString('dev-short'), vString('writer'), logId],
+        [vString('dev-revoked'), vString('writer'), logId],
+      ],
+      admit_approval: [
+        [vString('dev-ok'), vString('writer'), vString('a1')],
+        [vString('dev-ok'), vString('writer'), vString('a2')],
+        [vString('dev-short'), vString('writer'), vString('a1')],
+        [vString('dev-short'), vString('writer'), vString('a-rev')],
+        [vString('dev-revoked'), vString('writer'), vString('a1')],
+        [vString('dev-revoked'), vString('writer'), vString('a2')],
+      ],
+      revoke_proposal: [[vString('dev-revoked')]],
+      revoke_approval: [
+        [vString('dev-revoked'), vString('a2')],
+        [vString('dev-revoked'), vString('a3')],
+      ],
+    }
+
+    const { jetRes } = await assert3WayPresetParity('multisigAdmission', facts, { tier: 'worker' })
+    expect(jetRes.contains('can', [vString('dev-ok'), vString('write'), logId])).toBe(true)
+    expect(jetRes.contains('can', [vString('dev-short'), vString('write'), logId])).toBe(false)
+    expect(jetRes.contains('can', [vString('dev-revoked'), vString('write'), logId])).toBe(false)
+  })
+
+  it('Preset 4 (settlementAndHistory): all 8 history kinds, recovery_fence, competing takeover conflict, committee finality, equivocation & supersession', async () => {
+    const facts: Record<string, readonly DatalogTuple[]> = {
+      config: [[vString('clock_time'), vInt(10_000n)]],
+      committee: [
+        [vString('c-seq'), vInt(1n), vString('seq-1')],
+        [vString('c-bft'), vInt(1n), vString('v1')],
+        [vString('c-bft'), vInt(1n), vString('v2')],
+        [vString('c-bft'), vInt(1n), vString('v3')],
+      ],
+      threshold: [
+        [vString('c-seq'), vInt(1n), vInt(1n)],
+        [vString('c-bft'), vInt(1n), vInt(2n)],
+      ],
+      contract_kind: [
+        [vString('c-seq'), vInt(1n), vString('sequencer')],
+        [vString('c-bft'), vInt(1n), vString('committee')],
+        [vString('c-conflict'), vInt(1n), vString('sequencer')],
+      ],
+      statement: [
+        [vString('st-seq-10'), vString('c-seq'), vInt(1n), vInt(10n)],
+        [vString('st-seq-11-old'), vString('c-seq'), vInt(1n), vInt(11n)],
+        [vString('st-bft-5'), vString('c-bft'), vInt(1n), vInt(5n)],
+        [vString('st-bft-6a'), vString('c-bft'), vInt(1n), vInt(6n)],
+        [vString('st-bft-6b'), vString('c-bft'), vInt(1n), vInt(6n)],
+      ],
+      signs: [
+        [vString('seq-1'), vString('st-seq-10')],
+        [vString('seq-1'), vString('st-seq-11-old')],
+        [vString('v1'), vString('st-bft-5')],
+        [vString('v2'), vString('st-bft-5')],
+        [vString('v1'), vString('st-bft-6a')],
+        [vString('v2'), vString('st-bft-6a')],
+        [vString('v1'), vString('st-bft-6b')],
+        [vString('v3'), vString('st-bft-6b')],
+        [vString('fsig-1'), vString('fr-1')],
+        [vString('m1'), vString('mfr-1')],
+        [vString('m2'), vString('mfr-1')],
+        [vString('standby-ok'), vString('tk-seq-timed')],
+        [vString('standby-revoked'), vString('tk-revoked-standby')],
+        [vString('gov-1'), vString('tk-bft-below-cert')],
+        [vString('gov-2'), vString('tk-bft-below-cert')],
+        [vString('gov-1'), vString('tk-conf-1')],
+        [vString('gov-2'), vString('tk-conf-1')],
+        [vString('gov-1'), vString('tk-conf-2')],
+        [vString('gov-2'), vString('tk-conf-2')],
+      ],
+      domain_history_kind: [
+        [vString('d-open'), vString('open')],
+        [vString('d-sf'), vString('signed-frontier')],
+        [vString('d-tq'), vString('threshold-quorum')],
+        [vString('d-mq'), vString('member-quorum')],
+        [vString('d-opt'), vString('optimistic-challenge')],
+        [vString('d-ma'), vString('merkle-anchor')],
+        [vString('d-pc'), vString('pinned-checkpoint')],
+        [vString('d-pf'), vString('pinnedFrontier')],
+      ],
+      candidate_item: [
+        [vString('d-open'), vString('it-open'), vString('none'), vInt(1n)],
+        [vString('d-sf'), vString('it-sf'), vString('fr-1'), vInt(1n)],
+        [vString('d-tq'), vString('it-tq'), vString('st-bft-5'), vInt(5n)],
+        [vString('d-mq'), vString('it-mq'), vString('mfr-1'), vInt(1n)],
+        [vString('d-opt'), vString('it-opt-ok'), vString('prop-ok'), vInt(1n)],
+        [vString('d-opt'), vString('it-opt-challenged'), vString('prop-bad'), vInt(1n)],
+        [vString('d-ma'), vString('it-ma'), vString('st-anchor'), vInt(1n)],
+        [vString('d-pc'), vString('it-pc'), vString('cp-hash-7'), vInt(7n)],
+        [vString('d-pf'), vString('it-pf'), vString('pfr-9'), vInt(9n)],
+      ],
+      frontier_signer: [[vString('d-sf'), vString('fsig-1')]],
+      active_member: [
+        [vString('d-mq'), vString('m1')],
+        [vString('d-mq'), vString('m2')],
+      ],
+      member_quorum_threshold: [[vString('d-mq'), vInt(2n)]],
+      optimistic_proposal: [
+        [vString('d-opt'), vString('prop-ok'), vInt(1000n), vInt(5000n)],
+        [vString('d-opt'), vString('prop-bad'), vInt(1000n), vInt(5000n)],
+      ],
+      valid_challenge: [[vString('prop-bad'), vString('challenger-1')]],
+      anchor_proof: [[vString('st-anchor'), vString('anchor-root-1')]],
+      trusted_anchor: [[vString('anchor-root-1')]],
+      pinned_checkpoint: [[vString('d-pc'), vInt(7n), vString('cp-hash-7')]],
+      pinned_frontier: [[vString('d-pf'), vString('pfr-9')]],
+      recovery_fence: [
+        [vString('c-seq'), vInt(10n)],
+        [vString('c-bft'), vInt(1n)],
+        [vString('c-conflict'), vInt(1n)],
+      ],
+      recovery_signer: [
+        [vString('c-bft'), vString('gov-1')],
+        [vString('c-bft'), vString('gov-2')],
+        [vString('c-conflict'), vString('gov-1')],
+        [vString('c-conflict'), vString('gov-2')],
+      ],
+      revoked_recovery_signer: [[vString('c-seq'), vString('standby-revoked'), vInt(9n)]],
+      takeover_threshold: [
+        [vString('c-bft'), vInt(1n), vInt(2n)],
+        [vString('c-conflict'), vInt(1n), vInt(2n)],
+      ],
+      timed_takeover_allowed: [[vString('c-seq'), vInt(1n)]],
+      takeover_standby: [
+        [vString('c-seq'), vInt(1n), vString('standby-ok')],
+        [vString('c-seq'), vInt(1n), vString('standby-revoked')],
+      ],
+      takeover_proposal: [
+        [vString('tk-seq-timed'), vString('c-seq'), vInt(1n), vInt(2n), vInt(10n), vString('timed')],
+        [vString('tk-revoked-standby'), vString('c-seq'), vInt(1n), vInt(2n), vInt(8n), vString('timed')],
+        [vString('tk-bft-below-cert'), vString('c-bft'), vInt(1n), vInt(2n), vInt(4n), vString('governed')],
+        [vString('tk-conf-1'), vString('c-conflict'), vInt(1n), vInt(2n), vInt(5n), vString('governed')],
+        [vString('tk-conf-2'), vString('c-conflict'), vInt(1n), vInt(3n), vInt(5n), vString('governed')],
+      ],
+    }
+
+    const { jetRes } = await assert3WayPresetParity('settlementAndHistory', facts, { tier: 'worker' })
+    expect(jetRes.contains('takeover_activated', [vString('tk-seq-timed'), vString('c-seq'), vInt(1n), vInt(2n), vInt(10n)])).toBe(true)
+    expect(jetRes.contains('committee_certified_above', [vString('c-bft'), vInt(1n), vInt(4n)])).toBe(true)
+    expect(jetRes.contains('has_takeover_conflict', [vString('c-conflict'), vInt(1n)])).toBe(true)
+    expect(jetRes.contains('equivocation', [vString('c-bft'), vInt(1n), vInt(6n), vString('st-bft-6a'), vString('st-bft-6b')])).toBe(true)
+    expect(jetRes.contains('superseded', [vString('c-seq'), vInt(1n), vInt(11n), vString('st-seq-11-old')])).toBe(true)
+  })
+
+  it('Preset 5 (publishingAndBuilders): max-height releases, min-priority routes, servable + sanctioned builders, branch ACLs, and retention', async () => {
+    const facts: Record<string, readonly DatalogTuple[]> = {
+      config: [
+        [vString('log_id'), vString('log:site-3way')],
+        [vString('default_branch'), vString('main')],
+        [vString('public_read_enabled'), vString('true')],
+      ],
+      release: [
+        [vString('main'), vString('tree-v1'), vInt(1n)],
+        [vString('main'), vString('tree-v2'), vInt(2n)],
+        [vString('canary'), vString('tree-bad'), vInt(1n)],
+        [vString('supervisor'), vString('tree-sup'), vInt(1n)],
+      ],
+      require_verified_build: [[vString('main')], [vString('canary')]],
+      trusted_builder: [[vString('builder-ok')], [vString('builder-rogue')]],
+      claim: [
+        [vString('builder-ok'), vString('drv-good'), vString('tree-v2')],
+        [vString('builder-rogue'), vString('drv-bad'), vString('tree-bad')],
+      ],
+      challenge: [[vString('auditor'), vString('builder-rogue'), vString('drv-bad'), vString('tree-honest')]],
+      challenge_verdict: [[vString('drv-bad'), vString('builder-rogue'), vString('guilty')]],
+      visitor: [[vString('acct:boss')], [vString('acct:guest')]],
+      log_member: [[vString('acct:boss')]],
+      route: [
+        [vString('acct:boss'), vString('supervisor'), vInt(1n)],
+        [vString('acct:boss'), vString('main'), vInt(5n)],
+      ],
+      branch_read_policy: [
+        [vString('main'), vString('all')],
+        [vString('members-only'), vString('members')],
+        [vString('supervisor'), vString('restricted')],
+      ],
+      hidden_branch: [[vString('supervisor')]],
+      branch_read_allow: [[vString('supervisor'), vString('acct:boss')]],
+      branch_read_request: [
+        [vString('acct:guest'), vString('main')],
+        [vString('acct:guest'), vString('supervisor')],
+        [vString('acct:boss'), vString('supervisor')],
+        [vString('acct:boss'), vString('members-only')],
+      ],
+      retain_authorized: [[vString('acct:boss'), vString('log:site-3way')]],
+      retention: [
+        [vString('log:site-3way'), vString('acct:boss'), vString('root-keep')],
+        [vString('log:site-3way'), vString('acct:boss'), vString('root-drop')],
+      ],
+      retention_released: [[vString('log:site-3way'), vString('root-drop')]],
+    }
+
+    const hooks: EvaluatorHooks = {
+      derives: (drv, out) =>
+        (valuesEqual(drv, vString('drv-good')) && valuesEqual(out, vString('tree-v2'))) ||
+        (valuesEqual(drv, vString('drv-bad')) && valuesEqual(out, vString('tree-bad'))),
+    }
+
+    const { jetRes } = await assert3WayPresetParity('publishingAndBuilders', facts, {
+      hooks,
+      tier: 'worker',
+    })
+    expect(jetRes.contains('servable', [vString('main'), vString('tree-v2')])).toBe(true)
+    expect(jetRes.contains('sanctioned_builder', [vString('builder-rogue')])).toBe(true)
+    expect(jetRes.contains('servable', [vString('canary'), vString('tree-bad')])).toBe(false)
+    expect(jetRes.contains('resolved_branch', [vString('acct:boss'), vString('supervisor')])).toBe(true)
+    expect(jetRes.contains('resolved_branch', [vString('acct:guest'), vString('main')])).toBe(true)
+    expect(jetRes.contains('can_read_branch', [vString('acct:boss'), vString('members-only')])).toBe(true)
+  })
+
+  it('Preset 6 (fuelAndNotifications): tumbling fuel & ingress rate windows + GC, prepaid gas min_val, and bad_notice K-confirmation', async () => {
+    const facts: Record<string, readonly DatalogTuple[]> = {
+      config: [
+        [vString('clock_time'), vInt(125_000n)],
+        [vString('ingress_rate_limit'), vInt(3n)],
+        [vString('bad_notice_threshold'), vInt(2n)],
+        [vString('paranoid_fuel_metered'), vString('true')],
+      ],
+      principal_active: [[vString('alice')], [vString('spammer')]],
+      fuel_request: [
+        [vString('alice'), vString('notes')],
+        [vString('spammer'), vString('notes')],
+      ],
+      topic_default_fuel: [[vString('notes'), vInt(10_000n)]],
+      unmetered_allow: [[vString('alice'), vString('notes')]],
+      fuel_quota_cap: [[vString('notes'), vInt(500n)]],
+      fuel_usage: [
+        [vString('alice'), vString('notes'), vString('old-1'), vInt(9999n), vInt(10_000n)],
+        [vString('alice'), vString('notes'), vString('f1'), vInt(200n), vInt(121_000n)],
+        [vString('spammer'), vString('notes'), vString('f2'), vInt(350n), vInt(121_000n)],
+        [vString('spammer'), vString('notes'), vString('f3'), vInt(250n), vInt(122_000n)],
+      ],
+      tx_gas_request: [
+        [vString('tx-ok'), vString('alice'), vString('ledger'), vInt(50_000n), vInt(2n)],
+        [vString('tx-broke'), vString('spammer'), vString('ledger'), vInt(50_000n), vInt(2n)],
+      ],
+      prepaid_balance: [
+        [vString('alice'), vInt(100_000n)],
+        [vString('spammer'), vInt(100n)],
+      ],
+      domain_per_fact_cap: [[vString('ledger'), vInt(20_000n)]],
+      ingress_event: [
+        [vString('alice'), vString('old-e1'), vInt(5_000n)],
+        [vString('alice'), vString('old-e2'), vInt(6_000n)],
+        [vString('alice'), vString('old-e3'), vInt(7_000n)],
+        [vString('alice'), vString('e1'), vInt(121_000n)],
+        [vString('alice'), vString('e2'), vInt(122_000n)],
+      ],
+      label_holder: [
+        [vString('grp:chat'), vString('alice')],
+        [vString('grp:chat'), vString('spammer')],
+        [vString('grp:chat'), vString('bob')],
+        [vString('grp:chat'), vString('carol')],
+      ],
+      bad_notice: [
+        [vString('grp:chat'), vString('spammer'), vString('n1'), vString('bob')],
+        [vString('grp:chat'), vString('spammer'), vString('n2'), vString('bob')],
+        [vString('grp:chat'), vString('alice'), vString('n3'), vString('bob')],
+      ],
+      bad_notice_confirm: [
+        [vString('grp:chat'), vString('spammer'), vString('n1'), vString('carol')],
+        [vString('grp:chat'), vString('spammer'), vString('n2'), vString('carol')],
+        [vString('grp:chat'), vString('alice'), vString('n3'), vString('carol')],
+      ],
+    }
+
+    const { jetRes } = await assert3WayPresetParity('fuelAndNotifications', facts, {
+      currentTime: 125_000n,
+      tier: 'worker',
+    })
+    expect(jetRes.gcStats.expiredTuples).toBe(4)
+    expect(jetRes.contains('fuel_budget', [vString('alice'), vString('notes'), vInt(10_000n)])).toBe(true)
+    expect(jetRes.contains('fuel_budget', [vString('spammer'), vString('notes'), vInt(10_000n)])).toBe(false)
+    expect(jetRes.contains('prepaid_fuel_budget', [vString('tx-ok'), vString('alice'), vString('ledger'), vInt(20_000n)])).toBe(true)
+    expect(jetRes.contains('notify_revoked', [vString('grp:chat'), vString('spammer')])).toBe(true)
+    expect(jetRes.contains('can', [vString('alice'), vString('notify'), vString('grp:chat')])).toBe(true)
+    expect(jetRes.contains('can', [vString('spammer'), vString('notify'), vString('grp:chat')])).toBe(false)
+  })
+
+  it('Preset 7 (paranoidAxes): valid Paranoid config, downgrade guard, invalid blind-clock reject check, fuel boundary, and Worker tier guards', async () => {
+    const devRec = fromJs({ subject: 'device' })
+    const agentRec = fromJs({ subject: 'agent' })
+
+    // 7a. Valid Paranoid config -> reject check passes
+    const validFacts: Record<string, readonly DatalogTuple[]> = {
+      trust_axis: [
+        [vString('admission'), vString('hardened')],
+        [vString('data_path'), vString('hardened')],
+        [vString('metadata'), vString('hardened')],
+      ],
+      clock_config: [[vString('notes'), vString('blind'), vString('arrival')]],
+      path_spec: [
+        [vString('p-crypto'), vString('cryptographic')],
+        [vString('p-service'), vString('service')],
+      ],
+      owner_admin_attestation: [
+        [vString('owner-dev'), devRec],
+        [vString('admin-agent'), agentRec],
+      ],
+      downgrade_request: [
+        [vString('owner-dev'), vString('data_path')],
+        [vString('admin-agent'), vString('data_path')],
+      ],
+    }
+    const { jetRes: validJet } = await assert3WayPresetParity('paranoidAxes', validFacts, {
+      tier: 'worker',
+    })
+    expect(validJet.allChecksPassed).toBe(true)
+    expect(validJet.contains('paranoid_active', [vString('true')])).toBe(true)
+    expect(validJet.contains('can_downgrade_axis', [vString('owner-dev'), vString('data_path')])).toBe(true)
+    expect(validJet.contains('can_downgrade_axis', [vString('admin-agent'), vString('data_path')])).toBe(false)
+
+    // 7b. Invalid axis combination -> reject "no_invalid_axis_combinations" fails identically across all 3!
+    const invalidFacts: Record<string, readonly DatalogTuple[]> = {
+      trust_axis: [
+        [vString('admission'), vString('hardened')],
+        [vString('data_path'), vString('hardened')],
+        [vString('metadata'), vString('hardened')],
+      ],
+      clock_config: [[vString('notes'), vString('blind'), vString('authored')]],
+    }
+    const { jetRes: invalidJet } = await assert3WayPresetParity('paranoidAxes', invalidFacts, {
+      tier: 'worker',
+    })
+    expect(invalidJet.allChecksPassed).toBe(false)
+    expect(invalidJet.checks).toEqual([
+      { index: 0, mode: 'reject', label: 'no_invalid_axis_combinations', passed: false },
+    ])
+
+    // 7c. Exact fuel exhaustion boundary on preset WASM jet
+    expect(validJet.steps).toBeGreaterThan(0)
+    const atExact = await evaluatePresetWithWasmJet('paranoidAxes', validFacts, {
+      budgetSteps: validJet.steps,
+    })
+    expect(atExact.allChecksPassed).toBe(true)
+    await expect(
+      evaluatePresetWithWasmJet('paranoidAxes', validFacts, { budgetSteps: validJet.steps - 1 }),
+    ).rejects.toThrow(FuelExhaustedError)
+
+    // 7d. Worker tier rejects tampered source, unknown rulesets, and predicate(...) programs loudly
+    await expect(
+      evaluatePresetWithWasmJet('paranoidAxes', validFacts, {
+        tier: 'worker',
+        program: `${PARANOID_AXES_RULES}\n// tampered`,
+      }),
+    ).rejects.toThrow(UnsupportedRulesetOnWorkerError)
+
+    await expect(
+      evaluatePresetWithWasmJet('customNonJetted' as StandardPresetName, validFacts, {
+        tier: 'worker',
+      }),
+    ).rejects.toThrow(UnsupportedRulesetOnWorkerError)
+
+    await expect(
+      evaluatePresetWithWasmJet('paranoidAxes', validFacts, {
+        tier: 'worker',
+        usesPredicateProgram: true,
+      }),
+    ).rejects.toThrow(UnsupportedRulesetOnWorkerError)
+  })
+
+  it('preserves 3-way parity on wire-escaping, negative floor buckets, duplicate-value sums, unmetered mode, lockbox blocking, authored clocks, and shuffled input order', async () => {
+    // 1. Wire escaping (tabs, newlines, backslashes, Unicode) + shuffled order-independence on openAdmission
+    const trickyLogId = vString('log:\t"alpha"\n\\beta\\—✓')
+    const openFacts: Record<string, readonly DatalogTuple[]> = {
+      config: [[vString('log_id'), trickyLogId]],
+      open_role: [[vString('writer')]],
+      open_join: [
+        [vString('dev\tone'), vString('writer'), vInt(1n), trickyLogId],
+        [vString('dev\ntwo\\x'), vString('writer'), vInt(2n), trickyLogId],
+      ],
+      admitted: [[vString('owner\r\n1'), vString('owner')]],
+    }
+    const { authorityRoot: openRoot1 } = await assert3WayPresetParity('openAdmission', openFacts)
+    const rng = makeRng(4242)
+    const shuffledOpenFacts: Record<string, readonly DatalogTuple[]> = {
+      ...openFacts,
+      open_join: shuffle(openFacts.open_join!, rng),
+    }
+    const { authorityRoot: openRoot2 } = await assert3WayPresetParity('openAdmission', shuffledOpenFacts)
+    expect(openRoot2).toBe(openRoot1)
+
+    // 2. Negative floor buckets (bucket(-1, 60000) == -1), duplicate Fuel values summed properly, unmetered enabled
+    const fuelEdgeFacts: Record<string, readonly DatalogTuple[]> = {
+      config: [
+        [vString('clock_time'), vInt(-1n)],
+        [vString('ingress_rate_limit'), vInt(5n)],
+        [vString('bad_notice_threshold'), vInt(2n)],
+      ],
+      principal_active: [[vString('alice')]],
+      fuel_request: [[vString('alice'), vString('notes')]],
+      topic_default_fuel: [[vString('notes'), vInt(1000n)]],
+      unmetered_allow: [[vString('alice'), vString('notes')]],
+      fuel_quota_cap: [[vString('notes'), vInt(300n)]],
+      fuel_usage: [
+        // Two distinct facts in bucket -1 with IDENTICAL fuel (200 each -> sum = 400 > 300!)
+        [vString('alice'), vString('notes'), vString('f1'), vInt(200n), vInt(-100n)],
+        [vString('alice'), vString('notes'), vString('f2'), vInt(200n), vInt(-50n)],
+        // Bucket -2 (-60001) should NOT count toward bucket -1
+        [vString('alice'), vString('notes'), vString('f0'), vInt(999n), vInt(-60_001n)],
+      ],
+      ingress_event: [[vString('alice'), vString('ev1'), vInt(-5_000n)]],
+      label_holder: [[vString('grp:neg'), vString('alice')]],
+    }
+    const { jetRes: fuelEdge } = await assert3WayPresetParity('fuelAndNotifications', fuelEdgeFacts)
+    expect(fuelEdge.contains('fuel_unmetered', [vString('alice'), vString('notes')])).toBe(true)
+    expect(fuelEdge.contains('fuel_quota_ok', [vString('alice'), vString('notes'), vInt(-1n)])).toBe(false)
+    expect(fuelEdge.contains('fuel_usage_bucket', [vString('alice'), vString('notes'), vInt(-2n), vString('f0'), vInt(999n)])).toBe(true)
+    expect(fuelEdge.contains('can', [vString('alice'), vString('notify'), vString('grp:neg')])).toBe(true)
+
+    // 3. attestedAdmission with authored clock + TreeKEM lockbox blocking rotation_cleared
+    const attestedEdgeFacts: Record<string, readonly DatalogTuple[]> = {
+      config: [
+        [vString('log_id'), vString('log:edge')],
+        [vString('clock_mode'), vString('authored')],
+        [vString('authority_time'), vInt(1000n)],
+        [vString('max_attestation_skew'), vInt(300n)],
+      ],
+      trusted_issuer: [[vString('oauth:google')]],
+      account_role: [[vString('acct:a'), vString('owner')]],
+      resource_item: [[vString('log:edge')]],
+      join_attestation: [
+        [vString('dev-join'), vString('acct:a'), vString('oauth:google'), vString('ok'), vInt(900n), vInt(1500n), vString('log:edge')],
+      ],
+      settled_join: [[vString('dev-settled'), vString('acct:a')]],
+      member_removed: [[vString('grp:locked'), vString('dev-gone'), vInt(1n)]],
+      group_epoch_rotated: [[vString('grp:locked'), vInt(2n), vString('treekem'), vString('ok')]],
+      // Lockbox STILL present for removed device in epoch 2 -> rotation NOT cleared -> writes stay blocked!
+      lockbox: [[vString('grp:locked'), vInt(2n), vString('dev-gone')]],
+      group_write_attempt: [[vString('grp:locked'), vInt(1n)]],
+    }
+    const { jetRes: attEdge } = await assert3WayPresetParity('attestedAdmission', attestedEdgeFacts, {
+      hooks: { attests: () => true },
+    })
+    expect(attEdge.contains('self_admitted', [vString('dev-join'), vString('acct:a')])).toBe(false)
+    expect(attEdge.contains('self_admitted', [vString('dev-settled'), vString('acct:a')])).toBe(true)
+    expect(attEdge.contains('group_write_blocked', [vString('grp:locked'), vInt(1n)])).toBe(true)
+
+    // 4. paranoidAxes default + intermediate axes + revoked owner blocked from downgrade
+    const axisEdgeFacts: Record<string, readonly DatalogTuple[]> = {
+      trust_axis: [
+        [vString('admission'), vString('intermediate')],
+        [vString('data_path'), vString('default')],
+        [vString('metadata'), vString('default')],
+      ],
+      path_spec: [
+        [vString('p-crypto'), vString('cryptographic')],
+        [vString('p-service'), vString('service')],
+      ],
+      owner_admin_attestation: [
+        [vString('dev-ok'), fromJs({ subject: 'device' })],
+        [vString('dev-rev'), fromJs({ subject: 'device' })],
+      ],
+      revoked_device: [[vString('dev-rev')]],
+      downgrade_request: [
+        [vString('dev-ok'), vString('admission')],
+        [vString('dev-rev'), vString('admission')],
+      ],
+    }
+    const { jetRes: axisEdge } = await assert3WayPresetParity('paranoidAxes', axisEdgeFacts)
+    expect(axisEdge.allChecksPassed).toBe(true)
+    expect(axisEdge.contains('passkey_keyring_allowed', [vString('true')])).toBe(true)
+    expect(axisEdge.contains('path_allowed', [vString('p-service')])).toBe(true)
+    expect(axisEdge.contains('can_downgrade_axis', [vString('dev-ok'), vString('admission')])).toBe(true)
+    expect(axisEdge.contains('can_downgrade_axis', [vString('dev-rev'), vString('admission')])).toBe(false)
   })
 })

@@ -7,24 +7,28 @@ import {
   evaluateAuthority,
   replayAuthority,
   signJoinAttestation,
-} from './redesign-authority.js'
-import type { AuthorityAssertion, AuthorityGenesis } from './redesign-authority.js'
+} from './datalog-authority.js'
+import { signHostRequest } from './datalog-authority.js'
+import type { AuthorityAssertion, AuthorityGenesis, HostRequestAction } from './datalog-authority.js'
 import { signFact } from '@chronolog/kernel'
 import {
-  createRedesignIdentity,
+  createLogIdentity,
   encryptFactForGroup,
   generateEpochKey,
-  RedesignHostService,
+  initialGroup,
+  LogService,
+  sealGroupLockbox,
+  signCheckpointClaim,
   signMailboxRegistration,
   verifyAuthorityBinding,
-} from './redesign-session.js'
-import type { RedesignPrincipalIdentity } from './redesign-session.js'
+} from './log-session.js'
+import type { LogPrincipalIdentity } from './log-session.js'
 
 const LOG = 'f'.repeat(64)
 
 function setup(overrides?: Partial<AuthorityGenesis>) {
-  const issuer = createRedesignIdentity()
-  const owner = createRedesignIdentity({ accountId: 'acct:owner' })
+  const issuer = createLogIdentity()
+  const owner = createLogIdentity({ accountId: 'acct:owner' })
   const genesis: AuthorityGenesis = {
     logId: LOG,
     creatorPublicKeyHex: owner.publicKeyHex,
@@ -38,7 +42,7 @@ function setup(overrides?: Partial<AuthorityGenesis>) {
   }
   let regs = AuthorityRegisters.initial(genesis)
   const history: { fact: ReturnType<typeof createAuthorityFact>; timeMs: number }[] = []
-  const submit = (author: RedesignPrincipalIdentity, assertions: AuthorityAssertion[], timeMs = 1_000) => {
+  const submit = (author: LogPrincipalIdentity, assertions: AuthorityAssertion[], timeMs = 1_000) => {
     const fact = createAuthorityFact({ logId: LOG, author, authorTimeMs: timeMs, assertions })
     const res = applyAuthorityFact(genesis, regs, evaluateAuthority(genesis, regs, timeMs), fact, timeMs)
     if (res.ok) {
@@ -47,9 +51,9 @@ function setup(overrides?: Partial<AuthorityGenesis>) {
     }
     return res
   }
-  const can = (who: RedesignPrincipalIdentity, action: string, timeMs = 1_000) =>
+  const can = (who: LogPrincipalIdentity, action: string, timeMs = 1_000) =>
     evaluateAuthority(genesis, regs, timeMs).queryCan(vString(who.publicKeyHex), vString(action), vString(LOG)).allowed
-  const join = (device: RedesignPrincipalIdentity, accountId: string, issuedAtMs: number, nowMs: number, signer = issuer) =>
+  const join = (device: LogPrincipalIdentity, accountId: string, issuedAtMs: number, nowMs: number, signer = issuer) =>
     submit(
       device,
       [
@@ -76,9 +80,9 @@ function setup(overrides?: Partial<AuthorityGenesis>) {
 describe('authority as sequenced signed facts', () => {
   it('admits only through principals who hold admit, and owners only through owners', () => {
     const { owner, submit, can } = setup()
-    const writer = createRedesignIdentity()
-    const admin = createRedesignIdentity()
-    const stranger = createRedesignIdentity()
+    const writer = createLogIdentity()
+    const admin = createLogIdentity()
+    const stranger = createLogIdentity()
 
     expect(submit(stranger, [{ relation: 'admit', principalHex: stranger.publicKeyHex, role: 'owner' }]).ok).toBe(false)
     expect(submit(owner, [{ relation: 'admit', principalHex: writer.publicKeyHex, role: 'writer' }]).ok).toBe(true)
@@ -95,8 +99,8 @@ describe('authority as sequenced signed facts', () => {
 
   it('removes devices with the right authority and keeps the creator', () => {
     const { owner, submit, can } = setup()
-    const writer = createRedesignIdentity()
-    const admin = createRedesignIdentity()
+    const writer = createLogIdentity()
+    const admin = createLogIdentity()
     submit(owner, [{ relation: 'admit', principalHex: writer.publicKeyHex, role: 'writer' }])
     submit(owner, [{ relation: 'admit', principalHex: admin.publicKeyHex, role: 'admin' }])
 
@@ -112,9 +116,9 @@ describe('authority as sequenced signed facts', () => {
 
   it('self-admits with a fresh trusted attestation; the log, not the device, picks the role', () => {
     const { owner, submit, can, join } = setup()
-    const rogue = createRedesignIdentity()
-    const phone = createRedesignIdentity()
-    const laptop = createRedesignIdentity()
+    const rogue = createLogIdentity()
+    const phone = createLogIdentity()
+    const laptop = createLogIdentity()
 
     expect(join(phone, 'acct:bob', 1_000, 1_000, rogue).ok).toBe(false)
     expect(join(phone, 'acct:bob', 1_000, 1_000_000).ok).toBe(false)
@@ -135,8 +139,8 @@ describe('authority as sequenced signed facts', () => {
 
   it('takes open joins only with open roles', () => {
     const { submit, can } = setup({ admissionPreset: 'openAdmission' })
-    const visitor = createRedesignIdentity()
-    const climber = createRedesignIdentity()
+    const visitor = createLogIdentity()
+    const climber = createLogIdentity()
     expect(submit(visitor, [{ relation: 'open_join', role: 'writer' }]).ok).toBe(true)
     expect(can(visitor, 'write')).toBe(true)
     expect(submit(climber, [{ relation: 'open_join', role: 'admin' }]).ok).toBe(false)
@@ -145,8 +149,8 @@ describe('authority as sequenced signed facts', () => {
 
   it('replays settled authority facts to the same answers', () => {
     const { genesis, owner, submit, join, history, regs } = setup()
-    const writer = createRedesignIdentity()
-    const phone = createRedesignIdentity()
+    const writer = createLogIdentity()
+    const phone = createLogIdentity()
     submit(owner, [{ relation: 'admit', principalHex: writer.publicKeyHex, role: 'writer' }])
     join(phone, 'acct:bob', 1_000, 1_100)
     submit(owner, [{ relation: 'revoke_device', principalHex: writer.publicKeyHex }], 1_200)
@@ -159,9 +163,9 @@ describe('authority as sequenced signed facts', () => {
 
 describe('host sequencing of authority facts', () => {
   it('settles authority facts on the authority domain, with the can root in the signed statement', async () => {
-    const host = new RedesignHostService()
-    const owner = createRedesignIdentity({ accountId: 'acct:owner' })
-    const writer = createRedesignIdentity()
+    const host = new LogService()
+    const owner = createLogIdentity({ accountId: 'acct:owner' })
+    const writer = createLogIdentity()
     const genesis = await host.createLog({ creator: owner })
 
     const forged = createAuthorityFact({
@@ -189,7 +193,7 @@ describe('host sequencing of authority facts', () => {
     expect(verifyAuthorityBinding(boot.genesis, boot.authorityStatement, '0'.repeat(64))).toBe(false)
     const swapped = { ...boot.genesis, trustedIssuers: [writer.publicKeyHex] }
     expect(verifyAuthorityBinding(swapped, boot.authorityStatement, boot.authorityRoot)).toBe(false)
-    const otherHost = new RedesignHostService()
+    const otherHost = new LogService()
     const impostor = { ...boot.genesis, sequencerPublicKeyHex: otherHost.identity.publicKeyHex }
     expect(verifyAuthorityBinding(impostor, boot.authorityStatement, boot.authorityRoot)).toBe(false)
   })
@@ -197,20 +201,21 @@ describe('host sequencing of authority facts', () => {
 
 describe('host intake of encrypted envelopes', () => {
   async function privateLog() {
-    const host = new RedesignHostService()
-    const owner = createRedesignIdentity({ accountId: 'acct:owner' })
-    const writer = createRedesignIdentity()
+    const host = new LogService()
+    const owner = createLogIdentity({ accountId: 'acct:owner' })
+    const writer = createLogIdentity()
     const group = 'a'.repeat(64)
+    const groupKey = generateEpochKey()
     const genesis = await host.createLog({
       creator: owner,
       domains: [{ domain: 'private', label: group, isDefaultDomain: true, topics: ['notes'], order: 'arrival' }],
+      initialGroups: [initialGroup(group, groupKey)],
     })
     await host.admitPrincipal(genesis.logId, { admitter: owner, principalHex: writer.publicKeyHex, role: 'writer' })
-    const groupKey = generateEpochKey()
-    const factBy = (author: RedesignPrincipalIdentity) =>
+    const factBy = (author: LogPrincipalIdentity) =>
       signFact(
         {
-          v: 3,
+          v: 1,
           author: author.publicKey,
           authorTime: 5,
           target: { kind: 'log', logId: genesis.logId },
@@ -225,7 +230,7 @@ describe('host intake of encrypted envelopes', () => {
 
   it('rejects an envelope that claims someone else as its author', async () => {
     const { host, writer, genesis, groupKey, factBy } = await privateLog()
-    const intruder = createRedesignIdentity()
+    const intruder = createLogIdentity()
     const own = await encryptFactForGroup({ fact: factBy(intruder), authorSigningSeed: intruder.signingSeed, groupKey, epoch: 1 })
     // Signed honestly as itself: a non-member may not write
     const asSelf = await host.submitEntry(genesis.logId, { domain: 'private', encryptedEnvelope: own })
@@ -248,7 +253,7 @@ describe('host intake of encrypted envelopes', () => {
     const before = await host.submitEntry(genesis.logId, { domain: 'private', encryptedEnvelope: hidden })
     expect(before.ok).toBe(false)
 
-    const outsider = createRedesignIdentity()
+    const outsider = createLogIdentity()
     const bogus = host.registerGroupMailboxKey(genesis.logId, {
       group,
       epoch: 1,
@@ -270,7 +275,7 @@ describe('host intake of encrypted envelopes', () => {
     const { host, writer, genesis } = await privateLog()
     const publicFact = signFact(
       {
-        v: 3,
+        v: 1,
         author: writer.publicKey,
         authorTime: 5,
         target: { kind: 'log', logId: genesis.logId },
@@ -281,5 +286,119 @@ describe('host intake of encrypted envelopes', () => {
     )
     const res = await host.submitEntry(genesis.logId, { domain: 'private', publicFact })
     expect(res.ok).toBe(false)
+  })
+})
+
+describe('host actions need signed facts or signed requests', () => {
+  async function teamLog() {
+    const host = new LogService()
+    const owner = createLogIdentity({ accountId: 'acct:owner' })
+    const writer = createLogIdentity()
+    const outsider = createLogIdentity()
+    const group = 'b'.repeat(64)
+    const key1 = generateEpochKey()
+    const genesis = await host.createLog({
+      creator: owner,
+      domains: [{ domain: 'team', label: group, isDefaultDomain: true, topics: ['notes'], order: 'arrival' }],
+      initialGroups: [initialGroup(group, key1)],
+    })
+    await host.admitPrincipal(genesis.logId, { admitter: owner, principalHex: writer.publicKeyHex, role: 'writer' })
+    const box = (recipient: LogPrincipalIdentity, epochKey = key1, epoch = 1) =>
+      sealGroupLockbox({
+        logId: genesis.logId,
+        group,
+        epoch,
+        epochKey,
+        recipientPublicKeyHex: recipient.publicKeyHex,
+        recipientWrapPublicKey: recipient.wrapPublicKey,
+      })
+    const req = <B>(signer: LogPrincipalIdentity, action: HostRequestAction, body: B, logId = genesis.logId) =>
+      signHostRequest({ action, logId, body, issuedAtMs: 0, signer })
+    return { host, owner, writer, outsider, group, key1, genesis, box, req }
+  }
+
+  it('stores only lockboxes from readers that match the on-log key commitment, once', async () => {
+    const { host, owner, writer, outsider, genesis, box, req } = await teamLog()
+    const good = await box(writer)
+    expect(host.storeLockboxes(genesis.logId, req(outsider, 'store_lockboxes', { lockboxes: [good] })).ok).toBe(false)
+    const forged = await box(writer, generateEpochKey())
+    expect(host.storeLockboxes(genesis.logId, req(owner, 'store_lockboxes', { lockboxes: [forged] })).ok).toBe(false)
+    const request = req(owner, 'store_lockboxes', { lockboxes: [good] })
+    expect(host.storeLockboxes(genesis.logId, request).ok).toBe(true)
+    expect(host.storeLockboxes(genesis.logId, request).ok).toBe(false) // replayed nonce
+    const replacement = await box(writer)
+    expect(host.storeLockboxes(genesis.logId, req(owner, 'store_lockboxes', { lockboxes: [replacement] })).ok).toBe(false)
+  })
+
+  it('rotates groups only through principals who may admit', async () => {
+    const { host, owner, writer, group, genesis, box } = await teamLog()
+    const key2 = generateEpochKey()
+    const boxes = [await box(owner, key2, 2), await box(writer, key2, 2)]
+    await expect(
+      host.rotateGroupEpoch(genesis.logId, { rotator: writer, group, newEpoch: 2, newLockboxes: boxes }),
+    ).rejects.toThrow(/AUTHORITY_UNAUTHORIZED/u)
+    const rot = await host.rotateGroupEpoch(genesis.logId, { rotator: owner, group, newEpoch: 2, newLockboxes: boxes })
+    expect(rot.minWriteEpoch).toBe(2)
+    expect(host.getGroupEpochInfo(genesis.logId, group)).toEqual({ currentEpoch: 2, minWriteEpoch: 2 })
+  })
+
+  it('subscribes and delivers only for the signer, and only readers subscribe to groups', async () => {
+    const { host, writer, outsider, group, req } = await teamLog()
+    expect(() => host.registerSubscription(req(outsider, 'subscribe', { group, opaqueTags: [] }))).toThrow(/UNAUTHORIZED/u)
+    const sub = host.registerSubscription(req(writer, 'subscribe', { group, opaqueTags: [] }))
+    expect(sub.subscriberHex).toBe(writer.publicKeyHex)
+    expect(() =>
+      host.updateSubscriptionTags(req(outsider, 'update_subscription', { subscriptionId: sub.subscriptionId, opaqueTags: ['x'] })),
+    ).toThrow(/SUBSCRIPTION_NOT_YOURS/u)
+    // The queue drained is always the signer's own
+    expect(host.deliverNotices(req(outsider, 'deliver_notices', { consume: true }))).toHaveLength(0)
+  })
+
+  it('needs bind to publish exports or declare imports, read to relay an import, admin to delete', async () => {
+    const { host, owner, writer, outsider, genesis, req } = await teamLog()
+    const body = { domain: 'team', viewName: 'v', entries: [['k', new Uint8Array([1])]] as const }
+    await expect(host.publishExportedView(genesis.logId, req(writer, 'publish_export', body))).rejects.toThrow(/bind/u)
+    const cut = await host.publishExportedView(genesis.logId, req(owner, 'publish_export', body))
+
+    const imp = { alias: 'self', sourceLogId: genesis.logId, height: cut.height, statementHash: cut.statementHash, root: cut.viewRoot }
+    await expect(host.activateForeignImport(genesis.logId, { activator: writer, ...imp })).rejects.toThrow(/bind/u)
+    await host.activateForeignImport(genesis.logId, { activator: owner, ...imp })
+    await host.activateForeignImport(genesis.logId, { activator: writer, ...imp, height: cut.height + 1 })
+    await expect(host.activateForeignImport(genesis.logId, { activator: writer, ...imp, height: 0 })).rejects.toThrow(/already at height/u)
+
+    await expect(host.deleteLog(req(writer, 'delete_log', {}))).rejects.toThrow(/admin/u)
+    await expect(host.deleteLog(req(outsider, 'delete_log', {}))).rejects.toThrow(/admin/u)
+    expect((await host.deleteLog(req(owner, 'delete_log', {}))).deletedLogId).toBe(genesis.logId)
+  })
+
+  it('records bad-notice reports as facts by readers only', async () => {
+    const { host, owner, writer, outsider, group, genesis } = await teamLog()
+    const report = { group, senderHex: writer.publicKeyHex, factHash: 'c'.repeat(64), viewHash: 'd'.repeat(64) }
+    await expect(host.reportBadNotice(genesis.logId, { reporter: outsider, ...report })).rejects.toThrow(/read/u)
+    await expect(host.reportBadNotice(genesis.logId, { reporter: writer, ...report })).rejects.toThrow(/own notice/u)
+    const status = await host.reportBadNotice(genesis.logId, { reporter: owner, ...report })
+    expect(status.notifyRevoked).toBe(false)
+  })
+
+  it('accepts checkpoint claims from writers that name the domain statement', async () => {
+    const host = new LogService()
+    const owner = createLogIdentity()
+    const writer = createLogIdentity()
+    const outsider = createLogIdentity()
+    const genesis = await host.createLog({ creator: owner })
+    await host.admitPrincipal(genesis.logId, { admitter: owner, principalHex: writer.publicKeyHex, role: 'writer' })
+    const stmt = (await host.boot({ logId: genesis.logId })).domainStatements['public']!
+    const root = 'e'.repeat(64)
+    const claimBy = (signer: LogPrincipalIdentity) =>
+      signCheckpointClaim({ logId: genesis.logId, domain: 'public', statement: stmt, stateRoot: root, signer })
+
+    await expect(
+      host.publishCheckpoint(genesis.logId, { domain: 'public', height: stmt.height, stateRoot: root, claim: claimBy(outsider) }),
+    ).rejects.toThrow(/UNAUTHORIZED/u)
+    await expect(
+      host.publishCheckpoint(genesis.logId, { domain: 'public', height: stmt.height, stateRoot: 'f'.repeat(64), claim: claimBy(writer) }),
+    ).rejects.toThrow(/MISMATCH/u)
+    const cp = await host.publishCheckpoint(genesis.logId, { domain: 'public', height: stmt.height, stateRoot: root, claim: claimBy(writer) })
+    expect(cp.claim.signer).toEqual(writer.publicKey)
   })
 })

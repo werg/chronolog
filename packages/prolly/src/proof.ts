@@ -14,7 +14,7 @@ import {
   buildBinaryMerkleSteps,
   computeCasHashPure,
   computeProllyRootHeaderHash,
-  decodeProllyNode,
+  decodeProllyNodeCached,
   decodeSafeNonNegInt,
   EMPTY_TREE_MERKLE_HASH,
   hashProllyEntry,
@@ -115,7 +115,7 @@ async function loadRootHeader(
   if (!isHex32(root)) throw new Error(`PROLLY_ROOT_HASH_INVALID: ${root}`)
   const casNode = await store.get(root, partition)
   if (casNode === null) throw new Error(`PROLLY_NODE_MISSING: ${root}`)
-  const decoded = decodeProllyNode(casNode.bytes)
+  const decoded = decodeProllyNodeCached(store, root, casNode.bytes)
   if (decoded.kind !== 'root') throw new Error(`PROLLY_ROOT_INVALID: ${root}`)
   return {
     keyMode: decoded.keyMode,
@@ -135,21 +135,32 @@ async function loadLeafOrBranch(
 ): Promise<ProllyLeafNode | ProllyBranchNode> {
   const casNode = await store.get(hash, partition)
   if (casNode === null) throw new Error(`PROLLY_NODE_MISSING: ${hash}`)
-  const decoded = decodeProllyNode(casNode.bytes)
+  const decoded = decodeProllyNodeCached(store, hash, casNode.bytes)
   if (decoded.kind === 'root') throw new Error(`PROLLY_UNEXPECTED_ROOT_NODE: ${hash}`)
   return decoded
 }
 
+const branchMerkleItemsCache = new WeakMap<ProllyBranchNode, readonly MerkleLeafItem[]>()
+const leafMerkleItemsCache = new WeakMap<ProllyLeafNode, readonly MerkleLeafItem[]>()
+
 function buildBranchLevelProof(node: ProllyBranchNode, childIndex: number): ProllyLevelProof {
-  const items: MerkleLeafItem[] = node.children.map(c => ({ count: c.count, hash: c.merkleHash }))
+  let items = branchMerkleItemsCache.get(node)
+  if (items === undefined) {
+    items = node.children.map(c => ({ count: c.count, hash: c.merkleHash }))
+    branchMerkleItemsCache.set(node, items)
+  }
   return { steps: buildBinaryMerkleSteps(items, childIndex) }
 }
 
 function buildLeafLevelProof(node: ProllyLeafNode, entryIndex: number): ProllyLevelProof {
-  const items: MerkleLeafItem[] = node.entries.map(e => ({
-    count: 1,
-    hash: hashProllyEntry(e.storageKey, e.valueHash),
-  }))
+  let items = leafMerkleItemsCache.get(node)
+  if (items === undefined) {
+    items = node.entries.map(e => ({
+      count: 1,
+      hash: hashProllyEntry(e.storageKey, e.valueHash),
+    }))
+    leafMerkleItemsCache.set(node, items)
+  }
   return { steps: buildBinaryMerkleSteps(items, entryIndex) }
 }
 
@@ -223,6 +234,12 @@ interface LocateResult {
   readonly index: number
   /** Recorded path when found (for zero-extra-read inclusion proof construction). */
   readonly entryProof?: ProllyEntryProof
+  /** Recorded branch path & leaf when absent inside a leaf, enabling zero-extra-read neighbour proofs. */
+  readonly absentPath?: {
+    readonly leaf: ProllyLeafNode
+    readonly pos: number
+    readonly branchPath: readonly { readonly level: number; readonly node: ProllyBranchNode; readonly chosen: number }[]
+  }
 }
 
 async function locateStorageKey(
@@ -230,10 +247,11 @@ async function locateStorageKey(
   header: ProllyRootHeader,
   targetStorageKey: Uint8Array,
   partition: CasPartition | 'any',
+  wantInclusionProof = true,
 ): Promise<LocateResult> {
   if (header.count === 0) return { found: false, index: 0 }
 
-  const levels: ProllyLevelProof[] = new Array<ProllyLevelProof>(header.height + 1)
+  const branchPath: { readonly level: number; readonly node: ProllyBranchNode; readonly chosen: number }[] = []
   let baseIndex = 0
   let currentHash = header.nodeCasHash
   let expectedLevel = header.height
@@ -250,7 +268,7 @@ async function locateStorageKey(
     for (let i = 0; i < chosen; i++) {
       baseIndex += node.children[i]!.count
     }
-    levels[expectedLevel] = buildBranchLevelProof(node, chosen)
+    branchPath.push({ level: expectedLevel, node, chosen })
     currentHash = node.children[chosen]!.casHash
     expectedLevel -= 1
   }
@@ -259,8 +277,16 @@ async function locateStorageKey(
   if (leaf.kind !== 'leaf') throw new Error('PROLLY_CORRUPT_LEVEL: expected leaf at 0')
   const pos = lowerBoundKeys(leaf.entries, e => e.storageKey, targetStorageKey)
   if (pos < leaf.entries.length && equalBytes(leaf.entries[pos]!.storageKey, targetStorageKey)) {
+    if (!wantInclusionProof) {
+      return { found: true, index: baseIndex + pos }
+    }
     const entry = leaf.entries[pos]!
+    const levels: ProllyLevelProof[] = new Array<ProllyLevelProof>(header.height + 1)
     levels[0] = buildLeafLevelProof(leaf, pos)
+    for (let i = 0; i < branchPath.length; i++) {
+      const bp = branchPath[i]!
+      levels[bp.level] = buildBranchLevelProof(bp.node, bp.chosen)
+    }
     return {
       found: true,
       index: baseIndex + pos,
@@ -271,7 +297,7 @@ async function locateStorageKey(
       },
     }
   }
-  return { found: false, index: baseIndex + pos }
+  return { found: false, index: baseIndex + pos, absentPath: { leaf, pos, branchPath } }
 }
 
 /**
@@ -327,11 +353,39 @@ export async function proveAbsence(
     }
   }
   const targetStorageKey = toStorageKey(key, header.keyMode, header.domain)
-  const located = await locateStorageKey(store, header, targetStorageKey, partition)
+  const located = await locateStorageKey(store, header, targetStorageKey, partition, false)
   if (located.found) return null
 
+  const buildFromAbsentPath = (
+    path: NonNullable<LocateResult['absentPath']>,
+    entryPos: number,
+    sharedBranchLevels?: readonly ProllyLevelProof[],
+  ): ProllyEntryProof => {
+    const entry = path.leaf.entries[entryPos]!
+    const levels: ProllyLevelProof[] = new Array<ProllyLevelProof>(header.height + 1)
+    levels[0] = buildLeafLevelProof(path.leaf, entryPos)
+    if (sharedBranchLevels !== undefined) {
+      for (let l = 1; l <= header.height; l++) {
+        levels[l] = sharedBranchLevels[l]!
+      }
+    } else {
+      for (let i = 0; i < path.branchPath.length; i++) {
+        const bp = path.branchPath[i]!
+        levels[bp.level] = buildBranchLevelProof(bp.node, bp.chosen)
+      }
+    }
+    return {
+      storageKey: copyBytes(entry.storageKey),
+      valueHash: entry.valueHash,
+      levels,
+    }
+  }
+
   if (located.index === 0) {
-    const right = await proveEntryByIndex(store, header, 0, partition)
+    const right =
+      located.absentPath !== undefined && located.absentPath.pos === 0
+        ? buildFromAbsentPath(located.absentPath, 0)
+        : await proveEntryByIndex(store, header, 0, partition)
     return {
       kind: 'absence',
       reason: 'below-min',
@@ -350,9 +404,37 @@ export async function proveAbsence(
       left,
     }
   }
+  // Fast path: when both bracketing neighbours lie inside the same leaf, share the branch proofs!
+  if (
+    located.absentPath !== undefined &&
+    located.absentPath.pos > 0 &&
+    located.absentPath.pos < located.absentPath.leaf.entries.length
+  ) {
+    const sharedBranchLevels: ProllyLevelProof[] = new Array<ProllyLevelProof>(header.height + 1)
+    for (let i = 0; i < located.absentPath.branchPath.length; i++) {
+      const bp = located.absentPath.branchPath[i]!
+      sharedBranchLevels[bp.level] = buildBranchLevelProof(bp.node, bp.chosen)
+    }
+    const left = buildFromAbsentPath(located.absentPath, located.absentPath.pos - 1, sharedBranchLevels)
+    const right = buildFromAbsentPath(located.absentPath, located.absentPath.pos, sharedBranchLevels)
+    return {
+      kind: 'absence',
+      reason: 'between',
+      rootHeader: header,
+      key: copyBytes(key),
+      left,
+      right,
+    }
+  }
+  const rightFromPath =
+    located.absentPath !== undefined && located.absentPath.pos < located.absentPath.leaf.entries.length
+      ? buildFromAbsentPath(located.absentPath, located.absentPath.pos)
+      : undefined
   const [left, right] = await Promise.all([
     proveEntryByIndex(store, header, located.index - 1, partition),
-    proveEntryByIndex(store, header, located.index, partition),
+    rightFromPath !== undefined
+      ? Promise.resolve(rightFromPath)
+      : proveEntryByIndex(store, header, located.index, partition),
   ])
   return {
     kind: 'absence',

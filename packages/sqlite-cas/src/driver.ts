@@ -169,14 +169,18 @@ export async function createSqliteCasDriver(options: CreateSqliteCasDriverOption
       droppedViews: Set<string>
     } | null = null
 
-    const chargeIo = (amt: number): boolean => {
+    const chargeIo = (amt: number, kind: 'pageReads' | 'pageWrites'): boolean => {
       if (activeFuel === null || amt <= 0) return true
       activeFuel.ioBytes += amt
       const due = Math.floor(activeFuel.ioBytes / HOST_BYTES_PER_FUEL)
-      if (due > activeFuel.charged) {
-        try { activeFuel.meter.charge(due - activeFuel.charged) } catch { return false }
-        activeFuel.charged = due
+      const legacyDelta = due > activeFuel.charged ? due - activeFuel.charged : 0
+      const pages = Math.max(1, Math.ceil(amt / 4096))
+      try {
+        activeFuel.meter.chargeResource(kind, pages, legacyDelta)
+      } catch {
+        return false
       }
+      if (due > activeFuel.charged) activeFuel.charged = due
       return true
     }
     // A synchronous state lookup may discover a cold CAS path. Return through C normally, then
@@ -191,7 +195,7 @@ export async function createSqliteCasDriver(options: CreateSqliteCasDriverOption
     mod._casHooks = {
       read(offset, bufPtr, amt) {
         if (activeFile === null) return SQLITE_IOERR
-        if (!chargeIo(amt)) return SQLITE_IOERR
+        if (!chargeIo(amt, 'pageReads')) return SQLITE_IOERR
         try {
           const dest = mod.HEAPU8.subarray(bufPtr, bufPtr + amt)
           const full = activeFile.readInto(offset, dest)
@@ -203,7 +207,7 @@ export async function createSqliteCasDriver(options: CreateSqliteCasDriverOption
       },
       write(offset, bufPtr, amt) {
         if (activeFile === null) return SQLITE_IOERR
-        if (!chargeIo(amt)) return SQLITE_IOERR
+        if (!chargeIo(amt, 'pageWrites')) return SQLITE_IOERR
         const src = mod.HEAPU8.subarray(bufPtr, bufPtr + amt)
         activeFile.writeFrom(offset, src)
         return SQLITE_OK
@@ -323,7 +327,7 @@ export async function createSqliteCasDriver(options: CreateSqliteCasDriverOption
       },
       progress() {
         if (activeFuel === null) return 0
-        try { activeFuel.meter.charge(1); return 0 } catch { return 1 }
+        try { activeFuel.meter.chargeResource('sqlSteps', 1000, 1); return 0 } catch { return 1 }
       },
       historyNum(row, col) {
         const item = activeIntrospection?.history?.[row]

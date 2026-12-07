@@ -1,5 +1,6 @@
 import {
   bytesToHex,
+  equalBytes,
   sha256Sync,
   utf8,
 } from '@chronolog/canonical'
@@ -97,6 +98,16 @@ export interface MlsPublicGroupState {
 const LEAF_SIGN_DOMAIN = utf8('chronolog/pq-mls/leaf/v1')
 const COMMIT_SIGN_DOMAIN = utf8('chronolog/pq-mls/commit/v1')
 const UPDATE_SIGN_DOMAIN = utf8('chronolog/pq-mls/update/v1')
+const EMPTY_TREE_HASH = bytesToHex(sha256Sync(utf8('chronolog/pq-mls/empty-tree/v1')))
+const JOINER_INFO = utf8('chronolog/pq-mls/joiner/v1')
+const EPOCH_INFO = utf8('chronolog/pq-mls/epoch/v1')
+const INIT_INFO = utf8('chronolog/pq-mls/init/v1')
+const APP_INFO = utf8('chronolog/pq-mls/app/v1')
+const CONFIRM_INFO = utf8('chronolog/pq-mls/confirm/v1')
+const PATH_SECRET_INFO = utf8('chronolog/pq-mls/path-secret/v1')
+
+const LEAF_HASH_CACHE = new WeakMap<MlsLeafNode, { readonly index: number; readonly hash: Uint8Array }>()
+const BLANK_LEAF_HASH_CACHE = new Map<number, Uint8Array>()
 
 function concatBytes(a: Uint8Array, b: Uint8Array): Uint8Array {
   const out = new Uint8Array(a.length + b.length)
@@ -159,23 +170,38 @@ export function verifyMlsLeafNode(leaf: MlsLeafNode): boolean {
 /** Deterministic RFC 9420-style binary Merkle ratchet tree hash (zero RNG). */
 export function computeRatchetTreeHash(leaves: ReadonlyArray<MlsLeafNode | null>): string {
   if (leaves.length === 0) {
-    return bytesToHex(sha256Sync(utf8('chronolog/pq-mls/empty-tree/v1')))
+    return EMPTY_TREE_HASH
   }
-  const leafHashes: Uint8Array[] = leaves.map((leaf, index) => {
-    if (leaf === null) {
-      return sha256Sync(encodeKernelCbor({ kind: 'blank', index }))
+  const leafHashes: Uint8Array[] = new Array<Uint8Array>(leaves.length)
+  for (let index = 0; index < leaves.length; index++) {
+    const leaf = leaves[index]
+    if (leaf === null || leaf === undefined) {
+      let blankHash = BLANK_LEAF_HASH_CACHE.get(index)
+      if (blankHash === undefined) {
+        blankHash = sha256Sync(encodeKernelCbor({ kind: 'blank', index }))
+        if (BLANK_LEAF_HASH_CACHE.size < 4096) BLANK_LEAF_HASH_CACHE.set(index, blankHash)
+      }
+      leafHashes[index] = blankHash
+    } else {
+      const cached = LEAF_HASH_CACHE.get(leaf)
+      if (cached !== undefined && cached.index === index) {
+        leafHashes[index] = cached.hash
+      } else {
+        const hash = sha256Sync(
+          encodeKernelCbor({
+            kind: 'leaf',
+            index,
+            identityKey: leaf.identityKey,
+            encryptionKey: leaf.encryptionKey,
+            credential: leaf.credential,
+            signature: leaf.signature,
+          }),
+        )
+        LEAF_HASH_CACHE.set(leaf, { index, hash })
+        leafHashes[index] = hash
+      }
     }
-    return sha256Sync(
-      encodeKernelCbor({
-        kind: 'leaf',
-        index,
-        identityKey: leaf.identityKey,
-        encryptionKey: leaf.encryptionKey,
-        credential: leaf.credential,
-        signature: leaf.signature,
-      }),
-    )
-  })
+  }
   let level = leafHashes
   while (level.length > 1) {
     const next: Uint8Array[] = []
@@ -206,11 +232,11 @@ function deriveEpochSecrets(
   readonly confirmationKey: Uint8Array
 } {
   const context = encodeKernelCbor({ suite: PQ_MLS_CIPHERSUITE, groupId, epoch, transcriptHash })
-  const joinerSecret = Uint8Array.from(hkdf(sha256, commitSecret, initSecret, utf8('chronolog/pq-mls/joiner/v1'), 32))
-  const epochSecret = Uint8Array.from(hkdf(sha256, joinerSecret, context, utf8('chronolog/pq-mls/epoch/v1'), 32))
-  const nextInitSecret = Uint8Array.from(hkdf(sha256, epochSecret, context, utf8('chronolog/pq-mls/init/v1'), 32))
-  const applicationSecret = Uint8Array.from(hkdf(sha256, epochSecret, context, utf8('chronolog/pq-mls/app/v1'), 32))
-  const confirmationKey = Uint8Array.from(hkdf(sha256, epochSecret, context, utf8('chronolog/pq-mls/confirm/v1'), 32))
+  const joinerSecret = Uint8Array.from(hkdf(sha256, commitSecret, initSecret, JOINER_INFO, 32))
+  const epochSecret = Uint8Array.from(hkdf(sha256, joinerSecret, context, EPOCH_INFO, 32))
+  const nextInitSecret = Uint8Array.from(hkdf(sha256, epochSecret, context, INIT_INFO, 32))
+  const applicationSecret = Uint8Array.from(hkdf(sha256, epochSecret, context, APP_INFO, 32))
+  const confirmationKey = Uint8Array.from(hkdf(sha256, epochSecret, context, CONFIRM_INFO, 32))
   return { nextInitSecret, epochSecret, applicationSecret, confirmationKey }
 }
 
@@ -341,7 +367,7 @@ export async function createPqMlsCommit(params: {
   }
   if (params.senderLeafIndex !== null) {
     const senderLeaf = params.state.tree.leaves[params.senderLeafIndex]
-    if (!senderLeaf || bytesToHex(senderLeaf.identityKey) !== bytesToHex(params.senderIdentityKey)) {
+    if (!senderLeaf || !equalBytes(senderLeaf.identityKey, params.senderIdentityKey)) {
       throw new Error('PQ_MLS_SENDER_NOT_IN_TREE')
     }
   }
@@ -355,18 +381,19 @@ export async function createPqMlsCommit(params: {
     epoch: nextEpoch,
     nextTreeHash,
   })
-  const info = utf8('chronolog/pq-mls/path-secret/v1')
-  const encryptedPathSecrets: MlsEncryptedPathSecret[] = []
+  const sealTasks: Promise<MlsEncryptedPathSecret>[] = []
   for (let i = 0; i < nextLeaves.length; i++) {
     const leaf = nextLeaves[i]
     if (!leaf) continue
-    const sealed = await mlkemSealBase(leaf.encryptionKey, commitSecret, info, aad)
-    encryptedPathSecrets.push({
-      recipientLeafIndex: i,
-      encapsulatedKey: sealed.encapsulatedKey,
-      ciphertext: sealed.ciphertext,
-    })
+    sealTasks.push(
+      mlkemSealBase(leaf.encryptionKey, commitSecret, PATH_SECRET_INFO, aad).then(sealed => ({
+        recipientLeafIndex: i,
+        encapsulatedKey: sealed.encapsulatedKey,
+        ciphertext: sealed.ciphertext,
+      })),
+    )
   }
+  const encryptedPathSecrets: MlsEncryptedPathSecret[] = await Promise.all(sealTasks)
   const nextTranscriptHash = bytesToHex(
     sha256Sync(
       encodeKernelCbor({
@@ -450,7 +477,7 @@ export function verifyMlsCommitDeterministic(
       }
     } else {
       const senderLeaf = publicState.tree.leaves[commit.senderLeafIndex]
-      if (!senderLeaf || bytesToHex(senderLeaf.identityKey) !== bytesToHex(commit.senderIdentityKey)) {
+      if (!senderLeaf || !equalBytes(senderLeaf.identityKey, commit.senderIdentityKey)) {
         return { ok: false, reason: 'PQ_MLS_UNKNOWN_SENDER_LEAF' }
       }
     }
@@ -464,12 +491,13 @@ export function verifyMlsCommitDeterministic(
       return { ok: false, reason: 'PQ_MLS_TREE_HASH_MISMATCH' }
     }
     // Verify encrypted path secrets cover ONLY active non-excluded leaves (zero secret boxed to removed members!).
+    const excluded = options?.excludedIdentityKeys
+    const checkExcluded = excluded !== undefined && excluded.size > 0
     const activeLeafIndices = new Set<number>()
     for (let i = 0; i < nextLeaves.length; i++) {
       const leaf = nextLeaves[i]
       if (!leaf) continue
-      const pkHex = bytesToHex(leaf.identityKey)
-      if (options?.excludedIdentityKeys?.has(pkHex)) {
+      if (checkExcluded && excluded.has(bytesToHex(leaf.identityKey))) {
         return { ok: false, reason: 'PQ_MLS_EXCLUDED_MEMBER_STILL_IN_TREE' }
       }
       activeLeafIndices.add(i)
@@ -526,8 +554,8 @@ export async function processPqMlsCommit(params: {
   const myBox = params.commit.encryptedPathSecrets.find(entry => entry.recipientLeafIndex === params.myLeafIndex)
   if (!myBox) throw new Error('PQ_MLS_MEMBER_REMOVED_OR_MISSING_BOX')
   const myLeaf = verified.nextPublicState.tree.leaves[params.myLeafIndex]
-      const myPub = mlkemPublicKeyFromSeed(params.myKemSeed)
-      if (!myLeaf || bytesToHex(myLeaf.encryptionKey) !== bytesToHex(myPub)) {
+  const myPub = mlkemPublicKeyFromSeed(params.myKemSeed)
+  if (!myLeaf || !equalBytes(myLeaf.encryptionKey, myPub)) {
     throw new Error('PQ_MLS_KEM_KEY_MISMATCH')
   }
   const aad = encodeKernelCbor({
@@ -540,7 +568,7 @@ export async function processPqMlsCommit(params: {
     params.myKemSeed,
     myBox.encapsulatedKey,
     myBox.ciphertext,
-    utf8('chronolog/pq-mls/path-secret/v1'),
+    PATH_SECRET_INFO,
     aad,
   )
   const baseInitSecret = params.commit.senderLeafIndex === null ? new Uint8Array(32) : params.state.initSecret
@@ -552,7 +580,7 @@ export async function processPqMlsCommit(params: {
     verified.nextPublicState.transcriptHash,
   )
   const expectedTag = hmacSha256Sync(secrets.confirmationKey, utf8(verified.nextPublicState.transcriptHash))
-  if (bytesToHex(expectedTag) !== bytesToHex(params.commit.confirmationTag)) {
+  if (!equalBytes(expectedTag, params.commit.confirmationTag)) {
     throw new Error('PQ_MLS_CONFIRMATION_TAG_MISMATCH')
   }
   return {

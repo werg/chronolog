@@ -66,16 +66,16 @@ Logs can fork, import reviewed operations, mount verified snapshots and exchange
 
 ---
 
-## Redesign architecture (v3)
+## Core architecture
 
-Chronolog v3 rebuilds the runtime around CALM monotonicity (**sets**, clock-ordered **registers**, and stateful **folds**), replacing VM-folded control topics with a unified Datalog authority, prolly-tree state proofs, sovereign resource metering, and 2027-ready post-quantum group messaging:
+Chronolog structures the runtime around CALM monotonicity (**sets**, clock-ordered **registers**, and stateful **folds**), using a unified Datalog authority, prolly-tree state proofs, sovereign resource metering, and 2027-ready post-quantum group messaging:
 
 - **`@chronolog/prolly`:** history-independent, content-defined Merkle search trees supporting O(Δ) diffs and selective-disclosure inclusion/absence proofs (`hash-keyed` for zero-plaintext-leakage revocations/capabilities, `order-keyed` for ranges).
 - **`@chronolog/datalog` & [Datalog Specification](docs/DATALOG_SPEC.md):** one Biscuit-style stratifiable Datalog authority evaluated with normative bit-identical parity across the Reference Interpreter, incremental SQL/DBSP + DRed engine, and the compiled Rust pure-WASM jet (`authority-jet.wasm`).
 - **`@chronolog/kernel`:** height-stratified settlement clocks with monotonic takeover fences, atomic in-fold `upgrade` commands, sovereign 3-layer fuel/gas (`CostSchedule`, `SovereignFuelMeter`, `FeePolicyHook`), content-intrinsic Negentropy set reconciliation, multi-log deterministic 2PC/sagas, pure-WASM `rich-doc.wasm` CRDT reducer, and **2027-ready PQ-MLS** (`MLS_256_MLKEM768_AES256GCM_SHA256_MLDSA65`) with zero classical Ed25519/X25519 fallback.
-- **`@chronolog/derivations`:** v3 signed claims, challenges, sanctions, and disclosure-scoped **clean-fork reconstruction** (`reconstructCleanForkDb`) that rebuilds only permitted live SQLite-CAS tables and FTS indexes with zero leaked deleted bytes or freeblocks.
+- **`@chronolog/derivations`:** ML-DSA-65 signed claims, challenges, sanctions, and disclosure-scoped **clean-fork reconstruction** (`reconstructCleanForkDb`) that rebuilds only permitted live SQLite-CAS tables and FTS indexes with zero leaked deleted bytes or freeblocks.
 
-Run the end-to-end v3 walkthrough with `pnpm exec tsx examples/redesign-demo.mjs` and read [Redesign Architecture (v3)](docs/ARCHITECTURE.md#redesign-architecture-v3).
+Run the end-to-end walkthrough with `pnpm exec tsx examples/walkthrough.mjs` and read [Core Architecture](docs/ARCHITECTURE.md#core-architecture).
 
 ---
 
@@ -276,7 +276,7 @@ pnpm package:session     # standalone @chronolog/peer-session tarball (zero nati
 ## Documentation
 
 - [Getting started](docs/GETTING_STARTED.md): the counter, the reservation demo, restart and inspection, and the admission trace.
-- [Chronolog architecture](docs/ARCHITECTURE.md): the full reference this README summarizes, including [Redesign Architecture (v3)](docs/ARCHITECTURE.md#redesign-architecture-v3).
+- [Chronolog architecture](docs/ARCHITECTURE.md): the full reference this README summarizes, including [Core Architecture](docs/ARCHITECTURE.md#core-architecture).
 - [Datalog formal specification](docs/DATALOG_SPEC.md): normative value universe, Biscuit-style syntax, stratification, prolly-tree proof keys and evaluator parity law for `@chronolog/datalog`.
 - [Post-quantum cryptography](docs/POST_QUANTUM_CRYPTOGRAPHY.md): ML-DSA-65, pure ML-KEM-768, Key-Tagged TreeKEM and 2027-ready PQ-MLS.
 - [Pinned interpretation and complete revisions](docs/INTERPRETATION.md): executable composition, named commands, identity, evidence and capability boundaries.

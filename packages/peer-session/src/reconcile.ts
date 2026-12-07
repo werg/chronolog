@@ -1,10 +1,11 @@
 /**
- * Range-fingerprint set reconciliation over 32-byte fact identifiers (Chronolog sync v3).
+ * Range-fingerprint set reconciliation over content-intrinsic 32-byte fact identifiers.
  *
  * Ids are kept sorted as lowercase hex, so a hex prefix names a contiguous range. A range is
- * summarized by `(count, fingerprint)` where the fingerprint is the XOR of the first 16 bytes of
- * every id in the range. Peers compare summaries top-down: equal ranges stop immediately, small
- * ranges are exchanged as explicit id lists, and large differing ranges split into 16 children.
+ * summarized in O(log N) binary search + O(1) prefix-XOR lookup as `(count, fingerprint)` where
+ * the fingerprint is the XOR of the first 16 bytes of every id in the range. Peers compare
+ * summaries top-down: equal ranges stop immediately, small ranges are exchanged as explicit id
+ * lists, and large differing ranges split into 16 children.
  *
  * Cost: identical sets settle in one message each way; d differences in N ids cost
  * O(d · log16(N)) summaries. A differing summary range where one side holds exactly one more id
@@ -62,7 +63,8 @@ export interface FactIdBase {
 export class FactIdSet {
   readonly #set = new Set<string>()
   #sorted: string[] | null = []
-  #words = new Uint32Array(0)
+  /** Prefix XOR table of length `(N + 1) * 4` uint32 words for O(1) range fingerprints. */
+  #prefixXor = new Uint32Array(4)
   #base: FactIdBase | null = null
 
   get size(): number { return this.#set.size + (this.#base?.size ?? 0) }
@@ -89,7 +91,7 @@ export class FactIdSet {
     return true
   }
 
-  clear(): void { this.#set.clear(); this.#base = null; this.#sorted = [] ; this.#words = new Uint32Array(0) }
+  clear(): void { this.#set.clear(); this.#base = null; this.#sorted = []; this.#prefixXor = new Uint32Array(4) }
 
   #index(): string[] {
     if (this.#sorted === null) {
@@ -104,9 +106,18 @@ export class FactIdSet {
         while (i < own.length) sorted[k++] = own[i++]!
         while (j < base.length) sorted[k++] = base[j++]!
       }
-      const packed = new Uint32Array(sorted.length * 4)
-      for (let i = 0; i < sorted.length; i++) packed.set(words(sorted[i]!), i * 4)
-      this.#sorted = sorted; this.#words = packed
+      const prefix = new Uint32Array((sorted.length + 1) * 4)
+      let a = 0, b = 0, c = 0, d = 0
+      for (let i = 0; i < sorted.length; i++) {
+        const [w0, w1, w2, w3] = words(sorted[i]!)
+        a = (a ^ w0) >>> 0
+        b = (b ^ w1) >>> 0
+        c = (c ^ w2) >>> 0
+        d = (d ^ w3) >>> 0
+        const off = (i + 1) * 4
+        prefix[off] = a; prefix[off + 1] = b; prefix[off + 2] = c; prefix[off + 3] = d
+      }
+      this.#sorted = sorted; this.#prefixXor = prefix
     }
     return this.#sorted
   }
@@ -129,13 +140,14 @@ export class FactIdSet {
 
   summary(prefix = ''): RangeSummary {
     const [start, end] = this.#range(prefix)
-    const w = this.#words
-    let a = 0, b = 0, c = 0, d = 0
-    for (let i = start; i < end; i++) {
-      a ^= w[i * 4]!; b ^= w[i * 4 + 1]!; c ^= w[i * 4 + 2]!; d ^= w[i * 4 + 3]!
-    }
+    const p = this.#prefixXor
+    const sOff = start * 4
+    const eOff = end * 4
     const fp = new Uint8Array(16), view = new DataView(fp.buffer)
-    view.setUint32(0, a >>> 0); view.setUint32(4, b >>> 0); view.setUint32(8, c >>> 0); view.setUint32(12, d >>> 0)
+    view.setUint32(0, (p[eOff]! ^ p[sOff]!) >>> 0)
+    view.setUint32(4, (p[eOff + 1]! ^ p[sOff + 1]!) >>> 0)
+    view.setUint32(8, (p[eOff + 2]! ^ p[sOff + 2]!) >>> 0)
+    view.setUint32(12, (p[eOff + 3]! ^ p[sOff + 3]!) >>> 0)
     return { prefix, count: end - start, fp }
   }
 }

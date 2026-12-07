@@ -1,6 +1,7 @@
 import type { CasMirrorClient } from './cas-mirror.js'
 import type { LogGenesis } from '@chronolog/protocol'
 import type { KernelTraceEvent, QuickJsSandboxOptions, WasiDerivationRunner } from '@chronolog/materializer'
+import type { CostSchedule, FeePolicyHook } from '@chronolog/kernel'
 import { claimApplicationDevice, type ApplicationDevice } from './device.js'
 import type { ApplicationDefinition } from './definition.js'
 import { ApplicationSession, type SessionCasNode } from './session.js'
@@ -20,7 +21,13 @@ export interface CreateApplicationSessionOptions<D extends ApplicationDefinition
   /** Fresh branch bootstrap keys by group (epoch zero). */
   readonly groupEpochKeys?: Readonly<Record<string, Uint8Array>>
   readonly definition?: D
+  /** Flow-rule visible labels (`new Set(['public'])` for a zero-key host). */
+  readonly visibleLabels?: ReadonlySet<string>
   readonly blindHostMode?: boolean
+  /** Optional sovereign on-log CostSchedule parameterizing the native FuelMeter jet. */
+  readonly costSchedule?: CostSchedule
+  /** Optional sovereign pre/post FeePolicyHook for smart-contract / prepaid gas charging. */
+  readonly feePolicy?: FeePolicyHook
   readonly sqliteWasmModule?: WebAssembly.Module
   readonly sqliteWasmLoader?: () => Promise<WebAssembly.Module>
   readonly sqliteWasmBytes?: Uint8Array

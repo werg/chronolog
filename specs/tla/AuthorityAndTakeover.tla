@@ -1,4 +1,4 @@
----- MODULE RedesignAuthorityAndTakeover ----
+---- MODULE AuthorityAndTakeover ----
 \* Bounded formal model of Chronolog Redesign Phase 1 authority, settlement,
 \* takeover, and committed-dependency invariants (REDESIGN.md §4.1, §4.2, §4.4, §4.7):
 \*   1) Height-stratified authority verification: statement h+1 is checked strictly

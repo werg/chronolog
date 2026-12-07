@@ -6,7 +6,7 @@ import {
   computeStatementHash,
   signFact,
   signStatement,
-  type SettlementStatement,
+  type DomainSettlementStatement,
   type SettlementStatementBody,
 } from './codec.js'
 import { DomainSettlementTracker, type SettlementContract } from './consensus-state.js'
@@ -71,11 +71,11 @@ describe('@chronolog/kernel consensus takeover fences, fold upgrades, fuel hooks
 
     // Height 0 & 1 normal progression
     const b0: SettlementStatementBody = {
-      v: 3, log: LOG_ID, domain: 'default', contract: CONTRACT_ID, epoch: 1,
+      v: 1, log: LOG_ID, domain: 'default', contract: CONTRACT_ID, epoch: 1,
       height: 0, predecessor: null, from: 0, to: 1, throughMs: 1000, delta: DELTA_1,
       time: 2000, links: { authorityHeight: 0, authorityStatementHash: AUTH_STMT_0 }, recoveryFence: 0,
     }
-    const s0: SettlementStatement = { ...b0, signatures: [signStatement(b0, primary.pub, primary.seed)] }
+    const s0: DomainSettlementStatement = { ...b0, signatures: [signStatement(b0, primary.pub, primary.seed)] }
     const r0 = tracker.applyStatement(s0, { linkedAuthorityTimeMs: 1900 })
     expect(r0.status).toBe('accepted')
 
@@ -83,7 +83,7 @@ describe('@chronolog/kernel consensus takeover fences, fold upgrades, fuel hooks
     const b1: SettlementStatementBody = {
       ...b0, height: 1, predecessor: s0Hash, from: 1, to: 2, throughMs: 2000, time: 3000, recoveryFence: 1,
     }
-    const s1: SettlementStatement = { ...b1, signatures: [signStatement(b1, primary.pub, primary.seed)] }
+    const s1: DomainSettlementStatement = { ...b1, signatures: [signStatement(b1, primary.pub, primary.seed)] }
     expect(tracker.applyStatement(s1, { linkedAuthorityTimeMs: 2900 }).status).toBe('accepted')
 
     // Revoke compromised standby at height 1 -> advances recovery fence to 1!
@@ -94,7 +94,7 @@ describe('@chronolog/kernel consensus takeover fences, fold upgrades, fuel hooks
       ...b0, epoch: 2, height: 1, predecessor: s0Hash, time: 9_000_000, recoveryFence: 0,
       takeover: { kind: 'timed', anchorHeight: 0, preTakeoverEpoch: 1 },
     }
-    const evilTakeover: SettlementStatement = {
+    const evilTakeover: DomainSettlementStatement = {
       ...evilTakeoverBody,
       signatures: [signStatement(evilTakeoverBody, standby.pub, standby.seed)],
     }
@@ -108,7 +108,7 @@ describe('@chronolog/kernel consensus takeover fences, fold upgrades, fuel hooks
       ...b1, epoch: 2, height: 2, predecessor: s1Hash, time: 4000, delta: DELTA_2, recoveryFence: 2,
       takeover: { kind: 'governed', anchorHeight: 1, preTakeoverEpoch: 1 },
     }
-    const goodTakeover: SettlementStatement = {
+    const goodTakeover: DomainSettlementStatement = {
       ...goodTakeoverBody,
       signatures: [
         signStatement(goodTakeoverBody, admin1.pub, admin1.seed),
@@ -123,7 +123,7 @@ describe('@chronolog/kernel consensus takeover fences, fold upgrades, fuel hooks
     const oldPrimaryLateBody: SettlementStatementBody = {
       ...b1, epoch: 1, height: 2, predecessor: s1Hash, time: 4500, delta: DELTA_2, recoveryFence: 1,
     }
-    const oldPrimaryLate: SettlementStatement = {
+    const oldPrimaryLate: DomainSettlementStatement = {
       ...oldPrimaryLateBody,
       signatures: [signStatement(oldPrimaryLateBody, primary.pub, primary.seed)],
     }
@@ -135,7 +135,7 @@ describe('@chronolog/kernel consensus takeover fences, fold upgrades, fuel hooks
     const competingBody: SettlementStatementBody = {
       ...goodTakeoverBody, delta: DELTA_1, time: 4001,
     }
-    const competingTakeover: SettlementStatement = {
+    const competingTakeover: DomainSettlementStatement = {
       ...competingBody,
       signatures: [
         signStatement(competingBody, admin1.pub, admin1.seed),
@@ -255,7 +255,7 @@ describe('@chronolog/kernel consensus takeover fences, fold upgrades, fuel hooks
     // 1. Failed atomic upgrade -> BOTH binding (still v1Hash) and state (still version 1) roll back!
     const badUpFact = signFact(
       {
-        v: 3, author: alice.pub, authorTime: 100, target: { kind: 'log', logId: LOG_ID }, label: 'public',
+        v: 1, author: alice.pub, authorTime: 100, target: { kind: 'log', logId: LOG_ID }, label: 'public',
         parts: [{ kind: 'upgrade', topic: 'notes', newProgramHash: v2BadHash, migrationInput: null }],
       },
       alice.seed,
@@ -268,7 +268,7 @@ describe('@chronolog/kernel consensus takeover fences, fold upgrades, fuel hooks
     // 2. Successful atomic upgrade -> binding v2GoodHash + version 2 committed together!
     const goodUpFact = signFact(
       {
-        v: 3, author: alice.pub, authorTime: 200, target: { kind: 'log', logId: LOG_ID }, label: 'public',
+        v: 1, author: alice.pub, authorTime: 200, target: { kind: 'log', logId: LOG_ID }, label: 'public',
         parts: [{ kind: 'upgrade', topic: 'notes', newProgramHash: v2GoodHash, migrationInput: null }],
       },
       alice.seed,
@@ -281,7 +281,7 @@ describe('@chronolog/kernel consensus takeover fences, fold upgrades, fuel hooks
     // 3. Out-of-gas command -> state rolls back, deterministic UsageVector recorded AND feePolicy charges gas!
     const oomFact = signFact(
       {
-        v: 3, author: alice.pub, authorTime: 300, target: { kind: 'log', logId: LOG_ID }, label: 'public',
+        v: 1, author: alice.pub, authorTime: 300, target: { kind: 'log', logId: LOG_ID }, label: 'public',
         parts: [{ kind: 'command', topic: 'notes', command: 'burn_gas', input: {}, gasLimit: 500 }],
       },
       alice.seed,
@@ -296,7 +296,7 @@ describe('@chronolog/kernel consensus takeover fences, fold upgrades, fuel hooks
     // 4. Offline local provisional write + local-cut fork (`session.simulate`) sees unsynced write!
     const offlineWrite = signFact(
       {
-        v: 3, author: alice.pub, authorTime: 400, target: { kind: 'log', logId: LOG_ID }, label: 'public',
+        v: 1, author: alice.pub, authorTime: 400, target: { kind: 'log', logId: LOG_ID }, label: 'public',
         parts: [{ kind: 'command', topic: 'notes', command: 'add', input: { v: 'offline-draft' } }],
       },
       alice.seed,
@@ -309,7 +309,7 @@ describe('@chronolog/kernel consensus takeover fences, fold upgrades, fuel hooks
     // 5. Cross-domain write rejected deterministically
     const crossFact = signFact(
       {
-        v: 3, author: alice.pub, authorTime: 500, target: { kind: 'log', logId: LOG_ID }, label: 'public',
+        v: 1, author: alice.pub, authorTime: 500, target: { kind: 'log', logId: LOG_ID }, label: 'public',
         parts: [
           { kind: 'command', topic: 'notes', command: 'add', input: { v: 'x' } },
           { kind: 'command', topic: 'ledger', command: 'pay', input: { amt: 1 } },

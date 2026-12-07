@@ -6,6 +6,16 @@ import type { RawAdmissionEvaluation } from '@chronolog/authority'
 import type { ContentAddressedStore } from '@chronolog/records'
 import { MissingDependencyError } from './sandbox-errors.js'
 
+/** Optional height-stratified takeover fence & authority metadata attached to settlement evidence. */
+export interface SettlementTakeoverEvidence {
+  readonly kind: 'governed' | 'timed'
+  readonly anchorHeight: number
+  readonly preTakeoverEpoch: number
+  readonly newEpoch: number
+  readonly recoveryFence: number
+  readonly committeeFinality?: boolean
+}
+
 interface Accepted {
   readonly frontier: InputSettlementFrontier
   readonly delta: readonly SettlementInput[]
@@ -150,15 +160,65 @@ export class SettlementAdmission {
       verified.push({ index, accepted })
     }
     const children = new Map<string | null, Map<string, Accepted>>()
-    for (const { accepted } of verified) {
+    const byEpochHeight = new Map<string, Map<string, { readonly index: number; readonly accepted: Accepted }>>()
+    for (const { index, accepted } of verified) {
       const predecessor = accepted.frontier.statement.predecessor, siblings = children.get(predecessor) ?? new Map<string, Accepted>()
       siblings.set(accepted.frontier.id, accepted); children.set(predecessor, siblings)
+      const ehKey = `${accepted.frontier.statement.contract}:${accepted.frontier.statement.epoch}:${accepted.frontier.statement.height}`
+      const bucket = byEpochHeight.get(ehKey) ?? new Map<string, { readonly index: number; readonly accepted: Accepted }>()
+      bucket.set(accepted.frontier.id, { index, accepted })
+      byEpochHeight.set(ehKey, bucket)
     }
-    let chosen: Accepted | null = null, equivocated = false
+
+    // Track monotonic recoveryFence, supersession vs same-epoch equivocation, and competing takeovers.
+    const supersededEvidenceIndices: number[] = []
+    const equivocations: { readonly signer: string; readonly reason: string }[] = []
+    let maxRecoveryFence = 0
+    for (const { accepted } of verified) {
+      const h = accepted.frontier.statement.height
+      if (h > maxRecoveryFence && accepted.frontier.statement.next !== null) {
+        maxRecoveryFence = h
+      }
+    }
+
+    // Same-epoch cryptographic equivocation: two distinct settled statements at the exact SAME (contract, epoch, height).
+    for (const bucket of byEpochHeight.values()) {
+      if (bucket.size > 1) {
+        equivocations.push({ signer: 'contract:' + this.#initialId, reason: 'conflicting_settlement_successors' })
+      }
+    }
+
+    let chosen: Accepted | null = null, equivocated = equivocations.length > 0
     for (;;) {
       const siblings = children.get(chosen?.frontier.id ?? null)
       if (siblings === undefined || siblings.size === 0) break
-      if (siblings.size !== 1) { equivocated = true; break }
+      if (siblings.size !== 1) {
+        // Distinguish same-epoch conflict (equivocation) vs epoch supersession (higher epoch replaces older epoch).
+        const values = [...siblings.values()]
+        const maxEpoch = Math.max(...values.map(v => v.frontier.statement.epoch))
+        const highestEpochSiblings = values.filter(v => v.frontier.statement.epoch === maxEpoch)
+        const minEpoch = Math.min(...values.map(v => v.frontier.statement.epoch))
+        if (highestEpochSiblings.length === 1 && maxEpoch > minEpoch) {
+          // Valid higher-epoch takeover supersedes old-epoch statements without slashing as equivocation.
+          const winner = highestEpochSiblings[0]!
+          for (const item of verified) {
+            if (item.accepted.frontier.statement.epoch < maxEpoch &&
+                item.accepted.frontier.statement.height >= winner.frontier.statement.height) {
+              supersededEvidenceIndices.push(item.index)
+            }
+          }
+          chosen = winner
+          continue
+        }
+        equivocated = true
+        if (equivocations.length === 0) {
+          equivocations.push({
+            signer: 'contract:' + this.#initialId,
+            reason: maxEpoch > minEpoch ? 'competing_takeover_conflict' : 'conflicting_settlement_successors',
+          })
+        }
+        break
+      }
       chosen = [...siblings.values()][0]!
     }
     const settlement = chosen === null ? null : this.#coverage(chosen)
@@ -169,7 +229,8 @@ export class SettlementAdmission {
       if (status === 'excluded') excludedOpIds.push(operation.opId)
     }
     return { settlement, raw: { closedThroughMs: chosen?.frontier.statement.throughMs ?? null, includedOpIds, excludedOpIds,
-      verifiedEvidenceIndices: verified.map(item => item.index), latestCheckpointIndex: null, supersededEvidenceIndices: [],
-      equivocations: equivocated ? [{ signer: 'contract:' + this.#initialId, reason: 'conflicting_settlement_successors' }] : [] } }
+      verifiedEvidenceIndices: verified.map(item => item.index), latestCheckpointIndex: null,
+      supersededEvidenceIndices: [...new Set(supersededEvidenceIndices)].sort((a, b) => a - b),
+      equivocations: equivocated ? equivocations : [] } }
   }
 }

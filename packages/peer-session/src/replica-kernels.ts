@@ -1,4 +1,5 @@
 import type { TopicKernelOptions } from '@chronolog/materializer'
+import type { CostSchedule, FeePolicyHook } from '@chronolog/kernel'
 import { observationVerificationBudget, UnsupportedReducerRuntimeError } from '@chronolog/materializer'
 /**
  * The kernel set of one replica and the history-admission (control) pass that feeds it:
@@ -28,7 +29,10 @@ export interface ReplicaKernelsOptions {
   readonly genesisBytes: Uint8Array
   readonly privateLog: boolean
   readonly cas: ContentAddressedStore
+  readonly visibleLabels?: ReadonlySet<string>
   readonly blindHostMode: boolean
+  readonly costSchedule?: CostSchedule
+  readonly feePolicy?: FeePolicyHook
   readonly sandboxOptions: QuickJsSandboxOptions
   /** Main-kernel suffix folding (OpenApplicationSessionOptions.fold). */
   readonly fold?: { readonly high: number; readonly keep: number; readonly checkpoint?: number }
@@ -146,7 +150,10 @@ export class ReplicaKernels {
       genesis: this.#o.genesisBytes,
       cas: this.#o.cas,
       forkInitialState: this.#forkInitialState,
+      ...(this.#o.visibleLabels === undefined ? {} : { visibleLabels: this.#o.visibleLabels }),
       blindHostMode: options.blind ?? this.#o.blindHostMode,
+      ...(this.#o.costSchedule === undefined ? {} : { costSchedule: this.#o.costSchedule }),
+      ...(this.#o.feePolicy === undefined ? {} : { feePolicy: this.#o.feePolicy }),
       ...(options.blind !== true && this.#o.onKernelTrace !== undefined ? { onKernelTrace: this.#o.onKernelTrace } : {}),
       ...(options.replaySliceMs === undefined ? {} : { replaySliceMs: options.replaySliceMs }),
       publicEvaluations: this.#publicEvaluations,

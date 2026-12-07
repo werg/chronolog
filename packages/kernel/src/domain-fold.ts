@@ -111,6 +111,24 @@ function getAtPath(obj: unknown, path: readonly string[]): unknown {
   return cur
 }
 
+function cloneTopicState(value: unknown): unknown {
+  if (value === null || typeof value !== 'object') return value
+  const proto = Object.getPrototypeOf(value) as unknown
+  if (proto === Object.prototype) {
+    const rec = value as Record<string, unknown>
+    const copy: Record<string, unknown> = {}
+    for (const key of Object.keys(rec)) {
+      const v = rec[key]
+      if (v !== null && typeof v === 'object') {
+        return structuredClone(value)
+      }
+      copy[key] = v
+    }
+    return copy
+  }
+  return structuredClone(value)
+}
+
 function canonicalEqual(a: unknown, b: unknown): boolean {
   return bytesToHex(sha256Sync(encodeKernelCbor(a))) === bytesToHex(sha256Sync(encodeKernelCbor(b)))
 }
@@ -276,25 +294,37 @@ export class DomainFoldEngine {
   }): { readonly outcomes: readonly CommandOutcomeRecord[]; readonly statementFuelUsed: number } {
     const outcomes: CommandOutcomeRecord[] = []
     let statementFuelUsed = 0
+    let lastAuthor: Uint8Array | null = null
+    let lastAuthorHex = ''
+    const hasPathSeals = this.#pathSeals.length > 0
 
     for (const fact of params.facts) {
       if (fact.label !== this.label) {
         throw new FlowRuleViolationError(`Fact label ${fact.label} does not match domain label ${this.label}`)
       }
       // Enforce single-domain write isolation (`cross_domain_write`, §3.4)
-      const touchedDomains = new Set<string>()
-      for (const part of fact.parts) {
-        if (part.kind === 'command' || part.kind === 'upgrade') {
-          const d = params.topicDomainLookup ? params.topicDomainLookup(part.topic) : this.domain
-          touchedDomains.add(d)
+      if (fact.parts.length > 1) {
+        const touchedDomains = new Set<string>()
+        for (const part of fact.parts) {
+          if (part.kind === 'command' || part.kind === 'upgrade') {
+            const d = params.topicDomainLookup ? params.topicDomainLookup(part.topic) : this.domain
+            touchedDomains.add(d)
+          }
         }
-      }
-      if (touchedDomains.size > 1) {
-        throw new CrossDomainWriteError([...touchedDomains].sort())
+        if (touchedDomains.size > 1) {
+          throw new CrossDomainWriteError([...touchedDomains].sort())
+        }
       }
 
       const factId = computeFactId(fact)
-      const authorHex = bytesToHex(fact.author)
+      let authorHex: string
+      if (fact.author === lastAuthor) {
+        authorHex = lastAuthorHex
+      } else {
+        authorHex = bytesToHex(fact.author)
+        lastAuthor = fact.author
+        lastAuthorHex = authorHex
+      }
       const effectiveTimeMs = fact.authorTime ?? params.statementTimeMs
 
       for (let partIndex = 0; partIndex < fact.parts.length; partIndex++) {
@@ -402,7 +432,7 @@ export class DomainFoldEngine {
           },
         }
 
-        const prevState = structuredClone(this.#state.get(part.topic))
+        const prevState = cloneTopicState(this.#state.get(part.topic))
         const prevBinding = this.#bindings.get(part.topic)
 
         let outcome: CommandOutcomeRecord
@@ -421,8 +451,10 @@ export class DomainFoldEngine {
             const migrated = nextProgram.migrate
               ? nextProgram.migrate(prevState, part.migrationInput, ctx)
               : prevState
-            const sealCheck = checkPathSeals(part.topic, prevState, migrated, this.#pathSeals)
-            if (!sealCheck.ok) throw new Error(sealCheck.reason)
+            if (hasPathSeals) {
+              const sealCheck = checkPathSeals(part.topic, prevState, migrated, this.#pathSeals)
+              if (!sealCheck.ok) throw new Error(sealCheck.reason)
+            }
             if (nextProgram.verify && !nextProgram.verify(prevState, migrated, ctx)) {
               throw new Error(`UPGRADE_POSTCONDITION_FAILED:${part.topic}`)
             }
@@ -443,8 +475,10 @@ export class DomainFoldEngine {
             if (!prog) throw new Error(`TOPIC_PROGRAM_MISSING:${part.topic}`)
             meter.charge('jsTicks', 5)
             const res = prog.reduce(prevState, part.command, part.input, ctx)
-            const sealCheck = checkPathSeals(part.topic, prevState, res.state, this.#pathSeals)
-            if (!sealCheck.ok) throw new Error(sealCheck.reason)
+            if (hasPathSeals) {
+              const sealCheck = checkPathSeals(part.topic, prevState, res.state, this.#pathSeals)
+              if (!sealCheck.ok) throw new Error(sealCheck.reason)
+            }
             if (prog.verify && !prog.verify(prevState, res.state, ctx)) {
               throw new Error(`POSTCONDITION_FAILED:${part.topic}`)
             }

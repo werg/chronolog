@@ -17,9 +17,10 @@ import {
   type ReplayCheckpointBase,
   type ReplayCheckpointCompiler,
   type ReplayHistoryEntry,
+  type SqliteBuiltinDriver,
   type TopicKernel,
 } from '@chronolog/materializer'
-import { forkTopicBindings } from '@chronolog/materializer/fork-bootstrap'
+import { forkTopicBindings, reconstructCleanForkSqlTopics } from '@chronolog/materializer/fork-bootstrap'
 import { decodeDerivationNode, derivationInput, parseCasRef, type ContentAddressedStore } from '@chronolog/records'
 import type { ApplicationDevice } from './device.js'
 import type { FactStore } from './fact-store.js'
@@ -55,6 +56,7 @@ export interface SessionForksDeps {
   readonly snapshots: SessionSnapshots
   readonly controlSnapshots: ControlSnapshots
   readonly sandboxOptions: QuickJsSandboxOptions
+  readonly sqliteDriver?: () => SqliteBuiltinDriver | undefined
   readonly kernel: () => TopicKernel
   readonly isReader: (publicKey: string) => boolean
   readonly topic: (name: string) => JsonValue | null
@@ -196,6 +198,20 @@ export class SessionForks {
         }
         Object.assign(topics, structuredClone(options.rewrite ?? {}))
         for (const topic of options.removeTopics ?? []) delete topics[topic]
+        if (options.clean === true || options.permittedTablesByTopic !== undefined) {
+          const driver = this.#d.sandboxOptions.sqliteDriver ?? this.#d.sqliteDriver?.()
+          if (driver !== undefined) {
+            const reconstructed = reconstructCleanForkSqlTopics({
+              driver,
+              cas: this.#d.cas,
+              topics,
+              sourcePartition: this.#d.genesis.privateLog ? 'private' : 'public',
+              targetPartition: origin.privateLog ? 'private' : 'public',
+              ...(options.permittedTablesByTopic !== undefined ? { permittedTablesByTopic: options.permittedTablesByTopic } : {}),
+            })
+            Object.assign(topics, reconstructed.topics)
+          }
+        }
         const registry = this.#d.genesis.initialTopics.$forks as Readonly<Record<string, JsonValue>> | undefined
         const sealedKeyScopes: JsonValue = {
           ...((registry?.sealedKeyScopes ?? {}) as Readonly<Record<string, JsonValue>>),

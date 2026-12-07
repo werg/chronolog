@@ -7,7 +7,7 @@ import {
 import type { CasPartition, ContentAddressedStore } from '@chronolog/records'
 import {
   chunkItems,
-  decodeProllyNode,
+  decodeProllyNodeCached,
   EMPTY_TREE_MERKLE_HASH,
   encodeProllyBranchNode,
   encodeProllyLeafNode,
@@ -180,7 +180,7 @@ async function loadLeafOrBranch(
 ): Promise<ProllyLeafNode | ProllyBranchNode> {
   const casNode = await store.get(hash, partition)
   if (casNode === null) throw new Error(`PROLLY_NODE_MISSING: ${hash}`)
-  const decoded = decodeProllyNode(casNode.bytes)
+  const decoded = decodeProllyNodeCached(store, hash, casNode.bytes)
   if (decoded.kind === 'root') throw new Error(`PROLLY_UNEXPECTED_ROOT_NODE: ${hash}`)
   return decoded
 }
@@ -263,7 +263,7 @@ export async function getProllyRootInfo(
   if (!isHex32(root)) throw new Error(`PROLLY_ROOT_HASH_INVALID: ${root}`)
   const casNode = await store.get(root, options.partition ?? 'any')
   if (casNode === null) throw new Error(`PROLLY_NODE_MISSING: ${root}`)
-  const decoded = decodeProllyNode(casNode.bytes)
+  const decoded = decodeProllyNodeCached(store, root, casNode.bytes)
   if (decoded.kind !== 'root') throw new Error(`PROLLY_ROOT_INVALID: ${root}`)
   return {
     keyMode: decoded.keyMode,

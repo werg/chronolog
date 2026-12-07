@@ -48,7 +48,7 @@ describe('@chronolog/kernel Phase 1 codecs, sovereign fuel, and 2027-ready PQ-ML
   it('signs, encodes, decodes, verifies facts and rejects non-log authority assertions', () => {
     const alice = makeIdentity('alice')
     const fact: UnsignedFact = {
-      v: 3,
+      v: 1,
       author: alice.pub,
       authorTime: 1_700_000_000_000,
       target: { kind: 'log', logId: LOG_A },

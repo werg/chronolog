@@ -7,11 +7,30 @@ import {
   MLDSA65_SIGNATURE_BYTES,
   type DerivationRecord,
 } from '@chronolog/kernel'
-import type { ContentAddressedStore } from '@chronolog/records'
-import type { SqliteBuiltinDriver } from '@chronolog/materializer'
+import type { CasPartition, ContentAddressedStore } from '@chronolog/records'
+
+export interface CleanForkSqliteHandle {
+  query(sql: string, params?: readonly unknown[]): { readonly columns: readonly string[]; readonly rows: ReadonlyArray<readonly unknown[]> }
+  exec(sql: string, params?: readonly unknown[]): unknown
+  commit(): string | null
+  close(): void
+}
+
+export interface CleanForkSqliteDriver {
+  openDb(options: {
+    readonly dbRoot: string | null
+    readonly cas: ContentAddressedStore
+    readonly partition: CasPartition
+    readonly readOnly: boolean
+    readonly actor: string
+    readonly opId: string
+    readonly opTimeMs: bigint
+    readonly onMissingCas: (hash: string) => never
+  }): CleanForkSqliteHandle
+}
 
 export interface ClaimAssertion {
-  readonly v: 3
+  readonly v: 1
   readonly kind: 'claim'
   readonly derivationHash: string
   readonly outputRoot: string
@@ -21,7 +40,7 @@ export interface ClaimAssertion {
 }
 
 export interface ChallengeAssertion {
-  readonly v: 3
+  readonly v: 1
   readonly kind: 'challenge'
   readonly derivationHash: string
   readonly disputedClaimSigner: Uint8Array
@@ -43,8 +62,8 @@ export type ClaimVerificationPolicy =
   | { readonly mode: 'm-of-n'; readonly threshold: number; readonly trustedSigners: ReadonlySet<string> }
   | { readonly mode: 'spot-check'; readonly trustedSigners: ReadonlySet<string>; readonly threshold: number }
 
-const CLAIM_DOMAIN = utf8('chronolog/claim/v3')
-const CHALLENGE_DOMAIN = utf8('chronolog/challenge/v3')
+const CLAIM_DOMAIN = utf8('chronolog/claim/v1')
+const CHALLENGE_DOMAIN = utf8('chronolog/challenge/v1')
 
 function concatBytes(a: Uint8Array, b: Uint8Array): Uint8Array {
   const out = new Uint8Array(a.length + b.length)
@@ -62,7 +81,7 @@ export function signClaim(params: {
 }): ClaimAssertion {
   const derivationHash = computeDerivationHash(params.derivation)
   const payload = encodeKernelCbor({
-    v: 3,
+    v: 1,
     kind: 'claim',
     derivationHash,
     outputRoot: params.outputRoot,
@@ -71,7 +90,7 @@ export function signClaim(params: {
   })
   const signature = signMLDSA65Sync(params.signingSeed, concatBytes(CLAIM_DOMAIN, payload))
   return {
-    v: 3,
+    v: 1,
     kind: 'claim',
     derivationHash,
     outputRoot: params.outputRoot,
@@ -86,7 +105,7 @@ export function verifyClaimSignature(claim: ClaimAssertion): boolean {
     return false
   }
   const payload = encodeKernelCbor({
-    v: 3,
+    v: 1,
     kind: 'claim',
     derivationHash: claim.derivationHash,
     outputRoot: claim.outputRoot,
@@ -106,7 +125,7 @@ export function signChallenge(params: {
   readonly signingSeed: Uint8Array
 }): ChallengeAssertion {
   const payload = encodeKernelCbor({
-    v: 3,
+    v: 1,
     kind: 'challenge',
     derivationHash: params.derivationHash,
     disputedClaimSigner: params.disputedClaimSigner,
@@ -117,7 +136,7 @@ export function signChallenge(params: {
   })
   const signature = signMLDSA65Sync(params.signingSeed, concatBytes(CHALLENGE_DOMAIN, payload))
   return {
-    v: 3,
+    v: 1,
     kind: 'challenge',
     derivationHash: params.derivationHash,
     disputedClaimSigner: params.disputedClaimSigner,
@@ -267,9 +286,13 @@ export class CheckpointLadder {
 }
 
 export interface CleanForkReconstructionOptions {
-  readonly driver: SqliteBuiltinDriver
+  readonly driver: CleanForkSqliteDriver
   readonly cas: ContentAddressedStore
   readonly sourceDbRoot: string
+  /** Optional target CAS store for clean-fork output (defaults to `cas`). */
+  readonly targetCas?: ContentAddressedStore
+  readonly sourcePartition?: CasPartition
+  readonly targetPartition?: CasPartition
   /** Optional allowlist of tables/virtual tables to keep; omits disallowed or removed tables. */
   readonly permittedTables?: ReadonlySet<string>
   /** Optional CAS hash filter for content references reachable from reconstructed rows. */
@@ -312,7 +335,7 @@ export function reconstructCleanForkDb(
   const srcHandle = options.driver.openDb({
     dbRoot: options.sourceDbRoot,
     cas: options.cas,
-    partition: 'public',
+    partition: options.sourcePartition ?? 'public',
     readOnly: true,
     actor: 'clean-fork',
     opId: 'clean-fork-read',
@@ -356,8 +379,8 @@ export function reconstructCleanForkDb(
   // Step 2: Reconstruct ONLY permitted live schema + rows into a brand-new empty SQLite-CAS DB.
   const dstHandle = options.driver.openDb({
     dbRoot: null,
-    cas: options.cas,
-    partition: 'public',
+    cas: options.targetCas ?? options.cas,
+    partition: options.targetPartition ?? options.sourcePartition ?? 'public',
     readOnly: false,
     actor: 'clean-fork',
     opId: 'clean-fork-write',
@@ -377,7 +400,7 @@ export function reconstructCleanForkDb(
         const placeholders = snap.columns.map(() => '?').join(', ')
         const insertSql = `INSERT INTO ${quoteSqliteIdent(snap.name)} (${colList}) VALUES (${placeholders})`
         for (const r of snap.rows) {
-          dstHandle.exec(insertSql, r as ReadonlyArray<string | number | boolean | null>)
+          dstHandle.exec(insertSql, r)
           rowsCopied++
         }
       }
@@ -425,7 +448,7 @@ export function computeCleanForkDerivationHash(
   return bytesToHex(
     sha256Sync(
       encodeKernelCbor({
-        v: 3,
+        v: 1,
         kind: 'clean-fork',
         sourceDbRoot,
         permittedTables: [...permittedTables].sort(),

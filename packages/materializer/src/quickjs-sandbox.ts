@@ -54,6 +54,7 @@ import {
   WASM_BUILTIN_ID,
   WasmSandbox,
 } from './wasm-sandbox.js'
+import type { CostSchedule, UsageVector } from '@chronolog/kernel'
 import { JsonBridge, VIEW_PRELUDE } from './vm-json-bridge.js'
 import { jsonDigest } from './json-tree.js'
 import { admissionActorIsTimeIndependent, isStandardAdmissionModule } from './std-modules.js'
@@ -384,6 +385,10 @@ export interface ReducerInvocationInput {
   readonly maxMemoryBytes: number
   /** Deterministic fuel budget (genesis `limits.maxFuel`), shared by nested calls and host bridges. */
   readonly maxFuel: number
+  /** Optional sovereign on-log CostSchedule parameterizing the native FuelMeter jet directly. */
+  readonly costSchedule?: CostSchedule
+  /** Include deterministic `UsageVector` on `ReducerInvocationResult` (always enabled when `costSchedule` is set). */
+  readonly reportUsage?: boolean
   /**
    * Run unmetered (`fuel-policy.ts`): `maxFuel` is ignored, the invocation keeps the deterministic
    * memory and stack limits, and a LOCAL wall-clock watchdog (`unmeteredWatchdogMs`) stops a
@@ -402,8 +407,8 @@ export interface ReducerInvocationInput {
 }
 
 export type ReducerInvocationResult =
-  | { readonly ok: true; readonly value: JsonValue }
-  | { readonly ok: false; readonly code: string; readonly detail?: string }
+  | { readonly ok: true; readonly value: JsonValue; readonly usage?: UsageVector }
+  | { readonly ok: false; readonly code: string; readonly detail?: string; readonly usage?: UsageVector }
 
 const CRYPTO_MODULE_SHIM = `
 const _h = globalThis.__chronologHost;
@@ -871,8 +876,15 @@ export class QuickJsSandbox {
 
   /** The invocation's meter: its budget, or unmetered with the local watchdog (consensus calls). */
   #meterFor(input: ReducerInvocationInput): FuelMeter {
-    if (input.unmetered !== true) return new FuelMeter(input.maxFuel)
-    return new FuelMeter(UNMETERED_FUEL, input.local === true ? {} : { deadlineMs: Date.now() + this.#unmeteredWatchdogMs })
+    if (input.unmetered !== true) {
+      return new FuelMeter(input.maxFuel, input.costSchedule ? { costSchedule: input.costSchedule } : {})
+    }
+    return new FuelMeter(
+      UNMETERED_FUEL,
+      input.local === true
+        ? (input.costSchedule ? { costSchedule: input.costSchedule } : {})
+        : { deadlineMs: Date.now() + this.#unmeteredWatchdogMs, ...(input.costSchedule ? { costSchedule: input.costSchedule } : {}) },
+    )
   }
 
   async #invokeTop(input: ReducerInvocationInput, meters: FuelMeter[] = []): Promise<ReducerInvocationResult> {
@@ -1134,7 +1146,7 @@ export class QuickJsSandbox {
     let healthy = true
     const deadline = local ? Date.now() + this.#watchdogMs : Infinity
     /** Charge a host bridge; a thrown FuelExhaustedError latches the meter (interrupt follows). */
-    const chargeBytes = (bytes: number): void => { fuel.charge(hostBytesFuel(bytes)) }
+    const chargeBytes = (bytes: number): void => { fuel.chargeResource('casBytes', bytes, hostBytesFuel(bytes)) }
 
     const readPartition: CasPartition | 'any' = input.casPartition === 'public' ? 'public' : 'any'
     const writePartition: CasPartition = input.casPartition
@@ -1199,7 +1211,7 @@ export class QuickJsSandbox {
       const interrupt = onLogOnly
         ? (): boolean => {
           if (interruption !== null || fuel.exhausted || stack.exhausted || memoryExceeded || stack.forbiddenDependency !== undefined) return true
-          try { fuel.charge(1) } catch { return true }
+          try { fuel.chargeResource('jsTicks', 1, 1) } catch { return true }
           const used = fuel.used
           if ((used <= MEMORY_CHECK_TICKS ? (used & (used - 1)) === 0 : used % MEMORY_CHECK_TICKS === 0) &&
               heapUsedBytes(runtime) > input.maxMemoryBytes &&
@@ -1215,7 +1227,7 @@ export class QuickJsSandbox {
         }
         : (): boolean => {
           if (interruption !== null || fuel.exhausted || stack.exhausted || memoryExceeded) return true
-          try { fuel.charge(1) } catch { return true }
+          try { fuel.chargeResource('jsTicks', 1, 1) } catch { return true }
           const used = fuel.used
           if ((used <= MEMORY_CHECK_TICKS ? (used & (used - 1)) === 0 : used % MEMORY_CHECK_TICKS === 0) &&
               heapUsedBytes(runtime) > input.maxMemoryBytes &&
@@ -1591,7 +1603,7 @@ export class QuickJsSandbox {
               const sigHex = exactString(sigH)
               if (!isSigningPublicKeyHex(pubHex) || !isSignatureHex(sigHex)) return ctx.false
               const msgBytes = typeof msgRaw === 'string' ? utf8(msgRaw) : msgRaw instanceof Uint8Array ? msgRaw : utf8(JSON.stringify(msgRaw))
-              fuel.charge(SIGNATURE_VERIFY_FUEL)
+              fuel.chargeResource('sigVerifies', 1, SIGNATURE_VERIFY_FUEL)
               chargeBytes(msgBytes.byteLength)
               // The rule remembers results (and the platform pre-verifies a merge batch into them).
               return verifyMLDSA65Sync(hexToBytes(pubHex), msgBytes, hexToBytes(sigHex)) ? ctx.true : ctx.false
@@ -1606,7 +1618,7 @@ export class QuickJsSandbox {
               if (format !== 'der' && format !== 'compact') return ctx.false
               if (!/^(?:[0-9a-f]{66}|[0-9a-f]{130})$/u.test(pubHex) || !/^(?:[0-9a-f]{2}){8,72}$/u.test(sigHex)) return ctx.false
               const msgBytes = typeof msgRaw === 'string' ? utf8(msgRaw) : msgRaw instanceof Uint8Array ? msgRaw : utf8(JSON.stringify(msgRaw))
-              fuel.charge(2 * SIGNATURE_VERIFY_FUEL)
+              fuel.chargeResource('sigVerifies', 2, 2 * SIGNATURE_VERIFY_FUEL)
               chargeBytes(msgBytes.byteLength)
               return memoVerify(`p256-${format}:${pubHex}:${sigHex}`, msgBytes, () => verifyP256Sync(hexToBytes(pubHex), msgBytes, hexToBytes(sigHex), format)) ? ctx.true : ctx.false
             })
@@ -2173,29 +2185,33 @@ export class QuickJsSandbox {
               : detail.startsWith('INVALID_STATE:')
                 ? 'vm:invalid_output'
                 : 'reducer:crash'
-          return { ok: false, code, detail }
+          const withUsage = input.costSchedule !== undefined || input.reportUsage === true ? { usage: fuel.usage() } : {}
+          return { ok: false, code, detail, ...withUsage }
         }
+        const withUsage = input.costSchedule !== undefined || input.reportUsage === true ? { usage: fuel.usage() } : {}
         if (interruption !== null) throw interruption as Error
-        if (memoryExceeded) return { ok: false, code: 'vm:limit', detail: 'out of memory' }
-        if (fuel.exhausted) return { ok: false, code: 'vm:fuel_exhausted' }
+        if (memoryExceeded) return { ok: false, code: 'vm:limit', detail: 'out of memory', ...withUsage }
+        if (fuel.exhausted) return { ok: false, code: 'vm:fuel_exhausted', ...withUsage }
         if (timedOut) throw new OperationalTimeoutError()
         if (runResult.kind === 'missing') {
-          return { ok: false, code: `vm:missing_method:${input.method}` }
+          return { ok: false, code: `vm:missing_method:${input.method}`, ...withUsage }
         }
 
         let value: JsonValue
         try {
           value = bridge.import(runResult.json)
         } catch (err) {
-          if (err instanceof FuelExhaustedError) return { ok: false, code: 'vm:fuel_exhausted' }
-          return { ok: false, code: 'vm:invalid_output', detail: err instanceof Error ? err.message : String(err) }
+          if (err instanceof FuelExhaustedError) return { ok: false, code: 'vm:fuel_exhausted', ...withUsage }
+          return { ok: false, code: 'vm:invalid_output', detail: err instanceof Error ? err.message : String(err), ...withUsage }
         }
-        return { ok: true, value }
+        return { ok: true, value, ...withUsage }
       } catch (err) {
         // A host-native overflow escaping a QuickJS call unwound its WASM frames without cleanup.
         if (isHostStackOverflow(err)) stack.corrupted = true
         // The transfer meter ran out while the host exposed an argument (outside any VM callback).
-        if (err instanceof FuelExhaustedError && fuel.exhausted) return { ok: false, code: 'vm:fuel_exhausted' }
+        if (err instanceof FuelExhaustedError && fuel.exhausted) {
+          return { ok: false, code: 'vm:fuel_exhausted', ...(input.costSchedule !== undefined || input.reportUsage === true ? { usage: fuel.usage() } : {}) }
+        }
         throw err
       } finally {
         const dbs = openDbs as Map<number, SqliteDbHandle> | null

@@ -8,6 +8,10 @@
 //!   and reports deterministic logical `UsageVector` counts matching the SQL/DBSP and
 //!   Reference Interpreter paths.
 
+mod presets;
+mod val;
+
+use core::fmt::Write as _;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -57,18 +61,26 @@ pub extern "C" fn jet_evaluate() -> i32 {
     let out = INPUT_BUF.with(|buf| {
         let b = buf.borrow();
         match core::str::from_utf8(&b) {
-            Ok(s) => Some(evaluate_standard_authority(s)),
-            Err(_) => None,
+            Ok(s) => {
+                let first_non_empty = s.lines().find(|l| !l.is_empty());
+                if let Some(line) = first_non_empty {
+                    if line.starts_with("PRESET\t") {
+                        return presets::evaluate_preset_wire(s);
+                    }
+                }
+                Ok(evaluate_standard_authority(s))
+            }
+            Err(_) => Err(-1),
         }
     });
     match out {
-        Some(res) => {
+        Ok(res) => {
             OUTPUT_BUF.with(|buf| {
                 *buf.borrow_mut() = res.into_bytes();
             });
             0
         }
-        None => -1,
+        Err(code) => code,
     }
 }
 
@@ -84,9 +96,9 @@ struct Grant<'a> {
 }
 
 pub fn evaluate_standard_authority(input: &str) -> String {
-    let mut grants: Vec<Grant<'_>> = Vec::new();
+    let mut grants: Vec<Grant<'_>> = Vec::with_capacity(input.len() / 48);
     let mut revokes: BTreeMap<&str, i64> = BTreeMap::new();
-    let mut implies: BTreeSet<(&str, &str)> = BTreeSet::new();
+    let mut implies_by_parent: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
     let mut stmt_sigs: BTreeMap<(&str, &str, i64, i64), BTreeSet<&str>> = BTreeMap::new();
     let mut committees: BTreeMap<(&str, i64), BTreeSet<&str>> = BTreeMap::new();
     let mut thresholds: BTreeMap<(&str, i64), usize> = BTreeMap::new();
@@ -97,53 +109,99 @@ pub fn evaluate_standard_authority(input: &str) -> String {
         if line.is_empty() {
             continue;
         }
-        let parts: Vec<&str> = line.split('\t').collect();
-        match parts.first().copied() {
-            Some("G") if parts.len() >= 8 => {
-                let from = parts[6].parse::<i64>().unwrap_or(0);
-                let until = parts[7].parse::<i64>().unwrap_or(i64::MAX);
-                grants.push(Grant {
-                    hash: parts[1],
-                    issuer: parts[2],
-                    subject: parts[3],
-                    cap: parts[4],
-                    resource: parts[5],
-                    from,
-                    until,
-                });
-            }
-            Some("R") if parts.len() >= 3 => {
-                let from = parts[2].parse::<i64>().unwrap_or(0);
-                let entry = revokes.entry(parts[1]).or_insert(from);
-                if from < *entry {
-                    *entry = from;
+        let mut it = line.split('\t');
+        match it.next() {
+            Some("G") => {
+                if let (
+                    Some(hash),
+                    Some(issuer),
+                    Some(subject),
+                    Some(cap),
+                    Some(resource),
+                    Some(from_s),
+                    Some(until_s),
+                ) = (
+                    it.next(),
+                    it.next(),
+                    it.next(),
+                    it.next(),
+                    it.next(),
+                    it.next(),
+                    it.next(),
+                ) {
+                    let from = from_s.parse::<i64>().unwrap_or(0);
+                    let until = until_s.parse::<i64>().unwrap_or(i64::MAX);
+                    grants.push(Grant {
+                        hash,
+                        issuer,
+                        subject,
+                        cap,
+                        resource,
+                        from,
+                        until,
+                    });
                 }
             }
-            Some("D") if parts.len() >= 3 => {
-                implies.insert((parts[1], parts[2]));
+            Some("R") => {
+                if let (Some(grant_hash), Some(from_s)) = (it.next(), it.next()) {
+                    let from = from_s.parse::<i64>().unwrap_or(0);
+                    let entry = revokes.entry(grant_hash).or_insert(from);
+                    if from < *entry {
+                        *entry = from;
+                    }
+                }
             }
-            Some("S") if parts.len() >= 6 => {
-                let epoch = parts[3].parse::<i64>().unwrap_or(0);
-                let height = parts[4].parse::<i64>().unwrap_or(0);
-                stmt_sigs
-                    .entry((parts[1], parts[2], epoch, height))
-                    .or_default()
-                    .insert(parts[5]);
+            Some("D") => {
+                if let (Some(parent_cap), Some(child_cap)) = (it.next(), it.next()) {
+                    implies_by_parent
+                        .entry(parent_cap)
+                        .or_default()
+                        .insert(child_cap);
+                }
             }
-            Some("C") if parts.len() >= 4 => {
-                let epoch = parts[2].parse::<i64>().unwrap_or(0);
-                committees.entry((parts[1], epoch)).or_default().insert(parts[3]);
+            Some("S") => {
+                if let (
+                    Some(stmt_id),
+                    Some(contract),
+                    Some(epoch_s),
+                    Some(height_s),
+                    Some(signer),
+                ) = (it.next(), it.next(), it.next(), it.next(), it.next())
+                {
+                    let epoch = epoch_s.parse::<i64>().unwrap_or(0);
+                    let height = height_s.parse::<i64>().unwrap_or(0);
+                    stmt_sigs
+                        .entry((stmt_id, contract, epoch, height))
+                        .or_default()
+                        .insert(signer);
+                }
             }
-            Some("T") if parts.len() >= 4 => {
-                let epoch = parts[2].parse::<i64>().unwrap_or(0);
-                let thr = parts[3].parse::<usize>().unwrap_or(1);
-                thresholds.insert((parts[1], epoch), thr);
+            Some("C") => {
+                if let (Some(contract), Some(epoch_s), Some(signer)) =
+                    (it.next(), it.next(), it.next())
+                {
+                    let epoch = epoch_s.parse::<i64>().unwrap_or(0);
+                    committees.entry((contract, epoch)).or_default().insert(signer);
+                }
             }
-            Some("P") if parts.len() >= 2 => {
-                eval_pos = parts[1].parse::<i64>().unwrap_or(i64::MAX);
+            Some("T") => {
+                if let (Some(contract), Some(epoch_s), Some(thr_s)) =
+                    (it.next(), it.next(), it.next())
+                {
+                    let epoch = epoch_s.parse::<i64>().unwrap_or(0);
+                    let thr = thr_s.parse::<usize>().unwrap_or(1);
+                    thresholds.insert((contract, epoch), thr);
+                }
             }
-            Some("B") if parts.len() >= 2 => {
-                budget_steps = parts[1].parse::<i64>().unwrap_or(i64::MAX);
+            Some("P") => {
+                if let Some(pos_s) = it.next() {
+                    eval_pos = pos_s.parse::<i64>().unwrap_or(i64::MAX);
+                }
+            }
+            Some("B") => {
+                if let Some(b_s) = it.next() {
+                    budget_steps = b_s.parse::<i64>().unwrap_or(i64::MAX);
+                }
             }
             _ => {}
         }
@@ -154,7 +212,7 @@ pub fn evaluate_standard_authority(input: &str) -> String {
 
     // Stratum 1: active_grant (stratified negation over revokes at eval_pos)
     let mut can_set: BTreeSet<(&str, &str, &str)> = BTreeSet::new();
-    let mut delegate_edges: BTreeSet<(&str, &str, &str)> = BTreeSet::new();
+    let mut delegates_by_issuer: BTreeMap<&str, BTreeSet<(&str, &str)>> = BTreeMap::new();
 
     for g in &grants {
         steps += 1;
@@ -171,57 +229,57 @@ pub fn evaluate_standard_authority(input: &str) -> String {
             }
         }
         if g.cap == "delegate" {
-            delegate_edges.insert((g.issuer, g.subject, g.resource));
+            delegates_by_issuer
+                .entry(g.issuer)
+                .or_default()
+                .insert((g.subject, g.resource));
         } else {
             can_set.insert((g.subject, g.cap, g.resource));
         }
     }
 
-    // Stratum 2: semi-naive fixpoint for capability implication & transitive delegation
-    if !exhausted {
-        let mut changed = true;
-        while changed {
-            changed = false;
-            let mut additions: Vec<(&str, &str, &str)> = Vec::new();
-            for &(subj, cap, res) in &can_set {
-                for &(parent_cap, child_cap) in &implies {
-                    steps += 1;
-                    if steps > budget_steps {
-                        exhausted = true;
+    // Stratum 2: indexed semi-naive fixpoint for capability implication & transitive delegation
+    if !exhausted && (!implies_by_parent.is_empty() || !delegates_by_issuer.is_empty()) {
+        let mut frontier: Vec<(&str, &str, &str)> = can_set.iter().copied().collect();
+        while !frontier.is_empty() && !exhausted {
+            let mut next_frontier: Vec<(&str, &str, &str)> = Vec::new();
+            for (subj, cap, res) in frontier {
+                if let Some(children) = implies_by_parent.get(cap) {
+                    for &child_cap in children {
+                        steps += 1;
+                        if steps > budget_steps {
+                            exhausted = true;
+                            break;
+                        }
+                        let derived = (subj, child_cap, res);
+                        if can_set.insert(derived) {
+                            next_frontier.push(derived);
+                        }
+                    }
+                    if exhausted {
                         break;
                     }
-                    if cap == parent_cap && !can_set.contains(&(subj, child_cap, res)) {
-                        additions.push((subj, child_cap, res));
+                }
+                if let Some(delegates) = delegates_by_issuer.get(subj) {
+                    for &(delegatee, del_res) in delegates {
+                        steps += 1;
+                        if steps > budget_steps {
+                            exhausted = true;
+                            break;
+                        }
+                        if del_res == "*" || del_res == res {
+                            let derived = (delegatee, cap, res);
+                            if can_set.insert(derived) {
+                                next_frontier.push(derived);
+                            }
+                        }
                     }
-                }
-                if exhausted {
-                    break;
-                }
-                for &(issuer, delegatee, del_res) in &delegate_edges {
-                    steps += 1;
-                    if steps > budget_steps {
-                        exhausted = true;
+                    if exhausted {
                         break;
                     }
-                    if issuer == subj
-                        && (del_res == "*" || del_res == res)
-                        && !can_set.contains(&(delegatee, cap, res))
-                    {
-                        additions.push((delegatee, cap, res));
-                    }
-                }
-                if exhausted {
-                    break;
                 }
             }
-            if exhausted {
-                break;
-            }
-            for item in additions {
-                if can_set.insert(item) {
-                    changed = true;
-                }
-            }
+            frontier = next_frontier;
         }
     }
 
@@ -244,7 +302,11 @@ pub fn evaluate_standard_authority(input: &str) -> String {
         }
     }
 
-    let mut out = String::new();
+    let mut out = String::with_capacity(if exhausted {
+        32
+    } else {
+        can_set.len().saturating_mul(32) + settled.len().saturating_mul(32) + 32
+    });
     if !exhausted {
         for (subj, cap, res) in can_set {
             out.push_str("CAN\t");
@@ -256,22 +318,10 @@ pub fn evaluate_standard_authority(input: &str) -> String {
             out.push('\n');
         }
         for (stmt_id, contract, epoch, height) in settled {
-            out.push_str("SETTLED\t");
-            out.push_str(stmt_id);
-            out.push('\t');
-            out.push_str(contract);
-            out.push('\t');
-            out.push_str(&epoch.to_string());
-            out.push('\t');
-            out.push_str(&height.to_string());
-            out.push('\n');
+            let _ = write!(out, "SETTLED\t{stmt_id}\t{contract}\t{epoch}\t{height}\n");
         }
     }
-    out.push_str("USAGE\t");
-    out.push_str(&steps.to_string());
-    out.push('\t');
-    out.push_str(if exhausted { "1" } else { "0" });
-    out.push('\n');
+    let _ = write!(out, "USAGE\t{steps}\t{}\n", if exhausted { 1 } else { 0 });
     out
 }
 
@@ -301,5 +351,33 @@ S\ts1\tc1\t1\t1\tv2
         assert!(out.contains("CAN\tbob\twrite\tdoc1\n"));
         assert!(!out.contains("CAN\tcarol\twrite\tdoc1\n"));
         assert!(out.contains("SETTLED\ts1\tc1\t1\t1\n"));
+    }
+
+    #[test]
+    fn evaluates_preset_wire_paranoid_reject_and_open_admission() {
+        let p7 = "\
+PRESET\tparanoidAxes
+F\ttrust_axis\ts:admission\ts:hardened
+F\ttrust_axis\ts:data_path\ts:hardened
+F\ttrust_axis\ts:metadata\ts:hardened
+F\tclock_config\ts:notes\ts:blind\ts:authored
+";
+        let out = presets::evaluate_preset_wire(p7).expect("preset 7");
+        assert!(out.contains("D\tparanoid_active\ts:true\n"));
+        assert!(out.contains("D\tinvalid_axis_combination\ts:notes\ts:hardened_metadata_requires_arrival_order\n"));
+        assert!(out.contains("CHECK\t0\treject\t0\tno_invalid_axis_combinations\n"));
+        assert!(out.contains("USAGE\t"));
+        assert!(out.ends_with("\t0\n"));
+
+        let p2 = "\
+PRESET\topenAdmission
+F\tconfig\ts:log_id\ts:pub-1
+F\topen_role\ts:writer
+F\topen_join\ts:anon-1\ts:writer\ti:1\ts:pub-1
+F\tseal\ts:write\ts:pub-1
+";
+        let out2 = presets::evaluate_preset_wire(p2).expect("preset 2");
+        assert!(out2.contains("D\tcan\ts:anon-1\ts:read\ts:pub-1\n"));
+        assert!(!out2.contains("D\tcan\ts:anon-1\ts:write\ts:pub-1\n"));
     }
 }

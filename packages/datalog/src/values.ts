@@ -119,8 +119,14 @@ export function vFloat(value: number): FloatValue {
 }
 
 export function vString(value: string): StringValue {
-  // Validate canonical UTF-8 (rejects unpaired surrogates).
-  utf8(value)
+  // Fast zero-allocation canonical UTF-8 check: unpaired surrogates can only appear in 0xD800..0xDFFF.
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i)
+    if (code >= 0xd800 && code <= 0xdfff) {
+      utf8(value)
+      break
+    }
+  }
   return { kind: 'string', value }
 }
 
@@ -473,7 +479,86 @@ export function cborToValue(cbor: CborValue): DatalogValue {
   }
 }
 
+function writeCborUintSmall(out: Uint8Array, off: number, majorType: number, n: number): number {
+  const prefix = majorType << 5
+  if (n < 24) {
+    out[off] = prefix | n
+    return off + 1
+  }
+  if (n <= 0xff) {
+    out[off] = prefix | 24
+    out[off + 1] = n
+    return off + 2
+  }
+  if (n <= 0xffff) {
+    out[off] = prefix | 25
+    out[off + 1] = (n >>> 8) & 0xff
+    out[off + 2] = n & 0xff
+    return off + 3
+  }
+  out[off] = prefix | 26
+  out[off + 1] = (n >>> 24) & 0xff
+  out[off + 2] = (n >>> 16) & 0xff
+  out[off + 3] = (n >>> 8) & 0xff
+  out[off + 4] = n & 0xff
+  return off + 5
+}
+
+const FAST_TUPLE_SCRATCH = new Uint8Array(4096)
+
+/**
+ * Fast-path canonical CBOR encoder for common primitive DatalogValues (ASCII strings,
+ * safe non-negative ints, bool, null) directly into `buf` at `off`. Returns new offset,
+ * or -1 to fall back to `encodeCanonicalCbor`.
+ */
+function tryEncodeValueInto(value: DatalogValue, buf: Uint8Array, off: number): number {
+  switch (value.kind) {
+    case 'string': {
+      const s = value.value
+      const len = s.length
+      if (off + 7 + len > buf.length) return -1
+      // Fast ASCII scan + write
+      const headStart = off
+      buf[off++] = 0x82 // array(2)
+      buf[off++] = 0x04 // TAG_STRING = 4
+      off = writeCborUintSmall(buf, off, 3, len)
+      for (let i = 0; i < len; i += 1) {
+        const c = s.charCodeAt(i)
+        if (c >= 0x80) return -1
+        buf[off++] = c
+      }
+      void headStart
+      return off
+    }
+    case 'int': {
+      const v = value.value
+      if (v < 0n || v > 0xffff_ffffn) return -1
+      if (off + 7 > buf.length) return -1
+      buf[off++] = 0x82 // array(2)
+      buf[off++] = 0x02 // TAG_INT = 2
+      return writeCborUintSmall(buf, off, 0, Number(v))
+    }
+    case 'bool': {
+      if (off + 3 > buf.length) return -1
+      buf[off++] = 0x82
+      buf[off++] = 0x01 // TAG_BOOL = 1
+      buf[off++] = value.value ? 0xf5 : 0xf4
+      return off
+    }
+    case 'null': {
+      if (off + 2 > buf.length) return -1
+      buf[off++] = 0x81
+      buf[off++] = 0x00 // TAG_NULL = 0
+      return off
+    }
+    default:
+      return -1
+  }
+}
+
 export function encodeValue(value: DatalogValue): Uint8Array {
+  const end = tryEncodeValueInto(value, FAST_TUPLE_SCRATCH, 0)
+  if (end >= 0) return FAST_TUPLE_SCRATCH.slice(0, end)
   return encodeCanonicalCbor(valueToCbor(value))
 }
 
@@ -485,6 +570,19 @@ export function decodeValue(
 }
 
 export function encodeTuple(tuple: DatalogTuple): Uint8Array {
+  if (tuple.length <= 23) {
+    let off = 0
+    FAST_TUPLE_SCRATCH[off++] = 0x80 | tuple.length
+    let ok = true
+    for (let i = 0; i < tuple.length; i += 1) {
+      off = tryEncodeValueInto(tuple[i]!, FAST_TUPLE_SCRATCH, off)
+      if (off < 0) {
+        ok = false
+        break
+      }
+    }
+    if (ok) return FAST_TUPLE_SCRATCH.slice(0, off)
+  }
   return encodeCanonicalCbor(tuple.map(valueToCbor))
 }
 
@@ -500,6 +598,19 @@ export function decodeTuple(
 }
 
 export function tupleKeyHex(tuple: DatalogTuple): string {
+  if (tuple.length <= 23) {
+    let off = 0
+    FAST_TUPLE_SCRATCH[off++] = 0x80 | tuple.length
+    let ok = true
+    for (let i = 0; i < tuple.length; i += 1) {
+      off = tryEncodeValueInto(tuple[i]!, FAST_TUPLE_SCRATCH, off)
+      if (off < 0) {
+        ok = false
+        break
+      }
+    }
+    if (ok) return bytesToHex(FAST_TUPLE_SCRATCH.subarray(0, off))
+  }
   return bytesToHex(encodeTuple(tuple))
 }
 

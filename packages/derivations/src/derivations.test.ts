@@ -40,8 +40,8 @@ describe('@chronolog/derivations unified claims, ladder, and clean-fork reconstr
     const idx2 = makeIdentity('idx2')
     const evil = makeIdentity('evil')
     const drv: DerivationRecord = {
-      v: 3,
-      format: 'chronolog-drv/v3',
+      v: 1,
+      format: 'chronolog-drv/v1',
       kind: 'checkpoint',
       fnHash: bytesToHex(sha256Sync(utf8('fn:fold'))),
       inputs: { cut: bytesToHex(sha256Sync(utf8('cut:10'))) },
@@ -77,8 +77,8 @@ describe('@chronolog/derivations unified claims, ladder, and clean-fork reconstr
   it('maintains a logarithmic checkpoint ladder', () => {
     const idx = makeIdentity('ladder')
     const drv: DerivationRecord = {
-      v: 3,
-      format: 'chronolog-drv/v3',
+      v: 1,
+      format: 'chronolog-drv/v1',
       kind: 'checkpoint',
       fnHash: bytesToHex(sha256Sync(utf8('fn:fold'))),
       inputs: {},

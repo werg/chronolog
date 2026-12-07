@@ -48,6 +48,7 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm check:commit
       - run: pnpm docs:check
+      - run: pnpm bench:check
       - run: pnpm verify:formal --skip-crypto --skip-lean --json artifacts/formal-js-summary.json
       - run: pnpm test:coverage --no-file-parallelism
       - run: pnpm build
