@@ -12,6 +12,7 @@ import type {
   LogApplicationSession,
   LogApplicationStatus,
   LogChange,
+  LogHistoryPage,
   LogInvitation,
   LogJoin,
   LogMaterialized,
@@ -91,7 +92,7 @@ export type LogOwnerAccess = 'read' | 'write' | 'admin'
 const READ_METHODS = new Set([
   'snapshot', 'query', 'members', 'invites', 'operation.get', 'operation.inspect', 'operation.materialized', 'operation.finalized',
   'content.get', 'content.has', 'content.isPinned', 'sync', 'signals.send', 'signals.subscribe', 'signals.unsubscribe',
-  'releases', 'routes',
+  'releases', 'routes', 'history',
 ])
 const WRITE_METHODS = new Set([...READ_METHODS, 'submit', 'operation.retry', 'content.put', 'content.pin', 'content.unpin', 'setOnline', 'join'])
 
@@ -189,6 +190,7 @@ export function serveLogApplication(
       return true
     },
     releases: () => session.releases(),
+    history: (params?: Parameters<LogApplicationSession['history']>[0]) => session.history(params ?? {}),
     routes: () => session.routes(),
     publishRelease: (params: Parameters<LogApplicationSession['publishRelease']>[0]) => session.publishRelease(params),
     unpublishRelease: (branch: string) => session.unpublishRelease(branch),
@@ -272,6 +274,8 @@ export interface RemoteLogApplication {
   members(): Promise<readonly LogMember[]>
   invites(): Promise<readonly (InviteRegister & { readonly inviteId: string })[]>
   releases(): Promise<Readonly<Record<string, ReleaseRegister>>>
+  /** The log's settled commands, a page at a time (`LogApplicationSession.history`). */
+  history(params?: { readonly topics?: readonly string[]; readonly cursor?: string; readonly limit?: number }): Promise<LogHistoryPage>
   routes(): Promise<Readonly<Record<string, string>>>
   publishRelease(params: { readonly branch?: string; readonly treeRoot: string; readonly entry: string; readonly files: Readonly<Record<string, ReleaseFile>> }): Promise<void>
   unpublishRelease(branch: string): Promise<void>
@@ -473,6 +477,7 @@ export async function connectLogApplication(port: LogOwnerPort, options: { reado
     members: () => call('members'),
     invites: () => call('invites'),
     releases: () => call('releases'),
+    history: params => call('history', params ?? {}),
     routes: () => call('routes'),
     publishRelease: params => call('publishRelease', params),
     unpublishRelease: branch => call('unpublishRelease', branch),

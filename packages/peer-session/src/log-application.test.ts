@@ -247,6 +247,11 @@ describe('a session served over a message port', () => {
     const ref = await remote.content.put(new TextEncoder().encode('bytes'), { visibility: 'public' })
     expect(new TextDecoder().decode((await remote.content.get(ref))!)).toBe('bytes')
     expect((await remote.members()).map(m => m.principalHex)).toEqual([owner.publicKeyHex])
+    // The settled history reads over the port too
+    const page = await remote.history({ topics: ['notes'], limit: 2 })
+    expect(page.commands.map(c => c.parts[0]!.command)).toEqual(['add', 'add'])
+    expect(page.more).toBe(true)
+    expect((await remote.history({ cursor: page.next })).commands.length).toBeGreaterThan(0)
     remote.close()
     stop()
     port1.close()
