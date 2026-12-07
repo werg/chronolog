@@ -1,0 +1,14 @@
+{
+  "name": "@chronolog/prolly",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./proof": "./src/proof.ts"
+  },
+  "dependencies": {
+    "@chronolog/canonical": "workspace:*",
+    "@chronolog/records": "workspace:*"
+  }
+}

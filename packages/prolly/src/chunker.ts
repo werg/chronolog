@@ -1,0 +1,561 @@
+import {
+  assertCanonicalCbor,
+  bytesToHex,
+  compareBytes,
+  copyBytes,
+  createSha256,
+  DEFAULT_DECODE_LIMITS,
+  encodeCanonicalCbor,
+  hashDomainSync,
+  hexToBytes,
+  sha256Sync,
+  utf8,
+} from '@chronolog/canonical'
+import type { CborMapKey, CborValue } from '@chronolog/canonical'
+
+export const PROLLY_NODE_FORMAT = 'chronolog-prolly-node/v1' as const
+
+export type ProllyKeyMode = 'hash-keyed' | 'order-keyed'
+
+export interface ProllyChunkerConfig {
+  /** Expected average number of entries per chunk (default: 32). Must be >= 2. */
+  readonly targetSize: number
+  /** Minimum entries before a natural boundary can trigger (default: 4). Must be >= 1 and <= targetSize. */
+  readonly minSize: number
+  /** Hard maximum entries per chunk (default: 256). Must be >= targetSize. */
+  readonly maxSize: number
+}
+
+export const DEFAULT_PROLLY_CHUNKER_CONFIG: ProllyChunkerConfig = Object.freeze({
+  targetSize: 32,
+  minSize: 4,
+  maxSize: 256,
+})
+
+const HEX32 = /^[0-9a-f]{64}$/u
+const PROLLY_KEY_PREFIX = utf8('chronolog-prolly-key/v1:')
+const PROLLY_BOUNDARY_PREFIX = utf8('chronolog-prolly-boundary/v1:')
+const PROLLY_ENTRY_PREFIX = utf8('chronolog-prolly-entry/v1:')
+const PROLLY_INNER_PREFIX = utf8('chronolog-prolly-inner/v1:')
+const PROLLY_NODE_MERKLE_PREFIX = utf8('chronolog-prolly-node/v1:')
+const PROLLY_EMPTY_PREFIX = utf8('chronolog-prolly-empty/v1')
+const NULL_BYTE = new Uint8Array([0])
+
+/** Canonical Merkle root hash of an empty prolly tree. */
+export const EMPTY_TREE_MERKLE_HASH: Uint8Array = sha256Sync(PROLLY_EMPTY_PREFIX)
+
+export function isHex32(value: string): boolean {
+  return HEX32.test(value)
+}
+
+export function validateChunkerConfig(config?: Partial<ProllyChunkerConfig>): ProllyChunkerConfig {
+  const targetSize = config?.targetSize ?? DEFAULT_PROLLY_CHUNKER_CONFIG.targetSize
+  const minSize = config?.minSize ?? DEFAULT_PROLLY_CHUNKER_CONFIG.minSize
+  const maxSize = config?.maxSize ?? DEFAULT_PROLLY_CHUNKER_CONFIG.maxSize
+  if (!Number.isSafeInteger(targetSize) || targetSize < 2) {
+    throw new Error('PROLLY_CHUNKER_INVALID: targetSize must be an integer >= 2')
+  }
+  if (!Number.isSafeInteger(minSize) || minSize < 1 || minSize > targetSize) {
+    throw new Error('PROLLY_CHUNKER_INVALID: minSize must be an integer in [1, targetSize]')
+  }
+  if (!Number.isSafeInteger(maxSize) || maxSize < targetSize) {
+    throw new Error('PROLLY_CHUNKER_INVALID: maxSize must be an integer >= targetSize')
+  }
+  return Object.freeze({ targetSize, minSize, maxSize })
+}
+
+export function validateDomain(domain: string | undefined): string {
+  const normalized = domain ?? ''
+  if (normalized.includes('\0')) {
+    throw new Error('PROLLY_DOMAIN_INVALID: domain must not contain NUL bytes')
+  }
+  return normalized
+}
+
+/** Encode a canonical CBOR key value (e.g., an ordered relation tuple) into key bytes. */
+export function encodeProllyKey(key: CborValue): Uint8Array {
+  return encodeCanonicalCbor(key)
+}
+
+/**
+ * Derive a 32-byte hash-keyed storage key:
+ * `SHA-256("chronolog-prolly-key/v1:" || domainSep || keyBytes)`
+ * where `domainSep` is empty when `domain` is empty, or `utf8(domain) || 0x00`.
+ */
+export function hashProllyKey(keyBytes: Uint8Array, domain?: string): Uint8Array {
+  const normalizedDomain = validateDomain(domain)
+  const hasher = createSha256().update(PROLLY_KEY_PREFIX)
+  if (normalizedDomain.length > 0) {
+    hasher.update(utf8(normalizedDomain)).update(NULL_BYTE)
+  }
+  return hasher.update(keyBytes).digest()
+}
+
+/** Convert a caller key into its sorted storage key according to the tree's keying mode. */
+export function toStorageKey(keyBytes: Uint8Array, keyMode: ProllyKeyMode, domain?: string): Uint8Array {
+  return keyMode === 'hash-keyed' ? hashProllyKey(keyBytes, domain) : copyBytes(keyBytes)
+}
+
+/**
+ * Deterministic content-defined boundary predicate.
+ * Depends solely on `(keyBytes, level, config.targetSize)`, guaranteeing strict history- and
+ * order-independence across all peers, evaluators, and insertion orders.
+ */
+export function isProllyBoundary(
+  keyBytes: Uint8Array,
+  level: number,
+  config: ProllyChunkerConfig = DEFAULT_PROLLY_CHUNKER_CONFIG,
+): boolean {
+  if (!Number.isSafeInteger(level) || level < 0 || level > 0xffff_ffff) {
+    throw new Error('PROLLY_LEVEL_INVALID')
+  }
+  const levelBytes = new Uint8Array(4)
+  new DataView(levelBytes.buffer).setUint32(0, level, false)
+  const digest = createSha256()
+    .update(PROLLY_BOUNDARY_PREFIX)
+    .update(levelBytes)
+    .update(keyBytes)
+    .digest()
+  const score = (
+    ((digest[0]! << 24) | (digest[1]! << 16) | (digest[2]! << 8) | digest[3]!) >>> 0
+  )
+  const threshold = Math.max(1, Math.floor(0x1_0000_0000 / config.targetSize))
+  return score < threshold
+}
+
+/**
+ * Partition a sorted sequence of items into canonical content-defined chunks.
+ * Boundary decisions depend only on the sorted item stream and chunker config.
+ */
+export function chunkItems<T>(
+  items: readonly T[],
+  getKey: (item: T) => Uint8Array,
+  level: number,
+  config: ProllyChunkerConfig = DEFAULT_PROLLY_CHUNKER_CONFIG,
+): readonly (readonly T[])[] {
+  if (items.length === 0) return []
+  const chunks: T[][] = []
+  let current: T[] = []
+  for (const item of items) {
+    current.push(item)
+    if (
+      current.length >= config.maxSize ||
+      (current.length >= config.minSize && isProllyBoundary(getKey(item), level, config))
+    ) {
+      chunks.push(current)
+      current = []
+    }
+  }
+  if (current.length > 0) chunks.push(current)
+  return chunks
+}
+
+/**
+ * Pure-JS computation of a Chronolog CAS node hash matching `@chronolog/records`'s `computeCasHash`.
+ * Uses only `@chronolog/canonical` (SHA-256 + canonical CBOR) with zero CAS/SQLite/WASM imports.
+ */
+export function computeCasHashPure(bytes: Uint8Array, links: readonly string[] = []): string {
+  const unique = links.length <= 1 ? links : [...new Set(links)].sort()
+  const linkBytes: CborValue[] = new Array<CborValue>(unique.length)
+  for (let i = 0; i < unique.length; i++) {
+    const hash = unique[i]!
+    if (!HEX32.test(hash)) throw new Error(`PROLLY_CAS_HASH_INVALID: ${hash}`)
+    linkBytes[i] = hexToBytes(hash)
+  }
+  const encoded = encodeCanonicalCbor([bytes, linkBytes])
+  return bytesToHex(hashDomainSync('cas', encoded))
+}
+
+export interface ProllyMerkleStep {
+  /** Side of the sibling subtree relative to the proven node. */
+  readonly side: 'left' | 'right'
+  /** Entry count of the sibling subtree (>= 1). */
+  readonly count: number
+  /** 32-byte Merkle hash of the sibling subtree. */
+  readonly hash: Uint8Array
+}
+
+export interface ProllyLevelProof {
+  /** Bottom-up binary Merkle steps inside this Prolly node. */
+  readonly steps: readonly ProllyMerkleStep[]
+}
+
+export interface MerkleLeafItem {
+  readonly count: number
+  readonly hash: Uint8Array
+}
+
+/** Per-entry leaf digest binding storageKey and 32-byte value CAS hash. */
+export function hashProllyEntry(storageKey: Uint8Array, valueHash: string): Uint8Array {
+  if (!HEX32.test(valueHash)) throw new Error(`PROLLY_VALUE_HASH_INVALID: ${valueHash}`)
+  return createSha256()
+    .update(PROLLY_ENTRY_PREFIX)
+    .update(encodeCanonicalCbor([storageKey, hexToBytes(valueHash)]))
+    .digest()
+}
+
+/** Internal binary Merkle branch digest committing to exact child counts and hashes. */
+export function hashProllyInnerBranch(
+  leftCount: number,
+  leftHash: Uint8Array,
+  rightCount: number,
+  rightHash: Uint8Array,
+): Uint8Array {
+  return createSha256()
+    .update(PROLLY_INNER_PREFIX)
+    .update(encodeCanonicalCbor([BigInt(leftCount), leftHash, BigInt(rightCount), rightHash]))
+    .digest()
+}
+
+/** Prolly node Merkle commitment binding level, total entry count, and inner binary Merkle root. */
+export function hashProllyNodeMerkle(level: number, count: number, innerRoot: Uint8Array): Uint8Array {
+  return createSha256()
+    .update(PROLLY_NODE_MERKLE_PREFIX)
+    .update(encodeCanonicalCbor([BigInt(level), BigInt(count), innerRoot]))
+    .digest()
+}
+
+function largestPowerOfTwoLessThan(n: number): number {
+  let k = 1
+  while ((k << 1) < n) k <<= 1
+  return k
+}
+
+function computeSubtree(items: readonly MerkleLeafItem[], start: number, end: number): MerkleLeafItem {
+  const len = end - start
+  if (len === 1) return items[start]!
+  const split = start + largestPowerOfTwoLessThan(len)
+  const left = computeSubtree(items, start, split)
+  const right = computeSubtree(items, split, end)
+  return {
+    count: left.count + right.count,
+    hash: hashProllyInnerBranch(left.count, left.hash, right.count, right.hash),
+  }
+}
+
+/** Compute the canonical RFC-6962-shaped counted binary Merkle root over non-empty items. */
+export function computeBinaryMerkleRoot(items: readonly MerkleLeafItem[]): MerkleLeafItem {
+  if (items.length === 0) {
+    throw new Error('PROLLY_MERKLE_EMPTY: binary Merkle root requires at least one item')
+  }
+  return computeSubtree(items, 0, items.length)
+}
+
+/** Extract the bottom-up blinded sibling path for `targetIndex` within `items`. */
+export function buildBinaryMerkleSteps(
+  items: readonly MerkleLeafItem[],
+  targetIndex: number,
+): readonly ProllyMerkleStep[] {
+  if (targetIndex < 0 || targetIndex >= items.length) {
+    throw new Error('PROLLY_MERKLE_INDEX_OUT_OF_RANGE')
+  }
+  const steps: ProllyMerkleStep[] = []
+  const descend = (start: number, end: number): void => {
+    const len = end - start
+    if (len === 1) return
+    const split = start + largestPowerOfTwoLessThan(len)
+    if (targetIndex < split) {
+      descend(start, split)
+      const sibling = computeSubtree(items, split, end)
+      steps.push({ side: 'right', count: sibling.count, hash: copyBytes(sibling.hash) })
+    } else {
+      descend(split, end)
+      const sibling = computeSubtree(items, start, split)
+      steps.push({ side: 'left', count: sibling.count, hash: copyBytes(sibling.hash) })
+    }
+  }
+  descend(0, items.length)
+  return steps
+}
+
+// ---------------------------------------------------------------------------
+// Canonical CBOR codecs for `chronolog-prolly-node/v1` CAS nodes
+// ---------------------------------------------------------------------------
+
+export interface ProllyRootHeader {
+  readonly keyMode: ProllyKeyMode
+  readonly domain: string
+  readonly chunker: ProllyChunkerConfig
+  readonly count: number
+  readonly height: number
+  readonly merkleRoot: Uint8Array
+  /** CAS hash of the top-level prolly node, or '' when count === 0. */
+  readonly nodeCasHash: string
+}
+
+export interface ProllyLeafEntry {
+  readonly storageKey: Uint8Array
+  readonly valueHash: string
+}
+
+export interface ProllyLeafNode {
+  readonly kind: 'leaf'
+  readonly level: 0
+  readonly entries: readonly ProllyLeafEntry[]
+  readonly merkleHash: Uint8Array
+}
+
+export interface ProllyBranchChild {
+  readonly maxKey: Uint8Array
+  readonly casHash: string
+  readonly merkleHash: Uint8Array
+  readonly count: number
+}
+
+export interface ProllyBranchNode {
+  readonly kind: 'branch'
+  readonly level: number
+  readonly children: readonly ProllyBranchChild[]
+  readonly merkleHash: Uint8Array
+}
+
+export interface ProllyRootNode extends ProllyRootHeader {
+  readonly kind: 'root'
+}
+
+export type DecodedProllyNode = ProllyRootNode | ProllyLeafNode | ProllyBranchNode
+
+export function encodeProllyRootHeader(header: ProllyRootHeader): {
+  readonly bytes: Uint8Array
+  readonly links: readonly string[]
+} {
+  const domain = validateDomain(header.domain)
+  const chunker = validateChunkerConfig(header.chunker)
+  if (!Number.isSafeInteger(header.count) || header.count < 0) throw new Error('PROLLY_ROOT_INVALID')
+  if (!Number.isSafeInteger(header.height) || header.height < 0) throw new Error('PROLLY_ROOT_INVALID')
+  if (header.merkleRoot.length !== 32) throw new Error('PROLLY_ROOT_INVALID')
+  if (header.count === 0) {
+    if (header.height !== 0 || header.nodeCasHash !== '') throw new Error('PROLLY_ROOT_INVALID')
+  } else if (!HEX32.test(header.nodeCasHash)) {
+    throw new Error('PROLLY_ROOT_INVALID')
+  }
+  const nodeBytes = header.count === 0 ? new Uint8Array(0) : hexToBytes(header.nodeCasHash)
+  const bytes = encodeCanonicalCbor(
+    new Map<CborMapKey, CborValue>([
+      ['format', PROLLY_NODE_FORMAT],
+      ['kind', 'root'],
+      ['keyMode', header.keyMode],
+      ['domain', domain],
+      ['chunker', [BigInt(chunker.targetSize), BigInt(chunker.minSize), BigInt(chunker.maxSize)]],
+      ['count', BigInt(header.count)],
+      ['height', BigInt(header.height)],
+      ['merkleRoot', header.merkleRoot],
+      ['node', nodeBytes],
+    ]),
+  )
+  const links = header.count === 0 ? [] : [header.nodeCasHash]
+  return { bytes, links }
+}
+
+export function computeProllyRootHeaderHash(header: ProllyRootHeader): string {
+  const { bytes, links } = encodeProllyRootHeader(header)
+  return computeCasHashPure(bytes, links)
+}
+
+export function encodeProllyLeafNode(entries: readonly ProllyLeafEntry[]): {
+  readonly bytes: Uint8Array
+  readonly links: readonly string[]
+  readonly merkleHash: Uint8Array
+} {
+  if (entries.length === 0) {
+    throw new Error('PROLLY_LEAF_EMPTY: non-empty leaf entries required')
+  }
+  const merkleItems: MerkleLeafItem[] = new Array<MerkleLeafItem>(entries.length)
+  const encodedEntries: CborValue[] = new Array<CborValue>(entries.length)
+  const links: string[] = new Array<string>(entries.length)
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i]!
+    if (i > 0 && compareBytes(entries[i - 1]!.storageKey, entry.storageKey) >= 0) {
+      throw new Error('PROLLY_LEAF_NOT_SORTED')
+    }
+    if (!HEX32.test(entry.valueHash)) throw new Error('PROLLY_VALUE_HASH_INVALID')
+    merkleItems[i] = { count: 1, hash: hashProllyEntry(entry.storageKey, entry.valueHash) }
+    encodedEntries[i] = [entry.storageKey, hexToBytes(entry.valueHash)]
+    links[i] = entry.valueHash
+  }
+  const inner = computeBinaryMerkleRoot(merkleItems)
+  const merkleHash = hashProllyNodeMerkle(0, entries.length, inner.hash)
+  const bytes = encodeCanonicalCbor(
+    new Map<CborMapKey, CborValue>([
+      ['format', PROLLY_NODE_FORMAT],
+      ['kind', 'leaf'],
+      ['level', 0n],
+      ['entries', encodedEntries],
+      ['merkleHash', merkleHash],
+    ]),
+  )
+  return { bytes, links, merkleHash }
+}
+
+export function encodeProllyBranchNode(
+  level: number,
+  children: readonly ProllyBranchChild[],
+): {
+  readonly bytes: Uint8Array
+  readonly links: readonly string[]
+  readonly merkleHash: Uint8Array
+  readonly count: number
+} {
+  if (!Number.isSafeInteger(level) || level < 1) throw new Error('PROLLY_BRANCH_LEVEL_INVALID')
+  if (children.length === 0) throw new Error('PROLLY_BRANCH_EMPTY')
+  const merkleItems: MerkleLeafItem[] = new Array<MerkleLeafItem>(children.length)
+  const encodedChildren: CborValue[] = new Array<CborValue>(children.length)
+  const links: string[] = new Array<string>(children.length)
+  let totalCount = 0
+  for (let i = 0; i < children.length; i++) {
+    const child = children[i]!
+    if (i > 0 && compareBytes(children[i - 1]!.maxKey, child.maxKey) >= 0) {
+      throw new Error('PROLLY_BRANCH_NOT_SORTED')
+    }
+    if (!HEX32.test(child.casHash)) throw new Error('PROLLY_CHILD_HASH_INVALID')
+    if (child.merkleHash.length !== 32) throw new Error('PROLLY_CHILD_MERKLE_INVALID')
+    if (!Number.isSafeInteger(child.count) || child.count < 1) throw new Error('PROLLY_CHILD_COUNT_INVALID')
+    totalCount += child.count
+    merkleItems[i] = { count: child.count, hash: child.merkleHash }
+    encodedChildren[i] = [child.maxKey, hexToBytes(child.casHash), child.merkleHash, BigInt(child.count)]
+    links[i] = child.casHash
+  }
+  const inner = computeBinaryMerkleRoot(merkleItems)
+  const merkleHash = hashProllyNodeMerkle(level, totalCount, inner.hash)
+  const bytes = encodeCanonicalCbor(
+    new Map<CborMapKey, CborValue>([
+      ['format', PROLLY_NODE_FORMAT],
+      ['kind', 'branch'],
+      ['level', BigInt(level)],
+      ['children', encodedChildren],
+      ['merkleHash', merkleHash],
+    ]),
+  )
+  return { bytes, links, merkleHash, count: totalCount }
+}
+
+const MAX_SAFE_BIGINT = BigInt(Number.MAX_SAFE_INTEGER)
+
+export function decodeSafeNonNegInt(value: CborValue | undefined): number | null {
+  if (typeof value !== 'bigint' || value < 0n || value > MAX_SAFE_BIGINT) return null
+  return Number(value)
+}
+
+export function decodeProllyNode(bytes: Uint8Array): DecodedProllyNode {
+  const raw = assertCanonicalCbor(bytes, DEFAULT_DECODE_LIMITS)
+  if (!(raw instanceof Map)) {
+    throw new Error('PROLLY_NODE_INVALID')
+  }
+  const decoded: ReadonlyMap<CborMapKey, CborValue> = raw
+  if (decoded.get('format') !== PROLLY_NODE_FORMAT) {
+    throw new Error('PROLLY_NODE_INVALID')
+  }
+  const kind = decoded.get('kind')
+  if (kind === 'root') {
+    const keyMode = decoded.get('keyMode')
+    if (keyMode !== 'hash-keyed' && keyMode !== 'order-keyed') throw new Error('PROLLY_ROOT_INVALID')
+    const domain = decoded.get('domain')
+    if (typeof domain !== 'string' || domain.includes('\0')) throw new Error('PROLLY_ROOT_INVALID')
+    const rawChunker = decoded.get('chunker')
+    if (!Array.isArray(rawChunker) || rawChunker.length !== 3) throw new Error('PROLLY_ROOT_INVALID')
+    const [rawTarget, rawMin, rawMax] = rawChunker as readonly CborValue[]
+    const targetSize = decodeSafeNonNegInt(rawTarget)
+    const minSize = decodeSafeNonNegInt(rawMin)
+    const maxSize = decodeSafeNonNegInt(rawMax)
+    if (targetSize === null || minSize === null || maxSize === null) {
+      throw new Error('PROLLY_ROOT_INVALID')
+    }
+    const chunker = validateChunkerConfig({ targetSize, minSize, maxSize })
+    const count = decodeSafeNonNegInt(decoded.get('count'))
+    const height = decodeSafeNonNegInt(decoded.get('height'))
+    const merkleRoot = decoded.get('merkleRoot')
+    const nodeBytes = decoded.get('node')
+    if (
+      count === null ||
+      height === null ||
+      !(merkleRoot instanceof Uint8Array) ||
+      merkleRoot.length !== 32 ||
+      !(nodeBytes instanceof Uint8Array)
+    ) {
+      throw new Error('PROLLY_ROOT_INVALID')
+    }
+    if (count === 0) {
+      if (height !== 0 || nodeBytes.length !== 0) throw new Error('PROLLY_ROOT_INVALID')
+    } else if (nodeBytes.length !== 32) {
+      throw new Error('PROLLY_ROOT_INVALID')
+    }
+    return {
+      kind: 'root',
+      keyMode,
+      domain,
+      chunker,
+      count,
+      height,
+      merkleRoot: copyBytes(merkleRoot),
+      nodeCasHash: count === 0 ? '' : bytesToHex(nodeBytes),
+    }
+  }
+  if (kind === 'leaf') {
+    if (decoded.get('level') !== 0n) throw new Error('PROLLY_LEAF_INVALID')
+    const rawEntries = decoded.get('entries')
+    const merkleHash = decoded.get('merkleHash')
+    if (!Array.isArray(rawEntries) || rawEntries.length === 0 || !(merkleHash instanceof Uint8Array) || merkleHash.length !== 32) {
+      throw new Error('PROLLY_LEAF_INVALID')
+    }
+    const rawEntryList = rawEntries as readonly CborValue[]
+    const entries: ProllyLeafEntry[] = new Array<ProllyLeafEntry>(rawEntryList.length)
+    for (let i = 0; i < rawEntryList.length; i++) {
+      const item = rawEntryList[i]
+      if (!Array.isArray(item) || item.length !== 2) throw new Error('PROLLY_LEAF_INVALID')
+      const [k, vh] = item as readonly CborValue[]
+      if (!(k instanceof Uint8Array) || !(vh instanceof Uint8Array) || vh.length !== 32) {
+        throw new Error('PROLLY_LEAF_INVALID')
+      }
+      if (i > 0 && compareBytes(entries[i - 1]!.storageKey, k) >= 0) {
+        throw new Error('PROLLY_LEAF_NOT_SORTED')
+      }
+      entries[i] = { storageKey: copyBytes(k), valueHash: bytesToHex(vh) }
+    }
+    return { kind: 'leaf', level: 0, entries, merkleHash: copyBytes(merkleHash) }
+  }
+  if (kind === 'branch') {
+    const level = decodeSafeNonNegInt(decoded.get('level'))
+    const rawChildren = decoded.get('children')
+    const merkleHash = decoded.get('merkleHash')
+    if (
+      level === null ||
+      level < 1 ||
+      !Array.isArray(rawChildren) ||
+      rawChildren.length === 0 ||
+      !(merkleHash instanceof Uint8Array) ||
+      merkleHash.length !== 32
+    ) {
+      throw new Error('PROLLY_BRANCH_INVALID')
+    }
+    const rawChildList = rawChildren as readonly CborValue[]
+    const children: ProllyBranchChild[] = new Array<ProllyBranchChild>(rawChildList.length)
+    for (let i = 0; i < rawChildList.length; i++) {
+      const item = rawChildList[i]
+      if (!Array.isArray(item) || item.length !== 4) throw new Error('PROLLY_BRANCH_INVALID')
+      const [maxKey, casHashBytes, childMerkleHash, rawCount] = item as readonly CborValue[]
+      const count = decodeSafeNonNegInt(rawCount)
+      if (
+        !(maxKey instanceof Uint8Array) ||
+        !(casHashBytes instanceof Uint8Array) ||
+        casHashBytes.length !== 32 ||
+        !(childMerkleHash instanceof Uint8Array) ||
+        childMerkleHash.length !== 32 ||
+        count === null ||
+        count < 1
+      ) {
+        throw new Error('PROLLY_BRANCH_INVALID')
+      }
+      if (i > 0 && compareBytes(children[i - 1]!.maxKey, maxKey) >= 0) {
+        throw new Error('PROLLY_BRANCH_NOT_SORTED')
+      }
+      children[i] = {
+        maxKey: copyBytes(maxKey),
+        casHash: bytesToHex(casHashBytes),
+        merkleHash: copyBytes(childMerkleHash),
+        count,
+      }
+    }
+    return { kind: 'branch', level, children, merkleHash: copyBytes(merkleHash) }
+  }
+  throw new Error('PROLLY_NODE_INVALID')
+}

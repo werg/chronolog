@@ -715,4 +715,177 @@ theorem append_only_prefix_preserved {Op : Type} (committed batch : List Op) (i 
     (committed ++ batch)[i]? = committed[i]? := by
   exact List.getElem?_append_left hLt
 
+/-! ## 13. Redesign Phase 1: Flow-Rule Non-Interference, Recovery Fences & Committed Dependency Cuts
+
+1. **Zero-key flow-rule non-interference**: a participant holding zero keys evaluates strictly
+   `projectPublicOnly`, which equals `projectPartition .pub` and is invariant under arbitrary
+   insertions or batches of labelled (encrypted) facts.
+2. **Monotonic recovery fence irreversibility**: once `recoveryFence` advances to at least
+   `revokeHeight`, no finite chain of legal transitions can accept a takeover anchored at
+   `anchor < revokeHeight`.
+3. **Committed dependency cut preservation**: appending newer source dependency activations
+   governs future settlements without ever mutating the committed dependency lookup for any
+   earlier settled height.
+-/
+
+def isPublicOp (op : PartitionedOp) : Bool :=
+  op.part == Partition.pub
+
+def projectPublicOnly (ops : List PartitionedOp) : List PartitionedOp :=
+  ops.filter isPublicOp
+
+def mkLabelledOps (labelled : List (Nat × Nat)) : List PartitionedOp :=
+  labelled.map (fun pair => ⟨Partition.group pair.1, pair.2⟩)
+
+theorem inPartition_pub_eq_isPublic (op : PartitionedOp) :
+    inPartition Partition.pub op = isPublicOp op := by
+  cases op with
+  | mk part _ => cases part <;> rfl
+
+theorem projectPublicOnly_eq_projectPartition_pub (ops : List PartitionedOp) :
+    projectPublicOnly ops = projectPartition Partition.pub ops := by
+  induction ops with
+  | nil => rfl
+  | cons hd tl ih =>
+    simp only [projectPublicOnly, projectPartition, List.filter]
+    rw [inPartition_pub_eq_isPublic hd]
+    cases isPublicOp hd with
+    | true => exact congrArg (hd :: ·) ih
+    | false => exact ih
+
+theorem zero_key_flow_noninterference_cons (g payload : Nat) (ops : List PartitionedOp) :
+    projectPublicOnly (⟨Partition.group g, payload⟩ :: ops) = projectPublicOnly ops := rfl
+
+theorem zero_key_flow_noninterference_insert (prefixOps suffixOps : List PartitionedOp) (g payload : Nat) :
+    projectPublicOnly (prefixOps ++ ⟨Partition.group g, payload⟩ :: suffixOps) =
+      projectPublicOnly (prefixOps ++ suffixOps) := by
+  induction prefixOps with
+  | nil => rfl
+  | cons hd tl ih =>
+    simp only [List.cons_append, projectPublicOnly, List.filter]
+    cases isPublicOp hd with
+    | true => exact congrArg (hd :: ·) ih
+    | false => exact ih
+
+theorem zero_key_flow_noninterference_batch (prefixOps suffixOps : List PartitionedOp)
+    (labelled : List (Nat × Nat)) :
+    projectPublicOnly (prefixOps ++ mkLabelledOps labelled ++ suffixOps) =
+      projectPublicOnly (prefixOps ++ suffixOps) := by
+  induction labelled with
+  | nil => simp [mkLabelledOps]
+  | cons pair rest ih =>
+    have hAssoc :
+        prefixOps ++ mkLabelledOps (pair :: rest) ++ suffixOps =
+          prefixOps ++ ⟨Partition.group pair.1, pair.2⟩ :: (mkLabelledOps rest ++ suffixOps) := by
+      simp [mkLabelledOps, List.append_assoc]
+    rw [hAssoc]
+    rw [zero_key_flow_noninterference_insert prefixOps (mkLabelledOps rest ++ suffixOps) pair.1 pair.2]
+    simpa [List.append_assoc] using ih
+
+theorem zero_key_fold_noninterference {S : Type} (step : S → PartitionedOp → S) (init : S)
+    (prefixOps suffixOps : List PartitionedOp) (labelled : List (Nat × Nat)) :
+    foldOps step init (projectPublicOnly (prefixOps ++ mkLabelledOps labelled ++ suffixOps)) =
+      foldOps step init (projectPublicOnly (prefixOps ++ suffixOps)) := by
+  rw [zero_key_flow_noninterference_batch]
+
+structure RecoveryFenceState where
+  fence : Nat
+  deriving DecidableEq, Repr
+
+def recoveryTakeoverAllowed (s : RecoveryFenceState) (anchor : Nat) : Prop :=
+  s.fence ≤ anchor
+
+inductive RecoveryFenceStep : RecoveryFenceState → RecoveryFenceState → Prop where
+  | advance (before : RecoveryFenceState) (nextFence : Nat) (hMono : before.fence ≤ nextFence) :
+      RecoveryFenceStep before ⟨nextFence⟩
+  | noop (s : RecoveryFenceState) :
+      RecoveryFenceStep s s
+
+inductive RecoveryFenceChain : RecoveryFenceState → RecoveryFenceState → Prop where
+  | refl (s : RecoveryFenceState) : RecoveryFenceChain s s
+  | step {a b c : RecoveryFenceState} :
+      RecoveryFenceStep a b → RecoveryFenceChain b c → RecoveryFenceChain a c
+
+theorem recovery_fence_step_monotone {before after : RecoveryFenceState}
+    (hStep : RecoveryFenceStep before after) : before.fence ≤ after.fence := by
+  cases hStep with
+  | advance _ hMono => exact hMono
+  | noop => exact Nat.le_refl _
+
+theorem recovery_fence_chain_monotone {before after : RecoveryFenceState}
+    (hChain : RecoveryFenceChain before after) : before.fence ≤ after.fence := by
+  induction hChain with
+  | refl => exact Nat.le_refl _
+  | step hStep _ ih => exact Nat.le_trans (recovery_fence_step_monotone hStep) ih
+
+theorem revoked_standby_takeover_permanently_rejected
+    {before after : RecoveryFenceState} {revokeHeight anchor : Nat}
+    (hFenced : revokeHeight ≤ before.fence)
+    (hChain : RecoveryFenceChain before after)
+    (hBackdated : anchor < revokeHeight) :
+    ¬ recoveryTakeoverAllowed after anchor := by
+  intro hAllowed
+  have hMono : before.fence ≤ after.fence := recovery_fence_chain_monotone hChain
+  have hGe : revokeHeight ≤ after.fence := Nat.le_trans hFenced hMono
+  have hAnchorGe : revokeHeight ≤ anchor := Nat.le_trans hGe hAllowed
+  exact Nat.not_lt.mpr hAnchorGe hBackdated
+
+structure DependencyCutState (Cut : Type) where
+  activeCut : Cut
+  committed : List Cut
+  deriving DecidableEq, Repr
+
+inductive DependencyCutStep (Cut : Type) where
+  | activateSource (nextCut : Cut)
+  | settleNext
+
+def applyDependencyCutStep {Cut : Type} (s : DependencyCutState Cut) :
+    DependencyCutStep Cut → DependencyCutState Cut
+  | .activateSource nextCut => { s with activeCut := nextCut }
+  | .settleNext => { s with committed := s.committed ++ [s.activeCut] }
+
+def committedCutAt {Cut : Type} (s : DependencyCutState Cut) (height : Nat) : Option Cut :=
+  s.committed[height]?
+
+theorem dependency_cut_step_preserves_settled {Cut : Type}
+    (s : DependencyCutState Cut) (step : DependencyCutStep Cut) (h : Nat)
+    (hSettled : h < s.committed.length) :
+    committedCutAt (applyDependencyCutStep s step) h = committedCutAt s h := by
+  cases step with
+  | activateSource _ => rfl
+  | settleNext =>
+    unfold committedCutAt applyDependencyCutStep
+    exact List.getElem?_append_left hSettled
+
+theorem dependency_cut_step_length_monotone {Cut : Type}
+    (s : DependencyCutState Cut) (step : DependencyCutStep Cut) :
+    s.committed.length ≤ (applyDependencyCutStep s step).committed.length := by
+  cases step with
+  | activateSource _ => exact Nat.le_refl _
+  | settleNext => simp [applyDependencyCutStep]
+
+theorem dependency_cut_trace_preserves_settled {Cut : Type}
+    (steps : List (DependencyCutStep Cut)) (s : DependencyCutState Cut) (h : Nat)
+    (hSettled : h < s.committed.length) :
+    committedCutAt (steps.foldl applyDependencyCutStep s) h = committedCutAt s h := by
+  induction steps generalizing s with
+  | nil => rfl
+  | cons step rest ih =>
+    have hLen : h < (applyDependencyCutStep s step).committed.length :=
+      Nat.lt_of_lt_of_le hSettled (dependency_cut_step_length_monotone s step)
+    rw [List.foldl_cons]
+    rw [ih (applyDependencyCutStep s step) hLen]
+    exact dependency_cut_step_preserves_settled s step h hSettled
+
+theorem dependency_cut_activation_governs_next_height {Cut : Type}
+    (s : DependencyCutState Cut) (nextCut : Cut) :
+    committedCutAt (applyDependencyCutStep (applyDependencyCutStep s (.activateSource nextCut)) .settleNext)
+      s.committed.length = some nextCut := by
+  unfold committedCutAt applyDependencyCutStep
+  cases s with
+  | mk _ committed =>
+    induction committed with
+    | nil => rfl
+    | cons _ tail ih => exact ih
+
 end Chronolog.Core

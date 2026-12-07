@@ -20,6 +20,7 @@
 ## Reference
 
 - [CRDT contract](CRDT_CONTRACT.md): the formal invariants every replica must uphold, covering ordering, state roots, encryption partitions, reducers, SQLite, key groups, admission, seals and snapshot verification.
+- [Datalog formal specification](DATALOG_SPEC.md): normative semantics, canonical CBOR encoding, Biscuit-style syntax, prolly-tree proof keys and multi-evaluator parity contract for `@chronolog/datalog`.
 - [Derivations, claims, challenges and sanctions](DERIVATIONS.md): how builds, published sites, snapshots and checkpoints can be recomputed by anyone, and how a wrong result is challenged.
 - [Packages and the content store](PACKAGES_AND_DERIVATIONS.md): the content-addressed storage formats, reducer packages and their dependencies, cross-log mounts, content mirrors and the package registry.
 - [Sub-linear group key rotation](SUBLINEAR_GROUP_ROTATION.md): how tree key groups remove a member with O(log N) work instead of re-encrypting for everyone.
@@ -38,7 +39,11 @@ These describe intended changes. Parts may not be implemented yet; each document
 
 ## Package guides
 
-- [`@chronolog/peer-session`](../packages/peer-session/README.md): the session API, key groups, admission, HTTP sync, browser tab owners, blind hosting and content mirrors.
+- [`@chronolog/prolly`](../packages/prolly/src/index.ts): history-independent prolly trees, O(Δ) diffs and `hash-keyed` / `order-keyed` inclusion and absence proofs.
+- [`@chronolog/datalog`](../packages/datalog/src/index.ts): Biscuit-style stratifiable Datalog authority, SQL/DBSP + DRed incremental evaluator, prolly-tree commitment proofs and `authority-jet.wasm`.
+- [`@chronolog/kernel`](../packages/kernel/src/index.ts): v3 signed facts, height-stratified settlement clocks and takeover fences, atomic `upgrade` folds, sovereign fuel/gas, 2027-ready PQ-MLS, intrinsic Negentropy, multi-log 2PC/sagas and `rich-doc.wasm`.
+- [`@chronolog/derivations`](../packages/derivations/src/index.ts): v3 derivation claims, challenges, sanctions and disclosure-scoped clean-fork SQLite-CAS reconstruction.
+- [`@chronolog/peer-session`](../packages/peer-session/README.md): the session API, key groups, admission, HTTP sync, browser tab owners, blind hosting, content mirrors and `/redesign` v3 session/host APIs.
 - [`@chronolog/materializer`](../packages/materializer/README.md): the kernel, the JavaScript and WebAssembly sandboxes, fuel and stack limits, derivations and the standard modules.
 - [`chronolog-db`](../packages/sqlite-cas/README.md): Merkle-paged SQLite with full-text and vector search, and its deterministic profile.
 - [`@chronolog/authority`](../packages/authority/README.md): signed records, application descriptions, admission evidence and host attestations.

@@ -33,6 +33,7 @@ const SPECS = [
   'SettlementAndFreshReads',
   'EffectReleaseAndDelivery',
   'PartitionConsensusAndFastInterpreters',
+  'RedesignAuthorityAndTakeover',
 ] as const
 
 describe('Layer 1 — Chronolog TLA+ Protocol Specifications (checked via tla-ts)', () => {
@@ -189,6 +190,58 @@ describe('Layer 1 — Chronolog TLA+ Protocol Specifications (checked via tla-ts
   ])('refutes partition/fast-interpreter mutation: %s', async (_name, guarded, weakened, invariant) => {
     const source = await readFile(resolve(root, 'specs/tla/PartitionConsensusAndFastInterpreters.tla'), 'utf8')
     const config = await readFile(resolve(root, 'specs/tla/PartitionConsensusAndFastInterpreters.cfg'), 'utf8')
+    expect(source).toContain(guarded)
+    const res = await runTlaCheck({ source: source.replace(guarded, weakened), config, maxStates: 100_000, maxDepth: 48 })
+    expect(res.verdict).toBe('refuted')
+    expect(res.violationName).toBe(invariant)
+  })
+
+  it.each([
+    [
+      'weakening monotonic recovery fence (revoked standby self-resurrection)',
+      '/\\ (~standbyRevoked \\/ anchor < revokedAtHeight)\n  /\\ anchor >= recoveryFence',
+      '/\\ (~standbyRevoked \\/ anchor < revokedAtHeight)\n  /\\ TRUE',
+      'MonotonicRecoveryFence',
+    ],
+    [
+      'advancing height despite competing takeover conflict',
+      'CommitStatement ==\n  /\\ ~takeoverConflict',
+      'CommitStatement ==\n  /\\ TRUE',
+      'CompetingTakeoverHaltsAdvancement',
+    ],
+    [
+      'weaker standby takeover superseding committee domain after irreversible effect',
+      '/\\ ~(contractKind = "committee" /\\ effectReleased)',
+      '/\\ TRUE',
+      'CommitteeFinalityProtection',
+    ],
+    [
+      'governed takeover superseding certified committee prefix after irreversible effect',
+      '/\\ ((contractKind = "committee" /\\ effectReleased) => anchor >= certifiedHeight)',
+      '/\\ TRUE',
+      'CommitteeFinalityProtection',
+    ],
+    [
+      'mutating already-committed historical dependency cuts on new source activation',
+      "/\\ committedCut' = committedCut",
+      "/\\ committedCut' = [h \\in 1..MaxHeight |-> IF h <= height THEN activeSourceCut + 1 ELSE committedCut[h]]",
+      'CommittedDependencyCutImmutable',
+    ],
+    [
+      'falsely slashing superseded old primary without same-epoch equivocation',
+      "/\\ primarySlashed' = primarySlashed",
+      "/\\ primarySlashed' = TRUE",
+      'NoFalseSlashOnSupersession',
+    ],
+    [
+      'self-authorizing circular verification against height h+1 instead of h',
+      "CommitStatement ==\n  /\\ ~takeoverConflict\n  /\\ ~sameEpochEquivocation\n  /\\ height < MaxHeight\n  /\\ lastVerifiedHeight' = height",
+      "CommitStatement ==\n  /\\ ~takeoverConflict\n  /\\ ~sameEpochEquivocation\n  /\\ height < MaxHeight\n  /\\ lastVerifiedHeight' = height + 1",
+      'HeightStratifiedVerification',
+    ],
+  ])('refutes redesign authority/takeover mutation: %s', async (_name, guarded, weakened, invariant) => {
+    const source = await readFile(resolve(root, 'specs/tla/RedesignAuthorityAndTakeover.tla'), 'utf8')
+    const config = await readFile(resolve(root, 'specs/tla/RedesignAuthorityAndTakeover.cfg'), 'utf8')
     expect(source).toContain(guarded)
     const res = await runTlaCheck({ source: source.replace(guarded, weakened), config, maxStates: 100_000, maxDepth: 48 })
     expect(res.verdict).toBe('refuted')

@@ -9,6 +9,61 @@ Chronolog is a **local-first, programmable interpretation and deterministic exec
 
 ---
 
+## Redesign Architecture (v3)
+
+The v3 redesign replaces VM-folded control topics and ad-hoc blind-host replay with a uniform architecture structured by the CALM theorem (Consistency As Logical Monotonicity). A blind host holds no decryption keys and executes the exact same public rules as any other participant via the flow rule (a fold in label `L` reads only `public` and `L`).
+
+### Sets, Registers, and Folds
+
+- **Sets** (grants, lockboxes, claims, seals, retention refs) are monotone and need only the fact set.
+- **Registers** (revocations, releases, routes, bindings, policy settings) are non-monotone and are stabilized once by an on-log **clock** (a settlement contract), avoiding per-evaluation VM rollbacks.
+- **Folds** (`DomainFoldEngine`) retain total temporal ordering per domain for stateful application reducers, SQLite-CAS transactions, and CRDTs, plus a built-in atomic **`upgrade(topic, newProgramHash, migrationInput)`** command so binding activation, schema migration, and `verify(before, after, ctx)` postconditions commit or roll back together without creating a cycle with authority. Pure-WASM standard jets such as `rich-doc.wasm` (`packages/kernel/wasm/rich-doc.wasm`) execute deterministic LWW maps, RGA rich text with inline marks, and PN counters directly in WASM with `BTreeMap`-only storage.
+
+### Prolly Trees (`@chronolog/prolly`)
+
+Authenticated sets, authority relation indexes, settlement deltas, and exported lookup views are stored as **prolly trees**: content-defined, history-independent Merkle search trees whose root depends solely on the entry set, enabling direct root comparison across peers/evaluators, O(Δ) diffing, and selective-disclosure inclusion/absence proofs (`verifyProllyProof`). Relations declare either `hash-keyed` proofs (default for revocations and capabilities, bracketing opaque SHA-256 digests with zero plaintext disclosure) or `order-keyed` proofs (for range queries).
+
+### Unified Datalog Authority (`@chronolog/datalog`)
+
+Membership, capabilities, delegation, settlement verification, publishing rules, builder trust, fuel budgets, and trust axes are expressed in one deterministic, stratifiable Biscuit-style Datalog language specified in [Datalog Formal Specification](DATALOG_SPEC.md). Three evaluators obey a strict normative parity law producing bit-identical relation tuples, prolly-tree `authorityRoot`s, and `vm:fuel_exhausted` boundaries:
+
+1. **Reference Interpreter** (`packages/datalog/src/reference.ts`),
+2. **SQL/DBSP + DRed Evaluator** (`packages/datalog/src/sql-dbsp.ts`) for incremental Z-set maintenance and recursive deletion, and
+3. **Rust Pure-WASM Authority Jet** (`packages/datalog/wasm/authority-jet.wasm`, `packages/datalog/src/wasm-jet.ts`) for standard presets (`attestedAdmission`, `openAdmission`, `multisigAdmission`, `settlementAndHistory`, `publishingAndBuilders`, `fuelAndNotifications`, `paranoidAxes`). Constrained serverless hosts (`tier: 'worker'`) allow statically bundled jets and fail loudly with `authority:unsupported_ruleset_on_worker` on custom or dynamic WASM predicate rulesets.
+
+### Height-Stratified Clocks & Monotonic Takeover Fences
+
+`DomainSettlementTracker` (`packages/kernel/src/consensus-state.ts`) models sequencer, Raft CFT, Tendermint BFT, external notary, and clockless domains under one settlement contract:
+
+- **Height-stratified verification:** statement `h + 1` is verified strictly against committed state at height `h`, pinning exact dependency links (`maxLinkLagMs`).
+- **Monotonic `recoveryFence`:** revoking a standby/recovery principal advances `recoveryFence`, preventing a revoked standby from resurrecting itself by anchoring a timed takeover at an earlier height (`TAKEOVER_BELOW_RECOVERY_FENCE`).
+- **Conflict safety & supersession:** competing valid takeovers at the same `(preTakeoverEpoch, anchorHeight)` halt advancement (`takeover-conflict`); old-epoch statements arriving after a takeover are fenced as `superseded` without falsely slashing an honest partitioned primary; and `protectCertifiedPrefix` blocks weaker takeovers from rolling back certified committee prefixes that released irreversible effects.
+
+### Sovereign 3-Layer Fuel & Gas
+
+Resource accounting in `@chronolog/kernel` separates measurement, pricing, and economic policy across three layers (`packages/kernel/src/fuel.ts`):
+
+1. **Deterministic resource vector (`UsageVector`):** fixed logical counters (`wasmOps`, `jsTicks`, `sqlSteps`, `pageReads`, `pageWrites`, `casBytes`, `bytesHashed`, `sigVerifies`) charged identically by native jets and instrumented WASM.
+2. **On-log `CostSchedule` & parameterized `SovereignFuelMeter` jet:** a signed `chronolog-cost-schedule/v1` register weights each counter and sets `perFactMaxFuel` / `perStatementMaxFuel` while verifier-local `verificationMaxFuel` ceilings (`VerifierFuelCeilingError`) bound untrusted replay work.
+3. **Programmable `FeePolicyHook`:** domain folds invoke `beforeCommand` / `afterCommand` hooks that escrow budgets and charge gas deterministically even when a command aborts with `vm:fuel_exhausted` and rolls back application state.
+
+### 2027-Ready Post-Quantum MLS (`MLS_256_MLKEM768_AES256GCM_SHA256_MLDSA65`)
+
+Alongside Key-Tagged TreeKEM, `@chronolog/kernel` ships a pure post-quantum RFC 9420 MLS group-key suite (`packages/kernel/src/mls-pq.ts`) instantiated strictly with FIPS 203 ML-KEM-768, FIPS 204 ML-DSA-65, AES-256-GCM, and HKDF-SHA256 / SHA-256—with zero classical Ed25519/X25519 fallback. `verifyMlsCommitDeterministic` validates tree transitions, ML-DSA-65 signatures, active-leaf path-secret coverage, post-removal exclusion, and policy-authorized external commits (`keyring`, `recovery`, `invite`) with zero RNG and zero wall-clock imports. See [2027-ready Post-Quantum MLS (v3)](POST_QUANTUM_CRYPTOGRAPHY.md#2027-ready-post-quantum-mls-v3).
+
+### Derivations & Clean-Fork Reconstruction (`@chronolog/derivations`)
+
+`@chronolog/derivations` provides v3 ML-DSA-65 signed claims (`signClaim`), challenges (`signChallenge`), quorum/replay/spot-check evaluation (`evaluateClaims`), and **disclosure-scoped clean-fork reconstruction** (`reconstructCleanForkDb`). Rather than re-encrypting raw SQLite-CAS pages—which can leak deleted rows in freeblocks, unallocated page space, or FTS shadow tables—clean-fork reconstruction copies only permitted live schema, rows, indexes, triggers, and FTS tables into a brand-new empty SQLite-CAS database, guaranteeing zero residual deleted bytes in the child's CAS closure.
+
+### Content-Intrinsic Negentropy & Multi-Log 2PC / Sagas
+
+- **Intrinsic-keyed Negentropy (`packages/kernel/src/negentropy.ts`):** `NegentropyReconciler` reconciles fact sets strictly by content-intrinsic `(authorTime, factId)` (or `(0, factId)` under Hardened Metadata)—never by local or sequencer positions—guaranteeing identical range boundaries across offline P2P peers and hosts.
+- **Multi-log atomicity (`packages/kernel/src/joint-and-saga.ts`):** mutually blind logs sharing a clock execute **deterministic 2PC** (`DeterministicTwoPhaseCoordinator`) with durable `ready` reservations preventing concurrent local double-spends and automatic deadline-based abort/release; coupled folds share `executeCoupledJointStep`; and cross-clock workflows use explicit compensating **`CrossLogSaga`** state machines.
+
+The unified barrel `@chronolog/peer-session/redesign` exports `RedesignHostService` and `RedesignSession` (1-RTT boot, self-admission, prolly-proof verification, offline sync, and encrypted notices) alongside `@chronolog/prolly`, `@chronolog/datalog`, `@chronolog/kernel`, and `@chronolog/derivations`; see `examples/redesign-demo.mjs`.
+
+---
+
 ## Core Architecture
 
 ### Verified cross-log sharing
@@ -400,7 +455,11 @@ Chronolog requires **Node.js >= 22.15** and has **no native C/C++ build dependen
 | [`@chronolog/signals`](../packages/signals/README.md) | Signed, bounded, ephemeral live messages. |
 | [`@chronolog/transport-webrtc`](../packages/transport-webrtc/README.md) | WebRTC data-channel and media transport with in-band negotiation. |
 | [`@chronolog/transport-websocket`](../packages/transport-websocket/README.md) | Two-lane WebSocket peer transport. |
-| [`@chronolog/peer-session`](../packages/peer-session/README.md) | `ApplicationSession`, genesis builders, HTTP sync, tab owners, the blind-host kernel (`/kernel`), the CAS mirror (`/mirror`), native ownership, views and tools. |
+| [`@chronolog/prolly`](../packages/prolly/src/index.ts) | History-independent prolly trees, O(Δ) diffs, and `hash-keyed` / `order-keyed` inclusion and absence proofs. |
+| [`@chronolog/datalog`](../packages/datalog/src/index.ts) | Biscuit-style stratifiable Datalog authority, Reference Interpreter, SQL/DBSP + DRed evaluator, prolly commitments and `authority-jet.wasm`. |
+| [`@chronolog/kernel`](../packages/kernel/src/index.ts) | v3 signed facts, height-stratified settlement clocks and takeover fences, atomic `upgrade` folds, sovereign fuel/gas, 2027-ready PQ-MLS, intrinsic Negentropy, multi-log 2PC/sagas and `rich-doc.wasm`. |
+| [`@chronolog/derivations`](../packages/derivations/src/index.ts) | v3 signed claims, challenges, sanctions and disclosure-scoped clean-fork SQLite-CAS reconstruction. |
+| [`@chronolog/peer-session`](../packages/peer-session/README.md) | `ApplicationSession`, `RedesignSession` / `RedesignHostService` (`/redesign`), genesis builders, HTTP sync, tab owners, the blind-host kernel (`/kernel`), the CAS mirror (`/mirror`), native ownership, views and tools. |
 | [`chronolog-consensus-cores`](../protocols/README.md) | Pinned Raft/Malachite adapters, both native bridges, certified checkpoint compaction/catch-up, and actual Stateright model checking. |
 | [`@chronolog/pack`](../packages/pack/README.md) | Deterministic esbuild packer, determinism linter, tarball ingester, lockfile, registry client. |
 
@@ -426,6 +485,7 @@ pnpm package:pack        # @chronolog/pack
 ## Documentation
 
 - [Chronolog CRDT Contract](CRDT_CONTRACT.md): formal invariants for ordering, partitioned state roots, the public/encrypted partition, reducers, SQLite-CAS, key groups, admission, seals, mounts, builders, signals and snapshot verification.
+- [Chronolog Datalog Formal Specification](DATALOG_SPEC.md): normative semantics, canonical encoding, prolly-tree proof keys and multi-evaluator parity law for `@chronolog/datalog`.
 - [Sub-Linear Group Key Rotation](SUBLINEAR_GROUP_ROTATION.md): Key-Tagged TreeKEM over structural-sharing CAS DAGs.
 - [Unified CAS, Packages, Derivations & Registry](PACKAGES_AND_DERIVATIONS.md): CAS formats, fuel and WASM instrumentation, mirrors, `$mounts`, `$builders`, `@chronolog/pack` and the registry log.
 - [Derivations, claims, challenges and sanctions](DERIVATIONS.md): one derivation model, salted private inputs, independent computation verification, quorum-resolved challenges and sanctions.

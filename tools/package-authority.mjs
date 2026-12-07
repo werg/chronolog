@@ -13,7 +13,7 @@ const root = resolve(import.meta.dirname, '..');
 const args = process.argv.slice(2);
 const outputFlag = args.indexOf('--output');
 const output = resolve(outputFlag >= 0 ? args[outputFlag + 1] : args.find(value => !value.startsWith('--')) ?? join(root, 'artifacts/authority'));
-const names = ['index', 'codec', 'definition', 'admission', 'interpretation', 'effects', 'settlement'];
+const names = ['index', 'codec', 'definition', 'admission', 'interpretation', 'effects', 'settlement', 'redesign'];
 const authorityRoot = join(root, 'packages/authority');
 const workspace = JSON.parse(await readFile(join(authorityRoot, 'package.json'), 'utf8'));
 const entries = Object.fromEntries(names.map(name => {
@@ -51,7 +51,7 @@ const version = `${baseVersion}-g${suffix}`;
 for (const [name, entry] of Object.entries(entries)) {
   execNpmSync(['exec', '--yes', '--package=dts-bundle-generator@9.5.1', '--package=typescript@5.8.3', '--',
     'dts-bundle-generator', '--project', join(root, 'tsconfig.base.json'), '--out-file', join(output, `${name}.d.ts`),
-    '--external-inlines', '@chronolog/canonical', '@chronolog/crypto', '@chronolog/protocol', '@chronolog/authority', '@chronolog/records', '--', entry],
+    '--external-inlines', '@chronolog/canonical', '@chronolog/crypto', '@chronolog/protocol', '@chronolog/authority', '@chronolog/records', '@chronolog/prolly', '@chronolog/datalog', '@chronolog/kernel', '--', entry],
   { cwd: root, stdio: 'inherit' });
   const declarations = await readFile(join(output, `${name}.d.ts`), 'utf8');
   if (/from\s+['"](?:node:|@chronolog\/)|reference\s+types=/u.test(declarations))

@@ -22,6 +22,21 @@
       "@chronolog/canonical": [
         "packages/canonical/src/index.ts"
       ],
+      "@chronolog/prolly": [
+        "packages/prolly/src/index.ts"
+      ],
+      "@chronolog/prolly/proof": [
+        "packages/prolly/src/proof.ts"
+      ],
+      "@chronolog/datalog": [
+        "packages/datalog/src/index.ts"
+      ],
+      "@chronolog/kernel": [
+        "packages/kernel/src/index.ts"
+      ],
+      "@chronolog/derivations": [
+        "packages/derivations/src/index.ts"
+      ],
       "@chronolog/protocol": [
         "packages/protocol/src/index.ts"
       ],

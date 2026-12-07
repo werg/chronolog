@@ -37,6 +37,7 @@ application recipient suite. External standards adapters are explicitly separate
 | Ephemeral signals and anonymous-envelope mailbox membership | ML-DSA-65 | `packages/signals/src/`, `packages/crypto/src/signatures.ts` |
 | Flat recipient lockboxes, selective sealing and recovery-share transport | ML-KEM-768 with the existing domain-bound HPKE key schedule and AES-256-GCM | `packages/crypto/src/mlkem.ts`, `packages/crypto/src/hpke.ts`, `packages/peer-session/src/social-recovery.ts` |
 | Key-Tagged TreeKEM | ML-KEM-768 copath and recipient boxes | `packages/crypto/src/keytree.ts`, `packages/peer-session/src/key-groups.ts` |
+| 2027-ready PQ-MLS group key schedule (v3) | `MLS_256_MLKEM768_AES256GCM_SHA256_MLDSA65` (RFC 9420 TreeKEM, ML-KEM-768 HPKE, ML-DSA-65, AES-256-GCM, SHA-256) | `packages/kernel/src/mls-pq.ts`, `packages/kernel/src/crypto-suites.ts` |
 | Operation envelopes and content encryption | HKDF-SHA256 and AES-256-GCM; authenticated log/group/epoch scope | `packages/crypto/src/epoch.ts`, `packages/peer-session/src/` |
 | Merkle/CAS identities, commitments and HMAC | Existing SHA-256/HMAC-SHA256 constructions | `packages/protocol/src/primitives.ts`, `packages/records/src/`, `packages/crypto/src/signatures.ts` |
 | Browser/native device retention and hosted wrap keys | Retained ML-DSA and ML-KEM-768 secret material, handled by the device API | `packages/peer-session/src/device.ts`, `packages/peer-session/src/browser-device.ts`, `packages/peer-session/src/native.ts`, `packages/peer-session/src/wrap-keys.ts` |
@@ -224,6 +225,19 @@ symbolic/property/differential verification infrastructure; update its models
 and run the applicable gates, with missing tools and unexecuted platform tests
 reported explicitly. Passing repository tests is not a cryptographic audit,
 FIPS validation or a guarantee about external infrastructure.
+
+## 2027-ready Post-Quantum MLS (v3)
+
+In addition to Key-Tagged TreeKEM, `@chronolog/kernel` (`packages/kernel/src/mls-pq.ts`) implements a pure post-quantum RFC 9420 MLS group-key suite designed for arrival-ordered key domains:
+
+- **Fixed ciphersuite (`PQ_MLS_CIPHERSUITE`):** `MLS_256_MLKEM768_AES256GCM_SHA256_MLDSA65`
+  - **KEM:** FIPS 203 ML-KEM-768 (1,184-byte leaf encryption keys, HPKE KEM `0x0041`).
+  - **Signatures:** FIPS 204 ML-DSA-65 (1,952-byte leaf identity keys, 3,309-byte leaf/update/commit signatures with domain separation `chronolog/pq-mls/{leaf,update,commit}/v1`).
+  - **AEAD & KDF:** AES-256-GCM, HKDF-SHA256, and SHA-256 transcript/confirmation hashing (`HMAC-SHA256` confirmation tags).
+- **Zero classical-only fallback:** leaf creation, leaf verification, and commit verification strictly enforce exact 1,952-byte ML-DSA-65 and 1,184-byte ML-KEM-768 key sizes and reject any classical Ed25519 or X25519 key or alternate suite identifier (`PQ_MLS_INVALID_IDENTITY_KEY`, `PQ_MLS_INVALID_ENCRYPTION_KEY`, `PQ_MLS_UNSUPPORTED_SUITE`).
+- **Deterministic zero-RNG commit verification:** `verifyMlsCommitDeterministic(publicState, commit, options)` uses zero randomness and zero wall-clock imports, making it safe for blind verifiers, deterministic WASM execution, and replay. It checks sequential epoch progression, `prevTreeHash`/`nextTreeHash` integrity, ML-DSA-65 leaf and commit signatures, complete path-secret coverage over active leaves only, and post-removal exclusion (`excludedIdentityKeys` ensures removed members neither remain in the ratchet tree nor receive an encrypted path secret).
+- **External commits:** offline or newly admitted devices can advance a group without an online member by authoring an External Commit (`senderLeafIndex: null`) carrying `externalCommitAuth` (`credentialKind: 'keyring' | 'recovery' | 'invite'` plus `proofHash`), gated deterministically by the log's `authorizeExternalCommit` policy callback.
+- **Runtime tier enforcement:** `CryptoSuiteRegistry` (`packages/kernel/src/crypto-suites.ts`) marks `SUITE_MLDSA65_HASH`, `SUITE_TREEKEM_MLKEM768_HASH`, and `SUITE_MLS_PQ_HASH` as `2027-pq`; constrained serverless Workers without a bundled jet for a given suite fail loudly with `UnsupportedSuiteOnWorkerError` rather than falling back or invoking dynamic `WebAssembly.compile`.
 
 ## Sequence proofs
 

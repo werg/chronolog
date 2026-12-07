@@ -14,6 +14,15 @@ importers:
       '@chronolog/crypto':
         specifier: workspace:*
         version: link:packages/crypto
+      '@chronolog/datalog':
+        specifier: workspace:*
+        version: link:packages/datalog
+      '@chronolog/derivations':
+        specifier: workspace:*
+        version: link:packages/derivations
+      '@chronolog/kernel':
+        specifier: workspace:*
+        version: link:packages/kernel
       '@chronolog/materializer':
         specifier: workspace:*
         version: link:packages/materializer
@@ -23,6 +32,9 @@ importers:
       '@chronolog/peer-session':
         specifier: workspace:*
         version: link:packages/peer-session
+      '@chronolog/prolly':
+        specifier: workspace:*
+        version: link:packages/prolly
       '@chronolog/protocol':
         specifier: workspace:*
         version: link:packages/protocol
@@ -92,6 +104,15 @@ importers:
       '@chronolog/canonical':
         specifier: workspace:*
         version: link:../canonical
+      '@chronolog/datalog':
+        specifier: workspace:*
+        version: link:../datalog
+      '@chronolog/kernel':
+        specifier: workspace:*
+        version: link:../kernel
+      '@chronolog/prolly':
+        specifier: workspace:*
+        version: link:../prolly
       '@chronolog/protocol':
         specifier: workspace:*
         version: link:../protocol
@@ -119,6 +140,51 @@ importers:
       '@noble/post-quantum':
         specifier: 0.7.1
         version: 0.7.1
+
+  packages/datalog:
+    dependencies:
+      '@chronolog/canonical':
+        specifier: workspace:*
+        version: link:../canonical
+      '@chronolog/prolly':
+        specifier: workspace:*
+        version: link:../prolly
+
+  packages/derivations:
+    dependencies:
+      '@chronolog/canonical':
+        specifier: workspace:*
+        version: link:../canonical
+      '@chronolog/crypto':
+        specifier: workspace:*
+        version: link:../crypto
+      '@chronolog/kernel':
+        specifier: workspace:*
+        version: link:../kernel
+      '@chronolog/records':
+        specifier: workspace:*
+        version: link:../records
+      chronolog-db:
+        specifier: workspace:*
+        version: link:../sqlite-cas
+
+  packages/kernel:
+    dependencies:
+      '@chronolog/canonical':
+        specifier: workspace:*
+        version: link:../canonical
+      '@chronolog/crypto':
+        specifier: workspace:*
+        version: link:../crypto
+      '@chronolog/protocol':
+        specifier: workspace:*
+        version: link:../protocol
+      '@chronolog/records':
+        specifier: workspace:*
+        version: link:../records
+      '@noble/hashes':
+        specifier: 1.8.0
+        version: 1.8.0
 
   packages/materializer:
     dependencies:
@@ -176,9 +242,21 @@ importers:
       '@chronolog/crypto':
         specifier: workspace:*
         version: link:../crypto
+      '@chronolog/datalog':
+        specifier: workspace:*
+        version: link:../datalog
+      '@chronolog/derivations':
+        specifier: workspace:*
+        version: link:../derivations
+      '@chronolog/kernel':
+        specifier: workspace:*
+        version: link:../kernel
       '@chronolog/materializer':
         specifier: workspace:*
         version: link:../materializer
+      '@chronolog/prolly':
+        specifier: workspace:*
+        version: link:../prolly
       '@chronolog/protocol':
         specifier: workspace:*
         version: link:../protocol
@@ -200,6 +278,15 @@ importers:
       chronolog-db:
         specifier: workspace:*
         version: link:../sqlite-cas
+
+  packages/prolly:
+    dependencies:
+      '@chronolog/canonical':
+        specifier: workspace:*
+        version: link:../canonical
+      '@chronolog/records':
+        specifier: workspace:*
+        version: link:../records
 
   packages/protocol:
     dependencies:

@@ -1,0 +1,609 @@
+import { bytesToHex, sha256Sync } from '@chronolog/canonical'
+import { encodeKernelCbor } from './cbor-helper.js'
+import { computeFactId, type FactLabel, type SignedFact } from './codec.js'
+import {
+  DEFAULT_COST_SCHEDULE,
+  SovereignFuelExhaustedError,
+  SovereignFuelMeter,
+  ZERO_USAGE,
+  type CostSchedule,
+  type FeePolicyHook,
+  type UsageVector,
+} from './fuel.js'
+
+export interface PathSealRule {
+  readonly topic: string
+  readonly path: readonly string[]
+  readonly mode: 'frozen' | 'append-only'
+}
+
+export interface CommandOutcomeRecord {
+  readonly factId: string
+  readonly partIndex: number
+  readonly topic: string
+  readonly status: 'accepted' | 'rejected' | 'fuel_exhausted'
+  readonly reason?: string
+  readonly usage: UsageVector
+  readonly totalFuel: number
+}
+
+export interface DomainProgram {
+  readonly hash: string
+  reduce(
+    state: unknown,
+    command: string,
+    input: unknown,
+    ctx: DomainFoldContext,
+  ): { readonly state: unknown; readonly effects?: readonly DomainEffect[] }
+  migrate?(
+    prevState: unknown,
+    migrationInput: unknown,
+    ctx: DomainFoldContext,
+  ): unknown
+  verify?(before: unknown, after: unknown, ctx: DomainFoldContext): boolean
+}
+
+export interface DomainEffect {
+  readonly effectId: string
+  readonly kind: string
+  readonly targetLogId?: string
+  readonly payload: unknown
+}
+
+export interface DomainFoldContext {
+  readonly author: Uint8Array
+  readonly authorHex: string
+  readonly factId: string
+  readonly effectiveTimeMs: number
+  readonly meter: SovereignFuelMeter
+  can(action: string, resource: string, principalHex?: string): boolean
+  readTopic(topic: string): unknown
+  importLocalView(domain: string, viewName: string, key: string): unknown
+}
+
+export interface AuthorityOracle {
+  can(principalHex: string, action: string, resource: string, position: number): boolean
+  isSealed(capability: string, resource: string, position: number): boolean
+  fuelBudget(
+    principalHex: string,
+    topic: string,
+    position: number,
+  ): { readonly mode: 'metered'; readonly max: number } | { readonly mode: 'unmetered' }
+}
+
+export type ForkScope = 'log' | { readonly domain: string } | { readonly topic: string }
+export type ForkLifetime = 'in-memory' | 'local' | 'ephemeral' | 'persistent'
+export type ForkBaseCut = 'local' | 'settled'
+
+export interface ForkDescriptor {
+  readonly scope: ForkScope
+  readonly lifetime: ForkLifetime
+  readonly baseCut: ForkBaseCut
+  readonly parentLogId: string
+  readonly parentHeight: number
+  readonly provisional: boolean
+  readonly following: 'none' | 'all' | { readonly domain: string }
+  readonly stateRoot: string
+}
+
+export class CrossDomainWriteError extends Error {
+  readonly code = 'cross_domain_write' as const
+  constructor(readonly domains: readonly string[]) {
+    super(`cross_domain_write: fact attempts to write multiple domains (${domains.join(', ')})`)
+    this.name = 'CrossDomainWriteError'
+  }
+}
+
+export class FlowRuleViolationError extends Error {
+  readonly code = 'flow_rule_violation' as const
+  constructor(message: string) {
+    super(`flow_rule_violation: ${message}`)
+    this.name = 'FlowRuleViolationError'
+  }
+}
+
+function getAtPath(obj: unknown, path: readonly string[]): unknown {
+  let cur: unknown = obj
+  for (const key of path) {
+    if (cur === null || typeof cur !== 'object') return undefined
+    cur = (cur as Record<string, unknown>)[key]
+  }
+  return cur
+}
+
+function canonicalEqual(a: unknown, b: unknown): boolean {
+  return bytesToHex(sha256Sync(encodeKernelCbor(a))) === bytesToHex(sha256Sync(encodeKernelCbor(b)))
+}
+
+/** Check domain-local path-seal invariants (`frozen` and `append-only`, §12.5). */
+export function checkPathSeals(
+  topic: string,
+  before: unknown,
+  after: unknown,
+  seals: readonly PathSealRule[],
+): { readonly ok: true } | { readonly ok: false; readonly reason: string } {
+  for (const seal of seals) {
+    if (seal.topic !== topic) continue
+    const prevVal = getAtPath(before, seal.path)
+    const nextVal = getAtPath(after, seal.path)
+    if (seal.mode === 'frozen') {
+      if (prevVal !== undefined && !canonicalEqual(prevVal, nextVal)) {
+        return { ok: false, reason: `PATH_SEAL_FROZEN:${topic}.${seal.path.join('.')}` }
+      }
+    } else if (seal.mode === 'append-only') {
+      if (Array.isArray(prevVal)) {
+        if (!Array.isArray(nextVal) || nextVal.length < prevVal.length) {
+          return { ok: false, reason: `PATH_SEAL_APPEND_ONLY:${topic}.${seal.path.join('.')}` }
+        }
+        for (let i = 0; i < prevVal.length; i++) {
+          if (!canonicalEqual(prevVal[i], nextVal[i])) {
+            return { ok: false, reason: `PATH_SEAL_APPEND_ONLY:${topic}.${seal.path.join('.')}[${i}]` }
+          }
+        }
+      } else if (prevVal !== null && typeof prevVal === 'object') {
+        if (nextVal === null || typeof nextVal !== 'object' || Array.isArray(nextVal)) {
+          return { ok: false, reason: `PATH_SEAL_APPEND_ONLY:${topic}.${seal.path.join('.')}` }
+        }
+        for (const [k, v] of Object.entries(prevVal as Record<string, unknown>)) {
+          if (!canonicalEqual(v, (nextVal as Record<string, unknown>)[k])) {
+            return { ok: false, reason: `PATH_SEAL_APPEND_ONLY:${topic}.${seal.path.join('.')}.${k}` }
+          }
+        }
+      }
+    }
+  }
+  return { ok: true }
+}
+
+/**
+ * The Flow Rule (§3.3):
+ *  - A participant evaluates every label it holds keys for.
+ *  - A zero-key service holds `{ 'public' }` and evaluates public folds identically (no `blindHostMode`!).
+ *  - A fold in partition L reads only partitions whose label <= L (`public` and L itself).
+ */
+export function flowRulePermitsRead(readerLabel: FactLabel, targetLabel: FactLabel): boolean {
+  if (targetLabel === 'public') return true
+  return readerLabel === targetLabel
+}
+
+/**
+ * Core Domain Fold Engine (§3.3, §3.4, §6.1–§6.5).
+ *
+ * Implements:
+ *  - strict flow rule & domain isolation (`cross_domain_write`),
+ *  - intra-batch deterministic ordering,
+ *  - atomic `upgrade(topic, newProgramHash, migrationInput)` + `verify(before, after)`,
+ *  - path-seal invariants,
+ *  - 3-layer sovereign fuel/gas (`SovereignFuelMeter` + `CostSchedule` + `FeePolicyHook` + `perStatementMaxFuel`),
+ *  - built-in `outcome(FactId, PartIdx, Status, Usage)` lookup map,
+ *  - unified fork (`local` provisional cut vs. `settled` cut) for offline `simulate` / `forkSql` and durable forks.
+ */
+export class DomainFoldEngine {
+  readonly domain: string
+  readonly label: FactLabel
+  readonly isDefaultDomain: boolean
+  readonly topics: ReadonlySet<string>
+  readonly #programs = new Map<string, DomainProgram>()
+  readonly #bindings = new Map<string, string>() // topic -> programHash
+  readonly #state = new Map<string, unknown>()   // topic -> current topic state
+  readonly #outcomes = new Map<string, CommandOutcomeRecord>() // `${factId}:${partIdx}` -> outcome
+  readonly #effects: DomainEffect[] = []
+  readonly #pathSeals: PathSealRule[] = []
+  #costSchedule: CostSchedule
+  #feePolicy: FeePolicyHook<Map<string, unknown>> | null
+  #verificationMaxFuel: number | undefined
+  #settledHeight = -1
+
+  constructor(options: {
+    readonly domain: string
+    readonly label: FactLabel
+    readonly isDefaultDomain: boolean
+    readonly topics: readonly string[]
+    readonly costSchedule?: CostSchedule
+    readonly feePolicy?: FeePolicyHook<Map<string, unknown>>
+    readonly verificationMaxFuel?: number
+  }) {
+    this.domain = options.domain
+    this.label = options.label
+    this.isDefaultDomain = options.isDefaultDomain
+    this.topics = new Set(options.topics)
+    this.#costSchedule = options.costSchedule ?? DEFAULT_COST_SCHEDULE
+    this.#feePolicy = options.feePolicy ?? null
+    this.#verificationMaxFuel = options.verificationMaxFuel
+  }
+
+  registerProgram(program: DomainProgram): void {
+    this.#programs.set(program.hash, program)
+  }
+
+  bindInitial(topic: string, programHash: string, initialState: unknown = {}): void {
+    if (!this.topics.has(topic)) (this.topics as Set<string>).add(topic)
+    this.#bindings.set(topic, programHash)
+    this.#state.set(topic, structuredClone(initialState))
+  }
+
+  addPathSeal(seal: PathSealRule): void {
+    this.#pathSeals.push(seal)
+  }
+
+  setCostSchedule(schedule: CostSchedule): void {
+    this.#costSchedule = schedule
+  }
+
+  getBinding(topic: string): string | undefined {
+    return this.#bindings.get(topic)
+  }
+
+  getTopicState(topic: string): unknown {
+    return this.#state.get(topic)
+  }
+
+  getOutcome(factId: string, partIndex: number): CommandOutcomeRecord | undefined {
+    return this.#outcomes.get(`${factId}:${partIndex}`)
+  }
+
+  listOutcomes(): readonly CommandOutcomeRecord[] {
+    return [...this.#outcomes.values()]
+  }
+
+  listEffects(): readonly DomainEffect[] {
+    return [...this.#effects]
+  }
+
+  computeStateRoot(): string {
+    const entries: Array<[string, string, unknown]> = []
+    for (const topic of [...this.topics].sort()) {
+      entries.push([topic, this.#bindings.get(topic) ?? '', this.#state.get(topic) ?? null])
+    }
+    return bytesToHex(sha256Sync(encodeKernelCbor(entries)))
+  }
+
+  /**
+   * Apply a batch of facts belonging to one settlement statement (or local provisional queue).
+   * Enforces domain isolation (`cross_domain_write`), flow rule, `perStatementMaxFuel`,
+   * atomic `upgrade` + `verify(before, after)`, path seals, and deterministic `outcome` recording.
+   */
+  applyBatch(params: {
+    readonly facts: readonly SignedFact[]
+    readonly authorityPosition: number
+    readonly authority: AuthorityOracle
+    readonly statementTimeMs: number
+    readonly isSettled: boolean
+    readonly height?: number
+    readonly publicDefaultState?: ReadonlyMap<string, unknown>
+    readonly localViewReader?: (domain: string, viewName: string, key: string) => unknown
+    readonly topicDomainLookup?: (topic: string) => string
+  }): { readonly outcomes: readonly CommandOutcomeRecord[]; readonly statementFuelUsed: number } {
+    const outcomes: CommandOutcomeRecord[] = []
+    let statementFuelUsed = 0
+
+    for (const fact of params.facts) {
+      if (fact.label !== this.label) {
+        throw new FlowRuleViolationError(`Fact label ${fact.label} does not match domain label ${this.label}`)
+      }
+      // Enforce single-domain write isolation (`cross_domain_write`, §3.4)
+      const touchedDomains = new Set<string>()
+      for (const part of fact.parts) {
+        if (part.kind === 'command' || part.kind === 'upgrade') {
+          const d = params.topicDomainLookup ? params.topicDomainLookup(part.topic) : this.domain
+          touchedDomains.add(d)
+        }
+      }
+      if (touchedDomains.size > 1) {
+        throw new CrossDomainWriteError([...touchedDomains].sort())
+      }
+
+      const factId = computeFactId(fact)
+      const authorHex = bytesToHex(fact.author)
+      const effectiveTimeMs = fact.authorTime ?? params.statementTimeMs
+
+      for (let partIndex = 0; partIndex < fact.parts.length; partIndex++) {
+        const part = fact.parts[partIndex]!
+        if (part.kind === 'assertion') continue
+
+        if (!this.topics.has(part.topic)) {
+          const rec: CommandOutcomeRecord = {
+            factId,
+            partIndex,
+            topic: part.topic,
+            status: 'rejected',
+            reason: `UNKNOWN_TOPIC_IN_DOMAIN:${part.topic}`,
+            usage: ZERO_USAGE,
+            totalFuel: 0,
+          }
+          this.#outcomes.set(`${factId}:${partIndex}`, rec)
+          outcomes.push(rec)
+          continue
+        }
+
+        // Resolve fuel budget from Datalog authority (§6.5)
+        const resolvedBudget = params.authority.fuelBudget(authorHex, part.topic, params.authorityPosition)
+        let rawBudget =
+          resolvedBudget.mode === 'unmetered'
+            ? this.#costSchedule.perFactMaxFuel
+            : Math.min(resolvedBudget.max, this.#costSchedule.perFactMaxFuel)
+        if (part.kind === 'command' && part.gasLimit !== undefined) {
+          rawBudget = Math.min(rawBudget, part.gasLimit)
+        }
+
+        // Optional sovereign `fee_policy` pre-command hook (escrow + perStatementMaxFuel block limit)
+        let escrowToken: unknown = null
+        if (this.#feePolicy !== null) {
+          const pre = this.#feePolicy.beforeCommand({
+            state: this.#state,
+            author: fact.author,
+            budget: rawBudget,
+            ...(part.kind === 'command' && part.gasLimit !== undefined ? { gasLimit: part.gasLimit } : {}),
+            ...(part.kind === 'command' && part.maxFeePerGas !== undefined ? { maxFeePerGas: part.maxFeePerGas } : {}),
+            statementFuelUsed,
+            statementMaxFuel: this.#costSchedule.perStatementMaxFuel,
+          })
+          if (!pre.ok) {
+            const rec: CommandOutcomeRecord = {
+              factId,
+              partIndex,
+              topic: part.topic,
+              status: 'rejected',
+              reason: `FEE_POLICY_REJECTED:${pre.reason}`,
+              usage: ZERO_USAGE,
+              totalFuel: 0,
+            }
+            this.#outcomes.set(`${factId}:${partIndex}`, rec)
+            outcomes.push(rec)
+            continue
+          }
+          rawBudget = pre.effectiveBudget
+          escrowToken = pre.escrowToken
+        } else if (statementFuelUsed + rawBudget > this.#costSchedule.perStatementMaxFuel) {
+          const rec: CommandOutcomeRecord = {
+            factId,
+            partIndex,
+            topic: part.topic,
+            status: 'rejected',
+            reason: 'STATEMENT_GAS_LIMIT_EXCEEDED',
+            usage: ZERO_USAGE,
+            totalFuel: 0,
+          }
+          this.#outcomes.set(`${factId}:${partIndex}`, rec)
+          outcomes.push(rec)
+          continue
+        }
+
+        const meter = new SovereignFuelMeter({
+          budget: rawBudget,
+          schedule: this.#costSchedule,
+          unmetered: resolvedBudget.mode === 'unmetered',
+          ...(this.#verificationMaxFuel !== undefined ? { verificationMaxFuel: this.#verificationMaxFuel } : {}),
+        })
+
+        const ctx: DomainFoldContext = {
+          author: fact.author,
+          authorHex,
+          factId,
+          effectiveTimeMs,
+          meter,
+          can: (action, resource, pHex) =>
+            params.authority.can(pHex ?? authorHex, action, resource, params.authorityPosition),
+          readTopic: targetTopic => {
+            if (this.topics.has(targetTopic)) return this.#state.get(targetTopic)
+            // Flow rule + domain isolation (§3.3, §3.4):
+            // Non-default domains read ONLY their own topics; default private domains also read public default.
+            if (this.isDefaultDomain && params.publicDefaultState?.has(targetTopic)) {
+              if (!flowRulePermitsRead(this.label, 'public')) {
+                throw new FlowRuleViolationError(`Cannot read ${targetTopic}`)
+              }
+              return params.publicDefaultState.get(targetTopic)
+            }
+            throw new FlowRuleViolationError(`Domain ${this.domain} cannot read topic ${targetTopic}`)
+          },
+          importLocalView: (domain, viewName, key) => {
+            if (!params.localViewReader) return undefined
+            return params.localViewReader(domain, viewName, key)
+          },
+        }
+
+        const prevState = structuredClone(this.#state.get(part.topic))
+        const prevBinding = this.#bindings.get(part.topic)
+
+        let outcome: CommandOutcomeRecord
+        try {
+          if (part.kind === 'upgrade') {
+            // Atomic in-app reducer upgrade + migration + verify(before, after) (§3.2, §6.1)
+            if (!params.authority.can(authorHex, 'bind', part.topic, params.authorityPosition)) {
+              throw new Error(`UPGRADE_UNAUTHORIZED:${part.topic}`)
+            }
+            if (params.authority.isSealed('bind', part.topic, params.authorityPosition)) {
+              throw new Error(`UPGRADE_SEALED:${part.topic}`)
+            }
+            const nextProgram = this.#programs.get(part.newProgramHash)
+            if (!nextProgram) throw new Error(`UPGRADE_PROGRAM_MISSING:${part.newProgramHash}`)
+            meter.charge('jsTicks', 10)
+            const migrated = nextProgram.migrate
+              ? nextProgram.migrate(prevState, part.migrationInput, ctx)
+              : prevState
+            const sealCheck = checkPathSeals(part.topic, prevState, migrated, this.#pathSeals)
+            if (!sealCheck.ok) throw new Error(sealCheck.reason)
+            if (nextProgram.verify && !nextProgram.verify(prevState, migrated, ctx)) {
+              throw new Error(`UPGRADE_POSTCONDITION_FAILED:${part.topic}`)
+            }
+            // Commit binding and migrated state atomically!
+            this.#bindings.set(part.topic, part.newProgramHash)
+            this.#state.set(part.topic, migrated)
+            outcome = {
+              factId,
+              partIndex,
+              topic: part.topic,
+              status: 'accepted',
+              usage: meter.snapshotUsage(),
+              totalFuel: meter.totalFuel,
+            }
+          } else {
+            const progHash = this.#bindings.get(part.topic)
+            const prog = progHash ? this.#programs.get(progHash) : undefined
+            if (!prog) throw new Error(`TOPIC_PROGRAM_MISSING:${part.topic}`)
+            meter.charge('jsTicks', 5)
+            const res = prog.reduce(prevState, part.command, part.input, ctx)
+            const sealCheck = checkPathSeals(part.topic, prevState, res.state, this.#pathSeals)
+            if (!sealCheck.ok) throw new Error(sealCheck.reason)
+            if (prog.verify && !prog.verify(prevState, res.state, ctx)) {
+              throw new Error(`POSTCONDITION_FAILED:${part.topic}`)
+            }
+            this.#state.set(part.topic, res.state)
+            if (res.effects) {
+              for (const eff of res.effects) this.#effects.push(eff)
+            }
+            outcome = {
+              factId,
+              partIndex,
+              topic: part.topic,
+              status: 'accepted',
+              usage: meter.snapshotUsage(),
+              totalFuel: meter.totalFuel,
+            }
+          }
+        } catch (err) {
+          // Atomic rollback of both state AND binding!
+          this.#state.set(part.topic, prevState)
+          if (prevBinding !== undefined) this.#bindings.set(part.topic, prevBinding)
+          if (err instanceof SovereignFuelExhaustedError) {
+            outcome = {
+              factId,
+              partIndex,
+              topic: part.topic,
+              status: 'fuel_exhausted',
+              reason: err.message,
+              usage: err.usage,
+              totalFuel: err.totalFuel,
+            }
+          } else {
+            outcome = {
+              factId,
+              partIndex,
+              topic: part.topic,
+              status: 'rejected',
+              reason: err instanceof Error ? err.message : String(err),
+              usage: meter.snapshotUsage(),
+              totalFuel: meter.totalFuel,
+            }
+          }
+        }
+
+        // Run `fee_policy` post-command hook EVEN ON ROLLBACK / OUT-OF-GAS (§6.5)!
+        if (this.#feePolicy !== null) {
+          this.#feePolicy.afterCommand({
+            state: this.#state,
+            author: fact.author,
+            escrowToken,
+            accepted: outcome.status === 'accepted',
+            usage: outcome.usage,
+            totalFuel: outcome.totalFuel,
+            schedule: this.#costSchedule,
+          })
+        }
+
+        statementFuelUsed += outcome.totalFuel
+        this.#outcomes.set(`${factId}:${partIndex}`, outcome)
+        outcomes.push(outcome)
+      }
+    }
+
+    if (params.isSettled && params.height !== undefined) {
+      this.#settledHeight = params.height
+    }
+    return { outcomes, statementFuelUsed }
+  }
+
+  /**
+   * Unified Fork Primitive (§8.4):
+   * Supports BOTH `local` (possibly provisional, including unsynced offline writes for `simulate`/`forkSql`)
+   * and `settled` cuts!
+   */
+  fork(options: {
+    readonly parentLogId: string
+    readonly scope: ForkScope
+    readonly lifetime: ForkLifetime
+    readonly baseCut: ForkBaseCut
+    readonly following: 'none' | 'all' | { readonly domain: string }
+  }): { readonly engine: DomainFoldEngine; readonly descriptor: ForkDescriptor } {
+    const selectedTopics =
+      typeof options.scope === 'object' && 'topic' in options.scope
+        ? [options.scope.topic]
+        : [...this.topics]
+    const child = new DomainFoldEngine({
+      domain: this.domain,
+      label: this.label,
+      isDefaultDomain: this.isDefaultDomain,
+      topics: selectedTopics,
+      costSchedule: this.#costSchedule,
+      ...(this.#feePolicy !== null ? { feePolicy: this.#feePolicy } : {}),
+      ...(this.#verificationMaxFuel !== undefined ? { verificationMaxFuel: this.#verificationMaxFuel } : {}),
+    })
+    for (const [, prog] of this.#programs.entries()) child.registerProgram(prog)
+    for (const t of selectedTopics) {
+      const b = this.#bindings.get(t)
+      if (b !== undefined) child.bindInitial(t, b, this.#state.get(t))
+    }
+    for (const s of this.#pathSeals) {
+      if (selectedTopics.includes(s.topic)) child.addPathSeal(s)
+    }
+    return {
+      engine: child,
+      descriptor: {
+        scope: options.scope,
+        lifetime: options.lifetime,
+        baseCut: options.baseCut,
+        parentLogId: options.parentLogId,
+        parentHeight: this.#settledHeight,
+        provisional: options.baseCut === 'local',
+        following: options.following,
+        stateRoot: child.computeStateRoot(),
+      },
+    }
+  }
+}
+
+export interface ThreeWayMergeConflict<Row> {
+  readonly key: string
+  readonly base: Row | undefined
+  readonly ours: Row | undefined
+  readonly theirs: Row | undefined
+}
+
+/**
+ * Dolt-style 3-way row state merge over keyed/prolly-indexed tables (§8.5).
+ * Non-conflicting edits on disjoint keys or identical edits merge automatically;
+ * divergent edits on the same key are surfaced cleanly as conflicts.
+ */
+export function threeWayRowMerge<Row>(
+  base: ReadonlyMap<string, Row>,
+  ours: ReadonlyMap<string, Row>,
+  theirs: ReadonlyMap<string, Row>,
+): {
+  readonly merged: ReadonlyMap<string, Row>
+  readonly conflicts: readonly ThreeWayMergeConflict<Row>[]
+} {
+  const allKeys = new Set<string>([...base.keys(), ...ours.keys(), ...theirs.keys()])
+  const merged = new Map<string, Row>()
+  const conflicts: ThreeWayMergeConflict<Row>[] = []
+
+  for (const key of [...allKeys].sort()) {
+    const b = base.get(key)
+    const o = ours.get(key)
+    const t = theirs.get(key)
+    const oChanged = !canonicalEqual(b, o)
+    const tChanged = !canonicalEqual(b, t)
+    if (!oChanged && !tChanged) {
+      if (b !== undefined) merged.set(key, b)
+    } else if (oChanged && !tChanged) {
+      if (o !== undefined) merged.set(key, o)
+    } else if (!oChanged && tChanged) {
+      if (t !== undefined) merged.set(key, t)
+    } else if (canonicalEqual(o, t)) {
+      if (o !== undefined) merged.set(key, o)
+    } else {
+      conflicts.push({ key, base: b, ours: o, theirs: t })
+    }
+  }
+
+  return { merged, conflicts }
+}

@@ -1,0 +1,14 @@
+{
+  "name": "@chronolog/derivations",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": "./src/index.ts",
+  "dependencies": {
+    "@chronolog/canonical": "workspace:*",
+    "@chronolog/crypto": "workspace:*",
+    "@chronolog/kernel": "workspace:*",
+    "@chronolog/records": "workspace:*",
+    "chronolog-db": "workspace:*"
+  }
+}

@@ -21,13 +21,18 @@
     "./space": "./src/space.ts",
     "./consensus": "./src/consensus.ts",
     "./proofs": "./src/proofs.ts",
-    "./settlement": "./src/settlement.ts"
+    "./settlement": "./src/settlement.ts",
+    "./redesign": "./src/redesign.ts"
   },
   "dependencies": {
     "@chronolog/authority": "workspace:*",
     "@chronolog/canonical": "workspace:*",
     "@chronolog/crypto": "workspace:*",
+    "@chronolog/datalog": "workspace:*",
+    "@chronolog/derivations": "workspace:*",
+    "@chronolog/kernel": "workspace:*",
     "@chronolog/materializer": "workspace:*",
+    "@chronolog/prolly": "workspace:*",
     "@chronolog/protocol": "workspace:*",
     "@chronolog/records": "workspace:*",
     "@chronolog/signals": "workspace:*",

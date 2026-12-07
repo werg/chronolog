@@ -10,10 +10,14 @@
     "./admission": "./src/admission.ts",
     "./interpretation": "./src/interpretation.ts",
     "./effects": "./src/effects.ts",
-    "./settlement": "./src/settlement.ts"
+    "./settlement": "./src/settlement.ts",
+    "./redesign": "./src/redesign.ts"
   },
   "dependencies": {
     "@chronolog/canonical": "workspace:*",
+    "@chronolog/datalog": "workspace:*",
+    "@chronolog/kernel": "workspace:*",
+    "@chronolog/prolly": "workspace:*",
     "@chronolog/protocol": "workspace:*",
     "@chronolog/records": "workspace:*"
   }

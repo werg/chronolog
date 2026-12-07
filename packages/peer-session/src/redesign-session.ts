@@ -1,0 +1,3451 @@
+import {
+  bytesToHex,
+  equalBytes,
+  sha256Sync,
+  utf8,
+} from '@chronolog/canonical'
+import {
+  decryptEpochPayload,
+  deriveEpochMailboxKeyPair,
+  encryptEpochPayload,
+  epochKeyCommitment,
+  generateMlKemKeyPair,
+  hmacSha256Sync,
+  KEY_BOX_SUITE_MLKEM,
+  mldsa65PublicKeyFromSeedSync,
+  mlkemOpenBase,
+  mlkemSealBase,
+  signMLDSA65Sync,
+  verifyMLDSA65Sync,
+} from '@chronolog/crypto'
+import {
+  ATTESTED_ADMISSION_RULES,
+  evaluateProgram,
+  FUEL_AND_NOTIFICATIONS_RULES,
+  OPEN_ADMISSION_RULES,
+  vInt,
+  vString,
+} from '@chronolog/datalog'
+import type { DatalogTuple, ReferenceResult } from '@chronolog/datalog'
+import {
+  CheckpointLadder,
+  computeCleanForkDerivationHash,
+  reconstructCleanForkDb,
+  signClaim,
+  verifyClaimSignature,
+} from '@chronolog/derivations'
+import type {
+  ClaimAssertion,
+  CleanForkReconstructionResult,
+  LadderCheckpoint,
+} from '@chronolog/derivations'
+import {
+  computeDerivationHash,
+  computeFactId,
+  computeStatementHash,
+  decodeKernelCbor,
+  decodeSignedFact,
+  DomainFoldEngine,
+  DomainSettlementTracker,
+  encodeKernelCbor,
+  encodeSignedFact,
+  flowRulePermitsRead,
+  NegentropyReconciler,
+  signFact,
+  signOuterNoticeHeader,
+  signStatement,
+  verifyOuterNoticeHeader,
+  verifySignedFact,
+} from '@chronolog/kernel'
+import type {
+  AuthorityOracle,
+  CommandOutcomeRecord,
+  CommittedDependencyLinks,
+  CrossLogLink,
+  DerivationRecord,
+  DomainOrderMode,
+  DomainProgram,
+  EncryptedFactEnvelope,
+  FactLabel,
+  FactTarget,
+  ForeignImportCutRef,
+  ForkBaseCut,
+  ForkDescriptor,
+  ForkLifetime,
+  ForkScope,
+  NegentropyItem,
+  NegentropyMessage,
+  OuterNoticeHeader,
+  SettlementContract,
+  SettlementStatement,
+  SettlementStatementBody,
+  SignedFact,
+} from '@chronolog/kernel'
+import type { SqliteBuiltinDriver } from '@chronolog/materializer'
+import {
+  buildProllyTree,
+  createEmptyProllyTree,
+  proveProllyLookup,
+  verifyProllyProof,
+} from '@chronolog/prolly'
+import type { ProllyKeyMode, ProllyProof } from '@chronolog/prolly'
+import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
+import type { BytesStore } from '@chronolog/records'
+
+// ---------------------------------------------------------------------------
+// 1. Identities, PQ Lockboxes, Encryption & Notification Views
+// ---------------------------------------------------------------------------
+
+export interface RedesignPrincipalIdentity {
+  readonly publicKey: Uint8Array
+  readonly publicKeyHex: string
+  readonly signingSeed: Uint8Array
+  readonly wrapPublicKey: Uint8Array
+  readonly wrapSecretKey: Uint8Array
+  readonly accountId?: string
+}
+
+export function createRedesignIdentity(options?: {
+  readonly signingSeed?: Uint8Array
+  readonly wrapSeed?: Uint8Array
+  readonly accountId?: string
+}): RedesignPrincipalIdentity {
+  const signingSeed = options?.signingSeed
+    ? Uint8Array.from(options.signingSeed)
+    : globalThis.crypto.getRandomValues(new Uint8Array(32))
+  const publicKey = mldsa65PublicKeyFromSeedSync(signingSeed)
+  const kem = generateMlKemKeyPair(options?.wrapSeed)
+  return {
+    publicKey,
+    publicKeyHex: bytesToHex(publicKey),
+    signingSeed,
+    wrapPublicKey: kem.publicKey,
+    wrapSecretKey: kem.secretKey,
+    ...(options?.accountId !== undefined ? { accountId: options.accountId } : {}),
+  }
+}
+
+export interface BootAuthProof {
+  readonly principal: Uint8Array
+  readonly nonce: string
+  readonly issuedAtMs: number
+  readonly signature: Uint8Array
+}
+
+const BOOT_AUTH_DOMAIN = utf8('chronolog/boot-auth/v3')
+
+function concatBytes(a: Uint8Array, b: Uint8Array): Uint8Array {
+  const out = new Uint8Array(a.length + b.length)
+  out.set(a, 0)
+  out.set(b, a.length)
+  return out
+}
+
+export function createBootAuthProof(
+  identity: RedesignPrincipalIdentity,
+  logId: string,
+  nonce: string,
+  issuedAtMs: number,
+): BootAuthProof {
+  const body = encodeKernelCbor({
+    logId,
+    principal: identity.publicKey,
+    nonce,
+    issuedAtMs,
+  })
+  const signature = signMLDSA65Sync(identity.signingSeed, concatBytes(BOOT_AUTH_DOMAIN, body))
+  return {
+    principal: identity.publicKey,
+    nonce,
+    issuedAtMs,
+    signature,
+  }
+}
+
+export function verifyBootAuthProof(logId: string, proof: BootAuthProof): boolean {
+  try {
+    const body = encodeKernelCbor({
+      logId,
+      principal: proof.principal,
+      nonce: proof.nonce,
+      issuedAtMs: proof.issuedAtMs,
+    })
+    return verifyMLDSA65Sync(proof.principal, concatBytes(BOOT_AUTH_DOMAIN, body), proof.signature)
+  } catch {
+    return false
+  }
+}
+
+export function generateEpochKey(): Uint8Array {
+  return globalThis.crypto.getRandomValues(new Uint8Array(32))
+}
+
+export interface GroupLockbox {
+  readonly suite: typeof KEY_BOX_SUITE_MLKEM
+  readonly group: string
+  readonly epoch: number
+  readonly recipientHex: string
+  readonly keyCommitment: string
+  readonly encapsulatedKey: Uint8Array
+  readonly ciphertext: Uint8Array
+}
+
+export async function sealGroupLockbox(params: {
+  readonly logId: string
+  readonly group: string
+  readonly epoch: number
+  readonly epochKey: Uint8Array
+  readonly recipientPublicKeyHex: string
+  readonly recipientWrapPublicKey: Uint8Array
+}): Promise<GroupLockbox> {
+  const commitment = epochKeyCommitment(params.epochKey)
+  const info = utf8(`chronolog/lockbox/v3:${params.logId}:${params.group}:${params.epoch}`)
+  const aad = encodeKernelCbor({
+    logId: params.logId,
+    group: params.group,
+    epoch: params.epoch,
+    recipientHex: params.recipientPublicKeyHex,
+    keyCommitment: commitment,
+  })
+  const sealed = await mlkemSealBase(params.recipientWrapPublicKey, params.epochKey, info, aad)
+  return {
+    suite: KEY_BOX_SUITE_MLKEM,
+    group: params.group,
+    epoch: params.epoch,
+    recipientHex: params.recipientPublicKeyHex,
+    keyCommitment: commitment,
+    encapsulatedKey: sealed.encapsulatedKey,
+    ciphertext: sealed.ciphertext,
+  }
+}
+
+export async function openGroupLockbox(params: {
+  readonly logId: string
+  readonly lockbox: GroupLockbox
+  readonly identity: RedesignPrincipalIdentity
+}): Promise<Uint8Array> {
+  if (params.lockbox.recipientHex !== params.identity.publicKeyHex) {
+    throw new Error('LOCKBOX_RECIPIENT_MISMATCH')
+  }
+  const info = utf8(`chronolog/lockbox/v3:${params.logId}:${params.lockbox.group}:${params.lockbox.epoch}`)
+  const aad = encodeKernelCbor({
+    logId: params.logId,
+    group: params.lockbox.group,
+    epoch: params.lockbox.epoch,
+    recipientHex: params.lockbox.recipientHex,
+    keyCommitment: params.lockbox.keyCommitment,
+  })
+  const key = await mlkemOpenBase(
+    params.identity.wrapSecretKey,
+    params.lockbox.encapsulatedKey,
+    params.lockbox.ciphertext,
+    info,
+    aad,
+  )
+  if (key.length !== 32 || epochKeyCommitment(key) !== params.lockbox.keyCommitment) {
+    throw new Error('LOCKBOX_COMMITMENT_MISMATCH')
+  }
+  return key
+}
+
+export function deriveNotifyKey(epochKey: Uint8Array, group: string, epoch: number): Uint8Array {
+  return hmacSha256Sync(epochKey, utf8(`chronolog/notify-key/v1:${group}:${epoch}`))
+}
+
+export function computeOpaqueNoticeTag(notifyKey: Uint8Array, selector: string): string {
+  return bytesToHex(hmacSha256Sync(notifyKey, utf8(selector)))
+}
+
+export interface NotificationViewSpec {
+  readonly viewHash: string
+  readonly version: string
+  extractSelectors(fact: SignedFact): readonly string[]
+}
+
+export function createNotificationView(
+  version: string,
+  extractSelectors: (fact: SignedFact) => readonly string[],
+): NotificationViewSpec {
+  const viewHash = bytesToHex(sha256Sync(utf8(`chronolog/notify-view/v1:${version}`)))
+  return { viewHash, version, extractSelectors }
+}
+
+export function buildSignedOuterNoticeHeader(params: {
+  readonly fact: SignedFact
+  readonly group: string
+  readonly epoch: number
+  readonly epochKey: Uint8Array
+  readonly view: NotificationViewSpec
+  readonly signer: RedesignPrincipalIdentity
+  readonly overrideTags?: readonly string[]
+}): OuterNoticeHeader {
+  const factHash = computeFactId(params.fact)
+  const tags = params.overrideTags
+    ? [...params.overrideTags]
+    : (() => {
+        const notifyKey = deriveNotifyKey(params.epochKey, params.group, params.epoch)
+        const selectors = params.view.extractSelectors(params.fact)
+        return [...new Set(selectors.map(s => computeOpaqueNoticeTag(notifyKey, s)))].sort()
+      })()
+  return signOuterNoticeHeader(
+    {
+      v: 1,
+      factHash,
+      group: params.group,
+      epoch: params.epoch,
+      viewHash: params.view.viewHash,
+      tags,
+      signer: params.signer.publicKey,
+    },
+    params.signer.signingSeed,
+  )
+}
+
+export async function encryptFactForGroup(params: {
+  readonly fact: SignedFact
+  readonly groupKey: Uint8Array
+  readonly epoch: number
+  readonly hideMetadata?: boolean
+  readonly paddingBucketBytes?: number
+  readonly outerNoticeHeader?: OuterNoticeHeader
+}): Promise<EncryptedFactEnvelope> {
+  const plaintext = encodeSignedFact(params.fact)
+  const aad = encodeKernelCbor({
+    target: params.fact.target,
+    label: params.fact.label,
+    epoch: params.epoch,
+  })
+  const enc = await encryptEpochPayload(
+    params.groupKey,
+    BigInt(params.epoch),
+    plaintext,
+    aad,
+    undefined,
+    params.paddingBucketBytes !== undefined ? { paddingBucketBytes: params.paddingBucketBytes } : {},
+  )
+  const packedCiphertext = encodeKernelCbor({
+    nonce: enc.nonce,
+    ciphertext: enc.ciphertext,
+  })
+  const hide = params.hideMetadata === true
+  const mailboxTag = hide
+    ? (() => {
+        const mb = deriveEpochMailboxKeyPair(params.groupKey)
+        return signMLDSA65Sync(mb.seed, sha256Sync(packedCiphertext))
+      })()
+    : undefined
+
+  return {
+    v: 3,
+    format: 'chronolog-enc-fact/v3',
+    target: params.fact.target,
+    label: params.fact.label,
+    epoch: params.epoch,
+    author: hide ? null : params.fact.author,
+    authorTime: hide ? null : params.fact.authorTime,
+    ...(mailboxTag !== undefined ? { mailboxTag } : {}),
+    ciphertext: packedCiphertext,
+    ...(!hide && params.outerNoticeHeader !== undefined ? { outerNoticeHeader: params.outerNoticeHeader } : {}),
+  }
+}
+
+export async function decryptFactFromGroup(
+  envelope: EncryptedFactEnvelope,
+  groupKey: Uint8Array,
+): Promise<SignedFact> {
+  const decoded = decodeKernelCbor(envelope.ciphertext) as Record<string, unknown>
+  const nonce = decoded['nonce']
+  const ciphertext = decoded['ciphertext']
+  if (!(nonce instanceof Uint8Array) || !(ciphertext instanceof Uint8Array)) {
+    throw new Error('ENCRYPTED_ENVELOPE_CORRUPT')
+  }
+  const aad = encodeKernelCbor({
+    target: envelope.target,
+    label: envelope.label,
+    epoch: envelope.epoch,
+  })
+  const plaintext = await decryptEpochPayload(
+    groupKey,
+    { epoch: BigInt(envelope.epoch), nonce, ciphertext },
+    aad,
+  )
+  const fact = decodeSignedFact(plaintext)
+  if (!verifySignedFact(fact)) {
+    throw new Error('DECRYPTED_FACT_INVALID_SIGNATURE')
+  }
+  if (fact.label !== envelope.label) {
+    throw new Error('DECRYPTED_FACT_LABEL_MISMATCH')
+  }
+  return fact
+}
+
+// ---------------------------------------------------------------------------
+// 2. Continuous Token-Bucket Quotas Program (`chronolog/quotas` parity, §5.1)
+// ---------------------------------------------------------------------------
+
+export interface TokenBucketQuotaState {
+  readonly buckets: Readonly<Record<string, { readonly tokens: number; readonly lastMs: number }>>
+  readonly usage: Readonly<Record<string, number>>
+}
+
+/**
+ * Exact `chronolog/quotas` continuous token-bucket fold reducer for `DomainFoldEngine`.
+ * Preserves continuous refill, burst rejection (`quota:rate_limited`), variable costs,
+ * and bounded bucket retention alongside Datalog tumbling ingress rate windows (§5.1).
+ */
+export function createTokenBucketQuotaProgram(config?: {
+  readonly capacity?: number
+  readonly refillPerSec?: number
+  readonly maxBuckets?: number
+}): DomainProgram {
+  const capacity = config?.capacity ?? 60
+  const refillPerSec = config?.refillPerSec ?? 1
+  const maxBuckets = config?.maxBuckets ?? 2048
+  const hash = bytesToHex(
+    sha256Sync(utf8(`chronolog/quotas/v1:${capacity}:${refillPerSec}:${maxBuckets}`)),
+  )
+
+  return {
+    hash,
+    reduce(state, command, input, ctx) {
+      const cur: TokenBucketQuotaState =
+        state !== null && typeof state === 'object' && 'buckets' in (state as Record<string, unknown>)
+          ? (state as TokenBucketQuotaState)
+          : { buckets: {}, usage: {} }
+
+      if (command !== 'consume') {
+        throw new Error(`quota:unknown_action:${command}`)
+      }
+      const rec = (input !== null && typeof input === 'object' ? input : {}) as Record<string, unknown>
+      const cost = rec['cost'] === undefined ? 1 : Number(rec['cost'])
+      if (!Number.isFinite(cost) || cost <= 0) {
+        throw new Error('quota:invalid_cost')
+      }
+
+      const actor = ctx.authorHex
+      const nowMs = ctx.effectiveTimeMs
+      const prev = cur.buckets[actor] ?? { tokens: capacity, lastMs: nowMs }
+      const elapsedSec = Math.max(0, (nowMs - prev.lastMs) / 1000)
+      const replenished = Math.min(capacity, prev.tokens + elapsedSec * refillPerSec)
+
+      if (replenished < cost) {
+        const retryAfterMs = Math.ceil(((cost - replenished) / Math.max(refillPerSec, 0.0001)) * 1000)
+        throw new Error(`quota:rate_limited:retryAfterMs=${retryAfterMs}`)
+      }
+
+      const nextTokens = replenished - cost
+      const nextBuckets: Record<string, { readonly tokens: number; readonly lastMs: number }> = {
+        ...cur.buckets,
+        [actor]: { tokens: nextTokens, lastMs: nowMs },
+      }
+      const keys = Object.keys(nextBuckets)
+      if (keys.length > maxBuckets) {
+        keys.sort((a, b) => (nextBuckets[a]!.lastMs - nextBuckets[b]!.lastMs) || (a < b ? -1 : a > b ? 1 : 0))
+        const drop = keys.length - maxBuckets
+        for (let i = 0; i < drop; i++) {
+          const k = keys[i]!
+          if (k !== actor) delete nextBuckets[k]
+        }
+      }
+
+      const prevUsage = cur.usage[actor] ?? 0
+      const nextUsage: Record<string, number> = {
+        ...cur.usage,
+        [actor]: prevUsage + cost,
+      }
+      return {
+        state: { buckets: nextBuckets, usage: nextUsage },
+      }
+    },
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 3. RedesignHostService (Log Service: sequence, index, store, deliver)
+//    Zero `blindHostMode` — simply a zero-key participant running the flow rule!
+// ---------------------------------------------------------------------------
+
+export interface TrustAxesConfig {
+  readonly admission: 'default' | 'intermediate' | 'hardened'
+  readonly dataPath: 'default' | 'hardened'
+  readonly metadata: 'default' | 'hardened'
+}
+
+export interface DomainSpec {
+  readonly domain: string
+  readonly label: FactLabel
+  readonly isDefaultDomain: boolean
+  readonly topics: readonly string[]
+  readonly order: DomainOrderMode
+  readonly watermarkLagMs?: number
+}
+
+export interface ForkOriginMetadata {
+  readonly parentLogId: string
+  readonly parentHeight: number
+  readonly bootstrapDerivationHash: string
+  readonly forkMode: 'full-history' | 'clean-fork'
+  readonly inheritedGroups?: readonly string[]
+}
+
+export interface RedesignLogGenesis {
+  readonly v: 3
+  readonly logId: string
+  readonly creatorPublicKeyHex: string
+  readonly createdAtMs: number
+  readonly admissionPreset: 'attestedAdmission' | 'openAdmission'
+  readonly trustAxes: TrustAxesConfig
+  readonly domains: readonly DomainSpec[]
+  readonly badNoticeThreshold: number
+  readonly trustedIssuers: readonly string[]
+  readonly ingressRateLimit?: { readonly maxPerWindow: number; readonly windowMs: number }
+  readonly origin?: ForkOriginMetadata
+}
+
+export interface CreateRedesignLogOptions {
+  readonly creator: RedesignPrincipalIdentity
+  readonly createdAtMs?: number
+  readonly admissionPreset?: 'attestedAdmission' | 'openAdmission'
+  readonly trustAxes?: Partial<TrustAxesConfig>
+  readonly domains?: readonly DomainSpec[]
+  readonly badNoticeThreshold?: number
+  readonly trustedIssuers?: readonly string[]
+  readonly ingressRateLimit?: { readonly maxPerWindow: number; readonly windowMs: number }
+  readonly origin?: ForkOriginMetadata
+  readonly initialGroups?: readonly string[]
+  readonly initialLockboxes?: readonly GroupLockbox[]
+}
+
+export interface StoredLogEntry {
+  readonly position: number
+  readonly domain: string
+  readonly label: FactLabel
+  readonly factId: string
+  /** Content-intrinsic authorTime (or 0 when hidden under Hardened Metadata). */
+  readonly authorTime: number
+  readonly statementHeight: number
+  readonly publicFact?: SignedFact
+  readonly encryptedEnvelope?: EncryptedFactEnvelope
+}
+
+export interface BootRequest {
+  readonly logId: string
+  readonly authProof?: BootAuthProof
+  readonly trustedClaimers?: ReadonlySet<string>
+  readonly knownPositions?: Readonly<Record<string, number>>
+}
+
+export interface BootResponse {
+  readonly authenticated: boolean
+  readonly principalHex: string | null
+  readonly genesis: RedesignLogGenesis
+  readonly authorityStatement: SettlementStatement
+  readonly authorityRoot: string
+  readonly authorityClaim: ClaimAssertion
+  readonly principalProof: ProllyProof | null
+  readonly domainStatements: Readonly<Record<string, SettlementStatement>>
+  readonly bestCheckpoints: Readonly<Record<string, LadderCheckpoint | null>>
+  readonly deltaEntries: Readonly<Record<string, readonly StoredLogEntry[]>>
+  readonly groupEpochs: Readonly<Record<string, { readonly currentEpoch: number; readonly minWriteEpoch: number }>>
+  readonly lockboxes: readonly GroupLockbox[]
+}
+
+export interface NoticeSubscription {
+  readonly subscriptionId: string
+  readonly logId: string
+  readonly subscriberHex: string
+  readonly group: string
+  readonly opaqueTags: readonly string[]
+  readonly layer1Wakeups: boolean
+}
+
+export type DeliveredNotice =
+  | {
+      readonly layer: 1
+      readonly kind: 'position' | 'epoch_rotation'
+      readonly logId: string
+      readonly group: string
+      readonly position: number
+      readonly newEpoch?: number
+    }
+  | {
+      readonly layer: 2
+      readonly kind: 'opaque_tag'
+      readonly logId: string
+      readonly group: string
+      readonly epoch: number
+      readonly factHash: string
+      readonly viewHash: string
+      readonly senderHex: string
+      readonly matchedTags: readonly string[]
+      readonly position: number
+    }
+
+export interface PublishedExportView {
+  readonly logId: string
+  readonly domain: string
+  readonly viewName: string
+  readonly height: number
+  readonly statementHash: string
+  readonly viewRoot: string
+  readonly keyMode: ProllyKeyMode
+  readonly claim: ClaimAssertion
+}
+
+export interface ExportedViewLookupBundle {
+  readonly logId: string
+  readonly domain: string
+  readonly viewName: string
+  readonly height: number
+  readonly statementHash: string
+  readonly viewRoot: string
+  readonly claim: ClaimAssertion
+  readonly proof: ProllyProof
+}
+
+export type SubmitEntryResult =
+  | {
+      readonly ok: true
+      readonly entry: StoredLogEntry
+      readonly statement: SettlementStatement
+    }
+  | {
+      readonly ok: false
+      readonly code: 'EPOCH_ROTATION_REQUIRED'
+      readonly group: string
+      readonly minWriteEpoch: number
+      readonly receivedEpoch: number
+    }
+  | {
+      readonly ok: false
+      readonly code: 'INGRESS_RATE_LIMITED'
+      readonly principalHex: string
+      readonly bucket: bigint
+      readonly expiredTuples: number
+    }
+  | {
+      readonly ok: false
+      readonly code: 'UNAUTHORIZED' | 'INVALID_SIGNATURE' | 'UNKNOWN_DOMAIN' | 'UNKNOWN_LOG'
+      readonly reason: string
+    }
+
+interface HostDomainRuntime {
+  readonly spec: DomainSpec
+  readonly tracker: DomainSettlementTracker
+  readonly ladder: CheckpointLadder
+  readonly entries: StoredLogEntry[]
+  readonly entriesByFactId: Map<string, StoredLogEntry>
+  readonly statements: SettlementStatement[]
+  nextPosition: number
+}
+
+interface HostGroupState {
+  currentEpoch: number
+  minWriteEpoch: number
+  readonly lockboxes: Map<string, GroupLockbox> // `${epoch}:${recipientHex}` -> lockbox
+}
+
+interface HostLogState {
+  readonly genesis: RedesignLogGenesis
+  readonly domains: Map<string, HostDomainRuntime>
+  readonly groups: Map<string, HostGroupState>
+  readonly authorityRootByHeight: Map<number, string>
+  readonly authorityClaimByHeight: Map<number, ClaimAssertion>
+  readonly exportedViews: Map<string, Map<number, PublishedExportView>> // viewName -> height -> PublishedExportView
+  readonly activeForeignImports: Map<string, ForeignImportCutRef>
+  readonly memberRoles: Map<string, 'owner' | 'admin' | 'writer' | 'reader'>
+  readonly revokedDevices: Set<string>
+  readonly memberAccounts: Map<string, string>
+  readonly joinAttestations: Array<{
+    readonly device: string
+    readonly account: string
+    readonly issuer: string
+    readonly payload: string
+    readonly issuedAt: number
+    readonly expires: number
+  }>
+  readonly ingressEvents: Array<{ readonly principal: string; readonly eventId: string; readonly time: number }>
+  readonly badNoticeReports: Array<{ readonly group: string; readonly sender: string; readonly factId: string; readonly reporter: string }>
+  readonly badNoticeConfirms: Array<{ readonly group: string; readonly sender: string; readonly factId: string; readonly confirmer: string }>
+  readonly subscriptions: Map<string, NoticeSubscription>
+  clockMs: number
+  deleted: boolean
+}
+
+function makeContractId(logId: string, domain: string): string {
+  return bytesToHex(sha256Sync(utf8(`chronolog/contract/v3:${logId}:${domain}`)))
+}
+
+function makeSequencerContract(
+  logId: string,
+  domain: string,
+  sequencerHex: string,
+  order: DomainOrderMode,
+  watermarkLagMs = 0,
+): SettlementContract {
+  return {
+    contractId: makeContractId(logId, domain),
+    domain,
+    epoch: 1,
+    kind: 'sequencer',
+    committee: new Set([sequencerHex]),
+    threshold: 1,
+    order,
+    latePolicy: 'clamp',
+    authorityMode: 'linked',
+    maxLinkLagMs: 600_000,
+    watermarkLagMs,
+    closedEnvironment: false,
+    faultModel: { kind: 'single-sequencer', conditionalOnNonTakeover: true },
+  }
+}
+
+export class RedesignHostService {
+  /** Zero `blindHostMode`: the service is simply a participant holding only `'public'`! */
+  readonly heldLabels: ReadonlySet<FactLabel> = new Set<FactLabel>(['public'])
+  readonly capabilities = Object.freeze({
+    sequence: true,
+    index: true,
+    store: true,
+    deliver: true,
+  })
+  readonly identity: RedesignPrincipalIdentity
+  readonly store: BytesStore
+  readonly cas: ContentAddressedStore
+
+  readonly #logs = new Map<string, HostLogState>()
+  readonly #noticesBySubscriber = new Map<string, DeliveredNotice[]>()
+  /** Per-root reference counting across logs (`rootHash -> Set<logId>`), §8.4. */
+  readonly #rootRefs = new Map<string, Set<string>>()
+  readonly #logRetainedRoots = new Map<string, Set<string>>()
+  #subSeq = 0
+
+  constructor(options?: {
+    readonly identity?: RedesignPrincipalIdentity
+    readonly store?: BytesStore
+  }) {
+    this.identity = options?.identity ?? createRedesignIdentity({ accountId: 'log-service' })
+    this.store = options?.store ?? new MemoryBytesStore()
+    this.cas = new ContentAddressedStore({ store: this.store })
+  }
+
+  /** Same flow rule as every other participant — no `blindHostMode` flag anywhere. */
+  canReadLabel(label: FactLabel): boolean {
+    return flowRulePermitsRead('public', label) && this.heldLabels.has(label)
+  }
+
+  async createLog(options: CreateRedesignLogOptions): Promise<RedesignLogGenesis> {
+    const createdAtMs = options.createdAtMs ?? 1_700_000_000_000
+    const trustAxes: TrustAxesConfig = {
+      admission: options.trustAxes?.admission ?? 'default',
+      dataPath: options.trustAxes?.dataPath ?? 'default',
+      metadata: options.trustAxes?.metadata ?? 'default',
+    }
+    const domains: readonly DomainSpec[] = options.domains ?? [
+      { domain: 'public', label: 'public', isDefaultDomain: true, topics: ['app'], order: 'authored' },
+    ]
+    const nonce = globalThis.crypto.getRandomValues(new Uint8Array(16))
+    const logId = bytesToHex(
+      sha256Sync(
+        encodeKernelCbor({
+          v: 3,
+          creator: options.creator.publicKeyHex,
+          createdAtMs,
+          domains,
+          origin: options.origin ?? null,
+          nonce,
+        }),
+      ),
+    )
+
+    const genesis: RedesignLogGenesis = {
+      v: 3,
+      logId,
+      creatorPublicKeyHex: options.creator.publicKeyHex,
+      createdAtMs,
+      admissionPreset: options.admissionPreset ?? 'attestedAdmission',
+      trustAxes,
+      domains,
+      badNoticeThreshold: options.badNoticeThreshold ?? 2,
+      trustedIssuers: options.trustedIssuers ? [...options.trustedIssuers] : [this.identity.publicKeyHex],
+      ...(options.ingressRateLimit !== undefined ? { ingressRateLimit: options.ingressRateLimit } : {}),
+      ...(options.origin !== undefined ? { origin: options.origin } : {}),
+    }
+
+    const domainMap = new Map<string, HostDomainRuntime>()
+    // Authority domain always exists with arrival order
+    const authSpec: DomainSpec = {
+      domain: 'authority',
+      label: 'public',
+      isDefaultDomain: true,
+      topics: ['authority'],
+      order: 'arrival',
+    }
+    domainMap.set('authority', {
+      spec: authSpec,
+      tracker: new DomainSettlementTracker(
+        makeSequencerContract(logId, 'authority', this.identity.publicKeyHex, 'arrival'),
+      ),
+      ladder: new CheckpointLadder(),
+      entries: [],
+      entriesByFactId: new Map(),
+      statements: [],
+      nextPosition: 1,
+    })
+
+    const groups = new Map<string, HostGroupState>()
+    for (const g of options.initialGroups ?? []) {
+      groups.set(g, { currentEpoch: 1, minWriteEpoch: 1, lockboxes: new Map() })
+    }
+    for (const spec of domains) {
+      domainMap.set(spec.domain, {
+        spec,
+        tracker: new DomainSettlementTracker(
+          makeSequencerContract(logId, spec.domain, this.identity.publicKeyHex, spec.order, spec.watermarkLagMs ?? 0),
+        ),
+        ladder: new CheckpointLadder(),
+        entries: [],
+        entriesByFactId: new Map(),
+        statements: [],
+        nextPosition: 1,
+      })
+      if (spec.label !== 'public' && !groups.has(spec.label)) {
+        groups.set(spec.label, { currentEpoch: 1, minWriteEpoch: 1, lockboxes: new Map() })
+      }
+    }
+
+    const state: HostLogState = {
+      genesis,
+      domains: domainMap,
+      groups,
+      authorityRootByHeight: new Map(),
+      authorityClaimByHeight: new Map(),
+      exportedViews: new Map(),
+      activeForeignImports: new Map(),
+      memberRoles: new Map([[options.creator.publicKeyHex, 'owner']]),
+      revokedDevices: new Set(),
+      memberAccounts: new Map(
+        options.creator.accountId ? [[options.creator.publicKeyHex, options.creator.accountId]] : [],
+      ),
+      joinAttestations: [],
+      ingressEvents: [],
+      badNoticeReports: [],
+      badNoticeConfirms: [],
+      subscriptions: new Map(),
+      clockMs: createdAtMs,
+      deleted: false,
+    }
+    this.#logs.set(logId, state)
+
+    if (options.initialLockboxes) {
+      this.storeLockboxes(logId, options.initialLockboxes)
+    }
+
+    // Settle initial height 0 for authority and every domain + commit initial Prolly authorityRoot
+    await this.#commitAuthorityHeight(state, createdAtMs)
+    const authStmt0 = state.domains.get('authority')!.statements[0]!
+    const authStmtHash0 = computeStatementHash(authStmt0)
+    for (const [dName, dom] of state.domains.entries()) {
+      if (dName === 'authority') continue
+      const emptyDelta = await createEmptyProllyTree(this.cas, { keyMode: 'hash-keyed', domain: `delta:${dName}` })
+      this.retainRoot(logId, emptyDelta)
+      const body: SettlementStatementBody = {
+        v: 3,
+        log: logId,
+        domain: dName,
+        contract: dom.tracker.contract.contractId,
+        epoch: dom.tracker.contract.epoch,
+        height: 0,
+        predecessor: null,
+        from: 0,
+        to: 0,
+        throughMs: createdAtMs,
+        delta: emptyDelta,
+        time: createdAtMs,
+        links: {
+          authorityHeight: 0,
+          authorityStatementHash: authStmtHash0,
+        },
+        recoveryFence: 0,
+      }
+      const sig = signStatement(body, this.identity.publicKey, this.identity.signingSeed)
+      const stmt: SettlementStatement = { ...body, signatures: [sig] }
+      const step = dom.tracker.applyStatement(stmt, { linkedAuthorityTimeMs: createdAtMs })
+      if (step.status !== 'accepted') throw new Error(`INIT_STATEMENT_FAILED:${step.status}`)
+      dom.statements.push(stmt)
+    }
+
+    return genesis
+  }
+
+  #getLog(logId: string): HostLogState {
+    const log = this.#logs.get(logId)
+    if (!log || log.deleted) throw new Error(`LOG_NOT_FOUND:${logId}`)
+    return log
+  }
+
+  setClockMs(logId: string, nowMs: number): void {
+    this.#getLog(logId).clockMs = nowMs
+  }
+
+  getClockMs(logId: string): number {
+    return this.#getLog(logId).clockMs
+  }
+
+  storeLockboxes(logId: string, lockboxes: readonly GroupLockbox[]): void {
+    const log = this.#getLog(logId)
+    for (const lb of lockboxes) {
+      let g = log.groups.get(lb.group)
+      if (!g) {
+        g = { currentEpoch: lb.epoch, minWriteEpoch: 1, lockboxes: new Map() }
+        log.groups.set(lb.group, g)
+      }
+      if (lb.epoch > g.currentEpoch) g.currentEpoch = lb.epoch
+      g.lockboxes.set(`${lb.epoch}:${lb.recipientHex}`, lb)
+    }
+  }
+
+  fetchLockbox(logId: string, group: string, epoch: number, recipientHex: string): GroupLockbox | null {
+    const log = this.#getLog(logId)
+    const g = log.groups.get(group)
+    if (!g) return null
+    return g.lockboxes.get(`${epoch}:${recipientHex}`) ?? null
+  }
+
+  getGroupEpochInfo(logId: string, group: string): { readonly currentEpoch: number; readonly minWriteEpoch: number } {
+    const log = this.#getLog(logId)
+    const g = log.groups.get(group)
+    return g ? { currentEpoch: g.currentEpoch, minWriteEpoch: g.minWriteEpoch } : { currentEpoch: 1, minWriteEpoch: 1 }
+  }
+
+  /** Evaluate the log's Datalog admission/authority state at current clock. */
+  #evaluateAdmissionDatalog(log: HostLogState, nowMs: number): ReferenceResult {
+    const logId = log.genesis.logId
+    if (log.genesis.admissionPreset === 'openAdmission') {
+      const openJoins: DatalogTuple[] = []
+      for (const [pk, role] of log.memberRoles.entries()) {
+        openJoins.push([vString(pk), vString(role), vInt(0), vString(logId)])
+      }
+      const revoked: DatalogTuple[] = [...log.revokedDevices].map(d => [vString(d)])
+      return evaluateProgram(OPEN_ADMISSION_RULES, {
+        facts: {
+          config: [[vString('log_id'), vString(logId)]],
+          open_role: [[vString('owner')], [vString('admin')], [vString('writer')], [vString('reader')]],
+          open_join: openJoins,
+          revoked_device: revoked,
+        },
+        currentTime: BigInt(nowMs),
+      })
+    }
+
+    // Attested admission preset
+    const grants: DatalogTuple[] = []
+    for (const [pk, role] of log.memberRoles.entries()) {
+      const actions =
+        role === 'owner'
+          ? ['admin', 'bind', 'admit', 'write', 'read']
+          : role === 'admin'
+            ? ['bind', 'admit', 'write', 'read']
+            : role === 'writer'
+              ? ['write', 'read']
+              : ['read']
+      for (const act of actions) {
+        const gh = bytesToHex(sha256Sync(utf8(`grant:${logId}:${pk}:${act}`)))
+        grants.push([
+          vString(gh),
+          vString(log.genesis.creatorPublicKeyHex),
+          vString(pk),
+          vString(act),
+          vString(logId),
+          vInt(0),
+          vInt(Number.MAX_SAFE_INTEGER),
+          vString(logId),
+        ])
+      }
+    }
+
+    const accountRoles: DatalogTuple[] = []
+    for (const [pk, acct] of log.memberAccounts.entries()) {
+      const role = log.memberRoles.get(pk) ?? 'writer'
+      accountRoles.push([vString(acct), vString(role)])
+    }
+
+    const joinAtts: DatalogTuple[] = log.joinAttestations.map(a => [
+      vString(a.device),
+      vString(a.account),
+      vString(a.issuer),
+      vString(a.payload),
+      vInt(a.issuedAt),
+      vInt(a.expires),
+      vString(logId),
+    ])
+
+    return evaluateProgram(ATTESTED_ADMISSION_RULES, {
+      facts: {
+        config: [
+          [vString('log_id'), vString(logId)],
+          [vString('clock_mode'), vString('sequenced')],
+          [vString('authority_time'), vInt(nowMs)],
+          [vString('max_attestation_skew'), vInt(300_000)],
+        ],
+        trusted_issuer: log.genesis.trustedIssuers.map(i => [vString(i)]),
+        resource_item: [[vString(logId)]],
+        account_role: accountRoles,
+        join_attestation: joinAtts,
+        grant: grants,
+        revoked_device: [...log.revokedDevices].map(d => [vString(d)]),
+      },
+      hooks: {
+        attests: (issuer, payload) => {
+          if (issuer.kind !== 'string' || payload.kind !== 'string') return false
+          return log.genesis.trustedIssuers.includes(issuer.value) && payload.value.startsWith('attested:')
+        },
+      },
+      currentTime: BigInt(nowMs),
+    })
+  }
+
+  /** Evaluate Datalog `FUEL_AND_NOTIFICATIONS_RULES` for tumbling ingress rate windows & bad_notice revocation. */
+  #evaluateNotificationsAndRateDatalog(log: HostLogState, group: string, nowMs: number): ReferenceResult {
+    const activePrincipals = new Set<string>([log.genesis.creatorPublicKeyHex, ...log.memberRoles.keys()])
+    for (const r of log.revokedDevices) activePrincipals.delete(r)
+
+    const rateLimit = log.genesis.ingressRateLimit?.maxPerWindow ?? 10_000
+    const windowMs = log.genesis.ingressRateLimit?.windowMs ?? 60_000
+
+    return evaluateProgram(FUEL_AND_NOTIFICATIONS_RULES, {
+      facts: {
+        config: [
+          [vString('clock_time'), vInt(nowMs)],
+          [vString('ingress_rate_limit'), vInt(rateLimit)],
+          [vString('bad_notice_threshold'), vInt(log.genesis.badNoticeThreshold)],
+        ],
+        principal_active: [...activePrincipals].map(p => [vString(p)]),
+        label_holder: [...activePrincipals].map(p => [vString(group), vString(p)]),
+        ingress_event: log.ingressEvents.map(e => [vString(e.principal), vString(e.eventId), vInt(e.time)]),
+        bad_notice: log.badNoticeReports.map(b => [
+          vString(b.group),
+          vString(b.sender),
+          vString(b.factId),
+          vString(b.reporter),
+        ]),
+        bad_notice_confirm: log.badNoticeConfirms.map(b => [
+          vString(b.group),
+          vString(b.sender),
+          vString(b.factId),
+          vString(b.confirmer),
+        ]),
+      },
+      windowOverrides: {
+        ingress_event: { timeColumnIndex: 2, windowMs: BigInt(windowMs), retainBuckets: 0n },
+      },
+      currentTime: BigInt(nowMs),
+    })
+  }
+
+  async #commitAuthorityHeight(log: HostLogState, nowMs: number): Promise<{ height: number; authorityRoot: string; statement: SettlementStatement; claim: ClaimAssertion }> {
+    const authDom = log.domains.get('authority')!
+    const evalRes = this.#evaluateAdmissionDatalog(log, nowMs)
+    const canTuples = evalRes.query('can')
+    const prollyEntries = canTuples.map(t => {
+      const p = t[0]?.kind === 'string' ? t[0].value : ''
+      const a = t[1]?.kind === 'string' ? t[1].value : ''
+      const r = t[2]?.kind === 'string' ? t[2].value : ''
+      return {
+        key: utf8(`can:${p}:${a}:${r}`),
+        value: encodeKernelCbor({ allowed: true, principal: p, action: a, resource: r }),
+      }
+    })
+    const authorityRoot = await buildProllyTree(this.cas, prollyEntries, {
+      keyMode: 'hash-keyed',
+      domain: 'authority:can',
+    })
+    this.retainRoot(log.genesis.logId, authorityRoot)
+
+    const prevStmt = authDom.statements[authDom.statements.length - 1] ?? null
+    const height = prevStmt ? prevStmt.height + 1 : 0
+    const predecessor = prevStmt ? computeStatementHash(prevStmt) : null
+
+    const body: SettlementStatementBody = {
+      v: 3,
+      log: log.genesis.logId,
+      domain: 'authority',
+      contract: authDom.tracker.contract.contractId,
+      epoch: authDom.tracker.contract.epoch,
+      height,
+      predecessor,
+      from: height,
+      to: height,
+      throughMs: nowMs,
+      delta: authorityRoot,
+      time: nowMs,
+      links: {
+        authorityHeight: height,
+        authorityStatementHash: authorityRoot,
+        ...(log.activeForeignImports.size > 0
+          ? { foreignImports: Object.fromEntries(log.activeForeignImports.entries()) }
+          : {}),
+      },
+      recoveryFence: authDom.tracker.recoveryFence,
+    }
+    const sig = signStatement(body, this.identity.publicKey, this.identity.signingSeed)
+    const stmt: SettlementStatement = { ...body, signatures: [sig] }
+    const step = authDom.tracker.applyStatement(stmt)
+    if (step.status !== 'accepted') {
+      throw new Error(`AUTHORITY_STATEMENT_FAILED:${step.status}`)
+    }
+    authDom.statements.push(stmt)
+
+    const drv: DerivationRecord = {
+      v: 3,
+      format: 'chronolog-drv/v3',
+      kind: 'index',
+      fnHash: bytesToHex(sha256Sync(utf8('chronolog/datalog/authority-index/v3'))),
+      inputs: { logId: log.genesis.logId, statementHash: computeStatementHash(stmt) },
+      params: { height },
+      limits: { maxFuel: 5_000_000 },
+    }
+    const claim = signClaim({
+      derivation: drv,
+      outputRoot: authorityRoot,
+      height,
+      signerPublicKey: this.identity.publicKey,
+      signingSeed: this.identity.signingSeed,
+    })
+
+    log.authorityRootByHeight.set(height, authorityRoot)
+    log.authorityClaimByHeight.set(height, claim)
+    return { height, authorityRoot, statement: stmt, claim }
+  }
+
+  async admitPrincipal(
+    logId: string,
+    params: {
+      readonly principalHex: string
+      readonly role: 'owner' | 'admin' | 'writer' | 'reader'
+      readonly accountId?: string
+      readonly lockboxes?: readonly GroupLockbox[]
+      readonly nowMs?: number
+    },
+  ): Promise<{ readonly authorityHeight: number; readonly authorityRoot: string }> {
+    const log = this.#getLog(logId)
+    log.revokedDevices.delete(params.principalHex)
+    log.memberRoles.set(params.principalHex, params.role)
+    if (params.accountId !== undefined) {
+      log.memberAccounts.set(params.principalHex, params.accountId)
+    }
+    if (params.lockboxes) {
+      this.storeLockboxes(logId, params.lockboxes)
+    }
+    const nowMs = params.nowMs ?? ++log.clockMs
+    log.clockMs = Math.max(log.clockMs, nowMs)
+    const res = await this.#commitAuthorityHeight(log, nowMs)
+    return { authorityHeight: res.height, authorityRoot: res.authorityRoot }
+  }
+
+  /**
+   * RTT #2 for brand-new devices: self-admission via signed issuer attestation
+   * verified through `ATTESTED_ADMISSION_RULES` with `statement.time` freshness (§1.1, §11.2).
+   */
+  async selfAdmit(
+    logId: string,
+    params: {
+      readonly deviceIdentity: RedesignPrincipalIdentity
+      readonly accountId: string
+      readonly accountRole?: 'owner' | 'admin' | 'writer' | 'reader'
+      readonly issuerHex: string
+      readonly attestationPayload: string
+      readonly issuedAtMs: number
+      readonly expiresAtMs: number
+      readonly lockboxes?: readonly GroupLockbox[]
+      readonly nowMs?: number
+    },
+  ): Promise<
+    | {
+        readonly ok: true
+        readonly authorityHeight: number
+        readonly authorityRoot: string
+        readonly principalProof: ProllyProof
+        readonly lockboxes: readonly GroupLockbox[]
+      }
+    | { readonly ok: false; readonly reason: string }
+  > {
+    const log = this.#getLog(logId)
+    const nowMs = params.nowMs ?? ++log.clockMs
+    log.clockMs = Math.max(log.clockMs, nowMs)
+    const deviceHex = params.deviceIdentity.publicKeyHex
+
+    // Stage attestation and account role, evaluate ATTESTED_ADMISSION_RULES
+    log.memberAccounts.set(deviceHex, params.accountId)
+    const prevRole = log.memberRoles.get(deviceHex)
+    log.memberRoles.set(deviceHex, params.accountRole ?? 'writer')
+    log.joinAttestations.push({
+      device: deviceHex,
+      account: params.accountId,
+      issuer: params.issuerHex,
+      payload: params.attestationPayload,
+      issuedAt: params.issuedAtMs,
+      expires: params.expiresAtMs,
+    })
+
+    const evalRes = this.#evaluateAdmissionDatalog(log, nowMs)
+    const selfAdmitted = evalRes.contains('self_admitted', [vString(deviceHex), vString(params.accountId)])
+    if (!selfAdmitted) {
+      log.joinAttestations.pop()
+      if (prevRole === undefined) log.memberRoles.delete(deviceHex)
+      else log.memberRoles.set(deviceHex, prevRole)
+      return { ok: false, reason: 'SELF_ADMISSION_ATTESTATION_REJECTED' }
+    }
+
+    if (params.lockboxes) {
+      this.storeLockboxes(logId, params.lockboxes)
+    }
+
+    const committed = await this.#commitAuthorityHeight(log, nowMs)
+    const principalProof = await proveProllyLookup(
+      this.cas,
+      committed.authorityRoot,
+      utf8(`can:${deviceHex}:read:${logId}`),
+    )
+    const deviceLockboxes = this.#collectLockboxesForPrincipal(log, deviceHex)
+    return {
+      ok: true,
+      authorityHeight: committed.height,
+      authorityRoot: committed.authorityRoot,
+      principalProof,
+      lockboxes: deviceLockboxes,
+    }
+  }
+
+  /**
+   * 1-RTT Boot (§11.2):
+   * - Unauthenticated brand-new device: returns genesis, latest public authority statement/root,
+   *   and best public checkpoint in RTT #1 (ready to self-admit in RTT #2).
+   * - Returning authenticated principal (with verifiable ML-DSA-65 proof): returns genesis,
+   *   authority + readable domain statements, verifiable Prolly `principalProof`, best acceptable
+   *   checkpoints, delta entries after checkpoint, and group lockboxes in RTT #1.
+   */
+  async boot(request: BootRequest): Promise<BootResponse> {
+    const log = this.#getLog(request.logId)
+    const authDom = log.domains.get('authority')!
+    const authStmt = authDom.statements[authDom.statements.length - 1]!
+    const authorityRoot = log.authorityRootByHeight.get(authStmt.height)!
+    const authorityClaim = log.authorityClaimByHeight.get(authStmt.height)!
+
+    const groupEpochs: Record<string, { readonly currentEpoch: number; readonly minWriteEpoch: number }> = {}
+    for (const [gName, gState] of log.groups.entries()) {
+      groupEpochs[gName] = { currentEpoch: gState.currentEpoch, minWriteEpoch: gState.minWriteEpoch }
+    }
+
+    let authenticated = false
+    let principalHex: string | null = null
+    let principalProof: ProllyProof | null = null
+
+    if (request.authProof !== undefined) {
+      if (!verifyBootAuthProof(request.logId, request.authProof)) {
+        throw new Error('BOOT_AUTH_PROOF_INVALID')
+      }
+      const candidateHex = bytesToHex(request.authProof.principal)
+      const evalRes = this.#evaluateAdmissionDatalog(log, log.clockMs)
+      const canRead = evalRes.queryCan(vString(candidateHex), vString('read'), vString(request.logId))
+      if (canRead.allowed) {
+        authenticated = true
+        principalHex = candidateHex
+        principalProof = await proveProllyLookup(
+          this.cas,
+          authorityRoot,
+          utf8(`can:${candidateHex}:read:${request.logId}`),
+        )
+      }
+    }
+
+    const domainStatements: Record<string, SettlementStatement> = {
+      authority: authStmt,
+    }
+    const bestCheckpoints: Record<string, LadderCheckpoint | null> = {}
+    const deltaEntries: Record<string, readonly StoredLogEntry[]> = {}
+
+    for (const [dName, dom] of log.domains.entries()) {
+      if (dName === 'authority') continue
+      const isPublic = dom.spec.label === 'public'
+      if (!isPublic && !authenticated) continue
+
+      const latestStmt = dom.statements[dom.statements.length - 1]!
+      domainStatements[dName] = latestStmt
+
+      // Choose newest acceptable checkpoint matching client's trustedClaimers rule
+      const allCps = dom.ladder.list()
+      let bestCp: LadderCheckpoint | null = null
+      for (let i = allCps.length - 1; i >= 0; i--) {
+        const cp = allCps[i]!
+        if (!verifyClaimSignature(cp.claim)) continue
+        if (request.trustedClaimers && !request.trustedClaimers.has(bytesToHex(cp.claim.signer))) continue
+        bestCp = cp
+        break
+      }
+      bestCheckpoints[dName] = bestCp
+
+      const knownPos = request.knownPositions?.[dName] ?? 0
+      const cpStmt = bestCp !== null ? dom.statements.find(s => s.height === bestCp.height) : undefined
+      const afterPos = Math.max(knownPos, cpStmt?.to ?? 0)
+      deltaEntries[dName] = dom.entries.filter(e => e.position > afterPos)
+    }
+
+    const lockboxes = authenticated && principalHex !== null
+      ? this.#collectLockboxesForPrincipal(log, principalHex)
+      : []
+
+    return {
+      authenticated,
+      principalHex,
+      genesis: log.genesis,
+      authorityStatement: authStmt,
+      authorityRoot,
+      authorityClaim,
+      principalProof,
+      domainStatements,
+      bestCheckpoints,
+      deltaEntries,
+      groupEpochs,
+      lockboxes,
+    }
+  }
+
+  #collectLockboxesForPrincipal(log: HostLogState, principalHex: string): GroupLockbox[] {
+    const out: GroupLockbox[] = []
+    for (const gState of log.groups.values()) {
+      for (const lb of gState.lockboxes.values()) {
+        if (lb.recipientHex === principalHex) out.push(lb)
+      }
+    }
+    return out
+  }
+
+  /**
+   * Rotate a group epoch (optionally removing a member) and advance `minWriteEpoch`.
+   * Automatically emits a Layer-1 `epoch_rotation` wakeup to every subscriber of that group
+   * so sleeping Web Push clients and offline agents never deadlock (§9.2).
+   */
+  async removeMemberAndRotateGroup(
+    logId: string,
+    params: {
+      readonly group: string
+      readonly removedPrincipalHex: string
+      readonly newEpoch: number
+      readonly newLockboxes: readonly GroupLockbox[]
+      readonly nowMs?: number
+    },
+  ): Promise<{ readonly authorityHeight: number; readonly minWriteEpoch: number; readonly layer1WakeupsEmitted: number }> {
+    const log = this.#getLog(logId)
+    log.revokedDevices.add(params.removedPrincipalHex)
+    log.memberRoles.delete(params.removedPrincipalHex)
+    const nowMs = params.nowMs ?? ++log.clockMs
+    log.clockMs = Math.max(log.clockMs, nowMs)
+
+    // Remove subscriptions belonging to removed principal
+    for (const [subId, sub] of [...log.subscriptions.entries()]) {
+      if (sub.subscriberHex === params.removedPrincipalHex && sub.group === params.group) {
+        log.subscriptions.delete(subId)
+      }
+    }
+
+    const rot = await this.rotateGroupEpoch(logId, {
+      group: params.group,
+      newEpoch: params.newEpoch,
+      newLockboxes: params.newLockboxes,
+      nowMs,
+    })
+    const authRes = await this.#commitAuthorityHeight(log, nowMs)
+    return {
+      authorityHeight: authRes.height,
+      minWriteEpoch: rot.minWriteEpoch,
+      layer1WakeupsEmitted: rot.layer1WakeupsEmitted,
+    }
+  }
+
+  async rotateGroupEpoch(
+    logId: string,
+    params: {
+      readonly group: string
+      readonly newEpoch: number
+      readonly newLockboxes: readonly GroupLockbox[]
+      readonly nowMs?: number
+    },
+  ): Promise<{ readonly minWriteEpoch: number; readonly layer1WakeupsEmitted: number }> {
+    const log = this.#getLog(logId)
+    let g = log.groups.get(params.group)
+    if (!g) {
+      g = { currentEpoch: params.newEpoch, minWriteEpoch: params.newEpoch, lockboxes: new Map() }
+      log.groups.set(params.group, g)
+    }
+    if (params.newEpoch <= g.currentEpoch) {
+      throw new Error(`EPOCH_NOT_MONOTONIC:current=${g.currentEpoch},new=${params.newEpoch}`)
+    }
+    g.currentEpoch = params.newEpoch
+    g.minWriteEpoch = Math.max(g.minWriteEpoch, params.newEpoch)
+    for (const lb of params.newLockboxes) {
+      if (lb.group !== params.group || lb.epoch !== params.newEpoch) continue
+      g.lockboxes.set(`${lb.epoch}:${lb.recipientHex}`, lb)
+    }
+
+    // Automatically emit Layer-1 epoch_rotation wakeup to every subscriber of this group (§9.2)!
+    let emitted = 0
+    const latestAuthHeight = log.domains.get('authority')!.tracker.tipHeight
+    for (const sub of log.subscriptions.values()) {
+      if (sub.group !== params.group) continue
+      this.#enqueueNotice(sub.subscriberHex, {
+        layer: 1,
+        kind: 'epoch_rotation',
+        logId,
+        group: params.group,
+        position: latestAuthHeight,
+        newEpoch: params.newEpoch,
+      })
+      emitted += 1
+    }
+    return { minWriteEpoch: g.minWriteEpoch, layer1WakeupsEmitted: emitted }
+  }
+
+  /**
+   * Sequence a public fact or encrypted fact envelope into a domain.
+   * Enforces:
+   *  - minWriteEpoch ingress gating (`EPOCH_ROTATION_REQUIRED`),
+   *  - Datalog tumbling ingress rate windows (`INGRESS_RATE_LIMITED`),
+   *  - ML-DSA-65 signature / OuterNoticeHeader verification,
+   *  - canonical Prolly delta commitment & signed SettlementStatement,
+   *  - Layer-1 & Layer-2 notice delivery (respecting Hardened Metadata & bad_notice revocations).
+   */
+  async submitEntry(
+    logId: string,
+    params: {
+      readonly domain: string
+      readonly publicFact?: SignedFact
+      readonly encryptedEnvelope?: EncryptedFactEnvelope
+      readonly senderHex?: string
+      readonly nowMs?: number
+    },
+  ): Promise<SubmitEntryResult> {
+    const log = this.#logs.get(logId)
+    if (!log || log.deleted) return { ok: false, code: 'UNKNOWN_LOG', reason: `Log ${logId} not found` }
+    const dom = log.domains.get(params.domain)
+    if (!dom) return { ok: false, code: 'UNKNOWN_DOMAIN', reason: `Domain ${params.domain} not found` }
+
+    const nowMs = params.nowMs ?? ++log.clockMs
+    log.clockMs = Math.max(log.clockMs, nowMs)
+
+    let factId: string
+    let authorTime: number
+    let senderHex: string
+    let label: FactLabel
+    let outerNoticeHeader: OuterNoticeHeader | undefined
+
+    if (params.publicFact !== undefined) {
+      if (!verifySignedFact(params.publicFact)) {
+        return { ok: false, code: 'INVALID_SIGNATURE', reason: 'SignedFact ML-DSA-65 verification failed' }
+      }
+      label = params.publicFact.label
+      factId = computeFactId(params.publicFact)
+      authorTime = params.publicFact.authorTime ?? 0
+      senderHex = bytesToHex(params.publicFact.author)
+      outerNoticeHeader = params.publicFact.outerNoticeHeader
+    } else if (params.encryptedEnvelope !== undefined) {
+      const env = params.encryptedEnvelope
+      label = env.label
+      const gState = log.groups.get(env.label)
+      const minWriteEpoch = gState?.minWriteEpoch ?? 1
+      // Min-write-epoch ingress gating: reject writes encrypted under exposed pre-rotation epochs!
+      if (env.epoch < minWriteEpoch) {
+        return {
+          ok: false,
+          code: 'EPOCH_ROTATION_REQUIRED',
+          group: env.label,
+          minWriteEpoch,
+          receivedEpoch: env.epoch,
+        }
+      }
+      if (env.outerNoticeHeader !== undefined) {
+        if (!verifyOuterNoticeHeader(env.outerNoticeHeader)) {
+          return { ok: false, code: 'INVALID_SIGNATURE', reason: 'OuterNoticeHeader signature invalid' }
+        }
+        outerNoticeHeader = env.outerNoticeHeader
+        factId = env.outerNoticeHeader.factHash
+      } else {
+        factId = bytesToHex(sha256Sync(encodeKernelCbor(env)))
+      }
+      authorTime = env.authorTime ?? 0
+      senderHex = env.author !== null
+        ? bytesToHex(env.author)
+        : env.outerNoticeHeader !== undefined
+          ? bytesToHex(env.outerNoticeHeader.signer)
+          : (params.senderHex ?? 'anonymous')
+    } else {
+      return { ok: false, code: 'INVALID_SIGNATURE', reason: 'Must provide publicFact or encryptedEnvelope' }
+    }
+
+    // Check write authorization for known non-anonymous senders
+    if (senderHex !== 'anonymous') {
+      const authEval = this.#evaluateAdmissionDatalog(log, nowMs)
+      const canWrite = authEval.queryCan(vString(senderHex), vString('write'), vString(logId))
+      if (!canWrite.allowed) {
+        return { ok: false, code: 'UNAUTHORIZED', reason: `Principal ${senderHex.slice(0, 12)} lacks write capability` }
+      }
+
+      // Check Datalog tumbling ingress rate window (`FUEL_AND_NOTIFICATIONS_RULES`, §5.1)
+      if (log.genesis.ingressRateLimit !== undefined) {
+        const rateEval = this.#evaluateNotificationsAndRateDatalog(log, label, nowMs)
+        const windowMs = BigInt(log.genesis.ingressRateLimit.windowMs)
+        const bucket = BigInt(nowMs) / windowMs
+        const allowed = rateEval.contains('rate_allowed', [vString(senderHex), vInt(bucket)])
+        if (!allowed) {
+          return {
+            ok: false,
+            code: 'INGRESS_RATE_LIMITED',
+            principalHex: senderHex,
+            bucket,
+            expiredTuples: rateEval.gcStats.expiredTuples,
+          }
+        }
+        log.ingressEvents.push({ principal: senderHex, eventId: factId, time: nowMs })
+      }
+    }
+
+    // Deduplicate by factId if already sequenced
+    const existing = dom.entriesByFactId.get(factId)
+    if (existing !== undefined) {
+      const stmt = dom.statements.find(s => s.height === existing.statementHeight)!
+      return { ok: true, entry: existing, statement: stmt }
+    }
+
+    const position = dom.nextPosition++
+    const prevStmt = dom.statements[dom.statements.length - 1]!
+    const nextHeight = prevStmt.height + 1
+
+    const entry: StoredLogEntry = {
+      position,
+      domain: params.domain,
+      label,
+      factId,
+      authorTime,
+      statementHeight: nextHeight,
+      ...(params.publicFact !== undefined ? { publicFact: params.publicFact } : {}),
+      ...(params.encryptedEnvelope !== undefined ? { encryptedEnvelope: params.encryptedEnvelope } : {}),
+    }
+
+    const deltaRoot = await buildProllyTree(
+      this.cas,
+      [{ key: utf8(factId), value: encodeKernelCbor({ position, factId, label, authorTime }) }],
+      { keyMode: 'hash-keyed', domain: `delta:${params.domain}` },
+    )
+    this.retainRoot(logId, deltaRoot)
+
+    const authDom = log.domains.get('authority')!
+    const authStmt = authDom.statements[authDom.statements.length - 1]!
+    const links: CommittedDependencyLinks = {
+      authorityHeight: authStmt.height,
+      authorityStatementHash: computeStatementHash(authStmt),
+      ...(log.activeForeignImports.size > 0
+        ? { foreignImports: Object.fromEntries(log.activeForeignImports.entries()) }
+        : {}),
+    }
+
+    const watermarkLag = dom.spec.watermarkLagMs ?? 0
+    const body: SettlementStatementBody = {
+      v: 3,
+      log: logId,
+      domain: params.domain,
+      contract: dom.tracker.contract.contractId,
+      epoch: dom.tracker.contract.epoch,
+      height: nextHeight,
+      predecessor: computeStatementHash(prevStmt),
+      from: position,
+      to: position,
+      throughMs: Math.max(0, nowMs - watermarkLag),
+      delta: deltaRoot,
+      time: nowMs,
+      links,
+      recoveryFence: dom.tracker.recoveryFence,
+    }
+    const sig = signStatement(body, this.identity.publicKey, this.identity.signingSeed)
+    const stmt: SettlementStatement = { ...body, signatures: [sig] }
+    const step = dom.tracker.applyStatement(stmt, { linkedAuthorityTimeMs: authStmt.time })
+    if (step.status !== 'accepted') {
+      throw new Error(`DOMAIN_STATEMENT_FAILED:${step.status}`)
+    }
+
+    dom.entries.push(entry)
+    dom.entriesByFactId.set(factId, entry)
+    dom.statements.push(stmt)
+
+    // Deliver Layer-1 position wakeups & Layer-2 opaque tag notices (§9.2)
+    this.#dispatchNoticesForEntry(log, entry, outerNoticeHeader, senderHex, nowMs)
+
+    return { ok: true, entry, statement: stmt }
+  }
+
+  getLatestCheckpoint(logId: string, domain: string): LadderCheckpoint | null {
+    const log = this.#getLog(logId)
+    const dom = log.domains.get(domain)
+    if (!dom) return null
+    const list = dom.ladder.list()
+    return list.length > 0 ? list[list.length - 1]! : null
+  }
+
+  /** Publish a signed checkpoint claim into the domain's logarithmic CheckpointLadder. */
+  async publishCheckpoint(
+    logId: string,
+    params: {
+      readonly domain: string
+      readonly height: number
+      readonly stateRoot: string
+      readonly signer?: RedesignPrincipalIdentity
+    },
+  ): Promise<LadderCheckpoint> {
+    const log = this.#getLog(logId)
+    const dom = log.domains.get(params.domain)
+    if (!dom) throw new Error(`UNKNOWN_DOMAIN:${params.domain}`)
+    const stmt = dom.statements.find(s => s.height === params.height)
+    if (!stmt) throw new Error(`UNKNOWN_HEIGHT:${params.height}`)
+
+    const signer = params.signer ?? this.identity
+    const drv: DerivationRecord = {
+      v: 3,
+      format: 'chronolog-drv/v3',
+      kind: 'checkpoint',
+      fnHash: bytesToHex(sha256Sync(utf8('chronolog/checkpoint/v3'))),
+      inputs: { logId, domain: params.domain, statementHash: computeStatementHash(stmt) },
+      params: { height: params.height },
+      limits: { maxFuel: 5_000_000 },
+    }
+    const claim = signClaim({
+      derivation: drv,
+      outputRoot: params.stateRoot,
+      height: params.height,
+      signerPublicKey: signer.publicKey,
+      signingSeed: signer.signingSeed,
+    })
+    const cp: LadderCheckpoint = { height: params.height, stateRoot: params.stateRoot, claim }
+    dom.ladder.add(cp)
+    this.retainRoot(logId, params.stateRoot)
+    return cp
+  }
+
+  /** Sequenced catch-up: O(new facts) cursor pagination with settlement statements & delta roots (§11.1). */
+  pullAfter(
+    logId: string,
+    domain: string,
+    afterPosition: number,
+    options?: { readonly principalHex?: string; readonly limit?: number },
+  ): {
+    readonly entries: readonly StoredLogEntry[]
+    readonly nextPosition: number
+    readonly statements: readonly SettlementStatement[]
+    readonly deltaRoots: readonly string[]
+    readonly authorityStatement: SettlementStatement
+    readonly authorityRoot: string
+  } {
+    const log = this.#getLog(logId)
+    const dom = log.domains.get(domain)
+    if (!dom) throw new Error(`UNKNOWN_DOMAIN:${domain}`)
+
+    if (dom.spec.label !== 'public' && options?.principalHex !== undefined) {
+      const authEval = this.#evaluateAdmissionDatalog(log, log.clockMs)
+      if (!authEval.queryCan(vString(options.principalHex), vString('read'), vString(logId)).allowed) {
+        throw new Error('PULL_UNAUTHORIZED')
+      }
+    }
+
+    let entries = dom.entries.filter(e => e.position > afterPosition)
+    if (options?.limit !== undefined && entries.length > options.limit) {
+      entries = entries.slice(0, options.limit)
+    }
+    const nextPosition = entries.length > 0 ? entries[entries.length - 1]!.position : afterPosition
+    const heights = new Set(entries.map(e => e.statementHeight))
+    const statements = dom.statements.filter(s => heights.has(s.height))
+    const deltaRoots = statements.map(s => s.delta)
+    const authDom = log.domains.get('authority')!
+    const authorityStatement = authDom.statements[authDom.statements.length - 1]!
+    const authorityRoot = log.authorityRootByHeight.get(authorityStatement.height)!
+
+    return {
+      entries,
+      nextPosition,
+      statements,
+      deltaRoots,
+      authorityStatement,
+      authorityRoot,
+    }
+  }
+
+  /**
+   * Content-Intrinsic Negentropy reconciliation (§11.1):
+   * Keyed STRICTLY by `(authorTime, factId)` (or `(0, factId)` when hidden under Hardened Metadata) —
+   * NEVER by sequencer-assigned positions!
+   */
+  reconcileUnsequenced(
+    logId: string,
+    domain: string,
+    incoming: NegentropyMessage,
+  ): {
+    readonly nextMessage: NegentropyMessage | null
+    readonly haveIds: readonly string[]
+    readonly needIds: readonly string[]
+  } {
+    const log = this.#getLog(logId)
+    const dom = log.domains.get(domain)
+    if (!dom) throw new Error(`UNKNOWN_DOMAIN:${domain}`)
+    const items: NegentropyItem[] = dom.entries.map(e => ({
+      timestamp: e.authorTime,
+      id: e.factId,
+    }))
+    const reconciler = new NegentropyReconciler(items)
+    return reconciler.reconcile(incoming)
+  }
+
+  getEntriesByFactIds(logId: string, domain: string, factIds: readonly string[]): readonly StoredLogEntry[] {
+    const log = this.#getLog(logId)
+    const dom = log.domains.get(domain)
+    if (!dom) throw new Error(`UNKNOWN_DOMAIN:${domain}`)
+    const out: StoredLogEntry[] = []
+    for (const id of factIds) {
+      const e = dom.entriesByFactId.get(id)
+      if (e !== undefined) out.push(e)
+    }
+    return out
+  }
+
+  // --- Notifications & Subscriptions (§9) ---
+
+  registerSubscription(params: {
+    readonly logId: string
+    readonly subscriberHex: string
+    readonly group: string
+    readonly opaqueTags: readonly string[]
+    readonly layer1Wakeups?: boolean
+  }): NoticeSubscription {
+    const log = this.#getLog(params.logId)
+    const subscriptionId = `sub-${++this.#subSeq}`
+    const hardened = log.genesis.trustAxes.metadata === 'hardened'
+    const sub: NoticeSubscription = {
+      subscriptionId,
+      logId: params.logId,
+      subscriberHex: params.subscriberHex,
+      group: params.group,
+      opaqueTags: hardened ? [] : [...new Set(params.opaqueTags)].sort(),
+      layer1Wakeups: params.layer1Wakeups ?? true,
+    }
+    log.subscriptions.set(subscriptionId, sub)
+    return sub
+  }
+
+  updateSubscriptionTags(logId: string, subscriptionId: string, opaqueTags: readonly string[]): void {
+    const log = this.#getLog(logId)
+    const existing = log.subscriptions.get(subscriptionId)
+    if (!existing) throw new Error(`SUBSCRIPTION_NOT_FOUND:${subscriptionId}`)
+    const hardened = log.genesis.trustAxes.metadata === 'hardened'
+    log.subscriptions.set(subscriptionId, {
+      ...existing,
+      opaqueTags: hardened ? [] : [...new Set(opaqueTags)].sort(),
+    })
+  }
+
+  #enqueueNotice(subscriberHex: string, notice: DeliveredNotice): void {
+    let queue = this.#noticesBySubscriber.get(subscriberHex)
+    if (!queue) {
+      queue = []
+      this.#noticesBySubscriber.set(subscriberHex, queue)
+    }
+    queue.push(notice)
+  }
+
+  #dispatchNoticesForEntry(
+    log: HostLogState,
+    entry: StoredLogEntry,
+    outerNoticeHeader: OuterNoticeHeader | undefined,
+    senderHex: string,
+    nowMs: number,
+  ): void {
+    const hardened = log.genesis.trustAxes.metadata === 'hardened'
+    const notifyAllowed =
+      !hardened &&
+      outerNoticeHeader !== undefined &&
+      this.canNotify(log.genesis.logId, entry.label, senderHex, nowMs)
+
+    const headerTagSet = notifyAllowed && outerNoticeHeader !== undefined ? new Set(outerNoticeHeader.tags) : null
+
+    for (const sub of log.subscriptions.values()) {
+      if (sub.group !== entry.label) continue
+      if (sub.subscriberHex === senderHex) continue
+
+      let deliveredLayer2 = false
+      if (headerTagSet !== null && outerNoticeHeader !== undefined && sub.opaqueTags.length > 0) {
+        const matched = sub.opaqueTags.filter(t => headerTagSet.has(t))
+        if (matched.length > 0) {
+          this.#enqueueNotice(sub.subscriberHex, {
+            layer: 2,
+            kind: 'opaque_tag',
+            logId: log.genesis.logId,
+            group: entry.label,
+            epoch: outerNoticeHeader.epoch,
+            factHash: outerNoticeHeader.factHash,
+            viewHash: outerNoticeHeader.viewHash,
+            senderHex: bytesToHex(outerNoticeHeader.signer),
+            matchedTags: matched,
+            position: entry.position,
+          })
+          deliveredLayer2 = true
+        }
+      }
+
+      if (sub.layer1Wakeups && (!deliveredLayer2 || hardened)) {
+        this.#enqueueNotice(sub.subscriberHex, {
+          layer: 1,
+          kind: 'position',
+          logId: log.genesis.logId,
+          group: entry.label,
+          position: entry.position,
+        })
+      }
+    }
+  }
+
+  deliverNotices(
+    subscriberHex: string,
+    options?: { readonly logId?: string; readonly consume?: boolean },
+  ): readonly DeliveredNotice[] {
+    const queue = this.#noticesBySubscriber.get(subscriberHex) ?? []
+    const matched = options?.logId !== undefined ? queue.filter(n => n.logId === options.logId) : [...queue]
+    if (options?.consume !== false) {
+      if (options?.logId !== undefined) {
+        this.#noticesBySubscriber.set(
+          subscriberHex,
+          queue.filter(n => n.logId !== options.logId),
+        )
+      } else {
+        this.#noticesBySubscriber.set(subscriberHex, [])
+      }
+    }
+    return matched
+  }
+
+  canNotify(logId: string, group: string, senderHex: string, nowMs?: number): boolean {
+    const log = this.#getLog(logId)
+    const evalRes = this.#evaluateNotificationsAndRateDatalog(log, group, nowMs ?? log.clockMs)
+    return evalRes.queryCan(vString(senderHex), vString('notify'), vString(group)).allowed
+  }
+
+  async reportBadNotice(
+    logId: string,
+    params: {
+      readonly group: string
+      readonly senderHex: string
+      readonly factHash: string
+      readonly reporterHex: string
+      readonly viewHash: string
+    },
+  ): Promise<{ readonly confirmedCount: number; readonly notifyRevoked: boolean }> {
+    const log = this.#getLog(logId)
+    const already = log.badNoticeReports.some(
+      r =>
+        r.group === params.group &&
+        r.sender === params.senderHex &&
+        r.factId === params.factHash &&
+        r.reporter === params.reporterHex,
+    )
+    if (!already) {
+      log.badNoticeReports.push({
+        group: params.group,
+        sender: params.senderHex,
+        factId: params.factHash,
+        reporter: params.reporterHex,
+      })
+    }
+    return this.#inspectBadNoticeStatus(log, params.group, params.senderHex)
+  }
+
+  async confirmBadNotice(
+    logId: string,
+    params: {
+      readonly group: string
+      readonly senderHex: string
+      readonly factHash: string
+      readonly confirmerHex: string
+    },
+  ): Promise<{ readonly confirmedCount: number; readonly notifyRevoked: boolean }> {
+    const log = this.#getLog(logId)
+    const already = log.badNoticeConfirms.some(
+      c =>
+        c.group === params.group &&
+        c.sender === params.senderHex &&
+        c.factId === params.factHash &&
+        c.confirmer === params.confirmerHex,
+    )
+    if (!already) {
+      log.badNoticeConfirms.push({
+        group: params.group,
+        sender: params.senderHex,
+        factId: params.factHash,
+        confirmer: params.confirmerHex,
+      })
+    }
+    return this.#inspectBadNoticeStatus(log, params.group, params.senderHex)
+  }
+
+  #inspectBadNoticeStatus(
+    log: HostLogState,
+    group: string,
+    senderHex: string,
+  ): { readonly confirmedCount: number; readonly notifyRevoked: boolean } {
+    const evalRes = this.#evaluateNotificationsAndRateDatalog(log, group, log.clockMs)
+    const confirmed = evalRes
+      .query('confirmed_bad_notice')
+      .filter(
+        t =>
+          t[0]?.kind === 'string' &&
+          t[0].value === group &&
+          t[1]?.kind === 'string' &&
+          t[1].value === senderHex,
+      )
+    const revoked = evalRes.contains('notify_revoked', [vString(group), vString(senderHex)])
+    return { confirmedCount: confirmed.length, notifyRevoked: revoked }
+  }
+
+  // --- Cross-Log Exported Lookup Views & Push Delivery (§8.2) ---
+
+  async publishExportedView(
+    logId: string,
+    params: {
+      readonly domain: string
+      readonly viewName: string
+      readonly entries: ReadonlyMap<string, Uint8Array>
+      readonly keyMode?: ProllyKeyMode
+      readonly nowMs?: number
+    },
+  ): Promise<PublishedExportView> {
+    const log = this.#getLog(logId)
+    const dom = log.domains.get(params.domain)
+    if (!dom) throw new Error(`UNKNOWN_DOMAIN:${params.domain}`)
+    const nowMs = params.nowMs ?? ++log.clockMs
+    log.clockMs = Math.max(log.clockMs, nowMs)
+    const keyMode: ProllyKeyMode = params.keyMode ?? 'hash-keyed'
+
+    const prollyEntries = [...params.entries.entries()].map(([k, v]) => ({
+      key: utf8(k),
+      value: v,
+    }))
+    const viewRoot = await buildProllyTree(this.cas, prollyEntries, {
+      keyMode,
+      domain: `export:${params.viewName}`,
+    })
+    this.retainRoot(logId, viewRoot)
+
+    // Advance domain statement to anchor this settled exported cut
+    const prevStmt = dom.statements[dom.statements.length - 1]!
+    const nextHeight = prevStmt.height + 1
+    const authDom = log.domains.get('authority')!
+    const authStmt = authDom.statements[authDom.statements.length - 1]!
+    const body: SettlementStatementBody = {
+      v: 3,
+      log: logId,
+      domain: params.domain,
+      contract: dom.tracker.contract.contractId,
+      epoch: dom.tracker.contract.epoch,
+      height: nextHeight,
+      predecessor: computeStatementHash(prevStmt),
+      from: dom.nextPosition,
+      to: dom.nextPosition,
+      throughMs: nowMs,
+      delta: viewRoot,
+      time: nowMs,
+      links: {
+        authorityHeight: authStmt.height,
+        authorityStatementHash: computeStatementHash(authStmt),
+        localViews: { [params.viewName]: { height: nextHeight, viewRoot } },
+      },
+      recoveryFence: dom.tracker.recoveryFence,
+    }
+    const sig = signStatement(body, this.identity.publicKey, this.identity.signingSeed)
+    const stmt: SettlementStatement = { ...body, signatures: [sig] }
+    const step = dom.tracker.applyStatement(stmt, { linkedAuthorityTimeMs: authStmt.time })
+    if (step.status !== 'accepted') throw new Error(`EXPORT_STATEMENT_FAILED:${step.status}`)
+    dom.statements.push(stmt)
+
+    const statementHash = computeStatementHash(stmt)
+    const drv: DerivationRecord = {
+      v: 3,
+      format: 'chronolog-drv/v3',
+      kind: 'view',
+      fnHash: bytesToHex(sha256Sync(utf8(`chronolog/export-view/v3:${params.viewName}`))),
+      inputs: { logId, domain: params.domain, statementHash },
+      params: { viewName: params.viewName, height: nextHeight },
+      limits: { maxFuel: 5_000_000 },
+    }
+    const claim = signClaim({
+      derivation: drv,
+      outputRoot: viewRoot,
+      height: nextHeight,
+      signerPublicKey: this.identity.publicKey,
+      signingSeed: this.identity.signingSeed,
+    })
+
+    const published: PublishedExportView = {
+      logId,
+      domain: params.domain,
+      viewName: params.viewName,
+      height: nextHeight,
+      statementHash,
+      viewRoot,
+      keyMode,
+      claim,
+    }
+    let byHeight = log.exportedViews.get(params.viewName)
+    if (!byHeight) {
+      byHeight = new Map()
+      log.exportedViews.set(params.viewName, byHeight)
+    }
+    byHeight.set(nextHeight, published)
+
+    // Push-deliver notice to all target subscribers listening on `export:<viewName>`
+    const exportGroup = `export:${params.viewName}`
+    for (const sub of log.subscriptions.values()) {
+      if (sub.group === exportGroup) {
+        this.#enqueueNotice(sub.subscriberHex, {
+          layer: 1,
+          kind: 'position',
+          logId,
+          group: exportGroup,
+          position: nextHeight,
+        })
+      }
+    }
+
+    return published
+  }
+
+  async proveExportedViewLookup(
+    logId: string,
+    viewName: string,
+    key: Uint8Array,
+    atHeight?: number,
+  ): Promise<ExportedViewLookupBundle> {
+    const log = this.#getLog(logId)
+    const byHeight = log.exportedViews.get(viewName)
+    if (!byHeight || byHeight.size === 0) {
+      throw new Error(`EXPORT_VIEW_NOT_FOUND:${viewName}`)
+    }
+    const targetHeight = atHeight ?? Math.max(...byHeight.keys())
+    const view = byHeight.get(targetHeight)
+    if (!view) throw new Error(`EXPORT_VIEW_HEIGHT_NOT_FOUND:${viewName}@${targetHeight}`)
+
+    const proof = await proveProllyLookup(this.cas, view.viewRoot, key)
+    return {
+      logId,
+      domain: view.domain,
+      viewName,
+      height: view.height,
+      statementHash: view.statementHash,
+      viewRoot: view.viewRoot,
+      claim: view.claim,
+      proof,
+    }
+  }
+
+  /**
+   * Commit an ordered activation of a verified foreign import into a target log's
+   * authority statement `links.foreignImports` (§4.4, §8.2).
+   */
+  async activateForeignImport(
+    targetLogId: string,
+    params: {
+      readonly alias: string
+      readonly sourceLogId: string
+      readonly height: number
+      readonly statementHash: string
+      readonly root: string
+      readonly nowMs?: number
+    },
+  ): Promise<SettlementStatement> {
+    const log = this.#getLog(targetLogId)
+    const nowMs = params.nowMs ?? ++log.clockMs
+    log.clockMs = Math.max(log.clockMs, nowMs)
+    log.activeForeignImports.set(params.alias, {
+      height: params.height,
+      statementHash: params.statementHash,
+      root: params.root,
+    })
+    const res = await this.#commitAuthorityHeight(log, nowMs)
+    return res.statement
+  }
+
+  // --- Per-Log Reference-Counted CAS Retention (§8.4) ---
+
+  retainRoot(logId: string, rootHash: string, extraClosureHashes?: readonly string[]): void {
+    const hashes = [rootHash, ...(extraClosureHashes ?? [])]
+    let perLog = this.#logRetainedRoots.get(logId)
+    if (!perLog) {
+      perLog = new Set()
+      this.#logRetainedRoots.set(logId, perLog)
+    }
+    for (const h of hashes) {
+      perLog.add(h)
+      let holders = this.#rootRefs.get(h)
+      if (!holders) {
+        holders = new Set()
+        this.#rootRefs.set(h, holders)
+      }
+      holders.add(logId)
+    }
+  }
+
+  getRootRefCount(rootHash: string): number {
+    return this.#rootRefs.get(rootHash)?.size ?? 0
+  }
+
+  releaseLogRetention(logId: string): {
+    readonly releasedRoots: readonly string[]
+    readonly stillReferencedRoots: readonly string[]
+  } {
+    const perLog = this.#logRetainedRoots.get(logId)
+    if (!perLog) return { releasedRoots: [], stillReferencedRoots: [] }
+    const releasedRoots: string[] = []
+    const stillReferencedRoots: string[] = []
+
+    for (const root of perLog) {
+      const holders = this.#rootRefs.get(root)
+      if (holders) {
+        holders.delete(logId)
+        if (holders.size === 0) {
+          this.#rootRefs.delete(root)
+          releasedRoots.push(root)
+        } else {
+          stillReferencedRoots.push(root)
+        }
+      }
+    }
+    this.#logRetainedRoots.delete(logId)
+    return { releasedRoots, stillReferencedRoots }
+  }
+
+  async #collectReachableCasHashes(roots: Iterable<string>): Promise<Set<string>> {
+    const visited = new Set<string>()
+    const stack = [...roots]
+    while (stack.length > 0) {
+      const hash = stack.pop()!
+      if (visited.has(hash)) continue
+      visited.add(hash)
+      const node = await this.cas.get(hash, 'any')
+      if (node !== null) {
+        for (const link of node.links) {
+          if (!visited.has(link)) stack.push(link)
+        }
+      }
+    }
+    return visited
+  }
+
+  async sweepUnretainedRoots(): Promise<{ readonly sweptNodes: number; readonly retainedNodes: number }> {
+    const liveRoots = [...this.#rootRefs.keys()]
+    const reachable = await this.#collectReachableCasHashes(liveRoots)
+    const keys = this.store.keys ? await this.store.keys('cas/') : []
+    const toDelete: string[] = []
+    let retainedNodes = 0
+    for (const key of keys) {
+      const hash = key.slice(key.lastIndexOf('/') + 1)
+      if (reachable.has(hash)) {
+        retainedNodes += 1
+      } else {
+        toDelete.push(key)
+      }
+    }
+    if (toDelete.length > 0 && this.store.deleteMany) {
+      await this.store.deleteMany(toDelete)
+    } else if (this.store.delete) {
+      for (const k of toDelete) await this.store.delete(k)
+    }
+    return { sweptNodes: toDelete.length, retainedNodes }
+  }
+
+  /**
+   * Delete a log and drop ONLY its own retention references.
+   * Shared CAS roots retained by a persistent child fork under its own `childLogId` quota
+   * stay completely intact and readable (§8.4)!
+   */
+  async deleteLog(logId: string): Promise<{
+    readonly deletedLogId: string
+    readonly releasedRoots: readonly string[]
+    readonly preservedSharedRoots: readonly string[]
+    readonly sweptNodes: number
+  }> {
+    const log = this.#getLog(logId)
+    log.deleted = true
+    const { releasedRoots, stillReferencedRoots } = this.releaseLogRetention(logId)
+    const { sweptNodes } = await this.sweepUnretainedRoots()
+    return {
+      deletedLogId: logId,
+      releasedRoots,
+      preservedSharedRoots: stillReferencedRoots,
+      sweptNodes,
+    }
+  }
+
+  async hasCasNode(hash: string): Promise<boolean> {
+    const rawPub = await this.store.get(`cas/pub/${hash}`)
+    if (rawPub !== null) return true
+    const rawPriv = await this.store.get(`cas/priv/${hash}`)
+    return rawPriv !== null
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 4. RedesignSession (Client / Agent Session over RedesignHostService & P2P)
+// ---------------------------------------------------------------------------
+
+export interface RedesignSessionOptions {
+  readonly logId: string
+  readonly identity: RedesignPrincipalIdentity
+  readonly host?: RedesignHostService
+  readonly domains: readonly DomainSpec[]
+  readonly programs?: readonly DomainProgram[]
+  readonly initialBindings?: readonly { readonly domain: string; readonly topic: string; readonly programHash: string; readonly initialState?: unknown }[]
+  readonly trustAxes?: Partial<TrustAxesConfig>
+  readonly hideMetadata?: boolean
+}
+
+export interface SessionSyncResult {
+  readonly pulledCount: number
+  readonly pushedCount: number
+  readonly rewrappedCount: number
+  readonly rejected: readonly { readonly factId: string; readonly code: string; readonly reason?: string }[]
+}
+
+export interface ProcessedNoticeReport {
+  readonly epochRotationsHandled: number
+  readonly acceptedNotices: readonly { readonly factHash: string; readonly viewHash: string; readonly matchedTags: readonly string[] }[]
+  readonly flaggedBadNotices: readonly { readonly factHash: string; readonly senderHex: string; readonly viewHash: string }[]
+  readonly layer1Positions: readonly number[]
+}
+
+export interface ForeignExportSubscription {
+  readonly sourceHost: RedesignHostService
+  readonly sourceLogId: string
+  readonly sourceDomain: string
+  readonly viewName: string
+  readonly localAlias: string
+  readonly trustedClaimers?: ReadonlySet<string>
+  readonly subscriptionId: string
+}
+
+export interface ForeignImportActivationResult {
+  readonly localAlias: string
+  readonly sourceHeight: number
+  readonly sourceViewRoot: string
+  readonly keyIncluded: boolean
+  readonly targetAuthorityHeight: number
+  readonly targetStatementHash: string
+}
+
+export interface SessionForkOptions {
+  readonly scope: ForkScope
+  readonly lifetime: ForkLifetime
+  readonly baseCut: ForkBaseCut
+  readonly following: 'none' | 'all' | { readonly domain: string }
+  /** Only for `baseCut: 'settled'`: O(1) full-history inherited-epoch fork vs. disclosure-scoped clean-fork reconstruction. */
+  readonly forkMode?: 'full-history' | 'clean-fork'
+  /** Domain to fork (defaults to the first domain). */
+  readonly domain?: string
+  /** Optional SQLite-CAS inputs for `forkMode: 'clean-fork'` disclosure-scoped reconstruction via `@chronolog/derivations`. */
+  readonly cleanForkSql?: {
+    readonly driver: SqliteBuiltinDriver
+    readonly cas: ContentAddressedStore
+    readonly sourceDbRoot: string
+    readonly permittedTables?: ReadonlySet<string>
+    readonly permittedContentRefs?: ReadonlySet<string>
+  }
+}
+
+export interface SessionForkResult {
+  readonly descriptor: ForkDescriptor
+  readonly engine: DomainFoldEngine
+  readonly childLogId?: string
+  readonly childGenesis?: RedesignLogGenesis
+  readonly inheritedGroupKeys?: ReadonlyMap<string, ReadonlyMap<number, Uint8Array>>
+  readonly cleanForkResult?: CleanForkReconstructionResult
+}
+
+interface PendingOutboxItem {
+  readonly domain: string
+  readonly fact: SignedFact
+  readonly factId: string
+  /** Optional explicit epoch override (used to simulate offline authoring before a rotation). */
+  readonly authoredEpoch?: number
+  /** Optional explicit notice view used at authoring time (preserves older viewHash offline!). */
+  readonly authoredView?: NotificationViewSpec
+  /** Optional override tags (for testing forged/bad notice detection). */
+  readonly overrideNoticeTags?: readonly string[]
+}
+
+interface SettledCommandRecord {
+  readonly height: number
+  readonly fact: SignedFact
+  readonly statementTimeMs: number
+  readonly links: CommittedDependencyLinks
+}
+
+function compareFactOrder(a: SignedFact, b: SignedFact): number {
+  const ta = a.authorTime ?? 0
+  const tb = b.authorTime ?? 0
+  if (ta !== tb) return ta - tb
+  const aa = bytesToHex(a.author)
+  const ab = bytesToHex(b.author)
+  if (aa !== ab) return aa < ab ? -1 : 1
+  const ia = computeFactId(a)
+  const ib = computeFactId(b)
+  return ia < ib ? -1 : ia > ib ? 1 : 0
+}
+
+export class RedesignSession {
+  readonly logId: string
+  readonly identity: RedesignPrincipalIdentity
+  readonly host: RedesignHostService | null
+  readonly trustAxes: TrustAxesConfig
+
+  readonly #domainSpecs = new Map<string, DomainSpec>()
+  readonly #engines = new Map<string, DomainFoldEngine>()
+  readonly #initialBindings: Array<{ domain: string; topic: string; programHash: string; initialState: unknown }> = []
+  readonly #programs = new Map<string, DomainProgram>()
+  readonly #groupKeys = new Map<string, Map<number, Uint8Array>>() // group -> epoch -> key
+  readonly #cursors = new Map<string, number>() // domain -> last sequenced position
+  readonly #knownFacts = new Map<string, Map<string, SignedFact>>() // domain -> factId -> SignedFact
+  readonly #settledHistory = new Map<string, SettledCommandRecord[]>() // domain -> ordered settled commands with exact links
+  readonly #pendingOutbox: PendingOutboxItem[] = []
+  readonly #notificationViews = new Map<string, NotificationViewSpec>()
+  #activeNotificationView: NotificationViewSpec | null = null
+  readonly #subscriptionsByGroup = new Map<string, { subscriptionId: string; selectors: readonly string[]; layer1Wakeups: boolean }>()
+  readonly #foreignSubscriptions = new Map<string, ForeignExportSubscription>()
+  /** Verified foreign lookup results indexed by `${alias}@${sourceHeight}:${keyHex}` -> boolean. */
+  readonly #verifiedForeignLookups = new Map<string, boolean>()
+  readonly #latestForeignCut = new Map<string, ForeignImportCutRef>()
+  #rewrappedTotal = 0
+  #online = true
+  #lastBootResponse: BootResponse | null = null
+  #authorityChecker: ((principalHex: string, action: string, resource: string, foreignImports?: Readonly<Record<string, ForeignImportCutRef>>) => boolean) | null = null
+
+  constructor(options: RedesignSessionOptions) {
+    this.logId = options.logId
+    this.identity = options.identity
+    this.host = options.host ?? null
+    this.trustAxes = {
+      admission: options.trustAxes?.admission ?? 'default',
+      dataPath: options.trustAxes?.dataPath ?? 'default',
+      metadata: options.hideMetadata ? 'hardened' : (options.trustAxes?.metadata ?? 'default'),
+    }
+
+    for (const spec of options.domains) {
+      this.#domainSpecs.set(spec.domain, spec)
+      const engine = new DomainFoldEngine({
+        domain: spec.domain,
+        label: spec.label,
+        isDefaultDomain: spec.isDefaultDomain,
+        topics: spec.topics,
+      })
+      for (const prog of options.programs ?? []) {
+        this.#programs.set(prog.hash, prog)
+        engine.registerProgram(prog)
+      }
+      this.#engines.set(spec.domain, engine)
+      this.#cursors.set(spec.domain, 0)
+      this.#knownFacts.set(spec.domain, new Map())
+      this.#settledHistory.set(spec.domain, [])
+    }
+
+    for (const b of options.initialBindings ?? []) {
+      const eng = this.#engines.get(b.domain)
+      if (eng) {
+        eng.bindInitial(b.topic, b.programHash, b.initialState ?? {})
+        this.#initialBindings.push({
+          domain: b.domain,
+          topic: b.topic,
+          programHash: b.programHash,
+          initialState: structuredClone(b.initialState ?? {}),
+        })
+      }
+    }
+  }
+
+  setOnline(online: boolean): void {
+    this.#online = online
+  }
+
+  get online(): boolean {
+    return this.#online
+  }
+
+  get rewrappedTotal(): number {
+    return this.#rewrappedTotal
+  }
+
+  get lastBootResponse(): BootResponse | null {
+    return this.#lastBootResponse
+  }
+
+  /** Optional custom authority predicate (e.g., gating commands on imported foreign cuts at exact committed height). */
+  setAuthorityChecker(
+    checker: (
+      principalHex: string,
+      action: string,
+      resource: string,
+      foreignImports?: Readonly<Record<string, ForeignImportCutRef>>,
+    ) => boolean,
+  ): void {
+    this.#authorityChecker = checker
+  }
+
+  getEngine(domain: string): DomainFoldEngine {
+    const eng = this.#engines.get(domain)
+    if (!eng) throw new Error(`SESSION_UNKNOWN_DOMAIN:${domain}`)
+    return eng
+  }
+
+  setGroupKey(group: string, epoch: number, key: Uint8Array): void {
+    let byEpoch = this.#groupKeys.get(group)
+    if (!byEpoch) {
+      byEpoch = new Map()
+      this.#groupKeys.set(group, byEpoch)
+    }
+    byEpoch.set(epoch, Uint8Array.from(key))
+  }
+
+  getGroupKey(group: string, epoch?: number): { readonly epoch: number; readonly key: Uint8Array } | null {
+    const byEpoch = this.#groupKeys.get(group)
+    if (!byEpoch || byEpoch.size === 0) return null
+    if (epoch !== undefined) {
+      const k = byEpoch.get(epoch)
+      return k ? { epoch, key: k } : null
+    }
+    const maxEpoch = Math.max(...byEpoch.keys())
+    return { epoch: maxEpoch, key: byEpoch.get(maxEpoch)! }
+  }
+
+  registerNotificationView(view: NotificationViewSpec, options?: { readonly active?: boolean }): void {
+    this.#notificationViews.set(view.viewHash, view)
+    if (options?.active === true || this.#activeNotificationView === null) {
+      this.#activeNotificationView = view
+    }
+  }
+
+  /** 1-RTT Boot against the host service (unauthenticated brand-new device OR returning authenticated principal). */
+  async bootFromHost(options?: {
+    readonly authenticated?: boolean
+    readonly trustedClaimers?: ReadonlySet<string>
+    readonly nowMs?: number
+  }): Promise<{
+    readonly response: BootResponse
+    readonly principalProofVerified: boolean
+    readonly unwrappedLockboxCount: number
+  }> {
+    if (!this.host) throw new Error('SESSION_NO_HOST')
+    const wantAuth = options?.authenticated ?? true
+    const authProof = wantAuth
+      ? createBootAuthProof(
+          this.identity,
+          this.logId,
+          bytesToHex(globalThis.crypto.getRandomValues(new Uint8Array(12))),
+          options?.nowMs ?? this.host.getClockMs(this.logId),
+        )
+      : undefined
+
+    const knownPositions: Record<string, number> = {}
+    for (const [d, pos] of this.#cursors.entries()) knownPositions[d] = pos
+
+    const response = await this.host.boot({
+      logId: this.logId,
+      ...(authProof !== undefined ? { authProof } : {}),
+      ...(options?.trustedClaimers !== undefined ? { trustedClaimers: options.trustedClaimers } : {}),
+      knownPositions,
+    })
+    this.#lastBootResponse = response
+
+    let principalProofVerified = false
+    if (response.authenticated && response.principalProof !== null) {
+      const verified = verifyProllyProof(response.authorityRoot, response.principalProof, {
+        expectedKey: utf8(`can:${this.identity.publicKeyHex}:read:${this.logId}`),
+        expectedKeyMode: 'hash-keyed',
+        expectedDomain: 'authority:can',
+      })
+      principalProofVerified = verified.valid && verified.kind === 'inclusion'
+    }
+
+    let unwrappedLockboxCount = 0
+    for (const lb of response.lockboxes) {
+      try {
+        const key = await openGroupLockbox({ logId: this.logId, lockbox: lb, identity: this.identity })
+        this.setGroupKey(lb.group, lb.epoch, key)
+        unwrappedLockboxCount += 1
+      } catch {
+        // Ignore lockboxes not meant for us
+      }
+    }
+
+    // Ingest delta entries returned directly in RTT #1!
+    for (const [dName, entries] of Object.entries(response.deltaEntries)) {
+      if (!this.#domainSpecs.has(dName)) continue
+      for (const entry of entries) {
+        await this.#ingestStoredEntry(dName, entry, response.domainStatements[dName])
+      }
+    }
+
+    return { response, principalProofVerified, unwrappedLockboxCount }
+  }
+
+  /** RTT #2 self-admission for a brand-new device after unauthenticated RTT #1 boot. */
+  async selfAdmit(params: {
+    readonly accountId: string
+    readonly accountRole?: 'owner' | 'admin' | 'writer' | 'reader'
+    readonly issuerHex: string
+    readonly attestationPayload: string
+    readonly issuedAtMs: number
+    readonly expiresAtMs: number
+    readonly lockboxes?: readonly GroupLockbox[]
+    readonly nowMs?: number
+  }): Promise<{
+    readonly ok: boolean
+    readonly principalProofVerified: boolean
+    readonly unwrappedLockboxCount: number
+    readonly reason?: string
+  }> {
+    if (!this.host) throw new Error('SESSION_NO_HOST')
+    const res = await this.host.selfAdmit(this.logId, {
+      deviceIdentity: this.identity,
+      accountId: params.accountId,
+      ...(params.accountRole !== undefined ? { accountRole: params.accountRole } : {}),
+      issuerHex: params.issuerHex,
+      attestationPayload: params.attestationPayload,
+      issuedAtMs: params.issuedAtMs,
+      expiresAtMs: params.expiresAtMs,
+      ...(params.lockboxes !== undefined ? { lockboxes: params.lockboxes } : {}),
+      ...(params.nowMs !== undefined ? { nowMs: params.nowMs } : {}),
+    })
+    if (!res.ok) {
+      return { ok: false, principalProofVerified: false, unwrappedLockboxCount: 0, reason: res.reason }
+    }
+    const verified = verifyProllyProof(res.authorityRoot, res.principalProof, {
+      expectedKey: utf8(`can:${this.identity.publicKeyHex}:read:${this.logId}`),
+    })
+    let unwrapped = 0
+    for (const lb of res.lockboxes) {
+      const key = await openGroupLockbox({ logId: this.logId, lockbox: lb, identity: this.identity })
+      this.setGroupKey(lb.group, lb.epoch, key)
+      unwrapped += 1
+    }
+    return {
+      ok: true,
+      principalProofVerified: verified.valid && verified.kind === 'inclusion',
+      unwrappedLockboxCount: unwrapped,
+    }
+  }
+
+  #makeAuthorityOracle(foreignImports?: Readonly<Record<string, ForeignImportCutRef>>): AuthorityOracle {
+    return {
+      can: (principalHex, action, resource) => {
+        if (this.#authorityChecker) {
+          return this.#authorityChecker(principalHex, action, resource, foreignImports)
+        }
+        return true
+      },
+      isSealed: () => false,
+      fuelBudget: () => ({ mode: 'metered', max: 1_000_000 }),
+    }
+  }
+
+  /**
+   * Offline-first authoring (§1.1, §4.8):
+   * Signs an ML-DSA-65 fact immediately with zero network I/O, evaluates locally in
+   * `DomainFoldEngine` (provisional), and queues for sync on reconnect.
+   */
+  authorCommand(params: {
+    readonly domain: string
+    readonly topic: string
+    readonly command: string
+    readonly input: unknown
+    readonly authorTimeMs?: number
+    readonly gasLimit?: number
+    readonly maxFeePerGas?: number
+    readonly target?: FactTarget
+    readonly crossLinks?: readonly CrossLogLink[]
+    readonly authoredEpoch?: number
+    readonly authoredView?: NotificationViewSpec
+    readonly overrideNoticeTags?: readonly string[]
+  }): { readonly fact: SignedFact; readonly factId: string; readonly provisionalOutcome: CommandOutcomeRecord | undefined } {
+    const spec = this.#domainSpecs.get(params.domain)
+    if (!spec) throw new Error(`SESSION_UNKNOWN_DOMAIN:${params.domain}`)
+
+    const nowMs = params.authorTimeMs ?? Date.now()
+    const currentEpoch =
+      spec.label === 'public'
+        ? undefined
+        : (params.authoredEpoch ?? this.getGroupKey(spec.label)?.epoch ?? 1)
+
+    const fact = signFact(
+      {
+        v: 3,
+        author: this.identity.publicKey,
+        authorTime: nowMs,
+        target: params.target ?? { kind: 'log', logId: this.logId },
+        label: spec.label,
+        ...(currentEpoch !== undefined ? { epoch: currentEpoch } : {}),
+        parts: [
+          {
+            kind: 'command',
+            topic: params.topic,
+            command: params.command,
+            input: params.input,
+            ...(params.gasLimit !== undefined ? { gasLimit: params.gasLimit } : {}),
+            ...(params.maxFeePerGas !== undefined ? { maxFeePerGas: params.maxFeePerGas } : {}),
+          },
+        ],
+        ...(params.crossLinks !== undefined ? { crossLinks: params.crossLinks } : {}),
+        nonce: globalThis.crypto.getRandomValues(new Uint8Array(12)),
+      },
+      this.identity.signingSeed,
+    )
+    const factId = computeFactId(fact)
+
+    this.#knownFacts.get(params.domain)!.set(factId, fact)
+    const engine = this.#engines.get(params.domain)!
+    const foreignSnapshot = Object.fromEntries(this.#latestForeignCut.entries())
+    const { outcomes } = engine.applyBatch({
+      facts: [fact],
+      authorityPosition: 0,
+      authority: this.#makeAuthorityOracle(foreignSnapshot),
+      statementTimeMs: nowMs,
+      isSettled: false,
+    })
+
+    const viewToUse = params.authoredView ?? this.#activeNotificationView ?? undefined
+    this.#pendingOutbox.push({
+      domain: params.domain,
+      fact,
+      factId,
+      ...(currentEpoch !== undefined ? { authoredEpoch: currentEpoch } : {}),
+      ...(viewToUse !== undefined ? { authoredView: viewToUse } : {}),
+      ...(params.overrideNoticeTags !== undefined ? { overrideNoticeTags: params.overrideNoticeTags } : {}),
+    })
+
+    return { fact, factId, provisionalOutcome: outcomes[0] }
+  }
+
+  /**
+   * Synchronize with host:
+   *  1. Flush pending offline outbox (with automatic honest-offline-writer rewrap retry on
+   *     `EPOCH_ROTATION_REQUIRED`!).
+   *  2. Pull sequenced catch-up entries via `pullAfter`, decrypt, and converge local fold state.
+   */
+  async syncWithHost(options?: { readonly nowMs?: number }): Promise<SessionSyncResult> {
+    if (!this.host || !this.#online) {
+      return { pulledCount: 0, pushedCount: 0, rewrappedCount: 0, rejected: [] }
+    }
+
+    let pushedCount = 0
+    let rewrappedCount = 0
+    const rejected: Array<{ factId: string; code: string; reason?: string }> = []
+
+    // 1. Flush offline outbox first so offline writes trigger rewrap retry if epoch rotated while offline
+    const remaining: PendingOutboxItem[] = []
+    while (this.#pendingOutbox.length > 0) {
+      const item = this.#pendingOutbox.shift()!
+      const spec = this.#domainSpecs.get(item.domain)!
+      const submitNowMs = options?.nowMs
+
+      if (spec.label === 'public') {
+        const res = await this.host.submitEntry(this.logId, {
+          domain: item.domain,
+          publicFact: item.fact,
+          ...(submitNowMs !== undefined ? { nowMs: submitNowMs } : {}),
+        })
+        if (res.ok) {
+          pushedCount += 1
+          this.#recordSettledCommand(item.domain, item.fact, res.statement)
+        } else {
+          rejected.push({
+            factId: item.factId,
+            code: res.code,
+            ...('reason' in res ? { reason: res.reason } : {}),
+          })
+        }
+        continue
+      }
+
+      // Encrypted group label
+      const initialEpoch = item.authoredEpoch ?? this.getGroupKey(spec.label)?.epoch ?? 1
+      const initialKey = this.getGroupKey(spec.label, initialEpoch)?.key
+      if (!initialKey) {
+        rejected.push({ factId: item.factId, code: 'MISSING_GROUP_KEY', reason: `No key for ${spec.label}@${initialEpoch}` })
+        continue
+      }
+
+      const envelope = await this.#wrapFactForEpoch(item, spec.label, initialEpoch, initialKey)
+      const firstRes = await this.host.submitEntry(this.logId, {
+        domain: item.domain,
+        encryptedEnvelope: envelope,
+        senderHex: this.identity.publicKeyHex,
+        ...(submitNowMs !== undefined ? { nowMs: submitNowMs } : {}),
+      })
+
+      if (firstRes.ok) {
+        pushedCount += 1
+        this.#recordSettledCommand(item.domain, item.fact, firstRes.statement)
+        continue
+      }
+
+      if (firstRes.code === 'EPOCH_ROTATION_REQUIRED') {
+        // Honest offline-writer automatic rewrap retry!
+        // Fetch lockbox for `firstRes.minWriteEpoch`, open new key, rewrap SAME signed fact, re-submit!
+        const lb = this.host.fetchLockbox(this.logId, spec.label, firstRes.minWriteEpoch, this.identity.publicKeyHex)
+        if (!lb) {
+          rejected.push({
+            factId: item.factId,
+            code: 'MEMBER_REMOVED_NO_KEY',
+            reason: `No lockbox for epoch ${firstRes.minWriteEpoch}`,
+          })
+          continue
+        }
+        const newKey = await openGroupLockbox({ logId: this.logId, lockbox: lb, identity: this.identity })
+        this.setGroupKey(spec.label, firstRes.minWriteEpoch, newKey)
+
+        const rewrappedEnvelope = await this.#wrapFactForEpoch(item, spec.label, firstRes.minWriteEpoch, newKey)
+        const retryRes = await this.host.submitEntry(this.logId, {
+          domain: item.domain,
+          encryptedEnvelope: rewrappedEnvelope,
+          senderHex: this.identity.publicKeyHex,
+          ...(submitNowMs !== undefined ? { nowMs: submitNowMs } : {}),
+        })
+        if (retryRes.ok) {
+          pushedCount += 1
+          rewrappedCount += 1
+          this.#rewrappedTotal += 1
+          this.#recordSettledCommand(item.domain, item.fact, retryRes.statement)
+        } else {
+          remaining.push(item)
+          rejected.push({ factId: item.factId, code: retryRes.code })
+        }
+      } else {
+        rejected.push({
+          factId: item.factId,
+          code: firstRes.code,
+          ...('reason' in firstRes ? { reason: firstRes.reason } : {}),
+        })
+      }
+    }
+    this.#pendingOutbox.push(...remaining)
+
+    // 2. Sequenced catch-up via pullAfter for every domain
+    let pulledCount = 0
+    for (const [dName] of this.#domainSpecs.entries()) {
+      const cursor = this.#cursors.get(dName) ?? 0
+      try {
+        const pulled = this.host.pullAfter(this.logId, dName, cursor, {
+          principalHex: this.identity.publicKeyHex,
+        })
+        const stmtByHeight = new Map(pulled.statements.map(s => [s.height, s]))
+        for (const entry of pulled.entries) {
+          const ingested = await this.#ingestStoredEntry(dName, entry, stmtByHeight.get(entry.statementHeight))
+          if (ingested) pulledCount += 1
+        }
+        this.#cursors.set(dName, pulled.nextPosition)
+      } catch (err) {
+        if (err instanceof Error && err.message === 'PULL_UNAUTHORIZED') {
+          rejected.push({ factId: `domain:${dName}`, code: 'PULL_UNAUTHORIZED', reason: err.message })
+        } else {
+          throw err
+        }
+      }
+    }
+
+    return { pulledCount, pushedCount, rewrappedCount, rejected }
+  }
+
+  async #wrapFactForEpoch(
+    item: PendingOutboxItem,
+    group: string,
+    epoch: number,
+    epochKey: Uint8Array,
+  ): Promise<EncryptedFactEnvelope> {
+    const hideMetadata = this.trustAxes.metadata === 'hardened'
+    const header =
+      !hideMetadata && item.authoredView !== undefined
+        ? buildSignedOuterNoticeHeader({
+            fact: item.fact,
+            group,
+            epoch,
+            epochKey,
+            view: item.authoredView,
+            signer: this.identity,
+            ...(item.overrideNoticeTags !== undefined ? { overrideTags: item.overrideNoticeTags } : {}),
+          })
+        : undefined
+    return encryptFactForGroup({
+      fact: item.fact,
+      groupKey: epochKey,
+      epoch,
+      hideMetadata,
+      ...(header !== undefined ? { outerNoticeHeader: header } : {}),
+    })
+  }
+
+  async #ingestStoredEntry(
+    domain: string,
+    entry: StoredLogEntry,
+    statement?: SettlementStatement,
+  ): Promise<boolean> {
+    const known = this.#knownFacts.get(domain)!
+    let fact: SignedFact | null = null
+    if (entry.publicFact !== undefined) {
+      fact = entry.publicFact
+    } else if (entry.encryptedEnvelope !== undefined) {
+      const env = entry.encryptedEnvelope
+      let keyInfo = this.getGroupKey(env.label, env.epoch)
+      if (!keyInfo && this.host) {
+        const lb = this.host.fetchLockbox(this.logId, env.label, env.epoch, this.identity.publicKeyHex)
+        if (lb) {
+          const opened = await openGroupLockbox({ logId: this.logId, lockbox: lb, identity: this.identity })
+          this.setGroupKey(env.label, env.epoch, opened)
+          keyInfo = { epoch: env.epoch, key: opened }
+        }
+      }
+      if (!keyInfo) return false
+      fact = await decryptFactFromGroup(env, keyInfo.key)
+    }
+    if (!fact) return false
+    const factId = computeFactId(fact)
+    const isNew = !known.has(factId)
+    known.set(factId, fact)
+    if (statement !== undefined) {
+      this.#recordSettledCommand(domain, fact, statement)
+    }
+    this.#rebuildDomainEngine(domain)
+    return isNew
+  }
+
+  #recordSettledCommand(domain: string, fact: SignedFact, statement: SettlementStatement): void {
+    const history = this.#settledHistory.get(domain)!
+    const factId = computeFactId(fact)
+    if (history.some(r => computeFactId(r.fact) === factId)) return
+    history.push({
+      height: statement.height,
+      fact,
+      statementTimeMs: statement.time,
+      links: statement.links,
+    })
+    history.sort((a, b) => a.height - b.height)
+  }
+
+  #rebuildDomainEngine(domain: string): void {
+    const spec = this.#domainSpecs.get(domain)!
+    const engine = new DomainFoldEngine({
+      domain: spec.domain,
+      label: spec.label,
+      isDefaultDomain: spec.isDefaultDomain,
+      topics: spec.topics,
+    })
+    for (const prog of this.#programs.values()) engine.registerProgram(prog)
+    for (const b of this.#initialBindings) {
+      if (b.domain === domain) {
+        engine.bindInitial(b.topic, b.programHash, b.initialState)
+      }
+    }
+
+    const settled = this.#settledHistory.get(domain) ?? []
+    const settledIds = new Set<string>()
+    for (const rec of settled) {
+      settledIds.add(computeFactId(rec.fact))
+      // Replay each settled command strictly against its exact committed `links.foreignImports` cut!
+      engine.applyBatch({
+        facts: [rec.fact],
+        authorityPosition: rec.links.authorityHeight,
+        authority: this.#makeAuthorityOracle(rec.links.foreignImports),
+        statementTimeMs: rec.statementTimeMs,
+        isSettled: true,
+        height: rec.height,
+      })
+    }
+
+    // Apply any remaining provisional (unsequenced / P2P) facts in canonical authored order
+    const known = this.#knownFacts.get(domain)!
+    const provisional = [...known.values()]
+      .filter(f => !settledIds.has(computeFactId(f)))
+      .sort(compareFactOrder)
+    if (provisional.length > 0) {
+      const latestForeign = Object.fromEntries(this.#latestForeignCut.entries())
+      engine.applyBatch({
+        facts: provisional,
+        authorityPosition: 0,
+        authority: this.#makeAuthorityOracle(latestForeign),
+        statementTimeMs: provisional[provisional.length - 1]!.authorTime ?? 0,
+        isSettled: false,
+      })
+    }
+    this.#engines.set(domain, engine)
+  }
+
+  // --- Content-Intrinsic P2P Negentropy Reconciliation (§11.1) ---
+
+  exportNegentropyItems(domain: string): readonly NegentropyItem[] {
+    const known = this.#knownFacts.get(domain)
+    if (!known) return []
+    const hideTime = this.trustAxes.metadata === 'hardened'
+    return [...known.entries()].map(([factId, fact]) => ({
+      timestamp: hideTime ? 0 : (fact.authorTime ?? 0),
+      id: factId,
+    }))
+  }
+
+  getKnownFactsByIds(domain: string, factIds: readonly string[]): readonly SignedFact[] {
+    const known = this.#knownFacts.get(domain)
+    if (!known) return []
+    const out: SignedFact[] = []
+    for (const id of factIds) {
+      const f = known.get(id)
+      if (f) out.push(f)
+    }
+    return out
+  }
+
+  ingestPeerFacts(domain: string, facts: readonly SignedFact[]): number {
+    const known = this.#knownFacts.get(domain)
+    if (!known) throw new Error(`SESSION_UNKNOWN_DOMAIN:${domain}`)
+    let added = 0
+    for (const f of facts) {
+      if (!verifySignedFact(f)) continue
+      const id = computeFactId(f)
+      if (!known.has(id)) {
+        known.set(id, f)
+        added += 1
+      }
+    }
+    if (added > 0) this.#rebuildDomainEngine(domain)
+    return added
+  }
+
+  /** Multi-round content-intrinsic Negentropy reconciliation directly between two peers (§11.1). */
+  async reconcileWithPeer(
+    peer: RedesignSession,
+    domain: string,
+  ): Promise<{ readonly rounds: number; readonly sentToPeer: number; readonly receivedFromPeer: number }> {
+    const localRec = new NegentropyReconciler(this.exportNegentropyItems(domain))
+    const peerRec = new NegentropyReconciler(peer.exportNegentropyItems(domain))
+
+    const localNeeds = new Set<string>()
+    const peerNeeds = new Set<string>()
+    let msg: NegentropyMessage | null = localRec.initiate()
+    let rounds = 0
+    let turn: 'peer' | 'local' = 'peer'
+
+    while (msg !== null && rounds < 32) {
+      rounds += 1
+      if (turn === 'peer') {
+        const res = peerRec.reconcile(msg)
+        for (const id of res.haveIds) localNeeds.add(id)
+        for (const id of res.needIds) peerNeeds.add(id)
+        msg = res.nextMessage
+        turn = 'local'
+      } else {
+        const res = localRec.reconcile(msg)
+        for (const id of res.haveIds) peerNeeds.add(id)
+        for (const id of res.needIds) localNeeds.add(id)
+        msg = res.nextMessage
+        turn = 'peer'
+      }
+    }
+
+    const toSend = this.getKnownFactsByIds(domain, [...peerNeeds])
+    const toReceive = peer.getKnownFactsByIds(domain, [...localNeeds])
+    const sentToPeer = peer.ingestPeerFacts(domain, toSend)
+    const receivedFromPeer = this.ingestPeerFacts(domain, toReceive)
+    return { rounds, sentToPeer, receivedFromPeer }
+  }
+
+  /** Reconcile unsequenced set with `RedesignHostService.reconcileUnsequenced` using content-intrinsic keys. */
+  async reconcileWithHost(
+    domain: string,
+  ): Promise<{ readonly rounds: number; readonly downloaded: number; readonly hostMissingIds: readonly string[] }> {
+    if (!this.host) throw new Error('SESSION_NO_HOST')
+    const localRec = new NegentropyReconciler(this.exportNegentropyItems(domain))
+    let msg: NegentropyMessage | null = localRec.initiate()
+    const needFromHost = new Set<string>()
+    const hostNeeds = new Set<string>()
+    let rounds = 0
+
+    while (msg !== null && rounds < 32) {
+      rounds += 1
+      const hostRes = this.host.reconcileUnsequenced(this.logId, domain, msg)
+      for (const id of hostRes.haveIds) needFromHost.add(id)
+      for (const id of hostRes.needIds) hostNeeds.add(id)
+      if (hostRes.nextMessage === null) break
+      const localRes = localRec.reconcile(hostRes.nextMessage)
+      for (const id of localRes.needIds) needFromHost.add(id)
+      for (const id of localRes.haveIds) hostNeeds.add(id)
+      msg = localRes.nextMessage
+    }
+
+    const missingEntries = this.host.getEntriesByFactIds(this.logId, domain, [...needFromHost])
+    let downloaded = 0
+    for (const entry of missingEntries) {
+      if (await this.#ingestStoredEntry(domain, entry)) downloaded += 1
+    }
+    return { rounds, downloaded, hostMissingIds: [...hostNeeds] }
+  }
+
+  // --- Notifications: Subscribe, Epoch-Rotation Re-Register, View-Pinned Verification (§9) ---
+
+  subscribeNotices(params: {
+    readonly group: string
+    readonly selectors: readonly string[]
+    readonly layer1Wakeups?: boolean
+  }): NoticeSubscription {
+    if (!this.host) throw new Error('SESSION_NO_HOST')
+    const keyInfo = this.getGroupKey(params.group)
+    const opaqueTags =
+      keyInfo !== null && this.trustAxes.metadata !== 'hardened'
+        ? params.selectors.map(s => computeOpaqueNoticeTag(deriveNotifyKey(keyInfo.key, params.group, keyInfo.epoch), s))
+        : []
+    const existing = this.#subscriptionsByGroup.get(params.group)
+    if (existing !== undefined) {
+      this.host.updateSubscriptionTags(this.logId, existing.subscriptionId, opaqueTags)
+      this.#subscriptionsByGroup.set(params.group, {
+        subscriptionId: existing.subscriptionId,
+        selectors: [...params.selectors],
+        layer1Wakeups: params.layer1Wakeups ?? existing.layer1Wakeups,
+      })
+      return {
+        subscriptionId: existing.subscriptionId,
+        logId: this.logId,
+        subscriberHex: this.identity.publicKeyHex,
+        group: params.group,
+        opaqueTags: this.trustAxes.metadata === 'hardened' ? [] : [...new Set(opaqueTags)].sort(),
+        layer1Wakeups: params.layer1Wakeups ?? existing.layer1Wakeups,
+      }
+    }
+    const sub = this.host.registerSubscription({
+      logId: this.logId,
+      subscriberHex: this.identity.publicKeyHex,
+      group: params.group,
+      opaqueTags,
+      ...(params.layer1Wakeups !== undefined ? { layer1Wakeups: params.layer1Wakeups } : {}),
+    })
+    this.#subscriptionsByGroup.set(params.group, {
+      subscriptionId: sub.subscriptionId,
+      selectors: [...params.selectors],
+      layer1Wakeups: sub.layer1Wakeups,
+    })
+    return sub
+  }
+
+  /**
+   * Poll pending notices from the host:
+   *  - On Layer-1 `epoch_rotation` wakeup: fetches the new epoch key lockbox and automatically
+   *    re-registers Layer-2 opaque tags derived from the new epoch key!
+   *  - On Layer-2 `opaque_tag` notice: decrypts the fact and verifies tags against the EXACT
+   *    pinned `viewHash` named in the outer notice header (so honest offline senders using an
+   *    older notification view version before an upgrade are NEVER falsely flagged, while forged
+   *    tags are flagged via `reportBadNotice` / `confirmBadNotice`!).
+   */
+  async pollAndVerifyNotices(options?: { readonly domain?: string; readonly confirmExisting?: boolean }): Promise<ProcessedNoticeReport> {
+    if (!this.host) throw new Error('SESSION_NO_HOST')
+    const notices = this.host.deliverNotices(this.identity.publicKeyHex, { logId: this.logId, consume: true })
+    const targetDomain = options?.domain ?? [...this.#domainSpecs.keys()][0]!
+
+    let epochRotationsHandled = 0
+    const acceptedNotices: Array<{ factHash: string; viewHash: string; matchedTags: readonly string[] }> = []
+    const flaggedBadNotices: Array<{ factHash: string; senderHex: string; viewHash: string }> = []
+    const layer1Positions: number[] = []
+
+    for (const notice of notices) {
+      if (notice.layer === 1) {
+        if (notice.kind === 'epoch_rotation' && notice.newEpoch !== undefined) {
+          // Wake up, sync new epoch key, and re-register opaque tags for the new epoch!
+          const lb = this.host.fetchLockbox(this.logId, notice.group, notice.newEpoch, this.identity.publicKeyHex)
+          if (lb) {
+            const newKey = await openGroupLockbox({ logId: this.logId, lockbox: lb, identity: this.identity })
+            this.setGroupKey(notice.group, notice.newEpoch, newKey)
+            const subMeta = this.#subscriptionsByGroup.get(notice.group)
+            if (subMeta && this.trustAxes.metadata !== 'hardened') {
+              const notifyKey = deriveNotifyKey(newKey, notice.group, notice.newEpoch)
+              const refreshedTags = subMeta.selectors.map(s => computeOpaqueNoticeTag(notifyKey, s))
+              this.host.updateSubscriptionTags(this.logId, subMeta.subscriptionId, refreshedTags)
+            }
+            epochRotationsHandled += 1
+          }
+        } else {
+          layer1Positions.push(notice.position)
+        }
+        continue
+      }
+
+      // Layer-2 opaque_tag verification against pinned `notice.viewHash`!
+      const entries = this.host.getEntriesByFactIds(this.logId, targetDomain, [notice.factHash])
+      const entry = entries[0]
+      if (!entry) continue
+
+      let fact: SignedFact | null = null
+      let header: OuterNoticeHeader | undefined
+      if (entry.encryptedEnvelope !== undefined) {
+        header = entry.encryptedEnvelope.outerNoticeHeader
+        let keyInfo = this.getGroupKey(notice.group, notice.epoch)
+        if (!keyInfo) {
+          const lb = this.host.fetchLockbox(this.logId, notice.group, notice.epoch, this.identity.publicKeyHex)
+          if (lb) {
+            const k = await openGroupLockbox({ logId: this.logId, lockbox: lb, identity: this.identity })
+            this.setGroupKey(notice.group, notice.epoch, k)
+            keyInfo = { epoch: notice.epoch, key: k }
+          }
+        }
+        if (keyInfo) {
+          fact = await decryptFactFromGroup(entry.encryptedEnvelope, keyInfo.key)
+        }
+      } else if (entry.publicFact !== undefined) {
+        fact = entry.publicFact
+        header = entry.publicFact.outerNoticeHeader
+      }
+
+      if (!fact || !header) continue
+      const pinnedView = this.#notificationViews.get(header.viewHash)
+      const keyInfo = this.getGroupKey(notice.group, header.epoch)
+      if (!pinnedView || !keyInfo) continue
+
+      const notifyKey = deriveNotifyKey(keyInfo.key, notice.group, header.epoch)
+      const expectedTags = [
+        ...new Set(pinnedView.extractSelectors(fact).map(s => computeOpaqueNoticeTag(notifyKey, s))),
+      ].sort()
+      const actualTags = [...header.tags].sort()
+      const matches =
+        expectedTags.length === actualTags.length &&
+        expectedTags.every((t, idx) => t === actualTags[idx])
+
+      if (matches) {
+        acceptedNotices.push({
+          factHash: notice.factHash,
+          viewHash: header.viewHash,
+          matchedTags: notice.matchedTags,
+        })
+      } else {
+        flaggedBadNotices.push({
+          factHash: notice.factHash,
+          senderHex: notice.senderHex,
+          viewHash: header.viewHash,
+        })
+        if (options?.confirmExisting) {
+          await this.host.confirmBadNotice(this.logId, {
+            group: notice.group,
+            senderHex: notice.senderHex,
+            factHash: notice.factHash,
+            confirmerHex: this.identity.publicKeyHex,
+          })
+        } else {
+          await this.host.reportBadNotice(this.logId, {
+            group: notice.group,
+            senderHex: notice.senderHex,
+            factHash: notice.factHash,
+            reporterHex: this.identity.publicKeyHex,
+            viewHash: header.viewHash,
+          })
+        }
+      }
+    }
+
+    return {
+      epochRotationsHandled,
+      acceptedNotices,
+      flaggedBadNotices,
+      layer1Positions,
+    }
+  }
+
+  // --- Cross-Log Export/Import Push Delivery with Exact Committed Dependency Cuts (§8.2) ---
+
+  subscribeToForeignExport(params: {
+    readonly sourceHost: RedesignHostService
+    readonly sourceLogId: string
+    readonly sourceDomain: string
+    readonly viewName: string
+    readonly localAlias: string
+    readonly trustedClaimers?: ReadonlySet<string>
+  }): ForeignExportSubscription {
+    const sub = params.sourceHost.registerSubscription({
+      logId: params.sourceLogId,
+      subscriberHex: this.identity.publicKeyHex,
+      group: `export:${params.viewName}`,
+      opaqueTags: [],
+      layer1Wakeups: true,
+    })
+    const record: ForeignExportSubscription = {
+      sourceHost: params.sourceHost,
+      sourceLogId: params.sourceLogId,
+      sourceDomain: params.sourceDomain,
+      viewName: params.viewName,
+      localAlias: params.localAlias,
+      ...(params.trustedClaimers !== undefined ? { trustedClaimers: params.trustedClaimers } : {}),
+      subscriptionId: sub.subscriptionId,
+    }
+    this.#foreignSubscriptions.set(params.localAlias, record)
+    return record
+  }
+
+  /**
+   * Process a push wakeup from a subscribed source log export:
+   *  - Consumes push wakeup from `sourceHost` (or reads latest settled cut),
+   *  - Fetches selective-disclosure `ProllyProof` for `lookupKey`,
+   *  - Verifies claim signature + pure-JS `verifyProllyProof`,
+   *  - Commits ordered activation into target log's `links.foreignImports[localAlias]`.
+   */
+  async processForeignExportPush(
+    localAlias: string,
+    lookupKey: Uint8Array,
+    options?: { readonly expectedValue?: Uint8Array },
+  ): Promise<ForeignImportActivationResult> {
+    if (!this.host) throw new Error('SESSION_NO_HOST')
+    const sub = this.#foreignSubscriptions.get(localAlias)
+    if (!sub) throw new Error(`FOREIGN_SUBSCRIPTION_NOT_FOUND:${localAlias}`)
+
+    const wakeups = sub.sourceHost.deliverNotices(this.identity.publicKeyHex, {
+      logId: sub.sourceLogId,
+      consume: true,
+    })
+    const latestPos = wakeups.length > 0 ? wakeups[wakeups.length - 1]!.position : undefined
+
+    const bundle = await sub.sourceHost.proveExportedViewLookup(
+      sub.sourceLogId,
+      sub.viewName,
+      lookupKey,
+      latestPos,
+    )
+
+    if (!verifyClaimSignature(bundle.claim)) {
+      throw new Error('FOREIGN_IMPORT_CLAIM_SIGNATURE_INVALID')
+    }
+    if (sub.trustedClaimers && !sub.trustedClaimers.has(bytesToHex(bundle.claim.signer))) {
+      throw new Error('FOREIGN_IMPORT_UNTRUSTED_CLAIMER')
+    }
+    const verified = verifyProllyProof(bundle.viewRoot, bundle.proof, {
+      expectedKey: lookupKey,
+      expectedDomain: `export:${sub.viewName}`,
+    })
+    if (!verified.valid) {
+      throw new Error(`FOREIGN_IMPORT_PROOF_INVALID:${verified.reason ?? 'unknown'}`)
+    }
+
+    const keyIncluded =
+      bundle.proof.kind === 'inclusion' &&
+      (options?.expectedValue === undefined || equalBytes(bundle.proof.value, options.expectedValue))
+
+    const keyHex = bytesToHex(lookupKey)
+    this.#verifiedForeignLookups.set(`${localAlias}@${bundle.height}:${keyHex}`, keyIncluded)
+    this.#latestForeignCut.set(localAlias, {
+      height: bundle.height,
+      statementHash: bundle.statementHash,
+      root: bundle.viewRoot,
+    })
+
+    const targetStmt = await this.host.activateForeignImport(this.logId, {
+      alias: localAlias,
+      sourceLogId: sub.sourceLogId,
+      height: bundle.height,
+      statementHash: bundle.statementHash,
+      root: bundle.viewRoot,
+    })
+
+    return {
+      localAlias,
+      sourceHeight: bundle.height,
+      sourceViewRoot: bundle.viewRoot,
+      keyIncluded,
+      targetAuthorityHeight: targetStmt.height,
+      targetStatementHash: computeStatementHash(targetStmt),
+    }
+  }
+
+  /** Query whether `lookupKey` was verified included at a specific committed foreign cut! */
+  isForeignKeyIncludedAtCut(
+    localAlias: string,
+    foreignImports: Readonly<Record<string, ForeignImportCutRef>> | undefined,
+    lookupKey: Uint8Array,
+  ): boolean {
+    const cut = foreignImports?.[localAlias]
+    if (!cut) return false
+    return this.#verifiedForeignLookups.get(`${localAlias}@${cut.height}:${bytesToHex(lookupKey)}`) === true
+  }
+
+  /**
+   * Replay the settled prefix up to `maxHeight` strictly against each settled height's
+   * exact committed `links.foreignImports` cut (§4.4, §8.2).
+   * Guarantees a later source revocation NEVER retroactively rewrites an earlier settled prefix!
+   */
+  replaySettledPrefix(
+    domain: string,
+    maxHeight?: number,
+  ): {
+    readonly outcomes: readonly CommandOutcomeRecord[]
+    readonly stateRoot: string
+    readonly topicStates: Readonly<Record<string, unknown>>
+  } {
+    const spec = this.#domainSpecs.get(domain)!
+    const engine = new DomainFoldEngine({
+      domain: spec.domain,
+      label: spec.label,
+      isDefaultDomain: spec.isDefaultDomain,
+      topics: spec.topics,
+    })
+    for (const prog of this.#programs.values()) engine.registerProgram(prog)
+    for (const b of this.#initialBindings) {
+      if (b.domain === domain) engine.bindInitial(b.topic, b.programHash, b.initialState)
+    }
+
+    const allOutcomes: CommandOutcomeRecord[] = []
+    const settled = this.#settledHistory.get(domain) ?? []
+    for (const rec of settled) {
+      if (maxHeight !== undefined && rec.height > maxHeight) break
+      const { outcomes } = engine.applyBatch({
+        facts: [rec.fact],
+        authorityPosition: rec.links.authorityHeight,
+        authority: this.#makeAuthorityOracle(rec.links.foreignImports),
+        statementTimeMs: rec.statementTimeMs,
+        isSettled: true,
+        height: rec.height,
+      })
+      allOutcomes.push(...outcomes)
+    }
+
+    const topicStates: Record<string, unknown> = {}
+    for (const t of spec.topics) {
+      topicStates[t] = engine.getTopicState(t)
+    }
+    return {
+      outcomes: allOutcomes,
+      stateRoot: engine.computeStateRoot(),
+      topicStates,
+    }
+  }
+
+  // --- Unified Fork Primitive (§8.4): `local` provisional cut AND `settled` full-history / clean-fork ---
+
+  async fork(options: SessionForkOptions): Promise<SessionForkResult> {
+    const domainName = options.domain ?? [...this.#domainSpecs.keys()][0]!
+    const spec = this.#domainSpecs.get(domainName)
+    if (!spec) throw new Error(`SESSION_UNKNOWN_DOMAIN:${domainName}`)
+
+    // 1. Exact local provisional cut (offline `simulate` / `forkSql`, works with zero host or no contract!)
+    if (options.baseCut === 'local') {
+      const currentEngine = this.#engines.get(domainName)!
+      const { engine, descriptor } = currentEngine.fork({
+        parentLogId: this.logId,
+        scope: options.scope,
+        lifetime: options.lifetime,
+        baseCut: 'local',
+        following: options.following,
+      })
+      return { engine, descriptor }
+    }
+
+    // 2. Settled cut fork (`full-history` O(1) inherited-epoch OR `clean-fork` disclosure-scoped reconstruction)
+    const forkMode = options.forkMode ?? 'full-history'
+    const settledPrefix = this.replaySettledPrefix(domainName)
+    const settledRecords = this.#settledHistory.get(domainName) ?? []
+    const parentHeight = settledRecords.length > 0 ? settledRecords[settledRecords.length - 1]!.height : 0
+
+    // Rebuild an isolated settled engine for the fork
+    const settledEngine = new DomainFoldEngine({
+      domain: spec.domain,
+      label: spec.label,
+      isDefaultDomain: spec.isDefaultDomain,
+      topics: spec.topics,
+    })
+    for (const prog of this.#programs.values()) settledEngine.registerProgram(prog)
+    for (const b of this.#initialBindings) {
+      if (b.domain === domainName) settledEngine.bindInitial(b.topic, b.programHash, settledPrefix.topicStates[b.topic])
+    }
+
+    let cleanForkResult: CleanForkReconstructionResult | undefined
+    let bootstrapDerivationHash: string
+    // O(1) full-history forks reuse the parent's published checkpoint CAS root directly (zero state copy!)
+    const latestParentCp = this.host ? this.host.getLatestCheckpoint(this.logId, domainName) : null
+    let sharedStateRoot = latestParentCp !== null ? latestParentCp.stateRoot : settledPrefix.stateRoot
+
+    if (forkMode === 'clean-fork' && options.cleanForkSql !== undefined) {
+      cleanForkResult = reconstructCleanForkDb({
+        driver: options.cleanForkSql.driver,
+        cas: options.cleanForkSql.cas,
+        sourceDbRoot: options.cleanForkSql.sourceDbRoot,
+        ...(options.cleanForkSql.permittedTables !== undefined
+          ? { permittedTables: options.cleanForkSql.permittedTables }
+          : {}),
+        ...(options.cleanForkSql.permittedContentRefs !== undefined
+          ? { permittedContentRefs: options.cleanForkSql.permittedContentRefs }
+          : {}),
+      })
+      sharedStateRoot = cleanForkResult.cleanDbRoot
+      bootstrapDerivationHash = computeCleanForkDerivationHash(
+        options.cleanForkSql.sourceDbRoot,
+        cleanForkResult.tablesReconstructed,
+      )
+    } else {
+      const drv: DerivationRecord = {
+        v: 3,
+        format: 'chronolog-drv/v3',
+        kind: 'fork-bootstrap',
+        fnHash: bytesToHex(sha256Sync(utf8('chronolog/fork-bootstrap/v3'))),
+        inputs: { parentLogId: this.logId, parentStateRoot: sharedStateRoot },
+        params: { parentHeight, forkMode },
+        limits: { maxFuel: 5_000_000 },
+      }
+      bootstrapDerivationHash = computeDerivationHash(drv)
+    }
+
+    // Inherit parent epoch keys for O(1) full-history private forks (never for clean forks!)
+    const inheritedGroupKeys = new Map<string, Map<number, Uint8Array>>()
+    if (forkMode === 'full-history') {
+      for (const [g, byEpoch] of this.#groupKeys.entries()) {
+        const copy = new Map<number, Uint8Array>()
+        for (const [ep, key] of byEpoch.entries()) copy.set(ep, Uint8Array.from(key))
+        inheritedGroupKeys.set(g, copy)
+      }
+    }
+
+    let childGenesis: RedesignLogGenesis | undefined
+    if (this.host && (options.lifetime === 'persistent' || options.lifetime === 'ephemeral')) {
+      childGenesis = await this.host.createLog({
+        creator: this.identity,
+        domains: [...this.#domainSpecs.values()],
+        origin: {
+          parentLogId: this.logId,
+          parentHeight,
+          bootstrapDerivationHash,
+          forkMode,
+          ...(forkMode === 'full-history' ? { inheritedGroups: [...inheritedGroupKeys.keys()] } : {}),
+        },
+      })
+      // Retention follows references, not logs (§8.4): child retains the shared root under its own childLogId!
+      this.host.retainRoot(
+        childGenesis.logId,
+        sharedStateRoot,
+        cleanForkResult ? cleanForkResult.permittedClosureRoots : undefined,
+      )
+    }
+
+    const descriptor: ForkDescriptor = {
+      scope: options.scope,
+      lifetime: options.lifetime,
+      baseCut: 'settled',
+      parentLogId: this.logId,
+      parentHeight,
+      provisional: false,
+      following: options.following,
+      stateRoot: sharedStateRoot,
+    }
+
+    return {
+      descriptor,
+      engine: settledEngine,
+      ...(childGenesis !== undefined ? { childLogId: childGenesis.logId, childGenesis } : {}),
+      ...(forkMode === 'full-history' ? { inheritedGroupKeys } : {}),
+      ...(cleanForkResult !== undefined ? { cleanForkResult } : {}),
+    }
+  }
+}
