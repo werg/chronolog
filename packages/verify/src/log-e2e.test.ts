@@ -1000,7 +1000,9 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
     const c7 = await session.authorCommand({ domain: 'app', topic: 'quotas', command: 'consume', input: { cost: 2 }, authorTimeMs: 61_000 })
     clock.set(61_000)
     const s7 = await session.syncWithHost()
-    expect(s7.pushedCount).toBe(1)
+    // The write the window refused stayed queued and goes out now too (the fold refuses it: the
+    // token bucket at its author time is empty)
+    expect(s7.pushedCount).toBe(2)
     expect(s7.rejected).toHaveLength(0)
     expect(session.getEngine('app').getOutcome(c7.factId, 0)?.status).toBe('accepted')
   })

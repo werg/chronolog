@@ -111,6 +111,7 @@ import {
 } from './datalog-authority.js'
 import { LogAuthorityView, authorityGenesisAtEpoch, authorityViewEntries } from './log-authority-view.js'
 import { ModulePrograms, type ModuleProgram } from './log-programs.js'
+import { LogSessionStore } from './log-session-store.js'
 import type { ReducerSandbox } from '@chronolog/materializer'
 import type {
   AuthorityRegistersRecord,
@@ -3972,6 +3973,11 @@ export interface LogSessionOptions {
    * given here run.
    */
   readonly modules?: { readonly cas: ContentAddressedStore; readonly sandbox: ReducerSandbox; readonly maxMemoryBytes?: number }
+  /**
+   * The device's local store: the session keeps its facts, settlements, cursors, outbox, authority
+   * and keys there, and `LogSession.open` restores them, so it authors offline and survives reloads.
+   */
+  readonly store?: BytesStore
 }
 
 export interface SessionSyncResult {
@@ -4039,6 +4045,9 @@ export interface SessionForkResult {
   readonly cleanForkResult?: CleanForkReconstructionResult
 }
 
+/** Refusals a later sync may get past: the item stays in the outbox. */
+const RETRYABLE_SUBMIT_CODES: ReadonlySet<string> = new Set(['RATE_LIMITED', 'INGRESS_RATE_LIMITED', 'LOG_FROZEN_FOR_HANDOVER', 'LOG_HANDED_OVER', 'EPOCH_ROTATION_REQUIRED'])
+
 interface PendingOutboxItem {
   readonly domain: string
   readonly fact: SignedFact
@@ -4049,6 +4058,8 @@ interface PendingOutboxItem {
   readonly authoredView?: NotificationViewSpec
   /** Optional override tags (for testing forged/bad notice detection). */
   readonly overrideNoticeTags?: readonly string[]
+  /** Its key in the session's store, when it has one. */
+  readonly seq?: number
 }
 
 interface SettledCommandRecord {
@@ -4108,12 +4119,14 @@ export class LogSession {
   #authorityView: LogAuthorityView | null = null
   #takeovers: readonly SequencerTakeover[] = []
   readonly #modulePrograms: ModulePrograms | null
+  readonly #store: LogSessionStore | null
 
   constructor(options: LogSessionOptions) {
     this.logId = options.logId
     this.identity = options.identity
     this.host = options.host ?? null
     this.#now = options.now ?? Date.now
+    this.#store = options.store === undefined ? null : new LogSessionStore(options.store, options.logId)
     this.#modulePrograms = options.modules === undefined ? null : new ModulePrograms({
       logId: options.logId,
       cas: options.modules.cas,
@@ -4157,6 +4170,68 @@ export class LogSession {
         })
       }
     }
+  }
+
+  /** A session that first restores what its store holds (facts, outbox, authority, keys). */
+  static async open(options: LogSessionOptions): Promise<LogSession> {
+    const session = new LogSession(options)
+    await session.#restore()
+    return session
+  }
+
+  async #restore(): Promise<void> {
+    const loaded = await this.#store?.load()
+    if (loaded === undefined || loaded === null) return
+    const genesis = loaded.genesis as DomainLogGenesis
+    if (genesis.logId !== this.logId || computeGenesisLogId(genesis) !== this.logId) throw new Error('SESSION_STORE_GENESIS_MISMATCH')
+    this.#genesis = genesis
+    this.#takeovers = loaded.takeovers
+    for (const k of loaded.groupKeys) {
+      if (k.pseudonymSeed !== undefined) this.#pseudonymSeeds.set(`${k.group}@${k.epoch}`, k.pseudonymSeed)
+      let byEpoch = this.#groupKeys.get(k.group)
+      if (!byEpoch) this.#groupKeys.set(k.group, (byEpoch = new Map<number, Uint8Array>()))
+      byEpoch.set(k.epoch, k.key)
+    }
+    if (loaded.authority.length > 0 || loaded.authorityCursor > 0) {
+      this.#ensureAuthorityView(genesis).ingest(loaded.authority)
+      this.#authorityCursor = loaded.authorityCursor
+    }
+    for (const [domain, facts] of loaded.facts) {
+      const known = this.#knownFacts.get(domain)
+      if (known === undefined) continue
+      const settled = loaded.settlements.get(domain)
+      const history = this.#settledHistory.get(domain)!
+      const ids = this.#settledFactIds.get(domain)!
+      for (const [factId, fact] of facts) {
+        known.set(factId, fact)
+        const st = settled?.get(factId)
+        if (st === undefined) continue
+        ids.add(factId)
+        history.push({ height: st.height, position: st.position, factId, fact, statementTimeMs: st.statementTimeMs, links: st.links })
+      }
+      history.sort((a, b) => a.height - b.height || a.position - b.position)
+    }
+    for (const [domain, position] of loaded.cursors) if (this.#cursors.has(domain)) this.#cursors.set(domain, position)
+    for (const item of loaded.outbox) {
+      this.#pendingOutbox.push({
+        domain: item.domain,
+        fact: item.fact,
+        factId: item.factId,
+        seq: item.seq,
+        ...(item.authoredEpoch !== undefined ? { authoredEpoch: item.authoredEpoch } : {}),
+      })
+    }
+    for (const domain of this.#domainSpecs.keys()) await this.#rebuildDomainEngine(domain)
+  }
+
+  /** Resolve once the session's local writes are durable. */
+  async flush(): Promise<void> {
+    await this.#store?.flush()
+  }
+
+  #setCursor(domain: string, position: number): void {
+    this.#cursors.set(domain, position)
+    this.#store?.putCursor(domain, position)
   }
 
   setOnline(online: boolean): void {
@@ -4227,12 +4302,16 @@ export class LogSession {
     let added = 0
     for (;;) {
       const pulled = await this.host.pullAfter(this.logId, AUTHORITY_DOMAIN, this.#authorityCursor)
+      if (pulled.takeovers.length !== this.#takeovers.length) this.#store?.putTakeovers(pulled.takeovers)
       this.#takeovers = pulled.takeovers
       const settling = await this.#settlingStatements(AUTHORITY_DOMAIN, pulled.entries, pulled.statements, pulled.takeovers)
       const unsettled = pulled.entries.find(e => !settling.has(e.statementHeight))
       if (unsettled !== undefined) throw new Error(`PULL_STATEMENT_INVALID:${AUTHORITY_DOMAIN}@${unsettled.position}`)
-      added += view.ingest(authorityViewEntries(pulled.entries, settling, computeFactId))
+      const entries = authorityViewEntries(pulled.entries, settling, computeFactId)
+      for (const e of entries) if (!view.has(e.factId)) this.#store?.putAuthorityEntry(e)
+      added += view.ingest(entries)
       this.#authorityCursor = pulled.nextPosition
+      if (pulled.entries.length > 0) this.#store?.putAuthorityCursor(pulled.nextPosition)
       if (pulled.more !== true || pulled.entries.length === 0) break
     }
     return added
@@ -4416,6 +4495,7 @@ export class LogSession {
       this.#groupKeys.set(group, byEpoch)
     }
     byEpoch.set(epoch, Uint8Array.from(key))
+    this.#store?.putGroupKey(group, epoch, key, this.#pseudonymSeeds.get(`${group}@${epoch}`))
   }
 
   getGroupKey(group: string, epoch?: number): { readonly epoch: number; readonly key: Uint8Array } | null {
@@ -4517,7 +4597,7 @@ export class LogSession {
       const cursor = this.#cursors.get(dName) ?? 0
       const firstUnsettled = entries.find(e => !settling.has(e.statementHeight))
       const reached = firstUnsettled !== undefined ? firstUnsettled.position - 1 : entries[entries.length - 1]!.position
-      if ((response.deltaAfter?.[dName] ?? Infinity) <= cursor && reached > cursor) this.#cursors.set(dName, reached)
+      if ((response.deltaAfter?.[dName] ?? Infinity) <= cursor && reached > cursor) this.#setCursor(dName, reached)
       for (const entry of settled) await this.#ingestStoredEntry(dName, entry, settling.get(entry.statementHeight), true)
       await this.#rebuildDomainEngine(dName)
     }
@@ -4597,6 +4677,7 @@ export class LogSession {
     const genesis = this.#lastBootResponse?.genesis ?? (await this.host!.genesisOf(this.logId))
     if (genesis.logId !== this.logId || computeGenesisLogId(genesis) !== this.logId) throw new Error('SESSION_GENESIS_MISMATCH')
     this.#genesis = genesis
+    this.#store?.putGenesis(genesis)
     return genesis
   }
 
@@ -4732,7 +4813,17 @@ export class LogSession {
     })
 
     const viewToUse = params.authoredView ?? this.#activeNotificationView ?? undefined
+    this.#store?.putFact(params.domain, factId, fact)
+    const seq = this.#store?.putOutbox({
+      domain: params.domain,
+      factId,
+      fact,
+      ...(currentEpoch !== undefined ? { authoredEpoch: currentEpoch } : {}),
+    })
+    // The write is durable before it is acknowledged
+    await this.#store?.flush()
     this.#pendingOutbox.push({
+      ...(seq !== undefined ? { seq } : {}),
       domain: params.domain,
       fact,
       factId,
@@ -4761,15 +4852,21 @@ export class LogSession {
 
     // 1. Flush offline outbox first so offline writes trigger rewrap retry if epoch rotated while offline
     // Each domain's items go in order, a batch (one statement) at a time
-    const remaining: PendingOutboxItem[] = []
+    // An item leaves the outbox once it settled or the service refused it for good; anything else
+    // (no key yet, a failed request, an error part-way) stays for the next sync, in order
+    const taken = this.#pendingOutbox.splice(0)
+    const done = new Set<PendingOutboxItem>()
     const byDomain = new Map<string, PendingOutboxItem[]>()
-    for (const item of this.#pendingOutbox.splice(0)) {
+    for (const item of taken) {
       const list = byDomain.get(item.domain) ?? []
       list.push(item)
       byDomain.set(item.domain, list)
     }
-    const reject = (item: PendingOutboxItem, res: SubmitEntryResult & { ok: false }) =>
+    const reject = (item: PendingOutboxItem, res: SubmitEntryResult & { ok: false }) => {
       rejected.push({ factId: item.factId, code: res.code, ...('reason' in res ? { reason: res.reason } : {}) })
+      if (!RETRYABLE_SUBMIT_CODES.has(res.code)) done.add(item)
+    }
+    try {
     for (const [domain, items] of byDomain) {
       const spec = this.#domainSpecs.get(domain)!
       for (let at = 0; at < items.length; ) {
@@ -4802,6 +4899,7 @@ export class LogSession {
           const item = chunk[i]!.item
           if (res.ok) {
             pushedCount += 1
+            done.add(item)
             this.#recordSettledCommand(domain, item.fact, res.statement, item.factId, res.entry.position)
             continue
           }
@@ -4813,6 +4911,7 @@ export class LogSession {
           const lb = await this.host.fetchLockbox(this.logId, spec.label, res.minWriteEpoch, this.identity.publicKeyHex)
           if (!lb) {
             rejected.push({ factId: item.factId, code: 'MEMBER_REMOVED_NO_KEY', reason: `No lockbox for epoch ${res.minWriteEpoch}` })
+            done.add(item)
             continue
           }
           const newKey = await this.#openLockbox(lb, spec.label, res.minWriteEpoch)
@@ -4822,17 +4921,20 @@ export class LogSession {
           })
           if (retry.ok) {
             pushedCount += 1
+            done.add(item)
             rewrappedCount += 1
             this.#rewrappedTotal += 1
             this.#recordSettledCommand(domain, item.fact, retry.statement, item.factId, retry.entry.position)
           } else {
-            remaining.push(item)
             rejected.push({ factId: item.factId, code: retry.code })
           }
         }
       }
     }
-    this.#pendingOutbox.push(...remaining)
+    } finally {
+      this.#pendingOutbox.unshift(...taken.filter(item => !done.has(item)))
+      for (const item of done) if (item.seq !== undefined) this.#store?.deleteOutbox(item.seq)
+    }
 
     // 2. The authority first (commands fold under the authority heights they link), then every domain
     await this.#pullAuthority()
@@ -4866,7 +4968,7 @@ export class LogSession {
             if (ingested) pulledCount += 1
             domainTouched = true
           }
-          this.#cursors.set(dName, pulled.nextPosition)
+          if (pulled.nextPosition !== this.#cursors.get(dName)) this.#setCursor(dName, pulled.nextPosition)
           if (pulled.more !== true || pulled.entries.length === 0) break
         }
       } catch (err) {
@@ -4880,6 +4982,7 @@ export class LogSession {
       }
     }
 
+    await this.#store?.flush()
     return { pulledCount, pushedCount, rewrappedCount, rejected }
   }
 
@@ -4948,6 +5051,7 @@ export class LogSession {
     const factId = entry.publicFact !== undefined && entry.factId ? entry.factId : computeFactId(fact)
     const isNew = !known.has(factId)
     known.set(factId, fact)
+    if (isNew) this.#store?.putFact(domain, factId, fact)
     if (statement !== undefined) {
       this.#recordSettledCommand(domain, fact, statement, factId, entry.position)
     }
@@ -4969,6 +5073,12 @@ export class LogSession {
     const factId = knownFactId ?? computeFactId(fact)
     if (idSet.has(factId)) return
     idSet.add(factId)
+    this.#store?.putSettlement(domain, factId, {
+      height: statement.height,
+      position: position ?? statement.to,
+      statementTimeMs: statement.time,
+      links: statement.links,
+    })
     // A statement settles a batch: within it, entries go in position order
     const at = position ?? statement.to
     const last = history[history.length - 1]
@@ -5093,6 +5203,7 @@ export class LogSession {
       const id = computeFactId(f)
       if (!known.has(id)) {
         known.set(id, f)
+        this.#store?.putFact(domain, id, f)
         added += 1
       }
     }

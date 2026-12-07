@@ -51,6 +51,7 @@ export {
 } from './log-session.js'
 export { ModulePrograms, createModuleProgram, DEFAULT_PROGRAM_BUILTINS, ProgramRejectedError, type ModuleProgram } from './log-programs.js'
 export { LogAuthorityView, authorityGenesisAtEpoch, type AuthorityAt } from './log-authority-view.js'
+export { LogSessionStore } from './log-session-store.js'
 export {
   sequencerChainOf,
   signHostRequest,

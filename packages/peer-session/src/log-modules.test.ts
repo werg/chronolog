@@ -13,15 +13,16 @@ import {
   type LogPrincipalIdentity,
 } from './log-session.js'
 
-async function device(host: LogService, genesis: DomainLogGenesis, who: LogPrincipalIdentity, store = new MemoryBytesStore()) {
+async function device(host: LogService, genesis: DomainLogGenesis, who: LogPrincipalIdentity, store = new MemoryBytesStore(), local?: MemoryBytesStore) {
   const cas = new ContentAddressedStore({ store })
   const sandbox = new QuickJsSandbox({ sqliteDriver: await createSqliteCasDriver() })
-  const session = new LogSession({
+  const session = await LogSession.open({
     logId: genesis.logId,
     identity: who,
     host,
     domains: genesis.domains,
     modules: { cas, sandbox },
+    ...(local !== undefined ? { store: local } : {}),
   })
   return { session, cas, sandbox, store }
 }
@@ -133,5 +134,55 @@ describe('topics bound on-log to pinned modules', () => {
     const refused = await r.session.authorCommand({ domain: 'board', topic: 'board', command: 'post', input: { text: 'nope' } })
     expect(refused.provisionalOutcome).toMatchObject({ status: 'rejected', reason: 'board:admin_only' })
     expect(r.session.getEngine('board').getTopicState('board')).toHaveLength(1)
+  }, 120_000)
+
+  it('keeps offline writes across a reload and delivers them when back online', async () => {
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const owner = createLogIdentity()
+    const genesis = await createLog(host, {
+      creator: owner,
+      domains: [{ domain: 'tasks', label: 'public', isDefaultDomain: true, topics: ['tasks'], order: 'arrival' }],
+    })
+    const disk = new MemoryBytesStore()
+    const local = new MemoryBytesStore()
+    const first = await device(host, genesis, owner, disk, local)
+    await first.session.bootFromHost()
+    const imports = await seedStandardModules(first.cas)
+    expect((await first.session.bindTopic({ domain: 'tasks', topic: 'tasks', module: imports['chronolog/sql']!, imports })).ok).toBe(true)
+    await first.session.authorCommand({
+      domain: 'tasks', topic: 'tasks', command: 'migrate',
+      input: { command: 'migrate', arguments: { statements: ['CREATE TABLE tasks (id TEXT PRIMARY KEY, title TEXT NOT NULL)'] } },
+    })
+    await first.session.syncWithHost()
+
+    // Offline: three writes, then the tab closes
+    first.session.setOnline(false)
+    for (let i = 0; i < 3; i++) {
+      await first.session.authorCommand({
+        domain: 'tasks', topic: 'tasks', command: 'exec',
+        input: sql([{ sql: 'INSERT INTO tasks(id, title) VALUES (?, ?)', params: [`o${i}`, `Offline ${i}`] }]),
+      })
+    }
+    expect(await count(first.session)).toBe(3)
+
+    // Reopened offline from the device store alone: the writes are there and still queued
+    const reopened = await device(host, genesis, owner, disk, local)
+    reopened.session.setOnline(false)
+    expect(await count(reopened.session)).toBe(3)
+    expect((await reopened.session.syncWithHost()).pushedCount).toBe(0)
+
+    // Back online: they are delivered once, and another device sees them
+    reopened.session.setOnline(true)
+    expect((await reopened.session.syncWithHost()).pushedCount).toBe(3)
+    expect((await reopened.session.syncWithHost()).pushedCount).toBe(0)
+    const other = await device(host, genesis, owner)
+    await other.session.bootFromHost()
+    await other.session.syncWithHost()
+    expect(await count(other.session)).toBe(3)
+
+    // And a third open finds nothing left to send, with the same settled state
+    const again = await device(host, genesis, owner, disk, local)
+    expect((await again.session.syncWithHost()).pushedCount).toBe(0)
+    expect(again.session.getEngine('tasks').computeStateRoot()).toBe(other.session.getEngine('tasks').computeStateRoot())
   }, 120_000)
 })

@@ -1,0 +1,195 @@
+/**
+ * A `LogSession`'s durable local state, so a device authors offline, reloads and goes on without
+ * the host: its genesis, every fact it knows (with the statement that settled it, when one did),
+ * its cursors, its unsent outbox, the authority facts it folded, the log's takeovers, and the
+ * group keys it holds. Writes go through in order; `flush()` resolves once they are durable.
+ */
+import type { CommittedDependencyLinks, SignedFact } from '@chronolog/kernel'
+import { decodeKernelCbor, decodeSignedFact, encodeKernelCbor, encodeSignedFact } from '@chronolog/kernel'
+import type { BytesStore } from '@chronolog/records'
+import type { AuthorityViewEntry } from './log-authority-view.js'
+import type { SequencerTakeover } from './datalog-authority.js'
+
+const seg = (s: string): string => encodeURIComponent(s)
+const pad = (n: number): string => String(n).padStart(15, '0')
+
+/** What a settled fact needs beyond the fact: where and how it settled. */
+export interface StoredSettlement {
+  readonly height: number
+  readonly position: number
+  readonly statementTimeMs: number
+  readonly links: CommittedDependencyLinks
+}
+
+export interface StoredOutboxItem {
+  readonly seq: number
+  readonly domain: string
+  readonly factId: string
+  readonly fact: SignedFact
+  readonly authoredEpoch?: number
+}
+
+export interface LoadedSessionState {
+  readonly genesis: unknown
+  readonly facts: ReadonlyMap<string, ReadonlyMap<string, SignedFact>>
+  readonly settlements: ReadonlyMap<string, ReadonlyMap<string, StoredSettlement>>
+  readonly cursors: ReadonlyMap<string, number>
+  readonly authorityCursor: number
+  readonly authority: readonly AuthorityViewEntry[]
+  readonly takeovers: readonly SequencerTakeover[]
+  readonly outbox: readonly StoredOutboxItem[]
+  readonly groupKeys: readonly { readonly group: string; readonly epoch: number; readonly key: Uint8Array; readonly pseudonymSeed?: Uint8Array }[]
+}
+
+export class LogSessionStore {
+  readonly #store: BytesStore
+  readonly #prefix: string
+  #chain: Promise<void> = Promise.resolve()
+  #failure: unknown = null
+  #outboxSeq = 0
+
+  constructor(store: BytesStore, logId: string) {
+    if (store.iteratePrefix === undefined) throw new Error('LOG_SESSION_STORE: the store must iterate prefixes')
+    this.#store = store
+    this.#prefix = `ls/${logId}/`
+  }
+
+  #write(op: () => Promise<void>): void {
+    this.#chain = this.#chain.then(op).catch((err: unknown) => {
+      this.#failure ??= err
+    })
+  }
+
+  #put(key: string, value: unknown): void {
+    const bytes = encodeKernelCbor(value)
+    this.#write(() => this.#store.put(this.#prefix + key, bytes))
+  }
+
+  #del(key: string): void {
+    const store = this.#store
+    if (store.delete === undefined) return
+    this.#write(() => store.delete!(this.#prefix + key))
+  }
+
+  /** Resolve once every write so far is durable; reject with the first failed write. */
+  async flush(): Promise<void> {
+    await this.#chain
+    if (this.#failure !== null) {
+      const err = this.#failure
+      this.#failure = null
+      throw err instanceof Error ? err : new Error('LOG_SESSION_STORE_WRITE_FAILED', { cause: err })
+    }
+  }
+
+  putGenesis(genesis: unknown): void {
+    this.#put('g', genesis)
+  }
+
+  putFact(domain: string, factId: string, fact: SignedFact): void {
+    // Facts keep their exact signed encoding
+    this.#put(`f/${seg(domain)}/${factId}`, encodeSignedFact(fact))
+  }
+
+  putSettlement(domain: string, factId: string, settlement: StoredSettlement): void {
+    this.#put(`s/${seg(domain)}/${factId}`, settlement)
+  }
+
+  putCursor(domain: string, position: number): void {
+    this.#put(`c/${seg(domain)}`, position)
+  }
+
+  putAuthorityCursor(position: number): void {
+    this.#put('ac', position)
+  }
+
+  putAuthorityEntry(entry: AuthorityViewEntry): void {
+    this.#put(`a/${pad(entry.height)}/${entry.factId}`, { ...entry, fact: encodeSignedFact(entry.fact) })
+  }
+
+  putTakeovers(takeovers: readonly SequencerTakeover[]): void {
+    this.#put('t', takeovers)
+  }
+
+  /** Add to the outbox; returns the item's sequence number (its key). */
+  putOutbox(item: Omit<StoredOutboxItem, 'seq'>): number {
+    const seq = ++this.#outboxSeq
+    this.#put(`o/${pad(seq)}`, { ...item, fact: encodeSignedFact(item.fact), seq })
+    return seq
+  }
+
+  deleteOutbox(seq: number): void {
+    this.#del(`o/${pad(seq)}`)
+  }
+
+  putGroupKey(group: string, epoch: number, key: Uint8Array, pseudonymSeed?: Uint8Array): void {
+    this.#put(`k/${seg(group)}/${pad(epoch)}`, { group, epoch, key, ...(pseudonymSeed !== undefined ? { pseudonymSeed } : {}) })
+  }
+
+  async load(): Promise<LoadedSessionState | null> {
+    await this.flush()
+    const genesisBytes = await this.#store.get(this.#prefix + 'g')
+    if (genesisBytes === null) return null
+    const facts = new Map<string, Map<string, SignedFact>>()
+    const settlements = new Map<string, Map<string, StoredSettlement>>()
+    const cursors = new Map<string, number>()
+    const authority: AuthorityViewEntry[] = []
+    const outbox: StoredOutboxItem[] = []
+    const groupKeys: LoadedSessionState['groupKeys'][number][] = []
+    let authorityCursor = 0
+    let takeovers: readonly SequencerTakeover[] = []
+    for await (const e of this.#store.iteratePrefix!(this.#prefix)) {
+      const rest = e.key.slice(this.#prefix.length)
+      const value = decodeKernelCbor(e.value)
+      const parts = rest.split('/')
+      switch (parts[0]) {
+        case 'f': {
+          const domain = decodeURIComponent(parts[1]!)
+          let m = facts.get(domain)
+          if (m === undefined) facts.set(domain, (m = new Map<string, SignedFact>()))
+          m.set(parts[2]!, decodeSignedFact(value as Uint8Array))
+          break
+        }
+        case 's': {
+          const domain = decodeURIComponent(parts[1]!)
+          let m = settlements.get(domain)
+          if (m === undefined) settlements.set(domain, (m = new Map<string, StoredSettlement>()))
+          m.set(parts[2]!, value as StoredSettlement)
+          break
+        }
+        case 'c':
+          cursors.set(decodeURIComponent(parts[1]!), value as number)
+          break
+        case 'ac':
+          authorityCursor = value as number
+          break
+        case 'a':
+          authority.push({ ...(value as AuthorityViewEntry), fact: decodeSignedFact((value as { fact: Uint8Array }).fact) })
+          break
+        case 't':
+          takeovers = value as SequencerTakeover[]
+          break
+        case 'o':
+          outbox.push({ ...(value as StoredOutboxItem), fact: decodeSignedFact((value as { fact: Uint8Array }).fact) })
+          break
+        case 'k':
+          groupKeys.push(value as LoadedSessionState['groupKeys'][number])
+          break
+        default:
+          break
+      }
+    }
+    outbox.sort((a, b) => a.seq - b.seq)
+    this.#outboxSeq = outbox.at(-1)?.seq ?? 0
+    return {
+      genesis: decodeKernelCbor(genesisBytes),
+      facts,
+      settlements,
+      cursors,
+      authorityCursor,
+      authority,
+      takeovers,
+      outbox,
+      groupKeys,
+    }
+  }
+}
