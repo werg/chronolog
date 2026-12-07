@@ -45,7 +45,9 @@ import {
   decodeSignedFact,
   DomainFoldEngine,
   DomainSettlementTracker,
+  encodeEnvelopeOuterPayload,
   encodeKernelCbor,
+  verifyEnvelopeOuter,
   encodeSignedFact,
   flowRulePermitsRead,
   NegentropyReconciler,
@@ -310,6 +312,8 @@ export function buildSignedOuterNoticeHeader(params: {
 
 export async function encryptFactForGroup(params: {
   readonly fact: SignedFact
+  /** The author's signing seed, for the outer signature of a named-author envelope. */
+  readonly authorSigningSeed?: Uint8Array
   readonly groupKey: Uint8Array
   readonly epoch: number
   readonly hideMetadata?: boolean
@@ -335,14 +339,7 @@ export async function encryptFactForGroup(params: {
     ciphertext: enc.ciphertext,
   })
   const hide = params.hideMetadata === true
-  const mailboxTag = hide
-    ? (() => {
-        const mb = deriveEpochMailboxKeyPair(params.groupKey)
-        return signMLDSA65Sync(mb.seed, sha256Sync(packedCiphertext))
-      })()
-    : undefined
-
-  return {
+  const unsigned: EncryptedFactEnvelope = {
     v: 3,
     format: 'chronolog-enc-fact/v3',
     target: params.fact.target,
@@ -350,9 +347,47 @@ export async function encryptFactForGroup(params: {
     epoch: params.epoch,
     author: hide ? null : params.fact.author,
     authorTime: hide ? null : params.fact.authorTime,
-    ...(mailboxTag !== undefined ? { mailboxTag } : {}),
     ciphertext: packedCiphertext,
     ...(!hide && params.outerNoticeHeader !== undefined ? { outerNoticeHeader: params.outerNoticeHeader } : {}),
+  }
+  const outer = encodeEnvelopeOuterPayload(unsigned)
+  if (hide) {
+    const mb = deriveEpochMailboxKeyPair(params.groupKey)
+    return { ...unsigned, mailboxTag: signMLDSA65Sync(mb.seed, outer) }
+  }
+  if (params.authorSigningSeed === undefined) {
+    throw new Error('ENVELOPE_AUTHOR_SEED_REQUIRED: a named-author envelope carries the author signature')
+  }
+  return { ...unsigned, authorSignature: signMLDSA65Sync(params.authorSigningSeed, outer) }
+}
+
+/** The public key that verifies hidden-author envelopes of one group epoch. */
+export function groupMailboxVerifyKey(groupKey: Uint8Array): Uint8Array {
+  return deriveEpochMailboxKeyPair(groupKey).publicKey
+}
+
+const MAILBOX_REGISTRATION_DOMAIN = utf8('chronolog/mailbox-key/v3:')
+
+function mailboxRegistrationMessage(logId: string, group: string, epoch: number, publicKey: Uint8Array): Uint8Array {
+  return concatBytes(MAILBOX_REGISTRATION_DOMAIN, encodeKernelCbor({ logId, group, epoch, publicKey }))
+}
+
+/** A member's signed registration of a group epoch's mailbox verify key with the service. */
+export function signMailboxRegistration(params: {
+  readonly logId: string
+  readonly group: string
+  readonly epoch: number
+  readonly groupKey: Uint8Array
+  readonly registrant: { readonly publicKey: Uint8Array; readonly signingSeed: Uint8Array }
+}): { readonly publicKey: Uint8Array; readonly registrant: Uint8Array; readonly signature: Uint8Array } {
+  const publicKey = groupMailboxVerifyKey(params.groupKey)
+  return {
+    publicKey,
+    registrant: params.registrant.publicKey,
+    signature: signMLDSA65Sync(
+      params.registrant.signingSeed,
+      mailboxRegistrationMessage(params.logId, params.group, params.epoch, publicKey),
+    ),
   }
 }
 
@@ -382,6 +417,12 @@ export async function decryptFactFromGroup(
   }
   if (fact.label !== envelope.label) {
     throw new Error('DECRYPTED_FACT_LABEL_MISMATCH')
+  }
+  if (envelope.author !== null && !equalBytes(fact.author, envelope.author)) {
+    throw new Error('DECRYPTED_FACT_AUTHOR_MISMATCH')
+  }
+  if (!equalBytes(encodeKernelCbor(fact.target), encodeKernelCbor(envelope.target))) {
+    throw new Error('DECRYPTED_FACT_TARGET_MISMATCH')
   }
   return fact
 }
@@ -657,6 +698,8 @@ interface HostGroupState {
   currentEpoch: number
   minWriteEpoch: number
   readonly lockboxes: Map<string, GroupLockbox> // `${epoch}:${recipientHex}` -> lockbox
+  /** Mailbox verify key per epoch, registered once by a writer; verifies hidden-author envelopes. */
+  readonly mailboxKeys: Map<number, Uint8Array>
 }
 
 interface HostLogState {
@@ -818,7 +861,7 @@ export class RedesignHostService {
 
     const groups = new Map<string, HostGroupState>()
     for (const g of options.initialGroups ?? []) {
-      groups.set(g, { currentEpoch: 1, minWriteEpoch: 1, lockboxes: new Map() })
+      groups.set(g, { currentEpoch: 1, minWriteEpoch: 1, lockboxes: new Map(), mailboxKeys: new Map() })
     }
     for (const spec of domains) {
       domainMap.set(spec.domain, {
@@ -833,7 +876,7 @@ export class RedesignHostService {
         nextPosition: 1,
       })
       if (spec.label !== 'public' && !groups.has(spec.label)) {
-        groups.set(spec.label, { currentEpoch: 1, minWriteEpoch: 1, lockboxes: new Map() })
+        groups.set(spec.label, { currentEpoch: 1, minWriteEpoch: 1, lockboxes: new Map(), mailboxKeys: new Map() })
       }
     }
 
@@ -920,7 +963,7 @@ export class RedesignHostService {
     for (const lb of lockboxes) {
       let g = log.groups.get(lb.group)
       if (!g) {
-        g = { currentEpoch: lb.epoch, minWriteEpoch: 1, lockboxes: new Map() }
+        g = { currentEpoch: lb.epoch, minWriteEpoch: 1, lockboxes: new Map(), mailboxKeys: new Map() }
         log.groups.set(lb.group, g)
       }
       if (lb.epoch > g.currentEpoch) g.currentEpoch = lb.epoch
@@ -933,6 +976,50 @@ export class RedesignHostService {
     const g = log.groups.get(group)
     if (!g) return null
     return g.lockboxes.get(`${epoch}:${recipientHex}`) ?? null
+  }
+
+  /**
+   * Register the mailbox verify key of a group epoch, signed by a principal who may write. The
+   * first registration of an epoch stands; repeating the same key is accepted. Hidden-author
+   * envelopes of that epoch are accepted only under this key.
+   */
+  registerGroupMailboxKey(
+    logId: string,
+    params: {
+      readonly group: string
+      readonly epoch: number
+      readonly publicKey: Uint8Array
+      readonly registrant: Uint8Array
+      readonly signature: Uint8Array
+    },
+  ): { readonly ok: true } | { readonly ok: false; readonly reason: string } {
+    const log = this.#getLog(logId)
+    const message = concatBytes(
+      utf8('chronolog/mailbox-key/v3:'),
+      encodeKernelCbor({ logId, group: params.group, epoch: params.epoch, publicKey: params.publicKey }),
+    )
+    let signed: boolean
+    try {
+      signed = verifyMLDSA65Sync(params.registrant, message, params.signature)
+    } catch {
+      signed = false
+    }
+    if (!signed) return { ok: false, reason: 'MAILBOX_REGISTRATION_SIGNATURE_INVALID' }
+    const registrantHex = bytesToHex(params.registrant)
+    if (!this.#authorityAt(log).queryCan(vString(registrantHex), vString('write'), vString(logId)).allowed) {
+      return { ok: false, reason: 'MAILBOX_REGISTRATION_UNAUTHORIZED' }
+    }
+    let g = log.groups.get(params.group)
+    if (!g) {
+      g = { currentEpoch: params.epoch, minWriteEpoch: 1, lockboxes: new Map(), mailboxKeys: new Map() }
+      log.groups.set(params.group, g)
+    }
+    const existing = g.mailboxKeys.get(params.epoch)
+    if (existing !== undefined) {
+      return equalBytes(existing, params.publicKey) ? { ok: true } : { ok: false, reason: 'MAILBOX_KEY_ALREADY_REGISTERED' }
+    }
+    g.mailboxKeys.set(params.epoch, params.publicKey)
+    return { ok: true }
   }
 
   getGroupEpochInfo(logId: string, group: string): { readonly currentEpoch: number; readonly minWriteEpoch: number } {
@@ -1394,7 +1481,7 @@ export class RedesignHostService {
     const log = this.#getLog(logId)
     let g = log.groups.get(params.group)
     if (!g) {
-      g = { currentEpoch: params.newEpoch, minWriteEpoch: params.newEpoch, lockboxes: new Map() }
+      g = { currentEpoch: params.newEpoch, minWriteEpoch: params.newEpoch, lockboxes: new Map(), mailboxKeys: new Map() }
       log.groups.set(params.group, g)
     }
     if (params.newEpoch <= g.currentEpoch) {
@@ -1440,7 +1527,6 @@ export class RedesignHostService {
       readonly domain: string
       readonly publicFact?: SignedFact
       readonly encryptedEnvelope?: EncryptedFactEnvelope
-      readonly senderHex?: string
       readonly nowMs?: number
     },
   ): Promise<SubmitEntryResult> {
@@ -1482,9 +1568,18 @@ export class RedesignHostService {
           receivedEpoch: env.epoch,
         }
       }
+      // The sender is whoever signed the outer payload: a named author, or a holder of this
+      // epoch's mailbox key (a member who chose to hide). Claimed authors are never trusted.
+      const outer = verifyEnvelopeOuter(env, gState?.mailboxKeys.get(env.epoch))
+      if (!outer.ok) {
+        return { ok: false, code: 'INVALID_SIGNATURE', reason: outer.reason }
+      }
       if (env.outerNoticeHeader !== undefined) {
         if (!verifyOuterNoticeHeader(env.outerNoticeHeader)) {
           return { ok: false, code: 'INVALID_SIGNATURE', reason: 'OuterNoticeHeader signature invalid' }
+        }
+        if (outer.author === null || !equalBytes(env.outerNoticeHeader.signer, outer.author)) {
+          return { ok: false, code: 'INVALID_SIGNATURE', reason: 'OuterNoticeHeader is not signed by the envelope author' }
         }
         outerNoticeHeader = env.outerNoticeHeader
         factId = env.outerNoticeHeader.factHash
@@ -1492,16 +1587,15 @@ export class RedesignHostService {
         factId = bytesToHex(sha256Sync(encodeKernelCbor(env)))
       }
       authorTime = env.authorTime ?? 0
-      senderHex = env.author !== null
-        ? bytesToHex(env.author)
-        : env.outerNoticeHeader !== undefined
-          ? bytesToHex(env.outerNoticeHeader.signer)
-          : (params.senderHex ?? 'anonymous')
+      senderHex = outer.author !== null ? bytesToHex(outer.author) : 'anonymous'
     } else {
       return { ok: false, code: 'INVALID_SIGNATURE', reason: 'Must provide publicFact or encryptedEnvelope' }
     }
+    if (label !== dom.spec.label) {
+      return { ok: false, code: 'UNAUTHORIZED', reason: `Domain ${params.domain} holds label ${dom.spec.label}, not ${label}` }
+    }
 
-    // Check write authorization for known non-anonymous senders
+    // Named senders need write; a hidden sender proved key-holding with the epoch mailbox tag.
     if (senderHex !== 'anonymous') {
       const authEval = this.#authorityAt(log)
       const canWrite = authEval.queryCan(vString(senderHex), vString('write'), vString(logId))
@@ -2718,7 +2812,6 @@ export class RedesignSession {
       const firstRes = await this.host.submitEntry(this.logId, {
         domain: item.domain,
         encryptedEnvelope: envelope,
-        senderHex: this.identity.publicKeyHex,
         ...(submitNowMs !== undefined ? { nowMs: submitNowMs } : {}),
       })
 
@@ -2747,7 +2840,6 @@ export class RedesignSession {
         const retryRes = await this.host.submitEntry(this.logId, {
           domain: item.domain,
           encryptedEnvelope: rewrappedEnvelope,
-          senderHex: this.identity.publicKeyHex,
           ...(submitNowMs !== undefined ? { nowMs: submitNowMs } : {}),
         })
         if (retryRes.ok) {
@@ -2802,6 +2894,17 @@ export class RedesignSession {
     epochKey: Uint8Array,
   ): Promise<EncryptedFactEnvelope> {
     const hideMetadata = this.trustAxes.metadata === 'hardened'
+    if (hideMetadata && this.host) {
+      // Hidden-author envelopes verify under the epoch's mailbox key; register it (idempotent).
+      const registration = signMailboxRegistration({
+        logId: this.logId,
+        group,
+        epoch,
+        groupKey: epochKey,
+        registrant: this.identity,
+      })
+      this.host.registerGroupMailboxKey(this.logId, { group, epoch, ...registration })
+    }
     const header =
       !hideMetadata && item.authoredView !== undefined
         ? buildSignedOuterNoticeHeader({
@@ -2816,6 +2919,7 @@ export class RedesignSession {
         : undefined
     return encryptFactForGroup({
       fact: item.fact,
+      authorSigningSeed: this.identity.signingSeed,
       groupKey: epochKey,
       epoch,
       hideMetadata,

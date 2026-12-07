@@ -82,9 +82,12 @@ export interface EncryptedFactEnvelope {
   readonly epoch: number
   readonly author: Uint8Array | null
   readonly authorTime: number | null
+  /** ML-DSA-65 signature by the anonymous epoch mailbox key over the outer payload (hidden author). */
   readonly mailboxTag?: Uint8Array
   readonly ciphertext: Uint8Array
   readonly outerNoticeHeader?: OuterNoticeHeader
+  /** ML-DSA-65 signature by `author` over the outer payload (named author). */
+  readonly authorSignature?: Uint8Array
 }
 
 export interface LocalViewCutRef {
@@ -472,6 +475,56 @@ export function computeDerivationHash(record: DerivationRecord): string {
   }
   assertHashHex(record.fnHash, 'derivation.fnHash')
   return bytesToHex(sha256Sync(encodeKernelCbor(record)))
+}
+
+const ENVELOPE_OUTER_DOMAIN = utf8('chronolog/enc-fact-outer/v3:')
+
+/**
+ * The bytes an envelope's outer signature covers: everything a blind service acts on (target,
+ * label, epoch, claimed author and time) bound to the ciphertext. A named author signs it with
+ * their key; a hidden author signs it with the epoch's mailbox key, which only key holders derive.
+ */
+export function encodeEnvelopeOuterPayload(env: EncryptedFactEnvelope): Uint8Array {
+  return concatBytes(
+    ENVELOPE_OUTER_DOMAIN,
+    encodeKernelCbor({
+      target: env.target,
+      label: env.label,
+      epoch: env.epoch,
+      author: env.author,
+      authorTime: env.authorTime,
+      ciphertext: sha256Sync(env.ciphertext),
+    }),
+  )
+}
+
+/**
+ * Check who sent an envelope, without decrypting it. A named author must have signed the outer
+ * payload; a hidden author must carry a mailbox tag that verifies under `mailboxVerifyKey`.
+ */
+export function verifyEnvelopeOuter(
+  env: EncryptedFactEnvelope,
+  mailboxVerifyKey?: Uint8Array,
+): { readonly ok: true; readonly author: Uint8Array | null } | { readonly ok: false; readonly reason: string } {
+  try {
+    const payload = encodeEnvelopeOuterPayload(env)
+    if (env.author !== null) {
+      if (env.authorSignature === undefined) return { ok: false, reason: 'ENVELOPE_AUTHOR_UNSIGNED' }
+      if (!verifyMLDSA65Sync(env.author, payload, env.authorSignature)) {
+        return { ok: false, reason: 'ENVELOPE_AUTHOR_SIGNATURE_INVALID' }
+      }
+      return { ok: true, author: env.author }
+    }
+    if (env.mailboxTag === undefined || mailboxVerifyKey === undefined) {
+      return { ok: false, reason: 'ENVELOPE_MAILBOX_UNVERIFIED' }
+    }
+    if (!verifyMLDSA65Sync(mailboxVerifyKey, payload, env.mailboxTag)) {
+      return { ok: false, reason: 'ENVELOPE_MAILBOX_TAG_INVALID' }
+    }
+    return { ok: true, author: null }
+  } catch {
+    return { ok: false, reason: 'ENVELOPE_MALFORMED' }
+  }
 }
 
 export function isAnonymousAuthor(author: Uint8Array): boolean {

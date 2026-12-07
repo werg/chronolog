@@ -9,7 +9,14 @@ import {
   signJoinAttestation,
 } from './redesign-authority.js'
 import type { AuthorityAssertion, AuthorityGenesis } from './redesign-authority.js'
-import { createRedesignIdentity, RedesignHostService } from './redesign-session.js'
+import { signFact } from '@chronolog/kernel'
+import {
+  createRedesignIdentity,
+  encryptFactForGroup,
+  generateEpochKey,
+  RedesignHostService,
+  signMailboxRegistration,
+} from './redesign-session.js'
 import type { RedesignPrincipalIdentity } from './redesign-session.js'
 
 const LOG = 'f'.repeat(64)
@@ -175,5 +182,94 @@ describe('host sequencing of authority facts', () => {
     expect(boot.authorityStatement.context?.['authorityRoot']).toBe(boot.authorityRoot)
     expect(boot.authorityStatement.from).toBe(1)
     expect(boot.authorityStatement.to).toBe(1)
+  })
+})
+
+describe('host intake of encrypted envelopes', () => {
+  async function privateLog() {
+    const host = new RedesignHostService()
+    const owner = createRedesignIdentity({ accountId: 'acct:owner' })
+    const writer = createRedesignIdentity()
+    const group = 'a'.repeat(64)
+    const genesis = await host.createLog({
+      creator: owner,
+      domains: [{ domain: 'private', label: group, isDefaultDomain: true, topics: ['notes'], order: 'arrival' }],
+    })
+    await host.admitPrincipal(genesis.logId, { admitter: owner, principalHex: writer.publicKeyHex, role: 'writer' })
+    const groupKey = generateEpochKey()
+    const factBy = (author: RedesignPrincipalIdentity) =>
+      signFact(
+        {
+          v: 3,
+          author: author.publicKey,
+          authorTime: 5,
+          target: { kind: 'log', logId: genesis.logId },
+          label: group,
+          parts: [{ kind: 'command', topic: 'notes', command: 'add', input: { text: 'x' } }],
+          nonce: globalThis.crypto.getRandomValues(new Uint8Array(16)),
+        },
+        author.signingSeed,
+      )
+    return { host, owner, writer, group, genesis, groupKey, factBy }
+  }
+
+  it('rejects an envelope that claims someone else as its author', async () => {
+    const { host, writer, genesis, groupKey, factBy } = await privateLog()
+    const intruder = createRedesignIdentity()
+    const own = await encryptFactForGroup({ fact: factBy(intruder), authorSigningSeed: intruder.signingSeed, groupKey, epoch: 1 })
+    // Signed honestly as itself: a non-member may not write
+    const asSelf = await host.submitEntry(genesis.logId, { domain: 'private', encryptedEnvelope: own })
+    expect(asSelf.ok).toBe(false)
+    // Relabelled as the writer: the outer signature no longer matches
+    const spoofed = await host.submitEntry(genesis.logId, {
+      domain: 'private',
+      encryptedEnvelope: { ...own, author: writer.publicKey },
+    })
+    expect(spoofed.ok).toBe(false)
+    if (!spoofed.ok) expect(spoofed.code).toBe('INVALID_SIGNATURE')
+
+    const honest = await encryptFactForGroup({ fact: factBy(writer), authorSigningSeed: writer.signingSeed, groupKey, epoch: 1 })
+    expect((await host.submitEntry(genesis.logId, { domain: 'private', encryptedEnvelope: honest })).ok).toBe(true)
+  })
+
+  it('accepts hidden-author envelopes only under a mailbox key a writer registered', async () => {
+    const { host, writer, group, genesis, groupKey, factBy } = await privateLog()
+    const hidden = await encryptFactForGroup({ fact: factBy(writer), groupKey, epoch: 1, hideMetadata: true })
+    const before = await host.submitEntry(genesis.logId, { domain: 'private', encryptedEnvelope: hidden })
+    expect(before.ok).toBe(false)
+
+    const outsider = createRedesignIdentity()
+    const bogus = host.registerGroupMailboxKey(genesis.logId, {
+      group,
+      epoch: 1,
+      ...signMailboxRegistration({ logId: genesis.logId, group, epoch: 1, groupKey: generateEpochKey(), registrant: outsider }),
+    })
+    expect(bogus.ok).toBe(false)
+
+    const registered = host.registerGroupMailboxKey(genesis.logId, {
+      group,
+      epoch: 1,
+      ...signMailboxRegistration({ logId: genesis.logId, group, epoch: 1, groupKey, registrant: writer }),
+    })
+    expect(registered.ok).toBe(true)
+    const after = await host.submitEntry(genesis.logId, { domain: 'private', encryptedEnvelope: hidden })
+    expect(after.ok).toBe(true)
+  })
+
+  it('refuses a fact whose label is not its domain label', async () => {
+    const { host, writer, genesis } = await privateLog()
+    const publicFact = signFact(
+      {
+        v: 3,
+        author: writer.publicKey,
+        authorTime: 5,
+        target: { kind: 'log', logId: genesis.logId },
+        label: 'public',
+        parts: [{ kind: 'command', topic: 'notes', command: 'add', input: {} }],
+      },
+      writer.signingSeed,
+    )
+    const res = await host.submitEntry(genesis.logId, { domain: 'private', publicFact })
+    expect(res.ok).toBe(false)
   })
 })
