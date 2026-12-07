@@ -5,7 +5,7 @@
  * and a client that speaks to it. There is no second implementation of any rule: a remote caller,
  * a replay and an in-process caller all run `LogService`.
  */
-import type { BytesStore } from '@chronolog/records'
+import type { BytesStore, BytesStoreEntry } from '@chronolog/records'
 import {
   LOG_SERVICE_METHODS,
   LogService,
@@ -244,6 +244,99 @@ export async function openLogServiceHost(options: {
     LOG_SERVICE_METHODS.map(method => [method, (...args: unknown[]) => call(method, args)]),
   ) as unknown as LogServiceApi
   return Object.assign(api, { service, replayed: records.length, call })
+}
+
+// ---------------------------------------------------------------------------
+// SQL storage: one byte store and one journal over any SQLite
+// ---------------------------------------------------------------------------
+
+/** The tables `createSqlLogStorage` uses; a host creates them with its own schema. */
+export const LOG_STORAGE_SCHEMA_SQL = `CREATE TABLE IF NOT EXISTS log_store (k TEXT PRIMARY KEY, v BLOB NOT NULL);
+CREATE TABLE IF NOT EXISTS log_journal (seq INTEGER PRIMARY KEY, record TEXT NOT NULL);`
+
+export type LogSqlValue = string | number | Uint8Array | null
+
+/** The SQL a host lends the storage: synchronous, as in Durable Objects and `node:sqlite`. */
+export interface LogSqlRunner {
+  run(sql: string, params: readonly LogSqlValue[]): void
+  all(sql: string, params: readonly LogSqlValue[]): readonly Readonly<Record<string, unknown>>[]
+}
+
+function sqlBytes(value: unknown): Uint8Array {
+  if (value instanceof Uint8Array) return value
+  if (value instanceof ArrayBuffer) return new Uint8Array(value)
+  throw new Error('LOG_STORAGE_CORRUPT: a stored value is not bytes')
+}
+
+function prefixEnd(prefix: string): string {
+  return `${prefix}\uffff`
+}
+
+/**
+ * A `BytesStore` and a `LogJournal` in the tables of `LOG_STORAGE_SCHEMA_SQL`. Every call is one
+ * synchronous statement (or a few, with nothing awaited between them), so a single-threaded host
+ * applies each atomically.
+ */
+export function createSqlLogStorage(sql: LogSqlRunner): { readonly store: BytesStore; readonly journal: LogJournal } {
+  const get = (key: string): Uint8Array | null => {
+    const row = sql.all('SELECT v FROM log_store WHERE k = ?', [key])[0]
+    return row === undefined ? null : sqlBytes(row['v'])
+  }
+  const put = (key: string, bytes: Uint8Array): void => {
+    sql.run('INSERT OR REPLACE INTO log_store (k, v) VALUES (?, ?)', [key, Uint8Array.from(bytes)])
+  }
+  const del = (key: string): void => {
+    sql.run('DELETE FROM log_store WHERE k = ?', [key])
+  }
+  const same = (a: Uint8Array | null, b: Uint8Array | null): boolean =>
+    a === null || b === null ? a === b : a.length === b.length && a.every((x, i) => x === b[i])
+  const scan = (prefix: string): BytesStoreEntry[] =>
+    sql
+      .all('SELECT k, v FROM log_store WHERE k >= ? AND k < ? ORDER BY k', [prefix, prefixEnd(prefix)])
+      .map(row => ({ key: String(row['k']), value: sqlBytes(row['v']) }))
+  const store: BytesStore = {
+    get: key => Promise.resolve(get(key)),
+    getMany: keys => Promise.resolve(keys.map(get)),
+    put: (key, bytes) => Promise.resolve(put(key, bytes)),
+    putMany: entries => {
+      for (const e of entries) put(e.key, e.value)
+      return Promise.resolve()
+    },
+    delete: key => Promise.resolve(del(key)),
+    deleteMany: keys => {
+      for (const k of keys) del(k)
+      return Promise.resolve()
+    },
+    compareAndSwap: (key, expected, next) => {
+      if (!same(get(key), expected)) return Promise.resolve(false)
+      put(key, next)
+      return Promise.resolve(true)
+    },
+    conditionalBatch: (condition, changes) => {
+      if (!same(get(condition.key), condition.expected)) return Promise.resolve(false)
+      for (const c of changes) {
+        if (c.value === null) del(c.key)
+        else put(c.key, c.value)
+      }
+      return Promise.resolve(true)
+    },
+    keys: (prefix = '') =>
+      Promise.resolve(
+        sql.all('SELECT k FROM log_store WHERE k >= ? AND k < ? ORDER BY k', [prefix, prefixEnd(prefix)]).map(r => String(r['k'])),
+      ),
+    entries: () => Promise.resolve(scan('')),
+    async *iterateEntries() {
+      yield* scan('')
+    },
+    async *iteratePrefix(prefix: string) {
+      yield* scan(prefix)
+    },
+  }
+  const journal: LogJournal = {
+    load: () => Promise.resolve(sql.all('SELECT record FROM log_journal ORDER BY seq', []).map(r => String(r['record']))),
+    append: record => Promise.resolve(sql.run('INSERT INTO log_journal (record) VALUES (?)', [record])),
+  }
+  return { store, journal }
 }
 
 // ---------------------------------------------------------------------------

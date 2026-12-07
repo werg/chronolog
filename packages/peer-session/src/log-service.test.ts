@@ -12,8 +12,11 @@ import {
   sealGroupLockbox,
   type LogPrincipalIdentity,
 } from './log-session.js'
+import { DatabaseSync } from 'node:sqlite'
 import {
+  LOG_STORAGE_SCHEMA_SQL,
   MemoryLogJournal,
+  createSqlLogStorage,
   connectLogService,
   createLogServiceHandler,
   decodeLogWire,
@@ -124,6 +127,28 @@ describe('hosted log service', () => {
     reader.authorCommand({ domain: 'feed', topic: 'feed', command: 'add', input: { text: 'after restart' }, authorTimeMs: Date.now() })
     expect((await reader.syncWithHost()).pushedCount).toBe(1)
     expect(feed(second)).toHaveLength(2)
+  })
+
+  it('keeps its store and journal in SQLite and reopens from them', async () => {
+    const db = new DatabaseSync(':memory:')
+    db.exec(LOG_STORAGE_SCHEMA_SQL)
+    const runner = {
+      run: (sql: string, params: readonly (string | number | Uint8Array | null)[]) => void db.prepare(sql).run(...params),
+      all: (sql: string, params: readonly (string | number | Uint8Array | null)[]) =>
+        db.prepare(sql).all(...params) as Record<string, unknown>[],
+    }
+    const identity = createLogIdentity()
+    const first = await openLogServiceHost({ identity, ...createSqlLogStorage(runner) })
+    const owner = createLogIdentity()
+    const genesis = await createLog(first, { creator: owner })
+    await admitPrincipal(first, genesis.logId, { admitter: owner, principalHex: createLogIdentity().publicKeyHex, role: 'writer' })
+    const reopened = await openLogServiceHost({ identity, ...createSqlLogStorage(runner) })
+    expect(reopened.replayed).toBe(2)
+    expect((await reopened.boot({ logId: genesis.logId })).authorityRoot).toBe((await first.boot({ logId: genesis.logId })).authorityRoot)
+    const storage = createSqlLogStorage(runner).store
+    await storage.put('cas/pub/x', new Uint8Array([1]))
+    expect(await storage.compareAndSwap!('cas/pub/x', new Uint8Array([2]), new Uint8Array([3]))).toBe(false)
+    expect(await storage.keys!('cas/pub/')).toContain('cas/pub/x')
   })
 
   it('refuses to open from a journal whose recorded call the rules now refuse', async () => {
