@@ -999,13 +999,24 @@ function foreignImportLinks(log: HostLogState): Record<string, ForeignImportCutR
   return out
 }
 
-function authorityGenesisOf(genesis: DomainLogGenesis): AuthorityGenesis {
+/**
+ * The authority rules' view of a log. A sequencer the log trusts to attest sign-ins hands that role
+ * to its successor at a takeover: the new sequencer attests, and the replaced one (which may have
+ * been replaced for being compromised) no longer does.
+ */
+function authorityGenesisOf(genesis: DomainLogGenesis, chain?: SequencerChain): AuthorityGenesis {
+  const issuers = new Set(genesis.trustedIssuers)
+  for (let epoch = 1; chain !== undefined && epoch < chain.epoch; epoch++) {
+    const outgoing = chain.sequencers.get(epoch)
+    const successor = chain.sequencers.get(epoch + 1)
+    if (outgoing !== undefined && successor !== undefined && issuers.delete(outgoing)) issuers.add(successor)
+  }
   return {
     logId: genesis.logId,
     creatorPublicKeyHex: genesis.creatorPublicKeyHex,
     ...(genesis.creatorAccountId !== undefined ? { creatorAccountId: genesis.creatorAccountId } : {}),
     admissionPreset: genesis.admissionPreset,
-    trustedIssuers: genesis.trustedIssuers,
+    trustedIssuers: [...issuers],
     defaultSelfAdmitRole: genesis.defaultSelfAdmitRole,
     openRoles: genesis.openRoles,
     maxAttestationSkewMs: genesis.maxAttestationSkewMs,
@@ -1289,14 +1300,15 @@ export class LogService {
     }
     const authority = AuthorityRegisters.fromRecord(auth.registers)
     const authTip = domains.get(AUTHORITY_DOMAIN)!.tip
+    const chain = sequencerChainOf(genesis, meta.takeovers)
     const log: HostLogState = {
       genesis,
       takeovers: meta.takeovers,
-      chain: sequencerChainOf(genesis, meta.takeovers),
+      chain,
       domains,
       authority,
       // The evaluation the latest authority statement settled, at its time
-      authorityEval: evaluateAuthority(authorityGenesisOf(genesis), authority, authTip?.time ?? genesis.createdAtMs),
+      authorityEval: evaluateAuthority(authorityGenesisOf(genesis, chain), authority, authTip?.time ?? genesis.createdAtMs),
       authorityRoot: auth.root,
       authorityClaim: auth.claim,
       ingressEvents: ingress ?? [],
@@ -1585,10 +1597,9 @@ export class LogService {
   ): Promise<{ readonly ok: true } | { readonly ok: false; readonly reason: string }> {
     return this.#run(async () => {
       const log = await this.#getLog(logId)
+      if (log.chain.sequencerHex !== this.identity.publicKeyHex) return { ok: false, reason: 'LOG_HANDED_OVER' }
+      if (log.frozen !== null && log.frozen.until > this.#now()) return { ok: false, reason: 'LOG_FROZEN_FOR_HANDOVER' }
       const checked = await this.#checkRequest(log, request, 'store_lockboxes', 'read')
-      if (log.frozen !== null && log.frozen.until > this.#now()) {
-        return { ok: false, reason: 'LOG_FROZEN_FOR_HANDOVER' }
-      }
       if (!checked.ok) return checked
       const lockboxes = request.body.lockboxes
       const ok = await this.#checkLockboxes(log, log.authority, lockboxes)
@@ -1787,7 +1798,7 @@ export class LogService {
       return { ok: false, code: 'DUPLICATE_FACT', reason: 'this authority fact is already settled' }
     }
     const nowMs = this.#tick(log)
-    const genesis = authorityGenesisOf(log.genesis)
+    const genesis = authorityGenesisOf(log.genesis, log.chain)
     // Time-dependent rules (attestation freshness, grant windows) read the authority clock now.
     const current = evaluateAuthority(genesis, log.authority, nowMs)
     const res = applyAuthorityFact(genesis, log.authority, current, fact, nowMs)
@@ -2226,6 +2237,7 @@ export class LogService {
   ): Promise<LadderCheckpoint> {
     return this.#run(async () => {
       const log = await this.#getLog(logId)
+      this.#assertSequencer(log)
       const dom = log.domains.get(params.domain)
       if (!dom) throw new Error(`UNKNOWN_DOMAIN:${params.domain}`)
       const stmt = await this.#statementAt(log, params.domain, params.height)
@@ -2764,8 +2776,14 @@ export class LogService {
     })
   }
 
-  /** CAS nodes a successor asks for by hash while adopting a log (`adoptCasNodes` names them), up to a batch of bytes. */
-  exportCasNodes(request: SignedHostRequest<{ readonly hashes: readonly string[] }>): Promise<readonly TransferredCasNode[]> {
+  /**
+   * CAS nodes a successor asks for by hash while adopting a log (`adoptCasNodes` names them), up to
+   * a batch of bytes. A log may retain roots this service never held (a checkpoint whose state
+   * lives in another mirror): those come back in `absent`, for the successor to stop asking.
+   */
+  exportCasNodes(
+    request: SignedHostRequest<{ readonly hashes: readonly string[] }>,
+  ): Promise<{ readonly nodes: readonly TransferredCasNode[]; readonly absent: readonly string[] }> {
     return this.#run(async () => {
       const log = await this.#getLog(request.logId)
       await this.#authorizeExport(log, request)
@@ -2774,16 +2792,21 @@ export class LogService {
         throw new Error('EXPORT_CAS_INVALID')
       }
       const out: TransferredCasNode[] = []
+      const absent: string[] = []
       let bytes = 0
       for (const hash of hashes) {
+        if (!/^[0-9a-f]{64}$/u.test(hash)) throw new Error('EXPORT_CAS_INVALID')
         const encoded = await this.cas.getRaw(hash)
-        if (encoded === null) throw new Error(`CAS_NODE_MISSING:${hash}`)
+        if (encoded === null) {
+          absent.push(hash)
+          continue
+        }
         if (out.length > 0 && bytes + encoded.byteLength > HANDOVER_PAGE_BYTES) break
         const partition = (await this.store.get(`cas/pub/${hash}`)) !== null ? 'public' : 'private'
         out.push({ hash, encoded, partition })
         bytes += encoded.byteLength
       }
-      return out
+      return { nodes: out, absent }
     })
   }
 
@@ -3509,20 +3532,23 @@ export async function transferLog(params: {
     page = await from.exportLog(request('export_log', { after: page.next, anchorHash }))
   }
 
-  // Walk the CAS DAG down from the roots, fetching what the successor lacks a batch at a time
+  // Walk the CAS DAG down from the roots, fetching what the successor lacks a batch at a time; what
+  // the outgoing service never held is skipped, and a root it never held is not retained
   let casNodes = 0
+  const absent = new Set<string>()
   let want = [...(await to.adoptCasNodes(logId, [], page.roots)).missing]
   while (want.length > 0) {
-    const nodes = await from.exportCasNodes(request('export_log', { hashes: want.slice(0, 1024) }))
-    if (nodes.length === 0) throw new Error('TRANSFER_CAS_STALLED')
-    const res = await to.adoptCasNodes(logId, nodes)
-    casNodes += nodes.length
+    const batch = await from.exportCasNodes(request('export_log', { hashes: want.slice(0, 1024) }))
+    for (const h of batch.absent) absent.add(h)
+    if (batch.nodes.length === 0 && batch.absent.length === 0) throw new Error('TRANSFER_CAS_STALLED')
+    const res = batch.nodes.length > 0 ? await to.adoptCasNodes(logId, batch.nodes) : { missing: [] }
+    casNodes += batch.nodes.length
     params.onProgress?.({ records, casNodes })
-    const got = new Set(nodes.map(n => n.hash))
-    want = [...new Set([...want.filter(h => !got.has(h)), ...res.missing])]
+    const done = new Set([...batch.nodes.map(n => n.hash), ...batch.absent])
+    want = [...new Set([...want.filter(h => !done.has(h)), ...res.missing.filter(h => !absent.has(h))])]
   }
 
-  const genesis = await to.completeAdoption(logId, { roots: page.roots, notices: page.notices })
+  const genesis = await to.completeAdoption(logId, { roots: page.roots.filter(r => !absent.has(r)), notices: page.notices })
   let notified = true
   try {
     await from.noteTakeovers(logId, takeovers)

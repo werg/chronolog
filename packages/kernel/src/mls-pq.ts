@@ -53,7 +53,8 @@ export type MlsProposal =
       readonly leafIndex: number
       readonly newEncryptionKey: Uint8Array
       readonly signature: Uint8Array
-      readonly leafSignature?: Uint8Array
+      /** The member's signature over its leaf with the new key: a leaf is always signed as it stands. */
+      readonly leafSignature: Uint8Array
     }
 
 export interface MlsEncryptedPathSecret {
@@ -332,9 +333,9 @@ function applyProposalsToTree(
       const updatedLeaf: MlsLeafNode = {
         ...existing,
         encryptionKey: proposal.newEncryptionKey,
-        signature: proposal.leafSignature ?? existing.signature,
+        signature: proposal.leafSignature,
       }
-      if (proposal.leafSignature !== undefined && !verifyMlsLeafNode(updatedLeaf)) {
+      if (!verifyMlsLeafNode(updatedLeaf)) {
         throw new Error('PQ_MLS_UPDATE_BAD_LEAF_SIGNATURE')
       }
       next[proposal.leafIndex] = updatedLeaf

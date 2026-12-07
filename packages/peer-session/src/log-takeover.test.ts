@@ -130,7 +130,7 @@ async function stage(from: LogServiceApi, to: LogServiceApi, logId: string, expo
   await to.adoptRecords(logId, records)
   let want = [...(await to.adoptCasNodes(logId, [], roots)).missing]
   while (want.length > 0) {
-    const nodes = await from.exportCasNodes(signHostRequest({ action: 'export_log', logId, body: { hashes: want }, issuedAtMs: now(), signer: exporter }))
+    const { nodes } = await from.exportCasNodes(signHostRequest({ action: 'export_log', logId, body: { hashes: want }, issuedAtMs: now(), signer: exporter }))
     const got = new Set(nodes.map(n => n.hash))
     want = [...new Set([...want.filter(h => !got.has(h)), ...(await to.adoptCasNodes(logId, nodes)).missing])]
   }
@@ -269,6 +269,21 @@ describe('sequencer takeover', () => {
     clock.ms += 60_000
     await transferLog({ from: a, to: standby, logId: source.logId, exporter: standby.identity, takeover: timed(60_000) })
     expect((await standby.boot({ logId: source.logId })).authorityStatement.epoch).toBe(2)
+  })
+
+  it('hands the attesting of sign-ins on with the sequencer: the old one no longer admits devices', async () => {
+    const { a, admins, source } = await setup()
+    const b = service()
+    await transferLog({ from: a, to: b, logId: source.logId, exporter: admins[0]!, takeover: governed([admins[0]!, admins[1]!]) })
+    const device = createLogIdentity()
+    const session = memberSession(b, source, device)
+    await session.bootFromHost({ authenticated: false })
+    const attest = (by: LogService) =>
+      by.issueJoinAttestation(source.logId, { deviceHex: device.publicKeyHex, accountId: 'acct:new', issuedAtMs: now() })
+    expect((await session.selfAdmit({ accountId: 'acct:new', attestation: attest(a) })).ok).toBe(false)
+    const admitted = await session.selfAdmit({ accountId: 'acct:new', attestation: attest(b) })
+    expect(admitted.ok).toBe(true)
+    expect(admitted.principalProofVerified).toBe(true)
   })
 
   it('cannot be handed over when the genesis names no takeover clause', async () => {
