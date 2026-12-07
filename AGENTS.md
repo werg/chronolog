@@ -35,6 +35,10 @@ pnpm lint && pnpm typecheck && pnpm test && pnpm build && pnpm docs:check
 pnpm test:fast            # Serial full zero-native-build suite
 pnpm package:authority    # Portable @chronolog/authority tarball
 pnpm package:session      # Universal zero-native-build @chronolog/peer-session tarball
+pnpm package:all          # All 14 modular packages (umbrella + standalone)
+pnpm test:external-dx     # External consumer smoke tests (CLI, TS types, harnesses)
+pnpm version:bump <patch|minor|major|X.Y.Z>  # Bump all 14 packages, CHRONOLOG_VERSION & cut CHANGELOG.md
+pnpm dev:sync-downstream ../tendriller --allow-dirty --prune # Build & sync local tarballs into a downstream repo
 node tools/package-peer-session.mjs --no-native-rtc # Relay-only tarball (no werift)
 ```
 
@@ -60,7 +64,7 @@ node tools/package-peer-session.mjs --no-native-rtc # Relay-only tarball (no wer
     - **Layer 4 (`specs/lean/`):** update and check `specs/lean/ChronologCore.lean` (`pnpm verify:lean`) when core ordering, partition, or replay invariants change.
 - Always run `pnpm lint && pnpm typecheck && pnpm test && pnpm build && pnpm docs:check` before committing. Protocol engine changes also require Rust formatting, tests, Clippy and the native integration gate (`pnpm test:protocols`); Lean changes require `pnpm verify:lean-export` in addition to the checker.
 - When changing VM/sandbox determinism, `specs/tla/`, or `@chronolog/verify`, also run `pnpm test:verify-determinism` and `pnpm verify:lean` (if `lean` is installed).
-- Never commit dirty provenance archives into downstream repos (`tendriller` requires `dirty: false` in `provenance.json`).
+- Never commit dirty provenance archives into downstream repos (`tendriller` requires `dirty: false` in `provenance.json`). For local dev iteration use `pnpm dev:sync-downstream ../tendriller --allow-dirty --prune` (or `npm run bump:chronolog -- --from-local ../chronolog --allow-dirty --prune` in Tendriller); for releases, cut a version with `pnpm version:bump <patch|minor|major|X.Y.Z>` (updates all 14 manifests, `CHRONOLOG_VERSION`, and promotes `## Unreleased` in `CHANGELOG.md` under Outer shell / On-log modules), tag `vX.Y.Z` so `.github/workflows/release.yml` publishes via npm OIDC Trusted Publishers, and bump Tendriller via `npm run bump:chronolog -- --from-npm X.Y.Z --prune`.
 - Keep `pnpm docs:check` green when modifying any Markdown file.
 - Keep the Tendriller cookbooks in step. Cookbooks in `tendriller-contrib` name the files they were written from as `sources: ["chronolog:<path>", ...]`. After changing, renaming or deleting files here, list the affected cookbooks with `git diff --name-only HEAD | sed 's|^|chronolog:|' | grep -rlFf - ../tendriller-contrib/cookbooks` and update them. A renamed or deleted source path fails contrib's `npm run check`.
 
