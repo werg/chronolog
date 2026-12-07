@@ -9,6 +9,7 @@ import {
   LOG_SERVICE_METHODS,
   LogService,
   type LogPrincipalIdentity,
+  type RelayedSignal,
   type LogServiceApi,
   type LogServiceMethod,
 } from './log-session.js'
@@ -46,6 +47,7 @@ export {
   type LogPrincipalIdentity,
   type LogServiceApi,
   type LogServiceMethod,
+  type RelayedSignal,
   type LogExportPage,
   type TransferredCasNode,
 } from './log-session.js'
@@ -311,7 +313,14 @@ export function createLogServiceHandler(
 /** A `LogServiceApi` over HTTP, against a `createLogServiceHandler` at `baseUrl` (say, `https://host/log`). */
 export function connectLogService(
   baseUrl: string,
-  options?: { readonly fetch?: (input: string, init: RequestInit) => Promise<Response> },
+  options?: {
+    readonly fetch?: (input: string, init: RequestInit) => Promise<Response>
+    /**
+     * Open pushed signal streams at `<base>/signals` (a WebSocket; the default when the realm has
+     * one). `false`: sessions long-poll `pollSignals` instead.
+     */
+    readonly webSocket?: false | (new (url: string, protocols?: string | string[]) => WebSocket)
+  },
 ): LogServiceApi {
   const base = baseUrl.replace(/\/$/u, '')
   const doFetch = options?.fetch ?? ((input: string, init: RequestInit) => fetch(input, init))
@@ -333,10 +342,55 @@ export function connectLogService(
     if (!response.ok || body.error !== undefined) throw new Error(body.error ?? `LOG_SERVICE_ERROR: ${response.status}`)
     return body.result
   }
-  return Object.fromEntries(
-    LOG_SERVICE_METHODS.map(method => [method, (...args: unknown[]) => call(method, args)]),
-  ) as unknown as LogServiceApi
+  const methods = Object.fromEntries(LOG_SERVICE_METHODS.map(method => [method, (...args: unknown[]) => call(method, args)]))
+  const Socket = options?.webSocket === false ? undefined : (options?.webSocket ?? (globalThis as { WebSocket?: new (url: string, protocols?: string | string[]) => WebSocket }).WebSocket)
+  if (Socket === undefined || !/^https?:/u.test(base)) return methods as unknown as LogServiceApi
+  const watchSignals: NonNullable<LogServiceApi['watchSignals']> = (request, onSignals, signal) =>
+    new Promise<void>((resolve, reject) => {
+      if (signal.aborted) return resolve()
+      const ws = new Socket(`${base.replace(/^http/u, 'ws')}/signals`, LOG_SIGNAL_PROTOCOL)
+      let opened = false
+      const stop = () => {
+        try {
+          ws.close(1000, 'done')
+        } catch {
+          // Already closed
+        }
+        resolve()
+      }
+      signal.addEventListener('abort', stop, { once: true })
+      ws.addEventListener('open', () => {
+        opened = true
+        ws.send(encodeLogWire(request))
+      })
+      ws.addEventListener('message', event => {
+        try {
+          const frame = decodeLogWire(String(event.data)) as { readonly error?: string; readonly ring: string; readonly cursor: number; readonly signals: readonly RelayedSignal[] }
+          if (frame.error !== undefined) {
+            signal.removeEventListener('abort', stop)
+            ws.close(1000, 'refused')
+            reject(new Error(frame.error))
+            return
+          }
+          onSignals(frame)
+        } catch {
+          // A malformed frame is skipped
+        }
+      })
+      ws.addEventListener('close', () => {
+        signal.removeEventListener('abort', stop)
+        if (opened) resolve()
+        else reject(new Error('SIGNAL_WATCH_UNAVAILABLE'))
+      })
+      ws.addEventListener('error', () => {
+        // `close` follows
+      })
+    })
+  return { ...methods, watchSignals } as unknown as LogServiceApi
 }
+
+/** The WebSocket subprotocol of a log service's pushed signal stream (`<base>/signals`). */
+export const LOG_SIGNAL_PROTOCOL = 'chronolog-log-signals.v1'
 export { LOG_OWNER_PROTOCOL, connectLogApplication, serveLogApplication, type LogOwnerAccess, type LogOwnerPort, type RemoteLogApplication, type RemoteLogOperation } from './log-owner.js'
 // What a page's Worker or a native owner needs to open a log application session
 export { QuickJsSandbox, seedStandardModules } from '@chronolog/materializer'

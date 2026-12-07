@@ -23,6 +23,7 @@ import {
   groupEpoch,
   sealGroupLockbox,
   type DomainLogGenesis,
+  type RelayedSignal,
   type LogChangeSource,
   type GroupLockbox,
   type LogPrincipalIdentity,
@@ -908,6 +909,7 @@ export class LogApplicationSession {
 
   readonly #signalSubscribers = new Set<{ readonly topics: ReadonlySet<string> | null; push(s: LogSignal): void }>()
   #signalLoopRunning = false
+  #signalWatchStop: AbortController | null = null
   #selfDigest: Promise<string> | null = null
 
   /** The group a private log's signals are sealed under (its default domain's), or null when public. */
@@ -948,26 +950,50 @@ export class LogApplicationSession {
   async #runSignalLoop(): Promise<void> {
     let ring: string | null = null
     let after = 0
+    let watch = this.session.canWatchSignals
     this.#selfDigest ??= sha256Hex(this.publicKeyHex)
     const self = await this.#selfDigest
-    while (!this.#closed && this.#signalSubscribers.size > 0) {
-      try {
-        const res = await this.session.pollSignals({ ring, after, waitMs: SIGNAL_POLL_WAIT_MS })
-        ring = res.ring
-        after = res.cursor
-        for (const relayed of res.signals) {
+    let delivering: Promise<void> = Promise.resolve()
+    const deliver = (signals: readonly RelayedSignal[]) => {
+      delivering = delivering.then(async () => {
+        for (const relayed of signals) {
           const opened = await this.#openSignal(relayed.topic, relayed.payload)
           if (opened === null) continue
           if (opened.to !== null && opened.to !== this.publicKeyHex && opened.to !== self) continue
           const signal: LogSignal = { topic: relayed.topic, payload: opened.payload, authorId: relayed.from, sentAtMs: relayed.sentAtMs }
           for (const sub of this.#signalSubscribers) if (sub.topics === null || sub.topics.has(signal.topic)) sub.push(signal)
         }
-      } catch {
+      })
+    }
+    while (!this.#closed && this.#signalSubscribers.size > 0) {
+      try {
+        if (watch) {
+          // Pushed by the service until the stream ends; then reconnect from the cursor
+          const stop = new AbortController()
+          this.#signalWatchStop = stop
+          await this.session.watchSignals({ ring, after }, batch => {
+            ring = batch.ring
+            after = batch.cursor
+            deliver(batch.signals)
+          }, stop.signal)
+          this.#signalWatchStop = null
+          await new Promise(resolve => setTimeout(resolve, 1_000))
+          continue
+        }
+        const res = await this.session.pollSignals({ ring, after, waitMs: SIGNAL_POLL_WAIT_MS })
+        ring = res.ring
+        after = res.cursor
+        deliver(res.signals)
+      } catch (err) {
+        this.#signalWatchStop = null
         if (this.#closed) break
+        // No pushed stream here: long-poll from now on
+        if ((err as Error | null)?.message === 'SIGNAL_WATCH_UNAVAILABLE') watch = false
         // Offline or refused (not a reader yet): try again shortly
-        await new Promise(resolve => setTimeout(resolve, 2_000))
+        else await new Promise(resolve => setTimeout(resolve, 2_000))
       }
     }
+    await delivering
     this.#signalLoopRunning = false
   }
 
@@ -1012,6 +1038,7 @@ export class LogApplicationSession {
             }
           } finally {
             self.#signalSubscribers.delete(sub)
+            if (self.#signalSubscribers.size === 0) self.#signalWatchStop?.abort()
             options.signal?.removeEventListener('abort', end)
             self.signal.removeEventListener('abort', end)
           }
@@ -1024,6 +1051,7 @@ export class LogApplicationSession {
     if (this.#closed) return
     this.#closed = true
     this.#lifetime.abort(new Error('SESSION_CLOSED'))
+    this.#signalWatchStop?.abort()
     if (this.#timer !== null) clearTimeout(this.#timer)
     while (this.#syncing !== null) await this.#syncing.catch(() => undefined)
     this.#unsubscribe()

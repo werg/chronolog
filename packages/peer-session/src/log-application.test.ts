@@ -3,7 +3,7 @@ import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { createSqliteCasDriver } from 'chronolog-db'
 import { describe, expect, it } from 'vitest'
 import { LogApplicationSession } from './log-application.js'
-import { LogService, LogSession, admitPrincipal, createLog, createLogIdentity } from './log-session.js'
+import { LogService, LogSession, admitPrincipal, createLog, createLogIdentity, type LogServiceApi, type RelayedSignal } from './log-session.js'
 
 const rowsOf = async (app: LogApplicationSession) =>
   (await app.query<{ rows: { id: string }[] }>('tasks', { query: 'sql', arguments: { sql: 'SELECT id FROM tasks ORDER BY id', format: 'objects' } })).rows.map(r => r.id)
@@ -393,5 +393,56 @@ describe('live signals over the log service', () => {
     await expect(o.session.pollSignals({})).rejects.toThrow(/SIGNAL_UNAUTHORIZED/u)
     stop.abort()
     for (const s of [a, b, c, o]) await s.close()
+  }, 60_000)
+})
+
+describe('live signals pushed by the host', () => {
+  it('receives over a pushed stream without polling, and still reads only its own', async () => {
+    const { LOG_SERVICE_METHODS } = await import('./log-session.js')
+    const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const watchers = new Set<{ logId: string; signerHex: string; push: (signals: readonly RelayedSignal[]) => void }>()
+    service.signalListener = (logId, signal) => {
+      for (const w of watchers) if (w.logId === logId && signal.from !== w.signerHex && (signal.to === null || signal.to === w.signerHex)) w.push([signal])
+    }
+    let polls = 0
+    const host = {
+      ...Object.fromEntries(LOG_SERVICE_METHODS.map(m => [m, (...args: unknown[]) => (service[m] as (...a: unknown[]) => unknown)(...args)])),
+      pollSignals: (...args: unknown[]) => { polls += 1; return (service.pollSignals as (...a: unknown[]) => unknown)(...args) },
+      watchSignals: async (request: Parameters<LogService['authorizeSignalWatch']>[0], onSignals: (b: { ring: string; cursor: number; signals: readonly RelayedSignal[] }) => void, signal: AbortSignal) => {
+        const first = await service.authorizeSignalWatch(request)
+        onSignals(first)
+        let cursor = first.cursor
+        const w = { logId: request.logId, signerHex: first.signerHex, push: (signals: readonly RelayedSignal[]) => { cursor = Math.max(cursor, ...signals.map(s => s.seq)); onSignals({ ring: first.ring, cursor, signals }) } }
+        watchers.add(w)
+        await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }))
+        watchers.delete(w)
+      },
+    } as unknown as LogServiceApi
+    const owner = createLogIdentity()
+    const bob = createLogIdentity()
+    const genesis = await createLog(host, { creator: owner, domains: [{ domain: 'feed', label: 'public', isDefaultDomain: true, topics: ['feed'], order: 'arrival' }] })
+    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: bob.publicKeyHex, role: 'reader' })
+    const open = (identity: typeof owner) => LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+    const a = await open(owner)
+    const b = await open(bob)
+    const stop = new AbortController()
+    const got = new Promise<unknown[]>(resolve => {
+      const seen: unknown[] = []
+      void (async () => {
+        for await (const s of b.signals.subscribe({ signal: stop.signal })) {
+          seen.push(s.payload)
+          if (seen.length === 2) resolve(seen)
+        }
+      })()
+    })
+    await new Promise(resolve => setTimeout(resolve, 50))
+    await a.signals.send('feed', 'first')
+    await a.signals.send('feed', 'second')
+    expect(await got).toEqual(['first', 'second'])
+    expect(polls).toBe(0)
+    stop.abort()
+    await a.close()
+    await b.close()
+    expect(watchers.size).toBe(0)
   }, 60_000)
 })

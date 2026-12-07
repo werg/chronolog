@@ -3394,6 +3394,11 @@ export class LogService {
   // ── Live signals: ephemeral messages between a log's readers, relayed and never stored ──
 
   readonly #signalRings = new Map<string, SignalRing>()
+  /**
+   * Called with every signal relayed, so a host can push it to listeners it holds (hibernating
+   * WebSockets, say) instead of their polling.
+   */
+  signalListener: ((logId: string, signal: RelayedSignal) => void) | null = null
 
   #ring(logId: string): SignalRing {
     let ring = this.#signalRings.get(logId)
@@ -3441,7 +3446,35 @@ export class LogService {
     ring.items.push({ seq: ring.seq, from: signerHex, to: to, topic, payload: body?.payload ?? null, sentAtMs: this.#now() })
     if (ring.items.length > SIGNAL_RING_SIZE) ring.items.shift()
     for (const wake of ring.waiters) wake()
+    try {
+      this.signalListener?.(request.logId, ring.items[ring.items.length - 1]!)
+    } catch {
+      // A host's push failure is its own
+    }
     return { ring: ring.id, seq: ring.seq }
+  }
+
+  /**
+   * Operator: check a listener's signed `signal_poll` request (the first frame of a signal socket)
+   * and answer the signals it has not seen. The host then pushes it the signals `signalListener`
+   * reports that are addressed to it.
+   */
+  async authorizeSignalWatch(
+    request: SignedHostRequest<{ readonly ring?: string | null; readonly after?: number }>,
+  ): Promise<{ readonly signerHex: string; readonly ring: string; readonly cursor: number; readonly signals: readonly RelayedSignal[] }> {
+    const { signerHex, ring } = await this.#run(() => this.#checkSignalRequest(request, 'signal_poll'))
+    const body = (request.body ?? {}) as { ring?: unknown; after?: unknown }
+    const after = body.ring === ring.id && typeof body.after === 'number' && Number.isSafeInteger(body.after) ? body.after : 0
+    const signals = ring.items.filter(i => i.seq > after && i.from !== signerHex && (i.to === null || i.to === signerHex))
+    return { signerHex, ring: ring.id, cursor: ring.seq, signals }
+  }
+
+  /** Operator: whether `principalHex` may still read `logId` (a host re-checks pushed listeners). */
+  async canReadLog(logId: string, principalHex: string): Promise<boolean> {
+    return this.#run(async () => {
+      const log = await this.#getLog(logId)
+      return log.authorityEval.queryCan(vString(principalHex), vString('read'), vString(log.genesis.logId)).allowed
+    })
   }
 
   /**
@@ -3588,6 +3621,17 @@ export type LogServiceApi = {
   readonly [K in LogServiceMethod]: LogService[K] extends AnyFunction
     ? (...args: Parameters<LogService[K]>) => ReturnType<LogService[K]> | Promise<Awaited<ReturnType<LogService[K]>>>
     : never
+} & {
+  /**
+   * A pushed signal stream (a WebSocket to the service), when the connection offers one: sends the
+   * signed `signal_poll` request, then calls `onSignals` for each batch until `signal` aborts or the
+   * stream ends (resolving) or fails (rejecting). Without it, sessions long-poll `pollSignals`.
+   */
+  readonly watchSignals?: (
+    request: SignedHostRequest<{ readonly ring?: string | null; readonly after?: number }>,
+    onSignals: (batch: { readonly ring: string; readonly cursor: number; readonly signals: readonly RelayedSignal[] }) => void,
+    signal: AbortSignal,
+  ) => Promise<void>
 }
 
 async function authorTimeOf(service: LogServiceApi, authorTimeMs: number | undefined): Promise<number> {
@@ -4628,6 +4672,20 @@ export class LogSession {
   async sendSignal(topic: string, payload: unknown, options: { readonly to?: string | null } = {}): Promise<{ readonly ring: string; readonly seq: number }> {
     if (!this.host) throw new Error('SESSION_NO_HOST')
     return this.host.sendSignal(this.#request('signal', this.logId, { topic, payload, to: options.to ?? null }))
+  }
+
+  /** A pushed signal stream when the service connection has one (see `LogServiceApi.watchSignals`). */
+  get canWatchSignals(): boolean {
+    return typeof this.host?.watchSignals === 'function'
+  }
+
+  watchSignals(
+    params: { readonly ring?: string | null; readonly after?: number },
+    onSignals: (batch: { readonly ring: string; readonly cursor: number; readonly signals: readonly RelayedSignal[] }) => void,
+    signal: AbortSignal,
+  ): Promise<void> {
+    if (this.host?.watchSignals === undefined) return Promise.reject(new Error('SIGNAL_WATCH_UNAVAILABLE'))
+    return this.host.watchSignals(this.#request('signal_poll', this.logId, { ring: params.ring ?? null, after: params.after ?? 0 }), onSignals, signal)
   }
 
   /** Signals relayed since `after` in `ring` (waiting up to `waitMs` for one). */
