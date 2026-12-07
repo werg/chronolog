@@ -10,6 +10,7 @@ import { ContentAddressedStore, type BytesStore } from '@chronolog/records'
 import type { CommandOutcomeRecord } from '@chronolog/kernel'
 import { bytesToHex, hexToBytes, utf8 } from '@chronolog/canonical'
 import { importSigningPrivateKey } from '@chronolog/protocol'
+import { decryptEpochPayload, encryptEpochPayload } from '@chronolog/crypto'
 import type { ApplicationContent, ContentGetOptions } from './content.js'
 import type { casMirrorContentSource as casMirrorContentSourceFn } from './content-mirror.js'
 import { isPrivateContentReference, type BlobReference, type ContentPutInput, type ContentPutOptions } from './content-bytes.js'
@@ -136,6 +137,26 @@ export interface LogReadView {
   query<T = unknown>(topic: string, input?: unknown): Promise<T>
   release(): void
 }
+
+/** A live signal as a subscriber receives it. */
+export interface LogSignal {
+  readonly topic: string
+  readonly payload: unknown
+  /** The sender's device key (hex). */
+  readonly authorId: string
+  readonly sentAtMs: number
+}
+
+export interface LogSignalSendOptions {
+  /** Deliver only to this device (its key hex, or the SHA-256 hex of it). */
+  readonly to?: string | null
+  readonly stream?: { readonly target?: string }
+  readonly signal?: AbortSignal
+  readonly ttlMs?: number
+}
+
+const SIGNAL_POLL_WAIT_MS = 20_000
+const sha256Hex = async (text: string) => bytesToHex(new Uint8Array(await globalThis.crypto.subtle.digest('SHA-256', Uint8Array.from(utf8(text)))))
 
 interface StoredOperation {
   readonly domain: string
@@ -881,6 +902,122 @@ export class LogApplicationSession {
   /** Take what sibling sessions over the same device store wrote (other tabs of a profile). */
   async syncFromStore(): Promise<void> {
     await this.session.syncFromStore()
+  }
+
+  // ── Live signals over the log service's relay ──
+
+  readonly #signalSubscribers = new Set<{ readonly topics: ReadonlySet<string> | null; push(s: LogSignal): void }>()
+  #signalLoopRunning = false
+  #selfDigest: Promise<string> | null = null
+
+  /** The group a private log's signals are sealed under (its default domain's), or null when public. */
+  #signalGroup(): string | null {
+    const domain = this.genesis.domains.find(d => d.isDefaultDomain) ?? this.genesis.domains[0]
+    return domain === undefined || domain.label === 'public' ? null : domain.label
+  }
+
+  #signalAad(topic: string): Uint8Array {
+    return utf8(`chronolog/signal/v1:${this.logId}:${topic}`)
+  }
+
+  async #sealSignal(topic: string, body: { readonly payload: unknown; readonly to: string | null }): Promise<unknown> {
+    const group = this.#signalGroup()
+    if (group === null) return { v: 1, clear: body }
+    const held = this.session.getGroupKey(group)
+    if (held === null) throw Object.assign(new Error('SIGNAL_KEY_MISSING'), { code: 'SIGNAL_KEY_MISSING' })
+    const sealed = await encryptEpochPayload(held.key, BigInt(held.epoch), utf8(JSON.stringify(body)), this.#signalAad(topic))
+    return { v: 1, group, epoch: held.epoch, nonce: bytesToHex(sealed.nonce), ciphertext: bytesToHex(sealed.ciphertext) }
+  }
+
+  async #openSignal(topic: string, wire: unknown): Promise<{ readonly payload: unknown; readonly to: string | null } | null> {
+    const w = wire as { v?: unknown; clear?: { payload: unknown; to: string | null }; group?: unknown; epoch?: unknown; nonce?: unknown; ciphertext?: unknown } | null
+    if (w === null || typeof w !== 'object' || w.v !== 1) return null
+    const group = this.#signalGroup()
+    if (group === null) return w.clear !== undefined && w.clear !== null && typeof w.clear === 'object' ? w.clear : null
+    if (w.group !== group || typeof w.epoch !== 'number' || typeof w.nonce !== 'string' || typeof w.ciphertext !== 'string') return null
+    const held = this.session.getGroupKey(group, w.epoch)
+    if (held === null) return null
+    try {
+      const plain = await decryptEpochPayload(held.key, { epoch: BigInt(w.epoch), nonce: hexToBytes(w.nonce), ciphertext: hexToBytes(w.ciphertext) }, this.#signalAad(topic))
+      return JSON.parse(new TextDecoder().decode(plain)) as { payload: unknown; to: string | null }
+    } catch {
+      return null
+    }
+  }
+
+  async #runSignalLoop(): Promise<void> {
+    let ring: string | null = null
+    let after = 0
+    this.#selfDigest ??= sha256Hex(this.publicKeyHex)
+    const self = await this.#selfDigest
+    while (!this.#closed && this.#signalSubscribers.size > 0) {
+      try {
+        const res = await this.session.pollSignals({ ring, after, waitMs: SIGNAL_POLL_WAIT_MS })
+        ring = res.ring
+        after = res.cursor
+        for (const relayed of res.signals) {
+          const opened = await this.#openSignal(relayed.topic, relayed.payload)
+          if (opened === null) continue
+          if (opened.to !== null && opened.to !== this.publicKeyHex && opened.to !== self) continue
+          const signal: LogSignal = { topic: relayed.topic, payload: opened.payload, authorId: relayed.from, sentAtMs: relayed.sentAtMs }
+          for (const sub of this.#signalSubscribers) if (sub.topics === null || sub.topics.has(signal.topic)) sub.push(signal)
+        }
+      } catch {
+        if (this.#closed) break
+        // Offline or refused (not a reader yet): try again shortly
+        await new Promise(resolve => setTimeout(resolve, 2_000))
+      }
+    }
+    this.#signalLoopRunning = false
+  }
+
+  /**
+   * Live signals: ephemeral messages between the log's readers, relayed by the log service and
+   * never stored. On a private log they are sealed under its key group, so the service relays
+   * ciphertext. `send` resolves once the service took the signal; `subscribe` yields signals from
+   * other devices until its `signal` aborts or the session closes.
+   */
+  readonly signals = {
+    available: true,
+    delivery: 'relay' as const,
+    send: async (topic: string, payload: unknown, options: LogSignalSendOptions = {}): Promise<{ readonly seq: number }> => {
+      options.signal?.throwIfAborted()
+      const to = options.to ?? options.stream?.target ?? null
+      const res = await this.session.sendSignal(topic, await this.#sealSignal(topic, { payload: payload ?? null, to }))
+      return { seq: res.seq }
+    },
+    subscribe: (options: { readonly topics?: readonly string[]; readonly signal?: AbortSignal; readonly mode?: string } = {}): AsyncIterable<LogSignal> => {
+      const self = this
+      return {
+        async *[Symbol.asyncIterator]() {
+          const queue: LogSignal[] = []
+          let wake: (() => void) | null = null
+          const sub = { topics: options.topics === undefined ? null : new Set(options.topics), push(s: LogSignal) { queue.push(s); wake?.() } }
+          const end = () => wake?.()
+          self.#signalSubscribers.add(sub)
+          options.signal?.addEventListener('abort', end, { once: true })
+          self.signal.addEventListener('abort', end, { once: true })
+          if (!self.#signalLoopRunning) {
+            self.#signalLoopRunning = true
+            void self.#runSignalLoop()
+          }
+          try {
+            for (;;) {
+              while (queue.length > 0) yield queue.shift()!
+              if (options.signal?.aborted === true || self.#closed) return
+              await new Promise<void>(resolve => {
+                wake = resolve
+              })
+              wake = null
+            }
+          } finally {
+            self.#signalSubscribers.delete(sub)
+            options.signal?.removeEventListener('abort', end)
+            self.signal.removeEventListener('abort', end)
+          }
+        },
+      }
+    },
   }
 
   async close(): Promise<void> {

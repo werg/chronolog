@@ -215,6 +215,8 @@ describe('a session served over a message port', () => {
     pushed!({ topic: 'hello' })
     expect(await got).toEqual({ topic: 'hello' })
     await expect(remote.extensions.call('missing')).rejects.toMatchObject({ code: 'LOG_OWNER_METHOD_REFUSED' })
+    // Signals go through the owner's session
+    expect((await remote.signals.send('ping', { over: 'the port' })).seq).toBeGreaterThan(0)
     // The same operation id is the same write; its inspection says it settled
     expect((await remote.write('notes', 'add', { text: 'again?' }, { operationId: 'port-1' })).id).toBe(op.id)
     expect(remote.topic('notes')).toHaveLength(1)
@@ -324,4 +326,72 @@ describe('a member who gets the key after writes were made', () => {
     await a.close()
     await b.close()
   }, 120_000)
+})
+
+describe('live signals over the log service', () => {
+  it('relays sealed signals between members, addressed or to everyone, and refuses outsiders', async () => {
+    const { generateEpochKey, groupEpoch } = await import('./log-session.js')
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const owner = createLogIdentity()
+    const bob = createLogIdentity()
+    const carol = createLogIdentity()
+    const outsider = createLogIdentity()
+    const group = 'c'.repeat(64)
+    const key = generateEpochKey()
+    const genesis = await createLog(host, {
+      creator: owner,
+      domains: [{ domain: 'notes', label: group, isDefaultDomain: true, topics: ['notes'], order: 'arrival' }],
+      initialGroups: [groupEpoch(group, key)],
+    })
+    const open = (identity: typeof owner) => LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+    const a = await open(owner)
+    a.session.setGroupKey(group, 1, key)
+    await a.sync()
+    await a.admitMember({ principalHex: bob.publicKeyHex, role: 'writer' })
+    await a.admitMember({ principalHex: carol.publicKeyHex, role: 'reader' })
+    const b = await open(bob)
+    const c = await open(carol)
+    // Members publish their wrap keys, the owner delivers the page key, members fetch it
+    await b.sync()
+    await c.sync()
+    await a.sync()
+    await b.sync()
+    await c.sync()
+
+    const stop = new AbortController()
+    const received = (app: LogApplicationSession, n: number) => {
+      const got: { topic: string; payload: unknown; authorId: string }[] = []
+      return new Promise<typeof got>(resolve => {
+        void (async () => {
+          for await (const s of app.signals.subscribe({ topics: ['ping', 'direct'], signal: stop.signal })) {
+            got.push({ topic: s.topic, payload: s.payload, authorId: s.authorId })
+            if (got.length === n) resolve(got)
+          }
+        })()
+      })
+    }
+    const atB = received(b, 2)
+    const atC = received(c, 1)
+    await new Promise(resolve => setTimeout(resolve, 50))
+    await a.signals.send('ping', { hello: 'everyone' })
+    await a.signals.send('direct', { only: 'bob' }, { to: bob.publicKeyHex })
+    await a.signals.send('other', { ignored: true })
+    expect(await atB).toEqual([
+      { topic: 'ping', payload: { hello: 'everyone' }, authorId: owner.publicKeyHex },
+      { topic: 'direct', payload: { only: 'bob' }, authorId: owner.publicKeyHex },
+    ])
+    expect(await atC).toEqual([{ topic: 'ping', payload: { hello: 'everyone' }, authorId: owner.publicKeyHex }])
+
+    // The relay holds only ciphertext on a private log
+    const relayed = await b.session.pollSignals({})
+    expect(relayed.signals.length).toBeGreaterThanOrEqual(3)
+    for (const s of relayed.signals) expect(JSON.stringify(s.payload)).not.toContain('everyone')
+
+    // Someone who is not a reader cannot send or listen
+    const o = await open(outsider)
+    await expect(o.session.sendSignal('ping', { v: 1, clear: { payload: 'x', to: null } })).rejects.toThrow(/SIGNAL_UNAUTHORIZED/u)
+    await expect(o.session.pollSignals({})).rejects.toThrow(/SIGNAL_UNAUTHORIZED/u)
+    stop.abort()
+    for (const s of [a, b, c, o]) await s.close()
+  }, 60_000)
 })

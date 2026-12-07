@@ -3390,7 +3390,116 @@ export class LogService {
   hasCasNode(hash: string): Promise<boolean> {
     return this.#run(async () => (await this.store.get(`cas/pub/${hash}`)) !== null || (await this.store.get(`cas/priv/${hash}`)) !== null)
   }
+
+  // ── Live signals: ephemeral messages between a log's readers, relayed and never stored ──
+
+  readonly #signalRings = new Map<string, SignalRing>()
+
+  #ring(logId: string): SignalRing {
+    let ring = this.#signalRings.get(logId)
+    if (ring === undefined) {
+      ring = { id: bytesToHex(globalThis.crypto.getRandomValues(new Uint8Array(8))), seq: 0, items: [], waiters: new Set(), nonces: new Map() }
+      this.#signalRings.set(logId, ring)
+    }
+    const cutoff = this.#now() - SIGNAL_TTL_MS
+    while (ring.items.length > 0 && (ring.items.length > SIGNAL_RING_SIZE || ring.items[0]!.sentAtMs < cutoff)) ring.items.shift()
+    for (const [nonce, at] of ring.nonces) if (at < this.#now() - REQUEST_FRESHNESS_MS) ring.nonces.delete(nonce)
+    return ring
+  }
+
+  /** A signed request to the relay: fresh, not replayed (nonces kept in memory only), and the signer may read. */
+  async #checkSignalRequest(request: SignedHostRequest, action: 'signal' | 'signal_poll'): Promise<{ readonly signerHex: string; readonly ring: SignalRing }> {
+    if (request === null || typeof request !== 'object' || request.action !== action) throw new Error('SIGNAL_REQUEST_INVALID')
+    const log = await this.#getLog(request.logId)
+    if (request.logId !== log.genesis.logId || !verifyHostRequestSignature(request)) throw new Error('SIGNAL_REQUEST_INVALID')
+    if (!Number.isFinite(request.issuedAtMs) || Math.abs(this.#now() - request.issuedAtMs) > REQUEST_FRESHNESS_MS) throw new Error('SIGNAL_REQUEST_STALE')
+    const signerHex = bytesToHex(request.signer)
+    if (!log.authorityEval.queryCan(vString(signerHex), vString('read'), vString(log.genesis.logId)).allowed) throw new Error('SIGNAL_UNAUTHORIZED')
+    const ring = this.#ring(request.logId)
+    const nonceKey = `${signerHex}:${request.nonce}`
+    if (ring.nonces.has(nonceKey)) throw new Error('SIGNAL_REQUEST_REPLAYED')
+    ring.nonces.set(nonceKey, request.issuedAtMs)
+    return { signerHex, ring }
+  }
+
+  /**
+   * Relay a signal to the log's other readers (or to one of them, `to`). Signals are ephemeral: kept
+   * in memory for at most `SIGNAL_TTL_MS`, never stored, lost on restart. A private log's
+   * participants send them sealed under a key group (the service sees only ciphertext).
+   */
+  async sendSignal(
+    request: SignedHostRequest<{ readonly topic: string; readonly payload: unknown; readonly to?: string | null }>,
+  ): Promise<{ readonly ring: string; readonly seq: number }> {
+    const { signerHex, ring } = await this.#run(() => this.#checkSignalRequest(request, 'signal'))
+    const body = request.body as { topic?: unknown; payload?: unknown; to?: unknown } | null
+    const topic = body?.topic
+    const to = body?.to ?? null
+    if (typeof topic !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,159}$/u.test(topic)) throw new Error('SIGNAL_TOPIC_INVALID')
+    if (to !== null && (typeof to !== 'string' || !/^[0-9a-f]{64,4000}$/u.test(to))) throw new Error('SIGNAL_RECIPIENT_INVALID')
+    if (encodeKernelCbor(body?.payload ?? null).byteLength > SIGNAL_MAX_BYTES) throw new Error('SIGNAL_TOO_LARGE')
+    ring.seq += 1
+    ring.items.push({ seq: ring.seq, from: signerHex, to: to, topic, payload: body?.payload ?? null, sentAtMs: this.#now() })
+    if (ring.items.length > SIGNAL_RING_SIZE) ring.items.shift()
+    for (const wake of ring.waiters) wake()
+    return { ring: ring.id, seq: ring.seq }
+  }
+
+  /**
+   * Signals after `after` in ring `ring` (a different or absent ring: everything held), addressed
+   * to everyone or to the caller, not sent by it. With `waitMs`, waits up to that long (at most
+   * `SIGNAL_MAX_WAIT_MS`) for one to arrive.
+   */
+  async pollSignals(
+    request: SignedHostRequest<{ readonly ring?: string | null; readonly after?: number; readonly waitMs?: number }>,
+  ): Promise<{ readonly ring: string; readonly cursor: number; readonly signals: readonly RelayedSignal[] }> {
+    const { signerHex, ring } = await this.#run(() => this.#checkSignalRequest(request, 'signal_poll'))
+    const body = (request.body ?? {}) as { ring?: unknown; after?: unknown; waitMs?: unknown }
+    const after = body.ring === ring.id && typeof body.after === 'number' && Number.isSafeInteger(body.after) ? body.after : 0
+    const waitMs = typeof body.waitMs === 'number' && body.waitMs > 0 ? Math.min(body.waitMs, SIGNAL_MAX_WAIT_MS) : 0
+    const pick = () => this.#ring(request.logId).items.filter(i => i.seq > after && i.from !== signerHex && (i.to === null || i.to === signerHex))
+    let got = pick()
+    if (got.length === 0 && waitMs > 0) {
+      await new Promise<void>(resolve => {
+        const done = () => {
+          clearTimeout(timer)
+          ring.waiters.delete(done)
+          resolve()
+        }
+        const timer = setTimeout(done, waitMs)
+        ring.waiters.add(done)
+      })
+      got = pick()
+    }
+    return { ring: ring.id, cursor: Math.max(after, ring.seq), signals: got.map(({ seq, from, to, topic, payload, sentAtMs }) => ({ seq, from, to, topic, payload, sentAtMs })) }
+  }
 }
+
+/** A relayed signal as a reader receives it. */
+export interface RelayedSignal {
+  readonly seq: number
+  /** The sender's device key (hex): the signer of its send request. */
+  readonly from: string
+  readonly to: string | null
+  readonly topic: string
+  readonly payload: unknown
+  readonly sentAtMs: number
+}
+
+interface SignalRing {
+  readonly id: string
+  seq: number
+  readonly items: RelayedSignal[]
+  readonly waiters: Set<() => void>
+  readonly nonces: Map<string, number>
+}
+
+/** Signals a log's relay holds at most, and for how long. */
+export const SIGNAL_RING_SIZE = 512
+export const SIGNAL_TTL_MS = 120_000
+/** Most bytes in one signal's payload (CBOR). */
+export const SIGNAL_MAX_BYTES = 64 * 1024
+/** The longest a poll waits for a signal. */
+export const SIGNAL_MAX_WAIT_MS = 25_000
 
 /** What a client needs from a service to build a genesis: its sequencer key and its clock. */
 export interface LogServiceInfo {
@@ -3466,6 +3575,8 @@ export const LOG_SERVICE_METHODS = [
   'hasCasNode',
   'putContent',
   'getContent',
+  'sendSignal',
+  'pollSignals',
 ] as const satisfies readonly (keyof LogService)[]
 
 export type LogServiceMethod = (typeof LOG_SERVICE_METHODS)[number]
@@ -4513,6 +4624,18 @@ export class LogSession {
   }
 
   /** Fetch and open this device's lockbox for each key group's current epoch it lacks; returns how many opened. */
+  /** Relay a live signal through the log service to the log's other readers (or one, `to`). */
+  async sendSignal(topic: string, payload: unknown, options: { readonly to?: string | null } = {}): Promise<{ readonly ring: string; readonly seq: number }> {
+    if (!this.host) throw new Error('SESSION_NO_HOST')
+    return this.host.sendSignal(this.#request('signal', this.logId, { topic, payload, to: options.to ?? null }))
+  }
+
+  /** Signals relayed since `after` in `ring` (waiting up to `waitMs` for one). */
+  async pollSignals(params: { readonly ring?: string | null; readonly after?: number; readonly waitMs?: number } = {}) {
+    if (!this.host) throw new Error('SESSION_NO_HOST')
+    return this.host.pollSignals(this.#request('signal_poll', this.logId, { ring: params.ring ?? null, after: params.after ?? 0, waitMs: params.waitMs ?? 0 }))
+  }
+
   async fetchGroupKeys(): Promise<number> {
     const at = this.#authorityView?.latest()
     if (at === undefined || !this.host) return 0

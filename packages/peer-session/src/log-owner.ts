@@ -19,6 +19,8 @@ import type {
   LogOperationInspection,
   LogReadView,
   LogRevision,
+  LogSignal,
+  LogSignalSendOptions,
   LogSubmission,
 } from './log-application.js'
 
@@ -71,6 +73,7 @@ type OwnerMessage =
       readonly grants: Readonly<Record<string, readonly string[]>>
     }
   | { readonly protocol: typeof LOG_OWNER_PROTOCOL; readonly event: 'extension'; readonly message: unknown }
+  | { readonly protocol: typeof LOG_OWNER_PROTOCOL; readonly event: 'signal'; readonly subscription: number; readonly signal: LogSignal }
 
 /**
  * Methods an application adds to its owner (called as `extensions.call(name, args)`), with the
@@ -87,7 +90,7 @@ export type LogOwnerAccess = 'read' | 'write' | 'admin'
 
 const READ_METHODS = new Set([
   'snapshot', 'query', 'members', 'invites', 'operation.get', 'operation.inspect', 'operation.materialized', 'operation.finalized',
-  'content.get', 'content.has', 'content.isPinned', 'sync',
+  'content.get', 'content.has', 'content.isPinned', 'sync', 'signals.send', 'signals.subscribe', 'signals.unsubscribe',
 ])
 const WRITE_METHODS = new Set([...READ_METHODS, 'submit', 'operation.retry', 'content.put', 'content.pin', 'content.unpin', 'setOnline', 'join'])
 
@@ -128,6 +131,7 @@ export function serveLogApplication(
     }
   }
   const wire = (op: { readonly id: string; readonly operationId: string } | null): WireOperation | null => (op === null ? null : { id: op.id, operationId: op.operationId })
+  const subscriptions = new Map<number, AbortController>()
   const op = async (operationId: string) => {
     const found = await session.operations.get(operationId)
     if (found === null) throw Object.assign(new Error('LOG_OPERATION_UNKNOWN'), { code: 'LOG_OPERATION_UNKNOWN' })
@@ -164,6 +168,29 @@ export function serveLogApplication(
     'content.pin': (target: BlobReference | string) => session.content.pin(target),
     'content.unpin': (target: BlobReference | string) => session.content.unpin(target),
     'content.isPinned': (target: BlobReference | string) => session.content.isPinned(target),
+    'signals.send': async (topic: string, payload: unknown, sendOptions?: LogSignalSendOptions) => {
+      const { signal: _ignored, ...rest } = sendOptions ?? {}
+      return session.signals.send(topic, payload, rest)
+    },
+    'signals.subscribe': (subscription: number, topics?: readonly string[]) => {
+      if (!Number.isSafeInteger(subscription) || subscriptions.has(subscription)) throw Object.assign(new Error('LOG_SIGNAL_SUBSCRIPTION_INVALID'), { code: 'LOG_SIGNAL_SUBSCRIPTION_INVALID' })
+      const stop = new AbortController()
+      subscriptions.set(subscription, stop)
+      void (async () => {
+        try {
+          for await (const signal of session.signals.subscribe({ ...(topics !== undefined ? { topics } : {}), signal: stop.signal })) {
+            post({ protocol: LOG_OWNER_PROTOCOL, event: 'signal', subscription, signal })
+          }
+        } finally {
+          subscriptions.delete(subscription)
+        }
+      })()
+      return true
+    },
+    'signals.unsubscribe': (subscription: number) => {
+      subscriptions.get(subscription)?.abort()
+      return true
+    },
   }
   const onMessage = (event: MessageEvent) => {
     const req = event.data as Request | null
@@ -196,6 +223,8 @@ export function serveLogApplication(
     stopChange()
     stopStatus()
     stopExtension?.()
+    for (const stop of subscriptions.values()) stop.abort()
+    subscriptions.clear()
   }
 }
 
@@ -249,6 +278,13 @@ export interface RemoteLogApplication {
     unpin(target: BlobReference | string): Promise<void>
     isPinned(target: BlobReference | string): Promise<boolean>
   }
+  /** Live signals through the owner's session (see `LogApplicationSession.signals`). */
+  readonly signals: {
+    readonly available: boolean
+    readonly delivery: 'relay'
+    send(topic: string, payload: unknown, options?: LogSignalSendOptions): Promise<{ readonly seq: number }>
+    subscribe(options?: { readonly topics?: readonly string[]; readonly signal?: AbortSignal; readonly mode?: string }): AsyncIterable<LogSignal>
+  }
   /** The owner's application-defined methods and pushed messages (`LogOwnerExtensions`). */
   readonly extensions: {
     call<T = unknown>(name: string, args?: readonly unknown[]): Promise<T>
@@ -273,6 +309,8 @@ export async function connectLogApplication(port: LogOwnerPort, options: { reado
   const changeListeners = new Set<(change: LogChange) => void>()
   const statusListeners = new Set<(status: LogApplicationStatus) => void>()
   const extensionListeners = new Set<(message: unknown) => void>()
+  const signalListeners = new Map<number, (signal: LogSignal) => void>()
+  let nextSubscription = 1
   const each = <T>(listeners: Set<(v: T) => void>, value: T) => {
     for (const l of listeners) {
       try {
@@ -294,6 +332,8 @@ export async function connectLogApplication(port: LogOwnerPort, options: { reado
         each(changeListeners, m.change)
       } else if (m.event === 'extension') {
         each(extensionListeners, m.message)
+      } else if (m.event === 'signal') {
+        signalListeners.get(m.subscription)?.(m.signal)
       } else {
         // Membership changes (a join, a removal) arrive with the status that follows them
         grants = m.grants
@@ -433,6 +473,45 @@ export async function connectLogApplication(port: LogOwnerPort, options: { reado
       pin: target => call('content.pin', target),
       unpin: target => call('content.unpin', target),
       isPinned: target => call('content.isPinned', target),
+    },
+    signals: {
+      available: true,
+      delivery: 'relay',
+      send: (topic, payload, sendOptions) => {
+        sendOptions?.signal?.throwIfAborted()
+        const { signal: _ignored, ...rest } = sendOptions ?? {}
+        return call('signals.send', topic, payload, rest)
+      },
+      subscribe: (subscribeOptions = {}) => ({
+        async *[Symbol.asyncIterator]() {
+          const id = nextSubscription++
+          const queue: LogSignal[] = []
+          let wake: (() => void) | null = null
+          const end = () => wake?.()
+          signalListeners.set(id, s => {
+            queue.push(s)
+            wake?.()
+          })
+          subscribeOptions.signal?.addEventListener('abort', end, { once: true })
+          lifetime.signal.addEventListener('abort', end, { once: true })
+          try {
+            await call('signals.subscribe', id, subscribeOptions.topics)
+            for (;;) {
+              while (queue.length > 0) yield queue.shift()!
+              if (subscribeOptions.signal?.aborted === true || lifetime.signal.aborted) return
+              await new Promise<void>(resolve => {
+                wake = resolve
+              })
+              wake = null
+            }
+          } finally {
+            signalListeners.delete(id)
+            subscribeOptions.signal?.removeEventListener('abort', end)
+            lifetime.signal.removeEventListener('abort', end)
+            void call('signals.unsubscribe', id).catch(() => {})
+          }
+        },
+      }),
     },
     extensions: {
       call: (name, args = []) => call(`ext:${name}`, ...args),

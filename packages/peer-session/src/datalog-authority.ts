@@ -1267,6 +1267,8 @@ export type HostRequestAction =
   | 'delete_log'
   | 'export_log'
   | 'put_content'
+  | 'signal'
+  | 'signal_poll'
 
 export interface SignedHostRequest<B = unknown> {
   readonly action: HostRequestAction
