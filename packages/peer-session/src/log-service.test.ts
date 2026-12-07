@@ -1,5 +1,5 @@
-import { MemoryBytesStore } from '@chronolog/records'
-import { computeStatementHash, type DomainProgram } from '@chronolog/kernel'
+import { MemoryBytesStore, type BytesStore } from '@chronolog/records'
+import { signFact, type DomainProgram } from '@chronolog/kernel'
 import { describe, expect, it } from 'vitest'
 import {
   LogSession,
@@ -15,7 +15,6 @@ import {
 import { DatabaseSync } from 'node:sqlite'
 import {
   LOG_STORAGE_SCHEMA_SQL,
-  MemoryLogJournal,
   createSqlLogStorage,
   connectLogService,
   createLogServiceHandler,
@@ -47,11 +46,10 @@ describe('hosted log service', () => {
     expect(back.n).toBe(-3.5)
   })
 
-  it('serves sessions over HTTP and comes back to the same state from its journal after a restart', async () => {
+  it('serves sessions over HTTP and goes on from its store after a restart, without replaying anything', async () => {
     const identity = createLogIdentity({ accountId: 'log-service' })
-    const journal = new MemoryLogJournal()
     const store = new MemoryBytesStore()
-    const first = await openLogServiceHost({ identity, journal, store })
+    const first = openLogServiceHost({ identity, store })
     const { client } = overHttp(first)
 
     const owner = createLogIdentity({ accountId: 'acct:owner' })
@@ -106,19 +104,16 @@ describe('hosted log service', () => {
     expect((await memberSession.syncWithHost()).pushedCount).toBe(2)
 
     const before = await first.boot({ logId: genesis.logId })
-    const teamBefore = first.service.getEntriesByFactIds(genesis.logId, 'team', [])
-    expect(teamBefore).toEqual([])
-    expect(journal.records.length).toBeGreaterThanOrEqual(4)
+    expect(await first.service.getEntriesByFactIds(genesis.logId, 'team', [])).toEqual([])
 
-    // Restart: a new host on the same journal and store replays every accepted call
-    const second = await openLogServiceHost({ identity, journal, store })
-    expect(second.replayed).toBe(journal.records.length)
+    // Restart: a new host on the same store reads what the last one committed, signatures and all
+    const second = openLogServiceHost({ identity, store })
     const after = await second.boot({ logId: genesis.logId })
     expect(after.authorityRoot).toBe(before.authorityRoot)
-    // Statements are signed again on replay (hedged signatures differ); their hashes are the same
-    expect(computeStatementHash(after.domainStatements['feed']!)).toBe(computeStatementHash(before.domainStatements['feed']!))
-    const feed = (h: LogServiceHost) => h.service.pullAfter(genesis.logId, 'feed', 0).entries.map(e => e.factId)
-    expect(feed(second)).toEqual(feed(first))
+    expect(after.domainStatements).toEqual(before.domainStatements)
+    expect(after.authorityClaim).toEqual(before.authorityClaim)
+    const feed = async (h: LogServiceHost) => (await h.service.pullAfter(genesis.logId, 'feed', 0)).entries.map(e => e.factId)
+    expect(await feed(second)).toEqual(await feed(first))
 
     // The restarted host keeps serving: a new device boots, and writes continue the positions
     const { client: secondClient } = overHttp(second)
@@ -126,48 +121,121 @@ describe('hosted log service', () => {
     expect((await reader.bootFromHost()).unwrappedLockboxCount).toBe(1)
     reader.authorCommand({ domain: 'feed', topic: 'feed', command: 'add', input: { text: 'after restart' }, authorTimeMs: Date.now() })
     expect((await reader.syncWithHost()).pushedCount).toBe(1)
-    expect(feed(second)).toHaveLength(2)
+    expect(await feed(second)).toHaveLength(2)
   })
 
-  it('keeps its store and journal in SQLite and reopens from them', async () => {
+  it('opens a log by reading its head records, however long its history', async () => {
+    // Count the records a fresh service reads to open a log and sequence one more entry
+    const coldStart = async (history: number): Promise<number> => {
+      const store = new MemoryBytesStore()
+      const identity = createLogIdentity()
+      const owner = createLogIdentity()
+      const writer = openLogServiceHost({ identity, store })
+      const genesis = await createLog(writer, {
+        creator: owner,
+        domains: [{ domain: 'feed', label: 'public', isDefaultDomain: true, topics: ['feed'], order: 'arrival' }],
+      })
+      const session = new LogSession({
+        logId: genesis.logId, identity: owner, host: writer, domains: genesis.domains, programs: [notes],
+        initialBindings: [{ domain: 'feed', topic: 'feed', programHash: notes.hash, initialState: [] }],
+      })
+      for (let i = 0; i < history; i++) session.authorCommand({ domain: 'feed', topic: 'feed', command: 'add', input: { i }, authorTimeMs: Date.now() })
+      await session.syncWithHost()
+      let reads = 0
+      const counted: BytesStore = {
+        ...store,
+        get: key => (reads++, store.get(key)),
+        put: (key, value) => store.put(key, value),
+        putMany: entries => store.putMany(entries),
+        deleteMany: keys => store.deleteMany(keys),
+        async *iteratePrefix(prefix: string) {
+          for await (const e of store.iteratePrefix(prefix)) {
+            reads++
+            yield e
+          }
+        },
+      }
+      // A fresh service on the same store sequences one more entry and serves it
+      const reopened = openLogServiceHost({ identity, store: counted })
+      const publicFact = signFact(
+        {
+          v: 1,
+          author: owner.publicKey,
+          authorTime: Date.now(),
+          target: { kind: 'log', logId: genesis.logId },
+          label: 'public',
+          epoch: 0,
+          parts: [{ kind: 'command', topic: 'feed', command: 'add', input: { last: true } }],
+        },
+        owner.signingSeed,
+      )
+      expect((await reopened.submitEntry(genesis.logId, { domain: 'feed', publicFact })).ok).toBe(true)
+      expect((await reopened.pullAfter(genesis.logId, 'feed', history)).entries).toHaveLength(1)
+      return reads
+    }
+    const short = await coldStart(3)
+    const long = await coldStart(120)
+    expect(long).toBe(short)
+  })
+
+  it('writes nothing for a call that fails', async () => {
+    const store = new MemoryBytesStore()
+    const host = openLogServiceHost({ identity: createLogIdentity(), store })
+    const owner = createLogIdentity()
+    const group = 'e'.repeat(64)
+    // The lockbox names an epoch the creator's facts do not start: the log is not opened at all
+    const stray = await sealGroupLockbox({
+      logId: '0'.repeat(64), group, epoch: 2, epochKey: generateEpochKey(),
+      recipientPublicKeyHex: owner.publicKeyHex, recipientWrapPublicKey: owner.wrapPublicKey,
+    })
+    await expect(
+      createLog(host, { creator: owner, initialGroups: [groupEpoch(group, generateEpochKey())], initialLockboxes: [stray] }),
+    ).rejects.toThrow(/LOCKBOX/u)
+    const keys: string[] = []
+    for await (const e of store.iteratePrefix('log/')) keys.push(e.key)
+    expect(keys).toEqual([])
+    // The service is still usable
+    const genesis = await createLog(host, { creator: owner })
+    expect((await host.genesisOf(genesis.logId)).logId).toBe(genesis.logId)
+  })
+
+  it('keeps its store in SQLite, committing each call in one transaction, and reopens from it', async () => {
     const db = new DatabaseSync(':memory:')
     db.exec(LOG_STORAGE_SCHEMA_SQL)
+    let transactions = 0
     const runner = {
       run: (sql: string, params: readonly (string | number | Uint8Array | null)[]) => void db.prepare(sql).run(...params),
       all: (sql: string, params: readonly (string | number | Uint8Array | null)[]) =>
         db.prepare(sql).all(...params) as Record<string, unknown>[],
+      transaction: <T>(fn: () => T): T => {
+        transactions++
+        db.exec('BEGIN')
+        try {
+          const out = fn()
+          db.exec('COMMIT')
+          return out
+        } catch (err) {
+          db.exec('ROLLBACK')
+          throw err
+        }
+      },
     }
     const identity = createLogIdentity()
-    const first = await openLogServiceHost({ identity, ...createSqlLogStorage(runner) })
+    const first = openLogServiceHost({ identity, store: createSqlLogStorage(runner) })
     const owner = createLogIdentity()
     const genesis = await createLog(first, { creator: owner })
     await admitPrincipal(first, genesis.logId, { admitter: owner, principalHex: createLogIdentity().publicKeyHex, role: 'writer' })
-    const reopened = await openLogServiceHost({ identity, ...createSqlLogStorage(runner) })
-    expect(reopened.replayed).toBe(2)
-    expect((await reopened.boot({ logId: genesis.logId })).authorityRoot).toBe((await first.boot({ logId: genesis.logId })).authorityRoot)
-    const storage = createSqlLogStorage(runner).store
+    expect(transactions).toBeGreaterThanOrEqual(2)
+    const reopened = openLogServiceHost({ identity, store: createSqlLogStorage(runner) })
+    expect(await reopened.boot({ logId: genesis.logId })).toEqual(await first.boot({ logId: genesis.logId }))
+    const storage = createSqlLogStorage(runner)
     await storage.put('cas/pub/x', new Uint8Array([1]))
     expect(await storage.compareAndSwap!('cas/pub/x', new Uint8Array([2]), new Uint8Array([3]))).toBe(false)
     expect(await storage.keys!('cas/pub/')).toContain('cas/pub/x')
   })
 
-  it('refuses to open from a journal whose recorded call the rules now refuse', async () => {
-    const identity = createLogIdentity()
-    const journal = new MemoryLogJournal()
-    const host = await openLogServiceHost({ identity, journal })
-    const owner = createLogIdentity()
-    const genesis = await createLog(host, { creator: owner })
-    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: createLogIdentity().publicKeyHex, role: 'writer' })
-    // Swap the admit fact's author for someone who holds no admit right
-    const stranger = createLogIdentity()
-    const record = decodeLogWire(journal.records[1]!) as { m: string; a: [string, { author: Uint8Array }] }
-    record.a[1].author = stranger.publicKey
-    journal.records[1] = encodeLogWire(record)
-    await expect(openLogServiceHost({ identity, journal })).rejects.toThrow(/LOG_JOURNAL_DIVERGED: record 1/u)
-  })
-
   it('serves only the methods it is given, by POST, with argument lists', async () => {
-    const host = await openLogServiceHost({ identity: createLogIdentity(), journal: new MemoryLogJournal() })
+    const host = openLogServiceHost({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const { handler } = overHttp(host, { methods: ['info', 'boot'] })
     const post = (path: string, body: string) => handler(new Request(`http://service.test${path}`, { method: 'POST', body }))
     expect((await post('/log/info', '[]'))!.status).toBe(200)

@@ -75,6 +75,17 @@ export interface SettledPrefixRecord {
   readonly irreversibleEffectReleased: boolean
 }
 
+/** A tracker's state without its history (`DomainSettlementTracker.snapshot`). */
+export interface SettlementTrackerSnapshot {
+  readonly contract: SettlementContract
+  readonly tip: SettledPrefixRecord | null
+  readonly recoveryFence: number
+  readonly revokedRecoverySigners: readonly string[]
+  readonly takeoverByAnchor: readonly (readonly [string, string])[]
+  readonly haltedEquivocation: EquivocationEvidence | null
+  readonly haltedTakeoverConflict: TakeoverConflictEvidence | null
+}
+
 export type StatementStepResult =
   | { readonly status: 'accepted'; readonly record: SettledPrefixRecord; readonly supersededPreviousEpoch?: number }
   | { readonly status: 'superseded'; readonly reason: string; readonly currentEpoch: number }
@@ -110,6 +121,42 @@ export class DomainSettlementTracker {
 
   constructor(initialContract: SettlementContract) {
     this.#contract = initialContract
+  }
+
+  /**
+   * What a tracker needs to go on from its tip: the contract, the tip, the recovery fence, the
+   * takeovers it has seen and any halt. Bounded by the tracker's state, never its history, so a
+   * service that persists it resumes a domain without replaying statements. A restored tracker
+   * keeps only its tip record: it detects equivocation at later heights, and a takeover anchored
+   * below its tip is checked against released effects it still holds.
+   */
+  snapshot(): SettlementTrackerSnapshot {
+    const tip = this.#history.get(this.#tipHeight) ?? null
+    return {
+      contract: this.#contract,
+      tip,
+      recoveryFence: this.#recoveryFence,
+      revokedRecoverySigners: [...this.#revokedRecoverySigners].sort(),
+      takeoverByAnchor: [...this.#takeoverByAnchor.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)),
+      haltedEquivocation: this.#haltedEquivocation,
+      haltedTakeoverConflict: this.#haltedTakeoverConflict,
+    }
+  }
+
+  /** A tracker that goes on from `snapshot` (`snapshot()`), optionally under a new contract. */
+  static restore(snapshot: SettlementTrackerSnapshot, contract?: SettlementContract): DomainSettlementTracker {
+    const t = new DomainSettlementTracker(contract ?? snapshot.contract)
+    if (snapshot.tip !== null) {
+      t.#history.set(snapshot.tip.height, snapshot.tip)
+      t.#tipHeight = snapshot.tip.height
+      t.#tipHash = snapshot.tip.statementHash
+    }
+    t.#recoveryFence = snapshot.recoveryFence
+    for (const s of snapshot.revokedRecoverySigners) t.#revokedRecoverySigners.add(s)
+    for (const [k, v] of snapshot.takeoverByAnchor) t.#takeoverByAnchor.set(k, v)
+    t.#haltedEquivocation = snapshot.haltedEquivocation
+    t.#haltedTakeoverConflict = snapshot.haltedTakeoverConflict
+    return t
   }
 
   get contract(): SettlementContract {

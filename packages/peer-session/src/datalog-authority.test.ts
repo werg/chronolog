@@ -391,14 +391,14 @@ describe('host actions need signed facts or signed requests', () => {
   it('stores only lockboxes from readers that match the on-log key commitment, once', async () => {
     const { host, owner, writer, outsider, genesis, box, req } = await teamLog()
     const good = await box(writer)
-    expect(host.storeLockboxes(genesis.logId, req(outsider, 'store_lockboxes', { lockboxes: [good] })).ok).toBe(false)
+    expect((await host.storeLockboxes(genesis.logId, req(outsider, 'store_lockboxes', { lockboxes: [good] }))).ok).toBe(false)
     const forged = await box(writer, generateEpochKey())
-    expect(host.storeLockboxes(genesis.logId, req(owner, 'store_lockboxes', { lockboxes: [forged] })).ok).toBe(false)
+    expect((await host.storeLockboxes(genesis.logId, req(owner, 'store_lockboxes', { lockboxes: [forged] }))).ok).toBe(false)
     const request = req(owner, 'store_lockboxes', { lockboxes: [good] })
-    expect(host.storeLockboxes(genesis.logId, request).ok).toBe(true)
-    expect(host.storeLockboxes(genesis.logId, request).ok).toBe(false) // replayed nonce
+    expect((await host.storeLockboxes(genesis.logId, request)).ok).toBe(true)
+    expect((await host.storeLockboxes(genesis.logId, request)).ok).toBe(false) // replayed nonce
     const replacement = await box(writer)
-    expect(host.storeLockboxes(genesis.logId, req(owner, 'store_lockboxes', { lockboxes: [replacement] })).ok).toBe(false)
+    expect((await host.storeLockboxes(genesis.logId, req(owner, 'store_lockboxes', { lockboxes: [replacement] }))).ok).toBe(false)
   })
 
   it('refuses requests issued too far from the service clock, so a replay cannot outlive its nonce', async () => {
@@ -406,13 +406,13 @@ describe('host actions need signed facts or signed requests', () => {
     const good = await box(writer)
     const at = (issuedAtMs: number) =>
       signHostRequest({ action: 'store_lockboxes', logId: genesis.logId, body: { lockboxes: [good] }, issuedAtMs, signer: owner })
-    expect(host.storeLockboxes(genesis.logId, at(clock.ms - REQUEST_FRESHNESS_MS - 1))).toEqual({ ok: false, reason: 'REQUEST_STALE' })
-    expect(host.storeLockboxes(genesis.logId, at(clock.ms + REQUEST_FRESHNESS_MS + 1))).toEqual({ ok: false, reason: 'REQUEST_STALE' })
+    expect(await host.storeLockboxes(genesis.logId, at(clock.ms - REQUEST_FRESHNESS_MS - 1))).toEqual({ ok: false, reason: 'REQUEST_STALE' })
+    expect(await host.storeLockboxes(genesis.logId, at(clock.ms + REQUEST_FRESHNESS_MS + 1))).toEqual({ ok: false, reason: 'REQUEST_STALE' })
     const request = at(clock.ms)
-    expect(host.storeLockboxes(genesis.logId, request).ok).toBe(true)
+    expect((await host.storeLockboxes(genesis.logId, request)).ok).toBe(true)
     // Once its nonce is forgotten, the request is already stale
     clock.ms += REQUEST_FRESHNESS_MS + 1
-    expect(host.storeLockboxes(genesis.logId, request)).toEqual({ ok: false, reason: 'REQUEST_STALE' })
+    expect(await host.storeLockboxes(genesis.logId, request)).toEqual({ ok: false, reason: 'REQUEST_STALE' })
   })
 
   it('accepts a boot proof once, and only while fresh', async () => {
@@ -501,19 +501,19 @@ describe('host actions need signed facts or signed requests', () => {
     ).rejects.toThrow(/AUTHORITY_UNAUTHORIZED/u)
     const rot = await rotateGroupEpoch(host, genesis.logId, { rotator: owner, next: groupEpoch(group, key2, 2), newLockboxes: boxes })
     expect(rot.minWriteEpoch).toBe(2)
-    expect(host.getGroupEpochInfo(genesis.logId, group)).toEqual({ currentEpoch: 2, minWriteEpoch: 2 })
+    expect(await host.getGroupEpochInfo(genesis.logId, group)).toEqual({ currentEpoch: 2, minWriteEpoch: 2 })
   })
 
   it('subscribes and delivers only for the signer, and only readers subscribe to groups', async () => {
     const { host, writer, outsider, group, req } = await teamLog()
-    expect(() => host.registerSubscription(req(outsider, 'subscribe', { group, opaqueTags: [] }))).toThrow(/UNAUTHORIZED/u)
-    const sub = host.registerSubscription(req(writer, 'subscribe', { group, opaqueTags: [] }))
+    await expect(host.registerSubscription(req(outsider, 'subscribe', { group, opaqueTags: [] }))).rejects.toThrow(/UNAUTHORIZED/u)
+    const sub = await host.registerSubscription(req(writer, 'subscribe', { group, opaqueTags: [] }))
     expect(sub.subscriberHex).toBe(writer.publicKeyHex)
-    expect(() =>
+    await expect(
       host.updateSubscriptionTags(req(outsider, 'update_subscription', { subscriptionId: sub.subscriptionId, opaqueTags: ['x'] })),
-    ).toThrow(/SUBSCRIPTION_NOT_YOURS/u)
+    ).rejects.toThrow(/SUBSCRIPTION_NOT_YOURS/u)
     // The queue drained is always the signer's own
-    expect(host.deliverNotices(req(outsider, 'deliver_notices', { consume: true }))).toHaveLength(0)
+    expect(await host.deliverNotices(req(outsider, 'deliver_notices', { consume: true }))).toHaveLength(0)
   })
 
   it('needs bind to publish exports or declare imports, read to relay an import, admin to delete', async () => {

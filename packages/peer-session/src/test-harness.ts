@@ -701,7 +701,7 @@ export async function createLogSessionTest(options: CreateLogSessionTestOptions)
     : []
 
   if (lockboxes.length > 0) {
-    host.storeLockboxes(
+    await host.storeLockboxes(
       genesis.logId,
       signHostRequest({
         action: 'store_lockboxes',

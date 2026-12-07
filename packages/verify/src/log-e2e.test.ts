@@ -115,7 +115,7 @@ describe('Phase 3 Redesign E2E Acceptance Suite (Workstreams d, e, k)', () => {
       recipientPublicKeyHex: newDevice.publicKeyHex,
       recipientWrapPublicKey: newDevice.wrapPublicKey,
     })
-    expect(host.storeLockboxes(genesis.logId, signed(owner, 'store_lockboxes', genesis.logId, { lockboxes: [ownerBox] })).ok).toBe(true)
+    expect((await host.storeLockboxes(genesis.logId, signed(owner, 'store_lockboxes', genesis.logId, { lockboxes: [ownerBox] }))).ok).toBe(true)
 
     // Owner writes a public entry (height 1) + checkpoint, then a second public entry (delta) + private entry
     const ownerSession = new LogSession({
@@ -615,7 +615,7 @@ describe('Phase 3 Redesign E2E Acceptance Suite (Workstreams d, e, k)', () => {
     expect(captainBad1.flaggedBadNotices).toHaveLength(1)
     // After 1 confirmed bad notice (< K=2), spammer's notify capability is NOT yet revoked
     clock.set(3000)
-    expect(host.canNotify(genesis.logId, groupId, spammer.publicKeyHex)).toBe(true)
+    expect(await host.canNotify(genesis.logId, groupId, spammer.publicKeyHex)).toBe(true)
 
     // Forged bad notice #2 -> second independent confirmation reaches K = 2 -> REVOKED!
     spammerS.authorCommand({
@@ -635,7 +635,7 @@ describe('Phase 3 Redesign E2E Acceptance Suite (Workstreams d, e, k)', () => {
     expect(pilotBad2.flaggedBadNotices).toHaveLength(1)
     expect(captainBad2.flaggedBadNotices).toHaveLength(1)
     clock.set(3100)
-    expect(host.canNotify(genesis.logId, groupId, spammer.publicKeyHex)).toBe(false)
+    expect(await host.canNotify(genesis.logId, groupId, spammer.publicKeyHex)).toBe(false)
 
     // Spammer's 3rd attempt is silently dropped from Layer-2 delivery by the host!
     spammerS.authorCommand({
@@ -661,7 +661,7 @@ describe('Phase 3 Redesign E2E Acceptance Suite (Workstreams d, e, k)', () => {
       initialGroups: [groupEpoch(groupId, epoch1Key)],
     })
     await admitPrincipal(host, paranoidGenesis.logId, { admitter: alice, principalHex: reviewPilot.publicKeyHex, role: 'writer' })
-    const pSub = host.registerSubscription(
+    const pSub = await host.registerSubscription(
       signed(reviewPilot, 'subscribe', paranoidGenesis.logId, {
         group: groupId,
         opaqueTags: ['should-be-stripped'],
@@ -820,10 +820,10 @@ describe('Phase 3 Redesign E2E Acceptance Suite (Workstreams d, e, k)', () => {
 
     // Also store a parent-only CAS blob that only the parent retains
     const parentOnlyBlob = await host.cas.put(utf8('parent-only-ephemeral-artifact'), [], 'public')
-    host.retainRoot(parentGenesis.logId, parentOnlyBlob)
+    await host.retainRoot(parentGenesis.logId, parentOnlyBlob)
 
-    expect(host.getRootRefCount(sharedCpRoot)).toBe(1)
-    expect(host.getRootRefCount(parentOnlyBlob)).toBe(1)
+    expect(await host.getRootRefCount(sharedCpRoot)).toBe(1)
+    expect(await host.getRootRefCount(parentOnlyBlob)).toBe(1)
 
     // 6a. Local provisional fork (`baseCut: 'local'`) captures unsynced offline edits with zero host I/O!
     parentSession.setOnline(false)
@@ -851,13 +851,13 @@ describe('Phase 3 Redesign E2E Acceptance Suite (Workstreams d, e, k)', () => {
     expect(persistentFork.descriptor.stateRoot).toBe(sharedCpRoot) // O(1) reuse!
     expect(persistentFork.childLogId).toBeDefined()
     expect(persistentFork.inheritedGroupKeys?.get(groupId)?.get(1)).toEqual(epoch1Key)
-    expect(host.getRootRefCount(sharedCpRoot)).toBe(2) // Parent + persistent child fork!
+    expect(await host.getRootRefCount(sharedCpRoot)).toBe(2) // Parent + persistent child fork!
 
     // Delete parent log: parent-only blob is swept, while sharedCpRoot & sharedLeaf stay alive for child!
     const parentDel = await host.deleteLog(signed(alice, 'delete_log', parentGenesis.logId, {}))
     expect(parentDel.preservedSharedRoots).toContain(sharedCpRoot)
-    expect(host.getRootRefCount(sharedCpRoot)).toBe(1)
-    expect(host.getRootRefCount(parentOnlyBlob)).toBe(0)
+    expect(await host.getRootRefCount(sharedCpRoot)).toBe(1)
+    expect(await host.getRootRefCount(parentOnlyBlob)).toBe(0)
     expect(await host.hasCasNode(parentOnlyBlob)).toBe(false) // Parent-only garbage swept!
     expect(await host.hasCasNode(sharedCpRoot)).toBe(true)    // Shared fork root preserved!
     expect(await host.hasCasNode(sharedLeaf)).toBe(true)      // Shared fork closure preserved!
@@ -865,7 +865,7 @@ describe('Phase 3 Redesign E2E Acceptance Suite (Workstreams d, e, k)', () => {
 
     // Deleting the child fork drops the final reference -> shared roots are now cleanly swept!
     await host.deleteLog(signed(alice, 'delete_log', persistentFork.childLogId!, {}))
-    expect(host.getRootRefCount(sharedCpRoot)).toBe(0)
+    expect(await host.getRootRefCount(sharedCpRoot)).toBe(0)
     expect(await host.hasCasNode(sharedCpRoot)).toBe(false)
     expect(await host.hasCasNode(sharedLeaf)).toBe(false)
 
@@ -919,7 +919,7 @@ describe('Phase 3 Redesign E2E Acceptance Suite (Workstreams d, e, k)', () => {
     expect(cleanFork.cleanForkResult?.rowsCopied).toBe(1)
     expect(cleanFork.inheritedGroupKeys).toBeUndefined() // Clean forks NEVER inherit parent epoch keys!
     expect(cleanFork.childLogId).toBeDefined()
-    expect(cleanHost.getRootRefCount(cleanFork.cleanForkResult!.cleanDbRoot)).toBe(1)
+    expect(await cleanHost.getRootRefCount(cleanFork.cleanForkResult!.cleanDbRoot)).toBe(1)
   })
 
   // =========================================================================

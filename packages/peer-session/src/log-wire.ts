@@ -1,0 +1,78 @@
+/**
+ * The log service's wire codec: JSON with tagged bytes (`$b`, base64), maps (`$m`), sets (`$s`),
+ * bigints (`$n`) and undefined (`$u`). Requests, answers and the service's stored records use it.
+ */
+
+const TAGS = new Set(['$b', '$m', '$s', '$n', '$u'])
+
+function bytesToBase64(bytes: Uint8Array): string {
+  let out = ''
+  for (let i = 0; i < bytes.length; i += 0x8000) {
+    out += String.fromCharCode(...bytes.subarray(i, i + 0x8000))
+  }
+  return btoa(out)
+}
+
+function base64ToBytes(text: string): Uint8Array {
+  const raw = atob(text)
+  const out = new Uint8Array(raw.length)
+  for (let i = 0; i < raw.length; i++) out[i] = raw.charCodeAt(i)
+  return out
+}
+
+function toWire(value: unknown): unknown {
+  if (value === undefined) return { $u: 1 }
+  if (value === null || typeof value === 'string' || typeof value === 'boolean') return value
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) throw new Error('LOG_WIRE_UNENCODABLE: non-finite number')
+    return value
+  }
+  if (typeof value === 'bigint') return { $n: value.toString() }
+  if (value instanceof Uint8Array) return { $b: bytesToBase64(value) }
+  if (Array.isArray(value)) return value.map(toWire)
+  if (value instanceof Map) return { $m: [...value.entries()].map(([k, v]) => [toWire(k), toWire(v)]) }
+  if (value instanceof Set) return { $s: [...value].map(toWire) }
+  if (typeof value === 'object') {
+    const out: Record<string, unknown> = {}
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (v !== undefined) out[k] = toWire(v)
+    }
+    return out
+  }
+  throw new Error(`LOG_WIRE_UNENCODABLE: ${typeof value}`)
+}
+
+function fromWire(value: unknown): unknown {
+  if (value === null || typeof value !== 'object') return value
+  if (Array.isArray(value)) return value.map(fromWire)
+  const obj = value as Record<string, unknown>
+  const keys = Object.keys(obj)
+  if (keys.length === 1 && TAGS.has(keys[0]!)) {
+    const tag = keys[0]!
+    const v = obj[tag]
+    if (tag === '$u') return undefined
+    if (tag === '$n' && typeof v === 'string') return BigInt(v)
+    if (tag === '$b' && typeof v === 'string') return base64ToBytes(v)
+    if (tag === '$s' && Array.isArray(v)) return new Set(v.map(fromWire))
+    if (tag === '$m' && Array.isArray(v)) {
+      return new Map(v.map(pair => {
+        if (!Array.isArray(pair) || pair.length !== 2) throw new Error('LOG_WIRE_MALFORMED: map entry')
+        return [fromWire(pair[0]), fromWire(pair[1])] as const
+      }))
+    }
+    throw new Error(`LOG_WIRE_MALFORMED: tag ${tag}`)
+  }
+  const out: Record<string, unknown> = {}
+  for (const k of keys) out[k] = fromWire(obj[k])
+  return out
+}
+
+/** Encode a value (bytes, maps, sets, bigints and undefined included) as wire JSON. */
+export function encodeLogWire(value: unknown): string {
+  return JSON.stringify(toWire(value))
+}
+
+/** Decode wire JSON written by `encodeLogWire`. */
+export function decodeLogWire(text: string): unknown {
+  return fromWire(JSON.parse(text))
+}

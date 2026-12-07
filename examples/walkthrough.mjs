@@ -92,7 +92,7 @@ const bobBox = await sealGroupLockbox({
   recipientPublicKeyHex: bob.publicKeyHex,
   recipientWrapPublicKey: bob.wrapPublicKey,
 })
-host.storeLockboxes(
+await host.storeLockboxes(
   genesis.logId,
   signHostRequest({ action: 'store_lockboxes', logId: genesis.logId, body: { lockboxes: [aliceBox] }, issuedAtMs: Date.now(), signer: alice }),
 )

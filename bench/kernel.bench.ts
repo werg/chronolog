@@ -664,7 +664,7 @@ async function benchBootCatchupAndNegentropy() {
     recipientPublicKeyHex: bob.publicKeyHex,
     recipientWrapPublicKey: bob.wrapPublicKey,
   })
-  const storedLb = host.storeLockboxes(
+  const storedLb = await host.storeLockboxes(
     genesis.logId,
     signHostRequest({
       action: 'store_lockboxes',
