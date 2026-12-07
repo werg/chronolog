@@ -110,15 +110,18 @@ export class LogSessionStore {
     this.#put('t', takeovers)
   }
 
-  /** Add to the outbox; returns the item's sequence number (its key). */
+  /**
+   * Add to the outbox, keyed by the fact: several sessions over one store (a browser profile's
+   * tabs) each add their own without colliding. `seq` orders the outbox (time-based, increasing).
+   */
   putOutbox(item: Omit<StoredOutboxItem, 'seq'>): number {
-    const seq = ++this.#outboxSeq
-    this.#put(`o/${pad(seq)}`, { ...item, fact: encodeSignedFact(item.fact), seq })
+    const seq = (this.#outboxSeq = Math.max(this.#outboxSeq + 1, Date.now() * 1000))
+    this.#put(`o/${item.factId}`, { ...item, fact: encodeSignedFact(item.fact), seq })
     return seq
   }
 
-  deleteOutbox(seq: number): void {
-    this.#del(`o/${pad(seq)}`)
+  deleteOutbox(factId: string): void {
+    this.#del(`o/${factId}`)
   }
 
   putGroupKey(group: string, epoch: number, key: Uint8Array, pseudonymSeed?: Uint8Array): void {
@@ -179,7 +182,7 @@ export class LogSessionStore {
       }
     }
     outbox.sort((a, b) => a.seq - b.seq)
-    this.#outboxSeq = outbox.at(-1)?.seq ?? 0
+    this.#outboxSeq = Math.max(this.#outboxSeq, outbox.at(-1)?.seq ?? 0)
     return {
       genesis: decodeKernelCbor(genesisBytes),
       facts,

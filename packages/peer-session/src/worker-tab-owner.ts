@@ -1,14 +1,20 @@
-import { createApplicationOwner } from './session-owner.js'
 import { isReducerWorkerScope } from './reducer-host-browser.js'
 import type { ReducerWorkerScope } from './reducer-worker-serve.js'
-import type { ApplicationOwnerOptions, ApplicationSessionOwner } from './owner-types.js'
-import type { ApplicationSession, FactsDelta } from './session.js'
-import { FACTS_SOURCE_STORE } from './session-types.js'
+import type { LogApplicationSession } from './log-application.js'
+import type { LogChangeSource } from './log-session.js'
+import { serveLogApplication, type LogOwnerAccess } from './log-owner.js'
 import { TAB_OWNER_PROTOCOL } from './browser-tab-owner.js'
 
+/** The Worker's served session, as the tab owner keeps it. */
+export interface TabWorkerSessionOwner {
+  readonly ownerInstanceId: string
+  close(): void
+}
+
 export interface TabWorkerOwnedSession {
-  readonly session: ApplicationSession
-  readonly extensions?: ApplicationOwnerOptions['extensions']
+  readonly session: LogApplicationSession
+  /** What the tab may call (default: everything). */
+  readonly access?: LogOwnerAccess
   /** Called after the Worker wakes (network change, tab resume, `wake()`), after a store sync was started. */
   onWake?(): void | Promise<void>
   close?(): void | Promise<void>
@@ -40,7 +46,6 @@ export interface TabWorkerConfiguration<C extends object = object> {
   readonly openSession: (ctx: TabWorkerOpenContext<C>) => Promise<TabWorkerOwnedSession>
   /** Answers a tab's `createTabWorkerIdentity` request with the device public key. */
   readonly createIdentity?: (ctx: { readonly signal: AbortSignal }) => Promise<string>
-  readonly ownerOptions?: ApplicationOwnerOptions
 }
 
 export interface ServeTabWorkerOwnerOptions<C extends object = object> extends Partial<TabWorkerConfiguration<C>> {
@@ -53,7 +58,7 @@ export interface ServeTabWorkerOwnerOptions<C extends object = object> extends P
 }
 
 export interface TabWorkerOwnerHandle {
-  readonly owner: ApplicationSessionOwner | undefined
+  readonly owner: TabWorkerSessionOwner | undefined
   /** Resync from the shared store and run `onWake`. */
   wake(): void
   close(): Promise<void>
@@ -67,9 +72,9 @@ const errorCode = (error: unknown): string => {
 
 /**
  * Serve one dedicated Worker owned by a browser tab over lock-free multi-tab IndexedDB.
- * - Attaches transferred `MessagePort` directly to `createApplicationOwner`.
- * - Broadcasts `facts-updated` across sibling tabs on `BroadcastChannel` for every fact
- *   delta not ingested from the shared store, and calls `session.syncFromStore()` on receipt.
+ * - Serves the session (`serveLogApplication`) on the tab's transferred `MessagePort`.
+ * - Broadcasts `facts-updated` to sibling tabs' Workers on `BroadcastChannel` after each local
+ *   change it did not take from the shared store, and calls `session.syncFromStore()` on receipt.
  * - Answers `identity` requests through `createIdentity` without opening a session.
  * - Started under a reducer worker name (`createBrowserReducerHost`), serves reducer calls instead.
  */
@@ -91,9 +96,9 @@ export function serveTabWorkerOwner<C extends object = object>(options: ServeTab
   const workerId = typeof crypto.randomUUID === 'function' ? crypto.randomUUID() : String(Math.random())
 
   let configuration: TabWorkerConfiguration<C> | undefined
-  let owner: ApplicationSessionOwner | undefined
+  let owner: TabWorkerSessionOwner | undefined
   let owned: TabWorkerOwnedSession | undefined
-  let opening: Promise<ApplicationSessionOwner> | undefined
+  let opening: Promise<TabWorkerSessionOwner> | undefined
   let appPort: MessagePort | undefined
   let syncChannel: BroadcastChannel | undefined
   let stopFacts: () => void = () => {}
@@ -126,12 +131,10 @@ export function serveTabWorkerOwner<C extends object = object>(options: ServeTab
 
   const services = options.services?.({ scope, signal: lifetime.signal, wake })
 
-  // Origin, not timing, decides: a delta made only of facts this Worker pulled from the shared
-  // store is already visible to siblings; anything else (local writes, network deliveries,
-  // untagged deltas) is announced, even while a store sync is running.
-  const broadcast = (delta: FactsDelta): void => {
-    if (closed) return
-    if (delta.items.length > 0 && delta.items.every(item => item.source === FACTS_SOURCE_STORE)) return
+  // A change this Worker took from the shared store is already visible to siblings; anything
+  // else (local writes, network deliveries) is announced.
+  const broadcast = (_topics: readonly string[], source: LogChangeSource): void => {
+    if (closed || source === 'store') return
     if (broadcastQueued) return
     broadcastQueued = true
     queueMicrotask(() => {
@@ -158,7 +161,7 @@ export function serveTabWorkerOwner<C extends object = object>(options: ServeTab
   }
   if (options.load === undefined) void resolveConfig(undefined)
 
-  const ensureOpen = (supplied: unknown, transferredPort: MessagePort | null): Promise<ApplicationSessionOwner> => {
+  const ensureOpen = (supplied: unknown, transferredPort: MessagePort | null): Promise<TabWorkerSessionOwner> => {
     if (opening !== undefined) return opening
     opening = (async () => {
       const config = await resolveConfig(supplied)
@@ -169,13 +172,12 @@ export function serveTabWorkerOwner<C extends object = object>(options: ServeTab
           signal: lifetime.signal,
         })
         lifetime.signal.throwIfAborted()
-        const ownerOptions = config.ownerOptions ?? {}
-        owner = createApplicationOwner(owned.session, owned.extensions !== undefined ? { ...ownerOptions, extensions: owned.extensions } : ownerOptions)
+        let stopServing: () => void = () => {}
         if (transferredPort !== null) {
           appPort = transferredPort
-          appPort.start()
-          owner.attach(appPort)
+          stopServing = serveLogApplication(owned.session, appPort, owned.access !== undefined ? { access: owned.access } : {})
         }
+        owner = { ownerInstanceId: workerId, close: () => stopServing() }
         if (typeof globalThis.BroadcastChannel === 'function') {
           syncChannel = new BroadcastChannel(`${ns}:sync:${config.profileId}`)
           syncChannel.addEventListener('message', (event: MessageEvent) => {
@@ -183,10 +185,8 @@ export function serveTabWorkerOwner<C extends object = object>(options: ServeTab
             if (closed || data === null || data.sender === workerId || data.type !== 'facts-updated') return
             syncFromStore()
           })
-          stopFacts = owned.session.onFacts(broadcast)
+          stopFacts = owned.session.onChange(broadcast)
         }
-        owned.session.signal.addEventListener('abort', () => { void close().catch(() => {}) }, { once: true })
-        if (owned.session.signal.aborted) void close().catch(() => {})
         return owner
       } catch (err) {
         try { await owned?.session.close() } finally { await owned?.close?.() }
@@ -244,7 +244,7 @@ export function serveTabWorkerOwner<C extends object = object>(options: ServeTab
       try { syncChannel?.close() } catch { /* ignore */ }
       try { appPort?.close() } catch { /* ignore */ }
       try { services?.close?.() } catch { /* ignore */ }
-      try { await owner?.close() } catch { /* ignore */ }
+      try { owner?.close() } catch { /* ignore */ }
       try { await owned?.close?.() } catch { /* ignore */ }
       try { await owned?.session.close() } catch { /* ignore */ }
       owner = undefined; owned = undefined; syncChannel = undefined; appPort = undefined

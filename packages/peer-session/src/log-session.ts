@@ -576,6 +576,9 @@ export interface ForkOriginMetadata {
   readonly inheritedGroups?: readonly string[]
 }
 
+/** Where a session's change came from: its own work (writes, sync), or another session's store writes. */
+export type LogChangeSource = 'local' | 'store'
+
 export interface DomainLogGenesis {
   readonly v: 1
   /** Hash of every other genesis field (`computeGenesisLogId`): the log id commits to them all. */
@@ -4224,18 +4227,23 @@ export class LogSession {
     for (const domain of this.#domainSpecs.keys()) await this.#rebuildDomainEngine(domain)
   }
 
-  readonly #changeListeners = new Set<(domains: readonly string[]) => void>()
+  readonly #changeListeners = new Set<(domains: readonly string[], source: LogChangeSource) => void>()
+  #changeSource: LogChangeSource = 'local'
 
-  /** Call `listener` with the domains whose state changed; returns the unsubscribe. */
-  onChange(listener: (domains: readonly string[]) => void): () => void {
+  /**
+   * Call `listener` with the domains whose state changed and where the change came from (`store`:
+   * taken from the device store another session wrote); returns the unsubscribe.
+   */
+  onChange(listener: (domains: readonly string[], source: LogChangeSource) => void): () => void {
     this.#changeListeners.add(listener)
     return () => this.#changeListeners.delete(listener)
   }
 
   #notifyChange(domains: readonly string[]): void {
+    const source = this.#changeSource
     for (const l of this.#changeListeners) {
       try {
-        l(domains)
+        l(domains, source)
       } catch {
         // A listener's failure is its own
       }
@@ -5035,7 +5043,7 @@ export class LogSession {
     }
     } finally {
       this.#pendingOutbox.unshift(...taken.filter(item => !done.has(item)))
-      for (const item of done) if (item.seq !== undefined) this.#store?.deleteOutbox(item.seq)
+      for (const item of done) this.#store?.deleteOutbox(item.factId)
     }
 
     // 2. The authority first (commands fold under the authority heights they link), then every domain
@@ -5312,6 +5320,44 @@ export class LogSession {
     }
     if (added > 0) await this.#rebuildDomainEngine(domain)
     return added
+  }
+
+  /**
+   * Take what other sessions over the same store wrote (a browser profile's sibling tabs): their
+   * facts, group keys and settlements. Their outbox stays theirs to send. Returns the domains that
+   * changed, and notifies change listeners about them.
+   */
+  async syncFromStore(): Promise<readonly string[]> {
+    const loaded = await this.#store?.load()
+    if (loaded === undefined || loaded === null) return []
+    for (const k of loaded.groupKeys) {
+      const byEpoch = this.#groupKeys.get(k.group)
+      if (byEpoch?.has(k.epoch) === true) continue
+      this.setGroupKey(k.group, k.epoch, k.key)
+      if (k.pseudonymSeed !== undefined) this.#pseudonymSeeds.set(`${k.group}@${k.epoch}`, k.pseudonymSeed)
+    }
+    const changed: string[] = []
+    this.#changeSource = 'store'
+    try {
+    for (const [domain, facts] of loaded.facts) {
+      const known = this.#knownFacts.get(domain)
+      if (known === undefined) continue
+      let added = 0
+      for (const [id, f] of facts) {
+        if (known.has(id) || !verifySignedFact(f)) continue
+        known.set(id, f)
+        added += 1
+      }
+      if (added > 0) {
+        await this.#rebuildDomainEngine(domain)
+        changed.push(domain)
+      }
+    }
+    if (changed.length > 0) this.#notifyChange(changed)
+    } finally {
+      this.#changeSource = 'local'
+    }
+    return changed
   }
 
   /** Multi-round content-intrinsic Negentropy reconciliation directly between two peers (§11.1). */

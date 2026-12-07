@@ -266,7 +266,7 @@ describe('persistent storage', () => {
       terminate() {}
     }
     vi.stubGlobal('Worker', SilentWorker)
-    await expect(connectTabWorkerOwner({ profileId: 'p1', workerUrl: 'https://app.test/w.js', applicationId: 'app', timeoutMs: 20 }))
+    await expect(connectTabWorkerOwner({ profileId: 'p1', workerUrl: 'https://app.test/w.js', timeoutMs: 20 }))
       .rejects.toThrow('Session worker timed out')
     expect(persist).not.toHaveBeenCalled()
   })
@@ -287,7 +287,7 @@ describe('persistent storage', () => {
     }
     const owner = new PrestartedWorker()
     // Boot is never answered: the given worker is booted, then retired and terminated on failure.
-    await expect(connectTabWorkerOwner({ profileId: 'p1', workerUrl: 'https://app.test/w.js', applicationId: 'app', timeoutMs: 20, worker: owner as unknown as Worker }))
+    await expect(connectTabWorkerOwner({ profileId: 'p1', workerUrl: 'https://app.test/w.js', timeoutMs: 20, worker: owner as unknown as Worker }))
       .rejects.toThrow('Session worker timed out')
     expect(owner.posted).toEqual(['boot', 'retire'])
     expect(owner.terminated).toBe(1)

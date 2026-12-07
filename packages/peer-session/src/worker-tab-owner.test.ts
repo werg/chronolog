@@ -1,8 +1,8 @@
 import { afterEach, expect, it } from 'vitest'
 import { serveTabWorkerOwner, type TabWorkerScope } from './worker-tab-owner.js'
 import { TAB_OWNER_PROTOCOL } from './browser-tab-owner.js'
-import { FACTS_SOURCE_STORE } from './session-types.js'
-import type { ApplicationSession, FactsDelta } from './session.js'
+import type { LogApplicationSession } from './log-application.js'
+import type { LogChangeSource } from './log-session.js'
 
 const cleanups: Array<() => unknown> = []
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup() })
@@ -19,19 +19,17 @@ function fakeScope(): TabWorkerScope & { readonly posted: unknown[]; deliver(dat
 }
 
 function fakeSession() {
-  const factListeners = new Set<(delta: FactsDelta) => void>(), lifetime = new AbortController()
+  const changeListeners = new Set<(topics: readonly string[], source: LogChangeSource) => void>()
   const syncs: Array<() => void> = []
   let syncCalls = 0
   const session = {
-    applicationId: 'app',
-    signal: lifetime.signal,
-    onFacts: (listener: (delta: FactsDelta) => void) => { factListeners.add(listener); return () => factListeners.delete(listener) },
-    syncFromStore: () => { syncCalls++; return new Promise<boolean>(resolve => { syncs.push(() => resolve(true)) }) },
-    close: async () => { lifetime.abort() },
+    onChange: (listener: (topics: readonly string[], source: LogChangeSource) => void) => { changeListeners.add(listener); return () => changeListeners.delete(listener) },
+    syncFromStore: () => { syncCalls++; return new Promise<void>(resolve => { syncs.push(() => resolve()) }) },
+    close: async () => {},
   }
   return {
-    session: session as unknown as ApplicationSession,
-    emit: (delta: FactsDelta) => { for (const listener of factListeners) listener(delta) },
+    session: session as unknown as LogApplicationSession,
+    emit: (source: LogChangeSource) => { for (const listener of changeListeners) listener(['t'], source) },
     finishSync: () => syncs.shift()?.(),
     get syncCalls() { return syncCalls },
   }
@@ -52,24 +50,20 @@ async function boot(profileId: string) {
   return { scope, fake, handle, sibling, heard }
 }
 
-it('announces local facts written while a store sync is running, but not facts ingested from the store', async () => {
+it('announces local changes made while a store sync is running, but not changes taken from the store', async () => {
   const { fake, sibling, heard } = await boot('b2-origin')
   sibling.postMessage({ type: 'facts-updated', sender: 'other' })
   await tick()
   expect(fake.syncCalls).toBe(1)
   // A local write lands while the sync is still in flight: siblings must hear about it.
-  fake.emit({ items: [{ partition: 'public', id: 'local-1' }] })
+  fake.emit('local')
   await tick()
   expect(heard).toHaveLength(1)
-  // The sync's own delta is tagged as store-sourced and is not echoed back.
-  fake.emit({ items: [{ partition: 'public', id: 'from-store', source: FACTS_SOURCE_STORE }] })
+  // The sync's own change came from the store and is not echoed back.
+  fake.emit('store')
   fake.finishSync()
   await tick()
   expect(heard).toHaveLength(1)
-  // Network deliveries are announced (siblings read them from the shared store).
-  fake.emit({ items: [{ partition: 'private', id: 'net', source: 'link-1' }] })
-  await tick()
-  expect(heard).toHaveLength(2)
 })
 
 it('coalesces overlapping sibling notices into one running and one queued store sync', async () => {

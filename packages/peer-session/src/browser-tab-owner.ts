@@ -1,6 +1,5 @@
-import { connectApplicationOwner } from './browser.js'
 import { SessionError } from './view-store.js'
-import type { WorkerApplicationSession } from './worker-application.js'
+import { connectLogApplication, type RemoteLogApplication } from './log-owner.js'
 
 export const TAB_OWNER_PROTOCOL = 'chronolog/tab-owner/v1'
 
@@ -17,9 +16,7 @@ export interface TabWorkerServicesHandle {
 export interface ConnectTabWorkerOwnerOptions<S extends TabWorkerServicesHandle | undefined = undefined> {
   readonly profileId: string
   readonly workerUrl: string | URL
-  readonly applicationId: string
   readonly configuration?: unknown
-  readonly context?: Readonly<Record<string, unknown>>
   readonly protocol?: string
   /** Dedicated Worker name (default `chronolog-owner:<profileId>`). */
   readonly workerName?: string
@@ -44,7 +41,7 @@ export interface ConnectTabWorkerOwnerOptions<S extends TabWorkerServicesHandle 
 }
 
 export interface TabWorkerAttachment<S extends TabWorkerServicesHandle | undefined = undefined> {
-  readonly session: WorkerApplicationSession
+  readonly session: RemoteLogApplication
   readonly worker: Worker
   readonly ownerInstanceId: string
   /** What `onWorker` returned. */
@@ -118,7 +115,7 @@ export async function connectTabWorkerOwner<S extends TabWorkerServicesHandle | 
   const lifetime = new AbortController()
   const worker = options.worker ?? new Worker(url, { type: 'module', name: options.workerName ?? `chronolog-owner:${options.profileId}` })
   const channel = new MessageChannel()
-  let services: S | undefined, session: WorkerApplicationSession | undefined
+  let services: S | undefined, session: RemoteLogApplication | undefined
   let releasing: Promise<void> | undefined
 
   const postRetire = (): string | null => {
@@ -134,7 +131,7 @@ export async function connectTabWorkerOwner<S extends TabWorkerServicesHandle | 
     // On unload the page may be gone before any await resumes: retire synchronously.
     const retireId = unloading ? postRetire() : null
     releasing = (async () => {
-      if (!unloading) { try { await session?.detach() } catch { /* ignore */ } }
+      try { session?.close() } catch { /* ignore */ }
       try { await services?.close?.() } catch { /* ignore */ }
       try { channel.port1.close() } catch { /* ignore */ }
       try {
@@ -161,8 +158,7 @@ export async function connectTabWorkerOwner<S extends TabWorkerServicesHandle | 
       [channel.port2],
     )
     const ready = await readyPromise
-    channel.port1.start()
-    session = await attachWithin(channel.port1, options, lifetime.signal, timeoutMs)
+    session = await attachWithin(channel.port1, lifetime.signal, timeoutMs)
     lifetime.signal.throwIfAborted()
     if (options.pagehide !== 'ignore') globalThis.addEventListener?.('pagehide', onPageHide)
     const attached = session
@@ -180,14 +176,11 @@ export async function connectTabWorkerOwner<S extends TabWorkerServicesHandle | 
   }
 }
 
-async function attachWithin(port: MessagePort, options: ConnectTabWorkerOwnerOptions<TabWorkerServicesHandle | undefined>, signal: AbortSignal, timeoutMs: number): Promise<WorkerApplicationSession> {
+async function attachWithin(port: MessagePort, signal: AbortSignal, timeoutMs: number): Promise<RemoteLogApplication> {
   signal.throwIfAborted()
   let cancelled = false, timer: ReturnType<typeof setTimeout> | undefined, onAbort: (() => void) | undefined
-  const opening = connectApplicationOwner(port, {
-    applicationId: options.applicationId,
-    ...(options.context === undefined ? {} : { context: options.context }),
-  })
-  void opening.then(late => { if (cancelled) void late.detach().catch(() => {}) }, () => {})
+  const opening = connectLogApplication(port, { timeoutMs })
+  void opening.then(late => { if (cancelled) late.close() }, () => {})
   try {
     return await Promise.race([
       opening,

@@ -21,6 +21,7 @@ import {
   groupEpoch,
   sealGroupLockbox,
   type DomainLogGenesis,
+  type LogChangeSource,
   type GroupLockbox,
   type LogPrincipalIdentity,
   type LogServiceApi,
@@ -161,7 +162,7 @@ export class LogApplicationSession {
   readonly identity: LogPrincipalIdentity
   readonly cas: ContentAddressedStore
   readonly #sandbox: ReducerSandbox
-  readonly #changeListeners = new Set<(topics: readonly string[]) => void>()
+  readonly #changeListeners = new Set<(topics: readonly string[], source: LogChangeSource) => void>()
   readonly #statusListeners = new Set<(status: LogApplicationStatus) => void>()
   readonly #settleWaiters = new Set<() => void>()
   #timer: ReturnType<typeof setTimeout> | null = null
@@ -241,10 +242,10 @@ export class LogApplicationSession {
     this.cas = cas
     this.#sandbox = sandbox
     this.#intervalMs = options.syncIntervalMs ?? 2_000
-    this.#unsubscribe = session.onChange(domains => {
+    this.#unsubscribe = session.onChange((domains, source) => {
       const topics = new Set<string>()
       for (const d of domains) for (const t of session.getEngine(d).topics) topics.add(t)
-      for (const l of this.#changeListeners) l([...topics])
+      for (const l of this.#changeListeners) l([...topics], source)
       for (const w of [...this.#settleWaiters]) w()
     })
   }
@@ -291,7 +292,7 @@ export class LogApplicationSession {
     return (await this.session.query(domain, topic, input)) as T
   }
 
-  onChange(listener: (topics: readonly string[]) => void): () => void {
+  onChange(listener: (topics: readonly string[], source: LogChangeSource) => void): () => void {
     this.#changeListeners.add(listener)
     return () => this.#changeListeners.delete(listener)
   }
@@ -642,6 +643,11 @@ export class LogApplicationSession {
     }
     for (const w of [...this.#settleWaiters]) w()
     this.#emitStatus()
+  }
+
+  /** Take what sibling sessions over the same device store wrote (other tabs of a profile). */
+  async syncFromStore(): Promise<void> {
+    await this.session.syncFromStore()
   }
 
   async close(): Promise<void> {
