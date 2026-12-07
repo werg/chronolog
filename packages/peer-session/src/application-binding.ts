@@ -1,14 +1,16 @@
 import type { JsonValue, TopicUpdate } from '@chronolog/protocol'
 import { applicationCommand, applicationQuery, defineApplication, describeApplication, type ApplicationDefinition } from './definition.js'
 import type { CommandOptions, MaterializedRevision } from './session-types.js'
+import type { LogRevision } from './log-application.js'
 
 export interface BindableApplicationSession {
   readonly applicationId: string
   submit(input: CommandOptions & { readonly updates: readonly TopicUpdate[] }): Promise<unknown>
-  command(name: string, input?: unknown, options?: CommandOptions): Promise<unknown>
+  /** Commands the definition does not route (a session without one refuses them). */
+  command?(name: string, input?: unknown, options?: CommandOptions): Promise<unknown>
   query(name: string, input?: unknown, options?: { readonly provisional?: boolean }): Promise<unknown>
   readView(options?: { readonly provisional?: boolean }): Promise<{
-    readonly revision: MaterializedRevision
+    readonly revision: MaterializedRevision | LogRevision
     query(topic: string, input?: JsonValue): Promise<JsonValue>
     release(): void | Promise<void>
   }>
@@ -25,7 +27,9 @@ export function bindApplicationSession<S extends BindableApplicationSession, D e
   const methods = new Map<PropertyKey, unknown>()
   const command = async (name: string, input: unknown = {}, options: CommandOptions = {}) => {
     const route = Object.hasOwn(checked.commands, name) ? checked.commands[name] : undefined
-    return route === undefined ? session.command(name, input, options) : session.submit({ ...options, updates: [applicationCommand(route, input)] })
+    if (route !== undefined) return session.submit({ ...options, updates: [applicationCommand(route, input)] })
+    if (session.command === undefined) throw Object.assign(new Error(`UNKNOWN_COMMAND:${name}`), { code: 'UNKNOWN_COMMAND' })
+    return session.command(name, input, options)
   }
   const query = async (name: string, input: unknown = null, options: { readonly provisional?: boolean } = {}) => {
     const binding = Object.hasOwn(checked.queries, name) ? checked.queries[name] : undefined

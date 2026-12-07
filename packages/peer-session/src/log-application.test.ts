@@ -195,7 +195,10 @@ describe('a session served over a message port', () => {
     const app = await LogApplicationSession.open({ genesis, identity: owner, host, store, syncIntervalMs: 0 })
     await app.sync()
     const { port1, port2 } = new MessageChannel()
-    const stop = serveLogApplication(app, port1)
+    let pushed: ((message: unknown) => void) | null = null
+    const stop = serveLogApplication(app, port1, {
+      extensions: { methods: { 'echo.double': (n: number) => n * 2 }, subscribe: emit => { pushed = emit; return () => { pushed = null } } },
+    })
     const remote = await connectLogApplication(port2)
     expect(remote.topic('notes')).toEqual([])
     expect(remote.isAdministrator()).toBe(true)
@@ -206,6 +209,12 @@ describe('a session served over a message port', () => {
     expect(remote.topic('notes')).toEqual([{ text: 'over the port' }])
     expect((await op.finalized()).outcome).toBe('accepted')
     expect(await remote.query('notes', { plus: 10 })).toBe(11)
+    // Application-defined owner methods and pushed messages
+    expect(await remote.extensions.call('echo.double', [21])).toBe(42)
+    const got = new Promise(resolve => { remote.extensions.subscribe(resolve) })
+    pushed!({ topic: 'hello' })
+    expect(await got).toEqual({ topic: 'hello' })
+    await expect(remote.extensions.call('missing')).rejects.toMatchObject({ code: 'LOG_OWNER_METHOD_REFUSED' })
     // The same operation id is the same write; its inspection says it settled
     expect((await remote.write('notes', 'add', { text: 'again?' }, { operationId: 'port-1' })).id).toBe(op.id)
     expect(remote.topic('notes')).toHaveLength(1)
@@ -222,6 +231,17 @@ describe('a session served over a message port', () => {
     await remote.write('notes', 'add', { text: 'second' })
     expect(await next).toBe(2)
     live.close()
+    // A definition binds over the client: routed commands and queries
+    const { bindApplicationSession } = await import('./application-binding.js')
+    const { defineApplication, defineCommand } = await import('./definition.js')
+    const bound = bindApplicationSession(remote, defineApplication({
+      id: 'notes', version: '1', queries: {},
+      commands: { add: defineCommand({ description: 'Add a note', input: { type: 'object', properties: { text: { type: 'string' } }, required: ['text'] }, topic: 'notes', command: 'add' }) },
+    }) as never) as unknown as { command(name: string, input: unknown, o?: { operationId?: string }): Promise<{ finalized(): Promise<{ outcome: string }> }> }
+    const viaRoute = await bound.command('add', { text: 'routed' }, { operationId: 'routed-1' })
+    expect((await viaRoute.finalized()).outcome).toBe('accepted')
+    await remote.sync()
+    expect(remote.topic<unknown[]>('notes')?.at(-1)).toEqual({ command: 'add', arguments: { text: 'routed' } })
     const ref = await remote.content.put(new TextEncoder().encode('bytes'), { visibility: 'public' })
     expect(new TextDecoder().decode((await remote.content.get(ref))!)).toBe('bytes')
     expect((await remote.members()).map(m => m.principalHex)).toEqual([owner.publicKeyHex])

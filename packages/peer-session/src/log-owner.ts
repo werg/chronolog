@@ -65,6 +65,17 @@ type OwnerMessage =
       readonly grants: Readonly<Record<string, readonly string[]>>
     }
   | { readonly protocol: typeof LOG_OWNER_PROTOCOL; readonly event: 'status'; readonly status: LogApplicationStatus }
+  | { readonly protocol: typeof LOG_OWNER_PROTOCOL; readonly event: 'extension'; readonly message: unknown }
+
+/**
+ * Methods an application adds to its owner (called as `extensions.call(name, args)`), with the
+ * access each needs (default `admin`), and a source of messages pushed to every client.
+ */
+export interface LogOwnerExtensions {
+  readonly methods: Readonly<Record<string, (...args: never[]) => unknown>>
+  readonly access?: Readonly<Record<string, LogOwnerAccess>>
+  subscribe?(emit: (message: unknown) => void): () => void
+}
 
 /** Which methods an attachment may call: reads only, or reads and writes, or everything. */
 export type LogOwnerAccess = 'read' | 'write' | 'admin'
@@ -92,9 +103,18 @@ const codeOf = (err: unknown): string => {
 }
 
 /** Serve `session` on `port` until the returned function runs (or the session closes). */
-export function serveLogApplication(session: LogApplicationSession, port: LogOwnerPort, options: { readonly access?: LogOwnerAccess } = {}): () => void {
+export function serveLogApplication(
+  session: LogApplicationSession,
+  port: LogOwnerPort,
+  options: { readonly access?: LogOwnerAccess; readonly extensions?: LogOwnerExtensions } = {},
+): () => void {
   const access = options.access ?? 'admin'
-  const allowed = (method: string) => access === 'admin' || (access === 'write' ? WRITE_METHODS : READ_METHODS).has(method)
+  const rank = { read: 0, write: 1, admin: 2 } as const
+  const extensions = options.extensions
+  const allowed = (method: string) => {
+    if (method.startsWith('ext:')) return rank[access] >= rank[extensions?.access?.[method.slice(4)] ?? 'admin']
+    return access === 'admin' || (access === 'write' ? WRITE_METHODS : READ_METHODS).has(method)
+  }
   const post = (m: OwnerMessage) => {
     try {
       port.postMessage(m)
@@ -143,7 +163,10 @@ export function serveLogApplication(session: LogApplicationSession, port: LogOwn
   const onMessage = (event: MessageEvent) => {
     const req = event.data as Request | null
     if (req === null || typeof req !== 'object' || req.protocol !== LOG_OWNER_PROTOCOL || typeof req.id !== 'number' || typeof req.method !== 'string') return
-    const fn = Object.hasOwn(methods, req.method) ? methods[req.method] : undefined
+    const extension = req.method.startsWith('ext:') && extensions !== undefined && Object.hasOwn(extensions.methods, req.method.slice(4))
+      ? extensions.methods[req.method.slice(4)]
+      : undefined
+    const fn = extension ?? (Object.hasOwn(methods, req.method) ? methods[req.method] : undefined)
     if (fn === undefined || !allowed(req.method)) {
       post({ protocol: LOG_OWNER_PROTOCOL, id: req.id, ok: false, code: 'LOG_OWNER_METHOD_REFUSED', message: `${req.method} is not available here` })
       return
@@ -162,10 +185,12 @@ export function serveLogApplication(session: LogApplicationSession, port: LogOwn
   const stopChange = session.onChange(change =>
     post({ protocol: LOG_OWNER_PROTOCOL, event: 'change', change, topics: topicsOf(session, change.changedTopics), grants: grantsOf(session) }))
   const stopStatus = session.onStatus(status => post({ protocol: LOG_OWNER_PROTOCOL, event: 'status', status }))
+  const stopExtension = extensions?.subscribe?.(message => post({ protocol: LOG_OWNER_PROTOCOL, event: 'extension', message }))
   return () => {
     port.removeEventListener('message', onMessage)
     stopChange()
     stopStatus()
+    stopExtension?.()
   }
 }
 
@@ -219,6 +244,11 @@ export interface RemoteLogApplication {
     unpin(target: BlobReference | string): Promise<void>
     isPinned(target: BlobReference | string): Promise<boolean>
   }
+  /** The owner's application-defined methods and pushed messages (`LogOwnerExtensions`). */
+  readonly extensions: {
+    call<T = unknown>(name: string, args?: readonly unknown[]): Promise<T>
+    subscribe(listener: (message: unknown) => void): () => void
+  }
   readonly status: LogApplicationStatus
   onStatus(listener: (status: LogApplicationStatus) => void): () => void
   sync(): Promise<void>
@@ -237,6 +267,7 @@ export async function connectLogApplication(port: LogOwnerPort, options: { reado
   let status: LogApplicationStatus
   const changeListeners = new Set<(change: LogChange) => void>()
   const statusListeners = new Set<(status: LogApplicationStatus) => void>()
+  const extensionListeners = new Set<(message: unknown) => void>()
   const each = <T>(listeners: Set<(v: T) => void>, value: T) => {
     for (const l of listeners) {
       try {
@@ -256,6 +287,8 @@ export async function connectLogApplication(port: LogOwnerPort, options: { reado
         grants = m.grants
         revision = m.change.revision
         each(changeListeners, m.change)
+      } else if (m.event === 'extension') {
+        each(extensionListeners, m.message)
       } else {
         status = m.status
         each(statusListeners, status)
@@ -393,6 +426,15 @@ export async function connectLogApplication(port: LogOwnerPort, options: { reado
       pin: target => call('content.pin', target),
       unpin: target => call('content.unpin', target),
       isPinned: target => call('content.isPinned', target),
+    },
+    extensions: {
+      call: (name, args = []) => call(`ext:${name}`, ...args),
+      subscribe(listener) {
+        extensionListeners.add(listener)
+        return () => {
+          extensionListeners.delete(listener)
+        }
+      },
     },
     get status() {
       return status
