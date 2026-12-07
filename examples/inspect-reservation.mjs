@@ -12,7 +12,7 @@ function describe(receipt) {
 export async function inspectReservation(session, operationId, seatId = 1) {
   const receipt = await session.inspectOperation(operationId)
   if (!receipt.stored) throw Error('Reservation operation is absent from this device')
-  const { value } = await session.query('seats', {
+  const { value } = await session.query('seats.sql', {
     sql: 'SELECT holder, reservation FROM seats WHERE id = ?', params: [seatId], format: 'objects',
   })
   const seat = value.rows[0]
