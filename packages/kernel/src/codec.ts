@@ -83,7 +83,9 @@ export interface EncryptedFactEnvelope {
   readonly epoch: number
   readonly author: Uint8Array | null
   readonly authorTime: number | null
-  /** ML-DSA-65 signature by the anonymous epoch mailbox key over the outer payload (hidden author). */
+  /** The hidden author's epoch pseudonym: an ML-DSA-65 public key whose hash the log lists for the epoch. */
+  readonly mailboxKey?: Uint8Array
+  /** ML-DSA-65 signature by `mailboxKey` over the outer payload (hidden author). */
   readonly mailboxTag?: Uint8Array
   readonly ciphertext: Uint8Array
   readonly outerNoticeHeader?: OuterNoticeHeader
@@ -501,11 +503,12 @@ export function encodeEnvelopeOuterPayload(env: EncryptedFactEnvelope): Uint8Arr
 
 /**
  * Check who sent an envelope, without decrypting it. A named author must have signed the outer
- * payload; a hidden author must carry a mailbox tag that verifies under `mailboxVerifyKey`.
+ * payload; a hidden author must carry a mailbox key that `acceptsMailboxKey` admits (a pseudonym
+ * the log lists) and a mailbox tag that verifies under it.
  */
 export function verifyEnvelopeOuter(
   env: EncryptedFactEnvelope,
-  mailboxVerifyKey?: Uint8Array,
+  acceptsMailboxKey?: (publicKey: Uint8Array) => boolean,
 ): { readonly ok: true; readonly author: Uint8Array | null } | { readonly ok: false; readonly reason: string } {
   try {
     const payload = encodeEnvelopeOuterPayload(env)
@@ -516,10 +519,10 @@ export function verifyEnvelopeOuter(
       }
       return { ok: true, author: env.author }
     }
-    if (env.mailboxTag === undefined || mailboxVerifyKey === undefined) {
+    if (env.mailboxTag === undefined || env.mailboxKey === undefined || acceptsMailboxKey?.(env.mailboxKey) !== true) {
       return { ok: false, reason: 'ENVELOPE_MAILBOX_UNVERIFIED' }
     }
-    if (!verifyMLDSA65Sync(mailboxVerifyKey, payload, env.mailboxTag)) {
+    if (!verifyMLDSA65Sync(env.mailboxKey, payload, env.mailboxTag)) {
       return { ok: false, reason: 'ENVELOPE_MAILBOX_TAG_INVALID' }
     }
     return { ok: true, author: null }

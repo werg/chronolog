@@ -13,6 +13,7 @@ import type { AuthorityAssertion, AuthorityGenesis, HostRequestAction } from './
 import { signFact } from '@chronolog/kernel'
 import {
   createBootAuthProof,
+  createPseudonym,
   createLogIdentity,
   encryptFactForGroup,
   generateEpochKey,
@@ -25,6 +26,7 @@ import {
   verifyAuthorityBinding,
 } from './log-session.js'
 import type { BootRequest, BootResponse, LogPrincipalIdentity } from './log-session.js'
+import type { DomainProgram } from '@chronolog/kernel'
 
 const LOG = 'f'.repeat(64)
 
@@ -202,16 +204,19 @@ describe('host sequencing of authority facts', () => {
 })
 
 describe('host intake of encrypted envelopes', () => {
-  async function privateLog(extra?: { readonly ingressRateLimit?: { readonly maxPerWindow: number } }) {
+  async function privateLog(extra?: { readonly ingressRateLimit?: { readonly maxPerWindow: number; readonly windowMs?: number } }) {
     const host = new LogService()
     const owner = createLogIdentity({ accountId: 'acct:owner' })
     const writer = createLogIdentity()
     const group = 'a'.repeat(64)
     const groupKey = generateEpochKey()
+    // One pseudonym per member: the log lists only their hashes
+    const ownerPseudonym = createPseudonym()
+    const writerPseudonym = createPseudonym()
     const genesis = await host.createLog({
       creator: owner,
       domains: [{ domain: 'private', label: group, isDefaultDomain: true, topics: ['notes'], order: 'arrival' }],
-      initialGroups: [groupEpoch(group, groupKey)],
+      initialGroups: [groupEpoch(group, groupKey, 1, [ownerPseudonym.publicKey, writerPseudonym.publicKey])],
       ...extra,
     })
     await host.admitPrincipal(genesis.logId, { admitter: owner, principalHex: writer.publicKeyHex, role: 'writer' })
@@ -228,7 +233,7 @@ describe('host intake of encrypted envelopes', () => {
         },
         author.signingSeed,
       )
-    return { host, owner, writer, group, genesis, groupKey, factBy }
+    return { host, owner, writer, group, genesis, groupKey, factBy, ownerPseudonym, writerPseudonym }
   }
 
   it('rejects an envelope that claims someone else as its author', async () => {
@@ -250,45 +255,47 @@ describe('host intake of encrypted envelopes', () => {
     expect((await host.submitEntry(genesis.logId, { domain: 'private', encryptedEnvelope: honest })).ok).toBe(true)
   })
 
-  it('accepts hidden-author envelopes only under the epoch mailbox key named on the log', async () => {
-    const { host, writer, genesis, groupKey, factBy } = await privateLog()
-    const hidden = await encryptFactForGroup({ fact: factBy(writer), groupKey, epoch: 1, hideMetadata: true })
-    expect((await host.submitEntry(genesis.logId, { domain: 'private', encryptedEnvelope: hidden })).ok).toBe(true)
-    // Signed under a key the log never named: rejected, whoever made it
-    const forged = await encryptFactForGroup({ fact: factBy(writer), groupKey: generateEpochKey(), epoch: 1, hideMetadata: true })
-    const res = await host.submitEntry(genesis.logId, { domain: 'private', encryptedEnvelope: forged })
-    expect(res.ok).toBe(false)
-    if (!res.ok) expect(res.code).toBe('INVALID_SIGNATURE')
+  it('accepts hidden-author envelopes only from pseudonyms the log lists for the epoch', async () => {
+    const { host, owner, writer, group, genesis, groupKey, factBy, writerPseudonym } = await privateLog()
+    const hiddenAs = (seed: Uint8Array) =>
+      encryptFactForGroup({ fact: factBy(writer), groupKey, epoch: 1, hideMetadata: true, pseudonymSeed: seed })
+    expect((await host.submitEntry(genesis.logId, { domain: 'private', encryptedEnvelope: await hiddenAs(writerPseudonym.seed) })).ok).toBe(true)
+    // A pseudonym the log never listed is refused, whoever holds the epoch key
+    const stranger = createPseudonym()
+    const unlisted = await host.submitEntry(genesis.logId, { domain: 'private', encryptedEnvelope: await hiddenAs(stranger.seed) })
+    expect(unlisted.ok).toBe(false)
+    if (!unlisted.ok) expect(unlisted.code).toBe('INVALID_SIGNATURE')
+    // Claiming a listed pseudonym without its seed fails the tag
+    const own = await hiddenAs(stranger.seed)
+    const claimed = await host.submitEntry(genesis.logId, {
+      domain: 'private',
+      encryptedEnvelope: { ...own, mailboxKey: writerPseudonym.publicKey },
+    })
+    expect(claimed.ok).toBe(false)
+    // Members added mid-epoch get pseudonyms listed by a principal who may admit
+    await expect(
+      host.addGroupPseudonyms(genesis.logId, { admitter: writer, group, epoch: 1, pseudonyms: [stranger.publicKey] }),
+    ).rejects.toThrow(/AUTHORITY_UNAUTHORIZED/u)
+    await host.addGroupPseudonyms(genesis.logId, { admitter: owner, group, epoch: 1, pseudonyms: [stranger.publicKey] })
+    expect((await host.submitEntry(genesis.logId, { domain: 'private', encryptedEnvelope: await hiddenAs(stranger.seed) })).ok).toBe(true)
   })
 
-  it('rate-limits hidden senders as one pool per group epoch, sized by its members', async () => {
-    const { host, owner, writer, group, genesis, groupKey, factBy } = await privateLog({ ingressRateLimit: { maxPerWindow: 2 } })
-    const lockboxes = await Promise.all(
-      [owner, writer].map(m =>
-        sealGroupLockbox({
-          logId: genesis.logId,
-          group,
-          epoch: 1,
-          epochKey: groupKey,
-          recipientPublicKeyHex: m.publicKeyHex,
-          recipientWrapPublicKey: m.wrapPublicKey,
-        }),
-      ),
-    )
-    const stored = host.storeLockboxes(
-      genesis.logId,
-      signHostRequest({ action: 'store_lockboxes', logId: genesis.logId, body: { lockboxes }, issuedAtMs: Date.now(), signer: owner }),
-    )
-    expect(stored.ok).toBe(true)
-    const hidden = () => encryptFactForGroup({ fact: factBy(writer), groupKey, epoch: 1, hideMetadata: true })
-    // Two members at two writes each: four hidden writes per window, then the pool is spent
-    for (let i = 0; i < 4; i++) {
-      expect((await host.submitEntry(genesis.logId, { domain: 'private', encryptedEnvelope: await hidden() })).ok).toBe(true)
-    }
-    const fifth = await host.submitEntry(genesis.logId, { domain: 'private', encryptedEnvelope: await hidden() })
-    expect(fifth.ok).toBe(false)
-    if (!fifth.ok && fifth.code === 'INGRESS_RATE_LIMITED') expect(fifth.principalHex).toBe(`mailbox:${group}:1`)
+  it('rate-limits each hidden sender as its pseudonym, at the per-member limit', async () => {
+    const { host, writer, genesis, groupKey, factBy, ownerPseudonym, writerPseudonym } = await privateLog({
+      ingressRateLimit: { maxPerWindow: 2, windowMs: 3_600_000 },
+    })
+    const hiddenAs = async (seed: Uint8Array) =>
+      host.submitEntry(genesis.logId, {
+        domain: 'private',
+        encryptedEnvelope: await encryptFactForGroup({ fact: factBy(writer), groupKey, epoch: 1, hideMetadata: true, pseudonymSeed: seed }),
+      })
+    expect((await hiddenAs(writerPseudonym.seed)).ok).toBe(true)
+    expect((await hiddenAs(writerPseudonym.seed)).ok).toBe(true)
+    const third = await hiddenAs(writerPseudonym.seed)
+    if (!third.ok && third.code === 'INGRESS_RATE_LIMITED') expect(third.principalHex).toBe(`pseudonym:${writerPseudonym.hash}`)
     else expect.fail('expected INGRESS_RATE_LIMITED')
+    // Another member's pseudonym has its own budget
+    expect((await hiddenAs(ownerPseudonym.seed)).ok).toBe(true)
   })
 
   it('rate-limits by the window the log names', async () => {
@@ -411,8 +418,8 @@ describe('host actions need signed facts or signed requests', () => {
     await expect(host.boot({ logId: genesis.logId, authProof: old })).rejects.toThrow('BOOT_AUTH_PROOF_STALE')
   })
 
-  it('keeps an opened group key only if it is the key the log named for that epoch', async () => {
-    // A service that answers boots with a lockbox for a key of its own choosing
+  it('keeps an opened key and pseudonym only if the log named them, then writes hidden under the pseudonym', async () => {
+    // A service that answers boots with a lockbox of its own choosing
     let forged: Awaited<ReturnType<typeof sealGroupLockbox>> | null = null
     class LyingService extends LogService {
       override async boot(request: BootRequest): Promise<BootResponse> {
@@ -425,12 +432,13 @@ describe('host actions need signed facts or signed requests', () => {
     const member = createLogIdentity()
     const group = 'c'.repeat(64)
     const key1 = generateEpochKey()
+    const pseudonym = createPseudonym()
     const genesis = await host.createLog({
       creator: owner,
       domains: [{ domain: 'team', label: group, isDefaultDomain: true, topics: ['notes'], order: 'arrival' }],
-      initialGroups: [groupEpoch(group, key1)],
+      initialGroups: [groupEpoch(group, key1, 1, [pseudonym.publicKey])],
     })
-    const seal = (epochKey: Uint8Array) =>
+    const seal = (epochKey: Uint8Array, pseudonymSeed: Uint8Array) =>
       sealGroupLockbox({
         logId: genesis.logId,
         group,
@@ -438,19 +446,44 @@ describe('host actions need signed facts or signed requests', () => {
         epochKey,
         recipientPublicKeyHex: member.publicKeyHex,
         recipientWrapPublicKey: member.wrapPublicKey,
+        pseudonymSeed,
       })
-    await host.admitPrincipal(genesis.logId, { admitter: owner, principalHex: member.publicKeyHex, role: 'writer', lockboxes: [await seal(key1)] })
-    const session = () => new LogSession({ logId: genesis.logId, identity: member, host, domains: genesis.domains })
+    await host.admitPrincipal(genesis.logId, {
+      admitter: owner,
+      principalHex: member.publicKeyHex,
+      role: 'writer',
+      lockboxes: [await seal(key1, pseudonym.seed)],
+    })
+    const notes: DomainProgram = {
+      hash: 'n'.repeat(64),
+      reduce: (state, _command, input) => ({ state: [...(Array.isArray(state) ? state : []), input] }),
+    }
+    const session = () =>
+      new LogSession({
+        logId: genesis.logId,
+        identity: member,
+        host,
+        domains: genesis.domains,
+        programs: [notes],
+        initialBindings: [{ domain: 'team', topic: 'notes', programHash: notes.hash, initialState: [] }],
+        hideMetadata: true,
+      })
 
-    forged = await seal(generateEpochKey())
-    const lied = session()
-    expect((await lied.bootFromHost()).unwrappedLockboxCount).toBe(0)
-    expect(lied.getGroupKey(group, 1)).toBeNull()
+    for (const lie of [await seal(generateEpochKey(), pseudonym.seed), await seal(key1, createPseudonym().seed)]) {
+      forged = lie
+      const lied = session()
+      expect((await lied.bootFromHost()).unwrappedLockboxCount).toBe(0)
+      expect(lied.getGroupKey(group, 1)).toBeNull()
+    }
 
     forged = null
     const honest = session()
     expect((await honest.bootFromHost()).unwrappedLockboxCount).toBe(1)
     expect(honest.getGroupKey(group, 1)?.key).toEqual(key1)
+    honest.authorCommand({ domain: 'team', topic: 'notes', command: 'add', input: { text: 'quiet' }, authorTimeMs: 1 })
+    const synced = await honest.syncWithHost()
+    expect(synced.rejected).toEqual([])
+    expect(synced.pushedCount).toBe(1)
   })
 
   it('rotates groups only through principals who may admit', async () => {
@@ -485,35 +518,38 @@ describe('host actions need signed facts or signed requests', () => {
 
     const later = await host.publishExportedView(genesis.logId, req(owner, 'publish_export', body))
 
-    const imp = { alias: 'self', sourceLogId: genesis.logId, viewName: 'v', sequencerHex: genesis.sequencerPublicKeyHex }
-    await expect(host.activateForeignImport(genesis.logId, { activator: writer, ...imp, statement: cut.statement })).rejects.toThrow(/bind/u)
-    await host.activateForeignImport(genesis.logId, { activator: owner, ...imp, statement: cut.statement })
+    const imp = { alias: 'self', sourceLogId: genesis.logId, viewName: 'v' }
+    const declare = { ...imp, sourceGenesis: genesis }
+    await expect(host.activateForeignImport(genesis.logId, { activator: writer, ...declare, statement: cut.statement })).rejects.toThrow(/bind/u)
+    await host.activateForeignImport(genesis.logId, { activator: owner, ...declare, statement: cut.statement })
     await host.activateForeignImport(genesis.logId, { activator: writer, ...imp, statement: later.statement })
     await expect(host.activateForeignImport(genesis.logId, { activator: writer, ...imp, statement: cut.statement })).rejects.toThrow(
       /already at height/u,
     )
   })
 
-  it('accepts only import cuts the pinned source sequencer signed', async () => {
+  it('takes an import source sequencer only from a genesis that hashes to the source log id', async () => {
     const { host, owner, genesis, req } = await teamLog()
     const body = { domain: 'team', viewName: 'v', entries: [['k', new Uint8Array([1])]] as const }
     const cut = await host.publishExportedView(genesis.logId, req(owner, 'publish_export', body))
-    const imp = { activator: owner, alias: 'self', sourceLogId: genesis.logId, viewName: 'v' }
-    // A key that is not the source's sequencer cannot be pinned, nor can a cut it did not sign pass
-    await expect(
-      host.activateForeignImport(genesis.logId, { ...imp, sequencerHex: owner.publicKeyHex, statement: cut.statement }),
-    ).rejects.toThrow(/IMPORT_SEQUENCER_MISMATCH/u)
+    const imp = { activator: owner, alias: 'self', sourceLogId: genesis.logId, viewName: 'v', statement: cut.statement }
+    await expect(host.activateForeignImport(genesis.logId, imp)).rejects.toThrow(/needs the source genesis/u)
+    // A genesis naming another sequencer no longer hashes to the source log id
+    const swapped = { ...genesis, sequencerPublicKeyHex: owner.publicKeyHex }
+    await expect(host.activateForeignImport(genesis.logId, { ...imp, sourceGenesis: swapped })).rejects.toThrow(
+      /not the source log genesis/u,
+    )
     const forgedRoot = {
       ...cut.statement,
       links: { ...cut.statement.links, localViews: { v: { height: cut.height, viewRoot: 'e'.repeat(64) } } },
     }
     await expect(
-      host.activateForeignImport(genesis.logId, { ...imp, sequencerHex: genesis.sequencerPublicKeyHex, statement: forgedRoot }),
-    ).rejects.toThrow(/not signed by the pinned source sequencer/u)
+      host.activateForeignImport(genesis.logId, { ...imp, sourceGenesis: genesis, statement: forgedRoot }),
+    ).rejects.toThrow(/not signed by the source sequencer/u)
     await expect(
-      host.activateForeignImport(genesis.logId, { ...imp, viewName: 'other', sequencerHex: genesis.sequencerPublicKeyHex, statement: cut.statement }),
+      host.activateForeignImport(genesis.logId, { ...imp, viewName: 'other', sourceGenesis: genesis }),
     ).rejects.toThrow(/does not settle view other/u)
-    await host.activateForeignImport(genesis.logId, { ...imp, sequencerHex: genesis.sequencerPublicKeyHex, statement: cut.statement })
+    await host.activateForeignImport(genesis.logId, { ...imp, sourceGenesis: genesis })
   })
 
   it('deletes a log only for an admin', async () => {

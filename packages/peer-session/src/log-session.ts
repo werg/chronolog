@@ -1,13 +1,11 @@
 import {
   bytesToHex,
   equalBytes,
-  hexToBytes,
   sha256Sync,
   utf8,
 } from '@chronolog/canonical'
 import {
   decryptEpochPayload,
-  deriveEpochMailboxKeyPair,
   encryptEpochPayload,
   epochKeyCommitment,
   generateMlKemKeyPair,
@@ -102,9 +100,11 @@ import {
   signHostRequest,
   signJoinAttestation,
   verifyHostRequestSignature,
+  genesisLogId,
   verifyImportCut,
 } from './datalog-authority.js'
 import type {
+  SourceGenesis,
   AuthorityAssertion,
   AuthorityGenesis,
   AuthorityRejection,
@@ -218,8 +218,11 @@ export async function sealGroupLockbox(params: {
   readonly epochKey: Uint8Array
   readonly recipientPublicKeyHex: string
   readonly recipientWrapPublicKey: Uint8Array
+  /** The recipient's hidden-sender pseudonym seed for this epoch (`createPseudonym().seed`). */
+  readonly pseudonymSeed?: Uint8Array
 }): Promise<GroupLockbox> {
   const commitment = epochKeyCommitment(params.epochKey)
+  if (params.pseudonymSeed !== undefined && params.pseudonymSeed.length !== 32) throw new Error('PSEUDONYM_SEED_INVALID')
   const info = utf8(`chronolog/lockbox/v3:${params.logId}:${params.group}:${params.epoch}`)
   const aad = encodeKernelCbor({
     logId: params.logId,
@@ -228,7 +231,9 @@ export async function sealGroupLockbox(params: {
     recipientHex: params.recipientPublicKeyHex,
     keyCommitment: commitment,
   })
-  const sealed = await mlkemSealBase(params.recipientWrapPublicKey, params.epochKey, info, aad)
+  const plaintext =
+    params.pseudonymSeed === undefined ? params.epochKey : concatBytes(params.epochKey, params.pseudonymSeed)
+  const sealed = await mlkemSealBase(params.recipientWrapPublicKey, plaintext, info, aad)
   return {
     suite: KEY_BOX_SUITE_MLKEM,
     group: params.group,
@@ -240,11 +245,12 @@ export async function sealGroupLockbox(params: {
   }
 }
 
+/** Open a lockbox: the epoch key, and the recipient's pseudonym seed if one was sealed with it. */
 export async function openGroupLockbox(params: {
   readonly logId: string
   readonly lockbox: GroupLockbox
   readonly identity: LogPrincipalIdentity
-}): Promise<Uint8Array> {
+}): Promise<{ readonly epochKey: Uint8Array; readonly pseudonymSeed?: Uint8Array }> {
   if (params.lockbox.recipientHex !== params.identity.publicKeyHex) {
     throw new Error('LOCKBOX_RECIPIENT_MISMATCH')
   }
@@ -256,17 +262,32 @@ export async function openGroupLockbox(params: {
     recipientHex: params.lockbox.recipientHex,
     keyCommitment: params.lockbox.keyCommitment,
   })
-  const key = await mlkemOpenBase(
+  const opened = await mlkemOpenBase(
     params.identity.wrapSecretKey,
     params.lockbox.encapsulatedKey,
     params.lockbox.ciphertext,
     info,
     aad,
   )
-  if (key.length !== 32 || epochKeyCommitment(key) !== params.lockbox.keyCommitment) {
-    throw new Error('LOCKBOX_COMMITMENT_MISMATCH')
-  }
-  return key
+  if (opened.length !== 32 && opened.length !== 64) throw new Error('LOCKBOX_COMMITMENT_MISMATCH')
+  const epochKey = opened.slice(0, 32)
+  if (epochKeyCommitment(epochKey) !== params.lockbox.keyCommitment) throw new Error('LOCKBOX_COMMITMENT_MISMATCH')
+  return opened.length === 64 ? { epochKey, pseudonymSeed: opened.slice(32) } : { epochKey }
+}
+
+/** A hidden-sender pseudonym for one group epoch: its signing seed, public key, and the hash the log lists. */
+export function createPseudonym(seed: Uint8Array = globalThis.crypto.getRandomValues(new Uint8Array(32))): {
+  readonly seed: Uint8Array
+  readonly publicKey: Uint8Array
+  readonly hash: string
+} {
+  const publicKey = mldsa65PublicKeyFromSeedSync(seed)
+  return { seed, publicKey, hash: pseudonymHash(publicKey) }
+}
+
+/** The hash under which a log lists a pseudonym public key. */
+export function pseudonymHash(publicKey: Uint8Array): string {
+  return bytesToHex(sha256Sync(concatBytes(utf8('chronolog/pseudonym/v3:'), publicKey)))
 }
 
 export function deriveNotifyKey(epochKey: Uint8Array, group: string, epoch: number): Uint8Array {
@@ -329,6 +350,8 @@ export async function encryptFactForGroup(params: {
   readonly groupKey: Uint8Array
   readonly epoch: number
   readonly hideMetadata?: boolean
+  /** The sender's pseudonym seed for this epoch; signs a hidden-author envelope. */
+  readonly pseudonymSeed?: Uint8Array
   readonly paddingBucketBytes?: number
   readonly outerNoticeHeader?: OuterNoticeHeader
 }): Promise<EncryptedFactEnvelope> {
@@ -364,18 +387,19 @@ export async function encryptFactForGroup(params: {
   }
   const outer = encodeEnvelopeOuterPayload(unsigned)
   if (hide) {
-    const mb = deriveEpochMailboxKeyPair(params.groupKey)
-    return { ...unsigned, mailboxTag: signMLDSA65Sync(mb.seed, outer) }
+    if (params.pseudonymSeed === undefined) {
+      throw new Error('ENVELOPE_PSEUDONYM_REQUIRED: a hidden-author envelope is signed by the sender pseudonym')
+    }
+    return {
+      ...unsigned,
+      mailboxKey: mldsa65PublicKeyFromSeedSync(params.pseudonymSeed),
+      mailboxTag: signMLDSA65Sync(params.pseudonymSeed, outer),
+    }
   }
   if (params.authorSigningSeed === undefined) {
     throw new Error('ENVELOPE_AUTHOR_SEED_REQUIRED: a named-author envelope carries the author signature')
   }
   return { ...unsigned, authorSignature: signMLDSA65Sync(params.authorSigningSeed, outer) }
-}
-
-/** The public key that verifies hidden-author envelopes of one group epoch. */
-export function groupMailboxVerifyKey(groupKey: Uint8Array): Uint8Array {
-  return deriveEpochMailboxKeyPair(groupKey).publicKey
 }
 
 export async function decryptFactFromGroup(
@@ -724,28 +748,38 @@ export interface GroupEpochSpec {
   readonly group: string
   readonly epoch: number
   readonly keyCommitment: string
-  readonly mailboxKeyHex: string
+  /** Sorted pseudonym hashes (`pseudonymHash`) of the epoch's hidden senders. */
+  readonly pseudonyms: readonly string[]
 }
 
-/** The authority-tree key of a group epoch's on-log keys (`GroupEpochSpec` minus nothing). */
+/** The authority-tree key of a group epoch's on-log entry: its key commitment and pseudonyms. */
 export function groupEpochLookupKey(group: string, epoch: number): Uint8Array {
   return utf8(`group_epoch:${group}:${epoch}`)
 }
 
-/** The on-log spec of `group`'s epoch `epoch` under `epochKey`, for `createLog` or a rotation. */
-export function groupEpoch(group: string, epochKey: Uint8Array, epoch = 1): GroupEpochSpec {
+/**
+ * The on-log spec of `group`'s epoch `epoch` under `epochKey`, for `createLog` or a rotation.
+ * `pseudonyms` are the public keys of the epoch's hidden senders (one per member, plus any spares
+ * for members admitted later); each member's seed goes in its lockbox. The spec lists only their
+ * sorted hashes, so the service cannot tell whose is whose.
+ */
+export function groupEpoch(
+  group: string,
+  epochKey: Uint8Array,
+  epoch = 1,
+  pseudonyms: readonly Uint8Array[] = [],
+): GroupEpochSpec {
   return {
     group,
     epoch,
     keyCommitment: epochKeyCommitment(epochKey),
-    mailboxKeyHex: bytesToHex(groupMailboxVerifyKey(epochKey)),
+    pseudonyms: [...new Set(pseudonyms.map(pseudonymHash))].sort(),
   }
 }
 
 /** A log's id: the hash of its whole genesis, so no field can be swapped under the same id. */
 export function computeGenesisLogId(genesis: Omit<DomainLogGenesis, 'logId'> | DomainLogGenesis): string {
-  const { logId: _ignored, ...body } = genesis as DomainLogGenesis
-  return bytesToHex(sha256Sync(concatBytes(utf8('chronolog/genesis/v3:'), encodeKernelCbor(body))))
+  return genesisLogId(genesis as unknown as { readonly [field: string]: unknown })
 }
 
 /**
@@ -1146,19 +1180,6 @@ export class LogService {
     return log
   }
 
-  /** The shared rate pool of a group epoch's hidden senders, sized by the members its lockboxes name. */
-  #hiddenSenderPool(
-    log: HostLogState,
-    group: string,
-    epoch: number,
-    perMember: number,
-  ): { readonly principal: string; readonly rateLimit: number } {
-    const prefix = `${epoch}:`
-    let members = 0
-    for (const key of log.groups.get(group)?.lockboxes.keys() ?? []) if (key.startsWith(prefix)) members += 1
-    return { principal: `mailbox:${group}:${epoch}`, rateLimit: perMember * Math.max(1, members) }
-  }
-
   /** The sequencing time of the next settlement: the service clock, never earlier than the last one. */
   #tick(log: HostLogState): number {
     log.clockMs = Math.max(log.clockMs, this.#now())
@@ -1204,7 +1225,8 @@ export class LogService {
     log: HostLogState,
     group: string,
     nowMs: number,
-    pool?: { readonly principal: string; readonly rateLimit: number },
+    /** Rate this principal alone (a hidden sender's pseudonym, which never holds the label). */
+    ratedAlone?: string,
   ): ReferenceResult {
     const activePrincipals = new Set<string>()
     for (const pk of [...log.authority.roles.keys(), ...log.authority.settledJoins.keys(), ...log.authority.openJoins.keys()]) {
@@ -1213,10 +1235,9 @@ export class LogService {
         activePrincipals.add(pk)
       }
     }
-    // A hidden-sender pool is rated alone, under its own limit; it never holds the label
-    const rated = pool !== undefined ? [pool.principal] : [...activePrincipals]
+    const rated = ratedAlone !== undefined ? [ratedAlone] : [...activePrincipals]
 
-    const rateLimit = pool?.rateLimit ?? log.genesis.ingressRateLimit?.maxPerWindow ?? 10_000
+    const rateLimit = log.genesis.ingressRateLimit?.maxPerWindow ?? 10_000
     const windowMs = log.genesis.ingressRateLimit?.windowMs ?? DEFAULT_INGRESS_WINDOW_MS
 
     return evaluateProgram(FUEL_AND_NOTIFICATIONS_RULES, {
@@ -1276,7 +1297,7 @@ export class LogService {
       for (const [epoch, keyCommitment] of g.commitments) {
         prollyEntries.push({
           key: groupEpochLookupKey(group, epoch),
-          value: encodeKernelCbor({ group, epoch, keyCommitment, mailboxKeyHex: g.mailboxKeys.get(epoch) ?? '' }),
+          value: encodeKernelCbor({ group, epoch, keyCommitment, pseudonyms: [...(g.pseudonyms.get(epoch) ?? [])].sort() }),
         })
       }
     }
@@ -1752,6 +1773,7 @@ export class LogService {
     let senderHex: string
     let label: FactLabel
     let outerNoticeHeader: OuterNoticeHeader | undefined
+    let hiddenPseudonym: string | null = null
 
     if (params.publicFact !== undefined) {
       if (!verifySignedFact(params.publicFact)) {
@@ -1780,13 +1802,14 @@ export class LogService {
           receivedEpoch: env.epoch,
         }
       }
-      // The sender is whoever signed the outer payload: a named author, or a holder of this
-      // epoch's on-log mailbox key (a member who chose to hide). Claimed authors are never trusted.
-      const mailboxKeyHex = epochs.mailboxKeys.get(env.epoch)
-      const outer = verifyEnvelopeOuter(env, mailboxKeyHex === undefined ? undefined : hexToBytes(mailboxKeyHex))
+      // The sender is whoever signed the outer payload: a named author, or one of the epoch's listed
+      // pseudonyms (a member who chose to hide). Claimed authors are never trusted.
+      const listed = epochs.pseudonyms.get(env.epoch)
+      const outer = verifyEnvelopeOuter(env, key => listed?.has(pseudonymHash(key)) === true)
       if (!outer.ok) {
         return { ok: false, code: 'INVALID_SIGNATURE', reason: outer.reason }
       }
+      if (outer.author === null) hiddenPseudonym = pseudonymHash(env.mailboxKey!)
       if (env.outerNoticeHeader !== undefined) {
         if (!verifyOuterNoticeHeader(env.outerNoticeHeader)) {
           return { ok: false, code: 'INVALID_SIGNATURE', reason: 'OuterNoticeHeader signature invalid' }
@@ -1817,17 +1840,11 @@ export class LogService {
       }
     }
 
-    // Datalog tumbling ingress rate window (`FUEL_AND_NOTIFICATIONS_RULES`, §5.1). Hidden senders
-    // cannot be told apart, so each group epoch's hidden writes share one pool: the per-member limit
-    // times the members the epoch's lockboxes name.
+    // Datalog tumbling ingress rate window (`FUEL_AND_NOTIFICATIONS_RULES`, §5.1). A hidden sender is
+    // rated as its epoch pseudonym, under the same per-member limit, without the service learning who it is.
     if (log.genesis.ingressRateLimit !== undefined) {
-      const perMember = log.genesis.ingressRateLimit.maxPerWindow
-      const pool =
-        senderHex === 'anonymous' && params.encryptedEnvelope !== undefined
-          ? this.#hiddenSenderPool(log, label, params.encryptedEnvelope.epoch, perMember)
-          : undefined
-      const rated = pool?.principal ?? senderHex
-      const rateEval = this.#evaluateNotificationsAndRateDatalog(log, label, nowMs, pool)
+      const rated = hiddenPseudonym !== null ? `pseudonym:${hiddenPseudonym}` : senderHex
+      const rateEval = this.#evaluateNotificationsAndRateDatalog(log, label, nowMs, hiddenPseudonym !== null ? rated : undefined)
       const bucket = BigInt(nowMs) / BigInt(log.genesis.ingressRateLimit.windowMs ?? DEFAULT_INGRESS_WINDOW_MS)
       if (!rateEval.contains('rate_allowed', [vString(rated), vInt(bucket)])) {
         return {
@@ -2426,6 +2443,42 @@ export class LogService {
     }
   }
 
+  /**
+   * List pseudonyms for members added to a started epoch, with a signed `group_pseudonyms` fact
+   * (needs `admit`). The service sees them arrive with the admission; spares listed when the epoch
+   * started keep that link hidden.
+   */
+  async addGroupPseudonyms(
+    logId: string,
+    params: {
+      /** Signs the fact on the caller's side. */
+      readonly admitter: { readonly publicKey: Uint8Array; readonly signingSeed: Uint8Array }
+      readonly group: string
+      readonly epoch: number
+      readonly pseudonyms: readonly Uint8Array[]
+      readonly authorTimeMs?: number
+    },
+  ): Promise<{ readonly authorityHeight: number }> {
+    const res = await this.submitAuthorityFact(
+      logId,
+      createAuthorityFact({
+        logId,
+        author: params.admitter,
+        authorTimeMs: params.authorTimeMs ?? this.#now(),
+        assertions: [
+          {
+            relation: 'group_pseudonyms',
+            group: params.group,
+            epoch: params.epoch,
+            pseudonyms: [...new Set(params.pseudonyms.map(pseudonymHash))].sort(),
+          },
+        ],
+      }),
+    )
+    if (!res.ok) throw new Error(`${res.code}: ${res.reason}`)
+    return { authorityHeight: res.authorityHeight }
+  }
+
   /** Prove a group epoch's on-log keys against the latest authority root. */
   async proveGroupEpoch(
     logId: string,
@@ -2458,19 +2511,14 @@ export class LogService {
       readonly alias: string
       readonly sourceLogId: string
       readonly viewName: string
-      /** The source log's sequencer key (`genesisOf(sourceLogId).sequencerPublicKeyHex`). */
-      readonly sequencerHex: string
+      /** The source log's genesis (`genesisOf(sourceLogId)`); required to declare the import. */
+      readonly sourceGenesis?: DomainLogGenesis
       /** The source statement settling the cut (`PublishedExportView.statement`). */
       readonly statement: DomainSettlementStatement
       readonly authorTimeMs?: number
     },
   ): Promise<DomainSettlementStatement> {
     const log = this.#getLog(targetLogId)
-    // When this service also holds the source log, the pinned key must be its sequencer
-    const source = this.#logs.get(params.sourceLogId)
-    if (source !== undefined && source.genesis.sequencerPublicKeyHex !== params.sequencerHex) {
-      throw new Error('IMPORT_SEQUENCER_MISMATCH: the pinned key is not the source log sequencer')
-    }
     const res = await this.submitAuthorityFact(
       targetLogId,
       createAuthorityFact({
@@ -2483,7 +2531,7 @@ export class LogService {
             alias: params.alias,
             sourceLogId: params.sourceLogId,
             viewName: params.viewName,
-            sequencerHex: params.sequencerHex,
+            ...(params.sourceGenesis !== undefined ? { sourceGenesis: params.sourceGenesis as unknown as SourceGenesis } : {}),
             statement: params.statement,
           },
         ],
@@ -2656,8 +2704,8 @@ export interface ForeignExportSubscription {
   readonly localAlias: string
   readonly trustedClaimers?: ReadonlySet<string>
   readonly subscriptionId: string
-  /** The source sequencer key, from a genesis checked against the source log id. */
-  readonly sourceSequencerHex: string
+  /** The source genesis, checked against the source log id; its sequencer signs every cut. */
+  readonly sourceGenesis: DomainLogGenesis
 }
 
 export interface ForeignImportActivationResult {
@@ -2694,6 +2742,8 @@ export interface SessionForkResult {
   readonly childLogId?: string
   readonly childGenesis?: DomainLogGenesis
   readonly inheritedGroupKeys?: ReadonlyMap<string, ReadonlyMap<number, Uint8Array>>
+  /** This member's pseudonym seeds for the inherited epochs, by `${group}@${epoch}` (pass to `setGroupKey`). */
+  readonly inheritedPseudonymSeeds?: ReadonlyMap<string, Uint8Array>
   readonly cleanForkResult?: CleanForkReconstructionResult
 }
 
@@ -2741,6 +2791,7 @@ export class LogSession {
   readonly #initialBindings: Array<{ domain: string; topic: string; programHash: string; initialState: unknown }> = []
   readonly #programs = new Map<string, DomainProgram>()
   readonly #groupKeys = new Map<string, Map<number, Uint8Array>>() // group -> epoch -> key
+  readonly #pseudonymSeeds = new Map<string, Uint8Array>() // `${group}@${epoch}` -> this member's pseudonym seed
   readonly #cursors = new Map<string, number>() // domain -> last sequenced position
   readonly #knownFacts = new Map<string, Map<string, SignedFact>>() // domain -> factId -> SignedFact
   readonly #settledHistory = new Map<string, SettledCommandRecord[]>() // domain -> ordered settled commands with exact links
@@ -2836,13 +2887,8 @@ export class LogSession {
     return eng
   }
 
-  /**
-   * Open a lockbox for `group`'s epoch `epoch` and keep its key only if it is the key the log named
-   * for that epoch: its commitment and mailbox key must match the epoch's entry in a signed authority root.
-   */
-  async #openLockbox(lb: GroupLockbox, group: string, epoch: number): Promise<Uint8Array> {
-    if (lb.group !== group || lb.epoch !== epoch) throw new Error(`LOCKBOX_MISMATCH:${group}@${epoch}`)
-    const key = await openGroupLockbox({ logId: this.logId, lockbox: lb, identity: this.identity })
+  /** A group epoch's on-log entry, proven against an authority root the log's sequencer signed. */
+  async #onLogGroupEpoch(group: string, epoch: number): Promise<{ readonly keyCommitment: string; readonly pseudonyms: readonly string[] }> {
     if (!this.host) throw new Error('SESSION_NO_HOST')
     const genesis = this.host.genesisOf(this.logId)
     const { authorityStatement, authorityRoot, proof } = await this.host.proveGroupEpoch(this.logId, group, epoch)
@@ -2852,15 +2898,35 @@ export class LogSession {
     const lookupKey = groupEpochLookupKey(group, epoch)
     const verified = verifyProllyProof(authorityRoot, proof, { expectedKey: lookupKey, expectedDomain: 'authority:can' })
     if (!verified.valid || proof.kind !== 'inclusion') throw new Error(`GROUP_EPOCH_NOT_ON_LOG:${group}@${epoch}`)
-    const onLog = decodeKernelCbor(proof.value) as { keyCommitment?: unknown; mailboxKeyHex?: unknown }
-    if (onLog.keyCommitment !== epochKeyCommitment(key) || onLog.mailboxKeyHex !== bytesToHex(groupMailboxVerifyKey(key))) {
-      throw new Error(`GROUP_KEY_NOT_ON_LOG:${group}@${epoch}`)
+    const onLog = decodeKernelCbor(proof.value) as { keyCommitment?: unknown; pseudonyms?: unknown }
+    if (typeof onLog.keyCommitment !== 'string' || !Array.isArray(onLog.pseudonyms)) {
+      throw new Error(`GROUP_EPOCH_NOT_ON_LOG:${group}@${epoch}`)
     }
-    this.setGroupKey(group, epoch, key)
-    return key
+    return { keyCommitment: onLog.keyCommitment, pseudonyms: onLog.pseudonyms.filter((h): h is string => typeof h === 'string') }
   }
 
-  setGroupKey(group: string, epoch: number, key: Uint8Array): void {
+  /**
+   * Open a lockbox for `group`'s epoch `epoch` and keep what it holds only if the log named it for
+   * that epoch: the key must match the on-log commitment, and a pseudonym must be on the epoch's list.
+   */
+  async #openLockbox(lb: GroupLockbox, group: string, epoch: number): Promise<Uint8Array> {
+    if (lb.group !== group || lb.epoch !== epoch) throw new Error(`LOCKBOX_MISMATCH:${group}@${epoch}`)
+    const { epochKey, pseudonymSeed } = await openGroupLockbox({ logId: this.logId, lockbox: lb, identity: this.identity })
+    const onLog = await this.#onLogGroupEpoch(group, epoch)
+    if (onLog.keyCommitment !== epochKeyCommitment(epochKey)) throw new Error(`GROUP_KEY_NOT_ON_LOG:${group}@${epoch}`)
+    if (pseudonymSeed !== undefined) {
+      if (!onLog.pseudonyms.includes(createPseudonym(pseudonymSeed).hash)) {
+        throw new Error(`GROUP_PSEUDONYM_NOT_ON_LOG:${group}@${epoch}`)
+      }
+      this.#pseudonymSeeds.set(`${group}@${epoch}`, pseudonymSeed)
+    }
+    this.setGroupKey(group, epoch, epochKey)
+    return epochKey
+  }
+
+  /** Hold `key` for `group`'s epoch `epoch` (unchecked: for keys obtained outside a lockbox), with this member's pseudonym seed if it has one. */
+  setGroupKey(group: string, epoch: number, key: Uint8Array, pseudonymSeed?: Uint8Array): void {
+    if (pseudonymSeed !== undefined) this.#pseudonymSeeds.set(`${group}@${epoch}`, Uint8Array.from(pseudonymSeed))
     let byEpoch = this.#groupKeys.get(group)
     if (!byEpoch) {
       byEpoch = new Map()
@@ -3276,8 +3342,15 @@ export class LogSession {
       groupKey: epochKey,
       epoch,
       hideMetadata,
+      ...(hideMetadata ? { pseudonymSeed: this.#pseudonymFor(group, epoch) } : {}),
       ...(header !== undefined ? { outerNoticeHeader: header } : {}),
     })
+  }
+
+  #pseudonymFor(group: string, epoch: number): Uint8Array {
+    const seed = this.#pseudonymSeeds.get(`${group}@${epoch}`)
+    if (seed === undefined) throw new Error(`HIDDEN_WRITE_NEEDS_PSEUDONYM:${group}@${epoch}`)
+    return seed
   }
 
   async #ingestStoredEntry(
@@ -3700,7 +3773,7 @@ export class LogSession {
       localAlias: params.localAlias,
       ...(params.trustedClaimers !== undefined ? { trustedClaimers: params.trustedClaimers } : {}),
       subscriptionId: sub.subscriptionId,
-      sourceSequencerHex: sourceGenesis.sequencerPublicKeyHex,
+      sourceGenesis,
     }
     this.#foreignSubscriptions.set(params.localAlias, record)
     return record
@@ -3742,7 +3815,7 @@ export class LogSession {
     const cut = verifyImportCut({
       sourceLogId: sub.sourceLogId,
       viewName: sub.viewName,
-      sequencerHex: sub.sourceSequencerHex,
+      sequencerHex: sub.sourceGenesis.sequencerPublicKeyHex,
       statement: bundle.statement,
     })
     if (!cut.ok) throw new Error(`FOREIGN_IMPORT_CUT_INVALID:${cut.reason}`)
@@ -3774,7 +3847,7 @@ export class LogSession {
       alias: localAlias,
       sourceLogId: sub.sourceLogId,
       viewName: sub.viewName,
-      sequencerHex: sub.sourceSequencerHex,
+      sourceGenesis: sub.sourceGenesis,
       statement: bundle.statement,
     })
 
@@ -3933,6 +4006,17 @@ export class LogSession {
         inheritedGroupKeys.set(g, copy)
       }
     }
+    // A full-history fork continues each inherited group at its parent's latest epoch, keeping the
+    // parent's pseudonym list so members can still write hidden with the seeds they hold
+    const inheritedGroupSpecs: GroupEpochSpec[] = []
+    const inheritedPseudonymSeeds = new Map<string, Uint8Array>()
+    for (const [group, byEpoch] of inheritedGroupKeys) {
+      const epoch = Math.max(...byEpoch.keys())
+      const onLog = await this.#onLogGroupEpoch(group, epoch)
+      inheritedGroupSpecs.push({ ...groupEpoch(group, byEpoch.get(epoch)!, epoch), pseudonyms: [...onLog.pseudonyms].sort() })
+      const seed = this.#pseudonymSeeds.get(`${group}@${epoch}`)
+      if (seed !== undefined) inheritedPseudonymSeeds.set(`${group}@${epoch}`, Uint8Array.from(seed))
+    }
 
     let childGenesis: DomainLogGenesis | undefined
     if (this.host && (options.lifetime === 'persistent' || options.lifetime === 'ephemeral')) {
@@ -3946,15 +4030,7 @@ export class LogSession {
           forkMode,
           ...(forkMode === 'full-history' ? { inheritedGroups: [...inheritedGroupKeys.keys()] } : {}),
         },
-        // A full-history fork continues each inherited group at its parent's latest epoch
-        ...(forkMode === 'full-history' && inheritedGroupKeys.size > 0
-          ? {
-              initialGroups: [...inheritedGroupKeys].map(([group, byEpoch]) => {
-                const epoch = Math.max(...byEpoch.keys())
-                return groupEpoch(group, byEpoch.get(epoch)!, epoch)
-              }),
-            }
-          : {}),
+        ...(inheritedGroupSpecs.length > 0 ? { initialGroups: inheritedGroupSpecs } : {}),
       })
       // Retention follows references, not logs (§8.4): child retains the shared root under its own childLogId!
       this.host.retainRoot(
@@ -3979,7 +4055,7 @@ export class LogSession {
       descriptor,
       engine: settledEngine,
       ...(childGenesis !== undefined ? { childLogId: childGenesis.logId, childGenesis } : {}),
-      ...(forkMode === 'full-history' ? { inheritedGroupKeys } : {}),
+      ...(forkMode === 'full-history' ? { inheritedGroupKeys, inheritedPseudonymSeeds } : {}),
       ...(cleanForkResult !== undefined ? { cleanForkResult } : {}),
     }
   }

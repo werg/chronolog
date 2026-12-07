@@ -731,7 +731,7 @@ describe('Phase 3 Redesign E2E Acceptance Suite (Workstreams d, e, k)', () => {
       alias: 'team',
       sourceLogId: teamHomeGenesis.logId,
       viewName: 'members',
-      sequencerHex: teamHomeGenesis.sequencerPublicKeyHex,
+      sourceGenesis: teamHomeGenesis,
       statement: exportCut1.statement,
     })
     const act1 = await projectSession.processForeignExportPush('team', utf8(alice.publicKeyHex))

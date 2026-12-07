@@ -8,7 +8,7 @@
  * `replayAuthority` rebuilds them from the settled facts, so anyone holding the authority domain
  * reaches the same `can` answers as the service that sequenced it.
  */
-import { bytesToHex, hexToBytes, utf8 } from '@chronolog/canonical'
+import { bytesToHex, hexToBytes, sha256Sync, utf8 } from '@chronolog/canonical'
 import { signMLDSA65Sync, verifyMLDSA65Sync } from '@chronolog/crypto'
 import {
   ATTESTED_ADMISSION_RULES,
@@ -116,27 +116,36 @@ export type AuthorityAssertion =
   | { readonly relation: 'open_join'; readonly role: AuthorityRole }
   /**
    * Start epoch `epoch` of key group `group` (needs `admit`). `epoch` is the next one (a new group
-   * may start at any epoch); writes under earlier epochs stop. Lockboxes of the epoch must carry `keyCommitment`;
-   * hidden-author envelopes of the epoch verify under `mailboxKeyHex` (`groupMailboxVerifyKey(epochKey)`).
+   * may start at any epoch); writes under earlier epochs stop. Lockboxes of the epoch must carry
+   * `keyCommitment`. `pseudonyms` are the sorted hashes of the epoch's hidden-sender keys, one per
+   * member (plus spares): the service counts each one's writes without learning whose it is.
    */
   | {
       readonly relation: 'group_epoch'
       readonly group: string
       readonly epoch: number
       readonly keyCommitment: string
-      readonly mailboxKeyHex: string
+      readonly pseudonyms: readonly string[]
     }
   /**
-   * Declare an import of view `viewName` of `sourceLogId` under `alias`, pinning the source's
-   * sequencer key (needs `bind`), or move it to a later cut of the same view (needs `read`). The
-   * cut is `statement`, a source settlement statement signed by that sequencer that names the view.
+   * List more pseudonyms for a started epoch (needs `admit`), for members added mid-epoch. The
+   * service sees which admission they arrive with; hand out spares listed at the epoch's start instead
+   * when that link matters.
+   */
+  | { readonly relation: 'group_pseudonyms'; readonly group: string; readonly epoch: number; readonly pseudonyms: readonly string[] }
+  /**
+   * Declare an import of view `viewName` of `sourceLogId` under `alias` (needs `bind`), or move it
+   * to a later cut of the same view (needs `read`). A declaration carries the source's genesis,
+   * which must hash to `sourceLogId`; its sequencer is the key every cut must be signed by. The cut
+   * is `statement`, a source settlement statement that names the view.
    */
   | {
       readonly relation: 'import'
       readonly alias: string
       readonly sourceLogId: string
       readonly viewName: string
-      readonly sequencerHex: string
+      /** The source log's genesis (`{ logId, sequencerPublicKeyHex, ... }`); required to declare. */
+      readonly sourceGenesis?: SourceGenesis
       readonly statement: DomainSettlementStatement
     }
   /** Report a notice whose tags do not match its pinned notification view (needs `read`). */
@@ -161,12 +170,20 @@ function assertionToPart(a: AuthorityAssertion): FactPart {
     case 'open_join':
       return { kind: 'assertion', relation: 'open_join', tuple: [a.role] }
     case 'group_epoch':
-      return { kind: 'assertion', relation: 'group_epoch', tuple: [a.group, a.epoch, a.keyCommitment, a.mailboxKeyHex] }
+      return { kind: 'assertion', relation: 'group_epoch', tuple: [a.group, a.epoch, a.keyCommitment, a.pseudonyms.join(',')] }
+    case 'group_pseudonyms':
+      return { kind: 'assertion', relation: 'group_pseudonyms', tuple: [a.group, a.epoch, a.pseudonyms.join(',')] }
     case 'import':
       return {
         kind: 'assertion',
         relation: 'import',
-        tuple: [a.alias, a.sourceLogId, a.viewName, a.sequencerHex, bytesToHex(encodeKernelCbor(a.statement))],
+        tuple: [
+          a.alias,
+          a.sourceLogId,
+          a.viewName,
+          a.sourceGenesis === undefined ? '' : bytesToHex(encodeKernelCbor(a.sourceGenesis)),
+          bytesToHex(encodeKernelCbor(a.statement)),
+        ],
       }
     case 'bad_notice':
       return { kind: 'assertion', relation: 'bad_notice', tuple: [a.group, a.senderHex, a.factHash, a.viewHash] }
@@ -176,6 +193,11 @@ function assertionToPart(a: AuthorityAssertion): FactPart {
 }
 
 const isStr = (v: unknown): v is string => typeof v === 'string' && v.length > 0
+const splitPseudonyms = (v: string): string[] => (v === '' ? [] : v.split(','))
+const HEX32 = /^[0-9a-f]{64}$/u
+/** Pseudonym hash lists are sorted, distinct sha256 hex, so their order says nothing about members. */
+const validPseudonyms = (list: readonly string[]): boolean =>
+  list.every((h, i) => HEX32.test(h) && (i === 0 || list[i - 1]! < h))
 const isInt = (v: unknown): v is number => typeof v === 'number' && Number.isSafeInteger(v)
 const isRole = (v: unknown): v is AuthorityRole => typeof v === 'string' && ROLES.has(v)
 
@@ -207,18 +229,22 @@ export function partToAssertion(part: FactPart): AuthorityAssertion | null {
       if (t.length !== 1 || !isRole(t[0])) return null
       return { relation: 'open_join', role: t[0] }
     case 'group_epoch':
-      if (t.length !== 4 || !isStr(t[0]) || !isInt(t[1]) || t[1] < 1 || !isStr(t[2]) || !isStr(t[3])) return null
-      return { relation: 'group_epoch', group: t[0], epoch: t[1], keyCommitment: t[2], mailboxKeyHex: t[3] }
+      if (t.length !== 4 || !isStr(t[0]) || !isInt(t[1]) || t[1] < 1 || !isStr(t[2]) || typeof t[3] !== 'string') return null
+      return { relation: 'group_epoch', group: t[0], epoch: t[1], keyCommitment: t[2], pseudonyms: splitPseudonyms(t[3]) }
+    case 'group_pseudonyms':
+      if (t.length !== 3 || !isStr(t[0]) || !isInt(t[1]) || !isStr(t[2])) return null
+      return { relation: 'group_pseudonyms', group: t[0], epoch: t[1], pseudonyms: splitPseudonyms(t[2]) }
     case 'import':
-      if (t.length !== 5 || !t.every(isStr)) return null
+      if (t.length !== 5 || !isStr(t[0]) || !isStr(t[1]) || !isStr(t[2]) || typeof t[3] !== 'string' || !isStr(t[4])) return null
       try {
-        const statement = decodeKernelCbor(hexToBytes(t[4] as string)) as DomainSettlementStatement
+        const statement = decodeKernelCbor(hexToBytes(t[4])) as DomainSettlementStatement
+        const sourceGenesis = t[3] === '' ? undefined : (decodeKernelCbor(hexToBytes(t[3])) as SourceGenesis)
         return {
           relation: 'import',
-          alias: t[0] as string,
-          sourceLogId: t[1] as string,
-          viewName: t[2] as string,
-          sequencerHex: t[3] as string,
+          alias: t[0],
+          sourceLogId: t[1],
+          viewName: t[2],
+          ...(sourceGenesis !== undefined ? { sourceGenesis } : {}),
           statement,
         }
       } catch {
@@ -279,14 +305,35 @@ export interface GroupEpochRegister {
   currentEpoch: number
   minWriteEpoch: number
   readonly commitments: Map<number, string>
-  /** Mailbox verify key (hex) of each epoch: the only key hidden-author envelopes verify under. */
-  readonly mailboxKeys: Map<number, string>
+  /** Pseudonym hashes of each epoch: the only keys hidden-author envelopes verify under. */
+  readonly pseudonyms: Map<number, ReadonlySet<string>>
+}
+
+/** The fields of a log genesis the authority reads; the whole record hashes to the log id. */
+export interface SourceGenesis {
+  readonly logId: string
+  readonly sequencerPublicKeyHex: string
+  readonly [field: string]: unknown
+}
+
+/** A log's id: the hash of every genesis field but `logId`, so no field can be swapped under the same id. */
+export function genesisLogId(genesis: { readonly logId?: string; readonly [field: string]: unknown }): string {
+  const { logId: _ignored, ...body } = genesis
+  return bytesToHex(sha256Sync(concatGenesis(encodeKernelCbor(body))))
+}
+
+const GENESIS_DOMAIN = utf8('chronolog/genesis/v3:')
+function concatGenesis(body: Uint8Array): Uint8Array {
+  const out = new Uint8Array(GENESIS_DOMAIN.length + body.length)
+  out.set(GENESIS_DOMAIN, 0)
+  out.set(body, GENESIS_DOMAIN.length)
+  return out
 }
 
 export interface ImportRegister {
   readonly sourceLogId: string
   readonly viewName: string
-  /** The source sequencer key pinned when the import was declared. */
+  /** The source genesis sequencer, fixed when the import was declared. */
   readonly sequencerHex: string
   readonly height: number
   readonly statementHash: string
@@ -317,7 +364,7 @@ export function verifyImportCut(params: {
   } catch {
     signed = false
   }
-  if (!signed) return { ok: false, reason: 'import cut is not signed by the pinned source sequencer' }
+  if (!signed) return { ok: false, reason: 'import cut is not signed by the source sequencer' }
   return { ok: true, height: st.height, statementHash: computeStatementHash(st), root: view.viewRoot }
 }
 
@@ -363,7 +410,7 @@ export class AuthorityRegisters {
     for (const [k, v] of this.openJoins) r.openJoins.set(k, v)
     for (const v of this.revoked) r.revoked.add(v)
     for (const [k, v] of this.groups) {
-      r.groups.set(k, { currentEpoch: v.currentEpoch, minWriteEpoch: v.minWriteEpoch, commitments: new Map(v.commitments), mailboxKeys: new Map(v.mailboxKeys) })
+      r.groups.set(k, { currentEpoch: v.currentEpoch, minWriteEpoch: v.minWriteEpoch, commitments: new Map(v.commitments), pseudonyms: new Map(v.pseudonyms) })
     }
     for (const [k, v] of this.imports) r.imports.set(k, v)
     for (const [k, v] of this.badNotices) r.badNotices.set(k, v)
@@ -550,6 +597,7 @@ export function applyAuthorityFact(
       }
       case 'group_epoch': {
         if (!has('admit')) return reject('AUTHORITY_UNAUTHORIZED', 'starting a group epoch needs admit')
+        if (!validPseudonyms(a.pseudonyms)) return reject('AUTHORITY_MALFORMED', 'pseudonyms must be sorted distinct sha256 hex')
         const g = next.groups.get(a.group)
         // A group's first epoch may be any (a fork continues its parent's numbering); after
         // that, epochs advance one at a time.
@@ -562,27 +610,48 @@ export function applyAuthorityFact(
             currentEpoch: a.epoch,
             minWriteEpoch: a.epoch,
             commitments: new Map([[a.epoch, a.keyCommitment]]),
-            mailboxKeys: new Map([[a.epoch, a.mailboxKeyHex]]),
+            pseudonyms: new Map([[a.epoch, new Set(a.pseudonyms)]]),
           })
         } else {
           g.currentEpoch = a.epoch
           g.minWriteEpoch = a.epoch
           g.commitments.set(a.epoch, a.keyCommitment)
-          g.mailboxKeys.set(a.epoch, a.mailboxKeyHex)
+          g.pseudonyms.set(a.epoch, new Set(a.pseudonyms))
         }
+        break
+      }
+      case 'group_pseudonyms': {
+        if (!has('admit')) return reject('AUTHORITY_UNAUTHORIZED', 'listing pseudonyms needs admit')
+        if (a.pseudonyms.length === 0 || !validPseudonyms(a.pseudonyms)) {
+          return reject('AUTHORITY_MALFORMED', 'pseudonyms must be sorted distinct sha256 hex')
+        }
+        const listed = next.groups.get(a.group)?.pseudonyms.get(a.epoch)
+        if (listed === undefined) return reject('AUTHORITY_MALFORMED', `group ${a.group} has no epoch ${a.epoch}`)
+        if (a.pseudonyms.some(h => listed.has(h))) return reject('AUTHORITY_MALFORMED', 'a pseudonym is already listed')
+        // Copy on write: earlier registers share this set
+        next.groups.get(a.group)!.pseudonyms.set(a.epoch, new Set([...listed, ...a.pseudonyms]))
         break
       }
       case 'import': {
         // Declaring an alias, or pointing it at another source, is governance (`bind`). Moving a
         // declared alias to a later cut of the same source only relays newer data (`read`).
-        const cut = verifyImportCut(a)
-        if (!cut.ok) return reject('AUTHORITY_MALFORMED', cut.reason)
         const declared = next.imports.get(a.alias)
         const relay =
-          declared !== undefined &&
-          declared.sourceLogId === a.sourceLogId &&
-          declared.viewName === a.viewName &&
-          declared.sequencerHex === a.sequencerHex
+          declared !== undefined && declared.sourceLogId === a.sourceLogId && declared.viewName === a.viewName
+        // The sequencer comes from a genesis that hashes to the source log id, never from a claim
+        let sequencerHex: string
+        if (relay) {
+          sequencerHex = declared.sequencerHex
+        } else {
+          const g = a.sourceGenesis
+          if (g === undefined) return reject('AUTHORITY_MALFORMED', 'declaring an import needs the source genesis')
+          if (g.logId !== a.sourceLogId || genesisLogId(g) !== a.sourceLogId || typeof g.sequencerPublicKeyHex !== 'string') {
+            return reject('AUTHORITY_MALFORMED', 'the import genesis is not the source log genesis')
+          }
+          sequencerHex = g.sequencerPublicKeyHex
+        }
+        const cut = verifyImportCut({ sourceLogId: a.sourceLogId, viewName: a.viewName, sequencerHex, statement: a.statement })
+        if (!cut.ok) return reject('AUTHORITY_MALFORMED', cut.reason)
         if (relay && cut.height < declared.height) {
           return reject('AUTHORITY_MALFORMED', `import ${a.alias} is already at height ${declared.height}`)
         }
@@ -592,7 +661,7 @@ export function applyAuthorityFact(
         next.imports.set(a.alias, {
           sourceLogId: a.sourceLogId,
           viewName: a.viewName,
-          sequencerHex: a.sequencerHex,
+          sequencerHex,
           height: cut.height,
           statementHash: cut.statementHash,
           root: cut.root,
