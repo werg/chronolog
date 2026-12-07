@@ -123,11 +123,12 @@ const bobFirstBoot = new RedesignSession({
 })
 const admitted = await bobFirstBoot.selfAdmit({
   accountId: 'acct:bob',
-  accountRole: 'writer',
-  issuerHex: host.identity.publicKeyHex,
-  attestationPayload: 'attested:acct:bob',
-  issuedAtMs: 1_700_000_002_900,
-  expiresAtMs: 1_700_001_000_000,
+  // The host's sign-in service attests that this device key acts for acct:bob on this log
+  attestation: host.issueJoinAttestation(genesis.logId, {
+    deviceHex: bob.publicKeyHex,
+    accountId: 'acct:bob',
+    issuedAtMs: 1_700_000_002_900,
+  }),
   lockboxes: [bobBox],
   nowMs: 1_700_000_003_000,
 })

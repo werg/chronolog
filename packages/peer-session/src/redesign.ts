@@ -4,6 +4,7 @@
  */
 
 export * from './redesign-session.js'
+export * from './redesign-authority.js'
 export * from '@chronolog/prolly'
 export * from '@chronolog/datalog'
 export * from '@chronolog/kernel'

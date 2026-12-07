@@ -9,6 +9,7 @@ import {
   RedesignHostService,
   RedesignSession,
   sealGroupLockbox,
+  signJoinAttestation,
   UnsupportedSuiteOnWorkerError,
   verifyProllyProof,
 } from '@chronolog/peer-session/redesign'
@@ -148,21 +149,44 @@ describe('Phase 3 Redesign E2E Acceptance Suite (Workstreams d, e, k)', () => {
     // --- RTT #2: Self-admission (reject stale attestation first, then succeed with fresh attestation) ---
     const stale = await bobSession.selfAdmit({
       accountId: 'acct:bob',
-      issuerHex: host.identity.publicKeyHex,
-      attestationPayload: 'attested:acct:bob',
-      issuedAtMs: 1_699_000_000_000, // older than max_attestation_skew
-      expiresAtMs: 1_700_001_000_000,
+      // Signed long ago: older than the log's attestation skew at the authority clock
+      attestation: host.issueJoinAttestation(genesis.logId, {
+        deviceHex: newDevice.publicKeyHex,
+        accountId: 'acct:bob',
+        issuedAtMs: 1_699_000_000_000,
+        ttlMs: 1_000_000_000,
+      }),
       nowMs: 1_700_000_003_000,
     })
     expect(stale.ok).toBe(false)
 
+    // An attestation signed by a key the log does not trust is refused, whatever it says.
+    const rogue = createRedesignIdentity()
+    const forged = await bobSession.selfAdmit({
+      accountId: 'acct:bob',
+      attestation: {
+        issuerHex: rogue.publicKeyHex,
+        issuedAtMs: 1_700_000_002_900,
+        expiresAtMs: 1_700_001_000_000,
+        signatureHex: signJoinAttestation(rogue.signingSeed, {
+          logId: genesis.logId,
+          deviceHex: newDevice.publicKeyHex,
+          accountId: 'acct:bob',
+          issuedAtMs: 1_700_000_002_900,
+          expiresAtMs: 1_700_001_000_000,
+        }),
+      },
+      nowMs: 1_700_000_003_000,
+    })
+    expect(forged.ok).toBe(false)
+
     const admitted = await bobSession.selfAdmit({
       accountId: 'acct:bob',
-      accountRole: 'writer',
-      issuerHex: host.identity.publicKeyHex,
-      attestationPayload: 'attested:acct:bob',
-      issuedAtMs: 1_700_000_002_900,
-      expiresAtMs: 1_700_001_000_000,
+      attestation: host.issueJoinAttestation(genesis.logId, {
+        deviceHex: newDevice.publicKeyHex,
+        accountId: 'acct:bob',
+        issuedAtMs: 1_700_000_002_900,
+      }),
       lockboxes: [bobBox],
       nowMs: 1_700_000_003_000,
     })
@@ -221,8 +245,8 @@ describe('Phase 3 Redesign E2E Acceptance Suite (Workstreams d, e, k)', () => {
       creator: alice,
       domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['notes'], order: 'authored' }],
     })
-    await host.admitPrincipal(genesis.logId, { principalHex: bob.publicKeyHex, role: 'writer' })
-    await host.admitPrincipal(genesis.logId, { principalHex: carol.publicKeyHex, role: 'writer' })
+    await host.admitPrincipal(genesis.logId, { admitter: alice, principalHex: bob.publicKeyHex, role: 'writer' })
+    await host.admitPrincipal(genesis.logId, { admitter: alice, principalHex: carol.publicKeyHex, role: 'writer' })
 
     const makePeer = (id: ReturnType<typeof createRedesignIdentity>, hideMetadata = false) =>
       new RedesignSession({
@@ -312,8 +336,8 @@ describe('Phase 3 Redesign E2E Acceptance Suite (Workstreams d, e, k)', () => {
       domains: [{ domain: 'team', label: groupId, isDefaultDomain: true, topics: ['notes'], order: 'authored' }],
       initialGroups: [groupId],
     })
-    await host.admitPrincipal(genesis.logId, { principalHex: bob.publicKeyHex, role: 'writer' })
-    await host.admitPrincipal(genesis.logId, { principalHex: charlie.publicKeyHex, role: 'writer' })
+    await host.admitPrincipal(genesis.logId, { admitter: alice, principalHex: bob.publicKeyHex, role: 'writer' })
+    await host.admitPrincipal(genesis.logId, { admitter: alice, principalHex: charlie.publicKeyHex, role: 'writer' })
 
     const makePeer = (id: ReturnType<typeof createRedesignIdentity>) => {
       const s = new RedesignSession({
@@ -358,6 +382,7 @@ describe('Phase 3 Redesign E2E Acceptance Suite (Workstreams d, e, k)', () => {
       recipientWrapPublicKey: bob.wrapPublicKey,
     })
     const rot = await host.removeMemberAndRotateGroup(genesis.logId, {
+      remover: alice,
       group: groupId,
       removedPrincipalHex: charlie.publicKeyHex,
       newEpoch: 2,
@@ -425,9 +450,9 @@ describe('Phase 3 Redesign E2E Acceptance Suite (Workstreams d, e, k)', () => {
       domains: [{ domain: 'chat', label: groupId, isDefaultDomain: true, topics: ['messages'], order: 'authored' }],
       initialGroups: [groupId],
     })
-    await host.admitPrincipal(genesis.logId, { principalHex: reviewPilot.publicKeyHex, role: 'writer' })
-    await host.admitPrincipal(genesis.logId, { principalHex: releaseCaptain.publicKeyHex, role: 'writer' })
-    await host.admitPrincipal(genesis.logId, { principalHex: spammer.publicKeyHex, role: 'writer' })
+    await host.admitPrincipal(genesis.logId, { admitter: alice, principalHex: reviewPilot.publicKeyHex, role: 'writer' })
+    await host.admitPrincipal(genesis.logId, { admitter: alice, principalHex: releaseCaptain.publicKeyHex, role: 'writer' })
+    await host.admitPrincipal(genesis.logId, { admitter: alice, principalHex: spammer.publicKeyHex, role: 'writer' })
 
     const makeChatPeer = (id: ReturnType<typeof createRedesignIdentity>) => {
       const s = new RedesignSession({
@@ -626,7 +651,7 @@ describe('Phase 3 Redesign E2E Acceptance Suite (Workstreams d, e, k)', () => {
       creator: orgAdmin,
       domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['notes'], order: 'arrival' }],
     })
-    await host.admitPrincipal(projectGenesis.logId, { principalHex: alice.publicKeyHex, role: 'writer' })
+    await host.admitPrincipal(projectGenesis.logId, { admitter: orgAdmin, principalHex: alice.publicKeyHex, role: 'writer' })
 
     const projectSession = new RedesignSession({
       logId: projectGenesis.logId,

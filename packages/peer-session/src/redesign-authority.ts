@@ -1,0 +1,456 @@
+/**
+ * Authority as sequenced, signed facts (REDESIGN.md §2, §5).
+ *
+ * Every change to who may do what is a signed fact in the log's `authority` domain. The sequencer
+ * applies authority facts in arrival order; each one is checked against the authority state that
+ * held just before it, so revocations and admissions are registers made final by the authority
+ * clock. The registers below are exactly the base relations of the log's admission rules, and
+ * `replayAuthority` rebuilds them from the settled facts, so anyone holding the authority domain
+ * reaches the same `can` answers as the service that sequenced it.
+ */
+import { bytesToHex, hexToBytes, utf8 } from '@chronolog/canonical'
+import { signMLDSA65Sync, verifyMLDSA65Sync } from '@chronolog/crypto'
+import {
+  ATTESTED_ADMISSION_RULES,
+  evaluateProgram,
+  OPEN_ADMISSION_RULES,
+  vInt,
+  vString,
+} from '@chronolog/datalog'
+import type { DatalogTuple, ReferenceResult } from '@chronolog/datalog'
+import { encodeKernelCbor, signFact, verifySignedFact } from '@chronolog/kernel'
+import type { FactPart, SignedFact } from '@chronolog/kernel'
+
+export const AUTHORITY_DOMAIN = 'authority' as const
+
+export type AuthorityRole = 'owner' | 'admin' | 'writer' | 'reader'
+const ROLES: ReadonlySet<string> = new Set(['owner', 'admin', 'writer', 'reader'])
+const STRONG_ROLES: ReadonlySet<string> = new Set(['owner', 'admin'])
+
+export type AdmissionPreset = 'attestedAdmission' | 'openAdmission'
+
+/** The parts of a log's genesis that its authority rules read. */
+export interface AuthorityGenesis {
+  readonly logId: string
+  readonly creatorPublicKeyHex: string
+  readonly creatorAccountId?: string
+  readonly admissionPreset: AdmissionPreset
+  readonly trustedIssuers: readonly string[]
+  /** Role of a self-admitted account that has no on-log `account_role` (attested admission). */
+  readonly defaultSelfAdmitRole: AuthorityRole
+  /** Roles any device may take by joining (open admission). */
+  readonly openRoles: readonly AuthorityRole[]
+  readonly maxAttestationSkewMs: number
+}
+
+// ---------------------------------------------------------------------------
+// Join attestations: an issuer (an OAuth service, a passkey keyring) signs that a device key acts
+// for an account on one log. The device submits it in a fact it signs itself.
+// ---------------------------------------------------------------------------
+
+export interface JoinAttestationBody {
+  readonly logId: string
+  readonly deviceHex: string
+  readonly accountId: string
+  readonly issuedAtMs: number
+  readonly expiresAtMs: number
+}
+
+const JOIN_ATTESTATION_DOMAIN = utf8('chronolog/join-attestation/v3:')
+
+function joinAttestationMessage(body: JoinAttestationBody): Uint8Array {
+  const encoded = encodeKernelCbor({
+    logId: body.logId,
+    device: body.deviceHex,
+    account: body.accountId,
+    issuedAtMs: body.issuedAtMs,
+    expiresAtMs: body.expiresAtMs,
+  })
+  const out = new Uint8Array(JOIN_ATTESTATION_DOMAIN.length + encoded.length)
+  out.set(JOIN_ATTESTATION_DOMAIN, 0)
+  out.set(encoded, JOIN_ATTESTATION_DOMAIN.length)
+  return out
+}
+
+/** Issuer side: sign a join attestation. Returns the signature as hex. */
+export function signJoinAttestation(issuerSigningSeed: Uint8Array, body: JoinAttestationBody): string {
+  return bytesToHex(signMLDSA65Sync(issuerSigningSeed, joinAttestationMessage(body)))
+}
+
+export function verifyJoinAttestation(issuerHex: string, body: JoinAttestationBody, signatureHex: string): boolean {
+  try {
+    return verifyMLDSA65Sync(hexToBytes(issuerHex), joinAttestationMessage(body), hexToBytes(signatureHex))
+  } catch {
+    return false
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Authority assertions
+// ---------------------------------------------------------------------------
+
+export type AuthorityAssertion =
+  /** Admit a principal directly with a role (needs `admit`; `admin` for owner and admin roles). */
+  | { readonly relation: 'admit'; readonly principalHex: string; readonly role: AuthorityRole; readonly accountId?: string }
+  /** Remove a device (itself, or with `admit`; `admin` to remove an owner or admin). */
+  | { readonly relation: 'revoke_device'; readonly principalHex: string }
+  /** Set the role a self-admitting account receives. */
+  | { readonly relation: 'account_role'; readonly accountId: string; readonly role: AuthorityRole }
+  /** Self-admission by the signing device, carrying an issuer's join attestation. */
+  | {
+      readonly relation: 'join'
+      readonly accountId: string
+      readonly issuerHex: string
+      readonly issuedAtMs: number
+      readonly expiresAtMs: number
+      readonly signatureHex: string
+    }
+  /** Open admission by the signing device with one of the log's open roles. */
+  | { readonly relation: 'open_join'; readonly role: AuthorityRole }
+
+function assertionToPart(a: AuthorityAssertion): FactPart {
+  switch (a.relation) {
+    case 'admit':
+      return { kind: 'assertion', relation: 'admit', tuple: [a.principalHex, a.role, a.accountId ?? null] }
+    case 'revoke_device':
+      return { kind: 'assertion', relation: 'revoke_device', tuple: [a.principalHex] }
+    case 'account_role':
+      return { kind: 'assertion', relation: 'account_role', tuple: [a.accountId, a.role] }
+    case 'join':
+      return {
+        kind: 'assertion',
+        relation: 'join',
+        tuple: [a.accountId, a.issuerHex, a.issuedAtMs, a.expiresAtMs, a.signatureHex],
+      }
+    case 'open_join':
+      return { kind: 'assertion', relation: 'open_join', tuple: [a.role] }
+  }
+}
+
+const isStr = (v: unknown): v is string => typeof v === 'string' && v.length > 0
+const isInt = (v: unknown): v is number => typeof v === 'number' && Number.isSafeInteger(v)
+const isRole = (v: unknown): v is AuthorityRole => typeof v === 'string' && ROLES.has(v)
+
+/** Decode one fact part into an authority assertion, or null when it is not one. */
+export function partToAssertion(part: FactPart): AuthorityAssertion | null {
+  if (part.kind !== 'assertion') return null
+  const t = part.tuple
+  switch (part.relation) {
+    case 'admit':
+      if (t.length !== 3 || !isStr(t[0]) || !isRole(t[1]) || !(t[2] === null || isStr(t[2]))) return null
+      return { relation: 'admit', principalHex: t[0], role: t[1], ...(isStr(t[2]) ? { accountId: t[2] } : {}) }
+    case 'revoke_device':
+      if (t.length !== 1 || !isStr(t[0])) return null
+      return { relation: 'revoke_device', principalHex: t[0] }
+    case 'account_role':
+      if (t.length !== 2 || !isStr(t[0]) || !isRole(t[1])) return null
+      return { relation: 'account_role', accountId: t[0], role: t[1] }
+    case 'join':
+      if (t.length !== 5 || !isStr(t[0]) || !isStr(t[1]) || !isInt(t[2]) || !isInt(t[3]) || !isStr(t[4])) return null
+      return {
+        relation: 'join',
+        accountId: t[0],
+        issuerHex: t[1],
+        issuedAtMs: t[2],
+        expiresAtMs: t[3],
+        signatureHex: t[4],
+      }
+    case 'open_join':
+      if (t.length !== 1 || !isRole(t[0])) return null
+      return { relation: 'open_join', role: t[0] }
+    default:
+      return null
+  }
+}
+
+/** Author a signed authority fact for one log. */
+export function createAuthorityFact(params: {
+  readonly logId: string
+  readonly author: { readonly publicKey: Uint8Array; readonly signingSeed: Uint8Array }
+  readonly authorTimeMs: number
+  readonly assertions: readonly AuthorityAssertion[]
+}): SignedFact {
+  return signFact(
+    {
+      v: 3,
+      author: params.author.publicKey,
+      authorTime: params.authorTimeMs,
+      target: { kind: 'log', logId: params.logId },
+      label: 'public',
+      parts: params.assertions.map(assertionToPart),
+      nonce: globalThis.crypto.getRandomValues(new Uint8Array(16)),
+    },
+    params.author.signingSeed,
+  )
+}
+
+// ---------------------------------------------------------------------------
+// Registers: the base relations of the admission rules
+// ---------------------------------------------------------------------------
+
+interface PendingJoin {
+  readonly device: string
+  readonly account: string
+  readonly issuer: string
+  readonly signatureHex: string
+  readonly issuedAt: number
+  readonly expires: number
+}
+
+export class AuthorityRegisters {
+  readonly roles = new Map<string, AuthorityRole>()
+  readonly accounts = new Map<string, string>()
+  readonly accountRoles = new Map<string, AuthorityRole>()
+  readonly settledJoins = new Map<string, string>()
+  readonly openJoins = new Map<string, AuthorityRole>()
+  readonly revoked = new Set<string>()
+
+  static initial(genesis: AuthorityGenesis): AuthorityRegisters {
+    const r = new AuthorityRegisters()
+    r.roles.set(genesis.creatorPublicKeyHex, 'owner')
+    if (genesis.creatorAccountId !== undefined) {
+      r.accounts.set(genesis.creatorPublicKeyHex, genesis.creatorAccountId)
+      r.accountRoles.set(genesis.creatorAccountId, 'owner')
+    }
+    return r
+  }
+
+  clone(): AuthorityRegisters {
+    const r = new AuthorityRegisters()
+    for (const [k, v] of this.roles) r.roles.set(k, v)
+    for (const [k, v] of this.accounts) r.accounts.set(k, v)
+    for (const [k, v] of this.accountRoles) r.accountRoles.set(k, v)
+    for (const [k, v] of this.settledJoins) r.settledJoins.set(k, v)
+    for (const [k, v] of this.openJoins) r.openJoins.set(k, v)
+    for (const v of this.revoked) r.revoked.add(v)
+    return r
+  }
+
+  /** Account a device acts for, when one is known. */
+  accountOf(deviceHex: string): string | undefined {
+    return this.accounts.get(deviceHex)
+  }
+}
+
+/** Evaluate the log's admission rules over the registers at authority time `nowMs`. */
+export function evaluateAuthority(
+  genesis: AuthorityGenesis,
+  regs: AuthorityRegisters,
+  nowMs: number,
+  pendingJoin?: PendingJoin,
+): ReferenceResult {
+  const logId = genesis.logId
+  const admitted: DatalogTuple[] = [...regs.roles].map(([d, r]) => [vString(d), vString(r)])
+  const revoked: DatalogTuple[] = [...regs.revoked].map(d => [vString(d)])
+
+  if (genesis.admissionPreset === 'openAdmission') {
+    return evaluateProgram(OPEN_ADMISSION_RULES, {
+      facts: {
+        config: [[vString('log_id'), vString(logId)]],
+        open_role: genesis.openRoles.map(r => [vString(r)]),
+        admitted,
+        open_join: [...regs.openJoins].map(([d, r]) => [vString(d), vString(r), vInt(0), vString(logId)]),
+        revoked_device: revoked,
+      },
+      currentTime: BigInt(nowMs),
+    })
+  }
+
+  const verifiedSignatures = new Set<string>()
+  const joinAttestations: DatalogTuple[] = []
+  if (pendingJoin !== undefined) {
+    // The fact's issuer signature was checked before evaluation; the rules decide trust and freshness.
+    verifiedSignatures.add(pendingJoin.signatureHex)
+    joinAttestations.push([
+      vString(pendingJoin.device),
+      vString(pendingJoin.account),
+      vString(pendingJoin.issuer),
+      vString(pendingJoin.signatureHex),
+      vInt(pendingJoin.issuedAt),
+      vInt(pendingJoin.expires),
+      vString(logId),
+    ])
+  }
+
+  return evaluateProgram(ATTESTED_ADMISSION_RULES, {
+    facts: {
+      config: [
+        [vString('log_id'), vString(logId)],
+        [vString('clock_mode'), vString('sequenced')],
+        [vString('authority_time'), vInt(nowMs)],
+        [vString('max_attestation_skew'), vInt(genesis.maxAttestationSkewMs)],
+        [vString('default_self_admit_role'), vString(genesis.defaultSelfAdmitRole)],
+      ],
+      trusted_issuer: genesis.trustedIssuers.map(i => [vString(i)]),
+      resource_item: [[vString(logId)]],
+      admitted,
+      account_role: [...regs.accountRoles].map(([a, r]) => [vString(a), vString(r)]),
+      settled_join: [...regs.settledJoins].map(([d, a]) => [vString(d), vString(a)]),
+      join_attestation: joinAttestations,
+      revoked_device: revoked,
+    },
+    hooks: {
+      attests: (_issuer, payload) => payload.kind === 'string' && verifiedSignatures.has(payload.value),
+    },
+    currentTime: BigInt(nowMs),
+  })
+}
+
+export type AuthorityRejection =
+  | 'AUTHORITY_INVALID_SIGNATURE'
+  | 'AUTHORITY_WRONG_TARGET'
+  | 'AUTHORITY_MALFORMED'
+  | 'AUTHORITY_UNAUTHORIZED'
+  | 'AUTHORITY_ATTESTATION_INVALID'
+  | 'AUTHORITY_SELF_ADMISSION_REJECTED'
+  | 'AUTHORITY_OPEN_ROLE_REJECTED'
+
+export type AuthorityApplyResult =
+  | { readonly ok: true; readonly registers: AuthorityRegisters; readonly evaluation: ReferenceResult }
+  | { readonly ok: false; readonly code: AuthorityRejection; readonly reason: string }
+
+const reject = (code: AuthorityRejection, reason: string): AuthorityApplyResult => ({ ok: false, code, reason })
+
+/**
+ * Apply one authority fact at authority time `nowMs`. `current` is the evaluation of `regs`;
+ * every permission is checked against it, so all parts of a fact are judged by the state before
+ * the fact. Pure: `regs` is not modified.
+ */
+export function applyAuthorityFact(
+  genesis: AuthorityGenesis,
+  regs: AuthorityRegisters,
+  current: ReferenceResult,
+  fact: SignedFact,
+  nowMs: number,
+): AuthorityApplyResult {
+  if (!verifySignedFact(fact)) return reject('AUTHORITY_INVALID_SIGNATURE', 'fact signature does not verify')
+  if (fact.target.kind !== 'log' || fact.target.logId !== genesis.logId || fact.label !== 'public') {
+    return reject('AUTHORITY_WRONG_TARGET', 'authority facts target exactly this log, in the public label')
+  }
+  const assertions: AuthorityAssertion[] = []
+  for (const part of fact.parts) {
+    const a = partToAssertion(part)
+    if (a === null) return reject('AUTHORITY_MALFORMED', 'every part must be an authority assertion')
+    assertions.push(a)
+  }
+  const selfJoins = assertions.filter(a => a.relation === 'join' || a.relation === 'open_join')
+  if (assertions.length === 0 || (selfJoins.length > 0 && assertions.length !== 1)) {
+    return reject('AUTHORITY_MALFORMED', 'a join stands alone in its fact')
+  }
+
+  const author = bytesToHex(fact.author)
+  const logId = vString(genesis.logId)
+  const has = (action: string): boolean => current.queryCan(vString(author), vString(action), logId).allowed
+  const isStrong = (principalHex: string): boolean =>
+    current.queryCan(vString(principalHex), vString('admin'), logId).allowed ||
+    current.queryCan(vString(principalHex), vString('admit'), logId).allowed
+
+  const next = regs.clone()
+  let pendingJoin: PendingJoin | undefined
+  let openJoinRole: AuthorityRole | undefined
+
+  for (const a of assertions) {
+    switch (a.relation) {
+      case 'admit': {
+        const need = STRONG_ROLES.has(a.role) ? 'admin' : 'admit'
+        if (!has(need)) return reject('AUTHORITY_UNAUTHORIZED', `admitting a ${a.role} needs ${need}`)
+        next.roles.set(a.principalHex, a.role)
+        next.revoked.delete(a.principalHex)
+        if (a.accountId !== undefined) next.accounts.set(a.principalHex, a.accountId)
+        break
+      }
+      case 'revoke_device': {
+        if (a.principalHex === genesis.creatorPublicKeyHex && author !== genesis.creatorPublicKeyHex) {
+          return reject('AUTHORITY_UNAUTHORIZED', 'only the creator removes the creator')
+        }
+        if (a.principalHex !== author) {
+          const need = isStrong(a.principalHex) ? 'admin' : 'admit'
+          if (!has(need)) return reject('AUTHORITY_UNAUTHORIZED', `removing this device needs ${need}`)
+        }
+        next.revoked.add(a.principalHex)
+        next.roles.delete(a.principalHex)
+        next.settledJoins.delete(a.principalHex)
+        next.openJoins.delete(a.principalHex)
+        break
+      }
+      case 'account_role': {
+        const need = STRONG_ROLES.has(a.role) ? 'admin' : 'admit'
+        if (!has(need)) return reject('AUTHORITY_UNAUTHORIZED', `giving an account the ${a.role} role needs ${need}`)
+        next.accountRoles.set(a.accountId, a.role)
+        break
+      }
+      case 'join': {
+        if (genesis.admissionPreset !== 'attestedAdmission') {
+          return reject('AUTHORITY_MALFORMED', 'this log does not take attested joins')
+        }
+        const body: JoinAttestationBody = {
+          logId: genesis.logId,
+          deviceHex: author,
+          accountId: a.accountId,
+          issuedAtMs: a.issuedAtMs,
+          expiresAtMs: a.expiresAtMs,
+        }
+        if (!verifyJoinAttestation(a.issuerHex, body, a.signatureHex)) {
+          return reject('AUTHORITY_ATTESTATION_INVALID', 'the issuer signature does not cover this device and log')
+        }
+        pendingJoin = {
+          device: author,
+          account: a.accountId,
+          issuer: a.issuerHex,
+          signatureHex: a.signatureHex,
+          issuedAt: a.issuedAtMs,
+          expires: a.expiresAtMs,
+        }
+        break
+      }
+      case 'open_join': {
+        if (genesis.admissionPreset !== 'openAdmission') {
+          return reject('AUTHORITY_MALFORMED', 'this log does not take open joins')
+        }
+        openJoinRole = a.role
+        next.openJoins.set(author, a.role)
+        break
+      }
+    }
+  }
+
+  if (pendingJoin !== undefined) {
+    const decided = evaluateAuthority(genesis, next, nowMs, pendingJoin)
+    if (!decided.contains('self_admitted', [vString(author), vString(pendingJoin.account)])) {
+      return reject(
+        'AUTHORITY_SELF_ADMISSION_REJECTED',
+        'the attestation is not from a trusted issuer, is not fresh at the authority clock, or the device was removed',
+      )
+    }
+    next.settledJoins.set(author, pendingJoin.account)
+    next.accounts.set(author, pendingJoin.account)
+  }
+
+  const evaluation = evaluateAuthority(genesis, next, nowMs)
+  if (openJoinRole !== undefined && !evaluation.contains('member_role', [vString(author), vString(openJoinRole)])) {
+    return reject('AUTHORITY_OPEN_ROLE_REJECTED', `${openJoinRole} is not an open role, or the device was removed`)
+  }
+  return { ok: true, registers: next, evaluation }
+}
+
+/** Rebuild the registers from a log's authority facts in settled order, skipping rejected ones. */
+export function replayAuthority(
+  genesis: AuthorityGenesis,
+  facts: readonly { readonly fact: SignedFact; readonly timeMs: number }[],
+): { readonly registers: AuthorityRegisters; readonly evaluation: ReferenceResult; readonly rejected: number } {
+  let regs = AuthorityRegisters.initial(genesis)
+  let evaluation = evaluateAuthority(genesis, regs, 0)
+  let rejected = 0
+  for (const { fact, timeMs } of facts) {
+    const current = evaluateAuthority(genesis, regs, timeMs)
+    const res = applyAuthorityFact(genesis, regs, current, fact, timeMs)
+    if (!res.ok) {
+      rejected += 1
+      evaluation = current
+      continue
+    }
+    regs = res.registers
+    evaluation = res.evaluation
+  }
+  return { registers: regs, evaluation, rejected }
+}

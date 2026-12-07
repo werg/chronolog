@@ -23,6 +23,7 @@ relation trust_axis_target(Axis) base;
 relation revoked_device(Device) base proof_key(hash-keyed: Device);
 relation admitted(Device, Role) base proof_key(hash-keyed: Device);
 relation join_attestation(Device, Account, Issuer, Payload, IssuedAt, Expires, TargetLog) base;
+relation settled_join(Device, Account) base proof_key(hash-keyed: Device);
 relation device_attestation_record(Device, Account, AttestRec) base;
 
 relation grant(GrantHash, Issuer, Subject, Action, Resource, From, Until, TargetLog) base;
@@ -86,6 +87,11 @@ self_admitted(Device, Account) :-
   IssuedAt <= Now,
   Now <= Expires,
   Now - IssuedAt <= MaxSkew,
+  not revoked_device(Device).
+
+// A join accepted at its sequenced position stays admitted after its attestation expires.
+self_admitted(Device, Account) :-
+  settled_join(Device, Account),
   not revoked_device(Device).
 
 // 2. Invites with deterministic ordered rank for maxUses

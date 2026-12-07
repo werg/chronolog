@@ -19,14 +19,12 @@ import {
   verifyMLDSA65Sync,
 } from '@chronolog/crypto'
 import {
-  ATTESTED_ADMISSION_RULES,
   evaluateProgram,
   FUEL_AND_NOTIFICATIONS_RULES,
-  OPEN_ADMISSION_RULES,
   vInt,
   vString,
 } from '@chronolog/datalog'
-import type { DatalogTuple, ReferenceResult } from '@chronolog/datalog'
+import type { ReferenceResult } from '@chronolog/datalog'
 import {
   CheckpointLadder,
   computeCleanForkDerivationHash,
@@ -91,6 +89,15 @@ import {
 import type { ProllyKeyMode, ProllyProof } from '@chronolog/prolly'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import type { BytesStore } from '@chronolog/records'
+import {
+  applyAuthorityFact,
+  AUTHORITY_DOMAIN,
+  AuthorityRegisters,
+  createAuthorityFact,
+  evaluateAuthority,
+  signJoinAttestation,
+} from './redesign-authority.js'
+import type { AuthorityGenesis, AuthorityRejection, AuthorityRole } from './redesign-authority.js'
 
 // ---------------------------------------------------------------------------
 // 1. Identities, PQ Lockboxes, Encryption & Notification Views
@@ -498,6 +505,10 @@ export interface RedesignLogGenesis {
   readonly domains: readonly DomainSpec[]
   readonly badNoticeThreshold: number
   readonly trustedIssuers: readonly string[]
+  readonly creatorAccountId?: string
+  readonly defaultSelfAdmitRole: AuthorityRole
+  readonly openRoles: readonly AuthorityRole[]
+  readonly maxAttestationSkewMs: number
   readonly ingressRateLimit?: { readonly maxPerWindow: number; readonly windowMs: number }
   readonly origin?: ForkOriginMetadata
 }
@@ -510,6 +521,9 @@ export interface CreateRedesignLogOptions {
   readonly domains?: readonly DomainSpec[]
   readonly badNoticeThreshold?: number
   readonly trustedIssuers?: readonly string[]
+  readonly defaultSelfAdmitRole?: AuthorityRole
+  readonly openRoles?: readonly AuthorityRole[]
+  readonly maxAttestationSkewMs?: number
   readonly ingressRateLimit?: { readonly maxPerWindow: number; readonly windowMs: number }
   readonly origin?: ForkOriginMetadata
   readonly initialGroups?: readonly string[]
@@ -653,23 +667,28 @@ interface HostLogState {
   readonly authorityClaimByHeight: Map<number, ClaimAssertion>
   readonly exportedViews: Map<string, Map<number, PublishedExportView>> // viewName -> height -> PublishedExportView
   readonly activeForeignImports: Map<string, ForeignImportCutRef>
-  readonly memberRoles: Map<string, 'owner' | 'admin' | 'writer' | 'reader'>
-  readonly revokedDevices: Set<string>
-  readonly memberAccounts: Map<string, string>
-  readonly joinAttestations: Array<{
-    readonly device: string
-    readonly account: string
-    readonly issuer: string
-    readonly payload: string
-    readonly issuedAt: number
-    readonly expires: number
-  }>
+  /** Authority registers after the latest authority statement, and their evaluation. */
+  authority: AuthorityRegisters
+  authorityEval: ReferenceResult
   readonly ingressEvents: Array<{ readonly principal: string; readonly eventId: string; readonly time: number }>
   readonly badNoticeReports: Array<{ readonly group: string; readonly sender: string; readonly factId: string; readonly reporter: string }>
   readonly badNoticeConfirms: Array<{ readonly group: string; readonly sender: string; readonly factId: string; readonly confirmer: string }>
   readonly subscriptions: Map<string, NoticeSubscription>
   clockMs: number
   deleted: boolean
+}
+
+function authorityGenesisOf(genesis: RedesignLogGenesis): AuthorityGenesis {
+  return {
+    logId: genesis.logId,
+    creatorPublicKeyHex: genesis.creatorPublicKeyHex,
+    ...(genesis.creatorAccountId !== undefined ? { creatorAccountId: genesis.creatorAccountId } : {}),
+    admissionPreset: genesis.admissionPreset,
+    trustedIssuers: genesis.trustedIssuers,
+    defaultSelfAdmitRole: genesis.defaultSelfAdmitRole,
+    openRoles: genesis.openRoles,
+    maxAttestationSkewMs: genesis.maxAttestationSkewMs,
+  }
 }
 
 function makeContractId(logId: string, domain: string): string {
@@ -768,6 +787,10 @@ export class RedesignHostService {
       domains,
       badNoticeThreshold: options.badNoticeThreshold ?? 2,
       trustedIssuers: options.trustedIssuers ? [...options.trustedIssuers] : [this.identity.publicKeyHex],
+      ...(options.creator.accountId !== undefined ? { creatorAccountId: options.creator.accountId } : {}),
+      defaultSelfAdmitRole: options.defaultSelfAdmitRole ?? 'writer',
+      openRoles: options.openRoles ? [...options.openRoles] : ['writer', 'reader'],
+      maxAttestationSkewMs: options.maxAttestationSkewMs ?? 300_000,
       ...(options.ingressRateLimit !== undefined ? { ingressRateLimit: options.ingressRateLimit } : {}),
       ...(options.origin !== undefined ? { origin: options.origin } : {}),
     }
@@ -822,12 +845,12 @@ export class RedesignHostService {
       authorityClaimByHeight: new Map(),
       exportedViews: new Map(),
       activeForeignImports: new Map(),
-      memberRoles: new Map([[options.creator.publicKeyHex, 'owner']]),
-      revokedDevices: new Set(),
-      memberAccounts: new Map(
-        options.creator.accountId ? [[options.creator.publicKeyHex, options.creator.accountId]] : [],
+      authority: AuthorityRegisters.initial(authorityGenesisOf(genesis)),
+      authorityEval: evaluateAuthority(
+        authorityGenesisOf(genesis),
+        AuthorityRegisters.initial(authorityGenesisOf(genesis)),
+        createdAtMs,
       ),
-      joinAttestations: [],
       ingressEvents: [],
       badNoticeReports: [],
       badNoticeConfirms: [],
@@ -842,7 +865,7 @@ export class RedesignHostService {
     }
 
     // Settle initial height 0 for authority and every domain + commit initial Prolly authorityRoot
-    await this.#commitAuthorityHeight(state, createdAtMs)
+    await this.#commitAuthorityHeight(state, createdAtMs, [])
     const authStmt0 = state.domains.get('authority')!.statements[0]!
     const authStmtHash0 = computeStatementHash(authStmt0)
     for (const [dName, dom] of state.domains.entries()) {
@@ -918,97 +941,23 @@ export class RedesignHostService {
     return g ? { currentEpoch: g.currentEpoch, minWriteEpoch: g.minWriteEpoch } : { currentEpoch: 1, minWriteEpoch: 1 }
   }
 
-  /** Evaluate the log's Datalog admission/authority state at current clock. */
-  #evaluateAdmissionDatalog(log: HostLogState, nowMs: number): ReferenceResult {
-    const logId = log.genesis.logId
-    if (log.genesis.admissionPreset === 'openAdmission') {
-      const openJoins: DatalogTuple[] = []
-      for (const [pk, role] of log.memberRoles.entries()) {
-        openJoins.push([vString(pk), vString(role), vInt(0), vString(logId)])
-      }
-      const revoked: DatalogTuple[] = [...log.revokedDevices].map(d => [vString(d)])
-      return evaluateProgram(OPEN_ADMISSION_RULES, {
-        facts: {
-          config: [[vString('log_id'), vString(logId)]],
-          open_role: [[vString('owner')], [vString('admin')], [vString('writer')], [vString('reader')]],
-          open_join: openJoins,
-          revoked_device: revoked,
-        },
-        currentTime: BigInt(nowMs),
-      })
-    }
-
-    // Attested admission preset
-    const grants: DatalogTuple[] = []
-    for (const [pk, role] of log.memberRoles.entries()) {
-      const actions =
-        role === 'owner'
-          ? ['admin', 'bind', 'admit', 'write', 'read']
-          : role === 'admin'
-            ? ['bind', 'admit', 'write', 'read']
-            : role === 'writer'
-              ? ['write', 'read']
-              : ['read']
-      for (const act of actions) {
-        const gh = bytesToHex(sha256Sync(utf8(`grant:${logId}:${pk}:${act}`)))
-        grants.push([
-          vString(gh),
-          vString(log.genesis.creatorPublicKeyHex),
-          vString(pk),
-          vString(act),
-          vString(logId),
-          vInt(0),
-          vInt(Number.MAX_SAFE_INTEGER),
-          vString(logId),
-        ])
-      }
-    }
-
-    const accountRoles: DatalogTuple[] = []
-    for (const [pk, acct] of log.memberAccounts.entries()) {
-      const role = log.memberRoles.get(pk) ?? 'writer'
-      accountRoles.push([vString(acct), vString(role)])
-    }
-
-    const joinAtts: DatalogTuple[] = log.joinAttestations.map(a => [
-      vString(a.device),
-      vString(a.account),
-      vString(a.issuer),
-      vString(a.payload),
-      vInt(a.issuedAt),
-      vInt(a.expires),
-      vString(logId),
-    ])
-
-    return evaluateProgram(ATTESTED_ADMISSION_RULES, {
-      facts: {
-        config: [
-          [vString('log_id'), vString(logId)],
-          [vString('clock_mode'), vString('sequenced')],
-          [vString('authority_time'), vInt(nowMs)],
-          [vString('max_attestation_skew'), vInt(300_000)],
-        ],
-        trusted_issuer: log.genesis.trustedIssuers.map(i => [vString(i)]),
-        resource_item: [[vString(logId)]],
-        account_role: accountRoles,
-        join_attestation: joinAtts,
-        grant: grants,
-        revoked_device: [...log.revokedDevices].map(d => [vString(d)]),
-      },
-      hooks: {
-        attests: (issuer, payload) => {
-          if (issuer.kind !== 'string' || payload.kind !== 'string') return false
-          return log.genesis.trustedIssuers.includes(issuer.value) && payload.value.startsWith('attested:')
-        },
-      },
-      currentTime: BigInt(nowMs),
-    })
+  /**
+   * The authority evaluation as of the latest authority statement. Authority answers are read
+   * from this cached evaluation, never recomputed per request (§1.1: decisions are lookups).
+   */
+  #authorityAt(log: HostLogState): ReferenceResult {
+    return log.authorityEval
   }
 
   /** Evaluate Datalog `FUEL_AND_NOTIFICATIONS_RULES` for tumbling ingress rate windows & bad_notice revocation. */
   #evaluateNotificationsAndRateDatalog(log: HostLogState, group: string, nowMs: number): ReferenceResult {
-    const activePrincipals = new Set<string>([log.genesis.creatorPublicKeyHex, ...log.memberRoles.keys()])
-    for (const r of log.revokedDevices) activePrincipals.delete(r)
+    const activePrincipals = new Set<string>()
+    for (const pk of [...log.authority.roles.keys(), ...log.authority.settledJoins.keys(), ...log.authority.openJoins.keys()]) {
+      if (log.authority.revoked.has(pk)) continue
+      if (log.authorityEval.queryCan(vString(pk), vString('read'), vString(log.genesis.logId)).allowed) {
+        activePrincipals.add(pk)
+      }
+    }
 
     const rateLimit = log.genesis.ingressRateLimit?.maxPerWindow ?? 10_000
     const windowMs = log.genesis.ingressRateLimit?.windowMs ?? 60_000
@@ -1043,10 +992,18 @@ export class RedesignHostService {
     })
   }
 
-  async #commitAuthorityHeight(log: HostLogState, nowMs: number): Promise<{ height: number; authorityRoot: string; statement: SettlementStatement; claim: ClaimAssertion }> {
+  /**
+   * Settle one authority height holding `entries` (already applied to `log.authority`). The
+   * statement's delta names the authority facts, so any holder of the domain can replay them; its
+   * signed context names the resulting `can` index root, which boot proofs are checked against.
+   */
+  async #commitAuthorityHeight(
+    log: HostLogState,
+    nowMs: number,
+    entries: readonly StoredLogEntry[],
+  ): Promise<{ height: number; authorityRoot: string; statement: SettlementStatement; claim: ClaimAssertion }> {
     const authDom = log.domains.get('authority')!
-    const evalRes = this.#evaluateAdmissionDatalog(log, nowMs)
-    const canTuples = evalRes.query('can')
+    const canTuples = log.authorityEval.query('can')
     const prollyEntries = canTuples.map(t => {
       const p = t[0]?.kind === 'string' ? t[0].value : ''
       const a = t[1]?.kind === 'string' ? t[1].value : ''
@@ -1065,23 +1022,35 @@ export class RedesignHostService {
     const prevStmt = authDom.statements[authDom.statements.length - 1] ?? null
     const height = prevStmt ? prevStmt.height + 1 : 0
     const predecessor = prevStmt ? computeStatementHash(prevStmt) : null
+    const deltaRoot = await buildProllyTree(
+      this.cas,
+      entries.map(e => ({
+        key: utf8(e.factId),
+        value: encodeKernelCbor({ position: e.position, factId: e.factId, label: e.label, authorTime: e.authorTime }),
+      })),
+      { keyMode: 'hash-keyed', domain: `delta:${AUTHORITY_DOMAIN}` },
+    )
+    this.retainRoot(log.genesis.logId, deltaRoot)
+    const lastTo = prevStmt?.to ?? 0
 
     const body: SettlementStatementBody = {
       v: 3,
       log: log.genesis.logId,
-      domain: 'authority',
+      domain: AUTHORITY_DOMAIN,
       contract: authDom.tracker.contract.contractId,
       epoch: authDom.tracker.contract.epoch,
       height,
       predecessor,
-      from: height,
-      to: height,
+      from: entries.length > 0 ? entries[0]!.position : lastTo,
+      to: entries.length > 0 ? entries[entries.length - 1]!.position : lastTo,
       throughMs: nowMs,
-      delta: authorityRoot,
+      delta: deltaRoot,
       time: nowMs,
+      context: { authorityRoot },
       links: {
-        authorityHeight: height,
-        authorityStatementHash: authorityRoot,
+        // The authority domain links to its own previous height (genesis links to itself at 0).
+        authorityHeight: prevStmt ? prevStmt.height : 0,
+        authorityStatementHash: predecessor ?? log.genesis.logId,
         ...(log.activeForeignImports.size > 0
           ? { foreignImports: Object.fromEntries(log.activeForeignImports.entries()) }
           : {}),
@@ -1118,45 +1087,115 @@ export class RedesignHostService {
     return { height, authorityRoot, statement: stmt, claim }
   }
 
+  /**
+   * Sequence one signed authority fact: check it against the authority state before it, settle it
+   * on the authority domain, and refresh the cached evaluation.
+   */
+  async submitAuthorityFact(
+    logId: string,
+    fact: SignedFact,
+    options?: { readonly nowMs?: number },
+  ): Promise<
+    | { readonly ok: true; readonly authorityHeight: number; readonly authorityRoot: string; readonly factId: string }
+    | { readonly ok: false; readonly code: AuthorityRejection | 'DUPLICATE_FACT'; readonly reason: string }
+  > {
+    const log = this.#getLog(logId)
+    const authDom = log.domains.get(AUTHORITY_DOMAIN)!
+    const factId = computeFactId(fact)
+    if (authDom.entriesByFactId.has(factId)) {
+      return { ok: false, code: 'DUPLICATE_FACT', reason: 'this authority fact is already settled' }
+    }
+    const nowMs = options?.nowMs ?? ++log.clockMs
+    log.clockMs = Math.max(log.clockMs, nowMs)
+    const genesis = authorityGenesisOf(log.genesis)
+    // Time-dependent rules (attestation freshness, grant windows) read the authority clock now.
+    const current = evaluateAuthority(genesis, log.authority, nowMs)
+    const res = applyAuthorityFact(genesis, log.authority, current, fact, nowMs)
+    if (!res.ok) return res
+    log.authority = res.registers
+    log.authorityEval = res.evaluation
+
+    const prevStmt = authDom.statements[authDom.statements.length - 1]!
+    const entry: StoredLogEntry = {
+      position: authDom.nextPosition++,
+      domain: AUTHORITY_DOMAIN,
+      label: 'public',
+      factId,
+      authorTime: fact.authorTime ?? 0,
+      statementHeight: prevStmt.height + 1,
+      publicFact: fact,
+    }
+    authDom.entries.push(entry)
+    authDom.entriesByFactId.set(factId, entry)
+    const committed = await this.#commitAuthorityHeight(log, nowMs, [entry])
+    return { ok: true, authorityHeight: committed.height, authorityRoot: committed.authorityRoot, factId }
+  }
+
+  /**
+   * Client-side convenience: `admitter` signs an `admit` fact on the caller's side and the host
+   * sequences it. The host never decides admission itself.
+   */
   async admitPrincipal(
     logId: string,
     params: {
+      readonly admitter: { readonly publicKey: Uint8Array; readonly signingSeed: Uint8Array }
       readonly principalHex: string
-      readonly role: 'owner' | 'admin' | 'writer' | 'reader'
+      readonly role: AuthorityRole
       readonly accountId?: string
       readonly lockboxes?: readonly GroupLockbox[]
       readonly nowMs?: number
     },
   ): Promise<{ readonly authorityHeight: number; readonly authorityRoot: string }> {
     const log = this.#getLog(logId)
-    log.revokedDevices.delete(params.principalHex)
-    log.memberRoles.set(params.principalHex, params.role)
-    if (params.accountId !== undefined) {
-      log.memberAccounts.set(params.principalHex, params.accountId)
-    }
-    if (params.lockboxes) {
-      this.storeLockboxes(logId, params.lockboxes)
-    }
-    const nowMs = params.nowMs ?? ++log.clockMs
-    log.clockMs = Math.max(log.clockMs, nowMs)
-    const res = await this.#commitAuthorityHeight(log, nowMs)
-    return { authorityHeight: res.height, authorityRoot: res.authorityRoot }
+    const nowMs = params.nowMs ?? log.clockMs + 1
+    const fact = createAuthorityFact({
+      logId,
+      author: params.admitter,
+      authorTimeMs: nowMs,
+      assertions: [
+        {
+          relation: 'admit',
+          principalHex: params.principalHex,
+          role: params.role,
+          ...(params.accountId !== undefined ? { accountId: params.accountId } : {}),
+        },
+      ],
+    })
+    const res = await this.submitAuthorityFact(logId, fact, { nowMs })
+    if (!res.ok) throw new Error(`${res.code}: ${res.reason}`)
+    if (params.lockboxes) this.storeLockboxes(logId, params.lockboxes)
+    return { authorityHeight: res.authorityHeight, authorityRoot: res.authorityRoot }
   }
 
   /**
-   * RTT #2 for brand-new devices: self-admission via signed issuer attestation
-   * verified through `ATTESTED_ADMISSION_RULES` with `statement.time` freshness (§1.1, §11.2).
+   * The host's sign-in attestation service: after OAuth sign-in (or a passkey keyring check) it
+   * signs that `deviceHex` acts for `accountId` on `logId`. It is trusted only when the log names
+   * this host among its `trustedIssuers`, and the log's rules still check freshness and removal.
+   */
+  issueJoinAttestation(
+    logId: string,
+    params: { readonly deviceHex: string; readonly accountId: string; readonly issuedAtMs: number; readonly ttlMs?: number },
+  ): { readonly issuerHex: string; readonly issuedAtMs: number; readonly expiresAtMs: number; readonly signatureHex: string } {
+    const expiresAtMs = params.issuedAtMs + (params.ttlMs ?? 600_000)
+    const signatureHex = signJoinAttestation(this.identity.signingSeed, {
+      logId,
+      deviceHex: params.deviceHex,
+      accountId: params.accountId,
+      issuedAtMs: params.issuedAtMs,
+      expiresAtMs,
+    })
+    return { issuerHex: this.identity.publicKeyHex, issuedAtMs: params.issuedAtMs, expiresAtMs, signatureHex }
+  }
+
+  /**
+   * RTT #2 for brand-new devices: the device's signed `join` fact, carrying an issuer attestation,
+   * is checked by `ATTESTED_ADMISSION_RULES` at the authority clock (§1.1, §11.2). The account's
+   * role comes from the log (`account_role`, else the log's default), never from the device.
    */
   async selfAdmit(
     logId: string,
     params: {
-      readonly deviceIdentity: RedesignPrincipalIdentity
-      readonly accountId: string
-      readonly accountRole?: 'owner' | 'admin' | 'writer' | 'reader'
-      readonly issuerHex: string
-      readonly attestationPayload: string
-      readonly issuedAtMs: number
-      readonly expiresAtMs: number
+      readonly joinFact: SignedFact
       readonly lockboxes?: readonly GroupLockbox[]
       readonly nowMs?: number
     },
@@ -1171,47 +1210,22 @@ export class RedesignHostService {
     | { readonly ok: false; readonly reason: string }
   > {
     const log = this.#getLog(logId)
-    const nowMs = params.nowMs ?? ++log.clockMs
-    log.clockMs = Math.max(log.clockMs, nowMs)
-    const deviceHex = params.deviceIdentity.publicKeyHex
-
-    // Stage attestation and account role, evaluate ATTESTED_ADMISSION_RULES
-    log.memberAccounts.set(deviceHex, params.accountId)
-    const prevRole = log.memberRoles.get(deviceHex)
-    log.memberRoles.set(deviceHex, params.accountRole ?? 'writer')
-    log.joinAttestations.push({
-      device: deviceHex,
-      account: params.accountId,
-      issuer: params.issuerHex,
-      payload: params.attestationPayload,
-      issuedAt: params.issuedAtMs,
-      expires: params.expiresAtMs,
-    })
-
-    const evalRes = this.#evaluateAdmissionDatalog(log, nowMs)
-    const selfAdmitted = evalRes.contains('self_admitted', [vString(deviceHex), vString(params.accountId)])
-    if (!selfAdmitted) {
-      log.joinAttestations.pop()
-      if (prevRole === undefined) log.memberRoles.delete(deviceHex)
-      else log.memberRoles.set(deviceHex, prevRole)
-      return { ok: false, reason: 'SELF_ADMISSION_ATTESTATION_REJECTED' }
-    }
-
+    const deviceHex = bytesToHex(params.joinFact.author)
+    const res = await this.submitAuthorityFact(logId, params.joinFact, params.nowMs !== undefined ? { nowMs: params.nowMs } : {})
+    if (!res.ok) return { ok: false, reason: res.code }
     if (params.lockboxes) {
       this.storeLockboxes(logId, params.lockboxes)
     }
-
-    const committed = await this.#commitAuthorityHeight(log, nowMs)
     const principalProof = await proveProllyLookup(
       this.cas,
-      committed.authorityRoot,
+      res.authorityRoot,
       utf8(`can:${deviceHex}:read:${logId}`),
     )
     const deviceLockboxes = this.#collectLockboxesForPrincipal(log, deviceHex)
     return {
       ok: true,
-      authorityHeight: committed.height,
-      authorityRoot: committed.authorityRoot,
+      authorityHeight: res.authorityHeight,
+      authorityRoot: res.authorityRoot,
       principalProof,
       lockboxes: deviceLockboxes,
     }
@@ -1246,8 +1260,7 @@ export class RedesignHostService {
         throw new Error('BOOT_AUTH_PROOF_INVALID')
       }
       const candidateHex = bytesToHex(request.authProof.principal)
-      const evalRes = this.#evaluateAdmissionDatalog(log, log.clockMs)
-      const canRead = evalRes.queryCan(vString(candidateHex), vString('read'), vString(request.logId))
+      const canRead = this.#authorityAt(log).queryCan(vString(candidateHex), vString('read'), vString(request.logId))
       if (canRead.allowed) {
         authenticated = true
         principalHex = candidateHex
@@ -1329,6 +1342,8 @@ export class RedesignHostService {
   async removeMemberAndRotateGroup(
     logId: string,
     params: {
+      /** Signs the `revoke_device` fact on the caller's side. */
+      readonly remover: { readonly publicKey: Uint8Array; readonly signingSeed: Uint8Array }
       readonly group: string
       readonly removedPrincipalHex: string
       readonly newEpoch: number
@@ -1337,10 +1352,15 @@ export class RedesignHostService {
     },
   ): Promise<{ readonly authorityHeight: number; readonly minWriteEpoch: number; readonly layer1WakeupsEmitted: number }> {
     const log = this.#getLog(logId)
-    log.revokedDevices.add(params.removedPrincipalHex)
-    log.memberRoles.delete(params.removedPrincipalHex)
-    const nowMs = params.nowMs ?? ++log.clockMs
-    log.clockMs = Math.max(log.clockMs, nowMs)
+    const nowMs = params.nowMs ?? log.clockMs + 1
+    const revocation = createAuthorityFact({
+      logId,
+      author: params.remover,
+      authorTimeMs: nowMs,
+      assertions: [{ relation: 'revoke_device', principalHex: params.removedPrincipalHex }],
+    })
+    const revoked = await this.submitAuthorityFact(logId, revocation, { nowMs })
+    if (!revoked.ok) throw new Error(`${revoked.code}: ${revoked.reason}`)
 
     // Remove subscriptions belonging to removed principal
     for (const [subId, sub] of [...log.subscriptions.entries()]) {
@@ -1355,9 +1375,8 @@ export class RedesignHostService {
       newLockboxes: params.newLockboxes,
       nowMs,
     })
-    const authRes = await this.#commitAuthorityHeight(log, nowMs)
     return {
-      authorityHeight: authRes.height,
+      authorityHeight: revoked.authorityHeight,
       minWriteEpoch: rot.minWriteEpoch,
       layer1WakeupsEmitted: rot.layer1WakeupsEmitted,
     }
@@ -1484,7 +1503,7 @@ export class RedesignHostService {
 
     // Check write authorization for known non-anonymous senders
     if (senderHex !== 'anonymous') {
-      const authEval = this.#evaluateAdmissionDatalog(log, nowMs)
+      const authEval = this.#authorityAt(log)
       const canWrite = authEval.queryCan(vString(senderHex), vString('write'), vString(logId))
       if (!canWrite.allowed) {
         return { ok: false, code: 'UNAUTHORIZED', reason: `Principal ${senderHex.slice(0, 12)} lacks write capability` }
@@ -1648,7 +1667,7 @@ export class RedesignHostService {
     if (!dom) throw new Error(`UNKNOWN_DOMAIN:${domain}`)
 
     if (dom.spec.label !== 'public' && options?.principalHex !== undefined) {
-      const authEval = this.#evaluateAdmissionDatalog(log, log.clockMs)
+      const authEval = this.#authorityAt(log)
       if (!authEval.queryCan(vString(options.principalHex), vString('read'), vString(logId)).allowed) {
         throw new Error('PULL_UNAUTHORIZED')
       }
@@ -2072,7 +2091,7 @@ export class RedesignHostService {
       statementHash: params.statementHash,
       root: params.root,
     })
-    const res = await this.#commitAuthorityHeight(log, nowMs)
+    const res = await this.#commitAuthorityHeight(log, nowMs, [])
     return res.statement
   }
 
@@ -2496,14 +2515,18 @@ export class RedesignSession {
     return { response, principalProofVerified, unwrappedLockboxCount }
   }
 
-  /** RTT #2 self-admission for a brand-new device after unauthenticated RTT #1 boot. */
+  /**
+   * RTT #2 self-admission for a brand-new device after unauthenticated RTT #1 boot: the device
+   * signs a `join` fact carrying the issuer's attestation; the log decides its role.
+   */
   async selfAdmit(params: {
     readonly accountId: string
-    readonly accountRole?: 'owner' | 'admin' | 'writer' | 'reader'
-    readonly issuerHex: string
-    readonly attestationPayload: string
-    readonly issuedAtMs: number
-    readonly expiresAtMs: number
+    readonly attestation: {
+      readonly issuerHex: string
+      readonly issuedAtMs: number
+      readonly expiresAtMs: number
+      readonly signatureHex: string
+    }
     readonly lockboxes?: readonly GroupLockbox[]
     readonly nowMs?: number
   }): Promise<{
@@ -2513,14 +2536,23 @@ export class RedesignSession {
     readonly reason?: string
   }> {
     if (!this.host) throw new Error('SESSION_NO_HOST')
+    const joinFact = createAuthorityFact({
+      logId: this.logId,
+      author: this.identity,
+      authorTimeMs: params.nowMs ?? params.attestation.issuedAtMs,
+      assertions: [
+        {
+          relation: 'join',
+          accountId: params.accountId,
+          issuerHex: params.attestation.issuerHex,
+          issuedAtMs: params.attestation.issuedAtMs,
+          expiresAtMs: params.attestation.expiresAtMs,
+          signatureHex: params.attestation.signatureHex,
+        },
+      ],
+    })
     const res = await this.host.selfAdmit(this.logId, {
-      deviceIdentity: this.identity,
-      accountId: params.accountId,
-      ...(params.accountRole !== undefined ? { accountRole: params.accountRole } : {}),
-      issuerHex: params.issuerHex,
-      attestationPayload: params.attestationPayload,
-      issuedAtMs: params.issuedAtMs,
-      expiresAtMs: params.expiresAtMs,
+      joinFact,
       ...(params.lockboxes !== undefined ? { lockboxes: params.lockboxes } : {}),
       ...(params.nowMs !== undefined ? { nowMs: params.nowMs } : {}),
     })
