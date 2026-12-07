@@ -89,7 +89,7 @@ import {
   verifyProllyProof,
 } from '@chronolog/prolly'
 import type { ProllyKeyMode, ProllyProof } from '@chronolog/prolly'
-import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
+import { ContentAddressedStore, MemoryBytesStore, decodeCasNode } from '@chronolog/records'
 import type { BytesStore, BytesStoreEntry } from '@chronolog/records'
 import {
   applyAuthorityFact,
@@ -755,6 +755,8 @@ interface HostLogState {
   readonly subscriptions: Map<string, NoticeSubscription>
   clockMs: number
   deleted: boolean
+  /** Set while a handover export reads the log (`exportLog`): no writes until `until`. */
+  frozen: { readonly anchorHash: string; readonly until: number } | null
 }
 
 /** Where a log service keeps each record in its `BytesStore`. */
@@ -790,14 +792,24 @@ const LogStoreKeys = {
   rootHolders: (root: string) => `retain/root/${root}/`,
   logRoot: (logId: string, root: string) => `retain/log/${logId}/${root}`,
   logRoots: (logId: string) => `retain/log/${logId}/`,
+  /** A log being adopted from another sequencer (`beginAdoption`), until `completeAdoption`. */
+  staging: (logId: string) => `log/${logId}/staging`,
   seq: 'service/seq',
 } as const
+
+interface StoredAdoption {
+  readonly genesis: DomainLogGenesis
+  readonly takeovers: readonly SequencerTakeover[]
+}
 
 /** The parts of a log's store a successor adopts (`LogService.adoptLog`); keys are relative to the log. */
 const TRANSFERRED_RECORDS = /^(?:auth|clock|ingress|d\/[^/]+(?:\/(?:s|e|f)\/[^/]+)?|lb\/[^/]+\/[0-9]+\/[0-9a-f]+|lbr\/[0-9a-f]+\/[^/]+\/[0-9]+|xv\/[^/]+\/[0-9]+|xvl\/[^/]+|sub\/[^/]+)$/u
 
-/** Everything a successor sequencer needs to carry on a log (`LogService.exportLog`). */
-export interface LogTransfer {
+/**
+ * One page of a log being handed to a successor (`LogService.exportLog`). Every page names the
+ * same anchor: the first page freezes the log there, so the pages together are the log as of it.
+ */
+export interface LogExportPage {
   readonly genesis: DomainLogGenesis
   /** Takeovers the log has been through so far. */
   readonly takeovers: readonly SequencerTakeover[]
@@ -805,14 +817,27 @@ export interface LogTransfer {
   readonly anchor: DomainSettlementStatement
   /** Each domain's latest statement, which a new takeover names (`context.domainTips`). */
   readonly domainTips: Readonly<Record<string, { readonly height: number; readonly statementHash: string }>>
-  /** The log's records, keyed relative to the log. */
-  readonly records: readonly BytesStoreEntry[]
-  /** Roots the log retains and every CAS node under them. */
+  /** Roots the log retains: the successor fetches the CAS nodes under them (`exportCasNodes`). */
   readonly roots: readonly string[]
-  readonly nodes: readonly { readonly hash: string; readonly encoded: Uint8Array; readonly partition?: 'public' | 'private' }[]
-  /** Notices queued for subscribers and not yet delivered, oldest first. */
+  /** This page's records, keyed relative to the log, in key order. */
+  readonly records: readonly BytesStoreEntry[]
+  /** The key to ask for the next page after, or `null` on the last page. */
+  readonly next: string | null
+  /** On the last page: notices queued for subscribers and not yet delivered, oldest first. */
   readonly notices: readonly { readonly subscriberHex: string; readonly notice: DeliveredNotice }[]
 }
+
+/** A CAS node in transit between services. */
+export interface TransferredCasNode {
+  readonly hash: string
+  readonly encoded: Uint8Array
+  readonly partition: 'public' | 'private'
+}
+
+/** How long a handover export keeps a log frozen after its latest page. */
+export const HANDOVER_FREEZE_MS = 10 * 60_000
+/** Record bytes in one export page and node bytes in one CAS batch: well within one request body. */
+export const HANDOVER_PAGE_BYTES = 1024 * 1024
 
 const textEncoder = new TextEncoder()
 const textDecoder = new TextDecoder()
@@ -836,6 +861,7 @@ interface StoredLogMeta {
   readonly genesis: DomainLogGenesis
   readonly takeovers: readonly SequencerTakeover[]
   readonly deleted: boolean
+  readonly frozen?: { readonly anchorHash: string; readonly until: number } | null
 }
 
 /** The ingress rate window when a log names none. */
@@ -1189,7 +1215,7 @@ export class LogService {
   }
 
   #saveMeta(log: HostLogState): void {
-    const meta: StoredLogMeta = { genesis: log.genesis, takeovers: log.takeovers, deleted: log.deleted }
+    const meta: StoredLogMeta = { genesis: log.genesis, takeovers: log.takeovers, deleted: log.deleted, frozen: log.frozen }
     this.#put(LogStoreKeys.meta(log.genesis.logId), meta)
   }
 
@@ -1277,6 +1303,7 @@ export class LogService {
       subscriptions,
       clockMs: clockMs ?? genesis.createdAtMs,
       deleted: meta.deleted,
+      frozen: meta.frozen ?? null,
     }
     this.#logs.set(logId, log)
     return log
@@ -1357,8 +1384,12 @@ export class LogService {
     if (Math.abs(genesis.createdAtMs - this.#now()) > REQUEST_FRESHNESS_MS) {
       throw new Error('GENESIS_STALE: the genesis was not created within the freshness window')
     }
-    if (this.#logs.has(genesis.logId) || (await this.#getBytes(LogStoreKeys.meta(genesis.logId))) !== null) {
-      throw new Error('LOG_EXISTS: a log with this genesis is already open')
+    if (
+      this.#logs.has(genesis.logId) ||
+      (await this.#getBytes(LogStoreKeys.meta(genesis.logId))) !== null ||
+      (await this.#getBytes(LogStoreKeys.staging(genesis.logId))) !== null
+    ) {
+      throw new Error('LOG_EXISTS: a log with this genesis is already open or being adopted')
     }
     const window = genesis.ingressRateLimit?.windowMs
     if (window !== undefined && (!Number.isSafeInteger(window) || window <= 0)) {
@@ -1405,6 +1436,7 @@ export class LogService {
       subscriptions: new Map(),
       clockMs: createdAtMs,
       deleted: false,
+      frozen: null,
     }
     this.#logs.set(logId, log)
     this.#saveMeta(log)
@@ -1538,6 +1570,9 @@ export class LogService {
     if (log.chain.sequencerHex !== this.identity.publicKeyHex) {
       throw new Error(`LOG_HANDED_OVER: epoch ${log.chain.epoch} of this log is sequenced by another service`)
     }
+    if (log.frozen !== null && log.frozen.until > this.#now()) {
+      throw new Error('LOG_FROZEN_FOR_HANDOVER: the log is being exported to a successor sequencer; retry later')
+    }
   }
 
   /**
@@ -1551,6 +1586,9 @@ export class LogService {
     return this.#run(async () => {
       const log = await this.#getLog(logId)
       const checked = await this.#checkRequest(log, request, 'store_lockboxes', 'read')
+      if (log.frozen !== null && log.frozen.until > this.#now()) {
+        return { ok: false, reason: 'LOG_FROZEN_FOR_HANDOVER' }
+      }
       if (!checked.ok) return checked
       const lockboxes = request.body.lockboxes
       const ok = await this.#checkLockboxes(log, log.authority, lockboxes)
@@ -2653,94 +2691,197 @@ export class LogService {
 
   // --- Sequencer takeover ---
 
+  /** Who may export a log for a handover: a signer of its takeover clause, or an admin. */
+  async #authorizeExport(log: HostLogState, request: SignedHostRequest): Promise<void> {
+    const checked = await this.#checkRequest(log, request, 'export_log', null)
+    if (!checked.ok) throw new Error(checked.reason)
+    const clause = takeoverClauseOf(log.genesis)
+    const mayTakeOver =
+      clause !== null && (clause.governedSigners.includes(checked.signerHex) || (clause.timedStandbys ?? []).includes(checked.signerHex))
+    if (!mayTakeOver && !log.authorityEval.queryCan(vString(checked.signerHex), vString('admin'), vString(log.genesis.logId)).allowed) {
+      throw new Error('REQUEST_UNAUTHORIZED:export')
+    }
+  }
+
   /**
-   * Everything a successor needs to carry on a log (`adoptLog`): its records and the CAS nodes they
-   * name, with the anchor and domain tips a takeover goes on from. A service opened over a copy of
-   * a failed service's store can export it too: nothing here needs the outgoing sequencer's key.
-   * The request is signed by someone who may take the log over (a governed signer or timed
-   * standby of its takeover clause) or by an admin of the log.
+   * One page of a log for a successor (`beginAdoption`, `adoptRecords`; `transferLog` drives the
+   * whole handover). The first page (no `after`) freezes the log at its latest authority statement,
+   * the anchor a takeover goes on from: writes are refused for `HANDOVER_FREEZE_MS` after each page,
+   * so every page reads the log as of that anchor; a later page must name the anchor (`anchorHash`).
+   * A service opened over a copy of a failed service's store can export it too: nothing here needs
+   * the outgoing sequencer's key. The request is signed by someone who may take the log over (a
+   * governed signer or timed standby of its takeover clause) or by an admin of the log.
    */
-  exportLog(request: SignedHostRequest<Record<string, never>>): Promise<LogTransfer> {
+  exportLog(request: SignedHostRequest<{ readonly after?: string; readonly anchorHash?: string }>): Promise<LogExportPage> {
     return this.#run(async () => {
       const logId = request.logId
       const log = await this.#getLog(logId)
-      const checked = await this.#checkRequest(log, request, 'export_log', null)
-      if (!checked.ok) throw new Error(checked.reason)
-      const clause = takeoverClauseOf(log.genesis)
-      const mayTakeOver = clause !== null && (clause.governedSigners.includes(checked.signerHex) || (clause.timedStandbys ?? []).includes(checked.signerHex))
-      if (!mayTakeOver && !log.authorityEval.queryCan(vString(checked.signerHex), vString('admin'), vString(logId)).allowed) {
-        throw new Error('REQUEST_UNAUTHORIZED:export')
-      }
-      const prefix = LogStoreKeys.log(logId)
-      const records = (await this.#scan(prefix))
-        .map(e => ({ key: e.key.slice(prefix.length), value: e.value }))
-        .filter(e => TRANSFERRED_RECORDS.test(e.key))
-      const roots = (await this.#scan(LogStoreKeys.logRoots(logId))).map(e => e.key.slice(LogStoreKeys.logRoots(logId).length))
-      const nodes: { hash: string; encoded: Uint8Array; partition?: 'public' | 'private' }[] = []
-      for (const hash of await this.cas.reachable(roots)) {
-        const encoded = await this.cas.getRaw(hash)
-        if (encoded !== null) {
-          const isPublic = (await this.store.get(`cas/pub/${hash}`)) !== null
-          nodes.push({ hash, encoded, partition: isPublic ? 'public' : 'private' })
+      await this.#authorizeExport(log, request)
+      const anchor = log.domains.get(AUTHORITY_DOMAIN)!.tip!
+      const anchorHash = computeStatementHash(anchor)
+      const after = request.body.after
+      if (after !== undefined) {
+        const frozen = log.frozen !== null && log.frozen.anchorHash === anchorHash
+        if (request.body.anchorHash !== anchorHash || !frozen) {
+          throw new Error('EXPORT_STALE: the log moved past the anchor of this export; start again')
         }
+      }
+      log.frozen = { anchorHash, until: this.#now() + HANDOVER_FREEZE_MS }
+      this.#saveMeta(log)
+
+      // Records in key order from `after`, up to a page of bytes (at least one record)
+      const prefix = LogStoreKeys.log(logId)
+      if (!this.store.iteratePrefix) throw new Error('LOG_SERVICE_STORE: the store must iterate prefixes')
+      const records: BytesStoreEntry[] = []
+      let bytes = 0
+      let next: string | null = null
+      const start = after === undefined ? undefined : `${prefix}${after}`
+      for await (const e of this.store.iteratePrefix(prefix, start === undefined ? undefined : { after: start })) {
+        if (start !== undefined && e.key <= start) continue
+        const key = e.key.slice(prefix.length)
+        if (!TRANSFERRED_RECORDS.test(key)) continue
+        if (records.length > 0 && bytes + e.value.byteLength > HANDOVER_PAGE_BYTES) {
+          next = records[records.length - 1]!.key
+          break
+        }
+        records.push({ key, value: e.value })
+        bytes += e.value.byteLength
       }
       const domainTips: Record<string, { height: number; statementHash: string }> = {}
       for (const [name, dom] of log.domains) {
         if (name !== AUTHORITY_DOMAIN) domainTips[name] = { height: dom.tip!.height, statementHash: computeStatementHash(dom.tip!) }
       }
       const notices: { subscriberHex: string; notice: DeliveredNotice }[] = []
-      for (const sub of new Set([...log.subscriptions.values()].map(x => x.subscriberHex))) {
-        for (const e of await this.#scan(LogStoreKeys.notices(sub, logId))) notices.push({ subscriberHex: sub, notice: decodeRecord<DeliveredNotice>(e.value) })
+      if (next === null) {
+        for (const sub of new Set([...log.subscriptions.values()].map(x => x.subscriberHex))) {
+          for (const e of await this.#scan(LogStoreKeys.notices(sub, logId))) {
+            notices.push({ subscriberHex: sub, notice: decodeRecord<DeliveredNotice>(e.value) })
+          }
+        }
       }
-      return {
-        genesis: log.genesis,
-        takeovers: log.takeovers,
-        anchor: log.domains.get(AUTHORITY_DOMAIN)!.tip!,
-        domainTips,
-        records,
-        roots: roots.filter(r => nodes.some(n => n.hash === r)),
-        nodes,
-        notices,
-      }
+      const roots = (await this.#scan(LogStoreKeys.logRoots(logId))).map(e => e.key.slice(LogStoreKeys.logRoots(logId).length))
+      return { genesis: log.genesis, takeovers: log.takeovers, anchor, domainTips, roots, records, next, notices }
     })
   }
 
-  /**
-   * Carry on a log as its new sequencer, after a takeover (`createTakeover`) names this service.
-   * The transfer must be the log as of the takeover's anchor: its authority tip is the anchor, its
-   * registers rebuild the anchor's authority root, and its domain tips are the ones the takeover
-   * names, each signed by the outgoing chain. CAS nodes are checked against their hashes.
-   */
-  adoptLog(params: { readonly transfer: LogTransfer; readonly takeovers: readonly SequencerTakeover[] }): Promise<DomainLogGenesis> {
+  /** CAS nodes a successor asks for by hash while adopting a log (`adoptCasNodes` names them), up to a batch of bytes. */
+  exportCasNodes(request: SignedHostRequest<{ readonly hashes: readonly string[] }>): Promise<readonly TransferredCasNode[]> {
     return this.#run(async () => {
-      const { transfer, takeovers } = params
-      const genesis = transfer.genesis
+      const log = await this.#getLog(request.logId)
+      await this.#authorizeExport(log, request)
+      const hashes: unknown = request.body.hashes
+      if (!Array.isArray(hashes) || hashes.length > 4096 || !hashes.every((h): h is string => typeof h === 'string')) {
+        throw new Error('EXPORT_CAS_INVALID')
+      }
+      const out: TransferredCasNode[] = []
+      let bytes = 0
+      for (const hash of hashes) {
+        const encoded = await this.cas.getRaw(hash)
+        if (encoded === null) throw new Error(`CAS_NODE_MISSING:${hash}`)
+        if (out.length > 0 && bytes + encoded.byteLength > HANDOVER_PAGE_BYTES) break
+        const partition = (await this.store.get(`cas/pub/${hash}`)) !== null ? 'public' : 'private'
+        out.push({ hash, encoded, partition })
+        bytes += encoded.byteLength
+      }
+      return out
+    })
+  }
+
+  async #staging(logId: string): Promise<StoredAdoption> {
+    const staging = await this.#get<StoredAdoption>(LogStoreKeys.staging(logId))
+    if (staging === null) throw new Error('ADOPTION_NOT_BEGUN: call beginAdoption first')
+    return staging
+  }
+
+  /**
+   * Begin carrying on a log as its new sequencer, after a takeover (`createTakeover`) names this
+   * service. Pages of the log (`adoptRecords`) and its CAS nodes (`adoptCasNodes`) follow, then
+   * `completeAdoption` checks them against the takeover before the log opens here. Beginning again
+   * with the same takeovers resumes; other takeovers need `abortAdoption` first.
+   */
+  beginAdoption(params: { readonly genesis: DomainLogGenesis; readonly takeovers: readonly SequencerTakeover[] }): Promise<{ readonly logId: string }> {
+    return this.#run(async () => {
+      const { genesis, takeovers } = params
       const logId = genesis.logId
       if (genesis.v !== 1 || computeGenesisLogId(genesis) !== logId) throw new Error('GENESIS_INVALID: the log id does not hash the genesis')
       if (this.#logs.has(logId) || (await this.#getBytes(LogStoreKeys.meta(logId))) !== null) {
         throw new Error('LOG_EXISTS: this service already holds the log')
       }
-      const chain = sequencerChainOf(genesis, takeovers)
+      const chain = sequencerChainOf(genesis, takeovers, { nowMs: this.#now() })
       if (takeovers.length === 0 || chain.sequencerHex !== this.identity.publicKeyHex) {
         throw new Error('ADOPT_NOT_SUCCESSOR: the takeovers do not hand the log to this service')
       }
+      const last = computeStatementHash(takeovers[takeovers.length - 1]!.statement)
+      const existing = await this.#get<StoredAdoption>(LogStoreKeys.staging(logId))
+      if (existing !== null && computeStatementHash(existing.takeovers[existing.takeovers.length - 1]!.statement) !== last) {
+        throw new Error('ADOPTION_IN_PROGRESS: another adoption of this log is staged; abortAdoption first')
+      }
+      if (existing === null) this.#put(LogStoreKeys.staging(logId), { genesis, takeovers } satisfies StoredAdoption)
+      return { logId }
+    })
+  }
+
+  /** Stage a page of the log's records (`exportLog`), indexing its facts as they arrive. */
+  adoptRecords(logId: string, records: readonly BytesStoreEntry[]): Promise<void> {
+    return this.#run(async () => {
+      await this.#staging(logId)
+      if (records.length > 100_000) throw new Error('ADOPT_PAGE_TOO_LARGE')
+      for (const rec of records) {
+        if (!TRANSFERRED_RECORDS.test(rec.key)) throw new Error(`ADOPT_RECORD_INVALID:${rec.key}`)
+        this.#tx_().set(`${LogStoreKeys.log(logId)}${rec.key}`, Uint8Array.from(rec.value))
+        const fact = /^d\/([^/]+)\/f\/([0-9a-f]+)$/u.exec(rec.key)
+        if (fact !== null) {
+          const domain = decodeURIComponent(fact[1]!)
+          await this.#negentropy(logId, domain).insert({ timestamp: decodeRecord<{ readonly authorTime: number }>(rec.value).authorTime, id: fact[2]! })
+        }
+      }
+    })
+  }
+
+  /**
+   * Stage CAS nodes of the log (each checked against its hash) and answer which of their links,
+   * and of `want`, this service still lacks: the successor asks the outgoing service for those
+   * (`exportCasNodes`) until nothing is missing.
+   */
+  adoptCasNodes(logId: string, nodes: readonly TransferredCasNode[], want: readonly string[] = []): Promise<{ readonly missing: readonly string[] }> {
+    return this.#run(async () => {
+      await this.#staging(logId)
+      if (nodes.length > 4096 || want.length > 4096) throw new Error('ADOPT_PAGE_TOO_LARGE')
+      const candidates = new Set<string>(want)
+      for (const n of nodes) {
+        await this.cas.putRaw(n.hash, n.encoded, n.partition === 'public' ? 'public' : 'private')
+        for (const link of decodeCasNode(n.encoded).links) candidates.add(link)
+      }
+      const missing: string[] = []
+      for (const hash of candidates) if ((await this.cas.getRaw(hash)) === null) missing.push(hash)
+      return { missing }
+    })
+  }
+
+  /**
+   * Open the staged log here. Its records must be the log as of the takeover's anchor: the authority
+   * tip is the anchor, the registers rebuild the anchor's authority root, the domain tips are the
+   * ones the takeover names, each signed by the outgoing chain, and every root it retains is held.
+   */
+  completeAdoption(
+    logId: string,
+    params: { readonly roots: readonly string[]; readonly notices: LogExportPage['notices'] },
+  ): Promise<DomainLogGenesis> {
+    return this.#run(async () => {
+      const { genesis, takeovers } = await this.#staging(logId)
+      const chain = sequencerChainOf(genesis, takeovers)
       const takeover = takeovers[takeovers.length - 1]!
       const prior = sequencerChainOf(genesis, takeovers.slice(0, -1))
       const tips = domainTipsOf(takeover.statement)!
 
-      // The log's records, as the takeover's anchor left them
-      for (const r of transfer.records) {
-        if (!TRANSFERRED_RECORDS.test(r.key)) throw new Error(`ADOPT_RECORD_INVALID:${r.key}`)
-        this.#tx_().set(`${LogStoreKeys.log(logId)}${r.key}`, Uint8Array.from(r.value))
-      }
-      const meta: StoredLogMeta = { genesis, takeovers: takeovers.slice(0, -1), deleted: false }
+      const meta: StoredLogMeta = { genesis, takeovers: takeovers.slice(0, -1), deleted: false, frozen: null }
       this.#put(LogStoreKeys.meta(logId), meta)
       const log = await this.#load(logId)
       if (log === null) throw new Error('ADOPT_INCOMPLETE')
 
       const authDom = log.domains.get(AUTHORITY_DOMAIN)!
       if (authDom.tip === null || computeStatementHash(authDom.tip) !== computeStatementHash(takeover.anchor)) {
-        throw new Error('ADOPT_ANCHOR_MISMATCH: the transfer is not the log as of the takeover anchor')
+        throw new Error('ADOPT_ANCHOR_MISMATCH: the staged log is not the log as of the takeover anchor')
       }
       if ((await this.#buildAuthorityRoot(log.authorityEval, log.authority)) !== log.authorityRoot || log.authorityRoot !== takeover.anchor.context?.['authorityRoot']) {
         throw new Error('ADOPT_AUTHORITY_MISMATCH: the registers do not rebuild the anchor authority root')
@@ -2754,11 +2895,8 @@ export class LogService {
         }
         if (!statementInChain(prior, dom.tip)) throw new Error(`ADOPT_TIP_UNSIGNED:${name}`)
       }
-
-      // Persist transferred CAS nodes only after validating the anchor, authority root, and domain tips
-      for (const n of transfer.nodes) {
-        const partition = (n as { readonly partition?: 'public' | 'private' }).partition ?? 'public'
-        await this.cas.putRaw(n.hash, n.encoded, partition)
+      for (const root of params.roots) {
+        if ((await this.cas.getRaw(root)) === null) throw new Error(`ADOPT_CAS_INCOMPLETE:${root}`)
       }
 
       // Settle the takeover on the authority domain, then sequence every domain in the new epoch
@@ -2779,15 +2917,7 @@ export class LogService {
         )
         this.#saveDomain(log, name)
       }
-      // Rebuild each domain's Negentropy index from its facts, and queue the undelivered notices
-      for (const name of log.domains.keys()) {
-        const prefix = LogStoreKeys.factIndex(logId, name)
-        const index = this.#negentropy(logId, name)
-        for (const e of await this.#scan(prefix)) {
-          await index.insert({ timestamp: decodeRecord<{ readonly authorTime: number }>(e.value).authorTime, id: e.key.slice(prefix.length) })
-        }
-      }
-      for (const n of transfer.notices) {
+      for (const n of params.notices) {
         if (n.notice.logId !== logId || ![...log.subscriptions.values()].some(x => x.subscriberHex === n.subscriberHex)) {
           throw new Error('ADOPT_NOTICE_INVALID')
         }
@@ -2798,9 +2928,26 @@ export class LogService {
       log.authorityClaim = this.#authorityClaim(log, takeover.statement, log.authorityRoot)
       this.#saveAuthority(log)
       this.#saveMeta(log)
-      await this.#retain(logId, transfer.roots)
+      this.#del(LogStoreKeys.staging(logId))
+      await this.#retain(logId, params.roots)
       this.#tick(log)
       return genesis
+    })
+  }
+
+  /** Drop a staged adoption, a batch of records per call: call again until it answers `done`. */
+  abortAdoption(logId: string): Promise<{ readonly done: boolean }> {
+    return this.#run(async () => {
+      await this.#staging(logId)
+      if (!this.store.iteratePrefix) throw new Error('LOG_SERVICE_STORE: the store must iterate prefixes')
+      let removed = 0
+      for await (const e of this.store.iteratePrefix(LogStoreKeys.log(logId))) {
+        if (e.key === LogStoreKeys.staging(logId)) continue
+        this.#del(e.key)
+        if (++removed >= 5_000) return { done: false }
+      }
+      this.#del(LogStoreKeys.staging(logId))
+      return { done: true }
     })
   }
 
@@ -2954,7 +3101,12 @@ export const LOG_SERVICE_METHODS = [
   'takeoversOf',
   'noteTakeovers',
   'exportLog',
-  'adoptLog',
+  'exportCasNodes',
+  'beginAdoption',
+  'adoptRecords',
+  'adoptCasNodes',
+  'completeAdoption',
+  'abortAdoption',
   'deleteLog',
   'hasCasNode',
 ] as const satisfies readonly (keyof LogService)[]
@@ -3317,6 +3469,70 @@ export async function activateForeignImport(
 }
 
 /**
+ * Hand a log from one service to another, page by page, however long it is: export the first page
+ * (which freezes the log at its anchor), make the takeover from it (`takeover`, say
+ * `createTakeover` signed by the governed signers), stage every page and every CAS node at the
+ * successor, open it there (`completeAdoption`), and tell the outgoing service (`noteTakeovers`),
+ * which may be gone (`notified: false`). `exporter` signs the export requests: a governed signer,
+ * timed standby or admin of the log. Run it again after a failure: the successor resumes.
+ */
+export async function transferLog(params: {
+  readonly from: LogServiceApi
+  readonly to: LogServiceApi
+  readonly logId: string
+  readonly exporter: LogPrincipalIdentity
+  readonly takeover: (from: {
+    readonly anchor: DomainSettlementStatement
+    readonly domainTips: LogExportPage['domainTips']
+    readonly takeovers: readonly SequencerTakeover[]
+    readonly successorHex: string
+  }) => Promise<SequencerTakeover> | SequencerTakeover
+  readonly onProgress?: (progress: { readonly records: number; readonly casNodes: number }) => void
+}): Promise<{ readonly genesis: DomainLogGenesis; readonly takeovers: readonly SequencerTakeover[]; readonly notified: boolean }> {
+  const { from, to, logId, exporter } = params
+  // Sign against the outgoing service's clock, which checks each request's freshness
+  const skew = (await from.info()).nowMs - Date.now()
+  const request = <B>(action: 'export_log', body: B) => signHostRequest({ action, logId, body, issuedAtMs: Date.now() + skew, signer: exporter })
+
+  let page = await from.exportLog(request('export_log', {}))
+  const anchorHash = computeStatementHash(page.anchor)
+  const successorHex = (await to.info()).sequencerPublicKeyHex
+  const takeovers = [...page.takeovers, await params.takeover({ anchor: page.anchor, domainTips: page.domainTips, takeovers: page.takeovers, successorHex })]
+  await to.beginAdoption({ genesis: page.genesis, takeovers })
+
+  let records = 0
+  for (;;) {
+    await to.adoptRecords(logId, page.records)
+    records += page.records.length
+    params.onProgress?.({ records, casNodes: 0 })
+    if (page.next === null) break
+    page = await from.exportLog(request('export_log', { after: page.next, anchorHash }))
+  }
+
+  // Walk the CAS DAG down from the roots, fetching what the successor lacks a batch at a time
+  let casNodes = 0
+  let want = [...(await to.adoptCasNodes(logId, [], page.roots)).missing]
+  while (want.length > 0) {
+    const nodes = await from.exportCasNodes(request('export_log', { hashes: want.slice(0, 1024) }))
+    if (nodes.length === 0) throw new Error('TRANSFER_CAS_STALLED')
+    const res = await to.adoptCasNodes(logId, nodes)
+    casNodes += nodes.length
+    params.onProgress?.({ records, casNodes })
+    const got = new Set(nodes.map(n => n.hash))
+    want = [...new Set([...want.filter(h => !got.has(h)), ...res.missing])]
+  }
+
+  const genesis = await to.completeAdoption(logId, { roots: page.roots, notices: page.notices })
+  let notified = true
+  try {
+    await from.noteTakeovers(logId, takeovers)
+  } catch {
+    notified = false
+  }
+  return { genesis, takeovers, notified }
+}
+
+/**
  * Hand a log to `successorHex` as its next sequencer: an authority statement one epoch on from the
  * transfer's anchor (`LogService.exportLog`), carrying on its authority root and naming each
  * domain's tip, signed by `signers`: enough of the genesis's governed signers (`kind: 'governed'`),
@@ -3324,7 +3540,7 @@ export async function activateForeignImport(
  * it with the transfer to the successor's `adoptLog`; readers follow it with `sequencerChainOf`.
  */
 export async function createTakeover(params: {
-  readonly transfer: Pick<LogTransfer, 'anchor' | 'domainTips'>
+  readonly transfer: Pick<LogExportPage, 'anchor' | 'domainTips'>
   readonly successorHex: string
   readonly kind?: 'governed' | 'timed'
   readonly signers: readonly { readonly publicKey: Uint8Array; readonly signingSeed: Uint8Array }[]

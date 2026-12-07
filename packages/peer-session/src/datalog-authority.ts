@@ -554,12 +554,15 @@ export function domainTipsOf(statement: DomainSettlementStatement): ReadonlyMap<
 export function sequencerChainOf(
   genesis: { readonly logId: string; readonly sequencerPublicKeyHex: string },
   takeovers: readonly SequencerTakeover[] = [],
+  /** `nowMs`: refuse timed takeovers dated past this clock (plus skew). */
+  options?: { readonly nowMs?: number },
 ): SequencerChain {
   const res = followTakeovers({
     logId: genesis.logId,
     clause: takeoverClauseOf(genesis),
     from: { epoch: 1, sequencerHex: genesis.sequencerPublicKeyHex },
     takeovers,
+    ...(options?.nowMs !== undefined ? { nowMs: options.nowMs } : {}),
   })
   if (!res.ok) throw new Error(`TAKEOVER_INVALID: ${res.reason}`)
   return res.chain

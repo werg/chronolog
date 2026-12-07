@@ -37,11 +37,15 @@ export {
   // Handing a log to another sequencer
   createTakeover,
   signTakeover,
+  transferLog,
+  HANDOVER_FREEZE_MS,
+  HANDOVER_PAGE_BYTES,
   type DomainLogGenesis,
   type LogPrincipalIdentity,
   type LogServiceApi,
   type LogServiceMethod,
-  type LogTransfer,
+  type LogExportPage,
+  type TransferredCasNode,
 } from './log-session.js'
 export {
   sequencerChainOf,
@@ -189,9 +193,9 @@ export function createSqlLogStorage(sql: LogSqlRunner): BytesStore {
       yield* scan('')
     },
     // A page of rows at a time, so a reader that stops early (the nonce sweep) reads only what it uses
-    async *iteratePrefix(prefix: string) {
+    async *iteratePrefix(prefix: string, options?: { readonly after?: string }) {
       const end = prefix === '' ? null : prefixEnd(prefix)
-      let after: string | null = null
+      let after: string | null = options?.after ?? null
       for (;;) {
         const rows = sql.all(
           `SELECT k, v FROM log_store WHERE k >= ?${after === null ? '' : ' AND k > ?'}${end === null ? '' : ' AND k < ?'} ORDER BY k LIMIT ${ITERATE_PAGE}`,
@@ -213,8 +217,6 @@ export function createSqlLogStorage(sql: LogSqlRunner): BytesStore {
 /** Largest request body the handler reads (4 MiB). */
 export const LOG_SERVICE_MAX_BODY_BYTES = 4 * 1024 * 1024
 
-/** Largest `adoptLog` body, which carries a whole log (`LogTransfer`): 32 MiB. */
-export const LOG_SERVICE_MAX_ADOPT_BYTES = 32 * 1024 * 1024
 
 async function readBoundedText(request: Request, maxBytes: number): Promise<string | null> {
   const body = request.body
@@ -261,8 +263,6 @@ export function createLogServiceHandler(
     /** The methods to serve (default `LOG_SERVICE_METHODS`); a host may withhold `openLog`, say. */
     readonly methods?: readonly LogServiceMethod[]
     readonly maxBodyBytes?: number
-    /** The `adoptLog` body limit (default `LOG_SERVICE_MAX_ADOPT_BYTES`). */
-    readonly maxAdoptBytes?: number
   },
 ): (request: Request) => Promise<Response | null> {
   const prefix = (options?.prefix ?? '/log').replace(/\/$/u, '')
@@ -276,7 +276,7 @@ export function createLogServiceHandler(
     const method = path.slice(prefix.length + 1)
     if (!allowed.has(method)) return reply(404, { error: `LOG_METHOD_UNKNOWN: ${method}` })
     if (request.method !== 'POST') return reply(405, { error: 'LOG_METHOD_NOT_ALLOWED: use POST' })
-    const maxBody = method === 'adoptLog' ? (options?.maxAdoptBytes ?? LOG_SERVICE_MAX_ADOPT_BYTES) : defaultMaxBody
+    const maxBody = defaultMaxBody
     const declaredHeader = request.headers.get('content-length')
     if (declaredHeader !== null) {
       const declared = Number(declaredHeader)

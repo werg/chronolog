@@ -61,8 +61,11 @@ export interface BytesStore {
   entries?(): Promise<readonly BytesStoreEntry[]>
   /** Bounded-memory, deterministic snapshot. Release the iterator when abandoning a read. */
   iterateEntries?(): AsyncIterable<BytesStoreEntry>
-  /** Optional prefix-scoped scan (uses IDBKeyRange in IndexedDB). */
-  iteratePrefix?(prefix: string): AsyncIterable<BytesStoreEntry>
+  /**
+   * Optional prefix-scoped scan in key order (uses IDBKeyRange in IndexedDB). With `after`, it
+   * starts past that key; a store may ignore it, so a reader that needs it skips earlier keys too.
+   */
+  iteratePrefix?(prefix: string, options?: { readonly after?: string }): AsyncIterable<BytesStoreEntry>
   /**
    * Optional keys-only listing, sorted, of every key starting with `prefix` (all keys when omitted),
    * without reading values: what a warm open scans before reading only the values it needs.
@@ -190,9 +193,10 @@ export class MemoryBytesStore implements BytesStore {
   async keys(prefix = ''): Promise<readonly string[]> {
     return [...this.#values.keys()].filter(k => k.startsWith(prefix)).sort((a, b) => a < b ? -1 : a > b ? 1 : 0)
   }
-  async *iteratePrefix(prefix: string): AsyncIterable<BytesStoreEntry> {
+  async *iteratePrefix(prefix: string, options?: { readonly after?: string }): AsyncIterable<BytesStoreEntry> {
+    const after = options?.after
     const snapshot = [...this.#values]
-      .filter(([k]) => k.startsWith(prefix))
+      .filter(([k]) => k.startsWith(prefix) && (after === undefined || k > after))
       .sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)
     for (const [key, value] of snapshot) yield { key, value: value.slice() }
   }
