@@ -1,7 +1,7 @@
 import { isReducerWorkerScope } from './reducer-host-browser.js'
 import type { ReducerWorkerScope } from './reducer-worker-serve.js'
 import type { LogApplicationSession, LogChange } from './log-application.js'
-import { serveLogApplication, type LogOwnerAccess } from './log-owner.js'
+import { serveLogApplication, type LogOwnerAccess, type LogOwnerExtensions } from './log-owner.js'
 import { TAB_OWNER_PROTOCOL } from './browser-tab-owner.js'
 
 /** The Worker's served session, as the tab owner keeps it. */
@@ -14,6 +14,8 @@ export interface TabWorkerOwnedSession {
   readonly session: LogApplicationSession
   /** What the tab may call (default: everything). */
   readonly access?: LogOwnerAccess
+  /** Application-defined owner methods served beside the session. */
+  readonly extensions?: LogOwnerExtensions
   /** Called after the Worker wakes (network change, tab resume, `wake()`), after a store sync was started. */
   onWake?(): void | Promise<void>
   close?(): void | Promise<void>
@@ -174,7 +176,10 @@ export function serveTabWorkerOwner<C extends object = object>(options: ServeTab
         let stopServing: () => void = () => {}
         if (transferredPort !== null) {
           appPort = transferredPort
-          stopServing = serveLogApplication(owned.session, appPort, owned.access !== undefined ? { access: owned.access } : {})
+          stopServing = serveLogApplication(owned.session, appPort, {
+            ...(owned.access !== undefined ? { access: owned.access } : {}),
+            ...(owned.extensions !== undefined ? { extensions: owned.extensions } : {}),
+          })
         }
         owner = { ownerInstanceId: workerId, close: () => stopServing() }
         if (typeof globalThis.BroadcastChannel === 'function') {

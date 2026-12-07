@@ -64,7 +64,12 @@ type OwnerMessage =
       readonly topics: Readonly<Record<string, unknown>>
       readonly grants: Readonly<Record<string, readonly string[]>>
     }
-  | { readonly protocol: typeof LOG_OWNER_PROTOCOL; readonly event: 'status'; readonly status: LogApplicationStatus }
+  | {
+      readonly protocol: typeof LOG_OWNER_PROTOCOL
+      readonly event: 'status'
+      readonly status: LogApplicationStatus
+      readonly grants: Readonly<Record<string, readonly string[]>>
+    }
   | { readonly protocol: typeof LOG_OWNER_PROTOCOL; readonly event: 'extension'; readonly message: unknown }
 
 /**
@@ -184,7 +189,7 @@ export function serveLogApplication(
   port.start?.()
   const stopChange = session.onChange(change =>
     post({ protocol: LOG_OWNER_PROTOCOL, event: 'change', change, topics: topicsOf(session, change.changedTopics), grants: grantsOf(session) }))
-  const stopStatus = session.onStatus(status => post({ protocol: LOG_OWNER_PROTOCOL, event: 'status', status }))
+  const stopStatus = session.onStatus(status => post({ protocol: LOG_OWNER_PROTOCOL, event: 'status', status, grants: grantsOf(session) }))
   const stopExtension = extensions?.subscribe?.(message => post({ protocol: LOG_OWNER_PROTOCOL, event: 'extension', message }))
   return () => {
     port.removeEventListener('message', onMessage)
@@ -290,6 +295,8 @@ export async function connectLogApplication(port: LogOwnerPort, options: { reado
       } else if (m.event === 'extension') {
         each(extensionListeners, m.message)
       } else {
+        // Membership changes (a join, a removal) arrive with the status that follows them
+        grants = m.grants
         status = m.status
         each(statusListeners, status)
       }
