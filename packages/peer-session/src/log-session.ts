@@ -4224,6 +4224,48 @@ export class LogSession {
     for (const domain of this.#domainSpecs.keys()) await this.#rebuildDomainEngine(domain)
   }
 
+  readonly #changeListeners = new Set<(domains: readonly string[]) => void>()
+
+  /** Call `listener` with the domains whose state changed; returns the unsubscribe. */
+  onChange(listener: (domains: readonly string[]) => void): () => void {
+    this.#changeListeners.add(listener)
+    return () => this.#changeListeners.delete(listener)
+  }
+
+  #notifyChange(domains: readonly string[]): void {
+    for (const l of this.#changeListeners) {
+      try {
+        l(domains)
+      } catch {
+        // A listener's failure is its own
+      }
+    }
+  }
+
+  /** The domain a topic folds in: its on-log binding's, else the domain that lists it. */
+  domainOfTopic(topic: string): string | undefined {
+    const bound = this.#authorityView?.latest().registers.bindings.get(topic)
+    if (bound !== undefined && this.#domainSpecs.has(bound.domain)) return bound.domain
+    for (const [name, spec] of this.#domainSpecs) if (spec.topics.includes(topic)) return name
+    for (const [name, engine] of this.#engines) if (engine.topics.has(topic)) return name
+    return undefined
+  }
+
+  /** Domains of this session, with their labels. */
+  get domains(): readonly DomainSpec[] {
+    return [...this.#domainSpecs.values()]
+  }
+
+  /** Facts authored here and not yet settled by the host. */
+  get pendingCount(): number {
+    return this.#pendingOutbox.length
+  }
+
+  /** Whether a fact is settled (sequenced by the host and verified here). */
+  isSettled(domain: string, factId: string): boolean {
+    return this.#settledFactIds.get(domain)?.has(factId) ?? false
+  }
+
   /** Resolve once the session's local writes are durable. */
   async flush(): Promise<void> {
     await this.#store?.flush()
@@ -4765,7 +4807,15 @@ export class LogSession {
     readonly authoredEpoch?: number
     readonly authoredView?: NotificationViewSpec
     readonly overrideNoticeTags?: readonly string[]
-  }): Promise<{ readonly fact: SignedFact; readonly factId: string; readonly provisionalOutcome: CommandOutcomeRecord | undefined }> {
+    /** More commands of the same domain in the same fact (one atomic write). */
+    readonly more?: readonly { readonly topic: string; readonly command: string; readonly input: unknown }[]
+  }): Promise<{
+    readonly fact: SignedFact
+    readonly factId: string
+    readonly provisionalOutcome: CommandOutcomeRecord | undefined
+    /** Every part's outcome, in order. */
+    readonly provisionalOutcomes: readonly CommandOutcomeRecord[]
+  }> {
     const spec = this.#domainSpecs.get(params.domain)
     if (!spec) throw new Error(`SESSION_UNKNOWN_DOMAIN:${params.domain}`)
 
@@ -4792,6 +4842,8 @@ export class LogSession {
             ...(params.gasLimit !== undefined ? { gasLimit: params.gasLimit } : {}),
             ...(params.maxFeePerGas !== undefined ? { maxFeePerGas: params.maxFeePerGas } : {}),
           },
+          // Further commands in the same domain commit with the first, or not at all
+          ...(params.more ?? []).map(m => ({ kind: 'command' as const, topic: m.topic, command: m.command, input: m.input })),
         ],
         ...(params.crossLinks !== undefined ? { crossLinks: params.crossLinks } : {}),
         nonce: globalThis.crypto.getRandomValues(new Uint8Array(12)),
@@ -4832,7 +4884,8 @@ export class LogSession {
       ...(params.overrideNoticeTags !== undefined ? { overrideNoticeTags: params.overrideNoticeTags } : {}),
     })
 
-    return { fact, factId, provisionalOutcome: outcomes[0] }
+    this.#notifyChange([params.domain])
+    return { fact, factId, provisionalOutcome: outcomes[0], provisionalOutcomes: outcomes }
   }
 
   /**
@@ -5169,6 +5222,7 @@ export class LogSession {
       })
     }
     this.#engines.set(domain, engine)
+    this.#notifyChange([domain])
   }
 
   // --- Content-Intrinsic P2P Negentropy Reconciliation (§11.1) ---
