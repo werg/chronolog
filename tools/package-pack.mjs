@@ -25,7 +25,7 @@ const output = resolve(values.output), packageRoot = join(output, 'package');
 const source = git(['rev-parse', 'HEAD']).trim(), sourceTree = git(['rev-parse', 'HEAD^{tree}']).trim();
 const entry = join(root, 'packages/pack/src/index.ts');
 const reducerTypesEntry = join(root, 'packages/pack/src/reducer-types.ts');
-const cliEntry = join(root, 'packages/pack/src/cli.ts');
+const cliEntry = join(root, 'packages/pack/src/bin.ts');
 // The pinned bundler is a runtime dependency at the exact version its hashes were taken from.
 const esbuildWasm = JSON.parse(await readFile(join(root, 'packages/pack/package.json'), 'utf8')).dependencies['esbuild-wasm'];
 assert.match(esbuildWasm, /^\d+\.\d+\.\d+$/u, 'esbuild-wasm must be pinned to an exact version');

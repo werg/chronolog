@@ -1,8 +1,7 @@
-import { realpathSync, watch, type FSWatcher } from 'node:fs'
+import { watch, type FSWatcher } from 'node:fs'
 import { mkdir, readFile, stat, writeFile } from 'node:fs/promises'
 import { basename, dirname, extname, join, resolve } from 'node:path'
 import process from 'node:process'
-import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
 import { CHRONOLOG_VERSION, decodeLogGenesis, genesisLogId } from '@chronolog/protocol'
 import { ContentAddressedStore, MemoryBytesStore, decodeDerivationNode, parseCasRef } from '@chronolog/records'
@@ -1055,17 +1054,4 @@ export async function runCli(argv: readonly string[], io: CliIo = {}): Promise<n
     err(`${error instanceof Error ? error.message : String(error)}\n`)
     return 1
   }
-}
-
-function isMainEntry(): boolean {
-  if (process.argv[1] === undefined) return false
-  try {
-    return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))
-  } catch {
-    return resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url))
-  }
-}
-if (isMainEntry()) {
-  const code = await runCli(process.argv.slice(2))
-  process.exitCode = code
 }
