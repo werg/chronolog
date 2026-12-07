@@ -4686,9 +4686,15 @@ export class LogSession {
       // first entry not settled
       const cursor = this.#cursors.get(dName) ?? 0
       const firstUnsettled = entries.find(e => !settling.has(e.statementHeight))
-      const reached = firstUnsettled !== undefined ? firstUnsettled.position - 1 : entries[entries.length - 1]!.position
+      let reached = firstUnsettled !== undefined ? firstUnsettled.position - 1 : entries[entries.length - 1]!.position
+      for (const entry of settled) {
+        // Up to the first entry this device cannot read yet (its key comes later)
+        if ((await this.#ingestStoredEntry(dName, entry, settling.get(entry.statementHeight), true)) === 'locked') {
+          reached = Math.min(reached, entry.position - 1)
+          break
+        }
+      }
       if ((response.deltaAfter?.[dName] ?? Infinity) <= cursor && reached > cursor) this.#setCursor(dName, reached)
-      for (const entry of settled) await this.#ingestStoredEntry(dName, entry, settling.get(entry.statementHeight), true)
       await this.#rebuildDomainEngine(dName)
     }
 
@@ -5073,13 +5079,20 @@ export class LogSession {
           const settling = await this.#settlingStatements(dName, pulled.entries, pulled.statements, pulled.takeovers)
           const unsettled = pulled.entries.find(e => !settling.has(e.statementHeight))
           if (unsettled !== undefined) throw new Error(`PULL_STATEMENT_INVALID:${dName}@${unsettled.position}`)
+          let lockedAt: number | undefined
           for (const entry of pulled.entries) {
             const ingested = await this.#ingestStoredEntry(dName, entry, settling.get(entry.statementHeight), true)
-            if (ingested) pulledCount += 1
+            if (ingested === 'locked') {
+              lockedAt = entry.position
+              break
+            }
+            if (ingested === 'new') pulledCount += 1
             domainTouched = true
           }
-          if (pulled.nextPosition !== this.#cursors.get(dName)) this.#setCursor(dName, pulled.nextPosition)
-          if (pulled.more !== true || pulled.entries.length === 0) break
+          // Stop before the first fact this device cannot read yet: it is pulled again once its key arrives
+          const reached = lockedAt !== undefined ? lockedAt - 1 : pulled.nextPosition
+          if (reached > (this.#cursors.get(dName) ?? 0)) this.#setCursor(dName, reached)
+          if (lockedAt !== undefined || pulled.more !== true || pulled.entries.length === 0) break
         }
       } catch (err) {
         if (err instanceof Error && (err.message.startsWith('PULL_UNAUTHORIZED') || err.message.startsWith('PULL_STATEMENT_INVALID'))) {
@@ -5137,15 +5150,15 @@ export class LogSession {
     entry: StoredLogEntry,
     statement?: DomainSettlementStatement,
     deferRebuild = false,
-  ): Promise<boolean> {
+  ): Promise<'new' | 'known' | 'locked' | 'invalid'> {
     const known = this.#knownFacts.get(domain)!
     let fact: SignedFact | null = null
     if (entry.publicFact !== undefined) {
-      if (!targetMatchesLog(entry.publicFact.target, this.logId) || !verifySignedFact(entry.publicFact)) return false
+      if (!targetMatchesLog(entry.publicFact.target, this.logId) || !verifySignedFact(entry.publicFact)) return 'invalid'
       fact = entry.publicFact
     } else if (entry.encryptedEnvelope !== undefined) {
       const env = entry.encryptedEnvelope
-      if (!targetMatchesLog(env.target, this.logId)) return false
+      if (!targetMatchesLog(env.target, this.logId)) return 'invalid'
       let keyInfo = this.getGroupKey(env.label, env.epoch)
       if (!keyInfo && this.host) {
         const lb = await this.host.fetchLockbox(this.logId, env.label, env.epoch, this.identity.publicKeyHex)
@@ -5154,10 +5167,11 @@ export class LogSession {
           keyInfo = { epoch: env.epoch, key: opened }
         }
       }
-      if (!keyInfo) return false
+      // No key for it yet: the caller keeps its place and reads it again once a key arrives
+      if (!keyInfo) return 'locked'
       fact = await decryptFactFromGroup(env, keyInfo.key)
     }
-    if (!fact) return false
+    if (!fact) return 'invalid'
     const factId = entry.publicFact !== undefined && entry.factId ? entry.factId : computeFactId(fact)
     const isNew = !known.has(factId)
     known.set(factId, fact)
@@ -5168,7 +5182,7 @@ export class LogSession {
     if (!deferRebuild) {
       await this.#rebuildDomainEngine(domain)
     }
-    return isNew
+    return isNew ? 'new' : 'known'
   }
 
   #recordSettledCommand(
@@ -5431,7 +5445,7 @@ export class LogSession {
           })
     let downloaded = 0
     for (const entry of missingEntries) {
-      if (await this.#ingestStoredEntry(domain, entry, undefined, true)) downloaded += 1
+      if ((await this.#ingestStoredEntry(domain, entry, undefined, true)) === 'new') downloaded += 1
     }
     if (downloaded > 0) {
       await this.#rebuildDomainEngine(domain)

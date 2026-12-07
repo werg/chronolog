@@ -255,3 +255,37 @@ describe('two sessions over one device store (a profile in two tabs)', () => {
     await b.close()
   }, 120_000)
 })
+
+describe('a member who gets the key after writes were made', () => {
+  it('reads encrypted writes made before its key arrived', async () => {
+    const { QuickJsSandbox } = await import('@chronolog/materializer')
+    const { utf8 } = await import('@chronolog/canonical')
+    const { generateEpochKey, groupEpoch } = await import('./log-session.js')
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const owner = createLogIdentity()
+    const late = createLogIdentity()
+    const group = 'c'.repeat(64)
+    const key = generateEpochKey()
+    const genesis = await createLog(host, { creator: owner, domains: [{ domain: 'notes', label: group, isDefaultDomain: true, topics: ['notes'], order: 'arrival' }], initialGroups: [groupEpoch(group, key)] })
+    const store = new MemoryBytesStore()
+    const cas = new ContentAddressedStore({ store })
+    const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() } })
+    await setup.bootFromHost()
+    const module = `cas:sha256-${await cas.put(utf8(`export default { reduce(s, tx) { return { ok: true, state: [...(s ?? []), tx.payload.text] } } }`), [], 'public')}`
+    expect((await setup.bindTopic({ domain: 'notes', topic: 'notes', module, initialState: [] })).ok).toBe(true)
+    const a = await LogApplicationSession.open({ genesis, identity: owner, host, store, syncIntervalMs: 0 })
+    a.session.setGroupKey(group, 1, key)
+    await a.sync()
+    for (const text of ['one', 'two', 'three']) await (await a.command('notes', 'add', { text })).finalized()
+    await a.admitMember({ principalHex: late.publicKeyHex, role: 'reader' })
+    // It syncs before anyone sealed it the key: it sees nothing yet, and keeps its place
+    const b = await LogApplicationSession.open({ genesis, identity: late, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+    await b.sync()
+    expect(b.topic('notes')).toEqual([])
+    await a.sync() // seals the key to its published wrap key
+    await b.sync()
+    expect(b.topic('notes')).toEqual(['one', 'two', 'three'])
+    await a.close()
+    await b.close()
+  }, 120_000)
+})
