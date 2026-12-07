@@ -4356,7 +4356,20 @@ export class LogSession {
       if (pulled.entries.length > 0) this.#store?.putAuthorityCursor(pulled.nextPosition)
       if (pulled.more !== true || pulled.entries.length === 0) break
     }
+    if (added > 0) await this.#applyNewBindings()
     return added
+  }
+
+  /** Bind topics the authority bound since: their programs and initial states are readable at once. */
+  async #applyNewBindings(): Promise<void> {
+    if (this.#authorityView === null || this.#modulePrograms === null) return
+    const changed: string[] = []
+    for (const [domain, engine] of this.#engines) {
+      const before = new Map([...engine.topics].map(t => [t, engine.getBinding(t)]))
+      await this.#syncBindings(engine, domain, Number.MAX_SAFE_INTEGER)
+      if ([...engine.topics].some(t => engine.getBinding(t) !== before.get(t))) changed.push(domain)
+    }
+    if (changed.length > 0) this.#notifyChange(changed)
   }
 
   /**

@@ -337,3 +337,4 @@ export function connectLogService(
     LOG_SERVICE_METHODS.map(method => [method, (...args: unknown[]) => call(method, args)]),
   ) as unknown as LogServiceApi
 }
+export { LOG_OWNER_PROTOCOL, connectLogApplication, serveLogApplication, type LogOwnerAccess, type LogOwnerPort, type RemoteLogApplication, type RemoteLogOperation } from './log-owner.js'
