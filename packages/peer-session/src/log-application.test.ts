@@ -252,6 +252,13 @@ describe('a session served over a message port', () => {
     expect(page.commands.map(c => c.parts[0]!.command)).toEqual(['add', 'add'])
     expect(page.more).toBe(true)
     expect((await remote.history({ cursor: page.next })).commands.length).toBeGreaterThan(0)
+    // A simulation folds into a fork: the live state and the log do not change
+    const before = remote.topic<unknown[]>('notes')!.length
+    const sim = await remote.simulate({ updates: [{ topic: 'notes', command: 'add', input: { text: 'what if' } }] })
+    expect(sim.outcomes).toMatchObject([{ topic: 'notes', command: 'add', outcome: 'accepted', reason: null }])
+    expect((sim.states.notes as unknown[]).at(-1)).toEqual({ text: 'what if' })
+    await remote.sync()
+    expect(remote.topic<unknown[]>('notes')).toHaveLength(before)
     remote.close()
     stop()
     port1.close()

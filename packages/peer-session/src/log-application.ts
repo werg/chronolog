@@ -67,6 +67,24 @@ export interface LogTopicUpdate {
   readonly command?: string
 }
 
+/** The command a fact carries: the update's own, else its input's `command` (definition routes). */
+function commandOfUpdate(u: LogTopicUpdate): string {
+  const named = (u.input as { command?: unknown } | null)?.command
+  return u.command ?? (typeof named === 'string' && named.length > 0 ? named : 'update')
+}
+
+/** What a submission would do (`LogApplicationSession.simulate`). */
+export interface LogSimulation {
+  readonly outcomes: readonly {
+    readonly topic: string
+    readonly command: string | null
+    readonly outcome: 'accepted' | 'rejected'
+    readonly reason: string | null
+    readonly fuel: number
+  }[]
+  readonly states: Readonly<Record<string, unknown>>
+}
+
 export interface LogSubmission {
   readonly updates: readonly LogTopicUpdate[]
   /**
@@ -499,11 +517,7 @@ export class LogApplicationSession {
     for (const u of rest) {
       if (this.session.domainOfTopic(u.topic) !== domain) throw new Error(`CROSS_DOMAIN_WRITE:${first.topic},${u.topic}`)
     }
-    // The command a fact carries: the update's own, else its input's `command` (definition routes)
-    const commandOf = (u: LogTopicUpdate): string => {
-      const named = (u.input as { command?: unknown } | null)?.command
-      return u.command ?? (typeof named === 'string' && named.length > 0 ? named : 'update')
-    }
+    const commandOf = commandOfUpdate
     const authorTimeMs = submission.authorTimeMs ?? Date.now()
     const authored = await this.session.authorCommand({
       domain,
@@ -525,6 +539,35 @@ export class LogApplicationSession {
     if (operationId !== undefined) await this.#store.put(this.#operationKey(operationId), utf8(JSON.stringify(record)))
     this.#kick(0)
     return this.#operation(id, record)
+  }
+
+  /**
+   * What a submission would do, without making it: each part's outcome and the touched topics'
+   * state after it, folded into a fork of this device's local state (`LogSession.simulateCommand`).
+   * Nothing is stored or sent; the operation id, if any, is not taken.
+   */
+  async simulate(submission: Pick<LogSubmission, 'updates' | 'authorTimeMs'>): Promise<LogSimulation> {
+    if (this.#closed) throw new Error('SESSION_CLOSED')
+    const [first, ...rest] = submission.updates
+    if (first === undefined) throw new Error('SUBMIT_EMPTY')
+    const domain = this.session.domainOfTopic(first.topic)
+    if (domain === undefined) throw new Error(`UNKNOWN_TOPIC:${first.topic}`)
+    for (const u of rest) {
+      if (this.session.domainOfTopic(u.topic) !== domain) throw new Error(`CROSS_DOMAIN_WRITE:${first.topic},${u.topic}`)
+    }
+    const parts = submission.updates.map(u => ({ topic: u.topic, command: commandOfUpdate(u), input: u.input }))
+    const { outcomes, topicStates } = await this.session.simulateCommand({
+      domain, parts, ...(submission.authorTimeMs !== undefined ? { authorTimeMs: submission.authorTimeMs } : {}),
+    })
+    return {
+      outcomes: outcomes.map((o, i) => ({
+        topic: o.topic, command: parts[i]?.command ?? null,
+        outcome: o.status === 'accepted' ? 'accepted' : 'rejected',
+        reason: o.status === 'accepted' ? null : (o.reason ?? o.status),
+        fuel: o.totalFuel,
+      })),
+      states: topicStates,
+    }
   }
 
   /** A single-topic write: the reducer gets `input` as `tx.payload`, `command` as `tx.intent`. */

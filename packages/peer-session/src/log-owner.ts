@@ -13,6 +13,7 @@ import type {
   LogApplicationStatus,
   LogChange,
   LogHistoryPage,
+  LogSimulation,
   LogInvitation,
   LogJoin,
   LogMaterialized,
@@ -92,7 +93,7 @@ export type LogOwnerAccess = 'read' | 'write' | 'admin'
 const READ_METHODS = new Set([
   'snapshot', 'query', 'members', 'invites', 'operation.get', 'operation.inspect', 'operation.materialized', 'operation.finalized',
   'content.get', 'content.has', 'content.isPinned', 'sync', 'signals.send', 'signals.subscribe', 'signals.unsubscribe',
-  'releases', 'routes', 'history',
+  'releases', 'routes', 'history', 'simulate',
 ])
 const WRITE_METHODS = new Set([...READ_METHODS, 'submit', 'operation.retry', 'content.put', 'content.pin', 'content.unpin', 'setOnline', 'join'])
 
@@ -191,6 +192,7 @@ export function serveLogApplication(
     },
     releases: () => session.releases(),
     history: (params?: Parameters<LogApplicationSession['history']>[0]) => session.history(params ?? {}),
+    simulate: (submission: Parameters<LogApplicationSession['simulate']>[0]) => session.simulate(submission),
     routes: () => session.routes(),
     publishRelease: (params: Parameters<LogApplicationSession['publishRelease']>[0]) => session.publishRelease(params),
     unpublishRelease: (branch: string) => session.unpublishRelease(branch),
@@ -276,6 +278,8 @@ export interface RemoteLogApplication {
   releases(): Promise<Readonly<Record<string, ReleaseRegister>>>
   /** The log's settled commands, a page at a time (`LogApplicationSession.history`). */
   history(params?: { readonly topics?: readonly string[]; readonly cursor?: string; readonly limit?: number }): Promise<LogHistoryPage>
+  /** What a submission would do, without making it (`LogApplicationSession.simulate`). */
+  simulate(submission: Pick<LogSubmission, 'updates' | 'authorTimeMs'>): Promise<LogSimulation>
   routes(): Promise<Readonly<Record<string, string>>>
   publishRelease(params: { readonly branch?: string; readonly treeRoot: string; readonly entry: string; readonly files: Readonly<Record<string, ReleaseFile>> }): Promise<void>
   unpublishRelease(branch: string): Promise<void>
@@ -478,6 +482,7 @@ export async function connectLogApplication(port: LogOwnerPort, options: { reado
     invites: () => call('invites'),
     releases: () => call('releases'),
     history: params => call('history', params ?? {}),
+    simulate: submission => call('simulate', submission),
     routes: () => call('routes'),
     publishRelease: params => call('publishRelease', params),
     unpublishRelease: branch => call('unpublishRelease', branch),

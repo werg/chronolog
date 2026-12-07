@@ -55,7 +55,7 @@ export {
 export { ModulePrograms, createModuleProgram, DEFAULT_PROGRAM_BUILTINS, ProgramRejectedError, type ModuleProgram } from './log-programs.js'
 export { LogAuthorityView, authorityGenesisAtEpoch, type AuthorityAt } from './log-authority-view.js'
 export { LogSessionStore } from './log-session-store.js'
-export { LogApplicationSession, type LogApplicationStatus, type LogHistoryPage, type LogContent, type LogInvitation, type LogJoin, type LogMember, type LogOperation, type LogSubmission, type OpenLogApplicationOptions } from './log-application.js'
+export { LogApplicationSession, type LogApplicationStatus, type LogHistoryPage, type LogSimulation, type LogContent, type LogInvitation, type LogJoin, type LogMember, type LogOperation, type LogSubmission, type OpenLogApplicationOptions } from './log-application.js'
 export {
   sequencerChainOf,
   signHostRequest,

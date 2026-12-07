@@ -5212,6 +5212,50 @@ export class LogSession {
   }
 
   /**
+   * What a write would do, without making it: the fact is signed as `authorCommand` signs it and
+   * folded into a fork of the domain at this device's local cut (`fork({ baseCut: 'local' })`),
+   * never stored, sent or shown to the live engine. Returns each part's outcome and the touched
+   * topics' state after it.
+   */
+  async simulateCommand(params: {
+    readonly domain: string
+    readonly parts: readonly { readonly topic: string; readonly command: string; readonly input: unknown }[]
+    readonly authorTimeMs?: number
+  }): Promise<{ readonly outcomes: readonly CommandOutcomeRecord[]; readonly topicStates: Readonly<Record<string, unknown>> }> {
+    const spec = this.#domainSpecs.get(params.domain)
+    if (!spec) throw new Error(`SESSION_UNKNOWN_DOMAIN:${params.domain}`)
+    if (params.parts.length === 0) throw new Error('SIMULATE_EMPTY')
+    const nowMs = params.authorTimeMs ?? this.#now()
+    const epoch = spec.label === 'public' ? undefined : (this.getGroupKey(spec.label)?.epoch ?? 1)
+    const fact = signFact(
+      {
+        v: 1,
+        author: this.identity.publicKey,
+        authorTime: nowMs,
+        target: { kind: 'log', logId: this.logId },
+        label: spec.label,
+        ...(epoch !== undefined ? { epoch } : {}),
+        parts: params.parts.map(p => ({ kind: 'command' as const, topic: p.topic, command: p.command, input: p.input })),
+        nonce: globalThis.crypto.getRandomValues(new Uint8Array(12)),
+      },
+      this.identity.signingSeed,
+    )
+    // The fork starts from the live engine with the log's current bindings
+    await this.#syncBindings(this.#engines.get(params.domain)!, params.domain, Number.MAX_SAFE_INTEGER)
+    const { engine } = await this.fork({ scope: 'log', lifetime: 'in-memory', baseCut: 'local', following: 'none', domain: params.domain })
+    const { outcomes } = await engine.applyBatch({
+      facts: [fact],
+      authorityPosition: Number.MAX_SAFE_INTEGER,
+      authority: this.#makeAuthorityOracle(Object.fromEntries(this.#latestForeignCut.entries())),
+      statementTimeMs: nowMs,
+      isSettled: false,
+    })
+    const topicStates: Record<string, unknown> = {}
+    for (const topic of new Set(params.parts.map(p => p.topic))) topicStates[topic] = engine.getTopicState(topic)
+    return { outcomes, topicStates }
+  }
+
+  /**
    * Synchronize with host:
    *  1. Flush pending offline outbox (with automatic honest-offline-writer rewrap retry on
    *     `EPOCH_ROTATION_REQUIRED`!).
