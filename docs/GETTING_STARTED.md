@@ -51,4 +51,4 @@ The [fixture](../examples/admission-trace.json.gz) is gzip-compressed JSON conta
 
 ## Build a package from source
 
-Run `pnpm package:session` from a clean checkout. The command prints the archive path to pass to `npm install` in a separate project. [Session API](../packages/peer-session/README.md)
+Run `pnpm package:session` from a clean checkout (or `pnpm package:standalone` for the modular building-block packages). The command prints the archive path to pass to `npm install` in a separate project. See [Building on Chronolog (External DX)](EXTERNAL_DX.md) and the [Session API](../packages/peer-session/README.md).

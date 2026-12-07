@@ -31,6 +31,9 @@ assert.equal(metadata.dependencies['better-sqlite3'], undefined, 'v2 package mus
 assert.equal(metadata.dependencies['quickjs-emscripten-core'], '0.32.0');
 assert.equal(metadata.dependencies['@jitl/quickjs-ng-wasmfile-release-sync'], '0.32.0');
 assert.ok(metadata.exports['./sqlite-cas.wasm']);
+assert.ok(metadata.exports['./testing']);
+assert.ok(metadata.exports['./reducer-types']);
+assert.ok(metadata.exports['./reducer-env']);
 const proof = JSON.parse(await readFile(join(packageRoot, 'provenance.json'), 'utf8'));
 assert.equal(proof.zeroNativeBuild, true);
 const hash = value => createHash('sha256').update(value).digest('hex');
@@ -41,7 +44,7 @@ for (const [file, digest] of Object.entries(proof.sha256)) {
 // Verify browser bundling of passive browser/worker/index entrypoints
 const bundle = await build({
   absWorkingDir: consumer,
-  entryPoints: ['index', 'browser', 'worker', 'webrtc', 'websocket', 'kernel', 'mirror'].map(name => join(packageRoot, name + '.mjs')),
+  entryPoints: ['index', 'browser', 'worker', 'webrtc', 'websocket', 'kernel', 'mirror', 'testing', 'reducer-types'].map(name => join(packageRoot, name + '.mjs')),
   outdir: join(output, 'browser'),
   platform: 'browser',
   bundle: true,

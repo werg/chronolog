@@ -1,7 +1,28 @@
 /**
- * `@chronolog/peer-session/testing`: helpers for chaos and conformance tests that need real wire
- * artifacts, such as a snapshot bundle sealed over arbitrary (forged) state. Not for applications:
- * a bundle built here is only as honest as its inputs.
+ * `@chronolog/peer-session/testing`:
+ * - Consumer test harnesses for reducers, SQL topics, offline authoring, and multi-peer convergence:
+ *   `createTestLog`, `createReducerTest`, and `testReplayDeterminism`.
+ * - Low-level snapshot bundle codecs (`encodeSnapshotBundle`, `openSnapshotBundle`, `snapshotCoverage`)
+ *   for chaos/conformance tests.
  */
+export {
+  createTestLog,
+  createReducerTest,
+  testReplayDeterminism,
+  createLogSessionTest,
+  type CreateTestLogOptions,
+  type CreateReducerTestOptions,
+  type TestPeerSpec,
+  type TestPeerHandle,
+  type TestSubmitOptions,
+  type TestApplyResult,
+  type TestLogHandle,
+  type ReducerTestHandle,
+  type ReplayDeterminismStep,
+  type LogSessionTestBinding,
+  type CreateLogSessionTestOptions,
+  type LogSessionTestPeer,
+  type LogSessionTestHandle,
+} from './test-harness.js'
 export { encodeSnapshotBundle, openSnapshotBundle, snapshotCoverage } from './snapshot-codec.js'
 export type { OpenedSnapshotBundle, SnapshotBundleHeader, SnapshotCasNode, SnapshotCoverage } from './snapshot-codec.js'

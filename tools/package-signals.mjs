@@ -14,14 +14,16 @@ import ts from 'typescript';
 const root = resolve(import.meta.dirname, '..');
 const declarationNames = ['index', 'payload', 'rules'];
 const { values } = parseArgs({ options: { output: { type: 'string', default: 'artifacts/signals' },
+  release: { type: 'boolean', default: false },
   'allow-dirty': { type: 'boolean', default: false } } });
+if (values.release && values['allow-dirty']) throw new Error('Release archives require a clean tree');
 const output = resolve(values.output), entry = join(root, 'packages/signals/src/index.ts');
 const source = git(['rev-parse', 'HEAD']).trim();
 const bundled = await build({ entryPoints: [entry], outfile: join(output, 'index.mjs'), write: false,
   bundle: true, platform: 'browser', format: 'esm', target: 'es2022', metafile: true, absWorkingDir: root });
 const runtimeInputs = Object.keys(bundled.metafile.inputs).sort();
 const unexpected = runtimeInputs.filter(path => !(/^packages\/(signals|canonical)\/src\//u.test(path) ||
-  /^packages\/protocol\/src\/(?:primitives|bytes|errors)\.ts$/u.test(path) ||
+  /^packages\/protocol\/src\/(?:primitives|bytes|errors|standard-constants)\.ts$/u.test(path) ||
   /(?:^|\/)node_modules\/@noble\/(?:post-quantum|hashes)\//u.test(path) ||
   /(?:^|\/)node_modules\/@noble\/curves\/(?:abstract\/(?:fft|modular)|utils)\.js$/u.test(path)));
 assert.equal(unexpected.length, 0, `Signals artifact must contain only signal, canonical codec and shared signature primitives: ${unexpected.join(', ')}`);
@@ -45,8 +47,8 @@ assert.equal(git(['rev-parse', 'HEAD']).trim(), source, 'Signals source commit c
 assert.equal(git(['status', '--porcelain', '--untracked-files=all', '--', ...inputs]).trim(), changed,
   'Signals package inputs changed during packaging');
 
-const baseVersion = JSON.parse(await readFile(join(root, 'package.json'), 'utf8')).version;
-const dirty = Boolean(changed), suffix = `${source.slice(0, 8)}${dirty ? '-dirty' : ''}`, version = `${baseVersion}-g${suffix}`;
+const baseVersion = JSON.parse(await readFile(join(root, 'packages/signals/package.json'), 'utf8')).version;
+const dirty = Boolean(changed), suffix = `${source.slice(0, 8)}${dirty ? '-dirty' : ''}`, version = values.release ? baseVersion : `${baseVersion}-g${suffix}`;
 await mkdir(output, { recursive: true });
 await writeFile(join(output, 'index.mjs'), bundled.outputFiles[0].contents);
 for (const [name, text] of declarations) await writeFile(join(output, name), text);
@@ -55,6 +57,8 @@ await writeFile(join(output, 'LICENSE'), license);
 await writeFile(join(output, 'README.md'), readme);
 const packageJson = { name: '@chronolog/signals', version, license: 'MIT', type: 'module',
   description: 'Standalone signed, expiring live messages without a database or finality protocol',
+  repository: { type: 'git', url: 'git+https://github.com/werg/chronolog.git', directory: 'packages/signals' },
+  publishConfig: { access: 'public' },
   exports: { '.': { types: './index.d.ts', import: './index.mjs' } },
   files: ['LICENSE', 'THIRD_PARTY_NOTICES.txt', 'index.mjs', ...declarationFiles, 'provenance.json', 'README.md'], dependencies: {} };
 await writeFile(join(output, 'package.json'), JSON.stringify(packageJson, null, 2) + '\n');

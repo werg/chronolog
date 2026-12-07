@@ -1,0 +1,333 @@
+import { buildStandalonePackage, REPO_ROOT } from './lib/package-builder.mjs'
+import { execFileSync } from 'node:child_process'
+import { readFile, writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
+import process from 'node:process'
+import { parseArgs } from 'node:util'
+
+function runNode(cwd, code) {
+  return execFileSync(process.execPath, ['--input-type=module', '-e', code], {
+    cwd,
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+  })
+}
+
+export const STANDALONE_SPECS = {
+  protocol: {
+    name: '@chronolog/protocol',
+    slug: 'chronolog-protocol',
+    description: 'Chronolog deterministic CBOR, ML-DSA-65 signing/verification, and wire codecs for genesis, operations, envelopes, and claims',
+    repositoryDirectory: 'packages/protocol',
+    workspacePackageJson: 'packages/protocol/package.json',
+    readmePath: 'packages/protocol/README.md',
+    entries: {
+      index: 'packages/protocol/src/index.ts',
+      primitives: 'packages/protocol/src/primitives.ts',
+    },
+    portableEntries: ['index', 'primitives'],
+    keywords: ['chronolog', 'cbor', 'ml-dsa-65', 'post-quantum', 'protocol'],
+    async smokeTest(dir) {
+      runNode(dir, `
+        import assert from 'node:assert/strict'
+        import { generateSigningKeyPair, signMLDSA65, verifyMLDSA65, canonicalJson } from '@chronolog/protocol'
+        const kp = await generateSigningKeyPair()
+        const msg = new TextEncoder().encode(canonicalJson({ b: 2, a: 1 }))
+        const sig = await signMLDSA65(kp.privateKey, msg)
+        assert.equal(await verifyMLDSA65(kp.publicKey, msg, sig), true)
+      `)
+    },
+  },
+
+  crypto: {
+    name: '@chronolog/crypto',
+    slug: 'chronolog-crypto',
+    description: 'Chronolog pure post-quantum ML-KEM-768 HPKE, epoch payload AEAD, Key-Tagged TreeKEM, Shamir secret sharing, and outbox sealing',
+    repositoryDirectory: 'packages/crypto',
+    workspacePackageJson: 'packages/crypto/package.json',
+    readmePath: 'packages/crypto/README.md',
+    entries: {
+      index: 'packages/crypto/src/index.ts',
+      standards: 'packages/crypto/src/standards.ts',
+    },
+    portableEntries: ['index', 'standards'],
+    keywords: ['chronolog', 'ml-kem-768', 'hpke', 'treekem', 'post-quantum', 'crypto'],
+    async smokeTest(dir) {
+      runNode(dir, `
+        import assert from 'node:assert/strict'
+        import { generateMlKemKeyPair, hpkeSealBase, hpkeOpenBase } from '@chronolog/crypto'
+        const kp = await generateMlKemKeyPair()
+        const pt = new TextEncoder().encode('sovereign-secret')
+        const info = new TextEncoder().encode('smoke')
+        const aad = new TextEncoder().encode('aad')
+        const sealed = await hpkeSealBase(kp.publicKey, pt, info, aad)
+        const opened = await hpkeOpenBase(kp.secretKey, kp.publicKey, sealed.encapsulatedKey, sealed.ciphertext, info, aad)
+        assert.equal(new TextDecoder().decode(opened), 'sovereign-secret')
+      `)
+    },
+  },
+
+  records: {
+    name: '@chronolog/records',
+    slug: 'chronolog-records',
+    description: 'Chronolog Merkle-DAG ContentAddressedStore, BytesStore (Memory, Node SQLite, IndexedDB), CAS maps/blobs/trees/packages, and framed peer channels',
+    repositoryDirectory: 'packages/records',
+    workspacePackageJson: 'packages/records/package.json',
+    readmePath: 'packages/records/README.md',
+    entries: {
+      index: 'packages/records/src/index.ts',
+      native: 'packages/records/src/native.ts',
+      'indexeddb-browser': 'packages/records/src/indexeddb-bytes-store.ts',
+    },
+    portableEntries: ['index', 'indexeddb-browser'],
+    keywords: ['chronolog', 'cas', 'merkle-dag', 'storage', 'sqlite', 'indexeddb'],
+    async smokeTest(dir) {
+      runNode(dir, `
+        import assert from 'node:assert/strict'
+        import { ContentAddressedStore, MemoryBytesStore, putBlobDag, readBlobDag } from '@chronolog/records'
+        import { NativeBytesStore } from '@chronolog/records/native'
+        const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+        const data = new TextEncoder().encode('hello merkle cas')
+        const put = await putBlobDag(cas, data, 'public')
+        const got = await readBlobDag(cas, put.hash, 'public')
+        assert.equal(new TextDecoder().decode(got), 'hello merkle cas')
+        assert.equal(typeof NativeBytesStore, 'function')
+      `)
+    },
+  },
+
+  prolly: {
+    name: '@chronolog/prolly',
+    slug: 'chronolog-prolly',
+    description: 'History-independent, content-defined Prolly Merkle search trees with O(Δ) diffs and compact inclusion/absence proofs',
+    repositoryDirectory: 'packages/prolly',
+    workspacePackageJson: 'packages/prolly/package.json',
+    readmePath: 'packages/prolly/README.md',
+    entries: {
+      index: 'packages/prolly/src/index.ts',
+      proof: 'packages/prolly/src/proof.ts',
+    },
+    portableEntries: ['index', 'proof'],
+    keywords: ['chronolog', 'prolly-tree', 'merkle-search-tree', 'proofs'],
+    async smokeTest(dir) {
+      runNode(dir, `
+        import assert from 'node:assert/strict'
+        import * as prolly from '@chronolog/prolly'
+        import * as proof from '@chronolog/prolly/proof'
+        assert.equal(typeof prolly.buildProllyTree, 'function')
+        assert.equal(typeof proof.verifyProllyProof, 'function')
+      `)
+    },
+  },
+
+  datalog: {
+    name: '@chronolog/datalog',
+    slug: 'chronolog-datalog',
+    description: 'Biscuit-style stratifiable Datalog authority engine with JS reference, SQL/DBSP, and compiled Rust WASM jet (authority-jet.wasm)',
+    repositoryDirectory: 'packages/datalog',
+    workspacePackageJson: 'packages/datalog/package.json',
+    readmePath: 'packages/datalog/README.md',
+    entries: {
+      index: 'packages/datalog/src/index.ts',
+    },
+    portableEntries: ['index'],
+    assets: [
+      { src: 'packages/datalog/wasm/authority-jet.wasm', dest: 'wasm/authority-jet.wasm' },
+    ],
+    extraExports: {
+      './authority-jet.wasm': './wasm/authority-jet.wasm',
+    },
+    keywords: ['chronolog', 'datalog', 'authorization', 'wasm', 'dbsp'],
+    async smokeTest(dir) {
+      runNode(dir, `
+        import assert from 'node:assert/strict'
+        import { parseProgram, analyzeProgram, evaluateProgram, loadAuthorityJetModule } from '@chronolog/datalog'
+        const prog = analyzeProgram(parseProgram('member("alice"). allow(X) :- member(X).'))
+        const out = evaluateProgram(prog)
+        assert.equal(out.query('allow').length, 1)
+        const mod = await loadAuthorityJetModule()
+        assert.ok(mod instanceof WebAssembly.Module)
+      `)
+    },
+  },
+
+  kernel: {
+    name: '@chronolog/kernel',
+    slug: 'chronolog-kernel',
+    description: 'Chronolog sovereign kernel primitives: height-stratified settlement clocks, 3-layer fuel, Negentropy reconciliation, PQ-MLS, and rich-doc.wasm',
+    repositoryDirectory: 'packages/kernel',
+    workspacePackageJson: 'packages/kernel/package.json',
+    readmePath: 'packages/kernel/README.md',
+    entries: {
+      index: 'packages/kernel/src/index.ts',
+    },
+    portableEntries: ['index'],
+    assets: [
+      { src: 'packages/kernel/wasm/rich-doc.wasm', dest: 'wasm/rich-doc.wasm' },
+    ],
+    extraExports: {
+      './rich-doc.wasm': './wasm/rich-doc.wasm',
+    },
+    keywords: ['chronolog', 'negentropy', 'pq-mls', 'fuel', 'crdt', 'wasm'],
+    async smokeTest(dir) {
+      runNode(dir, `
+        import assert from 'node:assert/strict'
+        import { SovereignFuelMeter, DEFAULT_COST_SCHEDULE, CryptoSuiteRegistry } from '@chronolog/kernel'
+        const meter = new SovereignFuelMeter({ budget: 1000, schedule: DEFAULT_COST_SCHEDULE })
+        assert.equal(meter.remaining, 1000)
+        const reg = new CryptoSuiteRegistry('worker')
+        assert.ok(reg)
+      `)
+    },
+  },
+
+  'sqlite-cas': {
+    name: 'chronolog-db',
+    slug: 'chronolog-db',
+    description: 'Deterministic Merkle-paged SQLite + FTS5 + sqlite-vec WebAssembly database over content-addressed storage with zero native builds',
+    repositoryDirectory: 'packages/sqlite-cas',
+    workspacePackageJson: 'packages/sqlite-cas/package.json',
+    readmePath: 'packages/sqlite-cas/README.md',
+    entries: {
+      index: 'packages/sqlite-cas/src/index.ts',
+    },
+    portableEntries: ['index'],
+    allowedTypeImports: ['quickjs-emscripten-core'],
+    assets: [
+      { src: 'packages/sqlite-cas/wasm/sqlite-cas.wasm', dest: 'wasm/sqlite-cas.wasm' },
+      { src: 'packages/sqlite-cas/wasm/manifest.json', dest: 'wasm/manifest.json' },
+    ],
+    extraExports: {
+      './sqlite-cas.wasm': './wasm/sqlite-cas.wasm',
+      './sqlite-cas-manifest.json': './wasm/manifest.json',
+    },
+    extraInputs: [
+      'packages/sqlite-cas/vendor/sqlite-vec.LICENSE-MIT',
+      'packages/sqlite-cas/vendor/sqlite-vec.LICENSE-APACHE',
+    ],
+    async extraNotices(root) {
+      return '\nsqlite-vec v0.1.9 (MIT OR Apache-2.0)\n'
+        + await readFile(join(root, 'packages/sqlite-cas/vendor/sqlite-vec.LICENSE-MIT'), 'utf8')
+        + await readFile(join(root, 'packages/sqlite-cas/vendor/sqlite-vec.LICENSE-APACHE'), 'utf8')
+    },
+    keywords: ['chronolog', 'sqlite', 'wasm', 'fts5', 'sqlite-vec', 'merkle-dag'],
+    async smokeTest(dir) {
+      runNode(dir, `
+        import assert from 'node:assert/strict'
+        import { createSqliteCasDriver } from 'chronolog-db'
+        const driver = await createSqliteCasDriver()
+        assert.ok(driver.builtinId.startsWith('sqlite-cas@'))
+      `)
+    },
+  },
+
+  materializer: {
+    name: '@chronolog/materializer',
+    slug: 'chronolog-materializer',
+    description: 'Chronolog TopicKernel, QuickJS-NG and pure-WASM deterministic sandboxes, standard reducer modules, and verifiable derivations',
+    repositoryDirectory: 'packages/materializer',
+    workspacePackageJson: 'packages/materializer/package.json',
+    readmePath: 'packages/materializer/README.md',
+    entries: {
+      index: 'packages/materializer/src/index.ts',
+      'std-modules': 'packages/materializer/src/std-modules.ts',
+      'reducer-types': 'packages/materializer/src/reducer-types.ts',
+      'reducer-host': 'packages/materializer/src/reducer-host.ts',
+      'protocol-engine': 'packages/materializer/src/protocol-engine.ts',
+      'protocol-wasi': 'packages/materializer/src/protocol-wasi.ts',
+      'protocol-artifacts': 'packages/materializer/src/protocol-artifacts.generated.ts',
+    },
+    portableEntries: ['index', 'std-modules', 'reducer-types', 'reducer-host', 'protocol-engine', 'protocol-wasi', 'protocol-artifacts'],
+    externals: ['quickjs-emscripten-core', '@jitl/quickjs-ng-wasmfile-release-sync'],
+    allowedTypeImports: ['quickjs-emscripten-core'],
+    dependencies: {
+      'quickjs-emscripten-core': '0.32.0',
+      '@jitl/quickjs-ng-wasmfile-release-sync': '0.32.0',
+    },
+    assets: [
+      { src: 'packages/materializer/reducer-env.d.ts', dest: 'reducer-env.d.ts' },
+    ],
+    extraExports: {
+      './reducer-env': { types: './reducer-env.d.ts' },
+    },
+    keywords: ['chronolog', 'quickjs', 'wasm', 'deterministic', 'sandbox', 'reducers'],
+    async smokeTest(dir) {
+      runNode(dir, `
+        import assert from 'node:assert/strict'
+        import { TopicKernel, QuickJsSandbox } from '@chronolog/materializer'
+        import { STANDARD_MODULE_SOURCES } from '@chronolog/materializer/std-modules'
+        import { typedReducer } from '@chronolog/materializer/reducer-types'
+        assert.equal(typeof TopicKernel, 'function')
+        assert.equal(typeof QuickJsSandbox, 'function')
+        assert.ok(Object.keys(STANDARD_MODULE_SOURCES).includes('chronolog/reducer'))
+        const r = typedReducer({ reduce(s, tx) { return { ok: true, state: (s ?? 0) + tx.payload } } })
+        assert.equal(typeof r.reduce, 'function')
+      `)
+    },
+  },
+
+  derivations: {
+    name: '@chronolog/derivations',
+    slug: 'chronolog-derivations',
+    description: 'Chronolog signed derivation claims, challenges, sanctions, and disclosure-scoped clean-fork SQLite-CAS reconstruction',
+    repositoryDirectory: 'packages/derivations',
+    workspacePackageJson: 'packages/derivations/package.json',
+    readmePath: 'packages/derivations/README.md',
+    entries: {
+      index: 'packages/derivations/src/index.ts',
+    },
+    portableEntries: ['index'],
+    keywords: ['chronolog', 'derivations', 'attestations', 'clean-fork', 'sqlite'],
+    async smokeTest(dir) {
+      runNode(dir, `
+        import assert from 'node:assert/strict'
+        import * as drv from '@chronolog/derivations'
+        assert.equal(typeof drv.reconstructCleanForkDb, 'function')
+      `)
+    },
+  },
+}
+
+const isMain = process.argv[1] !== undefined && join(process.argv[1]) === join(import.meta.filename)
+if (isMain) {
+  const { values, positionals } = parseArgs({
+    allowPositionals: true,
+    options: {
+      all: { type: 'boolean', default: false },
+      output: { type: 'string' },
+      release: { type: 'boolean', default: false },
+      'allow-dirty': { type: 'boolean', default: false },
+      'no-smoke': { type: 'boolean', default: false },
+    },
+  })
+
+  const targets = values.all
+    ? Object.keys(STANDALONE_SPECS)
+    : positionals
+
+  if (targets.length === 0) {
+    process.stderr.write(`Usage: node tools/package-standalone.mjs [--all | ${Object.keys(STANDALONE_SPECS).join(' ')}] [--release] [--allow-dirty] [--no-smoke] [--output <dir>]\n`)
+    process.exit(1)
+  }
+
+  const results = []
+  for (const name of targets) {
+    const spec = STANDALONE_SPECS[name]
+    if (!spec) {
+      throw new Error(`UNKNOWN_STANDALONE_PACKAGE:${name} (available: ${Object.keys(STANDALONE_SPECS).join(', ')})`)
+    }
+    const outDir = values.output !== undefined
+      ? (targets.length > 1 ? join(values.output, name) : values.output)
+      : join(REPO_ROOT, 'artifacts', name)
+    const res = await buildStandalonePackage(spec, {
+      output: outDir,
+      release: values.release,
+      allowDirty: values['allow-dirty'],
+      smoke: !values['no-smoke'],
+    })
+    results.push(res)
+    // Persist machine-readable manifest beside each artifact for CI publishing
+    await writeFile(join(outDir, 'artifact.json'), `${JSON.stringify(res, null, 2)}\n`)
+  }
+  process.stdout.write(`${JSON.stringify(targets.length === 1 ? results[0] : results, null, 2)}\n`)
+}

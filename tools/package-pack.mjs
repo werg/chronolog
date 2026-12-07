@@ -16,18 +16,38 @@ const root = resolve(import.meta.dirname, '..');
 const { values } = parseArgs({
   options: {
     output: { type: 'string', default: 'artifacts/pack' },
+    release: { type: 'boolean', default: false },
     'allow-dirty': { type: 'boolean', default: false },
   },
 });
+if (values.release && values['allow-dirty']) throw new Error('Release archives require a clean tree');
 const output = resolve(values.output), packageRoot = join(output, 'package');
 const source = git(['rev-parse', 'HEAD']).trim(), sourceTree = git(['rev-parse', 'HEAD^{tree}']).trim();
 const entry = join(root, 'packages/pack/src/index.ts');
+const reducerTypesEntry = join(root, 'packages/pack/src/reducer-types.ts');
+const cliEntry = join(root, 'packages/pack/src/cli.ts');
 // The pinned bundler is a runtime dependency at the exact version its hashes were taken from.
 const esbuildWasm = JSON.parse(await readFile(join(root, 'packages/pack/package.json'), 'utf8')).dependencies['esbuild-wasm'];
 assert.match(esbuildWasm, /^\d+\.\d+\.\d+$/u, 'esbuild-wasm must be pinned to an exact version');
 
 const bundled = await build({
-  entryPoints: { index: entry },
+  entryPoints: { index: entry, 'reducer-types': reducerTypesEntry },
+  outdir: packageRoot,
+  write: false,
+  bundle: true,
+  splitting: true,
+  platform: 'node',
+  format: 'esm',
+  target: 'node22',
+  metafile: true,
+  absWorkingDir: root,
+  external: ['node:*', 'esbuild-wasm', 'esbuild-wasm/*', '@chronolog/peer-session', '@chronolog/peer-session/*'],
+  outExtension: { '.js': '.mjs' },
+  chunkNames: 'chunks/[name]-[hash]',
+});
+
+const cliBundled = await build({
+  entryPoints: { cli: cliEntry },
   outdir: packageRoot,
   write: false,
   bundle: true,
@@ -37,30 +57,35 @@ const bundled = await build({
   metafile: true,
   absWorkingDir: root,
   external: ['node:*', 'esbuild-wasm', 'esbuild-wasm/*', '@chronolog/peer-session', '@chronolog/peer-session/*'],
+  banner: { js: '#!/usr/bin/env node' },
   outExtension: { '.js': '.mjs' },
 });
 
-const runtimeInputs = Object.keys(bundled.metafile.inputs).sort();
-const declaration = declarations([entry]);
+const runtimeInputs = [...new Set([...Object.keys(bundled.metafile.inputs), ...Object.keys(cliBundled.metafile.inputs)])].sort();
+const declaration = declarations([entry, reducerTypesEntry]);
 const inputs = [...new Set([
   ...runtimeInputs, ...declaration.inputs,
   'LICENSE', 'package.json', 'pnpm-lock.yaml', 'tsconfig.base.json',
-  'packages/pack/package.json', 'packages/pack/README.md', 'tools/package-pack.mjs', 'tools/lib/npm-cli.mjs', 'tools/lib/bundled-notices.mjs',
+  'packages/pack/package.json', 'packages/pack/README.md',
+  'packages/materializer/reducer-env.d.ts',
+  'tools/package-pack.mjs', 'tools/lib/npm-cli.mjs', 'tools/lib/bundled-notices.mjs',
 ])].sort();
 
 const changed = git(['status', '--porcelain', '--untracked-files=all', '--', ...inputs]).trim();
 if (changed && !values['allow-dirty']) throw new Error('PACK_PACKAGE_REQUIRES_CLEAN_INPUTS');
 const dirty = Boolean(changed);
-const baseVersion = JSON.parse(await readFile(join(root, 'package.json'), 'utf8')).version;
+const baseVersion = JSON.parse(await readFile(join(root, 'packages/pack/package.json'), 'utf8')).version;
 const suffix = `${source.slice(0, 8)}${dirty ? '-dirty' : ''}`;
-const version = `${baseVersion}-g${suffix}`;
+const version = values.release ? baseVersion : `${baseVersion}-g${suffix}`;
 
 await rm(packageRoot, { force: true, recursive: true });
 await mkdir(packageRoot, { recursive: true });
 const files = new Map();
-for (const file of bundled.outputFiles) files.set(relative(packageRoot, file.path).replaceAll('\\', '/'), file.contents);
+for (const file of [...bundled.outputFiles, ...cliBundled.outputFiles]) files.set(relative(packageRoot, file.path).replaceAll('\\', '/'), file.contents);
 for (const [path, content] of declaration.files) files.set(path, content);
 files.set('index.d.ts', `export * from './types/packages/pack/src/index.js';\n`);
+files.set('reducer-types.d.ts', `export * from './types/packages/pack/src/reducer-types.js';\n`);
+files.set('reducer-env.d.ts', await readFile(join(root, 'packages/materializer/reducer-env.d.ts')));
 files.set('THIRD_PARTY_NOTICES.txt', await bundledNpmNotices(root, runtimeInputs));
 files.set('LICENSE', await readFile(join(root, 'LICENSE')));
 files.set('README.md', await readFile(join(root, 'packages/pack/README.md')));
@@ -70,16 +95,27 @@ files.set('package.json', JSON.stringify({
   version,
   license: 'MIT',
   type: 'module',
-  description: 'Deterministic Chronolog reducer packer, determinism linter, npm/JSR tarball ingester, and lockfile tool',
+  description: 'Deterministic Chronolog reducer packer, CLI, ambient reducer TypeScript types, determinism linter, npm/JSR tarball ingester, and lockfile tool',
+  repository: { type: 'git', url: 'git+https://github.com/werg/chronolog.git', directory: 'packages/pack' },
+  publishConfig: { access: 'public' },
+  keywords: ['chronolog', 'esbuild', 'reducers', 'deterministic', 'cli'],
+  bin: {
+    chronolog: './cli.mjs',
+  },
   exports: {
     '.': { types: './index.d.ts', import: './index.mjs' },
+    './reducer-types': { types: './reducer-types.d.ts', import: './reducer-types.mjs' },
+    './reducer-env': { types: './reducer-env.d.ts' },
   },
-  files: ['LICENSE', 'THIRD_PARTY_NOTICES.txt', '*.mjs', '*.d.ts', 'types', 'README.md', 'provenance.json'],
+  files: ['LICENSE', 'THIRD_PARTY_NOTICES.txt', '*.mjs', '*.d.ts', 'chunks', 'types', 'README.md', 'provenance.json'],
   dependencies: {
     'esbuild-wasm': esbuildWasm,
   },
   peerDependencies: {
     '@chronolog/peer-session': '*',
+  },
+  peerDependenciesMeta: {
+    '@chronolog/peer-session': { optional: true },
   },
   engines: { node: '>=22.15' },
 }, null, 2) + '\n');
@@ -163,6 +199,10 @@ async function smokeTest(tarball) {
     ].join('\n'));
     const pkgRef = execFileSync(process.execPath, ['smoke.mjs'], { cwd: dir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
     assert.match(pkgRef, /^cas:sha256-[0-9a-f]{64}$/u, 'Pack smoke test produced no package');
+    const cliHelp = execFileSync(process.execPath, ['node_modules/@chronolog/pack/cli.mjs', '--help'], { cwd: dir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+    assert.match(cliHelp, /chronolog init/u, 'Pack CLI --help smoke test failed');
+    const cliCheck = execFileSync(process.execPath, ['node_modules/@chronolog/pack/cli.mjs', 'check', 'app/r=src/reducer.js', '--no-verify', '--json'], { cwd: dir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+    assert.match(JSON.parse(cliCheck).imports['app/r'], /^cas:sha256-[0-9a-f]{64}$/u, 'Pack CLI check smoke test failed');
   } finally {
     await rm(dir, { force: true, recursive: true });
   }

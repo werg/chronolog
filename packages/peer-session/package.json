@@ -1,6 +1,6 @@
 {
   "name": "@chronolog/peer-session",
-  "version": "0.1.2",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "exports": {
@@ -22,7 +22,9 @@
     "./consensus": "./src/consensus.ts",
     "./proofs": "./src/proofs.ts",
     "./settlement": "./src/settlement.ts",
-    "./log-service": "./src/log-service.ts"
+    "./log-service": "./src/log-service.ts",
+    "./reducer-types": "./src/reducer-types.ts",
+    "./reducer-env": "../materializer/reducer-env.d.ts"
   },
   "dependencies": {
     "@chronolog/authority": "workspace:*",

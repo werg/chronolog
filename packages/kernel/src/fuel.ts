@@ -141,8 +141,12 @@ export function computeTotalFuel(usage: UsageVector, schedule: CostSchedule): nu
   )
 }
 
+const SOVEREIGN_FUEL_EXHAUSTED_BRAND = Symbol.for('chronolog.SovereignFuelExhaustedError')
+const VERIFIER_FUEL_CEILING_BRAND = Symbol.for('chronolog.VerifierFuelCeilingError')
+
 export class SovereignFuelExhaustedError extends Error {
   readonly code = 'vm:fuel_exhausted' as const
+  readonly [SOVEREIGN_FUEL_EXHAUSTED_BRAND] = true
   constructor(
     readonly budget: number,
     readonly usage: UsageVector,
@@ -151,16 +155,23 @@ export class SovereignFuelExhaustedError extends Error {
     super(`vm:fuel_exhausted: budget ${budget} exceeded (totalFuel=${totalFuel})`)
     this.name = 'SovereignFuelExhaustedError'
   }
+  static override [Symbol.hasInstance](value: unknown): boolean {
+    return typeof value === 'object' && value !== null && (SOVEREIGN_FUEL_EXHAUSTED_BRAND in value || Object.prototype.isPrototypeOf.call(SovereignFuelExhaustedError.prototype, value))
+  }
 }
 
 export class VerifierFuelCeilingError extends Error {
   readonly code = 'VERIFIER_FUEL_CEILING_EXCEEDED' as const
+  readonly [VERIFIER_FUEL_CEILING_BRAND] = true
   constructor(
     readonly requested: number | 'unmetered',
     readonly ceiling: number,
   ) {
     super(`VERIFIER_FUEL_CEILING_EXCEEDED: requested=${String(requested)} > ceiling=${ceiling}`)
     this.name = 'VerifierFuelCeilingError'
+  }
+  static override [Symbol.hasInstance](value: unknown): boolean {
+    return typeof value === 'object' && value !== null && (VERIFIER_FUEL_CEILING_BRAND in value || Object.prototype.isPrototypeOf.call(VerifierFuelCeilingError.prototype, value))
   }
 }
 

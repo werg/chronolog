@@ -28,6 +28,9 @@ The counter prints `Counter: 3`. Install `@number0/iroh@1.2.0` and run the bundl
 | `@chronolog/peer-session/webrtc-native` | Node.js | Pure-JS WebRTC via `werift` (`createNativePeerConnection`, `createNativeAudioTrack`, `connectNativeApplicationWebRtc`). |
 | `@chronolog/peer-session/iroh` | Node.js | `dialIrohPeer`, `acceptIrohPeer` and `frameIrohConnection` over two QUIC streams. |
 | `@chronolog/peer-session/websocket` | Universal | `openWebSocketConnection`, `frameWebSocketPeerConnection`. |
+| `@chronolog/peer-session/testing` | Universal | Consumer reducer & convergence test harness (`createReducerTest`, `createTestLog`, `testReplayDeterminism`) plus snapshot-bundle codecs (`encodeSnapshotBundle`, `openSnapshotBundle`, `snapshotCoverage`). |
+| `@chronolog/peer-session/reducer-types` | TypeScript / Universal | Portable reducer TypeScript interfaces (`ReducerModule`, `ReducerContext`, `ReducerTx`, `ChronologSqliteDb`, etc.) and `typedReducer()`. |
+| `@chronolog/peer-session/reducer-env` | TypeScript ambient | Ambient `declare module` definitions for `chronolog:sqlite`, `chronolog:crypto`, `chronolog:cas`, `chronolog:wasm`, and `chronolog/*` standard modules. |
 | `@chronolog/peer-session/sqlite-cas.wasm` | Static asset | Pre-built SQLite + FTS5 + `sqlite-vec` CAS module (with `sqlite-cas-manifest.json`). |
 
 ## Core Session API

@@ -24,7 +24,7 @@ npm install @chronolog/peer-session
 node node_modules/@chronolog/peer-session/examples/reducer.mjs
 ```
 
-Continue with [Getting started](docs/GETTING_STARTED.md).
+Continue with [Getting started](docs/GETTING_STARTED.md) or [Building on Chronolog (External DX)](docs/EXTERNAL_DX.md) for the `chronolog` CLI, TypeScript reducer types, npm package catalog (umbrella vs à la carte), and testing harness.
 
 ## Transactional eventual consistency
 

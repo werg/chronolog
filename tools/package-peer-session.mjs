@@ -29,7 +29,7 @@ if (values.release && (!nativeRtc || values['allow-dirty'])) throw new Error('Re
 const source = git(['rev-parse', 'HEAD']).trim(), sourceTree = git(['rev-parse', 'HEAD^{tree}']).trim();
 
 const portableEntries = Object.fromEntries([
-  'index', 'native', 'browser', 'worker', 'webrtc', 'websocket', 'iroh', 'kernel', 'mirror', 'workerd-plugin', 'testing', 'reducer-worker', 'effects', 'space', 'consensus', 'proofs', 'settlement', 'log-service',
+  'index', 'native', 'browser', 'worker', 'webrtc', 'websocket', 'iroh', 'kernel', 'mirror', 'workerd-plugin', 'testing', 'reducer-worker', 'effects', 'space', 'consensus', 'proofs', 'settlement', 'reducer-types', 'log-service',
 ].map(name => [name, join(root, 'packages/peer-session/src', `${name}.ts`)]));
 
 const entries = {
@@ -120,7 +120,7 @@ assert(
 );
 
 // Verify browser/worker entrypoints never statically pull Node APIs or werift.
-for (const entry of ['index', 'browser', 'worker', 'webrtc', 'websocket', 'kernel', 'mirror', 'effects', 'space', 'consensus', 'proofs', 'settlement', 'log-service']) {
+for (const entry of ['index', 'browser', 'worker', 'webrtc', 'websocket', 'kernel', 'mirror', 'testing', 'effects', 'space', 'consensus', 'proofs', 'settlement', 'reducer-types', 'log-service']) {
   const entryOut = Object.entries(bundled.metafile.outputs).find(([, value]) =>
     value.entryPoint === relative(root, entries[entry]).replaceAll('\\', '/'));
   assert(entryOut, `Missing bundled entry: ${entry}`);
@@ -191,6 +191,7 @@ const inputs = [...new Set([
   'packages/peer-session/package.json', 'packages/peer-session/README.md',
   'packages/sqlite-cas/wasm/sqlite-cas.wasm', 'packages/sqlite-cas/wasm/manifest.json',
   'packages/datalog/wasm/authority-jet.wasm', 'packages/kernel/wasm/rich-doc.wasm',
+  'packages/materializer/reducer-env.d.ts',
   'tools/package-peer-session.mjs', 'tools/lib/npm-cli.mjs', 'tools/lib/bundled-notices.mjs',
   'packages/sqlite-cas/vendor/sqlite-vec.LICENSE-MIT', 'packages/sqlite-cas/vendor/sqlite-vec.LICENSE-APACHE',
 ])].sort();
@@ -209,6 +210,7 @@ for (const path of exampleFiles) files.set(path, await readFile(join(root, path)
 for (const file of allOutputFiles) files.set(relative(packageRoot, file.path).replaceAll('\\', '/'), file.contents);
 for (const [path, content] of declaration.files) files.set(path, content);
 for (const name of Object.keys(entries)) files.set(`${name}.d.ts`, `export * from './types/packages/peer-session/src/${name}.js';\n`);
+files.set('reducer-env.d.ts', await readFile(join(root, 'packages/materializer/reducer-env.d.ts')));
 files.set('wasm/sqlite-cas.wasm', sqliteWasmBytes);
 files.set('wasm/authority-jet.wasm', await readFile(join(root, 'packages/datalog/wasm/authority-jet.wasm')));
 files.set('wasm/rich-doc.wasm', await readFile(join(root, 'packages/kernel/wasm/rich-doc.wasm')));
@@ -233,6 +235,7 @@ const exportsMap = {
   './sequence-verifier.wasm': './wasm/sequence-verifier.wasm',
   './sequence-verifier-metered.wasm': './wasm/sequence-verifier-metered.wasm',
   './sqlite-cas-manifest.json': './wasm/manifest.json',
+  './reducer-env': { types: './reducer-env.d.ts' },
 };
 
 const weriftDir = nativeRtc ? join(root, 'packages/transport-webrtc/node_modules/werift') : null;

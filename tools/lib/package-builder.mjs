@@ -1,0 +1,352 @@
+import { bundledNpmNotices } from './bundled-notices.mjs'
+import { execNpmSync } from './npm-cli.mjs'
+import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { dirname, join, relative, resolve } from 'node:path'
+
+import { build } from 'esbuild'
+import ts from 'typescript'
+
+export const REPO_ROOT = resolve(import.meta.dirname, '../..')
+
+function git(args) {
+  return execFileSync('git', args, { cwd: REPO_ROOT, encoding: 'utf8' })
+}
+
+export function sha256Hex(bytes) {
+  return createHash('sha256').update(bytes).digest('hex')
+}
+
+/**
+ * Build a standalone, self-contained, provenance-attested npm tarball for any Chronolog package.
+ *
+ * Output layout puts all compiled ESM bundles and shared chunks flat inside `dist/` so
+ * relative asset paths such as `../wasm/<file>.wasm` resolve identically in both workspace
+ * source (`src/ -> ../wasm/`) and packaged tarballs (`dist/ -> ../wasm/`).
+ */
+export async function buildStandalonePackage(spec, cliOptions = {}) {
+  const output = resolve(cliOptions.output ?? join(REPO_ROOT, 'artifacts', spec.slug))
+  const packageRoot = join(output, 'package')
+  const allowDirty = cliOptions.allowDirty === true
+  const release = cliOptions.release === true
+  if (release && allowDirty) throw new Error(`RELEASE_REQUIRES_CLEAN_TREE:${spec.name}`)
+
+  const source = git(['rev-parse', 'HEAD']).trim()
+  const sourceTree = git(['rev-parse', 'HEAD^{tree}']).trim()
+
+  const externalList = [
+    'node:*',
+    ...(spec.externals ?? []),
+  ]
+  const allowedExternalSet = new Set(spec.externals ?? [])
+  const entryMap = Object.fromEntries(
+    Object.entries(spec.entries).map(([name, relPath]) => [name, join(REPO_ROOT, relPath)]),
+  )
+
+  const bundled = await build({
+    entryPoints: entryMap,
+    outdir: join(packageRoot, 'dist'),
+    write: false,
+    bundle: true,
+    splitting: Object.keys(entryMap).length > 1,
+    platform: spec.platform ?? 'neutral',
+    conditions: ['import', 'default'],
+    mainFields: ['module', 'main'],
+    format: 'esm',
+    target: 'es2022',
+    metafile: true,
+    absWorkingDir: REPO_ROOT,
+    external: externalList,
+    outExtension: { '.js': '.mjs' },
+    chunkNames: 'chunk-[name]-[hash]',
+  })
+
+  // Optional CLI bin builds (Node target with shebang)
+  const binOutputs = []
+  const binMetafileOutputs = {}
+  const binMetafileInputs = []
+  if (spec.binEntries) {
+    for (const [binName, relPath] of Object.entries(spec.binEntries)) {
+      const binBuild = await build({
+        entryPoints: { [binName]: join(REPO_ROOT, relPath) },
+        outdir: join(packageRoot, 'dist'),
+        write: false,
+        bundle: true,
+        platform: 'node',
+        format: 'esm',
+        target: 'node22',
+        metafile: true,
+        absWorkingDir: REPO_ROOT,
+        external: externalList,
+        banner: { js: '#!/usr/bin/env node' },
+        outExtension: { '.js': '.mjs' },
+      })
+      binOutputs.push(...binBuild.outputFiles)
+      Object.assign(binMetafileOutputs, binBuild.metafile.outputs)
+      binMetafileInputs.push(...Object.keys(binBuild.metafile.inputs))
+    }
+  }
+
+  const allOutputs = { ...bundled.metafile.outputs, ...binMetafileOutputs }
+  const allOutputFiles = [...bundled.outputFiles, ...binOutputs]
+  const runtimeInputs = [...new Set([...Object.keys(bundled.metafile.inputs), ...binMetafileInputs])].sort()
+
+  // Enforce strict external dependency boundary
+  for (const mod of Object.values(allOutputs)) {
+    for (const imp of mod.imports) {
+      if (!imp.external) continue
+      const isNode = imp.path.startsWith('node:')
+      const isAllowed = allowedExternalSet.has(imp.path)
+        || [...allowedExternalSet].some(p => p.endsWith('/*') && imp.path.startsWith(p.slice(0, -1)))
+      assert(
+        isNode || isAllowed,
+        `${spec.name}: unexpected external import "${imp.path}"`,
+      )
+    }
+  }
+
+  // Enforce portable (no static node:*) check on declared portable entries
+  for (const entry of spec.portableEntries ?? []) {
+    const entryOut = Object.entries(bundled.metafile.outputs).find(([, value]) =>
+      value.entryPoint === relative(REPO_ROOT, entryMap[entry]).replaceAll('\\', '/'))
+    assert(entryOut, `${spec.name}: missing bundled portable entry "${entry}"`)
+    const visited = new Set()
+    const walk = (outPath) => {
+      if (visited.has(outPath)) return
+      visited.add(outPath)
+      const meta = bundled.metafile.outputs[outPath]
+      assert(meta, `${spec.name}: missing output chunk "${outPath}"`)
+      for (const dep of meta.imports) {
+        if (dep.kind === 'dynamic-import') continue
+        assert(
+          !dep.external || !dep.path.startsWith('node:'),
+          `${spec.name}: portable entry "${entry}" statically imports Node builtin "${dep.path}"`,
+        )
+        if (!dep.external) walk(dep.path)
+      }
+    }
+    walk(entryOut[0])
+  }
+
+  // Emit self-contained TypeScript declarations
+  const declaration = emitSelfContainedDeclarations(
+    Object.values(entryMap),
+    packageRoot,
+    spec.allowedTypeImports ?? [],
+  )
+
+  // Collect extra static assets (WASM binaries, ambient .d.ts files, manifests, etc.)
+  const assetEntries = spec.assets ?? []
+  const assetInputs = assetEntries.map(a => a.src)
+  const extraInputs = [
+    'LICENSE',
+    'package.json',
+    'pnpm-lock.yaml',
+    'tsconfig.base.json',
+    spec.readmePath,
+    spec.workspacePackageJson,
+    'tools/lib/package-builder.mjs',
+    'tools/lib/npm-cli.mjs',
+    'tools/lib/bundled-notices.mjs',
+    ...assetInputs,
+    ...(spec.extraInputs ?? []),
+  ]
+  const inputs = [...new Set([...runtimeInputs, ...declaration.inputs, ...extraInputs])].sort()
+
+  const changed = git(['status', '--porcelain', '--untracked-files=all', '--', ...inputs]).trim()
+  if (changed && !allowDirty) {
+    throw new Error(`PACKAGE_REQUIRES_CLEAN_INPUTS:${spec.name}\n${changed}`)
+  }
+  const dirty = Boolean(changed)
+  const wsManifest = JSON.parse(await readFile(join(REPO_ROOT, spec.workspacePackageJson), 'utf8'))
+  const baseVersion = wsManifest.version
+  const suffix = `${source.slice(0, 8)}${dirty ? '-dirty' : ''}`
+  const version = release ? baseVersion : `${baseVersion}${baseVersion.includes('-') ? '.' : '-'}g${suffix}`
+
+  await rm(packageRoot, { force: true, recursive: true })
+  await mkdir(packageRoot, { recursive: true })
+
+  const files = new Map()
+  for (const file of allOutputFiles) {
+    files.set(relative(packageRoot, file.path).replaceAll('\\', '/'), file.contents)
+  }
+  for (const [relPath, content] of declaration.files) {
+    files.set(relPath, content)
+  }
+  for (const [name, relSource] of Object.entries(spec.entries)) {
+    const typeTarget = relSource.replace(/\.ts$/u, '.js')
+    files.set(`dist/${name}.d.ts`, `export * from '../types/${typeTarget}';\n`)
+  }
+  for (const asset of assetEntries) {
+    files.set(asset.dest, await readFile(join(REPO_ROOT, asset.src)))
+  }
+
+  let notices = await bundledNpmNotices(REPO_ROOT, runtimeInputs)
+  if (spec.extraNotices) {
+    notices += await spec.extraNotices(REPO_ROOT)
+  }
+  files.set('THIRD_PARTY_NOTICES.txt', notices)
+  files.set('LICENSE', await readFile(join(REPO_ROOT, 'LICENSE')))
+  files.set('README.md', await readFile(join(REPO_ROOT, spec.readmePath)))
+
+  const exportsMap = {
+    ...Object.fromEntries(Object.keys(spec.entries).map(name => [
+      name === 'index' ? '.' : `./${name}`,
+      { types: `./dist/${name}.d.ts`, import: `./dist/${name}.mjs` },
+    ])),
+    ...(spec.extraExports ?? {}),
+  }
+
+  const pkgJson = {
+    name: spec.name,
+    version,
+    license: 'MIT',
+    type: 'module',
+    description: spec.description,
+    repository: {
+      type: 'git',
+      url: 'git+https://github.com/werg/chronolog.git',
+      directory: spec.repositoryDirectory,
+    },
+    keywords: spec.keywords ?? ['chronolog', 'local-first', 'deterministic', 'merkle-dag'],
+    publishConfig: { access: 'public' },
+    ...(spec.bin ? { bin: spec.bin } : {}),
+    exports: exportsMap,
+    files: [
+      'LICENSE',
+      'THIRD_PARTY_NOTICES.txt',
+      'README.md',
+      'dist',
+      'types',
+      ...(assetEntries.length > 0 ? [...new Set(assetEntries.map(a => a.dest.split('/')[0]))] : []),
+      'provenance.json',
+    ],
+    dependencies: spec.dependencies ?? {},
+    ...(spec.peerDependencies ? { peerDependencies: spec.peerDependencies } : {}),
+    ...(spec.peerDependenciesMeta ? { peerDependenciesMeta: spec.peerDependenciesMeta } : {}),
+    engines: { node: '>=22.15' },
+  }
+  files.set('package.json', `${JSON.stringify(pkgJson, null, 2)}\n`)
+
+  for (const [relPath, content] of files) {
+    const dest = join(packageRoot, relPath)
+    await mkdir(dirname(dest), { recursive: true })
+    await writeFile(dest, content)
+  }
+
+  assert.equal(git(['rev-parse', 'HEAD']).trim(), source, `${spec.name}: source commit changed during packaging`)
+  const sha256 = Object.fromEntries([...files].map(([relPath, content]) => [relPath, sha256Hex(content)]))
+  await writeFile(
+    join(packageRoot, 'provenance.json'),
+    `${JSON.stringify({
+      format: `chronolog-standalone-package/v1`,
+      package: spec.name,
+      repository: 'werg/chronolog',
+      source,
+      sourceTree,
+      dirty,
+      inputs,
+      runtimeInputs,
+      sha256,
+    }, null, 2)}\n`,
+  )
+
+  const packed = JSON.parse(execNpmSync(['pack', '--ignore-scripts', '--json', '--pack-destination', output], {
+    cwd: packageRoot,
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+  }))[0]
+  const artifact = join(output, `${spec.slug}-${suffix}.tgz`)
+  await rename(join(output, packed.filename), artifact)
+
+  if (cliOptions.smoke !== false && typeof spec.smokeTest === 'function') {
+    await runConsumerSmokeTest(artifact, spec)
+  }
+
+  return {
+    name: spec.name,
+    slug: spec.slug,
+    artifact,
+    version,
+    source,
+    sourceTree,
+    dirty,
+    sha256: sha256Hex(await readFile(artifact)),
+  }
+}
+
+async function runConsumerSmokeTest(tarball, spec) {
+  const dir = await mkdtemp(join(tmpdir(), `chronolog-smoke-${spec.slug}-`))
+  try {
+    await writeFile(join(dir, 'package.json'), JSON.stringify({ name: `smoke-${spec.slug}`, private: true, type: 'module' }))
+    execNpmSync(['install', '--ignore-scripts', '--no-audit', '--no-fund', '--prefer-offline', '--legacy-peer-deps', tarball], {
+      cwd: dir,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    })
+    await spec.smokeTest(dir, tarball)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+}
+
+function emitSelfContainedDeclarations(entryPoints, packageRoot, allowedExternalTypes) {
+  const configuration = ts.readConfigFile(join(REPO_ROOT, 'tsconfig.base.json'), ts.sys.readFile)
+  if (configuration.error) throw new Error(ts.flattenDiagnosticMessageText(configuration.error.messageText, '\n'))
+  const parsed = ts.parseJsonConfigFileContent(configuration.config, ts.sys, REPO_ROOT)
+  const out = join(packageRoot, 'types')
+  const options = {
+    ...parsed.options,
+    rootDir: REPO_ROOT,
+    outDir: out,
+    types: ['node'],
+    noEmit: false,
+    declaration: true,
+    declarationMap: false,
+    sourceMap: false,
+    emitDeclarationOnly: true,
+    noEmitOnError: true,
+  }
+  const compiler = ts.createProgram([...entryPoints], options)
+  const diagnostics = [...parsed.errors, ...ts.getPreEmitDiagnostics(compiler)]
+  if (diagnostics.length) {
+    throw new Error(ts.formatDiagnosticsWithColorAndContext(diagnostics, {
+      getCurrentDirectory: () => REPO_ROOT,
+      getCanonicalFileName: name => name,
+      getNewLine: () => '\n',
+    }))
+  }
+  const allowedTypeSet = new Set(allowedExternalTypes)
+  const files = new Map()
+  const inputs = new Set()
+  const result = compiler.emit(undefined, (path, content, _bom, _error, sourceFiles) => {
+    if (!path.endsWith('.d.ts')) return
+    for (const file of sourceFiles ?? []) {
+      inputs.add(relative(REPO_ROOT, file.fileName).replaceAll('\\', '/'))
+    }
+    const rewritten = content.replace(/(['"])(@chronolog\/[^'"]+|chronolog-db)\1/gu, (_match, quote, name) => {
+      const sourcePath = parsed.options.paths?.[name]?.[0]
+      assert(sourcePath, `Missing declaration alias for "${name}"`)
+      const destination = join(out, sourcePath.replace(/\.ts$/u, '.js'))
+      let local = relative(dirname(path), destination).replaceAll('\\', '/')
+      if (!local.startsWith('.')) local = `./${local}`
+      return `${quote}${local}${quote}`
+    })
+    const imports = ts.preProcessFile(rewritten, true).importedFiles.map(value => value.fileName)
+    assert(
+      imports.every(name => name.startsWith('.') || allowedTypeSet.has(name)),
+      `Declarations must be self-contained: ${relative(REPO_ROOT, path)} -> ${imports.join(', ')}`,
+    )
+    files.set(relative(packageRoot, path).replaceAll('\\', '/'), rewritten)
+  })
+  if (result.emitSkipped || result.diagnostics.length) {
+    throw new Error(ts.formatDiagnosticsWithColorAndContext(result.diagnostics, {
+      getCurrentDirectory: () => REPO_ROOT,
+      getCanonicalFileName: name => name,
+      getNewLine: () => '\n',
+    }) || 'Declaration emit failed')
+  }
+  return { files, inputs: [...inputs] }
+}

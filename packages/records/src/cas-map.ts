@@ -60,12 +60,18 @@ function positionOf(key: string): string {
 }
 const byKey = <T extends readonly [string, ...unknown[]]>(a: T, b: T): number => a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0
 
+const CAS_MISSING_NODE_BRAND = Symbol.for('chronolog.CasMissingNodeError')
+
 /** A CAS node a synchronous read needs is not in RAM. `hydrateCasRead` loads it and retries. */
 export class CasMissingNodeError extends Error {
   readonly code = 'CAS_MISSING_NODE'
+  readonly [CAS_MISSING_NODE_BRAND] = true
   constructor(readonly hash: string, readonly partition: CasPartition | 'any') {
     super(`CAS_MISSING_NODE: ${hash}`)
     this.name = 'CasMissingNodeError'
+  }
+  static override [Symbol.hasInstance](value: unknown): boolean {
+    return typeof value === 'object' && value !== null && (CAS_MISSING_NODE_BRAND in value || Object.prototype.isPrototypeOf.call(CasMissingNodeError.prototype, value))
   }
 }
 

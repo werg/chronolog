@@ -14,12 +14,20 @@ import {
 
 export const WASM_BUILTIN_ID = 'wasm@1'
 
+const FUEL_EXHAUSTED_BRAND = Symbol.for('chronolog.FuelExhaustedError')
+const REDUCER_STUCK_BRAND = Symbol.for('chronolog.ReducerStuckError')
+const WASM_STACK_EXHAUSTED_BRAND = Symbol.for('chronolog.WasmStackExhaustedError')
+
 /** Thrown by `FuelMeter.charge` once the per-call deterministic budget is spent. */
 export class FuelExhaustedError extends Error {
   readonly code = 'FUEL_EXHAUSTED' as const
+  readonly [FUEL_EXHAUSTED_BRAND] = true
   constructor() {
     super('FUEL_EXHAUSTED')
     this.name = 'FuelExhaustedError'
+  }
+  static override [Symbol.hasInstance](value: unknown): boolean {
+    return typeof value === 'object' && value !== null && (FUEL_EXHAUSTED_BRAND in value || Object.prototype.isPrototypeOf.call(FuelExhaustedError.prototype, value))
   }
 }
 
@@ -135,9 +143,13 @@ export const UNMETERED_FUEL = Number.MAX_SAFE_INTEGER
  */
 export class ReducerStuckError extends Error {
   readonly code = 'REDUCER_STUCK' as const
+  readonly [REDUCER_STUCK_BRAND] = true
   constructor() {
     super('REDUCER_STUCK')
     this.name = 'ReducerStuckError'
+  }
+  static override [Symbol.hasInstance](value: unknown): boolean {
+    return typeof value === 'object' && value !== null && (REDUCER_STUCK_BRAND in value || Object.prototype.isPrototypeOf.call(ReducerStuckError.prototype, value))
   }
 }
 
@@ -147,9 +159,13 @@ export class ReducerStuckError extends Error {
  */
 export class WasmStackExhaustedError extends Error {
   readonly code = 'STACK_EXHAUSTED' as const
+  readonly [WASM_STACK_EXHAUSTED_BRAND] = true
   constructor() {
     super('WASM_STACK_EXHAUSTED')
     this.name = 'WasmStackExhaustedError'
+  }
+  static override [Symbol.hasInstance](value: unknown): boolean {
+    return typeof value === 'object' && value !== null && (WASM_STACK_EXHAUSTED_BRAND in value || Object.prototype.isPrototypeOf.call(WasmStackExhaustedError.prototype, value))
   }
 }
 

@@ -76,6 +76,9 @@
       "@chronolog/materializer/protocol-artifacts": [
         "packages/materializer/src/protocol-artifacts.generated.ts"
       ],
+      "@chronolog/materializer/reducer-types": [
+        "packages/materializer/src/reducer-types.ts"
+      ],
       "chronolog-db": [
         "packages/sqlite-cas/src/index.ts"
       ],
@@ -172,8 +175,17 @@
       "@chronolog/peer-session/settlement": [
         "packages/peer-session/src/settlement.ts"
       ],
+      "@chronolog/peer-session/reducer-types": [
+        "packages/peer-session/src/reducer-types.ts"
+      ],
+      "@chronolog/peer-session/testing": [
+        "packages/peer-session/src/testing.ts"
+      ],
       "@chronolog/pack": [
         "packages/pack/src/index.ts"
+      ],
+      "@chronolog/pack/reducer-types": [
+        "packages/pack/src/reducer-types.ts"
       ],
       "@chronolog/verify": [
         "packages/verify/src/index.ts"

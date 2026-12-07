@@ -272,16 +272,16 @@ describe('upgrade primitives', () => {
       expect(oldSession.topic('counter')).toBe(1)
 
       // Non-admin cannot change minClientVersion.
-      const nonAdminSet = await (await oldSession.setMinClientVersion('0.2.0')).materialized()
+      const nonAdminSet = await (await oldSession.setMinClientVersion('99.0.0')).materialized()
       expect(nonAdminSet.outcome).toBe('rejected')
 
       // Admin bumps minClientVersion above CHRONOLOG_VERSION -> admin sees recommendation too.
-      const bumped = await (await adminSession.setMinClientVersion('0.2.0')).materialized()
+      const bumped = await (await adminSession.setMinClientVersion('99.0.0')).materialized()
       expect(bumped.outcome).toBe('accepted')
-      expect(adminSession.minClientVersion()).toBe('0.2.0')
+      expect(adminSession.minClientVersion()).toBe('99.0.0')
       expect(adminSession.status.clientUpgradeRecommended).toEqual({
         current: CHRONOLOG_VERSION,
-        minimum: '0.2.0',
+        minimum: '99.0.0',
       })
 
       const wideVersion = '9007199254740993.0.0'

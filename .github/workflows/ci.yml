@@ -52,13 +52,17 @@ jobs:
       - run: pnpm verify:formal --skip-crypto --skip-lean --json artifacts/formal-js-summary.json
       - run: pnpm test:coverage --no-file-parallelism
       - run: pnpm build
-      - name: Verify public signal, authority, and session artifacts
+      - name: Verify public signal, authority, pack, standalone, and session artifacts
         run: |
           pnpm package:signals
           pnpm test:signals-package
           pnpm package:authority
           pnpm package:session
           node tools/package-peer-session.mjs --no-native-rtc --output artifacts/peer-session-relay
+          pnpm package:pack
+          pnpm package:consensus-engines
+          node tools/package-standalone.mjs --all --output artifacts/standalone
+          node tools/test-external-dx.mjs --standalone-dir artifacts/standalone --session-dir artifacts/peer-session --pack-dir artifacts/pack
       - uses: actions/upload-artifact@v6
         if: always()
         with:

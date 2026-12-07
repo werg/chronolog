@@ -31,14 +31,35 @@ jobs:
           BEFORE: ${{ github.event.before }}
         run: |
           set -euo pipefail
-          manifest=packages/peer-session/package.json
-          # A branch rewrite can leave the prior commit outside the checkout history.
-          if ! git cat-file -e "$BEFORE:$manifest" 2>/dev/null; then
-            git fetch --no-tags --depth=1 origin "$BEFORE"
-          fi
-          old=$(git show "$BEFORE:$manifest" | jq -er .version)
-          new=$(jq -er .version "$manifest")
-          if [[ "$old" != "$new" ]]; then echo 'changed=true' >> "$GITHUB_OUTPUT"; fi
+          manifests=(
+            package.json
+            packages/peer-session/package.json
+            packages/pack/package.json
+            packages/authority/package.json
+            packages/signals/package.json
+            packages/protocol/package.json
+            packages/crypto/package.json
+            packages/records/package.json
+            packages/prolly/package.json
+            packages/datalog/package.json
+            packages/kernel/package.json
+            packages/sqlite-cas/package.json
+            packages/materializer/package.json
+            packages/derivations/package.json
+          )
+          changed=false
+          for manifest in "${manifests[@]}"; do
+            if ! git cat-file -e "$BEFORE:$manifest" 2>/dev/null; then
+              git fetch --no-tags --depth=1 origin "$BEFORE" || true
+            fi
+            old=$(git show "$BEFORE:$manifest" 2>/dev/null | jq -er .version || echo "")
+            new=$(jq -er .version "$manifest")
+            if [[ "$old" != "$new" ]]; then
+              changed=true
+              break
+            fi
+          done
+          if [[ "$changed" == true ]]; then echo 'changed=true' >> "$GITHUB_OUTPUT"; fi
 
   portable-evidence:
     needs: release-plan
@@ -70,26 +91,29 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile --ignore-scripts
       - run: pnpm test:fast
-      - run: pnpm package:signals
-      - run: pnpm test:signals-package
-      - run: pnpm package:authority
-      - run: pnpm package:pack
-      - name: Package universal and relay-only peer-session profiles
+      - name: Package all external npm distributions
         shell: bash
         env:
           RELEASE: ${{ needs.release-plan.outputs.publish }}
         run: |
           flags=()
-          if [[ "$RELEASE" == true ]]; then flags+=(--release); fi
+          if [[ "$RELEASE" == true || "$GITHUB_REF" == refs/tags/v* ]]; then flags+=(--release); fi
+          node tools/package-signals.mjs "${flags[@]}" --output artifacts/signals
+          pnpm test:signals-package
+          node tools/package-authority.mjs "${flags[@]}" --output artifacts/authority
+          node tools/package-pack.mjs "${flags[@]}" --output artifacts/pack
+          node tools/package-consensus-engines.mjs "${flags[@]}" --output artifacts/consensus-engines
+          node tools/package-standalone.mjs --all "${flags[@]}" --output artifacts/standalone
           node tools/package-peer-session.mjs "${flags[@]}" --output artifacts/peer-session
           node tools/package-peer-session.mjs --no-native-rtc --output artifacts/peer-session-relay
-      - name: Verify standard peer-session archive
+      - name: Verify standard peer-session archive and external DX combo
         if: ${{ matrix.id == 'linux-x64-gnu' }}
         shell: bash
         run: |
           archives=(artifacts/peer-session/chronolog-peer-session-*.tgz)
           test "${#archives[@]}" -eq 1
           node tools/test-peer-session-package.mjs --artifact "${archives[0]}" --output "$RUNNER_TEMP/peer-session-check"
+          node tools/test-external-dx.mjs --standalone-dir artifacts/standalone --session-dir artifacts/peer-session --pack-dir artifacts/pack
       - uses: actions/attest-build-provenance@v3
         with:
           subject-path: |
@@ -98,6 +122,8 @@ jobs:
             artifacts/authority/*.tgz
             artifacts/pack/*.tgz
             artifacts/signals/*.tgz
+            artifacts/consensus-engines/*.tgz
+            artifacts/standalone/*/*.tgz
       - uses: actions/upload-artifact@v6
         with:
           name: release-evidence-${{ matrix.id }}-${{ github.sha }}
@@ -108,15 +134,21 @@ jobs:
             artifacts/pack/*.tgz
             artifacts/signals/*.tgz
             artifacts/signals/*.consumer.json
+            artifacts/consensus-engines/*.tgz
+            artifacts/standalone/*/*.tgz
           if-no-files-found: error
           retention-days: 90
 
-  publish-peer-session:
+  publish-packages:
     needs: [release-plan, portable-evidence]
-    if: needs.release-plan.outputs.publish == 'true' && github.repository == 'werg/chronolog'
+    if: (needs.release-plan.outputs.publish == 'true' || startsWith(github.ref, 'refs/tags/v')) && github.repository == 'werg/chronolog'
     outputs:
-      version: ${{ steps.publish.outputs.version }}
-      integrity: ${{ steps.publish.outputs.integrity }}
+      peer_session_version: ${{ steps.publish.outputs.peer_session_version }}
+      peer_session_integrity: ${{ steps.publish.outputs.peer_session_integrity }}
+      pack_version: ${{ steps.publish.outputs.pack_version }}
+      prolly_version: ${{ steps.publish.outputs.prolly_version }}
+      datalog_version: ${{ steps.publish.outputs.datalog_version }}
+      db_version: ${{ steps.publish.outputs.db_version }}
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -130,54 +162,108 @@ jobs:
         with:
           name: release-evidence-linux-x64-gnu-${{ github.sha }}
           path: evidence
-      - name: Publish tested archive using GitHub OIDC
+      - name: Publish tested archives using GitHub OIDC
         id: publish
         shell: bash
         run: |
           set -euo pipefail
           shopt -s nullglob
-          archives=(evidence/peer-session/chronolog-peer-session-*.tgz)
-          test "${#archives[@]}" -eq 1
-          archive="${archives[0]}"
-          tar -xOzf "$archive" package/provenance.json | jq -e --arg sha "$GITHUB_SHA" '.source == $sha and .dirty == false'
-          tar -xOzf "$archive" package/package.json | jq -e '.name == "@chronolog/peer-session" and .repository.url == "git+https://github.com/werg/chronolog.git"'
           npm install --global npm@11.15.0 --ignore-scripts --registry=https://registry.npmjs.org
-          version=$(tar -xOzf "$archive" package/package.json | jq -er .version)
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-          integrity="sha512-$(openssl dgst -sha512 -binary "$archive" | openssl base64 -A)"
-          echo "integrity=$integrity" >> "$GITHUB_OUTPUT"
-          # A retried job may already have published these exact bytes.
-          url="https://registry.npmjs.org/@chronolog%2fpeer-session/$version"
-          status=$(curl --silent --show-error --retry 3 --output existing.json --write-out '%{http_code}' "$url")
-          case "$status" in
-            200)
-              jq -e --arg integrity "$integrity" '.dist.integrity == $integrity' existing.json
-              ;;
-            404)
-              flags=()
-              if [[ "$version" == *-* ]]; then flags+=(--tag next); fi
-              npm publish "$archive" --access public "${flags[@]}" --registry=https://registry.npmjs.org
-              ;;
-            *) echo "Unexpected registry status $status"; exit 1 ;;
-          esac
+
+          publish_archive() {
+            local archive="$1"
+            tar -xOzf "$archive" package/provenance.json | jq -e --arg sha "$GITHUB_SHA" '.source == $sha and .dirty == false' >/dev/null
+            tar -xOzf "$archive" package/package.json | jq -e '.repository.url == "git+https://github.com/werg/chronolog.git"' >/dev/null
+            local name version integrity encoded url status
+            name=$(tar -xOzf "$archive" package/package.json | jq -er .name)
+            version=$(tar -xOzf "$archive" package/package.json | jq -er .version)
+            integrity="sha512-$(openssl dgst -sha512 -binary "$archive" | openssl base64 -A)"
+            encoded="${name//\//%2f}"
+            url="https://registry.npmjs.org/${encoded}/${version}"
+            status=$(curl --silent --show-error --retry 3 --output existing.json --write-out '%{http_code}' "$url")
+            case "$status" in
+              200)
+                echo "Already published: ${name}@${version} (verifying integrity)"
+                jq -e --arg integrity "$integrity" '.dist.integrity == $integrity' existing.json >/dev/null
+                ;;
+              404)
+                local flags=()
+                if [[ "$version" == *-* ]]; then flags+=(--tag next); fi
+                echo "Publishing ${name}@${version}"
+                if ! npm publish "$archive" --access public "${flags[@]}" --registry=https://registry.npmjs.org; then
+                  echo "::error::Failed to publish ${name}@${version} via OIDC. If this package is brand-new on npm, run 'node tools/bootstrap-npm.mjs' once from a logged-in npm account and attach Trusted Publisher (werg/chronolog -> release.yml) on npmjs.com."
+                  exit 1
+                fi
+                ;;
+              *)
+                echo "Unexpected registry status $status for ${name}@${version}"
+                exit 1
+                ;;
+            esac
+
+            case "$name" in
+              "@chronolog/peer-session")
+                echo "peer_session_version=$version" >> "$GITHUB_OUTPUT"
+                echo "peer_session_integrity=$integrity" >> "$GITHUB_OUTPUT"
+                ;;
+              "@chronolog/pack")
+                echo "pack_version=$version" >> "$GITHUB_OUTPUT"
+                ;;
+              "@chronolog/prolly")
+                echo "prolly_version=$version" >> "$GITHUB_OUTPUT"
+                ;;
+              "@chronolog/datalog")
+                echo "datalog_version=$version" >> "$GITHUB_OUTPUT"
+                ;;
+              "chronolog-db")
+                echo "db_version=$version" >> "$GITHUB_OUTPUT"
+                ;;
+            esac
+          }
+
+          # Publish @chronolog/peer-session first so existing releases are never blocked by
+          # newly bootstrapped packages, then publish the standalone building blocks & CLI.
+          for pattern in \
+            'evidence/peer-session/chronolog-peer-session-*.tgz' \
+            'evidence/standalone/protocol/*.tgz' \
+            'evidence/standalone/crypto/*.tgz' \
+            'evidence/standalone/records/*.tgz' \
+            'evidence/standalone/prolly/*.tgz' \
+            'evidence/standalone/datalog/*.tgz' \
+            'evidence/standalone/kernel/*.tgz' \
+            'evidence/signals/chronolog-signals-*.tgz' \
+            'evidence/authority/chronolog-authority-*.tgz' \
+            'evidence/consensus-engines/chronolog-consensus-engines-*.tgz' \
+            'evidence/standalone/sqlite-cas/*.tgz' \
+            'evidence/standalone/materializer/*.tgz' \
+            'evidence/standalone/derivations/*.tgz' \
+            'evidence/pack/chronolog-pack-*.tgz'; do
+            matches=($pattern)
+            test "${#matches[@]}" -eq 1
+            publish_archive "${matches[0]}"
+          done
 
   verify-registry:
-    needs: publish-peer-session
+    needs: publish-packages
     runs-on: ubuntu-24.04
     permissions: {}
     env:
-      PUBLISHED_VERSION: ${{ needs.publish-peer-session.outputs.version }}
-      EXPECTED_INTEGRITY: ${{ needs.publish-peer-session.outputs.integrity }}
+      PEER_SESSION_VERSION: ${{ needs.publish-packages.outputs.peer_session_version }}
+      EXPECTED_INTEGRITY: ${{ needs.publish-packages.outputs.peer_session_integrity }}
+      PACK_VERSION: ${{ needs.publish-packages.outputs.pack_version }}
+      PROLLY_VERSION: ${{ needs.publish-packages.outputs.prolly_version }}
+      DATALOG_VERSION: ${{ needs.publish-packages.outputs.datalog_version }}
+      DB_VERSION: ${{ needs.publish-packages.outputs.db_version }}
     steps:
       - uses: actions/setup-node@v6
         with:
           node-version: 24
           package-manager-cache: false
-      - name: Install exact published version from the public registry
+      - name: Install published packages from public registry and run consumer checks
         working-directory: ${{ runner.temp }}
         run: |
           set -euo pipefail
-          spec="@chronolog/peer-session@$PUBLISHED_VERSION"
+          spec="@chronolog/peer-session@$PEER_SESSION_VERSION"
           for delay in 1 2 4 8 16; do
             if integrity=$(npm view "$spec" dist.integrity --prefer-online --registry=https://registry.npmjs.org); then
               break
@@ -185,10 +271,32 @@ jobs:
             sleep "$delay"
           done
           test "$integrity" = "$EXPECTED_INTEGRITY"
+
           mkdir consumer
           cd consumer
           npm init -y
-          npm install --registry=https://registry.npmjs.org "@chronolog/peer-session@$PUBLISHED_VERSION" @number0/iroh@1.2.0
+          npm install --registry=https://registry.npmjs.org \
+            "@chronolog/peer-session@$PEER_SESSION_VERSION" \
+            "@chronolog/pack@$PACK_VERSION" \
+            @number0/iroh@1.2.0
           node node_modules/@chronolog/peer-session/examples/reducer.mjs
           node node_modules/@chronolog/peer-session/examples/reservations.mjs
           node node_modules/@chronolog/peer-session/examples/admission-trace.mjs
+          npx chronolog --help >/dev/null
+
+          mkdir a-la-carte
+          cd a-la-carte
+          npm init -y
+          npm install --registry=https://registry.npmjs.org \
+            "@chronolog/prolly@$PROLLY_VERSION" \
+            "@chronolog/datalog@$DATALOG_VERSION" \
+            "chronolog-db@$DB_VERSION"
+          node --input-type=module -e '
+            import assert from "node:assert/strict"
+            import { buildProllyTree } from "@chronolog/prolly"
+            import { loadAuthorityJetModule } from "@chronolog/datalog"
+            import { createSqliteCasDriver } from "chronolog-db"
+            assert.equal(typeof buildProllyTree, "function")
+            assert.ok((await loadAuthorityJetModule()) instanceof WebAssembly.Module)
+            assert.ok((await createSqliteCasDriver()).builtinId.startsWith("sqlite-cas@"))
+          '

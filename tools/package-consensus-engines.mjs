@@ -42,11 +42,16 @@ await writeFile(join(output, 'README.md'), await readFile(join(root, 'docs/CONSE
 await writeFile(join(output, 'LICENSE'), await readFile(join(root, 'LICENSE')))
 await writeFile(join(output, 'THIRD_PARTY_NOTICES.txt'), await cargoNotices(root, 'protocols/Cargo.toml', 'wasm32-wasip1'))
 files.push('README.md', 'LICENSE', 'THIRD_PARTY_NOTICES.txt')
+const release = args.includes('--release')
+if (release && args.includes('--allow-dirty')) throw new Error('Release archives require a clean tree')
 const suffix = source.slice(0, 8) + (changed ? '-dirty' : '')
-const version = JSON.parse(await readFile(join(root, 'package.json'), 'utf8')).version + '-g' + suffix
+const baseVersion = JSON.parse(await readFile(join(root, 'package.json'), 'utf8')).version
+const version = release ? baseVersion : baseVersion + '-g' + suffix
 await writeFile(join(output, 'package.json'), JSON.stringify({
   name: '@chronolog/consensus-engines', version, type: 'module', license: 'MIT',
   description: 'Optional pinned Rust Raft and BFT WebAssembly engines for Chronolog',
+  repository: { type: 'git', url: 'git+https://github.com/werg/chronolog.git', directory: 'protocols' },
+  publishConfig: { access: 'public' },
   exports: { './engine.wasm': './engine.wasm', ...Object.fromEntries(['raft', 'bft'].map(name => [`./${name}.manifest.json`, `./${name}.manifest.json`])) },
   files: [...files, 'provenance.json'],
 }, null, 2) + '\n')

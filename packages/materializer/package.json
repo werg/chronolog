@@ -1,6 +1,6 @@
 {
   "name": "@chronolog/materializer",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "exports": {
@@ -13,7 +13,9 @@
     "./native-protocol": "./src/native-protocol.ts",
     "./protocol-step-controller": "./src/protocol-step-controller.ts",
     "./protocol-step-journal": "./src/protocol-step-journal.ts",
-    "./protocol-artifacts": "./src/protocol-artifacts.generated.ts"
+    "./protocol-artifacts": "./src/protocol-artifacts.generated.ts",
+    "./reducer-types": "./src/reducer-types.ts",
+    "./reducer-env": "./reducer-env.d.ts"
   },
   "dependencies": {
     "@chronolog/authority": "workspace:*",
