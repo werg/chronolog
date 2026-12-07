@@ -786,6 +786,29 @@ export function computeGenesisLogId(genesis: Omit<DomainLogGenesis, 'logId'> | D
 }
 
 /**
+ * Check a service's proof of a group epoch (`proveGroupEpoch`) as a thin client: the root is bound
+ * to the log by a statement its sequencer signed, and the epoch's key commitment and pseudonyms are
+ * in the tree under it. Returns what the log lists for the epoch; throws if any step fails.
+ */
+export function verifyGroupEpochProof(
+  genesis: DomainLogGenesis,
+  group: string,
+  epoch: number,
+  bundle: { readonly authorityStatement: DomainSettlementStatement; readonly authorityRoot: string; readonly proof: ProllyProof },
+): { readonly keyCommitment: string; readonly pseudonyms: readonly string[] } {
+  const { authorityStatement, authorityRoot, proof } = bundle
+  if (!verifyAuthorityBinding(genesis, authorityStatement, authorityRoot)) throw new Error('GROUP_EPOCH_PROOF_UNBOUND')
+  const lookupKey = groupEpochLookupKey(group, epoch)
+  const verified = verifyProllyProof(authorityRoot, proof, { expectedKey: lookupKey, expectedDomain: 'authority:can' })
+  if (!verified.valid || proof.kind !== 'inclusion') throw new Error(`GROUP_EPOCH_NOT_ON_LOG:${group}@${epoch}`)
+  const onLog = decodeKernelCbor(proof.value) as { keyCommitment?: unknown; pseudonyms?: unknown }
+  if (typeof onLog.keyCommitment !== 'string' || !Array.isArray(onLog.pseudonyms)) {
+    throw new Error(`GROUP_EPOCH_NOT_ON_LOG:${group}@${epoch}`)
+  }
+  return { keyCommitment: onLog.keyCommitment, pseudonyms: onLog.pseudonyms.filter((h): h is string => typeof h === 'string') }
+}
+
+/**
  * Check that `authorityRoot` is the can-index root named by a statement of this log's authority
  * domain, signed by the genesis sequencer. A thin client checks this before trusting any proof
  * against the root.
@@ -3082,18 +3105,8 @@ export class LogSession {
   async #onLogGroupEpoch(group: string, epoch: number): Promise<{ readonly keyCommitment: string; readonly pseudonyms: readonly string[] }> {
     if (!this.host) throw new Error('SESSION_NO_HOST')
     const genesis = await this.host.genesisOf(this.logId)
-    const { authorityStatement, authorityRoot, proof } = await this.host.proveGroupEpoch(this.logId, group, epoch)
-    if (genesis.logId !== this.logId || !verifyAuthorityBinding(genesis, authorityStatement, authorityRoot)) {
-      throw new Error('GROUP_EPOCH_PROOF_UNBOUND')
-    }
-    const lookupKey = groupEpochLookupKey(group, epoch)
-    const verified = verifyProllyProof(authorityRoot, proof, { expectedKey: lookupKey, expectedDomain: 'authority:can' })
-    if (!verified.valid || proof.kind !== 'inclusion') throw new Error(`GROUP_EPOCH_NOT_ON_LOG:${group}@${epoch}`)
-    const onLog = decodeKernelCbor(proof.value) as { keyCommitment?: unknown; pseudonyms?: unknown }
-    if (typeof onLog.keyCommitment !== 'string' || !Array.isArray(onLog.pseudonyms)) {
-      throw new Error(`GROUP_EPOCH_NOT_ON_LOG:${group}@${epoch}`)
-    }
-    return { keyCommitment: onLog.keyCommitment, pseudonyms: onLog.pseudonyms.filter((h): h is string => typeof h === 'string') }
+    if (genesis.logId !== this.logId || computeGenesisLogId(genesis) !== this.logId) throw new Error('GROUP_EPOCH_PROOF_UNBOUND')
+    return verifyGroupEpochProof(genesis, group, epoch, await this.host.proveGroupEpoch(this.logId, group, epoch))
   }
 
   /**

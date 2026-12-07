@@ -27,9 +27,20 @@ export {
   removeMemberAndRotateGroup,
   reportBadNotice,
   rotateGroupEpoch,
+  // What a page needs beside the service: sessions, keys, groups and thin-client checks
+  LogSession,
+  createPseudonym,
+  generateEpochKey,
+  groupEpoch,
+  sealGroupLockbox,
+  verifyAuthorityBinding,
+  verifyGroupEpochProof,
+  type DomainLogGenesis,
+  type LogPrincipalIdentity,
   type LogServiceApi,
   type LogServiceMethod,
 } from './log-session.js'
+export { signHostRequest, type SignedHostRequest } from './datalog-authority.js'
 
 // ---------------------------------------------------------------------------
 // Wire codec: JSON with tagged bytes, maps, sets, bigints and undefined
