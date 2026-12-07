@@ -338,3 +338,8 @@ export function connectLogService(
   ) as unknown as LogServiceApi
 }
 export { LOG_OWNER_PROTOCOL, connectLogApplication, serveLogApplication, type LogOwnerAccess, type LogOwnerPort, type RemoteLogApplication, type RemoteLogOperation } from './log-owner.js'
+// What a page's Worker or a native owner needs to open a log application session
+export { QuickJsSandbox, seedStandardModules } from '@chronolog/materializer'
+export { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
+export { IndexedDbBytesStore } from '@chronolog/records/indexeddb-browser'
+export { createSqliteCasDriver } from 'chronolog-db'
