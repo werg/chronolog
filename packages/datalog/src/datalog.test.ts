@@ -561,6 +561,62 @@ describe('@chronolog/datalog Reference Interpreter core semantics', () => {
 })
 
 describe('Standard Presets end-to-end validation', () => {
+  it('Preset 1: attestedAdmission checks the issuer of every invite, grant and revocation', () => {
+    const logId = vString('log:issuers')
+    const grant = (hash: string, issuer: string, subject: string, action: string) =>
+      [vString(hash), vString(issuer), vString(subject), vString(action), logId, vInt(0), vInt(5000), logId]
+    const res = evaluateProgram(ATTESTED_ADMISSION_RULES, {
+      enforceIngressProfile: true,
+      facts: {
+        config: [
+          [vString('log_id'), logId],
+          [vString('authority_time'), vInt(1000)],
+        ],
+        resource_item: [[logId]],
+        admitted: [
+          [vString('dev-owner'), vString('owner')],
+          [vString('dev-admin'), vString('admin')],
+          [vString('dev-writer'), vString('writer')],
+        ],
+        invite: [
+          // A writer may not invite anyone; an admin may invite a writer but not an admin.
+          [vString('inv-writer'), vString('dev-writer'), vString('writer'), vInt(5), vInt(5000), logId],
+          [vString('inv-admin-w'), vString('dev-admin'), vString('writer'), vInt(5), vInt(5000), logId],
+          [vString('inv-admin-a'), vString('dev-admin'), vString('admin'), vInt(5), vInt(5000), logId],
+          [vString('inv-owner-a'), vString('dev-owner'), vString('admin'), vInt(5), vInt(5000), logId],
+        ],
+        invite_redemption: [
+          [vString('inv-writer'), vString('dev-x1'), vInt(10), vString('f1')],
+          [vString('inv-admin-w'), vString('dev-x2'), vInt(11), vString('f2')],
+          [vString('inv-admin-a'), vString('dev-x3'), vInt(12), vString('f3')],
+          [vString('inv-owner-a'), vString('dev-x4'), vInt(13), vString('f4')],
+        ],
+        grant: [
+          // Self-issued escalation, attenuated delegation, and an owner grant revoked by a stranger.
+          grant('g-self', 'dev-writer', 'dev-writer', 'admit'),
+          grant('g-attenuated', 'dev-writer', 'dev-guest', 'write'),
+          grant('g-owner', 'dev-owner', 'dev-guest', 'bind'),
+          grant('g-revoked', 'dev-owner', 'dev-guest', 'scope:deploy'),
+        ],
+        revoke: [
+          [vString('g-owner'), vString('dev-writer'), vInt(900)],
+          [vString('g-revoked'), vString('dev-owner'), vInt(900)],
+        ],
+      },
+    })
+    const can = (who: string, action: string) => res.queryCan(vString(who), vString(action), logId).allowed
+
+    expect(can('dev-x1', 'read')).toBe(false)
+    expect(can('dev-x2', 'write')).toBe(true)
+    expect(can('dev-x3', 'admit')).toBe(false)
+    expect(can('dev-x4', 'admit')).toBe(true)
+
+    expect(can('dev-writer', 'admit')).toBe(false)
+    expect(can('dev-guest', 'write')).toBe(true)
+    expect(can('dev-guest', 'bind')).toBe(true)
+    expect(can('dev-guest', 'scope:deploy')).toBe(false)
+  })
+
   it('Preset 1: attestedAdmission (self-admission freshness, roles/scopes/expiry, ranked invites, guardians, rotation-on-removal, subject:device downgrade guard)', () => {
     const logId = vString('log:demo')
     const validAttestPayload = fromJs({ subject: 'device', account: 'acct:alice', nonce: 'n1' })
@@ -607,8 +663,8 @@ describe('Standard Presets end-to-end validation', () => {
         ],
         // Explicit grants & scopes: dev-agent gets admin role via invite, plus active & revoked scopes
         scope_grant: [
-          [vString('sg-ok'), vString('dev-bob-rec'), vString('scope:deploy'), logId, vInt(500), vInt(2000), logId],
-          [vString('sg-rev'), vString('dev-bob-rec'), vString('scope:delete'), logId, vInt(500), vInt(2000), logId],
+          [vString('sg-ok'), vString('dev-alice'), vString('dev-bob-rec'), vString('scope:deploy'), logId, vInt(500), vInt(2000), logId],
+          [vString('sg-rev'), vString('dev-alice'), vString('dev-bob-rec'), vString('scope:delete'), logId, vInt(500), vInt(2000), logId],
         ],
         revoke: [[vString('sg-rev'), vString('dev-alice'), vInt(990)]],
         // Ranked invite (maxUses = 2): dev-agent & dev-inv1 admitted, dev-inv2 exceeds maxUses!
@@ -715,11 +771,23 @@ describe('Standard Presets end-to-end validation', () => {
           [vString('anon-banned'), vString('writer'), vInt(2), logId],
           [vString('anon-admin'), vString('admin'), vInt(3), logId],
         ],
+        admitted: [[vString('owner-1'), vString('owner')]],
         revoked_device: [[vString('anon-banned')]],
-        grant: [[vString('g-bind'), vString('owner-1'), vString('bind'), logId, logId]],
+        grant: [
+          [vString('g-bind'), vString('owner-1'), vString('owner-1'), vString('bind'), logId, logId],
+          [vString('g-self'), vString('anon-1'), vString('anon-1'), vString('admit'), logId, logId],
+          [vString('g-write'), vString('owner-1'), vString('guest'), vString('write'), logId, logId],
+        ],
+        revoke: [[vString('g-write'), vString('anon-1')]],
         seal: [[vString('bind'), logId]],
       },
     })
+    // The owner holds every role-implied capability; open joiners cannot grant themselves more,
+    // and only a grant's issuer or an owner can revoke it.
+    expect(res.queryCan(vString('owner-1'), vString('admit'), logId).allowed).toBe(true)
+    expect(res.queryCan(vString('anon-1'), vString('read'), logId).allowed).toBe(true)
+    expect(res.queryCan(vString('anon-1'), vString('admit'), logId).allowed).toBe(false)
+    expect(res.queryCan(vString('guest'), vString('write'), logId).allowed).toBe(true)
     expect(res.queryCan(vString('anon-1'), vString('write'), logId).allowed).toBe(true)
     expect(res.queryCan(vString('anon-banned'), vString('write'), logId).allowed).toBe(false)
     expect(res.queryCan(vString('anon-admin'), vString('write'), logId).allowed).toBe(false)

@@ -2,6 +2,7 @@ import { utf8 } from '@chronolog/canonical'
 
 import type { BodyLiteral, DatalogProgram } from './parser.js'
 import { parseProgram } from './parser.js'
+import { STANDARD_PRESETS } from './presets.js'
 import type { CostSchedule, UsageVector } from './reference.js'
 import {
   DEFAULT_COST_SCHEDULE,
@@ -79,17 +80,19 @@ settled(StmtId, Contract, Epoch, Height) :-
   count(Signer : statement_sig(StmtId, Contract, Epoch, Height, Signer), committee(Contract, Epoch, Signer)) >= Thr.
 `
 
-/** Ruleset identifiers that are statically compiled into the pure-WASM authority jet. */
-export const JETTED_RULESET_IDS: ReadonlySet<string> = new Set([
-  'standard-authority-jet',
-  'attestedAdmission',
-  'openAdmission',
-  'multisigAdmission',
-  'settlementAndHistory',
-  'publishingAndBuilders',
-  'fuelAndNotifications',
-  'paranoidAxes',
+/**
+ * Rulesets a Worker-tier service may evaluate, by identifier, with the exact source bundled for
+ * each. Only `standard-authority-jet` runs inside the pure-WASM jet; the standard presets run in
+ * the bundled reference and SQL evaluators. A program is accepted under an identifier only when its
+ * source is the bundled source, so a modified ruleset can never borrow a standard name.
+ */
+export const BUNDLED_RULESET_SOURCES: ReadonlyMap<string, string> = new Map<string, string>([
+  ['standard-authority-jet', STANDARD_JET_AUTHORITY_RULES],
+  ...Object.entries(STANDARD_PRESETS),
 ])
+
+/** Identifiers of the bundled rulesets (see `BUNDLED_RULESET_SOURCES`). */
+export const JETTED_RULESET_IDS: ReadonlySet<string> = new Set(BUNDLED_RULESET_SOURCES.keys())
 
 export type ExecutionTier = 'node' | 'worker'
 
@@ -174,17 +177,15 @@ export function assertWorkerRulesetSupported(options: WorkerRulesetGuardOptions)
         options.rulesetId,
       )
     }
-    // Verify the custom program is actually the standard jetted ruleset if a custom source was passed.
-    if (typeof options.program === 'string' && options.rulesetId === 'standard-authority-jet') {
-      const normalizedCustom = options.program.trim()
-      const normalizedStd = STANDARD_JET_AUTHORITY_RULES.trim()
-      if (normalizedCustom !== normalizedStd) {
-        throw new UnsupportedRulesetOnWorkerError(
-          'custom-ruleset',
-          'Cloudflare Worker tier refuses modified custom ruleset source that diverges from the bundled Ascent jet.',
-          options.rulesetId,
-        )
-      }
+    // The program must be the bundled source of the ruleset it names.
+    const bundled = BUNDLED_RULESET_SOURCES.get(options.rulesetId)!
+    // A parsed program carries no source to compare, so the Worker tier takes named rulesets as text.
+    if (typeof options.program !== 'string' || options.program.trim() !== bundled.trim()) {
+      throw new UnsupportedRulesetOnWorkerError(
+        'custom-ruleset',
+        `Cloudflare Worker tier refuses a program named '${options.rulesetId}' whose source differs from the bundled ruleset.`,
+        options.rulesetId,
+      )
     }
   } else if (options.rulesetId !== undefined && !JETTED_RULESET_IDS.has(options.rulesetId)) {
     throw new UnsupportedRulesetOnWorkerError(

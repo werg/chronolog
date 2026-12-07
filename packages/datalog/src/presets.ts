@@ -21,11 +21,12 @@ relation resource_item(Resource) base;
 relation trust_axis_target(Axis) base;
 
 relation revoked_device(Device) base proof_key(hash-keyed: Device);
+relation admitted(Device, Role) base proof_key(hash-keyed: Device);
 relation join_attestation(Device, Account, Issuer, Payload, IssuedAt, Expires, TargetLog) base;
 relation device_attestation_record(Device, Account, AttestRec) base;
 
 relation grant(GrantHash, Issuer, Subject, Action, Resource, From, Until, TargetLog) base;
-relation scope_grant(GrantHash, Subject, Scope, Resource, From, Until, TargetLog) base;
+relation scope_grant(GrantHash, Issuer, Subject, Scope, Resource, From, Until, TargetLog) base;
 relation revoke(GrantHash, Revoker, RevokedAt) base proof_key(hash-keyed: GrantHash);
 
 relation invite(InviteId, Issuer, Role, MaxUses, Expires, TargetLog) base;
@@ -45,6 +46,13 @@ relation group_write_attempt(Group, Epoch) base;
 relation self_admitted(Device, Account) derived ingress;
 relation invite_admitted(Device, Role, InviteId, Rank) derived ingress;
 relation recovered_device(Device, Account) derived ingress;
+relation account_role_known(Account) derived ingress;
+relation direct_role(Device, Role) derived ingress;
+relation issuer_role(Device, Role) derived ingress;
+relation issuer_can(Device, Action) derived ingress;
+relation invite_authorized(InviteId) derived ingress;
+relation grant_authorized(GrantHash) derived ingress;
+relation valid_revoke(GrantHash) derived ingress;
 relation member_role(Device, Role) derived ingress;
 relation effective_role(Device, Role) derived ingress;
 relation active_grant(GrantHash, Subject, Action, Resource) derived ingress;
@@ -83,6 +91,7 @@ self_admitted(Device, Account) :-
 // 2. Invites with deterministic ordered rank for maxUses
 invite_admitted(Device, Role, InviteId, Rank) :-
   invite(InviteId, _Issuer, Role, MaxUses, Expires, TargetLog),
+  invite_authorized(InviteId),
   config("log_id", LogId),
   TargetLog == LogId,
   invite_redemption(InviteId, Device, Pos, FactId),
@@ -101,14 +110,52 @@ recovered_device(NewDevice, Account) :-
   not revoked_device(NewDevice),
   count(G : recovery_approval(Account, NewDevice, G), guardian(Account, G), not revoked_device(G)) >= Threshold.
 
-// 4. Member role derivation + recursive hierarchy
-member_role(Device, Role) :-
+// 4. Member role derivation + recursive hierarchy.
+// Direct roles come from sequenced admissions, self-admission (the account's on-log role, or the
+// log's default self-admission role when the account has none) and recovery. Issuer authority for
+// invites, grants and revocations rests on direct roles only, so a delegated capability can never
+// mint a stronger one and the rank aggregate over redemptions stays outside any recursion.
+account_role_known(Account) :- account_role(Account, _).
+
+direct_role(Device, Role) :- admitted(Device, Role).
+
+direct_role(Device, Role) :-
   self_admitted(Device, Account),
   account_role(Account, Role).
 
-member_role(Device, Role) :-
+direct_role(Device, Role) :-
+  self_admitted(Device, Account),
+  not account_role_known(Account),
+  config("default_self_admit_role", Role).
+
+direct_role(Device, Role) :-
   recovered_device(Device, Account),
   account_role(Account, Role).
+
+issuer_role(Device, Role) :-
+  direct_role(Device, Role),
+  not revoked_device(Device).
+
+issuer_role(Device, ChildRole) :-
+  issuer_role(Device, ParentRole),
+  role_implies(ParentRole, ChildRole).
+
+issuer_can(Device, Action) :-
+  issuer_role(Device, Role),
+  role_capability(Role, Action).
+
+// Members who may admit can invite writers and readers; only owners ("admin") invite admins.
+invite_authorized(InviteId) :-
+  invite(InviteId, Issuer, Role, _, _, _),
+  issuer_can(Issuer, "admit"),
+  Role != "owner",
+  Role != "admin".
+
+invite_authorized(InviteId) :-
+  invite(InviteId, Issuer, _, _, _, _),
+  issuer_can(Issuer, "admin").
+
+member_role(Device, Role) :- direct_role(Device, Role).
 
 member_role(Device, Role) :-
   invite_admitted(Device, Role, _, _).
@@ -121,25 +168,53 @@ effective_role(Device, ChildRole) :-
   effective_role(Device, ParentRole),
   role_implies(ParentRole, ChildRole).
 
-// 5. Explicit grants and scoped grants with expiry, logTargets, and hash-keyed revocation
+// 5. Explicit grants and scoped grants with expiry, logTargets, and hash-keyed revocation.
+// A grant counts only when its issuer holds the action itself (attenuation) or is an owner; a
+// scope grant needs an owner. Only the grant's issuer or an owner can revoke it.
+grant_authorized(GrantHash) :-
+  grant(GrantHash, Issuer, _, Action, _, _, _, _),
+  issuer_can(Issuer, Action).
+
+grant_authorized(GrantHash) :-
+  grant(GrantHash, Issuer, _, _, _, _, _, _),
+  issuer_can(Issuer, "admin").
+
+grant_authorized(GrantHash) :-
+  scope_grant(GrantHash, Issuer, _, _, _, _, _, _),
+  issuer_can(Issuer, "admin").
+
+valid_revoke(GrantHash) :-
+  revoke(GrantHash, Revoker, _),
+  grant(GrantHash, Revoker, _, _, _, _, _, _).
+
+valid_revoke(GrantHash) :-
+  revoke(GrantHash, Revoker, _),
+  scope_grant(GrantHash, Revoker, _, _, _, _, _, _).
+
+valid_revoke(GrantHash) :-
+  revoke(GrantHash, Revoker, _),
+  issuer_can(Revoker, "admin").
+
 active_grant(GrantHash, Subject, Action, Resource) :-
   grant(GrantHash, _Issuer, Subject, Action, Resource, From, Until, TargetLog),
+  grant_authorized(GrantHash),
   config("log_id", LogId),
   TargetLog == LogId,
   config("authority_time", Now),
   From <= Now,
   Now <= Until,
-  not revoke(GrantHash, _, _),
+  not valid_revoke(GrantHash),
   not revoked_device(Subject).
 
 active_grant(GrantHash, Subject, Scope, Resource) :-
-  scope_grant(GrantHash, Subject, Scope, Resource, From, Until, TargetLog),
+  scope_grant(GrantHash, _Issuer, Subject, Scope, Resource, From, Until, TargetLog),
+  grant_authorized(GrantHash),
   config("log_id", LogId),
   TargetLog == LogId,
   config("authority_time", Now),
   From <= Now,
   Now <= Until,
-  not revoke(GrantHash, _, _),
+  not valid_revoke(GrantHash),
   not revoked_device(Subject).
 
 // 6. Rotation-on-removal requirement (lockbox absence for TreeKEM, suite_check for PQ-MLS)
@@ -191,46 +266,86 @@ can(Device, "downgrade_axis", Axis) :-
 export const OPEN_ADMISSION_RULES = `
 // ---------------------------------------------------------------------------
 // Preset 2: openAdmission
-// Zero-OAuth open admission with role capabilities, revocations, and seals.
+// Zero-OAuth open admission: any device may join with one of the log's open roles; sequenced
+// admissions name everyone else (the creator, admins). Grants need an issuer who holds the action
+// or is an owner; only the issuer or an owner can revoke a grant.
 // ---------------------------------------------------------------------------
 
 relation config(Key, Value) base proof_key(hash-keyed: Key);
 relation open_role(Role) base proof_key(hash-keyed: Role);
+relation role_implies(ParentRole, ChildRole) base;
 relation role_capability(Role, Action) base;
+relation admitted(Device, Role) base proof_key(hash-keyed: Device);
 relation open_join(Device, Role, Pos, TargetLog) base;
 relation revoked_device(Device) base proof_key(hash-keyed: Device);
-relation grant(GrantHash, Subject, Action, Resource, TargetLog) base;
+relation grant(GrantHash, Issuer, Subject, Action, Resource, TargetLog) base;
 relation revoke(GrantHash, Revoker) base proof_key(hash-keyed: GrantHash);
 relation seal(Action, Resource) base proof_key(hash-keyed: Action, Resource);
 
+relation direct_role(Device, Role) derived ingress;
 relation member_role(Device, Role) derived ingress;
+relation issuer_can(Device, Action) derived ingress;
+relation grant_authorized(GrantHash) derived ingress;
+relation valid_revoke(GrantHash) derived ingress;
 relation can(Principal, Action, Resource) derived ingress;
 
-role_capability("writer", "write");
-role_capability("writer", "read");
-role_capability("reader", "read");
-role_capability("admin", "bind");
-role_capability("admin", "write");
-role_capability("admin", "read");
+role_implies("owner", "admin");
+role_implies("admin", "writer");
+role_implies("writer", "reader");
 
-member_role(Device, Role) :-
+role_capability("owner", "admin");
+role_capability("admin", "bind");
+role_capability("admin", "admit");
+role_capability("writer", "write");
+role_capability("reader", "read");
+
+direct_role(Device, Role) :- admitted(Device, Role).
+
+direct_role(Device, Role) :-
   open_join(Device, Role, _, TargetLog),
   config("log_id", LogId),
   TargetLog == LogId,
-  open_role(Role),
+  open_role(Role).
+
+member_role(Device, Role) :-
+  direct_role(Device, Role),
   not revoked_device(Device).
 
-can(Device, Action, LogId) :-
+member_role(Device, ChildRole) :-
+  member_role(Device, ParentRole),
+  role_implies(ParentRole, ChildRole).
+
+issuer_can(Device, Action) :-
   member_role(Device, Role),
-  role_capability(Role, Action),
+  role_capability(Role, Action).
+
+grant_authorized(GrantHash) :-
+  grant(GrantHash, Issuer, _, Action, _, _),
+  issuer_can(Issuer, Action).
+
+grant_authorized(GrantHash) :-
+  grant(GrantHash, Issuer, _, _, _, _),
+  issuer_can(Issuer, "admin").
+
+valid_revoke(GrantHash) :-
+  revoke(GrantHash, Revoker),
+  grant(GrantHash, Revoker, _, _, _, _).
+
+valid_revoke(GrantHash) :-
+  revoke(GrantHash, Revoker),
+  issuer_can(Revoker, "admin").
+
+can(Device, Action, LogId) :-
+  issuer_can(Device, Action),
   config("log_id", LogId),
   not seal(Action, LogId).
 
 can(Subject, Action, Resource) :-
-  grant(GrantHash, Subject, Action, Resource, TargetLog),
+  grant(GrantHash, _Issuer, Subject, Action, Resource, TargetLog),
+  grant_authorized(GrantHash),
   config("log_id", LogId),
   TargetLog == LogId,
-  not revoke(GrantHash, _),
+  not valid_revoke(GrantHash),
   not revoked_device(Subject),
   not seal(Action, Resource).
 `
