@@ -332,19 +332,39 @@ export function connectLogService(
      * one). `false`: sessions long-poll `pollSignals` instead.
      */
     readonly webSocket?: false | (new (url: string, protocols?: string | string[]) => WebSocket)
+    /**
+     * How long one call may take before it fails with `LOG_SERVICE_TIMEOUT` (default 60 s; a
+     * long poll gets its wait on top). A dropped connection then fails the sync that made it,
+     * and the next sync tries again, instead of stalling every later one behind it.
+     */
+    readonly timeoutMs?: number
   },
 ): LogServiceApi {
   const base = baseUrl.replace(/\/$/u, '')
   const doFetch = options?.fetch ?? ((input: string, init: RequestInit) => fetch(input, init))
+  const timeoutMs = options?.timeoutMs ?? 60_000
   const call = async (method: LogServiceMethod, args: readonly unknown[]): Promise<unknown> => {
     let trimmed = args.length
     while (trimmed > 0 && args[trimmed - 1] === undefined) trimmed--
-    const response = await doFetch(`${base}/${method}`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: encodeLogWire(args.slice(0, trimmed)),
-    })
-    const text = await response.text()
+    const waitMs = method === 'pollSignals' ? Number((args[0] as { body?: { waitMs?: unknown } } | undefined)?.body?.waitMs ?? 0) : 0
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), timeoutMs + (Number.isFinite(waitMs) && waitMs > 0 ? waitMs : 0))
+    let response: Response
+    let text: string
+    try {
+      response = await doFetch(`${base}/${method}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: encodeLogWire(args.slice(0, trimmed)),
+        signal: controller.signal,
+      })
+      text = await response.text()
+    } catch (err) {
+      if (controller.signal.aborted) throw new Error(`LOG_SERVICE_TIMEOUT: ${method} took over ${timeoutMs} ms`, { cause: err })
+      throw err
+    } finally {
+      clearTimeout(timer)
+    }
     let body: { readonly result?: unknown; readonly error?: string }
     try {
       body = decodeLogWire(text) as typeof body

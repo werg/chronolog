@@ -303,4 +303,12 @@ describe('hosted log service', () => {
     expect(view.statement.from).toBe(0)
     expect(view.statement.to).toBe(0)
   })
+
+  it('fails a call the service never answers with LOG_SERVICE_TIMEOUT, so the next sync can retry', async () => {
+    const hung = (_input: string, init: RequestInit) =>
+      new Promise<Response>((_resolve, reject) => init.signal?.addEventListener('abort', () => reject(new Error('aborted'))))
+    const client = connectLogService('http://service.test/log', { fetch: hung, timeoutMs: 50, webSocket: false })
+    await expect(client.info()).rejects.toThrow('LOG_SERVICE_TIMEOUT')
+  })
 })
+

@@ -1425,7 +1425,11 @@ export class LogApplicationSession {
   async #runSignalLoop(): Promise<void> {
     let ring: string | null = null
     let after = 0
-    let watch = this.session.canWatchSignals
+    const watch = this.session.canWatchSignals
+    // A stream that would not open (offline, a proxy refusing upgrades) is retried after a while;
+    // the loop long-polls meanwhile, so neither signals nor change notices stop
+    let pollUntil = 0
+    let streamFailures = 0
     let failures = 0
     this.#selfDigest ??= sha256Hex(this.publicKeyHex)
     const self = await this.#selfDigest
@@ -1448,7 +1452,7 @@ export class LogApplicationSession {
     }
     while (!this.#closed && (this.#signalSubscribers.size > 0 || (watch && this.#changeWatch))) {
       try {
-        if (watch) {
+        if (watch && Date.now() >= pollUntil) {
           // Pushed by the service until the stream ends; then reconnect from the cursor
           const stop = new AbortController()
           this.#signalWatchStop = stop
@@ -1457,6 +1461,7 @@ export class LogApplicationSession {
               ring = batch.ring
               after = batch.cursor
               failures = 0
+              streamFailures = 0
               // The first batch answers the stream's signed request: it is open
               this.#setPushed(true)
               deliver(batch.signals)
@@ -1475,8 +1480,10 @@ export class LogApplicationSession {
       } catch (err) {
         this.#signalWatchStop = null
         if (this.#closed) break
-        // No pushed stream here: long-poll from now on
-        if ((err as Error | null)?.message === 'SIGNAL_WATCH_UNAVAILABLE') watch = false
+        // No pushed stream now: long-poll, and try the stream again later
+        if ((err as Error | null)?.message === 'SIGNAL_WATCH_UNAVAILABLE') {
+          pollUntil = Date.now() + Math.min(5 * 60_000, 5_000 * 2 ** Math.min(streamFailures++, 6))
+        }
         // Offline or refused (not a reader yet): try again later, less often while it keeps failing
         else await new Promise(resolve => setTimeout(resolve, Math.min(60_000, 2_000 * 2 ** Math.min(failures++, 5))))
       }
