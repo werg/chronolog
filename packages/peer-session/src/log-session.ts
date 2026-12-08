@@ -1191,13 +1191,21 @@ export class LogService {
 
   /** Wall clock that signed requests are checked against (not a log's logical clock). */
   readonly #now: () => number
+  readonly #suspendedAccount: ((logId: string, accountId: string) => boolean) | null
 
   constructor(options?: {
     readonly identity?: LogPrincipalIdentity
     readonly store?: BytesStore
     readonly now?: () => number
+    /**
+     * Accounts this service no longer serves on a log (say, an agent whose grant was revoked):
+     * requests signed by their devices and writes they author are refused at once
+     * (`PRINCIPAL_SUSPENDED`), before an administrator removes them on the log itself.
+     */
+    readonly suspendedAccount?: (logId: string, accountId: string) => boolean
   }) {
     this.#now = options?.now ?? Date.now
+    this.#suspendedAccount = options?.suspendedAccount ?? null
     this.identity = options?.identity ?? createLogIdentity({ accountId: 'log-service' })
     this.store = options?.store ?? new MemoryBytesStore()
     this.cas = new ContentAddressedStore({ store: this.store })
@@ -1705,6 +1713,7 @@ export class LogService {
     if (req.action !== action || req.logId !== log.genesis.logId) return { ok: false, reason: 'REQUEST_MISMATCH' }
     if (!verifyHostRequestSignature(req)) return { ok: false, reason: 'REQUEST_SIGNATURE_INVALID' }
     const signerHex = bytesToHex(req.signer)
+    if (this.#isSuspended(log, signerHex)) return { ok: false, reason: 'PRINCIPAL_SUSPENDED' }
     const nonceKey = `request:${log.genesis.logId}:${signerHex}:${req.nonce}`
     const fresh = await this.#checkFresh(nonceKey, req.issuedAtMs)
     if (fresh !== null) return { ok: false, reason: `REQUEST_${fresh}` }
@@ -1713,6 +1722,13 @@ export class LogService {
     }
     this.#useNonce(nonceKey, req.issuedAtMs)
     return { ok: true, signerHex }
+  }
+
+  /** Whether the host suspended the account `principalHex` acts for on this log. */
+  #isSuspended(log: HostLogState, principalHex: string): boolean {
+    if (this.#suspendedAccount === null) return false
+    const account = log.authority.accounts.get(principalHex) ?? log.authority.settledJoins.get(principalHex)
+    return account !== undefined && this.#suspendedAccount(log.genesis.logId, account)
   }
 
   /** `'STALE'` or `'REPLAYED'` if a signed proof issued at `issuedAtMs` with this nonce key is not fresh. */
@@ -2394,6 +2410,7 @@ export class LogService {
 
     // Named senders need write; a hidden sender proved key-holding with the epoch mailbox tag.
     if (senderHex !== 'anonymous') {
+      if (this.#isSuspended(log, senderHex)) return { ok: false, code: 'PRINCIPAL_SUSPENDED', reason: `Principal ${senderHex.slice(0, 12)} is suspended on this service` }
       const canWrite = log.authorityEval.queryCan(vString(senderHex), vString('write'), vString(logId))
       if (!canWrite.allowed) {
         return { ok: false, code: 'UNAUTHORIZED', reason: `Principal ${senderHex.slice(0, 12)} lacks write capability` }
@@ -3657,6 +3674,7 @@ export class LogService {
   async canReadLog(logId: string, principalHex: string): Promise<boolean> {
     return this.#run(async () => {
       const log = await this.#getLog(logId)
+      if (this.#isSuspended(log, principalHex)) return false
       return log.authorityEval.queryCan(vString(principalHex), vString('read'), vString(log.genesis.logId)).allowed
     })
   }

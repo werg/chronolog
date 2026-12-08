@@ -310,5 +310,42 @@ describe('hosted log service', () => {
     const client = connectLogService('http://service.test/log', { fetch: hung, timeoutMs: 50, webSocket: false })
     await expect(client.info()).rejects.toThrow('LOG_SERVICE_TIMEOUT')
   })
-})
 
+  it('stops serving a suspended account at once: no pulls, no writes, until the host lifts it', async () => {
+    const suspended = new Set<string>()
+    const host = openLogServiceHost({
+      identity: createLogIdentity({ accountId: 'log-service' }),
+      store: new MemoryBytesStore(),
+      suspendedAccount: (_logId, accountId) => suspended.has(accountId),
+    })
+    const owner = createLogIdentity({ accountId: 'agent:a1' })
+    const group = 'e'.repeat(64)
+    const key = generateEpochKey()
+    const pseudonym = createPseudonym()
+    const genesis = await createLog(host, {
+      creator: owner,
+      domains: [
+        { domain: 'feed', label: 'public', isDefaultDomain: true, topics: ['feed'], order: 'arrival' as const },
+        { domain: 'team', label: group, isDefaultDomain: true, topics: ['notes'], order: 'arrival' as const },
+      ],
+      initialGroups: [groupEpoch(group, key, 1, [pseudonym.publicKey])],
+    })
+    const pull = () =>
+      host.service.pullAfter(genesis.logId, 'team', 0, {
+        reader: signHostRequest({ action: 'pull', logId: genesis.logId, body: { domain: 'team' }, issuedAtMs: Date.now(), signer: owner }),
+      })
+    await expect(pull()).resolves.toBeDefined()
+    suspended.add('agent:a1')
+    await expect(pull()).rejects.toThrow('PULL_UNAUTHORIZED:PRINCIPAL_SUSPENDED')
+    expect(await host.service.canReadLog(genesis.logId, owner.publicKeyHex)).toBe(false)
+    const fact = signFact(
+      { v: 1, author: owner.publicKey, authorTime: Date.now(), target: { kind: 'log', logId: genesis.logId }, label: 'public', parts: [{ kind: 'command', topic: 'feed', command: 'add', input: {} }] },
+      owner.signingSeed,
+    )
+    const [refused] = await host.service.submitEntries(genesis.logId, { domain: 'feed', items: [{ publicFact: fact }] })
+    expect(refused).toMatchObject({ ok: false, code: 'PRINCIPAL_SUSPENDED' })
+    suspended.delete('agent:a1')
+    await expect(pull()).resolves.toBeDefined()
+    expect(await host.service.canReadLog(genesis.logId, owner.publicKeyHex)).toBe(true)
+  })
+})

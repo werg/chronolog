@@ -100,8 +100,15 @@ export function openLogServiceHost(options: {
   readonly identity: LogPrincipalIdentity
   readonly store: BytesStore
   readonly now?: () => number
+  /** Accounts the service no longer serves on a log (see `LogService`'s `suspendedAccount`). */
+  readonly suspendedAccount?: (logId: string, accountId: string) => boolean
 }): LogServiceHost {
-  const service = new LogService({ identity: options.identity, store: options.store, ...(options.now ? { now: options.now } : {}) })
+  const service = new LogService({
+    identity: options.identity,
+    store: options.store,
+    ...(options.now ? { now: options.now } : {}),
+    ...(options.suspendedAccount ? { suspendedAccount: options.suspendedAccount } : {}),
+  })
   const call = async (method: LogServiceMethod, args: readonly unknown[]): Promise<unknown> => {
     if (!LOG_SERVICE_METHODS.includes(method)) throw new Error(`LOG_METHOD_UNKNOWN: ${String(method)}`)
     const fn = service[method] as (...a: unknown[]) => unknown
