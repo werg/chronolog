@@ -13,11 +13,43 @@ use std::fmt;
 
 pub const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 pub const MAX_WIRE_BYTES: usize = 16 * 1024 * 1024;
+/// Floor of the per-height safety transcript byte budget; see [`max_durable_bytes`].
 pub const MAX_DURABLE_BYTES: usize = 12 * 1024 * 1024;
 pub const MAX_AUTHENTICATION_BYTES: usize = 64 * 1024;
+/// Floor of the per-height transcript event budget; see [`max_events`].
 pub const MAX_EVENTS: usize = 4096;
 pub const MAX_EFFECTS: usize = 65_536;
 pub const MAX_MEMBERS: usize = 256;
+/// Full rounds of one height the safety transcript can hold before it must stop accepting
+/// input. A height's transcript is compacted only when the height completes, so the budget
+/// grows with the committee: each round journals a vote of each phase from every member.
+pub const TRANSCRIPT_ROUNDS: usize = 64;
+/// Budget for one journaled event: its body plus one original ML-DSA-65 envelope.
+pub const EVENT_BYTES: usize = 8 * 1024;
+
+/// Events one replica journals in one round of a committee of `members`: one prevote and
+/// one precommit per member, a proposal, its own proposal and its timers.
+pub const fn round_events(members: usize) -> usize {
+    2 * members + 8
+}
+/// Transcript event budget for a committee of `members`.
+pub const fn max_events(members: usize) -> usize {
+    let scaled = TRANSCRIPT_ROUNDS * round_events(members);
+    if scaled > MAX_EVENTS {
+        scaled
+    } else {
+        MAX_EVENTS
+    }
+}
+/// Transcript byte budget for a committee of `members`.
+pub const fn max_durable_bytes(members: usize) -> usize {
+    let scaled = max_events(members) * EVENT_BYTES;
+    if scaled > MAX_DURABLE_BYTES {
+        scaled
+    } else {
+        MAX_DURABLE_BYTES
+    }
+}
 // Keep well below upstream Round::increment's u32 overflow boundary. Reaching this
 // explicit operational limit requires identity-preserving recovery, never a wrap.
 pub const MAX_ROUND: u32 = 1_000_000;
@@ -491,6 +523,11 @@ pub enum WireEvent {
     Receive {
         body: Message,
         authentication: Authentication,
+        /// This replica's own verdict on a received proposal, journaled with it so replay
+        /// need not re-validate against a frontier that has since moved. Absent on input and
+        /// on votes; absent on a journaled proposal only in transcripts written before it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        validity: Option<ProposalValidity>,
     },
     Timeout {
         height: BlockHeight,
@@ -500,22 +537,42 @@ pub enum WireEvent {
         id: Digest,
     },
 }
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ProposalValidity {
+    Valid,
+    Invalid,
+}
 impl WireEvent {
-    pub fn into_event(self) -> BftEvent<WireContext> {
-        match self {
+    pub fn into_event(self) -> Result<BftEvent<WireContext>, String> {
+        Ok(match self {
             Self::Start => BftEvent::Start,
             Self::Propose { round, value } => BftEvent::Propose(round.into(), value),
             Self::Receive {
                 body: Message::Proposal(p),
                 authentication,
-            } => BftEvent::Proposal(SignedMessage::new(p, authentication)),
+                validity,
+            } => {
+                let proposal = SignedMessage::new(p, authentication);
+                match validity {
+                    None => BftEvent::Proposal(proposal),
+                    Some(ProposalValidity::Valid) => {
+                        BftEvent::ReceivedProposal(proposal, Validity::Valid)
+                    }
+                    Some(ProposalValidity::Invalid) => {
+                        BftEvent::ReceivedProposal(proposal, Validity::Invalid)
+                    }
+                }
+            }
             Self::Receive {
                 body: Message::Vote(v),
                 authentication,
+                validity: None,
             } => BftEvent::Vote(SignedMessage::new(v, authentication)),
+            Self::Receive { .. } => return Err("vote carries a proposal verdict".into()),
             Self::Timeout { height, timeout } => BftEvent::Timeout(height, timeout.into()),
             Self::Advance { id } => BftEvent::Advance(id),
-        }
+        })
     }
 }
 impl From<&BftEvent<WireContext>> for WireEvent {
@@ -529,10 +586,20 @@ impl From<&BftEvent<WireContext>> for WireEvent {
             BftEvent::Proposal(p) => Self::Receive {
                 body: Message::Proposal(p.message.clone()),
                 authentication: p.signature.clone(),
+                validity: None,
+            },
+            BftEvent::ReceivedProposal(p, validity) => Self::Receive {
+                body: Message::Proposal(p.message.clone()),
+                authentication: p.signature.clone(),
+                validity: Some(match validity {
+                    Validity::Valid => ProposalValidity::Valid,
+                    Validity::Invalid => ProposalValidity::Invalid,
+                }),
             },
             BftEvent::Vote(v) => Self::Receive {
                 body: Message::Vote(v.message.clone()),
                 authentication: v.signature.clone(),
+                validity: None,
             },
             BftEvent::Timeout(height, timeout) => Self::Timeout {
                 height: *height,
@@ -717,9 +784,27 @@ pub struct WireDurable {
     pub events: Vec<WireEvent>,
     pub effects: Vec<WireEffect>,
 }
+/// Counts serialized bytes without buffering them, failing as soon as `limit` is passed.
+struct ByteBudget {
+    used: usize,
+    limit: usize,
+}
+impl std::io::Write for ByteBudget {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.used = self.used.saturating_add(bytes.len());
+        if self.used > self.limit {
+            return Err(std::io::Error::other("byte budget exceeded"));
+        }
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
 impl WireDurable {
-    pub fn check(&self) -> Result<(), String> {
-        if self.events.len() > MAX_EVENTS
+    /// Bounds for the transcript of a committee of `members`.
+    pub fn check(&self, members: usize) -> Result<(), String> {
+        if self.events.len() > max_events(members)
             || self.effects.len() > MAX_EFFECTS
             || self.base_revision.checked_add(self.events.len() as u64) != Some(self.revision)
             || self
@@ -730,19 +815,27 @@ impl WireDurable {
         {
             return Err("safety transcript bounds/sequence mismatch".into());
         }
-        if serde_json::to_vec(self).map_err(|e| e.to_string())?.len() > MAX_DURABLE_BYTES {
+        let mut budget = ByteBudget {
+            used: 0,
+            limit: max_durable_bytes(members),
+        };
+        if serde_json::to_writer(&mut budget, self).is_err() {
             return Err("safety transcript byte budget exceeded".into());
         }
         Ok(())
     }
-    pub fn into_durable(self) -> Result<DurableBftState<WireContext>, String> {
-        self.check()?;
+    pub fn into_durable(self, members: usize) -> Result<DurableBftState<WireContext>, String> {
+        self.check(members)?;
         Ok(DurableBftState {
             revision: self.revision,
             base_revision: self.base_revision,
             effect_offset: self.effect_offset,
             anchor: self.anchor.map(WireAnchor::into_anchor).transpose()?,
-            events: self.events.into_iter().map(WireEvent::into_event).collect(),
+            events: self
+                .events
+                .into_iter()
+                .map(WireEvent::into_event)
+                .collect::<Result<_, _>>()?,
             effects: self
                 .effects
                 .into_iter()
@@ -820,7 +913,7 @@ impl WireState {
                 .collect(),
         }
     }
-    pub fn ensure_operational(&self) -> Result<(), BftError> {
+    pub fn ensure_operational(&self, members: usize) -> Result<(), BftError> {
         if self.height.0 >= MAX_SAFE_INTEGER
             || self.round.is_some_and(|round| round >= MAX_ROUND)
             || self.durable.revision >= MAX_SAFE_INTEGER
@@ -834,7 +927,9 @@ impl WireState {
                 "native height/round budget reached".into(),
             ));
         }
-        if self.durable.events.len() >= MAX_EVENTS || self.durable.effects.len() >= MAX_EFFECTS {
+        if self.durable.events.len() >= max_events(members)
+            || self.durable.effects.len() >= MAX_EFFECTS
+        {
             return Err(BftError::Unsupported(
                 "native safety transcript budget reached".into(),
             ));

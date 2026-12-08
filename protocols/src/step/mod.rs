@@ -16,7 +16,10 @@ mod bft;
 pub mod delta;
 mod raft;
 
-pub const MAX_STEP_BYTES: usize = 16 * 1024 * 1024;
+/// One step frame. `recover` carries the whole durable transcript, so the frame admits the
+/// largest committee's transcript budget plus room for its envelope.
+pub const MAX_STEP_BYTES: usize =
+    crate::bft_wire::max_durable_bytes(crate::bft_wire::MAX_MEMBERS) + 16 * 1024 * 1024;
 const MAX_INTEGER: u64 = 9_007_199_254_740_991;
 const REPLIES: &[(&str, &str)] = &[
     ("authenticate", "authenticated"),

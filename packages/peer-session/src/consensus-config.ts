@@ -36,9 +36,12 @@ function cachedContract(contract: ConsensusContract): { readonly id: string; rea
       config.driver === null || typeof config.driver !== 'object' || Object.keys(config.driver).length !== 3 ||
       !['raft-cft', 'tendermint-bft'].includes(config.driver.profile) || !/^[0-9a-f]{64}$/u.test(config.driver.engine) ||
       !Number.isSafeInteger(config.driver.faults) || config.driver.faults < 0) throw new Error('CONSENSUS_DRIVER_CONFIGURATION')
+  // Raft: a strict majority, tolerating up to floor((n-1)/2) crashes. Tendermint: any n >= 1,
+  // tolerating exactly floor((n-1)/3) Byzantine members, with Malachite's own 2f+1 threshold,
+  // more than two thirds: floor(2n/3) + 1.
   const count = config.members.length, faults = config.driver.faults
   if (config.driver.profile === 'raft-cft' ? faults > Math.floor((count - 1) / 2) || config.threshold !== Math.floor(count / 2) + 1
-    : count !== 3 * faults + 1 || config.threshold !== 2 * faults + 1) throw new Error('CONSENSUS_DRIVER_QUORUM')
+    : faults !== Math.floor((count - 1) / 3) || config.threshold !== Math.floor(2 * count / 3) + 1) throw new Error('CONSENSUS_DRIVER_QUORUM')
   const entry = {
     id: consensusContractId(normalized),
     config: Object.freeze({ members: Object.freeze([...(config.members as readonly string[])]), threshold: config.threshold, driver: Object.freeze({ ...config.driver }) }),

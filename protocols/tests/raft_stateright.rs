@@ -5,9 +5,9 @@ use chronolog_consensus_cores::raft::{
     DurableRaftState, MemoryRaftJournal, OutboundIntent, RaftHost,
 };
 use protobuf::Message as _;
-use raft::eraftpb::{Entry, HardState};
+use raft::eraftpb::{Entry, HardState, Message, MessageType};
 use stateright::{Checker, Model, Property};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 const MEMBERS: [u64; 3] = [1, 2, 3];
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -36,10 +36,16 @@ fn replay(id: u64, events: &[Event]) -> (RaftHost, MemoryRaftJournal, Vec<Outbou
     (host, journal, output)
 }
 
+fn key(from: u64, intent: &OutboundIntent) -> (u64, u64, u64, Vec<u8>) {
+    (from, intent.sequence, intent.to, intent.bytes.clone())
+}
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct State {
     events: Vec<Vec<Event>>,
     durable: Vec<DurableRaftState>,
+    /// Every outbound intent each node has ever durably committed. Superseded intents leave
+    /// the outbox, but a publication must still have been durable when it was released.
+    committed: BTreeSet<(u64, u64, u64, Vec<u8>)>,
     network: Vec<(u64, OutboundIntent)>,
     steps: usize,
     crashed: bool,
@@ -50,6 +56,7 @@ impl State {
         Self {
             events: vec![Vec::new(); 3],
             durable: vec![DurableRaftState::default(); 3],
+            committed: BTreeSet::new(),
             network: Vec::new(),
             steps: 0,
             crashed: false,
@@ -59,6 +66,19 @@ impl State {
     fn event(&mut self, node: usize, event: Event) {
         self.events[node].push(event);
         let (_, journal, output) = replay(MEMBERS[node], &self.events[node]);
+        self.committed.extend(
+            journal
+                .0
+                .outbox
+                .iter()
+                .map(|intent| key(MEMBERS[node], intent)),
+        );
+        assert!(
+            output
+                .iter()
+                .all(|intent| journal.0.outbox.contains(intent)),
+            "released intents are in the committed outbox"
+        );
         self.durable[node] = journal.0;
         self.network
             .extend(output.into_iter().map(|message| (MEMBERS[node], message)));
@@ -181,10 +201,30 @@ impl Model for ProductionRaftModel {
                 true
             }),
             Property::<Self>::always("publication has a durable outbound intent", |_, state| {
-                state.network.iter().all(|(from, message)| {
-                    state.durable[(*from - 1) as usize].outbox.contains(message)
-                })
+                state
+                    .network
+                    .iter()
+                    .all(|(from, message)| state.committed.contains(&key(*from, message)))
             }),
+            Property::<Self>::always(
+                "undelivered raft traffic holds one superseding intent per peer",
+                |_, state| {
+                    state.durable.iter().all(|durable| {
+                        let mut peers = BTreeSet::new();
+                        durable.outbox.iter().all(|intent| {
+                            let kind = Message::parse_from_bytes(&intent.bytes)
+                                .unwrap()
+                                .get_msg_type();
+                            matches!(
+                                kind,
+                                MessageType::MsgSnapshot
+                                    | MessageType::MsgReadIndex
+                                    | MessageType::MsgReadIndexResp
+                            ) || peers.insert(intent.to)
+                        })
+                    })
+                },
+            ),
         ]
     }
 }

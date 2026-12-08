@@ -1,4 +1,4 @@
-import { bytesToHex, hexToBytes } from '@chronolog/canonical'
+import { base64ToBytes, bytesToBase64, bytesToHex, hexToBytes } from '@chronolog/canonical'
 import { consensusContractId, normalizeConsensusContract, normalizeSettlementStatement, settlementStatementId, signSettlementStatement,
   type ConsensusContract, type Partition, type SettlementStatement } from '@chronolog/authority/settlement'
 import { canonicalJson, interpretationCommitment, type JsonValue, type SigningPrivateKey } from '@chronolog/protocol'
@@ -74,6 +74,15 @@ function pending(result: NativeResult): Pending | null {
   if (result.kind === 'missing') return { kind: 'missing', requirements: result.requirements ?? [] }
   if (result.kind === 'unsupported') return { kind: 'unsupported', reason: result.reason ?? 'engine capability' }
   return null
+}
+/**
+ * The part of a signed BFT transport its body does not determine. Contract, epoch, the
+ * broadcast recipient and the sender's 1952-byte key all follow from the contract and the
+ * body's member index, so each journaled event stores only its slot and signature.
+ */
+interface CompactAuthentication { readonly slot: string; readonly signature: string }
+function compactAuthentication(wire: SignedConsensusTransport): CompactAuthentication {
+  return { slot: wire.message.slot, signature: bytesToBase64(hexToBytes(wire.signature)) }
 }
 function emptyCore(profile: ConsensusDriverConfiguration['driver']['profile']): Record<string, unknown> {
   return profile === 'raft-cft'
@@ -184,7 +193,7 @@ export class SessionConsensusDriver {
       let result: NativeResult
       try {
         result = await this.#controller.command<NativeResult>('recover', { node, members: this.#configuration.members.map((_, index) => index + 1),
-          ...(this.#configuration.driver.profile === 'tendermint-bft' ? { faults: this.#configuration.driver.faults } : {}), durable: this.#core })
+          durable: this.#core })
       } catch (error) { this.#controller = null; this.#initialized = false; throw error }
       this.#pending = pending(result)
       if (this.#pending !== null) return
@@ -203,8 +212,8 @@ export class SessionConsensusDriver {
       return { revision: this.#core.revision, ok: true }
     }
     if (kind === 'authenticate') {
-      const value = record(input), wire = value.authentication as SignedConsensusTransport, body = value.body
-      if (!['receive', 'checkpoint'].includes(String(value.scope)) || !verifyConsensusTransport(wire, this.#contract, this.#signer, value.scope === 'checkpoint') ||
+      const value = record(input), body = value.body, wire = this.#originalTransport(value.authentication, body, value.sender)
+      if (wire === null || !['receive', 'checkpoint'].includes(String(value.scope)) || !verifyConsensusTransport(wire, this.#contract, this.#signer, value.scope === 'checkpoint') ||
           wire.message.kind !== 'bft' || canonicalJson(wire.message.body) !== canonicalJson(body as JsonValue) ||
           this.#configuration.members[Number(value.sender) - 1] !== wire.message.sender || record(body).sender !== value.sender || record(body).kind !== value.kind) return { kind: 'invalid', reason: 'consensus-original-authentication' }
       return { sender: value.sender }
@@ -219,6 +228,18 @@ export class SessionConsensusDriver {
       return valid.kind === 'ready' ? { kind: 'valid' } : valid
     }
     return this.#checkpointEffect(input, kind === 'acceptCheckpoint')
+  }
+  /** Rebuilds the exact signed transport of a journaled BFT input, which the caller then verifies. */
+  #originalTransport(raw: unknown, body: unknown, sender: unknown): SignedConsensusTransport | null {
+    try {
+      const value = record(raw)
+      // Transcripts journaled before compact authentication carry the whole signed transport.
+      if (Object.hasOwn(value, 'message')) return value as unknown as SignedConsensusTransport
+      const signer = typeof sender === 'number' ? this.#configuration.members[sender - 1] : undefined
+      if (Object.keys(value).length !== 2 || typeof value.slot !== 'string' || typeof value.signature !== 'string' || signer === undefined) return null
+      return { message: { format: 'chronolog-consensus-transport/v1', contract: this.#contractId, epoch: this.#contract.epoch, sender: signer, recipient: null,
+        slot: value.slot, kind: 'bft', body: body as JsonValue }, signature: bytesToHex(base64ToBytes(value.signature)) }
+    } catch { return null }
   }
   async #command(method: string, params: unknown = {}): Promise<NativeResult> {
     if (this.#controller === null || !this.#initialized) throw new Error('CONSENSUS_ENGINE_NOT_READY')
@@ -235,7 +256,8 @@ export class SessionConsensusDriver {
     const prefix = this.#contractId, emitted = await this.#journal.get<number>(prefix + '/emitted') ?? 0
     let highest = emitted
     const messages: ConsensusTransport[] = []
-    if (this.#configuration.driver.profile === 'raft-cft') {
+    const raft = this.#configuration.driver.profile === 'raft-cft'
+    if (raft) {
       for (const raw of this.#core.outbox as readonly { readonly sequence: number; readonly to: number; readonly bytes: readonly number[] }[]) {
         if (raw.sequence <= emitted) continue
         const recipient = this.#configuration.members[raw.to - 1]
@@ -251,17 +273,25 @@ export class SessionConsensusDriver {
       }
     }
     if (highest === emitted) return
-    const activeCount = await this.#journal.countPrefix('delivery/' + prefix + '/')
-    if (activeCount + messages.length > 4096) { this.#pending = { kind: 'pending', reason: 'transport-backpressure' }; return }
-    for (let from = 0; from < messages.length; from += 120) {
-      const batch = messages.slice(from, from + 120)
-      const changes: { key: string; value: Delivery }[] = []
-      for (const message of batch) {
-        const key = 'delivery/' + prefix + '/' + consensusTransportId(message)
-        if (await this.#journal.get(key) === null) changes.push({ key, value: { message, signature: null } })
+    const changes: { key: string; value: Delivery | null }[] = []
+    if (raft) {
+      // Raft traffic is lossy: the core retransmits, and its outbox keeps only the newest
+      // undelivered message per peer. Deliveries mirror it, so an unreachable peer never
+      // accumulates intents and never backpressures the leader.
+      const live = new Set((this.#core.outbox as readonly { readonly sequence: number }[]).map(raw => 'native/' + raw.sequence))
+      for (const row of await this.#journal.entries<Delivery>('delivery/' + prefix + '/')) {
+        if (row.value.message.kind === 'raft' && !live.has(row.value.message.slot)) changes.push({ key: row.key, value: null })
       }
-      if (changes.length > 0) await this.#journal.write(changes)
+    } else {
+      // Signed BFT votes and proposals are must-deliver intents.
+      const activeCount = await this.#journal.countPrefix('delivery/' + prefix + '/')
+      if (activeCount + messages.length > 4096) { this.#pending = { kind: 'pending', reason: 'transport-backpressure' }; return }
     }
+    for (const message of messages) {
+      const key = 'delivery/' + prefix + '/' + consensusTransportId(message)
+      if (await this.#journal.get(key) === null) changes.push({ key, value: { message, signature: null } })
+    }
+    for (let from = 0; from < changes.length; from += 120) await this.#journal.write(changes.slice(from, from + 120))
     // Crash before this marker only recreates identical unsigned intents, never changes their meaning.
     await this.#journal.write([{ key: prefix + '/emitted', value: highest }])
   }
@@ -295,7 +325,9 @@ export class SessionConsensusDriver {
           if (pending(accepted) !== null) return
           if (accepted.kind === 'invalid') throw new Error('CONSENSUS_CHECKPOINT_INVALID:' + accepted.reason)
         }
-        await this.#stageCoreDeliveries(); await this.#signDeliveries()
+        // Raft deliveries are signed when handed to the transport (outbound): a superseded
+        // heartbeat or append is never signed.
+        await this.#stageCoreDeliveries()
         if (this.#pending !== null) return
         const closed = await this.#journal.get<string>(this.#contractId + '/closed')
         if (closed === null) {
@@ -333,7 +365,7 @@ export class SessionConsensusDriver {
             ? { message: stored.message, signature: stored.signature }
             : await signConsensusTransport(message, this.#options.signingKey)
           const revision = this.#core.revision
-          const result = await this.#command('receive', { authenticatedSender: this.#configuration.members.indexOf(this.#signer) + 1, body, authentication: signed })
+          const result = await this.#command('receive', { authenticatedSender: this.#configuration.members.indexOf(this.#signer) + 1, body, authentication: compactAuthentication(signed) })
           if (pending(result) !== null) return
           if (result.kind === 'invalid') throw new Error('CONSENSUS_SELF_MESSAGE_INVALID:' + result.reason)
           this.#selfDelivered.add(effect.sequence)
@@ -556,7 +588,7 @@ export class SessionConsensusDriver {
         })
         try {
           const recovered = await engine.command<NativeResult>('recover', { node: config.members.indexOf(this.#signer) + 1, members: config.members.map((_, index) => index + 1),
-            ...(config.driver.profile === 'tendermint-bft' ? { faults: config.driver.faults } : {}), durable: staged })
+            durable: staged })
           const blocked = pending(recovered)
           if (blocked !== null) return blocked
           if (recovered.kind === 'invalid') return { kind: 'invalid', reason: recovered.reason ?? 'successor-core-recovery' }
@@ -603,7 +635,8 @@ export class SessionConsensusDriver {
       if (wire.message.kind === 'bft') {
         let body: Record<string, unknown>
         try { body = record(wire.message.body) } catch { return { kind: 'invalid', reason: 'bft-message-fields' } }
-        if (!natural(body.height) || !natural(body.round) || body.sender !== sender || !['proposal', 'vote'].includes(String(body.kind))) return { kind: 'invalid', reason: 'bft-message-fields' }
+        if (!natural(body.height) || !natural(body.round) || body.sender !== sender || !['proposal', 'vote'].includes(String(body.kind)) ||
+            wire.message.recipient !== null) return { kind: 'invalid', reason: 'bft-message-fields' }
         if (body.height < (this.#state.height ?? 1)) return { kind: 'retired' }
         if (body.height > (this.#state.height ?? 1) || body.round > (this.#state.round ?? 0) + 16) return { kind: 'deferred', reason: 'consensus-window' }
       }
@@ -612,7 +645,7 @@ export class SessionConsensusDriver {
       }
       const result = await this.#command('receive', wire.message.kind === 'raft'
         ? { bytes: [...hexToBytes(wire.message.body as string)], authenticatedSender: sender }
-        : { body: wire.message.body, authenticatedSender: sender, authentication: wire })
+        : { body: wire.message.body, authenticatedSender: sender, authentication: compactAuthentication(wire) })
       const blocked = pending(result)
       if (blocked !== null) return blocked
       if (result.kind === 'invalid' || result.kind === 'deferred') return { kind: result.kind, reason: result.reason ?? 'engine-deferred' }

@@ -119,7 +119,7 @@ fn actual_malachite_reaches_an_opaque_decision_and_recovers_original_evidence() 
     let mut id = 1;
     let result = answer(
         &mut machine,
-        json!({"id":id,"method":"recover","params":{"node":1,"members":[1],"faults":0,"durable":durable}}),
+        json!({"id":id,"method":"recover","params":{"node":1,"members":[1],"durable":durable}}),
         &mut durable,
     );
     assert!(result.get("error").is_none());
@@ -172,13 +172,15 @@ fn actual_malachite_reaches_an_opaque_decision_and_recovers_original_evidence() 
         "b".repeat(64)
     );
     let mut recovered = StepMachine::new(Profile::TendermintBft);
-    let first=recovered.step(json!({"id":1,"method":"recover","params":{"node":1,"members":[1],"faults":0,"durable":durable}}));
+    let first = recovered.step(
+        json!({"id":1,"method":"recover","params":{"node":1,"members":[1],"durable":durable}}),
+    );
     assert!(first.get("authenticate").is_some());
     assert!(first.get("result").is_none());
     let mut recovered = StepMachine::new(Profile::TendermintBft);
     let result = answer(
         &mut recovered,
-        json!({"id":1,"method":"recover","params":{"node":1,"members":[1],"faults":0,"durable":durable}}),
+        json!({"id":1,"method":"recover","params":{"node":1,"members":[1],"durable":durable}}),
         &mut durable,
     );
     assert_eq!(

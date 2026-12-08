@@ -21,7 +21,7 @@ export async function nativeProtocolFixture(setup: { readonly members: number; r
   const members = identities.map(value => value.device.identity.publicKey), engine = setup.engines[0]!
   const committee = (setup.committee ?? members.map((_, index) => index)).map(index => members[index]!), count = committee.length
   const threshold = setup.profile === 'raft-cft' ? Math.floor(count / 2) + 1 : Math.floor(2 * count / 3) + 1
-  const faults = setup.profile === 'raft-cft' ? Math.floor((count - 1) / 2) : (count - 1) / 3
+  const faults = setup.profile === 'raft-cft' ? Math.floor((count - 1) / 2) : Math.floor((count - 1) / 3)
   const genesis = await createLogGenesis({ privateLog: setup.privateLog ?? false, executionEnvironment: 'on-log',
     creator: { publicKey: members[0]!, wrapKey: identities[0]!.device.wrapKey.publicKey, administrator: true, writer: true, reader: true },
     members: identities.slice(1).map((row, index) => ({ publicKey: row.device.identity.publicKey, wrapKey: row.device.wrapKey.publicKey, reader: !setup.blind?.includes(index + 1), writer: false })),

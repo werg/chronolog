@@ -194,3 +194,90 @@ fn snapshot_message_requires_exact_fixed_epoch_metadata_and_application_evidence
             .contains("committee")
     );
 }
+
+/// Runs live members to quiescence. Traffic to the dead member is never delivered or
+/// acknowledged, exactly like a peer that never comes back.
+fn pump_without(dead: u64, nodes: &mut [RaftHost], stores: &mut [MemoryRaftJournal]) {
+    let mut network = VecDeque::new();
+    for _ in 0..10_000 {
+        let mut work = false;
+        for i in 0..nodes.len() {
+            if (i + 1) as u64 == dead || !nodes[i].has_ready() {
+                continue;
+            }
+            let effects = nodes[i].persist_ready(&mut stores[i]).unwrap();
+            for entry in effects.execute {
+                nodes[i].executed(entry.index, &mut stores[i]).unwrap();
+            }
+            for message in effects.outbound {
+                if message.to != dead {
+                    network.push_back(((i + 1) as u64, message.to, message.bytes));
+                    nodes[i]
+                        .acknowledge(message.sequence, &mut stores[i])
+                        .unwrap();
+                }
+            }
+            work = true;
+        }
+        if let Some((from, to, bytes)) = network.pop_front() {
+            nodes[(to - 1) as usize].receive(&bytes, from).unwrap();
+            work = true;
+        }
+        if !work {
+            return;
+        }
+    }
+    panic!("live Raft members did not quiesce");
+}
+
+#[test]
+fn dead_follower_cannot_stall_the_leader_however_much_traffic_it_misses() {
+    let mut stores = vec![MemoryRaftJournal::default(); 3];
+    let mut nodes: Vec<_> = MEMBERS
+        .iter()
+        .map(|id| RaftHost::recover(*id, &MEMBERS, DurableRaftState::default()).unwrap())
+        .collect();
+    nodes[0].campaign().unwrap();
+    pump_without(3, &mut nodes, &mut stores);
+    assert!(nodes[0].is_leader());
+    let mut proposals = 0u64;
+    let mut iteration = 0u64;
+    // Well past the 4096 undelivered intents that used to stop the leader.
+    while stores[0].0.outbound_sequence <= 3 * 4096 {
+        iteration += 1;
+        nodes[0].tick(13).unwrap();
+        if iteration.is_multiple_of(8) {
+            proposals += 1;
+            nodes[0]
+                .propose(format!("input-{proposals}").into_bytes())
+                .unwrap();
+        }
+        pump_without(3, &mut nodes, &mut stores);
+        assert!(nodes[0].is_leader());
+        // Undelivered traffic is superseded, never accumulated.
+        let to_dead: Vec<_> = stores[0]
+            .0
+            .outbox
+            .iter()
+            .map(|intent| Message::parse_from_bytes(&intent.bytes).unwrap())
+            .filter(|message| message.to == 3)
+            .collect();
+        assert!(to_dead.len() <= 1, "{to_dead:?}");
+        assert!(stores[0].0.outbox.len() <= 2);
+    }
+    assert!(proposals > 100);
+    let committed = stores[0].0.applied;
+    assert!(committed > proposals, "{committed} <= {proposals}");
+    assert_eq!(stores[1].0.applied, committed);
+    assert_eq!(stores[2].0.applied, 0);
+    // The member that comes back catches up from the leader's retransmissions.
+    nodes[0].tick(13).unwrap();
+    for _ in 0..64 {
+        nodes[0].tick(13).unwrap();
+        drain(&mut nodes, &mut stores, true, &mut Vec::new());
+        if stores[2].0.applied == committed {
+            break;
+        }
+    }
+    assert_eq!(stores[2].0.applied, committed);
+}

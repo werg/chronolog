@@ -5,6 +5,7 @@ use chronolog_consensus_cores::bft::*;
 use malachite_core_types::*;
 use malachite_driver::Output;
 use stateright::{Checker, Model, Property};
+use std::cell::Cell;
 use std::collections::VecDeque;
 use std::fmt;
 
@@ -249,9 +250,27 @@ impl BftVerification<Ctx> for VerifiedFixture {
         }
     }
 }
-fn members() -> Members {
+/// Replays after the settlement frontier has moved past every journaled proposal: a fresh
+/// validation would now refuse each value. Counts calls so tests can show none happen.
+#[derive(Default)]
+struct MovedFrontier {
+    validations: Cell<usize>,
+}
+impl BftVerification<Ctx> for MovedFrontier {
+    fn authenticate_proposal(&self, proposal: &SignedProposal<Ctx>, validator: &Member) -> bool {
+        proposal.signature == validator.key
+    }
+    fn authenticate_vote(&self, vote: &SignedVote<Ctx>, validator: &Member) -> bool {
+        vote.signature == validator.key
+    }
+    fn validate_value(&self, _: H, _: &Revision) -> Result<Validity, BftError> {
+        self.validations.set(self.validations.get() + 1);
+        Ok(Validity::Invalid)
+    }
+}
+fn members(n: u64) -> Members {
     Members(
-        (1..=4)
+        (1..=n)
             .map(|id| Member {
                 address: Peer(id),
                 key: id,
@@ -259,33 +278,46 @@ fn members() -> Members {
             .collect(),
     )
 }
-fn open(id: u64, journal: &MemoryBftJournal<Ctx>) -> BftHost<Ctx> {
+fn open_with(
+    n: u64,
+    id: u64,
+    journal: &MemoryBftJournal<Ctx>,
+    verification: &impl BftVerification<Ctx>,
+) -> Result<BftHost<Ctx>, BftError> {
     BftHost::recover(
         Ctx,
         H(1),
-        members(),
+        members(n),
         Peer(id),
-        1,
         journal.0.clone(),
-        &VerifiedFixture,
+        verification,
     )
-    .unwrap()
+}
+fn open(id: u64, journal: &MemoryBftJournal<Ctx>) -> BftHost<Ctx> {
+    open_with(4, id, journal, &VerifiedFixture).unwrap()
 }
 
 struct Network {
+    size: u64,
     nodes: Vec<BftHost<Ctx>>,
     journals: Vec<MemoryBftJournal<Ctx>>,
     queue: VecDeque<(usize, BftEvent<Ctx>)>,
-    withhold: Option<u64>,
+    withhold: Vec<u64>,
 }
 impl Network {
     fn new() -> Self {
-        let journals: Vec<_> = (0..4).map(|_| MemoryBftJournal::default()).collect();
+        Self::sized(4)
+    }
+    fn sized(size: u64) -> Self {
+        let journals: Vec<_> = (0..size).map(|_| MemoryBftJournal::default()).collect();
         Self {
-            nodes: (0..4).map(|i| open(i + 1, &journals[i as usize])).collect(),
+            size,
+            nodes: (0..size)
+                .map(|i| open_with(size, i + 1, &journals[i as usize], &VerifiedFixture).unwrap())
+                .collect(),
             journals,
             queue: VecDeque::new(),
-            withhold: None,
+            withhold: Vec::new(),
         }
     }
     fn output(&mut self, from: usize, output: Vec<Output<Ctx>>) {
@@ -293,10 +325,10 @@ impl Network {
             match effect {
                 Output::Propose(proposal) => {
                     let signature = proposal.author.0;
-                    if self.withhold == Some(signature) {
+                    if self.withhold.contains(&signature) {
                         continue;
                     }
-                    for node in 0..4 {
+                    for node in 0..self.size as usize {
                         self.queue.push_back((
                             node,
                             BftEvent::Proposal(SignedMessage::new(proposal.clone(), signature)),
@@ -305,10 +337,10 @@ impl Network {
                 }
                 Output::Vote(vote) => {
                     let signature = vote.author.0;
-                    if self.withhold == Some(signature) {
+                    if self.withhold.contains(&signature) {
                         continue;
                     }
-                    for node in 0..4 {
+                    for node in 0..self.size as usize {
                         self.queue.push_back((
                             node,
                             BftEvent::Vote(SignedMessage::new(vote.clone(), signature)),
@@ -329,12 +361,12 @@ impl Network {
         self.output(node, output);
     }
     fn start(&mut self) {
-        for node in 0..4 {
+        for node in 0..self.size as usize {
             self.step(node, BftEvent::Start);
         }
     }
     fn flush(&mut self) {
-        for _ in 0..2000 {
+        for _ in 0..8000 {
             if let Some((node, event)) = self.queue.pop_front() {
                 self.step(node, event);
             } else {
@@ -345,10 +377,174 @@ impl Network {
     }
 }
 
+/// Committees that are not 3f + 1 decide with Malachite's own 2f + 1 threshold, tolerate
+/// floor((n - 1) / 3) withheld members, compact the height into an exact-quorum anchor and
+/// recover from it.
+fn committee_decides(size: u64, withheld: &[u64]) {
+    let mut network = Network::sized(size);
+    network.withhold = withheld.to_vec();
+    network.start();
+    network.flush();
+    for node in 0..size as usize {
+        let (_, value) = network.nodes[node].decided().expect("committee decides");
+        assert_eq!(value, Revision(1));
+        let output = network.nodes[node]
+            .step(
+                BftEvent::Advance(value.id()),
+                &VerifiedFixture,
+                &mut network.journals[node],
+            )
+            .unwrap();
+        assert!(!output.is_empty());
+        let anchor = network.journals[node].0.anchor.clone().unwrap();
+        assert_eq!(anchor.precommits.len(), decision_quorum(size as usize));
+        let recovered = open_with(
+            size,
+            node as u64 + 1,
+            &network.journals[node],
+            &VerifiedFixture,
+        )
+        .unwrap();
+        assert_eq!(recovered.height(), H(2));
+    }
+}
+
+#[test]
+fn decision_quorum_is_malachites_two_thirds_threshold_for_every_committee_size() {
+    for n in 1..=256usize {
+        let quorum = decision_quorum(n);
+        assert_eq!(quorum, 2 * n / 3 + 1);
+        // More than two thirds, and the smallest such count.
+        assert!(3 * quorum > 2 * n && 3 * (quorum - 1) <= 2 * n);
+        // Any two quorums intersect in more than the tolerated Byzantine members.
+        assert!(2 * quorum - n > (n - 1) / 3);
+    }
+}
+
+#[test]
+fn five_member_committee_decides_with_one_withheld_member() {
+    committee_decides(5, &[5]);
+}
+
+#[test]
+fn six_member_committee_decides_with_one_withheld_member() {
+    committee_decides(6, &[6]);
+}
+
+#[test]
+fn small_committees_of_every_size_decide() {
+    for n in 1..=7 {
+        committee_decides(n, &[]);
+    }
+}
+
+#[test]
+fn six_member_committee_does_not_decide_without_five_votes() {
+    let mut network = Network::sized(6);
+    network.withhold = vec![5, 6];
+    network.start();
+    network.flush();
+    assert!(network.nodes.iter().all(|node| node.decided().is_none()));
+}
+
+#[test]
+fn committee_must_contain_the_replica_and_be_nonempty() {
+    let journal = MemoryBftJournal::default();
+    assert!(open_with(5, 6, &journal, &VerifiedFixture).is_err());
+    assert!(
+        BftHost::recover(
+            Ctx,
+            H(1),
+            Members(Vec::new()),
+            Peer(1),
+            journal.0.clone(),
+            &VerifiedFixture
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn recovery_replays_recorded_proposal_verdicts_after_the_frontier_moves() {
+    let mut journal = MemoryBftJournal::default();
+    let mut host = open(2, &journal);
+    host.step(BftEvent::Start, &VerifiedFixture, &mut journal)
+        .unwrap();
+    let proposal = ProposalRecord {
+        height: H(1),
+        round: Round::ZERO,
+        value: Revision(1),
+        pol: Round::Nil,
+        author: Peer(1),
+    };
+    host.step(
+        BftEvent::Proposal(SignedMessage::new(proposal.clone(), 1)),
+        &VerifiedFixture,
+        &mut journal,
+    )
+    .unwrap();
+    for author in [1, 3, 4] {
+        let vote = VoteRecord {
+            height: H(1),
+            round: Round::ZERO,
+            value: NilOrVal::Val(1),
+            phase: VoteType::Prevote,
+            author: Peer(author),
+        };
+        host.step(
+            BftEvent::Vote(SignedMessage::new(vote, author)),
+            &VerifiedFixture,
+            &mut journal,
+        )
+        .unwrap();
+    }
+    assert_eq!(host.locked().unwrap().1, Revision(1));
+    // The journal holds this replica's own verdict, not only the signed proposal.
+    assert!(
+        journal
+            .0
+            .events
+            .iter()
+            .any(|event| matches!(event, BftEvent::ReceivedProposal(_, Validity::Valid)))
+    );
+    // A recorded verdict is never accepted as fresh input.
+    assert!(
+        host.step(
+            BftEvent::ReceivedProposal(SignedMessage::new(proposal, 1), Validity::Valid),
+            &VerifiedFixture,
+            &mut journal,
+        )
+        .is_err()
+    );
+
+    // The settlement frontier has since moved: validation now refuses the value.
+    let moved = MovedFrontier::default();
+    let recovered = open_with(4, 2, &journal, &moved).expect("restart survives a moved frontier");
+    assert_eq!(moved.validations.get(), 0);
+    assert_eq!(recovered.locked(), host.locked());
+    assert_eq!(recovered.durable().revision, journal.0.revision);
+    assert_eq!(recovered.durable().effects, journal.0.effects);
+
+    // Signatures are still authenticated on replay.
+    struct Forged;
+    impl BftVerification<Ctx> for Forged {
+        fn authenticate_proposal(&self, _: &SignedProposal<Ctx>, _: &Member) -> bool {
+            false
+        }
+        fn authenticate_vote(&self, vote: &SignedVote<Ctx>, validator: &Member) -> bool {
+            vote.signature == validator.key
+        }
+        fn validate_value(&self, _: H, _: &Revision) -> Result<Validity, BftError> {
+            Ok(Validity::Valid)
+        }
+    }
+    assert!(open_with(4, 2, &journal, &Forged).is_err());
+}
+
 #[test]
 fn full_driver_decides_with_one_withholding_validator_and_recovers_locks() {
     let mut network = Network::new();
-    network.withhold = Some(4);
+    network.withhold = vec![4];
     network.start();
     network.flush();
     for node in 0..4 {
@@ -505,7 +701,8 @@ fn model_host(deliveries: &[u8], crashed: bool) -> BftHost<Ctx> {
         }
     }
     if crashed {
-        host = open(2, &journal);
+        // Restart after the frontier moved past the journaled proposal.
+        host = open_with(4, 2, &journal, &MovedFrontier::default()).unwrap();
     }
     host
 }

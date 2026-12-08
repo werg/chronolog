@@ -194,7 +194,7 @@ fn production_step_effects_survive_disk_ack_crash_interleavings() {
     );
 }
 #[test]
-#[should_panic]
+#[should_panic(expected = "dependent output has actual durable commit")]
 fn mutation_ack_without_durability_is_refuted_by_actual_core_output() {
     ModelHost {
         ack_before_disk: true,
@@ -241,7 +241,7 @@ fn initial_bft() -> BftStepState {
     };
     record_bft(
         &mut state,
-        json!({"id":1,"method":"recover","params":{"node":1,"members":[1,2,3,4],"faults":1,"durable":disk}}),
+        json!({"id":1,"method":"recover","params":{"node":1,"members":[1,2,3,4],"durable":disk}}),
     );
     record_bft(&mut state, json!({"id":2,"method":"start","params":{}}));
     let out: Value = serde_json::from_str(&state.output).unwrap();
@@ -347,7 +347,7 @@ impl Model for BftModelHost {
                 next.trace.clear();
                 record_bft(
                     &mut next,
-                    json!({"id":1,"method":"recover","params":{"node":1,"members":[1,2,3,4],"faults":1,"durable":durable}}),
+                    json!({"id":1,"method":"recover","params":{"node":1,"members":[1,2,3,4],"durable":durable}}),
                 );
                 next.crashed = true;
                 next.wrote = false;

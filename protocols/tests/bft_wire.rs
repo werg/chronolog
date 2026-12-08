@@ -137,7 +137,7 @@ impl Native {
         self.durable = durable.clone();
         self.request(
             "recover",
-            json!({"node":node,"members":[1,2,3,4],"faults":1,"durable":durable}),
+            json!({"node":node,"members":[1,2,3,4],"durable":durable}),
         )
     }
     fn receive(&mut self, body: Value) -> Value {
@@ -203,7 +203,7 @@ fn exact_wire_rejects_ambiguous_values_and_unknown_fields() {
     let mut native = started();
     native.request("propose", json!({"round":0,"value":value()}));
     let wire: WireDurable = serde_json::from_value(native.durable.clone()).unwrap();
-    assert!(wire.clone().into_durable().is_ok());
+    assert!(wire.clone().into_durable(1).is_ok());
     assert_eq!(serde_json::to_value(wire).unwrap(), native.durable);
     let mut extra = native.durable.clone();
     extra["effects"][0]["verified"] = json!(true);
@@ -213,7 +213,7 @@ fn exact_wire_rejects_ambiguous_values_and_unknown_fields() {
     assert!(
         serde_json::from_value::<WireDurable>(reordered)
             .unwrap()
-            .into_durable()
+            .into_durable(1)
             .is_err()
     );
 }
@@ -272,24 +272,76 @@ fn authentication_is_not_a_persisted_boolean_and_recovery_rechecks_original_enve
     assert_eq!(recovered.recover(1, durable.clone())["kind"], "invalid");
     assert_eq!(recovered.authentications.len(), 1);
     recovered.authenticate = true;
+    // The journal records this replica's verdict with the proposal. Replay authenticates
+    // every signature again but never re-validates journaled values.
+    assert_eq!(durable["events"][2]["validity"], "valid");
     recovered.validation = json!({"kind":"missing","requirements":["replay-pages"]});
-    assert_eq!(recovered.recover(1, durable.clone())["kind"], "missing");
-    recovered.validation = json!({"kind":"valid"});
     let ready = recovered.recover(1, durable.clone());
     assert_eq!(ready["kind"], "ready");
     assert_eq!(recovered.durable, durable);
-    assert!(
-        recovered
-            .validations
-            .iter()
-            .all(|v| v["height"] == 1 && v["value"] == value())
-    );
-    assert_eq!(recovered.authentications.len(), 3);
+    assert!(recovered.validations.is_empty());
+    assert_eq!(recovered.authentications.len(), 2);
 
-    let mut forged = durable;
+    let mut forged = durable.clone();
     forged["events"][2]["authentication"]["body"]["sender"] = json!(3);
     let mut corrupt = Native::new();
     assert_eq!(corrupt.recover(1, forged)["kind"], "invalid");
+    let mut forged = durable.clone();
+    forged["events"][2]["validity"] = json!("invalid");
+    assert_eq!(Native::new().recover(1, forged)["kind"], "invalid");
+    let mut forged = durable;
+    forged["events"][1]["validity"] = json!("valid");
+    assert_eq!(Native::new().recover(1, forged)["kind"], "invalid");
+}
+
+#[test]
+fn restart_after_the_frontier_moves_past_a_journaled_proposal_recovers() {
+    // Node 2 receives and prevotes the round-0 proposal, then restarts after the settlement
+    // frontier moved past it: validating that value now fails. The node must not be lost.
+    let mut native = Native::new();
+    assert_eq!(native.recover(2, empty())["kind"], "ready");
+    assert_eq!(native.request("start", json!({}))["kind"], "applied");
+    let applied = native.receive(proposal());
+    assert!(
+        messages(&applied)
+            .iter()
+            .any(|m| m["kind"] == "vote" && m["id"] == value()["id"])
+    );
+    for sender in [1, 2, 3] {
+        let vote = json!({"kind":"vote","height":1,"round":0,"voteType":"prevote","id":value()["id"],"sender":sender});
+        assert_eq!(native.receive(vote)["kind"], "applied");
+    }
+    let locked = native.request("state", json!({}))["state"]["locked"].clone();
+    assert_eq!(locked["value"], value());
+    let durable = native.durable.clone();
+    drop(native);
+
+    for moved in [
+        json!({"kind":"invalid","reason":"SETTLEMENT_FRONTIER_MISMATCH"}),
+        json!({"kind":"missing","requirements":["cas/superseded-delta"]}),
+    ] {
+        let mut restarted = Native::new();
+        restarted.validation = moved;
+        let ready = restarted.recover(2, durable.clone());
+        assert_eq!(ready["kind"], "ready", "{ready}");
+        assert_eq!(ready["state"]["locked"], locked);
+        assert_eq!(restarted.durable, durable);
+        assert!(restarted.validations.is_empty());
+        assert!(!restarted.authentications.is_empty());
+    }
+
+    // A transcript journaled before verdicts were recorded still re-validates on replay.
+    let mut legacy = durable.clone();
+    let event = legacy["events"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|event| event["body"]["kind"] == "proposal")
+        .unwrap();
+    event.as_object_mut().unwrap().remove("validity");
+    let mut restarted = Native::new();
+    assert_eq!(restarted.recover(2, legacy)["kind"], "ready");
+    assert_eq!(restarted.validations.len(), 1);
 }
 
 #[test]
@@ -489,10 +541,7 @@ fn completed_height_anchor_is_independently_authenticated_after_lost_ack() {
 
 fn recover_single(native: &mut Native, durable: Value) -> Value {
     native.durable = durable.clone();
-    native.request(
-        "recover",
-        json!({"node":1,"members":[1],"faults":0,"durable":durable}),
-    )
+    native.request("recover", json!({"node":1,"members":[1],"durable":durable}))
 }
 
 #[test]

@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import fc from 'fast-check'
 import { bytesToHex } from '@chronolog/protocol'
 import { consensusContractId, settlementStatementId, signSettlementStatement, type ConsensusContract, type SettlementStatement } from '@chronolog/authority/settlement'
-import { signConsensusTransport, verifyConsensusTransport, verifySettlementSignature, type ConsensusTransport } from '../../peer-session/src/consensus-config.js'
+import { consensusDriverConfiguration, signConsensusTransport, verifyConsensusTransport, verifySettlementSignature, type ConsensusTransport } from '../../peer-session/src/consensus-config.js'
 import { ref, testSigningKeys } from '../../../test/interpretation-fixtures.js'
 
 describe('authenticated session consensus traffic', () => {
@@ -29,5 +29,24 @@ describe('authenticated session consensus traffic', () => {
     expect(verifySettlementSignature(statement, signature, contract, 'readiness')).toBe(false)
     expect(verifySettlementSignature({ ...statement, predecessor: ref(7) }, signature, contract)).toBe(false)
     expect(settlementStatementId({ ...statement, predecessor: ref(7) })).not.toBe(settlementStatementId(statement))
+  })
+  it('accepts a Tendermint committee of any size with exactly Malachite\'s 2f + 1 threshold', () => {
+    const contract = (n: number, threshold: number, faults: number, profile = 'tendermint-bft'): ConsensusContract => ({
+      format: 'chronolog-consensus-contract/v1', epoch: 0, partition: 'log', verifier: { module: 'cas:sha256-' + ref(2), export: 'verify' },
+      config: { members: Array.from({ length: n }, (_, index) => (index + 1).toString(16).padStart(3904, '0')), threshold, driver: { profile, faults, engine: ref(3) } } })
+    fc.assert(fc.property(fc.integer({ min: 1, max: 256 }), n => {
+      const faults = Math.floor((n - 1) / 3), threshold = Math.floor(2 * n / 3) + 1
+      // More than two thirds, and any two quorums overlap in more than f members.
+      expect(3 * threshold > 2 * n && 3 * (threshold - 1) <= 2 * n && 2 * threshold - n > faults).toBe(true)
+      expect(consensusDriverConfiguration(contract(n, threshold, faults)).threshold).toBe(threshold)
+      for (const [t, f] of [[threshold - 1, faults], [threshold + 1, faults], [threshold, faults + 1], [threshold, faults - 1]] as const) {
+        if (t >= 1 && t <= n && f >= 0) expect(() => consensusDriverConfiguration(contract(n, t, f))).toThrow('CONSENSUS_DRIVER_QUORUM')
+      }
+      // The Raft rule is unchanged: a strict majority.
+      expect(consensusDriverConfiguration(contract(n, Math.floor(n / 2) + 1, Math.floor((n - 1) / 2), 'raft-cft')).threshold).toBe(Math.floor(n / 2) + 1)
+    }), { numRuns: 96 })
+    expect(consensusDriverConfiguration(contract(5, 4, 1)).members).toHaveLength(5)
+    expect(consensusDriverConfiguration(contract(6, 5, 1)).members).toHaveLength(6)
+    expect(() => consensusDriverConfiguration(contract(6, 4, 1))).toThrow('CONSENSUS_DRIVER_QUORUM')
   })
 })

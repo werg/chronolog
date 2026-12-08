@@ -4,7 +4,7 @@
   "core": "raft-rs@0.7.0",
   "wire": "chronolog-consensus-step/v1",
   "artifacts": {
-    "native-linux-x64": "43e62cfa75a5dff3dac77f935a1d192700266a5da9480e452e8cad9f2a7e3c0c",
-    "wasm32-wasip1-step": "bb8f37a4b540eb80a4da73f3a025062fb7dd79d26d1944ecf153fbf0cb191d48"
+    "native-linux-x64": "5190a96dfd593c323fb7d7d6e4fb0b92c53d190a546f05c958a970c63ab54dab",
+    "wasm32-wasip1-step": "8bdce007d0ac03c43e96be77e5e2ac194959f4e1890d2449478f2957cc7043a0"
   }
 }

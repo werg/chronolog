@@ -595,13 +595,40 @@ impl RaftHost {
         Ok(())
     }
 
+    /// Raft traffic is lossy: the core retransmits whatever a peer has not acknowledged, so a
+    /// newer message to a peer supersedes its undelivered older one (heartbeats, appends,
+    /// votes, responses) and the outbox stays bounded however long a peer is unreachable.
+    /// Two kinds are not retransmitted on their own and are kept: a snapshot, until a newer
+    /// snapshot to the same peer (its leader waits for it), and read-index requests and
+    /// responses, each carrying a distinct caller context.
     fn stage_messages(
         next: &mut DurableRaftState,
         messages: Vec<Message>,
     ) -> Result<Vec<OutboundIntent>> {
+        let retained = |kind: MessageType| {
+            matches!(
+                kind,
+                MessageType::MsgReadIndex | MessageType::MsgReadIndexResp
+            )
+        };
         let mut outbound = Vec::new();
         let mut sequence = next.outbound_sequence;
         for message in messages {
+            let kind = message.get_msg_type();
+            if !retained(kind) {
+                next.outbox.retain(|old| {
+                    old.to != message.to
+                        || decode::<Message>(&old.bytes).is_ok_and(|old| {
+                            let old = old.get_msg_type();
+                            retained(old)
+                                || (old == MessageType::MsgSnapshot
+                                    && kind != MessageType::MsgSnapshot)
+                        })
+                });
+                outbound.retain(|old: &OutboundIntent| {
+                    next.outbox.iter().any(|kept| kept.sequence == old.sequence)
+                });
+            }
             sequence = sequence.checked_add(1).ok_or("outbox sequence exhausted")?;
             let intent = OutboundIntent {
                 sequence,
@@ -725,6 +752,13 @@ impl RaftHost {
             }
         }
         outbound.extend(later);
+        // A later message of the same Ready may have superseded an earlier one.
+        outbound.retain(|intent| {
+            self.durable
+                .outbox
+                .iter()
+                .any(|kept| kept.sequence == intent.sequence)
+        });
         let effects = PersistedEffects {
             outbound,
             execute: self.pending_execution()?,

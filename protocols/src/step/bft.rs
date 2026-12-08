@@ -19,7 +19,6 @@ pub struct Request {
 struct Recover {
     node: Peer,
     members: Vec<Peer>,
-    faults: usize,
     durable: WireDurable,
 }
 #[derive(Deserialize)]
@@ -310,6 +309,7 @@ impl<E: Exchange> BftVerification<WireContext> for Verification<'_, E> {
 }
 struct Persistence<'a, E> {
     id: u64,
+    members: usize,
     io: &'a RefCell<Channel<E>>,
 }
 impl<E: Exchange> BftPersistence<WireContext> for Persistence<'_, E> {
@@ -319,7 +319,7 @@ impl<E: Exchange> BftPersistence<WireContext> for Persistence<'_, E> {
         next: &DurableBftState<WireContext>,
     ) -> Result<(), String> {
         let wire = WireDurable::from_durable(next);
-        wire.check()?;
+        wire.check(self.members)?;
         if wire.revision != expected_revision + 1 {
             return Err("persistence revision mismatch".into());
         }
@@ -350,13 +350,15 @@ pub fn execute<E: Exchange>(
         }
         let p: Recover = params(request.params)?;
         let members = Members::from_peers(p.members).map_err(BftError::Invalid)?;
-        let durable = p.durable.into_durable().map_err(BftError::Invalid)?;
+        let durable = p
+            .durable
+            .into_durable(members.0.len())
+            .map_err(BftError::Invalid)?;
         let recovered = BftHost::recover(
             WireContext,
             BlockHeight::INITIAL,
             members,
             p.node,
-            p.faults,
             durable,
             &verification,
         )?;
@@ -412,7 +414,11 @@ pub fn execute<E: Exchange>(
         host.install_checkpoint(
             anchor.clone(),
             &verification,
-            &mut Persistence { id: request.id, io },
+            &mut Persistence {
+                id: request.id,
+                members: host.committee_size(),
+                io,
+            },
         )?;
         if host.durable().revision != previous_revision {
             *checkpoint_pending = true;
@@ -433,7 +439,7 @@ pub fn execute<E: Exchange>(
         return Ok(json!({ "kind": "ready", "state": WireState::capture(host) }));
     }
     if request.method != "advance" {
-        WireState::capture(host).ensure_operational()?;
+        WireState::capture(host).ensure_operational(host.committee_size())?;
     }
     let event = match request.method.as_str() {
         "start" => {
@@ -455,8 +461,10 @@ pub fn execute<E: Exchange>(
             WireEvent::Receive {
                 body: p.body,
                 authentication: p.authentication,
+                validity: None,
             }
             .into_event()
+            .map_err(BftError::Invalid)?
         }
         "timeout" => {
             let p: TimeoutParams = params(request.params)?;
@@ -479,7 +487,11 @@ pub fn execute<E: Exchange>(
         _ => return Err(BftError::Invalid("unknown method".into())),
     };
     let previous_sequence = host.durable().effect_offset + host.durable().effects.len() as u64;
-    let mut persistence = Persistence { id: request.id, io };
+    let mut persistence = Persistence {
+        id: request.id,
+        members: host.committee_size(),
+        io,
+    };
     host.step(event, &verification, &mut persistence)?;
     let state = WireState::capture(host);
     let effects: Vec<_> = state
@@ -492,15 +504,20 @@ pub fn execute<E: Exchange>(
 }
 
 /// Recover original evidence in linear passes: fetch/authenticate each immutable envelope
-/// once, then replay the actual driver with command-local answers. No trust bit is stored.
+/// once, then replay the actual driver with command-local answers. Every signature is
+/// authenticated again. Values are validated only for the completed-height anchor and for
+/// proposals journaled without their verdict; this replica's own recorded verdicts replay.
 pub fn recovery_verifications(id: u64, params: Json) -> Result<Vec<Json>, String> {
     let p: Recover = serde_json::from_value(params).map_err(|e| e.to_string())?;
-    p.durable.check()?;
+    p.durable.check(p.members.len())?;
     let mut auth = Vec::new();
     let mut values = Vec::new();
-    let mut add_message = |body: &Message, authentication: &Authentication, scope: &str| {
+    let mut add_message = |body: &Message,
+                           authentication: &Authentication,
+                           scope: &str,
+                           validate: bool| {
         auth.push(json!({"id":id,"authenticate":{"kind":body.kind(),"scope":scope,"body":body,"sender":body.sender(),"authentication":authentication}}));
-        if let Message::Proposal(proposal) = body {
+        if let (Message::Proposal(proposal), true) = (body, validate) {
             values.push(
                 json!({"id":id,"validate":{"height":proposal.height,"value":proposal.value}}),
             );
@@ -511,28 +528,20 @@ pub fn recovery_verifications(id: u64, params: Json) -> Result<Vec<Json>, String
             &anchor.proposal.body,
             &anchor.proposal.authentication,
             "checkpoint",
+            true,
         );
         for vote in &anchor.precommits {
-            add_message(&vote.body, &vote.authentication, "checkpoint");
+            add_message(&vote.body, &vote.authentication, "checkpoint", false);
         }
     }
     for event in &p.durable.events {
         if let WireEvent::Receive {
             body,
             authentication,
+            validity,
         } = event
         {
-            add_message(body, authentication, "receive");
-        }
-    }
-    let height = p
-        .durable
-        .anchor
-        .as_ref()
-        .map_or(1, |anchor| anchor.height.0 + 1);
-    for event in &p.durable.events {
-        if let WireEvent::Propose { value, .. } = event {
-            values.push(json!({"id":id,"validate":{"height":height,"value":value}}));
+            add_message(body, authentication, "receive", validity.is_none());
         }
     }
     if let Some(anchor) = &p.durable.anchor

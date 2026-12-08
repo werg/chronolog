@@ -4,8 +4,8 @@
 //! Incoming votes/proposals are authenticated by the configured host service before the driver;
 //! proposal validation calls the common interpretation executor. Missing input suspends a step.
 use malachite_core_types::{
-    Context, Height, NilOrVal, Proposal, Round, SignedProposal, SignedVote, Timeout, Validator,
-    ValidatorSet, Validity, Value, ValueId, Vote, VoteType,
+    Context, Height, NilOrVal, Proposal, Round, SignedProposal, SignedVote, ThresholdParam,
+    Timeout, Validator, ValidatorSet, Validity, Value, ValueId, Vote, VoteType,
 };
 use malachite_driver::{Driver, Input, Output, ThresholdParams};
 use std::fmt::Debug;
@@ -13,11 +13,22 @@ use std::fmt::Debug;
 /// Far-future traffic remains a sender retry obligation until this bounded window advances.
 pub const FUTURE_ROUND_WINDOW: u32 = 16;
 
+/// Votes that decide in a unit-weight committee of `members`: Malachite's own 2f+1
+/// threshold, i.e. more than two thirds, floor(2n/3) + 1. Any n >= 1 is accepted; it
+/// tolerates floor((n - 1) / 3) Byzantine members.
+pub fn decision_quorum(members: usize) -> usize {
+    ThresholdParam::TWO_F_PLUS_ONE.min_expected(members as u64) as usize
+}
+
 #[derive(Clone, Debug)]
 pub enum BftEvent<C: Context + Debug> {
     Start,
     Propose(Round, C::Value),
     Proposal(SignedProposal<C>),
+    /// Journal form of a received proposal with the verdict this replica gave it on receipt.
+    /// Replay authenticates the original signature again but does not re-run validation: the
+    /// frontier the value was checked against may since have moved. Never a step input.
+    ReceivedProposal(SignedProposal<C>, Validity),
     Vote(SignedVote<C>),
     Timeout(C::Height, Timeout),
     Advance(ValueId<C>),
@@ -48,6 +59,16 @@ pub struct DurableBftState<C: Context + Debug> {
     /// The host signs/publishes only after this record has crossed its strict durability fence.
     pub effects: Vec<Output<C>>,
 }
+impl<C: Context + Debug> BftEvent<C> {
+    /// The signed proposal a received-proposal event carries, in either journal form.
+    pub fn received_proposal(&self) -> Option<&SignedProposal<C>> {
+        match self {
+            Self::Proposal(proposal) | Self::ReceivedProposal(proposal, _) => Some(proposal),
+            _ => None,
+        }
+    }
+}
+
 impl<C: Context + Debug> Default for DurableBftState<C> {
     fn default() -> Self {
         Self {
@@ -125,19 +146,12 @@ impl<C: Context + Debug> BftHost<C> {
         height: C::Height,
         members: C::ValidatorSet,
         address: C::Address,
-        faults: usize,
         durable: DurableBftState<C>,
         verification: &impl BftVerification<C>,
     ) -> Result<Self, BftError> {
-        if members.count()
-            != faults
-                .checked_mul(3)
-                .and_then(|n| n.checked_add(1))
-                .unwrap_or(0)
-            || members.get_by_address(&address).is_none()
-        {
+        if members.count() == 0 || members.get_by_address(&address).is_none() {
             return Err(BftError::Invalid(
-                "equal-weight n = 3f + 1 committee required".into(),
+                "nonempty committee containing this replica required".into(),
             ));
         }
         let mut addresses = std::collections::BTreeSet::new();
@@ -189,7 +203,10 @@ impl<C: Context + Debug> BftHost<C> {
                     "duplicate safety transcript input".into(),
                 ));
             }
-            effects.extend(host.transition(event.clone(), verification)?);
+            // Recorded inputs were authenticated and validated when they were journaled.
+            // Signatures are checked again; recorded proposal verdicts are replayed as-is.
+            let (output, _) = host.transition(event.clone(), verification, true)?;
+            effects.extend(output);
             host.durable.events.push(event.clone());
         }
         if effects != durable.effects
@@ -235,8 +252,7 @@ impl<C: Context + Debug> BftHost<C> {
                 "decision anchor proposal signature".into(),
             ));
         }
-        let quorum = (members.count() - 1) / 3 * 2 + 1;
-        if anchor.precommits.len() != quorum {
+        if anchor.precommits.len() != decision_quorum(members.count()) {
             return Err(BftError::Invalid(
                 "exact decision anchor quorum required".into(),
             ));
@@ -285,16 +301,13 @@ impl<C: Context + Debug> BftHost<C> {
             .durable
             .events
             .iter()
-            .find_map(|event| match event {
-                BftEvent::Proposal(proposal)
-                    if proposal.height() == height
-                        && proposal.round() == round
-                        && proposal.value().id() == *expected =>
-                {
-                    Some(proposal.clone())
-                }
-                _ => None,
+            .filter_map(BftEvent::received_proposal)
+            .find(|proposal| {
+                proposal.height() == height
+                    && proposal.round() == round
+                    && proposal.value().id() == *expected
             })
+            .cloned()
             .ok_or_else(|| BftError::Missing(vec!["protocol/signed-decided-proposal".into()]))?;
         let mut votes = std::collections::BTreeMap::new();
         for event in &self.durable.events {
@@ -309,7 +322,7 @@ impl<C: Context + Debug> BftHost<C> {
                     .or_insert_with(|| vote.clone());
             }
         }
-        let quorum = (self.members.count() - 1) / 3 * 2 + 1;
+        let quorum = decision_quorum(self.members.count());
         if votes.len() < quorum {
             return Err(BftError::Missing(vec![
                 "protocol/decision-precommits".into(),
@@ -399,7 +412,7 @@ impl<C: Context + Debug> BftHost<C> {
             poisoned: false,
             scheduled: Vec::new(),
         };
-        let output = candidate.transition(BftEvent::Start, verification)?;
+        let (output, _) = candidate.transition(BftEvent::Start, verification, false)?;
         let next = DurableBftState {
             revision: self
                 .durable
@@ -434,17 +447,18 @@ impl<C: Context + Debug> BftHost<C> {
         verification: &impl BftVerification<C>,
     ) -> Result<bool, BftError> {
         match event {
-            BftEvent::Proposal(proposal) => {
-                if let Some(old) = self.durable.events.iter().find_map(|event| match event {
-                    BftEvent::Proposal(old)
-                        if old.height() == proposal.height()
+            BftEvent::Proposal(proposal) | BftEvent::ReceivedProposal(proposal, _) => {
+                if let Some(old) = self
+                    .durable
+                    .events
+                    .iter()
+                    .filter_map(BftEvent::received_proposal)
+                    .find(|old| {
+                        old.height() == proposal.height()
                             && old.round() == proposal.round()
-                            && old.validator_address() == proposal.validator_address() =>
-                    {
-                        Some(old)
-                    }
-                    _ => None,
-                }) {
+                            && old.validator_address() == proposal.validator_address()
+                    })
+                {
                     let member = self
                         .members
                         .get_by_address(proposal.validator_address())
@@ -521,6 +535,9 @@ impl<C: Context + Debug> BftHost<C> {
     pub fn durable(&self) -> &DurableBftState<C> {
         &self.durable
     }
+    pub fn committee_size(&self) -> usize {
+        self.members.count()
+    }
 
     pub fn scheduled(&self) -> &[(C::Height, Timeout)] {
         &self.scheduled
@@ -546,11 +563,24 @@ impl<C: Context + Debug> BftHost<C> {
         Ok(())
     }
 
+    /// Apply one input. `replay` marks an input read back from this replica's own journal:
+    /// its value verdict is the recorded one. Returns the outputs and the journal record.
     fn transition(
         &mut self,
         event: BftEvent<C>,
         verification: &impl BftVerification<C>,
-    ) -> Result<Vec<Output<C>>, BftError> {
+        replay: bool,
+    ) -> Result<(Vec<Output<C>>, BftEvent<C>), BftError> {
+        let mut record = event.clone();
+        let recorded = match &event {
+            BftEvent::ReceivedProposal(_, validity) if replay => Some(*validity),
+            BftEvent::ReceivedProposal(..) => {
+                return Err(BftError::Invalid(
+                    "recorded proposal verdicts are journal-only".into(),
+                ));
+            }
+            _ => None,
+        };
         let input = match event {
             BftEvent::Start => {
                 if self.driver.round().is_defined() {
@@ -566,14 +596,16 @@ impl<C: Context + Debug> BftHost<C> {
                 if round != self.driver.round() || &self.proposer(round) != self.driver.address() {
                     return Err(BftError::Invalid("not current proposer".into()));
                 }
-                if verification.validate_value(self.driver.height(), &value)? != Validity::Valid {
+                if !replay
+                    && verification.validate_value(self.driver.height(), &value)? != Validity::Valid
+                {
                     return Err(BftError::Invalid(
                         "invalid locally proposed interpretation".into(),
                     ));
                 }
                 Input::ProposeValue(round, value)
             }
-            BftEvent::Proposal(proposal) => {
+            BftEvent::Proposal(proposal) | BftEvent::ReceivedProposal(proposal, _) => {
                 if proposal.height() != self.driver.height()
                     || proposal.round().is_nil()
                     || proposal.pol_round() >= proposal.round()
@@ -589,7 +621,11 @@ impl<C: Context + Debug> BftHost<C> {
                     return Err(BftError::Invalid("proposal signature".into()));
                 }
                 self.admit_round(proposal.round())?;
-                let validity = verification.validate_value(proposal.height(), proposal.value())?;
+                let validity = match recorded {
+                    Some(validity) => validity,
+                    None => verification.validate_value(proposal.height(), proposal.value())?,
+                };
+                record = BftEvent::ReceivedProposal(proposal.clone(), validity);
                 Input::Proposal(proposal, validity)
             }
             BftEvent::Vote(vote) => {
@@ -665,7 +701,7 @@ impl<C: Context + Debug> BftHost<C> {
                 }
             }
         }
-        Ok(outputs)
+        Ok((outputs, record))
     }
 
     /// The production driver is the only transition implementation. Effects are returned only
@@ -679,6 +715,11 @@ impl<C: Context + Debug> BftHost<C> {
         if self.poisoned {
             return Err(BftError::Storage("recovery required".into()));
         }
+        if matches!(event, BftEvent::ReceivedProposal(..)) {
+            return Err(BftError::Invalid(
+                "recorded proposal verdicts are journal-only".into(),
+            ));
+        }
         if self.duplicate(&event, verification)? {
             return Ok(Vec::new());
         }
@@ -687,8 +728,8 @@ impl<C: Context + Debug> BftHost<C> {
             _ => None,
         };
         self.transition_started = false;
-        let output = match self.transition(event.clone(), verification) {
-            Ok(output) => output,
+        let (output, record) = match self.transition(event, verification, false) {
+            Ok(applied) => applied,
             Err(error) => {
                 // Input authentication/availability errors leave the driver untouched. If an
                 // upstream transition failed after mutation, rebuild only from committed events.
@@ -698,7 +739,6 @@ impl<C: Context + Debug> BftHost<C> {
                         self.initial_height,
                         self.members.clone(),
                         self.driver.address().clone(),
-                        (self.members.count() - 1) / 3,
                         self.durable.clone(),
                         verification,
                     );
@@ -731,7 +771,7 @@ impl<C: Context + Debug> BftHost<C> {
             next.events = vec![BftEvent::Start];
             next.effects = output.clone();
         } else {
-            next.events.push(event);
+            next.events.push(record);
             next.effects.extend(output.clone());
         }
         if let Err(error) = persistence.commit(self.durable.revision, &next) {
