@@ -357,6 +357,8 @@ are covered end-to-end in `packages/datalog/src/datalog.test.ts`:
 
    Key groups are outside the Datalog program: `group_policy(Group, Policy)` (needs `admin`) names who holds a group's keys (roles, the owner accounts, accounts, device keys, account prefixes, excluded account prefixes; no policy: every reader). Only a member the policy admits may start the group's epoch (`group_epoch`), members deliver its keys only to admitted members, and a fact after which a member entitled before is not (removed, demoted, left out by a narrower policy) marks the group stale until a new epoch starts. The policy is public metadata on the log; it never names the group's topics' contents.
 
+   `member_wrap_key(Principal, WrapKey)` (needs `admit`, for a current member) records the ML-KEM-768 public key of a member that is not online to publish its own, such as a keyring whose secret is kept elsewhere; members then seal it keys at once. A wrap key the member published itself (`wrap_key`) is never replaced.
+
    Branch read rules are outside it too: `branch_policy(Branch, Policy)` (needs `admin`) names who a page host serves a published branch to (`read.mode` `all`, `members` or `restricted` with the accounts, device keys, links such as `invite:<id>` and attested org groups it names; `hidden` answers others as not found; a `personal` branch's `owner` always reads it). The host enforces it (a service-enforced read rule, evaluated by `@chronolog/protocol`'s `evaluateBranchRead`); `null` removes it.
 2. `openAdmission` — zero-OAuth public admission with role capabilities, revocations, and seals.
 3. `multisigAdmission` — M-of-N threshold admission and M-of-N revocation.

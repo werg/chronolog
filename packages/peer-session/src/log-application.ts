@@ -1008,8 +1008,12 @@ export class LogApplicationSession {
   }
 
   /** Admit a device with a role (needs `admit`; `admin` for owners and admins). */
-  async admitMember(params: { readonly principalHex: string; readonly role: AuthorityRole; readonly accountId?: string }): Promise<void> {
-    await this.#authority([{ relation: 'admit', principalHex: params.principalHex, role: params.role, ...(params.accountId !== undefined ? { accountId: params.accountId } : {}) }])
+  async admitMember(params: { readonly principalHex: string; readonly role: AuthorityRole; readonly accountId?: string; readonly wrapKeyHex?: string }): Promise<void> {
+    await this.#authority([
+      { relation: 'admit', principalHex: params.principalHex, role: params.role, ...(params.accountId !== undefined ? { accountId: params.accountId } : {}) },
+      // A member that is not online (a keyring kept elsewhere): its wrap key in the same fact
+      ...(params.wrapKeyHex !== undefined ? [{ relation: 'member_wrap_key' as const, principalHex: params.principalHex, wrapKeyHex: params.wrapKeyHex }] : []),
+    ])
     await this.#deliverKeys()
   }
 

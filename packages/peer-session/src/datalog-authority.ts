@@ -233,6 +233,12 @@ export type AuthorityAssertion =
    * epoch keys to it. A later one replaces it.
    */
   | { readonly relation: 'wrap_key'; readonly wrapKeyHex: string }
+  /**
+   * A member's ML-KEM-768 public key as its admitter knows it (needs `admit`), for a member that is
+   * not online to publish its own: a keyring whose secret is kept elsewhere. Members then seal it
+   * keys at once. A wrap key the member published itself is never replaced.
+   */
+  | { readonly relation: 'member_wrap_key'; readonly principalHex: string; readonly wrapKeyHex: string }
   /** Report a notice whose tags do not match its pinned notification view (needs `read`). */
   | { readonly relation: 'bad_notice'; readonly group: string; readonly senderHex: string; readonly factHash: string; readonly viewHash: string }
   /** Confirm a reported bad notice after recomputing it (needs `read`). */
@@ -337,6 +343,8 @@ function assertionToPart(a: AuthorityAssertion): FactPart {
       return { kind: 'assertion', relation: 'seal', tuple: [a.action, a.resource] }
     case 'wrap_key':
       return { kind: 'assertion', relation: 'wrap_key', tuple: [a.wrapKeyHex] }
+    case 'member_wrap_key':
+      return { kind: 'assertion', relation: 'member_wrap_key', tuple: [a.principalHex, a.wrapKeyHex] }
     case 'bad_notice':
       return { kind: 'assertion', relation: 'bad_notice', tuple: [a.group, a.senderHex, a.factHash, a.viewHash] }
     case 'bad_notice_confirm':
@@ -512,6 +520,9 @@ export function partToAssertion(part: FactPart): AuthorityAssertion | null {
       // An ML-KEM-768 public key is 1184 bytes
       if (t.length !== 1 || typeof t[0] !== 'string' || !/^[0-9a-f]{2368}$/u.test(t[0])) return null
       return { relation: 'wrap_key', wrapKeyHex: t[0] }
+    case 'member_wrap_key':
+      if (t.length !== 2 || !isStr(t[0]) || typeof t[1] !== 'string' || !/^[0-9a-f]{2368}$/u.test(t[1])) return null
+      return { relation: 'member_wrap_key', principalHex: t[0], wrapKeyHex: t[1] }
     case 'seal':
       if (t.length !== 2 || !isStr(t[0]) || !SEALABLE.has(t[0]) || !isStr(t[1])) return null
       return { relation: 'seal', action: t[0] as SealableAction, resource: t[1] }
@@ -1597,6 +1608,12 @@ export function applyAuthorityFact(
       case 'wrap_key': {
         if (!has('read')) return reject('AUTHORITY_UNAUTHORIZED', 'publishing a wrap key needs read')
         next.wrapKeys.set(author, a.wrapKeyHex)
+        break
+      }
+      case 'member_wrap_key': {
+        if (!has('admit')) return reject('AUTHORITY_UNAUTHORIZED', "stating a member's wrap key needs admit")
+        if (!next.roles.has(a.principalHex) || next.revoked.has(a.principalHex)) return reject('AUTHORITY_MALFORMED', 'the wrap key must name a current member')
+        if (!next.wrapKeys.has(a.principalHex)) next.wrapKeys.set(a.principalHex, a.wrapKeyHex)
         break
       }
       case 'seal': {
