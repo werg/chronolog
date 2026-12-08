@@ -120,6 +120,18 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
           updates: [{ topic: ctx.topic, input: (input ?? null) as JsonValue }],
           updateIndex: 0,
         },
+        // `ctx.effectId(slot)`: a write's effects are named by the write (its log, partition,
+        // author and fact id), so a redelivered or re-folded write names the same effects
+        effectIdentity: {
+          request: {
+            logId: options.logId,
+            topic: 'application',
+            partition: ctx.label === 'public' ? 'public' : `encrypted/${ctx.label}`,
+            author: ctx.authorHex,
+            commandId: ctx.factId,
+          },
+          prefix: '',
+        },
         readOnly: false,
         maxFuel: Math.max(1, ctx.meter.remaining),
       }

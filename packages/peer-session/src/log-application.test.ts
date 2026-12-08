@@ -99,6 +99,39 @@ describe('the application session over a log service', () => {
     expect([...(await app.query<string[]>('notes', null))].sort()).toEqual(['four', 'one', 'three', 'two'])
     await app.close()
   }, 60_000)
+
+  it('names a write\'s effects by the write itself (ctx.effectId), the same when the write is folded again', async () => {
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const owner = createLogIdentity()
+    const genesis = await createLog(host, {
+      creator: owner,
+      domains: [{ domain: 'notes', label: 'public', isDefaultDomain: true, topics: ['notes'], order: 'arrival' }],
+    })
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains,
+      modules: { cas, sandbox: new (await import('@chronolog/materializer')).QuickJsSandbox() } })
+    await setup.bootFromHost()
+    const program = 'export default { reduce(state, tx, ctx) { return { ok: true, state: [...(state ?? []), ctx.effectId("notify", 0)] } }, query(state) { return state ?? [] } }'
+    const module = `cas:sha256-${await cas.put(new TextEncoder().encode(program), [], 'public')}`
+    expect((await setup.bindTopic({ domain: 'notes', topic: 'notes', module, initialState: [] })).ok).toBe(true)
+    const store = new MemoryBytesStore()
+    const app = await LogApplicationSession.open({ genesis, identity: owner, host, store, syncIntervalMs: 0 })
+    await app.sync()
+    const first = await app.write('notes', 'add', 'a')
+    const second = await app.write('notes', 'add', 'b')
+    expect(await first.materialized()).toMatchObject({ outcome: 'accepted', rejectionCode: null })
+    expect((await second.finalized()).outcome).toBe('accepted')
+    const ids = await app.query<string[]>('notes', null)
+    expect(ids).toHaveLength(2)
+    expect(ids[0]).toMatch(/^[0-9a-f]{64}$/u)
+    expect(ids[0]).not.toBe(ids[1])
+    await app.close()
+    // Folded again on another device: the same effect ids
+    const other = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+    await other.sync()
+    expect(await other.query<string[]>('notes', null)).toEqual(ids)
+    await other.close()
+  }, 60_000)
 })
 
 describe('members and keys over a log service', () => {
