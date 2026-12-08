@@ -1,0 +1,161 @@
+import { describe, expect, it } from 'vitest'
+import { utf8 } from '@chronolog/canonical'
+import { MemoryBytesStore } from './bytes-store.js'
+import { ContentAddressedStore } from './cas.js'
+import {
+  createOverlayCas,
+  createScopedCas,
+  diffMerklePageRoots,
+  MERKLE_PAGE_SIZE,
+  MerklePageFile,
+} from './merkle-pages.js'
+
+class MissingCasError extends Error {
+  constructor(readonly hash: string, readonly parent?: string) {
+    super(`MISSING_CAS:${hash}`)
+  }
+}
+
+function makeCas(): ContentAddressedStore {
+  return new ContentAddressedStore({ store: new MemoryBytesStore() })
+}
+
+const throwMissing = (hash: string, parent?: string): never => {
+  throw new MissingCasError(hash, parent)
+}
+
+describe('MerklePageFile (Phase 1 storage foundation)', () => {
+  it('never resurrects truncated pages when truncated and re-extended (reviewer reproduction)', () => {
+    const cas = makeCas()
+    const file = new MerklePageFile({
+      dbRoot: null,
+      cas,
+      partition: 'private',
+      onMissingCas: throwMissing,
+    })
+
+    // 1. Write three 4 KiB pages filled with 0x53
+    const threePages = new Uint8Array(3 * MERKLE_PAGE_SIZE).fill(0x53)
+    file.writeFrom(0, threePages)
+    const root1 = file.commit()
+
+    // 2. Truncate to two pages and commit
+    const f2 = new MerklePageFile({ dbRoot: root1, cas, partition: 'private', onMissingCas: throwMissing })
+    f2.truncate(2 * MERKLE_PAGE_SIZE)
+    const root2 = f2.commit()
+
+    // 3. Extend back to three pages and commit
+    const f3 = new MerklePageFile({ dbRoot: root2, cas, partition: 'private', onMissingCas: throwMissing })
+    f3.truncate(3 * MERKLE_PAGE_SIZE)
+    const root3 = f3.commit()
+
+    // 4. Read third page from fresh handle — MUST be all zeros
+    const f4 = new MerklePageFile({ dbRoot: root3, cas, partition: 'private', onMissingCas: throwMissing })
+    const page2 = f4.readRange(2 * MERKLE_PAGE_SIZE, MERKLE_PAGE_SIZE)
+    expect(page2.every(b => b === 0)).toBe(true)
+    // First two pages remain 0x53
+    expect(f4.readRange(0, MERKLE_PAGE_SIZE).every(b => b === 0x53)).toBe(true)
+    expect(f4.readRange(MERKLE_PAGE_SIZE, MERKLE_PAGE_SIZE).every(b => b === 0x53)).toBe(true)
+  })
+
+  it('clears all deleted pages across consecutive uncommitted truncations and partial-tail zeroing', () => {
+    const cas = makeCas()
+    const file = new MerklePageFile({ dbRoot: null, cas, partition: 'private', onMissingCas: throwMissing })
+    file.writeFrom(0, new Uint8Array(4 * MERKLE_PAGE_SIZE).fill(0xaa))
+    const root1 = file.commit()
+
+    const f2 = new MerklePageFile({ dbRoot: root1, cas, partition: 'private', onMissingCas: throwMissing })
+    f2.truncate(3 * MERKLE_PAGE_SIZE)
+    f2.truncate(MERKLE_PAGE_SIZE + 100) // partial tail inside page 1 + drops page 2 & 3
+    const root2 = f2.commit()
+
+    const f3 = new MerklePageFile({ dbRoot: root2, cas, partition: 'private', onMissingCas: throwMissing })
+    f3.truncate(4 * MERKLE_PAGE_SIZE)
+    const root3 = f3.commit()
+
+    const f4 = new MerklePageFile({ dbRoot: root3, cas, partition: 'private', onMissingCas: throwMissing })
+    expect(f4.readRange(MERKLE_PAGE_SIZE, 100).every(b => b === 0xaa)).toBe(true)
+    expect(f4.readRange(MERKLE_PAGE_SIZE + 100, MERKLE_PAGE_SIZE - 100).every(b => b === 0)).toBe(true)
+    expect(f4.readRange(2 * MERKLE_PAGE_SIZE, 2 * MERKLE_PAGE_SIZE).every(b => b === 0)).toBe(true)
+  })
+
+  it('handles sparse holes, multi-level tree depth growth & shrink (70 pages -> 1 page -> 70 pages), and 64 KiB pageSize', () => {
+    const cas = makeCas()
+    const pageSize = 65536
+    const file = new MerklePageFile({
+      dbRoot: null,
+      cas,
+      partition: 'private',
+      pageSize,
+      maxCachedPages: 4, // exercise bounded LRU eviction
+      onMissingCas: throwMissing,
+    })
+
+    // Write page 0 and page 68 (depth 2, sparse holes in pages 1..67)
+    file.writeRange(0, new Uint8Array([1, 2, 3, 4]))
+    file.writeRange(68 * pageSize + 10, new Uint8Array([9, 8, 7]))
+    const rootDeep = file.commit()
+
+    const reader = new MerklePageFile({ dbRoot: rootDeep, cas, partition: 'private', pageSize, maxCachedPages: 2, onMissingCas: throwMissing })
+    expect(reader.byteLength).toBe(68 * pageSize + 13)
+    expect(reader.readRange(30 * pageSize, 64).every(b => b === 0)).toBe(true)
+    expect([...reader.readRange(68 * pageSize + 10, 3)]).toEqual([9, 8, 7])
+
+    // Shrink across depth 2 -> depth 0 (1 page)
+    reader.truncate(pageSize)
+    const rootShallow = reader.commit()
+    const diffShrink = diffMerklePageRoots(cas, rootDeep, rootShallow, 'any')
+    expect(diffShrink.removedPages).toEqual([68])
+    expect(diffShrink.modifiedPages).toEqual([])
+
+    // Re-extend to 70 pages: page 68 must stay zero!
+    const grown = new MerklePageFile({ dbRoot: rootShallow, cas, partition: 'private', pageSize, onMissingCas: throwMissing })
+    grown.truncate(70 * pageSize)
+    const rootRegrown = grown.commit()
+    const check = new MerklePageFile({ dbRoot: rootRegrown, cas, partition: 'private', pageSize, onMissingCas: throwMissing })
+    expect(check.readRange(68 * pageSize + 10, 3).every(b => b === 0)).toBe(true)
+    expect([...check.readRange(0, 4)]).toEqual([1, 2, 3, 4])
+  })
+
+  it('rejects negative/invalid offsets, malformed manifests, and pageSize mismatches; suspends on missing CAS nodes', () => {
+    const cas = makeCas()
+    const file = new MerklePageFile({ dbRoot: null, cas, partition: 'public', onMissingCas: throwMissing })
+    expect(() => file.readRange(-1, 10)).toThrow('MERKLE_PAGE_INVALID_OFFSET')
+    expect(() => file.writeRange(1.5, new Uint8Array(2))).toThrow('MERKLE_PAGE_INVALID_OFFSET')
+    expect(() => file.truncate(-5)).toThrow('MERKLE_PAGE_INVALID_SIZE')
+
+    // Malformed manifest
+    const badRoot = cas.putSync(utf8(JSON.stringify({ v: 1, pageSize: 1234, byteLength: 0, depth: 0, treeRoot: null })), [], 'public')
+    expect(() => new MerklePageFile({ dbRoot: badRoot, cas, partition: 'public', onMissingCas: throwMissing })).toThrow('MERKLE_PAGE_MANIFEST_INVALID')
+
+    // Missing CAS node suspension
+    expect(() => new MerklePageFile({ dbRoot: 'f'.repeat(64), cas, partition: 'public', onMissingCas: throwMissing })).toThrow(MissingCasError)
+
+    // Page size mismatch on open
+    file.writeRange(0, new Uint8Array([42]))
+    const r4k = file.commit()
+    expect(() => new MerklePageFile({ dbRoot: r4k, cas, partition: 'public', pageSize: 65536, onMissingCas: throwMissing })).toThrow('MERKLE_PAGE_SIZE_MISMATCH')
+  })
+
+  it('isolates clone() mutations and enforces createScopedCas partition boundaries', () => {
+    const cas = makeCas()
+    const overlay = createOverlayCas(cas)
+    const f1 = new MerklePageFile({ dbRoot: null, cas: overlay, partition: 'private', onMissingCas: throwMissing })
+    f1.writeRange(0, new Uint8Array([10, 20, 30]))
+
+    const f2 = f1.clone()
+    f2.writeRange(0, new Uint8Array([99, 98, 97]))
+    expect([...f1.readRange(0, 3)]).toEqual([10, 20, 30])
+    expect([...f2.readRange(0, 3)]).toEqual([99, 98, 97])
+
+    // Scoped CAS prevents public-only reader from reading private nodes via 'any'
+    const privHash = cas.putSync(new Uint8Array([7, 7, 7]), [], 'private')
+    const pubHash = cas.putSync(new Uint8Array([1, 1, 1]), [], 'public')
+    const publicOnlyCas = createScopedCas(cas, { readPartitions: ['public'], writePartition: 'public' })
+
+    expect(publicOnlyCas.getSync(pubHash, 'any')?.bytes).toEqual(new Uint8Array([1, 1, 1]))
+    expect(publicOnlyCas.getSync(privHash, 'any')).toBeNull()
+    expect(() => publicOnlyCas.getSync(privHash, 'private')).toThrow('CAS_READ_PARTITION_FORBIDDEN')
+    expect(() => publicOnlyCas.putSync(new Uint8Array([2]), [], 'private')).toThrow('CAS_WRITE_PARTITION_FORBIDDEN')
+  })
+})

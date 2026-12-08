@@ -172,8 +172,21 @@ export class KernelCodecError extends Error {
 }
 
 const FACT_SIGN_DOMAIN = utf8('chronolog/fact/v1')
+const INTENT_ID_DOMAIN = utf8('chronolog/intent/v1')
 const NOTICE_SIGN_DOMAIN = utf8('chronolog/notice-header/v1')
 const STATEMENT_SIGN_DOMAIN = utf8('chronolog/statement/v1')
+
+/** Assertion relations that carry optional evidence/claims rather than semantic intent. */
+export const EVIDENCE_ASSERTION_RELATIONS: ReadonlySet<string> = new Set([
+  'claim',
+  'audit',
+  'challenge',
+])
+
+/** True when a fact part is optional evidence (excluded from semantic invocation identity). */
+export function isEvidenceAssertionPart(part: FactPart): boolean {
+  return part.kind === 'assertion' && EVIDENCE_ASSERTION_RELATIONS.has(part.relation)
+}
 
 function assertHashHex(value: string, field: string): void {
   if (!HASH_HEX_RE.test(value)) {
@@ -373,6 +386,33 @@ export function decodeSignedFact(bytes: Uint8Array): SignedFact {
 export function computeFactId(fact: SignedFact): string {
   const bodyBytes = encodeUnsignedFactPayload(fact)
   return bytesToHex(createSha256().update(bodyBytes).update(fact.signature).digest())
+}
+
+/**
+ * Semantic invocation identity independent of hedged ML-DSA-65 signatures,
+ * outer notice headers, and optional evidence assertions (`claim`, `audit`, `challenge`).
+ *
+ * Adding, removing, or relaying optional evidence preserves `intentId`, deterministic RNG,
+ * effect identities, continuations, and semantic ordering.
+ */
+export function computeIntentId(fact: UnsignedFact): string {
+  validateUnsignedFact(fact)
+  const semanticParts = fact.parts.filter(part => !isEvidenceAssertionPart(part))
+  const canonicalCore: Record<string, unknown> = {
+    v: fact.v,
+    author: fact.author,
+    authorTime: fact.authorTime,
+    target: fact.target,
+    label: fact.label,
+    parts: semanticParts,
+  }
+  if (fact.epoch !== undefined) canonicalCore['epoch'] = fact.epoch
+  if (fact.crossLinks !== undefined && fact.crossLinks.length > 0) {
+    canonicalCore['crossLinks'] = fact.crossLinks
+  }
+  if (fact.nonce !== undefined) canonicalCore['nonce'] = fact.nonce
+  const coreBytes = encodeKernelCbor(canonicalCore)
+  return bytesToHex(createSha256().update(INTENT_ID_DOMAIN).update(coreBytes).digest())
 }
 
 export function signOuterNoticeHeader(

@@ -12,7 +12,7 @@ import type {
 
 export const SQLITE_CAS_BUILTIN_ID = 'sqlite-cas@1#sha256-4efd11cfeee830f3775b7010d10022325644d6499daa663bcfa1c5505a12e3c1'
 import type { JsonValue } from '@chronolog/protocol'
-import { MerklePageFile } from './merkle-pages.js'
+import { MerklePageFile } from '@chronolog/records'
 
 const SQLITE_OK = 0
 const SQLITE_INTERRUPT = 9

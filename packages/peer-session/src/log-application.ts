@@ -99,6 +99,8 @@ export interface LogSubmission {
 /** A state of the application: `digest` changes whenever any topic state does. */
 export interface LogRevision {
   readonly digest: string
+  /** Canonical SHA-256 state root across all active domains at this revision. */
+  readonly stateRoot?: string
   /** `provisional` while writes made here or by peers wait for the service; `settled` otherwise. */
   readonly basis: { readonly state: 'provisional' | 'settled' }
 }
@@ -154,10 +156,18 @@ export interface LogChange {
 /** One coherent read of the application at a revision. */
 export interface LogReadView {
   readonly revision: LogRevision
+  /** Canonical SHA-256 state root of this captured immutable snapshot. */
+  readonly stateRoot: string
+  /** All active topic names captured in this snapshot (genesis + dynamically bound topics). */
+  readonly topics: readonly string[]
   topic<T = unknown>(name: string): T | undefined
   query<T = unknown>(topic: string, input?: unknown): Promise<T>
+  can(capability: string, principalHex?: string): boolean
   release(): void
 }
+
+/** Alias naming the immutable captured-revision contract. */
+export type SnapshotHandle = LogReadView
 
 /** A live signal as a subscriber receives it. */
 export interface LogSignal {
@@ -467,23 +477,47 @@ export class LogApplicationSession {
 
   /** The current state's revision. */
   get revision(): LogRevision {
-    return { digest: `${this.logId.slice(0, 16)}:${this.#revision}`, basis: { state: this.session.pendingCount > 0 ? 'provisional' : 'settled' } }
+    const stateRoot = this.session.computeStateRoot()
+    return {
+      digest: `${this.logId.slice(0, 16)}:${stateRoot.slice(0, 16)}:${this.#revision}`,
+      stateRoot,
+      basis: { state: this.session.pendingCount > 0 ? 'provisional' : 'settled' },
+    }
   }
 
-  /** One coherent read: topic states and queries at the revision it was taken at. */
+  /** One coherent, immutable snapshot: topic states, queries, and capability checks stay pinned to this cut. */
   readView(): Promise<LogReadView> {
-    const revision = this.revision
-    const states = new Map<string, unknown>()
-    for (const d of this.genesis.domains) for (const t of d.topics) states.set(t, this.topic(t))
-    const engineTopics = (topic: string) => this.session.domainOfTopic(topic)
+    const snapshot = this.session.captureSnapshot()
+    const revision: LogRevision = {
+      digest: `${this.logId.slice(0, 16)}:${snapshot.stateRoot.slice(0, 16)}:${this.#revision}`,
+      stateRoot: snapshot.stateRoot,
+      basis: { state: snapshot.pendingCount > 0 ? 'provisional' : 'settled' },
+    }
+    const topics = Object.freeze([...snapshot.topicToDomain.keys()].sort())
+    const selfHex = this.publicKeyHex
     let released = false
     return Promise.resolve({
       revision,
-      topic: <T>(name: string) => states.get(name) as T | undefined,
-      query: async (topic: string, input: unknown = null) => {
+      stateRoot: snapshot.stateRoot,
+      topics,
+      topic: <T>(name: string) => {
         if (released) throw new Error('READ_VIEW_RELEASED')
-        if (engineTopics(topic) === undefined) throw new Error(`UNKNOWN_TOPIC:${topic}`)
-        return (await this.query(topic, input))
+        const domain = snapshot.topicToDomain.get(name)
+        if (domain === undefined) return undefined
+        const value = snapshot.domains.get(domain)?.states.get(name)
+        return (value === undefined ? undefined : structuredClone(value)) as T | undefined
+      },
+      query: async <T = unknown>(topic: string, input: unknown = null): Promise<T> => {
+        if (released) throw new Error('READ_VIEW_RELEASED')
+        const domain = snapshot.topicToDomain.get(topic)
+        if (domain === undefined) throw new Error(`UNKNOWN_TOPIC:${topic}`)
+        return (await this.session.queryAtSnapshot(snapshot, domain, topic, input)) as T
+      },
+      can: (capability: string, principalHex = selfHex): boolean => {
+        if (released) throw new Error('READ_VIEW_RELEASED')
+        if (snapshot.authorityGrants === undefined) return true
+        const grants = snapshot.authorityGrants[principalHex]
+        return grants !== undefined && grants.includes(capability)
       },
       release: () => {
         released = true

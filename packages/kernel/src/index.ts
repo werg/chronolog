@@ -1,5 +1,6 @@
 export * from './cbor-helper.js'
 export * from './codec.js'
+export * from './contracts.js'
 export * from './fuel.js'
 export * from './mls-pq.js'
 export * from './crypto-suites.js'

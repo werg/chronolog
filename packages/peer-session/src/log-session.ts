@@ -4167,6 +4167,19 @@ export function signTakeover(
 // 4. LogSession (Client / Agent Session over LogService & P2P)
 // ---------------------------------------------------------------------------
 
+export interface LogSessionSnapshot {
+  readonly stateRoot: string
+  readonly pendingCount: number
+  readonly topicToDomain: ReadonlyMap<string, string>
+  readonly domains: ReadonlyMap<string, {
+    readonly label: string
+    readonly stateRoot: string
+    readonly states: ReadonlyMap<string, unknown>
+    readonly programs: ReadonlyMap<string, ModuleProgram | undefined>
+  }>
+  readonly authorityGrants: Readonly<Record<string, readonly string[]>> | undefined
+}
+
 export interface LogSessionOptions {
   readonly logId: string
   readonly identity: LogPrincipalIdentity
@@ -4673,6 +4686,70 @@ export class LogSession {
   programOf(domain: string, topic: string): ModuleProgram | undefined {
     const hash = this.#engines.get(domain)?.getBinding(topic)
     return hash === undefined ? undefined : this.#modulePrograms?.get(hash)
+  }
+
+  /** Canonical SHA-256 state commitment across all domains currently held by this session. */
+  computeStateRoot(): string {
+    const entries = [...this.#engines.entries()]
+      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+      .map(([domain, engine]) => [domain, engine.computeStateRoot()])
+    return bytesToHex(sha256Sync(encodeKernelCbor(['chronolog/session-state/v1', entries])))
+  }
+
+  /**
+   * Capture an immutable point-in-time snapshot of all active domains, dynamic + genesis topics,
+   * topic bindings, and authority grants. Queries executed against this snapshot never observe
+   * subsequent mutations to the live session.
+   */
+  captureSnapshot(): LogSessionSnapshot {
+    const domains = new Map<string, {
+      readonly label: string
+      readonly stateRoot: string
+      readonly states: ReadonlyMap<string, unknown>
+      readonly programs: ReadonlyMap<string, ModuleProgram | undefined>
+    }>()
+    const topicToDomain = new Map<string, string>()
+    const rootEntries: Array<[string, string]> = []
+    for (const [domain, engine] of [...this.#engines.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) {
+      const states = new Map<string, unknown>()
+      const programs = new Map<string, ModuleProgram | undefined>()
+      for (const [topic, value] of engine.topicStates()) {
+        states.set(topic, value === undefined ? undefined : structuredClone(value))
+        programs.set(topic, this.programOf(domain, topic))
+        topicToDomain.set(topic, domain)
+      }
+      const domainRoot = engine.computeStateRoot()
+      rootEntries.push([domain, domainRoot])
+      domains.set(domain, { label: engine.label, stateRoot: domainRoot, states, programs })
+    }
+    const rawGrants = this.#authorityView !== null ? this.#authorityView.grants(Number.MAX_SAFE_INTEGER) : undefined
+    const authorityGrants = rawGrants === undefined
+      ? undefined
+      : Object.freeze(Object.fromEntries(Object.entries(rawGrants).map(([k, v]) => [k, Object.freeze([...v])])))
+    const stateRoot = bytesToHex(sha256Sync(encodeKernelCbor(['chronolog/session-state/v1', rootEntries])))
+    return {
+      stateRoot,
+      pendingCount: this.pendingCount,
+      topicToDomain,
+      domains,
+      authorityGrants,
+    }
+  }
+
+  /** Execute a topic's `query(state, input, ctx)` strictly against a captured `LogSessionSnapshot`. */
+  async queryAtSnapshot(snapshot: LogSessionSnapshot, domain: string, topic: string, input: unknown): Promise<unknown> {
+    const captured = snapshot.domains.get(domain)
+    if (!captured) throw new Error(`SESSION_UNKNOWN_DOMAIN:${domain}`)
+    const program = captured.programs.get(topic)
+    if (program === undefined) throw new Error(`SESSION_TOPIC_NOT_QUERYABLE:${topic}`)
+    const topics: Record<string, unknown> = {}
+    for (const [t, v] of captured.states) topics[t] = v === undefined ? undefined : structuredClone(v)
+    const state = captured.states.get(topic)
+    return program.query(state === undefined ? undefined : structuredClone(state), input, {
+      topics,
+      label: captured.label,
+      ...(snapshot.authorityGrants !== undefined ? { authorityGrants: snapshot.authorityGrants } : {}),
+    })
   }
 
   /** Read a topic through its program's `query(state, input, ctx)`. */

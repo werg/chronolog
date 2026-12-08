@@ -1,6 +1,7 @@
 import { bytesToHex, sha256Sync } from '@chronolog/canonical'
 import { encodeKernelCbor } from './cbor-helper.js'
-import { computeFactId, type FactLabel, type SignedFact } from './codec.js'
+import { computeFactId, computeIntentId, type FactLabel, type SignedFact } from './codec.js'
+import type { DurableContinuation } from './contracts.js'
 import {
   DEFAULT_COST_SCHEDULE,
   SovereignFuelExhaustedError,
@@ -21,8 +22,9 @@ export interface CommandOutcomeRecord {
   readonly factId: string
   readonly partIndex: number
   readonly topic: string
-  readonly status: 'accepted' | 'rejected' | 'fuel_exhausted'
+  readonly status: 'accepted' | 'rejected' | 'fuel_exhausted' | 'yielded'
   readonly reason?: string
+  readonly continuation?: DurableContinuation
   readonly usage: UsageVector
   readonly totalFuel: number
 }
@@ -37,7 +39,11 @@ export interface DomainProgram {
     command: string,
     input: unknown,
     ctx: DomainFoldContext,
-  ): MaybePromise<{ readonly state: unknown; readonly effects?: readonly DomainEffect[] }>
+  ): MaybePromise<{
+    readonly state: unknown
+    readonly effects?: readonly DomainEffect[]
+    readonly continuation?: DurableContinuation
+  }>
   migrate?(
     prevState: unknown,
     migrationInput: unknown,
@@ -57,6 +63,8 @@ export interface DomainFoldContext {
   readonly author: Uint8Array
   readonly authorHex: string
   readonly factId: string
+  /** Semantic invocation identity independent of hedged signatures and optional evidence parts. */
+  readonly intentId: string
   readonly effectiveTimeMs: number
   /** The domain the command folds in, and its label. */
   readonly domain: string
@@ -372,6 +380,7 @@ export class DomainFoldEngine {
       }
 
       const factId = computeFactId(fact)
+      const intentId = computeIntentId(fact)
       let authorHex: string
       if (fact.author === lastAuthor) {
         authorHex = lastAuthorHex
@@ -382,12 +391,43 @@ export class DomainFoldEngine {
       }
       const effectiveTimeMs = fact.authorTime ?? params.statementTimeMs
 
+      // Stage all parts of a multi-part SignedFact before committing so failure in any later part
+      // rolls back earlier parts atomically (zero partial state, binding, or effect commits).
+      const stagedState = new Map<string, unknown>()
+      const stagedBindings = new Map<string, string>()
+      const stagedEffects: DomainEffect[] = []
+      const stagedOutcomes: CommandOutcomeRecord[] = []
+      const deferredFeeCharges: Array<{
+        readonly escrowToken: unknown
+        readonly usage: UsageVector
+        readonly totalFuel: number
+      }> = []
+      let factFailed = false
+
+      const getStagedState = (topic: string): unknown =>
+        stagedState.has(topic) ? stagedState.get(topic) : this.#state.get(topic)
+      const getStagedBinding = (topic: string): string | undefined =>
+        stagedBindings.has(topic) ? stagedBindings.get(topic) : this.#bindings.get(topic)
+
       for (let partIndex = 0; partIndex < fact.parts.length; partIndex++) {
         const part = fact.parts[partIndex]!
         if (part.kind === 'assertion') continue
 
+        if (factFailed) {
+          stagedOutcomes.push({
+            factId,
+            partIndex,
+            topic: part.topic,
+            status: 'rejected',
+            reason: 'ATOMIC_FACT_SKIPPED_AFTER_FAILURE',
+            usage: ZERO_USAGE,
+            totalFuel: 0,
+          })
+          continue
+        }
+
         if (!this.topics.has(part.topic)) {
-          const rec: CommandOutcomeRecord = {
+          stagedOutcomes.push({
             factId,
             partIndex,
             topic: part.topic,
@@ -395,9 +435,8 @@ export class DomainFoldEngine {
             reason: `UNKNOWN_TOPIC_IN_DOMAIN:${part.topic}`,
             usage: ZERO_USAGE,
             totalFuel: 0,
-          }
-          this.#outcomes.set(`${factId}:${partIndex}`, rec)
-          outcomes.push(rec)
+          })
+          factFailed = true
           continue
         }
 
@@ -424,7 +463,7 @@ export class DomainFoldEngine {
             statementMaxFuel: this.#costSchedule.perStatementMaxFuel,
           })
           if (!pre.ok) {
-            const rec: CommandOutcomeRecord = {
+            stagedOutcomes.push({
               factId,
               partIndex,
               topic: part.topic,
@@ -432,15 +471,14 @@ export class DomainFoldEngine {
               reason: `FEE_POLICY_REJECTED:${pre.reason}`,
               usage: ZERO_USAGE,
               totalFuel: 0,
-            }
-            this.#outcomes.set(`${factId}:${partIndex}`, rec)
-            outcomes.push(rec)
+            })
+            factFailed = true
             continue
           }
           rawBudget = pre.effectiveBudget
           escrowToken = pre.escrowToken
         } else if (statementFuelUsed + rawBudget > this.#costSchedule.perStatementMaxFuel) {
-          const rec: CommandOutcomeRecord = {
+          stagedOutcomes.push({
             factId,
             partIndex,
             topic: part.topic,
@@ -448,9 +486,8 @@ export class DomainFoldEngine {
             reason: 'STATEMENT_GAS_LIMIT_EXCEEDED',
             usage: ZERO_USAGE,
             totalFuel: 0,
-          }
-          this.#outcomes.set(`${factId}:${partIndex}`, rec)
-          outcomes.push(rec)
+          })
+          factFailed = true
           continue
         }
 
@@ -465,6 +502,7 @@ export class DomainFoldEngine {
           author: fact.author,
           authorHex,
           factId,
+          intentId,
           effectiveTimeMs,
           domain: this.domain,
           label: this.label,
@@ -472,19 +510,24 @@ export class DomainFoldEngine {
           settled: params.isSettled,
           meter,
           authorityGrants: () => params.authority.grants?.(params.authorityPosition),
-          topicPrograms: () => this.#bindings,
+          topicPrograms: () => {
+            if (stagedBindings.size === 0) return this.#bindings
+            const merged = new Map(this.#bindings)
+            for (const [t, h] of stagedBindings) merged.set(t, h)
+            return merged
+          },
           readableTopics: () => {
             const out: Record<string, unknown> = {}
             if (this.isDefaultDomain && params.publicDefaultState && flowRulePermitsRead(this.label, 'public')) {
               for (const [t, v] of params.publicDefaultState) out[t] = cloneTopicState(v)
             }
-            for (const t of this.topics) out[t] = cloneTopicState(this.#state.get(t))
+            for (const t of this.topics) out[t] = cloneTopicState(getStagedState(t))
             return out
           },
           can: (action, resource, pHex) =>
             params.authority.can(pHex ?? authorHex, action, resource, params.authorityPosition),
           readTopic: targetTopic => {
-            if (this.topics.has(targetTopic)) return cloneTopicState(this.#state.get(targetTopic))
+            if (this.topics.has(targetTopic)) return cloneTopicState(getStagedState(targetTopic))
             // Flow rule + domain isolation (§3.3, §3.4):
             // Non-default domains read ONLY their own topics; default private domains also read public default.
             if (this.isDefaultDomain && params.publicDefaultState?.has(targetTopic)) {
@@ -501,10 +544,8 @@ export class DomainFoldEngine {
           },
         }
 
-        // The reducer works on a copy, so the live state stays as it was until the command commits:
-        // rollback keeps it, and only user hooks (`verify`) need a copy of it.
-        const prevState = this.#state.get(part.topic)
-        const prevBinding = this.#bindings.get(part.topic)
+        // The reducer works on a copy, so staged state stays intact until the part succeeds.
+        const prevState = getStagedState(part.topic)
 
         let outcome: CommandOutcomeRecord
         try {
@@ -529,9 +570,8 @@ export class DomainFoldEngine {
             if (nextProgram.verify && !(await nextProgram.verify(cloneTopicState(prevState), migrated, ctx))) {
               throw new Error(`UPGRADE_POSTCONDITION_FAILED:${part.topic}`)
             }
-            // Commit binding and migrated state atomically!
-            this.#bindings.set(part.topic, part.newProgramHash)
-            this.#state.set(part.topic, migrated)
+            stagedBindings.set(part.topic, part.newProgramHash)
+            stagedState.set(part.topic, migrated)
             outcome = {
               factId,
               partIndex,
@@ -541,7 +581,7 @@ export class DomainFoldEngine {
               totalFuel: meter.totalFuel,
             }
           } else {
-            const progHash = this.#bindings.get(part.topic)
+            const progHash = getStagedBinding(part.topic)
             const prog = progHash ? this.#programs.get(progHash) : undefined
             if (!prog) throw new Error(`TOPIC_PROGRAM_MISSING:${part.topic}`)
             meter.charge('jsTicks', 5)
@@ -553,23 +593,22 @@ export class DomainFoldEngine {
             if (prog.verify && !(await prog.verify(cloneTopicState(prevState), res.state, ctx))) {
               throw new Error(`POSTCONDITION_FAILED:${part.topic}`)
             }
-            this.#state.set(part.topic, res.state)
+            stagedState.set(part.topic, res.state)
             if (res.effects) {
-              for (const eff of res.effects) this.#effects.push(eff)
+              for (const eff of res.effects) stagedEffects.push(eff)
             }
             outcome = {
               factId,
               partIndex,
               topic: part.topic,
-              status: 'accepted',
+              status: res.continuation !== undefined ? 'yielded' : 'accepted',
+              ...(res.continuation !== undefined ? { continuation: res.continuation } : {}),
               usage: meter.snapshotUsage(),
               totalFuel: meter.totalFuel,
             }
           }
         } catch (err) {
-          // Atomic rollback of both state AND binding!
-          this.#state.set(part.topic, prevState)
-          if (prevBinding !== undefined) this.#bindings.set(part.topic, prevBinding)
+          factFailed = true
           if (err instanceof SovereignFuelExhaustedError) {
             outcome = {
               factId,
@@ -593,22 +632,49 @@ export class DomainFoldEngine {
           }
         }
 
-        // Run `fee_policy` post-command hook EVEN ON ROLLBACK / OUT-OF-GAS (§6.5)!
         if (this.#feePolicy !== null) {
+          deferredFeeCharges.push({ escrowToken, usage: outcome.usage, totalFuel: outcome.totalFuel })
+        }
+        statementFuelUsed += outcome.totalFuel
+        stagedOutcomes.push(outcome)
+      }
+
+      if (!factFailed) {
+        // Commit all staged topic states, bindings, and emitted effects atomically
+        for (const [t, nextVal] of stagedState) this.#state.set(t, nextVal)
+        for (const [t, nextHash] of stagedBindings) this.#bindings.set(t, nextHash)
+        for (const eff of stagedEffects) this.#effects.push(eff)
+      }
+
+      // Run `fee_policy` post-command hooks EVEN ON ROLLBACK / OUT-OF-GAS (§6.5)!
+      if (this.#feePolicy !== null) {
+        for (const charge of deferredFeeCharges) {
           this.#feePolicy.afterCommand({
             state: this.#state,
             author: fact.author,
-            escrowToken,
-            accepted: outcome.status === 'accepted',
-            usage: outcome.usage,
-            totalFuel: outcome.totalFuel,
+            escrowToken: charge.escrowToken,
+            accepted: !factFailed,
+            usage: charge.usage,
+            totalFuel: charge.totalFuel,
             schedule: this.#costSchedule,
           })
         }
+      }
 
-        statementFuelUsed += outcome.totalFuel
-        this.#outcomes.set(`${factId}:${partIndex}`, outcome)
-        outcomes.push(outcome)
+      for (const rec of stagedOutcomes) {
+        const finalRec: CommandOutcomeRecord = factFailed && (rec.status === 'accepted' || rec.status === 'yielded')
+          ? {
+              factId: rec.factId,
+              partIndex: rec.partIndex,
+              topic: rec.topic,
+              status: 'rejected',
+              reason: 'ATOMIC_FACT_ROLLED_BACK',
+              usage: rec.usage,
+              totalFuel: rec.totalFuel,
+            }
+          : rec
+        this.#outcomes.set(`${factId}:${finalRec.partIndex}`, finalRec)
+        outcomes.push(finalRec)
       }
     }
 

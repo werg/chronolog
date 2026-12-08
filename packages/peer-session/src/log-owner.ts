@@ -91,7 +91,8 @@ export interface LogOwnerExtensions {
 export type LogOwnerAccess = 'read' | 'write' | 'admin'
 
 const READ_METHODS = new Set([
-  'snapshot', 'query', 'members', 'invites', 'operation.get', 'operation.inspect', 'operation.materialized', 'operation.finalized',
+  'snapshot', 'query', 'readView.open', 'readView.query', 'readView.release', 'members', 'invites',
+  'operation.get', 'operation.inspect', 'operation.materialized', 'operation.finalized',
   'content.get', 'content.has', 'content.isPinned', 'sync', 'signals.send', 'signals.subscribe', 'signals.unsubscribe',
   'releases', 'routes', 'history', 'simulate',
 ])
@@ -99,7 +100,7 @@ const WRITE_METHODS = new Set([...READ_METHODS, 'submit', 'operation.retry', 'co
 
 function topicsOf(session: LogApplicationSession, names?: readonly string[]): Record<string, unknown> {
   const out: Record<string, unknown> = {}
-  const all = names ?? session.genesis.domains.flatMap(d => d.topics)
+  const all = names ?? [...session.session.captureSnapshot().topicToDomain.keys()]
   for (const t of all) out[t] = session.topic(t) ?? null
   return out
 }
@@ -135,6 +136,8 @@ export function serveLogApplication(
   }
   const wire = (op: { readonly id: string; readonly operationId: string } | null): WireOperation | null => (op === null ? null : { id: op.id, operationId: op.operationId })
   const subscriptions = new Map<number, AbortController>()
+  const openViews = new Map<number, LogReadView>()
+  let nextViewId = 1
   const op = async (operationId: string) => {
     const found = await session.operations.get(operationId)
     if (found === null) throw Object.assign(new Error('LOG_OPERATION_UNKNOWN'), { code: 'LOG_OPERATION_UNKNOWN' })
@@ -150,6 +153,34 @@ export function serveLogApplication(
       status: session.status,
     }),
     query: (topic: string, input: unknown) => session.query(topic, input),
+    'readView.open': async () => {
+      const view = await session.readView()
+      const id = nextViewId++
+      openViews.set(id, view)
+      const states: Record<string, unknown> = {}
+      for (const t of view.topics) states[t] = view.topic(t) ?? null
+      return {
+        id,
+        revision: view.revision,
+        stateRoot: view.stateRoot,
+        topics: view.topics,
+        states,
+        grants: grantsOf(session),
+      }
+    },
+    'readView.query': async (viewId: number, topic: string, input: unknown) => {
+      const view = openViews.get(viewId)
+      if (view === undefined) throw Object.assign(new Error('READ_VIEW_RELEASED'), { code: 'READ_VIEW_RELEASED' })
+      return view.query(topic, input)
+    },
+    'readView.release': (viewId: number) => {
+      const view = openViews.get(viewId)
+      if (view !== undefined) {
+        view.release()
+        openViews.delete(viewId)
+      }
+      return true
+    },
     submit: async (submission: LogSubmission) => wire(await session.submit(submission)),
     'operation.get': async (operationId: string) => wire(await session.operations.get(operationId)),
     'operation.retry': async (operationId: string) => wire(await session.operations.retry(operationId)),
@@ -235,6 +266,8 @@ export function serveLogApplication(
     stopExtension?.()
     for (const stop of subscriptions.values()) stop.abort()
     subscriptions.clear()
+    for (const view of openViews.values()) view.release()
+    openViews.clear()
   }
 }
 
@@ -441,18 +474,41 @@ export async function connectLogApplication(port: LogOwnerPort, options: { reado
     },
     topic: <T>(name: string) => topics[name] as T | undefined,
     query,
-    readView() {
-      const at = revision
-      const states = { ...topics }
+    async readView() {
+      const opened = await call<{
+        readonly id: number
+        readonly revision: LogRevision
+        readonly stateRoot: string
+        readonly topics: readonly string[]
+        readonly states: Readonly<Record<string, unknown>>
+        readonly grants: Readonly<Record<string, readonly string[]>>
+      }>('readView.open')
       let released = false
-      return Promise.resolve({
-        revision: at,
-        topic: <T>(name: string) => states[name] as T | undefined,
-        query: <T>(topic: string, input: unknown = null) => (released ? Promise.reject(new Error('READ_VIEW_RELEASED')) : query<T>(topic, input)),
-        release: () => {
-          released = true
+      const capturedTopics = Object.freeze([...opened.topics])
+      return {
+        revision: opened.revision,
+        stateRoot: opened.stateRoot,
+        topics: capturedTopics,
+        topic: <T>(name: string) => {
+          if (released) throw new Error('READ_VIEW_RELEASED')
+          const value = opened.states[name]
+          return (value === undefined ? undefined : structuredClone(value)) as T | undefined
         },
-      })
+        query: <T>(topic: string, input: unknown = null) =>
+          released
+            ? Promise.reject(new Error('READ_VIEW_RELEASED'))
+            : call<T>('readView.query', opened.id, topic, input),
+        can: (capability: string, principalHex = first.publicKeyHex) => {
+          if (released) throw new Error('READ_VIEW_RELEASED')
+          const list = opened.grants[principalHex]
+          return list !== undefined && list.includes(capability)
+        },
+        release: () => {
+          if (released) return
+          released = true
+          void call('readView.release', opened.id).catch(() => {})
+        },
+      }
     },
     onChange,
     submit: async submission => operation(await call('submit', submission))!,

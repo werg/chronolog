@@ -1,0 +1,723 @@
+import { bytesToHex, decodeUtf8, hexToBytes, utf8 } from '@chronolog/canonical'
+import { computeCasHash, type CasNode, type CasPartition, type ContentAddressedStore } from './cas.js'
+
+export const MERKLE_PAGE_SIZE = 4096
+export const MERKLE_FANOUT = 64
+export const ALLOWED_MERKLE_PAGE_SIZES = [4096, 16384, 65536] as const
+export type MerklePageSize = (typeof ALLOWED_MERKLE_PAGE_SIZES)[number]
+
+const HASH_BYTES = 32
+const INTERIOR_NODE_BYTES = MERKLE_FANOUT * HASH_BYTES
+const MAX_MERKLE_DEPTH = 6
+const DEFAULT_MAX_CACHED_PAGES = 1024
+const ZERO_HASH = '0'.repeat(64)
+const HEX32 = /^[0-9a-f]{64}$/u
+
+interface RootManifest {
+  readonly v: 1
+  readonly pageSize: MerklePageSize
+  readonly byteLength: number
+  readonly depth: number
+  readonly treeRoot: string | null
+}
+
+function isAllowedPageSize(value: unknown): value is MerklePageSize {
+  return value === 4096 || value === 16384 || value === 65536
+}
+
+function assertNonNegativeSafeInt(value: number, code: string): void {
+  if (!Number.isSafeInteger(value) || value < 0) {
+    throw new Error(`${code}:${String(value)}`)
+  }
+}
+
+function parseManifest(bytes: Uint8Array, expectedPageSize?: MerklePageSize): RootManifest {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(decodeUtf8(bytes))
+  } catch {
+    throw new Error('MERKLE_PAGE_MANIFEST_INVALID')
+  }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('MERKLE_PAGE_MANIFEST_INVALID')
+  }
+  const m = parsed as Record<string, unknown>
+  if (m['v'] !== 1 || !isAllowedPageSize(m['pageSize'])) {
+    throw new Error('MERKLE_PAGE_MANIFEST_INVALID')
+  }
+  if (expectedPageSize !== undefined && m['pageSize'] !== expectedPageSize) {
+    throw new Error('MERKLE_PAGE_SIZE_MISMATCH')
+  }
+  const byteLength = m['byteLength']
+  const depth = m['depth']
+  const treeRoot = m['treeRoot']
+  if (
+    typeof byteLength !== 'number' || !Number.isSafeInteger(byteLength) || byteLength < 0 ||
+    typeof depth !== 'number' || !Number.isSafeInteger(depth) || depth < 0 || depth > MAX_MERKLE_DEPTH ||
+    (treeRoot !== null && (typeof treeRoot !== 'string' || !HEX32.test(treeRoot)))
+  ) {
+    throw new Error('MERKLE_PAGE_MANIFEST_INVALID')
+  }
+  return {
+    v: 1,
+    pageSize: m['pageSize'],
+    byteLength,
+    depth,
+    treeRoot,
+  }
+}
+
+function requiredDepth(pageCount: number): number {
+  if (pageCount <= 1) return 0
+  let cap = 1
+  let depth = 0
+  while (cap < pageCount) {
+    cap *= MERKLE_FANOUT
+    depth++
+    if (depth > MAX_MERKLE_DEPTH) throw new Error('MERKLE_PAGE_MAX_DEPTH_EXCEEDED')
+  }
+  return depth
+}
+
+export interface MerklePageFileOptions {
+  readonly dbRoot: string | null
+  readonly cas: ContentAddressedStore
+  readonly partition: CasPartition
+  /** Optional explicit read partition; defaults to `'public'` when `partition === 'public'`, else `'any'`. */
+  readonly readPartition?: CasPartition | 'any'
+  /** Page size in bytes (default 4096; ignored when opening an existing `dbRoot` unless mismatched). */
+  readonly pageSize?: MerklePageSize
+  /** Bounded clean-page LRU capacity (default 1024 pages). */
+  readonly maxCachedPages?: number
+  /** `parent`: the tree node linking `hash` (a reader can read its siblings ahead). */
+  readonly onMissingCas: (hash: string, parent?: string) => never
+}
+
+/**
+ * Pure Merkle-paged sparse virtual file backed by `ContentAddressedStore`.
+ * - Fixed-size pages (4 KiB, 16 KiB, or 64 KiB) organized in a 64-way Merkle tree
+ * - Every interior node stores explicit child links in CAS so `cas.reachable([root])` covers the full file
+ * - Unchanged pages stay untouched; `commit()` writes only dirty pages + O(log_64 N) interior nodes
+ * - Sparse holes and truncated tail regions deterministically read as zeros
+ */
+export class MerklePageFile {
+  readonly #cas: ContentAddressedStore
+  readonly #readPartition: CasPartition | 'any'
+  readonly #writePartition: CasPartition
+  readonly #onMissingCas: (hash: string, parent?: string) => never
+  readonly #pageSize: MerklePageSize
+  readonly #maxCachedPages: number
+  #baseRoot: string | null
+  #baseTreeRoot: string | null = null
+  #baseDepth = 0
+  #baseByteLength = 0
+  #byteLength = 0
+  #dirtyPages = new Map<number, Uint8Array | null>()
+  #cleanPageCache = new Map<number, Uint8Array>()
+  #mutated = false
+
+  constructor(options: MerklePageFileOptions) {
+    if (options.pageSize !== undefined && !isAllowedPageSize(options.pageSize)) {
+      throw new Error(`MERKLE_PAGE_SIZE_INVALID:${String(options.pageSize)}`)
+    }
+    const maxCached = options.maxCachedPages ?? DEFAULT_MAX_CACHED_PAGES
+    if (!Number.isSafeInteger(maxCached) || maxCached < 0) {
+      throw new Error(`MERKLE_PAGE_CACHE_LIMIT_INVALID:${String(maxCached)}`)
+    }
+    this.#cas = options.cas
+    this.#readPartition = options.readPartition ?? (options.partition === 'public' ? 'public' : 'any')
+    this.#writePartition = options.partition
+    this.#onMissingCas = options.onMissingCas
+    this.#maxCachedPages = maxCached
+    this.#baseRoot = options.dbRoot
+
+    if (options.dbRoot !== null) {
+      const node = this.#getNode(options.dbRoot)
+      const manifest = parseManifest(node.bytes, options.pageSize)
+      this.#pageSize = manifest.pageSize
+      this.#baseTreeRoot = manifest.treeRoot
+      this.#baseDepth = manifest.depth
+      this.#baseByteLength = manifest.byteLength
+      this.#byteLength = manifest.byteLength
+    } else {
+      this.#pageSize = options.pageSize ?? MERKLE_PAGE_SIZE
+    }
+  }
+
+  get byteLength(): number {
+    return this.#byteLength
+  }
+
+  get pageSize(): MerklePageSize {
+    return this.#pageSize
+  }
+
+  get baseRoot(): string | null {
+    return this.#baseRoot
+  }
+
+  get dirtyPageCount(): number {
+    return this.#dirtyPages.size
+  }
+
+  dirtyPageIndices(): readonly number[] {
+    return [...this.#dirtyPages.keys()].sort((a, b) => a - b)
+  }
+
+  /** Create an isolated copy-on-write clone preserving all uncommitted dirty writes and deletions. */
+  clone(casOverride?: ContentAddressedStore): MerklePageFile {
+    const copy = new MerklePageFile({
+      dbRoot: this.#baseRoot,
+      cas: casOverride ?? this.#cas,
+      partition: this.#writePartition,
+      readPartition: this.#readPartition,
+      pageSize: this.#pageSize,
+      maxCachedPages: this.#maxCachedPages,
+      onMissingCas: this.#onMissingCas,
+    })
+    copy.#baseTreeRoot = this.#baseTreeRoot
+    copy.#baseDepth = this.#baseDepth
+    copy.#baseByteLength = this.#baseByteLength
+    copy.#byteLength = this.#byteLength
+    copy.#mutated = this.#mutated
+    for (const [idx, page] of this.#dirtyPages) {
+      copy.#dirtyPages.set(idx, page === null ? null : page.slice())
+    }
+    return copy
+  }
+
+  #getNode(hash: string, parent?: string): { readonly bytes: Uint8Array; readonly links: readonly string[] } {
+    const node = this.#cas.getSync(hash, this.#readPartition)
+    if (node === null) this.#onMissingCas(hash, parent)
+    return node
+  }
+
+  #cacheCleanPage(pageIndex: number, page: Uint8Array): void {
+    if (this.#maxCachedPages === 0) return
+    if (this.#cleanPageCache.has(pageIndex)) {
+      this.#cleanPageCache.delete(pageIndex)
+    } else if (this.#cleanPageCache.size >= this.#maxCachedPages) {
+      const oldest = this.#cleanPageCache.keys().next().value
+      if (oldest !== undefined) this.#cleanPageCache.delete(oldest)
+    }
+    this.#cleanPageCache.set(pageIndex, page)
+  }
+
+  #readCleanPage(pageIndex: number): Uint8Array {
+    const cached = this.#cleanPageCache.get(pageIndex)
+    if (cached !== undefined) {
+      this.#cacheCleanPage(pageIndex, cached)
+      return cached
+    }
+    const basePages = Math.ceil(this.#baseByteLength / this.#pageSize)
+    if (this.#baseTreeRoot === null || pageIndex >= basePages) {
+      return new Uint8Array(this.#pageSize)
+    }
+    let currentHash: string | null = this.#baseTreeRoot
+    let parentHash: string | undefined
+    let depth = this.#baseDepth
+    while (depth > 0 && currentHash !== null) {
+      const stride = MERKLE_FANOUT ** (depth - 1)
+      const slot = Math.floor(pageIndex / stride) % MERKLE_FANOUT
+      const node = this.#getNode(currentHash, parentHash)
+      if (node.bytes.byteLength !== INTERIOR_NODE_BYTES) {
+        throw new Error('MERKLE_PAGE_INTERIOR_CORRUPT')
+      }
+      const slice = node.bytes.subarray(slot * HASH_BYTES, (slot + 1) * HASH_BYTES)
+      const hex = bytesToHex(slice)
+      parentHash = currentHash
+      currentHash = hex === ZERO_HASH ? null : hex
+      depth--
+    }
+    let page: Uint8Array
+    if (currentHash === null) {
+      page = new Uint8Array(this.#pageSize)
+    } else {
+      const leaf = this.#getNode(currentHash, parentHash)
+      if (leaf.bytes.byteLength !== this.#pageSize) {
+        throw new Error('MERKLE_PAGE_LEAF_CORRUPT')
+      }
+      page = leaf.bytes
+    }
+    this.#cacheCleanPage(pageIndex, page)
+    return page
+  }
+
+  #getPage(pageIndex: number): Uint8Array {
+    if (this.#dirtyPages.has(pageIndex)) {
+      return this.#dirtyPages.get(pageIndex) ?? new Uint8Array(this.#pageSize)
+    }
+    return this.#readCleanPage(pageIndex)
+  }
+
+  readInto(offset: number, dest: Uint8Array): boolean {
+    assertNonNegativeSafeInt(offset, 'MERKLE_PAGE_INVALID_OFFSET')
+    const amt = dest.length
+    if (amt === 0) return true
+    if (offset + amt > Number.MAX_SAFE_INTEGER) {
+      throw new Error('MERKLE_PAGE_OFFSET_OVERFLOW')
+    }
+    if (offset >= this.#byteLength) {
+      dest.fill(0)
+      return false
+    }
+    let copied = 0
+    while (copied < amt) {
+      const pos = offset + copied
+      if (pos >= this.#byteLength) {
+        dest.fill(0, copied)
+        return false
+      }
+      const pageIndex = Math.floor(pos / this.#pageSize)
+      const pageOffset = pos % this.#pageSize
+      const availInFile = this.#byteLength - pos
+      const chunk = Math.min(amt - copied, this.#pageSize - pageOffset, availInFile)
+      const page = this.#getPage(pageIndex)
+      dest.set(page.subarray(pageOffset, pageOffset + chunk), copied)
+      copied += chunk
+    }
+    return true
+  }
+
+  /** Convenience range read returning a freshly allocated Uint8Array of `length` bytes (zero-padded past EOF). */
+  readRange(offset: number, length: number): Uint8Array {
+    assertNonNegativeSafeInt(offset, 'MERKLE_PAGE_INVALID_OFFSET')
+    assertNonNegativeSafeInt(length, 'MERKLE_PAGE_INVALID_LENGTH')
+    const out = new Uint8Array(length)
+    this.readInto(offset, out)
+    return out
+  }
+
+  writeFrom(offset: number, src: Uint8Array): void {
+    assertNonNegativeSafeInt(offset, 'MERKLE_PAGE_INVALID_OFFSET')
+    if (offset + src.length > Number.MAX_SAFE_INTEGER) {
+      throw new Error('MERKLE_PAGE_OFFSET_OVERFLOW')
+    }
+    this.#mutated = true
+    let written = 0
+    while (written < src.length) {
+      const pos = offset + written
+      const pageIndex = Math.floor(pos / this.#pageSize)
+      const pageOffset = pos % this.#pageSize
+      const chunk = Math.min(src.length - written, this.#pageSize - pageOffset)
+      let page = this.#dirtyPages.get(pageIndex)
+      if (page === undefined || page === null) {
+        const fresh = new Uint8Array(this.#pageSize)
+        if (page === undefined && chunk < this.#pageSize) {
+          fresh.set(this.#readCleanPage(pageIndex))
+        }
+        page = fresh
+        this.#dirtyPages.set(pageIndex, page)
+      }
+      page.set(src.subarray(written, written + chunk), pageOffset)
+      written += chunk
+    }
+    if (offset + src.length > this.#byteLength) {
+      this.#byteLength = offset + src.length
+    }
+  }
+
+  /** Convenience alias for `writeFrom`. */
+  writeRange(offset: number, src: Uint8Array): void {
+    this.writeFrom(offset, src)
+  }
+
+  truncate(newSize: number): void {
+    assertNonNegativeSafeInt(newSize, 'MERKLE_PAGE_INVALID_SIZE')
+    this.#mutated = true
+    const oldPages = Math.ceil(this.#byteLength / this.#pageSize)
+    const basePages = Math.ceil(this.#baseByteLength / this.#pageSize)
+    const newPages = Math.ceil(newSize / this.#pageSize)
+    const prevByteLength = this.#byteLength
+    this.#byteLength = newSize
+
+    // When shrinking, zero-out partial tail bytes of the new final page and explicitly mark
+    // every page in [newPages, max(oldPages, basePages)) as null so previously committed
+    // base leaves are deleted even across consecutive uncommitted truncations.
+    if (newSize < prevByteLength) {
+      const tailOffset = newSize % this.#pageSize
+      if (tailOffset !== 0 && newPages > 0) {
+        const lastIdx = newPages - 1
+        let lastPage = this.#dirtyPages.get(lastIdx)
+        if (lastPage === undefined) {
+          lastPage = this.#readCleanPage(lastIdx).slice()
+          this.#dirtyPages.set(lastIdx, lastPage)
+        } else if (lastPage === null) {
+          lastPage = new Uint8Array(this.#pageSize)
+          this.#dirtyPages.set(lastIdx, lastPage)
+        }
+        lastPage.fill(0, tailOffset)
+      }
+      const clearThrough = Math.max(oldPages, basePages)
+      for (const p of [...this.#dirtyPages.keys()]) {
+        if (p >= clearThrough) this.#dirtyPages.delete(p)
+      }
+      for (let p = newPages; p < clearThrough; p++) {
+        this.#dirtyPages.set(p, null)
+      }
+    }
+  }
+
+  /** Commit all dirty pages into CAS and return the new 32-byte manifest root hash. */
+  commit(): string {
+    if (!this.#mutated && this.#baseRoot !== null) return this.#baseRoot
+
+    const pageCount = Math.ceil(this.#byteLength / this.#pageSize)
+    if (pageCount === 0) {
+      const manifest: RootManifest = {
+        v: 1,
+        pageSize: this.#pageSize,
+        byteLength: 0,
+        depth: 0,
+        treeRoot: null,
+      }
+      const root = this.#cas.putSync(utf8(JSON.stringify(manifest)), [], this.#writePartition)
+      this.#baseRoot = root
+      this.#baseTreeRoot = null
+      this.#baseDepth = 0
+      this.#baseByteLength = 0
+      this.#dirtyPages.clear()
+      this.#cleanPageCache.clear()
+      this.#mutated = false
+      return root
+    }
+
+    const targetDepth = requiredDepth(pageCount)
+    // Lift existing tree root if depth grew
+    let startTreeRoot = this.#baseTreeRoot
+    let curDepth = this.#baseDepth
+    while (curDepth < targetDepth && startTreeRoot !== null) {
+      const buf = new Uint8Array(INTERIOR_NODE_BYTES)
+      buf.set(hexToBytes(startTreeRoot), 0)
+      startTreeRoot = this.#cas.putSync(buf, [startTreeRoot], this.#writePartition)
+      curDepth++
+    }
+    // Descend if tree shrank via truncate
+    while (curDepth > targetDepth && startTreeRoot !== null) {
+      const node = this.#getNode(startTreeRoot)
+      if (node.bytes.byteLength !== INTERIOR_NODE_BYTES) {
+        throw new Error('MERKLE_PAGE_INTERIOR_CORRUPT')
+      }
+      const first = bytesToHex(node.bytes.subarray(0, HASH_BYTES))
+      startTreeRoot = first === ZERO_HASH ? null : first
+      curDepth--
+    }
+
+    // Build leaf hash map for dirty pages within the target tree capacity
+    const treeCapacity = MERKLE_FANOUT ** targetDepth
+    const dirtyLeaves = new Map<number, string | null>()
+    for (const [pageIdx, pageBytes] of this.#dirtyPages) {
+      if (pageIdx >= treeCapacity) continue
+      if (pageIdx >= pageCount || pageBytes === null || pageBytes.length === 0) {
+        dirtyLeaves.set(pageIdx, null)
+      } else {
+        dirtyLeaves.set(pageIdx, this.#cas.putSync(pageBytes, [], this.#writePartition))
+      }
+    }
+
+    const updateSubtree = (
+      existingHash: string | null,
+      depth: number,
+      baseIndex: number,
+      updates: Map<number, string | null>,
+    ): string | null => {
+      if (updates.size === 0) return existingHash
+      if (depth === 0) {
+        // Explicit `null` means delete leaf; never fall back to `existingHash`.
+        return updates.has(baseIndex) ? updates.get(baseIndex)! : existingHash
+      }
+      const stride = MERKLE_FANOUT ** (depth - 1)
+      const bySlot = new Map<number, Map<number, string | null>>()
+      for (const [idx, val] of updates) {
+        const slot = Math.floor((idx - baseIndex) / stride)
+        let sub = bySlot.get(slot)
+        if (sub === undefined) {
+          sub = new Map()
+          bySlot.set(slot, sub)
+        }
+        sub.set(idx, val)
+      }
+
+      let buf: Uint8Array
+      if (existingHash === null) {
+        buf = new Uint8Array(INTERIOR_NODE_BYTES)
+      } else {
+        const existingNode = this.#getNode(existingHash)
+        if (existingNode.bytes.byteLength !== INTERIOR_NODE_BYTES) {
+          throw new Error('MERKLE_PAGE_INTERIOR_CORRUPT')
+        }
+        buf = existingNode.bytes.slice()
+      }
+
+      for (const [slot, subUpdates] of bySlot) {
+        const childSlice = buf.subarray(slot * HASH_BYTES, (slot + 1) * HASH_BYTES)
+        const childHex = bytesToHex(childSlice)
+        const existingChild = childHex === ZERO_HASH ? null : childHex
+        const nextChild = updateSubtree(existingChild, depth - 1, baseIndex + slot * stride, subUpdates)
+        if (nextChild === null) childSlice.fill(0)
+        else childSlice.set(hexToBytes(nextChild))
+      }
+
+      const links: string[] = []
+      for (let slot = 0; slot < MERKLE_FANOUT; slot++) {
+        const hex = bytesToHex(buf.subarray(slot * HASH_BYTES, (slot + 1) * HASH_BYTES))
+        if (hex !== ZERO_HASH) links.push(hex)
+      }
+      if (links.length === 0) return null
+      return this.#cas.putSync(buf, links, this.#writePartition)
+    }
+
+    const nextTreeRoot = updateSubtree(startTreeRoot, targetDepth, 0, dirtyLeaves)
+    const manifest: RootManifest = {
+      v: 1,
+      pageSize: this.#pageSize,
+      byteLength: this.#byteLength,
+      depth: targetDepth,
+      treeRoot: nextTreeRoot,
+    }
+    const nextRoot = this.#cas.putSync(
+      utf8(JSON.stringify(manifest)),
+      nextTreeRoot === null ? [] : [nextTreeRoot],
+      this.#writePartition,
+    )
+
+    this.#baseRoot = nextRoot
+    this.#baseTreeRoot = nextTreeRoot
+    this.#baseDepth = targetDepth
+    this.#baseByteLength = this.#byteLength
+    this.#dirtyPages.clear()
+    this.#cleanPageCache.clear()
+    this.#mutated = false
+    return nextRoot
+  }
+}
+
+export interface MerkleDbDiff {
+  readonly baseRoot: string | null
+  readonly nextRoot: string | null
+  readonly baseByteLength: number
+  readonly nextByteLength: number
+  readonly addedPages: readonly number[]
+  readonly removedPages: readonly number[]
+  readonly modifiedPages: readonly number[]
+  readonly totalChangedPages: number
+}
+
+/**
+ * Walk two 64-way Merkle page trees in lockstep, skipping identical subtree hashes in O(1),
+ * and return the exact list of added, removed, and modified page indices.
+ */
+export function diffMerklePageRoots(
+  cas: Pick<ContentAddressedStore, 'getSync'>,
+  baseRoot: string | null,
+  nextRoot: string | null,
+  partition: CasPartition | 'any' = 'any',
+): MerkleDbDiff {
+  if (baseRoot === nextRoot) {
+    let byteLength = 0
+    if (baseRoot !== null) {
+      const node = cas.getSync(baseRoot, partition)
+      if (node !== null) byteLength = parseManifest(node.bytes).byteLength
+    }
+    return {
+      baseRoot,
+      nextRoot,
+      baseByteLength: byteLength,
+      nextByteLength: byteLength,
+      addedPages: [],
+      removedPages: [],
+      modifiedPages: [],
+      totalChangedPages: 0,
+    }
+  }
+
+  const readManifest = (root: string | null, fallbackSize: MerklePageSize): RootManifest => {
+    if (root === null) return { v: 1, pageSize: fallbackSize, byteLength: 0, depth: 0, treeRoot: null }
+    const node = cas.getSync(root, partition)
+    if (node === null) throw new Error(`MERKLE_PAGE_MISSING_ROOT:${root}`)
+    return parseManifest(node.bytes)
+  }
+
+  const firstMan = baseRoot !== null
+    ? readManifest(baseRoot, MERKLE_PAGE_SIZE)
+    : readManifest(nextRoot, MERKLE_PAGE_SIZE)
+  const pageSize = firstMan.pageSize
+  const baseMan = baseRoot !== null ? firstMan : readManifest(null, pageSize)
+  const nextMan = nextRoot !== null ? readManifest(nextRoot, pageSize) : readManifest(null, pageSize)
+  if (baseMan.pageSize !== nextMan.pageSize) {
+    throw new Error('MERKLE_PAGE_SIZE_MISMATCH')
+  }
+
+  const basePages = Math.ceil(baseMan.byteLength / pageSize)
+  const nextPages = Math.ceil(nextMan.byteLength / pageSize)
+
+  // Fast subtree walk when depths match; lift virtual tree if depths differ
+  const maxDepth = Math.max(baseMan.depth, nextMan.depth)
+  const addedPages: number[] = []
+  const removedPages: number[] = []
+  const modifiedPages: number[] = []
+
+  const getChildHash = (nodeHash: string | null, depth: number, actualDepth: number, slot: number): string | null => {
+    if (nodeHash === null) return null
+    if (depth > actualDepth) {
+      return slot === 0 ? nodeHash : null
+    }
+    const node = cas.getSync(nodeHash, partition)
+    if (node === null) throw new Error(`MERKLE_PAGE_MISSING_NODE:${nodeHash}`)
+    if (node.bytes.byteLength !== INTERIOR_NODE_BYTES) {
+      throw new Error('MERKLE_PAGE_INTERIOR_CORRUPT')
+    }
+    const hex = bytesToHex(node.bytes.subarray(slot * HASH_BYTES, (slot + 1) * HASH_BYTES))
+    return hex === ZERO_HASH ? null : hex
+  }
+
+  const walk = (
+    hashA: string | null,
+    depthA: number,
+    hashB: string | null,
+    depthB: number,
+    depth: number,
+    baseIdx: number,
+  ): void => {
+    if (hashA === hashB && depthA === depthB) return
+    if (hashA === null && hashB === null) return
+    if (depth === 0) {
+      const inA = baseIdx < basePages && hashA !== null
+      const inB = baseIdx < nextPages && hashB !== null
+      if (!inA && inB) addedPages.push(baseIdx)
+      else if (inA && !inB) removedPages.push(baseIdx)
+      else if (inA && inB && hashA !== hashB) modifiedPages.push(baseIdx)
+      return
+    }
+    const stride = MERKLE_FANOUT ** (depth - 1)
+    const maxPages = Math.max(basePages, nextPages)
+    for (let slot = 0; slot < MERKLE_FANOUT; slot++) {
+      const childBase = baseIdx + slot * stride
+      if (childBase >= maxPages) break
+      const childA = getChildHash(hashA, depth, depthA, slot)
+      const childB = getChildHash(hashB, depth, depthB, slot)
+      const nextDepthA = depth > depthA ? depthA : depth - 1
+      const nextDepthB = depth > depthB ? depthB : depth - 1
+      walk(childA, nextDepthA, childB, nextDepthB, depth - 1, childBase)
+    }
+  }
+
+  walk(baseMan.treeRoot, baseMan.depth, nextMan.treeRoot, nextMan.depth, maxDepth, 0)
+  return {
+    baseRoot,
+    nextRoot,
+    baseByteLength: baseMan.byteLength,
+    nextByteLength: nextMan.byteLength,
+    addedPages,
+    removedPages,
+    modifiedPages,
+    totalChangedPages: addedPages.length + removedPages.length + modifiedPages.length,
+  }
+}
+
+/** Compatibility alias retained for existing `chronolog-db` callers. */
+export const diffMerkleDbRoots = diffMerklePageRoots
+
+/**
+ * Create a zero-copy in-memory overlay over an existing `ContentAddressedStore`.
+ * Reads fall through to `baseCas`; writes stay strictly inside the ephemeral overlay Map
+ * so speculative SQL branches or VM steps never mutate persisted CAS storage.
+ */
+export function createOverlayCas(baseCas: ContentAddressedStore): ContentAddressedStore {
+  const overlay = new Map<string, { readonly node: CasNode; readonly partitions: Set<CasPartition> }>()
+  const putSync = (bytes: Uint8Array, links: readonly string[] = [], partition: CasPartition = 'private'): string => {
+    const unique = [...new Set(links)].sort()
+    const hash = computeCasHash(bytes, unique)
+    const existing = overlay.get(hash)
+    if (existing !== undefined) {
+      existing.partitions.add(partition)
+    } else {
+      overlay.set(hash, { node: { bytes: bytes.slice(), links: unique }, partitions: new Set([partition]) })
+    }
+    return hash
+  }
+  return {
+    getSync(hash: string, partition: CasPartition | 'any' = 'any'): CasNode | null {
+      const local = overlay.get(hash)
+      if (local !== undefined && (partition === 'any' || local.partitions.has(partition))) {
+        return local.node
+      }
+      return baseCas.getSync(hash, partition)
+    },
+    async get(hash: string, partition: CasPartition | 'any' = 'any'): Promise<CasNode | null> {
+      const local = overlay.get(hash)
+      if (local !== undefined && (partition === 'any' || local.partitions.has(partition))) {
+        return local.node
+      }
+      return baseCas.get(hash, partition)
+    },
+    hasSync(hash: string, partition: CasPartition | 'any' = 'any'): boolean {
+      const local = overlay.get(hash)
+      if (local !== undefined && (partition === 'any' || local.partitions.has(partition))) return true
+      return baseCas.hasSync(hash, partition)
+    },
+    putSync,
+    async put(bytes: Uint8Array, links: readonly string[] = [], partition: CasPartition = 'private'): Promise<string> {
+      return putSync(bytes, links, partition)
+    },
+  } as unknown as ContentAddressedStore
+}
+
+export interface ScopedCasOptions {
+  readonly readPartitions: readonly CasPartition[]
+  readonly writePartition: CasPartition | null
+}
+
+/**
+ * Wrap a `ContentAddressedStore` in an explicitly attenuated partition capability handle.
+ * Prevents callers from bypassing confidentiality boundaries via `readPartition: 'any'`
+ * or writing to an unauthorized partition.
+ */
+export function createScopedCas(
+  baseCas: ContentAddressedStore,
+  options: ScopedCasOptions,
+): ContentAddressedStore {
+  const allowedReads = new Set<CasPartition>(options.readPartitions)
+  const resolveReadPartition = (requested: CasPartition | 'any'): CasPartition[] => {
+    if (requested === 'any') return [...allowedReads]
+    if (!allowedReads.has(requested)) {
+      throw new Error(`CAS_READ_PARTITION_FORBIDDEN:${requested}`)
+    }
+    return [requested]
+  }
+  const assertWritePartition = (requested: CasPartition): CasPartition => {
+    if (options.writePartition === null || requested !== options.writePartition) {
+      throw new Error(`CAS_WRITE_PARTITION_FORBIDDEN:${requested}`)
+    }
+    return options.writePartition
+  }
+
+  return {
+    getSync(hash: string, partition: CasPartition | 'any' = 'any'): CasNode | null {
+      for (const p of resolveReadPartition(partition)) {
+        const node = baseCas.getSync(hash, p)
+        if (node !== null) return node
+      }
+      return null
+    },
+    async get(hash: string, partition: CasPartition | 'any' = 'any'): Promise<CasNode | null> {
+      for (const p of resolveReadPartition(partition)) {
+        const node = await baseCas.get(hash, p)
+        if (node !== null) return node
+      }
+      return null
+    },
+    hasSync(hash: string, partition: CasPartition | 'any' = 'any'): boolean {
+      for (const p of resolveReadPartition(partition)) {
+        if (baseCas.hasSync(hash, p)) return true
+      }
+      return false
+    },
+    putSync(bytes: Uint8Array, links: readonly string[] = [], partition: CasPartition = options.writePartition ?? 'private'): string {
+      return baseCas.putSync(bytes, links, assertWritePartition(partition))
+    },
+    async put(bytes: Uint8Array, links: readonly string[] = [], partition: CasPartition = options.writePartition ?? 'private'): Promise<string> {
+      return baseCas.put(bytes, links, assertWritePartition(partition))
+    },
+  } as unknown as ContentAddressedStore
+}
