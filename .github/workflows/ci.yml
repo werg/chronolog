@@ -52,6 +52,21 @@ jobs:
       - run: pnpm verify:formal --skip-crypto --skip-lean --json artifacts/formal-js-summary.json
       - run: pnpm test:coverage --no-file-parallelism
       - run: pnpm build
+      - name: Install pinned Rust toolchain and fetch protocol crates
+        shell: bash
+        run: |
+          node --input-type=module -e '
+            import { existsSync, readFileSync } from "node:fs";
+            import { homedir } from "node:os";
+            import { join } from "node:path";
+            import { execFileSync } from "node:child_process";
+            const m = /^channel\s*=\s*"([^"]+)"\s*$/m.exec(readFileSync("rust-toolchain.toml", "utf8"));
+            if (!m) throw new Error("Missing channel in rust-toolchain.toml");
+            const localRustup = join(process.env.CARGO_HOME ?? join(homedir(), ".cargo"), "bin", process.platform === "win32" ? "rustup.exe" : "rustup");
+            const rustup = existsSync(localRustup) ? localRustup : "rustup";
+            execFileSync(rustup, ["toolchain", "install", m[1], "--profile", "minimal", "--no-self-update"], { stdio: "inherit" });
+          '
+          node tools/protocol-cargo.mjs fetch --locked --manifest-path protocols/Cargo.toml
       - name: Verify public signal, authority, pack, standalone, and session artifacts
         run: |
           pnpm package:signals

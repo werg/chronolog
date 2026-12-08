@@ -5,6 +5,11 @@ on:
     branches: [main]
     tags: ['v*']
   workflow_dispatch:
+    inputs:
+      publish:
+        description: 'Build --release archives and publish unpublished package versions to npm'
+        type: boolean
+        default: false
 
 # Serialize pushes before their platform tests start so overlapping releases
 # cannot race to update the same npm dist-tag.
@@ -90,14 +95,29 @@ jobs:
           node-version: 24
           cache: pnpm
       - run: pnpm install --frozen-lockfile --ignore-scripts
-      - run: pnpm test:fast
+      - run: pnpm test:fast --no-file-parallelism
+      - name: Install pinned Rust toolchain and fetch protocol crates
+        shell: bash
+        run: |
+          node --input-type=module -e '
+            import { existsSync, readFileSync } from "node:fs";
+            import { homedir } from "node:os";
+            import { join } from "node:path";
+            import { execFileSync } from "node:child_process";
+            const m = /^channel\s*=\s*"([^"]+)"\s*$/m.exec(readFileSync("rust-toolchain.toml", "utf8"));
+            if (!m) throw new Error("Missing channel in rust-toolchain.toml");
+            const localRustup = join(process.env.CARGO_HOME ?? join(homedir(), ".cargo"), "bin", process.platform === "win32" ? "rustup.exe" : "rustup");
+            const rustup = existsSync(localRustup) ? localRustup : "rustup";
+            execFileSync(rustup, ["toolchain", "install", m[1], "--profile", "minimal", "--no-self-update"], { stdio: "inherit" });
+          '
+          node tools/protocol-cargo.mjs fetch --locked --manifest-path protocols/Cargo.toml
       - name: Package all external npm distributions
         shell: bash
         env:
-          RELEASE: ${{ needs.release-plan.outputs.publish }}
+          RELEASE: ${{ needs.release-plan.outputs.publish == 'true' || startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish) }}
         run: |
           flags=()
-          if [[ "$RELEASE" == true || "$GITHUB_REF" == refs/tags/v* ]]; then flags+=(--release); fi
+          if [[ "$RELEASE" == true ]]; then flags+=(--release); fi
           node tools/package-signals.mjs "${flags[@]}" --output artifacts/signals
           pnpm test:signals-package
           node tools/package-authority.mjs "${flags[@]}" --output artifacts/authority
@@ -141,7 +161,7 @@ jobs:
 
   publish-packages:
     needs: [release-plan, portable-evidence]
-    if: (needs.release-plan.outputs.publish == 'true' || startsWith(github.ref, 'refs/tags/v')) && github.repository == 'werg/chronolog'
+    if: (needs.release-plan.outputs.publish == 'true' || startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish)) && github.repository == 'werg/chronolog'
     outputs:
       peer_session_version: ${{ steps.publish.outputs.peer_session_version }}
       peer_session_integrity: ${{ steps.publish.outputs.peer_session_integrity }}
@@ -263,14 +283,24 @@ jobs:
         working-directory: ${{ runner.temp }}
         run: |
           set -euo pipefail
-          spec="@chronolog/peer-session@$PEER_SESSION_VERSION"
-          for delay in 1 2 4 8 16; do
-            if integrity=$(npm view "$spec" dist.integrity --prefer-online --registry=https://registry.npmjs.org); then
-              break
+          for spec in \
+            "@chronolog/peer-session@$PEER_SESSION_VERSION" \
+            "@chronolog/pack@$PACK_VERSION" \
+            "@chronolog/prolly@$PROLLY_VERSION" \
+            "@chronolog/datalog@$DATALOG_VERSION" \
+            "chronolog-db@$DB_VERSION"; do
+            seen=""
+            for delay in 1 2 4 8 16 32; do
+              if seen=$(npm view "$spec" dist.integrity --prefer-online --registry=https://registry.npmjs.org); then
+                break
+              fi
+              sleep "$delay"
+            done
+            test -n "$seen"
+            if [[ "$spec" == "@chronolog/peer-session@$PEER_SESSION_VERSION" ]]; then
+              test "$seen" = "$EXPECTED_INTEGRITY"
             fi
-            sleep "$delay"
           done
-          test "$integrity" = "$EXPECTED_INTEGRITY"
 
           mkdir consumer
           cd consumer
