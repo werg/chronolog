@@ -4824,6 +4824,50 @@ export class LogSession {
     return opened
   }
 
+  /**
+   * Take the group keys sealed to another principal whose private keys this device holds (a
+   * passkey keyring): open each of that principal's lockboxes, keep only keys the log names for
+   * their epoch, and store copies sealed to this device. Returns how many epoch keys it gained.
+   */
+  async adoptGroupKeys(from: LogPrincipalIdentity): Promise<number> {
+    const at = this.#authorityView?.latest()
+    if (at === undefined || !this.host) return 0
+    let gained = 0
+    const mine: GroupLockbox[] = []
+    for (const [group, g] of at.registers.groups) {
+      for (let epoch = 1; epoch <= g.currentEpoch; epoch++) {
+        if (this.getGroupKey(group, epoch) !== null) continue
+        const lb = await this.host.fetchLockbox(this.logId, group, epoch, from.publicKeyHex)
+        if (lb === null || lb.group !== group || lb.epoch !== epoch) continue
+        let epochKey: Uint8Array
+        try {
+          epochKey = (await openGroupLockbox({ logId: this.logId, lockbox: lb, identity: from })).epochKey
+        } catch {
+          continue
+        }
+        if ((await this.#onLogGroupEpoch(group, epoch)).keyCommitment !== epochKeyCommitment(epochKey)) continue
+        this.setGroupKey(group, epoch, epochKey)
+        mine.push(await sealGroupLockbox({
+          logId: this.logId, group, epoch, epochKey,
+          recipientPublicKeyHex: this.identity.publicKeyHex, recipientWrapPublicKey: this.identity.wrapPublicKey,
+        }))
+        gained += 1
+      }
+    }
+    // Copies for this device, so it reopens them from the host like any member (best effort: the keys are held)
+    await this.storeLockboxes(mine).catch(() => {})
+    return gained
+  }
+
+  /** Settle authority assertions signed by another principal whose keys this device holds (a keyring publishing its wrap key). */
+  async submitAuthorityAs(author: LogPrincipalIdentity, assertions: readonly AuthorityAssertion[]): Promise<AuthorityFactResult> {
+    if (!this.host) throw new Error('SESSION_NO_HOST')
+    const fact = createAuthorityFact({ logId: this.logId, author, authorTimeMs: this.#hostNow(), assertions })
+    const res = await this.host.submitAuthorityFact(this.logId, fact)
+    if (res.ok) await this.#pullAuthority()
+    return res
+  }
+
   /** Store lockboxes of started epochs on the host (members sealing keys for other members). */
   async storeLockboxes(lockboxes: readonly GroupLockbox[]): Promise<void> {
     if (!this.host) throw new Error('SESSION_NO_HOST')
@@ -4879,6 +4923,17 @@ export class LogSession {
     }
     byEpoch.set(epoch, Uint8Array.from(key))
     this.#store?.putGroupKey(group, epoch, key, this.#pseudonymSeeds.get(`${group}@${epoch}`))
+  }
+
+  readonly #locked = new Map<string, { readonly group: string; readonly epoch: number }>()
+
+  /**
+   * Domains whose reading stopped at a fact this device holds no key for yet, with the key it
+   * waits for. A member that holds the key seals it to this device; until then the domain shows
+   * what came before that fact.
+   */
+  get awaitingKeys(): ReadonlyMap<string, { readonly group: string; readonly epoch: number }> {
+    return this.#locked
   }
 
   getGroupKey(group: string, epoch?: number): { readonly epoch: number; readonly key: Uint8Array } | null {
@@ -5421,11 +5476,14 @@ export class LogSession {
             const ingested = await this.#ingestStoredEntry(dName, entry, settling.get(entry.statementHeight), true)
             if (ingested === 'locked') {
               lockedAt = entry.position
+              const env = entry.encryptedEnvelope
+              if (env !== undefined) this.#locked.set(dName, { group: env.label, epoch: env.epoch })
               break
             }
             if (ingested === 'new') pulledCount += 1
             domainTouched = true
           }
+          if (lockedAt === undefined) this.#locked.delete(dName)
           // Stop before the first fact this device cannot read yet: it is pulled again once its key arrives
           const reached = lockedAt !== undefined ? lockedAt - 1 : pulled.nextPosition
           if (reached > (this.#cursors.get(dName) ?? 0)) this.#setCursor(dName, reached)

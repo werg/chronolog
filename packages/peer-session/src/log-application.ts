@@ -231,6 +231,11 @@ export interface LogApplicationStatus {
   readonly lastSyncAtMs: number | null
   readonly syncError: string | null
   readonly canAuthor: boolean
+  /**
+   * This device stopped reading at a fact it holds no key for yet (`LogSession.awaitingKeys`): a
+   * member that holds the key seals it to this device. Until then the state shows what came before.
+   */
+  readonly awaitingKeys: boolean
 }
 
 export interface OpenLogApplicationOptions {
@@ -841,6 +846,33 @@ export class LogApplicationSession {
     for (const s of started) this.session.setGroupKey(s.group, s.epoch, s.key)
   }
 
+  /**
+   * Enroll a keyring: a reader-only member whose keys this device derived (from a passkey's secret)
+   * and holds only now. It is admitted with `accountId` naming it (`keyring:<scope>`), publishes its
+   * own wrap key, and is sealed every epoch's key; later rotations seal to it like to any member.
+   * A device that can derive the same keys later takes them with `unlockWith`.
+   */
+  async enrollKeyring(keyring: LogPrincipalIdentity, accountId: string): Promise<void> {
+    await this.#authority([{ relation: 'admit', principalHex: keyring.publicKeyHex, role: 'reader', accountId }])
+    const res = await this.session.submitAuthorityAs(keyring, [{ relation: 'wrap_key', wrapKeyHex: bytesToHex(keyring.wrapPublicKey) }])
+    if (!res.ok) throw Object.assign(new Error(`${res.code}: ${'reason' in res ? String(res.reason) : ''}`), { code: res.code })
+    await this.#deliverKeys()
+  }
+
+  /**
+   * Take the group keys sealed to a keyring this device derived (`LogSession.adoptGroupKeys`), then
+   * read on: a member with no other member online opens the page with them. Returns the keys gained.
+   */
+  async unlockWith(keyring: LogPrincipalIdentity): Promise<number> {
+    if (this.#needsBoot) {
+      await this.session.bootFromHost()
+      this.#needsBoot = false
+    }
+    const gained = await this.session.adoptGroupKeys(keyring)
+    if (gained > 0) await this.sync()
+    return gained
+  }
+
   /** Invite devices with a role (needs `admit`; `admin` for strong roles); returns the token to share. */
   async createInvite(params: { readonly role: AuthorityRole; readonly maxUses?: number; readonly expiresAtMs?: number }): Promise<LogInvitation> {
     const seed = crypto.getRandomValues(new Uint8Array(32))
@@ -928,27 +960,33 @@ export class LogApplicationSession {
 
   readonly #delivered = new Set<string>()
 
-  /** As a member who may admit: seal each group's current key to members who have none yet. */
+  /**
+   * As a member who may admit: seal each group's keys to members who have none yet, every epoch
+   * this device holds and not only the current one. A member reads the log in order, so a key it
+   * lacks for an earlier epoch would stop it before every later fact, those it could read included.
+   */
   async #deliverKeys(): Promise<void> {
     const at = this.session.authority?.latest()
     if (at === undefined || !this.can('admit')) return
     const members = this.members().filter(m => m.capabilities.includes('read') && m.wrapKey && m.principalHex !== this.publicKeyHex)
     const lockboxes: GroupLockbox[] = []
     for (const [group, g] of at.registers.groups) {
-      const key = this.session.getGroupKey(group, g.currentEpoch)
-      if (key === null || key.epoch !== g.currentEpoch) continue
-      for (const m of members) {
-        const id = `${group}@${g.currentEpoch}:${m.principalHex}:${at.registers.wrapKeys.get(m.principalHex)!.slice(0, 16)}`
-        if (this.#delivered.has(id)) continue
-        const held = await this.session.host!.fetchLockbox(this.logId, group, g.currentEpoch, m.principalHex)
-        if (held === null) {
-          lockboxes.push(await sealGroupLockbox({
-            logId: this.logId, group, epoch: g.currentEpoch, epochKey: key.key,
-            recipientPublicKeyHex: m.principalHex,
-            recipientWrapPublicKey: hexToBytes(at.registers.wrapKeys.get(m.principalHex)!),
-          }))
+      for (let epoch = 1; epoch <= g.currentEpoch; epoch++) {
+        const key = this.session.getGroupKey(group, epoch)
+        if (key === null || key.epoch !== epoch) continue
+        for (const m of members) {
+          const id = `${group}@${epoch}:${m.principalHex}:${at.registers.wrapKeys.get(m.principalHex)!.slice(0, 16)}`
+          if (this.#delivered.has(id)) continue
+          const held = await this.session.host!.fetchLockbox(this.logId, group, epoch, m.principalHex)
+          if (held === null) {
+            lockboxes.push(await sealGroupLockbox({
+              logId: this.logId, group, epoch, epochKey: key.key,
+              recipientPublicKeyHex: m.principalHex,
+              recipientWrapPublicKey: hexToBytes(at.registers.wrapKeys.get(m.principalHex)!),
+            }))
+          }
+          this.#delivered.add(id)
         }
-        this.#delivered.add(id)
       }
     }
     await this.session.storeLockboxes(lockboxes)
@@ -965,6 +1003,7 @@ export class LogApplicationSession {
       lastSyncAtMs: this.#lastSyncAtMs,
       syncError: this.#syncError,
       canAuthor: this.session.authority === null || this.isWriter(),
+      awaitingKeys: this.session.awaitingKeys.size > 0,
     }
   }
 
@@ -1010,11 +1049,16 @@ export class LogApplicationSession {
       if (this.#syncAgain) {
         this.#syncAgain = false
         void this.#cycle()
-      } else if (this.#intervalMs > 0 && (!this.#pushed || this.#waiting())) {
-        // While the service pushes notices of new facts, a notice (or the stream's reconnect) syncs.
-        // A session still waiting (unsent writes, a key it lacks, a failed sync) keeps its timer:
-        // what unblocks it need not come with a notice.
+      } else if (this.#intervalMs > 0 && !this.#pushed) {
+        this.#waitStreak = 0
         this.#kick(this.#intervalMs)
+      } else if (this.#intervalMs > 0 && this.#waiting()) {
+        // While the service pushes notices of new facts, a notice (or the stream's reconnect) syncs.
+        // A session still waiting (unsent writes, a key it lacks, a failed sync) keeps a timer, since
+        // what unblocks it need not come with a notice; it backs off while nothing changes.
+        this.#kick(Math.min(60_000, this.#intervalMs * 2 ** Math.min(this.#waitStreak++, 5)))
+      } else {
+        this.#waitStreak = 0
       }
     })
     return this.#syncing
@@ -1022,8 +1066,11 @@ export class LogApplicationSession {
 
   /** Whether the last sync left work undone: writes not yet settled, or an error (a missing key, say). */
   #waiting(): boolean {
-    return this.#syncError !== null || this.session.pendingCount > 0
+    return this.#syncError !== null || this.session.pendingCount > 0 || this.session.awaitingKeys.size > 0
   }
+
+  /** Consecutive waiting syncs while pushed: the timer backs off (to a minute) until nothing waits. */
+  #waitStreak = 0
 
   /** Sync after `delayMs` (sooner if one is already due sooner). */
   #kick(delayMs: number): void {

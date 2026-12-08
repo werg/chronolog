@@ -352,6 +352,87 @@ describe('a waiting session keeps its timer while pushed', () => {
   }, 60_000)
 })
 
+describe('keys of earlier epochs', () => {
+  it('a member admitted after a key rotation gets every epoch and reads the whole log', async () => {
+    const { QuickJsSandbox } = await import('@chronolog/materializer')
+    const { utf8 } = await import('@chronolog/canonical')
+    const { generateEpochKey, groupEpoch } = await import('./log-session.js')
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const owner = createLogIdentity(), carol = createLogIdentity(), dave = createLogIdentity()
+    const group = 'd'.repeat(64)
+    const key = generateEpochKey()
+    const genesis = await createLog(host, { creator: owner, domains: [{ domain: 'notes', label: group, isDefaultDomain: true, topics: ['notes'], order: 'arrival' }], initialGroups: [groupEpoch(group, key)] })
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() } })
+    await setup.bootFromHost()
+    const module = `cas:sha256-${await cas.put(utf8('export default { reduce(s, tx) { return { ok: true, state: [...(s ?? []), tx.payload] } } }'), [], 'public')}`
+    expect((await setup.bindTopic({ domain: 'notes', topic: 'notes', module, initialState: [] })).ok).toBe(true)
+    const open = (identity: typeof owner) => LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+    const a = await open(owner)
+    a.session.setGroupKey(group, 1, key)
+    await a.sync()
+    await (await a.write('notes', 'add', { text: 'epoch one' })).finalized()
+    await a.admitMember({ principalHex: carol.publicKeyHex, role: 'reader' })
+    const c = await open(carol)
+    await c.sync(); await a.sync(); await c.sync()
+    // Removing Carol rotates the key: later notes are under epoch 2
+    await a.removeMember(carol.publicKeyHex)
+    await (await a.write('notes', 'add', { text: 'epoch two' })).finalized()
+    await a.admitMember({ principalHex: dave.publicKeyHex, role: 'reader' })
+    const d = await open(dave)
+    await d.sync() // publishes Dave's wrap key; he holds no key yet and says so
+    expect(d.topic('notes') ?? []).toEqual([])
+    expect(d.status.awaitingKeys).toBe(true)
+    await a.sync() // seals epochs 1 and 2 to Dave
+    await d.sync()
+    expect(d.topic('notes')).toEqual([{ text: 'epoch one' }, { text: 'epoch two' }])
+    expect(d.status.awaitingKeys).toBe(false)
+    for (const s of [a, c, d]) await s.close()
+  }, 60_000)
+})
+
+describe('keyrings', () => {
+  it('a keyring enrolled by an admin opens every epoch for a later device with no member online', async () => {
+    const { QuickJsSandbox } = await import('@chronolog/materializer')
+    const { utf8 } = await import('@chronolog/canonical')
+    const { generateEpochKey, groupEpoch } = await import('./log-session.js')
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const owner = createLogIdentity(), carol = createLogIdentity(), dave = createLogIdentity()
+    const keyringSeeds = { signingSeed: new Uint8Array(32).fill(7), wrapSeed: new Uint8Array(64).fill(9) }
+    const group = 'd'.repeat(64)
+    const key = generateEpochKey()
+    const genesis = await createLog(host, { creator: owner, domains: [{ domain: 'notes', label: group, isDefaultDomain: true, topics: ['notes'], order: 'arrival' }], initialGroups: [groupEpoch(group, key)] })
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() } })
+    await setup.bootFromHost()
+    const module = `cas:sha256-${await cas.put(utf8('export default { reduce(s, tx) { return { ok: true, state: [...(s ?? []), tx.payload] } } }'), [], 'public')}`
+    expect((await setup.bindTopic({ domain: 'notes', topic: 'notes', module, initialState: [] })).ok).toBe(true)
+    const open = (identity: typeof owner) => LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+    const a = await open(owner)
+    a.session.setGroupKey(group, 1, key)
+    await a.sync()
+    await (await a.write('notes', 'add', { text: 'epoch one' })).finalized()
+    await a.enrollKeyring(createLogIdentity(keyringSeeds), 'keyring:account')
+    expect(a.members().find(m => m.accountId === 'keyring:account')).toMatchObject({ role: 'reader', wrapKey: true })
+    // A rotation seals the next epoch to the keyring like to any member
+    await a.admitMember({ principalHex: carol.publicKeyHex, role: 'reader' })
+    await a.removeMember(carol.publicKeyHex)
+    await (await a.write('notes', 'add', { text: 'epoch two' })).finalized()
+    await a.admitMember({ principalHex: dave.publicKeyHex, role: 'reader' })
+    await a.close() // nobody online who holds a key
+    const d = await open(dave)
+    await d.sync()
+    expect(d.status.awaitingKeys).toBe(true)
+    // The same secret derives the same keyring on Dave's device
+    expect(await d.unlockWith(createLogIdentity(keyringSeeds))).toBe(2)
+    expect(d.topic('notes')).toEqual([{ text: 'epoch one' }, { text: 'epoch two' }])
+    expect(d.status.awaitingKeys).toBe(false)
+    // A wrong secret opens nothing
+    expect(await d.unlockWith(createLogIdentity())).toBe(0)
+    await d.close()
+  }, 60_000)
+})
+
 describe('members and keys over a log service', () => {
   it('admits, delivers keys to new members, and locks a removed member out of later writes', async () => {
     const { QuickJsSandbox } = await import('@chronolog/materializer')
