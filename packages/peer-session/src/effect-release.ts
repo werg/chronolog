@@ -1,4 +1,4 @@
-import { bytesToHex } from '@chronolog/canonical'
+import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import { canonicalJson, genesisLogId, type JsonValue, type LogGenesis } from '@chronolog/protocol'
 import type { InputSettlementFrontier, Partition } from '@chronolog/authority/settlement'
 import { EFFECTS_PROGRAM_REF } from '@chronolog/protocol'
@@ -127,13 +127,18 @@ export function createSessionEffects(session: ApplicationSession, options: { rea
   })
 }
 
+/** The effect id of a log's settled command part: the same release of the same part is one effect. */
+export function logEffectId(logId: string, factId: string, part: number): string {
+  return bytesToHex(sha256Sync(utf8(canonicalJson(['chronolog-log-effect/v1', logId, factId, part] as JsonValue))))
+}
+
 /**
- * Bridge a `LogApplicationSession` onto the exact same `VerifiedEffectRelease` + `createEffectDeliverySupervisor`
- * pipeline without weakening any settlement or prefix-stability invariant:
- * - Verifies the domain uses prefix-stable ordering (`arrival` or `settlement`, never retrospective)
- * - Verifies `releaseFactId` is actually settled on the log service (`session.isSettled(domain, factId)`)
- * - Captures an immutable `SnapshotHandle` to anchor the verified settlement frontier
- * - Brands the resulting `VerifiedEffectRelease` with the same private `verified` WeakSet
+ * Release a `LogApplicationSession` write as an effect, into the same `VerifiedEffectRelease` +
+ * `createEffectDeliverySupervisor` pipeline. What is delivered is what the log accepted: the
+ * release names a settled fact and the command part on `topic`; the payload is that part's signed
+ * input and the effect id is derived from `(log, fact, part)`, so a caller can neither invent a
+ * payload nor release a write the log refused. Only the destination is the caller's choice,
+ * among `options.destinations`. Domains whose meaning is retrospective are refused.
  */
 export function createLogApplicationEffects(
   app: LogApplicationSession,
@@ -147,11 +152,11 @@ export function createLogApplicationEffects(
       readonly domain: string
       readonly topic: string
       readonly releaseFactId: string
-      readonly effectId: string
-      readonly payload: JsonValue
+      /** Which of the fact's command parts on `topic`, when it has several (default: the first). */
+      readonly part?: number
       readonly destination: string
     }): Promise<EffectReleaseResult> {
-      if (!/^[0-9a-f]{64}$/u.test(params.effectId)) throw new EffectReleaseError('EFFECT_ID_INVALID')
+      if (!/^[0-9a-f]{64}$/u.test(params.releaseFactId)) throw new EffectReleaseError('EFFECT_ID_INVALID')
       if (!allowedDestinations.has(params.destination)) {
         return { kind: 'unsupported', reason: 'effect-destination-not-allowed' }
       }
@@ -163,21 +168,34 @@ export function createLogApplicationEffects(
       if (!app.session.isSettled(params.domain, params.releaseFactId)) {
         return { kind: 'pending', reason: 'release-operation-not-settled' }
       }
+      const command = app.session.settledCommand(params.domain, params.releaseFactId)
+      if (command === undefined) return { kind: 'pending', reason: 'release-operation-not-folded' }
+      const onTopic = command.parts
+        .map((part, index) => ({ part, index }))
+        .filter(({ part }) => part.kind === 'command' && part.topic === params.topic)
+      const chosen = params.part === undefined ? onTopic[0] : onTopic.find(p => p.index === params.part)
+      if (chosen === undefined) return { kind: 'unsupported', reason: 'release-operation-not-on-topic' }
+      // Folded in settled order once its authority caught up: until then there is no outcome
+      if (chosen.part.outcome === undefined) return { kind: 'pending', reason: 'release-operation-not-folded' }
+      if (chosen.part.outcome !== 'accepted') return { kind: 'unsupported', reason: 'release-operation-not-accepted' }
+      const payload = (chosen.part.input ?? null) as JsonValue
       const view = await app.readView()
       try {
         const record = normalizeEffectReleaseRecord({
           format: 'chronolog-effect-release/v1',
-          effectId: params.effectId,
+          effectId: logEffectId(owner.logId, params.releaseFactId, chosen.index),
           owner,
           topic: params.topic,
           destination: params.destination,
-          payload: params.payload,
-          payloadDigest: effectPayloadDigest(params.payload),
+          payload,
+          payloadDigest: effectPayloadDigest(payload),
           releaseOpId: params.releaseFactId,
         })
+        // The log's settled position (its own settlement, not an input-settlement certificate)
         const settlement = {
           statement: {
             logId: owner.logId,
+            height: command.height,
             stateRoot: view.revision.stateRoot,
             digest: view.revision.digest,
           },

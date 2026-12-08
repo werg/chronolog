@@ -4629,30 +4629,43 @@ export class LogSession {
   ): readonly SettledCommand[] {
     const history = this.#settledHistory.get(domain)
     if (history === undefined) return []
-    const engine = this.#settledEngines.get(domain)
-    const folded = engine === undefined ? 0 : engine.applied
     const out: SettledCommand[] = []
     for (let i = 0; i < history.length && out.length < limit; i++) {
       const rec = history[i]!
       if (after !== undefined && (rec.height < after.height || (rec.height === after.height && rec.position <= after.position))) continue
-      out.push({
-        domain,
-        height: rec.height,
-        position: rec.position,
-        factId: rec.factId,
-        authorHex: bytesToHex(rec.fact.author),
-        authorTimeMs: rec.fact.authorTime,
-        statementTimeMs: rec.statementTimeMs,
-        parts: rec.fact.parts.map((part, partIndex) => {
-          const outcome = i < folded ? engine!.engine.getOutcome(rec.factId, partIndex) : undefined
-          const settled = outcome === undefined ? {} : { outcome: outcome.status, ...(outcome.reason !== undefined ? { reason: outcome.reason } : {}) }
-          return part.kind === 'command'
-            ? { kind: 'command' as const, topic: part.topic, command: part.command, input: part.input, ...settled }
-            : { kind: part.kind, topic: (part as { topic?: string }).topic ?? '', ...settled }
-        }),
-      })
+      out.push(this.#describeSettled(domain, history, i))
     }
     return out
+  }
+
+  #describeSettled(domain: string, history: readonly SettledCommandRecord[], i: number): SettledCommand {
+    const rec = history[i]!
+    const engine = this.#settledEngines.get(domain)
+    const folded = engine === undefined ? 0 : engine.applied
+    return {
+      domain,
+      height: rec.height,
+      position: rec.position,
+      factId: rec.factId,
+      authorHex: bytesToHex(rec.fact.author),
+      authorTimeMs: rec.fact.authorTime,
+      statementTimeMs: rec.statementTimeMs,
+      parts: rec.fact.parts.map((part, partIndex) => {
+        const outcome = i < folded ? engine!.engine.getOutcome(rec.factId, partIndex) : undefined
+        const settled = outcome === undefined ? {} : { outcome: outcome.status, ...(outcome.reason !== undefined ? { reason: outcome.reason } : {}) }
+        return part.kind === 'command'
+          ? { kind: 'command' as const, topic: part.topic, command: part.command, input: part.input, ...settled }
+          : { kind: part.kind, topic: (part as { topic?: string }).topic ?? '', ...settled }
+      }),
+    }
+  }
+
+  /** One settled fact as `settledCommands` describes it, or undefined if it is not settled here. */
+  settledCommand(domain: string, factId: string): SettledCommand | undefined {
+    const history = this.#settledHistory.get(domain)
+    if (history === undefined || this.#settledFactIds.get(domain)?.has(factId) !== true) return undefined
+    const index = history.findIndex(rec => rec.factId === factId)
+    return index < 0 ? undefined : this.#describeSettled(domain, history, index)
   }
 
   /** Whether a fact is settled (sequenced by the host and verified here). */

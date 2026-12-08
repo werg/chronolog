@@ -307,18 +307,19 @@ describe('Phase 6: End-to-End WASI Vertical Slice (vfs + proc + SnapshotHandle +
 
     // 8. Built-in Verified Effect Release (`app.effects()`) + Durable Delivery Supervisor (`app.createEffectSupervisor()`)!
     const effects = app.effects({ destinations: ['webhook://build-done'] })
-    const effectId = bytesToHex(sha256Sync(utf8(`fx:${promoteFact.factId}`)))
-    const fxPayload = { outputPath: '/work/output.bin', outputRoot }
+    // The effect is the accepted settled write itself: the caller names it, never its payload
     const relRes = await effects.release({
       domain: 'os',
       topic: 'vfs',
       releaseFactId: promoteFact.factId,
-      effectId,
-      payload: fxPayload,
       destination: 'webhook://build-done',
     })
     expect(relRes.kind).toBe('released')
     if (relRes.kind !== 'released') throw new Error('expected released')
+    expect(relRes.release.record.payload).toMatchObject({ command: 'writeFile', arguments: { path: '/work/output.bin' } })
+    // A write the log refused is never released
+    const refused = await effects.release({ domain: 'os', topic: 'vfs', releaseFactId: stalePromote.id, destination: 'webhook://build-done' })
+    expect(refused).toEqual({ kind: 'unsupported', reason: 'release-operation-not-accepted' })
 
     let dispatchCount = 0
     const sink: EffectSink = {
