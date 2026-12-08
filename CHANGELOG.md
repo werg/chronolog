@@ -8,6 +8,8 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+- Removed `@chronolog/kernel`'s `mls-pq` module (`createPqMlsGroup`, `createPqMlsCommit`, `processPqMlsCommit`, `verifyMlsCommitDeterministic`, `SUITE_MLS_PQ_HASH`, `ApplicationSession.createPqMlsGroup`; it was not RFC 9420 and bypassed the on-log `$keys` key commitment) and the in-memory `joint-and-saga` module (`DeterministicTwoPhaseCoordinator`, `CrossLogSaga`, `executeCoupledJointStep`). Key-Tagged TreeKEM (`@chronolog/crypto`) is the group-key mechanism.
+
 ### On-log modules
 
 ## [0.2.1] - 2026-12-07

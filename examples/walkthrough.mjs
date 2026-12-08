@@ -6,8 +6,6 @@
  *      (with automatic ML-KEM-768 lockbox unwrapping on a private domain)
  *   2. Atomic `upgrade` command (rollback on failed `verify`, atomic commit on valid v2)
  *      + Sovereign 3-layer fuel metering (`CostSchedule`, `SovereignFuelMeter`, `FeePolicyHook`)
- *   3. 2027-ready PQ-MLS (`MLS_256_MLKEM768_AES256GCM_SHA256_MLDSA65`):
- *      add, remove with deterministic zero-RNG post-removal exclusion, and external commit
  *
  * Run from `/home/werg/chronolog`:
  *   pnpm exec tsx examples/walkthrough.mjs
@@ -16,24 +14,17 @@
 import assert from 'node:assert/strict'
 import console from 'node:console'
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
-import { generateMlKemKeyPair, mldsa65PublicKeyFromSeedSync } from '@chronolog/crypto'
 import {
-  createMlsLeafNode,
-  createPqMlsCommit,
-  createPqMlsGroup,
   createLogIdentity,
   DEFAULT_COST_SCHEDULE,
   DomainFoldEngine,
   generateEpochKey,
-  PQ_MLS_CIPHERSUITE,
-  processPqMlsCommit,
   LogService,
   LogSession,
   groupEpoch,
   sealGroupLockbox,
   signHostRequest,
   signFact,
-  verifyMlsCommitDeterministic,
   verifyProllyProof,
   createLog,
 } from '@chronolog/peer-session'
@@ -266,88 +257,6 @@ assert.equal(oomRes.outcomes[0].status, 'fuel_exhausted')
 assert.equal(oomRes.outcomes[0].totalFuel, 500)
 assert.deepEqual(engine.getTopicState('counter'), { count: 40, version: 2 })
 
-// ---------------------------------------------------------------------------
-// 3. 2027-Ready PQ-MLS (ML-KEM-768 + ML-DSA-65 + AES-256-GCM + SHA-256)
-// ---------------------------------------------------------------------------
-function makePqSigner(tag) {
-  const seed = sha256Sync(utf8(`demo-mls:${tag}`))
-  return { seed, pub: mldsa65PublicKeyFromSeedSync(seed) }
-}
-const mlsAlice = makePqSigner('alice')
-const mlsBob = makePqSigner('bob')
-const mlsCharlie = makePqSigner('charlie')
-const mlsGroupId = bytesToHex(sha256Sync(utf8('group:demo-pq-mls')))
-
-const { state: epoch0 } = createPqMlsGroup({
-  groupId: mlsGroupId,
-  creatorIdentityKey: mlsAlice.pub,
-  creatorSigningSeed: mlsAlice.seed,
-  creatorCredential: 'account:alice',
-})
-assert.equal(epoch0.suite, PQ_MLS_CIPHERSUITE)
-
-// Add Bob (epoch 0 -> 1)
-const bobKem = generateMlKemKeyPair()
-const bobLeaf = createMlsLeafNode({
-  leafIndex: 1,
-  identityKey: mlsBob.pub,
-  signingSeed: mlsBob.seed,
-  encryptionKey: bobKem.publicKey,
-  credential: 'account:bob',
-})
-const { commit: addBob, nextState: aliceEpoch1 } = await createPqMlsCommit({
-  state: epoch0,
-  senderLeafIndex: 0,
-  senderIdentityKey: mlsAlice.pub,
-  senderSigningSeed: mlsAlice.seed,
-  proposals: [{ kind: 'add', leaf: bobLeaf }],
-})
-assert.equal(verifyMlsCommitDeterministic(epoch0, addBob).ok, true)
-const bobEpoch1 = await processPqMlsCommit({
-  state: epoch0,
-  commit: addBob,
-  myLeafIndex: 1,
-  myKemSeed: bobKem.secretKey,
-})
-assert.equal(bytesToHex(bobEpoch1.applicationSecret), bytesToHex(aliceEpoch1.applicationSecret))
-
-// Remove Bob (epoch 1 -> 2) and verify deterministic post-removal exclusion
-const { commit: removeBob, nextState: aliceEpoch2 } = await createPqMlsCommit({
-  state: aliceEpoch1,
-  senderLeafIndex: 0,
-  senderIdentityKey: mlsAlice.pub,
-  senderSigningSeed: mlsAlice.seed,
-  proposals: [{ kind: 'remove', removedLeafIndex: 1 }],
-})
-const excluded = new Set([bytesToHex(mlsBob.pub)])
-assert.equal(verifyMlsCommitDeterministic(aliceEpoch1, removeBob, { excludedIdentityKeys: excluded }).ok, true)
-await assert.rejects(
-  processPqMlsCommit({ state: bobEpoch1, commit: removeBob, myLeafIndex: 1, myKemSeed: bobKem.secretKey }),
-  /REMOVED_OR_MISSING_BOX/,
-)
-
-// External Commit: Charlie joins offline via keyring credential (senderLeafIndex: null)
-const charlieKem = generateMlKemKeyPair()
-const charlieLeaf = createMlsLeafNode({
-  leafIndex: 1,
-  identityKey: mlsCharlie.pub,
-  signingSeed: mlsCharlie.seed,
-  encryptionKey: charlieKem.publicKey,
-  credential: 'account:charlie',
-})
-const { commit: externalJoin, nextState: epoch3 } = await createPqMlsCommit({
-  state: aliceEpoch2,
-  senderLeafIndex: null,
-  senderIdentityKey: mlsCharlie.pub,
-  senderSigningSeed: mlsCharlie.seed,
-  externalCommitAuth: { credentialKind: 'keyring', proofHash: bytesToHex(sha256Sync(utf8('keyring-proof'))) },
-  proposals: [{ kind: 'add', leaf: charlieLeaf }],
-})
-const extVerify = verifyMlsCommitDeterministic(aliceEpoch2, externalJoin, {
-  authorizeExternalCommit: c => c.externalCommitAuth?.credentialKind === 'keyring',
-})
-assert.equal(extVerify.ok, true)
-
 console.log(
   JSON.stringify(
     {
@@ -361,11 +270,6 @@ console.log(
         stateAfterOomRollback: engine.getTopicState('counter'),
         oomStatus: oomRes.outcomes[0].status,
         gasLedger,
-      },
-      pqMls: {
-        suite: epoch3.suite,
-        finalEpoch: epoch3.epoch,
-        externalCommitVerified: extVerify.ok,
       },
     },
     null,

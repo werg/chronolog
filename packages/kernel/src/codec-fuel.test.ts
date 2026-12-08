@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
-import { generateMlKemKeyPair, mldsa65PublicKeyFromSeedSync } from '@chronolog/crypto'
+import { mldsa65PublicKeyFromSeedSync } from '@chronolog/crypto'
 import {
   computeFactId,
   decodeSignedFact,
@@ -19,17 +19,8 @@ import {
   VerifierFuelCeilingError,
 } from './fuel.js'
 import {
-  createMlsLeafNode,
-  createPqMlsCommit,
-  createPqMlsGroup,
-  PQ_MLS_CIPHERSUITE,
-  processPqMlsCommit,
-  verifyMlsCommitDeterministic,
-} from './mls-pq.js'
-import {
   CryptoSuiteRegistry,
   SUITE_MLDSA65_HASH,
-  SUITE_MLS_PQ_HASH,
   SUITE_TREEKEM_MLKEM768_HASH,
   UnsupportedSuiteOnWorkerError,
 } from './crypto-suites.js'
@@ -44,7 +35,7 @@ const LOG_A = bytesToHex(sha256Sync(utf8('log:A')))
 const PROG_V2 = bytesToHex(sha256Sync(utf8('prog:v2')))
 const VIEW_H = bytesToHex(sha256Sync(utf8('view:notify:v1')))
 
-describe('@chronolog/kernel Phase 1 codecs, sovereign fuel, and 2027-ready PQ-MLS', () => {
+describe('@chronolog/kernel Phase 1 codecs, sovereign fuel, and crypto suite registry', () => {
   it('signs, encodes, decodes, verifies facts and rejects non-log authority assertions', () => {
     const alice = makeIdentity('alice')
     const fact: UnsignedFact = {
@@ -127,108 +118,17 @@ describe('@chronolog/kernel Phase 1 codecs, sovereign fuel, and 2027-ready PQ-ML
     ).toThrow(VerifierFuelCeilingError)
   })
 
-  it('executes 2027-ready PQ-MLS (ML-KEM-768 + ML-DSA-65) add, remove, post-removal exclusion, and external commit', async () => {
-    const alice = makeIdentity('mls-alice')
-    const bob = makeIdentity('mls-bob')
-    const charlie = makeIdentity('mls-charlie')
-    const groupId = bytesToHex(sha256Sync(utf8('group:pq-mls')))
-
-    const { state: aliceEpoch0, kemSeed: aliceKem } = createPqMlsGroup({
-      groupId,
-      creatorIdentityKey: alice.pub,
-      creatorSigningSeed: alice.seed,
-      creatorCredential: 'account:alice',
-    })
-    expect(aliceEpoch0.suite).toBe(PQ_MLS_CIPHERSUITE)
-
-    // Add Bob (leaf 1)
-    const bobKem = generateMlKemKeyPair()
-    const bobLeaf = createMlsLeafNode({
-      leafIndex: 1,
-      identityKey: bob.pub,
-      signingSeed: bob.seed,
-      encryptionKey: bobKem.publicKey,
-      credential: 'account:bob',
-    })
-    const { commit: addBobCommit, nextState: aliceEpoch1 } = await createPqMlsCommit({
-      state: aliceEpoch0,
-      senderLeafIndex: 0,
-      senderIdentityKey: alice.pub,
-      senderSigningSeed: alice.seed,
-      proposals: [{ kind: 'add', leaf: bobLeaf }],
-    })
-    const v1 = verifyMlsCommitDeterministic(aliceEpoch0, addBobCommit)
-    expect(v1.ok).toBe(true)
-
-    const bobEpoch1 = await processPqMlsCommit({
-      state: aliceEpoch0,
-      commit: addBobCommit,
-      myLeafIndex: 1,
-      myKemSeed: bobKem.secretKey,
-    })
-    expect(bytesToHex(bobEpoch1.applicationSecret)).toBe(bytesToHex(aliceEpoch1.applicationSecret))
-
-    // Remove Bob -> verify deterministic verifier enforces exclusion of Bob's key!
-    const { commit: removeBobCommit, nextState: aliceEpoch2 } = await createPqMlsCommit({
-      state: aliceEpoch1,
-      senderLeafIndex: 0,
-      senderIdentityKey: alice.pub,
-      senderSigningSeed: alice.seed,
-      proposals: [{ kind: 'remove', removedLeafIndex: 1 }],
-    })
-    const excluded = new Set([bytesToHex(bob.pub)])
-    expect(verifyMlsCommitDeterministic(aliceEpoch1, removeBobCommit, { excludedIdentityKeys: excluded }).ok).toBe(true)
-    // Bob cannot decrypt epoch 2
-    await expect(
-      processPqMlsCommit({ state: bobEpoch1, commit: removeBobCommit, myLeafIndex: 1, myKemSeed: bobKem.secretKey }),
-    ).rejects.toThrow(/REMOVED_OR_MISSING_BOX/)
-    // Alice decrypts epoch 2
-    const aliceEpoch2Check = await processPqMlsCommit({
-      state: aliceEpoch1,
-      commit: removeBobCommit,
-      myLeafIndex: 0,
-      myKemSeed: aliceKem,
-      excludedIdentityKeys: excluded,
-    })
-    expect(bytesToHex(aliceEpoch2Check.applicationSecret)).toBe(bytesToHex(aliceEpoch2.applicationSecret))
-
-    // External Commit: Charlie rejoins offline via keyring proof (senderLeafIndex = null)
-    const charlieKem = generateMlKemKeyPair()
-    const charlieLeaf = createMlsLeafNode({
-      leafIndex: 1,
-      identityKey: charlie.pub,
-      signingSeed: charlie.seed,
-      encryptionKey: charlieKem.publicKey,
-      credential: 'account:charlie',
-    })
-    const { commit: extCommit } = await createPqMlsCommit({
-      state: aliceEpoch2,
-      senderLeafIndex: null,
-      senderIdentityKey: charlie.pub,
-      senderSigningSeed: charlie.seed,
-      externalCommitAuth: { credentialKind: 'keyring', proofHash: VIEW_H },
-      proposals: [{ kind: 'add', leaf: charlieLeaf }],
-    })
-    expect(
-      verifyMlsCommitDeterministic(aliceEpoch2, extCommit, {
-        authorizeExternalCommit: c => c.externalCommitAuth?.credentialKind === 'keyring',
-      }).ok,
-    ).toBe(true)
-    expect(
-      verifyMlsCommitDeterministic(aliceEpoch2, extCommit, {
-        authorizeExternalCommit: () => false,
-      }).ok,
-    ).toBe(false)
-  })
-
   it('enforces Cloudflare Worker static-jet loud failure vs Node dynamic fallback', () => {
     const workerReg = new CryptoSuiteRegistry('worker')
     expect(workerReg.resolve(SUITE_MLDSA65_HASH).pqLevel).toBe('2027-pq')
     expect(workerReg.resolve(SUITE_TREEKEM_MLKEM768_HASH).pqLevel).toBe('2027-pq')
-    // PQ-MLS excluded from Worker bundle -> fails loudly
-    expect(() => workerReg.resolve(SUITE_MLS_PQ_HASH)).toThrow(UnsupportedSuiteOnWorkerError)
+    // Unknown suites fail loudly on Workers (no dynamic compilation) ...
+    const unknownSuite = bytesToHex(sha256Sync(utf8('chronolog/suite/unknown')))
+    expect(() => workerReg.resolve(unknownSuite)).toThrow(UnsupportedSuiteOnWorkerError)
 
+    // ... and are a plain unknown-suite error on Node.
     const nodeReg = new CryptoSuiteRegistry('node')
-    expect(nodeReg.resolve(SUITE_MLS_PQ_HASH).pqLevel).toBe('2027-pq')
+    expect(nodeReg.resolve(SUITE_MLDSA65_HASH).pqLevel).toBe('2027-pq')
+    expect(() => nodeReg.resolve(unknownSuite)).toThrow(/UNKNOWN_CRYPTO_SUITE/)
   })
 })

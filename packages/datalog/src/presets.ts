@@ -248,7 +248,7 @@ active_grant(GrantHash, Subject, Scope, Resource) :-
   not valid_revoke(GrantHash),
   not revoked_device(Subject).
 
-// 6. Rotation-on-removal requirement (lockbox absence for TreeKEM, suite_check for PQ-MLS)
+// 6. Rotation-on-removal requirement (lockbox absence for TreeKEM, suite_check for pinned group suites)
 rotation_cleared(Group, Device, RemovedEpoch) :-
   member_removed(Group, Device, RemovedEpoch),
   group_epoch_rotated(Group, NewEpoch, "treekem", _),

@@ -3,9 +3,6 @@ import { createSqliteCasDriver } from 'chronolog-db'
 import { MemoryBytesStore } from '@chronolog/records'
 import {
   DEFAULT_COST_SCHEDULE,
-  createMlsLeafNode,
-  createPqMlsCommit,
-  verifyMlsCommitDeterministic,
   type FeePolicyHook,
   type UsageVector,
 } from '@chronolog/kernel'
@@ -14,9 +11,8 @@ import { createApplicationSession } from './runtime.js'
 import { openApplicationDevice } from './device.js'
 import { createLogGenesis } from './genesis.js'
 import { FactIdSet } from './reconcile.js'
-import { createLogIdentity, generateMlKemKeyPair, bytesToHex } from './index.js'
 
-describe('Unified ApplicationSession + TopicKernel + Prolly + Datalog + Sovereign Fuel + PQ-MLS + Clean Fork', () => {
+describe('Unified ApplicationSession + TopicKernel + Prolly + Datalog + Sovereign Fuel + Clean Fork', () => {
   it('clean-fork (clean: true) on live ApplicationSession + chronolog/sql + FTS5 erases deleted secret bytes from every child CAS node', async () => {
     const sqliteDriver = await createSqliteCasDriver()
     const device = await openApplicationDevice({ store: new MemoryBytesStore(), create: true })
@@ -181,7 +177,7 @@ describe('Unified ApplicationSession + TopicKernel + Prolly + Datalog + Sovereig
     }
   })
 
-  it('projects live topic state to hash-keyed Prolly views, runs Rust authority-jet presets, PQ-MLS groups, and O(1) FactIdSet summaries', async () => {
+  it('projects live topic state to hash-keyed Prolly views, runs Rust authority-jet presets, and O(1) FactIdSet summaries', async () => {
     const device = await openApplicationDevice({ store: new MemoryBytesStore(), create: true })
     const created = await createLogGenesis({
       creator: {
@@ -233,34 +229,7 @@ describe('Unified ApplicationSession + TopicKernel + Prolly + Datalog + Sovereig
       const authRes = await session.evaluateAuthorityPreset('openAdmission', baseFacts)
       expect(authRes.query('can').some(t => t[0]?.kind === 'string' && t[0].value === 'dev-1' && t[1]?.kind === 'string' && t[1].value === 'write')).toBe(true)
 
-      // 4. 2027-ready PQ-MLS group creation + commit + deterministic zero-RNG verify
-      const aliceId = createLogIdentity({ accountId: 'alice' })
-      const bobId = createLogIdentity({ accountId: 'bob' })
-      const bobKem = generateMlKemKeyPair()
-      const createdMls = await session.createPqMlsGroup({
-        group: 'default',
-        creatorIdentityKey: aliceId.publicKey,
-        creatorSigningSeed: aliceId.signingSeed,
-        creatorCredential: bytesToHex(aliceId.publicKey),
-      })
-      const bobLeaf = createMlsLeafNode({
-        leafIndex: 1,
-        identityKey: bobId.publicKey,
-        signingSeed: bobId.signingSeed,
-        encryptionKey: bobKem.publicKey,
-        credential: bytesToHex(bobId.publicKey),
-      })
-      const { commit, nextState } = await createPqMlsCommit({
-        state: createdMls.state,
-        senderLeafIndex: 0,
-        senderIdentityKey: aliceId.publicKey,
-        senderSigningSeed: aliceId.signingSeed,
-        proposals: [{ kind: 'add', leaf: bobLeaf }],
-      })
-      expect(verifyMlsCommitDeterministic(createdMls.state, commit).ok).toBe(true)
-      expect(nextState.epoch).toBe(1)
-
-      // 5. O(1) prefix-XOR FactIdSet range summary parity
+      // 4. O(1) prefix-XOR FactIdSet range summary parity
       const set = new FactIdSet()
       for (let i = 0; i < 200; i++) {
         set.add(i.toString(16).padStart(64, '0'))

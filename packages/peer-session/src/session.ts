@@ -13,14 +13,7 @@ import { signMLDSA65 } from '@chronolog/protocol'
 import { bytesToHex, hexToBytes, perfCount, perfTimeAsync, sha256Sync, utf8 } from '@chronolog/canonical'
 import { casMirrorContentSource } from './content-mirror.js'
 import type { KeyBoxSuite, KeyTreeSuite } from '@chronolog/crypto'
-import {
-  createPqMlsGroup as createKernelPqMlsGroup,
-  type CostSchedule,
-  type FeePolicyHook,
-  type MlsGroupState,
-  type ThreeWayMergeConflict,
-  type UsageVector,
-} from '@chronolog/kernel'
+import type { CostSchedule, FeePolicyHook, ThreeWayMergeConflict, UsageVector } from '@chronolog/kernel'
 import {
   evaluatePresetWithWasmJet,
   type DatalogTuple,
@@ -3565,31 +3558,6 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     options?: WasmJetPresetOptions,
   ) {
     return evaluatePresetWithWasmJet(presetName, baseFacts, options)
-  }
-
-  /**
-   * Create a 2027-ready pure post-quantum MLS group (`MLS_256_MLKEM768_AES256GCM_SHA256_MLDSA65`)
-   * scoped to this log and install its epoch-0 group secret into this session's KeyStore.
-   */
-  async createPqMlsGroup(options: {
-    readonly group?: string
-    readonly creatorIdentityKey: Uint8Array
-    readonly creatorSigningSeed: Uint8Array
-    readonly creatorCredential: string
-    readonly kemSeed?: Uint8Array
-    readonly initialEntropy?: Uint8Array
-  }): Promise<{ readonly state: MlsGroupState; readonly kemSeed: Uint8Array }> {
-    const groupId = options.group ?? DEFAULT_KEY_GROUP
-    const created = createKernelPqMlsGroup({
-      groupId: `${this.logId}:${groupId}`,
-      creatorIdentityKey: options.creatorIdentityKey,
-      creatorSigningSeed: options.creatorSigningSeed,
-      creatorCredential: options.creatorCredential,
-      ...(options.kemSeed === undefined ? {} : { kemSeed: options.kemSeed }),
-      ...(options.initialEntropy === undefined ? {} : { initialEntropy: options.initialEntropy }),
-    })
-    await this.installEpochKey(created.state.epoch, created.state.applicationSecret, groupId)
-    return created
   }
 }
 

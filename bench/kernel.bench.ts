@@ -8,8 +8,7 @@
  *      inclusion & neighbour-absence proof generation, and pure-JS `verifyProllyProof` latency (μs/proof)
  *   4. Retained historical `@ position` snapshots: 50 retained heights in `AuthoritySnapshotStore` + query/proof latency
  *   5. 1-RTT boot & 10k-fact catch-up (1k facts behind checkpoint) & content-intrinsic Negentropy (5k facts, 50 differing)
- *   6. 2027-ready PQ-MLS: commit authoring, deterministic no-RNG verification, member processing, external commit throughput
- *   7. Sovereign 3-layer fuel & DomainFoldEngine: ops/sec with `SovereignFuelMeter` + `FeePolicyHook` + atomic `upgrade`
+ *   6. Sovereign 3-layer fuel & DomainFoldEngine: ops/sec with `SovereignFuelMeter` + `FeePolicyHook` + atomic `upgrade`
  *
  * Usage:
  *   pnpm exec tsx bench/kernel.bench.ts [--json artifacts/kernel-bench.json]
@@ -18,7 +17,7 @@ import { mkdir, writeFile } from 'node:fs/promises'
 import { dirname } from 'node:path'
 import { performance } from 'node:perf_hooks'
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
-import { generateMlKemKeyPair, mldsa65PublicKeyFromSeedSync } from '@chronolog/crypto'
+import { mldsa65PublicKeyFromSeedSync } from '@chronolog/crypto'
 import {
   ATTESTED_ADMISSION_RULES,
   AuthoritySnapshotStore,
@@ -44,12 +43,7 @@ import {
   DomainFoldEngine,
   NegentropyReconciler,
   computeDerivationHash,
-  createMlsLeafNode,
-  createPqMlsCommit,
-  createPqMlsGroup,
-  processPqMlsCommit,
   signFact,
-  verifyMlsCommitDeterministic,
 } from '@chronolog/kernel'
 import type {
   AuthorityOracle,
@@ -917,140 +911,7 @@ async function benchBootCatchupAndNegentropy() {
 }
 
 // ============================================================================
-// 6. 2027-ready PQ-MLS (commit authoring, deterministic verification, external commits)
-// ============================================================================
-
-async function benchPqMls() {
-  const GROUP_SIZE = 8
-  const members = Array.from({ length: GROUP_SIZE }, (_, i) => {
-    const id = makeDeterministicId(`mls-member-${i}`)
-    const kemSeed = new Uint8Array(64)
-    kemSeed.set(sha256Sync(utf8(`mls-kem-a-${i}`)), 0)
-    kemSeed.set(sha256Sync(utf8(`mls-kem-b-${i}`)), 32)
-    const kem = generateMlKemKeyPair(kemSeed)
-    return { id, kem }
-  })
-
-  const groupId = 'group:bench-pq-mls'
-  const init = createPqMlsGroup({
-    groupId,
-    creatorIdentityKey: members[0]!.id.pub,
-    creatorSigningSeed: members[0]!.id.seed,
-    creatorCredential: 'member-0',
-    kemSeed: members[0]!.kem.secretKey,
-  })
-  let state = init.state
-
-  // Add remaining 7 members to form an 8-member PQ-MLS group
-  const addProposals = members.slice(1).map((m, idx) => ({
-    kind: 'add' as const,
-    leaf: createMlsLeafNode({
-      leafIndex: idx + 1,
-      identityKey: m.id.pub,
-      signingSeed: m.id.seed,
-      encryptionKey: m.kem.publicKey,
-      credential: `member-${idx + 1}`,
-    }),
-  }))
-  const setupCommit = await createPqMlsCommit({
-    state,
-    senderLeafIndex: 0,
-    senderIdentityKey: members[0]!.id.pub,
-    senderSigningSeed: members[0]!.id.seed,
-    proposals: addProposals,
-  })
-  state = setupCommit.nextState
-
-  // 6a. Author N regular commits across the 8-member PQ-MLS group
-  const COMMIT_ITERS = 10
-  const authoredCommits = []
-  let curState = state
-  const tAuthor0 = performance.now()
-  for (let i = 0; i < COMMIT_ITERS; i++) {
-    const res = await createPqMlsCommit({
-      state: curState,
-      senderLeafIndex: 0,
-      senderIdentityKey: members[0]!.id.pub,
-      senderSigningSeed: members[0]!.id.seed,
-      proposals: [],
-    })
-    authoredCommits.push({ prev: curState, commit: res.commit })
-    curState = res.nextState
-  }
-  const authorMs = (performance.now() - tAuthor0) / COMMIT_ITERS
-
-  // 6b. Deterministic zero-RNG commit verification
-  const VERIFY_ITERS = 20
-  const tVerify0 = performance.now()
-  for (let i = 0; i < VERIFY_ITERS; i++) {
-    const item = authoredCommits[i % authoredCommits.length]!
-    const ver = verifyMlsCommitDeterministic(item.prev, item.commit)
-    assert(ver.ok, `PQ-MLS deterministic verify failed: ${ver.ok ? '' : ver.reason}`)
-  }
-  const verifyMs = (performance.now() - tVerify0) / VERIFY_ITERS
-
-  // 6c. Member commit processing (verify + ML-KEM-768 unwrap + HKDF key schedule + HMAC confirm)
-  const tProcess0 = performance.now()
-  let member1State = await processPqMlsCommit({
-    state: authoredCommits[0]!.prev,
-    commit: authoredCommits[0]!.commit,
-    myLeafIndex: 1,
-    myKemSeed: members[1]!.kem.secretKey,
-  })
-  for (let i = 1; i < authoredCommits.length; i++) {
-    member1State = await processPqMlsCommit({
-      state: member1State,
-      commit: authoredCommits[i]!.commit,
-      myLeafIndex: 1,
-      myKemSeed: members[1]!.kem.secretKey,
-    })
-  }
-  const processMs = (performance.now() - tProcess0) / authoredCommits.length
-
-  // 6d. External commit authoring + deterministic verification
-  const extActor = makeDeterministicId('mls-external-rejoin')
-  const EXT_ITERS = 10
-  let extState = curState
-  const extCommits = []
-  const tExtAuthor0 = performance.now()
-  for (let i = 0; i < EXT_ITERS; i++) {
-    const res = await createPqMlsCommit({
-      state: extState,
-      senderLeafIndex: null,
-      senderIdentityKey: extActor.pub,
-      senderSigningSeed: extActor.seed,
-      proposals: [],
-      externalCommitAuth: { credentialKind: 'recovery', proofHash: bytesToHex(sha256Sync(utf8(`rec:${i}`))) },
-    })
-    extCommits.push({ prev: extState, commit: res.commit })
-    extState = res.nextState
-  }
-  const extAuthorMs = (performance.now() - tExtAuthor0) / EXT_ITERS
-
-  const tExtVerify0 = performance.now()
-  for (const item of extCommits) {
-    const ver = verifyMlsCommitDeterministic(item.prev, item.commit, {
-      authorizeExternalCommit: c => c.externalCommitAuth?.credentialKind === 'recovery',
-    })
-    assert(ver.ok, 'PQ-MLS external commit verify failed')
-  }
-  const extVerifyMs = (performance.now() - tExtVerify0) / EXT_ITERS
-
-  return {
-    groupSize: GROUP_SIZE,
-    commitAuthorMs: round(authorMs, 2),
-    commitAuthorPerSec: round(1000 / authorMs, 1),
-    commitVerifyDeterministicMs: round(verifyMs, 2),
-    commitVerifyDeterministicPerSec: round(1000 / verifyMs, 1),
-    commitProcessMemberMs: round(processMs, 2),
-    externalCommitAuthorMs: round(extAuthorMs, 2),
-    externalCommitVerifyMs: round(extVerifyMs, 2),
-    externalCommitVerifyPerSec: round(1000 / extVerifyMs, 1),
-  }
-}
-
-// ============================================================================
-// 7. Sovereign 3-layer fuel & DomainFoldEngine (ops/sec + FeePolicyHook + atomic upgrade)
+// 6. Sovereign 3-layer fuel & DomainFoldEngine (ops/sec + FeePolicyHook + atomic upgrade)
 // ============================================================================
 
 async function benchFuelAndDomainFold() {
@@ -1261,16 +1122,9 @@ async function main() {
       `negentropy(5k/50diff)=${bootCatchupNegentropy.negentropy5k50DiffMs}ms (${bootCatchupNegentropy.negentropyRounds} rounds)`,
   )
 
-  const pqMls = await benchPqMls()
-  console.log(
-    `6. 2027-Ready PQ-MLS (${pqMls.groupSize} members): author=${pqMls.commitAuthorMs}ms (${pqMls.commitAuthorPerSec}/s) | ` +
-      `verifyDet=${pqMls.commitVerifyDeterministicMs}ms (${pqMls.commitVerifyDeterministicPerSec}/s) | ` +
-      `process=${pqMls.commitProcessMemberMs}ms | extAuthor=${pqMls.externalCommitAuthorMs}ms extVerify=${pqMls.externalCommitVerifyMs}ms`,
-  )
-
   const fuelAndFold = await benchFuelAndDomainFold()
   console.log(
-    `7. Sovereign Fuel + DomainFoldEngine: commands=${fuelAndFold.commandOpsPerSec} ops/s (${fuelAndFold.commandUsPerOp}μs/op) | ` +
+    `6. Sovereign Fuel + DomainFoldEngine: commands=${fuelAndFold.commandOpsPerSec} ops/s (${fuelAndFold.commandUsPerOp}μs/op) | ` +
       `atomicUpgrades=${fuelAndFold.atomicUpgradesPerSec}/s (${fuelAndFold.atomicUpgradeMs}ms for ${fuelAndFold.atomicUpgrades})`,
   )
 
@@ -1284,7 +1138,6 @@ async function main() {
     prolly10k,
     historicalSnapshots,
     bootCatchupNegentropy,
-    pqMls,
     fuelAndFold,
   }
 
@@ -1314,7 +1167,6 @@ async function main() {
     checkMax('historicalSnapshots.historicalVerifyUs', historicalSnapshots.historicalVerifyUs, 5000)
     checkMax('bootCatchupNegentropy.negentropyRounds', bootCatchupNegentropy.negentropyRounds, 8)
     checkMax('bootCatchupNegentropy.negentropy5k50DiffMs', bootCatchupNegentropy.negentropy5k50DiffMs, 1000)
-    checkMax('pqMls.commitVerifyDeterministicMs', pqMls.commitVerifyDeterministicMs, 500)
     checkMin('fuelAndFold.commandOpsPerSec', fuelAndFold.commandOpsPerSec, 200)
     if (violations.length > 0) {
       console.error(`\nKERNEL_BENCH_REGRESSION:\n  - ${violations.join('\n  - ')}`)

@@ -284,7 +284,7 @@ Termination is guaranteed because:
 - `attests(Issuer, Payload, ...)`: verifies external attestation via hook $H.\mathrm{attests}$.
 - `derives(Drv, Output)`: verifies memoized derivation match via hook $H.\mathrm{derives}$.
 - `field(Rec, Key, Val)`: unifies `Val` with $\mathsf{field}(\text{Rec}, \text{Key})$.
-- `suite_check(SuiteHash, ...)`: dispatches pinned crypto-suite verification (e.g. PQ-MLS commit /
+- `suite_check(SuiteHash, ...)`: dispatches pinned crypto-suite verification (e.g. group-key commit /
   exclusion checks) to $H.\mathrm{suiteCheck}$.
 - `predicate(ProgHash, In..., Out?)`: invokes pinned pure predicate program via $H.\mathrm{predicate}$
   and taints the result with `usedPredicateProgram = true`.
@@ -352,7 +352,7 @@ All seven standard presets in `packages/datalog/src/presets.ts` are validated ag
 specification, pass stratification, pass strict `enforceIngressProfile: true` classification, and
 are covered end-to-end in `packages/datalog/src/datalog.test.ts`:
 
-1. `attestedAdmission` — self-admission with `statement.time` freshness, roles/scopes/expiry/logTargets, ranked invites (`maxUses`), guardians/social recovery, rotation-on-removal (TreeKEM lockbox absence & PQ-MLS `suite_check`), and Paranoid `subject: 'device'` downgrade guard.
+1. `attestedAdmission` — self-admission with `statement.time` freshness, roles/scopes/expiry/logTargets, ranked invites (`maxUses`), guardians/social recovery, rotation-on-removal (TreeKEM lockbox absence & pinned-suite `suite_check`), and Paranoid `subject: 'device'` downgrade guard.
    A fresh attestation derives `join_requestable(Device, Account)`; it admits (`self_admitted`) unless `config("admission_mode", "approval")`, which keeps it as a join request an admitter approves. `config("owner_grant", Role)` gives the owner account's self-admitted devices `Role` instead of `owner` (absent: `owner`).
 
    Key groups are outside the Datalog program: `group_policy(Group, Policy)` (needs `admin`) names who holds a group's keys (roles, the owner accounts, accounts, device keys, account prefixes, excluded account prefixes; no policy: every reader). Only a member the policy admits may start the group's epoch (`group_epoch`), members deliver its keys only to admitted members, and a fact after which a member entitled before is not (removed, demoted, left out by a narrower policy) marks the group stale until a new epoch starts. The policy is public metadata on the log; it never names the group's topics' contents.

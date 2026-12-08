@@ -1,19 +1,14 @@
 import { describe, expect, it } from 'vitest'
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
-import { generateMlKemKeyPair, mldsa65PublicKeyFromSeedSync } from '@chronolog/crypto'
+import { mldsa65PublicKeyFromSeedSync } from '@chronolog/crypto'
 import {
   DomainSettlementTracker,
   NegentropyReconciler,
   computeFactId,
   computeStatementHash,
-  createMlsLeafNode,
-  createPqMlsCommit,
-  createPqMlsGroup,
-  processPqMlsCommit,
   signFact,
   signOuterNoticeHeader,
   signStatement,
-  verifyMlsCommitDeterministic,
   verifySignedFact,
   type DomainSettlementStatement,
   type SettlementContract,
@@ -163,50 +158,6 @@ describe('kernel security & consensus regressions', () => {
     expect(restored.halted).toBe(false)
   })
 
-  it('PQ-MLS fails closed on unauthorized external commits and creates verifiable external commits with matching epoch secret', async () => {
-    const aliceSig = makeDsa('mls-alice')
-    const bobSig = makeDsa('mls-bob')
-    const bobKem = generateMlKemKeyPair()
-
-    const { state: group, kemSeed: aliceKemSeed } = createPqMlsGroup({
-      groupId: 'g-ext',
-      creatorIdentityKey: aliceSig.pub,
-      creatorSigningSeed: aliceSig.seed,
-      creatorCredential: 'account:alice',
-    })
-    const bobLeaf = createMlsLeafNode({
-      leafIndex: 1,
-      identityKey: bobSig.pub,
-      encryptionKey: bobKem.publicKey,
-      signingSeed: bobSig.seed,
-      credential: 'account:bob',
-    })
-    const { commit: extCommit, nextState: bobNext } = await createPqMlsCommit({
-      state: group,
-      senderLeafIndex: null,
-      senderIdentityKey: bobSig.pub,
-      senderSigningSeed: bobSig.seed,
-      externalCommitAuth: { credentialKind: 'keyring', proofHash: hashHex(12) },
-      proposals: [{ kind: 'add', leaf: bobLeaf }],
-    })
-    // Fail closed when no external-commit policy callback is supplied!
-    expect(verifyMlsCommitDeterministic(group, extCommit).ok).toBe(false)
-    await expect(
-      processPqMlsCommit({ state: group, commit: extCommit, myLeafIndex: 0, myKemSeed: aliceKemSeed }),
-    ).rejects.toThrow('PQ_MLS_EXTERNAL_COMMIT_POLICY_REQUIRED')
-    // Succeeds when explicitly authorized AND derives identical applicationSecret!
-    expect(verifyMlsCommitDeterministic(group, extCommit, { authorizeExternalCommit: () => true }).ok).toBe(true)
-    const aliceNext = await processPqMlsCommit({
-      state: group,
-      commit: extCommit,
-      myLeafIndex: 0,
-      myKemSeed: aliceKemSeed,
-      authorizeExternalCommit: () => true,
-    })
-    expect(aliceNext.epoch).toBe(1)
-    expect(bytesToHex(aliceNext.applicationSecret)).toBe(bytesToHex(bobNext.applicationSecret))
-  })
-
   it('verifySignedFact rejects mismatched outerNoticeHeader.signer on public facts', () => {
     const alice = makeDsa('notice-alice')
     const bob = makeDsa('notice-bob')
@@ -234,5 +185,22 @@ describe('kernel security & consensus regressions', () => {
       bob.seed,
     )
     expect(verifySignedFact({ ...signed, outerNoticeHeader: forgedHeader })).toBe(false)
+  })
+})
+
+describe('kernel CBOR value mapping round-trips application data exactly', () => {
+  it('keeps prototype-named keys and refuses the reserved $f64 shape', async () => {
+    const { encodeKernelCbor, decodeKernelCbor } = await import('./cbor-helper.js')
+    const value = { constructor: 1, prototype: 'p', __proto__x: true, x: 2, nested: { constructor: { a: 1 } } }
+    const decoded = decodeKernelCbor(encodeKernelCbor(value)) as Record<string, unknown>
+    expect(Object.getPrototypeOf(decoded)).toBe(null)
+    expect(JSON.parse(JSON.stringify(decoded))).toEqual(value)
+    expect(encodeKernelCbor(decoded)).toEqual(encodeKernelCbor(value))
+    const proto = decodeKernelCbor(encodeKernelCbor(JSON.parse('{"__proto__":{"polluted":1}}'))) as Record<string, unknown>
+    expect(({} as Record<string, unknown>).polluted).toBeUndefined()
+    expect(Object.getPrototypeOf(proto)).toBe(null)
+    expect(() => encodeKernelCbor({ $f64: '1.5' })).toThrow('CBOR_RESERVED_F64_KEY')
+    expect(() => encodeKernelCbor(new Map([['$f64', '1.5']]))).toThrow('CBOR_RESERVED_F64_KEY')
+    expect(decodeKernelCbor(encodeKernelCbor({ v: 1.5, w: { $f64: 1, y: 2 } }))).toEqual({ v: 1.5, w: { $f64: 1, y: 2 } })
   })
 })

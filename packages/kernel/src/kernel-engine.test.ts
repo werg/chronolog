@@ -18,11 +18,6 @@ import {
   type DomainProgram,
 } from './domain-fold.js'
 import { DEFAULT_COST_SCHEDULE, type FeePolicyHook } from './fuel.js'
-import {
-  CrossLogSaga,
-  DeterministicTwoPhaseCoordinator,
-  executeCoupledJointStep,
-} from './joint-and-saga.js'
 import { NegentropyReconciler, type NegentropyItem } from './negentropy.js'
 
 function makeId(tag: string): { seed: Uint8Array; pub: Uint8Array; hex: string } {
@@ -37,7 +32,7 @@ const DELTA_1 = bytesToHex(sha256Sync(utf8('delta:1')))
 const DELTA_2 = bytesToHex(sha256Sync(utf8('delta:2')))
 const AUTH_STMT_0 = bytesToHex(sha256Sync(utf8('auth:0')))
 
-describe('@chronolog/kernel consensus takeover fences, fold upgrades, fuel hooks, 2PC, forks, Negentropy', () => {
+describe('@chronolog/kernel consensus takeover fences, fold upgrades, fuel hooks, forks, Negentropy', () => {
   it('enforces monotonic recovery fence (blocking revoked standby self-resurrection), competing takeover halt, committee finality protection, and supersession without false slashing', () => {
     const primary = makeId('primary')
     const standby = makeId('standby')
@@ -333,42 +328,6 @@ describe('@chronolog/kernel consensus takeover fences, fold upgrades, fuel hooks
     expect(merged.merged.get('k3')).toEqual({ v: 30 })
     expect(merged.conflicts).toHaveLength(1)
     expect(merged.conflicts[0]?.key).toBe('k2')
-  })
-
-  it('enforces deterministic 2PC durable reservations (blocking double-spend), coupled rollback, and cross-clock sagas', () => {
-    const coord = new DeterministicTwoPhaseCoordinator()
-    coord.register({ txId: 'tx1', sharedContractId: CONTRACT_ID, participants: ['logA', 'logB'], deadlinePosition: 20, mode: 'deterministic-2pc' })
-    coord.register({ txId: 'tx2', sharedContractId: CONTRACT_ID, participants: ['logA', 'logB'], deadlinePosition: 20, mode: 'deterministic-2pc' })
-
-    // tx1 reserves 80 of Alice's 100 balance
-    expect(coord.prepareReady({ txId: 'tx1', logId: 'logA', settledPosition: 10, resourceKey: 'alice', amount: 80, availableBalance: 100 }).ok).toBe(true)
-    // Concurrent tx2 trying to spend 50 from Alice's same 100 balance is BLOCKED by tx1's durable reservation!
-    const doubleSpend = coord.prepareReady({ txId: 'tx2', logId: 'logA', settledPosition: 11, resourceKey: 'alice', amount: 50, availableBalance: 100 })
-    expect(doubleSpend.ok).toBe(false)
-    expect(coord.evaluateAt('tx2', 11)).toBe('aborted')
-
-    // If logB never readies before deadlinePosition 20, tx1 aborts irrevocably and releases its reservation!
-    expect(coord.evaluateAt('tx1', 19)).toBe('pending')
-    expect(coord.evaluateAt('tx1', 20)).toBe('aborted')
-    expect(coord.reservedAmount('alice')).toBe(0)
-
-    // Coupled fold rollback
-    const coupledFail = executeCoupledJointStep<number>([
-      { logId: 'logA', state: 100, apply: s => ({ ok: true, next: s - 50 }) },
-      { logId: 'logB', state: 10, apply: () => ({ ok: false, reason: 'CAP_EXCEEDED' }) },
-    ])
-    expect(coupledFail.ok).toBe(false)
-
-    // Cross-clock Saga compensation
-    const saga = new CrossLogSaga('saga1', [
-      { stepId: 's1', targetLogId: 'logA', prepareEffectId: 'p1', commitEffectId: 'c1', compensateEffectId: 'comp1' },
-      { stepId: 's2', targetLogId: 'logB', prepareEffectId: 'p2', commitEffectId: 'c2', compensateEffectId: 'comp2' },
-    ])
-    expect(saga.onEffectImported('p1', 'prepared', 's1').status).toBe('preparing')
-    const failRes = saga.onEffectImported('p2', 'failed', 's2')
-    expect(failRes.status).toBe('compensating')
-    expect(failRes.emitEffects).toEqual([{ effectId: 'comp1', targetLogId: 'logA', action: 'compensate' }])
-    expect(saga.onEffectImported('comp1', 'compensated', 's1').status).toBe('compensated')
   })
 
   it('reconciles sets with content-intrinsic Negentropy (converging with hidden authorTime=0)', () => {

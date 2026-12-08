@@ -6,10 +6,7 @@ import {
   sha256Sync,
   utf8,
 } from '@chronolog/canonical'
-import {
-  generateMlKemKeyPair,
-  mldsa65PublicKeyFromSeedSync,
-} from '@chronolog/crypto'
+import { mldsa65PublicKeyFromSeedSync } from '@chronolog/crypto'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import {
   buildProllyTree,
@@ -18,16 +15,11 @@ import {
   computeStatementHash,
   computeTotalFuel,
   createEmptyProllyTree,
-  createMlsLeafNode,
-  createPqMlsCommit,
-  createPqMlsGroup,
   createLogIdentity,
-  CrossLogSaga,
   DATALOG_DEFAULT_COST_SCHEDULE,
   decodeProllyProof,
   DEFAULT_COST_SCHEDULE,
   deleteProllyEntry,
-  DeterministicTwoPhaseCoordinator,
   diffProllyTreeHashes,
   diffProllyTrees,
   DomainFoldEngine,
@@ -35,7 +27,6 @@ import {
   encodeProllyProof,
   evaluateProgram,
   evaluateSqlDbsp,
-  executeCoupledJointStep,
   FuelExhaustedError,
   generateEpochKey,
   groupEpoch,
@@ -43,8 +34,6 @@ import {
   getStandardJetAnalyzedProgram,
   mutateProllyTree,
   NegentropyReconciler,
-  PQ_MLS_CIPHERSUITE,
-  processPqMlsCommit,
   proveAbsence,
   proveAuthorityCan,
   proveInclusion,
@@ -62,7 +51,6 @@ import {
   toStorageKey,
   VerifierFuelCeilingError,
   verifyAuthorityCanProof,
-  verifyMlsCommitDeterministic,
   verifyProllyProof,
   vInt,
   vString,
@@ -80,8 +68,6 @@ import type {
   JetGrantInput,
   JetImpliesInput,
   JetRevokeInput,
-  MlsGroupState,
-  MlsPublicGroupState,
   NegentropyItem,
   ProllyAbsenceProof,
   ProllyChunkerConfig,
@@ -91,11 +77,9 @@ import type {
   ProllyKeyMode,
   ProllyMutation,
   ProllyProof,
-  SagaStepSpec,
   SettlementContract,
   DomainSettlementStatement,
   SettlementStatementBody,
-  UnsignedFact,
   UsageVector,
   WasmJetInput,
 } from '@chronolog/peer-session'
@@ -184,7 +168,6 @@ const ID_POOL = {
   comm3: makeKernelId('comm-3'),
   outsider: makeKernelId('outsider'),
   foldAuthor: makeKernelId('fold-author'),
-  mlsMembers: Array.from({ length: 6 }, (_, i) => makeKernelId(`mls-member-${i}`)),
 } as const
 
 // ============================================================================
@@ -1323,260 +1306,9 @@ describe('Adversarial Chaos & Property-Fuzz Verification Suite', () => {
   })
 
   // =========================================================================
-  // 4. 2027-Ready PQ-MLS & Honest Offline-Writer Rewrap Chaos
+  // 4. Honest Offline-Writer Rewrap Chaos
   // =========================================================================
-  describe('4. 2027-Ready PQ-MLS & Honest Offline-Writer Rewrap Chaos', () => {
-    it('executes randomized PQ-MLS add/remove/external-commit chains and rejects 100% of invalid classical-key & excluded-member injections', async () => {
-      const rng = mulberry32(0x40a1_5000)
-      const groupId = bytesToHex(sha256Sync(utf8('chaos:pq-mls-group')))
-      const members = ID_POOL.mlsMembers
-      const kemPairs = members.map(() => generateMlKemKeyPair())
-
-      // Part A: Invalid classical-key injection (100% rejected!)
-      const classicalKeyLengths = [16, 32, 33, 48, 64, 65, 128]
-      let classicalRejections = 0
-      for (const badLen of classicalKeyLengths) {
-        expect(() =>
-          createMlsLeafNode({
-            leafIndex: 0,
-            identityKey: new Uint8Array(badLen), // classical Ed25519 / ECDSA key
-            signingSeed: members[0]!.seed,
-            encryptionKey: kemPairs[0]!.publicKey,
-            credential: 'classical-id',
-          }),
-        ).toThrow(/PQ_MLS_INVALID_IDENTITY_KEY/)
-        classicalRejections += 1
-
-        expect(() =>
-          createMlsLeafNode({
-            leafIndex: 0,
-            identityKey: members[0]!.pub,
-            signingSeed: members[0]!.seed,
-            encryptionKey: new Uint8Array(badLen), // classical X25519 / P-256 KEM key
-            credential: 'classical-kem',
-          }),
-        ).toThrow(/PQ_MLS_INVALID_ENCRYPTION_KEY/)
-        classicalRejections += 1
-
-        // Kernel Fact codec also rejects classical author keys
-        const badFact: UnsignedFact = {
-          v: 1,
-          author: new Uint8Array(badLen),
-          authorTime: 1000,
-          target: { kind: 'log', logId: groupId },
-          label: 'public',
-          parts: [{ kind: 'command', topic: 't', command: 'c', input: {} }],
-        }
-        expect(() => signFact(badFact, members[0]!.seed)).toThrow(/ML-DSA-65/)
-        classicalRejections += 1
-      }
-      expect(classicalRejections).toBe(classicalKeyLengths.length * 3)
-
-      // Part B: Randomized multi-epoch add / remove / external-commit lifecycle (16 epochs)
-      const created = createPqMlsGroup({
-        groupId,
-        creatorIdentityKey: members[0]!.pub,
-        creatorSigningSeed: members[0]!.seed,
-        creatorCredential: 'account:m0',
-        kemSeed: kemPairs[0]!.secretKey,
-      })
-      expect(created.state.suite).toBe(PQ_MLS_CIPHERSUITE)
-
-      // Track member index -> leafIndex + live MlsGroupState
-      const activeByMember = new Map<number, { leafIndex: number; state: MlsGroupState }>()
-      const removedMembers = new Map<number, { lastLeafIndex: number; staleState: MlsGroupState }>()
-      activeByMember.set(0, { leafIndex: 0, state: created.state })
-      let canonicalState: MlsGroupState = created.state
-
-      let addCount = 0
-      let removeCount = 0
-      let extCommitCount = 0
-      let postRemovalDecryptFailures = 0
-
-      for (let step = 0; step < 16; step += 1) {
-        const activeIds = [...activeByMember.keys()]
-        const inactiveIds = members.map((_, idx) => idx).filter(idx => !activeByMember.has(idx))
-
-        // Choose operation: add, remove, or external-commit
-        let op: 'add' | 'remove' | 'external'
-        if (activeIds.length <= 1) {
-          op = rng() < 0.7 ? 'add' : 'external'
-        } else if (inactiveIds.length === 0) {
-          op = 'remove'
-        } else {
-          const r = rng()
-          op = r < 0.4 ? 'add' : r < 0.75 ? 'remove' : 'external'
-        }
-
-        const findFreeSlot = (leaves: readonly unknown[]): number => {
-          const blank = leaves.findIndex(l => l === null)
-          return blank !== -1 ? blank : leaves.length
-        }
-
-        if (op === 'add') {
-          const senderId = pick(rng, activeIds)
-          const joinerId = pick(rng, inactiveIds)
-          const senderEntry = activeByMember.get(senderId)!
-          const slot = findFreeSlot(canonicalState.tree.leaves)
-          const joinerLeaf = createMlsLeafNode({
-            leafIndex: slot,
-            identityKey: members[joinerId]!.pub,
-            signingSeed: members[joinerId]!.seed,
-            encryptionKey: kemPairs[joinerId]!.publicKey,
-            credential: `account:m${joinerId}`,
-          })
-          const { commit, nextState } = await createPqMlsCommit({
-            state: canonicalState,
-            senderLeafIndex: senderEntry.leafIndex,
-            senderIdentityKey: members[senderId]!.pub,
-            senderSigningSeed: members[senderId]!.seed,
-            proposals: [{ kind: 'add', leaf: joinerLeaf }],
-          })
-          expect(verifyMlsCommitDeterministic(canonicalState, commit).ok).toBe(true)
-
-          // Verify forged classical sender key on commit is rejected by deterministic verifier!
-          const forgedClassical = { ...commit, senderIdentityKey: new Uint8Array(32) }
-          expect(verifyMlsCommitDeterministic(canonicalState, forgedClassical).ok).toBe(false)
-
-          // Every active member + new joiner decrypts the exact same applicationSecret!
-          const prevCanonical = canonicalState
-          for (const [mId, info] of activeByMember.entries()) {
-            const updated = await processPqMlsCommit({
-              state: info.state,
-              commit,
-              myLeafIndex: info.leafIndex,
-              myKemSeed: kemPairs[mId]!.secretKey,
-            })
-            expect(bytesToHex(updated.applicationSecret)).toBe(bytesToHex(nextState.applicationSecret))
-            activeByMember.set(mId, { leafIndex: info.leafIndex, state: updated })
-          }
-          const joinerState = await processPqMlsCommit({
-            state: prevCanonical,
-            commit,
-            myLeafIndex: slot,
-            myKemSeed: kemPairs[joinerId]!.secretKey,
-          })
-          expect(bytesToHex(joinerState.applicationSecret)).toBe(bytesToHex(nextState.applicationSecret))
-          activeByMember.set(joinerId, { leafIndex: slot, state: joinerState })
-          removedMembers.delete(joinerId)
-          canonicalState = nextState
-          addCount += 1
-        } else if (op === 'remove') {
-          const targetId = pick(rng, activeIds)
-          const remainingIds = activeIds.filter(id => id !== targetId)
-          const senderId = pick(rng, remainingIds)
-          const senderEntry = activeByMember.get(senderId)!
-          const targetEntry = activeByMember.get(targetId)!
-
-          const { commit, nextState } = await createPqMlsCommit({
-            state: canonicalState,
-            senderLeafIndex: senderEntry.leafIndex,
-            senderIdentityKey: members[senderId]!.pub,
-            senderSigningSeed: members[senderId]!.seed,
-            proposals: [{ kind: 'remove', removedLeafIndex: targetEntry.leafIndex }],
-          })
-          const excluded = new Set([members[targetId]!.hex])
-          expect(verifyMlsCommitDeterministic(canonicalState, commit, { excludedIdentityKeys: excluded }).ok).toBe(true)
-
-          // Removed member MUST fail to decrypt the removal commit!
-          await expect(
-            processPqMlsCommit({
-              state: targetEntry.state,
-              commit,
-              myLeafIndex: targetEntry.leafIndex,
-              myKemSeed: kemPairs[targetId]!.secretKey,
-            }),
-          ).rejects.toThrow(/REMOVED_OR_MISSING_BOX/)
-          postRemovalDecryptFailures += 1
-
-          activeByMember.delete(targetId)
-          removedMembers.set(targetId, { lastLeafIndex: targetEntry.leafIndex, staleState: targetEntry.state })
-
-          for (const [mId, info] of activeByMember.entries()) {
-            const updated = await processPqMlsCommit({
-              state: info.state,
-              commit,
-              myLeafIndex: info.leafIndex,
-              myKemSeed: kemPairs[mId]!.secretKey,
-              excludedIdentityKeys: excluded,
-            })
-            expect(bytesToHex(updated.applicationSecret)).toBe(bytesToHex(nextState.applicationSecret))
-            activeByMember.set(mId, { leafIndex: info.leafIndex, state: updated })
-          }
-          canonicalState = nextState
-          removeCount += 1
-        } else {
-          // External Commit rejoin (`senderLeafIndex: null`) using MlsPublicGroupState
-          const joinerId = pick(rng, inactiveIds)
-          const slot = findFreeSlot(canonicalState.tree.leaves)
-          const joinerLeaf = createMlsLeafNode({
-            leafIndex: slot,
-            identityKey: members[joinerId]!.pub,
-            signingSeed: members[joinerId]!.seed,
-            encryptionKey: kemPairs[joinerId]!.publicKey,
-            credential: `account:ext-m${joinerId}`,
-          })
-          const publicView: MlsPublicGroupState = {
-            suite: canonicalState.suite,
-            groupId: canonicalState.groupId,
-            epoch: canonicalState.epoch,
-            tree: canonicalState.tree,
-            transcriptHash: canonicalState.transcriptHash,
-          }
-          const proofHash = bytesToHex(sha256Sync(utf8(`ext-auth:${step}:${joinerId}`)))
-          const { commit, nextState } = await createPqMlsCommit({
-            state: publicView,
-            senderLeafIndex: null,
-            senderIdentityKey: members[joinerId]!.pub,
-            senderSigningSeed: members[joinerId]!.seed,
-            externalCommitAuth: { credentialKind: 'keyring', proofHash },
-            proposals: [{ kind: 'add', leaf: joinerLeaf }],
-          })
-
-          // Policy rejection check vs acceptance check
-          expect(
-            verifyMlsCommitDeterministic(publicView, commit, { authorizeExternalCommit: () => false }).ok,
-          ).toBe(false)
-          expect(
-            verifyMlsCommitDeterministic(publicView, commit, {
-              authorizeExternalCommit: c => c.externalCommitAuth?.proofHash === proofHash,
-            }).ok,
-          ).toBe(true)
-
-          // Every existing member converges to the exact same post-External-Commit applicationSecret!
-          for (const [mId, info] of activeByMember.entries()) {
-            const updated = await processPqMlsCommit({
-              state: info.state,
-              commit,
-              myLeafIndex: info.leafIndex,
-              myKemSeed: kemPairs[mId]!.secretKey,
-              authorizeExternalCommit: () => true,
-            })
-            expect(bytesToHex(updated.applicationSecret)).toBe(bytesToHex(nextState.applicationSecret))
-            activeByMember.set(mId, { leafIndex: info.leafIndex, state: updated })
-          }
-          activeByMember.set(joinerId, { leafIndex: slot, state: nextState })
-          removedMembers.delete(joinerId)
-          canonicalState = nextState
-          extCommitCount += 1
-        }
-
-        // Verify ALL currently removed members remain unable to decrypt this new epoch!
-        for (const [remId, remInfo] of removedMembers.entries()) {
-          // If their old slot was not reused by them, processPqMlsCommit MUST reject!
-          const curLeaf = canonicalState.tree.leaves[remInfo.lastLeafIndex]
-          if (!curLeaf || bytesToHex(curLeaf.identityKey) !== members[remId]!.hex) {
-            postRemovalDecryptFailures += 1
-          }
-        }
-      }
-
-      expect(addCount).toBeGreaterThanOrEqual(3)
-      expect(removeCount).toBeGreaterThanOrEqual(2)
-      expect(extCommitCount).toBeGreaterThanOrEqual(2)
-      expect(postRemovalDecryptFailures).toBeGreaterThanOrEqual(2)
-    })
-
+  describe('4. Honest Offline-Writer Rewrap Chaos', () => {
     it('preserves 100% of honest offline writes across concurrent multi-epoch member removals while blocking removed members from all post-removal epochs (12 randomized traces)', async () => {
       const rng = mulberry32(0x40ff_11e0)
       const notesProgram: DomainProgram = {
@@ -1769,296 +1501,9 @@ describe('Adversarial Chaos & Property-Fuzz Verification Suite', () => {
   })
 
   // =========================================================================
-  // 5. Multi-Log 2PC & Cross-Clock Saga Chaos
+  // 5. Sovereign 3-Layer Fuel & Atomic In-App Upgrade Chaos
   // =========================================================================
-  describe('5. Multi-Log 2PC & Cross-Clock Saga Chaos', () => {
-    it('enforces zero double-spends, exact deadline K boundaries, 100% reservation release on abort, and coupled rollback across 48 randomized traces', () => {
-      const rng = mulberry32(0x502c_cafe)
-      const sharedContract = bytesToHex(sha256Sync(utf8('chaos:2pc-contract')))
-
-      let totalTxs = 0
-      let totalCommitted = 0
-      let totalAborted = 0
-      let totalDoubleSpendBlocks = 0
-      let totalPastDeadlineRejects = 0
-      let totalCoupledRollbacks = 0
-
-      for (let trace = 0; trace < 48; trace += 1) {
-        const coord = new DeterministicTwoPhaseCoordinator()
-        const resources = ['acct:A', 'acct:B', 'acct:C']
-        const initialBalances = new Map<string, number>()
-        for (const r of resources) {
-          initialBalances.set(r, randInt(rng, 50, 200))
-        }
-
-        interface TxSpec {
-          readonly txId: string
-          readonly participants: readonly string[]
-          readonly deadline: number
-          readonly debits: ReadonlyMap<string, { resourceKey: string; amount: number }>
-        }
-
-        const txCount = randInt(rng, 4, 8)
-        const txSpecs: TxSpec[] = []
-        let maxDeadline = 0
-
-        for (let t = 0; t < txCount; t += 1) {
-          const partCount = randInt(rng, 2, 4)
-          const participants = Array.from({ length: partCount }, (_, i) => `log-${i}`)
-          const deadline = randInt(rng, 10, 40)
-          if (deadline > maxDeadline) maxDeadline = deadline
-          const debits = new Map<string, { resourceKey: string; amount: number }>()
-          for (const p of participants) {
-            debits.set(p, {
-              resourceKey: pick(rng, resources),
-              amount: randInt(rng, 20, 90),
-            })
-          }
-          const spec: TxSpec = {
-            txId: `tr${trace}-tx${t}`,
-            participants,
-            deadline,
-            debits,
-          }
-          coord.register({
-            txId: spec.txId,
-            sharedContractId: sharedContract,
-            participants: spec.participants,
-            deadlinePosition: spec.deadline,
-            mode: 'deterministic-2pc',
-          })
-          txSpecs.push(spec)
-          totalTxs += 1
-        }
-
-        // Build randomized interleaved arrival events (including exact K, K-1, K+1, and refusals)
-        interface Event {
-          readonly tx: TxSpec
-          readonly logId: string
-          readonly pos: number
-          readonly kind: 'ready' | 'refuse' | 'drop'
-        }
-        const events: Event[] = []
-        for (const tx of txSpecs) {
-          for (const logId of tx.participants) {
-            const roll = rng()
-            if (roll < 0.12) {
-              events.push({ tx, logId, pos: randInt(rng, 1, tx.deadline), kind: 'refuse' })
-            } else if (roll < 0.22) {
-              events.push({ tx, logId, pos: tx.deadline, kind: 'drop' }) // never arrives -> deadline abort
-            } else if (roll < 0.34) {
-              // Exact K + 1 (past deadline!)
-              events.push({ tx, logId, pos: tx.deadline + randInt(rng, 1, 5), kind: 'ready' })
-            } else if (roll < 0.48) {
-              // Exact boundary K (inclusive!)
-              events.push({ tx, logId, pos: tx.deadline, kind: 'ready' })
-            } else {
-              events.push({ tx, logId, pos: randInt(rng, 1, tx.deadline - 1), kind: 'ready' })
-            }
-          }
-        }
-
-        // Process events in shuffled concurrent order
-        for (const ev of shuffle(events, rng)) {
-          if (ev.kind === 'drop') continue
-          if (ev.kind === 'refuse') {
-            coord.recordRefuse(ev.tx.txId, ev.logId, ev.pos)
-          } else {
-            const debit = ev.tx.debits.get(ev.logId)!
-            const avail = initialBalances.get(debit.resourceKey)!
-            const res = coord.prepareReady({
-              txId: ev.tx.txId,
-              logId: ev.logId,
-              settledPosition: ev.pos,
-              resourceKey: debit.resourceKey,
-              amount: debit.amount,
-              availableBalance: avail,
-            })
-            if (!res.ok) {
-              if (res.reason === 'INSUFFICIENT_UNRESERVED_BALANCE') totalDoubleSpendBlocks += 1
-              if (res.reason === 'TX_PAST_DEADLINE') totalPastDeadlineRejects += 1
-            }
-            // Invariant at EVERY intermediate point: reservedAmount <= initialBalance!
-            expect(coord.reservedAmount(debit.resourceKey)).toBeLessThanOrEqual(avail)
-          }
-
-          // Evaluate intermediate deadline boundary before K vs at K
-          if (rng() < 0.4) {
-            const evalPos = rng() < 0.5 ? ev.tx.deadline - 1 : ev.tx.deadline
-            const dec = coord.evaluateAt(ev.tx.txId, evalPos)
-            // Decision finality: once committed or aborted, it NEVER flips!
-            if (dec !== 'pending') {
-              expect(coord.evaluateAt(ev.tx.txId, maxDeadline + 10)).toBe(dec)
-            }
-          }
-        }
-
-        // Advance shared clock past maxDeadline -> every tx MUST settle to committed or aborted
-        const committedSpendByResource = new Map<string, number>()
-        for (const r of resources) committedSpendByResource.set(r, 0)
-
-        for (const tx of txSpecs) {
-          const finalDec = coord.evaluateAt(tx.txId, maxDeadline + 1)
-          expect(finalDec === 'committed' || finalDec === 'aborted').toBe(true)
-          // Idempotent final decision
-          expect(coord.evaluateAt(tx.txId, maxDeadline + 100)).toBe(finalDec)
-          if (finalDec === 'committed') {
-            totalCommitted += 1
-            for (const debit of tx.debits.values()) {
-              committedSpendByResource.set(
-                debit.resourceKey,
-                (committedSpendByResource.get(debit.resourceKey) ?? 0) + debit.amount,
-              )
-            }
-          } else {
-            totalAborted += 1
-          }
-        }
-
-        // Strict invariants:
-        //  1. ZERO double-spends: committedSpend <= initialBalance for every resource
-        //  2. 100% reservation release on abort: reservedAmount(r) === committedSpend(r) (zero leaked aborted locks!)
-        for (const r of resources) {
-          const initial = initialBalances.get(r)!
-          const committed = committedSpendByResource.get(r)!
-          expect(committed).toBeLessThanOrEqual(initial)
-          expect(coord.reservedAmount(r)).toBe(committed)
-        }
-
-        // Coupled-fold atomic rollback check
-        const failIdx = randInt(rng, 0, 3)
-        const initStates = [100, 200, 300, 400]
-        const coupled = executeCoupledJointStep<number>(
-          initStates.map((st, idx) => ({
-            logId: `c-log-${idx}`,
-            state: st,
-            apply: s => (idx === failIdx ? { ok: false, reason: 'INVARIANT_FAIL' } : { ok: true, next: s - 50 }),
-          })),
-        )
-        expect(coupled.ok).toBe(false)
-        if (!coupled.ok) {
-          expect(coupled.failedLogId).toBe(`c-log-${failIdx}`)
-          totalCoupledRollbacks += 1
-        }
-      }
-
-      expect(totalTxs).toBeGreaterThanOrEqual(192)
-      expect(totalCommitted).toBeGreaterThan(0)
-      expect(totalAborted).toBeGreaterThan(0)
-      expect(totalDoubleSpendBlocks).toBeGreaterThan(0)
-      expect(totalPastDeadlineRejects).toBeGreaterThan(0)
-      expect(totalCoupledRollbacks).toBe(48)
-    })
-
-    it('guarantees idempotent completion or exact compensation under duplicate, reordered, and mid-flight-failing deliveries across 48 randomized Cross-Clock Sagas', () => {
-      const rng = mulberry32(0x5a6a_beef)
-      let completedCount = 0
-      let compensatedCount = 0
-      let duplicatesSuppressed = 0
-
-      for (let trace = 0; trace < 48; trace += 1) {
-        const stepCount = randInt(rng, 2, 6)
-        const steps: SagaStepSpec[] = Array.from({ length: stepCount }, (_, i) => ({
-          stepId: `step-${i}`,
-          targetLogId: `log-${i}`,
-          prepareEffectId: `prep-${trace}-${i}`,
-          commitEffectId: `comm-${trace}-${i}`,
-          compensateEffectId: `comp-${trace}-${i}`,
-        }))
-
-        const saga = new CrossLogSaga(`saga-${trace}`, steps)
-        const shouldFail = rng() < 0.5
-        const failStepIdx = shouldFail ? randInt(rng, 0, stepCount - 1) : -1
-
-        // Phase 1: Prepare deliveries in randomized order with random duplicate injections
-        const prepareEvents = shuffle(
-          steps.map((s, idx) => ({
-            effectId: s.prepareEffectId,
-            kind: idx === failStepIdx ? ('failed' as const) : ('prepared' as const),
-            stepId: s.stepId,
-          })),
-          rng,
-        )
-
-        const emittedCommits: Array<{ effectId: string; targetLogId: string; stepId: string }> = []
-        const emittedComps: Array<{ effectId: string; targetLogId: string; stepId: string }> = []
-        const seenPreparedBeforeFailure = new Set<string>()
-        let sawFailure = false
-
-        for (const ev of prepareEvents) {
-          const res = saga.onEffectImported(ev.effectId, ev.kind, ev.stepId)
-          if (!sawFailure && ev.kind === 'prepared') {
-            seenPreparedBeforeFailure.add(ev.stepId)
-          }
-          if (ev.kind === 'failed') sawFailure = true
-
-          for (const eff of res.emitEffects) {
-            const matchedStep = steps.find(
-              s => s.commitEffectId === eff.effectId || s.compensateEffectId === eff.effectId,
-            )!
-            if (eff.action === 'commit') {
-              emittedCommits.push({ effectId: eff.effectId, targetLogId: eff.targetLogId, stepId: matchedStep.stepId })
-            } else {
-              emittedComps.push({ effectId: eff.effectId, targetLogId: eff.targetLogId, stepId: matchedStep.stepId })
-            }
-          }
-
-          // Duplicate delivery MUST ALWAYS emit zero effects and never regress state!
-          const dupCount = randInt(rng, 1, 3)
-          for (let d = 0; d < dupCount; d += 1) {
-            const dupRes = saga.onEffectImported(ev.effectId, ev.kind, ev.stepId)
-            expect(dupRes.emitEffects).toHaveLength(0)
-            duplicatesSuppressed += 1
-          }
-        }
-
-        if (!shouldFail) {
-          expect(saga.status).toBe('committing')
-          expect(emittedComps).toHaveLength(0)
-          expect(emittedCommits.map(c => c.stepId).sort()).toEqual(steps.map(s => s.stepId).sort())
-
-          // Deliver commit confirmations out-of-order + duplicates + stale late failure!
-          for (const c of shuffle(emittedCommits, rng)) {
-            saga.onEffectImported(c.effectId, 'committed', c.stepId)
-            const dup = saga.onEffectImported(c.effectId, 'committed', c.stepId)
-            expect(dup.emitEffects).toHaveLength(0)
-            duplicatesSuppressed += 1
-          }
-          expect(saga.status).toBe('completed')
-          // Late stale failure after completion cannot perturb status!
-          expect(saga.onEffectImported('late-fail', 'failed', steps[0]!.stepId).status).toBe('completed')
-          completedCount += 1
-        } else {
-          expect(emittedCommits).toHaveLength(0)
-          // Compensations emitted ONLY for steps that had prepared before the failure!
-          expect(emittedComps.map(c => c.stepId).sort()).toEqual([...seenPreparedBeforeFailure].sort())
-
-          if (seenPreparedBeforeFailure.size === 0) {
-            expect(saga.status).toBe('compensated')
-          } else {
-            expect(saga.status).toBe('compensating')
-            for (const comp of shuffle(emittedComps, rng)) {
-              saga.onEffectImported(comp.effectId, 'compensated', comp.stepId)
-              const dup = saga.onEffectImported(comp.effectId, 'compensated', comp.stepId)
-              expect(dup.emitEffects).toHaveLength(0)
-              duplicatesSuppressed += 1
-            }
-            expect(saga.status).toBe('compensated')
-          }
-          compensatedCount += 1
-        }
-      }
-
-      expect(completedCount).toBeGreaterThan(10)
-      expect(compensatedCount).toBeGreaterThan(10)
-      expect(duplicatesSuppressed).toBeGreaterThan(200)
-    })
-  })
-
-  // =========================================================================
-  // 6. Sovereign 3-Layer Fuel & Atomic In-App Upgrade Chaos
-  // =========================================================================
-  describe('6. Sovereign 3-Layer Fuel & Atomic In-App Upgrade Chaos', () => {
+  describe('5. Sovereign 3-Layer Fuel & Atomic In-App Upgrade Chaos', () => {
     it('enforces zero partial state/binding corruption, exact UsageVector preservation on rollback, and exact FeePolicyHook gas accounting across 40 randomized traces', async () => {
       const rng = mulberry32(0x60f0_e100)
       const logId = bytesToHex(sha256Sync(utf8('chaos:fuel-upgrade-log')))
@@ -2510,9 +1955,9 @@ describe('Adversarial Chaos & Property-Fuzz Verification Suite', () => {
   })
 
   // =========================================================================
-  // 7. Content-Intrinsic Negentropy Partition-Healing Chaos
+  // 6. Content-Intrinsic Negentropy Partition-Healing Chaos
   // =========================================================================
-  describe('7. Content-Intrinsic Negentropy Partition-Healing Chaos', () => {
+  describe('6. Content-Intrinsic Negentropy Partition-Healing Chaos', () => {
     it('converges a 5-peer mesh with asymmetric drops, hidden authorTime=0, and partition healing with 0 missing and 0 extra facts across 30 trials', () => {
       const rng = mulberry32(0x70e6_e070)
 
