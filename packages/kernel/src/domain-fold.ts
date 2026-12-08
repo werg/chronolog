@@ -8,7 +8,6 @@ import {
   SovereignFuelMeter,
   ZERO_USAGE,
   type CostSchedule,
-  type FeePolicyHook,
   type UsageVector,
 } from './fuel.js'
 
@@ -235,7 +234,7 @@ export function flowRulePermitsRead(readerLabel: FactLabel, targetLabel: FactLab
  *  - intra-batch deterministic ordering,
  *  - atomic `upgrade(topic, newProgramHash, migrationInput)` + `verify(before, after)`,
  *  - path-seal invariants,
- *  - 3-layer sovereign fuel/gas (`SovereignFuelMeter` + `CostSchedule` + `FeePolicyHook` + `perStatementMaxFuel`),
+ *  - 3-layer sovereign fuel/gas (`SovereignFuelMeter` + `CostSchedule` + `perStatementMaxFuel`),
  *  - built-in `outcome(FactId, PartIdx, Status, Usage)` lookup map,
  *  - unified fork (`local` provisional cut vs. `settled` cut) for offline `simulate` / `forkSql` and durable forks.
  */
@@ -252,7 +251,6 @@ export class DomainFoldEngine {
   readonly #effects: DomainEffect[] = []
   readonly #pathSeals: PathSealRule[] = []
   #costSchedule: CostSchedule
-  #feePolicy: FeePolicyHook<Map<string, unknown>> | null
   #verificationMaxFuel: number | undefined
   #settledHeight = -1
 
@@ -262,7 +260,6 @@ export class DomainFoldEngine {
     readonly isDefaultDomain: boolean
     readonly topics: readonly string[]
     readonly costSchedule?: CostSchedule
-    readonly feePolicy?: FeePolicyHook<Map<string, unknown>>
     readonly verificationMaxFuel?: number
   }) {
     this.domain = options.domain
@@ -270,7 +267,6 @@ export class DomainFoldEngine {
     this.isDefaultDomain = options.isDefaultDomain
     this.topics = new Set(options.topics)
     this.#costSchedule = options.costSchedule ?? DEFAULT_COST_SCHEDULE
-    this.#feePolicy = options.feePolicy ?? null
     this.#verificationMaxFuel = options.verificationMaxFuel
   }
 
@@ -435,11 +431,6 @@ export class DomainFoldEngine {
       const stagedDynamicTopics = new Set<string>()
       const stagedEffects: DomainEffect[] = []
       const stagedOutcomes: CommandOutcomeRecord[] = []
-      const deferredFeeCharges: Array<{
-        readonly escrowToken: unknown
-        readonly usage: UsageVector
-        readonly totalFuel: number
-      }> = []
       let factFailed = false
 
       const getStagedState = (topic: string): unknown =>
@@ -524,34 +515,7 @@ export class DomainFoldEngine {
           rawBudget = Math.min(rawBudget, part.gasLimit)
         }
 
-        // Optional sovereign `fee_policy` pre-command hook (escrow + perStatementMaxFuel block limit)
-        let escrowToken: unknown = null
-        if (this.#feePolicy !== null) {
-          const pre = this.#feePolicy.beforeCommand({
-            state: this.#state,
-            author: fact.author,
-            budget: rawBudget,
-            ...(part.kind === 'command' && part.gasLimit !== undefined ? { gasLimit: part.gasLimit } : {}),
-            ...(part.kind === 'command' && part.maxFeePerGas !== undefined ? { maxFeePerGas: part.maxFeePerGas } : {}),
-            statementFuelUsed,
-            statementMaxFuel: this.#costSchedule.perStatementMaxFuel,
-          })
-          if (!pre.ok) {
-            stagedOutcomes.push({
-              factId,
-              partIndex,
-              topic: part.topic,
-              status: 'rejected',
-              reason: `FEE_POLICY_REJECTED:${pre.reason}`,
-              usage: ZERO_USAGE,
-              totalFuel: 0,
-            })
-            factFailed = true
-            continue
-          }
-          rawBudget = pre.effectiveBudget
-          escrowToken = pre.escrowToken
-        } else if (statementFuelUsed + rawBudget > this.#costSchedule.perStatementMaxFuel) {
+        if (statementFuelUsed + rawBudget > this.#costSchedule.perStatementMaxFuel) {
           stagedOutcomes.push({
             factId,
             partIndex,
@@ -707,9 +671,6 @@ export class DomainFoldEngine {
           }
         }
 
-        if (this.#feePolicy !== null) {
-          deferredFeeCharges.push({ escrowToken, usage: outcome.usage, totalFuel: outcome.totalFuel })
-        }
         statementFuelUsed += outcome.totalFuel
         stagedOutcomes.push(outcome)
       }
@@ -720,21 +681,6 @@ export class DomainFoldEngine {
         for (const [t, nextVal] of stagedState) this.#state.set(t, nextVal)
         for (const [t, nextHash] of stagedBindings) this.#bindings.set(t, nextHash)
         for (const eff of stagedEffects) this.#effects.push(eff)
-      }
-
-      // Run `fee_policy` post-command hooks EVEN ON ROLLBACK / OUT-OF-GAS (§6.5)!
-      if (this.#feePolicy !== null) {
-        for (const charge of deferredFeeCharges) {
-          this.#feePolicy.afterCommand({
-            state: this.#state,
-            author: fact.author,
-            escrowToken: charge.escrowToken,
-            accepted: !factFailed,
-            usage: charge.usage,
-            totalFuel: charge.totalFuel,
-            schedule: this.#costSchedule,
-          })
-        }
       }
 
       for (const rec of stagedOutcomes) {
@@ -778,13 +724,12 @@ export class DomainFoldEngine {
       isDefaultDomain: this.isDefaultDomain,
       topics: [...this.topics],
       costSchedule: this.#costSchedule,
-      ...(this.#feePolicy !== null ? { feePolicy: this.#feePolicy } : {}),
       ...(this.#verificationMaxFuel !== undefined ? { verificationMaxFuel: this.#verificationMaxFuel } : {}),
     })
     for (const [hash, prog] of this.#programs) copy.#programs.set(hash, prog)
     for (const [topic, hash] of this.#bindings) copy.#bindings.set(topic, hash)
     for (const [prefix, hash] of this.#prefixBindings) copy.#prefixBindings.set(prefix, hash)
-    for (const [topic, state] of this.#state) copy.#state.set(topic, this.#feePolicy !== null ? structuredClone(state) : state)
+    for (const [topic, state] of this.#state) copy.#state.set(topic, state)
     for (const [key, outcome] of this.#outcomes) copy.#outcomes.set(key, outcome)
     copy.#effects.push(...this.#effects)
     copy.#pathSeals.push(...this.#pathSeals)
@@ -809,7 +754,6 @@ export class DomainFoldEngine {
       isDefaultDomain: this.isDefaultDomain,
       topics: selectedTopics,
       costSchedule: this.#costSchedule,
-      ...(this.#feePolicy !== null ? { feePolicy: this.#feePolicy } : {}),
       ...(this.#verificationMaxFuel !== undefined ? { verificationMaxFuel: this.#verificationMaxFuel } : {}),
     })
     for (const [, prog] of this.#programs.entries()) child.registerProgram(prog)

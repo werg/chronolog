@@ -64,7 +64,6 @@ import type {
   CostSchedule,
   DatalogTuple,
   DomainProgram,
-  FeePolicyHook,
   JetGrantInput,
   JetImpliesInput,
   JetRevokeInput,
@@ -1510,7 +1509,7 @@ describe('Adversarial Chaos & Property-Fuzz Verification Suite', () => {
   // 5. Sovereign 3-Layer Fuel & Atomic In-App Upgrade Chaos
   // =========================================================================
   describe('5. Sovereign 3-Layer Fuel & Atomic In-App Upgrade Chaos', () => {
-    it('enforces zero partial state/binding corruption, exact UsageVector preservation on rollback, and exact FeePolicyHook gas accounting across 40 randomized traces', async () => {
+    it('enforces zero partial state/binding corruption, exact UsageVector preservation on rollback, and the per-statement fuel limit across 40 randomized traces', async () => {
       const rng = mulberry32(0x60f0_e100)
       const logId = bytesToHex(sha256Sync(utf8('chaos:fuel-upgrade-log')))
       const author = ID_POOL.foldAuthor
@@ -1651,28 +1650,11 @@ describe('Adversarial Chaos & Property-Fuzz Verification Suite', () => {
       let totalUpgradeRollbacks = 0
 
       for (let trace = 0; trace < 40; trace += 1) {
-        const feeLedger: Array<{ accepted: boolean; totalFuel: number; usage: UsageVector }> = []
-        let preHookRejections = 0
 
         const schedule: CostSchedule = {
           ...DEFAULT_COST_SCHEDULE,
           perFactMaxFuel: 5_000,
           perStatementMaxFuel: 10_000,
-        }
-
-        const feePolicy: FeePolicyHook<Map<string, unknown>> = {
-          name: `chaos-fee-${trace}`,
-          beforeCommand({ budget, statementFuelUsed, statementMaxFuel }) {
-            if (statementFuelUsed + budget > statementMaxFuel) {
-              preHookRejections += 1
-              return { ok: false, reason: 'BLOCK_GAS_EXCEEDED' }
-            }
-            return { ok: true, effectiveBudget: budget, escrowToken: { budget } }
-          },
-          afterCommand({ state, accepted, usage, totalFuel }) {
-            feeLedger.push({ accepted, totalFuel, usage })
-            return { state, feeCharged: totalFuel, refunded: 0 }
-          },
         }
 
         const engine = new DomainFoldEngine({
@@ -1681,7 +1663,6 @@ describe('Adversarial Chaos & Property-Fuzz Verification Suite', () => {
           isDefaultDomain: true,
           topics: ['ledger'],
           costSchedule: schedule,
-          feePolicy,
         })
         for (const prog of [progV1, progV2Good, progV2BadVerify, progV2BadFrozen, progV2BadAppend, progV2GasHog]) {
           engine.registerProgram(prog)
@@ -1708,14 +1689,12 @@ describe('Adversarial Chaos & Property-Fuzz Verification Suite', () => {
           fuelBudget: () => ({ mode: 'metered', max: currentBudgetMax }),
         }
 
-        let expectedTotalFeesCharged = 0
         const stepsInTrace = randInt(rng, 8, 14)
 
         for (let step = 0; step < stepsInTrace; step += 1) {
           const prevRoot = engine.computeStateRoot()
           const prevBinding = engine.getBinding('ledger')
           const prevStateSnap = structuredClone(engine.getTopicState('ledger'))
-          const prevFeeLen = feeLedger.length
 
           currentBudgetMax = randInt(rng, 400, 3_000)
           canBind = rng() < 0.8
@@ -1847,13 +1826,6 @@ describe('Adversarial Chaos & Property-Fuzz Verification Suite', () => {
           const storedOutcome = engine.getOutcome(computeFactId(fact), 0)
           expect(storedOutcome).toEqual(outcome)
 
-          // Verify FeePolicyHook ran and charged EXACT totalFuel even on rollback / OOG!
-          expect(feeLedger.length).toBe(prevFeeLen + 1)
-          const latestFee = feeLedger.at(-1)!
-          expect(latestFee.accepted).toBe(expectStatus === 'accepted')
-          expect(latestFee.totalFuel).toBe(outcome.totalFuel)
-          expect(latestFee.usage).toEqual(outcome.usage)
-          expectedTotalFeesCharged += outcome.totalFuel
 
           if (expectStatus === 'accepted') {
             totalAccepted += 1
@@ -1892,11 +1864,7 @@ describe('Adversarial Chaos & Property-Fuzz Verification Suite', () => {
           }
         }
 
-        // Verify FeePolicyHook total gas accounting equals exact sum of all outcomes!
-        const sumFees = feeLedger.reduce((acc, f) => acc + f.totalFuel, 0)
-        expect(sumFees).toBe(expectedTotalFeesCharged)
-
-        // Verify perStatementMaxFuel rejection via FeePolicyHook when a multi-part batch overflows block limit
+        // A multi-fact batch past perStatementMaxFuel refuses the facts that no longer fit
         currentBudgetMax = 4_000
         const bigBatch = Array.from({ length: 4 }, (_, i) =>
           signFact(
@@ -1942,8 +1910,7 @@ describe('Adversarial Chaos & Property-Fuzz Verification Suite', () => {
           isSettled: true,
           height: 99,
         })
-        expect(heavyRes.outcomes.some(o => o.status === 'rejected' && o.reason?.includes('FEE_POLICY_REJECTED'))).toBe(true)
-        expect(preHookRejections).toBeGreaterThan(0)
+        expect(heavyRes.outcomes.some(o => o.status === 'rejected' && o.reason === 'STATEMENT_GAS_LIMIT_EXCEEDED')).toBe(true)
         expect(bigBatch).toHaveLength(4)
       }
 

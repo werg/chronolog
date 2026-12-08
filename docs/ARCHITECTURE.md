@@ -42,11 +42,10 @@ Membership, capabilities, delegation, settlement verification, publishing rules,
 
 ### Sovereign 3-Layer Fuel & Gas
 
-Resource accounting in `@chronolog/kernel` separates measurement, pricing, and economic policy across three layers (`packages/kernel/src/fuel.ts`):
+Resource accounting in `@chronolog/kernel` separates measurement from pricing (`packages/kernel/src/fuel.ts`):
 
 1. **Deterministic resource vector (`UsageVector`):** fixed logical counters (`wasmOps`, `jsTicks`, `sqlSteps`, `pageReads`, `pageWrites`, `casBytes`, `bytesHashed`, `sigVerifies`) charged identically by native jets and instrumented WASM.
-2. **On-log `CostSchedule` & parameterized `SovereignFuelMeter` jet:** a signed `chronolog-cost-schedule/v1` register weights each counter and sets `perFactMaxFuel` / `perStatementMaxFuel` while verifier-local `verificationMaxFuel` ceilings (`VerifierFuelCeilingError`) bound untrusted replay work.
-3. **Programmable `FeePolicyHook`:** domain folds invoke `beforeCommand` / `afterCommand` hooks that escrow budgets and charge gas deterministically even when a command aborts with `vm:fuel_exhausted` and rolls back application state.
+2. **`CostSchedule` & parameterized `SovereignFuelMeter`:** one schedule, the same on every replica (`DEFAULT_COST_SCHEDULE`), weights each counter and sets `perFactMaxFuel` / `perStatementMaxFuel`, while verifier-local `verificationMaxFuel` ceilings (`VerifierFuelCeilingError`) bound untrusted replay work. A replica-local schedule or fee hook would let differently configured replicas disagree on `vm:fuel_exhausted`, so neither exists.
 
 ### Derivations & Clean-Fork Reconstruction (`@chronolog/derivations`)
 
@@ -92,7 +91,7 @@ The sealed outbox sender program uses ordinary admission, request binding, SQL s
 
 Verification produces an immutable capability; installation changes a separately fenced accepted frontier. `RevisionFrontierStore` requires explicit interpretation and execution claims, a complete continuation, and a matching predecessor/acceptance fence. Its atomic transaction installs the accepted relation and optional physical continuation pointer. Physical layout is excluded from semantic identity. Equivalent evidence and inherited assumptions join without changing the revision or accepted-relation identity. Conflicting execution roots for one plan, or different decisions for one protocol slot, are retained as conflict evidence and stop normal advancement.
 
-Portable ML-DSA-65 evidence distinguishes replay, certified closure, Raft crash-tolerant decisions and Tendermint Byzantine-tolerant decisions. The verifier checks the reader's authenticated configuration, exact claims, phase, definition, input/output bindings and distinct signers. A signature over ordering never silently becomes a signature over execution. Raft uses a strict majority and explicit crash assumptions; Tendermint uses equal-weight `n = 3f + 1`, `2f + 1` thresholds. Certified closure does not claim unique agreement.
+Portable ML-DSA-65 evidence distinguishes replay, certified closure, Raft crash-tolerant decisions and Tendermint Byzantine-tolerant decisions. The verifier checks the reader's authenticated configuration, exact claims, phase, definition, input/output bindings and distinct signers. A signature over ordering never silently becomes a signature over execution. Raft uses a strict majority and explicit crash assumptions; Tendermint uses any equal-weight committee of `n` members, tolerating `f = ⌊(n−1)/3⌋` Byzantine members with a threshold of more than two thirds (`⌊2n/3⌋ + 1`). Certified closure does not claim unique agreement.
 
 `ProtocolSafetyJournal` atomically persists protocol state and exact unsigned intents before signing. It persists each completed signature before exposing it, and records publication attempts before delivery. Identity fences and generations reject stale transitions. A verified accepted agreement can advance a monotonic `closedThrough` fence and archive finalized signing intents. New signatures at or below that fence are forbidden; exact old signatures and pending delivery obligations remain recoverable. Publication acknowledgments use fenced delivery metadata, so retirement during an in-flight delivery neither loses the retry nor recreates a malformed active intent. Active signing and transport limits bound unfinished work, rather than successful lifetime traffic.
 

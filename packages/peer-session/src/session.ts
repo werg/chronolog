@@ -13,7 +13,7 @@ import { signMLDSA65 } from '@chronolog/protocol'
 import { bytesToHex, hexToBytes, perfCount, perfTimeAsync, sha256Sync, utf8 } from '@chronolog/canonical'
 import { casMirrorContentSource } from './content-mirror.js'
 import type { KeyBoxSuite, KeyTreeSuite } from '@chronolog/crypto'
-import type { CostSchedule, FeePolicyHook, ThreeWayMergeConflict, UsageVector } from '@chronolog/kernel'
+import type { ThreeWayMergeConflict, UsageVector } from '@chronolog/kernel'
 import {
   evaluatePresetWithWasmJet,
   type DatalogTuple,
@@ -218,10 +218,6 @@ export interface OpenApplicationSessionOptions<D extends ApplicationDefinition =
   /** Flow-rule visible labels (`new Set(['public'])` for a zero-key host). */
   readonly visibleLabels?: ReadonlySet<string>
   readonly blindHostMode?: boolean
-  /** Optional sovereign on-log CostSchedule parameterizing the native FuelMeter jet. */
-  readonly costSchedule?: CostSchedule
-  /** Optional sovereign pre/post FeePolicyHook for smart-contract / prepaid gas charging. */
-  readonly feePolicy?: FeePolicyHook
   readonly sqliteWasmModule?: WebAssembly.Module
   readonly sqliteWasmLoader?: () => Promise<WebAssembly.Module>
   /** A provenance-bearing snapshot bundle to start from, typically one this device sealed earlier. */
@@ -424,8 +420,6 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       cas,
       ...(options.visibleLabels === undefined ? {} : { visibleLabels: options.visibleLabels }),
       blindHostMode: this.#blindHostMode,
-      ...(options.costSchedule === undefined ? {} : { costSchedule: options.costSchedule }),
-      ...(options.feePolicy === undefined ? {} : { feePolicy: options.feePolicy }),
       sandboxOptions,
       ...(options.fold === undefined ? {} : { fold: options.fold }),
       ...(options.sqliteDriver === undefined ? {} : { sqliteDriver: options.sqliteDriver }),

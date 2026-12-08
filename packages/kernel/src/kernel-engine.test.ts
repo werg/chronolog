@@ -16,7 +16,7 @@ import {
   type AuthorityOracle,
   type DomainProgram,
 } from './domain-fold.js'
-import { DEFAULT_COST_SCHEDULE, type FeePolicyHook } from './fuel.js'
+import { DEFAULT_COST_SCHEDULE } from './fuel.js'
 import { NegentropyReconciler, type NegentropyItem } from './negentropy.js'
 
 function makeId(tag: string): { seed: Uint8Array; pub: Uint8Array; hex: string } {
@@ -170,7 +170,7 @@ describe('@chronolog/kernel consensus takeover fences, fold upgrades, fuel hooks
     if (rollbackRes.status === 'rejected') expect(rollbackRes.reason).toBe('COMMITTEE_CERTIFIED_PREFIX_PROTECTED')
   })
 
-  it('executes atomic reducer upgrade + verify rollback, sovereign FeePolicyHook on out-of-gas, cross_domain_write isolation, offline local fork, and 3-way row merge', async () => {
+  it('executes atomic reducer upgrade + verify rollback, out-of-gas rollback with recorded usage, cross_domain_write isolation, offline local fork, and 3-way row merge', async () => {
     const alice = makeId('fold-alice')
     const v1Hash = bytesToHex(sha256Sync(utf8('prog:v1')))
     const v2BadHash = bytesToHex(sha256Sync(utf8('prog:v2-bad')))
@@ -215,25 +215,12 @@ describe('@chronolog/kernel consensus takeover fences, fold upgrades, fuel hooks
       },
     }
 
-    const feesCharged: Array<{ accepted: boolean; fuel: number }> = []
-    const feePolicy: FeePolicyHook<Map<string, unknown>> = {
-      name: 'test-gas',
-      beforeCommand({ budget }) {
-        return { ok: true, effectiveBudget: budget, escrowToken: { budget } }
-      },
-      afterCommand({ state, accepted, totalFuel }) {
-        feesCharged.push({ accepted, fuel: totalFuel })
-        return { state, feeCharged: totalFuel, refunded: 0 }
-      },
-    }
-
     const engine = new DomainFoldEngine({
       domain: 'default',
       label: 'public',
       isDefaultDomain: true,
       topics: ['notes'],
       costSchedule: DEFAULT_COST_SCHEDULE,
-      feePolicy,
     })
     engine.registerProgram(progV1)
     engine.registerProgram(progV2Bad)
@@ -272,7 +259,7 @@ describe('@chronolog/kernel consensus takeover fences, fold upgrades, fuel hooks
     expect(engine.getBinding('notes')).toBe(v2GoodHash)
     expect((engine.getTopicState('notes') as { version: number }).version).toBe(2)
 
-    // 3. Out-of-gas command -> state rolls back, deterministic UsageVector recorded AND feePolicy charges gas!
+    // 3. Out-of-gas command -> state rolls back, deterministic UsageVector recorded
     const oomFact = signFact(
       {
         v: 1, author: alice.pub, authorTime: 300, target: { kind: 'log', logId: LOG_ID }, label: 'public',
@@ -285,7 +272,6 @@ describe('@chronolog/kernel consensus takeover fences, fold upgrades, fuel hooks
     expect(oomRes.outcomes[0]?.totalFuel).toBe(500)
     expect(engine.getOutcome(computeFactId(oomFact), 0)?.usage.pageWrites).toBe(100)
     expect((engine.getTopicState('notes') as { items: string[] }).items).toEqual(['a'])
-    expect(feesCharged.at(-1)).toEqual({ accepted: false, fuel: 500 })
 
     // 4. Offline local provisional write + local-cut fork (`session.simulate`) sees unsynced write!
     const offlineWrite = signFact(

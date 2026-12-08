@@ -121,12 +121,8 @@ import { HistoryInclusionError, readCheckpointCoverage, replayHistoryResourceHas
 import { invocationFuel, resolveFuel, resolvedModuleRef } from './fuel-policy.js'
 import {
   addUsage,
-  computeTotalFuel,
-  DEFAULT_COST_SCHEDULE,
   threeWayRowMerge,
   ZERO_USAGE,
-  type CostSchedule,
-  type FeePolicyHook,
   type ThreeWayMergeConflict,
   type UsageVector,
 } from '@chronolog/kernel'
@@ -711,10 +707,6 @@ export interface TopicKernelOptions extends QuickJsSandboxOptions {
   readonly visibleLabels?: ReadonlySet<string>
   /** When true (e.g. zero-key host), equivalent to `visibleLabels: new Set(['public'])`. */
   readonly blindHostMode?: boolean
-  /** Optional sovereign on-log CostSchedule register parameterizing the native FuelMeter jet. */
-  readonly costSchedule?: CostSchedule
-  /** Optional sovereign pre/post FeePolicyHook for smart-contract / prepaid gas charging. */
-  readonly feePolicy?: FeePolicyHook
   /** Decrypted fork-origin partitions, verified against the immutable genesis commitments. */
   readonly forkInitialState?: ForkInitialState
   readonly snapshotInterval?: number
@@ -986,8 +978,6 @@ export class TopicKernel {
   readonly blindHostMode: boolean
   /** Flow-rule labels visible to this kernel (`new Set(['public'])` for a zero-key host, `null` for all decrypted labels). */
   readonly visibleLabels: ReadonlySet<string> | null
-  readonly #costSchedule: CostSchedule | undefined
-  readonly #feePolicy: FeePolicyHook | undefined
   readonly #operationUsages = new Map<string, UsageVector>()
   readonly #snapshotInterval: number
   readonly keyExposures: readonly KeyExposure[]
@@ -1097,8 +1087,6 @@ export class TopicKernel {
     this.cas = options.cas
     this.visibleLabels = options.visibleLabels ?? (options.blindHostMode === true ? new Set(['public']) : null)
     this.blindHostMode = options.blindHostMode ?? (this.visibleLabels !== null && this.visibleLabels.size === 1 && this.visibleLabels.has('public'))
-    this.#costSchedule = options.costSchedule
-    this.#feePolicy = options.feePolicy
     this.#snapshotInterval = options.snapshotInterval ?? 16
     this.observationContext = options.observationContext
     this.keyExposures = verifiedKeyExposures((options.keyExposures ?? []) as unknown as AdmissionEvidence[], this.logIdHex)
@@ -3182,20 +3170,6 @@ export class TopicKernel {
     } }
     const history = core.historyInclusion === undefined ? {} : { historyInclusion: { ...core.historyInclusion } as JsonValue }
     const attestation = core.attestation === undefined ? {} : { attestation: core.attestation }
-    const feeHook = this.#feePolicy !== undefined && call.method === 'reduce' ? this.#feePolicy : undefined
-    const feeSchedule = this.#costSchedule ?? DEFAULT_COST_SCHEDULE
-    let escrowToken: unknown = null
-    if (feeHook !== undefined) {
-      const pre = feeHook.beforeCommand({
-        state: call.state,
-        author: core.author,
-        budget: this.genesis.limits.maxFuel,
-        statementFuelUsed: 0,
-        statementMaxFuel: feeSchedule.perStatementMaxFuel,
-      })
-      if (!pre.ok) return { ok: false, code: `fee:${pre.reason}` }
-      escrowToken = pre.escrowToken
-    }
     try {
       const invoked = await this.sandbox.invoke({
       interpretationContext: this.#interpreter.contextFor(this.#executingContext, call.casPartition === 'public' ? 'public' : core.encryptionContext!.group),
@@ -3243,25 +3217,12 @@ export class TopicKernel {
       readOnly: call.readOnly,
       maxMemoryBytes: this.genesis.limits.maxMemoryBytes,
       ...this.#fuelOf(config, binding, call.topic),
-      ...(this.#costSchedule !== undefined ? { costSchedule: this.#costSchedule } : {}),
       reportUsage: true,
     })
       if (invoked.usage !== undefined) {
         const prev = this.#operationUsages.get(op.opIdHex) ?? ZERO_USAGE
         const combined = addUsage(prev, invoked.usage)
         this.#operationUsages.set(op.opIdHex, combined)
-        if (feeHook !== undefined) {
-          const totalFuel = computeTotalFuel(invoked.usage, feeSchedule)
-          feeHook.afterCommand({
-            state: call.state,
-            author: core.author,
-            escrowToken,
-            accepted: invoked.ok,
-            usage: invoked.usage,
-            totalFuel,
-            schedule: feeSchedule,
-          })
-        }
       }
       return invoked
     } catch (err) {

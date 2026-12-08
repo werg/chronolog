@@ -5,7 +5,7 @@
  *   1. 1-RTT boot + Datalog authority + Prolly-tree inclusion proof verification
  *      (with automatic ML-KEM-768 lockbox unwrapping on a private domain)
  *   2. Atomic `upgrade` command (rollback on failed `verify`, atomic commit on valid v2)
- *      + Sovereign 3-layer fuel metering (`CostSchedule`, `SovereignFuelMeter`, `FeePolicyHook`)
+ *      + Deterministic fuel metering (`UsageVector`, `CostSchedule`, `SovereignFuelMeter`)
  *
  * Run from `/home/werg/chronolog`:
  *   pnpm exec tsx examples/walkthrough.mjs
@@ -155,7 +155,7 @@ const bobPrivateNotes = bobReturning.getEngine('private').getTopicState('notes')
 assert.deepEqual(bobPrivateNotes.map(n => n.text), ['classified-note'])
 
 // ---------------------------------------------------------------------------
-// 2. Atomic `upgrade` + Sovereign 3-Layer Fuel Metering & FeePolicyHook
+// 2. Atomic `upgrade` + deterministic fuel metering
 // ---------------------------------------------------------------------------
 const v1Hash = bytesToHex(sha256Sync(utf8('demo/counter/v1')))
 const v2BadHash = bytesToHex(sha256Sync(utf8('demo/counter/v2-bad')))
@@ -189,23 +189,12 @@ const counterV2Good = {
   verify: (before, after) => after.version === 2 && after.count === before.count * 10,
 }
 
-const gasLedger = []
 const engine = new DomainFoldEngine({
   domain: 'app',
   label: 'public',
   isDefaultDomain: true,
   topics: ['counter'],
   costSchedule: DEFAULT_COST_SCHEDULE,
-  feePolicy: {
-    name: 'demo-sovereign-gas',
-    beforeCommand({ budget }) {
-      return { ok: true, effectiveBudget: budget, escrowToken: { budget } }
-    },
-    afterCommand({ state, accepted, totalFuel }) {
-      gasLedger.push({ accepted, fuelCharged: totalFuel })
-      return { state, feeCharged: totalFuel, refunded: 0 }
-    },
-  },
 })
 engine.registerProgram(counterV1)
 engine.registerProgram(counterV2Bad)
@@ -269,7 +258,7 @@ console.log(
         bindingAfterUpgrade: engine.getBinding('counter'),
         stateAfterOomRollback: engine.getTopicState('counter'),
         oomStatus: oomRes.outcomes[0].status,
-        gasLedger,
+        oomFuel: oomRes.outcomes[0].totalFuel,
       },
     },
     null,

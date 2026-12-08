@@ -8,7 +8,7 @@
  *      inclusion & neighbour-absence proof generation, and pure-JS `verifyProllyProof` latency (μs/proof)
  *   4. Retained historical `@ position` snapshots: 50 retained heights in `AuthoritySnapshotStore` + query/proof latency
  *   5. 1-RTT boot & 10k-fact catch-up (1k facts behind checkpoint) & content-intrinsic Negentropy (5k facts, 50 differing)
- *   6. Sovereign 3-layer fuel & DomainFoldEngine: ops/sec with `SovereignFuelMeter` + `FeePolicyHook` + atomic `upgrade`
+ *   6. Sovereign 3-layer fuel & DomainFoldEngine: ops/sec with `SovereignFuelMeter` + atomic `upgrade`
  *
  * Usage:
  *   pnpm exec tsx bench/kernel.bench.ts [--json artifacts/kernel-bench.json]
@@ -49,7 +49,6 @@ import type {
   AuthorityOracle,
   DerivationRecord,
   DomainProgram,
-  FeePolicyHook,
   NegentropyItem,
   SignedFact,
 } from '@chronolog/kernel'
@@ -911,7 +910,7 @@ async function benchBootCatchupAndNegentropy() {
 }
 
 // ============================================================================
-// 6. Sovereign 3-layer fuel & DomainFoldEngine (ops/sec + FeePolicyHook + atomic upgrade)
+// 6. Sovereign 3-layer fuel & DomainFoldEngine (ops/sec + atomic upgrade)
 // ============================================================================
 
 async function benchFuelAndDomainFold() {
@@ -950,30 +949,12 @@ async function benchFuelAndDomainFold() {
     },
   }
 
-  let feeEvents = 0
-  let totalFees = 0
-  const feePolicy: FeePolicyHook<Map<string, unknown>> = {
-    name: 'bench-eip1559',
-    beforeCommand({ budget, statementFuelUsed, statementMaxFuel }) {
-      if (statementFuelUsed + budget > statementMaxFuel) {
-        return { ok: false, reason: 'STATEMENT_LIMIT' }
-      }
-      return { ok: true, effectiveBudget: budget, escrowToken: budget }
-    },
-    afterCommand({ state, totalFuel }) {
-      feeEvents++
-      totalFees += totalFuel
-      return { state, feeCharged: totalFuel, refunded: 0 }
-    },
-  }
-
   const engine = new DomainFoldEngine({
     domain: 'default',
     label: 'public',
     isDefaultDomain: true,
     topics: ['ledger'],
     costSchedule: { ...DEFAULT_COST_SCHEDULE, perStatementMaxFuel: 1_000_000_000 },
-    feePolicy,
   })
   engine.registerProgram(progV1)
   engine.registerProgram(progV2)
@@ -1060,7 +1041,6 @@ async function benchFuelAndDomainFold() {
   })
   const upMs = performance.now() - tUp0
   assert(upRes.outcomes.every(o => o.status === 'accepted'), 'atomic upgrades must all succeed')
-  assert(feeEvents === OP_COUNT + UPGRADE_COUNT, 'feePolicy must run on every op + upgrade')
 
   return {
     commandOps: OP_COUNT,
@@ -1070,7 +1050,6 @@ async function benchFuelAndDomainFold() {
     atomicUpgrades: UPGRADE_COUNT,
     atomicUpgradeMs: round(upMs),
     atomicUpgradesPerSec: Math.round((UPGRADE_COUNT / upMs) * 1000),
-    totalFeesCharged: totalFees,
   }
 }
 

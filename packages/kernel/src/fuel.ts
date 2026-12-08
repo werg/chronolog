@@ -269,26 +269,3 @@ export class SovereignFuelMeter {
     }
   }
 }
-
-/** Optional domain fee-policy hook (§6.5) supporting EIP-1559, paymasters, storage gas & block limits. */
-export interface FeePolicyHook<State = unknown> {
-  readonly name: string
-  beforeCommand(ctx: {
-    readonly state: State
-    readonly author: Uint8Array
-    readonly budget: number
-    readonly gasLimit?: number
-    readonly maxFeePerGas?: number
-    readonly statementFuelUsed: number
-    readonly statementMaxFuel: number
-  }): { readonly ok: true; readonly effectiveBudget: number; readonly escrowToken: unknown } | { readonly ok: false; readonly reason: string }
-  afterCommand(ctx: {
-    readonly state: State
-    readonly author: Uint8Array
-    readonly escrowToken: unknown
-    readonly accepted: boolean
-    readonly usage: UsageVector
-    readonly totalFuel: number
-    readonly schedule: CostSchedule
-  }): { readonly state: State; readonly feeCharged: number; readonly refunded: number }
-}

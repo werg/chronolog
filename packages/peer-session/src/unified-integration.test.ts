@@ -1,11 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { createSqliteCasDriver } from 'chronolog-db'
 import { MemoryBytesStore } from '@chronolog/records'
-import {
-  DEFAULT_COST_SCHEDULE,
-  type FeePolicyHook,
-  type UsageVector,
-} from '@chronolog/kernel'
 import { vInt, vString, type DatalogTuple } from '@chronolog/datalog'
 import { createApplicationSession } from './runtime.js'
 import { openApplicationDevice } from './device.js'
@@ -116,18 +111,9 @@ describe('Unified ApplicationSession + TopicKernel + Prolly + Datalog + Sovereig
     }
   })
 
-  it('tracks deterministic UsageVector and invokes sovereign FeePolicyHook through native FuelMeter jet without double-wrapping', async () => {
+  it('tracks a deterministic UsageVector per operation', async () => {
     const sqliteDriver = await createSqliteCasDriver()
     const device = await openApplicationDevice({ store: new MemoryBytesStore(), create: true })
-    const charges: Array<{ totalFuel: number; accepted: boolean; usage: UsageVector }> = []
-    const feePolicy: FeePolicyHook = {
-      name: 'test-gas-meter',
-      beforeCommand: ({ budget }) => ({ ok: true, effectiveBudget: budget, escrowToken: 'escrow-1' }),
-      afterCommand: ({ state, accepted, usage, totalFuel }) => {
-        charges.push({ totalFuel, accepted, usage })
-        return { state, feeCharged: totalFuel, refunded: 0 }
-      },
-    }
 
     const created = await createLogGenesis({
       creator: {
@@ -145,8 +131,6 @@ describe('Unified ApplicationSession + TopicKernel + Prolly + Datalog + Sovereig
       genesis: created.genesisBytes,
       casNodes: created.casNodes,
       sqliteDriver,
-      costSchedule: DEFAULT_COST_SCHEDULE,
-      feePolicy,
     })
 
     try {
@@ -171,7 +155,6 @@ describe('Unified ApplicationSession + TopicKernel + Prolly + Datalog + Sovereig
       expect(usage).toBeDefined()
       expect(usage!.jsTicks).toBeGreaterThan(0)
       expect(usage!.pageWrites).toBeGreaterThan(0)
-      expect(charges.some(c => c.accepted && c.totalFuel > 0)).toBe(true)
     } finally {
       await session.close()
     }
