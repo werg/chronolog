@@ -244,6 +244,16 @@ describe('restoring a log onto its service', () => {
     }
   }, 300_000)
 
+  it('restores and deletes a log larger than one store batch on a store that caps batches', async () => {
+    const store = new MemoryBytesStore()
+    const service = new LogService({ identity: sequencer, store, now })
+    await restoreLog({ service, history: sourceOf(genesis, before), signer: owner, now })
+    await service.deleteLog(signHostRequest({ action: 'delete_log', logId: genesis.logId, body: {}, issuedAtMs: now(), signer: owner }))
+    await expect(new LogService({ identity: sequencer, store, now }).genesisOf(genesis.logId)).rejects.toThrow(/LOG_NOT_FOUND/u)
+    await restoreLog({ service, history: sourceOf(genesis, before), signer: owner, now })
+    expect((await historyOf(service, genesis)).get('authority')!.statements.map(wire)).toEqual(before.get('authority')!.statements.map(wire))
+  }, 300_000)
+
   it('resumes a restore that stopped part way', async () => {
     const service = new LogService({ identity: sequencer, store: new MemoryBytesStore(), now })
     const logId = genesis.logId

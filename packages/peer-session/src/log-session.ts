@@ -88,7 +88,7 @@ import {
   verifyProllyProof,
 } from '@chronolog/prolly'
 import type { ProllyKeyMode, ProllyProof } from '@chronolog/prolly'
-import { ContentAddressedStore, MemoryBytesStore, decodeCasNode } from '@chronolog/records'
+import { BYTES_STORE_CONDITIONAL_BATCH_LIMIT, ContentAddressedStore, MemoryBytesStore, decodeCasNode } from '@chronolog/records'
 import type { BytesStore, BytesStoreEntry } from '@chronolog/records'
 import {
   applyAuthorityFact,
@@ -1350,8 +1350,8 @@ export class LogService {
       if (value === null) dels.push(key)
       else puts.push({ key, value })
     }
-    if (puts.length > 0 && dels.length > 0 && this.store.conditionalBatch) {
-      // Single-transaction atomic commit across mixed puts and deletes (e.g. deleteLog, deliverNotices, nonce GC)
+    if (puts.length > 0 && dels.length > 0 && this.store.conditionalBatch && tx.size <= BYTES_STORE_CONDITIONAL_BATCH_LIMIT) {
+      // Single-transaction atomic commit across mixed puts and deletes (e.g. deliverNotices, nonce GC)
       const sentinelKey = '__log_service_tx_sentinel__'
       const expected = await this.store.get(sentinelKey)
       const changes = [...tx.entries()].map(([key, value]) => ({ key, value }))
@@ -1359,13 +1359,17 @@ export class LogService {
       if (!committed) throw new Error('LOG_SERVICE_TX_CONFLICT')
       return
     }
-    if (puts.length > 0) {
-      if (this.store.putMany) await this.store.putMany(puts)
-      else for (const e of puts) await this.store.put(e.key, e.value)
+    // A call larger than one store batch (deleting or restoring a log) goes in batches, puts before
+    // deletes: a log is marked deleted before its records go, and new records land before old ones leave
+    for (let i = 0; i < puts.length; i += BYTES_STORE_CONDITIONAL_BATCH_LIMIT) {
+      const chunk = puts.slice(i, i + BYTES_STORE_CONDITIONAL_BATCH_LIMIT)
+      if (this.store.putMany) await this.store.putMany(chunk)
+      else for (const e of chunk) await this.store.put(e.key, e.value)
     }
-    if (dels.length > 0) {
-      if (this.store.deleteMany) await this.store.deleteMany(dels)
-      else if (this.store.delete) for (const k of dels) await this.store.delete(k)
+    for (let i = 0; i < dels.length; i += BYTES_STORE_CONDITIONAL_BATCH_LIMIT) {
+      const chunk = dels.slice(i, i + BYTES_STORE_CONDITIONAL_BATCH_LIMIT)
+      if (this.store.deleteMany) await this.store.deleteMany(chunk)
+      else if (this.store.delete) for (const k of chunk) await this.store.delete(k)
     }
   }
 
