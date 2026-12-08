@@ -148,7 +148,7 @@ export interface DomainSettlementStatement extends SettlementStatementBody {
   readonly signatures: readonly StatementSignature[]
 }
 
-export interface DerivationRecord {
+export interface LegacyDerivationRecordV1 {
   readonly v: 1
   readonly format: 'chronolog-drv/v1'
   readonly kind: 'checkpoint' | 'index' | 'view' | 'build' | 'fork-bootstrap' | 'rewrap' | 'clean-fork'
@@ -160,6 +160,36 @@ export interface DerivationRecord {
     readonly maxStackBytes?: number
   }
 }
+
+export interface UnifiedDerivationInputPublic {
+  readonly name: string
+  readonly ref: string
+}
+
+export interface UnifiedDerivationInputSalted {
+  readonly name: string
+  readonly salted: string
+  readonly sealed: string
+  readonly group: string
+  readonly epoch: number
+}
+
+export type UnifiedDerivationInput = UnifiedDerivationInputPublic | UnifiedDerivationInputSalted
+
+export interface DerivationRecordV2 {
+  readonly format: 'chronolog-drv/v2'
+  readonly profile: 'quickjs-inline' | 'wasi-cas-v1' | 'chronolog-replay-v1' | 'wasi-proc-v1' | 'riscv-linux-v1' | 'external'
+  readonly fn: string
+  readonly inputs: readonly UnifiedDerivationInput[]
+  readonly params: Readonly<Record<string, unknown>>
+  readonly limits: {
+    readonly maxMemoryBytes: number
+    readonly maxFuel: number
+  }
+}
+
+/** Unified derivation descriptor: canonical `chronolog-drv/v2` plus pinned historical `chronolog-drv/v1` reader. */
+export type DerivationRecord = DerivationRecordV2 | LegacyDerivationRecordV1
 
 export class KernelCodecError extends Error {
   constructor(
@@ -522,6 +552,20 @@ export function verifyStatementSignature(
 }
 
 export function computeDerivationHash(record: DerivationRecord): string {
+  if (record.format === 'chronolog-drv/v2') {
+    if (typeof record.fn !== 'string' || record.fn.length === 0) {
+      throw new KernelCodecError('CODEC_INVALID_DERIVATION', 'Invalid chronolog-drv/v2 fn reference')
+    }
+    const sortedInputs = [...record.inputs].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
+    return bytesToHex(sha256Sync(encodeKernelCbor({
+      format: 'chronolog-drv/v2',
+      profile: record.profile,
+      fn: record.fn,
+      inputs: sortedInputs,
+      params: record.params,
+      limits: record.limits,
+    })))
+  }
   if (record.v !== 1 || record.format !== 'chronolog-drv/v1') {
     throw new KernelCodecError('CODEC_INVALID_DERIVATION', 'Invalid derivation record header')
   }
