@@ -5503,6 +5503,26 @@ export class LogSession {
     return this.#settledFactIds.get(domain)?.has(factId) ?? false
   }
 
+  /**
+   * Whether a fact's settled outcome is final: it is settled, every fact the service settled before
+   * it has been pulled (its position is inside the contiguous prefix the domain's cursor covers), and
+   * the settled fold has applied it. A fact can be settled before that (its own settlement arrives
+   * with the submit response while an earlier peer write has not been pulled yet); its outcome in the
+   * settled fold can then still change when the earlier write lands and the fold re-sorts.
+   */
+  isFinal(domain: string, factId: string): boolean {
+    if (!this.isSettled(domain, factId)) return false
+    const cursor = this.#cursors.get(domain) ?? 0
+    const history = this.#settledHistory.get(domain) ?? []
+    const applied = this.#settledEngines.get(domain)?.applied ?? 0
+    // Recent writes sit at the end of the settled history: search backwards
+    for (let i = Math.min(applied, history.length) - 1; i >= 0; i--) {
+      const rec = history[i]!
+      if (rec.factId === factId) return rec.position <= cursor
+    }
+    return false
+  }
+
   /** Resolve once the session's local writes are durable. */
   async flush(): Promise<void> {
     await this.#store?.flush()

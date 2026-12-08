@@ -887,7 +887,7 @@ export class LogApplicationSession {
         pending: materialized === null ? 'key' : null,
         materialized,
         retained: [],
-        finalized: this.session.isSettled(record.domain, record.factId) && materialized !== null,
+        finalized: this.session.isFinal(record.domain, record.factId) && materialized !== null,
         excluded: false,
       }
     }
@@ -907,7 +907,8 @@ export class LogApplicationSession {
   }
 
   #settled(record: StoredOperation, signal?: AbortSignal): Promise<LogMaterialized> {
-    const read = (): LogMaterialized | null => (this.session.isSettled(record.domain, record.factId) ? this.#outcomes(record) : null)
+    // Final, not merely settled: an earlier peer write still to be pulled could change the outcome
+    const read = (): LogMaterialized | null => (this.session.isFinal(record.domain, record.factId) ? this.#outcomes(record) : null)
     const now = read()
     if (now !== null) return Promise.resolve(now)
     return new Promise((resolve, reject) => {

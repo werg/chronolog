@@ -3,7 +3,7 @@ import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { createSqliteCasDriver } from 'chronolog-db'
 import { describe, expect, it } from 'vitest'
 import { isQuorumRequired, LogApplicationSession, type QuorumRequiredError } from './log-application.js'
-import { LogService, LogSession, admitPrincipal, createLog, createLogIdentity, type LogServiceApi, type RelayedSignal } from './log-session.js'
+import { LOG_SERVICE_METHODS, LogService, LogSession, admitPrincipal, createLog, createLogIdentity, type LogServiceApi, type RelayedSignal } from './log-session.js'
 
 const rowsOf = async (app: LogApplicationSession) =>
   (await app.query<{ rows: { id: string }[] }>('tasks', { query: 'sql', arguments: { sql: 'SELECT id FROM tasks ORDER BY id', format: 'objects' } })).rows.map(r => r.id)
@@ -179,6 +179,67 @@ describe('the application session over a log service', () => {
     await other.sync()
     expect(await other.query<string[]>('notes', null)).toEqual(ids)
     await other.close()
+  }, 60_000)
+})
+
+describe('final outcomes', () => {
+  it('a write settled by its own submit response is not final until every earlier settled write is pulled', async () => {
+    const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const owner = createLogIdentity()
+    const peer = createLogIdentity()
+    const genesis = await createLog(service, {
+      creator: owner,
+      domains: [{ domain: 'claims', label: 'public', isDefaultDomain: true, topics: ['claim'], order: 'arrival' }],
+    })
+    await admitPrincipal(service, genesis.logId, { admitter: owner, principalHex: peer.publicKeyHex, role: 'writer' })
+    const setupStore = new MemoryBytesStore()
+    const cas = new ContentAddressedStore({ store: setupStore })
+    const setup = new LogSession({ logId: genesis.logId, identity: owner, host: service, domains: genesis.domains,
+      modules: { cas, sandbox: new (await import('@chronolog/materializer')).QuickJsSandbox() } })
+    await setup.bootFromHost()
+    // First claim wins: a later one is rejected, so the outcome depends on the settled order
+    const program = 'export default { reduce(state, tx) { return state ? { ok: false, code: "taken" } : { ok: true, state: tx.payload } }, query(state) { return state ?? null } }'
+    const module = `cas:sha256-${await cas.put(new TextEncoder().encode(program), [], 'public')}`
+    expect((await setup.bindTopic({ domain: 'claims', topic: 'claim', module, initialState: null })).ok).toBe(true)
+
+    // The peer's link drops `pullAfter` on demand: its own settlement still arrives with the submit
+    let dropPulls = false
+    const link: Record<string, unknown> = {}
+    for (const method of LOG_SERVICE_METHODS) {
+      const fn = (service as unknown as Record<string, (...args: unknown[]) => unknown>)[method]
+      if (typeof fn !== 'function') continue
+      link[method] = async (...args: unknown[]) => {
+        if (method === 'pullAfter' && dropPulls) throw new Error('LINK_DOWN')
+        return fn.apply(service, args)
+      }
+    }
+    const ownerApp = await LogApplicationSession.open({ genesis, identity: owner, host: service, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+    const peerApp = await LogApplicationSession.open({ genesis, identity: peer, host: link as unknown as LogServiceApi, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+    await ownerApp.sync()
+    await peerApp.sync()
+
+    peerApp.setOnline(false)
+    const late = await peerApp.write('claim', 'claim', 'peer')
+    expect((await late.materialized()).outcome).toBe('accepted') // provisional: it has not seen the owner's claim
+    const first = await ownerApp.write('claim', 'claim', 'owner')
+    expect((await first.finalized()).outcome).toBe('accepted')
+
+    dropPulls = true
+    peerApp.setOnline(true)
+    await peerApp.sync() // submits (the response settles the peer's own claim), then the pull fails
+    expect(peerApp.session.isSettled('claims', late.id)).toBe(true)
+    expect((await late.inspect()).finalized).toBe(false)
+    const pending = Symbol('pending')
+    const early = await Promise.race([late.finalized().then(m => m.outcome), new Promise(resolve => setTimeout(() => resolve(pending), 200))])
+    expect(early).toBe(pending)
+
+    dropPulls = false
+    await peerApp.sync()
+    expect((await late.finalized()).outcome).toBe('rejected')
+    expect((await late.inspect()).finalized).toBe(true)
+    expect(await peerApp.query('claim', null)).toBe('owner')
+    await peerApp.close()
+    await ownerApp.close()
   }, 60_000)
 })
 
