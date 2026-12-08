@@ -190,7 +190,7 @@ const inputs = [...new Set([
   'LICENSE', 'package.json', 'pnpm-lock.yaml', 'tsconfig.base.json',
   'packages/peer-session/package.json', 'packages/peer-session/README.md',
   'packages/sqlite-cas/wasm/sqlite-cas.wasm', 'packages/sqlite-cas/wasm/manifest.json',
-  'packages/datalog/wasm/authority-jet.wasm', 'packages/kernel/wasm/rich-doc.wasm',
+  'packages/datalog/wasm/authority-jet.wasm',
   'packages/materializer/reducer-env.d.ts',
   'tools/package-peer-session.mjs', 'tools/lib/npm-cli.mjs', 'tools/lib/bundled-notices.mjs',
   'packages/sqlite-cas/vendor/sqlite-vec.LICENSE-MIT', 'packages/sqlite-cas/vendor/sqlite-vec.LICENSE-APACHE',
@@ -213,7 +213,6 @@ for (const name of Object.keys(entries)) files.set(`${name}.d.ts`, `export * fro
 files.set('reducer-env.d.ts', await readFile(join(root, 'packages/materializer/reducer-env.d.ts')));
 files.set('wasm/sqlite-cas.wasm', sqliteWasmBytes);
 files.set('wasm/authority-jet.wasm', await readFile(join(root, 'packages/datalog/wasm/authority-jet.wasm')));
-files.set('wasm/rich-doc.wasm', await readFile(join(root, 'packages/kernel/wasm/rich-doc.wasm')));
 for (const name of ['sequence-verifier.wasm', 'sequence-verifier-metered.wasm']) {
   files.set(`wasm/${name}`, await readFile(join(root, 'packages/materializer/assets', name)));
 }
@@ -231,7 +230,6 @@ const exportsMap = {
   ])),
   './sqlite-cas.wasm': './wasm/sqlite-cas.wasm',
   './authority-jet.wasm': './wasm/authority-jet.wasm',
-  './rich-doc.wasm': './wasm/rich-doc.wasm',
   './sequence-verifier.wasm': './wasm/sequence-verifier.wasm',
   './sequence-verifier-metered.wasm': './wasm/sequence-verifier-metered.wasm',
   './sqlite-cas-manifest.json': './wasm/manifest.json',

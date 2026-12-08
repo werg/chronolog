@@ -17,7 +17,7 @@ Chronolog structures its runtime around the CALM theorem (Consistency As Logical
 
 - **Sets** (grants, lockboxes, claims, seals, retention refs) are monotone and need only the fact set.
 - **Registers** (revocations, releases, routes, bindings, policy settings) are non-monotone and are stabilized once by an on-log **clock** (a settlement contract), avoiding per-evaluation VM rollbacks.
-- **Folds** (`DomainFoldEngine`) retain total temporal ordering per domain for stateful application reducers, SQLite-CAS transactions, and CRDTs, plus a built-in atomic **`upgrade(topic, newProgramHash, migrationInput)`** command so binding activation, schema migration, and `verify(before, after, ctx)` postconditions commit or roll back together without creating a cycle with authority. Pure-WASM standard jets such as `rich-doc.wasm` (`packages/kernel/wasm/rich-doc.wasm`) execute deterministic LWW maps, RGA rich text with inline marks, and PN counters directly in WASM with `BTreeMap`-only storage.
+- **Folds** (`DomainFoldEngine`) retain total temporal ordering per domain for stateful application reducers, SQLite-CAS transactions, and CRDTs, plus a built-in atomic **`upgrade(topic, newProgramHash, migrationInput)`** command so binding activation, schema migration, and `verify(before, after, ctx)` postconditions commit or roll back together without creating a cycle with authority.
 
 ### Prolly Trees (`@chronolog/prolly`)
 
@@ -451,7 +451,7 @@ Chronolog requires **Node.js >= 22.15** and has **no native C/C++ build dependen
 | [`@chronolog/transport-websocket`](../packages/transport-websocket/README.md) | Two-lane WebSocket peer transport. |
 | [`@chronolog/prolly`](../packages/prolly/src/index.ts) | History-independent prolly trees, O(Δ) diffs, and `hash-keyed` / `order-keyed` inclusion and absence proofs. |
 | [`@chronolog/datalog`](../packages/datalog/src/index.ts) | Biscuit-style stratifiable Datalog authority, Reference Interpreter, SQL/DBSP + DRed evaluator, prolly commitments and `authority-jet.wasm`. |
-| [`@chronolog/kernel`](../packages/kernel/src/index.ts) | ML-DSA-65 signed facts, height-stratified settlement clocks and takeover fences, atomic `upgrade` folds, sovereign fuel/gas, intrinsic Negentropy and `rich-doc.wasm`. |
+| [`@chronolog/kernel`](../packages/kernel/src/index.ts) | ML-DSA-65 signed facts, height-stratified settlement clocks and takeover fences, atomic `upgrade` folds, sovereign fuel/gas and intrinsic Negentropy. |
 | [`@chronolog/derivations`](../packages/derivations/src/index.ts) | ML-DSA-65 signed claims, challenges, sanctions and disclosure-scoped clean-fork SQLite-CAS reconstruction. |
 | [`@chronolog/peer-session`](../packages/peer-session/README.md) | `ApplicationSession`, `LogSession`, `LogService`, genesis builders, HTTP sync, tab owners, the kernel entrypoint (`/kernel`), the CAS mirror (`/mirror`), native ownership, views and tools. |
 | [`chronolog-consensus-cores`](../protocols/README.md) | Pinned Raft/Malachite adapters, both native bridges, certified checkpoint compaction/catch-up, and actual Stateright model checking. |

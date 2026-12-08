@@ -154,7 +154,7 @@ export const STANDALONE_SPECS = {
   kernel: {
     name: '@chronolog/kernel',
     slug: 'chronolog-kernel',
-    description: 'Chronolog sovereign kernel primitives: height-stratified settlement clocks, 3-layer fuel, Negentropy reconciliation, and rich-doc.wasm',
+    description: 'Chronolog sovereign kernel primitives: height-stratified settlement clocks, 3-layer fuel, and Negentropy reconciliation',
     repositoryDirectory: 'packages/kernel',
     workspacePackageJson: 'packages/kernel/package.json',
     readmePath: 'packages/kernel/README.md',
@@ -162,12 +162,6 @@ export const STANDALONE_SPECS = {
       index: 'packages/kernel/src/index.ts',
     },
     portableEntries: ['index'],
-    assets: [
-      { src: 'packages/kernel/wasm/rich-doc.wasm', dest: 'wasm/rich-doc.wasm' },
-    ],
-    extraExports: {
-      './rich-doc.wasm': './wasm/rich-doc.wasm',
-    },
     keywords: ['chronolog', 'negentropy', 'fuel', 'crdt', 'wasm'],
     async smokeTest(dir) {
       runNode(dir, `
