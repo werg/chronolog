@@ -2064,6 +2064,7 @@ export type HostRequestAction =
   | 'delete_log'
   | 'export_log'
   | 'adopt_log'
+  | 'restore_log'
   | 'put_content'
   | 'signal'
   | 'signal_poll'

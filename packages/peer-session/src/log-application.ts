@@ -277,6 +277,14 @@ export interface LogApplicationStatus {
    * advancing here, and the state shows what was verified before.
    */
   readonly diverged: boolean
+  /**
+   * The service answered that it does not hold the log (`LOG_NOT_FOUND`: its store was lost, or the
+   * log deleted). A device that holds the whole history (`canRestoreHost`) gives it back with
+   * `restoreHost`.
+   */
+  readonly hostMissing: boolean
+  /** This device holds the log's whole verified history and can restore the service (`LogSession.canRestoreHost`). */
+  readonly canRestoreHost: boolean
 }
 
 export interface OpenLogApplicationOptions {
@@ -1372,7 +1380,23 @@ export class LogApplicationSession {
       canAuthor: this.session.authority === null || this.isWriter(),
       awaitingKeys: this.#awaitingKeys(),
       diverged: (({ statements, authority }) => statements.length > 0 || authority.length > 0)(this.session.divergence),
+      hostMissing: this.#syncError?.startsWith('LOG_NOT_FOUND') === true,
+      canRestoreHost: this.session.canRestoreHost,
     }
+  }
+
+  /**
+   * Give the service that lost this log its history back (`LogSession.restoreHost`; this device
+   * must hold the whole history and be an admin), then sync: keys are sealed again for members
+   * whose lockboxes went with the service, and reading and writing go on from the restored log.
+   */
+  async restoreHost(): Promise<{ readonly restored: boolean; readonly statements: number; readonly entries: number; readonly lockboxes: number }> {
+    const res = await this.session.restoreHost()
+    // Lockboxes this device delivered went with the service: deliver them again
+    this.#delivered.clear()
+    this.#needsBoot = true
+    await this.sync()
+    return res
   }
 
   onStatus(listener: (status: LogApplicationStatus) => void): () => void {

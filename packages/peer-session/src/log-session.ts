@@ -858,6 +858,8 @@ const LogStoreKeys = {
   content: (logId: string, hash: string) => `log/${logId}/c/${hash}`,
   /** A log being adopted from another sequencer (`beginAdoption`), until `completeAdoption`. */
   staging: (logId: string) => `log/${logId}/staging`,
+  /** A log being restored from a replica's history (`beginRestore`), until `completeRestore`. */
+  restoring: (logId: string) => `log/${logId}/restoring`,
   seq: 'service/seq',
 } as const
 
@@ -870,6 +872,42 @@ interface StoredAdoption {
 
 /** The step of a handover an `adopt_log` request authorizes (so one step's request cannot run another). */
 export type AdoptionStep = 'begin' | 'records' | 'cas' | 'complete' | 'abort'
+
+interface StoredRestore {
+  readonly genesis: DomainLogGenesis
+  readonly takeovers: readonly SequencerTakeover[]
+  /**
+   * The authority evaluation the latest staged authority root was built from: the genesis epoch and
+   * the time it was evaluated at (an empty authority height commits the root of the evaluation the
+   * service held then, which a restart takes at its tip's time).
+   */
+  readonly evalEpoch: number
+  readonly evalTimeMs: number
+}
+
+/** The step of a restore a `restore_log` request authorizes (so one step's request cannot run another). */
+export type RestoreStep = 'begin' | 'records' | 'complete' | 'abort'
+
+/**
+ * How far a restore has staged each domain (the authority's under `authority`): the height of its
+ * last staged statement (-1 before any) and the last position that statement settled.
+ */
+export type RestoreProgress = Readonly<Record<string, { readonly height: number; readonly to: number }>>
+
+/**
+ * One page of a domain's history for `LogService.restoreRecords`: consecutive statements going on
+ * from the staged ones, and every entry they settle, exactly as `pullAfter` served them.
+ */
+export interface RestorePage {
+  readonly domain: string
+  readonly statements: readonly DomainSettlementStatement[]
+  readonly entries: readonly StoredLogEntry[]
+}
+
+/** Statements one restore page carries at most. */
+export const RESTORE_PAGE_STATEMENTS = 1024
+/** Entries one restore page carries at most (a page also stays within `LOG_BATCH_BYTES` plus a statement). */
+export const RESTORE_PAGE_ENTRIES = 1024
 
 /** The parts of a log's store a successor adopts (`LogService.adoptLog`); keys are relative to the log. */
 const TRANSFERRED_RECORDS = /^(?:auth|clock|ingress|d\/[^/]+(?:\/(?:s|e|f)\/[^/]+)?|lb\/[^/]+\/[0-9]+\/[0-9a-f]+|lbr\/[0-9a-f]+\/[^/]+\/[0-9]+|xv\/[^/]+\/[0-9]+|xvl\/[^/]+|sub\/[^/]+)$/u
@@ -982,6 +1020,28 @@ function entryFactId(e: Pick<StoredLogEntry, 'publicFact' | 'encryptedEnvelope'>
   const env = e.encryptedEnvelope
   if (env === undefined) return null
   return env.outerNoticeHeader !== undefined ? env.outerNoticeHeader.factHash : bytesToHex(sha256Sync(encodeKernelCbor(env)))
+}
+
+/**
+ * Why an entry of a restored statement is not one this service could have sequenced at `position`
+ * (`null` when it is): its domain, label and id must be those its content gives, and a public
+ * fact must verify, as when it was first submitted.
+ */
+function restoredEntryProblem(genesis: DomainLogGenesis, spec: DomainSpec, e: StoredLogEntry, position: number): string | null {
+  if (e.position !== position) return 'position'
+  if (e.domain !== spec.domain || e.label !== spec.label) return 'domain'
+  if ((e.publicFact === undefined) === (e.encryptedEnvelope === undefined)) return 'body'
+  if (e.factId !== entryFactId(e)) return 'fact_id'
+  if (e.publicFact !== undefined) {
+    const f = e.publicFact
+    if (f.label !== spec.label || !targetMatchesLog(f.target, genesis) || !verifySignedFact(f)) return 'fact'
+    if (e.authorTime !== (f.authorTime ?? 0)) return 'author_time'
+  } else {
+    const env = e.encryptedEnvelope!
+    if (env.label !== spec.label || !targetMatchesLog(env.target, genesis)) return 'envelope'
+    if (e.authorTime !== (env.authorTime ?? 0)) return 'author_time'
+  }
+  return null
 }
 
 /** An entry's leaf in its statement's delta tree: anyone holding the entries recomputes the root. */
@@ -1440,7 +1500,8 @@ export class LogService {
 
   async #load(logId: string): Promise<HostLogState | null> {
     const meta = await this.#get<StoredLogMeta>(LogStoreKeys.meta(logId))
-    if (meta === null) return null
+    // A deleted log keeps only its meta record: it is not found until restored (`beginRestore`)
+    if (meta === null || meta.deleted) return null
     const [auth, clockMs, ingress] = await Promise.all([
       this.#get<StoredAuthority>(LogStoreKeys.auth(logId)),
       this.#get<number>(LogStoreKeys.clock(logId)),
@@ -1573,8 +1634,7 @@ export class LogService {
     return this.#get<StoredLogEntry>(LogStoreKeys.entry(log.genesis.logId, domain, idx.position))
   }
 
-  async #appendEntry(log: HostLogState, entry: StoredLogEntry): Promise<void> {
-    const logId = log.genesis.logId
+  async #appendEntry(logId: string, entry: StoredLogEntry): Promise<void> {
     this.#put(LogStoreKeys.entry(logId, entry.domain, entry.position), entry)
     this.#put(LogStoreKeys.fact(logId, entry.domain, entry.factId), { position: entry.position, authorTime: entry.authorTime })
     await this.#negentropy(logId, entry.domain).insert({ timestamp: entry.authorTime, id: entry.factId })
@@ -1631,9 +1691,10 @@ export class LogService {
     if (
       this.#logs.has(genesis.logId) ||
       (await this.#getBytes(LogStoreKeys.meta(genesis.logId))) !== null ||
-      (await this.#getBytes(LogStoreKeys.staging(genesis.logId))) !== null
+      (await this.#getBytes(LogStoreKeys.staging(genesis.logId))) !== null ||
+      (await this.#getBytes(LogStoreKeys.restoring(genesis.logId))) !== null
     ) {
-      throw new Error('LOG_EXISTS: a log with this genesis is already open or being adopted')
+      throw new Error('LOG_EXISTS: a log with this genesis is already open, being adopted or being restored')
     }
     const window = genesis.ingressRateLimit?.windowMs
     if (window !== undefined && (!Number.isSafeInteger(window) || window <= 0)) {
@@ -2113,7 +2174,7 @@ export class LogService {
       statementHeight: authDom.tip!.height + 1,
       publicFact: fact,
     }
-    await this.#appendEntry(log, entry)
+    await this.#appendEntry(logId, entry)
     for (const lb of lockboxes) this.#putLockbox(log, lb)
     const committed = await this.#commitAuthorityHeight(log, nowMs, [entry])
     // Wake subscribers of every group that moved to a new epoch, so sleeping clients fetch the
@@ -2580,7 +2641,7 @@ export class LogService {
       links,
       recoveryFence: dom.tracker.recoveryFence,
     })
-    for (const entry of entries) await this.#appendEntry(log, entry)
+    for (const entry of entries) await this.#appendEntry(logId, entry)
     this.#appendStatement(log, domain, stmt, { linkedAuthorityTimeMs: authStmt.time })
 
     // Deliver Layer-1 position wakeups & Layer-2 opaque tag notices (§9.2)
@@ -2689,6 +2750,11 @@ export class LogService {
     readonly deltaRoots: readonly string[]
     readonly authorityStatement: DomainSettlementStatement
     readonly authorityRoot: string
+    /**
+     * The height of the domain's latest statement: a reader fetches statements past its tip that
+     * settle no entry (an exported view, an authority link height) by height (`getStatement`).
+     */
+    readonly tipHeight: number
   }> {
     return this.#run(async () => {
       const log = await this.#getLog(logId)
@@ -2715,6 +2781,7 @@ export class LogService {
         deltaRoots: statements.map(s => s.delta),
         authorityStatement: log.domains.get(AUTHORITY_DOMAIN)!.tip!,
         authorityRoot: log.authorityRoot,
+        tipHeight: dom.tip!.height,
       }
     })
   }
@@ -3358,7 +3425,11 @@ export class LogService {
       const { genesis, takeovers } = params
       const logId = genesis.logId
       if (genesis.v !== 1 || computeGenesisLogId(genesis) !== logId) throw new Error('GENESIS_INVALID: the log id does not hash the genesis')
-      if (this.#logs.has(logId) || (await this.#getBytes(LogStoreKeys.meta(logId))) !== null) {
+      if (
+        this.#logs.has(logId) ||
+        (await this.#getBytes(LogStoreKeys.meta(logId))) !== null ||
+        (await this.#getBytes(LogStoreKeys.restoring(logId))) !== null
+      ) {
         throw new Error('LOG_EXISTS: this service already holds the log')
       }
       const chain = sequencerChainOf(genesis, takeovers, { nowMs: this.#now() })
@@ -3513,6 +3584,345 @@ export class LogService {
         if (++removed >= 5_000) return { done: false }
       }
       this.#del(LogStoreKeys.staging(logId))
+      return { done: true }
+    })
+  }
+
+  // --- Restoring a log from a replica ---
+
+  /**
+   * A restore step must be a fresh signed `restore_log` request for this step. Anyone may stage
+   * history (it is checked statement by statement against this service's own signatures, so only
+   * the log's real history can be staged); opening it needs an admin (`completeRestore`).
+   */
+  async #checkRestoreRequest(logId: string, request: SignedHostRequest<{ readonly step: RestoreStep }> | undefined, step: RestoreStep): Promise<string> {
+    if (request === undefined) throw new Error('RESTORE_UNAUTHORIZED: a signed restore_log request is required')
+    if (request.action !== 'restore_log' || request.logId !== logId || request.body?.step !== step) {
+      throw new Error('RESTORE_UNAUTHORIZED: REQUEST_MISMATCH')
+    }
+    if (!verifyHostRequestSignature(request)) throw new Error('RESTORE_UNAUTHORIZED: REQUEST_SIGNATURE_INVALID')
+    const signerHex = bytesToHex(request.signer)
+    const nonceKey = `restore:${logId}:${signerHex}:${request.nonce}`
+    const fresh = await this.#checkFresh(nonceKey, request.issuedAtMs)
+    if (fresh !== null) throw new Error(`RESTORE_UNAUTHORIZED: REQUEST_${fresh}`)
+    this.#useNonce(nonceKey, request.issuedAtMs)
+    return signerHex
+  }
+
+  async #restoreProgress(genesis: DomainLogGenesis): Promise<RestoreProgress> {
+    const out: Record<string, { height: number; to: number }> = {}
+    for (const spec of [AUTHORITY_SPEC, ...genesis.domains]) {
+      const head = await this.#get<StoredDomainHead>(LogStoreKeys.domain(genesis.logId, spec.domain))
+      out[spec.domain] = { height: head?.tip?.height ?? -1, to: head?.tip?.to ?? 0 }
+    }
+    return out
+  }
+
+  /**
+   * Begin restoring a log this service sequenced and no longer holds (its store was lost or the log
+   * deleted, `deleteLog`), from a replica that holds its whole history (`LogSession.restoreHost`,
+   * driven by `restoreLog`). The genesis must hash to the log id and its sequencer chain (with
+   * `takeovers`) must end at this service. Pages of history follow (`restoreRecords`), checked as
+   * they arrive; `completeRestore` opens the log. Beginning again with the same takeovers resumes
+   * and answers how far the staged history goes. Refused while the log is open, adopted or holds
+   * any record but a deleted log's meta.
+   */
+  beginRestore(params: {
+    readonly genesis: DomainLogGenesis
+    readonly takeovers: readonly SequencerTakeover[]
+    readonly request: SignedHostRequest<{ readonly step: RestoreStep }>
+  }): Promise<RestoreProgress> {
+    return this.#run(async () => {
+      const { genesis, takeovers } = params
+      const logId = genesis.logId
+      if (genesis.v !== 1 || computeGenesisLogId(genesis) !== logId) throw new Error('GENESIS_INVALID: the log id does not hash the genesis')
+      const chain = sequencerChainOf(genesis, takeovers, { nowMs: this.#now() })
+      if (chain.sequencerHex !== this.identity.publicKeyHex) {
+        throw new Error('RESTORE_NOT_SEQUENCER: the log\'s sequencer chain does not end at this service')
+      }
+      await this.#checkRestoreRequest(logId, params.request, 'begin')
+      const existing = await this.#get<StoredRestore>(LogStoreKeys.restoring(logId))
+      if (existing !== null) {
+        const hashes = (list: readonly SequencerTakeover[]) => list.map(t => computeStatementHash(t.statement)).join(',')
+        if (hashes(existing.takeovers) !== hashes(takeovers)) {
+          throw new Error('RESTORE_IN_PROGRESS: a restore of this log with other takeovers is staged; abortRestore first')
+        }
+        return this.#restoreProgress(existing.genesis)
+      }
+      const meta = await this.#get<StoredLogMeta>(LogStoreKeys.meta(logId))
+      const cached = this.#logs.get(logId)
+      if ((meta !== null && !meta.deleted) || (cached !== undefined && !cached.deleted)) {
+        throw new Error('LOG_EXISTS: this service holds the log')
+      }
+      if ((await this.#getBytes(LogStoreKeys.staging(logId))) !== null) throw new Error('LOG_EXISTS: the log is being adopted')
+      if (!this.store.iteratePrefix) throw new Error('LOG_SERVICE_STORE: the store must iterate prefixes')
+      for await (const e of this.store.iteratePrefix(LogStoreKeys.log(logId))) {
+        if (e.key !== LogStoreKeys.meta(logId)) throw new Error('RESTORE_STORE_NOT_EMPTY: records of the log remain here')
+      }
+      this.#put(LogStoreKeys.restoring(logId), { genesis, takeovers, evalEpoch: 1, evalTimeMs: genesis.createdAtMs } satisfies StoredRestore)
+      const initial: StoredAuthority = { registers: AuthorityRegisters.initial(authorityGenesisOf(genesis)).toRecord(), root: '', claim: null }
+      this.#put(LogStoreKeys.auth(logId), initial)
+      return this.#restoreProgress(genesis)
+    })
+  }
+
+  /**
+   * Stage a page of one domain's history (the authority's first: every statement of a domain links
+   * an authority height, which must be staged). Each statement must be the next of its domain:
+   * signed in the log's sequencer chain (this service's key, or a predecessor's the takeovers hand
+   * the log on from), naming its predecessor's hash, settling the positions that follow on (or
+   * none), with the entries it settles on the page and its delta root recomputed from them, and
+   * linking a staged authority statement. Authority facts are replayed as the service applied them,
+   * and every authority statement's committed root must be rebuilt. Nothing is signed or changed:
+   * the statements and entries are kept as given. A page already staged (a retry) is skipped.
+   */
+  restoreRecords(logId: string, page: RestorePage, request: SignedHostRequest<{ readonly step: RestoreStep }>): Promise<RestoreProgress> {
+    return this.#run(async () => {
+      const staged = await this.#get<StoredRestore>(LogStoreKeys.restoring(logId))
+      if (staged === null) throw new Error('RESTORE_NOT_BEGUN: call beginRestore first')
+      await this.#checkRestoreRequest(logId, request, 'records')
+      const { genesis, takeovers } = staged
+      const raw = page as { readonly domain?: unknown; readonly statements?: unknown; readonly entries?: unknown } | null
+      const domain = raw?.domain
+      if (
+        typeof domain !== 'string' ||
+        !Array.isArray(raw?.statements) ||
+        !Array.isArray(raw.entries) ||
+        raw.statements.length > RESTORE_PAGE_STATEMENTS ||
+        raw.entries.length > RESTORE_PAGE_ENTRIES
+      ) {
+        throw new Error('RESTORE_PAGE_INVALID')
+      }
+      const pageStatements: readonly DomainSettlementStatement[] = page.statements
+      const pageEntries: readonly StoredLogEntry[] = page.entries
+      const spec = domain === AUTHORITY_DOMAIN ? AUTHORITY_SPEC : genesis.domains.find(d => d.domain === domain)
+      if (spec === undefined) throw new Error(`RESTORE_UNKNOWN_DOMAIN:${domain}`)
+      const isAuthority = domain === AUTHORITY_DOMAIN
+      const chain = sequencerChainOf(genesis, takeovers, { nowMs: this.#now() })
+      const clause = takeoverClauseOf(genesis)
+      const contractAt = (epoch: number): SettlementContract => {
+        const sequencerHex = chain.sequencers.get(epoch)
+        if (sequencerHex === undefined) throw new Error(`RESTORE_STATEMENT_UNSIGNED:${domain}: no sequencer for epoch ${epoch}`)
+        return makeSequencerContract(logId, domain, sequencerHex, spec.order, spec.watermarkLagMs ?? 0, epoch, clause)
+      }
+      const head = await this.#get<StoredDomainHead>(LogStoreKeys.domain(logId, domain))
+      let tracker = head !== null ? DomainSettlementTracker.restore(head.tracker) : new DomainSettlementTracker(contractAt(1))
+      let tip = head?.tip ?? null
+      const auth = isAuthority ? await this.#get<StoredAuthority>(LogStoreKeys.auth(logId)) : null
+      if (isAuthority && auth === null) throw new Error('RESTORE_NOT_BEGUN: the staged authority is missing')
+      let registers = auth !== null ? AuthorityRegisters.fromRecord(auth.registers) : null
+      let root = auth?.root ?? ''
+      let { evalEpoch, evalTimeMs } = staged
+      const genesisAt = (epoch: number) => authorityGenesisAtEpoch(authorityGenesisOf(genesis), chain, epoch)
+      let emptyDelta: string | null = null
+
+      const byHeight = new Map<number, StoredLogEntry[]>()
+      for (const e of pageEntries) {
+        if (e === null || typeof e !== 'object' || !Number.isSafeInteger(e.statementHeight)) throw new Error('RESTORE_PAGE_INVALID')
+        const list = byHeight.get(e.statementHeight) ?? []
+        list.push(e)
+        byHeight.set(e.statementHeight, list)
+      }
+      let taken = 0
+      for (const st of pageStatements) {
+        if (st === null || typeof st !== 'object' || !Number.isSafeInteger(st.height)) throw new Error('RESTORE_PAGE_INVALID')
+        const at = `${domain}@${st.height}`
+        const covered = (byHeight.get(st.height) ?? []).sort((a, b) => a.position - b.position)
+        byHeight.delete(st.height)
+        taken += covered.length
+        if (tip !== null && st.height <= tip.height) {
+          // A page sent again: it must be the history already staged
+          const held = await this.#get<DomainSettlementStatement>(LogStoreKeys.statement(logId, domain, st.height))
+          if (held === null || computeStatementHash(held) !== computeStatementHash(st)) throw new Error(`RESTORE_CONFLICT:${at}`)
+          continue
+        }
+        if (st.log !== logId || st.domain !== domain || st.height !== (tip === null ? 0 : tip.height + 1)) {
+          throw new Error(`RESTORE_STATEMENT_OUT_OF_ORDER:${at}`)
+        }
+        if (!statementInChain(chain, st)) throw new Error(`RESTORE_STATEMENT_UNSIGNED:${at}`)
+        if (st.predecessor !== (tip === null ? null : computeStatementHash(tip))) throw new Error(`RESTORE_PREDECESSOR_MISMATCH:${at}`)
+        const lastTo = tip?.to ?? 0
+        const carries = st.from === lastTo + 1 && st.to >= st.from
+        const empty = st.from === lastTo && st.to === lastTo
+        if (!carries && !empty) throw new Error(`RESTORE_POSITIONS_MISMATCH:${at}`)
+        if (covered.length !== (carries ? st.to - st.from + 1 : 0)) throw new Error(`RESTORE_ENTRIES_MISSING:${at}`)
+        const entries: StoredLogEntry[] = []
+        for (const [i, e] of covered.entries()) {
+          const problem = restoredEntryProblem(genesis, spec, e, st.from + i)
+          if (problem !== null) throw new Error(`RESTORE_ENTRY_INVALID:${at}:${e.position}:${problem}`)
+          entries.push({
+            position: e.position,
+            domain,
+            label: e.label,
+            factId: e.factId,
+            authorTime: e.authorTime,
+            statementHeight: e.statementHeight,
+            ...(e.publicFact !== undefined ? { publicFact: e.publicFact } : {}),
+            ...(e.encryptedEnvelope !== undefined ? { encryptedEnvelope: e.encryptedEnvelope } : {}),
+          })
+        }
+        // The delta root: recomputed from the entries; an exported view's statement commits the view root instead
+        const views: readonly { readonly height: number; readonly viewRoot: string }[] = Object.values(st.links?.localViews ?? {})
+        if (carries) {
+          const delta = await buildProllyTree(this.cas, entries.map(deltaEntryOf), { keyMode: 'hash-keyed', domain: `delta:${domain}` })
+          if (delta !== st.delta) throw new Error(`RESTORE_DELTA_MISMATCH:${at}`)
+          await this.#retain(logId, [delta])
+        } else if (!isAuthority && views.length > 0) {
+          if (!views.some(v => v.viewRoot === st.delta && v.height === st.height)) throw new Error(`RESTORE_DELTA_MISMATCH:${at}`)
+        } else {
+          emptyDelta ??= await buildProllyTree(this.cas, [], { keyMode: 'hash-keyed', domain: `delta:${domain}` })
+          if (emptyDelta !== st.delta) throw new Error(`RESTORE_DELTA_MISMATCH:${at}`)
+          await this.#retain(logId, [emptyDelta])
+        }
+        // The authority statement it links: staged, by its hash (the authority's links its own predecessor)
+        let linkedTimeMs: number | undefined
+        if (isAuthority) {
+          if (st.links.authorityHeight !== (tip?.height ?? 0) || st.links.authorityStatementHash !== (st.predecessor ?? logId)) {
+            throw new Error(`RESTORE_LINK_MISMATCH:${at}`)
+          }
+        } else {
+          const linked = await this.#get<DomainSettlementStatement>(LogStoreKeys.statement(logId, AUTHORITY_DOMAIN, st.links.authorityHeight))
+          if (linked === null) throw new Error(`RESTORE_AUTHORITY_FIRST:${at}: authority height ${st.links.authorityHeight} is not staged`)
+          if (computeStatementHash(linked) !== st.links.authorityStatementHash) throw new Error(`RESTORE_LINK_MISMATCH:${at}`)
+          linkedTimeMs = linked.time
+        }
+        // The domain's settlement tracker takes it as the service's did (a takeover moves the epoch on)
+        let options: Parameters<DomainSettlementTracker['applyStatement']>[1]
+        if (st.takeover !== undefined) {
+          options = { successorContract: contractAt(st.epoch), nowMs: this.#now() }
+        } else {
+          if (!isAuthority && st.epoch > tracker.contract.epoch) tracker = DomainSettlementTracker.restore(tracker.snapshot(), contractAt(st.epoch))
+          options = linkedTimeMs !== undefined ? { linkedAuthorityTimeMs: linkedTimeMs } : undefined
+        }
+        const step = tracker.applyStatement(st, options)
+        if (step.status !== 'accepted') throw new Error(`RESTORE_STATEMENT_REJECTED:${at}:${step.status}${'reason' in step ? `:${step.reason}` : ''}`)
+
+        if (isAuthority) {
+          // Replay its facts as the service applied them (at the statement's time, under its epoch's
+          // genesis) and rebuild the root it committed
+          const committed = st.context?.['authorityRoot']
+          if (typeof committed !== 'string') throw new Error(`RESTORE_AUTHORITY_ROOT_MISSING:${at}`)
+          if (entries.length > 0) {
+            const g = genesisAt(st.epoch)
+            let evaluation: ReferenceResult | null = null
+            for (const e of entries) {
+              const res = applyAuthorityFact(g, registers!, evaluateAuthority(g, registers!, st.time), e.publicFact!, st.time)
+              if (!res.ok) throw new Error(`RESTORE_AUTHORITY_REJECTED:${at}:${res.code}`)
+              registers = res.registers
+              evaluation = res.evaluation
+            }
+            evalEpoch = st.epoch
+            evalTimeMs = st.time
+            root = await this.#buildAuthorityRoot(evaluation!, registers!)
+            if (root !== committed) throw new Error(`RESTORE_AUTHORITY_MISMATCH:${at}`)
+          } else if (committed !== root) {
+            // An empty height commits the evaluation the service held: the last fact's, or (after a
+            // restart) the one it loaded at its tip's time
+            const candidates: [number, number][] = [[evalEpoch, evalTimeMs], [st.epoch, tip?.time ?? evalTimeMs], [evalEpoch, tip?.time ?? evalTimeMs], [st.epoch, evalTimeMs]]
+            let matched = false
+            // The current evaluation built `root` (none built before height 0)
+            const tried = new Set<string>(root === '' ? [] : [`${evalEpoch}:${evalTimeMs}`])
+            for (const [epoch, time] of candidates) {
+              if (tried.has(`${epoch}:${time}`)) continue
+              tried.add(`${epoch}:${time}`)
+              const g = genesisAt(epoch)
+              if ((await this.#buildAuthorityRoot(evaluateAuthority(g, registers!, time), registers!)) !== committed) continue
+              evalEpoch = epoch
+              evalTimeMs = time
+              root = committed
+              matched = true
+              break
+            }
+            if (!matched) throw new Error(`RESTORE_AUTHORITY_MISMATCH:${at}`)
+          }
+          await this.#retain(logId, [root])
+        }
+
+        for (const e of entries) await this.#appendEntry(logId, e)
+        this.#put(LogStoreKeys.statement(logId, domain, st.height), st)
+        tip = st
+      }
+      if (taken !== pageEntries.length || byHeight.size > 0) throw new Error('RESTORE_ENTRY_UNSETTLED: the page carries entries none of its statements settles')
+      if (tip !== null) {
+        const stored: StoredDomainHead = { nextPosition: tip.to + 1, tip, tracker: tracker.snapshot(), ladder: [] }
+        this.#put(LogStoreKeys.domain(logId, domain), stored)
+      }
+      if (isAuthority) {
+        this.#put(LogStoreKeys.auth(logId), { registers: registers!.toRecord(), root, claim: null } satisfies StoredAuthority)
+        this.#put(LogStoreKeys.restoring(logId), { ...staged, evalEpoch, evalTimeMs } satisfies StoredRestore)
+      }
+      return this.#restoreProgress(genesis)
+    })
+  }
+
+  /**
+   * Open the restored log. Every domain must be staged (from height 0), and the request must be
+   * signed by an admin of the log as its restored authority says. The log then goes on from the
+   * restored tips: reads, boots and writes work as before, and new statements chain onto them.
+   * What a replica does not hold is not restored: lockboxes (members store them again,
+   * `storeLockboxes`), notice subscriptions and queued notices, exported views, checkpoint claims,
+   * content and other retained CAS roots, and the ingress rate window.
+   */
+  completeRestore(logId: string, request: SignedHostRequest<{ readonly step: RestoreStep }>): Promise<DomainLogGenesis> {
+    return this.#run(async () => {
+      const staged = await this.#get<StoredRestore>(LogStoreKeys.restoring(logId))
+      if (staged === null) throw new Error('RESTORE_NOT_BEGUN: call beginRestore first')
+      const signerHex = await this.#checkRestoreRequest(logId, request, 'complete')
+      const { genesis, takeovers } = staged
+      let clockMs = genesis.createdAtMs
+      for (const [domain, at] of Object.entries(await this.#restoreProgress(genesis))) {
+        if (at.height < 0) throw new Error(`RESTORE_INCOMPLETE:${domain}`)
+      }
+      for (const spec of [AUTHORITY_SPEC, ...genesis.domains]) {
+        const head = await this.#get<StoredDomainHead>(LogStoreKeys.domain(logId, spec.domain))
+        clockMs = Math.max(clockMs, head!.tip!.time)
+      }
+      this.#put(LogStoreKeys.meta(logId), { genesis, takeovers, deleted: false, frozen: null } satisfies StoredLogMeta)
+      this.#put(LogStoreKeys.clock(logId), clockMs)
+      this.#logs.delete(logId)
+      const log = await this.#load(logId)
+      if (log === null) throw new Error('RESTORE_INCOMPLETE')
+      const authTip = log.domains.get(AUTHORITY_DOMAIN)!.tip!
+      if (log.authorityRoot !== authTip.context?.['authorityRoot']) throw new Error('RESTORE_AUTHORITY_MISMATCH: the registers do not rebuild the latest authority root')
+      if (!log.authorityEval.queryCan(vString(signerHex), vString('admin'), vString(logId)).allowed) {
+        throw new Error('RESTORE_UNAUTHORIZED: only an admin of the restored log opens it')
+      }
+      log.authorityClaim = this.#authorityClaim(log, authTip, log.authorityRoot)
+      this.#saveAuthority(log)
+      this.#del(LogStoreKeys.restoring(logId))
+      this.#tick(log)
+      this.#appended.add(logId)
+      return genesis
+    })
+  }
+
+  /**
+   * Drop a staged restore, a batch of records per call: call again until it answers `done`. Asked
+   * by this service or by an admin as the staged authority says.
+   */
+  abortRestore(logId: string, request: SignedHostRequest<{ readonly step: RestoreStep }>): Promise<{ readonly done: boolean }> {
+    return this.#run(async () => {
+      const staged = await this.#get<StoredRestore>(LogStoreKeys.restoring(logId))
+      if (staged === null) throw new Error('RESTORE_NOT_BEGUN: no restore of this log is staged')
+      const signerHex = await this.#checkRestoreRequest(logId, request, 'abort')
+      if (signerHex !== this.identity.publicKeyHex) {
+        const auth = await this.#get<StoredAuthority>(LogStoreKeys.auth(logId))
+        const registers = auth === null ? null : AuthorityRegisters.fromRecord(auth.registers)
+        const chain = sequencerChainOf(staged.genesis, staged.takeovers, { nowMs: this.#now() })
+        const g = authorityGenesisAtEpoch(authorityGenesisOf(staged.genesis), chain, staged.evalEpoch)
+        if (registers === null || !evaluateAuthority(g, registers, staged.evalTimeMs).queryCan(vString(signerHex), vString('admin'), vString(logId)).allowed) {
+          throw new Error('RESTORE_UNAUTHORIZED: only an admin of the staged log, or this service, drops it')
+        }
+      }
+      if (!this.store.iteratePrefix) throw new Error('LOG_SERVICE_STORE: the store must iterate prefixes')
+      let removed = 0
+      for await (const e of this.store.iteratePrefix(LogStoreKeys.log(logId))) {
+        if (e.key === LogStoreKeys.restoring(logId) || e.key === LogStoreKeys.meta(logId)) continue
+        this.#del(e.key)
+        if (++removed >= 5_000) return { done: false }
+      }
+      await this.#releaseLogRetention(logId)
+      this.#del(LogStoreKeys.restoring(logId))
       return { done: true }
     })
   }
@@ -3898,6 +4308,10 @@ export const LOG_SERVICE_METHODS = [
   'adoptCasNodes',
   'completeAdoption',
   'abortAdoption',
+  'beginRestore',
+  'restoreRecords',
+  'completeRestore',
+  'abortRestore',
   'deleteLog',
   'hasCasNode',
   'putContent',
@@ -4267,6 +4681,79 @@ export async function activateForeignImport(
     ],
   })
   return (await settleAuthorityFact(service, targetLogId, fact)).authorityStatement
+}
+
+/**
+ * Where `restoreLog` reads a log's history from: a full replica (`LogSession.restoreHost` builds one
+ * from its device store). Every domain (the authority's under `authority`) is held from height 0.
+ */
+export interface LogHistorySource {
+  readonly genesis: DomainLogGenesis
+  readonly takeovers: readonly SequencerTakeover[]
+  /** The height of the last statement held of `domain`. */
+  tipHeight(domain: string): number
+  /** The statements of `domain` from `fromHeight` through `toHeight`, in height order. */
+  statements(domain: string, fromHeight: number, toHeight: number): Promise<readonly DomainSettlementStatement[]>
+  /** The entries of `domain` at positions `fromPosition` through `toPosition`, in position order, as `pullAfter` served them. */
+  entries(domain: string, fromPosition: number, toPosition: number): Promise<readonly StoredLogEntry[]>
+}
+
+/**
+ * Give a log's history back to its sequencer after the service lost the log (its store, or a
+ * `deleteLog`) but kept its identity: begin, send each domain's statements and entries page by page
+ * (the authority's first), then open it (`LogService.beginRestore`, `restoreRecords`,
+ * `completeRestore`). `signer` must be an admin of the log. A restore that stopped part way resumes
+ * from what the service staged; a service already holding more of the history keeps it.
+ */
+export async function restoreLog(params: {
+  readonly service: LogServiceApi
+  readonly history: LogHistorySource
+  readonly signer: { readonly publicKey: Uint8Array; readonly signingSeed: Uint8Array }
+  /** The service's time, which requests are signed in (defaults to this clock). */
+  readonly now?: () => number
+}): Promise<{ readonly statements: number; readonly entries: number }> {
+  const { service, history, signer } = params
+  const { genesis } = history
+  const logId = genesis.logId
+  const now = params.now ?? Date.now
+  const request = (step: RestoreStep) => signHostRequest({ action: 'restore_log', logId, body: { step }, issuedAtMs: now(), signer })
+  let progress = await service.beginRestore({ genesis, takeovers: history.takeovers, request: request('begin') })
+  let statements = 0
+  let entries = 0
+  for (const domain of [AUTHORITY_DOMAIN, ...genesis.domains.map(d => d.domain)]) {
+    const tipHeight = history.tipHeight(domain)
+    let page: { statements: DomainSettlementStatement[]; entries: StoredLogEntry[]; bytes: number } = { statements: [], entries: [], bytes: 0 }
+    const send = async () => {
+      if (page.statements.length === 0) return
+      progress = await service.restoreRecords(logId, { domain, statements: page.statements, entries: page.entries }, request('records'))
+      statements += page.statements.length
+      entries += page.entries.length
+      page = { statements: [], entries: [], bytes: 0 }
+    }
+    let lastTo = progress[domain]?.to ?? 0
+    for (let next = (progress[domain]?.height ?? -1) + 1; next <= tipHeight; ) {
+      const batch = await history.statements(domain, next, Math.min(tipHeight, next + 63))
+      if (batch.length === 0) throw new Error(`RESTORE_HISTORY_MISSING:${domain}@${next}`)
+      for (const st of batch) {
+        if (st.height !== next) throw new Error(`RESTORE_HISTORY_MISSING:${domain}@${next}`)
+        const settled = st.from === lastTo + 1 && st.to >= st.from ? await history.entries(domain, st.from, st.to) : []
+        const bytes = encodeLogWire(st).length + settled.reduce((n, e) => n + encodeLogWire(e).length, 0)
+        const full =
+          page.statements.length >= RESTORE_PAGE_STATEMENTS ||
+          page.entries.length + settled.length > RESTORE_PAGE_ENTRIES ||
+          page.bytes + bytes > LOG_BATCH_BYTES
+        if (full) await send()
+        page.statements.push(st)
+        page.entries.push(...settled)
+        page.bytes += bytes
+        lastTo = st.to
+        next += 1
+      }
+    }
+    await send()
+  }
+  await service.completeRestore(logId, request('complete'))
+  return { statements, entries }
 }
 
 /**
@@ -4836,6 +5323,7 @@ export class LogSession {
     for (const [domain, tip] of loaded.chainTips) {
       if (domain === AUTHORITY_DOMAIN || this.#cursors.has(domain)) this.#chainTips.set(domain, tip)
     }
+    for (const domain of loaded.historyComplete) this.#historyComplete.add(domain)
     for (const item of loaded.outbox) {
       this.#pendingOutbox.push({
         domain: item.domain,
@@ -5194,6 +5682,7 @@ export class LogSession {
     let lockedAt: number | undefined
     let newCount = 0
     let touched = false
+    const kept: { entry: StoredLogEntry; byReference: boolean }[] = []
     for (const entry of [...entries].sort((a, b) => a.position - b.position)) {
       if (entry.position <= reached) continue
       const statement = walk.settling.get(entry.statementHeight)
@@ -5206,13 +5695,95 @@ export class LogSession {
         break
       }
       if (ingested === 'new') newCount += 1
+      // The history keeps a public fact by reference to the fact kept; an envelope whole
+      if (entry.encryptedEnvelope !== undefined) kept.push({ entry, byReference: false })
+      else if (ingested !== 'invalid') kept.push({ entry, byReference: true })
       touched = true
       reached = entry.position
     }
     const tip = this.#tipAt(domain, walk.linked, reached)
     const current = domain === AUTHORITY_DOMAIN ? this.#authorityCursor : (this.#cursors.get(domain) ?? 0)
-    if (reached >= current && (reached !== current || tip?.hash !== this.#chainTips.get(domain)?.hash)) this.#setCursor(domain, reached, tip)
+    if (reached >= current && (reached !== current || tip?.hash !== this.#chainTips.get(domain)?.hash)) {
+      this.#keepHistory(domain, walk.linked, reached, kept)
+      this.#setCursor(domain, reached, tip)
+    }
     return { reached, ...(lockedAt !== undefined ? { lockedAt } : {}), newCount, touched }
+  }
+
+  /** Domains (`authority` included) whose kept history starts at height 0 (`LogSessionStore`). */
+  readonly #historyComplete = new Set<string>()
+
+  /**
+   * Keep the verified history a cursor move takes in: the linked statements up to `reached` past
+   * the current tip, and the entries taken. Call before the tip moves.
+   */
+  #keepHistory(
+    domain: string,
+    linked: readonly DomainSettlementStatement[],
+    reached: number,
+    entries: readonly { readonly entry: StoredLogEntry; readonly byReference: boolean }[],
+  ): void {
+    const store = this.#store
+    if (store === null) return
+    for (const { entry, byReference } of entries) store.putHistoryEntry(domain, entry, byReference)
+    const from = this.#chainTips.get(domain)?.height ?? -1
+    for (const st of linked) {
+      if (st.to > reached) break
+      if (st.height <= from) continue
+      store.putHistoryStatement(domain, st)
+      if (st.height === 0 && !this.#historyComplete.has(domain)) {
+        this.#historyComplete.add(domain)
+        store.markHistoryComplete(domain)
+      }
+    }
+  }
+
+  /**
+   * Link statements past a domain's verified tip that settle no entry (a domain's height 0 before
+   * its first write, an exported view, an authority link height), up to `tipHeight`: fetched by
+   * height, each in the sequencer chain, naming its predecessor and settling nothing. A pull never
+   * carries them (it pages entries), and a replica that restores its service needs them.
+   */
+  async #linkEmptyTail(domain: string, tipHeight: number, takeovers: readonly SequencerTakeover[]): Promise<void> {
+    const host = this.host
+    if (host === null || this.#divergence.has(domain)) return
+    const tip = this.#chainTips.get(domain) ?? null
+    const cursor = domain === AUTHORITY_DOMAIN ? this.#authorityCursor : (this.#cursors.get(domain) ?? 0)
+    let cur: { height: number; hash: string | null; to: number } | null = tip ?? (cursor === 0 ? { height: -1, hash: null, to: 0 } : null)
+    if (cur === null || !Number.isSafeInteger(tipHeight) || tipHeight <= cur.height) return
+    const chain = sequencerChainOf(await this.#logGenesis(), takeovers, { nowMs: this.#now() })
+    const signed = domain !== AUTHORITY_DOMAIN && this.#domainSpecs.get(domain)?.label !== 'public'
+    const linked: DomainSettlementStatement[] = []
+    let newTip: ChainTip | null = null
+    for (let h = cur.height + 1; h <= tipHeight && linked.length < MAX_CHAIN_FILL; ) {
+      const upTo = Math.min(tipHeight, h + 15)
+      const got = await Promise.all(
+        Array.from({ length: upTo - h + 1 }, (_, i) =>
+          Promise.resolve(host.getStatement(this.logId, domain, h + i, signed ? { reader: this.#request('pull', this.logId, { domain }) } : undefined)).catch(() => null),
+        ),
+      )
+      for (const st of got) {
+        const ok =
+          st !== null &&
+          st.log === this.logId &&
+          st.domain === domain &&
+          st.height === h &&
+          statementInChain(chain, st) &&
+          st.predecessor === cur.hash &&
+          st.from === cur.to &&
+          st.to === cur.to
+        if (!ok) break
+        const hash = computeStatementHash(st)
+        linked.push(st)
+        newTip = { height: st.height, hash, to: st.to, statement: st }
+        cur = { height: st.height, hash, to: st.to }
+        h += 1
+      }
+      if (h <= upTo) break
+    }
+    if (newTip === null) return
+    this.#keepHistory(domain, linked, cursor, [])
+    this.#setCursor(domain, cursor, newTip)
   }
 
   /** The chain tip a cursor at `reached` stands on: the last linked statement that settles nothing past it. */
@@ -5321,7 +5892,10 @@ export class LogSession {
       for (const e of entries) if (!view.has(e.factId)) this.#store?.putAuthorityEntry(e)
       added += view.ingest(entries)
       const tip = this.#tipAt(AUTHORITY_DOMAIN, walk.linked, reached)
-      if (reached !== cursor || tip?.hash !== tipBefore) this.#setCursor(AUTHORITY_DOMAIN, reached, tip)
+      if (reached !== cursor || tip?.hash !== tipBefore) {
+        this.#keepHistory(AUTHORITY_DOMAIN, walk.linked, reached, taken.map(entry => ({ entry, byReference: true })))
+        this.#setCursor(AUTHORITY_DOMAIN, reached, tip)
+      }
       if (walk.stop !== null) {
         if (walk.stop.kind === 'diverged') break
         // Pull again from the last verified position; a gap that persists fails the pull
@@ -5332,7 +5906,10 @@ export class LogSession {
         retried = !progressed
         continue
       }
-      if (pulled.more !== true || reached === cursor) break
+      if (pulled.more !== true || reached === cursor) {
+        if (pulled.more !== true) await this.#linkEmptyTail(AUTHORITY_DOMAIN, pulled.tipHeight, pulled.takeovers)
+        break
+      }
     }
     if (added > 0) await this.#applyNewBindings()
     return added
@@ -5715,6 +6292,87 @@ export class LogSession {
     if (lockboxes.length === 0) return
     const res = await this.#withHostClock(() => this.host!.storeLockboxes(this.logId, this.#request('store_lockboxes', this.logId, { lockboxes })))
     if (!res.ok) throw new Error(`LOCKBOXES_REJECTED:${res.reason}`)
+  }
+
+  /**
+   * Whether this device holds the log's whole verified history (every domain's chain from height
+   * 0, the authority's included, none diverged or waiting for a key), so it can give a service that
+   * lost the log its history back (`restoreHost`). Needs a device store, which keeps the history.
+   */
+  get canRestoreHost(): boolean {
+    return this.#unrestorable() === null
+  }
+
+  #unrestorable(): string | null {
+    if (this.#store === null) return 'no device store keeps the history'
+    if (this.#genesis === null) return 'the genesis is not held'
+    for (const domain of [AUTHORITY_DOMAIN, ...this.#domainSpecs.keys()]) {
+      if (!this.#historyComplete.has(domain) || !this.#chainTips.has(domain)) return `${domain}: the history is not held from height 0`
+      if (this.#divergence.has(domain)) return `${domain}: diverged`
+      if (this.#locked.has(domain)) return `${domain}: waiting for a key`
+    }
+    return null
+  }
+
+  /**
+   * Give the log back to its service when the service lost it (answers `LOG_NOT_FOUND`: its store
+   * was lost or the log deleted) but kept its sequencer identity: push the history this device
+   * verified (`restoreLog`; this device must hold it whole, `canRestoreHost`, and be an admin of
+   * the log), then store this device's own lockboxes again (for every group epoch key it holds).
+   * The service does not get back what the history does not carry: other members' lockboxes (an
+   * admitter seals them again), subscriptions, exported views, checkpoint claims and content.
+   * Statements the service signed after this device's last sync are lost with it, so restore from
+   * the replica that synced last. A service that holds the log answers `restored: false`.
+   */
+  async restoreHost(): Promise<{ readonly restored: boolean; readonly statements: number; readonly entries: number; readonly lockboxes: number }> {
+    const host = this.host
+    if (host === null) throw new Error('SESSION_NO_HOST')
+    try {
+      await host.genesisOf(this.logId)
+      return { restored: false, statements: 0, entries: 0, lockboxes: 0 }
+    } catch (err) {
+      if (!errorMessage(err).startsWith('LOG_NOT_FOUND')) throw err
+    }
+    const why = this.#unrestorable()
+    if (why !== null) throw new Error(`RESTORE_HISTORY_INCOMPLETE: ${why}`)
+    const store = this.#store!
+    await store.flush()
+    const tips = new Map([...this.#chainTips].map(([domain, tip]) => [domain, tip.height]))
+    const history: LogHistorySource = {
+      genesis: this.#genesis!,
+      takeovers: this.#takeovers,
+      tipHeight: domain => tips.get(domain) ?? -1,
+      statements: async (domain, fromHeight, toHeight) => {
+        const got = await store.historyStatements(domain, fromHeight, toHeight)
+        const missing = got.indexOf(null)
+        if (missing >= 0) throw new Error(`RESTORE_HISTORY_MISSING:${domain}@${fromHeight + missing}`)
+        return got as DomainSettlementStatement[]
+      },
+      entries: (domain, fromPosition, toPosition) => store.historyEntries(domain, fromPosition, toPosition),
+    }
+    await this.#syncClock()
+    const res = await this.#withHostClock(() => restoreLog({ service: host, history, signer: this.identity, now: () => this.#hostNow() }))
+    // This device's own lockboxes, for every epoch key it holds that the log lists
+    const registers = this.#authorityView?.latest().registers
+    const lockboxes: GroupLockbox[] = []
+    for (const [group, byEpoch] of this.#groupKeys) {
+      const commitments = registers?.groups.get(group)?.commitments
+      for (const [epoch, key] of byEpoch) {
+        if (commitments?.get(epoch) !== epochKeyCommitment(key)) continue
+        const pseudonymSeed = this.#pseudonymSeeds.get(`${group}@${epoch}`)
+        lockboxes.push(await sealGroupLockbox({
+          logId: this.logId,
+          group,
+          epoch,
+          epochKey: key,
+          recipientPublicKeyHex: this.identity.publicKeyHex,
+          recipientWrapPublicKey: this.identity.wrapPublicKey,
+          ...(pseudonymSeed !== undefined ? { pseudonymSeed } : {}),
+        }))
+      }
+    }
+    for (let i = 0; i < lockboxes.length; i += 64) await this.storeLockboxes(lockboxes.slice(i, i + 64))
+    return { restored: true, statements: res.statements, entries: res.entries, lockboxes: lockboxes.length }
   }
 
   /** Settle authority assertions signed by this session's identity, then fold them in. */
@@ -6470,7 +7128,10 @@ export class LogSession {
             retried = !progressed
             continue
           }
-          if (pulled.more !== true || page.reached === cursor) break
+          if (pulled.more !== true || page.reached === cursor) {
+            if (pulled.more !== true) await this.#linkEmptyTail(dName, pulled.tipHeight, pulled.takeovers)
+            break
+          }
         }
       } catch (err) {
         if (err instanceof Error && (err.message.startsWith('PULL_UNAUTHORIZED') || err.message.startsWith('PULL_STATEMENT_INVALID'))) {
