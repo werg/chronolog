@@ -19,12 +19,14 @@ export type ChronologBuiltinName =
   | 'chronolog:cas'
   | 'chronolog:sqlite'
   | 'chronolog:wasm'
+  | 'chronolog:pages'
 
 const ALLOWED_BUILTINS = new Set<string>([
   'chronolog:crypto',
   'chronolog:cas',
   'chronolog:sqlite',
   'chronolog:wasm',
+  'chronolog:pages',
 ])
 
 export type ChronologPackageRuntime = 'esm-quickjs' | 'wasm-pure' | 'hybrid'

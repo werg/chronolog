@@ -1408,6 +1408,7 @@ export const DEFAULT_RUNTIME_MANIFEST: RuntimeManifest = Object.freeze({
     'chronolog:cas': 'cas@1',
     'chronolog:sqlite': 'sqlite-cas@1#sha256-4efd11cfeee830f3775b7010d10022325644d6499daa663bcfa1c5505a12e3c1',
     'chronolog:wasm': 'wasm@1',
+    'chronolog:pages': 'pages@1',
   }),
 })
 

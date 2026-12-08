@@ -33,6 +33,8 @@ import {
 } from '@chronolog/protocol'
 import {
   casRef,
+  diffMerklePageRoots,
+  MerklePageFile,
   parseCasRef,
   readBlobDagSync,
   resolvePackageRelativePath,
@@ -41,7 +43,9 @@ import {
   type CasPartition,
   type ChronologBuiltinName,
   type ChronologPackageNode,
-  type ContentAddressedStore, CasMissingNodeError
+  type ContentAddressedStore,
+  type MerklePageSize,
+  CasMissingNodeError,
 } from '@chronolog/records'
 import {
   FuelExhaustedError,
@@ -478,6 +482,30 @@ export function openDb(dbRoot = null) {
 }
 `
 
+const PAGES_MODULE_SHIM = `
+const _h = globalThis.__chronologHost;
+const _pagesOpen = _h.pagesOpen, _pagesSize = _h.pagesSize, _pagesRead = _h.pagesRead, _pagesWrite = _h.pagesWrite, _pagesTruncate = _h.pagesTruncate, _pagesCommit = _h.pagesCommit, _pagesClose = _h.pagesClose, _pagesDiff = _h.pagesDiff;
+const _parse = JSON.parse, _stringify = JSON.stringify;
+delete _h.pagesOpen; delete _h.pagesSize; delete _h.pagesRead; delete _h.pagesWrite; delete _h.pagesTruncate; delete _h.pagesCommit; delete _h.pagesClose; delete _h.pagesDiff;
+export function open(root = null, options = {}) {
+  const handleId = _pagesOpen(root, _stringify(options ?? {}));
+  return {
+    size() { return _pagesSize(handleId); },
+    read(offset, length) { return _parse(_pagesRead(handleId, Number(offset), Number(length))); },
+    write(offset, bytes) {
+      const encoded = typeof bytes === 'string' ? bytes : Array.from(bytes);
+      _pagesWrite(handleId, Number(offset), _stringify(encoded));
+    },
+    truncate(size) { _pagesTruncate(handleId, Number(size)); },
+    commit() { return _pagesCommit(handleId); },
+    close() { _pagesClose(handleId); },
+  };
+}
+export function diffRoots(fromRoot, toRoot) {
+  return _parse(_pagesDiff(fromRoot ?? null, toRoot ?? null));
+}
+`
+
 /**
  * Determinism prelude, evaluated first in every fresh context (before any module body). Its
  * completion value hands the host the intrinsics and two tiny helpers it needs, so the per-call
@@ -585,7 +613,7 @@ function entryModuleSource(moduleSpecifier: string, exportName: string): string 
 /** `ctx.mount(name)` body of the former in-VM stub; compiled lazily on first use only. */
 const MOUNT_HELPER_SOURCE = `(m, name) => m && typeof m === 'object' && m.mounts && Object.prototype.hasOwnProperty.call(m.mounts, String(name)) ? m.mounts[String(name)] : null`
 
-type HostBuiltin = 'chronolog:crypto' | 'chronolog:cas' | 'chronolog:wasm' | 'chronolog:sqlite'
+type HostBuiltin = 'chronolog:crypto' | 'chronolog:cas' | 'chronolog:wasm' | 'chronolog:sqlite' | 'chronolog:pages'
 
 /** `ctx` members implemented by host functions, in the prelude's `makeCtx` argument order. */
 const CTX_MEMBER_NAMES = ['keyExposures', 'observe', 'topic', 'query', 'can', 'mount', 'mountQuery', 'opOutcome', 'topicLastOpId', 'authorLastOpId', 'authorLastOpTime', 'effectId', 'importLocalView'] as const
@@ -637,6 +665,7 @@ const HOST_BUILTIN_FUNCTIONS: Readonly<Record<HostBuiltin, readonly string[]>> =
   'chronolog:cas': ['casPut', 'casGet'],
   'chronolog:wasm': ['wasmInvoke', 'wasmInvokeJson'],
   'chronolog:sqlite': ['sqlOpen', 'sqlExec', 'sqlQuery', 'sqlValidateExpr', 'sqlCommit', 'sqlClose'],
+  'chronolog:pages': ['pagesOpen', 'pagesSize', 'pagesRead', 'pagesWrite', 'pagesTruncate', 'pagesCommit', 'pagesClose', 'pagesDiff'],
 }
 
 /** The `tx` argument as the reducer sees it (`payload` included), or null. */
@@ -1146,6 +1175,8 @@ export class QuickJsSandbox {
     let phase1Dirty = false
     let openDbs: Map<number, SqliteDbHandle> | null = null
     let nextDbId = 1
+    let openPageFiles: Map<number, { readonly file: MerklePageFile; readonly readOnly: boolean }> | null = null
+    let nextPageFileId = 1
     let interruption: MissingDependencyError | UnsupportedReducerRuntimeError | null = null
     const latchInterruption = (error: unknown): void => {
       if (error instanceof MissingDependencyError || error instanceof UnsupportedReducerRuntimeError) interruption ??= error
@@ -1289,6 +1320,13 @@ export class QuickJsSandbox {
             }
             installHost('chronolog:sqlite')
             return SQLITE_MODULE_SHIM
+          }
+          if (moduleName === 'chronolog:pages') {
+            if (!Object.hasOwn(input.builtins, 'chronolog:pages')) {
+              return { error: new Error('BUILTIN_NOT_ENABLED:chronolog:pages') }
+            }
+            installHost('chronolog:pages')
+            return PAGES_MODULE_SHIM
           }
           if (moduleName === ENTRY_MODULE_NAME) return entryModuleSource(input.moduleSpecifier, input.exportName)
           if (moduleName.startsWith('pkg:')) {
@@ -1839,6 +1877,100 @@ export class QuickJsSandbox {
               if (db !== undefined) { db.close(); openDbs!.delete(id) }
             })
           }
+          if (builtin === 'chronolog:pages') {
+            if ((registeredBuiltins & 16) !== 0) return
+            registeredBuiltins |= 16
+            bindFn('pagesOpen', (rootH, optsJsonH) => {
+              const rawRoot = exactDump(rootH)
+              if (rawRoot !== null && rawRoot !== undefined && typeof rawRoot !== 'string') {
+                throw new Error('PAGES_ROOT_INVALID')
+              }
+              const rootHash = typeof rawRoot === 'string' ? (tryParseCasRef(rawRoot) ?? rawRoot) : null
+              const opts = JSON.parse(exactString(optsJsonH)) as { pageSize?: number; readOnly?: boolean }
+              const pageSize = (opts.pageSize ?? 4096) as MerklePageSize
+              const readOnly = input.readOnly || opts.readOnly === true
+              const file = new MerklePageFile({
+                dbRoot: rootHash,
+                cas: input.cas,
+                partition: writePartition,
+                readPartition,
+                pageSize,
+                onMissingCas: (hash, parent) => tripMissing(hash, 'cas', parent),
+              })
+              const id = nextPageFileId++
+              openPageFiles ??= new Map()
+              openPageFiles.set(id, { file, readOnly })
+              return ctx.newNumber(id)
+            })
+            bindFn('pagesSize', (idH) => {
+              const entry = openPageFiles?.get(ctx.getNumber(idH))
+              if (entry === undefined) throw new Error('PAGES_HANDLE_CLOSED')
+              return ctx.newNumber(entry.file.byteLength)
+            })
+            bindFn('pagesRead', (idH, offsetH, lengthH) => {
+              const entry = openPageFiles?.get(ctx.getNumber(idH))
+              if (entry === undefined) throw new Error('PAGES_HANDLE_CLOSED')
+              const offset = ctx.getNumber(offsetH)
+              const length = ctx.getNumber(lengthH)
+              if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(length) || length < 0) {
+                throw new Error('PAGES_READ_RANGE_INVALID')
+              }
+              const logicalPages = length === 0 ? 0 : Math.ceil(length / entry.file.pageSize)
+              fuel.chargeResource('pageReads', logicalPages, hostBytesFuel(length))
+              const out = entry.file.readRange(offset, length)
+              return ctx.newString(JSON.stringify(Array.from(out)))
+            })
+            bindFn('pagesWrite', (idH, offsetH, bytesJsonH) => {
+              const entry = openPageFiles?.get(ctx.getNumber(idH))
+              if (entry === undefined) throw new Error('PAGES_HANDLE_CLOSED')
+              if (entry.readOnly) throw new Error('PAGES_READ_ONLY')
+              const offset = ctx.getNumber(offsetH)
+              const raw = JSON.parse(exactString(bytesJsonH)) as string | number[]
+              const bytes = typeof raw === 'string'
+                ? utf8(raw)
+                : Array.isArray(raw)
+                  ? Uint8Array.from(raw)
+                  : (() => { throw new Error('PAGES_WRITE_BYTES_INVALID') })()
+              const logicalPages = bytes.byteLength === 0 ? 0 : Math.ceil(bytes.byteLength / entry.file.pageSize)
+              fuel.chargeResource('pageWrites', logicalPages, hostBytesFuel(bytes.byteLength))
+              entry.file.writeRange(offset, bytes)
+            })
+            bindFn('pagesTruncate', (idH, sizeH) => {
+              const entry = openPageFiles?.get(ctx.getNumber(idH))
+              if (entry === undefined) throw new Error('PAGES_HANDLE_CLOSED')
+              if (entry.readOnly) throw new Error('PAGES_READ_ONLY')
+              fuel.chargeResource('pageWrites', 1, HOST_CALL_FUEL)
+              entry.file.truncate(ctx.getNumber(sizeH))
+            })
+            bindFn('pagesCommit', (idH) => {
+              const entry = openPageFiles?.get(ctx.getNumber(idH))
+              if (entry === undefined) throw new Error('PAGES_HANDLE_CLOSED')
+              if (entry.readOnly) throw new Error('PAGES_READ_ONLY')
+              fuel.chargeResource('pageWrites', 1, HOST_CALL_FUEL)
+              return ctx.newString(casRef(entry.file.commit()))
+            })
+            bindFn('pagesClose', (idH) => {
+              openPageFiles?.delete(ctx.getNumber(idH))
+            })
+            bindFn('pagesDiff', (fromH, toH) => {
+              const rawFrom = exactDump(fromH)
+              const rawTo = exactDump(toH)
+              const fromHash = typeof rawFrom === 'string' ? (tryParseCasRef(rawFrom) ?? rawFrom) : null
+              const toHash = typeof rawTo === 'string' ? (tryParseCasRef(rawTo) ?? rawTo) : null
+              fuel.chargeResource('pageReads', 1, HOST_CALL_FUEL)
+              try {
+                const diff = diffMerklePageRoots(input.cas, fromHash, toHash, readPartition)
+                return ctx.newString(JSON.stringify(diff))
+              } catch (err) {
+                if (err instanceof Error && (err.message.startsWith('MERKLE_PAGE_MISSING_ROOT:') || err.message.startsWith('MERKLE_PAGE_MISSING_NODE:'))) {
+                  const h = err.message.split(':')[1]!
+                  tripMissing(h, 'cas')
+                  return ctx.undefined
+                }
+                throw err
+              }
+            })
+          }
         }
         installHost = (builtin) => {
           if (installed !== null && installed.has(builtin)) return
@@ -2246,6 +2378,8 @@ export class QuickJsSandbox {
           for (const db of dbs.values()) { try { db.close() } catch { /* ignore */ } }
           dbs.clear()
         }
+        const pfs = openPageFiles as Map<number, { readonly file: MerklePageFile; readonly readOnly: boolean }> | null
+        if (pfs !== null) pfs.clear()
         // An image slot's memory is overwritten by the next restore; nothing in it is freed.
         if (!stack.corrupted && slot === undefined) {
           for (let i = owned.length - 1; i >= 0; i--) { const h = owned[i]!; if (h.alive) h.dispose() }

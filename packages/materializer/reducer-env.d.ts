@@ -69,6 +69,32 @@ declare module 'chronolog:sqlite' {
   export function openDb(dbRoot?: string | null): SqliteDb
 }
 
+declare module 'chronolog:pages' {
+  export interface MerklePagesOpenOptions {
+    readonly pageSize?: 4096 | 16384 | 65536
+    readonly readOnly?: boolean
+  }
+  export interface MerklePagesDiff {
+    readonly pageSize: 4096 | 16384 | 65536
+    readonly baseByteLength: number
+    readonly nextByteLength: number
+    readonly addedPages: readonly number[]
+    readonly removedPages: readonly number[]
+    readonly modifiedPages: readonly number[]
+    readonly totalChangedPages: number
+  }
+  export interface MerklePageFileHandle {
+    size(): number
+    read(offset: number, length: number): readonly number[]
+    write(offset: number, bytes: string | readonly number[] | Uint8Array): void
+    truncate(size: number): void
+    commit(): string
+    close(): void
+  }
+  export function open(root?: string | null, options?: MerklePagesOpenOptions): MerklePageFileHandle
+  export function diffRoots(fromRoot: string | null, toRoot: string | null): MerklePagesDiff
+}
+
 declare module 'chronolog/reducer' {
   export interface InputSchema {
     readonly type?: 'string' | 'number' | 'integer' | 'boolean' | 'null' | 'object' | 'array'

@@ -2,7 +2,11 @@ import { bytesToHex, decodeUtf8, hexToBytes, sha256Sync, utf8 } from '@chronolog
 import { normalizeJsonValue, type JsonValue } from '@chronolog/protocol'
 import {
   validateCostSchedule,
+  type ChronologJet,
   type CostSchedule,
+  type HostCapabilityProfile,
+  type JetRegistry,
+  type MeteringPolicy,
   type UsageCounterKind,
   type UsageVector,
 } from '@chronolog/kernel'
@@ -247,6 +251,52 @@ export type WasmReducerInvocationResult =
 
 const ALLOWED_IMPORT_MODULE = 'chronolog'
 const ALLOWED_CHRONOLOG_IMPORTS = new Set(['sha256', 'cas_put', 'cas_get'])
+export const PAGES_IMPORT_MODULE = 'chronolog_pages'
+export const ALLOWED_PAGES_IMPORTS = new Set(['open', 'size', 'read', 'write', 'truncate', 'commit', 'close'])
+
+/**
+ * Enforce Chronolog's metering contract: Sovereign / Paranoid logs MUST run under `'bytecode'`
+ * metering; `'cooperative'` or `'none'` are permitted ONLY for explicitly cooperative / trusted logs.
+ */
+export function validateMeteringPolicy(metering: MeteringPolicy, sovereign: boolean): MeteringPolicy {
+  if (sovereign && metering !== 'bytecode') {
+    throw new Error(`METERING_POLICY_FORBIDDEN_SOVEREIGN:${metering}`)
+  }
+  return metering
+}
+
+/**
+ * Differential verification oracle for a `ChronologJet`: runs both the accelerated jet and the
+ * canonical reference executor over the exact same test inputs, comparing canonical JSON outputs.
+ * Any mismatch automatically quarantines the jet in `registry` (when provided) and returns `ok: false`.
+ */
+export async function verifyJetEquivalence<TInput, TContext, TOutput>(params: {
+  readonly jet: ChronologJet<TInput, TContext, TOutput>
+  readonly canonical: (input: TInput, ctx: TContext) => TOutput | Promise<TOutput>
+  readonly inputs: readonly { readonly input: TInput; readonly ctx: TContext }[]
+  readonly registry?: JetRegistry
+}): Promise<{
+  readonly ok: boolean
+  readonly checked: number
+  readonly mismatchIndex?: number
+  readonly reason?: string
+}> {
+  for (let i = 0; i < params.inputs.length; i++) {
+    const { input, ctx } = params.inputs[i]!
+    const [jetOut, canonicalOut] = await Promise.all([
+      Promise.resolve(params.jet.invoke(input, ctx)),
+      Promise.resolve(params.canonical(input, ctx)),
+    ])
+    const jetJson = JSON.stringify(jetOut)
+    const canonicalJson = JSON.stringify(canonicalOut)
+    if (jetJson !== canonicalJson) {
+      const reason = `JET_EQUIVALENCE_MISMATCH:index=${i}`
+      params.registry?.quarantine(params.jet.jetId, reason)
+      return { ok: false, checked: i + 1, mismatchIndex: i, reason }
+    }
+  }
+  return { ok: true, checked: params.inputs.length }
+}
 /** Export name of the injected fuel counter global (reserved; user modules may not export it). */
 export const WASM_FUEL_GLOBAL_EXPORT = '__chronolog_fuel'
 /** Export name of the injected call-depth counter global (reserved). */
@@ -608,14 +658,17 @@ export interface InstrumentedWasm {
  * `WasmModuleRejectedError` for anything outside the profile.
  */
 export interface InstrumentWasmOptions {
-  /** Allow `wasi_snapshot_preview1` function imports (for `wasi-cas-v1` derivations). */
+  /** Allow `wasi_snapshot_preview1` function imports (for `wasi-cas-v1` / `wasi-proc-v1`). */
   readonly allowWasiImports?: boolean
+  /** Allow `chronolog_pages` Merkle-paged file host imports. */
+  readonly allowPagesImports?: boolean
   /** Require an explicit memory maximum in the WASM memory section (default: true). */
   readonly requireMemoryMax?: boolean
 }
 
 export function instrumentWasmModule(bytes: Uint8Array, options: InstrumentWasmOptions = {}): InstrumentedWasm {
   const allowWasiImports = options.allowWasiImports === true
+  const allowPagesImports = options.allowPagesImports === true
   const requireMemoryMax = options.requireMemoryMax !== false
   if (bytes.byteLength < 8 || bytes[0] !== 0x00 || bytes[1] !== 0x61 || bytes[2] !== 0x73 || bytes[3] !== 0x6d) {
     throw new WasmModuleRejectedError('bad_magic')
@@ -668,7 +721,8 @@ export function instrumentWasmModule(bytes: Uint8Array, options: InstrumentWasmO
         const kind = s.byte()
         const allowedChronolog = mod === ALLOWED_IMPORT_MODULE && kind === 0x00 && ALLOWED_CHRONOLOG_IMPORTS.has(field)
         const allowedWasi = allowWasiImports && mod === 'wasi_snapshot_preview1' && kind === 0x00
-        if (!allowedChronolog && !allowedWasi) {
+        const allowedPages = allowPagesImports && mod === PAGES_IMPORT_MODULE && kind === 0x00 && ALLOWED_PAGES_IMPORTS.has(field)
+        if (!allowedChronolog && !allowedWasi && !allowedPages) {
           throw new WasmModuleRejectedError(`import_forbidden:${mod}.${field}`)
         }
         funcTypes.push(s.u32())
@@ -811,12 +865,28 @@ export function instrumentWasmModule(bytes: Uint8Array, options: InstrumentWasmO
  * - Strictly rejects any non-'chronolog' host imports (zero WASI, clock, network, or host FS).
  * - Instantiates fresh linear memory per invocation with memory & mandatory fuel enforcement.
  */
+export interface WasmSandboxOptions {
+  readonly maxCachedModules?: number
+  /** Optional conforming JetRegistry for accelerated execution (bypassed when `auditMode: true`). */
+  readonly jetRegistry?: JetRegistry
+  /** When true, always execute canonical WASM and never dispatch through `jetRegistry`. */
+  readonly auditMode?: boolean
+  /** Optional host capability profile for diagnostics and jet selection. */
+  readonly hostCapabilities?: HostCapabilityProfile
+}
+
 export class WasmSandbox {
   readonly #moduleCache = new Map<string, CompiledWasmEntry>()
   readonly #maxCachedModules: number
+  readonly #jetRegistry: JetRegistry | undefined
+  readonly #auditMode: boolean
+  readonly hostCapabilities: HostCapabilityProfile | undefined
 
-  constructor(options: { readonly maxCachedModules?: number } = {}) {
+  constructor(options: WasmSandboxOptions = {}) {
     this.#maxCachedModules = options.maxCachedModules ?? 128
+    this.#jetRegistry = options.jetRegistry
+    this.#auditMode = options.auditMode === true
+    this.hostCapabilities = options.hostCapabilities
   }
 
   get cachedModuleCount(): number {
@@ -970,6 +1040,15 @@ export class WasmSandbox {
     args: readonly number[],
     host: WasmCallHostContext,
   ): number {
+    if (!this.#auditMode && this.#jetRegistry !== undefined) {
+      const jet = this.#jetRegistry.resolve(wasmHash, { profileId: 'wasm-pure', disableJets: this.#auditMode })
+      if (jet !== null) {
+        const res = jet.invoke({ exportName, args }, host)
+        if (typeof res === 'number' && Number.isFinite(res)) {
+          return Object.is(res, -0) ? 0 : res
+        }
+      }
+    }
     const { instance, metered } = this.#instantiate(wasmHash, host)
     const fn = instance.exports[exportName]
     if (typeof fn !== 'function') throw new Error(`WASM_EXPORT_NOT_FOUND:${exportName}`)

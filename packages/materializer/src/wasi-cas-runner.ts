@@ -1,20 +1,34 @@
-import { utf8 } from '@chronolog/canonical'
+import { bytesToHex, concatBytes, sha256Sync, utf8 } from '@chronolog/canonical'
+import type { HostCapabilityProfile, JetRegistry, MeteringPolicy, UsageVector } from '@chronolog/kernel'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import {
   casRef,
   decodePackageNode,
   decodeTreeNode,
+  MerklePageFile,
   normalizePosixPath,
   parseCasRef,
   putBlobDag,
   putTreeDag,
   readBlobDag,
+  tryParseCasRef,
   type CasPartition,
   type ChronologDerivationNode,
   type ContentAddressedStore,
+  type MerklePageSize,
 } from '@chronolog/records'
 import type { WasiDerivationRunner } from './derivation.js'
-import { instrumentWasmModule, WASM_DEPTH_GLOBAL_EXPORT, WASM_FUEL_GLOBAL_EXPORT } from './wasm-sandbox.js'
+import {
+  ALLOWED_PAGES_IMPORTS,
+  FuelMeter,
+  HOST_CALL_FUEL,
+  hostBytesFuel,
+  instrumentWasmModule,
+  PAGES_IMPORT_MODULE,
+  validateMeteringPolicy,
+  WASM_DEPTH_GLOBAL_EXPORT,
+  WASM_FUEL_GLOBAL_EXPORT,
+} from './wasm-sandbox.js'
 
 const ERRNO_SUCCESS = 0
 const ERRNO_BADF = 8
@@ -417,5 +431,528 @@ export function createWasiCasRunner(options: WasiCasRunnerOptions = {}): WasiDer
     }
     const tree = await putTreeDag(cas, filesRecord, partition)
     return tree.ref
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Consolidated `wasi-proc-v1` capability-profiled process runner
+// ---------------------------------------------------------------------------
+
+/** Deterministic SHA-256 CTR PRNG seeded ONLY by semantic `intentId` (never `factId` or evidence). */
+function createIntentRng(intentId: string): (out: Uint8Array) => void {
+  const seed = sha256Sync(utf8(`chronolog/wasi-proc-v1/rng:${intentId}`))
+  let counter = 0n
+  let buf: Uint8Array = new Uint8Array(0)
+  let pos = 0
+  return (out: Uint8Array): void => {
+    let written = 0
+    while (written < out.length) {
+      if (pos >= buf.length) {
+        const ctr = new Uint8Array(8)
+        new DataView(ctr.buffer).setBigUint64(0, counter++, true)
+        buf = sha256Sync(concatBytes(seed, ctr))
+        pos = 0
+      }
+      const take = Math.min(out.length - written, buf.length - pos)
+      out.set(buf.subarray(pos, pos + take), written)
+      pos += take
+      written += take
+    }
+  }
+}
+
+export interface WasiProcessOptions {
+  /** Raw `.wasm` bytes (or provide `precompiledModule` for static hosts like workerd). */
+  readonly wasmBytes?: Uint8Array
+  readonly precompiledModule?: WebAssembly.Module
+  /** Canonical program hash (used for `JetRegistry` lookup & caching; computed from `wasmBytes` if omitted). */
+  readonly programHash?: string
+  /** Semantic invocation identity (independent of signatures/evidence); seeds deterministic `random_get`. */
+  readonly intentId: string
+  /** Logical timestamp in milliseconds exposed via `clock_time_get` (nanoseconds). */
+  readonly authorTimestampMs: number
+  readonly args?: readonly string[]
+  readonly env?: Readonly<Record<string, string>>
+  readonly stdin?: Uint8Array
+  /** Initial writable virtual filesystem files (POSIX relative paths, e.g. `work/in.txt`). */
+  readonly files?: Readonly<Record<string, Uint8Array>>
+  /** Optional CAS for `chronolog_pages` host imports (`MerklePageFile`). */
+  readonly cas?: ContentAddressedStore
+  readonly casPartition?: CasPartition
+  /** Initial `chronolog_pages` roots exposed by handle slot index (optional). */
+  readonly pageRoots?: readonly (string | null)[]
+  readonly maxMemoryBytes?: number
+  readonly maxFuel?: number
+  /** Metering policy (`'bytecode'` mandatory when `sovereign: true`; `'cooperative'`/`'none'` for cooperative logs). */
+  readonly metering?: MeteringPolicy
+  /** When true (default), strictly requires `metering: 'bytecode'`. */
+  readonly sovereign?: boolean
+  /** Optional local wall-clock watchdog (milliseconds) for cooperative/unmetered execution. */
+  readonly maxWallMs?: number
+  readonly jetRegistry?: JetRegistry
+  readonly auditMode?: boolean
+  readonly hostCapabilities?: HostCapabilityProfile
+}
+
+export interface WasiProcessResult {
+  readonly exitCode: number
+  readonly stdout: Uint8Array
+  readonly stderr: Uint8Array
+  readonly files: Readonly<Record<string, Uint8Array>>
+  /** Final committed `chronolog_pages` roots keyed by handle ID opened during execution. */
+  readonly committedPageRoots: Readonly<Record<number, string>>
+  readonly usage: UsageVector
+  readonly viaJet: boolean
+}
+
+/**
+ * Compile a `wasi-proc-v1` WASM module under the requested metering policy, validating that
+ * imports are strictly restricted to `wasi_snapshot_preview1` and `chronolog_pages`.
+ */
+export async function compileWasiProcessModule(
+  wasmBytes: Uint8Array,
+  options: { readonly metering?: MeteringPolicy; readonly sovereign?: boolean } = {},
+): Promise<WebAssembly.Module> {
+  const metering = validateMeteringPolicy(options.metering ?? 'bytecode', options.sovereign ?? true)
+  const compileBytes = metering === 'bytecode'
+    ? instrumentWasmModule(wasmBytes, { allowWasiImports: true, allowPagesImports: true, requireMemoryMax: false }).bytes
+    : wasmBytes
+  const mod = await WebAssembly.compile(compileBytes.slice())
+  for (const imp of WebAssembly.Module.imports(mod)) {
+    const okWasi = imp.module === 'wasi_snapshot_preview1'
+    const okPages = imp.module === PAGES_IMPORT_MODULE && ALLOWED_PAGES_IMPORTS.has(imp.name)
+    if (!okWasi && !okPages) {
+      throw new Error(`WASI_DISALLOWED_HOST_IMPORT:${imp.module}.${imp.name}`)
+    }
+  }
+  return mod
+}
+
+/**
+ * Execute a deterministic `wasi-proc-v1` process over a capability-scoped VFS and optional
+ * `chronolog_pages` Merkle-paged files. Shares the exact WASI syscall semantics with
+ * `wasi-cas-v1` while adding `authorTimestampMs` clock, `intentId`-seeded `random_get`,
+ * full `fd_seek`/`fd_tell`/writable VFS, opt-in metering, and `JetRegistry` dispatch.
+ */
+export async function runWasiProcess(options: WasiProcessOptions): Promise<WasiProcessResult> {
+  const sovereign = options.sovereign ?? true
+  const metering = validateMeteringPolicy(options.metering ?? 'bytecode', sovereign)
+  const maxMemoryBytes = options.maxMemoryBytes ?? 128 * 1024 * 1024
+  const maxFuel = options.maxFuel ?? 10_000_000
+  const programHash = options.programHash ?? (options.wasmBytes !== undefined ? bytesToHex(sha256Sync(options.wasmBytes)) : '')
+
+  if (options.auditMode !== true && options.jetRegistry !== undefined && programHash.length > 0) {
+    const jet = options.jetRegistry.resolve(programHash, { profileId: 'wasi-proc-v1', disableJets: false })
+    if (jet !== null) {
+      const res = await (jet.invoke(options, { hostCapabilities: options.hostCapabilities }) as WasiProcessResult | Promise<WasiProcessResult>)
+      return { ...res, viaJet: true }
+    }
+  }
+
+  let mod = options.precompiledModule
+  if (mod === undefined) {
+    if (options.wasmBytes === undefined) throw new Error('WASI_PROC_MODULE_MISSING')
+    mod = await compileWasiProcessModule(options.wasmBytes, { metering, sovereign })
+  } else {
+    if (metering === 'bytecode') {
+      const exportNames = new Set(WebAssembly.Module.exports(mod).map(e => e.name))
+      if (!exportNames.has(WASM_FUEL_GLOBAL_EXPORT) || !exportNames.has(WASM_DEPTH_GLOBAL_EXPORT)) {
+        throw new Error(`WASI_UNINSTRUMENTED_PRECOMPILED_MODULE:${programHash}`)
+      }
+    }
+    for (const imp of WebAssembly.Module.imports(mod)) {
+      const okWasi = imp.module === 'wasi_snapshot_preview1'
+      const okPages = imp.module === PAGES_IMPORT_MODULE && ALLOWED_PAGES_IMPORTS.has(imp.name)
+      if (!okWasi && !okPages) {
+        throw new Error(`WASI_DISALLOWED_HOST_IMPORT:${imp.module}.${imp.name}`)
+      }
+    }
+  }
+
+  const deadlineMs = options.maxWallMs !== undefined ? Date.now() + options.maxWallMs : Infinity
+  const fuel = new FuelMeter(maxFuel, { deadlineMs })
+  const nextRand = createIntentRng(options.intentId)
+  const vfs = new Map<string, Uint8Array>()
+  for (const [rawPath, data] of Object.entries(options.files ?? {})) {
+    vfs.set(normalizePosixPath(rawPath.replace(/^\/+/u, '')), data.slice())
+  }
+
+  const stdoutChunks: Uint8Array[] = []
+  const stderrChunks: Uint8Array[] = []
+  const stdinBytes = options.stdin ?? new Uint8Array(0)
+  const fds = new Map<number, VirtualFd>([
+    [0, { kind: 'stdio', path: '/dev/stdin', writable: false, offset: 0, data: stdinBytes }],
+    [1, { kind: 'stdio', path: '/dev/stdout', writable: true, offset: 0, data: new Uint8Array(0) }],
+    [2, { kind: 'stdio', path: '/dev/stderr', writable: true, offset: 0, data: new Uint8Array(0) }],
+    [3, { kind: 'preopen', path: '/', writable: true, offset: 0, data: new Uint8Array(0) }],
+  ])
+  let nextFd = 4
+  const memBox: { current: WebAssembly.Memory | null } = { current: null }
+  const memView = (): DataView => new DataView(memBox.current!.buffer)
+  const memU8 = (): Uint8Array => new Uint8Array(memBox.current!.buffer)
+
+  const argsList = (options.args ?? ['chronolog-proc']).map(a => utf8(`${a}\0`))
+  const envList = Object.entries(options.env ?? {})
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([k, v]) => utf8(`${k}=${v}\0`))
+
+  const resolvePath = (dirPath: string, rawRel: string): string | null => {
+    const cleaned = rawRel.replace(/^\/+/u, '')
+    const base = dirPath === '/' ? '' : dirPath.replace(/^\/+|\/+$/gu, '')
+    const joined = base.length > 0 ? `${base}/${cleaned}` : cleaned
+    try { return normalizePosixPath(joined) } catch { return null }
+  }
+
+  const dataOf = (entry: VirtualFd): Uint8Array => entry.kind === 'file' ? (vfs.get(entry.path) ?? new Uint8Array(0)) : entry.data
+  const timeNs = BigInt(Math.trunc(options.authorTimestampMs)) * 1_000_000n
+
+  const wasiImports = {
+    args_sizes_get(argcPtr: number, argvBufSizePtr: number): number {
+      const dv = memView()
+      dv.setUint32(argcPtr, argsList.length, true)
+      dv.setUint32(argvBufSizePtr, argsList.reduce((s, a) => s + a.byteLength, 0), true)
+      return ERRNO_SUCCESS
+    },
+    args_get(argvPtr: number, argvBufPtr: number): number {
+      const dv = memView(); const u8 = memU8()
+      let bufOff = argvBufPtr
+      for (let i = 0; i < argsList.length; i++) {
+        dv.setUint32(argvPtr + i * 4, bufOff, true)
+        u8.set(argsList[i]!, bufOff)
+        bufOff += argsList[i]!.byteLength
+      }
+      return ERRNO_SUCCESS
+    },
+    environ_sizes_get(countPtr: number, bufSizePtr: number): number {
+      const dv = memView()
+      dv.setUint32(countPtr, envList.length, true)
+      dv.setUint32(bufSizePtr, envList.reduce((s, e) => s + e.byteLength, 0), true)
+      return ERRNO_SUCCESS
+    },
+    environ_get(envPtr: number, envBufPtr: number): number {
+      const dv = memView(); const u8 = memU8()
+      let bufOff = envBufPtr
+      for (let i = 0; i < envList.length; i++) {
+        dv.setUint32(envPtr + i * 4, bufOff, true)
+        u8.set(envList[i]!, bufOff)
+        bufOff += envList[i]!.byteLength
+      }
+      return ERRNO_SUCCESS
+    },
+    clock_time_get(_id: number, _precision: bigint, timePtr: number): number {
+      memView().setBigUint64(timePtr, timeNs, true)
+      return ERRNO_SUCCESS
+    },
+    clock_res_get(_id: number, resPtr: number): number {
+      memView().setBigUint64(resPtr, 1_000_000n, true)
+      return ERRNO_SUCCESS
+    },
+    random_get(bufPtr: number, bufLen: number): number {
+      fuel.chargeResource('bytesHashed', bufLen, hostBytesFuel(bufLen))
+      nextRand(memU8().subarray(bufPtr, bufPtr + bufLen))
+      return ERRNO_SUCCESS
+    },
+    proc_exit(code: number): never {
+      throw new WasiExit(code)
+    },
+    fd_prestat_get(fd: number, bufPtr: number): number {
+      const entry = fds.get(fd)
+      if (entry === undefined || entry.kind !== 'preopen') return ERRNO_BADF
+      const dv = memView()
+      dv.setUint8(bufPtr, 0)
+      dv.setUint32(bufPtr + 4, utf8(entry.path).byteLength, true)
+      return ERRNO_SUCCESS
+    },
+    fd_prestat_dir_name(fd: number, pathPtr: number, pathLen: number): number {
+      const entry = fds.get(fd)
+      if (entry === undefined || entry.kind !== 'preopen') return ERRNO_BADF
+      const bytes = utf8(entry.path)
+      if (bytes.byteLength > pathLen) return ERRNO_INVAL
+      memU8().set(bytes, pathPtr)
+      return ERRNO_SUCCESS
+    },
+    path_open(
+      dirFd: number,
+      _dirFlags: number,
+      pathPtr: number,
+      pathLen: number,
+      oflags: number,
+      _rightsBase: bigint,
+      _rightsInheriting: bigint,
+      fdFlags: number,
+      outFdPtr: number,
+    ): number {
+      const dir = fds.get(dirFd)
+      if (dir === undefined || dir.kind !== 'preopen') return ERRNO_BADF
+      const rawPath = new TextDecoder().decode(memU8().subarray(pathPtr, pathPtr + pathLen))
+      const norm = resolvePath(dir.path, rawPath)
+      if (norm === null || norm.length === 0) return ERRNO_INVAL
+      const wantsCreate = (oflags & 1) !== 0
+      const wantsTrunc = (oflags & 8) !== 0
+      const existing = vfs.get(norm)
+      if (existing === undefined && !wantsCreate) return ERRNO_NOENT
+      if (wantsTrunc || existing === undefined) vfs.set(norm, new Uint8Array(0))
+      const fd = nextFd++
+      fds.set(fd, {
+        kind: 'file',
+        path: norm,
+        writable: true,
+        offset: 0,
+        append: (fdFlags & 1) !== 0,
+        data: new Uint8Array(0),
+      })
+      memView().setUint32(outFdPtr, fd, true)
+      return ERRNO_SUCCESS
+    },
+    fd_read(fd: number, iovsPtr: number, iovsLen: number, nreadPtr: number): number {
+      const entry = fds.get(fd)
+      if (entry === undefined || entry.kind === 'preopen') return ERRNO_BADF
+      const dv = memView(); const u8 = memU8()
+      let total = 0
+      for (let i = 0; i < iovsLen; i++) {
+        const ptr = dv.getUint32(iovsPtr + i * 8, true)
+        const len = dv.getUint32(iovsPtr + i * 8 + 4, true)
+        const data = dataOf(entry)
+        const avail = Math.max(0, data.byteLength - entry.offset)
+        const toRead = Math.min(len, avail)
+        if (toRead > 0) {
+          u8.set(data.subarray(entry.offset, entry.offset + toRead), ptr)
+          entry.offset += toRead
+          total += toRead
+        }
+      }
+      fuel.chargeResource('casBytes', total, hostBytesFuel(total))
+      dv.setUint32(nreadPtr, total, true)
+      return ERRNO_SUCCESS
+    },
+    fd_write(fd: number, iovsPtr: number, iovsLen: number, nwrittenPtr: number): number {
+      const entry = fds.get(fd)
+      if (entry === undefined || entry.kind === 'preopen') return ERRNO_BADF
+      if (!entry.writable) return ERRNO_ROFS
+      const dv = memView(); const u8 = memU8()
+      let total = 0
+      for (let i = 0; i < iovsLen; i++) {
+        const ptr = dv.getUint32(iovsPtr + i * 8, true)
+        const len = dv.getUint32(iovsPtr + i * 8 + 4, true)
+        const slice = u8.slice(ptr, ptr + len)
+        if (fd === 1) {
+          stdoutChunks.push(slice)
+        } else if (fd === 2) {
+          stderrChunks.push(slice)
+        } else {
+          const current = dataOf(entry)
+          const offset = entry.append === true ? current.length : entry.offset
+          const end = offset + slice.length
+          const data = end > current.length ? new Uint8Array(end) : current
+          if (data !== current) data.set(current)
+          data.set(slice, offset)
+          vfs.set(entry.path, data)
+          entry.offset = end
+        }
+        total += slice.length
+      }
+      fuel.chargeResource('casBytes', total, hostBytesFuel(total))
+      dv.setUint32(nwrittenPtr, total, true)
+      return ERRNO_SUCCESS
+    },
+    fd_seek(fd: number, offset: bigint, whence: number, newOffsetPtr: number): number {
+      const entry = fds.get(fd)
+      if (entry === undefined || entry.kind !== 'file') return ERRNO_BADF
+      const size = dataOf(entry).byteLength
+      let next: number
+      if (whence === 0) next = Number(offset)
+      else if (whence === 1) next = entry.offset + Number(offset)
+      else if (whence === 2) next = size + Number(offset)
+      else return ERRNO_INVAL
+      if (next < 0) return ERRNO_INVAL
+      entry.offset = next
+      memView().setBigUint64(newOffsetPtr, BigInt(next), true)
+      return ERRNO_SUCCESS
+    },
+    fd_tell(fd: number, offsetPtr: number): number {
+      const entry = fds.get(fd)
+      if (entry === undefined || entry.kind !== 'file') return ERRNO_BADF
+      memView().setBigUint64(offsetPtr, BigInt(entry.offset), true)
+      return ERRNO_SUCCESS
+    },
+    fd_fdstat_get(fd: number, statPtr: number): number {
+      const entry = fds.get(fd)
+      if (entry === undefined) return ERRNO_BADF
+      const dv = memView()
+      dv.setUint8(statPtr, entry.kind === 'preopen' ? FILETYPE_DIRECTORY : FILETYPE_REGULAR_FILE)
+      dv.setUint16(statPtr + 2, 0, true)
+      dv.setBigUint64(statPtr + 8, 0xffffffffffffffffn, true)
+      dv.setBigUint64(statPtr + 16, 0xffffffffffffffffn, true)
+      return ERRNO_SUCCESS
+    },
+    fd_filestat_get(fd: number, bufPtr: number): number {
+      const entry = fds.get(fd)
+      if (entry === undefined) return ERRNO_BADF
+      const dv = memView()
+      memU8().fill(0, bufPtr, bufPtr + 64)
+      dv.setBigUint64(bufPtr, 0n, true)
+      dv.setBigUint64(bufPtr + 8, BigInt(fd), true)
+      dv.setUint8(bufPtr + 16, entry.kind === 'preopen' ? FILETYPE_DIRECTORY : FILETYPE_REGULAR_FILE)
+      dv.setBigUint64(bufPtr + 24, 1n, true)
+      dv.setBigUint64(bufPtr + 32, entry.kind === 'file' ? BigInt(dataOf(entry).byteLength) : 0n, true)
+      dv.setBigUint64(bufPtr + 40, timeNs, true)
+      dv.setBigUint64(bufPtr + 48, timeNs, true)
+      dv.setBigUint64(bufPtr + 56, timeNs, true)
+      return ERRNO_SUCCESS
+    },
+    path_filestat_get(dirFd: number, _flags: number, pathPtr: number, pathLen: number, bufPtr: number): number {
+      const dir = fds.get(dirFd)
+      if (dir === undefined || dir.kind !== 'preopen') return ERRNO_BADF
+      const rawPath = new TextDecoder().decode(memU8().subarray(pathPtr, pathPtr + pathLen))
+      const norm = resolvePath(dir.path, rawPath)
+      if (norm === null) return ERRNO_INVAL
+      const data = vfs.get(norm)
+      if (data === undefined) return ERRNO_NOENT
+      const dv = memView()
+      memU8().fill(0, bufPtr, bufPtr + 64)
+      dv.setUint8(bufPtr + 16, FILETYPE_REGULAR_FILE)
+      dv.setBigUint64(bufPtr + 24, 1n, true)
+      dv.setBigUint64(bufPtr + 32, BigInt(data.byteLength), true)
+      dv.setBigUint64(bufPtr + 40, timeNs, true)
+      dv.setBigUint64(bufPtr + 48, timeNs, true)
+      dv.setBigUint64(bufPtr + 56, timeNs, true)
+      return ERRNO_SUCCESS
+    },
+    path_unlink_file(dirFd: number, pathPtr: number, pathLen: number): number {
+      const dir = fds.get(dirFd)
+      if (dir === undefined || dir.kind !== 'preopen') return ERRNO_BADF
+      const rawPath = new TextDecoder().decode(memU8().subarray(pathPtr, pathPtr + pathLen))
+      const norm = resolvePath(dir.path, rawPath)
+      if (norm === null) return ERRNO_INVAL
+      if (!vfs.delete(norm)) return ERRNO_NOENT
+      return ERRNO_SUCCESS
+    },
+    fd_close(fd: number): number {
+      if (fd <= 3 || !fds.has(fd)) return ERRNO_BADF
+      fds.delete(fd)
+      return ERRNO_SUCCESS
+    },
+    path_create_directory(): number { return ERRNO_SUCCESS },
+    poll_oneoff(): number { return ERRNO_NOSYS },
+  }
+
+  // Optional `chronolog_pages` WASM imports backed by `MerklePageFile` + CAS
+  const pageFiles = new Map<number, MerklePageFile>()
+  const committedPageRoots: Record<number, string> = {}
+  let nextPageHandle = 1
+  const casPartition: CasPartition = options.casPartition ?? 'public'
+  const pagesImports = {
+    open(slotIndex: number, pageSize: number): number {
+      if (options.cas === undefined) throw new Error('WASI_PAGES_CAS_REQUIRED')
+      const rawRoot = slotIndex >= 0 ? (options.pageRoots?.[slotIndex] ?? null) : null
+      const rootHash = rawRoot !== null ? (tryParseCasRef(rawRoot) ?? rawRoot) : null
+      const ps: MerklePageSize = pageSize === 16384 ? 16384 : pageSize === 65536 ? 65536 : 4096
+      const file = new MerklePageFile({
+        dbRoot: rootHash,
+        cas: options.cas,
+        partition: casPartition,
+        readPartition: casPartition === 'public' ? 'public' : 'any',
+        pageSize: ps,
+        onMissingCas: (h) => { throw new Error(`WASI_PAGES_MISSING_CAS:${h}`) },
+      })
+      const id = nextPageHandle++
+      pageFiles.set(id, file)
+      return id
+    },
+    size(handle: number): number {
+      const file = pageFiles.get(handle)
+      if (file === undefined) return -1
+      return file.byteLength
+    },
+    read(handle: number, offset: number, destPtr: number, length: number): number {
+      const file = pageFiles.get(handle)
+      if (file === undefined) return -1
+      const logicalPages = length <= 0 ? 0 : Math.ceil(length / file.pageSize)
+      fuel.chargeResource('pageReads', logicalPages, hostBytesFuel(length))
+      const dest = memU8().subarray(destPtr, destPtr + length)
+      return file.readInto(offset, dest) ? length : -1
+    },
+    write(handle: number, offset: number, srcPtr: number, length: number): number {
+      const file = pageFiles.get(handle)
+      if (file === undefined) return -1
+      const logicalPages = length <= 0 ? 0 : Math.ceil(length / file.pageSize)
+      fuel.chargeResource('pageWrites', logicalPages, hostBytesFuel(length))
+      const src = memU8().subarray(srcPtr, srcPtr + length)
+      file.writeFrom(offset, src)
+      return length
+    },
+    truncate(handle: number, size: number): number {
+      const file = pageFiles.get(handle)
+      if (file === undefined) return -1
+      fuel.chargeResource('pageWrites', 1, HOST_CALL_FUEL)
+      file.truncate(size)
+      return 0
+    },
+    commit(handle: number, outHashPtr: number): number {
+      const file = pageFiles.get(handle)
+      if (file === undefined) return -1
+      fuel.chargeResource('pageWrites', 1, HOST_CALL_FUEL)
+      const root = file.commit()
+      committedPageRoots[handle] = root
+      if (outHashPtr > 0) {
+        memU8().set(utf8(root), outHashPtr)
+      }
+      return root.length
+    },
+    close(handle: number): number {
+      return pageFiles.delete(handle) ? 0 : -1
+    },
+  }
+
+  const instance = await WebAssembly.instantiate(mod, {
+    wasi_snapshot_preview1: wasiImports,
+    [PAGES_IMPORT_MODULE]: pagesImports,
+  })
+  const exp = instance.exports
+  if (!(exp.memory instanceof WebAssembly.Memory)) throw new Error('WASI_MEMORY_EXPORT_REQUIRED')
+  if (exp.memory.buffer.byteLength > maxMemoryBytes) {
+    throw new Error(`WASI_MEMORY_LIMIT_EXCEEDED:${String(exp.memory.buffer.byteLength)}>${String(maxMemoryBytes)}`)
+  }
+  if (typeof exp._start !== 'function') throw new Error('WASI_START_EXPORT_REQUIRED')
+  memBox.current = exp.memory
+
+  const fuelGlobal = exp[WASM_FUEL_GLOBAL_EXPORT] instanceof WebAssembly.Global ? exp[WASM_FUEL_GLOBAL_EXPORT] : null
+  const depthGlobal = exp[WASM_DEPTH_GLOBAL_EXPORT] instanceof WebAssembly.Global ? exp[WASM_DEPTH_GLOBAL_EXPORT] : null
+  const startFuelBudget = BigInt(Math.max(1, maxFuel))
+  if (fuelGlobal !== null) fuelGlobal.value = startFuelBudget
+  if (depthGlobal !== null) depthGlobal.value = 0
+
+  let exitCode = 0
+  try {
+    ;(exp._start as () => void)()
+  } catch (err) {
+    if (err instanceof WasiExit) {
+      exitCode = err.code
+    } else if (fuelGlobal !== null && typeof fuelGlobal.value === 'bigint' && fuelGlobal.value <= 0n) {
+      throw new Error(`WASI_FUEL_EXHAUSTED:${String(maxFuel)}`, { cause: err })
+    } else {
+      throw err
+    }
+  }
+  if (fuelGlobal !== null && typeof fuelGlobal.value === 'bigint') {
+    const spent = Number(startFuelBudget - fuelGlobal.value)
+    if (spent > 0) fuel.chargeResource('wasmOps', spent, 0)
+  }
+  if (exp.memory.buffer.byteLength > maxMemoryBytes) {
+    throw new Error(`WASI_MEMORY_LIMIT_EXCEEDED:${String(exp.memory.buffer.byteLength)}>${String(maxMemoryBytes)}`)
+  }
+
+  const outFiles: Record<string, Uint8Array> = {}
+  for (const [k, v] of [...vfs.entries()].sort(([a], [b]) => a.localeCompare(b))) {
+    outFiles[k] = v
+  }
+  return {
+    exitCode,
+    stdout: concatBytes(...stdoutChunks),
+    stderr: concatBytes(...stderrChunks),
+    files: outFiles,
+    committedPageRoots,
+    usage: fuel.usage(),
+    viaJet: false,
   }
 }
