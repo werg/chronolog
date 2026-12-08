@@ -1529,7 +1529,7 @@ export class LogService {
 
   /**
    * Open a log from a genesis the creator built (`createLog`): its id must hash the genesis, its
-   * sequencer must be this service, and it must be fresh. The creator's signed authority facts and
+   * sequencer must be this service, and it must not be dated ahead of the service clock. The creator's signed authority facts and
    * their lockboxes settle with it, or the log is not opened. A fork may retain up to
    * `MAX_FORK_RETAINED_ROOTS` roots (its parent's state, or a clean fork's rebuilt state), so they
    * outlive the parent; naming a root that is not stored keeps nothing.
@@ -1546,8 +1546,11 @@ export class LogService {
     if (genesis.sequencerPublicKeyHex !== this.identity.publicKeyHex) {
       throw new Error('GENESIS_SEQUENCER_MISMATCH: the genesis names another sequencer')
     }
-    if (Math.abs(genesis.createdAtMs - this.#now()) > REQUEST_FRESHNESS_MS) {
-      throw new Error('GENESIS_STALE: the genesis was not created within the freshness window')
+    // A genesis may be built long before it is opened (offline, or a retried upload): its age
+    // grants nothing, since the creator's facts are judged at the service's time when they settle.
+    // Only a genesis dated ahead of this clock is refused, so the log's clock never starts there.
+    if (!Number.isSafeInteger(genesis.createdAtMs) || genesis.createdAtMs < 0 || genesis.createdAtMs > this.#now() + REQUEST_FRESHNESS_MS) {
+      throw new Error('GENESIS_FROM_FUTURE: the genesis is dated ahead of the service clock')
     }
     if (
       this.#logs.has(genesis.logId) ||
@@ -5009,7 +5012,7 @@ export class LogSession {
     let sent = 0
     const flush = async (last: boolean) => {
       if (batch.length === 0 && !last) return
-      await this.host!.putContent(this.#request('put_content', this.logId, { nodes: batch, roots: last ? [...roots] : [] }))
+      await this.#withHostClock(() => this.host!.putContent(this.#request('put_content', this.logId, { nodes: batch, roots: last ? [...roots] : [] })))
       sent += batch.length
       batch = []
       bytes = 0
@@ -5060,7 +5063,7 @@ export class LogSession {
   /** Relay a live signal through the log service to the log's other readers (or one, `to`). */
   async sendSignal(topic: string, payload: unknown, options: { readonly to?: string | null } = {}): Promise<{ readonly ring: string; readonly seq: number }> {
     if (!this.host) throw new Error('SESSION_NO_HOST')
-    return this.host.sendSignal(this.#request('signal', this.logId, { topic, payload, to: options.to ?? null }))
+    return this.#withHostClock(() => this.host!.sendSignal(this.#request('signal', this.logId, { topic, payload, to: options.to ?? null })))
   }
 
   /** A pushed signal stream when the service connection has one (see `LogServiceApi.watchSignals`). */
@@ -5074,13 +5077,13 @@ export class LogSession {
     signal: AbortSignal,
   ): Promise<void> {
     if (this.host?.watchSignals === undefined) return Promise.reject(new Error('SIGNAL_WATCH_UNAVAILABLE'))
-    return this.host.watchSignals(this.#request('signal_poll', this.logId, { ring: params.ring ?? null, after: params.after ?? 0 }), onSignals, signal)
+    return this.#withHostClock(() => this.host!.watchSignals!(this.#request('signal_poll', this.logId, { ring: params.ring ?? null, after: params.after ?? 0 }), onSignals, signal))
   }
 
   /** Signals relayed since `after` in `ring` (waiting up to `waitMs` for one). */
   async pollSignals(params: { readonly ring?: string | null; readonly after?: number; readonly waitMs?: number } = {}) {
     if (!this.host) throw new Error('SESSION_NO_HOST')
-    return this.host.pollSignals(this.#request('signal_poll', this.logId, { ring: params.ring ?? null, after: params.after ?? 0, waitMs: params.waitMs ?? 0 }))
+    return this.#withHostClock(() => this.host!.pollSignals(this.#request('signal_poll', this.logId, { ring: params.ring ?? null, after: params.after ?? 0, waitMs: params.waitMs ?? 0 })))
   }
 
   async fetchGroupKeys(): Promise<number> {
@@ -5142,7 +5145,7 @@ export class LogSession {
   async storeLockboxes(lockboxes: readonly GroupLockbox[]): Promise<void> {
     if (!this.host) throw new Error('SESSION_NO_HOST')
     if (lockboxes.length === 0) return
-    const res = await this.host.storeLockboxes(this.logId, this.#request('store_lockboxes', this.logId, { lockboxes }))
+    const res = await this.#withHostClock(() => this.host!.storeLockboxes(this.logId, this.#request('store_lockboxes', this.logId, { lockboxes })))
     if (!res.ok) throw new Error(`LOCKBOXES_REJECTED:${res.reason}`)
   }
 
@@ -5280,15 +5283,7 @@ export class LogSession {
         knownPositions,
       })
     }
-    let response: BootResponse
-    try {
-      response = await bootOnce()
-    } catch (err) {
-      // A device whose clock is off signs proofs the service finds stale: take its time and retry
-      if (!(err instanceof Error) || !err.message.startsWith('BOOT_AUTH_PROOF_STALE')) throw err
-      await this.#syncClock()
-      response = await bootOnce()
-    }
+    const response = await this.#withHostClock(bootOnce)
     this.#lastBootResponse = response
     if (Number.isFinite(response.nowMs)) this.#skewMs = response.nowMs - this.#now()
 
@@ -5465,6 +5460,21 @@ export class LogSession {
 
   #hostNow(): number {
     return this.#now() + this.#skewMs
+  }
+
+  /**
+   * Run a call that signs requests in the service's time. A device whose clock is off signs
+   * requests the service finds stale: then take the service's time once and run it again (it signs
+   * anew, with a fresh nonce). Every signed request to this session's service goes through here.
+   */
+  async #withHostClock<T>(call: () => Promise<T>): Promise<T> {
+    try {
+      return await call()
+    } catch (err) {
+      if (!(err instanceof Error) || !/\b(?:REQUEST_STALE|SIGNAL_REQUEST_STALE|BOOT_AUTH_PROOF_STALE)\b/u.test(err.message) || !this.host) throw err
+      await this.#syncClock()
+      return call()
+    }
   }
 
   /** Learn the service's clock (after a request was refused as stale). */
@@ -5802,26 +5812,14 @@ export class LogSession {
     await this.#pullAuthority()
     let pulledCount = 0
     for (const [dName] of this.#domainSpecs.entries()) {
-      let clockSynced = false
       let domainTouched = false
       try {
         // Page through what the domain gained since the cursor
         for (;;) {
           const cursor = this.#cursors.get(dName) ?? 0
-          let pulled: Awaited<ReturnType<LogServiceApi['pullAfter']>>
-          try {
-            pulled = await this.host.pullAfter(this.logId, dName, cursor, {
-              reader: this.#request('pull', this.logId, { domain: dName }),
-            })
-          } catch (err) {
-            // A wrong device clock makes its requests stale: take the service's time once and retry
-            if (!clockSynced && err instanceof Error && err.message.includes('REQUEST_STALE')) {
-              clockSynced = true
-              await this.#syncClock()
-              continue
-            }
-            throw err
-          }
+          const pulled = await this.#withHostClock(() => this.host!.pullAfter(this.logId, dName, cursor, {
+            reader: this.#request('pull', this.logId, { domain: dName }),
+          }))
           const settling = await this.#settlingStatements(dName, pulled.entries, pulled.statements, pulled.takeovers)
           const unsettled = pulled.entries.find(e => !settling.has(e.statementHeight))
           if (unsettled !== undefined) throw new Error(`PULL_STATEMENT_INVALID:${dName}@${unsettled.position}`)
@@ -6217,9 +6215,10 @@ export class LogSession {
 
     while (msg !== null && rounds < MAX_NEGENTROPY_ROUNDS) {
       rounds += 1
-      const hostRes = await this.host.reconcileUnsequenced(this.logId, domain, msg, {
+      const sent = msg
+      const hostRes = await this.#withHostClock(() => this.host!.reconcileUnsequenced(this.logId, domain, sent, {
         reader: this.#request('pull', this.logId, { domain }),
-      })
+      }))
       for (const id of hostRes.haveIds) needFromHost.add(id)
       for (const id of hostRes.needIds) hostNeeds.add(id)
       if (hostRes.nextMessage === null) {
@@ -6235,9 +6234,9 @@ export class LogSession {
     const missingEntries =
       needFromHost.size === 0
         ? []
-        : await this.host.getEntriesByFactIds(this.logId, domain, [...needFromHost], {
+        : await this.#withHostClock(() => this.host!.getEntriesByFactIds(this.logId, domain, [...needFromHost], {
             reader: this.#request('pull', this.logId, { domain }),
-          })
+          }))
     let downloaded = 0
     for (const entry of missingEntries) {
       if ((await this.#ingestStoredEntry(domain, entry, undefined, true)) === 'new') downloaded += 1
@@ -6263,9 +6262,9 @@ export class LogSession {
         : []
     const existing = this.#subscriptionsByGroup.get(params.group)
     if (existing !== undefined) {
-      await this.host.updateSubscriptionTags(
+      await this.#withHostClock(() => this.host!.updateSubscriptionTags(
         this.#request('update_subscription', this.logId, { subscriptionId: existing.subscriptionId, opaqueTags }),
-      )
+      ))
       this.#subscriptionsByGroup.set(params.group, {
         subscriptionId: existing.subscriptionId,
         selectors: [...params.selectors],
@@ -6280,13 +6279,13 @@ export class LogSession {
         layer1Wakeups: params.layer1Wakeups ?? existing.layer1Wakeups,
       }
     }
-    const sub = await this.host.registerSubscription(
+    const sub = await this.#withHostClock(() => this.host!.registerSubscription(
       this.#request('subscribe', this.logId, {
         group: params.group,
         opaqueTags,
         ...(params.layer1Wakeups !== undefined ? { layer1Wakeups: params.layer1Wakeups } : {}),
       }),
-    )
+    ))
     this.#subscriptionsByGroup.set(params.group, {
       subscriptionId: sub.subscriptionId,
       selectors: [...params.selectors],
@@ -6306,7 +6305,7 @@ export class LogSession {
    */
   async pollAndVerifyNotices(options?: { readonly domain?: string; readonly confirmExisting?: boolean }): Promise<ProcessedNoticeReport> {
     if (!this.host) throw new Error('SESSION_NO_HOST')
-    const notices = await this.host.deliverNotices(this.#request('deliver_notices', this.logId, { consume: true }))
+    const notices = await this.#withHostClock(() => this.host!.deliverNotices(this.#request('deliver_notices', this.logId, { consume: true })))
     const targetDomain = options?.domain ?? [...this.#domainSpecs.keys()][0]!
 
     let epochRotationsHandled = 0
@@ -6324,12 +6323,12 @@ export class LogSession {
             if (subMeta && this.trustAxes.metadata !== 'hardened') {
               const notifyKey = deriveNotifyKey(newKey, notice.group, notice.newEpoch)
               const refreshedTags = subMeta.selectors.map(s => computeOpaqueNoticeTag(notifyKey, s))
-              await this.host.updateSubscriptionTags(
+              await this.#withHostClock(() => this.host!.updateSubscriptionTags(
                 this.#request('update_subscription', this.logId, {
                   subscriptionId: subMeta.subscriptionId,
                   opaqueTags: refreshedTags,
                 }),
-              )
+              ))
             }
             epochRotationsHandled += 1
           }
@@ -6340,9 +6339,9 @@ export class LogSession {
       }
 
       // Layer-2 opaque_tag verification against pinned `notice.viewHash`!
-      const entries = await this.host.getEntriesByFactIds(this.logId, targetDomain, [notice.factHash], {
+      const entries = await this.#withHostClock(() => this.host!.getEntriesByFactIds(this.logId, targetDomain, [notice.factHash], {
         reader: this.#request('pull', this.logId, { domain: targetDomain }),
-      })
+      }))
       const entry = entries[0]
       if (!entry) continue
 

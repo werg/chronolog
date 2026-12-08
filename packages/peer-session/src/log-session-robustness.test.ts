@@ -198,5 +198,44 @@ describe('log session robustness', () => {
     expect(all.filter(t => t.startsWith('n'))).toEqual(Array.from({ length: 12 }, (_, i) => `n${i}`))
     expect(all.filter(t => t === 'sibling')).toHaveLength(1)
   })
+
+  it('opens a log whose genesis was built a day before (offline), but not one dated ahead', async () => {
+    const host = new LogService({ identity: createLogIdentity({ accountId: 'svc' }), store: new MemoryBytesStore() })
+    const owner = createLogIdentity({ accountId: 'acct:owner' })
+    const domains = [{ domain: 'team', label: 'public', isDefaultDomain: true, topics: ['notes'], order: 'arrival' as const }]
+    const day = 24 * 60 * 60 * 1000
+    const genesis = await createLog(host, { creator: owner, domains, createdAtMs: Date.now() - day })
+    const writer = new LogSession({
+      logId: genesis.logId, identity: owner, host, domains: genesis.domains, programs: [notes],
+      initialBindings: [{ domain: 'team', topic: 'notes', programHash: notes.hash, initialState: [] }],
+    })
+    await writer.bootFromHost()
+    await writer.authorCommand({ domain: 'team', topic: 'notes', command: 'add', input: { text: 'late' } })
+    await writer.syncWithHost()
+    expect(texts(writer)).toEqual(['late'])
+    await expect(createLog(host, { creator: owner, domains, createdAtMs: Date.now() + day })).rejects.toThrow('GENESIS_FROM_FUTURE')
+  })
+
+  it('works from a device whose clock is off, or jumps: every signed request resyncs once', async () => {
+    const { member, genesis, host } = await teamLog()
+    const skewed = new LogSession({
+      logId: genesis.logId, identity: member, host, domains: genesis.domains, programs: [notes],
+      initialBindings: [{ domain: 'team', topic: 'notes', programHash: notes.hash, initialState: [] }],
+      now: () => Date.now() + offset,
+    })
+    let offset = 60 * 60_000
+    await skewed.bootFromHost()
+    // The device clock jumps after boot (sleep, manual change): requests go stale until resynced
+    offset = -2 * 60 * 60_000
+    await skewed.authorCommand({ domain: 'team', topic: 'notes', command: 'add', input: { text: 'from the future' } })
+    await skewed.sendSignal('presence', { here: true })
+    offset = 3 * 60 * 60_000
+    const res = await skewed.syncWithHost()
+    expect(res.rejected).toEqual([])
+    offset = -60 * 60_000
+    expect((await skewed.reconcileWithHost('team')).complete).toBe(true)
+    offset = 60 * 60_000
+    expect((await skewed.pollSignals({})).signals.length).toBeGreaterThanOrEqual(0)
+  })
 })
 
