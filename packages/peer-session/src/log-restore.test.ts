@@ -206,6 +206,8 @@ describe('restoring a log onto its service', () => {
     expect(synced.rejected).toEqual([])
     expect(memberSession.divergence.statements).toEqual([])
     const teamTip = before.get('team')!.statements.at(-1)!
+    // Later than every restored note: authored order breaks a time tie by fact id
+    clock.ms += 1_000
     await memberSession.authorCommand({ domain: 'team', topic: 'notes', command: 'add', input: { text: 'after' } })
     expect((await memberSession.syncWithHost()).rejected).toEqual([])
     const next = (await restored.getStatement(genesis.logId, 'team', teamTip.height + 1, { reader: pullRequest(genesis.logId, 'team') }))!
