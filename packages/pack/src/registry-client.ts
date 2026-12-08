@@ -4,13 +4,11 @@ import {
   extractClaimAssertions,
   signAuditFact,
   signClaimFact,
-  type ApplicationOperation,
-  type ApplicationSession,
   type ParsedAuditFact,
   type ParsedClaimFact,
-  type SessionCasNode,
   type SignedFact,
-} from '@chronolog/peer-session'
+} from '@chronolog/derivations'
+import type { ApplicationOperation, ApplicationSession, SessionCasNode } from '@chronolog/peer-session'
 import { CLAIM_FORMAT, signClaim, verifyClaim, type JsonValue, type SignedClaim } from '@chronolog/protocol'
 import { parseCasRef, type ChronologBuiltinName, type ChronologPackageRuntime } from '@chronolog/records'
 

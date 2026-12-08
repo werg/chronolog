@@ -10,6 +10,7 @@
   },
   "dependencies": {
     "@chronolog/canonical": "workspace:*",
+    "@chronolog/derivations": "workspace:*",
     "@chronolog/materializer": "workspace:*",
     "@chronolog/peer-session": "workspace:*",
     "@chronolog/protocol": "workspace:*",
