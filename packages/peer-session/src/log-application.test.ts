@@ -320,6 +320,11 @@ describe('a session served over a message port', () => {
     await expect(remote.extensions.call('missing')).rejects.toMatchObject({ code: 'LOG_OWNER_METHOD_REFUSED' })
     // Signals go through the owner's session
     expect((await remote.signals.send('ping', { over: 'the port' })).seq).toBeGreaterThan(0)
+    // Content calls take an AbortSignal (honored on this side; it cannot cross the port)
+    const bytes = new TextEncoder().encode('a photo')
+    const photo = await remote.content.put(bytes, { mediaType: 'image/png', visibility: 'public', signal: new AbortController().signal })
+    expect(await remote.content.get(photo, { signal: new AbortController().signal })).toEqual(bytes)
+    await expect(remote.content.put(bytes, { visibility: 'public', signal: AbortSignal.abort(new Error('stopped')) })).rejects.toThrow('stopped')
     // The same operation id is the same write; its inspection says it settled
     expect((await remote.write('notes', 'add', { text: 'again?' }, { operationId: 'port-1' })).id).toBe(op.id)
     expect(remote.topic('notes')).toHaveLength(1)

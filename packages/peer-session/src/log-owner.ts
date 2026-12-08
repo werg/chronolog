@@ -317,6 +317,24 @@ export interface RemoteLogApplication {
 }
 
 /** Connect to a session served on `port`; resolves once the first snapshot arrived. */
+/** Options without their AbortSignal (which a MessagePort cannot carry). */
+function withoutSignal<T extends { readonly signal?: AbortSignal }>(options: T | undefined): Omit<T, 'signal'> | undefined {
+  if (options === undefined) return undefined
+  const { signal: _ignored, ...rest } = options
+  return rest
+}
+
+/** Run `start`, rejecting with the signal's reason as soon as it aborts (the remote call is left to finish). */
+function abortable<R>(signal: AbortSignal | undefined, start: () => Promise<R>): Promise<R> {
+  if (signal === undefined) return start()
+  if (signal.aborted) return Promise.reject(signal.reason)
+  return new Promise<R>((resolve, reject) => {
+    const abort = () => reject(signal.reason)
+    signal.addEventListener('abort', abort, { once: true })
+    start().then(resolve, reject).finally(() => signal.removeEventListener('abort', abort))
+  })
+}
+
 export async function connectLogApplication(port: LogOwnerPort, options: { readonly timeoutMs?: number } = {}): Promise<RemoteLogApplication> {
   let nextId = 1
   const lifetime = new AbortController()
@@ -493,8 +511,9 @@ export async function connectLogApplication(port: LogOwnerPort, options: { reado
     admitMember: params => call('admitMember', params),
     removeMember: principalHex => call('removeMember', principalHex),
     content: {
-      put: (bytes, putOptions) => call('content.put', bytes, putOptions),
-      get: (target, getOptions) => call('content.get', target, getOptions),
+      // An AbortSignal cannot cross the port: it is honored here, and the call goes without it
+      put: (bytes, putOptions) => abortable(putOptions?.signal, () => call('content.put', bytes, withoutSignal(putOptions))),
+      get: (target, getOptions) => abortable(getOptions?.signal, () => call('content.get', target, withoutSignal(getOptions))),
       has: target => call('content.has', target),
       pin: target => call('content.pin', target),
       unpin: target => call('content.unpin', target),
