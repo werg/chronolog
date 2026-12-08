@@ -32,7 +32,7 @@ export interface AuthorityAt {
 }
 
 const CHECKPOINT_EVERY = 32
-const GRANT_ACTIONS = ['admin', 'bind', 'admit', 'write', 'read'] as const
+const GRANT_ACTIONS = ['admin', 'bind', 'admit', 'deliver_keys', 'write', 'read'] as const
 const AGENT_ACCOUNT = /^agent:./u
 const ACTION_WORDS: Readonly<Record<string, readonly string[]>> = {
   admin: ['administrator'],

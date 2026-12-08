@@ -917,7 +917,7 @@ export class LogApplicationSession {
    */
   async #rotateStale(): Promise<void> {
     const at = this.session.authority?.latest()
-    if (at === undefined || !this.can('admit')) return
+    if (at === undefined || (!this.can('admit') && !this.can('deliver_keys'))) return
     const groups = new Set<string>(at.registers.staleGroups)
     for (const d of this.genesis.domains) {
       if (d.label !== 'public' && !at.registers.groups.has(d.label)) groups.add(d.label)
@@ -1154,7 +1154,7 @@ export class LogApplicationSession {
    */
   async #deliverKeys(): Promise<void> {
     const at = this.session.authority?.latest()
-    if (at === undefined || !this.can('admit')) return
+    if (at === undefined || (!this.can('admit') && !this.can('deliver_keys'))) return
     const lockboxes: GroupLockbox[] = []
     for (const [group, g] of at.registers.groups) {
       // A group's keys go only to the members its policy admits

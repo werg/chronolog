@@ -457,6 +457,62 @@ export function extractChallengeAssertions(fact: SignedFact): readonly ParsedCha
   return out
 }
 
+export interface ParsedAuditFact {
+  readonly factId: string
+  readonly signerHex: string
+  readonly outputRoot: string
+  readonly derivationHash: string | null
+  readonly verdict: 'approved' | 'revoked'
+  readonly notes: string | null
+}
+
+/** Sign a package/output audit assertion as a first-class `SignedFact` (single ML-DSA-65 signature). */
+export function signAuditFact(params: {
+  readonly target: FactTarget
+  readonly label: FactLabel
+  readonly authorPublicKey: Uint8Array
+  readonly signingSeed: Uint8Array
+  readonly authorTime?: number | null
+  readonly audit: UnifiedAuditPartInput
+  readonly nonce?: Uint8Array
+}): SignedFact {
+  return signFact(
+    {
+      v: 1,
+      author: params.authorPublicKey,
+      authorTime: params.authorTime ?? null,
+      target: params.target,
+      label: params.label,
+      parts: [buildAuditPart(params.audit)],
+      ...(params.nonce !== undefined ? { nonce: params.nonce } : {}),
+    },
+    params.signingSeed,
+  )
+}
+
+/** Verify `fact` once and extract all well-formed `audit` assertions it carries. */
+export function extractAuditAssertions(fact: SignedFact): readonly ParsedAuditFact[] {
+  if (!verifySignedFact(fact)) return []
+  const factId = computeFactId(fact)
+  const signerHex = bytesToHex(fact.author)
+  const out: ParsedAuditFact[] = []
+  for (const part of fact.parts) {
+    if (part.kind !== 'assertion' || part.relation !== 'audit') continue
+    const [outputRoot, derivationHash, verdict, notes] = part.tuple
+    if (typeof outputRoot !== 'string') continue
+    if (verdict !== 'approved' && verdict !== 'revoked') continue
+    out.push({
+      factId,
+      signerHex,
+      outputRoot,
+      derivationHash: typeof derivationHash === 'string' ? derivationHash : null,
+      verdict,
+      notes: typeof notes === 'string' ? notes : null,
+    })
+  }
+  return out
+}
+
 export interface EvaluateClaimFactsResult {
   readonly accepted: boolean
   /** Explicitly separates independent replay verification from configured quorum trust. */

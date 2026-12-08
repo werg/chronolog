@@ -30,8 +30,8 @@ import type { DomainSettlementStatement, FactPart, SignedFact } from '@chronolog
 
 export const AUTHORITY_DOMAIN = 'authority' as const
 
-export type AuthorityRole = 'owner' | 'admin' | 'writer' | 'reader'
-const ROLES: ReadonlySet<string> = new Set(['owner', 'admin', 'writer', 'reader'])
+export type AuthorityRole = 'owner' | 'admin' | 'key-courier' | 'writer' | 'reader'
+const ROLES: ReadonlySet<string> = new Set(['owner', 'admin', 'key-courier', 'writer', 'reader'])
 /** Capabilities a seal can freeze. */
 export type SealableAction = 'bind' | 'release'
 const SEALABLE: ReadonlySet<string> = new Set(['bind', 'release'])
@@ -1451,7 +1451,7 @@ export function applyAuthorityFact(
         break
       }
       case 'group_epoch': {
-        if (!has('admit')) return reject('AUTHORITY_UNAUTHORIZED', 'starting a group epoch needs admit')
+        if (!has('admit') && !has('deliver_keys')) return reject('AUTHORITY_UNAUTHORIZED', 'starting a group epoch needs admit or deliver_keys')
         // Whoever starts an epoch knows its key: only a member the group's policy admits
         if (!groupAdmits(next, genesis, a.group, author)) return reject('AUTHORITY_UNAUTHORIZED', `group ${a.group} is not this device's to key`)
         if (!validPseudonyms(a.pseudonyms)) return reject('AUTHORITY_MALFORMED', 'pseudonyms must be sorted distinct sha256 hex')
@@ -1479,7 +1479,7 @@ export function applyAuthorityFact(
         break
       }
       case 'group_pseudonyms': {
-        if (!has('admit')) return reject('AUTHORITY_UNAUTHORIZED', 'listing pseudonyms needs admit')
+        if (!has('admit') && !has('deliver_keys')) return reject('AUTHORITY_UNAUTHORIZED', 'listing pseudonyms needs admit or deliver_keys')
         if (a.pseudonyms.length === 0 || !validPseudonyms(a.pseudonyms)) {
           return reject('AUTHORITY_MALFORMED', 'pseudonyms must be sorted distinct sha256 hex')
         }

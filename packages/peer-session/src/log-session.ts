@@ -1747,6 +1747,7 @@ export class LogService {
       const lockboxes = request.body.lockboxes
       const canDistribute =
         log.authorityEval.queryCan(vString(checked.signerHex), vString('admit'), vString(logId)).allowed ||
+        log.authorityEval.queryCan(vString(checked.signerHex), vString('deliver_keys'), vString(logId)).allowed ||
         log.authorityEval.queryCan(vString(checked.signerHex), vString('admin'), vString(logId)).allowed
       for (const lb of lockboxes) {
         if (typeof lb?.recipientHex !== 'string' || !/^[0-9a-f]{3904}$/u.test(lb.recipientHex)) {

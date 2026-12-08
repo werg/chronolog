@@ -66,13 +66,15 @@ relation can(Principal, Action, Resource) derived ingress;
 
 // Standard role hierarchy
 role_implies("owner", "admin");
-role_implies("admin", "writer");
+role_implies("admin", "key-courier");
+role_implies("key-courier", "writer");
 role_implies("writer", "reader");
 
 // Standard role capabilities
 role_capability("owner", "admin");
 role_capability("admin", "bind");
 role_capability("admin", "admit");
+role_capability("key-courier", "deliver_keys");
 role_capability("writer", "write");
 role_capability("reader", "read");
 
@@ -319,12 +321,14 @@ relation valid_revoke(GrantHash) derived ingress;
 relation can(Principal, Action, Resource) derived ingress;
 
 role_implies("owner", "admin");
-role_implies("admin", "writer");
+role_implies("admin", "key-courier");
+role_implies("key-courier", "writer");
 role_implies("writer", "reader");
 
 role_capability("owner", "admin");
 role_capability("admin", "bind");
 role_capability("admin", "admit");
+role_capability("key-courier", "deliver_keys");
 role_capability("writer", "write");
 role_capability("reader", "read");
 

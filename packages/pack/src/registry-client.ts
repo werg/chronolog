@@ -1,5 +1,16 @@
 import type { SigningPrivateKey } from '@chronolog/protocol'
-import type { ApplicationOperation, ApplicationSession, SessionCasNode } from '@chronolog/peer-session'
+import {
+  extractAuditAssertions,
+  extractClaimAssertions,
+  signAuditFact,
+  signClaimFact,
+  type ApplicationOperation,
+  type ApplicationSession,
+  type ParsedAuditFact,
+  type ParsedClaimFact,
+  type SessionCasNode,
+  type SignedFact,
+} from '@chronolog/peer-session'
 import { CLAIM_FORMAT, signClaim, verifyClaim, type JsonValue, type SignedClaim } from '@chronolog/protocol'
 import { parseCasRef, type ChronologBuiltinName, type ChronologPackageRuntime } from '@chronolog/records'
 
@@ -231,5 +242,118 @@ export class RegistryClient {
       },
     )
     return { resolved, operation: installed.operation }
+  }
+}
+
+/**
+ * Single-signed build claim helper (zero double-signing): emits one ML-DSA-65 `SignedFact`
+ * carrying a `claim` assertion directly for a package build derivation.
+ */
+export function createBuildClaimFact(params: {
+  readonly logId: string
+  readonly drvRef: string
+  readonly outputRef: string
+  readonly runtime: string
+  readonly authorPublicKey: Uint8Array
+  readonly signingSeed: Uint8Array
+  readonly authorTime?: number | null
+}): SignedFact {
+  return signClaimFact({
+    target: { kind: 'log', logId: params.logId },
+    label: 'public',
+    authorPublicKey: params.authorPublicKey,
+    signingSeed: params.signingSeed,
+    ...(params.authorTime !== undefined ? { authorTime: params.authorTime } : {}),
+    claim: {
+      kind: 'build',
+      derivationHash: params.drvRef,
+      outputRoot: params.outputRef,
+      runtime: params.runtime,
+    },
+  })
+}
+
+/**
+ * Single-signed package audit helper (zero double-signing): emits one ML-DSA-65 `SignedFact`
+ * carrying an `audit` assertion directly for a package ref.
+ */
+export function createAuditClaimFact(params: {
+  readonly logId: string
+  readonly pkgRef: string
+  readonly drvRef?: string
+  readonly verdict: 'approved' | 'revoked'
+  readonly notes?: string
+  readonly authorPublicKey: Uint8Array
+  readonly signingSeed: Uint8Array
+  readonly authorTime?: number | null
+}): SignedFact {
+  return signAuditFact({
+    target: { kind: 'log', logId: params.logId },
+    label: 'public',
+    authorPublicKey: params.authorPublicKey,
+    signingSeed: params.signingSeed,
+    ...(params.authorTime !== undefined ? { authorTime: params.authorTime } : {}),
+    audit: {
+      outputRoot: params.pkgRef,
+      ...(params.drvRef !== undefined ? { derivationHash: params.drvRef } : {}),
+      verdict: params.verdict,
+      ...(params.notes !== undefined ? { notes: params.notes } : {}),
+    },
+  })
+}
+
+/**
+ * Verify a collection of single-signed `SignedFact` build claims and audit verdicts against
+ * a package output ref and optional trusted builder/auditor allowlists.
+ */
+export function verifyRegistryClaimFacts(params: {
+  readonly pkgRef: string
+  readonly facts: readonly SignedFact[]
+  readonly trustedBuilders?: readonly string[]
+  readonly trustedAuditors?: readonly string[]
+  readonly minBuildAttestations?: number
+  readonly requireAudit?: boolean
+}): {
+  readonly ok: boolean
+  readonly revokedBy: string | null
+  readonly buildClaims: readonly ParsedClaimFact[]
+  readonly auditClaims: readonly ParsedAuditFact[]
+  readonly buildSigners: readonly string[]
+  readonly auditSigners: readonly string[]
+} {
+  const buildClaims: ParsedClaimFact[] = []
+  const auditClaims: ParsedAuditFact[] = []
+  const buildSigners = new Set<string>()
+  const auditSigners = new Set<string>()
+  let revokedBy: string | null = null
+
+  for (const fact of params.facts) {
+    for (const c of extractClaimAssertions(fact)) {
+      if (c.kind !== 'build' || c.outputRoot !== params.pkgRef) continue
+      if (params.trustedBuilders !== undefined && !params.trustedBuilders.includes(c.signerHex)) continue
+      buildClaims.push(c)
+      buildSigners.add(c.signerHex)
+    }
+    for (const a of extractAuditAssertions(fact)) {
+      if (a.outputRoot !== params.pkgRef) continue
+      if (params.trustedAuditors !== undefined && !params.trustedAuditors.includes(a.signerHex)) continue
+      auditClaims.push(a)
+      if (a.verdict === 'revoked') {
+        revokedBy = a.signerHex
+      } else {
+        auditSigners.add(a.signerHex)
+      }
+    }
+  }
+
+  const meetsBuilds = params.minBuildAttestations === undefined || buildSigners.size >= params.minBuildAttestations
+  const meetsAudit = params.requireAudit !== true || auditSigners.size >= 1
+  return {
+    ok: revokedBy === null && meetsBuilds && meetsAudit,
+    revokedBy,
+    buildClaims,
+    auditClaims,
+    buildSigners: [...buildSigners].sort(),
+    auditSigners: [...auditSigners].sort(),
   }
 }

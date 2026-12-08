@@ -423,13 +423,15 @@ const PRESET_INLINE_FACTS: Readonly<
   attestedAdmission: {
     role_implies: [
       [vString('owner'), vString('admin')],
-      [vString('admin'), vString('writer')],
+      [vString('admin'), vString('key-courier')],
+      [vString('key-courier'), vString('writer')],
       [vString('writer'), vString('reader')],
     ],
     role_capability: [
       [vString('owner'), vString('admin')],
       [vString('admin'), vString('bind')],
       [vString('admin'), vString('admit')],
+      [vString('key-courier'), vString('deliver_keys')],
       [vString('writer'), vString('write')],
       [vString('reader'), vString('read')],
     ],
@@ -437,13 +439,15 @@ const PRESET_INLINE_FACTS: Readonly<
   openAdmission: {
     role_implies: [
       [vString('owner'), vString('admin')],
-      [vString('admin'), vString('writer')],
+      [vString('admin'), vString('key-courier')],
+      [vString('key-courier'), vString('writer')],
       [vString('writer'), vString('reader')],
     ],
     role_capability: [
       [vString('owner'), vString('admin')],
       [vString('admin'), vString('bind')],
       [vString('admin'), vString('admit')],
+      [vString('key-courier'), vString('deliver_keys')],
       [vString('writer'), vString('write')],
       [vString('reader'), vString('read')],
     ],
