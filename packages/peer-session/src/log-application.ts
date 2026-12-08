@@ -1010,12 +1010,19 @@ export class LogApplicationSession {
       if (this.#syncAgain) {
         this.#syncAgain = false
         void this.#cycle()
-      } else if (this.#intervalMs > 0 && !this.#pushed) {
-        // While the service pushes notices of new facts, a notice (or the stream's reconnect) syncs
+      } else if (this.#intervalMs > 0 && (!this.#pushed || this.#waiting())) {
+        // While the service pushes notices of new facts, a notice (or the stream's reconnect) syncs.
+        // A session still waiting (unsent writes, a key it lacks, a failed sync) keeps its timer:
+        // what unblocks it need not come with a notice.
         this.#kick(this.#intervalMs)
       }
     })
     return this.#syncing
+  }
+
+  /** Whether the last sync left work undone: writes not yet settled, or an error (a missing key, say). */
+  #waiting(): boolean {
+    return this.#syncError !== null || this.session.pendingCount > 0
   }
 
   /** Sync after `delayMs` (sooner if one is already due sooner). */

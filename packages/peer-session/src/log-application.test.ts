@@ -286,6 +286,72 @@ describe('a new member\'s key on pushed notices alone', () => {
   }, 60_000)
 })
 
+describe('a waiting session keeps its timer while pushed', () => {
+  it('a write waiting for a key settles on the timer when the key\'s notice is lost, then the session goes quiet', async () => {
+    const { QuickJsSandbox } = await import('@chronolog/materializer')
+    const { utf8 } = await import('@chronolog/canonical')
+    const { generateEpochKey, groupEpoch } = await import('./log-session.js')
+    const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const listeners = new Set<{ readonly signerHex: string; readonly ring: string; readonly onSignals: (batch: { ring: string; cursor: number; signals: readonly RelayedSignal[] }) => void }>()
+    // Every notice of new facts is lost: only timers can sync
+    service.signalListener = () => {}
+    const pulls = new Map<string, number>()
+    const hostFor = (who: string) => new Proxy(service, {
+      get(target, key) {
+        if (key === 'watchSignals') {
+          return async (request: Parameters<LogService['authorizeSignalWatch']>[0], onSignals: (batch: { ring: string; cursor: number; signals: readonly RelayedSignal[] }) => void, signal: AbortSignal) => {
+            const answer = await service.authorizeSignalWatch(request)
+            const l = { signerHex: answer.signerHex, ring: answer.ring, onSignals }
+            listeners.add(l)
+            onSignals({ ring: answer.ring, cursor: answer.cursor, signals: answer.signals })
+            await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }))
+            listeners.delete(l)
+          }
+        }
+        if (key === 'pullAfter') pulls.set(who, (pulls.get(who) ?? 0) + 1)
+        const value = Reflect.get(target, key, target) as unknown
+        return typeof value === 'function' ? (value as (...args: unknown[]) => unknown).bind(target) : value
+      },
+    }) as unknown as LogServiceApi
+    const owner = createLogIdentity()
+    const bob = createLogIdentity()
+    const group = 'c'.repeat(64)
+    const key = generateEpochKey()
+    const genesis = await createLog(service, {
+      creator: owner,
+      domains: [{ domain: 'notes', label: group, isDefaultDomain: true, topics: ['notes'], order: 'arrival' }],
+      initialGroups: [groupEpoch(group, key)],
+    })
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const setup = new LogSession({ logId: genesis.logId, identity: owner, host: service, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() } })
+    await setup.bootFromHost()
+    const module = `cas:sha256-${await cas.put(utf8('export default { reduce(s, tx) { return { ok: true, state: [...(s ?? []), tx.payload] } } }'), [], 'public')}`
+    expect((await setup.bindTopic({ domain: 'notes', topic: 'notes', module, initialState: [] })).ok).toBe(true)
+    const a = await LogApplicationSession.open({ genesis, identity: owner, host: hostFor('a'), store: new MemoryBytesStore(), syncIntervalMs: 60_000 })
+    a.session.setGroupKey(group, 1, key)
+    await a.sync()
+    await a.admitMember({ principalHex: bob.publicKeyHex, role: 'writer' })
+    const b = await LogApplicationSession.open({ genesis, identity: bob, host: hostFor('b'), store: new MemoryBytesStore(), syncIntervalMs: 100 })
+    await b.sync() // publishes Bob's wrap key
+    await expect.poll(() => listeners.size, { timeout: 5_000 }).toBe(2)
+    // Bob writes before he holds the key: it waits in his outbox
+    await b.write('notes', 'add', { text: 'from bob' })
+    await expect.poll(() => b.status.syncError ?? '', { timeout: 5_000 }).toMatch(/MISSING_GROUP_KEY/)
+    // The owner seals Bob his key; its notice is lost, so only Bob's timer can find it
+    await a.sync()
+    await expect.poll(async () => { await a.sync(); return (a.topic('notes') as unknown[]).length }, { timeout: 10_000 }).toBe(1)
+    expect(b.status.syncError).toBe(null)
+    expect(b.status.pendingOperations).toBe(0)
+    // Nothing waits any more: the pushed session stops polling
+    await new Promise(resolve => setTimeout(resolve, 300))
+    const settledPulls = pulls.get('b') ?? 0
+    await new Promise(resolve => setTimeout(resolve, 600))
+    expect(pulls.get('b') ?? 0).toBe(settledPulls)
+    await a.close()
+    await b.close()
+  }, 60_000)
+})
+
 describe('members and keys over a log service', () => {
   it('admits, delivers keys to new members, and locks a removed member out of later writes', async () => {
     const { QuickJsSandbox } = await import('@chronolog/materializer')
