@@ -168,7 +168,8 @@ export type AuthorityAssertion =
    * An invitation (needs `admit`; `admin` for strong roles): whoever holds the secret seed of
    * `publicKeyHex` admits up to `maxUses` devices with `role` until `expiresAtMs` (authority time).
    */
-  | { readonly relation: 'invite'; readonly publicKeyHex: string; readonly role: AuthorityRole; readonly maxUses: number; readonly expiresAtMs: number }
+  /** `accountDigest` (sha256 hex of an account id, `inviteAccountDigest`) binds it to whoever signs in as that account. */
+  | { readonly relation: 'invite'; readonly publicKeyHex: string; readonly role: AuthorityRole; readonly maxUses: number; readonly expiresAtMs: number; readonly accountDigest?: string }
   /** Withdraw an invitation (needs `admit`). */
   | { readonly relation: 'revoke_invite'; readonly inviteId: string }
   /** Join with an invitation: the invite key's signature over this log, the invite and the signing device. */
@@ -315,7 +316,7 @@ function assertionToPart(a: AuthorityAssertion): FactPart {
     case 'open_join':
       return { kind: 'assertion', relation: 'open_join', tuple: [a.role] }
     case 'invite':
-      return { kind: 'assertion', relation: 'invite', tuple: [a.publicKeyHex, a.role, a.maxUses, a.expiresAtMs] }
+      return { kind: 'assertion', relation: 'invite', tuple: [a.publicKeyHex, a.role, a.maxUses, a.expiresAtMs, ...(a.accountDigest !== undefined ? [a.accountDigest] : [])] }
     case 'revoke_invite':
       return { kind: 'assertion', relation: 'revoke_invite', tuple: [a.inviteId] }
     case 'redeem':
@@ -511,9 +512,9 @@ export function partToAssertion(part: FactPart): AuthorityAssertion | null {
       }
     }
     case 'invite':
-      if (t.length !== 4 || typeof t[0] !== 'string' || !/^[0-9a-f]{3904}$/u.test(t[0]) || !isStr(t[1]) || !ROLES.has(t[1])
-        || !isInt(t[2]) || t[2] < 1 || !isInt(t[3])) return null
-      return { relation: 'invite', publicKeyHex: t[0], role: t[1] as AuthorityRole, maxUses: t[2], expiresAtMs: t[3] }
+      if ((t.length !== 4 && t.length !== 5) || typeof t[0] !== 'string' || !/^[0-9a-f]{3904}$/u.test(t[0]) || !isStr(t[1]) || !ROLES.has(t[1])
+        || !isInt(t[2]) || t[2] < 1 || !isInt(t[3]) || (t.length === 5 && (typeof t[4] !== 'string' || !HEX32.test(t[4])))) return null
+      return { relation: 'invite', publicKeyHex: t[0], role: t[1] as AuthorityRole, maxUses: t[2], expiresAtMs: t[3], ...(t.length === 5 ? { accountDigest: t[4] as string } : {}) }
     case 'revoke_invite':
       if (t.length !== 1 || typeof t[0] !== 'string' || !HEX32.test(t[0])) return null
       return { relation: 'revoke_invite', inviteId: t[0] }
@@ -1110,6 +1111,13 @@ export interface InviteRegister {
   readonly revoked: boolean
   /** Devices that redeemed it: redeeming again (a retried join) is a no-op, never a second use. */
   readonly redeemers: readonly string[]
+  /** Bound to one account (`inviteAccountDigest`): it redeems only with that account's attested join. */
+  readonly accountDigest?: string
+}
+
+/** The digest an invite bound to `accountId` carries (no account id appears on the log). */
+export function inviteAccountDigest(logId: string, accountId: string): string {
+  return bytesToHex(sha256Sync(utf8(`chronolog/invite-account/v1\u0000${logId}\u0000${accountId}`)))
 }
 
 export class AuthorityRegisters {
@@ -1385,6 +1393,7 @@ export type AuthorityRejection =
   | 'AUTHORITY_INVITE_INVALID'
   | 'AUTHORITY_INVITE_EXPIRED'
   | 'AUTHORITY_INVITE_EXHAUSTED'
+  | 'AUTHORITY_INVITE_ACCOUNT'
 
 export type AuthorityApplyResult =
   | { readonly ok: true; readonly registers: AuthorityRegisters; readonly evaluation: ReferenceResult }
@@ -1415,7 +1424,9 @@ export function applyAuthorityFact(
     assertions.push(a)
   }
   const selfJoins = assertions.filter(a => a.relation === 'join' || a.relation === 'open_join')
-  if (assertions.length === 0 || (selfJoins.length > 0 && assertions.length !== 1)) {
+  // A join stands alone, except an attested join followed by the redemption of an invite bound to its account
+  const boundRedemption = assertions.length === 2 && assertions[0]!.relation === 'join' && assertions[1]!.relation === 'redeem'
+  if (assertions.length === 0 || (selfJoins.length > 0 && assertions.length !== 1 && !boundRedemption)) {
     return reject('AUTHORITY_MALFORMED', 'a join stands alone in its fact')
   }
 
@@ -1430,6 +1441,7 @@ export function applyAuthorityFact(
   // Key groups this fact starts an epoch of (their keys go only to members entitled now)
   const rotated = new Set<string>()
   let pendingJoin: PendingJoin | undefined
+  let boundInvite: { readonly inviteId: string; readonly role: AuthorityRole } | undefined
   let openJoinRole: AuthorityRole | undefined
 
   for (const a of assertions) {
@@ -1696,7 +1708,7 @@ export function applyAuthorityFact(
         if (!has(need)) return reject('AUTHORITY_UNAUTHORIZED', `inviting a ${a.role} needs ${need}`)
         const id = inviteIdOf(a.publicKeyHex)
         if (next.invites.has(id)) return reject('AUTHORITY_MALFORMED', 'this invite key is already used')
-        next.invites.set(id, { publicKeyHex: a.publicKeyHex, role: a.role, maxUses: a.maxUses, expiresAtMs: a.expiresAtMs, uses: 0, revoked: false, redeemers: [] })
+        next.invites.set(id, { publicKeyHex: a.publicKeyHex, role: a.role, maxUses: a.maxUses, expiresAtMs: a.expiresAtMs, uses: 0, revoked: false, redeemers: [], ...(a.accountDigest !== undefined ? { accountDigest: a.accountDigest } : {}) })
         break
       }
       case 'revoke_invite': {
@@ -1709,6 +1721,11 @@ export function applyAuthorityFact(
       case 'redeem': {
         const inv = next.invites.get(a.inviteId)
         if (inv === undefined || inv.revoked) return reject('AUTHORITY_INVITE_INVALID', 'no such invite, or it was withdrawn')
+        // A bound invite (an email invite, say) redeems only with an attested join, earlier in
+        // this fact, for its account: a forwarded link is no use to anyone else
+        if (inv.accountDigest !== undefined && (pendingJoin === undefined || inviteAccountDigest(genesis.logId, pendingJoin.account) !== inv.accountDigest)) {
+          return reject('AUTHORITY_INVITE_ACCOUNT', 'this invitation is for another account: sign in as the invited account')
+        }
         // A device that redeemed it already (a join retried after its answer was lost, or waiting
         // for approval) spends nothing again
         if (!inv.redeemers.includes(author) || next.revoked.has(author)) {
@@ -1723,6 +1740,11 @@ export function applyAuthorityFact(
           }
           if (!valid) return reject('AUTHORITY_INVITE_INVALID', 'the invite signature does not cover this device and log')
           next.invites.set(a.inviteId, { ...inv, uses: inv.uses + 1, redeemers: [...inv.redeemers, author] })
+        }
+        // A bound invite's role follows once the rules accept its join (below)
+        if (inv.accountDigest !== undefined) {
+          boundInvite = { inviteId: a.inviteId, role: inv.role }
+          break
         }
         // An existing stronger role stays
         if (next.roles.has(author)) break
@@ -1757,9 +1779,10 @@ export function applyAuthorityFact(
       decided.contains('join_requestable', [vString(author), vString(pendingJoin.account)])
     ) {
       next.joinRequests.delete(author)
-      next.joinRequests.set(author, { accountId: pendingJoin.account, requestedAtMs: nowMs })
+      next.joinRequests.set(author, { accountId: pendingJoin.account, requestedAtMs: nowMs, ...(boundInvite !== undefined ? boundInvite : {}) })
       while (next.joinRequests.size > MAX_JOIN_REQUESTS) next.joinRequests.delete(next.joinRequests.keys().next().value!)
       pendingJoin = undefined
+      boundInvite = undefined
     }
   }
   if (pendingJoin !== undefined) {
@@ -1772,6 +1795,8 @@ export function applyAuthorityFact(
     }
     next.settledJoins.set(author, pendingJoin.account)
     next.accounts.set(author, pendingJoin.account)
+    // An existing stronger role stays
+    if (boundInvite !== undefined && !next.roles.has(author)) next.roles.set(author, boundInvite.role)
   }
 
   const evaluation = evaluateAuthority(genesis, next, nowMs)

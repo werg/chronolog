@@ -513,6 +513,38 @@ describe('members and keys over a log service', () => {
 })
 
 describe('joining a log', () => {
+  it('admits with an invitation bound to an account only the device signed in as that account', async () => {
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const owner = createLogIdentity()
+    const genesis = await createLog(host, {
+      creator: owner,
+      domains: [{ domain: 'notes', label: 'public', isDefaultDomain: true, topics: ['notes'], order: 'arrival' }],
+      admissionPreset: 'attestedAdmission',
+      trustedIssuers: [host.identity.publicKeyHex],
+      defaultSelfAdmitRole: 'reader',
+    })
+    const open = (identity: ReturnType<typeof createLogIdentity>) => LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+    const attested = (id: ReturnType<typeof createLogIdentity>, accountId: string) =>
+      ({ accountId, attestation: host.issueJoinAttestation(genesis.logId, { deviceHex: id.publicKeyHex, accountId, issuedAtMs: Date.now() }) })
+    const a = await open(owner)
+    await a.sync()
+    const invite = await a.createInvite({ role: 'writer', maxUses: 3, accountId: 'mail:ada@example.org' })
+    // The log names no account: only its digest
+    expect(JSON.stringify(a.invites())).not.toContain('ada@example.org')
+    const [stranger, other, ada] = [createLogIdentity(), createLogIdentity(), createLogIdentity()]
+    // A forwarded link alone, or signed in as someone else, is no use
+    await expect((await open(stranger)).join({ inviteToken: invite.token })).rejects.toThrow('AUTHORITY_INVITE_ACCOUNT')
+    await expect((await open(other)).join({ inviteToken: invite.token, ...attested(other, 'mail:eve@example.org') })).rejects.toThrow('AUTHORITY_INVITE_ACCOUNT')
+    // The invited account gets the invite's role, not the log's default
+    const b = await open(ada)
+    await b.join({ inviteToken: invite.token, ...attested(ada, 'mail:ada@example.org') })
+    expect(b.isWriter()).toBe(true)
+    await a.sync()
+    expect(a.invites()).toMatchObject([{ inviteId: invite.inviteId, uses: 1 }])
+    expect(a.members().find(m => m.principalHex === ada.publicKeyHex)).toMatchObject({ accountId: 'mail:ada@example.org', role: 'writer' })
+    for (const s of [a, b]) await s.close()
+  }, 120_000)
+
   it('keeps an invitation as a join request while the log requires approval: a forwarded link lets no one in unseen', async () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity()

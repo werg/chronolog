@@ -16,7 +16,7 @@ import type { ApplicationContent, ContentGetOptions } from './content.js'
 import type { casMirrorContentSource as casMirrorContentSourceFn } from './content-mirror.js'
 import { isPrivateContentReference, type BlobReference, type ContentPutInput, type ContentPutOptions } from './content-bytes.js'
 import type { CasMirrorClient } from './cas-mirror.js'
-import { effectiveRole, groupAdmits, inviteIdOf, signInviteRedeem, type GroupPolicy, type BranchPolicy, type AdmissionMode, type AuthorityAssertion, type AuthorityRole, type InviteRegister, type JoinRequest, type ReleaseFile, type ReleaseRegister } from './datalog-authority.js'
+import { effectiveRole, groupAdmits, inviteAccountDigest, inviteIdOf, signInviteRedeem, type GroupPolicy, type BranchPolicy, type AdmissionMode, type AuthorityAssertion, type AuthorityRole, type InviteRegister, type JoinRequest, type ReleaseFile, type ReleaseRegister } from './datalog-authority.js'
 import { createLogApplicationEffects } from './effect-release.js'
 import { createEffectDeliverySupervisor, type EffectSink } from './effect-delivery.js'
 import { createLiveRuntime, type LiveRuntime, type LiveRuntimeOptions } from './live-runtime.js'
@@ -59,8 +59,15 @@ export interface LogInvitation {
 export type LogJoin =
   /** The page host's sign-in attestation for the device's account (attested admission). */
   | { readonly accountId: string; readonly attestation: { readonly issuerHex: string; readonly issuedAtMs: number; readonly expiresAtMs: number; readonly signatureHex: string } }
-  /** An invitation's token. */
-  | { readonly inviteToken: string }
+  /**
+   * An invitation's token. An invite bound to an account (`createInvite({ accountId })`) also needs
+   * the host's sign-in attestation for that account.
+   */
+  | {
+      readonly inviteToken: string
+      readonly accountId?: string
+      readonly attestation?: { readonly issuerHex: string; readonly issuedAtMs: number; readonly expiresAtMs: number; readonly signatureHex: string }
+    }
   /** One of an open log's open roles. */
   | { readonly openRole: AuthorityRole }
 
@@ -1105,7 +1112,12 @@ export class LogApplicationSession {
   }
 
   /** Invite devices with a role (needs `admit`; `admin` for strong roles); returns the token to share. */
-  async createInvite(params: { readonly role: AuthorityRole; readonly maxUses?: number; readonly expiresAtMs?: number }): Promise<LogInvitation> {
+  /**
+   * Invite with a role. With `accountId` (the invitee's email account, say), the invite admits only
+   * a device signed in as that account: a forwarded link is no use to anyone else. The log keeps a
+   * digest of the account, never the account itself.
+   */
+  async createInvite(params: { readonly role: AuthorityRole; readonly maxUses?: number; readonly expiresAtMs?: number; readonly accountId?: string }): Promise<LogInvitation> {
     const seed = crypto.getRandomValues(new Uint8Array(32))
     const key = await importSigningPrivateKey(seed)
     const publicKeyHex = bytesToHex(key.publicKey())
@@ -1113,7 +1125,10 @@ export class LogApplicationSession {
     const maxUses = params.maxUses ?? 1
     // The service judges expiry by its clock: a week by that clock, whatever this device's says
     const expiresAtMs = params.expiresAtMs ?? this.session.serviceNowMs() + 7 * 24 * 60 * 60 * 1000
-    await this.#authority([{ relation: 'invite', publicKeyHex, role: params.role, maxUses, expiresAtMs }])
+    await this.#authority([{
+      relation: 'invite', publicKeyHex, role: params.role, maxUses, expiresAtMs,
+      ...(params.accountId !== undefined ? { accountDigest: inviteAccountDigest(this.logId, params.accountId) } : {}),
+    }])
     return { inviteId: inviteIdOf(publicKeyHex), token: bytesToHex(seed), role: params.role, maxUses, expiresAtMs }
   }
 
@@ -1184,7 +1199,10 @@ export class LogApplicationSession {
       const key = await importSigningPrivateKey(seed)
       const inviteId = inviteIdOf(bytesToHex(key.publicKey()))
       key.destroy()
-      res = await this.session.selfAdmit({ invite: { inviteId, signatureHex: signInviteRedeem(seed, { logId: this.logId, inviteId, deviceHex: this.publicKeyHex }) } })
+      res = await this.session.selfAdmit({
+        invite: { inviteId, signatureHex: signInviteRedeem(seed, { logId: this.logId, inviteId, deviceHex: this.publicKeyHex }) },
+        ...(how.accountId !== undefined && how.attestation !== undefined ? { accountId: how.accountId, attestation: how.attestation } : {}),
+      })
     } else {
       res = await this.session.selfAdmit(how)
     }
