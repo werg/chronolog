@@ -2,7 +2,7 @@ import { seedStandardModules } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { createSqliteCasDriver } from 'chronolog-db'
 import { describe, expect, it } from 'vitest'
-import { LogApplicationSession } from './log-application.js'
+import { isQuorumRequired, LogApplicationSession, type QuorumRequiredError } from './log-application.js'
 import { LogService, LogSession, admitPrincipal, createLog, createLogIdentity, type LogServiceApi, type RelayedSignal } from './log-session.js'
 
 const rowsOf = async (app: LogApplicationSession) =>
@@ -769,6 +769,53 @@ describe('approval mode and the owner grant', () => {
     await a.sync()
     await a.setAdmissionMode('attested')
     expect(a.admissionMode).toBe('attested')
+    for (const s of [a, b]) await s.close()
+  }, 120_000)
+
+  it('governs by quorum once its administrators turn it on: a direct change becomes a proposal', async () => {
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const owner = createLogIdentity({ accountId: 'acct:owner' })
+    const genesis = await createLog(host, {
+      creator: owner,
+      domains: [{ domain: 'notes', label: 'public', isDefaultDomain: true, topics: ['notes'], order: 'arrival' }],
+      admissionPreset: 'attestedAdmission',
+      trustedIssuers: [host.identity.publicKeyHex],
+    })
+    const open = (identity: ReturnType<typeof createLogIdentity>) => LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+    const a = await open(owner)
+    await a.sync()
+    const second = createLogIdentity()
+    await a.admitMember({ principalHex: second.publicKeyHex, role: 'admin', accountId: 'acct:b' })
+    expect(a.quorum).toBe(null)
+    expect(await a.setQuorum({ threshold: 2, approvers: { roles: ['admin'] } })).toBe(null)
+    expect(a.quorum).toEqual({ threshold: 2, approvers: { roles: ['admin'] } })
+    expect(a.quorumApprovers()).toEqual(['account:acct:b', 'account:acct:owner'])
+
+    const err = await a.setOpenRoles(['reader']).then(() => null, (e: unknown) => e)
+    expect(isQuorumRequired(err)).toBe(true)
+    const proposed = await a.propose((err as QuorumRequiredError).assertions)
+    expect(proposed.applied).toBe(false)
+    expect(a.openRoles).toEqual([])
+
+    const b = await open(second)
+    await b.sync()
+    expect(b.proposals()).toMatchObject([{ proposalId: proposed.proposalId, endorsements: 1, proposer: owner.publicKeyHex }])
+    expect(await b.endorse(proposed.proposalId)).toEqual({ proposalId: proposed.proposalId, applied: true })
+    await a.sync()
+    expect(a.openRoles).toEqual(['reader'])
+    expect(a.proposals()).toEqual([])
+
+    // Withdrawn proposals go; lifting the quorum is a proposal too
+    const withdrawn = await b.propose([{ relation: 'owner_grant', role: 'admin' }])
+    await b.withdrawProposal(withdrawn.proposalId)
+    expect(b.proposals()).toEqual([])
+    const lift = await a.setQuorum(null)
+    expect(lift?.applied).toBe(false)
+    await b.sync()
+    expect((await b.endorse(lift!.proposalId)).applied).toBe(true)
+    await a.sync()
+    expect(a.quorum).toBe(null)
+    await a.setOpenRoles([])
     for (const s of [a, b]) await s.close()
   }, 120_000)
 })

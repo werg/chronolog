@@ -329,6 +329,123 @@ export type AuthorityAssertion =
    * The host enforces it (a service-enforced read rule); a branch's data is the log's either way.
    */
   | { readonly relation: 'branch_policy'; readonly branch: string; readonly policy: BranchPolicy | null }
+  /**
+   * Put the log's governance under a quorum, change it, or (`null`) let administrators act alone
+   * again (needs `admin`; while a quorum is set, only a proposal changes it). A quorum the log's
+   * current approvers cannot reach is refused (`AUTHORITY_QUORUM_LOCKOUT`).
+   */
+  | { readonly relation: 'quorum'; readonly quorum: QuorumConfig | null }
+  /**
+   * Propose governance assertions (an approver, while a quorum is set). The proposal's id is
+   * `proposalIdOf(logId, nonce, assertions)`; the proposer endorses it. It lapses at `expiresAtMs`
+   * (authority time, at most `MAX_PROPOSAL_TTL_MS` ahead). See `QuorumConfig`.
+   */
+  | { readonly relation: 'propose'; readonly nonce: string; readonly expiresAtMs: number; readonly assertions: readonly AuthorityAssertion[] }
+  /** Endorse a pending proposal (an approver); endorsing again retries a proposal that reached its threshold. */
+  | { readonly relation: 'endorse'; readonly proposalId: string }
+  /** Withdraw a pending proposal (a device of the proposer's account). */
+  | { readonly relation: 'withdraw_proposal'; readonly proposalId: string }
+
+/**
+ * Who approves governance under a quorum: members holding one of `roles` or a stronger role
+ * (owner > admin > key-courier > writer > reader), members signed in as one of `accounts`, and the
+ * device keys `principals`. Removed devices never approve.
+ */
+export interface QuorumApprovers {
+  readonly roles?: readonly AuthorityRole[]
+  readonly accounts?: readonly string[]
+  readonly principals?: readonly string[]
+}
+
+/**
+ * M-of-N governance (`quorum`), off by default: then a device holding `admin` acts alone, as ever.
+ *
+ * While a quorum is set, every assertion whose check needs the `admin` capability is a proposal's
+ * to make, never one device's: `admit`, `account_role` and `invite` of the owner or admin role (and
+ * re-admitting a removed device, or binding a device to an account the log grants by name),
+ * `revoke_device` and `revoke_invite` of an owner or admin, lifting `admission_mode` approval,
+ * widening `approval_scope`, `owner_grant`, `open_roles`, `org_group_role`, `group_policy`,
+ * `branch_policy`, `route`, `seal`, and `quorum` itself. Day-to-day work stays direct: attested,
+ * open and invited joins, admitting, inviting and removing readers, writers and key couriers,
+ * declining join requests, requiring approval, key group epochs and wrap keys, and what `bind`
+ * covers (bindings, imports and releases; seal a topic's `bind` to freeze its program).
+ *
+ * A `propose` by an approver records the assertions; approvers `endorse` it. At the endorsement
+ * (or proposal) that brings the distinct accounts among its currently eligible endorsers to
+ * `threshold` (a device without an account counts as itself, so several devices of one person count
+ * once), its assertions apply atomically in that fact, each checked as if an administrator (the
+ * proposer's device) authored it: the approvers together act as one administrator, whatever their own
+ * roles. A fact that would leave fewer eligible approver accounts than `threshold` is refused.
+ */
+export interface QuorumConfig {
+  readonly threshold: number
+  readonly approvers: QuorumApprovers
+}
+
+/** A pending governance proposal (`propose`), by id. */
+export interface ProposalRegister {
+  readonly assertions: readonly AuthorityAssertion[]
+  readonly nonce: string
+  /** The proposing device, and the account it counts for (`account:<id>`, or `pk:<device>`). */
+  readonly proposer: string
+  readonly proposerKey: string
+  readonly proposedAtMs: number
+  readonly expiresAtMs: number
+  /** Devices that endorsed it, the proposer first. Only those still eligible count. */
+  readonly endorsers: readonly string[]
+}
+
+/** The largest quorum threshold, and the most assertions one proposal carries. */
+export const MAX_QUORUM_THRESHOLD = 64
+export const MAX_PROPOSAL_ASSERTIONS = 32
+/** Pending proposals a log keeps at most, and one account at most (its oldest give way). */
+export const MAX_PROPOSALS = 64
+export const MAX_PROPOSALS_PER_ACCOUNT = 8
+/** How far ahead (authority time) a proposal may lapse. */
+export const MAX_PROPOSAL_TTL_MS = 30 * 24 * 60 * 60 * 1000
+
+/** Assertions a device makes for itself, or that carry what a proposal cannot (lockboxes): never proposed. */
+const NOT_PROPOSABLE: ReadonlySet<string> = new Set([
+  'join', 'open_join', 'redeem', 'wrap_key', 'bad_notice', 'bad_notice_confirm', 'group_epoch', 'group_pseudonyms',
+  'propose', 'endorse', 'withdraw_proposal',
+])
+/** Whether `a` may be part of a proposal. */
+export function isProposable(a: AuthorityAssertion): boolean {
+  return !NOT_PROPOSABLE.has(a.relation)
+}
+
+/** A proposal's id: the hash of the log, its nonce and its canonical assertions. */
+export function proposalIdOf(logId: string, nonce: string, assertions: readonly AuthorityAssertion[]): string {
+  return bytesToHex(sha256Sync(encodeKernelCbor(['chronolog/proposal/v1', logId, nonce, assertions.map(assertionToPart)])))
+}
+
+/** A quorum in canonical form (sorted, deduplicated, empty lists left out), or null when malformed. */
+export function parseQuorum(raw: unknown): QuorumConfig | null {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const v = raw as Record<string, unknown>
+  if (Object.keys(v).some(k => k !== 'threshold' && k !== 'approvers')) return null
+  if (!isInt(v.threshold) || v.threshold < 1 || v.threshold > MAX_QUORUM_THRESHOLD) return null
+  const a = v.approvers
+  if (a === null || typeof a !== 'object' || Array.isArray(a)) return null
+  const r = a as Record<string, unknown>
+  if (Object.keys(r).some(k => k !== 'roles' && k !== 'accounts' && k !== 'principals')) return null
+  const approvers: { -readonly [K in keyof QuorumApprovers]: QuorumApprovers[K] } = {}
+  for (const key of ['roles', 'accounts', 'principals'] as const) {
+    if (r[key] === undefined) continue
+    // Device keys are ML-DSA-65 public keys in hex
+    const list = key === 'principals' ? sortedStrings(r[key], x => /^[0-9a-f]+$/u.test(x), 4096) : sortedStrings(r[key], key === 'roles' ? x => isRole(x) : undefined)
+    if (list === null) return null
+    if (list.length > 0) (approvers as Record<string, unknown>)[key] = list
+  }
+  if (Object.keys(approvers).length === 0) return null
+  return { threshold: v.threshold, approvers }
+}
+
+function canonicalQuorum(quorum: QuorumConfig): QuorumConfig {
+  const parsed = parseQuorum(quorum)
+  if (parsed === null) throw new Error('AUTHORITY_MALFORMED: invalid quorum')
+  return parsed
+}
 
 /** How signed-in devices join a log (`admission_mode`). */
 export type AdmissionMode = 'attested' | 'approval'
@@ -459,6 +576,14 @@ function assertionToPart(a: AuthorityAssertion): FactPart {
       return { kind: 'assertion', relation: 'group_policy', tuple: [a.group, a.policy === null ? '' : bytesToHex(encodeKernelCbor(canonicalGroupPolicy(a.policy)))] }
     case 'branch_policy':
       return { kind: 'assertion', relation: 'branch_policy', tuple: [a.branch, a.policy === null ? '' : bytesToHex(encodeKernelCbor(canonicalBranchPolicy(a.policy)))] }
+    case 'quorum':
+      return { kind: 'assertion', relation: 'quorum', tuple: [a.quorum === null ? '' : bytesToHex(encodeKernelCbor(canonicalQuorum(a.quorum)))] }
+    case 'propose':
+      return { kind: 'assertion', relation: 'propose', tuple: [a.nonce, a.expiresAtMs, bytesToHex(encodeKernelCbor(a.assertions.map(assertionToPart)))] }
+    case 'endorse':
+      return { kind: 'assertion', relation: 'endorse', tuple: [a.proposalId] }
+    case 'withdraw_proposal':
+      return { kind: 'assertion', relation: 'withdraw_proposal', tuple: [a.proposalId] }
   }
 }
 
@@ -689,6 +814,33 @@ export function partToAssertion(part: FactPart): AuthorityAssertion | null {
       try { policy = parseBranchPolicy(decodeKernelCbor(hexToBytes(t[1]))) } catch { return null }
       return policy === null ? null : { relation: 'branch_policy', branch: t[0], policy }
     }
+    case 'quorum': {
+      if (t.length !== 1 || typeof t[0] !== 'string') return null
+      if (t[0] === '') return { relation: 'quorum', quorum: null }
+      let quorum: QuorumConfig | null
+      try { quorum = parseQuorum(decodeKernelCbor(hexToBytes(t[0]))) } catch { return null }
+      return quorum === null ? null : { relation: 'quorum', quorum }
+    }
+    case 'propose': {
+      if (t.length !== 3 || typeof t[0] !== 'string' || !/^[0-9a-f]{32}$/u.test(t[0]) || !isInt(t[1]) || typeof t[2] !== 'string') return null
+      let parts: unknown
+      try { parts = decodeKernelCbor(hexToBytes(t[2])) } catch { return null }
+      if (!Array.isArray(parts) || parts.length === 0 || parts.length > MAX_PROPOSAL_ASSERTIONS) return null
+      const assertions: AuthorityAssertion[] = []
+      for (const p of parts as unknown[]) {
+        if (p === null || typeof p !== 'object' || (p as { kind?: unknown }).kind !== 'assertion') return null
+        const { relation, tuple } = p as { relation?: unknown; tuple?: unknown }
+        if (typeof relation !== 'string' || !Array.isArray(tuple)) return null
+        const a = partToAssertion({ kind: 'assertion', relation, tuple })
+        if (a === null || !isProposable(a)) return null
+        assertions.push(a)
+      }
+      return { relation: 'propose', nonce: t[0], expiresAtMs: t[1], assertions }
+    }
+    case 'endorse':
+    case 'withdraw_proposal':
+      if (t.length !== 1 || typeof t[0] !== 'string' || !HEX32.test(t[0])) return null
+      return { relation: part.relation, proposalId: t[0] }
     default:
       return null
   }
@@ -1050,6 +1202,10 @@ export interface AuthorityRegistersRecord {
   readonly orgGroupRoles?: ReadonlyMap<string, AuthorityRole>
   /** The organization groups each self-admitted device's attestation named when it joined. */
   readonly joinGroups?: ReadonlyMap<string, readonly string[]>
+  /** The log's governance quorum (`quorum`); none: administrators act alone. */
+  readonly quorum?: QuorumConfig | null
+  /** Pending governance proposals by id. */
+  readonly proposals?: ReadonlyMap<string, ProposalRegister>
 }
 
 /**
@@ -1069,8 +1225,8 @@ export interface GroupPolicy {
 }
 
 const MAX_POLICY_ENTRIES = 64
-const sortedStrings = (v: unknown, valid: (x: string) => boolean = () => true): string[] | null =>
-  Array.isArray(v) && v.length <= MAX_POLICY_ENTRIES && v.every(x => typeof x === 'string' && x.length > 0 && x.length <= 256 && valid(x))
+const sortedStrings = (v: unknown, valid: (x: string) => boolean = () => true, maxLength = 256): string[] | null =>
+  Array.isArray(v) && v.length <= MAX_POLICY_ENTRIES && v.every(x => typeof x === 'string' && x.length > 0 && x.length <= maxLength && valid(x))
     ? [...new Set(v as string[])].sort()
     : null
 
@@ -1240,6 +1396,61 @@ export function groupAdmits(
   return false
 }
 
+/** The account a device counts for under a quorum: `account:<id>`, or `pk:<device>` for a device without one. */
+export function approverKey(regs: AuthorityRegistersRecord, principalHex: string): string {
+  const account = regs.accounts.get(principalHex) ?? regs.settledJoins.get(principalHex)
+  return account !== undefined ? `account:${account}` : `pk:${principalHex}`
+}
+
+/** Whether `principalHex` is a current member the log's quorum names as an approver (false without a quorum). */
+export function quorumApproves(
+  regs: AuthorityRegistersRecord,
+  genesis: Pick<AuthorityGenesis, 'defaultSelfAdmitRole'>,
+  principalHex: string,
+): boolean {
+  const approvers = regs.quorum?.approvers
+  if (approvers === undefined || !isMemberOf(regs, principalHex)) return false
+  const role = effectiveRole(regs, genesis, principalHex)
+  if (role !== null && approvers.roles?.some(r => ROLE_RANK[role] >= ROLE_RANK[r])) return true
+  if (approvers.principals?.includes(principalHex)) return true
+  const account = regs.accounts.get(principalHex) ?? regs.settledJoins.get(principalHex)
+  return account !== undefined && approvers.accounts?.includes(account) === true
+}
+
+/** The accounts (`approverKey`) of the log's current approvers: a quorum's threshold is at most their number. */
+export function quorumApproverAccounts(regs: AuthorityRegistersRecord, genesis: Pick<AuthorityGenesis, 'defaultSelfAdmitRole'>): Set<string> {
+  const out = new Set<string>()
+  if (regs.quorum === undefined || regs.quorum === null) return out
+  for (const p of membersOf(regs)) if (quorumApproves(regs, genesis, p)) out.add(approverKey(regs, p))
+  return out
+}
+
+/** The distinct accounts among a proposal's endorsers that are approvers now: it applies once they reach the threshold. */
+export function proposalEndorsements(
+  regs: AuthorityRegistersRecord,
+  genesis: Pick<AuthorityGenesis, 'defaultSelfAdmitRole'>,
+  proposal: Pick<ProposalRegister, 'endorsers'>,
+): number {
+  return new Set(proposal.endorsers.filter(d => quorumApproves(regs, genesis, d)).map(d => approverKey(regs, d))).size
+}
+
+/** Drop lapsed proposals, then queue `proposal`, within the per-account and per-log bounds (as join requests). */
+function queueProposal(proposals: Map<string, ProposalRegister>, id: string, proposal: ProposalRegister, nowMs: number): void {
+  for (const [k, p] of proposals) if (p.expiresAtMs < nowMs) proposals.delete(k)
+  proposals.set(id, proposal)
+  const mine = [...proposals].filter(([, p]) => p.proposerKey === proposal.proposerKey)
+  for (const [k] of mine.slice(0, Math.max(0, mine.length - MAX_PROPOSALS_PER_ACCOUNT))) proposals.delete(k)
+  while (proposals.size > MAX_PROPOSALS) {
+    // In arrival order: the first proposal of an account holding the most is that account's oldest
+    const counts = new Map<string, number>()
+    for (const p of proposals.values()) counts.set(p.proposerKey, (counts.get(p.proposerKey) ?? 0) + 1)
+    const top = Math.max(...counts.values())
+    for (const [k, p] of proposals) {
+      if (counts.get(p.proposerKey) === top) { proposals.delete(k); break }
+    }
+  }
+}
+
 export interface InviteRegister {
   readonly publicKeyHex: string
   readonly role: AuthorityRole
@@ -1307,6 +1518,10 @@ export class AuthorityRegisters {
   readonly orgGroupRoles = new Map<string, AuthorityRole>()
   /** The organization groups each self-admitted device's attestation named when it joined. */
   readonly joinGroups = new Map<string, readonly string[]>()
+  /** The log's governance quorum (`quorum`); null: administrators act alone. */
+  quorum: QuorumConfig | null = null
+  /** Pending governance proposals by id, oldest first. */
+  readonly proposals = new Map<string, ProposalRegister>()
 
   isSealed(action: string, resource: string): boolean {
     return this.seals.has(`${action}:${resource}`)
@@ -1353,6 +1568,8 @@ export class AuthorityRegisters {
     r.openRoles = this.openRoles
     for (const [k, v] of this.orgGroupRoles) r.orgGroupRoles.set(k, v)
     for (const [k, v] of this.joinGroups) r.joinGroups.set(k, v)
+    r.quorum = this.quorum
+    for (const [k, v] of this.proposals) r.proposals.set(k, v)
     return r
   }
 
@@ -1385,6 +1602,9 @@ export class AuthorityRegisters {
       openRoles: this.openRoles,
       orgGroupRoles: this.orgGroupRoles,
       joinGroups: this.joinGroups,
+      // Left out while unset, so a log without a quorum commits the registers it always did
+      ...(this.quorum !== null ? { quorum: this.quorum } : {}),
+      ...(this.proposals.size > 0 ? { proposals: this.proposals } : {}),
     }
   }
 
@@ -1416,6 +1636,8 @@ export class AuthorityRegisters {
     r.openRoles = [...(record.openRoles ?? [])]
     for (const [k, v] of record.orgGroupRoles ?? []) r.orgGroupRoles.set(k, v)
     for (const [k, v] of record.joinGroups ?? []) r.joinGroups.set(k, v)
+    r.quorum = record.quorum ?? null
+    for (const [k, v] of record.proposals ?? []) r.proposals.set(k, v)
     return r
   }
 
@@ -1564,12 +1786,17 @@ export type AuthorityRejection =
   | 'AUTHORITY_INVITE_EXPIRED'
   | 'AUTHORITY_INVITE_EXHAUSTED'
   | 'AUTHORITY_INVITE_ACCOUNT'
+  | 'AUTHORITY_QUORUM_REQUIRED'
+  | 'AUTHORITY_QUORUM_LOCKOUT'
+  | 'AUTHORITY_PROPOSAL_UNKNOWN'
+  | 'AUTHORITY_PROPOSAL_EXPIRED'
 
 export type AuthorityApplyResult =
   | { readonly ok: true; readonly registers: AuthorityRegisters; readonly evaluation: ReferenceResult }
   | { readonly ok: false; readonly code: AuthorityRejection; readonly reason: string }
 
-const reject = (code: AuthorityRejection, reason: string): AuthorityApplyResult => ({ ok: false, code, reason })
+type AuthorityRejected = Extract<AuthorityApplyResult, { readonly ok: false }>
+const reject = (code: AuthorityRejection, reason: string): AuthorityRejected => ({ ok: false, code, reason })
 
 /**
  * Apply one authority fact at authority time `nowMs`. `current` is the evaluation of `regs`;
@@ -1599,6 +1826,9 @@ export function applyAuthorityFact(
   if (assertions.length === 0 || (selfJoins.length > 0 && assertions.length !== 1 && !boundRedemption)) {
     return reject('AUTHORITY_MALFORMED', 'a join stands alone in its fact')
   }
+  if (assertions.length > 1 && assertions.some(a => a.relation === 'propose' || a.relation === 'endorse' || a.relation === 'withdraw_proposal')) {
+    return reject('AUTHORITY_MALFORMED', 'a proposal, endorsement or withdrawal stands alone in its fact')
+  }
 
   const author = bytesToHex(fact.author)
   const logId = vString(genesis.logId)
@@ -1614,363 +1844,430 @@ export function applyAuthorityFact(
   let boundInvite: { readonly inviteId: string; readonly role: AuthorityRole } | undefined
   let openJoinRole: AuthorityRole | undefined
 
-  for (const a of assertions) {
-    switch (a.relation) {
-      case 'admit': {
-        if (a.principalHex === genesis.creatorPublicKeyHex && author !== genesis.creatorPublicKeyHex) {
-          return reject('AUTHORITY_UNAUTHORIZED', 'only the creator changes the creator role')
+  // Apply `list` as authored by `author` holding what `has` grants: the fact's own assertions, or a
+  // proposal's once its quorum is reached (each checked as if an administrator authored it)
+  const run = (list: readonly AuthorityAssertion[], author: string, has: (action: string) => boolean): AuthorityRejected | null => {
+    for (const a of list) {
+      switch (a.relation) {
+        case 'admit': {
+          if (a.principalHex === genesis.creatorPublicKeyHex && author !== genesis.creatorPublicKeyHex) {
+            return reject('AUTHORITY_UNAUTHORIZED', 'only the creator changes the creator role')
+          }
+          // Account roles and group policies follow accounts: binding a device to an account that
+          // carries anything by name (other than the one its attested join request or its earlier
+          // binding verified) needs the owner's admin. A fresh account (an invite keyring's) needs admit
+          const verifiedAccount = next.joinRequests.get(a.principalHex)?.accountId ?? next.accounts.get(a.principalHex) ?? next.settledJoins.get(a.principalHex)
+          const unverifiedAccount = a.accountId !== undefined && a.accountId !== verifiedAccount && accountCarriesGrants(next, a.accountId)
+          const need = (STRONG_ROLES.has(a.role) || isStrong(a.principalHex) || next.revoked.has(a.principalHex) || unverifiedAccount) ? 'admin' : 'admit'
+          if (!has(need)) return reject('AUTHORITY_UNAUTHORIZED', `admitting a ${a.role} needs ${need}`)
+          next.roles.set(a.principalHex, a.role)
+          next.revoked.delete(a.principalHex)
+          next.joinRequests.delete(a.principalHex)
+          if (a.accountId !== undefined) next.accounts.set(a.principalHex, a.accountId)
+          break
         }
-        // Account roles and group policies follow accounts: binding a device to an account that
-        // carries anything by name (other than the one its attested join request or its earlier
-        // binding verified) needs the owner's admin. A fresh account (an invite keyring's) needs admit
-        const verifiedAccount = next.joinRequests.get(a.principalHex)?.accountId ?? next.accounts.get(a.principalHex) ?? next.settledJoins.get(a.principalHex)
-        const unverifiedAccount = a.accountId !== undefined && a.accountId !== verifiedAccount && accountCarriesGrants(next, a.accountId)
-        const need = (STRONG_ROLES.has(a.role) || isStrong(a.principalHex) || next.revoked.has(a.principalHex) || unverifiedAccount) ? 'admin' : 'admit'
-        if (!has(need)) return reject('AUTHORITY_UNAUTHORIZED', `admitting a ${a.role} needs ${need}`)
-        next.roles.set(a.principalHex, a.role)
-        next.revoked.delete(a.principalHex)
-        next.joinRequests.delete(a.principalHex)
-        if (a.accountId !== undefined) next.accounts.set(a.principalHex, a.accountId)
-        break
-      }
-      case 'revoke_device': {
-        if (a.principalHex === genesis.creatorPublicKeyHex && author !== genesis.creatorPublicKeyHex) {
-          return reject('AUTHORITY_UNAUTHORIZED', 'only the creator removes the creator')
+        case 'revoke_device': {
+          if (a.principalHex === genesis.creatorPublicKeyHex && author !== genesis.creatorPublicKeyHex) {
+            return reject('AUTHORITY_UNAUTHORIZED', 'only the creator removes the creator')
+          }
+          if (a.principalHex !== author) {
+            const need = isStrong(a.principalHex) ? 'admin' : 'admit'
+            if (!has(need)) return reject('AUTHORITY_UNAUTHORIZED', `removing this device needs ${need}`)
+          }
+          next.revoked.add(a.principalHex)
+          next.wrapKeys.delete(a.principalHex)
+          next.roles.delete(a.principalHex)
+          next.settledJoins.delete(a.principalHex)
+          next.openJoins.delete(a.principalHex)
+          next.joinGroups.delete(a.principalHex)
+          next.joinRequests.delete(a.principalHex)
+          break
         }
-        if (a.principalHex !== author) {
-          const need = isStrong(a.principalHex) ? 'admin' : 'admit'
-          if (!has(need)) return reject('AUTHORITY_UNAUTHORIZED', `removing this device needs ${need}`)
+        case 'admission_mode': {
+          // Requiring approval tightens admission: any admitter may. Lifting it needs an owner's
+          // device; an agent or a hosted connection may require approval, never lift it.
+          const lifting = a.mode === 'attested' && next.admissionMode === 'approval'
+          if (!has(lifting ? 'admin' : 'admit')) return reject('AUTHORITY_UNAUTHORIZED', `changing how devices join needs ${lifting ? 'admin' : 'admit'}`)
+          if (lifting && /^(?:agent|mcp):/u.test(next.accounts.get(author) ?? '')) {
+            return reject('AUTHORITY_UNAUTHORIZED', "only a person's device turns approval off")
+          }
+          next.admissionMode = a.mode
+          if (a.mode === 'attested') next.joinRequests.clear()
+          break
         }
-        next.revoked.add(a.principalHex)
-        next.wrapKeys.delete(a.principalHex)
-        next.roles.delete(a.principalHex)
-        next.settledJoins.delete(a.principalHex)
-        next.openJoins.delete(a.principalHex)
-        next.joinGroups.delete(a.principalHex)
-        next.joinRequests.delete(a.principalHex)
-        break
-      }
-      case 'admission_mode': {
-        // Requiring approval tightens admission: any admitter may. Lifting it needs an owner's
-        // device; an agent or a hosted connection may require approval, never lift it.
-        const lifting = a.mode === 'attested' && next.admissionMode === 'approval'
-        if (!has(lifting ? 'admin' : 'admit')) return reject('AUTHORITY_UNAUTHORIZED', `changing how devices join needs ${lifting ? 'admin' : 'admit'}`)
-        if (lifting && /^(?:agent|mcp):/u.test(next.accounts.get(author) ?? '')) {
-          return reject('AUTHORITY_UNAUTHORIZED', "only a person's device turns approval off")
+        case 'approval_scope': {
+          // Holding every account back tightens admission: any admitter may. Widening it again
+          // needs an owner's device, as lifting approval does
+          const widening = a.scope === 'unnamed' && next.approvalScope === 'every'
+          if (!has(widening ? 'admin' : 'admit')) return reject('AUTHORITY_UNAUTHORIZED', `changing whom approval holds back needs ${widening ? 'admin' : 'admit'}`)
+          if (widening && /^(?:agent|mcp):/u.test(next.accounts.get(author) ?? '')) {
+            return reject('AUTHORITY_UNAUTHORIZED', "only a person's device lets named accounts skip approval again")
+          }
+          next.approvalScope = a.scope
+          break
         }
-        next.admissionMode = a.mode
-        if (a.mode === 'attested') next.joinRequests.clear()
-        break
-      }
-      case 'approval_scope': {
-        // Holding every account back tightens admission: any admitter may. Widening it again
-        // needs an owner's device, as lifting approval does
-        const widening = a.scope === 'unnamed' && next.approvalScope === 'every'
-        if (!has(widening ? 'admin' : 'admit')) return reject('AUTHORITY_UNAUTHORIZED', `changing whom approval holds back needs ${widening ? 'admin' : 'admit'}`)
-        if (widening && /^(?:agent|mcp):/u.test(next.accounts.get(author) ?? '')) {
-          return reject('AUTHORITY_UNAUTHORIZED', "only a person's device lets named accounts skip approval again")
+        case 'owner_grant': {
+          if (!has('admin')) return reject('AUTHORITY_UNAUTHORIZED', 'changing the owner grant needs admin')
+          next.ownerGrant = a.role
+          break
         }
-        next.approvalScope = a.scope
-        break
-      }
-      case 'owner_grant': {
-        if (!has('admin')) return reject('AUTHORITY_UNAUTHORIZED', 'changing the owner grant needs admin')
-        next.ownerGrant = a.role
-        break
-      }
-      case 'decline_join': {
-        if (!has('admit')) return reject('AUTHORITY_UNAUTHORIZED', 'declining a join request needs admit')
-        next.joinRequests.delete(a.principalHex)
-        break
-      }
-      case 'branch_policy': {
-        if (!has('admin')) return reject('AUTHORITY_UNAUTHORIZED', 'setting who reads a branch needs admin')
-        if (a.policy === null) next.branchPolicies.delete(a.branch)
-        else next.branchPolicies.set(a.branch, a.policy)
-        break
-      }
-      case 'group_policy': {
-        if (!has('admin')) return reject('AUTHORITY_UNAUTHORIZED', 'setting who holds a key group needs admin')
-        if (a.policy === null) next.groupPolicies.delete(a.group)
-        else next.groupPolicies.set(a.group, a.policy)
-        break
-      }
-      case 'account_role': {
-        const existingRole = next.accountRoles.get(a.accountId)
-        if (a.accountId === genesis.creatorAccountId && existingRole === 'owner' && a.role !== 'owner' && author !== genesis.creatorPublicKeyHex) {
-          return reject('AUTHORITY_UNAUTHORIZED', 'only the creator changes the creator account role')
+        case 'decline_join': {
+          if (!has('admit')) return reject('AUTHORITY_UNAUTHORIZED', 'declining a join request needs admit')
+          next.joinRequests.delete(a.principalHex)
+          break
         }
-        const need = (STRONG_ROLES.has(a.role) || (existingRole !== undefined && STRONG_ROLES.has(existingRole))) ? 'admin' : 'admit'
-        if (!has(need)) return reject('AUTHORITY_UNAUTHORIZED', `giving an account the ${a.role} role needs ${need}`)
-        next.accountRoles.set(a.accountId, a.role)
-        break
-      }
-      case 'join': {
-        if (genesis.admissionPreset !== 'attestedAdmission') {
-          return reject('AUTHORITY_MALFORMED', 'this log does not take attested joins')
+        case 'branch_policy': {
+          if (!has('admin')) return reject('AUTHORITY_UNAUTHORIZED', 'setting who reads a branch needs admin')
+          if (a.policy === null) next.branchPolicies.delete(a.branch)
+          else next.branchPolicies.set(a.branch, a.policy)
+          break
         }
-        const body: JoinAttestationBody = {
-          logId: genesis.logId,
-          deviceHex: author,
-          accountId: a.accountId,
-          issuedAtMs: a.issuedAtMs,
-          expiresAtMs: a.expiresAtMs,
-          groups: a.groups ?? [],
+        case 'group_policy': {
+          if (!has('admin')) return reject('AUTHORITY_UNAUTHORIZED', 'setting who holds a key group needs admin')
+          if (a.policy === null) next.groupPolicies.delete(a.group)
+          else next.groupPolicies.set(a.group, a.policy)
+          break
         }
-        if (!verifyJoinAttestation(a.issuerHex, body, a.signatureHex)) {
-          return reject('AUTHORITY_ATTESTATION_INVALID', 'the issuer signature does not cover this device and log')
+        case 'account_role': {
+          const existingRole = next.accountRoles.get(a.accountId)
+          if (a.accountId === genesis.creatorAccountId && existingRole === 'owner' && a.role !== 'owner' && author !== genesis.creatorPublicKeyHex) {
+            return reject('AUTHORITY_UNAUTHORIZED', 'only the creator changes the creator account role')
+          }
+          const need = (STRONG_ROLES.has(a.role) || (existingRole !== undefined && STRONG_ROLES.has(existingRole))) ? 'admin' : 'admit'
+          if (!has(need)) return reject('AUTHORITY_UNAUTHORIZED', `giving an account the ${a.role} role needs ${need}`)
+          next.accountRoles.set(a.accountId, a.role)
+          break
         }
-        pendingJoin = {
-          device: author,
-          account: a.accountId,
-          issuer: a.issuerHex,
-          signatureHex: a.signatureHex,
-          issuedAt: a.issuedAtMs,
-          expires: a.expiresAtMs,
-          groups: a.groups ?? [],
+        case 'join': {
+          if (genesis.admissionPreset !== 'attestedAdmission') {
+            return reject('AUTHORITY_MALFORMED', 'this log does not take attested joins')
+          }
+          const body: JoinAttestationBody = {
+            logId: genesis.logId,
+            deviceHex: author,
+            accountId: a.accountId,
+            issuedAtMs: a.issuedAtMs,
+            expiresAtMs: a.expiresAtMs,
+            groups: a.groups ?? [],
+          }
+          if (!verifyJoinAttestation(a.issuerHex, body, a.signatureHex)) {
+            return reject('AUTHORITY_ATTESTATION_INVALID', 'the issuer signature does not cover this device and log')
+          }
+          pendingJoin = {
+            device: author,
+            account: a.accountId,
+            issuer: a.issuerHex,
+            signatureHex: a.signatureHex,
+            issuedAt: a.issuedAtMs,
+            expires: a.expiresAtMs,
+            groups: a.groups ?? [],
+          }
+          break
         }
-        break
-      }
-      case 'group_epoch': {
-        // A group a removed device still reads (stale) may be rekeyed by any writer the group
-        // admits too: a group only writers hold would otherwise keep writing to the removed one
-        const healing = next.staleGroups.has(a.group) && has('write')
-        if (!has('admit') && !has('deliver_keys') && !healing) return reject('AUTHORITY_UNAUTHORIZED', 'starting a group epoch needs admit or deliver_keys (or write, for a stale group)')
-        // Whoever starts an epoch knows its key: only a member the group's policy admits
-        if (!groupAdmits(next, genesis, a.group, author)) return reject('AUTHORITY_UNAUTHORIZED', `group ${a.group} is not this device's to key`)
-        if (!validPseudonyms(a.pseudonyms)) return reject('AUTHORITY_MALFORMED', 'pseudonyms must be sorted distinct sha256 hex')
-        rotated.add(a.group)
-        const g = next.groups.get(a.group)
-        // A group's first epoch may be any (a fork continues its parent's numbering); after
-        // that, epochs advance one at a time.
-        const expected = g === undefined ? a.epoch : g.currentEpoch + 1
-        if (a.epoch !== expected) {
-          return reject('AUTHORITY_MALFORMED', `group ${a.group} is at epoch ${expected - 1}; the next epoch is ${expected}`)
+        case 'group_epoch': {
+          // A group a removed device still reads (stale) may be rekeyed by any writer the group
+          // admits too: a group only writers hold would otherwise keep writing to the removed one
+          const healing = next.staleGroups.has(a.group) && has('write')
+          if (!has('admit') && !has('deliver_keys') && !healing) return reject('AUTHORITY_UNAUTHORIZED', 'starting a group epoch needs admit or deliver_keys (or write, for a stale group)')
+          // Whoever starts an epoch knows its key: only a member the group's policy admits
+          if (!groupAdmits(next, genesis, a.group, author)) return reject('AUTHORITY_UNAUTHORIZED', `group ${a.group} is not this device's to key`)
+          if (!validPseudonyms(a.pseudonyms)) return reject('AUTHORITY_MALFORMED', 'pseudonyms must be sorted distinct sha256 hex')
+          rotated.add(a.group)
+          const g = next.groups.get(a.group)
+          // A group's first epoch may be any (a fork continues its parent's numbering); after
+          // that, epochs advance one at a time.
+          const expected = g === undefined ? a.epoch : g.currentEpoch + 1
+          if (a.epoch !== expected) {
+            return reject('AUTHORITY_MALFORMED', `group ${a.group} is at epoch ${expected - 1}; the next epoch is ${expected}`)
+          }
+          if (g === undefined) {
+            next.groups.set(a.group, {
+              currentEpoch: a.epoch,
+              minWriteEpoch: a.epoch,
+              commitments: new Map([[a.epoch, a.keyCommitment]]),
+              pseudonyms: new Map([[a.epoch, new Set(a.pseudonyms)]]),
+            })
+          } else {
+            g.currentEpoch = a.epoch
+            g.minWriteEpoch = a.epoch
+            g.commitments.set(a.epoch, a.keyCommitment)
+            g.pseudonyms.set(a.epoch, new Set(a.pseudonyms))
+          }
+          break
         }
-        if (g === undefined) {
-          next.groups.set(a.group, {
-            currentEpoch: a.epoch,
-            minWriteEpoch: a.epoch,
-            commitments: new Map([[a.epoch, a.keyCommitment]]),
-            pseudonyms: new Map([[a.epoch, new Set(a.pseudonyms)]]),
+        case 'group_pseudonyms': {
+          if (!has('admit') && !has('deliver_keys')) return reject('AUTHORITY_UNAUTHORIZED', 'listing pseudonyms needs admit or deliver_keys')
+          if (a.pseudonyms.length === 0 || !validPseudonyms(a.pseudonyms)) {
+            return reject('AUTHORITY_MALFORMED', 'pseudonyms must be sorted distinct sha256 hex')
+          }
+          const listed = next.groups.get(a.group)?.pseudonyms.get(a.epoch)
+          if (listed === undefined) return reject('AUTHORITY_MALFORMED', `group ${a.group} has no epoch ${a.epoch}`)
+          if (a.pseudonyms.some(h => listed.has(h))) return reject('AUTHORITY_MALFORMED', 'a pseudonym is already listed')
+          // Copy on write: earlier registers share this set
+          next.groups.get(a.group)!.pseudonyms.set(a.epoch, new Set([...listed, ...a.pseudonyms]))
+          break
+        }
+        case 'import': {
+          // Declaring an alias, or pointing it at another source, is governance (`bind`). Moving a
+          // declared alias to a later cut of the same source only relays newer data (`read`).
+          const declared = next.imports.get(a.alias)
+          const relay =
+            declared !== undefined && declared.sourceLogId === a.sourceLogId && declared.viewName === a.viewName
+          // The sequencer comes from a genesis that hashes to the source log id, never from a claim,
+          // and moves on only through takeovers its clause authorises.
+          let from: { readonly epoch: number; readonly sequencerHex: string }
+          let clause: SequencerTakeoverClause | null
+          if (relay) {
+            from = { epoch: declared.sequencerEpoch, sequencerHex: declared.sequencerHex }
+            clause = declared.takeoverClause ?? null
+          } else {
+            const g = a.sourceGenesis
+            if (g === undefined) return reject('AUTHORITY_MALFORMED', 'declaring an import needs the source genesis')
+            if (g.logId !== a.sourceLogId || genesisLogId(g) !== a.sourceLogId || typeof g.sequencerPublicKeyHex !== 'string') {
+              return reject('AUTHORITY_MALFORMED', 'the import genesis is not the source log genesis')
+            }
+            from = { epoch: 1, sequencerHex: g.sequencerPublicKeyHex }
+            try {
+              clause = takeoverClauseOf(g)
+            } catch (err) {
+              return reject('AUTHORITY_MALFORMED', String(err))
+            }
+          }
+          // A caller may pass the source's whole chain: takeovers the import already follows are skipped
+          const pending = (a.takeovers ?? []).filter(t => typeof t?.statement?.epoch !== 'number' || t.statement.epoch > from.epoch)
+          const followed = followTakeovers({ logId: a.sourceLogId, clause, from, takeovers: pending, nowMs })
+          if (!followed.ok) return reject('AUTHORITY_MALFORMED', followed.reason)
+          const cut = verifyImportCut({ sourceLogId: a.sourceLogId, viewName: a.viewName, chain: followed.chain, statement: a.statement })
+          if (!cut.ok) return reject('AUTHORITY_MALFORMED', cut.reason)
+          if (relay && cut.height < declared.height) {
+            return reject('AUTHORITY_MALFORMED', `import ${a.alias} is already at height ${declared.height}`)
+          }
+          if (!has(relay ? 'read' : 'bind')) {
+            return reject('AUTHORITY_UNAUTHORIZED', relay ? 'relaying an import cut needs read' : 'declaring an import needs bind')
+          }
+          next.imports.set(a.alias, {
+            sourceLogId: a.sourceLogId,
+            viewName: a.viewName,
+            sequencerHex: followed.chain.sequencerHex,
+            sequencerEpoch: followed.chain.epoch,
+            ...(clause !== null ? { takeoverClause: clause } : {}),
+            height: cut.height,
+            statementHash: cut.statementHash,
+            root: cut.root,
           })
-        } else {
-          g.currentEpoch = a.epoch
-          g.minWriteEpoch = a.epoch
-          g.commitments.set(a.epoch, a.keyCommitment)
-          g.pseudonyms.set(a.epoch, new Set(a.pseudonyms))
-        }
-        break
-      }
-      case 'group_pseudonyms': {
-        if (!has('admit') && !has('deliver_keys')) return reject('AUTHORITY_UNAUTHORIZED', 'listing pseudonyms needs admit or deliver_keys')
-        if (a.pseudonyms.length === 0 || !validPseudonyms(a.pseudonyms)) {
-          return reject('AUTHORITY_MALFORMED', 'pseudonyms must be sorted distinct sha256 hex')
-        }
-        const listed = next.groups.get(a.group)?.pseudonyms.get(a.epoch)
-        if (listed === undefined) return reject('AUTHORITY_MALFORMED', `group ${a.group} has no epoch ${a.epoch}`)
-        if (a.pseudonyms.some(h => listed.has(h))) return reject('AUTHORITY_MALFORMED', 'a pseudonym is already listed')
-        // Copy on write: earlier registers share this set
-        next.groups.get(a.group)!.pseudonyms.set(a.epoch, new Set([...listed, ...a.pseudonyms]))
-        break
-      }
-      case 'import': {
-        // Declaring an alias, or pointing it at another source, is governance (`bind`). Moving a
-        // declared alias to a later cut of the same source only relays newer data (`read`).
-        const declared = next.imports.get(a.alias)
-        const relay =
-          declared !== undefined && declared.sourceLogId === a.sourceLogId && declared.viewName === a.viewName
-        // The sequencer comes from a genesis that hashes to the source log id, never from a claim,
-        // and moves on only through takeovers its clause authorises.
-        let from: { readonly epoch: number; readonly sequencerHex: string }
-        let clause: SequencerTakeoverClause | null
-        if (relay) {
-          from = { epoch: declared.sequencerEpoch, sequencerHex: declared.sequencerHex }
-          clause = declared.takeoverClause ?? null
-        } else {
-          const g = a.sourceGenesis
-          if (g === undefined) return reject('AUTHORITY_MALFORMED', 'declaring an import needs the source genesis')
-          if (g.logId !== a.sourceLogId || genesisLogId(g) !== a.sourceLogId || typeof g.sequencerPublicKeyHex !== 'string') {
-            return reject('AUTHORITY_MALFORMED', 'the import genesis is not the source log genesis')
-          }
-          from = { epoch: 1, sequencerHex: g.sequencerPublicKeyHex }
-          try {
-            clause = takeoverClauseOf(g)
-          } catch (err) {
-            return reject('AUTHORITY_MALFORMED', String(err))
-          }
-        }
-        // A caller may pass the source's whole chain: takeovers the import already follows are skipped
-        const pending = (a.takeovers ?? []).filter(t => typeof t?.statement?.epoch !== 'number' || t.statement.epoch > from.epoch)
-        const followed = followTakeovers({ logId: a.sourceLogId, clause, from, takeovers: pending, nowMs })
-        if (!followed.ok) return reject('AUTHORITY_MALFORMED', followed.reason)
-        const cut = verifyImportCut({ sourceLogId: a.sourceLogId, viewName: a.viewName, chain: followed.chain, statement: a.statement })
-        if (!cut.ok) return reject('AUTHORITY_MALFORMED', cut.reason)
-        if (relay && cut.height < declared.height) {
-          return reject('AUTHORITY_MALFORMED', `import ${a.alias} is already at height ${declared.height}`)
-        }
-        if (!has(relay ? 'read' : 'bind')) {
-          return reject('AUTHORITY_UNAUTHORIZED', relay ? 'relaying an import cut needs read' : 'declaring an import needs bind')
-        }
-        next.imports.set(a.alias, {
-          sourceLogId: a.sourceLogId,
-          viewName: a.viewName,
-          sequencerHex: followed.chain.sequencerHex,
-          sequencerEpoch: followed.chain.epoch,
-          ...(clause !== null ? { takeoverClause: clause } : {}),
-          height: cut.height,
-          statementHash: cut.statementHash,
-          root: cut.root,
-        })
-        break
-      }
-      case 'bind': {
-        if (!has('bind')) return reject('AUTHORITY_UNAUTHORIZED', 'binding a topic needs bind')
-        if (next.isSealed('bind', a.topic)) return reject('AUTHORITY_SEALED', `bind on ${a.topic} is sealed`)
-        const bound = next.bindings.get(a.topic)
-        if (bound !== undefined && bound.domain !== a.domain) {
-          return reject('AUTHORITY_MALFORMED', `${a.topic} is bound in domain ${bound.domain}`)
-        }
-        next.bindings.set(a.topic, {
-          topic: a.topic,
-          domain: a.domain,
-          module: a.module,
-          exportName: a.exportName,
-          imports: a.imports,
-          builtins: a.builtins,
-          initialState: a.initialState,
-          programHash: bindingProgramHash(a),
-        })
-        break
-      }
-      case 'wrap_key': {
-        if (!has('read')) return reject('AUTHORITY_UNAUTHORIZED', 'publishing a wrap key needs read')
-        next.wrapKeys.set(author, a.wrapKeyHex)
-        break
-      }
-      case 'member_wrap_key': {
-        if (!has('admit')) return reject('AUTHORITY_UNAUTHORIZED', "stating a member's wrap key needs admit")
-        if (!next.roles.has(a.principalHex) || next.revoked.has(a.principalHex)) return reject('AUTHORITY_MALFORMED', 'the wrap key must name a current member')
-        if (!next.wrapKeys.has(a.principalHex)) next.wrapKeys.set(a.principalHex, a.wrapKeyHex)
-        break
-      }
-      case 'seal': {
-        if (!has('admin')) return reject('AUTHORITY_UNAUTHORIZED', 'sealing needs admin')
-        next.seals.add(`${a.action}:${a.resource}`)
-        break
-      }
-      case 'release': {
-        if (!has('bind')) return reject('AUTHORITY_UNAUTHORIZED', 'publishing a release needs bind')
-        if (next.isSealed('release', a.branch)) return reject('AUTHORITY_UNAUTHORIZED', `branch ${a.branch} is sealed`)
-        next.releases.set(a.branch, { treeRoot: a.treeRoot, entry: a.entry, files: a.files, author })
-        break
-      }
-      case 'unrelease': {
-        if (!has('bind')) return reject('AUTHORITY_UNAUTHORIZED', 'withdrawing a release needs bind')
-        if (next.isSealed('release', a.branch)) return reject('AUTHORITY_UNAUTHORIZED', `branch ${a.branch} is sealed`)
-        next.releases.delete(a.branch)
-        break
-      }
-      case 'route': {
-        if (!has('admin')) return reject('AUTHORITY_UNAUTHORIZED', 'routing participants needs admin')
-        if (a.branch === null) next.routes.delete(a.key)
-        else next.routes.set(a.key, a.branch)
-        break
-      }
-      case 'bad_notice':
-      case 'bad_notice_confirm': {
-        if (!has('read')) return reject('AUTHORITY_UNAUTHORIZED', 'reporting a notice needs read')
-        if (a.senderHex === author) return reject('AUTHORITY_MALFORMED', 'a sender cannot report its own notice')
-        const record: BadNoticeRecord = { group: a.group, sender: a.senderHex, factHash: a.factHash, by: author }
-        const key = `${a.group}|${a.senderHex}|${a.factHash}|${author}`
-        if (a.relation === 'bad_notice') next.badNotices.set(key, record)
-        else next.badNoticeConfirms.set(key, record)
-        break
-      }
-      case 'invite': {
-        const need = STRONG_ROLES.has(a.role) ? 'admin' : 'admit'
-        if (!has(need)) return reject('AUTHORITY_UNAUTHORIZED', `inviting a ${a.role} needs ${need}`)
-        const id = inviteIdOf(a.publicKeyHex)
-        if (next.invites.has(id)) return reject('AUTHORITY_MALFORMED', 'this invite key is already used')
-        next.invites.set(id, { publicKeyHex: a.publicKeyHex, role: a.role, maxUses: a.maxUses, expiresAtMs: a.expiresAtMs, uses: 0, revoked: false, redeemers: [], ...(a.accountDigest !== undefined ? { accountDigest: a.accountDigest } : {}) })
-        break
-      }
-      case 'revoke_invite': {
-        const inv = next.invites.get(a.inviteId)
-        if (inv === undefined) return reject('AUTHORITY_MALFORMED', 'no such invite')
-        if (!has(STRONG_ROLES.has(inv.role) ? 'admin' : 'admit')) return reject('AUTHORITY_UNAUTHORIZED', 'withdrawing this invite needs admit')
-        next.invites.set(a.inviteId, { ...inv, revoked: true })
-        break
-      }
-      case 'redeem': {
-        const inv = next.invites.get(a.inviteId)
-        if (inv === undefined || inv.revoked) return reject('AUTHORITY_INVITE_INVALID', 'no such invite, or it was withdrawn')
-        // A bound invite (an email invite, say) redeems only with an attested join, earlier in
-        // this fact, for its account: a forwarded link is no use to anyone else
-        if (inv.accountDigest !== undefined && (pendingJoin === undefined || inviteAccountDigest(genesis.logId, pendingJoin.account) !== inv.accountDigest)) {
-          return reject('AUTHORITY_INVITE_ACCOUNT', 'this invitation is for another account: sign in as the invited account')
-        }
-        // A device that redeemed it already (a join retried after its answer was lost, or waiting
-        // for approval) spends nothing again
-        if (!inv.redeemers.includes(author) || next.revoked.has(author)) {
-          if (nowMs > inv.expiresAtMs) return reject('AUTHORITY_INVITE_EXPIRED', 'the invite expired')
-          if (inv.uses >= inv.maxUses) return reject('AUTHORITY_INVITE_EXHAUSTED', 'the invite has no uses left')
-          if (next.revoked.has(author)) return reject('AUTHORITY_UNAUTHORIZED', 'this device was removed; an admin re-admits it')
-          let valid: boolean
-          try {
-            valid = verifyMLDSA65Sync(hexToBytes(inv.publicKeyHex), inviteRedeemMessage({ logId: genesis.logId, inviteId: a.inviteId, deviceHex: author }), hexToBytes(a.signatureHex))
-          } catch {
-            valid = false
-          }
-          if (!valid) return reject('AUTHORITY_INVITE_INVALID', 'the invite signature does not cover this device and log')
-          next.invites.set(a.inviteId, { ...inv, uses: inv.uses + 1, redeemers: [...inv.redeemers, author] })
-        }
-        // A bound invite's role follows once the rules accept its join (below)
-        if (inv.accountDigest !== undefined) {
-          boundInvite = { inviteId: a.inviteId, role: inv.role }
           break
         }
-        // An existing stronger role stays
-        if (next.roles.has(author)) break
-        // A log that requires approval keeps the redemption as a request: a forwarded invite link
-        // lets no one in unseen. An admitter approves it with the invite's role
-        if (next.admissionMode === 'approval') {
-          queueJoinRequest(next.joinRequests, author, { inviteId: a.inviteId, role: inv.role, requestedAtMs: nowMs })
-          break
-        }
-        next.roles.set(author, inv.role)
-        break
-      }
-      case 'open_join': {
-        if (!next.openRoles.includes(a.role) || next.revoked.has(author)) {
-          return reject('AUTHORITY_OPEN_ROLE_REJECTED', `${a.role} is not an open role, or the device was removed`)
-        }
-        // A log that requires approval holds open joins back too, as requests with their role
-        if (next.admissionMode === 'approval' && !next.roles.has(author) && !next.settledJoins.has(author)) {
-          queueJoinRequest(next.joinRequests, author, { role: a.role, requestedAtMs: nowMs })
-          break
-        }
-        openJoinRole = a.role
-        next.openJoins.set(author, a.role)
-        break
-      }
-      case 'open_roles': {
-        if (!has('admin')) return reject('AUTHORITY_UNAUTHORIZED', 'opening or closing roles needs admin')
-        next.openRoles = [...a.roles]
-        break
-      }
-      case 'org_group_role': {
-        if (!has('admin')) return reject('AUTHORITY_UNAUTHORIZED', 'setting an organization group rule needs admin')
-        if (a.role === null) next.orgGroupRoles.delete(a.group)
-        else {
-          if (!next.orgGroupRoles.has(a.group) && next.orgGroupRoles.size >= MAX_ORG_GROUP_RULES) {
-            return reject('AUTHORITY_MALFORMED', `a log keeps at most ${MAX_ORG_GROUP_RULES} organization group rules`)
+        case 'bind': {
+          if (!has('bind')) return reject('AUTHORITY_UNAUTHORIZED', 'binding a topic needs bind')
+          if (next.isSealed('bind', a.topic)) return reject('AUTHORITY_SEALED', `bind on ${a.topic} is sealed`)
+          const bound = next.bindings.get(a.topic)
+          if (bound !== undefined && bound.domain !== a.domain) {
+            return reject('AUTHORITY_MALFORMED', `${a.topic} is bound in domain ${bound.domain}`)
           }
-          next.orgGroupRoles.set(a.group, a.role)
+          next.bindings.set(a.topic, {
+            topic: a.topic,
+            domain: a.domain,
+            module: a.module,
+            exportName: a.exportName,
+            imports: a.imports,
+            builtins: a.builtins,
+            initialState: a.initialState,
+            programHash: bindingProgramHash(a),
+          })
+          break
         }
-        break
+        case 'wrap_key': {
+          if (!has('read')) return reject('AUTHORITY_UNAUTHORIZED', 'publishing a wrap key needs read')
+          next.wrapKeys.set(author, a.wrapKeyHex)
+          break
+        }
+        case 'member_wrap_key': {
+          if (!has('admit')) return reject('AUTHORITY_UNAUTHORIZED', "stating a member's wrap key needs admit")
+          if (!next.roles.has(a.principalHex) || next.revoked.has(a.principalHex)) return reject('AUTHORITY_MALFORMED', 'the wrap key must name a current member')
+          if (!next.wrapKeys.has(a.principalHex)) next.wrapKeys.set(a.principalHex, a.wrapKeyHex)
+          break
+        }
+        case 'seal': {
+          if (!has('admin')) return reject('AUTHORITY_UNAUTHORIZED', 'sealing needs admin')
+          next.seals.add(`${a.action}:${a.resource}`)
+          break
+        }
+        case 'release': {
+          if (!has('bind')) return reject('AUTHORITY_UNAUTHORIZED', 'publishing a release needs bind')
+          if (next.isSealed('release', a.branch)) return reject('AUTHORITY_UNAUTHORIZED', `branch ${a.branch} is sealed`)
+          next.releases.set(a.branch, { treeRoot: a.treeRoot, entry: a.entry, files: a.files, author })
+          break
+        }
+        case 'unrelease': {
+          if (!has('bind')) return reject('AUTHORITY_UNAUTHORIZED', 'withdrawing a release needs bind')
+          if (next.isSealed('release', a.branch)) return reject('AUTHORITY_UNAUTHORIZED', `branch ${a.branch} is sealed`)
+          next.releases.delete(a.branch)
+          break
+        }
+        case 'route': {
+          if (!has('admin')) return reject('AUTHORITY_UNAUTHORIZED', 'routing participants needs admin')
+          if (a.branch === null) next.routes.delete(a.key)
+          else next.routes.set(a.key, a.branch)
+          break
+        }
+        case 'bad_notice':
+        case 'bad_notice_confirm': {
+          if (!has('read')) return reject('AUTHORITY_UNAUTHORIZED', 'reporting a notice needs read')
+          if (a.senderHex === author) return reject('AUTHORITY_MALFORMED', 'a sender cannot report its own notice')
+          const record: BadNoticeRecord = { group: a.group, sender: a.senderHex, factHash: a.factHash, by: author }
+          const key = `${a.group}|${a.senderHex}|${a.factHash}|${author}`
+          if (a.relation === 'bad_notice') next.badNotices.set(key, record)
+          else next.badNoticeConfirms.set(key, record)
+          break
+        }
+        case 'invite': {
+          const need = STRONG_ROLES.has(a.role) ? 'admin' : 'admit'
+          if (!has(need)) return reject('AUTHORITY_UNAUTHORIZED', `inviting a ${a.role} needs ${need}`)
+          const id = inviteIdOf(a.publicKeyHex)
+          if (next.invites.has(id)) return reject('AUTHORITY_MALFORMED', 'this invite key is already used')
+          next.invites.set(id, { publicKeyHex: a.publicKeyHex, role: a.role, maxUses: a.maxUses, expiresAtMs: a.expiresAtMs, uses: 0, revoked: false, redeemers: [], ...(a.accountDigest !== undefined ? { accountDigest: a.accountDigest } : {}) })
+          break
+        }
+        case 'revoke_invite': {
+          const inv = next.invites.get(a.inviteId)
+          if (inv === undefined) return reject('AUTHORITY_MALFORMED', 'no such invite')
+          if (!has(STRONG_ROLES.has(inv.role) ? 'admin' : 'admit')) return reject('AUTHORITY_UNAUTHORIZED', 'withdrawing this invite needs admit')
+          next.invites.set(a.inviteId, { ...inv, revoked: true })
+          break
+        }
+        case 'redeem': {
+          const inv = next.invites.get(a.inviteId)
+          if (inv === undefined || inv.revoked) return reject('AUTHORITY_INVITE_INVALID', 'no such invite, or it was withdrawn')
+          // A bound invite (an email invite, say) redeems only with an attested join, earlier in
+          // this fact, for its account: a forwarded link is no use to anyone else
+          if (inv.accountDigest !== undefined && (pendingJoin === undefined || inviteAccountDigest(genesis.logId, pendingJoin.account) !== inv.accountDigest)) {
+            return reject('AUTHORITY_INVITE_ACCOUNT', 'this invitation is for another account: sign in as the invited account')
+          }
+          // A device that redeemed it already (a join retried after its answer was lost, or waiting
+          // for approval) spends nothing again
+          if (!inv.redeemers.includes(author) || next.revoked.has(author)) {
+            if (nowMs > inv.expiresAtMs) return reject('AUTHORITY_INVITE_EXPIRED', 'the invite expired')
+            if (inv.uses >= inv.maxUses) return reject('AUTHORITY_INVITE_EXHAUSTED', 'the invite has no uses left')
+            if (next.revoked.has(author)) return reject('AUTHORITY_UNAUTHORIZED', 'this device was removed; an admin re-admits it')
+            let valid: boolean
+            try {
+              valid = verifyMLDSA65Sync(hexToBytes(inv.publicKeyHex), inviteRedeemMessage({ logId: genesis.logId, inviteId: a.inviteId, deviceHex: author }), hexToBytes(a.signatureHex))
+            } catch {
+              valid = false
+            }
+            if (!valid) return reject('AUTHORITY_INVITE_INVALID', 'the invite signature does not cover this device and log')
+            next.invites.set(a.inviteId, { ...inv, uses: inv.uses + 1, redeemers: [...inv.redeemers, author] })
+          }
+          // A bound invite's role follows once the rules accept its join (below)
+          if (inv.accountDigest !== undefined) {
+            boundInvite = { inviteId: a.inviteId, role: inv.role }
+            break
+          }
+          // An existing stronger role stays
+          if (next.roles.has(author)) break
+          // A log that requires approval keeps the redemption as a request: a forwarded invite link
+          // lets no one in unseen. An admitter approves it with the invite's role
+          if (next.admissionMode === 'approval') {
+            queueJoinRequest(next.joinRequests, author, { inviteId: a.inviteId, role: inv.role, requestedAtMs: nowMs })
+            break
+          }
+          next.roles.set(author, inv.role)
+          break
+        }
+        case 'open_join': {
+          if (!next.openRoles.includes(a.role) || next.revoked.has(author)) {
+            return reject('AUTHORITY_OPEN_ROLE_REJECTED', `${a.role} is not an open role, or the device was removed`)
+          }
+          // A log that requires approval holds open joins back too, as requests with their role
+          if (next.admissionMode === 'approval' && !next.roles.has(author) && !next.settledJoins.has(author)) {
+            queueJoinRequest(next.joinRequests, author, { role: a.role, requestedAtMs: nowMs })
+            break
+          }
+          openJoinRole = a.role
+          next.openJoins.set(author, a.role)
+          break
+        }
+        case 'open_roles': {
+          if (!has('admin')) return reject('AUTHORITY_UNAUTHORIZED', 'opening or closing roles needs admin')
+          next.openRoles = [...a.roles]
+          break
+        }
+        case 'org_group_role': {
+          if (!has('admin')) return reject('AUTHORITY_UNAUTHORIZED', 'setting an organization group rule needs admin')
+          if (a.role === null) next.orgGroupRoles.delete(a.group)
+          else {
+            if (!next.orgGroupRoles.has(a.group) && next.orgGroupRoles.size >= MAX_ORG_GROUP_RULES) {
+              return reject('AUTHORITY_MALFORMED', `a log keeps at most ${MAX_ORG_GROUP_RULES} organization group rules`)
+            }
+            next.orgGroupRoles.set(a.group, a.role)
+          }
+          break
+        }
+        case 'quorum': {
+          if (!has('admin')) return reject('AUTHORITY_UNAUTHORIZED', 'setting a quorum needs admin')
+          next.quorum = a.quorum
+          if (a.quorum === null) next.proposals.clear()
+          break
+        }
+        case 'propose': {
+          if (next.quorum === null) return reject('AUTHORITY_MALFORMED', 'this log has no quorum: its administrators act directly')
+          if (!quorumApproves(next, genesis, author)) return reject('AUTHORITY_UNAUTHORIZED', 'only an approver of the log\'s quorum proposes')
+          if (a.expiresAtMs <= nowMs || a.expiresAtMs > nowMs + MAX_PROPOSAL_TTL_MS) {
+            return reject('AUTHORITY_MALFORMED', `a proposal lapses after now and within ${MAX_PROPOSAL_TTL_MS} ms`)
+          }
+          const id = proposalIdOf(genesis.logId, a.nonce, a.assertions)
+          if (next.proposals.has(id)) return reject('AUTHORITY_MALFORMED', 'this proposal is already pending')
+          queueProposal(next.proposals, id, {
+            assertions: a.assertions, nonce: a.nonce, proposer: author, proposerKey: approverKey(next, author),
+            proposedAtMs: nowMs, expiresAtMs: a.expiresAtMs, endorsers: [author],
+          }, nowMs)
+          const failed = settle(id)
+          if (failed !== null) return failed
+          break
+        }
+        case 'endorse': {
+          const p = next.proposals.get(a.proposalId)
+          if (p === undefined) return reject('AUTHORITY_PROPOSAL_UNKNOWN', 'no such pending proposal')
+          if (nowMs > p.expiresAtMs) return reject('AUTHORITY_PROPOSAL_EXPIRED', 'the proposal lapsed')
+          if (!quorumApproves(next, genesis, author)) return reject('AUTHORITY_UNAUTHORIZED', 'only an approver of the log\'s quorum endorses')
+          if (!p.endorsers.includes(author)) next.proposals.set(a.proposalId, { ...p, endorsers: [...p.endorsers, author] })
+          const failed = settle(a.proposalId)
+          if (failed !== null) return failed
+          break
+        }
+        case 'withdraw_proposal': {
+          const p = next.proposals.get(a.proposalId)
+          if (p === undefined) return reject('AUTHORITY_PROPOSAL_UNKNOWN', 'no such pending proposal')
+          if (!isMemberOf(next, author) || approverKey(next, author) !== p.proposerKey) {
+            return reject('AUTHORITY_UNAUTHORIZED', 'only its proposer withdraws a proposal')
+          }
+          next.proposals.delete(a.proposalId)
+          break
+        }
       }
     }
+    return null
+  }
+  // A proposal whose endorsing approver accounts reached the threshold applies now, atomically with the fact
+  const settle = (id: string): AuthorityRejected | null => {
+    const p = next.proposals.get(id)!
+    if (next.quorum === null || proposalEndorsements(next, genesis, p) < next.quorum.threshold) return null
+    next.proposals.delete(id)
+    const failed = run(p.assertions, p.proposer, () => true)
+    return failed === null ? null : reject(failed.code, `proposal ${id}: ${failed.reason}`)
+  }
+  // While the log has a quorum, what needs `admin` is a proposal's: a device that would act alone
+  // (an administrator, or an approver) is told to propose it
+  let quorumRequired = false
+  const direct = (action: string): boolean => {
+    const allowed = has(action)
+    if (action !== 'admin' || regs.quorum === null || !(allowed || quorumApproves(regs, genesis, author))) return allowed
+    quorumRequired = true
+    return false
+  }
+  const failed = run(assertions, author, direct)
+  if (failed !== null) {
+    return quorumRequired ? reject('AUTHORITY_QUORUM_REQUIRED', `${failed.reason}: this log's administrators act by quorum, so propose it`) : failed
   }
 
   if (pendingJoin !== undefined) {
@@ -2010,6 +2307,13 @@ export function applyAuthorityFact(
   const evaluation = evaluateAuthority(genesis, next, nowMs)
   if (openJoinRole !== undefined && !evaluation.contains('member_role', [vString(author), vString(openJoinRole)])) {
     return reject('AUTHORITY_OPEN_ROLE_REJECTED', `${openJoinRole} is not an open role, or the device was removed`)
+  }
+  // A quorum its approvers cannot reach would lock governance for good
+  if (next.quorum !== null) {
+    const approvers = quorumApproverAccounts(next, genesis).size
+    if (approvers < next.quorum.threshold) {
+      return reject('AUTHORITY_QUORUM_LOCKOUT', `the quorum needs ${next.quorum.threshold} approvers' accounts and this would leave ${approvers}`)
+    }
   }
   // A group whose current key a member was entitled to before this fact and is not now (removed,
   // demoted, left out by a narrower policy) needs a new epoch, unless this fact started one

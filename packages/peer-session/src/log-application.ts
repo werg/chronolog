@@ -16,7 +16,7 @@ import type { ApplicationContent, ContentGetOptions } from './content.js'
 import type { casMirrorContentSource as casMirrorContentSourceFn } from './content-mirror.js'
 import { isPrivateContentReference, type BlobReference, type ContentPutInput, type ContentPutOptions } from './content-bytes.js'
 import type { CasMirrorClient } from './cas-mirror.js'
-import { effectiveRole, groupAdmits, inviteAccountDigest, inviteIdOf, signInviteRedeem, type GroupPolicy, type BranchPolicy, type AdmissionMode, type ApprovalScope, type AuthorityAssertion, type AuthorityRole, type InviteRegister, type JoinAttestation, type JoinRequest, type ReleaseFile, type ReleaseRegister } from './datalog-authority.js'
+import { effectiveRole, groupAdmits, inviteAccountDigest, inviteIdOf, isProposable, proposalEndorsements, proposalIdOf, quorumApproverAccounts, signInviteRedeem, type QuorumConfig, type ProposalRegister, type GroupPolicy, type BranchPolicy, type AdmissionMode, type ApprovalScope, type AuthorityAssertion, type AuthorityRole, type InviteRegister, type JoinAttestation, type JoinRequest, type ReleaseFile, type ReleaseRegister } from './datalog-authority.js'
 import { createLogApplicationEffects } from './effect-release.js'
 import { createEffectDeliverySupervisor, type EffectSink } from './effect-delivery.js'
 import { createLiveRuntime, type LiveRuntime, type LiveRuntimeOptions } from './live-runtime.js'
@@ -46,6 +46,36 @@ export interface LogMember {
   /** Whether its wrap key is on-log, so members can seal group keys to it. */
   readonly wrapKey: boolean
 }
+
+/** A pending governance proposal, with how many approver accounts endorse it now. */
+export interface LogProposal extends ProposalRegister {
+  readonly proposalId: string
+  /** Distinct accounts among its endorsers that are approvers now; it applies at the quorum's threshold. */
+  readonly endorsements: number
+}
+
+/** A proposal made or endorsed: `applied` once its endorsements reached the threshold (it is no longer pending). */
+export interface LogProposalResult {
+  readonly proposalId: string
+  readonly applied: boolean
+}
+
+/**
+ * The error a governance change made directly raises while the log has a quorum
+ * (`code: 'AUTHORITY_QUORUM_REQUIRED'`): `propose(error.assertions)` makes the same change a proposal.
+ */
+export interface QuorumRequiredError extends Error {
+  readonly code: 'AUTHORITY_QUORUM_REQUIRED'
+  readonly assertions: readonly AuthorityAssertion[]
+}
+
+/** Whether `err` is a governance change the log's quorum must approve (`QuorumRequiredError`). */
+export function isQuorumRequired(err: unknown): err is QuorumRequiredError {
+  return err instanceof Error && (err as { code?: unknown }).code === 'AUTHORITY_QUORUM_REQUIRED'
+}
+
+/** How long a proposal stays open by default, by the service's clock. */
+const PROPOSAL_TTL_MS = 7 * 24 * 60 * 60 * 1000
 
 /** An invitation as an admitter made it: share `token` (its secret) with whoever should join. */
 export interface LogInvitation {
@@ -1143,8 +1173,79 @@ export class LogApplicationSession {
 
   async #authority(assertions: readonly AuthorityAssertion[], lockboxes?: readonly GroupLockbox[]): Promise<void> {
     const res = await this.session.submitAuthority(assertions, lockboxes !== undefined ? { lockboxes } : undefined)
-    if (!res.ok) throw Object.assign(new Error(`${res.code}: ${'reason' in res ? String(res.reason) : ''}`), { code: res.code })
+    if (!res.ok) {
+      const err = Object.assign(new Error(`${res.code}: ${'reason' in res ? String(res.reason) : ''}`), { code: res.code })
+      // Under a quorum the same change goes on as a proposal (key epochs follow once it applies)
+      if (res.code === 'AUTHORITY_QUORUM_REQUIRED') Object.assign(err, { assertions: assertions.filter(isProposable) })
+      throw err
+    }
     this.#emitStatus()
+  }
+
+  // --- quorum governance ---
+
+  /** The log's governance quorum (null: administrators act alone, the default). See `QuorumConfig`. */
+  get quorum(): QuorumConfig | null {
+    return this.session.authority?.latest().registers.quorum ?? null
+  }
+
+  /** The accounts that approve under the log's quorum now (`account:<id>`, or `pk:<device>`). */
+  quorumApprovers(): readonly string[] {
+    const at = this.session.authority?.latest()
+    return at === undefined ? [] : [...quorumApproverAccounts(at.registers, this.genesis)].sort()
+  }
+
+  /**
+   * Put governance under a quorum, change it, or lift it (`null`). Without a quorum an owner's
+   * device sets it directly (resolves `null`); with one, the change is proposed (resolves the
+   * proposal). Refused when the log's approvers could not reach the threshold.
+   */
+  async setQuorum(quorum: QuorumConfig | null, options: { readonly expiresAtMs?: number } = {}): Promise<LogProposalResult | null> {
+    const assertion: AuthorityAssertion = { relation: 'quorum', quorum }
+    if (this.quorum !== null) return this.propose([assertion], options)
+    await this.#authority([assertion])
+    return null
+  }
+
+  /** Pending governance proposals, oldest first. */
+  proposals(): readonly LogProposal[] {
+    const at = this.session.authority?.latest()
+    if (at === undefined) return []
+    return [...at.registers.proposals].map(([proposalId, p]) => ({ proposalId, ...p, endorsements: proposalEndorsements(at.registers, this.genesis, p) }))
+  }
+
+  /**
+   * Propose governance assertions (an approver; as `QuorumRequiredError.assertions` carries them).
+   * This device endorses it; it applies as soon as the threshold is reached, here if this device's
+   * account is enough. Lapses after `expiresAtMs` (a week by the service's clock by default).
+   */
+  async propose(assertions: readonly AuthorityAssertion[], options: { readonly expiresAtMs?: number } = {}): Promise<LogProposalResult> {
+    const nonce = bytesToHex(crypto.getRandomValues(new Uint8Array(16)))
+    const expiresAtMs = options.expiresAtMs ?? this.session.serviceNowMs() + PROPOSAL_TTL_MS
+    await this.#authority([{ relation: 'propose', nonce, expiresAtMs, assertions }])
+    const proposalId = proposalIdOf(this.logId, nonce, assertions)
+    return this.#proposalOutcome(proposalId)
+  }
+
+  /** Endorse a pending proposal (an approver); resolves whether it applied. */
+  async endorse(proposalId: string): Promise<LogProposalResult> {
+    await this.#authority([{ relation: 'endorse', proposalId }])
+    return this.#proposalOutcome(proposalId)
+  }
+
+  /** Withdraw a proposal this device's account made. */
+  async withdrawProposal(proposalId: string): Promise<void> {
+    await this.#authority([{ relation: 'withdraw_proposal', proposalId }])
+  }
+
+  async #proposalOutcome(proposalId: string): Promise<LogProposalResult> {
+    const applied = this.session.authority?.latest().registers.proposals.has(proposalId) !== true
+    if (applied) {
+      // What the proposal changed may leave key groups to rotate (a member removed, a policy narrowed)
+      await this.#rotateStale()
+      await this.#deliverKeys()
+    }
+    return { proposalId, applied }
   }
 
   /** Admit a device with a role (needs `admit`; `admin` for owners and admins). */

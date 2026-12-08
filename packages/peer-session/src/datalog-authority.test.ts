@@ -8,9 +8,9 @@ import {
   replayAuthority,
   signJoinAttestation,
 } from './datalog-authority.js'
-import { effectiveRole, groupAdmits, MAX_JOIN_REQUESTS_PER_ACCOUNT, signHostRequest } from './datalog-authority.js'
-import type { AuthorityAssertion, AuthorityGenesis, HostRequestAction } from './datalog-authority.js'
-import { signFact } from '@chronolog/kernel'
+import { effectiveRole, groupAdmits, MAX_JOIN_REQUESTS_PER_ACCOUNT, MAX_PROPOSALS_PER_ACCOUNT, proposalEndorsements, proposalIdOf, quorumApproverAccounts, signHostRequest } from './datalog-authority.js'
+import type { AuthorityAssertion, AuthorityGenesis, AuthorityRole, HostRequestAction } from './datalog-authority.js'
+import { encodeKernelCbor, signFact } from '@chronolog/kernel'
 import {
   createBootAuthProof,
   createPseudonym,
@@ -705,5 +705,176 @@ describe('open roles, organization groups and join requests', () => {
     const requests = [...s.regs().joinRequests.values()]
     expect(requests.filter(r => r.accountId === 'mail:flood')).toHaveLength(MAX_JOIN_REQUESTS_PER_ACCOUNT)
     expect(s.regs().joinRequests.has(honest.publicKeyHex)).toBe(true)
+  })
+})
+
+describe('quorum governance', () => {
+  const nonce = (i: number) => i.toString(16).padStart(32, '0')
+  /** An owner, two admins of account a (two devices), one of account b, and a writer; approvers: admin and stronger. */
+  function org() {
+    const s = setup()
+    const [a1, a2, b, writer] = [createLogIdentity(), createLogIdentity(), createLogIdentity(), createLogIdentity()]
+    expect(s.submit(s.owner, [
+      { relation: 'admit', principalHex: a1.publicKeyHex, role: 'admin', accountId: 'acct:a' },
+      { relation: 'admit', principalHex: a2.publicKeyHex, role: 'admin', accountId: 'acct:a' },
+      { relation: 'admit', principalHex: b.publicKeyHex, role: 'admin', accountId: 'acct:b' },
+      { relation: 'admit', principalHex: writer.publicKeyHex, role: 'writer', accountId: 'acct:w' },
+    ]).ok).toBe(true)
+    const propose = (who: LogPrincipalIdentity, assertions: AuthorityAssertion[], n: number, expiresAtMs = 1_000_000, timeMs = 1_000) => {
+      const res = s.submit(who, [{ relation: 'propose', nonce: nonce(n), expiresAtMs, assertions }], timeMs)
+      return { res, id: proposalIdOf(LOG, nonce(n), assertions) }
+    }
+    const endorse = (who: LogPrincipalIdentity, proposalId: string, timeMs = 1_000) => s.submit(who, [{ relation: 'endorse', proposalId }], timeMs)
+    return { ...s, a1, a2, b, writer, propose, endorse }
+  }
+  const QUORUM = { threshold: 2, approvers: { roles: ['admin'] as AuthorityRole[] } }
+
+  it('is off by default: administrators act alone and the registers commit as before', () => {
+    const s = org()
+    expect(s.regs().quorum).toBe(null)
+    expect(Object.keys(s.regs().toRecord())).not.toContain('quorum')
+    expect(Object.keys(s.regs().toRecord())).not.toContain('proposals')
+    expect(s.submit(s.owner, [{ relation: 'open_roles', roles: ['reader'] }]).ok).toBe(true)
+    // Proposing needs a quorum
+    expect(s.propose(s.a1, [{ relation: 'open_roles', roles: [] }], 1).res).toMatchObject({ ok: false, code: 'AUTHORITY_MALFORMED' })
+  })
+
+  it('turns on with admin, gates governance, and leaves day-to-day work direct', () => {
+    const s = org()
+    // An admin (admit, not admin) cannot turn it on; an owner can
+    expect(s.submit(s.a1, [{ relation: 'quorum', quorum: QUORUM }])).toMatchObject({ ok: false, code: 'AUTHORITY_UNAUTHORIZED' })
+    expect(s.submit(s.owner, [{ relation: 'quorum', quorum: QUORUM }]).ok).toBe(true)
+    expect(s.regs().quorum).toEqual(QUORUM)
+    expect([...quorumApproverAccounts(s.regs(), s.genesis)].sort()).toEqual(['account:acct:a', 'account:acct:b', 'account:acct:owner'])
+
+    // Governance needs a proposal: an owner or an approver is told so, anyone else is refused
+    for (const gated of [
+      [{ relation: 'open_roles', roles: [] }],
+      [{ relation: 'owner_grant', role: 'admin' }],
+      [{ relation: 'admit', principalHex: s.writer.publicKeyHex, role: 'admin' }],
+      [{ relation: 'revoke_device', principalHex: s.b.publicKeyHex }],
+      [{ relation: 'account_role', accountId: 'acct:x', role: 'admin' }],
+      [{ relation: 'seal', action: 'bind', resource: 'notes' }],
+      [{ relation: 'quorum', quorum: null }],
+    ] as AuthorityAssertion[][]) {
+      expect(s.submit(s.owner, gated), gated[0]!.relation).toMatchObject({ ok: false, code: 'AUTHORITY_QUORUM_REQUIRED' })
+    }
+    expect(s.submit(s.a1, [{ relation: 'open_roles', roles: [] }])).toMatchObject({ ok: false, code: 'AUTHORITY_QUORUM_REQUIRED' })
+    expect(s.submit(s.writer, [{ relation: 'open_roles', roles: [] }])).toMatchObject({ ok: false, code: 'AUTHORITY_UNAUTHORIZED' })
+
+    // Day-to-day work stays direct
+    const reader = createLogIdentity()
+    expect(s.submit(s.a1, [{ relation: 'admit', principalHex: reader.publicKeyHex, role: 'reader' }]).ok).toBe(true)
+    expect(s.submit(s.a1, [{ relation: 'revoke_device', principalHex: reader.publicKeyHex }]).ok).toBe(true)
+    expect(s.submit(s.a1, [{ relation: 'admission_mode', mode: 'approval' }]).ok).toBe(true)
+    expect(s.join(createLogIdentity(), 'acct:owner', 1_000, 1_000).ok).toBe(true)
+    // Lifting approval is governance again
+    expect(s.submit(s.owner, [{ relation: 'admission_mode', mode: 'attested' }])).toMatchObject({ ok: false, code: 'AUTHORITY_QUORUM_REQUIRED' })
+  })
+
+  it('applies a proposal once distinct approver accounts reach the threshold; one account counts once', () => {
+    const s = org()
+    expect(s.submit(s.owner, [{ relation: 'quorum', quorum: QUORUM }]).ok).toBe(true)
+    // A writer is no approver
+    expect(s.propose(s.writer, [{ relation: 'open_roles', roles: [] }], 1).res).toMatchObject({ ok: false, code: 'AUTHORITY_UNAUTHORIZED' })
+    const { res, id } = s.propose(s.a1, [{ relation: 'open_roles', roles: [] }, { relation: 'owner_grant', role: 'admin' }], 2)
+    expect(res.ok).toBe(true)
+    expect(proposalEndorsements(s.regs(), s.genesis, s.regs().proposals.get(id)!)).toBe(1)
+    // a's second device adds no account
+    expect(s.endorse(s.a2, id).ok).toBe(true)
+    expect(s.regs().proposals.has(id)).toBe(true)
+    expect(s.regs().openRoles).toEqual(['reader', 'writer'])
+    expect(s.endorse(s.writer, id)).toMatchObject({ ok: false, code: 'AUTHORITY_UNAUTHORIZED' })
+    // b's endorsement makes two accounts: both assertions apply in that fact
+    expect(s.endorse(s.b, id).ok).toBe(true)
+    expect(s.regs().proposals.has(id)).toBe(false)
+    expect(s.regs().openRoles).toEqual([])
+    expect(s.regs().ownerGrant).toBe('admin')
+    expect(s.endorse(s.b, id)).toMatchObject({ ok: false, code: 'AUTHORITY_PROPOSAL_UNKNOWN' })
+  })
+
+  it('checks each proposed assertion as an administrator would, and refuses the fact that fails one', () => {
+    const s = org()
+    expect(s.submit(s.owner, [{ relation: 'quorum', quorum: QUORUM }]).ok).toBe(true)
+    // Only the creator changes the creator's role: approvers together are an administrator, not the creator
+    const { id } = s.propose(s.a1, [{ relation: 'admit', principalHex: s.owner.publicKeyHex, role: 'reader' }], 3)
+    expect(s.endorse(s.b, id)).toMatchObject({ ok: false, code: 'AUTHORITY_UNAUTHORIZED' })
+    expect(s.regs().proposals.has(id)).toBe(true)
+    // A device cannot propose what it does for itself
+    expect(s.submit(s.a1, [{ relation: 'propose', nonce: nonce(4), expiresAtMs: 1_000_000, assertions: [{ relation: 'open_join', role: 'reader' }] }]))
+      .toMatchObject({ ok: false, code: 'AUTHORITY_MALFORMED' })
+  })
+
+  it('lapses, withdraws, and counts only approvers still in the log', () => {
+    const s = org()
+    expect(s.submit(s.owner, [{ relation: 'quorum', quorum: QUORUM }]).ok).toBe(true)
+    const lapsing = s.propose(s.a1, [{ relation: 'open_roles', roles: [] }], 5, 2_000)
+    expect(lapsing.res.ok).toBe(true)
+    expect(s.endorse(s.b, lapsing.id, 2_001)).toMatchObject({ ok: false, code: 'AUTHORITY_PROPOSAL_EXPIRED' })
+    expect(s.propose(s.a1, [{ relation: 'open_roles', roles: [] }], 6, 2_000 + 31 * 24 * 3600_000).res).toMatchObject({ ok: false, code: 'AUTHORITY_MALFORMED' })
+
+    const w = s.propose(s.b, [{ relation: 'route', key: 'default', branch: 'main' }], 7)
+    expect(s.submit(s.a1, [{ relation: 'withdraw_proposal', proposalId: w.id }])).toMatchObject({ ok: false, code: 'AUTHORITY_UNAUTHORIZED' })
+    expect(s.submit(s.b, [{ relation: 'withdraw_proposal', proposalId: w.id }]).ok).toBe(true)
+    expect(s.endorse(s.a1, w.id)).toMatchObject({ ok: false, code: 'AUTHORITY_PROPOSAL_UNKNOWN' })
+
+    // b proposes, then leaves: its endorsement no longer counts
+    const gone = s.propose(s.b, [{ relation: 'route', key: 'default', branch: 'beta' }], 8)
+    expect(s.submit(s.b, [{ relation: 'revoke_device', principalHex: s.b.publicKeyHex }]).ok).toBe(true)
+    expect(s.endorse(s.a1, gone.id).ok).toBe(true)
+    expect(s.regs().routes.get('default')).toBe(undefined)
+    expect(s.endorse(s.owner, gone.id).ok).toBe(true)
+    expect(s.regs().routes.get('default')).toBe('beta')
+  })
+
+  it('refuses a quorum or a removal its approvers could not reach, and changes the quorum only by proposal', () => {
+    const s = org()
+    // Three approver accounts: a threshold of four would lock governance
+    expect(s.submit(s.owner, [{ relation: 'quorum', quorum: { threshold: 4, approvers: { roles: ['admin'] } } }]))
+      .toMatchObject({ ok: false, code: 'AUTHORITY_QUORUM_LOCKOUT' })
+    expect(s.submit(s.owner, [{ relation: 'quorum', quorum: { threshold: 3, approvers: { roles: ['admin'] } } }]).ok).toBe(true)
+    // b leaving (itself, or removed by proposal) would leave two
+    expect(s.submit(s.b, [{ relation: 'revoke_device', principalHex: s.b.publicKeyHex }])).toMatchObject({ ok: false, code: 'AUTHORITY_QUORUM_LOCKOUT' })
+    const remove = s.propose(s.a1, [{ relation: 'revoke_device', principalHex: s.b.publicKeyHex }], 9)
+    expect(s.endorse(s.owner, remove.id).ok).toBe(true)
+    expect(s.endorse(s.b, remove.id)).toMatchObject({ ok: false, code: 'AUTHORITY_QUORUM_LOCKOUT' })
+    // a's devices are one account: one of them may leave
+    expect(s.submit(s.a2, [{ relation: 'revoke_device', principalHex: s.a2.publicKeyHex }]).ok).toBe(true)
+    // Lowering the threshold and removing b together is fine
+    const both = s.propose(s.a1, [{ relation: 'quorum', quorum: QUORUM }, { relation: 'revoke_device', principalHex: s.b.publicKeyHex }], 10)
+    expect(s.endorse(s.owner, both.id).ok).toBe(true)
+    expect(s.endorse(s.b, both.id).ok).toBe(true)
+    expect(s.regs().quorum).toEqual(QUORUM)
+    expect(s.regs().revoked.has(s.b.publicKeyHex)).toBe(true)
+    // Lifting the quorum drops pending proposals; administrators act alone again
+    s.propose(s.a1, [{ relation: 'route', key: 'default', branch: 'x' }], 11)
+    const lift = s.propose(s.a1, [{ relation: 'quorum', quorum: null }], 12)
+    expect(s.endorse(s.owner, lift.id).ok).toBe(true)
+    expect(s.regs().quorum).toBe(null)
+    expect(s.regs().proposals.size).toBe(0)
+    expect(s.submit(s.owner, [{ relation: 'open_roles', roles: [] }]).ok).toBe(true)
+  })
+
+  it('applies at once when the proposer alone reaches the threshold, keeps proposals bounded, and replays to the same registers', () => {
+    const s = org()
+    expect(s.submit(s.owner, [{ relation: 'quorum', quorum: { threshold: 2, approvers: { roles: ['admin'] } } }]).ok).toBe(true)
+    for (let i = 0; i < MAX_PROPOSALS_PER_ACCOUNT + 3; i++) expect(s.propose(s.a1, [{ relation: 'route', key: 'default', branch: `b${i}` }], 100 + i).res.ok).toBe(true)
+    expect(s.propose(s.b, [{ relation: 'route', key: 'default', branch: 'mine' }], 200).res.ok).toBe(true)
+    const byKey = [...s.regs().proposals.values()].map(p => p.proposerKey)
+    expect(byKey.filter(k => k === 'account:acct:a')).toHaveLength(MAX_PROPOSALS_PER_ACCOUNT)
+    expect(byKey).toContain('account:acct:b')
+    // A threshold of one: approvers each act alone, by proposal
+    const one = s.propose(s.a1, [{ relation: 'quorum', quorum: { threshold: 1, approvers: { principals: [s.a1.publicKeyHex] } } }], 300)
+    expect(s.endorse(s.b, one.id).ok).toBe(true)
+    const solo = s.propose(s.a1, [{ relation: 'org_group_role', group: 'github-org:acme', role: 'writer' }], 301)
+    expect(solo.res.ok).toBe(true)
+    expect(s.regs().proposals.has(solo.id)).toBe(false)
+    expect(s.regs().orgGroupRoles.get('github-org:acme')).toBe('writer')
+
+    const replayed = replayAuthority(s.genesis, s.history)
+    expect(replayed.rejected).toBe(0)
+    expect(encodeKernelCbor(replayed.registers.toRecord())).toEqual(encodeKernelCbor(s.regs().toRecord()))
+    // And through a stored record
+    expect(encodeKernelCbor(AuthorityRegisters.fromRecord(s.regs().toRecord()).toRecord())).toEqual(encodeKernelCbor(s.regs().toRecord()))
   })
 })
