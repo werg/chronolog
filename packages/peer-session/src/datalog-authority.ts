@@ -35,6 +35,8 @@ export const AUTHORITY_DOMAIN = 'authority' as const
 
 export type AuthorityRole = 'owner' | 'admin' | 'key-courier' | 'writer' | 'reader'
 const ROLES: ReadonlySet<string> = new Set(['owner', 'admin', 'key-courier', 'writer', 'reader'])
+/** The role order of the preset's `role_implies` chain: a role holds every weaker one. */
+const ROLE_RANK: Readonly<Record<AuthorityRole, number>> = { owner: 4, admin: 3, 'key-courier': 2, writer: 1, reader: 0 }
 /** Capabilities a seal can freeze. */
 export type SealableAction = 'bind' | 'release'
 const SEALABLE: ReadonlySet<string> = new Set(['bind', 'release'])
@@ -941,7 +943,8 @@ export interface AuthorityRegistersRecord {
 
 /**
  * Who holds a key group (`group_policy`). A member is admitted when no `excludeAccountPrefixes`
- * entry prefixes its account and any of the rest names it: its role (`roles`), the log's owner
+ * entry prefixes its account and any of the rest names it: its role or a weaker one (`roles`: owner >
+ * admin > key-courier > writer > reader), the log's owner
  * account (`owners`: an account with the on-log owner role, and the creator), its account
  * (`accounts`), its device key (`principals`), or a prefix of its account (`accountPrefixes`).
  */
@@ -1094,7 +1097,8 @@ export function groupAdmits(
   const account = regs.accounts.get(principalHex) ?? regs.settledJoins.get(principalHex)
   if (account !== undefined && policy.excludeAccountPrefixes?.some(p => account.startsWith(p))) return false
   const role = effectiveRole(regs, genesis, principalHex)
-  if (role !== null && policy.roles?.includes(role)) return true
+  // A role admits every stronger role too (`roles: ['writer']` includes admins and owners), as everywhere else
+  if (role !== null && policy.roles?.some(r => ROLE_RANK[role] >= ROLE_RANK[r])) return true
   if (policy.owners && (principalHex === genesis.creatorPublicKeyHex || (account !== undefined && regs.accountRoles.get(account) === 'owner'))) return true
   if (account !== undefined && policy.accounts?.includes(account)) return true
   if (policy.principals?.includes(principalHex)) return true

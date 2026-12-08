@@ -1209,8 +1209,8 @@ describe('key group policies', () => {
     const b1 = await open(w1), b2 = await open(w2)
     await b1.join(attested(w1, 'acct:w1'))
     await b2.join(attested(w2, 'acct:w2'))
-    // The personal group becomes the writers' alone: the owner keys it to them and holds it no more
-    await a.setGroupPolicy(personal, { roles: ['writer'] })
+    // The personal group becomes the two writers' alone: the owner keys it to them and holds it no more
+    await a.setGroupPolicy(personal, { accounts: ['acct:w1', 'acct:w2'] })
     for (const s of [b1, b2, a]) await s.sync()
     const epoch = () => a.session.authority!.latest().registers.groups.get(personal)!.currentEpoch
     const keyed = epoch()

@@ -8,7 +8,7 @@ import {
   replayAuthority,
   signJoinAttestation,
 } from './datalog-authority.js'
-import { signHostRequest } from './datalog-authority.js'
+import { groupAdmits, signHostRequest } from './datalog-authority.js'
 import type { AuthorityAssertion, AuthorityGenesis, HostRequestAction } from './datalog-authority.js'
 import { signFact } from '@chronolog/kernel'
 import {
@@ -609,5 +609,21 @@ describe('host actions need signed facts or signed requests', () => {
     ).rejects.toThrow(/MISMATCH/u)
     const cp = await host.publishCheckpoint(genesis.logId, { domain: 'public', height: stmt.height, stateRoot: root, claim: claimBy(writer) })
     expect(cp.claim.author).toEqual(writer.publicKey)
+  })
+})
+
+describe('group policy roles', () => {
+  it('admit every stronger role: writers include admins and owners, never readers', () => {
+    const regs = {
+      roles: new Map([['a', 'admin'], ['w', 'writer'], ['r', 'reader'], ['k', 'key-courier']] as const),
+      accounts: new Map<string, string>(),
+      accountRoles: new Map<string, 'owner'>(),
+      settledJoins: new Map<string, string>(),
+      groupPolicies: new Map([['g', { roles: ['writer' as const] }]]),
+    }
+    const genesis = { defaultSelfAdmitRole: null, creatorPublicKeyHex: 'c' }
+    const admits = (p: string) => groupAdmits(regs as never, genesis as never, 'g', p)
+    expect(['a', 'w', 'k'].map(admits)).toEqual([true, true, true])
+    expect(admits('r')).toBe(false)
   })
 })
