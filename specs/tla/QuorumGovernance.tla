@@ -5,8 +5,10 @@
 \*
 \* Five device keys over three people. x holds two administrator devices (d1, d2) on account
 \* "x"; y and z hold one device each (d3, d4) on accounts the quorum names as approvers. The
-\* approvers are: every administrator, and every device signed in as an approver account. One
-\* spare key s, controlled by x, may be admitted day to day (no quorum) bound to an account.
+\* approvers are: every device holding an approver role (admin; `QUORUM_APPROVER_ROLES` admits no
+\* lower role), and every device signed in as an approver account. One spare key s, controlled by
+\* x, may be admitted bound to an account with a role; under the quorum only what grants no approval
+\* (a non-admin role, an account the quorum does not name) is day to day.
 \* Endorsements count distinct approver accounts (`account:<id>`, else the device key), among
 \* endorsers still eligible when the proposal settles; a proposal applies atomically in the fact
 \* that reaches the threshold, or that fact is refused (a lockout).
@@ -25,6 +27,7 @@ VARIABLES
   members,       \* devices currently holding a role
   revoked,       \* devices this log removed (never eligible again in this model)
   acctS,         \* the account the spare key is bound to
+  roleS,         \* the role the spare key holds
   threshold,     \* quorum threshold
   quorumOn,      \* whether governance is under the quorum
   now,           \* authority time
@@ -38,7 +41,7 @@ VARIABLES
   badExpired,    \* ghost: a proposal applied after it lapsed
   bypass         \* ghost: a gated change applied directly while the quorum was on
 
-vars == <<members, revoked, acctS, threshold, quorumOn, now, pStatus, pPayload, pEndorsers,
+vars == <<members, revoked, acctS, roleS, threshold, quorumOn, now, pStatus, pPayload, pEndorsers,
           pExpires, pProposerKey, badCount, badPersons, badExpired, bypass>>
 proposal == <<pStatus, pPayload, pEndorsers, pExpires, pProposerKey>>
 ghosts == <<badCount, badPersons, badExpired, bypass>>
@@ -46,10 +49,15 @@ ghosts == <<badCount, badPersons, badExpired, bypass>>
 Acct(d) == IF d = Spare THEN acctS ELSE IF d \in {"d1", "d2"} THEN "x" ELSE IF d = "d3" THEN "y" ELSE "z"
 \* Who really holds the key: the administrator generated the spare.
 Ctl(d) == IF d = Spare THEN "x" ELSE Acct(d)
-IsAdmin(d) == d \in {"d1", "d2"}
+Role(d) == IF d = Spare THEN roleS ELSE IF d \in {"d1", "d2"} THEN "admin" ELSE "writer"
+IsAdmin(d) == Role(d) = "admin"
+
+\* Roles only governance grants, and the roles the quorum names as approvers (a subset of them).
+GatedRoles == {"admin"}
+ApproverRoles == {"admin"}
 
 \* quorumApproves: a current member holding an approver role or signed in as an approver account.
-Eligible(M, d) == d \in M /\ (IsAdmin(d) \/ Acct(d) \in ApproverAccounts)
+Eligible(M, d) == d \in M /\ (Role(d) \in ApproverRoles \/ Acct(d) \in ApproverAccounts)
 \* approverKey: the account a device counts for, or the device itself without one.
 Key(d) == IF Acct(d) = "none" THEN d ELSE Acct(d)
 ApproverKeys(M) == {Key(d) : d \in {e \in M : Eligible(M, e)}}
@@ -85,15 +93,16 @@ Settle(E, pl, exp, key) ==
        /\ badCount' = (badCount \/ Count(members, E) < threshold)
        /\ badPersons' = (badPersons \/ Cardinality({Ctl(d) : d \in Counted(members, E)}) < threshold)
        /\ badExpired' = (badExpired \/ now > exp)
-       /\ UNCHANGED <<acctS, now, bypass>>
+       /\ UNCHANGED <<acctS, roleS, now, bypass>>
   ELSE /\ pStatus' = "pending" /\ pPayload' = pl /\ pEndorsers' = E /\ pExpires' = exp /\ pProposerKey' = key
-       /\ UNCHANGED <<members, revoked, acctS, threshold, quorumOn, now>>
+       /\ UNCHANGED <<members, revoked, acctS, roleS, threshold, quorumOn, now>>
        /\ UNCHANGED ghosts
 
 TypeOK ==
   /\ members \subseteq Devices
   /\ revoked \subseteq Devices
   /\ acctS \in SpareAccounts
+  /\ roleS \in {"none", "writer", "admin"}
   /\ threshold \in {2, 3}
   /\ quorumOn \in BOOLEAN
   /\ now \in 0..MaxTime
@@ -107,6 +116,7 @@ Init ==
   /\ members = {"d1", "d2", "d3", "d4"}
   /\ revoked = {}
   /\ acctS = "none"
+  /\ roleS = "none"
   /\ threshold = 2
   /\ quorumOn = TRUE
   /\ now = 0
@@ -135,7 +145,7 @@ Withdraw(d) ==
   /\ d \in members
   /\ Key(d) = pProposerKey
   /\ ClearProposal
-  /\ UNCHANGED <<members, revoked, acctS, threshold, quorumOn, now>>
+  /\ UNCHANGED <<members, revoked, acctS, roleS, threshold, quorumOn, now>>
   /\ UNCHANGED ghosts
 
 \* A lapsed proposal is dropped.
@@ -143,13 +153,13 @@ Lapse ==
   /\ pStatus = "pending"
   /\ now > pExpires
   /\ ClearProposal
-  /\ UNCHANGED <<members, revoked, acctS, threshold, quorumOn, now>>
+  /\ UNCHANGED <<members, revoked, acctS, roleS, threshold, quorumOn, now>>
   /\ UNCHANGED ghosts
 
 Tick ==
   /\ now < MaxTime
   /\ now' = now + 1
-  /\ UNCHANGED <<members, revoked, acctS, threshold, quorumOn>>
+  /\ UNCHANGED <<members, revoked, acctS, roleS, threshold, quorumOn>>
   /\ UNCHANGED proposal
   /\ UNCHANGED ghosts
 
@@ -160,25 +170,27 @@ Depart(d) ==
   /\ (quorumOn => LockoutOK(members, members \ {d}, TRUE, threshold, FALSE))
   /\ members' = members \ {d}
   /\ revoked' = revoked \cup {d}
-  /\ UNCHANGED <<acctS, threshold, quorumOn, now>>
+  /\ UNCHANGED <<acctS, roleS, threshold, quorumOn, now>>
   /\ UNCHANGED proposal
   /\ UNCHANGED ghosts
 
-\* Day-to-day admission (needs `admit`, never the quorum). Admitting a device into the approver
-\* set is governance: it must not be direct while the quorum is on. NOTE: datalog-authority.ts
-\* does not enforce this yet: `admit` with an `accountId` the quorum names (accountCarriesGrants
-\* ignores quorum approvers) or with an approver role below admin needs only `admit`. The
-\* tla-specs mutation "day-to-day admission into the approver set" is that rule, and it is
-\* refuted (NoUnilateralGovernance): one administrator mints approvers and reaches the threshold.
-DirectAdmitAllowed(a) == ~(quorumOn /\ a \in ApproverAccounts)
+\* An administrator (x) admits its spare key directly. Admitting a device into the approver set is
+\* governance: while the quorum is on, binding it to an approver account or granting a gated role
+\* is a proposal's (AUTHORITY_QUORUM_REQUIRED; datalog-authority.ts also refuses any ordinary fact
+\* after which a device counts as an approver other than by its own host-attested account). The
+\* mutations "day-to-day admission into the approver set" (the rule before that fix) and "an
+\* approver role below admin" are refuted (NoUnilateralGovernance). A host-attested sign-in counts
+\* for the account the host attests (Ctl = Acct): the quorum trusts the sign-in service for that.
+DirectAdmitAllowed(a, r) == ~(quorumOn /\ (a \in ApproverAccounts \/ r \in GatedRoles))
 
-AdmitSpare(a) ==
+AdmitSpare(a, r) ==
   /\ Spare \notin members \cup revoked
   /\ members \cap {"d1", "d2"} # {}
   /\ a \in SpareAccounts
-  /\ DirectAdmitAllowed(a)
+  /\ DirectAdmitAllowed(a, r)
   /\ members' = members \cup {Spare}
   /\ acctS' = a
+  /\ roleS' = r
   /\ UNCHANGED <<revoked, threshold, quorumOn, now>>
   /\ UNCHANGED proposal
   /\ UNCHANGED ghosts
@@ -191,13 +203,13 @@ DirectGovernance(d) ==
   /\ IsAdmin(d)
   /\ DirectAllowed
   /\ bypass' = (bypass \/ quorumOn)
-  /\ UNCHANGED <<members, revoked, acctS, threshold, quorumOn, now, badCount, badPersons, badExpired>>
+  /\ UNCHANGED <<members, revoked, acctS, roleS, threshold, quorumOn, now, badCount, badPersons, badExpired>>
   /\ UNCHANGED proposal
 
 Next ==
   \/ \E d \in Devices, pl \in Payloads : Propose(d, pl)
   \/ \E d \in Devices : Endorse(d) \/ Withdraw(d) \/ Depart(d) \/ DirectGovernance(d)
-  \/ \E a \in SpareAccounts : AdmitSpare(a)
+  \/ \E a \in SpareAccounts, r \in {"writer", "admin"} : AdmitSpare(a, r)
   \/ Lapse
   \/ Tick
 

@@ -257,9 +257,10 @@ describe('Layer 1 — Chronolog TLA+ Protocol Specifications (checked via tla-ts
     ['an administrator acting alone under a quorum', 'DirectAllowed == ~quorumOn', 'DirectAllowed == TRUE', 'NoDirectGovernanceUnderQuorum'],
     ['a departure without the lockout guard', '/\\ (quorumOn => LockoutOK(members, members \\ {d}, TRUE, threshold, FALSE))', '/\\ TRUE', 'NoLockout'],
     ['a proposal applying without the lockout guard', '/\\ LockoutOK(members, NextMembers(pl), NextOn(pl), NextThreshold(pl), pl \\in {"raise", "off"})', '/\\ TRUE', 'NoLockout'],
-    // The rule datalog-authority.ts applies today: `admit` binding a device to a quorum approver
-    // account (or giving it an approver role below admin) needs only `admit`, never the quorum
-    ['day-to-day admission into the approver set', 'DirectAdmitAllowed(a) == ~(quorumOn /\\ a \\in ApproverAccounts)', 'DirectAdmitAllowed(a) == TRUE', 'NoUnilateralGovernance'],
+    // The rule before the fix: `admit` binding a key to an approver account needed only `admit`
+    ['day-to-day admission into the approver set', 'DirectAdmitAllowed(a, r) == ~(quorumOn /\\ (a \\in ApproverAccounts \\/ r \\in GatedRoles))', 'DirectAdmitAllowed(a, r) == ~(quorumOn /\\ r \\in GatedRoles)', 'NoUnilateralGovernance'],
+    // A quorum naming a role that day-to-day admission grants (QUORUM_APPROVER_ROLES refuses it)
+    ['an approver role below admin', 'ApproverRoles == {"admin"}', 'ApproverRoles == {"admin", "writer"}', 'NoUnilateralGovernance'],
   ])('refutes quorum governance mutation: %s', async (_name, guarded, weakened, invariant) => {
     const source = await readFile(resolve(root, 'specs/tla/QuorumGovernance.tla'), 'utf8')
     const config = await readFile(resolve(root, 'specs/tla/QuorumGovernance.cfg'), 'utf8')

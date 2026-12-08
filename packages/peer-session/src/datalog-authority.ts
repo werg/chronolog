@@ -360,9 +360,14 @@ export type AuthorityAssertion =
   | { readonly relation: 'withdraw_proposal'; readonly proposalId: string }
 
 /**
- * Who approves governance under a quorum: members holding one of `roles` or a stronger role
- * (owner > admin > key-courier > writer > reader), members signed in as one of `accounts`, and the
- * device keys `principals`. Removed devices never approve.
+ * Who approves governance under a quorum: members holding one of `roles` or a stronger role, members
+ * signed in as one of `accounts`, and the device keys `principals`. Removed devices never approve.
+ *
+ * `roles` are `admin` or `owner` only (`QUORUM_APPROVER_ROLES`; a lower role is malformed): only
+ * granting those is governance, so day-to-day admissions, invites and open joins never mint an
+ * approver. A role a delegation gives makes an approver only of a device signed in with a
+ * host-attested account, counted as that account: the gated `delegate` lets the source name who
+ * holds it, and a source listing device keys mints no votes.
  */
 export interface QuorumApprovers {
   readonly roles?: readonly AuthorityRole[]
@@ -389,6 +394,17 @@ export interface QuorumApprovers {
  * once), its assertions apply atomically in that fact, each checked as if an administrator (the
  * proposer's device) authored it: the approvers together act as one administrator, whatever their own
  * roles. A fact that would leave fewer eligible approver accounts than `threshold` is refused.
+ *
+ * Making a device an approver is governance too. An ordinary fact (one that applies no proposal) is
+ * refused (`AUTHORITY_QUORUM_REQUIRED`) if a device becomes an approver, or counts for another
+ * account, unless it counts for the account the sign-in service attested for that very device (its
+ * own attested join, or the attested join request an admitter approves), the quorum names its
+ * device key, or the delegated cuts the fact relays made it one (the source's decision, which the
+ * gated `delegate` consented to). So `admit` binding a key to an approver account is a proposal's.
+ *
+ * Residual trust: the quorum counts accounts as the sign-in service attests them. A host attesting
+ * a device for an approver account casts that account's vote (one person's devices still count
+ * once). A log that trusts no host for its votes names its approvers by device key (`principals`).
  */
 export interface QuorumConfig {
   readonly threshold: number
@@ -407,6 +423,9 @@ export interface ProposalRegister {
   /** Devices that endorsed it, the proposer first. Only those still eligible count. */
   readonly endorsers: readonly string[]
 }
+
+/** The roles a quorum may name as approvers: those only governance grants. */
+export const QUORUM_APPROVER_ROLES: readonly AuthorityRole[] = ['admin', 'owner']
 
 /** The largest quorum threshold, and the most assertions one proposal carries. */
 export const MAX_QUORUM_THRESHOLD = 64
@@ -445,6 +464,7 @@ export function parseQuorum(raw: unknown): QuorumConfig | null {
   const approvers: { -readonly [K in keyof QuorumApprovers]: QuorumApprovers[K] } = {}
   for (const key of ['roles', 'accounts', 'principals'] as const) {
     if (r[key] === undefined) continue
+    if (key === 'roles' && (!Array.isArray(r[key]) || (r[key] as unknown[]).some(x => !QUORUM_APPROVER_ROLES.includes(x as AuthorityRole)))) return null
     // Device keys are ML-DSA-65 public keys in hex
     const list = key === 'principals' ? sortedStrings(r[key], x => /^[0-9a-f]+$/u.test(x), 4096) : sortedStrings(r[key], key === 'roles' ? x => isRole(x) : undefined)
     if (list === null) return null
@@ -456,7 +476,11 @@ export function parseQuorum(raw: unknown): QuorumConfig | null {
 
 function canonicalQuorum(quorum: QuorumConfig): QuorumConfig {
   const parsed = parseQuorum(quorum)
-  if (parsed === null) throw new Error('AUTHORITY_MALFORMED: invalid quorum')
+  if (parsed === null) {
+    const roles = (quorum as { readonly approvers?: { readonly roles?: unknown } }).approvers?.roles
+    const lower = Array.isArray(roles) && roles.some(r => !QUORUM_APPROVER_ROLES.includes(r as AuthorityRole))
+    throw new Error(lower ? `AUTHORITY_MALFORMED: a quorum's approver roles are ${QUORUM_APPROVER_ROLES.join(' or ')}` : 'AUTHORITY_MALFORMED: invalid quorum')
+  }
   return parsed
 }
 
@@ -1558,7 +1582,11 @@ function canonicalBranchPolicy(policy: BranchPolicy): BranchPolicy {
 
 /** The role a member holds: admitted, joined openly, self-admitted for its account, or delegated (the strongest). */
 export function effectiveRole(regs: AuthorityRegistersRecord, genesis: Pick<AuthorityGenesis, 'defaultSelfAdmitRole'>, principalHex: string): AuthorityRole | null {
-  const delegated = delegatedRole(regs, principalHex)
+  return roleOf(regs, genesis, principalHex, true)
+}
+
+function roleOf(regs: AuthorityRegistersRecord, genesis: Pick<AuthorityGenesis, 'defaultSelfAdmitRole'>, principalHex: string, withDelegated: boolean): AuthorityRole | null {
+  const delegated = withDelegated ? delegatedRole(regs, principalHex) : null
   const direct = regs.roles.get(principalHex)
   if (direct !== undefined) return strongerRole(direct, delegated)
   let best = strongerRole(openJoinRole(regs, principalHex), delegated)
@@ -1604,9 +1632,9 @@ const isMemberOf = (regs: AuthorityRegistersRecord, principalHex: string): boole
   (regs.roles.has(principalHex) || openJoinRole(regs, principalHex) !== null || regs.settledJoins.has(principalHex) || delegatedRole(regs, principalHex) !== null)
 
 /** Whether `group`'s policy admits a member (a group without a policy admits every member). */
-/** Whether the log grants `account` anything by name: an account role, or a key group policy naming it. */
+/** Whether the log grants `account` anything by name: an account role, a key group policy naming it, or its quorum's approval. */
 function accountCarriesGrants(regs: AuthorityRegistersRecord, account: string): boolean {
-  if (regs.accountRoles.has(account)) return true
+  if (regs.accountRoles.has(account) || regs.quorum?.approvers.accounts?.includes(account) === true) return true
   for (const policy of regs.groupPolicies?.values() ?? []) {
     if (policy.accounts?.includes(account) || policy.accountPrefixes?.some(p => account.startsWith(p))) return true
   }
@@ -1647,7 +1675,8 @@ export function quorumApproves(
 ): boolean {
   const approvers = regs.quorum?.approvers
   if (approvers === undefined || !isMemberOf(regs, principalHex)) return false
-  const role = effectiveRole(regs, genesis, principalHex)
+  // A delegated role counts only for a device signed in with a host-attested account (see QuorumApprovers)
+  const role = roleOf(regs, genesis, principalHex, joinedAccountOf(regs, principalHex) !== undefined)
   if (role !== null && approvers.roles?.some(r => ROLE_RANK[role] >= ROLE_RANK[r])) return true
   if (approvers.principals?.includes(principalHex)) return true
   const account = regs.accounts.get(principalHex) ?? regs.settledJoins.get(principalHex)
@@ -2100,6 +2129,8 @@ export function applyAuthorityFact(
   let pendingJoin: PendingJoin | undefined
   let boundInvite: { readonly inviteId: string; readonly role: AuthorityRole } | undefined
   let openJoinRole: AuthorityRole | undefined
+  // Whether this fact applied a proposal (then the quorum consented to what it changes)
+  let appliedProposal = false
 
   // Apply `list` as authored by `author` holding what `has` grants: the fact's own assertions, or a
   // proposal's once its quorum is reached (each checked as if an administrator authored it)
@@ -2542,7 +2573,9 @@ export function applyAuthorityFact(
     if (next.quorum === null || proposalEndorsements(next, genesis, p) < next.quorum.threshold) return null
     next.proposals.delete(id)
     const failed = run(p.assertions, p.proposer, () => true)
-    return failed === null ? null : reject(failed.code, `proposal ${id}: ${failed.reason}`)
+    if (failed !== null) return reject(failed.code, `proposal ${id}: ${failed.reason}`)
+    appliedProposal = true
+    return null
   }
   // While the log has a quorum, what needs `admin` is a proposal's: a device that would act alone
   // (an administrator, or an approver) is told to propose it
@@ -2615,6 +2648,21 @@ export function applyAuthorityFact(
       return reject('AUTHORITY_QUORUM_LOCKOUT', `the quorum needs ${next.quorum.threshold} approvers' accounts and this would leave ${approvers}`)
     }
   }
+  // Making a device an approver is governance too (see QuorumConfig): outside a proposal, a device
+  // becomes one, or counts for another account, only by an account the host attested for it, by
+  // its key the quorum names, or by the delegated cuts this fact relays (their source's decision)
+  if (regs.quorum !== null && next.quorum !== null && !appliedProposal) {
+    const relayed = withRelayedCuts(base, next)
+    const counts = (r: AuthorityRegistersRecord, d: string, key: string): boolean => quorumApproves(r, genesis, d) && approverKey(r, d) === key
+    for (const d of membersOf(next)) {
+      if (!quorumApproves(next, genesis, d)) continue
+      const key = approverKey(next, d)
+      if (counts(base, d, key) || counts(relayed, d, key) || next.quorum.approvers.principals?.includes(d) === true) continue
+      const attested = joinedAccountOf(next, d) ?? base.joinRequests.get(d)?.accountId
+      if (attested !== undefined && key === `account:${attested}`) continue
+      return reject('AUTHORITY_QUORUM_REQUIRED', `this would make device ${d.slice(0, 16)} an approver of the log's quorum (${key}): propose it`)
+    }
+  }
   // A group whose current key a member was entitled to before this fact and is not now (removed,
   // demoted, left out by a narrower policy) needs a new epoch, unless this fact started one
   for (const group of rotated) next.staleGroups.delete(group)
@@ -2635,12 +2683,17 @@ export function applyAuthorityFact(
  * the delegated cuts it relays (what their sources decided) applied.
  */
 function sourcedApprovers(genesis: AuthorityGenesis, base: AuthorityRegisters, next: AuthorityRegisters): number {
+  return Math.min(quorumApproverAccounts(base, genesis).size, quorumApproverAccounts(withRelayedCuts(base, next), genesis).size)
+}
+
+/** `base` with only the delegated cuts `next` relays applied: what the delegations' sources decided. */
+function withRelayedCuts(base: AuthorityRegisters, next: AuthorityRegisters): AuthorityRegisters {
   const sourced = base.clone()
   for (const alias of base.delegations.keys()) {
     const imp = next.imports.get(alias)
     if (imp !== undefined) sourced.imports.set(alias, imp)
   }
-  return Math.min(quorumApproverAccounts(base, genesis).size, quorumApproverAccounts(sourced, genesis).size)
+  return sourced
 }
 
 /** Rebuild the registers from a log's authority facts in settled order, skipping rejected ones. */

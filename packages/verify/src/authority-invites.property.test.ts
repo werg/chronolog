@@ -242,18 +242,34 @@ describe('open roles and organization group rules (Layer 3)', () => {
  * endorsers that are still members reach the threshold (several devices of one account count once);
  * a departure that would leave fewer approver accounts than the threshold is refused; the registers'
  * approver view agrees with the authority rules (`can admit`); and a replay reaches the same registers.
+ * Adversarial admissions by one administrator (spare keys it controls, bound to its own account, a
+ * fresh one, or an account the quorum names, with any role) never mint an approver: binding a key to
+ * an approver account or granting admin is refused (`AUTHORITY_QUORUM_REQUIRED`), and the spares'
+ * proposals and endorsements are refused.
  */
 describe('quorum governance (Layer 3)', () => {
   // Four admin devices over three accounts (x holds two), and the owner's account
   const ACCOUNT_OF = ['acct:x', 'acct:x', 'acct:y', 'acct:z'] as const
+  // Keys an administrator generates and tries to admit as approvers (actors 5 and 6)
+  const spares = [createLogIdentity(), createLogIdentity()]
+  // acct:v is an approver account the quorum names, with no device of its own
+  const SPARE_ACCOUNTS = ['none', 'acct:x', 'acct:fresh', 'acct:v'] as const
   type Step =
     | { kind: 'propose'; device: number }
     | { kind: 'endorse'; device: number; proposal: number }
     | { kind: 'leave'; device: number }
+    | { kind: 'admit'; by: number; spare: number; account: (typeof SPARE_ACCOUNTS)[number]; role: AuthorityRole }
   const step: fc.Arbitrary<Step> = fc.oneof(
-    { arbitrary: fc.record({ kind: fc.constant('propose' as const), device: fc.nat({ max: 4 }) }), weight: 2 },
-    { arbitrary: fc.record({ kind: fc.constant('endorse' as const), device: fc.nat({ max: 4 }), proposal: fc.nat({ max: 7 }) }), weight: 4 },
+    { arbitrary: fc.record({ kind: fc.constant('propose' as const), device: fc.nat({ max: 6 }) }), weight: 2 },
+    { arbitrary: fc.record({ kind: fc.constant('endorse' as const), device: fc.nat({ max: 6 }), proposal: fc.nat({ max: 7 }) }), weight: 4 },
     { arbitrary: fc.record({ kind: fc.constant('leave' as const), device: fc.nat({ max: 3 }) }), weight: 1 },
+    {
+      arbitrary: fc.record({
+        kind: fc.constant('admit' as const), by: fc.nat({ max: 4 }), spare: fc.nat({ max: 1 }),
+        account: fc.constantFrom(...SPARE_ACCOUNTS), role: fc.constantFrom<AuthorityRole>('reader', 'writer', 'admin'),
+      }),
+      weight: 2,
+    },
   )
 
   it('applies a proposal iff its distinct eligible endorsing accounts reach the threshold', () => {
@@ -278,12 +294,12 @@ describe('quorum governance (Layer 3)', () => {
       }
       const admins = [...devices, issuer]
       expect(submit(owner, admins.map((d, i) => ({ relation: 'admit' as const, principalHex: d.publicKeyHex, role: 'admin' as const, accountId: ACCOUNT_OF[i]! }))).ok).toBe(true)
-      expect(submit(owner, [{ relation: 'quorum', quorum: { threshold, approvers: { roles: ['admin'] } } }]).ok).toBe(true)
+      expect(submit(owner, [{ relation: 'quorum', quorum: { threshold, approvers: { roles: ['admin'], accounts: ['acct:v'] } } }]).ok).toBe(true)
 
-      // The model: who is in, and each proposal's endorsers and fate
-      const actors = [owner, ...admins]
+      // The model: who is in, and each proposal's endorsers and fate (only actors 0-4 ever approve)
+      const actors = [owner, ...admins, ...spares]
       const accountOf = (i: number) => (i === 0 ? 'acct:owner' : ACCOUNT_OF[i - 1]!)
-      const member = new Set(actors.map((_, i) => i))
+      const member = new Set([0, 1, 2, 3, 4])
       const proposals: { id: string; branch: string; endorsers: Set<number>; account: string; state: 'pending' | 'applied' | 'dropped' }[] = []
       const accounts = (who: Iterable<number>) => new Set([...who].filter(i => member.has(i)).map(accountOf)).size
       let route: string | undefined
@@ -293,7 +309,7 @@ describe('quorum governance (Layer 3)', () => {
           const nonce = n.toString(16).padStart(32, '0')
           const assertions: AuthorityAssertion[] = [{ relation: 'route', key: 'default', branch: `p${n}` }]
           const ok = submit(actors[s.device]!, [{ relation: 'propose', nonce, expiresAtMs: 1e9, assertions }]).ok
-          expect(ok).toBe(member.has(s.device))
+          expect(ok).toBe(member.has(s.device) && s.device <= 4)
           if (!ok) continue
           const p = { id: proposalIdOf(LOG, nonce, assertions), branch: `p${n}`, endorsers: new Set([s.device]), account: accountOf(s.device), state: 'pending' as 'pending' | 'applied' | 'dropped' }
           proposals.push(p)
@@ -304,10 +320,21 @@ describe('quorum governance (Layer 3)', () => {
           const p = proposals[s.proposal]
           if (p === undefined) continue
           const ok = submit(actors[s.device]!, [{ relation: 'endorse', proposalId: p.id }]).ok
-          expect(ok).toBe(p.state === 'pending' && member.has(s.device))
+          expect(ok).toBe(p.state === 'pending' && member.has(s.device) && s.device <= 4)
           if (!ok) continue
           p.endorsers.add(s.device)
           if (accounts(p.endorsers) >= threshold) { p.state = 'applied'; route = p.branch }
+        } else if (s.kind === 'admit') {
+          const spare = spares[s.spare]!
+          const res = submit(actors[s.by]!, [{
+            relation: 'admit', principalHex: spare.publicKeyHex, role: s.role,
+            ...(s.account !== 'none' ? { accountId: s.account } : {}),
+          }])
+          // Day to day unless it would grant admin or bind the key to an approver account
+          const gated = s.role === 'admin' || s.account === 'acct:v'
+          expect(res.ok).toBe(member.has(s.by) && !gated)
+          if (member.has(s.by) && gated) expect(res).toMatchObject({ code: 'AUTHORITY_QUORUM_REQUIRED' })
+          expect(quorumApproves(regs, genesis, spare.publicKeyHex)).toBe(false)
         } else {
           const i = s.device + 1
           if (!member.has(i)) continue
@@ -329,6 +356,7 @@ describe('quorum governance (Layer 3)', () => {
         expect(quorumApproves(regs, genesis, d.publicKeyHex), `actor ${i}`).toBe(evaluation.queryCan(vString(d.publicKeyHex), vString('admit'), vString(LOG)).allowed)
         expect(quorumApproves(regs, genesis, d.publicKeyHex)).toBe(member.has(i))
       }
+      expect(quorumApproverAccounts(regs, genesis).has('account:acct:v')).toBe(false)
       expect(quorumApproverAccounts(regs, genesis).size).toBe(accounts(member))
       const replayed = replayAuthority(genesis, history)
       expect(replayed.rejected).toBe(0)

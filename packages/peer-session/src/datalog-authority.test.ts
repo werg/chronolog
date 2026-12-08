@@ -8,7 +8,7 @@ import {
   replayAuthority,
   signJoinAttestation,
 } from './datalog-authority.js'
-import { delegationViewEntries, delegationViewRoot, effectiveRole, groupAdmits, MAX_JOIN_REQUESTS_PER_ACCOUNT, MAX_PROPOSALS_PER_ACCOUNT, proposalEndorsements, proposalIdOf, quorumApproverAccounts, signHostRequest } from './datalog-authority.js'
+import { delegationViewEntries, delegationViewRoot, effectiveRole, groupAdmits, MAX_JOIN_REQUESTS_PER_ACCOUNT, MAX_PROPOSALS_PER_ACCOUNT, parseQuorum, proposalEndorsements, proposalIdOf, quorumApproverAccounts, signHostRequest } from './datalog-authority.js'
 import type { AuthorityAssertion, AuthorityGenesis, AuthorityRole, DelegationGrant, HostRequestAction, SourceGenesis } from './datalog-authority.js'
 import { encodeKernelCbor, signFact } from '@chronolog/kernel'
 import {
@@ -877,6 +877,64 @@ describe('quorum governance', () => {
     // And through a stored record
     expect(encodeKernelCbor(AuthorityRegisters.fromRecord(s.regs().toRecord()).toRecord())).toEqual(encodeKernelCbor(s.regs().toRecord()))
   })
+  it('names only governance-granted roles as approvers', () => {
+    const s = org()
+    expect(parseQuorum({ threshold: 1, approvers: { roles: ['writer'] } })).toBe(null)
+    expect(parseQuorum({ threshold: 1, approvers: { roles: ['owner', 'admin'] } })).toEqual({ threshold: 1, approvers: { roles: ['admin', 'owner'] } })
+    for (const role of ['writer', 'reader', 'key-courier'] as AuthorityRole[]) {
+      expect(() => s.submit(s.owner, [{ relation: 'quorum', quorum: { threshold: 2, approvers: { roles: [role] } } }])).toThrow(/approver roles are admin or owner/u)
+    }
+    // A fact carrying one anyway does not decode
+    const raw = signFact({
+      v: 1, author: s.owner.publicKey, authorTime: 1_000, target: { kind: 'log', logId: LOG }, label: 'public',
+      parts: [{ kind: 'assertion', relation: 'quorum', tuple: [Buffer.from(encodeKernelCbor({ threshold: 1, approvers: { roles: ['writer'] } })).toString('hex')] }],
+      nonce: new Uint8Array(16),
+    }, s.owner.signingSeed)
+    expect(applyAuthorityFact(s.genesis, s.regs(), evaluateAuthority(s.genesis, s.regs(), 1_000), raw, 1_000)).toMatchObject({ ok: false, code: 'AUTHORITY_MALFORMED' })
+    // Admins approve: fresh writers an admitter lets in, invites and open joins are no votes
+    expect(s.submit(s.owner, [{ relation: 'quorum', quorum: QUORUM }]).ok).toBe(true)
+    const before = [...quorumApproverAccounts(s.regs(), s.genesis)].sort()
+    const fresh = [createLogIdentity(), createLogIdentity(), createLogIdentity()]
+    expect(s.submit(s.a1, fresh.slice(0, 2).map(d => ({ relation: 'admit' as const, principalHex: d.publicKeyHex, role: 'writer' as const }))).ok).toBe(true)
+    expect(s.submit(fresh[2]!, [{ relation: 'open_join', role: 'writer' }]).ok).toBe(true)
+    expect([...quorumApproverAccounts(s.regs(), s.genesis)].sort()).toEqual(before)
+    for (const d of fresh) expect(s.propose(d, [{ relation: 'open_roles', roles: [] }], 400 + fresh.indexOf(d)).res).toMatchObject({ ok: false, code: 'AUTHORITY_UNAUTHORIZED' })
+  })
+
+  it('makes no device an approver of an account outside a proposal, except its own attested sign-in', () => {
+    const s = org()
+    const Q = { threshold: 2, approvers: { roles: ['admin'] as AuthorityRole[], accounts: ['acct:y', 'acct:z'] } }
+    expect(s.submit(s.owner, [{ relation: 'quorum', quorum: Q }]).ok).toBe(true)
+    const before = [...quorumApproverAccounts(s.regs(), s.genesis)].sort()
+    // The attack: one person admits keys bound to approver accounts, then proposes and endorses with them
+    const [ky, kz] = [createLogIdentity(), createLogIdentity()]
+    for (const who of [s.owner, s.a1]) {
+      expect(s.submit(who, [{ relation: 'admit', principalHex: ky.publicKeyHex, role: 'reader', accountId: 'acct:y' }])).toMatchObject({ ok: false, code: 'AUTHORITY_QUORUM_REQUIRED' })
+    }
+    expect([...quorumApproverAccounts(s.regs(), s.genesis)].sort()).toEqual(before)
+    expect(s.propose(ky, [{ relation: 'open_roles', roles: [] }], 500).res).toMatchObject({ ok: false, code: 'AUTHORITY_UNAUTHORIZED' })
+    // Binding a key to an account nothing names stays day to day
+    expect(s.submit(s.a1, [{ relation: 'admit', principalHex: kz.publicKeyHex, role: 'reader', accountId: 'acct:k' }]).ok).toBe(true)
+    // y's own device, attested by the sign-in service, counts for y
+    const yDevice = createLogIdentity()
+    expect(s.join(yDevice, 'acct:y', 1_000, 1_000).ok).toBe(true)
+    expect(quorumApproverAccounts(s.regs(), s.genesis).has('account:acct:y')).toBe(true)
+    // An attested join request for z, approved by an admitter with its attested account, counts for z
+    expect(s.submit(s.a1, [{ relation: 'admission_mode', mode: 'approval' }]).ok).toBe(true)
+    const zDevice = createLogIdentity()
+    expect(s.join(zDevice, 'acct:z', 1_000, 1_000).ok).toBe(true)
+    expect(s.regs().joinRequests.get(zDevice.publicKeyHex)?.accountId).toBe('acct:z')
+    expect(s.submit(s.a1, [{ relation: 'admit', principalHex: zDevice.publicKeyHex, role: 'reader', accountId: 'acct:z' }]).ok).toBe(true)
+    expect(quorumApproverAccounts(s.regs(), s.genesis).has('account:acct:z')).toBe(true)
+    // The same binding by proposal applies
+    const bind = s.propose(s.a1, [{ relation: 'admit', principalHex: ky.publicKeyHex, role: 'reader', accountId: 'acct:y' }], 501)
+    expect(s.endorse(s.b, bind.id).ok).toBe(true)
+    expect(s.regs().accounts.get(ky.publicKeyHex)).toBe('acct:y')
+
+    const replayed = replayAuthority(s.genesis, s.history)
+    expect(replayed.rejected).toBe(0)
+    expect(encodeKernelCbor(replayed.registers.toRecord())).toEqual(encodeKernelCbor(s.regs().toRecord()))
+  })
 })
 
 describe('delegation: roles a source log (a Home) lists', () => {
@@ -1064,16 +1122,27 @@ describe('delegation: roles a source log (a Home) lists', () => {
   it('is governance under a quorum, and a source dropping an approver is never refused as a lockout', async () => {
     const h = await home()
     const s = setup()
-    const [d1, d2] = [createLogIdentity(), createLogIdentity()]
-    const grants: DelegationGrant[] = [{ deviceHex: d1.publicKeyHex, role: 'admin' }, { deviceHex: d2.publicKeyHex, role: 'admin' }]
+    const [d1, d2, keyed] = [createLogIdentity(), createLogIdentity(), createLogIdentity()]
+    const grants: DelegationGrant[] = [{ accountId: 'acct:d1', role: 'admin' }, { accountId: 'acct:d2', role: 'admin' }, { deviceHex: keyed.publicKeyHex, role: 'admin' }]
     const cut = await h.publish(grants)
     expect(s.submit(s.owner, [importOf(h, cut, grants), { relation: 'delegate', alias: 'home', maxRole: 'admin' }]).ok).toBe(true)
+    expect(s.join(d1, 'acct:d1', 1_000, 1_000).ok).toBe(true)
+    expect(s.join(d2, 'acct:d2', 1_000, 1_000).ok).toBe(true)
     expect(s.submit(s.owner, [{ relation: 'quorum', quorum: { threshold: 3, approvers: { roles: ['admin'] } } }]).ok).toBe(true)
-    expect(quorumApproverAccounts(s.regs(), s.genesis).size).toBe(3)
+    // Delegated admins approve as the accounts they signed in as; a device key the source lists holds
+    // the role but casts no vote (a source would otherwise mint votes at will)
+    expect([...quorumApproverAccounts(s.regs(), s.genesis)].sort()).toEqual(['account:acct:d1', 'account:acct:d2', 'account:acct:owner'])
+    expect(s.can(keyed, 'admit')).toBe(true)
     expect(s.submit(s.owner, [{ relation: 'delegate', alias: 'home', maxRole: 'writer' }])).toMatchObject({ ok: false, code: 'AUTHORITY_QUORUM_REQUIRED' })
     // The Home drops d2: relaying the cut is not this log's to refuse
     const cut2 = await h.publish([grants[0]!])
     expect(s.submit(d1, [importOf(h, cut2, [grants[0]!], false)]).ok).toBe(true)
+    // Nor is the Home listing d2 again: the delegation consented to its source naming admins
+    const cut3 = await h.publish(grants)
+    expect(s.submit(d1, [importOf(h, cut3, grants, false)]).ok).toBe(true)
+    expect(quorumApproverAccounts(s.regs(), s.genesis).size).toBe(3)
+    const cut4 = await h.publish([grants[0]!])
+    expect(s.submit(d1, [importOf(h, cut4, [grants[0]!], false)]).ok).toBe(true)
     expect(quorumApproverAccounts(s.regs(), s.genesis).size).toBe(2)
     // But a fact removing an approver itself still is
     expect(s.submit(d1, [{ relation: 'revoke_device', principalHex: d1.publicKeyHex }])).toMatchObject({ ok: false, code: 'AUTHORITY_QUORUM_LOCKOUT' })
