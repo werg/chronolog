@@ -17,6 +17,7 @@ import { isPrivateContentReference, type BlobReference, type ContentPutInput, ty
 import type { CasMirrorClient } from './cas-mirror.js'
 import { inviteIdOf, signInviteRedeem, type AuthorityAssertion, type AuthorityRole, type InviteRegister, type ReleaseFile, type ReleaseRegister } from './datalog-authority.js'
 import {
+  LOG_CHANGED_SIGNAL,
   LogSession,
   createPseudonym,
   generateEpochKey,
@@ -438,6 +439,11 @@ export class LogApplicationSession {
     })
     // Restored state is readable at once; the host catches it up in the background
     app.#kick(0)
+    // A host that pushes keeps a stream open: notices of new facts replace the sync timer
+    if (app.session.canWatchSignals && app.#intervalMs > 0) {
+      app.#changeWatch = true
+      app.#startSignalLoop()
+    }
     return app
   }
 
@@ -1004,7 +1010,8 @@ export class LogApplicationSession {
       if (this.#syncAgain) {
         this.#syncAgain = false
         void this.#cycle()
-      } else if (this.#intervalMs > 0) {
+      } else if (this.#intervalMs > 0 && !this.#pushed) {
+        // While the service pushes notices of new facts, a notice (or the stream's reconnect) syncs
         this.#kick(this.#intervalMs)
       }
     })
@@ -1100,16 +1107,43 @@ export class LogApplicationSession {
     }
   }
 
+  /**
+   * The service pushes this session notices of new facts (`$log`) over its open signal stream:
+   * syncs follow them instead of a timer. Set while the stream is connected.
+   */
+  #pushed = false
+  /** Whether this session keeps a pushed stream open for change notices (its host offers one). */
+  #changeWatch = false
+
+  #startSignalLoop(): void {
+    if (this.#signalLoopRunning || this.#closed) return
+    this.#signalLoopRunning = true
+    void this.#runSignalLoop()
+  }
+
+  #setPushed(pushed: boolean): void {
+    if (this.#pushed === pushed) return
+    this.#pushed = pushed
+    // Connected: catch up on what settled before the stream opened. Dropped: resume the timer.
+    this.#kick(0)
+  }
+
   async #runSignalLoop(): Promise<void> {
     let ring: string | null = null
     let after = 0
     let watch = this.session.canWatchSignals
+    let failures = 0
     this.#selfDigest ??= sha256Hex(this.publicKeyHex)
     const self = await this.#selfDigest
     let delivering: Promise<void> = Promise.resolve()
     const deliver = (signals: readonly RelayedSignal[]) => {
       delivering = delivering.then(async () => {
         for (const relayed of signals) {
+          // The service's notice that the log settled new facts (no participant can send a `$` topic)
+          if (relayed.topic === LOG_CHANGED_SIGNAL) {
+            this.#kick(0)
+            continue
+          }
           const opened = await this.#openSignal(relayed.topic, relayed.payload)
           if (opened === null) continue
           if (opened.to !== null && opened.to !== this.publicKeyHex && opened.to !== self) continue
@@ -1118,18 +1152,25 @@ export class LogApplicationSession {
         }
       })
     }
-    while (!this.#closed && this.#signalSubscribers.size > 0) {
+    while (!this.#closed && (this.#signalSubscribers.size > 0 || (watch && this.#changeWatch))) {
       try {
         if (watch) {
           // Pushed by the service until the stream ends; then reconnect from the cursor
           const stop = new AbortController()
           this.#signalWatchStop = stop
-          await this.session.watchSignals({ ring, after }, batch => {
-            ring = batch.ring
-            after = batch.cursor
-            deliver(batch.signals)
-          }, stop.signal)
-          this.#signalWatchStop = null
+          try {
+            await this.session.watchSignals({ ring, after }, batch => {
+              ring = batch.ring
+              after = batch.cursor
+              failures = 0
+              // The first batch answers the stream's signed request: it is open
+              this.#setPushed(true)
+              deliver(batch.signals)
+            }, stop.signal)
+          } finally {
+            this.#signalWatchStop = null
+            this.#setPushed(false)
+          }
           await new Promise(resolve => setTimeout(resolve, 1_000))
           continue
         }
@@ -1142,8 +1183,8 @@ export class LogApplicationSession {
         if (this.#closed) break
         // No pushed stream here: long-poll from now on
         if ((err as Error | null)?.message === 'SIGNAL_WATCH_UNAVAILABLE') watch = false
-        // Offline or refused (not a reader yet): try again shortly
-        else await new Promise(resolve => setTimeout(resolve, 2_000))
+        // Offline or refused (not a reader yet): try again later, less often while it keeps failing
+        else await new Promise(resolve => setTimeout(resolve, Math.min(60_000, 2_000 * 2 ** Math.min(failures++, 5))))
       }
     }
     await delivering
@@ -1176,10 +1217,7 @@ export class LogApplicationSession {
           self.#signalSubscribers.add(sub)
           options.signal?.addEventListener('abort', end, { once: true })
           self.signal.addEventListener('abort', end, { once: true })
-          if (!self.#signalLoopRunning) {
-            self.#signalLoopRunning = true
-            void self.#runSignalLoop()
-          }
+          self.#startSignalLoop()
           try {
             for (;;) {
               while (queue.length > 0) yield queue.shift()!
@@ -1191,7 +1229,8 @@ export class LogApplicationSession {
             }
           } finally {
             self.#signalSubscribers.delete(sub)
-            if (self.#signalSubscribers.size === 0) self.#signalWatchStop?.abort()
+            // The last subscriber left: stop the stream unless it also carries change notices
+            if (self.#signalSubscribers.size === 0 && !self.#changeWatch) self.#signalWatchStop?.abort()
             options.signal?.removeEventListener('abort', end)
             self.signal.removeEventListener('abort', end)
           }

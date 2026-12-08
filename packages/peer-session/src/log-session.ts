@@ -1200,11 +1200,13 @@ export class LogService {
         const tx = this.#tx
         this.#tx = null
         await this.#commit(tx)
+        this.#noticeAppended()
         return out
       } catch (err) {
         this.#tx = null
         this.#logs.clear()
         this.#seq = null
+        this.#appended.clear()
         throw err
       }
     })
@@ -1328,6 +1330,31 @@ export class LogService {
     dom.tip = stmt
     this.#put(LogStoreKeys.statement(log.genesis.logId, name, stmt.height), stmt)
     this.#saveDomain(log, name)
+    this.#appended.add(log.genesis.logId)
+  }
+
+  /** Logs a statement settled in during the current run: their listeners hear of it once it commits. */
+  readonly #appended = new Set<string>()
+
+  /**
+   * Tell a host's pushed listeners (`signalListener`) that these logs settled new facts: a `$log`
+   * signal from the service, which no participant can send (their topics start with a letter or
+   * digit). It is not kept in the ring, so it never displaces participants' signals; a listener
+   * that misses one syncs when its stream reconnects.
+   */
+  #noticeAppended(): void {
+    if (this.#appended.size === 0) return
+    const logs = [...this.#appended]
+    this.#appended.clear()
+    if (this.signalListener === null) return
+    for (const logId of logs) {
+      const ring = this.#ring(logId)
+      try {
+        this.signalListener(logId, { seq: ring.seq, from: this.identity.publicKeyHex, to: null, topic: LOG_CHANGED_SIGNAL, payload: null, sentAtMs: this.#now() })
+      } catch {
+        // A host's push failure is its own
+      }
+    }
   }
 
   #sign(body: SettlementStatementBody): DomainSettlementStatement {
@@ -4243,6 +4270,9 @@ interface PendingOutboxItem {
 }
 
 /** A settled command as `LogSession.settledCommands` reads it. */
+/** The topic of the service's notice that a log settled new facts (see `LogService.signalListener`). */
+export const LOG_CHANGED_SIGNAL = '$log'
+
 export interface SettledCommand {
   readonly domain: string
   readonly height: number

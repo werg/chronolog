@@ -51,6 +51,7 @@ export {
   type LogServiceApi,
   type LogServiceMethod,
   type RelayedSignal,
+  LOG_CHANGED_SIGNAL,
   type LogExportPage,
   type TransferredCasNode,
   type SettledCommand,
