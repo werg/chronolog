@@ -74,40 +74,136 @@ export function sortNegentropyItems(items: readonly NegentropyItem[]): Negentrop
   return sorted
 }
 
+/**
+ * Range fingerprints.
+ *
+ * A range's fingerprint is `sha256(sum ‖ count)[0..16]`, where `sum` is the arithmetic sum of its
+ * ids, each read as a 256-bit little-endian integer, mod 2^256 (not XOR: under XOR any 257 ids
+ * have a subset matching any target by linear algebra), and `count` is a 32-bit big-endian item
+ * count. Addition lets a persistent index keep per-subtree sums (`NegentropyIndex` in
+ * `@chronolog/peer-session`), so every implementation must fingerprint through
+ * `negentropyFingerprintOfSum` / `negentropyIdValue` here.
+ *
+ * Limitation: the fingerprint is unkeyed. Someone who can mint many accepted facts (grinding a
+ * nonce) can, with a generalized-birthday search (Wagner's k-tree, roughly 2^30–2^40 hash work),
+ * build two different sets of their own facts with equal count and sum in one range, hand one to
+ * each of two peers, and the peers will skip that range without exchanging them. Honest ids
+ * collide with probability 2^-128. A per-reconciliation keyed hash of each id would stop this, but
+ * the `v: 1` message has no field to agree a session nonce on, and a session key forfeits the
+ * precomputed sums that make the persistent index O(height). Settled facts are not affected:
+ * sessions verify them against the sequencer's signed delta roots, not by reconciliation.
+ */
+
+/** A fact id as reconciliation takes it: 32 bytes as 64 lowercase hex digits. */
+export const NEGENTROPY_ID_PATTERN = /^[0-9a-f]{64}$/u
+
+export function isNegentropyId(id: unknown): id is string {
+  return typeof id === 'string' && NEGENTROPY_ID_PATTERN.test(id)
+}
+
+function isTimestamp(t: unknown): t is number {
+  return typeof t === 'number' && Number.isSafeInteger(t) && t >= 0
+}
+
+/** Throws `NEGENTROPY_INVALID_ITEM` unless `item` has a non-negative integer timestamp and a 64-hex id. */
+export function assertNegentropyItem(item: NegentropyItem): void {
+  if (typeof item !== 'object' || item === null || !isTimestamp(item.timestamp) || !isNegentropyId(item.id)) {
+    throw new Error('NEGENTROPY_INVALID_ITEM: an item needs a non-negative integer timestamp and a 64-lowercase-hex id')
+  }
+}
+
+const FINGERPRINT_PATTERN = /^[0-9a-f]{32}$/u
+
+/**
+ * Throws `NEGENTROPY_INVALID_MESSAGE` unless `message` is a well-formed `v: 1` message: bounds with
+ * non-negative integer timestamps and ids that are `''` or 64 lowercase hex, strictly increasing;
+ * 16-byte hex fingerprints; and id lists of valid items. Both reconcilers check every incoming
+ * message with it, so they read a peer's message the same way or not at all.
+ */
+export function assertNegentropyMessage(message: NegentropyMessage): void {
+  const bad = (why: string): never => {
+    throw new Error(`NEGENTROPY_INVALID_MESSAGE: ${why}`)
+  }
+  if (typeof message !== 'object' || message === null || message.v !== 1 || !Array.isArray(message.ranges)) {
+    bad('expected { v: 1, ranges: [...] }')
+  }
+  let prev: NegentropyBound | null = null
+  for (const range of message.ranges) {
+    if (typeof range !== 'object' || range === null) bad('malformed range')
+    const upper = range.upperBound
+    if (typeof upper !== 'object' || upper === null || !isTimestamp(upper.timestamp) || (upper.id !== '' && !isNegentropyId(upper.id))) {
+      bad('malformed range bound')
+    }
+    if (prev !== null && compareBounds(prev, upper) >= 0) bad('range bounds must increase')
+    prev = upper
+    if (range.mode === 'fingerprint') {
+      if (typeof range.fingerprint !== 'string' || !FINGERPRINT_PATTERN.test(range.fingerprint)) bad('malformed fingerprint')
+    } else if (range.mode === 'idlist') {
+      if (!Array.isArray(range.ids)) bad('an idlist range needs ids')
+      for (const item of range.ids!) {
+        if (typeof item !== 'object' || item === null || !isTimestamp(item.timestamp) || !isNegentropyId(item.id)) bad('malformed id')
+      }
+    } else if (range.mode !== 'skip') {
+      bad('unknown range mode')
+    }
+  }
+}
+
+/** A valid id (`isNegentropyId`) as the fingerprint adds it: its 32 bytes, little-endian. */
+export function negentropyIdValue(hexId: string): bigint {
+  if (!isNegentropyId(hexId)) throw new Error('NEGENTROPY_INVALID_ITEM: ids are 64 lowercase hex digits')
+  let v = 0n
+  for (let i = 31; i >= 0; i--) v = (v << 8n) | BigInt(parseInt(hexId.slice(i * 2, i * 2 + 2), 16))
+  return v
+}
+
 const FP_SCRATCH = new Uint8Array(36)
+
+/** Finish a fingerprint from a 32-byte little-endian sum already in `FP_SCRATCH[0..32]`. */
+function finishFingerprint(count: number): string {
+  if (count <= 0) FP_SCRATCH.fill(0, 0, 32)
+  FP_SCRATCH[32] = (count >>> 24) & 0xff
+  FP_SCRATCH[33] = (count >>> 16) & 0xff
+  FP_SCRATCH[34] = (count >>> 8) & 0xff
+  FP_SCRATCH[35] = count & 0xff
+  return bytesToHex(sha256Sync(FP_SCRATCH).subarray(0, 16))
+}
+
+const MOD_256 = 1n << 256n
+
+/** The fingerprint of a range of `count` items whose ids sum (`negentropyIdValue`) to `sum`. */
+export function negentropyFingerprintOfSum(sum: bigint, count: number): string {
+  let v = ((sum % MOD_256) + MOD_256) % MOD_256
+  for (let i = 0; i < 32; i++) {
+    FP_SCRATCH[i] = Number(v & 0xffn)
+    v >>= 8n
+  }
+  return finishFingerprint(count)
+}
 
 function hexNibble(code: number): number {
   if (code >= 48 && code <= 57) return code - 48
-  if (code >= 97 && code <= 102) return code - 87
-  if (code >= 65 && code <= 70) return code - 55
-  return 0
+  return code - 87 // 'a'..'f': ids are checked lowercase hex before they get here
 }
 
 function addHexIdInto(acc: Uint8Array, accOff: number, hexId: string): void {
-  const byteLen = Math.min(32, hexId.length >>> 1)
   let carry = 0
   for (let i = 0; i < 32; i++) {
-    const b =
-      i < byteLen
-        ? (hexNibble(hexId.charCodeAt(i * 2)) << 4) | hexNibble(hexId.charCodeAt(i * 2 + 1))
-        : 0
+    const b = (hexNibble(hexId.charCodeAt(i * 2)) << 4) | hexNibble(hexId.charCodeAt(i * 2 + 1))
     const sum = acc[accOff + i]! + b + carry
     acc[accOff + i] = sum & 0xff
     carry = sum >>> 8
   }
 }
 
-/** Order-independent 16-byte range fingerprint: sum mod 2^256 (XOR + count hashed via SHA-256). */
+/** Order-independent 16-byte fingerprint of `items` (see "Range fingerprints" above). */
 export function computeNegentropyFingerprint(items: readonly NegentropyItem[]): string {
   FP_SCRATCH.fill(0, 0, 32)
   for (let idx = 0; idx < items.length; idx++) {
+    assertNegentropyItem(items[idx]!)
     addHexIdInto(FP_SCRATCH, 0, items[idx]!.id)
   }
-  FP_SCRATCH[32] = (items.length >>> 24) & 0xff
-  FP_SCRATCH[33] = (items.length >>> 16) & 0xff
-  FP_SCRATCH[34] = (items.length >>> 8) & 0xff
-  FP_SCRATCH[35] = items.length & 0xff
-  return bytesToHex(sha256Sync(FP_SCRATCH).subarray(0, 16))
+  return finishFingerprint(items.length)
 }
 
 function lowerBoundFrom(
@@ -135,6 +231,7 @@ export class NegentropyReconciler {
     items: readonly NegentropyItem[],
     options?: { readonly idListThreshold?: number; readonly splitBuckets?: number },
   ) {
+    for (const item of items) assertNegentropyItem(item)
     this.#sorted = sortNegentropyItems(items)
     this.#idListThreshold = options?.idListThreshold ?? 16
     this.#splitBuckets = options?.splitBuckets ?? 8
@@ -152,10 +249,7 @@ export class NegentropyReconciler {
 
   #fingerprintRange(start: number, end: number): string {
     const count = end - start
-    if (count <= 0) {
-      FP_SCRATCH.fill(0, 0, 36)
-      return bytesToHex(sha256Sync(FP_SCRATCH).subarray(0, 16))
-    }
+    if (count <= 0) return finishFingerprint(0)
     const startOff = start * 32
     const endOff = end * 32
     const prefix = this.#prefixSums
@@ -170,11 +264,7 @@ export class NegentropyReconciler {
         borrow = 0
       }
     }
-    FP_SCRATCH[32] = (count >>> 24) & 0xff
-    FP_SCRATCH[33] = (count >>> 16) & 0xff
-    FP_SCRATCH[34] = (count >>> 8) & 0xff
-    FP_SCRATCH[35] = count & 0xff
-    return bytesToHex(sha256Sync(FP_SCRATCH).subarray(0, 16))
+    return finishFingerprint(count)
   }
 
   initiate(): NegentropyMessage {
@@ -201,6 +291,7 @@ export class NegentropyReconciler {
     readonly haveIds: readonly string[]
     readonly needIds: readonly string[]
   } {
+    assertNegentropyMessage(incoming)
     const outRanges: NegentropyRange[] = []
     const haveIds: string[] = []
     const needIds: string[] = []

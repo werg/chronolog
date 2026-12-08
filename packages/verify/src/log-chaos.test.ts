@@ -738,8 +738,10 @@ describe('Adversarial Chaos & Property-Fuzz Verification Suite', () => {
         }
 
         // Phase C: Valid governed OR timed takeover anchored >= recoveryFence (partitioning old primary1)
-        const takeoverAnchor = randInt(rng, fenceHeight, preTakeoverHeights - 1)
+        const drawnAnchor = randInt(rng, fenceHeight, preTakeoverHeights - 1)
         const useGoverned = rng() < 0.65
+        // A timed takeover goes on from the tip: statements past its anchor prove the primary was not silent
+        const takeoverAnchor = useGoverned ? drawnAnchor : preTakeoverHeights - 1
         const takeoverHeight = takeoverAnchor + 1
         const takeoverBody: SettlementStatementBody = {
           v: 1,
@@ -775,6 +777,8 @@ describe('Adversarial Chaos & Property-Fuzz Verification Suite', () => {
               epoch: 2,
               committee: new Set([ID_POOL.primary2.hex]),
             },
+            // The timed delay is measured on the verifier's clock, never the standby's signed time
+            nowMs: takeoverBody.time,
           },
         )
         expect(takeoverRes.status).toBe('accepted')
@@ -840,7 +844,7 @@ describe('Adversarial Chaos & Property-Fuzz Verification Suite', () => {
           epoch: 1,
           kind: trace % 2 === 0 ? 'committee-tendermint' : 'committee-raft',
           committee: new Set([ID_POOL.comm1.hex, ID_POOL.comm2.hex, ID_POOL.comm3.hex]),
-          threshold: 2,
+          threshold: trace % 2 === 0 ? 3 : 2,
           order: 'arrival',
           latePolicy: 'reject',
           authorityMode: 'co-settled',
@@ -882,6 +886,7 @@ describe('Adversarial Chaos & Property-Fuzz Verification Suite', () => {
           const cSigs = [
             signStatement(cb, ID_POOL.comm1.pub, ID_POOL.comm1.seed),
             signStatement(cb, ID_POOL.comm2.pub, ID_POOL.comm2.seed),
+            ...(trace % 2 === 0 ? [signStatement(cb, ID_POOL.comm3.pub, ID_POOL.comm3.seed)] : []),
           ]
           expect(commTracker.applyStatement({ ...cb, signatures: cSigs }).status).toBe('accepted')
           commHashes.push(computeStatementHash(cb))
@@ -973,6 +978,7 @@ describe('Adversarial Chaos & Property-Fuzz Verification Suite', () => {
             signatures: [
               signStatement(eqBody, ID_POOL.comm1.pub, ID_POOL.comm1.seed),
               signStatement(eqBody, ID_POOL.comm2.pub, ID_POOL.comm2.seed),
+              ...(trace % 2 === 0 ? [signStatement(eqBody, ID_POOL.comm3.pub, ID_POOL.comm3.seed)] : []),
             ],
           })
           expect(eqRes.status).toBe('equivocation')

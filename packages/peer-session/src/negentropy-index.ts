@@ -1,6 +1,9 @@
-import { bytesToHex, sha256Sync } from '@chronolog/canonical'
 import {
+  assertNegentropyItem,
+  assertNegentropyMessage,
   compareBounds,
+  negentropyFingerprintOfSum,
+  negentropyIdValue,
   type NegentropyBound,
   type NegentropyItem,
   type NegentropyMessage,
@@ -48,30 +51,11 @@ const ZERO_BOUND: NegentropyBound = Object.freeze({ timestamp: 0, id: '' })
 const bound = (item: Item): NegentropyBound => ({ timestamp: item[0], id: item[1] })
 const cmp = (a: Item, b: NegentropyBound): number => compareBounds(bound(a), b)
 
-/** An id as the kernel's fingerprint adds it: its 32 bytes, little-endian. */
-function idValue(hexId: string): bigint {
-  let v = 0n
-  const bytes = Math.min(32, hexId.length >>> 1)
-  for (let i = bytes - 1; i >= 0; i--) v = (v << 8n) | BigInt(parseInt(hexId.slice(i * 2, i * 2 + 2), 16) || 0)
-  return v
-}
+/** An id as the kernel's fingerprint adds it (`negentropyIdValue`): its 32 bytes, little-endian. */
+const idValue = negentropyIdValue
 
-/** The kernel's range fingerprint, from a range's id sum and count. */
-export function negentropyFingerprint(sum: bigint, count: number): string {
-  const buf = new Uint8Array(36)
-  let v = ((sum % MOD) + MOD) % MOD
-  if (count > 0) {
-    for (let i = 0; i < 32; i++) {
-      buf[i] = Number(v & 0xffn)
-      v >>= 8n
-    }
-  }
-  buf[32] = (count >>> 24) & 0xff
-  buf[33] = (count >>> 16) & 0xff
-  buf[34] = (count >>> 8) & 0xff
-  buf[35] = count & 0xff
-  return bytesToHex(sha256Sync(buf).subarray(0, 16))
-}
+/** The kernel's range fingerprint, from a range's id sum and count (`negentropyFingerprintOfSum`). */
+export const negentropyFingerprint: (sum: bigint, count: number) => string = negentropyFingerprintOfSum
 
 const leafAggregate = (items: readonly Item[]): { count: number; sum: bigint } => ({
   count: items.length,
@@ -104,6 +88,7 @@ export class NegentropyIndex {
 
   /** Add an item; adding one already held changes nothing. */
   async insert(item: NegentropyItem): Promise<void> {
+    assertNegentropyItem(item)
     const it: Item = [item.timestamp, item.id]
     let meta = await this.#meta()
     if (meta === null) {
@@ -275,6 +260,7 @@ export class NegentropyIndex {
     incoming: NegentropyMessage,
     options?: { readonly idListThreshold?: number; readonly splitBuckets?: number },
   ): Promise<{ readonly nextMessage: NegentropyMessage | null; readonly haveIds: readonly string[]; readonly needIds: readonly string[] }> {
+    assertNegentropyMessage(incoming)
     const idListThreshold = options?.idListThreshold ?? 16
     const splitBuckets = options?.splitBuckets ?? 8
     const outRanges: NegentropyRange[] = []

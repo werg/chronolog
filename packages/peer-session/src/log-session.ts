@@ -1032,7 +1032,7 @@ export function verifyAuthorityBinding(
   if (statement.log !== genesis.logId || statement.domain !== AUTHORITY_DOMAIN) return false
   if (statement.context?.['authorityRoot'] !== authorityRoot) return false
   try {
-    return statementInChain(sequencerChainOf(genesis, takeovers), statement)
+    return statementInChain(sequencerChainOf(genesis, takeovers, { nowMs: Date.now() }), statement)
   } catch {
     return false
   }
@@ -1415,7 +1415,7 @@ export class LogService {
     }
     const authority = AuthorityRegisters.fromRecord(auth.registers)
     const authTip = domains.get(AUTHORITY_DOMAIN)!.tip
-    const chain = sequencerChainOf(genesis, meta.takeovers)
+    const chain = sequencerChainOf(genesis, meta.takeovers, { nowMs: this.#now() })
     const log: HostLogState = {
       genesis,
       takeovers: meta.takeovers,
@@ -3268,7 +3268,7 @@ export class LogService {
       const { genesis, takeovers } = await this.#staging(logId, request, 'complete')
       const chain = sequencerChainOf(genesis, takeovers, { nowMs: this.#now() })
       const takeover = takeovers[takeovers.length - 1]!
-      const prior = sequencerChainOf(genesis, takeovers.slice(0, -1))
+      const prior = sequencerChainOf(genesis, takeovers.slice(0, -1), { nowMs: this.#now() })
       const tips = domainTipsOf(takeover.statement)!
 
       const meta: StoredLogMeta = { genesis, takeovers: takeovers.slice(0, -1), deleted: false, frozen: null }
@@ -3305,6 +3305,8 @@ export class LogService {
       )
       this.#appendStatement(log, AUTHORITY_DOMAIN, takeover.statement, {
         successorContract: makeSequencerContract(logId, AUTHORITY_DOMAIN, self, 'arrival', 0, chain.epoch, clause),
+        // A timed takeover's delay is measured on this service's clock, never the standby's
+        nowMs: this.#now(),
       })
       for (const [name, dom] of log.domains) {
         if (name === AUTHORITY_DOMAIN) continue
@@ -4416,6 +4418,9 @@ export interface InvalidLogEntry {
 
 const MAX_INVALID_ENTRY_DIAGNOSTICS = 64
 
+/** Rounds one reconciliation runs at most; a result with `complete: false` is continued by the next. */
+const MAX_NEGENTROPY_ROUNDS = 64
+
 /** The code of a failed service request (`CODE:detail` messages), for the sync result. */
 function submitErrorCode(err: unknown): string {
   const message = errorMessage(err)
@@ -4715,7 +4720,7 @@ export class LogSession {
         logId: this.logId,
         genesisAt: epoch => {
           if (this.#chainFor?.takeovers !== this.#takeovers) {
-            this.#chainFor = { takeovers: this.#takeovers, chain: sequencerChainOf(genesis, this.#takeovers) }
+            this.#chainFor = { takeovers: this.#takeovers, chain: sequencerChainOf(genesis, this.#takeovers, { nowMs: this.#now() }) }
           }
           return authorityGenesisAtEpoch(base, this.#chainFor.chain, epoch)
         },
@@ -5427,7 +5432,7 @@ export class LogSession {
     statements: readonly DomainSettlementStatement[],
     takeovers: readonly SequencerTakeover[],
   ): Promise<Map<number, DomainSettlementStatement>> {
-    const chain = sequencerChainOf(await this.#logGenesis(), takeovers)
+    const chain = sequencerChainOf(await this.#logGenesis(), takeovers, { nowMs: this.#now() })
     const byHeight = new Map<number, StoredLogEntry[]>()
     for (const e of entries) {
       const list = byHeight.get(e.statementHeight) ?? []
@@ -6133,7 +6138,7 @@ export class LogSession {
   async reconcileWithPeer(
     peer: LogSession,
     domain: string,
-  ): Promise<{ readonly rounds: number; readonly sentToPeer: number; readonly receivedFromPeer: number }> {
+  ): Promise<{ readonly rounds: number; readonly sentToPeer: number; readonly receivedFromPeer: number; readonly complete: boolean }> {
     const localRec = new NegentropyReconciler(this.exportNegentropyItems(domain))
     const peerRec = new NegentropyReconciler(peer.exportNegentropyItems(domain))
 
@@ -6143,7 +6148,7 @@ export class LogSession {
     let rounds = 0
     let turn: 'peer' | 'local' = 'peer'
 
-    while (msg !== null && rounds < 32) {
+    while (msg !== null && rounds < MAX_NEGENTROPY_ROUNDS) {
       rounds += 1
       if (turn === 'peer') {
         const res = peerRec.reconcile(msg)
@@ -6164,13 +6169,15 @@ export class LogSession {
     const toReceive = peer.getKnownFactsByIds(domain, [...localNeeds])
     const sentToPeer = await peer.ingestPeerFacts(domain, toSend)
     const receivedFromPeer = await this.ingestPeerFacts(domain, toReceive)
-    return { rounds, sentToPeer, receivedFromPeer }
+    // Past the round limit what was found so far is exchanged, and `complete: false` says another
+    // reconciliation finds the rest
+    return { rounds, sentToPeer, receivedFromPeer, complete: msg === null }
   }
 
   /** Reconcile unsequenced set with `LogService.reconcileUnsequenced` using content-intrinsic keys. */
   async reconcileWithHost(
     domain: string,
-  ): Promise<{ readonly rounds: number; readonly downloaded: number; readonly hostMissingIds: readonly string[] }> {
+  ): Promise<{ readonly rounds: number; readonly downloaded: number; readonly hostMissingIds: readonly string[]; readonly complete: boolean }> {
     if (!this.host) throw new Error('SESSION_NO_HOST')
     const localRec = new NegentropyReconciler(this.exportNegentropyItems(domain))
     let msg: NegentropyMessage | null = localRec.initiate()
@@ -6178,14 +6185,17 @@ export class LogSession {
     const hostNeeds = new Set<string>()
     let rounds = 0
 
-    while (msg !== null && rounds < 32) {
+    while (msg !== null && rounds < MAX_NEGENTROPY_ROUNDS) {
       rounds += 1
       const hostRes = await this.host.reconcileUnsequenced(this.logId, domain, msg, {
         reader: this.#request('pull', this.logId, { domain }),
       })
       for (const id of hostRes.haveIds) needFromHost.add(id)
       for (const id of hostRes.needIds) hostNeeds.add(id)
-      if (hostRes.nextMessage === null) break
+      if (hostRes.nextMessage === null) {
+        msg = null
+        break
+      }
       const localRes = localRec.reconcile(hostRes.nextMessage)
       for (const id of localRes.needIds) needFromHost.add(id)
       for (const id of localRes.haveIds) hostNeeds.add(id)
@@ -6205,7 +6215,7 @@ export class LogSession {
     if (downloaded > 0) {
       await this.#rebuildDomainEngine(domain)
     }
-    return { rounds, downloaded, hostMissingIds: [...hostNeeds] }
+    return { rounds, downloaded, hostMissingIds: [...hostNeeds], complete: msg === null }
   }
 
   // --- Notifications: Subscribe, Epoch-Rotation Re-Register, View-Pinned Verification (§9) ---
@@ -6449,7 +6459,7 @@ export class LogSession {
     // the genesis sequencer); the proof is then checked against its root
     let chain: SequencerChain
     try {
-      chain = sequencerChainOf(sub.sourceGenesis, bundle.takeovers ?? [])
+      chain = sequencerChainOf(sub.sourceGenesis, bundle.takeovers ?? [], { nowMs: this.#now() })
     } catch (err) {
       throw new Error(`FOREIGN_IMPORT_CUT_INVALID:${String(err)}`, { cause: err })
     }

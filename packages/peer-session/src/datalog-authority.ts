@@ -830,6 +830,9 @@ export function followTakeovers(params: {
         return fail('timed takeover timestamp exceeds current clock')
       }
       if (st.time - anchor.time < clause.timedDelayMs!) return fail('the timed delay has not passed since the anchor')
+      // The standby dates its own takeover: the delay must also have passed on the verifier's clock
+      if (params.nowMs === undefined) return fail('a timed takeover is checked against the verifier clock (nowMs)')
+      if (params.nowMs - anchor.time < clause.timedDelayMs!) return fail('the timed delay has not passed on the verifier clock')
     } else {
       return fail('unknown takeover kind')
     }
@@ -865,7 +868,7 @@ export function domainTipsOf(statement: DomainSettlementStatement): ReadonlyMap<
 export function sequencerChainOf(
   genesis: { readonly logId: string; readonly sequencerPublicKeyHex: string },
   takeovers: readonly SequencerTakeover[] = [],
-  /** `nowMs`: refuse timed takeovers dated past this clock (plus skew). */
+  /** `nowMs`: the verifier's clock; a timed takeover is refused without it, or before its delay passed on it. */
   options?: { readonly nowMs?: number },
 ): SequencerChain {
   const res = followTakeovers({

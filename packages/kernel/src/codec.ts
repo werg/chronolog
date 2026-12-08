@@ -500,6 +500,30 @@ export function encodeStatementBody(body: SettlementStatementBody): Uint8Array {
   if (!Number.isSafeInteger(body.recoveryFence) || body.recoveryFence < 0) {
     throw new KernelCodecError('CODEC_INVALID_STATEMENT', 'recoveryFence must be >= 0')
   }
+  // Every count and time a verifier compares must be an exact non-negative integer: NaN or
+  // Infinity would make delay and staleness comparisons silently pass.
+  const nonNegativeInt = (value: unknown, field: string): void => {
+    if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
+      throw new KernelCodecError('CODEC_INVALID_STATEMENT', `${field} must be a non-negative safe integer`)
+    }
+  }
+  nonNegativeInt(body.epoch, 'epoch')
+  nonNegativeInt(body.from, 'from')
+  nonNegativeInt(body.to, 'to')
+  nonNegativeInt(body.time, 'time')
+  if (body.throughMs !== null) nonNegativeInt(body.throughMs, 'throughMs')
+  if (typeof body.links !== 'object' || body.links === null) {
+    throw new KernelCodecError('CODEC_INVALID_STATEMENT', 'links must be a record')
+  }
+  nonNegativeInt(body.links.authorityHeight, 'links.authorityHeight')
+  if (body.takeover !== undefined) {
+    const t = body.takeover
+    if (typeof t !== 'object' || t === null || (t.kind !== 'governed' && t.kind !== 'timed')) {
+      throw new KernelCodecError('CODEC_INVALID_STATEMENT', 'takeover.kind must be governed or timed')
+    }
+    nonNegativeInt(t.anchorHeight, 'takeover.anchorHeight')
+    nonNegativeInt(t.preTakeoverEpoch, 'takeover.preTakeoverEpoch')
+  }
   const canonicalBody: Record<string, unknown> = {
     v: body.v,
     log: body.log,

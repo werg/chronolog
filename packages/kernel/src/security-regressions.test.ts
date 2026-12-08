@@ -27,7 +27,7 @@ describe('kernel security & consensus regressions', () => {
   it('NegentropyReconciler preserves skip ranges across >256 items when diff is in the second split', () => {
     const allItems = Array.from({ length: 600 }, (_, i) => ({
       timestamp: 1000 + i,
-      id: `fact-${i.toString().padStart(4, '0')}`,
+      id: bytesToHex(sha256Sync(utf8(`fact-${i.toString().padStart(4, '0')}`))),
     }))
     const clientItems = allItems.filter((_, i) => i !== 252)
     const server = new NegentropyReconciler(allItems)
@@ -48,7 +48,7 @@ describe('kernel security & consensus regressions', () => {
       for (const id of cRes.haveIds) serverNeeds.add(id)
       msg = cRes.nextMessage
     }
-    expect([...clientNeeds]).toEqual(['fact-0252'])
+    expect([...clientNeeds]).toEqual([allItems[252]!.id])
     expect([...serverNeeds]).toEqual([])
   })
 
