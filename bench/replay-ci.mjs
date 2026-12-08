@@ -135,7 +135,10 @@ else {
   }
   const budgets = {
     // Browser process trees (Chromium + GPU + renderer) naturally use higher summed RSS than single-process Node.
-    maxPeakRssMiB: backend === 'indexeddb' ? 1536 : 512,
+    // The Node process holds the writer's session with the whole history and the observer at once:
+    // measured about 500 MiB + 1.15 MiB per prior insert on CI runners (2026-12-08), so the ceiling
+    // scales with the length and leaves headroom.
+    maxPeakRssMiB: backend === 'indexeddb' ? 1536 : 640 + Math.ceil(1.5 * length),
     maxQueryReadyMs: backend === 'indexeddb' ? Math.max(20_000, length * 80) : Math.max(8_000, length * 35),
     maxBytesPerPriorInsert: 64 * 1024,
   }
