@@ -28,19 +28,10 @@ pub enum Val {
     Str(String),
     Bytes(Vec<u8>),
     Record(Vec<u8>),
+    Tuple(Vec<Val>),
 }
 
 impl Val {
-    #[inline]
-    pub fn s(v: &str) -> Self {
-        Val::Str(v.to_string())
-    }
-
-    #[inline]
-    pub fn is_str(&self, expected: &str) -> bool {
-        matches!(self, Val::Str(s) if s == expected)
-    }
-
     #[inline]
     pub fn kind_rank(&self) -> u8 {
         match self {
@@ -51,6 +42,7 @@ impl Val {
             Val::Str(_) => 4,
             Val::Bytes(_) => 5,
             Val::Record(_) => 6,
+            Val::Tuple(_) => 7,
         }
     }
 
@@ -156,6 +148,79 @@ impl Val {
         }
     }
 
+    pub fn div(&self, other: &Self) -> Option<Val> {
+        match (self, other) {
+            (Val::Int(a), Val::Int(b)) => {
+                if *b == 0 {
+                    None
+                } else {
+                    a.checked_div(*b).map(Val::Int)
+                }
+            }
+            (Val::Float(ab), Val::Float(bb)) => {
+                let bf = f64::from_bits(*bb);
+                if bf == 0.0 {
+                    return None;
+                }
+                let r = f64::from_bits(*ab) / bf;
+                if r.is_finite() {
+                    Some(Val::Float(normalize_f64_bits(r.to_bits())))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    pub fn rem(&self, other: &Self) -> Option<Val> {
+        match (self, other) {
+            (Val::Int(a), Val::Int(b)) => {
+                if *b == 0 {
+                    None
+                } else {
+                    a.checked_rem(*b).map(Val::Int)
+                }
+            }
+            (Val::Float(ab), Val::Float(bb)) => {
+                let bf = f64::from_bits(*bb);
+                if bf == 0.0 {
+                    return None;
+                }
+                let r = f64::from_bits(*ab) % bf;
+                if r.is_finite() {
+                    Some(Val::Float(normalize_f64_bits(r.to_bits())))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    pub fn neg(&self) -> Option<Val> {
+        match self {
+            Val::Int(a) => a.checked_neg().map(Val::Int),
+            Val::Float(ab) => {
+                let r = -f64::from_bits(*ab);
+                if r.is_finite() {
+                    Some(Val::Float(normalize_f64_bits(r.to_bits())))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    pub fn max_val(&self, other: &Self) -> Option<Val> {
+        match self.cmp_ordered(other) {
+            Some(Ordering::Greater | Ordering::Equal) => Some(self.clone()),
+            Some(Ordering::Less) => Some(other.clone()),
+            None => None,
+        }
+    }
+
     pub fn min_val(&self, other: &Self) -> Option<Val> {
         match self.cmp_ordered(other) {
             Some(Ordering::Less | Ordering::Equal) => Some(self.clone()),
@@ -189,6 +254,7 @@ impl Ord for Val {
             (Val::Str(a), Val::Str(b)) => a.as_bytes().cmp(b.as_bytes()),
             (Val::Bytes(a), Val::Bytes(b)) => a.cmp(b),
             (Val::Record(a), Val::Record(b)) => a.cmp(b),
+            (Val::Tuple(a), Val::Tuple(b)) => a.cmp(b),
             _ => Ordering::Equal,
         }
     }
@@ -212,88 +278,11 @@ pub fn escape_wire_str(s: &str, out: &mut String) {
     }
 }
 
-pub fn unescape_wire_str(s: &str) -> String {
-    if !s.contains('\\') {
-        return s.to_string();
-    }
-    let mut out = String::with_capacity(s.len());
-    let mut chars = s.chars();
-    while let Some(ch) = chars.next() {
-        if ch == '\\' {
-            match chars.next() {
-                Some('t') => out.push('\t'),
-                Some('n') => out.push('\n'),
-                Some('r') => out.push('\r'),
-                Some('\\') => out.push('\\'),
-                Some(other) => {
-                    out.push('\\');
-                    out.push(other);
-                }
-                None => out.push('\\'),
-            }
-        } else {
-            out.push(ch);
-        }
-    }
-    out
-}
-
-fn hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
-}
-
-fn decode_hex(s: &str) -> Option<Vec<u8>> {
-    let bytes = s.as_bytes();
-    if bytes.len() % 2 != 0 {
-        return None;
-    }
-    let mut out = Vec::with_capacity(bytes.len() / 2);
-    let mut i = 0;
-    while i < bytes.len() {
-        let hi = hex_nibble(bytes[i])?;
-        let lo = hex_nibble(bytes[i + 1])?;
-        out.push((hi << 4) | lo);
-        i += 2;
-    }
-    Some(out)
-}
-
 fn encode_hex(bytes: &[u8], out: &mut String) {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     for &b in bytes {
         out.push(HEX[(b >> 4) as usize] as char);
         out.push(HEX[(b & 0x0f) as usize] as char);
-    }
-}
-
-pub fn decode_wire_val(tok: &str) -> Option<Val> {
-    if tok == "n" {
-        return Some(Val::Null);
-    }
-    let (prefix, rest) = tok.split_once(':')?;
-    match prefix {
-        "b" => match rest {
-            "0" => Some(Val::Bool(false)),
-            "1" => Some(Val::Bool(true)),
-            _ => None,
-        },
-        "i" => rest.parse::<i128>().ok().map(Val::Int),
-        "f" => {
-            if rest.len() != 16 {
-                return None;
-            }
-            let raw = u64::from_str_radix(rest, 16).ok()?;
-            Some(Val::Float(normalize_f64_bits(raw)))
-        }
-        "s" => Some(Val::Str(unescape_wire_str(rest))),
-        "h" => decode_hex(rest).map(Val::Bytes),
-        "r" => decode_hex(rest).map(Val::Record),
-        _ => None,
     }
 }
 
@@ -321,6 +310,7 @@ pub fn encode_wire_val(val: &Val, out: &mut String) {
             out.push_str("r:");
             encode_hex(b, out);
         }
+        Val::Tuple(_) => out.push('n'),
     }
 }
 

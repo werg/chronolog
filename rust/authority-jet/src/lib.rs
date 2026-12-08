@@ -8,7 +8,7 @@
 //!   and reports deterministic logical `UsageVector` counts matching the SQL/DBSP and
 //!   Reference Interpreter paths.
 
-mod presets;
+mod engine;
 mod val;
 
 use core::fmt::Write as _;
@@ -60,16 +60,11 @@ pub extern "C" fn jet_output_len() -> usize {
 pub extern "C" fn jet_evaluate() -> i32 {
     let out = INPUT_BUF.with(|buf| {
         let b = buf.borrow();
+        if b.starts_with(engine::MAGIC) {
+            return engine::evaluate_program_bin(&b);
+        }
         match core::str::from_utf8(&b) {
-            Ok(s) => {
-                let first_non_empty = s.lines().find(|l| !l.is_empty());
-                if let Some(line) = first_non_empty {
-                    if line.starts_with("PRESET\t") {
-                        return presets::evaluate_preset_wire(s);
-                    }
-                }
-                Ok(evaluate_standard_authority(s))
-            }
+            Ok(s) => Ok(evaluate_standard_authority(s)),
             Err(_) => Err(-1),
         }
     });

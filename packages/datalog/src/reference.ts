@@ -598,6 +598,45 @@ export class ReferenceResult {
     this.usedPredicateProgram = params.usedPredicateProgram
   }
 
+  /** Construct a real `ReferenceResult` directly from already-evaluated relation tuple maps (e.g. incremental DRed engine). */
+  static fromRelationMaps(params: {
+    readonly analyzed: AnalyzedProgram
+    readonly relations: ReadonlyMap<string, ReadonlyMap<string, DatalogTuple>>
+    readonly baseRelationNames: ReadonlySet<string>
+    readonly hooks?: EvaluatorHooks
+    readonly usage?: UsageVector
+  }): ReferenceResult {
+    const rels = new Map<string, TupleSet>()
+    const bases = new Map<string, TupleSet>()
+    for (const [name, map] of params.relations) {
+      const ts = new TupleSet()
+      for (const tuple of map.values()) ts.add(tuple)
+      rels.set(name, ts)
+      if (params.baseRelationNames.has(name)) {
+        const bts = new TupleSet()
+        for (const tuple of map.values()) bts.add(tuple)
+        bases.set(name, bts)
+      }
+    }
+    const usage = params.usage ?? {
+      wasmOps: 0, jsTicks: 0, sqlSteps: 0, pageReads: 0, pageWrites: 0, casBytes: 0, bytesHashed: 0, sigVerifies: 0,
+    }
+    return new ReferenceResult({
+      analyzed: params.analyzed,
+      relations: rels,
+      baseFacts: bases,
+      importedFacts: new Map(),
+      viewFacts: new Map(),
+      hooks: params.hooks ?? {},
+      schedule: DEFAULT_COST_SCHEDULE,
+      usage,
+      totalFuel: computeTotalFuel(usage, DEFAULT_COST_SCHEDULE),
+      gcStats: { expiredTuples: 0, activeBuckets: {} },
+      checks: [],
+      usedPredicateProgram: false,
+    })
+  }
+
   /** Returns all tuples in `relation` in deterministic canonical order. */
   query(relation: string): readonly DatalogTuple[] {
     return this.relations.get(relation)?.sortedTuples() ?? []

@@ -1939,7 +1939,7 @@ export class QuickJsSandbox {
                 dbRoot: rootHash,
                 cas: input.cas,
                 partition: writePartition,
-                readPartition,
+                allowedReadPartitions: readPartition === 'public' ? ['public'] : [writePartition, 'public'],
                 pageSize,
                 onMissingCas: (hash, parent) => tripMissing(hash, 'cas', parent),
               })

@@ -11,13 +11,15 @@
 import { bytesToHex, hexToBytes, sha256Sync, utf8 } from '@chronolog/canonical'
 import { signMLDSA65Sync, verifyMLDSA65Sync } from '@chronolog/crypto'
 import {
+  analyzeProgram,
   ATTESTED_ADMISSION_RULES,
-  evaluateProgram,
+  IncrementalDatalogViews,
   OPEN_ADMISSION_RULES,
+  parseProgram,
   vInt,
   vString,
 } from '@chronolog/datalog'
-import type { DatalogTuple, ReferenceResult } from '@chronolog/datalog'
+import type { AnalyzedProgram, DatalogTuple, ReferenceResult } from '@chronolog/datalog'
 import {
   computeStatementHash,
   decodeKernelCbor,
@@ -1227,7 +1229,33 @@ export class AuthorityRegisters {
   }
 }
 
-/** Evaluate the log's admission rules over the registers at authority time `nowMs`. */
+const ANALYZED_OPEN_ADMISSION: AnalyzedProgram = analyzeProgram(parseProgram(OPEN_ADMISSION_RULES))
+const ANALYZED_ATTESTED_ADMISSION: AnalyzedProgram = analyzeProgram(parseProgram(ATTESTED_ADMISSION_RULES))
+
+const authorityEngines = new Map<string, IncrementalDatalogViews>()
+
+function getIncrementalAuthorityEngine(preset: AdmissionPreset, logId: string): IncrementalDatalogViews {
+  const key = `${preset}:${logId}`
+  let engine = authorityEngines.get(key)
+  if (engine === undefined) {
+    if (authorityEngines.size >= 128) {
+      const oldest = authorityEngines.keys().next().value
+      if (oldest !== undefined) authorityEngines.delete(oldest)
+    }
+    engine = new IncrementalDatalogViews(
+      preset === 'openAdmission' ? ANALYZED_OPEN_ADMISSION : ANALYZED_ATTESTED_ADMISSION,
+      {},
+    )
+    authorityEngines.set(key, engine)
+  }
+  return engine
+}
+
+/**
+ * Evaluate the log's admission rules over the registers at authority time `nowMs`
+ * using the live Semi-Naive + DRed incremental Datalog engine (reusing parsed strata
+ * and applying only minimal base-fact deltas on each step).
+ */
 export function evaluateAuthority(
   genesis: AuthorityGenesis,
   regs: AuthorityRegisters,
@@ -1237,18 +1265,19 @@ export function evaluateAuthority(
   const logId = genesis.logId
   const admitted: DatalogTuple[] = [...regs.roles].map(([d, r]) => [vString(d), vString(r)])
   const revoked: DatalogTuple[] = [...regs.revoked].map(d => [vString(d)])
+  const engine = getIncrementalAuthorityEngine(genesis.admissionPreset, logId)
 
   if (genesis.admissionPreset === 'openAdmission') {
-    return evaluateProgram(OPEN_ADMISSION_RULES, {
-      facts: {
+    return engine.syncBaseFactsSync(
+      {
         config: [[vString('log_id'), vString(logId)]],
         open_role: genesis.openRoles.map(r => [vString(r)]),
         admitted,
         open_join: [...regs.openJoins].map(([d, r]) => [vString(d), vString(r), vInt(0), vString(logId)]),
         revoked_device: revoked,
       },
-      currentTime: BigInt(nowMs),
-    })
+      { currentTime: BigInt(nowMs) },
+    )
   }
 
   const verifiedSignatures = new Set<string>()
@@ -1267,12 +1296,16 @@ export function evaluateAuthority(
     ])
   }
 
-  return evaluateProgram(ATTESTED_ADMISSION_RULES, {
-    facts: {
+  // Only vary `authority_time` when checking a pending join attestation so ordinary
+  // admit/revoke/role updates keep `join_requestable` clean and skip non-incremental strata!
+  const effectiveAuthTime = pendingJoin !== undefined ? nowMs : 0
+
+  return engine.syncBaseFactsSync(
+    {
       config: [
         [vString('log_id'), vString(logId)],
         [vString('clock_mode'), vString('sequenced')],
-        [vString('authority_time'), vInt(nowMs)],
+        [vString('authority_time'), vInt(effectiveAuthTime)],
         [vString('max_attestation_skew'), vInt(genesis.maxAttestationSkewMs)],
         [vString('default_self_admit_role'), vString(genesis.defaultSelfAdmitRole)],
         [vString('admission_mode'), vString(regs.admissionMode)],
@@ -1286,11 +1319,13 @@ export function evaluateAuthority(
       join_attestation: joinAttestations,
       revoked_device: revoked,
     },
-    hooks: {
-      attests: (_issuer, payload) => payload.kind === 'string' && verifiedSignatures.has(payload.value),
+    {
+      hooks: {
+        attests: (_issuer, payload) => payload.kind === 'string' && verifiedSignatures.has(payload.value),
+      },
+      currentTime: BigInt(nowMs),
     },
-    currentTime: BigInt(nowMs),
-  })
+  )
 }
 
 export type AuthorityRejection =

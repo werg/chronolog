@@ -94,7 +94,6 @@ export async function exportVfsToGitTree(
         dbRoot: rootHash,
         cas,
         partition,
-        readPartition: partition === 'public' ? 'public' : 'any',
         pageSize: ps,
         onMissingCas: h => { throw new Error(`VFS_GIT_MISSING_CAS:${h}`) },
       })

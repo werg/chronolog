@@ -1,6 +1,6 @@
-import { bytesToHex, hexToBytes, utf8 } from '@chronolog/canonical'
+import { hexToBytes, utf8 } from '@chronolog/canonical'
 
-import type { BodyLiteral, DatalogProgram } from './parser.js'
+import type { Atom, BodyLiteral, CompareOp, DatalogProgram, Expr } from './parser.js'
 import { parseProgram } from './parser.js'
 import type { StandardPresetName } from './presets.js'
 import { STANDARD_PRESETS } from './presets.js'
@@ -322,29 +322,6 @@ export interface WasmJetPresetResult {
 
 const F64_SCRATCH_BUF = new ArrayBuffer(8)
 const F64_SCRATCH_VIEW = new DataView(F64_SCRATCH_BUF)
-const F64_SCRATCH_BYTES = new Uint8Array(F64_SCRATCH_BUF)
-
-function escapeWireStr(s: string): string {
-  let needs = false
-  for (let i = 0; i < s.length; i += 1) {
-    const c = s.charCodeAt(i)
-    if (c === 92 || c === 9 || c === 10 || c === 13) {
-      needs = true
-      break
-    }
-  }
-  if (!needs) return s
-  let out = ''
-  for (let i = 0; i < s.length; i += 1) {
-    const c = s.charCodeAt(i)
-    if (c === 92) out += '\\\\'
-    else if (c === 9) out += '\\t'
-    else if (c === 10) out += '\\n'
-    else if (c === 13) out += '\\r'
-    else out += s[i]!
-  }
-  return out
-}
 
 function unescapeWireStr(s: string): string {
   if (!s.includes('\\')) return s
@@ -363,29 +340,6 @@ function unescapeWireStr(s: string): string {
     }
   }
   return out
-}
-
-function encodePresetWireVal(v: DatalogValue): string {
-  switch (v.kind) {
-    case 'null':
-      return 'n'
-    case 'bool':
-      return v.value ? 'b:1' : 'b:0'
-    case 'int':
-      return `i:${v.value.toString()}`
-    case 'float': {
-      const norm = normalizeFloat(v.value)
-      if (Number.isNaN(norm)) return 'f:7ff8000000000000'
-      F64_SCRATCH_VIEW.setFloat64(0, norm, false)
-      return `f:${bytesToHex(F64_SCRATCH_BYTES)}`
-    }
-    case 'string':
-      return `s:${escapeWireStr(v.value)}`
-    case 'bytes':
-      return `h:${bytesToHex(v.value)}`
-    case 'record':
-      return `r:${bytesToHex(encodeValue(v))}`
-  }
 }
 
 function decodePresetWireVal(tok: string): DatalogValue {
@@ -417,51 +371,638 @@ function decodePresetWireVal(tok: string): DatalogValue {
   }
 }
 
-const PRESET_INLINE_FACTS: Readonly<
-  Partial<Record<StandardPresetName, Readonly<Record<string, readonly DatalogTuple[]>>>>
-> = {
-  attestedAdmission: {
-    role_implies: [
-      [vString('owner'), vString('admin')],
-      [vString('admin'), vString('key-courier')],
-      [vString('key-courier'), vString('writer')],
-      [vString('writer'), vString('reader')],
-    ],
-    role_capability: [
-      [vString('owner'), vString('admin')],
-      [vString('admin'), vString('bind')],
-      [vString('admin'), vString('admit')],
-      [vString('key-courier'), vString('deliver_keys')],
-      [vString('writer'), vString('write')],
-      [vString('reader'), vString('read')],
-    ],
-  },
-  openAdmission: {
-    role_implies: [
-      [vString('owner'), vString('admin')],
-      [vString('admin'), vString('key-courier')],
-      [vString('key-courier'), vString('writer')],
-      [vString('writer'), vString('reader')],
-    ],
-    role_capability: [
-      [vString('owner'), vString('admin')],
-      [vString('admin'), vString('bind')],
-      [vString('admin'), vString('admit')],
-      [vString('key-courier'), vString('deliver_keys')],
-      [vString('writer'), vString('write')],
-      [vString('reader'), vString('read')],
-    ],
-  },
-  multisigAdmission: {
-    role_capability: [
-      [vString('admin'), vString('bind')],
-      [vString('admin'), vString('write')],
-      [vString('admin'), vString('read')],
-      [vString('writer'), vString('write')],
-      [vString('writer'), vString('read')],
-      [vString('reader'), vString('read')],
-    ],
-  },
+// ---------------------------------------------------------------------------
+// General Binary IR Compiler for `authority-jet.wasm` (`CDLG\x01`)
+// ---------------------------------------------------------------------------
+
+class BinWriter {
+  private buf: Uint8Array
+  private pos = 0
+
+  constructor(initialCapacity = 512) {
+    this.buf = new Uint8Array(initialCapacity)
+  }
+
+  private ensure(extra: number): void {
+    const need = this.pos + extra
+    if (need <= this.buf.length) return
+    let next = this.buf.length
+    while (next < need) next *= 2
+    const grown = new Uint8Array(next)
+    grown.set(this.buf.subarray(0, this.pos))
+    this.buf = grown
+  }
+
+  raw(bytes: Uint8Array): void {
+    this.ensure(bytes.length)
+    this.buf.set(bytes, this.pos)
+    this.pos += bytes.length
+  }
+
+  u8(v: number): void {
+    this.ensure(1)
+    this.buf[this.pos++] = v & 0xff
+  }
+
+  u16(v: number): void {
+    this.ensure(2)
+    this.buf[this.pos++] = v & 0xff
+    this.buf[this.pos++] = (v >>> 8) & 0xff
+  }
+
+  u32(v: number): void {
+    this.ensure(4)
+    this.buf[this.pos++] = v & 0xff
+    this.buf[this.pos++] = (v >>> 8) & 0xff
+    this.buf[this.pos++] = (v >>> 16) & 0xff
+    this.buf[this.pos++] = (v >>> 24) & 0xff
+  }
+
+  i64(v: bigint): void {
+    this.ensure(8)
+    let x = BigInt.asUintN(64, v)
+    for (let i = 0; i < 8; i += 1) {
+      this.buf[this.pos++] = Number(x & 0xffn)
+      x >>= 8n
+    }
+  }
+
+  i128(v: bigint): void {
+    this.ensure(16)
+    let x = BigInt.asUintN(128, v)
+    for (let i = 0; i < 16; i += 1) {
+      this.buf[this.pos++] = Number(x & 0xffn)
+      x >>= 8n
+    }
+  }
+
+  bytes(b: Uint8Array): void {
+    this.u32(b.length)
+    this.raw(b)
+  }
+
+  str(s: string): void {
+    this.bytes(utf8(s))
+  }
+
+  val(v: DatalogValue): void {
+    switch (v.kind) {
+      case 'null':
+        this.u8(0)
+        return
+      case 'bool':
+        this.u8(1)
+        this.u8(v.value ? 1 : 0)
+        return
+      case 'int':
+        this.u8(2)
+        this.i128(v.value)
+        return
+      case 'float': {
+        this.u8(3)
+        const norm = normalizeFloat(v.value)
+        if (Number.isNaN(norm)) {
+          this.i64(0x7ff8_0000_0000_0000n)
+        } else {
+          F64_SCRATCH_VIEW.setFloat64(0, norm, true)
+          this.i64(F64_SCRATCH_VIEW.getBigUint64(0, true))
+        }
+        return
+      }
+      case 'string':
+        this.u8(4)
+        this.str(v.value)
+        return
+      case 'bytes':
+        this.u8(5)
+        this.bytes(v.value)
+        return
+      case 'record':
+        this.u8(6)
+        this.bytes(encodeValue(v))
+        return
+    }
+  }
+
+  finish(): Uint8Array {
+    return this.buf.slice(0, this.pos)
+  }
+}
+
+interface CompiledProgramBin {
+  readonly prefix: Uint8Array
+  readonly relIds: ReadonlyMap<string, number>
+  readonly inlineGroundFacts: ReadonlyMap<string, readonly DatalogTuple[]>
+}
+
+const compiledProgramCache = new WeakMap<AnalyzedProgram, CompiledProgramBin>()
+const presetAnalyzedCache = new Map<StandardPresetName, AnalyzedProgram>()
+
+function getAnalyzedPreset(presetName: StandardPresetName): AnalyzedProgram {
+  let a = presetAnalyzedCache.get(presetName)
+  if (a === undefined) {
+    a = analyzeProgram(parseProgram(STANDARD_PRESETS[presetName]))
+    presetAnalyzedCache.set(presetName, a)
+  }
+  return a
+}
+
+const CDLG_MAGIC = new Uint8Array([0x43, 0x44, 0x4c, 0x47, 0x01])
+
+function cmpOpCode(op: CompareOp): number {
+  switch (op) {
+    case '==': return 0
+    case '!=': return 1
+    case '<': return 2
+    case '<=': return 3
+    case '>': return 4
+    case '>=': return 5
+  }
+}
+
+function collectExprVarsForSchedule(expr: Expr, out: Set<string>): void {
+  switch (expr.kind) {
+    case 'var':
+      out.add(expr.name)
+      return
+    case 'wildcard':
+    case 'literal':
+      return
+    case 'binary':
+      collectExprVarsForSchedule(expr.left, out)
+      collectExprVarsForSchedule(expr.right, out)
+      return
+    case 'unary':
+      collectExprVarsForSchedule(expr.operand, out)
+      return
+    case 'bucket':
+      collectExprVarsForSchedule(expr.time, out)
+      collectExprVarsForSchedule(expr.windowMs, out)
+      return
+    case 'call':
+      for (const a of expr.args) collectExprVarsForSchedule(a, out)
+      return
+    case 'tuple':
+      for (const e of expr.elements) collectExprVarsForSchedule(e, out)
+      return
+    case 'record':
+      for (const f of expr.fields) collectExprVarsForSchedule(f.value, out)
+      return
+    case 'field':
+      collectExprVarsForSchedule(expr.target, out)
+      return
+  }
+}
+
+function atomArgsForSchedule(atom: Atom): readonly Expr[] {
+  if (atom.kind === 'imported') return [atom.source, ...atom.args]
+  if (atom.kind === 'view') return [atom.domain, ...atom.args]
+  return atom.args
+}
+
+function isLitReadyForSchedule(lit: BodyLiteral, bound: ReadonlySet<string>): boolean {
+  const allBound = (e: Expr): boolean => {
+    const vs = new Set<string>()
+    collectExprVarsForSchedule(e, vs)
+    for (const v of vs) {
+      if (!bound.has(v)) return false
+    }
+    return true
+  }
+  switch (lit.kind) {
+    case 'atom':
+      return true
+    case 'not':
+      return atomArgsForSchedule(lit.atom).every(allBound)
+    case 'bind':
+      return allBound(lit.expr)
+    case 'compare': {
+      if (lit.op === '==') {
+        if (lit.left.kind === 'var' && !bound.has(lit.left.name) && allBound(lit.right)) return true
+        if (lit.right.kind === 'var' && !bound.has(lit.right.name) && allBound(lit.left)) return true
+      }
+      return allBound(lit.left) && allBound(lit.right)
+    }
+    case 'aggregate':
+      if (lit.compare !== undefined && !allBound(lit.compare.rhs)) return false
+      return true
+    case 'rank':
+      return true
+    case 'builtin':
+      if (!lit.negated && lit.name === 'field' && lit.args.length === 3 && lit.args[2]!.kind === 'var') {
+        return allBound(lit.args[0]!) && allBound(lit.args[1]!)
+      }
+      return lit.args.every(allBound)
+  }
+}
+
+function scheduleBodyLiterals(
+  body: readonly BodyLiteral[],
+  outerBound: ReadonlySet<string> = new Set(),
+): BodyLiteral[] {
+  const remaining = [...body]
+  const ordered: BodyLiteral[] = []
+  const knownBound = new Set<string>(outerBound)
+
+  // Pass 1: positive atoms (and positive host builtins lowered to atoms? keep builtins in pass 2 so vars are bound!)
+  for (let i = 0; i < remaining.length; i += 1) {
+    const lit = remaining[i]!
+    if (lit.kind === 'atom') {
+      ordered.push(lit)
+      for (const a of atomArgsForSchedule(lit.atom)) collectExprVarsForSchedule(a, knownBound)
+      remaining.splice(i, 1)
+      i -= 1
+    }
+  }
+
+  while (remaining.length > 0) {
+    let picked = false
+    for (const passKind of ['non-agg', 'agg'] as const) {
+      for (let i = 0; i < remaining.length; i += 1) {
+        const lit = remaining[i]!
+        const isAgg = lit.kind === 'aggregate' || lit.kind === 'rank'
+        if ((passKind === 'non-agg') === isAgg) continue
+        if (isLitReadyForSchedule(lit, knownBound)) {
+          ordered.push(lit)
+          if (lit.kind === 'bind') knownBound.add(lit.variable)
+          else if (lit.kind === 'compare' && lit.op === '==') {
+            if (lit.left.kind === 'var') knownBound.add(lit.left.name)
+            if (lit.right.kind === 'var') knownBound.add(lit.right.name)
+          } else if (lit.kind === 'builtin' && lit.name === 'field' && lit.args[2]?.kind === 'var') {
+            knownBound.add(lit.args[2].name)
+          } else if (lit.kind === 'aggregate' && lit.bindVar !== undefined) {
+            knownBound.add(lit.bindVar)
+          } else if (lit.kind === 'rank') {
+            knownBound.add(lit.rankVar)
+            collectExprVarsForSchedule(lit.key, knownBound)
+            collectExprVarsForSchedule(lit.order, knownBound)
+          }
+          remaining.splice(i, 1)
+          picked = true
+          break
+        }
+      }
+      if (picked) break
+    }
+    if (!picked) {
+      ordered.push(remaining.shift()!)
+    }
+  }
+  return ordered
+}
+
+function builtinRelationName(name: string): string {
+  switch (name) {
+    case 'attests': return '__attests'
+    case 'derives': return '__derives'
+    case 'suite_check': return '__suite_check'
+    case 'field': return '__field'
+    default:
+      throw new Error(`Unsupported builtin '${name}' in WASM Datalog engine`)
+  }
+}
+
+function compileProgramToBin(analyzed: AnalyzedProgram): CompiledProgramBin {
+  const cached = compiledProgramCache.get(analyzed)
+  if (cached !== undefined) return cached
+
+  const relIds = new Map<string, number>()
+  const relList: { readonly name: string; readonly isDerived: boolean }[] = []
+  const ensureRel = (name: string, isDerived = false): number => {
+    const ex = relIds.get(name)
+    if (ex !== undefined) return ex
+    const id = relList.length
+    relIds.set(name, id)
+    relList.push({ name, isDerived })
+    return id
+  }
+
+  for (const [name, info] of analyzed.relations.entries()) {
+    ensureRel(name, info.role === 'derived')
+  }
+  for (const builtinRel of ['__attests', '__derives', '__suite_check', '__field']) {
+    ensureRel(builtinRel, false)
+  }
+
+  // Ensure any relation referenced in facts/rules/checks is registered
+  const scanBodyRels = (body: readonly BodyLiteral[]): void => {
+    for (const lit of body) {
+      if (lit.kind === 'atom' || lit.kind === 'not') {
+        const key = lit.atom.kind === 'rel'
+          ? lit.atom.predicate
+          : lit.atom.kind === 'imported'
+            ? `imported::${lit.atom.predicate}`
+            : `view::${lit.atom.predicate}`
+        ensureRel(key, false)
+      } else if (lit.kind === 'aggregate') {
+        scanBodyRels(lit.body)
+      } else if (lit.kind === 'rank' && lit.body !== undefined) {
+        scanBodyRels(lit.body)
+      }
+    }
+  }
+  for (const f of analyzed.program.facts) ensureRel(f.predicate, false)
+  for (const s of analyzed.strata) {
+    for (const r of s.relations) ensureRel(r, true)
+    for (const { rule } of s.rules) {
+      ensureRel(rule.head.predicate, true)
+      scanBodyRels(rule.body)
+    }
+  }
+  for (const c of analyzed.program.checks) scanBodyRels(c.body)
+
+  const inlineGroundFacts = new Map<string, DatalogTuple[]>()
+  const groundFlat: { readonly relId: number; readonly tuple: DatalogTuple }[] = []
+  for (const fact of analyzed.program.facts) {
+    const tuple: DatalogValue[] = []
+    for (const arg of fact.args) {
+      if (arg.kind !== 'literal') {
+        throw new Error(`Non-literal ground fact '${fact.predicate}' unsupported in WASM engine`)
+      }
+      tuple.push(arg.value)
+    }
+    groundFlat.push({ relId: ensureRel(fact.predicate, false), tuple })
+    const list = inlineGroundFacts.get(fact.predicate) ?? []
+    list.push(tuple)
+    inlineGroundFacts.set(fact.predicate, list)
+  }
+
+  const w = new BinWriter(2048)
+  w.raw(CDLG_MAGIC)
+  w.u16(relList.length)
+  for (const r of relList) {
+    w.str(r.name)
+    w.u8(r.isDerived ? 1 : 0)
+  }
+  w.u32(groundFlat.length)
+  for (const gf of groundFlat) {
+    w.u16(gf.relId)
+    w.u8(gf.tuple.length)
+    for (const v of gf.tuple) w.val(v)
+  }
+
+  const encodeExpr = (e: Expr, vars: Map<string, number>): void => {
+    const getVar = (name: string): number => {
+      let id = vars.get(name)
+      if (id === undefined) {
+        id = vars.size
+        vars.set(name, id)
+      }
+      return id
+    }
+    switch (e.kind) {
+      case 'var':
+        w.u8(0)
+        w.u16(getVar(e.name))
+        return
+      case 'wildcard':
+        w.u8(1)
+        return
+      case 'literal':
+        w.u8(2)
+        w.val(e.value)
+        return
+      case 'binary': {
+        w.u8(3)
+        const opCode = e.op === '+' ? 0 : e.op === '-' ? 1 : e.op === '*' ? 2 : e.op === '/' ? 3 : 4
+        w.u8(opCode)
+        encodeExpr(e.left, vars)
+        encodeExpr(e.right, vars)
+        return
+      }
+      case 'unary':
+        w.u8(4)
+        encodeExpr(e.operand, vars)
+        return
+      case 'bucket':
+        w.u8(5)
+        encodeExpr(e.time, vars)
+        encodeExpr(e.windowMs, vars)
+        return
+      case 'call': {
+        w.u8(6)
+        const fnCode = e.name === 'min_val' ? 0 : e.name === 'max_val' ? 1 : e.name === 'len' ? 2 : e.name === 'concat' ? 3 : -1
+        if (fnCode < 0) throw new Error(`Unsupported expr call '${e.name}' in WASM Datalog engine`)
+        w.u8(fnCode)
+        w.u8(e.args.length)
+        for (const a of e.args) encodeExpr(a, vars)
+        return
+      }
+      case 'tuple':
+        w.u8(7)
+        w.u8(e.elements.length)
+        for (const el of e.elements) encodeExpr(el, vars)
+        return
+      default:
+        throw new Error(`Unsupported expr kind '${e.kind}' in WASM Datalog engine`)
+    }
+  }
+
+  const encodeLit = (lit: BodyLiteral, vars: Map<string, number>, outerBound: ReadonlySet<string>): void => {
+    const getVar = (name: string): number => {
+      let id = vars.get(name)
+      if (id === undefined) {
+        id = vars.size
+        vars.set(name, id)
+      }
+      return id
+    }
+    switch (lit.kind) {
+      case 'atom':
+      case 'not': {
+        w.u8(lit.kind === 'atom' ? 0 : 1)
+        const key = lit.atom.kind === 'rel'
+          ? lit.atom.predicate
+          : lit.atom.kind === 'imported'
+            ? `imported::${lit.atom.predicate}`
+            : `view::${lit.atom.predicate}`
+        w.u16(relIds.get(key)!)
+        const args = atomArgsForSchedule(lit.atom)
+        w.u8(args.length)
+        for (const a of args) encodeExpr(a, vars)
+        return
+      }
+      case 'builtin': {
+        w.u8(lit.negated ? 1 : 0)
+        w.u16(relIds.get(builtinRelationName(lit.name))!)
+        w.u8(lit.args.length)
+        for (const a of lit.args) encodeExpr(a, vars)
+        return
+      }
+      case 'compare':
+        w.u8(2)
+        w.u8(cmpOpCode(lit.op))
+        encodeExpr(lit.left, vars)
+        encodeExpr(lit.right, vars)
+        return
+      case 'bind':
+        w.u8(3)
+        w.u16(getVar(lit.variable))
+        encodeExpr(lit.expr, vars)
+        return
+      case 'aggregate': {
+        w.u8(4)
+        const aggCode = lit.op === 'count' ? 0 : lit.op === 'sum' ? 1 : lit.op === 'min' ? 2 : 3
+        w.u8(aggCode)
+        w.u8(lit.target.length)
+        for (const t of lit.target) encodeExpr(t, vars)
+        if (lit.bindVar !== undefined) {
+          w.u8(1)
+          w.u16(getVar(lit.bindVar))
+        } else {
+          w.u8(0)
+        }
+        if (lit.compare !== undefined) {
+          w.u8(1)
+          w.u8(cmpOpCode(lit.compare.op))
+          encodeExpr(lit.compare.rhs, vars)
+        } else {
+          w.u8(0)
+        }
+        const subOrdered = scheduleBodyLiterals(lit.body, outerBound)
+        w.u16(subOrdered.length)
+        for (const sub of subOrdered) encodeLit(sub, vars, outerBound)
+        return
+      }
+      case 'rank': {
+        w.u8(5)
+        encodeExpr(lit.key, vars)
+        encodeExpr(lit.order, vars)
+        w.u16(getVar(lit.rankVar))
+        if (lit.body !== undefined) {
+          w.u8(1)
+          const subOrdered = scheduleBodyLiterals(lit.body, outerBound)
+          w.u16(subOrdered.length)
+          for (const sub of subOrdered) encodeLit(sub, vars, outerBound)
+        } else {
+          w.u8(0)
+        }
+        return
+      }
+    }
+  }
+
+  const encodeScheduledBody = (body: readonly BodyLiteral[], vars: Map<string, number>): void => {
+    const ordered = scheduleBodyLiterals(body)
+    const boundSoFar = new Set<string>()
+    w.u16(ordered.length)
+    for (const lit of ordered) {
+      encodeLit(lit, vars, boundSoFar)
+      if (lit.kind === 'atom') {
+        for (const a of atomArgsForSchedule(lit.atom)) collectExprVarsForSchedule(a, boundSoFar)
+      } else if (lit.kind === 'bind') {
+        boundSoFar.add(lit.variable)
+      } else if (lit.kind === 'compare' && lit.op === '==') {
+        if (lit.left.kind === 'var') boundSoFar.add(lit.left.name)
+        if (lit.right.kind === 'var') boundSoFar.add(lit.right.name)
+      } else if (lit.kind === 'aggregate' && lit.bindVar !== undefined) {
+        boundSoFar.add(lit.bindVar)
+      } else if (lit.kind === 'rank') {
+        boundSoFar.add(lit.rankVar)
+      }
+    }
+  }
+
+  const collectAllVars = (headArgs: readonly Expr[], body: readonly BodyLiteral[]): Map<string, number> => {
+    const vars = new Map<string, number>()
+    const add = (n: string) => { if (!vars.has(n)) vars.set(n, vars.size) }
+    const scanExpr = (e: Expr): void => {
+      const s = new Set<string>()
+      collectExprVarsForSchedule(e, s)
+      for (const v of s) add(v)
+    }
+    const scanBody = (lits: readonly BodyLiteral[]): void => {
+      for (const l of lits) {
+        if (l.kind === 'atom' || l.kind === 'not') {
+          for (const a of atomArgsForSchedule(l.atom)) scanExpr(a)
+        } else if (l.kind === 'builtin') {
+          for (const a of l.args) scanExpr(a)
+        } else if (l.kind === 'compare') {
+          scanExpr(l.left); scanExpr(l.right)
+        } else if (l.kind === 'bind') {
+          add(l.variable); scanExpr(l.expr)
+        } else if (l.kind === 'aggregate') {
+          if (l.bindVar !== undefined) add(l.bindVar)
+          if (l.compare !== undefined) scanExpr(l.compare.rhs)
+          for (const t of l.target) scanExpr(t)
+          scanBody(l.body)
+        } else if (l.kind === 'rank') {
+          scanExpr(l.key); scanExpr(l.order); add(l.rankVar)
+          if (l.body !== undefined) scanBody(l.body)
+        }
+      }
+    }
+    for (const a of headArgs) scanExpr(a)
+    scanBody(body)
+    return vars
+  }
+
+  w.u16(analyzed.strata.length)
+  for (const stratum of analyzed.strata) {
+    w.u8(stratum.recursive ? 1 : 0)
+    w.u16(stratum.relations.length)
+    for (const r of stratum.relations) w.u16(relIds.get(r)!)
+    w.u16(stratum.rules.length)
+    for (const { rule } of stratum.rules) {
+      const vars = collectAllVars(rule.head.args, rule.body)
+      w.u16(vars.size)
+      w.u16(relIds.get(rule.head.predicate)!)
+      w.u8(rule.head.args.length)
+      for (const a of rule.head.args) encodeExpr(a, vars)
+      encodeScheduledBody(rule.body, vars)
+    }
+  }
+
+  w.u16(analyzed.program.checks.length)
+  for (let i = 0; i < analyzed.program.checks.length; i += 1) {
+    const chk = analyzed.program.checks[i]!
+    w.u16(i)
+    w.u8(chk.mode === 'if' ? 0 : chk.mode === 'all' ? 1 : 2)
+    w.str(chk.label ?? '')
+    const vars = collectAllVars([], chk.body)
+    w.u16(vars.size)
+    encodeScheduledBody(chk.body, vars)
+  }
+
+  const compiled: CompiledProgramBin = {
+    prefix: w.finish(),
+    relIds,
+    inlineGroundFacts,
+  }
+  compiledProgramCache.set(analyzed, compiled)
+  return compiled
+}
+
+function encodeProgramBinInput(
+  compiled: CompiledProgramBin,
+  baseFacts: ReadonlyMap<string, readonly DatalogTuple[]>,
+  hostBuiltinFacts: ReadonlyMap<string, readonly DatalogTuple[]>,
+  effectiveBudgetSteps?: bigint,
+): Uint8Array {
+  const facts: { readonly relId: number; readonly tuple: DatalogTuple }[] = []
+  const collect = (m: ReadonlyMap<string, readonly DatalogTuple[]>, allowReserved: boolean) => {
+    for (const [rel, tuples] of m.entries()) {
+      if (!allowReserved && rel.startsWith('__')) {
+        throw new Error(`DATALOG_RESERVED_RELATION: baseFacts cannot supply internal host relation ${rel}`)
+      }
+      const rid = compiled.relIds.get(rel)
+      if (rid === undefined) continue
+      for (const tuple of tuples) facts.push({ relId: rid, tuple })
+    }
+  }
+  collect(baseFacts, false)
+  collect(hostBuiltinFacts, true)
+
+  const w = new BinWriter(compiled.prefix.length + 16 + facts.length * 32)
+  w.raw(compiled.prefix)
+  w.i64(effectiveBudgetSteps ?? MAX_I64)
+  w.u32(facts.length)
+  for (const f of facts) {
+    w.u16(f.relId)
+    w.u8(f.tuple.length)
+    for (const v of f.tuple) w.val(v)
+  }
+  return w.finish()
 }
 
 const PRESET_DEFAULT_WINDOWS: Readonly<
@@ -475,6 +1016,7 @@ const PRESET_DEFAULT_WINDOWS: Readonly<
 
 function preparePresetBaseFacts(
   presetName: StandardPresetName,
+  compiled: CompiledProgramBin,
   baseFacts: Readonly<Record<string, readonly DatalogTuple[]>>,
   currentTime: bigint | undefined,
   windowOverrides: Readonly<Record<string, ResolvedWindow>> | undefined,
@@ -483,11 +1025,8 @@ function preparePresetBaseFacts(
   readonly gcStats: GcStats
 } {
   const merged = new Map<string, DatalogTuple[]>()
-  const inline = PRESET_INLINE_FACTS[presetName]
-  if (inline !== undefined) {
-    for (const [rel, tuples] of Object.entries(inline)) {
-      merged.set(rel, [...tuples])
-    }
+  for (const [rel, tuples] of compiled.inlineGroundFacts.entries()) {
+    merged.set(rel, [...tuples])
   }
   for (const [rel, tuples] of Object.entries(baseFacts)) {
     const list = merged.get(rel) ?? []
@@ -659,35 +1198,6 @@ function resolvePresetHostBuiltins(
   }
 
   return resolved
-}
-
-function encodePresetWireInput(
-  presetName: StandardPresetName,
-  baseFacts: ReadonlyMap<string, readonly DatalogTuple[]>,
-  hostBuiltinFacts: ReadonlyMap<string, readonly DatalogTuple[]>,
-  effectiveBudgetSteps?: bigint,
-): string {
-  const lines: string[] = [`PRESET\t${presetName}`]
-  if (effectiveBudgetSteps !== undefined) {
-    lines.push(`B\t${effectiveBudgetSteps.toString()}`)
-  }
-  const emitMap = (m: ReadonlyMap<string, readonly DatalogTuple[]>, allowReserved: boolean) => {
-    const keys = Array.from(m.keys()).sort()
-    for (const rel of keys) {
-      if (!allowReserved && rel.startsWith('__')) {
-        throw new Error(`DATALOG_RESERVED_RELATION: baseFacts cannot supply internal host relation ${rel}`)
-      }
-      const safeRel = assertCleanWireField(rel, 'relation')
-      for (const tuple of m.get(rel)!) {
-        const parts = [`F`, safeRel]
-        for (const v of tuple) parts.push(encodePresetWireVal(v))
-        lines.push(parts.join('\t'))
-      }
-    }
-  }
-  emitMap(baseFacts, false)
-  emitMap(hostBuiltinFacts, true)
-  return `${lines.join('\n')}\n`
 }
 
 function parsePresetWasmOutput(raw: string): {
@@ -1252,8 +1762,10 @@ export class WasmAuthorityJet {
       effectiveBudgetSteps = BigInt(Math.max(0, Math.floor(options.maxFuel / perStep)))
     }
 
+    const compiled = compileProgramToBin(getAnalyzedPreset(presetName))
     const { normalizedBase, gcStats } = preparePresetBaseFacts(
       presetName,
+      compiled,
       baseFacts,
       options.currentTime,
       options.windowOverrides,
@@ -1261,8 +1773,7 @@ export class WasmAuthorityJet {
     const hooks = options.hooks ?? options.builtins ?? {}
     const hostBuiltins = resolvePresetHostBuiltins(presetName, normalizedBase, hooks)
 
-    const wireStr = encodePresetWireInput(presetName, normalizedBase, hostBuiltins, effectiveBudgetSteps)
-    const wireBytes = utf8(wireStr)
+    const wireBytes = encodeProgramBinInput(compiled, normalizedBase, hostBuiltins, effectiveBudgetSteps)
 
     const inPtr = this.exports.jet_alloc_input(wireBytes.length)
     const inView = new Uint8Array(this.exports.memory.buffer, inPtr, wireBytes.length)
@@ -1322,6 +1833,110 @@ export class WasmAuthorityJet {
       checks: parsed.checks,
       allChecksPassed: parsed.checks.every(c => c.passed),
       gcStats,
+      query(relation: string): readonly DatalogTuple[] {
+        return relationMap.get(relation) ?? []
+      },
+      contains(relation: string, tuple: DatalogTuple): boolean {
+        return getKeySet(relation)?.has(tupleKeyHex(tuple)) ?? false
+      },
+      relationNames(): readonly string[] {
+        return Array.from(relationMap.entries())
+          .filter(([, tuples]) => tuples.length > 0)
+          .map(([name]) => name)
+          .sort()
+      },
+    }
+  }
+
+  /**
+   * Evaluates ANY stratified Chronolog Datalog program natively inside `authority-jet.wasm`
+   * using the general binary-IR evaluator (`CDLG\x01`).
+   */
+  evaluateProgram(
+    program: string | DatalogProgram | AnalyzedProgram,
+    baseFacts: Readonly<Record<string, readonly DatalogTuple[]>>,
+    options: Omit<WasmJetPresetOptions, 'tier' | 'rulesetId' | 'program' | 'usesPredicateProgram'> = {},
+  ): Omit<WasmJetPresetResult, 'presetName'> {
+    const analyzed: AnalyzedProgram =
+      typeof program === 'string'
+        ? analyzeProgram(parseProgram(program))
+        : 'strata' in program
+          ? program
+          : analyzeProgram(program)
+
+    const schedule = options.costSchedule ?? DEFAULT_COST_SCHEDULE
+    let effectiveBudgetSteps: bigint | undefined
+    let effectiveMaxFuel: number | undefined
+    if (options.budgetSteps !== undefined) {
+      effectiveBudgetSteps =
+        typeof options.budgetSteps === 'bigint'
+          ? options.budgetSteps
+          : BigInt(Math.trunc(options.budgetSteps))
+      effectiveMaxFuel = Number(effectiveBudgetSteps) * schedule.sqlSteps
+    } else if (options.maxFuel !== undefined) {
+      effectiveMaxFuel = options.maxFuel
+      const perStep = Math.max(1, schedule.sqlSteps)
+      effectiveBudgetSteps = BigInt(Math.max(0, Math.floor(options.maxFuel / perStep)))
+    }
+
+    const compiled = compileProgramToBin(analyzed)
+    const merged = new Map<string, DatalogTuple[]>()
+    for (const [rel, tuples] of compiled.inlineGroundFacts.entries()) {
+      merged.set(rel, [...tuples])
+    }
+    for (const [rel, tuples] of Object.entries(baseFacts)) {
+      const list = merged.get(rel) ?? []
+      for (const t of tuples) list.push(t)
+      merged.set(rel, list)
+    }
+    const normalizedBase = new Map<string, DatalogTuple[]>()
+    for (const [rel, tuples] of merged.entries()) {
+      normalizedBase.set(rel, dedupeAndSort(tuples))
+    }
+
+    const wireBytes = encodeProgramBinInput(compiled, normalizedBase, new Map(), effectiveBudgetSteps)
+    const inPtr = this.exports.jet_alloc_input(wireBytes.length)
+    new Uint8Array(this.exports.memory.buffer, inPtr, wireBytes.length).set(wireBytes)
+
+    const rc = this.exports.jet_evaluate()
+    if (rc !== 0) {
+      throw new Error(`authority-jet.wasm jet_evaluate() returned error code ${rc}`)
+    }
+
+    const outPtr = this.exports.jet_output_ptr()
+    const outLen = this.exports.jet_output_len()
+    const outText = utf8Decoder.decode(new Uint8Array(this.exports.memory.buffer, outPtr, outLen))
+    const parsed = parsePresetWasmOutput(outText)
+    const usage: UsageVector = { ...createEmptyUsage(), sqlSteps: parsed.steps }
+    const totalFuel = computeTotalFuel(usage, schedule)
+    if (parsed.exhausted) {
+      throw new FuelExhaustedError(usage, totalFuel, effectiveMaxFuel ?? parsed.steps * schedule.sqlSteps)
+    }
+
+    const relationMap = new Map<string, readonly DatalogTuple[]>()
+    for (const [rel, tuples] of normalizedBase.entries()) relationMap.set(rel, tuples)
+    for (const [rel, tuples] of parsed.derived.entries()) {
+      const existing = relationMap.get(rel)
+      relationMap.set(rel, existing !== undefined ? dedupeAndSort([...existing, ...tuples]) : tuples)
+    }
+    const keySets = new Map<string, Set<string>>()
+    const getKeySet = (relation: string): Set<string> | undefined => {
+      let ks = keySets.get(relation)
+      if (ks !== undefined) return ks
+      const tuples = relationMap.get(relation)
+      if (tuples === undefined) return undefined
+      ks = new Set(tuples.map(t => tupleKeyHex(t)))
+      keySets.set(relation, ks)
+      return ks
+    }
+    return {
+      steps: parsed.steps,
+      exhausted: parsed.exhausted,
+      usage,
+      totalFuel,
+      checks: parsed.checks,
+      allChecksPassed: parsed.checks.every(c => c.passed),
+      gcStats: { expiredTuples: 0, activeBuckets: {} },
       query(relation: string): readonly DatalogTuple[] {
         return relationMap.get(relation) ?? []
       },

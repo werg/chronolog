@@ -952,7 +952,6 @@ export async function runWasiProcess(options: WasiProcessOptions): Promise<WasiP
         dbRoot: rootHash,
         cas: options.cas,
         partition: casPartition,
-        readPartition: casPartition === 'public' ? 'public' : 'any',
         pageSize: ps,
         onMissingCas: (h) => { throw new Error(`WASI_PAGES_MISSING_CAS:${h}`) },
       })

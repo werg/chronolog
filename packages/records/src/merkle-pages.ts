@@ -83,8 +83,8 @@ export interface MerklePageFileOptions {
   readonly dbRoot: string | null
   readonly cas: ContentAddressedStore
   readonly partition: CasPartition
-  /** Optional explicit read partition; defaults to `'public'` when `partition === 'public'`, else `'any'`. */
-  readonly readPartition?: CasPartition | 'any'
+  /** Explicit read partitions permitted by the Flow Rule (defaults to `['public']` when `partition === 'public'`, else `[partition, 'public']`). */
+  readonly allowedReadPartitions?: readonly CasPartition[]
   /** Page size in bytes (default 4096; ignored when opening an existing `dbRoot` unless mismatched). */
   readonly pageSize?: MerklePageSize
   /** Bounded clean-page LRU capacity (default 1024 pages). */
@@ -99,10 +99,12 @@ export interface MerklePageFileOptions {
  * - Every interior node stores explicit child links in CAS so `cas.reachable([root])` covers the full file
  * - Unchanged pages stay untouched; `commit()` writes only dirty pages + O(log_64 N) interior nodes
  * - Sparse holes and truncated tail regions deterministically read as zeros
+ * - Enforces explicit Flow-Rule read scoping via `createScopedCas` (never unscoped `readPartition: 'any'`)
  */
 export class MerklePageFile {
+  readonly #baseCas: ContentAddressedStore
   readonly #cas: ContentAddressedStore
-  readonly #readPartition: CasPartition | 'any'
+  readonly #allowedReadPartitions: readonly CasPartition[]
   readonly #writePartition: CasPartition
   readonly #onMissingCas: (hash: string, parent?: string) => never
   readonly #pageSize: MerklePageSize
@@ -124,9 +126,13 @@ export class MerklePageFile {
     if (!Number.isSafeInteger(maxCached) || maxCached < 0) {
       throw new Error(`MERKLE_PAGE_CACHE_LIMIT_INVALID:${String(maxCached)}`)
     }
-    this.#cas = options.cas
-    this.#readPartition = options.readPartition ?? (options.partition === 'public' ? 'public' : 'any')
+    this.#baseCas = options.cas
     this.#writePartition = options.partition
+    this.#allowedReadPartitions = options.allowedReadPartitions ?? (options.partition === 'public' ? ['public'] : [options.partition, 'public'])
+    this.#cas = createScopedCas(options.cas, {
+      readPartitions: this.#allowedReadPartitions,
+      writePartition: this.#writePartition,
+    })
     this.#onMissingCas = options.onMissingCas
     this.#maxCachedPages = maxCached
     this.#baseRoot = options.dbRoot
@@ -168,9 +174,9 @@ export class MerklePageFile {
   clone(casOverride?: ContentAddressedStore): MerklePageFile {
     const copy = new MerklePageFile({
       dbRoot: this.#baseRoot,
-      cas: casOverride ?? this.#cas,
+      cas: casOverride ?? this.#baseCas,
       partition: this.#writePartition,
-      readPartition: this.#readPartition,
+      allowedReadPartitions: this.#allowedReadPartitions,
       pageSize: this.#pageSize,
       maxCachedPages: this.#maxCachedPages,
       onMissingCas: this.#onMissingCas,
@@ -187,9 +193,11 @@ export class MerklePageFile {
   }
 
   #getNode(hash: string, parent?: string): { readonly bytes: Uint8Array; readonly links: readonly string[] } {
-    const node = this.#cas.getSync(hash, this.#readPartition)
-    if (node === null) this.#onMissingCas(hash, parent)
-    return node
+    for (const p of this.#allowedReadPartitions) {
+      const node = this.#cas.getSync(hash, p)
+      if (node !== null) return node
+    }
+    this.#onMissingCas(hash, parent)
   }
 
   #cacheCleanPage(pageIndex: number, page: Uint8Array): void {

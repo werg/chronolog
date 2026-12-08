@@ -22,8 +22,8 @@ import type { BodyLiteral, DatalogProgram, Expr, RuleStmt } from './parser.js'
 import { parseProgram } from './parser.js'
 import {
   evaluateProgram,
+  ReferenceResult,
   type EvaluateOptions,
-  type ReferenceResult,
 } from './reference.js'
 import { analyzeProgram, type AnalyzedProgram, type Stratum } from './stratify.js'
 import {
@@ -86,7 +86,8 @@ export interface IncrementalDatalogStats {
 }
 
 export interface IncrementalDatalogViewsOptions {
-  readonly cas: ProllyCasStore
+  /** Optional CAS for Prolly-tree view persistence; omit for pure in-memory synchronous DRed evaluation. */
+  readonly cas?: ProllyCasStore
   readonly partition?: CasPartition
   readonly evaluateOptions?: EvaluateOptions
   /** Optional explicit per-relation Prolly view configs; otherwise proof_key declarations from the program are used. */
@@ -241,6 +242,7 @@ function matchTupleToArgs(args: readonly Expr[], tuple: DatalogTuple, env: Env):
 function evalCompare(op: string, l: DatalogValue, r: DatalogValue): boolean {
   const cmp = compareValues(l, r)
   switch (op) {
+    case '==':
     case '=': return equalValues(l, r)
     case '!=': return !equalValues(l, r)
     case '<': return cmp < 0
@@ -345,11 +347,12 @@ function evalRuleJoin(
  */
 export class IncrementalDatalogViews {
   readonly analyzed: AnalyzedProgram
-  readonly #cas: ProllyCasStore
+  readonly #cas: ProllyCasStore | null
   readonly #partition: CasPartition
-  readonly #evaluateOptions: EvaluateOptions
+  #evaluateOptions: EvaluateOptions
   readonly #customEvaluator: IncrementalDatalogViewsOptions['customEvaluator']
   readonly #baseRelNames = new Set<string>()
+  readonly #staticBaseFacts: Map<string, Set<string>>
   readonly #allRelations = new Map<string, Map<string, DatalogTuple>>()
   readonly #views = new Map<string, RelationRuntimeState>()
   readonly #listeners = new Map<string, Set<RelationDeltaListener>>()
@@ -363,6 +366,7 @@ export class IncrementalDatalogViews {
   }[]
   #nextSavepointId = 1
   #initialized = false
+  #seededStatic = false
   #stats = { incrementalStrata: 0, skippedStrata: 0, fullFallbackStrata: 0 }
 
   constructor(
@@ -373,31 +377,34 @@ export class IncrementalDatalogViews {
       ? parseProgram(program)
       : ('program' in program ? program : program)
     this.analyzed = 'program' in parsed ? parsed : analyzeProgram(parsed)
-    this.#cas = options.cas
+    this.#cas = options.cas ?? null
     this.#partition = options.partition ?? 'public'
     this.#evaluateOptions = options.evaluateOptions ?? {}
     this.#customEvaluator = options.customEvaluator
+    this.#staticBaseFacts = new Map()
 
     for (const [name, info] of this.analyzed.relations) {
       this.#allRelations.set(name, new Map())
       if (info.role === 'base') {
         this.#baseRelNames.add(name)
       }
-      const explicit = options.views?.[name]
-      const proofKey = info.proofKey
-      if (explicit !== undefined || proofKey !== undefined) {
-        const keyMode: ProllyKeyMode = explicit?.keyMode ?? proofKey?.mode ?? 'hash-keyed'
-        const keyColumns: readonly number[] = explicit?.keyColumns ?? proofKey?.columnIndices ?? [0]
-        const domain = explicit?.domain ?? proofKey?.domainSep ?? `datalog:${name}`
-        this.#views.set(name, {
-          relation: name,
-          keyMode,
-          keyColumns,
-          domain,
-          root: '',
-          tuples: new Map(),
-          buckets: new Map(),
-        })
+      if (this.#cas !== null) {
+        const explicit = options.views?.[name]
+        const proofKey = info.proofKey
+        if (explicit !== undefined || proofKey !== undefined) {
+          const keyMode: ProllyKeyMode = explicit?.keyMode ?? proofKey?.mode ?? 'hash-keyed'
+          const keyColumns: readonly number[] = explicit?.keyColumns ?? proofKey?.columnIndices ?? [0]
+          const domain = explicit?.domain ?? proofKey?.domainSep ?? `datalog:${name}`
+          this.#views.set(name, {
+            relation: name,
+            keyMode,
+            keyColumns,
+            domain,
+            root: '',
+            tuples: new Map(),
+            buckets: new Map(),
+          })
+        }
       }
     }
 
@@ -406,7 +413,13 @@ export class IncrementalDatalogViews {
       if (factStmt.args.every(a => a.kind === 'literal')) {
         const tuple = factStmt.args.map(a => a.kind === 'literal' ? a.value : ({ kind: 'null' } as const))
         const rel = this.#allRelations.get(factStmt.predicate)
-        if (rel !== undefined) rel.set(tupleKeyHex(tuple), tuple)
+        if (rel !== undefined) {
+          const k = tupleKeyHex(tuple)
+          rel.set(k, tuple)
+          let stat = this.#staticBaseFacts.get(factStmt.predicate)
+          if (stat === undefined) { stat = new Set(); this.#staticBaseFacts.set(factStmt.predicate, stat) }
+          stat.add(k)
+        }
       }
     }
 
@@ -432,19 +445,32 @@ export class IncrementalDatalogViews {
 
   async #ensureInitialized(): Promise<void> {
     if (this.#initialized) return
-    for (const view of this.#views.values()) {
-      view.root = await createEmptyProllyTree(this.#cas, {
-        keyMode: view.keyMode,
-        domain: view.domain,
-        partition: this.#partition,
-      })
+    if (this.#cas !== null) {
+      for (const view of this.#views.values()) {
+        view.root = await createEmptyProllyTree(this.#cas, {
+          keyMode: view.keyMode,
+          domain: view.domain,
+          partition: this.#partition,
+        })
+      }
     }
     this.#initialized = true
   }
 
-  /** Apply authorized base-relation inserts/retractions via Semi-Naive + DRed and incremental Prolly commits. */
-  async applyDelta(delta: ViewDeltaInput): Promise<readonly RelationDelta[]> {
-    await this.#ensureInitialized()
+  /**
+   * Synchronously apply base-relation inserts/retractions through true Semi-Naive + DRed
+   * stratum maintenance without touching async Prolly CAS storage.
+   */
+  applyDeltaSync(
+    delta: ViewDeltaInput,
+    optionsOverride?: EvaluateOptions,
+  ): {
+    readonly relAdded: Map<string, Map<string, DatalogTuple>>
+    readonly relRemoved: Map<string, Map<string, DatalogTuple>>
+  } {
+    if (optionsOverride !== undefined) {
+      this.#evaluateOptions = optionsOverride
+    }
 
     for (const rel of Object.keys(delta.inserts ?? {})) {
       if (!this.#baseRelNames.has(rel)) {
@@ -457,7 +483,6 @@ export class IncrementalDatalogViews {
       }
     }
 
-    // Track exact base deltas (`+added`, `-removed`)
     const relAdded = new Map<string, Map<string, DatalogTuple>>()
     const relRemoved = new Map<string, Map<string, DatalogTuple>>()
     const markAdded = (rel: string, k: string, t: DatalogTuple) => {
@@ -471,8 +496,10 @@ export class IncrementalDatalogViews {
 
     for (const [rel, tuples] of Object.entries(delta.retractions ?? {})) {
       const map = this.#allRelations.get(rel)!
+      const stat = this.#staticBaseFacts.get(rel)
       for (const tuple of tuples) {
         const k = tupleKeyHex(tuple)
+        if (stat?.has(k)) continue
         if (map.delete(k)) markRemoved(rel, k, tuple)
       }
     }
@@ -488,11 +515,18 @@ export class IncrementalDatalogViews {
       }
     }
 
-    // Check if we must run customEvaluator or full oracle fallback for any dirty non-incremental stratum
-    const useFullFallback = this.#customEvaluator !== undefined ||
-      this.#stratumMeta.some(m => !m.incremental && [...m.deps].some(d => (relAdded.get(d)?.size ?? 0) > 0 || (relRemoved.get(d)?.size ?? 0) > 0))
+    if (!this.#seededStatic) {
+      this.#seededStatic = true
+      for (const [rel, keys] of this.#staticBaseFacts) {
+        const map = this.#allRelations.get(rel)!
+        for (const k of keys) {
+          const t = map.get(k)
+          if (t !== undefined) markAdded(rel, k, t)
+        }
+      }
+    }
 
-    if (useFullFallback) {
+    const runFullFallback = (): void => {
       this.#stats.fullFallbackStrata += 1
       const baseInput: Record<string, readonly DatalogTuple[]> = {}
       for (const rel of this.#baseRelNames) {
@@ -515,8 +549,11 @@ export class IncrementalDatalogViews {
         }
         this.#allRelations.set(relName, nextMap)
       }
+    }
+
+    if (this.#customEvaluator !== undefined) {
+      runFullFallback()
     } else {
-      // Stratum-by-stratum true Semi-Naive + DRed!
       for (const meta of this.#stratumMeta) {
         if (meta.stratum.rules.length === 0) continue
         const anyDepChanged = [...meta.deps].some(
@@ -526,10 +563,64 @@ export class IncrementalDatalogViews {
           this.#stats.skippedStrata += 1
           continue
         }
+        if (!meta.incremental) {
+          runFullFallback()
+          break
+        }
         this.#stats.incrementalStrata += 1
         this.#maintainStratumDRed(meta, relAdded, relRemoved)
       }
     }
+
+    return { relAdded, relRemoved }
+  }
+
+  /**
+   * Synchronously diff a complete base-fact map against current state and apply ONLY
+   * the minimal `(inserts, retractions)` delta via DRed.
+   */
+  syncBaseFactsSync(
+    nextBaseFacts: Readonly<Record<string, readonly DatalogTuple[]>>,
+    optionsOverride?: EvaluateOptions,
+  ): ReferenceResult {
+    const inserts: Record<string, DatalogTuple[]> = {}
+    const retractions: Record<string, DatalogTuple[]> = {}
+    for (const rel of this.#baseRelNames) {
+      const cur = this.#allRelations.get(rel)!
+      const stat = this.#staticBaseFacts.get(rel)
+      const incoming = nextBaseFacts[rel] ?? []
+      const nextKeys = new Map<string, DatalogTuple>()
+      for (const t of incoming) nextKeys.set(tupleKeyHex(t), t)
+      const toRetract: DatalogTuple[] = []
+      for (const [k, t] of cur) {
+        if (stat?.has(k)) continue
+        if (!nextKeys.has(k)) toRetract.push(t)
+      }
+      const toInsert: DatalogTuple[] = []
+      for (const [k, t] of nextKeys) {
+        if (!cur.has(k)) toInsert.push(t)
+      }
+      if (toRetract.length > 0) retractions[rel] = toRetract
+      if (toInsert.length > 0) inserts[rel] = toInsert
+    }
+    this.applyDeltaSync({ inserts, retractions }, optionsOverride)
+    return this.toReferenceResult()
+  }
+
+  /** Snapshot current incremental relations as a `ReferenceResult`. */
+  toReferenceResult(): ReferenceResult {
+    return ReferenceResult.fromRelationMaps({
+      analyzed: this.analyzed,
+      relations: this.#allRelations,
+      baseRelationNames: this.#baseRelNames,
+      ...(this.#evaluateOptions.hooks !== undefined ? { hooks: this.#evaluateOptions.hooks } : {}),
+    })
+  }
+
+  /** Apply authorized base-relation inserts/retractions via Semi-Naive + DRed and incremental Prolly commits. */
+  async applyDelta(delta: ViewDeltaInput): Promise<readonly RelationDelta[]> {
+    await this.#ensureInitialized()
+    const { relAdded, relRemoved } = this.applyDeltaSync(delta)
 
     // Incrementally update ONLY views whose relations had non-empty deltas (O(changed keys) Prolly commit!)
     const emitted: RelationDelta[] = []
@@ -579,7 +670,7 @@ export class IncrementalDatalogViews {
         }
       }
 
-      if (mutations.length > 0) {
+      if (mutations.length > 0 && this.#cas !== null) {
         view.root = await mutateProllyTree(this.#cas, view.root, mutations, { partition: this.#partition })
       }
 
@@ -902,6 +993,7 @@ export class IncrementalDatalogViews {
       ...(options.limit !== undefined ? { limit: options.limit } : {}),
       partition: this.#partition,
     }
+    if (this.#cas === null) throw new Error('DATALOG_CAS_REQUIRED')
     return rangeProllyEntries(this.#cas, view.root, rangeOpts)
   }
 
@@ -911,6 +1003,7 @@ export class IncrementalDatalogViews {
     const view = this.#views.get(relation)
     if (view === undefined) throw new Error(`DATALOG_UNKNOWN_VIEW:${relation}`)
     const keyBytes = typeof key === 'string' ? utf8(key) : key
+    if (this.#cas === null) throw new Error('DATALOG_CAS_REQUIRED')
     const proof = await proveProllyLookup(this.#cas, view.root, keyBytes, { partition: this.#partition })
     return { root: view.root, proof }
   }
