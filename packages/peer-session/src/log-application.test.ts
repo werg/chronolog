@@ -100,6 +100,33 @@ describe('the application session over a log service', () => {
     await app.close()
   }, 60_000)
 
+  it('tells programs which writers are agents (ctx.can(\'agent\')): an agent account\'s devices, not people', async () => {
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const owner = createLogIdentity({ accountId: 'user:owner' })
+    const agent = createLogIdentity()
+    const genesis = await createLog(host, {
+      creator: owner,
+      domains: [{ domain: 'notes', label: 'public', isDefaultDomain: true, topics: ['notes'], order: 'arrival' }],
+    })
+    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: agent.publicKeyHex, role: 'writer', accountId: 'agent:helper' })
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains,
+      modules: { cas, sandbox: new (await import('@chronolog/materializer')).QuickJsSandbox() } })
+    await setup.bootFromHost()
+    const program = 'export default { reduce(state, tx, ctx) { if (tx.payload === "decide" && ctx.can("agent", tx.author)) return { ok: false, code: "agent_cannot_decide" }; return { ok: true, state: [...(state ?? []), tx.payload] } }, query(state) { return state ?? [] } }'
+    const module = `cas:sha256-${await cas.put(new TextEncoder().encode(program), [], 'public')}`
+    expect((await setup.bindTopic({ domain: 'notes', topic: 'notes', module, initialState: [] })).ok).toBe(true)
+    const person = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+    const bot = await LogApplicationSession.open({ genesis, identity: agent, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+    await person.sync()
+    await bot.sync()
+    expect((await (await bot.write('notes', 'add', 'decide')).finalized())).toMatchObject({ outcome: 'rejected', rejectionCode: 'agent_cannot_decide' })
+    expect((await (await bot.write('notes', 'add', 'report')).finalized()).outcome).toBe('accepted')
+    expect((await (await person.write('notes', 'add', 'decide')).finalized()).outcome).toBe('accepted')
+    await person.close()
+    await bot.close()
+  }, 60_000)
+
   it('names a write\'s effects by the write itself (ctx.effectId), the same when the write is folded again', async () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity()

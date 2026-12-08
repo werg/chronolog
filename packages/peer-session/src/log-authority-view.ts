@@ -33,6 +33,7 @@ export interface AuthorityAt {
 
 const CHECKPOINT_EVERY = 32
 const GRANT_ACTIONS = ['admin', 'bind', 'admit', 'write', 'read'] as const
+const AGENT_ACCOUNT = /^agent:./u
 const ACTION_WORDS: Readonly<Record<string, readonly string[]>> = {
   admin: ['administrator'],
   write: ['writer'],
@@ -155,8 +156,8 @@ export class LogAuthorityView {
 
   /**
    * Each member's capabilities at `height`, in the names reducers ask `ctx.can` for: Datalog
-   * actions (`admin`, `bind`, `admit`, `write`, `read`) and the role words programs use
-   * (`administrator`, `writer`, `reader`, `member`).
+   * actions (`admin`, `bind`, `admit`, `write`, `read`), the role words programs use
+   * (`administrator`, `writer`, `reader`, `member`), and `agent` for an agent account's devices.
    */
   grants(height: number): Readonly<Record<string, readonly string[]>> {
     const at = this.at(height)
@@ -170,6 +171,9 @@ export class LogAuthorityView {
       for (const action of GRANT_ACTIONS) {
         if (at.evaluation.queryCan(vString(p), vString(action), log).allowed) caps.push(action, ...(ACTION_WORDS[action] ?? []))
       }
+      // A member's device signed in as an agent account (`agent:…`, issued by a trusted issuer)
+      // is an agent: programs keep people's decisions from agents (`ctx.can('agent')`)
+      if (caps.length > 0 && AGENT_ACCOUNT.test(at.registers.accounts.get(p) ?? '')) caps.push('agent')
       if (caps.length > 0) table[p] = caps
     }
     out = Object.freeze(table)
