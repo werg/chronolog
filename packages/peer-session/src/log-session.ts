@@ -6693,9 +6693,10 @@ export class LogSession {
 
     let cleanForkResult: CleanForkReconstructionResult | undefined
     let bootstrapDerivationHash: string
-    // O(1) full-history forks reuse the parent's published checkpoint CAS root directly (zero state copy!)
-    const latestParentCp = this.host ? await this.host.getLatestCheckpoint(this.logId, domainName) : null
-    let sharedStateRoot = latestParentCp !== null ? latestParentCp.stateRoot : settledPrefix.stateRoot
+    // The fork goes on from the state this session replayed from the settled history (never a root
+    // the service names: a checkpoint can be stale, of another height, or wrong). The parent's
+    // checkpoint shares the same CAS root when it is of this state, so nothing is copied.
+    let sharedStateRoot = settledPrefix.stateRoot
 
     if (forkMode === 'clean-fork' && options.cleanForkSql !== undefined) {
       cleanForkResult = reconstructCleanForkDb({

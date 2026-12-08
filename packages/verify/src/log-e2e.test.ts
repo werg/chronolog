@@ -788,7 +788,7 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
   // =========================================================================
   // 6. Per-log reference-counted O(1) fork retention (+ local provisional cut)
   // =========================================================================
-  it('6. Per-log reference-counted O(1) fork retention (parent deletion does not strand persistent child fork) + local provisional fork', async () => {
+  it('6. Per-log reference-counted retention, settled forks from the replayed state (never a checkpoint claim), and a local provisional fork', async () => {
     const host = new LogService({ now: clock.now })
     const alice = createLogIdentity({ accountId: 'acct:alice' })
     const groupId = bytesToHex(sha256Sync(utf8('group:private-repo')))
@@ -840,7 +840,7 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
     const simCommits = localSim.engine.getTopicState('commits') as Array<{ text: string }>
     expect(simCommits.map(c => c.text)).toEqual(['initial-commit', 'unsynced-offline-draft'])
 
-    // 6b. Persistent O(1) full-history settled fork (`baseCut: 'settled'`) reuses `sharedCpRoot` & inherits epoch keys!
+    // 6b. Persistent full-history settled fork (`baseCut: 'settled'`) inherits epoch keys
     parentSession.setOnline(true)
     const persistentFork = await parentSession.fork({
       scope: 'log',
@@ -850,26 +850,22 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
       forkMode: 'full-history',
     })
     expect(persistentFork.descriptor.provisional).toBe(false)
-    expect(persistentFork.descriptor.stateRoot).toBe(sharedCpRoot) // O(1) reuse!
+    // The fork goes on from the state the parent replayed, never from a root a checkpoint claim
+    // names: this claim's root is not that state, so the fork neither adopts nor retains it
+    const replayed = await parentSession.replaySettledPrefix('repo')
+    expect(persistentFork.descriptor.stateRoot).toBe(replayed.stateRoot)
+    expect(persistentFork.descriptor.stateRoot).not.toBe(sharedCpRoot)
     expect(persistentFork.childLogId).toBeDefined()
     expect(persistentFork.inheritedGroupKeys?.get(groupId)?.get(1)).toEqual(epoch1Key)
-    expect(await host.getRootRefCount(sharedCpRoot)).toBe(2) // Parent + persistent child fork!
-
-    // Delete parent log: parent-only blob is swept, while sharedCpRoot & sharedLeaf stay alive for child!
-    const parentDel = await host.deleteLog(signed(alice, 'delete_log', parentGenesis.logId, {}))
-    expect(parentDel.preservedSharedRoots).toContain(sharedCpRoot)
     expect(await host.getRootRefCount(sharedCpRoot)).toBe(1)
-    expect(await host.getRootRefCount(parentOnlyBlob)).toBe(0)
-    expect(await host.hasCasNode(parentOnlyBlob)).toBe(false) // Parent-only garbage swept!
-    expect(await host.hasCasNode(sharedCpRoot)).toBe(true)    // Shared fork root preserved!
-    expect(await host.hasCasNode(sharedLeaf)).toBe(true)      // Shared fork closure preserved!
-    expect(await host.cas.get(sharedLeaf, 'public')).not.toBeNull()
 
-    // Deleting the child fork drops the final reference -> shared roots are now cleanly swept!
-    await host.deleteLog(signed(alice, 'delete_log', persistentFork.childLogId!, {}))
+    // Deleting the parent sweeps what only the parent retained; the child log lives on
+    await host.deleteLog(signed(alice, 'delete_log', parentGenesis.logId, {}))
+    expect(await host.getRootRefCount(parentOnlyBlob)).toBe(0)
+    expect(await host.hasCasNode(parentOnlyBlob)).toBe(false)
     expect(await host.getRootRefCount(sharedCpRoot)).toBe(0)
-    expect(await host.hasCasNode(sharedCpRoot)).toBe(false)
-    expect(await host.hasCasNode(sharedLeaf)).toBe(false)
+    expect((await host.genesisOf(persistentFork.childLogId!)).logId).toBe(persistentFork.childLogId)
+    await host.deleteLog(signed(alice, 'delete_log', persistentFork.childLogId!, {}))
 
     // 6c. Clean-fork disclosure-scoped SQLite-CAS reconstruction via session.fork + @chronolog/derivations!
     const sqliteDriver = await createSqliteCasDriver()
