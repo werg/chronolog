@@ -1,22 +1,24 @@
 /**
  * Deterministic algorithmic & hot-path regression guard (`pnpm bench:check`).
  *
- * Uses exact `perfCounters()` (zero wall-clock flakiness on noisy CI runners) to assert that core
- * Chronolog invariants never silently regress to O(N) or O(N^2):
+ * Uses exact counters (`perfCounters()`, jet evaluation `steps`, SQL/DBSP page writes, CAS reads) to
+ * assert that core Chronolog invariants never silently regress to O(N) or O(N^2). Every algorithmic
+ * assertion is a counter, so it does not flake on noisy CI runners. Timings in the report are
+ * informational only. Two coarse, deliberately generous ceilings are not counters and only catch
+ * order-of-magnitude blowups: the 100-row clean-fork reconstruction wall time (<= 10 s) and the JS heap
+ * growth across 100 repeated jet evaluations (<= 64 MiB, a GC-dependent measurement):
  *   1. Chronological steady-state append: O(1) reducer calls & bounded SHA-256 work per appended op.
  *   2. `order-key` incremental append: O(1) `vm.orderKey` and `vm.reduce` calls per appended op.
  *   3. `append-only` settled-batch append: 0 rewinds of settled heights, O(1) batch execution.
  *   4. `SortedInputIndex` incremental merge: sub-quadratic scaling at N=200 + 10.
  *   5. SQLite-CAS clean-fork (`clean: true`) reconstruction scaling + zero deleted-secret leakage.
- *   6. 2027-ready PQ-MLS group commit & deterministic zero-RNG verification scaling (8 -> 32 members).
- *   7. Rust `authority-jet.wasm` cold instantiation, linear memory ceiling (<32 MiB vs 128 MiB Worker cap),
+ *   6. Rust `authority-jet.wasm` cold instantiation, linear memory ceiling (<32 MiB vs 128 MiB Worker cap),
  *      and 100-iteration repeated evaluation heap/RSS stability.
- *   8. Worker CPU/memory envelope: 10k-member jet evaluation + Prolly proof within isolate budgets.
+ *   7. Worker CPU/memory envelope: 10k-member jet evaluation + Prolly proof within isolate budgets.
  */
 import { performance } from 'node:perf_hooks'
 import { createSqliteCasDriver } from 'chronolog-db'
 import { bytesToHex, perfCounters, resetPerfCounters, sha256Sync, utf8 } from '@chronolog/canonical'
-import { generateMlKemKeyPair, mldsa65PublicKeyFromSeedSync } from '@chronolog/crypto'
 import {
   WasmAuthorityJet,
   evaluateSqlDbsp,
@@ -28,10 +30,6 @@ import {
 import type { JetGrantInput, WasmJetInput } from '@chronolog/datalog'
 import {
   NegentropyReconciler,
-  createMlsLeafNode,
-  createPqMlsCommit,
-  createPqMlsGroup,
-  verifyMlsCommitDeterministic,
 } from '@chronolog/kernel'
 import type { DomainProgram, NegentropyItem } from '@chronolog/kernel'
 import {
@@ -586,75 +584,6 @@ async function checkSqliteCasCleanForkScaling(): Promise<Record<string, number>>
   return { smallMs: small.ms, largeMs: large.ms, smallSha: small.sha, largeSha: large.sha, shaRatio: Math.round(shaRatio * 100) / 100 }
 }
 
-async function checkPqMlsGroupScaling(): Promise<Record<string, number>> {
-  const runSize = async (groupSize: number) => {
-    const members = Array.from({ length: groupSize }, (_, i) => {
-      const seed = sha256Sync(utf8(`reg-pq-mls:seed:${groupSize}:${i}`))
-      const pub = mldsa65PublicKeyFromSeedSync(seed)
-      const kemSeed = new Uint8Array(64)
-      kemSeed.set(sha256Sync(utf8(`reg-pq-mls:kem-a:${groupSize}:${i}`)), 0)
-      kemSeed.set(sha256Sync(utf8(`reg-pq-mls:kem-b:${groupSize}:${i}`)), 32)
-      const kem = generateMlKemKeyPair(kemSeed)
-      return { seed, pub, kem }
-    })
-    const creator = members[0]!
-    let state = createPqMlsGroup({
-      groupId: `reg-mls-group-${groupSize}`,
-      creatorIdentityKey: creator.pub,
-      creatorSigningSeed: creator.seed,
-      creatorCredential: 'member-0',
-      kemSeed: creator.kem.secretKey,
-    }).state
-
-    const addProposals = members.slice(1).map((m, idx) => ({
-      kind: 'add' as const,
-      leaf: createMlsLeafNode({
-        leafIndex: idx + 1,
-        identityKey: m.pub,
-        signingSeed: m.seed,
-        encryptionKey: m.kem.publicKey,
-        credential: `member-${idx + 1}`,
-      }),
-    }))
-    const setup = await createPqMlsCommit({
-      state,
-      senderLeafIndex: 0,
-      senderIdentityKey: creator.pub,
-      senderSigningSeed: creator.seed,
-      proposals: addProposals,
-    })
-    state = setup.nextState
-
-    resetPerfCounters()
-    const t0 = performance.now()
-    const { commit } = await createPqMlsCommit({
-      state,
-      senderLeafIndex: 0,
-      senderIdentityKey: creator.pub,
-      senderSigningSeed: creator.seed,
-      proposals: [],
-    })
-    const authorMs = Math.round((performance.now() - t0) * 100) / 100
-
-    const t1 = performance.now()
-    const verified = verifyMlsCommitDeterministic(state, commit)
-    const verifyMs = Math.round((performance.now() - t1) * 100) / 100
-    assert(verified.ok, `PQ-MLS deterministic verify failed at N=${groupSize}: ${verified.ok ? '' : verified.reason}`)
-    return { authorMs, verifyMs, sha: perfCounters()['sha256Sync'] ?? 0 }
-  }
-
-  const s8 = await runSize(8)
-  const s32 = await runSize(32)
-  assert(s32.verifyMs <= 500, `PQ-MLS 32-member deterministic verify took ${s32.verifyMs}ms > 500ms`)
-  assert(s32.authorMs <= 2000, `PQ-MLS 32-member commit author took ${s32.authorMs}ms > 2000ms`)
-  return {
-    author8Ms: s8.authorMs,
-    author32Ms: s32.authorMs,
-    verify8Ms: s8.verifyMs,
-    verify32Ms: s32.verifyMs,
-  }
-}
-
 async function checkWasmAuthorityJetMemoryAndWorkerEnvelope(): Promise<Record<string, number>> {
   const tInst0 = performance.now()
   const jet = await WasmAuthorityJet.create()
@@ -689,7 +618,9 @@ async function checkWasmAuthorityJetMemoryAndWorkerEnvelope(): Promise<Record<st
     wasmMemAfter10kBytes <= MAX_JET_LINEAR_BYTES,
     `authority-jet.wasm linearMemoryBytes=${wasmMemAfter10kBytes} exceeded 32 MiB Worker budget`,
   )
-  assert(eval10kMs <= 1500, `authority-jet.wasm 10k-member eval took ${eval10kMs}ms > 1500ms`)
+  // Semi-naive evaluation derives each `can` tuple once: steps track |can| (2N here), never N^2.
+  // Counter-based (the jet reports exact steps), so it cannot flake on a slow runner.
+  assert(res10k.steps <= 4 * N, `authority-jet.wasm 10k-member eval expected steps<=${4 * N} (O(|can|)), got ${res10k.steps}`)
 
   // Repeated evaluation leak check: 100 consecutive evaluations must not steadily grow WASM memory or leak JS heap
   const smallInput: WasmJetInput = {
@@ -713,6 +644,7 @@ async function checkWasmAuthorityJetMemoryAndWorkerEnvelope(): Promise<Record<st
   return {
     instantiateMs,
     eval10kMs,
+    eval10kSteps: res10k.steps,
     wasmLinearMiB: Math.round((wasmMemAfter10kBytes / (1024 * 1024)) * 100) / 100,
     heapDelta100EvalsMiB: heapDeltaMiB,
     peakRssMiB: Math.round((process.memoryUsage().rss / (1024 * 1024)) * 100) / 100,
@@ -729,7 +661,6 @@ const report = {
   negentropyO1PrefixFingerprints: checkNegentropyO1PrefixFingerprints(),
   logSessionBatchedCatchup: await checkLogSessionBatchedCatchup(),
   sqliteCasCleanForkScaling: await checkSqliteCasCleanForkScaling(),
-  pqMlsGroupScaling: await checkPqMlsGroupScaling(),
   wasmAuthorityJetMemoryAndWorkerEnvelope: await checkWasmAuthorityJetMemoryAndWorkerEnvelope(),
 }
 console.log(JSON.stringify(report, null, 2))

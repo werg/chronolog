@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -131,6 +131,31 @@ describe('@chronolog/pack bundle format & chronolog CLI', () => {
       } finally {
         await t.close()
       }
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('init checks every target before writing so a collision leaves the directory untouched', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'chronolog-cli-init-collision-'))
+    try {
+      // The colliding file sorts after every other scaffold file, so a check-while-writing loop
+      // would already have written package.json, tsconfig.json and the reducer.
+      await mkdir(join(dir, 'app/test'), { recursive: true })
+      await writeFile(join(dir, 'app/test/app.test.mjs'), 'keep me\n', 'utf8')
+      const before = await readdir(join(dir, 'app'), { recursive: true })
+
+      const refused = await captureCli(dir, ['init', 'app', '--template', 'counter'])
+      expect(refused.code).toBe(1)
+      expect(refused.stderr).toContain('INIT_FILE_EXISTS:test/app.test.mjs')
+      expect(await readdir(join(dir, 'app'), { recursive: true })).toEqual(before)
+      expect(await readFile(join(dir, 'app/test/app.test.mjs'), 'utf8')).toBe('keep me\n')
+
+      // --force overwrites and completes the scaffold.
+      const forced = await captureCli(dir, ['init', 'app', '--template', 'counter', '--force'])
+      expect(forced.code, forced.stderr).toBe(0)
+      expect(await readFile(join(dir, 'app/package.json'), 'utf8')).toContain('"name": "app"')
+      expect(await readFile(join(dir, 'app/test/app.test.mjs'), 'utf8')).not.toBe('keep me\n')
     } finally {
       await rm(dir, { recursive: true, force: true })
     }

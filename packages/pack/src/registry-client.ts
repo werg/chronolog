@@ -301,13 +301,27 @@ export function createAuditClaimFact(params: {
 }
 
 /**
- * Verify a collection of single-signed `SignedFact` build claims and audit verdicts against
- * a package output ref and optional trusted builder/auditor allowlists.
+ * Verify a collection of single-signed `SignedFact` build claims and audit verdicts for one
+ * package build. Fails closed: trust is never implied by the absence of options.
+ *
+ * - `trustedBuilders` is required and non-empty: a build claim counts only when its signer is in it.
+ * - `minBuildAttestations` defaults to 1 and must be an integer >= 1, so zero claims never verify.
+ * - Every counted claim or verdict must target the log `logId` and, for a build claim, name the
+ *   derivation `drvRef` (an audit may omit its derivation, but if it names one it must match).
+ * - Only trusted auditors approve; only trusted builders or trusted auditors can revoke, so an
+ *   arbitrary key cannot veto a package.
+ * - A trusted builder that signed two different outputs for `drvRef` contradicts itself: none of
+ *   its claims count and it is reported in `equivocators`.
  */
 export function verifyRegistryClaimFacts(params: {
+  /** Output ref of the package being verified. */
   readonly pkgRef: string
+  /** The derivation (`cas:sha256-…` or bare digest) the package is claimed to be built from. */
+  readonly drvRef: string
+  /** The log the claims must be signed for. */
+  readonly logId: string
   readonly facts: readonly SignedFact[]
-  readonly trustedBuilders?: readonly string[]
+  readonly trustedBuilders: readonly string[]
   readonly trustedAuditors?: readonly string[]
   readonly minBuildAttestations?: number
   readonly requireAudit?: boolean
@@ -318,33 +332,58 @@ export function verifyRegistryClaimFacts(params: {
   readonly auditClaims: readonly ParsedAuditFact[]
   readonly buildSigners: readonly string[]
   readonly auditSigners: readonly string[]
+  readonly equivocators: readonly string[]
 } {
-  const buildClaims: ParsedClaimFact[] = []
+  if (!Array.isArray(params.trustedBuilders) || params.trustedBuilders.length === 0) {
+    throw new Error('REGISTRY_TRUSTED_BUILDERS_REQUIRED: pass at least one trusted builder public key')
+  }
+  const minimum = params.minBuildAttestations ?? 1
+  if (!Number.isSafeInteger(minimum) || minimum < 1) {
+    throw new Error('REGISTRY_MIN_BUILD_ATTESTATIONS_INVALID: minBuildAttestations must be an integer >= 1')
+  }
+  const trustedBuilders = new Set(params.trustedBuilders)
+  const trustedAuditors = new Set(params.trustedAuditors ?? [])
+  const revokers = new Set([...trustedBuilders, ...trustedAuditors])
+
+  const candidates: ParsedClaimFact[] = []
   const auditClaims: ParsedAuditFact[] = []
-  const buildSigners = new Set<string>()
   const auditSigners = new Set<string>()
   let revokedBy: string | null = null
 
   for (const fact of params.facts) {
+    if (fact.target.kind !== 'log' || fact.target.logId !== params.logId) continue
     for (const c of extractClaimAssertions(fact)) {
-      if (c.kind !== 'build' || c.outputRoot !== params.pkgRef) continue
-      if (params.trustedBuilders !== undefined && !params.trustedBuilders.includes(c.signerHex)) continue
-      buildClaims.push(c)
-      buildSigners.add(c.signerHex)
+      if (c.kind !== 'build' || c.derivationHash !== params.drvRef) continue
+      if (!trustedBuilders.has(c.signerHex)) continue
+      candidates.push(c)
     }
     for (const a of extractAuditAssertions(fact)) {
       if (a.outputRoot !== params.pkgRef) continue
-      if (params.trustedAuditors !== undefined && !params.trustedAuditors.includes(a.signerHex)) continue
-      auditClaims.push(a)
+      if (a.derivationHash !== null && a.derivationHash !== params.drvRef) continue
       if (a.verdict === 'revoked') {
-        revokedBy = a.signerHex
+        if (!revokers.has(a.signerHex)) continue
+        auditClaims.push(a)
+        revokedBy ??= a.signerHex
       } else {
+        if (!trustedAuditors.has(a.signerHex)) continue
+        auditClaims.push(a)
         auditSigners.add(a.signerHex)
       }
     }
   }
 
-  const meetsBuilds = params.minBuildAttestations === undefined || buildSigners.size >= params.minBuildAttestations
+  const outputsBySigner = new Map<string, Set<string>>()
+  for (const c of candidates) {
+    let outputs = outputsBySigner.get(c.signerHex)
+    if (outputs === undefined) outputsBySigner.set(c.signerHex, outputs = new Set())
+    outputs.add(c.outputRoot)
+  }
+  const equivocators = new Set<string>()
+  for (const [signer, outputs] of outputsBySigner) if (outputs.size > 1) equivocators.add(signer)
+  const buildClaims = candidates.filter(c => c.outputRoot === params.pkgRef && !equivocators.has(c.signerHex))
+  const buildSigners = new Set(buildClaims.map(c => c.signerHex))
+
+  const meetsBuilds = buildSigners.size >= minimum
   const meetsAudit = params.requireAudit !== true || auditSigners.size >= 1
   return {
     ok: revokedBy === null && meetsBuilds && meetsAudit,
@@ -353,5 +392,6 @@ export function verifyRegistryClaimFacts(params: {
     auditClaims,
     buildSigners: [...buildSigners].sort(),
     auditSigners: [...auditSigners].sort(),
+    equivocators: [...equivocators].sort(),
   }
 }

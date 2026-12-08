@@ -198,4 +198,79 @@ describe('Phase 3: Unified chronolog-drv/v2 & first-class SignedFact claims/chal
     expect(challenges[0]?.stepIndex).toBe(128)
     expect(challenges[0]?.signerHex).toBe(s2.hex)
   })
+
+  it('drops claims whose references are not canonical sha256 refs', () => {
+    const signer = makeSigner(5)
+    const good = 'ab12'.repeat(16)
+    const sign = (derivationHash: string, outputRoot: string, stepsRef?: string) => signClaimFact({
+      target: TARGET, label: 'public', authorPublicKey: signer.pub, signingSeed: signer.seed,
+      claim: { kind: 'state', derivationHash, outputRoot, ...(stepsRef === undefined ? {} : { stepsRef }) },
+    })
+    // Bare digests and `cas:sha256-` refs are the two canonical shapes.
+    expect(extractClaimAssertions(sign(good, good))).toHaveLength(1)
+    expect(extractClaimAssertions(sign(`cas:sha256-${good}`, `cas:sha256-${good}`, `cas:sha256-${good}`))).toHaveLength(1)
+    for (const bad of ['', 'not-a-ref', good.slice(1), good.toUpperCase(), `cas:sha512-${good}`, `${good}00`, ` ${good}`]) {
+      expect(extractClaimAssertions(sign(bad, good)), `derivationHash ${JSON.stringify(bad)}`).toHaveLength(0)
+      expect(extractClaimAssertions(sign(good, bad)), `outputRoot ${JSON.stringify(bad)}`).toHaveLength(0)
+    }
+    expect(extractClaimAssertions(sign(good, good, 'steps'))).toHaveLength(0)
+  })
+
+  it('refuses every claim of a signer that equivocates on one derivation and reports it', () => {
+    const honest1 = makeSigner(11)
+    const honest2 = makeSigner(12)
+    const liar = makeSigner(13)
+    const drv: DerivationRecordV2 = {
+      format: 'chronolog-drv/v2',
+      profile: 'wasi-proc-v1',
+      fn: `cas:sha256-${'a'.repeat(64)}`,
+      inputs: [{ name: 'ram', ref: `cas:sha256-${'0'.repeat(64)}` }],
+      params: {},
+      limits: { maxMemoryBytes: 64 * 1024 * 1024, maxFuel: 10_000_000 },
+    }
+    const drvHash = computeDerivationHash(drv)
+    const goodOut = '7'.repeat(64)
+    const badOut = '8'.repeat(64)
+    const claim = (who: ReturnType<typeof makeSigner>, outputRoot: string) => signClaimFact({
+      target: TARGET, label: 'public', authorPublicKey: who.pub, signingSeed: who.seed,
+      claim: { kind: 'execution', derivationHash: drvHash, outputRoot, height: 1 },
+    })
+    const facts = [claim(honest1, goodOut), claim(liar, goodOut), claim(liar, badOut)]
+    const trusted = new Set([honest1.hex, honest2.hex, liar.hex])
+
+    // The liar's matching vote does not reach the 2-of-N quorum.
+    const quorum = evaluateClaimFacts(drv, facts, { mode: 'm-of-n', threshold: 2, trustedSigners: trusted })
+    expect(quorum.accepted).toBe(false)
+    expect(quorum.equivocators).toEqual([liar.hex])
+    // The same quorum with an honest second signer still stands, without the liar.
+    const withHonest = evaluateClaimFacts(drv, [...facts, claim(honest2, goodOut)], { mode: 'm-of-n', threshold: 2, trustedSigners: trusted })
+    expect(withHonest.accepted).toBe(true)
+    expect(withHonest.outputRoot).toBe(goodOut)
+    expect(withHonest.trustedClaimers).toEqual([honest1.hex, honest2.hex].sort())
+    expect(withHonest.equivocators).toEqual([liar.hex])
+
+    // Replay still proves the wrong output fraudulent, but the liar's correct claim never counts.
+    const replay = evaluateClaimFacts(drv, facts, { mode: 'replay' }, () => goodOut)
+    expect(replay.trustedClaimers).toEqual([honest1.hex])
+    expect(replay.equivocators).toEqual([liar.hex])
+    expect(replay.sanctions.map(s => s.revokedSignerHex)).toEqual([liar.hex])
+
+    // An honest signer repeating the same claim is not an equivocator.
+    const repeat = evaluateClaimFacts(drv, [claim(honest1, goodOut), claim(honest1, goodOut)], { mode: 'm-of-n', threshold: 1, trustedSigners: trusted })
+    expect(repeat.equivocators).toEqual([])
+    expect(repeat.accepted).toBe(true)
+  })
+
+  it('rejects a quorum threshold that is not an integer >= 1', () => {
+    const drv: DerivationRecordV2 = {
+      format: 'chronolog-drv/v2', profile: 'wasi-proc-v1', fn: `cas:sha256-${'a'.repeat(64)}`,
+      inputs: [], params: {}, limits: { maxMemoryBytes: 64 * 1024 * 1024, maxFuel: 10_000_000 },
+    }
+    const trustedSigners = new Set<string>()
+    for (const threshold of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(() => evaluateClaimFacts(drv, [], { mode: 'm-of-n', threshold, trustedSigners })).toThrow('CLAIM_POLICY_THRESHOLD_INVALID')
+      expect(() => evaluateClaimFacts(drv, [], { mode: 'spot-check', threshold, trustedSigners })).toThrow('CLAIM_POLICY_THRESHOLD_INVALID')
+    }
+    expect(evaluateClaimFacts(drv, [], { mode: 'm-of-n', threshold: 1, trustedSigners }).accepted).toBe(false)
+  })
 })

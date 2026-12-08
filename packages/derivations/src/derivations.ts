@@ -207,7 +207,19 @@ export function signChallengeFact(params: {
 
 const VALID_CLAIM_KINDS = new Set<string>(['build', 'publication', 'state', 'control', 'checkpoint', 'verify', 'execution'])
 
-/** Verify `fact` once and extract all well-formed `claim` assertions it carries. */
+/**
+ * Canonical claim reference: a lowercase SHA-256 digest, bare (derivation hashes, state, control
+ * and checkpoint roots) or as a `cas:sha256-<digest>` CAS ref (package builds). Anything else
+ * (wrong length, uppercase, other algorithms, free text) is not a root a verifier can compare.
+ */
+const CLAIM_REF_RE = /^(?:cas:sha256-)?[0-9a-f]{64}$/u
+const isClaimRef = (value: unknown): value is string => typeof value === 'string' && CLAIM_REF_RE.test(value)
+
+/**
+ * Verify `fact` once and extract all well-formed `claim` assertions it carries. A claim whose
+ * `derivationHash`, `outputRoot` or `stepsRef` is not a canonical reference (`isClaimRef`) is
+ * dropped as malformed.
+ */
 export function extractClaimAssertions(fact: SignedFact): readonly ParsedClaimFact[] {
   if (!verifySignedFact(fact)) return []
   const factId = computeFactId(fact)
@@ -219,7 +231,8 @@ export function extractClaimAssertions(fact: SignedFact): readonly ParsedClaimFa
     const [kind, derivationHash, outputRoot, height, runtime, targetIntentId, stepsRef, context] = part.tuple
     if (
       typeof kind !== 'string' || !VALID_CLAIM_KINDS.has(kind) ||
-      typeof derivationHash !== 'string' || typeof outputRoot !== 'string'
+      !isClaimRef(derivationHash) || !isClaimRef(outputRoot) ||
+      (typeof stepsRef === 'string' && !isClaimRef(stepsRef))
     ) continue
     out.push({
       factId,
@@ -329,6 +342,12 @@ export interface EvaluateClaimFactsResult {
   readonly ambiguous: boolean
   readonly outputRoot: string | null
   readonly trustedClaimers: readonly string[]
+  /**
+   * Signers who signed two different `outputRoot`s for this same derivation. Their claims count
+   * for nothing (no quorum vote, no trusted claimer, no stale-tie advantage): a signer that
+   * contradicts itself vouches for neither output. Reported so callers can act on the evidence.
+   */
+  readonly equivocators: readonly string[]
   /** Claims validly signed against a different derivationHash (e.g. pre-reordering revision); NEVER sanctioned as fraud. */
   readonly staleClaims: readonly ParsedClaimFact[]
   readonly sanctions: readonly SanctionVerdict[]
@@ -339,6 +358,8 @@ export interface EvaluateClaimFactsResult {
  * - Separates stale claims (different `derivationHash` after history reordering) from actual fraud.
  * - Rejects ambiguous quorum ties (`ambiguous: true`) instead of choosing by encounter order.
  * - Reports explicit verification `basis` (`'replay'` vs `'quorum-trust'` vs `'none'`).
+ * - Drops every claim of a signer that equivocates (two outputs for one derivation) and reports it.
+ * - Throws `CLAIM_POLICY_THRESHOLD_INVALID` for a quorum threshold that is not an integer >= 1.
  */
 export function evaluateClaimFacts(
   derivation: DerivationRecord,
@@ -347,26 +368,45 @@ export function evaluateClaimFacts(
   replayFn?: (derivation: DerivationRecord) => string,
   sanctionedSigners: ReadonlySet<string> = new Set(),
 ): EvaluateClaimFactsResult {
+  if (policy.mode !== 'replay' && !(Number.isSafeInteger(policy.threshold) && policy.threshold >= 1)) {
+    throw new Error('CLAIM_POLICY_THRESHOLD_INVALID')
+  }
   const drvHash = computeDerivationHash(derivation)
-  const matchingClaims: ParsedClaimFact[] = []
+  const allMatching: ParsedClaimFact[] = []
   const staleClaims: ParsedClaimFact[] = []
 
   for (const fact of claimFacts) {
     for (const c of extractClaimAssertions(fact)) {
       if (sanctionedSigners.has(c.signerHex)) continue
-      if (c.derivationHash === drvHash) matchingClaims.push(c)
+      if (c.derivationHash === drvHash) allMatching.push(c)
       else staleClaims.push(c)
     }
   }
+
+  // A signer that claims two different outputs for one derivation contradicts itself.
+  const outputsBySigner = new Map<string, Set<string>>()
+  for (const c of allMatching) {
+    let outputs = outputsBySigner.get(c.signerHex)
+    if (!outputs) {
+      outputs = new Set<string>()
+      outputsBySigner.set(c.signerHex, outputs)
+    }
+    outputs.add(c.outputRoot)
+  }
+  const equivocatorSet = new Set<string>()
+  for (const [signer, outputs] of outputsBySigner) if (outputs.size > 1) equivocatorSet.add(signer)
+  const equivocators = [...equivocatorSet].sort()
+  const matchingClaims = allMatching.filter(c => !equivocatorSet.has(c.signerHex))
 
   if (policy.mode === 'replay') {
     if (!replayFn) throw new Error('REPLAY_POLICY_REQUIRES_REPLAY_FN')
     const expected = replayFn(derivation)
     const sanctions: SanctionVerdict[] = []
     const matchedSigners = new Set<string>()
-    for (const c of matchingClaims) {
+    // Replay proves fraud even for an equivocating signer, but its correct claim never counts.
+    for (const c of allMatching) {
       if (c.outputRoot === expected) {
-        matchedSigners.add(c.signerHex)
+        if (!equivocatorSet.has(c.signerHex)) matchedSigners.add(c.signerHex)
       } else {
         sanctions.push({ revokedSignerHex: c.signerHex, derivationHash: drvHash, reason: 'invalid_claim_output' })
       }
@@ -377,6 +417,7 @@ export function evaluateClaimFacts(
       ambiguous: false,
       outputRoot: expected,
       trustedClaimers: [...matchedSigners].sort(),
+      equivocators,
       staleClaims,
       sanctions,
     }
@@ -405,9 +446,9 @@ export function evaluateClaimFacts(
   if (policy.mode === 'spot-check' && replayFn && qualifying.length > 0) {
     const expected = replayFn(derivation)
     const matched = new Set<string>()
-    for (const c of matchingClaims) {
+    for (const c of allMatching) {
       if (c.outputRoot === expected) {
-        if (policy.trustedSigners.has(c.signerHex)) matched.add(c.signerHex)
+        if (policy.trustedSigners.has(c.signerHex) && !equivocatorSet.has(c.signerHex)) matched.add(c.signerHex)
       } else {
         sanctions.push({ revokedSignerHex: c.signerHex, derivationHash: drvHash, reason: 'invalid_claim_output' })
       }
@@ -418,6 +459,7 @@ export function evaluateClaimFacts(
       ambiguous: false,
       outputRoot: expected,
       trustedClaimers: [...matched].sort(),
+      equivocators,
       staleClaims,
       sanctions,
     }
@@ -430,6 +472,7 @@ export function evaluateClaimFacts(
       ambiguous: hasAmbiguousTie,
       outputRoot: null,
       trustedClaimers: [],
+      equivocators,
       staleClaims,
       sanctions,
     }
@@ -442,6 +485,7 @@ export function evaluateClaimFacts(
     ambiguous: false,
     outputRoot: bestOutput,
     trustedClaimers: [...bestSigners].sort(),
+    equivocators,
     staleClaims,
     sanctions,
   }

@@ -491,13 +491,20 @@ async function cmdInit(args: readonly string[], cwd: string, out: (s: string) =>
   const targetDir = resolve(cwd, parsed.positionals[0] ?? '.')
   const projectName = parsed.values.name ?? basename(targetDir).toLowerCase().replace(/[^a-z0-9._-]+/gu, '-')
   const files = scaffoldFiles(projectName, template)
+  // Check every target before writing anything: a collision must never leave a half-written scaffold.
+  if (!parsed.values.force) {
+    const existing: string[] = []
+    for (const rel of Object.keys(files)) {
+      if (await fileExists(join(targetDir, rel))) existing.push(rel)
+    }
+    if (existing.length > 0) {
+      throw new Error(`INIT_FILE_EXISTS:${existing.join(',')} (pass --force to overwrite)`)
+    }
+  }
   await mkdir(targetDir, { recursive: true })
   const written: string[] = []
   for (const [rel, content] of Object.entries(files)) {
     const dest = join(targetDir, rel)
-    if (!parsed.values.force && (await fileExists(dest))) {
-      throw new Error(`INIT_FILE_EXISTS:${rel} (pass --force to overwrite)`)
-    }
     await mkdir(dirname(dest), { recursive: true })
     await writeFile(dest, content, 'utf8')
     written.push(rel)

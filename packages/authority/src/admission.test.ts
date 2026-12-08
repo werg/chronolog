@@ -12,10 +12,18 @@ import {
   type HostAttestationPayload,
   type AdmissionEvidence,
 } from './admission.js'
+import type { InputSettlement, SettlementOperation } from './settlement.js'
 
 const LOG_ID = 'a'.repeat(64)
 const ROOT_A = '1'.repeat(64)
 const HIST_A = '2'.repeat(64)
+
+/** A settlement that classifies each operation from a fixed table (everything else stays open). */
+function fakeSettlement(table: Readonly<Record<string, 'included' | 'excluded'>>): InputSettlement {
+  return {
+    classify: (op: SettlementOperation) => table[op.opId] ?? 'open',
+  } as unknown as InputSettlement
+}
 
 describe('@chronolog/authority admission', () => {
   it('evaluates external evidence via state-defined evaluator and enforces pinned frontier non-rewinding', async () => {
@@ -80,6 +88,47 @@ describe('@chronolog/authority admission', () => {
     expect(pinnedDecision.includedOpIds.has(opLateBackdated)).toBe(false)
     expect(pinnedDecision.excludedOpIds.has(opLateBackdated)).toBe(true)
     expect(pinnedDecision.latestCheckpoint).toBeNull()
+  })
+
+  it('applies the pinned frontier after input settlements so a settlement cannot re-include a pinned-out op', async () => {
+    const pinnedIn = 'b'.repeat(64)
+    const pinnedOut = 'c'.repeat(64)
+    const after = 'd'.repeat(64)
+    const author = 'f'.repeat(3904)
+    const ops = [
+      { opId: pinnedIn, author, authorTimestampMs: 10n, visibility: 'public' as const },
+      { opId: pinnedOut, author, authorTimestampMs: 20n, visibility: 'public' as const },
+      { opId: after, author, authorTimestampMs: 200n, visibility: 'public' as const },
+    ]
+    const pinnedFrontier = { closedThroughMs: 100n, stateRoot: ROOT_A, historyDigest: HIST_A, includedOpIds: [pinnedIn] }
+    // The settlement includes the pinned-out op and excludes the pinned-in one; the pin wins on both.
+    const settlements = new Map([['public', fakeSettlement({ [pinnedOut]: 'included', [pinnedIn]: 'excluded', [after]: 'included' })]])
+    const decision = await evaluateAdmission({
+      logId: LOG_ID, ops, evidence: [], pinnedFrontier,
+      evaluator: () => ({ settlements, closedThroughMs: 50, includedOpIds: [pinnedOut] }),
+    })
+    expect(decision.includedOpIds.has(pinnedIn)).toBe(true)
+    expect(decision.excludedOpIds.has(pinnedIn)).toBe(false)
+    expect(decision.includedOpIds.has(pinnedOut)).toBe(false)
+    expect(decision.excludedOpIds.has(pinnedOut)).toBe(true)
+    // Behind the pin nothing changes: a settled op after the closed frontier is still included.
+    expect(decision.includedOpIds.has(after)).toBe(true)
+    expect(decision.closedThroughMs).toBe(100n)
+  })
+
+  it('lets one overlapping settlement scope exclude an op that another includes, in any order', async () => {
+    const op = { opId: 'b'.repeat(64), author: 'f'.repeat(3904), authorTimestampMs: 5n, visibility: 'public' as const }
+    const accepts = fakeSettlement({ [op.opId]: 'included' })
+    const rejects = fakeSettlement({ [op.opId]: 'excluded' })
+    for (const order of [[accepts, rejects], [rejects, accepts]] as const) {
+      const settlements = new Map(order.map((s, i) => [`scope-${i}`, s] as const))
+      const decision = await evaluateAdmission({
+        logId: LOG_ID, ops: [op], evidence: [],
+        evaluator: () => ({ settlements, closedThroughMs: 10 }),
+      })
+      expect(decision.excludedOpIds.has(op.opId)).toBe(true)
+      expect(decision.includedOpIds.has(op.opId)).toBe(false)
+    }
   })
 
   it('signs and verifies host attestations bound to a log and an expiry (chronolog/host-attestation/v2)', async () => {

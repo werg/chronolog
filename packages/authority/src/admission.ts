@@ -248,7 +248,45 @@ export async function evaluateAdmission(options: {
       ? options.evidence[raw.latestCheckpointIndex]!
       : raw?.latestCheckpointIndex === null ? null : (verifiedEvidence.length > 0 ? verifiedEvidence[verifiedEvidence.length - 1]! : null)
 
-  // Always honor a locally pinned frontier (surgical descent / non-rewinding checkpoint)
+  // An excluded fact cannot also enter the finalized view.
+  for (const id of excludedOpIds) includedOpIds.delete(id)
+
+  const settlements = raw?.settlements
+  const hasSettlement = settlements !== undefined && settlements.size > 0
+
+  // A policy closes only the facts in its scope. A blind-readable public checkpoint cannot
+  // attest or exclude private histories its signers may not possess; explicit local pins below can.
+  // When input settlement is active, each scope classifies only its own in-scope operations: a
+  // fact outside every settled scope (or not yet settled in its own) stays open, never closed by
+  // another scope's window.
+  if (closedThroughMs !== null && !hasSettlement) {
+    for (const op of options.policyOps ?? options.ops) {
+      if (op.authorTimestampMs <= closedThroughMs && !includedOpIds.has(op.opId)) {
+        excludedOpIds.add(op.opId)
+      }
+    }
+  }
+
+  // Overlapping scopes (for example `log` and a topic partition) must all accept an operation: one
+  // scope's exclusion is final and no other scope can re-include it, whatever the iteration order.
+  if (hasSettlement) {
+    const active = [...settlements.values()]
+    for (const op of options.ops as readonly SettlementOperation[]) {
+      let included = false
+      let excluded = false
+      for (const settlement of active) {
+        const status = settlement.classify(op)
+        if (status === 'excluded') { excluded = true; break }
+        if (status === 'included') included = true
+      }
+      if (excluded) { excludedOpIds.add(op.opId); includedOpIds.delete(op.opId) }
+      else if (included) { includedOpIds.add(op.opId); excludedOpIds.delete(op.opId) }
+    }
+  }
+
+  // The locally pinned frontier is applied last (surgical, non-rewinding descent): it is the
+  // verifier's own explicit decision, so neither evidence, a policy window nor any settlement can
+  // re-include an operation it closed out or un-include one it pinned.
   if (options.pinnedFrontier !== undefined && options.pinnedFrontier !== null) {
     const pf = options.pinnedFrontier
     const pinnedIds = new Set(pf.includedOpIds)
@@ -267,32 +305,6 @@ export async function evaluateAdmission(options: {
     }
   }
 
-  // An excluded fact cannot also enter the finalized view.
-  for (const id of excludedOpIds) includedOpIds.delete(id)
-
-  const settlements = raw?.settlements
-  const hasSettlement = settlements !== undefined && settlements.size > 0
-
-  // A policy closes only the facts in its scope. A blind-readable public checkpoint cannot
-  // attest or exclude private histories its signers may not possess; explicit local pins above can.
-  // When input settlement is active, each scope classifies only its own in-scope operations.
-  if (closedThroughMs !== null && !hasSettlement) {
-    for (const op of options.policyOps ?? options.ops) {
-      if (op.authorTimestampMs <= closedThroughMs && !includedOpIds.has(op.opId)) {
-        excludedOpIds.add(op.opId)
-      }
-    }
-  }
-
-  if (settlements !== undefined && settlements.size > 0) {
-    for (const active of settlements.values()) {
-      for (const op of options.ops as readonly SettlementOperation[]) {
-        const status = active.classify(op)
-        if (status === 'included') { includedOpIds.add(op.opId); excludedOpIds.delete(op.opId) }
-        if (status === 'excluded') { excludedOpIds.add(op.opId); includedOpIds.delete(op.opId) }
-      }
-    }
-  }
   return {
     ...(settlements === undefined || settlements.size === 0 ? {} : { settlements }),
     closedThroughMs,
