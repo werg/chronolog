@@ -110,7 +110,9 @@ export interface MerklePageFileOptions {
  * - Every interior node stores explicit child links in CAS so `cas.reachable([root])` covers the full file
  * - Unchanged pages stay untouched; `commit()` writes only dirty pages + O(log_64 N) interior nodes
  * - Sparse holes and truncated tail regions deterministically read as zeros
- * - Enforces explicit Flow-Rule read scoping via `createScopedCas` (never unscoped `readPartition: 'any'`)
+ * - Reads only the partitions it is given (`allowedReadPartitions`; by default its own and public).
+ *   This is partition hygiene, not isolation between logs: that comes from the log-scoped CAS the
+ *   caller passes in
  */
 export class MerklePageFile {
   readonly #baseCas: ContentAddressedStore
