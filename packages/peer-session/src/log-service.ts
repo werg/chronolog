@@ -26,6 +26,7 @@ export {
   confirmBadNotice,
   createLog,
   createLogIdentity,
+  familyRootOf,
   publishCheckpointClaim,
   removeMemberAndRotateGroup,
   reportBadNotice,

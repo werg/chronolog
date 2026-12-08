@@ -425,9 +425,22 @@ export async function encryptFactForGroup(params: {
   return { ...unsigned, authorSignature: signMLDSA65Sync(params.authorSigningSeed, outer) }
 }
 
-function targetMatchesLog(target: FactTarget, logId: string): boolean {
-  if (target.kind === 'log' || target.kind === 'lineage') return target.logId === logId
-  return target.rootLogId === logId
+/**
+ * The fork family a log belongs to (REDESIGN §8.5): the root log a copy descends from, or the log
+ * itself when it is no copy. A `family`-targeted command fact is valid in every log of the family.
+ */
+export function familyRootOf(genesis: Pick<DomainLogGenesis, 'logId' | 'origin'>): string {
+  return genesis.origin?.familyRootLogId ?? genesis.origin?.parentLogId ?? genesis.logId
+}
+
+/**
+ * Whether a fact's target admits it to this log: its own log, its lineage (this log or the log it
+ * was copied from) or its family. Authority facts are always `log`-targeted (`authorityFactTargetOk`).
+ */
+function targetMatchesLog(target: FactTarget, genesis: Pick<DomainLogGenesis, 'logId' | 'origin'>): boolean {
+  if (target.kind === 'log') return target.logId === genesis.logId
+  if (target.kind === 'lineage') return target.logId === genesis.logId || target.logId === genesis.origin?.parentLogId
+  return target.rootLogId === familyRootOf(genesis)
 }
 
 export async function decryptFactFromGroup(
@@ -577,6 +590,8 @@ export interface DomainSpec {
 
 export interface ForkOriginMetadata {
   readonly parentLogId: string
+  /** The root of the fork family (`familyRootOf` of the parent); absent when the parent is the root. */
+  readonly familyRootLogId?: string
   readonly parentHeight: number
   readonly bootstrapDerivationHash: string
   readonly forkMode: 'full-history' | 'clean-fork'
@@ -2377,7 +2392,7 @@ export class LogService {
     let hiddenPseudonym: string | null = null
 
     if (params.publicFact !== undefined) {
-      if (!targetMatchesLog(params.publicFact.target, logId)) {
+      if (!targetMatchesLog(params.publicFact.target, log.genesis)) {
         return { ok: false, code: 'UNAUTHORIZED', reason: 'SignedFact target does not match this log' }
       }
       if (!verifySignedFact(params.publicFact)) {
@@ -2390,7 +2405,7 @@ export class LogService {
       outerNoticeHeader = params.publicFact.outerNoticeHeader
     } else if (params.encryptedEnvelope !== undefined) {
       const env = params.encryptedEnvelope
-      if (!targetMatchesLog(env.target, logId)) {
+      if (!targetMatchesLog(env.target, log.genesis)) {
         return { ok: false, code: 'UNAUTHORIZED', reason: 'EncryptedFactEnvelope target does not match this log' }
       }
       label = env.label
@@ -4881,6 +4896,70 @@ export class LogSession {
     return out
   }
 
+  /**
+   * The settled command facts of a public domain that target this log's fork family (REDESIGN §8.5),
+   * in settled order and exactly as their authors signed them: what another log of the family imports
+   * (`importFamilyFacts`) to follow this log or to merge from it. Facts this device verified on pull.
+   */
+  familyFacts(
+    domain: string,
+    { after, limit = 100 }: { readonly after?: { readonly height: number; readonly position: number }; readonly limit?: number } = {},
+  ): readonly { readonly height: number; readonly position: number; readonly factId: string; readonly fact: SignedFact }[] {
+    const spec = this.#domainSpecs.get(domain)
+    if (spec === undefined) throw new Error(`SESSION_UNKNOWN_DOMAIN:${domain}`)
+    if (spec.label !== 'public') throw new Error(`FAMILY_IMPORT_PRIVATE_DOMAIN:${domain}`)
+    const history = this.#settledHistory.get(domain) ?? []
+    const out: { height: number; position: number; factId: string; fact: SignedFact }[] = []
+    for (const rec of history) {
+      if (out.length >= limit) break
+      if (after !== undefined && (rec.height < after.height || (rec.height === after.height && rec.position <= after.position))) continue
+      if (rec.fact.target.kind !== 'family') continue
+      out.push({ height: rec.height, position: rec.position, factId: rec.factId, fact: rec.fact })
+    }
+    return out
+  }
+
+  /**
+   * Admit command facts of another log of this log's fork family, with their original signatures
+   * (a union merge, REDESIGN §8.5): following a parent, or merging from a copy. The facts keep their
+   * authors and author times; this log's rules alone decide each one, as for a write of its own, so
+   * an author this log does not let write is refused. Only `family`-targeted public command facts
+   * of this family qualify. A fact this log already holds is admitted once (`known`).
+   */
+  async importFamilyFacts(
+    domain: string,
+    facts: readonly SignedFact[],
+  ): Promise<readonly ({ readonly factId: string; readonly ok: true; readonly known: boolean } | { readonly factId: string; readonly ok: false; readonly code: string; readonly reason: string })[]> {
+    if (!this.host) throw new Error('SESSION_NO_HOST')
+    const spec = this.#domainSpecs.get(domain)
+    if (spec === undefined) throw new Error(`SESSION_UNKNOWN_DOMAIN:${domain}`)
+    if (spec.label !== 'public') throw new Error(`FAMILY_IMPORT_PRIVATE_DOMAIN:${domain}`)
+    const root = familyRootOf(await this.#logGenesis())
+    const known = this.#knownFacts.get(domain)
+    const results: ({ factId: string; ok: true; known: boolean } | { factId: string; ok: false; code: string; reason: string })[] = []
+    const submit: { index: number; fact: SignedFact }[] = []
+    for (const fact of facts) {
+      const factId = computeFactId(fact)
+      const refuse = (code: string, reason: string) => results.push({ factId, ok: false, code, reason })
+      if (fact.target.kind !== 'family' || fact.target.rootLogId !== root) refuse('FAMILY_IMPORT_TARGET', 'the fact does not target this log\'s fork family')
+      else if (fact.label !== 'public') refuse('FAMILY_IMPORT_LABEL', 'only public facts are imported')
+      else if (fact.parts.some(part => part.kind !== 'command')) refuse('FAMILY_IMPORT_PARTS', 'only command facts are imported')
+      else if (!verifySignedFact(fact)) refuse('INVALID_SIGNATURE', 'the fact\'s signature does not verify')
+      else if (known?.has(factId)) results.push({ factId, ok: true, known: true })
+      else { submit.push({ index: results.length, fact }); results.push({ factId, ok: true, known: false }) }
+    }
+    if (submit.length > 0) {
+      const settled = await this.host.submitEntries(this.logId, { domain, items: submit.map(s => ({ publicFact: s.fact })) })
+      settled.forEach((res, i) => {
+        if (res.ok) return
+        const at = submit[i]!.index
+        results[at] = { factId: results[at]!.factId, ok: false, code: res.code, reason: 'reason' in res ? res.reason : res.code }
+      })
+      await this.syncWithHost()
+    }
+    return results
+  }
+
   #describeSettled(domain: string, history: readonly SettledCommandRecord[], i: number): SettledCommand {
     const rec = history[i]!
     const engine = this.#settledEngines.get(domain)
@@ -5885,6 +5964,17 @@ export class LogSession {
     }
   }
 
+  /** For a copy of this log: the family root, when this log is itself a copy (else the copy's parent is the root). */
+  async #familyRootIfCopy(): Promise<{ readonly familyRootLogId?: string }> {
+    const root = familyRootOf(await this.#logGenesis())
+    return root === this.logId ? {} : { familyRootLogId: root }
+  }
+
+  /** The fork family this log belongs to (`familyRootOf` its genesis). */
+  async familyRootLogId(): Promise<string> {
+    return familyRootOf(await this.#logGenesis())
+  }
+
   /** Sign a service request as this session's principal. */
   #genesis: DomainLogGenesis | null = null
 
@@ -6444,11 +6534,11 @@ export class LogSession {
     const known = this.#knownFacts.get(domain)!
     let fact: SignedFact | null = null
     if (entry.publicFact !== undefined) {
-      if (!targetMatchesLog(entry.publicFact.target, this.logId) || !verifySignedFact(entry.publicFact)) return 'invalid'
+      if (!targetMatchesLog(entry.publicFact.target, this.#genesis ?? { logId: this.logId }) || !verifySignedFact(entry.publicFact)) return 'invalid'
       fact = entry.publicFact
     } else if (entry.encryptedEnvelope !== undefined) {
       const env = entry.encryptedEnvelope
-      if (!targetMatchesLog(env.target, this.logId)) return 'invalid'
+      if (!targetMatchesLog(env.target, this.#genesis ?? { logId: this.logId })) return 'invalid'
       const key = await this.#obtainGroupKey(env.label, env.epoch)
       // No key for it yet: the caller keeps its place and reads it again once a key arrives
       if (key === null) return 'locked'
@@ -7282,6 +7372,7 @@ export class LogSession {
         domains: [...this.#domainSpecs.values()],
         origin: {
           parentLogId: this.logId,
+          ...(await this.#familyRootIfCopy()),
           parentHeight,
           bootstrapDerivationHash,
           forkMode,

@@ -16,13 +16,14 @@ import type { ApplicationContent, ContentGetOptions } from './content.js'
 import type { casMirrorContentSource as casMirrorContentSourceFn } from './content-mirror.js'
 import { isPrivateContentReference, type BlobReference, type ContentPutInput, type ContentPutOptions } from './content-bytes.js'
 import type { CasMirrorClient } from './cas-mirror.js'
-import { effectiveRole, groupAdmits, inviteAccountDigest, inviteIdOf, signInviteRedeem, type GroupPolicy, type BranchPolicy, type AdmissionMode, type AuthorityAssertion, type AuthorityRole, type InviteRegister, type JoinRequest, type ReleaseFile, type ReleaseRegister } from './datalog-authority.js'
+import { effectiveRole, groupAdmits, inviteAccountDigest, inviteIdOf, signInviteRedeem, type GroupPolicy, type BranchPolicy, type AdmissionMode, type ApprovalScope, type AuthorityAssertion, type AuthorityRole, type InviteRegister, type JoinRequest, type ReleaseFile, type ReleaseRegister } from './datalog-authority.js'
 import { createLogApplicationEffects } from './effect-release.js'
 import { createEffectDeliverySupervisor, type EffectSink } from './effect-delivery.js'
 import { createLiveRuntime, type LiveRuntime, type LiveRuntimeOptions } from './live-runtime.js'
 import {
   LOG_CHANGED_SIGNAL,
   LogSession,
+  familyRootOf,
   createPseudonym,
   generateEpochKey,
   groupEpoch,
@@ -35,6 +36,7 @@ import {
   type LogServiceApi,
   type SettledCommand,
 } from './log-session.js'
+import type { SignedFact } from '@chronolog/kernel'
 
 export interface LogMember {
   readonly principalHex: string
@@ -105,6 +107,12 @@ export interface LogSubmission {
    */
   readonly operationId?: string
   readonly authorTimeMs?: number
+  /**
+   * `family`: the write is valid in every log of this log's fork family (REDESIGN §8.5), so copies
+   * that follow this log, or this log's parent merging from it, can admit it with its signature.
+   * Only on public domains. Defaults to this log alone.
+   */
+  readonly target?: 'log' | 'family'
 }
 
 /** A state of the application: `digest` changes whenever any topic state does. */
@@ -287,6 +295,11 @@ export interface OpenLogApplicationOptions {
   readonly now?: () => number
   /** Follow a handed-over log to its new service (see `LogSessionOptions.resolveService`). */
   readonly resolveService?: (endpoint: string) => LogServiceApi
+  /**
+   * Where writes go by default (`LogSubmission.target`): `family` writes every public-domain
+   * command so the log's copies can follow it and merge back (private domains stay `log`).
+   */
+  readonly writeTarget?: 'log' | 'family'
 }
 
 const outcomeOf = (opId: string, revision: LogRevision, outcomes: readonly CommandOutcomeRecord[]): LogMaterialized => {
@@ -362,6 +375,7 @@ export class LogApplicationSession {
   #syncError: string | null = null
   #closed = false
   readonly #intervalMs: number
+  readonly #writeTarget: 'log' | 'family'
   readonly #unsubscribe: () => void
   readonly content: LogContent
   readonly #contentStore: ApplicationContent
@@ -441,6 +455,7 @@ export class LogApplicationSession {
     this.cas = cas
     this.#sandbox = sandbox
     this.#intervalMs = options.syncIntervalMs ?? 2_000
+    this.#writeTarget = options.writeTarget ?? 'log'
     this.#store = options.store
     this.#unsubscribe = session.onChange((domains, source) => {
       const topics = new Set<string>()
@@ -628,9 +643,19 @@ export class LogApplicationSession {
     const commandOf = commandOfUpdate
     // In the service's time, so writes from devices with wrong clocks still order as they happened
     const authorTimeMs = submission.authorTimeMs ?? this.session.serviceNowMs()
+    let target: { readonly kind: 'family'; readonly rootLogId: string } | undefined
+    const publicDomain = this.genesis.domains.find(d => d.domain === domain)?.label === 'public'
+    if (submission.target === 'family' && !publicDomain) {
+      throw Object.assign(new Error(`FAMILY_WRITE_PRIVATE:${first.topic}`), { code: 'FAMILY_WRITE_PRIVATE' })
+    }
+    // A session that writes to its family by default keeps private domains to this log
+    if ((submission.target ?? this.#writeTarget) === 'family' && publicDomain) {
+      target = { kind: 'family', rootLogId: familyRootOf(this.genesis) }
+    }
     const authored = await this.session.authorCommand({
       domain,
       topic: first.topic,
+      ...(target !== undefined ? { target } : {}),
       command: commandOf(first),
       input: first.input,
       authorTimeMs,
@@ -687,8 +712,12 @@ export class LogApplicationSession {
   }
 
   /** A single-topic write: the reducer gets `input` as `tx.payload`, `command` as `tx.intent`. */
-  write(topic: string, command: string, input: unknown, options: { readonly operationId?: string } = {}): Promise<LogOperation> {
-    return this.submit({ updates: [{ topic, command, input }], ...(options.operationId !== undefined ? { operationId: options.operationId } : {}) })
+  write(topic: string, command: string, input: unknown, options: { readonly operationId?: string; readonly target?: 'log' | 'family' } = {}): Promise<LogOperation> {
+    return this.submit({
+      updates: [{ topic, command, input }],
+      ...(options.operationId !== undefined ? { operationId: options.operationId } : {}),
+      ...(options.target !== undefined ? { target: options.target } : {}),
+    })
   }
 
   #operationKey(operationId: string): string {
@@ -1040,6 +1069,16 @@ export class LogApplicationSession {
   }
 
   /** The role the owner account's signed-in devices get. */
+  /** Whom approval mode holds back: accounts the log does not name (default), or every account. */
+  get approvalScope(): ApprovalScope {
+    return this.session.authority?.latest().registers.approvalScope ?? 'unnamed'
+  }
+
+  /** Hold every account back while approval is required (`every`), or only unnamed ones (`unnamed`). */
+  async setApprovalScope(scope: ApprovalScope): Promise<void> {
+    await this.#authority([{ relation: 'approval_scope', scope }])
+  }
+
   get ownerGrant(): AuthorityRole {
     return this.session.authority?.latest().registers.ownerGrant ?? 'owner'
   }
@@ -1324,6 +1363,58 @@ export class LogApplicationSession {
     this.session.setOnline(online)
     this.#emitStatus()
     if (online) this.#kick(0)
+  }
+
+  /** The root log of this log's fork family (itself unless it is a copy). */
+  get familyRootLogId(): string {
+    return familyRootOf(this.genesis)
+  }
+
+  /**
+   * Family-targeted command facts this device holds settled, across the public domains, exactly as
+   * signed: what a copy following this log, or a parent merging from it, imports. `after` is the
+   * per-domain place a previous call returned (`next`).
+   */
+  familyFacts(after: Readonly<Record<string, { readonly height: number; readonly position: number }>> = {}, limit = 256): {
+    readonly facts: readonly { readonly domain: string; readonly factId: string; readonly fact: SignedFact }[]
+    readonly next: Readonly<Record<string, { readonly height: number; readonly position: number }>>
+  } {
+    const facts: { domain: string; factId: string; fact: SignedFact }[] = []
+    const next: Record<string, { height: number; position: number }> = { ...after }
+    for (const { domain, label } of this.genesis.domains) {
+      if (label !== 'public') continue
+      const page = this.session.familyFacts(domain, { ...(after[domain] !== undefined ? { after: after[domain] } : {}), limit })
+      for (const f of page) {
+        facts.push({ domain, factId: f.factId, fact: f.fact })
+        next[domain] = { height: f.height, position: f.position }
+      }
+    }
+    return { facts, next }
+  }
+
+  /**
+   * Admit another family log's command facts with their original signatures (following a parent,
+   * merging from a copy): each under this log's own rules, so an author it does not let write is
+   * refused. Facts are grouped by the domain of their topic here.
+   */
+  async importFamilyFacts(facts: readonly SignedFact[]): Promise<readonly { readonly factId: string; readonly ok: boolean; readonly known?: boolean; readonly code?: string; readonly reason?: string }[]> {
+    if (this.#closed) throw new Error('SESSION_CLOSED')
+    const byDomain = new Map<string, { index: number; fact: SignedFact }[]>()
+    const results = Array.from<unknown, { factId: string; ok: boolean; known?: boolean; code?: string; reason?: string }>(facts, () => ({ factId: '', ok: false }))
+    facts.forEach((fact, index) => {
+      const part = fact.parts[0]
+      const domain = part?.kind === 'command' ? this.session.domainOfTopic(part.topic) : undefined
+      if (domain === undefined) { results[index] = { factId: '', ok: false, code: 'FAMILY_IMPORT_TOPIC', reason: 'no domain of this log has the fact\'s topic' }; return }
+      const list = byDomain.get(domain) ?? []
+      list.push({ index, fact })
+      byDomain.set(domain, list)
+    })
+    for (const [domain, list] of byDomain) {
+      const out = await this.session.importFamilyFacts(domain, list.map(l => l.fact))
+      out.forEach((res, i) => { results[list[i]!.index] = { ...res } })
+    }
+    await this.sync()
+    return results
   }
 
   /** Sync with the log service now (pushes the outbox, pulls the authority and every domain). */
