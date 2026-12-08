@@ -99,6 +99,10 @@ import {
   evaluateAuthority,
   signHostRequest,
   signJoinAttestation,
+  canonicalOrgGroups,
+  validOrgGroups,
+  MAX_ATTESTED_GROUPS,
+  type JoinAttestation,
   verifyHostRequestSignature,
   genesisLogId,
   verifyImportCut,
@@ -2159,17 +2163,27 @@ export class LogService {
    */
   issueJoinAttestation(
     logId: string,
-    params: { readonly deviceHex: string; readonly accountId: string; readonly issuedAtMs: number; readonly ttlMs?: number },
-  ): { readonly issuerHex: string; readonly issuedAtMs: number; readonly expiresAtMs: number; readonly signatureHex: string } {
+    params: {
+      readonly deviceHex: string
+      readonly accountId: string
+      readonly issuedAtMs: number
+      readonly ttlMs?: number
+      /** Organization groups the host verified the account belongs to (the log's `org_group_role` rules read them). */
+      readonly groups?: readonly string[]
+    },
+  ): JoinAttestation {
     const expiresAtMs = params.issuedAtMs + (params.ttlMs ?? 600_000)
+    const groups = canonicalOrgGroups(params.groups ?? [])
+    if (!validOrgGroups(groups)) throw new Error(`JOIN_ATTESTATION_GROUPS: at most ${MAX_ATTESTED_GROUPS} groups named <kind>:<name>`)
     const signatureHex = signJoinAttestation(this.identity.signingSeed, {
       logId,
       deviceHex: params.deviceHex,
       accountId: params.accountId,
       issuedAtMs: params.issuedAtMs,
       expiresAtMs,
+      groups,
     })
-    return { issuerHex: this.identity.publicKeyHex, issuedAtMs: params.issuedAtMs, expiresAtMs, signatureHex }
+    return { issuerHex: this.identity.publicKeyHex, issuedAtMs: params.issuedAtMs, expiresAtMs, signatureHex, ...(groups.length > 0 ? { groups } : {}) }
   }
 
   /**
@@ -5904,7 +5918,7 @@ export class LogSession {
     | {
         readonly invite: { readonly inviteId: string; readonly signatureHex: string }
         readonly accountId?: string
-        readonly attestation?: { readonly issuerHex: string; readonly issuedAtMs: number; readonly expiresAtMs: number; readonly signatureHex: string }
+        readonly attestation?: JoinAttestation
       }
     /** Join an open log with one of its open roles. */
     | { readonly openRole: AuthorityRole }
@@ -5920,13 +5934,14 @@ export class LogSession {
       author: this.identity,
       authorTimeMs: this.#now(),
       assertions: (() => {
-        const join = (accountId: string, attestation: { readonly issuerHex: string; readonly issuedAtMs: number; readonly expiresAtMs: number; readonly signatureHex: string }): AuthorityAssertion => ({
+        const join = (accountId: string, attestation: JoinAttestation): AuthorityAssertion => ({
           relation: 'join',
           accountId,
           issuerHex: attestation.issuerHex,
           issuedAtMs: attestation.issuedAtMs,
           expiresAtMs: attestation.expiresAtMs,
           signatureHex: attestation.signatureHex,
+          ...(attestation.groups !== undefined && attestation.groups.length > 0 ? { groups: attestation.groups } : {}),
         })
         if ('invite' in params) {
           const redeem: AuthorityAssertion = { relation: 'redeem', inviteId: params.invite.inviteId, signatureHex: params.invite.signatureHex }

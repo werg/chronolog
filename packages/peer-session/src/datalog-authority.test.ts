@@ -8,7 +8,7 @@ import {
   replayAuthority,
   signJoinAttestation,
 } from './datalog-authority.js'
-import { groupAdmits, signHostRequest } from './datalog-authority.js'
+import { effectiveRole, groupAdmits, MAX_JOIN_REQUESTS_PER_ACCOUNT, signHostRequest } from './datalog-authority.js'
 import type { AuthorityAssertion, AuthorityGenesis, HostRequestAction } from './datalog-authority.js'
 import { signFact } from '@chronolog/kernel'
 import {
@@ -625,5 +625,73 @@ describe('group policy roles', () => {
     const admits = (p: string) => groupAdmits(regs as never, genesis as never, 'g', p)
     expect(['a', 'w', 'k'].map(admits)).toEqual([true, true, true])
     expect(admits('r')).toBe(false)
+  })
+})
+
+describe('open roles, organization groups and join requests', () => {
+  const groupJoin = (s: ReturnType<typeof setup>, device: LogPrincipalIdentity, accountId: string, groups: string[], signed = groups, nowMs = 1_000) =>
+    s.submit(device, [{
+      relation: 'join', accountId, issuerHex: s.issuer.publicKeyHex, issuedAtMs: nowMs, expiresAtMs: nowMs + 60_000,
+      ...(groups.length > 0 ? { groups } : {}),
+      signatureHex: signJoinAttestation(s.issuer.signingSeed, { logId: LOG, deviceHex: device.publicKeyHex, accountId, issuedAtMs: nowMs, expiresAtMs: nowMs + 60_000, groups: signed }),
+    }], nowMs)
+
+  it('opens and closes roles after genesis on an attested log; an open join holds only while its role is open', () => {
+    const s = setup({ openRoles: [] })
+    const visitor = createLogIdentity()
+    expect(s.submit(visitor, [{ relation: 'open_join', role: 'writer' }])).toMatchObject({ ok: false, code: 'AUTHORITY_OPEN_ROLE_REJECTED' })
+    // Only an admin opens roles, and never strong ones
+    expect(s.submit(visitor, [{ relation: 'open_roles', roles: ['writer'] }]).ok).toBe(false)
+    expect(s.submit(s.owner, [{ relation: 'open_roles', roles: ['reader', 'writer'] }]).ok).toBe(true)
+    expect(s.submit(visitor, [{ relation: 'open_join', role: 'writer' }]).ok).toBe(true)
+    expect(s.can(visitor, 'write')).toBe(true)
+    expect(effectiveRole(s.regs(), s.genesis, visitor.publicKeyHex)).toBe('writer')
+    // Closing writers takes the role away; the visitor may rejoin as a reader
+    expect(s.submit(s.owner, [{ relation: 'open_roles', roles: ['reader'] }]).ok).toBe(true)
+    expect(s.can(visitor, 'read')).toBe(false)
+    expect(effectiveRole(s.regs(), s.genesis, visitor.publicKeyHex)).toBe(null)
+    expect(s.submit(visitor, [{ relation: 'open_join', role: 'reader' }]).ok).toBe(true)
+    expect([s.can(visitor, 'read'), s.can(visitor, 'write')]).toEqual([true, false])
+    // The rules and the registers agree after a replay
+    const replayed = replayAuthority(s.genesis, s.history.map(h => ({ fact: h.fact, timeMs: h.timeMs })))
+    expect(replayed.registers.openRoles).toEqual(['reader'])
+    expect(replayed.registers.openJoins.get(visitor.publicKeyHex)).toBe('reader')
+  })
+
+  it('holds open joins back as requests while the log requires approval', () => {
+    const s = setup()
+    const visitor = createLogIdentity()
+    expect(s.submit(s.owner, [{ relation: 'admission_mode', mode: 'approval' }]).ok).toBe(true)
+    expect(s.submit(visitor, [{ relation: 'open_join', role: 'writer' }]).ok).toBe(true)
+    expect(s.can(visitor, 'read')).toBe(false)
+    expect(s.regs().joinRequests.get(visitor.publicKeyHex)?.role).toBe('writer')
+  })
+
+  it('gives devices of organization group members the role the log names, only while the rule stands', () => {
+    const s = setup({ defaultSelfAdmitRole: 'reader' })
+    const [ada, bob, eve] = [createLogIdentity(), createLogIdentity(), createLogIdentity()]
+    expect(s.submit(ada, [{ relation: 'org_group_role', group: 'github-org:acme', role: 'writer' }]).ok).toBe(false)
+    expect(s.submit(s.owner, [{ relation: 'org_group_role', group: 'github-org:acme', role: 'writer' }]).ok).toBe(true)
+    expect(groupJoin(s, ada, 'gh:ada', ['github-org:acme', 'google-domain:acme.com']).ok).toBe(true)
+    expect(groupJoin(s, bob, 'gh:bob', ['github-org:other']).ok).toBe(true)
+    expect([s.can(ada, 'write'), s.can(bob, 'write'), s.can(bob, 'read')]).toEqual([true, false, true])
+    expect(effectiveRole(s.regs(), s.genesis, ada.publicKeyHex)).toBe('writer')
+    // A device cannot claim groups its attestation did not name
+    expect(groupJoin(s, eve, 'gh:eve', ['github-org:acme'], [])).toMatchObject({ ok: false, code: 'AUTHORITY_ATTESTATION_INVALID' })
+    // An explicit account role stays when stronger; removing the rule takes the group's role away
+    expect(s.submit(s.owner, [{ relation: 'org_group_role', group: 'github-org:acme', role: null }]).ok).toBe(true)
+    expect([s.can(ada, 'write'), s.can(ada, 'read')]).toEqual([false, true])
+    expect(effectiveRole(s.regs(), s.genesis, ada.publicKeyHex)).toBe('reader')
+  })
+
+  it('keeps join requests fair: one account cannot push out others', () => {
+    const s = setup()
+    expect(s.submit(s.owner, [{ relation: 'admission_mode', mode: 'approval' }]).ok).toBe(true)
+    const honest = createLogIdentity()
+    expect(groupJoin(s, honest, 'mail:honest', []).ok).toBe(true)
+    for (let i = 0; i < MAX_JOIN_REQUESTS_PER_ACCOUNT + 4; i++) expect(groupJoin(s, createLogIdentity(), 'mail:flood', []).ok).toBe(true)
+    const requests = [...s.regs().joinRequests.values()]
+    expect(requests.filter(r => r.accountId === 'mail:flood')).toHaveLength(MAX_JOIN_REQUESTS_PER_ACCOUNT)
+    expect(s.regs().joinRequests.has(honest.publicKeyHex)).toBe(true)
   })
 })

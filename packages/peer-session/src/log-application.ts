@@ -16,7 +16,7 @@ import type { ApplicationContent, ContentGetOptions } from './content.js'
 import type { casMirrorContentSource as casMirrorContentSourceFn } from './content-mirror.js'
 import { isPrivateContentReference, type BlobReference, type ContentPutInput, type ContentPutOptions } from './content-bytes.js'
 import type { CasMirrorClient } from './cas-mirror.js'
-import { effectiveRole, groupAdmits, inviteAccountDigest, inviteIdOf, signInviteRedeem, type GroupPolicy, type BranchPolicy, type AdmissionMode, type ApprovalScope, type AuthorityAssertion, type AuthorityRole, type InviteRegister, type JoinRequest, type ReleaseFile, type ReleaseRegister } from './datalog-authority.js'
+import { effectiveRole, groupAdmits, inviteAccountDigest, inviteIdOf, signInviteRedeem, type GroupPolicy, type BranchPolicy, type AdmissionMode, type ApprovalScope, type AuthorityAssertion, type AuthorityRole, type InviteRegister, type JoinAttestation, type JoinRequest, type ReleaseFile, type ReleaseRegister } from './datalog-authority.js'
 import { createLogApplicationEffects } from './effect-release.js'
 import { createEffectDeliverySupervisor, type EffectSink } from './effect-delivery.js'
 import { createLiveRuntime, type LiveRuntime, type LiveRuntimeOptions } from './live-runtime.js'
@@ -60,7 +60,7 @@ export interface LogInvitation {
 /** How a device not yet a member joins a log. */
 export type LogJoin =
   /** The page host's sign-in attestation for the device's account (attested admission). */
-  | { readonly accountId: string; readonly attestation: { readonly issuerHex: string; readonly issuedAtMs: number; readonly expiresAtMs: number; readonly signatureHex: string } }
+  | { readonly accountId: string; readonly attestation: JoinAttestation }
   /**
    * An invitation's token. An invite bound to an account (`createInvite({ accountId })`) also needs
    * the host's sign-in attestation for that account.
@@ -68,7 +68,7 @@ export type LogJoin =
   | {
       readonly inviteToken: string
       readonly accountId?: string
-      readonly attestation?: { readonly issuerHex: string; readonly issuedAtMs: number; readonly expiresAtMs: number; readonly signatureHex: string }
+      readonly attestation?: JoinAttestation
     }
   /** One of an open log's open roles. */
   | { readonly openRole: AuthorityRole }
@@ -1068,7 +1068,33 @@ export class LogApplicationSession {
     await this.#authority([{ relation: 'admission_mode', mode }])
   }
 
-  /** The role the owner account's signed-in devices get. */
+  /** Roles anyone may take by joining (`openJoin`), without an invitation or a sign-in. */
+  get openRoles(): readonly AuthorityRole[] {
+    return this.session.authority?.latest().registers.openRoles ?? []
+  }
+
+  /**
+   * Open roles to anyone, or close them (needs `admin`): `reader` and `writer` at most. Devices that
+   * joined openly lose a role once it is closed.
+   */
+  async setOpenRoles(roles: readonly AuthorityRole[]): Promise<void> {
+    await this.#authority([{ relation: 'open_roles', roles: [...new Set(roles)].sort() }])
+  }
+
+  /** The log's organization group rules: the role devices of a group's members get when they sign in. */
+  orgGroupRoles(): ReadonlyMap<string, AuthorityRole> {
+    return this.session.authority?.latest().registers.orgGroupRoles ?? new Map()
+  }
+
+  /**
+   * Give devices of organization group `group`'s members (as the page host verifies it at sign-in:
+   * `github-org:acme`, `github-team:acme/core`, `google-domain:acme.com`) a role, or `null` to remove
+   * the rule and the role it gave (needs `admin`; at most `writer`-level roles and `key-courier`).
+   */
+  async setOrgGroupRole(group: string, role: AuthorityRole | null): Promise<void> {
+    await this.#authority([{ relation: 'org_group_role', group, role }])
+  }
+
   /** Whom approval mode holds back: accounts the log does not name (default), or every account. */
   get approvalScope(): ApprovalScope {
     return this.session.authority?.latest().registers.approvalScope ?? 'unnamed'

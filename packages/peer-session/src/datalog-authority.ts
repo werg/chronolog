@@ -64,6 +64,10 @@ export function bindingProgramHash(b: Pick<BindRegister, 'module' | 'exportName'
 const isStringRecord = (v: unknown): v is Record<string, string> =>
   v !== null && typeof v === 'object' && !Array.isArray(v) && Object.values(v).every(x => typeof x === 'string')
 const STRONG_ROLES: ReadonlySet<string> = new Set(['owner', 'admin'])
+/** Roles a log may open to anyone (`open_roles`). */
+const OPEN_ROLES: ReadonlySet<string> = new Set(['reader', 'writer'])
+/** Organization group rules a log keeps at most (`org_group_role`). */
+export const MAX_ORG_GROUP_RULES = 256
 
 export type AdmissionPreset = 'attestedAdmission' | 'openAdmission'
 
@@ -92,9 +96,34 @@ export interface JoinAttestationBody {
   readonly accountId: string
   readonly issuedAtMs: number
   readonly expiresAtMs: number
+  /**
+   * Organization groups the issuer verified the account belongs to (`github-org:…`, a Google
+   * Workspace domain, …): sorted, distinct. A log's `org_group_role` rules give them roles.
+   */
+  readonly groups?: readonly string[]
 }
 
-const JOIN_ATTESTATION_DOMAIN = utf8('chronolog/join-attestation/v3:')
+/** A join attestation as a device carries it to the log (`LogService.issueJoinAttestation`). */
+export interface JoinAttestation {
+  readonly issuerHex: string
+  readonly issuedAtMs: number
+  readonly expiresAtMs: number
+  readonly signatureHex: string
+  readonly groups?: readonly string[]
+}
+
+const JOIN_ATTESTATION_DOMAIN = utf8('chronolog/join-attestation/v4:')
+/** Organization groups one attestation names at most, and the longest group name. */
+export const MAX_ATTESTED_GROUPS = 64
+const ORG_GROUP = /^[a-z][a-z0-9-]*:[^\s\0,]{1,200}$/u
+/** Org groups are `<kind>:<name>`, sorted and distinct, so the same set always signs the same. */
+export function validOrgGroups(groups: readonly string[]): boolean {
+  return groups.length <= MAX_ATTESTED_GROUPS && groups.every((g, i) => ORG_GROUP.test(g) && (i === 0 || groups[i - 1]! < g))
+}
+/** `groups` sorted and distinct, as an attestation carries them. */
+export function canonicalOrgGroups(groups: readonly string[]): string[] {
+  return [...new Set(groups)].sort()
+}
 
 function joinAttestationMessage(body: JoinAttestationBody): Uint8Array {
   const encoded = encodeKernelCbor({
@@ -103,6 +132,7 @@ function joinAttestationMessage(body: JoinAttestationBody): Uint8Array {
     account: body.accountId,
     issuedAtMs: body.issuedAtMs,
     expiresAtMs: body.expiresAtMs,
+    groups: [...(body.groups ?? [])],
   })
   const out = new Uint8Array(JOIN_ATTESTATION_DOMAIN.length + encoded.length)
   out.set(JOIN_ATTESTATION_DOMAIN, 0)
@@ -163,9 +193,22 @@ export type AuthorityAssertion =
       readonly issuedAtMs: number
       readonly expiresAtMs: number
       readonly signatureHex: string
+      /** The organization groups the attestation names (sorted, distinct). */
+      readonly groups?: readonly string[]
     }
-  /** Open admission by the signing device with one of the log's open roles. */
+  /** Join by the signing device with one of the log's open roles (`open_roles`). */
   | { readonly relation: 'open_join'; readonly role: AuthorityRole }
+  /**
+   * The roles any device may take by joining (needs `admin`): `reader` and `writer` at most. A
+   * device that joined openly holds its role only while that role stays open.
+   */
+  | { readonly relation: 'open_roles'; readonly roles: readonly AuthorityRole[] }
+  /**
+   * The role devices of accounts in organization group `group` get when they join with an
+   * attestation naming the group (needs `admin`; `admin` and `owner` are never given this way).
+   * `null` removes the rule, and with it the role it gave.
+   */
+  | { readonly relation: 'org_group_role'; readonly group: string; readonly role: AuthorityRole | null }
   /**
    * An invitation (needs `admit`; `admin` for strong roles): whoever holds the secret seed of
    * `publicKeyHex` admits up to `maxUses` devices with `role` until `expiresAtMs` (authority time).
@@ -302,11 +345,42 @@ export interface JoinRequest {
   readonly accountId?: string
   readonly inviteId?: string
   readonly role?: AuthorityRole
+  /** The organization groups the device's attestation named, for whoever approves it. */
+  readonly groups?: readonly string[]
   readonly requestedAtMs: number
 }
 
-/** Join requests a log keeps at most (the oldest give way). */
+/**
+ * Join requests a log keeps at most. Over it, the requester holding the most requests (an account,
+ * an invite, or every open join together) gives up its oldest, so a flood from one never pushes
+ * out another's.
+ */
 export const MAX_JOIN_REQUESTS = 256
+/** Pending requests one account keeps at most (its oldest give way): one person signing in on several devices. */
+export const MAX_JOIN_REQUESTS_PER_ACCOUNT = 8
+
+const requesterOf = (r: JoinRequest): string =>
+  r.accountId !== undefined ? `account:${r.accountId}` : r.inviteId !== undefined ? `invite:${r.inviteId}` : 'open'
+
+/** Queue `device`'s join request (replacing an earlier one), within the per-account and per-log bounds. */
+function queueJoinRequest(requests: Map<string, JoinRequest>, device: string, request: JoinRequest): void {
+  requests.delete(device)
+  requests.set(device, request)
+  if (request.accountId !== undefined) {
+    const key = requesterOf(request)
+    const mine = [...requests].filter(([, r]) => requesterOf(r) === key)
+    for (const [d] of mine.slice(0, Math.max(0, mine.length - MAX_JOIN_REQUESTS_PER_ACCOUNT))) requests.delete(d)
+  }
+  while (requests.size > MAX_JOIN_REQUESTS) {
+    // Requests are in arrival order: the first requester to reach the top count has the oldest request among them
+    const counts = new Map<string, number>()
+    for (const r of requests.values()) counts.set(requesterOf(r), (counts.get(requesterOf(r)) ?? 0) + 1)
+    const top = Math.max(...counts.values())
+    for (const [d, r] of requests) {
+      if (counts.get(requesterOf(r)) === top) { requests.delete(d); break }
+    }
+  }
+}
 
 function assertionToPart(a: AuthorityAssertion): FactPart {
   switch (a.relation) {
@@ -320,10 +394,14 @@ function assertionToPart(a: AuthorityAssertion): FactPart {
       return {
         kind: 'assertion',
         relation: 'join',
-        tuple: [a.accountId, a.issuerHex, a.issuedAtMs, a.expiresAtMs, a.signatureHex],
+        tuple: [a.accountId, a.issuerHex, a.issuedAtMs, a.expiresAtMs, a.signatureHex, (a.groups ?? []).join(',')],
       }
     case 'open_join':
       return { kind: 'assertion', relation: 'open_join', tuple: [a.role] }
+    case 'open_roles':
+      return { kind: 'assertion', relation: 'open_roles', tuple: [[...a.roles].sort().join(',')] }
+    case 'org_group_role':
+      return { kind: 'assertion', relation: 'org_group_role', tuple: [a.group, a.role ?? ''] }
     case 'invite':
       return { kind: 'assertion', relation: 'invite', tuple: [a.publicKeyHex, a.role, a.maxUses, a.expiresAtMs, ...(a.accountDigest !== undefined ? [a.accountDigest] : [])] }
     case 'revoke_invite':
@@ -465,8 +543,10 @@ export function partToAssertion(part: FactPart): AuthorityAssertion | null {
     case 'account_role':
       if (t.length !== 2 || !isStr(t[0]) || !isRole(t[1])) return null
       return { relation: 'account_role', accountId: t[0], role: t[1] }
-    case 'join':
-      if (t.length !== 5 || !isStr(t[0]) || !isStr(t[1]) || !isInt(t[2]) || !isInt(t[3]) || !isStr(t[4])) return null
+    case 'join': {
+      if (t.length !== 6 || !isStr(t[0]) || !isStr(t[1]) || !isInt(t[2]) || !isInt(t[3]) || !isStr(t[4]) || typeof t[5] !== 'string') return null
+      const groups = t[5] === '' ? [] : t[5].split(',')
+      if (!validOrgGroups(groups)) return null
       return {
         relation: 'join',
         accountId: t[0],
@@ -474,10 +554,21 @@ export function partToAssertion(part: FactPart): AuthorityAssertion | null {
         issuedAtMs: t[2],
         expiresAtMs: t[3],
         signatureHex: t[4],
+        ...(groups.length > 0 ? { groups } : {}),
       }
+    }
     case 'open_join':
       if (t.length !== 1 || !isRole(t[0])) return null
       return { relation: 'open_join', role: t[0] }
+    case 'open_roles': {
+      if (t.length !== 1 || typeof t[0] !== 'string') return null
+      const roles = t[0] === '' ? [] : t[0].split(',')
+      if (!roles.every((r, i) => OPEN_ROLES.has(r) && (i === 0 || roles[i - 1]! < r))) return null
+      return { relation: 'open_roles', roles: roles as AuthorityRole[] }
+    }
+    case 'org_group_role':
+      if (t.length !== 2 || !isStr(t[0]) || !ORG_GROUP.test(t[0]) || !(t[1] === '' || (isRole(t[1]) && !STRONG_ROLES.has(t[1])))) return null
+      return { relation: 'org_group_role', group: t[0], role: t[1] === '' ? null : t[1] }
     case 'group_epoch':
       if (t.length !== 4 || !isStr(t[0]) || !isInt(t[1]) || t[1] < 1 || !isStr(t[2]) || typeof t[3] !== 'string') return null
       return { relation: 'group_epoch', group: t[0], epoch: t[1], keyCommitment: t[2], pseudonyms: splitPseudonyms(t[3]) }
@@ -635,6 +726,7 @@ interface PendingJoin {
   readonly signatureHex: string
   readonly issuedAt: number
   readonly expires: number
+  readonly groups: readonly string[]
 }
 
 export interface GroupEpochRegister {
@@ -952,6 +1044,12 @@ export interface AuthorityRegistersRecord {
   readonly groupPolicies?: ReadonlyMap<string, GroupPolicy>
   readonly staleGroups?: ReadonlySet<string>
   readonly branchPolicies?: ReadonlyMap<string, BranchPolicy>
+  /** Roles anyone may join with (`open_roles`); the genesis's until changed. */
+  readonly openRoles?: readonly AuthorityRole[]
+  /** Organization group rules (`org_group_role`): group to role. */
+  readonly orgGroupRoles?: ReadonlyMap<string, AuthorityRole>
+  /** The organization groups each self-admitted device's attestation named when it joined. */
+  readonly joinGroups?: ReadonlyMap<string, readonly string[]>
 }
 
 /**
@@ -1074,20 +1172,43 @@ function canonicalBranchPolicy(policy: BranchPolicy): BranchPolicy {
 
 /** The role a member holds: admitted, joined openly, or self-admitted for its account. */
 export function effectiveRole(regs: AuthorityRegistersRecord, genesis: Pick<AuthorityGenesis, 'defaultSelfAdmitRole'>, principalHex: string): AuthorityRole | null {
-  const direct = regs.roles.get(principalHex) ?? regs.openJoins.get(principalHex)
+  const direct = regs.roles.get(principalHex)
   if (direct !== undefined) return direct
+  let best = openJoinRole(regs, principalHex)
   const account = regs.settledJoins.get(principalHex)
-  if (account === undefined) return null
-  const role = regs.accountRoles.get(account)
-  if (role === 'owner') return regs.ownerGrant ?? 'owner'
-  return role ?? genesis.defaultSelfAdmitRole
+  if (account !== undefined) {
+    const role = regs.accountRoles.get(account)
+    best = strongerRole(best, role === 'owner' ? (regs.ownerGrant ?? 'owner') : (role ?? genesis.defaultSelfAdmitRole))
+    best = strongerRole(best, orgGroupRole(regs, principalHex))
+  }
+  return best
+}
+
+const ROLE_ORDER: Readonly<Record<AuthorityRole, number>> = { owner: 4, admin: 3, 'key-courier': 2, writer: 1, reader: 0 }
+function strongerRole(a: AuthorityRole | null, b: AuthorityRole | null): AuthorityRole | null {
+  if (a === null) return b
+  if (b === null) return a
+  return ROLE_ORDER[b] > ROLE_ORDER[a] ? b : a
+}
+
+/** The role a device joined openly with, while that role stays open. */
+export function openJoinRole(regs: AuthorityRegistersRecord, principalHex: string): AuthorityRole | null {
+  const role = regs.openJoins.get(principalHex)
+  return role !== undefined && (regs.openRoles ?? []).includes(role) ? role : null
+}
+
+/** The strongest role the log's organization group rules give a self-admitted device for the groups it joined with. */
+export function orgGroupRole(regs: AuthorityRegistersRecord, principalHex: string): AuthorityRole | null {
+  let best: AuthorityRole | null = null
+  for (const group of regs.joinGroups?.get(principalHex) ?? []) best = strongerRole(best, regs.orgGroupRoles?.get(group) ?? null)
+  return best
 }
 
 function membersOf(regs: AuthorityRegistersRecord): Set<string> {
-  return new Set([...regs.roles.keys(), ...regs.openJoins.keys(), ...regs.settledJoins.keys()])
+  return new Set([...regs.roles.keys(), ...regs.openJoins.keys(), ...regs.settledJoins.keys()].filter(p => isMemberOf(regs, p)))
 }
 const isMemberOf = (regs: AuthorityRegistersRecord, principalHex: string): boolean =>
-  !regs.revoked.has(principalHex) && (regs.roles.has(principalHex) || regs.openJoins.has(principalHex) || regs.settledJoins.has(principalHex))
+  !regs.revoked.has(principalHex) && (regs.roles.has(principalHex) || openJoinRole(regs, principalHex) !== null || regs.settledJoins.has(principalHex))
 
 /** Whether `group`'s policy admits a member (a group without a policy admits every member). */
 /** Whether the log grants `account` anything by name: an account role, or a key group policy naming it. */
@@ -1180,6 +1301,12 @@ export class AuthorityRegisters {
    * removed, or the group's policy narrowed) until a new epoch starts: an entitled admitter rotates them.
    */
   readonly staleGroups = new Set<string>()
+  /** Roles anyone may join with (`open_roles`). */
+  openRoles: readonly AuthorityRole[] = []
+  /** Organization group rules (`org_group_role`): group to role. */
+  readonly orgGroupRoles = new Map<string, AuthorityRole>()
+  /** The organization groups each self-admitted device's attestation named when it joined. */
+  readonly joinGroups = new Map<string, readonly string[]>()
 
   isSealed(action: string, resource: string): boolean {
     return this.seals.has(`${action}:${resource}`)
@@ -1187,6 +1314,7 @@ export class AuthorityRegisters {
 
   static initial(genesis: AuthorityGenesis): AuthorityRegisters {
     const r = new AuthorityRegisters()
+    r.openRoles = [...genesis.openRoles].sort()
     r.roles.set(genesis.creatorPublicKeyHex, 'owner')
     if (genesis.creatorAccountId !== undefined) {
       r.accounts.set(genesis.creatorPublicKeyHex, genesis.creatorAccountId)
@@ -1222,6 +1350,9 @@ export class AuthorityRegisters {
     for (const [k, v] of this.groupPolicies) r.groupPolicies.set(k, v)
     for (const [k, v] of this.branchPolicies) r.branchPolicies.set(k, v)
     for (const v of this.staleGroups) r.staleGroups.add(v)
+    r.openRoles = this.openRoles
+    for (const [k, v] of this.orgGroupRoles) r.orgGroupRoles.set(k, v)
+    for (const [k, v] of this.joinGroups) r.joinGroups.set(k, v)
     return r
   }
 
@@ -1251,6 +1382,9 @@ export class AuthorityRegisters {
       groupPolicies: this.groupPolicies,
       staleGroups: this.staleGroups,
       branchPolicies: this.branchPolicies,
+      openRoles: this.openRoles,
+      orgGroupRoles: this.orgGroupRoles,
+      joinGroups: this.joinGroups,
     }
   }
 
@@ -1279,6 +1413,9 @@ export class AuthorityRegisters {
     for (const [k, v] of record.groupPolicies ?? []) r.groupPolicies.set(k, v)
     for (const [k, v] of record.branchPolicies ?? []) r.branchPolicies.set(k, v)
     for (const v of record.staleGroups ?? []) r.staleGroups.add(v)
+    r.openRoles = [...(record.openRoles ?? [])]
+    for (const [k, v] of record.orgGroupRoles ?? []) r.orgGroupRoles.set(k, v)
+    for (const [k, v] of record.joinGroups ?? []) r.joinGroups.set(k, v)
     return r
   }
 
@@ -1339,6 +1476,11 @@ function evaluateAuthorityOnce(
 ): ReferenceResult {
   const logId = genesis.logId
   const admitted: DatalogTuple[] = [...regs.roles].map(([d, r]) => [vString(d), vString(r)])
+  // Roles the log's organization group rules give self-admitted devices are direct roles too
+  for (const device of regs.joinGroups.keys()) {
+    const role = regs.settledJoins.has(device) ? orgGroupRole(regs, device) : null
+    if (role !== null) admitted.push([vString(device), vString(role)])
+  }
   const revoked: DatalogTuple[] = [...regs.revoked].map(d => [vString(d)])
   const engine = getIncrementalAuthorityEngine(genesis.admissionPreset, logId)
 
@@ -1346,13 +1488,18 @@ function evaluateAuthorityOnce(
     return engine.syncBaseFactsSync(
       {
         config: [[vString('log_id'), vString(logId)]],
-        open_role: genesis.openRoles.map(r => [vString(r)]),
+        open_role: regs.openRoles.map(r => [vString(r)]),
         admitted,
         open_join: [...regs.openJoins].map(([d, r]) => [vString(d), vString(r), vInt(0), vString(logId)]),
         revoked_device: revoked,
       },
       { currentTime: BigInt(nowMs) },
     )
+  }
+  // On an attested log a device that joined openly holds its role directly, while the role is open
+  for (const device of regs.openJoins.keys()) {
+    const role = openJoinRole(regs, device)
+    if (role !== null) admitted.push([vString(device), vString(role)])
   }
 
   const verifiedSignatures = new Set<string>()
@@ -1499,6 +1646,7 @@ export function applyAuthorityFact(
         next.roles.delete(a.principalHex)
         next.settledJoins.delete(a.principalHex)
         next.openJoins.delete(a.principalHex)
+        next.joinGroups.delete(a.principalHex)
         next.joinRequests.delete(a.principalHex)
         break
       }
@@ -1567,6 +1715,7 @@ export function applyAuthorityFact(
           accountId: a.accountId,
           issuedAtMs: a.issuedAtMs,
           expiresAtMs: a.expiresAtMs,
+          groups: a.groups ?? [],
         }
         if (!verifyJoinAttestation(a.issuerHex, body, a.signatureHex)) {
           return reject('AUTHORITY_ATTESTATION_INVALID', 'the issuer signature does not cover this device and log')
@@ -1578,6 +1727,7 @@ export function applyAuthorityFact(
           signatureHex: a.signatureHex,
           issuedAt: a.issuedAtMs,
           expires: a.expiresAtMs,
+          groups: a.groups ?? [],
         }
         break
       }
@@ -1785,20 +1935,39 @@ export function applyAuthorityFact(
         // A log that requires approval keeps the redemption as a request: a forwarded invite link
         // lets no one in unseen. An admitter approves it with the invite's role
         if (next.admissionMode === 'approval') {
-          next.joinRequests.delete(author)
-          next.joinRequests.set(author, { inviteId: a.inviteId, role: inv.role, requestedAtMs: nowMs })
-          while (next.joinRequests.size > MAX_JOIN_REQUESTS) next.joinRequests.delete(next.joinRequests.keys().next().value!)
+          queueJoinRequest(next.joinRequests, author, { inviteId: a.inviteId, role: inv.role, requestedAtMs: nowMs })
           break
         }
         next.roles.set(author, inv.role)
         break
       }
       case 'open_join': {
-        if (genesis.admissionPreset !== 'openAdmission') {
-          return reject('AUTHORITY_MALFORMED', 'this log does not take open joins')
+        if (!next.openRoles.includes(a.role) || next.revoked.has(author)) {
+          return reject('AUTHORITY_OPEN_ROLE_REJECTED', `${a.role} is not an open role, or the device was removed`)
+        }
+        // A log that requires approval holds open joins back too, as requests with their role
+        if (next.admissionMode === 'approval' && !next.roles.has(author) && !next.settledJoins.has(author)) {
+          queueJoinRequest(next.joinRequests, author, { role: a.role, requestedAtMs: nowMs })
+          break
         }
         openJoinRole = a.role
         next.openJoins.set(author, a.role)
+        break
+      }
+      case 'open_roles': {
+        if (!has('admin')) return reject('AUTHORITY_UNAUTHORIZED', 'opening or closing roles needs admin')
+        next.openRoles = [...a.roles]
+        break
+      }
+      case 'org_group_role': {
+        if (!has('admin')) return reject('AUTHORITY_UNAUTHORIZED', 'setting an organization group rule needs admin')
+        if (a.role === null) next.orgGroupRoles.delete(a.group)
+        else {
+          if (!next.orgGroupRoles.has(a.group) && next.orgGroupRoles.size >= MAX_ORG_GROUP_RULES) {
+            return reject('AUTHORITY_MALFORMED', `a log keeps at most ${MAX_ORG_GROUP_RULES} organization group rules`)
+          }
+          next.orgGroupRoles.set(a.group, a.role)
+        }
         break
       }
     }
@@ -1812,9 +1981,12 @@ export function applyAuthorityFact(
       !decided.contains('self_admitted', [vString(author), vString(pendingJoin.account)]) &&
       decided.contains('join_requestable', [vString(author), vString(pendingJoin.account)])
     ) {
-      next.joinRequests.delete(author)
-      next.joinRequests.set(author, { accountId: pendingJoin.account, requestedAtMs: nowMs, ...(boundInvite !== undefined ? boundInvite : {}) })
-      while (next.joinRequests.size > MAX_JOIN_REQUESTS) next.joinRequests.delete(next.joinRequests.keys().next().value!)
+      queueJoinRequest(next.joinRequests, author, {
+        accountId: pendingJoin.account,
+        requestedAtMs: nowMs,
+        ...(boundInvite !== undefined ? boundInvite : {}),
+        ...(pendingJoin.groups.length > 0 ? { groups: pendingJoin.groups } : {}),
+      })
       pendingJoin = undefined
       boundInvite = undefined
     }
@@ -1829,6 +2001,8 @@ export function applyAuthorityFact(
     }
     next.settledJoins.set(author, pendingJoin.account)
     next.accounts.set(author, pendingJoin.account)
+    if (pendingJoin.groups.length > 0) next.joinGroups.set(author, pendingJoin.groups)
+    else next.joinGroups.delete(author)
     // An existing stronger role stays
     if (boundInvite !== undefined && !next.roles.has(author)) next.roles.set(author, boundInvite.role)
   }

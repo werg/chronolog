@@ -5,6 +5,7 @@ import {
   applyAuthorityFact,
   createAuthorityFact,
   createLogIdentity,
+  effectiveRole,
   evaluateAuthority,
   groupAdmits,
   inviteAccountDigest,
@@ -16,6 +17,8 @@ import {
   type AuthorityRole,
   type LogPrincipalIdentity,
 } from '@chronolog/peer-session'
+/** A Datalog string value, as `vString` (`@chronolog/datalog`) makes it. */
+const vString = (value: string) => ({ kind: 'string' as const, value })
 
 const LOG = 'e'.repeat(64)
 const ACCOUNTS = ['mail:ada', 'mail:bob', 'mail:eve'] as const
@@ -154,5 +157,75 @@ describe('approval scope (Layer 3)', () => {
         }
       },
     ), { numRuns: 15 })
+  }, 300_000)
+})
+
+/**
+ * Layer 3: open roles and organization group rules change after genesis, and the registers' role
+ * view (`effectiveRole`, what hosts and apps read) always agrees with the authority rules (`can`):
+ * an open join holds only while its role is open, a group's role only while its rule stands.
+ */
+describe('open roles and organization group rules (Layer 3)', () => {
+  const GROUPS = ['github-org:acme', 'google-domain:acme.com'] as const
+  type Step =
+    | { kind: 'open'; roles: AuthorityRole[] }
+    | { kind: 'openJoin'; device: number; role: AuthorityRole }
+    | { kind: 'rule'; group: number; role: AuthorityRole | null }
+    | { kind: 'groupJoin'; device: number; groups: number[] }
+    | { kind: 'revoke'; device: number }
+  const step: fc.Arbitrary<Step> = fc.oneof(
+    fc.record({ kind: fc.constant('open' as const), roles: fc.subarray(['reader', 'writer'] as AuthorityRole[]) }),
+    fc.record({ kind: fc.constant('openJoin' as const), device: fc.nat({ max: devices.length - 1 }), role: fc.constantFrom<AuthorityRole>('reader', 'writer') }),
+    fc.record({ kind: fc.constant('rule' as const), group: fc.nat({ max: GROUPS.length - 1 }), role: fc.constantFrom<AuthorityRole | null>(null, 'reader', 'writer', 'key-courier') }),
+    fc.record({ kind: fc.constant('groupJoin' as const), device: fc.nat({ max: devices.length - 1 }), groups: fc.subarray([0, 1]) }),
+    fc.record({ kind: fc.constant('revoke' as const), device: fc.nat({ max: devices.length - 1 }) }),
+  )
+  const CAPS: Record<AuthorityRole, string[]> = {
+    reader: ['read'], writer: ['read', 'write'], 'key-courier': ['read', 'write', 'deliver_keys'],
+    admin: ['read', 'write', 'deliver_keys', 'admit'], owner: ['read', 'write', 'deliver_keys', 'admit', 'admin'],
+  }
+
+  it('the role view and the rules agree on every device after any sequence', () => {
+    fc.assert(fc.property(fc.array(step, { minLength: 1, maxLength: 8 }), steps => {
+      const genesis: AuthorityGenesis = {
+        logId: LOG, creatorPublicKeyHex: owner.publicKeyHex, creatorAccountId: 'acct:owner',
+        admissionPreset: 'attestedAdmission', trustedIssuers: [issuer.publicKeyHex], defaultSelfAdmitRole: 'reader',
+        openRoles: [], maxAttestationSkewMs: 300_000,
+      }
+      let regs = AuthorityRegisters.initial(genesis)
+      let t = 1_000
+      const submit = (author: LogPrincipalIdentity, assertions: AuthorityAssertion[]) => {
+        t += 1
+        const fact = createAuthorityFact({ logId: LOG, author, authorTimeMs: t, assertions })
+        const res = applyAuthorityFact(genesis, regs, evaluateAuthority(genesis, regs, t), fact, t)
+        if (res.ok) regs = res.registers
+        return res.ok
+      }
+      for (const s of steps) {
+        if (s.kind === 'open') expect(submit(owner, [{ relation: 'open_roles', roles: [...s.roles].sort() }])).toBe(true)
+        else if (s.kind === 'rule') expect(submit(owner, [{ relation: 'org_group_role', group: GROUPS[s.group]!, role: s.role }])).toBe(true)
+        else if (s.kind === 'revoke') submit(owner, [{ relation: 'revoke_device', principalHex: devices[s.device]!.publicKeyHex }])
+        else if (s.kind === 'openJoin') {
+          const open = regs.openRoles.includes(s.role) && !regs.revoked.has(devices[s.device]!.publicKeyHex)
+          expect(submit(devices[s.device]!, [{ relation: 'open_join', role: s.role }])).toBe(open)
+        } else {
+          const device = devices[s.device]!
+          const groups = s.groups.map(i => GROUPS[i]!).sort()
+          const body = { logId: LOG, deviceHex: device.publicKeyHex, accountId: `mail:d${s.device}`, issuedAtMs: t, expiresAtMs: t + 60_000, groups }
+          submit(device, [{ relation: 'join', accountId: body.accountId, issuerHex: issuer.publicKeyHex, issuedAtMs: t, expiresAtMs: t + 60_000, signatureHex: signJoinAttestation(issuer.signingSeed, body), ...(groups.length > 0 ? { groups } : {}) }])
+        }
+      }
+      const evaluation = evaluateAuthority(genesis, regs, t)
+      for (const device of devices) {
+        const role = effectiveRole(regs, genesis, device.publicKeyHex)
+        const expected = role === null || regs.revoked.has(device.publicKeyHex) ? [] : CAPS[role]
+        for (const action of ['read', 'write', 'deliver_keys', 'admit']) {
+          expect(evaluation.queryCan(vString(device.publicKeyHex), vString(action), vString(LOG)).allowed, `${action} ${role}`).toBe(expected.includes(action))
+        }
+        // A group's role never outlives its rule, nor an open join its role
+        const joined = regs.openJoins.get(device.publicKeyHex)
+        if (joined !== undefined && !regs.openRoles.includes(joined) && !regs.settledJoins.has(device.publicKeyHex) && !regs.roles.has(device.publicKeyHex)) expect(role).toBe(null)
+      }
+    }), { numRuns: 40 })
   }, 300_000)
 })
