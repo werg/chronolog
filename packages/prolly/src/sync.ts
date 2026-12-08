@@ -1,0 +1,642 @@
+import {
+  bytesToHex,
+  compareBytes,
+  copyBytes,
+  equalBytes,
+} from '@chronolog/canonical'
+import type { CasPartition, ContentAddressedStore } from '@chronolog/records'
+import {
+  chunkItems,
+  decodeProllyNodeCached,
+  EMPTY_TREE_MERKLE_HASH,
+  encodeProllyBranchNode,
+  encodeProllyLeafNode,
+  encodeProllyRootHeader,
+  isHex32,
+  isProllyBoundary,
+  toStorageKey,
+  validateChunkerConfig,
+  validateDomain,
+  type ProllyBranchChild,
+  type ProllyBranchNode,
+  type ProllyChunkerConfig,
+  type ProllyKeyMode,
+  type ProllyLeafEntry,
+  type ProllyLeafNode,
+  type ProllyRootHeader,
+} from './chunker.js'
+import type {
+  ProllyMutation,
+  ProllyRangeEntry,
+  ProllyRangeOptions,
+  ProllyReadOptions,
+  ProllyTreeOptions,
+  ProllyWriteOptions,
+} from './tree.js'
+
+export interface ProllySyncReadOptions extends ProllyReadOptions {
+  readonly onMissingCas?: (hash: string) => never
+}
+
+export interface ProllySyncWriteOptions extends ProllyWriteOptions {
+  readonly readPartition?: CasPartition | 'any'
+  readonly onMissingCas?: (hash: string) => never
+}
+
+export interface ProllySyncRangeOptions extends ProllyRangeOptions {
+  readonly onMissingCas?: (hash: string) => never
+}
+
+function findChildIndex(children: readonly ProllyBranchChild[], targetKey: Uint8Array): number {
+  let lo = 0
+  let hi = children.length - 1
+  let ans = children.length - 1
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1
+    if (compareBytes(children[mid]!.maxKey, targetKey) >= 0) {
+      ans = mid
+      hi = mid - 1
+    } else {
+      lo = mid + 1
+    }
+  }
+  return ans
+}
+
+function findEntryIndex(entries: readonly ProllyLeafEntry[], targetKey: Uint8Array): number {
+  let lo = 0
+  let hi = entries.length - 1
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1
+    const cmp = compareBytes(entries[mid]!.storageKey, targetKey)
+    if (cmp === 0) return mid
+    if (cmp < 0) lo = mid + 1
+    else hi = mid - 1
+  }
+  return -1
+}
+
+function getCasSync(
+  store: ContentAddressedStore,
+  hash: string,
+  partition: CasPartition | 'any',
+  onMissingCas?: (hash: string) => never,
+): { readonly bytes: Uint8Array; readonly links: readonly string[] } {
+  const node = store.getSync(hash, partition)
+  if (node === null) {
+    if (onMissingCas !== undefined) onMissingCas(hash)
+    throw new Error(`PROLLY_NODE_MISSING: ${hash}`)
+  }
+  return node
+}
+
+function putLeafNodeSync(
+  store: ContentAddressedStore,
+  entries: readonly ProllyLeafEntry[],
+  partition: CasPartition,
+): ProllyBranchChild {
+  const { bytes, links, merkleHash } = encodeProllyLeafNode(entries)
+  const casHash = store.putSync(bytes, links, partition)
+  return {
+    maxKey: copyBytes(entries[entries.length - 1]!.storageKey),
+    casHash,
+    merkleHash,
+    count: entries.length,
+  }
+}
+
+function putBranchNodeSync(
+  store: ContentAddressedStore,
+  level: number,
+  children: readonly ProllyBranchChild[],
+  partition: CasPartition,
+): ProllyBranchChild {
+  const { bytes, links, merkleHash, count } = encodeProllyBranchNode(level, children)
+  const casHash = store.putSync(bytes, links, partition)
+  return {
+    maxKey: copyBytes(children[children.length - 1]!.maxKey),
+    casHash,
+    merkleHash,
+    count,
+  }
+}
+
+function putRootHeaderSync(
+  store: ContentAddressedStore,
+  header: ProllyRootHeader,
+  partition: CasPartition,
+): string {
+  const { bytes, links } = encodeProllyRootHeader(header)
+  return store.putSync(bytes, links, partition)
+}
+
+function loadLeafOrBranchSync(
+  store: ContentAddressedStore,
+  hash: string,
+  partition: CasPartition | 'any',
+  onMissingCas?: (hash: string) => never,
+): ProllyLeafNode | ProllyBranchNode {
+  const casNode = getCasSync(store, hash, partition, onMissingCas)
+  const decoded = decodeProllyNodeCached(store, hash, casNode.bytes)
+  if (decoded.kind === 'root') throw new Error(`PROLLY_UNEXPECTED_ROOT_NODE: ${hash}`)
+  return decoded
+}
+
+function buildUpperLevelsSync(
+  store: ContentAddressedStore,
+  startLevel: number,
+  initialNodes: readonly ProllyBranchChild[],
+  chunker: ProllyChunkerConfig,
+  partition: CasPartition,
+): { readonly top: ProllyBranchChild; readonly height: number } {
+  let current = initialNodes
+  let level = startLevel
+  while (current.length > 1) {
+    const groups = chunkItems(current, n => n.maxKey, level, chunker)
+    const next: ProllyBranchChild[] = new Array<ProllyBranchChild>(groups.length)
+    for (let i = 0; i < groups.length; i++) {
+      next[i] = putBranchNodeSync(store, level, groups[i]!, partition)
+    }
+    current = next
+    level += 1
+  }
+  return { top: current[0]!, height: level - 1 }
+}
+
+function buildFromSortedEntriesSync(
+  store: ContentAddressedStore,
+  sortedEntries: readonly ProllyLeafEntry[],
+  keyMode: ProllyKeyMode,
+  domain: string,
+  chunker: ProllyChunkerConfig,
+  partition: CasPartition,
+): string {
+  if (sortedEntries.length === 0) {
+    return putRootHeaderSync(
+      store,
+      {
+        keyMode,
+        domain,
+        chunker,
+        count: 0,
+        height: 0,
+        merkleRoot: copyBytes(EMPTY_TREE_MERKLE_HASH),
+        nodeCasHash: '',
+      },
+      partition,
+    )
+  }
+  const leafGroups = chunkItems(sortedEntries, e => e.storageKey, 0, chunker)
+  const leaves: ProllyBranchChild[] = new Array<ProllyBranchChild>(leafGroups.length)
+  for (let i = 0; i < leafGroups.length; i++) {
+    leaves[i] = putLeafNodeSync(store, leafGroups[i]!, partition)
+  }
+  const { top, height } = buildUpperLevelsSync(store, 1, leaves, chunker, partition)
+  return putRootHeaderSync(
+    store,
+    {
+      keyMode,
+      domain,
+      chunker,
+      count: top.count,
+      height,
+      merkleRoot: top.merkleHash,
+      nodeCasHash: top.casHash,
+    },
+    partition,
+  )
+}
+
+interface SyncCursorFrame {
+  readonly node: ProllyBranchNode
+  index: number
+}
+
+class OldLevelCursorSync {
+  readonly #store: ContentAddressedStore
+  readonly #header: ProllyRootHeader
+  readonly #targetLevel: number
+  readonly #partition: CasPartition | 'any'
+  readonly #onMissingCas: ((hash: string) => never) | undefined
+  readonly #stack: SyncCursorFrame[] = []
+  #currentNode: ProllyLeafNode | ProllyBranchNode | null = null
+
+  constructor(
+    store: ContentAddressedStore,
+    header: ProllyRootHeader,
+    targetLevel: number,
+    partition: CasPartition | 'any',
+    onMissingCas?: (hash: string) => never,
+  ) {
+    this.#store = store
+    this.#header = header
+    this.#targetLevel = targetLevel
+    this.#partition = partition
+    this.#onMissingCas = onMissingCas
+  }
+
+  get currentNode(): ProllyLeafNode | ProllyBranchNode {
+    if (this.#currentNode === null) throw new Error('PROLLY_CURSOR_UNPOSITIONED')
+    return this.#currentNode
+  }
+
+  maxKeyOfCurrent(): Uint8Array {
+    const n = this.currentNode
+    if (n.kind === 'leaf') return n.entries[n.entries.length - 1]!.storageKey
+    return n.children[n.children.length - 1]!.maxKey
+  }
+
+  isAtLastChunk(): boolean {
+    for (let i = 0; i < this.#stack.length; i++) {
+      const f = this.#stack[i]!
+      if (f.index < f.node.children.length - 1) return false
+    }
+    return true
+  }
+
+  seekToKey(targetKey: Uint8Array): void {
+    this.#stack.length = 0
+    let currentHash = this.#header.nodeCasHash
+    let level = this.#header.height
+    while (level > this.#targetLevel) {
+      const node = loadLeafOrBranchSync(this.#store, currentHash, this.#partition, this.#onMissingCas)
+      if (node.kind !== 'branch' || node.level !== level) {
+        throw new Error(`PROLLY_CORRUPT_LEVEL: expected branch at ${level}`)
+      }
+      const idx = findChildIndex(node.children, targetKey)
+      this.#stack.push({ node, index: idx })
+      currentHash = node.children[idx]!.casHash
+      level -= 1
+    }
+    const target = loadLeafOrBranchSync(this.#store, currentHash, this.#partition, this.#onMissingCas)
+    if (this.#targetLevel === 0 && target.kind !== 'leaf') {
+      throw new Error('PROLLY_CORRUPT_LEVEL: expected leaf at 0')
+    }
+    if (this.#targetLevel > 0 && (target.kind !== 'branch' || target.level !== this.#targetLevel)) {
+      throw new Error(`PROLLY_CORRUPT_LEVEL: expected branch at ${this.#targetLevel}`)
+    }
+    this.#currentNode = target
+  }
+
+  advanceNext(): boolean {
+    let popTo = this.#stack.length - 1
+    while (popTo >= 0) {
+      const f = this.#stack[popTo]!
+      if (f.index + 1 < f.node.children.length) break
+      popTo -= 1
+    }
+    if (popTo < 0) {
+      this.#currentNode = null
+      return false
+    }
+    this.#stack.length = popTo + 1
+    const frame = this.#stack[popTo]!
+    frame.index += 1
+    let currentHash = frame.node.children[frame.index]!.casHash
+    let level = frame.node.level - 1
+
+    while (level > this.#targetLevel) {
+      const node = loadLeafOrBranchSync(this.#store, currentHash, this.#partition, this.#onMissingCas)
+      if (node.kind !== 'branch' || node.level !== level) {
+        throw new Error(`PROLLY_CORRUPT_LEVEL: expected branch at ${level}`)
+      }
+      this.#stack.push({ node, index: 0 })
+      currentHash = node.children[0]!.casHash
+      level -= 1
+    }
+    this.#currentNode = loadLeafOrBranchSync(this.#store, currentHash, this.#partition, this.#onMissingCas)
+    return true
+  }
+}
+
+/** Synchronously read and validate the Prolly tree root header from CAS. */
+export function getProllyRootInfoSync(
+  store: ContentAddressedStore,
+  root: string,
+  options: ProllySyncReadOptions = {},
+): ProllyRootHeader {
+  if (!isHex32(root)) throw new Error(`PROLLY_ROOT_HASH_INVALID: ${root}`)
+  const casNode = getCasSync(store, root, options.partition ?? 'any', options.onMissingCas)
+  const decoded = decodeProllyNodeCached(store, root, casNode.bytes)
+  if (decoded.kind !== 'root') throw new Error(`PROLLY_ROOT_INVALID: ${root}`)
+  return {
+    keyMode: decoded.keyMode,
+    domain: decoded.domain,
+    chunker: decoded.chunker,
+    count: decoded.count,
+    height: decoded.height,
+    merkleRoot: decoded.merkleRoot,
+    nodeCasHash: decoded.nodeCasHash,
+  }
+}
+
+/** Synchronously create an empty canonical Prolly tree in CAS. */
+export function createEmptyProllyTreeSync(
+  store: ContentAddressedStore,
+  options: ProllyTreeOptions = {},
+): string {
+  const keyMode: ProllyKeyMode = options.keyMode ?? 'hash-keyed'
+  const domain = validateDomain(options.domain)
+  const chunker = validateChunkerConfig(options.chunker)
+  const partition: CasPartition = options.partition ?? 'public'
+  return buildFromSortedEntriesSync(store, [], keyMode, domain, chunker, partition)
+}
+
+/** Synchronously look up the value bytes for `key` in a Prolly tree (or `null` if absent). */
+export function getProllyEntrySync(
+  store: ContentAddressedStore,
+  root: string,
+  key: Uint8Array,
+  options: ProllySyncReadOptions = {},
+): Uint8Array | null {
+  const partition = options.partition ?? 'any'
+  const header = getProllyRootInfoSync(store, root, options)
+  if (header.count === 0) return null
+  const storageKey = toStorageKey(key, header.keyMode, header.domain)
+  let currentHash = header.nodeCasHash
+  let level = header.height
+  while (level > 0) {
+    const node = loadLeafOrBranchSync(store, currentHash, partition, options.onMissingCas)
+    if (node.kind !== 'branch' || node.level !== level) {
+      throw new Error(`PROLLY_CORRUPT_LEVEL: expected branch at ${level}`)
+    }
+    const idx = findChildIndex(node.children, storageKey)
+    if (compareBytes(storageKey, node.children[idx]!.maxKey) > 0) return null
+    currentHash = node.children[idx]!.casHash
+    level -= 1
+  }
+  const leaf = loadLeafOrBranchSync(store, currentHash, partition, options.onMissingCas)
+  if (leaf.kind !== 'leaf') throw new Error('PROLLY_CORRUPT_LEVEL: expected leaf at 0')
+  const entryIdx = findEntryIndex(leaf.entries, storageKey)
+  if (entryIdx < 0) return null
+  const valHash = leaf.entries[entryIdx]!.valueHash
+  const valNode = getCasSync(store, valHash, partition, options.onMissingCas)
+  return valNode.bytes
+}
+
+interface PointEdit {
+  readonly storageKey: Uint8Array
+  readonly valueHash: string | null
+}
+
+interface SpanReplacement {
+  readonly oldStartMaxKey: Uint8Array
+  readonly oldEndMaxKey: Uint8Array
+  readonly replacement: readonly ProllyBranchChild[]
+}
+
+/**
+ * Synchronously apply incremental `set`/`delete` mutations in O(k log N), producing a root
+ * bit-for-bit identical to async `mutateProllyTree` and `buildProllyTree`.
+ */
+export function mutateProllyTreeSync(
+  store: ContentAddressedStore,
+  root: string,
+  mutations: readonly ProllyMutation[],
+  options: ProllySyncWriteOptions = {},
+): string {
+  if (mutations.length === 0) return root
+  const writePartition: CasPartition = options.partition ?? 'public'
+  const readPartition: CasPartition | 'any' = options.readPartition ?? writePartition
+  const header = getProllyRootInfoSync(store, root, {
+    partition: readPartition,
+    ...(options.onMissingCas !== undefined ? { onMissingCas: options.onMissingCas } : {}),
+  })
+
+  const deduped = new Map<string, { readonly storageKey: Uint8Array; readonly value: Uint8Array | null }>()
+  for (const mutation of mutations) {
+    const storageKey = toStorageKey(mutation.key, header.keyMode, header.domain)
+    deduped.set(bytesToHex(storageKey), {
+      storageKey,
+      value: mutation.type === 'set' ? mutation.value : null,
+    })
+  }
+  const sortedRaw = [...deduped.values()].sort((a, b) => compareBytes(a.storageKey, b.storageKey))
+  const edits: PointEdit[] = new Array<PointEdit>(sortedRaw.length)
+  for (let i = 0; i < sortedRaw.length; i++) {
+    const item = sortedRaw[i]!
+    const valueHash = item.value === null ? null : store.putSync(item.value, [], writePartition)
+    edits[i] = { storageKey: item.storageKey, valueHash }
+  }
+
+  if (header.count === 0) {
+    const initial: ProllyLeafEntry[] = []
+    for (const edit of edits) {
+      if (edit.valueHash !== null) {
+        initial.push({ storageKey: edit.storageKey, valueHash: edit.valueHash })
+      }
+    }
+    return buildFromSortedEntriesSync(store, initial, header.keyMode, header.domain, header.chunker, writePartition)
+  }
+
+  const leafCursor = new OldLevelCursorSync(store, header, 0, readPartition, options.onMissingCas)
+  let spans: SpanReplacement[] = []
+  let eIdx = 0
+
+  while (eIdx < edits.length) {
+    leafCursor.seekToKey(edits[eIdx]!.storageKey)
+    const oldStartMaxKey = copyBytes(leafCursor.maxKeyOfCurrent())
+    let oldEndMaxKey: Uint8Array
+    let buf: ProllyLeafEntry[] = []
+    const emitted: ProllyBranchChild[] = []
+
+    const pushLeafEntry = (entry: ProllyLeafEntry): void => {
+      buf.push(entry)
+      if (
+        buf.length >= header.chunker.maxSize ||
+        (buf.length >= header.chunker.minSize && isProllyBoundary(entry.storageKey, 0, header.chunker))
+      ) {
+        emitted.push(putLeafNodeSync(store, buf, writePartition))
+        buf = []
+      }
+    }
+
+    for (;;) {
+      const leaf = leafCursor.currentNode
+      if (leaf.kind !== 'leaf') throw new Error('PROLLY_CORRUPT_LEVEL: expected leaf')
+      oldEndMaxKey = copyBytes(leaf.entries[leaf.entries.length - 1]!.storageKey)
+      const isLast = leafCursor.isAtLastChunk()
+
+      let lIdx = 0
+      while (lIdx < leaf.entries.length || (eIdx < edits.length && (isLast || compareBytes(edits[eIdx]!.storageKey, oldEndMaxKey) <= 0))) {
+        const hasLeaf = lIdx < leaf.entries.length
+        const hasEdit = eIdx < edits.length && (isLast || compareBytes(edits[eIdx]!.storageKey, oldEndMaxKey) <= 0)
+
+        if (hasLeaf && hasEdit) {
+          const cmp = compareBytes(leaf.entries[lIdx]!.storageKey, edits[eIdx]!.storageKey)
+          if (cmp < 0) {
+            pushLeafEntry(leaf.entries[lIdx]!)
+            lIdx += 1
+          } else if (cmp > 0) {
+            const edit = edits[eIdx]!
+            if (edit.valueHash !== null) pushLeafEntry({ storageKey: edit.storageKey, valueHash: edit.valueHash })
+            eIdx += 1
+          } else {
+            const edit = edits[eIdx]!
+            if (edit.valueHash !== null) pushLeafEntry({ storageKey: edit.storageKey, valueHash: edit.valueHash })
+            lIdx += 1
+            eIdx += 1
+          }
+        } else if (hasLeaf) {
+          pushLeafEntry(leaf.entries[lIdx]!)
+          lIdx += 1
+        } else {
+          const edit = edits[eIdx]!
+          if (edit.valueHash !== null) pushLeafEntry({ storageKey: edit.storageKey, valueHash: edit.valueHash })
+          eIdx += 1
+        }
+      }
+
+      if (isLast) {
+        if (buf.length > 0) { emitted.push(putLeafNodeSync(store, buf, writePartition)); buf = [] }
+        break
+      }
+      if (buf.length === 0) break
+      if (!leafCursor.advanceNext()) {
+        if (buf.length > 0) { emitted.push(putLeafNodeSync(store, buf, writePartition)); buf = [] }
+        break
+      }
+    }
+
+    spans.push({ oldStartMaxKey, oldEndMaxKey, replacement: emitted })
+  }
+
+  for (let level = 1; level <= header.height; level++) {
+    const branchCursor = new OldLevelCursorSync(store, header, level, readPartition, options.onMissingCas)
+    const nextSpans: SpanReplacement[] = []
+    let sIdx = 0
+
+    while (sIdx < spans.length) {
+      branchCursor.seekToKey(spans[sIdx]!.oldStartMaxKey)
+      const oldStartMaxKey = copyBytes(branchCursor.maxKeyOfCurrent())
+      let oldEndMaxKey: Uint8Array
+      let buf: ProllyBranchChild[] = []
+      const emitted: ProllyBranchChild[] = []
+
+      const pushBranchChild = (child: ProllyBranchChild): void => {
+        buf.push(child)
+        if (
+          buf.length >= header.chunker.maxSize ||
+          (buf.length >= header.chunker.minSize && isProllyBoundary(child.maxKey, level, header.chunker))
+        ) {
+          emitted.push(putBranchNodeSync(store, level, buf, writePartition))
+          buf = []
+        }
+      }
+
+      for (;;) {
+        const branch = branchCursor.currentNode
+        if (branch.kind !== 'branch' || branch.level !== level) {
+          throw new Error(`PROLLY_CORRUPT_LEVEL: expected branch at ${level}`)
+        }
+        oldEndMaxKey = copyBytes(branch.children[branch.children.length - 1]!.maxKey)
+        const isLast = branchCursor.isAtLastChunk()
+
+        for (const child of branch.children) {
+          if (
+            sIdx < spans.length &&
+            compareBytes(child.maxKey, spans[sIdx]!.oldStartMaxKey) >= 0 &&
+            compareBytes(child.maxKey, spans[sIdx]!.oldEndMaxKey) <= 0
+          ) {
+            if (equalBytes(child.maxKey, spans[sIdx]!.oldStartMaxKey)) {
+              for (const rep of spans[sIdx]!.replacement) pushBranchChild(rep)
+            }
+            if (equalBytes(child.maxKey, spans[sIdx]!.oldEndMaxKey)) sIdx += 1
+          } else {
+            pushBranchChild(child)
+          }
+        }
+
+        const spanStillOpen = sIdx < spans.length && compareBytes(spans[sIdx]!.oldStartMaxKey, oldEndMaxKey) <= 0
+        if (isLast) {
+          if (buf.length > 0) { emitted.push(putBranchNodeSync(store, level, buf, writePartition)); buf = [] }
+          break
+        }
+        if (!spanStillOpen && buf.length === 0) break
+        if (!branchCursor.advanceNext()) {
+          if (buf.length > 0) { emitted.push(putBranchNodeSync(store, level, buf, writePartition)); buf = [] }
+          break
+        }
+      }
+
+      nextSpans.push({ oldStartMaxKey, oldEndMaxKey, replacement: emitted })
+    }
+    spans = nextSpans
+  }
+
+  const topNodes = spans.flatMap(s => s.replacement)
+  if (topNodes.length === 0) {
+    return buildFromSortedEntriesSync(store, [], header.keyMode, header.domain, header.chunker, writePartition)
+  }
+
+  let top: ProllyBranchChild
+  let height: number
+  if (topNodes.length > 1) {
+    const built = buildUpperLevelsSync(store, header.height + 1, topNodes, header.chunker, writePartition)
+    top = built.top
+    height = built.height
+  } else {
+    top = topNodes[0]!
+    height = header.height
+    while (height > 0) {
+      const node = loadLeafOrBranchSync(store, top.casHash, readPartition, options.onMissingCas)
+      if (node.kind === 'branch' && node.children.length === 1) {
+        top = node.children[0]!
+        height -= 1
+      } else {
+        break
+      }
+    }
+  }
+
+  return putRootHeaderSync(
+    store,
+    {
+      keyMode: header.keyMode,
+      domain: header.domain,
+      chunker: header.chunker,
+      count: top.count,
+      height,
+      merkleRoot: top.merkleHash,
+      nodeCasHash: top.casHash,
+    },
+    writePartition,
+  )
+}
+
+/** Synchronously range/prefix scan an `'order-keyed'` Prolly tree in O(limit + log N). */
+export function rangeProllyEntriesSync(
+  store: ContentAddressedStore,
+  root: string,
+  options: ProllySyncRangeOptions = {},
+): readonly ProllyRangeEntry[] {
+  const partition = options.partition ?? 'any'
+  const header = getProllyRootInfoSync(store, root, {
+    partition,
+    ...(options.onMissingCas !== undefined ? { onMissingCas: options.onMissingCas } : {}),
+  })
+  const hasBounds = options.start !== undefined || options.end !== undefined
+  if (hasBounds && header.keyMode !== 'order-keyed') {
+    throw new Error('PROLLY_RANGE_REQUIRES_ORDER_KEYED')
+  }
+  const limit = options.limit ?? Infinity
+  if (limit <= 0 || header.count === 0) return []
+
+  const cursor = new OldLevelCursorSync(store, header, 0, partition, options.onMissingCas)
+  cursor.seekToKey(options.start ?? new Uint8Array(0))
+
+  const out: ProllyRangeEntry[] = []
+  for (;;) {
+    const leaf = cursor.currentNode
+    if (leaf.kind !== 'leaf') throw new Error('PROLLY_CORRUPT_LEVEL: expected leaf')
+    for (const entry of leaf.entries) {
+      if (options.start !== undefined && compareBytes(entry.storageKey, options.start) < 0) continue
+      if (options.end !== undefined && compareBytes(entry.storageKey, options.end) >= 0) return out
+      const valNode = getCasSync(store, entry.valueHash, partition, options.onMissingCas)
+      out.push({ key: entry.storageKey, value: valNode.bytes, valueHash: entry.valueHash })
+      if (out.length >= limit) return out
+    }
+    if (!cursor.advanceNext()) break
+  }
+  return out
+}

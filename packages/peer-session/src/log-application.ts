@@ -15,7 +15,7 @@ import type { ApplicationContent, ContentGetOptions } from './content.js'
 import type { casMirrorContentSource as casMirrorContentSourceFn } from './content-mirror.js'
 import { isPrivateContentReference, type BlobReference, type ContentPutInput, type ContentPutOptions } from './content-bytes.js'
 import type { CasMirrorClient } from './cas-mirror.js'
-import { effectiveRole, groupAdmits, inviteIdOf, signInviteRedeem, type GroupPolicy, type AdmissionMode, type AuthorityAssertion, type AuthorityRole, type InviteRegister, type JoinRequest, type ReleaseFile, type ReleaseRegister } from './datalog-authority.js'
+import { effectiveRole, groupAdmits, inviteIdOf, signInviteRedeem, type GroupPolicy, type BranchPolicy, type AdmissionMode, type AuthorityAssertion, type AuthorityRole, type InviteRegister, type JoinRequest, type ReleaseFile, type ReleaseRegister } from './datalog-authority.js'
 import {
   LOG_CHANGED_SIGNAL,
   LogSession,
@@ -158,6 +158,12 @@ export interface LogReadView {
   readonly revision: LogRevision
   /** Canonical SHA-256 state root of this captured immutable snapshot. */
   readonly stateRoot: string
+  /** Authority cut commitment at this snapshot (`null` when no authority view is attached). */
+  readonly authorityRoot: string | null
+  /** Active topic bindings commitment at this snapshot. */
+  readonly bindingsRoot: string
+  /** Registered incremental Prolly view roots at this snapshot (`<domain>:<relation> -> root`). */
+  readonly importedViewRoots: Readonly<Record<string, string>>
   /** All active topic names captured in this snapshot (genesis + dynamically bound topics). */
   readonly topics: readonly string[]
   topic<T = unknown>(name: string): T | undefined
@@ -499,6 +505,9 @@ export class LogApplicationSession {
     return Promise.resolve({
       revision,
       stateRoot: snapshot.stateRoot,
+      authorityRoot: snapshot.authorityRoot,
+      bindingsRoot: snapshot.bindingsRoot,
+      importedViewRoots: snapshot.importedViewRoots,
       topics,
       topic: <T>(name: string) => {
         if (released) throw new Error('READ_VIEW_RELEASED')
@@ -520,7 +529,10 @@ export class LogApplicationSession {
         return grants !== undefined && grants.includes(capability)
       },
       release: () => {
-        released = true
+        if (!released) {
+          released = true
+          this.session.releaseSnapshot(snapshot.pinId)
+        }
       },
     })
   }
@@ -1075,6 +1087,17 @@ export class LogApplicationSession {
   /** Route participants matching `key` (`account:…`, `pk:…`, `invite:…`, `link:…`, `default`) to `branch`; null removes it (needs `admin`). */
   async setRoute(key: string, branch: string | null): Promise<void> {
     await this.#authority([{ relation: 'route', key, branch }])
+  }
+
+  /** Set who may read a published branch as the page host serves it (needs `admin`); null: everyone. */
+  async setBranchPolicy(branch: string, policy: BranchPolicy | null): Promise<void> {
+    await this.#authority([{ relation: 'branch_policy', branch, policy }])
+  }
+
+  /** Each branch's read policy (a branch without one is everyone's). */
+  branchPolicies(): Readonly<Record<string, BranchPolicy>> {
+    const at = this.session.authority?.latest()
+    return at === undefined ? {} : Object.fromEntries([...(at.registers.branchPolicies ?? new Map())])
   }
 
   /** Each branch's release, as this device folded the log's authority. */

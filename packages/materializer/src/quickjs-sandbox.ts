@@ -32,6 +32,15 @@ import {
   type CommandRequestIdentity,
 } from '@chronolog/protocol'
 import {
+  createEmptyProllyTreeSync,
+  getProllyEntrySync,
+  getProllyRootInfoSync,
+  mutateProllyTreeSync,
+  rangeProllyEntriesSync,
+  type ProllyKeyMode,
+  type ProllyMutation,
+} from '@chronolog/prolly'
+import {
   casRef,
   diffMerklePageRoots,
   MerklePageFile,
@@ -506,6 +515,35 @@ export function diffRoots(fromRoot, toRoot) {
 }
 `
 
+const PROLLY_MODULE_SHIM = `
+const _h = globalThis.__chronologHost;
+const _prollyEmpty = _h.prollyEmpty, _prollyGet = _h.prollyGet, _prollyMutate = _h.prollyMutate, _prollyRange = _h.prollyRange, _prollyCount = _h.prollyCount;
+const _parse = JSON.parse, _stringify = JSON.stringify, _Str = String;
+delete _h.prollyEmpty; delete _h.prollyGet; delete _h.prollyMutate; delete _h.prollyRange; delete _h.prollyCount;
+export function createEmpty(options = {}) {
+  return _prollyEmpty(_stringify(options ?? {}));
+}
+export function get(root, key) {
+  const raw = _prollyGet(_Str(root), _Str(key));
+  return raw === '' ? null : _parse(raw);
+}
+export function set(root, key, value) {
+  return _prollyMutate(_Str(root), _stringify([{ type: 'set', key: _Str(key), value: _Str(value) }]));
+}
+export function del(root, key) {
+  return _prollyMutate(_Str(root), _stringify([{ type: 'delete', key: _Str(key) }]));
+}
+export function mutate(root, ops = []) {
+  return _prollyMutate(_Str(root), _stringify(ops ?? []));
+}
+export function range(root, options = {}) {
+  return _parse(_prollyRange(_Str(root), _stringify(options ?? {})));
+}
+export function count(root) {
+  return _prollyCount(_Str(root));
+}
+`
+
 /**
  * Determinism prelude, evaluated first in every fresh context (before any module body). Its
  * completion value hands the host the intrinsics and two tiny helpers it needs, so the per-call
@@ -613,7 +651,7 @@ function entryModuleSource(moduleSpecifier: string, exportName: string): string 
 /** `ctx.mount(name)` body of the former in-VM stub; compiled lazily on first use only. */
 const MOUNT_HELPER_SOURCE = `(m, name) => m && typeof m === 'object' && m.mounts && Object.prototype.hasOwnProperty.call(m.mounts, String(name)) ? m.mounts[String(name)] : null`
 
-type HostBuiltin = 'chronolog:crypto' | 'chronolog:cas' | 'chronolog:wasm' | 'chronolog:sqlite' | 'chronolog:pages'
+type HostBuiltin = 'chronolog:crypto' | 'chronolog:cas' | 'chronolog:wasm' | 'chronolog:sqlite' | 'chronolog:pages' | 'chronolog:prolly'
 
 /** `ctx` members implemented by host functions, in the prelude's `makeCtx` argument order. */
 const CTX_MEMBER_NAMES = ['keyExposures', 'observe', 'topic', 'query', 'can', 'mount', 'mountQuery', 'opOutcome', 'topicLastOpId', 'authorLastOpId', 'authorLastOpTime', 'effectId', 'importLocalView'] as const
@@ -666,6 +704,7 @@ const HOST_BUILTIN_FUNCTIONS: Readonly<Record<HostBuiltin, readonly string[]>> =
   'chronolog:wasm': ['wasmInvoke', 'wasmInvokeJson'],
   'chronolog:sqlite': ['sqlOpen', 'sqlExec', 'sqlQuery', 'sqlValidateExpr', 'sqlCommit', 'sqlClose'],
   'chronolog:pages': ['pagesOpen', 'pagesSize', 'pagesRead', 'pagesWrite', 'pagesTruncate', 'pagesCommit', 'pagesClose', 'pagesDiff'],
+  'chronolog:prolly': ['prollyEmpty', 'prollyGet', 'prollyMutate', 'prollyRange', 'prollyCount'],
 }
 
 /** The `tx` argument as the reducer sees it (`payload` included), or null. */
@@ -1328,6 +1367,13 @@ export class QuickJsSandbox {
             installHost('chronolog:pages')
             return PAGES_MODULE_SHIM
           }
+          if (moduleName === 'chronolog:prolly') {
+            if (!Object.hasOwn(input.builtins, 'chronolog:prolly')) {
+              return { error: new Error('BUILTIN_NOT_ENABLED:chronolog:prolly') }
+            }
+            installHost('chronolog:prolly')
+            return PROLLY_MODULE_SHIM
+          }
           if (moduleName === ENTRY_MODULE_NAME) return entryModuleSource(input.moduleSpecifier, input.exportName)
           if (moduleName.startsWith('pkg:')) {
             const rest = moduleName.slice(4)
@@ -1969,6 +2015,107 @@ export class QuickJsSandbox {
                 }
                 throw err
               }
+            })
+          }
+          if (builtin === 'chronolog:prolly') {
+            if ((registeredBuiltins & 32) !== 0) return
+            registeredBuiltins |= 32
+            const unwrapRoot = (raw: string): string => tryParseCasRef(raw) ?? raw
+            const nextPrefixEnd = (prefix: Uint8Array): Uint8Array | undefined => {
+              const out = prefix.slice()
+              for (let i = out.length - 1; i >= 0; i--) {
+                if (out[i]! < 0xff) {
+                  out[i] = out[i]! + 1
+                  return out.subarray(0, i + 1)
+                }
+              }
+              return undefined
+            }
+            bindFn('prollyEmpty', (optsJsonH) => {
+              if (input.readOnly) throw new Error('PROLLY_READ_ONLY')
+              const opts = JSON.parse(exactString(optsJsonH)) as { keyMode?: string; domain?: string }
+              const keyMode: ProllyKeyMode = opts.keyMode === 'hash-keyed' ? 'hash-keyed' : 'order-keyed'
+              fuel.chargeResource('pageWrites', 1, HOST_CALL_FUEL)
+              const root = createEmptyProllyTreeSync(input.cas, {
+                keyMode,
+                ...(typeof opts.domain === 'string' ? { domain: opts.domain } : {}),
+                partition: writePartition,
+              })
+              return ctx.newString(root)
+            })
+            bindFn('prollyGet', (rootH, keyH) => {
+              const root = unwrapRoot(exactString(rootH))
+              const keyBytes = utf8(exactString(keyH))
+              fuel.chargeResource('pageReads', 1, hostBytesFuel(keyBytes.byteLength))
+              const val = getProllyEntrySync(input.cas, root, keyBytes, {
+                partition: readPartition,
+                onMissingCas: h => tripMissing(h, 'cas'),
+              })
+              if (val === null) return ctx.newString('')
+              chargeBytes(val.byteLength)
+              return ctx.newString(JSON.stringify(decodeUtf8(val)))
+            })
+            bindFn('prollyMutate', (rootH, opsJsonH) => {
+              if (input.readOnly) throw new Error('PROLLY_READ_ONLY')
+              const root = unwrapRoot(exactString(rootH))
+              const rawOps = JSON.parse(exactString(opsJsonH)) as Array<{ type?: string; key?: string; value?: string }>
+              if (!Array.isArray(rawOps)) throw new Error('PROLLY_OPS_INVALID')
+              const muts: ProllyMutation[] = []
+              let totalBytes = 0
+              for (const op of rawOps) {
+                if (op === null || typeof op !== 'object' || typeof op.key !== 'string') throw new Error('PROLLY_OP_INVALID')
+                const key = utf8(op.key)
+                if (op.type === 'delete') {
+                  muts.push({ type: 'delete', key })
+                  totalBytes += key.byteLength
+                } else if (op.type === 'set' && typeof op.value === 'string') {
+                  const value = utf8(op.value)
+                  muts.push({ type: 'set', key, value })
+                  totalBytes += key.byteLength + value.byteLength
+                } else {
+                  throw new Error('PROLLY_OP_INVALID')
+                }
+              }
+              fuel.chargeResource('pageWrites', Math.max(1, muts.length), hostBytesFuel(totalBytes))
+              const nextRoot = mutateProllyTreeSync(input.cas, root, muts, {
+                partition: writePartition,
+                readPartition,
+                onMissingCas: h => tripMissing(h, 'cas'),
+              })
+              return ctx.newString(nextRoot)
+            })
+            bindFn('prollyRange', (rootH, optsJsonH) => {
+              const root = unwrapRoot(exactString(rootH))
+              const opts = JSON.parse(exactString(optsJsonH)) as { prefix?: string; start?: string; end?: string; limit?: number }
+              const prefixBytes = typeof opts.prefix === 'string' ? utf8(opts.prefix) : undefined
+              const start = typeof opts.start === 'string' ? utf8(opts.start) : prefixBytes
+              const end = typeof opts.end === 'string'
+                ? utf8(opts.end)
+                : (prefixBytes !== undefined ? nextPrefixEnd(prefixBytes) : undefined)
+              const limit = typeof opts.limit === 'number' && Number.isSafeInteger(opts.limit) ? opts.limit : undefined
+              const entries = rangeProllyEntriesSync(input.cas, root, {
+                partition: readPartition,
+                ...(start !== undefined ? { start } : {}),
+                ...(end !== undefined ? { end } : {}),
+                ...(limit !== undefined ? { limit } : {}),
+                onMissingCas: h => tripMissing(h, 'cas'),
+              })
+              let bytes = 0
+              const out = entries.map(e => {
+                bytes += e.key.byteLength + e.value.byteLength
+                return { key: decodeUtf8(e.key), value: decodeUtf8(e.value), valueHash: e.valueHash }
+              })
+              fuel.chargeResource('pageReads', Math.max(1, Math.ceil(out.length / 16)), hostBytesFuel(bytes))
+              return ctx.newString(JSON.stringify(out))
+            })
+            bindFn('prollyCount', (rootH) => {
+              const root = unwrapRoot(exactString(rootH))
+              fuel.chargeResource('pageReads', 1, HOST_CALL_FUEL)
+              const info = getProllyRootInfoSync(input.cas, root, {
+                partition: readPartition,
+                onMissingCas: h => tripMissing(h, 'cas'),
+              })
+              return ctx.newNumber(info.count)
             })
           }
         }

@@ -18,21 +18,27 @@ import {
   type VerifyProllyProofOptions,
 } from '@chronolog/prolly/proof'
 import type { CasPartition } from '@chronolog/records'
-import type { DatalogProgram } from './parser.js'
+import type { BodyLiteral, DatalogProgram, Expr, RuleStmt } from './parser.js'
 import { parseProgram } from './parser.js'
 import {
   evaluateProgram,
   type EvaluateOptions,
   type ReferenceResult,
 } from './reference.js'
-import { analyzeProgram, type AnalyzedProgram } from './stratify.js'
+import { analyzeProgram, type AnalyzedProgram, type Stratum } from './stratify.js'
 import {
+  compareValues,
   encodeTuple,
   tupleKeyHex,
   valueToCbor,
   type DatalogTuple,
   type DatalogValue,
 } from './values.js'
+
+function equalValues(a: DatalogValue, b: DatalogValue): boolean {
+  return compareValues(a, b) === 0
+}
+import type { ProllyCasStore } from './prolly-commit.js'
 
 /** Convert a typed DatalogValue into a canonical JSON-safe value for reducer sandboxes. */
 export function datalogValueToJson(value: DatalogValue): unknown {
@@ -51,7 +57,6 @@ export function datalogValueToJson(value: DatalogValue): unknown {
     }
   }
 }
-import type { ProllyCasStore } from './prolly-commit.js'
 
 export interface ViewDeltaInput {
   readonly inserts?: Readonly<Record<string, readonly DatalogTuple[]>>
@@ -74,6 +79,12 @@ export interface RelationViewConfig {
   readonly domain?: string
 }
 
+export interface IncrementalDatalogStats {
+  readonly incrementalStrata: number
+  readonly skippedStrata: number
+  readonly fullFallbackStrata: number
+}
+
 export interface IncrementalDatalogViewsOptions {
   readonly cas: ProllyCasStore
   readonly partition?: CasPartition
@@ -88,6 +99,15 @@ export interface IncrementalDatalogViewsOptions {
   ) => ReferenceResult
 }
 
+interface BucketEntry {
+  readonly keyBytes: Uint8Array
+  readonly valueBytes: Uint8Array
+  /** Tuples in this key bucket sorted by canonical tupleKeyHex (enables O(1) `lookup()`). */
+  readonly tuples: readonly DatalogTuple[]
+  /** tupleKeyHex -> tuple for O(1) incremental bucket updates. */
+  readonly byTupleKey: Map<string, DatalogTuple>
+}
+
 interface RelationRuntimeState {
   readonly relation: string
   readonly keyMode: ProllyKeyMode
@@ -96,16 +116,16 @@ interface RelationRuntimeState {
   root: string
   /** tupleKeyHex -> tuple */
   tuples: Map<string, DatalogTuple>
-  /** keyHex -> encoded value bytes (canonical CBOR of sorted tuples sharing that key) */
-  buckets: Map<string, { readonly keyBytes: Uint8Array; readonly valueBytes: Uint8Array }>
+  /** keyHex -> BucketEntry (O(1) lookup + O(changed keys) Prolly commit) */
+  buckets: Map<string, BucketEntry>
 }
 
 interface SavepointState {
-  readonly base: Map<string, Map<string, DatalogTuple>>
-  readonly derived: Map<string, {
+  readonly allRelations: Map<string, Map<string, DatalogTuple>>
+  readonly views: Map<string, {
     readonly root: string
     readonly tuples: Map<string, DatalogTuple>
-    readonly buckets: Map<string, { readonly keyBytes: Uint8Array; readonly valueBytes: Uint8Array }>
+    readonly buckets: Map<string, BucketEntry>
   }>
 }
 
@@ -132,27 +152,11 @@ function encodeKeyForTuple(tuple: DatalogTuple, keyColumns: readonly number[]): 
   return { keyHex: bytesToHex(keyBytes), keyBytes }
 }
 
-function buildBuckets(
-  tuples: ReadonlyMap<string, DatalogTuple>,
-  keyColumns: readonly number[],
-): Map<string, { readonly keyBytes: Uint8Array; readonly valueBytes: Uint8Array }> {
-  const grouped = new Map<string, { keyBytes: Uint8Array; items: Array<{ readonly key: string; readonly tuple: DatalogTuple }> }>()
-  for (const [tKey, tuple] of tuples) {
-    const { keyHex, keyBytes } = encodeKeyForTuple(tuple, keyColumns)
-    let bucket = grouped.get(keyHex)
-    if (bucket === undefined) {
-      bucket = { keyBytes, items: [] }
-      grouped.set(keyHex, bucket)
-    }
-    bucket.items.push({ key: tKey, tuple })
-  }
-  const out = new Map<string, { readonly keyBytes: Uint8Array; readonly valueBytes: Uint8Array }>()
-  for (const [keyHex, bucket] of grouped) {
-    bucket.items.sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0))
-    const valueBytes = encodeCanonicalCbor(bucket.items.map(item => item.tuple.map(valueToCbor)))
-    out.set(keyHex, { keyBytes: bucket.keyBytes, valueBytes })
-  }
-  return out
+function finalizeBucket(keyBytes: Uint8Array, byTupleKey: Map<string, DatalogTuple>): BucketEntry {
+  const keys = [...byTupleKey.keys()].sort()
+  const tuples = keys.map(k => byTupleKey.get(k)!)
+  const valueBytes = encodeCanonicalCbor(tuples.map(t => t.map(valueToCbor)))
+  return { keyBytes, valueBytes, tuples, byTupleKey }
 }
 
 function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
@@ -174,14 +178,170 @@ function nextPrefixUpperBound(prefix: Uint8Array): Uint8Array | undefined {
   return undefined
 }
 
+// ---------------------------------------------------------------------------
+// True Semi-Naive + DRed (Delete & Rederive) Incremental Stratum Evaluator
+// ---------------------------------------------------------------------------
+
+type Env = Map<string, DatalogValue>
+
+function isSimpleExpr(expr: Expr): boolean {
+  return expr.kind === 'var' || expr.kind === 'wildcard' || expr.kind === 'literal'
+}
+
+function isIncrementalStratum(stratum: Stratum): boolean {
+  if (stratum.rules.length === 0) return false
+  for (const { rule } of stratum.rules) {
+    if (!rule.head.args.every(isSimpleExpr)) return false
+    for (const lit of rule.body) {
+      if (lit.kind === 'atom') {
+        if (lit.atom.kind !== 'rel' || !lit.atom.args.every(isSimpleExpr)) return false
+      } else if (lit.kind === 'not') {
+        if (lit.atom.kind !== 'rel' || !lit.atom.args.every(isSimpleExpr)) return false
+      } else if (lit.kind === 'compare') {
+        if (!isSimpleExpr(lit.left) || !isSimpleExpr(lit.right)) return false
+      } else {
+        return false
+      }
+    }
+  }
+  return true
+}
+
+function evalSimpleExpr(expr: Expr, env: Env): DatalogValue | null {
+  if (expr.kind === 'literal') return expr.value
+  if (expr.kind === 'var') return env.get(expr.name) ?? null
+  return null
+}
+
+function matchTupleToArgs(args: readonly Expr[], tuple: DatalogTuple, env: Env): Env | null {
+  if (args.length !== tuple.length) return null
+  let next: Env | null = null
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!
+    const val = tuple[i]!
+    if (arg.kind === 'wildcard') continue
+    if (arg.kind === 'literal') {
+      if (!equalValues(arg.value, val)) return null
+    } else if (arg.kind === 'var') {
+      if (arg.name.startsWith('_')) continue
+      const existing = (next ?? env).get(arg.name)
+      if (existing !== undefined) {
+        if (!equalValues(existing, val)) return null
+      } else {
+        next ??= new Map(env)
+        next.set(arg.name, val)
+      }
+    } else {
+      return null
+    }
+  }
+  return next ?? env
+}
+
+function evalCompare(op: string, l: DatalogValue, r: DatalogValue): boolean {
+  const cmp = compareValues(l, r)
+  switch (op) {
+    case '=': return equalValues(l, r)
+    case '!=': return !equalValues(l, r)
+    case '<': return cmp < 0
+    case '<=': return cmp <= 0
+    case '>': return cmp > 0
+    case '>=': return cmp >= 0
+    default: return false
+  }
+}
+
+function checkNegsAndCompares(
+  negs: readonly { readonly predicate: string; readonly args: readonly Expr[] }[],
+  compares: readonly Extract<BodyLiteral, { kind: 'compare' }>[],
+  relState: ReadonlyMap<string, ReadonlyMap<string, DatalogTuple>>,
+  env: Env,
+): boolean {
+  for (const c of compares) {
+    const lv = evalSimpleExpr(c.left, env)
+    const rv = evalSimpleExpr(c.right, env)
+    if (lv === null || rv === null || !evalCompare(c.op, lv, rv)) return false
+  }
+  for (const neg of negs) {
+    const rel = relState.get(neg.predicate)
+    if (rel === undefined) continue
+    for (const tuple of rel.values()) {
+      if (matchTupleToArgs(neg.args, tuple, env) !== null) return false
+    }
+  }
+  return true
+}
+
+function buildHeadTuple(rule: RuleStmt, env: Env): DatalogTuple | null {
+  const out: DatalogValue[] = []
+  for (const arg of rule.head.args) {
+    const v = evalSimpleExpr(arg, env)
+    if (v === null) return null
+    out.push(v)
+  }
+  return out
+}
+
+interface ParsedRule {
+  readonly rule: RuleStmt
+  readonly pos: readonly { readonly predicate: string; readonly args: readonly Expr[] }[]
+  readonly neg: readonly { readonly predicate: string; readonly args: readonly Expr[] }[]
+  readonly cmp: readonly Extract<BodyLiteral, { kind: 'compare' }>[]
+}
+
+function parseSimpleRule(rule: RuleStmt): ParsedRule {
+  const pos: { predicate: string; args: readonly Expr[] }[] = []
+  const neg: { predicate: string; args: readonly Expr[] }[] = []
+  const cmp: Extract<BodyLiteral, { kind: 'compare' }>[] = []
+  for (const lit of rule.body) {
+    if (lit.kind === 'atom' && lit.atom.kind === 'rel') pos.push({ predicate: lit.atom.predicate, args: lit.atom.args })
+    else if (lit.kind === 'not' && lit.atom.kind === 'rel') neg.push({ predicate: lit.atom.predicate, args: lit.atom.args })
+    else if (lit.kind === 'compare') cmp.push(lit)
+  }
+  return { rule, pos, neg, cmp }
+}
+
 /**
- * Portable, zero-SQLite incremental Datalog + Prolly View Engine.
+ * Evaluate a single rule with one positive atom pinned to `deltaTuples` (semi-naive delta join),
+ * or full join when `deltaPosIndex === -1`.
+ */
+function evalRuleJoin(
+  pr: ParsedRule,
+  relState: ReadonlyMap<string, ReadonlyMap<string, DatalogTuple>>,
+  deltaPosIndex: number,
+  deltaTuples: readonly DatalogTuple[] | null,
+  initialEnv: Env,
+  emit: (tuple: DatalogTuple) => void,
+): void {
+  const step = (idx: number, env: Env): void => {
+    if (idx === pr.pos.length) {
+      if (checkNegsAndCompares(pr.neg, pr.cmp, relState, env)) {
+        const head = buildHeadTuple(pr.rule, env)
+        if (head !== null) emit(head)
+      }
+      return
+    }
+    const atom = pr.pos[idx]!
+    const source: Iterable<DatalogTuple> = idx === deltaPosIndex && deltaTuples !== null
+      ? deltaTuples
+      : (relState.get(atom.predicate)?.values() ?? [])
+    for (const tuple of source) {
+      const nextEnv = matchTupleToArgs(atom.args, tuple, env)
+      if (nextEnv !== null) step(idx + 1, nextEnv)
+    }
+  }
+  step(0, initialEnv)
+}
+
+/**
+ * Portable, zero-SQLite incremental Datalog + Prolly-tree view engine.
  *
- * - Runs identically in browsers, Cloudflare Workers, and Node.
- * - Enforces strict base-vs-derived separation (rejects direct writes to derived relations).
- * - Feeds exact `(+derived, -derived)` deltas into `@chronolog/prolly`'s `mutateProllyTree`
- *   in O(Δ log N), supporting `order-keyed` prefix/range scans, inclusion/absence proofs,
- *   `savepoint()`/`rollback()` for undo-do-redo, and reactive delta subscriptions.
+ * - Runs **true stratum-by-stratum dirty tracking + Semi-Naive + DRed (Delete & Rederive)**
+ *   on standard Horn / stratified-negation / comparison strata (skipping untouched strata completely)
+ * - Falls back cleanly to `evaluateProgram` for aggregates/rank/builtins or custom accelerators
+ * - Maintains **O(1) key bucket indexes** and updates Prolly trees via O(k log N) `mutateProllyTree`
+ * - Enforces strict base-vs-derived write protection (`DATALOG_DERIVED_RELATION_WRITE_FORBIDDEN`)
+ * - Supports atomic `savepoint()` / `rollback()`, `order-keyed` prefix scans, and pure-JS proofs
  */
 export class IncrementalDatalogViews {
   readonly analyzed: AnalyzedProgram
@@ -190,12 +350,20 @@ export class IncrementalDatalogViews {
   readonly #evaluateOptions: EvaluateOptions
   readonly #customEvaluator: IncrementalDatalogViewsOptions['customEvaluator']
   readonly #baseRelNames = new Set<string>()
-  readonly #base = new Map<string, Map<string, DatalogTuple>>()
+  readonly #allRelations = new Map<string, Map<string, DatalogTuple>>()
   readonly #views = new Map<string, RelationRuntimeState>()
   readonly #listeners = new Map<string, Set<RelationDeltaListener>>()
   readonly #savepoints = new Map<number, SavepointState>()
+  readonly #stratumMeta: readonly {
+    readonly stratum: Stratum
+    readonly incremental: boolean
+    readonly parsedRules: readonly ParsedRule[]
+    readonly deps: ReadonlySet<string>
+    readonly headSet: ReadonlySet<string>
+  }[]
   #nextSavepointId = 1
   #initialized = false
+  #stats = { incrementalStrata: 0, skippedStrata: 0, fullFallbackStrata: 0 }
 
   constructor(
     program: string | DatalogProgram | AnalyzedProgram,
@@ -211,9 +379,9 @@ export class IncrementalDatalogViews {
     this.#customEvaluator = options.customEvaluator
 
     for (const [name, info] of this.analyzed.relations) {
+      this.#allRelations.set(name, new Map())
       if (info.role === 'base') {
         this.#baseRelNames.add(name)
-        this.#base.set(name, new Map())
       }
       const explicit = options.views?.[name]
       const proofKey = info.proofKey
@@ -232,6 +400,34 @@ export class IncrementalDatalogViews {
         })
       }
     }
+
+    // Seed any static ground facts declared directly in the Datalog program
+    for (const factStmt of this.analyzed.program.facts) {
+      if (factStmt.args.every(a => a.kind === 'literal')) {
+        const tuple = factStmt.args.map(a => a.kind === 'literal' ? a.value : ({ kind: 'null' } as const))
+        const rel = this.#allRelations.get(factStmt.predicate)
+        if (rel !== undefined) rel.set(tupleKeyHex(tuple), tuple)
+      }
+    }
+
+    this.#stratumMeta = this.analyzed.strata.map(stratum => {
+      const incremental = isIncrementalStratum(stratum)
+      const parsedRules = incremental ? stratum.rules.map(r => parseSimpleRule(r.rule)) : []
+      const deps = new Set<string>()
+      const headSet = new Set<string>(stratum.relations)
+      for (const { rule } of stratum.rules) {
+        for (const lit of rule.body) {
+          if ((lit.kind === 'atom' || lit.kind === 'not') && lit.atom.kind === 'rel') {
+            deps.add(lit.atom.predicate)
+          }
+        }
+      }
+      return { stratum, incremental, parsedRules, deps, headSet }
+    })
+  }
+
+  get stats(): IncrementalDatalogStats {
+    return { ...this.#stats }
   }
 
   async #ensureInitialized(): Promise<void> {
@@ -246,11 +442,10 @@ export class IncrementalDatalogViews {
     this.#initialized = true
   }
 
-  /** Apply authorized base-relation inserts and retractions, update Prolly roots incrementally, and emit exact deltas. */
+  /** Apply authorized base-relation inserts/retractions via Semi-Naive + DRed and incremental Prolly commits. */
   async applyDelta(delta: ViewDeltaInput): Promise<readonly RelationDelta[]> {
     await this.#ensureInitialized()
 
-    // Strict base-vs-derived guard: clients may NEVER assert/retract derived relations directly!
     for (const rel of Object.keys(delta.inserts ?? {})) {
       if (!this.#baseRelNames.has(rel)) {
         throw new Error(`DATALOG_DERIVED_RELATION_WRITE_FORBIDDEN:${rel}`)
@@ -262,118 +457,389 @@ export class IncrementalDatalogViews {
       }
     }
 
+    // Track exact base deltas (`+added`, `-removed`)
+    const relAdded = new Map<string, Map<string, DatalogTuple>>()
+    const relRemoved = new Map<string, Map<string, DatalogTuple>>()
+    const markAdded = (rel: string, k: string, t: DatalogTuple) => {
+      let m = relAdded.get(rel); if (m === undefined) { m = new Map(); relAdded.set(rel, m) }
+      m.set(k, t)
+    }
+    const markRemoved = (rel: string, k: string, t: DatalogTuple) => {
+      let m = relRemoved.get(rel); if (m === undefined) { m = new Map(); relRemoved.set(rel, m) }
+      m.set(k, t)
+    }
+
     for (const [rel, tuples] of Object.entries(delta.retractions ?? {})) {
-      const map = this.#base.get(rel)!
+      const map = this.#allRelations.get(rel)!
       for (const tuple of tuples) {
-        map.delete(tupleKeyHex(tuple))
+        const k = tupleKeyHex(tuple)
+        if (map.delete(k)) markRemoved(rel, k, tuple)
       }
     }
     for (const [rel, tuples] of Object.entries(delta.inserts ?? {})) {
-      const map = this.#base.get(rel)!
+      const map = this.#allRelations.get(rel)!
       for (const tuple of tuples) {
-        map.set(tupleKeyHex(tuple), tuple)
-      }
-    }
-
-    const baseInput: Record<string, readonly DatalogTuple[]> = {}
-    for (const [rel, map] of this.#base) {
-      baseInput[rel] = [...map.values()]
-    }
-
-    const evalRes = this.#customEvaluator !== undefined
-      ? this.#customEvaluator(this.analyzed, baseInput, this.#evaluateOptions)
-      : evaluateProgram(this.analyzed, {
-          ...this.#evaluateOptions,
-          facts: baseInput,
-        })
-
-    const emitted: RelationDelta[] = []
-    for (const view of this.#views.values()) {
-      const nextTuples = new Map<string, DatalogTuple>()
-      for (const tuple of evalRes.query(view.relation)) {
-        nextTuples.set(tupleKeyHex(tuple), tuple)
-      }
-
-      const added: DatalogTuple[] = []
-      const removed: DatalogTuple[] = []
-      for (const [key, tuple] of nextTuples) {
-        if (!view.tuples.has(key)) added.push(tuple)
-      }
-      for (const [key, tuple] of view.tuples) {
-        if (!nextTuples.has(key)) removed.push(tuple)
-      }
-      if (added.length === 0 && removed.length === 0) continue
-
-      const nextBuckets = buildBuckets(nextTuples, view.keyColumns)
-      const mutations: ProllyMutation[] = []
-      for (const [keyHex, prevBucket] of view.buckets) {
-        if (!nextBuckets.has(keyHex)) {
-          mutations.push({ type: 'delete', key: prevBucket.keyBytes })
+        const k = tupleKeyHex(tuple)
+        const wasRemoved = relRemoved.get(rel)?.delete(k) ?? false
+        if (!map.has(k)) {
+          map.set(k, tuple)
+          if (!wasRemoved) markAdded(rel, k, tuple)
         }
       }
-      for (const [keyHex, nextBucket] of nextBuckets) {
+    }
+
+    // Check if we must run customEvaluator or full oracle fallback for any dirty non-incremental stratum
+    const useFullFallback = this.#customEvaluator !== undefined ||
+      this.#stratumMeta.some(m => !m.incremental && [...m.deps].some(d => (relAdded.get(d)?.size ?? 0) > 0 || (relRemoved.get(d)?.size ?? 0) > 0))
+
+    if (useFullFallback) {
+      this.#stats.fullFallbackStrata += 1
+      const baseInput: Record<string, readonly DatalogTuple[]> = {}
+      for (const rel of this.#baseRelNames) {
+        baseInput[rel] = [...this.#allRelations.get(rel)!.values()]
+      }
+      const evalRes = this.#customEvaluator !== undefined
+        ? this.#customEvaluator(this.analyzed, baseInput, this.#evaluateOptions)
+        : evaluateProgram(this.analyzed, { ...this.#evaluateOptions, facts: baseInput })
+
+      for (const [relName, currentMap] of this.#allRelations) {
+        if (this.#baseRelNames.has(relName)) continue
+        const nextTuples = evalRes.query(relName)
+        const nextMap = new Map<string, DatalogTuple>()
+        for (const t of nextTuples) nextMap.set(tupleKeyHex(t), t)
+        for (const [k, t] of currentMap) {
+          if (!nextMap.has(k)) markRemoved(relName, k, t)
+        }
+        for (const [k, t] of nextMap) {
+          if (!currentMap.has(k)) markAdded(relName, k, t)
+        }
+        this.#allRelations.set(relName, nextMap)
+      }
+    } else {
+      // Stratum-by-stratum true Semi-Naive + DRed!
+      for (const meta of this.#stratumMeta) {
+        if (meta.stratum.rules.length === 0) continue
+        const anyDepChanged = [...meta.deps].some(
+          d => (relAdded.get(d)?.size ?? 0) > 0 || (relRemoved.get(d)?.size ?? 0) > 0,
+        )
+        if (!anyDepChanged) {
+          this.#stats.skippedStrata += 1
+          continue
+        }
+        this.#stats.incrementalStrata += 1
+        this.#maintainStratumDRed(meta, relAdded, relRemoved)
+      }
+    }
+
+    // Incrementally update ONLY views whose relations had non-empty deltas (O(changed keys) Prolly commit!)
+    const emitted: RelationDelta[] = []
+    for (const [relName, view] of this.#views) {
+      const addedMap = relAdded.get(relName)
+      const removedMap = relRemoved.get(relName)
+      const added = addedMap !== undefined ? [...addedMap.values()] : []
+      const removed = removedMap !== undefined ? [...removedMap.values()] : []
+      if (added.length === 0 && removed.length === 0) continue
+
+      const touchedKeys = new Set<string>()
+      for (const t of removed) {
+        const tKey = tupleKeyHex(t)
+        view.tuples.delete(tKey)
+        const { keyHex } = encodeKeyForTuple(t, view.keyColumns)
+        touchedKeys.add(keyHex)
+        const bucket = view.buckets.get(keyHex)
+        if (bucket !== undefined) bucket.byTupleKey.delete(tKey)
+      }
+      for (const t of added) {
+        const tKey = tupleKeyHex(t)
+        view.tuples.set(tKey, t)
+        const { keyHex, keyBytes } = encodeKeyForTuple(t, view.keyColumns)
+        touchedKeys.add(keyHex)
+        const bucket = view.buckets.get(keyHex)
+        if (bucket === undefined) {
+          const byTupleKey = new Map<string, DatalogTuple>([[tKey, t]])
+          view.buckets.set(keyHex, { keyBytes, valueBytes: new Uint8Array(0), tuples: [], byTupleKey })
+        } else {
+          bucket.byTupleKey.set(tKey, t)
+        }
+      }
+
+      const mutations: ProllyMutation[] = []
+      for (const keyHex of touchedKeys) {
         const prevBucket = view.buckets.get(keyHex)
-        if (prevBucket === undefined || !bytesEqual(prevBucket.valueBytes, nextBucket.valueBytes)) {
-          mutations.push({ type: 'set', key: nextBucket.keyBytes, value: nextBucket.valueBytes })
+        if (prevBucket === undefined) continue
+        if (prevBucket.byTupleKey.size === 0) {
+          view.buckets.delete(keyHex)
+          mutations.push({ type: 'delete', key: prevBucket.keyBytes })
+        } else {
+          const nextBucket = finalizeBucket(prevBucket.keyBytes, prevBucket.byTupleKey)
+          if (!bytesEqual(prevBucket.valueBytes, nextBucket.valueBytes)) {
+            view.buckets.set(keyHex, nextBucket)
+            mutations.push({ type: 'set', key: nextBucket.keyBytes, value: nextBucket.valueBytes })
+          }
         }
       }
 
       if (mutations.length > 0) {
         view.root = await mutateProllyTree(this.#cas, view.root, mutations, { partition: this.#partition })
       }
-      view.tuples = nextTuples
-      view.buckets = nextBuckets
 
-      const change: RelationDelta = {
-        relation: view.relation,
-        root: view.root,
-        added,
-        removed,
-      }
-      emitted.push(change)
-      const subs = this.#listeners.get(view.relation)
-      if (subs !== undefined) {
-        for (const fn of subs) fn(change)
+      const relDelta: RelationDelta = { relation: relName, root: view.root, added, removed }
+      emitted.push(relDelta)
+      const listeners = this.#listeners.get(relName)
+      if (listeners !== undefined) {
+        for (const fn of listeners) fn(relDelta)
       }
     }
 
     return emitted
   }
 
-  /** Capture a savepoint for deterministic undo-do-redo rollback. */
-  async savepoint(): Promise<number> {
-    await this.#ensureInitialized()
-    const id = this.#nextSavepointId++
-    const baseCopy = new Map<string, Map<string, DatalogTuple>>()
-    for (const [rel, map] of this.#base) baseCopy.set(rel, new Map(map))
-    const derivedCopy = new Map<string, {
-      readonly root: string
-      readonly tuples: Map<string, DatalogTuple>
-      readonly buckets: Map<string, { readonly keyBytes: Uint8Array; readonly valueBytes: Uint8Array }>
-    }>()
-    for (const [rel, view] of this.#views) {
-      derivedCopy.set(rel, {
-        root: view.root,
-        tuples: new Map(view.tuples),
-        buckets: new Map(view.buckets),
-      })
+  /**
+   * DRed (Delete & Rederive) + Semi-Naive fixpoint maintenance for one stratum.
+   * Handles positive joins, recursive cycles, comparisons, and stratified negation!
+   */
+  #maintainStratumDRed(
+    meta: {
+      readonly parsedRules: readonly ParsedRule[]
+      readonly headSet: ReadonlySet<string>
+    },
+    relAdded: Map<string, Map<string, DatalogTuple>>,
+    relRemoved: Map<string, Map<string, DatalogTuple>>,
+  ): void {
+    // Snapshot pre-stratum derived state so we compute exact net deltas at the end
+    const beforeStratum = new Map<string, Map<string, DatalogTuple>>()
+    for (const h of meta.headSet) {
+      beforeStratum.set(h, new Map(this.#allRelations.get(h)))
     }
-    this.#savepoints.set(id, { base: baseCopy, derived: derivedCopy })
+
+    // Phase 1 (Over-deletion): find all tuples in this stratum whose derivation depended on a
+    // retracted positive fact OR a newly inserted negated fact (stratified negation)!
+    const overDeleted = new Map<string, Map<string, DatalogTuple>>()
+    const deleteFrontier = new Map<string, Map<string, DatalogTuple>>()
+    for (const h of meta.headSet) {
+      overDeleted.set(h, new Map())
+      deleteFrontier.set(h, new Map())
+    }
+
+    const queueOverDelete = (rel: string, tuple: DatalogTuple) => {
+      const k = tupleKeyHex(tuple)
+      const current = this.#allRelations.get(rel)!
+      if (current.delete(k)) {
+        overDeleted.get(rel)!.set(k, tuple)
+        deleteFrontier.get(rel)!.set(k, tuple)
+      }
+    }
+
+    // Seed over-deletions from lower-stratum retractions (positive atoms) and lower-stratum inserts (negated atoms)
+    // Note: when checking deleted positive atoms, we join against the state including deleted tuples.
+    const stateWithDeleted = new Map<string, Map<string, DatalogTuple>>()
+    for (const [name, m] of this.#allRelations) {
+      const combined = new Map(m)
+      const rem = relRemoved.get(name)
+      if (rem !== undefined) for (const [k, t] of rem) combined.set(k, t)
+      stateWithDeleted.set(name, combined)
+    }
+
+    for (const pr of meta.parsedRules) {
+      const headRel = pr.rule.head.predicate
+      // Retracted positive deps -> over-delete matching head tuples
+      for (let i = 0; i < pr.pos.length; i++) {
+        const dep = pr.pos[i]!.predicate
+        const rem = relRemoved.get(dep)
+        if (rem !== undefined && rem.size > 0) {
+          evalRuleJoin(pr, stateWithDeleted, i, [...rem.values()], new Map(), t => queueOverDelete(headRel, t))
+        }
+      }
+      // Inserted negated deps -> over-delete head tuples whose negation now fails!
+      for (const negAtom of pr.neg) {
+        const addedNeg = relAdded.get(negAtom.predicate)
+        if (addedNeg !== undefined && addedNeg.size > 0) {
+          // Over-delete any currently present head tuple derivable while ignoring the negation
+          for (const negTuple of addedNeg.values()) {
+            const env0 = matchTupleToArgs(negAtom.args, negTuple, new Map())
+            if (env0 !== null) {
+              const noNegRule: ParsedRule = { ...pr, neg: [] }
+              evalRuleJoin(noNegRule, stateWithDeleted, -1, null, env0, t => queueOverDelete(headRel, t))
+            }
+          }
+        }
+      }
+    }
+
+    // Propagate over-deletions recursively within this stratum to fixpoint
+    for (;;) {
+      let anyProp = false
+      const wave = new Map<string, DatalogTuple[]>()
+      for (const [h, m] of deleteFrontier) {
+        if (m.size > 0) {
+          wave.set(h, [...m.values()])
+          m.clear()
+          anyProp = true
+        }
+      }
+      if (!anyProp) break
+      for (const pr of meta.parsedRules) {
+        const headRel = pr.rule.head.predicate
+        for (let i = 0; i < pr.pos.length; i++) {
+          const dep = pr.pos[i]!.predicate
+          const w = wave.get(dep)
+          if (w !== undefined && w.length > 0) {
+            evalRuleJoin(pr, stateWithDeleted, i, w, new Map(), t => queueOverDelete(headRel, t))
+          }
+        }
+      }
+    }
+
+    // Phase 2 (Rederivation): check every over-deleted tuple for an alternative valid proof
+    // using ONLY surviving facts in `this.#allRelations`!
+    const insertFrontier = new Map<string, Map<string, DatalogTuple>>()
+    for (const h of meta.headSet) insertFrontier.set(h, new Map())
+
+    const addFact = (rel: string, tuple: DatalogTuple) => {
+      const k = tupleKeyHex(tuple)
+      const current = this.#allRelations.get(rel)!
+      if (!current.has(k)) {
+        current.set(k, tuple)
+        insertFrontier.get(rel)!.set(k, tuple)
+      }
+    }
+
+    for (const pr of meta.parsedRules) {
+      const headRel = pr.rule.head.predicate
+      const deletedSet = overDeleted.get(headRel)!
+      if (deletedSet.size === 0) continue
+      for (const candidate of deletedSet.values()) {
+        const env0 = matchTupleToArgs(pr.rule.head.args, candidate, new Map())
+        if (env0 === null) continue
+        let found = false
+        evalRuleJoin(pr, this.#allRelations, -1, null, env0, t => {
+          if (!found && tupleKeyHex(t) === tupleKeyHex(candidate)) {
+            found = true
+            addFact(headRel, candidate)
+          }
+        })
+      }
+    }
+
+    // Phase 3 (Semi-Naive Insertion): seed from lower-stratum positive inserts and lower-stratum
+    // negated retractions (which may now unblock derivations!), then iterate semi-naive to fixpoint.
+    for (const pr of meta.parsedRules) {
+      const headRel = pr.rule.head.predicate
+      for (let i = 0; i < pr.pos.length; i++) {
+        const dep = pr.pos[i]!.predicate
+        const ins = relAdded.get(dep)
+        if (ins !== undefined && ins.size > 0) {
+          evalRuleJoin(pr, this.#allRelations, i, [...ins.values()], new Map(), t => addFact(headRel, t))
+        }
+      }
+      for (const negAtom of pr.neg) {
+        const remNeg = relRemoved.get(negAtom.predicate)
+        if (remNeg !== undefined && remNeg.size > 0) {
+          for (const remTuple of remNeg.values()) {
+            const env0 = matchTupleToArgs(negAtom.args, remTuple, new Map())
+            if (env0 !== null) {
+              evalRuleJoin(pr, this.#allRelations, -1, null, env0, t => addFact(headRel, t))
+            }
+          }
+        }
+      }
+    }
+
+    // Semi-naive recursive fixpoint over `insertFrontier`
+    for (;;) {
+      let anyNew = false
+      const wave = new Map<string, DatalogTuple[]>()
+      for (const [h, m] of insertFrontier) {
+        if (m.size > 0) {
+          wave.set(h, [...m.values()])
+          m.clear()
+          anyNew = true
+        }
+      }
+      if (!anyNew) break
+      for (const pr of meta.parsedRules) {
+        const headRel = pr.rule.head.predicate
+        for (let i = 0; i < pr.pos.length; i++) {
+          const dep = pr.pos[i]!.predicate
+          const w = wave.get(dep)
+          if (w !== undefined && w.length > 0) {
+            evalRuleJoin(pr, this.#allRelations, i, w, new Map(), t => addFact(headRel, t))
+          }
+        }
+      }
+    }
+
+    // Emit exact net deltas (`beforeStratum` -> `this.#allRelations`) for downstream strata & Prolly views
+    for (const h of meta.headSet) {
+      const before = beforeStratum.get(h)!
+      const after = this.#allRelations.get(h)!
+      for (const [k, t] of before) {
+        if (!after.has(k)) {
+          let m = relRemoved.get(h); if (m === undefined) { m = new Map(); relRemoved.set(h, m) }
+          m.set(k, t)
+        }
+      }
+      for (const [k, t] of after) {
+        if (!before.has(k)) {
+          let m = relAdded.get(h); if (m === undefined) { m = new Map(); relAdded.set(h, m) }
+          m.set(k, t)
+        }
+      }
+    }
+  }
+
+  /** Differential verification helper: checks every tracked relation against the `reference.ts` oracle. */
+  verifyAgainstOracle(): { readonly ok: boolean; readonly mismatches: readonly string[] } {
+    const baseInput: Record<string, readonly DatalogTuple[]> = {}
+    for (const rel of this.#baseRelNames) {
+      baseInput[rel] = [...this.#allRelations.get(rel)!.values()]
+    }
+    const oracle = evaluateProgram(this.analyzed, { ...this.#evaluateOptions, facts: baseInput })
+    const mismatches: string[] = []
+    for (const [relName, currentMap] of this.#allRelations) {
+      const expected = oracle.query(relName)
+      const expKeys = new Set(expected.map(tupleKeyHex))
+      if (expKeys.size !== currentMap.size || [...currentMap.keys()].some(k => !expKeys.has(k))) {
+        mismatches.push(relName)
+      }
+    }
+    return { ok: mismatches.length === 0, mismatches }
+  }
+
+  /** Create a lightweight rollback savepoint for staged transaction abort/rewind. */
+  savepoint(): number {
+    const id = this.#nextSavepointId++
+    const allClone = new Map<string, Map<string, DatalogTuple>>()
+    for (const [rel, map] of this.#allRelations) allClone.set(rel, new Map(map))
+    const viewClone = new Map<string, { readonly root: string; readonly tuples: Map<string, DatalogTuple>; readonly buckets: Map<string, BucketEntry> }>()
+    for (const [rel, view] of this.#views) {
+      const bClone = new Map<string, BucketEntry>()
+      for (const [k, b] of view.buckets) {
+        bClone.set(k, { keyBytes: b.keyBytes, valueBytes: b.valueBytes, tuples: b.tuples.slice(), byTupleKey: new Map(b.byTupleKey) })
+      }
+      viewClone.set(rel, { root: view.root, tuples: new Map(view.tuples), buckets: bClone })
+    }
+    this.#savepoints.set(id, { allRelations: allClone, views: viewClone })
     return id
   }
 
-  /** Roll back base relations, derived tuples, and Prolly roots to an earlier savepoint. */
+  /** Roll back all base, derived, and Prolly-view state to a prior `savepoint()`. */
   rollback(savepointId: number): void {
-    const snap = this.#savepoints.get(savepointId)
-    if (snap === undefined) throw new Error(`DATALOG_UNKNOWN_SAVEPOINT:${savepointId}`)
-    this.#base.clear()
-    for (const [rel, map] of snap.base) this.#base.set(rel, new Map(map))
-    for (const [rel, view] of this.#views) {
-      const saved = snap.derived.get(rel)
-      if (saved !== undefined) {
-        view.root = saved.root
-        view.tuples = new Map(saved.tuples)
-        view.buckets = new Map(saved.buckets)
+    const sp = this.#savepoints.get(savepointId)
+    if (sp === undefined) throw new Error(`DATALOG_UNKNOWN_SAVEPOINT:${savepointId}`)
+    for (const [rel, map] of sp.allRelations) {
+      this.#allRelations.set(rel, new Map(map))
+    }
+    for (const [rel, snap] of sp.views) {
+      const view = this.#views.get(rel)
+      if (view !== undefined) {
+        view.root = snap.root
+        view.tuples = new Map(snap.tuples)
+        const bClone = new Map<string, BucketEntry>()
+        for (const [k, b] of snap.buckets) {
+          bClone.set(k, { keyBytes: b.keyBytes, valueBytes: b.valueBytes, tuples: b.tuples.slice(), byTupleKey: new Map(b.byTupleKey) })
+        }
+        view.buckets = bClone
       }
     }
     for (const id of [...this.#savepoints.keys()]) {
@@ -383,11 +849,8 @@ export class IncrementalDatalogViews {
 
   /** Current tuples of a tracked relation. */
   query(relation: string): readonly DatalogTuple[] {
-    const view = this.#views.get(relation)
-    if (view !== undefined) return [...view.tuples.values()]
-    const base = this.#base.get(relation)
-    if (base !== undefined) return [...base.values()]
-    return []
+    const rel = this.#allRelations.get(relation)
+    return rel !== undefined ? [...rel.values()] : []
   }
 
   /** Current Prolly tree root for a committed relation view. */
@@ -396,20 +859,13 @@ export class IncrementalDatalogViews {
     return view !== undefined && view.root.length > 0 ? view.root : null
   }
 
-  /** Lookup value for `key` (UTF-8 string or raw bytes) in a committed relation view. */
+  /** O(1) key bucket lookup in a committed relation view. */
   lookup(relation: string, key: string | Uint8Array): readonly DatalogTuple[] | undefined {
     const view = this.#views.get(relation)
     if (view === undefined) return undefined
     const keyBytes = typeof key === 'string' ? utf8(key) : key
-    const keyHex = bytesToHex(keyBytes)
-    if (!view.buckets.has(keyHex)) return undefined
-    const matched: DatalogTuple[] = []
-    for (const tuple of view.tuples.values()) {
-      if (encodeKeyForTuple(tuple, view.keyColumns).keyHex === keyHex) {
-        matched.push(tuple)
-      }
-    }
-    return matched
+    const bucket = view.buckets.get(bytesToHex(keyBytes))
+    return bucket === undefined ? undefined : bucket.tuples
   }
 
   /** JSON-safe projection of `lookup()` for reducer sandboxes (`ctx.importLocalView`). */

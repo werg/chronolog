@@ -57,7 +57,7 @@ describe('Phase 4: IncrementalDatalogViews + Prolly integration', () => {
 
     expect(views.query('can')).toHaveLength(3)
     const rootBeforeRevoke = views.rootOf('can')!
-    const sp = await views.savepoint()
+    const sp = views.savepoint()
 
     // Revoke alice -> bob delegation: MUST retract BOTH bob AND carol transitively!
     await views.applyDelta({
@@ -84,6 +84,32 @@ describe('Phase 4: IncrementalDatalogViews + Prolly integration', () => {
     views.rollback(sp)
     expect(views.query('can')).toHaveLength(3)
     expect(views.rootOf('can')).toBe(rootBeforeRevoke)
+
+    // Diamond rederivation (DRed): add alternative path root -> dave -> carol, revoke alice -> bob -> carol survives!
+    await views.applyDelta({
+      inserts: {
+        grant: [
+          [vString('root'), vString('dave'), vString('write'), vString('/work')],
+          [vString('dave'), vString('carol'), vString('delegate'), vString('/work')],
+        ],
+      },
+    })
+    await views.applyDelta({
+      inserts: {
+        revoke: [[vString('alice'), vString('bob'), vString('delegate'), vString('/work')]],
+      },
+    })
+    expect(views.verifyAgainstOracle()).toEqual({ ok: true, mismatches: [] })
+    expect(views.stats.incrementalStrata).toBeGreaterThan(0)
+    expect(views.stats.fullFallbackStrata).toBe(0)
+
+    // Unrelated dentry mutation skips ALL auth strata completely!
+    const skippedBefore = views.stats.skippedStrata
+    await views.applyDelta({
+      inserts: { dentry: [[vString('/tmp/x'), vString('ino-99'), vString('h99')]] },
+    })
+    expect(views.stats.skippedStrata).toBeGreaterThan(skippedBefore)
+    expect(views.verifyAgainstOracle()).toEqual({ ok: true, mismatches: [] })
   })
 
   it('maintains order-keyed Prolly trees incrementally for VFS prefix scans and pure-JS inclusion/absence proofs', async () => {

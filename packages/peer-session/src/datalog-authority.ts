@@ -266,6 +266,13 @@ export type AuthorityAssertion =
    * group again). A group without a policy is every reader's.
    */
   | { readonly relation: 'group_policy'; readonly group: string; readonly policy: GroupPolicy | null }
+  /**
+   * Who may read a published branch (needs `admin`), as a page host serves it: everyone, signed-in
+   * members, or the readers it names (accounts, device keys, links and invites); `hidden` answers
+   * others as if the branch did not exist. `null` removes the policy (everyone reads the branch).
+   * The host enforces it (a service-enforced read rule); a branch's data is the log's either way.
+   */
+  | { readonly relation: 'branch_policy'; readonly branch: string; readonly policy: BranchPolicy | null }
 
 /** How signed-in devices join a log (`admission_mode`). */
 export type AdmissionMode = 'attested' | 'approval'
@@ -346,6 +353,8 @@ function assertionToPart(a: AuthorityAssertion): FactPart {
       return { kind: 'assertion', relation: 'decline_join', tuple: [a.principalHex] }
     case 'group_policy':
       return { kind: 'assertion', relation: 'group_policy', tuple: [a.group, a.policy === null ? '' : bytesToHex(encodeKernelCbor(canonicalGroupPolicy(a.policy)))] }
+    case 'branch_policy':
+      return { kind: 'assertion', relation: 'branch_policy', tuple: [a.branch, a.policy === null ? '' : bytesToHex(encodeKernelCbor(canonicalBranchPolicy(a.policy)))] }
   }
 }
 
@@ -549,6 +558,13 @@ export function partToAssertion(part: FactPart): AuthorityAssertion | null {
       let policy: GroupPolicy | null
       try { policy = parseGroupPolicy(decodeKernelCbor(hexToBytes(t[1]))) } catch { return null }
       return policy === null ? null : { relation: 'group_policy', group: t[0], policy }
+    }
+    case 'branch_policy': {
+      if (t.length !== 2 || typeof t[0] !== 'string' || !BRANCH.test(t[0]) || typeof t[1] !== 'string') return null
+      if (t[1] === '') return { relation: 'branch_policy', branch: t[0], policy: null }
+      let policy: BranchPolicy | null
+      try { policy = parseBranchPolicy(decodeKernelCbor(hexToBytes(t[1]))) } catch { return null }
+      return policy === null ? null : { relation: 'branch_policy', branch: t[0], policy }
     }
     default:
       return null
@@ -899,6 +915,7 @@ export interface AuthorityRegistersRecord {
   readonly joinRequests?: ReadonlyMap<string, JoinRequest>
   readonly groupPolicies?: ReadonlyMap<string, GroupPolicy>
   readonly staleGroups?: ReadonlySet<string>
+  readonly branchPolicies?: ReadonlyMap<string, BranchPolicy>
 }
 
 /**
@@ -945,6 +962,76 @@ export function parseGroupPolicy(raw: unknown): GroupPolicy | null {
 function canonicalGroupPolicy(policy: GroupPolicy): GroupPolicy {
   const parsed = parseGroupPolicy(policy)
   if (parsed === null) throw new Error('AUTHORITY_MALFORMED: invalid group policy')
+  return parsed
+}
+
+/**
+ * Who may read a published branch (`branch_policy`), in the shape `@chronolog/protocol`'s
+ * `evaluateBranchRead` reads: `read.mode` `all` (everyone), `members` (signed-in participants) or
+ * `restricted` (administrators, the owner and the readers named: `accounts`, device `keys`,
+ * `links` such as `invite:<id>`, attested org `groups`); `hidden` answers others as not found. A
+ * `personal` branch belongs to `owner` (its account or device key), who always reads it.
+ */
+export interface BranchPolicy {
+  readonly kind?: 'shared' | 'personal'
+  readonly owner?: { readonly accountId?: string; readonly publicKey?: string }
+  readonly read: {
+    readonly mode: 'all' | 'members' | 'restricted'
+    readonly accounts?: readonly string[]
+    readonly keys?: readonly string[]
+    readonly links?: readonly string[]
+    readonly groups?: readonly string[]
+    readonly hidden?: boolean
+  }
+}
+
+/** A branch policy in canonical form (sorted, deduplicated, empty fields left out), or null when malformed. */
+export function parseBranchPolicy(raw: unknown): BranchPolicy | null {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const v = raw as Record<string, unknown>
+  if (Object.keys(v).some(k => !['kind', 'owner', 'read'].includes(k))) return null
+  const read = v.read
+  if (read === null || typeof read !== 'object' || Array.isArray(read)) return null
+  const r = read as Record<string, unknown>
+  if (Object.keys(r).some(k => !['mode', 'accounts', 'keys', 'links', 'groups', 'hidden'].includes(k))) return null
+  if (r.mode !== 'all' && r.mode !== 'members' && r.mode !== 'restricted') return null
+  const outRead: Record<string, unknown> = { mode: r.mode }
+  for (const key of ['accounts', 'keys', 'links', 'groups'] as const) {
+    if (r[key] === undefined) continue
+    const list = sortedStrings(r[key])
+    if (list === null) return null
+    if (list.length > 0) outRead[key] = list
+  }
+  if (r.hidden !== undefined) {
+    if (typeof r.hidden !== 'boolean') return null
+    if (r.hidden) outRead.hidden = true
+  }
+  const out: { -readonly [K in keyof BranchPolicy]: BranchPolicy[K] } = { read: outRead as unknown as BranchPolicy['read'] }
+  if (v.kind !== undefined) {
+    if (v.kind !== 'shared' && v.kind !== 'personal') return null
+    if (v.kind === 'personal') out.kind = 'personal'
+  }
+  if (v.owner !== undefined) {
+    const o = v.owner
+    if (o === null || typeof o !== 'object' || Array.isArray(o)) return null
+    const owner = o as Record<string, unknown>
+    if (Object.keys(owner).some(k => k !== 'accountId' && k !== 'publicKey')) return null
+    const ownerOut: { accountId?: string; publicKey?: string } = {}
+    for (const key of ['accountId', 'publicKey'] as const) {
+      const value = owner[key]
+      if (value === undefined) continue
+      if (typeof value !== 'string' || value.length === 0 || value.length > 4096) return null
+      ownerOut[key] = value
+    }
+    if (Object.keys(ownerOut).length > 0) out.owner = ownerOut
+  }
+  if (out.kind === 'personal' && out.owner === undefined) return null
+  return out
+}
+
+function canonicalBranchPolicy(policy: BranchPolicy): BranchPolicy {
+  const parsed = parseBranchPolicy(policy)
+  if (parsed === null) throw new Error('AUTHORITY_MALFORMED: invalid branch policy')
   return parsed
 }
 
@@ -1028,6 +1115,8 @@ export class AuthorityRegisters {
   readonly joinRequests = new Map<string, JoinRequest>()
   /** Who holds each key group's keys (`group_policy`); a group without one is every reader's. */
   readonly groupPolicies = new Map<string, GroupPolicy>()
+  /** Who may read each published branch (`branch_policy`); a branch without one is everyone's. */
+  readonly branchPolicies = new Map<string, BranchPolicy>()
   /**
    * Key groups whose current epoch a member no longer entitled to it may hold (a device was
    * removed, or the group's policy narrowed) until a new epoch starts: an entitled admitter rotates them.
@@ -1072,6 +1161,7 @@ export class AuthorityRegisters {
     r.ownerGrant = this.ownerGrant
     for (const [k, v] of this.joinRequests) r.joinRequests.set(k, v)
     for (const [k, v] of this.groupPolicies) r.groupPolicies.set(k, v)
+    for (const [k, v] of this.branchPolicies) r.branchPolicies.set(k, v)
     for (const v of this.staleGroups) r.staleGroups.add(v)
     return r
   }
@@ -1100,6 +1190,7 @@ export class AuthorityRegisters {
       joinRequests: this.joinRequests,
       groupPolicies: this.groupPolicies,
       staleGroups: this.staleGroups,
+      branchPolicies: this.branchPolicies,
     }
   }
 
@@ -1125,6 +1216,7 @@ export class AuthorityRegisters {
     r.ownerGrant = record.ownerGrant ?? 'owner'
     for (const [k, v] of record.joinRequests ?? []) r.joinRequests.set(k, v)
     for (const [k, v] of record.groupPolicies ?? []) r.groupPolicies.set(k, v)
+    for (const [k, v] of record.branchPolicies ?? []) r.branchPolicies.set(k, v)
     for (const v of record.staleGroups ?? []) r.staleGroups.add(v)
     return r
   }
@@ -1310,6 +1402,12 @@ export function applyAuthorityFact(
       case 'decline_join': {
         if (!has('admit')) return reject('AUTHORITY_UNAUTHORIZED', 'declining a join request needs admit')
         next.joinRequests.delete(a.principalHex)
+        break
+      }
+      case 'branch_policy': {
+        if (!has('admin')) return reject('AUTHORITY_UNAUTHORIZED', 'setting who reads a branch needs admin')
+        if (a.policy === null) next.branchPolicies.delete(a.branch)
+        else next.branchPolicies.set(a.branch, a.policy)
         break
       }
       case 'group_policy': {

@@ -4168,7 +4168,11 @@ export function signTakeover(
 // ---------------------------------------------------------------------------
 
 export interface LogSessionSnapshot {
+  readonly pinId: number
   readonly stateRoot: string
+  readonly authorityRoot: string | null
+  readonly bindingsRoot: string
+  readonly importedViewRoots: Readonly<Record<string, string>>
   readonly pendingCount: number
   readonly topicToDomain: ReadonlyMap<string, string>
   readonly domains: ReadonlyMap<string, {
@@ -4341,6 +4345,8 @@ export class LogSession {
   readonly #domainSpecs = new Map<string, DomainSpec>()
   readonly #engines = new Map<string, DomainFoldEngine>()
   readonly #viewEngines = new Map<string, IncrementalDatalogViews>()
+  readonly #pinnedSnapshots = new Map<number, { readonly stateRoot: string; readonly importedViewRoots: Readonly<Record<string, string>> }>()
+  #nextSnapshotPinId = 1
   /** Each domain's settled prefix, applied once: a sync applies only the records it added. */
   readonly #settledEngines = new Map<string, { readonly engine: DomainFoldEngine; applied: number }>()
   readonly #initialBindings: Array<{ domain: string; topic: string; programHash: string; initialState: unknown }> = []
@@ -4708,18 +4714,80 @@ export class LogSession {
     return this.#viewEngines.get(domain)?.lookupJson(viewName, key)
   }
 
-  /** Canonical SHA-256 state commitment across all domains currently held by this session. */
+  #computeCommitmentParts(): {
+    readonly rootEntries: readonly (readonly [string, string])[]
+    readonly bindingEntries: readonly (readonly [string, string, string])[]
+    readonly authorityRoot: string | null
+    readonly bindingsRoot: string
+    readonly importedViewRoots: Readonly<Record<string, string>>
+    readonly stateRoot: string
+  } {
+    const rootEntries: Array<[string, string]> = []
+    const bindingEntries: Array<[string, string, string]> = []
+    for (const [domain, engine] of [...this.#engines.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) {
+      rootEntries.push([domain, engine.computeStateRoot()])
+      for (const topic of [...engine.topics].sort()) {
+        const hash = engine.getBinding(topic)
+        if (hash !== undefined) bindingEntries.push([domain, topic, hash])
+      }
+    }
+    const bindingsRoot = bytesToHex(sha256Sync(encodeKernelCbor(['chronolog/bindings/v1', bindingEntries])))
+    const rawGrants = this.#authorityView !== null ? this.#authorityView.grants(Number.MAX_SAFE_INTEGER) : undefined
+    const authorityRoot = rawGrants === undefined
+      ? null
+      : bytesToHex(sha256Sync(encodeKernelCbor([
+          'chronolog/authority-cut/v1',
+          Object.entries(rawGrants)
+            .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+            .map(([p, caps]) => [p, [...caps].sort()]),
+        ])))
+    const viewRootEntries: Array<[string, string]> = []
+    const importedViewRoots: Record<string, string> = {}
+    for (const [domain, views] of [...this.#viewEngines.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) {
+      for (const rel of [...views.analyzed.relations.keys()].sort()) {
+        const r = views.rootOf(rel)
+        if (r !== null) {
+          const k = `${domain}:${rel}`
+          importedViewRoots[k] = r
+          viewRootEntries.push([k, r])
+        }
+      }
+    }
+    const stateRoot = bytesToHex(sha256Sync(encodeKernelCbor([
+      'chronolog/session-state/v2',
+      rootEntries,
+      authorityRoot,
+      bindingsRoot,
+      viewRootEntries,
+    ])))
+    return {
+      rootEntries,
+      bindingEntries,
+      authorityRoot,
+      bindingsRoot,
+      importedViewRoots: Object.freeze(importedViewRoots),
+      stateRoot,
+    }
+  }
+
+  /** Number of currently pinned immutable snapshots (prevents premature CAS GC while handles are open). */
+  get pinnedSnapshotCount(): number {
+    return this.#pinnedSnapshots.size
+  }
+
+  /** Release a pinned snapshot handle once the caller is done reading from it. */
+  releaseSnapshot(pinId: number): boolean {
+    return this.#pinnedSnapshots.delete(pinId)
+  }
+
+  /** Canonical SHA-256 state commitment across all domains, authority cut, bindings, and local Prolly views. */
   computeStateRoot(): string {
-    const entries = [...this.#engines.entries()]
-      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
-      .map(([domain, engine]) => [domain, engine.computeStateRoot()])
-    return bytesToHex(sha256Sync(encodeKernelCbor(['chronolog/session-state/v1', entries])))
+    return this.#computeCommitmentParts().stateRoot
   }
 
   /**
-   * Capture an immutable point-in-time snapshot of all active domains, dynamic + genesis topics,
-   * topic bindings, and authority grants. Queries executed against this snapshot never observe
-   * subsequent mutations to the live session.
+   * Capture an immutable, GC-pinned point-in-time snapshot of all active domains, dynamic + genesis topics,
+   * topic bindings, authority grants, and registered local Prolly view roots.
    */
   captureSnapshot(): LogSessionSnapshot {
     const domains = new Map<string, {
@@ -4729,7 +4797,6 @@ export class LogSession {
       readonly programs: ReadonlyMap<string, ModuleProgram | undefined>
     }>()
     const topicToDomain = new Map<string, string>()
-    const rootEntries: Array<[string, string]> = []
     for (const [domain, engine] of [...this.#engines.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) {
       const states = new Map<string, unknown>()
       const programs = new Map<string, ModuleProgram | undefined>()
@@ -4739,16 +4806,21 @@ export class LogSession {
         topicToDomain.set(topic, domain)
       }
       const domainRoot = engine.computeStateRoot()
-      rootEntries.push([domain, domainRoot])
       domains.set(domain, { label: engine.label, stateRoot: domainRoot, states, programs })
     }
     const rawGrants = this.#authorityView !== null ? this.#authorityView.grants(Number.MAX_SAFE_INTEGER) : undefined
     const authorityGrants = rawGrants === undefined
       ? undefined
       : Object.freeze(Object.fromEntries(Object.entries(rawGrants).map(([k, v]) => [k, Object.freeze([...v])])))
-    const stateRoot = bytesToHex(sha256Sync(encodeKernelCbor(['chronolog/session-state/v1', rootEntries])))
+    const parts = this.#computeCommitmentParts()
+    const pinId = this.#nextSnapshotPinId++
+    this.#pinnedSnapshots.set(pinId, { stateRoot: parts.stateRoot, importedViewRoots: parts.importedViewRoots })
     return {
-      stateRoot,
+      pinId,
+      stateRoot: parts.stateRoot,
+      authorityRoot: parts.authorityRoot,
+      bindingsRoot: parts.bindingsRoot,
+      importedViewRoots: parts.importedViewRoots,
       pendingCount: this.pendingCount,
       topicToDomain,
       domains,

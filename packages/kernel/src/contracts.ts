@@ -21,6 +21,17 @@ export type ExecutionProfileId =
  */
 export type MeteringPolicy = 'bytecode' | 'cooperative' | 'none'
 
+/** Persistence tier for a Chronolog topic or live channel. */
+export type PersistenceTier = 'persistent' | 'ephemeral-shared' | 'ephemeral-local'
+
+/** Optional non-consensus WebGPU capability metadata (strictly for ephemeral UIs and verified local Jets). */
+export interface WebGpuCapability {
+  readonly available: boolean
+  readonly adapter?: string
+  readonly maxBufferSize?: number
+  readonly features?: readonly string[]
+}
+
 /** Explicit declaration of what a physical host environment can execute natively. */
 export interface HostCapabilityProfile {
   readonly precompiledModules: boolean
@@ -29,6 +40,7 @@ export interface HostCapabilityProfile {
   readonly interruptibleWorker: boolean
   readonly maxMemoryBytes: number
   readonly durableStorage: boolean
+  readonly webgpu?: WebGpuCapability
 }
 
 /** Optional linear-time and read-set preconditions attached to a command intent. */

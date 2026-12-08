@@ -163,6 +163,9 @@ export function serveLogApplication(
         id,
         revision: view.revision,
         stateRoot: view.stateRoot,
+        authorityRoot: view.authorityRoot,
+        bindingsRoot: view.bindingsRoot,
+        importedViewRoots: view.importedViewRoots,
         topics: view.topics,
         states,
         grants: grantsOf(session),
@@ -228,6 +231,8 @@ export function serveLogApplication(
     publishRelease: (params: Parameters<LogApplicationSession['publishRelease']>[0]) => session.publishRelease(params),
     unpublishRelease: (branch: string) => session.unpublishRelease(branch),
     setRoute: (key: string, branch: string | null) => session.setRoute(key, branch),
+    branchPolicies: () => session.branchPolicies(),
+    setBranchPolicy: (branch: string, policy: Parameters<LogApplicationSession['setBranchPolicy']>[1]) => session.setBranchPolicy(branch, policy),
     'signals.unsubscribe': (subscription: number) => {
       subscriptions.get(subscription)?.abort()
       return true
@@ -479,6 +484,9 @@ export async function connectLogApplication(port: LogOwnerPort, options: { reado
         readonly id: number
         readonly revision: LogRevision
         readonly stateRoot: string
+        readonly authorityRoot: string | null
+        readonly bindingsRoot: string
+        readonly importedViewRoots: Readonly<Record<string, string>>
         readonly topics: readonly string[]
         readonly states: Readonly<Record<string, unknown>>
         readonly grants: Readonly<Record<string, readonly string[]>>
@@ -488,6 +496,9 @@ export async function connectLogApplication(port: LogOwnerPort, options: { reado
       return {
         revision: opened.revision,
         stateRoot: opened.stateRoot,
+        authorityRoot: opened.authorityRoot,
+        bindingsRoot: opened.bindingsRoot,
+        importedViewRoots: opened.importedViewRoots,
         topics: capturedTopics,
         topic: <T>(name: string) => {
           if (released) throw new Error('READ_VIEW_RELEASED')

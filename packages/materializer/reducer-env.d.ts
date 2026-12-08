@@ -95,6 +95,34 @@ declare module 'chronolog:pages' {
   export function diffRoots(fromRoot: string | null, toRoot: string | null): MerklePagesDiff
 }
 
+declare module 'chronolog:prolly' {
+  export interface ProllyCreateOptions {
+    readonly keyMode?: 'order-keyed' | 'hash-keyed'
+    readonly domain?: string
+  }
+  export interface ProllyRangeQueryOptions {
+    readonly prefix?: string
+    readonly start?: string
+    readonly end?: string
+    readonly limit?: number
+  }
+  export type ProllyStringMutation =
+    | { readonly type: 'set'; readonly key: string; readonly value: string }
+    | { readonly type: 'delete'; readonly key: string }
+  export interface ProllyStringEntry {
+    readonly key: string
+    readonly value: string
+    readonly valueHash: string
+  }
+  export function createEmpty(options?: ProllyCreateOptions): string
+  export function get(root: string, key: string): string | null
+  export function set(root: string, key: string, value: string): string
+  export function del(root: string, key: string): string
+  export function mutate(root: string, ops: readonly ProllyStringMutation[]): string
+  export function range(root: string, options?: ProllyRangeQueryOptions): readonly ProllyStringEntry[]
+  export function count(root: string): number
+}
+
 declare module 'chronolog/reducer' {
   export interface InputSchema {
     readonly type?: 'string' | 'number' | 'integer' | 'boolean' | 'null' | 'object' | 'array'

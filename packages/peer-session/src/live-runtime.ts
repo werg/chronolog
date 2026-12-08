@@ -1,10 +1,23 @@
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
+import {
+  decodeSignedFact,
+  encodeSignedFact,
+  EphemeralTopicEngine,
+  signFact,
+  type AuthorityOracle,
+  type DomainProgram,
+  type EphemeralApplyResult,
+  type EphemeralChangeListener,
+  type EphemeralStreamMeta,
+  type EphemeralTopicSpec,
+  type PersistenceTier,
+} from '@chronolog/kernel'
 import type { JsonValue } from '@chronolog/protocol'
 import type { LogApplicationSession, LogSignalSendOptions, SnapshotHandle } from './log-application.js'
 
-export type PersistenceTier = 'persistent' | 'ephemeral-shared' | 'ephemeral-local'
+export type { PersistenceTier }
 
-export type FramedChannelKind = 'pty' | 'pipe' | 'preview' | 'tool-stream'
+export type FramedChannelKind = 'pty' | 'pipe' | 'preview' | 'tool-stream' | 'framebuffer' | 'gpu-surface'
 
 export interface ChannelFrame {
   readonly channelId: string
@@ -53,35 +66,215 @@ export interface FramedChannel {
 }
 
 export interface LiveRuntimeOptions {
-  /** Signal topic prefix for `ephemeral-shared` channels (default: `'live/'`). */
+  /** Signal topic prefix for `ephemeral-shared` topics/channels (default: `'ephemeral/'`). */
   readonly signalPrefix?: string
 }
 
 export interface LiveRuntime {
   readonly session: LogApplicationSession
+  /** The self-sovereign in-memory ephemeral topic engine backing this runtime. */
+  readonly ephemeral: EphemeralTopicEngine
+  /** Register a self-sovereign ephemeral topic backed by any pinned `DomainProgram` reducer. */
+  registerEphemeralTopic(spec: EphemeralTopicSpec): () => void
+  /** Author, ML-DSA-65 sign, reduce locally, and (when `ephemeral-shared`) relay a signed ephemeral fact. */
+  submitEphemeral(params: {
+    readonly topic: string
+    readonly command: string
+    readonly input: unknown
+    readonly anchor?: SnapshotHandle
+    readonly stream?: Omit<EphemeralStreamMeta, 'anchorStateRoot'> & { readonly anchorStateRoot?: string }
+    readonly to?: string | null
+    readonly signalOptions?: LogSignalSendOptions
+  }): Promise<EphemeralApplyResult>
+  /** Read current reduced state of an ephemeral topic. */
+  ephemeralState<T = unknown>(topic: string): T | undefined
+  /** Subscribe to verified reduced state transitions on an ephemeral topic. */
+  onEphemeralChange(topic: string, listener: EphemeralChangeListener): () => void
+  /** Open a typed `FramedChannel` (PTY, pipe, preview, framebuffer, gpu-surface) backed by a self-sovereign ephemeral topic. */
   openChannel(options: OpenChannelOptions): FramedChannel
   close(): void
 }
 
-function isChannelFrame(value: unknown): value is ChannelFrame {
+interface RelayedEphemeralWire {
+  readonly kind: 'chronolog-ephemeral-fact/v1'
+  readonly topic: string
+  readonly factHex: string
+  readonly stream?: EphemeralStreamMeta
+}
+
+function isRelayedEphemeralWire(value: unknown): value is RelayedEphemeralWire {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) return false
   const rec = value as Record<string, unknown>
-  return typeof rec.channelId === 'string' &&
-    typeof rec.streamId === 'string' &&
-    typeof rec.seq === 'number' &&
-    typeof rec.anchorStateRoot === 'string'
+  return rec.kind === 'chronolog-ephemeral-fact/v1' &&
+    typeof rec.topic === 'string' &&
+    typeof rec.factHex === 'string'
+}
+
+function hexToU8(hex: string): Uint8Array {
+  const out = new Uint8Array(hex.length / 2)
+  for (let i = 0; i < out.length; i++) {
+    out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16)
+  }
+  return out
+}
+
+/** Built-in deterministic ring-buffer stream reducer backing `FramedChannel` ephemeral topics. */
+function createChannelStreamProgram(maxBuffer: number): DomainProgram {
+  return {
+    hash: bytesToHex(sha256Sync(utf8(`chronolog/ephemeral-channel-stream/v1:${maxBuffer}`))),
+    reduce(state, command, input) {
+      const prev = (state !== null && typeof state === 'object' && Array.isArray((state as { frames?: unknown }).frames))
+        ? (state as { readonly frames: readonly ChannelFrame[] }).frames
+        : []
+      if (command !== 'frame' || input === null || typeof input !== 'object') {
+        return { state: { frames: prev, lastFrame: prev[prev.length - 1] ?? null } }
+      }
+      const frame = input as ChannelFrame
+      const next = prev.concat(frame)
+      if (next.length > maxBuffer) next.splice(0, next.length - maxBuffer)
+      return { state: { frames: next, lastFrame: frame } }
+    },
+  }
+}
+
+/** Build a live `AuthorityOracle` delegating directly to the session's folded Datalog authority. */
+function sessionAuthorityOracle(session: LogApplicationSession): AuthorityOracle {
+  return {
+    can(principalHex, action) {
+      // Allow all log members with the required capability (or writers/admins for ephemeral signals)
+      if (session.can(action, principalHex)) return true
+      if (action === 'write' && (session.can('writer', principalHex) || session.can('admin', principalHex))) return true
+      if (action === 'read' && (session.can('reader', principalHex) || session.can('write', principalHex) || session.can('admin', principalHex))) return true
+      // If authority hasn't booted on an open test log, fall back to creator/self check
+      if (session.session.authority === null) return principalHex === session.publicKeyHex
+      return false
+    },
+    grants() {
+      return session.session.authority?.grants(Number.MAX_SAFE_INTEGER) ?? { [session.publicKeyHex]: ['admin', 'write', 'read'] }
+    },
+    isSealed() {
+      return false
+    },
+    fuelBudget() {
+      return { mode: 'unmetered' }
+    },
+  }
+}
+
+/** Capture read-only durable topic states for one-way durable -> ephemeral reads. */
+function captureDurableTopics(session: LogApplicationSession, anchor?: SnapshotHandle): Readonly<Record<string, unknown>> {
+  const out: Record<string, unknown> = {}
+  const topics = session.genesis.domains.flatMap(d => d.topics)
+  for (const t of topics) {
+    out[t] = anchor !== undefined ? anchor.topic(t) : session.topic(t)
+  }
+  return out
 }
 
 /**
- * Create a live-execution runtime over a `LogApplicationSession` unifying:
- * - `'persistent'` (durable on-log mutations via `session.submit`)
- * - `'ephemeral-shared'` (anchored `SignalStream` frames via `session.signals`, never stored in log history)
- * - `'ephemeral-local'` (zero-network local reactive channels for cursors, preview state, local PTYs)
+ * Create a self-sovereign live-execution runtime over a `LogApplicationSession`.
+ *
+ * Every ephemeral topic and `FramedChannel` (PTY, pipe, preview, `framebuffer`, `gpu-surface`)
+ * runs pinned Chronolog reducers over ML-DSA-65 `SignedFact`s governed by the log's own
+ * Datalog authority and key groups — simply without persisting ephemeral facts to durable history.
  */
 export function createLiveRuntime(session: LogApplicationSession, options: LiveRuntimeOptions = {}): LiveRuntime {
-  const signalPrefix = options.signalPrefix ?? 'live/'
-  const openChannels = new Set<() => void>()
+  const signalPrefix = options.signalPrefix ?? 'ephemeral/'
+  const ephemeral = new EphemeralTopicEngine({ logId: session.logId })
+  const authority = sessionAuthorityOracle(session)
+  const topicSpecs = new Map<string, EphemeralTopicSpec>()
+  const stoppers = new Set<() => void>()
   let streamCounter = 0
+
+  const registerEphemeralTopic = (spec: EphemeralTopicSpec): (() => void) => {
+    ephemeral.registerTopic(spec)
+    topicSpecs.set(spec.topic, spec)
+    const ac = new AbortController()
+
+    if (spec.persistence === 'ephemeral-shared') {
+      const sigTopic = `${signalPrefix}${spec.topic}`
+      void (async () => {
+        try {
+          for await (const sig of session.signals.subscribe({ topics: [sigTopic], signal: ac.signal })) {
+            if (ac.signal.aborted) break
+            if (!isRelayedEphemeralWire(sig.payload) || sig.payload.topic !== spec.topic) continue
+            try {
+              const fact = decodeSignedFact(hexToU8(sig.payload.factHex))
+              await ephemeral.applySignedFact({
+                fact,
+                authority,
+                authorityPosition: Number.MAX_SAFE_INTEGER,
+                durableTopics: captureDurableTopics(session),
+                localViewReader: (d, v, k) => session.getViewEngine(d)?.lookupJson(v, k),
+                ...(sig.payload.stream !== undefined ? { stream: sig.payload.stream } : {}),
+              })
+            } catch {
+              // Malformed or invalidly signed ephemeral relay frame is ignored cleanly
+            }
+          }
+        } catch {
+          // Subscription closed/aborted
+        }
+      })()
+    }
+
+    const cleanup = (): void => {
+      ac.abort()
+      ephemeral.unregisterTopic(spec.topic)
+      topicSpecs.delete(spec.topic)
+      stoppers.delete(cleanup)
+    }
+    stoppers.add(cleanup)
+    session.signal.addEventListener('abort', cleanup, { once: true })
+    return cleanup
+  }
+
+  const submitEphemeral: LiveRuntime['submitEphemeral'] = async (params) => {
+    const spec = topicSpecs.get(params.topic)
+    if (spec === undefined) throw new Error(`EPHEMERAL_TOPIC_UNKNOWN:${params.topic}`)
+    const nowMs = Date.now()
+    const anchorStateRoot = params.stream?.anchorStateRoot ?? params.anchor?.revision.stateRoot ?? session.session.computeStateRoot()
+    const streamMeta: EphemeralStreamMeta | undefined = params.stream === undefined
+      ? undefined
+      : { ...params.stream, anchorStateRoot }
+
+    const fact = signFact(
+      {
+        v: 1,
+        author: session.identity.publicKey,
+        authorTime: nowMs,
+        target: { kind: 'log', logId: session.logId },
+        label: spec.label,
+        parts: [{ kind: 'command', topic: params.topic, command: params.command, input: params.input }],
+      },
+      session.identity.signingSeed,
+    )
+
+    const [applied] = await ephemeral.applySignedFact({
+      fact,
+      authority,
+      authorityPosition: Number.MAX_SAFE_INTEGER,
+      durableTopics: captureDurableTopics(session, params.anchor),
+      localViewReader: (d, v, k) => session.getViewEngine(d)?.lookupJson(v, k),
+      ...(streamMeta !== undefined ? { stream: streamMeta } : {}),
+      nowMs,
+    })
+
+    if (applied?.ok === true && spec.persistence === 'ephemeral-shared') {
+      const wire: RelayedEphemeralWire = {
+        kind: 'chronolog-ephemeral-fact/v1',
+        topic: params.topic,
+        factHex: bytesToHex(encodeSignedFact(fact)),
+        ...(streamMeta !== undefined ? { stream: streamMeta } : {}),
+      }
+      await session.signals.send(`${signalPrefix}${params.topic}`, wire, {
+        ...(params.to !== undefined ? { to: params.to } : {}),
+        ...params.signalOptions,
+      })
+    }
+
+    return applied ?? { ok: false, factId: '', intentId: '', topic: params.topic, state: null, reason: 'EPHEMERAL_EMPTY_RESULT' }
+  }
 
   const openChannel = (spec: OpenChannelOptions): FramedChannel => {
     const kind: FramedChannelKind = spec.kind ?? 'preview'
@@ -90,44 +283,46 @@ export function createLiveRuntime(session: LogApplicationSession, options: LiveR
     const echoLocal = spec.echoLocal ?? true
     const anchorStateRoot = spec.anchor?.revision.stateRoot ?? session.session.computeStateRoot()
     const streamId = bytesToHex(sha256Sync(utf8(`${session.logId}:${session.publicKeyHex}:${spec.channelId}:${++streamCounter}`))).slice(0, 24)
-    const signalTopic = `${signalPrefix}${spec.channelId}`
+    const ephemeralTopicName = `channel/${spec.channelId}`
 
     const listeners = new Set<(frame: ChannelFrame) => void>()
-    const buffer: ChannelFrame[] = []
+    const localBuffer: ChannelFrame[] = []
     let seq = 0
     let closed = false
-    const ac = new AbortController()
 
-    const pushLocal = (frame: ChannelFrame): void => {
-      if (closed) return
-      buffer.push(frame)
-      if (buffer.length > maxBuffer) buffer.splice(0, buffer.length - maxBuffer)
-      for (const fn of listeners) fn(frame)
-    }
+    let unregisterTopic: (() => void) | null = null
+    let unsubEphemeral: (() => void) | null = null
 
-    if (tier === 'ephemeral-shared') {
-      void (async () => {
-        try {
-          for await (const sig of session.signals.subscribe({ topics: [signalTopic], signal: ac.signal })) {
-            if (closed) break
-            if (isChannelFrame(sig.payload) && sig.payload.channelId === spec.channelId) {
-              pushLocal(sig.payload)
-            }
-          }
-        } catch {
-          // Subscription closed or aborted
-        }
-      })()
+    if (tier !== 'persistent') {
+      unregisterTopic = registerEphemeralTopic({
+        topic: ephemeralTopicName,
+        label: 'public',
+        persistence: tier,
+        program: createChannelStreamProgram(maxBuffer),
+        initialState: { frames: [], lastFrame: null },
+        maxWindowFacts: maxBuffer * 2,
+      })
+      unsubEphemeral = ephemeral.subscribe(ephemeralTopicName, ev => {
+        if (closed) return
+        const st = ev.state as { readonly lastFrame?: ChannelFrame | null } | null
+        const frame = st?.lastFrame
+        if (frame == null) return
+        if (!echoLocal && frame.streamId === streamId && ev.authorHex === session.publicKeyHex) return
+        localBuffer.push(frame)
+        if (localBuffer.length > maxBuffer) localBuffer.splice(0, localBuffer.length - maxBuffer)
+        for (const fn of listeners) fn(frame)
+      })
     }
 
     const close = (): void => {
       if (closed) return
       closed = true
-      ac.abort()
+      unsubEphemeral?.()
+      unregisterTopic?.()
       listeners.clear()
-      openChannels.delete(close)
+      stoppers.delete(close)
     }
-    openChannels.add(close)
+    stoppers.add(close)
     session.signal.addEventListener('abort', close, { once: true })
 
     return {
@@ -157,27 +352,35 @@ export function createLiveRuntime(session: LogApplicationSession, options: LiveR
           sentAtMs: Date.now(),
         }
 
-        if (tier === 'ephemeral-local') {
-          pushLocal(frame)
+        if (tier === 'persistent') {
+          const targetTopic = sendOpts.topic ?? spec.channelId
+          await session.submit({ updates: [{ topic: targetTopic, input: frame }] })
+          localBuffer.push(frame)
+          if (localBuffer.length > maxBuffer) localBuffer.splice(0, localBuffer.length - maxBuffer)
+          for (const fn of listeners) fn(frame)
           return frame
         }
-        if (tier === 'ephemeral-shared') {
-          await session.signals.send(signalTopic, frame, {
-            ...(spec.to !== undefined ? { to: spec.to } : {}),
-            ...sendOpts.signalOptions,
-          })
-          if (echoLocal) pushLocal(frame)
-          return frame
-        }
-        // tier === 'persistent'
-        const targetTopic = sendOpts.topic ?? spec.channelId
-        await session.submit({ updates: [{ topic: targetTopic, input: frame }] })
-        pushLocal(frame)
+
+        const res = await submitEphemeral({
+          topic: ephemeralTopicName,
+          command: 'frame',
+          input: frame,
+          ...(spec.anchor !== undefined ? { anchor: spec.anchor } : {}),
+          stream: {
+            streamId,
+            seq: frame.seq,
+            anchorStateRoot,
+            ...(spec.supersedesStream !== undefined ? { supersedesStream: spec.supersedesStream } : {}),
+          },
+          ...(spec.to !== undefined ? { to: spec.to } : {}),
+          ...(sendOpts.signalOptions !== undefined ? { signalOptions: sendOpts.signalOptions } : {}),
+        })
+        if (!res.ok) throw new Error(`LIVE_CHANNEL_REJECTED:${res.reason ?? 'unknown'}`)
         return frame
       },
       onFrame(listener, opts = {}) {
         if (opts.replayBuffer === true) {
-          for (const frame of buffer) listener(frame)
+          for (const frame of localBuffer) listener(frame)
         }
         listeners.add(listener)
         return () => { listeners.delete(listener) }
@@ -188,7 +391,7 @@ export function createLiveRuntime(session: LogApplicationSession, options: LiveR
         return { factId: submitted.id }
       },
       buffered() {
-        return buffer.slice()
+        return localBuffer.slice()
       },
       close,
     }
@@ -196,10 +399,19 @@ export function createLiveRuntime(session: LogApplicationSession, options: LiveR
 
   return {
     session,
+    ephemeral,
+    registerEphemeralTopic,
+    submitEphemeral,
+    ephemeralState<T = unknown>(topic: string): T | undefined {
+      return ephemeral.getState(topic) as T | undefined
+    },
+    onEphemeralChange(topic, listener) {
+      return ephemeral.subscribe(topic, listener)
+    },
     openChannel,
     close() {
-      for (const closeFn of [...openChannels]) closeFn()
-      openChannels.clear()
+      for (const stop of [...stoppers]) stop()
+      stoppers.clear()
     },
   }
 }

@@ -157,7 +157,7 @@ export function lintDeterminism(source: string, file = 'index.js'): readonly Det
   return diagnostics
 }
 
-const BUILTIN_IMPORT_RE = /(?:from\s*['"]|import\s*['"]|import\s*\(\s*['"])(chronolog:(?:crypto|cas|sqlite|wasm|pages))['"]/gu
+const BUILTIN_IMPORT_RE = /(?:from\s*['"]|import\s*['"]|import\s*\(\s*['"])(chronolog:(?:crypto|cas|sqlite|wasm|pages|prolly))['"]/gu
 
 /** Auto-detect minimal chronolog:* builtins imported by JS/TS source files. */
 export function detectRequiredBuiltins(sources: Iterable<string>): readonly ChronologBuiltinName[] {

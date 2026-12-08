@@ -1,0 +1,291 @@
+import { bytesToHex } from '@chronolog/canonical'
+import {
+  computeFactId,
+  computeIntentId,
+  verifySignedFact,
+  type FactLabel,
+  type SignedFact,
+} from './codec.js'
+import type { PersistenceTier } from './contracts.js'
+import type {
+  AuthorityOracle,
+  DomainFoldContext,
+  DomainProgram,
+} from './domain-fold.js'
+import { SovereignFuelMeter, ZERO_USAGE, type CostSchedule, DEFAULT_COST_SCHEDULE } from './fuel.js'
+
+export interface EphemeralTopicSpec {
+  readonly topic: string
+  readonly label: FactLabel
+  readonly persistence: Exclude<PersistenceTier, 'persistent'>
+  readonly program: DomainProgram
+  readonly initialState?: unknown
+  /** Optional sliding TTL for ephemeral facts (milliseconds); 0/undefined = manual/window eviction only. */
+  readonly ttlMs?: number
+  /** Maximum retained ephemeral facts in memory per topic (default: 512). */
+  readonly maxWindowFacts?: number
+  /** Optional explicit authority capability required to write to this ephemeral topic (default: `'write'`). */
+  readonly requiredCapability?: string
+}
+
+export interface EphemeralStreamMeta {
+  readonly streamId: string
+  readonly seq: number
+  readonly anchorStateRoot: string
+  readonly supersedesStream?: string | undefined
+  readonly expiresAtMs?: number | undefined
+}
+
+export interface EphemeralApplyResult {
+  readonly ok: boolean
+  readonly factId: string
+  readonly intentId: string
+  readonly topic: string
+  readonly state: unknown
+  readonly reason?: string
+  readonly superseded?: boolean
+}
+
+export type EphemeralChangeListener = (event: {
+  readonly topic: string
+  readonly factId: string
+  readonly authorHex: string
+  readonly state: unknown
+  readonly stream?: EphemeralStreamMeta
+}) => void
+
+interface EphemeralTopicRuntime {
+  readonly spec: EphemeralTopicSpec
+  state: unknown
+  readonly seenFactIds: Set<string>
+  readonly factOrder: Array<{ readonly factId: string; readonly receivedAtMs: number; readonly expiresAtMs: number | null }>
+  readonly supersededStreams: Set<string>
+  readonly latestStreamSeq: Map<string, number>
+  readonly listeners: Set<EphemeralChangeListener>
+}
+
+/**
+ * Self-sovereign, non-persisted Chronolog topic engine.
+ *
+ * Ephemeral topics are NOT a separate side-channel bolt-on: they run the **exact same
+ * `DomainProgram` reducers**, verify **ML-DSA-65 `SignedFact` signatures**, enforce the
+ * log's **Datalog `AuthorityOracle`**, and read durable topics read-only (strictly one-way:
+ * durable topics NEVER observe ephemeral state). They simply live purely in memory with
+ * bounded sliding windows, TTL expiry, and `supersedesStream` coalescing — zero disk
+ * persistence and zero durable history bloat.
+ */
+export class EphemeralTopicEngine {
+  readonly logId: string
+  readonly #costSchedule: CostSchedule
+  readonly #topics = new Map<string, EphemeralTopicRuntime>()
+
+  constructor(options: { readonly logId: string; readonly costSchedule?: CostSchedule }) {
+    this.logId = options.logId
+    this.#costSchedule = options.costSchedule ?? DEFAULT_COST_SCHEDULE
+  }
+
+  registerTopic(spec: EphemeralTopicSpec): void {
+    this.#topics.set(spec.topic, {
+      spec,
+      state: spec.initialState === undefined ? null : structuredClone(spec.initialState),
+      seenFactIds: new Set(),
+      factOrder: [],
+      supersededStreams: new Set(),
+      latestStreamSeq: new Map(),
+      listeners: new Set(),
+    })
+  }
+
+  unregisterTopic(topic: string): boolean {
+    const rt = this.#topics.get(topic)
+    if (rt !== undefined) rt.listeners.clear()
+    return this.#topics.delete(topic)
+  }
+
+  hasTopic(topic: string): boolean {
+    return this.#topics.has(topic)
+  }
+
+  listTopics(): readonly string[] {
+    return [...this.#topics.keys()].sort()
+  }
+
+  getState(topic: string): unknown {
+    const rt = this.#topics.get(topic)
+    return rt === undefined ? undefined : structuredClone(rt.state)
+  }
+
+  subscribe(topic: string, listener: EphemeralChangeListener): () => void {
+    const rt = this.#topics.get(topic)
+    if (rt === undefined) throw new Error(`EPHEMERAL_TOPIC_UNKNOWN:${topic}`)
+    rt.listeners.add(listener)
+    return () => { rt.listeners.delete(listener) }
+  }
+
+  /**
+   * Verify and fold one signed ephemeral `SignedFact` through its topic's pinned `DomainProgram`.
+   *
+   * Security & sovereignty invariants enforced on every peer:
+   * 1. Verifies ML-DSA-65 signature over the fact (never trusts relay framing)
+   * 2. Verifies target `logId` matches this log
+   * 3. Checks `authority.can(authorHex, requiredCapability, topic)` against the log's own Datalog authority
+   * 4. Drops superseded streams (`supersedesStream`) and out-of-order stale stream seqs cleanly
+   * 5. Executes `program.reduce` with read-only access to anchored durable topics + `localViewReader`
+   */
+  async applySignedFact(params: {
+    readonly fact: SignedFact
+    readonly authority: AuthorityOracle
+    readonly authorityPosition: number
+    readonly durableTopics?: Readonly<Record<string, unknown>>
+    readonly localViewReader?: (domain: string, viewName: string, key: string) => unknown
+    readonly stream?: EphemeralStreamMeta
+    readonly nowMs?: number
+  }): Promise<readonly EphemeralApplyResult[]> {
+    const { fact, authority, authorityPosition, stream } = params
+    const nowMs = params.nowMs ?? Date.now()
+    const factId = computeFactId(fact)
+    const intentId = computeIntentId(fact)
+    const authorHex = bytesToHex(fact.author)
+
+    // 1. Target & cryptographic signature verification
+    if (fact.target.kind !== 'log' || fact.target.logId !== this.logId) {
+      return [{ ok: false, factId, intentId, topic: '', state: null, reason: 'EPHEMERAL_LOG_MISMATCH' }]
+    }
+    if (!verifySignedFact(fact)) {
+      return [{ ok: false, factId, intentId, topic: '', state: null, reason: 'EPHEMERAL_SIGNATURE_INVALID' }]
+    }
+
+    const results: EphemeralApplyResult[] = []
+    const readableDurable = params.durableTopics ?? {}
+
+    for (const part of fact.parts) {
+      if (part.kind !== 'command') continue
+      const rt = this.#topics.get(part.topic)
+      if (rt === undefined) {
+        results.push({ ok: false, factId, intentId, topic: part.topic, state: null, reason: `EPHEMERAL_TOPIC_UNKNOWN:${part.topic}` })
+        continue
+      }
+
+      // Deduplicate re-relayed ephemeral facts
+      if (rt.seenFactIds.has(factId)) {
+        results.push({ ok: true, factId, intentId, topic: part.topic, state: structuredClone(rt.state) })
+        continue
+      }
+
+      // Drop expired or superseded stream frames cleanly
+      if (stream?.expiresAtMs !== undefined && nowMs > stream.expiresAtMs) {
+        results.push({ ok: false, factId, intentId, topic: part.topic, state: structuredClone(rt.state), reason: 'EPHEMERAL_EXPIRED' })
+        continue
+      }
+      if (stream !== undefined) {
+        if (stream.supersedesStream !== undefined) {
+          rt.supersededStreams.add(stream.supersedesStream)
+        }
+        if (rt.supersededStreams.has(stream.streamId)) {
+          results.push({ ok: false, factId, intentId, topic: part.topic, state: structuredClone(rt.state), reason: 'EPHEMERAL_STREAM_SUPERSEDED', superseded: true })
+          continue
+        }
+        const prevSeq = rt.latestStreamSeq.get(stream.streamId) ?? 0
+        if (stream.seq <= prevSeq) {
+          results.push({ ok: false, factId, intentId, topic: part.topic, state: structuredClone(rt.state), reason: 'EPHEMERAL_STREAM_STALE_SEQ', superseded: true })
+          continue
+        }
+      }
+
+      // Self-sovereign authority check via log's Datalog AuthorityOracle
+      const requiredCap = rt.spec.requiredCapability ?? 'write'
+      const hasCap = authority.can(authorHex, requiredCap, part.topic, authorityPosition) ||
+        authority.can(authorHex, 'admin', part.topic, authorityPosition)
+      if (!hasCap) {
+        results.push({ ok: false, factId, intentId, topic: part.topic, state: structuredClone(rt.state), reason: `EPHEMERAL_UNAUTHORIZED:${requiredCap}` })
+        continue
+      }
+
+      const meter = new SovereignFuelMeter({ schedule: this.#costSchedule, budget: this.#costSchedule.perFactMaxFuel })
+      const ctx: DomainFoldContext = {
+        domain: `ephemeral:${rt.spec.persistence}`,
+        topic: part.topic,
+        label: rt.spec.label,
+        author: fact.author,
+        authorHex,
+        factId,
+        intentId,
+        effectiveTimeMs: fact.authorTime ?? nowMs,
+        settled: false,
+        meter,
+        readableTopics: () => structuredClone(readableDurable),
+        authorityGrants: () => authority.grants?.(authorityPosition),
+        topicPrograms: () => new Map([[part.topic, rt.spec.program.hash]]),
+        can: (action, resource, pHex) => authority.can(pHex ?? authorHex, action, resource, authorityPosition),
+        readTopic: (t) => (Object.hasOwn(readableDurable, t) ? structuredClone(readableDurable[t]) : undefined),
+        importLocalView: (d, v, k) => params.localViewReader?.(d, v, k),
+      }
+
+      let nextState: unknown
+      try {
+        const outcome = await rt.spec.program.reduce(structuredClone(rt.state), part.command, part.input, ctx)
+        nextState = outcome.state
+      } catch (err) {
+        results.push({
+          ok: false,
+          factId,
+          intentId,
+          topic: part.topic,
+          state: structuredClone(rt.state),
+          reason: err instanceof Error ? err.message : String(err),
+        })
+        continue
+      }
+
+      rt.state = structuredClone(nextState)
+      rt.seenFactIds.add(factId)
+      const expiresAtMs = stream?.expiresAtMs ?? (rt.spec.ttlMs !== undefined && rt.spec.ttlMs > 0 ? nowMs + rt.spec.ttlMs : null)
+      rt.factOrder.push({ factId, receivedAtMs: nowMs, expiresAtMs })
+      if (stream !== undefined) {
+        rt.latestStreamSeq.set(stream.streamId, stream.seq)
+      }
+
+      // Enforce bounded in-memory sliding window (never grows unboundedly!)
+      const maxWin = Math.max(1, rt.spec.maxWindowFacts ?? 512)
+      while (rt.factOrder.length > maxWin) {
+        const evicted = rt.factOrder.shift()
+        if (evicted !== undefined) rt.seenFactIds.delete(evicted.factId)
+      }
+
+      for (const listener of rt.listeners) {
+        listener({
+          topic: part.topic,
+          factId,
+          authorHex,
+          state: structuredClone(rt.state),
+          ...(stream !== undefined ? { stream } : {}),
+        })
+      }
+
+      results.push({ ok: true, factId, intentId, topic: part.topic, state: structuredClone(rt.state) })
+    }
+
+    return results
+  }
+
+  /** Garbage-collect expired ephemeral dedup entries across all registered topics. */
+  gc(nowMs: number = Date.now()): number {
+    let removed = 0
+    for (const rt of this.#topics.values()) {
+      let i = 0
+      while (i < rt.factOrder.length) {
+        const entry = rt.factOrder[i]!
+        if (entry.expiresAtMs !== null && entry.expiresAtMs <= nowMs) {
+          rt.factOrder.splice(i, 1)
+          rt.seenFactIds.delete(entry.factId)
+          removed++
+        } else {
+          i++
+        }
+      }
+    }
+    return removed
+  }
+
+  static readonly ZERO_USAGE = ZERO_USAGE
+}
