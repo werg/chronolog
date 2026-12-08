@@ -8,6 +8,7 @@
 import type { QuickJsSandboxOptions, ReducerSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, type BytesStore } from '@chronolog/records'
 import type { CommandOutcomeRecord } from '@chronolog/kernel'
+import { computeIntentId } from '@chronolog/kernel'
 import { bytesToHex, hexToBytes, utf8 } from '@chronolog/canonical'
 import { importSigningPrivateKey } from '@chronolog/protocol'
 import { decryptEpochPayload, encryptEpochPayload } from '@chronolog/crypto'
@@ -603,11 +604,14 @@ export class LogApplicationSession {
     }
     const id = operationId ?? authored.factId
     this.#operations.set(id, record)
-    // Kept by the caller's operation id and by fact id: what a program sees as the write
-    // (`tx.opId`, `tx.operationId`) finds it again, as do writes made without an operation id
+    // Kept by the caller's operation id, by fact id and by intent id: what a program sees as the
+    // write (`tx.opId`, `tx.operationId`: the intent id) finds it again, as do writes made without
+    // an operation id
     const bytes = utf8(JSON.stringify(record))
     if (operationId !== undefined) await this.#store.put(this.#operationKey(operationId), bytes)
     await this.#store.put(this.#factOperationKey(authored.factId), bytes)
+    const intentId = computeIntentId(authored.fact)
+    if (intentId !== authored.factId) await this.#store.put(this.#factOperationKey(intentId), bytes)
     this.#kick(0)
     return this.#operation(id, record)
   }

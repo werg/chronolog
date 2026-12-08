@@ -69,6 +69,12 @@ describe('the application session over a log service', () => {
     const factId = (await named.inspect()).opId
     expect((await (await a.operations.get(factId))!.inspect()).opId).toBe(factId)
     const insertFact = (await insert.inspect()).opId
+    // ... and by the id the program itself saw (op_id(), tx.opId: the intent id)
+    await a.write('tasks', 'exec', { command: 'exec', arguments: { statements: [{ sql: 'INSERT INTO tasks(id) SELECT op_id()', params: [] }] } })
+    const seen = (await rowsOf(a)).find(id => /^[0-9a-f]{64}$/u.test(id))!
+    expect(seen).toBeDefined()
+    expect(await a.operations.get(seen)).not.toBeNull()
+    await a.write('tasks', 'exec', { command: 'exec', arguments: { statements: [{ sql: 'DELETE FROM tasks WHERE id = ?', params: [seen] }] } })
 
     // Reopened from the device store, offline: the table is there before any sync, and writes
     // are found by operation id and by fact id, including one made without an operation id
