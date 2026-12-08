@@ -60,7 +60,7 @@ describe('effects through the common source settlement', () => {
     const f = await effectFixture({ privateLog: true })
     try {
       expect(f.release.record.owner.logId).toBe(f.session.logId)
-      expect(f.release.settlement.activeContract.partition).toBe('log')
+      expect(f.release.settlement.kind === 'input-frontier' && f.release.settlement.activeContract.partition).toBe('log')
       const target = recipient(f.session)
       expect((await createEffectDeliverySupervisor({ store: new MemoryBytesStore(), owner: f.owner, sink: target }).execute({ release: f.release })).status).toBe('completed')
       expect(await target.readState()).toBe(17)
@@ -171,7 +171,8 @@ describe('effects through the common source settlement', () => {
       expect(result.kind).toBe('released')
       if (result.kind !== 'released') return
       expect(result.release.id).toBe(f.release.id)
-      expect(result.release.settlement.id).not.toBe(f.release.settlement.id)
+      const frontierId = (r: typeof f.release) => (r.settlement.kind === 'input-frontier' ? r.settlement.id : null)
+      expect(frontierId(result.release)).not.toBe(frontierId(f.release))
       expect((await supervisor().execute({ release: result.release })).status).toBe('completed')
       expect(sends).toBe(1); expect(await target.readState()).toBe(17)
     } finally { await f.close() }

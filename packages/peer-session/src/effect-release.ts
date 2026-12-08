@@ -23,12 +23,27 @@ import type { ApplicationSession } from './session.js'
 import type { LogApplicationSession } from './log-application.js'
 import type { CommandOptions } from './session-types.js'
 
+/**
+ * Where a released effect's write settled: an application session's common accepted input frontier,
+ * or a log's settlement of the write (the domain statement at `height` that sequenced it).
+ * Neither is a second effect certificate.
+ */
+export type EffectSettlement =
+  | ({ readonly kind: 'input-frontier' } & InputSettlementFrontier)
+  | {
+      readonly kind: 'log-statement'
+      readonly logId: string
+      readonly domain: string
+      readonly height: number
+      readonly position: number
+      readonly statementTimeMs: number
+    }
+
 export interface VerifiedEffectRelease {
   readonly kind: 'chronolog-verified-effect-release/v1'
   readonly id: string
   readonly record: EffectReleaseRecord
-  /** The source's common accepted input frontier; this is not a second effect certificate. */
-  readonly settlement: InputSettlementFrontier
+  readonly settlement: EffectSettlement
 }
 export type EffectReleaseResult = { readonly kind: 'released'; readonly release: VerifiedEffectRelease } |
   { readonly kind: 'pending' | 'unsupported'; readonly reason: string }
@@ -119,7 +134,7 @@ export function createSessionEffects(session: ApplicationSession, options: { rea
         if (await captured.view.opOutcome?.(record.releaseOpId) !== 'accepted')
           return { kind: 'unsupported', reason: 'release-operation-not-accepted' }
         const release = freeze(structuredClone({ kind: 'chronolog-verified-effect-release/v1' as const,
-          id: effectReleaseId(record), record, settlement: captured.settlement }))
+          id: effectReleaseId(record), record, settlement: { kind: 'input-frontier' as const, ...captured.settlement } }))
         verified.add(release)
         return { kind: 'released', release }
       } finally { captured.release() }
@@ -179,8 +194,7 @@ export function createLogApplicationEffects(
       if (chosen.part.outcome === undefined) return { kind: 'pending', reason: 'release-operation-not-folded' }
       if (chosen.part.outcome !== 'accepted') return { kind: 'unsupported', reason: 'release-operation-not-accepted' }
       const payload = (chosen.part.input ?? null) as JsonValue
-      const view = await app.readView()
-      try {
+      {
         const record = normalizeEffectReleaseRecord({
           format: 'chronolog-effect-release/v1',
           effectId: logEffectId(owner.logId, params.releaseFactId, chosen.index),
@@ -191,16 +205,14 @@ export function createLogApplicationEffects(
           payloadDigest: effectPayloadDigest(payload),
           releaseOpId: params.releaseFactId,
         })
-        // The log's settled position (its own settlement, not an input-settlement certificate)
-        const settlement = {
-          statement: {
-            logId: owner.logId,
-            height: command.height,
-            stateRoot: view.revision.stateRoot,
-            digest: view.revision.digest,
-          },
-          activeContract: { partition: params.domain },
-        } as unknown as InputSettlementFrontier
+        const settlement: EffectSettlement = {
+          kind: 'log-statement',
+          logId: owner.logId,
+          domain: params.domain,
+          height: command.height,
+          position: command.position,
+          statementTimeMs: command.statementTimeMs,
+        }
         const release = freeze(structuredClone({
           kind: 'chronolog-verified-effect-release/v1' as const,
           id: effectReleaseId(record),
@@ -209,8 +221,6 @@ export function createLogApplicationEffects(
         }))
         verified.add(release)
         return { kind: 'released', release }
-      } finally {
-        view.release()
       }
     },
   })
