@@ -1781,9 +1781,31 @@ export class LogService {
     })
   }
 
-  fetchLockbox(logId: string, group: string, epoch: number, recipientHex: string): Promise<GroupLockbox | null> {
+  /**
+   * A recipient's sealed lockbox for a group epoch. A lockbox opens only for its recipient, but
+   * whether one exists says who is in a group: a log that hides metadata (`trustAxes.metadata:
+   * 'hardened'`) answers only a request signed by the recipient or by a key courier (`deliver_keys`).
+   */
+  fetchLockbox(
+    logId: string,
+    group: string,
+    epoch: number,
+    recipientHex: string,
+    options?: { readonly reader?: SignedHostRequest<{ readonly group: string; readonly epoch: number; readonly recipientHex: string }> },
+  ): Promise<GroupLockbox | null> {
     return this.#run(async () => {
-      await this.#getLog(logId)
+      const log = await this.#getLog(logId)
+      if (log.genesis.trustAxes.metadata === 'hardened') {
+        const reader = options?.reader
+        if (reader === undefined) throw new Error('LOCKBOX_FETCH_UNAUTHORIZED: this log answers signed lockbox requests only')
+        const body = reader.body as { group?: unknown; epoch?: unknown; recipientHex?: unknown } | null
+        if (body?.group !== group || body.epoch !== epoch || body.recipientHex !== recipientHex) throw new Error('LOCKBOX_FETCH_UNAUTHORIZED: REQUEST_MISMATCH')
+        const checked = await this.#checkRequest(log, reader, 'fetch_lockbox', null)
+        if (!checked.ok) throw new Error(checked.reason)
+        if (checked.signerHex !== recipientHex && !log.authorityEval.queryCan(vString(checked.signerHex), vString('deliver_keys'), vString(logId)).allowed) {
+          throw new Error('LOCKBOX_FETCH_UNAUTHORIZED: only the recipient or a key courier')
+        }
+      }
       return this.#get<GroupLockbox>(LogStoreKeys.lockbox(logId, group, epoch, recipientHex))
     })
   }
@@ -4474,7 +4496,24 @@ export class LogSession {
   readonly identity: LogPrincipalIdentity
   readonly host: LogServiceApi | null
   readonly #now: () => number
-  readonly trustAxes: TrustAxesConfig
+  /**
+   * The trust axes this session acts under: each is the stronger of what the log's genesis sets
+   * (learned at boot) and what this session was opened with. A device never weakens a log's choice.
+   */
+  get trustAxes(): TrustAxesConfig {
+    const g = this.#genesisAxes
+    if (g === null) return this.#localAxes
+    const rank = (v: string) => ['default', 'intermediate', 'hardened'].indexOf(v)
+    const harder = <T extends string>(a: T, b: T): T => (rank(b) > rank(a) ? b : a)
+    return {
+      admission: harder(this.#localAxes.admission, g.admission),
+      dataPath: harder(this.#localAxes.dataPath, g.dataPath),
+      metadata: harder(this.#localAxes.metadata, g.metadata),
+    }
+  }
+
+  readonly #localAxes: TrustAxesConfig
+  #genesisAxes: TrustAxesConfig | null = null
 
   readonly #domainSpecs = new Map<string, DomainSpec>()
   readonly #engines = new Map<string, DomainFoldEngine>()
@@ -4522,7 +4561,7 @@ export class LogSession {
       sandbox: options.modules.sandbox,
       ...(options.modules.maxMemoryBytes !== undefined ? { maxMemoryBytes: options.modules.maxMemoryBytes } : {}),
     })
-    this.trustAxes = {
+    this.#localAxes = {
       admission: options.trustAxes?.admission ?? 'default',
       dataPath: options.trustAxes?.dataPath ?? 'default',
       metadata: options.hideMetadata ? 'hardened' : (options.trustAxes?.metadata ?? 'default'),
@@ -5144,7 +5183,7 @@ export class LogSession {
     for (const [group, g] of at.registers.groups) {
       for (let epoch = 1; epoch <= g.currentEpoch; epoch++) {
         if (this.getGroupKey(group, epoch) !== null) continue
-        const lb = await this.host.fetchLockbox(this.logId, group, epoch, from.publicKeyHex)
+        const lb = await this.fetchLockbox(group, epoch, from.publicKeyHex, from)
         if (lb === null || lb.group !== group || lb.epoch !== epoch) continue
         let epochKey: Uint8Array
         try {
@@ -5210,7 +5249,7 @@ export class LogSession {
     const held = this.getGroupKey(group, epoch)
     if (held !== null) return held.key
     if (!this.host) return null
-    const lb = await this.host.fetchLockbox(this.logId, group, epoch, this.identity.publicKeyHex)
+    const lb = await this.fetchLockbox(group, epoch, this.identity.publicKeyHex)
     if (lb === null) return null
     try {
       return await this.#openLockbox(lb, group, epoch)
@@ -5319,6 +5358,7 @@ export class LogSession {
     }
     const response = await this.#withHostClock(bootOnce)
     this.#lastBootResponse = response
+    if (response.genesis.logId === this.logId && computeGenesisLogId(response.genesis) === this.logId) this.#genesisAxes = response.genesis.trustAxes
     if (Number.isFinite(response.nowMs)) this.#skewMs = response.nowMs - this.#now()
 
     let principalProofVerified = false
@@ -5514,6 +5554,17 @@ export class LogSession {
       await this.#syncClock()
       return call()
     }
+  }
+
+  /**
+   * `recipientHex`'s lockbox for a group epoch, asked as `signer` (this device by default): the
+   * request is signed, so logs that hide metadata answer it for the recipient or a key courier.
+   */
+  fetchLockbox(group: string, epoch: number, recipientHex: string, signer: LogPrincipalIdentity = this.identity): Promise<GroupLockbox | null> {
+    if (!this.host) return Promise.resolve(null)
+    return this.#withHostClock(() => this.host!.fetchLockbox(this.logId, group, epoch, recipientHex, {
+      reader: signHostRequest({ action: 'fetch_lockbox', logId: this.logId, body: { group, epoch, recipientHex }, issuedAtMs: this.#hostNow(), signer }),
+    }))
   }
 
   /** Learn the service's clock (after a request was refused as stale). */

@@ -1197,7 +1197,7 @@ export class LogApplicationSession {
     const pseudonyms = new Map<string, { group: string; epoch: number; hashes: string[] }>()
     for (let i = 0; i < todo.length; i += DELIVERY_CONCURRENCY) {
       const batch = todo.slice(i, i + DELIVERY_CONCURRENCY)
-      const held = await Promise.all(batch.map(t => this.session.host!.fetchLockbox(this.logId, t.group, t.epoch, t.member.principalHex)))
+      const held = await Promise.all(batch.map(t => this.session.fetchLockbox(t.group, t.epoch, t.member.principalHex)))
       for (const [j, t] of batch.entries()) {
         if (held[j] === null) {
           const pseudonym = t.hidden && t.member.capabilities.includes('write') ? createPseudonym() : null

@@ -1799,6 +1799,7 @@ export type HostRequestAction =
   | 'put_content'
   | 'signal'
   | 'signal_poll'
+  | 'fetch_lockbox'
 
 export interface SignedHostRequest<B = unknown> {
   readonly action: HostRequestAction

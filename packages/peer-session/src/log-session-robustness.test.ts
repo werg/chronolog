@@ -237,5 +237,45 @@ describe('log session robustness', () => {
     offset = 60 * 60_000
     expect((await skewed.pollSignals({})).signals.length).toBeGreaterThanOrEqual(0)
   })
+
+  it('in a log that hides metadata, answers lockbox requests only for the recipient or a key courier, and its sessions hide metadata unasked', async () => {
+    const host = new LogService({ identity: createLogIdentity({ accountId: 'svc' }), store: new MemoryBytesStore() })
+    const owner = createLogIdentity({ accountId: 'acct:owner' })
+    const member = createLogIdentity()
+    const stranger = createLogIdentity()
+    const group = 'd'.repeat(64)
+    const key = generateEpochKey()
+    const genesis = await createLog(host, {
+      creator: owner,
+      domains: [{ domain: 'team', label: group, isDefaultDomain: true, topics: ['notes'], order: 'arrival' as const }],
+      initialGroups: [groupEpoch(group, key, 1)],
+      trustAxes: { metadata: 'hardened' },
+    })
+    await admitPrincipal(host, genesis.logId, {
+      admitter: owner, principalHex: member.publicKeyHex, role: 'writer',
+      lockboxes: [await sealGroupLockbox({ logId: genesis.logId, group, epoch: 1, epochKey: key, recipientPublicKeyHex: member.publicKeyHex, recipientWrapPublicKey: member.wrapPublicKey })],
+    })
+    // Unsigned, or signed by someone else: no answer about who is in the group
+    await expect(host.fetchLockbox(genesis.logId, group, 1, member.publicKeyHex)).rejects.toThrow('LOCKBOX_FETCH_UNAUTHORIZED')
+    const session = (who: LogPrincipalIdentity) => new LogSession({
+      logId: genesis.logId, identity: who, host, domains: genesis.domains, programs: [notes],
+      initialBindings: [{ domain: 'team', topic: 'notes', programHash: notes.hash, initialState: [] }],
+    })
+    const prober = session(stranger)
+    await prober.bootFromHost({ authenticated: false })
+    await expect(prober.fetchLockbox(group, 1, member.publicKeyHex)).rejects.toThrow('LOCKBOX_FETCH_UNAUTHORIZED')
+    // The recipient reads its own; the owner (a key courier) can check whose keys are delivered
+    const own = session(member)
+    await own.bootFromHost()
+    expect(own.trustAxes.metadata).toBe('hardened')
+    expect(await own.fetchLockbox(group, 1, member.publicKeyHex)).not.toBeNull()
+    const courier = session(owner)
+    await courier.bootFromHost()
+    expect(await courier.fetchLockbox(group, 1, member.publicKeyHex)).not.toBeNull()
+    // The member reads the group's notes with the key from its lockbox
+    await own.authorCommand({ domain: 'team', topic: 'notes', command: 'add', input: { text: 'hidden' } })
+    await own.syncWithHost()
+    expect(texts(own)).toEqual(['hidden'])
+  })
 })
 
