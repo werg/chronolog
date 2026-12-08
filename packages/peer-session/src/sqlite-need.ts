@@ -7,7 +7,8 @@ import { tryDecodePackageNode, tryParseCasRef, type ContentAddressedStore } from
 import { assertValidReducersConfig, type JsonValue } from '@chronolog/protocol'
 
 const SQLITE_SPECIFIERS = ['chronolog:sqlite', 'chronolog/sql', 'chronolog/sqlite-helpers', 'chronolog/registry', 'chronolog/source'] as const
-const IMPORT_SPEC_RE = /\bfrom\s*['"]([^'"]+)['"]|\bimport\s*\(\s*['"]([^'"]+)['"]\s*\)/gu
+/** Static (`from '…'`, bare `import '…'`) and dynamic (`import('…')`) specifiers; text elsewhere (comments, strings) never counts. */
+const IMPORT_SPEC_RE = /\bfrom\s*['"]([^'"]+)['"]|\bimport\s*\(\s*['"]([^'"]+)['"]\s*\)|\bimport\s*['"]([^'"]+)['"]/gu
 
 /**
  * `needs`: some reachable module uses SQLite. `incomplete`: a referenced module is not in CAS yet
@@ -95,13 +96,15 @@ export async function reducersNeedSqlite(
         continue
       }
       const text = new TextDecoder().decode(node.bytes)
-      if (SQLITE_SPECIFIERS.some(spec => text.includes(spec))) { needs = true; break }
       IMPORT_SPEC_RE.lastIndex = 0
       let match: RegExpExecArray | null
       while ((match = IMPORT_SPEC_RE.exec(text)) !== null) {
-        const dep = match[1] ?? match[2]
-        if (dep !== undefined && !visited.has(dep) && (Object.hasOwn(allImports, dep) || Object.hasOwn(cfg.imports, dep))) queue.push(dep)
+        const dep = match[1] ?? match[2] ?? match[3]
+        if (dep === undefined) continue
+        if ((SQLITE_SPECIFIERS as readonly string[]).includes(dep)) { needs = true; break }
+        if (!visited.has(dep) && (Object.hasOwn(allImports, dep) || Object.hasOwn(cfg.imports, dep))) queue.push(dep)
       }
+      if (needs) break
     }
     return { needs, incomplete }
   } catch {
