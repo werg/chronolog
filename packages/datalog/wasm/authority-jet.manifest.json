@@ -1,0 +1,14 @@
+{
+  "format": "chronolog-authority-jet/v1",
+  "toolchain": "1.94.1",
+  "target": "wasm32-unknown-unknown",
+  "sources": [
+    "rust/authority-jet/Cargo.lock",
+    "rust/authority-jet/Cargo.toml",
+    "rust/authority-jet/src/engine.rs",
+    "rust/authority-jet/src/lib.rs",
+    "rust/authority-jet/src/val.rs"
+  ],
+  "sourceSha256": "2f6fe733cf3afb3ac266e88ef16bec4b3373c427790bae1e16e301e038e090ab",
+  "wasmSha256": "b02613ef844c9ab755a939ab83f794c357377343e7a0bf5d5c1f11f3f6aa6c5c"
+}

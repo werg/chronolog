@@ -4,6 +4,46 @@
 
 use core::cmp::Ordering;
 use core::fmt::Write as _;
+use std::cell::Cell;
+
+/// Runtime conditions under which the jet refuses to answer instead of diverging from
+/// `reference.ts` (surfaced to the host as `jet_evaluate()` error codes).
+pub const ERR_INT_OVERFLOW: i32 = -4;
+pub const ERR_RECORD_ORDER: i32 = -5;
+pub const ERR_UNENCODABLE: i32 = -6;
+
+thread_local! {
+    static REFUSAL: Cell<i32> = const { Cell::new(0) };
+}
+
+/// Record the first refusal of this evaluation (the evaluation is then aborted).
+pub fn refuse(code: i32) {
+    REFUSAL.with(|r| {
+        if r.get() == 0 {
+            r.set(code);
+        }
+    });
+}
+
+pub fn take_refusal() -> i32 {
+    REFUSAL.with(|r| r.replace(0))
+}
+
+pub fn has_refusal() -> bool {
+    REFUSAL.with(|r| r.get() != 0)
+}
+
+/// i128 arithmetic: the reference has arbitrary precision, so an overflow is a refusal, never "no match".
+#[inline]
+fn checked_int(r: Option<i128>) -> Option<Val> {
+    match r {
+        Some(v) => Some(Val::Int(v)),
+        None => {
+            refuse(ERR_INT_OVERFLOW);
+            None
+        }
+    }
+}
 
 pub const CANONICAL_NAN_BITS: u64 = 0x7ff8_0000_0000_0000;
 
@@ -94,7 +134,7 @@ impl Val {
 
     pub fn add(&self, other: &Self) -> Option<Val> {
         match (self, other) {
-            (Val::Int(a), Val::Int(b)) => a.checked_add(*b).map(Val::Int),
+            (Val::Int(a), Val::Int(b)) => checked_int(a.checked_add(*b)),
             (Val::Float(ab), Val::Float(bb)) => {
                 let r = f64::from_bits(*ab) + f64::from_bits(*bb);
                 if r.is_finite() {
@@ -109,7 +149,7 @@ impl Val {
 
     pub fn sub(&self, other: &Self) -> Option<Val> {
         match (self, other) {
-            (Val::Int(a), Val::Int(b)) => a.checked_sub(*b).map(Val::Int),
+            (Val::Int(a), Val::Int(b)) => checked_int(a.checked_sub(*b)),
             (Val::Float(ab), Val::Float(bb)) => {
                 let r = f64::from_bits(*ab) - f64::from_bits(*bb);
                 if r.is_finite() {
@@ -124,7 +164,7 @@ impl Val {
 
     pub fn mul(&self, other: &Self) -> Option<Val> {
         match (self, other) {
-            (Val::Int(a), Val::Int(b)) => a.checked_mul(*b).map(Val::Int),
+            (Val::Int(a), Val::Int(b)) => checked_int(a.checked_mul(*b)),
             (Val::Float(ab), Val::Float(bb)) => {
                 let r = f64::from_bits(*ab) * f64::from_bits(*bb);
                 if r.is_finite() {
@@ -154,7 +194,8 @@ impl Val {
                 if *b == 0 {
                     None
                 } else {
-                    a.checked_div(*b).map(Val::Int)
+                    // Truncating division like JS `BigInt` `/`.
+                    checked_int(a.checked_div(*b))
                 }
             }
             (Val::Float(ab), Val::Float(bb)) => {
@@ -179,7 +220,7 @@ impl Val {
                 if *b == 0 {
                     None
                 } else {
-                    a.checked_rem(*b).map(Val::Int)
+                    checked_int(a.checked_rem(*b))
                 }
             }
             (Val::Float(ab), Val::Float(bb)) => {
@@ -200,7 +241,7 @@ impl Val {
 
     pub fn neg(&self) -> Option<Val> {
         match self {
-            Val::Int(a) => a.checked_neg().map(Val::Int),
+            Val::Int(a) => checked_int(a.checked_neg()),
             Val::Float(ab) => {
                 let r = -f64::from_bits(*ab);
                 if r.is_finite() {
@@ -310,7 +351,133 @@ pub fn encode_wire_val(val: &Val, out: &mut String) {
             out.push_str("r:");
             encode_hex(b, out);
         }
-        Val::Tuple(_) => out.push('n'),
+        Val::Tuple(_) => {
+            // `reference.ts` materializes a tuple as the record `{ "0000": e0, "0001": e1, ... }`.
+            let mut bytes = Vec::new();
+            if encode_canonical(val, &mut bytes) {
+                out.push_str("r:");
+                encode_hex(&bytes, out);
+            } else {
+                refuse(ERR_UNENCODABLE);
+                out.push('n');
+            }
+        }
+    }
+}
+
+fn cbor_head(major: u8, n: u64, out: &mut Vec<u8>) {
+    let m = major << 5;
+    if n < 24 {
+        out.push(m | n as u8);
+    } else if n <= 0xff {
+        out.push(m | 24);
+        out.push(n as u8);
+    } else if n <= 0xffff {
+        out.push(m | 25);
+        out.extend_from_slice(&(n as u16).to_be_bytes());
+    } else if n <= 0xffff_ffff {
+        out.push(m | 26);
+        out.extend_from_slice(&(n as u32).to_be_bytes());
+    } else {
+        out.push(m | 27);
+        out.extend_from_slice(&n.to_be_bytes());
+    }
+}
+
+/// Canonical CBOR integer (RFC 8949 preferred serialization; bignum tags 2/3 beyond 64 bits),
+/// byte-identical to `@chronolog/canonical`.
+fn cbor_int(n: i128, out: &mut Vec<u8>) {
+    let (major, mag) = if n >= 0 {
+        (0u8, n as u128)
+    } else {
+        (1u8, (-1 - n) as u128)
+    };
+    if mag <= u64::MAX as u128 {
+        cbor_head(major, mag as u64, out);
+        return;
+    }
+    let be = mag.to_be_bytes();
+    let first = be.iter().position(|b| *b != 0).unwrap_or(be.len() - 1);
+    cbor_head(6, if major == 0 { 2 } else { 3 }, out);
+    cbor_head(2, (be.len() - first) as u64, out);
+    out.extend_from_slice(&be[first..]);
+}
+
+/// `encodeValue(v)` from `packages/datalog/src/values.ts`: the tagged canonical CBOR array.
+/// Returns `false` for values the jet cannot encode canonically.
+pub fn encode_canonical(val: &Val, out: &mut Vec<u8>) -> bool {
+    match val {
+        Val::Null => {
+            out.push(0x81);
+            out.push(0x00);
+        }
+        Val::Bool(b) => {
+            out.extend_from_slice(&[0x82, 0x01, if *b { 0xf5 } else { 0xf4 }]);
+        }
+        Val::Int(n) => {
+            out.extend_from_slice(&[0x82, 0x02]);
+            cbor_int(*n, out);
+        }
+        Val::Float(bits) => {
+            out.extend_from_slice(&[0x82, 0x03, 0x48]);
+            out.extend_from_slice(&normalize_f64_bits(*bits).to_be_bytes());
+        }
+        Val::Str(s) => {
+            out.extend_from_slice(&[0x82, 0x04]);
+            cbor_head(3, s.len() as u64, out);
+            out.extend_from_slice(s.as_bytes());
+        }
+        Val::Bytes(b) => {
+            out.extend_from_slice(&[0x82, 0x05]);
+            cbor_head(2, b.len() as u64, out);
+            out.extend_from_slice(b);
+        }
+        Val::Record(b) => out.extend_from_slice(b),
+        Val::Tuple(elems) => {
+            // Keys "0000".."9999" all have length 4, so canonical (length-first) key order is index order.
+            if elems.len() > 10_000 {
+                return false;
+            }
+            out.extend_from_slice(&[0x82, 0x06]);
+            cbor_head(5, elems.len() as u64, out);
+            for (i, e) in elems.iter().enumerate() {
+                let key = format!("{i:04}");
+                cbor_head(3, 4, out);
+                out.extend_from_slice(key.as_bytes());
+                if !encode_canonical(e, out) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Field count of a canonical record (`len(record)`), read from its CBOR map head.
+pub fn record_len(bytes: &[u8]) -> Option<i128> {
+    if bytes.len() < 3 || bytes[0] != 0x82 || bytes[1] != 0x06 || bytes[2] >> 5 != 5 {
+        return None;
+    }
+    let info = bytes[2] & 0x1f;
+    let rest = &bytes[3..];
+    let n: u64 = match info {
+        0..=23 => info as u64,
+        24 => *rest.first()? as u64,
+        25 => u16::from_be_bytes(rest.get(..2)?.try_into().ok()?) as u64,
+        26 => u32::from_be_bytes(rest.get(..4)?.try_into().ok()?) as u64,
+        27 => u64::from_be_bytes(rest.get(..8)?.try_into().ok()?),
+        _ => return None,
+    };
+    Some(n as i128)
+}
+
+/// True when ordering `val` would need record order (`compareValues` sorts record entries; the jet
+/// only has canonical bytes), which the jet refuses.
+pub fn needs_record_order(val: &Val) -> bool {
+    match val {
+        Val::Record(_) => true,
+        Val::Tuple(elems) => elems.iter().any(needs_record_order),
+        _ => false,
     }
 }
 
@@ -350,7 +517,13 @@ pub fn sum_vals(values: &[Val]) -> Option<Val> {
             let mut acc: i128 = 0;
             for v in values {
                 match v {
-                    Val::Int(n) => acc = acc.checked_add(*n)?,
+                    Val::Int(n) => match acc.checked_add(*n) {
+                        Some(v) => acc = v,
+                        None => {
+                            refuse(ERR_INT_OVERFLOW);
+                            return None;
+                        }
+                    },
                     _ => return None,
                 }
             }

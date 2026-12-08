@@ -23,7 +23,11 @@ cuts $(I, V)$, hook oracle $H$, clock time $\tau$, `CostSchedule` $W$, and fuel 
 
 - Either all three evaluators terminate with identical canonical tuple sets for every relation and
   bit-identical canonical prolly-tree `authorityRoot`s, OR all three abort with
-  `FuelExhaustedError` (`vm:fuel_exhausted`) at the same logical `UsageVector` boundary.
+  `FuelExhaustedError` (`vm:fuel_exhausted`) at the same logical `UsageVector` boundary (see §7 for
+  which evaluators currently meet the fuel half of this law).
+- An accelerator that cannot reproduce the reference for a program or input MUST refuse with a
+  deterministic error (the jet's `DatalogJetUnsupportedError`, `DATALOG_JET_UNSUPPORTED`) rather
+  than return a different answer; callers then use the reference.
 - Provenance proofs are **never** stored inside hashed relation state; they are reconstructed on
   demand by deterministic top-down search over materialized relations.
 
@@ -150,6 +154,11 @@ Primary      ::= Var | '_' | Int | Float | String | 'hex:' HexBytes | 'true' | '
 
 ---
 
+**Nesting limit.** Parenthesised, unary, binary-chain and field-chain expressions and nested
+aggregate / rank bodies may nest at most `MAX_PARSE_DEPTH = 256` levels (a left-associative chain
+`a + b + c` counts one level per operator). Deeper programs fail with `DatalogParseError` on every
+platform, independent of the host's stack size.
+
 ## 4. Static Well-Formedness and Stratification
 
 ### 4.1 Range Restriction (Safety)
@@ -275,7 +284,11 @@ Termination is guaranteed because:
     bindings $C$.
   - Partition $C$ by $\llbracket \text{Key} \rrbracket_\theta$.
   - Within each partition, sort candidates deterministically by
-    $(\llbracket \text{OrderExpr} \rrbracket_\theta,\; \mathrm{canonicalKey}(\theta))$ under $\prec$.
+    $(\llbracket \text{OrderExpr} \rrbracket_\theta,\; \mathrm{canonicalKey}(\theta))$: the order value
+    under $\prec$, then $\mathrm{canonicalKey}(\theta)$, the bytes of
+    $\mathrm{enc}((\mathsf{string}(x_1), \theta(x_1), \dots, \mathsf{string}(x_n), \theta(x_n)))$ over the
+    variables bound in $\theta$ sorted by name, compared lexicographically as unsigned bytes. (So ties
+    follow canonical CBOR order — shorter strings first, non-negative before negative integers — not $\prec$.)
   - Assign 1-based `int` ranks $1, 2, \dots, |P|$ to `RankVar`, then filter with post-rank literals
     (e.g. `Rank <= MaxUses`).
 
@@ -321,6 +334,31 @@ Logical charges in the Reference Interpreter:
 
 Whenever $\mathrm{totalFuel}(U, W) > \mathrm{maxFuel}$, evaluation aborts immediately with
 `FuelExhaustedError` carrying the exact $(U, \mathrm{totalFuel}, \mathrm{maxFuel})$.
+
+**Normative counter.** The `UsageVector` of evaluating $(P, F)$ is the one the Reference Interpreter
+charges for a from-scratch evaluation (input loading, every stratum through `evaluateStratum`, then
+checks through `evaluateChecks`); since `totalFuel` only grows, "aborts at the same boundary" means
+"aborts iff this total exceeds `maxFuel`".
+
+- `IncrementalDatalogViews` evaluates every literal, recomputed stratum and check with the reference's
+  own functions. Its first apply (a from-scratch materialization) charges exactly the normative
+  `UsageVector` and so exhausts at exactly the same `maxFuel`. Each later apply charges the work it
+  performs (DRed probes, recomputed dirty strata, checks) under the same schedule; `maxFuel` bounds
+  that step, and an exhausted (or otherwise failing) apply is rolled back atomically.
+- The Rust jet meters its own step counter (reported as `sqlSteps` only). Its budget is
+  self-consistent (`budgetSteps = n` succeeds iff `n >= steps`) but is **not** the normative counter:
+  the same program costs a different `totalFuel` and exhausts at a different `maxFuel`. Closing this
+  gap means porting the reference's charge points (and its semi-naive `prev = total \ delta` split)
+  into the jet.
+
+**Jet refusals.** The jet evaluates the general `CDLG\x01` IR only (no per-ruleset twin). It refuses
+(`DatalogJetUnsupportedError`) integer arithmetic or inputs outside i128, rank order values that
+are or contain records, composite tuples anywhere but a rank key / order, IR fields wider than the
+format (relation arity > 255, more than 65535 relations / variables), non-literal ground facts,
+`hash(...)`, `.field` / record expressions, and — on the general `evaluateProgram` path — any
+builtin, because hooks are not resolved there (`not attests(...)` would otherwise read as true).
+`authority-jet.wasm` is built only by `tools/build-authority-jet.mjs`; its manifest pins the Rust
+sources' hash and a test fails when the artifact is stale.
 
 ---
 

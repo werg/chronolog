@@ -131,6 +131,28 @@ export interface AnalyzeOptions {
   readonly allowPredicateProgramsInIngress?: boolean
 }
 
+/**
+ * Every relation key a body reads, recursing into aggregate and scoped-`rank` sub-bodies (the single
+ * dependency walker shared by the incremental engine and the SQL/DBSP compiler).
+ */
+export function collectBodyInputRelations(body: readonly BodyLiteral[], out: Set<string>): void {
+  for (const lit of body) {
+    if (lit.kind === 'atom' || lit.kind === 'not') out.add(atomRelationKey(lit.atom))
+    else if (lit.kind === 'aggregate') collectBodyInputRelations(lit.body, out)
+    else if (lit.kind === 'rank' && lit.body !== undefined) collectBodyInputRelations(lit.body, out)
+  }
+}
+
+/** True when a body (including sub-bodies) calls a host hook builtin (`attests`, `derives`, `suite_check`, `predicate`). */
+export function bodyUsesHookBuiltin(body: readonly BodyLiteral[]): boolean {
+  for (const lit of body) {
+    if (lit.kind === 'builtin' && lit.name !== 'field') return true
+    if (lit.kind === 'aggregate' && bodyUsesHookBuiltin(lit.body)) return true
+    if (lit.kind === 'rank' && lit.body !== undefined && bodyUsesHookBuiltin(lit.body)) return true
+  }
+  return false
+}
+
 export function collectExprVars(expr: Expr, out: Set<string>): void {
   switch (expr.kind) {
     case 'var':

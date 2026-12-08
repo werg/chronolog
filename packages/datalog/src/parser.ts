@@ -421,12 +421,20 @@ export function tokenize(source: string): readonly Token[] {
   return tokens
 }
 
+/**
+ * Maximum syntactic nesting depth (parenthesised / unary / binary-chain / field-chain expressions,
+ * nested aggregate and rank bodies). A fixed cap makes acceptance independent of the host's stack
+ * size: deeper programs are rejected with a `DatalogParseError` on every platform.
+ */
+export const MAX_PARSE_DEPTH = 256
+
 const AGGREGATE_OPS = new Set<string>(['count', 'min', 'max', 'sum'])
 const BUILTIN_NAMES = new Set<string>(['attests', 'derives', 'field', 'suite_check', 'predicate'])
 const EXPR_CALL_NAMES = new Set<string>(['min_val', 'max_val', 'hash', 'len', 'concat'])
 
 class Parser {
   private pos = 0
+  private depth = 0
 
   constructor(private readonly tokens: readonly Token[]) {}
 
@@ -450,6 +458,23 @@ class Parser {
       )
     }
     return this.next()
+  }
+
+  /** Enter one nesting level (`extra` counts loop-built chain links at the current level). */
+  private checkDepth(extra: number, span: SourceSpan): void {
+    if (this.depth + extra > MAX_PARSE_DEPTH) {
+      throw new DatalogParseError(`Nesting exceeds the maximum depth of ${MAX_PARSE_DEPTH}`, span)
+    }
+  }
+
+  private nested<T>(fn: () => T): T {
+    this.depth += 1
+    try {
+      this.checkDepth(0, this.peek().span)
+      return fn()
+    } finally {
+      this.depth -= 1
+    }
   }
 
   private expectTerminator(): void {
@@ -758,6 +783,10 @@ class Parser {
   }
 
   private parseBodyList(stopAtParen = false): BodyLiteral[] {
+    return this.nested(() => this.parseBodyListInner(stopAtParen))
+  }
+
+  private parseBodyListInner(stopAtParen: boolean): BodyLiteral[] {
     const literals: BodyLiteral[] = []
     do {
       literals.push(this.parseBodyLiteral())
@@ -1049,13 +1078,15 @@ class Parser {
   }
 
   private parseExpr(): Expr {
-    return this.parseAdditive()
+    return this.nested(() => this.parseAdditive())
   }
 
   private parseAdditive(): Expr {
     let left = this.parseMultiplicative()
+    let chain = 0
     while (this.peek().kind === 'PLUS' || this.peek().kind === 'MINUS') {
       const opTok = this.next()
+      this.checkDepth((chain += 1), opTok.span)
       const right = this.parseMultiplicative()
       left = {
         kind: 'binary',
@@ -1070,12 +1101,14 @@ class Parser {
 
   private parseMultiplicative(): Expr {
     let left = this.parseUnary()
+    let chain = 0
     while (
       this.peek().kind === 'STAR' ||
       this.peek().kind === 'SLASH' ||
       this.peek().kind === 'PERCENT'
     ) {
       const opTok = this.next()
+      this.checkDepth((chain += 1), opTok.span)
       const right = this.parseUnary()
       const op: ArithmeticOp =
         opTok.kind === 'STAR' ? '*' : opTok.kind === 'SLASH' ? '/' : '%'
@@ -1087,7 +1120,7 @@ class Parser {
   private parseUnary(): Expr {
     if (this.peek().kind === 'MINUS') {
       const opTok = this.next()
-      const operand = this.parseUnary()
+      const operand = this.nested(() => this.parseUnary())
       if (operand.kind === 'literal' && operand.value.kind === 'int') {
         return { kind: 'literal', value: vInt(-operand.value.value), span: opTok.span }
       }
@@ -1101,6 +1134,7 @@ class Parser {
 
   private parsePostfix(): Expr {
     let expr = this.parsePrimary()
+    let chain = 0
     // Dot field access: `Rec.subject` (must be on the same line and not followed by `(`)
     while (
       this.peek().kind === 'DOT' &&
@@ -1110,6 +1144,7 @@ class Parser {
       this.peek(2).kind !== 'LPAREN'
     ) {
       const dotTok = this.next()
+      this.checkDepth((chain += 1), dotTok.span)
       const fieldTok = this.next()
       expr = { kind: 'field', target: expr, field: fieldTok.text, span: dotTok.span }
     }

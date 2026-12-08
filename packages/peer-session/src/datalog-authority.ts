@@ -13,6 +13,7 @@ import { signMLDSA65Sync, verifyMLDSA65Sync } from '@chronolog/crypto'
 import {
   analyzeProgram,
   ATTESTED_ADMISSION_RULES,
+  DatalogEnginePoisonedError,
   IncrementalDatalogViews,
   OPEN_ADMISSION_RULES,
   parseProgram,
@@ -1268,9 +1269,25 @@ function getIncrementalAuthorityEngine(preset: AdmissionPreset, logId: string): 
 /**
  * Evaluate the log's admission rules over the registers at authority time `nowMs`
  * using the live Semi-Naive + DRed incremental Datalog engine (reusing parsed strata
- * and applying only minimal base-fact deltas on each step).
+ * and applying only minimal base-fact deltas on each step). An engine left inconsistent by a
+ * failed step is dropped and rebuilt from the registers; any other failure leaves it as it was.
  */
 export function evaluateAuthority(
+  genesis: AuthorityGenesis,
+  regs: AuthorityRegisters,
+  nowMs: number,
+  pendingJoin?: PendingJoin,
+): ReferenceResult {
+  try {
+    return evaluateAuthorityOnce(genesis, regs, nowMs, pendingJoin)
+  } catch (err) {
+    if (!(err instanceof DatalogEnginePoisonedError)) throw err
+    authorityEngines.delete(`${genesis.admissionPreset}:${genesis.logId}`)
+    return evaluateAuthorityOnce(genesis, regs, nowMs, pendingJoin)
+  }
+}
+
+function evaluateAuthorityOnce(
   genesis: AuthorityGenesis,
   regs: AuthorityRegisters,
   nowMs: number,

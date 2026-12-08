@@ -143,7 +143,7 @@ function run(cmds: readonly Cmd[]): void {
     throughMs: now,
     recoveryFence: 0,
     ...over,
-  }) as SettlementStatementBody
+  })
   /** `b` without an (undefined) `takeover` key. */
   const strip = (b: SettlementStatementBody): SettlementStatementBody => {
     if (b.takeover !== undefined) return b

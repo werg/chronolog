@@ -14,7 +14,7 @@ import type {
   RuleStmt,
 } from './parser.js'
 import { atomRelationKey, parseProgram } from './parser.js'
-import type { AnalyzedProgram, AnalyzeOptions, RelationInfo, ResolvedWindow } from './stratify.js'
+import type { AnalyzedProgram, AnalyzeOptions, RelationInfo, ResolvedWindow, Stratum } from './stratify.js'
 import { analyzeProgram, collectExprVars } from './stratify.js'
 import type { DatalogTuple, DatalogValue } from './values.js'
 import {
@@ -110,7 +110,8 @@ export class FuelExhaustedError extends Error {
   }
 }
 
-class FuelMeter {
+/** Logical `UsageVector` meter shared by every JS evaluator (reference, incremental). */
+export class FuelMeter {
   readonly usage: DatalogUsageVector = createEmptyUsage()
   private fuelUsed = 0
 
@@ -256,9 +257,11 @@ export interface CanAnswer {
 }
 
 type Binding = Map<string, DatalogValue>
+/** One variable substitution produced by body evaluation. */
+export type DatalogBinding = Binding
 
-/** Pure canonical tuple set (stores zero provenance metadata). */
-class TupleSet {
+/** Pure canonical tuple set keyed by canonical tuple hex (stores zero provenance metadata). */
+export class TupleSet {
   private readonly entries = new Map<string, DatalogTuple>()
 
   get size(): number {
@@ -291,11 +294,26 @@ class TupleSet {
     return this.entries.delete(key)
   }
 
+  getKey(key: string): DatalogTuple | undefined {
+    return this.entries.get(key)
+  }
+
+  /** `(canonicalKeyHex, tuple)` pairs in insertion order. */
+  keyedEntries(): IterableIterator<[string, DatalogTuple]> {
+    return this.entries.entries()
+  }
+
   /** Deterministic canonical iteration order. */
   sortedTuples(): DatalogTuple[] {
     const arr = Array.from(this.entries.values())
     arr.sort(compareTuples)
     return arr
+  }
+
+  static fromTuples(tuples: Iterable<DatalogTuple>): TupleSet {
+    const out = new TupleSet()
+    for (const t of tuples) out.add(t)
+    return out
   }
 
   clone(): TupleSet {
@@ -598,42 +616,49 @@ export class ReferenceResult {
     this.usedPredicateProgram = params.usedPredicateProgram
   }
 
-  /** Construct a real `ReferenceResult` directly from already-evaluated relation tuple maps (e.g. incremental DRed engine). */
+  /**
+   * Construct a real `ReferenceResult` directly from already-evaluated relation tuple maps (e.g. an
+   * incremental DRed engine). The program's `check` / `reject` statements are evaluated against
+   * `relations` here, so a maintained result never silently drops a failing check.
+   */
   static fromRelationMaps(params: {
     readonly analyzed: AnalyzedProgram
-    readonly relations: ReadonlyMap<string, ReadonlyMap<string, DatalogTuple>>
+    readonly relations: ReadonlyMap<string, ReadonlyMap<string, DatalogTuple> | TupleSet>
     readonly baseRelationNames: ReadonlySet<string>
     readonly hooks?: EvaluatorHooks
     readonly usage?: DatalogUsageVector
+    readonly costSchedule?: DatalogCostSchedule
   }): ReferenceResult {
     const rels = new Map<string, TupleSet>()
     const bases = new Map<string, TupleSet>()
     for (const [name, map] of params.relations) {
-      const ts = new TupleSet()
-      for (const tuple of map.values()) ts.add(tuple)
+      const ts = map instanceof TupleSet ? map.clone() : TupleSet.fromTuples(map.values())
       rels.set(name, ts)
-      if (params.baseRelationNames.has(name)) {
-        const bts = new TupleSet()
-        for (const tuple of map.values()) bts.add(tuple)
-        bases.set(name, bts)
-      }
+      if (params.baseRelationNames.has(name)) bases.set(name, ts.clone())
     }
-    const usage = params.usage ?? {
-      wasmOps: 0, jsTicks: 0, sqlSteps: 0, pageReads: 0, pageWrites: 0, casBytes: 0, bytesHashed: 0, sigVerifies: 0,
+    const schedule = params.costSchedule ?? DEFAULT_COST_SCHEDULE
+    const hooks = params.hooks ?? {}
+    const meter = new FuelMeter(schedule, undefined)
+    if (params.usage !== undefined) {
+      for (const k of Object.keys(params.usage) as (keyof DatalogUsageVector)[]) meter.charge(k, params.usage[k])
     }
+    let usedPredicateProgram = false
+    const checks = evaluateChecks(params.analyzed, rels, hooks, meter, () => {
+      usedPredicateProgram = true
+    })
     return new ReferenceResult({
       analyzed: params.analyzed,
       relations: rels,
       baseFacts: bases,
       importedFacts: new Map(),
       viewFacts: new Map(),
-      hooks: params.hooks ?? {},
-      schedule: DEFAULT_COST_SCHEDULE,
-      usage,
-      totalFuel: computeTotalFuel(usage, DEFAULT_COST_SCHEDULE),
+      hooks,
+      schedule,
+      usage: meter.snapshot(),
+      totalFuel: meter.totalFuel,
       gcStats: { expiredTuples: 0, activeBuckets: {} },
-      checks: [],
-      usedPredicateProgram: false,
+      checks,
+      usedPredicateProgram,
     })
   }
 
@@ -1777,6 +1802,108 @@ function fireRule(
 }
 
 /**
+ * Semi-naive least fixpoint of one stratum over `relations` (mutated in place: the stratum's head
+ * relations grow). `baseFacts` seeds recursive strata whose relations also carry asserted facts.
+ * Every evaluator that recomputes a stratum (reference, incremental) runs this one function.
+ */
+export function evaluateStratum(
+  stratum: Stratum,
+  relations: Map<string, TupleSet>,
+  baseFacts: ReadonlyMap<string, TupleSet>,
+  hooks: EvaluatorHooks,
+  meter: FuelMeter,
+  onPredicateUsed: () => void,
+): void {
+  if (stratum.rules.length === 0) return
+  const ensureSet = (map: Map<string, TupleSet>, name: string): TupleSet => {
+    let s = map.get(name)
+    if (s === undefined) {
+      s = new TupleSet()
+      map.set(name, s)
+    }
+    return s
+  }
+
+  const stratumRelSet = new Set<string>(stratum.relations)
+
+  // Pass 0 (initial derivation for stratum).
+  const initialDelta = new Map<string, TupleSet>()
+  for (const { rule } of stratum.rules) {
+    fireRule(rule, relations, relations, null, stratumRelSet, hooks, meter, onPredicateUsed, initialDelta)
+  }
+
+  // Merge initialDelta into total relations.
+  let hasNew = false
+  for (const [rel, deltaSet] of initialDelta.entries()) {
+    if (deltaSet.size === 0) continue
+    hasNew = true
+    const total = ensureSet(relations, rel)
+    for (const tuple of deltaSet.sortedTuples()) total.add(tuple)
+  }
+
+  // Also seed delta with any pre-existing base facts in stratum relations when stratum is recursive.
+  let currentDelta = initialDelta
+  if (stratum.recursive) {
+    for (const rel of stratum.relations) {
+      const base = baseFacts.get(rel)
+      if (base !== undefined && base.size > 0) {
+        const d = ensureSet(currentDelta, rel)
+        for (const t of base.sortedTuples()) d.add(t)
+        hasNew = true
+      }
+    }
+  }
+
+  // Semi-naive fixpoint loop (runs for recursive strata AND multi-hop non-recursive chains within the same stratum).
+  while (hasNew) {
+    const prevSnapshot = new Map<string, TupleSet>()
+    for (const rel of stratum.relations) {
+      const total = relations.get(rel)
+      const d = currentDelta.get(rel)
+      if (total !== undefined) {
+        prevSnapshot.set(rel, d !== undefined ? total.subtract(d) : total.clone())
+      }
+    }
+
+    const nextDelta = new Map<string, TupleSet>()
+    for (const { rule } of stratum.rules) {
+      fireRule(rule, relations, prevSnapshot, currentDelta, stratumRelSet, hooks, meter, onPredicateUsed, nextDelta)
+    }
+
+    hasNew = false
+    for (const [rel, deltaSet] of nextDelta.entries()) {
+      if (deltaSet.size === 0) continue
+      hasNew = true
+      const total = ensureSet(relations, rel)
+      for (const tuple of deltaSet.sortedTuples()) total.add(tuple)
+    }
+    currentDelta = nextDelta
+  }
+}
+
+/** Evaluate every Biscuit-style `check` / `reject` statement against final relations `relations`. */
+export function evaluateChecks(
+  analyzed: AnalyzedProgram,
+  relations: ReadonlyMap<string, TupleSet>,
+  hooks: EvaluatorHooks,
+  meter: FuelMeter,
+  onPredicateUsed: () => void,
+): CheckResult[] {
+  const checks: CheckResult[] = []
+  for (let i = 0; i < analyzed.program.checks.length; i += 1) {
+    const chk = analyzed.program.checks[i]!
+    const passed = evaluateCheck(chk, relations, hooks, meter, onPredicateUsed)
+    checks.push({
+      index: i,
+      mode: chk.mode,
+      passed,
+      ...(chk.label !== undefined ? { label: chk.label } : {}),
+    })
+  }
+  return checks
+}
+
+/**
  * Evaluates a Datalog program (source string, AST, or pre-analyzed program)
  * using the exact Cedar-style Reference Interpreter semantics.
  */
@@ -1911,97 +2038,11 @@ export function evaluateProgram(
 
   // 5. Evaluate strata in topological order (0 .. maxStratum).
   for (const stratum of analyzed.strata) {
-    if (stratum.rules.length === 0) continue
-
-    const stratumRelSet = new Set<string>(stratum.relations)
-
-    // Pass 0 (initial derivation for stratum).
-    const initialDelta = new Map<string, TupleSet>()
-    for (const { rule } of stratum.rules) {
-      fireRule(
-        rule,
-        relations,
-        relations,
-        null,
-        stratumRelSet,
-        hooks,
-        meter,
-        onPredicateUsed,
-        initialDelta,
-      )
-    }
-
-    // Merge initialDelta into total relations.
-    let hasNew = false
-    for (const [rel, deltaSet] of initialDelta.entries()) {
-      if (deltaSet.size === 0) continue
-      hasNew = true
-      const total = ensureSet(relations, rel)
-      for (const tuple of deltaSet.sortedTuples()) total.add(tuple)
-    }
-
-    // Also seed delta with any pre-existing base facts in stratum relations when stratum is recursive.
-    let currentDelta = initialDelta
-    if (stratum.recursive) {
-      for (const rel of stratum.relations) {
-        const base = baseFacts.get(rel)
-        if (base !== undefined && base.size > 0) {
-          const d = ensureSet(currentDelta, rel)
-          for (const t of base.sortedTuples()) d.add(t)
-          hasNew = true
-        }
-      }
-    }
-
-    // Semi-naive fixpoint loop (runs for recursive strata AND multi-hop non-recursive chains within the same stratum).
-    while (hasNew) {
-      const prevSnapshot = new Map<string, TupleSet>()
-      for (const rel of stratum.relations) {
-        const total = relations.get(rel)
-        const d = currentDelta.get(rel)
-        if (total !== undefined) {
-          prevSnapshot.set(rel, d !== undefined ? total.subtract(d) : total.clone())
-        }
-      }
-
-      const nextDelta = new Map<string, TupleSet>()
-      for (const { rule } of stratum.rules) {
-        fireRule(
-          rule,
-          relations,
-          prevSnapshot,
-          currentDelta,
-          stratumRelSet,
-          hooks,
-          meter,
-          onPredicateUsed,
-          nextDelta,
-        )
-      }
-
-      hasNew = false
-      for (const [rel, deltaSet] of nextDelta.entries()) {
-        if (deltaSet.size === 0) continue
-        hasNew = true
-        const total = ensureSet(relations, rel)
-        for (const tuple of deltaSet.sortedTuples()) total.add(tuple)
-      }
-      currentDelta = nextDelta
-    }
+    evaluateStratum(stratum, relations, baseFacts, hooks, meter, onPredicateUsed)
   }
 
   // 6. Evaluate Biscuit-style `check` / `reject` constraints.
-  const checks: CheckResult[] = []
-  for (let i = 0; i < analyzed.program.checks.length; i += 1) {
-    const chk = analyzed.program.checks[i]!
-    const passed = evaluateCheck(chk, relations, hooks, meter, onPredicateUsed)
-    checks.push({
-      index: i,
-      mode: chk.mode,
-      passed,
-      ...(chk.label !== undefined ? { label: chk.label } : {}),
-    })
-  }
+  const checks = evaluateChecks(analyzed, relations, hooks, meter, onPredicateUsed)
 
   return new ReferenceResult({
     analyzed,
@@ -2030,3 +2071,8 @@ export function formatRelationInfo(info: RelationInfo): string {
 export function formatTuple(tuple: DatalogTuple): string {
   return `(${tuple.map(formatValue).join(', ')})`
 }
+
+// Literal-level evaluation shared by every JS evaluator: the incremental engine reuses these
+// exact functions (never a private matcher), so comparison typing, `==` binding, named `_X`
+// variables, builtins and aggregates mean the same thing everywhere.
+export { evalExpr as evaluateExpr, matchExpr as matchPattern, evaluateRuleBody }

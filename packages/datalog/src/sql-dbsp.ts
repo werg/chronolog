@@ -31,7 +31,7 @@ import {
   createEmptyUsage,
 } from './reference.js'
 import type { AnalyzedProgram, AnalyzeOptions, ResolvedWindow } from './stratify.js'
-import { analyzeProgram, collectExprVars } from './stratify.js'
+import { analyzeProgram, collectBodyInputRelations, collectExprVars } from './stratify.js'
 import type { DatalogTuple, DatalogValue } from './values.js'
 import {
   compareOrderedValues,
@@ -944,18 +944,7 @@ function ruleHasNonMonotone(rule: RuleStmt): boolean {
 }
 
 function collectRuleInputRels(rule: RuleStmt, out: Set<string>): void {
-  const scan = (lits: readonly BodyLiteral[]): void => {
-    for (const lit of lits) {
-      if (lit.kind === 'atom' || lit.kind === 'not') {
-        out.add(atomRelationKey(lit.atom))
-      } else if (lit.kind === 'aggregate') {
-        scan(lit.body)
-      } else if (lit.kind === 'rank' && lit.body !== undefined) {
-        scan(lit.body)
-      }
-    }
-  }
-  scan(rule.body)
+  collectBodyInputRelations(rule.body, out)
 }
 
 function buildStratumDepIndices(analyzed: AnalyzedProgram): readonly StratumDepIndex[] {

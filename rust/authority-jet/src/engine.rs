@@ -8,8 +8,9 @@ use core::fmt::Write as _;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::val::{
-    encode_wire_val, escape_wire_str, max_vals, min_vals, normalize_f64_bits, sum_vals, FuelMeter,
-    Val,
+    encode_canonical, encode_wire_val, escape_wire_str, has_refusal, max_vals, min_vals,
+    needs_record_order, normalize_f64_bits, record_len, refuse, sum_vals, take_refusal, FuelMeter,
+    Val, ERR_RECORD_ORDER, ERR_UNENCODABLE,
 };
 
 pub const MAGIC: &[u8; 5] = b"CDLG\x01";
@@ -431,10 +432,7 @@ fn decode_program(buf: &[u8]) -> Result<Program, i32> {
                 body,
             });
         }
-        strata.push(Stratum {
-            rel_ids,
-            rules,
-        });
+        strata.push(Stratum { rel_ids, rules });
     }
     let num_checks = r.u16()? as usize;
     let mut checks = Vec::with_capacity(num_checks);
@@ -526,6 +524,7 @@ fn eval_expr(expr: &Expr, env: &[Option<Val>]) -> Option<Val> {
                     match &vals[0] {
                         Val::Str(s) => Some(Val::Int(s.len() as i128)),
                         Val::Bytes(b) => Some(Val::Int(b.len() as i128)),
+                        Val::Record(b) => record_len(b).map(Val::Int),
                         _ => None,
                     }
                 }
@@ -639,6 +638,32 @@ fn lit_uses_var(lit: &Lit, var: u16) -> bool {
     }
 }
 
+/// Order one rank partition exactly like `reference.ts`: by order value under the canonical total
+/// order, ties broken by the canonical binding key. The host assigns variable slots in variable-name
+/// order, and every candidate of one partition binds the same variables, so comparing the
+/// concatenated canonical encodings of the bound slots equals comparing the reference's
+/// `bindingCanonicalKey` (canonical encodings are prefix-free).
+fn sort_rank_group(group: &mut Vec<(Val, Env)>) -> Result<(), ()> {
+    let mut keyed = Vec::with_capacity(group.len());
+    for (ov, env) in group.drain(..) {
+        if needs_record_order(&ov) {
+            refuse(ERR_RECORD_ORDER);
+            return Err(());
+        }
+        let mut key = Vec::new();
+        for v in env.iter().flatten() {
+            if !encode_canonical(v, &mut key) {
+                refuse(ERR_UNENCODABLE);
+                return Err(());
+            }
+        }
+        keyed.push((ov, key, env));
+    }
+    keyed.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    group.extend(keyed.into_iter().map(|(ov, _, env)| (ov, env)));
+    Ok(())
+}
+
 fn eval_body(
     body: &[Lit],
     total: &RelStore,
@@ -684,7 +709,7 @@ fn eval_body(
             }
             let mut ranked = Vec::new();
             for (_kv, mut group) in parts {
-                group.sort();
+                sort_rank_group(&mut group)?;
                 for (i, (_ov, mut e)) in group.into_iter().enumerate() {
                     meter.step()?;
                     let rv = Val::Int((i + 1) as i128);
@@ -896,7 +921,7 @@ fn eval_flat(
                         }
                     }
                     for (_kv, mut group) in parts {
-                        group.sort();
+                        sort_rank_group(&mut group)?;
                         for (i, (_ov, mut e)) in group.into_iter().enumerate() {
                             meter.step()?;
                             let rv = Val::Int((i + 1) as i128);
@@ -973,9 +998,7 @@ fn fire_rule(
 fn eval_check(chk: &Check, total: &RelStore, meter: &mut FuelMeter) -> Result<bool, ()> {
     let init = vec![vec![None; chk.num_vars]];
     match chk.mode {
-        CheckMode::If => {
-            Ok(!eval_body(&chk.body, total, total, None, -1, init, meter)?.is_empty())
-        }
+        CheckMode::If => Ok(!eval_body(&chk.body, total, total, None, -1, init, meter)?.is_empty()),
         CheckMode::Reject => {
             Ok(eval_body(&chk.body, total, total, None, -1, init, meter)?.is_empty())
         }
@@ -1010,6 +1033,7 @@ fn eval_check(chk: &Check, total: &RelStore, meter: &mut FuelMeter) -> Result<bo
 }
 
 pub fn evaluate_program_bin(buf: &[u8]) -> Result<String, i32> {
+    take_refusal();
     let prog = decode_program(buf)?;
     let num_rels = prog.rels.len();
     let mut total: RelStore = vec![BTreeSet::new(); num_rels];
@@ -1101,6 +1125,10 @@ pub fn evaluate_program_bin(buf: &[u8]) -> Result<String, i32> {
         }
     }
 
+    // A refusal (i128 overflow, record ordering) wins over everything: never a silent divergence.
+    if has_refusal() {
+        return Err(take_refusal());
+    }
     let mut out = String::new();
     if !meter.exhausted {
         for (rid, decl) in prog.rels.iter().enumerate() {
@@ -1123,7 +1151,11 @@ pub fn evaluate_program_bin(buf: &[u8]) -> Result<String, i32> {
                 CheckMode::All => "all",
                 CheckMode::Reject => "reject",
             };
-            let _ = write!(out, "CHECK\t{idx}\t{mode_s}\t{}\t", if passed { 1 } else { 0 });
+            let _ = write!(
+                out,
+                "CHECK\t{idx}\t{mode_s}\t{}\t",
+                if passed { 1 } else { 0 }
+            );
             escape_wire_str(&label, &mut out);
             out.push('\n');
         }
@@ -1134,5 +1166,8 @@ pub fn evaluate_program_bin(buf: &[u8]) -> Result<String, i32> {
         meter.steps,
         if meter.exhausted { 1 } else { 0 }
     );
+    if has_refusal() {
+        return Err(take_refusal());
+    }
     Ok(out)
 }

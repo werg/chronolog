@@ -33,11 +33,40 @@ import {
 } from './values.js'
 
 const MAX_I64 = 9_223_372_036_854_775_807n
+const MIN_I128 = -(1n << 127n)
+const MAX_I128 = (1n << 127n) - 1n
 
 /**
- * Standard stratified Datalog program corresponding 1:1 with the compiled Rust pure-WASM
- * authority jet (`packages/datalog/wasm/authority-jet.wasm` / `rust/authority-jet/src/lib.rs`).
- * Passes strict ingress-profile classification (`enforceIngressProfile: true`).
+ * The jet cannot reproduce `reference.ts` for this program or input (an IR field out of range, an
+ * integer outside i128, an expression or builtin the jet does not implement, or a runtime value it
+ * cannot order like the reference). Deterministic: the same program/input always throws; callers
+ * fall back to the reference interpreter. Never a silent divergence.
+ */
+export class DatalogJetUnsupportedError extends Error {
+  readonly code = 'DATALOG_JET_UNSUPPORTED' as const
+  constructor(readonly reason: string) {
+    super(`DATALOG_JET_UNSUPPORTED: ${reason}`)
+    this.name = 'DatalogJetUnsupportedError'
+  }
+}
+
+/** `jet_evaluate()` error codes for runtime conditions the jet refuses rather than diverge on. */
+const JET_RUNTIME_ERRORS: Readonly<Record<number, string>> = {
+  [-4]: 'integer arithmetic outside i128 (the reference uses arbitrary precision)',
+  [-5]: 'rank order over record values (the reference orders records by sorted entries)',
+  [-6]: 'canonical encoding of a value the jet cannot encode (rank tie-break)',
+}
+
+function throwJetRc(rc: number): never {
+  const reason = JET_RUNTIME_ERRORS[rc]
+  if (reason !== undefined) throw new DatalogJetUnsupportedError(reason)
+  throw new Error(`authority-jet.wasm jet_evaluate() returned error code ${rc}`)
+}
+
+/**
+ * Standard stratified Datalog authority program (`WasmAuthorityJet.evaluate`). It runs in the jet's
+ * general IR evaluator like any other program; passes strict ingress-profile classification
+ * (`enforceIngressProfile: true`).
  */
 export const STANDARD_JET_AUTHORITY_RULES = `
 relation config(Key, Value) base proof_key(hash-keyed: Key);
@@ -400,17 +429,20 @@ class BinWriter {
   }
 
   u8(v: number): void {
+    if (!Number.isInteger(v) || v < 0 || v > 0xff) throw new DatalogJetUnsupportedError(`IR u8 field out of range: ${v}`)
     this.ensure(1)
     this.buf[this.pos++] = v & 0xff
   }
 
   u16(v: number): void {
+    if (!Number.isInteger(v) || v < 0 || v > 0xffff) throw new DatalogJetUnsupportedError(`IR u16 field out of range: ${v}`)
     this.ensure(2)
     this.buf[this.pos++] = v & 0xff
     this.buf[this.pos++] = (v >>> 8) & 0xff
   }
 
   u32(v: number): void {
+    if (!Number.isInteger(v) || v < 0 || v > 0xffff_ffff) throw new DatalogJetUnsupportedError(`IR u32 field out of range: ${v}`)
     this.ensure(4)
     this.buf[this.pos++] = v & 0xff
     this.buf[this.pos++] = (v >>> 8) & 0xff
@@ -428,6 +460,7 @@ class BinWriter {
   }
 
   i128(v: bigint): void {
+    if (v < MIN_I128 || v > MAX_I128) throw new DatalogJetUnsupportedError(`integer ${v} is outside i128`)
     this.ensure(16)
     let x = BigInt.asUintN(128, v)
     for (let i = 0; i < 16; i += 1) {
@@ -651,6 +684,29 @@ function scheduleBodyLiterals(
   return ordered
 }
 
+function firstBuiltinUse(analyzed: AnalyzedProgram): string | null {
+  const scan = (body: readonly BodyLiteral[]): string | null => {
+    for (const lit of body) {
+      if (lit.kind === 'builtin') return lit.name
+      const sub = lit.kind === 'aggregate' ? lit.body : lit.kind === 'rank' ? lit.body : undefined
+      if (sub !== undefined) {
+        const found = scan(sub)
+        if (found !== null) return found
+      }
+    }
+    return null
+  }
+  for (const rule of analyzed.program.rules) {
+    const found = scan(rule.body)
+    if (found !== null) return found
+  }
+  for (const chk of analyzed.program.checks) {
+    const found = scan(chk.body)
+    if (found !== null) return found
+  }
+  return null
+}
+
 function builtinRelationName(name: string): string {
   switch (name) {
     case 'attests': return '__attests'
@@ -658,7 +714,7 @@ function builtinRelationName(name: string): string {
     case 'suite_check': return '__suite_check'
     case 'field': return '__field'
     default:
-      throw new Error(`Unsupported builtin '${name}' in WASM Datalog engine`)
+      throw new DatalogJetUnsupportedError(`builtin '${name}'`)
   }
 }
 
@@ -717,7 +773,7 @@ function compileProgramToBin(analyzed: AnalyzedProgram): CompiledProgramBin {
     const tuple: DatalogValue[] = []
     for (const arg of fact.args) {
       if (arg.kind !== 'literal') {
-        throw new Error(`Non-literal ground fact '${fact.predicate}' unsupported in WASM engine`)
+        throw new DatalogJetUnsupportedError(`non-literal ground fact '${fact.predicate}'`)
       }
       tuple.push(arg.value)
     }
@@ -741,7 +797,9 @@ function compileProgramToBin(analyzed: AnalyzedProgram): CompiledProgramBin {
     for (const v of gf.tuple) w.val(v)
   }
 
-  const encodeExpr = (e: Expr, vars: Map<string, number>): void => {
+  // `tupleOk`: a composite tuple is only supported as a rank key / order (its ordering matches the
+  // reference's padded-key record); anywhere else it could be stored, compared or emitted.
+  const encodeExpr = (e: Expr, vars: Map<string, number>, tupleOk = false): void => {
     const getVar = (name: string): number => {
       let id = vars.get(name)
       if (id === undefined) {
@@ -782,19 +840,20 @@ function compileProgramToBin(analyzed: AnalyzedProgram): CompiledProgramBin {
       case 'call': {
         w.u8(6)
         const fnCode = e.name === 'min_val' ? 0 : e.name === 'max_val' ? 1 : e.name === 'len' ? 2 : e.name === 'concat' ? 3 : -1
-        if (fnCode < 0) throw new Error(`Unsupported expr call '${e.name}' in WASM Datalog engine`)
+        if (fnCode < 0) throw new DatalogJetUnsupportedError(`expression call '${e.name}'`)
         w.u8(fnCode)
         w.u8(e.args.length)
         for (const a of e.args) encodeExpr(a, vars)
         return
       }
       case 'tuple':
+        if (!tupleOk) throw new DatalogJetUnsupportedError('composite tuple outside a rank key/order')
         w.u8(7)
         w.u8(e.elements.length)
         for (const el of e.elements) encodeExpr(el, vars)
         return
       default:
-        throw new Error(`Unsupported expr kind '${e.kind}' in WASM Datalog engine`)
+        throw new DatalogJetUnsupportedError(`expression kind '${e.kind}'`)
     }
   }
 
@@ -866,8 +925,8 @@ function compileProgramToBin(analyzed: AnalyzedProgram): CompiledProgramBin {
       }
       case 'rank': {
         w.u8(5)
-        encodeExpr(lit.key, vars)
-        encodeExpr(lit.order, vars)
+        encodeExpr(lit.key, vars, true)
+        encodeExpr(lit.order, vars, true)
         w.u16(getVar(lit.rankVar))
         if (lit.body !== undefined) {
           w.u8(1)
@@ -934,7 +993,11 @@ function compileProgramToBin(analyzed: AnalyzedProgram): CompiledProgramBin {
     }
     for (const a of headArgs) scanExpr(a)
     scanBody(body)
-    return vars
+    // Slots in variable-name order (the reference's `bindingCanonicalKey` order): the jet breaks
+    // rank ties by the canonical encodings of the bound slots in slot order.
+    const sorted = new Map<string, number>()
+    for (const name of [...vars.keys()].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))) sorted.set(name, sorted.size)
+    return sorted
   }
 
   w.u16(analyzed.strata.length)
@@ -1260,64 +1323,6 @@ function parsePresetWasmOutput(raw: string): {
   return { derived, checks, steps, exhausted }
 }
 
-function assertCleanWireField(field: string, label: string): string {
-  if (field.includes('\t') || field.includes('\n') || field.includes('\r')) {
-    throw new Error(`Invalid WASM jet wire field '${label}': must not contain tabs or newlines`)
-  }
-  return field
-}
-
-function toI64String(value: bigint | number): string {
-  const b = typeof value === 'bigint' ? value : BigInt(Math.trunc(value))
-  return b.toString()
-}
-
-/** Encodes a `WasmJetInput` into the deterministic tab/newline UTF-8 wire format expected by `authority-jet.wasm`. */
-export function encodeWasmJetInput(
-  input: WasmJetInput,
-  effectiveBudgetSteps?: bigint,
-): string {
-  const lines: string[] = []
-  if (input.evalPos !== undefined) {
-    lines.push(`P\t${toI64String(input.evalPos)}`)
-  }
-  if (effectiveBudgetSteps !== undefined) {
-    lines.push(`B\t${effectiveBudgetSteps.toString()}`)
-  } else if (input.budgetSteps !== undefined) {
-    lines.push(`B\t${toI64String(input.budgetSteps)}`)
-  }
-  if (input.recoveryFence !== undefined) {
-    lines.push(`F\t${toI64String(input.recoveryFence)}`)
-  }
-  for (const g of input.grants ?? []) {
-    lines.push(
-      `G\t${assertCleanWireField(g.hash, 'grant.hash')}\t${assertCleanWireField(g.issuer, 'grant.issuer')}\t${assertCleanWireField(g.subject, 'grant.subject')}\t${assertCleanWireField(g.cap, 'grant.cap')}\t${assertCleanWireField(g.resource, 'grant.resource')}\t${toI64String(g.from)}\t${toI64String(g.until)}`,
-    )
-  }
-  for (const r of input.revokes ?? []) {
-    lines.push(`R\t${assertCleanWireField(r.grantHash, 'revoke.grantHash')}\t${toI64String(r.from)}`)
-  }
-  for (const d of input.implies ?? []) {
-    lines.push(`D\t${assertCleanWireField(d.parentCap, 'implies.parentCap')}\t${assertCleanWireField(d.childCap, 'implies.childCap')}`)
-  }
-  for (const s of input.statements ?? []) {
-    lines.push(
-      `S\t${assertCleanWireField(s.stmtId, 'stmt.stmtId')}\t${assertCleanWireField(s.contract, 'stmt.contract')}\t${toI64String(s.epoch)}\t${toI64String(s.height)}\t${assertCleanWireField(s.signer, 'stmt.signer')}`,
-    )
-  }
-  for (const c of input.committees ?? []) {
-    lines.push(
-      `C\t${assertCleanWireField(c.contract, 'committee.contract')}\t${toI64String(c.epoch)}\t${assertCleanWireField(c.signer, 'committee.signer')}`,
-    )
-  }
-  for (const t of input.thresholds ?? []) {
-    lines.push(
-      `T\t${assertCleanWireField(t.contract, 'threshold.contract')}\t${toI64String(t.epoch)}\t${toI64String(t.threshold)}`,
-    )
-  }
-  return lines.length === 0 ? '' : `${lines.join('\n')}\n`
-}
-
 /**
  * Converts a `WasmJetInput` into the exact base fact map consumed by `STANDARD_JET_AUTHORITY_RULES`
  * in the Reference Interpreter and SQL/DBSP+DRed evaluator.
@@ -1372,82 +1377,6 @@ function dedupeAndSort(tuples: readonly DatalogTuple[]): DatalogTuple[] {
   return Array.from(map.values()).sort(compareTuples)
 }
 
-function parseWasmJetOutput(raw: string): {
-  readonly can: DatalogTuple[]
-  readonly canRawKeys: string[]
-  readonly settled: DatalogTuple[]
-  readonly steps: number
-  readonly exhausted: boolean
-} {
-  const can: DatalogTuple[] = []
-  const canRawKeys: string[] = []
-  const settled: DatalogTuple[] = []
-  let steps = 0
-  let exhausted = false
-  let sawUsage = false
-
-  const len = raw.length
-  let pos = 0
-  while (pos < len) {
-    let end = raw.indexOf('\n', pos)
-    if (end === -1) end = len
-    if (end > pos) {
-      const c0 = raw.charCodeAt(pos)
-      // 'C' => CAN\t<subj>\t<cap>\t<res>
-      if (c0 === 67 && raw.startsWith('CAN\t', pos)) {
-        const payloadStart = pos + 4
-        const t1 = raw.indexOf('\t', payloadStart)
-        if (t1 !== -1 && t1 < end) {
-          const t2 = raw.indexOf('\t', t1 + 1)
-          if (t2 !== -1 && t2 < end) {
-            // Rust BTreeSet<(&str, &str, &str)> already emits strictly deduplicated UTF-8 sorted tuples,
-            // and utf8Decoder({ fatal: true }) already validated UTF-8.
-            can.push([
-              { kind: 'string', value: raw.slice(payloadStart, t1) },
-              { kind: 'string', value: raw.slice(t1 + 1, t2) },
-              { kind: 'string', value: raw.slice(t2 + 1, end) },
-            ])
-            canRawKeys.push(raw.slice(payloadStart, end))
-          }
-        }
-      } else if (c0 === 83 && raw.startsWith('SETTLED\t', pos)) {
-        const p0 = pos + 8
-        const t1 = raw.indexOf('\t', p0)
-        const t2 = t1 !== -1 && t1 < end ? raw.indexOf('\t', t1 + 1) : -1
-        const t3 = t2 !== -1 && t2 < end ? raw.indexOf('\t', t2 + 1) : -1
-        if (t3 !== -1 && t3 < end) {
-          settled.push([
-            { kind: 'string', value: raw.slice(p0, t1) },
-            { kind: 'string', value: raw.slice(t1 + 1, t2) },
-            vInt(BigInt(raw.slice(t2 + 1, t3))),
-            vInt(BigInt(raw.slice(t3 + 1, end))),
-          ])
-        }
-      } else if (c0 === 85 && raw.startsWith('USAGE\t', pos)) {
-        const p0 = pos + 6
-        const t1 = raw.indexOf('\t', p0)
-        if (t1 !== -1 && t1 < end) {
-          steps = Number(raw.slice(p0, t1))
-          exhausted = raw.slice(t1 + 1, end) === '1'
-          sawUsage = true
-        }
-      }
-    }
-    pos = end + 1
-  }
-
-  if (!sawUsage) {
-    throw new Error('WASM authority jet returned output without USAGE line')
-  }
-
-  return {
-    can,
-    canRawKeys,
-    settled,
-    steps,
-    exhausted,
-  }
-}
 
 // ---------------------------------------------------------------------------
 // WASM Module Loading & Bridge Class
@@ -1572,158 +1501,26 @@ export class WasmAuthorityJet {
   evaluate(input: WasmJetInput, options: WasmJetEvaluateOptions = {}): WasmJetResult {
     // Enforce Cloudflare Workers loud failure before executing anything.
     assertWorkerRulesetSupported(options)
-
-    const schedule = options.costSchedule ?? DEFAULT_COST_SCHEDULE
-    let effectiveBudgetSteps: bigint | undefined
-    let effectiveMaxFuel: number | undefined
-
-    if (input.budgetSteps !== undefined) {
-      effectiveBudgetSteps =
-        typeof input.budgetSteps === 'bigint'
-          ? input.budgetSteps
-          : BigInt(Math.trunc(input.budgetSteps))
-      effectiveMaxFuel = Number(effectiveBudgetSteps) * schedule.sqlSteps
-    } else if (options.maxFuel !== undefined) {
-      effectiveMaxFuel = options.maxFuel
-      const perStep = Math.max(1, schedule.sqlSteps)
-      effectiveBudgetSteps = BigInt(Math.max(0, Math.floor(options.maxFuel / perStep)))
-    }
-
-    const wireStr = encodeWasmJetInput(input, effectiveBudgetSteps)
-    const wireBytes = utf8(wireStr)
-
-    const inPtr = this.exports.jet_alloc_input(wireBytes.length)
-    // Re-read memory.buffer after allocation in case linear memory grew.
-    const inView = new Uint8Array(this.exports.memory.buffer, inPtr, wireBytes.length)
-    inView.set(wireBytes)
-
-    const rc = this.exports.jet_evaluate()
-    if (rc !== 0) {
-      throw new Error(`authority-jet.wasm jet_evaluate() returned error code ${rc}`)
-    }
-
-    const outPtr = this.exports.jet_output_ptr()
-    const outLen = this.exports.jet_output_len()
-    const outView = new Uint8Array(this.exports.memory.buffer, outPtr, outLen)
-    const outText = utf8Decoder.decode(outView)
-
-    const parsed = parseWasmJetOutput(outText)
-    const usage: DatalogUsageVector = {
-      ...createEmptyUsage(),
-      sqlSteps: parsed.steps,
-    }
-    const totalFuel = computeTotalFuel(usage, schedule)
-
-    if (parsed.exhausted) {
-      throw new FuelExhaustedError(
-        usage,
-        totalFuel,
-        effectiveMaxFuel ?? parsed.steps * schedule.sqlSteps,
-      )
-    }
-
-    // Snapshot input references cheaply so lazy relation materialization is immune to caller mutation.
-    const snapshotInput: WasmJetInput = {
-      ...(input.evalPos !== undefined ? { evalPos: input.evalPos } : {}),
-      ...(input.grants !== undefined ? { grants: [...input.grants] } : {}),
-      ...(input.revokes !== undefined ? { revokes: [...input.revokes] } : {}),
-      ...(input.implies !== undefined ? { implies: [...input.implies] } : {}),
-      ...(input.statements !== undefined ? { statements: [...input.statements] } : {}),
-      ...(input.committees !== undefined ? { committees: [...input.committees] } : {}),
-      ...(input.thresholds !== undefined ? { thresholds: [...input.thresholds] } : {}),
-    }
-
-    let canKeySet: Set<string> | null = null
-    let relationMap: Map<string, readonly DatalogTuple[]> | null = null
-    let keySets: Map<string, Set<string>> | null = null
-
-    const ensureRelationMap = (): Map<string, readonly DatalogTuple[]> => {
-      if (relationMap !== null) return relationMap
-      // Build canonical relation map matching `STANDARD_JET_AUTHORITY_RULES` so
-      // `commitAuthorityToProlly` produces bit-identical `authorityRoot`s across all 3 engines!
-      const baseFacts = standardJetInputToFacts(snapshotInput)
-      const evalPos =
-        snapshotInput.evalPos === undefined
-          ? MAX_I64
-          : typeof snapshotInput.evalPos === 'bigint'
-            ? snapshotInput.evalPos
-            : BigInt(Math.trunc(snapshotInput.evalPos))
-
-      const activeRevokes: DatalogTuple[] = []
-      const activeRevokeSet = new Set<string>()
-      for (const r of snapshotInput.revokes ?? []) {
-        const rFrom = typeof r.from === 'bigint' ? r.from : BigInt(Math.trunc(r.from))
-        if (rFrom <= evalPos) {
-          activeRevokes.push([vString(r.grantHash)])
-          activeRevokeSet.add(r.grantHash)
-        }
-      }
-
-      const delegateEdges: DatalogTuple[] = []
-      for (const g of snapshotInput.grants ?? []) {
-        if (g.cap !== 'delegate') continue
-        const gFrom = typeof g.from === 'bigint' ? g.from : BigInt(Math.trunc(g.from))
-        const gUntil = typeof g.until === 'bigint' ? g.until : BigInt(Math.trunc(g.until))
-        if (gFrom <= evalPos && evalPos < gUntil && !activeRevokeSet.has(g.hash)) {
-          delegateEdges.push([vString(g.issuer), vString(g.subject), vString(g.resource)])
-        }
-      }
-
-      const map = new Map<string, readonly DatalogTuple[]>()
-      for (const [k, tuples] of Object.entries(baseFacts)) {
-        map.set(k, dedupeAndSort(tuples))
-      }
-      map.set('active_revoke', dedupeAndSort(activeRevokes))
-      map.set('delegate_edge', dedupeAndSort(delegateEdges))
-      map.set('can', parsed.can)
-      map.set('settled', parsed.settled)
-      relationMap = map
-      return map
-    }
-
-    const ensureKeySet = (relation: string): Set<string> | undefined => {
-      if (keySets === null) keySets = new Map()
-      let ks = keySets.get(relation)
-      if (ks !== undefined) return ks
-      const tuples = ensureRelationMap().get(relation)
-      if (tuples === undefined) return undefined
-      ks = new Set(tuples.map(t => tupleKeyHex(t)))
-      keySets.set(relation, ks)
-      return ks
-    }
-
+    // `STANDARD_JET_AUTHORITY_RULES` is an ordinary program for the general IR evaluator: there is
+    // no hand-written twin of its rules on either side of the WASM boundary.
+    const res = this.evaluateProgram(standardJetAnalyzed(), standardJetInputToFacts(input), {
+      ...(input.budgetSteps !== undefined
+        ? { budgetSteps: input.budgetSteps }
+        : options.maxFuel !== undefined
+          ? { maxFuel: options.maxFuel }
+          : {}),
+      ...(options.costSchedule !== undefined ? { costSchedule: options.costSchedule } : {}),
+    })
     return {
-      can: parsed.can,
-      settled: parsed.settled,
-      steps: parsed.steps,
-      exhausted: parsed.exhausted,
-      usage,
-      totalFuel,
-      query(relation: string): readonly DatalogTuple[] {
-        if (relation === 'can') return parsed.can
-        if (relation === 'settled') return parsed.settled
-        return ensureRelationMap().get(relation) ?? []
-      },
-      contains(relation: string, tuple: DatalogTuple): boolean {
-        if (
-          relation === 'can' &&
-          tuple.length === 3 &&
-          tuple[0]!.kind === 'string' &&
-          tuple[1]!.kind === 'string' &&
-          tuple[2]!.kind === 'string'
-        ) {
-          if (canKeySet === null) canKeySet = new Set(parsed.canRawKeys)
-          return canKeySet.has(`${tuple[0]!.value}\t${tuple[1]!.value}\t${tuple[2]!.value}`)
-        }
-        return ensureKeySet(relation)?.has(tupleKeyHex(tuple)) ?? false
-      },
-      relationNames(): readonly string[] {
-        const map = ensureRelationMap()
-        return Array.from(map.entries())
-          .filter(([, tuples]) => tuples.length > 0)
-          .map(([name]) => name)
-          .sort()
-      },
+      can: res.query('can'),
+      settled: res.query('settled'),
+      steps: res.steps,
+      exhausted: res.exhausted,
+      usage: res.usage,
+      totalFuel: res.totalFuel,
+      query: relation => res.query(relation),
+      contains: (relation, tuple) => res.contains(relation, tuple),
+      relationNames: () => res.relationNames(),
     }
   }
 
@@ -1781,7 +1578,7 @@ export class WasmAuthorityJet {
 
     const rc = this.exports.jet_evaluate()
     if (rc !== 0) {
-      throw new Error(`authority-jet.wasm jet_evaluate() returned error code ${rc} for preset '${presetName}'`)
+      throwJetRc(rc)
     }
 
     const outPtr = this.exports.jet_output_ptr()
@@ -1879,6 +1676,12 @@ export class WasmAuthorityJet {
       effectiveBudgetSteps = BigInt(Math.max(0, Math.floor(options.maxFuel / perStep)))
     }
 
+    // The general path resolves no host builtins: `attests` / `derives` / `suite_check` /
+    // `predicate` and `field` would read as empty relations (so `not attests(...)` would hold).
+    // Refuse instead of diverging; the standard presets resolve theirs in `evaluatePreset`.
+    const builtin = firstBuiltinUse(analyzed)
+    if (builtin !== null) throw new DatalogJetUnsupportedError(`builtin '${builtin}' needs host resolution`)
+
     const compiled = compileProgramToBin(analyzed)
     const merged = new Map<string, DatalogTuple[]>()
     for (const [rel, tuples] of compiled.inlineGroundFacts.entries()) {
@@ -1899,9 +1702,7 @@ export class WasmAuthorityJet {
     new Uint8Array(this.exports.memory.buffer, inPtr, wireBytes.length).set(wireBytes)
 
     const rc = this.exports.jet_evaluate()
-    if (rc !== 0) {
-      throw new Error(`authority-jet.wasm jet_evaluate() returned error code ${rc}`)
-    }
+    if (rc !== 0) throwJetRc(rc)
 
     const outPtr = this.exports.jet_output_ptr()
     const outLen = this.exports.jet_output_len()
@@ -1989,6 +1790,13 @@ export async function evaluatePresetWithWasmJet(
 /**
  * Helper to pre-analyze `STANDARD_JET_AUTHORITY_RULES` under strict ingress-profile verification.
  */
+let standardJetAnalyzedCache: AnalyzedProgram | null = null
+
+function standardJetAnalyzed(): AnalyzedProgram {
+  standardJetAnalyzedCache ??= getStandardJetAnalyzedProgram()
+  return standardJetAnalyzedCache
+}
+
 export function getStandardJetAnalyzedProgram(): AnalyzedProgram {
   return analyzeProgram(parseProgram(STANDARD_JET_AUTHORITY_RULES), {
     enforceIngressProfile: true,
