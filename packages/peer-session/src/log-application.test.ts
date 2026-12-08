@@ -56,11 +56,21 @@ describe('the application session over a log service', () => {
     expect((await dup.materialized()).outcome).toBe('rejected')
     expect((await dup.finalized()).outcome).toBe('rejected')
 
-    // Reopened from the device store, offline: the table is there before any sync
+    // A write is found by its fact id too (what a program sees as tx.opId / tx.operationId)
+    const named = await a.write('tasks', 'exec', { command: 'exec', arguments: { statements: [{ sql: 'INSERT INTO tasks(id) VALUES (?)', params: ['a2'] }] } }, { operationId: 'named-write' })
+    const factId = (await named.inspect()).opId
+    expect((await (await a.operations.get(factId))!.inspect()).opId).toBe(factId)
+    const insertFact = (await insert.inspect()).opId
+
+    // Reopened from the device store, offline: the table is there before any sync, and writes
+    // are found by operation id and by fact id, including one made without an operation id
     await a.close()
     const reopened = await LogApplicationSession.open({ genesis, identity: owner, host, store: deviceA, sqliteDriver, syncIntervalMs: 0 })
     reopened.setOnline(false)
-    expect(await rowsOf(reopened)).toEqual(['a1'])
+    expect(await rowsOf(reopened)).toEqual(['a1', 'a2'])
+    expect((await (await reopened.operations.get('named-write'))!.inspect()).opId).toBe(factId)
+    expect((await (await reopened.operations.get(factId))!.inspect()).opId).toBe(factId)
+    expect((await (await reopened.operations.get(insertFact))!.inspect()).opId).toBe(insertFact)
     await reopened.close()
     await b.close()
   }, 120_000)

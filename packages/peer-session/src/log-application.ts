@@ -256,6 +256,7 @@ const outcomeOf = (opId: string, revision: LogRevision, outcomes: readonly Comma
 }
 
 const OPERATION_ID = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/u
+const FACT_ID = /^[0-9a-f]{64}$/u
 
 /** A content mirror over the log service's public content (`getContent`): ciphertext for private content. */
 function logContentMirror(host: LogServiceApi, logId: string): CasMirrorClient {
@@ -536,7 +537,11 @@ export class LogApplicationSession {
     }
     const id = operationId ?? authored.factId
     this.#operations.set(id, record)
-    if (operationId !== undefined) await this.#store.put(this.#operationKey(operationId), utf8(JSON.stringify(record)))
+    // Kept by the caller's operation id and by fact id: what a program sees as the write
+    // (`tx.opId`, `tx.operationId`) finds it again, as do writes made without an operation id
+    const bytes = utf8(JSON.stringify(record))
+    if (operationId !== undefined) await this.#store.put(this.#operationKey(operationId), bytes)
+    await this.#store.put(this.#factOperationKey(authored.factId), bytes)
     this.#kick(0)
     return this.#operation(id, record)
   }
@@ -579,7 +584,10 @@ export class LogApplicationSession {
     return `la/${this.logId}/op/${operationId}`
   }
 
-  /** Writes by the caller's operation id (and by fact id, for writes made without one). */
+  #factOperationKey(factId: string): string {
+    return `la/${this.logId}/fact-op/${factId}`
+  }
+
   /**
    * The log's settled commands in settled order, read a page at a time: `cursor` is the previous
    * page's `next` (omit it to start at the beginning), `topics` keeps commands that touch one of
@@ -615,11 +623,13 @@ export class LogApplicationSession {
     return { commands, next: encodeHistoryCursor(next), more: merged.length > max }
   }
 
+  /** This device's writes, by the caller's operation id or by fact id. */
   readonly operations = {
     get: async (operationId: string): Promise<LogOperation | null> => {
       let record = this.#operations.get(operationId)
       if (record === undefined && OPERATION_ID.test(operationId)) {
-        const raw = await this.#store.get(this.#operationKey(operationId))
+        const raw = (await this.#store.get(this.#operationKey(operationId)))
+          ?? (FACT_ID.test(operationId) ? await this.#store.get(this.#factOperationKey(operationId)) : null)
         if (raw !== null) {
           record = JSON.parse(new TextDecoder().decode(raw)) as StoredOperation
           this.#operations.set(operationId, record)
