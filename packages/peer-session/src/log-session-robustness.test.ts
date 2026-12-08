@@ -21,7 +21,16 @@ const notes: DomainProgram = {
   reduce: (state, _command, input) => ({ state: [...(Array.isArray(state) ? state : []), input] }),
 }
 
-async function teamLog() {
+/** The same program, but yielding inside every reduce: concurrent rebuilds interleave on it. */
+const slowNotes: DomainProgram = {
+  hash: 's'.repeat(64),
+  reduce: async (state, _command, input) => {
+    await new Promise(resolve => setTimeout(resolve, 1))
+    return { state: [...(Array.isArray(state) ? state : []), input] }
+  },
+}
+
+async function teamLog(program: DomainProgram = notes) {
   const host = new LogService({ identity: createLogIdentity({ accountId: 'svc' }), store: new MemoryBytesStore() })
   const owner = createLogIdentity({ accountId: 'acct:owner' })
   const member = createLogIdentity()
@@ -41,8 +50,8 @@ async function teamLog() {
       identity: who,
       host,
       domains: genesis.domains,
-      programs: [notes],
-      initialBindings: [{ domain: 'team', topic: 'notes', programHash: notes.hash, initialState: [] }],
+      programs: [program],
+      initialBindings: [{ domain: 'team', topic: 'notes', programHash: program.hash, initialState: [] }],
       ...(store !== undefined ? { store } : {}),
     })
   return { host, owner, member, group, key, genesis, session }
@@ -164,4 +173,30 @@ describe('log session robustness', () => {
     const outcomes = ownerSession.getEngine('team').listOutcomes()
     expect(outcomes.map(o => o.reason)).toEqual(['UNAUTHORIZED_WRITE:notes'])
   })
+
+  // A guard, not a deterministic reproduction: whether the two rebuilds interleave depends on timing
+  it('applies each settled fact once when a host sync and a store sync run at the same time', async () => {
+    const { member, owner, group, key, session } = await teamLog(slowNotes)
+    const store = new MemoryBytesStore()
+    const reader = session(owner, store)
+    reader.setGroupKey(group, 1, key)
+    await reader.bootFromHost()
+    // A sibling tab over the same store writes while this one is about to sync
+    const sibling = session(owner, store)
+    sibling.setGroupKey(group, 1, key)
+    await sibling.bootFromHost()
+    sibling.setOnline(false)
+    await sibling.authorCommand({ domain: 'team', topic: 'notes', command: 'add', input: { text: 'sibling' } })
+    await sibling.flush()
+    // Meanwhile another member's writes settle on the host
+    const writer = session(member)
+    await writer.bootFromHost()
+    for (let i = 0; i < 12; i++) await writer.authorCommand({ domain: 'team', topic: 'notes', command: 'add', input: { text: `n${i}` } })
+    await writer.syncWithHost()
+    await Promise.all([reader.syncWithHost(), reader.syncFromStore()])
+    const all = texts(reader)
+    expect(all.filter(t => t.startsWith('n'))).toEqual(Array.from({ length: 12 }, (_, i) => `n${i}`))
+    expect(all.filter(t => t === 'sibling')).toHaveLength(1)
+  })
 })
+

@@ -5564,17 +5564,19 @@ export class LogSession {
       throw new Error(`FACT_TOO_LARGE:${wireBytes}>${LOG_BATCH_BYTES} (put large data in content and reference it)`)
     }
 
-    this.#knownFacts.get(params.domain)!.set(factId, fact)
-    const engine = this.#engines.get(params.domain)!
-    const foreignSnapshot = Object.fromEntries(this.#latestForeignCut.entries())
-    await this.#syncBindings(engine, params.domain, Number.MAX_SAFE_INTEGER)
-    const { outcomes } = await engine.applyBatch({
-      facts: [fact],
-      authorityPosition: Number.MAX_SAFE_INTEGER,
-      authority: this.#makeAuthorityOracle(foreignSnapshot),
-      statementTimeMs: nowMs,
-      isSettled: false,
-      localViewReader: (d, v, k) => this.#readLocalView(d, v, k),
+    const { outcomes } = await this.#withDomainLock(params.domain, async () => {
+      this.#knownFacts.get(params.domain)!.set(factId, fact)
+      const engine = this.#engines.get(params.domain)!
+      const foreignSnapshot = Object.fromEntries(this.#latestForeignCut.entries())
+      await this.#syncBindings(engine, params.domain, Number.MAX_SAFE_INTEGER)
+      return engine.applyBatch({
+        facts: [fact],
+        authorityPosition: Number.MAX_SAFE_INTEGER,
+        authority: this.#makeAuthorityOracle(foreignSnapshot),
+        statementTimeMs: nowMs,
+        isSettled: false,
+        localViewReader: (d, v, k) => this.#readLocalView(d, v, k),
+      })
     })
 
     const viewToUse = params.authoredView ?? this.#activeNotificationView ?? undefined
@@ -6002,7 +6004,30 @@ export class LogSession {
    * prefix is kept and only extended (from scratch only when a record lands before its end, or the
    * authority checker changed); provisional facts go on a copy of it.
    */
-  async #rebuildDomainEngine(domain: string): Promise<void> {
+  /**
+   * Run `fn` alone among this domain's engine changes. A rebuild reads how far the settled engine
+   * got, awaits, then records how far it got: two at once (a sibling tab's notice during a host
+   * sync) would both apply the same settled facts, and an author applying to an engine a rebuild is
+   * about to replace would vanish from view.
+   */
+  #withDomainLock<T>(domain: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.#domainLocks.get(domain) ?? Promise.resolve()
+    const run = prev.then(fn, fn)
+    const settledRun = run.then(() => undefined, () => undefined)
+    this.#domainLocks.set(domain, settledRun)
+    void settledRun.then(() => {
+      if (this.#domainLocks.get(domain) === settledRun) this.#domainLocks.delete(domain)
+    })
+    return run
+  }
+
+  readonly #domainLocks = new Map<string, Promise<void>>()
+
+  #rebuildDomainEngine(domain: string): Promise<void> {
+    return this.#withDomainLock(domain, () => this.#rebuildDomainEngineNow(domain))
+  }
+
+  async #rebuildDomainEngineNow(domain: string): Promise<void> {
     let base = this.#settledEngines.get(domain)
     if (base === undefined) {
       base = { engine: this.#freshEngine(domain), applied: 0 }
@@ -6107,8 +6132,8 @@ export class LogSession {
     for (const k of loaded.groupKeys) {
       const byEpoch = this.#groupKeys.get(k.group)
       if (byEpoch?.has(k.epoch) === true) continue
-      this.setGroupKey(k.group, k.epoch, k.key)
-      if (k.pseudonymSeed !== undefined) this.#pseudonymSeeds.set(`${k.group}@${k.epoch}`, k.pseudonymSeed)
+      // With its seed, or the write-back would drop the seed the sibling stored
+      this.setGroupKey(k.group, k.epoch, k.key, k.pseudonymSeed)
     }
     const changed: string[] = []
     this.#changeSource = 'store'
