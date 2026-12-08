@@ -229,13 +229,14 @@ describe('final outcomes', () => {
     await peerApp.sync() // submits (the response settles the peer's own claim), then the pull fails
     expect(peerApp.session.isSettled('claims', late.id)).toBe(true)
     expect((await late.inspect()).finalized).toBe(false)
+    const outcome = late.finalized().then(m => m.outcome) // awaited while the link is down
     const pending = Symbol('pending')
-    const early = await Promise.race([late.finalized().then(m => m.outcome), new Promise(resolve => setTimeout(() => resolve(pending), 200))])
-    expect(early).toBe(pending)
+    expect(await Promise.race([outcome, new Promise(resolve => setTimeout(() => resolve(pending), 300))])).toBe(pending)
 
+    // The link heals and nobody calls anything: the outcome lands by itself (the session keeps
+    // retrying while someone awaits a final outcome, even with no sync timer) and is the canonical one
     dropPulls = false
-    await peerApp.sync()
-    expect((await late.finalized()).outcome).toBe('rejected')
+    expect(await outcome).toBe('rejected')
     expect((await late.inspect()).finalized).toBe(true)
     expect(await peerApp.query('claim', null)).toBe('owner')
     await peerApp.close()

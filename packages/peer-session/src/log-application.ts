@@ -1603,6 +1603,10 @@ export class LogApplicationSession {
         // A session still waiting (unsent writes, a key it lacks, a failed sync) keeps a timer, since
         // what unblocks it need not come with a notice; it backs off while nothing changes.
         this.#kick(Math.min(60_000, this.#intervalMs * 2 ** Math.min(this.#waitStreak++, 5)))
+      } else if (this.#intervalMs === 0 && this.#settleWaiters.size > 0 && this.session.online) {
+        // Without a timer, someone awaiting a final outcome would otherwise wait for an unrelated
+        // write or sync after a failed pass: keep syncing, backing off, until it lands.
+        this.#kick(Math.min(5_000, 50 * 2 ** Math.min(this.#waitStreak++, 7)))
       } else {
         this.#waitStreak = 0
       }
