@@ -71,9 +71,9 @@ Logs can fork, import reviewed operations, mount verified snapshots and exchange
 Chronolog combines two layers in one repository: the deterministic log runtime (`TopicKernel`, `ApplicationSession`, `$*` control topics, QuickJS-NG + `sqlite-cas.wasm`, Key-Tagged TreeKEM, and `BlindHostControl`) and the modular v3 engine packages (`@chronolog/prolly`, `@chronolog/datalog`, `@chronolog/kernel`, `@chronolog/derivations`, and `LogService`/`LogSession`):
 
 - **`@chronolog/prolly`:** history-independent, content-defined Merkle search trees supporting O(Δ) diffs and selective-disclosure inclusion/absence proofs (`hash-keyed` for zero-plaintext-leakage revocations/capabilities, `order-keyed` for ranges).
-- **`@chronolog/datalog` & [Datalog Specification](docs/DATALOG_SPEC.md):** one Biscuit-style stratifiable Datalog authority evaluated with bit-identical parity across the Reference Interpreter, incremental SQL/DBSP + DRed engine, and the compiled hand-written Rust pure-WASM jet (`authority-jet.wasm`).
-- **`@chronolog/kernel`:** height-stratified settlement clocks with monotonic takeover fences, atomic in-fold `upgrade` commands, sovereign 3-layer fuel/gas (`CostSchedule`, `SovereignFuelMeter`, `FeePolicyHook`), content-intrinsic Negentropy set reconciliation, multi-log deterministic 2PC/sagas, and **2027-ready PQ-MLS** (`MLS_256_MLKEM768_AES256GCM_SHA256_MLDSA65`) with zero classical Ed25519/X25519 fallback.
-- **`@chronolog/derivations`:** ML-DSA-65 signed claims, challenges, sanctions, and disclosure-scoped **clean-fork reconstruction** (`reconstructCleanForkDb`) that rebuilds only permitted live SQLite-CAS tables and FTS indexes with zero leaked deleted bytes or freeblocks.
+- **`@chronolog/datalog` & [Datalog Specification](docs/DATALOG_SPEC.md):** one Biscuit-style stratifiable Datalog authority evaluated with bit-identical parity across the Reference Interpreter, live incremental Semi-Naive + DRed authority views, and the general Rust pure-WASM stratified Datalog engine (`authority-jet.wasm`).
+- **`@chronolog/kernel`:** height-stratified settlement clocks with monotonic takeover fences, atomic in-fold `upgrade` commands, sovereign 3-layer fuel/gas (`CostSchedule`, `SovereignFuelMeter`, `FeePolicyHook`), content-intrinsic Negentropy set reconciliation, and scoped `(logId, label)` CAS handles.
+- **`@chronolog/derivations`:** first-class single-signed ML-DSA-65 `SignedFact` claims, challenges, sanctions, built-in session effect pipelines (`app.effects()` / `app.live()`), and disclosure-scoped **clean-fork reconstruction** (`reconstructCleanForkDb`) that rebuilds only permitted live SQLite-CAS tables and FTS indexes with zero leaked deleted bytes or freeblocks.
 
 Run the end-to-end walkthrough with `pnpm exec tsx examples/walkthrough.mjs` and read [Core Architecture](docs/ARCHITECTURE.md#core-architecture).
 
@@ -276,11 +276,16 @@ pnpm package:session     # standalone @chronolog/peer-session tarball (zero nati
 - [Getting started](docs/GETTING_STARTED.md): the counter, the reservation demo, restart and inspection, and the admission trace.
 - [Chronolog architecture](docs/ARCHITECTURE.md): the full reference this README summarizes, including [Core Architecture](docs/ARCHITECTURE.md#core-architecture).
 - [Datalog formal specification](docs/DATALOG_SPEC.md): normative value universe, Biscuit-style syntax, stratification, prolly-tree proof keys and evaluator parity law for `@chronolog/datalog`.
-- [Post-quantum cryptography](docs/POST_QUANTUM_CRYPTOGRAPHY.md): ML-DSA-65, pure ML-KEM-768, Key-Tagged TreeKEM and 2027-ready PQ-MLS.
+- [Post-quantum cryptography](docs/POST_QUANTUM_CRYPTOGRAPHY.md): ML-DSA-65, pure ML-KEM-768, and Key-Tagged TreeKEM.
 - [Pinned interpretation and complete revisions](docs/INTERPRETATION.md): executable composition, named commands, identity, evidence and capability boundaries.
 - [Interpretation and state contract](docs/CRDT_CONTRACT.md): exact inputs, partitioned state roots, reducers, SQLite-CAS, key groups, admission, seals and snapshot verification.
 - [Derivations, claims, challenges and sanctions](docs/DERIVATIONS.md) and [packages and derivations](docs/PACKAGES_AND_DERIVATIONS.md).
 - [Forking and merging](docs/FORKS.md), [verified cross-log sharing](docs/SHARING.md) and [log templates](docs/TEMPLATES.md).
 - [Performance](docs/PERFORMANCE.md), [verification architecture](docs/VERIFICATION.md) and the [documentation index](docs/README.md).
 
-[Tendriller](https://tendriller.dev), an application in development, is built on Chronolog. Chronolog's own code is available under the [MIT license](LICENSE).
+## Ecosystem
+
+- **[Tendriller](https://tendriller.dev):** an application in development built on Chronolog.
+- **Linux-on-Chronolog (`chronolog-os`):** a standalone companion project built purely as an external consumer of `@chronolog/*` that runs unmodified upstream Linux 6.6 + Alpine 3.21 (`riscv64`) deterministically over Chronolog's Prolly VFS and 64 KiB `MerklePageFile` CAS — enabling sub-second live machine forking and time-travel rewind (`CRVSNP05`), stock OpenSSH/SFTP/`ssh -L`, Zero-Docker `linux/riscv64` OCI layers, 257-byte browser-to-browser lockstep window sharing, and a zero-secret host boundary.
+
+Chronolog's own code is available under the [MIT license](LICENSE).
