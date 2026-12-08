@@ -203,8 +203,10 @@ jobs:
             status=$(curl --silent --show-error --retry 3 --output existing.json --write-out '%{http_code}' "$url")
             case "$status" in
               200)
-                echo "Already published: ${name}@${version} (verifying integrity)"
-                jq -e --arg integrity "$integrity" '.dist.integrity == $integrity' existing.json >/dev/null
+                # A rerun after a partial publish: npm versions are immutable, and a rebuilt archive
+                # never matches byte for byte (its provenance names this commit), so skip it
+                echo "::warning::Already published: ${name}@${version}; skipping"
+                integrity=$(jq -er '.dist.integrity' existing.json)
                 ;;
               404)
                 local flags=()

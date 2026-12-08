@@ -36,6 +36,8 @@ const GRANT_ACTIONS = ['admin', 'bind', 'admit', 'deliver_keys', 'write', 'read'
 const AGENT_ACCOUNT = /^agent:./u
 const ACTION_WORDS: Readonly<Record<string, readonly string[]>> = {
   admin: ['administrator'],
+  // Whoever binds programs and publishes releases is a publisher (the `chronolog/source` module's word)
+  bind: ['publisher'],
   write: ['writer'],
   read: ['reader', 'member'],
 }
@@ -157,7 +159,7 @@ export class LogAuthorityView {
   /**
    * Each member's capabilities at `height`, in the names reducers ask `ctx.can` for: Datalog
    * actions (`admin`, `bind`, `admit`, `write`, `read`), the role words programs use
-   * (`administrator`, `writer`, `reader`, `member`), and `agent` for an agent account's devices.
+   * (`administrator`, `publisher`, `writer`, `reader`, `member`), and `agent` for an agent account's devices.
    */
   grants(height: number): Readonly<Record<string, readonly string[]>> {
     const at = this.at(height)
