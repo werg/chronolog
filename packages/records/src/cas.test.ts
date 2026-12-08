@@ -67,6 +67,37 @@ describe('ContentAddressedStore', () => {
     await cas.flushBatch(firstBatch)
   })
 
+  it('persists a node staged while the only open batch is flushing, whatever other batches do', async () => {
+    const store = new MemoryBytesStore()
+    const cas = new ContentAddressedStore({ store })
+    const first = cas.beginBatch()
+    cas.putSync(new Uint8Array([1]), [], 'private')
+    const flushing = cas.flushBatch(first)
+    // A session's provisional fold writes while the only open batch is flushing
+    const loose = cas.putSync(new Uint8Array([2]), [], 'private')
+    await flushing
+    expect(cas.getSync(loose, 'private')?.bytes).toEqual(new Uint8Array([2]))
+    // An unrelated batch that copied it and rolls back does not drop it
+    cas.rollbackBatch(cas.beginBatch())
+    expect(cas.getSync(loose, 'private')?.bytes).toEqual(new Uint8Array([2]))
+    await cas.looseSettled
+    const reloaded = new ContentAddressedStore({ store })
+    await reloaded.preload()
+    expect((await reloaded.get(loose, 'private'))?.bytes).toEqual(new Uint8Array([2]))
+  })
+
+  it('persists nodes staged with no batch open', async () => {
+    const store = new MemoryBytesStore()
+    const cas = new ContentAddressedStore({ store })
+    const a = cas.putSync(new Uint8Array([7]), [], 'private')
+    const b = cas.putSync(new Uint8Array([8]), [a], 'private')
+    await cas.looseSettled
+    const reloaded = new ContentAddressedStore({ store })
+    await reloaded.preload()
+    expect((await reloaded.get(b, 'private'))?.links).toEqual([a])
+    expect((await reloaded.get(a, 'private'))?.bytes).toEqual(new Uint8Array([7]))
+  })
+
   it('supports staged replay batches with rollback and filtered flush', async () => {
     const store = new MemoryBytesStore()
     const cas = new ContentAddressedStore({ store })

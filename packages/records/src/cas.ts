@@ -229,6 +229,15 @@ export class ContentAddressedStore {
   #cacheBytes = 0
   readonly #maxCacheBytes: number
   readonly #staged = new Map<string, StagedNode>()
+  /**
+   * Nodes a reducer staged while no open batch could take them (none open, or every open one
+   * flushing), such as a session's provisional fold. No batch will flush them, so they are
+   * persisted at once like an ordinary `put`, and stay readable as staged until that commits.
+   * Before, another batch's flush or rollback dropped them while state still named them, and a
+   * durable store then missed them (MISSING_DEPENDENCY).
+   */
+  readonly #loose = new Map<string, StagedNode>()
+  #looseWrite: Promise<void> | null = null
   readonly #batches = new Map<CasBatch, BatchData>()
   readonly #publications = new WeakMap<CasPublication, PublicationData>()
   readonly #known = new Map<string, Set<CasPartition>>()
@@ -647,7 +656,8 @@ export class ContentAddressedStore {
 
   #rebuildStaged(): void {
     this.#staged.clear()
-    for (const batch of this.#batches.values()) for (const [hash, item] of batch.items) {
+    const sources = [...[...this.#batches.values()].map(batch => batch.items), this.#loose]
+    for (const items of sources) for (const [hash, item] of items) {
       const existing = this.#staged.get(hash)
       if (existing === undefined) this.#staged.set(hash, { ...item, partitions: new Set(item.partitions) })
       else for (const partition of item.partitions) existing.partitions.add(partition)
@@ -708,8 +718,34 @@ export class ContentAddressedStore {
       else existing.partitions.add(partition)
     }
     put(this.#staged)
-    for (const batch of this.#batches.values()) if (!batch.flushing) put(batch.items)
+    let adopted = false
+    for (const batch of this.#batches.values()) if (!batch.flushing) { put(batch.items); adopted = true }
+    if (!adopted) { put(this.#loose); this.#persistLoose() }
   }
+
+  /** Write loose nodes durably, coalescing a reducer's synchronous puts into one write. */
+  #persistLoose(): void {
+    if (this.#looseWrite !== null) return
+    this.#looseWrite = (async () => {
+      await Promise.resolve()
+      while (this.#loose.size > 0) {
+        const taken = [...this.#loose]
+        const items: WriteNode[] = []
+        for (const [hash, item] of taken) for (const partition of item.partitions) items.push({ hash, ...item, partition })
+        await this.#persistNodes(items)
+        for (const [hash, item] of taken) {
+          if (this.#loose.get(hash) === item) this.#loose.delete(hash)
+          for (const partition of item.partitions) this.#touchCache(hash, item.encoded, item.node, partition, true)
+        }
+        this.#rebuildStaged()
+      }
+    })().catch(() => {
+      // Still staged: the next open batch copies them and persists them with its flush.
+    }).finally(() => { this.#looseWrite = null })
+  }
+
+  /** Settles when nodes staged outside any batch are durable (or their write failed). */
+  get looseSettled(): Promise<void> { return this.#looseWrite ?? Promise.resolve() }
 
   /** Synchronous put into staged RAM for deterministic reducer execution (committed on flushBatch()). */
   putSync(bytes: Uint8Array, links: readonly string[] = [], partition: CasPartition = 'private'): string {
