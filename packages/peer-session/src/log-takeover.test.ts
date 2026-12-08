@@ -95,11 +95,12 @@ async function setup(takeover?: { readonly governedSigners: readonly string[]; r
   return { a, c, owner, admins, member, group, key, source, target, publish, importCut }
 }
 
-function memberSession(host: LogService, genesis: DomainLogGenesis, who: LogPrincipalIdentity) {
+function memberSession(host: LogService, genesis: DomainLogGenesis, who: LogPrincipalIdentity, resolveService?: (endpoint: string) => LogServiceApi) {
   return new LogSession({
     logId: genesis.logId,
     identity: who,
     host,
+    ...(resolveService !== undefined ? { resolveService } : {}),
     domains: genesis.domains,
     programs: [notes],
     initialBindings: [
@@ -476,4 +477,27 @@ describe('sequencer takeover', () => {
     expect((await reader.syncWithHost()).pushedCount).toBe(1)
     expect((await to.api.pullAfter(genesis.logId, 'feed', 40)).entries).toHaveLength(1)
   })
+
+  it('moves a session to the successor the takeover names: its waiting writes settle there', async () => {
+    const { a, admins, member, source } = await setup()
+    const b = service()
+    const services = new Map<string, LogServiceApi>([['https://b.example/log', b]])
+    const writer = memberSession(a, source, member, endpoint => services.get(endpoint)!)
+    await writer.bootFromHost()
+    await transferLog({
+      from: a, to: b, logId: source.logId, exporter: admins[0]!,
+      takeover: t => createTakeover({ transfer: t, successorHex: t.successorHex, signers: admins.slice(0, 2), timeMs: now(), successorEndpoint: 'https://b.example/log' }),
+    })
+    // Written against A after the handover: A refuses it, the session follows the chain to B
+    await writer.authorCommand({ domain: 'team', topic: 'notes', command: 'add', input: { text: 'moved' }, authorTimeMs: now() })
+    const res = await writer.syncWithHost()
+    expect(res.rejected).toEqual([])
+    expect(writer.host).toBe(b)
+    expect(writer.pendingCount).toBe(0)
+    // A service the endpoint resolves to that is not the new sequencer is never followed
+    const stray = memberSession(a, source, member, () => service())
+    await stray.bootFromHost()
+    expect(await stray.followSuccessor()).toBe(false)
+  })
 })
+

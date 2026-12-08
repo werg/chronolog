@@ -272,6 +272,8 @@ export interface OpenLogApplicationOptions {
   /** Background sync period while online (default 2 s); 0 syncs only on writes and `sync()`. */
   readonly syncIntervalMs?: number
   readonly now?: () => number
+  /** Follow a handed-over log to its new service (see `LogSessionOptions.resolveService`). */
+  readonly resolveService?: (endpoint: string) => LogServiceApi
 }
 
 const outcomeOf = (opId: string, revision: LogRevision, outcomes: readonly CommandOutcomeRecord[]): LogMaterialized => {
@@ -285,17 +287,17 @@ const OPERATION_ID = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/u
 const FACT_ID = /^[0-9a-f]{64}$/u
 
 /** A content mirror over the log service's public content (`getContent`): ciphertext for private content. */
-function logContentMirror(host: LogServiceApi, logId: string): CasMirrorClient {
+function logContentMirror(hostOf: () => LogServiceApi, logId: string): CasMirrorClient {
   const unsupported = () => Promise.reject(new Error('LOG_CONTENT_MIRROR_READ_ONLY'))
   return {
     baseUrl: `log:${logId}`,
     async fetchNode(hash) {
-      const got = await host.getContent(logId, [hash])
+      const got = await hostOf().getContent(logId, [hash])
       const node = got.nodes[0]
       return node === undefined ? null : { hash: node.hash, bytes: node.encoded }
     },
     async fetchSubgraph(hash) {
-      const got = await host.getContent(logId, [hash])
+      const got = await hostOf().getContent(logId, [hash])
       return got.nodes.map(n => ({ hash: n.hash, bytes: n.encoded }))
     },
     pushNode: unsupported,
@@ -387,7 +389,7 @@ export class LogApplicationSession {
         },
       },
     })
-    this.#contentStore.attachSource('log', casMirrorContentSource([logContentMirror(options.host, options.genesis.logId)]))
+    this.#contentStore.attachSource('log', casMirrorContentSource([logContentMirror(() => this.session.host ?? options.host, options.genesis.logId)]))
     const store = this.#contentStore
     const publish = async (root: string): Promise<void> => {
       this.#unpublished.add(root)
@@ -461,6 +463,7 @@ export class LogApplicationSession {
       modules: { cas, sandbox },
       store: options.store,
       ...(options.now !== undefined ? { now: options.now } : {}),
+      ...(options.resolveService !== undefined ? { resolveService: options.resolveService } : {}),
     })
     const app = new LogApplicationSession(session, options, cas, sandbox, await importSigningPrivateKey(options.identity.signingSeed, false), {
       ApplicationContent: Content,

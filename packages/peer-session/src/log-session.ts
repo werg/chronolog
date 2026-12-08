@@ -4257,6 +4257,8 @@ export async function createTakeover(params: {
   /** When the takeover is signed; defaults to now. A timed one must be its delay after the anchor. */
   readonly timeMs?: number
   readonly reason?: string
+  /** Where readers reach the successor (its log service URL): sessions with `resolveService` follow it. */
+  readonly successorEndpoint?: string
 }): Promise<SequencerTakeover> {
   const anchor = params.transfer.anchor
   const anchorHash = computeStatementHash(anchor)
@@ -4283,6 +4285,7 @@ export async function createTakeover(params: {
       authorityRoot: anchor.context?.['authorityRoot'],
       domainTips: params.transfer.domainTips,
       successorKey: params.successorHex,
+      ...(params.successorEndpoint !== undefined ? { successorEndpoint: params.successorEndpoint } : {}),
     },
     links: { authorityHeight: anchor.height, authorityStatementHash: anchorHash },
     recoveryFence: anchor.recoveryFence,
@@ -4331,6 +4334,12 @@ export interface LogSessionOptions {
   readonly logId: string
   readonly identity: LogPrincipalIdentity
   readonly host?: LogServiceApi
+  /**
+   * Connect to a service by the endpoint a takeover names (say, `url => connectLogService(url)`).
+   * With it the session follows a handed-over log to its new sequencer by itself; without it, the
+   * session keeps reading from the old service, which serves the chain but takes no writes.
+   */
+  readonly resolveService?: (endpoint: string) => LogServiceApi
   readonly domains: readonly DomainSpec[]
   readonly programs?: readonly DomainProgram[]
   readonly initialBindings?: readonly { readonly domain: string; readonly topic: string; readonly programHash: string; readonly initialState?: unknown }[]
@@ -4505,7 +4514,13 @@ function errorMessage(err: unknown): string {
 export class LogSession {
   readonly logId: string
   readonly identity: LogPrincipalIdentity
-  readonly host: LogServiceApi | null
+  /** The service this session syncs with; after a handover, the successor it followed. */
+  get host(): LogServiceApi | null {
+    return this.#host
+  }
+
+  #host: LogServiceApi | null
+  readonly #resolveService: ((endpoint: string) => LogServiceApi) | null
   readonly #now: () => number
   /**
    * The trust axes this session acts under: each is the stronger of what the log's genesis sets
@@ -4563,7 +4578,8 @@ export class LogSession {
   constructor(options: LogSessionOptions) {
     this.logId = options.logId
     this.identity = options.identity
-    this.host = options.host ?? null
+    this.#host = options.host ?? null
+    this.#resolveService = options.resolveService ?? null
     this.#now = options.now ?? Date.now
     this.#store = options.store === undefined ? null : new LogSessionStore(options.store, options.logId)
     this.#modulePrograms = options.modules === undefined ? null : new ModulePrograms({
@@ -5779,6 +5795,34 @@ export class LogSession {
    *  2. Pull sequenced catch-up entries via `pullAfter`, decrypt, and converge local fold state.
    */
   async syncWithHost(): Promise<SessionSyncResult> {
+    const first = await this.#syncWithHostOnce()
+    // Handed over: follow the log to its new sequencer and sync there
+    if (first.rejected.some(r => r.code === 'LOG_HANDED_OVER') && (await this.followSuccessor())) return this.#syncWithHostOnce()
+    return first
+  }
+
+  /**
+   * Move to the service a handover named, when the log's takeover chain (checked from its genesis)
+   * moved past the current service and its latest takeover names an endpoint whose service is that
+   * sequencer. Needs `resolveService`. Returns whether the session moved.
+   */
+  async followSuccessor(): Promise<boolean> {
+    const current = this.#host
+    if (current === null || this.#resolveService === null) return false
+    const takeovers = await current.takeoversOf(this.logId)
+    const chain = sequencerChainOf(await this.#logGenesis(), takeovers, { nowMs: this.#hostNow() })
+    if ((await current.info()).sequencerPublicKeyHex === chain.sequencerHex) return false
+    const latest = takeovers[takeovers.length - 1]
+    const endpoint = latest?.statement.context?.['successorEndpoint']
+    if (typeof endpoint !== 'string' || latest!.statement.context?.['successorKey'] !== chain.sequencerHex) return false
+    const next = this.#resolveService(endpoint)
+    if ((await next.info()).sequencerPublicKeyHex !== chain.sequencerHex) return false
+    this.#host = next
+    this.#skewMs = 0
+    return true
+  }
+
+  async #syncWithHostOnce(): Promise<SessionSyncResult> {
     if (!this.host || !this.#online) {
       return { pulledCount: 0, pushedCount: 0, rewrappedCount: 0, rejected: [] }
     }
