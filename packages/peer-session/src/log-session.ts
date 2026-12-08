@@ -696,6 +696,8 @@ export type DeliveredNotice =
       readonly group: string
       readonly position: number
       readonly newEpoch?: number
+      /** Set on delivery: acknowledge it by this (`LogService.ackNotices`). */
+      readonly id?: string
     }
   | {
       readonly layer: 2
@@ -708,6 +710,8 @@ export type DeliveredNotice =
       readonly senderHex: string
       readonly matchedTags: readonly string[]
       readonly position: number
+      /** Set on delivery: acknowledge it by this (`LogService.ackNotices`). */
+      readonly id?: string
     }
 
 export interface PublishedExportView {
@@ -924,6 +928,8 @@ export const REQUEST_FRESHNESS_MS = 5 * 60_000
 export const PULL_PAGE_ENTRIES = 1024
 /** Entries per domain a boot carries at most; the session pulls the rest page by page. */
 export const BOOT_DELTA_ENTRIES = 256
+/** Statements settling no entry (exports, link-lag authority heights) a page carries for its chain at most. */
+const PAGE_CHAIN_STATEMENTS = 256
 /** Facts one `submitEntries` call sequences at most, under one statement. */
 export const SUBMIT_BATCH_ENTRIES = 256
 /**
@@ -945,6 +951,18 @@ interface PendingEntry {
   readonly outerNoticeHeader: OuterNoticeHeader | undefined
   readonly publicFact?: SignedFact
   readonly encryptedEnvelope?: EncryptedFactEnvelope
+}
+
+/**
+ * The id a stored entry is sequenced under, derived from its content: a public fact's own id; an
+ * envelope's notice header fact hash (checked against the fact once decrypted), else the hash of
+ * the envelope. A reader takes no id from the service.
+ */
+function entryFactId(e: Pick<StoredLogEntry, 'publicFact' | 'encryptedEnvelope'>): string | null {
+  if (e.publicFact !== undefined) return computeFactId(e.publicFact)
+  const env = e.encryptedEnvelope
+  if (env === undefined) return null
+  return env.outerNoticeHeader !== undefined ? env.outerNoticeHeader.factHash : bytesToHex(sha256Sync(encodeKernelCbor(env)))
 }
 
 /** An entry's leaf in its statement's delta tree: anyone holding the entries recomputes the root. */
@@ -1129,7 +1147,6 @@ function makeSequencerContract(
     committee: new Set([sequencerHex]),
     threshold: 1,
     order,
-    latePolicy: 'clamp',
     authorityMode: 'linked',
     maxLinkLagMs: 600_000,
     watermarkLagMs,
@@ -1457,6 +1474,27 @@ export class LogService {
 
   async #statementAt(log: HostLogState, domain: string, height: number): Promise<DomainSettlementStatement | null> {
     return this.#get<DomainSettlementStatement>(LogStoreKeys.statement(log.genesis.logId, domain, height))
+  }
+
+  /**
+   * The statements a reader needs to check a page's chain: each height from the statement holding
+   * position `after` (height 0 when the page starts the domain) through the page's last, at most
+   * `PAGE_CHAIN_STATEMENTS` of those that settle no entry (a reader fetches any others by height).
+   */
+  async #pageStatements(log: HostLogState, domain: string, after: number, entries: readonly StoredLogEntry[]): Promise<DomainSettlementStatement[]> {
+    const last = entries.at(-1)
+    if (last === undefined) return []
+    const logId = log.genesis.logId
+    const holder = after > 0 ? await this.#get<StoredLogEntry>(LogStoreKeys.entry(logId, domain, after)) : null
+    const lo = after > 0 ? (holder?.statementHeight ?? entries[0]!.statementHeight) : 0
+    const heights = new Set(entries.map(e => e.statementHeight))
+    for (let h = lo, extra = 0; h <= last.statementHeight && extra < PAGE_CHAIN_STATEMENTS; h++) {
+      if (!heights.has(h)) extra += 1
+      heights.add(h)
+    }
+    const sorted = [...heights].sort((a, b) => a - b)
+    return (await this.#getMany<DomainSettlementStatement>(sorted.map(h => LogStoreKeys.statement(logId, domain, h))))
+      .filter((s): s is DomainSettlementStatement => s !== null)
   }
 
   /** Entries after `afterPosition`, up to `limit`, read by key (positions are dense). */
@@ -2231,9 +2269,7 @@ export class LogService {
         const delta = await this.#statementEntriesAfter(log, dName, Math.max(knownPos, cpStmt?.to ?? 0), BOOT_DELTA_ENTRIES)
         deltaAfter[dName] = delta.after
         deltaEntries[dName] = delta.entries
-        const heights = [...new Set(delta.entries.map(e => e.statementHeight))]
-        deltaStatements[dName] = (await this.#getMany<DomainSettlementStatement>(heights.map(h => LogStoreKeys.statement(request.logId, dName, h))))
-          .filter((st): st is DomainSettlementStatement => st !== null)
+        deltaStatements[dName] = await this.#pageStatements(log, dName, delta.after, delta.entries)
       }
 
       return {
@@ -2637,11 +2673,10 @@ export class LogService {
       }
 
       const limit = Math.max(1, Math.min(PULL_PAGE_ENTRIES, Math.floor(options?.limit ?? PULL_PAGE_ENTRIES)))
-      const { entries } = await this.#statementEntriesAfter(log, domain, afterPosition, limit)
+      const { after, entries } = await this.#statementEntriesAfter(log, domain, afterPosition, limit)
       const nextPosition = entries.length > 0 ? Math.max(afterPosition, entries[entries.length - 1]!.position) : afterPosition
-      const heights = [...new Set(entries.map(e => e.statementHeight))]
-      const statements = (await this.#getMany<DomainSettlementStatement>(heights.map(h => LogStoreKeys.statement(logId, domain, h))))
-        .filter((s): s is DomainSettlementStatement => s !== null)
+      // With the statements between, so a reader checks the chain from the one it verified last
+      const statements = await this.#pageStatements(log, domain, after, entries)
       return {
         entries,
         nextPosition,
@@ -2834,15 +2869,41 @@ export class LogService {
     }
   }
 
-  /** Hand the request's signer the notices queued for it from one log (and drop them, by default). */
+  /**
+   * Hand the request's signer the notices queued for it from one log, each with its `id`. With
+   * `consume: false` they stay queued until the signer acknowledges them (`ackNotices`), so a
+   * reader that fails part-way loses none; by default they are dropped as they are read.
+   */
   deliverNotices(request: SignedHostRequest<{ readonly consume?: boolean }>): Promise<readonly DeliveredNotice[]> {
     return this.#run(async () => {
       const log = await this.#getLog(request.logId)
+      // An acknowledgement is not a read: it never drains the queue
+      if (typeof request.body !== 'object' || request.body === null || 'ids' in request.body) throw new Error('REQUEST_MISMATCH')
       const checked = await this.#checkRequest(log, request, 'deliver_notices', null)
       if (!checked.ok) throw new Error(checked.reason)
-      const queued = await this.#scan(LogStoreKeys.notices(checked.signerHex, request.logId))
+      const prefix = LogStoreKeys.notices(checked.signerHex, request.logId)
+      const queued = await this.#scan(prefix)
       if (request.body.consume !== false) for (const e of queued) this.#del(e.key)
-      return queued.map(e => decodeRecord<DeliveredNotice>(e.value))
+      return queued.map(e => ({ ...decodeRecord<DeliveredNotice>(e.value), id: e.key.slice(prefix.length) }))
+    })
+  }
+
+  /** Drop the signer's queued notices of one log with these ids (from `deliverNotices`); returns how many it dropped. */
+  ackNotices(request: SignedHostRequest<{ readonly ids: readonly string[] }>): Promise<number> {
+    return this.#run(async () => {
+      const log = await this.#getLog(request.logId)
+      const ids = (request.body as { ids?: unknown } | null)?.ids
+      if (!Array.isArray(ids) || ids.length > 4096 || ids.some(id => typeof id !== 'string' || !/^\d{15}$/u.test(id))) throw new Error('NOTICE_ACK_MALFORMED')
+      const checked = await this.#checkRequest(log, request, 'deliver_notices', null)
+      if (!checked.ok) throw new Error(checked.reason)
+      const keys = (ids as string[]).map(id => `${LogStoreKeys.notices(checked.signerHex, request.logId)}${id}`)
+      let dropped = 0
+      for (const [i, held] of (await this.#getMany<unknown>(keys)).entries()) {
+        if (held === null) continue
+        this.#del(keys[i]!)
+        dropped += 1
+      }
+      return dropped
     })
   }
 
@@ -3791,6 +3852,7 @@ export const LOG_SERVICE_METHODS = [
   'registerSubscription',
   'updateSubscriptionTags',
   'deliverNotices',
+  'ackNotices',
   'canNotify',
   'badNoticeStatus',
   'publishExportedView',
@@ -4385,11 +4447,64 @@ export interface SessionSyncResult {
   readonly rejected: readonly { readonly factId: string; readonly code: string; readonly reason?: string }[]
 }
 
+/**
+ * A domain's settlement chain as a session checked it: the last statement it linked (each
+ * statement names its predecessor's hash, and positions follow on without a gap).
+ */
+export interface ChainTip {
+  readonly height: number
+  readonly hash: string
+  /** The last position the statement (or one before it) settled. */
+  readonly to: number
+  readonly statement: DomainSettlementStatement
+}
+
+/**
+ * Evidence that the log's sequencer signed two histories of one domain: a statement that conflicts
+ * with one this session verified. Only signed statements in the log's sequencer chain count, so a
+ * missing or garbled answer never makes one.
+ */
+export interface StatementDivergence {
+  readonly domain: string
+  readonly height: number
+  /**
+   * `conflict`: two statements at one height; `predecessor`: the next statement names another
+   * predecessor; `positions`: it settles positions that do not follow on; `orphaned`: a takeover
+   * voided the statement this session verified last.
+   */
+  readonly kind: 'conflict' | 'predecessor' | 'positions' | 'orphaned'
+  /** The hash of the statement this session verified at (or just below) `height`. */
+  readonly verifiedHash: string
+  /** The hash of the conflicting statement (the voided one's own for `orphaned`). */
+  readonly conflictingHash: string
+}
+
+/** What `LogSession.divergence` reports: signed statement conflicts, and authority facts this session's replay refused. */
+export interface LogDivergence {
+  readonly statements: readonly StatementDivergence[]
+  readonly authority: readonly { readonly factId: string; readonly height: number; readonly code: string }[]
+}
+
+/** How a page's statements extend a domain's verified chain. */
+interface ChainWalk {
+  /** Statements that extend the chain, in height order. */
+  readonly linked: readonly DomainSettlementStatement[]
+  /** Those among them that settle entries of the page, by height. */
+  readonly settling: ReadonlyMap<number, DomainSettlementStatement>
+  /** Why the walk stopped before the page's last entry, if it did. */
+  readonly stop: null | { readonly kind: 'gap' | 'invalid' | 'diverged'; readonly reason: string }
+}
+
+/** Statements settling no entry a session fetches by height in one walk at most (the next walk goes on). */
+const MAX_CHAIN_FILL = 512
+
 export interface ProcessedNoticeReport {
   readonly epochRotationsHandled: number
   readonly acceptedNotices: readonly { readonly factHash: string; readonly viewHash: string; readonly matchedTags: readonly string[] }[]
   readonly flaggedBadNotices: readonly { readonly factHash: string; readonly senderHex: string; readonly viewHash: string }[]
   readonly layer1Positions: readonly number[]
+  /** Notices whose processing failed: they stay queued on the service and come again next poll. */
+  readonly failedNotices: readonly { readonly id: string | null; readonly reason: string }[]
 }
 
 export interface ForeignExportSubscription {
@@ -4571,6 +4686,10 @@ export class LogSession {
   readonly #groupKeys = new Map<string, Map<number, Uint8Array>>() // group -> epoch -> key
   readonly #pseudonymSeeds = new Map<string, Uint8Array>() // `${group}@${epoch}` -> this member's pseudonym seed
   readonly #cursors = new Map<string, number>() // domain -> last sequenced position
+  /** Per domain (the authority under `AUTHORITY_DOMAIN`), the last statement whose chain this session checked. */
+  readonly #chainTips = new Map<string, ChainTip>()
+  /** Signed conflicts with a verified chain: the domains they name stop advancing. */
+  readonly #divergence = new Map<string, StatementDivergence>()
   readonly #knownFacts = new Map<string, Map<string, SignedFact>>() // domain -> factId -> SignedFact
   readonly #invalidEntries: InvalidLogEntry[] = []
   readonly #settledHistory = new Map<string, SettledCommandRecord[]>() // domain -> ordered settled commands with exact links
@@ -4685,6 +4804,9 @@ export class LogSession {
       history.sort((a, b) => a.height - b.height || a.position - b.position)
     }
     for (const [domain, position] of loaded.cursors) if (this.#cursors.has(domain)) this.#cursors.set(domain, position)
+    for (const [domain, tip] of loaded.chainTips) {
+      if (domain === AUTHORITY_DOMAIN || this.#cursors.has(domain)) this.#chainTips.set(domain, tip)
+    }
     for (const item of loaded.outbox) {
       this.#pendingOutbox.push({
         domain: item.domain,
@@ -4799,9 +4921,215 @@ export class LogSession {
     await this.#store?.flush()
   }
 
-  #setCursor(domain: string, position: number): void {
+  /** Move a domain's cursor (the authority's included) and the chain tip it reached, together. */
+  #setCursor(domain: string, position: number, tip: ChainTip | null = this.#chainTips.get(domain) ?? null): void {
+    // Both only move on: a pull that ran alongside a later one never takes either back
+    const current = domain === AUTHORITY_DOMAIN ? this.#authorityCursor : (this.#cursors.get(domain) ?? 0)
+    if (position < current) return
+    const held = this.#chainTips.get(domain) ?? null
+    if (held !== null && (tip === null || tip.height < held.height)) tip = held
+    if (tip !== null) this.#chainTips.set(domain, tip)
+    if (domain === AUTHORITY_DOMAIN) {
+      this.#authorityCursor = position
+      this.#store?.putAuthorityCursor(position, tip)
+      return
+    }
     this.#cursors.set(domain, position)
-    this.#store?.putCursor(domain, position)
+    this.#store?.putCursor(domain, position, tip)
+  }
+
+  /**
+   * Where this session's reading of the log stands against the sequencer's word: signed statements
+   * that conflict with ones it verified (those domains stop advancing), and settled authority facts
+   * its own replay refused. Empty while the log is consistent; a missing or late answer never adds
+   * to it (a gap is re-pulled, and reported in a sync's `rejected` while it lasts).
+   */
+  get divergence(): LogDivergence {
+    return {
+      statements: [...this.#divergence.values()],
+      authority: this.#authorityView === null ? [] : [...this.#authorityView.diverged],
+    }
+  }
+
+  /** The last statement of a domain's chain this session verified (`authority` for the authority domain). */
+  chainTipOf(domain: string): ChainTip | undefined {
+    return this.#chainTips.get(domain)
+  }
+
+  #noteDivergence(d: StatementDivergence): void {
+    if (this.#divergence.has(d.domain)) return
+    this.#divergence.set(d.domain, d)
+    this.#notifyChange(d.domain === AUTHORITY_DOMAIN ? [...this.#domainSpecs.keys()] : [d.domain])
+  }
+
+  #divergedRejection(domain: string): { factId: string; code: string; reason: string } {
+    const d = this.#divergence.get(domain)!
+    return { factId: `domain:${domain}`, code: 'DOMAIN_DIVERGED', reason: `${d.kind} at height ${d.height}: ${d.verifiedHash} vs ${d.conflictingHash}` }
+  }
+
+  /**
+   * Check a page's statements against `domain`'s verified chain: from the last statement verified,
+   * each next height must name its predecessor's hash and settle the positions that follow on (or
+   * none). Statements the page leaves out between are fetched by height (with `fill`). Entries of a
+   * statement that does not link are not taken; a signed conflict marks the domain diverged.
+   */
+  async #walkChain(
+    domain: string,
+    cursor: number,
+    entries: readonly StoredLogEntry[],
+    statements: readonly DomainSettlementStatement[],
+    takeovers: readonly SequencerTakeover[],
+    fill: boolean,
+  ): Promise<ChainWalk> {
+    const settling = new Map<number, DomainSettlementStatement>()
+    const linked: DomainSettlementStatement[] = []
+    if (this.#divergence.has(domain)) return { linked, settling, stop: { kind: 'diverged', reason: 'diverged' } }
+    const chain = sequencerChainOf(await this.#logGenesis(), takeovers, { nowMs: this.#now() })
+    const verified = await this.#settlingStatements(domain, entries, statements, takeovers)
+    const tip = this.#chainTips.get(domain) ?? null
+    const diverged = (d: Omit<StatementDivergence, 'domain'>): ChainWalk => {
+      this.#noteDivergence({ domain, ...d })
+      return { linked, settling, stop: { kind: 'diverged', reason: d.kind } }
+    }
+    if (tip !== null && !statementInChain(chain, tip.statement)) {
+      // Void only when a takeover the session can check ended its epoch below it; a service that
+      // just leaves takeovers out cannot vouch for the tip, which is a gap, not a divergence
+      const held = chain.lastHeights.get(tip.statement.epoch)?.get(domain)
+      if (chain.sequencers.has(tip.statement.epoch) && held !== undefined && held < tip.height) {
+        return diverged({ height: tip.height, kind: 'orphaned', verifiedHash: tip.hash, conflictingHash: tip.hash })
+      }
+      return { linked, settling, stop: { kind: 'invalid', reason: `chain tip ${tip.height} not in the sequencer chain this service gave` } }
+    }
+    const byHeight = new Map<number, DomainSettlementStatement>()
+    const hashOf = new Map<DomainSettlementStatement, string>()
+    const admit = (st: DomainSettlementStatement): string | null => {
+      // Statements not signed in the chain are the service's noise, never evidence
+      if (st.domain !== domain || st.log !== this.logId || !statementInChain(chain, st)) return null
+      const hash = computeStatementHash(st)
+      hashOf.set(st, hash)
+      const other = byHeight.get(st.height)
+      if (other !== undefined && hashOf.get(other) !== hash) return hash
+      byHeight.set(st.height, st)
+      return null
+    }
+    for (const st of statements) {
+      const clash = admit(st)
+      if (clash !== null) return diverged({ height: st.height, kind: 'conflict', verifiedHash: hashOf.get(byHeight.get(st.height)!)!, conflictingHash: clash })
+    }
+    if (tip !== null) {
+      const same = byHeight.get(tip.height)
+      if (same !== undefined && hashOf.get(same) !== tip.hash) {
+        return diverged({ height: tip.height, kind: 'conflict', verifiedHash: tip.hash, conflictingHash: hashOf.get(same)! })
+      }
+    }
+    let last = cursor
+    for (const e of entries) if (e.position > last) last = e.position
+    if (last <= cursor) return { linked, settling, stop: null }
+
+    // Where the chain stands: the verified tip; before any, the domain's genesis statement (height
+    // 0, no predecessor); a store from before chain tips anchors at the first statement going on
+    // from its cursor
+    let cur: { height: number; hash: string | null; to: number } | null = tip ?? (cursor === 0 ? { height: -1, hash: null, to: 0 } : null)
+    if (cur === null) {
+      const anchor = [...byHeight.values()].sort((a, b) => a.height - b.height).find(st => st.from === cursor + 1 && verified.get(st.height) === st)
+      if (anchor === undefined) return { linked, settling, stop: { kind: 'gap', reason: `no statement settles position ${cursor + 1}` } }
+      cur = { height: anchor.height - 1, hash: anchor.predecessor, to: cursor }
+    }
+    const maxPageHeight = Math.max(-1, ...byHeight.keys())
+    let filled = 0
+    while (cur.to < last) {
+      const h: number = cur.height + 1
+      let st = byHeight.get(h)
+      if (st === undefined && fill && this.host && filled < MAX_CHAIN_FILL && h <= maxPageHeight) {
+        // The page left out heights between: fetch them (a batch at a time)
+        let upTo = h
+        while (upTo < maxPageHeight && !byHeight.has(upTo + 1) && upTo - h < 15) upTo += 1
+        const signed = this.#domainSpecs.get(domain)?.label !== undefined && this.#domainSpecs.get(domain)!.label !== 'public'
+        const host = this.host
+        const got = await Promise.all(
+          Array.from({ length: upTo - h + 1 }, (_, i) =>
+            Promise.resolve(host.getStatement(this.logId, domain, h + i, signed ? { reader: this.#request('pull', this.logId, { domain }) } : undefined))
+              // A failed fetch leaves a gap to pull again, never evidence
+              .catch(() => null),
+          ),
+        )
+        filled += got.length
+        for (const g of got) {
+          if (g === null) continue
+          const clash = admit(g)
+          if (clash !== null) return diverged({ height: g.height, kind: 'conflict', verifiedHash: hashOf.get(byHeight.get(g.height)!)!, conflictingHash: clash })
+        }
+        st = byHeight.get(h)
+      }
+      if (st === undefined) return { linked, settling, stop: { kind: 'gap', reason: `statement ${domain}@${h} missing` } }
+      const hash = hashOf.get(st)!
+      if (cur.hash === null) {
+        // The domain's genesis statement (signed in the chain, so a conflict, but with nothing verified to set against it)
+        if (st.predecessor !== null) return { linked, settling, stop: { kind: 'invalid', reason: `statement ${domain}@0 names a predecessor` } }
+      } else if (st.predecessor !== cur.hash) {
+        return diverged({ height: h, kind: 'predecessor', verifiedHash: cur.hash, conflictingHash: hash })
+      }
+      const carries = st.from === cur.to + 1 && st.to >= st.from
+      const empty = st.from === cur.to && st.to === cur.to
+      if (!carries && !empty) {
+        return diverged({ height: h, kind: 'positions', verifiedHash: cur.hash ?? '', conflictingHash: hash })
+      }
+      if (carries) {
+        // Its entries must all be on the page, with the delta root they commit to
+        const settles = verified.get(h)
+        if (settles === undefined || computeStatementHash(settles) !== hash) return { linked, settling, stop: { kind: 'gap', reason: `entries ${st.from}..${st.to} of ${domain}@${h} withheld or invalid` } }
+        settling.set(h, st)
+      }
+      linked.push(st)
+      cur = { height: h, hash, to: st.to }
+    }
+    return { linked, settling, stop: null }
+  }
+
+  /**
+   * Take a page's entries past `cursor` that the walk settled, in position order and without a
+   * gap, up to the first one this device holds no key for yet; then move the cursor, and the chain
+   * tip with it, to where it got. Entries past the verified chain wait for the next pull.
+   */
+  async #ingestChainedPage(
+    domain: string,
+    cursor: number,
+    entries: readonly StoredLogEntry[],
+    walk: ChainWalk,
+  ): Promise<{ readonly reached: number; readonly lockedAt?: number; readonly newCount: number; readonly touched: boolean }> {
+    let reached = cursor
+    let lockedAt: number | undefined
+    let newCount = 0
+    let touched = false
+    for (const entry of [...entries].sort((a, b) => a.position - b.position)) {
+      if (entry.position <= reached) continue
+      const statement = walk.settling.get(entry.statementHeight)
+      if (entry.position !== reached + 1 || statement === undefined) break
+      const ingested = await this.#ingestStoredEntry(domain, entry, statement, true)
+      if (ingested === 'locked') {
+        lockedAt = entry.position
+        const env = entry.encryptedEnvelope
+        if (env !== undefined) this.#locked.set(domain, { group: env.label, epoch: env.epoch })
+        break
+      }
+      if (ingested === 'new') newCount += 1
+      touched = true
+      reached = entry.position
+    }
+    const tip = this.#tipAt(domain, walk.linked, reached)
+    const current = domain === AUTHORITY_DOMAIN ? this.#authorityCursor : (this.#cursors.get(domain) ?? 0)
+    if (reached >= current && (reached !== current || tip?.hash !== this.#chainTips.get(domain)?.hash)) this.#setCursor(domain, reached, tip)
+    return { reached, ...(lockedAt !== undefined ? { lockedAt } : {}), newCount, touched }
+  }
+
+  /** The chain tip a cursor at `reached` stands on: the last linked statement that settles nothing past it. */
+  #tipAt(domain: string, linked: readonly DomainSettlementStatement[], reached: number): ChainTip | null {
+    let tip = this.#chainTips.get(domain) ?? null
+    for (const st of linked) {
+      if (st.to > reached) break
+      tip = { height: st.height, hash: computeStatementHash(st), to: st.to, statement: st }
+    }
+    return tip
   }
 
   setOnline(online: boolean): void {
@@ -4865,24 +5193,53 @@ export class LogSession {
     return this.#authorityView
   }
 
-  /** Pull the authority domain's new facts and fold them; returns how many were new. */
-  async #pullAuthority(): Promise<number> {
+  /** Pull the authority domain's new facts and fold them; returns how many were new. One pull at a time. */
+  #pullAuthority(): Promise<number> {
+    const run = this.#authorityPull.then(() => this.#pullAuthorityNow())
+    this.#authorityPull = run.then(() => undefined, () => undefined)
+    return run
+  }
+
+  #authorityPull: Promise<void> = Promise.resolve()
+
+  async #pullAuthorityNow(): Promise<number> {
     if (!this.host) return 0
     const view = this.#ensureAuthorityView(await this.#logGenesis())
     let added = 0
-    for (;;) {
-      const pulled = await this.host.pullAfter(this.logId, AUTHORITY_DOMAIN, this.#authorityCursor)
+    let retried = false
+    // Along the authority's verified statement chain, as every domain's (`#walkChain`)
+    while (!this.#divergence.has(AUTHORITY_DOMAIN)) {
+      const cursor = this.#authorityCursor
+      const tipBefore = this.#chainTips.get(AUTHORITY_DOMAIN)?.hash
+      const pulled = await this.host.pullAfter(this.logId, AUTHORITY_DOMAIN, cursor)
       if (pulled.takeovers.length !== this.#takeovers.length) this.#store?.putTakeovers(pulled.takeovers)
       this.#takeovers = pulled.takeovers
-      const settling = await this.#settlingStatements(AUTHORITY_DOMAIN, pulled.entries, pulled.statements, pulled.takeovers)
-      const unsettled = pulled.entries.find(e => !settling.has(e.statementHeight))
-      if (unsettled !== undefined) throw new Error(`PULL_STATEMENT_INVALID:${AUTHORITY_DOMAIN}@${unsettled.position}`)
-      const entries = authorityViewEntries(pulled.entries, settling, computeFactId)
+      const walk = await this.#walkChain(AUTHORITY_DOMAIN, cursor, pulled.entries, pulled.statements, pulled.takeovers, true)
+      // The entries that go on from the cursor without a gap, each settled by a linked statement
+      const taken: StoredLogEntry[] = []
+      let reached = cursor
+      for (const e of [...pulled.entries].sort((a, b) => a.position - b.position)) {
+        if (e.position <= reached) continue
+        if (e.position !== reached + 1 || !walk.settling.has(e.statementHeight)) break
+        taken.push(e)
+        reached = e.position
+      }
+      const entries = authorityViewEntries(taken, walk.settling, computeFactId)
       for (const e of entries) if (!view.has(e.factId)) this.#store?.putAuthorityEntry(e)
       added += view.ingest(entries)
-      this.#authorityCursor = pulled.nextPosition
-      if (pulled.entries.length > 0) this.#store?.putAuthorityCursor(pulled.nextPosition)
-      if (pulled.more !== true || pulled.entries.length === 0) break
+      const tip = this.#tipAt(AUTHORITY_DOMAIN, walk.linked, reached)
+      if (reached !== cursor || tip?.hash !== tipBefore) this.#setCursor(AUTHORITY_DOMAIN, reached, tip)
+      if (walk.stop !== null) {
+        if (walk.stop.kind === 'diverged') break
+        // Pull again from the last verified position; a gap that persists fails the pull
+        const progressed = reached > cursor || tip?.hash !== tipBefore
+        if (!progressed && retried) {
+          throw new Error(`${walk.stop.kind === 'gap' ? 'PULL_GAP' : 'PULL_STATEMENT_INVALID'}:${AUTHORITY_DOMAIN}: ${walk.stop.reason}`)
+        }
+        retried = !progressed
+        continue
+      }
+      if (pulled.more !== true || reached === cursor) break
     }
     if (added > 0) await this.#applyNewBindings()
     return added
@@ -5436,24 +5793,12 @@ export class LogSession {
     for (const [dName, entries] of Object.entries(response.deltaEntries)) {
       if (!this.#domainSpecs.has(dName)) continue
       if (entries.length === 0) continue
-      // Only entries whose statements check out are settled; the rest come again through sync
-      const settling = await this.#settlingStatements(dName, entries, response.deltaStatements?.[dName] ?? [], response.takeovers)
-      const settled = entries.filter(e => settling.has(e.statementHeight))
-      if (settled.length === 0) continue
-      // Deltas that go on from this session's own cursor (no checkpoint gap) move it on, up to the
-      // first entry not settled
+      // Only entries that go on from this session's verified chain are taken (a delta after a
+      // checkpoint, or one leaving statements out, waits for the sync); each moves the cursor on
       const cursor = this.#cursors.get(dName) ?? 0
-      const firstUnsettled = entries.find(e => !settling.has(e.statementHeight))
-      let reached = firstUnsettled !== undefined ? firstUnsettled.position - 1 : entries[entries.length - 1]!.position
-      for (const entry of settled) {
-        // Up to the first entry this device cannot read yet (its key comes later)
-        if ((await this.#ingestStoredEntry(dName, entry, settling.get(entry.statementHeight), true)) === 'locked') {
-          reached = Math.min(reached, entry.position - 1)
-          break
-        }
-      }
-      if ((response.deltaAfter?.[dName] ?? Infinity) <= cursor && reached > cursor) this.#setCursor(dName, reached)
-      await this.#rebuildDomainEngine(dName)
+      const walk = await this.#walkChain(dName, cursor, entries, response.deltaStatements?.[dName] ?? [], response.takeovers, false)
+      const page = await this.#ingestChainedPage(dName, cursor, entries, walk)
+      if (page.touched) await this.#rebuildDomainEngine(dName)
     }
 
     return { response, principalProofVerified, unwrappedLockboxCount }
@@ -5473,8 +5818,15 @@ export class LogSession {
           readonly signatureHex: string
         }
       }
-    /** Join with an invitation: the invite key's signature over this log, the invite and this device. */
-    | { readonly invite: { readonly inviteId: string; readonly signatureHex: string } }
+    /**
+     * Join with an invitation: the invite key's signature over this log, the invite and this device.
+     * An invite bound to an account also needs that account's attested join, sent in the same fact.
+     */
+    | {
+        readonly invite: { readonly inviteId: string; readonly signatureHex: string }
+        readonly accountId?: string
+        readonly attestation?: { readonly issuerHex: string; readonly issuedAtMs: number; readonly expiresAtMs: number; readonly signatureHex: string }
+      }
     /** Join an open log with one of its open roles. */
     | { readonly openRole: AuthorityRole }
   ) & { readonly lockboxes?: readonly GroupLockbox[] }): Promise<{
@@ -5488,20 +5840,22 @@ export class LogSession {
       logId: this.logId,
       author: this.identity,
       authorTimeMs: this.#now(),
-      assertions: [
-        'invite' in params
-          ? { relation: 'redeem', inviteId: params.invite.inviteId, signatureHex: params.invite.signatureHex }
-          : 'openRole' in params
-            ? { relation: 'open_join', role: params.openRole }
-            : {
-                relation: 'join',
-                accountId: params.accountId,
-                issuerHex: params.attestation.issuerHex,
-                issuedAtMs: params.attestation.issuedAtMs,
-                expiresAtMs: params.attestation.expiresAtMs,
-                signatureHex: params.attestation.signatureHex,
-              },
-      ],
+      assertions: (() => {
+        const join = (accountId: string, attestation: { readonly issuerHex: string; readonly issuedAtMs: number; readonly expiresAtMs: number; readonly signatureHex: string }): AuthorityAssertion => ({
+          relation: 'join',
+          accountId,
+          issuerHex: attestation.issuerHex,
+          issuedAtMs: attestation.issuedAtMs,
+          expiresAtMs: attestation.expiresAtMs,
+          signatureHex: attestation.signatureHex,
+        })
+        if ('invite' in params) {
+          const redeem: AuthorityAssertion = { relation: 'redeem', inviteId: params.invite.inviteId, signatureHex: params.invite.signatureHex }
+          return params.accountId !== undefined && params.attestation !== undefined ? [join(params.accountId, params.attestation), redeem] : [redeem]
+        }
+        if ('openRole' in params) return [{ relation: 'open_join', role: params.openRole }]
+        return [join(params.accountId, params.attestation)]
+      })(),
     })
     const res = await this.host.selfAdmit(this.logId, {
       joinFact,
@@ -5568,6 +5922,8 @@ export class LogSession {
       const covered = byHeight.get(st.height)
       if (covered === undefined || st.domain !== domain || !statementInChain(chain, st)) continue
       if (covered.length !== st.to - st.from + 1 || covered.some(e => e.position < st.from || e.position > st.to || e.domain !== domain)) continue
+      // Every id the statement commits to must be the one this device derives from the entry
+      if (covered.some(e => e.factId !== entryFactId(e))) continue
       const root = await buildProllyTree(scratch, covered.map(deltaEntryOf), { keyMode: 'hash-keyed', domain: `delta:${domain}` })
       if (root === st.delta) out.set(st.height, st)
     }
@@ -5973,36 +6329,43 @@ export class LogSession {
 
     // 2. The authority first (commands fold under the authority heights they link), then every domain
     await this.#pullAuthority()
+    if (this.#divergence.has(AUTHORITY_DOMAIN)) rejected.push(this.#divergedRejection(AUTHORITY_DOMAIN))
     let pulledCount = 0
     for (const [dName] of this.#domainSpecs.entries()) {
       let domainTouched = false
       try {
-        // Page through what the domain gained since the cursor
+        // Page through what the domain gained since the cursor, along its verified statement chain
+        let retried = false
         for (;;) {
+          if (this.#divergence.has(dName)) {
+            rejected.push(this.#divergedRejection(dName))
+            break
+          }
           const cursor = this.#cursors.get(dName) ?? 0
+          const tipBefore = this.#chainTips.get(dName)?.hash
           const pulled = await this.#withHostClock(() => this.host!.pullAfter(this.logId, dName, cursor, {
             reader: this.#request('pull', this.logId, { domain: dName }),
           }))
-          const settling = await this.#settlingStatements(dName, pulled.entries, pulled.statements, pulled.takeovers)
-          const unsettled = pulled.entries.find(e => !settling.has(e.statementHeight))
-          if (unsettled !== undefined) throw new Error(`PULL_STATEMENT_INVALID:${dName}@${unsettled.position}`)
-          let lockedAt: number | undefined
-          for (const entry of pulled.entries) {
-            const ingested = await this.#ingestStoredEntry(dName, entry, settling.get(entry.statementHeight), true)
-            if (ingested === 'locked') {
-              lockedAt = entry.position
-              const env = entry.encryptedEnvelope
-              if (env !== undefined) this.#locked.set(dName, { group: env.label, epoch: env.epoch })
+          const walk = await this.#walkChain(dName, cursor, pulled.entries, pulled.statements, pulled.takeovers, true)
+          const page = await this.#ingestChainedPage(dName, cursor, pulled.entries, walk)
+          pulledCount += page.newCount
+          if (page.touched) domainTouched = true
+          if (page.lockedAt === undefined) this.#locked.delete(dName)
+          // Stop before the first fact this device cannot read yet: it is pulled again once its key arrives
+          if (page.lockedAt !== undefined) break
+          if (walk.stop !== null) {
+            if (walk.stop.kind === 'diverged') continue
+            // A gap (left-out statements or entries, a garbled answer): pull again from the last
+            // verified position; only a gap that persists is reported, and the cursor stays put
+            const progressed = page.reached > cursor || this.#chainTips.get(dName)?.hash !== tipBefore
+            if (!progressed && retried) {
+              rejected.push({ factId: `domain:${dName}`, code: walk.stop.kind === 'gap' ? 'PULL_GAP' : 'PULL_STATEMENT_INVALID', reason: `${dName}: ${walk.stop.reason}` })
               break
             }
-            if (ingested === 'new') pulledCount += 1
-            domainTouched = true
+            retried = !progressed
+            continue
           }
-          if (lockedAt === undefined) this.#locked.delete(dName)
-          // Stop before the first fact this device cannot read yet: it is pulled again once its key arrives
-          const reached = lockedAt !== undefined ? lockedAt - 1 : pulled.nextPosition
-          if (reached > (this.#cursors.get(dName) ?? 0)) this.#setCursor(dName, reached)
-          if (lockedAt !== undefined || pulled.more !== true || pulled.entries.length === 0) break
+          if (pulled.more !== true || page.reached === cursor) break
         }
       } catch (err) {
         if (err instanceof Error && (err.message.startsWith('PULL_UNAUTHORIZED') || err.message.startsWith('PULL_STATEMENT_INVALID'))) {
@@ -6469,109 +6832,137 @@ export class LogSession {
    *    older notification view version before an upgrade are NEVER falsely flagged, while forged
    *    tags are flagged via `reportBadNotice` / `confirmBadNotice`!).
    */
+  /** The domains a notice of `group` can name a fact in: those holding that label (`preferred` first). */
+  #noticeDomains(group: string, preferred?: string): string[] {
+    const out: string[] = []
+    if (preferred !== undefined && this.#domainSpecs.get(preferred)?.label === group) out.push(preferred)
+    for (const [name, spec] of this.#domainSpecs) if (spec.label === group && name !== preferred) out.push(name)
+    if (out.length === 0 && preferred !== undefined && this.#domainSpecs.has(preferred)) out.push(preferred)
+    return out
+  }
+
   async pollAndVerifyNotices(options?: { readonly domain?: string; readonly confirmExisting?: boolean }): Promise<ProcessedNoticeReport> {
     if (!this.host) throw new Error('SESSION_NO_HOST')
-    const notices = await this.#withHostClock(() => this.host!.deliverNotices(this.#request('deliver_notices', this.logId, { consume: true })))
-    const targetDomain = options?.domain ?? [...this.#domainSpecs.keys()][0]!
+    const host = this.host
+    // Read without draining: each notice is acknowledged once processed, so one that fails (or a
+    // poll that stops part-way) comes again instead of being lost
+    const notices = await this.#withHostClock(() => this.host!.deliverNotices(this.#request('deliver_notices', this.logId, { consume: false })))
 
     let epochRotationsHandled = 0
     const acceptedNotices: Array<{ factHash: string; viewHash: string; matchedTags: readonly string[] }> = []
     const flaggedBadNotices: Array<{ factHash: string; senderHex: string; viewHash: string }> = []
     const layer1Positions: number[] = []
+    const failedNotices: Array<{ id: string | null; reason: string }> = []
+    const processed: string[] = []
 
     for (const notice of notices) {
-      if (notice.layer === 1) {
-        if (notice.kind === 'epoch_rotation' && notice.newEpoch !== undefined) {
-          // Wake up, sync new epoch key, and re-register opaque tags for the new epoch!
-          const newKey = await this.#obtainGroupKey(notice.group, notice.newEpoch)
-          if (newKey !== null) {
-            const subMeta = this.#subscriptionsByGroup.get(notice.group)
-            if (subMeta && this.trustAxes.metadata !== 'hardened') {
-              const notifyKey = deriveNotifyKey(newKey, notice.group, notice.newEpoch)
-              const refreshedTags = subMeta.selectors.map(s => computeOpaqueNoticeTag(notifyKey, s))
-              await this.#withHostClock(() => this.host!.updateSubscriptionTags(
-                this.#request('update_subscription', this.logId, {
-                  subscriptionId: subMeta.subscriptionId,
-                  opaqueTags: refreshedTags,
-                }),
-              ))
+      try {
+        await (async () => {
+          if (notice.layer === 1) {
+            if (notice.kind === 'epoch_rotation' && notice.newEpoch !== undefined) {
+              // Wake up, sync new epoch key, and re-register opaque tags for the new epoch!
+              const newKey = await this.#obtainGroupKey(notice.group, notice.newEpoch)
+              if (newKey !== null) {
+                const subMeta = this.#subscriptionsByGroup.get(notice.group)
+                if (subMeta && this.trustAxes.metadata !== 'hardened') {
+                  const notifyKey = deriveNotifyKey(newKey, notice.group, notice.newEpoch)
+                  const refreshedTags = subMeta.selectors.map(s => computeOpaqueNoticeTag(notifyKey, s))
+                  await this.#withHostClock(() => this.host!.updateSubscriptionTags(
+                    this.#request('update_subscription', this.logId, {
+                      subscriptionId: subMeta.subscriptionId,
+                      opaqueTags: refreshedTags,
+                    }),
+                  ))
+                }
+                epochRotationsHandled += 1
+              }
+            } else {
+              layer1Positions.push(notice.position)
             }
-            epochRotationsHandled += 1
+            return
           }
-        } else {
-          layer1Positions.push(notice.position)
-        }
-        continue
-      }
 
-      // Layer-2 opaque_tag verification against pinned `notice.viewHash`!
-      const entries = await this.#withHostClock(() => this.host!.getEntriesByFactIds(this.logId, targetDomain, [notice.factHash], {
-        reader: this.#request('pull', this.logId, { domain: targetDomain }),
-      }))
-      const entry = entries[0]
-      if (!entry) continue
-
-      let fact: SignedFact | null = null
-      let header: OuterNoticeHeader | undefined
-      if (entry.encryptedEnvelope !== undefined) {
-        header = entry.encryptedEnvelope.outerNoticeHeader
-        const key = await this.#obtainGroupKey(notice.group, notice.epoch)
-        if (key !== null) {
-          try {
-            fact = await decryptFactFromGroup(entry.encryptedEnvelope, key)
-          } catch {
-            // A notice pointing at an unreadable entry is skipped, not fatal to the rest of the batch
-            fact = null
+          // Layer-2 opaque_tag verification against pinned `notice.viewHash`, in the domain of the
+          // notice's group (`options.domain` first, when it holds that group)
+          let entry: StoredLogEntry | undefined
+          for (const domain of this.#noticeDomains(notice.group, options?.domain)) {
+            const entries = await this.#withHostClock(() => this.host!.getEntriesByFactIds(this.logId, domain, [notice.factHash], {
+              reader: this.#request('pull', this.logId, { domain }),
+            }))
+            entry = entries.find(e => e.factId === notice.factHash && entryFactId(e) === notice.factHash)
+            if (entry !== undefined) break
           }
-        }
-      } else if (entry.publicFact !== undefined) {
-        fact = entry.publicFact
-        header = entry.publicFact.outerNoticeHeader
+          if (!entry) return
+
+          let fact: SignedFact | null = null
+          let header: OuterNoticeHeader | undefined
+          if (entry.encryptedEnvelope !== undefined) {
+            header = entry.encryptedEnvelope.outerNoticeHeader
+            const key = await this.#obtainGroupKey(notice.group, notice.epoch)
+            if (key !== null) {
+              try {
+                fact = await decryptFactFromGroup(entry.encryptedEnvelope, key)
+              } catch {
+                // A notice pointing at an unreadable entry is skipped, not fatal to the rest of the batch
+                fact = null
+              }
+            }
+          } else if (entry.publicFact !== undefined) {
+            fact = entry.publicFact
+            header = entry.publicFact.outerNoticeHeader
+          }
+
+          if (!fact || !header) return
+          const pinnedView = this.#notificationViews.get(header.viewHash)
+          const keyInfo = this.getGroupKey(notice.group, header.epoch)
+          if (!pinnedView || !keyInfo) return
+
+          const notifyKey = deriveNotifyKey(keyInfo.key, notice.group, header.epoch)
+          const expectedTags = [
+            ...new Set(pinnedView.extractSelectors(fact).map(s => computeOpaqueNoticeTag(notifyKey, s))),
+          ].sort()
+          const actualTags = [...header.tags].sort()
+          const matches =
+            expectedTags.length === actualTags.length &&
+            expectedTags.every((t, idx) => t === actualTags[idx])
+
+          if (matches) {
+            acceptedNotices.push({
+              factHash: notice.factHash,
+              viewHash: header.viewHash,
+              matchedTags: notice.matchedTags,
+            })
+          } else {
+            flaggedBadNotices.push({
+              factHash: notice.factHash,
+              senderHex: notice.senderHex,
+              viewHash: header.viewHash,
+            })
+            if (options?.confirmExisting) {
+              await confirmBadNotice(host, this.logId, {
+                group: notice.group,
+                senderHex: notice.senderHex,
+                factHash: notice.factHash,
+                confirmer: this.identity,
+              })
+            } else {
+              await reportBadNotice(host, this.logId, {
+                group: notice.group,
+                senderHex: notice.senderHex,
+                factHash: notice.factHash,
+                reporter: this.identity,
+                viewHash: header.viewHash,
+              })
+            }
+          }
+        })()
+        if (notice.id !== undefined) processed.push(notice.id)
+      } catch (err) {
+        failedNotices.push({ id: notice.id ?? null, reason: errorMessage(err) })
       }
-
-      if (!fact || !header) continue
-      const pinnedView = this.#notificationViews.get(header.viewHash)
-      const keyInfo = this.getGroupKey(notice.group, header.epoch)
-      if (!pinnedView || !keyInfo) continue
-
-      const notifyKey = deriveNotifyKey(keyInfo.key, notice.group, header.epoch)
-      const expectedTags = [
-        ...new Set(pinnedView.extractSelectors(fact).map(s => computeOpaqueNoticeTag(notifyKey, s))),
-      ].sort()
-      const actualTags = [...header.tags].sort()
-      const matches =
-        expectedTags.length === actualTags.length &&
-        expectedTags.every((t, idx) => t === actualTags[idx])
-
-      if (matches) {
-        acceptedNotices.push({
-          factHash: notice.factHash,
-          viewHash: header.viewHash,
-          matchedTags: notice.matchedTags,
-        })
-      } else {
-        flaggedBadNotices.push({
-          factHash: notice.factHash,
-          senderHex: notice.senderHex,
-          viewHash: header.viewHash,
-        })
-        if (options?.confirmExisting) {
-          await confirmBadNotice(this.host, this.logId, {
-            group: notice.group,
-            senderHex: notice.senderHex,
-            factHash: notice.factHash,
-            confirmer: this.identity,
-          })
-        } else {
-          await reportBadNotice(this.host, this.logId, {
-            group: notice.group,
-            senderHex: notice.senderHex,
-            factHash: notice.factHash,
-            reporter: this.identity,
-            viewHash: header.viewHash,
-          })
-        }
-      }
+    }
+    if (processed.length > 0) {
+      await this.#withHostClock(() => this.host!.ackNotices(this.#request('deliver_notices', this.logId, { ids: processed })))
     }
 
     return {
@@ -6579,6 +6970,7 @@ export class LogSession {
       acceptedNotices,
       flaggedBadNotices,
       layer1Positions,
+      failedNotices,
     }
   }
 
@@ -6633,8 +7025,13 @@ export class LogSession {
     const sub = this.#foreignSubscriptions.get(localAlias)
     if (!sub) throw new Error(`FOREIGN_SUBSCRIPTION_NOT_FOUND:${localAlias}`)
 
-    const wakeups = await sub.sourceHost.deliverNotices(this.#request('deliver_notices', sub.sourceLogId, { consume: true }))
-    const latestPos = wakeups.length > 0 ? wakeups[wakeups.length - 1]!.position : undefined
+    // Only this export's wakeups, read without draining: notices of the source log for other
+    // aliases or groups stay queued for whoever processes them, and these are acknowledged only
+    // once the import is activated (a failure leaves them to come again)
+    const group = `export:${sub.viewName}`
+    const wakeups = (await sub.sourceHost.deliverNotices(this.#request('deliver_notices', sub.sourceLogId, { consume: false })))
+      .filter(n => n.layer === 1 && n.group === group && n.logId === sub.sourceLogId)
+    const latestPos = wakeups.length > 0 ? Math.max(...wakeups.map(n => n.position)) : undefined
 
     const bundle = await sub.sourceHost.proveExportedViewLookup(
       sub.sourceLogId,
@@ -6697,6 +7094,8 @@ export class LogSession {
       statement: bundle.statement,
       takeovers: bundle.takeovers ?? [],
     })
+    const acked = wakeups.flatMap(n => (n.id !== undefined && n.position <= bundle.height ? [n.id] : []))
+    if (acked.length > 0) await sub.sourceHost.ackNotices(this.#request('deliver_notices', sub.sourceLogId, { ids: acked }))
 
     return {
       localAlias,

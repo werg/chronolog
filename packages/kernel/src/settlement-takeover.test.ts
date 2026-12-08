@@ -43,7 +43,6 @@ function contract(over: Partial<SettlementContract> = {}): SettlementContract {
     committee: new Set([primary.hex]),
     threshold: 1,
     order: 'authored',
-    latePolicy: 'clamp',
     authorityMode: 'linked',
     maxLinkLagMs: 1_000,
     watermarkLagMs: 0,

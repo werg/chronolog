@@ -16,7 +16,6 @@ export type FinalityFaultModel =
   | { readonly kind: 'external-notary'; readonly verifierId: string }
 
 export type DomainOrderMode = 'authored' | 'arrival' | 'order-program'
-export type LateFactPolicy = 'clamp' | 'reject'
 export type AuthorityLinkMode = 'linked' | 'co-settled' | 'co-settled-censorship-resistant'
 export type StabilityLevel = 'provisional' | 'membership' | 'prefix'
 
@@ -28,7 +27,6 @@ export interface SettlementContract {
   readonly committee: ReadonlySet<string> // ML-DSA-65 public key hex
   readonly threshold: number
   readonly order: DomainOrderMode
-  readonly latePolicy: LateFactPolicy
   readonly authorityMode: AuthorityLinkMode
   readonly maxLinkLagMs: number
   readonly watermarkLagMs: number

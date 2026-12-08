@@ -66,7 +66,6 @@ describe('kernel security & consensus regressions', () => {
       order: 'arrival',
       committee: new Set([seq.hex]),
       threshold: 1,
-      latePolicy: 'reject',
       authorityMode: 'linked',
       maxLinkLagMs: 60_000,
       watermarkLagMs: 0,

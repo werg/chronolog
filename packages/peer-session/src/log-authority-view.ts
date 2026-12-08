@@ -89,6 +89,9 @@ export class LogAuthorityView {
     if (firstChanged !== Infinity) {
       for (const k of [...this.#checkpoints.keys()]) if (k > firstChanged) this.#checkpoints.delete(k)
       if (this.#cursor !== null && this.#cursor.count > firstChanged) this.#cursor = null
+      // Refusals from the fold being redone are decided again, under the facts now before them
+      const redone = new Set(this.#entries.slice(firstChanged).map(e => e.factId))
+      for (let i = this.diverged.length - 1; i >= 0; i--) if (redone.has(this.diverged[i]!.factId)) this.diverged.splice(i, 1)
     }
     return added
   }
@@ -212,7 +215,8 @@ export function authorityViewEntries(
   for (const e of entries) {
     const st = statements.get(e.statementHeight)
     if (st === undefined || e.publicFact === undefined) continue
-    out.push({ height: st.height, epoch: st.epoch, timeMs: st.time, fact: e.publicFact, factId: e.factId ?? factIdOf(e.publicFact) })
+    // Always the id derived here: a service-given id could stand for another fact
+    out.push({ height: st.height, epoch: st.epoch, timeMs: st.time, fact: e.publicFact, factId: factIdOf(e.publicFact) })
   }
   return out
 }

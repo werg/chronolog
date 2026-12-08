@@ -46,7 +46,6 @@ describe('@chronolog/kernel consensus takeover fences, fold upgrades, fuel hooks
       committee: new Set([primary.hex]),
       threshold: 1,
       order: 'authored',
-      latePolicy: 'clamp',
       authorityMode: 'linked',
       maxLinkLagMs: 60_000,
       watermarkLagMs: 5_000,

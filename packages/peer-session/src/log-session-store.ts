@@ -4,7 +4,7 @@
  * its cursors, its unsent outbox, the authority facts it folded, the log's takeovers, and the
  * group keys it holds. Writes go through in order; `flush()` resolves once they are durable.
  */
-import type { CommittedDependencyLinks, SignedFact } from '@chronolog/kernel'
+import type { CommittedDependencyLinks, DomainSettlementStatement, SignedFact } from '@chronolog/kernel'
 import { decodeKernelCbor, decodeSignedFact, encodeKernelCbor, encodeSignedFact } from '@chronolog/kernel'
 import type { BytesStore } from '@chronolog/records'
 import type { AuthorityViewEntry } from './log-authority-view.js'
@@ -12,6 +12,15 @@ import type { SequencerTakeover } from './datalog-authority.js'
 
 const seg = (s: string): string => encodeURIComponent(s)
 const pad = (n: number): string => String(n).padStart(15, '0')
+/** The key `LoadedSessionState.chainTips` holds the authority domain's tip under. */
+const AUTHORITY_CHAIN = 'authority'
+
+/** A stored cursor: a bare position (stores written before chain tips), or a position with its tip. */
+function cursorRecord(value: unknown): { readonly position: number; readonly tip: StoredChainTip | null } {
+  if (typeof value === 'number') return { position: value, tip: null }
+  const v = value as { position: number; tip?: StoredChainTip }
+  return { position: v.position, tip: v.tip ?? null }
+}
 
 /** What a settled fact needs beyond the fact: where and how it settled. */
 export interface StoredSettlement {
@@ -19,6 +28,14 @@ export interface StoredSettlement {
   readonly position: number
   readonly statementTimeMs: number
   readonly links: CommittedDependencyLinks
+}
+
+/** The last statement of a domain's chain a session verified (`LogSession` enforces the chain from it). */
+export interface StoredChainTip {
+  readonly height: number
+  readonly hash: string
+  readonly to: number
+  readonly statement: DomainSettlementStatement
 }
 
 export interface StoredOutboxItem {
@@ -34,6 +51,8 @@ export interface LoadedSessionState {
   readonly facts: ReadonlyMap<string, ReadonlyMap<string, SignedFact>>
   readonly settlements: ReadonlyMap<string, ReadonlyMap<string, StoredSettlement>>
   readonly cursors: ReadonlyMap<string, number>
+  /** Each domain's verified chain tip, stored with its cursor (the authority's under `authority`). */
+  readonly chainTips: ReadonlyMap<string, StoredChainTip>
   readonly authorityCursor: number
   readonly authority: readonly AuthorityViewEntry[]
   readonly takeovers: readonly SequencerTakeover[]
@@ -108,12 +127,13 @@ export class LogSessionStore {
     this.#put(`s/${seg(domain)}/${factId}`, settlement)
   }
 
-  putCursor(domain: string, position: number): void {
-    this.#put(`c/${seg(domain)}`, position)
+  /** A domain's cursor, with the chain tip it reached (one record: they never disagree on disk). */
+  putCursor(domain: string, position: number, tip?: StoredChainTip | null): void {
+    this.#put(`c/${seg(domain)}`, tip === undefined || tip === null ? position : { position, tip })
   }
 
-  putAuthorityCursor(position: number): void {
-    this.#put('ac', position)
+  putAuthorityCursor(position: number, tip?: StoredChainTip | null): void {
+    this.#put('ac', tip === undefined || tip === null ? position : { position, tip })
   }
 
   putAuthorityEntry(entry: AuthorityViewEntry): void {
@@ -149,6 +169,7 @@ export class LogSessionStore {
     const facts = new Map<string, Map<string, SignedFact>>()
     const settlements = new Map<string, Map<string, StoredSettlement>>()
     const cursors = new Map<string, number>()
+    const chainTips = new Map<string, StoredChainTip>()
     const authority: AuthorityViewEntry[] = []
     const outbox: StoredOutboxItem[] = []
     const groupKeys: LoadedSessionState['groupKeys'][number][] = []
@@ -173,12 +194,19 @@ export class LogSessionStore {
           m.set(parts[2]!, value as StoredSettlement)
           break
         }
-        case 'c':
-          cursors.set(decodeURIComponent(parts[1]!), value as number)
+        case 'c': {
+          const domain = decodeURIComponent(parts[1]!)
+          const c = cursorRecord(value)
+          cursors.set(domain, c.position)
+          if (c.tip !== null) chainTips.set(domain, c.tip)
           break
-        case 'ac':
-          authorityCursor = value as number
+        }
+        case 'ac': {
+          const c = cursorRecord(value)
+          authorityCursor = c.position
+          if (c.tip !== null) chainTips.set(AUTHORITY_CHAIN, c.tip)
           break
+        }
         case 'a':
           authority.push({ ...(value as AuthorityViewEntry), fact: decodeSignedFact((value as { fact: Uint8Array }).fact) })
           break
@@ -202,6 +230,7 @@ export class LogSessionStore {
       facts,
       settlements,
       cursors,
+      chainTips,
       authorityCursor,
       authority,
       takeovers,

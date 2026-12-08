@@ -263,6 +263,12 @@ export interface LogApplicationStatus {
    * member that holds the key seals it to this device. Until then the state shows what came before.
    */
   readonly awaitingKeys: boolean
+  /**
+   * The service signed statements that conflict with ones this device verified, or settled
+   * authority this device's replay refuses (`LogSession.divergence`): the affected domains stop
+   * advancing here, and the state shows what was verified before.
+   */
+  readonly diverged: boolean
 }
 
 export interface OpenLogApplicationOptions {
@@ -1300,6 +1306,7 @@ export class LogApplicationSession {
       syncError: this.#syncError,
       canAuthor: this.session.authority === null || this.isWriter(),
       awaitingKeys: this.#awaitingKeys(),
+      diverged: (({ statements, authority }) => statements.length > 0 || authority.length > 0)(this.session.divergence),
     }
   }
 
