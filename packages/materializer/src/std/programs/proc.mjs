@@ -7,6 +7,9 @@ function hasWriter(ctx, author) {
   return ctx.can('writer', author) || ctx.can('write', author) || ctx.can('admin', author);
 }
 
+/** Consumed continuation steps and fork descriptors a process remembers (the oldest are forgotten first). */
+const MAX_REMEMBERED = 256;
+
 function normalizeProc(state) {
   if (!state || typeof state !== 'object') {
     return {
@@ -31,6 +34,7 @@ function normalizeProc(state) {
       children: [],
       vmgenid: null,
       label: null,
+      owner: null,
     };
   }
   return {
@@ -90,6 +94,7 @@ export const procComponent = {
         return { ok: false, code: 'proc:program_ref_required' };
       }
       cur.status = 'running';
+      cur.owner = tx.author;
       cur.pid = typeof input.pid === 'string' && input.pid.length > 0 ? input.pid : tx.opId.slice(0, 16);
       cur.profileId = typeof input.profileId === 'string' ? input.profileId : 'wasi-proc-v1';
       cur.programRef = input.programRef;
@@ -159,6 +164,8 @@ export const procComponent = {
         return { ok: false, code: 'proc:continuation_fenced', detail: String(fence.consumedStepId ?? '') };
       }
       cur.consumedSteps[fence.consumedStepId] = true;
+      const consumed = Object.keys(cur.consumedSteps);
+      for (let i = 0; i < consumed.length - MAX_REMEMBERED; i++) delete cur.consumedSteps[consumed[i]];
       cur.pendingContinuation = null;
       cur.status = input.exited === true ? 'exited' : 'running';
       if (typeof input.checkpointRoot === 'string') cur.checkpointRoot = input.checkpointRoot;
@@ -210,6 +217,7 @@ export const procComponent = {
         createdAtMs: nowMs,
       };
       cur.children.push(childDescriptor);
+      if (cur.children.length > MAX_REMEMBERED) cur.children.splice(0, cur.children.length - MAX_REMEMBERED);
       cur.lastTimeMs = nowMs;
       cur.step += 1;
       cur.stateRoot = computeProcStateRoot(cur);
@@ -230,6 +238,10 @@ export const procComponent = {
     }
 
     if (action === 'signal') {
+      // A process is signalled by the device that spawned it, or an administrator
+      if (tx.author !== cur.owner && !ctx.can('admin', tx.author)) return { ok: false, code: 'proc:not_owner' };
+      // An exited or killed process keeps its exit code
+      if (cur.status === 'exited' || cur.status === 'killed') return { ok: false, code: 'proc:already_terminated' };
       const sig = typeof input.signal === 'string' ? input.signal : 'SIGTERM';
       cur.lastSignal = sig;
       if (sig === 'SIGKILL' || sig === 'SIGTERM') {

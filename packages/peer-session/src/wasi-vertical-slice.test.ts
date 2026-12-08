@@ -246,6 +246,11 @@ describe('Phase 6: End-to-End WASI Vertical Slice (vfs + proc + SnapshotHandle +
     expect(dupOut.outcome).toBe('rejected')
     expect(dupOut.rejectionCode).toContain('proc:continuation_fenced')
 
+    // An exited process keeps its exit code: a later signal is refused
+    const lateKill = await app.submit({ updates: [{ topic: 'proc/1', input: { command: 'signal', arguments: { signal: 'SIGKILL' } } }] })
+    await app.sync()
+    expect((await lateKill.finalized()).rejectionCode).toContain('proc:already_terminated')
+
     // 6. Promote output to VFS guarded by `basedOnReads`; then prove late conflicting write fails `vfs:stale_read`!
     const promoteFact = await previewChan.promote('vfs', {
       command: 'writeFile',
