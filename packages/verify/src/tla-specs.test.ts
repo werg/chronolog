@@ -34,6 +34,8 @@ const SPECS = [
   'EffectReleaseAndDelivery',
   'PartitionConsensusAndFastInterpreters',
   'AuthorityAndTakeover',
+  'QuorumGovernance',
+  'DelegatedRoles',
 ] as const
 
 describe('Layer 1 — Chronolog TLA+ Protocol Specifications (checked via tla-ts)', () => {
@@ -242,6 +244,42 @@ describe('Layer 1 — Chronolog TLA+ Protocol Specifications (checked via tla-ts
   ])('refutes authority/takeover mutation: %s', async (_name, guarded, weakened, invariant) => {
     const source = await readFile(resolve(root, 'specs/tla/AuthorityAndTakeover.tla'), 'utf8')
     const config = await readFile(resolve(root, 'specs/tla/AuthorityAndTakeover.cfg'), 'utf8')
+    expect(source).toContain(guarded)
+    const res = await runTlaCheck({ source: source.replace(guarded, weakened), config, maxStates: 100_000, maxDepth: 48 })
+    expect(res.verdict).toBe('refuted')
+    expect(res.violationName).toBe(invariant)
+  })
+
+  it.each([
+    ['counting devices instead of distinct accounts', 'GuardCount(M, E) == Count(M, E)', 'GuardCount(M, E) == Cardinality(Counted(M, E))', 'AppliedOnlyAtThreshold'],
+    ['counting endorsers that are no longer eligible', 'GuardCount(M, E) == Count(M, E)', 'GuardCount(M, E) == Cardinality({Key(d) : d \\in E})', 'AppliedOnlyAtThreshold'],
+    ['endorsing a lapsed proposal', 'EndorseOpen == now <= pExpires', 'EndorseOpen == TRUE', 'NoApplyAfterExpiry'],
+    ['an administrator acting alone under a quorum', 'DirectAllowed == ~quorumOn', 'DirectAllowed == TRUE', 'NoDirectGovernanceUnderQuorum'],
+    ['a departure without the lockout guard', '/\\ (quorumOn => LockoutOK(members, members \\ {d}, TRUE, threshold, FALSE))', '/\\ TRUE', 'NoLockout'],
+    ['a proposal applying without the lockout guard', '/\\ LockoutOK(members, NextMembers(pl), NextOn(pl), NextThreshold(pl), pl \\in {"raise", "off"})', '/\\ TRUE', 'NoLockout'],
+    // The rule datalog-authority.ts applies today: `admit` binding a device to a quorum approver
+    // account (or giving it an approver role below admin) needs only `admit`, never the quorum
+    ['day-to-day admission into the approver set', 'DirectAdmitAllowed(a) == ~(quorumOn /\\ a \\in ApproverAccounts)', 'DirectAdmitAllowed(a) == TRUE', 'NoUnilateralGovernance'],
+  ])('refutes quorum governance mutation: %s', async (_name, guarded, weakened, invariant) => {
+    const source = await readFile(resolve(root, 'specs/tla/QuorumGovernance.tla'), 'utf8')
+    const config = await readFile(resolve(root, 'specs/tla/QuorumGovernance.cfg'), 'utf8')
+    expect(source).toContain(guarded)
+    const res = await runTlaCheck({ source: source.replace(guarded, weakened), config, maxStates: 100_000, maxDepth: 48 })
+    expect(res.verdict).toBe('refuted')
+    expect(res.violationName).toBe(invariant)
+  })
+
+  it.each([
+    ['relaying an older cut', 'RelayForward(h) == h >= pageH', 'RelayForward(h) == TRUE', 'CutNeverBackwards'],
+    ['re-pointing a delegated import', 'RePointAllowed == maxRole = "none"', 'RePointAllowed == TRUE', 'CutNeverBackwards'],
+    ['a source listing outweighing revoke_device', 'IF m = "none" \\/ d \\in rv THEN', 'IF m = "none" THEN', 'NoRoleAfterRevoke'],
+    ['an uncapped delegated role', 'ELSE Cap(StoredRole(g[KeyOf(d)]), m)', 'ELSE StoredRole(g[KeyOf(d)])', 'CappedAtMaxRole'],
+    ['advancing the cut without its grants', 'RelayedGrants(h, base) == Cut(h)', 'RelayedGrants(h, base) == base', 'RoleMatchesCut'],
+    ['grants that never lapse', 'Lapsed(g, h, t, m) == IF m = "none" THEN g ELSE LapseAt(g, h, t)', 'Lapsed(g, h, t, m) == g', 'RoleMatchesCut'],
+    ['a non-member advancing the cut', 'RelayAuthorized(d, base) == MemberIn(d, base)', 'RelayAuthorized(d, base) == TRUE', 'NoOutsiderAdvance'],
+  ])('refutes delegated-role mutation: %s', async (_name, guarded, weakened, invariant) => {
+    const source = await readFile(resolve(root, 'specs/tla/DelegatedRoles.tla'), 'utf8')
+    const config = await readFile(resolve(root, 'specs/tla/DelegatedRoles.cfg'), 'utf8')
     expect(source).toContain(guarded)
     const res = await runTlaCheck({ source: source.replace(guarded, weakened), config, maxStates: 100_000, maxDepth: 48 })
     expect(res.verdict).toBe('refuted')
