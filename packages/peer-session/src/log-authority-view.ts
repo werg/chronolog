@@ -7,6 +7,7 @@
  */
 import { vString, type ReferenceResult } from '@chronolog/datalog'
 import type { DomainSettlementStatement, SignedFact } from '@chronolog/kernel'
+import { LOG_AUTHORITY_ACTIONS, LOG_CAPABILITY_WORDS } from '@chronolog/protocol'
 import {
   AuthorityRegisters,
   applyAuthorityFact,
@@ -32,15 +33,7 @@ export interface AuthorityAt {
 }
 
 const CHECKPOINT_EVERY = 32
-const GRANT_ACTIONS = ['admin', 'bind', 'admit', 'deliver_keys', 'write', 'read'] as const
 const AGENT_ACCOUNT = /^agent:./u
-const ACTION_WORDS: Readonly<Record<string, readonly string[]>> = {
-  admin: ['administrator'],
-  // Whoever binds programs and publishes releases is a publisher (the `chronolog/source` module's word)
-  bind: ['publisher'],
-  write: ['writer'],
-  read: ['reader', 'member'],
-}
 
 export class LogAuthorityView {
   readonly #genesisAt: (epoch: number) => AuthorityGenesis
@@ -170,8 +163,8 @@ export class LogAuthorityView {
     const principals = new Set<string>([...at.registers.roles.keys(), ...at.registers.settledJoins.keys(), ...at.registers.openJoins.keys()])
     for (const p of [...principals].sort()) {
       const caps: string[] = []
-      for (const action of GRANT_ACTIONS) {
-        if (at.evaluation.queryCan(vString(p), vString(action), log).allowed) caps.push(action, ...(ACTION_WORDS[action] ?? []))
+      for (const action of LOG_AUTHORITY_ACTIONS) {
+        if (at.evaluation.queryCan(vString(p), vString(action), log).allowed) caps.push(action, ...(LOG_CAPABILITY_WORDS[action] ?? []))
       }
       // A member's device signed in as an agent account (`agent:…`, issued by a trusted issuer)
       // is an agent: programs keep people's decisions from agents (`ctx.can('agent')`)

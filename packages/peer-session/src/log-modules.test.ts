@@ -117,7 +117,10 @@ describe('topics bound on-log to pinned modules', () => {
         const s = Array.isArray(state) ? state : [];
         return { ok: true, state: [...s, { by: tx.author.slice(0, 8), text: String(tx.payload.text), writer: ctx.can('writer', tx.author) }] };
       },
-      query(state, input, ctx) { return { size: Array.isArray(state) ? state.length : 0, readerIsMember: ctx.can('member', input.who), publisher: ctx.can('publisher', input.who) }; },
+      query(state, input, ctx) {
+        if (input.ask !== undefined) return ctx.can(input.ask, input.who);
+        return { size: Array.isArray(state) ? state.length : 0, readerIsMember: ctx.can('member', input.who), publisher: ctx.can('publisher', input.who) };
+      },
     };`
     const module = `cas:sha256-${await a.cas.put(utf8(source), [], 'public')}`
     expect((await a.session.bindTopic({ domain: 'board', topic: 'board', module, initialState: [] })).ok).toBe(true)
@@ -128,6 +131,10 @@ describe('topics bound on-log to pinned modules', () => {
     expect(await a.session.query('board', 'board', { who: reader.publicKeyHex })).toEqual({ size: 1, readerIsMember: true, publisher: false })
     // Whoever may bind is a publisher (the chronolog/source module's word for who pushes)
     expect(await a.session.query('board', 'board', { who: owner.publicKeyHex })).toMatchObject({ publisher: true })
+    // One vocabulary: a name outside it (a v2 scope, a typo) is a program error, never a silent no
+    expect(await a.session.query('board', 'board', { who: owner.publicKeyHex, ask: 'admin' })).toBe(true)
+    await expect(a.session.query('board', 'board', { who: owner.publicKeyHex, ask: 'scope:drafts' })).rejects.toThrow(/capability:unknown/u)
+    await expect(a.session.query('board', 'board', { who: owner.publicKeyHex, ask: 'adminstrator' })).rejects.toThrow(/capability:unknown/u)
 
     // A writer who is no administrator: the log lets it write, the program refuses it (a principal
     // the log does not let write never reaches the program: the fold rejects it as UNAUTHORIZED_WRITE)

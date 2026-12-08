@@ -25,6 +25,23 @@ export const HOST_ATTESTATION_SKEW_MS = 120_000
 export const HOST_ATTESTATION_MAX_AGE_MS = 3_600_000
 
 /**
+ * The one capability vocabulary of a log with Datalog authority (`LogAuthorityView.grants`): its
+ * authority actions (`role_capability`), the role word each one implies, and `agent` (a member's
+ * device signed in as an agent account). Reducers' `ctx.can`, SQL `chronolog_can()` and
+ * `LogApplicationSession.can` all name one of these; any other name is a program error
+ * (`capability:unknown`), never a silent no.
+ */
+export const LOG_AUTHORITY_ACTIONS: readonly string[] = Object.freeze(['admin', 'bind', 'admit', 'deliver_keys', 'write', 'read'])
+export const LOG_CAPABILITY_WORDS: Readonly<Record<string, readonly string[]>> = Object.freeze({
+  admin: Object.freeze(['administrator']),
+  // Whoever binds programs and publishes releases is a publisher (the `chronolog/source` module's word)
+  bind: Object.freeze(['publisher']),
+  write: Object.freeze(['writer']),
+  read: Object.freeze(['reader', 'member']),
+})
+export const LOG_CAPABILITIES: ReadonlySet<string> = new Set([...LOG_AUTHORITY_ACTIONS, ...Object.values(LOG_CAPABILITY_WORDS).flat(), 'agent'])
+
+/**
  * Host passes: a `chronolog/host-attestation/v2` record with `grant: 'pass'`, `capabilities` and
  * `expiresAtMs`, carried in `OperationCore.attestation` and honoured per operation by
  * `chronolog/admission` under the policy's `passes` (never on a private log: the kernel rejects

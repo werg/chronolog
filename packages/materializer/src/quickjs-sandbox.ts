@@ -17,7 +17,7 @@ import {
 import baseVariant from '@jitl/quickjs-ng-wasmfile-release-sync'
 import { base64ToBytes, bytesToBase64, bytesToHex, decodeUtf8, hexToBytes, perfCount, sha256Sync, utf8 } from '@chronolog/canonical'
 import { hmacSha256Sync, verifyMLDSA65Sync } from '@chronolog/crypto'
-import { clearMLDSA65Memo, HOST_PASS_SATISFIES } from '@chronolog/protocol'
+import { clearMLDSA65Memo, HOST_PASS_SATISFIES, LOG_CAPABILITIES } from '@chronolog/protocol'
 import {
   applicationEffectId,
   commandRequestKey,
@@ -555,6 +555,11 @@ ${VIEW_PRELUDE}
 `
 
 /** Carries a VM exception out of a host-side coercion so a host `ctx` method can rethrow it unchanged. */
+/** A capability name outside the log's vocabulary (`LOG_CAPABILITIES`): a program error, not a no. */
+function unknownCapability(capability: string): string {
+  return `capability:unknown: ${JSON.stringify(capability)} is not a log capability (one of ${[...LOG_CAPABILITIES].join(', ')})`
+}
+
 class VmThrow extends Error {
   constructor(readonly error: QuickJSHandle) { super('VM_EXCEPTION') }
 }
@@ -1803,6 +1808,7 @@ export class QuickJsSandbox {
               can: (capability: string, actor: string) => {
                 // A log with a Datalog authority: SQL's chronolog_can() reads the same grants as ctx.can
                 if (input.authorityGrants !== undefined) {
+                  if (!LOG_CAPABILITIES.has(capability)) throw new Error(unknownCapability(capability))
                   return Object.hasOwn(input.authorityGrants, actor) && input.authorityGrants[actor]!.includes(capability)
                 }
                 try {
@@ -2241,6 +2247,7 @@ export class QuickJsSandbox {
                 ? (input.tx?.author ?? '')
                 : vmString(actorH)
               if (input.authorityGrants !== undefined) {
+                if (!LOG_CAPABILITIES.has(capability)) throw new VmThrow(ctx.newError(unknownCapability(capability)))
                 fuel.charge(hostBytesFuel(utf8(capability).length + utf8(actor).length))
                 return Object.hasOwn(input.authorityGrants, actor) && input.authorityGrants[actor]!.includes(capability) ? ctx.true : ctx.false
               }
