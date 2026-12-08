@@ -170,15 +170,6 @@ importers:
       '@chronolog/crypto':
         specifier: workspace:*
         version: link:../crypto
-      '@chronolog/protocol':
-        specifier: workspace:*
-        version: link:../protocol
-      '@chronolog/records':
-        specifier: workspace:*
-        version: link:../records
-      '@noble/hashes':
-        specifier: 1.8.0
-        version: 1.8.0
 
   packages/materializer:
     dependencies:

@@ -6,9 +6,6 @@
   "exports": "./src/index.ts",
   "dependencies": {
     "@chronolog/canonical": "workspace:*",
-    "@chronolog/crypto": "workspace:*",
-    "@chronolog/protocol": "workspace:*",
-    "@chronolog/records": "workspace:*",
-    "@noble/hashes": "1.8.0"
+    "@chronolog/crypto": "workspace:*"
   }
 }
