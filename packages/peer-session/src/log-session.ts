@@ -6669,12 +6669,15 @@ export class LogSession {
           signatureHex: attestation.signatureHex,
           ...(attestation.groups !== undefined && attestation.groups.length > 0 ? { groups: attestation.groups } : {}),
         })
+        // The join carries this device's wrap key: an admitter's next sync (or an approval) seals it
+        // the group keys without waiting for this device to come back and publish it
+        const wrapKey: AuthorityAssertion = { relation: 'wrap_key', wrapKeyHex: bytesToHex(this.identity.wrapPublicKey) }
         if ('invite' in params) {
           const redeem: AuthorityAssertion = { relation: 'redeem', inviteId: params.invite.inviteId, signatureHex: params.invite.signatureHex }
-          return params.accountId !== undefined && params.attestation !== undefined ? [join(params.accountId, params.attestation), redeem] : [redeem]
+          return params.accountId !== undefined && params.attestation !== undefined ? [join(params.accountId, params.attestation), redeem, wrapKey] : [redeem, wrapKey]
         }
-        if ('openRole' in params) return [{ relation: 'open_join', role: params.openRole }]
-        return [join(params.accountId, params.attestation)]
+        if ('openRole' in params) return [{ relation: 'open_join', role: params.openRole }, wrapKey]
+        return [join(params.accountId, params.attestation), wrapKey]
       })(),
     })
     const res = await this.host.selfAdmit(this.logId, {

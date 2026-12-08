@@ -2189,9 +2189,12 @@ export function applyAuthorityFact(
     assertions.push(a)
   }
   const selfJoins = assertions.filter(a => a.relation === 'join' || a.relation === 'open_join')
-  // A join stands alone, except an attested join followed by the redemption of an invite bound to its account
-  const boundRedemption = assertions.length === 2 && assertions[0]!.relation === 'join' && assertions[1]!.relation === 'redeem'
-  if (assertions.length === 0 || (selfJoins.length > 0 && assertions.length !== 1 && !boundRedemption)) {
+  // A join stands alone, except an attested join followed by the redemption of an invite bound to its
+  // account, and the joining device's wrap key last (so it is sealed keys without coming back)
+  const joinParts = assertions.at(-1)?.relation === 'wrap_key' ? assertions.slice(0, -1) : assertions
+  const boundRedemption = joinParts.length === 2 && joinParts[0]!.relation === 'join' && joinParts[1]!.relation === 'redeem'
+  const selfAdmission = joinParts.length === 1 && ['join', 'open_join', 'redeem'].includes(joinParts[0]!.relation)
+  if (assertions.length === 0 || (selfJoins.length > 0 && !selfAdmission && !boundRedemption)) {
     return reject('AUTHORITY_MALFORMED', 'a join stands alone in its fact')
   }
   if (assertions.length > 1 && assertions.some(a => a.relation === 'propose' || a.relation === 'endorse' || a.relation === 'withdraw_proposal')) {
@@ -2505,7 +2508,11 @@ export function applyAuthorityFact(
           break
         }
         case 'wrap_key': {
-          if (!has('read')) return reject('AUTHORITY_UNAUTHORIZED', 'publishing a wrap key needs read')
+          // A device that just joined in this fact, or waits as a join request, publishes it too: whoever
+          // admits or approves it seals its keys at once
+          // (its join came first in this fact and was accepted, as a member or a request, or the fact fails)
+          const joinedHere = (selfAdmission || boundRedemption) && !next.revoked.has(author)
+          if (!has('read') && !joinedHere && !next.joinRequests.has(author)) return reject('AUTHORITY_UNAUTHORIZED', 'publishing a wrap key needs read')
           next.wrapKeys.set(author, a.wrapKeyHex)
           break
         }

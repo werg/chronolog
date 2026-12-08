@@ -171,6 +171,25 @@ describe('authority as sequenced signed facts', () => {
     expect(can(climber, 'read')).toBe(false)
   })
 
+  it('takes the joining device\'s wrap key in its join fact, and from a device waiting as a join request', () => {
+    const s = setup()
+    const wrap = (who: LogPrincipalIdentity) => ({ relation: 'wrap_key' as const, wrapKeyHex: Buffer.from(who.wrapPublicKey).toString('hex') })
+    const visitor = createLogIdentity()
+    expect(s.submit(visitor, [{ relation: 'open_join', role: 'writer' }, wrap(visitor)]).ok).toBe(true)
+    expect(s.regs().wrapKeys.get(visitor.publicKeyHex)).toBe(wrap(visitor).wrapKeyHex)
+    // Nothing else rides along with a join, and a stranger publishes no wrap key
+    const other = createLogIdentity()
+    expect(s.submit(other, [{ relation: 'open_join', role: 'writer' }, wrap(other), wrap(other)])).toMatchObject({ ok: false, code: 'AUTHORITY_MALFORMED' })
+    expect(s.submit(other, [wrap(other), { relation: 'open_join', role: 'writer' }])).toMatchObject({ ok: false, code: 'AUTHORITY_MALFORMED' })
+    expect(s.submit(other, [wrap(other)])).toMatchObject({ ok: false, code: 'AUTHORITY_UNAUTHORIZED' })
+    // A device that waits for approval publishes its wrap key with its request: the approver seals at once
+    expect(s.submit(s.owner, [{ relation: 'admission_mode', mode: 'approval' }]).ok).toBe(true)
+    expect(s.submit(other, [{ relation: 'open_join', role: 'writer' }, wrap(other)]).ok).toBe(true)
+    expect(s.regs().joinRequests.has(other.publicKeyHex)).toBe(true)
+    expect(s.regs().wrapKeys.get(other.publicKeyHex)).toBe(wrap(other).wrapKeyHex)
+    expect(s.can(other, 'read')).toBe(false)
+  })
+
   it('replays settled authority facts to the same answers', () => {
     const { genesis, owner, submit, join, history, regs } = setup()
     const writer = createLogIdentity()
