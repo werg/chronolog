@@ -155,19 +155,12 @@ importers:
       '@chronolog/canonical':
         specifier: workspace:*
         version: link:../canonical
-      '@chronolog/crypto':
-        specifier: workspace:*
-        version: link:../crypto
       '@chronolog/kernel':
         specifier: workspace:*
         version: link:../kernel
       '@chronolog/records':
         specifier: workspace:*
         version: link:../records
-    devDependencies:
-      chronolog-db:
-        specifier: workspace:*
-        version: link:../sqlite-cas
 
   packages/kernel:
     dependencies:

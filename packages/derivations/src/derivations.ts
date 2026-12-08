@@ -1,12 +1,9 @@
-import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
-import { signMLDSA65Sync, verifyMLDSA65Sync } from '@chronolog/crypto'
+import { bytesToHex, sha256Sync } from '@chronolog/canonical'
 import {
   computeDerivationHash,
   computeFactId,
   computeIntentId,
   encodeKernelCbor,
-  MLDSA65_PUBLIC_KEY_BYTES,
-  MLDSA65_SIGNATURE_BYTES,
   signFact,
   verifySignedFact,
   type DerivationRecord,
@@ -39,28 +36,6 @@ export interface CleanForkSqliteDriver {
   }): CleanForkSqliteHandle
 }
 
-export interface ClaimAssertion {
-  readonly v: 1
-  readonly kind: 'claim'
-  readonly derivationHash: string
-  readonly outputRoot: string
-  readonly height: number
-  readonly signer: Uint8Array
-  readonly signature: Uint8Array
-}
-
-export interface ChallengeAssertion {
-  readonly v: 1
-  readonly kind: 'challenge'
-  readonly derivationHash: string
-  readonly disputedClaimSigner: Uint8Array
-  readonly claimedOutputRoot: string
-  readonly expectedOutputRoot: string
-  readonly stepIndex?: number
-  readonly challenger: Uint8Array
-  readonly signature: Uint8Array
-}
-
 export interface SanctionVerdict {
   readonly revokedSignerHex: string
   readonly derivationHash: string
@@ -71,172 +46,6 @@ export type ClaimVerificationPolicy =
   | { readonly mode: 'replay' }
   | { readonly mode: 'm-of-n'; readonly threshold: number; readonly trustedSigners: ReadonlySet<string> }
   | { readonly mode: 'spot-check'; readonly trustedSigners: ReadonlySet<string>; readonly threshold: number }
-
-const CLAIM_DOMAIN = utf8('chronolog/claim/v1')
-const CHALLENGE_DOMAIN = utf8('chronolog/challenge/v1')
-
-function concatBytes(a: Uint8Array, b: Uint8Array): Uint8Array {
-  const out = new Uint8Array(a.length + b.length)
-  out.set(a, 0)
-  out.set(b, a.length)
-  return out
-}
-
-export function signClaim(params: {
-  readonly derivation: DerivationRecord
-  readonly outputRoot: string
-  readonly height: number
-  readonly signerPublicKey: Uint8Array
-  readonly signingSeed: Uint8Array
-}): ClaimAssertion {
-  const derivationHash = computeDerivationHash(params.derivation)
-  const payload = encodeKernelCbor({
-    v: 1,
-    kind: 'claim',
-    derivationHash,
-    outputRoot: params.outputRoot,
-    height: params.height,
-    signer: params.signerPublicKey,
-  })
-  const signature = signMLDSA65Sync(params.signingSeed, concatBytes(CLAIM_DOMAIN, payload))
-  return {
-    v: 1,
-    kind: 'claim',
-    derivationHash,
-    outputRoot: params.outputRoot,
-    height: params.height,
-    signer: params.signerPublicKey,
-    signature,
-  }
-}
-
-export function verifyClaimSignature(claim: ClaimAssertion): boolean {
-  if (claim.signer.length !== MLDSA65_PUBLIC_KEY_BYTES || claim.signature.length !== MLDSA65_SIGNATURE_BYTES) {
-    return false
-  }
-  const payload = encodeKernelCbor({
-    v: 1,
-    kind: 'claim',
-    derivationHash: claim.derivationHash,
-    outputRoot: claim.outputRoot,
-    height: claim.height,
-    signer: claim.signer,
-  })
-  return verifyMLDSA65Sync(claim.signer, concatBytes(CLAIM_DOMAIN, payload), claim.signature)
-}
-
-export function signChallenge(params: {
-  readonly derivationHash: string
-  readonly disputedClaimSigner: Uint8Array
-  readonly claimedOutputRoot: string
-  readonly expectedOutputRoot: string
-  readonly stepIndex?: number
-  readonly challengerPublicKey: Uint8Array
-  readonly signingSeed: Uint8Array
-}): ChallengeAssertion {
-  const payload = encodeKernelCbor({
-    v: 1,
-    kind: 'challenge',
-    derivationHash: params.derivationHash,
-    disputedClaimSigner: params.disputedClaimSigner,
-    claimedOutputRoot: params.claimedOutputRoot,
-    expectedOutputRoot: params.expectedOutputRoot,
-    stepIndex: params.stepIndex ?? null,
-    challenger: params.challengerPublicKey,
-  })
-  const signature = signMLDSA65Sync(params.signingSeed, concatBytes(CHALLENGE_DOMAIN, payload))
-  return {
-    v: 1,
-    kind: 'challenge',
-    derivationHash: params.derivationHash,
-    disputedClaimSigner: params.disputedClaimSigner,
-    claimedOutputRoot: params.claimedOutputRoot,
-    expectedOutputRoot: params.expectedOutputRoot,
-    ...(params.stepIndex !== undefined ? { stepIndex: params.stepIndex } : {}),
-    challenger: params.challengerPublicKey,
-    signature,
-  }
-}
-
-export function evaluateClaims(
-  derivation: DerivationRecord,
-  claims: readonly ClaimAssertion[],
-  policy: ClaimVerificationPolicy,
-  replayFn?: (derivation: DerivationRecord) => string,
-  sanctionedSigners: ReadonlySet<string> = new Set(),
-): {
-  readonly accepted: boolean
-  readonly outputRoot: string | null
-  readonly trustedClaimers: readonly string[]
-  readonly sanctions: readonly SanctionVerdict[]
-} {
-  const drvHash = computeDerivationHash(derivation)
-  const validClaims = claims.filter(c => {
-    if (c.derivationHash !== drvHash) return false
-    const pkHex = bytesToHex(c.signer)
-    if (sanctionedSigners.has(pkHex)) return false
-    return verifyClaimSignature(c)
-  })
-
-  if (policy.mode === 'replay') {
-    if (!replayFn) throw new Error('REPLAY_POLICY_REQUIRES_REPLAY_FN')
-    const expected = replayFn(derivation)
-    const sanctions: SanctionVerdict[] = []
-    const matchedSigners: string[] = []
-    for (const c of validClaims) {
-      const pkHex = bytesToHex(c.signer)
-      if (c.outputRoot === expected) {
-        matchedSigners.push(pkHex)
-      } else {
-        sanctions.push({ revokedSignerHex: pkHex, derivationHash: drvHash, reason: 'invalid_claim_output' })
-      }
-    }
-    return { accepted: true, outputRoot: expected, trustedClaimers: matchedSigners, sanctions }
-  }
-
-  // M-of-N or spot-check policy
-  const byOutput = new Map<string, Set<string>>()
-  for (const c of validClaims) {
-    const pkHex = bytesToHex(c.signer)
-    if (!policy.trustedSigners.has(pkHex)) continue
-    let set = byOutput.get(c.outputRoot)
-    if (!set) {
-      set = new Set<string>()
-      byOutput.set(c.outputRoot, set)
-    }
-    set.add(pkHex)
-  }
-
-  let bestOutput: string | null = null
-  let bestSigners: string[] = []
-  for (const [root, signers] of byOutput.entries()) {
-    if (signers.size >= policy.threshold && signers.size > bestSigners.length) {
-      bestOutput = root
-      bestSigners = [...signers].sort()
-    }
-  }
-
-  const sanctions: SanctionVerdict[] = []
-  if (policy.mode === 'spot-check' && replayFn && bestOutput !== null) {
-    const expected = replayFn(derivation)
-    for (const c of validClaims) {
-      const pkHex = bytesToHex(c.signer)
-      if (c.outputRoot !== expected) {
-        sanctions.push({ revokedSignerHex: pkHex, derivationHash: drvHash, reason: 'invalid_claim_output' })
-      }
-    }
-    if (expected !== bestOutput) {
-      return { accepted: true, outputRoot: expected, trustedClaimers: [], sanctions }
-    }
-  }
-
-  return {
-    accepted: bestOutput !== null,
-    outputRoot: bestOutput,
-    trustedClaimers: bestSigners,
-    sanctions,
-  }
-}
 
 // ---------------------------------------------------------------------------
 // Unified First-Class SignedFact Claims, Audits & Challenges (Phase 3)
@@ -673,7 +482,7 @@ export function collectDerivationRetentionPins(
 export interface LadderCheckpoint {
   readonly height: number
   readonly stateRoot: string
-  readonly claim: ClaimAssertion
+  readonly claim: SignedFact
 }
 
 /**

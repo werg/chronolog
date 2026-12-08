@@ -594,6 +594,6 @@ describe('host actions need signed facts or signed requests', () => {
       host.publishCheckpoint(genesis.logId, { domain: 'public', height: stmt.height, stateRoot: 'f'.repeat(64), claim: claimBy(writer) }),
     ).rejects.toThrow(/MISMATCH/u)
     const cp = await host.publishCheckpoint(genesis.logId, { domain: 'public', height: stmt.height, stateRoot: root, claim: claimBy(writer) })
-    expect(cp.claim.signer).toEqual(writer.publicKey)
+    expect(cp.claim.author).toEqual(writer.publicKey)
   })
 })

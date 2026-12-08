@@ -14,7 +14,7 @@ import { atomRelationKey, parseProgram } from './parser.js'
 import type {
   CanAnswer,
   CheckResult,
-  CostSchedule,
+  DatalogCostSchedule,
   EvaluateOptions,
   EvaluatorHooks,
   GcStats,
@@ -22,7 +22,7 @@ import type {
   ProofNode,
   ProvenanceProof,
   SupportingFact,
-  UsageVector,
+  DatalogUsageVector,
   VerifiedHookEvidence,
 } from './reference.js'
 import {
@@ -182,7 +182,7 @@ export interface DeltaApplyResult {
   readonly inserted: Readonly<Record<string, number>>
   readonly deleted: Readonly<Record<string, number>>
   readonly affectedTuples: number
-  readonly usage: UsageVector
+  readonly usage: DatalogUsageVector
   readonly totalFuel: number
 }
 
@@ -204,15 +204,15 @@ export interface SqlDbspOptions extends EvaluateOptions {
 // ---------------------------------------------------------------------------
 
 class SqlFuelMeter {
-  readonly usage: UsageVector = createEmptyUsage()
+  readonly usage: DatalogUsageVector = createEmptyUsage()
   private fuelUsed = 0
 
   constructor(
-    private readonly schedule: Readonly<CostSchedule>,
+    private readonly schedule: Readonly<DatalogCostSchedule>,
     private readonly maxFuel: number | undefined,
   ) {}
 
-  charge(kind: keyof UsageVector, amount = 1): void {
+  charge(kind: keyof DatalogUsageVector, amount = 1): void {
     if (amount <= 0) return
     this.usage[kind] += amount
     this.fuelUsed += amount * this.schedule[kind]
@@ -225,7 +225,7 @@ class SqlFuelMeter {
     return this.fuelUsed
   }
 
-  snapshot(): UsageVector {
+  snapshot(): DatalogUsageVector {
     return { ...this.usage }
   }
 }
@@ -1037,7 +1037,7 @@ export class SqlDbspEvaluator {
   private readonly driver: SqliteDriver
   private readonly ownsDriver: boolean
   private readonly hooks: EvaluatorHooks
-  private readonly schedule: Readonly<CostSchedule>
+  private readonly schedule: Readonly<DatalogCostSchedule>
   private readonly defaultRecomputeThresholdRatio: number
   private readonly stratumDeps: readonly StratumDepIndex[]
   private readonly schemaSql: ReadonlyMap<string, SchemaSqlCache>
@@ -1065,7 +1065,7 @@ export class SqlDbspEvaluator {
   >()
   private latestWatermarkId: string | null = null
 
-  private _usage: UsageVector = createEmptyUsage()
+  private _usage: DatalogUsageVector = createEmptyUsage()
   private _totalFuel = 0
   private _gcStats: GcStats = { expiredTuples: 0, activeBuckets: {} }
   private _checks: readonly CheckResult[] = []
@@ -1154,7 +1154,7 @@ export class SqlDbspEvaluator {
     }
   }
 
-  get usage(): UsageVector {
+  get usage(): DatalogUsageVector {
     return { ...this._usage }
   }
 

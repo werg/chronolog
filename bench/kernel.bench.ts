@@ -38,11 +38,12 @@ import type {
   JetRevokeInput,
   WasmJetInput,
 } from '@chronolog/datalog'
-import { CheckpointLadder, signClaim, verifyClaimSignature } from '@chronolog/derivations'
+import { CheckpointLadder, extractClaimAssertions, signClaimFact } from '@chronolog/derivations'
 import {
   DEFAULT_COST_SCHEDULE,
   DomainFoldEngine,
   NegentropyReconciler,
+  computeDerivationHash,
   createMlsLeafNode,
   createPqMlsCommit,
   createPqMlsGroup,
@@ -781,14 +782,20 @@ async function benchBootCatchupAndNegentropy() {
     params: { height: CHECKPOINT_AT },
     limits: { maxFuel: 5_000_000 },
   }
-  const cpClaim = signClaim({
-    derivation: cpDrv,
-    outputRoot: bytesToHex(sha256Sync(utf8('state@9000'))),
-    height: CHECKPOINT_AT,
-    signerPublicKey: host.identity.publicKey,
+  const ladderCpRoot = bytesToHex(sha256Sync(utf8('state@9000')))
+  const cpClaim = signClaimFact({
+    target: { kind: 'log', logId: genesis.logId },
+    label: 'public',
+    authorPublicKey: host.identity.publicKey,
     signingSeed: host.identity.signingSeed,
+    claim: {
+      kind: 'checkpoint',
+      derivationHash: computeDerivationHash(cpDrv),
+      outputRoot: ladderCpRoot,
+      height: CHECKPOINT_AT,
+    },
   })
-  ladder.add({ height: CHECKPOINT_AT, stateRoot: cpClaim.outputRoot, claim: cpClaim })
+  ladder.add({ height: CHECKPOINT_AT, stateRoot: ladderCpRoot, claim: cpClaim })
 
   const oracle: AuthorityOracle = {
     can: () => true,
@@ -799,7 +806,7 @@ async function benchBootCatchupAndNegentropy() {
   // Catch-up from checkpoint @ 9,000 (1,000 facts behind checkpoint)
   const tCpCatchup0 = performance.now()
   const bestCp = ladder.list().at(-1)!
-  assert(verifyClaimSignature(bestCp.claim), 'checkpoint claim verify failed')
+  assert(extractClaimAssertions(bestCp.claim).length === 1, 'checkpoint claim verify failed')
   const cpEngine = new DomainFoldEngine({
     domain: 'app',
     label: 'public',

@@ -4,7 +4,7 @@ import type { Atom, BodyLiteral, CompareOp, DatalogProgram, Expr } from './parse
 import { parseProgram } from './parser.js'
 import type { StandardPresetName } from './presets.js'
 import { STANDARD_PRESETS } from './presets.js'
-import type { CheckResult, CostSchedule, EvaluatorHooks, GcStats, UsageVector } from './reference.js'
+import type { CheckResult, DatalogCostSchedule, DatalogUsageVector, EvaluatorHooks, GcStats } from './reference.js'
 import {
   DEFAULT_COST_SCHEDULE,
   FuelExhaustedError,
@@ -270,7 +270,7 @@ export interface WasmJetEvaluateOptions extends WorkerRulesetGuardOptions {
   /** Maximum logical fuel budget (converted to `budgetSteps = floor(maxFuel / schedule.sqlSteps)` if `input.budgetSteps` is unset). */
   readonly maxFuel?: number
   /** Custom integer CostSchedule (defaults to `DEFAULT_COST_SCHEDULE`). */
-  readonly costSchedule?: CostSchedule
+  readonly costSchedule?: DatalogCostSchedule
 }
 
 export interface WasmJetResult {
@@ -278,7 +278,7 @@ export interface WasmJetResult {
   readonly settled: readonly DatalogTuple[]
   readonly steps: number
   readonly exhausted: boolean
-  readonly usage: UsageVector
+  readonly usage: DatalogUsageVector
   readonly totalFuel: number
   /** Relation query interface matching `ReferenceResult` & `SqlDbspEvaluator` for `commitAuthorityToProlly`. */
   query(relation: string): readonly DatalogTuple[]
@@ -300,7 +300,7 @@ export interface WasmJetPresetOptions extends WorkerRulesetGuardOptions {
   /** Explicit logical step budget (`B\t<budgetSteps>`). Overrides `maxFuel` when set. */
   readonly budgetSteps?: bigint | number
   /** Custom integer CostSchedule (defaults to `DEFAULT_COST_SCHEDULE`). */
-  readonly costSchedule?: CostSchedule
+  readonly costSchedule?: DatalogCostSchedule
   /** Optional pre-compiled `WebAssembly.Module` or raw WASM bytes. */
   readonly wasmModule?: WebAssembly.Module | Uint8Array | ArrayBuffer
 }
@@ -309,7 +309,7 @@ export interface WasmJetPresetResult {
   readonly presetName: StandardPresetName
   readonly steps: number
   readonly exhausted: boolean
-  readonly usage: UsageVector
+  readonly usage: DatalogUsageVector
   readonly totalFuel: number
   readonly checks: readonly CheckResult[]
   readonly allChecksPassed: boolean
@@ -1608,7 +1608,7 @@ export class WasmAuthorityJet {
     const outText = utf8Decoder.decode(outView)
 
     const parsed = parseWasmJetOutput(outText)
-    const usage: UsageVector = {
+    const usage: DatalogUsageVector = {
       ...createEmptyUsage(),
       sqlSteps: parsed.steps,
     }
@@ -1790,7 +1790,7 @@ export class WasmAuthorityJet {
     const outText = utf8Decoder.decode(outView)
 
     const parsed = parsePresetWasmOutput(outText)
-    const usage: UsageVector = {
+    const usage: DatalogUsageVector = {
       ...createEmptyUsage(),
       sqlSteps: parsed.steps,
     }
@@ -1907,7 +1907,7 @@ export class WasmAuthorityJet {
     const outLen = this.exports.jet_output_len()
     const outText = utf8Decoder.decode(new Uint8Array(this.exports.memory.buffer, outPtr, outLen))
     const parsed = parsePresetWasmOutput(outText)
-    const usage: UsageVector = { ...createEmptyUsage(), sqlSteps: parsed.steps }
+    const usage: DatalogUsageVector = { ...createEmptyUsage(), sqlSteps: parsed.steps }
     const totalFuel = computeTotalFuel(usage, schedule)
     if (parsed.exhausted) {
       throw new FuelExhaustedError(usage, totalFuel, effectiveMaxFuel ?? parsed.steps * schedule.sqlSteps)

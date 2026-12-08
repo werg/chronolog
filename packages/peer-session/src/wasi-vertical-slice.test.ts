@@ -4,9 +4,8 @@ import { evaluateClaimFacts, signClaimFact } from '@chronolog/derivations'
 import { computeDerivationHash, type DerivationRecordV2 } from '@chronolog/kernel'
 import { QuickJsSandbox, runWasiProcess, STANDARD_MODULE_SOURCES } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
-import { createEffectDeliverySupervisor, type EffectSink } from './effect-delivery.js'
-import { createLogApplicationEffects } from './effect-release.js'
-import { createLiveRuntime, createWakeScheduler, type ChannelFrame } from './live-runtime.js'
+import type { EffectSink } from './effect-delivery.js'
+import { createCloudflareDoAlarmScheduler, createWakeScheduler, type ChannelFrame } from './live-runtime.js'
 import { LogApplicationSession } from './log-application.js'
 import { createLog, createLogIdentity, LogService, LogSession } from './log-session.js'
 
@@ -191,7 +190,7 @@ describe('Phase 6: End-to-End WASI Vertical Slice (vfs + proc + SnapshotHandle +
     expect(procRun.stdout.byteLength).toBe(24)
 
     // 4. Stream live ephemeral preview anchored to `snap.revision.stateRoot` via `createLiveRuntime`
-    const live = createLiveRuntime(app)
+    const live = app.live()
     const previewFrames: ChannelFrame[] = []
     const previewChan = live.openChannel({ channelId: 'proc/1/preview', kind: 'preview', tier: 'ephemeral-shared', anchor: snap })
     previewChan.onFrame(f => previewFrames.push(f))
@@ -306,8 +305,8 @@ describe('Phase 6: End-to-End WASI Vertical Slice (vfs + proc + SnapshotHandle +
     expect(staleEval.staleClaims).toHaveLength(1)
     expect(staleEval.sanctions).toHaveLength(0) // Stale claim on older base is NEVER fraud!
 
-    // 8. Verified Effect Release + Durable Delivery Supervisor (`effect-release.ts` + `effect-delivery.ts`)!
-    const effects = createLogApplicationEffects(app, { destinations: ['webhook://build-done'] })
+    // 8. Built-in Verified Effect Release (`app.effects()`) + Durable Delivery Supervisor (`app.createEffectSupervisor()`)!
+    const effects = app.effects({ destinations: ['webhook://build-done'] })
     const effectId = bytesToHex(sha256Sync(utf8(`fx:${promoteFact.factId}`)))
     const fxPayload = { outputPath: '/work/output.bin', outputRoot }
     const relRes = await effects.release({
@@ -341,11 +340,7 @@ describe('Phase 6: End-to-End WASI Vertical Slice (vfs + proc + SnapshotHandle +
       },
       lookup: () => Promise.resolve({ kind: 'absent' }),
     }
-    const supervisor = createEffectDeliverySupervisor({
-      store: new MemoryBytesStore(),
-      owner: effects.owner,
-      sink,
-    })
+    const supervisor = app.createEffectSupervisor({ sink })
     const rec1 = await supervisor.execute({ release: relRes.release })
     expect(rec1.status).toBe('completed')
     expect(dispatchCount).toBe(1)
@@ -356,8 +351,36 @@ describe('Phase 6: End-to-End WASI Vertical Slice (vfs + proc + SnapshotHandle +
     expect(dispatchCount).toBe(1)
 
     snap.release()
-    live.close()
     await app.close()
     sandbox.dispose()
+  })
+
+  it('multiplexes $schedules and $hooks onto Cloudflare Durable Object single alarm slot across hibernation', async () => {
+    const kv = new Map<string, unknown>()
+    let armedAt: number | null = null
+    const storage = {
+      get: <T>(k: string) => Promise.resolve(kv.get(k) as T | undefined),
+      put: <T>(k: string, v: T) => { kv.set(k, structuredClone(v)); return Promise.resolve() },
+      setAlarm: (t: number | Date) => { armedAt = typeof t === 'number' ? t : t.getTime(); return Promise.resolve() },
+      deleteAlarm: () => { armedAt = null; return Promise.resolve() },
+    }
+    const sched1 = createCloudflareDoAlarmScheduler({ storage })
+    await sched1.schedule({ id: 'hook:b', kind: 'hook', logId: 'log1', topic: '$hooks', wakeAtMs: 5_000, payload: { url: 'https://a' } })
+    await sched1.schedule({ id: 'sched:a', kind: 'schedule', logId: 'log1', topic: '$schedules', wakeAtMs: 2_000 })
+    await sched1.schedule({ id: 'hook:c', kind: 'hook', logId: 'log2', topic: '$hooks', wakeAtMs: 8_000 })
+    expect(armedAt).toBe(2_000)
+
+    // Simulate Durable Object hibernation & fresh instance restore from `storage`
+    const sched2 = createCloudflareDoAlarmScheduler({ storage })
+    const fired: string[] = []
+    const count1 = await sched2.onAlarm(e => { fired.push(`${e.kind}:${e.id}`) }, 5_500)
+    expect(count1).toBe(2)
+    expect(fired).toEqual(['schedule:sched:a', 'hook:hook:b'])
+    expect(armedAt).toBe(8_000)
+
+    // Cancel remaining alarm -> clears DO alarm slot cleanly
+    expect(await sched2.cancel('hook:c')).toBe(true)
+    expect(armedAt).toBeNull()
+    expect(await sched2.list()).toHaveLength(0)
   })
 })

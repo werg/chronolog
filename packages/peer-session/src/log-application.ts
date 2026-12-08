@@ -16,6 +16,9 @@ import type { casMirrorContentSource as casMirrorContentSourceFn } from './conte
 import { isPrivateContentReference, type BlobReference, type ContentPutInput, type ContentPutOptions } from './content-bytes.js'
 import type { CasMirrorClient } from './cas-mirror.js'
 import { effectiveRole, groupAdmits, inviteIdOf, signInviteRedeem, type GroupPolicy, type BranchPolicy, type AdmissionMode, type AuthorityAssertion, type AuthorityRole, type InviteRegister, type JoinRequest, type ReleaseFile, type ReleaseRegister } from './datalog-authority.js'
+import { createLogApplicationEffects } from './effect-release.js'
+import { createEffectDeliverySupervisor, type EffectSink } from './effect-delivery.js'
+import { createLiveRuntime, type LiveRuntime, type LiveRuntimeOptions } from './live-runtime.js'
 import {
   LOG_CHANGED_SIGNAL,
   LogSession,
@@ -344,6 +347,7 @@ export class LogApplicationSession {
   readonly content: LogContent
   readonly #contentStore: ApplicationContent
   readonly #unpublished = new Set<string>()
+  #liveRuntime: LiveRuntime | null = null
 
   private constructor(
     session: LogSession,
@@ -1488,9 +1492,48 @@ export class LogApplicationSession {
     },
   }
 
+  /**
+   * Built-in source-settled effects facade (`createLogApplicationEffects`), gated by prefix-stable
+   * domain settlement and explicit destination allowlists.
+   */
+  effects(options: { readonly destinations: readonly string[] }) {
+    return createLogApplicationEffects(this, options)
+  }
+
+  /**
+   * Built-in durable effect delivery supervisor (`createEffectDeliverySupervisor`) backed by this
+   * session's local `BytesStore`.
+   */
+  createEffectSupervisor(options: {
+    readonly sink: EffectSink
+    readonly dispatchTimeoutMs?: number
+    readonly now?: () => number
+  }) {
+    return createEffectDeliverySupervisor({
+      store: this.#store,
+      owner: { logId: this.logId, owner: 'application' },
+      sink: options.sink,
+      ...(options.dispatchTimeoutMs !== undefined ? { dispatchTimeoutMs: options.dispatchTimeoutMs } : {}),
+      ...(options.now !== undefined ? { now: options.now } : {}),
+    })
+  }
+
+  /**
+   * Built-in self-sovereign ephemeral runtime (`EphemeralTopicEngine` + typed `FramedChannel`s).
+   * Lazily initialized on first access and automatically closed when the session closes.
+   */
+  live(options?: LiveRuntimeOptions): LiveRuntime {
+    if (this.#liveRuntime === null) {
+      this.#liveRuntime = createLiveRuntime(this, options)
+    }
+    return this.#liveRuntime
+  }
+
   async close(): Promise<void> {
     if (this.#closed) return
     this.#closed = true
+    this.#liveRuntime?.close()
+    this.#liveRuntime = null
     this.#lifetime.abort(new Error('SESSION_CLOSED'))
     this.#signalWatchStop?.abort()
     if (this.#timer !== null) clearTimeout(this.#timer)

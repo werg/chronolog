@@ -38,7 +38,7 @@ import {
 } from './values.js'
 
 /** Fixed logical resource counters (REDESIGN.md §6.5). */
-export interface UsageVector {
+export interface DatalogUsageVector {
   wasmOps: number
   jsTicks: number
   sqlSteps: number
@@ -49,7 +49,7 @@ export interface UsageVector {
   sigVerifies: number
 }
 
-export interface CostSchedule {
+export interface DatalogCostSchedule {
   readonly wasmOps: number
   readonly jsTicks: number
   readonly sqlSteps: number
@@ -60,7 +60,7 @@ export interface CostSchedule {
   readonly sigVerifies: number
 }
 
-export const DEFAULT_COST_SCHEDULE: Readonly<CostSchedule> = Object.freeze({
+export const DEFAULT_COST_SCHEDULE: Readonly<DatalogCostSchedule> = Object.freeze({
   wasmOps: 1,
   jsTicks: 1,
   sqlSteps: 2,
@@ -71,7 +71,7 @@ export const DEFAULT_COST_SCHEDULE: Readonly<CostSchedule> = Object.freeze({
   sigVerifies: 50,
 })
 
-export function createEmptyUsage(): UsageVector {
+export function createEmptyUsage(): DatalogUsageVector {
   return {
     wasmOps: 0,
     jsTicks: 0,
@@ -84,7 +84,7 @@ export function createEmptyUsage(): UsageVector {
   }
 }
 
-export function computeTotalFuel(usage: Readonly<UsageVector>, schedule: Readonly<CostSchedule>): number {
+export function computeTotalFuel(usage: Readonly<DatalogUsageVector>, schedule: Readonly<DatalogCostSchedule>): number {
   return (
     usage.wasmOps * schedule.wasmOps +
     usage.jsTicks * schedule.jsTicks +
@@ -101,7 +101,7 @@ export class FuelExhaustedError extends Error {
   readonly code = 'vm:fuel_exhausted' as const
 
   constructor(
-    readonly usage: Readonly<UsageVector>,
+    readonly usage: Readonly<DatalogUsageVector>,
     readonly fuelUsed: number,
     readonly maxFuel: number,
   ) {
@@ -111,15 +111,15 @@ export class FuelExhaustedError extends Error {
 }
 
 class FuelMeter {
-  readonly usage: UsageVector = createEmptyUsage()
+  readonly usage: DatalogUsageVector = createEmptyUsage()
   private fuelUsed = 0
 
   constructor(
-    private readonly schedule: Readonly<CostSchedule>,
+    private readonly schedule: Readonly<DatalogCostSchedule>,
     private readonly maxFuel: number | undefined,
   ) {}
 
-  charge(kind: keyof UsageVector, amount = 1): void {
+  charge(kind: keyof DatalogUsageVector, amount = 1): void {
     if (amount <= 0) return
     this.usage[kind] += amount
     this.fuelUsed += amount * this.schedule[kind]
@@ -132,7 +132,7 @@ class FuelMeter {
     return this.fuelUsed
   }
 
-  snapshot(): UsageVector {
+  snapshot(): DatalogUsageVector {
     return { ...this.usage }
   }
 }
@@ -179,7 +179,7 @@ export interface EvaluateOptions extends AnalyzeOptions {
   /** Maximum logical fuel budget; throws FuelExhaustedError when exceeded. */
   readonly maxFuel?: number
   /** Custom integer CostSchedule for logical UsageVector counters. */
-  readonly costSchedule?: CostSchedule
+  readonly costSchedule?: DatalogCostSchedule
 }
 
 export interface GcStats {
@@ -555,7 +555,7 @@ function isLiteralReady(lit: BodyLiteral, boundVars: ReadonlySet<string>): boole
 
 export class ReferenceResult {
   readonly analyzed: AnalyzedProgram
-  readonly usage: UsageVector
+  readonly usage: DatalogUsageVector
   readonly totalFuel: number
   readonly gcStats: GcStats
   readonly checks: readonly CheckResult[]
@@ -567,7 +567,7 @@ export class ReferenceResult {
   private readonly importedFacts: ReadonlyMap<string, TupleSet>
   private readonly viewFacts: ReadonlyMap<string, TupleSet>
   private readonly hooks: EvaluatorHooks
-  private readonly schedule: Readonly<CostSchedule>
+  private readonly schedule: Readonly<DatalogCostSchedule>
 
   constructor(params: {
     analyzed: AnalyzedProgram
@@ -576,8 +576,8 @@ export class ReferenceResult {
     importedFacts: ReadonlyMap<string, TupleSet>
     viewFacts: ReadonlyMap<string, TupleSet>
     hooks: EvaluatorHooks
-    schedule: Readonly<CostSchedule>
-    usage: UsageVector
+    schedule: Readonly<DatalogCostSchedule>
+    usage: DatalogUsageVector
     totalFuel: number
     gcStats: GcStats
     checks: readonly CheckResult[]
@@ -604,7 +604,7 @@ export class ReferenceResult {
     readonly relations: ReadonlyMap<string, ReadonlyMap<string, DatalogTuple>>
     readonly baseRelationNames: ReadonlySet<string>
     readonly hooks?: EvaluatorHooks
-    readonly usage?: UsageVector
+    readonly usage?: DatalogUsageVector
   }): ReferenceResult {
     const rels = new Map<string, TupleSet>()
     const bases = new Map<string, TupleSet>()

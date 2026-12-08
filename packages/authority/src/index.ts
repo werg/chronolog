@@ -18,10 +18,6 @@ export {
   DEFAULT_COST_SCHEDULE as DATALOG_DEFAULT_COST_SCHEDULE,
   computeTotalFuel as computeDatalogFuel,
 } from '@chronolog/datalog'
-export type {
-  CostSchedule as DatalogCostSchedule,
-  UsageVector as DatalogUsageVector,
-} from '@chronolog/datalog'
 
 import { CryptoSuiteRegistry } from '@chronolog/kernel'
 

@@ -27,12 +27,11 @@ import type { IncrementalDatalogViews, ReferenceResult, RelationDeltaListener } 
 import {
   CheckpointLadder,
   computeCleanForkDerivationHash,
+  extractClaimAssertions,
   reconstructCleanForkDb,
-  signClaim,
-  verifyClaimSignature,
+  signClaimFact,
 } from '@chronolog/derivations'
 import type {
-  ClaimAssertion,
   CleanForkReconstructionResult,
   LadderCheckpoint,
 } from '@chronolog/derivations'
@@ -665,7 +664,7 @@ export interface BootResponse {
   readonly takeovers: readonly SequencerTakeover[]
   readonly authorityStatement: DomainSettlementStatement
   readonly authorityRoot: string
-  readonly authorityClaim: ClaimAssertion
+  readonly authorityClaim: SignedFact
   readonly principalProof: ProllyProof | null
   readonly domainStatements: Readonly<Record<string, DomainSettlementStatement>>
   readonly bestCheckpoints: Readonly<Record<string, LadderCheckpoint | null>>
@@ -719,7 +718,7 @@ export interface PublishedExportView {
   readonly statementHash: string
   readonly viewRoot: string
   readonly keyMode: ProllyKeyMode
-  readonly claim: ClaimAssertion
+  readonly claim: SignedFact
   /** The source statement that settles this cut, signed by the source sequencer. */
   readonly statement: DomainSettlementStatement
 }
@@ -731,7 +730,7 @@ export interface ExportedViewLookupBundle {
   readonly height: number
   readonly statementHash: string
   readonly viewRoot: string
-  readonly claim: ClaimAssertion
+  readonly claim: SignedFact
   readonly proof: ProllyProof
   /** The source statement that settles this cut, signed by the source sequencer. */
   readonly statement: DomainSettlementStatement
@@ -789,7 +788,7 @@ interface HostLogState {
   authorityEval: ReferenceResult
   /** The can-index root and the service's claim for it, at the latest authority statement. */
   authorityRoot: string
-  authorityClaim: ClaimAssertion | null
+  authorityClaim: SignedFact | null
   /** Ingress events of the current rate window only. */
   ingressEvents: Array<{ readonly principal: string; readonly eventId: string; readonly time: number }>
   readonly subscriptions: Map<string, NoticeSubscription>
@@ -896,7 +895,7 @@ interface StoredDomainHead {
 interface StoredAuthority {
   readonly registers: AuthorityRegistersRecord
   readonly root: string
-  readonly claim: ClaimAssertion | null
+  readonly claim: SignedFact | null
 }
 
 interface StoredLogMeta {
@@ -1047,20 +1046,26 @@ export function checkpointDerivation(logId: string, domain: string, statement: D
   }
 }
 
-/** Sign a checkpoint claim for a domain statement (a writer's claim for `publishCheckpoint`). */
+/** Sign a checkpoint claim for a domain statement as a single-signed `SignedFact` (`publishCheckpoint`). */
 export function signCheckpointClaim(params: {
   readonly logId: string
   readonly domain: string
   readonly statement: DomainSettlementStatement
   readonly stateRoot: string
   readonly signer: { readonly publicKey: Uint8Array; readonly signingSeed: Uint8Array }
-}): ClaimAssertion {
-  return signClaim({
-    derivation: checkpointDerivation(params.logId, params.domain, params.statement),
-    outputRoot: params.stateRoot,
-    height: params.statement.height,
-    signerPublicKey: params.signer.publicKey,
+}): SignedFact {
+  const derivationHash = computeDerivationHash(checkpointDerivation(params.logId, params.domain, params.statement))
+  return signClaimFact({
+    target: { kind: 'log', logId: params.logId },
+    label: 'public',
+    authorPublicKey: params.signer.publicKey,
     signingSeed: params.signer.signingSeed,
+    claim: {
+      kind: 'checkpoint',
+      derivationHash,
+      outputRoot: params.stateRoot,
+      height: params.statement.height,
+    },
   })
 }
 
@@ -1858,7 +1863,7 @@ export class LogService {
     return buildProllyTree(this.cas, prollyEntries, { keyMode: 'hash-keyed', domain: 'authority:can' })
   }
 
-  #authorityClaim(log: HostLogState, stmt: DomainSettlementStatement, authorityRoot: string): ClaimAssertion {
+  #authorityClaim(log: HostLogState, stmt: DomainSettlementStatement, authorityRoot: string): SignedFact {
     const drv: DerivationRecord = {
       v: 1,
       format: 'chronolog-drv/v1',
@@ -1868,12 +1873,17 @@ export class LogService {
       params: { height: stmt.height },
       limits: { maxFuel: 5_000_000 },
     }
-    return signClaim({
-      derivation: drv,
-      outputRoot: authorityRoot,
-      height: stmt.height,
-      signerPublicKey: this.identity.publicKey,
+    return signClaimFact({
+      target: { kind: 'log', logId: log.genesis.logId },
+      label: 'public',
+      authorPublicKey: this.identity.publicKey,
       signingSeed: this.identity.signingSeed,
+      claim: {
+        kind: 'control',
+        derivationHash: computeDerivationHash(drv),
+        outputRoot: authorityRoot,
+        height: stmt.height,
+      },
     })
   }
 
@@ -2150,8 +2160,9 @@ export class LogService {
         let bestCp: LadderCheckpoint | null = null
         for (let i = allCps.length - 1; i >= 0; i--) {
           const cp = allCps[i]!
-          if (!verifyClaimSignature(cp.claim)) continue
-          if (request.trustedClaimers && !request.trustedClaimers.has(bytesToHex(cp.claim.signer))) continue
+          const claims = extractClaimAssertions(cp.claim)
+          if (claims.length === 0) continue
+          if (request.trustedClaimers && !request.trustedClaimers.has(claims[0]!.signerHex)) continue
           bestCp = cp
           break
         }
@@ -2474,8 +2485,8 @@ export class LogService {
       readonly domain: string
       readonly height: number
       readonly stateRoot: string
-      /** The claim, signed by a principal that can write the domain (`signCheckpointClaim`). */
-      readonly claim: ClaimAssertion
+      /** The single-signed `SignedFact` claim by a principal that can write the domain (`signCheckpointClaim`). */
+      readonly claim: SignedFact
     },
   ): Promise<LadderCheckpoint> {
     return this.#run(async () => {
@@ -2488,15 +2499,16 @@ export class LogService {
 
       const drv = checkpointDerivation(logId, params.domain, stmt)
       const claim = params.claim
-      if (!verifyClaimSignature(claim)) throw new Error('CHECKPOINT_CLAIM_SIGNATURE_INVALID')
-      if (
-        claim.derivationHash !== computeDerivationHash(drv) ||
-        claim.outputRoot !== params.stateRoot ||
-        claim.height !== params.height
-      ) {
+      const parsedClaims = extractClaimAssertions(claim)
+      if (parsedClaims.length === 0) throw new Error('CHECKPOINT_CLAIM_SIGNATURE_INVALID')
+      const expectedDrvHash = computeDerivationHash(drv)
+      const matched = parsedClaims.find(
+        c => c.derivationHash === expectedDrvHash && c.outputRoot === params.stateRoot && c.height === params.height,
+      )
+      if (!matched) {
         throw new Error('CHECKPOINT_CLAIM_MISMATCH')
       }
-      const signerHex = bytesToHex(claim.signer)
+      const signerHex = matched.signerHex
       if (!log.authorityEval.queryCan(vString(signerHex), vString('write'), vString(logId)).allowed) {
         throw new Error('CHECKPOINT_CLAIM_UNAUTHORIZED')
       }
@@ -2867,12 +2879,17 @@ export class LogService {
         params: { viewName, height: nextHeight },
         limits: { maxFuel: 5_000_000 },
       }
-      const claim = signClaim({
-        derivation: drv,
-        outputRoot: viewRoot,
-        height: nextHeight,
-        signerPublicKey: this.identity.publicKey,
+      const claim = signClaimFact({
+        target: { kind: 'log', logId },
+        label: 'public',
+        authorPublicKey: this.identity.publicKey,
         signingSeed: this.identity.signingSeed,
+        claim: {
+          kind: 'state',
+          derivationHash: computeDerivationHash(drv),
+          outputRoot: viewRoot,
+          height: nextHeight,
+        },
       })
       const published: PublishedExportView = {
         logId,
@@ -6256,10 +6273,11 @@ export class LogSession {
       latestPos,
     )
 
-    if (!verifyClaimSignature(bundle.claim)) {
+    const parsedClaims = extractClaimAssertions(bundle.claim)
+    if (parsedClaims.length === 0) {
       throw new Error('FOREIGN_IMPORT_CLAIM_SIGNATURE_INVALID')
     }
-    if (sub.trustedClaimers && !sub.trustedClaimers.has(bytesToHex(bundle.claim.signer))) {
+    if (sub.trustedClaimers && !sub.trustedClaimers.has(parsedClaims[0]!.signerHex)) {
       throw new Error('FOREIGN_IMPORT_UNTRUSTED_CLAIMER')
     }
     // The cut must be one the source's sequencer of its epoch signed (following any takeovers from
