@@ -4,6 +4,7 @@ import {
   computeIntentId,
   verifySignedFact,
   type FactLabel,
+  type FactPart,
   type SignedFact,
 } from './codec.js'
 import type { PersistenceTier } from './contracts.js'
@@ -36,6 +37,37 @@ export interface EphemeralStreamMeta {
   readonly anchorStateRoot: string
   readonly supersedesStream?: string | undefined
   readonly expiresAtMs?: number | undefined
+}
+
+/** The fact part an ephemeral fact's author signs its stream metadata in (`ephemeralStreamPart`). */
+export const EPHEMERAL_STREAM_RELATION = 'chronolog/ephemeral-stream/v1'
+/** Superseded streams an ephemeral topic remembers at most (the oldest are forgotten first). */
+const MAX_SUPERSEDED_STREAMS = 4096
+
+/** The signed part carrying `meta`: put it in the fact, so no relayer can change it. */
+export function ephemeralStreamPart(meta: EphemeralStreamMeta): FactPart {
+  return {
+    kind: 'assertion',
+    relation: EPHEMERAL_STREAM_RELATION,
+    tuple: [meta.streamId, meta.seq, meta.anchorStateRoot, meta.supersedesStream ?? null, meta.expiresAtMs ?? null],
+  }
+}
+
+/** The stream metadata a fact's author signed into it: undefined if none, null if malformed. */
+export function ephemeralStreamOf(fact: SignedFact): EphemeralStreamMeta | undefined | null {
+  const parts = fact.parts.filter(p => p.kind === 'assertion' && p.relation === EPHEMERAL_STREAM_RELATION)
+  if (parts.length === 0) return undefined
+  if (parts.length > 1) return null
+  const t = (parts[0] as Extract<FactPart, { kind: 'assertion' }>).tuple
+  if (t.length !== 5 || typeof t[0] !== 'string' || !Number.isSafeInteger(t[1]) || typeof t[2] !== 'string'
+    || (t[3] !== null && typeof t[3] !== 'string') || (t[4] !== null && !Number.isFinite(t[4]))) return null
+  return {
+    streamId: t[0],
+    seq: t[1] as number,
+    anchorStateRoot: t[2],
+    ...(t[3] !== null ? { supersedesStream: t[3] } : {}),
+    ...(t[4] !== null ? { expiresAtMs: t[4] as number } : {}),
+  }
 }
 
 export interface EphemeralApplyResult {
@@ -135,7 +167,9 @@ export class EphemeralTopicEngine {
    * 1. Verifies ML-DSA-65 signature over the fact (never trusts relay framing)
    * 2. Verifies target `logId` matches this log
    * 3. Checks `authority.can(authorHex, requiredCapability, topic)` against the log's own Datalog authority
-   * 4. Drops superseded streams (`supersedesStream`) and out-of-order stale stream seqs cleanly
+   * 4. Drops superseded streams (`supersedesStream`) and out-of-order stale stream seqs cleanly. The
+   *    stream metadata comes from the signed fact (`ephemeralStreamPart`), never from relay framing,
+   *    and a stream is its author's: an author supersedes only its own streams
    * 5. Executes `program.reduce` with read-only access to anchored durable topics + `localViewReader`
    */
   async applySignedFact(params: {
@@ -144,12 +178,11 @@ export class EphemeralTopicEngine {
     readonly authorityPosition: number
     readonly durableTopics?: Readonly<Record<string, unknown>>
     readonly localViewReader?: (domain: string, viewName: string, key: string) => unknown
-    readonly stream?: EphemeralStreamMeta
     readonly nowMs?: number
     /** `durableTopics` are not the state at `stream.anchorStateRoot`: results and events say so. */
     readonly stale?: boolean
   }): Promise<readonly EphemeralApplyResult[]> {
-    const { fact, authority, authorityPosition, stream } = params
+    const { fact, authority, authorityPosition } = params
     const nowMs = params.nowMs ?? Date.now()
     const factId = computeFactId(fact)
     const intentId = computeIntentId(fact)
@@ -162,6 +195,13 @@ export class EphemeralTopicEngine {
     if (!verifySignedFact(fact)) {
       return [{ ok: false, factId, intentId, topic: '', state: null, reason: 'EPHEMERAL_SIGNATURE_INVALID' }]
     }
+
+    const stream = ephemeralStreamOf(fact)
+    if (stream === null) {
+      return [{ ok: false, factId, intentId, topic: '', state: null, reason: 'EPHEMERAL_STREAM_META_INVALID' }]
+    }
+    // Streams are their author's: keys never cross authors
+    const streamKey = (id: string) => `${authorHex}\u0000${id}`
 
     const results: EphemeralApplyResult[] = []
     const readableDurable = params.durableTopics ?? {}
@@ -186,14 +226,11 @@ export class EphemeralTopicEngine {
         continue
       }
       if (stream !== undefined) {
-        if (stream.supersedesStream !== undefined) {
-          rt.supersededStreams.add(stream.supersedesStream)
-        }
-        if (rt.supersededStreams.has(stream.streamId)) {
+        if (rt.supersededStreams.has(streamKey(stream.streamId))) {
           results.push({ ok: false, factId, intentId, topic: part.topic, state: structuredClone(rt.state), reason: 'EPHEMERAL_STREAM_SUPERSEDED', superseded: true })
           continue
         }
-        const prevSeq = rt.latestStreamSeq.get(stream.streamId) ?? 0
+        const prevSeq = rt.latestStreamSeq.get(streamKey(stream.streamId)) ?? 0
         if (stream.seq <= prevSeq) {
           results.push({ ok: false, factId, intentId, topic: part.topic, state: structuredClone(rt.state), reason: 'EPHEMERAL_STREAM_STALE_SEQ', superseded: true })
           continue
@@ -250,7 +287,13 @@ export class EphemeralTopicEngine {
       const expiresAtMs = stream?.expiresAtMs ?? (rt.spec.ttlMs !== undefined && rt.spec.ttlMs > 0 ? nowMs + rt.spec.ttlMs : null)
       rt.factOrder.push({ factId, receivedAtMs: nowMs, expiresAtMs })
       if (stream !== undefined) {
-        rt.latestStreamSeq.set(stream.streamId, stream.seq)
+        rt.latestStreamSeq.set(streamKey(stream.streamId), stream.seq)
+        // Recorded only for an accepted fact: no one suppresses a stream without the right to write
+        if (stream.supersedesStream !== undefined) {
+          rt.supersededStreams.delete(streamKey(stream.supersedesStream))
+          rt.supersededStreams.add(streamKey(stream.supersedesStream))
+          while (rt.supersededStreams.size > MAX_SUPERSEDED_STREAMS) rt.supersededStreams.delete(rt.supersededStreams.values().next().value!)
+        }
       }
 
       // Enforce bounded in-memory sliding window (never grows unboundedly!)

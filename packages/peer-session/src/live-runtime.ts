@@ -3,6 +3,8 @@ import {
   decodeSignedFact,
   encodeSignedFact,
   EphemeralTopicEngine,
+  ephemeralStreamOf,
+  ephemeralStreamPart,
   signFact,
   type AuthorityOracle,
   type DomainProgram,
@@ -118,7 +120,6 @@ interface RelayedEphemeralWire {
   readonly kind: 'chronolog-ephemeral-fact/v1'
   readonly topic: string
   readonly factHex: string
-  readonly stream?: EphemeralStreamMeta
 }
 
 function isRelayedEphemeralWire(value: unknown): value is RelayedEphemeralWire {
@@ -127,14 +128,6 @@ function isRelayedEphemeralWire(value: unknown): value is RelayedEphemeralWire {
   return rec.kind === 'chronolog-ephemeral-fact/v1' &&
     typeof rec.topic === 'string' &&
     typeof rec.factHex === 'string'
-}
-
-function isStreamMeta(value: unknown): value is EphemeralStreamMeta {
-  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false
-  const rec = value as Record<string, unknown>
-  return typeof rec.streamId === 'string' && Number.isSafeInteger(rec.seq) && typeof rec.anchorStateRoot === 'string' &&
-    (rec.supersedesStream === undefined || typeof rec.supersedesStream === 'string') &&
-    (rec.expiresAtMs === undefined || Number.isFinite(rec.expiresAtMs))
 }
 
 const MAX_DIAGNOSTICS = 64
@@ -238,26 +231,26 @@ export function createLiveRuntime(session: LogApplicationSession, options: LiveR
   const applyRelayed = async (spec: EphemeralTopicSpec, wire: RelayedEphemeralWire): Promise<void> => {
     let fact
     try {
-      if (wire.stream !== undefined && !isStreamMeta(wire.stream)) throw new Error('EPHEMERAL_STREAM_META_INVALID')
       fact = decodeSignedFact(hexToBytes(wire.factHex))
     } catch (error) {
       report({ kind: 'relay-malformed', topic: spec.topic, error })
       return
     }
-    const durable = durableAt(spec, wire.stream?.anchorStateRoot)
+    // The stream metadata the author signed into the fact (relay framing carries none)
+    const stream = ephemeralStreamOf(fact) ?? undefined
+    const durable = durableAt(spec, stream?.anchorStateRoot)
     const results = await ephemeral.applySignedFact({
       fact,
       authority,
       authorityPosition: Number.MAX_SAFE_INTEGER,
       durableTopics: durable.topics,
       localViewReader: (d, v, k) => session.getViewEngine(d)?.lookupJson(v, k),
-      ...(wire.stream !== undefined ? { stream: wire.stream } : {}),
       ...(durable.stale ? { stale: true } : {}),
     })
     for (const result of results) {
       if (!result.ok) report({ kind: 'relay-rejected', topic: result.topic || spec.topic, factId: result.factId, reason: result.reason ?? 'unknown' })
-      else if (durable.stale && wire.stream !== undefined) {
-        report({ kind: 'stale-anchor', topic: result.topic, factId: result.factId, anchorStateRoot: wire.stream.anchorStateRoot, stateRoot: session.session.computeStateRoot() })
+      else if (durable.stale && stream !== undefined) {
+        report({ kind: 'stale-anchor', topic: result.topic, factId: result.factId, anchorStateRoot: stream.anchorStateRoot, stateRoot: session.session.computeStateRoot() })
       }
     }
   }
@@ -317,7 +310,11 @@ export function createLiveRuntime(session: LogApplicationSession, options: LiveR
         authorTime: nowMs,
         target: { kind: 'log', logId: session.logId },
         label: spec.label,
-        parts: [{ kind: 'command', topic: params.topic, command: params.command, input: params.input }],
+        parts: [
+          { kind: 'command', topic: params.topic, command: params.command, input: params.input },
+          // Signed with the fact, so no relayer can supersede, expire or reorder the stream
+          ...(streamMeta !== undefined ? [ephemeralStreamPart(streamMeta)] : []),
+        ],
       },
       session.identity.signingSeed,
     )
@@ -328,7 +325,6 @@ export function createLiveRuntime(session: LogApplicationSession, options: LiveR
       authorityPosition: Number.MAX_SAFE_INTEGER,
       durableTopics: captureDurableTopics(session, spec.reads ?? [], params.anchor),
       localViewReader: (d, v, k) => session.getViewEngine(d)?.lookupJson(v, k),
-      ...(streamMeta !== undefined ? { stream: streamMeta } : {}),
       nowMs,
     })
 
@@ -337,7 +333,6 @@ export function createLiveRuntime(session: LogApplicationSession, options: LiveR
         kind: 'chronolog-ephemeral-fact/v1',
         topic: params.topic,
         factHex: bytesToHex(encodeSignedFact(fact)),
-        ...(streamMeta !== undefined ? { stream: streamMeta } : {}),
       }
       await session.signals.send(`${signalPrefix}${params.topic}`, wire, {
         ...(params.to !== undefined ? { to: params.to } : {}),

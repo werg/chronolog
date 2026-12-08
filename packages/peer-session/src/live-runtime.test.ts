@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { bytesToHex, utf8 } from '@chronolog/canonical'
-import { encodeSignedFact, signFact, type DomainProgram } from '@chronolog/kernel'
+import { encodeSignedFact, ephemeralStreamPart, signFact, type DomainProgram } from '@chronolog/kernel'
 import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import type { ChannelFrame, LiveRuntimeDiagnostic } from './live-runtime.js'
@@ -98,9 +98,10 @@ describe('createLiveRuntime', () => {
       const relay = async (anchorStateRoot: string, n: number) => {
         const fact = signFact({
           v: 1, author: app.identity.publicKey, authorTime: n, target: { kind: 'log', logId: app.logId }, label: 'public',
-          parts: [{ kind: 'command', topic: 'shared', command: 'p', input: n }],
+          // The author signs the stream metadata into the fact; relay framing carries none
+          parts: [{ kind: 'command', topic: 'shared', command: 'p', input: n }, ephemeralStreamPart({ streamId: `s${n}`, seq: 1, anchorStateRoot })],
         }, app.identity.signingSeed)
-        await app.signals.send('ephemeral/shared', { kind: 'chronolog-ephemeral-fact/v1', topic: 'shared', factHex: bytesToHex(encodeSignedFact(fact)), stream: { streamId: `s${n}`, seq: 1, anchorStateRoot } })
+        await app.signals.send('ephemeral/shared', { kind: 'chronolog-ephemeral-fact/v1', topic: 'shared', factHex: bytesToHex(encodeSignedFact(fact)) })
       }
       await relay(anchor.stateRoot, 1)
       await until(() => events.length === 1)
