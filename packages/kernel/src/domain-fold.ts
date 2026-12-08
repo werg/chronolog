@@ -77,6 +77,24 @@ export interface DomainFoldContext {
   importLocalView(domain: string, viewName: string, key: string): unknown
 }
 
+/** One settlement statement's facts (or the local provisional queue), as `applyBatch` takes them. */
+export interface ApplyBatchParams {
+  readonly facts: readonly SignedFact[]
+  readonly authorityPosition: number
+  readonly authority: AuthorityOracle
+  readonly statementTimeMs: number
+  readonly isSettled: boolean
+  readonly height?: number
+  readonly publicDefaultState?: ReadonlyMap<string, unknown>
+  readonly localViewReader?: (domain: string, viewName: string, key: string) => unknown
+  readonly topicDomainLookup?: (topic: string) => string
+}
+
+export interface ApplyBatchResult {
+  readonly outcomes: readonly CommandOutcomeRecord[]
+  readonly statementFuelUsed: number
+}
+
 export interface AuthorityOracle {
   can(principalHex: string, action: string, resource: string, position: number): boolean
   isSealed(capability: string, resource: string, position: number): boolean
@@ -318,17 +336,17 @@ export class DomainFoldEngine {
    * Enforces domain isolation (`cross_domain_write`), flow rule, `perStatementMaxFuel`,
    * atomic `upgrade` + `verify(before, after)`, path seals, and deterministic `outcome` recording.
    */
-  async applyBatch(params: {
-    readonly facts: readonly SignedFact[]
-    readonly authorityPosition: number
-    readonly authority: AuthorityOracle
-    readonly statementTimeMs: number
-    readonly isSettled: boolean
-    readonly height?: number
-    readonly publicDefaultState?: ReadonlyMap<string, unknown>
-    readonly localViewReader?: (domain: string, viewName: string, key: string) => unknown
-    readonly topicDomainLookup?: (topic: string) => string
-  }): Promise<{ readonly outcomes: readonly CommandOutcomeRecord[]; readonly statementFuelUsed: number }> {
+  async applyBatch(params: ApplyBatchParams): Promise<ApplyBatchResult> {
+    // One batch at a time: a batch folds from the state the previous one left (two concurrent
+    // writes would otherwise both start from the same state, and the later one would drop the first)
+    const run = this.#batches.then(() => this.#applyBatch(params))
+    this.#batches = run.then(() => undefined, () => undefined)
+    return run
+  }
+
+  #batches: Promise<void> = Promise.resolve()
+
+  async #applyBatch(params: ApplyBatchParams): Promise<ApplyBatchResult> {
     const outcomes: CommandOutcomeRecord[] = []
     let statementFuelUsed = 0
     let lastAuthor: Uint8Array | null = null

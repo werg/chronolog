@@ -74,6 +74,31 @@ describe('the application session over a log service', () => {
     await reopened.close()
     await b.close()
   }, 120_000)
+
+  it('keeps every one of several concurrent writes (each folds from the state the previous one left)', async () => {
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const owner = createLogIdentity()
+    const genesis = await createLog(host, {
+      creator: owner,
+      domains: [{ domain: 'notes', label: 'public', isDefaultDomain: true, topics: ['notes'], order: 'arrival' }],
+    })
+    const setupStore = new MemoryBytesStore()
+    const cas = new ContentAddressedStore({ store: setupStore })
+    const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains,
+      modules: { cas, sandbox: new (await import('@chronolog/materializer')).QuickJsSandbox() } })
+    await setup.bootFromHost()
+    const program = 'export default { reduce(state, tx) { return { ok: true, state: [...(state ?? []), tx.payload] } }, query(state) { return state ?? [] } }'
+    const module = `cas:sha256-${await cas.put(new TextEncoder().encode(program), [], 'public')}`
+    expect((await setup.bindTopic({ domain: 'notes', topic: 'notes', module, initialState: [] })).ok).toBe(true)
+    const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+    await app.sync()
+    const writes = await Promise.all(['one', 'two', 'three', 'four'].map(text => app.write('notes', 'add', text)))
+    for (const w of writes) expect((await w.materialized()).outcome).toBe('accepted')
+    expect([...(await app.query<string[]>('notes', null))].sort()).toEqual(['four', 'one', 'three', 'two'])
+    await app.sync()
+    expect([...(await app.query<string[]>('notes', null))].sort()).toEqual(['four', 'one', 'three', 'two'])
+    await app.close()
+  }, 60_000)
 })
 
 describe('members and keys over a log service', () => {
