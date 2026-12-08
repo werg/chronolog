@@ -107,7 +107,7 @@ describe('persistent Negentropy index', () => {
       const { index, store } = await indexOf(items)
       // A client one item behind: the first round splits the whole range
       const client = new NegentropyReconciler(items.slice(0, -1))
-        store.reads = 0
+      store.reads = 0
       await index.reconcile(client.initiate())
       return store.reads
     }
@@ -116,5 +116,6 @@ describe('persistent Negentropy index', () => {
     // Height grows by at most one level between these sizes; a scan would read 8x more
     expect(large).toBeLessThanOrEqual(small + 20)
     expect(large).toBeLessThan(200)
-  })
+  // Building the 40k-item index takes ~9 s alone; the default 30 s is too tight under a full-suite load
+  }, 120_000)
 })
