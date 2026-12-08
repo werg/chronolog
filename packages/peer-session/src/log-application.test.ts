@@ -56,6 +56,14 @@ describe('the application session over a log service', () => {
     expect((await dup.materialized()).outcome).toBe('rejected')
     expect((await dup.finalized()).outcome).toBe('rejected')
 
+    // SQL reads the log's authority: chronolog_can() as ctx.can (an admin's row, not a writer's)
+    const guarded = (id: string) => ({ command: 'exec', arguments: { statements: [{ sql: "INSERT INTO tasks(id) SELECT ? WHERE chronolog_can('administrator')", params: [id] }] } })
+    expect((await (await a.write('tasks', 'exec', guarded('admin-row'))).finalized()).outcome).toBe('accepted')
+    expect((await (await b.write('tasks', 'exec', guarded('writer-row'))).finalized()).outcome).toBe('accepted')
+    await b.sync()
+    expect(await rowsOf(b)).toEqual(['a1', 'admin-row'])
+    await a.write('tasks', 'exec', { command: 'exec', arguments: { statements: [{ sql: "DELETE FROM tasks WHERE id = 'admin-row'", params: [] }] } })
+
     // A write is found by its fact id too (what a program sees as tx.opId / tx.operationId)
     const named = await a.write('tasks', 'exec', { command: 'exec', arguments: { statements: [{ sql: 'INSERT INTO tasks(id) VALUES (?)', params: ['a2'] }] } }, { operationId: 'named-write' })
     const factId = (await named.inspect()).opId

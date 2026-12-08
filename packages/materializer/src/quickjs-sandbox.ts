@@ -1746,6 +1746,10 @@ export class QuickJsSandbox {
                 }
               },
               can: (capability: string, actor: string) => {
+                // A log with a Datalog authority: SQL's chronolog_can() reads the same grants as ctx.can
+                if (input.authorityGrants !== undefined) {
+                  return Object.hasOwn(input.authorityGrants, actor) && input.authorityGrants[actor]!.includes(capability)
+                }
                 try {
                   const qInput: Record<string, JsonValue> = {
                     kind: 'can', capability, actor, atMs: input.tx?.authorTimestampMs ?? 0,
