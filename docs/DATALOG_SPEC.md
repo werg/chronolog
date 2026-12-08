@@ -353,6 +353,7 @@ specification, pass stratification, pass strict `enforceIngressProfile: true` cl
 are covered end-to-end in `packages/datalog/src/datalog.test.ts`:
 
 1. `attestedAdmission` — self-admission with `statement.time` freshness, roles/scopes/expiry/logTargets, ranked invites (`maxUses`), guardians/social recovery, rotation-on-removal (TreeKEM lockbox absence & PQ-MLS `suite_check`), and Paranoid `subject: 'device'` downgrade guard.
+   A fresh attestation derives `join_requestable(Device, Account)`; it admits (`self_admitted`) unless `config("admission_mode", "approval")`, which keeps it as a join request an admitter approves. `config("owner_grant", Role)` gives the owner account's self-admitted devices `Role` instead of `owner` (absent: `owner`).
 2. `openAdmission` — zero-OAuth public admission with role capabilities, revocations, and seals.
 3. `multisigAdmission` — M-of-N threshold admission and M-of-N revocation.
 4. `settlementAndHistory` — quorum `settled(S)`, all 8 history admission kinds (`open`, `signed-frontier`, `threshold-quorum`, `member-quorum`, `optimistic-challenge`, `merkle-anchor`, `pinned-checkpoint`, `pinnedFrontier`), governed & timed takeover with monotonic `recovery_fence`, competing-takeover conflict detection, committee finality protection, and same-epoch equivocation vs. epoch supersession.

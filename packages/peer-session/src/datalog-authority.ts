@@ -248,6 +248,29 @@ export type AuthorityAssertion =
    * `link:<id>`, or `default` for everyone else. `branch` null removes the route.
    */
   | { readonly relation: 'route'; readonly key: string; readonly branch: string | null }
+  /**
+   * How signed-in devices join: `attested` admits a device on its host attestation; `approval`
+   * turns each attested device into a join request an admitter approves (`admit`) or declines.
+   * Requiring approval needs `admit`; lifting it needs `admin` on a person's device (not an agent
+   * or hosted account).
+   */
+  | { readonly relation: 'admission_mode'; readonly mode: AdmissionMode }
+  /** The role the owner account's self-admitted devices get (needs `admin`, an owner's; `owner` by default). */
+  | { readonly relation: 'owner_grant'; readonly role: AuthorityRole }
+  /** Decline a device's join request (needs `admit`). */
+  | { readonly relation: 'decline_join'; readonly principalHex: string }
+
+/** How signed-in devices join a log (`admission_mode`). */
+export type AdmissionMode = 'attested' | 'approval'
+
+/** A device that signed in while the log requires approval, waiting for an admitter. */
+export interface JoinRequest {
+  readonly accountId: string
+  readonly requestedAtMs: number
+}
+
+/** Join requests a log keeps at most (the oldest give way). */
+export const MAX_JOIN_REQUESTS = 256
 
 function assertionToPart(a: AuthorityAssertion): FactPart {
   switch (a.relation) {
@@ -308,6 +331,12 @@ function assertionToPart(a: AuthorityAssertion): FactPart {
       return { kind: 'assertion', relation: 'unrelease', tuple: [a.branch] }
     case 'route':
       return { kind: 'assertion', relation: 'route', tuple: [a.key, a.branch] }
+    case 'admission_mode':
+      return { kind: 'assertion', relation: 'admission_mode', tuple: [a.mode] }
+    case 'owner_grant':
+      return { kind: 'assertion', relation: 'owner_grant', tuple: [a.role] }
+    case 'decline_join':
+      return { kind: 'assertion', relation: 'decline_join', tuple: [a.principalHex] }
   }
 }
 
@@ -496,6 +525,15 @@ export function partToAssertion(part: FactPart): AuthorityAssertion | null {
     case 'bad_notice_confirm':
       if (t.length !== 3 || !t.every(isStr)) return null
       return { relation: 'bad_notice_confirm', group: t[0] as string, senderHex: t[1] as string, factHash: t[2] as string }
+    case 'admission_mode':
+      if (t.length !== 1 || (t[0] !== 'attested' && t[0] !== 'approval')) return null
+      return { relation: 'admission_mode', mode: t[0] }
+    case 'owner_grant':
+      if (t.length !== 1 || !isRole(t[0])) return null
+      return { relation: 'owner_grant', role: t[0] }
+    case 'decline_join':
+      if (t.length !== 1 || !isStr(t[0])) return null
+      return { relation: 'decline_join', principalHex: t[0] }
     default:
       return null
   }
@@ -840,6 +878,9 @@ export interface AuthorityRegistersRecord {
   readonly invites?: ReadonlyMap<string, InviteRegister>
   readonly releases?: ReadonlyMap<string, ReleaseRegister>
   readonly routes?: ReadonlyMap<string, string>
+  readonly admissionMode?: AdmissionMode
+  readonly ownerGrant?: AuthorityRole
+  readonly joinRequests?: ReadonlyMap<string, JoinRequest>
 }
 
 export interface InviteRegister {
@@ -877,6 +918,12 @@ export class AuthorityRegisters {
   readonly releases = new Map<string, ReleaseRegister>()
   /** Participant routes: key (`account:…`, `pk:…`, `invite:…`, `link:…`, `default`) to branch. */
   readonly routes = new Map<string, string>()
+  /** How signed-in devices join (`admission_mode`). */
+  admissionMode: AdmissionMode = 'attested'
+  /** The role the owner account's self-admitted devices get (`owner_grant`). */
+  ownerGrant: AuthorityRole = 'owner'
+  /** Attested devices waiting for approval while `admissionMode` is `approval`, by device. */
+  readonly joinRequests = new Map<string, JoinRequest>()
 
   isSealed(action: string, resource: string): boolean {
     return this.seals.has(`${action}:${resource}`)
@@ -912,6 +959,9 @@ export class AuthorityRegisters {
     for (const [k, v] of this.invites) r.invites.set(k, v)
     for (const [k, v] of this.releases) r.releases.set(k, v)
     for (const [k, v] of this.routes) r.routes.set(k, v)
+    r.admissionMode = this.admissionMode
+    r.ownerGrant = this.ownerGrant
+    for (const [k, v] of this.joinRequests) r.joinRequests.set(k, v)
     return r
   }
 
@@ -934,6 +984,9 @@ export class AuthorityRegisters {
       invites: this.invites,
       releases: this.releases,
       routes: this.routes,
+      admissionMode: this.admissionMode,
+      ownerGrant: this.ownerGrant,
+      joinRequests: this.joinRequests,
     }
   }
 
@@ -955,6 +1008,9 @@ export class AuthorityRegisters {
     for (const [k, v] of record.invites ?? []) r.invites.set(k, v)
     for (const [k, v] of record.releases ?? []) r.releases.set(k, v)
     for (const [k, v] of record.routes ?? []) r.routes.set(k, v)
+    r.admissionMode = record.admissionMode ?? 'attested'
+    r.ownerGrant = record.ownerGrant ?? 'owner'
+    for (const [k, v] of record.joinRequests ?? []) r.joinRequests.set(k, v)
     return r
   }
 
@@ -1012,6 +1068,8 @@ export function evaluateAuthority(
         [vString('authority_time'), vInt(nowMs)],
         [vString('max_attestation_skew'), vInt(genesis.maxAttestationSkewMs)],
         [vString('default_self_admit_role'), vString(genesis.defaultSelfAdmitRole)],
+        [vString('admission_mode'), vString(regs.admissionMode)],
+        [vString('owner_grant'), vString(regs.ownerGrant)],
       ],
       trusted_issuer: genesis.trustedIssuers.map(i => [vString(i)]),
       resource_item: [[vString(logId)]],
@@ -1095,6 +1153,7 @@ export function applyAuthorityFact(
         if (!has(need)) return reject('AUTHORITY_UNAUTHORIZED', `admitting a ${a.role} needs ${need}`)
         next.roles.set(a.principalHex, a.role)
         next.revoked.delete(a.principalHex)
+        next.joinRequests.delete(a.principalHex)
         if (a.accountId !== undefined) next.accounts.set(a.principalHex, a.accountId)
         break
       }
@@ -1111,6 +1170,29 @@ export function applyAuthorityFact(
         next.roles.delete(a.principalHex)
         next.settledJoins.delete(a.principalHex)
         next.openJoins.delete(a.principalHex)
+        next.joinRequests.delete(a.principalHex)
+        break
+      }
+      case 'admission_mode': {
+        // Requiring approval tightens admission: any admitter may. Lifting it needs an owner's
+        // device; an agent or a hosted connection may require approval, never lift it.
+        const lifting = a.mode === 'attested' && next.admissionMode === 'approval'
+        if (!has(lifting ? 'admin' : 'admit')) return reject('AUTHORITY_UNAUTHORIZED', `changing how devices join needs ${lifting ? 'admin' : 'admit'}`)
+        if (lifting && /^(?:agent|mcp):/u.test(next.accounts.get(author) ?? '')) {
+          return reject('AUTHORITY_UNAUTHORIZED', "only a person's device turns approval off")
+        }
+        next.admissionMode = a.mode
+        if (a.mode === 'attested') next.joinRequests.clear()
+        break
+      }
+      case 'owner_grant': {
+        if (!has('admin')) return reject('AUTHORITY_UNAUTHORIZED', 'changing the owner grant needs admin')
+        next.ownerGrant = a.role
+        break
+      }
+      case 'decline_join': {
+        if (!has('admit')) return reject('AUTHORITY_UNAUTHORIZED', 'declining a join request needs admit')
+        next.joinRequests.delete(a.principalHex)
         break
       }
       case 'account_role': {
@@ -1335,6 +1417,20 @@ export function applyAuthorityFact(
     }
   }
 
+  if (pendingJoin !== undefined) {
+    const decided = evaluateAuthority(genesis, next, nowMs, pendingJoin)
+    // A log that requires approval keeps a valid attested join as a request for an admitter
+    if (
+      next.admissionMode === 'approval' &&
+      !decided.contains('self_admitted', [vString(author), vString(pendingJoin.account)]) &&
+      decided.contains('join_requestable', [vString(author), vString(pendingJoin.account)])
+    ) {
+      next.joinRequests.delete(author)
+      next.joinRequests.set(author, { accountId: pendingJoin.account, requestedAtMs: nowMs })
+      while (next.joinRequests.size > MAX_JOIN_REQUESTS) next.joinRequests.delete(next.joinRequests.keys().next().value!)
+      pendingJoin = undefined
+    }
+  }
   if (pendingJoin !== undefined) {
     const decided = evaluateAuthority(genesis, next, nowMs, pendingJoin)
     if (!decided.contains('self_admitted', [vString(author), vString(pendingJoin.account)])) {

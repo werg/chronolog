@@ -15,7 +15,7 @@ import type { ApplicationContent, ContentGetOptions } from './content.js'
 import type { casMirrorContentSource as casMirrorContentSourceFn } from './content-mirror.js'
 import { isPrivateContentReference, type BlobReference, type ContentPutInput, type ContentPutOptions } from './content-bytes.js'
 import type { CasMirrorClient } from './cas-mirror.js'
-import { inviteIdOf, signInviteRedeem, type AuthorityAssertion, type AuthorityRole, type InviteRegister, type ReleaseFile, type ReleaseRegister } from './datalog-authority.js'
+import { inviteIdOf, signInviteRedeem, type AdmissionMode, type AuthorityAssertion, type AuthorityRole, type InviteRegister, type JoinRequest, type ReleaseFile, type ReleaseRegister } from './datalog-authority.js'
 import {
   LOG_CHANGED_SIGNAL,
   LogSession,
@@ -792,13 +792,60 @@ export class LogApplicationSession {
       out.push({
         principalHex,
         role: at.registers.roles.get(principalHex) ?? at.registers.openJoins.get(principalHex)
-          ?? (at.registers.settledJoins.has(principalHex) ? (at.registers.accountRoles.get(at.registers.settledJoins.get(principalHex)!) ?? this.genesis.defaultSelfAdmitRole) : null),
+          ?? (at.registers.settledJoins.has(principalHex) ? this.#selfAdmittedRole(at.registers.settledJoins.get(principalHex)!) : null),
         ...(accountId !== undefined ? { accountId } : {}),
         capabilities,
         wrapKey: at.registers.wrapKeys.has(principalHex),
       })
     }
     return out
+  }
+
+  /** The role a signed-in device of `accountId` holds: its account's (the owner grant for the owner account), else the log's default. */
+  #selfAdmittedRole(accountId: string): AuthorityRole {
+    const at = this.session.authority!.latest()
+    const role = at.registers.accountRoles.get(accountId)
+    if (role === 'owner') return at.registers.ownerGrant
+    return role ?? this.genesis.defaultSelfAdmitRole
+  }
+
+  /** How signed-in devices join: on their host attestation, or as requests an admitter approves. */
+  get admissionMode(): AdmissionMode {
+    return this.session.authority?.latest().registers.admissionMode ?? 'attested'
+  }
+
+  /** Require approval for every signed-in device (needs `admit`), or admit them on their attestation again (an owner's device). */
+  async setAdmissionMode(mode: AdmissionMode): Promise<void> {
+    await this.#authority([{ relation: 'admission_mode', mode }])
+  }
+
+  /** The role the owner account's signed-in devices get. */
+  get ownerGrant(): AuthorityRole {
+    return this.session.authority?.latest().registers.ownerGrant ?? 'owner'
+  }
+
+  /** Set the role the owner account's signed-in devices get (an owner's device). */
+  async setOwnerGrant(role: AuthorityRole): Promise<void> {
+    await this.#authority([{ relation: 'owner_grant', role }])
+  }
+
+  /** Signed-in devices waiting for approval (the log requires it), oldest first. */
+  joinRequests(): readonly (JoinRequest & { readonly principalHex: string; readonly role: AuthorityRole })[] {
+    const at = this.session.authority?.latest()
+    if (at === undefined) return []
+    return [...at.registers.joinRequests].map(([principalHex, r]) => ({ principalHex, ...r, role: this.#selfAdmittedRole(r.accountId) }))
+  }
+
+  /** Let a waiting device in with the role its account holds (or `role`), naming its account. */
+  async approveJoin(principalHex: string, role?: AuthorityRole): Promise<void> {
+    const request = this.session.authority?.latest().registers.joinRequests.get(principalHex)
+    if (request === undefined) throw Object.assign(new Error('JOIN_REQUEST_UNKNOWN'), { code: 'JOIN_REQUEST_UNKNOWN' })
+    await this.admitMember({ principalHex, role: role ?? this.#selfAdmittedRole(request.accountId), accountId: request.accountId })
+  }
+
+  /** Decline a waiting device's request (needs `admit`). */
+  async declineJoin(principalHex: string): Promise<void> {
+    await this.#authority([{ relation: 'decline_join', principalHex }])
   }
 
   async #authority(assertions: readonly AuthorityAssertion[], lockboxes?: readonly GroupLockbox[]): Promise<void> {

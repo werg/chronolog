@@ -45,6 +45,8 @@ relation lockbox(Group, Epoch, Device) base proof_key(hash-keyed: Group, Epoch, 
 relation group_write_attempt(Group, Epoch) base;
 
 relation self_admitted(Device, Account) derived ingress;
+relation join_requestable(Device, Account) derived ingress;
+relation owner_grant_set(Key) derived;
 relation invite_admitted(Device, Role, InviteId, Rank) derived ingress;
 relation recovered_device(Device, Account) derived ingress;
 relation account_role_known(Account) derived ingress;
@@ -74,8 +76,14 @@ role_capability("admin", "admit");
 role_capability("writer", "write");
 role_capability("reader", "read");
 
-// 1. Self-admission with statement.time freshness (sequenced clock required)
+// 1. Self-admission with statement.time freshness (sequenced clock required). A log whose
+// admission mode is "approval" admits no device on its attestation alone: the attested device
+// becomes a join request an admitter approves.
 self_admitted(Device, Account) :-
+  join_requestable(Device, Account),
+  not config("admission_mode", "approval").
+
+join_requestable(Device, Account) :-
   join_attestation(Device, Account, Issuer, Payload, IssuedAt, Expires, TargetLog),
   config("log_id", LogId),
   TargetLog == LogId,
@@ -127,7 +135,22 @@ direct_role(Device, Role) :- admitted(Device, Role).
 
 direct_role(Device, Role) :-
   self_admitted(Device, Account),
-  account_role(Account, Role).
+  account_role(Account, Role),
+  Role != "owner".
+
+// The owner account's self-admitted devices get the log's owner grant (owner unless one is set)
+owner_grant_set(Key) :- config(Key, _Grant), Key == "owner_grant".
+
+direct_role(Device, Role) :-
+  self_admitted(Device, Account),
+  account_role(Account, "owner"),
+  config("owner_grant", Role).
+
+direct_role(Device, Role) :-
+  self_admitted(Device, Account),
+  account_role(Account, Role),
+  Role == "owner",
+  not owner_grant_set("owner_grant").
 
 direct_role(Device, Role) :-
   self_admitted(Device, Account),

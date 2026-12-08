@@ -322,7 +322,13 @@ fn eval_attested_admission(facts: &mut RelMap, meter: &mut FuelMeter) -> Result<
     let suite_check_ok = collect_exact(facts, "__suite_check", 6);
     let field_ok = collect_exact(facts, "__field", 3);
 
-    // 1. self_admitted(Device, Account)
+    // 1. join_requestable(Device, Account): a fresh attestation from a trusted issuer. It admits the
+    // device (self_admitted) unless config("admission_mode", "approval") makes it a join request.
+    let approval_mode = config_vals(facts, "admission_mode")
+        .into_iter()
+        .any(|v| matches!(v, Val::Str(s) if s == "approval"));
+    let owner_grants: Vec<Val> = config_vals(facts, "owner_grant").into_iter().cloned().collect();
+    let mut join_requestable = TSet::new();
     let mut self_admitted = TSet::new();
     if clock_sequenced {
         for t in rel_iter(facts, "join_attestation") {
@@ -358,10 +364,19 @@ fn eval_attested_admission(facts: &mut RelMap, meter: &mut FuelMeter) -> Result<
                 }
             }
             if time_ok {
-                self_admitted.insert(vec![dev.clone(), acct.clone()]);
+                join_requestable.insert(vec![dev.clone(), acct.clone()]);
+                if !approval_mode {
+                    self_admitted.insert(vec![dev.clone(), acct.clone()]);
+                }
             }
         }
     }
+    out.insert_set("join_requestable", &join_requestable);
+    let mut owner_grant_set = TSet::new();
+    if !owner_grants.is_empty() {
+        owner_grant_set.insert(vec![Val::Str("owner_grant".to_string())]);
+    }
+    out.insert_set("owner_grant_set", &owner_grant_set);
     for t in rel_iter(facts, "settled_join") {
         if t.len() == 2 {
             meter.step()?;
@@ -434,7 +449,15 @@ fn eval_attested_admission(facts: &mut RelMap, meter: &mut FuelMeter) -> Result<
         if let Some(roles) = account_roles.get(&vec![acct.clone()]) {
             for r in roles {
                 meter.step()?;
-                direct_role.insert(vec![dev.clone(), r[0].clone()]);
+                // The owner account's devices get the owner grant when one is set
+                if matches!(&r[0], Val::Str(s) if s == "owner") && !owner_grants.is_empty() {
+                    for g in &owner_grants {
+                        meter.step()?;
+                        direct_role.insert(vec![dev.clone(), g.clone()]);
+                    }
+                } else {
+                    direct_role.insert(vec![dev.clone(), r[0].clone()]);
+                }
             }
         }
         if !tset_has1(&account_role_known, acct) {

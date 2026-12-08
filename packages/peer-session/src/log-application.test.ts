@@ -544,6 +544,91 @@ describe('joining a log', () => {
   }, 120_000)
 })
 
+describe('approval mode and the owner grant', () => {
+  it('turns signed-in devices into requests an admitter approves or declines, and lowers the owner account devices role', async () => {
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const owner = createLogIdentity({ accountId: 'acct:owner' })
+    const genesis = await createLog(host, {
+      creator: owner,
+      domains: [{ domain: 'notes', label: 'public', isDefaultDomain: true, topics: ['notes'], order: 'arrival' }],
+      admissionPreset: 'attestedAdmission',
+      trustedIssuers: [host.identity.publicKeyHex],
+      defaultSelfAdmitRole: 'writer',
+    })
+    const open = (identity: ReturnType<typeof createLogIdentity>) => LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+    const attested = (id: ReturnType<typeof createLogIdentity>, accountId: string) =>
+      ({ accountId, attestation: host.issueJoinAttestation(genesis.logId, { deviceHex: id.publicKeyHex, accountId, issuedAtMs: Date.now() }) })
+    const a = await open(owner)
+    await a.sync()
+    expect(a.admissionMode).toBe('attested')
+    await a.setAdmissionMode('approval')
+    expect(a.admissionMode).toBe('approval')
+
+    // A signed-in guest is not admitted; it waits as a request
+    const [g, h, phone] = [createLogIdentity(), createLogIdentity(), createLogIdentity()]
+    const bg = await open(g)
+    await bg.join(attested(g, 'acct:guest'))
+    expect(bg.isMember()).toBe(false)
+    const bh = await open(h)
+    await bh.join(attested(h, 'acct:other'))
+    await a.sync()
+    expect(a.joinRequests().map(r => [r.principalHex, r.accountId, r.role])).toEqual([[g.publicKeyHex, 'acct:guest', 'writer'], [h.publicKeyHex, 'acct:other', 'writer']])
+    await a.approveJoin(g.publicKeyHex)
+    await a.declineJoin(h.publicKeyHex)
+    expect(a.joinRequests()).toEqual([])
+    await bg.sync()
+    expect(bg.isWriter()).toBe(true)
+    expect(a.members().find(m => m.principalHex === g.publicKeyHex)).toMatchObject({ accountId: 'acct:guest', role: 'writer' })
+    await bh.sync()
+    expect(bh.isMember()).toBe(false)
+
+    // Approval off: signed-in devices join on their attestation again, with the owner grant
+    await a.setAdmissionMode('attested')
+    await a.setOwnerGrant('writer')
+    const bp = await open(phone)
+    await bp.join(attested(phone, 'acct:owner'))
+    expect(bp.isWriter()).toBe(true)
+    expect(bp.isAdministrator()).toBe(false)
+    expect(bp.members().find(m => m.principalHex === phone.publicKeyHex)?.role).toBe('writer')
+    // The creator keeps its role
+    expect(a.isAdministrator()).toBe(true)
+    // Raising the grant again applies to the account's signed-in devices
+    await a.setOwnerGrant('owner')
+    await bp.sync()
+    expect(bp.isAdministrator()).toBe(true)
+    // A non-admin cannot change either
+    await expect(bg.setAdmissionMode('attested')).rejects.toThrow('AUTHORITY_UNAUTHORIZED')
+    await expect(bg.setOwnerGrant('owner')).rejects.toThrow('AUTHORITY_UNAUTHORIZED')
+    for (const s of [a, bg, bh, bp]) await s.close()
+  }, 120_000)
+
+  it('lets an agent require approval but not lift it', async () => {
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const owner = createLogIdentity({ accountId: 'acct:owner' })
+    const genesis = await createLog(host, {
+      creator: owner,
+      domains: [{ domain: 'notes', label: 'public', isDefaultDomain: true, topics: ['notes'], order: 'arrival' }],
+      admissionPreset: 'attestedAdmission',
+      trustedIssuers: [host.identity.publicKeyHex],
+    })
+    const open = (identity: ReturnType<typeof createLogIdentity>) => LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+    const a = await open(owner)
+    await a.sync()
+    await a.session.submitAuthority([{ relation: 'account_role', accountId: 'agent:helper', role: 'admin' }])
+    const agent = createLogIdentity()
+    const b = await open(agent)
+    await b.join({ accountId: 'agent:helper', attestation: host.issueJoinAttestation(genesis.logId, { deviceHex: agent.publicKeyHex, accountId: 'agent:helper', issuedAtMs: Date.now() }) })
+    expect(b.can('admit')).toBe(true)
+    await b.setAdmissionMode('approval')
+    await expect(b.setAdmissionMode('attested')).rejects.toThrow('AUTHORITY_UNAUTHORIZED')
+    await expect(b.setOwnerGrant('writer')).rejects.toThrow('AUTHORITY_UNAUTHORIZED')
+    await a.sync()
+    await a.setAdmissionMode('attested')
+    expect(a.admissionMode).toBe('attested')
+    for (const s of [a, b]) await s.close()
+  }, 120_000)
+})
+
 describe('a session served over a message port', () => {
   it('reads, writes, waits for settlement and follows changes from the other side', async () => {
     const { serveLogApplication, connectLogApplication } = await import('./log-owner.js')
