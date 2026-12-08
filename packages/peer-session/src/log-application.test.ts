@@ -1101,6 +1101,10 @@ describe('history on the log', () => {
     expect(first.more).toBe(true)
     const second = r.history({ topics: ['notes'], limit: 2, cursor: first.next })
     expect(second.commands.map(c => (c.parts[0]!.input as { text: string }).text)).toEqual(['third', 'fourth'])
+    // Commands the filter skipped move the cursor on: the next page never scans them again
+    const none = r.history({ topics: ['absent'] })
+    expect(none).toMatchObject({ commands: [], more: false })
+    expect(r.history({ cursor: none.next }).commands).toEqual([])
     expect(() => r.history({ cursor: 'not a cursor' })).toThrow(/HISTORY_CURSOR_INVALID/u)
     await a.close()
     await r.close()

@@ -705,6 +705,8 @@ export class LogApplicationSession {
     const places = decodeHistoryCursor(cursor)
     const wanted = topics === undefined || topics.length === 0 ? null : new Set(topics)
     const merged: SettledCommand[] = []
+    /** Per domain, the last command scanned: matched or skipped, everything up to it was considered. */
+    const scanned: Record<string, { height: number; position: number }> = {}
     for (const { domain } of this.genesis.domains) {
       let after = places[domain]
       let taken = 0
@@ -712,6 +714,7 @@ export class LogApplicationSession {
       for (;;) {
         const page = this.session.settledCommands(domain, { ...(after !== undefined ? { after } : {}), limit: 256 })
         for (const command of page) {
+          scanned[domain] = { height: command.height, position: command.position }
           if (wanted === null || command.parts.some(part => wanted.has(part.topic))) { merged.push(command); taken += 1 }
           // One past the page: whether there is more
           if (taken > max) break
@@ -723,8 +726,12 @@ export class LogApplicationSession {
     }
     merged.sort((a, b) => a.statementTimeMs - b.statementTimeMs || (a.domain < b.domain ? -1 : a.domain > b.domain ? 1 : 0) || a.height - b.height || a.position - b.position)
     const commands = merged.slice(0, max)
+    // A domain moves to the last command it returned when some of its matches did not fit, else
+    // past everything it scanned: the next page never rescans commands the filter skipped
+    const cut = new Set(merged.slice(max).map(c => c.domain))
     const next = { ...places }
-    for (const c of commands) next[c.domain] = { height: c.height, position: c.position }
+    for (const [domain, place] of Object.entries(scanned)) if (!cut.has(domain)) next[domain] = place
+    for (const c of commands) if (cut.has(c.domain)) next[c.domain] = { height: c.height, position: c.position }
     return { commands, next: encodeHistoryCursor(next), more: merged.length > max }
   }
 
