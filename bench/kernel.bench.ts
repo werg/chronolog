@@ -685,22 +685,29 @@ async function benchBootCatchupAndNegentropy() {
     initialBindings: [{ domain: 'app', topic: 'counter', programHash: counterProg.hash, initialState: 0 }],
   })
 
+  // 100 commands, a checkpoint at the height that settles them, then 100 more after it. A
+  // statement settles a whole pushed batch, so the checkpoint height is read from the entries.
   const REAL_ENTRIES = 200
   const CP_HEIGHT = 100
-  for (let i = 0; i < REAL_ENTRIES; i++) {
-    await aliceS.authorCommand({
-      domain: 'app',
-      topic: 'counter',
-      command: 'inc',
-      input: { delta: 1 },
-      authorTimeMs: 1_700_000_001_000 + i,
-    })
+  const author = async (from: number, to: number) => {
+    for (let i = from; i < to; i++) {
+      await aliceS.authorCommand({
+        domain: 'app',
+        topic: 'counter',
+        command: 'inc',
+        input: { delta: 1 },
+        authorTimeMs: 1_700_000_001_000 + i,
+      })
+    }
+    return (await aliceS.syncWithHost()).pushedCount
   }
-  const syncAlice = await aliceS.syncWithHost()
-  assert(syncAlice.pushedCount === REAL_ENTRIES, `expected ${REAL_ENTRIES} pushed, got ${syncAlice.pushedCount}`)
-
+  const firstPushed = await author(0, CP_HEIGHT)
+  const settled = await host.pullAfter(genesis.logId, 'app', 0)
+  const cpStatementHeight = Math.max(...settled.entries.map(e => e.statementHeight))
   const cpRoot = await host.cas.put(utf8(`cp-${CP_HEIGHT}`), [], 'public')
-  await publishCheckpointClaim(host, genesis.logId, { domain: 'app', height: CP_HEIGHT, stateRoot: cpRoot, signer: alice })
+  await publishCheckpointClaim(host, genesis.logId, { domain: 'app', height: cpStatementHeight, stateRoot: cpRoot, signer: alice })
+  const pushed = firstPushed + (await author(CP_HEIGHT, REAL_ENTRIES))
+  assert(pushed === REAL_ENTRIES, `expected ${REAL_ENTRIES} pushed, got ${pushed}`)
 
   // Benchmark 1-RTT boot (returning authenticated principal: auth proof + Prolly principal proof + lockbox + 100 delta entries)
   const bobBootS = new LogSession({
@@ -714,7 +721,7 @@ async function benchBootCatchupAndNegentropy() {
   const tBoot0 = performance.now()
   const bootRes = await bobBootS.bootFromHost({
     authenticated: true,
-    trustedClaimers: new Set([host.identity.publicKeyHex]),
+    trustedClaimers: new Set([alice.publicKeyHex]),
   })
   const oneRttBootMs = performance.now() - tBoot0
   assert(bootRes.principalProofVerified, '1-RTT principalProof verification failed')
