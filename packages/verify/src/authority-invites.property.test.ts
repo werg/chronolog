@@ -169,7 +169,8 @@ describe('approval scope (Layer 3)', () => {
 /**
  * Layer 3: open roles and organization group rules change after genesis, and the registers' role
  * view (`effectiveRole`, what hosts and apps read) always agrees with the authority rules (`can`):
- * an open join holds only while its role is open, a group's role only while its rule stands.
+ * an open join holds only while its role is open, a group's role only while its rule stands, and an
+ * account role only until it is taken away (`role: null`).
  */
 describe('open roles and organization group rules (Layer 3)', () => {
   const GROUPS = ['github-org:acme', 'google-domain:acme.com'] as const
@@ -179,12 +180,14 @@ describe('open roles and organization group rules (Layer 3)', () => {
     | { kind: 'rule'; group: number; role: AuthorityRole | null }
     | { kind: 'groupJoin'; device: number; groups: number[] }
     | { kind: 'revoke'; device: number }
+    | { kind: 'accountRole'; device: number; role: AuthorityRole | null }
   const step: fc.Arbitrary<Step> = fc.oneof(
     fc.record({ kind: fc.constant('open' as const), roles: fc.subarray(['reader', 'writer'] as AuthorityRole[]) }),
     fc.record({ kind: fc.constant('openJoin' as const), device: fc.nat({ max: devices.length - 1 }), role: fc.constantFrom<AuthorityRole>('reader', 'writer') }),
     fc.record({ kind: fc.constant('rule' as const), group: fc.nat({ max: GROUPS.length - 1 }), role: fc.constantFrom<AuthorityRole | null>(null, 'reader', 'writer', 'key-courier') }),
     fc.record({ kind: fc.constant('groupJoin' as const), device: fc.nat({ max: devices.length - 1 }), groups: fc.subarray([0, 1]) }),
     fc.record({ kind: fc.constant('revoke' as const), device: fc.nat({ max: devices.length - 1 }) }),
+    fc.record({ kind: fc.constant('accountRole' as const), device: fc.nat({ max: devices.length - 1 }), role: fc.constantFrom<AuthorityRole | null>(null, 'reader', 'writer') }),
   )
   const CAPS: Record<AuthorityRole, string[]> = {
     reader: ['read'], writer: ['read', 'write'], 'key-courier': ['read', 'write', 'deliver_keys'],
@@ -210,6 +213,7 @@ describe('open roles and organization group rules (Layer 3)', () => {
       for (const s of steps) {
         if (s.kind === 'open') expect(submit(owner, [{ relation: 'open_roles', roles: [...s.roles].sort() }])).toBe(true)
         else if (s.kind === 'rule') expect(submit(owner, [{ relation: 'org_group_role', group: GROUPS[s.group]!, role: s.role }])).toBe(true)
+        else if (s.kind === 'accountRole') expect(submit(owner, [{ relation: 'account_role', accountId: `mail:d${s.device}`, role: s.role }])).toBe(true)
         else if (s.kind === 'revoke') submit(owner, [{ relation: 'revoke_device', principalHex: devices[s.device]!.publicKeyHex }])
         else if (s.kind === 'openJoin') {
           const open = regs.openRoles.includes(s.role) && !regs.revoked.has(devices[s.device]!.publicKeyHex)

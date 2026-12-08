@@ -185,7 +185,12 @@ export type AuthorityAssertion =
   /** Remove a device (itself, or with `admit`; `admin` to remove an owner or admin). */
   | { readonly relation: 'revoke_device'; readonly principalHex: string }
   /** Set the role a self-admitting account receives. */
-  | { readonly relation: 'account_role'; readonly accountId: string; readonly role: AuthorityRole }
+  /**
+   * Give an account a role for every device it signs in with, or take it away (`role: null`). An
+   * account's devices then hold what their other sources give them (delegation, org groups, the
+   * default join role).
+   */
+  | { readonly relation: 'account_role'; readonly accountId: string; readonly role: AuthorityRole | null }
   /** Self-admission by the signing device, carrying an issuer's join attestation. */
   | {
       readonly relation: 'join'
@@ -561,7 +566,7 @@ function assertionToPart(a: AuthorityAssertion): FactPart {
     case 'revoke_device':
       return { kind: 'assertion', relation: 'revoke_device', tuple: [a.principalHex] }
     case 'account_role':
-      return { kind: 'assertion', relation: 'account_role', tuple: [a.accountId, a.role] }
+      return { kind: 'assertion', relation: 'account_role', tuple: [a.accountId, a.role ?? ''] }
     case 'join':
       return {
         kind: 'assertion',
@@ -729,8 +734,8 @@ export function partToAssertion(part: FactPart): AuthorityAssertion | null {
       if (t.length !== 1 || !isStr(t[0])) return null
       return { relation: 'revoke_device', principalHex: t[0] }
     case 'account_role':
-      if (t.length !== 2 || !isStr(t[0]) || !isRole(t[1])) return null
-      return { relation: 'account_role', accountId: t[0], role: t[1] }
+      if (t.length !== 2 || !isStr(t[0]) || (t[1] !== '' && !isRole(t[1]))) return null
+      return { relation: 'account_role', accountId: t[0], role: t[1] === '' ? null : t[1] }
     case 'join': {
       if (t.length !== 6 || !isStr(t[0]) || !isStr(t[1]) || !isInt(t[2]) || !isInt(t[3]) || !isStr(t[4]) || typeof t[5] !== 'string') return null
       const groups = t[5] === '' ? [] : t[5].split(',')
@@ -2325,9 +2330,10 @@ export function applyAuthorityFact(
           if (a.accountId === genesis.creatorAccountId && existingRole === 'owner' && a.role !== 'owner' && author !== genesis.creatorPublicKeyHex) {
             return reject('AUTHORITY_UNAUTHORIZED', 'only the creator changes the creator account role')
           }
-          const need = (STRONG_ROLES.has(a.role) || (existingRole !== undefined && STRONG_ROLES.has(existingRole))) ? 'admin' : 'admit'
-          if (!has(need)) return reject('AUTHORITY_UNAUTHORIZED', `giving an account the ${a.role} role needs ${need}`)
-          next.accountRoles.set(a.accountId, a.role)
+          const need = ((a.role !== null && STRONG_ROLES.has(a.role)) || (existingRole !== undefined && STRONG_ROLES.has(existingRole))) ? 'admin' : 'admit'
+          if (!has(need)) return reject('AUTHORITY_UNAUTHORIZED', `${a.role === null ? 'taking an account role away' : `giving an account the ${a.role} role`} needs ${need}`)
+          if (a.role === null) next.accountRoles.delete(a.accountId)
+          else next.accountRoles.set(a.accountId, a.role)
           break
         }
         case 'join': {

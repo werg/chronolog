@@ -755,6 +755,12 @@ describe('open roles, organization groups and join requests', () => {
     expect(s.can(stranger, 'write')).toBe(true)
     expect(s.submit(admin, [{ relation: 'account_role', accountId: 'acct:stranger', role: 'reader' }]).ok).toBe(true)
     expect([s.can(stranger, 'read'), s.can(stranger, 'write')]).toEqual([true, false])
+    // Taking the account role away leaves the device what its other sources give: none here
+    expect(s.submit(admin, [{ relation: 'account_role', accountId: 'acct:stranger', role: null }]).ok).toBe(true)
+    expect(s.regs().accountRoles.has('acct:stranger')).toBe(false)
+    expect(effectiveRole(s.regs(), s.genesis, stranger.publicKeyHex)).toBe(null)
+    expect(s.can(stranger, 'read')).toBe(false)
+    expect(s.submit(admin, [{ relation: 'account_role', accountId: 'acct:stranger', role: 'reader' }]).ok).toBe(true)
     // A device that would inherit admin needs an owner's approval, as admitting an admin does
     expect(s.submit(s.owner, [{ relation: 'account_role', accountId: 'acct:boss', role: 'admin' }]).ok).toBe(true)
     expect(s.submit(s.owner, [{ relation: 'admission_mode', mode: 'approval' }, { relation: 'approval_scope', scope: 'every' }]).ok).toBe(true)
@@ -763,6 +769,11 @@ describe('open roles, organization groups and join requests', () => {
     expect(s.submit(admin, [{ relation: 'approve_join', principalHex: boss.publicKeyHex }])).toMatchObject({ ok: false, code: 'AUTHORITY_UNAUTHORIZED' })
     expect(s.submit(s.owner, [{ relation: 'approve_join', principalHex: boss.publicKeyHex }]).ok).toBe(true)
     expect(effectiveRole(s.regs(), s.genesis, boss.publicKeyHex)).toBe('admin')
+    // Only an owner takes an admin account role away; the device keeps no role from it
+    expect(s.submit(admin, [{ relation: 'account_role', accountId: 'acct:boss', role: null }])).toMatchObject({ ok: false, code: 'AUTHORITY_UNAUTHORIZED' })
+    expect(s.submit(s.owner, [{ relation: 'account_role', accountId: 'acct:boss', role: null }]).ok).toBe(true)
+    expect(effectiveRole(s.regs(), s.genesis, boss.publicKeyHex)).toBe(null)
+    expect(s.submit(s.owner, [{ relation: 'account_role', accountId: 'acct:boss', role: 'admin' }]).ok).toBe(true)
 
     // Setting a default again gives it back; the registers and the rules agree throughout
     expect(s.submit(s.owner, [{ relation: 'default_join_role', role: 'reader' }]).ok).toBe(true)
