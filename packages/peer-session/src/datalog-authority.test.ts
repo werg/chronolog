@@ -147,6 +147,20 @@ describe('authority as sequenced signed facts', () => {
     expect(join(phone, 'acct:bob', 3_000, 3_000).ok).toBe(false)
   })
 
+  it('takes an attestation from an issuer whose clock runs a little ahead, and until the expiry its issuer set', () => {
+    const { can, join } = setup()
+    const early = createLogIdentity()
+    const late = createLogIdentity()
+    const future = createLogIdentity()
+    // Issued 10 s "after" the log's clock: within the skew
+    expect(join(early, 'acct:bob', 20_000, 10_000).ok).toBe(true)
+    expect(can(early, 'write', 10_000)).toBe(true)
+    // Used 59 s after issue: still before its expiry (one minute here)
+    expect(join(late, 'acct:bob', 1_000, 60_000).ok).toBe(true)
+    // Issued further ahead than the skew allows
+    expect(join(future, 'acct:bob', 1_000_000, 10_000).ok).toBe(false)
+  })
+
   it('takes open joins only with open roles', () => {
     const { submit, can } = setup({ admissionPreset: 'openAdmission' })
     const visitor = createLogIdentity()

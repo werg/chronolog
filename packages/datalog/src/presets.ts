@@ -78,7 +78,8 @@ role_capability("key-courier", "deliver_keys");
 role_capability("writer", "write");
 role_capability("reader", "read");
 
-// 1. Self-admission with statement.time freshness (sequenced clock required). A log whose
+// 1. Self-admission while the attestation is valid by the sequenced clock: from its issue time
+// (an issuer's clock may run up to max_attestation_skew ahead) until the expiry its issuer set. A log whose
 // admission mode is "approval" admits no device on its attestation alone: the attested device
 // becomes a join request an admitter approves.
 self_admitted(Device, Account) :-
@@ -94,9 +95,8 @@ join_requestable(Device, Account) :-
   config("max_attestation_skew", MaxSkew),
   trusted_issuer(Issuer),
   attests(Issuer, Payload),
-  IssuedAt <= Now,
+  IssuedAt - MaxSkew <= Now,
   Now <= Expires,
-  Now - IssuedAt <= MaxSkew,
   not revoked_device(Device).
 
 // A join accepted at its sequenced position stays admitted after its attestation expires.

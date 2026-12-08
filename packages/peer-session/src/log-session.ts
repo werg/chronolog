@@ -5462,6 +5462,11 @@ export class LogSession {
     return this.#now() + this.#skewMs
   }
 
+  /** This device's clock corrected to the service's (learned at boot and on stale requests). */
+  serviceNowMs(): number {
+    return this.#hostNow()
+  }
+
   /**
    * Run a call that signs requests in the service's time. A device whose clock is off signs
    * requests the service finds stale: then take the service's time once and run it again (it signs

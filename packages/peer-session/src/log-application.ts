@@ -589,7 +589,8 @@ export class LogApplicationSession {
       throw Object.assign(new Error(`GROUP_NOT_HELD:${first.topic}`), { code: 'GROUP_NOT_HELD' })
     }
     const commandOf = commandOfUpdate
-    const authorTimeMs = submission.authorTimeMs ?? Date.now()
+    // In the service's time, so writes from devices with wrong clocks still order as they happened
+    const authorTimeMs = submission.authorTimeMs ?? this.session.serviceNowMs()
     const authored = await this.session.authorCommand({
       domain,
       topic: first.topic,
@@ -1074,7 +1075,8 @@ export class LogApplicationSession {
     const publicKeyHex = bytesToHex(key.publicKey())
     key.destroy()
     const maxUses = params.maxUses ?? 1
-    const expiresAtMs = params.expiresAtMs ?? Date.now() + 7 * 24 * 60 * 60 * 1000
+    // The service judges expiry by its clock: a week by that clock, whatever this device's says
+    const expiresAtMs = params.expiresAtMs ?? this.session.serviceNowMs() + 7 * 24 * 60 * 60 * 1000
     await this.#authority([{ relation: 'invite', publicKeyHex, role: params.role, maxUses, expiresAtMs }])
     return { inviteId: inviteIdOf(publicKeyHex), token: bytesToHex(seed), role: params.role, maxUses, expiresAtMs }
   }
