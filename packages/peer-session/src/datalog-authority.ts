@@ -30,6 +30,7 @@ import {
   verifyStatementSignature,
 } from '@chronolog/kernel'
 import type { DomainSettlementStatement, FactPart, SignedFact } from '@chronolog/kernel'
+import { prollyTreeRoot } from '@chronolog/prolly'
 
 export const AUTHORITY_DOMAIN = 'authority' as const
 
@@ -254,7 +255,19 @@ export type AuthorityAssertion =
       readonly statement: DomainSettlementStatement
       /** The source log's sequencer takeovers since the import's sequencer, oldest first. */
       readonly takeovers?: readonly SequencerTakeover[]
+      /**
+       * The whole cut of a `chronolog-delegation-view/v1` view (`delegationViewEntries`): its root
+       * must be the cut's view root. An import a `delegate` rule names advances only with them.
+       */
+      readonly grants?: readonly DelegationGrant[]
     }
+  /**
+   * Let the current cut of import `alias` (a delegation view, imported with its grants) give roles
+   * on this log (needs `admin`): each device it lists holds its listed role, at most `maxRole`,
+   * while it stays listed and this log has not removed it. `maxStalenessMs` lapses the delegation
+   * while the cut's source time is older than that at authority time. `null` removes the rule.
+   */
+  | { readonly relation: 'delegate'; readonly alias: string; readonly maxRole: DelegableRole | null; readonly maxStalenessMs?: number }
   /**
    * Bind `topic` in `domain` to a pinned program (needs `bind`; refused once `bind` on the topic is
    * sealed). `module` is a content address (`cas:sha256-<hex>`) resolved against `imports`;
@@ -540,8 +553,11 @@ function assertionToPart(a: AuthorityAssertion): FactPart {
           a.sourceGenesis === undefined ? '' : bytesToHex(encodeKernelCbor(a.sourceGenesis)),
           bytesToHex(encodeKernelCbor(a.statement)),
           a.takeovers === undefined || a.takeovers.length === 0 ? '' : bytesToHex(encodeKernelCbor(a.takeovers)),
+          ...(a.grants !== undefined ? [bytesToHex(encodeKernelCbor(canonicalGrants(a.grants).map(grantToCbor)))] : []),
         ],
       }
+    case 'delegate':
+      return { kind: 'assertion', relation: 'delegate', tuple: [a.alias, a.maxRole ?? '', ...(a.maxStalenessMs !== undefined ? [a.maxStalenessMs] : [])] }
     case 'bind':
       return {
         kind: 'assertion',
@@ -701,12 +717,15 @@ export function partToAssertion(part: FactPart): AuthorityAssertion | null {
       if (t.length !== 3 || !isStr(t[0]) || !isInt(t[1]) || !isStr(t[2])) return null
       return { relation: 'group_pseudonyms', group: t[0], epoch: t[1], pseudonyms: splitPseudonyms(t[2]) }
     case 'import':
-      if (t.length !== 6 || !isStr(t[0]) || !isStr(t[1]) || !isStr(t[2]) || typeof t[3] !== 'string' || !isStr(t[4]) || typeof t[5] !== 'string') return null
+      if ((t.length !== 6 && t.length !== 7) || !isStr(t[0]) || !isStr(t[1]) || !isStr(t[2]) || typeof t[3] !== 'string' || !isStr(t[4]) || typeof t[5] !== 'string') return null
+      if (t.length === 7 && typeof t[6] !== 'string') return null
       try {
         const statement = decodeKernelCbor(hexToBytes(t[4])) as DomainSettlementStatement
         const sourceGenesis = t[3] === '' ? undefined : (decodeKernelCbor(hexToBytes(t[3])) as SourceGenesis)
         const takeovers = t[5] === '' ? undefined : (decodeKernelCbor(hexToBytes(t[5])) as SequencerTakeover[])
         if (takeovers !== undefined && !Array.isArray(takeovers)) return null
+        const grants = t.length === 7 ? grantsFromCbor(decodeKernelCbor(hexToBytes(t[6] as string))) : undefined
+        if (grants === null) return null
         return {
           relation: 'import',
           alias: t[0],
@@ -715,10 +734,15 @@ export function partToAssertion(part: FactPart): AuthorityAssertion | null {
           ...(sourceGenesis !== undefined ? { sourceGenesis } : {}),
           statement,
           ...(takeovers !== undefined ? { takeovers } : {}),
+          ...(grants !== undefined ? { grants } : {}),
         }
       } catch {
         return null
       }
+    case 'delegate':
+      if ((t.length !== 2 && t.length !== 3) || !isStr(t[0]) || !(t[1] === '' || isDelegableRole(t[1]))) return null
+      if (t.length === 3 && (!isInt(t[2]) || t[2] < 1)) return null
+      return { relation: 'delegate', alias: t[0], maxRole: t[1] === '' ? null : t[1], ...(t.length === 3 ? { maxStalenessMs: t[2] as number } : {}) }
     case 'bind': {
       if (t.length !== 5 || !isStr(t[0]) || !isStr(t[1]) || !isStr(t[2]) || !MODULE_REF.test(t[2]) || !isStr(t[3]) || !isStr(t[4])) return null
       try {
@@ -921,6 +945,205 @@ export interface ImportRegister {
   readonly height: number
   readonly statementHash: string
   readonly root: string
+  /** A delegation view's grants at the cut, by device (imported with its `grants`). */
+  readonly grants?: ReadonlyMap<string, DelegationGrant>
+  /** The cut statement's source time, for a delegation's `maxStalenessMs` (with `grants`). */
+  readonly cutTimeMs?: number
+}
+
+// ---------------------------------------------------------------------------
+// Delegation views: one log's authority gives roles to devices another log lists
+// ---------------------------------------------------------------------------
+
+/** The roles a delegation gives: every role but `owner`. */
+export type DelegableRole = Exclude<AuthorityRole, 'owner'>
+const isDelegableRole = (v: unknown): v is DelegableRole => isRole(v) && v !== 'owner'
+
+/**
+ * `chronolog-delegation-view/v1`: an exported lookup view (`publishExportedView`, `order-keyed`)
+ * listing who holds a role. An entry is keyed `account:<accountId>` (an account: its devices that
+ * joined the target with the host's sign-in attestation for it) or by a device public key in
+ * lowercase hex (a device keeping one key across logs: a native app, an agent); its value is the
+ * canonical CBOR map `{ role, expiresAtMs? }`. `delegationViewEntries` builds them; a target imports
+ * a whole cut (`import` with `grants`) and recomputes its root, so its roles never rest on anything
+ * but the source sequencer's signature.
+ */
+export const DELEGATION_VIEW_FORMAT = 'chronolog-delegation-view/v1' as const
+/** Entries one delegation view holds at most (the whole cut travels in the importing fact). */
+export const MAX_DELEGATION_GRANTS = 256
+/** Delegations (`delegate` rules) a log keeps at most. */
+export const MAX_DELEGATIONS = 16
+const ACCOUNT_KEY = 'account:'
+
+/**
+ * One entry of a delegation view: an account (the primary form) or one device key. `expiresAtMs` is
+ * compared with the target's authority time.
+ */
+export type DelegationGrant =
+  | { readonly accountId: string; readonly deviceHex?: undefined; readonly role: DelegableRole; readonly expiresAtMs?: number }
+  | { readonly deviceHex: string; readonly accountId?: undefined; readonly role: DelegableRole; readonly expiresAtMs?: number }
+
+/** A `delegate` rule: the import's grants give roles up to `maxRole`. */
+export interface DelegationRegister {
+  readonly maxRole: DelegableRole
+  readonly maxStalenessMs?: number
+}
+
+/** A grant's view key: `account:<id>`, or the device key. */
+export function delegationGrantKey(g: DelegationGrant): string {
+  return g.accountId !== undefined ? `${ACCOUNT_KEY}${g.accountId}` : g.deviceHex
+}
+
+const DEVICE_HEX = /^[0-9a-f]{3904}$/u
+const validGrant = (g: DelegationGrant): boolean =>
+  typeof g === 'object' && g !== null && isDelegableRole(g.role) &&
+  (g.accountId !== undefined
+    ? g.deviceHex === undefined && typeof g.accountId === 'string' && g.accountId.length > 0 && g.accountId.length <= 256
+    : typeof g.deviceHex === 'string' && DEVICE_HEX.test(g.deviceHex)) &&
+  (g.expiresAtMs === undefined || (isInt(g.expiresAtMs) && g.expiresAtMs >= 0))
+
+const grantOf = (key: string, role: DelegableRole, expiresAtMs: number | undefined): DelegationGrant => ({
+  ...(key.startsWith(ACCOUNT_KEY) ? { accountId: key.slice(ACCOUNT_KEY.length) } : { deviceHex: key }),
+  role,
+  ...(expiresAtMs !== undefined ? { expiresAtMs } : {}),
+})
+
+/** Grants sorted by key, checked: distinct, well formed, at most `MAX_DELEGATION_GRANTS`. Throws otherwise. */
+function canonicalGrants(grants: readonly DelegationGrant[]): DelegationGrant[] {
+  if (grants.length > MAX_DELEGATION_GRANTS) throw new Error(`AUTHORITY_MALFORMED: a delegation view holds at most ${MAX_DELEGATION_GRANTS} entries`)
+  const keyed = grants.map(g => {
+    if (!validGrant(g)) throw new Error('AUTHORITY_MALFORMED: a delegation grant names an account or an ML-DSA-65 device key, and a role other than owner')
+    return [delegationGrantKey(g), g] as const
+  }).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+  return keyed.map(([key, g], i) => {
+    if (i > 0 && keyed[i - 1]![0] === key) throw new Error('AUTHORITY_MALFORMED: a delegation view lists each account and device once')
+    return grantOf(key, g.role, g.expiresAtMs)
+  })
+}
+
+// In a fact a device key travels as bytes (half the size of its hex), an account as `account:<id>`
+const grantToCbor = (g: DelegationGrant): unknown[] => [g.deviceHex !== undefined ? hexToBytes(g.deviceHex) : delegationGrantKey(g), g.role, g.expiresAtMs ?? null]
+
+function grantsFromCbor(raw: unknown): DelegationGrant[] | null {
+  if (!Array.isArray(raw) || raw.length > MAX_DELEGATION_GRANTS) return null
+  const out: DelegationGrant[] = []
+  let last: string | null = null
+  for (const item of raw as unknown[]) {
+    if (!Array.isArray(item) || item.length !== 3) return null
+    const [rawKey, role, expiresAtMs] = item as [unknown, unknown, unknown]
+    const key = rawKey instanceof Uint8Array ? bytesToHex(rawKey) : typeof rawKey === 'string' && rawKey.startsWith(ACCOUNT_KEY) ? rawKey : null
+    if (key === null || !isDelegableRole(role) || !(expiresAtMs === null || isInt(expiresAtMs))) return null
+    const g = grantOf(key, role, expiresAtMs ?? undefined)
+    // Canonical: valid and strictly ascending by key
+    if (!validGrant(g) || (last !== null && last >= key)) return null
+    last = key
+    out.push(g)
+  }
+  return out
+}
+
+/** The entries of a `chronolog-delegation-view/v1` view, for `publishExportedView` (with `keyMode: 'order-keyed'`). */
+export function delegationViewEntries(grants: readonly DelegationGrant[]): [string, Uint8Array][] {
+  return canonicalGrants(grants).map(g => [
+    delegationGrantKey(g),
+    encodeKernelCbor({ role: g.role, ...(g.expiresAtMs !== undefined ? { expiresAtMs: g.expiresAtMs } : {}) }),
+  ])
+}
+
+/** The view root a delegation view of `grants` published as `viewName` has. */
+export function delegationViewRoot(viewName: string, grants: readonly DelegationGrant[]): string {
+  return prollyTreeRoot(delegationViewEntries(grants).map(([k, v]) => ({ key: utf8(k), value: v })), { keyMode: 'order-keyed', domain: `export:${viewName}` })
+}
+
+/** The grants of a delegation view's entries (as an exported view's cut lists them); throws when they are not one. */
+export function parseDelegationViewEntries(entries: Iterable<{ readonly key: Uint8Array | string; readonly value: Uint8Array }>): DelegationGrant[] {
+  const list = [...entries].map(({ key, value }) => ({ key: typeof key === 'string' ? key : new TextDecoder().decode(key), value }))
+  const grants: DelegationGrant[] = []
+  for (const { key, value } of list) {
+    let v: unknown
+    try {
+      v = decodeKernelCbor(value)
+    } catch {
+      throw new Error(`DELEGATION_VIEW_INVALID: the value for ${key.slice(0, 24)} is not CBOR`)
+    }
+    const r = (v ?? {}) as { role?: unknown; expiresAtMs?: unknown }
+    grants.push(grantOf(key, r.role as DelegableRole, r.expiresAtMs as number | undefined))
+  }
+  const canonical = canonicalGrants(grants)
+  // Values must be the canonical encoding, or the root a target recomputes would differ
+  const encoded = new Map(delegationViewEntries(canonical))
+  for (const { key, value } of list) {
+    if (bytesToHex(encoded.get(key)!) !== bytesToHex(value)) throw new Error(`DELEGATION_VIEW_INVALID: the value for ${key.slice(0, 24)} is not canonical`)
+  }
+  return canonical
+}
+
+/** The account a device signed in as on this log (an attested join, or a join a delegation let in). */
+const joinedAccountOf = (regs: AuthorityRegistersRecord, principalHex: string): string | undefined =>
+  regs.settledJoins.get(principalHex) ?? regs.delegatedJoins?.get(principalHex)
+
+/**
+ * The role delegations give `principalHex` (null if none): the strongest of the grants for its
+ * device key and for the account it joined as, in the current cuts of delegated imports, each
+ * capped at its delegation's `maxRole`. A device this log removed holds none, whatever the source lists.
+ */
+export function delegatedRole(regs: AuthorityRegistersRecord, principalHex: string): AuthorityRole | null {
+  if (regs.delegations === undefined || regs.delegations.size === 0 || regs.revoked.has(principalHex)) return null
+  const account = joinedAccountOf(regs, principalHex)
+  let best: AuthorityRole | null = null
+  for (const [alias, d] of regs.delegations) {
+    const grants = regs.imports.get(alias)?.grants
+    if (grants === undefined) continue
+    for (const g of [grants.get(principalHex), account !== undefined ? grants.get(`${ACCOUNT_KEY}${account}`) : undefined]) {
+      if (g !== undefined) best = strongerRole(best, ROLE_ORDER[g.role] <= ROLE_ORDER[d.maxRole] ? g.role : d.maxRole)
+    }
+  }
+  return best
+}
+
+/** The role delegations give devices that sign in as `accountId` (null if none). */
+export function delegatedAccountRole(regs: AuthorityRegistersRecord, accountId: string): AuthorityRole | null {
+  let best: AuthorityRole | null = null
+  for (const [alias, d] of regs.delegations ?? []) {
+    const g = regs.imports.get(alias)?.grants?.get(`${ACCOUNT_KEY}${accountId}`)
+    if (g !== undefined) best = strongerRole(best, ROLE_ORDER[g.role] <= ROLE_ORDER[d.maxRole] ? g.role : d.maxRole)
+  }
+  return best
+}
+
+/** Devices a delegation may give a role: listed device keys, and devices that joined as an account. */
+function delegatedDevices(regs: AuthorityRegistersRecord): Set<string> {
+  const out = new Set<string>()
+  if (regs.delegations === undefined || regs.delegations.size === 0) return out
+  let accounts = false
+  for (const alias of regs.delegations.keys()) {
+    for (const key of regs.imports.get(alias)?.grants?.keys() ?? []) {
+      if (key.startsWith(ACCOUNT_KEY)) accounts = true
+      else out.add(key)
+    }
+  }
+  if (accounts) {
+    for (const device of regs.settledJoins.keys()) out.add(device)
+    for (const device of regs.delegatedJoins?.keys() ?? []) out.add(device)
+  }
+  return out
+}
+
+/**
+ * Delegated imports whose grants lapsed at authority time `nowMs`: a grant past its `expiresAtMs`,
+ * or every grant of a delegation whose cut is older than its `maxStalenessMs`. Returns the imports
+ * as they stand without them.
+ */
+function lapsedImports(regs: AuthorityRegistersRecord, nowMs: number): [string, ImportRegister][] {
+  const out: [string, ImportRegister][] = []
+  for (const [alias, d] of regs.delegations ?? []) {
+    const imp = regs.imports.get(alias)
+    if (imp?.grants === undefined || imp.grants.size === 0) continue
+    const stale = d.maxStalenessMs !== undefined && nowMs - (imp.cutTimeMs ?? 0) > d.maxStalenessMs
+    const kept = stale ? [] : [...imp.grants].filter(([, g]) => g.expiresAtMs === undefined || nowMs <= g.expiresAtMs)
+    if (kept.length !== imp.grants.size) out.push([alias, { ...imp, grants: new Map(kept) }])
+  }
+  return out
 }
 
 /**
@@ -1206,6 +1429,13 @@ export interface AuthorityRegistersRecord {
   readonly quorum?: QuorumConfig | null
   /** Pending governance proposals by id. */
   readonly proposals?: ReadonlyMap<string, ProposalRegister>
+  /** Delegation rules (`delegate`) by import alias. */
+  readonly delegations?: ReadonlyMap<string, DelegationRegister>
+  /**
+   * Devices whose attested join a delegation let in past approval, with their account: they hold a
+   * role only while a delegation lists the account (or their key).
+   */
+  readonly delegatedJoins?: ReadonlyMap<string, string>
 }
 
 /**
@@ -1326,11 +1556,12 @@ function canonicalBranchPolicy(policy: BranchPolicy): BranchPolicy {
   return parsed
 }
 
-/** The role a member holds: admitted, joined openly, or self-admitted for its account. */
+/** The role a member holds: admitted, joined openly, self-admitted for its account, or delegated (the strongest). */
 export function effectiveRole(regs: AuthorityRegistersRecord, genesis: Pick<AuthorityGenesis, 'defaultSelfAdmitRole'>, principalHex: string): AuthorityRole | null {
+  const delegated = delegatedRole(regs, principalHex)
   const direct = regs.roles.get(principalHex)
-  if (direct !== undefined) return direct
-  let best = openJoinRole(regs, principalHex)
+  if (direct !== undefined) return strongerRole(direct, delegated)
+  let best = strongerRole(openJoinRole(regs, principalHex), delegated)
   const account = regs.settledJoins.get(principalHex)
   if (account !== undefined) {
     const role = regs.accountRoles.get(account)
@@ -1360,11 +1591,17 @@ export function orgGroupRole(regs: AuthorityRegistersRecord, principalHex: strin
   return best
 }
 
+/** Every device the registers may give a capability: admitted, joined (openly, attested, or through a delegation), or listed by a delegation. */
+export function authorityPrincipals(regs: AuthorityRegistersRecord): Set<string> {
+  return new Set([...regs.roles.keys(), ...regs.openJoins.keys(), ...regs.settledJoins.keys(), ...delegatedDevices(regs)])
+}
+
 function membersOf(regs: AuthorityRegistersRecord): Set<string> {
-  return new Set([...regs.roles.keys(), ...regs.openJoins.keys(), ...regs.settledJoins.keys()].filter(p => isMemberOf(regs, p)))
+  return new Set([...authorityPrincipals(regs)].filter(p => isMemberOf(regs, p)))
 }
 const isMemberOf = (regs: AuthorityRegistersRecord, principalHex: string): boolean =>
-  !regs.revoked.has(principalHex) && (regs.roles.has(principalHex) || openJoinRole(regs, principalHex) !== null || regs.settledJoins.has(principalHex))
+  !regs.revoked.has(principalHex) &&
+  (regs.roles.has(principalHex) || openJoinRole(regs, principalHex) !== null || regs.settledJoins.has(principalHex) || delegatedRole(regs, principalHex) !== null)
 
 /** Whether `group`'s policy admits a member (a group without a policy admits every member). */
 /** Whether the log grants `account` anything by name: an account role, or a key group policy naming it. */
@@ -1522,6 +1759,10 @@ export class AuthorityRegisters {
   quorum: QuorumConfig | null = null
   /** Pending governance proposals by id, oldest first. */
   readonly proposals = new Map<string, ProposalRegister>()
+  /** Delegation rules (`delegate`) by import alias. */
+  readonly delegations = new Map<string, DelegationRegister>()
+  /** Devices a delegation let in past approval, with the account they signed in as. */
+  readonly delegatedJoins = new Map<string, string>()
 
   isSealed(action: string, resource: string): boolean {
     return this.seals.has(`${action}:${resource}`)
@@ -1570,6 +1811,8 @@ export class AuthorityRegisters {
     for (const [k, v] of this.joinGroups) r.joinGroups.set(k, v)
     r.quorum = this.quorum
     for (const [k, v] of this.proposals) r.proposals.set(k, v)
+    for (const [k, v] of this.delegations) r.delegations.set(k, v)
+    for (const [k, v] of this.delegatedJoins) r.delegatedJoins.set(k, v)
     return r
   }
 
@@ -1605,6 +1848,8 @@ export class AuthorityRegisters {
       // Left out while unset, so a log without a quorum commits the registers it always did
       ...(this.quorum !== null ? { quorum: this.quorum } : {}),
       ...(this.proposals.size > 0 ? { proposals: this.proposals } : {}),
+      ...(this.delegations.size > 0 ? { delegations: this.delegations } : {}),
+      ...(this.delegatedJoins.size > 0 ? { delegatedJoins: this.delegatedJoins } : {}),
     }
   }
 
@@ -1638,6 +1883,8 @@ export class AuthorityRegisters {
     for (const [k, v] of record.joinGroups ?? []) r.joinGroups.set(k, v)
     r.quorum = record.quorum ?? null
     for (const [k, v] of record.proposals ?? []) r.proposals.set(k, v)
+    for (const [k, v] of record.delegations ?? []) r.delegations.set(k, v)
+    for (const [k, v] of record.delegatedJoins ?? []) r.delegatedJoins.set(k, v)
     return r
   }
 
@@ -1701,6 +1948,11 @@ function evaluateAuthorityOnce(
   // Roles the log's organization group rules give self-admitted devices are direct roles too
   for (const device of regs.joinGroups.keys()) {
     const role = regs.settledJoins.has(device) ? orgGroupRole(regs, device) : null
+    if (role !== null) admitted.push([vString(device), vString(role)])
+  }
+  // Roles delegations give are direct roles too, in either preset
+  for (const device of delegatedDevices(regs)) {
+    const role = delegatedRole(regs, device)
     if (role !== null) admitted.push([vString(device), vString(role)])
   }
   const revoked: DatalogTuple[] = [...regs.revoked].map(d => [vString(d)])
@@ -1832,12 +2084,17 @@ export function applyAuthorityFact(
 
   const author = bytesToHex(fact.author)
   const logId = vString(genesis.logId)
-  const has = (action: string): boolean => current.queryCan(vString(author), vString(action), logId).allowed
+  // Delegated grants that lapsed by now (expired, or a stale cut) are gone before the fact is judged
+  const lapsed = lapsedImports(regs, nowMs)
+  const base = lapsed.length === 0 ? regs : regs.clone()
+  for (const [alias, imp] of lapsed) base.imports.set(alias, imp)
+  const before = lapsed.length === 0 ? current : evaluateAuthority(genesis, base, nowMs)
+  const has = (action: string): boolean => before.queryCan(vString(author), vString(action), logId).allowed
   const isStrong = (principalHex: string): boolean =>
-    current.queryCan(vString(principalHex), vString('admin'), logId).allowed ||
-    current.queryCan(vString(principalHex), vString('admit'), logId).allowed
+    before.queryCan(vString(principalHex), vString('admin'), logId).allowed ||
+    before.queryCan(vString(principalHex), vString('admit'), logId).allowed
 
-  const next = regs.clone()
+  const next = base.clone()
   // Key groups this fact starts an epoch of (their keys go only to members entitled now)
   const rotated = new Set<string>()
   let pendingJoin: PendingJoin | undefined
@@ -1881,6 +2138,7 @@ export function applyAuthorityFact(
           next.openJoins.delete(a.principalHex)
           next.joinGroups.delete(a.principalHex)
           next.joinRequests.delete(a.principalHex)
+          next.delegatedJoins.delete(a.principalHex)
           break
         }
         case 'admission_mode': {
@@ -2013,6 +2271,10 @@ export function applyAuthorityFact(
           const declared = next.imports.get(a.alias)
           const relay =
             declared !== undefined && declared.sourceLogId === a.sourceLogId && declared.viewName === a.viewName
+          const delegated = next.delegations.has(a.alias)
+          // Who a delegation's source is decides who holds roles here: changing it is the delegation's (admin) business
+          if (delegated && !relay) return reject('AUTHORITY_MALFORMED', `import ${a.alias} gives roles (delegate): remove its delegation before pointing it elsewhere`)
+          if (delegated && a.grants === undefined) return reject('AUTHORITY_MALFORMED', `import ${a.alias} gives roles (delegate): it advances only with its grants`)
           // The sequencer comes from a genesis that hashes to the source log id, never from a claim,
           // and moves on only through takeovers its clause authorises.
           let from: { readonly epoch: number; readonly sequencerHex: string }
@@ -2045,6 +2307,16 @@ export function applyAuthorityFact(
           if (!has(relay ? 'read' : 'bind')) {
             return reject('AUTHORITY_UNAUTHORIZED', relay ? 'relaying an import cut needs read' : 'declaring an import needs bind')
           }
+          let grants: DelegationGrant[] | undefined
+          if (a.grants !== undefined) {
+            // The whole cut, checked against the root the source sequencer signed
+            try {
+              grants = canonicalGrants(a.grants)
+              if (delegationViewRoot(a.viewName, grants) !== cut.root) return reject('AUTHORITY_MALFORMED', `the grants of import ${a.alias} are not the delegation view the cut commits to`)
+            } catch (err) {
+              return reject('AUTHORITY_MALFORMED', String(err instanceof Error ? err.message : err))
+            }
+          }
           next.imports.set(a.alias, {
             sourceLogId: a.sourceLogId,
             viewName: a.viewName,
@@ -2054,7 +2326,23 @@ export function applyAuthorityFact(
             height: cut.height,
             statementHash: cut.statementHash,
             root: cut.root,
+            ...(grants !== undefined ? { grants: new Map(grants.map(g => [delegationGrantKey(g), g])), cutTimeMs: a.statement.time } : {}),
           })
+          break
+        }
+        case 'delegate': {
+          if (!has('admin')) return reject('AUTHORITY_UNAUTHORIZED', 'delegating roles to another log needs admin')
+          if (a.maxRole === null) {
+            next.delegations.delete(a.alias)
+            break
+          }
+          if (next.imports.get(a.alias)?.grants === undefined) {
+            return reject('AUTHORITY_MALFORMED', `import ${a.alias} is not a delegation view imported with its grants`)
+          }
+          if (!next.delegations.has(a.alias) && next.delegations.size >= MAX_DELEGATIONS) {
+            return reject('AUTHORITY_MALFORMED', `a log keeps at most ${MAX_DELEGATIONS} delegations`)
+          }
+          next.delegations.set(a.alias, { maxRole: a.maxRole, ...(a.maxStalenessMs !== undefined ? { maxStalenessMs: a.maxStalenessMs } : {}) })
           break
         }
         case 'bind': {
@@ -2272,12 +2560,19 @@ export function applyAuthorityFact(
 
   if (pendingJoin !== undefined) {
     const decided = evaluateAuthority(genesis, next, nowMs, pendingJoin)
-    // A log that requires approval keeps a valid attested join as a request for an admitter
-    if (
+    const held =
       next.admissionMode === 'approval' &&
       !decided.contains('self_admitted', [vString(author), vString(pendingJoin.account)]) &&
       decided.contains('join_requestable', [vString(author), vString(pendingJoin.account)])
-    ) {
+    // An account a delegation lists skips approval as a named account does (not where approval holds
+    // every account back): the device holds a role only through the delegation, while it lists the account
+    if (held && next.approvalScope !== 'every' && boundInvite === undefined && delegatedAccountRole(next, pendingJoin.account) !== null) {
+      next.delegatedJoins.set(author, pendingJoin.account)
+      next.accounts.set(author, pendingJoin.account)
+      next.joinRequests.delete(author)
+      pendingJoin = undefined
+    } else if (held) {
+      // A log that requires approval keeps a valid attested join as a request for an admitter
       queueJoinRequest(next.joinRequests, author, {
         accountId: pendingJoin.account,
         requestedAtMs: nowMs,
@@ -2297,6 +2592,7 @@ export function applyAuthorityFact(
       )
     }
     next.settledJoins.set(author, pendingJoin.account)
+    next.delegatedJoins.delete(author)
     next.accounts.set(author, pendingJoin.account)
     if (pendingJoin.groups.length > 0) next.joinGroups.set(author, pendingJoin.groups)
     else next.joinGroups.delete(author)
@@ -2304,14 +2600,18 @@ export function applyAuthorityFact(
     if (boundInvite !== undefined && !next.roles.has(author)) next.roles.set(author, boundInvite.role)
   }
 
+  // Grants this fact brought in may have lapsed already
+  for (const [alias, imp] of lapsedImports(next, nowMs)) next.imports.set(alias, imp)
   const evaluation = evaluateAuthority(genesis, next, nowMs)
   if (openJoinRole !== undefined && !evaluation.contains('member_role', [vString(author), vString(openJoinRole)])) {
     return reject('AUTHORITY_OPEN_ROLE_REJECTED', `${openJoinRole} is not an open role, or the device was removed`)
   }
-  // A quorum its approvers cannot reach would lock governance for good
+  // A quorum its approvers cannot reach would lock governance for good. What other logs decide
+  // (delegated cuts this fact relays, grants that lapsed) is never this fact's to refuse: it is
+  // refused only for approvers its own assertions take away.
   if (next.quorum !== null) {
     const approvers = quorumApproverAccounts(next, genesis).size
-    if (approvers < next.quorum.threshold) {
+    if (approvers < next.quorum.threshold && (base.quorum !== next.quorum || approvers < sourcedApprovers(genesis, base, next))) {
       return reject('AUTHORITY_QUORUM_LOCKOUT', `the quorum needs ${next.quorum.threshold} approvers' accounts and this would leave ${approvers}`)
     }
   }
@@ -2328,6 +2628,19 @@ export function applyAuthorityFact(
     }
   }
   return { ok: true, registers: next, evaluation }
+}
+
+/**
+ * The fewest approver accounts the log had before a fact's own assertions: before it, or with only
+ * the delegated cuts it relays (what their sources decided) applied.
+ */
+function sourcedApprovers(genesis: AuthorityGenesis, base: AuthorityRegisters, next: AuthorityRegisters): number {
+  const sourced = base.clone()
+  for (const alias of base.delegations.keys()) {
+    const imp = next.imports.get(alias)
+    if (imp !== undefined) sourced.imports.set(alias, imp)
+  }
+  return Math.min(quorumApproverAccounts(base, genesis).size, quorumApproverAccounts(sourced, genesis).size)
 }
 
 /** Rebuild the registers from a log's authority facts in settled order, skipping rejected ones. */

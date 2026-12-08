@@ -882,6 +882,53 @@ describe('approval mode and the owner grant', () => {
   }, 120_000)
 })
 
+describe('delegation from a Home log', () => {
+  it('gives the devices a Home lists roles on a page log, and takes them back when it drops them', async () => {
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const person = createLogIdentity({ accountId: 'acct:ada' })
+    const domains = [{ domain: 'notes', label: 'public', isDefaultDomain: true, topics: ['notes'], order: 'arrival' as const }]
+    const homeGenesis = await createLog(host, { creator: person, domains })
+    const pageGenesis = await createLog(host, { creator: person, domains })
+    const open = (genesis: typeof homeGenesis, identity: ReturnType<typeof createLogIdentity>) =>
+      LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+    const home = await open(homeGenesis, person)
+    const page = await open(pageGenesis, person)
+    await home.sync()
+    await page.sync()
+
+    const agent = createLogIdentity()
+    await home.publishDelegationView([{ deviceHex: agent.publicKeyHex, role: 'writer' }, { accountId: 'acct:ada', role: 'admin' }])
+    expect(await page.importView({ alias: 'home', sourceHost: host, sourceLogId: homeGenesis.logId, viewName: 'delegation' })).toMatchObject({ grants: 2 })
+    await page.setDelegation('home', 'admin')
+    expect(page.delegations()).toMatchObject([{ alias: 'home', maxRole: 'admin', sourceLogId: homeGenesis.logId, viewName: 'delegation' }])
+
+    // The agent is a member on its listed key alone: no join, no approval
+    const onPage = await open(pageGenesis, agent)
+    await onPage.sync()
+    expect(onPage.isWriter()).toBe(true)
+    expect(onPage.isAdministrator()).toBe(false)
+    expect(page.members().find(m => m.principalHex === agent.publicKeyHex)).toMatchObject({ role: 'writer' })
+
+    // The Home drops the agent; following the delegation (any member may) takes its role away
+    await home.publishDelegationView([{ accountId: 'acct:ada', role: 'admin' }])
+    expect(await onPage.followDelegation('home', host)).toMatchObject({ grants: 1 })
+    await onPage.sync()
+    expect(onPage.isReader()).toBe(false)
+    await page.sync()
+    expect(page.members().some(m => m.principalHex === agent.publicKeyHex)).toBe(false)
+
+    // Push delivery drives it too: a subscribed page relays each new cut with its grants
+    await page.session.subscribeToForeignExport({ sourceHost: host, sourceLogId: homeGenesis.logId, sourceDomain: 'notes', viewName: 'delegation', localAlias: 'home' })
+    await home.publishDelegationView([{ deviceHex: agent.publicKeyHex, role: 'reader' }, { accountId: 'acct:ada', role: 'admin' }])
+    const pushed = await page.session.processForeignExportPush('home', new TextEncoder().encode(agent.publicKeyHex))
+    expect(pushed.keyIncluded).toBe(true)
+    await onPage.sync()
+    expect(onPage.isReader()).toBe(true)
+    expect(onPage.isWriter()).toBe(false)
+    for (const s of [home, page, onPage]) await s.close()
+  }, 120_000)
+})
+
 describe('a session served over a message port', () => {
   it('reads, writes, waits for settlement and follows changes from the other side', async () => {
     const { serveLogApplication, connectLogApplication } = await import('./log-owner.js')

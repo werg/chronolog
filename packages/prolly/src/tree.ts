@@ -7,6 +7,7 @@ import {
 import type { CasPartition, ContentAddressedStore } from '@chronolog/records'
 import {
   chunkItems,
+  computeCasHashPure,
   decodeProllyNodeCached,
   EMPTY_TREE_MERKLE_HASH,
   encodeProllyBranchNode,
@@ -318,6 +319,43 @@ export async function buildProllyTree(
   }
 
   return buildFromSortedEntries(store, sortedEntries, keyMode, domain, chunker, partition)
+}
+
+/**
+ * The root `buildProllyTree` would return for `entries`, computed in memory without a store
+ * (synchronously, so a deterministic rule can check that a small, fully disclosed entry set is the
+ * view a signed root commits to). Duplicate keys resolve last-write-wins, as there.
+ */
+export function prollyTreeRoot(entries: Iterable<ProllyEntry>, options: Omit<ProllyTreeOptions, 'partition'> = {}): string {
+  const keyMode: ProllyKeyMode = options.keyMode ?? 'hash-keyed'
+  const domain = validateDomain(options.domain)
+  const chunker = validateChunkerConfig(options.chunker)
+  const deduped = new Map<string, ProllyLeafEntry>()
+  for (const entry of entries) {
+    const storageKey = toStorageKey(entry.key, keyMode, domain)
+    deduped.set(bytesToHex(storageKey), { storageKey, valueHash: computeCasHashPure(entry.value, prollyValueLinks(entry.value)) })
+  }
+  const sorted = [...deduped.values()].sort((a, b) => compareBytes(a.storageKey, b.storageKey))
+  const root = (header: Omit<ProllyRootHeader, 'keyMode' | 'domain' | 'chunker'>): string => {
+    const { bytes, links } = encodeProllyRootHeader({ keyMode, domain, chunker, ...header })
+    return computeCasHashPure(bytes, links)
+  }
+  if (sorted.length === 0) return root({ count: 0, height: 0, merkleRoot: copyBytes(EMPTY_TREE_MERKLE_HASH), nodeCasHash: '' })
+  let level: ProllyBranchChild[] = chunkItems(sorted, e => e.storageKey, 0, chunker).map(group => {
+    const { bytes, links, merkleHash } = encodeProllyLeafNode(group)
+    return { maxKey: copyBytes(group[group.length - 1]!.storageKey), casHash: computeCasHashPure(bytes, links), merkleHash, count: group.length }
+  })
+  let height = 0
+  while (level.length > 1) {
+    height += 1
+    const at = height
+    level = chunkItems(level, n => n.maxKey, at, chunker).map(group => {
+      const { bytes, links, merkleHash, count } = encodeProllyBranchNode(at, group)
+      return { maxKey: copyBytes(group[group.length - 1]!.maxKey), casHash: computeCasHashPure(bytes, links), merkleHash, count }
+    })
+  }
+  const top = level[0]!
+  return root({ count: top.count, height, merkleRoot: top.merkleHash, nodeCasHash: top.casHash })
 }
 
 /** Look up the value CAS hash for `key` in O(log N) CAS reads, or `null` if absent. */

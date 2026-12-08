@@ -11,6 +11,7 @@ import { LOG_AUTHORITY_ACTIONS, LOG_CAPABILITY_WORDS } from '@chronolog/protocol
 import {
   AuthorityRegisters,
   applyAuthorityFact,
+  authorityPrincipals,
   evaluateAuthority,
   type AuthorityGenesis,
   type BindRegister,
@@ -163,7 +164,7 @@ export class LogAuthorityView {
     if (out !== undefined) return out
     const log = vString(this.#logId)
     const table: Record<string, string[]> = {}
-    const principals = new Set<string>([...at.registers.roles.keys(), ...at.registers.settledJoins.keys(), ...at.registers.openJoins.keys()])
+    const principals = authorityPrincipals(at.registers)
     for (const p of [...principals].sort()) {
       const caps: string[] = []
       for (const action of LOG_AUTHORITY_ACTIONS) {

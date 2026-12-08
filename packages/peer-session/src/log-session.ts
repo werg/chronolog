@@ -85,6 +85,7 @@ import {
   buildProllyTree,
   createEmptyProllyTree,
   proveProllyLookup,
+  rangeProllyEntries,
   verifyProllyProof,
 } from '@chronolog/prolly'
 import type { ProllyKeyMode, ProllyProof } from '@chronolog/prolly'
@@ -92,6 +93,7 @@ import { BYTES_STORE_CONDITIONAL_BATCH_LIMIT, ContentAddressedStore, MemoryBytes
 import type { BytesStore, BytesStoreEntry } from '@chronolog/records'
 import {
   applyAuthorityFact,
+  authorityPrincipals,
   AUTHORITY_DOMAIN,
   type BindRegister,
   AuthorityRegisters,
@@ -111,6 +113,8 @@ import {
   sequencerKeyHash,
   statementInChain,
   takeoverClauseOf,
+  delegationViewEntries,
+  parseDelegationViewEntries,
 } from './datalog-authority.js'
 import { LogAuthorityView, authorityGenesisAtEpoch, authorityViewEntries } from './log-authority-view.js'
 import { ModulePrograms, type ModuleProgram } from './log-programs.js'
@@ -118,6 +122,7 @@ import { LogSessionStore } from './log-session-store.js'
 import type { ReducerSandbox } from '@chronolog/materializer'
 import type {
   AuthorityRegistersRecord,
+  DelegationGrant,
   SequencerChain,
   SequencerTakeover,
   SequencerTakeoverClause,
@@ -746,6 +751,20 @@ export interface PublishedExportView {
   /** The source statement that settles this cut, signed by the source sequencer. */
   readonly statement: DomainSettlementStatement
 }
+
+/** A whole cut of an `order-keyed` exported view (`LogService.readExportedView`). */
+export interface ExportedViewCut extends PublishedExportView {
+  /** Every entry of the view at the cut, in key order. */
+  readonly entries: readonly { readonly key: Uint8Array; readonly value: Uint8Array }[]
+  /** The source log's sequencer takeovers, for checking who signed `statement`. */
+  readonly takeovers: readonly SequencerTakeover[]
+}
+
+/** The view name a log publishes its delegation view as, unless told otherwise. */
+export const DEFAULT_DELEGATION_VIEW = 'delegation'
+
+/** Entries `readExportedView` returns at most: a whole view travels in one answer. */
+export const MAX_EXPORTED_VIEW_READ = 4096
 
 export interface ExportedViewLookupBundle {
   readonly logId: string
@@ -1972,7 +1991,7 @@ export class LogService {
     ratedAlone?: string,
   ): ReferenceResult {
     const activePrincipals = new Set<string>()
-    for (const pk of [...log.authority.roles.keys(), ...log.authority.settledJoins.keys(), ...log.authority.openJoins.keys()]) {
+    for (const pk of authorityPrincipals(log.authority)) {
       if (log.authority.revoked.has(pk)) continue
       if (log.authorityEval.queryCan(vString(pk), vString('read'), vString(log.genesis.logId)).allowed) {
         activePrincipals.add(pk)
@@ -3166,6 +3185,25 @@ export class LogService {
     })
   }
 
+  /**
+   * Every entry of an `order-keyed` exported view at a cut (the latest by default), with the
+   * statement settling it: what a target needs to import a small view whole (a delegation view).
+   * Public, as lookups of the view are.
+   */
+  readExportedView(logId: string, viewName: string, atHeight?: number): Promise<ExportedViewCut> {
+    return this.#run(async () => {
+      const log = await this.#getLog(logId)
+      const height = atHeight ?? (await this.#get<number>(LogStoreKeys.latestView(logId, viewName)))
+      if (height === null) throw new Error(`EXPORT_VIEW_NOT_FOUND:${viewName}`)
+      const view = await this.#get<PublishedExportView>(LogStoreKeys.view(logId, viewName, height))
+      if (!view) throw new Error(`EXPORT_VIEW_HEIGHT_NOT_FOUND:${viewName}@${height}`)
+      if (view.keyMode !== 'order-keyed') throw new Error(`EXPORT_VIEW_NOT_ENUMERABLE:${viewName} is hash-keyed`)
+      const entries = await rangeProllyEntries(this.cas, view.viewRoot, { limit: MAX_EXPORTED_VIEW_READ + 1 })
+      if (entries.length > MAX_EXPORTED_VIEW_READ) throw new Error(`EXPORT_VIEW_TOO_LARGE:${viewName}`)
+      return { ...view, entries: entries.map(e => ({ key: e.key, value: e.value })), takeovers: log.takeovers }
+    })
+  }
+
   /** Prove a group epoch's on-log keys against the latest authority root. */
   proveGroupEpoch(
     logId: string,
@@ -4301,6 +4339,7 @@ export const LOG_SERVICE_METHODS = [
   'badNoticeStatus',
   'publishExportedView',
   'proveExportedViewLookup',
+  'readExportedView',
   'proveGroupEpoch',
   'genesisOf',
   'takeoversOf',
@@ -4667,6 +4706,8 @@ export async function activateForeignImport(
     readonly statement: DomainSettlementStatement
     /** The source log's takeovers since the sequencer the import follows (`takeoversOf(sourceLogId)`). */
     readonly takeovers?: readonly SequencerTakeover[]
+    /** A delegation view's whole cut (`parseDelegationViewEntries`); a delegated import needs it. */
+    readonly grants?: readonly DelegationGrant[]
     readonly authorTimeMs?: number
   },
 ): Promise<DomainSettlementStatement> {
@@ -4683,6 +4724,7 @@ export async function activateForeignImport(
         ...(params.sourceGenesis !== undefined ? { sourceGenesis: params.sourceGenesis as unknown as SourceGenesis } : {}),
         statement: params.statement,
         ...(params.takeovers !== undefined && params.takeovers.length > 0 ? { takeovers: params.takeovers } : {}),
+        ...(params.grants !== undefined ? { grants: params.grants } : {}),
       },
     ],
   })
@@ -7877,6 +7919,10 @@ export class LogSession {
       root: bundle.viewRoot,
     })
 
+    // An import a delegation gives roles through moves only with its whole cut
+    const grants = this.authority?.latest().registers.imports.get(localAlias)?.grants !== undefined
+      ? parseDelegationViewEntries((await sub.sourceHost.readExportedView(sub.sourceLogId, sub.viewName, bundle.height)).entries)
+      : undefined
     const targetStmt = await activateForeignImport(this.host, this.logId, {
       activator: this.identity,
       alias: localAlias,
@@ -7885,6 +7931,7 @@ export class LogSession {
       sourceGenesis: sub.sourceGenesis,
       statement: bundle.statement,
       takeovers: bundle.takeovers ?? [],
+      ...(grants !== undefined ? { grants } : {}),
     })
     const acked = wakeups.flatMap(n => (n.id !== undefined && n.position <= bundle.height ? [n.id] : []))
     if (acked.length > 0) await sub.sourceHost.ackNotices(this.#request('deliver_notices', sub.sourceLogId, { ids: acked }))
@@ -7897,6 +7944,69 @@ export class LogSession {
       targetAuthorityHeight: targetStmt.height,
       targetStatementHash: computeStatementHash(targetStmt),
     }
+  }
+
+  /**
+   * Publish this log's delegation view (`chronolog-delegation-view/v1`, needs `bind`): the accounts
+   * and device keys that hold roles on logs delegating to it (`delegate`). Each publication is a new
+   * cut; the full set replaces the last one.
+   */
+  async publishDelegationView(
+    grants: readonly DelegationGrant[],
+    options: { readonly viewName?: string; readonly domain?: string } = {},
+  ): Promise<PublishedExportView> {
+    if (!this.host) throw new Error('SESSION_NO_HOST')
+    const domain = options.domain ?? [...this.#domainSpecs.values()].find(d => d.isDefaultDomain)?.domain ?? [...this.#domainSpecs.keys()][0]
+    if (domain === undefined) throw new Error('DELEGATION_VIEW_NO_DOMAIN')
+    const body = { domain, viewName: options.viewName ?? DEFAULT_DELEGATION_VIEW, entries: delegationViewEntries(grants), keyMode: 'order-keyed' as const }
+    return this.#withHostClock(() => this.host!.publishExportedView(this.logId, this.#request('publish_export', this.logId, body)))
+  }
+
+  /**
+   * Import view `viewName` of `sourceLogId` (served by `sourceHost`) under `alias`, or move a declared
+   * import to the source's latest cut (or `atHeight`). A new alias is declared (needs `bind`, the
+   * source genesis checked against its id); a declared one is relayed (needs `read`). A delegation
+   * view travels whole, with its grants, so a delegation (`delegate`) can give roles from it.
+   */
+  async importExportedView(params: {
+    readonly sourceHost: LogServiceApi
+    readonly alias: string
+    readonly sourceLogId?: string
+    readonly viewName?: string
+    readonly atHeight?: number
+  }): Promise<{ readonly height: number; readonly statementHash: string; readonly grants: number | null }> {
+    if (!this.host) throw new Error('SESSION_NO_HOST')
+    const registers = this.authority?.latest().registers
+    const declared = registers?.imports.get(params.alias)
+    const sourceLogId = params.sourceLogId ?? declared?.sourceLogId
+    const viewName = params.viewName ?? declared?.viewName
+    if (sourceLogId === undefined || viewName === undefined) throw new Error(`IMPORT_UNKNOWN:${params.alias} is not declared: name its source log and view`)
+    const relay = declared !== undefined && declared.sourceLogId === sourceLogId && declared.viewName === viewName
+    const cut = await params.sourceHost.readExportedView(sourceLogId, viewName, params.atHeight)
+    let grants: DelegationGrant[] | undefined
+    try {
+      grants = parseDelegationViewEntries(cut.entries)
+    } catch (err) {
+      // Not a delegation view: imported as an ordinary one, unless a delegation gives roles through it
+      if (registers?.delegations.has(params.alias) === true) throw err
+    }
+    let sourceGenesis: DomainLogGenesis | undefined
+    if (!relay) {
+      sourceGenesis = await params.sourceHost.genesisOf(sourceLogId)
+      if (sourceGenesis.logId !== sourceLogId || computeGenesisLogId(sourceGenesis) !== sourceLogId) throw new Error('FOREIGN_SOURCE_GENESIS_MISMATCH')
+    }
+    const res = await this.submitAuthority([{
+      relation: 'import',
+      alias: params.alias,
+      sourceLogId,
+      viewName,
+      ...(sourceGenesis !== undefined ? { sourceGenesis: sourceGenesis as unknown as SourceGenesis } : {}),
+      statement: cut.statement,
+      ...(cut.takeovers.length > 0 ? { takeovers: cut.takeovers } : {}),
+      ...(grants !== undefined ? { grants } : {}),
+    }])
+    if (!res.ok) throw Object.assign(new Error(`${res.code}: ${res.reason}`), { code: res.code })
+    return { height: cut.height, statementHash: cut.statementHash, grants: grants?.length ?? null }
   }
 
   /** Query whether `lookupKey` was verified included at a specific committed foreign cut! */

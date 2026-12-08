@@ -16,7 +16,7 @@ import type { ApplicationContent, ContentGetOptions } from './content.js'
 import type { casMirrorContentSource as casMirrorContentSourceFn } from './content-mirror.js'
 import { isPrivateContentReference, type BlobReference, type ContentPutInput, type ContentPutOptions } from './content-bytes.js'
 import type { CasMirrorClient } from './cas-mirror.js'
-import { effectiveRole, groupAdmits, inviteAccountDigest, inviteIdOf, isProposable, proposalEndorsements, proposalIdOf, quorumApproverAccounts, signInviteRedeem, type QuorumConfig, type ProposalRegister, type GroupPolicy, type BranchPolicy, type AdmissionMode, type ApprovalScope, type AuthorityAssertion, type AuthorityRole, type InviteRegister, type JoinAttestation, type JoinRequest, type ReleaseFile, type ReleaseRegister } from './datalog-authority.js'
+import { effectiveRole, groupAdmits, inviteAccountDigest, inviteIdOf, isProposable, proposalEndorsements, proposalIdOf, quorumApproverAccounts, signInviteRedeem, type DelegableRole, type DelegationGrant, type QuorumConfig, type ProposalRegister, type GroupPolicy, type BranchPolicy, type AdmissionMode, type ApprovalScope, type AuthorityAssertion, type AuthorityRole, type InviteRegister, type JoinAttestation, type JoinRequest, type ReleaseFile, type ReleaseRegister } from './datalog-authority.js'
 import { createLogApplicationEffects } from './effect-release.js'
 import { createEffectDeliverySupervisor, type EffectSink } from './effect-delivery.js'
 import { createLiveRuntime, type LiveRuntime, type LiveRuntimeOptions } from './live-runtime.js'
@@ -29,6 +29,7 @@ import {
   groupEpoch,
   sealGroupLockbox,
   type DomainLogGenesis,
+  type PublishedExportView,
   type RelayedSignal,
   type LogChangeSource,
   type GroupLockbox,
@@ -72,6 +73,20 @@ export interface QuorumRequiredError extends Error {
 /** Whether `err` is a governance change the log's quorum must approve (`QuorumRequiredError`). */
 export function isQuorumRequired(err: unknown): err is QuorumRequiredError {
   return err instanceof Error && (err as { code?: unknown }).code === 'AUTHORITY_QUORUM_REQUIRED'
+}
+
+/** A delegation (`setDelegation`): the import whose current cut gives roles here, up to `maxRole`. */
+export interface LogDelegation {
+  readonly alias: string
+  readonly maxRole: DelegableRole
+  readonly maxStalenessMs?: number
+  readonly sourceLogId: string
+  readonly viewName: string
+  /** The source cut the roles come from now, and its source time. */
+  readonly height: number
+  readonly cutTimeMs: number
+  /** The accounts and device keys the cut lists (lapsed grants left out). */
+  readonly grants: readonly DelegationGrant[]
 }
 
 /** How long a proposal stays open by default, by the service's clock. */
@@ -1181,6 +1196,64 @@ export class LogApplicationSession {
       throw err
     }
     this.#emitStatus()
+  }
+
+  // --- delegations: roles another log (a Home) lists ---
+
+  /** The log's delegations, by alias. */
+  delegations(): readonly LogDelegation[] {
+    const regs = this.session.authority?.latest().registers
+    if (regs === undefined) return []
+    return [...regs.delegations].flatMap(([alias, d]) => {
+      const imp = regs.imports.get(alias)
+      if (imp === undefined) return []
+      return [{
+        alias, maxRole: d.maxRole, ...(d.maxStalenessMs !== undefined ? { maxStalenessMs: d.maxStalenessMs } : {}),
+        sourceLogId: imp.sourceLogId, viewName: imp.viewName, height: imp.height, cutTimeMs: imp.cutTimeMs ?? 0,
+        grants: [...(imp.grants?.values() ?? [])],
+      }]
+    })
+  }
+
+  /**
+   * Let import `alias` (a delegation view, imported with `importView`) give roles here, at most
+   * `maxRole` (`null` removes the delegation; needs `admin`, a proposal under a quorum, which throws
+   * a `QuorumRequiredError`). Devices it lists hold their roles while they stay listed; this log's
+   * own removals still win. `maxStalenessMs` lapses the roles while its cut is older than that.
+   */
+  async setDelegation(alias: string, maxRole: DelegableRole | null, options: { readonly maxStalenessMs?: number } = {}): Promise<void> {
+    await this.#authority([{ relation: 'delegate', alias, maxRole, ...(options.maxStalenessMs !== undefined ? { maxStalenessMs: options.maxStalenessMs } : {}) }])
+    await this.#rotateStale()
+    await this.#deliverKeys()
+  }
+
+  /**
+   * Import view `viewName` of `sourceLogId` from its log service under `alias` (needs `bind`), or move
+   * a declared import to the source's latest cut (or `atHeight`; needs `read`). A delegation view
+   * travels whole, so a delegation can give roles from it.
+   */
+  async importView(params: { readonly alias: string; readonly sourceHost: LogServiceApi; readonly sourceLogId?: string; readonly viewName?: string; readonly atHeight?: number }): Promise<{ readonly height: number; readonly grants: number | null }> {
+    const res = await this.session.importExportedView(params)
+    this.#emitStatus()
+    // Devices the new cut dropped leave their key groups stale; devices it added need keys
+    await this.#rotateStale()
+    await this.#deliverKeys()
+    return { height: res.height, grants: res.grants }
+  }
+
+  /** Move delegation `alias` to its source's latest cut (any member may: it only relays what the source signed). */
+  followDelegation(alias: string, sourceHost: LogServiceApi): Promise<{ readonly height: number; readonly grants: number | null }> {
+    return this.importView({ alias, sourceHost })
+  }
+
+  /**
+   * Publish this log's delegation view (needs `bind`; `chronolog-delegation-view/v1`): the accounts
+   * (`{ accountId, role }`, the usual entry) and device keys (`{ deviceHex, role }`, for a device
+   * keeping one key across logs) that hold roles on logs delegating to this one. The full set
+   * replaces the last; logs following it lose the roles of whoever it leaves out.
+   */
+  publishDelegationView(grants: readonly DelegationGrant[], options: { readonly viewName?: string; readonly domain?: string } = {}): Promise<PublishedExportView> {
+    return this.session.publishDelegationView(grants, options)
   }
 
   // --- quorum governance ---

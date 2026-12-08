@@ -30,6 +30,7 @@ import {
   proveAbsence,
   proveInclusion,
   proveProllyLookup,
+  prollyTreeRoot,
   prollyValueLinks,
   rangeProllyEntries,
   setProllyEntry,
@@ -852,5 +853,21 @@ describe('prolly values that name CAS references', () => {
     expect(mutateProllyTreeSync(cas, empty, [{ type: 'set', key: utf8('/f'), value }])).toBe(root)
     const proof = await proveInclusion(cas, root, utf8('/f'))
     expect(verifyProllyProof(root, proof!, { expectedValue: value }).valid).toBe(true)
+  })
+})
+
+describe('prollyTreeRoot', () => {
+  it('computes the root buildProllyTree stores, in memory, for every key mode, domain and size', async () => {
+    const rng = makeRng(0xd31e)
+    for (const keyMode of ['hash-keyed', 'order-keyed'] as const) {
+      for (const size of [0, 1, 7, 300, 2_000]) {
+        const entries: ProllyEntry[] = Array.from({ length: size }, (_, i) => ({
+          key: utf8(`k${Math.floor(rng() * 1e9)}:${i}`),
+          value: utf8(i % 5 === 0 ? `cas:sha256-${'a'.repeat(64)}` : `v${i}`),
+        }))
+        const options = { keyMode, domain: 'export:delegation' }
+        expect(prollyTreeRoot(shuffle(entries, rng), options), `${keyMode} ${size}`).toBe(await buildProllyTree(createTestCas(), entries, options))
+      }
+    }
   })
 })
