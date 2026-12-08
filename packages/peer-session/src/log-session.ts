@@ -6113,22 +6113,25 @@ export class LogSession {
       statementTimeMs: statement.time,
       links: statement.links,
     })
-    // A statement settles a batch: within it, entries go in position order
+    // A statement settles a batch: within it, entries go in position order. A record arriving out
+    // of order is inserted in place; only one landing before what the settled engine already folded
+    // makes it fold again from the start
     const at = position ?? statement.to
-    const last = history[history.length - 1]
-    const needsSort = last !== undefined && (last.height > statement.height || (last.height === statement.height && last.position > at))
-    if (needsSort) this.#settledEngines.delete(domain)
-    history.push({
-      height: statement.height,
-      position: at,
-      factId,
-      fact,
-      statementTimeMs: statement.time,
-      links: statement.links,
-    })
-    if (needsSort) {
-      history.sort((a, b) => a.height - b.height || a.position - b.position)
+    const rec = { height: statement.height, position: at, factId, fact, statementTimeMs: statement.time, links: statement.links }
+    const before = (r: SettledCommandRecord) => r.height < rec.height || (r.height === rec.height && r.position < at)
+    let lo = history.length
+    if (lo > 0 && !before(history[lo - 1]!)) {
+      lo = 0
+      let hi = history.length
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1
+        if (before(history[mid]!)) lo = mid + 1
+        else hi = mid
+      }
     }
+    history.splice(lo, 0, rec)
+    const base = this.#settledEngines.get(domain)
+    if (base !== undefined && lo < base.applied) this.#settledEngines.delete(domain)
   }
 
   /** An engine with the domain's programs and initial bindings, nothing applied. */
