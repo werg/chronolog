@@ -1,5 +1,5 @@
 import { sha256, canonicalJson, applicationEffectId } from 'chronolog:crypto';
-import { openDb } from 'chronolog:sqlite';
+import { withDb } from './shared/sqlite-db.mjs';
 import { get as casGet } from 'chronolog:cas';
 import { defineReducer } from 'chronolog/reducer';
 import { admission as authorityAdmission } from 'chronolog/authority';
@@ -35,10 +35,7 @@ function utf8(text) {
   }
   return out;
 }
-function dbWith(state, run) {
-  const db = openDb(state?.dbRoot ?? null);
-  try { return run(db); } finally { db.close(); }
-}
+const dbWith = (state, run) => withDb(state?.dbRoot, run);
 
 /** Exactly the same pinned authorization is used by global admission and sender execution. */
 function authorizeSend(ctx, author, raw) {
@@ -131,21 +128,32 @@ export function withOutboxAdmission(base) {
 }
 export const admission = withOutboxAdmission(authorityAdmission);
 
+const HEX_BYTES = /^(?:[0-9a-f]{2})+$/;
+const CAS_REF = /^cas:sha256-[0-9a-f]{64}$/;
+
+/** The committed leaf at `index` of `batch`'s content tree, or null when the content is malformed. */
 function readCommittedLeaf(batch, index) {
   const read = ref => {
-    const outer = JSON.parse(casGet(ref));
-    if (typeof outer.bytesHex !== 'string' || outer.bytesHex.length > 264192) throw Error('outbox:content_invalid');
-    return JSON.parse(outer.bytesHex.match(/../g).map(byte => String.fromCharCode(parseInt(byte, 16))).join(''));
+    // A malformed link is malformed content; a well-formed but absent one is a missing dependency.
+    if (typeof ref !== 'string' || !(HASH.test(ref) || CAS_REF.test(ref))) return null;
+    const text = casGet(ref);
+    try {
+      const outer = JSON.parse(text);
+      if (typeof outer?.bytesHex !== 'string' || outer.bytesHex.length > 264192 || !HEX_BYTES.test(outer.bytesHex)) return null;
+      return JSON.parse(outer.bytesHex.match(/../g).map(byte => String.fromCharCode(parseInt(byte, 16))).join(''));
+    } catch {
+      return null;
+    }
   };
+  if (!Number.isSafeInteger(batch?.count) || batch.count < 1) return null;
   let ref = batch.root;
   for (let depth = Math.ceil(Math.log2(batch.count)) - 1; depth >= 0; depth--) {
     const node = read(ref);
-    if (node?.format !== 'chronolog-outbox-node/v1' || Object.keys(node).length !== 3) throw Error('outbox:content_invalid');
+    if (node?.format !== 'chronolog-outbox-node/v1' || Object.keys(node).length !== 3) return null;
     ref = (index >> depth) & 1 ? node.right : node.left;
   }
   const node = read(ref);
-  if (node?.format !== 'chronolog-outbox-leaf/v1' || node.index !== index || !HASH.test(node.leaf?.commitment || ''))
-    throw Error('outbox:content_invalid');
+  if (node?.format !== 'chronolog-outbox-leaf/v1' || node.index !== index || !HASH.test(node.leaf?.commitment || '')) return null;
   return node.leaf;
 }
 
@@ -160,7 +168,9 @@ export function verifyMessage(ctx, input) {
     // Same-owner delivery reads the committed sender and its content-addressed leaf directly.
     if (!record)
       return { ok: false, code: 'message_authority_unavailable' };
-    claim = { ...record, commitment: readCommittedLeaf(record.batch, input.index).commitment };
+    const leaf = readCommittedLeaf(record.batch, input.index);
+    if (leaf === null) return { ok: false, code: 'outbox:content_invalid' };
+    claim = { ...record, commitment: leaf.commitment };
   } else {
     const observed = ctx.observe(input.source, { kind: 'outbox-message', requestKey: input.requestKey, index: input.index });
     if (observed?.status !== 'verified' || observed.result?.present !== true || !observed.result.value)

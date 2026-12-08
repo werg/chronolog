@@ -3,7 +3,7 @@
  * following for `ApplicationSession`. Explicit-dependency collaborator matching `SessionAdmission`,
  * `KeyGroups`, and `SessionContent`.
  */
-import { bytesToHex } from '@chronolog/canonical'
+import { bytesToHex, compareEntryKeys } from '@chronolog/canonical'
 import { check } from '@chronolog/authority'
 import { assertValidPrivateReducersConfig, assertValidReducersConfig, canonicalJson, compareOperationOrder, decodeLogGenesis, decodeSignedOperation, encodeEncryptedEnvelope, encodeSignedOperation, isApplicationTopic, isControlTopic, normalizeSealsState, selfIdentifiedGroupOf, verifyForkOrigin, verifySignedOperation, type JsonValue, type LogGenesis, controlFamilyTopic, controlFamilyGroupOf } from '@chronolog/protocol'
 import {
@@ -340,7 +340,7 @@ export class SessionForks {
     for (const [group, key] of Object.entries(keys)) await this.#d.installEpochKey(0, key, group)
     await this.#d.retryMaterialization()
     const results: MaterializedOperation[] = []
-    for (const [group, key] of Object.entries(keys).sort(([a], [b]) => a.localeCompare(b))) {
+    for (const [group, key] of Object.entries(keys).sort(compareEntryKeys)) {
       if ((this.#d.keyGroups.keysState().groups[group]?.currentEpoch ?? -1) >= 0) continue
       const planned = this.#d.keyGroups.keysState().groups[group]?.members ?? []
       const members = this.#d.keyGroups.memberKeys(planned.filter(publicKey => this.#d.isReader(publicKey)))

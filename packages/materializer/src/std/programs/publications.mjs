@@ -165,7 +165,7 @@ function buildState(defaultBranch, branches, routes, retained) {
 
 /** The default branch's release view over the whole state (what `query()` answers). */
 function stateView(cur) {
-  const def = cur.branches[cur.defaultBranch] || null;
+  const def = branchOwn(cur.branches, cur.defaultBranch) || null;
   return {
     format: FORMAT_V2,
     defaultBranch: cur.defaultBranch,
@@ -204,7 +204,7 @@ export const signedReleases = {
 
     if (input.action === 'configureBranch') {
       if (typeof input.branch !== 'string' || !BRANCH_NAME.test(input.branch)) return { ok: false, code: 'invalid_branch' };
-      const existing = cur.branches[input.branch] || null;
+      const existing = branchOwn(cur.branches, input.branch) || null;
       const isAdmin = ctx.can('administrator', tx.author);
       if (!isAdmin) {
         // A branch owner may update label/description only on an existing branch they own.
@@ -324,7 +324,7 @@ export const signedReleases = {
 
     const branch = input.branch === undefined ? cur.defaultBranch : input.branch;
     if (typeof branch !== 'string' || !BRANCH_NAME.test(branch)) return { ok: false, code: 'invalid_branch' };
-    const existing = cur.branches[branch] || null;
+    const existing = branchOwn(cur.branches, branch) || null;
     if (!existing && Object.keys(cur.branches).length >= MAX_BRANCHES) return { ok: false, code: 'too_many_branches' };
     const branchEntry = existing || { name: branch, revision: 0, current: null, history: [], policy: defaultBranchPolicy('shared') };
     const auth = canWriteBranch(ctx, tx.author, branchEntry.policy);

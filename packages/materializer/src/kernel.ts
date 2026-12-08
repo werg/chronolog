@@ -726,6 +726,12 @@ export interface TopicKernelOptions extends QuickJsSandboxOptions {
   /** Optional zero-overhead trace observer emitted on every applied operation outcome (for TLA+ trace validation). */
   readonly onKernelTrace?: (event: KernelTraceEvent) => void
   /**
+   * Called when narrowing the live retention owner to the committed roots fails after a commit
+   * (the commit's own flush already retains a superset, so nothing live is collectable; the
+   * owner keeps older roots until the next successful narrowing). Also on `retentionError`.
+   */
+  readonly onRetentionError?: (error: unknown) => void
+  /**
    * Wall-clock length of one uninterrupted replay slice before yielding to the event loop
    * (default 20 ms). A scheduling hint only; background verifiers use a shorter one so reads that
    * arrive meanwhile wait at most that long.
@@ -1072,6 +1078,8 @@ export class TopicKernel {
 
   readonly #verificationMaxFuel: number | undefined
   readonly #onKernelTrace: ((event: KernelTraceEvent) => void) | undefined
+  readonly #onRetentionError: ((error: unknown) => void) | undefined
+  #retentionError: unknown = null
   readonly #creationOptions: TopicKernelOptions
   constructor(options: TopicKernelOptions) {
     this.#creationOptions = options
@@ -1133,6 +1141,7 @@ export class TopicKernel {
       activeConsensusContracts: topics => this.#activeConsensusContracts(topics),
     })
     this.#onKernelTrace = options.onKernelTrace
+    this.#onRetentionError = options.onRetentionError
     this.#verifierSandboxOptions = {
       ...(options.observationProofModules === undefined ? {} : { observationProofModules: options.observationProofModules }),
       ...(options.wasmModule === undefined ? {} : { wasmModule: options.wasmModule }),
@@ -1386,7 +1395,7 @@ export class TopicKernel {
       this.#pendingViewRoots.delete(roots)
       // Drop the temporary overlap only after publication. This queues behind any replay that
       // is still preparing its next live roots; the separate view owner now protects the graph.
-      if (!this.#disposed) void this.#exclusive(() => this.#retainStateRoots(this.gcRoots())).catch(() => undefined)
+      if (!this.#disposed) void this.#exclusive(() => this.#narrowRetention()).catch(error => { if (!this.#disposed) this.#reportRetentionError(error) })
     }
   }
 
@@ -1414,7 +1423,25 @@ export class TopicKernel {
 
   async #retainStateRoots(roots: ReadonlySet<string>): Promise<void> {
     if (this.#liveOwner !== null) await this.cas.retention.commit({ owners: [{ owner: this.#liveOwner, roots: [...this.#withPendingViews(roots)] }] })
+    this.#retentionError = null
   }
+
+  /**
+   * Narrow the live retention owner after a commit. A failure is reported, never swallowed: the
+   * owner still holds a superset of the live roots, so it costs space, not safety.
+   */
+  async #narrowRetention(): Promise<void> {
+    try { await this.#retainStateRoots(this.gcRoots()) } catch (error) { this.#reportRetentionError(error) }
+  }
+
+  #reportRetentionError(error: unknown): void {
+    this.#retentionError = error
+    perfCount('kernel.retention.failed')
+    this.#onRetentionError?.(error)
+  }
+
+  /** The last failure to narrow the live retention owner, or null once one succeeds again. */
+  get retentionError(): unknown { return this.#retentionError }
 
   /** Content hash of a committed topic state (or undefined when absent). */
   topicHash(name: string): string | undefined {
@@ -2199,7 +2226,7 @@ export class TopicKernel {
     this.#checkpoints = [{ pos: 0, maxTs, snapshot: this.#captureSnapshot(0), hash: null, last: this.#adoptedOrder ?? { authorTimestampMs: maxTs, author: ORDER_KEY_MAX, opId: ORDER_KEY_MAX } }]
     this.#committedCheckpoints = []
     this.#cacheRestores++
-    await this.#retainStateRoots(this.gcRoots()).catch(() => undefined)
+    await this.#narrowRetention()
     return true
   }
 
@@ -2421,7 +2448,7 @@ export class TopicKernel {
       // an adopted frontier is known only by its max timestamp (or order boundary).
       const last = this.#foldedLast
       const firstEntry = diff < eligible.length ? eligible[diff]! : null
-      const late = firstEntry !== null && last !== null && this.#interpreter.compareBoundary(firstEntry, last) <= 0
+      const late = firstEntry !== null && last !== null && (this.#interpreter.compareBoundary?.(firstEntry, last) ?? 0) <= 0
       if (late || missingAt !== null) {
         const cp = this.#checkpointBefore(missingAt ?? Number.POSITIVE_INFINITY, late ? firstEntry : null)
         unfold = cp === null ? null : await this.#prepareUnfold(cp, inputs, entries, heldFolded)
@@ -2436,7 +2463,7 @@ export class TopicKernel {
           const entry = eligible[i]!
           const before = this.#adoptedOrder === null
             ? (this.#interpreter.stability === 'prefix' ? operationOrderOf(entry).authorTimestampMs <= this.#adoptedMaxTimestampMs : true)
-            : this.#interpreter.compareBoundary(entry, this.#adoptedOrder) <= 0
+            : (this.#interpreter.compareBoundary?.(entry, this.#adoptedOrder) ?? 0) <= 0
           if (before) throw new Error('KERNEL_FRONTIER_REWIND')
         }
       }
@@ -2604,7 +2631,7 @@ export class TopicKernel {
       this.#stuck = stuck
       this.#stuckIndex = stuck === null ? -1 : stuckIndex
       this.#stuckRetry = false
-      await this.#retainStateRoots(this.gcRoots()).catch(() => undefined)
+      await this.#narrowRetention()
     } catch (err) {
       this.cas.rollbackBatch(batch)
       if (unfold !== null) this.#unfoldFailed = true
@@ -2630,7 +2657,7 @@ export class TopicKernel {
   #checkpointBefore(pos: number, entry: KernelOperationInput | null): FoldCheckpoint | null {
     for (let i = this.#checkpoints.length - 1; i >= 0; i--) {
       const cp = this.#checkpoints[i]!
-      if (cp.pos <= pos && (entry === null || this.#interpreter.compareBoundary(entry, cp.last) > 0)) return cp
+      if (cp.pos <= pos && (entry === null || (this.#interpreter.compareBoundary?.(entry, cp.last) ?? 0) > 0)) return cp
     }
     return null
   }
@@ -3970,13 +3997,6 @@ export class TopicKernel {
       const leaked = Object.keys(normalizeSealsState(after.$seals).paths).find(t => !isControlTopic(t))
       if (leaked !== undefined) return { kind: 'rejected', code: 'seal:private_path_public', detail: leaked }
     }
-    if (after.$admission !== before.$admission) {
-      for (const contract of this.#activeConsensusContracts(after).values()) {
-        if (typeof contract.partition === 'object' && contract.partition.kind === 'topics') {
-          return { kind: 'rejected', code: 'consensus_private_topic_partition_forbidden', detail: contract.partition.topics.join(',') }
-        }
-      }
-    }
     if (after.$reducers !== before.$reducers) {
       const prior = topicNamesOf(before.$reducers)
       const next = topicNamesOf(after.$reducers)
@@ -4484,7 +4504,7 @@ export class TopicKernel {
           resolvedCoverage[index] = ids
         } catch (error) {
           const hash = error instanceof MissingDependencyError ? error.hash
-            : error instanceof Error ? /^CAS_BLOB_MISSING_NODE:([0-9a-f]{64})$/u.exec(error.message)?.[1] : undefined
+            : error instanceof CasMissingNodeError ? error.hash : undefined
           if (hash !== undefined) this.#admissionMissing.add(`cas/${hash}`)
         }
       }

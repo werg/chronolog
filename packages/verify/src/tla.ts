@@ -1,4 +1,4 @@
-import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
+import { bytesToHex, sha256Sync, utf8, compareCodePoints } from '@chronolog/canonical'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import {
   casRef,
@@ -112,13 +112,13 @@ function serializeTlaValue(val: unknown): JsonValue {
   if (Array.isArray(val)) return val.map(serializeTlaValue)
   if (val instanceof Map) {
     const entries: Record<string, JsonValue> = {}
-    for (const [k, v] of [...val.entries()].sort(([a], [b]) => String(a).localeCompare(String(b)))) {
+    for (const [k, v] of [...val.entries()].sort(([a], [b]) => compareCodePoints(String(a), String(b)))) {
       entries[String(k)] = serializeTlaValue(v)
     }
     return entries
   }
   if (val instanceof Set) {
-    return [...val].map(serializeTlaValue).sort((a, b) => canonicalJson(a).localeCompare(canonicalJson(b)))
+    return [...val].map(serializeTlaValue).sort((a, b) => compareCodePoints(canonicalJson(a), canonicalJson(b)))
   }
   if (typeof val === 'object') {
     const obj = val as Record<string, unknown>
@@ -128,7 +128,7 @@ function serializeTlaValue(val: unknown): JsonValue {
         return serializeTlaValue(obj.value ?? obj.name ?? null)
       }
       if (obj.kind === 'Set' && Array.isArray(obj.elements)) {
-        return obj.elements.map(serializeTlaValue).sort((a, b) => canonicalJson(a).localeCompare(canonicalJson(b)))
+        return obj.elements.map(serializeTlaValue).sort((a, b) => compareCodePoints(canonicalJson(a), canonicalJson(b)))
       }
       if (obj.kind === 'Tuple' && Array.isArray(obj.elements)) {
         return obj.elements.map(serializeTlaValue)

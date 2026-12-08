@@ -11,6 +11,7 @@ import { componentProgram } from 'chronolog/reducer';
 const VFS_FORMAT = 'chronolog-vfs/v2';
 const VFS_PROLLY_DOMAIN = 'chronolog/vfs/dentry/v1';
 const VALID_CONCURRENCY = new Set(['conflict-fork', 'strict-cas', 'append-only', 'lww']);
+const TREE_ROOT_REF = /^cas:sha256-[0-9a-f]{64}$/;
 
 function hasWriter(ctx, author) {
   const cfg = ctx.config && typeof ctx.config === 'object' ? ctx.config : {};
@@ -51,7 +52,7 @@ function getEntry(treeRoot, path) {
 }
 
 function normalizeState(state, readOnly) {
-  if (state && typeof state === 'object' && typeof state.treeRoot === 'string' && state.treeRoot.length === 64) {
+  if (state && typeof state === 'object' && typeof state.treeRoot === 'string' && TREE_ROOT_REF.test(state.treeRoot)) {
     return {
       format: VFS_FORMAT,
       treeRoot: state.treeRoot,
@@ -97,6 +98,23 @@ function planEnsureParents(cur, path, nowMs, author, ops) {
   return true;
 }
 
+/** True when `path` has at least one entry below it. */
+function hasChildren(treeRoot, path) {
+  return prollyRange(treeRoot, { prefix: path + '/', limit: 1 }).length > 0;
+}
+
+/**
+ * The bytes an input carries: `base64` (any size), `bytes` (an array of byte values, or
+ * `{ base64 }` / `{ text }`), or `text` (UTF-8). `null` when it carries none. A numeric `bytes` is
+ * the `chronolog/fs` size of a `ref` write, not content.
+ */
+function inputData(input) {
+  if (typeof input.base64 === 'string') return { base64: input.base64 };
+  if (input.bytes !== undefined && input.bytes !== null && typeof input.bytes !== 'number') return input.bytes;
+  if (typeof input.text === 'string') return input.text;
+  return null;
+}
+
 function checkReadSet(treeRoot, basedOnReads) {
   if (!basedOnReads || typeof basedOnReads !== 'object') return null;
   for (const rawPath of Object.keys(basedOnReads)) {
@@ -128,8 +146,15 @@ function checkReadSet(treeRoot, basedOnReads) {
  * - Directory metadata lives in an `order-keyed` Prolly tree (`chronolog:prolly`), keeping topic
  *   state O(1) (~120 bytes) regardless of file count and enabling O(k + log N) prefix `readdir` scans.
  * - Sparse binary file contents live in `chronolog:pages` (`MerklePageFile`) or external `ref`.
- * - Backward-compatible with `chronolog/fs` (`list`, `conflicts`, `resolveConflict`, `tree`) and
- *   projects cleanly to/from `chronolog/source` Git remotes without requiring Linux.
+ *   The tree root and every file's `pageRoot` are `cas:sha256-` references, and directory entries
+ *   link the references they hold, so the topic state's CAS closure is the whole filesystem (GC,
+ *   snapshots and sync keep every file body a live tree names).
+ * - File content crosses as `base64`, `text` (UTF-8) or `bytes` (byte arrays, small writes);
+ *   `readRange` answers base64 (or `text` with `encoding: 'utf8'`), so files of any size round-trip.
+ * - Mode bits are metadata only (projected to Git as 100644/100755 and to guests); the reducer never
+ *   enforces them. Who may write is the topic's `ctx.can('writer')` policy.
+ * - Speaks the `chronolog/fs` queries (`list`, `conflicts`, `resolveConflict`, `tree`) and projects
+ *   to/from `chronolog/source` Git remotes without requiring Linux.
  */
 export const vfsComponent = {
   reduce(state, tx, ctx) {
@@ -205,34 +230,41 @@ export const vfsComponent = {
       const forkTarget = hasConflict && concurrency === 'conflict-fork';
       const targetPath = forkTarget ? conflictPathFor(path, tx.author, tx.opId) : path;
       const baseEntry = forkTarget ? null : existing;
-      const pageSize = Number.isSafeInteger(input.pageSize) ? input.pageSize : (baseEntry?.pageSize ?? 4096);
       const baseRoot = action === 'writeFile' && input.replace !== false
         ? null
         : (baseEntry?.pageRoot ?? null);
 
       let pageRoot;
       let size;
+      let pageSize = Number.isSafeInteger(input.pageSize) ? input.pageSize : (baseEntry?.pageSize ?? 4096);
+      const data = inputData(input);
 
       // Support external `ref` (compatible with `chronolog/fs`) OR paged binary contents via `chronolog:pages`
-      if (action === 'writeFile' && input.ref !== undefined && input.bytes === undefined && input.text === undefined) {
+      if (action === 'writeFile' && input.ref !== undefined && data === null) {
         pageRoot = null;
         size = Number.isSafeInteger(input.size) ? input.size : (Number.isSafeInteger(input.bytes) ? input.bytes : 0);
       } else {
-        const pf = openPageFile(baseRoot, { pageSize });
+        // An existing file keeps the page size its root records.
+        const pf = openPageFile(baseRoot, baseRoot === null ? { pageSize } : {});
         try {
+          if (baseRoot !== null) {
+            if (Number.isSafeInteger(input.pageSize) && input.pageSize !== pf.pageSize()) {
+              return { ok: false, code: 'vfs:page_size_mismatch', detail: path };
+            }
+            pageSize = pf.pageSize();
+          }
           if (action === 'truncate') {
             const nextSize = Number(input.size ?? 0);
             if (!Number.isSafeInteger(nextSize) || nextSize < 0) return { ok: false, code: 'vfs:invalid_size' };
             pf.truncate(nextSize);
           } else if (action === 'append' || concurrency === 'append-only') {
-            pf.write(pf.size(), input.bytes ?? input.text ?? '');
+            if (data !== null) pf.write(pf.size(), data);
           } else if (action === 'writeFile') {
-            const data = input.bytes ?? input.text ?? '';
-            if (typeof data === 'string' || Array.isArray(data)) pf.write(0, data);
+            if (data !== null) pf.write(0, data);
           } else {
             const offset = Number(input.offset ?? 0);
             if (!Number.isSafeInteger(offset) || offset < 0) return { ok: false, code: 'vfs:invalid_offset' };
-            pf.write(offset, input.bytes ?? input.text ?? '');
+            if (data !== null) pf.write(offset, data);
           }
           pageRoot = pf.commit();
           size = pf.size();
@@ -278,8 +310,10 @@ export const vfsComponent = {
       const path = normalizePath(input.path);
       const target = typeof input.target === 'string' ? input.target : '';
       if (!path || path === '/' || target.length === 0) return { ok: false, code: 'vfs:invalid_path' };
-      if (!planEnsureParents(cur, path, nowMs, tx.author, ops)) return { ok: false, code: 'vfs:parent_not_dir' };
       const existing = getEntry(cur.treeRoot, path);
+      // Replacing a directory entry would orphan everything below it.
+      if (existing && existing.kind === 'dir') return { ok: false, code: 'vfs:path_is_dir', detail: path };
+      if (!planEnsureParents(cur, path, nowMs, tx.author, ops)) return { ok: false, code: 'vfs:parent_not_dir' };
       ops.push({
         type: 'set',
         key: path,
@@ -324,8 +358,14 @@ export const vfsComponent = {
       if (entry.kind === 'dir' && (to === from || to.startsWith(from + '/'))) {
         return { ok: false, code: 'vfs:cycle_detected', detail: from + '->' + to };
       }
-      if (getEntry(cur.treeRoot, to) && input.overwrite !== true) {
+      const destination = to === from ? null : getEntry(cur.treeRoot, to);
+      if (destination && input.overwrite !== true) {
         return { ok: false, code: 'vfs:destination_exists' };
+      }
+      // Overwriting replaces the entry; a directory with entries below it is never merged into or
+      // orphaned (POSIX `rename` refuses ENOTEMPTY the same way), an empty one is replaced.
+      if (destination && destination.kind === 'dir' && hasChildren(cur.treeRoot, to)) {
+        return { ok: false, code: 'vfs:destination_not_empty', detail: to };
       }
       if (!planEnsureParents(cur, to, nowMs, tx.author, ops)) return { ok: false, code: 'vfs:parent_not_dir' };
       if (entry.kind !== 'dir') {
@@ -420,12 +460,18 @@ export const vfsComponent = {
     if (qKind === 'readRange') {
       const path = normalizePath(q.path);
       const entry = path && cur.treeRoot !== null ? getEntry(cur.treeRoot, path) : null;
-      if (!entry || entry.kind !== 'file' || !entry.pageRoot) return null;
-      const pf = openPageFile(entry.pageRoot, { pageSize: entry.pageSize ?? 4096, readOnly: true });
+      if (!entry || entry.kind !== 'file') return null;
+      // Content written by `ref` lives outside the pages: the answer names the ref, never fake bytes.
+      if (!entry.pageRoot) return { size: entry.size ?? 0, offset: 0, length: 0, pageRoot: null, ref: entry.ref ?? null, version: entry.version };
+      const pf = openPageFile(entry.pageRoot, { readOnly: true });
       try {
-        const offset = Number.isSafeInteger(q.offset) && q.offset >= 0 ? q.offset : 0;
-        const length = Number.isSafeInteger(q.length) && q.length >= 0 ? q.length : Math.max(0, pf.size() - offset);
-        return { bytes: pf.read(offset, length), size: pf.size(), pageRoot: entry.pageRoot, version: entry.version };
+        const size = pf.size();
+        const offset = Number.isSafeInteger(q.offset) && q.offset >= 0 ? Math.min(q.offset, size) : 0;
+        const wanted = Number.isSafeInteger(q.length) && q.length >= 0 ? q.length : size - offset;
+        const length = Math.min(wanted, size - offset);
+        const base = { size, offset, length, pageRoot: entry.pageRoot, version: entry.version };
+        if (q.encoding === 'utf8' || q.encoding === 'text') return { ...base, text: pf.readText(offset, length) };
+        return { ...base, base64: pf.readBase64(offset, length) };
       } finally {
         pf.close();
       }
@@ -468,25 +514,25 @@ export const vfsComponent = {
     return {
       commands: [
         { name: 'mkdir', description: 'Create a directory (with parent creation)', input: anyObj },
-        { name: 'writeFile', description: 'Write/replace a Merkle-paged file with concurrency policy and read-set guards', input: anyObj },
-        { name: 'writeRange', description: 'Write a sparse byte range into a Merkle-paged file', input: anyObj },
+        { name: 'writeFile', description: 'Write/replace a Merkle-paged file (base64, text or bytes) with concurrency policy and read-set guards', input: anyObj },
+        { name: 'writeRange', description: 'Write a sparse byte range (base64, text or bytes) into a Merkle-paged file', input: anyObj },
         { name: 'append', description: 'Atomically append bytes to EOF of a Merkle-paged file', input: anyObj },
         { name: 'truncate', description: 'Truncate or extend a Merkle-paged file', input: anyObj },
         { name: 'symlink', description: 'Create a symbolic link', input: anyObj },
-        { name: 'chmod', description: 'Update POSIX permission mode bits', input: anyObj },
-        { name: 'move', description: 'Cycle-checked move/rename of file or directory', input: anyObj },
+        { name: 'chmod', description: 'Update POSIX mode bits (metadata only: projected to Git and guests, never enforced)', input: anyObj },
+        { name: 'move', description: 'Cycle-checked move/rename of file or directory (overwrite: true replaces a file or empty directory, never a non-empty one)', input: anyObj },
         { name: 'delete', description: 'Remove a file or directory subtree', input: anyObj },
         { name: 'resolveConflict', description: 'Resolve an auto-forked conflict file', input: anyObj },
       ],
       queries: [
         { name: 'stat', description: 'Read entry metadata for a path', input: anyObj },
-        { name: 'readRange', description: 'Read a sparse byte range from a Merkle-paged file', input: anyObj },
+        { name: 'readRange', description: 'Read a byte range: { base64, size, length } (or { text } with encoding: utf8)', input: anyObj },
         { name: 'readdir', description: 'List direct children of a directory (O(k + log N) Prolly prefix scan)', input: anyObj },
         { name: 'list', description: 'Compatibility alias for chronolog/fs list query', input: anyObj },
         { name: 'conflicts', description: 'List unresolved conflict forks', input: anyObj },
         { name: 'tree', description: 'List directory entries and Prolly tree root', input: anyObj },
         { name: 'treeDigest', description: 'Compute canonical SHA-256 digest of the VFS Prolly root', input: anyObj },
-        { name: 'treeRoot', description: 'Return the raw order-keyed Prolly tree CAS root hash', input: anyObj },
+        { name: 'treeRoot', description: 'Return the order-keyed Prolly tree root (a cas:sha256- reference)', input: anyObj },
       ],
     };
   },

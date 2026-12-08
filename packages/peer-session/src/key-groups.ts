@@ -481,7 +481,7 @@ export class KeyGroups {
   }
 
   /**
-   * True when the log has any non-default envelope key group (in `$keys.groups`), any legacy
+   * True when the log has any non-default envelope key group (in `$keys.groups`), any
    * `$reducers` group binding, or any non-default private-group reducer/topic in `kernel`.
    * Full-kernel materialized snapshots are sealed under the `default` epoch key only, so
    * exporting them while non-default groups exist would leak subgroup state to default-only members.

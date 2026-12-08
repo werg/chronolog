@@ -113,9 +113,9 @@ export interface InterpreterStrategy {
    * Compare a live op `entry` against a folded boundary `boundary` in this strategy's canonical
    * order. Returns `> 0` ONLY when `entry` is guaranteed to sort strictly after `boundary`
    * (skipping an unfold/rewind); returns `<= 0` when `entry` sorts at/before `boundary` or when
-   * strict ordering cannot be proved without unfolding.
+   * strict ordering cannot be proved without unfolding. Absent: never provable (always `<= 0`).
    */
-  compareBoundary(entry: KernelOperationInput, boundary: FoldBoundaryKey): number
+  compareBoundary?(entry: KernelOperationInput, boundary: FoldBoundaryKey): number
   /** Populate any per-fact ordering keys needed for unfolded ops before re-ordering them. */
   prepareKeys?(inputs: readonly KernelOperationInput[]): Promise<void>
   /** Project the executing interpretation context for an invocation in `partition` (`'public'` or group id). */
@@ -124,77 +124,64 @@ export interface InterpreterStrategy {
   publicContextFor(context: JsonValue): JsonValue | undefined
 }
 
-/** Fast native `(authorTimestampMs, author, opId)` strategy — zero VM overhead. */
-export class ChronologicalStrategy implements InterpreterStrategy {
-  readonly kind: InterpreterKind = 'chronological'
-  readonly mode: InterpretationMode = 'order-key'
-  readonly foldable = true
-  readonly stability = 'prefix' as const
-  readonly hasEmptyInitialDescription = true
-  readonly #host: InterpreterHostConfig
-  readonly #index: SortedInputIndex<KernelOperationInput>
-  #prepared = false
-
-  constructor(host: InterpreterHostConfig) {
-    this.#host = host
-    this.#index = new SortedInputIndex<KernelOperationInput>(host.compareChronological)
+/**
+ * Order eligible entries by an explicit `selection` sequence (ids absent from `entries` are
+ * skipped), or canonically by `compare` when there is no selection.
+ */
+function orderBySelection(
+  entries: readonly SortedInputEntry<KernelOperationInput>[],
+  selection: readonly string[] | undefined,
+  compare: (a: KernelOperationInput, b: KernelOperationInput) => number,
+): KernelOperationInput[] {
+  if (selection === undefined) return entries.map(e => e.item).sort(compare)
+  const byId = new Map<string, KernelOperationInput>()
+  for (let i = 0; i < entries.length; i++) byId.set(entries[i]!.id, entries[i]!.item)
+  const out: KernelOperationInput[] = []
+  for (let i = 0; i < selection.length; i++) {
+    const item = byId.get(selection[i]!)
+    if (item !== undefined) out.push(item)
   }
-
-  async prepare(): Promise<void> {
-    if (this.#prepared) return
-    await this.#host.cas.put(STD_INTERPRETATION_BYTES, [], 'public')
-    this.#prepared = true
-  }
-
-  plan(_pass: InterpreterPassInput): Promise<InterpreterPlanResult> {
-    return Promise.resolve({
-      context: this.#host.environment.views ?? {},
-      requirements: [],
-    })
-  }
-
-  isOmitted(_opIdHex: string): boolean { return false }
-
-  order(entries: readonly SortedInputEntry<KernelOperationInput>[]): KernelOperationInput[] {
-    return this.#index.update(entries)
-  }
-
-  dropPrefix(k: number): void { this.#index.dropPrefix(k) }
-  resetIndex(): void { this.#index.reset() }
-  reset(): void { this.#index.reset() }
-  compareBoundary(entry: KernelOperationInput, boundary: FoldBoundaryKey): number {
-    const o = operationOrderOf(entry)
-    return compareOperationOrder({ authorTimestampMs: o.authorTimestampMs, author: o.author, opId: entry.opId }, boundary)
-  }
-  contextFor(context: JsonValue, _partition: string): JsonValue { return context }
-  publicContextFor(_context: JsonValue): JsonValue | undefined { return undefined }
+  return out
 }
 
 /**
- * Per-fact pure `orderKey(fact, ctx)` strategy.
- * Memoizes each fact's canonical tuple (or `null` omit) by `opId` for O(1) incremental appends,
- * owns its own `SortedInputIndex`, and deterministically omits ONLY poison facts on
- * `InterpretationFailure('fact')` so a single adversarial write cannot stall the log.
+ * Per-fact `order-key` strategy: each fact sorts by its canonical key tuple, kept in an
+ * incremental `SortedInputIndex` for O(1) appends.
+ * - `OrderKeyStrategy.chronological(host)` is the default `chronological` program, whose key is
+ *   the fixed `(authorTimestampMs, author, opId)`: computed natively, with no VM call per fact.
+ * - Otherwise each fact's pure `orderKey(fact, ctx)` tuple (or `null` omit) is memoized by `opId`;
+ *   ONLY poison facts are omitted on `InterpretationFailure('fact')`, so a single adversarial
+ *   write cannot stall the log.
  */
 export class OrderKeyStrategy implements InterpreterStrategy {
-  readonly kind: InterpreterKind = 'order-key'
+  readonly kind: InterpreterKind
   readonly mode: InterpretationMode = 'order-key'
   readonly foldable = true
   readonly stability: 'prefix' | 'membership'
-  readonly hasEmptyInitialDescription = false
+  readonly hasEmptyInitialDescription: boolean
   readonly #host: InterpreterHostConfig
-  readonly #keys = new Map<string, OrderKeyTuple | null>()
+  /** Memoized program keys; null for the fixed chronological key. */
+  readonly #keys: Map<string, OrderKeyTuple | null> | null
   readonly #index: SortedInputIndex<KernelOperationInput>
+  #prepared = false
 
-  constructor(host: InterpreterHostConfig) {
+  /** The default chronological program: the fixed `(authorTimestampMs, author, opId)` key. */
+  static chronological(host: InterpreterHostConfig): OrderKeyStrategy {
+    return new OrderKeyStrategy(host, true)
+  }
+
+  constructor(host: InterpreterHostConfig, chronological = false) {
     this.#host = host
-    this.stability = isPrefixStableInterpreter(host.genesis) ? 'prefix' : 'membership'
-    this.#index = new SortedInputIndex<KernelOperationInput>((a, b) => this.#compare(a, b))
+    this.kind = chronological ? 'chronological' : 'order-key'
+    this.hasEmptyInitialDescription = chronological
+    this.stability = chronological || isPrefixStableInterpreter(host.genesis) ? 'prefix' : 'membership'
+    this.#keys = chronological ? null : new Map()
+    this.#index = new SortedInputIndex<KernelOperationInput>(chronological ? host.compareChronological : (a, b) => this.#compare(a, b))
   }
 
   #compare(a: KernelOperationInput, b: KernelOperationInput): number {
-    const ka = this.#keys.get(this.#host.opIdHexOf(a))
-    const kb = this.#keys.get(this.#host.opIdHexOf(b))
+    const ka = this.#keys!.get(this.#host.opIdHexOf(a))
+    const kb = this.#keys!.get(this.#host.opIdHexOf(b))
     const aHas = ka !== undefined && ka !== null
     const bHas = kb !== undefined && kb !== null
     if (aHas && bHas) return compareOrderKey(ka, kb)
@@ -203,14 +190,21 @@ export class OrderKeyStrategy implements InterpreterStrategy {
     return this.#host.compareChronological(a, b)
   }
 
-  prepare(): Promise<void> { return Promise.resolve() }
+  async prepare(): Promise<void> {
+    // The chronological program is the standard interpretation module: store it once.
+    if (this.#prepared || this.#keys !== null) return
+    await this.#host.cas.put(STD_INTERPRETATION_BYTES, [], 'public')
+    this.#prepared = true
+  }
 
   async prepareKeys(inputs: readonly KernelOperationInput[]): Promise<void> {
+    const keys = this.#keys
+    if (keys === null) return
     const h = this.#host
     for (const input of inputs) {
       if (h.blindHostMode && h.genesis.privateLog && h.visibilityOf(input) !== 'public') continue
       const id = h.opIdHexOf(input)
-      if (!this.#keys.has(id)) {
+      if (!keys.has(id)) {
         try {
           const key = await deriveOrderKey({
             genesis: h.genesis,
@@ -220,11 +214,11 @@ export class OrderKeyStrategy implements InterpreterStrategy {
             fact: input,
             ...(h.verificationMaxFuel === undefined ? {} : { verificationMaxFuel: h.verificationMaxFuel }),
           })
-          this.#keys.set(id, key)
+          keys.set(id, key)
         } catch (error) {
           if (error instanceof MissingDependencyError) throw error
           if (error instanceof InterpretationFailure && error.kind === 'fact') {
-            this.#keys.set(id, null)
+            keys.set(id, null)
           } else {
             throw error
           }
@@ -241,7 +235,7 @@ export class OrderKeyStrategy implements InterpreterStrategy {
     }
   }
 
-  isOmitted(opIdHex: string): boolean { return this.#keys.get(opIdHex) === null }
+  isOmitted(opIdHex: string): boolean { return this.#keys?.get(opIdHex) === null }
 
   order(entries: readonly SortedInputEntry<KernelOperationInput>[]): KernelOperationInput[] {
     return this.#index.update(entries)
@@ -252,6 +246,10 @@ export class OrderKeyStrategy implements InterpreterStrategy {
   reset(): void { this.#index.reset() }
 
   compareBoundary(entry: KernelOperationInput, boundary: FoldBoundaryKey): number {
+    if (this.#keys === null) {
+      const o = operationOrderOf(entry)
+      return compareOperationOrder({ authorTimestampMs: o.authorTimestampMs, author: o.author, opId: entry.opId }, boundary)
+    }
     const entryKey = this.#keys.get(this.#host.opIdHexOf(entry))
     const boundaryKey = this.#keys.get(bytesToHex(boundary.opId))
     if (entryKey !== undefined && entryKey !== null && boundaryKey !== undefined && boundaryKey !== null) {
@@ -311,15 +309,7 @@ export class AppendOnlyStrategy implements InterpreterStrategy {
   isOmitted(opIdHex: string): boolean { return this.#settledOmitted.has(opIdHex) }
 
   order(entries: readonly SortedInputEntry<KernelOperationInput>[], selection?: readonly string[]): KernelOperationInput[] {
-    if (selection === undefined) return entries.map(e => e.item).sort(this.#host.compareChronological)
-    const byId = new Map<string, KernelOperationInput>()
-    for (let i = 0; i < entries.length; i++) byId.set(entries[i]!.id, entries[i]!.item)
-    const out: KernelOperationInput[] = []
-    for (let i = 0; i < selection.length; i++) {
-      const item = byId.get(selection[i]!)
-      if (item !== undefined) out.push(item)
-    }
-    return out
+    return orderBySelection(entries, selection, this.#host.compareChronological)
   }
 
   dropPrefix(k: number): void {
@@ -341,8 +331,6 @@ export class AppendOnlyStrategy implements InterpreterStrategy {
     this.#maxFoldedHeight = 0
     this.#lastSettledHeights = []
   }
-
-  compareBoundary(_entry: KernelOperationInput, _boundary: FoldBoundaryKey): number { return 0 }
 
   contextFor(context: JsonValue, _partition: string): JsonValue { return context }
   publicContextFor(_context: JsonValue): JsonValue | undefined { return undefined }
@@ -509,21 +497,12 @@ export class DeriveStrategy implements InterpreterStrategy {
   isOmitted(_opIdHex: string): boolean { return false }
 
   order(entries: readonly SortedInputEntry<KernelOperationInput>[], selection?: readonly string[]): KernelOperationInput[] {
-    if (selection === undefined) return entries.map(e => e.item).sort(this.#host.compareChronological)
-    const byId = new Map<string, KernelOperationInput>()
-    for (let i = 0; i < entries.length; i++) byId.set(entries[i]!.id, entries[i]!.item)
-    const out: KernelOperationInput[] = []
-    for (let i = 0; i < selection.length; i++) {
-      const item = byId.get(selection[i]!)
-      if (item !== undefined) out.push(item)
-    }
-    return out
+    return orderBySelection(entries, selection, this.#host.compareChronological)
   }
 
   dropPrefix(_k: number): void { /* non-foldable */ }
   resetIndex(): void { /* stateless */ }
   reset(): void { /* stateless */ }
-  compareBoundary(_entry: KernelOperationInput, _boundary: FoldBoundaryKey): number { return 0 }
 
   contextFor(context: JsonValue, partition: string): JsonValue {
     return this.#partitioned ? scopedInterpretationContext(context, partition) : context
@@ -572,7 +551,7 @@ export class DeriveStrategy implements InterpreterStrategy {
 
 /** Instantiate the single plug-in interpreter strategy for a log's genesis binding. */
 export function createInterpreterStrategy(host: InterpreterHostConfig): InterpreterStrategy {
-  if (canUseChronologicalIndex(host.genesis)) return new ChronologicalStrategy(host)
+  if (canUseChronologicalIndex(host.genesis)) return OrderKeyStrategy.chronological(host)
   const mode = interpretationMode(host.genesis)
   if (mode === 'order-key') return new OrderKeyStrategy(host)
   if (mode === 'append-only') return new AppendOnlyStrategy(host)

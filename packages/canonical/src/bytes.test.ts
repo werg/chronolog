@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { bytesToHex, hexToBytes, utf8 } from './bytes.js'
+import { base64ToBytes, bytesToBase64, bytesToHex, hexToBytes, utf8 } from './bytes.js'
 import { decodeCanonicalCbor, DEFAULT_DECODE_LIMITS, encodeCanonicalCbor } from './cbor.js'
 import { CanonicalError } from './errors.js'
 it('encodes every byte and offset view identically to the original hex codec without changing accepted hex input', () => {
@@ -37,4 +37,18 @@ describe('utf8 and CBOR string heads', () => {
     const map = new Map<string, null>(Array.from({ length: 300 }, (_, i) => [`k${i}`, null]))
     expect(decodeCanonicalCbor(encodeCanonicalCbor(map), DEFAULT_DECODE_LIMITS)).toEqual(map)
   })
+})
+
+it('encodes base64 exactly as RFC 4648 and decodes base64 and base64url, rejecting malformed text', () => {
+  const oracle = (bytes: Uint8Array): string => btoa(String.fromCharCode(...bytes))
+  const allocation = Uint8Array.from({ length: 70_001 }, (_, index) => (index * 7) % 256)
+  for (const length of [0, 1, 2, 3, 4, 5, 255, 256, 257, 6144, 70_001]) {
+    const bytes = allocation.subarray(0, length)
+    const encoded = bytesToBase64(bytes)
+    if (length <= 6144) expect(encoded).toBe(oracle(bytes))
+    expect(base64ToBytes(encoded)).toEqual(bytes)
+    expect(base64ToBytes(encoded.replace(/=+$/u, ''))).toEqual(bytes)
+    expect(base64ToBytes(encoded.replaceAll('+', '-').replaceAll('/', '_'))).toEqual(bytes)
+  }
+  for (const invalid of ['A', 'AB=', 'A===', 'AB C', 'AB\n', 'é0==', 'AB=A', 'AR==']) expect(() => base64ToBytes(invalid)).toThrow('Base64 text is malformed')
 })

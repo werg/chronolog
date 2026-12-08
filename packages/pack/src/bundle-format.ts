@@ -1,3 +1,4 @@
+import { compareCodePoints, compareEntryKeys } from '@chronolog/canonical'
 import type { GenesisCasNode } from '@chronolog/peer-session'
 import type { CasPartition } from '@chronolog/records'
 import { createLockfile, type ChronologLockfile } from './lockfile.js'
@@ -43,7 +44,7 @@ export function serializePackedBundle(
     sortedImports[key] = bundle.imports[key]!
   }
   const sortedNodes = [...bundle.casNodes]
-    .sort((a, b) => a.partition.localeCompare(b.partition) || a.hash.localeCompare(b.hash))
+    .sort((a, b) => compareCodePoints(a.partition, b.partition) || compareCodePoints(a.hash, b.hash))
     .map(node => ({
       hash: node.hash,
       partition: node.partition,
@@ -76,7 +77,7 @@ export function deserializePackedBundle(raw: string | SerializedPackedBundle): D
     throw new Error('PACKED_BUNDLE_INVALID')
   }
   const imports: Record<string, string> = {}
-  for (const [k, v] of Object.entries(obj.imports as Record<string, unknown>).sort(([a], [b]) => a.localeCompare(b))) {
+  for (const [k, v] of Object.entries(obj.imports as Record<string, unknown>).sort(compareEntryKeys)) {
     if (typeof v !== 'string') throw new Error(`PACKED_BUNDLE_IMPORT_INVALID:${k}`)
     imports[k] = v
   }

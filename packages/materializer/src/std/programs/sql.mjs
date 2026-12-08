@@ -1,5 +1,6 @@
 import { componentProgram } from 'chronolog/reducer';
 import { openDb } from 'chronolog:sqlite';
+import { rowsToObjects } from './shared/sqlite-db.mjs';
 import { applyRls, enableAuditLog, ensureConflictsTable, getOwnedTables, queryAuditHistory, recordConflict, recordTableOwners, stampRowOp } from 'chronolog/rls';
 
 function extractTouchedTables(sql) {
@@ -191,13 +192,6 @@ function normalizeEvents(events) {
   return out;
 }
 
-function rowsToObjects(res) {
-  return res.rows.map(row => {
-    const obj = {};
-    for (let i = 0; i < res.columns.length; i++) obj[res.columns[i]] = row[i];
-    return obj;
-  });
-}
 
 function mergeRlsPolicies(existing, incoming) {
   const next = { ...existing };

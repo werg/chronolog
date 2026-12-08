@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { decodeUtf8, utf8 } from '@chronolog/canonical'
+import { base64ToBytes, decodeUtf8, utf8 } from '@chronolog/canonical'
 import { QuickJsSandbox, STANDARD_MODULE_SOURCES } from '@chronolog/materializer'
 import { ContentAddressedStore, gitBlobHash, gitTreeHashFromFiles, MemoryBytesStore } from '@chronolog/records'
 import { LogApplicationSession } from './log-application.js'
@@ -75,7 +75,7 @@ describe('Milestone 2: Prolly-backed chronolog/vfs + zero-Linux Git bridge', () 
     view.release()
     expect(rawState.format).toBe('chronolog-vfs/v2')
     expect(typeof rawState.treeRoot).toBe('string')
-    expect(rawState.treeRoot.length).toBe(64)
+    expect(rawState.treeRoot).toMatch(/^cas:sha256-[0-9a-f]{64}$/u)
     expect(JSON.stringify(rawState).length).toBeLessThan(200)
 
     // 3. Verify both POSIX queries (`readdir`, `readRange`, `treeRoot`) and `chronolog/fs` compat (`list`, `tree`, `conflicts`)
@@ -89,7 +89,7 @@ describe('Milestone 2: Prolly-backed chronolog/vfs + zero-Linux Git bridge', () 
     expect(fsList.entries).toHaveLength(1)
     expect(fsList.entries[0]?.path).toBe('/src/app.ts')
 
-    const readSlice = await app.query<{ bytes: number[]; size: number }>('vfs', {
+    const readSlice = await app.query<{ base64: string; size: number }>('vfs', {
       query: 'readRange',
       arguments: {
         path: '/src/app.ts',
@@ -97,7 +97,9 @@ describe('Milestone 2: Prolly-backed chronolog/vfs + zero-Linux Git bridge', () 
         length: 11,
       },
     })
-    expect(decodeUtf8(Uint8Array.from(readSlice.bytes))).toBe('answer = 42')
+    expect(decodeUtf8(base64ToBytes(readSlice.base64))).toBe('answer = 42')
+    const readText = await app.query<{ text: string }>('vfs', { query: 'readRange', arguments: { path: '/src/app.ts', encoding: 'utf8' } })
+    expect(readText.text).toBe('export const answer = 42\n')
 
     const treeRootRes = await app.query<string>('vfs', { query: 'treeRoot', arguments: {} })
     expect(treeRootRes).toBe(rawState.treeRoot)
@@ -187,6 +189,34 @@ describe('Milestone 2: Prolly-backed chronolog/vfs + zero-Linux Git bridge', () 
     await resolveSub.finalized()
     const afterResolve = await app.query<{ conflicts: unknown[] }>('vfs', { query: 'conflicts', arguments: {} })
     expect(afterResolve.conflicts).toHaveLength(0)
+
+    // 6. A file written by `ref` exports its blob, never an empty file
+    const blobBytes = utf8('content held by a CAS blob\n')
+    const blobHash = await app.cas.put(blobBytes, [], 'public')
+    const refSub = await app.submit({
+      updates: [{ topic: 'vfs', input: { command: 'writeFile', arguments: { path: '/blob.txt', ref: `cas:sha256-${blobHash}`, size: blobBytes.byteLength } } }],
+    })
+    await app.sync()
+    expect((await refSub.finalized()).outcome).toBe('accepted')
+    const withRef = await exportVfsToGitTree(app.cas, await app.query<string>('vfs', { query: 'treeRoot', arguments: {} }))
+    expect(decodeUtf8(withRef.files['blob.txt']!)).toBe('content held by a CAS blob\n')
+    const unresolvedSub = await app.submit({
+      updates: [{ topic: 'vfs', input: { command: 'writeFile', arguments: { path: '/external.bin', ref: 'https://example.invalid/x', size: 3 } } }],
+    })
+    await app.sync()
+    await unresolvedSub.finalized()
+    const unresolvedRoot = await app.query<string>('vfs', { query: 'treeRoot', arguments: {} })
+    await expect(exportVfsToGitTree(app.cas, unresolvedRoot)).rejects.toThrow('VFS_GIT_REF_UNRESOLVED:/external.bin')
+    const resolved = await exportVfsToGitTree(app.cas, unresolvedRoot, { resolveRef: ref => (ref === 'https://example.invalid/x' ? utf8('abc') : null) })
+    expect(decodeUtf8(resolved.files['external.bin']!)).toBe('abc')
+
+    // 7. Checking out another tree removes what it does not name: the VFS exports exactly its treeSha
+    const nextFiles = { 'src/app.ts': 'export const answer = 7\n', 'src/lib/util.ts': 'export {}\n' }
+    const nextCheckout = await checkoutGitTreeToVfs(app, { vfsTopic: 'vfs', files: nextFiles })
+    expect(nextCheckout.deletedCount).toBeGreaterThan(0)
+    const nextExport = await exportVfsToGitTree(app.cas, await app.query<string>('vfs', { query: 'treeRoot', arguments: {} }))
+    expect(Object.keys(nextExport.files).sort()).toEqual(['src/app.ts', 'src/lib/util.ts'])
+    expect(nextExport.treeSha).toBe(nextCheckout.treeSha)
 
     await app.close()
   })

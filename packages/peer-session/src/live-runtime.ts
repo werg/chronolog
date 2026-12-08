@@ -1,4 +1,4 @@
-import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
+import { bytesToHex, compareCodePoints, hexToBytes, sha256Sync, utf8 } from '@chronolog/canonical'
 import {
   decodeSignedFact,
   encodeSignedFact,
@@ -29,6 +29,7 @@ export interface ChannelFrame {
   readonly kind: FramedChannelKind
   readonly encoding: 'utf8' | 'hex' | 'json'
   readonly data: string | JsonValue
+  /** The verified author of the signed fact that carried this frame (never taken from the payload). */
   readonly authorId: string
   readonly sentAtMs: number
 }
@@ -65,9 +66,25 @@ export interface FramedChannel {
   close(): void
 }
 
+/** Something the runtime did not apply as-is, reported instead of being dropped silently. */
+export type LiveRuntimeDiagnostic =
+  /** A relayed frame that is not a decodable signed fact (or carries malformed stream metadata). */
+  | { readonly kind: 'relay-malformed'; readonly topic: string; readonly error: unknown }
+  /** A relayed signed fact the engine refused (bad signature, wrong log, unauthorized, superseded, ...). */
+  | { readonly kind: 'relay-rejected'; readonly topic: string; readonly factId: string; readonly reason: string }
+  /** Applying a relayed fact or the relay subscription itself failed. */
+  | { readonly kind: 'relay-failed'; readonly topic: string; readonly error: unknown }
+  /**
+   * A fact anchored to a state this replica does not hold was reduced against its current durable
+   * state instead; its results and change events carry `stale: true`.
+   */
+  | { readonly kind: 'stale-anchor'; readonly topic: string; readonly factId: string; readonly anchorStateRoot: string; readonly stateRoot: string }
+
 export interface LiveRuntimeOptions {
   /** Signal topic prefix for `ephemeral-shared` topics/channels (default: `'ephemeral/'`). */
   readonly signalPrefix?: string
+  /** Called with every diagnostic (also kept, bounded, in `LiveRuntime.diagnostics()`). */
+  readonly onDiagnostic?: (diagnostic: LiveRuntimeDiagnostic) => void
 }
 
 export interface LiveRuntime {
@@ -92,6 +109,8 @@ export interface LiveRuntime {
   onEphemeralChange(topic: string, listener: EphemeralChangeListener): () => void
   /** Open a typed `FramedChannel` (PTY, pipe, preview, framebuffer, gpu-surface) backed by a self-sovereign ephemeral topic. */
   openChannel(options: OpenChannelOptions): FramedChannel
+  /** The most recent diagnostics (bounded), oldest first. */
+  diagnostics(): readonly LiveRuntimeDiagnostic[]
   close(): void
 }
 
@@ -110,26 +129,30 @@ function isRelayedEphemeralWire(value: unknown): value is RelayedEphemeralWire {
     typeof rec.factHex === 'string'
 }
 
-function hexToU8(hex: string): Uint8Array {
-  const out = new Uint8Array(hex.length / 2)
-  for (let i = 0; i < out.length; i++) {
-    out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16)
-  }
-  return out
+function isStreamMeta(value: unknown): value is EphemeralStreamMeta {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false
+  const rec = value as Record<string, unknown>
+  return typeof rec.streamId === 'string' && Number.isSafeInteger(rec.seq) && typeof rec.anchorStateRoot === 'string' &&
+    (rec.supersedesStream === undefined || typeof rec.supersedesStream === 'string') &&
+    (rec.expiresAtMs === undefined || Number.isFinite(rec.expiresAtMs))
 }
+
+const MAX_DIAGNOSTICS = 64
+const MAX_HELD_ANCHORS = 32
 
 /** Built-in deterministic ring-buffer stream reducer backing `FramedChannel` ephemeral topics. */
 function createChannelStreamProgram(maxBuffer: number): DomainProgram {
   return {
     hash: bytesToHex(sha256Sync(utf8(`chronolog/ephemeral-channel-stream/v1:${maxBuffer}`))),
-    reduce(state, command, input) {
+    reduce(state, command, input, ctx) {
       const prev = (state !== null && typeof state === 'object' && Array.isArray((state as { frames?: unknown }).frames))
         ? (state as { readonly frames: readonly ChannelFrame[] }).frames
         : []
       if (command !== 'frame' || input === null || typeof input !== 'object') {
         return { state: { frames: prev, lastFrame: prev[prev.length - 1] ?? null } }
       }
-      const frame = input as ChannelFrame
+      // The frame's author is the fact's verified signer, whatever the payload claims.
+      const frame: ChannelFrame = { ...(input as ChannelFrame), authorId: ctx.authorHex }
       const next = prev.concat(frame)
       if (next.length > maxBuffer) next.splice(0, next.length - maxBuffer)
       return { state: { frames: next, lastFrame: frame } }
@@ -161,13 +184,10 @@ function sessionAuthorityOracle(session: LogApplicationSession): AuthorityOracle
   }
 }
 
-/** Capture read-only durable topic states for one-way durable -> ephemeral reads. */
-function captureDurableTopics(session: LogApplicationSession, anchor?: SnapshotHandle): Readonly<Record<string, unknown>> {
+/** Capture the read-only durable topics a program declares it reads (`spec.reads`), one way. */
+function captureDurableTopics(session: LogApplicationSession, reads: readonly string[], anchor?: SnapshotHandle): Readonly<Record<string, unknown>> {
   const out: Record<string, unknown> = {}
-  const topics = session.genesis.domains.flatMap(d => d.topics)
-  for (const t of topics) {
-    out[t] = anchor !== undefined ? anchor.topic(t) : session.topic(t)
-  }
+  for (const t of reads) out[t] = anchor !== undefined ? anchor.topic(t) : session.topic(t)
   return out
 }
 
@@ -184,7 +204,63 @@ export function createLiveRuntime(session: LogApplicationSession, options: LiveR
   const authority = sessionAuthorityOracle(session)
   const topicSpecs = new Map<string, EphemeralTopicSpec>()
   const stoppers = new Set<() => void>()
+  const diagnostics: LiveRuntimeDiagnostic[] = []
+  /** Snapshots local callers anchored to, by state root, so relayed facts anchored there reduce against them. */
+  const heldAnchors = new Map<string, SnapshotHandle>()
   let streamCounter = 0
+
+  const report = (diagnostic: LiveRuntimeDiagnostic): void => {
+    diagnostics.push(diagnostic)
+    if (diagnostics.length > MAX_DIAGNOSTICS) diagnostics.splice(0, diagnostics.length - MAX_DIAGNOSTICS)
+    options.onDiagnostic?.(diagnostic)
+  }
+  const holdAnchor = (anchor: SnapshotHandle | undefined): void => {
+    if (anchor === undefined) return
+    heldAnchors.delete(anchor.stateRoot)
+    heldAnchors.set(anchor.stateRoot, anchor)
+    if (heldAnchors.size > MAX_HELD_ANCHORS) heldAnchors.delete(heldAnchors.keys().next().value!)
+  }
+  /**
+   * The durable topics `spec` reads, at `anchorStateRoot` when this replica holds that state;
+   * otherwise at its current state, flagged stale (a program reading nothing is never stale).
+   */
+  const durableAt = (spec: EphemeralTopicSpec, anchorStateRoot: string | undefined): { readonly topics: Readonly<Record<string, unknown>>; readonly stale: boolean } => {
+    const reads = spec.reads ?? []
+    if (reads.length === 0 || anchorStateRoot === undefined) return { topics: captureDurableTopics(session, reads), stale: false }
+    const held = heldAnchors.get(anchorStateRoot)
+    if (held !== undefined) {
+      // A handle its owner has since released no longer serves reads: forget it.
+      try { return { topics: captureDurableTopics(session, reads, held), stale: false } } catch { heldAnchors.delete(anchorStateRoot) }
+    }
+    return { topics: captureDurableTopics(session, reads), stale: session.session.computeStateRoot() !== anchorStateRoot }
+  }
+
+  const applyRelayed = async (spec: EphemeralTopicSpec, wire: RelayedEphemeralWire): Promise<void> => {
+    let fact
+    try {
+      if (wire.stream !== undefined && !isStreamMeta(wire.stream)) throw new Error('EPHEMERAL_STREAM_META_INVALID')
+      fact = decodeSignedFact(hexToBytes(wire.factHex))
+    } catch (error) {
+      report({ kind: 'relay-malformed', topic: spec.topic, error })
+      return
+    }
+    const durable = durableAt(spec, wire.stream?.anchorStateRoot)
+    const results = await ephemeral.applySignedFact({
+      fact,
+      authority,
+      authorityPosition: Number.MAX_SAFE_INTEGER,
+      durableTopics: durable.topics,
+      localViewReader: (d, v, k) => session.getViewEngine(d)?.lookupJson(v, k),
+      ...(wire.stream !== undefined ? { stream: wire.stream } : {}),
+      ...(durable.stale ? { stale: true } : {}),
+    })
+    for (const result of results) {
+      if (!result.ok) report({ kind: 'relay-rejected', topic: result.topic || spec.topic, factId: result.factId, reason: result.reason ?? 'unknown' })
+      else if (durable.stale && wire.stream !== undefined) {
+        report({ kind: 'stale-anchor', topic: result.topic, factId: result.factId, anchorStateRoot: wire.stream.anchorStateRoot, stateRoot: session.session.computeStateRoot() })
+      }
+    }
+  }
 
   const registerEphemeralTopic = (spec: EphemeralTopicSpec): (() => void) => {
     ephemeral.registerTopic(spec)
@@ -197,23 +273,18 @@ export function createLiveRuntime(session: LogApplicationSession, options: LiveR
         try {
           for await (const sig of session.signals.subscribe({ topics: [sigTopic], signal: ac.signal })) {
             if (ac.signal.aborted) break
-            if (!isRelayedEphemeralWire(sig.payload) || sig.payload.topic !== spec.topic) continue
+            if (!isRelayedEphemeralWire(sig.payload) || sig.payload.topic !== spec.topic) {
+              report({ kind: 'relay-malformed', topic: spec.topic, error: new Error('EPHEMERAL_RELAY_WIRE_INVALID') })
+              continue
+            }
             try {
-              const fact = decodeSignedFact(hexToU8(sig.payload.factHex))
-              await ephemeral.applySignedFact({
-                fact,
-                authority,
-                authorityPosition: Number.MAX_SAFE_INTEGER,
-                durableTopics: captureDurableTopics(session),
-                localViewReader: (d, v, k) => session.getViewEngine(d)?.lookupJson(v, k),
-                ...(sig.payload.stream !== undefined ? { stream: sig.payload.stream } : {}),
-              })
-            } catch {
-              // Malformed or invalidly signed ephemeral relay frame is ignored cleanly
+              await applyRelayed(spec, sig.payload)
+            } catch (error) {
+              report({ kind: 'relay-failed', topic: spec.topic, error })
             }
           }
-        } catch {
-          // Subscription closed/aborted
+        } catch (error) {
+          if (!ac.signal.aborted && !session.signal.aborted) report({ kind: 'relay-failed', topic: spec.topic, error })
         }
       })()
     }
@@ -233,11 +304,12 @@ export function createLiveRuntime(session: LogApplicationSession, options: LiveR
     const spec = topicSpecs.get(params.topic)
     if (spec === undefined) throw new Error(`EPHEMERAL_TOPIC_UNKNOWN:${params.topic}`)
     const nowMs = Date.now()
-    const anchorStateRoot = params.stream?.anchorStateRoot ?? params.anchor?.revision.stateRoot ?? session.session.computeStateRoot()
+    const anchorStateRoot = params.stream?.anchorStateRoot ?? params.anchor?.stateRoot ?? session.session.computeStateRoot()
     const streamMeta: EphemeralStreamMeta | undefined = params.stream === undefined
       ? undefined
       : { ...params.stream, anchorStateRoot }
 
+    holdAnchor(params.anchor)
     const fact = signFact(
       {
         v: 1,
@@ -254,7 +326,7 @@ export function createLiveRuntime(session: LogApplicationSession, options: LiveR
       fact,
       authority,
       authorityPosition: Number.MAX_SAFE_INTEGER,
-      durableTopics: captureDurableTopics(session, params.anchor),
+      durableTopics: captureDurableTopics(session, spec.reads ?? [], params.anchor),
       localViewReader: (d, v, k) => session.getViewEngine(d)?.lookupJson(v, k),
       ...(streamMeta !== undefined ? { stream: streamMeta } : {}),
       nowMs,
@@ -281,7 +353,8 @@ export function createLiveRuntime(session: LogApplicationSession, options: LiveR
     const tier = spec.tier
     const maxBuffer = Math.max(1, spec.maxBufferedFrames ?? 256)
     const echoLocal = spec.echoLocal ?? true
-    const anchorStateRoot = spec.anchor?.revision.stateRoot ?? session.session.computeStateRoot()
+    holdAnchor(spec.anchor)
+    const anchorStateRoot = spec.anchor?.stateRoot ?? session.session.computeStateRoot()
     const streamId = bytesToHex(sha256Sync(utf8(`${session.logId}:${session.publicKeyHex}:${spec.channelId}:${++streamCounter}`))).slice(0, 24)
     const ephemeralTopicName = `channel/${spec.channelId}`
 
@@ -409,9 +482,11 @@ export function createLiveRuntime(session: LogApplicationSession, options: LiveR
       return ephemeral.subscribe(topic, listener)
     },
     openChannel,
+    diagnostics: () => diagnostics.slice(),
     close() {
       for (const stop of [...stoppers]) stop()
       stoppers.clear()
+      heldAnchors.clear()
     },
   }
 }
@@ -473,7 +548,7 @@ export function createWakeScheduler(options: { readonly now?: () => number } = {
   const tick = async (currentMs: number = now()): Promise<number> => {
     const due = [...entries.values()]
       .filter(e => e.wakeAtMs <= currentMs)
-      .sort((a, b) => (a.wakeAtMs - b.wakeAtMs) || a.id.localeCompare(b.id))
+      .sort((a, b) => (a.wakeAtMs - b.wakeAtMs) || compareCodePoints(a.id, b.id))
     for (const e of due) entries.delete(e.id)
     for (const e of due) {
       await e.onWake(currentMs)
@@ -573,7 +648,7 @@ export function createCloudflareDoAlarmScheduler(options: {
   }
 
   const saveAndRearm = async (map: ReadonlyMap<string, DurableAlarmEntry>): Promise<void> => {
-    const sorted = [...map.values()].sort((a, b) => (a.wakeAtMs - b.wakeAtMs) || a.id.localeCompare(b.id))
+    const sorted = [...map.values()].sort((a, b) => (a.wakeAtMs - b.wakeAtMs) || compareCodePoints(a.id, b.id))
     await storage.put(storageKey, sorted)
     if (sorted.length === 0) {
       await storage.deleteAlarm()
@@ -596,13 +671,13 @@ export function createCloudflareDoAlarmScheduler(options: {
     },
     async list() {
       const map = await loadMap()
-      return [...map.values()].sort((a, b) => (a.wakeAtMs - b.wakeAtMs) || a.id.localeCompare(b.id))
+      return [...map.values()].sort((a, b) => (a.wakeAtMs - b.wakeAtMs) || compareCodePoints(a.id, b.id))
     },
     async onAlarm(dispatch, currentMs = now()) {
       const map = await loadMap()
       const due = [...map.values()]
         .filter(e => e.wakeAtMs <= currentMs)
-        .sort((a, b) => (a.wakeAtMs - b.wakeAtMs) || a.id.localeCompare(b.id))
+        .sort((a, b) => (a.wakeAtMs - b.wakeAtMs) || compareCodePoints(a.id, b.id))
       for (const e of due) map.delete(e.id)
       await saveAndRearm(map)
       for (const e of due) {

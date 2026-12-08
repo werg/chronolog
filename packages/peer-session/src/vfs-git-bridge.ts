@@ -1,4 +1,4 @@
-import { decodeUtf8, utf8 } from '@chronolog/canonical'
+import { bytesToBase64, decodeUtf8, utf8 } from '@chronolog/canonical'
 import { rangeProllyEntries } from '@chronolog/prolly'
 import {
   computeGitCommitSha1,
@@ -7,13 +7,13 @@ import {
   gitTreeHashFromFiles,
   MerklePageFile,
   putTreeDag,
+  readBlobDag,
   tryParseCasRef,
   type CasPartition,
   type ContentAddressedStore,
   type GitCommitHashInput,
   type GitIdentity,
   type GitSpecialFileMode,
-  type MerklePageSize,
 } from '@chronolog/records'
 import type { LogApplicationSession } from './log-application.js'
 
@@ -26,6 +26,26 @@ export interface VfsEntryRecord {
   readonly pageSize?: number
   readonly target?: string
   readonly version?: number
+  /** Content held outside the pages (`writeFile` with `ref`, the `chronolog/fs` form). */
+  readonly ref?: unknown
+}
+
+/** Bytes of a file whose content is a `ref`, or `null` when the resolver does not know the ref. */
+export type VfsRefResolver = (ref: unknown, entry: VfsEntryRecord) => Promise<Uint8Array | null> | Uint8Array | null
+
+const HEX32 = /^[0-9a-f]{64}$/u
+
+/** The CAS blob a `ref` names: a `cas:sha256-` reference, a bare hash, or a `chronolog-blob-v2` descriptor. */
+function refBlobHash(ref: unknown): string | null {
+  if (typeof ref === 'string') {
+    const hash = tryParseCasRef(ref) ?? ref
+    return HEX32.test(hash) ? hash : null
+  }
+  if (ref !== null && typeof ref === 'object') {
+    const record = ref as Record<string, unknown>
+    if (record.profile === 'chronolog-blob-v2' && typeof record.hash === 'string' && HEX32.test(record.hash)) return record.hash
+  }
+  return null
 }
 
 export interface ExportedGitTreeFromVfs {
@@ -53,6 +73,12 @@ export async function exportVfsToGitTree(
   options: {
     readonly partition?: CasPartition
     readonly subpath?: string
+    /**
+     * Resolves `ref` content the CAS does not hold as a plain blob (an encrypted authored-content
+     * reference, an external URL). Without it, or when it answers `null`, such a file fails the
+     * export (`VFS_GIT_REF_UNRESOLVED`) rather than being exported empty.
+     */
+    readonly resolveRef?: VfsRefResolver
     readonly commit?: {
       readonly parents?: readonly string[]
       readonly author: GitIdentity
@@ -65,7 +91,8 @@ export async function exportVfsToGitTree(
   const rawSub = options.subpath?.replace(/^\/+|\/+$/gu, '') ?? ''
   const prefix = rawSub.length > 0 ? `/${rawSub}/` : '/'
 
-  const entries = await rangeProllyEntries(cas, vfsTreeRoot, {
+  const treeRoot = tryParseCasRef(vfsTreeRoot) ?? vfsTreeRoot
+  const entries = await rangeProllyEntries(cas, treeRoot, {
     partition,
     start: utf8(prefix),
   })
@@ -89,20 +116,22 @@ export async function exportVfsToGitTree(
       fileModes[relPath] = '120000'
     } else if (typeof meta.pageRoot === 'string' && meta.pageRoot.length > 0) {
       const rootHash = tryParseCasRef(meta.pageRoot) ?? meta.pageRoot
-      const ps: MerklePageSize = meta.pageSize === 16384 ? 16384 : meta.pageSize === 65536 ? 65536 : 4096
       const pf = new MerklePageFile({
         dbRoot: rootHash,
         cas,
         partition,
-        pageSize: ps,
         onMissingCas: h => { throw new Error(`VFS_GIT_MISSING_CAS:${h}`) },
       })
       bytes = pf.readRange(0, pf.byteLength)
-      if (((meta.mode ?? 0o644) & 0o111) !== 0) {
-        fileModes[relPath] = '100755'
-      }
+    } else if (meta.ref !== undefined && meta.ref !== null) {
+      const resolved = await resolveFileRef(cas, partition, meta, options.resolveRef)
+      if (resolved === null) throw new Error(`VFS_GIT_REF_UNRESOLVED:${keyPath}`)
+      bytes = resolved
     } else {
       bytes = new Uint8Array(0)
+    }
+    if (meta.kind === 'file' && ((meta.mode ?? 0o644) & 0o111) !== 0) {
+      fileModes[relPath] = '100755'
     }
 
     files[relPath] = bytes
@@ -137,11 +166,22 @@ export async function exportVfsToGitTree(
   }
 }
 
+async function resolveFileRef(cas: ContentAddressedStore, partition: CasPartition, meta: VfsEntryRecord, resolveRef: VfsRefResolver | undefined): Promise<Uint8Array | null> {
+  const hash = refBlobHash(meta.ref)
+  if (hash !== null) {
+    const bytes = await readBlobDag(cas, hash, partition)
+    if (bytes !== null) return bytes
+  }
+  return resolveRef === undefined ? null : await resolveRef(meta.ref, meta)
+}
+
 /**
  * Pure-JS, zero-Linux checkout of a Git file tree directly into a `chronolog/vfs` topic.
  *
  * Updates the exact Prolly+MerklePage VFS state that JS apps, Tendriller pages, and
- * running Linux guests (`virtio-9p` with `cache=none`) all observe immediately.
+ * running Linux guests (`virtio-9p` with `cache=none`) all observe immediately. Paths under the
+ * mount prefix that the tree does not name are deleted first (directories the tree does not need
+ * included, `.git` excepted), so the VFS afterwards exports to exactly the returned `treeSha`.
  */
 export async function checkoutGitTreeToVfs(
   app: LogApplicationSession,
@@ -151,11 +191,34 @@ export async function checkoutGitTreeToVfs(
     readonly files: Readonly<Record<string, Uint8Array | string>>
     readonly fileModes?: Readonly<Record<string, GitSpecialFileMode>>
   },
-): Promise<{ readonly treeSha: string; readonly writtenCount: number }> {
+): Promise<{ readonly treeSha: string; readonly writtenCount: number; readonly deletedCount: number }> {
   const vfsTopic = params.vfsTopic ?? 'vfs'
   const mountPrefix = (params.mountPrefix ?? '').replace(/\/+$/gu, '')
   const sortedPaths = Object.keys(params.files).sort()
-  const updates = []
+  const updates: { readonly topic: string; readonly input: { readonly command: string; readonly arguments: Record<string, unknown> } }[] = []
+
+  // What the tree needs: its files and every directory above them.
+  const wantedFiles = new Set<string>()
+  const wantedDirs = new Set<string>()
+  for (const relPath of sortedPaths) {
+    const fullPath = `${mountPrefix}/${relPath.replace(/^\/+/u, '')}`
+    wantedFiles.add(fullPath)
+    for (let i = fullPath.lastIndexOf('/'); i > 0; i = fullPath.lastIndexOf('/', i - 1)) wantedDirs.add(fullPath.slice(0, i))
+  }
+  const existing = await app.query<{ readonly entries: readonly VfsEntryRecord[] }>(vfsTopic, { query: 'tree', arguments: {} })
+  const prefix = `${mountPrefix}/`
+  let removedDir: string | null = null
+  for (const entry of [...existing.entries].sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))) {
+    const path = entry.path
+    if (!path.startsWith(prefix) || path.length === prefix.length) continue
+    if (removedDir !== null && path.startsWith(`${removedDir}/`)) continue
+    const rel = path.slice(prefix.length)
+    if (rel === '.git' || rel.startsWith('.git/')) continue
+    const keep = entry.kind === 'dir' ? wantedDirs.has(path) : wantedFiles.has(path)
+    if (keep) continue
+    updates.push({ topic: vfsTopic, input: { command: 'delete', arguments: { path } } })
+    if (entry.kind === 'dir') removedDir = path
+  }
 
   for (const relPath of sortedPaths) {
     const cleanRel = relPath.replace(/^\/+/u, '')
@@ -174,7 +237,7 @@ export async function checkoutGitTreeToVfs(
           command: 'writeFile',
           arguments: {
             path: fullPath,
-            bytes: Array.from(bytes),
+            base64: bytesToBase64(bytes),
             mode: mode === '100755' ? 0o755 : 0o644,
           },
         },
@@ -182,7 +245,7 @@ export async function checkoutGitTreeToVfs(
     }
   }
 
-  // Submit in bounded batches (respecting maxUpdatesPerOp = 64)
+  // Submit in bounded batches (respecting maxUpdatesPerOp = 64); deletions come first
   for (let i = 0; i < updates.length; i += 32) {
     const sub = await app.submit({ updates: updates.slice(i, i + 32) })
     await app.sync()
@@ -195,5 +258,6 @@ export async function checkoutGitTreeToVfs(
   return {
     treeSha: gitTreeHashFromFiles(params.files, params.fileModes),
     writtenCount: sortedPaths.length,
+    deletedCount: updates.filter(update => update.input.command === 'delete').length,
   }
 }

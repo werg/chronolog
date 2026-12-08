@@ -71,11 +71,13 @@ declare module 'chronolog:sqlite' {
 
 declare module 'chronolog:pages' {
   export interface MerklePagesOpenOptions {
+    /** Page size of a new file (default 4096). A reopened root keeps the size its manifest records. */
     readonly pageSize?: 4096 | 16384 | 65536
     readonly readOnly?: boolean
   }
   export interface MerklePagesDiff {
-    readonly pageSize: 4096 | 16384 | 65536
+    readonly baseRoot: string | null
+    readonly nextRoot: string | null
     readonly baseByteLength: number
     readonly nextByteLength: number
     readonly addedPages: readonly number[]
@@ -83,11 +85,20 @@ declare module 'chronolog:pages' {
     readonly modifiedPages: readonly number[]
     readonly totalChangedPages: number
   }
+  /** Content to write: UTF-8 text, bytes (typed array, ArrayBuffer, array of byte values), or `{ base64 }` / `{ text }`. */
+  export type MerklePagesData = string | Uint8Array | ArrayBuffer | ArrayBufferView | readonly number[] | { readonly base64: string } | { readonly text: string }
   export interface MerklePageFileHandle {
     size(): number
-    read(offset: number, length: number): readonly number[]
-    write(offset: number, bytes: string | readonly number[] | Uint8Array): void
+    pageSize(): 4096 | 16384 | 65536
+    /** Bytes from `offset` (default 0), `length` of them (default: to the end); zeros past the end. */
+    read(offset?: number, length?: number): Uint8Array
+    /** The same range decoded as UTF-8 (invalid sequences become U+FFFD). */
+    readText(offset?: number, length?: number): string
+    /** The same range as padded base64 (RFC 4648): JSON-safe for any size. */
+    readBase64(offset?: number, length?: number): string
+    write(offset: number, data: MerklePagesData): void
     truncate(size: number): void
+    /** The committed root, a `cas:sha256-` reference. */
     commit(): string
     close(): void
   }
@@ -114,6 +125,10 @@ declare module 'chronolog:prolly' {
     readonly value: string
     readonly valueHash: string
   }
+  /**
+   * Roots are `cas:sha256-` references (a bare hash is accepted too). A value naming a
+   * `cas:sha256-` reference links it, so the tree's CAS closure (GC, export, sync) includes it.
+   */
   export function createEmpty(options?: ProllyCreateOptions): string
   export function get(root: string, key: string): string | null
   export function set(root: string, key: string, value: string): string

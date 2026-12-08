@@ -1,4 +1,4 @@
-import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
+import { bytesToHex, sha256Sync, utf8, compareCodePoints, compareEntryKeys } from '@chronolog/canonical'
 import { canonicalJson } from '@chronolog/protocol'
 import {
   assertValidProofCertNode,
@@ -64,7 +64,7 @@ export const DEFAULT_NANODA_MAX_FUEL = 2_000_000_000
 export const DEFAULT_NANODA_MAX_MEMORY_BYTES = 64 * 1024 * 1024
 
 let cachedNanodaBytes: Uint8Array | null = null
-let cachedNanodaCompiled: WebAssembly.Module | null = null
+const cachedNanodaCompiled = new Map<number, WebAssembly.Module>()
 
 /**
  * Lazily load and SHA-256 verify the bundled real Rust `nanoda_lib` WASI dependent-type kernel
@@ -88,11 +88,16 @@ export async function loadNanodaWasmBytes(): Promise<Uint8Array> {
   return cachedNanodaBytes
 }
 
-/** Lazily load and instrument `nanoda-lean4.wasm` as a reusable precompiled `WebAssembly.Module`. */
-export async function loadCompiledNanodaKernel(): Promise<WebAssembly.Module> {
-  if (cachedNanodaCompiled !== null) return cachedNanodaCompiled
-  cachedNanodaCompiled = await compileInstrumentedWasiModule(await loadNanodaWasmBytes())
-  return cachedNanodaCompiled
+/**
+ * Lazily load and instrument `nanoda-lean4.wasm` as a reusable precompiled `WebAssembly.Module`,
+ * its linear memory clamped to `maxMemoryBytes` (the derivation's `limits.maxMemoryBytes`).
+ */
+export async function loadCompiledNanodaKernel(maxMemoryBytes = DEFAULT_NANODA_MAX_MEMORY_BYTES): Promise<WebAssembly.Module> {
+  const cached = cachedNanodaCompiled.get(maxMemoryBytes)
+  if (cached !== undefined) return cached
+  const compiled = await compileInstrumentedWasiModule(await loadNanodaWasmBytes(), { maxMemoryBytes })
+  cachedNanodaCompiled.set(maxMemoryBytes, compiled)
+  return compiled
 }
 
 export interface ExtractedContractClause {
@@ -139,7 +144,7 @@ export function extractLemmaScriptArtifacts(source: string, exportName = 'defaul
   }
   const canonicalClauses = clauses
     .map(c => ({ kind: c.kind, expr: c.expr }))
-    .sort((a, b) => a.kind.localeCompare(b.kind) || a.expr.localeCompare(b.expr))
+    .sort((a, b) => compareCodePoints(a.kind, b.kind) || compareCodePoints(a.expr, b.expr))
 
   const contractBytes = utf8(canonicalJson({
     format: 'chronolog-lemmascript-contract/v1',
@@ -229,7 +234,7 @@ export async function runNanodaKernelWasi(options: {
   const boundConstLines = options.boundConsts === undefined
     ? []
     : Object.entries(options.boundConsts)
-      .sort(([a], [b]) => a.localeCompare(b))
+      .sort(compareEntryKeys)
       .map(([name, val]) => `BIND_CONST ${name} ${val}`)
   const manifestText = [
     ...allowedAxioms.map(a => `ALLOWED_AXIOM ${a}`),
@@ -252,7 +257,7 @@ export async function runNanodaKernelWasi(options: {
     }
     const wasmHash = await options.cas.put(wasmBytes, [], partition)
     wasmRef = casRef(wasmHash)
-    precompiled = options.precompiledKernel ?? await loadCompiledNanodaKernel()
+    precompiled = options.precompiledKernel ?? await loadCompiledNanodaKernel(options.maxMemoryBytes ?? DEFAULT_NANODA_MAX_MEMORY_BYTES)
   }
   const certTree = await putTreeDag(options.cas, {
     'export.txt': options.leanExportBytes,

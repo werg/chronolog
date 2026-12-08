@@ -168,8 +168,9 @@ export function validateChunkerConfig(config?: Partial<ProllyChunkerConfig>): Pr
   if (!Number.isSafeInteger(targetSize) || targetSize < 2) {
     throw new Error('PROLLY_CHUNKER_INVALID: targetSize must be an integer >= 2')
   }
-  if (!Number.isSafeInteger(minSize) || minSize < 1 || minSize > targetSize) {
-    throw new Error('PROLLY_CHUNKER_INVALID: minSize must be an integer in [1, targetSize]')
+  // A node of one entry would let a level repeat the one below it: every level must shrink
+  if (!Number.isSafeInteger(minSize) || minSize < 2 || minSize > targetSize) {
+    throw new Error('PROLLY_CHUNKER_INVALID: minSize must be an integer in [2, targetSize]')
   }
   if (!Number.isSafeInteger(maxSize) || maxSize < targetSize) {
     throw new Error('PROLLY_CHUNKER_INVALID: maxSize must be an integer >= targetSize')
@@ -319,6 +320,46 @@ export function computeCasHashPure(bytes: Uint8Array, links: readonly string[] =
   }
   const encoded = encodeCanonicalCbor([bytes, linkBytes])
   return bytesToHex(hashDomainSync('cas', encoded))
+}
+
+/** ASCII `cas:sha256-`, the prefix of a CAS reference (`casRef`). */
+const CAS_REF_PREFIX = Uint8Array.from('cas:sha256-', c => c.charCodeAt(0))
+
+function lowerHexAt(bytes: Uint8Array, start: number): boolean {
+  if (start + 64 > bytes.length) return false
+  for (let i = start; i < start + 64; i++) {
+    const c = bytes[i]!
+    if (!((c >= 0x30 && c <= 0x39) || (c >= 0x61 && c <= 0x66))) return false
+  }
+  return true
+}
+
+/**
+ * CAS links of a value blob: every `cas:sha256-<64 lowercase hex>` reference its bytes name, sorted
+ * and unique. A value naming a CAS root (a file's page root in a directory tree) therefore links it,
+ * so the closure of a tree root (GC, export, sync) holds everything its values reference. A pure
+ * function of the value bytes: a value's CAS hash is `computeCasHash(value, prollyValueLinks(value))`.
+ */
+export function prollyValueLinks(value: Uint8Array): readonly string[] {
+  let found: Set<string> | null = null
+  const first = CAS_REF_PREFIX[0]!
+  const last = value.length - CAS_REF_PREFIX.length - 64
+  for (let i = 0; i <= last; i++) {
+    if (value[i] !== first) continue
+    let match = true
+    for (let k = 1; k < CAS_REF_PREFIX.length; k++) {
+      if (value[i + k] !== CAS_REF_PREFIX[k]) { match = false; break }
+    }
+    if (!match) continue
+    const start = i + CAS_REF_PREFIX.length
+    if (!lowerHexAt(value, start)) continue
+    found ??= new Set()
+    let hex = ''
+    for (let k = start; k < start + 64; k++) hex += String.fromCharCode(value[k]!)
+    found.add(hex)
+    i = start + 63
+  }
+  return found === null ? [] : [...found].sort()
 }
 
 export interface ProllyMerkleStep {

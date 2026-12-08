@@ -232,7 +232,11 @@ export async function readReplayHistoryIndex(
 }
 
 async function readHeaderEntries(cas: ContentAddressedStore, index: ReplayHistoryIndex, partition: CasPartition | 'any'): Promise<readonly HeaderEntry[]> {
-  const entries = await readOps(cas, () => HISTORY_OPS.entriesSync(cas, index.ops, partition))
+  let entries: [string, HeaderEntry][]
+  try { entries = await HISTORY_OPS.entries(cas, index.ops, partition) } catch (error) {
+    if (error instanceof CasMissingNodeError) throw new MissingDependencyError(error.hash, 'cas')
+    throw error
+  }
   if (entries.length !== index.count) throw new Error('REPLAY_HISTORY_COUNT_MISMATCH')
   return entries.map(([, entry]) => visibleIn(partition, entry))
 }
@@ -301,8 +305,7 @@ async function readCoverageWithDigest(
 ): Promise<{ readonly ids: readonly string[]; readonly digest: string | null }> {
   const hash = parseCasRef(ref)
   const bytes = await readBlobDag(cas, hash, partition, { maxBytes: COVERAGE_DECODE_LIMITS.maxBytes }).catch((error: unknown) => {
-    const missing = error instanceof Error ? /^CAS_BLOB_MISSING_NODE:([0-9a-f]{64})$/u.exec(error.message)?.[1] : undefined
-    if (missing !== undefined) throw new MissingDependencyError(missing, 'cas')
+    if (error instanceof CasMissingNodeError) throw new MissingDependencyError(error.hash, 'cas')
     throw error
   })
   if (bytes === null) throw new MissingDependencyError(hash, 'cas')

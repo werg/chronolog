@@ -692,12 +692,9 @@ function evaluateHistoryAdmission(schedule, membersOf, input, canAtMs) {
   };
 }
 
-/**
- * Is the attested policy paranoid? A state written before the rename stores `mode: 'strict'`; it is
- * read as paranoid (normalized on read), though `setMode` accepts only the new name.
- */
+/** Is the attested policy paranoid? */
 function isParanoid(adm) {
-  return adm.mode === 'paranoid' || adm.mode === 'strict';
+  return adm.mode === 'paranoid';
 }
 
 const SEMVER_RE = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*))?(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$/;

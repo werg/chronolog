@@ -1,5 +1,5 @@
 import { componentProgram } from 'chronolog/reducer';
-import { openDb } from 'chronolog:sqlite';
+import { withDb } from './shared/sqlite-db.mjs';
 import { verifyMLDSA65, canonicalJson, sha256 } from 'chronolog:crypto';
 
 const CAS_REF = /^cas:sha256-[0-9a-f]{64}$/;
@@ -54,14 +54,6 @@ function ensureSchema(db) {
   `, [], { mode: 'admin' });
 }
 
-function withDb(dbRoot, fn) {
-  const db = openDb(dbRoot || null);
-  try {
-    return fn(db);
-  } finally {
-    db.close();
-  }
-}
 
 export const packageRegistryComponent = {
   reduce(state, tx, ctx) {

@@ -1351,7 +1351,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
    * (read on demand: export, a late earlier op, a rebuild), so a warm open reads the cache, key
    * material, pending own ops, archived outcomes, receipts and what arrived after the cache,
    * without decoding the old signed history bodies.
-   * Envelopes without a head (stores written before `fact-heads`) are read, and the heads are
+   * Envelopes without a head (a heads record that is missing, unreadable or behind the store) are read, and the heads are
    * written once so the next open skips them.
    */
   async #hydrate(items: readonly StoredItem[]): Promise<void> {
@@ -1814,7 +1814,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     const topic = this.#controlView().topic('$admission')
     const policy = topic !== null && typeof topic === 'object' && !Array.isArray(topic) && 'admission' in topic ? topic.admission : topic
     const mode = policy !== null && typeof policy === 'object' && 'mode' in policy ? policy.mode : null
-    if (mode === 'paranoid' || mode === 'strict') return false
+    if (mode === 'paranoid') return false
     return !this.genesis.privateLog || this.isReader(this.identity.publicKey) && this.hasEpochKey(this.currentEpoch())
   }
 

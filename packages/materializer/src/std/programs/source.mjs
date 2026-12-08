@@ -1,5 +1,5 @@
 import { branchAdmissionOf, branchWriteAllowed } from '../../../../protocol/src/branch-policy.ts';
-import { openDb } from 'chronolog:sqlite';
+import { withDb } from './shared/sqlite-db.mjs';
 
 /**
  * `chronolog/source` (`sourceRepo`): a Git-compatible source repository on the log.
@@ -286,10 +286,6 @@ function rootOf(state) {
   return state && typeof state === 'object' && state.format === FORMAT && typeof state.dbRoot === 'string' ? state.dbRoot : null;
 }
 
-function withDb(root, fn) {
-  const db = openDb(root);
-  try { return fn(db); } finally { db.close(); }
-}
 
 const one = (db, sql, params) => { const r = db.query(sql, params); return r.rows.length ? r.rows[0] : null; };
 const setting = (db, key) => { const row = one(db, 'SELECT value FROM settings WHERE key = ?', [key]); return row ? row[0] : null; };

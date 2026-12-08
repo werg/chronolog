@@ -1,13 +1,10 @@
-import { openDb } from 'chronolog:sqlite';
+import { withDb as withDbRoot } from './shared/sqlite-db.mjs';
+const withDb = (state, run) => withDbRoot(state?.dbRoot, run);
 import { defineReducer } from 'chronolog/reducer';
 import { normalizeEffectProgram, normalizeEffectIntention, effectPayloadDigest } from '../../../../protocol/src/effect-values.ts';
 
 const hash = { type: 'string', pattern: '^[0-9a-f]{64}$' };
 const effectInput = { type: 'object', additionalProperties: false, properties: { effectId: hash }, required: ['effectId'] };
-function withDb(state, run) {
-  const db = openDb(state?.dbRoot ?? null);
-  try { return run(db); } finally { db.close(); }
-}
 function readRelease(db, effectId) {
   if (!db.query("SELECT name FROM sqlite_master WHERE name='effect_releases'").rows.length) return null;
   const row = db.query('SELECT record FROM effect_releases WHERE effect_id = ?', [effectId]).rows[0];

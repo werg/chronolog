@@ -15,7 +15,8 @@
  * - `standard: false` programs are pinned and exported but not seeded as `chronolog/*` modules.
  *
  * `builtins` is the exact host-bridge grant of each program (`chronolog:crypto`, `chronolog:cas`,
- * `chronolog:sqlite`); the sandbox denies every other builtin import.
+ * `chronolog:sqlite`, `chronolog:pages`, `chronolog:prolly`): only the builtins it imports; the
+ * sandbox denies every other builtin import.
  */
 export const STANDARD_PROGRAMS = [
   { name: 'chronolog/reducer', file: 'reducer.mjs', builtins: [] },
@@ -34,12 +35,12 @@ export const STANDARD_PROGRAMS = [
   { name: 'chronolog/text', file: 'text.mjs', builtins: [] },
   { name: 'chronolog/ledger', file: 'ledger.mjs', builtins: [] },
   { name: 'chronolog/workflow', file: 'workflow.mjs', builtins: [] },
-  { name: 'chronolog/fs', file: 'fs.mjs', builtins: ['chronolog:cas'] },
-  { name: 'chronolog/vfs', file: 'vfs.mjs', builtins: ['chronolog:pages', 'chronolog:prolly', 'chronolog:cas', 'chronolog:crypto'] },
-  { name: 'chronolog/proc', file: 'proc.mjs', builtins: ['chronolog:pages', 'chronolog:crypto'] },
+  { name: 'chronolog/fs', file: 'fs.mjs', builtins: [] },
+  { name: 'chronolog/vfs', file: 'vfs.mjs', builtins: ['chronolog:pages', 'chronolog:prolly', 'chronolog:crypto'] },
+  { name: 'chronolog/proc', file: 'proc.mjs', builtins: ['chronolog:crypto'] },
   { name: 'chronolog/source', file: 'source.mjs', builtins: ['chronolog:sqlite'] },
   { name: 'chronolog/mounts', file: 'mounts.mjs', builtins: ['chronolog:crypto'] },
-  { name: 'chronolog/observations', file: 'observations.mjs', builtins: ['chronolog:crypto'] },
+  { name: 'chronolog/observations', file: 'observations.mjs', builtins: [] },
   { name: 'chronolog/exports', file: 'exports.mjs', builtins: [] },
   { name: 'chronolog/builders', file: 'builders.mjs', builtins: ['chronolog:crypto', 'chronolog:cas'] },
   { name: 'chronolog/registry', file: 'registry.mjs', builtins: ['chronolog:sqlite', 'chronolog:crypto'] },

@@ -2,30 +2,9 @@ import { componentProgram } from 'chronolog/reducer';
 import { openDb } from 'chronolog:sqlite';
 import { applyRls } from 'chronolog/rls';
 
-export function rowsToObjects(res) {
-  return (res.rows || []).map(row => {
-    const obj = {};
-    for (let i = 0; i < res.columns.length; i++) obj[res.columns[i]] = row[i];
-    return obj;
-  });
-}
+import { rowsToObjects, withDb } from './shared/sqlite-db.mjs';
 
-/**
- * Open a deterministic chronolog:sqlite database, invoke fn(db), auto-close in finally,
- * and optionally commit when mutate === true.
- */
-export function withDb(dbRoot, fn, options) {
-  const db = openDb(dbRoot ?? null);
-  try {
-    const value = fn(db);
-    if (options && options.commit === true) {
-      return { value, dbRoot: db.commit() };
-    }
-    return value;
-  } finally {
-    db.close();
-  }
-}
+export { rowsToObjects, withDb };
 
 /**
  * Build a concise, self-describing chronolog:sqlite ES Module reducer with automatic
@@ -137,9 +116,12 @@ export function defineSqlComponent(spec) {
             description: (entry && entry.description) || '',
             input: (entry && entry.input) || { type: 'object', properties: {} },
           })),
-          { name: 'sql', description: 'Execute a read-only SQL query.', input: { type: 'object', properties: { sql: { type: 'string' }, params: { type: 'array', items: { anyOf: [{ type: 'string' }, { type: 'number' }, { type: 'boolean' }, { type: 'null' }] } }, format: { type: 'string', enum: ['rows', 'objects'] } }, required: ['sql'] } },
-          { name: 'schema', description: 'Inspect SQLite-CAS schema tables and RLS policies.', input: { type: 'object', properties: {} } },
-          { name: 'tables', description: 'List user tables and views.', input: { type: 'object', properties: {} } },
+          // The built-in introspection queries, unless the application defines its own of that name.
+          ...[
+            { name: 'sql', description: 'Execute a read-only SQL query.', input: { type: 'object', properties: { sql: { type: 'string' }, params: { type: 'array', items: { anyOf: [{ type: 'string' }, { type: 'number' }, { type: 'boolean' }, { type: 'null' }] } }, format: { type: 'string', enum: ['rows', 'objects'] } }, required: ['sql'] } },
+            { name: 'schema', description: 'Inspect SQLite-CAS schema tables and RLS policies.', input: { type: 'object', properties: {} } },
+            { name: 'tables', description: 'List user tables and views.', input: { type: 'object', properties: {} } },
+          ].filter(entry => !Object.prototype.hasOwnProperty.call(queries, entry.name)),
         ],
       };
     },

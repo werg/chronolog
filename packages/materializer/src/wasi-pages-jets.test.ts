@@ -1,11 +1,10 @@
 import { describe, expect, it } from 'vitest'
 import { bytesToHex, decodeUtf8, sha256Sync, utf8 } from '@chronolog/canonical'
-import { JetRegistry } from '@chronolog/kernel'
+import { JetRegistry, ZERO_USAGE } from '@chronolog/kernel'
 import { DEFAULT_RUNTIME_MANIFEST } from '@chronolog/protocol'
 import { ContentAddressedStore, MemoryBytesStore, MerklePageFile } from '@chronolog/records'
 import { QuickJsSandbox } from './quickjs-sandbox.js'
 import { runWasiProcess } from './wasi-cas-runner.js'
-import { runWasiProcessIsolated } from './wasi-worker.js'
 import { verifyJetEquivalence } from './wasm-sandbox.js'
 
 /** Encode unsigned LEB128 for hand-assembled minimal WASM test modules. */
@@ -153,7 +152,7 @@ describe('Phase 5: chronolog:pages builtin, wasi-proc-v1, opt-in metering, and J
           const f = open(state.root, { pageSize: 4096, readOnly: true });
           const bytes = f.read(req.offset, req.length);
           f.close();
-          return bytes;
+          return Array.from(bytes);
         },
       };
     `
@@ -282,13 +281,14 @@ describe('Phase 5: chronolog:pages builtin, wasi-proc-v1, opt-in metering, and J
     expect(bytesToHex(otherIntent.stdout.subarray(8))).not.toBe(bytesToHex(meteredRes.stdout.subarray(8)))
 
     // JetRegistry dispatch + auditMode bypass + differential quarantine
+    const { usage: meteredUsage, viaJet: _viaJet, ...meteredValue } = meteredRes
     const registry = new JetRegistry()
     registry.register({
       jetId: 'test-wasi-jet',
       profileId: 'wasi-proc-v1',
       programHash,
       version: '1.0.0',
-      invoke: () => ({ ...meteredRes, viaJet: true }),
+      invoke: () => ({ value: meteredValue, usage: meteredUsage, maxCallDepth: 1 }),
     })
 
     const viaJet = await runWasiProcess({
@@ -302,6 +302,17 @@ describe('Phase 5: chronolog:pages builtin, wasi-proc-v1, opt-in metering, and J
     })
     expect(viaJet.viaJet).toBe(true)
     expect(viaJet.stdout).toEqual(meteredRes.stdout)
+    expect(viaJet.usage).toEqual(meteredRes.usage)
+
+    // The jet's reported usage is held to the canonical run's limits: over budget it fails as the
+    // canonical run would, whatever value the jet returns.
+    const smallFuel = meteredUsage.wasmOps - 1
+    await expect(runWasiProcess({
+      wasmBytes: wasm, programHash, intentId: 'intent-abc', authorTimestampMs: 1_700_000_000_123, cas, maxFuel: smallFuel, jetRegistry: registry,
+    })).rejects.toThrow(/WASI_FUEL_EXHAUSTED/)
+    await expect(runWasiProcess({
+      wasmBytes: wasm, programHash, intentId: 'intent-abc', authorTimestampMs: 1_700_000_000_123, cas, maxFuel: smallFuel,
+    })).rejects.toThrow(/WASI_FUEL_EXHAUSTED/)
 
     const audited = await runWasiProcess({
       wasmBytes: wasm,
@@ -320,12 +331,12 @@ describe('Phase 5: chronolog:pages builtin, wasi-proc-v1, opt-in metering, and J
       profileId: 'wasi-proc-v1' as const,
       programHash,
       version: '1.0.1',
-      invoke: () => ({ exitCode: 99 }),
+      invoke: () => ({ value: { exitCode: 99 }, usage: ZERO_USAGE, maxCallDepth: 0 }),
     }
     registry.register(badJet)
     const check = await verifyJetEquivalence({
       jet: badJet,
-      canonical: () => ({ exitCode: 0 }),
+      canonical: () => ({ value: { exitCode: 0 }, usage: ZERO_USAGE, maxCallDepth: 0 }),
       inputs: [{ input: {}, ctx: {} }],
       registry,
     })
@@ -334,8 +345,8 @@ describe('Phase 5: chronolog:pages builtin, wasi-proc-v1, opt-in metering, and J
     expect(registry.resolve(programHash, { profileId: 'wasi-proc-v1' })).toBeNull()
   })
 
-  it('runWasiProcessIsolated hard-terminates an infinite loop WASM binary via worker_threads watchdog', async () => {
-    // Minimal WASM module with `_start() { loop { br 0 } }`
+  it('ends an infinite loop deterministically on fuel, and refuses a wall-clock watchdog on sovereign runs', async () => {
+    // Minimal WASM module with `_start() { loop { br 0 } }` and a memory without a maximum.
     const typeSec = section(1, [1, 0x60, 0, 0])
     const funcSec = section(3, [1, 0])
     const memSec = section(5, [1, 0x00, 1])
@@ -350,19 +361,74 @@ describe('Phase 5: chronolog:pages builtin, wasi-proc-v1, opt-in metering, and J
       ...exportSec,
       ...codeSec,
     ])
+    const base = { wasmBytes: infiniteWasm, intentId: 'infinite-loop-test', authorTimestampMs: 1_700_000_000_000, maxFuel: 100_000 }
+    await expect(runWasiProcess(base)).rejects.toThrow(/WASI_FUEL_EXHAUSTED:100000/)
+    await expect(runWasiProcess({ ...base, maxWallMs: 1_000 })).rejects.toThrow('WASI_WALL_CLOCK_FORBIDDEN_SOVEREIGN')
+  })
 
-    const t0 = Date.now()
-    await expect(
-      runWasiProcessIsolated({
-        wasmBytes: infiniteWasm,
-        programHash: bytesToHex(sha256Sync(infiniteWasm)),
-        intentId: 'infinite-loop-test',
-        authorTimestampMs: 1_700_000_000_000,
-        metering: 'none',
-        maxWallMs: 80,
-      }),
-    ).rejects.toThrow(/WASI_WATCHDOG_TIMEOUT/)
-    expect(Date.now() - t0).toBeLessThan(3000)
+  it('charges every byte a seek-then-write, a positioned write or a size change allocates', async () => {
+    const slebBig = (n: bigint): number[] => {
+      const out: number[] = []
+      for (;;) {
+        const b = Number(n & 0x7fn)
+        n >>= 7n
+        if ((n === 0n && (b & 0x40) === 0) || (n === -1n && (b & 0x40) !== 0)) { out.push(b); return out }
+        out.push(b | 0x80)
+      }
+    }
+    const build = (op: 'pwrite' | 'seek' | 'truncate', offset: bigint): Uint8Array => {
+      const typeSec = section(1, [
+        6,
+        0x60, 9, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7e, 0x7e, 0x7f, 0x7f, 1, 0x7f, // path_open
+        0x60, 5, 0x7f, 0x7f, 0x7f, 0x7e, 0x7f, 1, 0x7f, // fd_pwrite
+        0x60, 4, 0x7f, 0x7e, 0x7f, 0x7f, 1, 0x7f, // fd_seek
+        0x60, 4, 0x7f, 0x7f, 0x7f, 0x7f, 1, 0x7f, // fd_write
+        0x60, 2, 0x7f, 0x7e, 1, 0x7f, // fd_filestat_set_size
+        0x60, 0, 0,
+      ])
+      const importSec = section(2, [
+        5,
+        ...str('wasi_snapshot_preview1'), ...str('path_open'), 0x00, 0,
+        ...str('wasi_snapshot_preview1'), ...str('fd_pwrite'), 0x00, 1,
+        ...str('wasi_snapshot_preview1'), ...str('fd_seek'), 0x00, 2,
+        ...str('wasi_snapshot_preview1'), ...str('fd_write'), 0x00, 3,
+        ...str('wasi_snapshot_preview1'), ...str('fd_filestat_set_size'), 0x00, 4,
+      ])
+      const dataSec = section(11, [
+        3,
+        0, 0x41, ...sleb(0), 0x0b, 5, ...utf8('a.txt'),
+        0, 0x41, ...sleb(32), 0x0b, 5, ...utf8('hello'),
+        0, 0x41, ...sleb(48), 0x0b, 8, 32, 0, 0, 0, 5, 0, 0, 0,
+      ])
+      const opBody = op === 'pwrite'
+        ? [0x20, 0, 0x41, ...sleb(48), 0x41, ...sleb(1), 0x42, ...slebBig(offset), 0x41, ...sleb(96), 0x10, 1, 0x1a]
+        : op === 'seek'
+          ? [0x20, 0, 0x42, ...slebBig(offset), 0x41, ...sleb(0), 0x41, ...sleb(104), 0x10, 2, 0x1a,
+             0x20, 0, 0x41, ...sleb(48), 0x41, ...sleb(1), 0x41, ...sleb(96), 0x10, 3, 0x1a]
+          : [0x20, 0, 0x42, ...slebBig(offset), 0x10, 4, 0x1a]
+      const body = [
+        1, 1, 0x7f,
+        0x41, ...sleb(3), 0x41, ...sleb(0), 0x41, ...sleb(0), 0x41, ...sleb(5), 0x41, ...sleb(1),
+        0x42, 0, 0x42, 0, 0x41, ...sleb(0), 0x41, ...sleb(80), 0x10, 0, 0x1a,
+        0x41, ...sleb(80), 0x28, 2, 0, 0x21, 0,
+        ...opBody,
+        0x0b,
+      ]
+      return Uint8Array.from([
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+        ...typeSec, ...importSec, ...section(3, [1, 5]), ...section(5, [1, 0x00, 1]),
+        ...section(7, [2, ...str('memory'), 0x02, 0, ...str('_start'), 0x00, 5]),
+        ...section(10, [1, ...leb(body.length), ...body]), ...dataSec,
+      ])
+    }
+    for (const op of ['pwrite', 'seek', 'truncate'] as const) {
+      const small = await runWasiProcess({ wasmBytes: build(op, 1000n), intentId: `grow-${op}`, authorTimestampMs: 1 })
+      expect(small.files['a.txt']?.byteLength, op).toBe(op === 'truncate' ? 1000 : 1005)
+      expect(small.usage.casBytes, op).toBeGreaterThanOrEqual(1000)
+      // 50 MB of zero fill is far past the 10M default budget: refused before it is allocated.
+      await expect(runWasiProcess({ wasmBytes: build(op, 50_000_000n), intentId: `grow-${op}`, authorTimestampMs: 1 }), op)
+        .rejects.toThrow(/WASI_FUEL_EXHAUSTED/)
+    }
   })
 
   it('supports extended WASI filesystem syscalls (fd_pwrite, fd_pread, fd_readdir, path_rename)', async () => {

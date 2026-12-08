@@ -13,6 +13,7 @@ import type { CasNode, CasPartition } from '@chronolog/records'
 import {
   buildBinaryMerkleSteps,
   computeCasHashPure,
+  prollyValueLinks,
   computeProllyRootHeaderHash,
   decodeProllyNodeCached,
   decodeSafeNonNegInt,
@@ -597,7 +598,7 @@ export function verifyProllyProof(
     if (!equalBytes(proof.entry.storageKey, targetStorageKey)) {
       return { valid: false, reason: 'entry key does not match target key' }
     }
-    const actualValueHash = computeCasHashPure(proof.value, [])
+    const actualValueHash = computeCasHashPure(proof.value, prollyValueLinks(proof.value))
     if (actualValueHash !== proof.entry.valueHash) {
       return { valid: false, reason: 'value bytes do not match valueHash' }
     }

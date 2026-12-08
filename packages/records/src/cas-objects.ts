@@ -5,8 +5,11 @@ import {
   encodeCanonicalCbor,
   type CborMapKey,
   type CborValue,
+  compareEntryKeys,
 } from '@chronolog/canonical'
 import { computeCasHash, type CasPartition, type ContentAddressedStore } from './cas.js'
+import { CasMissingNodeError } from './cas-map.js'
+import { derivationNodeShapeError } from './derivation-shape.js'
 
 const HEX32 = /^[0-9a-f]{64}$/u
 const CAS_REF_RE = /^cas:sha256-([0-9a-f]{64})$/u
@@ -383,7 +386,7 @@ export async function readBlobDag(
   let offset = 0
   const walk = async (nodeHash: string): Promise<void> => {
     const node = await cas.get(nodeHash, partition)
-    if (node === null) throw new Error(`CAS_BLOB_MISSING_NODE:${nodeHash}`)
+    if (node === null) throw new CasMissingNodeError(nodeHash, partition)
     const sub = tryDecodeBlobTreeNode(node.bytes, node.links)
     if (sub === null) {
       if (offset + node.bytes.byteLength > out.byteLength) throw new Error('CAS_BLOB_SIZE_MISMATCH')
@@ -409,7 +412,7 @@ export async function* streamBlobDag(
   partition: CasPartition | 'any' = 'any',
 ): AsyncIterable<Uint8Array> {
   const root = await cas.get(rootHash, partition)
-  if (root === null) throw new Error(`CAS_BLOB_MISSING_NODE:${rootHash}`)
+  if (root === null) throw new CasMissingNodeError(rootHash, partition)
   const tree = tryDecodeBlobTreeNode(root.bytes, root.links)
   if (tree === null) {
     if (root.bytes.byteLength > 0) yield root.bytes
@@ -419,7 +422,7 @@ export async function* streamBlobDag(
   while (stack.length > 0) {
     const nextHash = stack.pop()!
     const node = await cas.get(nextHash, partition)
-    if (node === null) throw new Error(`CAS_BLOB_MISSING_NODE:${nextHash}`)
+    if (node === null) throw new CasMissingNodeError(nextHash, partition)
     const sub = tryDecodeBlobTreeNode(node.bytes, node.links)
     if (sub === null) {
       if (node.bytes.byteLength > 0) yield node.bytes
@@ -456,7 +459,7 @@ export async function blobDagIndex(
     for (const parent of level) {
       for (const child of parent.children) {
         const node = await cas.get(child.hash, partition)
-        if (node === null) throw new Error(`CAS_BLOB_MISSING_NODE:${child.hash}`)
+        if (node === null) throw new CasMissingNodeError(child.hash, partition)
         const sub = tryDecodeBlobTreeNode(node.bytes, node.links)
         if (sub === null) throw new Error('CAS_BLOB_SHAPE_INVALID')
         nodes.push(node.bytes); next.push(sub)
@@ -661,14 +664,14 @@ export function assertValidPackageNode(pkg: ChronologPackageNode): ChronologPack
     throw new Error('PKG_VERSION_INVALID')
   }
   const files: Record<string, string> = {}
-  for (const [rawPath, ref] of Object.entries(pkg.files).sort(([a], [b]) => a.localeCompare(b))) {
+  for (const [rawPath, ref] of Object.entries(pkg.files).sort(compareEntryKeys)) {
     const path = normalizePosixPath(rawPath)
     files[path] = casRef(parseCasRef(ref))
   }
   if (Object.keys(files).length === 0) throw new Error('PKG_FILES_EMPTY')
 
   const exportsMap: Record<string, string> = {}
-  for (const [subpath, target] of Object.entries(pkg.exports).sort(([a], [b]) => a.localeCompare(b))) {
+  for (const [subpath, target] of Object.entries(pkg.exports).sort(compareEntryKeys)) {
     if (subpath !== '.' && !subpath.startsWith('./')) throw new Error(`PKG_EXPORT_SUBPATH_INVALID:${subpath}`)
     const normTarget = normalizePosixPath(target)
     if (!Object.hasOwn(files, normTarget)) throw new Error(`PKG_EXPORT_MISSING_FILE:${subpath}:${normTarget}`)
@@ -679,7 +682,7 @@ export function assertValidPackageNode(pkg: ChronologPackageNode): ChronologPack
   }
 
   const dependencies: Record<string, string> = {}
-  for (const [spec, ref] of Object.entries(pkg.dependencies).sort(([a], [b]) => a.localeCompare(b))) {
+  for (const [spec, ref] of Object.entries(pkg.dependencies).sort(compareEntryKeys)) {
     if (typeof spec !== 'string' || spec.length === 0 || spec.length > 256 || spec.startsWith('.') || spec.startsWith('/')) {
       throw new Error(`PKG_DEPENDENCY_SPEC_INVALID:${spec}`)
     }
@@ -842,7 +845,7 @@ export async function putPackageDag(
 ): Promise<{ readonly hash: string; readonly ref: string; readonly manifest: ChronologPackageNode }> {
   const fileRefs: Record<string, string> = {}
   const enc = new TextEncoder()
-  for (const [rawPath, content] of Object.entries(input.files).sort(([a], [b]) => a.localeCompare(b))) {
+  for (const [rawPath, content] of Object.entries(input.files).sort(compareEntryKeys)) {
     const path = normalizePosixPath(rawPath)
     const bytes = typeof content === 'string' ? enc.encode(content) : content
     const stored = await putBlobDag(cas, bytes, partition)
@@ -884,7 +887,7 @@ export function encodeTreeNode(tree: ChronologTreeNode): {
   if (tree.format !== 'chronolog-tree/v1') throw new Error('TREE_FORMAT_INVALID')
   const entriesMap = new Map<CborMapKey, CborValue>()
   const linkSet = new Set<string>()
-  for (const [rawPath, ref] of Object.entries(tree.entries).sort(([a], [b]) => a.localeCompare(b))) {
+  for (const [rawPath, ref] of Object.entries(tree.entries).sort(compareEntryKeys)) {
     const path = normalizePosixPath(rawPath)
     const hash = parseCasRef(ref)
     entriesMap.set(path, casRef(hash))
@@ -921,7 +924,7 @@ export async function putTreeDag(
 ): Promise<{ readonly hash: string; readonly ref: string; readonly tree: ChronologTreeNode }> {
   const entries: Record<string, string> = {}
   const enc = new TextEncoder()
-  for (const [rawPath, content] of Object.entries(files).sort(([a], [b]) => a.localeCompare(b))) {
+  for (const [rawPath, content] of Object.entries(files).sort(compareEntryKeys)) {
     const path = normalizePosixPath(rawPath)
     const bytes = typeof content === 'string' ? enc.encode(content) : content
     const stored = await putBlobDag(cas, bytes, partition)
@@ -937,50 +940,19 @@ export async function putTreeDag(
 // chronolog-drv/v2 — Content-Addressed Derivation
 // ---------------------------------------------------------------------------
 
-const DRV_PROFILES: readonly DerivationProfile[] = ['quickjs-inline', 'wasi-cas-v1', 'chronolog-replay-v1', 'external']
-const HEX_HASH = /^[0-9a-f]{64}$/u
-const GROUP_ID = /^(?:default|[0-9a-f]{64})$/u
-const MAX_DRV_INPUTS = 256
-
 export function assertValidDerivationNode(drv: ChronologDerivationNode): ChronologDerivationNode {
-  if (drv.format !== 'chronolog-drv/v2') throw new Error('DRV_FORMAT_INVALID')
-  if (!DRV_PROFILES.includes(drv.profile)) throw new Error(`DRV_PROFILE_INVALID:${String(drv.profile)}`)
-  const fn = casRef(parseCasRef(drv.fn))
+  // Inputs are a set: validate (and keep) them in canonical name order.
   const rawInputs: readonly DerivationInput[] = drv.inputs
-  if (!(rawInputs instanceof Array) || rawInputs.length > MAX_DRV_INPUTS) throw new Error('DRV_INPUTS_INVALID')
-  const inputs: DerivationInput[] = []
-  const names = new Set<string>()
-  for (const input of [...rawInputs].sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0)) {
-    if (input === null || typeof input !== 'object' || typeof input.name !== 'string' || input.name.length === 0 || input.name.length > 256 || names.has(input.name)) {
-      throw new Error(`DRV_INPUT_KEY_INVALID:${String((input as { name?: unknown } | null)?.name)}`)
-    }
-    names.add(input.name)
-    if (isSaltedDerivationInput(input)) {
-      if (Object.keys(input).length !== 5 || !HEX_HASH.test(input.salted) || typeof input.sealed !== 'string' || !/^[0-9a-f]{96}$/u.test(input.sealed) ||
-          typeof input.group !== 'string' || !GROUP_ID.test(input.group) || !Number.isSafeInteger(input.epoch) || input.epoch < 0) {
-        throw new Error(`DRV_INPUT_SALT_INVALID:${input.name}`)
-      }
-      inputs.push({ name: input.name, salted: input.salted, sealed: input.sealed, group: input.group, epoch: input.epoch })
-    } else {
-      if (Object.keys(input).length !== 2) throw new Error(`DRV_INPUT_INVALID:${input.name}`)
-      inputs.push({ name: input.name, ref: casRef(parseCasRef(input.ref)) })
-    }
-  }
-  if (drv.params === null || typeof drv.params !== 'object' || Array.isArray(drv.params)) {
-    throw new Error('DRV_PARAMS_INVALID')
-  }
-  if (
-    !Number.isSafeInteger(drv.limits.maxMemoryBytes) || drv.limits.maxMemoryBytes <= 0 ||
-    !Number.isSafeInteger(drv.limits.maxFuel) || drv.limits.maxFuel <= 0
-  ) {
-    throw new Error('DRV_LIMITS_INVALID')
-  }
-  if (typeof drv.verifiable !== 'boolean' || (drv.profile === 'external' && drv.verifiable)) throw new Error('DRV_VERIFIABLE_INVALID')
+  const inputs = rawInputs instanceof Array ? [...rawInputs].sort((a, b) => a?.name < b?.name ? -1 : a?.name > b?.name ? 1 : 0) : rawInputs
+  const error = derivationNodeShapeError({ ...drv, inputs })
+  if (error !== null) throw new Error(error)
   return {
     format: 'chronolog-drv/v2',
     profile: drv.profile,
-    fn,
-    inputs,
+    fn: drv.fn,
+    inputs: inputs.map(input => isSaltedDerivationInput(input)
+      ? { name: input.name, salted: input.salted, sealed: input.sealed, group: input.group, epoch: input.epoch }
+      : { name: input.name, ref: input.ref }),
     params: drv.params,
     limits: {
       maxMemoryBytes: drv.limits.maxMemoryBytes,
@@ -991,8 +963,8 @@ export function assertValidDerivationNode(drv: ChronologDerivationNode): Chronol
 }
 
 /**
- * Canonical CBOR. `chronolog/builders` and `chronolog/publications` decode and validate the same
- * shape in consensus (`std/drv-node.ts`) to enforce `requireVerifiable`.
+ * Canonical CBOR. `chronolog/builders` and `chronolog/publications` decode it in consensus
+ * (`std/programs/shared/drv-node.mjs`) and validate it with the same `derivationNodeShapeError`.
  */
 export function encodeDerivationNode(drv: ChronologDerivationNode): {
   readonly bytes: Uint8Array

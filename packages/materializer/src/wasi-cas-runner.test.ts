@@ -307,7 +307,7 @@ describe('Deterministic WASI-over-CAS Builder Runner (wasi-cas-v1)', () => {
       })).rejects.toThrow(/WASI_UNINSTRUMENTED_PRECOMPILED_MODULE/u)
 
       // Properly instrumented precompiled module succeeds identically!
-      const precompiled = await compileInstrumentedWasiModule(wasmBytes)
+      const precompiled = await compileInstrumentedWasiModule(wasmBytes, { maxMemoryBytes: 8 * 1024 * 1024 })
       const res = await evaluateDerivation({
         drvRefOrHash: drv.ref,
         cas,

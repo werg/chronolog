@@ -266,18 +266,27 @@ export class ContentAddressedStore {
     this.#maxChunkBytes = options.maxChunkBytes ?? 4 * 1024 * 1024
   }
 
+  /** `createOverlay({ readThrough: true })`: the store whose in-memory nodes synchronous reads fall back to. */
+  #syncParent: ContentAddressedStore | null = null
+
   #key(partition: CasPartition, hash: string): string {
     return `${this.#prefix}${partition === 'public' ? 'pub' : 'priv'}/${hash}`
   }
 
-  /** Isolated candidate writes over the same immutable bytes and exact private access scope. */
-  createOverlay(): ContentAddressedStore {
+  /**
+   * Isolated candidate writes over the same immutable bytes and exact private access scope.
+   * `readThrough`: synchronous reads also see this store's in-memory nodes (staged, retained,
+   * cached), for synchronous engines (a scratch SQL branch) that cannot fault a node in. Writes stay
+   * in the overlay either way.
+   */
+  createOverlay(options: { readonly readThrough?: boolean } = {}): ContentAddressedStore {
     const candidate = new ContentAddressedStore({
       store: new OverlayBytesStore(this.#store), prefix: this.#prefix,
       ...(this.#scope === null ? {} : { scope: this.#scope }),
       maxCacheEntries: this.#maxCacheEntries, maxCacheBytes: this.#maxCacheBytes, maxChunkBytes: this.#maxChunkBytes,
     })
     candidate.markPartial()
+    if (options.readThrough === true) candidate.#syncParent = this
     return candidate
   }
 
@@ -986,7 +995,7 @@ export class ContentAddressedStore {
       const node = this.#nodeOf(cached)
       return { bytes: copyBytes(node.bytes), links: [...node.links] }
     }
-    return null
+    return this.#syncParent?.getSync(hash, allowedPartition) ?? null
   }
 
   /** Async read checking RAM cache first, then BytesStore (respecting partition visibility). */
@@ -1049,7 +1058,7 @@ export class ContentAddressedStore {
     if (cached !== undefined && (allowedPartition === 'any' || cached.partitions.has(allowedPartition))) return true
     const known = this.#known.get(hash)
     if (known !== undefined && this.#readable(hash, known, allowedPartition)) return true
-    return false
+    return this.#syncParent?.hasSync(hash, allowedPartition) ?? false
   }
 
   /** Walk all explicit DAG links reachable from rootHashes (in RAM or durable store). */

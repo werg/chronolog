@@ -6,16 +6,6 @@ import type { RawAdmissionEvaluation } from '@chronolog/authority'
 import type { ContentAddressedStore } from '@chronolog/records'
 import { MissingDependencyError } from './sandbox-errors.js'
 
-/** Optional height-stratified takeover fence & authority metadata attached to settlement evidence. */
-export interface SettlementTakeoverEvidence {
-  readonly kind: 'governed' | 'timed'
-  readonly anchorHeight: number
-  readonly preTakeoverEpoch: number
-  readonly newEpoch: number
-  readonly recoveryFence: number
-  readonly committeeFinality?: boolean
-}
-
 interface Accepted {
   readonly frontier: InputSettlementFrontier
   readonly delta: readonly SettlementInput[]
@@ -171,16 +161,9 @@ export class SettlementAdmission {
       byEpochHeight.set(ehKey, bucket)
     }
 
-    // Track monotonic recoveryFence, supersession vs same-epoch equivocation, and competing takeovers.
+    // Supersession vs same-epoch equivocation and competing takeovers.
     const supersededEvidenceIndices: number[] = []
     const equivocations: { readonly signer: string; readonly reason: string }[] = []
-    let maxRecoveryFence = 0
-    for (const { accepted } of verified) {
-      const h = accepted.frontier.statement.height
-      if (h > maxRecoveryFence && accepted.frontier.statement.next !== null) {
-        maxRecoveryFence = h
-      }
-    }
 
     // Same-epoch cryptographic equivocation: two distinct settled statements at the exact SAME (contract, epoch, height).
     for (const bucket of byEpochHeight.values()) {

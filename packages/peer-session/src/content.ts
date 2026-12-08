@@ -18,7 +18,7 @@ import {
   type CasRetentionUpdate,
 } from '@chronolog/records'
 import { EPOCH_PAYLOAD_SALT_BYTES, encryptEpochPayload, decryptEpochPayload, type EncryptedEpochPayload } from '@chronolog/crypto'
-import { bytesToHex, concatBytes, equalBytes, sha256, utf8 } from '@chronolog/canonical'
+import { bytesToHex, concatBytes, equalBytes, sha256, utf8, compareCodePoints } from '@chronolog/canonical'
 import { check, decodeRecord, encodeRecord, equalRecord, signRecord, verifyRecord, type Signed, type SigningIdentity } from '@chronolog/authority'
 import {
   CONTENT_CHUNK_BYTES, MAX_BLOB_BYTES, MAX_CONTENT_BYTES,
@@ -1175,7 +1175,7 @@ export class ApplicationContent {
     }
     const candidates = [...map.values()]
       .filter(e => !e.pinned)
-      .sort((a, b) => a.lastAccessMs - b.lastAccessMs || a.key.localeCompare(b.key))
+      .sort((a, b) => a.lastAccessMs - b.lastAccessMs || compareCodePoints(a.key, b.key))
     let evictedCount = 0
     let evictedBytes = 0
     for (const entry of candidates) {

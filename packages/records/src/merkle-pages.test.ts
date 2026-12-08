@@ -3,7 +3,6 @@ import { utf8 } from '@chronolog/canonical'
 import { MemoryBytesStore } from './bytes-store.js'
 import { ContentAddressedStore } from './cas.js'
 import {
-  createOverlayCas,
   createScopedCas,
   diffMerklePageRoots,
   MERKLE_PAGE_SIZE,
@@ -139,7 +138,7 @@ describe('MerklePageFile (Phase 1 storage foundation)', () => {
 
   it('isolates clone() mutations and enforces createScopedCas partition boundaries', () => {
     const cas = makeCas()
-    const overlay = createOverlayCas(cas)
+    const overlay = cas.createOverlay({ readThrough: true })
     const f1 = new MerklePageFile({ dbRoot: null, cas: overlay, partition: 'private', onMissingCas: throwMissing })
     f1.writeRange(0, new Uint8Array([10, 20, 30]))
 
@@ -200,5 +199,52 @@ describe('MerklePageFile (Phase 1 storage foundation)', () => {
     const cas = makeCas()
     expect(() => diffMerklePageRoots(cas, 'a'.repeat(64), 'a'.repeat(64))).toThrow('MERKLE_PAGE_MISSING_ROOT')
   })
-})
 
+  it('commits an all-zero page as a hole, so the root is a pure function of the bytes', () => {
+    const cas = makeCas()
+    const sparse = new MerklePageFile({ dbRoot: null, cas, partition: 'public', onMissingCas: throwMissing })
+    sparse.truncate(2 * MERKLE_PAGE_SIZE)
+    sparse.writeFrom(2 * MERKLE_PAGE_SIZE, utf8('x'))
+    const zeros = new MerklePageFile({ dbRoot: null, cas, partition: 'public', onMissingCas: throwMissing })
+    zeros.writeFrom(0, new Uint8Array(2 * MERKLE_PAGE_SIZE))
+    zeros.writeFrom(2 * MERKLE_PAGE_SIZE, utf8('x'))
+    expect(zeros.commit()).toBe(sparse.commit())
+
+    // Overwriting a page's content with zeros turns it back into a hole
+    const edited = new MerklePageFile({ dbRoot: sparse.commit(), cas, partition: 'public', onMissingCas: throwMissing })
+    edited.writeFrom(0, utf8('data'))
+    const withData = edited.commit()
+    expect(withData).not.toBe(sparse.commit())
+    const cleared = new MerklePageFile({ dbRoot: withData, cas, partition: 'public', onMissingCas: throwMissing })
+    cleared.writeFrom(0, new Uint8Array(4))
+    expect(cleared.commit()).toBe(sparse.commit())
+
+    // A whole file of zeros has no tree at all
+    const allZero = new MerklePageFile({ dbRoot: null, cas, partition: 'public', onMissingCas: throwMissing })
+    allZero.writeFrom(0, new Uint8Array(70 * MERKLE_PAGE_SIZE))
+    const hole = new MerklePageFile({ dbRoot: null, cas, partition: 'public', onMissingCas: throwMissing })
+    hole.truncate(70 * MERKLE_PAGE_SIZE)
+    expect(allZero.commit()).toBe(hole.commit())
+  })
+
+  it('rejects manifests whose depth does not match their length', () => {
+    const cas = makeCas()
+    const manifest = (m: Record<string, unknown>) => cas.putSync(utf8(JSON.stringify({ v: 1, pageSize: 4096, treeRoot: null, ...m })), [], 'public')
+    const open = (root: string) => new MerklePageFile({ dbRoot: root, cas, partition: 'public', onMissingCas: throwMissing })
+    // 65 pages need depth 2; depth 1 would wrap page 64 onto page 0
+    expect(() => open(manifest({ byteLength: 65 * 4096, depth: 1 }))).toThrow('MERKLE_PAGE_MANIFEST_INVALID')
+    expect(() => open(manifest({ byteLength: 4096, depth: 1 }))).toThrow('MERKLE_PAGE_MANIFEST_INVALID')
+    expect(() => open(manifest({ byteLength: 0, depth: 0, treeRoot: 'a'.repeat(64) }))).toThrow('MERKLE_PAGE_MANIFEST_INVALID')
+    expect(open(manifest({ byteLength: 65 * 4096, depth: 2 })).byteLength).toBe(65 * 4096)
+  })
+
+  it('reopens a root with the page size recorded in its manifest', () => {
+    const cas = makeCas()
+    const file = new MerklePageFile({ dbRoot: null, cas, partition: 'public', pageSize: 65536, onMissingCas: throwMissing })
+    file.writeFrom(70_000, utf8('big pages'))
+    const root = file.commit()
+    const reopened = new MerklePageFile({ dbRoot: root, cas, partition: 'public', onMissingCas: throwMissing })
+    expect(reopened.pageSize).toBe(65536)
+    expect(reopened.readRange(70_000, 9)).toEqual(utf8('big pages'))
+  })
+})

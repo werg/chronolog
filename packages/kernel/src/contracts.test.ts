@@ -9,6 +9,7 @@ import {
   type UnsignedFact,
 } from './codec.js'
 import { JetRegistry } from './contracts.js'
+import { ZERO_USAGE } from './fuel.js'
 
 const LOG_ID = 'a'.repeat(64)
 
@@ -74,14 +75,14 @@ describe('Phase 0 contracts: semantic intent identity & JetRegistry', () => {
       jetId: 'jet-generic',
       version: '1.0.0',
       programHash: progHash,
-      invoke: () => 'generic',
+      invoke: () => ({ value: 'generic', usage: ZERO_USAGE, maxCallDepth: 0 }),
     })
     registry.register({
       jetId: 'jet-riscv',
       version: '1.0.0',
       programHash: progHash,
       profileId: 'riscv-linux-v1',
-      invoke: () => 'riscv',
+      invoke: () => ({ value: 'riscv', usage: ZERO_USAGE, maxCallDepth: 0 }),
     })
 
     expect(registry.resolve(progHash)?.jetId).toBe('jet-generic')

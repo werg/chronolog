@@ -6,7 +6,7 @@ import {
   genesisLineage, genesisLogId, isControlTopic, isKeyGroupId, normalizeJsonValue, selfIdentifiedGroupOf, signForkOrigin, verifyForkOrigin,
   type ComputationResult, type ExecutionState, type GenesisLimits, type JsonValue, type LogGenesis,
 } from '@chronolog/protocol'
-import { ContentAddressedStore, MemoryBytesStore, putBlobDag, readBlobDag } from '@chronolog/records'
+import { CasMissingNodeError, ContentAddressedStore, MemoryBytesStore, putBlobDag, readBlobDag } from '@chronolog/records'
 import { forkBootstrapGroups, forkStateHash, forkTopicBindings, verifyForkInitialState, type ForkBootstrapGroup, type ForkInitialState } from '@chronolog/materializer/fork-bootstrap'
 import type { CreatedLogGenesis } from './genesis.js'
 import type { SessionCasNode } from './session-model.js'
@@ -242,9 +242,8 @@ export async function openForkInitialState(options: {
     if (key === undefined) continue
     let raw: Uint8Array | null
     try { raw = await readBlobDag(options.cas, descriptor.ref.slice(11), 'public', { maxBytes: 256 * 1024 * 1024 }) } catch (error) {
-      const missing = error instanceof Error ? /^CAS_BLOB_MISSING_NODE:([0-9a-f]{64})$/u.exec(error.message) : null
-      if (missing === null) throw error
-      options.onMissing?.(missing[1]!)
+      if (!(error instanceof CasMissingNodeError)) throw error
+      options.onMissing?.(error.hash)
       continue
     }
     if (raw === null) { options.onMissing?.(descriptor.ref.slice(11)); continue }

@@ -25,13 +25,16 @@ import {
   hashProllyKey,
   hasProllyEntry,
   mutateProllyTree,
+  mutateProllyTreeSync,
   PROLLY_NODE_FORMAT,
   proveAbsence,
   proveInclusion,
   proveProllyLookup,
+  prollyValueLinks,
   rangeProllyEntries,
   setProllyEntry,
   toStorageKey,
+  validateChunkerConfig,
   verifyProllyProof,
 } from './index.js'
 import type {
@@ -84,6 +87,11 @@ function containsSubsequence(haystack: Uint8Array, needle: Uint8Array): boolean 
 const SMALL_CHUNKER: ProllyChunkerConfig = { targetSize: 4, minSize: 2, maxSize: 6 }
 
 describe('@chronolog/prolly', () => {
+  it('refuses chunkers whose nodes may hold one entry: every level must shrink', () => {
+    expect(() => validateChunkerConfig({ targetSize: 4, minSize: 1, maxSize: 8 })).toThrow(/minSize must be an integer in \[2, targetSize\]/u)
+    expect(validateChunkerConfig({ targetSize: 4, minSize: 2, maxSize: 8 }).minSize).toBe(2)
+  })
+
   describe('key hashing and domain separation', () => {
     it('computes SHA-256("chronolog-prolly-key/v1:" || keyBytes) with optional domain separator', () => {
       const key = encodeProllyKey(['invoice', 42n])
@@ -822,5 +830,27 @@ describe('@chronolog/prolly', () => {
       const val = await getProllyEntry(cas, root, utf8('secret-1'), { partition: 'private' })
       expect(equalBytes(val!, utf8('alpha'))).toBe(true)
     })
+  })
+})
+
+describe('prolly values that name CAS references', () => {
+  it('link the references, so a tree root\'s closure holds what its values name', async () => {
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const body = await cas.put(utf8('file body'), [], 'public')
+    const other = await cas.put(utf8('other body'), [], 'public')
+    const value = utf8(JSON.stringify({ pageRoot: `cas:sha256-${body}`, extra: [`cas:sha256-${other}`, `cas:sha256-${body}`, 'cas:sha256-XYZ'] }))
+    expect(prollyValueLinks(value)).toEqual([body, other].sort())
+    expect(prollyValueLinks(utf8('no refs here, cas:sha256-' + 'a'.repeat(63)))).toEqual([])
+
+    const root = await buildProllyTree(cas, [{ key: utf8('/f'), value }], { keyMode: 'order-keyed' })
+    const reachable = await cas.reachable([root])
+    expect(reachable.has(body)).toBe(true)
+    expect(reachable.has(other)).toBe(true)
+
+    // Sync and async writers agree, and inclusion proofs still verify the value bytes
+    const empty = await createEmptyProllyTree(cas, { keyMode: 'order-keyed' })
+    expect(mutateProllyTreeSync(cas, empty, [{ type: 'set', key: utf8('/f'), value }])).toBe(root)
+    const proof = await proveInclusion(cas, root, utf8('/f'))
+    expect(verifyProllyProof(root, proof!, { expectedValue: value }).valid).toBe(true)
   })
 })

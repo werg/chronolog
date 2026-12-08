@@ -18,6 +18,11 @@ export interface UsageVector {
 
 export type UsageCounterKind = keyof UsageVector
 
+/** Every `UsageVector` counter, in canonical order. */
+export const USAGE_COUNTER_KINDS: readonly UsageCounterKind[] = Object.freeze([
+  'wasmOps', 'jsTicks', 'sqlSteps', 'pageReads', 'pageWrites', 'casBytes', 'bytesHashed', 'sigVerifies',
+])
+
 /**
  * On-log declarative cost schedule register (§6.5).
  * Parameterizes the single native/WASM FuelMeter jet — zero runtime double-wrapping.
@@ -100,17 +105,7 @@ export function validateCostSchedule(schedule: CostSchedule): void {
   if (schedule.v !== 1 || schedule.format !== 'chronolog-cost-schedule/v1') {
     throw new Error('INVALID_COST_SCHEDULE: bad header')
   }
-  const keys: readonly UsageCounterKind[] = [
-    'wasmOps',
-    'jsTicks',
-    'sqlSteps',
-    'pageReads',
-    'pageWrites',
-    'casBytes',
-    'bytesHashed',
-    'sigVerifies',
-  ]
-  for (const key of keys) {
+  for (const key of USAGE_COUNTER_KINDS) {
     const w = schedule.weights[key]
     if (!Number.isSafeInteger(w) || w < 0) {
       throw new Error(`INVALID_COST_SCHEDULE: weight.${key} must be a non-negative integer`)

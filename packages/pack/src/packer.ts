@@ -1,6 +1,6 @@
 import { readFile } from 'node:fs/promises'
 import { isAbsolute, resolve } from 'node:path'
-import { utf8 } from '@chronolog/canonical'
+import { utf8, compareEntryKeys } from '@chronolog/canonical'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import {
   casRef,
@@ -119,7 +119,7 @@ async function gatherInputs(
   entry: PackEntryInput, cwd: string, external: readonly string[], params: PackBuildParams,
 ): Promise<{ readonly files: Map<string, string>; readonly lock: PackBuildLock }> {
   const virtual = new Map<string, string>()
-  for (const [rawPath, src] of Object.entries(entry.files ?? {}).sort(([a], [b]) => a.localeCompare(b))) virtual.set(normalizePosixPath(rawPath), src)
+  for (const [rawPath, src] of Object.entries(entry.files ?? {}).sort(compareEntryKeys)) virtual.set(normalizePosixPath(rawPath), src)
   let entryName = entry.path !== undefined ? normalizePosixPath(entry.path) : 'index.ts'
   if (entry.source !== undefined) virtual.set(entryName, entry.source)
   if (!params.bundle) {
@@ -154,7 +154,7 @@ export async function packReducers(options: PackReducersOptions): Promise<Packed
   const allDiagnostics: DeterminismDiagnostic[] = []
   const collectedNodes = new Map<string, GenesisCasNode>()
 
-  for (const [alias, rawEntry] of Object.entries(options.entries).sort(([a], [b]) => a.localeCompare(b))) {
+  for (const [alias, rawEntry] of Object.entries(options.entries).sort(compareEntryKeys)) {
     const entry: PackEntryInput = typeof rawEntry === 'string' ? { path: rawEntry } : rawEntry
     const partition: CasPartition = entry.partition ?? 'public'
     const params = buildParams(alias, entry)

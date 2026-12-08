@@ -1,6 +1,7 @@
 /** Independent restricted reference model for differential tests; never a production executor. */
 import { checkSealsMonotonicity, isControlTopic, type JsonValue, type OperationVisibility } from '@chronolog/protocol'
-import { computeFrozenTopicsPure, isParanoid } from './topic-constraints.js'
+import { isParanoidAdmissionMode } from './kernel-seals.js'
+import { computeFrozenTopicsPure } from './topic-constraints.js'
 import type { KernelTraceEvent } from './kernel-trace.js'
 
 export interface ReferenceKernelState {
@@ -53,7 +54,7 @@ export function stepReferenceOperation(
   op: ReferenceKernelOperation,
   invokeReducer: ReferenceReducerInvoke,
 ): ReferenceStepResult {
-  const paranoidBefore = isParanoid(state.topics.$admission)
+  const paranoidBefore = isParanoidAdmissionMode(state.topics.$admission)
   const frozenBefore = computeFrozenTopicsPure(state.topics)
   const touchedTopics = op.updates.map(u => u.topic)
 
@@ -136,7 +137,7 @@ export function stepReferenceOperation(
     topics: working,
     appliedOpIds: [...state.appliedOpIds, op.opId],
   }
-  const paranoidAfter = isParanoid(working.$admission)
+  const paranoidAfter = isParanoidAdmissionMode(working.$admission)
   const frozenAfter = computeFrozenTopicsPure(working)
   return {
     outcome: 'accepted',

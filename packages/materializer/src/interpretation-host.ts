@@ -8,7 +8,7 @@ import {
   topicRevisionId, verifyReplayedRevision, verifySignedOperation,
   type JsonValue, type SignedOperation, type TopicRevision, type RevisionVerificationResult,
 } from '@chronolog/protocol'
-import { decodeCasNode, putBlobDag, readBlobDag, type ContentAddressedStore, type CasPartition } from '@chronolog/records'
+import { CasMissingNodeError, decodeCasNode, putBlobDag, readBlobDag, type ContentAddressedStore, type CasPartition } from '@chronolog/records'
 import { combineHistoryDigests, computeStateRoot, TopicKernel, type TopicKernelOptions, type KernelOperationInput } from './kernel.js'
 import { decodeMaterializedCache, encodeMaterializedCache } from './materialized-cache.js'
 import { replayHistoryResourceHashes } from './history.js'
@@ -83,8 +83,7 @@ function failure(error: unknown): PreparationFailure | null {
   ]).has(error.message)) return { kind: 'unsupported', reason: 'observation-replay-capability' }
   if (error instanceof Error && (error.message === 'CAS_BLOB_READ_LIMIT_EXCEEDED' || error.message === 'INTERPRETATION_PROPOSAL_BUDGET'))
     return { kind: 'unsupported', reason: 'storage-budget' }
-  if (error instanceof Error && /^CAS_BLOB_MISSING_NODE:[0-9a-f]{64}$/u.test(error.message))
-    return { kind: 'missing', requirements: [`cas/${error.message.slice('CAS_BLOB_MISSING_NODE:'.length)}`] }
+  if (error instanceof CasMissingNodeError) return { kind: 'missing', requirements: [`cas/${error.hash}`] }
   return null
 }
 function budgetOf(value: InterpretationStorageBudget | undefined): InterpretationStorageBudget {

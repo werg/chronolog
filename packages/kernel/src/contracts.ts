@@ -1,5 +1,5 @@
 import type { FactLabel, FactPart, FactTarget } from './codec.js'
-import type { UsageVector } from './fuel.js'
+import { USAGE_COUNTER_KINDS, type UsageVector } from './fuel.js'
 
 /**
  * Authoritative execution profiles supported behind Chronolog's shared
@@ -43,16 +43,6 @@ export interface HostCapabilityProfile {
   readonly webgpu?: WebGpuCapability
 }
 
-/** Optional linear-time and read-set preconditions attached to a command intent. */
-export interface InvocationPreconditions {
-  /** Expected prior topic/domain state root (32-byte hex); rejects as `proc:state_diverged` on mismatch. */
-  readonly expectedStateRoot?: string
-  /** Bounded read-set hash assumptions; rejects as `vfs:stale_read` if any entry changed before commit. */
-  readonly basedOnReads?: readonly { readonly path: string; readonly expectedHash: string | null }[]
-  /** Require `effectiveTimeMs >= lastEffectiveTimeMs`; rejects as `proc:clock_regression` on backward jump. */
-  readonly monotonicTime?: boolean
-}
-
 /**
  * Contract 1 — Semantic Intent.
  * Stable identity (`intentId`) independent of signatures, outer notice headers, and optional evidence.
@@ -65,20 +55,6 @@ export interface InvocationIntent {
   readonly label: FactLabel
   readonly authorTime: number | null
   readonly parts: readonly FactPart[]
-  readonly preconditions?: InvocationPreconditions
-}
-
-/**
- * Contract 2 — Execution Profile descriptor pinning semantics for a computation.
- */
-export interface ExecutionProfile {
-  readonly profileId: ExecutionProfileId
-  readonly programHash: string
-  readonly metering: MeteringPolicy
-  readonly canonicalNaN: boolean
-  readonly allowedBuiltins: readonly string[]
-  readonly maxMemoryBytes: number
-  readonly maxFuel: number
 }
 
 /**
@@ -167,18 +143,46 @@ export interface EvidenceRecord {
 }
 
 /**
+ * What a jet returns: the program's result plus exactly what the canonical executor would have
+ * charged for it. The host charges `usage` against the invocation's own budget and depth limit
+ * (`vm:fuel_exhausted` / `vm:stack_exhausted` exactly where the canonical path would end), so a
+ * replica with a jet never accepts an invocation a replica without one rejects.
+ */
+export interface JetOutcome<TResult = unknown> {
+  readonly value: TResult
+  /** The canonical path's deterministic usage for this invocation (including at the point it would trap). */
+  readonly usage: UsageVector
+  /** Peak call depth, in the canonical path's frame units (`WASM_MAX_CALL_DEPTH` budget). */
+  readonly maxCallDepth: number
+}
+
+/**
  * Pluggable accelerator interface (registered in `@chronolog/kernel` to keep the
  * package dependency DAG acyclic across `datalog`, `derivations`, and `materializer`).
  *
  * A jet MUST match the canonical program's observable outputs, CAS mutations,
- * continuations, and semantic `UsageVector`. It is strictly an opt-in local accelerator.
+ * continuations, and semantic `UsageVector` (`JetOutcome`). It is strictly an opt-in local
+ * accelerator; `verifyJetEquivalence` checks value and usage against the canonical executor.
  */
 export interface ChronologJet<TInput = unknown, TContext = unknown, TResult = unknown> {
   readonly jetId: string
   readonly version: string
   readonly programHash: string
   readonly profileId?: ExecutionProfileId
-  invoke(input: TInput, ctx: TContext): TResult | Promise<TResult>
+  invoke(input: TInput, ctx: TContext): JetOutcome<TResult> | Promise<JetOutcome<TResult>>
+}
+
+/** True when `value` has the `JetOutcome` shape with a well-formed usage vector. */
+export function isJetOutcome(value: unknown): value is JetOutcome {
+  if (value === null || typeof value !== 'object' || !('value' in value)) return false
+  const { usage, maxCallDepth } = value as { usage?: unknown; maxCallDepth?: unknown }
+  if (!Number.isSafeInteger(maxCallDepth) || (maxCallDepth as number) < 0) return false
+  if (usage === null || typeof usage !== 'object') return false
+  for (const key of USAGE_COUNTER_KINDS) {
+    const n = (usage as Record<string, unknown>)[key]
+    if (!Number.isSafeInteger(n) || (n as number) < 0) return false
+  }
+  return true
 }
 
 export interface QuarantinedJetInfo {

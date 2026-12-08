@@ -1,3 +1,4 @@
+import { compareEntryKeys } from '@chronolog/canonical'
 import { canonicalJson, type EventPayload } from '@chronolog/protocol'
 import { awaitOwnedTask } from './lifetime.js'
 import type { ApplicationChange, ApplicationEvent, ApplicationEventBatch, ApplicationEventOptions, MaterializedRevision, SessionStatus } from './session-types.js'
@@ -56,7 +57,7 @@ export async function forwardSessionEvents<Projected extends EventProjection>(op
   let entries = new Map<string, Entry<Projected>>(), dirty = true, ended = false, wake: (() => void) | undefined
   const invalidate = (): void => { dirty = true; wake?.() }
   let stopStatus: (() => void) | undefined, iterator: AsyncIterator<ApplicationChange> | undefined
-  const save = async (): Promise<void> => { check(entries.size <= maxEvents * 2, 'EVENT_FORWARDER_ENTRY_LIMIT'); const state: Checkpoint<Projected> = { format: 'authored-event-outbox-v2', scope, entries: Object.fromEntries([...entries].sort(([a], [b]) => a.localeCompare(b))) }; await awaitOwnedTask(signal, () => checkpoint.save(serialize(state))) }
+  const save = async (): Promise<void> => { check(entries.size <= maxEvents * 2, 'EVENT_FORWARDER_ENTRY_LIMIT'); const state: Checkpoint<Projected> = { format: 'authored-event-outbox-v2', scope, entries: Object.fromEntries([...entries].sort(compareEntryKeys)) }; await awaitOwnedTask(signal, () => checkpoint.save(serialize(state))) }
   const observation = async (event: ApplicationEvent, revision: MaterializedRevision, present: boolean): Promise<EventDeliveryObservation> => {
     const operation = await session.operations.get(event.opId)
     check(operation !== null, 'EVENT_FORWARDER_OPERATION_MISSING')

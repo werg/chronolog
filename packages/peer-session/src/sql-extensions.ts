@@ -1,10 +1,5 @@
-import {
-  createOverlayCas,
-  createSqliteCasDriver,
-  diffMerkleDbRoots,
-  type MerkleDbDiff,
-} from 'chronolog-db'
-import { casRef, parseCasRef, ContentAddressedStore, MemoryBytesStore, type CasPartition } from '@chronolog/records'
+import { createSqliteCasDriver } from 'chronolog-db'
+import { casRef, diffMerklePageRoots, parseCasRef, ContentAddressedStore, MemoryBytesStore, type CasPartition, type MerkleDbDiff } from '@chronolog/records'
 import type { JsonValue } from '@chronolog/protocol'
 import type { SqliteBuiltinDriver, SqliteDbHandle, SqliteExecOptions, SqliteExecResult, SqliteQueryResult } from '@chronolog/materializer'
 
@@ -98,7 +93,7 @@ export function openSqlBranch(options: {
   readonly driver: SqliteBuiltinDriver
   readonly actor: string
 }): SqlBranch {
-  const overlayCas = createOverlayCas(options.cas)
+  const overlayCas = options.cas.createOverlay({ readThrough: true })
   const recordedStatements: { readonly sql: string; readonly params: readonly JsonValue[] }[] = []
   let closed = false
   let currentBranchRoot: string | null = options.baseRoot
@@ -136,7 +131,7 @@ export function openSqlBranch(options: {
   const computeDiff = (): SqlBranchDiff => {
     ensureOpen()
     const branchRoot = commitBranch() || null
-    const merkle = diffMerkleDbRoots(overlayCas, options.baseRoot === null ? null : parseCasRef(options.baseRoot), branchRoot === null ? null : parseCasRef(branchRoot), 'any')
+    const merkle = diffMerklePageRoots(overlayCas, options.baseRoot === null ? null : parseCasRef(options.baseRoot), branchRoot === null ? null : parseCasRef(branchRoot), 'any')
     if (merkle.totalChangedPages === 0) {
       return { baseRoot: options.baseRoot, branchRoot, merkle, tables: [] }
     }

@@ -15,7 +15,7 @@ import {
   type QuickJSWASMModule,
 } from 'quickjs-emscripten-core'
 import baseVariant from '@jitl/quickjs-ng-wasmfile-release-sync'
-import { bytesToHex, decodeUtf8, hexToBytes, perfCount, sha256Sync, utf8 } from '@chronolog/canonical'
+import { base64ToBytes, bytesToBase64, bytesToHex, decodeUtf8, hexToBytes, perfCount, sha256Sync, utf8 } from '@chronolog/canonical'
 import { hmacSha256Sync, verifyMLDSA65Sync } from '@chronolog/crypto'
 import { clearMLDSA65Memo, HOST_PASS_SATISFIES } from '@chronolog/protocol'
 import {
@@ -37,6 +37,7 @@ import {
   getProllyRootInfoSync,
   mutateProllyTreeSync,
   rangeProllyEntriesSync,
+  prollyValueLinks,
   type ProllyKeyMode,
   type ProllyMutation,
 } from '@chronolog/prolly'
@@ -69,6 +70,8 @@ import {
 } from './wasm-sandbox.js'
 import type { CostSchedule, UsageVector } from '@chronolog/kernel'
 import { JsonBridge, VIEW_PRELUDE } from './vm-json-bridge.js'
+import { contentResourceHashes } from './resource-refs.js'
+import { meteredCasOf, PAGES_MODULE_SHIM, PROLLY_MODULE_SHIM, type CasNodeMeter } from './pages-bridge.js'
 import { jsonDigest } from './json-tree.js'
 import { admissionActorIsTimeIndependent, isStandardAdmissionModule } from './std-modules.js'
 import { ensureVmImageSlot, hasVmImageSlot, retainVmImage, retireVmImageSlot, touchVmImage, vmImageSlot } from './quickjs-images.js'
@@ -400,7 +403,7 @@ export interface ReducerInvocationInput {
   readonly config?: JsonValue
   readonly cas: ContentAddressedStore
   readonly casPartition: CasPartition
-  /** Optional observer for explicit `chronolog:cas.get()` reads (for GC/replay pinning). */
+  /** Optional observer for CAS inputs: `chronolog:cas.get()` reads and page/prolly roots not derived from the state (for GC/replay pinning). */
   readonly onCasRead?: (hash: string) => void
   readonly readOnly: boolean
   readonly maxMemoryBytes: number
@@ -488,59 +491,6 @@ export function openDb(dbRoot = null) {
       _sqlClose(handleId);
     },
   };
-}
-`
-
-const PAGES_MODULE_SHIM = `
-const _h = globalThis.__chronologHost;
-const _pagesOpen = _h.pagesOpen, _pagesSize = _h.pagesSize, _pagesRead = _h.pagesRead, _pagesWrite = _h.pagesWrite, _pagesTruncate = _h.pagesTruncate, _pagesCommit = _h.pagesCommit, _pagesClose = _h.pagesClose, _pagesDiff = _h.pagesDiff;
-const _parse = JSON.parse, _stringify = JSON.stringify;
-delete _h.pagesOpen; delete _h.pagesSize; delete _h.pagesRead; delete _h.pagesWrite; delete _h.pagesTruncate; delete _h.pagesCommit; delete _h.pagesClose; delete _h.pagesDiff;
-export function open(root = null, options = {}) {
-  const handleId = _pagesOpen(root, _stringify(options ?? {}));
-  return {
-    size() { return _pagesSize(handleId); },
-    read(offset, length) { return _parse(_pagesRead(handleId, Number(offset), Number(length))); },
-    write(offset, bytes) {
-      const encoded = typeof bytes === 'string' ? bytes : Array.from(bytes);
-      _pagesWrite(handleId, Number(offset), _stringify(encoded));
-    },
-    truncate(size) { _pagesTruncate(handleId, Number(size)); },
-    commit() { return _pagesCommit(handleId); },
-    close() { _pagesClose(handleId); },
-  };
-}
-export function diffRoots(fromRoot, toRoot) {
-  return _parse(_pagesDiff(fromRoot ?? null, toRoot ?? null));
-}
-`
-
-const PROLLY_MODULE_SHIM = `
-const _h = globalThis.__chronologHost;
-const _prollyEmpty = _h.prollyEmpty, _prollyGet = _h.prollyGet, _prollyMutate = _h.prollyMutate, _prollyRange = _h.prollyRange, _prollyCount = _h.prollyCount;
-const _parse = JSON.parse, _stringify = JSON.stringify, _Str = String;
-delete _h.prollyEmpty; delete _h.prollyGet; delete _h.prollyMutate; delete _h.prollyRange; delete _h.prollyCount;
-export function createEmpty(options = {}) {
-  return _prollyEmpty(_stringify(options ?? {}));
-}
-export function get(root, key) {
-  const raw = _prollyGet(_Str(root), _Str(key));
-  return raw === '' ? null : _parse(raw);
-}
-export function set(root, key, value) {
-  return _prollyMutate(_Str(root), _stringify([{ type: 'set', key: _Str(key), value: _Str(value) }]));
-}
-export function del(root, key) {
-  return _prollyMutate(_Str(root), _stringify([{ type: 'delete', key: _Str(key) }]));
-}
-export function mutate(root, ops = []) {
-  return _prollyMutate(_Str(root), _stringify(ops ?? []));
-}
-export function range(root, options = {}) {
-  return _parse(_prollyRange(_Str(root), _stringify(options ?? {})));
-}
-export function count(root) {
-  return _prollyCount(_Str(root));
 }
 `
 
@@ -703,7 +653,7 @@ const HOST_BUILTIN_FUNCTIONS: Readonly<Record<HostBuiltin, readonly string[]>> =
   'chronolog:cas': ['casPut', 'casGet'],
   'chronolog:wasm': ['wasmInvoke', 'wasmInvokeJson'],
   'chronolog:sqlite': ['sqlOpen', 'sqlExec', 'sqlQuery', 'sqlValidateExpr', 'sqlCommit', 'sqlClose'],
-  'chronolog:pages': ['pagesOpen', 'pagesSize', 'pagesRead', 'pagesWrite', 'pagesTruncate', 'pagesCommit', 'pagesClose', 'pagesDiff'],
+  'chronolog:pages': ['pagesOpen', 'pagesSize', 'pagesPageSize', 'pagesRead', 'pagesWrite', 'pagesTruncate', 'pagesCommit', 'pagesClose', 'pagesDiff'],
   'chronolog:prolly': ['prollyEmpty', 'prollyGet', 'prollyMutate', 'prollyRange', 'prollyCount'],
 }
 
@@ -1236,6 +1186,24 @@ export class QuickJsSandbox {
       const err = new MissingDependencyError(hash, kind, parent)
       interruption ??= err
       throw err
+    }
+    /** `chronolog:pages` / `chronolog:prolly` walks: every CAS node they touch is charged as it is visited. */
+    const metered = meteredCasOf(input.cas)
+    const meterNodes: CasNodeMeter = (kind, bytes) => {
+      fuel.chargeResource(kind === 'read' ? 'pageReads' : 'pageWrites', 1, hostBytesFuel(bytes))
+    }
+    /** Roots this invocation produced or read out of a tree: reachable from its output or state, never an input. */
+    const producedRoots = new Set<string>()
+    let stateRoots: ReadonlySet<string> | null = null
+    /**
+     * A page or prolly root the reducer opened. A root reachable from the invocation's own state (or
+     * produced by it) is state, which GC already follows; any other root came from the operation (its
+     * payload or a foreign source), so it is a replay input and reported like `chronolog:cas` reads.
+     */
+    const reportRootRead = (hash: string): void => {
+      if (input.onCasRead === undefined || producedRoots.has(hash)) return
+      stateRoots ??= new Set(contentResourceHashes([input.state]))
+      if (!stateRoots.has(hash)) input.onCasRead(hash)
     }
     const executionState = (readPartition === 'public' || input.publicOnly) && input.executionState !== null
       ? (input.executionState.partitions.length === 1 && input.executionState.partitions[0]!.id === 'public'
@@ -1926,87 +1894,105 @@ export class QuickJsSandbox {
           if (builtin === 'chronolog:pages') {
             if ((registeredBuiltins & 16) !== 0) return
             registeredBuiltins |= 16
+            const lenientUtf8 = new TextDecoder()
+            const pageFile = (idH: QuickJSHandle): { readonly file: MerklePageFile; readonly readOnly: boolean } => {
+              const entry = openPageFiles?.get(ctx.getNumber(idH))
+              if (entry === undefined) throw new Error('PAGES_HANDLE_CLOSED')
+              return entry
+            }
+            const rootArg = (h: QuickJSHandle): string | null => {
+              const raw = exactDump(h)
+              if (raw === null || raw === undefined) return null
+              if (typeof raw !== 'string') throw new Error('PAGES_ROOT_INVALID')
+              const hash = tryParseCasRef(raw) ?? raw
+              if (!/^[0-9a-f]{64}$/u.test(hash)) throw new Error('PAGES_ROOT_INVALID')
+              return hash
+            }
             bindFn('pagesOpen', (rootH, optsJsonH) => {
-              const rawRoot = exactDump(rootH)
-              if (rawRoot !== null && rawRoot !== undefined && typeof rawRoot !== 'string') {
-                throw new Error('PAGES_ROOT_INVALID')
-              }
-              const rootHash = typeof rawRoot === 'string' ? (tryParseCasRef(rawRoot) ?? rawRoot) : null
+              const rootHash = rootArg(rootH)
               const opts = JSON.parse(exactString(optsJsonH)) as { pageSize?: number; readOnly?: boolean }
-              const pageSize = (opts.pageSize ?? 4096) as MerklePageSize
               const readOnly = input.readOnly || opts.readOnly === true
-              const file = new MerklePageFile({
+              if (rootHash !== null) reportRootRead(rootHash)
+              const file = metered.run(meterNodes, () => new MerklePageFile({
                 dbRoot: rootHash,
-                cas: input.cas,
+                cas: metered.cas,
                 partition: writePartition,
                 allowedReadPartitions: readPartition === 'public' ? ['public'] : [writePartition, 'public'],
-                pageSize,
+                // A reopened root keeps the page size its manifest records unless one is named.
+                ...(opts.pageSize === undefined || opts.pageSize === null ? {} : { pageSize: opts.pageSize as MerklePageSize }),
                 onMissingCas: (hash, parent) => tripMissing(hash, 'cas', parent),
-              })
+              }))
               const id = nextPageFileId++
               openPageFiles ??= new Map()
               openPageFiles.set(id, { file, readOnly })
               return ctx.newNumber(id)
             })
-            bindFn('pagesSize', (idH) => {
-              const entry = openPageFiles?.get(ctx.getNumber(idH))
-              if (entry === undefined) throw new Error('PAGES_HANDLE_CLOSED')
-              return ctx.newNumber(entry.file.byteLength)
-            })
-            bindFn('pagesRead', (idH, offsetH, lengthH) => {
-              const entry = openPageFiles?.get(ctx.getNumber(idH))
-              if (entry === undefined) throw new Error('PAGES_HANDLE_CLOSED')
+            bindFn('pagesSize', (idH) => ctx.newNumber(pageFile(idH).file.byteLength))
+            bindFn('pagesPageSize', (idH) => ctx.newNumber(pageFile(idH).file.pageSize))
+            bindFn('pagesRead', (idH, offsetH, lengthH, encodingH) => {
+              const entry = pageFile(idH)
               const offset = ctx.getNumber(offsetH)
               const length = ctx.getNumber(lengthH)
               if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(length) || length < 0) {
                 throw new Error('PAGES_READ_RANGE_INVALID')
               }
-              const logicalPages = length === 0 ? 0 : Math.ceil(length / entry.file.pageSize)
-              fuel.chargeResource('pageReads', logicalPages, hostBytesFuel(length))
-              const out = entry.file.readRange(offset, length)
-              return ctx.newString(JSON.stringify(Array.from(out)))
+              const encoding = exactString(encodingH)
+              chargeBytes(length)
+              const out = metered.run(meterNodes, () => entry.file.readRange(offset, length))
+              if (encoding === 'text') return ctx.newString(lenientUtf8.decode(out))
+              if (encoding === 'base64') {
+                chargeBytes(Math.ceil(length / 3) * 4)
+                return ctx.newString(bytesToBase64(out))
+              }
+              if (encoding !== 'bytes') throw new Error('PAGES_READ_ENCODING_INVALID')
+              return ctx.newArrayBuffer(out.byteOffset === 0 && out.byteLength === out.buffer.byteLength ? out.buffer : out.slice().buffer)
             })
-            bindFn('pagesWrite', (idH, offsetH, bytesJsonH) => {
-              const entry = openPageFiles?.get(ctx.getNumber(idH))
-              if (entry === undefined) throw new Error('PAGES_HANDLE_CLOSED')
+            bindFn('pagesWrite', (idH, offsetH, dataH, kindH) => {
+              const entry = pageFile(idH)
               if (entry.readOnly) throw new Error('PAGES_READ_ONLY')
               const offset = ctx.getNumber(offsetH)
-              const raw = JSON.parse(exactString(bytesJsonH)) as string | number[]
-              const bytes = typeof raw === 'string'
-                ? utf8(raw)
-                : Array.isArray(raw)
-                  ? Uint8Array.from(raw)
-                  : (() => { throw new Error('PAGES_WRITE_BYTES_INVALID') })()
-              const logicalPages = bytes.byteLength === 0 ? 0 : Math.ceil(bytes.byteLength / entry.file.pageSize)
-              fuel.chargeResource('pageWrites', logicalPages, hostBytesFuel(bytes.byteLength))
-              entry.file.writeRange(offset, bytes)
+              const kind = exactString(kindH)
+              let bytes: Uint8Array
+              if (kind === 'bytes') {
+                const view = ctx.getArrayBuffer(dataH)
+                try { bytes = view.value.slice() } finally { view.dispose() }
+              } else if (kind === 'text') {
+                bytes = utf8(exactString(dataH))
+              } else if (kind === 'base64') {
+                const text = exactString(dataH)
+                chargeBytes(text.length)
+                try { bytes = base64ToBytes(text) } catch { throw new Error('PAGES_WRITE_BASE64_INVALID') }
+              } else {
+                throw new Error('PAGES_WRITE_BYTES_INVALID')
+              }
+              chargeBytes(bytes.byteLength)
+              metered.run(meterNodes, () => entry.file.writeRange(offset, bytes))
             })
             bindFn('pagesTruncate', (idH, sizeH) => {
-              const entry = openPageFiles?.get(ctx.getNumber(idH))
-              if (entry === undefined) throw new Error('PAGES_HANDLE_CLOSED')
+              const entry = pageFile(idH)
               if (entry.readOnly) throw new Error('PAGES_READ_ONLY')
-              fuel.chargeResource('pageWrites', 1, HOST_CALL_FUEL)
-              entry.file.truncate(ctx.getNumber(sizeH))
+              metered.run(meterNodes, () => entry.file.truncate(ctx.getNumber(sizeH)))
             })
             bindFn('pagesCommit', (idH) => {
-              const entry = openPageFiles?.get(ctx.getNumber(idH))
-              if (entry === undefined) throw new Error('PAGES_HANDLE_CLOSED')
+              const entry = pageFile(idH)
               if (entry.readOnly) throw new Error('PAGES_READ_ONLY')
-              fuel.chargeResource('pageWrites', 1, HOST_CALL_FUEL)
-              return ctx.newString(casRef(entry.file.commit()))
+              const root = metered.run(meterNodes, () => entry.file.commit())
+              producedRoots.add(root)
+              return ctx.newString(casRef(root))
             })
             bindFn('pagesClose', (idH) => {
               openPageFiles?.delete(ctx.getNumber(idH))
             })
             bindFn('pagesDiff', (fromH, toH) => {
-              const rawFrom = exactDump(fromH)
-              const rawTo = exactDump(toH)
-              const fromHash = typeof rawFrom === 'string' ? (tryParseCasRef(rawFrom) ?? rawFrom) : null
-              const toHash = typeof rawTo === 'string' ? (tryParseCasRef(rawTo) ?? rawTo) : null
-              fuel.chargeResource('pageReads', 1, HOST_CALL_FUEL)
+              const fromHash = rootArg(fromH)
+              const toHash = rootArg(toH)
+              if (fromHash !== null) reportRootRead(fromHash)
+              if (toHash !== null) reportRootRead(toHash)
               try {
-                const diff = diffMerklePageRoots(input.cas, fromHash, toHash, readPartition)
-                return ctx.newString(JSON.stringify(diff))
+                const diff = metered.run(meterNodes, () => diffMerklePageRoots(metered.cas, fromHash, toHash, readPartition))
+                const text = JSON.stringify(diff)
+                chargeBytes(text.length)
+                return ctx.newString(text)
               } catch (err) {
                 if (err instanceof Error && (err.message.startsWith('MERKLE_PAGE_MISSING_ROOT:') || err.message.startsWith('MERKLE_PAGE_MISSING_NODE:'))) {
                   const h = err.message.split(':')[1]!
@@ -2020,7 +2006,17 @@ export class QuickJsSandbox {
           if (builtin === 'chronolog:prolly') {
             if ((registeredBuiltins & 32) !== 0) return
             registeredBuiltins |= 32
-            const unwrapRoot = (raw: string): string => tryParseCasRef(raw) ?? raw
+            const rootArg = (h: QuickJSHandle): string => {
+              const raw = exactString(h)
+              const hash = tryParseCasRef(raw) ?? raw
+              if (!/^[0-9a-f]{64}$/u.test(hash)) throw new Error('PROLLY_ROOT_INVALID')
+              reportRootRead(hash)
+              return hash
+            }
+            /** References a value names are reachable from the tree that holds it. */
+            const noteValueRefs = (value: Uint8Array): void => {
+              for (const hash of prollyValueLinks(value)) producedRoots.add(hash)
+            }
             const nextPrefixEnd = (prefix: Uint8Array): Uint8Array | undefined => {
               const out = prefix.slice()
               for (let i = out.length - 1; i >= 0; i--) {
@@ -2035,86 +2031,88 @@ export class QuickJsSandbox {
               if (input.readOnly) throw new Error('PROLLY_READ_ONLY')
               const opts = JSON.parse(exactString(optsJsonH)) as { keyMode?: string; domain?: string }
               const keyMode: ProllyKeyMode = opts.keyMode === 'hash-keyed' ? 'hash-keyed' : 'order-keyed'
-              fuel.chargeResource('pageWrites', 1, HOST_CALL_FUEL)
-              const root = createEmptyProllyTreeSync(input.cas, {
+              const root = metered.run(meterNodes, () => createEmptyProllyTreeSync(metered.cas, {
                 keyMode,
                 ...(typeof opts.domain === 'string' ? { domain: opts.domain } : {}),
                 partition: writePartition,
-              })
-              return ctx.newString(root)
+              }))
+              producedRoots.add(root)
+              return ctx.newString(casRef(root))
             })
             bindFn('prollyGet', (rootH, keyH) => {
-              const root = unwrapRoot(exactString(rootH))
+              const root = rootArg(rootH)
               const keyBytes = utf8(exactString(keyH))
-              fuel.chargeResource('pageReads', 1, hostBytesFuel(keyBytes.byteLength))
-              const val = getProllyEntrySync(input.cas, root, keyBytes, {
+              chargeBytes(keyBytes.byteLength)
+              const val = metered.run(meterNodes, () => getProllyEntrySync(metered.cas, root, keyBytes, {
                 partition: readPartition,
                 onMissingCas: h => tripMissing(h, 'cas'),
-              })
+              }))
               if (val === null) return ctx.newString('')
               chargeBytes(val.byteLength)
+              noteValueRefs(val)
               return ctx.newString(JSON.stringify(decodeUtf8(val)))
             })
             bindFn('prollyMutate', (rootH, opsJsonH) => {
               if (input.readOnly) throw new Error('PROLLY_READ_ONLY')
-              const root = unwrapRoot(exactString(rootH))
-              const rawOps = JSON.parse(exactString(opsJsonH)) as Array<{ type?: string; key?: string; value?: string }>
+              const root = rootArg(rootH)
+              const opsText = exactString(opsJsonH)
+              chargeBytes(opsText.length)
+              const rawOps = JSON.parse(opsText) as Array<{ type?: string; key?: string; value?: string }>
               if (!Array.isArray(rawOps)) throw new Error('PROLLY_OPS_INVALID')
               const muts: ProllyMutation[] = []
-              let totalBytes = 0
               for (const op of rawOps) {
                 if (op === null || typeof op !== 'object' || typeof op.key !== 'string') throw new Error('PROLLY_OP_INVALID')
                 const key = utf8(op.key)
                 if (op.type === 'delete') {
                   muts.push({ type: 'delete', key })
-                  totalBytes += key.byteLength
                 } else if (op.type === 'set' && typeof op.value === 'string') {
-                  const value = utf8(op.value)
-                  muts.push({ type: 'set', key, value })
-                  totalBytes += key.byteLength + value.byteLength
+                  muts.push({ type: 'set', key, value: utf8(op.value) })
                 } else {
                   throw new Error('PROLLY_OP_INVALID')
                 }
               }
-              fuel.chargeResource('pageWrites', Math.max(1, muts.length), hostBytesFuel(totalBytes))
-              const nextRoot = mutateProllyTreeSync(input.cas, root, muts, {
+              const nextRoot = metered.run(meterNodes, () => mutateProllyTreeSync(metered.cas, root, muts, {
                 partition: writePartition,
                 readPartition,
                 onMissingCas: h => tripMissing(h, 'cas'),
-              })
-              return ctx.newString(nextRoot)
+              }))
+              producedRoots.add(nextRoot)
+              return ctx.newString(casRef(nextRoot))
             })
             bindFn('prollyRange', (rootH, optsJsonH) => {
-              const root = unwrapRoot(exactString(rootH))
+              const root = rootArg(rootH)
               const opts = JSON.parse(exactString(optsJsonH)) as { prefix?: string; start?: string; end?: string; limit?: number }
               const prefixBytes = typeof opts.prefix === 'string' ? utf8(opts.prefix) : undefined
               const start = typeof opts.start === 'string' ? utf8(opts.start) : prefixBytes
               const end = typeof opts.end === 'string'
                 ? utf8(opts.end)
                 : (prefixBytes !== undefined ? nextPrefixEnd(prefixBytes) : undefined)
-              const limit = typeof opts.limit === 'number' && Number.isSafeInteger(opts.limit) ? opts.limit : undefined
-              const entries = rangeProllyEntriesSync(input.cas, root, {
+              if (opts.limit !== undefined && opts.limit !== null && (!Number.isSafeInteger(opts.limit) || opts.limit < 0)) {
+                throw new Error('PROLLY_RANGE_LIMIT_INVALID')
+              }
+              const limit = typeof opts.limit === 'number' ? opts.limit : undefined
+              // Every leaf and value the scan visits is charged as it goes: an unbounded scan stops at the fuel budget.
+              const entries = metered.run(meterNodes, () => rangeProllyEntriesSync(metered.cas, root, {
                 partition: readPartition,
                 ...(start !== undefined ? { start } : {}),
                 ...(end !== undefined ? { end } : {}),
                 ...(limit !== undefined ? { limit } : {}),
                 onMissingCas: h => tripMissing(h, 'cas'),
-              })
-              let bytes = 0
+              }))
               const out = entries.map(e => {
-                bytes += e.key.byteLength + e.value.byteLength
+                noteValueRefs(e.value)
                 return { key: decodeUtf8(e.key), value: decodeUtf8(e.value), valueHash: e.valueHash }
               })
-              fuel.chargeResource('pageReads', Math.max(1, Math.ceil(out.length / 16)), hostBytesFuel(bytes))
-              return ctx.newString(JSON.stringify(out))
+              const text = JSON.stringify(out)
+              chargeBytes(text.length)
+              return ctx.newString(text)
             })
             bindFn('prollyCount', (rootH) => {
-              const root = unwrapRoot(exactString(rootH))
-              fuel.chargeResource('pageReads', 1, HOST_CALL_FUEL)
-              const info = getProllyRootInfoSync(input.cas, root, {
+              const root = rootArg(rootH)
+              const info = metered.run(meterNodes, () => getProllyRootInfoSync(metered.cas, root, {
                 partition: readPartition,
                 onMissingCas: h => tripMissing(h, 'cas'),
-              })
+              }))
               return ctx.newNumber(info.count)
             })
           }

@@ -974,7 +974,8 @@ export async function readAllExecutionOps(
   root: string,
   partition: CasPartition | 'any' = 'any',
 ): Promise<Map<string, OpExecutionEntry>> {
-  return hydrateCasRead(cas, () => new Map(OPS.entriesSync(cas, rootHash(readExecutionPartitionSync(cas, root, partition).opsRoot), partition)))
+  const descriptor = await hydrateCasRead(cas, () => readExecutionPartitionSync(cas, root, partition))
+  return new Map(await OPS.entries(cas, rootHash(descriptor.opsRoot), partition))
 }
 
 /** Enumerate all `handles` entries for tooling and selective branch projection. */
@@ -983,5 +984,6 @@ export async function readAllExecutionHandles(
   root: string,
   partition: CasPartition | 'any' = 'any',
 ): Promise<Map<string, HandleExecutionEntry>> {
-  return hydrateCasRead(cas, () => new Map(HANDLES.entriesSync(cas, rootHash(readExecutionPartitionSync(cas, root, partition).handlesRoot), partition)))
+  const descriptor = await hydrateCasRead(cas, () => readExecutionPartitionSync(cas, root, partition))
+  return new Map(await HANDLES.entries(cas, rootHash(descriptor.handlesRoot), partition))
 }

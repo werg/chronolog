@@ -172,7 +172,7 @@ export type {
   SqlBranchProposal,
   TableRowDiff,
 } from './sql-extensions.js'
-export type { MerkleDbDiff } from 'chronolog-db'
+export type { MerkleDbDiff } from '@chronolog/records'
 export {
   splitSecret,
   combineShares,

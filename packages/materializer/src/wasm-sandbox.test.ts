@@ -1,9 +1,11 @@
 import { describe, expect, it } from 'vitest'
 import { utf8 } from '@chronolog/canonical'
+import { JetRegistry, ZERO_USAGE, type ChronologJet, type JetOutcome } from '@chronolog/kernel'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import {
   FuelMeter,
   instrumentWasmModule,
+  verifyJetEquivalence,
   WASM_MAX_CALL_DEPTH,
   WasmModuleRejectedError,
   WasmSandbox,
@@ -209,5 +211,87 @@ describe('WasmSandbox deterministic metering', () => {
       const res = sandbox.invokeReducer({ wasmHash: hash, method: 'reduce', logId: 'ab'.repeat(32), state: null, payload: null, topics: {}, host: host() })
       expect(res).toEqual({ ok: false, code: 'vm:stack_exhausted' })
     })
+  })
+
+  describe('jets', () => {
+    // count(n): i = 0; loop { i++; br_if (i < n) }; return i
+    const count = wasm([{
+      params: [I32], results: [I32], locals: [I32], export: 'count',
+      body: [0x03, 0x40, 0x20, 0x01, 0x41, 0x01, 0x6a, 0x22, 0x01, 0x20, 0x00, 0x48, 0x0d, 0x00, 0x0b, 0x20, 0x01],
+    }])
+    const withJet = async (maxFuel: number, invoke: ChronologJet['invoke']): Promise<{ sandbox: WasmSandbox; registry: JetRegistry; hash: string; host: () => WasmCallHostContext }> => {
+      const base = await setup(count, maxFuel)
+      const registry = new JetRegistry()
+      registry.register({ jetId: 'count-jet', version: '1', programHash: base.hash, profileId: 'wasm-pure', invoke })
+      return { ...base, registry, sandbox: new WasmSandbox({ jetRegistry: registry }) }
+    }
+    /** The canonical run's outcome for `count(n)` under `maxFuel`, measured on a sandbox without jets. */
+    const canonicalCount = async (n: number, maxFuel: number): Promise<JetOutcome<number>> => {
+      const { sandbox, hash, host } = await setup(count, maxFuel)
+      const h = host()
+      const value = sandbox.invokeNumeric(hash, 'count', [n], h)
+      return { value, usage: h.fuel.usage(), maxCallDepth: 1 }
+    }
+
+    it('charges the reported canonical usage, so a jet ends as vm:fuel_exhausted exactly where the canonical path does', async () => {
+      const exact = await canonicalCount(100_000, 10_000)
+      const charged = await withJet(10_000, () => exact)
+      const h = charged.host()
+      expect(charged.sandbox.invokeNumeric(charged.hash, 'count', [100_000], h)).toBe(100_000)
+      const canonicalHost = (await setup(count, 10_000)).host()
+      new WasmSandbox().invokeNumeric(charged.hash, 'count', [100_000], canonicalHost)
+      expect(h.fuel.used).toBe(canonicalHost.fuel.used)
+      expect(h.fuel.usage()).toEqual(canonicalHost.fuel.usage())
+
+      // A budget one unit short of the canonical charge: both paths exhaust, with identical usage.
+      const tight = exact.usage.wasmOps
+      const short = await withJet(charged.host().fuel.limit, () => exact)
+      const shortHost = (): WasmCallHostContext => ({ ...short.host(), fuel: new FuelMeter(h.fuel.used - 1) })
+      const jetShort = shortHost()
+      expect(() => short.sandbox.invokeNumeric(short.hash, 'count', [100_000], jetShort)).toThrow(/FUEL_EXHAUSTED/)
+      const canonShort = shortHost()
+      expect(() => new WasmSandbox().invokeNumeric(short.hash, 'count', [100_000], canonShort)).toThrow(/FUEL_EXHAUSTED/)
+      expect(jetShort.fuel.exhausted).toBe(true)
+      expect(jetShort.fuel.usage()).toEqual(canonShort.fuel.usage())
+      expect(tight).toBeGreaterThan(0)
+    })
+
+    it('never lets a jet bypass the depth limit, and runs canonically when a jet returns a malformed outcome', async () => {
+      const deep = await withJet(10_000, () => ({ value: 7, usage: ZERO_USAGE, maxCallDepth: WASM_MAX_CALL_DEPTH + 1 }))
+      expect(() => deep.sandbox.invokeNumeric(deep.hash, 'count', [7], deep.host())).toThrow(/WASM_STACK_EXHAUSTED/)
+
+      const bare = await withJet(10_000, () => 7 as unknown as JetOutcome)
+      expect(bare.sandbox.invokeNumeric(bare.hash, 'count', [3], bare.host())).toBe(3)
+      expect(bare.registry.isQuarantined('count-jet')).toBe(true)
+    })
+
+    it('verifyJetEquivalence compares canonical JSON of the value and the usage vector', async () => {
+      const exact = await canonicalCount(1000, 10_000)
+      const registry = new JetRegistry()
+      const jet = (outcome: JetOutcome<number>): ChronologJet<number, null, number> => ({ jetId: 'j', version: '1', programHash: 'a'.repeat(64), invoke: () => outcome })
+      const canonical = (): JetOutcome<number> => exact
+      expect((await verifyJetEquivalence({ jet: jet(exact), canonical, inputs: [{ input: 1000, ctx: null }], registry })).ok).toBe(true)
+      // Key order is irrelevant under canonical JSON.
+      const reordered = { maxCallDepth: exact.maxCallDepth, usage: Object.fromEntries(Object.entries(exact.usage).reverse()) as typeof exact.usage, value: exact.value }
+      expect((await verifyJetEquivalence({ jet: jet(reordered), canonical, inputs: [{ input: 1000, ctx: null }] })).ok).toBe(true)
+      // Same value, cheaper usage: a mismatch, and the jet is quarantined.
+      const cheap = await verifyJetEquivalence({ jet: jet({ ...exact, usage: ZERO_USAGE }), canonical, inputs: [{ input: 1000, ctx: null }], registry })
+      expect(cheap).toMatchObject({ ok: false, reason: 'JET_EQUIVALENCE_MISMATCH:index=0' })
+      expect(registry.isQuarantined('j')).toBe(true)
+    })
+  })
+
+  it('clamps a memory without a maximum to the requested limit, so memory.grow fails at the same size everywhere', () => {
+    // grow(n) -> memory.grow(n)
+    const grow = wasm([{ params: [I32], results: [I32], export: 'grow', body: [0x20, 0x00, 0x40, 0x00] }], { memory: [0x00, 0x01] })
+    expect(() => instrumentWasmModule(grow)).toThrow(/memory_max_required/)
+    const clamped = instrumentWasmModule(grow, { memoryMaxBytes: 2 * 65_536 })
+    expect(clamped.maxMemoryBytes).toBe(2 * 65_536)
+    const instance = new WebAssembly.Instance(new WebAssembly.Module(clamped.bytes), {})
+    ;(instance.exports.__chronolog_fuel as WebAssembly.Global).value = 1_000_000n
+    const call = instance.exports.grow as (n: number) => number
+    expect(call(1)).toBe(1)
+    expect(call(1)).toBe(-1)
+    expect(() => instrumentWasmModule(grow, { memoryMaxBytes: 0 })).toThrow(/memory_limit/)
   })
 })

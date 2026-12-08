@@ -1,5 +1,5 @@
-import { bytesToHex, concatBytes, sha256Sync, utf8 } from '@chronolog/canonical'
-import type { HostCapabilityProfile, JetRegistry, MeteringPolicy, UsageVector } from '@chronolog/kernel'
+import { bytesToHex, concatBytes, sha256Sync, utf8, compareEntryKeys } from '@chronolog/canonical'
+import { isJetOutcome, USAGE_COUNTER_KINDS, type HostCapabilityProfile, type JetRegistry, type MeteringPolicy, type UsageCounterKind, type UsageVector } from '@chronolog/kernel'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import {
   casRef,
@@ -21,13 +21,14 @@ import type { WasiDerivationRunner } from './derivation.js'
 import {
   ALLOWED_PAGES_IMPORTS,
   FuelMeter,
-  HOST_CALL_FUEL,
-  hostBytesFuel,
+  FuelExhaustedError,
   instrumentWasmModule,
   PAGES_IMPORT_MODULE,
   validateMeteringPolicy,
   WASM_DEPTH_GLOBAL_EXPORT,
   WASM_FUEL_GLOBAL_EXPORT,
+  WASM_MAX_CALL_DEPTH,
+  WasmStackExhaustedError,
 } from './wasm-sandbox.js'
 
 const ERRNO_SUCCESS = 0
@@ -69,11 +70,16 @@ export interface WasiCasRunnerOptions {
 
 /**
  * Instrument a WASI (`wasi_snapshot_preview1`) WASM binary with Chronolog's deterministic fuel,
- * call-depth, and NaN-canonicalization pass and compile it to a `WebAssembly.Module` suitable for
- * `createWasiCasRunner({ precompiledModules })` (including Cloudflare Workers).
+ * call-depth, and NaN-canonicalization pass, clamp its linear memory to `maxMemoryBytes` (the
+ * derivation's `limits.maxMemoryBytes`, so `memory.grow` fails at the same size everywhere), and
+ * compile it to a `WebAssembly.Module` suitable for `createWasiCasRunner({ precompiledModules })`
+ * (including Cloudflare Workers).
  */
-export async function compileInstrumentedWasiModule(wasmBytes: Uint8Array): Promise<WebAssembly.Module> {
-  const instrumented = instrumentWasmModule(wasmBytes, { allowWasiImports: true, requireMemoryMax: false })
+export async function compileInstrumentedWasiModule(
+  wasmBytes: Uint8Array,
+  options: { readonly maxMemoryBytes: number },
+): Promise<WebAssembly.Module> {
+  const instrumented = instrumentWasmModule(wasmBytes, { allowWasiImports: true, memoryMaxBytes: options.maxMemoryBytes })
   const mod = await WebAssembly.compile(instrumented.bytes.slice())
   for (const imp of WebAssembly.Module.imports(mod)) {
     if (imp.module !== 'wasi_snapshot_preview1') {
@@ -113,11 +119,13 @@ export function createWasiCasRunner(options: WasiCasRunnerOptions = {}): WasiDer
     partition: CasPartition,
   ): Promise<string> => {
     const builderHash = parseCasRef(drv.fn)
+    // Dynamically compiled modules are clamped to this derivation's memory limit, so cache per limit.
+    const cacheKeyOf = (hash: string): string => precompiledByHash.has(hash) ? hash : `${hash}:${String(drv.limits.maxMemoryBytes)}`
     // When the host provides a precompiled instrumented module keyed by `drv.fn`, skip fetching
     // the raw `.wasm` binary from CAS (essential for static WinterCG / Cloudflare Workers hosts).
     let wasmHash = builderHash
     let wasmBytes: Uint8Array | null = null
-    if (!compiledCache.has(builderHash)) {
+    if (!compiledCache.has(cacheKeyOf(builderHash))) {
       const builderNode = await cas.get(builderHash, partition)
       if (builderNode === null) throw new Error(`WASI_BUILDER_MISSING:${drv.fn}`)
 
@@ -129,21 +137,21 @@ export function createWasiCasRunner(options: WasiCasRunnerOptions = {}): WasiDer
           throw new Error(`WASI_BUILDER_ENTRY_MISSING:${drv.fn}`)
         }
         wasmHash = parseCasRef(pkg.files[entryPath])
-        if (!compiledCache.has(wasmHash)) {
+        if (!compiledCache.has(cacheKeyOf(wasmHash))) {
           wasmBytes = await readBlobDag(cas, wasmHash, partition)
         }
       } catch (err) {
         if (err instanceof Error && err.message.startsWith('WASI_BUILDER_')) throw err
         wasmBytes = await readBlobDag(cas, builderHash, partition)
       }
-      if (!compiledCache.has(wasmHash) && wasmBytes === null) {
+      if (!compiledCache.has(cacheKeyOf(wasmHash)) && wasmBytes === null) {
         throw new Error(`WASI_BUILDER_BYTES_MISSING:${wasmHash}`)
       }
     }
 
     // 1. Hydrate read-only virtual filesystem from drv.inputs
     const roFiles = new Map<string, Uint8Array>()
-    for (const [inputName, ref] of Object.entries(inputs).sort(([a], [b]) => a.localeCompare(b))) {
+    for (const [inputName, ref] of Object.entries(inputs).sort(compareEntryKeys)) {
       const inputHash = parseCasRef(ref)
       const node = await cas.get(inputHash, partition)
       if (node === null) throw new Error(`WASI_INPUT_MISSING:${inputName}:${ref}`)
@@ -370,12 +378,13 @@ export function createWasiCasRunner(options: WasiCasRunnerOptions = {}): WasiDer
       path_filestat_get(): number { return ERRNO_NOSYS },
     }
 
-    let mod = compiledCache.get(wasmHash)
-    const fromPrecompiled = mod !== undefined && precompiledByHash.has(wasmHash)
+    const fromPrecompiled = precompiledByHash.has(wasmHash)
+    const cacheKey = cacheKeyOf(wasmHash)
+    let mod = compiledCache.get(cacheKey)
     if (mod === undefined) {
       if (wasmBytes === null) throw new Error(`WASI_BUILDER_BYTES_MISSING:${wasmHash}`)
-      mod = await compileInstrumentedWasiModule(wasmBytes)
-      compiledCache.set(wasmHash, mod)
+      mod = await compileInstrumentedWasiModule(wasmBytes, { maxMemoryBytes: drv.limits.maxMemoryBytes })
+      compiledCache.set(cacheKey, mod)
     } else if (fromPrecompiled) {
       // Static precompiled modules MUST carry Chronolog's fuel & depth instrumentation exports
       // so static hosts (workerd) enforce identical termination bounds to dynamic hosts!
@@ -409,7 +418,7 @@ export function createWasiCasRunner(options: WasiCasRunnerOptions = {}): WasiDer
     } catch (err) {
       if (err instanceof WasiExit) {
         if (err.code !== 0) throw new Error(`WASI_NONZERO_EXIT:${err.code}`, { cause: err })
-      } else if (fuelGlobal !== null && typeof fuelGlobal.value === 'bigint' && fuelGlobal.value <= 0n) {
+      } else if (fuelGlobal !== null && typeof fuelGlobal.value === 'bigint' && fuelGlobal.value < 0n) {
         throw new Error(`WASI_FUEL_EXHAUSTED:${String(drv.limits.maxFuel)}`, { cause: err })
       } else {
         throw err
@@ -426,7 +435,7 @@ export function createWasiCasRunner(options: WasiCasRunnerOptions = {}): WasiDer
       return casRef(stored.hash)
     }
     const filesRecord: Record<string, Uint8Array> = {}
-    for (const [k, v] of [...outFiles.entries()].sort(([a], [b]) => a.localeCompare(b))) {
+    for (const [k, v] of [...outFiles.entries()].sort(compareEntryKeys)) {
       filesRecord[k] = v
     }
     const tree = await putTreeDag(cas, filesRecord, partition)
@@ -485,14 +494,44 @@ export interface WasiProcessOptions {
   readonly maxFuel?: number
   /** Metering policy (`'bytecode'` mandatory when `sovereign: true`; `'cooperative'`/`'none'` for cooperative logs). */
   readonly metering?: MeteringPolicy
-  /** When true (default), strictly requires `metering: 'bytecode'`. */
+  /** When true (default), strictly requires `metering: 'bytecode'` and forbids `maxWallMs`. */
   readonly sovereign?: boolean
-  /** Optional local wall-clock watchdog (milliseconds) for cooperative/unmetered execution. */
+  /**
+   * Local wall-clock watchdog (milliseconds), only for non-sovereign runs: it is checked at host
+   * calls and stops the run with `WASI_WATCHDOG_TIMEOUT` (never an outcome). Sovereign runs are
+   * bounded by deterministic fuel alone.
+   */
   readonly maxWallMs?: number
   readonly jetRegistry?: JetRegistry
   readonly auditMode?: boolean
   readonly hostCapabilities?: HostCapabilityProfile
 }
+
+/**
+ * Deterministic fuel weights of `wasi-proc-v1` host calls, per `UsageVector` unit. Host fuel is
+ * this linear function of the usage vector (`wasiHostFuel`), so a jet's reported usage is charged
+ * exactly as the canonical run would have been. WASM instructions have their own `maxFuel` budget.
+ */
+export const WASI_HOST_FUEL_WEIGHTS: Readonly<Record<UsageCounterKind, number>> = Object.freeze({
+  wasmOps: 0,
+  jsTicks: 0,
+  sqlSteps: 0,
+  pageReads: 64,
+  pageWrites: 512,
+  casBytes: 1,
+  bytesHashed: 1,
+  sigVerifies: 0,
+})
+
+/** Host fuel a `wasi-proc-v1` run with this usage spent (`WASI_HOST_FUEL_WEIGHTS`). */
+export function wasiHostFuel(usage: UsageVector): number {
+  let total = 0
+  for (const kind of USAGE_COUNTER_KINDS) total += usage[kind] * WASI_HOST_FUEL_WEIGHTS[kind]
+  return total
+}
+
+/** Result a `wasi-proc-v1` jet returns as its `JetOutcome.value`. */
+export type WasiProcessJetValue = Omit<WasiProcessResult, 'usage' | 'viaJet'>
 
 export interface WasiProcessResult {
   readonly exitCode: number
@@ -505,17 +544,20 @@ export interface WasiProcessResult {
   readonly viaJet: boolean
 }
 
+const DEFAULT_WASI_MAX_MEMORY_BYTES = 128 * 1024 * 1024
+const DEFAULT_WASI_MAX_FUEL = 10_000_000
+
 /**
  * Compile a `wasi-proc-v1` WASM module under the requested metering policy, validating that
  * imports are strictly restricted to `wasi_snapshot_preview1` and `chronolog_pages`.
  */
 export async function compileWasiProcessModule(
   wasmBytes: Uint8Array,
-  options: { readonly metering?: MeteringPolicy; readonly sovereign?: boolean } = {},
+  options: { readonly metering?: MeteringPolicy; readonly sovereign?: boolean; readonly maxMemoryBytes?: number } = {},
 ): Promise<WebAssembly.Module> {
   const metering = validateMeteringPolicy(options.metering ?? 'bytecode', options.sovereign ?? true)
   const compileBytes = metering === 'bytecode'
-    ? instrumentWasmModule(wasmBytes, { allowWasiImports: true, allowPagesImports: true, requireMemoryMax: false }).bytes
+    ? instrumentWasmModule(wasmBytes, { allowWasiImports: true, allowPagesImports: true, memoryMaxBytes: options.maxMemoryBytes ?? DEFAULT_WASI_MAX_MEMORY_BYTES }).bytes
     : wasmBytes
   const mod = await WebAssembly.compile(compileBytes.slice())
   for (const imp of WebAssembly.Module.imports(mod)) {
@@ -537,22 +579,30 @@ export async function compileWasiProcessModule(
 export async function runWasiProcess(options: WasiProcessOptions): Promise<WasiProcessResult> {
   const sovereign = options.sovereign ?? true
   const metering = validateMeteringPolicy(options.metering ?? 'bytecode', sovereign)
-  const maxMemoryBytes = options.maxMemoryBytes ?? 128 * 1024 * 1024
-  const maxFuel = options.maxFuel ?? 10_000_000
+  if (sovereign && options.maxWallMs !== undefined) throw new Error('WASI_WALL_CLOCK_FORBIDDEN_SOVEREIGN')
+  const maxMemoryBytes = options.maxMemoryBytes ?? DEFAULT_WASI_MAX_MEMORY_BYTES
+  const maxFuel = options.maxFuel ?? DEFAULT_WASI_MAX_FUEL
   const programHash = options.programHash ?? (options.wasmBytes !== undefined ? bytesToHex(sha256Sync(options.wasmBytes)) : '')
+  const fuelExhausted = (cause?: unknown): Error => new Error(`WASI_FUEL_EXHAUSTED:${String(maxFuel)}`, cause === undefined ? undefined : { cause })
 
   if (options.auditMode !== true && options.jetRegistry !== undefined && programHash.length > 0) {
-    const jet = options.jetRegistry.resolve(programHash, { profileId: 'wasi-proc-v1', disableJets: false })
+    const jet = options.jetRegistry.resolve(programHash, { profileId: 'wasi-proc-v1' })
     if (jet !== null) {
-      const res = await (jet.invoke(options, { hostCapabilities: options.hostCapabilities }) as WasiProcessResult | Promise<WasiProcessResult>)
-      return { ...res, viaJet: true }
+      const outcome = await jet.invoke(options, { hostCapabilities: options.hostCapabilities })
+      if (isJetOutcome(outcome)) {
+        // Enforce exactly the canonical run's limits on the jet's reported usage.
+        if (outcome.usage.wasmOps > maxFuel || wasiHostFuel(outcome.usage) > maxFuel) throw fuelExhausted()
+        if (outcome.maxCallDepth > WASM_MAX_CALL_DEPTH) throw new WasmStackExhaustedError()
+        return { ...(outcome.value as WasiProcessJetValue), usage: outcome.usage, viaJet: true }
+      }
+      options.jetRegistry.quarantine(jet.jetId, 'JET_OUTCOME_MALFORMED')
     }
   }
 
   let mod = options.precompiledModule
   if (mod === undefined) {
     if (options.wasmBytes === undefined) throw new Error('WASI_PROC_MODULE_MISSING')
-    mod = await compileWasiProcessModule(options.wasmBytes, { metering, sovereign })
+    mod = await compileWasiProcessModule(options.wasmBytes, { metering, sovereign, maxMemoryBytes })
   } else {
     if (metering === 'bytecode') {
       const exportNames = new Set(WebAssembly.Module.exports(mod).map(e => e.name))
@@ -569,8 +619,22 @@ export async function runWasiProcess(options: WasiProcessOptions): Promise<WasiP
     }
   }
 
+  // The wall-clock watchdog is local and non-sovereign only (rejected above for sovereign runs).
   const deadlineMs = options.maxWallMs !== undefined ? Date.now() + options.maxWallMs : Infinity
   const fuel = new FuelMeter(maxFuel, { deadlineMs })
+  /** Charge host usage at its linear `WASI_HOST_FUEL_WEIGHTS` cost (see `wasiHostFuel`). */
+  const charge = (kind: UsageCounterKind, delta: number): void => {
+    fuel.chargeResource(kind, delta, delta * WASI_HOST_FUEL_WEIGHTS[kind])
+  }
+  /** Replace a writable file's bytes with a buffer of `size` bytes, charging every newly allocated byte. */
+  const resize = (path: string, current: Uint8Array, size: number): Uint8Array => {
+    if (size <= current.length) return current
+    charge('casBytes', size - current.length)
+    const next = new Uint8Array(size)
+    next.set(current)
+    vfs.set(path, next)
+    return next
+  }
   const nextRand = createIntentRng(options.intentId)
   const vfs = new Map<string, Uint8Array>()
   for (const [rawPath, data] of Object.entries(options.files ?? {})) {
@@ -593,7 +657,7 @@ export async function runWasiProcess(options: WasiProcessOptions): Promise<WasiP
 
   const argsList = (options.args ?? ['chronolog-proc']).map(a => utf8(`${a}\0`))
   const envList = Object.entries(options.env ?? {})
-    .sort(([a], [b]) => a.localeCompare(b))
+    .sort(compareEntryKeys)
     .map(([k, v]) => utf8(`${k}=${v}\0`))
 
   const resolvePath = (dirPath: string, rawRel: string): string | null => {
@@ -648,7 +712,7 @@ export async function runWasiProcess(options: WasiProcessOptions): Promise<WasiP
       return ERRNO_SUCCESS
     },
     random_get(bufPtr: number, bufLen: number): number {
-      fuel.chargeResource('bytesHashed', bufLen, hostBytesFuel(bufLen))
+      charge('bytesHashed', bufLen)
       nextRand(memU8().subarray(bufPtr, bufPtr + bufLen))
       return ERRNO_SUCCESS
     },
@@ -721,7 +785,7 @@ export async function runWasiProcess(options: WasiProcessOptions): Promise<WasiP
           total += toRead
         }
       }
-      fuel.chargeResource('casBytes', total, hostBytesFuel(total))
+      charge('casBytes', total)
       dv.setUint32(nreadPtr, total, true)
       return ERRNO_SUCCESS
     },
@@ -743,15 +807,14 @@ export async function runWasiProcess(options: WasiProcessOptions): Promise<WasiP
           const current = dataOf(entry)
           const offset = entry.append === true ? current.length : entry.offset
           const end = offset + slice.length
-          const data = end > current.length ? new Uint8Array(end) : current
-          if (data !== current) data.set(current)
+          const data = resize(entry.path, current, end)
           data.set(slice, offset)
           vfs.set(entry.path, data)
           entry.offset = end
         }
         total += slice.length
       }
-      fuel.chargeResource('casBytes', total, hostBytesFuel(total))
+      charge('casBytes', total)
       dv.setUint32(nwrittenPtr, total, true)
       return ERRNO_SUCCESS
     },
@@ -850,7 +913,7 @@ export async function runWasiProcess(options: WasiProcessOptions): Promise<WasiP
           total += toRead
         }
       }
-      fuel.chargeResource('casBytes', total, hostBytesFuel(total))
+      charge('casBytes', total)
       dv.setUint32(nreadPtr, total, true)
       return ERRNO_SUCCESS
     },
@@ -865,16 +928,14 @@ export async function runWasiProcess(options: WasiProcessOptions): Promise<WasiP
         const ptr = dv.getUint32(iovsPtr + i * 8, true)
         const len = dv.getUint32(iovsPtr + i * 8 + 4, true)
         const slice = u8.slice(ptr, ptr + len)
-        const current = dataOf(entry)
         const end = pos + slice.length
-        const data = end > current.length ? new Uint8Array(end) : current
-        if (data !== current) data.set(current)
+        const data = resize(entry.path, dataOf(entry), end)
         data.set(slice, pos)
         vfs.set(entry.path, data)
         pos = end
         total += slice.length
       }
-      fuel.chargeResource('casBytes', total, hostBytesFuel(total))
+      charge('casBytes', total)
       dv.setUint32(nwrittenPtr, total, true)
       return ERRNO_SUCCESS
     },
@@ -882,12 +943,11 @@ export async function runWasiProcess(options: WasiProcessOptions): Promise<WasiP
       const entry = fds.get(fd)
       if (entry === undefined || entry.kind !== 'file') return ERRNO_BADF
       if (!entry.writable) return ERRNO_ROFS
+      if (size < 0n || size > BigInt(Number.MAX_SAFE_INTEGER)) return ERRNO_INVAL
       const nextLen = Number(size)
-      if (nextLen < 0) return ERRNO_INVAL
       const cur = dataOf(entry)
-      const next = new Uint8Array(nextLen)
-      next.set(cur.subarray(0, Math.min(cur.byteLength, nextLen)))
-      vfs.set(entry.path, next)
+      if (nextLen <= cur.byteLength) vfs.set(entry.path, cur.slice(0, nextLen))
+      else resize(entry.path, cur, nextLen)
       return ERRNO_SUCCESS
     },
     fd_readdir(fd: number, bufPtr: number, bufLen: number, cookie: bigint, bufUsedPtr: number): number {
@@ -968,7 +1028,7 @@ export async function runWasiProcess(options: WasiProcessOptions): Promise<WasiP
       const file = pageFiles.get(handle)
       if (file === undefined) return -1
       const logicalPages = length <= 0 ? 0 : Math.ceil(length / file.pageSize)
-      fuel.chargeResource('pageReads', logicalPages, hostBytesFuel(length))
+      charge('pageReads', logicalPages)
       const dest = memU8().subarray(destPtr, destPtr + length)
       return file.readInto(offset, dest) ? length : -1
     },
@@ -976,7 +1036,7 @@ export async function runWasiProcess(options: WasiProcessOptions): Promise<WasiP
       const file = pageFiles.get(handle)
       if (file === undefined) return -1
       const logicalPages = length <= 0 ? 0 : Math.ceil(length / file.pageSize)
-      fuel.chargeResource('pageWrites', logicalPages, hostBytesFuel(length))
+      charge('pageWrites', logicalPages)
       const src = memU8().subarray(srcPtr, srcPtr + length)
       file.writeFrom(offset, src)
       return length
@@ -984,14 +1044,14 @@ export async function runWasiProcess(options: WasiProcessOptions): Promise<WasiP
     truncate(handle: number, size: number): number {
       const file = pageFiles.get(handle)
       if (file === undefined) return -1
-      fuel.chargeResource('pageWrites', 1, HOST_CALL_FUEL)
+      charge('pageWrites', 1)
       file.truncate(size)
       return 0
     },
     commit(handle: number, outHashPtr: number): number {
       const file = pageFiles.get(handle)
       if (file === undefined) return -1
-      fuel.chargeResource('pageWrites', 1, HOST_CALL_FUEL)
+      charge('pageWrites', 1)
       const root = file.commit()
       committedPageRoots[handle] = root
       if (outHashPtr > 0) {
@@ -1028,22 +1088,28 @@ export async function runWasiProcess(options: WasiProcessOptions): Promise<WasiP
   } catch (err) {
     if (err instanceof WasiExit) {
       exitCode = err.code
-    } else if (fuelGlobal !== null && typeof fuelGlobal.value === 'bigint' && fuelGlobal.value <= 0n) {
-      throw new Error(`WASI_FUEL_EXHAUSTED:${String(maxFuel)}`, { cause: err })
+    } else if (fuel.stuck) {
+      throw new Error(`WASI_WATCHDOG_TIMEOUT:${String(options.maxWallMs)}ms`, { cause: err })
+    } else if (err instanceof FuelExhaustedError || (fuelGlobal !== null && typeof fuelGlobal.value === 'bigint' && fuelGlobal.value < 0n)) {
+      throw fuelExhausted(err)
+    } else if (depthGlobal !== null && typeof depthGlobal.value === 'number' && depthGlobal.value > WASM_MAX_CALL_DEPTH) {
+      throw new WasmStackExhaustedError()
     } else {
       throw err
     }
   }
   if (fuelGlobal !== null && typeof fuelGlobal.value === 'bigint') {
+    // Recorded in the usage vector only: instructions have their own `maxFuel` budget (the global).
     const spent = Number(startFuelBudget - fuelGlobal.value)
     if (spent > 0) fuel.chargeResource('wasmOps', spent, 0)
   }
   if (exp.memory.buffer.byteLength > maxMemoryBytes) {
+    // Only reachable for a precompiled module instrumented with a larger memory clamp.
     throw new Error(`WASI_MEMORY_LIMIT_EXCEEDED:${String(exp.memory.buffer.byteLength)}>${String(maxMemoryBytes)}`)
   }
 
   const outFiles: Record<string, Uint8Array> = {}
-  for (const [k, v] of [...vfs.entries()].sort(([a], [b]) => a.localeCompare(b))) {
+  for (const [k, v] of [...vfs.entries()].sort(compareEntryKeys)) {
     outFiles[k] = v
   }
   return {

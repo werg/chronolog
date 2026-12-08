@@ -14,6 +14,7 @@ import {
   encodeProllyRootHeader,
   isHex32,
   isProllyBoundary,
+  prollyValueLinks,
   toStorageKey,
   validateChunkerConfig,
   validateDomain,
@@ -415,7 +416,7 @@ export function mutateProllyTreeSync(
   const edits: PointEdit[] = new Array<PointEdit>(sortedRaw.length)
   for (let i = 0; i < sortedRaw.length; i++) {
     const item = sortedRaw[i]!
-    const valueHash = item.value === null ? null : store.putSync(item.value, [], writePartition)
+    const valueHash = item.value === null ? null : store.putSync(item.value, prollyValueLinks(item.value), writePartition)
     edits[i] = { storageKey: item.storageKey, valueHash }
   }
 

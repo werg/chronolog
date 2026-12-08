@@ -122,4 +122,28 @@ describe('CasMap', () => {
       [...initial.slice(0, 20)].sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)),
     )
   })
+
+  it('reads a cold map of thousands of entries in one pass, loading each node once', async () => {
+    const store = new MemoryBytesStore()
+    const writer = new ContentAddressedStore({ store })
+    const w = collectingWriter()
+    const entries = Array.from({ length: 5000 }, (_, i) => [key(i), i] as const)
+    const root = numbers.buildSync(entries, w)!
+    await persistCasMapNodes(writer, w.nodes.values(), 'private')
+
+    const cold = new ContentAddressedStore({ store })
+    const loads = new Map<string, number>()
+    const ensureLoaded = cold.ensureLoaded.bind(cold)
+    cold.ensureLoaded = async (hash, partition, options) => {
+      loads.set(hash, (loads.get(hash) ?? 0) + 1)
+      return ensureLoaded(hash, partition, options)
+    }
+    const started = performance.now()
+    const listed = await numbers.entries(cold, root, 'private')
+    const elapsedMs = performance.now() - started
+    expect(listed).toEqual([...entries].sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)))
+    expect(loads.size).toBe(w.nodes.size)
+    expect([...loads.values()].every(n => n === 1)).toBe(true)
+    expect(elapsedMs).toBeLessThan(5_000)
+  })
 })

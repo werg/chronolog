@@ -4,7 +4,6 @@ import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { decodeLogGenesis, encodeLogGenesis, genesisLogId, operationIdDigest, type LogGenesis, type OperationCore } from '@chronolog/protocol'
 import {
   AppendOnlyStrategy,
-  ChronologicalStrategy,
   createInterpreterStrategy,
   DeriveStrategy,
   OrderKeyStrategy,
@@ -74,10 +73,10 @@ async function makeFixture(options: {
 }
 
 describe('InterpreterStrategy encapsulation', () => {
-  it('selects ChronologicalStrategy with kind="chronological", prepares std CAS once, and sorts incrementally', async () => {
+  it('selects the chronological OrderKeyStrategy with kind="chronological", prepares std CAS once, and sorts incrementally', async () => {
     const { cas, host, makeOp } = await makeFixture()
     const strategy = createInterpreterStrategy(host)
-    expect(strategy).toBeInstanceOf(ChronologicalStrategy)
+    expect(strategy).toBeInstanceOf(OrderKeyStrategy)
     expect(strategy.kind).toBe('chronological')
     expect(strategy.hasEmptyInitialDescription).toBe(true)
     expect(strategy.foldable).toBe(true)

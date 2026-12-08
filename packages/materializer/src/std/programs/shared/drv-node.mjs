@@ -1,17 +1,15 @@
 import { get as casGet } from 'chronolog:cas';
+import { derivationNodeShapeError } from '../../../../../records/src/derivation-shape.ts';
 
 /**
  * In-consensus reader of `chronolog-drv/v2` nodes, spliced into `chronolog/builders` and
  * `chronolog/publications` (one definition, no extra module load). `readDerivationNode(ref)`
  * reads the public CAS node (pending until it syncs), decodes its CBOR fully and validates the
- * node's shape exactly as `assertValidDerivationNode` does; it returns the decoded node or null.
+ * node's shape with the host's own rule (`derivationNodeShapeError`, which
+ * `assertValidDerivationNode` uses too); it returns the decoded node or null.
  * Nodes are small (a few hundred bytes), so the full decode is cheap.
  */
 export const DRV_CAS_REF = /^cas:sha256-[0-9a-f]{64}$/;
-export const DRV_HEX32 = /^[0-9a-f]{64}$/;
-export const DRV_SEALED = /^[0-9a-f]{96}$/;
-export const DRV_GROUP = /^(?:default|[0-9a-f]{64})$/;
-export const DRV_PROFILES = ['quickjs-inline', 'wasi-cas-v1', 'chronolog-replay-v1', 'external'];
 export const DRV_MAX_BYTES = 65536;
 
 export function drvHexBytes(hex) {
@@ -119,27 +117,10 @@ export function readDerivationNode(drvRef) {
     node = drvCbor(bytes, state, 0);
     if (state.i !== bytes.length) return null;
   } catch { return null; }
+  // The encoding carries exactly these fields; the shape rule is the host's.
   if (!drvKeys(node, ['fn', 'format', 'inputs', 'limits', 'params', 'profile', 'verifiable'])) return null;
-  if (node.format !== 'chronolog-drv/v2' || typeof node.fn !== 'string' || !DRV_CAS_REF.test(node.fn)) return null;
-  if (!DRV_PROFILES.includes(node.profile) || typeof node.verifiable !== 'boolean') return null;
-  if (node.profile === 'external' && node.verifiable) return null;
-  if (!node.params || typeof node.params !== 'object' || Array.isArray(node.params)) return null;
-  if (!drvKeys(node.limits, ['maxFuel', 'maxMemoryBytes']) ||
-      !Number.isSafeInteger(node.limits.maxFuel) || node.limits.maxFuel <= 0 ||
-      !Number.isSafeInteger(node.limits.maxMemoryBytes) || node.limits.maxMemoryBytes <= 0) return null;
-  if (!Array.isArray(node.inputs) || node.inputs.length > 256) return null;
-  let prev = null;
-  for (const input of node.inputs) {
-    if (!input || typeof input !== 'object' || typeof input.name !== 'string' || input.name.length === 0 || input.name.length > 256) return null;
-    if (prev !== null && !(prev < input.name)) return null;
-    prev = input.name;
-    if (drvKeys(input, ['name', 'ref'])) {
-      if (typeof input.ref !== 'string' || !DRV_CAS_REF.test(input.ref)) return null;
-    } else if (drvKeys(input, ['epoch', 'group', 'name', 'salted', 'sealed'])) {
-      if (!DRV_HEX32.test(input.salted) || !DRV_SEALED.test(input.sealed) || !DRV_GROUP.test(input.group) ||
-          !Number.isSafeInteger(input.epoch) || input.epoch < 0) return null;
-    } else return null;
-  }
+  if (!drvKeys(node.limits, ['maxFuel', 'maxMemoryBytes'])) return null;
+  if (derivationNodeShapeError(node) !== null) return null;
   return node;
 }
 

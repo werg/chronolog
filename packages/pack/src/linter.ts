@@ -1,3 +1,4 @@
+import { compareCodePoints } from '@chronolog/canonical'
 import type { ChronologBuiltinName } from '@chronolog/records'
 
 export interface DeterminismDiagnostic {
@@ -153,7 +154,7 @@ export function lintDeterminism(source: string, file = 'index.js'): readonly Det
       })
     }
   }
-  diagnostics.sort((a, b) => a.line - b.line || a.column - b.column || a.code.localeCompare(b.code))
+  diagnostics.sort((a, b) => a.line - b.line || a.column - b.column || compareCodePoints(a.code, b.code))
   return diagnostics
 }
 

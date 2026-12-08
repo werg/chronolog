@@ -1,8 +1,11 @@
 import { bytesToHex, decodeUtf8, hexToBytes, sha256Sync, utf8 } from '@chronolog/canonical'
-import { normalizeJsonValue, type JsonValue } from '@chronolog/protocol'
+import { canonicalJson, normalizeJsonValue, type JsonValue } from '@chronolog/protocol'
 import {
+  isJetOutcome,
+  USAGE_COUNTER_KINDS,
   validateCostSchedule,
   type ChronologJet,
+  type JetOutcome,
   type CostSchedule,
   type HostCapabilityProfile,
   type JetRegistry,
@@ -100,9 +103,9 @@ export class FuelMeter {
   trip(): void { this.#stuck = true; this.#exhausted = true }
   /**
    * Record a typed deterministic counter delta and debit the corresponding fuel units
-   * (using the sovereign `costSchedule` when configured, or `legacyFallbackUnits` otherwise).
+   * (using the sovereign `costSchedule` when configured, or `unscheduledUnits` otherwise).
    */
-  chargeResource(kind: UsageCounterKind, delta: number, legacyFallbackUnits?: number): void {
+  chargeResource(kind: UsageCounterKind, delta: number, unscheduledUnits?: number): void {
     if (delta > 0) {
       switch (kind) {
         case 'wasmOps': this.#wasmOps += delta; break
@@ -117,7 +120,7 @@ export class FuelMeter {
     }
     const units = this.#costSchedule !== null
       ? delta * this.#costSchedule.weights[kind]
-      : (legacyFallbackUnits ?? delta)
+      : (unscheduledUnits ?? delta)
     this.charge(units)
   }
   /** Debit `units`; throws `FuelExhaustedError` (and latches exhaustion) when over budget. */
@@ -265,14 +268,38 @@ export function validateMeteringPolicy(metering: MeteringPolicy, sovereign: bool
   return metering
 }
 
+/** Projection used to compare jet and canonical results: bytes become `{ $bytes: hex }`. */
+function jetComparable(value: unknown): JsonValue {
+  if (value instanceof Uint8Array) return { $bytes: bytesToHex(value) }
+  if (Array.isArray(value)) return value.map(jetComparable)
+  if (value !== null && typeof value === 'object') {
+    const out: Record<string, JsonValue> = {}
+    for (const [k, v] of Object.entries(value)) if (v !== undefined) out[k] = jetComparable(v)
+    return out
+  }
+  return value as JsonValue
+}
+
+const JET_COMPARE_LIMITS = { maxBytes: 64 * 1024 * 1024, maxNodes: 4_000_000, maxDepth: 256 }
+
+/** Canonical comparison key of a jet/canonical outcome: value, usage and whether depth is exhausted. */
+function jetOutcomeKey(outcome: JetOutcome): string {
+  return canonicalJson({
+    value: jetComparable(outcome.value),
+    usage: jetComparable(outcome.usage),
+    stackExhausted: outcome.maxCallDepth > WASM_MAX_CALL_DEPTH,
+  }, JET_COMPARE_LIMITS)
+}
+
 /**
  * Differential verification oracle for a `ChronologJet`: runs both the accelerated jet and the
- * canonical reference executor over the exact same test inputs, comparing canonical JSON outputs.
- * Any mismatch automatically quarantines the jet in `registry` (when provided) and returns `ok: false`.
+ * canonical reference executor over the exact same test inputs, comparing the canonical JSON of
+ * each `JetOutcome` (value, usage vector, and whether the depth budget is exhausted). Any mismatch
+ * or malformed outcome quarantines the jet in `registry` (when provided) and returns `ok: false`.
  */
 export async function verifyJetEquivalence<TInput, TContext, TOutput>(params: {
   readonly jet: ChronologJet<TInput, TContext, TOutput>
-  readonly canonical: (input: TInput, ctx: TContext) => TOutput | Promise<TOutput>
+  readonly canonical: (input: TInput, ctx: TContext) => JetOutcome<TOutput> | Promise<JetOutcome<TOutput>>
   readonly inputs: readonly { readonly input: TInput; readonly ctx: TContext }[]
   readonly registry?: JetRegistry
 }): Promise<{
@@ -287,16 +314,45 @@ export async function verifyJetEquivalence<TInput, TContext, TOutput>(params: {
       Promise.resolve(params.jet.invoke(input, ctx)),
       Promise.resolve(params.canonical(input, ctx)),
     ])
-    const jetJson = JSON.stringify(jetOut)
-    const canonicalJson = JSON.stringify(canonicalOut)
-    if (jetJson !== canonicalJson) {
-      const reason = `JET_EQUIVALENCE_MISMATCH:index=${i}`
+    let reason: string | null = null
+    if (!isJetOutcome(jetOut)) reason = `JET_OUTCOME_MALFORMED:index=${i}`
+    else if (jetOutcomeKey(jetOut) !== jetOutcomeKey(canonicalOut)) reason = `JET_EQUIVALENCE_MISMATCH:index=${i}`
+    if (reason !== null) {
       params.registry?.quarantine(params.jet.jetId, reason)
       return { ok: false, checked: i + 1, mismatchIndex: i, reason }
     }
   }
   return { ok: true, checked: params.inputs.length }
 }
+
+/**
+ * Settle `opsSpent` metered WASM instructions of one export call into `fuel`, exactly as the
+ * canonical instrumented path does: past the call's budget the meter latches exhausted.
+ */
+function settleWasmOps(fuel: FuelMeter, budget: bigint, left: bigint): void {
+  const perFuel = BigInt(WASM_INSTRUCTIONS_PER_FUEL)
+  if (left < 0n) {
+    try { fuel.chargeResource('wasmOps', Number(budget), fuel.remaining + 1) } catch { /* latched exhausted */ }
+    throw new FuelExhaustedError()
+  }
+  fuel.chargeResource('wasmOps', Number(budget - left), Number((budget - left + perFuel - 1n) / perFuel))
+}
+
+/**
+ * Charge a `wasm-pure` jet's reported usage exactly as the canonical instrumented call would have:
+ * its `wasmOps` against the call's instruction budget, every other counter at face value, then the
+ * depth budget. Throws `FuelExhaustedError` / `WasmStackExhaustedError` where the canonical call would.
+ */
+export function chargeWasmJetOutcome(fuel: FuelMeter, outcome: JetOutcome): void {
+  if (fuel.exhausted) throw new FuelExhaustedError()
+  const budget = BigInt(fuel.remaining) * BigInt(WASM_INSTRUCTIONS_PER_FUEL)
+  settleWasmOps(fuel, budget, budget - BigInt(outcome.usage.wasmOps))
+  for (const kind of USAGE_COUNTER_KINDS) {
+    if (kind !== 'wasmOps' && outcome.usage[kind] > 0) fuel.chargeResource(kind, outcome.usage[kind])
+  }
+  if (outcome.maxCallDepth > WASM_MAX_CALL_DEPTH) throw new WasmStackExhaustedError()
+}
+
 /** Export name of the injected fuel counter global (reserved; user modules may not export it). */
 export const WASM_FUEL_GLOBAL_EXPORT = '__chronolog_fuel'
 /** Export name of the injected call-depth counter global (reserved). */
@@ -662,14 +718,20 @@ export interface InstrumentWasmOptions {
   readonly allowWasiImports?: boolean
   /** Allow `chronolog_pages` Merkle-paged file host imports. */
   readonly allowPagesImports?: boolean
-  /** Require an explicit memory maximum in the WASM memory section (default: true). */
-  readonly requireMemoryMax?: boolean
+  /**
+   * Clamp linear memory to this many bytes (whole 64 KiB pages): a memory without a maximum, or
+   * with a larger one, is rewritten to declare this maximum, so `memory.grow` fails at the same
+   * size on every replica. Without it the module must declare its own maximum.
+   */
+  readonly memoryMaxBytes?: number
 }
 
 export function instrumentWasmModule(bytes: Uint8Array, options: InstrumentWasmOptions = {}): InstrumentedWasm {
   const allowWasiImports = options.allowWasiImports === true
   const allowPagesImports = options.allowPagesImports === true
-  const requireMemoryMax = options.requireMemoryMax !== false
+  const clampPages = options.memoryMaxBytes === undefined ? null : Math.floor(options.memoryMaxBytes / 65_536)
+  if (clampPages !== null && (!Number.isSafeInteger(clampPages) || clampPages < 0)) throw new Error('WASM_MEMORY_MAX_INVALID')
+  let memorySection: number[] | null = null
   if (bytes.byteLength < 8 || bytes[0] !== 0x00 || bytes[1] !== 0x61 || bytes[2] !== 0x73 || bytes[3] !== 0x6d) {
     throw new WasmModuleRejectedError('bad_magic')
   }
@@ -743,11 +805,14 @@ export function instrumentWasmModule(bytes: Uint8Array, options: InstrumentWasmO
       if (memories > 1) throw new WasmModuleRejectedError('multi_memory')
       for (let i = 0; i < n; i++) {
         const lim = readLimits(s, 'memory')
-        if (lim.max === null) {
-          if (requireMemoryMax) throw new WasmModuleRejectedError('memory_max_required')
-          memoryMaxBytes = lim.min * 65_536
-        } else {
+        if (clampPages === null) {
+          if (lim.max === null) throw new WasmModuleRejectedError('memory_max_required')
           memoryMaxBytes = lim.max * 65_536
+        } else {
+          if (lim.min > clampPages) throw new WasmModuleRejectedError('memory_limit')
+          const max = lim.max === null ? clampPages : Math.min(lim.max, clampPages)
+          memoryMaxBytes = max * 65_536
+          memorySection = [...encodeU32(1), 0x01, ...encodeU32(lim.min), ...encodeU32(max)]
         }
       }
     } else if (id === 6) {
@@ -840,6 +905,7 @@ export function instrumentWasmModule(bytes: Uint8Array, options: InstrumentWasmO
     if (id === 1 && extraTypes.length > 0) { emit(1, appendEntries(body, extraTypes)); continue }
     if (id === 6) { emit(6, appendEntries(body, newGlobalEntries)); globalDone = true; continue }
     if (id === 7) { emit(7, appendEntries(body, newExportEntries)); exportDone = true; continue }
+    if (id === 5 && memorySection !== null) { emit(5, memorySection); continue }
     if (id === 10 && codeBodies !== null) {
       const content: number[] = [...encodeU32(codeBodies.length)]
       codeBodies.forEach((fnBody, i) => {
@@ -1004,15 +1070,7 @@ export class WasmSandbox {
     const depth = instance.exports[WASM_DEPTH_GLOBAL_EXPORT]
     if (!(depth instanceof WebAssembly.Global)) throw new Error('WASM_DEPTH_GLOBAL_MISSING')
     const perFuel = BigInt(WASM_INSTRUCTIONS_PER_FUEL)
-    const settle = (budget: bigint): void => {
-      const left = g.value as bigint
-      const opsSpent = left < 0n ? Number(budget) : Number(budget - left)
-      if (left < 0n) {
-        try { host.fuel.chargeResource('wasmOps', opsSpent, host.fuel.remaining + 1) } catch { /* latched exhausted */ }
-        throw new FuelExhaustedError()
-      }
-      host.fuel.chargeResource('wasmOps', opsSpent, Number((budget - left + perFuel - 1n) / perFuel))
-    }
+    const settle = (budget: bigint): void => { settleWasmOps(host.fuel, budget, g.value as bigint) }
     const metered = <T>(fn: () => T): T => {
       if (host.fuel.exhausted) throw new FuelExhaustedError()
       const budget = BigInt(host.fuel.remaining) * perFuel
@@ -1041,12 +1099,15 @@ export class WasmSandbox {
     host: WasmCallHostContext,
   ): number {
     if (!this.#auditMode && this.#jetRegistry !== undefined) {
-      const jet = this.#jetRegistry.resolve(wasmHash, { profileId: 'wasm-pure', disableJets: this.#auditMode })
+      const jet = this.#jetRegistry.resolve(wasmHash, { profileId: 'wasm-pure' })
       if (jet !== null) {
-        const res = jet.invoke({ exportName, args }, host)
-        if (typeof res === 'number' && Number.isFinite(res)) {
-          return Object.is(res, -0) ? 0 : res
+        const outcome = jet.invoke({ exportName, args }, host)
+        if (isJetOutcome(outcome) && typeof outcome.value === 'number' && Number.isFinite(outcome.value)) {
+          chargeWasmJetOutcome(host.fuel, outcome)
+          return Object.is(outcome.value, -0) ? 0 : outcome.value
         }
+        // A malformed (or asynchronous) outcome is never trusted: quarantine and run canonically.
+        this.#jetRegistry.quarantine(jet.jetId, 'JET_OUTCOME_MALFORMED')
       }
     }
     const { instance, metered } = this.#instantiate(wasmHash, host)

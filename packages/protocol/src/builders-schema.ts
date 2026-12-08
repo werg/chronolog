@@ -171,25 +171,3 @@ export function normalizeBuildersState(raw: JsonValue | undefined): NormalizedBu
   }
 }
 
-/**
- * Pure check of whether a normalized challenge currently refutes its claim—including while
- * `'open'` during a `reopen` round whose immediately preceding settled round was refuted.
- */
-//@ requires true
-export function effectiveNormalizedRefutation(ch: NormalizedChallenge): {
-  readonly status: 'claim-refuted' | 'both-refuted'
-  readonly votes: Readonly<Record<string, string>>
-  readonly resolvedOutput: string | null
-  readonly proof: JsonValue | null
-} | null {
-  if (ch.status === 'claim-refuted' || ch.status === 'both-refuted') {
-    return { status: ch.status, votes: ch.votes, resolvedOutput: ch.resolvedOutput, proof: ch.proof }
-  }
-  if (ch.status === 'open' && ch.rounds.length > 0) {
-    const last = ch.rounds[ch.rounds.length - 1]!
-    if (last.status === 'claim-refuted' || last.status === 'both-refuted') {
-      return { status: last.status, votes: last.votes, resolvedOutput: last.resolvedOutput, proof: ch.proof }
-    }
-  }
-  return null
-}

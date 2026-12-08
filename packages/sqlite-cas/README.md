@@ -4,7 +4,7 @@ Deterministic stock SQLite with FTS5 and `sqlite-vec`, compiled to a static `sql
 
 ## Highlights
 
-- **Content-addressed database roots:** every `db.commit()` flushes only the modified 4 KiB pages into CAS (64-way fanout) and returns one 32-byte `dbRoot`. Rollback and suffix replay are pointer swaps. `diffMerkleDbRoots` compares two roots page by page, and `createOverlayCas` backs scratch branches.
+- **Content-addressed database roots:** every `db.commit()` flushes only the modified 4 KiB pages into CAS (64-way fanout) and returns one 32-byte `dbRoot`. Rollback and suffix replay are pointer swaps. `diffMerklePageRoots` (`@chronolog/records`) compares two roots page by page, and `cas.createOverlay()` backs scratch branches.
 - **Deterministic profile:**
   - `random()` and `randomblob()` are disabled.
   - `xCurrentTime` and `localtime` resolve to the signed operation's UTC `op_time()`.

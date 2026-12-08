@@ -173,10 +173,10 @@ export async function createSqliteCasDriver(options: CreateSqliteCasDriverOption
       if (activeFuel === null || amt <= 0) return true
       activeFuel.ioBytes += amt
       const due = Math.floor(activeFuel.ioBytes / HOST_BYTES_PER_FUEL)
-      const legacyDelta = due > activeFuel.charged ? due - activeFuel.charged : 0
+      const unscheduledDelta = due > activeFuel.charged ? due - activeFuel.charged : 0
       const pages = Math.max(1, Math.ceil(amt / 4096))
       try {
-        activeFuel.meter.chargeResource(kind, pages, legacyDelta)
+        activeFuel.meter.chargeResource(kind, pages, unscheduledDelta)
       } catch {
         return false
       }

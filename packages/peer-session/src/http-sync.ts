@@ -4,6 +4,7 @@ import {
   encodeCanonicalCbor,
   type CborMapKey,
   type CborValue,
+  compareEntryKeys,
 } from '@chronolog/canonical'
 import {
   FactIdSet,
@@ -180,7 +181,7 @@ function unknownToCbor(value: unknown, depth = 0): CborValue {
   if (Array.isArray(value)) return value.map(v => unknownToCbor(v, depth + 1))
   if (typeof value === 'object') {
     const map = new Map<CborMapKey, CborValue>()
-    for (const [k, v] of Object.entries(value as Record<string, unknown>).sort(([a], [b]) => a.localeCompare(b))) {
+    for (const [k, v] of Object.entries(value as Record<string, unknown>).sort(compareEntryKeys)) {
       if (v !== undefined) map.set(k, unknownToCbor(v, depth + 1))
     }
     return map

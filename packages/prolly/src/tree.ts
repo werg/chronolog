@@ -14,6 +14,7 @@ import {
   encodeProllyRootHeader,
   isHex32,
   isProllyBoundary,
+  prollyValueLinks,
   toStorageKey,
   validateChunkerConfig,
   validateDomain,
@@ -312,7 +313,7 @@ export async function buildProllyTree(
   const sortedEntries: ProllyLeafEntry[] = new Array<ProllyLeafEntry>(sortedRaw.length)
   for (let i = 0; i < sortedRaw.length; i++) {
     const item = sortedRaw[i]!
-    const valueHash = await store.put(item.value, [], partition)
+    const valueHash = await store.put(item.value, prollyValueLinks(item.value), partition)
     sortedEntries[i] = { storageKey: item.storageKey, valueHash }
   }
 
@@ -543,7 +544,7 @@ export async function mutateProllyTree(
   const edits: PointEdit[] = new Array<PointEdit>(sortedRaw.length)
   for (let i = 0; i < sortedRaw.length; i++) {
     const item = sortedRaw[i]!
-    const valueHash = item.value === null ? null : await store.put(item.value, [], writePartition)
+    const valueHash = item.value === null ? null : await store.put(item.value, prollyValueLinks(item.value), writePartition)
     edits[i] = { storageKey: item.storageKey, valueHash }
   }
 

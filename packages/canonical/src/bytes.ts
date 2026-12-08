@@ -94,3 +94,56 @@ export function copyBytes(value: Uint8Array): Uint8Array {
   copy.set(value)
   return copy
 }
+
+const BASE64_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
+const base64Values = new Uint8Array(128).fill(0xff)
+for (let i = 0; i < 64; i++) base64Values[BASE64_ALPHABET.charCodeAt(i)] = i
+for (const [alias, i] of [['-', 62], ['_', 63]] as const) base64Values[alias.charCodeAt(0)] = i
+
+/** Standard padded base64 (RFC 4648 §4), identical on every platform (no `Buffer`/`btoa`). */
+export function bytesToBase64(value: Uint8Array): string {
+  const parts: string[] = []
+  let chunk = ''
+  const len = value.length
+  let i = 0
+  for (; i + 2 < len; i += 3) {
+    const n = (value[i]! << 16) | (value[i + 1]! << 8) | value[i + 2]!
+    chunk += BASE64_ALPHABET[n >>> 18]! + BASE64_ALPHABET[(n >>> 12) & 63]! + BASE64_ALPHABET[(n >>> 6) & 63]! + BASE64_ALPHABET[n & 63]!
+    if (chunk.length >= 8192) { parts.push(chunk); chunk = '' }
+  }
+  if (i < len) {
+    const n = (value[i]! << 16) | (i + 1 < len ? value[i + 1]! << 8 : 0)
+    chunk += BASE64_ALPHABET[n >>> 18]! + BASE64_ALPHABET[(n >>> 12) & 63]! + (i + 1 < len ? BASE64_ALPHABET[(n >>> 6) & 63]! : '=') + '='
+  }
+  parts.push(chunk)
+  return parts.join('')
+}
+
+/**
+ * Decode base64 or base64url text, padded or not. Whitespace and any other character are rejected
+ * (`SCHEMA_INVALID`), so one byte string has one accepted spelling per alphabet and padding choice.
+ */
+export function base64ToBytes(value: string): Uint8Array {
+  let end = value.length
+  while (end > 0 && value.charCodeAt(end - 1) === 61) end--
+  if (value.length - end > 2 || (value.length !== end && value.length % 4 !== 0) || end % 4 === 1) {
+    throw new CanonicalError('SCHEMA_INVALID', 'Base64 text is malformed')
+  }
+  const out = new Uint8Array(Math.floor(end * 3 / 4))
+  let acc = 0
+  let bits = 0
+  let j = 0
+  for (let i = 0; i < end; i++) {
+    const c = value.charCodeAt(i)
+    const v = c < 128 ? base64Values[c]! : 0xff
+    if (v === 0xff) throw new CanonicalError('SCHEMA_INVALID', 'Base64 text is malformed')
+    acc = (acc << 6) | v
+    bits += 6
+    if (bits >= 8) {
+      bits -= 8
+      out[j++] = (acc >>> bits) & 0xff
+    }
+  }
+  if ((acc & ((1 << bits) - 1)) !== 0) throw new CanonicalError('SCHEMA_INVALID', 'Base64 text is malformed')
+  return out
+}

@@ -1,4 +1,4 @@
-import { bytesToHex } from '@chronolog/canonical'
+import { bytesToHex, compareEntryKeys } from '@chronolog/canonical'
 import { ContentAddressedStore, encodeCasNode, MemoryBytesStore, type CasNode, type CasPartition } from '@chronolog/records'
 
 /** A disclosed authenticated node, never an authorization grant for a different log. */
@@ -42,7 +42,7 @@ export class WitnessReads {
   async nodes(): Promise<readonly ExecutionWitnessNode[]> {
     if (this.#exhausted) throw new WitnessCapacityError()
     const result: ExecutionWitnessNode[] = []
-    for (const [, read] of [...this.#reads].sort(([a], [b]) => a.localeCompare(b))) {
+    for (const [, read] of [...this.#reads].sort(compareEntryKeys)) {
       if (read.encoded === undefined) {
         const encoded = await read.source.getRaw(read.hash, read.partition)
         if (encoded === null) throw new Error(`EXECUTION_WITNESS_READ_DISAPPEARED:${read.hash}`)

@@ -242,6 +242,23 @@ export class CasMap<V> {
     return out.sort(byKey)
   }
 
+  /**
+   * Every entry in ascending key order, loading nodes the walk needs as it goes: a branch loads
+   * its missing children together, and a fault resumes the walk where it stopped instead of
+   * restarting it, so a cold read loads each node once (linear in the map, not quadratic).
+   */
+  async entries(cas: ContentAddressedStore, root: string | null, partition: CasPartition | 'any' = 'any'): Promise<[string, V][]> {
+    const out: [string, V][] = []
+    if (root === null) return out
+    const release = cas.retainReads()
+    try {
+      await this.#collectAsync(cas, root, partition, 0, '', undefined, out)
+    } finally {
+      release()
+    }
+    return out.sort(byKey)
+  }
+
   /** Apply `changes` (undefined deletes) and return the new root; only touched paths are rewritten. */
   updateSync(
     cas: ContentAddressedStore,
@@ -335,6 +352,30 @@ export class CasMap<V> {
     for (let n = 0; n < FANOUT; n++) {
       const child = node.children[n]
       if (child !== null && child !== undefined) this.#collect(cas, child.hash, partition, depth + 1, prefix + NIBBLES[n], child.count, out)
+    }
+  }
+
+  async #readAsync(cas: ContentAddressedStore, hash: string, partition: CasPartition | 'any', depth: number, prefix: string, claimed: number | undefined): Promise<MapNode<V>> {
+    // A node loaded ahead may have been evicted again before the walk reached it: load it once more.
+    for (let attempt = 0; ; attempt++) {
+      try { return this.#read(cas, hash, partition, depth, prefix, claimed) } catch (error) {
+        if (!(error instanceof CasMissingNodeError) || error.hash !== hash || attempt >= 2) throw error
+        if (!(await cas.ensureLoaded(hash, partition, { prefetch: false }))) throw error
+      }
+    }
+  }
+
+  async #collectAsync(cas: ContentAddressedStore, hash: string, partition: CasPartition | 'any', depth: number, prefix: string, claimed: number | undefined, out: [string, V][]): Promise<void> {
+    const node = await this.#readAsync(cas, hash, partition, depth, prefix, claimed)
+    if (node.leaf) { for (const entry of node.entries) out.push(entry); return }
+    const missing: Promise<boolean>[] = []
+    for (const child of node.children) {
+      if (child !== null && !cas.hasLoadedSync(child.hash, partition)) missing.push(cas.ensureLoaded(child.hash, partition, { prefetch: false }))
+    }
+    await Promise.all(missing)
+    for (let n = 0; n < FANOUT; n++) {
+      const child = node.children[n]
+      if (child !== null && child !== undefined) await this.#collectAsync(cas, child.hash, partition, depth + 1, prefix + NIBBLES[n], child.count, out)
     }
   }
 

@@ -1,7 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { utf8 } from '@chronolog/canonical'
-import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
-import { MerklePageFile } from 'chronolog-db'
+import { ContentAddressedStore, MemoryBytesStore, MerklePageFile } from '@chronolog/records'
 import { forkDataNodes, branchDataRoots } from './fork-cas.js'
 
 describe('selected fork CAS dependencies', () => {

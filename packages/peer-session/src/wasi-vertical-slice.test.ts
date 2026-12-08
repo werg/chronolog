@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { bytesToHex, decodeUtf8, sha256Sync, utf8 } from '@chronolog/canonical'
+import { base64ToBytes, bytesToBase64, bytesToHex, decodeUtf8, sha256Sync, utf8 } from '@chronolog/canonical'
 import { evaluateClaimFacts, signClaimFact } from '@chronolog/derivations'
 import { computeDerivationHash, type DerivationRecordV2 } from '@chronolog/kernel'
 import { QuickJsSandbox, runWasiProcess, STANDARD_MODULE_SOURCES } from '@chronolog/materializer'
@@ -170,8 +170,9 @@ describe('Phase 6: End-to-End WASI Vertical Slice (vfs + proc + SnapshotHandle +
     // 2. Capture immutable SnapshotHandle (`app.readView()`) before launching WASI worker
     const snap = await app.readView()
     const inputStat = await snap.query<{ pageRoot: string; version: number }>('vfs', { query: 'stat', arguments: { path: '/work/input.txt' } })
-    const inputRead = await snap.query<{ bytes: number[] }>('vfs', { query: 'readRange', arguments: { path: '/work/input.txt', offset: 0, length: 16 } })
-    expect(decodeUtf8(Uint8Array.from(inputRead.bytes))).toBe('INPUT_PAYLOAD_01')
+    const inputRead = await snap.query<{ base64: string }>('vfs', { query: 'readRange', arguments: { path: '/work/input.txt', offset: 0, length: 16 } })
+    const inputBytes = base64ToBytes(inputRead.base64)
+    expect(decodeUtf8(inputBytes)).toBe('INPUT_PAYLOAD_01')
 
     // 3. Execute real `wasi-proc-v1` WASM process against captured snapshot bytes
     const wasmBytes = buildWorkerWasm()
@@ -181,7 +182,7 @@ describe('Phase 6: End-to-End WASI Vertical Slice (vfs + proc + SnapshotHandle +
       wasmBytes,
       intentId,
       authorTimestampMs: 1_700_000_000_000,
-      stdin: Uint8Array.from(inputRead.bytes),
+      stdin: inputBytes,
       cas: app.cas,
       metering: 'bytecode',
       sovereign: true,
@@ -250,7 +251,7 @@ describe('Phase 6: End-to-End WASI Vertical Slice (vfs + proc + SnapshotHandle +
       command: 'writeFile',
       arguments: {
         path: '/work/output.bin',
-        bytes: Array.from(procRun.stdout),
+        base64: bytesToBase64(procRun.stdout),
         basedOnReads: { '/work/input.txt': inputStat.pageRoot },
       },
     })

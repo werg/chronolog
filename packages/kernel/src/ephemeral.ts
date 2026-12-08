@@ -26,6 +26,8 @@ export interface EphemeralTopicSpec {
   readonly maxWindowFacts?: number
   /** Optional explicit authority capability required to write to this ephemeral topic (default: `'write'`). */
   readonly requiredCapability?: string
+  /** Durable topics the program reads (`ctx.readTopic`); only these are captured per fact. Default none. */
+  readonly reads?: readonly string[]
 }
 
 export interface EphemeralStreamMeta {
@@ -44,6 +46,8 @@ export interface EphemeralApplyResult {
   readonly state: unknown
   readonly reason?: string
   readonly superseded?: boolean
+  /** Reduced against durable state other than the fact's anchor (the anchor was not held locally). */
+  readonly stale?: boolean
 }
 
 export type EphemeralChangeListener = (event: {
@@ -52,6 +56,8 @@ export type EphemeralChangeListener = (event: {
   readonly authorHex: string
   readonly state: unknown
   readonly stream?: EphemeralStreamMeta
+  /** See `EphemeralApplyResult.stale`. */
+  readonly stale?: boolean
 }) => void
 
 interface EphemeralTopicRuntime {
@@ -140,6 +146,8 @@ export class EphemeralTopicEngine {
     readonly localViewReader?: (domain: string, viewName: string, key: string) => unknown
     readonly stream?: EphemeralStreamMeta
     readonly nowMs?: number
+    /** `durableTopics` are not the state at `stream.anchorStateRoot`: results and events say so. */
+    readonly stale?: boolean
   }): Promise<readonly EphemeralApplyResult[]> {
     const { fact, authority, authorityPosition, stream } = params
     const nowMs = params.nowMs ?? Date.now()
@@ -259,10 +267,11 @@ export class EphemeralTopicEngine {
           authorHex,
           state: structuredClone(rt.state),
           ...(stream !== undefined ? { stream } : {}),
+          ...(params.stale === true ? { stale: true } : {}),
         })
       }
 
-      results.push({ ok: true, factId, intentId, topic: part.topic, state: structuredClone(rt.state) })
+      results.push({ ok: true, factId, intentId, topic: part.topic, state: structuredClone(rt.state), ...(params.stale === true ? { stale: true } : {}) })
     }
 
     return results

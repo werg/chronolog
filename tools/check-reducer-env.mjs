@@ -6,7 +6,11 @@ import { STANDARD_PROGRAMS } from '../packages/materializer/src/std/programs/man
 const root = resolve(import.meta.dirname, '..')
 const envPath = join(root, 'packages/materializer/reducer-env.d.ts')
 const envText = await readFile(envPath, 'utf8')
-const sandboxText = await readFile(join(root, 'packages/materializer/src/quickjs-sandbox.ts'), 'utf8')
+// The pages and prolly shims live with their host bridge (`pages-bridge.ts`).
+const sandboxText = [
+  await readFile(join(root, 'packages/materializer/src/quickjs-sandbox.ts'), 'utf8'),
+  await readFile(join(root, 'packages/materializer/src/pages-bridge.ts'), 'utf8'),
+].join('\n')
 
 /** Parse `declare module '<name>' { ... }` blocks and their exported symbol names. */
 function parseAmbientDeclarations(dts) {
@@ -65,13 +69,13 @@ const shimMap = {
   'chronolog:cas': /const CAS_MODULE_SHIM = `([\s\S]*?)`/u,
   'chronolog:wasm': /const WASM_MODULE_SHIM = `([\s\S]*?)`/u,
   'chronolog:sqlite': /const SQLITE_MODULE_SHIM = `([\s\S]*?)`/u,
-  'chronolog:pages': /const PAGES_MODULE_SHIM = `([\s\S]*?)`/u,
-  'chronolog:prolly': /const PROLLY_MODULE_SHIM = `([\s\S]*?)`/u,
+  'chronolog:pages': /export const PAGES_MODULE_SHIM = `([\s\S]*?)`/u,
+  'chronolog:prolly': /export const PROLLY_MODULE_SHIM = `([\s\S]*?)`/u,
 }
 for (const [modName, re] of Object.entries(shimMap)) {
   const m = re.exec(sandboxText)
   if (!m) {
-    errors.push(`Could not locate shim for ${modName} in quickjs-sandbox.ts`)
+    errors.push(`Could not locate shim for ${modName} in quickjs-sandbox.ts or pages-bridge.ts`)
     continue
   }
   const actual = extractSourceExports(m[1])

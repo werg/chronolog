@@ -130,7 +130,7 @@ describe('CasMap stateful HAMT fuzz & adversarial invariants', () => {
             await cas.collectGarbage(new Set([root]))
           }
           const cold = new ContentAddressedStore({ store })
-          const entries = await hydrateCasRead(cold, () => linkedMap.entriesSync(cold, root, 'private'))
+          const entries = await linkedMap.entries(cold, root, 'private')
           const expected = [...ref.entries()].sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
           expect(entries).toEqual(expected)
           for (const [k, v] of expected.slice(0, 15)) {
@@ -159,7 +159,7 @@ describe('CasMap stateful HAMT fuzz & adversarial invariants', () => {
 
     // Tiny RAM cache (only 4 entries) forces eviction mid-traversal.
     const tinyCas = new ContentAddressedStore({ store, maxCacheEntries: 4 })
-    const got = await hydrateCasRead(tinyCas, () => linkedMap.entriesSync(tinyCas, root, 'private'))
+    const got = await linkedMap.entries(tinyCas, root, 'private')
     expect(got.length).toBe(200)
     expect(await hydrateCasRead(tinyCas, () => linkedMap.getSync(tinyCas, root, keyPool[123]!, 'private'))).toEqual(entries[123]![1])
   })

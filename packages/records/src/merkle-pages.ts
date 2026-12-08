@@ -1,5 +1,5 @@
 import { bytesToHex, decodeUtf8, hexToBytes, utf8 } from '@chronolog/canonical'
-import { computeCasHash, type CasNode, type CasPartition, type ContentAddressedStore } from './cas.js'
+import type { CasNode, CasPartition, ContentAddressedStore } from './cas.js'
 
 export const MERKLE_PAGE_SIZE = 4096
 export const MERKLE_FANOUT = 64
@@ -58,6 +58,12 @@ function parseManifest(bytes: Uint8Array, expectedPageSize?: MerklePageSize): Ro
   ) {
     throw new Error('MERKLE_PAGE_MANIFEST_INVALID')
   }
+  // The depth is a function of the length: a shallower tree would wrap page indices onto other
+  // pages, a deeper one would give one content two roots. An empty file has no tree.
+  const pageCount = Math.ceil(byteLength / m['pageSize'])
+  if (pageCount > MERKLE_FANOUT ** MAX_MERKLE_DEPTH || depth !== requiredDepth(pageCount) || (pageCount === 0 && treeRoot !== null)) {
+    throw new Error('MERKLE_PAGE_MANIFEST_INVALID')
+  }
   return {
     v: 1,
     pageSize: m['pageSize'],
@@ -65,6 +71,11 @@ function parseManifest(bytes: Uint8Array, expectedPageSize?: MerklePageSize): Ro
     depth,
     treeRoot,
   }
+}
+
+function isZeroPage(page: Uint8Array): boolean {
+  for (let i = 0; i < page.length; i++) if (page[i] !== 0) return false
+  return true
 }
 
 function requiredDepth(pageCount: number): number {
@@ -85,7 +96,7 @@ export interface MerklePageFileOptions {
   readonly partition: CasPartition
   /** Explicit read partitions permitted by the Flow Rule (defaults to `['public']` when `partition === 'public'`, else `[partition, 'public']`). */
   readonly allowedReadPartitions?: readonly CasPartition[]
-  /** Page size in bytes (default 4096; ignored when opening an existing `dbRoot` unless mismatched). */
+  /** Page size in bytes for a new file (default 4096). An existing `dbRoot` keeps its own; a different value here is `MERKLE_PAGE_SIZE_MISMATCH`. */
   readonly pageSize?: MerklePageSize
   /** Bounded clean-page LRU capacity (default 1024 pages). */
   readonly maxCachedPages?: number
@@ -445,7 +456,8 @@ export class MerklePageFile {
     const dirtyLeaves = new Map<number, string | null>()
     for (const [pageIdx, pageBytes] of this.#dirtyPages) {
       if (pageIdx >= treeCapacity) continue
-      if (pageIdx >= pageCount || pageBytes === null || pageBytes.length === 0) {
+      // An all-zero page is a hole: the root is a function of the bytes, never of how they were written.
+      if (pageIdx >= pageCount || pageBytes === null || isZeroPage(pageBytes)) {
         dirtyLeaves.set(pageIdx, null)
       } else {
         dirtyLeaves.set(pageIdx, this.#cas.putSync(pageBytes, [], this.#writePartition))
@@ -653,54 +665,6 @@ export function diffMerklePageRoots(
     modifiedPages,
     totalChangedPages: addedPages.length + removedPages.length + modifiedPages.length,
   }
-}
-
-/** Compatibility alias retained for existing `chronolog-db` callers. */
-export const diffMerkleDbRoots = diffMerklePageRoots
-
-/**
- * Create a zero-copy in-memory overlay over an existing `ContentAddressedStore`.
- * Reads fall through to `baseCas`; writes stay strictly inside the ephemeral overlay Map
- * so speculative SQL branches or VM steps never mutate persisted CAS storage.
- */
-export function createOverlayCas(baseCas: ContentAddressedStore): ContentAddressedStore {
-  const overlay = new Map<string, { readonly node: CasNode; readonly partitions: Set<CasPartition> }>()
-  const putSync = (bytes: Uint8Array, links: readonly string[] = [], partition: CasPartition = 'private'): string => {
-    const unique = [...new Set(links)].sort()
-    const hash = computeCasHash(bytes, unique)
-    const existing = overlay.get(hash)
-    if (existing !== undefined) {
-      existing.partitions.add(partition)
-    } else {
-      overlay.set(hash, { node: { bytes: bytes.slice(), links: unique }, partitions: new Set([partition]) })
-    }
-    return hash
-  }
-  return {
-    getSync(hash: string, partition: CasPartition | 'any' = 'any'): CasNode | null {
-      const local = overlay.get(hash)
-      if (local !== undefined && (partition === 'any' || local.partitions.has(partition))) {
-        return local.node
-      }
-      return baseCas.getSync(hash, partition)
-    },
-    async get(hash: string, partition: CasPartition | 'any' = 'any'): Promise<CasNode | null> {
-      const local = overlay.get(hash)
-      if (local !== undefined && (partition === 'any' || local.partitions.has(partition))) {
-        return local.node
-      }
-      return baseCas.get(hash, partition)
-    },
-    hasSync(hash: string, partition: CasPartition | 'any' = 'any'): boolean {
-      const local = overlay.get(hash)
-      if (local !== undefined && (partition === 'any' || local.partitions.has(partition))) return true
-      return baseCas.hasSync(hash, partition)
-    },
-    putSync,
-    async put(bytes: Uint8Array, links: readonly string[] = [], partition: CasPartition = 'private'): Promise<string> {
-      return putSync(bytes, links, partition)
-    },
-  } as unknown as ContentAddressedStore
 }
 
 export interface ScopedCasOptions {

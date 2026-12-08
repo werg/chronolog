@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url'
 import { afterEach, describe, expect, it } from 'vitest'
 import fc from 'fast-check'
 import { utf8 } from '@chronolog/canonical'
-import { canonicalJson, createDerivationChallenge, signClaim, type JsonValue } from '@chronolog/protocol'
+import { canonicalJson, createDerivationChallenge, DEFAULT_RUNTIME_MANIFEST, signClaim, type JsonValue } from '@chronolog/protocol'
 import { casRef, ContentAddressedStore, MemoryBytesStore, putPackageDag } from '@chronolog/records'
 import {
   computeFrozenTopicsPure,
@@ -67,10 +67,12 @@ describe('Restricted reference model and production BuildersAndSpecSeals / KeyGr
           privateLog,
           appliedOpIds: [],
           topics: {
-            $admission: { mode: 'normal' },
+            $admission: { admission: { mode: 'normal' } },
             $seals: { reducers: {}, paths: {} },
             $builders: { quorum: 2, challenges: {}, faults: {} },
             $reducers: {
+              runtime: DEFAULT_RUNTIME_MANIFEST as unknown as JsonValue,
+              imports: {},
               topics: {
                 app: {
                   module: casA,
@@ -108,7 +110,7 @@ describe('Restricted reference model and production BuildersAndSpecSeals / KeyGr
           } else if (item.kind === 'weaken') {
             updates = [{ topic: '$seals', input: { action: 'force-weaken' } }]
           } else if (item.kind === 'toggle-paranoid') {
-            updates = [{ topic: '$admission', input: { mode: 'paranoid' } }]
+            updates = [{ topic: '$admission', input: { admission: { mode: 'paranoid' } } }]
           } else if (item.kind === 'refute') {
             updates = [{ topic: '$builders', input: { action: 'set-refuted' } }]
           } else if (item.kind === 'reopen') {
@@ -117,7 +119,7 @@ describe('Restricted reference model and production BuildersAndSpecSeals / KeyGr
             updates = [{ topic: '$builders', input: { action: 'uphold' } }]
           } else if (item.kind === 'multi-fail') {
             updates = [
-              { topic: '$admission', input: { mode: 'paranoid' } },
+              { topic: '$admission', input: { admission: { mode: 'paranoid' } } },
               { topic: '$seals', input: { action: 'force-weaken' } },
             ]
           } else {
@@ -229,7 +231,7 @@ describe('Restricted reference model and production BuildersAndSpecSeals / KeyGr
           const lastRoundStatus = priorRounds.length > 0 ? priorRounds[priorRounds.length - 1]?.status : undefined
           if (
             curSeal &&
-            (curSeal.onRefuted === 'freeze' || (state.topics.$admission as Record<string, JsonValue>).mode === 'paranoid') &&
+            (curSeal.onRefuted === 'freeze' || ((state.topics.$admission as Record<string, Record<string, JsonValue>>).admission?.mode === 'paranoid')) &&
             curCh?.status === 'open' &&
             (lastRoundStatus === 'claim-refuted' || lastRoundStatus === 'both-refuted')
           ) {
@@ -290,7 +292,7 @@ describe('Restricted reference model and production BuildersAndSpecSeals / KeyGr
       const builders = (view.topic('$builders') ?? {}) as {
         challenges?: Record<string, { status?: string; votes?: Record<string, string>; claimedOutput?: string }>
       }
-      const admission = (view.topic('$admission') ?? {}) as { mode?: string }
+      const admission = ((view.topic('$admission') ?? {}) as { admission?: { mode?: string } }).admission ?? {}
       const spec = seals.specs?.counter?.core
       const chList = Object.values(builders.challenges ?? {})
       const ch = chList[0]
