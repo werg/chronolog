@@ -259,6 +259,13 @@ export type AuthorityAssertion =
   | { readonly relation: 'owner_grant'; readonly role: AuthorityRole }
   /** Decline a device's join request (needs `admit`). */
   | { readonly relation: 'decline_join'; readonly principalHex: string }
+  /**
+   * Who holds a key group's keys (needs `admin`): members delivering keys seal the group's epochs
+   * only to members its policy admits, a group's epoch is started only by such a member, and a
+   * narrower policy marks the group for rotation. `null` removes the policy (every reader holds the
+   * group again). A group without a policy is every reader's.
+   */
+  | { readonly relation: 'group_policy'; readonly group: string; readonly policy: GroupPolicy | null }
 
 /** How signed-in devices join a log (`admission_mode`). */
 export type AdmissionMode = 'attested' | 'approval'
@@ -337,6 +344,8 @@ function assertionToPart(a: AuthorityAssertion): FactPart {
       return { kind: 'assertion', relation: 'owner_grant', tuple: [a.role] }
     case 'decline_join':
       return { kind: 'assertion', relation: 'decline_join', tuple: [a.principalHex] }
+    case 'group_policy':
+      return { kind: 'assertion', relation: 'group_policy', tuple: [a.group, a.policy === null ? '' : bytesToHex(encodeKernelCbor(canonicalGroupPolicy(a.policy)))] }
   }
 }
 
@@ -534,6 +543,13 @@ export function partToAssertion(part: FactPart): AuthorityAssertion | null {
     case 'decline_join':
       if (t.length !== 1 || !isStr(t[0])) return null
       return { relation: 'decline_join', principalHex: t[0] }
+    case 'group_policy': {
+      if (t.length !== 2 || !isStr(t[0]) || typeof t[1] !== 'string') return null
+      if (t[1] === '') return { relation: 'group_policy', group: t[0], policy: null }
+      let policy: GroupPolicy | null
+      try { policy = parseGroupPolicy(decodeKernelCbor(hexToBytes(t[1]))) } catch { return null }
+      return policy === null ? null : { relation: 'group_policy', group: t[0], policy }
+    }
     default:
       return null
   }
@@ -881,6 +897,92 @@ export interface AuthorityRegistersRecord {
   readonly admissionMode?: AdmissionMode
   readonly ownerGrant?: AuthorityRole
   readonly joinRequests?: ReadonlyMap<string, JoinRequest>
+  readonly groupPolicies?: ReadonlyMap<string, GroupPolicy>
+  readonly staleGroups?: ReadonlySet<string>
+}
+
+/**
+ * Who holds a key group (`group_policy`). A member is admitted when no `excludeAccountPrefixes`
+ * entry prefixes its account and any of the rest names it: its role (`roles`), the log's owner
+ * account (`owners`: an account with the on-log owner role, and the creator), its account
+ * (`accounts`), its device key (`principals`), or a prefix of its account (`accountPrefixes`).
+ */
+export interface GroupPolicy {
+  readonly roles?: readonly AuthorityRole[]
+  readonly owners?: boolean
+  readonly accounts?: readonly string[]
+  readonly principals?: readonly string[]
+  readonly accountPrefixes?: readonly string[]
+  readonly excludeAccountPrefixes?: readonly string[]
+}
+
+const MAX_POLICY_ENTRIES = 64
+const sortedStrings = (v: unknown, valid: (x: string) => boolean = () => true): string[] | null =>
+  Array.isArray(v) && v.length <= MAX_POLICY_ENTRIES && v.every(x => typeof x === 'string' && x.length > 0 && x.length <= 256 && valid(x))
+    ? [...new Set(v as string[])].sort()
+    : null
+
+/** A policy in canonical form (sorted, deduplicated, empty fields left out), or null when malformed. */
+export function parseGroupPolicy(raw: unknown): GroupPolicy | null {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const v = raw as Record<string, unknown>
+  const known = new Set(['roles', 'owners', 'accounts', 'principals', 'accountPrefixes', 'excludeAccountPrefixes'])
+  if (Object.keys(v).some(k => !known.has(k))) return null
+  const out: { -readonly [K in keyof GroupPolicy]: GroupPolicy[K] } = {}
+  for (const key of ['roles', 'accounts', 'principals', 'accountPrefixes', 'excludeAccountPrefixes'] as const) {
+    if (v[key] === undefined) continue
+    const list = sortedStrings(v[key], key === 'roles' ? x => isRole(x) : undefined)
+    if (list === null) return null
+    if (list.length > 0) (out as Record<string, unknown>)[key] = list
+  }
+  if (v.owners !== undefined) {
+    if (typeof v.owners !== 'boolean') return null
+    if (v.owners) out.owners = true
+  }
+  return out
+}
+
+function canonicalGroupPolicy(policy: GroupPolicy): GroupPolicy {
+  const parsed = parseGroupPolicy(policy)
+  if (parsed === null) throw new Error('AUTHORITY_MALFORMED: invalid group policy')
+  return parsed
+}
+
+/** The role a member holds: admitted, joined openly, or self-admitted for its account. */
+export function effectiveRole(regs: AuthorityRegistersRecord, genesis: Pick<AuthorityGenesis, 'defaultSelfAdmitRole'>, principalHex: string): AuthorityRole | null {
+  const direct = regs.roles.get(principalHex) ?? regs.openJoins.get(principalHex)
+  if (direct !== undefined) return direct
+  const account = regs.settledJoins.get(principalHex)
+  if (account === undefined) return null
+  const role = regs.accountRoles.get(account)
+  if (role === 'owner') return regs.ownerGrant ?? 'owner'
+  return role ?? genesis.defaultSelfAdmitRole
+}
+
+function membersOf(regs: AuthorityRegistersRecord): Set<string> {
+  return new Set([...regs.roles.keys(), ...regs.openJoins.keys(), ...regs.settledJoins.keys()])
+}
+const isMemberOf = (regs: AuthorityRegistersRecord, principalHex: string): boolean =>
+  !regs.revoked.has(principalHex) && (regs.roles.has(principalHex) || regs.openJoins.has(principalHex) || regs.settledJoins.has(principalHex))
+
+/** Whether `group`'s policy admits a member (a group without a policy admits every member). */
+export function groupAdmits(
+  regs: AuthorityRegistersRecord,
+  genesis: Pick<AuthorityGenesis, 'defaultSelfAdmitRole' | 'creatorPublicKeyHex'>,
+  group: string,
+  principalHex: string,
+): boolean {
+  const policy = regs.groupPolicies?.get(group)
+  if (policy === undefined) return true
+  const account = regs.accounts.get(principalHex) ?? regs.settledJoins.get(principalHex)
+  if (account !== undefined && policy.excludeAccountPrefixes?.some(p => account.startsWith(p))) return false
+  const role = effectiveRole(regs, genesis, principalHex)
+  if (role !== null && policy.roles?.includes(role)) return true
+  if (policy.owners && (principalHex === genesis.creatorPublicKeyHex || (account !== undefined && regs.accountRoles.get(account) === 'owner'))) return true
+  if (account !== undefined && policy.accounts?.includes(account)) return true
+  if (policy.principals?.includes(principalHex)) return true
+  if (account !== undefined && policy.accountPrefixes?.some(p => account.startsWith(p))) return true
+  return false
 }
 
 export interface InviteRegister {
@@ -924,6 +1026,13 @@ export class AuthorityRegisters {
   ownerGrant: AuthorityRole = 'owner'
   /** Attested devices waiting for approval while `admissionMode` is `approval`, by device. */
   readonly joinRequests = new Map<string, JoinRequest>()
+  /** Who holds each key group's keys (`group_policy`); a group without one is every reader's. */
+  readonly groupPolicies = new Map<string, GroupPolicy>()
+  /**
+   * Key groups whose current epoch a member no longer entitled to it may hold (a device was
+   * removed, or the group's policy narrowed) until a new epoch starts: an entitled admitter rotates them.
+   */
+  readonly staleGroups = new Set<string>()
 
   isSealed(action: string, resource: string): boolean {
     return this.seals.has(`${action}:${resource}`)
@@ -962,6 +1071,8 @@ export class AuthorityRegisters {
     r.admissionMode = this.admissionMode
     r.ownerGrant = this.ownerGrant
     for (const [k, v] of this.joinRequests) r.joinRequests.set(k, v)
+    for (const [k, v] of this.groupPolicies) r.groupPolicies.set(k, v)
+    for (const v of this.staleGroups) r.staleGroups.add(v)
     return r
   }
 
@@ -987,6 +1098,8 @@ export class AuthorityRegisters {
       admissionMode: this.admissionMode,
       ownerGrant: this.ownerGrant,
       joinRequests: this.joinRequests,
+      groupPolicies: this.groupPolicies,
+      staleGroups: this.staleGroups,
     }
   }
 
@@ -1011,6 +1124,8 @@ export class AuthorityRegisters {
     r.admissionMode = record.admissionMode ?? 'attested'
     r.ownerGrant = record.ownerGrant ?? 'owner'
     for (const [k, v] of record.joinRequests ?? []) r.joinRequests.set(k, v)
+    for (const [k, v] of record.groupPolicies ?? []) r.groupPolicies.set(k, v)
+    for (const v of record.staleGroups ?? []) r.staleGroups.add(v)
     return r
   }
 
@@ -1140,6 +1255,8 @@ export function applyAuthorityFact(
     current.queryCan(vString(principalHex), vString('admit'), logId).allowed
 
   const next = regs.clone()
+  // Key groups this fact starts an epoch of (their keys go only to members entitled now)
+  const rotated = new Set<string>()
   let pendingJoin: PendingJoin | undefined
   let openJoinRole: AuthorityRole | undefined
 
@@ -1195,6 +1312,12 @@ export function applyAuthorityFact(
         next.joinRequests.delete(a.principalHex)
         break
       }
+      case 'group_policy': {
+        if (!has('admin')) return reject('AUTHORITY_UNAUTHORIZED', 'setting who holds a key group needs admin')
+        if (a.policy === null) next.groupPolicies.delete(a.group)
+        else next.groupPolicies.set(a.group, a.policy)
+        break
+      }
       case 'account_role': {
         const existingRole = next.accountRoles.get(a.accountId)
         if (a.accountId === genesis.creatorAccountId && existingRole === 'owner' && a.role !== 'owner' && author !== genesis.creatorPublicKeyHex) {
@@ -1231,7 +1354,10 @@ export function applyAuthorityFact(
       }
       case 'group_epoch': {
         if (!has('admit')) return reject('AUTHORITY_UNAUTHORIZED', 'starting a group epoch needs admit')
+        // Whoever starts an epoch knows its key: only a member the group's policy admits
+        if (!groupAdmits(next, genesis, a.group, author)) return reject('AUTHORITY_UNAUTHORIZED', `group ${a.group} is not this device's to key`)
         if (!validPseudonyms(a.pseudonyms)) return reject('AUTHORITY_MALFORMED', 'pseudonyms must be sorted distinct sha256 hex')
+        rotated.add(a.group)
         const g = next.groups.get(a.group)
         // A group's first epoch may be any (a fork continues its parent's numbering); after
         // that, epochs advance one at a time.
@@ -1446,6 +1572,18 @@ export function applyAuthorityFact(
   const evaluation = evaluateAuthority(genesis, next, nowMs)
   if (openJoinRole !== undefined && !evaluation.contains('member_role', [vString(author), vString(openJoinRole)])) {
     return reject('AUTHORITY_OPEN_ROLE_REJECTED', `${openJoinRole} is not an open role, or the device was removed`)
+  }
+  // A group whose current key a member was entitled to before this fact and is not now (removed,
+  // demoted, left out by a narrower policy) needs a new epoch, unless this fact started one
+  for (const group of rotated) next.staleGroups.delete(group)
+  for (const group of next.groups.keys()) {
+    if (rotated.has(group) || next.staleGroups.has(group)) continue
+    for (const principal of membersOf(regs)) {
+      if (groupAdmits(regs, genesis, group, principal) && !(isMemberOf(next, principal) && groupAdmits(next, genesis, group, principal))) {
+        next.staleGroups.add(group)
+        break
+      }
+    }
   }
   return { ok: true, registers: next, evaluation }
 }

@@ -15,7 +15,7 @@ import type { ApplicationContent, ContentGetOptions } from './content.js'
 import type { casMirrorContentSource as casMirrorContentSourceFn } from './content-mirror.js'
 import { isPrivateContentReference, type BlobReference, type ContentPutInput, type ContentPutOptions } from './content-bytes.js'
 import type { CasMirrorClient } from './cas-mirror.js'
-import { inviteIdOf, signInviteRedeem, type AdmissionMode, type AuthorityAssertion, type AuthorityRole, type InviteRegister, type JoinRequest, type ReleaseFile, type ReleaseRegister } from './datalog-authority.js'
+import { effectiveRole, groupAdmits, inviteIdOf, signInviteRedeem, type GroupPolicy, type AdmissionMode, type AuthorityAssertion, type AuthorityRole, type InviteRegister, type JoinRequest, type ReleaseFile, type ReleaseRegister } from './datalog-authority.js'
 import {
   LOG_CHANGED_SIGNAL,
   LogSession,
@@ -529,6 +529,11 @@ export class LogApplicationSession {
     for (const u of rest) {
       if (this.session.domainOfTopic(u.topic) !== domain) throw new Error(`CROSS_DOMAIN_WRITE:${first.topic},${u.topic}`)
     }
+    // A member writes only to the groups it holds (others' keys never reach it)
+    const group = this.groupOfTopic(first.topic)
+    if (group !== null && this.session.authority !== null && this.isMember() && !this.holdsGroup(group)) {
+      throw Object.assign(new Error(`GROUP_NOT_HELD:${first.topic}`), { code: 'GROUP_NOT_HELD' })
+    }
     const commandOf = commandOfUpdate
     const authorTimeMs = submission.authorTimeMs ?? Date.now()
     const authored = await this.session.authorCommand({
@@ -791,8 +796,7 @@ export class LogApplicationSession {
       const accountId = at.registers.accounts.get(principalHex)
       out.push({
         principalHex,
-        role: at.registers.roles.get(principalHex) ?? at.registers.openJoins.get(principalHex)
-          ?? (at.registers.settledJoins.has(principalHex) ? this.#selfAdmittedRole(at.registers.settledJoins.get(principalHex)!) : null),
+        role: effectiveRole(at.registers, this.genesis, principalHex),
         ...(accountId !== undefined ? { accountId } : {}),
         capabilities,
         wrapKey: at.registers.wrapKeys.has(principalHex),
@@ -807,6 +811,87 @@ export class LogApplicationSession {
     const role = at.registers.accountRoles.get(accountId)
     if (role === 'owner') return at.registers.ownerGrant
     return role ?? this.genesis.defaultSelfAdmitRole
+  }
+
+  // --- key groups ---
+
+  /** Who holds `group`'s keys (null: every reader). */
+  groupPolicy(group: string): GroupPolicy | null {
+    return this.session.authority?.latest().registers.groupPolicies.get(group) ?? null
+  }
+
+  /** Set who holds `group`'s keys (needs `admin`); a narrower policy rotates the group's key. */
+  async setGroupPolicy(group: string, policy: GroupPolicy | null): Promise<void> {
+    await this.#authority([{ relation: 'group_policy', group, policy }])
+    await this.#rotateStale()
+    await this.#deliverKeys()
+  }
+
+  /** Whether `principalHex` (this device by default) is a member entitled to `group`'s keys. */
+  holdsGroup(group: string, principalHex: string = this.publicKeyHex): boolean {
+    const at = this.session.authority?.latest()
+    if (at === undefined) return false
+    return this.can('read', principalHex) && groupAdmits(at.registers, this.genesis, group, principalHex)
+  }
+
+  /** The key group a topic's domain is encrypted under (null for a public topic). */
+  groupOfTopic(topic: string): string | null {
+    const domain = this.session.domainOfTopic(topic)
+    const label = this.genesis.domains.find(d => d.domain === domain)?.label
+    return label === undefined || label === 'public' ? null : label
+  }
+
+  /** Members entitled to `group`'s keys who published a wrap key, other than this device. */
+  #recipients(group: string, except: string | null = null): LogMember[] {
+    return this.members().filter(m => m.principalHex !== this.publicKeyHex && m.principalHex !== except &&
+      m.capabilities.includes('read') && m.wrapKey && this.holdsGroup(group, m.principalHex))
+  }
+
+  /**
+   * Start a new epoch of every group this device may key that needs one: a declared group with no
+   * epoch yet (an excluded creator could not key it), or a stale group (a member left it).
+   */
+  async #rotateStale(): Promise<void> {
+    const at = this.session.authority?.latest()
+    if (at === undefined || !this.can('admit')) return
+    const groups = new Set<string>(at.registers.staleGroups)
+    for (const d of this.genesis.domains) {
+      if (d.label !== 'public' && !at.registers.groups.has(d.label)) groups.add(d.label)
+    }
+    const targets = [...groups].filter(group => this.holdsGroup(group) &&
+      (!at.registers.groups.has(group) || this.session.getGroupKey(group, at.registers.groups.get(group)!.currentEpoch) !== null))
+    if (targets.length === 0) return
+    await this.#startEpochs(targets, null)
+  }
+
+  /** One authority fact starting the next epoch of `groups`, sealed to their entitled members. */
+  async #startEpochs(groups: readonly string[], removed: string | null, before: AuthorityAssertion[] = []): Promise<void> {
+    const at = this.session.authority!.latest()
+    const assertions: AuthorityAssertion[] = [...before]
+    const lockboxes: GroupLockbox[] = []
+    const started: { group: string; epoch: number; key: Uint8Array }[] = []
+    for (const group of groups) {
+      const g = at.registers.groups.get(group)
+      const epoch = g === undefined ? 1 : g.currentEpoch + 1
+      const key = generateEpochKey()
+      const recipients = this.#recipients(group, removed)
+      const hidden = g !== undefined && (g.pseudonyms.get(g.currentEpoch)?.size ?? 0) > 0
+      const seeds = new Map(recipients.map(r => [r.principalHex, hidden ? createPseudonym() : null]))
+      const spec = groupEpoch(group, key, epoch, [...seeds.values()].flatMap(p => (p === null ? [] : [p.publicKey])))
+      assertions.push({ relation: 'group_epoch', ...spec })
+      for (const r of recipients) {
+        const pseudonym = seeds.get(r.principalHex)
+        lockboxes.push(await sealGroupLockbox({
+          logId: this.logId, group, epoch, epochKey: key,
+          recipientPublicKeyHex: r.principalHex,
+          recipientWrapPublicKey: hexToBytes(at.registers.wrapKeys.get(r.principalHex)!),
+          ...(pseudonym ? { pseudonymSeed: pseudonym.seed } : {}),
+        }))
+      }
+      started.push({ group, epoch, key })
+    }
+    await this.#authority(assertions, lockboxes)
+    for (const s of started) this.session.setGroupKey(s.group, s.epoch, s.key)
   }
 
   /** How signed-in devices join: on their host attestation, or as requests an admitter approves. */
@@ -867,30 +952,10 @@ export class LogApplicationSession {
   async removeMember(principalHex: string): Promise<void> {
     const at = this.session.authority?.latest()
     if (at === undefined) throw new Error('SESSION_NOT_SYNCED')
-    const recipients = this.members().filter(m => m.principalHex !== principalHex && m.capabilities.includes('read') && m.wrapKey)
-    const assertions: AuthorityAssertion[] = [{ relation: 'revoke_device', principalHex }]
-    const lockboxes: GroupLockbox[] = []
-    const started: { group: string; epoch: number; key: Uint8Array }[] = []
-    for (const [group, g] of at.registers.groups) {
-      const epoch = g.currentEpoch + 1
-      const key = generateEpochKey()
-      const hidden = (g.pseudonyms.get(g.currentEpoch)?.size ?? 0) > 0
-      const seeds = new Map(recipients.map(r => [r.principalHex, hidden ? createPseudonym() : null]))
-      const spec = groupEpoch(group, key, epoch, [...seeds.values()].flatMap(p => (p === null ? [] : [p.publicKey])))
-      assertions.push({ relation: 'group_epoch', ...spec })
-      for (const r of recipients) {
-        const pseudonym = seeds.get(r.principalHex)
-        lockboxes.push(await sealGroupLockbox({
-          logId: this.logId, group, epoch, epochKey: key,
-          recipientPublicKeyHex: r.principalHex,
-          recipientWrapPublicKey: hexToBytes(at.registers.wrapKeys.get(r.principalHex)!),
-          ...(pseudonym ? { pseudonymSeed: pseudonym.seed } : {}),
-        }))
-      }
-      started.push({ group, epoch, key })
-    }
-    await this.#authority(assertions, lockboxes)
-    for (const s of started) this.session.setGroupKey(s.group, s.epoch, s.key)
+    // Rotate, in the same fact, every group whose key this device holds and may start; a group it
+    // cannot key stays marked stale until an entitled admitter rotates it
+    const groups = [...at.registers.groups].filter(([group, g]) => this.holdsGroup(group) && this.session.getGroupKey(group, g.currentEpoch) !== null).map(([group]) => group)
+    await this.#startEpochs(groups, principalHex, [{ relation: 'revoke_device', principalHex }])
   }
 
   /**
@@ -1015,9 +1080,10 @@ export class LogApplicationSession {
   async #deliverKeys(): Promise<void> {
     const at = this.session.authority?.latest()
     if (at === undefined || !this.can('admit')) return
-    const members = this.members().filter(m => m.capabilities.includes('read') && m.wrapKey && m.principalHex !== this.publicKeyHex)
     const lockboxes: GroupLockbox[] = []
     for (const [group, g] of at.registers.groups) {
+      // A group's keys go only to the members its policy admits
+      const members = this.#recipients(group)
       for (let epoch = 1; epoch <= g.currentEpoch; epoch++) {
         const key = this.session.getGroupKey(group, epoch)
         if (key === null || key.epoch !== epoch) continue
@@ -1050,7 +1116,7 @@ export class LogApplicationSession {
       lastSyncAtMs: this.#lastSyncAtMs,
       syncError: this.#syncError,
       canAuthor: this.session.authority === null || this.isWriter(),
-      awaitingKeys: this.session.awaitingKeys.size > 0,
+      awaitingKeys: this.#awaitingKeys(),
     }
   }
 
@@ -1113,7 +1179,13 @@ export class LogApplicationSession {
 
   /** Whether the last sync left work undone: writes not yet settled, or an error (a missing key, say). */
   #waiting(): boolean {
-    return this.#syncError !== null || this.session.pendingCount > 0 || this.session.awaitingKeys.size > 0
+    return this.#syncError !== null || this.session.pendingCount > 0 || this.#awaitingKeys()
+  }
+
+  /** Whether this device stopped at a fact of a group it is entitled to and has no key for yet. */
+  #awaitingKeys(): boolean {
+    for (const { group } of this.session.awaitingKeys.values()) if (this.session.authority === null || this.holdsGroup(group)) return true
+    return false
   }
 
   /** Consecutive waiting syncs while pushed: the timer backs off (to a minute) until nothing waits. */
@@ -1145,6 +1217,7 @@ export class LogApplicationSession {
       }
       const res = await this.session.syncWithHost()
       await this.#ensureWrapKey()
+      await this.#rotateStale()
       await this.#deliverKeys()
       for (const root of [...this.#unpublished]) {
         await this.session.publishContent([root])

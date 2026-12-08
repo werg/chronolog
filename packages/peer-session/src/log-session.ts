@@ -631,6 +631,11 @@ export interface CreateDomainLogOptions {
   /** Key groups the creator starts, each at its first epoch (`groupEpoch`). */
   readonly initialGroups?: readonly GroupEpochSpec[]
   readonly initialLockboxes?: readonly GroupLockbox[]
+  /**
+   * Authority assertions the creator states in its first fact, before its group epochs: who holds
+   * each key group (`group_policy`), say, so no group is ever without its policy.
+   */
+  readonly initialAuthority?: readonly AuthorityAssertion[]
 }
 
 export interface StoredLogEntry {
@@ -3740,17 +3745,13 @@ export async function createLog(
     ...(options.takeover !== undefined ? { takeover: options.takeover } : {}),
   }
   const genesis: DomainLogGenesis = { ...body, logId: computeGenesisLogId(body) }
-  const facts =
-    options.initialGroups !== undefined && options.initialGroups.length > 0
-      ? [
-          createAuthorityFact({
-            logId: genesis.logId,
-            author: options.creator,
-            authorTimeMs: createdAtMs,
-            assertions: options.initialGroups.map(g => ({ relation: 'group_epoch' as const, ...g })),
-          }),
-        ]
-      : []
+  const initial: AuthorityAssertion[] = [
+    ...(options.initialAuthority ?? []),
+    ...(options.initialGroups ?? []).map(g => ({ relation: 'group_epoch' as const, ...g })),
+  ]
+  const facts = initial.length > 0
+    ? [createAuthorityFact({ logId: genesis.logId, author: options.creator, authorTimeMs: createdAtMs, assertions: initial })]
+    : []
   return service.openLog({
     genesis,
     facts,

@@ -61,6 +61,11 @@ export { LogAuthorityView, authorityGenesisAtEpoch, type AuthorityAt } from './l
 export { LogSessionStore } from './log-session-store.js'
 export { LogApplicationSession, type LogApplicationStatus, type LogHistoryPage, type LogSimulation, type LogContent, type LogInvitation, type LogJoin, type LogMember, type LogOperation, type LogSubmission, type OpenLogApplicationOptions } from './log-application.js'
 export {
+  effectiveRole,
+  groupAdmits,
+  parseGroupPolicy,
+  type GroupPolicy,
+  type AuthorityAssertion,
   sequencerChainOf,
   signHostRequest,
   statementInChain,

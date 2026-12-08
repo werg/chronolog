@@ -1024,3 +1024,129 @@ describe('releases and routes on the log', () => {
     await w.close()
   }, 60_000)
 })
+
+describe('key group policies', () => {
+  const setupLog = async (creator: ReturnType<typeof createLogIdentity>, opts: { keyPersonal: boolean }) => {
+    const { QuickJsSandbox } = await import('@chronolog/materializer')
+    const { utf8 } = await import('@chronolog/canonical')
+    const { generateEpochKey, groupEpoch } = await import('./log-session.js')
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const shared = 'a'.repeat(64), personal = 'b'.repeat(64)
+    const sharedKey = generateEpochKey(), personalKey = generateEpochKey()
+    const genesis = await createLog(host, {
+      creator,
+      domains: [
+        { domain: 'shared', label: shared, isDefaultDomain: true, topics: ['notes'], order: 'arrival' },
+        { domain: 'personal', label: personal, isDefaultDomain: false, topics: ['diary'], order: 'arrival' },
+      ],
+      admissionPreset: 'attestedAdmission',
+      trustedIssuers: [host.identity.publicKeyHex],
+      defaultSelfAdmitRole: 'writer',
+      // The owner's own: no agent, no other account
+      initialAuthority: [{ relation: 'group_policy', group: personal, policy: { owners: true, excludeAccountPrefixes: ['agent:'] } }],
+      initialGroups: [groupEpoch(shared, sharedKey), ...(opts.keyPersonal ? [groupEpoch(personal, personalKey)] : [])],
+    })
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const setup = new LogSession({ logId: genesis.logId, identity: creator, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() } })
+    setup.setGroupKey(shared, 1, sharedKey)
+    if (opts.keyPersonal) setup.setGroupKey(personal, 1, personalKey)
+    await setup.bootFromHost()
+    const module = `cas:sha256-${await cas.put(utf8('export default { reduce(s, tx) { return { ok: true, state: [...(s ?? []), tx.payload] } } }'), [], 'public')}`
+    for (const [domain, topic] of [['shared', 'notes'], ['personal', 'diary']] as const) {
+      expect((await setup.bindTopic({ domain, topic, module, initialState: [] })).ok).toBe(true)
+    }
+    const open = (identity: ReturnType<typeof createLogIdentity>) => LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+    const attested = (id: ReturnType<typeof createLogIdentity>, accountId: string) =>
+      ({ accountId, attestation: host.issueJoinAttestation(genesis.logId, { deviceHex: id.publicKeyHex, accountId, issuedAtMs: Date.now() }) })
+    return { host, genesis, shared, personal, sharedKey, personalKey, open, attested }
+  }
+
+  it('delivers a group only to the members its policy admits; others read the rest and are refused its writes', async () => {
+    const owner = createLogIdentity({ accountId: 'acct:owner' })
+    const { genesis, shared, personal, sharedKey, personalKey, open, attested } = await setupLog(owner, { keyPersonal: true })
+    const a = await open(owner)
+    a.session.setGroupKey(shared, 1, sharedKey)
+    a.session.setGroupKey(personal, 1, personalKey)
+    await a.sync()
+    await (await a.write('diary', 'add', { text: 'mine' })).finalized()
+    await (await a.write('notes', 'add', { text: 'ours' })).finalized()
+    expect(a.groupPolicy(personal)).toEqual({ owners: true, excludeAccountPrefixes: ['agent:'] })
+    expect(a.holdsGroup(personal)).toBe(true)
+
+    // An agent (an admin) and a guest account: the shared group, not the personal one
+    const agent = createLogIdentity({ accountId: 'agent:helper' }), guest = createLogIdentity(), phone = createLogIdentity()
+    await a.admitMember({ principalHex: agent.publicKeyHex, role: 'admin', accountId: 'agent:helper' })
+    const ag = await open(agent)
+    await ag.sync()
+    const gu = await open(guest)
+    await gu.join(attested(guest, 'acct:guest'))
+    // The owner's phone signs in for the owner account
+    const ph = await open(phone)
+    await ph.join(attested(phone, 'acct:owner'))
+    await a.sync()
+    for (const s of [ag, gu, ph]) await s.sync()
+    expect(ag.topic('notes')).toEqual([{ text: 'ours' }])
+    expect(gu.topic('notes')).toEqual([{ text: 'ours' }])
+    expect(ph.topic('diary')).toEqual([{ text: 'mine' }])
+    expect(ag.topic('diary')).toEqual([])
+    expect(ag.session.getGroupKey(personal, 1)).toBeNull()
+    expect(gu.session.getGroupKey(personal, 1)).toBeNull()
+    // Not entitled is not waiting: the agent and the guest are not stuck on the personal group
+    expect(ag.status.awaitingKeys).toBe(false)
+    expect(gu.status.awaitingKeys).toBe(false)
+    await expect(gu.write('diary', 'add', { text: 'intrude' })).rejects.toMatchObject({ code: 'GROUP_NOT_HELD' })
+    // An agent may not key the personal group, nor change who holds it (an owner's admin)
+    const rotated = await ag.session.submitAuthority([{ relation: 'group_epoch', ...(await import('./log-session.js')).groupEpoch(personal, new Uint8Array(32), 2) }])
+    expect(rotated).toMatchObject({ ok: false, code: 'AUTHORITY_UNAUTHORIZED' })
+
+    // Removing the phone rotates the personal group (the owner holds it) and the shared one
+    await a.removeMember(phone.publicKeyHex)
+    const at = a.session.authority!.latest().registers
+    expect(at.groups.get(personal)!.currentEpoch).toBe(2)
+    expect(at.groups.get(shared)!.currentEpoch).toBe(2)
+    expect(at.staleGroups.size).toBe(0)
+
+    // A wider policy lets the guest's account in: it gets every epoch of the personal group
+    await a.setGroupPolicy(personal, { owners: true, accounts: ['acct:guest'], excludeAccountPrefixes: ['agent:'] })
+    await gu.sync()
+    expect(gu.topic('diary')).toEqual([{ text: 'mine' }])
+    // Narrowed again: the group rotates (widening did not), and the guest's later diary is closed to it
+    await a.setGroupPolicy(personal, { owners: true, excludeAccountPrefixes: ['agent:'] })
+    expect(a.session.authority!.latest().registers.groups.get(personal)!.currentEpoch).toBe(3)
+    await (await a.write('diary', 'add', { text: 'after' })).finalized()
+    await gu.sync()
+    expect(gu.session.getGroupKey(personal, 3)).toBeNull()
+    expect(gu.status.awaitingKeys).toBe(false)
+    expect(gu.topic('diary')).toEqual([{ text: 'mine' }])
+    for (const s of [a, ag, gu, ph]) await s.close()
+    void genesis
+  }, 60_000)
+
+  it('an agent that creates the log leaves the owner-only group unkeyed; the owner device keys it on its first sync', async () => {
+    const agent = createLogIdentity({ accountId: 'agent:maker' })
+    const { personal, shared, sharedKey, open, attested } = await setupLog(agent, { keyPersonal: false })
+    const ag = await open(agent)
+    ag.session.setGroupKey(shared, 1, sharedKey)
+    await ag.sync()
+    expect(ag.session.authority!.latest().registers.groups.has(personal)).toBe(false)
+    await ag.submit({ updates: [{ topic: 'notes', command: 'add', input: { text: 'from the agent' } }] })
+    await expect(ag.write('diary', 'add', { text: 'no' })).rejects.toMatchObject({ code: 'GROUP_NOT_HELD' })
+    // The owner account is given the owner role; its device signs in
+    await ag.session.submitAuthority([{ relation: 'account_role', accountId: 'acct:owner', role: 'owner' }])
+    const ownerDevice = createLogIdentity()
+    const o = await open(ownerDevice)
+    await o.join(attested(ownerDevice, 'acct:owner'))
+    await ag.sync() // delivers the shared group
+    await o.sync() // starts the personal group's first epoch
+    expect(o.session.authority!.latest().registers.groups.get(personal)?.currentEpoch).toBe(1)
+    expect(o.holdsGroup(personal)).toBe(true)
+    await (await o.write('diary', 'add', { text: 'owner only' })).finalized()
+    expect(o.topic('diary')).toEqual([{ text: 'owner only' }])
+    await ag.sync()
+    expect(ag.session.getGroupKey(personal, 1)).toBeNull()
+    expect(ag.topic('diary')).toEqual([])
+    expect(ag.status.awaitingKeys).toBe(false)
+    await o.close()
+    await ag.close()
+  }, 60_000)
+})
