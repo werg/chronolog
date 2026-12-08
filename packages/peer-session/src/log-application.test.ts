@@ -709,6 +709,23 @@ describe('approval mode and the owner grant', () => {
     expect(a.joinRequests()).toEqual([])
     await bl.close()
 
+    // A log whose admission trusts no host holds every account back: the owner's new device waits
+    // too, and only a person's device widens the scope again
+    expect(a.approvalScope).toBe('unnamed')
+    await a.setApprovalScope('every')
+    const tablet = createLogIdentity()
+    const bt = await open(tablet)
+    await bt.join(attested(tablet, 'acct:owner'))
+    expect(bt.isMember()).toBe(false)
+    await a.sync()
+    expect(a.joinRequests().map(r => r.principalHex)).toEqual([tablet.publicKeyHex])
+    await a.approveJoin(tablet.publicKeyHex)
+    await bt.sync()
+    expect(bt.isMember()).toBe(true)
+    await a.setApprovalScope('unnamed')
+    expect(a.approvalScope).toBe('unnamed')
+    await bt.close()
+
     // Approval off: signed-in devices join on their attestation again, with the owner grant
     await a.setAdmissionMode('attested')
     await a.setOwnerGrant('writer')

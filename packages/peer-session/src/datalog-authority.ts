@@ -269,6 +269,7 @@ export type AuthorityAssertion =
   | { readonly relation: 'admission_mode'; readonly mode: AdmissionMode }
   /** The role the owner account's self-admitted devices get (needs `admin`, an owner's; `owner` by default). */
   | { readonly relation: 'owner_grant'; readonly role: AuthorityRole }
+  | { readonly relation: 'approval_scope'; readonly scope: ApprovalScope }
   /** Decline a device's join request (needs `admit`). */
   | { readonly relation: 'decline_join'; readonly principalHex: string }
   /**
@@ -288,6 +289,12 @@ export type AuthorityAssertion =
 
 /** How signed-in devices join a log (`admission_mode`). */
 export type AdmissionMode = 'attested' | 'approval'
+/**
+ * Whom approval mode holds back (`approval_scope`): `unnamed` (the default), accounts the log does
+ * not name, so an account with a role (the owner's) still joins on its attestation; `every`, every
+ * account, so no attestation alone admits a device (a log whose admission trusts no host).
+ */
+export type ApprovalScope = 'unnamed' | 'every'
 
 /** A device that signed in while the log requires approval, waiting for an admitter. */
 /** A device waiting for approval: signed in as an account, or holding an invite (with its role). */
@@ -366,6 +373,8 @@ function assertionToPart(a: AuthorityAssertion): FactPart {
       return { kind: 'assertion', relation: 'admission_mode', tuple: [a.mode] }
     case 'owner_grant':
       return { kind: 'assertion', relation: 'owner_grant', tuple: [a.role] }
+    case 'approval_scope':
+      return { kind: 'assertion', relation: 'approval_scope', tuple: [a.scope] }
     case 'decline_join':
       return { kind: 'assertion', relation: 'decline_join', tuple: [a.principalHex] }
     case 'group_policy':
@@ -569,6 +578,9 @@ export function partToAssertion(part: FactPart): AuthorityAssertion | null {
     case 'owner_grant':
       if (t.length !== 1 || !isRole(t[0])) return null
       return { relation: 'owner_grant', role: t[0] }
+    case 'approval_scope':
+      if (t.length !== 1 || (t[0] !== 'unnamed' && t[0] !== 'every')) return null
+      return { relation: 'approval_scope', scope: t[0] }
     case 'decline_join':
       if (t.length !== 1 || !isStr(t[0])) return null
       return { relation: 'decline_join', principalHex: t[0] }
@@ -935,6 +947,7 @@ export interface AuthorityRegistersRecord {
   readonly routes?: ReadonlyMap<string, string>
   readonly admissionMode?: AdmissionMode
   readonly ownerGrant?: AuthorityRole
+  readonly approvalScope?: ApprovalScope
   readonly joinRequests?: ReadonlyMap<string, JoinRequest>
   readonly groupPolicies?: ReadonlyMap<string, GroupPolicy>
   readonly staleGroups?: ReadonlySet<string>
@@ -1154,6 +1167,8 @@ export class AuthorityRegisters {
   admissionMode: AdmissionMode = 'attested'
   /** The role the owner account's self-admitted devices get (`owner_grant`). */
   ownerGrant: AuthorityRole = 'owner'
+  /** Whom approval mode holds back (`approval_scope`). */
+  approvalScope: ApprovalScope = 'unnamed'
   /** Attested devices waiting for approval while `admissionMode` is `approval`, by device. */
   readonly joinRequests = new Map<string, JoinRequest>()
   /** Who holds each key group's keys (`group_policy`); a group without one is every reader's. */
@@ -1202,6 +1217,7 @@ export class AuthorityRegisters {
     for (const [k, v] of this.routes) r.routes.set(k, v)
     r.admissionMode = this.admissionMode
     r.ownerGrant = this.ownerGrant
+    r.approvalScope = this.approvalScope
     for (const [k, v] of this.joinRequests) r.joinRequests.set(k, v)
     for (const [k, v] of this.groupPolicies) r.groupPolicies.set(k, v)
     for (const [k, v] of this.branchPolicies) r.branchPolicies.set(k, v)
@@ -1230,6 +1246,7 @@ export class AuthorityRegisters {
       routes: this.routes,
       admissionMode: this.admissionMode,
       ownerGrant: this.ownerGrant,
+      ...(this.approvalScope !== 'unnamed' ? { approvalScope: this.approvalScope } : {}),
       joinRequests: this.joinRequests,
       groupPolicies: this.groupPolicies,
       staleGroups: this.staleGroups,
@@ -1257,6 +1274,7 @@ export class AuthorityRegisters {
     for (const [k, v] of record.routes ?? []) r.routes.set(k, v)
     r.admissionMode = record.admissionMode ?? 'attested'
     r.ownerGrant = record.ownerGrant ?? 'owner'
+    r.approvalScope = record.approvalScope ?? 'unnamed'
     for (const [k, v] of record.joinRequests ?? []) r.joinRequests.set(k, v)
     for (const [k, v] of record.groupPolicies ?? []) r.groupPolicies.set(k, v)
     for (const [k, v] of record.branchPolicies ?? []) r.branchPolicies.set(k, v)
@@ -1367,6 +1385,7 @@ function evaluateAuthorityOnce(
         [vString('default_self_admit_role'), vString(genesis.defaultSelfAdmitRole)],
         [vString('admission_mode'), vString(regs.admissionMode)],
         [vString('owner_grant'), vString(regs.ownerGrant)],
+        [vString('approval_scope'), vString(regs.approvalScope)],
       ],
       trusted_issuer: genesis.trustedIssuers.map(i => [vString(i)]),
       resource_item: [[vString(logId)]],
@@ -1493,6 +1512,17 @@ export function applyAuthorityFact(
         }
         next.admissionMode = a.mode
         if (a.mode === 'attested') next.joinRequests.clear()
+        break
+      }
+      case 'approval_scope': {
+        // Holding every account back tightens admission: any admitter may. Widening it again
+        // needs an owner's device, as lifting approval does
+        const widening = a.scope === 'unnamed' && next.approvalScope === 'every'
+        if (!has(widening ? 'admin' : 'admit')) return reject('AUTHORITY_UNAUTHORIZED', `changing whom approval holds back needs ${widening ? 'admin' : 'admit'}`)
+        if (widening && /^(?:agent|mcp):/u.test(next.accounts.get(author) ?? '')) {
+          return reject('AUTHORITY_UNAUTHORIZED', "only a person's device lets named accounts skip approval again")
+        }
+        next.approvalScope = a.scope
         break
       }
       case 'owner_grant': {

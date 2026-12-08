@@ -87,10 +87,12 @@ self_admitted(Device, Account) :-
   not config("admission_mode", "approval").
 
 // Approval gates accounts the log does not know: an account it names (an account_role, say the
-// owner's) joins with its attestation alone, so losing every device never locks its owner out.
+// owner's) joins with its attestation alone, so losing every device never locks its owner out. A
+// log whose admission trusts no host holds every account back (approval_scope "every").
 self_admitted(Device, Account) :-
   join_requestable(Device, Account),
   config("admission_mode", "approval"),
+  not config("approval_scope", "every"),
   account_role(Account, _).
 
 join_requestable(Device, Account) :-

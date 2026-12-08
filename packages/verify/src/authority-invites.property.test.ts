@@ -107,3 +107,52 @@ describe('group policy roles follow the role order (Layer 3)', () => {
     ))
   })
 })
+
+/**
+ * Layer 3: while a log requires approval, `approval_scope` decides whom it holds back. Under
+ * `every` no attested join gets in on its attestation, named account or not: each becomes a join
+ * request. Under `unnamed` (the default) an account the log names (the owner's, one with a role)
+ * joins on its attestation, and an unnamed one waits.
+ */
+describe('approval scope (Layer 3)', () => {
+  it('under every, no attestation alone admits; under unnamed, exactly named accounts are admitted', () => {
+    fc.assert(fc.property(
+      fc.constantFrom<'unnamed' | 'every'>('unnamed', 'every'),
+      fc.array(fc.record({ device: fc.nat({ max: devices.length - 1 }), account: fc.constantFrom('acct:owner', 'mail:ada', 'mail:eve') }), { minLength: 1, maxLength: 4 }),
+      (scope, attempts) => {
+        const genesis: AuthorityGenesis = {
+          logId: LOG, creatorPublicKeyHex: owner.publicKeyHex, creatorAccountId: 'acct:owner',
+          admissionPreset: 'attestedAdmission', trustedIssuers: [issuer.publicKeyHex], defaultSelfAdmitRole: 'reader',
+          openRoles: [], maxAttestationSkewMs: 300_000,
+        }
+        let regs = AuthorityRegisters.initial(genesis)
+        let t = 1_000
+        const submit = (author: LogPrincipalIdentity, assertions: AuthorityAssertion[]) => {
+          t += 1
+          const fact = createAuthorityFact({ logId: LOG, author, authorTimeMs: t, assertions })
+          const res = applyAuthorityFact(genesis, regs, evaluateAuthority(genesis, regs, t), fact, t)
+          if (res.ok) regs = res.registers
+          return res.ok
+        }
+        // ada's account is named (a role); eve's is not
+        expect(submit(owner, [{ relation: 'account_role', accountId: 'mail:ada', role: 'writer' }])).toBe(true)
+        expect(submit(owner, [{ relation: 'admission_mode', mode: 'approval' }])).toBe(true)
+        if (scope === 'every') expect(submit(owner, [{ relation: 'approval_scope', scope }])).toBe(true)
+        expect(regs.approvalScope).toBe(scope)
+        const named = new Set(['acct:owner', 'mail:ada'])
+        for (const { device: i, account } of attempts) {
+          const device = devices[i]!
+          if (regs.settledJoins.has(device.publicKeyHex) || regs.roles.has(device.publicKeyHex)) continue
+          const issued = t
+          expect(submit(device, [{
+            relation: 'join', accountId: account, issuerHex: issuer.publicKeyHex, issuedAtMs: issued, expiresAtMs: issued + 60_000,
+            signatureHex: signJoinAttestation(issuer.signingSeed, { logId: LOG, deviceHex: device.publicKeyHex, accountId: account, issuedAtMs: issued, expiresAtMs: issued + 60_000 }),
+          }])).toBe(true)
+          const admitted = regs.settledJoins.has(device.publicKeyHex)
+          expect(admitted, `${scope} ${account}`).toBe(scope === 'unnamed' && named.has(account))
+          if (!admitted) expect(regs.joinRequests.get(device.publicKeyHex)?.accountId).toBe(account)
+        }
+      },
+    ), { numRuns: 15 })
+  }, 300_000)
+})
