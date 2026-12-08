@@ -658,6 +658,18 @@ describe('open roles, organization groups and join requests', () => {
     expect(replayed.registers.openJoins.get(visitor.publicKeyHex)).toBe('reader')
   })
 
+  it('creates attested logs closed to open joins unless roles are opened', async () => {
+    const service = new LogService()
+    const creator = createLogIdentity({ accountId: 'acct:owner' })
+    const attested = await createLog(service, { creator })
+    const open = await createLog(service, { creator, admissionPreset: 'openAdmission' })
+    expect([attested.openRoles, open.openRoles]).toEqual([[], ['writer', 'reader']])
+    const visitor = createLogIdentity()
+    const join = (logId: string) => service.submitAuthorityFact(logId, createAuthorityFact({ logId, author: visitor, authorTimeMs: Date.now(), assertions: [{ relation: 'open_join', role: 'writer' }] }))
+    expect(await join(attested.logId)).toMatchObject({ ok: false })
+    expect(await join(open.logId)).toMatchObject({ ok: true })
+  })
+
   it('holds open joins back as requests while the log requires approval', () => {
     const s = setup()
     const visitor = createLogIdentity()

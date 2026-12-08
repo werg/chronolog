@@ -639,6 +639,7 @@ export interface CreateDomainLogOptions {
   readonly badNoticeThreshold?: number
   readonly trustedIssuers?: readonly string[]
   readonly defaultSelfAdmitRole?: AuthorityRole
+  /** Roles anyone may join with: none on an attested log, writer and reader on an open one, unless named. */
   readonly openRoles?: readonly AuthorityRole[]
   readonly maxAttestationSkewMs?: number
   /** Most writes per principal per tumbling window of `windowMs` (default `DEFAULT_INGRESS_WINDOW_MS`). */
@@ -4393,7 +4394,8 @@ export async function createLog(
     trustedIssuers: options.trustedIssuers ? [...options.trustedIssuers] : [info.sequencerPublicKeyHex],
     ...(options.creator.accountId !== undefined ? { creatorAccountId: options.creator.accountId } : {}),
     defaultSelfAdmitRole: options.defaultSelfAdmitRole ?? 'writer',
-    openRoles: options.openRoles ? [...options.openRoles] : ['writer', 'reader'],
+    // Only an open-admission log starts open to anyone; an attested log opens roles explicitly (`open_roles`)
+    openRoles: options.openRoles ? [...options.openRoles] : (options.admissionPreset ?? 'attestedAdmission') === 'openAdmission' ? ['writer', 'reader'] : [],
     maxAttestationSkewMs: options.maxAttestationSkewMs ?? 300_000,
     ...(options.ingressRateLimit !== undefined ? { ingressRateLimit: options.ingressRateLimit } : {}),
     ...(options.origin !== undefined ? { origin: options.origin } : {}),
