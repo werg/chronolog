@@ -800,7 +800,10 @@ describe('Phase 4 — Real Rust nanoda_lib Lean 4 Dependent-Type WASI Kernel & O
       0x06, 0x5f, 0x73, 0x74, 0x61, 0x72, 0x74, 0x00, 0x00,
       0x0a, 0x04, 0x01, 0x02, 0x00, 0x0b,
     ])
-    const precompiled = await compileInstrumentedWasiModule(minimalWasm, { maxMemoryBytes: 64 * 1024 })
+    // A module whose minimum memory (2 pages) exceeds the limit is refused when it is compiled
+    await expect(compileInstrumentedWasiModule(minimalWasm, { maxMemoryBytes: 64 * 1024 })).rejects.toThrow(/memory_limit/u)
+    // and by the runner, for a derivation that sets the same limit over a module compiled with a larger one
+    const precompiled = await compileInstrumentedWasiModule(minimalWasm, { maxMemoryBytes: 128 * 1024 })
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const wasmHash = await cas.put(minimalWasm, [], 'public')
     const drv = await putDerivationNode(cas, {
