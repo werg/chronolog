@@ -11,7 +11,6 @@ import {
 } from './codec.js'
 import { DomainSettlementTracker, type SettlementContract } from './consensus-state.js'
 import {
-  CrossDomainWriteError,
   DomainFoldEngine,
   threeWayRowMerge,
   type AuthorityOracle,
@@ -312,12 +311,13 @@ describe('@chronolog/kernel consensus takeover fences, fold upgrades, fuel hooks
       },
       alice.seed,
     )
-    await expect(
-      engine.applyBatch({
-        facts: [crossFact], authorityPosition: 3, authority: oracle, statementTimeMs: 500, isSettled: false,
-        topicDomainLookup: t => (t === 'ledger' ? 'ledger-domain' : 'default'),
-      }),
-    ).rejects.toThrow(CrossDomainWriteError)
+    const before = engine.computeStateRoot()
+    const crossed = await engine.applyBatch({
+      facts: [crossFact], authorityPosition: 3, authority: oracle, statementTimeMs: 500, isSettled: false,
+      topicDomainLookup: t => (t === 'ledger' ? 'ledger-domain' : 'default'),
+    })
+    expect(crossed.outcomes.map(o => o.reason)).toEqual(['CROSS_DOMAIN_WRITE:default,ledger-domain', 'CROSS_DOMAIN_WRITE:default,ledger-domain'])
+    expect(engine.computeStateRoot()).toBe(before)
 
     // 6. Dolt-style 3-way row state merge
     const base = new Map([['k1', { v: 1 }], ['k2', { v: 2 }], ['k3', { v: 3 }]])

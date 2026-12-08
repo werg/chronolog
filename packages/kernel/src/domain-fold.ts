@@ -129,14 +129,6 @@ export interface ForkDescriptor {
   readonly stateRoot: string
 }
 
-export class CrossDomainWriteError extends Error {
-  readonly code = 'cross_domain_write' as const
-  constructor(readonly domains: readonly string[]) {
-    super(`cross_domain_write: fact attempts to write multiple domains (${domains.join(', ')})`)
-    this.name = 'CrossDomainWriteError'
-  }
-}
-
 export class FlowRuleViolationError extends Error {
   readonly code = 'flow_rule_violation' as const
   constructor(message: string) {
@@ -389,21 +381,31 @@ export class DomainFoldEngine {
     const hasPathSeals = this.#pathSeals.length > 0
 
     for (const fact of params.facts) {
+      // A fact this domain must not fold (another label, or parts writing several domains) is
+      // refused on its own: the rest of the batch folds as usual, so no peer can stop a rebuild
+      let refusal: string | null = null
       if (fact.label !== this.label) {
-        throw new FlowRuleViolationError(`Fact label ${fact.label} does not match domain label ${this.label}`)
-      }
-      // Enforce single-domain write isolation (`cross_domain_write`, §3.4)
-      if (fact.parts.length > 1) {
+        refusal = `FLOW_RULE_VIOLATION:label ${fact.label} is not ${this.label}`
+      } else if (fact.parts.length > 1) {
+        // Single-domain write isolation (`cross_domain_write`, §3.4)
         const touchedDomains = new Set<string>()
         for (const part of fact.parts) {
           if (part.kind === 'command' || part.kind === 'upgrade') {
-            const d = params.topicDomainLookup ? params.topicDomainLookup(part.topic) : this.domain
-            touchedDomains.add(d)
+            touchedDomains.add(params.topicDomainLookup ? params.topicDomainLookup(part.topic) : this.domain)
           }
         }
-        if (touchedDomains.size > 1) {
-          throw new CrossDomainWriteError([...touchedDomains].sort())
+        if (touchedDomains.size > 1) refusal = `CROSS_DOMAIN_WRITE:${[...touchedDomains].sort().join(',')}`
+      }
+      if (refusal !== null) {
+        const refusedId = computeFactId(fact)
+        for (let partIndex = 0; partIndex < fact.parts.length; partIndex++) {
+          const part = fact.parts[partIndex]!
+          if (part.kind === 'assertion') continue
+          const rec: CommandOutcomeRecord = { factId: refusedId, partIndex, topic: part.topic, status: 'rejected', reason: refusal, usage: ZERO_USAGE, totalFuel: 0 }
+          this.#outcomes.set(`${refusedId}:${partIndex}`, rec)
+          outcomes.push(rec)
         }
+        continue
       }
 
       const factId = computeFactId(fact)
