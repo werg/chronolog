@@ -228,6 +228,64 @@ describe('notices of new facts pushed by the service', () => {
   })
 })
 
+describe('a new member\'s key on pushed notices alone', () => {
+  it('a member admitted while both run gets its group key and reads without a timer', async () => {
+    const { QuickJsSandbox } = await import('@chronolog/materializer')
+    const { utf8 } = await import('@chronolog/canonical')
+    const { generateEpochKey, groupEpoch } = await import('./log-session.js')
+    const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const listeners = new Set<{ readonly signerHex: string; readonly ring: string; readonly onSignals: (batch: { ring: string; cursor: number; signals: readonly RelayedSignal[] }) => void }>()
+    service.signalListener = (_logId, signal) => {
+      for (const l of listeners) if (signal.from !== l.signerHex && (signal.to === null || signal.to === l.signerHex)) l.onSignals({ ring: l.ring, cursor: signal.seq, signals: [signal] })
+    }
+    const host = new Proxy(service, {
+      get(target, key) {
+        if (key === 'watchSignals') {
+          return async (request: Parameters<LogService['authorizeSignalWatch']>[0], onSignals: (batch: { ring: string; cursor: number; signals: readonly RelayedSignal[] }) => void, signal: AbortSignal) => {
+            const answer = await service.authorizeSignalWatch(request)
+            const l = { signerHex: answer.signerHex, ring: answer.ring, onSignals }
+            listeners.add(l)
+            onSignals({ ring: answer.ring, cursor: answer.cursor, signals: answer.signals })
+            await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }))
+            listeners.delete(l)
+          }
+        }
+        const value = Reflect.get(target, key, target) as unknown
+        return typeof value === 'function' ? (value as (...args: unknown[]) => unknown).bind(target) : value
+      },
+    }) as unknown as LogServiceApi
+    const owner = createLogIdentity()
+    const bob = createLogIdentity()
+    const group = 'b'.repeat(64)
+    const key = generateEpochKey()
+    const genesis = await createLog(service, {
+      creator: owner,
+      domains: [{ domain: 'notes', label: group, isDefaultDomain: true, topics: ['notes'], order: 'arrival' }],
+      initialGroups: [groupEpoch(group, key)],
+    })
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const setup = new LogSession({ logId: genesis.logId, identity: owner, host: service, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() } })
+    await setup.bootFromHost()
+    const module = `cas:sha256-${await cas.put(utf8('export default { reduce(s, tx) { return { ok: true, state: [...(s ?? []), tx.payload] } } }'), [], 'public')}`
+    expect((await setup.bindTopic({ domain: 'notes', topic: 'notes', module, initialState: [] })).ok).toBe(true)
+    // A timer far too slow to explain what follows
+    const open = (identity: typeof owner) => LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 60_000 })
+    const a = await open(owner)
+    a.session.setGroupKey(group, 1, key)
+    await a.sync()
+    await expect.poll(() => listeners.size, { timeout: 5_000 }).toBe(1)
+    await (await a.write('notes', 'add', { text: 'before bob' })).finalized()
+    await a.admitMember({ principalHex: bob.publicKeyHex, role: 'writer' })
+    const b = await open(bob)
+    // Bob's wrap key reaches the owner by notice; the owner's sealed key reaches Bob by notice
+    await expect.poll(() => (b.topic('notes') as unknown[]).length, { timeout: 10_000 }).toBe(1)
+    await (await b.write('notes', 'add', { text: 'from bob' })).finalized()
+    await expect.poll(() => (a.topic('notes') as unknown[]).length, { timeout: 5_000 }).toBe(2)
+    await a.close()
+    await b.close()
+  }, 60_000)
+})
+
 describe('members and keys over a log service', () => {
   it('admits, delivers keys to new members, and locks a removed member out of later writes', async () => {
     const { QuickJsSandbox } = await import('@chronolog/materializer')

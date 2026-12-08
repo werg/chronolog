@@ -1337,7 +1337,8 @@ export class LogService {
   readonly #appended = new Set<string>()
 
   /**
-   * Tell a host's pushed listeners (`signalListener`) that these logs settled new facts: a `$log`
+   * Tell a host's pushed listeners (`signalListener`) that these logs settled new facts (or hold
+   * new key lockboxes): a `$log`
    * signal from the service, which no participant can send (their topics start with a letter or
    * digit). It is not kept in the ring, so it never displaces participants' signals; a listener
    * that misses one syncs when its stream reconnects.
@@ -1753,6 +1754,8 @@ export class LogService {
       const ok = await this.#checkLockboxes(log, log.authority, lockboxes)
       if (!ok.ok) return ok
       for (const lb of lockboxes) this.#putLockbox(log, lb)
+      // A member waiting for its key hears of it as of a new fact (it has no timer while pushed)
+      if (lockboxes.length > 0) this.#appended.add(logId)
       return { ok: true as const }
     })
   }
