@@ -1073,6 +1073,15 @@ const isMemberOf = (regs: AuthorityRegistersRecord, principalHex: string): boole
   !regs.revoked.has(principalHex) && (regs.roles.has(principalHex) || regs.openJoins.has(principalHex) || regs.settledJoins.has(principalHex))
 
 /** Whether `group`'s policy admits a member (a group without a policy admits every member). */
+/** Whether the log grants `account` anything by name: an account role, or a key group policy naming it. */
+function accountCarriesGrants(regs: AuthorityRegistersRecord, account: string): boolean {
+  if (regs.accountRoles.has(account)) return true
+  for (const policy of regs.groupPolicies?.values() ?? []) {
+    if (policy.accounts?.includes(account) || policy.accountPrefixes?.some(p => account.startsWith(p))) return true
+  }
+  return false
+}
+
 export function groupAdmits(
   regs: AuthorityRegistersRecord,
   genesis: Pick<AuthorityGenesis, 'defaultSelfAdmitRole' | 'creatorPublicKeyHex'>,
@@ -1429,7 +1438,12 @@ export function applyAuthorityFact(
         if (a.principalHex === genesis.creatorPublicKeyHex && author !== genesis.creatorPublicKeyHex) {
           return reject('AUTHORITY_UNAUTHORIZED', 'only the creator changes the creator role')
         }
-        const need = (STRONG_ROLES.has(a.role) || isStrong(a.principalHex) || next.revoked.has(a.principalHex)) ? 'admin' : 'admit'
+        // Account roles and group policies follow accounts: binding a device to an account that
+        // carries anything by name (other than the one its attested join request or its earlier
+        // binding verified) needs the owner's admin. A fresh account (an invite keyring's) needs admit
+        const verifiedAccount = next.joinRequests.get(a.principalHex)?.accountId ?? next.accounts.get(a.principalHex) ?? next.settledJoins.get(a.principalHex)
+        const unverifiedAccount = a.accountId !== undefined && a.accountId !== verifiedAccount && accountCarriesGrants(next, a.accountId)
+        const need = (STRONG_ROLES.has(a.role) || isStrong(a.principalHex) || next.revoked.has(a.principalHex) || unverifiedAccount) ? 'admin' : 'admit'
         if (!has(need)) return reject('AUTHORITY_UNAUTHORIZED', `admitting a ${a.role} needs ${need}`)
         next.roles.set(a.principalHex, a.role)
         next.revoked.delete(a.principalHex)
@@ -1522,7 +1536,10 @@ export function applyAuthorityFact(
         break
       }
       case 'group_epoch': {
-        if (!has('admit') && !has('deliver_keys')) return reject('AUTHORITY_UNAUTHORIZED', 'starting a group epoch needs admit or deliver_keys')
+        // A group a removed device still reads (stale) may be rekeyed by any writer the group
+        // admits too: a group only writers hold would otherwise keep writing to the removed one
+        const healing = next.staleGroups.has(a.group) && has('write')
+        if (!has('admit') && !has('deliver_keys') && !healing) return reject('AUTHORITY_UNAUTHORIZED', 'starting a group epoch needs admit or deliver_keys (or write, for a stale group)')
         // Whoever starts an epoch knows its key: only a member the group's policy admits
         if (!groupAdmits(next, genesis, a.group, author)) return reject('AUTHORITY_UNAUTHORIZED', `group ${a.group} is not this device's to key`)
         if (!validPseudonyms(a.pseudonyms)) return reject('AUTHORITY_MALFORMED', 'pseudonyms must be sorted distinct sha256 hex')

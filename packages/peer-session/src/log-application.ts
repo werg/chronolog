@@ -570,8 +570,24 @@ export class LogApplicationSession {
 
   // --- writes ---
 
-  /** One atomic write of one or more topic updates (all in one domain). */
-  async submit(submission: LogSubmission): Promise<LogOperation> {
+  /** Submissions in flight by operation id: a second submit of one (a double click, a retry) joins the first. */
+  readonly #submitting = new Map<string, Promise<LogOperation>>()
+
+  /**
+   * One atomic write of one or more topic updates (all in one domain). With `operationId`, the
+   * write happens once on this device however often it is submitted, concurrently or later.
+   */
+  submit(submission: LogSubmission): Promise<LogOperation> {
+    const operationId = submission.operationId
+    if (operationId === undefined) return this.#submit(submission)
+    const inFlight = this.#submitting.get(operationId)
+    if (inFlight !== undefined) return inFlight
+    const run = this.#submit(submission).finally(() => this.#submitting.delete(operationId))
+    this.#submitting.set(operationId, run)
+    return run
+  }
+
+  async #submit(submission: LogSubmission): Promise<LogOperation> {
     if (this.#closed) throw new Error('SESSION_CLOSED')
     const operationId = submission.operationId
     if (operationId !== undefined) {
@@ -590,6 +606,11 @@ export class LogApplicationSession {
     const group = this.groupOfTopic(first.topic)
     if (group !== null && this.session.authority !== null && this.isMember() && !this.holdsGroup(group)) {
       throw Object.assign(new Error(`GROUP_NOT_HELD:${first.topic}`), { code: 'GROUP_NOT_HELD' })
+    }
+    // A group a removed device still reads is rekeyed before new writes go to it, when this device
+    // may (offline, or not allowed: the write goes ahead, and is rewrapped once the group rotates)
+    if (group !== null && this.session.online && this.session.authority?.latest().registers.staleGroups.has(group)) {
+      await this.#rotateStale().catch(() => undefined)
     }
     const commandOf = commandOfUpdate
     // In the service's time, so writes from devices with wrong clocks still order as they happened
@@ -939,10 +960,15 @@ export class LogApplicationSession {
    */
   async #rotateStale(): Promise<void> {
     const at = this.session.authority?.latest()
-    if (at === undefined || (!this.can('admit') && !this.can('deliver_keys'))) return
+    if (at === undefined) return
+    const keyer = this.can('admit') || this.can('deliver_keys')
+    // A writer may rekey stale groups only (the log lets it heal a group a removed device reads)
+    if (!keyer && !this.can('write')) return
     const groups = new Set<string>(at.registers.staleGroups)
-    for (const d of this.genesis.domains) {
-      if (d.label !== 'public' && !at.registers.groups.has(d.label)) groups.add(d.label)
+    if (keyer) {
+      for (const d of this.genesis.domains) {
+        if (d.label !== 'public' && !at.registers.groups.has(d.label)) groups.add(d.label)
+      }
     }
     const targets = [...groups].filter(group => this.holdsGroup(group) &&
       (!at.registers.groups.has(group) || this.session.getGroupKey(group, at.registers.groups.get(group)!.currentEpoch) !== null))

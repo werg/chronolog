@@ -67,6 +67,13 @@ describe('the application session over a log service', () => {
     // A write is found by its fact id too (what a program sees as tx.opId / tx.operationId)
     const named = await a.write('tasks', 'exec', { command: 'exec', arguments: { statements: [{ sql: 'INSERT INTO tasks(id) VALUES (?)', params: ['a2'] }] } }, { operationId: 'named-write' })
     const factId = (await named.inspect()).opId
+    // Submitted twice at once (a double click, two handlers): one write
+    const twice = { command: 'exec', arguments: { statements: [{ sql: 'INSERT INTO tasks(id) VALUES (?)', params: ['once'] }] } }
+    const [p1, p2] = await Promise.all([a.write('tasks', 'exec', twice, { operationId: 'clicked' }), a.write('tasks', 'exec', twice, { operationId: 'clicked' })])
+    expect((await p1.inspect()).opId).toBe((await p2.inspect()).opId)
+    await a.sync()
+    expect((await rowsOf(a)).filter(id => id === 'once')).toHaveLength(1)
+    await a.write('tasks', 'exec', { command: 'exec', arguments: { statements: [{ sql: "DELETE FROM tasks WHERE id = 'once'", params: [] }] } })
     expect((await (await a.operations.get(factId))!.inspect()).opId).toBe(factId)
     const insertFact = (await insert.inspect()).opId
     // ... and by the id the program itself saw (op_id(), tx.opId: the intent id)
@@ -593,6 +600,36 @@ describe('joining a log', () => {
 })
 
 describe('approval mode and the owner grant', () => {
+  it('binds a device to an account that carries grants only as verified, or by the owner', async () => {
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const owner = createLogIdentity({ accountId: 'acct:owner' })
+    const genesis = await createLog(host, {
+      creator: owner,
+      domains: [{ domain: 'notes', label: 'public', isDefaultDomain: true, topics: ['notes'], order: 'arrival' }],
+      admissionPreset: 'attestedAdmission',
+      trustedIssuers: [host.identity.publicKeyHex],
+      defaultSelfAdmitRole: 'writer',
+    })
+    const open = (identity: ReturnType<typeof createLogIdentity>) => LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+    const a = await open(owner)
+    await a.sync()
+    const admin = createLogIdentity()
+    await a.admitMember({ principalHex: admin.publicKeyHex, role: 'admin' })
+    const b = await open(admin)
+    await b.sync()
+    expect(b.can('admit')).toBe(true)
+    // An admin may not make a device of its own the owner's (owner groups and grants follow the account)
+    const sock = createLogIdentity()
+    await expect(b.admitMember({ principalHex: sock.publicKeyHex, role: 'writer', accountId: 'acct:owner' })).rejects.toThrow('AUTHORITY_UNAUTHORIZED')
+    // A fresh account (an invite keyring's) carries nothing: any admitter binds it
+    await b.admitMember({ principalHex: sock.publicKeyHex, role: 'reader', accountId: 'invite-keyring:x' })
+    // The owner may bind what it likes
+    const laptop = createLogIdentity()
+    await a.sync()
+    await a.admitMember({ principalHex: laptop.publicKeyHex, role: 'writer', accountId: 'acct:owner' })
+    for (const s of [a, b]) await s.close()
+  }, 120_000)
+
   it('turns signed-in devices into requests an admitter approves or declines, and lowers the owner account devices role', async () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity({ accountId: 'acct:owner' })
@@ -1128,6 +1165,37 @@ describe('key group policies', () => {
       ({ accountId, attestation: host.issueJoinAttestation(genesis.logId, { deviceHex: id.publicKeyHex, accountId, issuedAtMs: Date.now() }) })
     return { host, genesis, shared, personal, sharedKey, personalKey, open, attested }
   }
+
+  it('lets a writer rekey a group only writers hold once a removed device still reads it', async () => {
+    const owner = createLogIdentity({ accountId: 'acct:owner' })
+    const { personal, personalKey, sharedKey, shared, open, attested } = await setupLog(owner, { keyPersonal: true })
+    const a = await open(owner)
+    a.session.setGroupKey(shared, 1, sharedKey)
+    a.session.setGroupKey(personal, 1, personalKey)
+    await a.sync()
+    const [w1, w2] = [createLogIdentity(), createLogIdentity()]
+    const b1 = await open(w1), b2 = await open(w2)
+    await b1.join(attested(w1, 'acct:w1'))
+    await b2.join(attested(w2, 'acct:w2'))
+    // The personal group becomes the writers' alone: the owner keys it to them and holds it no more
+    await a.setGroupPolicy(personal, { roles: ['writer'] })
+    for (const s of [b1, b2, a]) await s.sync()
+    const epoch = () => a.session.authority!.latest().registers.groups.get(personal)!.currentEpoch
+    const keyed = epoch()
+    expect(b2.session.getGroupKey(personal, keyed)).not.toBeNull()
+    // Removing w2: no admitter holds the group, so it stays stale ...
+    await a.removeMember(w2.publicKeyHex)
+    expect(a.session.authority!.latest().registers.staleGroups.has(personal)).toBe(true)
+    // ... until the remaining writer writes there: it rekeys first, and w2 reads nothing new
+    await b1.sync()
+    await (await b1.write('diary', 'add', { text: 'after w2' })).finalized()
+    await a.sync()
+    expect(epoch()).toBe(keyed + 1)
+    expect(a.session.authority!.latest().registers.staleGroups.has(personal)).toBe(false)
+    await b2.sync()
+    expect(b2.session.getGroupKey(personal, keyed + 1)).toBeNull()
+    for (const s of [a, b1, b2]) await s.close()
+  }, 120_000)
 
   it('delivers a group only to the members its policy admits; others read the rest and are refused its writes', async () => {
     const owner = createLogIdentity({ accountId: 'acct:owner' })
