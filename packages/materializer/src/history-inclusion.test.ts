@@ -11,7 +11,7 @@ const SOURCE_ID = bytesToHex(SOURCE)
 const kernels: TopicKernel[] = []
 afterEach(() => { for (const kernel of kernels.splice(0)) kernel.dispose() })
 
-async function fixture(privateLog = false) {
+async function fixture(privateLog = false, scoped = false) {
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
   const imports = await seedStandardModules(cas)
   const counter = await cas.put(utf8(`export default {
@@ -31,12 +31,19 @@ async function fixture(privateLog = false) {
         $admission: { module: 'chronolog/admission', export: 'attestedAdmission' },
         $forks: { module: 'chronolog/forks', export: 'registeredForks' },
         $seals: { module: 'chronolog/seals', export: 'monotonicSeals' }, counter: { module: 'counter' },
+        ...(scoped ? { other: { module: 'counter' } } : {}),
       } },
       $admission: { members: { [bytesToHex(owner.publicKeyBytes)]: member(owner, true), [bytesToHex(other.publicKeyBytes)]: member(other, true), [bytesToHex(writer.publicKeyBytes)]: member(writer, false) },
-        logTargets: { sources: [{ logId: SOURCE_ID, topics: ['counter', '$admission', '$seals'], importsOnly: true }] } },
+        logTargets: { sources: [{ logId: SOURCE_ID, topics: ['counter', '$admission', '$seals', ...(scoped ? ['other'] : [])], importsOnly: true }] },
+        // Two disjoint settled topic scopes: `counter` and `other`
+        ...(scoped ? { consensusPartitions: Object.fromEntries(['counter', 'other'].map(topic => [topic, {
+          format: 'chronolog-consensus-contract/v1', epoch: 0, partition: { kind: 'topics', topics: [topic] },
+          verifier: { module: casRef(counter), export: 'verify' }, config: {},
+        }])) } : {}) },
       $forks: { forks: {} }, $seals: { reducers: {}, paths: {} },
       ...(privateLog ? { $keys: { groups: { default: { policy: { maxOpsPerEpoch: 1 } } } } } : {}),
       counter: { values: [] },
+      ...(scoped ? { other: { values: [] } } : {}),
     },
   }
   const open = (target = cas) => {
@@ -210,6 +217,18 @@ describe('atomic history inclusion', () => {
     await isolated.materialize([otherGroup])
     expect(isolated.outcomes[0]!.rejectionCode).toBe('group:mismatch')
     expect(values(isolated)).toEqual([])
+  })
+
+  it('keeps one inclusion inside one settled topic scope, as one operation would be', async () => {
+    const h = await fixture(false, true)
+    const a = await h.change('a', 1n, 'A')
+    const b = await h.signed({ id: 'b', time: 2n, updates: [{ topic: 'other', input: { value: 'B' } }] })
+    const both = await h.include('both', 10n, await h.history([a, b]))
+    const one = await h.include('one', 11n, await h.history([a]))
+    await h.kernel.materialize([both, one])
+    expect(h.kernel.outcomes.map(o => [o.outcome, o.rejectionCode ?? null])).toEqual([['rejected', 'settlement:cross_partition_write'], ['accepted', null]])
+    expect(values(h.kernel)).toEqual(['A'])
+    expect((h.kernel.topic('other') as { values: string[] }).values).toEqual([])
   })
 
   it('rejects missing selections and malformed operation forms before effects', async () => {

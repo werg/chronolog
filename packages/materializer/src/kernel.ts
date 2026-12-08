@@ -3046,8 +3046,18 @@ export class TopicKernel {
       ? node.entry.core.updates.map(update => update.topic)
       : node.children.flatMap(child => footprint(child))
     for (const leaf of resolved.leaves) for (const update of leaf.core.updates) delta.topics.add(update.topic)
+    // The inclusion is one atomic write: its sources together stay inside one settled topic scope,
+    // and every source runs with that scope's view (`$*` plus the scope), as the op itself would
+    const included = this.#partitionPolicy.checkWrite({
+      topics: work.topics,
+      visibility: op.core.visibility,
+      group,
+      updates: resolved.leaves.flatMap(leaf => leaf.core.updates),
+    })
+    if (!included.ok) return { kind: 'rejected', code: included.code }
+    const view: OpView = { ...included.visibility, executionState: op.view.executionState }
     const wrapper = (source: ReplayHistoryEntry): OpContext => ({
-      ...op, source: { core: source.core, opId: source.opId }, capabilityView, preAuthorized: true,
+      ...op, view, source: { core: source.core, opId: source.opId }, capabilityView, preAuthorized: true,
       // This is an execution view of the outer signature, never a signed operation or a new fact.
       core: { ...op.core, updates: source.core.updates },
     })
