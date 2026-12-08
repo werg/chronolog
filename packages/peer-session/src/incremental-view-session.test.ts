@@ -30,7 +30,7 @@ relation dentry(Path, Ino, Hash) base proof_key(order-keyed: Path);
 `
 
 describe('Phase 4B: IncrementalDatalogViews wired into LogApplicationSession + QuickJsSandbox importLocalView', () => {
-  it('exposes registered incremental views to reducers via ctx.importLocalView and fires subscribeView deltas', async () => {
+  it('fires subscribeView deltas for registered views, and refuses durable reducers reading them', async () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity({ accountId: 'alice' })
     const genesis = await createLog(host, {
@@ -80,11 +80,12 @@ describe('Phase 4B: IncrementalDatalogViews wired into LogApplicationSession + Q
     expect(deltas).toHaveLength(1)
     expect(deltas[0]!.added).toHaveLength(1)
 
-    await app.submit({ updates: [{ topic: 'reader', input: { path: '/etc/motd' } }] })
-    const state = app.topic('reader') as { resolved: readonly { path: string; entry: unknown; opId: string }[] }
-    expect(state.resolved).toHaveLength(1)
-    expect(state.resolved[0]!.path).toBe('/etc/motd')
-    expect(state.resolved[0]!.entry).toEqual([['/etc/motd', 'ino-7', 'sha256-abc']])
+    // What this device registered is local: a durable reducer reading it would make each replica
+    // fold its own state, so it is refused
+    expect(views.lookupJson('dentry', '/etc/motd')).toEqual([['/etc/motd', 'ino-7', 'sha256-abc']])
+    const result = await app.submit({ updates: [{ topic: 'reader', input: { path: '/etc/motd' } }] })
+    expect((await result.materialized()).rejectionCode).toContain('LOCAL_VIEW_IN_DURABLE_REDUCE')
+    expect((app.topic('reader') as { resolved: readonly unknown[] }).resolved).toHaveLength(0)
 
     unsub()
     await app.close()

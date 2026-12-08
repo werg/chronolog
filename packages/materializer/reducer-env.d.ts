@@ -169,6 +169,7 @@ declare module 'chronolog/reducer' {
     authorLastOpId(author: string): string | null
     authorLastOpTime(author: string): number | null
     effectId(slot: string, generation?: number): string
+    /** A view this device registered locally. Ephemeral topics only: a durable reduce that calls it is rejected. */
     importLocalView<T = unknown>(domain: string, viewName: string, key: string): T | undefined
     observe(key: string): unknown
     keyExposures(): unknown

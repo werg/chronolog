@@ -4793,7 +4793,7 @@ export class LogSession {
     return hash === undefined ? undefined : this.#modulePrograms?.get(hash)
   }
 
-  /** Register an incremental Datalog/Prolly view engine for `domain` (readable via `ctx.importLocalView`). */
+  /** Register an incremental Datalog/Prolly view engine for `domain` (readable by ephemeral topics via `ctx.importLocalView`, never by durable reducers). */
   registerViewEngine(domain: string, views: IncrementalDatalogViews): void {
     this.#viewEngines.set(domain, views)
   }
@@ -4806,10 +4806,6 @@ export class LogSession {
     const views = this.#viewEngines.get(domain)
     if (views === undefined) throw new Error(`SESSION_UNKNOWN_VIEW_DOMAIN:${domain}`)
     return views.subscribe(relation, listener)
-  }
-
-  #readLocalView(domain: string, viewName: string, key: string): unknown {
-    return this.#viewEngines.get(domain)?.lookupJson(viewName, key)
   }
 
   #computeCommitmentParts(): {
@@ -5575,7 +5571,6 @@ export class LogSession {
         authority: this.#makeAuthorityOracle(foreignSnapshot),
         statementTimeMs: nowMs,
         isSettled: false,
-        localViewReader: (d, v, k) => this.#readLocalView(d, v, k),
       })
     })
 
@@ -5647,7 +5642,6 @@ export class LogSession {
       authority: this.#makeAuthorityOracle(Object.fromEntries(this.#latestForeignCut.entries())),
       statementTimeMs: nowMs,
       isSettled: false,
-      localViewReader: (d, v, k) => this.#readLocalView(d, v, k),
     })
     const topicStates: Record<string, unknown> = {}
     for (const topic of new Set(params.parts.map(p => p.topic))) topicStates[topic] = engine.getTopicState(topic)
@@ -6049,7 +6043,6 @@ export class LogSession {
         statementTimeMs: rec.statementTimeMs,
         isSettled: true,
         height: rec.height,
-        localViewReader: (d, v, k) => this.#readLocalView(d, v, k),
       })
       applied = i + 1
     }
@@ -6074,7 +6067,6 @@ export class LogSession {
         authority: this.#makeAuthorityOracle(latestForeign),
         statementTimeMs: provisional[provisional.length - 1]!.authorTime ?? 0,
         isSettled: false,
-        localViewReader: (d, v, k) => this.#readLocalView(d, v, k),
       })
     }
     this.#engines.set(domain, engine)
@@ -6587,7 +6579,6 @@ export class LogSession {
         statementTimeMs: rec.statementTimeMs,
         isSettled: true,
         height: rec.height,
-        localViewReader: (d, v, k) => this.#readLocalView(d, v, k),
       })
       allOutcomes.push(...outcomes)
     }

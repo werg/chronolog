@@ -94,7 +94,6 @@ export interface ApplyBatchParams {
   readonly isSettled: boolean
   readonly height?: number
   readonly publicDefaultState?: ReadonlyMap<string, unknown>
-  readonly localViewReader?: (domain: string, viewName: string, key: string) => unknown
   readonly topicDomainLookup?: (topic: string) => string
 }
 
@@ -603,9 +602,10 @@ export class DomainFoldEngine {
             }
             throw new FlowRuleViolationError(`Domain ${this.domain} cannot read topic ${targetTopic}`)
           },
-          importLocalView: (domain, viewName, key) => {
-            if (!params.localViewReader) return undefined
-            return params.localViewReader(domain, viewName, key)
+          // Local views hold what this device registered: a durable fold reading them would give
+          // each replica its own state. Only ephemeral topics and queries may read them.
+          importLocalView: () => {
+            throw new Error('LOCAL_VIEW_IN_DURABLE_REDUCE: ctx.importLocalView is for ephemeral topics only')
           },
         }
 
