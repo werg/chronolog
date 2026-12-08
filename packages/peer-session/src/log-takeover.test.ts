@@ -26,6 +26,7 @@ import {
   transferLog,
   verifyAuthorityBinding,
   HANDOVER_FREEZE_MS,
+  HANDOVER_MAX_FREEZE_MS,
   type AdoptionStep,
   type LogExportPage,
   type LogServiceApi,
@@ -42,7 +43,7 @@ const notes: DomainProgram = {
 const clock = { ms: Date.now() }
 const now = () => clock.ms
 const service = () => new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now })
-/** A signed request to export a log, as someone who may take it over (or an admin) makes it. */
+/** A signed request to export a log, as someone who may take it over makes it. */
 const exportRequest = (logId: string, signer: LogPrincipalIdentity) => signHostRequest({ action: 'export_log', logId, body: {}, issuedAtMs: now(), signer })
 
 /** A source log on `a` with an exported view, and a log on `c` that imports it. */
@@ -274,6 +275,29 @@ describe('sequencer takeover', () => {
     await expect(admitPrincipal(a, source.logId, { admitter: owner, principalHex: createLogIdentity().publicKeyHex, role: 'reader' })).rejects.toThrow(/FROZEN/u)
   })
 
+  it('frees the log when a handover is abandoned: by abort, and at most an hour after it began; admins cannot freeze it', async () => {
+    const { a, owner, admins, source } = await setup()
+    const admit = () => admitPrincipal(a, source.logId, { admitter: owner, principalHex: createLogIdentity().publicKeyHex, role: 'reader' })
+    // The owner is an admin but no takeover principal: an export would freeze writes it cannot hand over
+    await expect(a.exportLog(exportRequest(source.logId, owner))).rejects.toThrow(/REQUEST_UNAUTHORIZED:export/u)
+    await admit()
+
+    await a.exportLog(exportRequest(source.logId, admins[0]!))
+    await expect(admit()).rejects.toThrow(/FROZEN/u)
+    await a.abortExport(signHostRequest({ action: 'export_log', logId: source.logId, body: { abort: true as const }, issuedAtMs: now(), signer: admins[1]! }))
+    await admit()
+
+    // A handover that keeps reading never holds the log past the cap
+    const page = await a.exportLog(exportRequest(source.logId, admins[0]!))
+    const pull = () => a.exportCasNodes(signHostRequest({ action: 'export_log', logId: source.logId, body: { hashes: page.roots.slice(0, 1) }, issuedAtMs: now(), signer: admins[0]! }))
+    for (let t = 0; t + HANDOVER_FREEZE_MS - 60_000 < HANDOVER_MAX_FREEZE_MS; t += HANDOVER_FREEZE_MS - 60_000) {
+      clock.ms += HANDOVER_FREEZE_MS - 60_000
+      await pull()
+    }
+    clock.ms += HANDOVER_FREEZE_MS
+    await admit()
+  })
+
   it('lets a standby take over alone only after the timed delay', async () => {
     const standby = service()
     const governor = createLogIdentity()
@@ -327,8 +351,7 @@ describe('sequencer takeover', () => {
     await writer.authorCommand({ domain: 'team', topic: 'notes', command: 'add', input: { text: 'before' }, authorTimeMs: now() })
     expect((await writer.syncWithHost()).pushedCount).toBe(1)
 
-    // The owner (an admin) may export too
-    expect((await exportAll(a, source.logId, owner)).last.notices).toHaveLength(1)
+    expect((await exportAll(a, source.logId, admins[2]!)).last.notices).toHaveLength(1)
     const b = service()
     await transferLog({ from: a, to: b, logId: source.logId, exporter: admins[0]!, takeover: governed(admins.slice(0, 2)) })
 

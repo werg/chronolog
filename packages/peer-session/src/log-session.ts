@@ -795,7 +795,7 @@ interface HostLogState {
   clockMs: number
   deleted: boolean
   /** Set while a handover export reads the log (`exportLog`): no writes until `until`. */
-  frozen: { readonly anchorHash: string; readonly until: number } | null
+  frozen: { readonly anchorHash: string; readonly until: number; readonly since?: number } | null
 }
 
 /** Where a log service keeps each record in its `BytesStore`. */
@@ -882,6 +882,8 @@ export interface TransferredCasNode {
 
 /** How long a handover export keeps a log frozen after its latest page. */
 export const HANDOVER_FREEZE_MS = 10 * 60_000
+/** The longest one handover keeps a log frozen, however many pages it reads: writes resume then. */
+export const HANDOVER_MAX_FREEZE_MS = 60 * 60_000
 /** Record bytes in one export page and node bytes in one CAS batch: well within one request body. */
 export const HANDOVER_PAGE_BYTES = 1024 * 1024
 
@@ -907,7 +909,7 @@ interface StoredLogMeta {
   readonly genesis: DomainLogGenesis
   readonly takeovers: readonly SequencerTakeover[]
   readonly deleted: boolean
-  readonly frozen?: { readonly anchorHash: string; readonly until: number } | null
+  readonly frozen?: { readonly anchorHash: string; readonly until: number; readonly since?: number } | null
 }
 
 /** The ingress rate window when a log names none. */
@@ -3004,16 +3006,30 @@ export class LogService {
 
   // --- Sequencer takeover ---
 
-  /** Who may export a log for a handover: a signer of its takeover clause, or an admin. */
+  /**
+   * Who may export a log for a handover: a signer of its takeover clause. An export freezes the
+   * log's writes, and only those principals can complete a handover, so nobody else (an admin
+   * included) may start one.
+   */
   async #authorizeExport(log: HostLogState, request: SignedHostRequest): Promise<void> {
     const checked = await this.#checkRequest(log, request, 'export_log', null)
     if (!checked.ok) throw new Error(checked.reason)
     const clause = takeoverClauseOf(log.genesis)
-    const mayTakeOver =
-      clause !== null && (clause.governedSigners.includes(checked.signerHex) || (clause.timedStandbys ?? []).includes(checked.signerHex))
-    if (!mayTakeOver && !log.authorityEval.queryCan(vString(checked.signerHex), vString('admin'), vString(log.genesis.logId)).allowed) {
+    if (clause === null) throw new Error('EXPORT_NO_TAKEOVER_CLAUSE: the genesis names no takeover clause, so no handover can complete')
+    if (!clause.governedSigners.includes(checked.signerHex) && !(clause.timedStandbys ?? []).includes(checked.signerHex)) {
       throw new Error('REQUEST_UNAUTHORIZED:export')
     }
+  }
+
+  /** Keep `log` frozen for a handover from now, within the handover's overall cap. */
+  #freezeForHandover(log: HostLogState, anchorHash: string): void {
+    const now = this.#now()
+    const ongoing = log.frozen !== null && log.frozen.anchorHash === anchorHash && log.frozen.until > now
+    const since = ongoing ? (log.frozen!.since ?? now) : now
+    const until = Math.min(now + HANDOVER_FREEZE_MS, since + HANDOVER_MAX_FREEZE_MS)
+    if (until <= now) throw new Error('EXPORT_FREEZE_EXHAUSTED: this handover held the log frozen as long as one may')
+    log.frozen = { anchorHash, until, since }
+    this.#saveMeta(log)
   }
 
   /**
@@ -3029,8 +3045,8 @@ export class LogService {
     return this.#run(async () => {
       const logId = request.logId
       const log = await this.#getLog(logId)
-      if (request.body !== null && typeof request.body === 'object' && 'hashes' in request.body) {
-        throw new Error('EXPORT_LOG_INVALID: exportCasNodes requests cannot be replayed to exportLog')
+      if (request.body !== null && typeof request.body === 'object' && ('hashes' in request.body || 'abort' in request.body)) {
+        throw new Error('EXPORT_LOG_INVALID: exportCasNodes or abort requests cannot be replayed to exportLog')
       }
       await this.#authorizeExport(log, request)
       const anchor = log.domains.get(AUTHORITY_DOMAIN)!.tip!
@@ -3042,8 +3058,7 @@ export class LogService {
           throw new Error('EXPORT_STALE: the log moved past the anchor of this export; start again')
         }
       }
-      log.frozen = { anchorHash, until: this.#now() + HANDOVER_FREEZE_MS }
-      this.#saveMeta(log)
+      this.#freezeForHandover(log, anchorHash)
       if (after === undefined) {
         // A new export: its roots are read afresh when the successor starts on the state
         this.#exportableNodes.delete(logId)
@@ -3085,6 +3100,18 @@ export class LogService {
     })
   }
 
+  /** End a handover export early: the log takes writes again (`transferLog` calls it when it fails). */
+  abortExport(request: SignedHostRequest<{ readonly abort: true }>): Promise<void> {
+    return this.#run(async () => {
+      const log = await this.#getLog(request.logId)
+      if (request.body?.abort !== true) throw new Error('EXPORT_ABORT_INVALID')
+      await this.#authorizeExport(log, request)
+      if (log.frozen === null) return
+      log.frozen = null
+      this.#saveMeta(log)
+    })
+  }
+
   /**
    * CAS nodes a successor asks for by hash while adopting a log (`adoptCasNodes` names them), up to
    * a batch of bytes. A log may retain roots this service never held (a checkpoint whose state
@@ -3101,10 +3128,7 @@ export class LogService {
         throw new Error('EXPORT_CAS_INVALID')
       }
       // The walk of a large state can outlast a freeze: each batch keeps the export's freeze on
-      if (log.frozen !== null && log.frozen.until > this.#now()) {
-        log.frozen = { anchorHash: log.frozen.anchorHash, until: this.#now() + HANDOVER_FREEZE_MS }
-        this.#saveMeta(log)
-      }
+      if (log.frozen !== null && log.frozen.until > this.#now()) this.#freezeForHandover(log, log.frozen.anchorHash)
       // Only nodes of this log's state go out. A successor walks down from the retained roots, so
       // what it asks for is a root or a link of a node it was sent: the set grows as nodes go out,
       // O(1) a hash. Only a service restarted mid-walk computes the whole closure, once.
@@ -3726,6 +3750,7 @@ export const LOG_SERVICE_METHODS = [
   'noteTakeovers',
   'exportLog',
   'exportCasNodes',
+  'abortExport',
   'beginAdoption',
   'adoptRecords',
   'adoptCasNodes',
@@ -4130,42 +4155,51 @@ export async function transferLog(params: {
   const skew = (await from.info()).nowMs - Date.now()
   const request = <B>(action: 'export_log', body: B) => signHostRequest({ action, logId, body, issuedAtMs: Date.now() + skew, signer: exporter })
 
-  let page = await from.exportLog(request('export_log', {}))
-  const anchorHash = computeStatementHash(page.anchor)
-  const successorInfo = await to.info()
-  const successorHex = successorInfo.sequencerPublicKeyHex
-  // Each handover step at the successor is signed against its clock
-  const toSkew = successorInfo.nowMs - Date.now()
-  const adopt = (step: AdoptionStep) => signHostRequest({ action: 'adopt_log', logId, body: { step }, issuedAtMs: Date.now() + toSkew, signer: exporter })
-  const takeovers = [...page.takeovers, await params.takeover({ anchor: page.anchor, domainTips: page.domainTips, takeovers: page.takeovers, successorHex })]
-  await to.beginAdoption({ genesis: page.genesis, takeovers, request: adopt('begin') })
+  // Until the successor completes, a failure ends the export, so the log takes writes again
+  let page: LogExportPage
+  let genesis: DomainLogGenesis
+  let takeovers: SequencerTakeover[]
+  try {
+    page = await from.exportLog(request('export_log', {}))
+    const anchorHash = computeStatementHash(page.anchor)
+    const successorInfo = await to.info()
+    const successorHex = successorInfo.sequencerPublicKeyHex
+    // Each handover step at the successor is signed against its clock
+    const toSkew = successorInfo.nowMs - Date.now()
+    const adopt = (step: AdoptionStep) => signHostRequest({ action: 'adopt_log', logId, body: { step }, issuedAtMs: Date.now() + toSkew, signer: exporter })
+    takeovers = [...page.takeovers, await params.takeover({ anchor: page.anchor, domainTips: page.domainTips, takeovers: page.takeovers, successorHex })]
+    await to.beginAdoption({ genesis: page.genesis, takeovers, request: adopt('begin') })
 
-  let records = 0
-  for (;;) {
-    await to.adoptRecords(logId, page.records, adopt('records'))
-    records += page.records.length
-    params.onProgress?.({ records, casNodes: 0 })
-    if (page.next === null) break
-    page = await from.exportLog(request('export_log', { after: page.next, anchorHash }))
+    let records = 0
+    for (;;) {
+      await to.adoptRecords(logId, page.records, adopt('records'))
+      records += page.records.length
+      params.onProgress?.({ records, casNodes: 0 })
+      if (page.next === null) break
+      page = await from.exportLog(request('export_log', { after: page.next, anchorHash }))
+    }
+
+    // Walk the CAS DAG down from the roots, fetching what the successor lacks a batch at a time; what
+    // the outgoing service never held is skipped, and a root it never held is not retained
+    let casNodes = 0
+    const absent = new Set<string>()
+    let want = [...(await to.adoptCasNodes(logId, [], page.roots, adopt('cas'))).missing]
+    while (want.length > 0) {
+      const batch = await from.exportCasNodes(request('export_log', { hashes: want.slice(0, 1024) }))
+      for (const h of batch.absent) absent.add(h)
+      if (batch.nodes.length === 0 && batch.absent.length === 0) throw new Error('TRANSFER_CAS_STALLED')
+      const res = batch.nodes.length > 0 ? await to.adoptCasNodes(logId, batch.nodes, [], adopt('cas')) : { missing: [] }
+      casNodes += batch.nodes.length
+      params.onProgress?.({ records, casNodes })
+      const done = new Set([...batch.nodes.map(n => n.hash), ...batch.absent])
+      want = [...new Set([...want.filter(h => !done.has(h)), ...res.missing.filter(h => !absent.has(h))])]
+    }
+
+    genesis = await to.completeAdoption(logId, { roots: page.roots.filter(r => !absent.has(r)), notices: page.notices }, adopt('complete'))
+  } catch (err) {
+    await Promise.resolve(from.abortExport(request('export_log', { abort: true as const }))).catch(() => undefined)
+    throw err
   }
-
-  // Walk the CAS DAG down from the roots, fetching what the successor lacks a batch at a time; what
-  // the outgoing service never held is skipped, and a root it never held is not retained
-  let casNodes = 0
-  const absent = new Set<string>()
-  let want = [...(await to.adoptCasNodes(logId, [], page.roots, adopt('cas'))).missing]
-  while (want.length > 0) {
-    const batch = await from.exportCasNodes(request('export_log', { hashes: want.slice(0, 1024) }))
-    for (const h of batch.absent) absent.add(h)
-    if (batch.nodes.length === 0 && batch.absent.length === 0) throw new Error('TRANSFER_CAS_STALLED')
-    const res = batch.nodes.length > 0 ? await to.adoptCasNodes(logId, batch.nodes, [], adopt('cas')) : { missing: [] }
-    casNodes += batch.nodes.length
-    params.onProgress?.({ records, casNodes })
-    const done = new Set([...batch.nodes.map(n => n.hash), ...batch.absent])
-    want = [...new Set([...want.filter(h => !done.has(h)), ...res.missing.filter(h => !absent.has(h))])]
-  }
-
-  const genesis = await to.completeAdoption(logId, { roots: page.roots.filter(r => !absent.has(r)), notices: page.notices }, adopt('complete'))
   let notified = true
   try {
     await from.noteTakeovers(logId, takeovers)
