@@ -14,6 +14,9 @@ import {
   type LogServiceMethod,
 } from './log-session.js'
 
+/** Chronolog's process-wide work counters (QuickJS, SQLite, CBOR, hashing), for diagnostics. */
+export { perfCounters, resetPerfCounters } from '@chronolog/canonical'
+
 export {
   LOG_SERVICE_METHODS,
   LogService,
