@@ -115,6 +115,7 @@ declare module 'chronolog/reducer' {
     authorLastOpId(author: string): string | null
     authorLastOpTime(author: string): number | null
     effectId(slot: string, generation?: number): string
+    importLocalView<T = unknown>(domain: string, viewName: string, key: string): T | undefined
     observe(key: string): unknown
     keyExposures(): unknown
   }

@@ -23,7 +23,7 @@ import {
   vInt,
   vString,
 } from '@chronolog/datalog'
-import type { ReferenceResult } from '@chronolog/datalog'
+import type { IncrementalDatalogViews, ReferenceResult, RelationDeltaListener } from '@chronolog/datalog'
 import {
   CheckpointLadder,
   computeCleanForkDerivationHash,
@@ -4340,6 +4340,7 @@ export class LogSession {
 
   readonly #domainSpecs = new Map<string, DomainSpec>()
   readonly #engines = new Map<string, DomainFoldEngine>()
+  readonly #viewEngines = new Map<string, IncrementalDatalogViews>()
   /** Each domain's settled prefix, applied once: a sync applies only the records it added. */
   readonly #settledEngines = new Map<string, { readonly engine: DomainFoldEngine; applied: number }>()
   readonly #initialBindings: Array<{ domain: string; topic: string; programHash: string; initialState: unknown }> = []
@@ -4686,6 +4687,25 @@ export class LogSession {
   programOf(domain: string, topic: string): ModuleProgram | undefined {
     const hash = this.#engines.get(domain)?.getBinding(topic)
     return hash === undefined ? undefined : this.#modulePrograms?.get(hash)
+  }
+
+  /** Register an incremental Datalog/Prolly view engine for `domain` (readable via `ctx.importLocalView`). */
+  registerViewEngine(domain: string, views: IncrementalDatalogViews): void {
+    this.#viewEngines.set(domain, views)
+  }
+
+  getViewEngine(domain: string): IncrementalDatalogViews | undefined {
+    return this.#viewEngines.get(domain)
+  }
+
+  subscribeView(domain: string, relation: string, listener: RelationDeltaListener): () => void {
+    const views = this.#viewEngines.get(domain)
+    if (views === undefined) throw new Error(`SESSION_UNKNOWN_VIEW_DOMAIN:${domain}`)
+    return views.subscribe(relation, listener)
+  }
+
+  #readLocalView(domain: string, viewName: string, key: string): unknown {
+    return this.#viewEngines.get(domain)?.lookupJson(viewName, key)
   }
 
   /** Canonical SHA-256 state commitment across all domains currently held by this session. */
@@ -5351,6 +5371,7 @@ export class LogSession {
       authority: this.#makeAuthorityOracle(foreignSnapshot),
       statementTimeMs: nowMs,
       isSettled: false,
+      localViewReader: (d, v, k) => this.#readLocalView(d, v, k),
     })
 
     const viewToUse = params.authoredView ?? this.#activeNotificationView ?? undefined
@@ -5415,6 +5436,7 @@ export class LogSession {
       authority: this.#makeAuthorityOracle(Object.fromEntries(this.#latestForeignCut.entries())),
       statementTimeMs: nowMs,
       isSettled: false,
+      localViewReader: (d, v, k) => this.#readLocalView(d, v, k),
     })
     const topicStates: Record<string, unknown> = {}
     for (const topic of new Set(params.parts.map(p => p.topic))) topicStates[topic] = engine.getTopicState(topic)
@@ -5739,6 +5761,7 @@ export class LogSession {
         statementTimeMs: rec.statementTimeMs,
         isSettled: true,
         height: rec.height,
+        localViewReader: (d, v, k) => this.#readLocalView(d, v, k),
       })
       applied = i + 1
     }
@@ -5763,6 +5786,7 @@ export class LogSession {
         authority: this.#makeAuthorityOracle(latestForeign),
         statementTimeMs: provisional[provisional.length - 1]!.authorTime ?? 0,
         isSettled: false,
+        localViewReader: (d, v, k) => this.#readLocalView(d, v, k),
       })
     }
     this.#engines.set(domain, engine)
@@ -6272,6 +6296,7 @@ export class LogSession {
         statementTimeMs: rec.statementTimeMs,
         isSettled: true,
         height: rec.height,
+        localViewReader: (d, v, k) => this.#readLocalView(d, v, k),
       })
       allOutcomes.push(...outcomes)
     }

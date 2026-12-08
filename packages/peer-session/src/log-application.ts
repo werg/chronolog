@@ -818,6 +818,24 @@ export class LogApplicationSession {
     return this.#grants(principalHex).length > 0
   }
 
+  // --- incremental Datalog / Prolly views ---
+
+  registerViewEngine(domain: string, views: Parameters<LogSession['registerViewEngine']>[1]): void {
+    this.session.registerViewEngine(domain, views)
+  }
+
+  getViewEngine(domain: string): ReturnType<LogSession['getViewEngine']> {
+    return this.session.getViewEngine(domain)
+  }
+
+  subscribeView(
+    domain: string,
+    relation: string,
+    listener: Parameters<LogSession['subscribeView']>[2],
+  ): () => void {
+    return this.session.subscribeView(domain, relation, listener)
+  }
+
   // --- members and keys ---
 
   /** The log's members as this device folded its authority. */

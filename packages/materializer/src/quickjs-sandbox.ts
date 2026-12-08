@@ -312,6 +312,8 @@ export interface ReducerInvocationInput {
    * otherwise it asks the `$admission` topic.
    */
   readonly authorityGrants?: Readonly<Record<string, readonly string[]>> | undefined
+  /** Optional local incremental Datalog/Prolly view lookup callback (`ctx.importLocalView`). */
+  readonly localViewReader?: ((domain: string, viewName: string, key: string) => JsonValue | undefined) | undefined
   readonly observationValues?: Readonly<Record<string, JsonValue>> | undefined
   readonly imports: Readonly<Record<string, string>>
   readonly builtins: Readonly<Record<string, string>>
@@ -526,7 +528,7 @@ ${REDUCER_REJECTION_PRELUDE}
 const _stringify = JSON.stringify;
 ${VIEW_PRELUDE}
 [JSON, JSON.parse, _stringify, String, Object.is,
-  (keyExposures, observe, topic, query, can, mount, mountQuery, opOutcome, topicLastOpId, authorLastOpId, authorLastOpTime, effectId, config, logId, views) => _freeze({ views, logId, keyExposures, observe, topic, query, can, reject: __reject, mount, mountQuery, opOutcome, topicLastOpId, authorLastOpId, authorLastOpTime, config,
+  (keyExposures, observe, topic, query, can, mount, mountQuery, opOutcome, topicLastOpId, authorLastOpId, authorLastOpTime, effectId, importLocalView, config, logId, views) => _freeze({ views, logId, keyExposures, observe, topic, query, can, reject: __reject, mount, mountQuery, opOutcome, topicLastOpId, authorLastOpId, authorLastOpTime, importLocalView, config,
     effectId(slot, generation = 0) {
       const result = effectId(slot, generation);
       if (result.code) __reject(result.code);
@@ -586,7 +588,7 @@ const MOUNT_HELPER_SOURCE = `(m, name) => m && typeof m === 'object' && m.mounts
 type HostBuiltin = 'chronolog:crypto' | 'chronolog:cas' | 'chronolog:wasm' | 'chronolog:sqlite'
 
 /** `ctx` members implemented by host functions, in the prelude's `makeCtx` argument order. */
-const CTX_MEMBER_NAMES = ['keyExposures', 'observe', 'topic', 'query', 'can', 'mount', 'mountQuery', 'opOutcome', 'topicLastOpId', 'authorLastOpId', 'authorLastOpTime', 'effectId'] as const
+const CTX_MEMBER_NAMES = ['keyExposures', 'observe', 'topic', 'query', 'can', 'mount', 'mountQuery', 'opOutcome', 'topicLastOpId', 'authorLastOpId', 'authorLastOpTime', 'effectId', 'importLocalView'] as const
 type CtxMemberName = typeof CTX_MEMBER_NAMES[number]
 
 /** The per-invocation host side every VM callback of a (possibly restored) phase 1 goes through. */
@@ -1017,6 +1019,7 @@ export class QuickJsSandbox {
       observationValues: input.observationValues,
       keyExposureValues: input.keyExposureValues,
       ...(input.authorityGrants === undefined ? {} : { authorityGrants: input.authorityGrants }),
+      ...(input.localViewReader === undefined ? {} : { localViewReader: input.localViewReader }),
       state: topicState,
       payload: normalizeJsonValue(rawQueryInput),
       topics: input.topics,
@@ -1939,6 +1942,14 @@ export class QuickJsSandbox {
               fuel.charge(hostBytesFuel(utf8(slot ?? '').length))
               try { return vmView({ id: invocationEffectId(input.effectIdentity, slot, generation) }) }
               catch { return vmView({ code: 'effect:identity_invalid' }) }
+            }
+            case 'importLocalView': {
+              const domain = vmString(args[0])
+              const viewName = vmString(args[1])
+              const key = vmString(args[2])
+              fuel.charge(hostBytesFuel(utf8(domain).length + utf8(viewName).length + utf8(key).length))
+              const val = input.localViewReader?.(domain, viewName, key)
+              return val === undefined ? ctx.undefined : vmView(val)
             }
             case 'topic':
               return readTopicCached(vmString(args[0])).dup()
