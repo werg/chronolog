@@ -1,0 +1,121 @@
+import { MemoryBytesStore } from '@chronolog/records'
+import { signFact, type DomainProgram } from '@chronolog/kernel'
+import { describe, expect, it } from 'vitest'
+import {
+  LOG_BATCH_BYTES,
+  LogService,
+  LogSession,
+  admitPrincipal,
+  createLog,
+  createLogIdentity,
+  encryptFactForGroup,
+  generateEpochKey,
+  groupEpoch,
+  sealGroupLockbox,
+  type LogPrincipalIdentity,
+} from './log-session.js'
+
+const notes: DomainProgram = {
+  hash: 'n'.repeat(64),
+  reduce: (state, _command, input) => ({ state: [...(Array.isArray(state) ? state : []), input] }),
+}
+
+async function teamLog() {
+  const host = new LogService({ identity: createLogIdentity({ accountId: 'svc' }), store: new MemoryBytesStore() })
+  const owner = createLogIdentity({ accountId: 'acct:owner' })
+  const member = createLogIdentity()
+  const group = 'e'.repeat(64)
+  const key = generateEpochKey()
+  const box = (logId: string, who: LogPrincipalIdentity) =>
+    sealGroupLockbox({ logId, group, epoch: 1, epochKey: key, recipientPublicKeyHex: who.publicKeyHex, recipientWrapPublicKey: who.wrapPublicKey })
+  const genesis = await createLog(host, {
+    creator: owner,
+    domains: [{ domain: 'team', label: group, isDefaultDomain: true, topics: ['notes'], order: 'arrival' as const }],
+    initialGroups: [groupEpoch(group, key, 1)],
+  })
+  await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: member.publicKeyHex, role: 'writer', lockboxes: [await box(genesis.logId, member)] })
+  const session = (who: LogPrincipalIdentity, store?: MemoryBytesStore) =>
+    new LogSession({
+      logId: genesis.logId,
+      identity: who,
+      host,
+      domains: genesis.domains,
+      programs: [notes],
+      initialBindings: [{ domain: 'team', topic: 'notes', programHash: notes.hash, initialState: [] }],
+      ...(store !== undefined ? { store } : {}),
+    })
+  return { host, owner, member, group, key, genesis, session }
+}
+
+const texts = (s: LogSession) => (s.getEngine('team').getTopicState('notes') as Array<{ text: string }>).map(n => n.text)
+
+describe('log session robustness', () => {
+  it('skips a settled entry it holds the key for but cannot decrypt, instead of stopping every reader there', async () => {
+    const { host, owner, member, group, key, genesis, session } = await teamLog()
+    // A member sequences junk: a valid outer signature over a ciphertext under a key the log never named
+    const junkFact = signFact(
+      {
+        v: 1,
+        author: member.publicKey,
+        authorTime: Date.now(),
+        target: { kind: 'log', logId: genesis.logId },
+        label: group,
+        epoch: 1,
+        parts: [{ kind: 'command', topic: 'notes', command: 'add', input: { text: 'junk' } }],
+        nonce: new Uint8Array(12),
+      },
+      member.signingSeed,
+    )
+    const junk = await encryptFactForGroup({ fact: junkFact, authorSigningSeed: member.signingSeed, groupKey: generateEpochKey(), epoch: 1 })
+    const [submitted] = await host.submitEntries(genesis.logId, { domain: 'team', items: [{ encryptedEnvelope: junk }] })
+    expect(submitted!.ok).toBe(true)
+
+    const writer = session(member)
+    await writer.bootFromHost()
+    await writer.authorCommand({ domain: 'team', topic: 'notes', command: 'add', input: { text: 'after the junk' } })
+    await writer.syncWithHost()
+
+    const reader = session(owner)
+    reader.setGroupKey(group, 1, key)
+    await reader.bootFromHost()
+    await reader.syncWithHost()
+    expect(texts(reader)).toEqual(['after the junk'])
+    expect(reader.invalidEntries().map(e => e.domain)).toEqual(['team'])
+    // The next sync goes on from past it, with nothing more to skip
+    await reader.syncWithHost()
+    expect(reader.invalidEntries()).toHaveLength(1)
+  })
+
+  it('refuses a write too large for one request when it is authored, not on every later sync', async () => {
+    const { member, session } = await teamLog()
+    const writer = session(member)
+    await writer.bootFromHost()
+    await expect(
+      writer.authorCommand({ domain: 'team', topic: 'notes', command: 'add', input: { text: 'x'.repeat(LOG_BATCH_BYTES + 1) } }),
+    ).rejects.toThrow('FACT_TOO_LARGE')
+    expect(writer.pendingCount).toBe(0)
+    expect(texts(writer)).toEqual([])
+    await writer.authorCommand({ domain: 'team', topic: 'notes', command: 'add', input: { text: 'small' } })
+    expect((await writer.syncWithHost()).pushedCount).toBe(1)
+  })
+
+  it('drops a write the service refused for good from local state and the store, and says why', async () => {
+    const { host, owner, member, genesis, session } = await teamLog()
+    const store = new MemoryBytesStore()
+    const writer = session(member, store)
+    await writer.bootFromHost()
+    // Demoted to reader while it writes offline
+    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: member.publicKeyHex, role: 'reader' })
+    const { factId } = await writer.authorCommand({ domain: 'team', topic: 'notes', command: 'add', input: { text: 'ghost' } })
+    expect(texts(writer)).toEqual(['ghost'])
+    const result = await writer.syncWithHost()
+    expect(result.rejected.map(r => r.factId)).toContain(factId)
+    expect(writer.refusalOf(factId)?.code).toBeTruthy()
+    expect(writer.pendingCount).toBe(0)
+    expect(texts(writer)).toEqual([])
+    // A reload does not bring it back
+    const reloaded = session(member, store)
+    await reloaded.bootFromHost()
+    expect(texts(reloaded)).toEqual([])
+  })
+})

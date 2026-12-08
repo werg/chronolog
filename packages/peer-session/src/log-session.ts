@@ -4353,6 +4353,27 @@ function compareFactOrder(a: SignedFact, b: SignedFact): number {
   return ia < ib ? -1 : ia > ib ? 1 : 0
 }
 
+/** A settled entry a session skipped because it could not be read (bad ciphertext, forged inner fact). */
+export interface InvalidLogEntry {
+  readonly domain: string
+  readonly position: number
+  readonly statementHeight: number
+  readonly reason: string
+}
+
+const MAX_INVALID_ENTRY_DIAGNOSTICS = 64
+
+/** The code of a failed service request (`CODE:detail` messages), for the sync result. */
+function submitErrorCode(err: unknown): string {
+  const message = errorMessage(err)
+  const code = /^[A-Z][A-Z0-9_]+/.exec(message)?.[0]
+  return code ?? 'SUBMIT_FAILED'
+}
+
+function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err)
+}
+
 export class LogSession {
   readonly logId: string
   readonly identity: LogPrincipalIdentity
@@ -4373,6 +4394,7 @@ export class LogSession {
   readonly #pseudonymSeeds = new Map<string, Uint8Array>() // `${group}@${epoch}` -> this member's pseudonym seed
   readonly #cursors = new Map<string, number>() // domain -> last sequenced position
   readonly #knownFacts = new Map<string, Map<string, SignedFact>>() // domain -> factId -> SignedFact
+  readonly #invalidEntries: InvalidLogEntry[] = []
   readonly #settledHistory = new Map<string, SettledCommandRecord[]>() // domain -> ordered settled commands with exact links
   readonly #settledFactIds = new Map<string, Set<string>>() // domain -> O(1) settled factId set
   readonly #pendingOutbox: PendingOutboxItem[] = []
@@ -5000,14 +5022,7 @@ export class LogSession {
     let opened = 0
     for (const [group, g] of at.registers.groups) {
       if (this.getGroupKey(group, g.currentEpoch)?.epoch === g.currentEpoch) continue
-      const lb = await this.host.fetchLockbox(this.logId, group, g.currentEpoch, this.identity.publicKeyHex)
-      if (lb === null) continue
-      try {
-        await this.#openLockbox(lb, group, g.currentEpoch)
-        opened += 1
-      } catch {
-        // Not openable by this device (a stale wrap key): an admin seals a new one
-      }
+      if ((await this.#obtainGroupKey(group, g.currentEpoch)) !== null) opened += 1
     }
     return opened
   }
@@ -5081,6 +5096,32 @@ export class LogSession {
     if (genesis.logId !== this.logId || computeGenesisLogId(genesis) !== this.logId) throw new Error('GROUP_EPOCH_PROOF_UNBOUND')
     return verifyGroupEpochProof(genesis, group, epoch, await this.host.proveGroupEpoch(this.logId, group, epoch))
   }
+
+  /**
+   * The key of `group`'s epoch `epoch`: the one held, else this device's lockbox from the host,
+   * opened and checked against the log. `null` when there is none this device can open (a missing
+   * or stale lockbox is not an error: a member that holds the key seals a new one).
+   */
+  async #obtainGroupKey(group: string, epoch: number): Promise<Uint8Array | null> {
+    const held = this.getGroupKey(group, epoch)
+    if (held !== null) return held.key
+    if (!this.host) return null
+    const lb = await this.host.fetchLockbox(this.logId, group, epoch, this.identity.publicKeyHex)
+    if (lb === null) return null
+    try {
+      return await this.#openLockbox(lb, group, epoch)
+    } catch (err) {
+      this.#lockboxFailures.set(`${group}@${epoch}`, errorMessage(err))
+      return null
+    }
+  }
+
+  /** Lockboxes this device found but could not open, by `group@epoch`, with why. */
+  get lockboxFailures(): ReadonlyMap<string, string> {
+    return this.#lockboxFailures
+  }
+
+  readonly #lockboxFailures = new Map<string, string>()
 
   /**
    * Open a lockbox for `group`'s epoch `epoch` and keep what it holds only if the log named it for
@@ -5371,15 +5412,22 @@ export class LogSession {
     return signHostRequest({ action, logId, body, issuedAtMs: this.#hostNow(), signer: this.identity })
   }
 
+  /** Whether the log's latest authority lets this device `action` on the log. */
+  #authorityAllowsMe(action: string): boolean {
+    return this.#authorityView?.can(this.identity.publicKeyHex, action, this.logId, Number.MAX_SAFE_INTEGER) ?? false
+  }
+
   #makeAuthorityOracle(foreignImports?: Readonly<Record<string, ForeignImportCutRef>>): AuthorityOracle {
     return {
       can: (principalHex, action, resource, position) => {
         if (this.#authorityChecker) {
           return this.#authorityChecker(principalHex, action, resource, foreignImports)
         }
-        // The log's own authority at the statement's linked height; a session without a host
-        // (simulation, tests) has none and decides nothing
-        return this.#authorityView === null ? true : this.#authorityView.can(principalHex, action, resource, position)
+        // The log's own authority at the statement's linked height. A session without a host
+        // (simulation, tests) has none and decides nothing; a hosted session that has not read
+        // the authority yet folds only its own writes, never another principal's
+        if (this.#authorityView === null) return !this.host || principalHex === this.identity.publicKeyHex
+        return this.#authorityView.can(principalHex, action, resource, position)
       },
       isSealed: (capability, resource, position) =>
         this.#authorityView !== null && this.#authorityView.isSealed(capability, resource, position),
@@ -5450,6 +5498,12 @@ export class LogSession {
       this.identity.signingSeed,
     )
     const factId = computeFactId(fact)
+    // A fact rides in one request body: refuse it here, before it is stored or acknowledged, rather
+    // than leave a write in the outbox that every sync fails to deliver
+    const wireBytes = encodeLogWire(fact).length
+    if (wireBytes > LOG_BATCH_BYTES) {
+      throw new Error(`FACT_TOO_LARGE:${wireBytes}>${LOG_BATCH_BYTES} (put large data in content and reference it)`)
+    }
 
     this.#knownFacts.get(params.domain)!.set(factId, fact)
     const engine = this.#engines.get(params.domain)!
@@ -5472,8 +5526,14 @@ export class LogSession {
       fact,
       ...(currentEpoch !== undefined ? { authoredEpoch: currentEpoch } : {}),
     })
-    // The write is durable before it is acknowledged
-    await this.#store?.flush()
+    // The write is durable before it is acknowledged; a write that could not be stored is undone
+    try {
+      await this.#store?.flush()
+    } catch (err) {
+      this.#knownFacts.get(params.domain)!.delete(factId)
+      await this.#rebuildDomainEngine(params.domain)
+      throw err
+    }
     this.#pendingOutbox.push({
       ...(seq !== undefined ? { seq } : {}),
       domain: params.domain,
@@ -5560,79 +5620,115 @@ export class LogSession {
       list.push(item)
       byDomain.set(item.domain, list)
     }
-    const reject = (item: PendingOutboxItem, res: SubmitEntryResult & { ok: false }) => {
-      rejected.push({ factId: item.factId, code: res.code, ...('reason' in res ? { reason: res.reason } : {}) })
-      if (!RETRYABLE_SUBMIT_CODES.has(res.code)) done.add(item)
+    const refuse = (domain: string, item: PendingOutboxItem, code: string, reason?: string) => {
+      rejected.push({ factId: item.factId, code, ...(reason !== undefined ? { reason } : {}) })
+      if (RETRYABLE_SUBMIT_CODES.has(code)) return
+      // Refused for good: the write leaves the outbox and this device's state (no ghost write that
+      // only this device sees); its outcome stays readable by fact id
+      done.add(item)
+      this.#refusedWrites.set(item.factId, { domain, code, ...(reason !== undefined ? { reason } : {}) })
+      this.#knownFacts.get(domain)?.delete(item.factId)
+      this.#store?.deleteFact(domain, item.factId)
+      refusedDomains.add(domain)
+    }
+    const refusedDomains = new Set<string>()
+    let authorityRefreshed = false
+    const settle = (domain: string, item: PendingOutboxItem, res: SubmitEntryResult & { ok: true }) => {
+      pushedCount += 1
+      done.add(item)
+      this.#recordSettledCommand(domain, item.fact, res.statement, item.factId, res.entry.position)
     }
     try {
-    for (const [domain, items] of byDomain) {
-      const spec = this.#domainSpecs.get(domain)!
-      for (let at = 0; at < items.length; ) {
-        const chunk: { item: PendingOutboxItem; publicFact?: SignedFact; encryptedEnvelope?: EncryptedFactEnvelope }[] = []
-        let bytes = 0
-        for (; at < items.length && chunk.length < SUBMIT_BATCH_ENTRIES; at++) {
-          const item = items[at]!
-          // A batch stays well inside a request body: a large fact goes in a batch of its own
-          const size = encodeLogWire(item.fact).length
-          if (chunk.length > 0 && bytes + size > LOG_BATCH_BYTES) break
-          bytes += size
-          if (spec.label === 'public') {
-            chunk.push({ item, publicFact: item.fact })
-            continue
+      for (const [domain, items] of byDomain) {
+        const spec = this.#domainSpecs.get(domain)!
+        try {
+          for (let at = 0; at < items.length; ) {
+            const chunk: { item: PendingOutboxItem; publicFact?: SignedFact; encryptedEnvelope?: EncryptedFactEnvelope }[] = []
+            let bytes = 0
+            for (; at < items.length && chunk.length < SUBMIT_BATCH_ENTRIES; at++) {
+              const item = items[at]!
+              // A batch stays well inside a request body: a large fact goes in a batch of its own
+              const size = encodeLogWire(item.fact).length
+              if (chunk.length > 0 && bytes + size > LOG_BATCH_BYTES) break
+              bytes += size
+              if (spec.label === 'public') {
+                chunk.push({ item, publicFact: item.fact })
+                continue
+              }
+              // The newest key held that is at least the authored epoch: an offline write made before a
+              // rotation this device already knows of goes out under the new key at once
+              const newest = this.getGroupKey(spec.label)
+              const epoch = Math.max(item.authoredEpoch ?? 1, newest?.epoch ?? 1)
+              const key = this.getGroupKey(spec.label, epoch)?.key
+              if (!key) {
+                rejected.push({ factId: item.factId, code: 'MISSING_GROUP_KEY', reason: `No key for ${spec.label}@${epoch}` })
+                continue
+              }
+              chunk.push({ item, encryptedEnvelope: await this.#wrapFactForEpoch(item, spec.label, epoch, key) })
+            }
+            if (chunk.length === 0) continue
+            const results = await this.host.submitEntries(this.logId, {
+              domain,
+              items: chunk.map(c => (c.publicFact !== undefined ? { publicFact: c.publicFact } : { encryptedEnvelope: c.encryptedEnvelope! })),
+            })
+            // Items the service wants under a newer epoch: open that key once, rewrap the SAME signed
+            // facts and send them again as one batch
+            const rewrap = new Map<number, PendingOutboxItem[]>()
+            for (const [i, res] of results.entries()) {
+              const item = chunk[i]!.item
+              if (res.ok) {
+                settle(domain, item, res)
+              } else if (res.code === 'EPOCH_ROTATION_REQUIRED' && spec.label !== 'public') {
+                const list = rewrap.get(res.minWriteEpoch) ?? []
+                list.push(item)
+                rewrap.set(res.minWriteEpoch, list)
+              } else {
+                refuse(domain, item, res.code, 'reason' in res ? res.reason : undefined)
+              }
+            }
+            for (const [epoch, list] of rewrap) {
+              const newKey = await this.#obtainGroupKey(spec.label, epoch)
+              if (newKey === null) {
+                // Only a principal the log no longer lets write has lost these writes; anyone else
+                // waits for a member to seal the new key to it. Decide on the log's current authority
+                // (the push runs before this sync's authority pull)
+                if (!authorityRefreshed) {
+                  authorityRefreshed = true
+                  await this.#pullAuthority()
+                }
+                if (this.#authorityView !== null && !this.#authorityAllowsMe('write')) {
+                  for (const item of list) refuse(domain, item, 'MEMBER_REMOVED_NO_KEY', `No key for epoch ${epoch}`)
+                } else {
+                  for (const item of list) rejected.push({ factId: item.factId, code: 'AWAITING_GROUP_KEY', reason: `${spec.label}@${epoch}` })
+                }
+                continue
+              }
+              const envelopes: EncryptedFactEnvelope[] = []
+              for (const item of list) envelopes.push(await this.#wrapFactForEpoch(item, spec.label, epoch, newKey))
+              const retried = await this.host.submitEntries(this.logId, { domain, items: envelopes.map(e => ({ encryptedEnvelope: e })) })
+              for (const [i, res] of retried.entries()) {
+                const item = list[i]!
+                if (res.ok) {
+                  settle(domain, item, res)
+                  rewrappedCount += 1
+                  this.#rewrappedTotal += 1
+                } else {
+                  refuse(domain, item, res.code, 'reason' in res ? res.reason : undefined)
+                }
+              }
+            }
           }
-          const epoch = item.authoredEpoch ?? this.getGroupKey(spec.label)?.epoch ?? 1
-          const key = this.getGroupKey(spec.label, epoch)?.key
-          if (!key) {
-            rejected.push({ factId: item.factId, code: 'MISSING_GROUP_KEY', reason: `No key for ${spec.label}@${epoch}` })
-            continue
-          }
-          chunk.push({ item, encryptedEnvelope: await this.#wrapFactForEpoch(item, spec.label, epoch, key) })
-        }
-        if (chunk.length === 0) continue
-        const results = await this.host.submitEntries(this.logId, {
-          domain,
-          items: chunk.map(c => (c.publicFact !== undefined ? { publicFact: c.publicFact } : { encryptedEnvelope: c.encryptedEnvelope! })),
-        })
-        for (const [i, res] of results.entries()) {
-          const item = chunk[i]!.item
-          if (res.ok) {
-            pushedCount += 1
-            done.add(item)
-            this.#recordSettledCommand(domain, item.fact, res.statement, item.factId, res.entry.position)
-            continue
-          }
-          if (res.code !== 'EPOCH_ROTATION_REQUIRED' || spec.label === 'public') {
-            reject(item, res)
-            continue
-          }
-          // Honest offline writer: fetch the key of the epoch now required, rewrap the SAME signed fact, re-submit
-          const lb = await this.host.fetchLockbox(this.logId, spec.label, res.minWriteEpoch, this.identity.publicKeyHex)
-          if (!lb) {
-            rejected.push({ factId: item.factId, code: 'MEMBER_REMOVED_NO_KEY', reason: `No lockbox for epoch ${res.minWriteEpoch}` })
-            done.add(item)
-            continue
-          }
-          const newKey = await this.#openLockbox(lb, spec.label, res.minWriteEpoch)
-          const retry = await this.host.submitEntry(this.logId, {
-            domain,
-            encryptedEnvelope: await this.#wrapFactForEpoch(item, spec.label, res.minWriteEpoch, newKey),
-          })
-          if (retry.ok) {
-            pushedCount += 1
-            done.add(item)
-            rewrappedCount += 1
-            this.#rewrappedTotal += 1
-            this.#recordSettledCommand(domain, item.fact, retry.statement, item.factId, retry.entry.position)
-          } else {
-            rejected.push({ factId: item.factId, code: retry.code })
-          }
+        } catch (err) {
+          // A failed request leaves this domain's remaining items queued, in order; other domains
+          // and the pull below still run (a write that cannot go out never stops reading)
+          rejected.push({ factId: `domain:${domain}`, code: submitErrorCode(err), reason: errorMessage(err) })
         }
       }
-    }
     } finally {
       this.#pendingOutbox.unshift(...taken.filter(item => !done.has(item)))
       for (const item of done) this.#store?.deleteOutbox(item.factId)
     }
+    for (const domain of refusedDomains) await this.#rebuildDomainEngine(domain)
 
     // 2. The authority first (commands fold under the authority heights they link), then every domain
     await this.#pullAuthority()
@@ -5730,6 +5826,23 @@ export class LogSession {
     return seed
   }
 
+  /** Why the service refused this device's write `factId` for good, if it did. */
+  refusalOf(factId: string): { readonly domain: string; readonly code: string; readonly reason?: string } | undefined {
+    return this.#refusedWrites.get(factId)
+  }
+
+  readonly #refusedWrites = new Map<string, { readonly domain: string; readonly code: string; readonly reason?: string }>()
+
+  /** Settled entries this session skipped because they could not be read, newest last (bounded). */
+  invalidEntries(): readonly InvalidLogEntry[] {
+    return this.#invalidEntries.slice()
+  }
+
+  #noteInvalidEntry(domain: string, entry: StoredLogEntry, reason: string): void {
+    this.#invalidEntries.push({ domain, position: entry.position, statementHeight: entry.statementHeight, reason })
+    if (this.#invalidEntries.length > MAX_INVALID_ENTRY_DIAGNOSTICS) this.#invalidEntries.shift()
+  }
+
   async #ingestStoredEntry(
     domain: string,
     entry: StoredLogEntry,
@@ -5744,20 +5857,21 @@ export class LogSession {
     } else if (entry.encryptedEnvelope !== undefined) {
       const env = entry.encryptedEnvelope
       if (!targetMatchesLog(env.target, this.logId)) return 'invalid'
-      let keyInfo = this.getGroupKey(env.label, env.epoch)
-      if (!keyInfo && this.host) {
-        const lb = await this.host.fetchLockbox(this.logId, env.label, env.epoch, this.identity.publicKeyHex)
-        if (lb) {
-          const opened = await this.#openLockbox(lb, env.label, env.epoch)
-          keyInfo = { epoch: env.epoch, key: opened }
-        }
-      }
+      const key = await this.#obtainGroupKey(env.label, env.epoch)
       // No key for it yet: the caller keeps its place and reads it again once a key arrives
-      if (!keyInfo) return 'locked'
-      fact = await decryptFactFromGroup(env, keyInfo.key)
+      if (key === null) return 'locked'
+      try {
+        fact = await decryptFactFromGroup(env, key)
+      } catch (err) {
+        // Holding the epoch key and still failing means the entry itself is bad (junk ciphertext, a
+        // forged inner fact): skip it, so one writer cannot stop every reader at this position
+        this.#noteInvalidEntry(domain, entry, errorMessage(err))
+        return 'invalid'
+      }
     }
     if (!fact) return 'invalid'
-    const factId = entry.publicFact !== undefined && entry.factId ? entry.factId : computeFactId(fact)
+    // Always the id this device computes: a host-supplied id could overwrite another known fact
+    const factId = computeFactId(fact)
     const isNew = !known.has(factId)
     known.set(factId, fact)
     if (isNew) this.#store?.putFact(domain, factId, fact)
@@ -6110,9 +6224,8 @@ export class LogSession {
       if (notice.layer === 1) {
         if (notice.kind === 'epoch_rotation' && notice.newEpoch !== undefined) {
           // Wake up, sync new epoch key, and re-register opaque tags for the new epoch!
-          const lb = await this.host.fetchLockbox(this.logId, notice.group, notice.newEpoch, this.identity.publicKeyHex)
-          if (lb) {
-            const newKey = await this.#openLockbox(lb, notice.group, notice.newEpoch)
+          const newKey = await this.#obtainGroupKey(notice.group, notice.newEpoch)
+          if (newKey !== null) {
             const subMeta = this.#subscriptionsByGroup.get(notice.group)
             if (subMeta && this.trustAxes.metadata !== 'hardened') {
               const notifyKey = deriveNotifyKey(newKey, notice.group, notice.newEpoch)
@@ -6143,16 +6256,14 @@ export class LogSession {
       let header: OuterNoticeHeader | undefined
       if (entry.encryptedEnvelope !== undefined) {
         header = entry.encryptedEnvelope.outerNoticeHeader
-        let keyInfo = this.getGroupKey(notice.group, notice.epoch)
-        if (!keyInfo) {
-          const lb = await this.host.fetchLockbox(this.logId, notice.group, notice.epoch, this.identity.publicKeyHex)
-          if (lb) {
-            const k = await this.#openLockbox(lb, notice.group, notice.epoch)
-            keyInfo = { epoch: notice.epoch, key: k }
+        const key = await this.#obtainGroupKey(notice.group, notice.epoch)
+        if (key !== null) {
+          try {
+            fact = await decryptFactFromGroup(entry.encryptedEnvelope, key)
+          } catch {
+            // A notice pointing at an unreadable entry is skipped, not fatal to the rest of the batch
+            fact = null
           }
-        }
-        if (keyInfo) {
-          fact = await decryptFactFromGroup(entry.encryptedEnvelope, keyInfo.key)
         }
       } else if (entry.publicFact !== undefined) {
         fact = entry.publicFact

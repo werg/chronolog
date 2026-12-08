@@ -54,9 +54,19 @@ export class LogSessionStore {
     this.#prefix = `ls/${logId}/`
   }
 
+  /**
+   * Writes go in order; after one fails, none of the later ones run, so what is on disk is always
+   * a prefix of what the session wrote (a cursor never lands past a fact that was not stored).
+   * Every later `flush()` rejects with that first failure: the session reopens from the store.
+   */
   #write(op: () => Promise<void>): void {
-    this.#chain = this.#chain.then(op).catch((err: unknown) => {
-      this.#failure ??= err
+    this.#chain = this.#chain.then(async () => {
+      if (this.#failure !== null) return
+      try {
+        await op()
+      } catch (err) {
+        this.#failure = err
+      }
     })
   }
 
@@ -76,7 +86,6 @@ export class LogSessionStore {
     await this.#chain
     if (this.#failure !== null) {
       const err = this.#failure
-      this.#failure = null
       throw err instanceof Error ? err : new Error('LOG_SESSION_STORE_WRITE_FAILED', { cause: err })
     }
   }
@@ -88,6 +97,11 @@ export class LogSessionStore {
   putFact(domain: string, factId: string, fact: SignedFact): void {
     // Facts keep their exact signed encoding
     this.#put(`f/${seg(domain)}/${factId}`, encodeSignedFact(fact))
+  }
+
+  /** Forget a fact (one the service refused for good). */
+  deleteFact(domain: string, factId: string): void {
+    this.#del(`f/${seg(domain)}/${factId}`)
   }
 
   putSettlement(domain: string, factId: string, settlement: StoredSettlement): void {
