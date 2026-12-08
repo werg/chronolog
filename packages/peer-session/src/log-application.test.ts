@@ -527,6 +527,10 @@ describe('joining a log', () => {
     await bx.join({ inviteToken: invite.token })
     expect(bx.isReader()).toBe(true)
     expect(bx.isWriter()).toBe(false)
+    // Joining again with it (a retry whose first answer was lost) is fine, and spends nothing
+    await bx.join({ inviteToken: invite.token })
+    await a.sync()
+    expect(a.invites()).toMatchObject([{ inviteId: invite.inviteId, uses: 1 }])
     // Its one use is spent
     const by = await open(y)
     await expect(by.join({ inviteToken: invite.token })).rejects.toThrow('AUTHORITY_INVITE_EXHAUSTED')

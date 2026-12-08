@@ -1096,6 +1096,8 @@ export interface InviteRegister {
   readonly expiresAtMs: number
   readonly uses: number
   readonly revoked: boolean
+  /** Devices that redeemed it: redeeming again (a retried join) is a no-op, never a second use. */
+  readonly redeemers: readonly string[]
 }
 
 export class AuthorityRegisters {
@@ -1674,7 +1676,7 @@ export function applyAuthorityFact(
         if (!has(need)) return reject('AUTHORITY_UNAUTHORIZED', `inviting a ${a.role} needs ${need}`)
         const id = inviteIdOf(a.publicKeyHex)
         if (next.invites.has(id)) return reject('AUTHORITY_MALFORMED', 'this invite key is already used')
-        next.invites.set(id, { publicKeyHex: a.publicKeyHex, role: a.role, maxUses: a.maxUses, expiresAtMs: a.expiresAtMs, uses: 0, revoked: false })
+        next.invites.set(id, { publicKeyHex: a.publicKeyHex, role: a.role, maxUses: a.maxUses, expiresAtMs: a.expiresAtMs, uses: 0, revoked: false, redeemers: [] })
         break
       }
       case 'revoke_invite': {
@@ -1687,6 +1689,8 @@ export function applyAuthorityFact(
       case 'redeem': {
         const inv = next.invites.get(a.inviteId)
         if (inv === undefined || inv.revoked) return reject('AUTHORITY_INVITE_INVALID', 'no such invite, or it was withdrawn')
+        // A device that redeemed it already (a join retried after its answer was lost) is in
+        if (inv.redeemers.includes(author) && !next.revoked.has(author)) break
         if (nowMs > inv.expiresAtMs) return reject('AUTHORITY_INVITE_EXPIRED', 'the invite expired')
         if (inv.uses >= inv.maxUses) return reject('AUTHORITY_INVITE_EXHAUSTED', 'the invite has no uses left')
         if (next.revoked.has(author)) return reject('AUTHORITY_UNAUTHORIZED', 'this device was removed; an admin re-admits it')
@@ -1697,7 +1701,7 @@ export function applyAuthorityFact(
           valid = false
         }
         if (!valid) return reject('AUTHORITY_INVITE_INVALID', 'the invite signature does not cover this device and log')
-        next.invites.set(a.inviteId, { ...inv, uses: inv.uses + 1 })
+        next.invites.set(a.inviteId, { ...inv, uses: inv.uses + 1, redeemers: [...inv.redeemers, author] })
         // An existing stronger role stays
         if (!next.roles.has(author)) next.roles.set(author, inv.role)
         break
