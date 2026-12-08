@@ -158,4 +158,47 @@ describe('MerklePageFile (Phase 1 storage foundation)', () => {
     expect(() => publicOnlyCas.getSync(privHash, 'private')).toThrow('CAS_READ_PARTITION_FORBIDDEN')
     expect(() => publicOnlyCas.putSync(new Uint8Array([2]), [], 'private')).toThrow('CAS_WRITE_PARTITION_FORBIDDEN')
   })
+
+  it('shrinks a huge sparse file in time proportional to its tree depth, not its size', () => {
+    const cas = makeCas()
+    const file = new MerklePageFile({ dbRoot: null, cas, partition: 'public', onMissingCas: throwMissing })
+    file.writeFrom(0, utf8('head'))
+    file.truncate(2 ** 47)
+    file.writeFrom(2 ** 47 - 4, utf8('tail'))
+    const big = file.commit()
+    const started = Date.now()
+    const reopened = new MerklePageFile({ dbRoot: big, cas, partition: 'public', onMissingCas: throwMissing })
+    reopened.truncate(2 * MERKLE_PAGE_SIZE)
+    reopened.truncate(0)
+    reopened.truncate(2 ** 40)
+    reopened.truncate(MERKLE_PAGE_SIZE)
+    reopened.commit()
+    expect(Date.now() - started).toBeLessThan(2_000)
+  })
+
+  it('commits a truncated file to the same root as the same bytes written fresh', () => {
+    const cas = makeCas()
+    const pages = (n: number, fill: number) => new Uint8Array(n * MERKLE_PAGE_SIZE).fill(fill)
+    const file = new MerklePageFile({ dbRoot: null, cas, partition: 'public', onMissingCas: throwMissing })
+    file.writeFrom(0, pages(70, 1))
+    const base = file.commit()
+    const edited = new MerklePageFile({ dbRoot: base, cas, partition: 'public', onMissingCas: throwMissing })
+    edited.truncate(65 * MERKLE_PAGE_SIZE + 10)
+    edited.truncate(3 * MERKLE_PAGE_SIZE)
+    // Re-extending reads zeros, never the cut base pages
+    edited.truncate(66 * MERKLE_PAGE_SIZE)
+    expect(edited.readRange(4 * MERKLE_PAGE_SIZE, 4)).toEqual(new Uint8Array(4))
+    edited.writeFrom(65 * MERKLE_PAGE_SIZE, pages(1, 2))
+    const fresh = new MerklePageFile({ dbRoot: null, cas, partition: 'public', onMissingCas: throwMissing })
+    fresh.writeFrom(0, pages(3, 1))
+    fresh.truncate(65 * MERKLE_PAGE_SIZE)
+    fresh.writeFrom(65 * MERKLE_PAGE_SIZE, pages(1, 2))
+    expect(edited.commit()).toBe(fresh.commit())
+  })
+
+  it('refuses to diff a root it does not hold instead of calling it empty', () => {
+    const cas = makeCas()
+    expect(() => diffMerklePageRoots(cas, 'a'.repeat(64), 'a'.repeat(64))).toThrow('MERKLE_PAGE_MISSING_ROOT')
+  })
 })
+

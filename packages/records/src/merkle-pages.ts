@@ -113,6 +113,8 @@ export class MerklePageFile {
   #baseTreeRoot: string | null = null
   #baseDepth = 0
   #baseByteLength = 0
+  /** Base pages below this index still hold base content; a truncate lowers it, a commit resets it. */
+  #baseLivePages = 0
   #byteLength = 0
   #dirtyPages = new Map<number, Uint8Array | null>()
   #cleanPageCache = new Map<number, Uint8Array>()
@@ -144,6 +146,7 @@ export class MerklePageFile {
       this.#baseTreeRoot = manifest.treeRoot
       this.#baseDepth = manifest.depth
       this.#baseByteLength = manifest.byteLength
+      this.#baseLivePages = Math.ceil(manifest.byteLength / manifest.pageSize)
       this.#byteLength = manifest.byteLength
     } else {
       this.#pageSize = options.pageSize ?? MERKLE_PAGE_SIZE
@@ -184,6 +187,7 @@ export class MerklePageFile {
     copy.#baseTreeRoot = this.#baseTreeRoot
     copy.#baseDepth = this.#baseDepth
     copy.#baseByteLength = this.#baseByteLength
+    copy.#baseLivePages = this.#baseLivePages
     copy.#byteLength = this.#byteLength
     copy.#mutated = this.#mutated
     for (const [idx, page] of this.#dirtyPages) {
@@ -212,14 +216,13 @@ export class MerklePageFile {
   }
 
   #readCleanPage(pageIndex: number): Uint8Array {
+    if (this.#baseTreeRoot === null || pageIndex >= this.#baseLivePages) {
+      return new Uint8Array(this.#pageSize)
+    }
     const cached = this.#cleanPageCache.get(pageIndex)
     if (cached !== undefined) {
       this.#cacheCleanPage(pageIndex, cached)
       return cached
-    }
-    const basePages = Math.ceil(this.#baseByteLength / this.#pageSize)
-    if (this.#baseTreeRoot === null || pageIndex >= basePages) {
-      return new Uint8Array(this.#pageSize)
     }
     let currentHash: string | null = this.#baseTreeRoot
     let parentHash: string | undefined
@@ -333,15 +336,13 @@ export class MerklePageFile {
   truncate(newSize: number): void {
     assertNonNegativeSafeInt(newSize, 'MERKLE_PAGE_INVALID_SIZE')
     this.#mutated = true
-    const oldPages = Math.ceil(this.#byteLength / this.#pageSize)
-    const basePages = Math.ceil(this.#baseByteLength / this.#pageSize)
     const newPages = Math.ceil(newSize / this.#pageSize)
     const prevByteLength = this.#byteLength
     this.#byteLength = newSize
 
-    // When shrinking, zero-out partial tail bytes of the new final page and explicitly mark
-    // every page in [newPages, max(oldPages, basePages)) as null so previously committed
-    // base leaves are deleted even across consecutive uncommitted truncations.
+    // When shrinking, zero the partial tail of the new final page, drop dirty pages past it, and
+    // lower the base watermark: base pages past it read as holes and commit prunes them in
+    // O(tree depth). The work never depends on how far the file reached (it may be sparse and huge).
     if (newSize < prevByteLength) {
       const tailOffset = newSize % this.#pageSize
       if (tailOffset !== 0 && newPages > 0) {
@@ -356,14 +357,38 @@ export class MerklePageFile {
         }
         lastPage.fill(0, tailOffset)
       }
-      const clearThrough = Math.max(oldPages, basePages)
       for (const p of [...this.#dirtyPages.keys()]) {
-        if (p >= clearThrough) this.#dirtyPages.delete(p)
+        if (p >= newPages) this.#dirtyPages.delete(p)
       }
-      for (let p = newPages; p < clearThrough; p++) {
-        this.#dirtyPages.set(p, null)
-      }
+      this.#baseLivePages = Math.min(this.#baseLivePages, newPages)
     }
+  }
+
+  /** `hash` (a subtree of `depth` levels over pages from `baseIndex`) without its pages at or past `cut`. */
+  #pruneFrom(hash: string | null, depth: number, baseIndex: number, cut: number): string | null {
+    if (hash === null || cut <= baseIndex) return null
+    if (depth === 0 || baseIndex + MERKLE_FANOUT ** depth <= cut) return hash
+    const node = this.#getNode(hash)
+    if (node.bytes.byteLength !== INTERIOR_NODE_BYTES) throw new Error('MERKLE_PAGE_INTERIOR_CORRUPT')
+    const buf = node.bytes.slice()
+    const stride = MERKLE_FANOUT ** (depth - 1)
+    let changed = false
+    const links: string[] = []
+    for (let slot = 0; slot < MERKLE_FANOUT; slot++) {
+      const childSlice = buf.subarray(slot * HASH_BYTES, (slot + 1) * HASH_BYTES)
+      const childHex = bytesToHex(childSlice)
+      if (childHex === ZERO_HASH) continue
+      const next = this.#pruneFrom(childHex, depth - 1, baseIndex + slot * stride, cut)
+      if (next !== childHex) {
+        changed = true
+        if (next === null) childSlice.fill(0)
+        else childSlice.set(hexToBytes(next))
+      }
+      if (next !== null) links.push(next)
+    }
+    if (!changed) return hash
+    if (links.length === 0) return null
+    return this.#cas.putSync(buf, links, this.#writePartition)
   }
 
   /** Commit all dirty pages into CAS and return the new 32-byte manifest root hash. */
@@ -384,6 +409,7 @@ export class MerklePageFile {
       this.#baseTreeRoot = null
       this.#baseDepth = 0
       this.#baseByteLength = 0
+      this.#baseLivePages = 0
       this.#dirtyPages.clear()
       this.#cleanPageCache.clear()
       this.#mutated = false
@@ -410,6 +436,9 @@ export class MerklePageFile {
       startTreeRoot = first === ZERO_HASH ? null : first
       curDepth--
     }
+
+    // Base pages a truncate cut off become holes
+    startTreeRoot = this.#pruneFrom(startTreeRoot, targetDepth, 0, this.#baseLivePages)
 
     // Build leaf hash map for dirty pages within the target tree capacity
     const treeCapacity = MERKLE_FANOUT ** targetDepth
@@ -493,6 +522,7 @@ export class MerklePageFile {
     this.#baseTreeRoot = nextTreeRoot
     this.#baseDepth = targetDepth
     this.#baseByteLength = this.#byteLength
+    this.#baseLivePages = pageCount
     this.#dirtyPages.clear()
     this.#cleanPageCache.clear()
     this.#mutated = false
@@ -525,7 +555,9 @@ export function diffMerklePageRoots(
     let byteLength = 0
     if (baseRoot !== null) {
       const node = cas.getSync(baseRoot, partition)
-      if (node !== null) byteLength = parseManifest(node.bytes).byteLength
+      // Never a guess from what this replica happens to hold: the caller fetches the node and retries
+      if (node === null) throw new Error(`MERKLE_PAGE_MISSING_ROOT:${baseRoot}`)
+      byteLength = parseManifest(node.bytes).byteLength
     }
     return {
       baseRoot,
