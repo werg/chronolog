@@ -278,6 +278,22 @@ export * from './log-programs.js'
 export * from './log-authority-view.js'
 export * from './log-session-store.js'
 export * from './log-application.js'
+export * from './live-runtime.js'
+export {
+  createLogApplicationEffects,
+  isVerifiedEffectRelease,
+  type EffectReleaseResult,
+  type VerifiedEffectRelease,
+} from './effect-release.js'
+export {
+  createEffectDeliverySupervisor,
+  type EffectDeliveryRecord,
+  type EffectDispatchRequest,
+  type EffectLookup,
+  type EffectReceipt,
+  type EffectSink,
+  type EffectSinkContract,
+} from './effect-delivery.js'
 export * from './datalog-authority.js'
 export * from './negentropy-index.js'
 export * from '@chronolog/derivations'

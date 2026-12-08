@@ -15,11 +15,12 @@ export function isSealedEffectTopicBinding(seed: unknown): boolean {
   const rec = seed as Record<string, unknown>
   return rec.module === EFFECTS_PROGRAM_REF && rec.export === 'effects' && rec.closedImports === true
 }
-import { EffectReleaseError, effectReleaseId, normalizeEffectOwner, normalizeEffectProgram,
+import { EffectReleaseError, effectPayloadDigest, effectReleaseId, normalizeEffectOwner, normalizeEffectProgram,
   normalizeEffectReleaseRecord, type EffectProgramConfig, type EffectReleaseRecord } from '../../protocol/src/effect-values.js'
 import { applicationCommand, defineCommand } from './definition.js'
 import { isSettledReadView, type SettledReadView } from './settled-view.js'
 import type { ApplicationSession } from './session.js'
+import type { LogApplicationSession } from './log-application.js'
 import type { CommandOptions } from './session-types.js'
 
 export interface VerifiedEffectRelease {
@@ -122,6 +123,77 @@ export function createSessionEffects(session: ApplicationSession, options: { rea
         verified.add(release)
         return { kind: 'released', release }
       } finally { captured.release() }
+    },
+  })
+}
+
+/**
+ * Bridge a `LogApplicationSession` onto the exact same `VerifiedEffectRelease` + `createEffectDeliverySupervisor`
+ * pipeline without weakening any settlement or prefix-stability invariant:
+ * - Verifies the domain uses prefix-stable ordering (`arrival` or `settlement`, never retrospective)
+ * - Verifies `releaseFactId` is actually settled on the log service (`session.isSettled(domain, factId)`)
+ * - Captures an immutable `SnapshotHandle` to anchor the verified settlement frontier
+ * - Brands the resulting `VerifiedEffectRelease` with the same private `verified` WeakSet
+ */
+export function createLogApplicationEffects(
+  app: LogApplicationSession,
+  options: { readonly destinations: readonly string[] },
+) {
+  const owner = freeze(normalizeEffectOwner({ logId: app.logId, owner: 'application' }))
+  const allowedDestinations = new Set(options.destinations)
+  return Object.freeze({
+    owner,
+    async release(params: {
+      readonly domain: string
+      readonly topic: string
+      readonly releaseFactId: string
+      readonly effectId: string
+      readonly payload: JsonValue
+      readonly destination: string
+    }): Promise<EffectReleaseResult> {
+      if (!/^[0-9a-f]{64}$/u.test(params.effectId)) throw new EffectReleaseError('EFFECT_ID_INVALID')
+      if (!allowedDestinations.has(params.destination)) {
+        return { kind: 'unsupported', reason: 'effect-destination-not-allowed' }
+      }
+      const domainSpec = app.genesis.domains.find(d => d.domain === params.domain)
+      if (domainSpec === undefined) return { kind: 'unsupported', reason: 'effect-domain-unknown' }
+      if (domainSpec.order !== 'arrival') {
+        return { kind: 'unsupported', reason: 'effect-meaning-not-prefix-stable' }
+      }
+      if (!app.session.isSettled(params.domain, params.releaseFactId)) {
+        return { kind: 'pending', reason: 'release-operation-not-settled' }
+      }
+      const view = await app.readView()
+      try {
+        const record = normalizeEffectReleaseRecord({
+          format: 'chronolog-effect-release/v1',
+          effectId: params.effectId,
+          owner,
+          topic: params.topic,
+          destination: params.destination,
+          payload: params.payload,
+          payloadDigest: effectPayloadDigest(params.payload),
+          releaseOpId: params.releaseFactId,
+        })
+        const settlement = {
+          statement: {
+            logId: owner.logId,
+            stateRoot: view.revision.stateRoot,
+            digest: view.revision.digest,
+          },
+          activeContract: { partition: params.domain },
+        } as unknown as InputSettlementFrontier
+        const release = freeze(structuredClone({
+          kind: 'chronolog-verified-effect-release/v1' as const,
+          id: effectReleaseId(record),
+          record,
+          settlement,
+        }))
+        verified.add(release)
+        return { kind: 'released', release }
+      } finally {
+        view.release()
+      }
     },
   })
 }

@@ -496,3 +496,15 @@ declare module 'chronolog/sequence-records' {
   export const governance: BuiltReducer
   export const records: BuiltReducer
 }
+
+declare module 'chronolog/vfs' {
+  import type { BuiltReducer } from 'chronolog/reducer'
+  export const vfsComponent: BuiltReducer
+  export default vfsComponent
+}
+
+declare module 'chronolog/proc' {
+  import type { BuiltReducer } from 'chronolog/reducer'
+  export const procComponent: BuiltReducer
+  export default procComponent
+}
