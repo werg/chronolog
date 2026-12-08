@@ -1500,7 +1500,7 @@ export class LogApplicationSession {
    * Built-in source-settled effects facade (`createLogApplicationEffects`), gated by prefix-stable
    * domain settlement and explicit destination allowlists.
    */
-  effects(options: { readonly destinations: readonly string[] }) {
+  effects(options: { readonly destinations: readonly string[] }): ReturnType<typeof createLogApplicationEffects> {
     return createLogApplicationEffects(this, options)
   }
 
@@ -1512,7 +1512,7 @@ export class LogApplicationSession {
     readonly sink: EffectSink
     readonly dispatchTimeoutMs?: number
     readonly now?: () => number
-  }) {
+  }): ReturnType<typeof createEffectDeliverySupervisor> {
     return createEffectDeliverySupervisor({
       store: this.#store,
       owner: { logId: this.logId, owner: 'application' },
