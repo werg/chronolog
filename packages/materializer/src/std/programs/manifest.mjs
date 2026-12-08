@@ -35,7 +35,7 @@ export const STANDARD_PROGRAMS = [
   { name: 'chronolog/ledger', file: 'ledger.mjs', builtins: [] },
   { name: 'chronolog/workflow', file: 'workflow.mjs', builtins: [] },
   { name: 'chronolog/fs', file: 'fs.mjs', builtins: ['chronolog:cas'] },
-  { name: 'chronolog/vfs', file: 'vfs.mjs', builtins: ['chronolog:pages', 'chronolog:cas', 'chronolog:crypto'] },
+  { name: 'chronolog/vfs', file: 'vfs.mjs', builtins: ['chronolog:pages', 'chronolog:prolly', 'chronolog:cas', 'chronolog:crypto'] },
   { name: 'chronolog/proc', file: 'proc.mjs', builtins: ['chronolog:pages', 'chronolog:crypto'] },
   { name: 'chronolog/source', file: 'source.mjs', builtins: ['chronolog:sqlite'] },
   { name: 'chronolog/mounts', file: 'mounts.mjs', builtins: ['chronolog:crypto'] },

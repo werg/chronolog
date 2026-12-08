@@ -247,6 +247,7 @@ export class DomainFoldEngine {
   readonly topics: ReadonlySet<string>
   readonly #programs = new Map<string, DomainProgram>()
   readonly #bindings = new Map<string, string>() // topic -> programHash
+  readonly #prefixBindings = new Map<string, string>() // topicPrefix -> default programHash for dynamic topics
   readonly #state = new Map<string, unknown>()   // topic -> current topic state
   readonly #outcomes = new Map<string, CommandOutcomeRecord>() // `${factId}:${partIdx}` -> outcome
   readonly #effects: DomainEffect[] = []
@@ -282,6 +283,33 @@ export class DomainFoldEngine {
     if (!this.topics.has(topic)) (this.topics as Set<string>).add(topic)
     this.#bindings.set(topic, programHash)
     this.#state.set(topic, structuredClone(initialState))
+  }
+
+  /**
+   * Authorize dynamic topic instantiation under `prefix` (e.g. `proc/` for spawned processes).
+   * When a command targets an unbound topic matching the longest registered prefix, the kernel
+   * verifies `authority.can(author, 'bind', topic)` and atomically binds + initializes the topic
+   * inside the same staged transaction (rolling back cleanly if any part of the fact fails).
+   */
+  bindPrefix(prefix: string, programHash: string): void {
+    if (!prefix) throw new Error('Prefix binding must be non-empty')
+    this.#prefixBindings.set(prefix, programHash)
+  }
+
+  listPrefixBindings(): ReadonlyMap<string, string> {
+    return this.#prefixBindings
+  }
+
+  resolvePrefixBinding(topic: string): string | undefined {
+    let bestPrefix = ''
+    let bestProgram: string | undefined
+    for (const [prefix, programHash] of this.#prefixBindings) {
+      if (topic.startsWith(prefix) && prefix.length > bestPrefix.length) {
+        bestPrefix = prefix
+        bestProgram = programHash
+      }
+    }
+    return bestProgram
   }
 
   addPathSeal(seal: PathSealRule): void {
@@ -395,6 +423,7 @@ export class DomainFoldEngine {
       // rolls back earlier parts atomically (zero partial state, binding, or effect commits).
       const stagedState = new Map<string, unknown>()
       const stagedBindings = new Map<string, string>()
+      const stagedDynamicTopics = new Set<string>()
       const stagedEffects: DomainEffect[] = []
       const stagedOutcomes: CommandOutcomeRecord[] = []
       const deferredFeeCharges: Array<{
@@ -426,18 +455,38 @@ export class DomainFoldEngine {
           continue
         }
 
-        if (!this.topics.has(part.topic)) {
-          stagedOutcomes.push({
-            factId,
-            partIndex,
-            topic: part.topic,
-            status: 'rejected',
-            reason: `UNKNOWN_TOPIC_IN_DOMAIN:${part.topic}`,
-            usage: ZERO_USAGE,
-            totalFuel: 0,
-          })
-          factFailed = true
-          continue
+        if (!this.topics.has(part.topic) && !stagedDynamicTopics.has(part.topic)) {
+          const matchedProgram = this.resolvePrefixBinding(part.topic)
+          if (matchedProgram !== undefined) {
+            if (!params.authority.can(authorHex, 'bind', part.topic, params.authorityPosition)) {
+              stagedOutcomes.push({
+                factId,
+                partIndex,
+                topic: part.topic,
+                status: 'rejected',
+                reason: `UNAUTHORIZED_DYNAMIC_TOPIC_BIND:${part.topic}`,
+                usage: ZERO_USAGE,
+                totalFuel: 0,
+              })
+              factFailed = true
+              continue
+            }
+            stagedDynamicTopics.add(part.topic)
+            stagedBindings.set(part.topic, matchedProgram)
+            stagedState.set(part.topic, {})
+          } else {
+            stagedOutcomes.push({
+              factId,
+              partIndex,
+              topic: part.topic,
+              status: 'rejected',
+              reason: `UNKNOWN_TOPIC_IN_DOMAIN:${part.topic}`,
+              usage: ZERO_USAGE,
+              totalFuel: 0,
+            })
+            factFailed = true
+            continue
+          }
         }
 
         // Resolve fuel budget from Datalog authority (§6.5)
@@ -640,7 +689,8 @@ export class DomainFoldEngine {
       }
 
       if (!factFailed) {
-        // Commit all staged topic states, bindings, and emitted effects atomically
+        // Commit all staged dynamic topics, topic states, bindings, and emitted effects atomically
+        for (const t of stagedDynamicTopics) (this.topics as Set<string>).add(t)
         for (const [t, nextVal] of stagedState) this.#state.set(t, nextVal)
         for (const [t, nextHash] of stagedBindings) this.#bindings.set(t, nextHash)
         for (const eff of stagedEffects) this.#effects.push(eff)
@@ -707,6 +757,7 @@ export class DomainFoldEngine {
     })
     for (const [hash, prog] of this.#programs) copy.#programs.set(hash, prog)
     for (const [topic, hash] of this.#bindings) copy.#bindings.set(topic, hash)
+    for (const [prefix, hash] of this.#prefixBindings) copy.#prefixBindings.set(prefix, hash)
     for (const [topic, state] of this.#state) copy.#state.set(topic, this.#feePolicy !== null ? structuredClone(state) : state)
     for (const [key, outcome] of this.#outcomes) copy.#outcomes.set(key, outcome)
     copy.#effects.push(...this.#effects)
@@ -736,6 +787,9 @@ export class DomainFoldEngine {
       ...(this.#verificationMaxFuel !== undefined ? { verificationMaxFuel: this.#verificationMaxFuel } : {}),
     })
     for (const [, prog] of this.#programs.entries()) child.registerProgram(prog)
+    if (!(typeof options.scope === 'object' && 'topic' in options.scope)) {
+      for (const [prefix, hash] of this.#prefixBindings) child.bindPrefix(prefix, hash)
+    }
     for (const t of selectedTopics) {
       const b = this.#bindings.get(t)
       if (b !== undefined) child.bindInitial(t, b, this.#state.get(t))

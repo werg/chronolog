@@ -832,6 +832,107 @@ export async function runWasiProcess(options: WasiProcessOptions): Promise<WasiP
       fds.delete(fd)
       return ERRNO_SUCCESS
     },
+    fd_pread(fd: number, iovsPtr: number, iovsLen: number, offset: bigint, nreadPtr: number): number {
+      const entry = fds.get(fd)
+      if (entry === undefined || entry.kind === 'preopen') return ERRNO_BADF
+      const dv = memView(); const u8 = memU8()
+      const data = dataOf(entry)
+      let pos = Number(offset)
+      let total = 0
+      for (let i = 0; i < iovsLen; i++) {
+        const ptr = dv.getUint32(iovsPtr + i * 8, true)
+        const len = dv.getUint32(iovsPtr + i * 8 + 4, true)
+        const avail = Math.max(0, data.byteLength - pos)
+        const toRead = Math.min(len, avail)
+        if (toRead > 0) {
+          u8.set(data.subarray(pos, pos + toRead), ptr)
+          pos += toRead
+          total += toRead
+        }
+      }
+      fuel.chargeResource('casBytes', total, hostBytesFuel(total))
+      dv.setUint32(nreadPtr, total, true)
+      return ERRNO_SUCCESS
+    },
+    fd_pwrite(fd: number, iovsPtr: number, iovsLen: number, offset: bigint, nwrittenPtr: number): number {
+      const entry = fds.get(fd)
+      if (entry === undefined || entry.kind !== 'file') return ERRNO_BADF
+      if (!entry.writable) return ERRNO_ROFS
+      const dv = memView(); const u8 = memU8()
+      let pos = Number(offset)
+      let total = 0
+      for (let i = 0; i < iovsLen; i++) {
+        const ptr = dv.getUint32(iovsPtr + i * 8, true)
+        const len = dv.getUint32(iovsPtr + i * 8 + 4, true)
+        const slice = u8.slice(ptr, ptr + len)
+        const current = dataOf(entry)
+        const end = pos + slice.length
+        const data = end > current.length ? new Uint8Array(end) : current
+        if (data !== current) data.set(current)
+        data.set(slice, pos)
+        vfs.set(entry.path, data)
+        pos = end
+        total += slice.length
+      }
+      fuel.chargeResource('casBytes', total, hostBytesFuel(total))
+      dv.setUint32(nwrittenPtr, total, true)
+      return ERRNO_SUCCESS
+    },
+    fd_filestat_set_size(fd: number, size: bigint): number {
+      const entry = fds.get(fd)
+      if (entry === undefined || entry.kind !== 'file') return ERRNO_BADF
+      if (!entry.writable) return ERRNO_ROFS
+      const nextLen = Number(size)
+      if (nextLen < 0) return ERRNO_INVAL
+      const cur = dataOf(entry)
+      const next = new Uint8Array(nextLen)
+      next.set(cur.subarray(0, Math.min(cur.byteLength, nextLen)))
+      vfs.set(entry.path, next)
+      return ERRNO_SUCCESS
+    },
+    fd_readdir(fd: number, bufPtr: number, bufLen: number, cookie: bigint, bufUsedPtr: number): number {
+      const entry = fds.get(fd)
+      if (entry === undefined || entry.kind !== 'preopen') return ERRNO_BADF
+      const prefix = entry.path === '/' ? '' : entry.path.replace(/^\/+|\/+$/gu, '') + '/'
+      const names = [...vfs.keys()]
+        .filter(p => p.startsWith(prefix))
+        .map(p => p.slice(prefix.length))
+        .filter(rel => rel.length > 0 && !rel.includes('/'))
+        .sort()
+      const dv = memView(); const u8 = memU8()
+      let written = 0
+      const startIdx = Number(cookie)
+      for (let i = startIdx; i < names.length; i++) {
+        const nameBytes = utf8(names[i]!)
+        const recLen = 24 + nameBytes.byteLength
+        if (written + recLen > bufLen) break
+        dv.setBigUint64(bufPtr + written, BigInt(i + 1), true)
+        dv.setBigUint64(bufPtr + written + 8, BigInt(i + 1), true)
+        dv.setUint32(bufPtr + written + 16, nameBytes.byteLength, true)
+        dv.setUint8(bufPtr + written + 20, FILETYPE_REGULAR_FILE)
+        u8.set(nameBytes, bufPtr + written + 24)
+        written += recLen
+      }
+      dv.setUint32(bufUsedPtr, written, true)
+      return ERRNO_SUCCESS
+    },
+    path_rename(oldFd: number, oldPathPtr: number, oldPathLen: number, newFd: number, newPathPtr: number, newPathLen: number): number {
+      const d1 = fds.get(oldFd); const d2 = fds.get(newFd)
+      if (d1 === undefined || d1.kind !== 'preopen' || d2 === undefined || d2.kind !== 'preopen') return ERRNO_BADF
+      const u8 = memU8()
+      const p1 = resolvePath(d1.path, new TextDecoder().decode(u8.subarray(oldPathPtr, oldPathPtr + oldPathLen)))
+      const p2 = resolvePath(d2.path, new TextDecoder().decode(u8.subarray(newPathPtr, newPathPtr + newPathLen)))
+      if (p1 === null || p2 === null) return ERRNO_INVAL
+      const data = vfs.get(p1)
+      if (data === undefined) return ERRNO_NOENT
+      vfs.delete(p1)
+      vfs.set(p2, data)
+      return ERRNO_SUCCESS
+    },
+    path_remove_directory(): number { return ERRNO_SUCCESS },
+    fd_advise(): number { return ERRNO_SUCCESS },
+    fd_sync(): number { return ERRNO_SUCCESS },
+    fd_datasync(): number { return ERRNO_SUCCESS },
     path_create_directory(): number { return ERRNO_SUCCESS },
     poll_oneoff(): number { return ERRNO_NOSYS },
   }

@@ -1,6 +1,16 @@
 import { open as openPageFile } from 'chronolog:pages';
+import {
+  createEmpty as prollyEmpty,
+  get as prollyGet,
+  mutate as prollyMutate,
+  range as prollyRange,
+} from 'chronolog:prolly';
 import { sha256 } from 'chronolog:crypto';
 import { componentProgram } from 'chronolog/reducer';
+
+const VFS_FORMAT = 'chronolog-vfs/v2';
+const VFS_PROLLY_DOMAIN = 'chronolog/vfs/dentry/v1';
+const VALID_CONCURRENCY = new Set(['conflict-fork', 'strict-cas', 'append-only', 'lww']);
 
 function hasWriter(ctx, author) {
   const cfg = ctx.config && typeof ctx.config === 'object' ? ctx.config : {};
@@ -34,37 +44,44 @@ function conflictPathFor(path, author, opId) {
   return dir + name + tag;
 }
 
-function normalizeVfs(state) {
-  const s = state && typeof state === 'object' && state.entries && typeof state.entries === 'object'
-    ? {
-      nextIno: Number.isSafeInteger(state.nextIno) && state.nextIno > 1 ? state.nextIno : 2,
-      entries: { ...state.entries },
-    }
-    : {
-      nextIno: 2,
-      entries: {
-        '/': { kind: 'dir', ino: 1, path: '/', mode: 0o755, version: 1, createdAtMs: 0, updatedAtMs: 0 },
-      },
-    };
-  if (!s.entries['/']) {
-    s.entries['/'] = { kind: 'dir', ino: 1, path: '/', mode: 0o755, version: 1, createdAtMs: 0, updatedAtMs: 0 };
-  }
-  return s;
+function getEntry(treeRoot, path) {
+  if (!treeRoot) return null;
+  const raw = prollyGet(treeRoot, path);
+  return raw === null ? null : JSON.parse(raw);
 }
 
-function ensureParents(cur, path, nowMs, author) {
+function normalizeState(state, readOnly) {
+  if (state && typeof state === 'object' && typeof state.treeRoot === 'string' && state.treeRoot.length === 64) {
+    return {
+      format: VFS_FORMAT,
+      treeRoot: state.treeRoot,
+      nextIno: Number.isSafeInteger(state.nextIno) && state.nextIno > 1 ? state.nextIno : 2,
+    };
+  }
+  if (readOnly) {
+    return { format: VFS_FORMAT, treeRoot: null, nextIno: 2 };
+  }
+  const emptyRoot = prollyEmpty({ keyMode: 'order-keyed', domain: VFS_PROLLY_DOMAIN });
+  const rootEntry = { kind: 'dir', ino: 1, path: '/', mode: 0o755, version: 1, createdAtMs: 0, updatedAtMs: 0 };
+  const treeRoot = prollyMutate(emptyRoot, [{ type: 'set', key: '/', value: JSON.stringify(rootEntry) }]);
+  return { format: VFS_FORMAT, treeRoot, nextIno: 2 };
+}
+
+function planEnsureParents(cur, path, nowMs, author, ops) {
   let p = parentPath(path);
   const missing = [];
-  while (p && !cur.entries[p]) {
+  while (p) {
+    const existing = getEntry(cur.treeRoot, p);
+    if (existing) {
+      if (existing.kind !== 'dir') return false;
+      break;
+    }
     missing.push(p);
     p = parentPath(p);
   }
-  if (p && cur.entries[p] && cur.entries[p].kind !== 'dir') {
-    return false;
-  }
   for (let i = missing.length - 1; i >= 0; i--) {
     const dirPath = missing[i];
-    cur.entries[dirPath] = {
+    const entry = {
       kind: 'dir',
       ino: cur.nextIno++,
       path: dirPath,
@@ -75,26 +92,23 @@ function ensureParents(cur, path, nowMs, author) {
       updatedBy: author,
       updatedAtMs: nowMs,
     };
+    ops.push({ type: 'set', key: dirPath, value: JSON.stringify(entry) });
   }
   return true;
 }
 
-/**
- * Verify read-set preconditions (`basedOnReads: { [path]: expectedPageRootOrNullOrVersion }`).
- * If any read dependency changed concurrently, reject with `vfs:stale_read`.
- */
-function checkReadSet(entries, basedOnReads) {
+function checkReadSet(treeRoot, basedOnReads) {
   if (!basedOnReads || typeof basedOnReads !== 'object') return null;
   for (const rawPath of Object.keys(basedOnReads)) {
     const path = normalizePath(rawPath);
     if (!path) return rawPath;
     const expected = basedOnReads[rawPath];
-    const current = entries[path];
+    const current = getEntry(treeRoot, path);
     if (expected === null) {
-      if (current !== undefined) return path;
+      if (current !== null) return path;
       continue;
     }
-    if (!current) return path;
+    if (current === null) return path;
     if (typeof expected === 'string') {
       if (current.pageRoot !== expected && current.opId !== expected) return path;
     } else if (typeof expected === 'number') {
@@ -108,58 +122,66 @@ function checkReadSet(entries, basedOnReads) {
   return null;
 }
 
-const VALID_CONCURRENCY = new Set(['conflict-fork', 'strict-cas', 'append-only', 'lww']);
-
 /**
- * Merkle-paged POSIX Virtual Filesystem Reducer (`chronolog/vfs`).
+ * Unified Prolly-tree + Merkle-paged POSIX Virtual Filesystem Reducer (`chronolog/vfs`).
  *
- * - Sparse binary file contents live in `chronolog:pages` (`MerklePageFile` CAS trees)
- * - Supports explicit per-file concurrency classes (`conflict-fork`, `strict-cas`, `append-only`, `lww`)
- * - Enforces read-set preconditions (`basedOnReads` -> `vfs:stale_read`) and cycle-free moves (`vfs:cycle_detected`)
+ * - Directory metadata lives in an `order-keyed` Prolly tree (`chronolog:prolly`), keeping topic
+ *   state O(1) (~120 bytes) regardless of file count and enabling O(k + log N) prefix `readdir` scans.
+ * - Sparse binary file contents live in `chronolog:pages` (`MerklePageFile`) or external `ref`.
+ * - Backward-compatible with `chronolog/fs` (`list`, `conflicts`, `resolveConflict`, `tree`) and
+ *   projects cleanly to/from `chronolog/source` Git remotes without requiring Linux.
  */
 export const vfsComponent = {
   reduce(state, tx, ctx) {
     if (!hasWriter(ctx, tx.author)) return { ok: false, code: 'writer_required' };
-    const cur = normalizeVfs(state);
+    const cur = normalizeState(state, false);
     const input = tx.payload;
     if (!input || typeof input !== 'object') return { ok: false, code: 'invalid_input' };
     const nowMs = Number(tx.authorTimestampMs || 0);
     const action = typeof input.action === 'string' ? input.action : 'writeRange';
 
-    const stalePath = checkReadSet(cur.entries, input.basedOnReads);
+    const stalePath = checkReadSet(cur.treeRoot, input.basedOnReads);
     if (stalePath !== null) {
       return { ok: false, code: 'vfs:stale_read', detail: stalePath };
     }
 
+    const ops = [];
+
     if (action === 'mkdir') {
       const path = normalizePath(input.path);
       if (!path || path === '/') return { ok: false, code: 'vfs:invalid_path' };
-      if (cur.entries[path]) {
-        if (cur.entries[path].kind !== 'dir') return { ok: false, code: 'vfs:path_is_file' };
+      const existing = getEntry(cur.treeRoot, path);
+      if (existing) {
+        if (existing.kind !== 'dir') return { ok: false, code: 'vfs:path_is_file' };
         return { ok: true, state: cur };
       }
-      if (!ensureParents(cur, path, nowMs, tx.author)) return { ok: false, code: 'vfs:parent_not_dir' };
-      cur.entries[path] = {
-        kind: 'dir',
-        ino: cur.nextIno++,
-        path,
-        mode: Number.isSafeInteger(input.mode) ? input.mode : 0o755,
-        label: typeof input.label === 'string' ? input.label : null,
-        version: 1,
-        createdBy: tx.author,
-        createdAtMs: nowMs,
-        updatedBy: tx.author,
-        updatedAtMs: nowMs,
-      };
-      return { ok: true, state: cur, events: [{ type: 'vfs.mkdir', payload: { path } }] };
+      if (!planEnsureParents(cur, path, nowMs, tx.author, ops)) return { ok: false, code: 'vfs:parent_not_dir' };
+      ops.push({
+        type: 'set',
+        key: path,
+        value: JSON.stringify({
+          kind: 'dir',
+          ino: cur.nextIno++,
+          path,
+          mode: Number.isSafeInteger(input.mode) ? input.mode : 0o755,
+          label: typeof input.label === 'string' ? input.label : null,
+          version: 1,
+          createdBy: tx.author,
+          createdAtMs: nowMs,
+          updatedBy: tx.author,
+          updatedAtMs: nowMs,
+        }),
+      });
+      cur.treeRoot = prollyMutate(cur.treeRoot, ops);
+      return { ok: true, state: cur, events: [{ type: 'vfs.mkdir', payload: { path, treeRoot: cur.treeRoot } }] };
     }
 
     if (action === 'writeFile' || action === 'writeRange' || action === 'append' || action === 'truncate') {
       const path = normalizePath(input.path);
       if (!path || path === '/') return { ok: false, code: 'vfs:invalid_path' };
-      const existing = cur.entries[path];
+      const existing = getEntry(cur.treeRoot, path);
       if (existing && existing.kind === 'dir') return { ok: false, code: 'vfs:path_is_dir' };
-      if (!ensureParents(cur, path, nowMs, tx.author)) return { ok: false, code: 'vfs:parent_not_dir' };
+      if (!planEnsureParents(cur, path, nowMs, tx.author, ops)) return { ok: false, code: 'vfs:parent_not_dir' };
 
       const concurrency = VALID_CONCURRENCY.has(input.concurrency)
         ? input.concurrency
@@ -167,16 +189,17 @@ export const vfsComponent = {
 
       const expectedVersion = input.expectedVersion;
       const expectedPageRoot = input.expectedPageRoot;
+      const expectedOpId = input.expectedOpId;
       const versionMismatch = expectedVersion !== undefined &&
         ((existing && existing.version !== expectedVersion) || (!existing && expectedVersion !== 0 && expectedVersion !== null));
       const rootMismatch = expectedPageRoot !== undefined &&
         ((existing && existing.pageRoot !== expectedPageRoot) || (!existing && expectedPageRoot !== null));
-      const hasConflict = versionMismatch || rootMismatch;
+      const opMismatch = expectedOpId !== undefined &&
+        ((existing && existing.opId !== expectedOpId) || (!existing && expectedOpId !== null));
+      const hasConflict = versionMismatch || rootMismatch || opMismatch;
 
-      if (hasConflict) {
-        if (concurrency === 'strict-cas' || input.onConflict === 'reject') {
-          return { ok: false, code: 'vfs:version_conflict', detail: path };
-        }
+      if (hasConflict && (concurrency === 'strict-cas' || input.onConflict === 'reject')) {
+        return { ok: false, code: 'vfs:version_conflict', detail: path };
       }
 
       const forkTarget = hasConflict && concurrency === 'conflict-fork';
@@ -187,94 +210,108 @@ export const vfsComponent = {
         ? null
         : (baseEntry?.pageRoot ?? null);
 
-      const pf = openPageFile(baseRoot, { pageSize });
-      try {
-        if (action === 'truncate') {
-          const nextSize = Number(input.size ?? 0);
-          if (!Number.isSafeInteger(nextSize) || nextSize < 0) {
-            return { ok: false, code: 'vfs:invalid_size' };
+      let pageRoot;
+      let size;
+
+      // Support external `ref` (compatible with `chronolog/fs`) OR paged binary contents via `chronolog:pages`
+      if (action === 'writeFile' && input.ref !== undefined && input.bytes === undefined && input.text === undefined) {
+        pageRoot = null;
+        size = Number.isSafeInteger(input.size) ? input.size : (Number.isSafeInteger(input.bytes) ? input.bytes : 0);
+      } else {
+        const pf = openPageFile(baseRoot, { pageSize });
+        try {
+          if (action === 'truncate') {
+            const nextSize = Number(input.size ?? 0);
+            if (!Number.isSafeInteger(nextSize) || nextSize < 0) return { ok: false, code: 'vfs:invalid_size' };
+            pf.truncate(nextSize);
+          } else if (action === 'append' || concurrency === 'append-only') {
+            pf.write(pf.size(), input.bytes ?? input.text ?? '');
+          } else if (action === 'writeFile') {
+            const data = input.bytes ?? input.text ?? '';
+            if (typeof data === 'string' || Array.isArray(data)) pf.write(0, data);
+          } else {
+            const offset = Number(input.offset ?? 0);
+            if (!Number.isSafeInteger(offset) || offset < 0) return { ok: false, code: 'vfs:invalid_offset' };
+            pf.write(offset, input.bytes ?? input.text ?? '');
           }
-          pf.truncate(nextSize);
-        } else if (action === 'append' || concurrency === 'append-only') {
-          const data = input.bytes ?? input.text ?? '';
-          pf.write(pf.size(), data);
-        } else if (action === 'writeFile') {
-          const data = input.bytes ?? input.text ?? '';
-          if (typeof data === 'string' || Array.isArray(data)) {
-            pf.write(0, data);
-          }
-        } else {
-          // writeRange
-          const offset = Number(input.offset ?? 0);
-          if (!Number.isSafeInteger(offset) || offset < 0) {
-            return { ok: false, code: 'vfs:invalid_offset' };
-          }
-          const data = input.bytes ?? input.text ?? '';
-          pf.write(offset, data);
+          pageRoot = pf.commit();
+          size = pf.size();
+        } finally {
+          pf.close();
         }
-        const pageRoot = pf.commit();
-        const size = pf.size();
-        const nextVersion = (baseEntry ? Number(baseEntry.version) || 0 : 0) + 1;
-        cur.entries[targetPath] = {
-          kind: 'file',
-          ino: baseEntry ? baseEntry.ino : cur.nextIno++,
-          path: targetPath,
-          ...(forkTarget ? { conflictOf: path } : {}),
-          pageRoot,
-          pageSize,
-          size,
-          mode: Number.isSafeInteger(input.mode) ? input.mode : (baseEntry?.mode ?? 0o644),
-          concurrency,
-          label: typeof input.label === 'string' ? input.label : (baseEntry?.label ?? null),
-          mediaType: typeof input.mediaType === 'string' ? input.mediaType : (baseEntry?.mediaType ?? 'application/octet-stream'),
-          version: nextVersion,
-          opId: tx.opId,
-          createdBy: baseEntry ? baseEntry.createdBy : tx.author,
-          createdAtMs: baseEntry ? baseEntry.createdAtMs : nowMs,
-          updatedBy: tx.author,
-          updatedAtMs: nowMs,
-        };
-        return {
-          ok: true,
-          state: cur,
-          events: [{
-            type: forkTarget ? 'vfs.conflict_fork' : 'vfs.write',
-            payload: { path: targetPath, ...(forkTarget ? { conflictOf: path } : {}), pageRoot, size, version: nextVersion },
-          }],
-        };
-      } finally {
-        pf.close();
       }
+
+      const nextVersion = (baseEntry ? Number(baseEntry.version) || 0 : 0) + 1;
+      const entry = {
+        kind: 'file',
+        ino: baseEntry ? baseEntry.ino : cur.nextIno++,
+        path: targetPath,
+        ...(forkTarget ? { conflictOf: path } : {}),
+        ...(input.ref !== undefined ? { ref: input.ref } : {}),
+        pageRoot,
+        pageSize,
+        size,
+        mode: Number.isSafeInteger(input.mode) ? input.mode : (baseEntry?.mode ?? 0o644),
+        concurrency,
+        label: typeof input.label === 'string' ? input.label : (baseEntry?.label ?? null),
+        mediaType: typeof input.mediaType === 'string' ? input.mediaType : (baseEntry?.mediaType ?? 'application/octet-stream'),
+        version: nextVersion,
+        opId: tx.opId,
+        createdBy: baseEntry ? baseEntry.createdBy : tx.author,
+        createdAtMs: baseEntry ? baseEntry.createdAtMs : nowMs,
+        updatedBy: tx.author,
+        updatedAtMs: nowMs,
+      };
+      ops.push({ type: 'set', key: targetPath, value: JSON.stringify(entry) });
+      cur.treeRoot = prollyMutate(cur.treeRoot, ops);
+      return {
+        ok: true,
+        state: cur,
+        events: [{
+          type: forkTarget ? 'vfs.conflict_fork' : 'vfs.write',
+          payload: { path: targetPath, ...(forkTarget ? { conflictOf: path } : {}), pageRoot, size, version: nextVersion, treeRoot: cur.treeRoot },
+        }],
+      };
     }
 
     if (action === 'symlink') {
       const path = normalizePath(input.path);
       const target = typeof input.target === 'string' ? input.target : '';
       if (!path || path === '/' || target.length === 0) return { ok: false, code: 'vfs:invalid_path' };
-      if (!ensureParents(cur, path, nowMs, tx.author)) return { ok: false, code: 'vfs:parent_not_dir' };
-      const existing = cur.entries[path];
-      cur.entries[path] = {
-        kind: 'symlink',
-        ino: existing ? existing.ino : cur.nextIno++,
-        path,
-        target,
-        mode: 0o777,
-        version: (existing ? Number(existing.version) || 0 : 0) + 1,
-        opId: tx.opId,
-        createdBy: existing ? existing.createdBy : tx.author,
-        createdAtMs: existing ? existing.createdAtMs : nowMs,
-        updatedBy: tx.author,
-        updatedAtMs: nowMs,
-      };
+      if (!planEnsureParents(cur, path, nowMs, tx.author, ops)) return { ok: false, code: 'vfs:parent_not_dir' };
+      const existing = getEntry(cur.treeRoot, path);
+      ops.push({
+        type: 'set',
+        key: path,
+        value: JSON.stringify({
+          kind: 'symlink',
+          ino: existing ? existing.ino : cur.nextIno++,
+          path,
+          target,
+          mode: 0o777,
+          version: (existing ? Number(existing.version) || 0 : 0) + 1,
+          opId: tx.opId,
+          createdBy: existing ? existing.createdBy : tx.author,
+          createdAtMs: existing ? existing.createdAtMs : nowMs,
+          updatedBy: tx.author,
+          updatedAtMs: nowMs,
+        }),
+      });
+      cur.treeRoot = prollyMutate(cur.treeRoot, ops);
       return { ok: true, state: cur, events: [{ type: 'vfs.symlink', payload: { path, target } }] };
     }
 
     if (action === 'chmod') {
       const path = normalizePath(input.path);
-      if (!path || !cur.entries[path]) return { ok: false, code: 'vfs:not_found' };
+      const e = path ? getEntry(cur.treeRoot, path) : null;
+      if (!e) return { ok: false, code: 'vfs:not_found' };
       if (!Number.isSafeInteger(input.mode)) return { ok: false, code: 'vfs:invalid_mode' };
-      const e = cur.entries[path];
-      cur.entries[path] = { ...e, mode: input.mode, version: (Number(e.version) || 0) + 1, updatedBy: tx.author, updatedAtMs: nowMs };
+      ops.push({
+        type: 'set',
+        key: path,
+        value: JSON.stringify({ ...e, mode: input.mode, version: (Number(e.version) || 0) + 1, updatedBy: tx.author, updatedAtMs: nowMs }),
+      });
+      cur.treeRoot = prollyMutate(cur.treeRoot, ops);
       return { ok: true, state: cur, events: [{ type: 'vfs.chmod', payload: { path, mode: input.mode } }] };
     }
 
@@ -282,58 +319,108 @@ export const vfsComponent = {
       const from = normalizePath(input.from);
       const to = normalizePath(input.to);
       if (!from || !to || from === '/' || to === '/') return { ok: false, code: 'vfs:invalid_path' };
-      const entry = cur.entries[from];
+      const entry = getEntry(cur.treeRoot, from);
       if (!entry) return { ok: false, code: 'vfs:not_found' };
-      // Cycle-free directory invariant: forbid moving a directory into itself or any descendant!
       if (entry.kind === 'dir' && (to === from || to.startsWith(from + '/'))) {
         return { ok: false, code: 'vfs:cycle_detected', detail: from + '->' + to };
       }
-      if (cur.entries[to] && input.overwrite !== true) {
+      if (getEntry(cur.treeRoot, to) && input.overwrite !== true) {
         return { ok: false, code: 'vfs:destination_exists' };
       }
-      if (!ensureParents(cur, to, nowMs, tx.author)) return { ok: false, code: 'vfs:parent_not_dir' };
+      if (!planEnsureParents(cur, to, nowMs, tx.author, ops)) return { ok: false, code: 'vfs:parent_not_dir' };
       if (entry.kind !== 'dir') {
-        delete cur.entries[from];
-        cur.entries[to] = { ...entry, path: to, version: (Number(entry.version) || 0) + 1, updatedBy: tx.author, updatedAtMs: nowMs };
+        ops.push({ type: 'delete', key: from });
+        ops.push({
+          type: 'set',
+          key: to,
+          value: JSON.stringify({ ...entry, path: to, version: (Number(entry.version) || 0) + 1, updatedBy: tx.author, updatedAtMs: nowMs }),
+        });
       } else {
-        const prefix = from + '/';
-        const moved = Object.keys(cur.entries).filter(p => p === from || p.startsWith(prefix)).sort();
-        for (const p of moved) {
-          const nextP = p === from ? to : to + p.slice(from.length);
-          const item = cur.entries[p];
-          cur.entries[nextP] = { ...item, path: nextP, version: (Number(item.version) || 0) + 1, updatedBy: tx.author, updatedAtMs: nowMs };
-          delete cur.entries[p];
+        ops.push({ type: 'delete', key: from });
+        ops.push({
+          type: 'set',
+          key: to,
+          value: JSON.stringify({ ...entry, path: to, version: (Number(entry.version) || 0) + 1, updatedBy: tx.author, updatedAtMs: nowMs }),
+        });
+        const children = prollyRange(cur.treeRoot, { prefix: from + '/' });
+        for (const item of children) {
+          const parsed = JSON.parse(item.value);
+          const nextP = to + item.key.slice(from.length);
+          ops.push({ type: 'delete', key: item.key });
+          ops.push({
+            type: 'set',
+            key: nextP,
+            value: JSON.stringify({ ...parsed, path: nextP, version: (Number(parsed.version) || 0) + 1, updatedBy: tx.author, updatedAtMs: nowMs }),
+          });
         }
       }
+      cur.treeRoot = prollyMutate(cur.treeRoot, ops);
       return { ok: true, state: cur, events: [{ type: 'vfs.move', payload: { from, to } }] };
     }
 
     if (action === 'delete') {
       const path = normalizePath(input.path);
       if (!path || path === '/') return { ok: false, code: 'vfs:invalid_path' };
-      if (!cur.entries[path]) return { ok: false, code: 'vfs:not_found' };
-      const prefix = path + '/';
-      for (const p of Object.keys(cur.entries)) {
-        if (p === path || p.startsWith(prefix)) delete cur.entries[p];
+      const entry = getEntry(cur.treeRoot, path);
+      if (!entry) return { ok: false, code: 'vfs:not_found' };
+      ops.push({ type: 'delete', key: path });
+      if (entry.kind === 'dir') {
+        for (const item of prollyRange(cur.treeRoot, { prefix: path + '/' })) {
+          ops.push({ type: 'delete', key: item.key });
+        }
       }
+      cur.treeRoot = prollyMutate(cur.treeRoot, ops);
       return { ok: true, state: cur, events: [{ type: 'vfs.delete', payload: { path } }] };
+    }
+
+    if (action === 'resolveConflict') {
+      const conflictPath = normalizePath(input.conflictPath);
+      const conflictEntry = conflictPath ? getEntry(cur.treeRoot, conflictPath) : null;
+      if (!conflictEntry || !conflictEntry.conflictOf) return { ok: false, code: 'vfs:conflict_not_found' };
+      const originalPath = conflictEntry.conflictOf;
+      const strategy = input.strategy || 'keep_original';
+      if (strategy === 'keep_original') {
+        ops.push({ type: 'delete', key: conflictPath });
+      } else if (strategy === 'replace_original') {
+        const prev = getEntry(cur.treeRoot, originalPath);
+        const nextVersion = prev ? (Number(prev.version) || 0) + 1 : 1;
+        const { conflictOf: _drop, ...clean } = conflictEntry;
+        ops.push({ type: 'delete', key: conflictPath });
+        ops.push({
+          type: 'set',
+          key: originalPath,
+          value: JSON.stringify({ ...clean, path: originalPath, version: nextVersion, opId: tx.opId, updatedBy: tx.author, updatedAtMs: nowMs }),
+        });
+      } else if (strategy === 'keep_both') {
+        const { conflictOf: _drop, ...clean } = conflictEntry;
+        ops.push({ type: 'set', key: conflictPath, value: JSON.stringify(clean) });
+      } else {
+        return { ok: false, code: 'vfs:invalid_strategy' };
+      }
+      cur.treeRoot = prollyMutate(cur.treeRoot, ops);
+      return { ok: true, state: cur, events: [{ type: 'vfs.conflict_resolved', payload: { conflictPath, originalPath, strategy } }] };
     }
 
     return { ok: false, code: 'vfs:unknown_action' };
   },
 
   query(state, req) {
-    const cur = normalizeVfs(state);
+    const cur = normalizeState(state, true);
     const q = req && typeof req === 'object' ? req : {};
     const qKind = q.query ?? q.kind;
+    if (qKind === 'treeRoot') return cur.treeRoot;
     if (qKind === 'stat') {
       const path = normalizePath(q.path);
-      return path ? (cur.entries[path] ?? null) : null;
+      if (!path) return null;
+      if (cur.treeRoot === null) {
+        return path === '/' ? { kind: 'dir', ino: 1, path: '/', mode: 0o755, version: 1, createdAtMs: 0, updatedAtMs: 0 } : null;
+      }
+      return getEntry(cur.treeRoot, path);
     }
     if (qKind === 'readRange') {
       const path = normalizePath(q.path);
-      const entry = path ? cur.entries[path] : null;
-      if (!entry || entry.kind !== 'file') return null;
+      const entry = path && cur.treeRoot !== null ? getEntry(cur.treeRoot, path) : null;
+      if (!entry || entry.kind !== 'file' || !entry.pageRoot) return null;
       const pf = openPageFile(entry.pageRoot, { pageSize: entry.pageSize ?? 4096, readOnly: true });
       try {
         const offset = Number.isSafeInteger(q.offset) && q.offset >= 0 ? q.offset : 0;
@@ -343,23 +430,35 @@ export const vfsComponent = {
         pf.close();
       }
     }
-    if (qKind === 'readdir') {
+    if (qKind === 'readdir' || qKind === 'list') {
       const dir = normalizePath(q.path ?? '/');
-      if (!dir) return [];
+      if (!dir || cur.treeRoot === null) return qKind === 'list' ? { path: dir ?? '/', entries: [] } : [];
       const prefix = dir === '/' ? '/' : dir + '/';
+      const items = prollyRange(cur.treeRoot, { prefix });
       const out = [];
-      for (const p of Object.keys(cur.entries).sort()) {
-        if (p === dir) continue;
-        if (!p.startsWith(prefix)) continue;
-        const rest = p.slice(prefix.length);
-        if (!rest.includes('/')) out.push(cur.entries[p]);
+      for (const item of items) {
+        if (item.key === dir) continue;
+        const rest = item.key.slice(prefix.length);
+        if (!rest.includes('/')) out.push(JSON.parse(item.value));
       }
-      return out;
+      return qKind === 'list' ? { path: dir, entries: out } : out;
+    }
+    if (qKind === 'conflicts') {
+      if (cur.treeRoot === null) return { conflicts: [] };
+      const conflicts = [];
+      for (const item of prollyRange(cur.treeRoot, {})) {
+        const e = JSON.parse(item.value);
+        if (e.kind === 'file' && e.conflictOf) conflicts.push(e);
+      }
+      return { conflicts };
+    }
+    if (qKind === 'tree') {
+      if (cur.treeRoot === null) return { entries: [] };
+      const entries = prollyRange(cur.treeRoot, {}).map(item => JSON.parse(item.value));
+      return { entries, treeRoot: cur.treeRoot };
     }
     if (qKind === 'treeDigest') {
-      const keys = Object.keys(cur.entries).sort();
-      const summary = keys.map(k => [k, cur.entries[k].kind, cur.entries[k].pageRoot ?? null, cur.entries[k].version]);
-      return sha256(JSON.stringify(summary));
+      return cur.treeRoot ? sha256(cur.treeRoot) : sha256('empty');
     }
     return cur;
   },
@@ -377,12 +476,17 @@ export const vfsComponent = {
         { name: 'chmod', description: 'Update POSIX permission mode bits', input: anyObj },
         { name: 'move', description: 'Cycle-checked move/rename of file or directory', input: anyObj },
         { name: 'delete', description: 'Remove a file or directory subtree', input: anyObj },
+        { name: 'resolveConflict', description: 'Resolve an auto-forked conflict file', input: anyObj },
       ],
       queries: [
         { name: 'stat', description: 'Read entry metadata for a path', input: anyObj },
         { name: 'readRange', description: 'Read a sparse byte range from a Merkle-paged file', input: anyObj },
-        { name: 'readdir', description: 'List direct children of a directory', input: anyObj },
-        { name: 'treeDigest', description: 'Compute canonical SHA-256 digest of the VFS tree', input: anyObj },
+        { name: 'readdir', description: 'List direct children of a directory (O(k + log N) Prolly prefix scan)', input: anyObj },
+        { name: 'list', description: 'Compatibility alias for chronolog/fs list query', input: anyObj },
+        { name: 'conflicts', description: 'List unresolved conflict forks', input: anyObj },
+        { name: 'tree', description: 'List directory entries and Prolly tree root', input: anyObj },
+        { name: 'treeDigest', description: 'Compute canonical SHA-256 digest of the VFS Prolly root', input: anyObj },
+        { name: 'treeRoot', description: 'Return the raw order-keyed Prolly tree CAS root hash', input: anyObj },
       ],
     };
   },
