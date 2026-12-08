@@ -8,7 +8,7 @@ import {
   replayAuthority,
   signJoinAttestation,
 } from './datalog-authority.js'
-import { delegationViewEntries, delegationViewRoot, effectiveRole, groupAdmits, MAX_JOIN_REQUESTS_PER_ACCOUNT, MAX_PROPOSALS_PER_ACCOUNT, parseQuorum, proposalEndorsements, proposalIdOf, quorumApproverAccounts, signHostRequest } from './datalog-authority.js'
+import { defaultJoinRoleOf, delegatedMembers, delegationViewEntries, delegationViewRoot, effectiveRole, groupAdmits, MAX_JOIN_REQUESTS_PER_ACCOUNT, MAX_PROPOSALS_PER_ACCOUNT, parseQuorum, proposalEndorsements, proposalIdOf, quorumApproverAccounts, signHostRequest } from './datalog-authority.js'
 import type { AuthorityAssertion, AuthorityGenesis, AuthorityRole, DelegationGrant, HostRequestAction, SourceGenesis } from './datalog-authority.js'
 import { encodeKernelCbor, signFact } from '@chronolog/kernel'
 import {
@@ -706,6 +706,92 @@ describe('open roles, organization groups and join requests', () => {
     expect(requests.filter(r => r.accountId === 'mail:flood')).toHaveLength(MAX_JOIN_REQUESTS_PER_ACCOUNT)
     expect(s.regs().joinRequests.has(honest.publicKeyHex)).toBe(true)
   })
+
+  it('takes the default join role from a register: none means a sign-in nothing names waits, and roles follow their sources', () => {
+    const s = setup()
+    const before = createLogIdentity()
+    expect(s.join(before, 'acct:early', 1_000, 1_000).ok).toBe(true)
+    expect(effectiveRole(s.regs(), s.genesis, before.publicKeyHex)).toBe('writer')
+    // Left out of the registers until set, so existing logs commit what they did
+    expect(Object.keys(s.regs().toRecord())).not.toContain('defaultJoinRole')
+    expect(defaultJoinRoleOf(s.regs(), s.genesis)).toBe('writer')
+
+    // Only admin sets it; never owner
+    const admin = createLogIdentity()
+    expect(s.submit(s.owner, [{ relation: 'admit', principalHex: admin.publicKeyHex, role: 'admin' }]).ok).toBe(true)
+    expect(s.submit(admin, [{ relation: 'default_join_role', role: null }])).toMatchObject({ ok: false, code: 'AUTHORITY_UNAUTHORIZED' })
+    expect(() => s.submit(s.owner, [{ relation: 'default_join_role', role: 'owner' }])).toThrow(/never owner/u)
+    const raw = signFact({
+      v: 1, author: s.owner.publicKey, authorTime: 1_000, target: { kind: 'log', logId: LOG }, label: 'public',
+      parts: [{ kind: 'assertion', relation: 'default_join_role', tuple: ['owner'] }], nonce: new Uint8Array(16),
+    }, s.owner.signingSeed)
+    expect(applyAuthorityFact(s.genesis, s.regs(), evaluateAuthority(s.genesis, s.regs(), 1_000), raw, 1_000)).toMatchObject({ ok: false, code: 'AUTHORITY_MALFORMED' })
+    expect(s.submit(s.owner, [{ relation: 'default_join_role', role: null }]).ok).toBe(true)
+    expect(defaultJoinRoleOf(s.regs(), s.genesis)).toBe(null)
+
+    // The device that joined with the old default holds nothing now, in the registers and the rules
+    expect(effectiveRole(s.regs(), s.genesis, before.publicKeyHex)).toBe(null)
+    expect(s.can(before, 'read')).toBe(false)
+    // A sign-in nothing names waits as a join request; a named account, the owner's, or a group rule admits
+    const stranger = createLogIdentity()
+    expect(s.join(stranger, 'acct:stranger', 1_000, 1_000).ok).toBe(true)
+    expect(s.regs().joinRequests.get(stranger.publicKeyHex)?.accountId).toBe('acct:stranger')
+    expect(s.regs().settledJoins.has(stranger.publicKeyHex)).toBe(false)
+    expect(s.can(stranger, 'read')).toBe(false)
+    const ownerTablet = createLogIdentity()
+    expect(s.join(ownerTablet, 'acct:owner', 1_000, 1_000).ok).toBe(true)
+    expect(effectiveRole(s.regs(), s.genesis, ownerTablet.publicKeyHex)).toBe('owner')
+    expect(s.submit(s.owner, [{ relation: 'org_group_role', group: 'github-org:acme', role: 'writer' }]).ok).toBe(true)
+    const colleague = createLogIdentity()
+    expect(groupJoin(s, colleague, 'acct:colleague', ['github-org:acme']).ok).toBe(true)
+    expect(s.can(colleague, 'write')).toBe(true)
+
+    // Approving with no fixed role: the device holds what its account gets, now and later
+    expect(s.submit(admin, [{ relation: 'approve_join', principalHex: colleague.publicKeyHex }])).toMatchObject({ ok: false, code: 'AUTHORITY_MALFORMED' })
+    expect(s.submit(admin, [{ relation: 'approve_join', principalHex: stranger.publicKeyHex }]).ok).toBe(true)
+    expect(s.regs().settledJoins.get(stranger.publicKeyHex)).toBe('acct:stranger')
+    expect(effectiveRole(s.regs(), s.genesis, stranger.publicKeyHex)).toBe(null)
+    expect(s.submit(admin, [{ relation: 'account_role', accountId: 'acct:stranger', role: 'writer' }]).ok).toBe(true)
+    expect(s.can(stranger, 'write')).toBe(true)
+    expect(s.submit(admin, [{ relation: 'account_role', accountId: 'acct:stranger', role: 'reader' }]).ok).toBe(true)
+    expect([s.can(stranger, 'read'), s.can(stranger, 'write')]).toEqual([true, false])
+    // A device that would inherit admin needs an owner's approval, as admitting an admin does
+    expect(s.submit(s.owner, [{ relation: 'account_role', accountId: 'acct:boss', role: 'admin' }]).ok).toBe(true)
+    expect(s.submit(s.owner, [{ relation: 'admission_mode', mode: 'approval' }, { relation: 'approval_scope', scope: 'every' }]).ok).toBe(true)
+    const boss = createLogIdentity()
+    expect(s.join(boss, 'acct:boss', 1_000, 1_000).ok).toBe(true)
+    expect(s.submit(admin, [{ relation: 'approve_join', principalHex: boss.publicKeyHex }])).toMatchObject({ ok: false, code: 'AUTHORITY_UNAUTHORIZED' })
+    expect(s.submit(s.owner, [{ relation: 'approve_join', principalHex: boss.publicKeyHex }]).ok).toBe(true)
+    expect(effectiveRole(s.regs(), s.genesis, boss.publicKeyHex)).toBe('admin')
+
+    // Setting a default again gives it back; the registers and the rules agree throughout
+    expect(s.submit(s.owner, [{ relation: 'default_join_role', role: 'reader' }]).ok).toBe(true)
+    expect([s.can(before, 'read'), s.can(before, 'write')]).toEqual([true, false])
+    for (const d of [before, stranger, ownerTablet, colleague, boss, admin]) {
+      const role = effectiveRole(s.regs(), s.genesis, d.publicKeyHex)
+      expect(s.can(d, 'read'), d.publicKeyHex.slice(0, 8)).toBe(role !== null)
+    }
+    const replayed = replayAuthority(s.genesis, s.history)
+    expect(replayed.rejected).toBe(0)
+    expect(encodeKernelCbor(replayed.registers.toRecord())).toEqual(encodeKernelCbor(s.regs().toRecord()))
+    expect(encodeKernelCbor(AuthorityRegisters.fromRecord(s.regs().toRecord()).toRecord())).toEqual(encodeKernelCbor(s.regs().toRecord()))
+  })
+
+  it('gates the default join role under a quorum', () => {
+    const s = setup()
+    const [a, b] = [createLogIdentity(), createLogIdentity()]
+    expect(s.submit(s.owner, [
+      { relation: 'admit', principalHex: a.publicKeyHex, role: 'admin', accountId: 'acct:a' },
+      { relation: 'admit', principalHex: b.publicKeyHex, role: 'admin', accountId: 'acct:b' },
+      { relation: 'quorum', quorum: { threshold: 2, approvers: { roles: ['admin'] } } },
+    ]).ok).toBe(true)
+    expect(s.submit(s.owner, [{ relation: 'default_join_role', role: null }])).toMatchObject({ ok: false, code: 'AUTHORITY_QUORUM_REQUIRED' })
+    const nonce = '1'.repeat(32)
+    const assertions: AuthorityAssertion[] = [{ relation: 'default_join_role', role: null }]
+    expect(s.submit(a, [{ relation: 'propose', nonce, expiresAtMs: 1_000_000, assertions }]).ok).toBe(true)
+    expect(s.submit(b, [{ relation: 'endorse', proposalId: proposalIdOf(LOG, nonce, assertions) }]).ok).toBe(true)
+    expect(s.regs().defaultJoinRole).toBe(null)
+  })
 })
 
 describe('quorum governance', () => {
@@ -1043,6 +1129,51 @@ describe('delegation: roles a source log (a Home) lists', () => {
     expect(s.join(tablet, 'acct:ada', 1_000, 1_000).ok).toBe(true)
     expect(s.regs().joinRequests.has(tablet.publicKeyHex)).toBe(true)
     expect(roleCan(s, tablet)).toEqual([])
+
+    const replayed = replayAuthority(s.genesis, s.history)
+    expect(replayed.rejected).toBe(0)
+    expect(encodeKernelCbor(replayed.registers.toRecord())).toEqual(encodeKernelCbor(s.regs().toRecord()))
+  })
+
+  it('with no default join role, a dropped account holds nothing at all, and an inheriting approval follows the list', async () => {
+    const h = await home()
+    const s = setup()
+    const grants: DelegationGrant[] = [{ accountId: 'acct:ada', role: 'writer' }]
+    const cut1 = await h.publish(grants)
+    expect(s.submit(s.owner, [importOf(h, cut1, grants), { relation: 'delegate', alias: 'home', maxRole: 'admin' }, { relation: 'default_join_role', role: null }]).ok).toBe(true)
+    // ada signs in (attested, no approval): the delegation's role
+    const laptop = createLogIdentity()
+    expect(s.join(laptop, 'acct:ada', 1_000, 1_000).ok).toBe(true)
+    expect(s.regs().settledJoins.get(laptop.publicKeyHex)).toBe('acct:ada')
+    expect(roleCan(s, laptop)).toEqual(['write', 'read'])
+    expect(delegatedMembers(s.regs())).toEqual([{ principalHex: laptop.publicKeyHex, accountId: 'acct:ada', role: 'writer' }])
+    // An account the Home does not list waits
+    const eve = createLogIdentity()
+    expect(s.join(eve, 'acct:eve', 1_000, 1_000).ok).toBe(true)
+    expect(s.regs().joinRequests.has(eve.publicKeyHex)).toBe(true)
+    expect(roleCan(s, eve)).toEqual([])
+
+    // A paranoid page holds ada's tablet back; approved to inherit, it follows the Home's list
+    expect(s.submit(s.owner, [{ relation: 'admission_mode', mode: 'approval' }, { relation: 'approval_scope', scope: 'every' }]).ok).toBe(true)
+    const tablet = createLogIdentity()
+    expect(s.join(tablet, 'acct:ada', 1_000, 1_000).ok).toBe(true)
+    expect(s.regs().joinRequests.has(tablet.publicKeyHex)).toBe(true)
+    expect(s.submit(s.owner, [{ relation: 'approve_join', principalHex: tablet.publicKeyHex }]).ok).toBe(true)
+    expect(roleCan(s, tablet)).toEqual(['write', 'read'])
+
+    // The Home drops ada: no default role is left behind
+    const cut2 = await h.publish([])
+    expect(s.submit(s.owner, [importOf(h, cut2, [], false)]).ok).toBe(true)
+    for (const d of [laptop, tablet]) {
+      expect(roleCan(s, d)).toEqual([])
+      expect(effectiveRole(s.regs(), s.genesis, d.publicKeyHex)).toBe(null)
+    }
+    expect(delegatedMembers(s.regs())).toEqual([])
+    // Listed again: back, with no host involved
+    const cut3 = await h.publish(grants)
+    expect(s.submit(s.owner, [importOf(h, cut3, grants, false)]).ok).toBe(true)
+    expect(roleCan(s, laptop)).toEqual(['write', 'read'])
+    expect(roleCan(s, tablet)).toEqual(['write', 'read'])
 
     const replayed = replayAuthority(s.genesis, s.history)
     expect(replayed.rejected).toBe(0)

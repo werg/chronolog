@@ -329,6 +329,23 @@ export type AuthorityAssertion =
   /** Decline a device's join request (needs `admit`). */
   | { readonly relation: 'decline_join'; readonly principalHex: string }
   /**
+   * Let a signed-in device's join request in with no fixed role (needs `admit`; `admin` when what
+   * it inherits now is admin or owner): it becomes a settled join of its attested account (and the
+   * organization groups its attestation named), so it holds whatever its sources give it now and
+   * later (its account's role, a delegation, an organization group rule, the default join role) and
+   * nothing once they give none. An invite's role on the request is not applied. `admit` with a
+   * role approves with that fixed role instead.
+   */
+  | { readonly relation: 'approve_join'; readonly principalHex: string }
+  /**
+   * The role a host-attested sign-in gets when nothing names its account (needs `admin`, so it is
+   * quorum-gated; never `owner`). The genesis `defaultSelfAdmitRole` until set. `null`: a sign-in
+   * gets a role only from its account's role, the owner grant, a delegation, an organization group
+   * rule or an open role; one none of them gives a role waits as a join request, as under
+   * approval, and a device whose sources stop giving a role holds none.
+   */
+  | { readonly relation: 'default_join_role'; readonly role: AuthorityRole | null }
+  /**
    * Who holds a key group's keys (needs `admin`): members delivering keys seal the group's epochs
    * only to members its policy admits, a group's epoch is started only by such a member, and a
    * narrower policy marks the group for rotation. `null` removes the policy (every reader holds the
@@ -382,8 +399,9 @@ export interface QuorumApprovers {
  * to make, never one device's: `admit`, `account_role` and `invite` of the owner or admin role (and
  * re-admitting a removed device, or binding a device to an account the log grants by name),
  * `revoke_device` and `revoke_invite` of an owner or admin, lifting `admission_mode` approval,
- * widening `approval_scope`, `owner_grant`, `open_roles`, `org_group_role`, `group_policy`,
- * `branch_policy`, `route`, `seal`, and `quorum` itself. Day-to-day work stays direct: attested,
+ * widening `approval_scope`, `owner_grant`, `default_join_role`, `open_roles`, `org_group_role`,
+ * `group_policy`, `branch_policy`, `route`, `seal`, `delegate`, `approve_join` of a device that
+ * inherits owner or admin, and `quorum` itself. Day-to-day work stays direct: attested,
  * open and invited joins, admitting, inviting and removing readers, writers and key couriers,
  * declining join requests, requiring approval, key group epochs and wrap keys, and what `bind`
  * covers (bindings, imports and releases; seal a topic's `bind` to freeze its program).
@@ -612,6 +630,11 @@ function assertionToPart(a: AuthorityAssertion): FactPart {
       return { kind: 'assertion', relation: 'approval_scope', tuple: [a.scope] }
     case 'decline_join':
       return { kind: 'assertion', relation: 'decline_join', tuple: [a.principalHex] }
+    case 'approve_join':
+      return { kind: 'assertion', relation: 'approve_join', tuple: [a.principalHex] }
+    case 'default_join_role':
+      if (a.role === 'owner') throw new Error('AUTHORITY_MALFORMED: the default join role is never owner')
+      return { kind: 'assertion', relation: 'default_join_role', tuple: [a.role ?? ''] }
     case 'group_policy':
       return { kind: 'assertion', relation: 'group_policy', tuple: [a.group, a.policy === null ? '' : bytesToHex(encodeKernelCbor(canonicalGroupPolicy(a.policy)))] }
     case 'branch_policy':
@@ -848,6 +871,12 @@ export function partToAssertion(part: FactPart): AuthorityAssertion | null {
     case 'decline_join':
       if (t.length !== 1 || !isStr(t[0])) return null
       return { relation: 'decline_join', principalHex: t[0] }
+    case 'approve_join':
+      if (t.length !== 1 || !isStr(t[0])) return null
+      return { relation: 'approve_join', principalHex: t[0] }
+    case 'default_join_role':
+      if (t.length !== 1 || !(t[0] === '' || (isRole(t[0]) && t[0] !== 'owner'))) return null
+      return { relation: 'default_join_role', role: t[0] === '' ? null : t[0] }
     case 'group_policy': {
       if (t.length !== 2 || !isStr(t[0]) || typeof t[1] !== 'string') return null
       if (t[1] === '') return { relation: 'group_policy', group: t[0], policy: null }
@@ -1133,6 +1162,28 @@ export function delegatedAccountRole(regs: AuthorityRegistersRecord, accountId: 
     if (g !== undefined) best = strongerRole(best, ROLE_ORDER[g.role] <= ROLE_ORDER[d.maxRole] ? g.role : d.maxRole)
   }
   return best
+}
+
+/** A device holding a role through a delegation: its key, the account it signed in as, and the delegated role. */
+export interface DelegatedMember {
+  readonly principalHex: string
+  readonly accountId?: string
+  readonly role: AuthorityRole
+}
+
+/**
+ * The devices delegations give a role on this log now (listed by key, or signed in as a listed
+ * account), with that role (capped at each delegation's `maxRole`); removed devices hold none.
+ */
+export function delegatedMembers(regs: AuthorityRegistersRecord): DelegatedMember[] {
+  const out: DelegatedMember[] = []
+  for (const principalHex of [...delegatedDevices(regs)].sort()) {
+    const role = delegatedRole(regs, principalHex)
+    if (role === null) continue
+    const accountId = joinedAccountOf(regs, principalHex)
+    out.push({ principalHex, ...(accountId !== undefined ? { accountId } : {}), role })
+  }
+  return out
 }
 
 /** Devices a delegation may give a role: listed device keys, and devices that joined as an account. */
@@ -1460,6 +1511,8 @@ export interface AuthorityRegistersRecord {
    * role only while a delegation lists the account (or their key).
    */
   readonly delegatedJoins?: ReadonlyMap<string, string>
+  /** The role a sign-in gets when nothing names its account (`default_join_role`); absent: the genesis's. */
+  readonly defaultJoinRole?: AuthorityRole | null | undefined
 }
 
 /**
@@ -1582,10 +1635,30 @@ function canonicalBranchPolicy(policy: BranchPolicy): BranchPolicy {
 
 /** The role a member holds: admitted, joined openly, self-admitted for its account, or delegated (the strongest). */
 export function effectiveRole(regs: AuthorityRegistersRecord, genesis: Pick<AuthorityGenesis, 'defaultSelfAdmitRole'>, principalHex: string): AuthorityRole | null {
-  return roleOf(regs, genesis, principalHex, true)
+  return roleOf(regs, defaultJoinRoleOf(regs, genesis), principalHex, true)
 }
 
-function roleOf(regs: AuthorityRegistersRecord, genesis: Pick<AuthorityGenesis, 'defaultSelfAdmitRole'>, principalHex: string, withDelegated: boolean): AuthorityRole | null {
+/** The role a sign-in gets when nothing names its account: the `default_join_role` register, else the genesis's (null: none). */
+export function defaultJoinRoleOf(regs: AuthorityRegistersRecord, genesis: Pick<AuthorityGenesis, 'defaultSelfAdmitRole'>): AuthorityRole | null {
+  return regs.defaultJoinRole === undefined ? genesis.defaultSelfAdmitRole : regs.defaultJoinRole
+}
+
+/**
+ * The role a device signing in as `account` (with organization `groups`) would hold now: its
+ * account's (the owner grant for an owner account) or the default join role, an organization group
+ * rule, a delegation (of its key or its account), an open join, or an admitted role. Null: none.
+ */
+function signInRole(regs: AuthorityRegistersRecord, defaultRole: AuthorityRole | null, device: string, account: string, groups: readonly string[]): AuthorityRole | null {
+  const named = regs.accountRoles.get(account)
+  let best = named === 'owner' ? (regs.ownerGrant ?? 'owner') : (named ?? defaultRole)
+  for (const group of groups) best = strongerRole(best, regs.orgGroupRoles?.get(group) ?? null)
+  best = strongerRole(best, delegatedAccountRole(regs, account))
+  best = strongerRole(best, delegatedRole(regs, device))
+  best = strongerRole(best, openJoinRole(regs, device))
+  return strongerRole(best, regs.roles.get(device) ?? null)
+}
+
+function roleOf(regs: AuthorityRegistersRecord, defaultRole: AuthorityRole | null, principalHex: string, withDelegated: boolean): AuthorityRole | null {
   const delegated = withDelegated ? delegatedRole(regs, principalHex) : null
   const direct = regs.roles.get(principalHex)
   if (direct !== undefined) return strongerRole(direct, delegated)
@@ -1593,7 +1666,7 @@ function roleOf(regs: AuthorityRegistersRecord, genesis: Pick<AuthorityGenesis, 
   const account = regs.settledJoins.get(principalHex)
   if (account !== undefined) {
     const role = regs.accountRoles.get(account)
-    best = strongerRole(best, role === 'owner' ? (regs.ownerGrant ?? 'owner') : (role ?? genesis.defaultSelfAdmitRole))
+    best = strongerRole(best, role === 'owner' ? (regs.ownerGrant ?? 'owner') : (role ?? defaultRole))
     best = strongerRole(best, orgGroupRole(regs, principalHex))
   }
   return best
@@ -1627,9 +1700,11 @@ export function authorityPrincipals(regs: AuthorityRegistersRecord): Set<string>
 function membersOf(regs: AuthorityRegistersRecord): Set<string> {
   return new Set([...authorityPrincipals(regs)].filter(p => isMemberOf(regs, p)))
 }
+// A settled join is a member while it holds a role: always, unless the log has no default join role
 const isMemberOf = (regs: AuthorityRegistersRecord, principalHex: string): boolean =>
   !regs.revoked.has(principalHex) &&
-  (regs.roles.has(principalHex) || openJoinRole(regs, principalHex) !== null || regs.settledJoins.has(principalHex) || delegatedRole(regs, principalHex) !== null)
+  (regs.roles.has(principalHex) || openJoinRole(regs, principalHex) !== null || delegatedRole(regs, principalHex) !== null ||
+    (regs.settledJoins.has(principalHex) && (regs.defaultJoinRole !== null || roleOf(regs, null, principalHex, true) !== null)))
 
 /** Whether `group`'s policy admits a member (a group without a policy admits every member). */
 /** Whether the log grants `account` anything by name: an account role, a key group policy naming it, or its quorum's approval. */
@@ -1676,7 +1751,7 @@ export function quorumApproves(
   const approvers = regs.quorum?.approvers
   if (approvers === undefined || !isMemberOf(regs, principalHex)) return false
   // A delegated role counts only for a device signed in with a host-attested account (see QuorumApprovers)
-  const role = roleOf(regs, genesis, principalHex, joinedAccountOf(regs, principalHex) !== undefined)
+  const role = roleOf(regs, defaultJoinRoleOf(regs, genesis), principalHex, joinedAccountOf(regs, principalHex) !== undefined)
   if (role !== null && approvers.roles?.some(r => ROLE_RANK[role] >= ROLE_RANK[r])) return true
   if (approvers.principals?.includes(principalHex)) return true
   const account = regs.accounts.get(principalHex) ?? regs.settledJoins.get(principalHex)
@@ -1792,6 +1867,8 @@ export class AuthorityRegisters {
   readonly delegations = new Map<string, DelegationRegister>()
   /** Devices a delegation let in past approval, with the account they signed in as. */
   readonly delegatedJoins = new Map<string, string>()
+  /** The role a sign-in gets when nothing names its account (`default_join_role`); undefined: the genesis's. */
+  defaultJoinRole: AuthorityRole | null | undefined = undefined
 
   isSealed(action: string, resource: string): boolean {
     return this.seals.has(`${action}:${resource}`)
@@ -1842,6 +1919,7 @@ export class AuthorityRegisters {
     for (const [k, v] of this.proposals) r.proposals.set(k, v)
     for (const [k, v] of this.delegations) r.delegations.set(k, v)
     for (const [k, v] of this.delegatedJoins) r.delegatedJoins.set(k, v)
+    r.defaultJoinRole = this.defaultJoinRole
     return r
   }
 
@@ -1879,6 +1957,7 @@ export class AuthorityRegisters {
       ...(this.proposals.size > 0 ? { proposals: this.proposals } : {}),
       ...(this.delegations.size > 0 ? { delegations: this.delegations } : {}),
       ...(this.delegatedJoins.size > 0 ? { delegatedJoins: this.delegatedJoins } : {}),
+      ...(this.defaultJoinRole !== undefined ? { defaultJoinRole: this.defaultJoinRole } : {}),
     }
   }
 
@@ -1914,6 +1993,7 @@ export class AuthorityRegisters {
     for (const [k, v] of record.proposals ?? []) r.proposals.set(k, v)
     for (const [k, v] of record.delegations ?? []) r.delegations.set(k, v)
     for (const [k, v] of record.delegatedJoins ?? []) r.delegatedJoins.set(k, v)
+    r.defaultJoinRole = record.defaultJoinRole
     return r
   }
 
@@ -2021,6 +2101,7 @@ function evaluateAuthorityOnce(
     ])
   }
 
+  const defaultRole = defaultJoinRoleOf(regs, genesis)
   // Only vary `authority_time` when checking a pending join attestation so ordinary
   // admit/revoke/role updates keep `join_requestable` clean and skip non-incremental strata!
   const effectiveAuthTime = pendingJoin !== undefined ? nowMs : 0
@@ -2032,7 +2113,8 @@ function evaluateAuthorityOnce(
         [vString('clock_mode'), vString('sequenced')],
         [vString('authority_time'), vInt(effectiveAuthTime)],
         [vString('max_attestation_skew'), vInt(genesis.maxAttestationSkewMs)],
-        [vString('default_self_admit_role'), vString(genesis.defaultSelfAdmitRole)],
+        // No default join role: a sign-in nothing names holds no role (the rule finds no tuple)
+        ...(defaultRole !== null ? [[vString('default_self_admit_role'), vString(defaultRole)]] : []),
         [vString('admission_mode'), vString(regs.admissionMode)],
         [vString('owner_grant'), vString(regs.ownerGrant)],
         [vString('approval_scope'), vString(regs.approvalScope)],
@@ -2203,6 +2285,27 @@ export function applyAuthorityFact(
         case 'decline_join': {
           if (!has('admit')) return reject('AUTHORITY_UNAUTHORIZED', 'declining a join request needs admit')
           next.joinRequests.delete(a.principalHex)
+          break
+        }
+        case 'approve_join': {
+          const request = next.joinRequests.get(a.principalHex)
+          if (request === undefined) return reject('AUTHORITY_MALFORMED', 'no such join request')
+          if (request.accountId === undefined) return reject('AUTHORITY_MALFORMED', "only a signed-in device's request inherits its account's roles: admit it with a role")
+          // What it inherits now decides who may approve it, as admitting that role would
+          const inherited = signInRole(next, defaultJoinRoleOf(next, genesis), a.principalHex, request.accountId, request.groups ?? [])
+          const need = inherited !== null && STRONG_ROLES.has(inherited) ? 'admin' : 'admit'
+          if (!has(need)) return reject('AUTHORITY_UNAUTHORIZED', `approving a device that inherits ${inherited} needs ${need}`)
+          next.joinRequests.delete(a.principalHex)
+          next.delegatedJoins.delete(a.principalHex)
+          next.settledJoins.set(a.principalHex, request.accountId)
+          next.accounts.set(a.principalHex, request.accountId)
+          if (request.groups !== undefined && request.groups.length > 0) next.joinGroups.set(a.principalHex, request.groups)
+          else next.joinGroups.delete(a.principalHex)
+          break
+        }
+        case 'default_join_role': {
+          if (!has('admin')) return reject('AUTHORITY_UNAUTHORIZED', 'setting the default join role needs admin')
+          next.defaultJoinRole = a.role
           break
         }
         case 'branch_policy': {
@@ -2624,6 +2727,18 @@ export function applyAuthorityFact(
         'the attestation is not from a trusted issuer, is not fresh at the authority clock, or the device was removed',
       )
     }
+  }
+  // With no default join role, a sign-in nothing gives a role waits for an admitter, as under approval
+  if (pendingJoin !== undefined && boundInvite === undefined && defaultJoinRoleOf(next, genesis) === null &&
+    signInRole(next, null, author, pendingJoin.account, pendingJoin.groups) === null) {
+    queueJoinRequest(next.joinRequests, author, {
+      accountId: pendingJoin.account,
+      requestedAtMs: nowMs,
+      ...(pendingJoin.groups.length > 0 ? { groups: pendingJoin.groups } : {}),
+    })
+    pendingJoin = undefined
+  }
+  if (pendingJoin !== undefined) {
     next.settledJoins.set(author, pendingJoin.account)
     next.delegatedJoins.delete(author)
     next.accounts.set(author, pendingJoin.account)

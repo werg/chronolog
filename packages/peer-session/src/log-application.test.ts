@@ -927,6 +927,51 @@ describe('delegation from a Home log', () => {
     expect(onPage.isWriter()).toBe(false)
     for (const s of [home, page, onPage]) await s.close()
   }, 120_000)
+  it('with no default join role, a Home drop takes a signed-in account\'s role away entirely', async () => {
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const person = createLogIdentity({ accountId: 'acct:ada' })
+    const domains = [{ domain: 'notes', label: 'public', isDefaultDomain: true, topics: ['notes'], order: 'arrival' as const }]
+    const homeGenesis = await createLog(host, { creator: person, domains })
+    const pageGenesis = await createLog(host, {
+      creator: person, domains, admissionPreset: 'attestedAdmission', trustedIssuers: [host.identity.publicKeyHex], defaultSelfAdmitRole: 'writer',
+    })
+    const open = (genesis: typeof homeGenesis, identity: ReturnType<typeof createLogIdentity>) =>
+      LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+    const attested = (id: ReturnType<typeof createLogIdentity>, accountId: string) =>
+      ({ accountId, attestation: host.issueJoinAttestation(pageGenesis.logId, { deviceHex: id.publicKeyHex, accountId, issuedAtMs: Date.now() }) })
+    const home = await open(homeGenesis, person)
+    const page = await open(pageGenesis, person)
+    await home.sync()
+    await page.sync()
+    expect(page.defaultJoinRole).toBe('writer')
+    await page.setDefaultJoinRole(null)
+    expect(page.defaultJoinRole).toBe(null)
+
+    await home.publishDelegationView([{ accountId: 'acct:bob', role: 'writer' }])
+    await page.importView({ alias: 'home', sourceHost: host, sourceLogId: homeGenesis.logId, viewName: 'delegation' })
+    await page.setDelegation('home', 'writer')
+    const [bob, eve] = [createLogIdentity(), createLogIdentity()]
+    const onBob = await open(pageGenesis, bob)
+    await onBob.join(attested(bob, 'acct:bob'))
+    expect(onBob.isWriter()).toBe(true)
+    // An account nothing names waits; approved to inherit, it holds what its sources give (none yet)
+    const onEve = await open(pageGenesis, eve)
+    await onEve.join(attested(eve, 'acct:eve'))
+    expect(onEve.isMember()).toBe(false)
+    await page.sync()
+    expect(page.joinRequests().map(r => [r.accountId, r.role])).toEqual([['acct:eve', null]])
+    await page.approveJoin(eve.publicKeyHex)
+    expect(page.joinRequests()).toEqual([])
+    await home.publishDelegationView([{ accountId: 'acct:eve', role: 'writer' }])
+    await page.followDelegation('home', host)
+    await onEve.sync()
+    expect(onEve.isWriter()).toBe(true)
+    // The Home no longer lists bob: no default role is left behind
+    await onBob.sync()
+    expect(onBob.isReader()).toBe(false)
+    expect(page.members().some(m => m.principalHex === bob.publicKeyHex)).toBe(false)
+    for (const s of [home, page, onBob, onEve]) await s.close()
+  }, 120_000)
 })
 
 describe('a session served over a message port', () => {

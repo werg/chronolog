@@ -71,6 +71,14 @@ export { LogSessionStore } from './log-session-store.js'
 export { LogApplicationSession, type LogApplicationStatus, type LogHistoryPage, type LogSimulation, type LogContent, type LogInvitation, type LogJoin, type LogMember, type LogOperation, type LogSubmission, type OpenLogApplicationOptions } from './log-application.js'
 export {
   effectiveRole,
+  defaultJoinRoleOf,
+  // Delegated roles: a Home's delegation view, and who it gives a role on a log
+  delegationViewEntries,
+  delegationViewRoot,
+  parseDelegationViewEntries,
+  delegatedMembers,
+  type DelegatedMember,
+  type DelegationGrant,
   groupAdmits,
   parseGroupPolicy,
   parseBranchPolicy,

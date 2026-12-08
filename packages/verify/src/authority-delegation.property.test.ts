@@ -73,22 +73,28 @@ beforeAll(async () => {
  * removals of devices on the page log and changes of the delegation's `maxRole`, a device holds a
  * delegated role iff the current cut lists its key or the account it signed in as, the page has not
  * removed it and a delegation is set, and that role is the strongest listed one capped at `maxRole`.
- * An earlier cut never replaces a later one. The registers (`effectiveRole`) and the authority rules
- * (`can`) agree throughout, and a replay of the settled facts reaches the same registers.
+ * An earlier cut never replaces a later one. Page devices sign in past approval (their role is the
+ * delegation's alone) or on an attested page, where they also hold the page's default join role
+ * (`default_join_role`, which may be none and changes at random): with none, a device the cut no
+ * longer lists holds nothing at all. The registers (`effectiveRole`) and the authority rules (`can`)
+ * agree throughout, and a replay of the settled facts reaches the same registers.
  */
 describe('delegation (Layer 3)', () => {
   type Step =
     | { kind: 'relay'; cut: number; by: number }
     | { kind: 'revoke'; device: number }
     | { kind: 'cap'; role: DelegableRole | null }
+    | { kind: 'default'; role: 'reader' | 'writer' | null }
+  const defaultRole = fc.constantFrom<'reader' | 'writer' | null>('reader', 'writer', null)
   const step: fc.Arbitrary<Step> = fc.oneof(
     { arbitrary: fc.record({ kind: fc.constant('relay' as const), cut: fc.nat({ max: CUTS - 1 }), by: fc.nat({ max: all.length }) }), weight: 4 },
     { arbitrary: fc.record({ kind: fc.constant('revoke' as const), device: fc.nat({ max: all.length - 1 }) }), weight: 1 },
     { arbitrary: fc.record({ kind: fc.constant('cap' as const), role: fc.option(fc.constantFrom(...DELEGABLE), { nil: null }) }), weight: 1 },
+    { arbitrary: fc.record({ kind: fc.constant('default' as const), role: defaultRole }), weight: 1 },
   )
 
   it('gives exactly the current cut its capped roles, never past a removal, with registers and rules agreeing', () => {
-    fc.assert(fc.property(fc.constantFrom(...DELEGABLE), fc.array(step, { minLength: 1, maxLength: 14 }), (initialCap, steps) => {
+    fc.assert(fc.property(fc.constantFrom(...DELEGABLE), fc.boolean(), defaultRole, fc.array(step, { minLength: 1, maxLength: 14 }), (initialCap, approval, initialDefault, steps) => {
       const genesis: AuthorityGenesis = {
         logId: LOG, creatorPublicKeyHex: owner.publicKeyHex, creatorAccountId: 'acct:owner',
         admissionPreset: 'attestedAdmission', trustedIssuers: [issuer.publicKeyHex], defaultSelfAdmitRole: 'writer',
@@ -113,9 +119,12 @@ describe('delegation (Layer 3)', () => {
         statement: cuts[k]!.view.statement, grants: cuts[k]!.grants,
       })
 
-      // The page requires approval; its owner imports cut 0 and delegates to it
-      expect(submit(owner, [{ relation: 'admission_mode', mode: 'approval' }, relay(0, true), { relation: 'delegate', alias: 'home', maxRole: initialCap }]).ok).toBe(true)
-      // Each page device signs in as its account: the delegation lets it in past approval
+      // The page (requiring approval, or not) imports cut 0, delegates to it and sets its default join role
+      expect(submit(owner, [
+        ...(approval ? [{ relation: 'admission_mode' as const, mode: 'approval' as const }] : []),
+        relay(0, true), { relation: 'delegate', alias: 'home', maxRole: initialCap }, { relation: 'default_join_role', role: initialDefault },
+      ]).ok).toBe(true)
+      // Each page device signs in as its account: the delegation lets it in past approval, or it settles
       for (const [i, device] of paged.entries()) {
         const body = { logId: LOG, deviceHex: device.publicKeyHex, accountId: ACCOUNTS[i]!, issuedAtMs: t, expiresAtMs: t + 60_000 }
         expect(submit(device, [{ relation: 'join', accountId: body.accountId, issuerHex: issuer.publicKeyHex, issuedAtMs: body.issuedAtMs, expiresAtMs: body.expiresAtMs, signatureHex: signJoinAttestation(issuer.signingSeed, body) }]).ok).toBe(true)
@@ -124,8 +133,15 @@ describe('delegation (Layer 3)', () => {
       // The model
       let current = 0
       let cap: DelegableRole | null = initialCap
+      let joinDefault: AuthorityRole | null = initialDefault
       const revoked = new Set<number>()
+      // A device signed in on an attested page also holds the default join role
       const expected = (i: number): AuthorityRole | null => {
+        const delegated = expectedDelegated(i)
+        if (approval || i < keyed.length || revoked.has(i) || joinDefault === null) return delegated
+        return delegated === null || RANK[joinDefault] > RANK[delegated] ? joinDefault : delegated
+      }
+      const expectedDelegated = (i: number): AuthorityRole | null => {
         if (revoked.has(i) || cap === null) return null
         const key = i < keyed.length ? keyed[i]!.publicKeyHex : null
         const account = i < keyed.length ? null : ACCOUNTS[i - keyed.length]!
@@ -144,7 +160,7 @@ describe('delegation (Layer 3)', () => {
         for (const i of all.keys()) {
           const want = expected(i)
           expect(effectiveRole(regs, genesis, all[i]!.publicKeyHex), `${label}: device ${i}`).toBe(want)
-          expect(delegatedRole(regs, all[i]!.publicKeyHex), `${label}: device ${i}`).toBe(want)
+          expect(delegatedRole(regs, all[i]!.publicKeyHex), `${label}: device ${i}`).toBe(expectedDelegated(i))
           expect(can(i, 'read'), `${label}: device ${i} read`).toBe(want !== null)
           expect(can(i, 'write'), `${label}: device ${i} write`).toBe(want !== null && RANK[want] >= RANK.writer)
           expect(can(i, 'deliver_keys'), `${label}: device ${i} deliver_keys`).toBe(want !== null && RANK[want] >= RANK['key-courier'])
@@ -165,6 +181,9 @@ describe('delegation (Layer 3)', () => {
         } else if (s.kind === 'revoke') {
           expect(submit(owner, [{ relation: 'revoke_device', principalHex: all[s.device]!.publicKeyHex }]).ok).toBe(true)
           revoked.add(s.device)
+        } else if (s.kind === 'default') {
+          expect(submit(owner, [{ relation: 'default_join_role', role: s.role }]).ok).toBe(true)
+          joinDefault = s.role
         } else {
           expect(submit(owner, [{ relation: 'delegate', alias: 'home', maxRole: s.role }]).ok).toBe(true)
           cap = s.role

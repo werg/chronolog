@@ -16,7 +16,7 @@ import type { ApplicationContent, ContentGetOptions } from './content.js'
 import type { casMirrorContentSource as casMirrorContentSourceFn } from './content-mirror.js'
 import { isPrivateContentReference, type BlobReference, type ContentPutInput, type ContentPutOptions } from './content-bytes.js'
 import type { CasMirrorClient } from './cas-mirror.js'
-import { effectiveRole, groupAdmits, inviteAccountDigest, inviteIdOf, isProposable, proposalEndorsements, proposalIdOf, quorumApproverAccounts, signInviteRedeem, type DelegableRole, type DelegationGrant, type QuorumConfig, type ProposalRegister, type GroupPolicy, type BranchPolicy, type AdmissionMode, type ApprovalScope, type AuthorityAssertion, type AuthorityRole, type InviteRegister, type JoinAttestation, type JoinRequest, type ReleaseFile, type ReleaseRegister } from './datalog-authority.js'
+import { defaultJoinRoleOf, effectiveRole, groupAdmits, inviteAccountDigest, inviteIdOf, isProposable, proposalEndorsements, proposalIdOf, quorumApproverAccounts, signInviteRedeem, type DelegableRole, type DelegationGrant, type QuorumConfig, type ProposalRegister, type GroupPolicy, type BranchPolicy, type AdmissionMode, type ApprovalScope, type AuthorityAssertion, type AuthorityRole, type InviteRegister, type JoinAttestation, type JoinRequest, type ReleaseFile, type ReleaseRegister } from './datalog-authority.js'
 import { createLogApplicationEffects } from './effect-release.js'
 import { createEffectDeliverySupervisor, type EffectSink } from './effect-delivery.js'
 import { createLiveRuntime, type LiveRuntime, type LiveRuntimeOptions } from './live-runtime.js'
@@ -1010,17 +1010,17 @@ export class LogApplicationSession {
     return out
   }
 
-  /** The role a signed-in device of `accountId` holds: its account's (the owner grant for the owner account), else the log's default. */
-  /** The role a waiting device gets: its invite's, else its account's. */
-  #requestedRole(request: JoinRequest): AuthorityRole {
-    return request.role ?? (request.accountId !== undefined ? this.#selfAdmittedRole(request.accountId) : this.genesis.defaultSelfAdmitRole)
+  /** The role a waiting device gets: its invite's, else its account's (null: the log's default join role is none). */
+  #requestedRole(request: JoinRequest): AuthorityRole | null {
+    return request.role ?? (request.accountId !== undefined ? this.#selfAdmittedRole(request.accountId) : this.defaultJoinRole)
   }
 
-  #selfAdmittedRole(accountId: string): AuthorityRole {
+  /** The role a signed-in device of `accountId` holds: its account's (the owner grant for the owner account), else the log's default. */
+  #selfAdmittedRole(accountId: string): AuthorityRole | null {
     const at = this.session.authority!.latest()
     const role = at.registers.accountRoles.get(accountId)
     if (role === 'owner') return at.registers.ownerGrant
-    return role ?? this.genesis.defaultSelfAdmitRole
+    return role ?? defaultJoinRoleOf(at.registers, this.genesis)
   }
 
   // --- key groups ---
@@ -1168,18 +1168,45 @@ export class LogApplicationSession {
     await this.#authority([{ relation: 'owner_grant', role }])
   }
 
+  /**
+   * The role a signed-in device gets when nothing names its account (the genesis
+   * `defaultSelfAdmitRole` until set). Null: none, so a sign-in holds only what its account's role,
+   * a delegation, an organization group rule or an open role gives it, and otherwise waits for approval.
+   */
+  get defaultJoinRole(): AuthorityRole | null {
+    const regs = this.session.authority?.latest().registers
+    return regs === undefined ? this.genesis.defaultSelfAdmitRole : defaultJoinRoleOf(regs, this.genesis)
+  }
+
+  /** Set the default join role (an owner's device; a proposal under a quorum; never `owner`). */
+  async setDefaultJoinRole(role: AuthorityRole | null): Promise<void> {
+    await this.#authority([{ relation: 'default_join_role', role }])
+  }
+
   /** Signed-in devices waiting for approval (the log requires it), oldest first. */
-  joinRequests(): readonly (JoinRequest & { readonly principalHex: string; readonly role: AuthorityRole })[] {
+  joinRequests(): readonly (Omit<JoinRequest, 'role'> & { readonly principalHex: string; readonly role: AuthorityRole | null })[] {
     const at = this.session.authority?.latest()
     if (at === undefined) return []
     return [...at.registers.joinRequests].map(([principalHex, r]) => ({ principalHex, ...r, role: this.#requestedRole(r) }))
   }
 
-  /** Let a waiting device in with the role its account holds (or `role`), naming its account. */
-  async approveJoin(principalHex: string, role?: AuthorityRole): Promise<void> {
+  /**
+   * Let a waiting device in, naming its account: with `role` fixed, or with the role its request
+   * names (its invite's, else its account's) when `role` is left out. `'inherit'` fixes none: the
+   * device (signed in as an account) holds whatever its sources give it now and later (its
+   * account's role, a delegation, an organization group rule, the default join role), and nothing
+   * once they stop. A request whose account nothing gives a role is approved as `'inherit'`.
+   */
+  async approveJoin(principalHex: string, role?: AuthorityRole | 'inherit'): Promise<void> {
     const request = this.session.authority?.latest().registers.joinRequests.get(principalHex)
     if (request === undefined) throw Object.assign(new Error('JOIN_REQUEST_UNKNOWN'), { code: 'JOIN_REQUEST_UNKNOWN' })
-    await this.admitMember({ principalHex, role: role ?? this.#requestedRole(request), ...(request.accountId !== undefined ? { accountId: request.accountId } : {}) })
+    const fixed = role === 'inherit' ? null : (role ?? this.#requestedRole(request))
+    if (fixed === null) {
+      await this.#authority([{ relation: 'approve_join', principalHex }])
+      await this.#deliverKeys()
+      return
+    }
+    await this.admitMember({ principalHex, role: fixed, ...(request.accountId !== undefined ? { accountId: request.accountId } : {}) })
   }
 
   /** Decline a waiting device's request (needs `admit`). */
