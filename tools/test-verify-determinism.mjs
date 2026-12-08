@@ -2,7 +2,7 @@
 /**
  * Cross-host determinism gate for Chronolog's on-log verification engines:
  *   1. `chronolog-prop-qjs` over `quickjs-inline`
- *   2. Bounded `tla-ts`, including shared-fence atomic owner publication
+ *   2. Bounded `tla-ts`, including the ownership-fence model (OwnershipFences)
  *   3. Production application replay, request conflicts and stable command effect identities
  *
  * Runs the EXACT same verification workload across:
@@ -33,8 +33,8 @@ import { DEFAULT_RUNTIME_MANIFEST, operationIdDigest } from '@chronolog/protocol
 import { createTlaTsDerivationRunner } from './packages/verify/src/tla.ts';
 
 const PINNED_TLA_REF = 'cas:sha256-' + '42'.repeat(32);
-const ATOMIC_SPEC = ${JSON.stringify(readFileSync(join(root, 'specs/tla/AtomicOwnerDomains.tla'), 'utf8'))};
-const ATOMIC_CONFIG = ${JSON.stringify(readFileSync(join(root, 'specs/tla/AtomicOwnerDomains.cfg'), 'utf8'))};
+const FENCES_SPEC = ${JSON.stringify(readFileSync(join(root, 'specs/tla/OwnershipFences.tla'), 'utf8'))};
+const FENCES_CONFIG = ${JSON.stringify(readFileSync(join(root, 'specs/tla/OwnershipFences.cfg'), 'utf8'))};
 
 export async function runVerifyProbe(wasmModule) {
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() });
@@ -66,21 +66,21 @@ export async function runVerifyProbe(wasmModule) {
       sandbox,
       wasiRunners: { [PINNED_TLA_REF]: createTlaTsDerivationRunner({ engineRef: PINNED_TLA_REF }) },
     });
-    const atomicTree = await putTreeDag(cas, {
-      'AtomicOwnerDomains.tla': ATOMIC_SPEC, 'AtomicOwnerDomains.cfg': ATOMIC_CONFIG,
+    const fencesTree = await putTreeDag(cas, {
+      'OwnershipFences.tla': FENCES_SPEC, 'OwnershipFences.cfg': FENCES_CONFIG,
     });
-    const atomicDrv = await putDerivationNode(cas, {
+    const fencesDrv = await putDerivationNode(cas, {
       format: 'chronolog-drv/v2', profile: 'wasi-cas-v1', fn: PINNED_TLA_REF,
-      inputs: [{ name: 'spec', ref: atomicTree.ref }],
-      params: { mode: 'check', mainModule: 'AtomicOwnerDomains.tla', configFile: 'AtomicOwnerDomains.cfg', maxStates: 250000, maxDepth: 48, obligations: ['TypeOK', 'AllOrNone', 'NoStalePublication', 'CoherentRead'] },
+      inputs: [{ name: 'spec', ref: fencesTree.ref }],
+      params: { mode: 'check', mainModule: 'OwnershipFences.tla', configFile: 'OwnershipFences.cfg', maxStates: 250000, maxDepth: 48, obligations: ['TypeOK', 'NoStaleOwnershipRead', 'CacheMaintenanceCannotDeny'] },
       limits: { maxMemoryBytes: 64 * 1024 * 1024, maxFuel: 1000000 }, verifiable: true,
     });
-    const atomic = await evaluateDerivation({
-      drvRefOrHash: atomicDrv.ref, cas, sandbox,
+    const fences = await evaluateDerivation({
+      drvRefOrHash: fencesDrv.ref, cas, sandbox,
       wasiRunners: { [PINNED_TLA_REF]: createTlaTsDerivationRunner({ engineRef: PINNED_TLA_REF }) },
     });
     if (qjs.result.verdict !== 'passed-bounded') throw new Error('property_verification_failed');
-    for (const result of [tla, atomic]) {
+    for (const result of [tla, fences]) {
       const node = await cas.get(result.outputHash, 'public');
       if (!node || decodeVerifyResultNode(node.bytes).verdict !== 'proved') throw new Error('model_verification_failed');
     }
@@ -102,7 +102,7 @@ export async function runVerifyProbe(wasmModule) {
       outcomes: computed.outcomes.map(outcome => ({ outcome: outcome.outcome, events: outcome.events.map(event => event.id) })) };
     kernel.dispose();
     return { qjsDrv: qjs.drvRef, qjsOut: qjs.outputRef, tlaDrv: tla.drvRef, tlaOut: tla.outputRef,
-      atomicDrv: atomic.drvRef, atomicOut: atomic.outputRef, application };
+      fencesDrv: fences.drvRef, fencesOut: fences.outputRef, application };
 
   } finally {
     sandbox.dispose();

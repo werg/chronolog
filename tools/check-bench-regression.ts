@@ -427,13 +427,22 @@ async function checkLogSessionBatchedCatchup(): Promise<Record<string, number>> 
     programs: [counterProg],
     initialBindings: [{ domain: 'app', topic: 'counter', programHash: counterProg.hash, initialState: 0 }],
   })
+  // 15 commands, a checkpoint at the height that settles them, then 15 more after it. A statement
+  // settles a whole submitted batch, so the checkpoint height is read from the settled entries.
   const N = 30
-  for (let i = 0; i < N; i++) {
-    aliceS.authorCommand({ domain: 'app', topic: 'counter', command: 'inc', input: {}, authorTimeMs: 1_700_000_001_000 + i })
+  const author = async (from: number, to: number) => {
+    for (let i = from; i < to; i++) {
+      await aliceS.authorCommand({ domain: 'app', topic: 'counter', command: 'inc', input: {}, authorTimeMs: 1_700_000_001_000 + i })
+    }
   }
+  await author(0, 15)
   await aliceS.syncWithHost()
+  const settled = await host.pullAfter(genesis.logId, 'app', 0)
+  const cpHeight = Math.max(...settled.entries.map(e => e.statementHeight))
   const cpRoot = await host.cas.put(utf8('reg-cp-15'), [], 'public')
-  await publishCheckpointClaim(host, genesis.logId, { domain: 'app', height: 15, stateRoot: cpRoot, signer: alice })
+  await publishCheckpointClaim(host, genesis.logId, { domain: 'app', height: cpHeight, stateRoot: cpRoot, signer: alice })
+  await author(15, N)
+  await aliceS.syncWithHost()
 
   // 1-RTT boot with 15 delta entries must run reduce ONCE per delta entry (15), NEVER O(k^2) = 120!
   const bobBoot = new LogSession({
@@ -445,7 +454,7 @@ async function checkLogSessionBatchedCatchup(): Promise<Record<string, number>> 
     initialBindings: [{ domain: 'app', topic: 'counter', programHash: counterProg.hash, initialState: 15 }],
   })
   reduceCalls = 0
-  await bobBoot.bootFromHost({ authenticated: true, trustedClaimers: new Set([host.identity.publicKeyHex]) })
+  await bobBoot.bootFromHost({ authenticated: true, trustedClaimers: new Set([alice.publicKeyHex]) })
   const bootReduceCalls = reduceCalls
   assert(bootReduceCalls === 15, `1-RTT boot with 15 deltas expected reduceCalls=15 (batched O(k)), got ${bootReduceCalls}`)
 
