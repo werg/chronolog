@@ -108,7 +108,7 @@ describe('topics bound on-log to pinned modules', () => {
       creator: owner,
       domains: [{ domain: 'board', label: 'public', isDefaultDomain: true, topics: ['board'], order: 'arrival' }],
     })
-    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: reader.publicKeyHex, role: 'reader' })
+    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: reader.publicKeyHex, role: 'writer' })
     const a = await device(host, genesis, owner)
     await a.session.bootFromHost()
     const source = `export default {
@@ -127,7 +127,8 @@ describe('topics bound on-log to pinned modules', () => {
     expect(a.session.getEngine('board').getTopicState('board')).toEqual([{ by: owner.publicKeyHex.slice(0, 8), text: 'hello', writer: true }])
     expect(await a.session.query('board', 'board', { who: reader.publicKeyHex })).toEqual({ size: 1, readerIsMember: true })
 
-    // A reader's fact settles (it may submit? the service checks write), but the program refuses it
+    // A writer who is no administrator: the log lets it write, the program refuses it (a principal
+    // the log does not let write never reaches the program: the fold rejects it as UNAUTHORIZED_WRITE)
     const r = await device(host, genesis, reader)
     await r.session.bootFromHost()
     await r.session.syncWithHost()

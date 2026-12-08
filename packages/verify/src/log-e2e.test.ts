@@ -776,7 +776,9 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
     expect(replayAll.outcomes).toHaveLength(2)
     expect(replayAll.outcomes[0]?.status).toBe('accepted') // cmd1 at team@1 STILL accepted!
     expect(replayAll.outcomes[1]?.status).toBe('rejected') // cmd2 at team@2 DENIED!
-    expect(replayAll.outcomes[1]?.reason).toContain('UNAUTHORIZED_FOREIGN_IMPORT')
+    // The fold checks `write` against the committed authority (foreign imports included) before
+    // the program runs, so the denial is the kernel's
+    expect(replayAll.outcomes[1]?.reason).toBe('UNAUTHORIZED_WRITE:notes')
 
     // Earlier settled prefix was NEVER rewritten!
     const finalNotes = replayAll.topicStates['notes'] as Array<{ text: string }>

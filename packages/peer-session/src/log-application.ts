@@ -322,6 +322,9 @@ export interface LogContent {
   readonly store: ApplicationContent
 }
 
+/** Lockbox lookups an admitter has in flight at once while it delivers keys. */
+const DELIVERY_CONCURRENCY = 8
+
 export class LogApplicationSession {
   readonly session: LogSession
   readonly genesis: DomainLogGenesis
@@ -941,15 +944,18 @@ export class LogApplicationSession {
     const at = this.session.authority!.latest()
     const assertions: AuthorityAssertion[] = [...before]
     const lockboxes: GroupLockbox[] = []
-    const started: { group: string; epoch: number; key: Uint8Array }[] = []
+    const started: { group: string; epoch: number; key: Uint8Array; pseudonymSeed?: Uint8Array }[] = []
     for (const group of groups) {
       const g = at.registers.groups.get(group)
       const epoch = g === undefined ? 1 : g.currentEpoch + 1
       const key = generateEpochKey()
       const recipients = this.#recipients(group, removed)
       const hidden = g !== undefined && (g.pseudonyms.get(g.currentEpoch)?.size ?? 0) > 0
-      const seeds = new Map(recipients.map(r => [r.principalHex, hidden ? createPseudonym() : null]))
-      const spec = groupEpoch(group, key, epoch, [...seeds.values()].flatMap(p => (p === null ? [] : [p.publicKey])))
+      // A pseudonym is a right to write without a name: only writers get one (a reader holding one
+      // could write unseen), this device included when it may write
+      const seeds = new Map(recipients.map(r => [r.principalHex, hidden && r.capabilities.includes('write') ? createPseudonym() : null]))
+      const own = hidden && this.can('write') ? createPseudonym() : null
+      const spec = groupEpoch(group, key, epoch, [...seeds.values(), own].flatMap(p => (p === null ? [] : [p.publicKey])))
       assertions.push({ relation: 'group_epoch', ...spec })
       for (const r of recipients) {
         const pseudonym = seeds.get(r.principalHex)
@@ -960,10 +966,10 @@ export class LogApplicationSession {
           ...(pseudonym ? { pseudonymSeed: pseudonym.seed } : {}),
         }))
       }
-      started.push({ group, epoch, key })
+      started.push({ group, epoch, key, ...(own !== null ? { pseudonymSeed: own.seed } : {}) })
     }
     await this.#authority(assertions, lockboxes)
-    for (const s of started) this.session.setGroupKey(s.group, s.epoch, s.key)
+    for (const s of started) this.session.setGroupKey(s.group, s.epoch, s.key, s.pseudonymSeed)
   }
 
   /** How signed-in devices join: on their host attestation, or as requests an admitter approves. */
@@ -1167,29 +1173,56 @@ export class LogApplicationSession {
   async #deliverKeys(): Promise<void> {
     const at = this.session.authority?.latest()
     if (at === undefined || (!this.can('admit') && !this.can('deliver_keys'))) return
-    const lockboxes: GroupLockbox[] = []
+    // Every (group, epoch, member) this device can key and has not checked yet; the host is asked a
+    // few at a time rather than one request after another
+    const todo: { group: string; epoch: number; key: Uint8Array; member: LogMember; id: string; hidden: boolean }[] = []
     for (const [group, g] of at.registers.groups) {
       // A group's keys go only to the members its policy admits
       const members = this.#recipients(group)
       for (let epoch = 1; epoch <= g.currentEpoch; epoch++) {
         const key = this.session.getGroupKey(group, epoch)
         if (key === null || key.epoch !== epoch) continue
+        // Writes go under the newest epoch: a writer joining a hidden-sender group mid-epoch needs a
+        // pseudonym on that epoch's list to write at all
+        const hidden = epoch === g.currentEpoch && (g.pseudonyms.get(epoch)?.size ?? 0) > 0
         for (const m of members) {
           const id = `${group}@${epoch}:${m.principalHex}:${at.registers.wrapKeys.get(m.principalHex)!.slice(0, 16)}`
-          if (this.#delivered.has(id)) continue
-          const held = await this.session.host!.fetchLockbox(this.logId, group, epoch, m.principalHex)
-          if (held === null) {
-            lockboxes.push(await sealGroupLockbox({
-              logId: this.logId, group, epoch, epochKey: key.key,
-              recipientPublicKeyHex: m.principalHex,
-              recipientWrapPublicKey: hexToBytes(at.registers.wrapKeys.get(m.principalHex)!),
-            }))
-          }
-          this.#delivered.add(id)
+          if (!this.#delivered.has(id)) todo.push({ group, epoch, key: key.key, member: m, id, hidden })
         }
       }
     }
-    await this.session.storeLockboxes(lockboxes)
+    const lockboxes: GroupLockbox[] = []
+    const pseudonyms = new Map<string, { group: string; epoch: number; hashes: string[] }>()
+    for (let i = 0; i < todo.length; i += DELIVERY_CONCURRENCY) {
+      const batch = todo.slice(i, i + DELIVERY_CONCURRENCY)
+      const held = await Promise.all(batch.map(t => this.session.host!.fetchLockbox(this.logId, t.group, t.epoch, t.member.principalHex)))
+      for (const [j, t] of batch.entries()) {
+        if (held[j] === null) {
+          const pseudonym = t.hidden && t.member.capabilities.includes('write') ? createPseudonym() : null
+          if (pseudonym !== null) {
+            const list = pseudonyms.get(`${t.group}@${t.epoch}`) ?? { group: t.group, epoch: t.epoch, hashes: [] }
+            list.hashes.push(pseudonym.hash)
+            pseudonyms.set(`${t.group}@${t.epoch}`, list)
+          }
+          lockboxes.push(await sealGroupLockbox({
+            logId: this.logId, group: t.group, epoch: t.epoch, epochKey: t.key,
+            recipientPublicKeyHex: t.member.principalHex,
+            recipientWrapPublicKey: hexToBytes(at.registers.wrapKeys.get(t.member.principalHex)!),
+            ...(pseudonym !== null ? { pseudonymSeed: pseudonym.seed } : {}),
+          }))
+        }
+      }
+    }
+    if (pseudonyms.size > 0) {
+      // The new pseudonyms are listed in the same authority fact that stores their lockboxes
+      await this.#authority(
+        [...pseudonyms.values()].map(p => ({ relation: 'group_pseudonyms' as const, group: p.group, epoch: p.epoch, pseudonyms: [...p.hashes].sort() })),
+        lockboxes,
+      )
+    } else if (lockboxes.length > 0) {
+      await this.session.storeLockboxes(lockboxes)
+    }
+    for (const t of todo) this.#delivered.add(t.id)
   }
 
   // --- sync and status ---

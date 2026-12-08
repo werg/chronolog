@@ -489,6 +489,22 @@ export class DomainFoldEngine {
           }
         }
 
+        // Every replica checks the writer against the log's authority at the fact's position: a
+        // sequencer (which cannot read an encrypted fact's inner author) is never what decides
+        if (part.kind === 'command' && !params.authority.can(authorHex, 'write', part.topic, params.authorityPosition)) {
+          stagedOutcomes.push({
+            factId,
+            partIndex,
+            topic: part.topic,
+            status: 'rejected',
+            reason: `UNAUTHORIZED_WRITE:${part.topic}`,
+            usage: ZERO_USAGE,
+            totalFuel: 0,
+          })
+          factFailed = true
+          continue
+        }
+
         // Resolve fuel budget from Datalog authority (§6.5)
         const resolvedBudget = params.authority.fuelBudget(authorHex, part.topic, params.authorityPosition)
         let rawBudget =

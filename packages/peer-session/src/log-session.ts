@@ -5476,10 +5476,11 @@ export class LogSession {
         if (this.#authorityChecker) {
           return this.#authorityChecker(principalHex, action, resource, foreignImports)
         }
-        // The log's own authority at the statement's linked height. A session without a host
-        // (simulation, tests) has none and decides nothing; a hosted session that has not read
-        // the authority yet folds only its own writes, never another principal's
-        if (this.#authorityView === null) return !this.host || principalHex === this.identity.publicKeyHex
+        // The log's own authority at the statement's linked height. A session that has not read
+        // the authority yet (simulation, offline peers reconciling directly) decides nothing: what
+        // it folds then is provisional, and is folded again under the authority once it syncs
+        // (settled facts always fold under the authority their statements link)
+        if (this.#authorityView === null) return true
         return this.#authorityView.can(principalHex, action, resource, position)
       },
       isSealed: (capability, resource, position) =>

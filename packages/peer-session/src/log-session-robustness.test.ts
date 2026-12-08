@@ -8,6 +8,7 @@ import {
   admitPrincipal,
   createLog,
   createLogIdentity,
+  createPseudonym,
   encryptFactForGroup,
   generateEpochKey,
   groupEpoch,
@@ -117,5 +118,50 @@ describe('log session robustness', () => {
     const reloaded = session(member, store)
     await reloaded.bootFromHost()
     expect(texts(reloaded)).toEqual([])
+  })
+
+  it('folds no write by a principal the log does not let write, even when the sender is hidden', async () => {
+    const host = new LogService({ identity: createLogIdentity({ accountId: 'svc' }), store: new MemoryBytesStore() })
+    const owner = createLogIdentity({ accountId: 'acct:owner' })
+    const reader = createLogIdentity()
+    const group = 'f'.repeat(64)
+    const key = generateEpochKey()
+    // An epoch whose pseudonym list (wrongly) includes a reader's: the service then sequences its
+    // hidden write, and only the fold's own authority check keeps it out
+    const ownerPseudonym = createPseudonym()
+    const readerPseudonym = createPseudonym()
+    const genesis = await createLog(host, {
+      creator: owner,
+      domains: [{ domain: 'team', label: group, isDefaultDomain: true, topics: ['notes'], order: 'arrival' as const }],
+      initialGroups: [groupEpoch(group, key, 1, [ownerPseudonym.publicKey, readerPseudonym.publicKey])],
+    })
+    await admitPrincipal(host, genesis.logId, {
+      admitter: owner,
+      principalHex: reader.publicKeyHex,
+      role: 'reader',
+      lockboxes: [await sealGroupLockbox({ logId: genesis.logId, group, epoch: 1, epochKey: key, recipientPublicKeyHex: reader.publicKeyHex, recipientWrapPublicKey: reader.wrapPublicKey, pseudonymSeed: readerPseudonym.seed })],
+    })
+    const session = (who: LogPrincipalIdentity) =>
+      new LogSession({
+        logId: genesis.logId,
+        identity: who,
+        host,
+        domains: genesis.domains,
+        programs: [notes],
+        initialBindings: [{ domain: 'team', topic: 'notes', programHash: notes.hash, initialState: [] }],
+        hideMetadata: true,
+      })
+    const sneaky = session(reader)
+    await sneaky.bootFromHost()
+    await sneaky.authorCommand({ domain: 'team', topic: 'notes', command: 'add', input: { text: 'unseen' } })
+    await sneaky.syncWithHost()
+
+    const ownerSession = session(owner)
+    ownerSession.setGroupKey(group, 1, key, ownerPseudonym.seed)
+    await ownerSession.bootFromHost()
+    await ownerSession.syncWithHost()
+    expect(texts(ownerSession)).toEqual([])
+    const outcomes = ownerSession.getEngine('team').listOutcomes()
+    expect(outcomes.map(o => o.reason)).toEqual(['UNAUTHORIZED_WRITE:notes'])
   })
 })
