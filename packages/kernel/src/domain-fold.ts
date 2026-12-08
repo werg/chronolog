@@ -202,6 +202,14 @@ export function checkPathSeals(
             return { ok: false, reason: `PATH_SEAL_APPEND_ONLY:${topic}.${seal.path.join('.')}.${k}` }
           }
         }
+      } else if (typeof prevVal === 'string') {
+        // A string only grows at its end
+        if (typeof nextVal !== 'string' || !nextVal.startsWith(prevVal)) {
+          return { ok: false, reason: `PATH_SEAL_APPEND_ONLY:${topic}.${seal.path.join('.')}` }
+        }
+      } else if (prevVal !== undefined && prevVal !== null && !canonicalEqual(prevVal, nextVal)) {
+        // Any other value, once set, stays
+        return { ok: false, reason: `PATH_SEAL_APPEND_ONLY:${topic}.${seal.path.join('.')}` }
       }
     }
   }

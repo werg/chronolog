@@ -204,3 +204,20 @@ describe('kernel CBOR value mapping round-trips application data exactly', () =>
     expect(decodeKernelCbor(encodeKernelCbor({ v: 1.5, w: { $f64: 1, y: 2 } }))).toEqual({ v: 1.5, w: { $f64: 1, y: 2 } })
   })
 })
+
+describe('append-only path seals', () => {
+  it('let a sealed string only grow at its end and keep any other set value', async () => {
+    const { checkPathSeals } = await import('./domain-fold.js')
+    const seal = [{ topic: 't', path: ['v'], mode: 'append-only' as const }]
+    const check = (before: unknown, after: unknown) => checkPathSeals('t', { v: before }, { v: after }, seal).ok
+    expect(check('ab', 'abc')).toBe(true)
+    expect(check('ab', 'xb')).toBe(false)
+    expect(check('ab', 3)).toBe(false)
+    expect(check(1, 1)).toBe(true)
+    expect(check(1, 2)).toBe(false)
+    expect(check(true, false)).toBe(false)
+    expect(check(undefined, 5)).toBe(true)
+    expect(check(null, 5)).toBe(true)
+    expect(check([1], [1, 2])).toBe(true)
+  })
+})
