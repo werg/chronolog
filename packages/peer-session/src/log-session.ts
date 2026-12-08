@@ -841,7 +841,12 @@ const LogStoreKeys = {
 interface StoredAdoption {
   readonly genesis: DomainLogGenesis
   readonly takeovers: readonly SequencerTakeover[]
+  /** Who began it (`adopt_log` requests): a principal of the takeover clause, or this service. */
+  readonly driverHex?: string
 }
+
+/** The step of a handover an `adopt_log` request authorizes (so one step's request cannot run another). */
+export type AdoptionStep = 'begin' | 'records' | 'cas' | 'complete' | 'abort'
 
 /** The parts of a log's store a successor adopts (`LogService.adoptLog`); keys are relative to the log. */
 const TRANSFERRED_RECORDS = /^(?:auth|clock|ingress|d\/[^/]+(?:\/(?:s|e|f)\/[^/]+)?|lb\/[^/]+\/[0-9]+\/[0-9a-f]+|lbr\/[0-9a-f]+\/[^/]+\/[0-9]+|xv\/[^/]+\/[0-9]+|xvl\/[^/]+|sub\/[^/]+)$/u
@@ -3137,10 +3142,38 @@ export class LogService {
     })
   }
 
-  async #staging(logId: string): Promise<StoredAdoption> {
+  async #staging(logId: string, request: SignedHostRequest<{ readonly step: AdoptionStep }>, step: AdoptionStep): Promise<StoredAdoption> {
     const staging = await this.#get<StoredAdoption>(LogStoreKeys.staging(logId))
     if (staging === null) throw new Error('ADOPTION_NOT_BEGUN: call beginAdoption first')
+    await this.#checkAdoptionRequest(staging.genesis, request, step)
     return staging
+  }
+
+  /**
+   * A handover step must be asked for by someone the log trusts with its sequencer: a principal its
+   * takeover clause names (governed signer or timed standby), or this service itself. Anyone else
+   * could otherwise wipe a staged handover, fill the store, or plant records in it.
+   */
+  async #checkAdoptionRequest(
+    genesis: DomainLogGenesis,
+    request: SignedHostRequest<{ readonly step: AdoptionStep }> | undefined,
+    step: AdoptionStep,
+  ): Promise<string> {
+    const logId = genesis.logId
+    if (request === undefined) throw new Error('ADOPT_UNAUTHORIZED: a signed adopt_log request is required')
+    if (request.action !== 'adopt_log' || request.logId !== logId || request.body?.step !== step) {
+      throw new Error('ADOPT_UNAUTHORIZED: REQUEST_MISMATCH')
+    }
+    if (!verifyHostRequestSignature(request)) throw new Error('ADOPT_UNAUTHORIZED: REQUEST_SIGNATURE_INVALID')
+    const signerHex = bytesToHex(request.signer)
+    const clause = takeoverClauseOf(genesis)
+    const trusted = new Set([this.identity.publicKeyHex, ...(clause?.governedSigners ?? []), ...(clause?.timedStandbys ?? [])])
+    if (!trusted.has(signerHex)) throw new Error('ADOPT_UNAUTHORIZED: not a takeover principal of this log')
+    const nonceKey = `adopt:${logId}:${signerHex}:${request.nonce}`
+    const fresh = await this.#checkFresh(nonceKey, request.issuedAtMs)
+    if (fresh !== null) throw new Error(`ADOPT_UNAUTHORIZED: REQUEST_${fresh}`)
+    this.#useNonce(nonceKey, request.issuedAtMs)
+    return signerHex
   }
 
   /**
@@ -3149,7 +3182,11 @@ export class LogService {
    * `completeAdoption` checks them against the takeover before the log opens here. Beginning again
    * with the same takeovers resumes; other takeovers need `abortAdoption` first.
    */
-  beginAdoption(params: { readonly genesis: DomainLogGenesis; readonly takeovers: readonly SequencerTakeover[] }): Promise<{ readonly logId: string }> {
+  beginAdoption(params: {
+    readonly genesis: DomainLogGenesis
+    readonly takeovers: readonly SequencerTakeover[]
+    readonly request: SignedHostRequest<{ readonly step: AdoptionStep }>
+  }): Promise<{ readonly logId: string }> {
     return this.#run(async () => {
       const { genesis, takeovers } = params
       const logId = genesis.logId
@@ -3161,23 +3198,27 @@ export class LogService {
       if (takeovers.length === 0 || chain.sequencerHex !== this.identity.publicKeyHex) {
         throw new Error('ADOPT_NOT_SUCCESSOR: the takeovers do not hand the log to this service')
       }
+      const driverHex = await this.#checkAdoptionRequest(genesis, params.request, 'begin')
       const last = computeStatementHash(takeovers[takeovers.length - 1]!.statement)
       const existing = await this.#get<StoredAdoption>(LogStoreKeys.staging(logId))
       if (existing !== null && computeStatementHash(existing.takeovers[existing.takeovers.length - 1]!.statement) !== last) {
         throw new Error('ADOPTION_IN_PROGRESS: another adoption of this log is staged; abortAdoption first')
       }
-      if (existing === null) this.#put(LogStoreKeys.staging(logId), { genesis, takeovers } satisfies StoredAdoption)
+      if (existing === null) this.#put(LogStoreKeys.staging(logId), { genesis, takeovers, driverHex } satisfies StoredAdoption)
       return { logId }
     })
   }
 
   /** Stage a page of the log's records (`exportLog`), indexing its facts as they arrive. */
-  adoptRecords(logId: string, records: readonly BytesStoreEntry[]): Promise<void> {
+  adoptRecords(logId: string, records: readonly BytesStoreEntry[], request: SignedHostRequest<{ readonly step: AdoptionStep }>): Promise<void> {
     return this.#run(async () => {
-      await this.#staging(logId)
+      await this.#staging(logId, request, 'records')
       if (records.length > 100_000) throw new Error('ADOPT_PAGE_TOO_LARGE')
       for (const rec of records) {
         if (!TRANSFERRED_RECORDS.test(rec.key)) throw new Error(`ADOPT_RECORD_INVALID:${rec.key}`)
+        // This service keeps its own clock and ingress windows: an outgoing service's (or anyone's)
+        // would otherwise set its clock, which only moves forward, or its rate state
+        if (rec.key === 'clock' || rec.key === 'ingress') continue
         this.#tx_().set(`${LogStoreKeys.log(logId)}${rec.key}`, Uint8Array.from(rec.value))
         const fact = /^d\/([^/]+)\/f\/([0-9a-f]+)$/u.exec(rec.key)
         if (fact !== null) {
@@ -3193,9 +3234,14 @@ export class LogService {
    * and of `want`, this service still lacks: the successor asks the outgoing service for those
    * (`exportCasNodes`) until nothing is missing.
    */
-  adoptCasNodes(logId: string, nodes: readonly TransferredCasNode[], want: readonly string[] = []): Promise<{ readonly missing: readonly string[] }> {
+  adoptCasNodes(
+    logId: string,
+    nodes: readonly TransferredCasNode[],
+    want: readonly string[],
+    request: SignedHostRequest<{ readonly step: AdoptionStep }>,
+  ): Promise<{ readonly missing: readonly string[] }> {
     return this.#run(async () => {
-      await this.#staging(logId)
+      await this.#staging(logId, request, 'cas')
       if (nodes.length > 4096 || want.length > 4096) throw new Error('ADOPT_PAGE_TOO_LARGE')
       const candidates = new Set<string>(want)
       for (const n of nodes) {
@@ -3216,9 +3262,10 @@ export class LogService {
   completeAdoption(
     logId: string,
     params: { readonly roots: readonly string[]; readonly notices: LogExportPage['notices'] },
+    request: SignedHostRequest<{ readonly step: AdoptionStep }>,
   ): Promise<DomainLogGenesis> {
     return this.#run(async () => {
-      const { genesis, takeovers } = await this.#staging(logId)
+      const { genesis, takeovers } = await this.#staging(logId, request, 'complete')
       const chain = sequencerChainOf(genesis, takeovers, { nowMs: this.#now() })
       const takeover = takeovers[takeovers.length - 1]!
       const prior = sequencerChainOf(genesis, takeovers.slice(0, -1))
@@ -3286,9 +3333,9 @@ export class LogService {
   }
 
   /** Drop a staged adoption, a batch of records per call: call again until it answers `done`. */
-  abortAdoption(logId: string): Promise<{ readonly done: boolean }> {
+  abortAdoption(logId: string, request: SignedHostRequest<{ readonly step: AdoptionStep }>): Promise<{ readonly done: boolean }> {
     return this.#run(async () => {
-      await this.#staging(logId)
+      await this.#staging(logId, request, 'abort')
       if (!this.store.iteratePrefix) throw new Error('LOG_SERVICE_STORE: the store must iterate prefixes')
       let removed = 0
       for await (const e of this.store.iteratePrefix(LogStoreKeys.log(logId))) {
@@ -4056,7 +4103,9 @@ export async function activateForeignImport(
  * `createTakeover` signed by the governed signers), stage every page and every CAS node at the
  * successor, open it there (`completeAdoption`), and tell the outgoing service (`noteTakeovers`),
  * which may be gone (`notified: false`). `exporter` signs the export requests: a governed signer,
- * timed standby or admin of the log. Run it again after a failure: the successor resumes.
+ * timed standby or admin of the log; it also signs every step at the successor, which accepts
+ * only a principal of the log's takeover clause (or the successor service itself). Run it again
+ * after a failure: the successor resumes.
  */
 export async function transferLog(params: {
   readonly from: LogServiceApi
@@ -4078,13 +4127,17 @@ export async function transferLog(params: {
 
   let page = await from.exportLog(request('export_log', {}))
   const anchorHash = computeStatementHash(page.anchor)
-  const successorHex = (await to.info()).sequencerPublicKeyHex
+  const successorInfo = await to.info()
+  const successorHex = successorInfo.sequencerPublicKeyHex
+  // Each handover step at the successor is signed against its clock
+  const toSkew = successorInfo.nowMs - Date.now()
+  const adopt = (step: AdoptionStep) => signHostRequest({ action: 'adopt_log', logId, body: { step }, issuedAtMs: Date.now() + toSkew, signer: exporter })
   const takeovers = [...page.takeovers, await params.takeover({ anchor: page.anchor, domainTips: page.domainTips, takeovers: page.takeovers, successorHex })]
-  await to.beginAdoption({ genesis: page.genesis, takeovers })
+  await to.beginAdoption({ genesis: page.genesis, takeovers, request: adopt('begin') })
 
   let records = 0
   for (;;) {
-    await to.adoptRecords(logId, page.records)
+    await to.adoptRecords(logId, page.records, adopt('records'))
     records += page.records.length
     params.onProgress?.({ records, casNodes: 0 })
     if (page.next === null) break
@@ -4095,19 +4148,19 @@ export async function transferLog(params: {
   // the outgoing service never held is skipped, and a root it never held is not retained
   let casNodes = 0
   const absent = new Set<string>()
-  let want = [...(await to.adoptCasNodes(logId, [], page.roots)).missing]
+  let want = [...(await to.adoptCasNodes(logId, [], page.roots, adopt('cas'))).missing]
   while (want.length > 0) {
     const batch = await from.exportCasNodes(request('export_log', { hashes: want.slice(0, 1024) }))
     for (const h of batch.absent) absent.add(h)
     if (batch.nodes.length === 0 && batch.absent.length === 0) throw new Error('TRANSFER_CAS_STALLED')
-    const res = batch.nodes.length > 0 ? await to.adoptCasNodes(logId, batch.nodes) : { missing: [] }
+    const res = batch.nodes.length > 0 ? await to.adoptCasNodes(logId, batch.nodes, [], adopt('cas')) : { missing: [] }
     casNodes += batch.nodes.length
     params.onProgress?.({ records, casNodes })
     const done = new Set([...batch.nodes.map(n => n.hash), ...batch.absent])
     want = [...new Set([...want.filter(h => !done.has(h)), ...res.missing.filter(h => !absent.has(h))])]
   }
 
-  const genesis = await to.completeAdoption(logId, { roots: page.roots.filter(r => !absent.has(r)), notices: page.notices })
+  const genesis = await to.completeAdoption(logId, { roots: page.roots.filter(r => !absent.has(r)), notices: page.notices }, adopt('complete'))
   let notified = true
   try {
     await from.noteTakeovers(logId, takeovers)

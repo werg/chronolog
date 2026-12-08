@@ -26,6 +26,7 @@ import {
   transferLog,
   verifyAuthorityBinding,
   HANDOVER_FREEZE_MS,
+  type AdoptionStep,
   type LogExportPage,
   type LogServiceApi,
   verifyGroupEpochProof,
@@ -125,14 +126,18 @@ async function exportAll(from: LogServiceApi, logId: string, exporter: LogPrinci
   return { first, last: page, records }
 }
 
+/** A signed request for one step of a handover at the successor. */
+const adopt = (logId: string, step: AdoptionStep, signer: LogPrincipalIdentity) =>
+  signHostRequest({ action: 'adopt_log', logId, body: { step }, issuedAtMs: now(), signer })
+
 /** Stage an export's records and CAS nodes at `to` (what `transferLog` does between its first and last call). */
 async function stage(from: LogServiceApi, to: LogServiceApi, logId: string, exporter: LogPrincipalIdentity, records: readonly BytesStoreEntry[], roots: readonly string[]) {
-  await to.adoptRecords(logId, records)
-  let want = [...(await to.adoptCasNodes(logId, [], roots)).missing]
+  await to.adoptRecords(logId, records, adopt(logId, 'records', exporter))
+  let want = [...(await to.adoptCasNodes(logId, [], roots, adopt(logId, 'cas', exporter))).missing]
   while (want.length > 0) {
     const { nodes } = await from.exportCasNodes(signHostRequest({ action: 'export_log', logId, body: { hashes: want }, issuedAtMs: now(), signer: exporter }))
     const got = new Set(nodes.map(n => n.hash))
-    want = [...new Set([...want.filter(h => !got.has(h)), ...(await to.adoptCasNodes(logId, nodes)).missing])]
+    want = [...new Set([...want.filter(h => !got.has(h)), ...(await to.adoptCasNodes(logId, nodes, [], adopt(logId, 'cas', exporter))).missing])]
   }
 }
 
@@ -214,11 +219,11 @@ describe('sequencer takeover', () => {
     // One governed signer is below the threshold of two; an outsider never counts
     for (const signers of [[admins[0]!], [admins[0]!, outsider]]) {
       const t = await createTakeover({ transfer: first, successorHex: b.identity.publicKeyHex, signers, timeMs: now() })
-      await expect(b.beginAdoption({ genesis: source, takeovers: [t] })).rejects.toThrow(/too few governed signers/u)
+      await expect(b.beginAdoption({ genesis: source, takeovers: [t], request: adopt(logId, 'begin', admins[0]!) })).rejects.toThrow(/too few governed signers/u)
     }
     // Handed to someone else: B is not the successor
     const elsewhere = await createTakeover({ transfer: first, successorHex: outsider.publicKeyHex, signers: admins.slice(0, 2), timeMs: now() })
-    await expect(b.beginAdoption({ genesis: source, takeovers: [elsewhere] })).rejects.toThrow(/ADOPT_NOT_SUCCESSOR/u)
+    await expect(b.beginAdoption({ genesis: source, takeovers: [elsewhere], request: adopt(logId, 'begin', admins[0]!) })).rejects.toThrow(/ADOPT_NOT_SUCCESSOR/u)
 
     // While the export holds the log it takes no writes; once it moves on, a page of the old export is stale
     const admit = () => admitPrincipal(a, logId, { admitter: owner, principalHex: createLogIdentity().publicKeyHex, role: 'reader' })
@@ -231,27 +236,32 @@ describe('sequencer takeover', () => {
     ).rejects.toThrow(/EXPORT_STALE/u)
 
     // The log as it is now is not the log the takeover goes on from
-    await b.beginAdoption({ genesis: source, takeovers: [takeover] })
+    await b.beginAdoption({ genesis: source, takeovers: [takeover], request: adopt(logId, 'begin', admins[0]!) })
     const later = await exportAll(a, logId, admins[0]!)
     expect(later.first.anchor.height).toBe(first.anchor.height + 1)
     await stage(a, b, logId, admins[0]!, later.records, later.last.roots)
-    await expect(b.completeAdoption(logId, { roots: later.last.roots, notices: [] })).rejects.toThrow(/ADOPT_ANCHOR_MISMATCH/u)
+    await expect(b.completeAdoption(logId, { roots: later.last.roots, notices: [] }, adopt(logId, 'complete', admins[0]!))).rejects.toThrow(/ADOPT_ANCHOR_MISMATCH/u)
     // Another takeover cannot start over it until the staged one is dropped
     const current = await createTakeover({ transfer: later.first, successorHex: b.identity.publicKeyHex, signers: admins.slice(0, 2), timeMs: now() })
-    await expect(b.beginAdoption({ genesis: source, takeovers: [current] })).rejects.toThrow(/ADOPTION_IN_PROGRESS/u)
-    while (!(await b.abortAdoption(logId)).done);
-    await b.beginAdoption({ genesis: source, takeovers: [current] })
+    await expect(b.beginAdoption({ genesis: source, takeovers: [current], request: adopt(logId, 'begin', admins[0]!) })).rejects.toThrow(/ADOPTION_IN_PROGRESS/u)
+    // Nobody outside the takeover clause can drop or feed a staged handover
+    await expect(b.abortAdoption(logId, adopt(logId, 'abort', outsider))).rejects.toThrow(/ADOPT_UNAUTHORIZED/u)
+    await expect(b.adoptRecords(logId, [{ key: 'clock', value: new Uint8Array([1]) }], adopt(logId, 'records', outsider))).rejects.toThrow(/ADOPT_UNAUTHORIZED/u)
+    // A request signed for one step does not authorize another
+    await expect(b.abortAdoption(logId, adopt(logId, 'records', admins[0]!))).rejects.toThrow(/ADOPT_UNAUTHORIZED/u)
+    while (!(await b.abortAdoption(logId, adopt(logId, 'abort', admins[0]!))).done);
+    await b.beginAdoption({ genesis: source, takeovers: [current], request: adopt(logId, 'begin', admins[0]!) })
 
     // A forged record is caught by the root it must rebuild
     const forged = later.records.map(r => (r.key === 'auth' ? { key: r.key, value: new TextEncoder().encode(new TextDecoder().decode(r.value).replace(/"reader"/u, '"admin"')) } : r))
     expect(forged).not.toEqual(later.records)
     await stage(a, b, logId, admins[0]!, forged, later.last.roots)
-    await expect(b.completeAdoption(logId, { roots: later.last.roots, notices: [] })).rejects.toThrow(/ADOPT_AUTHORITY_MISMATCH/u)
+    await expect(b.completeAdoption(logId, { roots: later.last.roots, notices: [] }, adopt(logId, 'complete', admins[0]!))).rejects.toThrow(/ADOPT_AUTHORITY_MISMATCH/u)
     // Restaging the true records over it opens the log
     await stage(a, b, logId, admins[0]!, later.records, later.last.roots)
-    expect((await b.completeAdoption(logId, { roots: later.last.roots, notices: [] })).logId).toBe(logId)
+    expect((await b.completeAdoption(logId, { roots: later.last.roots, notices: [] }, adopt(logId, 'complete', admins[0]!))).logId).toBe(logId)
     // A log being adopted, or adopted, cannot be opened or adopted again
-    await expect(b.beginAdoption({ genesis: source, takeovers: [current] })).rejects.toThrow(/LOG_EXISTS/u)
+    await expect(b.beginAdoption({ genesis: source, takeovers: [current], request: adopt(logId, 'begin', admins[0]!) })).rejects.toThrow(/LOG_EXISTS/u)
   })
 
   it('keeps the log frozen while a successor still pulls its state, however long that takes', async () => {
@@ -358,7 +368,10 @@ describe('sequencer takeover', () => {
     const stale = memberSession(a, source, member)
     await stale.bootFromHost().catch(() => undefined)
     await stale.authorCommand({ domain: 'team', topic: 'notes', command: 'add', input: { text: 'too late' }, authorTimeMs: now() })
-    await expect(stale.syncWithHost()).rejects.toThrow(/LOG_HANDED_OVER/u)
+    // The write cannot go out there: the sync says why and keeps it queued (reading goes on)
+    const result = await stale.syncWithHost()
+    expect(result.rejected.map(r => r.code)).toContain('LOG_HANDED_OVER')
+    expect(stale.pendingCount).toBe(1)
     // A reader of A learns where the log went from what A serves
     expect((await a.boot({ logId: source.logId })).takeovers).toHaveLength(1)
     const restarted = new LogService({ identity: a.identity, store: a.store, now })

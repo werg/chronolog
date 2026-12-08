@@ -1775,6 +1775,7 @@ export type HostRequestAction =
   | 'publish_export'
   | 'delete_log'
   | 'export_log'
+  | 'adopt_log'
   | 'put_content'
   | 'signal'
   | 'signal_poll'
