@@ -80,11 +80,18 @@ role_capability("reader", "read");
 
 // 1. Self-admission while the attestation is valid by the sequenced clock: from its issue time
 // (an issuer's clock may run up to max_attestation_skew ahead) until the expiry its issuer set. A log whose
-// admission mode is "approval" admits no device on its attestation alone: the attested device
-// becomes a join request an admitter approves.
+// admission mode is "approval" admits a device of an account it does not name only once an
+// admitter approves its join request.
 self_admitted(Device, Account) :-
   join_requestable(Device, Account),
   not config("admission_mode", "approval").
+
+// Approval gates accounts the log does not know: an account it names (an account_role, say the
+// owner's) joins with its attestation alone, so losing every device never locks its owner out.
+self_admitted(Device, Account) :-
+  join_requestable(Device, Account),
+  config("admission_mode", "approval"),
+  account_role(Account, _).
 
 join_requestable(Device, Account) :-
   join_attestation(Device, Account, Issuer, Payload, IssuedAt, Expires, TargetLog),

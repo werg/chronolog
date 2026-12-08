@@ -588,6 +588,16 @@ describe('approval mode and the owner grant', () => {
     await bh.sync()
     expect(bh.isMember()).toBe(false)
 
+    // An account the log names joins on its attestation alone: an owner who lost every device
+    // signs in on a new one and is back, with no admitter left to approve it
+    const laptop = createLogIdentity()
+    const bl = await open(laptop)
+    await bl.join(attested(laptop, 'acct:owner'))
+    expect(bl.isAdministrator()).toBe(true)
+    await a.sync()
+    expect(a.joinRequests()).toEqual([])
+    await bl.close()
+
     // Approval off: signed-in devices join on their attestation again, with the owner grant
     await a.setAdmissionMode('attested')
     await a.setOwnerGrant('writer')
