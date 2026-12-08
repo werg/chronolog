@@ -760,7 +760,7 @@ export type SubmitEntryResult =
     }
   | {
       readonly ok: false
-      readonly code: 'UNAUTHORIZED' | 'INVALID_SIGNATURE' | 'UNKNOWN_DOMAIN' | 'UNKNOWN_LOG'
+      readonly code: 'UNAUTHORIZED' | 'PRINCIPAL_SUSPENDED' | 'INVALID_SIGNATURE' | 'UNKNOWN_DOMAIN' | 'UNKNOWN_LOG'
       readonly reason: string
     }
 

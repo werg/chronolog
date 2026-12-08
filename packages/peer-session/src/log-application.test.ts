@@ -506,6 +506,44 @@ describe('members and keys over a log service', () => {
 })
 
 describe('joining a log', () => {
+  it('keeps an invitation as a join request while the log requires approval: a forwarded link lets no one in unseen', async () => {
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const owner = createLogIdentity()
+    const genesis = await createLog(host, {
+      creator: owner,
+      domains: [{ domain: 'notes', label: 'public', isDefaultDomain: true, topics: ['notes'], order: 'arrival' }],
+      admissionPreset: 'attestedAdmission',
+      trustedIssuers: [host.identity.publicKeyHex],
+      defaultSelfAdmitRole: 'writer',
+    })
+    const open = (identity: ReturnType<typeof createLogIdentity>) => LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+    const a = await open(owner)
+    await a.sync()
+    await a.setAdmissionMode('approval')
+    const invite = await a.createInvite({ role: 'reader', maxUses: 2 })
+    const [x, y] = [createLogIdentity(), createLogIdentity()]
+    const bx = await open(x)
+    await bx.join({ inviteToken: invite.token })
+    expect(bx.isReader()).toBe(false)
+    await a.sync()
+    // The inviter sees who holds its invite, with the invite's role, and lets them in
+    expect(a.joinRequests()).toMatchObject([{ principalHex: x.publicKeyHex, inviteId: invite.inviteId, role: 'reader' }])
+    await a.approveJoin(x.publicKeyHex)
+    await bx.sync()
+    expect(bx.isReader()).toBe(true)
+    expect(bx.isWriter()).toBe(false)
+    // Asking again spends nothing; once approval is off, a waiting holder's retry lets it in
+    const by = await open(y)
+    await by.join({ inviteToken: invite.token })
+    await by.join({ inviteToken: invite.token })
+    await a.setAdmissionMode('attested')
+    await by.join({ inviteToken: invite.token })
+    expect(by.isReader()).toBe(true)
+    await a.sync()
+    expect(a.invites()).toMatchObject([{ inviteId: invite.inviteId, uses: 2 }])
+    for (const s of [a, bx, by]) await s.close()
+  }, 120_000)
+
   it('joins with an invitation (uses, expiry, withdrawal) and with the host sign-in attestation', async () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity()

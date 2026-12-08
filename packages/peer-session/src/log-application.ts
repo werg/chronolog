@@ -10,7 +10,7 @@ import { ContentAddressedStore, type BytesStore } from '@chronolog/records'
 import type { CommandOutcomeRecord } from '@chronolog/kernel'
 import { computeIntentId } from '@chronolog/kernel'
 import { bytesToHex, hexToBytes, utf8 } from '@chronolog/canonical'
-import { importSigningPrivateKey } from '@chronolog/protocol'
+import { importSigningPrivateKey, LOG_CAPABILITIES } from '@chronolog/protocol'
 import { decryptEpochPayload, encryptEpochPayload } from '@chronolog/crypto'
 import type { ApplicationContent, ContentGetOptions } from './content.js'
 import type { casMirrorContentSource as casMirrorContentSourceFn } from './content-mirror.js'
@@ -825,7 +825,9 @@ export class LogApplicationSession {
     return this.session.authority?.grants(Number.MAX_SAFE_INTEGER)[principalHex] ?? []
   }
 
+  /** Whether `principalHex` holds `capability`, a name from the log's vocabulary (`LOG_CAPABILITIES`). */
   can(capability: string, principalHex: string = this.publicKeyHex): boolean {
+    if (!LOG_CAPABILITIES.has(capability)) throw new Error(`capability:unknown: ${JSON.stringify(capability)} is not a log capability (one of ${[...LOG_CAPABILITIES].join(', ')})`)
     return this.#grants(principalHex).includes(capability)
   }
 
@@ -885,6 +887,11 @@ export class LogApplicationSession {
   }
 
   /** The role a signed-in device of `accountId` holds: its account's (the owner grant for the owner account), else the log's default. */
+  /** The role a waiting device gets: its invite's, else its account's. */
+  #requestedRole(request: JoinRequest): AuthorityRole {
+    return request.role ?? (request.accountId !== undefined ? this.#selfAdmittedRole(request.accountId) : this.genesis.defaultSelfAdmitRole)
+  }
+
   #selfAdmittedRole(accountId: string): AuthorityRole {
     const at = this.session.authority!.latest()
     const role = at.registers.accountRoles.get(accountId)
@@ -1000,14 +1007,14 @@ export class LogApplicationSession {
   joinRequests(): readonly (JoinRequest & { readonly principalHex: string; readonly role: AuthorityRole })[] {
     const at = this.session.authority?.latest()
     if (at === undefined) return []
-    return [...at.registers.joinRequests].map(([principalHex, r]) => ({ principalHex, ...r, role: this.#selfAdmittedRole(r.accountId) }))
+    return [...at.registers.joinRequests].map(([principalHex, r]) => ({ principalHex, ...r, role: this.#requestedRole(r) }))
   }
 
   /** Let a waiting device in with the role its account holds (or `role`), naming its account. */
   async approveJoin(principalHex: string, role?: AuthorityRole): Promise<void> {
     const request = this.session.authority?.latest().registers.joinRequests.get(principalHex)
     if (request === undefined) throw Object.assign(new Error('JOIN_REQUEST_UNKNOWN'), { code: 'JOIN_REQUEST_UNKNOWN' })
-    await this.admitMember({ principalHex, role: role ?? this.#selfAdmittedRole(request.accountId), accountId: request.accountId })
+    await this.admitMember({ principalHex, role: role ?? this.#requestedRole(request), ...(request.accountId !== undefined ? { accountId: request.accountId } : {}) })
   }
 
   /** Decline a waiting device's request (needs `admit`). */

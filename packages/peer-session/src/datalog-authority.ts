@@ -287,8 +287,11 @@ export type AuthorityAssertion =
 export type AdmissionMode = 'attested' | 'approval'
 
 /** A device that signed in while the log requires approval, waiting for an admitter. */
+/** A device waiting for approval: signed in as an account, or holding an invite (with its role). */
 export interface JoinRequest {
-  readonly accountId: string
+  readonly accountId?: string
+  readonly inviteId?: string
+  readonly role?: AuthorityRole
   readonly requestedAtMs: number
 }
 
@@ -1689,21 +1692,32 @@ export function applyAuthorityFact(
       case 'redeem': {
         const inv = next.invites.get(a.inviteId)
         if (inv === undefined || inv.revoked) return reject('AUTHORITY_INVITE_INVALID', 'no such invite, or it was withdrawn')
-        // A device that redeemed it already (a join retried after its answer was lost) is in
-        if (inv.redeemers.includes(author) && !next.revoked.has(author)) break
-        if (nowMs > inv.expiresAtMs) return reject('AUTHORITY_INVITE_EXPIRED', 'the invite expired')
-        if (inv.uses >= inv.maxUses) return reject('AUTHORITY_INVITE_EXHAUSTED', 'the invite has no uses left')
-        if (next.revoked.has(author)) return reject('AUTHORITY_UNAUTHORIZED', 'this device was removed; an admin re-admits it')
-        let valid: boolean
-        try {
-          valid = verifyMLDSA65Sync(hexToBytes(inv.publicKeyHex), inviteRedeemMessage({ logId: genesis.logId, inviteId: a.inviteId, deviceHex: author }), hexToBytes(a.signatureHex))
-        } catch {
-          valid = false
+        // A device that redeemed it already (a join retried after its answer was lost, or waiting
+        // for approval) spends nothing again
+        if (!inv.redeemers.includes(author) || next.revoked.has(author)) {
+          if (nowMs > inv.expiresAtMs) return reject('AUTHORITY_INVITE_EXPIRED', 'the invite expired')
+          if (inv.uses >= inv.maxUses) return reject('AUTHORITY_INVITE_EXHAUSTED', 'the invite has no uses left')
+          if (next.revoked.has(author)) return reject('AUTHORITY_UNAUTHORIZED', 'this device was removed; an admin re-admits it')
+          let valid: boolean
+          try {
+            valid = verifyMLDSA65Sync(hexToBytes(inv.publicKeyHex), inviteRedeemMessage({ logId: genesis.logId, inviteId: a.inviteId, deviceHex: author }), hexToBytes(a.signatureHex))
+          } catch {
+            valid = false
+          }
+          if (!valid) return reject('AUTHORITY_INVITE_INVALID', 'the invite signature does not cover this device and log')
+          next.invites.set(a.inviteId, { ...inv, uses: inv.uses + 1, redeemers: [...inv.redeemers, author] })
         }
-        if (!valid) return reject('AUTHORITY_INVITE_INVALID', 'the invite signature does not cover this device and log')
-        next.invites.set(a.inviteId, { ...inv, uses: inv.uses + 1, redeemers: [...inv.redeemers, author] })
         // An existing stronger role stays
-        if (!next.roles.has(author)) next.roles.set(author, inv.role)
+        if (next.roles.has(author)) break
+        // A log that requires approval keeps the redemption as a request: a forwarded invite link
+        // lets no one in unseen. An admitter approves it with the invite's role
+        if (next.admissionMode === 'approval') {
+          next.joinRequests.delete(author)
+          next.joinRequests.set(author, { inviteId: a.inviteId, role: inv.role, requestedAtMs: nowMs })
+          while (next.joinRequests.size > MAX_JOIN_REQUESTS) next.joinRequests.delete(next.joinRequests.keys().next().value!)
+          break
+        }
+        next.roles.set(author, inv.role)
         break
       }
       case 'open_join': {
