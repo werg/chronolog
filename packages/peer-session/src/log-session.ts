@@ -1209,6 +1209,9 @@ export class LogService {
    * Run one call alone and commit its writes together. A call that throws writes nothing, and the
    * logs it touched are loaded again from the store.
    */
+  /** Logs the current run read or changed. */
+  readonly #touched = new Set<string>()
+
   #run<T>(fn: () => Promise<T> | T): Promise<T> {
     const next = this.#queue.then(async () => {
       this.#tx = new Map()
@@ -1220,11 +1223,15 @@ export class LogService {
         this.#noticeAppended()
         return out
       } catch (err) {
+        // What this run changed in memory is not stored: drop the logs it read, so they load
+        // again from the store. Every other log stays cached.
         this.#tx = null
-        this.#logs.clear()
+        for (const logId of this.#touched) this.#logs.delete(logId)
         this.#seq = null
         this.#appended.clear()
         throw err
+      } finally {
+        this.#touched.clear()
       }
     })
     this.#queue = next.catch(() => undefined)
@@ -1381,6 +1388,7 @@ export class LogService {
 
   /** A log, loaded from the store on first use. */
   async #getLog(logId: string): Promise<HostLogState> {
+    this.#touched.add(logId)
     const log = this.#logs.get(logId) ?? (await this.#load(logId))
     if (log === null || log.deleted) throw new Error(`LOG_NOT_FOUND:${logId}`)
     return log
@@ -1434,6 +1442,7 @@ export class LogService {
       deleted: meta.deleted,
       frozen: meta.frozen ?? null,
     }
+    this.#touched.add(logId)
     this.#logs.set(logId, log)
     return log
   }
@@ -1608,6 +1617,7 @@ export class LogService {
       deleted: false,
       frozen: null,
     }
+    this.#touched.add(logId)
     this.#logs.set(logId, log)
     this.#saveMeta(log)
     this.#put(LogStoreKeys.clock(logId), createdAtMs)
@@ -2278,6 +2288,7 @@ export class LogService {
     domain: string,
     items: readonly { readonly publicFact?: SignedFact; readonly encryptedEnvelope?: EncryptedFactEnvelope }[],
   ): Promise<SubmitEntryResult[]> {
+    this.#touched.add(logId)
     const log = this.#logs.get(logId) ?? (await this.#load(logId))
     if (!log || log.deleted) return items.map(() => ({ ok: false, code: 'UNKNOWN_LOG', reason: `Log ${logId} not found` }))
     const dom = log.domains.get(domain)
