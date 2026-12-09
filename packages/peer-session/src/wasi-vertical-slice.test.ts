@@ -175,7 +175,8 @@ describe('Phase 6: End-to-End WASI Vertical Slice (vfs + proc + SnapshotHandle +
 
     // 3. Execute real `wasi-proc-v1` WASM process against captured snapshot bytes
     const wasmBytes = buildWorkerWasm()
-    const wasmHash = bytesToHex(sha256Sync(wasmBytes))
+    // The program as content the log holds: a write naming it declares it, and the session publishes it
+    const wasmRef = `cas:sha256-${await app.cas.put(wasmBytes, [], 'public')}`
     const intentId = bytesToHex(sha256Sync(utf8(`vertical-slice:${snap.revision.stateRoot}`)))
     const procRun = await runWasiProcess({
       wasmBytes,
@@ -200,7 +201,7 @@ describe('Phase 6: End-to-End WASI Vertical Slice (vfs + proc + SnapshotHandle +
 
     // 5. Spawn, yield DurableContinuation, schedule wake, and resume on a second runner with continuation fencing!
     const spawnSub = await app.submit({
-      updates: [{ topic: 'proc/1', input: { command: 'spawn', arguments: { pid: 'p1', profileId: 'wasi-proc-v1', programRef: `cas:sha256-${wasmHash}` } } }],
+      updates: [{ topic: 'proc/1', input: { command: 'spawn', arguments: { pid: 'p1', profileId: 'wasi-proc-v1', programRef: wasmRef } } }],
     })
     await app.sync()
     expect((await spawnSub.finalized()).outcome).toBe('accepted')
@@ -287,7 +288,7 @@ describe('Phase 6: End-to-End WASI Vertical Slice (vfs + proc + SnapshotHandle +
     const drvOld: DerivationRecordV2 = {
       format: 'chronolog-drv/v2',
       profile: 'wasi-proc-v1',
-      fn: `cas:sha256-${wasmHash}`,
+      fn: wasmRef,
       inputs: [{ name: '/work/input.txt', ref: inputStat.pageRoot }],
       params: { intentId },
       limits: { maxMemoryBytes: 128 * 1024 * 1024, maxFuel: 10_000_000 },
