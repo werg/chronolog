@@ -812,6 +812,33 @@ export const DEFAULT_DELEGATION_VIEW = 'delegation'
 
 const isGrantList = (g: readonly DelegationGrant[] | Pick<DelegationViewChanges, 'set' | 'removed'>): g is readonly DelegationGrant[] => Array.isArray(g)
 
+/** `lockboxes` in runs of at most `maxBytes` on the wire (each run holds at least one). */
+function lockboxChunks(lockboxes: readonly GroupLockbox[], maxBytes: number): GroupLockbox[][] {
+  const out: GroupLockbox[][] = []
+  let run: GroupLockbox[] = []
+  let bytes = 0
+  for (const lb of lockboxes) {
+    const size = encodeLogWire(lb).length + 1
+    if (run.length > 0 && bytes + size > maxBytes) {
+      out.push(run)
+      run = []
+      bytes = 0
+    }
+    run.push(lb)
+    bytes += size
+  }
+  if (run.length > 0) out.push(run)
+  return out
+}
+
+/** Recipients one `lockboxPresence` request asks about at most. */
+export const MAX_LOCKBOX_PRESENCE = 4096
+
+/** How `lockboxPresence` names a recipient: the SHA-256 of its device key's hex, in hex. */
+export function lockboxRecipientDigest(recipientHex: string): string {
+  return bytesToHex(sha256Sync(utf8(recipientHex)))
+}
+
 /** Entries one `readExportedView` page holds at most. */
 export const MAX_EXPORTED_VIEW_READ = 4096
 /** Bytes of keys and values one `readExportedView` page holds at most (beyond its first entry). */
@@ -2065,6 +2092,63 @@ export class LogService {
         }
       }
       return this.#get<GroupLockbox>(LogStoreKeys.lockbox(logId, group, epoch, recipientHex))
+    })
+  }
+
+  /**
+   * Every lockbox sealed to `recipientHex` (one request, however many groups and epochs), asked by
+   * the recipient (or a device holding its private keys, as a keyring) or a key courier.
+   */
+  listLockboxes(logId: string, request: SignedHostRequest<{ readonly recipientHex: string }>): Promise<readonly GroupLockbox[]> {
+    return this.#run(async () => {
+      const log = await this.#getLog(logId)
+      const checked = await this.#checkRequest(log, request, 'list_lockboxes', null)
+      if (!checked.ok) throw new Error(checked.reason)
+      const recipientHex = request.body?.recipientHex
+      if (typeof recipientHex !== 'string' || !/^[0-9a-f]{3904}$/u.test(recipientHex)) throw new Error('LOCKBOX_RECIPIENT_INVALID')
+      if (checked.signerHex !== recipientHex && !authorityAllows(log.authorityEval, checked.signerHex, 'deliver_keys', logId)) {
+        throw new Error('LOCKBOX_FETCH_UNAUTHORIZED: only the recipient or a key courier')
+      }
+      return this.#lockboxesFor(log, recipientHex)
+    })
+  }
+
+  /**
+   * Which recipients already hold a lockbox for each group epoch asked about: what a device that
+   * delivers keys (`admit`, `deliver_keys`) checks before sealing, in one request for up to
+   * `MAX_LOCKBOX_PRESENCE` recipients (named by `lockboxRecipientDigest`, not by their keys).
+   * Returns, for each epoch asked about, the digests that hold one.
+   */
+  lockboxPresence(
+    logId: string,
+    request: SignedHostRequest<{ readonly epochs: readonly { readonly group: string; readonly epoch: number; readonly recipients: readonly string[] }[] }>,
+  ): Promise<readonly (readonly string[])[]> {
+    return this.#run(async () => {
+      const log = await this.#getLog(logId)
+      const checked = await this.#checkRequest(log, request, 'lockbox_presence', null)
+      if (!checked.ok) throw new Error(checked.reason)
+      if (!['admit', 'deliver_keys', 'admin'].some(a => authorityAllows(log.authorityEval, checked.signerHex, a, logId))) {
+        throw new Error('LOCKBOX_FETCH_UNAUTHORIZED: only a device that delivers keys')
+      }
+      const epochs: readonly unknown[] = Array.isArray(request.body?.epochs) ? request.body.epochs : []
+      const asked = epochs.map(e => {
+        const { group, epoch, recipients } = (e ?? {}) as { group?: unknown; epoch?: unknown; recipients?: unknown }
+        if (typeof group !== 'string' || typeof epoch !== 'number' || !Number.isSafeInteger(epoch) || !Array.isArray(recipients)) {
+          throw new Error('LOCKBOX_PRESENCE_INVALID')
+        }
+        return { group, epoch, recipients: recipients as readonly unknown[] }
+      })
+      if (asked.reduce((n, e) => n + e.recipients.length, 0) > MAX_LOCKBOX_PRESENCE) {
+        throw new Error(`LOCKBOX_PRESENCE_INVALID: at most ${MAX_LOCKBOX_PRESENCE} recipients`)
+      }
+      const held: string[][] = []
+      for (const { group, epoch, recipients } of asked) {
+        // One scan of the epoch's lockboxes, whatever the number of recipients asked about
+        const prefix = LogStoreKeys.lockbox(logId, group, epoch, '')
+        const present = new Set((await this.#scan(prefix)).map(e => lockboxRecipientDigest(e.key.slice(prefix.length))))
+        held.push(recipients.filter((r): r is string => typeof r === 'string' && present.has(r)))
+      }
+      return held
     })
   }
 
@@ -4446,6 +4530,8 @@ export const LOG_SERVICE_METHODS = [
   'selfAdmit',
   'storeLockboxes',
   'fetchLockbox',
+  'listLockboxes',
+  'lockboxPresence',
   'getGroupEpochInfo',
   'submitEntry',
   'getLatestCheckpoint',
@@ -6444,11 +6530,13 @@ export class LogSession {
     if (at === undefined || !this.host) return 0
     let gained = 0
     const mine: GroupLockbox[] = []
+    // Every lockbox of `from` in one request, rather than one per group epoch
+    const held = new Map((await this.listLockboxes(from.publicKeyHex, from)).map(lb => [`${lb.group}@${lb.epoch}`, lb]))
     for (const [group, g] of at.registers.groups) {
       for (let epoch = 1; epoch <= g.currentEpoch; epoch++) {
         if (this.getGroupKey(group, epoch) !== null) continue
-        const lb = await this.fetchLockbox(group, epoch, from.publicKeyHex, from)
-        if (lb === null || lb.group !== group || lb.epoch !== epoch) continue
+        const lb = held.get(`${group}@${epoch}`)
+        if (lb === undefined || lb.recipientHex !== from.publicKeyHex) continue
         let epochKey: Uint8Array
         try {
           epochKey = (await openGroupLockbox({ logId: this.logId, lockbox: lb, identity: from })).epochKey
@@ -6481,7 +6569,11 @@ export class LogSession {
   /** Store lockboxes of started epochs on the host (members sealing keys for other members). */
   async storeLockboxes(lockboxes: readonly GroupLockbox[]): Promise<void> {
     if (!this.host) throw new Error('SESSION_NO_HOST')
-    if (lockboxes.length === 0) return
+    // In requests of at most LOG_BATCH_BYTES: a rotation at 1,000 members seals megabytes of them
+    for (const chunk of lockboxChunks(lockboxes, LOG_BATCH_BYTES)) await this.#storeLockboxChunk(chunk)
+  }
+
+  async #storeLockboxChunk(lockboxes: readonly GroupLockbox[]): Promise<void> {
     const res = await this.#withHostClock(() => this.host!.storeLockboxes(this.logId, this.#request('store_lockboxes', this.logId, { lockboxes })))
     if (!res.ok) throw new Error(`LOCKBOXES_REJECTED:${res.reason}`)
   }
@@ -6571,8 +6663,13 @@ export class LogSession {
   async submitAuthority(assertions: readonly AuthorityAssertion[], options?: { readonly lockboxes?: readonly GroupLockbox[] }): Promise<AuthorityFactResult> {
     if (!this.host) throw new Error('SESSION_NO_HOST')
     const fact = createAuthorityFact({ logId: this.logId, author: this.identity, authorTimeMs: this.#hostNow(), assertions })
-    const res = await this.host.submitAuthorityFact(this.logId, fact, options)
-    if (res.ok) await this.#pullAuthority()
+    // A request stays within LOG_BATCH_BYTES: the fact takes the lockboxes that fit, the rest follow it
+    const [first = [], ...rest] = lockboxChunks(options?.lockboxes ?? [], LOG_BATCH_BYTES - encodeLogWire(fact).length)
+    const res = await this.host.submitAuthorityFact(this.logId, fact, first.length > 0 ? { lockboxes: first } : undefined)
+    if (res.ok) {
+      for (const chunk of rest) await this.#storeLockboxChunk(chunk)
+      await this.#pullAuthority()
+    }
     return res
   }
 
@@ -6924,6 +7021,46 @@ export class LogSession {
     return this.#withHostClock(() => this.host!.fetchLockbox(this.logId, group, epoch, recipientHex, {
       reader: signHostRequest({ action: 'fetch_lockbox', logId: this.logId, body: { group, epoch, recipientHex }, issuedAtMs: this.#hostNow(), signer }),
     }))
+  }
+
+  /** Every lockbox sealed to `recipientHex`, asked as `signer` (this device by default). */
+  listLockboxes(recipientHex: string, signer: LogPrincipalIdentity = this.identity): Promise<readonly GroupLockbox[]> {
+    if (!this.host) return Promise.resolve([])
+    return this.#withHostClock(() => this.host!.listLockboxes(this.logId, signHostRequest({
+      action: 'list_lockboxes', logId: this.logId, body: { recipientHex }, issuedAtMs: this.#hostNow(), signer,
+    })))
+  }
+
+  /**
+   * Of `wanted` (group epochs and their recipients' device keys), the `group@epoch:recipientHex`
+   * that already hold a lockbox, asked in as few requests as `MAX_LOCKBOX_PRESENCE` allows.
+   */
+  async lockboxPresence(wanted: readonly { readonly group: string; readonly epoch: number; readonly recipientHex: string }[]): Promise<Set<string>> {
+    const held = new Set<string>()
+    if (!this.host) return held
+    for (let i = 0; i < wanted.length; i += MAX_LOCKBOX_PRESENCE) {
+      const epochs = new Map<string, { group: string; epoch: number; recipients: string[]; readonly keys: Map<string, string> }>()
+      for (const w of wanted.slice(i, i + MAX_LOCKBOX_PRESENCE)) {
+        const id = `${w.group}@${w.epoch}`
+        let e = epochs.get(id)
+        if (e === undefined) epochs.set(id, (e = { group: w.group, epoch: w.epoch, recipients: [], keys: new Map() }))
+        const digest = lockboxRecipientDigest(w.recipientHex)
+        e.recipients.push(digest)
+        e.keys.set(digest, w.recipientHex)
+      }
+      const asked = [...epochs.values()]
+      const body = { epochs: asked.map(({ group, epoch, recipients }) => ({ group, epoch, recipients })) }
+      const present = await this.#withHostClock(() => this.host!.lockboxPresence(this.logId, signHostRequest({
+        action: 'lockbox_presence', logId: this.logId, body, issuedAtMs: this.#hostNow(), signer: this.identity,
+      })))
+      for (const [j, e] of asked.entries()) {
+        for (const d of present[j] ?? []) {
+          const recipientHex = e.keys.get(d)
+          if (recipientHex !== undefined) held.add(`${e.group}@${e.epoch}:${recipientHex}`)
+        }
+      }
+    }
+    return held
   }
 
   /** Learn the service's clock (after a request was refused as stale). */

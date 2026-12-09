@@ -449,9 +449,6 @@ export interface LogContent {
   readonly store: ApplicationContent
 }
 
-/** Lockbox lookups an admitter has in flight at once while it delivers keys. */
-const DELIVERY_CONCURRENCY = 8
-
 export class LogApplicationSession {
   readonly session: LogSession
   readonly genesis: DomainLogGenesis
@@ -1725,24 +1722,22 @@ export class LogApplicationSession {
     }
     const lockboxes: GroupLockbox[] = []
     const pseudonyms = new Map<string, { group: string; epoch: number; hashes: string[] }>()
-    for (let i = 0; i < todo.length; i += DELIVERY_CONCURRENCY) {
-      const batch = todo.slice(i, i + DELIVERY_CONCURRENCY)
-      const held = await Promise.all(batch.map(t => this.session.fetchLockbox(t.group, t.epoch, t.member.principalHex)))
-      for (const [j, t] of batch.entries()) {
-        if (held[j] === null) {
-          const pseudonym = t.hidden && t.member.capabilities.includes('write') ? createPseudonym() : null
-          if (pseudonym !== null) {
-            const list = pseudonyms.get(`${t.group}@${t.epoch}`) ?? { group: t.group, epoch: t.epoch, hashes: [] }
-            list.hashes.push(pseudonym.hash)
-            pseudonyms.set(`${t.group}@${t.epoch}`, list)
-          }
-          lockboxes.push(await sealGroupLockbox({
-            logId: this.logId, group: t.group, epoch: t.epoch, epochKey: t.key,
-            recipientPublicKeyHex: t.member.principalHex,
-            recipientWrapPublicKey: hexToBytes(at.registers.wrapKeys.get(t.member.principalHex)!),
-            ...(pseudonym !== null ? { pseudonymSeed: pseudonym.seed } : {}),
-          }))
+    // Which of them the host already holds a lockbox for: one request per MAX_LOCKBOX_PRESENCE, not one each
+    const held = await this.session.lockboxPresence(todo.map(t => ({ group: t.group, epoch: t.epoch, recipientHex: t.member.principalHex })))
+    for (const t of todo) {
+      if (!held.has(`${t.group}@${t.epoch}:${t.member.principalHex}`)) {
+        const pseudonym = t.hidden && t.member.capabilities.includes('write') ? createPseudonym() : null
+        if (pseudonym !== null) {
+          const list = pseudonyms.get(`${t.group}@${t.epoch}`) ?? { group: t.group, epoch: t.epoch, hashes: [] }
+          list.hashes.push(pseudonym.hash)
+          pseudonyms.set(`${t.group}@${t.epoch}`, list)
         }
+        lockboxes.push(await sealGroupLockbox({
+          logId: this.logId, group: t.group, epoch: t.epoch, epochKey: t.key,
+          recipientPublicKeyHex: t.member.principalHex,
+          recipientWrapPublicKey: hexToBytes(at.registers.wrapKeys.get(t.member.principalHex)!),
+          ...(pseudonym !== null ? { pseudonymSeed: pseudonym.seed } : {}),
+        }))
       }
     }
     if (pseudonyms.size > 0) {

@@ -39,9 +39,12 @@ import {
 } from '@chronolog/kernel'
 import type { DomainProgram, NegentropyItem } from '@chronolog/kernel'
 import {
+  LogApplicationSession,
   LogService,
   LogSession,
   createApplicationSession,
+  generateEpochKey,
+  groupEpoch,
   createLogGenesis,
   createLogIdentity,
   openApplicationDevice,
@@ -549,6 +552,89 @@ async function measureDelegationImport(size: number): Promise<{
   return { firstFacts: first.facts, firstMs: first.ms, changeReadEntries: change.entries, changeFactBytes: change.bytes, changeHashes: hashes, changeMs: change.ms }
 }
 
+/**
+ * Key delivery on a log of `members` readers with wrap keys: the requests an administrator's sync
+ * makes to deliver every member's lockbox, a fresh administrator device's sync (which checks them
+ * all again), and a removal that rotates the group (sealing a lockbox for every remaining member).
+ */
+async function measureKeyDelivery(members: number): Promise<{ readonly deliver: Record<string, number>; readonly fresh: Record<string, number>; readonly rotate: Record<string, number>; readonly deliverMs: number }> {
+  const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+  const calls = new Map<string, number>()
+  const host = new Proxy(service, {
+    get(target, prop) {
+      const value = Reflect.get(target, prop, target) as unknown
+      if (typeof value !== 'function') return value
+      return (...args: unknown[]) => {
+        calls.set(String(prop), (calls.get(String(prop)) ?? 0) + 1)
+        return (value as (...a: unknown[]) => unknown).apply(target, args)
+      }
+    },
+  })
+  const take = (): Record<string, number> => {
+    const out = Object.fromEntries(calls)
+    calls.clear()
+    return out
+  }
+  const owner = createLogIdentity()
+  const group = 'd'.repeat(64)
+  const key = generateEpochKey()
+  const genesis = await createLog(service, { creator: owner, domains: [{ domain: 'notes', label: group, isDefaultDomain: true, topics: ['notes'], order: 'arrival' }], initialGroups: [groupEpoch(group, key)] })
+  const open = () => LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+  const admin = await open()
+  admin.session.setGroupKey(group, 1, key)
+  await admin.sync()
+  const wrapKeyHex = bytesToHex(createLogIdentity().wrapPublicKey)
+  const device = (i: number): string => {
+    let hex = ''
+    for (let k = 0; k < 61; k++) hex += bytesToHex(sha256Sync(utf8(`bench:key-delivery:${i}:${k}`)))
+    return hex
+  }
+  for (let i = 0; i < members; i += 50) {
+    const batch = Array.from({ length: Math.min(50, members - i) }, (_, k) => device(i + k))
+    const res = await admin.session.submitAuthority(batch.flatMap(p => [{ relation: 'admit' as const, principalHex: p, role: 'reader' as const }, { relation: 'member_wrap_key' as const, principalHex: p, wrapKeyHex }]))
+    assert(res.ok, `bench admission at ${members} rejected`)
+  }
+  take()
+  const start = performance.now()
+  await admin.sync()
+  const deliverMs = performance.now() - start
+  const deliver = take()
+  await admin.close()
+  const again = await open()
+  again.session.setGroupKey(group, 1, key)
+  await again.sync()
+  const fresh = take()
+  await again.removeMember(device(0))
+  const rotate = take()
+  await again.close()
+  return { deliver, fresh, rotate, deliverMs }
+}
+
+async function checkKeyDeliveryRequests(): Promise<Record<string, number>> {
+  const at100 = await measureKeyDelivery(100)
+  const at1000 = await measureKeyDelivery(1_000)
+  const n = (r: Record<string, number>, k: string): number => r[k] ?? 0
+  // Counters: delivering to 1,000 members asks once which hold a lockbox, not once per member, and
+  // uploads them in a few requests within LOG_BATCH_BYTES
+  for (const [label, r] of [['deliver', at1000.deliver], ['fresh', at1000.fresh]] as const) {
+    assert(n(r, 'fetchLockbox') <= 1, `${label} at 1,000 members fetched ${n(r, 'fetchLockbox')} lockboxes one by one`)
+    assert(n(r, 'lockboxPresence') <= 1, `${label} at 1,000 members asked ${n(r, 'lockboxPresence')} presence requests`)
+  }
+  assert(n(at1000.deliver, 'storeLockboxes') <= 6, `delivering 1,000 lockboxes took ${n(at1000.deliver, 'storeLockboxes')} uploads`)
+  assert(n(at1000.deliver, 'storeLockboxes') >= 2, 'delivering 1,000 lockboxes must split its upload within LOG_BATCH_BYTES')
+  assert(n(at1000.rotate, 'storeLockboxes') >= 1, 'a rotation at 1,000 members must split its lockboxes within LOG_BATCH_BYTES')
+  // Wall time, generous: sealing 1,000 ML-KEM lockboxes dominates
+  assert(at1000.deliverMs <= 15_000, `delivering keys to 1,000 members took ${Math.round(at1000.deliverMs)} ms (> 15 s)`)
+  return {
+    deliverRequests100: Object.values(at100.deliver).reduce((a, b) => a + b, 0),
+    deliverRequests1000: Object.values(at1000.deliver).reduce((a, b) => a + b, 0),
+    deliverUploads1000: n(at1000.deliver, 'storeLockboxes'),
+    freshSyncRequests1000: Object.values(at1000.fresh).reduce((a, b) => a + b, 0),
+    rotateUploads1000: n(at1000.rotate, 'storeLockboxes'),
+    deliverMs1000: Math.round(at1000.deliverMs),
+  }
+}
+
 async function checkDelegationImportScaling(): Promise<Record<string, number>> {
   const at1k = await measureDelegationImport(1_000)
   const at10k = await measureDelegationImport(10_000)
@@ -881,6 +967,7 @@ const report = {
   datalogO1DeltaAndSemiNaiveJet: await checkDatalogO1DeltaAndSemiNaiveJet(),
   authorityAdmissionScaling: checkAuthorityAdmissionScaling(),
   delegationImportScaling: await checkDelegationImportScaling(),
+  keyDeliveryRequests: await checkKeyDeliveryRequests(),
   negentropyO1PrefixFingerprints: checkNegentropyO1PrefixFingerprints(),
   logSessionBatchedCatchup: await checkLogSessionBatchedCatchup(),
   sqliteCasCleanForkScaling: await checkSqliteCasCleanForkScaling(),

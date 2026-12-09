@@ -3408,6 +3408,8 @@ export type HostRequestAction =
   | 'signal'
   | 'signal_poll'
   | 'fetch_lockbox'
+  | 'list_lockboxes'
+  | 'lockbox_presence'
 
 export interface SignedHostRequest<B = unknown> {
   readonly action: HostRequestAction
