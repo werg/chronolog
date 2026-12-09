@@ -3,7 +3,15 @@
 //! Replaces hardcoded Rust preset twins with one general engine that executes any
 //! stratified Chronolog Datalog program (all 7 standard presets and custom programs)
 //! using `BTreeMap`/`BTreeSet` only, zero external crates, and deterministic logical fuel.
+//!
+//! It runs the reference interpreter's algorithm (`reference.ts`, DATALOG_SPEC §6.2 / §7):
+//! semi-naive strata (the delta atom joined first when its arguments are plain, earlier atoms
+//! reading `total \ delta`, recursive strata seeded with their asserted facts) and hash-index
+//! probes on the ground argument positions of every atom. Its step counter is the reference's
+//! `sqlSteps`: one per tuple of a probed bucket (one per fully ground probe of a non-empty
+//! relation), aggregate row and rule-level rank entry.
 
+use core::cell::RefCell;
 use core::fmt::Write as _;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -111,6 +119,7 @@ struct Rule {
 }
 
 struct Stratum {
+    recursive: bool,
     rel_ids: BTreeSet<u16>,
     rules: Vec<Rule>,
 }
@@ -404,7 +413,7 @@ fn decode_program(buf: &[u8]) -> Result<Program, i32> {
     let num_strata = r.u16()? as usize;
     let mut strata = Vec::with_capacity(num_strata);
     for _ in 0..num_strata {
-        let _is_recursive = r.u8()? != 0;
+        let recursive = r.u8()? != 0;
         let nsr = r.u16()? as usize;
         let mut rel_ids = BTreeSet::new();
         for _ in 0..nsr {
@@ -432,7 +441,11 @@ fn decode_program(buf: &[u8]) -> Result<Program, i32> {
                 body,
             });
         }
-        strata.push(Stratum { rel_ids, rules });
+        strata.push(Stratum {
+            recursive,
+            rel_ids,
+            rules,
+        });
     }
     let num_checks = r.u16()? as usize;
     let mut checks = Vec::with_capacity(num_checks);
@@ -472,7 +485,124 @@ fn decode_program(buf: &[u8]) -> Result<Program, i32> {
 }
 
 type Env = Vec<Option<Val>>;
-type RelStore = Vec<BTreeSet<Vec<Val>>>;
+type Tuple = Vec<Val>;
+/// `(arity, ground columns)` -> ground values -> the tuples holding them.
+type Indexes = BTreeMap<(usize, Vec<usize>), BTreeMap<Tuple, Vec<Tuple>>>;
+
+/// One relation: its tuples plus hash indexes on the column sets atoms probe, built on first use
+/// and maintained on every insertion from then on.
+#[derive(Default)]
+struct Rel {
+    set: BTreeSet<Tuple>,
+    indexes: RefCell<Indexes>,
+}
+
+impl Rel {
+    fn insert(&mut self, t: Tuple) -> bool {
+        if self.set.contains(&t) {
+            return false;
+        }
+        for ((arity, cols), index) in self.indexes.get_mut().iter_mut() {
+            if t.len() == *arity {
+                let key: Tuple = cols.iter().map(|&c| t[c].clone()).collect();
+                index.entry(key).or_default().push(t.clone());
+            }
+        }
+        self.set.insert(t);
+        true
+    }
+
+    fn is_empty(&self) -> bool {
+        self.set.is_empty()
+    }
+}
+
+type RelStore = Vec<Rel>;
+
+fn new_store(n: usize) -> RelStore {
+    (0..n).map(|_| Rel::default()).collect()
+}
+
+fn is_plain(e: &Expr) -> bool {
+    matches!(e, Expr::Var(_) | Expr::Wildcard | Expr::Lit(_))
+}
+
+/// Every match of `args` in `rel` (minus the tuples of `minus`) under `env`, exactly as
+/// `matchAtomInRelation`: nothing for an empty relation; one step for a fully ground atom; otherwise
+/// one step per tuple of the bucket the ground positions select (the whole relation when none is
+/// ground), matching only the open positions.
+fn probe(
+    args: &[Expr],
+    rel: &Rel,
+    minus: Option<&Rel>,
+    env: &[Option<Val>],
+    meter: &mut FuelMeter,
+    out: &mut Vec<Env>,
+) -> Result<(), ()> {
+    if rel.is_empty() {
+        return Ok(());
+    }
+    let mut ground_cols = Vec::new();
+    let mut ground_vals = Vec::new();
+    let mut open = Vec::new();
+    for (i, a) in args.iter().enumerate() {
+        let v = match a {
+            Expr::Wildcard => None,
+            other => eval_expr(other, env),
+        };
+        match v {
+            Some(v) => {
+                ground_cols.push(i);
+                ground_vals.push(v);
+            }
+            None => open.push(i),
+        }
+    }
+    let excluded = |t: &Tuple| minus.is_some_and(|m| m.set.contains(t));
+    if open.is_empty() {
+        meter.step()?;
+        if rel.set.contains(&ground_vals) && !excluded(&ground_vals) {
+            out.push(env.to_vec());
+        }
+        return Ok(());
+    }
+    let mut visit = |t: &Tuple, meter: &mut FuelMeter| -> Result<(), ()> {
+        meter.step()?;
+        if t.len() != args.len() || excluded(t) {
+            return Ok(());
+        }
+        let mut next = env.to_vec();
+        for &i in &open {
+            if !match_pattern(&args[i], &t[i], &mut next) {
+                return Ok(());
+            }
+        }
+        out.push(next);
+        Ok(())
+    };
+    if ground_cols.is_empty() {
+        for t in &rel.set {
+            visit(t, meter)?;
+        }
+        return Ok(());
+    }
+    let key = (args.len(), ground_cols);
+    if !rel.indexes.borrow().contains_key(&key) {
+        let mut index: BTreeMap<Tuple, Vec<Tuple>> = BTreeMap::new();
+        for t in rel.set.iter().filter(|t| t.len() == key.0) {
+            let k: Tuple = key.1.iter().map(|&c| t[c].clone()).collect();
+            index.entry(k).or_default().push(t.clone());
+        }
+        rel.indexes.borrow_mut().insert(key.clone(), index);
+    }
+    let indexes = rel.indexes.borrow();
+    if let Some(bucket) = indexes.get(&key).and_then(|i| i.get(&ground_vals)) {
+        for t in bucket {
+            visit(t, meter)?;
+        }
+    }
+    Ok(())
+}
 
 fn eval_expr(expr: &Expr, env: &[Option<Val>]) -> Option<Val> {
     match expr {
@@ -580,19 +710,6 @@ fn match_pattern(pat: &Expr, val: &Val, env: &mut [Option<Val>]) -> bool {
     }
 }
 
-fn match_tuple(args: &[Expr], tuple: &[Val], base_env: &[Option<Val>]) -> Option<Env> {
-    if args.len() != tuple.len() {
-        return None;
-    }
-    let mut env = base_env.to_vec();
-    for (pat, val) in args.iter().zip(tuple.iter()) {
-        if !match_pattern(pat, val, &mut env) {
-            return None;
-        }
-    }
-    Some(env)
-}
-
 fn expr_uses_var(expr: &Expr, var: u16) -> bool {
     match expr {
         Expr::Var(v) => *v == var,
@@ -667,7 +784,6 @@ fn sort_rank_group(group: &mut Vec<(Val, Env)>) -> Result<(), ()> {
 fn eval_body(
     body: &[Lit],
     total: &RelStore,
-    prev: &RelStore,
     delta: Option<&RelStore>,
     delta_atom_pos: isize,
     initial: Vec<Env>,
@@ -696,7 +812,7 @@ fn eval_body(
                     pre.push(lit.clone());
                 }
             }
-            let pre_envs = eval_flat(&pre, total, prev, delta, delta_atom_pos, initial, meter)?;
+            let pre_envs = eval_flat(&pre, total, delta, delta_atom_pos, initial, meter)?;
             let mut dedup: BTreeSet<Env> = BTreeSet::new();
             for e in pre_envs {
                 dedup.insert(e);
@@ -727,25 +843,53 @@ fn eval_body(
             if post.is_empty() {
                 return Ok(ranked);
             }
-            return eval_flat(&post, total, prev, None, -1, ranked, meter);
+            return eval_flat(&post, total, None, -1, ranked, meter);
         }
     }
 
-    eval_flat(body, total, prev, delta, delta_atom_pos, initial, meter)
+    eval_flat(body, total, delta, delta_atom_pos, initial, meter)
 }
 
 fn eval_flat(
     body: &[Lit],
     total: &RelStore,
-    prev: &RelStore,
     delta: Option<&RelStore>,
     delta_atom_pos: isize,
     mut envs: Vec<Env>,
     meter: &mut FuelMeter,
 ) -> Result<Vec<Env>, ()> {
-    let mut atom_seq: isize = 0;
+    // Positive atoms carry their ordinal; a semi-naive delta atom with plain arguments joins first.
+    let delta_index = if delta.is_some() { delta_atom_pos } else { -1 };
+    let mut order: Vec<(usize, isize)> = Vec::with_capacity(body.len());
+    let mut ordinal: isize = 0;
+    for (i, lit) in body.iter().enumerate() {
+        if let Lit::PosAtom { args, .. } = lit {
+            if ordinal == delta_index && !order.is_empty() && args.iter().all(is_plain) {
+                order.insert(0, (i, ordinal));
+            } else {
+                order.push((i, ordinal));
+            }
+            ordinal += 1;
+        } else {
+            order.push((i, -1));
+        }
+    }
 
-    for lit in body {
+    // A positive atom over an empty relation matches nothing, so neither does the body: no literal runs
+    for &(lit_idx, atom_ordinal) in &order {
+        if let Lit::PosAtom { rel, .. } = &body[lit_idx] {
+            let set = match delta {
+                Some(d) if atom_ordinal == delta_index => &d[*rel as usize],
+                _ => &total[*rel as usize],
+            };
+            if set.is_empty() {
+                return Ok(Vec::new());
+            }
+        }
+    }
+
+    for (lit_idx, atom_ordinal) in order {
+        let lit = &body[lit_idx];
         if envs.is_empty() {
             return Ok(envs);
         }
@@ -753,40 +897,22 @@ fn eval_flat(
         match lit {
             Lit::PosAtom { rel, args } => {
                 let rel_idx = *rel as usize;
-                let set = if let (Some(d), true) = (delta, delta_atom_pos >= 0) {
-                    if atom_seq == delta_atom_pos {
-                        &d[rel_idx]
-                    } else if atom_seq < delta_atom_pos {
-                        &prev[rel_idx]
-                    } else {
-                        &total[rel_idx]
-                    }
-                } else {
-                    &total[rel_idx]
+                let (set, minus) = match delta {
+                    Some(d) if atom_ordinal == delta_index => (&d[rel_idx], None),
+                    Some(d) if atom_ordinal < delta_index => (&total[rel_idx], Some(&d[rel_idx])),
+                    _ => (&total[rel_idx], None),
                 };
-                atom_seq += 1;
-
                 for env in &envs {
-                    for tuple in set {
-                        meter.step()?;
-                        if let Some(m) = match_tuple(args, tuple, env) {
-                            next.push(m);
-                        }
-                    }
+                    probe(args, set, minus, env, meter, &mut next)?;
                 }
             }
             Lit::NegAtom { rel, args } => {
                 let set = &total[*rel as usize];
+                let mut matches = Vec::new();
                 for env in envs {
-                    let mut matched = false;
-                    for tuple in set {
-                        meter.step()?;
-                        if match_tuple(args, tuple, &env).is_some() {
-                            matched = true;
-                            break;
-                        }
-                    }
-                    if !matched {
+                    matches.clear();
+                    probe(args, set, None, &env, meter, &mut matches)?;
+                    if matches.is_empty() {
                         next.push(env);
                     }
                 }
@@ -843,8 +969,7 @@ fn eval_flat(
                 sub_body,
             } => {
                 for mut env in envs {
-                    let sub_envs =
-                        eval_body(sub_body, total, total, None, -1, vec![env.clone()], meter)?;
+                    let sub_envs = eval_body(sub_body, total, None, -1, vec![env.clone()], meter)?;
                     let agg_val = match op {
                         AggOp::Count => {
                             let mut distinct: BTreeSet<Vec<Val>> = BTreeSet::new();
@@ -913,7 +1038,7 @@ fn eval_flat(
             } => {
                 let slot = *rank_var as usize;
                 for env in envs {
-                    let sub_envs = eval_body(sb, total, total, None, -1, vec![env], meter)?;
+                    let sub_envs = eval_body(sb, total, None, -1, vec![env], meter)?;
                     let mut parts: BTreeMap<Val, Vec<(Val, Env)>> = BTreeMap::new();
                     for se in sub_envs {
                         if let (Some(kv), Some(ov)) = (eval_expr(key, &se), eval_expr(order, &se)) {
@@ -923,7 +1048,6 @@ fn eval_flat(
                     for (_kv, mut group) in parts {
                         sort_rank_group(&mut group)?;
                         for (i, (_ov, mut e)) in group.into_iter().enumerate() {
-                            meter.step()?;
                             let rv = Val::Int((i + 1) as i128);
                             match &e[slot] {
                                 None => {
@@ -947,7 +1071,6 @@ fn eval_flat(
 fn fire_rule(
     rule: &Rule,
     total: &RelStore,
-    prev: &RelStore,
     delta: Option<&RelStore>,
     stratum_rels: &BTreeSet<u16>,
     out_delta: &mut RelStore,
@@ -956,9 +1079,8 @@ fn fire_rule(
     let hrel = rule.head_rel as usize;
     let init = vec![vec![None; rule.num_vars]];
 
-    let mut emit = |envs: Vec<Env>, meter: &mut FuelMeter| -> Result<(), ()> {
+    let emit = |envs: Vec<Env>, out_delta: &mut RelStore| {
         for env in envs {
-            meter.step()?;
             let mut tuple = Vec::with_capacity(rule.head_args.len());
             let mut ok = true;
             for arg in &rule.head_args {
@@ -969,16 +1091,16 @@ fn fire_rule(
                     break;
                 }
             }
-            if ok && !total[hrel].contains(&tuple) {
+            if ok && !total[hrel].set.contains(&tuple) {
                 out_delta[hrel].insert(tuple);
             }
         }
-        Ok(())
     };
 
     let Some(d) = delta else {
-        let envs = eval_body(&rule.body, total, prev, None, -1, init, meter)?;
-        return emit(envs, meter);
+        let envs = eval_body(&rule.body, total, None, -1, init, meter)?;
+        emit(envs, out_delta);
+        return Ok(());
     };
 
     let mut atom_seq: isize = 0;
@@ -987,8 +1109,8 @@ fn fire_rule(
             let pos = atom_seq;
             atom_seq += 1;
             if stratum_rels.contains(rel) && !d[*rel as usize].is_empty() {
-                let envs = eval_body(&rule.body, total, prev, Some(d), pos, init.clone(), meter)?;
-                emit(envs, meter)?;
+                let envs = eval_body(&rule.body, total, Some(d), pos, init.clone(), meter)?;
+                emit(envs, out_delta);
             }
         }
     }
@@ -998,10 +1120,8 @@ fn fire_rule(
 fn eval_check(chk: &Check, total: &RelStore, meter: &mut FuelMeter) -> Result<bool, ()> {
     let init = vec![vec![None; chk.num_vars]];
     match chk.mode {
-        CheckMode::If => Ok(!eval_body(&chk.body, total, total, None, -1, init, meter)?.is_empty()),
-        CheckMode::Reject => {
-            Ok(eval_body(&chk.body, total, total, None, -1, init, meter)?.is_empty())
-        }
+        CheckMode::If => Ok(!eval_body(&chk.body, total, None, -1, init, meter)?.is_empty()),
+        CheckMode::Reject => Ok(eval_body(&chk.body, total, None, -1, init, meter)?.is_empty()),
         CheckMode::All => {
             let premises: Vec<Lit> = chk
                 .body
@@ -1016,13 +1136,11 @@ fn eval_check(chk: &Check, total: &RelStore, meter: &mut FuelMeter) -> Result<bo
                 .cloned()
                 .collect();
             if premises.is_empty() {
-                return Ok(
-                    !eval_body(&constraints, total, total, None, -1, init, meter)?.is_empty(),
-                );
+                return Ok(!eval_body(&constraints, total, None, -1, init, meter)?.is_empty());
             }
-            let p_envs = eval_body(&premises, total, total, None, -1, init, meter)?;
+            let p_envs = eval_body(&premises, total, None, -1, init, meter)?;
             for pe in p_envs {
-                let ok = eval_body(&constraints, total, total, None, -1, vec![pe], meter)?;
+                let ok = eval_body(&constraints, total, None, -1, vec![pe], meter)?;
                 if ok.is_empty() {
                     return Ok(false);
                 }
@@ -1036,16 +1154,14 @@ pub fn evaluate_program_bin(buf: &[u8]) -> Result<String, i32> {
     take_refusal();
     let prog = decode_program(buf)?;
     let num_rels = prog.rels.len();
-    let mut total: RelStore = vec![BTreeSet::new(); num_rels];
+    let mut total: RelStore = new_store(num_rels);
+    // Asserted facts per relation: they seed the first delta of a recursive stratum (as in `evaluateStratum`)
+    let mut asserted: Vec<BTreeSet<Tuple>> = vec![BTreeSet::new(); num_rels];
     let mut meter = FuelMeter::new(prog.budget_steps);
 
-    for (rel, tuple) in prog.ground_facts {
+    for (rel, tuple) in prog.ground_facts.into_iter().chain(prog.base_facts) {
         if (rel as usize) < num_rels {
-            total[rel as usize].insert(tuple);
-        }
-    }
-    for (rel, tuple) in prog.base_facts {
-        if (rel as usize) < num_rels {
+            asserted[rel as usize].insert(tuple.clone());
             total[rel as usize].insert(tuple);
         }
     }
@@ -1057,18 +1173,9 @@ pub fn evaluate_program_bin(buf: &[u8]) -> Result<String, i32> {
             if stratum.rules.is_empty() {
                 continue;
             }
-            let mut delta: RelStore = vec![BTreeSet::new(); num_rels];
+            let mut delta: RelStore = new_store(num_rels);
             for rule in &stratum.rules {
-                if fire_rule(
-                    rule,
-                    &total,
-                    &total,
-                    None,
-                    &stratum.rel_ids,
-                    &mut delta,
-                    &mut meter,
-                )
-                .is_err()
+                if fire_rule(rule, &total, None, &stratum.rel_ids, &mut delta, &mut meter).is_err()
                 {
                     break 'eval;
                 }
@@ -1079,20 +1186,30 @@ pub fn evaluate_program_bin(buf: &[u8]) -> Result<String, i32> {
                 let r = rid as usize;
                 if !delta[r].is_empty() {
                     any_new = true;
-                    for t in &delta[r] {
+                    for t in &delta[r].set {
                         total[r].insert(t.clone());
                     }
                 }
             }
+            if stratum.recursive {
+                for &rid in &stratum.rel_ids {
+                    let r = rid as usize;
+                    if !asserted[r].is_empty() {
+                        any_new = true;
+                        for t in &asserted[r] {
+                            delta[r].insert(t.clone());
+                        }
+                    }
+                }
+            }
 
+            // Atoms before the delta atom read `total \ delta` through the delta itself (no copy).
             while any_new {
-                let prev = total.clone();
-                let mut next_delta: RelStore = vec![BTreeSet::new(); num_rels];
+                let mut next_delta: RelStore = new_store(num_rels);
                 for rule in &stratum.rules {
                     if fire_rule(
                         rule,
                         &total,
-                        &prev,
                         Some(&delta),
                         &stratum.rel_ids,
                         &mut next_delta,
@@ -1108,7 +1225,7 @@ pub fn evaluate_program_bin(buf: &[u8]) -> Result<String, i32> {
                     let r = rid as usize;
                     if !next_delta[r].is_empty() {
                         any_new = true;
-                        for t in &next_delta[r] {
+                        for t in &next_delta[r].set {
                             total[r].insert(t.clone());
                         }
                     }
@@ -1135,7 +1252,7 @@ pub fn evaluate_program_bin(buf: &[u8]) -> Result<String, i32> {
             if !decl.is_derived {
                 continue;
             }
-            for tuple in &total[rid] {
+            for tuple in &total[rid].set {
                 out.push_str("D\t");
                 out.push_str(&decl.name);
                 for v in tuple {

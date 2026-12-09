@@ -234,6 +234,145 @@ interface StratumPlan {
   readonly dred: boolean
 }
 
+/**
+ * Split a stratum plan into one plan per strongly connected component of its head relations (Tarjan,
+ * visiting heads in stratum order), in dependency order. Each component is recursive only when a rule
+ * reads a head of its own component; it is DRed-maintained when every one of its rules is.
+ */
+function splitStratumPlan(plan: StratumPlan, dredRules: ReadonlyMap<RuleStmt, unknown>): StratumPlan[] {
+  const heads = plan.stratum.relations.filter(r => plan.heads.has(r))
+  if (heads.length <= 1) return [plan]
+  const rulesOf = new Map<string, Stratum['rules'][number][]>()
+  const readsOf = new Map<string, Set<string>>()
+  for (const entry of plan.stratum.rules) {
+    const h = entry.rule.head.predicate
+    let rules = rulesOf.get(h)
+    if (rules === undefined) { rules = []; rulesOf.set(h, rules) }
+    rules.push(entry)
+    let reads = readsOf.get(h)
+    if (reads === undefined) { reads = new Set(); readsOf.set(h, reads) }
+    collectBodyInputRelations(entry.rule.body, reads)
+  }
+  const index = new Map<string, number>()
+  const low = new Map<string, number>()
+  const stack: string[] = []
+  const onStack = new Set<string>()
+  const components: string[][] = []
+  const visit = (v: string): void => {
+    index.set(v, index.size)
+    low.set(v, index.get(v)!)
+    stack.push(v)
+    onStack.add(v)
+    for (const w of readsOf.get(v) ?? []) {
+      if (!plan.heads.has(w)) continue
+      if (!index.has(w)) {
+        visit(w)
+        low.set(v, Math.min(low.get(v)!, low.get(w)!))
+      } else if (onStack.has(w)) {
+        low.set(v, Math.min(low.get(v)!, index.get(w)!))
+      }
+    }
+    if (low.get(v) === index.get(v)) {
+      const component: string[] = []
+      let w: string
+      do {
+        w = stack.pop()!
+        onStack.delete(w)
+        component.push(w)
+      } while (w !== v)
+      components.push(component)
+    }
+  }
+  for (const h of heads) if (!index.has(h)) visit(h)
+
+  return components.map(component => {
+    const members = new Set(component)
+    const rules = plan.stratum.rules.filter(r => members.has(r.rule.head.predicate))
+    const deps = new Set<string>()
+    for (const h of component) for (const r of readsOf.get(h) ?? []) deps.add(r)
+    return {
+      stratum: {
+        index: plan.stratum.index,
+        relations: heads.filter(h => members.has(h)),
+        rules,
+        recursive: component.some(h => [...(readsOf.get(h) ?? [])].some(r => members.has(r))),
+      },
+      heads: members,
+      deps,
+      usesHooks: rules.some(r => bodyUsesHookBuiltin(r.rule.body)),
+      dred: rules.every(r => dredRules.has(r.rule)),
+    }
+  })
+}
+
+/** A set of tuples as nested maps by arity, then by each column's raw value (`rawValueKey`). */
+type ValueTrie = Map<unknown, unknown>
+
+/**
+ * A value's map key without encoding it: equal keys exactly when `valuesEqual` (strings and ints
+ * never collide: a string key is a JS string, an int key a bigint). Null: no such key (bytes,
+ * floats, records).
+ */
+function rawValueKey(v: DatalogValue): unknown {
+  switch (v.kind) {
+    case 'string':
+    case 'int':
+    case 'bool':
+      return v.value
+    case 'null':
+      return null
+    default:
+      return undefined
+  }
+}
+
+function valueTrieOf(tuples: readonly DatalogTuple[]): ValueTrie | null {
+  const root: ValueTrie = new Map()
+  for (const t of tuples) {
+    if (t.length === 0) {
+      root.set(0, t)
+      continue
+    }
+    let node = root.get(t.length) as ValueTrie | undefined
+    if (node === undefined) { node = new Map(); root.set(t.length, node) }
+    for (let i = 0; i < t.length; i += 1) {
+      const k = rawValueKey(t[i]!)
+      if (k === undefined) return null
+      if (i === t.length - 1) {
+        if (!node.has(k)) node.set(k, t)
+      } else {
+        let child = node.get(k) as ValueTrie | undefined
+        if (child === undefined) { child = new Map(); node.set(k, child) }
+        node = child
+      }
+    }
+  }
+  return root
+}
+
+/** The tuples of `a` that are not in `b`. */
+function valueTrieMinus(a: ValueTrie, b: ValueTrie): DatalogTuple[] {
+  const out: DatalogTuple[] = []
+  const walk = (x: ValueTrie, y: ValueTrie | undefined, depth: number, arity: number): void => {
+    for (const [k, v] of x) {
+      const other = y?.get(k)
+      if (depth === arity - 1) {
+        if (other === undefined) out.push(v as DatalogTuple)
+      } else {
+        walk(v as ValueTrie, other as ValueTrie | undefined, depth + 1, arity)
+      }
+    }
+  }
+  for (const [arity, node] of a) {
+    if (arity === 0) {
+      if (!b.has(0)) out.push(node as DatalogTuple)
+      continue
+    }
+    walk(node as ValueTrie, b.get(arity) as ValueTrie | undefined, 0, arity as number)
+  }
+  return out
+}
+
 function isVarOrLiteral(e: Expr): boolean {
   return e.kind === 'var' || e.kind === 'literal'
 }
@@ -396,9 +535,19 @@ export class IncrementalDatalogViews {
   readonly #views = new Map<string, RelationRuntimeState>()
   readonly #listeners = new Map<string, Set<RelationDeltaListener>>()
   readonly #savepoints = new Map<number, SavepointState>()
+  /** One plan per stratum: the first apply materializes whole strata, exactly as the reference does. */
   readonly #plans: readonly StratumPlan[]
+  /**
+   * Later applies maintain each stratum per strongly connected component of its rules, in dependency
+   * order, so one aggregate, rank or hook rule never forces its whole stratum out of DRed.
+   */
+  readonly #maintenancePlans: readonly StratumPlan[]
   readonly #dredRules = new Map<RuleStmt, DRedRule>()
   #nextSavepointId = 1
+  /** The copy `toReferenceResult` last handed out of each relation set, at the set's version then. */
+  readonly #snapshots = new WeakMap<TupleSet, { readonly version: number; readonly copy: TupleSet }>()
+  /** Caller base facts as of the last `syncBaseFactsSync`, by raw value (null: rebuild from `#rawBase`). */
+  #syncShadow: Map<string, ValueTrie> | null = null
   #viewsInitialized = false
   #initialized = false
   #result: EngineResultState = EMPTY_RESULT_STATE
@@ -455,6 +604,7 @@ export class IncrementalDatalogViews {
       }
       return { stratum, heads: new Set(stratum.rules.map(r => r.rule.head.predicate)), deps, usesHooks, dred }
     })
+    this.#maintenancePlans = this.#plans.flatMap(plan => splitStratumPlan(plan, this.#dredRules))
   }
 
   get stats(): IncrementalDatalogStats {
@@ -598,6 +748,7 @@ export class IncrementalDatalogViews {
     readonly relRemoved: Map<string, Map<string, DatalogTuple>>
   } {
     this.#assertUsable()
+    this.#syncShadow = null
     for (const rel of [...Object.keys(delta.inserts ?? {}), ...Object.keys(delta.retractions ?? {})]) {
       if (!this.#baseRelNames.has(rel)) throw new Error(`DATALOG_DERIVED_RELATION_WRITE_FORBIDDEN:${rel}`)
     }
@@ -743,7 +894,7 @@ export class IncrementalDatalogViews {
       const hooksChanged = !first && options.hooks !== prevOptions.hooks
       const changed = (rel: string): boolean =>
         (relAdded.get(rel)?.size ?? 0) > 0 || (relRemoved.get(rel)?.size ?? 0) > 0
-      for (const plan of this.#plans) {
+      for (const plan of first ? this.#plans : this.#maintenancePlans) {
         if (plan.stratum.rules.length === 0) continue
         const dirty = first || (hooksChanged && plan.usesHooks) || [...plan.deps].some(changed)
         if (!dirty) {
@@ -869,16 +1020,24 @@ export class IncrementalDatalogViews {
       rel: string,
       tuples: TupleSet,
     ): DatalogBinding[] =>
-      evaluateRuleBody(body, state, state, new Map([[rel, tuples]]), position, hooks, meter, noPredicate)
+      evaluateRuleBody(body, state, new Map([[rel, tuples]]), position, hooks, meter, noPredicate)
 
-    // Old-state superset for over-deletion: current relations plus everything retracted below.
+    // Old-state superset for over-deletion: current relations plus everything retracted below. The
+    // retracted tuples go back into their (lower-stratum, never head) sets for phase 1 only, so the
+    // old state costs O(retracted) rather than a copy of each relation.
     const oldState = new Map(this.#relations)
+    const reinserted: [TupleSet, string[]][] = []
     for (const dep of plan.deps) {
       const rem = relRemoved.get(dep)
       if (rem === undefined || rem.size === 0) continue
-      const u = this.#relations.get(dep)?.clone() ?? new TupleSet()
-      for (const [k, t] of rem.keyedEntries()) u.addKeyed(k, t)
-      oldState.set(dep, u)
+      let set = this.#relations.get(dep)
+      if (set === undefined) {
+        set = new TupleSet()
+        oldState.set(dep, set)
+      }
+      const keys: string[] = []
+      for (const [k, t] of rem.keyedEntries()) if (set.addKeyed(k, t)) keys.push(k)
+      reinserted.push([set, keys])
     }
 
     // Phase 1: over-delete (heads are not mutated until the phase ends, so `oldState` stays old).
@@ -895,31 +1054,35 @@ export class IncrementalDatalogViews {
       if (f === undefined) { f = new TupleSet(); frontier.set(rel, f) }
       f.addKeyed(p.key, p.tuple)
     }
-    for (const r of rules) {
-      r.atomRels.forEach((rel, i) => {
-        const rem = relRemoved.get(rel)
-        if (rem !== undefined && rem.size > 0 && !plan.heads.has(rel)) {
-          for (const b of pinned(r.overDeleteBody, oldState, i, rel, rem)) queueOverDelete(r.head, b, r.rule)
-        }
-      })
-      for (const n of r.negations) {
-        const add = relAdded.get(n.rel)
-        if (add !== undefined && add.size > 0) {
-          for (const b of pinned(n.overDeleteBody, oldState, 0, n.rel, add)) queueOverDelete(r.head, b, r.rule)
-        }
-      }
-    }
-    while (frontier.size > 0) {
-      const wave = frontier
-      frontier = new Map()
+    try {
       for (const r of rules) {
         r.atomRels.forEach((rel, i) => {
-          const w = wave.get(rel)
-          if (w !== undefined && w.size > 0) {
-            for (const b of pinned(r.overDeleteBody, oldState, i, rel, w)) queueOverDelete(r.head, b, r.rule)
+          const rem = relRemoved.get(rel)
+          if (rem !== undefined && rem.size > 0 && !plan.heads.has(rel)) {
+            for (const b of pinned(r.overDeleteBody, oldState, i, rel, rem)) queueOverDelete(r.head, b, r.rule)
           }
         })
+        for (const n of r.negations) {
+          const add = relAdded.get(n.rel)
+          if (add !== undefined && add.size > 0) {
+            for (const b of pinned(n.overDeleteBody, oldState, 0, n.rel, add)) queueOverDelete(r.head, b, r.rule)
+          }
+        }
       }
+      while (frontier.size > 0) {
+        const wave = frontier
+        frontier = new Map()
+        for (const r of rules) {
+          r.atomRels.forEach((rel, i) => {
+            const w = wave.get(rel)
+            if (w !== undefined && w.size > 0) {
+              for (const b of pinned(r.overDeleteBody, oldState, i, rel, w)) queueOverDelete(r.head, b, r.rule)
+            }
+          })
+        }
+      }
+    } finally {
+      for (const [set, keys] of reinserted) for (const k of keys) set.deleteKey(k)
     }
     for (const [rel, od] of overDeleted) {
       const set = this.#rel(rel)
@@ -954,7 +1117,7 @@ export class IncrementalDatalogViews {
         if (this.#relations.get(r.head)!.hasKey(k)) continue
         const env: DatalogBinding = new Map()
         if (!r.rule.head.args.every((a, i) => matchPattern(a, candidate[i]!, env, meter))) continue
-        const proofs = evaluateRuleBody(r.rule.body, this.#relations, this.#relations, null, -1, hooks, meter, noPredicate, [env])
+        const proofs = evaluateRuleBody(r.rule.body, this.#relations, null, -1, hooks, meter, noPredicate, [env])
         if (proofs.length > 0) addFact(r.head, k, candidate)
       }
     }
@@ -1004,6 +1167,41 @@ export class IncrementalDatalogViews {
     optionsOverride?: EvaluateOptions,
   ): ReferenceResult {
     this.#assertUsable()
+    // Diff by raw values (no canonical encoding): O(input) map probes, encoding only the delta
+    const next = new Map<string, ValueTrie>()
+    for (const rel of this.#baseRelNames) {
+      const trie = valueTrieOf(nextBaseFacts[rel] ?? [])
+      if (trie === null) {
+        next.clear()
+        break
+      }
+      next.set(rel, trie)
+    }
+    if (next.size === this.#baseRelNames.size) {
+      let prev = this.#syncShadow
+      if (prev === null) {
+        prev = new Map()
+        for (const rel of this.#baseRelNames) {
+          const trie = valueTrieOf(this.#rawBase.get(rel)?.sortedTuples() ?? [])
+          if (trie === null) break
+          prev.set(rel, trie)
+        }
+      }
+      if (prev.size === this.#baseRelNames.size) {
+        const inserts: Record<string, DatalogTuple[]> = {}
+        const retractions: Record<string, DatalogTuple[]> = {}
+        for (const [rel, trie] of next) {
+          const before = prev.get(rel)!
+          const toInsert = valueTrieMinus(trie, before)
+          const toRetract = valueTrieMinus(before, trie)
+          if (toInsert.length > 0) inserts[rel] = toInsert
+          if (toRetract.length > 0) retractions[rel] = toRetract
+        }
+        this.applyDeltaSync({ inserts, retractions }, optionsOverride)
+        this.#syncShadow = next
+        return this.toReferenceResult()
+      }
+    }
     const inserts: Record<string, DatalogTuple[]> = {}
     const retractions: Record<string, DatalogTuple[]> = {}
     for (const rel of this.#baseRelNames) {
@@ -1029,14 +1227,24 @@ export class IncrementalDatalogViews {
     const baseFacts = new Map<string, TupleSet>()
     const importedFacts = new Map<string, TupleSet>()
     const viewFacts = new Map<string, TupleSet>()
+    // Results never mutate their sets: each one shares the copy of every relation unchanged since
+    // the last snapshot, so a snapshot costs O(changed relations)
+    const snap = (set: TupleSet): TupleSet => {
+      const cached = this.#snapshots.get(set)
+      if (cached !== undefined && cached.version === set.version) return cached.copy
+      const copy = set.clone()
+      this.#snapshots.set(set, { version: set.version, copy })
+      return copy
+    }
     for (const [rel, set] of this.#relations) {
-      relations.set(rel, set.clone())
+      const copy = snap(set)
+      relations.set(rel, copy)
       if (this.#headRels.has(rel)) {
         const seeds = this.#programFacts?.get(rel)
-        if (seeds !== undefined) baseFacts.set(rel, seeds.clone())
-      } else if (rel.startsWith('imported::')) importedFacts.set(rel, set.clone())
-      else if (rel.startsWith('view::')) viewFacts.set(rel, set.clone())
-      else baseFacts.set(rel, set.clone())
+        if (seeds !== undefined) baseFacts.set(rel, snap(seeds))
+      } else if (rel.startsWith('imported::')) importedFacts.set(rel, copy)
+      else if (rel.startsWith('view::')) viewFacts.set(rel, copy)
+      else baseFacts.set(rel, copy)
     }
     const schedule = this.#evaluateOptions.costSchedule ?? DEFAULT_COST_SCHEDULE
     return new ReferenceResult({
@@ -1197,6 +1405,7 @@ export class IncrementalDatalogViews {
     }
     this.#relations = cloneSets(sp.relations)
     this.#rawBase = cloneSets(sp.rawBase)
+    this.#syncShadow = null
     this.#scoped = cloneSets(sp.scoped)
     this.#scopedSources = sp.scopedSources
     this.#evaluateOptions = sp.evaluateOptions

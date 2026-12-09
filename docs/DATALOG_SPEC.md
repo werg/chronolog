@@ -260,9 +260,29 @@ evaluate strata $s = 0, 1, \dots, s_{\max}$ sequentially:
 $$M_{s+1} = \mathrm{lfp}\bigl(T_s,\; M_s\bigr)$$
 
 where $T_s$ is the immediate consequence operator of stratum $s$'s rules, computed via **semi-naive
-evaluation** (evaluating each recursive rule once per stratum-local positive atom substituted with
-$\Delta_k$, using $\mathrm{prev}$ for earlier atoms and $\mathrm{total}$ for later atoms) until
-$\Delta = \emptyset$.
+evaluation** until $\Delta = \emptyset$. Every evaluator runs this one algorithm
+(`evaluateStratum` in `reference.ts`; the Rust jet's `evaluate_program_bin` is its port):
+
+1. **Pass 0.** Every rule fires once against $\mathrm{total}$; its new head tuples form $\Delta$
+   and are merged into $\mathrm{total}$ after the pass. A recursive stratum also seeds $\Delta$
+   with the asserted facts (program and input facts) of its relations.
+2. **Rounds.** While $\Delta \neq \emptyset$, every rule fires once per positive atom $k$ (in body
+   order) whose relation belongs to the stratum and has a non-empty $\Delta$: atom $k$ reads
+   $\Delta_k$, atoms before it read $\mathrm{prev} = \mathrm{total} \setminus \Delta$ (the delta's
+   tuples are skipped, never copied out) and atoms after it read $\mathrm{total}$. Atom $k$ joins
+   first when all its arguments are variables, wildcards or literals; otherwise the body keeps its
+   order. The round's new tuples are merged after it and become the next $\Delta$.
+3. **Bodies.** Positive atoms join first in body order, then the other literals as their variables
+   become bound (aggregates and scoped `rank` last). A body with a positive atom whose relation
+   (its $\Delta$ for atom $k$) is empty yields nothing and runs no literal.
+4. **Atom matching.** Under a binding, an atom's *ground* positions are the arguments that evaluate
+   to a value (a wildcard never does). A fully ground atom is one membership lookup. Otherwise the
+   ground positions select one bucket of a hash index on those columns of the relation (built on
+   first use, maintained on every insertion; with no ground position, the whole relation), visited
+   in canonical tuple order ($\prec$), and only the open positions are pattern-matched.
+
+So a join probes its partner relation per binding instead of scanning it, and a delegation chain of
+$|E|$ edges deriving $|\mathit{can}|$ tuples costs $O(|E| + |\mathit{can}|)$ steps.
 
 Termination is guaranteed because:
 - Base, imported, and view domains are finite.
@@ -323,10 +343,16 @@ UsageVector = { wasmOps, jsTicks, sqlSteps, pageReads, pageWrites, casBytes, byt
 Given an integer `CostSchedule` $W$:
 $$\mathrm{totalFuel}(U, W) = \sum_{k} U_k \cdot W_k$$
 
-Logical charges in the Reference Interpreter:
-- Expression / pattern match step: `jsTicks += 1`
-- Relation index lookup / scan initiation: `pageReads += 1`
-- Candidate tuple test / aggregate row / rank entry: `sqlSteps += 1`
+Logical charges in the Reference Interpreter, over the algorithm of §6.2:
+- Expression evaluation / pattern match step: `jsTicks += 1` (including evaluating each
+  non-wildcard atom argument to find the ground positions)
+- Atom probe (one per atom and binding; one for a body cut short by an empty relation):
+  `pageReads += 1`
+- Candidate tuple: `sqlSteps += 1` per tuple of the probed index bucket (the whole relation when no
+  position is ground; tuples of `total` skipped as members of $\Delta$ count too), exactly 1 for a
+  fully ground atom over a non-empty relation, and 0 for an empty relation. A negated atom probes
+  the same way and counts its whole bucket; every aggregate row and rule-level `rank` entry also
+  costs `sqlSteps += 1`
 - New canonical tuple materialized: `pageWrites += 1`, `casBytes += |enc(tuple)|`
 - Cryptographic hash (`hash(...)`): `bytesHashed += |enc(value)|`
 - Hook verification (`attests`, `derives`, `suite_check`): `sigVerifies += 1`
@@ -341,15 +367,21 @@ checks through `evaluateChecks`); since `totalFuel` only grows, "aborts at the s
 "aborts iff this total exceeds `maxFuel`".
 
 - `IncrementalDatalogViews` evaluates every literal, recomputed stratum and check with the reference's
-  own functions. Its first apply (a from-scratch materialization) charges exactly the normative
-  `UsageVector` and so exhausts at exactly the same `maxFuel`. Each later apply charges the work it
-  performs (DRed probes, recomputed dirty strata, checks) under the same schedule; `maxFuel` bounds
-  that step, and an exhausted (or otherwise failing) apply is rolled back atomically.
-- The Rust jet meters its own step counter (reported as `sqlSteps` only). Its budget is
-  self-consistent (`budgetSteps = n` succeeds iff `n >= steps`) but is **not** the normative counter:
-  the same program costs a different `totalFuel` and exhausts at a different `maxFuel`. Closing this
-  gap means porting the reference's charge points (and its semi-naive `prev = total \ delta` split)
-  into the jet.
+  own functions. Its first apply (a from-scratch materialization) runs whole strata and charges
+  exactly the normative `UsageVector`, so it exhausts at exactly the same `maxFuel`. Later applies
+  maintain each stratum per strongly connected component of its rules, in dependency order (DRed
+  for components of Horn / stratified-negation rules, recomputation for components with aggregates,
+  `rank` or hook builtins, each only when its inputs changed), and charge the work they perform
+  under the same schedule; `maxFuel` bounds that step, and an exhausted (or otherwise failing) apply
+  is rolled back atomically.
+- The Rust jet runs the algorithm of §6.2 and counts its steps at exactly the reference's
+  `sqlSteps` charge points, so for every program it evaluates `steps` equals the reference's
+  `usage.sqlSteps` (the random-program differential suite asserts this). It does not count the
+  other components (`jsTicks`, `pageReads`, `pageWrites`, `casBytes`, …): its budget
+  (`budgetSteps = n` succeeds iff `n >= steps`; `maxFuel` converts to
+  `floor(maxFuel / schedule.sqlSteps)` steps) bounds the same work but exhausts at a different
+  `maxFuel` than the reference's `totalFuel`. Hook builtins on the preset path are resolved to
+  relations before the jet runs, so there its steps also count those relations' probes.
 
 **Jet refusals.** The jet evaluates the general `CDLG\x01` IR only (no per-ruleset twin). It refuses
 (`DatalogJetUnsupportedError`) integer arithmetic or inputs outside i128, rank order values that

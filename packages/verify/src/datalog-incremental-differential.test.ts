@@ -9,6 +9,8 @@ import fc from 'fast-check'
 import {
   DatalogJetUnsupportedError,
   evaluateProgram,
+  getStandardJetAnalyzedProgram,
+  standardJetInputToFacts,
   FuelExhaustedError,
   WasmAuthorityJet,
   IncrementalDatalogViews,
@@ -21,6 +23,7 @@ import {
   type AnalyzedProgram,
   type DatalogTuple,
   type DatalogValue,
+  type JetGrantInput,
 } from '../../datalog/src/index.js'
 
 const BASE = ['e', 'g'] as const
@@ -293,6 +296,8 @@ describe('IncrementalDatalogViews ≡ reference.ts (differential, random program
           expect(res.query(rel).map(tupleKeyHex), rel).toEqual(ref.query(rel).map(tupleKeyHex))
         }
         expect(res.checks.map(c => c.passed)).toEqual(ref.checks.map(c => c.passed))
+        // The jet runs the reference's algorithm: its steps are exactly the normative `sqlSteps`
+        expect(res.steps).toBe(ref.usage.sqlSteps)
       }),
       { numRuns: 150 },
     )
@@ -314,5 +319,35 @@ describe('IncrementalDatalogViews ≡ reference.ts (differential, random program
     // IR arity wider than u8
     const wide = Array.from({ length: 300 }, (_, i) => `A${i}`).join(', ')
     unsupported(`relation w(${wide}) base; relation p(A0) derived; p(A0) :- w(${wide}).`, {})
+  })
+
+  it('joins by hash-index probes: a random delegation tree costs O(|E| + |can|) steps, the same in the jet and the reference', async () => {
+    const jet = await WasmAuthorityJet.create()
+    const analyzed = getStandardJetAnalyzedProgram()
+    // Node i > 0 is delegated by a random earlier node; node 0 holds a root grant
+    const arbTree = fc.integer({ min: 2, max: 160 }).chain(n =>
+      fc.tuple(
+        fc.tuple(...Array.from({ length: n - 1 }, (_, i) => fc.integer({ min: 0, max: i }))),
+        fc.constantFrom('admin', 'write', 'read'),
+      ),
+    )
+    fc.assert(
+      fc.property(arbTree, ([parents, rootCap]) => {
+        const grants: JetGrantInput[] = [{ hash: 'g_root', issuer: 'root', subject: 'n0', cap: rootCap, resource: 'doc', from: 1n, until: 1000n }]
+        parents.forEach((p, i) => {
+          grants.push({ hash: `g_${i + 1}`, issuer: `n${p}`, subject: `n${i + 1}`, cap: 'delegate', resource: 'doc', from: 1n, until: 1000n })
+        })
+        const input = { evalPos: 50n, grants, revokes: [], implies: [{ parentCap: 'admin', childCap: 'write' }, { parentCap: 'write', childCap: 'read' }] }
+        const ref = evaluateProgram(analyzed, { facts: standardJetInputToFacts(input) })
+        const res = jet.evaluate(input)
+        expect(res.can.map(tupleKeyHex)).toEqual(ref.query('can').map(tupleKeyHex))
+        expect(res.steps).toBe(ref.usage.sqlSteps)
+        // Every node holds the root's capability and those it implies, through its chain of delegations
+        const perNode = { admin: 3, write: 2, read: 1 }[rootCap]
+        expect(res.can.length).toBe((parents.length + 1) * perNode)
+        expect(res.steps).toBeLessThanOrEqual(8 * (grants.length + res.can.length))
+      }),
+      { numRuns: 60 },
+    )
   })
 })

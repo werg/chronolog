@@ -260,13 +260,56 @@ type Binding = Map<string, DatalogValue>
 /** One variable substitution produced by body evaluation. */
 export type DatalogBinding = Binding
 
-/** Pure canonical tuple set keyed by canonical tuple hex (stores zero provenance metadata). */
+/** One index bucket: the tuples sharing the probed key columns, with a lazily sorted view. */
+interface IndexBucket {
+  readonly entries: Map<string, DatalogTuple>
+  sorted: (readonly [string, DatalogTuple])[] | null
+}
+
+/** A trie level of a hash index: one map for string values (keyed by the string itself), one for the rest. */
+interface IndexNode {
+  readonly strings: Map<string, IndexNode | IndexBucket>
+  readonly others: Map<string, IndexNode | IndexBucket>
+}
+
+const newIndexNode = (): IndexNode => ({ strings: new Map(), others: new Map() })
+
+/** Index key of one value: strings by identity of their text, everything else by canonical encoding. */
+function indexSlot(node: IndexNode, value: DatalogValue): [Map<string, IndexNode | IndexBucket>, string] {
+  return value.kind === 'string' ? [node.strings, value.value] : [node.others, tupleKeyHex([value])]
+}
+
+function sortEntries(entries: Iterable<[string, DatalogTuple]>): (readonly [string, DatalogTuple])[] {
+  const arr = Array.from(entries)
+  arr.sort((a, b) => compareTuples(a[1], b[1]))
+  return arr
+}
+
+/**
+ * Pure canonical tuple set keyed by canonical tuple hex (stores zero provenance metadata), with lazily
+ * built hash indexes on the column sets atoms probe (`lookup`). Every iteration is in canonical
+ * tuple order, so evaluation never depends on insertion order.
+ */
 export class TupleSet {
-  private readonly entries = new Map<string, DatalogTuple>()
+  private readonly entries: Map<string, DatalogTuple>
+  /** `arity:columns` -> index trie over those columns, maintained on every mutation once built. */
+  private indexes: Map<string, { readonly columns: readonly number[]; readonly arity: number; readonly root: IndexNode }> | null = null
+  private sortedAll: (readonly [string, DatalogTuple])[] | null = null
+  private mutations = 0
+
+  constructor(entries?: Map<string, DatalogTuple>) {
+    this.entries = entries ?? new Map<string, DatalogTuple>()
+  }
 
   get size(): number {
     return this.entries.size
   }
+
+  /** Grows on every insertion or deletion: equal versions mean equal contents. */
+  get version(): number {
+    return this.mutations
+  }
+
 
   has(tuple: DatalogTuple): boolean {
     return this.entries.has(tupleKeyHex(tuple))
@@ -279,19 +322,49 @@ export class TupleSet {
   add(tuple: DatalogTuple): { readonly added: boolean; readonly byteLength: number } {
     const encoded = encodeTuple(tuple)
     const key = bytesToHex(encoded)
-    if (this.entries.has(key)) return { added: false, byteLength: encoded.length }
-    this.entries.set(key, tuple)
-    return { added: true, byteLength: encoded.length }
+    return { added: this.addKeyed(key, tuple), byteLength: encoded.length }
   }
 
   addKeyed(key: string, tuple: DatalogTuple): boolean {
     if (this.entries.has(key)) return false
     this.entries.set(key, tuple)
+    this.mutations += 1
+    this.sortedAll = null
+    if (this.indexes !== null) {
+      for (const index of this.indexes.values()) {
+        if (tuple.length === index.arity) this.indexInsert(index.root, index.columns, key, tuple)
+      }
+    }
     return true
   }
 
   deleteKey(key: string): boolean {
-    return this.entries.delete(key)
+    const tuple = this.entries.get(key)
+    if (tuple === undefined) return false
+    this.entries.delete(key)
+    this.mutations += 1
+    this.sortedAll = null
+    if (this.indexes !== null) {
+      for (const index of this.indexes.values()) {
+        if (tuple.length !== index.arity) continue
+        // Walk to the bucket, then drop it from its trie level once empty
+        let node: IndexNode = index.root
+        for (let i = 0; i < index.columns.length; i += 1) {
+          const [map, k] = indexSlot(node, tuple[index.columns[i]!]!)
+          const next = map.get(k)
+          if (next === undefined) break
+          if (i < index.columns.length - 1) {
+            node = next as IndexNode
+            continue
+          }
+          const bucket = next as IndexBucket
+          bucket.entries.delete(key)
+          bucket.sorted = null
+          if (bucket.entries.size === 0) map.delete(k)
+        }
+      }
+    }
+    return true
   }
 
   getKey(key: string): DatalogTuple | undefined {
@@ -305,9 +378,57 @@ export class TupleSet {
 
   /** Deterministic canonical iteration order. */
   sortedTuples(): DatalogTuple[] {
-    const arr = Array.from(this.entries.values())
-    arr.sort(compareTuples)
-    return arr
+    return this.sortedEntries().map(e => e[1])
+  }
+
+  /** `(key, tuple)` pairs in canonical tuple order (a cached array: do not mutate). */
+  sortedEntries(): readonly (readonly [string, DatalogTuple])[] {
+    if (this.sortedAll === null) this.sortedAll = sortEntries(this.entries.entries())
+    return this.sortedAll
+  }
+
+  /**
+   * The tuples of arity `arity` whose `columns` hold `values` (`columns` ascending, non-empty), in
+   * canonical tuple order: one hash-index probe. The index on `columns` is built on first use and
+   * maintained from then on.
+   */
+  lookup(arity: number, columns: readonly number[], values: readonly DatalogValue[]): readonly (readonly [string, DatalogTuple])[] {
+    const id = `${arity}:${columns.join(',')}`
+    let index = this.indexes?.get(id)
+    if (index === undefined) {
+      index = { columns, arity, root: newIndexNode() }
+      for (const [k, t] of this.entries) if (t.length === arity) this.indexInsert(index.root, columns, k, t)
+      ;(this.indexes ??= new Map()).set(id, index)
+    }
+    let node: IndexNode | IndexBucket = index.root
+    for (let i = 0; i < columns.length; i += 1) {
+      const [map, k] = indexSlot(node as IndexNode, values[i]!)
+      const next = map.get(k)
+      if (next === undefined) return []
+      node = next
+    }
+    const bucket = node as IndexBucket
+    if (bucket.sorted === null) bucket.sorted = sortEntries(bucket.entries.entries())
+    return bucket.sorted
+  }
+
+  private indexInsert(root: IndexNode, columns: readonly number[], key: string, tuple: DatalogTuple): void {
+    let node: IndexNode = root
+    for (let i = 0; i < columns.length; i += 1) {
+      const [map, k] = indexSlot(node, tuple[columns[i]!]!)
+      let next = map.get(k)
+      if (next === undefined) {
+        next = i === columns.length - 1 ? { entries: new Map(), sorted: null } : newIndexNode()
+        map.set(k, next)
+      }
+      if (i < columns.length - 1) {
+        node = next as IndexNode
+        continue
+      }
+      const bucket = next as IndexBucket
+      bucket.entries.set(key, tuple)
+      bucket.sorted = null
+    }
   }
 
   static fromTuples(tuples: Iterable<DatalogTuple>): TupleSet {
@@ -317,15 +438,15 @@ export class TupleSet {
   }
 
   clone(): TupleSet {
-    const copy = new TupleSet()
-    for (const [k, v] of this.entries.entries()) copy.addKeyed(k, v)
+    const copy = new TupleSet(new Map(this.entries))
+    copy.sortedAll = this.sortedAll
     return copy
   }
 
   subtract(other: TupleSet): TupleSet {
     const out = new TupleSet()
     for (const [k, v] of this.entries.entries()) {
-      if (!other.hasKey(k)) out.addKeyed(k, v)
+      if (!other.hasKey(k)) out.entries.set(k, v)
     }
     return out
   }
@@ -518,6 +639,9 @@ function fullAtomTuple(atom: Atom, binding: Binding, meter: FuelMeter): DatalogT
   }
   return out
 }
+
+/** A pattern argument that never needs another atom's bindings: a variable, wildcard or literal. */
+const isPlainPattern = (e: Expr): boolean => e.kind === 'var' || e.kind === 'wildcard' || e.kind === 'literal'
 
 function atomPatternArgs(atom: Atom): readonly Expr[] {
   if (atom.kind === 'imported') return [atom.source, ...atom.args]
@@ -863,16 +987,18 @@ export class ReferenceResult {
         }
         if (!headMatches) continue
 
-        // Find all full body bindings matching this rule and producing `tuple`.
+        // Find all full body bindings matching this rule and producing `tuple`: seeded with the head's
+        // bindings unless the body ranks or aggregates (a seed would narrow those candidate sets).
+        const seeded = rule.body.every(l => l.kind === 'atom' || l.kind === 'not' || l.kind === 'compare' || l.kind === 'bind')
         const bodyMatches = evaluateRuleBody(
           rule.body,
-          this.relations,
           this.relations,
           null,
           -1,
           this.hooks,
           meter,
           () => {},
+          seeded ? [headBinding] : undefined,
         )
 
         for (const binding of bodyMatches) {
@@ -1086,47 +1212,55 @@ function isBetterProof(
   return false
 }
 
+/**
+ * Every tuple of `set` (minus the tuples of `minus`, when given) matching `atom` under `binding`.
+ * One `pageReads` per probe; one `jsTicks` per non-wildcard argument evaluated to find the ground
+ * (fully bound) argument positions; then one hash-index probe on those positions and one `sqlSteps`
+ * per tuple of the probed bucket (a fully ground atom probes exactly one tuple; an atom with no
+ * ground argument scans the relation). Candidates are visited in canonical tuple order, and only
+ * the non-ground arguments are pattern-matched (`jsTicks` per `matchExpr`).
+ */
 function matchAtomInRelation(
   atom: Atom,
   set: TupleSet | undefined,
   binding: Binding,
   meter: FuelMeter,
+  minus?: TupleSet,
 ): { readonly tuple: DatalogTuple; readonly binding: Binding }[] {
   meter.charge('pageReads', 1)
   if (set === undefined || set.size === 0) return []
   const patterns = atomPatternArgs(atom)
   const results: { readonly tuple: DatalogTuple; readonly binding: Binding }[] = []
 
-  // Fast path: if all pattern args are bound/ground, do an exact O(1) lookup!
-  let allGround = true
+  const groundCols: number[] = []
   const groundVals: DatalogValue[] = []
-  for (const p of patterns) {
-    if (p.kind === 'wildcard') {
-      allGround = false
-      break
+  const openCols: number[] = []
+  for (let i = 0; i < patterns.length; i += 1) {
+    const p = patterns[i]!
+    const v = p.kind === 'wildcard' ? null : evalExpr(p, binding, meter)
+    if (v === null) openCols.push(i)
+    else {
+      groundCols.push(i)
+      groundVals.push(v)
     }
-    const v = evalExpr(p, binding, meter)
-    if (v === null) {
-      allGround = false
-      break
-    }
-    groundVals.push(v)
   }
 
-  if (allGround) {
+  if (openCols.length === 0) {
     meter.charge('sqlSteps', 1)
-    if (set.has(groundVals)) {
-      results.push({ tuple: groundVals, binding: cloneBinding(binding) })
+    const key = tupleKeyHex(groundVals)
+    if (set.hasKey(key) && !(minus?.hasKey(key) ?? false)) {
+      results.push({ tuple: set.getKey(key)!, binding: cloneBinding(binding) })
     }
     return results
   }
 
-  for (const tuple of set.sortedTuples()) {
+  const candidates = groundCols.length === 0 ? set.sortedEntries() : set.lookup(patterns.length, groundCols, groundVals)
+  for (const [key, tuple] of candidates) {
     meter.charge('sqlSteps', 1)
-    if (tuple.length !== patterns.length) continue
+    if (tuple.length !== patterns.length || (minus?.hasKey(key) ?? false)) continue
     const next = cloneBinding(binding)
     let ok = true
-    for (let i = 0; i < patterns.length; i += 1) {
+    for (const i of openCols) {
       if (!matchExpr(patterns[i]!, tuple[i]!, next, meter)) {
         ok = false
         break
@@ -1301,15 +1435,20 @@ function evaluateBodyWithOuter(
   meter: FuelMeter,
   onPredicateUsed: () => void,
 ): Binding[] {
-  return evaluateRuleBody(body, relations, relations, null, -1, hooks, meter, onPredicateUsed, [
+  return evaluateRuleBody(body, relations, null, -1, hooks, meter, onPredicateUsed, [
     cloneBinding(outer),
   ])
 }
 
+/**
+ * All bindings satisfying `body`. With `deltaRelations` and `deltaAtomPosition >= 0` (the k-th
+ * positive atom, counted in body order), this is the semi-naive term: atom k reads only
+ * `deltaRelations`, atoms before it read `total \\ delta` and atoms after it read `total`; atom k is
+ * joined first when all its arguments are variables, wildcards or literals.
+ */
 function evaluateRuleBody(
   body: readonly BodyLiteral[],
   totalRelations: ReadonlyMap<string, TupleSet>,
-  prevRelations: ReadonlyMap<string, TupleSet>,
   deltaRelations: ReadonlyMap<string, TupleSet> | null,
   deltaAtomPosition: number,
   hooks: EvaluatorHooks,
@@ -1337,7 +1476,6 @@ function evaluateRuleBody(
     const preBindings = evaluateFlatLiterals(
       preLits,
       totalRelations,
-      prevRelations,
       deltaRelations,
       deltaAtomPosition,
       hooks,
@@ -1392,7 +1530,6 @@ function evaluateRuleBody(
     return evaluateFlatLiterals(
       postLits,
       totalRelations,
-      prevRelations,
       null,
       -1,
       hooks,
@@ -1405,7 +1542,6 @@ function evaluateRuleBody(
   return evaluateFlatLiterals(
     body,
     totalRelations,
-    prevRelations,
     deltaRelations,
     deltaAtomPosition,
     hooks,
@@ -1452,7 +1588,6 @@ function collectLiteralVars(lit: BodyLiteral, out: Set<string>): void {
 function evaluateFlatLiterals(
   body: readonly BodyLiteral[],
   totalRelations: ReadonlyMap<string, TupleSet>,
-  prevRelations: ReadonlyMap<string, TupleSet>,
   deltaRelations: ReadonlyMap<string, TupleSet> | null,
   deltaAtomPosition: number,
   hooks: EvaluatorHooks,
@@ -1465,11 +1600,17 @@ function evaluateFlatLiterals(
   const ordered: { readonly lit: BodyLiteral; readonly origIdx: number }[] = []
   const knownBound = new Set<string>(initialBindings[0]?.keys() ?? [])
 
-  // Pass 1: positive atoms first (keeping original order for determinism)
+  // Pass 1: positive atoms first (keeping original order for determinism), each tagged with its
+  // position among the positive atoms; a semi-naive delta atom with plain arguments joins first.
+  const atomOrdinal = new Map<number, number>()
+  const deltaIndex = deltaRelations !== null && deltaAtomPosition >= 0 ? deltaAtomPosition : -1
   for (let i = 0; i < remaining.length; i += 1) {
     const item = remaining[i]!
     if (item.lit.kind === 'atom') {
-      ordered.push(item)
+      const ordinal = atomOrdinal.size
+      atomOrdinal.set(item.origIdx, ordinal)
+      if (ordinal === deltaIndex && ordered.length > 0 && atomPatternArgs(item.lit.atom).every(isPlainPattern)) ordered.unshift(item)
+      else ordered.push(item)
       for (const a of atomPatternArgs(item.lit.atom)) collectExprVars(a, knownBound)
       remaining.splice(i, 1)
       i -= 1
@@ -1516,27 +1657,36 @@ function evaluateFlatLiterals(
     }
   }
 
-  let bindings = initialBindings
-  let atomSeq = 0
+  // A positive atom over an empty relation matches nothing, so neither does the body: one probe
+  // (`pageReads`) finds it empty and no literal runs
+  for (const { lit, origIdx } of ordered) {
+    if (lit.kind !== 'atom') continue
+    const relKey = atomRelationKey(lit.atom)
+    const set = atomOrdinal.get(origIdx) === deltaIndex ? deltaRelations!.get(relKey) : totalRelations.get(relKey)
+    if (set === undefined || set.size === 0) {
+      meter.charge('pageReads', 1)
+      return []
+    }
+  }
 
-  for (const { lit } of ordered) {
+  let bindings = initialBindings
+
+  for (const { lit, origIdx } of ordered) {
     if (bindings.length === 0) return []
     const nextBindings: Binding[] = []
 
     if (lit.kind === 'atom') {
       const relKey = atomRelationKey(lit.atom)
-      let relSet: TupleSet | undefined
-      if (deltaRelations !== null && deltaAtomPosition >= 0) {
-        if (atomSeq === deltaAtomPosition) relSet = deltaRelations.get(relKey)
-        else if (atomSeq < deltaAtomPosition) relSet = prevRelations.get(relKey) ?? totalRelations.get(relKey)
-        else relSet = totalRelations.get(relKey)
-      } else {
-        relSet = totalRelations.get(relKey)
+      const ordinal = atomOrdinal.get(origIdx)!
+      let relSet = totalRelations.get(relKey)
+      let minus: TupleSet | undefined
+      if (deltaIndex >= 0) {
+        if (ordinal === deltaIndex) relSet = deltaRelations!.get(relKey)
+        else if (ordinal < deltaIndex) minus = deltaRelations!.get(relKey)
       }
-      atomSeq += 1
 
       for (const b of bindings) {
-        const matches = matchAtomInRelation(lit.atom, relSet, b, meter)
+        const matches = matchAtomInRelation(lit.atom, relSet, b, meter, minus)
         for (const m of matches) nextBindings.push(m.binding)
       }
     } else if (lit.kind === 'not') {
@@ -1677,12 +1827,12 @@ function evaluateCheck(
 ): boolean {
   if (chk.mode === 'if') {
     return (
-      evaluateRuleBody(chk.body, relations, relations, null, -1, hooks, meter, onPredicateUsed).length > 0
+      evaluateRuleBody(chk.body, relations, null, -1, hooks, meter, onPredicateUsed).length > 0
     )
   }
   if (chk.mode === 'reject') {
     return (
-      evaluateRuleBody(chk.body, relations, relations, null, -1, hooks, meter, onPredicateUsed).length === 0
+      evaluateRuleBody(chk.body, relations, null, -1, hooks, meter, onPredicateUsed).length === 0
     )
   }
 
@@ -1691,13 +1841,12 @@ function evaluateCheck(
   const constraints = chk.body.filter(l => l.kind !== 'atom')
   if (premises.length === 0) {
     return (
-      evaluateRuleBody(constraints, relations, relations, null, -1, hooks, meter, onPredicateUsed)
+      evaluateRuleBody(constraints, relations, null, -1, hooks, meter, onPredicateUsed)
         .length > 0
     )
   }
   const premiseBindings = evaluateRuleBody(
     premises,
-    relations,
     relations,
     null,
     -1,
@@ -1715,7 +1864,6 @@ function evaluateCheck(
 function fireRule(
   rule: RuleStmt,
   totalRelations: Map<string, TupleSet>,
-  prevRelations: ReadonlyMap<string, TupleSet>,
   deltaRelations: ReadonlyMap<string, TupleSet> | null,
   stratumRelations: ReadonlySet<string>,
   hooks: EvaluatorHooks,
@@ -1765,7 +1913,6 @@ function fireRule(
     const bindings = evaluateRuleBody(
       rule.body,
       totalRelations,
-      prevRelations,
       null,
       -1,
       hooks,
@@ -1790,7 +1937,6 @@ function fireRule(
     const bindings = evaluateRuleBody(
       rule.body,
       totalRelations,
-      prevRelations,
       deltaRelations,
       pos,
       hooks,
@@ -1829,7 +1975,7 @@ export function evaluateStratum(
   // Pass 0 (initial derivation for stratum).
   const initialDelta = new Map<string, TupleSet>()
   for (const { rule } of stratum.rules) {
-    fireRule(rule, relations, relations, null, stratumRelSet, hooks, meter, onPredicateUsed, initialDelta)
+    fireRule(rule, relations, null, stratumRelSet, hooks, meter, onPredicateUsed, initialDelta)
   }
 
   // Merge initialDelta into total relations.
@@ -1855,19 +2001,11 @@ export function evaluateStratum(
   }
 
   // Semi-naive fixpoint loop (runs for recursive strata AND multi-hop non-recursive chains within the same stratum).
+  // Atoms before the delta atom read `total \\ delta` through the delta itself (no snapshot copy).
   while (hasNew) {
-    const prevSnapshot = new Map<string, TupleSet>()
-    for (const rel of stratum.relations) {
-      const total = relations.get(rel)
-      const d = currentDelta.get(rel)
-      if (total !== undefined) {
-        prevSnapshot.set(rel, d !== undefined ? total.subtract(d) : total.clone())
-      }
-    }
-
     const nextDelta = new Map<string, TupleSet>()
     for (const { rule } of stratum.rules) {
-      fireRule(rule, relations, prevSnapshot, currentDelta, stratumRelSet, hooks, meter, onPredicateUsed, nextDelta)
+      fireRule(rule, relations, currentDelta, stratumRelSet, hooks, meter, onPredicateUsed, nextDelta)
     }
 
     hasNew = false
