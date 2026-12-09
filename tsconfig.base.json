@@ -52,6 +52,9 @@
       "@chronolog/materializer/fork-bootstrap": [
         "packages/materializer/src/fork-bootstrap.ts"
       ],
+      "@chronolog/materializer/derivation-table": [
+        "packages/materializer/src/derivation-table.ts"
+      ],
       "@chronolog/materializer/std-modules": [
         "packages/materializer/src/std-modules.ts"
       ],

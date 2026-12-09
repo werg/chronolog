@@ -154,7 +154,7 @@ import { LogAuthorityView, authorityAllows, authorityGenesisAtEpoch, authorityVi
 import { bindingDerivations, ModulePrograms, type ModuleProgram } from './log-programs.js'
 import { LogSessionStore } from './log-session-store.js'
 import type { ReducerSandbox } from '@chronolog/materializer'
-import { DerivationClaimIndex, DerivationTable, type DerivationAnswer, type DerivePolicy } from '@chronolog/materializer'
+import { DerivationClaimIndex, DerivationTable, type DerivationAnswer, type DerivePolicy } from '@chronolog/materializer/derivation-table'
 import { buildClaimPart } from '@chronolog/derivations'
 import type { FactPart, UnsignedFact } from '@chronolog/kernel'
 import type {

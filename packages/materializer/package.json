@@ -6,6 +6,7 @@
     ".": "./src/index.ts",
     "./std-modules": "./src/std-modules.ts",
     "./fork-bootstrap": "./src/fork-bootstrap.ts",
+    "./derivation-table": "./src/derivation-table.ts",
     "./reducer-host": "./src/reducer-host.ts",
     "./protocol-engine": "./src/protocol-engine.ts",
     "./protocol-wasi": "./src/protocol-wasi.ts",

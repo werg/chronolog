@@ -175,7 +175,8 @@ export class DerivationTable implements DeriveHost {
     return this.#options.sandbox.invoke({
       imports: { ...d.host.imports, [HOST_SPECIFIER]: d.host.module },
       builtins: DEFAULT_RUNTIME_MANIFEST.builtins,
-      ...(method === 'derive' ? { machine: { emulators: [CAS_REF.exec(d.emulator)![1]!], maxRamBytes: d.maxRamBytes } } : {}),
+      // The host imports `chronolog:machine` whatever it is asked; only `derive` opens a machine
+      machine: { emulators: [CAS_REF.exec(d.emulator)![1]!], maxRamBytes: d.maxRamBytes },
       moduleSpecifier: HOST_SPECIFIER,
       exportName: 'default',
       method,
