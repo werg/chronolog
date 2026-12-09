@@ -7,7 +7,7 @@
  */
 import { bytesToHex, sha256Sync } from '@chronolog/canonical'
 import { FoldInterruptedError, ProgramRejectedError, type DomainFoldContext, type DomainFoldHeads, type DomainProgram, type UsageCounterKind } from '@chronolog/kernel'
-import type { ReducerInvocationInput, ReducerSandbox } from '@chronolog/materializer'
+import type { DeriveHost, ReducerInvocationInput, ReducerSandbox } from '@chronolog/materializer'
 import { DEFAULT_RUNTIME_MANIFEST, type JsonValue } from '@chronolog/protocol'
 import type { CasPartition, ContentAddressedStore } from '@chronolog/records'
 import { bindingProgramHash, type BindRegister } from './datalog-authority.js'
@@ -52,6 +52,19 @@ export interface ModuleProgramOptions {
   readonly maxMemoryBytes?: number
   /** Fuel for reads (`query`); defaults to the fold's per-fact ceiling. */
   readonly queryFuel?: number
+  /** The `chronolog:derive` host of a binding that is granted derivations (see `bindingDerivations`). */
+  readonly deriveHost?: (binding: BindRegister) => DeriveHost | undefined
+}
+
+/**
+ * The descriptors a binding may derive with: its config's `derive.descriptors` (`cas:sha256-`
+ * references), or null when it asks for none (then `chronolog:derive` is not granted).
+ */
+export function bindingDerivations(binding: BindRegister): readonly string[] | null {
+  const config = binding.config as { readonly derive?: { readonly descriptors?: unknown } } | null | undefined
+  const list = config?.derive?.descriptors
+  if (!Array.isArray(list) || list.length === 0) return null
+  return list.filter((d): d is string => typeof d === 'string' && /^cas:sha256-[0-9a-f]{64}$/u.test(d))
 }
 
 /** The builtins a binding gets when it names none: the runtime's defaults. */
@@ -155,11 +168,14 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
     }
   }
 
+  // One host per binding: its answers serve every fold of it (re-runs, later parts, candidates)
+  const derive = options.deriveHost?.(binding)
   return {
     hash: binding.programHash,
     binding,
     async reduce(state, command, input, ctx) {
       const invocation: ReducerInvocationInput = {
+        ...(derive !== undefined ? { derive } : {}),
         ...base({ label: ctx.label, topics: ctx.readableTopics(), topicPrograms: ctx.topicPrograms(), authorityGrants: ctx.authorityGrants(), foldHeads: ctx.foldHeads() }),
         localViewReader: (d, v, k) => ctx.importLocalView(d, v, k) as JsonValue | undefined,
         method: 'reduce',

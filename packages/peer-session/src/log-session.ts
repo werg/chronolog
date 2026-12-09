@@ -38,6 +38,7 @@ import type {
 import {
   computeDerivationHash,
   computeFactId,
+  computeIntentId,
   computeStatementHash,
   decodeKernelCbor,
   decodeSignedFact,
@@ -150,9 +151,12 @@ import {
 import { readDelegationImport } from './delegation-import.js'
 import { evaluateNotificationRules } from './notification-rules.js'
 import { LogAuthorityView, authorityAllows, authorityGenesisAtEpoch, authorityViewEntries } from './log-authority-view.js'
-import { ModulePrograms, type ModuleProgram } from './log-programs.js'
+import { bindingDerivations, ModulePrograms, type ModuleProgram } from './log-programs.js'
 import { LogSessionStore } from './log-session-store.js'
 import type { ReducerSandbox } from '@chronolog/materializer'
+import { DerivationClaimIndex, DerivationTable, type DerivationAnswer, type DerivePolicy } from '@chronolog/materializer'
+import { buildClaimPart } from '@chronolog/derivations'
+import type { FactPart, UnsignedFact } from '@chronolog/kernel'
 import type {
   DelegationGrant,
   DelegationViewChanges,
@@ -6022,7 +6026,17 @@ export interface LogSessionOptions {
    * receiving) their code, and the reducer sandbox that runs it. Without them, only `programs`
    * given here run.
    */
-  readonly modules?: { readonly cas: ContentAddressedStore; readonly sandbox: ReducerSandbox; readonly maxMemoryBytes?: number }
+  readonly modules?: {
+    readonly cas: ContentAddressedStore
+    readonly sandbox: ReducerSandbox
+    readonly maxMemoryBytes?: number
+    /**
+     * Whom this replica believes about derivation outputs (`chronolog:derive`, granted to a binding
+     * whose config names the descriptors it may run as `derive: { descriptors: [...] }`). Without
+     * it every derivation runs here.
+     */
+    readonly derive?: { readonly policy: DerivePolicy }
+  }
   /**
    * The device's local store: the session keeps its facts, settlements, cursors, outbox, authority
    * and keys there, and `LogSession.open` restores them, so it authors offline and survives reloads.
@@ -6306,6 +6320,12 @@ export class LogSession {
   /** Signed conflicts with a verified chain: the domains they name stop advancing. */
   readonly #divergence = new Map<string, StatementDivergence>()
   readonly #knownFacts = new Map<string, Map<string, SignedFact>>() // domain -> factId -> SignedFact
+  /** Execution claims in the facts this session knows, by derivation (`chronolog:derive`). */
+  #derivationClaims: DerivationClaimIndex | null = null
+  /** Derivation answers this session's folds learned, by execution key: how each is known (executed or claimed). */
+  readonly #derivationAnswers = new Map<string, DerivationAnswer>()
+  /** While `authorCommand` attests a write: the derivations its fold asked for. */
+  #derivationUses: Map<string, DerivationAnswer> | null = null
   readonly #invalidEntries: InvalidLogEntry[] = []
   readonly #settledHistory = new Map<string, SettledCommandRecord[]>() // domain -> ordered settled commands with exact links
   readonly #settledFactIds = new Map<string, Set<string>>() // domain -> O(1) settled factId set
@@ -6340,11 +6360,28 @@ export class LogSession {
     this.#resolveService = options.resolveService ?? null
     this.#now = options.now ?? Date.now
     this.#store = options.store === undefined ? null : new LogSessionStore(options.store, options.logId)
-    this.#modulePrograms = options.modules === undefined ? null : new ModulePrograms({
+    const modules = options.modules
+    if (modules !== undefined) this.#derivationClaims = new DerivationClaimIndex()
+    this.#modulePrograms = modules === undefined ? null : new ModulePrograms({
       logId: options.logId,
-      cas: options.modules.cas,
-      sandbox: options.modules.sandbox,
-      ...(options.modules.maxMemoryBytes !== undefined ? { maxMemoryBytes: options.modules.maxMemoryBytes } : {}),
+      cas: modules.cas,
+      sandbox: modules.sandbox,
+      ...(modules.maxMemoryBytes !== undefined ? { maxMemoryBytes: modules.maxMemoryBytes } : {}),
+      deriveHost: binding => {
+        const descriptors = bindingDerivations(binding)
+        if (descriptors === null) return undefined
+        const claims = this.#derivationClaims!
+        return new DerivationTable({
+          cas: modules.cas,
+          sandbox: modules.sandbox,
+          allowed: new Set(descriptors),
+          policy: modules.derive?.policy ?? { mode: 'execute' },
+          claims: drvHash => claims.claims(drvHash),
+          logId: options.logId,
+          onAnswer: a => { this.#derivationAnswers.set(a.keys.execKey, a) },
+          onUse: a => { this.#derivationUses?.set(a.keys.execKey, a) },
+        })
+      },
     })
     this.#localAxes = {
       admission: options.trustAxes?.admission ?? 'default',
@@ -6437,6 +6474,7 @@ export class LogSession {
       const ids = this.#settledFactIds.get(domain)!
       for (const [factId, fact] of facts) {
         known.set(factId, fact)
+        this.#derivationClaims?.ingest(fact)
         const st = refolded.has(domain) ? undefined : settled?.get(factId)
         if (st === undefined) continue
         ids.add(factId)
@@ -8618,6 +8656,12 @@ export class LogSession {
     readonly commandId?: string
     /** Topics' last writes the fact assumes (`UnsignedFact.assumes`): refused whole once one moved. */
     readonly assumes?: readonly FactAssumption[]
+    /**
+     * Attest the write's derivations (`chronolog:derive`): fold it once before signing, run every
+     * derivation it asks for, and carry a signed execution claim for each in the fact itself, so a
+     * replica that trusts this device takes the outputs instead of running them.
+     */
+    readonly attest?: boolean
   }): Promise<{
     readonly fact: SignedFact
     readonly factId: string
@@ -8643,8 +8687,7 @@ export class LogSession {
       // The name it writes under, unless it stays anonymous
       ...(this.#guestCredential.displayName !== undefined ? [guestNamePart(this.#guestCredential.displayName)] : []),
     ] : []
-    const fact = signFact(
-      {
+    const unsigned: UnsignedFact = {
         v: 1,
         author: this.identity.publicKey,
         authorTime: nowMs,
@@ -8668,9 +8711,13 @@ export class LogSession {
         nonce: globalThis.crypto.getRandomValues(new Uint8Array(12)),
         ...(params.commandId !== undefined ? { commandId: params.commandId } : {}),
         ...(params.assumes !== undefined && params.assumes.length > 0 ? { assumes: params.assumes } : {}),
-      },
-      this.identity.signingSeed,
-    )
+    }
+    let fact = signFact(unsigned, this.identity.signingSeed)
+    if (params.attest === true) {
+      const claims = await this.#attestDerivations(params.domain, fact, nowMs)
+      // Claims are evidence: the intent (and so every derivation's inputs) stays the same
+      if (claims.length > 0) fact = signFact({ ...unsigned, parts: [...unsigned.parts, ...claims] }, this.identity.signingSeed)
+    }
     const factId = computeFactId(fact)
     // A fact rides in one request body: refuse it here, before it is stored or acknowledged, rather
     // than leave a write in the outbox that every sync fails to deliver
@@ -8681,6 +8728,7 @@ export class LogSession {
 
     const { outcomes } = await this.#withDomainLock(params.domain, async () => {
       this.#knownFacts.get(params.domain)!.set(factId, fact)
+      this.#derivationClaims?.ingest(fact)
       const engine = this.#engines.get(params.domain)!
       const foreignSnapshot = Object.fromEntries(this.#latestForeignCut.entries())
       await this.#syncBindings(engine, params.domain, Number.MAX_SAFE_INTEGER)
@@ -8734,6 +8782,35 @@ export class LogSession {
 
     this.#notifyChange([params.domain])
     return { fact, factId, provisionalOutcome: outcomes[0], provisionalOutcomes: outcomes }
+  }
+
+  /**
+   * Fold `fact` on a copy of the domain's live state, recording the derivations it asks for; return an
+   * execution claim for each this device ran (an output it took from someone else's claim is theirs).
+   */
+  async #attestDerivations(domain: string, fact: SignedFact, nowMs: number): Promise<FactPart[]> {
+    const used = new Map<string, DerivationAnswer>()
+    await this.#withDomainLock(domain, async () => {
+      const live = this.#engines.get(domain)!
+      await this.#syncBindings(live, domain, Number.MAX_SAFE_INTEGER)
+      const engine = live.clone()
+      this.#derivationUses = used
+      try {
+        await engine.applyBatch({
+          facts: [fact],
+          authorityPosition: Number.MAX_SAFE_INTEGER,
+          authority: this.#makeAuthorityOracle(Object.fromEntries(this.#latestForeignCut.entries())),
+          statementTimeMs: nowMs,
+          isSettled: false,
+        })
+      } finally {
+        this.#derivationUses = null
+      }
+    })
+    const intentId = computeIntentId(fact)
+    return [...used.values()]
+      .filter(a => a.basis === 'executed')
+      .map(a => buildClaimPart({ kind: 'execution', derivationHash: a.keys.drvHash, outputRoot: a.outputRoot, runtime: 'riscv-linux-v1', intentId }))
   }
 
   /**
@@ -9196,6 +9273,7 @@ export class LogSession {
     const factId = computeFactId(fact)
     const isNew = !known.has(factId)
     known.set(factId, fact)
+    this.#derivationClaims?.ingest(fact)
     if (isNew) this.#store?.putFact(domain, factId, fact)
     if (statement !== undefined) {
       this.#recordSettledCommand(domain, fact, statement, factId, entry.position)
@@ -9424,6 +9502,7 @@ export class LogSession {
       const id = computeFactId(f)
       if (!known.has(id)) {
         known.set(id, f)
+        this.#derivationClaims?.ingest(f)
         this.#store?.putFact(domain, id, f)
         added += 1
       }
@@ -9456,6 +9535,7 @@ export class LogSession {
       for (const [id, f] of facts) {
         if (known.has(id) || !verifySignedFact(f)) continue
         known.set(id, f)
+        this.#derivationClaims?.ingest(f)
         added += 1
       }
       if (added > 0) {

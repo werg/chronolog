@@ -24,6 +24,8 @@ export type ChronologBuiltinName =
   | 'chronolog:wasm'
   | 'chronolog:pages'
   | 'chronolog:prolly'
+  | 'chronolog:machine'
+  | 'chronolog:derive'
 
 const ALLOWED_BUILTINS = new Set<string>([
   'chronolog:crypto',
@@ -32,6 +34,9 @@ const ALLOWED_BUILTINS = new Set<string>([
   'chronolog:wasm',
   'chronolog:pages',
   'chronolog:prolly',
+  // Declaring it grants nothing: the invocation's `machine` grant does (see quickjs-sandbox)
+  'chronolog:machine',
+  'chronolog:derive',
 ])
 
 export type ChronologPackageRuntime = 'esm-quickjs' | 'wasm-pure' | 'hybrid'

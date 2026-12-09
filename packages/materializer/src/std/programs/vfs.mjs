@@ -165,6 +165,25 @@ export const vfsComponent = {
     const nowMs = Number(tx.authorTimestampMs || 0);
     const action = typeof input.action === 'string' ? input.action : 'writeRange';
 
+    if (action === 'applyFrom') {
+      // The drive writes another topic of this domain produced for this same operation (a machine
+      // command's: `{ driveOutput: { opId, commands: [{ command, arguments }] } }`), applied in
+      // order as this operation's own writes, all or none.
+      const source = typeof input.topic === 'string' && typeof ctx.topic === 'function' ? ctx.topic(input.topic) : null;
+      const staged = source && typeof source === 'object' ? source.driveOutput : null;
+      if (!staged || staged.opId !== tx.opId || !Array.isArray(staged.commands)) return { ok: false, code: 'vfs:nothing_to_apply' };
+      let next = cur;
+      const events = [];
+      for (const c of staged.commands) {
+        if (!c || typeof c.command !== 'string' || c.command === 'applyFrom') return { ok: false, code: 'vfs:invalid_input' };
+        const out = vfsComponent.reduce(next, { ...tx, payload: { ...(c.arguments || {}), action: c.command } }, ctx);
+        if (!out || out.ok !== true) return out || { ok: false, code: 'vfs:rejected' };
+        next = out.state;
+        if (Array.isArray(out.events)) for (const e of out.events) events.push(e);
+      }
+      return { ok: true, state: next, events };
+    }
+
     const stalePath = checkReadSet(cur.treeRoot, input.basedOnReads);
     if (stalePath !== null) {
       return { ok: false, code: 'vfs:stale_read', detail: stalePath };
@@ -523,6 +542,7 @@ export const vfsComponent = {
         { name: 'move', description: 'Cycle-checked move/rename of file or directory (overwrite: true replaces a file or empty directory, never a non-empty one)', input: anyObj },
         { name: 'delete', description: 'Remove a file or directory subtree', input: anyObj },
         { name: 'resolveConflict', description: 'Resolve an auto-forked conflict file', input: anyObj },
+        { name: 'applyFrom', description: 'Apply the drive writes another topic of this domain staged for this operation (a machine command)', input: anyObj },
       ],
       queries: [
         { name: 'stat', description: 'Read entry metadata for a path', input: anyObj },

@@ -1,0 +1,112 @@
+import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
+import { computeDerivationHash, type DerivationRecordV2 } from '@chronolog/kernel'
+import { canonicalJson, type JsonValue } from '@chronolog/protocol'
+import { computeCasHash } from '@chronolog/records'
+
+/**
+ * `chronolog:derive`: a reducer asks for the output of a pinned derivation, and gets it.
+ *
+ *     import { derive } from 'chronolog:derive'
+ *     const out = derive({ fn, inputs, context })
+ *
+ * `fn` names a descriptor (a CAS reference whose profile says how it runs, see `machine-derivation`);
+ * `inputs` are the derivation's inputs (its identity: the claim key); `context` is state the run
+ * may read besides (a topic state, such as a drive), which is not part of the claim key: a claimed
+ * output says what it read of the context, and the descriptor's own `valid` query decides whether
+ * a given context agrees with that, so one claim serves every context that agrees with what it read.
+ *
+ * The answer is known or it is not. Known: `derive` returns it synchronously. Not yet known: the
+ * invocation ends with an uncatchable `DerivationPendingError`, its host resolves the request (an
+ * eligible claim valid for this context, or executing it), and the invocation runs again. Every
+ * path gives the same output for an honest claim; the guest is charged for the request and the
+ * output only, so its fuel does not depend on which path a replica took.
+ */
+export const DERIVE_MODULE_SHIM = `
+const _h = globalThis.__chronologHost;
+const _derive = _h.deriveRun;
+const _parse = JSON.parse, _stringify = JSON.stringify, _TypeError = TypeError;
+delete _h.deriveRun;
+export function derive(request) {
+  if (request === null || typeof request !== 'object' || typeof request.fn !== 'string') throw new _TypeError('DERIVE_REQUEST_INVALID');
+  return _parse(_derive(_stringify({ fn: request.fn, inputs: request.inputs ?? null, context: request.context ?? null })));
+}
+`
+
+export const DERIVE_BUILTIN_DESCRIPTOR = JSON.stringify({
+  builtin: 'chronolog:derive',
+  version: 1,
+  shim: DERIVE_MODULE_SHIM,
+  key: 'chronolog-drv/v2 { profile from the descriptor, fn, inputs: [{ name: "inputs", ref: cas(canonicalJson(inputs)) }], params: {}, limits from the descriptor }',
+  context: 'not in the key; an executed answer is cached per (key, cas(canonicalJson(context)))',
+  metering: 'hostBytesFuel(request bytes + output bytes) + one host call',
+  pending: 'uncatchable: the invocation ends, its host resolves the request, the invocation runs again',
+})
+export const DERIVE_BUILTIN_ID = `chronolog:derive@1:${bytesToHex(sha256Sync(utf8(DERIVE_BUILTIN_DESCRIPTOR)))}`
+
+export interface DeriveRequest {
+  readonly fn: string
+  readonly inputs: JsonValue
+  readonly context: JsonValue
+}
+
+/** What a request is: its derivation (the claim key) and its context's hash (with the key, the execution key). */
+export interface DeriveKeys {
+  readonly drvHash: string
+  readonly contextHash: string
+  readonly execKey: string
+}
+
+export interface DeriveDescriptorLimits {
+  readonly profile: DerivationRecordV2['profile']
+  readonly maxMemoryBytes: number
+  readonly maxFuel: number
+}
+
+export function deriveInputsRef(inputs: JsonValue): string {
+  return `cas:sha256-${computeCasHash(utf8(canonicalJson(inputs)))}`
+}
+
+export function deriveRecord(request: DeriveRequest, limits: DeriveDescriptorLimits): DerivationRecordV2 {
+  return {
+    format: 'chronolog-drv/v2',
+    profile: limits.profile,
+    fn: request.fn,
+    inputs: [{ name: 'inputs', ref: deriveInputsRef(request.inputs) }],
+    params: {},
+    limits: { maxMemoryBytes: limits.maxMemoryBytes, maxFuel: limits.maxFuel },
+  }
+}
+
+export function deriveKeys(request: DeriveRequest, limits: DeriveDescriptorLimits): DeriveKeys {
+  const drvHash = computeDerivationHash(deriveRecord(request, limits))
+  const contextHash = computeCasHash(utf8(canonicalJson(request.context)))
+  return { drvHash, contextHash, execKey: `${drvHash}:${contextHash}` }
+}
+
+/** A deterministic refusal the guest sees as a thrown error (a descriptor it may not run, a malformed request). */
+export interface DeriveRefusal { readonly error: string }
+
+/**
+ * The host side of `chronolog:derive` for one invocation (see `DerivationTable`). `answer` is
+ * synchronous: an output, a refusal, or undefined (not known yet: the invocation is interrupted
+ * and `resolve` runs before it is tried again).
+ */
+export interface DeriveHost {
+  answer(request: DeriveRequest): { readonly output: JsonValue } | DeriveRefusal | undefined
+  resolve(request: DeriveRequest): Promise<void>
+}
+
+const PENDING_BRAND = Symbol.for('chronolog.derivation-pending')
+
+/** The invocation needs a derivation's output it does not have yet. Never visible to the guest. */
+export class DerivationPendingError extends Error {
+  readonly code = 'DERIVATION_PENDING' as const
+  readonly [PENDING_BRAND] = true
+  constructor(readonly request: DeriveRequest) {
+    super(`DERIVATION_PENDING:${request.fn}`)
+    this.name = 'DerivationPendingError'
+  }
+  static override [Symbol.hasInstance](value: unknown): boolean {
+    return typeof value === 'object' && value !== null && (PENDING_BRAND in value || Object.prototype.isPrototypeOf.call(DerivationPendingError.prototype, value))
+  }
+}

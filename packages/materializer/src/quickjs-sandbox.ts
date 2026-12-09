@@ -73,6 +73,7 @@ import { JsonBridge, VIEW_PRELUDE } from './vm-json-bridge.js'
 import { contentResourceHashes } from './resource-refs.js'
 import { meteredCasOf, PAGES_MODULE_SHIM, PROLLY_MODULE_SHIM, type CasNodeMeter } from './pages-bridge.js'
 import { MACHINE_CYCLES_PER_FUEL, MACHINE_MODULE_SHIM, MachineInstance, machineEmulatorModule, type MachineGrant } from './machine-bridge.js'
+import { DERIVE_MODULE_SHIM, DerivationPendingError, type DeriveHost, type DeriveRequest } from './derive-bridge.js'
 import { jsonDigest } from './json-tree.js'
 import { admissionActorIsTimeIndependent, isStandardAdmissionModule } from './std-modules.js'
 import { ensureVmImageSlot, hasVmImageSlot, retainVmImage, retireVmImageSlot, touchVmImage, vmImageSlot } from './quickjs-images.js'
@@ -161,6 +162,8 @@ export { WASM_BUILTIN_ID }
 
 /** Demand-page faults on nodes already loaded once in the same invocation (cache thrash) before it gives up. */
 const MAX_REPEAT_FAULTS = 256
+/** Distinct derivations one invocation may wait on (each resolved once, then answered from its host). */
+const MAX_DERIVATIONS_PER_INVOCATION = 64
 
 /**
  * Deterministic QuickJS stack budget (bytes) of a top-level invocation, and of each nested
@@ -372,6 +375,12 @@ export interface ReducerInvocationInput {
    * the descriptor it runs; a binding's `builtins` never grants it, and nested invocations never inherit it.
    */
   readonly machine?: MachineGrant | undefined
+  /**
+   * `chronolog:derive`: the host that answers this invocation's derivation requests (see
+   * `DerivationTable`). Set by the fold for bindings granted derivations; never by `builtins`, and
+   * nested invocations never inherit it.
+   */
+  readonly derive?: DeriveHost | undefined
   readonly topicBindings?: Readonly<Record<string, { readonly module: string; readonly export?: string; readonly config?: JsonValue; readonly closedImports?: boolean }>>
   /** Atomic history inclusion fixes permission queries at its pre-state while data evolves. */
   readonly capabilityView?: {
@@ -651,7 +660,7 @@ function entryModuleSource(moduleSpecifier: string, exportName: string): string 
 /** `ctx.mount(name)` body of the former in-VM stub; compiled lazily on first use only. */
 const MOUNT_HELPER_SOURCE = `(m, name) => m && typeof m === 'object' && m.mounts && Object.prototype.hasOwnProperty.call(m.mounts, String(name)) ? m.mounts[String(name)] : null`
 
-type HostBuiltin = 'chronolog:crypto' | 'chronolog:cas' | 'chronolog:wasm' | 'chronolog:sqlite' | 'chronolog:pages' | 'chronolog:prolly' | 'chronolog:machine'
+type HostBuiltin = 'chronolog:crypto' | 'chronolog:cas' | 'chronolog:wasm' | 'chronolog:sqlite' | 'chronolog:pages' | 'chronolog:prolly' | 'chronolog:machine' | 'chronolog:derive'
 
 /** `ctx` members implemented by host functions, in the prelude's `makeCtx` argument order. */
 const CTX_MEMBER_NAMES = ['keyExposures', 'observe', 'topic', 'query', 'can', 'mount', 'mountQuery', 'opOutcome', 'topicLastOpId', 'authorLastOpId', 'authorLastOpTime', 'effectId', 'importLocalView'] as const
@@ -694,7 +703,7 @@ interface VmShell {
 function vmImageKey(input: ReducerInvocationInput, depth: number, sqliteBuiltinId: string | null): string {
   return JSON.stringify([
     depth, input.maxMemoryBytes, input.maxFuel, input.casPartition === 'public' ? 'public' : 'any', sqliteBuiltinId,
-    input.closedImports === true, input.moduleSpecifier, input.exportName, input.machine ?? null,
+    input.closedImports === true, input.moduleSpecifier, input.exportName, input.machine ?? null, input.derive !== undefined,
   ]) + '\u0000' + configJson(input.builtins) + '\u0000' + configJson(input.imports)
 }
 /** `globalThis.__chronologHost` methods installed when the corresponding builtin shim is loaded. */
@@ -706,6 +715,7 @@ const HOST_BUILTIN_FUNCTIONS: Readonly<Record<HostBuiltin, readonly string[]>> =
   'chronolog:pages': ['pagesOpen', 'pagesSize', 'pagesPageSize', 'pagesRead', 'pagesWrite', 'pagesTruncate', 'pagesCommit', 'pagesClose', 'pagesDiff'],
   'chronolog:prolly': ['prollyEmpty', 'prollyGet', 'prollyMutate', 'prollyRange', 'prollyCount'],
   'chronolog:machine': ['machineOpen', 'machineStep', 'machineRead9p', 'machineComplete9p', 'machineVsockPush', 'machineVsockDrain', 'machineUart', 'machineCheckpoint', 'machineClose'],
+  'chronolog:derive': ['deriveRun'],
 }
 
 /** The `tx` argument as the reducer sees it (`payload` included), or null. */
@@ -978,6 +988,7 @@ export class QuickJsSandbox {
     // Nodes faulted in stay readable until the invocation ends (`retainReads`), even when the
     // working set exceeds the LRU cache.
     const faulted = new Set<string>()
+    let derivations = 0
     const release = input.cas.retainReads()
     try {
       for (let repeats = 0; repeats < MAX_REPEAT_FAULTS;) {
@@ -1032,6 +1043,14 @@ export class QuickJsSandbox {
           if (err instanceof MissingDependencyError && await input.cas.ensureLoaded(err.hash, readPartition, err.parent === undefined ? {} : { siblingsOf: err.parent })) {
             if (faulted.has(err.hash)) repeats++
             faulted.add(err.hash)
+            continue
+          }
+          if (err instanceof DerivationPendingError && input.derive !== undefined) {
+            // The derivation's output is not known yet: resolve it (a valid claim, or execution), then
+            // run again. A resolution that leaves it unknown is a host fault, never a guest outcome.
+            if (++derivations > MAX_DERIVATIONS_PER_INVOCATION) throw new Error('DERIVATION_LIMIT', { cause: err })
+            await input.derive.resolve(err.request)
+            if (input.derive.answer(err.request) === undefined) throw new Error(`DERIVATION_UNRESOLVED:${err.request.fn}`, { cause: err })
             continue
           }
           throw err
@@ -1220,9 +1239,9 @@ export class QuickJsSandbox {
     let nextPageFileId = 1
     let openMachines: Map<number, MachineInstance> | null = null
     let nextMachineId = 1
-    let interruption: MissingDependencyError | UnsupportedReducerRuntimeError | null = null
+    let interruption: MissingDependencyError | UnsupportedReducerRuntimeError | DerivationPendingError | null = null
     const latchInterruption = (error: unknown): void => {
-      if (error instanceof MissingDependencyError || error instanceof UnsupportedReducerRuntimeError) interruption ??= error
+      if (error instanceof MissingDependencyError || error instanceof UnsupportedReducerRuntimeError || error instanceof DerivationPendingError) interruption ??= error
     }
     const moduleLoadState: { error: Error | null } = { error: null }
     let timedOut = false
@@ -1417,6 +1436,11 @@ export class QuickJsSandbox {
             installHost('chronolog:machine')
             return MACHINE_MODULE_SHIM
           }
+          if (moduleName === 'chronolog:derive') {
+            if (input.derive === undefined) return { error: new Error('BUILTIN_NOT_ENABLED:chronolog:derive') }
+            installHost('chronolog:derive')
+            return DERIVE_MODULE_SHIM
+          }
           if (moduleName === 'chronolog:prolly') {
             if (!Object.hasOwn(input.builtins, 'chronolog:prolly')) {
               return { error: new Error('BUILTIN_NOT_ENABLED:chronolog:prolly') }
@@ -1463,8 +1487,10 @@ export class QuickJsSandbox {
 
           // 1. Builtin capability check + per-package capability attenuation
           if (requestedName.startsWith('chronolog:')) {
-            // `chronolog:machine` is granted by the invocation (a derivation runner), never by `builtins`
-            const granted = requestedName === 'chronolog:machine' ? input.machine !== undefined : Object.hasOwn(input.builtins, requestedName)
+            // `chronolog:machine` and `chronolog:derive` are granted by the invocation, never by `builtins`
+            const granted = requestedName === 'chronolog:machine' ? input.machine !== undefined
+              : requestedName === 'chronolog:derive' ? input.derive !== undefined
+              : Object.hasOwn(input.builtins, requestedName)
             if (!granted) {
               const err = new Error(`BUILTIN_NOT_ENABLED:${requestedName}`)
               moduleLoadState.error ??= err
@@ -2200,6 +2226,28 @@ export class QuickJsSandbox {
                 onMissingCas: h => tripMissing(h, 'cas'),
               }))
               return ctx.newNumber(info.count)
+            })
+          }
+          if (builtin === 'chronolog:derive') {
+            if ((registeredBuiltins & 128) !== 0) return
+            registeredBuiltins |= 128
+            const host = input.derive
+            if (host === undefined) throw new Error('BUILTIN_NOT_ENABLED:chronolog:derive')
+            bindFn('deriveRun', (reqH) => {
+              const json = exactString(reqH)
+              fuel.charge(HOST_CALL_FUEL)
+              chargeBytes(utf8(json).length)
+              const request = JSON.parse(json) as DeriveRequest
+              const answer = host.answer(request)
+              if (answer === undefined) {
+                const err = new DerivationPendingError(request)
+                interruption ??= err
+                throw err
+              }
+              if ('error' in answer) throw new Error(answer.error)
+              const out = canonicalJson(answer.output)
+              chargeBytes(utf8(out).length)
+              return ctx.newString(out)
             })
           }
           if (builtin === 'chronolog:machine') {
