@@ -20,7 +20,7 @@ import {
   vInt,
   vString,
 } from '@chronolog/datalog'
-import type { AnalyzedProgram, DatalogTuple, ReferenceResult } from '@chronolog/datalog'
+import type { AnalyzedProgram, DatalogTuple, DatalogValue, EvaluatorHooks, ReferenceResult } from '@chronolog/datalog'
 import {
   computeStatementHash,
   decodeKernelCbor,
@@ -2013,6 +2013,20 @@ const ANALYZED_ATTESTED_ADMISSION: AnalyzedProgram = analyzeProgram(parseProgram
 
 const authorityEngines = new Map<string, IncrementalDatalogViews>()
 
+// Device keys are 3904 hex characters: `vString` scans each one, so every register string becomes a
+// Datalog value once (bounded: the cache starts over past its size)
+const STRING_VALUES = new Map<string, DatalogValue>()
+const MAX_STRING_VALUES = 1 << 16
+function sv(s: string): DatalogValue {
+  let v = STRING_VALUES.get(s)
+  if (v === undefined) {
+    if (STRING_VALUES.size >= MAX_STRING_VALUES) STRING_VALUES.clear()
+    v = vString(s)
+    STRING_VALUES.set(s, v)
+  }
+  return v
+}
+
 function getIncrementalAuthorityEngine(preset: AdmissionPreset, logId: string): IncrementalDatalogViews {
   const key = `${preset}:${logId}`
   let engine = authorityEngines.get(key)
@@ -2051,43 +2065,65 @@ export function evaluateAuthority(
   }
 }
 
+/** Without a pending join no signature is verified: `attests` holds for nothing. */
+const NO_PENDING_JOIN_HOOKS: EvaluatorHooks = Object.freeze({ attests: () => false })
+
 function evaluateAuthorityOnce(
   genesis: AuthorityGenesis,
   regs: AuthorityRegisters,
   nowMs: number,
   pendingJoin?: PendingJoin,
 ): ReferenceResult {
+  const input = authorityEvaluationInput(genesis, regs, nowMs, pendingJoin)
+  return getIncrementalAuthorityEngine(genesis.admissionPreset, genesis.logId).syncBaseFactsSync(input.facts, input.options)
+}
+
+/**
+ * The admission program and the base facts and options `evaluateAuthority` maintains it with: a
+ * from-scratch `evaluateProgram(program, { facts, ...options })` is the oracle its incremental
+ * result must equal.
+ */
+export function authorityEvaluationInput(
+  genesis: AuthorityGenesis,
+  regs: AuthorityRegisters,
+  nowMs: number,
+  pendingJoin?: PendingJoin,
+): {
+  readonly program: AnalyzedProgram
+  readonly facts: Record<string, DatalogTuple[]>
+  readonly options: { readonly hooks?: EvaluatorHooks; readonly currentTime: bigint }
+} {
   const logId = genesis.logId
-  const admitted: DatalogTuple[] = [...regs.roles].map(([d, r]) => [vString(d), vString(r)])
+  const admitted: DatalogTuple[] = [...regs.roles].map(([d, r]) => [sv(d), sv(r)])
   // Roles the log's organization group rules give self-admitted devices are direct roles too
   for (const device of regs.joinGroups.keys()) {
     const role = regs.settledJoins.has(device) ? orgGroupRole(regs, device) : null
-    if (role !== null) admitted.push([vString(device), vString(role)])
+    if (role !== null) admitted.push([sv(device), sv(role)])
   }
   // Roles delegations give are direct roles too, in either preset
   for (const device of delegatedDevices(regs)) {
     const role = delegatedRole(regs, device)
-    if (role !== null) admitted.push([vString(device), vString(role)])
+    if (role !== null) admitted.push([sv(device), sv(role)])
   }
-  const revoked: DatalogTuple[] = [...regs.revoked].map(d => [vString(d)])
-  const engine = getIncrementalAuthorityEngine(genesis.admissionPreset, logId)
+  const revoked: DatalogTuple[] = [...regs.revoked].map(d => [sv(d)])
 
   if (genesis.admissionPreset === 'openAdmission') {
-    return engine.syncBaseFactsSync(
-      {
-        config: [[vString('log_id'), vString(logId)]],
-        open_role: regs.openRoles.map(r => [vString(r)]),
+    return {
+      program: ANALYZED_OPEN_ADMISSION,
+      facts: {
+        config: [[sv('log_id'), sv(logId)]],
+        open_role: regs.openRoles.map(r => [sv(r)]),
         admitted,
-        open_join: [...regs.openJoins].map(([d, r]) => [vString(d), vString(r), vInt(0), vString(logId)]),
+        open_join: [...regs.openJoins].map(([d, r]) => [sv(d), sv(r), vInt(0), sv(logId)]),
         revoked_device: revoked,
       },
-      { currentTime: BigInt(nowMs) },
-    )
+      options: { currentTime: BigInt(nowMs) },
+    }
   }
   // On an attested log a device that joined openly holds its role directly, while the role is open
   for (const device of regs.openJoins.keys()) {
     const role = openJoinRole(regs, device)
-    if (role !== null) admitted.push([vString(device), vString(role)])
+    if (role !== null) admitted.push([sv(device), sv(role)])
   }
 
   const verifiedSignatures = new Set<string>()
@@ -2096,13 +2132,13 @@ function evaluateAuthorityOnce(
     // The fact's issuer signature was checked before evaluation; the rules decide trust and freshness.
     verifiedSignatures.add(pendingJoin.signatureHex)
     joinAttestations.push([
-      vString(pendingJoin.device),
-      vString(pendingJoin.account),
-      vString(pendingJoin.issuer),
-      vString(pendingJoin.signatureHex),
+      sv(pendingJoin.device),
+      sv(pendingJoin.account),
+      sv(pendingJoin.issuer),
+      sv(pendingJoin.signatureHex),
       vInt(pendingJoin.issuedAt),
       vInt(pendingJoin.expires),
-      vString(logId),
+      sv(logId),
     ])
   }
 
@@ -2111,34 +2147,36 @@ function evaluateAuthorityOnce(
   // admit/revoke/role updates keep `join_requestable` clean and skip non-incremental strata!
   const effectiveAuthTime = pendingJoin !== undefined ? nowMs : 0
 
-  return engine.syncBaseFactsSync(
-    {
+  return {
+    program: ANALYZED_ATTESTED_ADMISSION,
+    facts: {
       config: [
-        [vString('log_id'), vString(logId)],
-        [vString('clock_mode'), vString('sequenced')],
-        [vString('authority_time'), vInt(effectiveAuthTime)],
-        [vString('max_attestation_skew'), vInt(genesis.maxAttestationSkewMs)],
+        [sv('log_id'), sv(logId)],
+        [sv('clock_mode'), sv('sequenced')],
+        [sv('authority_time'), vInt(effectiveAuthTime)],
+        [sv('max_attestation_skew'), vInt(genesis.maxAttestationSkewMs)],
         // No default join role: a sign-in nothing names holds no role (the rule finds no tuple)
-        ...(defaultRole !== null ? [[vString('default_self_admit_role'), vString(defaultRole)]] : []),
-        [vString('admission_mode'), vString(regs.admissionMode)],
-        [vString('owner_grant'), vString(regs.ownerGrant)],
-        [vString('approval_scope'), vString(regs.approvalScope)],
+        ...(defaultRole !== null ? [[sv('default_self_admit_role'), sv(defaultRole)]] : []),
+        [sv('admission_mode'), sv(regs.admissionMode)],
+        [sv('owner_grant'), sv(regs.ownerGrant)],
+        [sv('approval_scope'), sv(regs.approvalScope)],
       ],
-      trusted_issuer: genesis.trustedIssuers.map(i => [vString(i)]),
-      resource_item: [[vString(logId)]],
+      trusted_issuer: genesis.trustedIssuers.map(i => [sv(i)]),
+      resource_item: [[sv(logId)]],
       admitted,
-      account_role: [...regs.accountRoles].map(([a, r]) => [vString(a), vString(r)]),
-      settled_join: [...regs.settledJoins].map(([d, a]) => [vString(d), vString(a)]),
+      account_role: [...regs.accountRoles].map(([a, r]) => [sv(a), sv(r)]),
+      settled_join: [...regs.settledJoins].map(([d, a]) => [sv(d), sv(a)]),
       join_attestation: joinAttestations,
       revoked_device: revoked,
     },
-    {
-      hooks: {
-        attests: (_issuer, payload) => payload.kind === 'string' && verifiedSignatures.has(payload.value),
-      },
+    options: {
+      // One hooks object while no join is pending, so the engine sees no hook change between facts
+      hooks: pendingJoin === undefined
+        ? NO_PENDING_JOIN_HOOKS
+        : { attests: (_issuer, payload) => payload.kind === 'string' && verifiedSignatures.has(payload.value) },
       currentTime: BigInt(nowMs),
     },
-  )
+  }
 }
 
 export type AuthorityRejection =
@@ -2208,10 +2246,11 @@ export function applyAuthorityFact(
   const base = lapsed.length === 0 ? regs : regs.clone()
   for (const [alias, imp] of lapsed) base.imports.set(alias, imp)
   const before = lapsed.length === 0 ? current : evaluateAuthority(genesis, base, nowMs)
-  const has = (action: string): boolean => before.queryCan(vString(author), vString(action), logId).allowed
+  // Membership in `can` only: a provenance proof (`queryCan`) would search every rule for nothing
+  const has = (action: string): boolean => before.contains('can', [vString(author), vString(action), logId])
   const isStrong = (principalHex: string): boolean =>
-    before.queryCan(vString(principalHex), vString('admin'), logId).allowed ||
-    before.queryCan(vString(principalHex), vString('admit'), logId).allowed
+    before.contains('can', [vString(principalHex), vString('admin'), logId]) ||
+    before.contains('can', [vString(principalHex), vString('admit'), logId])
 
   const next = base.clone()
   // Key groups this fact starts an epoch of (their keys go only to members entitled now)
