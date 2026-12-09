@@ -6467,6 +6467,9 @@ export class LogSession {
         const evidence = (e: DerivationEvidence) => { this.#derivationEvidence.push(e) }
         const table = new DerivationTable({
           cas: modules.cas,
+          // Outputs, read sets and checkpoints are stored and published as plain content: a private
+          // domain's would leak, so its derivations are refused until they are sealed
+          ...(this.#domainSpecs.get(binding.domain)?.label !== 'public' ? { refuse: "DERIVE_PRIVATE_DOMAIN_UNSUPPORTED: derivations aren't available in private domains yet" } : {}),
           sandbox: modules.sandbox,
           allowed: new Set(descriptors),
           policy: modules.derive?.policy ?? { mode: 'execute' },

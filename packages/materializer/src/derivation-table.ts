@@ -77,6 +77,12 @@ export interface DerivationTableOptions {
   readonly sandbox: { invoke(input: ReducerInvocationInput): Promise<ReducerInvocationResult> }
   /** Descriptors (`cas:sha256-`) the binding may ask for. */
   readonly allowed: ReadonlySet<string>
+  /**
+   * Refuse every request with this code, as an error the guest sees (deterministic): for a binding
+   * whose derivations cannot run here on any replica, such as one in a private domain, whose outputs
+   * would be stored and published in the clear.
+   */
+  readonly refuse?: string
   readonly policy: DerivePolicy
   /** The claims this replica has seen for a derivation (see `DerivationClaimIndex`). */
   readonly claims?: (drvHash: string) => readonly DerivationClaim[]
@@ -122,6 +128,7 @@ export class DerivationTable implements DeriveHost {
   }
 
   #refusal(request: DeriveRequest): DeriveRefusal | null {
+    if (this.#options.refuse !== undefined) return { error: this.#options.refuse }
     if (!this.#options.allowed.has(request.fn)) return { error: 'DERIVE_FN_NOT_GRANTED' }
     return null
   }

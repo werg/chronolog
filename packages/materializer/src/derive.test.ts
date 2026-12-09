@@ -245,6 +245,16 @@ describe('chronolog:derive', () => {
     sandbox.dispose()
   })
 
+  it('a refusing table (a private domain) refuses every request as an error the guest sees, and runs nothing', async () => {
+    const env = await setup()
+    const sandbox = new QuickJsSandbox()
+    const s = counting(sandbox)
+    const t = new DerivationTable({ cas: env.cas, sandbox: s, allowed: new Set([env.fn]), policy: { mode: 'execute' }, refuse: 'DERIVE_PRIVATE_DOMAIN_UNSUPPORTED: not here' })
+    expect(value(await sandbox.invoke(call(env, t, { req: { fn: env.fn, inputs: { a: 1 }, context: { b: 2 } }, swallow: true })))).toEqual({ caught: 'DERIVE_PRIVATE_DOMAIN_UNSUPPORTED: not here' })
+    expect(s.counts.runs).toBe(0)
+    sandbox.dispose()
+  })
+
   it('a missing descriptor is missing content (fetched, then tried again), never an outcome', async () => {
     const env = await setup()
     const sandbox = new QuickJsSandbox()
