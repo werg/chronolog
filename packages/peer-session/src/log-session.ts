@@ -49,6 +49,8 @@ import {
   encodeEnvelopeOuterPayload,
   encodeKernelCbor,
   verifyEnvelopeOuter,
+  validateDeclaredContent,
+  MAX_FACT_CONTENT,
   isEvidenceAssertionPart,
   encodeSignedFact,
   flowRulePermitsRead,
@@ -151,7 +153,7 @@ import {
 import { readDelegationImport } from './delegation-import.js'
 import { evaluateNotificationRules } from './notification-rules.js'
 import { LogAuthorityView, authorityAllows, authorityGenesisAtEpoch, authorityViewEntries } from './log-authority-view.js'
-import { bindingDerivations, declaredContent, isDeterministicSandboxCode, ModulePrograms, type ModuleProgram } from './log-programs.js'
+import { bindingDerivations, declaredContent, isDeterministicSandboxCode, ModulePrograms, sealedPartContent, type ModuleProgram } from './log-programs.js'
 import { LogSessionStore } from './log-session-store.js'
 import type { ReducerSandbox } from '@chronolog/materializer'
 import { DerivationClaimIndex, DerivationTable, type DerivationAnswer, type DerivePolicy } from '@chronolog/materializer/derivation-table'
@@ -486,6 +488,8 @@ export async function encryptFactForGroup(params: {
     authorTime: hide ? null : params.fact.authorTime,
     ciphertext: packedCiphertext,
     ...(!hide && params.outerNoticeHeader !== undefined ? { outerNoticeHeader: params.outerNoticeHeader } : {}),
+    // What the sealed fact declares, in clear: the service holds it before it settles the envelope
+    ...(params.fact.content !== undefined ? { content: params.fact.content } : {}),
   }
   const outer = encodeEnvelopeOuterPayload(unsigned)
   if (hide) {
@@ -554,6 +558,10 @@ export async function decryptFactFromGroup(
   }
   if (!equalBytes(encodeKernelCbor(fact.target), encodeKernelCbor(envelope.target))) {
     throw new Error('DECRYPTED_FACT_TARGET_MISMATCH')
+  }
+  // The service checked the envelope's declarations: the fold reads the fact's, so they are one list
+  if (!equalBytes(encodeKernelCbor(fact.content ?? null), encodeKernelCbor(envelope.content ?? null))) {
+    throw new Error('DECRYPTED_FACT_CONTENT_MISMATCH')
   }
   if (envelope.outerNoticeHeader !== undefined) {
     if (envelope.outerNoticeHeader.group !== envelope.label) {
@@ -2595,7 +2603,7 @@ export class LogService {
       return { ok: false, code: 'DUPLICATE_FACT', reason: 'this authority fact is already settled' }
     }
     // A binding declares its module, imports, config and initial state: folds read them from here
-    const absent = await this.#absentContent(logId, declaredContent('public', fact.parts))
+    const absent = await this.#absentContent(logId, declaredContent(fact))
     if (absent !== null) {
       return { ok: false, code: 'CONTENT_UNAVAILABLE', reason: `CONTENT_UNAVAILABLE: the fact declares content ${absent} the log does not hold; put it first (putContent)` }
     }
@@ -3060,6 +3068,11 @@ export class LogService {
         return { ok: false, code: 'INVALID_SIGNATURE', reason: outer.reason }
       }
       if (outer.author === null) hiddenPseudonym = pseudonymHash(env.mailboxKey!)
+      if (env.content !== undefined) {
+        try { validateDeclaredContent(env.content) } catch {
+          return { ok: false, code: 'INVALID_SIGNATURE', reason: 'ENVELOPE_CONTENT_INVALID: content ids are 1 to MAX_FACT_CONTENT ascending 64-hex digests' }
+        }
+      }
       if (env.outerNoticeHeader !== undefined) {
         if (!verifyOuterNoticeHeader(env.outerNoticeHeader)) {
           return { ok: false, code: 'INVALID_SIGNATURE', reason: 'OuterNoticeHeader signature invalid' }
@@ -3113,9 +3126,10 @@ export class LogService {
     }
 
     // A fold may read the content a fact declares, and every reader fetches it from here: so a fact
-    // declaring content the log does not hold in full is refused, never settled (`declaredContent`)
-    if (params.publicFact !== undefined) {
-      const declared = declaredContent(label, params.publicFact.parts)
+    // declaring content the log does not hold in full is refused, never settled (`declaredContent`;
+    // a sealed fact's declarations ride in clear on its envelope)
+    {
+      const declared = params.publicFact !== undefined ? declaredContent(params.publicFact) : (params.encryptedEnvelope?.content ?? [])
       const absent = await this.#absentContent(logId, declared)
       if (absent !== null) {
         return { ok: false, code: 'CONTENT_UNAVAILABLE', reason: `CONTENT_UNAVAILABLE: the fact declares content ${absent} the log does not hold; put it first (putContent)` }
@@ -8760,6 +8774,11 @@ export class LogSession {
     /** Topics' last writes the fact assumes (`UnsignedFact.assumes`): refused whole once one moved. */
     readonly assumes?: readonly FactAssumption[]
     /**
+     * Content ids the write declares beyond what its parts name (`UnsignedFact.content`). A sealed
+     * write declares the private content references its parts carry by itself (`#declarations`).
+     */
+    readonly content?: readonly string[]
+    /**
      * Attest the write's derivations (`chronolog:derive`): fold it once before signing, run every
      * derivation it asks for, and carry a signed execution claim for each in the fact itself, so a
      * replica that trusts this device takes the outputs instead of running them.
@@ -8821,6 +8840,7 @@ export class LogSession {
       ...(currentEpoch !== undefined ? { currentEpoch } : {}),
       ...(params.authoredView !== undefined ? { authoredView: params.authoredView } : {}),
       ...(params.overrideNoticeTags !== undefined ? { overrideNoticeTags: params.overrideNoticeTags } : {}),
+      ...(params.content !== undefined ? { content: params.content } : {}),
     })
   }
 
@@ -8831,18 +8851,27 @@ export class LogSession {
     readonly currentEpoch?: number
     readonly authoredView?: NotificationViewSpec
     readonly overrideNoticeTags?: readonly string[]
+    /** Content ids declared beyond what the parts carry (`#declarations`). */
+    readonly content?: readonly string[]
   }): Promise<{
     readonly fact: SignedFact
     readonly factId: string
     readonly provisionalOutcome: CommandOutcomeRecord | undefined
     readonly provisionalOutcomes: readonly CommandOutcomeRecord[]
   }> {
-    let fact = signFact(unsigned, this.identity.signingSeed)
+    const declare = (u: UnsignedFact): UnsignedFact => {
+      const content = this.#declarations(u, options.content)
+      return content.length > 0 ? { ...u, content } : u
+    }
+    let fact = signFact(declare(unsigned), this.identity.signingSeed)
     if (options.attest) {
       const claims = await this.#attestDerivations(domain, fact, options.nowMs)
       // Claims are evidence: the intent (and so every derivation's inputs) stays the same
-      if (claims.length > 0) fact = signFact({ ...unsigned, parts: [...unsigned.parts, ...claims] }, this.identity.signingSeed)
+      if (claims.length > 0) fact = signFact(declare({ ...unsigned, parts: [...unsigned.parts, ...claims] }), this.identity.signingSeed)
     }
+    // Fold the fact as every other replica will: decoded from its canonical bytes (an input's keys
+    // in canonical order), never the caller's objects
+    fact = decodeSignedFact(encodeSignedFact(fact))
     const factId = computeFactId(fact)
     // A fact rides in one request body: refuse it here, before it is stored or acknowledged, rather
     // than leave a write in the outbox that every sync fails to deliver
@@ -8997,20 +9026,20 @@ export class LogSession {
         if (parts.length === 0) throw new Error('SIMULATE_EMPTY')
         const nowMs = options.authorTimeMs ?? this.#now()
         const epoch = spec.label === 'public' ? undefined : (this.getGroupKey(spec.label)?.epoch ?? 1)
-        const fact = signFact(
-          {
-            v: 1,
-            author: this.identity.publicKey,
-            authorTime: nowMs,
-            target: { kind: 'log', logId: this.logId },
-            label: spec.label,
-            ...(epoch !== undefined ? { epoch } : {}),
-            parts: parts.map(p => ({ kind: 'command' as const, topic: p.topic, command: p.command, input: p.input })),
-            nonce: globalThis.crypto.getRandomValues(new Uint8Array(12)),
-            ...(options.assumes !== undefined && options.assumes.length > 0 ? { assumes: options.assumes } : {}),
-          },
-          this.identity.signingSeed,
-        )
+        const unsigned: UnsignedFact = {
+          v: 1,
+          author: this.identity.publicKey,
+          authorTime: nowMs,
+          target: { kind: 'log', logId: this.logId },
+          label: spec.label,
+          ...(epoch !== undefined ? { epoch } : {}),
+          parts: parts.map(p => ({ kind: 'command' as const, topic: p.topic, command: p.command, input: p.input })),
+          nonce: globalThis.crypto.getRandomValues(new Uint8Array(12)),
+          ...(options.assumes !== undefined && options.assumes.length > 0 ? { assumes: options.assumes } : {}),
+        }
+        // Declared as the write would be, so the candidate reads what the write would read
+        const content = this.#declarations(unsigned)
+        const fact = signFact(content.length > 0 ? { ...unsigned, content } : unsigned, this.identity.signingSeed)
         const engine = base.clone()
         const { outcomes } = await this.#fold(engine, {
           facts: [fact],
@@ -9198,7 +9227,7 @@ export class LogSession {
               chunk.push({ item, encryptedEnvelope: await this.#wrapFactForEpoch(item, spec.label, epoch, key) })
             }
             if (chunk.length === 0) continue
-            if (spec.label === 'public') await this.#publishDeclaredContent(chunk.map(c => c.item.fact))
+            await this.#publishDeclaredContent(chunk.map(c => c.item.fact))
             const results = await this.host.submitEntries(this.logId, {
               domain,
               items: chunk.map(c => (c.publicFact !== undefined ? { publicFact: c.publicFact } : { encryptedEnvelope: c.encryptedEnvelope! })),
@@ -9387,7 +9416,7 @@ export class LogSession {
   }
 
   /**
-   * Put the content public facts declare (`declaredContent`) on the log before they go out, when
+   * Put the content facts declare (`declaredContent`) on the log before they go out, when
    * this device holds it: the service refuses a fact whose declared content it lacks
    * (`CONTENT_UNAVAILABLE`). Content this device lacks, or may not put, is left for the service to judge.
    */
@@ -9396,7 +9425,7 @@ export class LogSession {
     if (cas === undefined) return
     const roots = new Set<string>()
     for (const fact of facts) {
-      for (const root of declaredContent(fact.label, fact.parts)) {
+      for (const root of declaredContent(fact)) {
         if (!this.#publishedContent.has(root)) roots.add(root)
       }
     }
@@ -9409,6 +9438,19 @@ export class LogSession {
         // Not all of it here, or not this device's to put: the service decides on the fact
       }
     }
+  }
+
+  /**
+   * What a write declares (`UnsignedFact.content`) beyond its parts: `extra`, and for a sealed
+   * write the private content references its parts carry (`sealedPartContent`: encrypted manifest
+   * roots, which the service stores and cannot read from the sealed parts). A sealed write never
+   * declares a `cas:` reference by itself, since it may name plaintext: name one in `extra`.
+   */
+  #declarations(fact: Pick<UnsignedFact, 'label' | 'parts'>, extra: readonly string[] = []): readonly string[] {
+    const ids = new Set(extra)
+    if (fact.label !== 'public') for (const id of sealedPartContent(fact.parts)) ids.add(id)
+    if (ids.size > MAX_FACT_CONTENT) throw new Error(`FACT_CONTENT_TOO_LARGE:${ids.size}>${MAX_FACT_CONTENT} (declare at most MAX_FACT_CONTENT content ids)`)
+    return [...ids].sort()
   }
 
   /** Content roots this device put on the log (`#publishDeclaredContent`), so each goes once. */

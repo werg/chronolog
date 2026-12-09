@@ -102,6 +102,8 @@ export interface DomainFoldContext {
    */
   readonly updates: readonly { readonly topic: string; readonly command: string; readonly input: unknown }[]
   readonly updateIndex: number
+  /** Content the fact declares beyond its parts (`UnsignedFact.content`; a private fact's only declarations). */
+  readonly content: readonly string[]
   readonly effectiveTimeMs: number
   /** The domain the command folds in, and its label. */
   readonly domain: string
@@ -849,6 +851,7 @@ export class DomainFoldEngine {
             commandId: fact.commandId ?? intentId,
             updates,
             updateIndex: fact.parts.slice(0, partIndex).filter(p => p.kind === 'command').length,
+            content: fact.content ?? [],
             effectiveTimeMs,
             domain: this.domain,
             label: this.label,

@@ -238,6 +238,13 @@ export interface LogSubmission {
    * did not see.
    */
   readonly assumes?: readonly LogTopicAssumption[]
+  /**
+   * Content ids (64-hex) the write declares beyond the content references its updates carry
+   * (`UnsignedFact.content`): what its programs may read, which the service holds before it settles
+   * the write. A write to a private domain declares its private content references itself; name
+   * here a `cas:` reference it should read (one whose node is on the log).
+   */
+  readonly content?: readonly string[]
 }
 
 /** A state of the application: `digest` changes whenever any topic state does. */
@@ -950,6 +957,7 @@ export class LogApplicationSession {
       // The caller's operation id is the request's command id: programs see it as `tx.operationId`
       ...(operationId !== undefined ? { commandId: operationId } : {}),
       ...(submission.assumes !== undefined ? { assumes: submission.assumes } : {}),
+      ...(submission.content !== undefined && submission.content.length > 0 ? { content: submission.content } : {}),
     })
     const record: StoredOperation = {
       domain,

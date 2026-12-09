@@ -260,6 +260,7 @@ export class EphemeralTopicEngine {
         commandId: fact.commandId ?? intentId,
         updates: commands,
         updateIndex: commands.findIndex(u => u.part === part),
+        content: fact.content ?? [],
         effectiveTimeMs: fact.authorTime ?? nowMs,
         settled: false,
         meter,

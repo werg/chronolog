@@ -81,7 +81,18 @@ export interface UnsignedFact {
    * refused whole (`ASSUMPTION_FAILED:<topic>`). Absent: no assumption.
    */
   readonly assumes?: readonly FactAssumption[]
+  /**
+   * Content the fact declares beyond what its parts name: content ids (lowercase 64-hex, strictly
+   * ascending) its programs may read, which the log service must hold before it settles the fact.
+   * A private fact declares here, and only here, the content its sealed parts bring in, as the ids
+   * the service stores (an encrypted manifest root, `ContentReference.id`, never a plaintext hash);
+   * its envelope carries the same list in clear (`EncryptedFactEnvelope.content`). Absent: none.
+   */
+  readonly content?: readonly string[]
 }
+
+/** The most content ids one fact declares (`UnsignedFact.content`). */
+export const MAX_FACT_CONTENT = 256
 
 /**
  * One assumption of a fact (`UnsignedFact.assumes`): `topic`'s last accepted write is the fact
@@ -119,6 +130,11 @@ export interface EncryptedFactEnvelope {
   readonly outerNoticeHeader?: OuterNoticeHeader
   /** ML-DSA-65 signature by `author` over the outer payload (named author). */
   readonly authorSignature?: Uint8Array
+  /**
+   * The sealed fact's declared content (`UnsignedFact.content`), in clear so the service can hold it
+   * before it settles the envelope; covered by the outer signature, and equal to the inner fact's.
+   */
+  readonly content?: readonly string[]
 }
 
 export interface LocalViewCutRef {
@@ -342,6 +358,7 @@ export function validateUnsignedFact(fact: UnsignedFact): void {
     throw new KernelCodecError('CODEC_INVALID_COMMAND_ID', 'commandId must be 1 to 128 of [A-Za-z0-9_.:#-], starting with a letter or digit')
   }
   if (fact.assumes !== undefined) validateAssumptions(fact.assumes)
+  if (fact.content !== undefined) validateDeclaredContent(fact.content)
   if (hasAssertion && fact.target.kind !== 'log') {
     throw new KernelCodecError(
       'CODEC_ASSERTION_NON_LOG_TARGET',
@@ -356,6 +373,20 @@ export function validateUnsignedFact(fact: UnsignedFact): void {
         throw new KernelCodecError('CODEC_INVALID_CROSS_LINK', 'crossLink.height must be >= 0')
       }
     }
+  }
+}
+
+/** A declared content list (`UnsignedFact.content`, `EncryptedFactEnvelope.content`): 1 to `MAX_FACT_CONTENT` ascending 64-hex ids. */
+export function validateDeclaredContent(content: readonly string[]): void {
+  if (!Array.isArray(content) || content.length === 0 || content.length > MAX_FACT_CONTENT) {
+    throw new KernelCodecError('CODEC_INVALID_CONTENT', `content must list 1 to ${MAX_FACT_CONTENT} content ids`)
+  }
+  let prev = ''
+  for (const id of content as readonly unknown[]) {
+    if (typeof id !== 'string' || !HASH_HEX_RE.test(id) || id <= prev) {
+      throw new KernelCodecError('CODEC_INVALID_CONTENT', 'content ids are distinct 64-hex digests in ascending order')
+    }
+    prev = id
   }
 }
 
@@ -405,6 +436,7 @@ export function encodeUnsignedFactPayload(fact: UnsignedFact): Uint8Array {
   if (fact.nonce !== undefined) payload['nonce'] = fact.nonce
   if (fact.commandId !== undefined) payload['commandId'] = fact.commandId
   if (fact.assumes !== undefined) payload['assumes'] = fact.assumes
+  if (fact.content !== undefined) payload['content'] = fact.content
   return encodeKernelCbor(payload)
 }
 
@@ -461,6 +493,7 @@ export function encodeSignedFact(fact: SignedFact): Uint8Array {
   if (fact.nonce !== undefined) record['nonce'] = fact.nonce
   if (fact.commandId !== undefined) record['commandId'] = fact.commandId
   if (fact.assumes !== undefined) record['assumes'] = fact.assumes
+  if (fact.content !== undefined) record['content'] = fact.content
   if (fact.outerNoticeHeader !== undefined) {
     record['outerNoticeHeader'] = fact.outerNoticeHeader
   }
@@ -505,6 +538,7 @@ export function computeIntentId(fact: UnsignedFact): string {
   if (fact.nonce !== undefined) canonicalCore['nonce'] = fact.nonce
   if (fact.commandId !== undefined) canonicalCore['commandId'] = fact.commandId
   if (fact.assumes !== undefined) canonicalCore['assumes'] = fact.assumes
+  if (fact.content !== undefined) canonicalCore['content'] = fact.content
   const coreBytes = encodeKernelCbor(canonicalCore)
   return bytesToHex(createSha256().update(INTENT_ID_DOMAIN).update(coreBytes).digest())
 }
@@ -665,7 +699,7 @@ const ENVELOPE_OUTER_DOMAIN = utf8('chronolog/enc-fact-outer/v1:')
 
 /**
  * The bytes an envelope's outer signature covers: everything a blind service acts on (target,
- * label, epoch, claimed author and time) bound to the ciphertext. A named author signs it with
+ * label, epoch, claimed author and time, declared content) bound to the ciphertext. A named author signs it with
  * their key; a hidden author signs it with the epoch's mailbox key, which only key holders derive.
  */
 export function encodeEnvelopeOuterPayload(env: EncryptedFactEnvelope): Uint8Array {
@@ -678,6 +712,7 @@ export function encodeEnvelopeOuterPayload(env: EncryptedFactEnvelope): Uint8Arr
       author: env.author,
       authorTime: env.authorTime,
       ciphertext: sha256Sync(env.ciphertext),
+      ...(env.content !== undefined ? { content: env.content } : {}),
     }),
   )
 }

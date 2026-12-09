@@ -12,7 +12,10 @@
 \* (`"undeclared"`) is its deterministic refusal, decided before any read. The service settles a
 \* fact only when it holds the content the fact declares (`pub`), and refuses it otherwise; B
 \* fetches content only from the service. So a settled fact's fold never waits on content the
-\* service lacks: one writer naming content nobody publishes cannot stall the domain.
+\* service lacks: one writer naming content nobody publishes cannot stall the domain. A fact here is
+\* public or private alike: a sealed fact declares its content in clear on its envelope (the
+\* content ids the service stores, encrypted manifest roots), signed and equal to the sealed fact's
+\* own list, so the service decides settlement and replicas decide reads from the same declaration.
 EXTENDS Naturals
 
 CONSTANTS N

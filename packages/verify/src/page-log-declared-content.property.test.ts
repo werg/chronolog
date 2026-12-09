@@ -7,45 +7,53 @@ import {
 } from '@chronolog/materializer'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import { ContentAddressedStore, contentResourceHashes, MemoryBytesStore } from '@chronolog/records'
-import { createLog, createLogIdentity, LogApplicationSession, LogService, LogSession } from '@chronolog/peer-session'
+import { createLog, createLogIdentity, generateEpochKey, groupEpoch, LogApplicationSession, LogService, LogSession } from '@chronolog/peer-session'
 
 /**
  * Layer 3: what a page-log write may read is a function of the facts, never of what a device or the
- * service happens to hold, so no writer can stall a domain by naming content nobody publishes.
- * Random writes read content four ways: a reference to published content (declared and held), a
- * reference to content only the writer holds (declared, never published), a bare hash that names
- * content without declaring it (published or not; readable only once the state references it), or
- * a reference the topic's state already holds.
- * The service refuses the unpublished declaration at settlement; the bare hash is the program's
- * deterministic `content:undeclared` refusal on every replica, the writer holding the content as
- * much as a reader that never saw it; everything else is accepted. A fresh reader and the writer
- * then agree on every outcome and the state root, and neither waits on anything.
+ * service happens to hold, so no writer can stall a domain by naming content nobody publishes, on a
+ * public domain or a private one. Random writes read content in these ways: a reference to
+ * published content (declared and held), a reference to content only the writer holds (declared,
+ * never published), a bare hash that names content without declaring it (published or not;
+ * readable only once the state references it), a reference to a node the writer keeps privately
+ * (plaintext), or a reference the topic's state already holds. On a private domain references are
+ * private content (`ContentReference`, its id an encrypted manifest root) and the sealed fact
+ * declares them in clear on its envelope. The service refuses unpublished declarations at
+ * settlement; the bare hash is the program's deterministic `content:undeclared` refusal on every
+ * replica, the writer holding the content as much as a reader that never saw it; a private node is
+ * a declaration the service cannot hold on a public domain (refused) and never declared on a
+ * private one (`content:undeclared`, its hash stays off the envelope); everything else is accepted.
+ * A fresh reader and the writer then agree on every outcome and the state root, and neither waits.
  */
 const READER = `import { get } from 'chronolog:cas';
+const idOf = r => r === null || r === undefined ? null : typeof r === 'object' ? 'cas:sha256-' + r.id : r;
 export default {
   reduce(state, tx) {
     const s = state ?? { seen: [], last: null };
     const p = tx.payload;
-    const ref = p.ref ?? p.bare ?? (p.again ? s.last : null);
+    const ref = idOf(p.ref ?? p.bare ?? (p.again ? s.last : null));
     const bytes = ref === null ? null : JSON.parse(get(ref)).bytesHex;
     return { ok: true, state: { seen: [...s.seen, [p.n, bytes]], last: p.ref ?? s.last } };
   },
   query(state) { return state },
 };`
 
-type Read = 'published' | 'unpublished' | 'bare-published' | 'bare-unpublished' | 'again' | 'none'
-const READS: readonly Read[] = ['published', 'unpublished', 'bare-published', 'bare-unpublished', 'again', 'none']
+type Read = 'published' | 'unpublished' | 'bare-published' | 'bare-unpublished' | 'private-node' | 'again' | 'none'
+const READS: readonly Read[] = ['published', 'unpublished', 'bare-published', 'bare-unpublished', 'private-node', 'again', 'none']
 const utf8 = (s: string) => new TextEncoder().encode(s)
 
 describe('page-log content reads: declared, held before settlement, never waited on', () => {
-  it('refuses undeclared content deterministically and unpublished content at settlement, and no replica stalls', async () => {
+  it('refuses undeclared content deterministically and unpublished content at settlement, and no replica stalls, public or private', async () => {
     await fc.assert(
-      fc.asyncProperty(fc.array(fc.constantFrom(...READS), { minLength: 1, maxLength: 8 }), async reads => {
+      fc.asyncProperty(fc.constantFrom('public', 'private'), fc.array(fc.constantFrom(...READS), { minLength: 1, maxLength: 8 }), async (visibility, reads) => {
         const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
         const owner = createLogIdentity()
+        const group = 'a1'.repeat(32)
+        const key = generateEpochKey()
         const genesis = await createLog(host, {
           creator: owner,
-          domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['doc'], order: 'authored' }],
+          domains: [{ domain: 'app', label: visibility === 'public' ? 'public' : group, isDefaultDomain: true, topics: ['doc'], order: 'authored' }],
+          ...(visibility === 'private' ? { initialGroups: [groupEpoch(group, key)] } : {}),
         })
         const setupCas = new ContentAddressedStore({ store: new MemoryBytesStore() })
         const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas: setupCas, sandbox: new QuickJsSandbox() } })
@@ -53,48 +61,74 @@ describe('page-log content reads: declared, held before settlement, never waited
         const module = `cas:sha256-${await setupCas.put(utf8(READER), [], 'public')}`
         expect((await setup.bindTopic({ domain: 'app', topic: 'doc', module, initialState: null })).ok).toBe(true)
 
-        // The writer holds both nodes; only one is on the log. It writes through the session (no
-        // automatic publication), as a writer that never puts what it names would
-        const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-        const writer = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), cas, syncIntervalMs: 0 })
-        await writer.sync()
-        const published = await cas.put(utf8('on the log'), [], 'public')
-        const unpublished = await cas.put(utf8('only here'), [], 'public')
-        await writer.session.publishContent([published])
+        const open = async () => {
+          const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+          if (visibility === 'private') app.session.setGroupKey(group, 1, key)
+          await app.sync()
+          return app
+        }
+        // The writer holds both contents; only one is on the log. It hides the other from the step
+        // that would put it, as a writer that never puts what it names would
+        const writer = await open()
+        const cas = writer.cas
+        const publish = writer.session.publishContent.bind(writer.session)
+        let hidden: string | null = null
+        let holdingBack = false
+        writer.session.publishContent = (roots: readonly string[]) => (holdingBack ? Promise.resolve(0) : publish(roots.filter(r => r !== hidden)))
+        const put = async (text: string, hide: boolean): Promise<{ ref: JsonValue; id: string }> => {
+          if (visibility === 'public') {
+            const id = await cas.put(utf8(text), [], 'public')
+            if (!hide) await writer.session.publishContent([id])
+            return { ref: `cas:sha256-${id}`, id }
+          }
+          // The id is the encrypted manifest root (`ContentReference.id`); `content.put` puts it on the log
+          const contentRef = await writer.content.put(utf8(text), { visibility: 'private', mediaType: 'text/plain' })
+          return { ref: contentRef as unknown as JsonValue, id: (contentRef as { id: string }).id }
+        }
+        const published = await put('on the log', false)
+        const unpublishedId = visibility === 'public' ? await cas.put(utf8('only here'), [], 'public') : null
+        hidden = unpublishedId
+        const unpublished = unpublishedId !== null ? { ref: `cas:sha256-${unpublishedId}` as JsonValue, id: unpublishedId } : await (async () => {
+          // Held back while `content.put` tries to put it (its id is known only after), then hidden
+          holdingBack = true
+          const r = await put('only here', true)
+          holdingBack = false
+          hidden = r.id
+          return r
+        })()
+        const privateNode = await cas.put(utf8('kept privately'), [], 'private')
         const payloads = reads.map((read, n) => ({
           n,
-          ...(read === 'published' ? { ref: `cas:sha256-${published}` } : {}),
-          ...(read === 'unpublished' ? { ref: `cas:sha256-${unpublished}` } : {}),
-          ...(read === 'bare-published' ? { bare: published } : {}),
-          ...(read === 'bare-unpublished' ? { bare: unpublished } : {}),
+          ...(read === 'published' ? { ref: published.ref } : {}),
+          ...(read === 'unpublished' ? { ref: unpublished.ref } : {}),
+          ...(read === 'bare-published' ? { bare: published.id } : {}),
+          ...(read === 'bare-unpublished' ? { bare: unpublished.id } : {}),
+          ...(read === 'private-node' ? { ref: `cas:sha256-${privateNode}` } : {}),
           ...(read === 'again' ? { again: true } : {}),
         }))
         const ids: string[] = []
-        // The writer would put what it holds; hide the unpublished node from that step only
-        const publish = writer.session.publishContent.bind(writer.session)
-        writer.session.publishContent = (roots: readonly string[]) => publish(roots.filter(r => r !== unpublished))
         for (const payload of payloads) ids.push((await writer.write('doc', 'see', payload)).id)
         await writer.sync()
 
-        const reader = await LogApplicationSession.open({ genesis, identity: createLogIdentity(), host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+        const reader = await open()
         await reader.sync()
         await writer.sync()
         for (const s of [writer, reader]) expect(s.status.interruptedFolds).toEqual([])
 
-        // What settled, in order: everything but the unpublished declarations. A bare hash is
-        // readable once the state references it (an earlier write kept the reference)
+        // What settled, in order: everything but what declares content the service lacks. A bare
+        // hash is readable once the state references it (an earlier write kept the reference)
         let stateNamesPublished = false
         for (const [n, read] of reads.entries()) {
           const id = ids[n]!
-          if (read === 'unpublished') {
-            expect(writer.session.refusalOf(id)).toMatchObject({ code: 'CONTENT_UNAVAILABLE' })
+          if (read === 'unpublished' || (read === 'private-node' && visibility === 'public')) {
+            expect(writer.session.refusalOf(id), `${visibility} ${read} #${n}`).toMatchObject({ code: 'CONTENT_UNAVAILABLE' })
             for (const s of [writer, reader]) expect(s.session.getEngine('app').getOutcome(id, 0)).toBeUndefined()
             continue
           }
-          const undeclared = (read === 'bare-published' && !stateNamesPublished) || read === 'bare-unpublished'
+          const undeclared = (read === 'bare-published' && !stateNamesPublished) || read === 'bare-unpublished' || read === 'private-node'
           if (read === 'published') stateNamesPublished = true
           for (const s of [writer, reader]) {
-            expect(s.session.getEngine('app').getOutcome(id, 0), `${read} #${n}`).toMatchObject(undeclared
+            expect(s.session.getEngine('app').getOutcome(id, 0), `${visibility} ${read} #${n}`).toMatchObject(undeclared
               ? { status: 'rejected', reason: expect.stringMatching(/^content:undeclared/u) }
               : { status: 'accepted' })
           }
@@ -103,7 +137,7 @@ describe('page-log content reads: declared, held before settlement, never waited
         expect(writer.session.getEngine('app').computeStateRoot()).toBe(reference.computeStateRoot())
         for (const s of [writer, reader]) await s.close()
       }),
-      { numRuns: 15 },
+      { numRuns: 20 },
     )
   }, 600_000)
 

@@ -9,7 +9,7 @@ import { bytesToHex, sha256Sync } from '@chronolog/canonical'
 import { FoldInterruptedError, ProgramRejectedError, type DomainFoldContext, type FactPart, type DomainFoldHeads, type DomainProgram, type UsageCounterKind } from '@chronolog/kernel'
 import type { DeriveHost, ReducerInvocationInput, ReducerSandbox } from '@chronolog/materializer'
 import { DEFAULT_RUNTIME_MANIFEST, type JsonValue } from '@chronolog/protocol'
-import { contentResourceHashes, type CasPartition, type ContentAddressedStore } from '@chronolog/records'
+import { contentResourceHashes, sealedContentIds, type CasPartition, type ContentAddressedStore } from '@chronolog/records'
 import { bindingProgramHash, partToAssertion, type BindRegister } from './datalog-authority.js'
 
 /** Default memory ceiling for one reducer call. */
@@ -114,17 +114,25 @@ function sandboxFailure(code: string, detail: string | undefined): Error {
 }
 
 /**
- * The content a fact declares: what its command inputs reference (`contentResourceHashes`: `cas:`
- * references, blob and authored-content descriptors), the output and read set its execution claims
- * name (`claim` assertions: an output's node links the content it names, such as machine
+ * The content a fact's parts name: what its command inputs reference (`contentResourceHashes`:
+ * `cas:` references, blob and authored-content descriptors), the output and read set its execution
+ * claims name (`claim` assertions: an output's node links the content it names, such as machine
  * checkpoints), and the module, imports, config and initial state of the topics it binds (`bind`
- * assertions, such as `config.derive.descriptors`). The service holds a public fact's declared
- * content before it settles the fact, so every replica can fetch it. The service cannot read a
- * private fact, so a private fact declares nothing: its programs read what their state and binding
- * reach, and content the fold itself produced.
+ * assertions, such as `config.derive.descriptors`).
  */
-export function declaredContent(label: string, parts: readonly FactPart[]): readonly string[] {
-  if (label !== 'public') return []
+export function partContent(parts: readonly FactPart[]): readonly string[] {
+  return contentResourceHashes(namedValues(parts))
+}
+
+/**
+ * The private content references a sealed fact's parts carry (`sealedContentIds`: encrypted
+ * manifest roots), which it declares in clear. Never a `cas:` reference: it may name plaintext.
+ */
+export function sealedPartContent(parts: readonly FactPart[]): readonly string[] {
+  return sealedContentIds(namedValues(parts))
+}
+
+function namedValues(parts: readonly FactPart[]): unknown[] {
   const named: unknown[] = []
   for (const part of parts) {
     if (part.kind === 'command') named.push(part.input)
@@ -135,7 +143,21 @@ export function declaredContent(label: string, parts: readonly FactPart[]): read
       if (a?.relation === 'bind') named.push(a.module, a.imports, a.config ?? null, a.initialState ?? null)
     }
   }
-  return contentResourceHashes(named)
+  return named
+}
+
+/**
+ * The content a fact declares, which its programs may read and the service holds before it settles
+ * the fact, so every replica can fetch it: a public fact's `partContent` and its `content`; a
+ * private fact's `content` only, the list its envelope carries in clear (the service cannot read
+ * its parts). A private writer declares there the content its sealed parts bring in, as the ids
+ * the service stores: an encrypted manifest root (`ContentReference.id`, `sealedPartContent`),
+ * never a plaintext hash (`LogSession.authorCommand` does it).
+ */
+export function declaredContent(fact: { readonly label: string; readonly parts: readonly FactPart[]; readonly content?: readonly string[] | undefined }): readonly string[] {
+  if (fact.label !== 'public') return fact.content ?? []
+  const parts = partContent(fact.parts)
+  return fact.content === undefined || fact.content.length === 0 ? parts : [...new Set([...parts, ...fact.content])].sort()
 }
 
 function partitionOf(label: string): CasPartition {
@@ -244,7 +266,7 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
         },
         readOnly: false,
         maxFuel: Math.max(1, ctx.meter.remaining),
-        contentReads: { declared: declaredContent(ctx.label, ctx.updates.map(u => ({ kind: 'command', topic: u.topic, command: '', input: u.input }))) },
+        contentReads: { declared: declaredContent({ label: ctx.label, parts: ctx.updates.map(u => ({ kind: 'command', topic: u.topic, command: u.command, input: u.input })), content: ctx.content }) },
       }
       const res = await options.sandbox.invoke(invocation)
       chargeUsage(ctx, res.usage)

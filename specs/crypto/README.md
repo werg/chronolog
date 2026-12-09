@@ -56,7 +56,7 @@ all **three ProVerif obligations**. All Tamarin wellformedness checks passed.
 | `key_chain_and_groups.spthy` | Five: removal secrecy, from-join secrecy, mandatory ML-KEM-768, two decryption witnesses | Initial epoch, linked removal rotation and unlinked newcomer admission; registered devices and rule instances are unbounded, but epoch labels are abstract fixed cases |
 | `treekem_epochs.spthy` | Two: epoch secrecy and a recipient decryption witness | One abstract updater/sibling path-secret distribution, using ideal ML-KEM-768 boxes |
 | `branch_scope_isolation.spthy` | Two: parent-content secrecy and child-epoch decryption witness | Distinct parent-member and child-only key roles; compromising child-only members does not reveal parent content while parent members remain uncompromised |
-| `anonymous_envelopes.pv` | Observational equivalence | One padded envelope, two possible authors and an honest-but-curious observer without the epoch key |
+| `anonymous_envelopes.pv` | Observational equivalence | One padded envelope, two possible authors and an honest-but-curious observer without the epoch key; the content the envelope declares in clear is the same in both worlds (it is what the observer learns) |
 | `key_exposure.pv` | Authenticated exposure-event correspondence | Acceptance implies an issued notice with the same scope/recipient or compromise of that epoch key |
 | `mlkem_secrecy.pv` | Epoch-key secrecy under a pure ideal KEM | The recipient secret remains uncompromised |
 | `group_recipient.pv` | Group-box recipient binding & secrecy | Private group row-level boxes stay secret from non-recipients |

@@ -33,8 +33,12 @@ free payloadB : bitstring.
 free groupId : bitstring.
 free epoch0 : bitstring.
 free anonAuthor : bitstring.
+(* The content ids the write declares in clear (`EncryptedFactEnvelope.content`): public by design.
+   Anonymity holds between writes that declare the same content; the declaration itself is what
+   the host learns (which ciphertext nodes the write references). *)
+free declared : bitstring.
 
-(* Observational equivalence: blind host sees mailboxVerifyKey, anonAuthor, mailboxTag, and padded ciphertext.
+(* Observational equivalence: blind host sees mailboxVerifyKey, anonAuthor, the declared content, mailboxTag, and padded ciphertext.
    It must NOT distinguish whether authorA or authorB authored the envelope! *)
 process
   new epochKey : key;
@@ -45,5 +49,5 @@ process
   let inner = choice[(authorA, payloadA), (authorB, payloadB)] in
   let padded = pad_bucket(inner) in
   let ct = aead_enc(padded, hkdf_enc(epochKey, salt), salt, (groupId, epoch0)) in
-  let mbTag = sign((groupId, epoch0, salt, ct), mbSk) in
-  out(c, (anonAuthor, groupId, epoch0, salt, ct, mbTag))
+  let mbTag = sign((groupId, epoch0, salt, ct, declared), mbSk) in
+  out(c, (anonAuthor, groupId, epoch0, salt, ct, declared, mbTag))
