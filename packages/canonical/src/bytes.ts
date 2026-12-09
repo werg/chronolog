@@ -67,10 +67,31 @@ for (let digit = 10; digit < 16; digit++) {
   hexNibbles[55 + digit] = digit
   hexNibbles[87 + digit] = digit
 }
+// Both hex digits of each byte as two ASCII codes (first digit in the low byte)
+const hexCodes = new Uint16Array(256)
+for (let byte = 0; byte < 256; byte++) hexCodes[byte] = hexPairs[byte]!.charCodeAt(0) | (hexPairs[byte]!.charCodeAt(1) << 8)
+const MAX_HEX_SCRATCH = 1 << 16
+let hexScratch = new Uint8Array(256)
+
+/**
+ * Lowercase hex of `value`, as one flat string: appending pair by pair would build a rope of
+ * `value.length` nodes that every later hash or comparison walks (and that weighs ~16 bytes per
+ * character), which for long keys (a 1952-byte device key) dominates every map holding them.
+ */
 export function bytesToHex(value: Uint8Array): string {
-  let result = ''
-  for (let i = 0; i < value.length; i++) result += hexPairs[value[i]!]!
-  return result
+  const n = value.length * 2
+  if (n === 0) return ''
+  let out = hexScratch
+  if (n > out.length) {
+    out = new Uint8Array(n)
+    if (n <= MAX_HEX_SCRATCH) hexScratch = out
+  }
+  for (let i = 0, j = 0; i < value.length; i++, j += 2) {
+    const c = hexCodes[value[i]!]!
+    out[j] = c & 0xff
+    out[j + 1] = c >> 8
+  }
+  return fatalTextDecoder.decode(out.subarray(0, n))
 }
 
 export function hexToBytes(value: string): Uint8Array {

@@ -9,6 +9,11 @@ it('encodes every byte and offset view identically to the original hex codec wit
     const encoded = bytesToHex(bytes)
     expect(encoded).toBe(oracle(bytes)); expect(hexToBytes(encoded)).toEqual(bytes); expect(hexToBytes(encoded.toUpperCase())).toEqual(bytes)
   }
+  // The shared scratch buffer never leaks a longer earlier input into a shorter later one
+  for (const length of [40_000, 3, 1_953, 1, 0, 32]) {
+    const bytes = allocation.subarray(length % 7, length % 7 + length)
+    expect(bytesToHex(bytes)).toBe(oracle(bytes))
+  }
   for (const invalid of ['0', '000', '0g', ' 00', '00\n', 'é0', 'ＦＦ', '-1']) expect(() => hexToBytes(invalid)).toThrow('Hex text is malformed')
 })
 
