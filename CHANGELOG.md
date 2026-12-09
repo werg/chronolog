@@ -7,7 +7,7 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 ## Unreleased
 
 - Edge checks: `edgeCheckLogCall(method, args, { maxSignatures })` checks a write call's signatures in a stateless tier in front of the service and returns receipts; `acceptLogCallReceipts` (the service's tier, from a channel it controls) takes them so the service does not check those signatures again (`collectMLDSA65Receipts` / `acceptMLDSA65Receipts` in `@chronolog/protocol/primitives`).
-- Cacheable public pulls: `connectLogService` sends an unsigned `pullAfter` as `GET <base>/pullAfter?a=<wire args>&s=<last notice>.<writes>`, and `createLogServiceHandler` answers it with `Cache-Control: public` (`PULL_CACHE_SETTLED_SECONDS` for a page with more after it, `PULL_CACHE_TAIL_SECONDS` for the last page when the pull names a notice). `LogSession` no longer signs pulls of public domains. `openLogServiceHost({ batchWindowMs })`.
+- Cacheable public pulls: `connectLogService(base, { pullByGet: true })` sends an unsigned `pullAfter` as `GET <base>/pullAfter?a=<wire args>&s=<last notice>.<writes>`, and `createLogServiceHandler` answers it with `Cache-Control: public` (`PULL_CACHE_SETTLED_SECONDS` for a page with more after it, `PULL_CACHE_TAIL_SECONDS` for the last page when the pull names a notice). `LogSession` no longer signs pulls of public domains. `openLogServiceHost({ batchWindowMs })`.
 - Wire: a byte string of 512 bytes or more that repeats in one message (an author's key on every fact) is sent once (`$B`, then `$r`).
 - ML-DSA-65 verification keeps the per-key work (matrix A, tr, NTT(t1·2^d)) for 64 keys (`verifyMLDSA65Cached`, noble-post-quantum's verify path with a cache, checked against noble): a repeat key's signature checks in about half the time.
 

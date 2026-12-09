@@ -58,6 +58,7 @@ describe('edge checks', () => {
     const seen: { method: string; url: string; cache: string | null }[] = []
     const api = connectLogService('https://svc.test/log', {
       webSocket: false,
+      pullByGet: true,
       fetch: async (url, init) => {
         const res = (await handler(new Request(url, init)))!
         seen.push({ method: init.method ?? 'GET', url, cache: res.headers.get('cache-control') })
@@ -75,6 +76,9 @@ describe('edge checks', () => {
     const a = encodeURIComponent(encodeLogWire([logId, 'app', page.nextPosition]))
     const withNotice = (await handler(new Request(`https://svc.test/log/pullAfter?a=${a}&s=ring.3.0`)))!
     expect(withNotice.headers.get('cache-control')).toBe(`public, max-age=${PULL_CACHE_TAIL_SECONDS}`)
+    // Without pullByGet, a pull is a POST
+    await connectLogService('https://svc.test/log', { webSocket: false, fetch: async (url, init) => { seen.push({ method: init.method ?? 'GET', url, cache: null }); return (await handler(new Request(url, init)))! } }).pullAfter(logId, 'app', 0)
+    expect(seen.at(-1)!.method).toBe('POST')
     // A signed pull never goes by GET
     const signed = encodeURIComponent(encodeLogWire([logId, 'app', 0, { reader: { body: {} } }]))
     expect((await handler(new Request(`https://svc.test/log/pullAfter?a=${signed}`)))!.status).toBe(400)

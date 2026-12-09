@@ -479,6 +479,12 @@ export function connectLogService(
      * and the next sync tries again, instead of stalling every later one behind it.
      */
     readonly timeoutMs?: number
+    /**
+     * Send an unsigned (public domain) `pullAfter` as a cacheable `GET <base>/pullAfter?a=…&s=…`
+     * (`createLogServiceHandler` serves it). Only for a base that serves GET pulls: a proxy in front
+     * of another service may take POSTs only.
+     */
+    readonly pullByGet?: boolean
   },
 ): LogServiceApi {
   const base = baseUrl.replace(/\/$/u, '')
@@ -496,7 +502,7 @@ export function connectLogService(
     while (trimmed > 0 && args[trimmed - 1] === undefined) trimmed--
     if (method === 'submitEntry' || method === 'submitEntries' || method === 'submitAuthorityFact') writes += 1
     const options3 = args[3] as { reader?: unknown } | undefined
-    const publicPull = method === 'pullAfter' && (options3 === undefined || (options3 !== null && typeof options3 === 'object' && options3.reader === undefined))
+    const publicPull = options?.pullByGet === true && method === 'pullAfter' && (options3 === undefined || (options3 !== null && typeof options3 === 'object' && options3.reader === undefined))
     const waitMs = method === 'pollSignals' ? Number((args[0] as { body?: { waitMs?: unknown } } | undefined)?.body?.waitMs ?? 0) : 0
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(), timeoutMs + (Number.isFinite(waitMs) && waitMs > 0 ? waitMs : 0))
