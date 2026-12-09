@@ -43,6 +43,8 @@ import {
   decodeSignedFact,
   DomainFoldEngine,
   DomainSettlementTracker,
+  FoldInterruptedError,
+  ProgramRejectedError,
   encodeEnvelopeOuterPayload,
   encodeKernelCbor,
   verifyEnvelopeOuter,
@@ -57,6 +59,8 @@ import {
   verifySignedFact,
 } from '@chronolog/kernel'
 import type {
+  ApplyBatchParams,
+  ApplyBatchResult,
   AuthorityOracle,
   CommandOutcomeRecord,
   CommittedDependencyLinks,
@@ -83,6 +87,7 @@ import type {
   DomainFoldHeads,
   SettlementStatementBody,
   SignedFact,
+  FoldInterruption,
 } from '@chronolog/kernel'
 import type { SqliteBuiltinDriver } from '@chronolog/materializer'
 import {
@@ -592,12 +597,12 @@ export function createTokenBucketQuotaProgram(config?: {
           : { buckets: {}, usage: {} }
 
       if (command !== 'consume') {
-        throw new Error(`quota:unknown_action:${command}`)
+        throw new ProgramRejectedError(`quota:unknown_action:${command}`)
       }
       const rec = (input !== null && typeof input === 'object' ? input : {}) as Record<string, unknown>
       const cost = rec['cost'] === undefined ? 1 : Number(rec['cost'])
       if (!Number.isFinite(cost) || cost <= 0) {
-        throw new Error('quota:invalid_cost')
+        throw new ProgramRejectedError('quota:invalid_cost')
       }
 
       const actor = ctx.authorHex
@@ -608,7 +613,7 @@ export function createTokenBucketQuotaProgram(config?: {
 
       if (replenished < cost) {
         const retryAfterMs = Math.ceil(((cost - replenished) / Math.max(refillPerSec, 0.0001)) * 1000)
-        throw new Error(`quota:rate_limited:retryAfterMs=${retryAfterMs}`)
+        throw new ProgramRejectedError(`quota:rate_limited:retryAfterMs=${retryAfterMs}`)
       }
 
       const nextTokens = replenished - cost
@@ -8127,6 +8132,71 @@ export class LogSession {
 
   readonly #locked = new Map<string, { readonly group: string; readonly epoch: number }>()
 
+  readonly #interrupted = new Map<string, FoldInterruption>()
+
+  /**
+   * Domains whose fold stopped before a fact on a fault of this device rather than of the log
+   * (`FoldInterruptedError`): a content node the fact's program reads that could not be fetched
+   * (`reason: 'missing-content'`, `missing` names it), or a host fault (a crashed sandbox, a failed
+   * fetch). The fact has no outcome here and nothing after it is folded; the domain shows what came
+   * before it, and every sync (and the next open) tries again. Never a refusal of the fact: a
+   * device that lacks something never decides a fact differently from one that does not.
+   */
+  get interruptedFolds(): ReadonlyMap<string, FoldInterruption> {
+    return this.#interrupted
+  }
+
+  #setInterruption(domain: string, err: FoldInterruptedError | null): void {
+    if (err === null) {
+      this.#interrupted.delete(domain)
+      return
+    }
+    this.#interrupted.set(domain, {
+      reason: err.reason,
+      missing: err.missing,
+      ...(err.factId !== undefined ? { factId: err.factId } : {}),
+      message: err.message,
+    })
+  }
+
+  /**
+   * `engine.applyBatch`, fetching from the log's content what a fact's program needs as the fold
+   * asks for it (an interruption naming `missing` content) and going on from that fact. Rejects
+   * with the interruption (`folded` counting from the first fact of `params`) on a host fault, or
+   * when the content cannot be fetched: a hash in `tried` (already fetched for in this pass) is not
+   * asked for again.
+   */
+  async #fold(engine: DomainFoldEngine, params: ApplyBatchParams, tried: Set<string> = new Set()): Promise<ApplyBatchResult> {
+    const outcomes: CommandOutcomeRecord[] = []
+    let done = 0
+    let fuel = params.statementFuelUsed ?? 0
+    for (;;) {
+      try {
+        const res = await engine.applyBatch({ ...params, facts: params.facts.slice(done), statementFuelUsed: fuel })
+        return { outcomes: [...outcomes, ...res.outcomes], statementFuelUsed: res.statementFuelUsed }
+      } catch (err) {
+        if (!(err instanceof FoldInterruptedError)) throw err
+        const folded = err.folded ?? { facts: 0, outcomes: [], statementFuelUsed: fuel }
+        outcomes.push(...folded.outcomes)
+        done += folded.facts
+        fuel = folded.statementFuelUsed
+        const fresh = err.reason === 'missing-content' ? err.missing.filter(h => !tried.has(h)) : []
+        if (fresh.length > 0) {
+          for (const h of fresh) tried.add(h)
+          if (await this.fetchContent(fresh).then(() => true, () => false)) continue
+        }
+        throw new FoldInterruptedError({
+          reason: err.reason,
+          missing: err.missing,
+          ...(err.factId !== undefined ? { factId: err.factId } : {}),
+          ...(err.detail !== undefined ? { detail: err.detail } : {}),
+          folded: { facts: done, outcomes, statementFuelUsed: fuel },
+          cause: err,
+        })
+      }
+    }
+  }
+
   /**
    * Domains whose reading stopped at a fact this device holds no key for yet, with the key it
    * waits for. A member that holds the key seals it to this device; until then the domain shows
@@ -8614,13 +8684,23 @@ export class LogSession {
       const engine = this.#engines.get(params.domain)!
       const foreignSnapshot = Object.fromEntries(this.#latestForeignCut.entries())
       await this.#syncBindings(engine, params.domain, Number.MAX_SAFE_INTEGER)
-      const applied = await engine.applyBatch({
-        facts: [fact],
-        authorityPosition: Number.MAX_SAFE_INTEGER,
-        authority: this.#makeAuthorityOracle(foreignSnapshot),
-        statementTimeMs: nowMs,
-        isSettled: false,
-      })
+      // A domain stopped before an earlier fact folds nothing after it: the write waits too, and has
+      // no outcome until the fold gets to it (a write the fold is interrupted at waits the same way)
+      let applied: ApplyBatchResult = { outcomes: [], statementFuelUsed: 0 }
+      if (!this.#interrupted.has(params.domain)) {
+        try {
+          applied = await this.#fold(engine, {
+            facts: [fact],
+            authorityPosition: Number.MAX_SAFE_INTEGER,
+            authority: this.#makeAuthorityOracle(foreignSnapshot),
+            statementTimeMs: nowMs,
+            isSettled: false,
+          })
+        } catch (err) {
+          if (!(err instanceof FoldInterruptedError)) throw err
+          if (this.#engines.get(params.domain) === engine) this.#setInterruption(params.domain, err)
+        }
+      }
       const live = this.#liveFold.get(params.domain) ?? { settled: [], settledCount: 0, provisional: [] }
       if (this.#engines.get(params.domain) === engine) this.#liveFold.set(params.domain, { ...live, provisional: [...live.provisional, fact] })
       return applied
@@ -8730,7 +8810,7 @@ export class LogSession {
           this.identity.signingSeed,
         )
         const engine = base.clone()
-        const { outcomes } = await engine.applyBatch({
+        const { outcomes } = await this.#fold(engine, {
           facts: [fact],
           authorityPosition: Number.MAX_SAFE_INTEGER,
           authority: this.#makeAuthorityOracle(Object.fromEntries(this.#latestForeignCut.entries())),
@@ -8942,6 +9022,8 @@ export class LogSession {
     await this.#pullAuthority()
     if (this.#divergence.has(AUTHORITY_DOMAIN)) rejected.push(this.#divergedRejection(AUTHORITY_DOMAIN))
     let pulledCount = 0
+    // Domains folded again in this pass: an interrupted fold that was not is tried again below
+    const refolded = new Set<string>(refusedDomains)
     for (const [dName] of this.#domainSpecs.entries()) {
       let domainTouched = false
       try {
@@ -8997,7 +9079,10 @@ export class LogSession {
           throw err
         }
       } finally {
-        if (domainTouched) await this.#rebuildDomainEngine(dName)
+        if (domainTouched) {
+          await this.#rebuildDomainEngine(dName)
+          refolded.add(dName)
+        }
       }
     }
 
@@ -9007,8 +9092,15 @@ export class LogSession {
     const waiting = [...this.#chainTips].filter(([d, t]) => d !== AUTHORITY_DOMAIN && t.statement.links.authorityHeight > authorityHeight).map(([d]) => d)
     if (waiting.length > 0 && !this.#divergence.has(AUTHORITY_DOMAIN)) {
       await this.#pullAuthority()
-      for (const d of waiting) await this.#rebuildDomainEngine(d)
+      for (const d of waiting) {
+        await this.#rebuildDomainEngine(d)
+        refolded.add(d)
+      }
     }
+
+    // A fold stopped before a fact on a fault of this device goes on once the fault is gone (the
+    // content became fetchable, the sandbox recovered): every sync tries it again
+    for (const d of [...this.#interrupted.keys()]) if (!refolded.has(d)) await this.#rebuildDomainEngine(d)
 
     await this.#store?.flush()
     return { pulledCount, pushedCount, rewrappedCount, rejected }
@@ -9237,6 +9329,11 @@ export class LogSession {
     }
     const settled = this.#settledHistory.get(domain) ?? []
     const settledIds = this.#settledFactIds.get(domain) ?? new Set<string>()
+    // Content fetched for in this pass (asked for once, whichever fold needs it)
+    const tried = new Set<string>()
+    // Where the fold stopped on a fault of this device: the settled fold goes no further than the
+    // fact before it, and stays there until a later pass gets past it
+    let interruption: FoldInterruptedError | null = null
     let applied = base.applied
     for (let i = base.applied; i < settled.length; i++) {
       const rec = settled[i]!
@@ -9244,14 +9341,20 @@ export class LogSession {
       if (this.#authorityView !== null && rec.links.authorityHeight > this.#authorityReached()) break
       await this.#syncBindings(base.engine, domain, rec.links.authorityHeight)
       // Replay each settled command strictly against its exact committed `links.foreignImports` cut!
-      await base.engine.applyBatch({
-        facts: [rec.fact],
-        authorityPosition: rec.links.authorityHeight,
-        authority: this.#makeAuthorityOracle(rec.links.foreignImports),
-        statementTimeMs: rec.statementTimeMs,
-        isSettled: true,
-        height: rec.height,
-      })
+      try {
+        await this.#fold(base.engine, {
+          facts: [rec.fact],
+          authorityPosition: rec.links.authorityHeight,
+          authority: this.#makeAuthorityOracle(rec.links.foreignImports),
+          statementTimeMs: rec.statementTimeMs,
+          isSettled: true,
+          height: rec.height,
+        }, tried)
+      } catch (err) {
+        if (!(err instanceof FoldInterruptedError)) throw err
+        interruption = err
+        break
+      }
       applied = i + 1
     }
     base.applied = applied
@@ -9269,14 +9372,21 @@ export class LogSession {
     if (provisional.length > 0) {
       provisional.sort(compareFactOrder)
       const latestForeign = Object.fromEntries(this.#latestForeignCut.entries())
-      await engine.applyBatch({
-        facts: provisional,
-        authorityPosition: Number.MAX_SAFE_INTEGER,
-        authority: this.#makeAuthorityOracle(latestForeign),
-        statementTimeMs: provisional[provisional.length - 1]!.authorTime ?? 0,
-        isSettled: false,
-      })
+      try {
+        await this.#fold(engine, {
+          facts: provisional,
+          authorityPosition: Number.MAX_SAFE_INTEGER,
+          authority: this.#makeAuthorityOracle(latestForeign),
+          statementTimeMs: provisional[provisional.length - 1]!.authorTime ?? 0,
+          isSettled: false,
+        }, tried)
+      } catch (err) {
+        if (!(err instanceof FoldInterruptedError)) throw err
+        // The facts after it wait with it (no outcome), in the order they fold in
+        interruption ??= err
+      }
     }
+    this.#setInterruption(domain, interruption)
     this.#engines.set(domain, engine)
     this.#liveFold.set(domain, { settled, settledCount: applied, provisional })
     this.#notifyChange([domain])
@@ -9903,7 +10013,7 @@ export class LogSession {
       if (maxHeight !== undefined && rec.height > maxHeight) break
       if (this.#authorityView !== null && rec.links.authorityHeight > this.#authorityReached()) break
       await this.#syncBindings(engine, domain, rec.links.authorityHeight)
-      const { outcomes } = await engine.applyBatch({
+      const { outcomes } = await this.#fold(engine, {
         facts: [rec.fact],
         authorityPosition: rec.links.authorityHeight,
         authority: this.#makeAuthorityOracle(rec.links.foreignImports),

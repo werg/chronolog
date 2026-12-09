@@ -1,0 +1,109 @@
+import { describe, expect, it } from 'vitest'
+import { mldsa65PublicKeyFromSeedSync } from '@chronolog/crypto'
+import { computeFactId, signFact, type SignedFact } from './codec.js'
+import {
+  DomainFoldEngine,
+  FoldInterruptedError,
+  ProgramRejectedError,
+  type AuthorityOracle,
+  type DomainProgram,
+} from './domain-fold.js'
+
+const LOG_ID = 'b'.repeat(64)
+const PROG_HASH = '2'.repeat(64)
+const NODE = 'c'.repeat(64)
+const seed = new Uint8Array(32).fill(21)
+const author = mldsa65PublicKeyFromSeedSync(seed)
+const oracle: AuthorityOracle = { can: () => true, isSealed: () => false, fuelBudget: () => ({ mode: 'metered', max: 10_000 }) }
+
+/** Faults the next calls of `fault`'s kind raise; `null` folds normally. */
+let fault: 'crash' | 'missing' | 'interrupt' | null = null
+
+const program: DomainProgram = {
+  hash: PROG_HASH,
+  reduce(state, command, input) {
+    const list = (state as number[] | null) ?? []
+    const n = (input as { n: number }).n
+    if (command === 'refuse') throw new ProgramRejectedError('app:refused', `n=${n}`)
+    if (command === 'faulty' && fault === 'crash') throw new TypeError('host bug')
+    if (command === 'faulty' && fault === 'missing') throw Object.assign(new Error(`MISSING_DEPENDENCY:cas/${NODE}`), { code: 'MISSING_DEPENDENCY', hash: NODE })
+    if (command === 'faulty' && fault === 'interrupt') throw new FoldInterruptedError({ reason: 'missing-content', missing: [NODE] })
+    return { state: [...list, n] }
+  },
+}
+
+function engine(): DomainFoldEngine {
+  const e = new DomainFoldEngine({ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['a', 'b'] })
+  e.registerProgram(program)
+  e.bindInitial('a', PROG_HASH, [])
+  e.bindInitial('b', PROG_HASH, [])
+  return e
+}
+
+const fact = (n: number, parts: readonly { topic: string; command: string }[]): SignedFact => signFact({
+  v: 1, author, authorTime: 1000 + n, target: { kind: 'log', logId: LOG_ID }, label: 'public',
+  parts: parts.map(p => ({ kind: 'command' as const, topic: p.topic, command: p.command, input: { n } })),
+  nonce: new TextEncoder().encode(`n${n}`),
+}, seed)
+
+const batch = (facts: readonly SignedFact[], height = 1) => ({ facts, authorityPosition: 0, authority: oracle, statementTimeMs: 0, isSettled: true, height })
+
+describe('DomainFoldEngine: only deterministic outcomes are committed', () => {
+  const facts = [
+    fact(1, [{ topic: 'a', command: 'add' }]),
+    fact(2, [{ topic: 'a', command: 'refuse' }]),
+    // A multi-part write whose second part faults: its first part must not commit either
+    fact(3, [{ topic: 'b', command: 'add' }, { topic: 'a', command: 'faulty' }]),
+    fact(4, [{ topic: 'b', command: 'add' }]),
+  ]
+
+  it.each([
+    ['a thrown host error', 'crash', 'host-fault', []],
+    ['a missing content node (sandbox code)', 'missing', 'missing-content', [NODE]],
+    ['an interruption the program raises', 'interrupt', 'missing-content', [NODE]],
+  ] as const)('%s stops the batch before the fact, commits nothing of it, and a retry ends where a fault-free fold does', async (_name, kind, reason, missing) => {
+    const clean = engine()
+    fault = null
+    const cleanRes = await clean.applyBatch(batch(facts))
+    expect(cleanRes.outcomes.map(o => o.status)).toEqual(['accepted', 'rejected', 'accepted', 'accepted', 'accepted'])
+    expect(cleanRes.outcomes[1]!.reason).toBe('app:refused: n=2')
+
+    const faulty = engine()
+    fault = kind
+    const err = await faulty.applyBatch(batch(facts)).then(() => null, (e: unknown) => e)
+    expect(err).toBeInstanceOf(FoldInterruptedError)
+    const interrupted = err as FoldInterruptedError
+    expect(interrupted.code).toBe('FOLD_INTERRUPTED')
+    expect(interrupted.reason).toBe(reason)
+    expect(interrupted.missing).toEqual(missing)
+    expect(interrupted.factId).toBe(computeFactId(facts[2]!))
+    expect(interrupted.folded?.facts).toBe(2)
+    expect(interrupted.folded?.outcomes.map(o => o.status)).toEqual(['accepted', 'rejected'])
+    expect(interrupted.message).toContain(reason === 'host-fault' ? 'host fault: host bug' : `waiting for content ${NODE}`)
+    // Nothing of the interrupted fact (or after it), and the settled height did not move
+    for (const p of [0, 1]) expect(faulty.getOutcome(computeFactId(facts[2]!), p)).toBeUndefined()
+    expect(faulty.getTopicState('b')).toEqual([])
+    expect(faulty.getTopicLastOp('b')).toBeNull()
+    expect(faulty.exportState().settledHeight).toBe(-1)
+
+    // Healed: going on from the interrupted fact reaches the fault-free state
+    fault = null
+    const rest = await faulty.applyBatch({ ...batch(facts.slice(interrupted.folded!.facts)), statementFuelUsed: interrupted.folded!.statementFuelUsed })
+    expect([...interrupted.folded!.outcomes, ...rest.outcomes]).toEqual(cleanRes.outcomes)
+    expect(rest.statementFuelUsed).toBe(cleanRes.statementFuelUsed)
+    expect(faulty.computeStateRoot()).toBe(clean.computeStateRoot())
+    expect(faulty.exportState()).toEqual(clean.exportState())
+  })
+
+  it('a topic bound to a program this engine lacks interrupts instead of refusing', async () => {
+    const e = new DomainFoldEngine({ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['a'] })
+    e.bindInitial('a', 'f'.repeat(64), [])
+    const err = await e.applyBatch(batch([fact(1, [{ topic: 'a', command: 'add' }])])).then(() => null, (x: unknown) => x)
+    expect(err).toMatchObject({ code: 'FOLD_INTERRUPTED', reason: 'host-fault', missing: [] })
+    expect((err as Error).message).toContain('TOPIC_PROGRAM_MISSING:a')
+  })
+
+  it('names only content hashes as missing', () => {
+    expect(() => new FoldInterruptedError({ reason: 'missing-content', missing: ['not-a-hash'] })).toThrow('FOLD_INTERRUPTION_INVALID_HASH')
+  })
+})

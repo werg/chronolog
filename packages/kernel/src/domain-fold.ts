@@ -136,6 +136,12 @@ export interface ApplyBatchParams {
   readonly height?: number
   readonly publicDefaultState?: ReadonlyMap<string, unknown>
   readonly topicDomainLookup?: (topic: string) => string
+  /**
+   * Fuel the statement already used in an earlier call: a fold that goes on with the rest of a
+   * batch after an interruption (`FoldInterruptedError.folded`) passes what the first part used,
+   * so the statement's budget (`perStatementMaxFuel`) is the same as in one call.
+   */
+  readonly statementFuelUsed?: number
 }
 
 export interface ApplyBatchResult {
@@ -191,6 +197,127 @@ export class FlowRuleViolationError extends Error {
     super(`flow_rule_violation: ${message}`)
     this.name = 'FlowRuleViolationError'
   }
+}
+
+/**
+ * A command's deterministic refusal: every replica folding the same fact from the same state
+ * refuses it alike, so the fold commits it as a `rejected` outcome whose `reason` is this message.
+ * A program refuses a command only by throwing this (or by running out of fuel,
+ * `SovereignFuelExhaustedError`); the fold's own checks (seals, postconditions, upgrades) throw it
+ * too. Any other error a program throws is a host fault: it interrupts the fold
+ * (`FoldInterruptedError`) and never becomes an outcome.
+ */
+export class ProgramRejectedError extends Error {
+  constructor(readonly code: string, readonly detail?: string) {
+    super(detail === undefined ? code : `${code}: ${detail}`)
+    this.name = 'ProgramRejectedError'
+  }
+}
+
+/**
+ * Why a fold stopped before a fact without deciding it:
+ * - `missing-content`: a content node the fact's program reads is not on this device (`missing`
+ *   names it); the fold goes on once the node is fetched.
+ * - `host-fault`: anything else that depends on this device rather than on the log (a sandbox or
+ *   runtime crash, a failed fetch, a local inconsistency, an unexpected exception); the fold is
+ *   tried again on the next sync or open.
+ */
+export type FoldInterruptionReason = 'missing-content' | 'host-fault'
+
+/** What stopped a domain's fold before a fact (as `LogSession.interruptedFolds` reports it). */
+export interface FoldInterruption {
+  readonly reason: FoldInterruptionReason
+  /** Content hashes (lowercase hex) to fetch before a retry can get further; empty for a host fault. */
+  readonly missing: readonly string[]
+  /** The fact the fold stopped before: it has no outcome and changed no state. Absent until the fold names it. */
+  readonly factId?: string
+  /** What went wrong, for people: never part of any state or outcome. */
+  readonly message: string
+}
+
+const HEX64 = /^[0-9a-f]{64}$/u
+
+/** The part of a batch `applyBatch` folded before an interruption. */
+export interface FoldedPrefix {
+  /** How many of the batch's facts were folded (their outcomes and state are committed). */
+  readonly facts: number
+  readonly outcomes: readonly CommandOutcomeRecord[]
+  /** Fuel those facts used toward the statement's budget (`ApplyBatchParams.statementFuelUsed`). */
+  readonly statementFuelUsed: number
+}
+
+/**
+ * The fold stopped before a fact on a fault of this device, not of the log: nothing of that fact
+ * (and nothing after it in the batch) is committed, so the fact stays pending and is folded when
+ * a retry gets past the fault (after fetching `missing`, on the next sync, or on the next open).
+ * Every replica that does get past it decides it alike; no replica decides it differently because
+ * it lacked something.
+ *
+ * A program raises it for a fault it detects itself, e.g. a content node it needs and cannot read:
+ * `throw new FoldInterruptedError({ reason: 'missing-content', missing: [hash] })`. The fold also
+ * raises it for every error that is not a deterministic outcome (`ProgramRejectedError`, fuel
+ * exhaustion): `applyBatch` rejects with it, `factId` and `folded` set.
+ */
+export class FoldInterruptedError extends Error implements FoldInterruption {
+  readonly code = 'FOLD_INTERRUPTED' as const
+  readonly reason: FoldInterruptionReason
+  readonly missing: readonly string[]
+  readonly factId?: string
+  /** The fault, as the error that raised it described it. */
+  readonly detail?: string
+  /**
+   * Set by `applyBatch`: what of the batch it folded before this fact. A retry goes on with
+   * `facts.slice(folded.facts)` and `statementFuelUsed: folded.statementFuelUsed`.
+   */
+  readonly folded?: FoldedPrefix
+
+  constructor(init: {
+    readonly reason: FoldInterruptionReason
+    readonly missing?: readonly string[]
+    readonly factId?: string
+    readonly folded?: FoldedPrefix
+    /** A description of the fault (defaults to one from `reason` and `missing`). */
+    readonly detail?: string
+    readonly cause?: unknown
+  }) {
+    const missing = [...new Set(init.missing ?? [])].sort()
+    for (const h of missing) if (!HEX64.test(h)) throw new Error(`FOLD_INTERRUPTION_INVALID_HASH:${h}`)
+    const what = init.reason === 'missing-content'
+      ? `waiting for content ${missing.length > 0 ? missing.join(', ') : '(unnamed)'}`
+      : `host fault${init.detail !== undefined ? `: ${init.detail}` : ''}`
+    super(`FOLD_INTERRUPTED: ${what}${init.factId !== undefined ? ` (before fact ${init.factId})` : ''}`, init.cause === undefined ? undefined : { cause: init.cause })
+    this.name = 'FoldInterruptedError'
+    this.reason = init.reason
+    this.missing = missing
+    if (init.factId !== undefined) this.factId = init.factId
+    if (init.detail !== undefined) this.detail = init.detail
+    if (init.folded !== undefined) this.folded = init.folded
+  }
+}
+
+/**
+ * Whether an error a fold caught is a deterministic outcome of the fact (a refusal, fuel
+ * exhaustion, a flow-rule violation) rather than a fault of this device.
+ */
+function isDeterministicOutcome(err: unknown): boolean {
+  return err instanceof ProgramRejectedError || err instanceof SovereignFuelExhaustedError || err instanceof FlowRuleViolationError
+}
+
+/**
+ * The interruption an error that is not a deterministic outcome stands for. A missing content
+ * node is recognized by its code (`MISSING_DEPENDENCY` from the reducer sandbox, `CAS_MISSING_NODE`
+ * from a content store) and hash, since the kernel depends on neither package.
+ */
+function interruptionOf(err: unknown, factId: string, folded: FoldInterruptedError['folded']): FoldInterruptedError {
+  const at = { factId, ...(folded !== undefined ? { folded } : {}), cause: err }
+  if (err instanceof FoldInterruptedError) {
+    return new FoldInterruptedError({ reason: err.reason, missing: err.missing, ...(err.detail !== undefined ? { detail: err.detail } : {}), ...at })
+  }
+  const rec = err !== null && typeof err === 'object' ? err as { readonly code?: unknown; readonly hash?: unknown } : {}
+  if ((rec.code === 'MISSING_DEPENDENCY' || rec.code === 'CAS_MISSING_NODE') && typeof rec.hash === 'string' && HEX64.test(rec.hash)) {
+    return new FoldInterruptedError({ reason: 'missing-content', missing: [rec.hash], ...at })
+  }
+  return new FoldInterruptedError({ reason: 'host-fault', detail: err instanceof Error ? err.message : String(err), ...at })
 }
 
 function getAtPath(obj: unknown, path: readonly string[]): unknown {
@@ -504,6 +631,10 @@ export class DomainFoldEngine {
    * Apply a batch of facts belonging to one settlement statement (or local provisional queue).
    * Enforces domain isolation (`cross_domain_write`), flow rule, `perStatementMaxFuel`,
    * atomic `upgrade` + `verify(before, after)`, path seals, and deterministic `outcome` recording.
+   *
+   * Rejects with `FoldInterruptedError` (and only with it) when folding a fact fails on a fault of
+   * this device rather than with an outcome of the fact: the facts before it stay folded
+   * (`folded`), nothing of it or after it is, and the settled height does not move.
    */
   async applyBatch(params: ApplyBatchParams): Promise<ApplyBatchResult> {
     // One batch at a time: a batch folds from the state the previous one left (two concurrent
@@ -525,352 +656,368 @@ export class DomainFoldEngine {
 
   async #applyBatch(params: ApplyBatchParams): Promise<ApplyBatchResult> {
     const outcomes: CommandOutcomeRecord[] = []
-    let statementFuelUsed = 0
+    let statementFuelUsed = params.statementFuelUsed ?? 0
     let lastAuthor: Uint8Array | null = null
     let lastAuthorHex = ''
     const hasPathSeals = this.#pathSeals.length > 0
 
-    for (const fact of params.facts) {
-      // A fact this domain must not fold (another label, or parts writing several domains) is
-      // refused on its own: the rest of the batch folds as usual, so no peer can stop a rebuild
-      let refusal: string | null = null
-      if (fact.label !== this.label) {
-        refusal = `FLOW_RULE_VIOLATION:label ${fact.label} is not ${this.label}`
-      } else if (fact.parts.length > 1) {
-        // Single-domain write isolation (`cross_domain_write`, §3.4)
-        const touchedDomains = new Set<string>()
-        for (const part of fact.parts) {
-          if (part.kind === 'command' || part.kind === 'upgrade') {
-            touchedDomains.add(params.topicDomainLookup ? params.topicDomainLookup(part.topic) : this.domain)
-          }
-        }
-        if (touchedDomains.size > 1) refusal = `CROSS_DOMAIN_WRITE:${[...touchedDomains].sort().join(',')}`
-      }
-      if (refusal !== null) {
-        const refusedId = computeFactId(fact)
-        for (let partIndex = 0; partIndex < fact.parts.length; partIndex++) {
-          const part = fact.parts[partIndex]!
-          if (part.kind === 'assertion') continue
-          const rec: CommandOutcomeRecord = { factId: refusedId, partIndex, topic: part.topic, status: 'rejected', reason: refusal, usage: ZERO_USAGE, totalFuel: 0 }
-          this.#outcomes.set(`${refusedId}:${partIndex}`, rec)
-          outcomes.push(rec)
-        }
-        continue
-      }
-
+    for (let factIndex = 0; factIndex < params.facts.length; factIndex++) {
+      const fact = params.facts[factIndex]!
       const factId = computeFactId(fact)
-      // A withdrawn fact folds as if it was never sent: no outcome, no state
-      if (params.authority.withdrawn?.(factId, params.authorityPosition) === true) continue
-      const intentId = computeIntentId(fact)
-      let authorHex: string
-      if (fact.author === lastAuthor) {
-        authorHex = lastAuthorHex
-      } else {
-        authorHex = bytesToHex(fact.author)
-        lastAuthor = fact.author
-        lastAuthorHex = authorHex
-      }
-      const effectiveTimeMs = fact.authorTime ?? params.statementTimeMs
-
-      // Optimistic concurrency: a fact assuming a topic's last write is refused whole once it moved
-      const failedAssumption = fact.assumes === undefined ? null : this.#failedAssumption(fact.assumes)
-      if (failedAssumption !== null) {
-        for (let partIndex = 0; partIndex < fact.parts.length; partIndex++) {
-          const part = fact.parts[partIndex]!
-          if (part.kind === 'assertion') continue
-          const rec: CommandOutcomeRecord = { factId, partIndex, topic: part.topic, status: 'rejected', reason: failedAssumption, usage: ZERO_USAGE, totalFuel: 0 }
-          this.#outcomes.set(`${factId}:${partIndex}`, rec)
-          outcomes.push(rec)
+      const outcomesBefore = outcomes.length
+      const fuelBefore = statementFuelUsed
+      // Only a deterministic outcome of the fact is committed. Anything else that goes wrong while
+      // folding it is a fault of this device (a missing content node, a crashed sandbox, a failed
+      // fetch): the fold stops before it with nothing of it committed, and the fact stays pending
+      // until a retry gets past the fault. Committing a refusal here would split replicas that
+      // lack something from replicas that do not.
+      try {
+        // A fact this domain must not fold (another label, or parts writing several domains) is
+        // refused on its own: the rest of the batch folds as usual, so no peer can stop a rebuild
+        let refusal: string | null = null
+        if (fact.label !== this.label) {
+          refusal = `FLOW_RULE_VIOLATION:label ${fact.label} is not ${this.label}`
+        } else if (fact.parts.length > 1) {
+          // Single-domain write isolation (`cross_domain_write`, §3.4)
+          const touchedDomains = new Set<string>()
+          for (const part of fact.parts) {
+            if (part.kind === 'command' || part.kind === 'upgrade') {
+              touchedDomains.add(params.topicDomainLookup ? params.topicDomainLookup(part.topic) : this.domain)
+            }
+          }
+          if (touchedDomains.size > 1) refusal = `CROSS_DOMAIN_WRITE:${[...touchedDomains].sort().join(',')}`
         }
-        continue
-      }
-
-      // Stage all parts of a multi-part SignedFact before committing so failure in any later part
-      // rolls back earlier parts atomically (zero partial state, binding, or effect commits).
-      const stagedState = new Map<string, unknown>()
-      const stagedBindings = new Map<string, string>()
-      const stagedDynamicTopics = new Set<string>()
-      const stagedEffects: DomainEffect[] = []
-      const stagedOutcomes: CommandOutcomeRecord[] = []
-      let factFailed = false
-
-      const getStagedState = (topic: string): unknown =>
-        stagedState.has(topic) ? stagedState.get(topic) : this.#state.get(topic)
-      const getStagedBinding = (topic: string): string | undefined =>
-        stagedBindings.has(topic) ? stagedBindings.get(topic) : this.#bindings.get(topic)
-
-      let updates: DomainFoldContext['updates'] | undefined
-      for (let partIndex = 0; partIndex < fact.parts.length; partIndex++) {
-        const part = fact.parts[partIndex]!
-        if (part.kind === 'assertion') continue
-
-        if (factFailed) {
-          stagedOutcomes.push({
-            factId,
-            partIndex,
-            topic: part.topic,
-            status: 'rejected',
-            reason: 'ATOMIC_FACT_SKIPPED_AFTER_FAILURE',
-            usage: ZERO_USAGE,
-            totalFuel: 0,
-          })
+        if (refusal !== null) {
+          for (let partIndex = 0; partIndex < fact.parts.length; partIndex++) {
+            const part = fact.parts[partIndex]!
+            if (part.kind === 'assertion') continue
+            const rec: CommandOutcomeRecord = { factId, partIndex, topic: part.topic, status: 'rejected', reason: refusal, usage: ZERO_USAGE, totalFuel: 0 }
+            this.#outcomes.set(`${factId}:${partIndex}`, rec)
+            outcomes.push(rec)
+          }
           continue
         }
 
-        if (!this.topics.has(part.topic) && !stagedDynamicTopics.has(part.topic)) {
-          const matchedProgram = this.resolvePrefixBinding(part.topic)
-          if (matchedProgram !== undefined) {
-            if (!params.authority.can(authorHex, 'bind', part.topic, params.authorityPosition)) {
+        // A withdrawn fact folds as if it was never sent: no outcome, no state
+        if (params.authority.withdrawn?.(factId, params.authorityPosition) === true) continue
+        const intentId = computeIntentId(fact)
+        let authorHex: string
+        if (fact.author === lastAuthor) {
+          authorHex = lastAuthorHex
+        } else {
+          authorHex = bytesToHex(fact.author)
+          lastAuthor = fact.author
+          lastAuthorHex = authorHex
+        }
+        const effectiveTimeMs = fact.authorTime ?? params.statementTimeMs
+
+        // Optimistic concurrency: a fact assuming a topic's last write is refused whole once it moved
+        const failedAssumption = fact.assumes === undefined ? null : this.#failedAssumption(fact.assumes)
+        if (failedAssumption !== null) {
+          for (let partIndex = 0; partIndex < fact.parts.length; partIndex++) {
+            const part = fact.parts[partIndex]!
+            if (part.kind === 'assertion') continue
+            const rec: CommandOutcomeRecord = { factId, partIndex, topic: part.topic, status: 'rejected', reason: failedAssumption, usage: ZERO_USAGE, totalFuel: 0 }
+            this.#outcomes.set(`${factId}:${partIndex}`, rec)
+            outcomes.push(rec)
+          }
+          continue
+        }
+
+        // Stage all parts of a multi-part SignedFact before committing so failure in any later part
+        // rolls back earlier parts atomically (zero partial state, binding, or effect commits).
+        const stagedState = new Map<string, unknown>()
+        const stagedBindings = new Map<string, string>()
+        const stagedDynamicTopics = new Set<string>()
+        const stagedEffects: DomainEffect[] = []
+        const stagedOutcomes: CommandOutcomeRecord[] = []
+        let factFailed = false
+
+        const getStagedState = (topic: string): unknown =>
+          stagedState.has(topic) ? stagedState.get(topic) : this.#state.get(topic)
+        const getStagedBinding = (topic: string): string | undefined =>
+          stagedBindings.has(topic) ? stagedBindings.get(topic) : this.#bindings.get(topic)
+
+        let updates: DomainFoldContext['updates'] | undefined
+        for (let partIndex = 0; partIndex < fact.parts.length; partIndex++) {
+          const part = fact.parts[partIndex]!
+          if (part.kind === 'assertion') continue
+
+          if (factFailed) {
+            stagedOutcomes.push({
+              factId,
+              partIndex,
+              topic: part.topic,
+              status: 'rejected',
+              reason: 'ATOMIC_FACT_SKIPPED_AFTER_FAILURE',
+              usage: ZERO_USAGE,
+              totalFuel: 0,
+            })
+            continue
+          }
+
+          if (!this.topics.has(part.topic) && !stagedDynamicTopics.has(part.topic)) {
+            const matchedProgram = this.resolvePrefixBinding(part.topic)
+            if (matchedProgram !== undefined) {
+              if (!params.authority.can(authorHex, 'bind', part.topic, params.authorityPosition)) {
+                stagedOutcomes.push({
+                  factId,
+                  partIndex,
+                  topic: part.topic,
+                  status: 'rejected',
+                  reason: `UNAUTHORIZED_DYNAMIC_TOPIC_BIND:${part.topic}`,
+                  usage: ZERO_USAGE,
+                  totalFuel: 0,
+                })
+                factFailed = true
+                continue
+              }
+              stagedDynamicTopics.add(part.topic)
+              stagedBindings.set(part.topic, matchedProgram)
+              stagedState.set(part.topic, {})
+            } else {
               stagedOutcomes.push({
                 factId,
                 partIndex,
                 topic: part.topic,
                 status: 'rejected',
-                reason: `UNAUTHORIZED_DYNAMIC_TOPIC_BIND:${part.topic}`,
+                reason: `UNKNOWN_TOPIC_IN_DOMAIN:${part.topic}`,
                 usage: ZERO_USAGE,
                 totalFuel: 0,
               })
               factFailed = true
               continue
             }
-            stagedDynamicTopics.add(part.topic)
-            stagedBindings.set(part.topic, matchedProgram)
-            stagedState.set(part.topic, {})
-          } else {
+          }
+
+          // Every replica checks the writer against the log's authority at the fact's position: a
+          // sequencer (which cannot read an encrypted fact's inner author) is never what decides. A
+          // guest (`guest_writes`) writes commands only: never an upgrade, never a binding
+          const writer = part.kind !== 'command' || params.authority.can(authorHex, 'write', part.topic, params.authorityPosition)
+          const guest = writer ? undefined : params.authority.guest?.(fact, part.topic, params.authorityPosition, effectiveTimeMs)
+          if (!writer && guest === undefined) {
             stagedOutcomes.push({
               factId,
               partIndex,
               topic: part.topic,
               status: 'rejected',
-              reason: `UNKNOWN_TOPIC_IN_DOMAIN:${part.topic}`,
+              reason: `UNAUTHORIZED_WRITE:${part.topic}`,
               usage: ZERO_USAGE,
               totalFuel: 0,
             })
             factFailed = true
             continue
           }
-        }
 
-        // Every replica checks the writer against the log's authority at the fact's position: a
-        // sequencer (which cannot read an encrypted fact's inner author) is never what decides. A
-        // guest (`guest_writes`) writes commands only: never an upgrade, never a binding
-        const writer = part.kind !== 'command' || params.authority.can(authorHex, 'write', part.topic, params.authorityPosition)
-        const guest = writer ? undefined : params.authority.guest?.(fact, part.topic, params.authorityPosition, effectiveTimeMs)
-        if (!writer && guest === undefined) {
-          stagedOutcomes.push({
-            factId,
-            partIndex,
-            topic: part.topic,
-            status: 'rejected',
-            reason: `UNAUTHORIZED_WRITE:${part.topic}`,
-            usage: ZERO_USAGE,
-            totalFuel: 0,
+          // Resolve fuel budget from Datalog authority (§6.5)
+          const resolvedBudget = params.authority.fuelBudget(authorHex, part.topic, params.authorityPosition)
+          let rawBudget =
+            resolvedBudget.mode === 'unmetered'
+              ? this.#costSchedule.perFactMaxFuel
+              : Math.min(resolvedBudget.max, this.#costSchedule.perFactMaxFuel)
+          if (part.kind === 'command' && part.gasLimit !== undefined) {
+            rawBudget = Math.min(rawBudget, part.gasLimit)
+          }
+
+          if (statementFuelUsed + rawBudget > this.#costSchedule.perStatementMaxFuel) {
+            stagedOutcomes.push({
+              factId,
+              partIndex,
+              topic: part.topic,
+              status: 'rejected',
+              reason: 'STATEMENT_GAS_LIMIT_EXCEEDED',
+              usage: ZERO_USAGE,
+              totalFuel: 0,
+            })
+            factFailed = true
+            continue
+          }
+
+          const meter = new SovereignFuelMeter({
+            budget: rawBudget,
+            schedule: this.#costSchedule,
+            unmetered: resolvedBudget.mode === 'unmetered',
+            ...(this.#verificationMaxFuel !== undefined ? { verificationMaxFuel: this.#verificationMaxFuel } : {}),
           })
-          factFailed = true
-          continue
-        }
 
-        // Resolve fuel budget from Datalog authority (§6.5)
-        const resolvedBudget = params.authority.fuelBudget(authorHex, part.topic, params.authorityPosition)
-        let rawBudget =
-          resolvedBudget.mode === 'unmetered'
-            ? this.#costSchedule.perFactMaxFuel
-            : Math.min(resolvedBudget.max, this.#costSchedule.perFactMaxFuel)
-        if (part.kind === 'command' && part.gasLimit !== undefined) {
-          rawBudget = Math.min(rawBudget, part.gasLimit)
-        }
-
-        if (statementFuelUsed + rawBudget > this.#costSchedule.perStatementMaxFuel) {
-          stagedOutcomes.push({
+          updates ??= fact.parts.flatMap(p => p.kind === 'command' ? [{ topic: p.topic, command: p.command, input: p.input }] : [])
+          const ctx: DomainFoldContext = {
+            author: fact.author,
+            authorHex,
             factId,
-            partIndex,
+            intentId,
+            commandId: fact.commandId ?? intentId,
+            updates,
+            updateIndex: fact.parts.slice(0, partIndex).filter(p => p.kind === 'command').length,
+            effectiveTimeMs,
+            domain: this.domain,
+            label: this.label,
             topic: part.topic,
-            status: 'rejected',
-            reason: 'STATEMENT_GAS_LIMIT_EXCEEDED',
-            usage: ZERO_USAGE,
-            totalFuel: 0,
-          })
-          factFailed = true
-          continue
-        }
-
-        const meter = new SovereignFuelMeter({
-          budget: rawBudget,
-          schedule: this.#costSchedule,
-          unmetered: resolvedBudget.mode === 'unmetered',
-          ...(this.#verificationMaxFuel !== undefined ? { verificationMaxFuel: this.#verificationMaxFuel } : {}),
-        })
-
-        updates ??= fact.parts.flatMap(p => p.kind === 'command' ? [{ topic: p.topic, command: p.command, input: p.input }] : [])
-        const ctx: DomainFoldContext = {
-          author: fact.author,
-          authorHex,
-          factId,
-          intentId,
-          commandId: fact.commandId ?? intentId,
-          updates,
-          updateIndex: fact.parts.slice(0, partIndex).filter(p => p.kind === 'command').length,
-          effectiveTimeMs,
-          domain: this.domain,
-          label: this.label,
-          topic: part.topic,
-          settled: params.isSettled,
-          meter,
-          authorityGrants: () => params.authority.grants?.(params.authorityPosition),
-          foldHeads: () => this.foldHeads(),
-          topicPrograms: () => {
-            if (stagedBindings.size === 0) return this.#bindings
-            const merged = new Map(this.#bindings)
-            for (const [t, h] of stagedBindings) merged.set(t, h)
-            return merged
-          },
-          readableTopics: () => {
-            const out: Record<string, unknown> = {}
-            if (this.isDefaultDomain && params.publicDefaultState && flowRulePermitsRead(this.label, 'public')) {
-              for (const [t, v] of params.publicDefaultState) out[t] = cloneTopicState(v)
-            }
-            for (const t of this.topics) out[t] = cloneTopicState(getStagedState(t))
-            return out
-          },
-          can: (action, resource, pHex) =>
-            params.authority.can(pHex ?? authorHex, action, resource, params.authorityPosition),
-          ...(guest !== undefined ? { guest } : {}),
-          readTopic: targetTopic => {
-            if (this.topics.has(targetTopic)) return cloneTopicState(getStagedState(targetTopic))
-            // Flow rule + domain isolation (§3.3, §3.4):
-            // Non-default domains read ONLY their own topics; default private domains also read public default.
-            if (this.isDefaultDomain && params.publicDefaultState?.has(targetTopic)) {
-              if (!flowRulePermitsRead(this.label, 'public')) {
-                throw new FlowRuleViolationError(`Cannot read ${targetTopic}`)
+            settled: params.isSettled,
+            meter,
+            authorityGrants: () => params.authority.grants?.(params.authorityPosition),
+            foldHeads: () => this.foldHeads(),
+            topicPrograms: () => {
+              if (stagedBindings.size === 0) return this.#bindings
+              const merged = new Map(this.#bindings)
+              for (const [t, h] of stagedBindings) merged.set(t, h)
+              return merged
+            },
+            readableTopics: () => {
+              const out: Record<string, unknown> = {}
+              if (this.isDefaultDomain && params.publicDefaultState && flowRulePermitsRead(this.label, 'public')) {
+                for (const [t, v] of params.publicDefaultState) out[t] = cloneTopicState(v)
               }
-              return cloneTopicState(params.publicDefaultState.get(targetTopic))
-            }
-            throw new FlowRuleViolationError(`Domain ${this.domain} cannot read topic ${targetTopic}`)
-          },
-          // Local views hold what this device registered: a durable fold reading them would give
-          // each replica its own state. Only ephemeral topics and queries may read them.
-          importLocalView: () => {
-            throw new Error('LOCAL_VIEW_IN_DURABLE_REDUCE: ctx.importLocalView is for ephemeral topics only')
-          },
-        }
+              for (const t of this.topics) out[t] = cloneTopicState(getStagedState(t))
+              return out
+            },
+            can: (action, resource, pHex) =>
+              params.authority.can(pHex ?? authorHex, action, resource, params.authorityPosition),
+            ...(guest !== undefined ? { guest } : {}),
+            readTopic: targetTopic => {
+              if (this.topics.has(targetTopic)) return cloneTopicState(getStagedState(targetTopic))
+              // Flow rule + domain isolation (§3.3, §3.4):
+              // Non-default domains read ONLY their own topics; default private domains also read public default.
+              if (this.isDefaultDomain && params.publicDefaultState?.has(targetTopic)) {
+                if (!flowRulePermitsRead(this.label, 'public')) {
+                  throw new FlowRuleViolationError(`Cannot read ${targetTopic}`)
+                }
+                return cloneTopicState(params.publicDefaultState.get(targetTopic))
+              }
+              throw new FlowRuleViolationError(`Domain ${this.domain} cannot read topic ${targetTopic}`)
+            },
+            // Local views hold what this device registered: a durable fold reading them would give
+            // each replica its own state. Only ephemeral topics and queries may read them.
+            importLocalView: () => {
+              throw new ProgramRejectedError('LOCAL_VIEW_IN_DURABLE_REDUCE', 'ctx.importLocalView is for ephemeral topics only')
+            },
+          }
 
-        // The reducer works on a copy, so staged state stays intact until the part succeeds.
-        const prevState = getStagedState(part.topic)
+          // The reducer works on a copy, so staged state stays intact until the part succeeds.
+          const prevState = getStagedState(part.topic)
 
-        let outcome: CommandOutcomeRecord
-        try {
-          if (part.kind === 'upgrade') {
-            // Atomic in-app reducer upgrade + migration + verify(before, after) (§3.2, §6.1)
-            if (!params.authority.can(authorHex, 'bind', part.topic, params.authorityPosition)) {
-              throw new Error(`UPGRADE_UNAUTHORIZED:${part.topic}`)
+          let outcome: CommandOutcomeRecord
+          try {
+            if (part.kind === 'upgrade') {
+              // Atomic in-app reducer upgrade + migration + verify(before, after) (§3.2, §6.1)
+              if (!params.authority.can(authorHex, 'bind', part.topic, params.authorityPosition)) {
+                throw new ProgramRejectedError(`UPGRADE_UNAUTHORIZED:${part.topic}`)
+              }
+              if (params.authority.isSealed('bind', part.topic, params.authorityPosition)) {
+                throw new ProgramRejectedError(`UPGRADE_SEALED:${part.topic}`)
+              }
+              // The fact names the program: one this engine does not run is refused alike everywhere
+              const nextProgram = this.#programs.get(part.newProgramHash)
+              if (!nextProgram) throw new ProgramRejectedError(`UPGRADE_PROGRAM_MISSING:${part.newProgramHash}`)
+              meter.charge('jsTicks', 10)
+              const migrated = nextProgram.migrate
+                ? await nextProgram.migrate(cloneTopicState(prevState), part.migrationInput, ctx)
+                : prevState
+              if (hasPathSeals) {
+                const sealCheck = checkPathSeals(part.topic, prevState, migrated, this.#pathSeals)
+                if (!sealCheck.ok) throw new ProgramRejectedError(sealCheck.reason)
+              }
+              if (nextProgram.verify && !(await nextProgram.verify(cloneTopicState(prevState), migrated, ctx))) {
+                throw new ProgramRejectedError(`UPGRADE_POSTCONDITION_FAILED:${part.topic}`)
+              }
+              stagedBindings.set(part.topic, part.newProgramHash)
+              stagedState.set(part.topic, migrated)
+              outcome = {
+                factId,
+                partIndex,
+                topic: part.topic,
+                status: 'accepted',
+                usage: meter.snapshotUsage(),
+                totalFuel: meter.totalFuel,
+              }
+            } else {
+              const progHash = getStagedBinding(part.topic)
+              const prog = progHash ? this.#programs.get(progHash) : undefined
+              // The log bound the topic to this program: a device that does not have it cannot decide
+              if (!prog) throw new FoldInterruptedError({ reason: 'host-fault', detail: `TOPIC_PROGRAM_MISSING:${part.topic}@${progHash ?? 'unbound'}` })
+              meter.charge('jsTicks', 5)
+              const res = await prog.reduce(cloneTopicState(prevState), part.command, part.input, ctx)
+              if (hasPathSeals) {
+                const sealCheck = checkPathSeals(part.topic, prevState, res.state, this.#pathSeals)
+                if (!sealCheck.ok) throw new ProgramRejectedError(sealCheck.reason)
+              }
+              if (prog.verify && !(await prog.verify(cloneTopicState(prevState), res.state, ctx))) {
+                throw new ProgramRejectedError(`POSTCONDITION_FAILED:${part.topic}`)
+              }
+              stagedState.set(part.topic, res.state)
+              if (res.effects) {
+                for (const eff of res.effects) stagedEffects.push(eff)
+              }
+              outcome = {
+                factId,
+                partIndex,
+                topic: part.topic,
+                status: res.continuation !== undefined ? 'yielded' : 'accepted',
+                ...(res.continuation !== undefined ? { continuation: res.continuation } : {}),
+                usage: meter.snapshotUsage(),
+                totalFuel: meter.totalFuel,
+              }
             }
-            if (params.authority.isSealed('bind', part.topic, params.authorityPosition)) {
-              throw new Error(`UPGRADE_SEALED:${part.topic}`)
-            }
-            const nextProgram = this.#programs.get(part.newProgramHash)
-            if (!nextProgram) throw new Error(`UPGRADE_PROGRAM_MISSING:${part.newProgramHash}`)
-            meter.charge('jsTicks', 10)
-            const migrated = nextProgram.migrate
-              ? await nextProgram.migrate(cloneTopicState(prevState), part.migrationInput, ctx)
-              : prevState
-            if (hasPathSeals) {
-              const sealCheck = checkPathSeals(part.topic, prevState, migrated, this.#pathSeals)
-              if (!sealCheck.ok) throw new Error(sealCheck.reason)
-            }
-            if (nextProgram.verify && !(await nextProgram.verify(cloneTopicState(prevState), migrated, ctx))) {
-              throw new Error(`UPGRADE_POSTCONDITION_FAILED:${part.topic}`)
-            }
-            stagedBindings.set(part.topic, part.newProgramHash)
-            stagedState.set(part.topic, migrated)
-            outcome = {
-              factId,
-              partIndex,
-              topic: part.topic,
-              status: 'accepted',
-              usage: meter.snapshotUsage(),
-              totalFuel: meter.totalFuel,
-            }
-          } else {
-            const progHash = getStagedBinding(part.topic)
-            const prog = progHash ? this.#programs.get(progHash) : undefined
-            if (!prog) throw new Error(`TOPIC_PROGRAM_MISSING:${part.topic}`)
-            meter.charge('jsTicks', 5)
-            const res = await prog.reduce(cloneTopicState(prevState), part.command, part.input, ctx)
-            if (hasPathSeals) {
-              const sealCheck = checkPathSeals(part.topic, prevState, res.state, this.#pathSeals)
-              if (!sealCheck.ok) throw new Error(sealCheck.reason)
-            }
-            if (prog.verify && !(await prog.verify(cloneTopicState(prevState), res.state, ctx))) {
-              throw new Error(`POSTCONDITION_FAILED:${part.topic}`)
-            }
-            stagedState.set(part.topic, res.state)
-            if (res.effects) {
-              for (const eff of res.effects) stagedEffects.push(eff)
-            }
-            outcome = {
-              factId,
-              partIndex,
-              topic: part.topic,
-              status: res.continuation !== undefined ? 'yielded' : 'accepted',
-              ...(res.continuation !== undefined ? { continuation: res.continuation } : {}),
-              usage: meter.snapshotUsage(),
-              totalFuel: meter.totalFuel,
+          } catch (err) {
+            // A fault of this device: the batch stops before this fact (see the fact's `catch`)
+            if (!isDeterministicOutcome(err)) throw err
+            factFailed = true
+            if (err instanceof SovereignFuelExhaustedError) {
+              outcome = {
+                factId,
+                partIndex,
+                topic: part.topic,
+                status: 'fuel_exhausted',
+                reason: err.message,
+                usage: err.usage,
+                totalFuel: err.totalFuel,
+              }
+            } else {
+              outcome = {
+                factId,
+                partIndex,
+                topic: part.topic,
+                status: 'rejected',
+                reason: err instanceof Error ? err.message : String(err),
+                usage: meter.snapshotUsage(),
+                totalFuel: meter.totalFuel,
+              }
             }
           }
-        } catch (err) {
-          factFailed = true
-          if (err instanceof SovereignFuelExhaustedError) {
-            outcome = {
-              factId,
-              partIndex,
-              topic: part.topic,
-              status: 'fuel_exhausted',
-              reason: err.message,
-              usage: err.usage,
-              totalFuel: err.totalFuel,
-            }
-          } else {
-            outcome = {
-              factId,
-              partIndex,
-              topic: part.topic,
-              status: 'rejected',
-              reason: err instanceof Error ? err.message : String(err),
-              usage: meter.snapshotUsage(),
-              totalFuel: meter.totalFuel,
-            }
-          }
+
+          statementFuelUsed += outcome.totalFuel
+          stagedOutcomes.push(outcome)
         }
 
-        statementFuelUsed += outcome.totalFuel
-        stagedOutcomes.push(outcome)
-      }
+        if (!factFailed) {
+          // Commit all staged dynamic topics, topic states, bindings, and emitted effects atomically
+          for (const t of stagedDynamicTopics) (this.topics as Set<string>).add(t)
+          for (const [t, nextVal] of stagedState) this.#state.set(t, nextVal)
+          for (const [t, nextHash] of stagedBindings) this.#bindings.set(t, nextHash)
+          for (const eff of stagedEffects) this.#effects.push(eff)
+          let wrote = false
+          for (const part of fact.parts) if (part.kind !== 'assertion') { this.#lastOps.set(part.topic, factId); wrote = true }
+          if (wrote) this.#authorLastOps.set(authorHex, { opId: factId, authorTimestampMs: effectiveTimeMs })
+        }
 
-      if (!factFailed) {
-        // Commit all staged dynamic topics, topic states, bindings, and emitted effects atomically
-        for (const t of stagedDynamicTopics) (this.topics as Set<string>).add(t)
-        for (const [t, nextVal] of stagedState) this.#state.set(t, nextVal)
-        for (const [t, nextHash] of stagedBindings) this.#bindings.set(t, nextHash)
-        for (const eff of stagedEffects) this.#effects.push(eff)
-        let wrote = false
-        for (const part of fact.parts) if (part.kind !== 'assertion') { this.#lastOps.set(part.topic, factId); wrote = true }
-        if (wrote) this.#authorLastOps.set(authorHex, { opId: factId, authorTimestampMs: effectiveTimeMs })
-      }
-
-      for (const rec of stagedOutcomes) {
-        const finalRec: CommandOutcomeRecord = factFailed && (rec.status === 'accepted' || rec.status === 'yielded')
-          ? {
-              factId: rec.factId,
-              partIndex: rec.partIndex,
-              topic: rec.topic,
-              status: 'rejected',
-              reason: 'ATOMIC_FACT_ROLLED_BACK',
-              usage: rec.usage,
-              totalFuel: rec.totalFuel,
-            }
-          : rec
-        this.#outcomes.set(`${factId}:${finalRec.partIndex}`, finalRec)
-        outcomes.push(finalRec)
+        for (const rec of stagedOutcomes) {
+          const finalRec: CommandOutcomeRecord = factFailed && (rec.status === 'accepted' || rec.status === 'yielded')
+            ? {
+                factId: rec.factId,
+                partIndex: rec.partIndex,
+                topic: rec.topic,
+                status: 'rejected',
+                reason: 'ATOMIC_FACT_ROLLED_BACK',
+                usage: rec.usage,
+                totalFuel: rec.totalFuel,
+              }
+            : rec
+          this.#outcomes.set(`${factId}:${finalRec.partIndex}`, finalRec)
+          outcomes.push(finalRec)
+        }
+      } catch (err) {
+        // Nothing of this fact was committed (its parts commit together, after the last one)
+        throw interruptionOf(err, factId, { facts: factIndex, outcomes: outcomes.slice(0, outcomesBefore), statementFuelUsed: fuelBefore })
       }
     }
 

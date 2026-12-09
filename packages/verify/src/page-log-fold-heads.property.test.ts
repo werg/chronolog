@@ -10,6 +10,7 @@ import {
   createLogIdentity,
   admitPrincipal,
   DomainFoldEngine,
+  ProgramRejectedError,
   LogApplicationSession,
   LogService,
   LogSession,
@@ -54,7 +55,7 @@ type Seen = { readonly topics: Record<string, string | null>; readonly authors: 
 const program: DomainProgram = {
   hash: 'e'.repeat(64),
   reduce(state, _command, input, ctx: DomainFoldContext) {
-    if ((input as { refuse?: boolean }).refuse === true) throw new Error('refused')
+    if ((input as { refuse?: boolean }).refuse === true) throw new ProgramRejectedError('refused')
     const heads = ctx.foldHeads()
     const seen: Seen = {
       topics: Object.fromEntries(TOPICS.map(t => [t, heads.topics.get(t) ?? null])),

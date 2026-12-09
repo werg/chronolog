@@ -5,6 +5,7 @@ import {
   computeFactId,
   createLogIdentity,
   DomainFoldEngine,
+  ProgramRejectedError,
   signFact,
   type AuthorityOracle,
   type DomainProgram,
@@ -43,7 +44,7 @@ const stepArb: fc.Arbitrary<Step> = fc.record({
 const program: DomainProgram = {
   hash: 'f'.repeat(64),
   reduce(state, _command, input) {
-    if ((input as { refuse?: boolean }).refuse === true) throw new Error('refused')
+    if ((input as { refuse?: boolean }).refuse === true) throw new ProgramRejectedError('refused')
     return { state: [...((state as unknown[] | null) ?? []), (input as { n: number }).n] }
   },
 }

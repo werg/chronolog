@@ -7,7 +7,7 @@
  */
 import type { QuickJsSandboxOptions, ReducerSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, type BytesStore } from '@chronolog/records'
-import type { CommandOutcomeRecord, FactAssumption } from '@chronolog/kernel'
+import type { CommandOutcomeRecord, FactAssumption, FoldInterruption } from '@chronolog/kernel'
 import { COMMAND_ID_RE, computeIntentId } from '@chronolog/kernel'
 import { bytesToHex, hexToBytes, utf8 } from '@chronolog/canonical'
 import { importSigningPrivateKey, LOG_CAPABILITIES } from '@chronolog/protocol'
@@ -439,6 +439,13 @@ export interface LogApplicationStatus {
    * member that holds the key seals it to this device. Until then the state shows what came before.
    */
   readonly awaitingKeys: boolean
+  /**
+   * Domains whose fold stopped before a fact on a fault of this device (`LogSession.interruptedFolds`):
+   * waiting for content it could not fetch (`reason: 'missing-content'`, `missing` names it), or
+   * after a host fault. The state shows what came before that fact; every sync tries again. Empty
+   * while nothing waits.
+   */
+  readonly interruptedFolds: readonly (FoldInterruption & { readonly domain: string })[]
   /**
    * The service signed statements that conflict with ones this device verified, or settled
    * authority this device's replay refuses (`LogSession.divergence`): the affected domains stop
@@ -2119,6 +2126,7 @@ export class LogApplicationSession {
       syncError: this.#syncError,
       canAuthor: this.session.authority === null || this.isWriter(),
       awaitingKeys: this.#awaitingKeys(),
+      interruptedFolds: [...this.session.interruptedFolds].map(([domain, i]) => ({ domain, ...i })),
       diverged: (({ statements, authority }) => statements.length > 0 || authority.length > 0)(this.session.divergence),
       hostMissing: this.#syncError?.startsWith('LOG_NOT_FOUND') === true,
       canRestoreHost: this.session.canRestoreHost,
@@ -2274,9 +2282,9 @@ export class LogApplicationSession {
     return this.#syncing
   }
 
-  /** Whether the last sync left work undone: writes not yet settled, or an error (a missing key, say). */
+  /** Whether the last sync left work undone: writes not yet settled, an error, a missing key or a fold waiting for content. */
   #waiting(): boolean {
-    return this.#syncError !== null || this.session.pendingCount > 0 || this.#awaitingKeys()
+    return this.#syncError !== null || this.session.pendingCount > 0 || this.#awaitingKeys() || this.session.interruptedFolds.size > 0
   }
 
   /** Whether this device stopped at a fact of a group it is entitled to and has no key for yet. */

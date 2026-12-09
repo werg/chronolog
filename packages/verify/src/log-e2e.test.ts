@@ -20,6 +20,7 @@ import {
   removeMemberAndRotateGroup,
   rotateGroupEpoch,
   publishCheckpointClaim,
+  ProgramRejectedError,
 } from '@chronolog/peer-session'
 import type { DomainProgram, HostRequestAction, LogPrincipalIdentity } from '@chronolog/peer-session'
 
@@ -37,7 +38,7 @@ function createNotesProgram(options?: { readonly requireCanWrite?: boolean }): D
     hash: bytesToHex(sha256Sync(utf8(`test/notes-program/v1:${String(requireCanWrite)}`))),
     reduce(state, command, input, ctx) {
       if (requireCanWrite && !ctx.can('write', 'notes')) {
-        throw new Error('UNAUTHORIZED_FOREIGN_IMPORT')
+        throw new ProgramRejectedError('UNAUTHORIZED_FOREIGN_IMPORT')
       }
       const prev = Array.isArray(state) ? (state as Array<Record<string, unknown>>) : []
       if (command === 'add') {
@@ -46,7 +47,7 @@ function createNotesProgram(options?: { readonly requireCanWrite?: boolean }): D
           state: [...prev, { text: rec['text'], author: ctx.authorHex.slice(0, 12), at: ctx.effectiveTimeMs }],
         }
       }
-      throw new Error(`UNKNOWN_COMMAND:${command}`)
+      throw new ProgramRejectedError(`UNKNOWN_COMMAND:${command}`)
     },
   }
 }

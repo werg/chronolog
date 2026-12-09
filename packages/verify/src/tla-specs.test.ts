@@ -37,6 +37,7 @@ const SPECS = [
   'QuorumGovernance',
   'DelegatedRoles',
   'GuardianRecovery',
+  'PageLogFold',
 ] as const
 
 describe('Layer 1 — Chronolog TLA+ Protocol Specifications (checked via tla-ts)', () => {
@@ -160,6 +161,20 @@ describe('Layer 1 — Chronolog TLA+ Protocol Specifications (checked via tla-ts
     const res=await runTlaCheck({source:weakened,config,maxStates:10000,maxDepth:32})
     expect(res.verdict).toBe('refuted')
     expect(res.violationName).toBe('NoStaleContextPermission')
+  })
+
+  it.each([
+    // The split-brain bug: a device lacking a content node (or with a crashed sandbox) refused the fact
+    ['a missing node or host fault committed as a refusal', "/\\ waiting' = cursorB + 1\n  /\\ UNCHANGED <<cursorA, outA, cursorB, outB, held, fault, cp>>", "/\\ waiting' = 0\n  /\\ outB' = [outB EXCEPT ![cursorB + 1] = \"rejected\"]\n  /\\ cursorB' = cursorB + 1\n  /\\ UNCHANGED <<cursorA, outA, held, fault, cp>>", 'NoFaultDecides'],
+    ['skipping the fact the fold stopped before', "/\\ waiting' = cursorB + 1\n  /\\ UNCHANGED <<cursorA, outA, cursorB, outB, held, fault, cp>>", "/\\ waiting' = cursorB + 1\n  /\\ cursorB' = cursorB + 1\n  /\\ UNCHANGED <<cursorA, outA, outB, held, fault, cp>>", 'PrefixFold'],
+    ['a checkpoint past where the fold stands', "/\\ cp' = cursorB\n", "/\\ cp' = N\n", 'CheckpointDecided'],
+  ])('refutes page-log fold mutation: %s', async (_name, guarded, weakened, invariant) => {
+    const source = await readFile(resolve(root, 'specs/tla/PageLogFold.tla'), 'utf8')
+    const config = await readFile(resolve(root, 'specs/tla/PageLogFold.cfg'), 'utf8')
+    expect(source).toContain(guarded)
+    const res = await runTlaCheck({ source: source.replace(guarded, weakened), config, maxStates: 100_000, maxDepth: 48 })
+    expect(res.verdict).toBe('refuted')
+    expect(res.violationName).toBe(invariant)
   })
 
   it.each([

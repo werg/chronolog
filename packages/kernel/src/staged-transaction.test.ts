@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { mldsa65PublicKeyFromSeedSync } from '@chronolog/crypto'
 import { computeIntentId, signFact, type FactPart } from './codec.js'
 import { DEFAULT_COST_SCHEDULE } from './fuel.js'
-import { DomainFoldEngine, type AuthorityOracle, type DomainProgram } from './domain-fold.js'
+import { DomainFoldEngine, ProgramRejectedError, type AuthorityOracle, type DomainProgram } from './domain-fold.js'
 
 const LOG_ID = 'b'.repeat(64)
 const PROG_HASH = '1'.repeat(64)
@@ -36,7 +36,7 @@ describe('Phase 2A: DomainFoldEngine staged atomic multipart transactions', () =
         if (command === 'readA_and_fail') {
           const aState = ctx.readTopic('topicA') as { count: number }
           if (aState.count !== 5) throw new Error(`EXPECTED_STAGED_A_5_GOT_${aState.count}`)
-          throw new Error('PART_2_INTENTIONAL_FAILURE')
+          throw new ProgramRejectedError('PART_2_INTENTIONAL_FAILURE')
         }
         if (command === 'readA_and_commit') {
           const aState = ctx.readTopic('topicA') as { count: number }
@@ -45,7 +45,7 @@ describe('Phase 2A: DomainFoldEngine staged atomic multipart transactions', () =
             effects: [{ effectId: `${ctx.intentId}:b`, kind: 'notify', payload: { seenA: aState.count } }],
           }
         }
-        throw new Error(`UNKNOWN:${command}`)
+        throw new ProgramRejectedError(`UNKNOWN:${command}`)
       },
     }
 
@@ -208,9 +208,9 @@ describe('Phase 2A: DomainFoldEngine staged atomic multipart transactions', () =
           return { state: { ...cur, pid: (input as { pid: number }).pid, status: 'running' } }
         }
         if (command === 'boom') {
-          throw new Error('SPAWN_INVARIANT_FAILED')
+          throw new ProgramRejectedError('SPAWN_INVARIANT_FAILED')
         }
-        throw new Error(`UNKNOWN:${command}`)
+        throw new ProgramRejectedError(`UNKNOWN:${command}`)
       },
     }
 

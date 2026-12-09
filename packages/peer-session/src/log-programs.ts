@@ -6,7 +6,7 @@
  * `{ ok, state }` or `{ ok: false, code }`; `query(state, input, ctx)` answers reads.
  */
 import { bytesToHex, sha256Sync } from '@chronolog/canonical'
-import type { DomainFoldContext, DomainFoldHeads, DomainProgram, UsageCounterKind } from '@chronolog/kernel'
+import { FoldInterruptedError, ProgramRejectedError, type DomainFoldContext, type DomainFoldHeads, type DomainProgram, type UsageCounterKind } from '@chronolog/kernel'
 import type { ReducerInvocationInput, ReducerSandbox } from '@chronolog/materializer'
 import { DEFAULT_RUNTIME_MANIFEST, type JsonValue } from '@chronolog/protocol'
 import type { CasPartition, ContentAddressedStore } from '@chronolog/records'
@@ -57,11 +57,43 @@ export interface ModuleProgramOptions {
 /** The builtins a binding gets when it names none: the runtime's defaults. */
 export const DEFAULT_PROGRAM_BUILTINS: Readonly<Record<string, string>> = DEFAULT_RUNTIME_MANIFEST.builtins
 
-export class ProgramRejectedError extends Error {
-  constructor(readonly code: string, readonly detail?: string) {
-    super(detail === undefined ? code : `${code}: ${detail}`)
-    this.name = 'ProgramRejectedError'
-  }
+/**
+ * Sandbox result codes (`{ ok: false, code }`) that are the program's own outcome: the same module,
+ * state and input end with the same code on every replica, so the fold commits it as a refusal.
+ * - `reducer:crash`: the program threw (a JavaScript exception, a WASM trap).
+ * - `vm:stack_exhausted`, `vm:fuel_exhausted`, `vm:limit`: the deterministic stack, fuel and heap
+ *   budgets (the heap is measured from the heap graph, not from host memory).
+ * - `vm:invalid_output`, `vm:invalid_reducer_return`: what the program returned is not a valid answer.
+ * - `vm:module_load_error`, `vm:module_rejected`, `vm:missing_method:*`: the pinned module does not
+ *   load, validate, or export the method (its content is present: a missing node interrupts instead).
+ * - `execution:external_dependency`: the program reached for something no on-log program has.
+ * Every other code (`vm:prelude_failed`: the runtime's own prelude did not start; codes this list
+ * does not know) is a fault of this device, and so is anything the sandbox throws
+ * (`MissingDependencyError` for a content node it lacks, interrupts, timeouts, a crashed runtime):
+ * the fold stops before the fact (`FoldInterruptedError`) and tries it again later.
+ */
+const DETERMINISTIC_SANDBOX_CODES: ReadonlySet<string> = new Set([
+  'reducer:crash',
+  'vm:stack_exhausted',
+  'vm:fuel_exhausted',
+  'vm:limit',
+  'vm:invalid_output',
+  'vm:invalid_reducer_return',
+  'vm:module_load_error',
+  'vm:module_rejected',
+  'execution:external_dependency',
+])
+
+/** Whether a sandbox result code is a deterministic outcome of the program (`DETERMINISTIC_SANDBOX_CODES`). */
+export function isDeterministicSandboxCode(code: string): boolean {
+  return DETERMINISTIC_SANDBOX_CODES.has(code) || code.startsWith('vm:missing_method:')
+}
+
+/** A failed sandbox answer as the fold takes it: a refusal when deterministic, else an interruption. */
+function sandboxFailure(code: string, detail: string | undefined): Error {
+  return isDeterministicSandboxCode(code)
+    ? new ProgramRejectedError(code, detail)
+    : new FoldInterruptedError({ reason: 'host-fault', detail: detail === undefined ? code : `${code}: ${detail}` })
 }
 
 function partitionOf(label: string): CasPartition {
@@ -169,7 +201,7 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
       }
       const res = await options.sandbox.invoke(invocation)
       chargeUsage(ctx, res.usage)
-      if (!res.ok) throw new ProgramRejectedError(res.code, res.detail)
+      if (!res.ok) throw sandboxFailure(res.code, res.detail)
       const out = res.value
       if (out === null || typeof out !== 'object' || Array.isArray(out) || typeof (out as Record<string, unknown>)['ok'] !== 'boolean') {
         throw new ProgramRejectedError('vm:invalid_reducer_return')
