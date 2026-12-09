@@ -42,6 +42,7 @@ import {
   type BootResponse,
   type LogHistoryExport,
   type LogHistoryRequest,
+  type LogSessionOptions,
   encodeCheckpointBundle,
   publishCheckpointClaim,
 } from './log-session.js'
@@ -473,6 +474,8 @@ export interface OpenLogApplicationOptions {
   /** Reducer sandbox (defaults to an in-process QuickJS sandbox, with SQLite when `sqliteDriver` is given). */
   readonly sandbox?: ReducerSandbox
   readonly sqliteDriver?: QuickJsSandboxOptions['sqliteDriver']
+  /** Who this device believes about derivations (`chronolog:derive`) and whether it attests what it runs (`LogSessionOptions.modules.derive`). */
+  readonly derive?: NonNullable<LogSessionOptions['modules']>['derive']
   /** Background sync period while online (default 2 s); 0 syncs only on writes and `sync()`. */
   readonly syncIntervalMs?: number
   readonly now?: () => number
@@ -739,7 +742,7 @@ export class LogApplicationSession {
       identity: options.identity,
       host: options.host,
       domains: options.genesis.domains,
-      modules: { cas, sandbox },
+      modules: { cas, sandbox, ...(options.derive !== undefined ? { derive: options.derive } : {}) },
       store: options.store,
       ...(options.now !== undefined ? { now: options.now } : {}),
       ...(options.resolveService !== undefined ? { resolveService: options.resolveService } : {}),
