@@ -233,6 +233,44 @@ describe('topics bound on-log to pinned modules', () => {
     expect((a.session.getEngine('feed').getTopicState('other') as { index: number }[]).map(e => e.index)).toEqual([1])
   }, 120_000)
 
+  it('runs SQL chronolog_topic_query(topic, input) through the topic program in a read as in a write', async () => {
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const owner = createLogIdentity()
+    const genesis = await createLog(host, {
+      creator: owner,
+      domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['counter', 'probe'], order: 'arrival' }],
+    })
+    const a = await device(host, genesis, owner)
+    await a.session.bootFromHost()
+    const counter = `export default {
+      reduce(state, tx) { return { ok: true, state: { n: (state?.n ?? 0) + 1 } }; },
+      query(state, input) { return { echo: input, n: state?.n ?? 0 }; },
+    };`
+    // One SQL read in both methods: the write stores its answer, the read answers it again
+    const probe = `import { openDb } from 'chronolog:sqlite';
+    const ask = (input) => {
+      const row = openDb(null).query("SELECT chronolog_topic_query('counter', ?), chronolog_can('writer', ?)", [JSON.stringify(input), input.who]).rows[0];
+      return { answer: row[0] === null ? null : JSON.parse(row[0]), can: row[1] };
+    };
+    export default {
+      reduce(state, tx) { return { ok: true, state: ask(tx.payload) }; },
+      query(state, input) { return { stored: state, now: ask(input) }; },
+    };`
+    for (const [topic, source] of [['counter', counter], ['probe', probe]] as const) {
+      const module = `cas:sha256-${await a.cas.put(utf8(source), [], 'public')}`
+      expect((await a.session.bindTopic({ domain: 'app', topic, module, initialState: null })).ok).toBe(true)
+    }
+    await a.session.authorCommand({ domain: 'app', topic: 'counter', command: 'tick', input: null })
+    const input = { who: owner.publicKeyHex, page: 3, filter: ['open'] }
+    expect((await a.session.authorCommand({ domain: 'app', topic: 'probe', command: 'ask', input })).provisionalOutcome?.status).toBe('accepted')
+    const expected = { answer: { echo: input, n: 1 }, can: 1 }
+    expect(a.session.getEngine('app').getTopicState('probe')).toEqual(expected)
+    expect(await a.session.query('app', 'probe', input)).toEqual({ stored: expected, now: expected })
+    expect(await a.session.queryAtSnapshot(a.session.captureSnapshot(), 'app', 'probe', input)).toEqual({ stored: expected, now: expected })
+    await a.session.syncWithHost()
+    expect(await a.session.queryFinal('app', 'probe', input)).toMatchObject({ kind: 'final', value: { stored: expected, now: expected } })
+  }, 120_000)
+
   it('keeps offline writes across a reload and delivers them when back online', async () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity()

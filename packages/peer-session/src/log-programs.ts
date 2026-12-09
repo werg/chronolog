@@ -22,10 +22,21 @@ export interface ModuleProgram extends DomainProgram {
   query(state: unknown, input: unknown, options: ProgramQueryOptions): Promise<unknown>
 }
 
-export interface ProgramQueryOptions {
-  readonly topics: Readonly<Record<string, unknown>>
+/**
+ * What a program reads beyond its own state. A write (`reduce`, from the fold's context) and a read
+ * (`query`) hand the program the same surfaces, so `ctx.query`, `ctx.can` and SQL
+ * `chronolog_topic`, `chronolog_topic_query` and `chronolog_can` answer a read as they answer a write.
+ */
+export interface ProgramReadContext {
   readonly label: string
-  readonly authorityGrants?: Readonly<Record<string, readonly string[]>>
+  /** The topics the program may read, by name. */
+  readonly topics: Readonly<Record<string, unknown>>
+  /** The program hash each topic runs, so a nested read of a topic runs that topic's `query`. */
+  readonly topicPrograms: ReadonlyMap<string, string>
+  readonly authorityGrants?: Readonly<Record<string, readonly string[]>> | undefined
+}
+
+export interface ProgramQueryOptions extends ProgramReadContext {
   readonly maxFuel?: number
 }
 
@@ -69,8 +80,8 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
   if (binding.programHash !== bindingProgramHash(binding)) throw new Error('PROGRAM_BINDING_HASH_MISMATCH')
   const maxMemoryBytes = options.maxMemoryBytes ?? PROGRAM_MAX_MEMORY_BYTES
   const builtins = Object.keys(binding.builtins).length > 0 ? binding.builtins : DEFAULT_PROGRAM_BUILTINS
-  const topicBindings = (programs: ReadonlyMap<string, string> | undefined) => {
-    if (programs === undefined || options.bindingOf === undefined) return undefined
+  const topicBindings = (programs: ReadonlyMap<string, string>) => {
+    if (options.bindingOf === undefined) return undefined
     const out: Record<string, { module: string; export: string; config?: JsonValue }> = {}
     for (const [topic, hash] of programs) {
       const b = options.bindingOf(hash)
@@ -81,36 +92,38 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
     }
     return out
   }
-  const base = (label: string, topics: Readonly<Record<string, unknown>>) => ({
-    imports: binding.imports,
-    builtins,
-    moduleSpecifier: binding.module,
-    exportName: binding.exportName,
-    // The binding's signed config, deep-frozen as `ctx.config` (part of the program hash)
-    ...(binding.config !== undefined ? { config: binding.config as JsonValue } : {}),
-    logId: options.logId,
-    topics: topics as Readonly<Record<string, JsonValue>>,
-    executionState: null,
-    // The fold already hands a program only the topics its domain may read (`readableTopics`), so
-    // a public domain's programs read and query each other (`publicOnly` is the v2 private-log
-    // rule that public operations read `$*` topics alone)
-    publicOnly: false,
-    cas: options.cas,
-    casPartition: partitionOf(label),
-    maxMemoryBytes,
-    reportUsage: true,
-  })
+  // One invocation shape for writes and reads: only the method, its input and `tx` differ
+  const base = ({ label, topics, topicPrograms, authorityGrants }: ProgramReadContext) => {
+    const nested = topicBindings(topicPrograms)
+    return {
+      imports: binding.imports,
+      builtins,
+      moduleSpecifier: binding.module,
+      exportName: binding.exportName,
+      // The binding's signed config, deep-frozen as `ctx.config` (part of the program hash)
+      ...(binding.config !== undefined ? { config: binding.config as JsonValue } : {}),
+      logId: options.logId,
+      topics: topics as Readonly<Record<string, JsonValue>>,
+      executionState: null,
+      // The fold already hands a program only the topics its domain may read (`readableTopics`), so
+      // a public domain's programs read and query each other (`publicOnly` is the v2 private-log
+      // rule that public operations read `$*` topics alone)
+      publicOnly: false,
+      cas: options.cas,
+      casPartition: partitionOf(label),
+      maxMemoryBytes,
+      reportUsage: true,
+      ...(nested !== undefined ? { topicBindings: nested } : {}),
+      ...(authorityGrants !== undefined ? { authorityGrants } : {}),
+    }
+  }
 
   return {
     hash: binding.programHash,
     binding,
     async reduce(state, command, input, ctx) {
-      const grants = ctx.authorityGrants()
-      const nested = topicBindings(ctx.topicPrograms())
       const invocation: ReducerInvocationInput = {
-        ...base(ctx.label, ctx.readableTopics()),
-        ...(nested !== undefined ? { topicBindings: nested } : {}),
-        ...(grants !== undefined ? { authorityGrants: grants } : {}),
+        ...base({ label: ctx.label, topics: ctx.readableTopics(), topicPrograms: ctx.topicPrograms(), authorityGrants: ctx.authorityGrants() }),
         localViewReader: (d, v, k) => ctx.importLocalView(d, v, k) as JsonValue | undefined,
         method: 'reduce',
         state: (state ?? null) as JsonValue,
@@ -162,8 +175,7 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
     },
     async query(state, input, queryOptions) {
       const res = await options.sandbox.invoke({
-        ...base(queryOptions.label, queryOptions.topics),
-        ...(queryOptions.authorityGrants !== undefined ? { authorityGrants: queryOptions.authorityGrants } : {}),
+        ...base(queryOptions),
         method: 'query',
         state: (state ?? null) as JsonValue,
         payload: (input ?? null) as JsonValue,

@@ -6706,15 +6706,13 @@ export class LogSession {
       const program = hash !== undefined ? this.#modulePrograms?.get(hash)
         : latest !== undefined && latest.domain === domain && this.#modulePrograms !== null ? await this.#programFor(latest) : undefined
       if (program === undefined) return { kind: 'pending', reason: 'topic-not-bound' } as const
-      const topics: Record<string, unknown> = {}
-      for (const [t, v] of base.engine.topicStates()) topics[t] = v
+      const read = this.#programReadContext(base.engine)
       const state = hash !== undefined ? base.engine.getTopicState(topic) : structuredClone(latest!.initialState)
-      if (hash === undefined) topics[topic] = state
-      const value = await program.query(state, input, {
-        topics,
-        label: base.engine.label,
-        ...(this.#authorityView !== null ? { authorityGrants: this.#authorityView.grants(Number.MAX_SAFE_INTEGER) } : {}),
-      })
+      if (hash === undefined) {
+        read.topics[topic] = state
+        read.topicPrograms.set(topic, program.hash)
+      }
+      const value = await program.query(state, input, read)
       const cp = this.#checkpointBases.get(domain)
       const cut: FinalCut = last !== undefined
         ? { height: last.height, position: last.position, statementTimeMs: last.statementTimeMs }
@@ -7594,11 +7592,15 @@ export class LogSession {
     if (program === undefined) throw new Error(`SESSION_TOPIC_NOT_QUERYABLE:${topic}`)
     const topics: Record<string, unknown> = {}
     for (const [t, v] of captured.states) topics[t] = v === undefined ? undefined : structuredClone(v)
+    // The programs the snapshot captured, so nested reads run the programs bound at the capture
+    const topicPrograms = new Map<string, string>()
+    for (const [t, p] of captured.programs) if (p !== undefined) topicPrograms.set(t, p.hash)
     const state = captured.states.get(topic)
     return program.query(state === undefined ? undefined : structuredClone(state), input, {
       topics,
+      topicPrograms,
       label: captured.label,
-      ...(snapshot.authorityGrants !== undefined ? { authorityGrants: snapshot.authorityGrants } : {}),
+      authorityGrants: snapshot.authorityGrants,
     })
   }
 
@@ -8702,13 +8704,23 @@ export class LogSession {
     const hash = engine.getBinding(topic)
     const program = hash === undefined ? undefined : this.#modulePrograms?.get(hash)
     if (program === undefined) throw new Error(`SESSION_TOPIC_NOT_QUERYABLE:${topic}`)
+    return program.query(engine.getTopicState(topic), input, this.#programReadContext(engine))
+  }
+
+  /**
+   * What a read hands a topic's program besides its state: the domain's topics, the program each
+   * topic runs and the latest grants, the surfaces a write's fold context hands it
+   * (`ProgramReadContext`), so nested reads and SQL `chronolog_*` functions answer alike.
+   */
+  #programReadContext(engine: DomainFoldEngine): { label: string; topics: Record<string, unknown>; topicPrograms: Map<string, string>; authorityGrants: Readonly<Record<string, readonly string[]>> | undefined } {
     const topics: Record<string, unknown> = {}
     for (const [t, v] of engine.topicStates()) topics[t] = v
-    return program.query(engine.getTopicState(topic), input, {
-      topics,
+    return {
       label: engine.label,
-      ...(this.#authorityView !== null ? { authorityGrants: this.#authorityView.grants(Number.MAX_SAFE_INTEGER) } : {}),
-    })
+      topics,
+      topicPrograms: new Map(engine.topicPrograms()),
+      authorityGrants: this.#authorityView?.grants(Number.MAX_SAFE_INTEGER),
+    }
   }
 
   /** The fact id of `topic`'s last accepted write in the local state; `null` while none changed it. */

@@ -377,6 +377,11 @@ export class DomainFoldEngine {
     return this.#bindings.get(topic)
   }
 
+  /** The program hash each bound topic runs (shared map: callers must not change it), as a write's `ctx.topicPrograms()` sees it. */
+  topicPrograms(): ReadonlyMap<string, string> {
+    return this.#bindings
+  }
+
   getTopicState(topic: string): unknown {
     return this.#state.get(topic)
   }
