@@ -16,7 +16,7 @@ import type { ApplicationContent, ContentGetOptions } from './content.js'
 import type { casMirrorContentSource as casMirrorContentSourceFn } from './content-mirror.js'
 import { isPrivateContentReference, type BlobReference, type ContentPutInput, type ContentPutOptions } from './content-bytes.js'
 import type { CasMirrorClient } from './cas-mirror.js'
-import { defaultJoinRoleOf, effectiveRole, recoveryShareCount, groupAdmits, inviteAccountDigest, inviteIdOf, isProposable, proposalEndorsements, proposalIdOf, quorumApproverAccounts, signInviteRedeem, type DelegableRole, type DelegationGrant, type DelegationViewChanges, type QuorumConfig, type ProposalRegister, type GroupPolicy, type BranchPolicy, type AdmissionMode, type ApprovalScope, type AuthorityAssertion, type AuthorityRole, type InviteRegister, type JoinAttestation, type JoinRequest, type ReleaseFile, type ReleaseRegister } from './datalog-authority.js'
+import { MAX_WITHDRAW_FACTS, type GuestWritesRegister, defaultJoinRoleOf, effectiveRole, recoveryShareCount, groupAdmits, inviteAccountDigest, inviteIdOf, isProposable, proposalEndorsements, proposalIdOf, quorumApproverAccounts, signInviteRedeem, type DelegableRole, type DelegationGrant, type DelegationViewChanges, type QuorumConfig, type ProposalRegister, type GroupPolicy, type BranchPolicy, type AdmissionMode, type ApprovalScope, type AuthorityAssertion, type AuthorityRole, type InviteRegister, type JoinAttestation, type JoinRequest, type ReleaseFile, type ReleaseRegister } from './datalog-authority.js'
 import { createSessionEffects, type LogSessionEffects } from './effect-release.js'
 import { createGuardians, openRecoveryShare, rebuildRecoveryKeyring, recoveryMatchCode, sealRecoveryShare, type RecoveryGuardianSpec } from './log-recovery.js'
 import { createEffectDeliverySupervisor, deliverLogEffects, type EffectSink, type LogEffectDeliveryPass } from './effect-delivery.js'
@@ -803,7 +803,8 @@ export class LogApplicationSession {
     const record: StoredOperation = {
       domain,
       factId: authored.factId,
-      parts: authored.fact.parts.length,
+      // Its commands (a guest's credential, an evidence part, comes after them and has no outcome)
+      parts: authored.fact.parts.filter(p => p.kind !== 'assertion').length,
       authorTimeMs,
       visibility: this.genesis.domains.find(d => d.domain === domain)?.label === 'public' ? 'public' : 'encrypted',
     }
@@ -1218,6 +1219,74 @@ export class LogApplicationSession {
    */
   async setOpenRoles(roles: readonly AuthorityRole[]): Promise<void> {
     await this.#authority([{ relation: 'open_roles', roles: [...new Set(roles)].sort() }])
+  }
+
+  /** Who may write without joining (`guest_writes`), where and how much; null: nobody. */
+  guestWrites(): GuestWritesRegister | null {
+    return this.session.authority?.latest().registers.guestWrites ?? null
+  }
+
+  /**
+   * Let devices that hold no write send commands as guests, without joining (needs `admin`):
+   * `signed-in` ones (their facts carry a sign-in credential, `writeAsGuest`) or `anyone`, to
+   * `topics` (null: every topic), within `limits`. `null` stops guest writes.
+   */
+  async setGuestWrites(guestWrites: GuestWritesRegister | null): Promise<void> {
+    await this.#authority([{ relation: 'guest_writes', guestWrites }])
+  }
+
+  /**
+   * Write as a guest of this sign-in (the host's attestation for this device's key and account,
+   * as for `join`): later writes carry it while this device holds no write. `null`: write as anyone.
+   */
+  writeAsGuest(credential: { readonly accountId: string; readonly attestation: JoinAttestation } | null): void {
+    this.session.setGuestCredential(credential)
+  }
+
+  /** Banned guest keys and accounts (`account:<id>`). */
+  banned(): ReadonlySet<string> {
+    return this.session.authority?.latest().registers.banned ?? new Set()
+  }
+
+  /** Ban a guest key or an account (`accountBanSubject`) from guest writes and joining, or lift it (needs `admin`). */
+  async ban(subject: string, banned = true): Promise<void> {
+    await this.#authority([{ relation: 'ban', subject, banned }])
+  }
+
+  /**
+   * Withdraw facts (needs `admin`): they never happened. Every device folds the log again without
+   * them, an administrator's device publishes a checkpoint without them at its next sync, and the
+   * service drops their bodies and never sequences them again.
+   */
+  async withdraw(factIds: readonly string[]): Promise<void> {
+    const ids = [...new Set(factIds)].sort()
+    for (let i = 0; i < ids.length; i += MAX_WITHDRAW_FACTS) {
+      await this.#authority([{ relation: 'withdraw', factIds: ids.slice(i, i + MAX_WITHDRAW_FACTS) }])
+    }
+  }
+
+  /**
+   * Withdraw every settled fact this device holds by `subject`: a key (hex) or `account:<id>` (the
+   * account a guest's credential names). Returns the ids withdrawn. Pair with `ban` to stop more.
+   */
+  async withdrawBy(subject: string): Promise<readonly string[]> {
+    const account = subject.startsWith('account:') ? subject.slice('account:'.length) : null
+    if (account === null && !/^[0-9a-f]{64,}$/u.test(subject)) throw new Error('WITHDRAW_SUBJECT_INVALID: a key (hex) or account:<id>')
+    const ids: string[] = []
+    for (const { domain } of this.genesis.domains) {
+      let after: { height: number; position: number } | undefined
+      for (;;) {
+        const page = this.session.settledCommands(domain, { ...(after !== undefined ? { after } : {}), limit: 256 })
+        for (const c of page) {
+          if (c.withdrawn === true) continue
+          if (account !== null ? c.credentialAccount === account : c.authorHex === subject) ids.push(c.factId)
+        }
+        if (page.length < 256) break
+        after = { height: page[page.length - 1]!.height, position: page[page.length - 1]!.position }
+      }
+    }
+    if (ids.length > 0) await this.withdraw(ids)
+    return ids
   }
 
   /** The log's organization group rules: the role devices of a group's members get when they sign in. */
@@ -2110,6 +2179,9 @@ export class LogApplicationSession {
   }
 
   /** Publish checkpoints of the domains `publishEvery` facts past their last one (owner and admin devices). */
+  /** How many withdrawn facts each domain's last published checkpoint left out. */
+  readonly #checkpointedWithdrawn = new Map<string, number>()
+
   async #checkpointIfDue(): Promise<void> {
     // A Paranoid log's readers replay: nothing to publish for them
     if (this.#checkpointEvery === 0 || !this.isAdministrator() || this.approvalScope === 'every') return
@@ -2117,9 +2189,14 @@ export class LogApplicationSession {
       const tip = this.session.chainTipOf(spec.domain)
       if (tip === undefined) continue
       const last = this.#checkpointedAt.get(spec.domain) ?? this.session.checkpointBaseOf(spec.domain)?.position ?? 0
-      if (tip.to - last < this.#checkpointEvery) continue
+      // After a withdrawal at once: readers that started from a checkpoint wait for one without it
+      const withdrawn = this.session.authority?.latest().registers.withdrawn.size ?? 0
+      const withdrawnSince = withdrawn > (this.#checkpointedWithdrawn.get(spec.domain) ?? this.session.checkpointBaseOf(spec.domain)?.withdrawn ?? 0)
+      if (tip.to - last < this.#checkpointEvery && !withdrawnSince) continue
+      if (withdrawnSince && this.session.checkpointStale(spec.domain)) continue
       try {
         await this.publishCheckpoint(spec.domain)
+        this.#checkpointedWithdrawn.set(spec.domain, withdrawn)
         this.checkpointNotes.delete(spec.domain)
       } catch (err) {
         // A checkpoint is an optimization for readers: a failed one never fails the sync

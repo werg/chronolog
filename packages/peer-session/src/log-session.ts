@@ -46,6 +46,7 @@ import {
   encodeEnvelopeOuterPayload,
   encodeKernelCbor,
   verifyEnvelopeOuter,
+  isEvidenceAssertionPart,
   encodeSignedFact,
   flowRulePermitsRead,
   NegentropyReconciler,
@@ -119,6 +120,10 @@ import {
   effectiveRole,
   type AuthorityRegistersRecord,
   isBindConfig,
+  guestStanding,
+  guestLimitsOf,
+  credentialOf,
+  credentialPart,
 } from './datalog-authority.js'
 import {
   AUTHORITY_INDEX_FUNCTION,
@@ -714,6 +719,10 @@ export interface StoredLogEntry {
   /** Content-intrinsic authorTime (or 0 when hidden under Hardened Metadata). */
   readonly authorTime: number
   readonly statementHeight: number
+  /**
+   * The fact, public or sealed. Neither: the log withdrew it (`withdraw`) and the service dropped
+   * its body; its position, id, label and author time stay, so its statement's delta still verifies.
+   */
   readonly publicFact?: SignedFact
   readonly encryptedEnvelope?: EncryptedFactEnvelope
 }
@@ -965,6 +974,9 @@ const LogStoreKeys = {
   staging: (logId: string) => `log/${logId}/staging`,
   /** A log being restored from a replica's history (`beginRestore`), until `completeRestore`. */
   restoring: (logId: string) => `log/${logId}/restoring`,
+  /** Restored entries without a body (withdrawn facts'), checked against the authority at `completeRestore`. */
+  restoredWithdrawn: (logId: string, factId: string) => `log/${logId}/rw/${factId}`,
+  restoredWithdrawns: (logId: string) => `log/${logId}/rw/`,
   seq: 'service/seq',
 } as const
 
@@ -1147,7 +1159,9 @@ function entryFactId(e: Pick<StoredLogEntry, 'publicFact' | 'encryptedEnvelope'>
 function restoredEntryProblem(genesis: DomainLogGenesis, spec: DomainSpec, e: StoredLogEntry, position: number): string | null {
   if (e.position !== position) return 'position'
   if (e.domain !== spec.domain || e.label !== spec.label) return 'domain'
-  if ((e.publicFact === undefined) === (e.encryptedEnvelope === undefined)) return 'body'
+  if (e.publicFact !== undefined && e.encryptedEnvelope !== undefined) return 'body'
+  // A withdrawn fact's entry, its body dropped: the restore checks the log withdrew it (`completeRestore`)
+  if (e.publicFact === undefined && e.encryptedEnvelope === undefined) return spec.domain === AUTHORITY_DOMAIN ? 'body' : null
   if (e.factId !== entryFactId(e)) return 'fact_id'
   if (e.publicFact !== undefined) {
     const f = e.publicFact
@@ -1281,6 +1295,11 @@ export interface LogCheckpointHeader {
   readonly state: DomainFoldState
   /** Hashes of the content nodes the bundle carries (the state's `cas:` references and their links). */
   readonly nodes: readonly string[]
+  /**
+   * How many facts the log had withdrawn (`withdraw`) when this state was folded without them: a
+   * reader whose log withdrew more since takes a later checkpoint. Absent: none.
+   */
+  readonly withdrawn?: number
 }
 
 /** A checkpoint ready to publish: the header, its root (what a claim signs) and the content it names. */
@@ -1296,6 +1315,8 @@ export interface LogCheckpointBase {
   readonly position: number
   readonly authorityHeight: number
   readonly state: DomainFoldState
+  /** The header's `withdrawn`: how many withdrawn facts the state leaves out. */
+  readonly withdrawn?: number
 }
 
 /**
@@ -1488,6 +1509,8 @@ export class LogService {
    */
   /** Logs the current run read or changed. */
   readonly #touched = new Set<string>()
+  /** Guests' writes in the current window, by log (`#countGuestWrite`). */
+  readonly #guestWindows = new Map<string, { bucket: number; windowMs: number; counts: Map<string, number> }>()
 
   #run<T>(fn: () => Promise<T> | T): Promise<T> {
     const next = this.#queue.then(async () => {
@@ -1838,6 +1861,17 @@ export class LogService {
     const idx = await this.#get<{ readonly position: number }>(LogStoreKeys.fact(log.genesis.logId, domain, factId))
     if (idx === null) return null
     return this.#get<StoredLogEntry>(LogStoreKeys.entry(log.genesis.logId, domain, idx.position))
+  }
+
+  /** Drop a withdrawn fact's body wherever the log settled it (garbage collection of `withdraw`). */
+  async #dropWithdrawnBody(log: HostLogState, factId: string): Promise<void> {
+    for (const domain of log.domains.keys()) {
+      if (domain === AUTHORITY_DOMAIN) continue
+      const entry = await this.#entryByFactId(log, domain, factId)
+      if (entry === null || (entry.publicFact === undefined && entry.encryptedEnvelope === undefined)) continue
+      const { publicFact: _f, encryptedEnvelope: _e, ...kept } = entry
+      this.#put(LogStoreKeys.entry(log.genesis.logId, domain, entry.position), kept)
+    }
   }
 
   async #appendEntry(logId: string, entry: StoredLogEntry): Promise<void> {
@@ -2378,6 +2412,10 @@ export class LogService {
     const before = log.authority
     log.authority = res.registers
     log.authorityEval = res.evaluation
+    // Withdrawn facts never happened: their bodies go, their entries stay for the statements' proofs
+    if (res.registers.withdrawn.size > before.withdrawn.size) {
+      for (const factId of res.registers.withdrawn) if (!before.withdrawn.has(factId)) await this.#dropWithdrawnBody(log, factId)
+    }
     // A removed device loses its notice subscriptions
     for (const [subId, sub] of [...log.subscriptions.entries()]) {
       if (res.registers.revoked.has(sub.subscriberHex) && !before.revoked.has(sub.subscriberHex)) {
@@ -2667,6 +2705,50 @@ export class LogService {
     return admitted.map(a => ('pendingIndex' in a ? { ok: true as const, entry: entries[a.pendingIndex]!, statement } : a))
   }
 
+  /**
+   * A fact's guest standing (`guestStanding`) under the latest authority: every command part's
+   * topic open to guests, and nothing else in it (no upgrade, no authority assertion but its credential).
+   */
+  #guestOf(log: HostLogState, fact: SignedFact): { readonly account: string | null } | undefined {
+    if (log.authority.guestWrites === null) return undefined
+    const genesis = authorityGenesisOf(log.genesis, log.chain)
+    let standing: { readonly account: string | null } | undefined
+    for (const part of fact.parts) {
+      if (part.kind === 'assertion') { if (part.relation !== 'credential') return undefined; continue }
+      if (part.kind !== 'command') return undefined
+      standing = guestStanding(genesis, log.authority, fact, part.topic, this.#tick(log))
+      if (standing === undefined) return undefined
+    }
+    return standing
+  }
+
+  /**
+   * Count a guest's write against the log's guest limits (`guest_writes.limits`): its size, and how
+   * many facts its key, its account and all guests together sent in this window. Kept in memory: a
+   * restarted service starts the window over.
+   */
+  #countGuestWrite(log: HostLogState, fact: SignedFact, keyHex: string, guest: { readonly account: string | null }, nowMs: number): SubmitEntryResult | null {
+    const limits = guestLimitsOf(log.authority.guestWrites!)
+    if (encodeSignedFact(fact).byteLength > limits.maxFactBytes) {
+      return { ok: false, code: 'UNAUTHORIZED', reason: `GUEST_FACT_TOO_LARGE: a guest's fact is at most ${limits.maxFactBytes} bytes` }
+    }
+    const bucket = Math.floor(nowMs / limits.windowMs)
+    let w = this.#guestWindows.get(log.genesis.logId)
+    if (w === undefined || w.bucket !== bucket || w.windowMs !== limits.windowMs) {
+      w = { bucket, windowMs: limits.windowMs, counts: new Map() }
+      this.#guestWindows.set(log.genesis.logId, w)
+    }
+    const counted: [string, number][] = [['log', limits.perLog], [`key:${keyHex}`, limits.perKey]]
+    if (guest.account !== null) counted.push([`account:${guest.account}`, limits.perAccount])
+    for (const [who, max] of counted) {
+      if ((w.counts.get(who) ?? 0) >= max) {
+        return { ok: false, code: 'INGRESS_RATE_LIMITED', principalHex: who === 'log' ? 'guests' : who, bucket: BigInt(bucket), expiredTuples: 0 }
+      }
+    }
+    for (const [who] of counted) w.counts.set(who, (w.counts.get(who) ?? 0) + 1)
+    return null
+  }
+
   /** Check one fact for a batch: a refusal, an entry already sequenced, or one to sequence now. */
   async #admitEntry(
     log: HostLogState,
@@ -2755,11 +2837,20 @@ export class LogService {
       return { ok: false, code: 'UNAUTHORIZED', reason: `Domain ${params.domain} holds label ${dom.spec.label}, not ${label}` }
     }
 
-    // Named senders need write; a hidden sender proved key-holding with the epoch mailbox tag.
+    // A withdrawn fact is never sequenced again
+    if (log.authority.withdrawn.size > 0 && log.authority.withdrawn.has(factId)) {
+      return { ok: false, code: 'UNAUTHORIZED', reason: 'FACT_WITHDRAWN: a moderator withdrew this fact' }
+    }
+
+    // Named senders need write; a hidden sender proved key-holding with the epoch mailbox tag. A
+    // sender without write may write as a guest (`guest_writes`): replicas decide that from the fact
+    // itself, the service checks first and counts guests against the log's guest limits.
+    let guest: { readonly account: string | null } | undefined
     if (senderHex !== 'anonymous') {
       if (this.#isSuspended(log, senderHex)) return { ok: false, code: 'PRINCIPAL_SUSPENDED', reason: `Principal ${senderHex.slice(0, 12)} is suspended on this service` }
       if (!authorityAllows(log.authorityEval, senderHex, 'write', logId)) {
-        return { ok: false, code: 'UNAUTHORIZED', reason: `Principal ${senderHex.slice(0, 12)} lacks write capability` }
+        guest = params.publicFact !== undefined ? this.#guestOf(log, params.publicFact) : undefined
+        if (guest === undefined) return { ok: false, code: 'UNAUTHORIZED', reason: `Principal ${senderHex.slice(0, 12)} lacks write capability` }
       }
     }
 
@@ -2772,6 +2863,11 @@ export class LogService {
     }
 
     const nowMs = this.#tick(log)
+
+    if (guest !== undefined) {
+      const refused = this.#countGuestWrite(log, params.publicFact!, senderHex, guest, nowMs)
+      if (refused !== null) return refused
+    }
 
     // Datalog tumbling ingress rate window (`FUEL_AND_NOTIFICATIONS_RULES`, §5.1). A hidden sender is
     // rated as its epoch pseudonym, under the same per-member limit, without the service learning who it is.
@@ -4053,6 +4149,7 @@ export class LogService {
         for (const [i, e] of covered.entries()) {
           const problem = restoredEntryProblem(genesis, spec, e, st.from + i)
           if (problem !== null) throw new Error(`RESTORE_ENTRY_INVALID:${at}:${e.position}:${problem}`)
+          if (e.publicFact === undefined && e.encryptedEnvelope === undefined) this.#put(LogStoreKeys.restoredWithdrawn(logId, e.factId), 1)
           entries.push({
             position: e.position,
             domain,
@@ -4191,6 +4288,14 @@ export class LogService {
       if (log === null) throw new Error('RESTORE_INCOMPLETE')
       const authTip = log.domains.get(AUTHORITY_DOMAIN)!.tip!
       if (log.authorityRoot !== authTip.context?.['authorityRoot']) throw new Error('RESTORE_AUTHORITY_MISMATCH: the registers do not rebuild the latest authority root')
+      // An entry restored without its body is one the log withdrew, and none other
+      for (const e of await this.#scan(LogStoreKeys.restoredWithdrawns(logId))) {
+        const factId = e.key.slice(LogStoreKeys.restoredWithdrawns(logId).length)
+        if (!log.authority.withdrawn.has(factId)) throw new Error(`RESTORE_ENTRY_INVALID: ${factId} has no body and the log did not withdraw it`)
+        this.#del(e.key)
+      }
+      // A replica's history may still hold a withdrawn fact's body: the restored service does not
+      for (const factId of log.authority.withdrawn) await this.#dropWithdrawnBody(log, factId)
       if (!authorityAllows(log.authorityEval, signerHex, 'admin', logId)) {
         throw new Error('RESTORE_UNAUTHORIZED: only an admin of the restored log opens it')
       }
@@ -5419,6 +5524,13 @@ export interface SettledCommand {
   readonly authorHex: string
   readonly authorTimeMs: number | null
   readonly statementTimeMs: number
+  /**
+   * The account a guest write's sign-in credential names, as the fact carries it (whether it held is
+   * the fold's call: see the parts' outcomes). Absent on a fact without one.
+   */
+  readonly credentialAccount?: string
+  /** The log withdrew it (`withdraw`): it never happened, and no part folds. */
+  readonly withdrawn?: true
   readonly parts: readonly {
     readonly kind: string
     readonly topic: string
@@ -5636,6 +5748,8 @@ export class LogSession {
       this.#ensureAuthorityView(genesis).ingest(loaded.authority)
       this.#authorityCursor = loaded.authorityCursor
     }
+    const withdrawnNow = this.#authorityView?.latest().registers.withdrawn.size ?? 0
+    for (const [domain, base] of this.#checkpointBases) if ((base.withdrawn ?? 0) < withdrawnNow) this.#checkpointStale.add(domain)
     for (const [domain, facts] of loaded.facts) {
       const known = this.#knownFacts.get(domain)
       if (known === undefined) continue
@@ -5844,6 +5958,7 @@ export class LogSession {
     const rec = history[i]!
     const engine = this.#settledEngines.get(domain)
     const folded = engine === undefined ? 0 : engine.applied
+    const credential = credentialOf(rec.fact)
     return {
       domain,
       height: rec.height,
@@ -5852,12 +5967,16 @@ export class LogSession {
       authorHex: bytesToHex(rec.fact.author),
       authorTimeMs: rec.fact.authorTime,
       statementTimeMs: rec.statementTimeMs,
-      parts: rec.fact.parts.map((part, partIndex) => {
+      ...(credential !== null ? { credentialAccount: credential.accountId } : {}),
+      ...(this.#authorityView?.withdrawn(rec.factId, Number.MAX_SAFE_INTEGER) === true ? { withdrawn: true as const } : {}),
+      // Evidence (a guest's credential) is no part of what the fact asks
+      parts: rec.fact.parts.flatMap((part, partIndex) => {
+        if (isEvidenceAssertionPart(part)) return []
         const outcome = i < folded ? engine!.engine.getOutcome(rec.factId, partIndex) : undefined
         const settled = outcome === undefined ? {} : { outcome: outcome.status, ...(outcome.reason !== undefined ? { reason: outcome.reason } : {}) }
-        return part.kind === 'command'
+        return [part.kind === 'command'
           ? { kind: 'command' as const, topic: part.topic, command: part.command, input: part.input, ...settled }
-          : { kind: part.kind, topic: (part as { topic?: string }).topic ?? '', ...settled }
+          : { kind: part.kind, topic: (part as { topic?: string }).topic ?? '', ...settled }]
       }),
     }
   }
@@ -6138,7 +6257,8 @@ export class LogSession {
       }
       if (ingested === 'new') newCount += 1
       // The history keeps a public fact by reference to the fact kept; an envelope whole
-      if (entry.encryptedEnvelope !== undefined) kept.push({ entry, byReference: false })
+      // A withdrawn fact's entry is kept as it came, without a body: a restore needs its place
+      if (entry.encryptedEnvelope !== undefined || ingested === 'withdrawn') kept.push({ entry, byReference: false })
       else if (ingested !== 'invalid') kept.push({ entry, byReference: true })
       touched = true
       reached = entry.position
@@ -6320,6 +6440,7 @@ export class LogSession {
   async #pullAuthorityNow(): Promise<number> {
     if (!this.host) return 0
     const view = this.#ensureAuthorityView(await this.#logGenesis())
+    const withdrawnBefore = view.latest().registers.withdrawn.size
     let added = 0
     let retried = false
     // Along the authority's verified statement chain, as every domain's (`#walkChain`)
@@ -6363,7 +6484,36 @@ export class LogSession {
       }
     }
     if (added > 0) await this.#applyNewBindings()
+    if (view.latest().registers.withdrawn.size > withdrawnBefore) await this.#foldWithoutWithdrawn()
     return added
+  }
+
+  /**
+   * The log withdrew more facts: a withdrawn fact folds as if it was never sent, wherever it stands
+   * in history. A domain whose history this device holds is folded again from its base without them;
+   * one whose checkpoint base predates the withdrawal (`withdrawn` in its header) waits for an
+   * administrator's checkpoint that leaves them out (`checkpointStale`).
+   */
+  async #foldWithoutWithdrawn(): Promise<void> {
+    const withdrawn = this.#authorityView!.latest().registers.withdrawn
+    for (const domain of this.#domainSpecs.keys()) {
+      const settled = this.#settledHistory.get(domain) ?? []
+      const known = this.#knownFacts.get(domain)
+      const touched = settled.some(r => withdrawn.has(r.factId)) || [...(known?.keys() ?? [])].some(id => withdrawn.has(id))
+      const base = this.#checkpointBases.get(domain)
+      if (base !== undefined && (base.withdrawn ?? 0) < withdrawn.size) this.#checkpointStale.add(domain)
+      if (!touched) continue
+      this.#settledEngines.delete(domain)
+      await this.#rebuildDomainEngine(domain)
+    }
+  }
+
+  /** Domains whose checkpoint base was made before the log's latest withdrawal (`#foldWithoutWithdrawn`). */
+  readonly #checkpointStale = new Set<string>()
+
+  /** Whether `domain` started from a checkpoint that still holds facts the log withdrew since. */
+  checkpointStale(domain: string): boolean {
+    return this.#checkpointStale.has(domain)
   }
 
   /** Bind topics the authority bound since: their programs and initial states are readable at once. */
@@ -6482,9 +6632,9 @@ export class LogSession {
   readonly #checkpointBases = new Map<string, LogCheckpointBase>()
 
   /** Where a domain's settled fold starts: its checkpoint, if it booted from one. */
-  checkpointBaseOf(domain: string): { readonly height: number; readonly position: number } | undefined {
+  checkpointBaseOf(domain: string): { readonly height: number; readonly position: number; readonly withdrawn: number } | undefined {
     const b = this.#checkpointBases.get(domain)
-    return b === undefined ? undefined : { height: b.height, position: b.position }
+    return b === undefined ? undefined : { height: b.height, position: b.position, withdrawn: b.withdrawn ?? 0 }
   }
 
   /**
@@ -6505,6 +6655,9 @@ export class LogSession {
       if ((this.#cursors.get(domain) ?? 0) !== tip.to) return null
       const authorityHeight = tip.statement.links.authorityHeight
       if (this.#authorityView!.height < authorityHeight || this.#authorityView!.baseHeight > authorityHeight) return null
+      // A state still holding facts withdrawn since its own base is not one to hand on
+      if (this.#checkpointStale.has(domain)) return null
+      const withdrawn = this.#authorityView!.latest().registers.withdrawn.size
       const authority = this.#authorityView!.at(authorityHeight)
       const state = base.engine.exportState()
       const nodes = await this.#contentClosure(state)
@@ -6518,6 +6671,7 @@ export class LogSession {
         authority: { height: authority.height, registers: authority.registers.toRecord() },
         state,
         nodes: nodes.map(n => n.hash),
+        ...(withdrawn > 0 ? { withdrawn } : {}),
       }
       return { header, stateRoot: checkpointStateRoot(header), nodes }
     })
@@ -6631,7 +6785,10 @@ export class LogSession {
       }
       const cas = this.#modulePrograms?.options.cas
       if (cas !== undefined && a.nodes.length > 0) await cas.putManyVerified(a.nodes.map(n => ({ hash: n.hash, bytes: n.encoded, partition: n.partition })))
-      const base: LogCheckpointBase = { height: header.height, position: header.position, authorityHeight: header.authority.height, state: header.state }
+      const base: LogCheckpointBase = { height: header.height, position: header.position, authorityHeight: header.authority.height, state: header.state, ...(header.withdrawn !== undefined ? { withdrawn: header.withdrawn } : {}) }
+      // Made before the log's latest withdrawals: usable, until an administrator's later one
+      if ((header.withdrawn ?? 0) < (this.#authorityView?.latest().registers.withdrawn.size ?? 0)) this.#checkpointStale.add(header.domain)
+      else this.#checkpointStale.delete(header.domain)
       this.#checkpointBases.set(header.domain, base)
       this.#store?.putDomainBase(header.domain, base)
       this.#settledEngines.delete(header.domain)
@@ -7359,8 +7516,11 @@ export class LogSession {
       const covered = byHeight.get(st.height)
       if (covered === undefined || st.domain !== domain || !statementInChain(chain, st)) continue
       if (covered.length !== st.to - st.from + 1 || covered.some(e => e.position < st.from || e.position > st.to || e.domain !== domain)) continue
-      // Every id the statement commits to must be the one this device derives from the entry
-      if (covered.some(e => e.factId !== entryFactId(e))) continue
+      // Every id the statement commits to must be the one this device derives from the entry; an
+      // entry without its body only for a fact the log withdrew (its id is all the delta needs)
+      const withdrawnBody = (e: StoredLogEntry) => e.publicFact === undefined && e.encryptedEnvelope === undefined
+        && domain !== AUTHORITY_DOMAIN && this.#authorityView?.withdrawn(e.factId, Number.MAX_SAFE_INTEGER) === true
+      if (covered.some(e => e.factId !== entryFactId(e) && !withdrawnBody(e))) continue
       const root = await buildProllyTree(scratch, covered.map(deltaEntryOf), { keyMode: 'hash-keyed', domain: `delta:${domain}` })
       if (root === st.delta) out.set(st.height, st)
     }
@@ -7462,6 +7622,16 @@ export class LogSession {
     return this.#authorityView?.can(this.identity.publicKeyHex, action, this.logId, Number.MAX_SAFE_INTEGER) ?? false
   }
 
+  #guestCredential: { readonly accountId: string; readonly attestation: JoinAttestation } | null = null
+
+  /**
+   * Write as a guest under this sign-in (`guest_writes` of `signed-in`): facts this device writes
+   * while it holds no write carry the credential (`credentialPart`). `null` writes as anyone.
+   */
+  setGuestCredential(credential: { readonly accountId: string; readonly attestation: JoinAttestation } | null): void {
+    this.#guestCredential = credential
+  }
+
   #makeAuthorityOracle(foreignImports?: Readonly<Record<string, ForeignImportCutRef>>): AuthorityOracle {
     return {
       can: (principalHex, action, resource, position) => {
@@ -7477,7 +7647,12 @@ export class LogSession {
       },
       isSealed: (capability, resource, position) =>
         this.#authorityView !== null && this.#authorityView.isSealed(capability, resource, position),
-      ...(this.#authorityView !== null ? { grants: (position: number) => this.#authorityView!.grants(position) } : {}),
+      ...(this.#authorityView !== null ? {
+        grants: (position: number) => this.#authorityView!.grants(position),
+        guest: (fact: SignedFact, topic: string, position: number, timeMs: number) => this.#authorityView!.guest(fact, topic, position, timeMs),
+        // A withdrawn fact never happened: the latest withdrawals apply wherever it stands
+        withdrawn: (factId: string) => this.#authorityView!.withdrawn(factId, Number.MAX_SAFE_INTEGER),
+      } : {}),
       fuelBudget: () => ({ mode: 'metered', max: 1_000_000 }),
     }
   }
@@ -7520,12 +7695,17 @@ export class LogSession {
         ? undefined
         : (params.authoredEpoch ?? this.getGroupKey(spec.label)?.epoch ?? 1)
 
+    // A device that holds no write here writes as a guest (`guest_writes`): to this log only, with
+    // its sign-in credential when it has one (`writeAsGuest`)
+    const asGuest = spec.label === 'public' && this.#authorityView !== null && !this.#authorityAllowsMe('write') &&
+      this.#authorityView.latest().registers.guestWrites !== null
+    const credential = asGuest && this.#guestCredential !== null ? [credentialPart(this.#guestCredential.accountId, this.#guestCredential.attestation)] : []
     const fact = signFact(
       {
         v: 1,
         author: this.identity.publicKey,
         authorTime: nowMs,
-        target: params.target ?? { kind: 'log', logId: this.logId },
+        target: asGuest ? { kind: 'log', logId: this.logId } : (params.target ?? { kind: 'log', logId: this.logId }),
         label: spec.label,
         ...(currentEpoch !== undefined ? { epoch: currentEpoch } : {}),
         parts: [
@@ -7539,6 +7719,7 @@ export class LogSession {
           },
           // Further commands in the same domain commit with the first, or not at all
           ...(params.more ?? []).map(m => ({ kind: 'command' as const, topic: m.topic, command: m.command, input: m.input })),
+          ...credential,
         ],
         ...(params.crossLinks !== undefined ? { crossLinks: params.crossLinks } : {}),
         nonce: globalThis.crypto.getRandomValues(new Uint8Array(12)),
@@ -7923,9 +8104,15 @@ export class LogSession {
     entry: StoredLogEntry,
     statement?: DomainSettlementStatement,
     deferRebuild = false,
-  ): Promise<'new' | 'known' | 'locked' | 'invalid'> {
+  ): Promise<'new' | 'known' | 'locked' | 'invalid' | 'withdrawn'> {
     const known = this.#knownFacts.get(domain)!
     let fact: SignedFact | null = null
+    if (entry.publicFact === undefined && entry.encryptedEnvelope === undefined) {
+      // A withdrawn fact's entry, its body dropped: nothing to fold. A body missing otherwise is the service's fault
+      if (this.#authorityView?.withdrawn(entry.factId, Number.MAX_SAFE_INTEGER) === true) return 'withdrawn'
+      this.#noteInvalidEntry(domain, entry, 'ENTRY_BODY_MISSING: the log did not withdraw this fact')
+      return 'invalid'
+    }
     if (entry.publicFact !== undefined) {
       if (!targetMatchesLog(entry.publicFact.target, this.#genesis ?? { logId: this.logId }) || !verifySignedFact(entry.publicFact)) return 'invalid'
       fact = entry.publicFact

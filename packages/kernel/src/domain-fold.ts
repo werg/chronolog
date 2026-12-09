@@ -91,6 +91,8 @@ export interface DomainFoldContext {
   /** The program hash each topic of this domain runs, for nested reads of other topics. */
   topicPrograms(): ReadonlyMap<string, string>
   can(action: string, resource: string, principalHex?: string): boolean
+  /** Present when the author wrote as a guest (`guest_writes`): it holds no role on the log. */
+  readonly guest?: GuestStanding
   readTopic(topic: string): unknown
   importLocalView(domain: string, viewName: string, key: string): unknown
 }
@@ -122,6 +124,19 @@ export interface AuthorityOracle {
   ): { readonly mode: 'metered'; readonly max: number } | { readonly mode: 'unmetered' }
   /** Each principal's capabilities at `position`, as data for sandboxed programs (`ctx.can`). */
   grants?(position: number): Readonly<Record<string, readonly string[]>>
+  /**
+   * Whether `fact`'s author, holding no `write` itself, may still write a command to `topic` as a
+   * guest at `position` (the log's `guest_writes`): its sign-in account when its fact carries a valid
+   * credential, `null` when the log takes anyone's writes. `undefined`: no guest write.
+   */
+  guest?(fact: SignedFact, topic: string, position: number, timeMs: number): GuestStanding | undefined
+  /** Whether a moderator withdrew fact `factId` (`withdraw`) as of `position`: replicas fold it as if never sent. */
+  withdrawn?(factId: string, position: number): boolean
+}
+
+/** A guest writer's standing: the account its credential names, or `null` (anyone's write). */
+export interface GuestStanding {
+  readonly account: string | null
 }
 
 export type ForkScope = 'log' | { readonly domain: string } | { readonly topic: string }
@@ -457,6 +472,8 @@ export class DomainFoldEngine {
       }
 
       const factId = computeFactId(fact)
+      // A withdrawn fact folds as if it was never sent: no outcome, no state
+      if (params.authority.withdrawn?.(factId, params.authorityPosition) === true) continue
       const intentId = computeIntentId(fact)
       let authorHex: string
       if (fact.author === lastAuthor) {
@@ -535,8 +552,11 @@ export class DomainFoldEngine {
         }
 
         // Every replica checks the writer against the log's authority at the fact's position: a
-        // sequencer (which cannot read an encrypted fact's inner author) is never what decides
-        if (part.kind === 'command' && !params.authority.can(authorHex, 'write', part.topic, params.authorityPosition)) {
+        // sequencer (which cannot read an encrypted fact's inner author) is never what decides. A
+        // guest (`guest_writes`) writes commands only: never an upgrade, never a binding
+        const writer = part.kind !== 'command' || params.authority.can(authorHex, 'write', part.topic, params.authorityPosition)
+        const guest = writer ? undefined : params.authority.guest?.(fact, part.topic, params.authorityPosition, effectiveTimeMs)
+        if (!writer && guest === undefined) {
           stagedOutcomes.push({
             factId,
             partIndex,
@@ -613,6 +633,7 @@ export class DomainFoldEngine {
           },
           can: (action, resource, pHex) =>
             params.authority.can(pHex ?? authorHex, action, resource, params.authorityPosition),
+          ...(guest !== undefined ? { guest } : {}),
           readTopic: targetTopic => {
             if (this.topics.has(targetTopic)) return cloneTopicState(getStagedState(targetTopic))
             // Flow rule + domain isolation (§3.3, §3.4):

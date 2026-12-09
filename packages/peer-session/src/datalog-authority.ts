@@ -124,6 +124,45 @@ export interface JoinAttestationBody {
   readonly groups?: readonly string[]
 }
 
+/** Who may write without joining (`guest_writes`), where, and how much. */
+export interface GuestWritesRegister {
+  /** `signed-in`: facts carrying a sign-in credential for their key; `anyone`: any key. */
+  readonly who: 'signed-in' | 'anyone'
+  /** Topics guests may write; null: every topic. */
+  readonly topics: readonly string[] | null
+  /** Service-enforced intake limits (the sequencer refuses past them); absent fields take defaults. */
+  readonly limits?: GuestLimits
+}
+
+/** How much guests may write per `windowMs` (counted by the sequencer, `INGRESS_RATE_LIMITED`). */
+export interface GuestLimits {
+  readonly windowMs?: number
+  /** Facts per guest key. */
+  readonly perKey?: number
+  /** Facts per signed-in account, over all its keys. */
+  readonly perAccount?: number
+  /** Facts by all guests of the log together. */
+  readonly perLog?: number
+  /** Largest guest fact, in encoded bytes. */
+  readonly maxFactBytes?: number
+}
+
+export const DEFAULT_GUEST_LIMITS: Required<GuestLimits> = Object.freeze({
+  windowMs: 60_000,
+  perKey: 30,
+  perAccount: 60,
+  perLog: 600,
+  maxFactBytes: 64 * 1024,
+})
+
+/** Most fact ids one `withdraw` names. */
+export const MAX_WITHDRAW_FACTS = 256
+/** Most topics a `guest_writes` names. */
+export const MAX_GUEST_TOPICS = 256
+
+/** The ban subject of an account. */
+export const accountBanSubject = (accountId: string): string => `account:${accountId}`
+
 /** A join attestation as a device carries it to the log (`LogService.issueJoinAttestation`). */
 export interface JoinAttestation {
   readonly issuerHex: string
@@ -159,6 +198,69 @@ function joinAttestationMessage(body: JoinAttestationBody): Uint8Array {
   out.set(JOIN_ATTESTATION_DOMAIN, 0)
   out.set(encoded, JOIN_ATTESTATION_DOMAIN.length)
   return out
+}
+
+/**
+ * A guest's sign-in credential, carried in each fact it writes as a `credential` evidence part: a
+ * join attestation for its key and this log (`LogService.issueJoinAttestation`), which never makes
+ * it a member. Evidence, so the fact's intent id is the same with or without it.
+ */
+export function credentialPart(accountId: string, attestation: JoinAttestation): FactPart {
+  return {
+    kind: 'assertion',
+    relation: 'credential',
+    tuple: [accountId, attestation.issuerHex, attestation.issuedAtMs, attestation.expiresAtMs, attestation.signatureHex, (attestation.groups ?? []).join(',')],
+  }
+}
+
+/** The credential a fact carries (`credentialPart`), unverified; null when it carries none (or two). */
+export function credentialOf(fact: Pick<SignedFact, 'parts'>): ({ readonly accountId: string } & JoinAttestation) | null {
+  const parts = fact.parts.filter(p => p.kind === 'assertion' && p.relation === 'credential')
+  if (parts.length !== 1) return null
+  const t = (parts[0] as { readonly tuple: readonly unknown[] }).tuple
+  if (t.length !== 6 || !isStr(t[0]) || !isStr(t[1]) || !isInt(t[2]) || !isInt(t[3]) || !isStr(t[4]) || typeof t[5] !== 'string') return null
+  const groups = t[5] === '' ? [] : t[5].split(',')
+  if (!validOrgGroups(groups)) return null
+  return { accountId: t[0], issuerHex: t[1], issuedAtMs: t[2], expiresAtMs: t[3], signatureHex: t[4], ...(groups.length > 0 ? { groups } : {}) }
+}
+
+// A guest writes many facts under one credential: its signature is checked once (bounded)
+const VERIFIED_CREDENTIALS = new Map<string, boolean>()
+function credentialVerifies(genesis: Pick<AuthorityGenesis, 'logId' | 'trustedIssuers'>, authorHex: string, c: { readonly accountId: string } & JoinAttestation): boolean {
+  if (!genesis.trustedIssuers.includes(c.issuerHex)) return false
+  // Keyed by everything the signature covers (and the issuer): a credential is valid only as signed
+  const key = bytesToHex(sha256Sync(encodeKernelCbor([genesis.logId, authorHex, c.accountId, c.issuerHex, c.issuedAtMs, c.expiresAtMs, c.groups ?? [], c.signatureHex])))
+  let ok = VERIFIED_CREDENTIALS.get(key)
+  if (ok === undefined) {
+    ok = verifyJoinAttestation(c.issuerHex, { logId: genesis.logId, deviceHex: authorHex, accountId: c.accountId, issuedAtMs: c.issuedAtMs, expiresAtMs: c.expiresAtMs, groups: c.groups ?? [] }, c.signatureHex)
+    if (VERIFIED_CREDENTIALS.size >= 4096) VERIFIED_CREDENTIALS.delete(VERIFIED_CREDENTIALS.keys().next().value!)
+    VERIFIED_CREDENTIALS.set(key, ok)
+  }
+  return ok
+}
+
+/**
+ * Whether `fact`'s author may write a command to `topic` as a guest under `regs` (`guest_writes`),
+ * at authority time `timeMs`: the account its credential names, `null` for anyone's write, or
+ * `undefined` when it may not. Replicas decide this from the fact itself; the sequencer only checks first.
+ */
+export function guestStanding(
+  genesis: Pick<AuthorityGenesis, 'logId' | 'trustedIssuers'>,
+  regs: Pick<AuthorityRegisters, 'guestWrites' | 'banned'>,
+  fact: Pick<SignedFact, 'author' | 'parts' | 'target'>,
+  topic: string,
+  timeMs: number,
+): { readonly account: string | null } | undefined {
+  const g = regs.guestWrites
+  if (g === null || (g.topics !== null && !g.topics.includes(topic))) return undefined
+  if (fact.target.kind !== 'log' || fact.target.logId !== genesis.logId) return undefined
+  const authorHex = bytesToHex(fact.author)
+  if (regs.banned.has(authorHex)) return undefined
+  const c = credentialOf(fact)
+  if (c !== null && timeMs >= c.issuedAtMs && timeMs <= c.expiresAtMs && credentialVerifies(genesis, authorHex, c)) {
+    return regs.banned.has(accountBanSubject(c.accountId)) ? undefined : { account: c.accountId }
+  }
+  return g.who === 'anyone' ? { account: null } : undefined
 }
 
 const INVITE_REDEEM_DOMAIN = new TextEncoder().encode('chronolog/invite-redeem/v1\0')
@@ -229,6 +331,24 @@ export type AuthorityAssertion =
    * device that joined openly holds its role only while that role stays open.
    */
   | { readonly relation: 'open_roles'; readonly roles: readonly AuthorityRole[] }
+  /**
+   * Writes without joining (needs `admin`): a device that holds no `write` may still send commands
+   * to `topics` (null: every topic) as a guest, `signed-in` when its fact carries a credential (a
+   * join attestation for its key, `credential` evidence part), `anyone` without one. `null` stops
+   * them. Guests never bind, upgrade or assert authority, and folds tell them apart (`ctx.guest`).
+   */
+  | { readonly relation: 'guest_writes'; readonly guestWrites: GuestWritesRegister | null }
+  /**
+   * Stop a guest key or an account (`account:<id>`) from writing as a guest or joining (needs
+   * `admin`), or lift the ban (`banned: false`). Members leave with `revoke_device`.
+   */
+  | { readonly relation: 'ban'; readonly subject: string; readonly banned: boolean }
+  /**
+   * Withdraw facts (needs `admin`): replicas fold them as if never sent, the service stops serving
+   * and keeping them, and they are never sequenced again. State they changed already is restored
+   * by an administrator's checkpoint that leaves them out (`rebase`).
+   */
+  | { readonly relation: 'withdraw'; readonly factIds: readonly string[] }
   /**
    * The role devices of accounts in organization group `group` get when they join with an
    * attestation naming the group (needs `admin`; `admin` and `owner` are never given this way).
@@ -695,6 +815,50 @@ function canonicalGuardians(guardians: LogGuardiansConfig): LogGuardiansConfig {
   return parsed
 }
 
+/** A `guest_writes` register in canonical form (topics sorted and distinct, limits within range), or null when malformed. */
+export function parseGuestWrites(raw: unknown): GuestWritesRegister | null {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const v = raw as Record<string, unknown>
+  if (Object.keys(v).some(k => k !== 'who' && k !== 'topics' && k !== 'limits')) return null
+  if (v.who !== 'signed-in' && v.who !== 'anyone') return null
+  let topics: string[] | null = null
+  if (v.topics !== null && v.topics !== undefined) {
+    if (!Array.isArray(v.topics) || v.topics.length === 0 || v.topics.length > MAX_GUEST_TOPICS) return null
+    if (!v.topics.every(t => typeof t === 'string' && t.length > 0 && t.length <= 256)) return null
+    topics = [...new Set(v.topics as string[])].sort()
+  }
+  let limits: GuestLimits | undefined
+  if (v.limits !== undefined && v.limits !== null) {
+    if (typeof v.limits !== 'object' || Array.isArray(v.limits)) return null
+    const l = v.limits as Record<string, unknown>
+    const out: Record<string, number> = {}
+    for (const [k, value] of Object.entries(l)) {
+      if (!(k in DEFAULT_GUEST_LIMITS) || !isInt(value) || value < 0) return null
+      if (k === 'windowMs' && (value < 1_000 || value > 86_400_000)) return null
+      if (k === 'maxFactBytes' && value > 4 * 1024 * 1024) return null
+      out[k] = value
+    }
+    if (Object.keys(out).length > 0) limits = Object.fromEntries(Object.entries(out).sort(([a], [b]) => (a < b ? -1 : 1)))
+  }
+  return { who: v.who, topics, ...(limits !== undefined ? { limits } : {}) }
+}
+
+function canonicalGuestWrites(g: GuestWritesRegister): GuestWritesRegister {
+  const parsed = parseGuestWrites(g)
+  if (parsed === null) throw new Error('AUTHORITY_MALFORMED: invalid guest_writes')
+  return parsed
+}
+
+/** A guest's limits with the defaults filled in. */
+export function guestLimitsOf(g: GuestWritesRegister): Required<GuestLimits> {
+  return { ...DEFAULT_GUEST_LIMITS, ...(g.limits ?? {}) }
+}
+
+/** A ban names a device key (hex) or an account (`account:<id>`). */
+function validBanSubject(v: unknown): v is string {
+  return typeof v === 'string' && (/^[0-9a-f]{64,3904}$/u.test(v) || /^account:[^\s\0]{1,256}$/u.test(v))
+}
+
 /** How many listed guardians have answered `request`: a recovery needs the threshold. */
 export function recoveryShareCount(guardians: Pick<LogGuardiansConfig, 'guardians'>, request: Pick<RecoveryRequestRegister, 'shares'>): number {
   return guardians.guardians.filter(g => Object.hasOwn(request.shares, g.principalHex)).length
@@ -786,6 +950,12 @@ function assertionToPart(a: AuthorityAssertion): FactPart {
       return { kind: 'assertion', relation: 'open_join', tuple: [a.role] }
     case 'open_roles':
       return { kind: 'assertion', relation: 'open_roles', tuple: [[...a.roles].sort().join(',')] }
+    case 'guest_writes':
+      return { kind: 'assertion', relation: 'guest_writes', tuple: [a.guestWrites === null ? '' : bytesToHex(encodeKernelCbor(canonicalGuestWrites(a.guestWrites)))] }
+    case 'ban':
+      return { kind: 'assertion', relation: 'ban', tuple: [a.subject, a.banned ? 1 : 0] }
+    case 'withdraw':
+      return { kind: 'assertion', relation: 'withdraw', tuple: [[...new Set(a.factIds)].sort().join(',')] }
     case 'org_group_role':
       return { kind: 'assertion', relation: 'org_group_role', tuple: [a.group, a.role ?? ''] }
     case 'invite':
@@ -983,6 +1153,22 @@ export function partToAssertion(part: FactPart): AuthorityAssertion | null {
       const roles = t[0] === '' ? [] : t[0].split(',')
       if (!roles.every((r, i) => OPEN_ROLES.has(r) && (i === 0 || roles[i - 1]! < r))) return null
       return { relation: 'open_roles', roles: roles as AuthorityRole[] }
+    }
+    case 'guest_writes': {
+      if (t.length !== 1 || typeof t[0] !== 'string') return null
+      if (t[0] === '') return { relation: 'guest_writes', guestWrites: null }
+      let guestWrites: GuestWritesRegister | null
+      try { guestWrites = parseGuestWrites(decodeKernelCbor(hexToBytes(t[0]))) } catch { return null }
+      return guestWrites === null ? null : { relation: 'guest_writes', guestWrites }
+    }
+    case 'ban':
+      if (t.length !== 2 || !validBanSubject(t[0]) || (t[1] !== 0 && t[1] !== 1)) return null
+      return { relation: 'ban', subject: t[0], banned: t[1] === 1 }
+    case 'withdraw': {
+      if (t.length !== 1 || typeof t[0] !== 'string' || t[0] === '') return null
+      const ids = t[0].split(',')
+      if (ids.length > MAX_WITHDRAW_FACTS || !ids.every((id, i) => HEX32.test(id) && (i === 0 || ids[i - 1]! < id))) return null
+      return { relation: 'withdraw', factIds: ids }
     }
     case 'org_group_role':
       if (t.length !== 2 || !isStr(t[0]) || !ORG_GROUP.test(t[0]) || !(t[1] === '' || (isRole(t[1]) && !STRONG_ROLES.has(t[1])))) return null
@@ -1900,6 +2086,12 @@ export interface AuthorityRegistersRecord {
   readonly guardians?: LogGuardiansRegister | null
   /** Pending recovery requests by requesting device. */
   readonly recoveryRequests?: ReadonlyMap<string, RecoveryRequestRegister>
+  /** Writes without joining (`guest_writes`); absent: none. */
+  readonly guestWrites?: GuestWritesRegister | null
+  /** Banned guest keys and accounts (`ban`). */
+  readonly banned?: ReadonlySet<string>
+  /** Withdrawn facts (`withdraw`). */
+  readonly withdrawn?: ReadonlySet<string>
 }
 
 /**
@@ -2278,6 +2470,12 @@ export class AuthorityRegisters {
   guardians: LogGuardiansRegister | null = null
   /** Pending recovery requests by requesting device, oldest first. */
   readonly recoveryRequests = new Map<string, RecoveryRequestRegister>()
+  /** Writes without joining (`guest_writes`); null: none. */
+  guestWrites: GuestWritesRegister | null = null
+  /** Banned guest keys and accounts (`ban`: a key's hex, or `account:<id>`). */
+  readonly banned = new Set<string>()
+  /** Withdrawn facts (`withdraw`), by fact id. */
+  readonly withdrawn = new Set<string>()
 
   isSealed(action: string, resource: string): boolean {
     return this.seals.has(`${action}:${resource}`)
@@ -2331,6 +2529,9 @@ export class AuthorityRegisters {
     r.defaultJoinRole = this.defaultJoinRole
     r.guardians = this.guardians
     for (const [k, v] of this.recoveryRequests) r.recoveryRequests.set(k, v)
+    r.guestWrites = this.guestWrites
+    for (const v of this.banned) r.banned.add(v)
+    for (const v of this.withdrawn) r.withdrawn.add(v)
     return r
   }
 
@@ -2371,6 +2572,9 @@ export class AuthorityRegisters {
       ...(this.defaultJoinRole !== undefined ? { defaultJoinRole: this.defaultJoinRole } : {}),
       ...(this.guardians !== null ? { guardians: this.guardians } : {}),
       ...(this.recoveryRequests.size > 0 ? { recoveryRequests: this.recoveryRequests } : {}),
+      ...(this.guestWrites !== null ? { guestWrites: this.guestWrites } : {}),
+      ...(this.banned.size > 0 ? { banned: this.banned } : {}),
+      ...(this.withdrawn.size > 0 ? { withdrawn: this.withdrawn } : {}),
     }
   }
 
@@ -2409,6 +2613,9 @@ export class AuthorityRegisters {
     r.defaultJoinRole = record.defaultJoinRole
     r.guardians = record.guardians ?? null
     for (const [k, v] of record.recoveryRequests ?? []) r.recoveryRequests.set(k, v)
+    r.guestWrites = record.guestWrites ?? null
+    for (const v of record.banned ?? []) r.banned.add(v)
+    for (const v of record.withdrawn ?? []) r.withdrawn.add(v)
     return r
   }
 
@@ -2594,6 +2801,8 @@ export type AuthorityRejection =
   | 'AUTHORITY_WRONG_TARGET'
   | 'AUTHORITY_MALFORMED'
   | 'AUTHORITY_UNAUTHORIZED'
+  /** The device or account is banned (`ban`). */
+  | 'AUTHORITY_BANNED'
   | 'AUTHORITY_ATTESTATION_INVALID'
   | 'AUTHORITY_SELF_ADMISSION_REJECTED'
   | 'AUTHORITY_OPEN_ROLE_REJECTED'
@@ -2835,6 +3044,9 @@ export function applyAuthorityFact(
           }
           if (!verifyJoinAttestation(a.issuerHex, body, a.signatureHex)) {
             return reject('AUTHORITY_ATTESTATION_INVALID', 'the issuer signature does not cover this device and log')
+          }
+          if (next.banned.has(author) || next.banned.has(accountBanSubject(a.accountId))) {
+            return reject('AUTHORITY_BANNED', 'this device or account is banned from the log')
           }
           pendingJoin = {
             device: author,
@@ -3111,6 +3323,7 @@ export function applyAuthorityFact(
           break
         }
         case 'open_join': {
+          if (next.banned.has(author)) return reject('AUTHORITY_BANNED', 'this device is banned from the log')
           if (!next.openRoles.includes(a.role) || next.revoked.has(author)) {
             return reject('AUTHORITY_OPEN_ROLE_REJECTED', `${a.role} is not an open role, or the device was removed`)
           }
@@ -3126,6 +3339,27 @@ export function applyAuthorityFact(
         case 'open_roles': {
           if (!has('admin')) return reject('AUTHORITY_UNAUTHORIZED', 'opening or closing roles needs admin')
           next.openRoles = [...a.roles]
+          break
+        }
+        case 'guest_writes': {
+          if (!has('admin')) return reject('AUTHORITY_UNAUTHORIZED', 'letting guests write, or stopping them, needs admin')
+          next.guestWrites = a.guestWrites
+          break
+        }
+        case 'ban': {
+          if (!has('admin')) return reject('AUTHORITY_UNAUTHORIZED', 'banning needs admin')
+          if (a.banned) {
+            const account = a.subject.startsWith('account:') ? a.subject.slice('account:'.length) : next.accounts.get(a.subject)
+            if (a.subject === genesis.creatorPublicKeyHex || (account !== undefined && account === genesis.creatorAccountId)) {
+              return reject('AUTHORITY_MALFORMED', "the log's creator is never banned")
+            }
+            next.banned.add(a.subject)
+          } else next.banned.delete(a.subject)
+          break
+        }
+        case 'withdraw': {
+          if (!has('admin')) return reject('AUTHORITY_UNAUTHORIZED', 'withdrawing facts needs admin')
+          for (const id of a.factIds) next.withdrawn.add(id)
           break
         }
         case 'org_group_role': {

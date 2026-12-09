@@ -13,6 +13,7 @@ import {
   applyAuthorityFact,
   authorityPrincipals,
   evaluateAuthority,
+  guestStanding,
   type AuthorityGenesis,
   type BindRegister,
   type SequencerChain,
@@ -194,6 +195,25 @@ export class LogAuthorityView {
     if (this.#grants.size > 64) this.#grants.delete(this.#grants.keys().next().value!)
     this.#grants.set(at.registers, out)
     return out
+  }
+
+  /** A guest's standing for writing `topic` at `height` (`guestStanding`), from the fact itself. */
+  guest(fact: SignedFact, topic: string, height: number, timeMs: number): { readonly account: string | null } | undefined {
+    const at = this.at(height)
+    if (at.registers.guestWrites === null) return undefined
+    return guestStanding(this.#genesisAt(this.#epochAt(height)), at.registers, fact, topic, timeMs)
+  }
+
+  /** Whether fact `factId` was withdrawn (`withdraw`) as of `height`. */
+  withdrawn(factId: string, height: number): boolean {
+    const regs = this.at(height).registers
+    return regs.withdrawn.size > 0 && regs.withdrawn.has(factId)
+  }
+
+  /** The sequencer epoch of the last fact settled at or below `height` (1 before any). */
+  #epochAt(height: number): number {
+    for (let i = this.#entries.length - 1; i >= 0; i--) if (this.#entries[i]!.height <= height) return this.#entries[i]!.epoch
+    return this.#entries[0]?.epoch ?? 1
   }
 
   isSealed(action: string, resource: string, height: number): boolean {

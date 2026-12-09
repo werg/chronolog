@@ -1,0 +1,219 @@
+import { MemoryBytesStore, ContentAddressedStore } from '@chronolog/records'
+import { QuickJsSandbox } from '@chronolog/materializer'
+import { computeFactId, signFact } from '@chronolog/kernel'
+import { describe, expect, it } from 'vitest'
+import { LogApplicationSession } from './log-application.js'
+import { LogService, LogSession, createLog, createLogIdentity, restoreLog, type DomainLogGenesis, type StoredLogEntry } from './log-session.js'
+import type { DomainSettlementStatement } from '@chronolog/kernel'
+import { accountBanSubject, credentialPart, guestStanding } from './datalog-authority.js'
+
+// Counts writes and remembers who the last one was: a member, or a guest (and its account)
+const GUESTBOOK = `export default {
+  reduce(state, tx) {
+    const n = (state && state.n) || 0
+    const who = tx.guest === undefined ? 'member' : (tx.guest.account === null ? 'anyone' : tx.guest.account)
+    return { ok: true, state: { n: n + 1, last: who } }
+  },
+  query(state) { return state }
+}`
+
+async function guestbookPage() {
+  const sequencer = createLogIdentity()
+  const host = new LogService({ identity: sequencer, store: new MemoryBytesStore() })
+  const owner = createLogIdentity()
+  const genesis = await createLog(host, {
+    creator: owner,
+    domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['book', 'admin'], order: 'authored' }],
+  })
+  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+  const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() } })
+  await setup.bootFromHost()
+  const module = `cas:sha256-${await cas.put(new TextEncoder().encode(GUESTBOOK), [], 'public')}`
+  for (const topic of ['book', 'admin']) expect((await setup.bindTopic({ domain: 'app', topic, module, initialState: { n: 0 } })).ok).toBe(true)
+  const owned = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+  await owned.sync()
+  return { host, sequencer, owner, owned, genesis }
+}
+
+/** A public log's whole history as its service serves it (`restoreLog`'s source). */
+async function historyOf(service: LogService, genesis: DomainLogGenesis) {
+  const out = new Map<string, { statements: DomainSettlementStatement[]; entries: StoredLogEntry[] }>()
+  for (const domain of ['authority', ...genesis.domains.map(d => d.domain)]) {
+    const entries: StoredLogEntry[] = []
+    let after = 0
+    let tipHeight: number
+    for (;;) {
+      const page = await service.pullAfter(genesis.logId, domain, after)
+      tipHeight = page.tipHeight
+      for (const e of page.entries) if (e.position > after) entries.push(e)
+      if (!page.more) break
+      after = page.nextPosition
+    }
+    const statements: DomainSettlementStatement[] = []
+    for (let h = 0; h <= tipHeight; h++) statements.push((await service.getStatement(genesis.logId, domain, h))!)
+    out.set(domain, { statements, entries })
+  }
+  return out
+}
+
+const sourceOf = (genesis: DomainLogGenesis, history: Awaited<ReturnType<typeof historyOf>>) => ({
+  genesis,
+  takeovers: [],
+  tipHeight: (domain: string) => history.get(domain)!.statements.length - 1,
+  statements: (domain: string, from: number, to: number) => Promise.resolve(history.get(domain)!.statements.slice(from, to + 1)),
+  entries: (domain: string, from: number, to: number) => Promise.resolve(history.get(domain)!.entries.filter(e => e.position >= from && e.position <= to)),
+})
+
+const book = async (app: LogApplicationSession) => app.query<{ n: number; last?: string }>('book', null)
+
+describe('guest writes: writing to a public log without joining it', () => {
+  it('a log takes no guest writes until an administrator opens them; then signed-in guests write under their account, and nobody joins', async () => {
+    const { host, owned, genesis } = await guestbookPage()
+    const visitor = createLogIdentity()
+    const guest = await LogApplicationSession.open({ genesis, identity: visitor, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+    await guest.sync()
+
+    // Closed: the service refuses a stranger's write, and no replica would fold it
+    await guest.write('book', 'sign', { hi: 1 })
+    await guest.sync()
+    await owned.sync()
+    expect((await book(owned)).n).toBe(0)
+
+    // Signed-in guests may write the guestbook (and only it)
+    await owned.setGuestWrites({ who: 'signed-in', topics: ['book'] })
+    await guest.sync()
+    guest.writeAsGuest({ accountId: 'acct:visitor', attestation: host.issueJoinAttestation(genesis.logId, { deviceHex: visitor.publicKeyHex, accountId: 'acct:visitor', issuedAtMs: Date.now() }) })
+    await (await guest.write('book', 'sign', { hi: 2 })).finalized()
+    await guest.write('admin', 'sign', { sneaky: true })
+    await guest.sync()
+    await owned.sync()
+    expect(await book(owned)).toEqual({ n: 1, last: 'acct:visitor' })
+    expect((await owned.query<{ n: number }>('admin', null)).n).toBe(0)
+    // The guest never joined: it holds no role, and the authority names no new device
+    expect(owned.members().some(m => m.principalHex === visitor.publicKeyHex)).toBe(false)
+
+    // Without a credential, a signed-in-only log refuses it
+    const stranger = await LogApplicationSession.open({ genesis, identity: createLogIdentity(), host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+    await stranger.sync()
+    await stranger.write('book', 'sign', { hi: 3 })
+    await stranger.sync()
+    await owned.sync()
+    expect((await book(owned)).n).toBe(1)
+
+    // Anyone: the stranger's write lands, as anyone's
+    await owned.setGuestWrites({ who: 'anyone', topics: null })
+    await stranger.sync()
+    await (await stranger.write('book', 'sign', { hi: 4 })).finalized()
+    await owned.sync()
+    expect(await book(owned)).toEqual({ n: 2, last: 'anyone' })
+
+    // A member's write is a member's
+    await (await owned.write('book', 'sign', { hi: 5 })).finalized()
+    expect(await book(owned)).toEqual({ n: 3, last: 'member' })
+    await Promise.all([guest.close(), stranger.close(), owned.close()])
+  }, 120_000)
+
+  it('replicas decide guest writes from the fact itself: a forged or foreign credential is no sign-in', async () => {
+    const { host, owned, genesis } = await guestbookPage()
+    await owned.setGuestWrites({ who: 'signed-in', topics: null })
+    const regs = owned.session.authority!.latest().registers
+    const authority = { logId: genesis.logId, trustedIssuers: [host.identity.publicKeyHex] }
+    const visitor = createLogIdentity()
+    const command = { kind: 'command' as const, topic: 'book', command: 'sign', input: {} }
+    const now = Date.now()
+    const att = host.issueJoinAttestation(genesis.logId, { deviceHex: visitor.publicKeyHex, accountId: 'acct:v', issuedAtMs: now })
+    const factWith = (parts: Parameters<typeof signFact>[0]['parts'], who = visitor) =>
+      signFact({ v: 1, author: who.publicKey, authorTime: now, target: { kind: 'log', logId: genesis.logId }, label: 'public', parts }, who.signingSeed)
+    expect(guestStanding(authority, regs, factWith([command, credentialPart('acct:v', att)]), 'book', now)).toEqual({ account: 'acct:v' })
+    // Another device's credential, another account, an issuer the log does not trust, an expired one
+    const other = createLogIdentity()
+    expect(guestStanding(authority, regs, factWith([command, credentialPart('acct:v', att)], other), 'book', now)).toBeUndefined()
+    expect(guestStanding(authority, regs, factWith([command, credentialPart('acct:w', att)]), 'book', now)).toBeUndefined()
+    expect(guestStanding({ ...authority, trustedIssuers: [other.publicKeyHex] }, regs, factWith([command, credentialPart('acct:v', att)]), 'book', now)).toBeUndefined()
+    expect(guestStanding(authority, regs, factWith([command, credentialPart('acct:v', att)]), 'book', att.expiresAtMs + 1)).toBeUndefined()
+    // A credential is evidence: the fact's intent is the same with or without it
+    expect(computeFactId(factWith([command]))).not.toBe(computeFactId(factWith([command, credentialPart('acct:v', att)])))
+    await owned.close()
+  }, 60_000)
+
+  it('bans stop a guest key or a whole account; a withdrawn fact never happened: devices fold without it, a new checkpoint leaves it out, the service drops its body and refuses it again', async () => {
+    const { host, sequencer, owner, owned, genesis } = await guestbookPage()
+    await owned.setGuestWrites({ who: 'signed-in', topics: ['book'] })
+    const signIn = (id: ReturnType<typeof createLogIdentity>, accountId: string) =>
+      ({ accountId, attestation: host.issueJoinAttestation(genesis.logId, { deviceHex: id.publicKeyHex, accountId, issuedAtMs: Date.now() }) })
+    const k1 = createLogIdentity()
+    const k2 = createLogIdentity()
+    const g1 = await LogApplicationSession.open({ genesis, identity: k1, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+    const g2 = await LogApplicationSession.open({ genesis, identity: k2, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+    await Promise.all([g1.sync(), g2.sync()])
+    g1.writeAsGuest(signIn(k1, 'acct:spam'))
+    g2.writeAsGuest(signIn(k2, 'acct:spam'))
+    const spam = await g1.write('book', 'sign', { spam: 1 })
+    await spam.finalized()
+    await owned.sync()
+    expect((await book(owned)).n).toBe(1)
+
+    // The account is banned: neither of its keys writes as a guest
+    await owned.ban(accountBanSubject('acct:spam'))
+    await Promise.all([g1.sync(), g2.sync()])
+    await g2.write('book', 'sign', { spam: 2 })
+    await g2.sync()
+    await owned.sync()
+    expect((await book(owned)).n).toBe(1)
+    await expect(owned.ban(owned.session.identity.publicKeyHex)).rejects.toThrow(/creator is never banned/u)
+
+    // Withdrawn: it never happened. The owner's device, which holds the history, folds again
+    // without it; its next sync publishes a checkpoint without it, which a new reader starts from
+    const settled = owned.history().commands.find(c => c.authorHex === k1.publicKeyHex)!
+    expect(settled.parts.map(p => p.topic)).toEqual(['book'])
+    expect(settled.credentialAccount).toBe('acct:spam')
+    expect(await owned.withdrawBy('account:acct:spam')).toEqual([settled.factId])
+    expect(owned.history().commands.find(c => c.factId === settled.factId)?.withdrawn).toBe(true)
+    expect(await owned.withdrawBy('account:acct:spam')).toEqual([])
+    expect(owned.session.authority!.latest().registers.withdrawn.has(settled.factId)).toBe(true)
+    expect((await book(owned)).n).toBe(0)
+    await owned.sync()
+    expect([...owned.checkpointNotes]).toEqual([])
+    const reader = await LogApplicationSession.open({ genesis, identity: createLogIdentity(), host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+    await reader.sync()
+    expect(reader.session.checkpointBaseOf('app')?.withdrawn).toBe(1)
+    expect(reader.session.checkpointStale('app')).toBe(false)
+    expect((await book(reader)).n).toBe(0)
+    // A replaying reader folds without it too
+    const replaying = await LogApplicationSession.open({ genesis, identity: createLogIdentity(), host, store: new MemoryBytesStore(), syncIntervalMs: 0, checkpoints: { trust: 'none' } })
+    await replaying.sync()
+    expect((await book(replaying)).n).toBe(0)
+    await Promise.all([reader.close(), replaying.close()])
+    // The service dropped its body and keeps its place; it never sequences it again
+    const pulled = await host.pullAfter(genesis.logId, 'app', -1, { limit: 100 })
+    const entry = pulled.entries.find(e => e.factId === settled.factId)!
+    expect(entry.publicFact).toBeUndefined()
+    expect(entry.encryptedEnvelope).toBeUndefined()
+    const body = owned.session.getKnownFactsByIds('app', [settled.factId])[0]!
+    const again = await host.submitEntry(genesis.logId, { domain: 'app', publicFact: body })
+    expect(again).toMatchObject({ ok: false, code: 'UNAUTHORIZED' })
+    expect((again as { reason: string }).reason).toMatch(/FACT_WITHDRAWN/u)
+    expect((await spam.inspect()).finalized).toBe(true)
+
+    // A service restored from that history keeps the withdrawn entry's place without its body; one
+    // restored from a replica that still holds the body drops it; a body is never made up for a fact not withdrawn
+    await (await owned.write('book', 'sign', { member: true })).finalized()
+    const history = await historyOf(host, genesis)
+    for (const withBody of [false, true]) {
+      const restored = new LogService({ identity: sequencer, store: new MemoryBytesStore() })
+      const app = history.get('app')!
+      const entries = withBody ? app.entries.map(e => (e.factId === settled.factId ? { ...e, publicFact: body } : e)) : app.entries
+      await restoreLog({ service: restored, history: sourceOf(genesis, new Map([...history, ['app', { ...app, entries }]])), signer: owner })
+      const back = (await restored.pullAfter(genesis.logId, 'app', 0)).entries.find(e => e.factId === settled.factId)!
+      expect(back.position).toBe(entry.position)
+      expect(back.publicFact).toBeUndefined()
+    }
+    const other = history.get('app')!.entries.find(e => e.factId !== settled.factId && e.publicFact !== undefined)
+    expect(other).toBeDefined()
+    const forged: StoredLogEntry[] = history.get('app')!.entries.map(e => { if (e !== other) return e; const { publicFact: _dropped, ...rest } = e; return rest })
+    await expect(restoreLog({ service: new LogService({ identity: sequencer, store: new MemoryBytesStore() }), history: sourceOf(genesis, new Map([...history, ['app', { ...history.get('app')!, entries: forged }]])), signer: owner }))
+      .rejects.toThrow(/RESTORE_ENTRY_INVALID/u)
+    const fresh = await LogApplicationSession.open({ genesis, identity: createLogIdentity(), host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+    await Promise.all([g1.close(), g2.close(), fresh.close(), owned.close()])
+  }, 120_000)
+})

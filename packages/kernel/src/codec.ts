@@ -221,6 +221,8 @@ export const EVIDENCE_ASSERTION_RELATIONS: ReadonlySet<string> = new Set([
   'claim',
   'audit',
   'challenge',
+  // A guest writer's sign-in credential (a join attestation for its key): who it is, not what it asks
+  'credential',
 ])
 
 /** True when a fact part is optional evidence (excluded from semantic invocation identity). */
