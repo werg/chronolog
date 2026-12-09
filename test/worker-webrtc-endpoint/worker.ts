@@ -39,7 +39,7 @@ function attach(endpoint: ApplicationWorkerEndpoint & { start?(): void }) {
           })
           const read = async (live: boolean) => {
             try {
-              for await (const frame of (live ? connection!.live! : connection!).frames()) {
+              for await (const frame of (live ? connection!.live : connection!).frames()) {
                 const sequence = new DataView(frame.buffer, frame.byteOffset, frame.byteLength).getUint32(0)
                 if (!frame.every((byte, index) => index < 4 || byte === sequence % 251)) throw Error('FRAME_CONTENT_CHANGED')
                 if (live) liveReceived++
@@ -59,7 +59,7 @@ function attach(endpoint: ApplicationWorkerEndpoint & { start?(): void }) {
           return true
         case 'live': {
           const frame = new Uint8Array(1024).fill(1); new DataView(frame.buffer).setUint32(0, 1)
-          return connection!.live!.trySend(frame)
+          return connection!.live.trySend(frame)
         }
         case 'received':
           while (received < value.count || liveReceived < 1) {

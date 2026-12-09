@@ -157,12 +157,13 @@ import { bindingDerivations, declaredContent, isDeterministicSandboxCode, Module
 import { LogSessionStore } from './log-session-store.js'
 import type { ReducerSandbox } from '@chronolog/materializer'
 import type { DerivationClaimIndex, DerivationTable, DerivationAnswer, DerivePolicy } from '@chronolog/materializer/derivation-table'
+import type * as DerivationTableModule from '@chronolog/materializer/derivation-table'
 
 /**
  * `chronolog:derive` and the machine behind it load with the first binding that may derive: a
  * passive entry that imports this module never loads the machine bridge.
  */
-type DerivationModule = typeof import('@chronolog/materializer/derivation-table')
+type DerivationModule = typeof DerivationTableModule
 let derivationModule: Promise<DerivationModule> | null = null
 const loadDerivationModule = (): Promise<DerivationModule> => {
   derivationModule ??= import('@chronolog/materializer/derivation-table')

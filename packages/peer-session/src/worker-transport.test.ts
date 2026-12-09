@@ -93,8 +93,8 @@ describe('portable Worker RTC endpoint', () => {
     expect(connection.result.send).toHaveBeenCalledWith(new Uint8Array([9]), { signal: expect.any(AbortSignal) })
     // eslint-disable-next-line @typescript-eslint/unbound-method -- Raw boundary test spy.
     vi.mocked(connection.result.live.trySend).mockResolvedValueOnce(false)
-    expect(await opened.live!.trySend(new Uint8Array([8]))).toBe(false)
-    expect(await opened.live!.trySend(new Uint8Array([7]))).toBe(true)
+    expect(await opened.live.trySend(new Uint8Array([8]))).toBe(false)
+    expect(await opened.live.trySend(new Uint8Array([7]))).toBe(true)
     const reader = opened.frames()[Symbol.asyncIterator](), incoming = reader.next()
     connection.reliable.push(new Uint8Array([1, 2, 3]))
     expect(await incoming).toEqual({ done: false, value: new Uint8Array([1, 2, 3]) })
