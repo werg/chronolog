@@ -8,8 +8,9 @@ const sessions: ApplicationSession[] = []
 afterEach(async () => { for (const session of sessions.splice(0).reverse()) await session.close() })
 
 async function evictExecutionNodes(session: ApplicationSession): Promise<void> {
-  // More than the CAS's 4,096 entry cache, with tiny ordinary nodes instead of large allocations.
-  for (let n = 0; n < 4200; n++) await session.cas.put(Uint8Array.of(n & 255, n >>> 8), [], 'public')
+  // More than the CAS's default entry bound (one per KiB of its 64 MiB), with tiny ordinary nodes
+  // instead of large allocations.
+  for (let n = 0; n < 66_000; n++) await session.cas.put(Uint8Array.of(n & 255, (n >>> 8) & 255, n >>> 16), [], 'public')
 }
 
 it.each([false, true])('hydrates local execution reads and retains captured view revisions (private=%s)', async privateLog => {
