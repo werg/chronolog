@@ -6080,7 +6080,16 @@ export interface LogSessionOptions {
      * whose config names the descriptors it may run as `derive: { descriptors: [...] }`). Without
      * it every derivation runs here.
      */
-    readonly derive?: { readonly policy: DerivePolicy }
+    readonly derive?: {
+      readonly policy: DerivePolicy
+      /**
+       * Attest what this device runs for others: every derivation it executes while folding (a
+       * command whose claim was stale, missing or untrusted here) is signed into an execution claim
+       * and published (`publishAttestations`, also at the end of each `syncWithHost`), so replicas
+       * that only take claims (`claims-only`) and trust this device can go on.
+       */
+      readonly attest?: boolean
+    }
   }
   /**
    * The device's local store: the session keeps its facts, settlements, cursors, outbox, authority
@@ -6371,6 +6380,8 @@ export class LogSession {
   readonly #derivationAnswers = new Map<string, DerivationAnswer>()
   /** While `authorCommand` attests a write: the derivations its fold asked for. */
   #derivationUses: Map<string, DerivationAnswer> | null = null
+  /** Executed answers an attesting session has yet to publish claims for (`publishAttestations`). */
+  readonly #pendingAttestations = new Map<string, { readonly domain: string; readonly answer: DerivationAnswer }>()
   /** Each domain's derivation tables (one per granted binding). */
   readonly #derivationTables = new Map<string, Set<DerivationTable>>()
   /** What claims this session saw contradicted: disputes, equivocations, overturned answers. */
@@ -6434,7 +6445,11 @@ export class LogSession {
           claims: drvHash => claims.claims(drvHash),
           logId: options.logId,
           isDeterministicCode: isDeterministicSandboxCode,
-          onAnswer: a => { this.#derivationAnswers.set(a.keys.execKey, a) },
+          onAnswer: a => {
+            this.#derivationAnswers.set(a.keys.execKey, a)
+            // An attestation of its own write goes in that fact (`authorCommand({ attest })`)
+            if (modules.derive?.attest === true && a.basis === 'executed' && this.#derivationUses === null) this.#pendingAttestations.set(a.keys.execKey, { domain: binding.domain, answer: a })
+          },
           onUse: a => { this.#derivationUses?.set(a.keys.execKey, a) },
           onDispute: d => evidence({ kind: 'dispute', domain: binding.domain, topic: binding.topic, drvHash: d.drvHash, outputs: d.outputs }),
           onEquivocation: (signerHex, drvHash, readsRoot) => evidence({ kind: 'equivocation', domain: binding.domain, topic: binding.topic, drvHash, signerHex, readsRoot }),
@@ -8786,9 +8801,31 @@ export class LogSession {
         ...(params.commandId !== undefined ? { commandId: params.commandId } : {}),
         ...(params.assumes !== undefined && params.assumes.length > 0 ? { assumes: params.assumes } : {}),
     }
+    return this.#commitAuthored(params.domain, unsigned, {
+      nowMs,
+      attest: params.attest === true,
+      ...(currentEpoch !== undefined ? { currentEpoch } : {}),
+      ...(params.authoredView !== undefined ? { authoredView: params.authoredView } : {}),
+      ...(params.overrideNoticeTags !== undefined ? { overrideNoticeTags: params.overrideNoticeTags } : {}),
+    })
+  }
+
+  /** Sign, fold, store and queue one authored fact (`authorCommand`, `publishAttestations`). */
+  async #commitAuthored(domain: string, unsigned: UnsignedFact, options: {
+    readonly nowMs: number
+    readonly attest: boolean
+    readonly currentEpoch?: number
+    readonly authoredView?: NotificationViewSpec
+    readonly overrideNoticeTags?: readonly string[]
+  }): Promise<{
+    readonly fact: SignedFact
+    readonly factId: string
+    readonly provisionalOutcome: CommandOutcomeRecord | undefined
+    readonly provisionalOutcomes: readonly CommandOutcomeRecord[]
+  }> {
     let fact = signFact(unsigned, this.identity.signingSeed)
-    if (params.attest === true) {
-      const claims = await this.#attestDerivations(params.domain, fact, nowMs)
+    if (options.attest) {
+      const claims = await this.#attestDerivations(domain, fact, options.nowMs)
       // Claims are evidence: the intent (and so every derivation's inputs) stays the same
       if (claims.length > 0) fact = signFact({ ...unsigned, parts: [...unsigned.parts, ...claims] }, this.identity.signingSeed)
     }
@@ -8800,61 +8837,61 @@ export class LogSession {
       throw new Error(`FACT_TOO_LARGE:${wireBytes}>${LOG_BATCH_BYTES} (put large data in content and reference it)`)
     }
 
-    const { outcomes } = await this.#withDomainLock(params.domain, async () => {
-      this.#knownFacts.get(params.domain)!.set(factId, fact)
+    const { outcomes } = await this.#withDomainLock(domain, async () => {
+      this.#knownFacts.get(domain)!.set(factId, fact)
       this.#derivationClaims?.ingest(fact)
-      const engine = this.#engines.get(params.domain)!
+      const engine = this.#engines.get(domain)!
       const foreignSnapshot = Object.fromEntries(this.#latestForeignCut.entries())
-      await this.#syncBindings(engine, params.domain, Number.MAX_SAFE_INTEGER)
+      await this.#syncBindings(engine, domain, Number.MAX_SAFE_INTEGER)
       // A domain stopped before an earlier fact folds nothing after it: the write waits too, and has
       // no outcome until the fold gets to it (a write the fold is interrupted at waits the same way)
       let applied: ApplyBatchResult = { outcomes: [], statementFuelUsed: 0 }
-      if (!this.#interrupted.has(params.domain)) {
+      if (!this.#interrupted.has(domain)) {
         try {
           applied = await this.#fold(engine, {
             facts: [fact],
             authorityPosition: Number.MAX_SAFE_INTEGER,
             authority: this.#makeAuthorityOracle(foreignSnapshot),
-            statementTimeMs: nowMs,
+            statementTimeMs: options.nowMs,
             isSettled: false,
           })
         } catch (err) {
           if (!(err instanceof FoldInterruptedError)) throw err
-          if (this.#engines.get(params.domain) === engine) this.#setInterruption(params.domain, err)
+          if (this.#engines.get(domain) === engine) this.#setInterruption(domain, err)
         }
       }
-      const live = this.#liveFold.get(params.domain) ?? { settled: [], settledCount: 0, provisional: [] }
-      if (this.#engines.get(params.domain) === engine) this.#liveFold.set(params.domain, { ...live, provisional: [...live.provisional, fact] })
+      const live = this.#liveFold.get(domain) ?? { settled: [], settledCount: 0, provisional: [] }
+      if (this.#engines.get(domain) === engine) this.#liveFold.set(domain, { ...live, provisional: [...live.provisional, fact] })
       return applied
     })
 
-    const viewToUse = params.authoredView ?? this.#activeNotificationView ?? undefined
-    this.#store?.putFact(params.domain, factId, fact)
+    const viewToUse = options.authoredView ?? this.#activeNotificationView ?? undefined
+    this.#store?.putFact(domain, factId, fact)
     const seq = this.#store?.putOutbox({
-      domain: params.domain,
+      domain: domain,
       factId,
       fact,
-      ...(currentEpoch !== undefined ? { authoredEpoch: currentEpoch } : {}),
+      ...(options.currentEpoch !== undefined ? { authoredEpoch: options.currentEpoch } : {}),
     })
     // The write is durable before it is acknowledged; a write that could not be stored is undone
     try {
       await this.#store?.flush()
     } catch (err) {
-      this.#knownFacts.get(params.domain)!.delete(factId)
-      await this.#rebuildDomainEngine(params.domain)
+      this.#knownFacts.get(domain)!.delete(factId)
+      await this.#rebuildDomainEngine(domain)
       throw err
     }
     this.#pendingOutbox.push({
       ...(seq !== undefined ? { seq } : {}),
-      domain: params.domain,
+      domain: domain,
       fact,
       factId,
-      ...(currentEpoch !== undefined ? { authoredEpoch: currentEpoch } : {}),
+      ...(options.currentEpoch !== undefined ? { authoredEpoch: options.currentEpoch } : {}),
       ...(viewToUse !== undefined ? { authoredView: viewToUse } : {}),
-      ...(params.overrideNoticeTags !== undefined ? { overrideNoticeTags: params.overrideNoticeTags } : {}),
+      ...(options.overrideNoticeTags !== undefined ? { overrideNoticeTags: options.overrideNoticeTags } : {}),
     })
 
-    this.#notifyChange([params.domain])
+    this.#notifyChange([domain])
     return { fact, factId, provisionalOutcome: outcomes[0], provisionalOutcomes: outcomes }
   }
 
@@ -9011,10 +9048,51 @@ export class LogSession {
    *  2. Pull sequenced catch-up entries via `pullAfter`, decrypt, and converge local fold state.
    */
   async syncWithHost(): Promise<SessionSyncResult> {
-    const first = await this.#syncWithHostOnce()
+    let first = await this.#syncWithHostOnce()
     // Handed over: follow the log to its new sequencer and sync there
-    if (first.rejected.some(r => r.code === 'LOG_HANDED_OVER') && (await this.followSuccessor())) return this.#syncWithHostOnce()
+    if (first.rejected.some(r => r.code === 'LOG_HANDED_OVER') && (await this.followSuccessor())) first = await this.#syncWithHostOnce()
+    // What the fold ran for others, attested and sent in the same sync
+    if (this.#pendingAttestations.size > 0 && (await this.publishAttestations()) > 0) {
+      const next = await this.#syncWithHostOnce()
+      return { ...next, pulledCount: first.pulledCount + next.pulledCount, pushedCount: first.pushedCount + next.pushedCount, rewrappedCount: first.rewrappedCount + next.rewrappedCount, rejected: [...first.rejected, ...next.rejected] }
+    }
     return first
+  }
+
+  /**
+   * Sign and queue an execution claim for each derivation this device executed while folding and
+   * has not claimed yet (`modules.derive.attest`): one claims-only fact per domain. Returns how
+   * many claims it queued.
+   */
+  async publishAttestations(): Promise<number> {
+    const mine = bytesToHex(this.identity.publicKey)
+    const byDomain = new Map<string, FactPart[]>()
+    for (const [key, { domain, answer: a }] of this.#pendingAttestations) {
+      this.#pendingAttestations.delete(key)
+      const claimed = this.#derivationClaims?.claims(a.keys.drvHash).some(c => c.signerHex === mine && c.readsRoot === a.readsRoot && c.outputRoot === a.outputRoot) ?? false
+      if (claimed || !this.#domainSpecs.has(domain)) continue
+      let parts = byDomain.get(domain)
+      if (parts === undefined) byDomain.set(domain, parts = [])
+      parts.push(buildClaimPart({ kind: 'execution', derivationHash: a.keys.drvHash, outputRoot: a.outputRoot, runtime: 'riscv-linux-v1', context: { reads: a.readsRoot } }))
+    }
+    let queued = 0
+    for (const [domain, parts] of byDomain) {
+      const spec = this.#domainSpecs.get(domain)!
+      const nowMs = this.#now()
+      const currentEpoch = spec.label === 'public' ? undefined : (this.getGroupKey(spec.label)?.epoch ?? 1)
+      await this.#commitAuthored(domain, {
+        v: 1,
+        author: this.identity.publicKey,
+        authorTime: nowMs,
+        target: { kind: 'log', logId: this.logId },
+        label: spec.label,
+        ...(currentEpoch !== undefined ? { epoch: currentEpoch } : {}),
+        parts,
+        nonce: globalThis.crypto.getRandomValues(new Uint8Array(12)),
+      }, { nowMs, attest: false, ...(currentEpoch !== undefined ? { currentEpoch } : {}) })
+      queued += parts.length
+    }
+    return queued
   }
 
   /**
