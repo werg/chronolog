@@ -15,12 +15,17 @@
  *   6. Rust `authority-jet.wasm` cold instantiation, linear memory ceiling (<32 MiB vs 128 MiB Worker cap),
  *      and 100-iteration repeated evaluation heap/RSS stability.
  *   7. Worker CPU/memory envelope: 10k-member jet evaluation + Prolly proof within isolate budgets.
+ *   8. Datalog semi-naive + hash-index joins: the delegation benchmark takes O(|E| + |can|) steps in the
+ *      jet (<= 10k at 501 nodes, < 2.5x per doubling), and the jet's steps equal the reference's `sqlSteps`.
+ *   9. Page-log authority: an admission fact costs the same incremental Datalog fuel at 250 and 500
+ *      members (counter), and its wall time stays flat (ratio < 2.5, generous absolute ceiling).
  */
 import { performance } from 'node:perf_hooks'
 import { createSqliteCasDriver } from 'chronolog-db'
 import { bytesToHex, perfCounters, resetPerfCounters, sha256Sync, utf8 } from '@chronolog/canonical'
 import {
   WasmAuthorityJet,
+  evaluateProgram,
   evaluateSqlDbsp,
   getStandardJetAnalyzedProgram,
   standardJetInputToFacts,
@@ -40,9 +45,15 @@ import {
   createLogIdentity,
   openApplicationDevice,
   admitPrincipal,
+  applyAuthorityFact,
+  AuthorityRegisters,
+  createAuthorityFact,
   createLog,
+  evaluateAuthority,
   publishCheckpointClaim,
+  replayAuthority,
 } from '@chronolog/peer-session'
+import type { AuthorityAssertion, AuthorityGenesis } from '@chronolog/peer-session'
 import {
   buildProllyTree,
   diffProllyTreeHashes,
@@ -336,28 +347,121 @@ async function checkDatalogO1DeltaAndSemiNaiveJet(): Promise<Record<string, numb
     assert(ins.usage.pageWrites <= 6, `SQL/DBSP 1-member grant expected pageWrites<=6 (O(1)), got ${ins.usage.pageWrites}`)
     assert(rev.usage.pageWrites <= 6, `SQL/DBSP 1-member revoke expected pageWrites<=6 (O(1)), got ${rev.usage.pageWrites}`)
 
-    // Semi-naive indexed Rust WASM jet on 500-node delegation tree must take O(|E| + |can|) steps, never O(N^2)!
-    const delGrants: JetGrantInput[] = [
-      { hash: 'g_root', issuer: 'root', subject: 'lead', cap: 'admin', resource: 'doc1', from: 1n, until: 1000n },
-    ]
-    for (let t = 0; t < 10; t++) {
-      delGrants.push({ hash: `gt_${t}`, issuer: 'lead', subject: `team_${t}`, cap: 'delegate', resource: 'doc1', from: 1n, until: 1000n })
-      for (let w = 0; w < 49; w++) {
-        delGrants.push({ hash: `gw_${t}_${w}`, issuer: `team_${t}`, subject: `w_${t}_${w}`, cap: 'delegate', resource: 'doc1', from: 1n, until: 1000n })
+    // Semi-naive indexed Rust WASM jet on a delegation tree (root -> lead -> teams -> 49 workers each)
+    // must take O(|E| + |can|) steps, never O(N^2): <= 10k at 501 nodes, and doubling the tree at most
+    // ~doubles them. Both evaluators run one algorithm, so the jet's steps are the reference's `sqlSteps`.
+    const delegation = (teams: number): JetGrantInput[] => {
+      const out: JetGrantInput[] = [
+        { hash: 'g_root', issuer: 'root', subject: 'lead', cap: 'admin', resource: 'doc1', from: 1n, until: 1000n },
+      ]
+      for (let t = 0; t < teams; t++) {
+        out.push({ hash: `gt_${t}`, issuer: 'lead', subject: `team_${t}`, cap: 'delegate', resource: 'doc1', from: 1n, until: 1000n })
+        for (let w = 0; w < 49; w++) {
+          out.push({ hash: `gw_${t}_${w}`, issuer: `team_${t}`, subject: `w_${t}_${w}`, cap: 'delegate', resource: 'doc1', from: 1n, until: 1000n })
+        }
       }
+      return out
     }
     const jet = await WasmAuthorityJet.create()
-    const jetRes = jet.evaluate({ ...input, grants: delGrants })
+    const t1 = performance.now()
+    const jetRes = jet.evaluate({ ...input, grants: delegation(10) })
+    const jet501Ms = Math.round((performance.now() - t1) * 100) / 100
     assert(jetRes.can.length === 501 * 3, `expected 1503 can tuples, got ${jetRes.can.length}`)
     assert(jetRes.steps <= 10_000, `WASM jet semi-naive expected steps<=10000 on 501-node delegation, got ${jetRes.steps}`)
+    const jet1001 = jet.evaluate({ ...input, grants: delegation(20) })
+    assert(jet1001.can.length === 1001 * 3, `expected 3003 can tuples, got ${jet1001.can.length}`)
+    const doubling = jet1001.steps / jetRes.steps
+    assert(doubling < 2.5, `WASM jet steps must grow linearly: steps(1001)/steps(501) = ${jet1001.steps}/${jetRes.steps} = ${doubling.toFixed(2)} >= 2.5`)
+    const ref501 = evaluateProgram(getStandardJetAnalyzedProgram(), { facts: standardJetInputToFacts({ ...input, grants: delegation(10) }) })
+    assert(ref501.usage.sqlSteps === jetRes.steps, `jet steps ${jetRes.steps} != reference sqlSteps ${ref501.usage.sqlSteps} on the same program`)
     return {
       deltaMs,
       insPageWrites: ins.usage.pageWrites,
       revPageWrites: rev.usage.pageWrites,
       jetDelegationSteps: jetRes.steps,
+      jetDelegation1001Steps: jet1001.steps,
+      jetDelegation501Ms: jet501Ms,
     }
   } finally {
     sqlEval.close()
+  }
+}
+
+/**
+ * A page log's authority: admit `members` devices (50 per fact), then time `samples` single-device
+ * admission facts end to end (`evaluateAuthority` + `applyAuthorityFact`, signature check included)
+ * and record the incremental Datalog fuel each charged. Devices carry 1952-byte (3904-hex) keys, as
+ * ML-DSA-65 devices do.
+ */
+function measureAuthorityAdmission(members: number, samples: number): { readonly medianMs: number; readonly fuel: number; readonly replayMs: number } {
+  const owner = createLogIdentity({ accountId: 'acct:owner' })
+  const logId = bytesToHex(sha256Sync(utf8(`bench:authority-admission:${members}`)))
+  const genesis: AuthorityGenesis = {
+    logId,
+    creatorPublicKeyHex: owner.publicKeyHex,
+    creatorAccountId: 'acct:owner',
+    admissionPreset: 'attestedAdmission',
+    trustedIssuers: [],
+    defaultSelfAdmitRole: 'writer',
+    openRoles: ['writer', 'reader'],
+    maxAttestationSkewMs: 300_000,
+  }
+  const device = (i: number): string => {
+    let hex = ''
+    for (let k = 0; k < 61; k++) hex += bytesToHex(sha256Sync(utf8(`bench:device:${members}:${i}:${k}`)))
+    return hex
+  }
+  let regs = AuthorityRegisters.initial(genesis)
+  let t = 1_000
+  const history: { fact: ReturnType<typeof createAuthorityFact>; timeMs: number }[] = []
+  const submit = (assertions: AuthorityAssertion[]): { readonly ms: number; readonly fuel: number } => {
+    t += 1
+    const fact = createAuthorityFact({ logId, author: owner, authorTimeMs: t, assertions })
+    const start = performance.now()
+    const res = applyAuthorityFact(genesis, regs, evaluateAuthority(genesis, regs, t), fact, t)
+    const ms = performance.now() - start
+    assert(res.ok, `authority admission rejected: ${JSON.stringify(res)}`)
+    if (!res.ok) throw new Error('unreachable')
+    regs = res.registers
+    history.push({ fact, timeMs: t })
+    return { ms, fuel: res.evaluation.totalFuel }
+  }
+  const bulk = members - samples
+  for (let i = 0; i < bulk; i += 50) {
+    submit(Array.from({ length: Math.min(50, bulk - i) }, (_, k) => ({ relation: 'admit' as const, principalHex: device(i + k), role: 'writer' as const })))
+  }
+  const times: number[] = []
+  const fuels: number[] = []
+  for (let i = bulk; i < members; i++) {
+    const r = submit([{ relation: 'admit', principalHex: device(i), role: 'writer' }])
+    times.push(r.ms)
+    fuels.push(r.fuel)
+  }
+  times.sort((a, b) => a - b)
+  fuels.sort((a, b) => a - b)
+  const r0 = performance.now()
+  const replayed = replayAuthority(genesis, history)
+  const replayMs = performance.now() - r0
+  assert(replayed.rejected === 0 && replayed.registers.roles.size === members + 1, 'authority replay must reproduce every admission')
+  return { medianMs: times[times.length >> 1]!, fuel: fuels[fuels.length >> 1]!, replayMs }
+}
+
+function checkAuthorityAdmissionScaling(): Record<string, number> {
+  const at250 = measureAuthorityAdmission(250, 20)
+  const at500 = measureAuthorityAdmission(500, 20)
+  // Counter: the incremental engine maintains one admission in O(changed), whatever the membership
+  assert(at500.fuel <= at250.fuel * 1.5, `authority admission fuel must not grow with members: ${at250.fuel} at 250, ${at500.fuel} at 500`)
+  const ratio = at500.medianMs / Math.max(at250.medianMs, 0.5)
+  assert(ratio < 2.5, `authority admission time must stay flat as members double: ${at250.medianMs.toFixed(2)} ms at 250, ${at500.medianMs.toFixed(2)} ms at 500 (x${ratio.toFixed(2)})`)
+  assert(at500.medianMs <= 100, `an admission fact at 500 members took ${at500.medianMs.toFixed(2)} ms (> 100 ms)`)
+  assert(at500.replayMs <= 30_000, `replaying a 500-member authority history took ${Math.round(at500.replayMs)} ms (> 30 s)`)
+  const round = (x: number): number => Math.round(x * 100) / 100
+  return {
+    admitMs250: round(at250.medianMs),
+    admitMs500: round(at500.medianMs),
+    admitFuel250: at250.fuel,
+    admitFuel500: at500.fuel,
+    replay500Ms: Math.round(at500.replayMs),
   }
 }
 
@@ -442,7 +546,9 @@ async function checkLogSessionBatchedCatchup(): Promise<Record<string, number>> 
   await author(15, N)
   await aliceS.syncWithHost()
 
-  // 1-RTT boot with 15 delta entries must run reduce ONCE per delta entry (15), NEVER O(k^2) = 120!
+  // A boot takes only delta entries that continue the session's verified chain: these 15 follow a
+  // checkpoint it has not verified, so the boot folds none of them and the next sync folds the whole
+  // chain from the session's cursor ONCE per entry (30), NEVER O(k^2)
   const bobBoot = new LogSession({
     logId: genesis.logId,
     identity: bob,
@@ -454,7 +560,10 @@ async function checkLogSessionBatchedCatchup(): Promise<Record<string, number>> 
   reduceCalls = 0
   await bobBoot.bootFromHost({ authenticated: true, trustedClaimers: new Set([alice.publicKeyHex]) })
   const bootReduceCalls = reduceCalls
-  assert(bootReduceCalls === 15, `1-RTT boot with 15 deltas expected reduceCalls=15 (batched O(k)), got ${bootReduceCalls}`)
+  assert(bootReduceCalls === 0, `a boot must not fold a delta that does not continue its verified chain, got reduceCalls=${bootReduceCalls}`)
+  await bobBoot.syncWithHost()
+  const bootSyncReduceCalls = reduceCalls
+  assert(bootSyncReduceCalls === N, `the sync after a boot expected reduceCalls=${N} (once per entry), got ${bootSyncReduceCalls}`)
 
   // Full sequenced pullAfter of 30 entries must run reduce ONCE per entry (30), NEVER O(N^2) = 465!
   const bobPull = new LogSession({
@@ -470,7 +579,7 @@ async function checkLogSessionBatchedCatchup(): Promise<Record<string, number>> 
   const pullReduceCalls = reduceCalls
   assert(pullReduceCalls === N, `sequenced pull of ${N} entries expected reduceCalls=${N} (batched O(N)), got ${pullReduceCalls}`)
 
-  return { bootReduceCalls, pullReduceCalls }
+  return { bootReduceCalls, bootSyncReduceCalls, pullReduceCalls }
 }
 
 async function checkSqliteCasCleanForkScaling(): Promise<Record<string, number>> {
@@ -618,9 +727,11 @@ async function checkWasmAuthorityJetMemoryAndWorkerEnvelope(): Promise<Record<st
     wasmMemAfter10kBytes <= MAX_JET_LINEAR_BYTES,
     `authority-jet.wasm linearMemoryBytes=${wasmMemAfter10kBytes} exceeded 32 MiB Worker budget`,
   )
-  // Semi-naive evaluation derives each `can` tuple once: steps track |can| (2N here), never N^2.
-  // Counter-based (the jet reports exact steps), so it cannot flake on a slow runner.
-  assert(res10k.steps <= 4 * N, `authority-jet.wasm 10k-member eval expected steps<=${4 * N} (O(|can|)), got ${res10k.steps}`)
+  // Semi-naive evaluation derives each `can` tuple once, and the steps (the reference's `sqlSteps`) count
+  // each grant read, its indexed `config` probe, and each derived tuple read once as the delta of the
+  // one rule that can join it (`implies`; the delegation rules skip an empty `delegate_edge`) plus its
+  // probe: 5N here, never N^2. Counter-based (the jet reports exact steps), so it cannot flake.
+  assert(res10k.steps <= 5 * N, `authority-jet.wasm 10k-member eval expected steps<=${5 * N} (O(|can|)), got ${res10k.steps}`)
 
   // Repeated evaluation leak check: 100 consecutive evaluations must not steadily grow WASM memory or leak JS heap
   const smallInput: WasmJetInput = {
@@ -658,6 +769,7 @@ const report = {
   appendOnlyZeroSettledRewind: await checkAppendOnlyZeroSettledRewind(),
   prollyOlogNMutationAndDiff: await checkProllyOlogNMutationAndDiff(),
   datalogO1DeltaAndSemiNaiveJet: await checkDatalogO1DeltaAndSemiNaiveJet(),
+  authorityAdmissionScaling: checkAuthorityAdmissionScaling(),
   negentropyO1PrefixFingerprints: checkNegentropyO1PrefixFingerprints(),
   logSessionBatchedCatchup: await checkLogSessionBatchedCatchup(),
   sqliteCasCleanForkScaling: await checkSqliteCasCleanForkScaling(),
