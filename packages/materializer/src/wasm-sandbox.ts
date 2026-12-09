@@ -74,6 +74,7 @@ export class FuelMeter {
   #casBytes = 0
   #bytesHashed = 0
   #sigVerifies = 0
+  readonly #recordings: FuelChargeRun[][] = []
   /**
    * `deadlineMs` (unmetered consensus calls only): a LOCAL wall-clock watchdog. Past it the meter
    * latches as exhausted and `stuck` (every path stops as on exhaustion) and the sandbox throws
@@ -118,42 +119,102 @@ export class FuelMeter {
   /**
    * Record a typed deterministic counter delta and debit the corresponding fuel units
    * (using the sovereign `costSchedule` when configured, or `unscheduledUnits` otherwise).
+   * Once the meter is exhausted it throws before counting, so the usage of an exhausted call is
+   * the usage up to and including the charge that exhausted it.
    */
   chargeResource(kind: UsageCounterKind, delta: number, unscheduledUnits?: number): void {
-    if (delta > 0) {
-      switch (kind) {
-        case 'wasmOps': this.#wasmOps += delta; break
-        case 'jsTicks': this.#jsTicks += delta; break
-        case 'sqlSteps': this.#sqlSteps += delta; break
-        case 'pageReads': this.#pageReads += delta; break
-        case 'pageWrites': this.#pageWrites += delta; break
-        case 'casBytes': this.#casBytes += delta; break
-        case 'bytesHashed': this.#bytesHashed += delta; break
-        case 'sigVerifies': this.#sigVerifies += delta; break
-      }
-    }
-    const units = this.#costSchedule !== null
-      ? delta * this.#costSchedule.weights[kind]
-      : (unscheduledUnits ?? delta)
-    this.charge(units)
+    this.#apply(kind, delta, unscheduledUnits ?? delta, 1)
   }
   /** Debit `units`; throws `FuelExhaustedError` (and latches exhaustion) when over budget. */
   charge(units: number): void {
+    this.#apply(null, 0, units, 1)
+  }
+  /**
+   * Start recording every charge made to this meter (nested recordings each see every charge).
+   * A recording made of a computation that is a function of its own inputs (a phase-1 VM image, a
+   * pure nested query) replays onto any meter (`replay`) exactly as running it again would charge:
+   * the same counters, the same units under that meter's cost schedule, and exhaustion on the same
+   * charge. Stop it with `stopRecording`.
+   */
+  record(): FuelRecording {
+    const recording: FuelChargeRun[] = []
+    this.#recordings.push(recording)
+    return recording
+  }
+  stopRecording(recording: FuelRecording): void {
+    const i = this.#recordings.lastIndexOf(recording as FuelChargeRun[])
+    if (i >= 0) this.#recordings.splice(i, 1)
+  }
+  /** Charge a recording's charges in order, as if the recorded computation ran again on this meter. */
+  replay(recording: FuelRecording): void {
+    for (let i = 0; i < recording.length; i++) {
+      const run = recording[i]!
+      this.#apply(run.kind, run.delta, run.unscheduled, run.count)
+    }
+  }
+  /** `count` identical charges (one per call outside `replay`). */
+  #apply(kind: UsageCounterKind | null, delta: number, unscheduled: number, count: number): void {
     if (this.#exhausted) throw new FuelExhaustedError()
-    if (this.#deadlineMs !== Infinity && (++this.#checks & 15) === 0 && Date.now() > this.#deadlineMs) {
-      this.#stuck = true
-      this.#exhausted = true
-      throw new FuelExhaustedError()
+    if (this.#deadlineMs !== Infinity) {
+      const before = this.#checks
+      this.#checks += count
+      if ((before >>> 4) !== (this.#checks >>> 4) && Date.now() > this.#deadlineMs) {
+        this.#stuck = true
+        this.#exhausted = true
+        throw new FuelExhaustedError()
+      }
+    }
+    const units = kind !== null && this.#costSchedule !== null ? delta * this.#costSchedule.weights[kind] : unscheduled
+    // How many of the `count` charges are made: all of them, or up to and including the first
+    // one past the budget
+    const fits = units <= 0 ? Infinity : count === 1 ? (units > this.#remaining ? 0 : 1) : affordable(this.#remaining, units)
+    const made = fits < count ? fits + 1 : count
+    for (let r = 0; r < this.#recordings.length; r++) {
+      const recording = this.#recordings[r]!
+      const last = recording.at(-1)
+      if (last !== undefined && last.kind === kind && last.delta === delta && last.unscheduled === unscheduled) last.count += made
+      else recording.push({ kind, delta, unscheduled, count: made })
+    }
+    if (kind !== null && delta > 0) {
+      const added = delta * made
+      switch (kind) {
+        case 'wasmOps': this.#wasmOps += added; break
+        case 'jsTicks': this.#jsTicks += added; break
+        case 'sqlSteps': this.#sqlSteps += added; break
+        case 'pageReads': this.#pageReads += added; break
+        case 'pageWrites': this.#pageWrites += added; break
+        case 'casBytes': this.#casBytes += added; break
+        case 'bytesHashed': this.#bytesHashed += added; break
+        case 'sigVerifies': this.#sigVerifies += added; break
+      }
     }
     if (units <= 0) return
-    if (units > this.#remaining) {
+    if (made > fits) {
       this.#remaining = 0
       this.#exhausted = true
       throw new FuelExhaustedError()
     }
-    this.#remaining -= units
+    this.#remaining -= units * made
   }
 }
+
+/** The largest n with n * units <= remaining (exact for safe integers). */
+function affordable(remaining: number, units: number): number {
+  let n = Math.floor(remaining / units)
+  while (n > 0 && n * units > remaining) n--
+  while ((n + 1) * units <= remaining) n++
+  return n
+}
+
+/** One run of identical charges in a `FuelRecording`. */
+interface FuelChargeRun {
+  readonly kind: UsageCounterKind | null
+  readonly delta: number
+  readonly unscheduled: number
+  count: number
+}
+/** The charges a meter recorded (`FuelMeter.record`), in order, run-length encoded. */
+export type FuelRecording = readonly Readonly<FuelChargeRun>[]
 
 /** Fuel limit of an unmetered invocation: never reached; the local watchdog bounds it instead. */
 export const UNMETERED_FUEL = Number.MAX_SAFE_INTEGER

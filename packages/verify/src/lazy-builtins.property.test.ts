@@ -1,8 +1,9 @@
 /**
  * Loading a heavy builtin is a host concern (`BuiltinRuntime`, docs/PERFORMANCE.md "Lazy builtins"):
  * whether SQLite-CAS was preloaded, prefetched before or during a replay, loaded lazily by the
- * first call that imports it, or loaded only after failed attempts, every call answers the same
- * value, usage and SQLite root. A failed load never becomes a program outcome: the call is
+ * first call that imports it, or loaded only after failed attempts, and whether the call runs
+ * from a warm QuickJS image or on a fresh SQLite-CAS instance, every call answers the same value,
+ * usage and SQLite root. A failed load never becomes a program outcome: the call is
  * interrupted (`UnsupportedReducerRuntimeError`) and runs again, unchanged, once it loads.
  */
 import { describe, expect, it } from 'vitest'
@@ -79,8 +80,11 @@ describe('heavy builtins: loading never changes replay', () => {
       return { results, state, interrupted }
     }
 
-    await fc.assert(fc.asyncProperty(fc.array(op, { minLength: 1, maxLength: 8 }), schedule, async (ops, how) => {
-      const reference = new QuickJsSandbox({ sqliteDriver: driver, vmImages: false })
+    // The reference runs cold (no images, no memo), on the shared driver or a fresh SQLite-CAS
+    // instance; the lazy sandbox with or without warm images.
+    const cache = fc.record({ images: fc.boolean(), freshDriver: fc.boolean() })
+    await fc.assert(fc.asyncProperty(fc.array(op, { minLength: 1, maxLength: 8 }), schedule, cache, async (ops, how, caches) => {
+      const reference = new QuickJsSandbox({ sqliteDriver: caches.freshDriver ? await createSqliteCasDriver() : driver, vmImages: false, nestedQueryMemo: false })
       let loads = 0
       let failures = how.failures
       const provider: BuiltinProvider<'chronolog:sqlite'> = {
@@ -92,7 +96,7 @@ describe('heavy builtins: loading never changes replay', () => {
         },
       }
       const builtins = new BuiltinRuntime({ providers: [provider], schedule: work => work() })
-      const lazy = new QuickJsSandbox({ builtins, vmImages: false })
+      const lazy = new QuickJsSandbox({ builtins, vmImages: caches.images })
       try {
         const expected = await replay(reference, ops)
         const actual = await replay(lazy, ops, how.mode !== 'prefetch' ? undefined : async i => {

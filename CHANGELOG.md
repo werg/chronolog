@@ -6,6 +6,13 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ## Unreleased
 
+- Fuel no longer depends on what a replica has cached. A call restored from a warm QuickJS image charged its phase 1 as bare fuel units, so its `UsageVector` lacked phase 1's `jsTicks` (0 where a cold call counted 1 or more). A memoized nested query likewise lost its counters. Both also charged units recorded under another cost schedule. A page log's fold charges each call's usage to the fact's meter (`chargeUsage`), so replicas with and without warm images folded the same fact to different meters, and at a tight budget to different outcomes and state roots.
+  - `FuelMeter.record()` / `replay()` now record and replay every charge: each counter, the units under the replaying meter's schedule, and exhaustion on the same charge. Images and the nested-query memo store these recordings, and neither cache key holds the budget any more.
+  - Once a meter is exhausted, later charges throw before counting.
+  - The heap is measured at fixed interrupt-tick counts of each context, not at positions of the shared meter.
+  - Usage is reported on every outcome, including one that ends in phase 1.
+  - Layer 3 property `fuel-usage-invariance.property.test.ts` in `@chronolog/verify` runs random programs and budgets through cold, warm-image, memo, reducer-worker and mixed replicas. It checks sandbox results and usage, page-log fold meters, and `TopicKernel` roots, outcomes and usage. `lazy-builtins.property.test.ts` now also runs with images and with a fresh SQLite-CAS instance.
+
 - Pinned reducers can invoke bounded `wasi-proc-v1` programs through the existing `chronolog:derive` table. `putWasiProcessDescriptor` binds executable content and memory/fuel limits; the standard process evaluator supplies replayable result and derivation references. Claims carry the actual execution profile, require the exact captured context, and retain the independent-verification barrier before effects or checkpoints. Missing content and host/storage/memory-growth failures interrupt execution; deterministic guest failures remain stable refusals. The WASI adapter loads only when executed, reuses compiled code with fresh instances, and its descriptors do not prefetch the machine emulator. Private-domain derivations remain refused.
 - `LogApplicationSession.submit({ attest: true })` includes execution claims in the same signed fact as its commands. Durable and concurrent retries retain the original fact and its original claims. Finalization reports the actual failing command part when an atomic publication is refused. Layer 3 generated replay/claim-mutation coverage and real independent application-session tests cover the new reducer path.
 

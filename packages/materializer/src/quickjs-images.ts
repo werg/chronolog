@@ -21,7 +21,10 @@ import { perfCount } from '@chronolog/canonical'
  * `MemoryLayout`) of a dedicated QuickJS WASM instance captured at the end of a clean phase 1, plus the few JS-side tables (`hostRefs`, callback registrations, lazily cached
  * context handles) that point into it. Restoring the image puts the instance back into exactly the
  * state a fresh phase 1 would have produced, interrupt counter, GC thresholds and memory accounting
- * included, so fuel, memory-limit and stack behaviour of phase 2 are those of a fresh context.
+ * included, so fuel, memory-limit and stack behaviour of phase 2 are those of a fresh context. The
+ * sandbox replays the meter charges phase 1 made (`FuelMeter.record` / `replay`: every usage
+ * counter, the units under the caller's cost schedule, exhaustion on the same charge), so a
+ * restored call reports the usage of a cold one.
  *
  * Instances are per invocation depth (a nested `ctx.query()` restores a different instance while
  * its caller's WASM frames are live) and shared by every sandbox using the same QuickJS build: an
@@ -192,8 +195,6 @@ export interface VmImage<Shell> {
   readonly key: string
   readonly slot: VmImageSlot
   readonly shell: Shell
-  /** Fuel phase 1 consumed; charged on every restore. */
-  readonly fuel: number
   readonly memory: MemoryImage
   readonly runtime: QuickJSRuntime
   readonly context: QuickJSContext
@@ -222,13 +223,12 @@ export class VmImageSlot {
     restoreMemory(heapOf(this.qjs), this.#pristine, this.#layout)
   }
 
-  capture<Shell>(key: string, shell: Shell, fuel: number, runtime: QuickJSRuntime, context: QuickJSContext): VmImage<Shell> {
+  capture<Shell>(key: string, shell: Shell, runtime: QuickJSRuntime, context: QuickJSContext): VmImage<Shell> {
     const rt = runtime as unknown as RuntimeInternals
     const image: VmImage<Shell> = {
       key,
       slot: this,
       shell,
-      fuel,
       memory: captureMemory(heapOf(this.qjs), this.#layout),
       runtime,
       context,

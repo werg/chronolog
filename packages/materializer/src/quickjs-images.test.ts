@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { perfCounters, utf8 } from '@chronolog/canonical'
 import { operationIdDigest, type JsonValue, type LogGenesis, type OperationCore, type TopicUpdate } from '@chronolog/protocol'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
+import { DEFAULT_COST_SCHEDULE, type CostSchedule } from '@chronolog/kernel'
 import { MissingDependencyError, QUICKJS_RUNTIME_ID, QuickJsSandbox, type ReducerInvocationInput, type ReducerInvocationResult } from './quickjs-sandbox.js'
 import { TopicKernel, type KernelOperationInput } from './kernel.js'
 
@@ -60,6 +61,9 @@ async function setup() {
   })
   return input
 }
+
+/** A cost schedule that weighs interrupt ticks heavily (phase 1's charges must follow it). */
+const HEAVY_TICKS: CostSchedule = { ...DEFAULT_COST_SCHEDULE, weights: { ...DEFAULT_COST_SCHEDULE.weights, jsTicks: 97 } }
 
 const restores = (): number => perfCounters()['vm.image.restore'] ?? 0
 const captures = (): number => perfCounters()['vm.image.capture'] ?? 0
@@ -161,8 +165,8 @@ describe('warm QuickJS images', () => {
       expect(lo).toBeGreaterThan(2)
       expect(await threeWays(fresh, warm, input({ maxFuel: lo, payload: { loop: 50_000 } }))).toMatchObject({ ok: true })
       expect(await threeWays(fresh, warm, input({ maxFuel: lo - 1, payload: { loop: 50_000 } }))).toEqual({ ok: false, code: 'vm:fuel_exhausted' })
-      // A budget phase 1 alone exhausts: nothing is captured, and the result is the same.
-      expect(await threeWays(fresh, warm, input({ maxFuel: 1, payload: {} }), false)).toEqual({ ok: false, code: 'vm:fuel_exhausted' })
+      // A budget phase 1 alone exhausts: the image (keyed without the budget) exhausts on the same charge.
+      expect(await threeWays(fresh, warm, input({ maxFuel: 1, payload: {} }))).toEqual({ ok: false, code: 'vm:fuel_exhausted' })
     } finally { fresh.dispose(); warm.dispose() }
   })
 
@@ -185,6 +189,55 @@ describe('warm QuickJS images', () => {
       expect(await nestedLimit(warm)).toBe(await nestedLimit(fresh))
     } finally { fresh.dispose(); warm.dispose() }
   })
+
+  it('report the same usage on every path: cold, captured, restored, memoized nested queries, any cost schedule', async () => {
+    // A restored image used to charge phase 1 as bare fuel units (jsTicks 0 where a cold call
+    // counted them), a memoized nested query likewise, and both in the units of the cost schedule
+    // they were recorded under.
+    const input = await setup()
+    const cold = new QuickJsSandbox({ vmImages: false, nestedQueryMemo: false })
+    const memo = new QuickJsSandbox({ vmImages: false })
+    const warm = new QuickJsSandbox()
+    try {
+      for (const over of [{}, { costSchedule: DEFAULT_COST_SCHEDULE }, { costSchedule: HEAVY_TICKS }]) {
+        for (const payload of [{ loop: 50_000 }, { mode: 'query', n: 4 }, { mode: 'throw' }, { mode: 'invalid' }]) {
+          const call = input({ ...over, payload, reportUsage: true })
+          const expected = await cold.invoke(call)
+          expect(expected.usage?.jsTicks).toBeGreaterThan(0)
+          const r0 = restores()
+          // Captured (or restored from an image another schedule captured), then restored; the memo
+          // sandbox runs the nested query, then replays it.
+          for (const sb of [warm, warm, memo, memo]) expect(await sb.invoke(call)).toEqual(expected)
+          expect(restores()).toBeGreaterThan(r0)
+        }
+      }
+    } finally { cold.dispose(); memo.dispose(); warm.dispose() }
+  })
+
+  it('exhaust on the same charge with the same usage at every budget through phase 1, phase 2 and nested queries', async () => {
+    const input = await setup()
+    const cold = new QuickJsSandbox({ vmImages: false, nestedQueryMemo: false })
+    const warm = new QuickJsSandbox()
+    try {
+      for (const payload of [{ loop: 30_000 }, { mode: 'query', n: 1 }]) {
+        for (const costSchedule of [undefined, DEFAULT_COST_SCHEDULE]) {
+          const call = (maxFuel: number) => input({ maxFuel, payload, reportUsage: true, ...(costSchedule === undefined ? {} : { costSchedule }) })
+          // Warm the image and the memo with an ample budget, then walk every budget up to success.
+          expect((await warm.invoke(call(200_000))).ok).toBe(true)
+          let exhausted = 0
+          for (let maxFuel = 1; ; maxFuel++) {
+            const expected = await cold.invoke(call(maxFuel))
+            expect(await warm.invoke(call(maxFuel))).toEqual(expected)
+            if (expected.ok) break
+            expect(expected).toMatchObject({ code: 'vm:fuel_exhausted' })
+            exhausted++
+            expect(maxFuel).toBeLessThan(2_000)
+          }
+          expect(exhausted).toBeGreaterThan(2)
+        }
+      }
+    } finally { cold.dispose(); warm.dispose() }
+  }, 120_000)
 
   it('reuses an image only where the caller can read every module it compiled', async () => {
     const input = await setup()

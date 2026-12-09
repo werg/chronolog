@@ -60,6 +60,7 @@ import {
 import {
   FuelExhaustedError,
   FuelMeter,
+  type FuelRecording,
   ReducerStuckError,
   UNMETERED_FUEL,
   HOST_CALL_FUEL,
@@ -698,7 +699,7 @@ function nestedQueryMemoKey(input: ReducerInvocationInput, depth: number, payloa
   // The state enters by its (memoized) Merkle hash, so building the key costs O(1) in its size.
   return JSON.stringify([
     depth, input.local === true, input.closedImports === true, input.executionEnvironment, input.moduleSpecifier, input.exportName, input.logId, input.casPartition,
-    input.maxMemoryBytes, input.maxFuel, jsonDigest(input.state).hash, configJson(input.observationValues), configJson(input.keyExposureValues), configJson(input.publicInterpretationContext === undefined ? input.interpretationContext : [input.interpretationContext ?? null, input.publicInterpretationContext]),
+    input.maxMemoryBytes, jsonDigest(input.state).hash, configJson(input.observationValues), configJson(input.keyExposureValues), configJson(input.publicInterpretationContext === undefined ? input.interpretationContext : [input.interpretationContext ?? null, input.publicInterpretationContext]),
   ]) + '\u0000' + configJson(input.imports) + '\u0000' + configJson(input.builtins) + '\u0000' + configJson(input.config) +
     '\u0000' + configJson(input.authorityGrants) + '\u0000' + payloadJson
 }
@@ -755,12 +756,25 @@ interface VmShell {
   readonly installed: readonly HostBuiltin[]
   /** Module CAS hashes phase 1 resolved. */
   readonly modules: readonly string[]
+  /** The meter charges phase 1 made, replayed on every restore. */
+  readonly charges: FuelRecording
+  /** Interrupt ticks phase 1 counted (where phase 2's memory checks fall). */
+  readonly ticks: number
+}
+
+/**
+ * The result with the meter's usage when the caller asked for it (`reportUsage` / `costSchedule`),
+ * on every outcome: one that ends in phase 1 (module load, fuel, memory) reports what it charged.
+ */
+function withUsage(input: ReducerInvocationInput, result: ReducerInvocationResult, fuel: FuelMeter): ReducerInvocationResult {
+  if (result.usage !== undefined || (input.costSchedule === undefined && input.reportUsage !== true)) return result
+  return { ...result, usage: fuel.usage() }
 }
 
 /** Everything phase 1 depends on. */
 function vmImageKey(input: ReducerInvocationInput, depth: number, sqliteBuiltinId: string | null): string {
   return JSON.stringify([
-    depth, input.maxMemoryBytes, input.maxFuel, input.casPartition === 'public' ? 'public' : 'any', sqliteBuiltinId,
+    depth, input.maxMemoryBytes, input.casPartition === 'public' ? 'public' : 'any', sqliteBuiltinId,
     input.closedImports === true, input.moduleSpecifier, input.exportName, input.machine ?? null, input.derive !== undefined,
   ]) + '\u0000' + configJson(input.builtins) + '\u0000' + configJson(input.imports)
 }
@@ -912,7 +926,7 @@ export class QuickJsSandbox {
    * fresh runtime per consensus call, so a hit charges exactly the fuel a cold run would and ends
    * the same way.
    */
-  readonly #nestedQueryMemo = new Map<string, { readonly value: JsonValue; readonly fuel: number }>()
+  readonly #nestedQueryMemo = new Map<string, { readonly value: JsonValue; readonly charges: FuelRecording }>()
   /** Content-addressed immutable cache: casHash -> parsed chronolog-pkg/v1 manifest or decoded UTF-8 JS source. */
   readonly #moduleCache = new Map<string, DecodedCasModule>()
   readonly #wasmSandbox = new WasmSandbox()
@@ -1016,9 +1030,9 @@ export class QuickJsSandbox {
   /**
    * Inspect a module CAS node (demand-paging if needed) to check whether it is a pure-WASM package.
    */
-  #rememberNestedQuery(key: string, value: JsonValue, fuel: number): void {
+  #rememberNestedQuery(key: string, value: JsonValue, charges: FuelRecording): void {
     if (this.#nestedQueryMemo.size >= NESTED_QUERY_MEMO_MAX) this.#nestedQueryMemo.delete(this.#nestedQueryMemo.keys().next().value!)
-    this.#nestedQueryMemo.set(key, { value, fuel })
+    this.#nestedQueryMemo.set(key, { value, charges })
   }
 
   #inspectCasModuleSync(
@@ -1155,7 +1169,7 @@ export class QuickJsSandbox {
           }
           const result = this.#invokeSync(qjs, input, 0, fuel, newStackLatch())
           if (fuel.stuck) throw new ReducerStuckError()
-          return result
+          return withUsage(input, result, fuel)
         } catch (err) {
           if (err instanceof MissingDependencyError && await input.cas.ensureLoaded(err.hash, readPartition, err.parent === undefined ? {} : { siblingsOf: err.parent })) {
             if (faulted.has(err.hash)) repeats++
@@ -1187,7 +1201,7 @@ export class QuickJsSandbox {
       meters.push(fuel)
       const result = this.#invokeSync(qjs, input, 0, fuel)
       if (fuel.stuck) throw new ReducerStuckError()
-      return result
+      return withUsage(input, result, fuel)
     } finally {
       release()
     }
@@ -1269,12 +1283,18 @@ export class QuickJsSandbox {
     const memo = this.#nestedMemo ? this.#nestedQueryMemo.get(memoKey) : undefined
     if (memo !== undefined) {
       perfCount('vm.query.memo')
-      fuel.charge(memo.fuel)
+      // Its charges as running it again makes them (counters, units, exhaustion on the same charge)
+      fuel.replay(memo.charges)
       return memo.value
     }
-    const fuelBefore = fuel.used
     const purity: PurityProbe = { touched: false }
-    const nestedRes = this.#invokeSync(qjs, nestedInput, depth + 1, fuel, stack, purity)
+    const charges = this.#nestedMemo ? fuel.record() : null
+    let nestedRes: ReducerInvocationResult
+    try {
+      nestedRes = this.#invokeSync(qjs, nestedInput, depth + 1, fuel, stack, purity)
+    } finally {
+      if (charges !== null) fuel.stopRecording(charges)
+    }
     if (fuel.exhausted) throw new FuelExhaustedError()
     if (!nestedRes.ok) {
       if (nestedRes.code === 'vm:missing_method:query') {
@@ -1282,7 +1302,7 @@ export class QuickJsSandbox {
       }
       throw new Error(`TOPIC_QUERY_FAILED:${nestedRes.code}:${nestedRes.detail ?? ''}`)
     }
-    if (this.#nestedMemo && !purity.touched && !stack.exhausted) this.#rememberNestedQuery(memoKey, nestedRes.value, fuel.used - fuelBefore)
+    if (charges !== null && !purity.touched && !stack.exhausted) this.#rememberNestedQuery(memoKey, nestedRes.value, charges)
     return nestedRes.value
   }
 
@@ -1366,6 +1386,8 @@ export class QuickJsSandbox {
     /** Module CAS nodes phase 1 resolved (an image is reused only where they are all readable). */
     const modules = image === undefined ? new Set<string>() : null
     let phase1 = image === undefined
+    /** Interrupt ticks this context counted (phase 1's included, restored with an image). */
+    let ticks = image !== undefined ? image.shell.ticks : 0
     /** A host function ran during phase 1: its effects are per call, so phase 1 is not captured. */
     let phase1Dirty = false
     let openDbs: Map<number, SqliteDbHandle> | null = null
@@ -1539,16 +1561,19 @@ export class QuickJsSandbox {
     let installHost: (builtin: HostBuiltin) => void = () => { throw new Error('HOST_NOT_READY') }
 
     try {
-      // Deterministic fuel metering: one unit per interrupt tick (the tick counter lives in the fresh
-      // context, so tick positions are identical on every replica). Wall clock only for local reads.
+      // Deterministic fuel metering: one `jsTicks` per interrupt tick. QuickJS's interrupt counter
+      // lives in the fresh (or restored) context, so tick positions are identical on every replica;
+      // the heap is measured at fixed tick counts of this context (`ticks`), never at positions of
+      // the shared meter, so the checks fall alike whatever the caller or cost schedule charged
+      // before. Wall clock only for local reads.
       const onLogOnly = input.executionEnvironment === 'on-log'
       const interrupt = onLogOnly
         ? (): boolean => {
           settleGrowth()
           if (interruption !== null || stack.hostFault !== null || fuel.exhausted || stack.exhausted || memoryExceeded || stack.forbiddenDependency !== undefined || stack.undeclaredContent !== undefined) return true
           try { fuel.chargeResource('jsTicks', 1, 1) } catch { return true }
-          const used = fuel.used
-          if ((used <= MEMORY_CHECK_TICKS ? (used & (used - 1)) === 0 : used % MEMORY_CHECK_TICKS === 0) &&
+          const n = ++ticks
+          if ((n <= MEMORY_CHECK_TICKS ? (n & (n - 1)) === 0 : n % MEMORY_CHECK_TICKS === 0) &&
               heapUsedBytes(runtime) > input.maxMemoryBytes &&
               !(collectGarbage(runtime, ctx, input.maxMemoryBytes) && heapUsedBytes(runtime) <= input.maxMemoryBytes)) {
             memoryExceeded = true
@@ -1564,8 +1589,8 @@ export class QuickJsSandbox {
           settleGrowth()
           if (interruption !== null || stack.hostFault !== null || fuel.exhausted || stack.exhausted || memoryExceeded || stack.undeclaredContent !== undefined) return true
           try { fuel.chargeResource('jsTicks', 1, 1) } catch { return true }
-          const used = fuel.used
-          if ((used <= MEMORY_CHECK_TICKS ? (used & (used - 1)) === 0 : used % MEMORY_CHECK_TICKS === 0) &&
+          const n = ++ticks
+          if ((n <= MEMORY_CHECK_TICKS ? (n & (n - 1)) === 0 : n % MEMORY_CHECK_TICKS === 0) &&
               heapUsedBytes(runtime) > input.maxMemoryBytes &&
               !(collectGarbage(runtime, ctx, input.maxMemoryBytes) && heapUsedBytes(runtime) <= input.maxMemoryBytes)) {
             memoryExceeded = true
@@ -2786,60 +2811,68 @@ export class QuickJsSandbox {
         let viewNode: QuickJSHandle
         let entry: QuickJSHandle
         if (image === undefined) {
-          const fuelBefore = fuel.used
-          const preludeRes = ctx.evalCode(DETERMINISM_PRELUDE, '__prelude__.js')
-          if (preludeRes.error) { preludeRes.error.dispose(); return preludeFailure() }
-          const preludeOut = own(preludeRes.value)
-          hostObj = own(ctx.newObject())
-          ctx.setProp(ctx.global, '__chronologHost', hostObj)
-          const intrinsics = Array.from({ length: 9 }, (_, i) => own(ctx.getProp(preludeOut, i)))
-          ;[jsonH, , jsonStringifyH, stringH, objectIsH, makeCtxH, exportH, viewRootH] = intrinsics as [QuickJSHandle, QuickJSHandle, QuickJSHandle, QuickJSHandle, QuickJSHandle, QuickJSHandle, QuickJSHandle, QuickJSHandle]
-          members = CTX_MEMBER_NAMES.map(name => own(ctx.newFunction(name, (...args) => { perfCount('vm.bridge.member'); return cell.call.member(name, args) })))
-          viewNode = own(ctx.newFunction('node', (idH, keyH) => { perfCount('vm.bridge.view'); return cell.call.view(idH, keyH) }))
-          const bound = ctx.callFunction(intrinsics[8]!, ctx.undefined, viewNode)
-          if (bound.error) { bound.error.dispose(); return preludeFailure() }
-          bound.value.dispose()
+          // Phase 1's charges, kept with its image when one is captured
+          const phase1Charges = slot !== undefined ? fuel.record() : null
+          try {
+            const preludeRes = ctx.evalCode(DETERMINISM_PRELUDE, '__prelude__.js')
+            if (preludeRes.error) { preludeRes.error.dispose(); return preludeFailure() }
+            const preludeOut = own(preludeRes.value)
+            hostObj = own(ctx.newObject())
+            ctx.setProp(ctx.global, '__chronologHost', hostObj)
+            const intrinsics = Array.from({ length: 9 }, (_, i) => own(ctx.getProp(preludeOut, i)))
+            ;[jsonH, , jsonStringifyH, stringH, objectIsH, makeCtxH, exportH, viewRootH] = intrinsics as [QuickJSHandle, QuickJSHandle, QuickJSHandle, QuickJSHandle, QuickJSHandle, QuickJSHandle, QuickJSHandle, QuickJSHandle]
+            members = CTX_MEMBER_NAMES.map(name => own(ctx.newFunction(name, (...args) => { perfCount('vm.bridge.member'); return cell.call.member(name, args) })))
+            viewNode = own(ctx.newFunction('node', (idH, keyH) => { perfCount('vm.bridge.view'); return cell.call.view(idH, keyH) }))
+            const bound = ctx.callFunction(intrinsics[8]!, ctx.undefined, viewNode)
+            if (bound.error) { bound.error.dispose(); return preludeFailure() }
+            bound.value.dispose()
 
-          // Load entry module (triggers 2-arg scoped normalizer + Import Map loading)
-          const loadRes = ctx.evalCode(
-            entryModuleSource(input.moduleSpecifier, input.exportName),
-            ENTRY_MODULE_NAME,
-            { type: 'module' },
-          )
-          if (loadRes.error) {
-            const dumped = ctx.dump(loadRes.error) as unknown
-            loadRes.error.dispose()
-            settleGrowth()
-            if (stack.hostFault !== null) throw stack.hostFault
+            // Load entry module (triggers 2-arg scoped normalizer + Import Map loading)
+            const loadRes = ctx.evalCode(
+              entryModuleSource(input.moduleSpecifier, input.exportName),
+              ENTRY_MODULE_NAME,
+              { type: 'module' },
+            )
+            if (loadRes.error) {
+              const dumped = ctx.dump(loadRes.error) as unknown
+              loadRes.error.dispose()
+              settleGrowth()
+              if (stack.hostFault !== null) throw stack.hostFault
+              if (interruption !== null) throw interruption as Error
+              if (memoryExceeded) return { ok: false, code: 'vm:limit', detail: 'out of memory' }
+              if (fuel.exhausted) return { ok: false, code: 'vm:fuel_exhausted' }
+              if (timedOut) throw new OperationalTimeoutError()
+              return { ok: false, code: 'vm:module_load_error', detail: moduleLoadState.error !== null ? moduleLoadState.error.message : formatJsError(dumped) }
+            }
+            entry = own(loadRes.value)
             if (interruption !== null) throw interruption as Error
             if (memoryExceeded) return { ok: false, code: 'vm:limit', detail: 'out of memory' }
             if (fuel.exhausted) return { ok: false, code: 'vm:fuel_exhausted' }
             if (timedOut) throw new OperationalTimeoutError()
-            return { ok: false, code: 'vm:module_load_error', detail: moduleLoadState.error !== null ? moduleLoadState.error.message : formatJsError(dumped) }
-          }
-          entry = own(loadRes.value)
-          if (interruption !== null) throw interruption as Error
-          if (memoryExceeded) return { ok: false, code: 'vm:limit', detail: 'out of memory' }
-          if (fuel.exhausted) return { ok: false, code: 'vm:fuel_exhausted' }
-          if (timedOut) throw new OperationalTimeoutError()
-          phase1 = false
-          if (slot !== undefined && !phase1Dirty && !stack.exhausted && moduleLoadState.error === null) {
-            const shell: VmShell = {
-              cell,
-              hostObj,
-              intrinsics,
-              members,
-              viewNode,
-              entry,
-              installed: Object.freeze(installed === null ? [] : [...installed]),
-              modules: Object.freeze(modules === null ? [] : [...modules]),
+            phase1 = false
+            if (slot !== undefined && !phase1Dirty && !stack.exhausted && moduleLoadState.error === null) {
+              const shell: VmShell = {
+                cell,
+                hostObj,
+                intrinsics,
+                members,
+                viewNode,
+                entry,
+                installed: Object.freeze(installed === null ? [] : [...installed]),
+                modules: Object.freeze(modules === null ? [] : [...modules]),
+                charges: phase1Charges!,
+                ticks,
+              }
+              retainVmImage(slot.capture(imageKey!, shell, runtime, ctx))
             }
-            retainVmImage(slot.capture(imageKey!, shell, fuel.used - fuelBefore, runtime, ctx))
+          } finally {
+            if (phase1Charges !== null) fuel.stopRecording(phase1Charges)
           }
         } else {
           const shell = image.shell
-          // Phase 1's fuel, exactly as the ticks of a fresh phase 1 would have charged it.
-          try { fuel.charge(image.fuel) } catch (err) {
+          // Phase 1's charges, exactly as a fresh phase 1 makes them: the same usage counters, the
+          // units under this meter's cost schedule, and exhaustion on the same charge.
+          try { fuel.replay(shell.charges) } catch (err) {
             if (err instanceof FuelExhaustedError) return { ok: false, code: 'vm:fuel_exhausted' }
             throw err
           }
