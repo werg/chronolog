@@ -72,6 +72,7 @@ import type { CostSchedule, UsageVector } from '@chronolog/kernel'
 import { JsonBridge, VIEW_PRELUDE } from './vm-json-bridge.js'
 import { contentResourceHashes } from './resource-refs.js'
 import { meteredCasOf, PAGES_MODULE_SHIM, PROLLY_MODULE_SHIM, type CasNodeMeter } from './pages-bridge.js'
+import { MACHINE_CYCLES_PER_FUEL, MACHINE_MODULE_SHIM, MachineInstance, machineEmulatorModule, type MachineGrant } from './machine-bridge.js'
 import { jsonDigest } from './json-tree.js'
 import { admissionActorIsTimeIndependent, isStandardAdmissionModule } from './std-modules.js'
 import { ensureVmImageSlot, hasVmImageSlot, retainVmImage, retireVmImageSlot, touchVmImage, vmImageSlot } from './quickjs-images.js'
@@ -366,6 +367,11 @@ export interface ReducerInvocationInput {
   readonly observationValues?: Readonly<Record<string, JsonValue>> | undefined
   readonly imports: Readonly<Record<string, string>>
   readonly builtins: Readonly<Record<string, string>>
+  /**
+   * `chronolog:machine`: the emulators this invocation may open. Only a derivation runner sets it, from
+   * the descriptor it runs; a binding's `builtins` never grants it, and nested invocations never inherit it.
+   */
+  readonly machine?: MachineGrant | undefined
   readonly topicBindings?: Readonly<Record<string, { readonly module: string; readonly export?: string; readonly config?: JsonValue; readonly closedImports?: boolean }>>
   /** Atomic history inclusion fixes permission queries at its pre-state while data evolves. */
   readonly capabilityView?: {
@@ -645,7 +651,7 @@ function entryModuleSource(moduleSpecifier: string, exportName: string): string 
 /** `ctx.mount(name)` body of the former in-VM stub; compiled lazily on first use only. */
 const MOUNT_HELPER_SOURCE = `(m, name) => m && typeof m === 'object' && m.mounts && Object.prototype.hasOwnProperty.call(m.mounts, String(name)) ? m.mounts[String(name)] : null`
 
-type HostBuiltin = 'chronolog:crypto' | 'chronolog:cas' | 'chronolog:wasm' | 'chronolog:sqlite' | 'chronolog:pages' | 'chronolog:prolly'
+type HostBuiltin = 'chronolog:crypto' | 'chronolog:cas' | 'chronolog:wasm' | 'chronolog:sqlite' | 'chronolog:pages' | 'chronolog:prolly' | 'chronolog:machine'
 
 /** `ctx` members implemented by host functions, in the prelude's `makeCtx` argument order. */
 const CTX_MEMBER_NAMES = ['keyExposures', 'observe', 'topic', 'query', 'can', 'mount', 'mountQuery', 'opOutcome', 'topicLastOpId', 'authorLastOpId', 'authorLastOpTime', 'effectId', 'importLocalView'] as const
@@ -688,7 +694,7 @@ interface VmShell {
 function vmImageKey(input: ReducerInvocationInput, depth: number, sqliteBuiltinId: string | null): string {
   return JSON.stringify([
     depth, input.maxMemoryBytes, input.maxFuel, input.casPartition === 'public' ? 'public' : 'any', sqliteBuiltinId,
-    input.closedImports === true, input.moduleSpecifier, input.exportName,
+    input.closedImports === true, input.moduleSpecifier, input.exportName, input.machine ?? null,
   ]) + '\u0000' + configJson(input.builtins) + '\u0000' + configJson(input.imports)
 }
 /** `globalThis.__chronologHost` methods installed when the corresponding builtin shim is loaded. */
@@ -699,6 +705,7 @@ const HOST_BUILTIN_FUNCTIONS: Readonly<Record<HostBuiltin, readonly string[]>> =
   'chronolog:sqlite': ['sqlOpen', 'sqlExec', 'sqlQuery', 'sqlValidateExpr', 'sqlCommit', 'sqlClose'],
   'chronolog:pages': ['pagesOpen', 'pagesSize', 'pagesPageSize', 'pagesRead', 'pagesWrite', 'pagesTruncate', 'pagesCommit', 'pagesClose', 'pagesDiff'],
   'chronolog:prolly': ['prollyEmpty', 'prollyGet', 'prollyMutate', 'prollyRange', 'prollyCount'],
+  'chronolog:machine': ['machineOpen', 'machineStep', 'machineRead9p', 'machineComplete9p', 'machineVsockPush', 'machineVsockDrain', 'machineUart', 'machineCheckpoint', 'machineClose'],
 }
 
 /** The `tx` argument as the reducer sees it (`payload` included), or null. */
@@ -1211,6 +1218,8 @@ export class QuickJsSandbox {
     let nextDbId = 1
     let openPageFiles: Map<number, { readonly file: MerklePageFile; readonly readOnly: boolean }> | null = null
     let nextPageFileId = 1
+    let openMachines: Map<number, MachineInstance> | null = null
+    let nextMachineId = 1
     let interruption: MissingDependencyError | UnsupportedReducerRuntimeError | null = null
     const latchInterruption = (error: unknown): void => {
       if (error instanceof MissingDependencyError || error instanceof UnsupportedReducerRuntimeError) interruption ??= error
@@ -1403,6 +1412,11 @@ export class QuickJsSandbox {
             installHost('chronolog:pages')
             return PAGES_MODULE_SHIM
           }
+          if (moduleName === 'chronolog:machine') {
+            if (input.machine === undefined) return { error: new Error('BUILTIN_NOT_ENABLED:chronolog:machine') }
+            installHost('chronolog:machine')
+            return MACHINE_MODULE_SHIM
+          }
           if (moduleName === 'chronolog:prolly') {
             if (!Object.hasOwn(input.builtins, 'chronolog:prolly')) {
               return { error: new Error('BUILTIN_NOT_ENABLED:chronolog:prolly') }
@@ -1449,7 +1463,9 @@ export class QuickJsSandbox {
 
           // 1. Builtin capability check + per-package capability attenuation
           if (requestedName.startsWith('chronolog:')) {
-            if (!Object.hasOwn(input.builtins, requestedName)) {
+            // `chronolog:machine` is granted by the invocation (a derivation runner), never by `builtins`
+            const granted = requestedName === 'chronolog:machine' ? input.machine !== undefined : Object.hasOwn(input.builtins, requestedName)
+            if (!granted) {
               const err = new Error(`BUILTIN_NOT_ENABLED:${requestedName}`)
               moduleLoadState.error ??= err
               return { error: err }
@@ -2184,6 +2200,98 @@ export class QuickJsSandbox {
                 onMissingCas: h => tripMissing(h, 'cas'),
               }))
               return ctx.newNumber(info.count)
+            })
+          }
+          if (builtin === 'chronolog:machine') {
+            if ((registeredBuiltins & 64) !== 0) return
+            registeredBuiltins |= 64
+            const grant = input.machine
+            if (grant === undefined) throw new Error('BUILTIN_NOT_ENABLED:chronolog:machine')
+            const machine = (idH: QuickJSHandle): MachineInstance => {
+              const m = openMachines?.get(ctx.getNumber(idH))
+              if (m === undefined) throw new Error('MACHINE_HANDLE_CLOSED')
+              return m
+            }
+            const bytesArg = (h: QuickJSHandle): Uint8Array => {
+              const view = ctx.getArrayBuffer(h)
+              try { return view.value.slice() } finally { view.dispose() }
+            }
+            const bytesOut = (b: Uint8Array): QuickJSHandle => {
+              chargeBytes(b.byteLength)
+              return ctx.newArrayBuffer(b.byteOffset === 0 && b.byteLength === b.buffer.byteLength ? b.buffer : b.slice().buffer)
+            }
+            const rootOrNull = (raw: unknown, what: string): string | null => {
+              if (raw === null || raw === undefined) return null
+              const hash = typeof raw === 'string' ? (tryParseCasRef(raw) ?? raw) : ''
+              if (!/^[0-9a-f]{64}$/u.test(hash)) throw new Error(`MACHINE_${what}_INVALID`)
+              reportRootRead(hash)
+              return hash
+            }
+            bindFn('machineOpen', (optsH) => {
+              const opts = JSON.parse(exactString(optsH)) as { emulator?: unknown; snapshot?: unknown; ramRoot?: unknown; profile?: unknown; ramSize?: unknown }
+              const emulator = rootOrNull(opts.emulator, 'EMULATOR')
+              if (emulator === null || !grant.emulators.includes(emulator)) throw new Error('MACHINE_EMULATOR_NOT_GRANTED')
+              const ramSize = opts.ramSize ?? 256 * 1024 * 1024
+              if (typeof ramSize !== 'number' || !Number.isSafeInteger(ramSize) || ramSize <= 0 || ramSize > grant.maxRamBytes || ramSize % 65536 !== 0) throw new Error('MACHINE_RAM_SIZE_INVALID')
+              const profile = opts.profile ?? 1
+              if (profile !== 1 && profile !== 2 && profile !== 3) throw new Error('MACHINE_PROFILE_INVALID')
+              const module = machineEmulatorModule(metered.cas, emulator, h => tripMissing(h, 'cas'))
+              const m = metered.run(meterNodes, () => new MachineInstance({
+                cas: metered.cas,
+                partition: writePartition,
+                readPartitions: readPartition === 'public' ? ['public'] : [writePartition, 'public'],
+                module,
+                snapshotRoot: rootOrNull(opts.snapshot, 'SNAPSHOT'),
+                ramRoot: rootOrNull(opts.ramRoot, 'RAM_ROOT'),
+                profile,
+                ramSize,
+                onMissingCas: (h, parent) => tripMissing(h, 'cas', parent),
+              }))
+              const id = nextMachineId++
+              openMachines ??= new Map()
+              openMachines.set(id, m)
+              return ctx.newNumber(id)
+            })
+            bindFn('machineStep', (idH, maxH, advanceH) => {
+              const m = machine(idH)
+              const requested = ctx.getNumber(maxH)
+              const advance = ctx.getNumber(advanceH)
+              if (!Number.isSafeInteger(requested) || requested < 0 || !Number.isSafeInteger(advance) || advance < 0) throw new Error('MACHINE_STEP_INVALID')
+              fuel.chargeResource('wasmOps', 0, HOST_CALL_FUEL)
+              // Never past what the remaining fuel affords: exhaustion lands on the same cycle everywhere
+              const weight = fuel.costSchedule?.weights.wasmOps
+              const affordable = weight !== undefined && weight > 0 ? Math.floor(fuel.remaining / weight) : fuel.remaining * MACHINE_CYCLES_PER_FUEL
+              const budget = Math.min(requested, affordable)
+              const before = m.cycles
+              const res = metered.run(meterNodes, () => m.step(budget, advance))
+              const ran = res.cycles - before
+              fuel.chargeResource('wasmOps', ran, Math.ceil(ran / MACHINE_CYCLES_PER_FUEL))
+              // Out of fuel before the step's own stop: latch the meter, so no reducer catch can resume
+              if (budget < requested && res.kind === 'cycles') fuel.charge(fuel.remaining + 1)
+              return ctx.newString(JSON.stringify(res))
+            })
+            bindFn('machineRead9p', (idH) => bytesOut(machine(idH).read9p()))
+            bindFn('machineComplete9p', (idH, bytesH) => {
+              const b = bytesArg(bytesH)
+              chargeBytes(b.byteLength)
+              metered.run(meterNodes, () => machine(idH).complete9p(b))
+            })
+            bindFn('machineVsockPush', (idH, bytesH) => {
+              const b = bytesArg(bytesH)
+              chargeBytes(b.byteLength)
+              metered.run(meterNodes, () => machine(idH).vsockPush(b))
+            })
+            bindFn('machineVsockDrain', (idH) => bytesOut(metered.run(meterNodes, () => machine(idH).vsockDrain())))
+            bindFn('machineUart', (idH) => bytesOut(machine(idH).uart()))
+            bindFn('machineCheckpoint', (idH) => {
+              if (input.readOnly) throw new Error('MACHINE_READ_ONLY')
+              const roots = metered.run(meterNodes, () => machine(idH).checkpoint())
+              producedRoots.add(roots.snapshot)
+              producedRoots.add(roots.ramRoot)
+              return ctx.newString(JSON.stringify({ snapshot: casRef(roots.snapshot), ramRoot: casRef(roots.ramRoot) }))
+            })
+            bindFn('machineClose', (idH) => {
+              openMachines?.delete(ctx.getNumber(idH))
             })
           }
         }
