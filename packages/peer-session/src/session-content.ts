@@ -13,6 +13,7 @@ import {
   putPackageDag,
   tryParseCasRef,
   type BytesStore,
+  type CasCompression,
   type CasPartition,
   type CasPublication,
   type ContentAddressedStore,
@@ -136,20 +137,23 @@ export class SessionContent {
   async exportCasNodes(
     hashes: readonly string[],
     includePrivate: boolean,
-    options: { readonly subgraph?: boolean; readonly maxNodes?: number; readonly maxBytes?: number } = {},
+    options: { readonly subgraph?: boolean; readonly maxNodes?: number; readonly maxBytes?: number; readonly compression?: CasCompression } = {},
   ): Promise<SessionCasNode[]> {
+    const compression = options.compression ?? 'none'
     if (options.subgraph === true) {
       const sub = await this.#o.cas.collectSubgraph(hashes, {
         allowedPartition: includePrivate ? 'any' : 'public',
         ...(options.maxNodes === undefined ? {} : { maxNodes: options.maxNodes }),
         ...(options.maxBytes === undefined ? {} : { maxBytes: options.maxBytes }),
+        compression,
       })
       return [...sub]
     }
     const out: SessionCasNode[] = []
     for (const hash of hashes) {
       for (const partition of includePrivate ? ['public', 'private'] as const : ['public'] as const) {
-        const raw = await this.#o.cas.getRaw(hash, partition)
+        // Only a public node may leave compressed (as stored); a private one always goes plain.
+        const raw = partition === 'public' ? (await this.#o.cas.getTransferBody(hash, compression))?.body ?? null : await this.#o.cas.getRaw(hash, partition)
         if (raw !== null) { out.push({ hash, bytes: raw, partition }); break }
       }
     }
@@ -166,7 +170,8 @@ export class SessionContent {
       this.#mirrorAttempted.add(hash)
       for (const mirror of this.#o.casMirrors) {
         try {
-          const nodes = await mirror.fetchSubgraph(hash, { maxNodes: 256, maxBytes: 8 * 1024 * 1024 })
+          // 2048 nodes: 8 MiB of 4 KiB pages (RAM, SQLite) in one round trip.
+          const nodes = await mirror.fetchSubgraph(hash, { maxNodes: 2048, maxBytes: 8 * 1024 * 1024 })
           if (nodes.length === 0) continue
           addedTotal += await this.#publishing([hash], async scoped => {
             const added = await scoped.putManyVerified(nodes.map(n => ({ hash: n.hash, bytes: n.bytes, partition: 'public' as const })))

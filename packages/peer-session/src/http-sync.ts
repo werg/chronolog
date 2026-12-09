@@ -14,6 +14,7 @@ import {
   type ReconcileRange,
 } from './reconcile.js'
 export { FactIdSet } from './reconcile.js'
+import { encodeCasBody, hashCasNode, isCompressedCasBody, type CasCompression } from '@chronolog/records'
 import { normalizeVerifiedCasNode, type MirrorCasNode } from './cas-mirror.js'
 
 const HEX32 = /^[0-9a-f]{64}$/u
@@ -39,6 +40,12 @@ export interface HttpSyncPayload {
   readonly more?: boolean
   /** Reply only: some requested CAS nodes did not fit; request the unanswered hashes again. */
   readonly casMore?: boolean
+  /**
+   * Node body encodings this side reads in `casPush` (`deflate-raw`). A request that lists it gets
+   * compressed bodies back; a reply that lists it says the server reads compressed pushes. Every
+   * body names its own encoding (`encodeCasBody`), and only plain canonical bytes are hashed.
+   */
+  readonly casEncodings?: readonly 'deflate-raw'[]
   /** Reply only: how many of the request's pushed facts the server stored. */
   readonly accepted?: number
   /** Reply only: pushed facts the store refused (absent ids were stored or already held). */
@@ -217,6 +224,7 @@ export function encodeHttpSyncPayload(payload: HttpSyncPayload): Uint8Array {
   if (payload.meta !== undefined) {
     map.set('meta', unknownToCbor(payload.meta))
   }
+  if (payload.casEncodings !== undefined && payload.casEncodings.length > 0) map.set('casEncodings', [...payload.casEncodings])
   if (payload.more === true) map.set('more', true)
   if (payload.casMore === true) map.set('casMore', true)
   if (payload.accepted !== undefined) map.set('accepted', BigInt(payload.accepted))
@@ -239,6 +247,12 @@ export function decodeHttpSyncPayload(bytes: Uint8Array, maxBytes = MAX_RESPONSE
   const casPush = casPushRaw.map(item => ({ hash: item.id, bytes: item.bytes }))
   const casWant = decodeStringList(map.get('casWant'), 256)
   const meta = cborToMeta(map.get('meta'))
+  // Encodings this version does not know are left out, not refused.
+  const rawEncodings = map.get('casEncodings')
+  if (rawEncodings !== undefined && (!Array.isArray(rawEncodings) || rawEncodings.length > 8 || rawEncodings.some(value => typeof value !== 'string' || value.length > 32))) {
+    throw new Error('HTTP_SYNC_PAYLOAD_INVALID')
+  }
+  const casEncodings = ((rawEncodings ?? []) as readonly string[]).filter(value => value === 'deflate-raw')
   const more = map.get('more'), casMore = map.get('casMore'), accepted = map.get('accepted')
   if (more !== undefined && more !== true) throw new Error('HTTP_SYNC_PAYLOAD_INVALID')
   if (casMore !== undefined && casMore !== true) throw new Error('HTTP_SYNC_PAYLOAD_INVALID')
@@ -264,6 +278,7 @@ export function decodeHttpSyncPayload(bytes: Uint8Array, maxBytes = MAX_RESPONSE
     ...(casPush.length > 0 ? { casPush } : {}),
     ...(casWant.length > 0 ? { casWant } : {}),
     ...(meta !== undefined ? { meta } : {}),
+    ...(casEncodings.length > 0 ? { casEncodings: ['deflate-raw'] as const } : {}),
     ...(more === true ? { more: true } : {}),
     ...(casMore === true ? { casMore: true } : {}),
     ...(accepted === undefined ? {} : { accepted: Number(accepted) }),
@@ -384,6 +399,28 @@ export interface HttpSyncHandlerOptions {
   readonly maxPushPerReply?: number
   readonly maxPushBytesPerReply?: number
   readonly headers?: Readonly<Record<string, string>>
+  /**
+   * `deflate-raw` (default): reply with compressed node bodies to a client that lists
+   * `casEncodings`, and say so in every reply. `none`: plain bodies only. Compressed pushes are
+   * inflated and hash-checked either way.
+   */
+  readonly compression?: CasCompression
+}
+
+/**
+ * A node body for a peer that reads `deflate-raw`, or plain for one that does not. A canonical
+ * node is compressed (when that saves); a compressed body passes as it is, or is inflated for a
+ * plain reader; a bare leaf passes unchanged.
+ */
+export function casTransferBody(node: MirrorCasNode, compressed: boolean): MirrorCasNode {
+  if (isCompressedCasBody(node.bytes)) {
+    if (compressed) return node
+    const plain = normalizeVerifiedCasNode(node.hash, node.bytes)
+    return plain === null ? node : { hash: node.hash, bytes: plain }
+  }
+  if (!compressed || node.bytes[0] !== 0x82 || hashCasNode(node.bytes) !== node.hash) return node
+  const bytes = encodeCasBody(node.bytes)
+  return bytes === node.bytes ? node : { hash: node.hash, bytes }
 }
 
 function toFactIdSet(ids: FactIdSet | readonly string[]): FactIdSet {
@@ -433,10 +470,11 @@ export function createHttpSyncHandler(options: HttpSyncHandlerOptions): (request
       })
     }
 
-    // Verify any pushed CAS nodes before handing to store
+    // Verify any pushed CAS nodes before handing to store (compressed ones by what they inflate to)
     const verifiedCas: MirrorCasNode[] = []
+    const inflateBudget = { inflated: 0 }
     for (const node of incoming.casPush ?? []) {
-      const norm = normalizeVerifiedCasNode(node.hash, node.bytes)
+      const norm = normalizeVerifiedCasNode(node.hash, node.bytes, undefined, inflateBudget)
       if (norm === null) {
         return new Response(JSON.stringify({ error: 'cas_hash_mismatch', hash: node.hash }), {
           status: 400,
@@ -504,7 +542,8 @@ export function createHttpSyncHandler(options: HttpSyncHandlerOptions): (request
     const offeredCas = incoming.casWant !== undefined && incoming.casWant.length > 0 && options.store.getCasNodes !== undefined
       ? await options.store.getCasNodes(endpoint, incoming.casWant)
       : []
-    const casByHash = new Map(offeredCas.map(node => [node.hash, node]))
+    const compressReply = options.compression !== 'none' && incoming.casEncodings?.includes('deflate-raw') === true
+    const casByHash = new Map(offeredCas.map(node => [node.hash, casTransferBody(node, compressReply)]))
     const requestedCas = new Set(incoming.casWant ?? [])
     const casNodes = [...requestedCas].flatMap(hash => {
       const node = casByHash.get(hash)
@@ -519,6 +558,7 @@ export function createHttpSyncHandler(options: HttpSyncHandlerOptions): (request
       want: replyWant,
       ...(casNodes.length > 0 ? { casPush: casNodes } : {}),
       ...(meta !== undefined ? { meta } : {}),
+      ...(options.compression === 'none' ? {} : { casEncodings: ['deflate-raw'] as const }),
       ...(more ? { more: true } : {}),
       ...(incoming.push.length > 0 ? { accepted } : {}),
       ...(rejected.length > 0 ? { rejected } : {}),
@@ -591,6 +631,11 @@ export interface HttpSyncClientOptions {
   readonly maxRetries?: number
   /** Base backoff before re-sending retryable refusals, doubled per attempt (default 100 ms). */
   readonly retryDelayMs?: number
+  /**
+   * `deflate-raw` (default): ask for compressed node bodies, and push compressed bodies once the
+   * server's reply says it reads them. `none`: plain bodies only.
+   */
+  readonly compression?: CasCompression
 }
 
 export interface HttpSyncLocalFacts {
@@ -729,6 +774,9 @@ export function createHttpSyncClient(baseUrl: string, options: HttpSyncClientOpt
   // like a refusal for good, until this side delivers the body or stops listing the id.
   const withheldByEndpoint: Record<HttpSyncEndpoint, Set<string>> = { control: new Set(), mailbox: new Set() }
   const unavailableByEndpoint: Record<HttpSyncEndpoint, Set<string>> = { control: new Set(), mailbox: new Set() }
+  const compression = options.compression ?? 'deflate-raw'
+  // Pushes stay plain until a reply says the server reads compressed bodies.
+  let serverReadsCompressed = false
 
   return {
     baseUrl: base,
@@ -855,8 +903,9 @@ export function createHttpSyncClient(baseUrl: string, options: HttpSyncClientOpt
           ranges,
           push: offeredPush,
           want,
-          casPush: pendingCasPush.slice(0, 256),
+          casPush: pendingCasPush.slice(0, 256).map(node => casTransferBody(node, serverReadsCompressed)),
           casWant: pendingCasWant.slice(0, 256),
+          ...(compression === 'none' ? {} : { casEncodings: ['deflate-raw'] as const }),
         }, maxRequestBytes)
         for (const range of ranges.slice(page.ranges.length).reverse()) ('ids' in range ? lists : summaries).unshift(range)
         for (const id of want.slice(page.want.length)) wantQueue.add(id)
@@ -879,6 +928,7 @@ export function createHttpSyncClient(baseUrl: string, options: HttpSyncClientOpt
           throw failure
         }
         const reply = decodeHttpSyncPayload(new Uint8Array(await resp.arrayBuffer()))
+        if (compression !== 'none' && reply.casEncodings?.includes('deflate-raw') === true) serverReadsCompressed = true
         if (reply.meta !== undefined) lastMeta = reply.meta
         if (reply.more === true) more = true
         if (reply.more === true) {

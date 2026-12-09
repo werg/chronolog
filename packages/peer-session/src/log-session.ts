@@ -103,7 +103,7 @@ import {
   verifyProllyProof,
 } from '@chronolog/prolly'
 import type { ProllyKeyMode, ProllyProof } from '@chronolog/prolly'
-import { BYTES_STORE_CONDITIONAL_BATCH_LIMIT, ContentAddressedStore, MemoryBytesStore, contentResourceHashes, decodeCasNode } from '@chronolog/records'
+import { BYTES_STORE_CONDITIONAL_BATCH_LIMIT, ContentAddressedStore, MemoryBytesStore, contentResourceHashes, decodeCasNode, plainCasTransferBody } from '@chronolog/records'
 import type { BytesStore, BytesStoreEntry } from '@chronolog/records'
 import {
   applyAuthorityFact,
@@ -1187,8 +1187,20 @@ export const SUBMIT_BATCH_ENTRIES = 256
  * most twice this, plus one entry).
  */
 export const LOG_BATCH_BYTES = 2 * 1024 * 1024
+/** True when a caller's options or request body list `deflate-raw` among the node encodings it reads. */
+function acceptsDeflate(options: unknown): boolean {
+  const encodings = options !== null && typeof options === 'object' ? (options as { encodings?: unknown }).encodings : undefined
+  return Array.isArray(encodings) && encodings.includes('deflate-raw')
+}
+
 /** Most content bytes in one `putContent` call or `getContent` answer. */
 export const LOG_SERVICE_CONTENT_BATCH_BYTES = 2 * 1024 * 1024
+/**
+ * Most plain (inflated) bytes in one `putContent` call or `getContent` answer whose node bodies
+ * are compressed: `LOG_SERVICE_CONTENT_BATCH_BYTES` bounds the bytes sent, this the bytes they
+ * stand for, so a batch of compressed 4 KiB pages carries up to 4096 of them.
+ */
+export const LOG_SERVICE_CONTENT_BATCH_PLAIN_BYTES = 8 * LOG_SERVICE_CONTENT_BATCH_BYTES
 
 /** A fact admitted to a batch, waiting for its position and the batch's statement. */
 interface PendingEntry {
@@ -4040,7 +4052,7 @@ export class LogService {
    * lives in another mirror): those come back in `absent`, for the successor to stop asking.
    */
   exportCasNodes(
-    request: SignedHostRequest<{ readonly hashes: readonly string[] }>,
+    request: SignedHostRequest<{ readonly hashes: readonly string[]; readonly encodings?: readonly string[] }>,
   ): Promise<{ readonly nodes: readonly TransferredCasNode[]; readonly absent: readonly string[] }> {
     return this.#run(async () => {
       const log = await this.#getLog(request.logId)
@@ -4084,7 +4096,9 @@ export class LogService {
         if (out.length > 0 && bytes + encoded.byteLength > HANDOVER_PAGE_BYTES) break
         const partition = (await this.store.get(`cas/pub/${hash}`)) !== null ? 'public' : 'private'
         for (const link of decodeCasNode(encoded).links) allowedHashes.add(link)
-        out.push({ hash, encoded, partition })
+        // A public node stored compressed may leave as it is stored; a private one goes plain.
+        const body = partition === 'public' && acceptsDeflate(request.body) ? (await this.cas.getTransferBody(hash))?.body ?? encoded : encoded
+        out.push({ hash, encoded: body, partition })
         bytes += encoded.byteLength
       }
       return { nodes: out, absent }
@@ -4197,9 +4211,11 @@ export class LogService {
       await this.#staging(logId, request, 'cas')
       if (nodes.length > 4096 || want.length > 4096) throw new Error('ADOPT_PAGE_TOO_LARGE')
       const candidates = new Set<string>(want)
+      const inflate = { inflated: 0 }
       for (const n of nodes) {
-        await this.cas.putRaw(n.hash, n.encoded, n.partition === 'public' ? 'public' : 'private')
-        for (const link of decodeCasNode(n.encoded).links) candidates.add(link)
+        const encoded = plainCasTransferBody(n.hash, n.encoded, this.cas.maxChunkBytes + 65_536, inflate)
+        await this.cas.putRaw(n.hash, encoded, n.partition === 'public' ? 'public' : 'private')
+        for (const link of decodeCasNode(encoded).links) candidates.add(link)
       }
       const missing: string[] = []
       for (const hash of candidates) if ((await this.cas.getRaw(hash)) === null) missing.push(hash)
@@ -4753,14 +4769,19 @@ export class LogService {
       if (!Array.isArray(rawNodes) || !Array.isArray(rawRoots) || rawRoots.length > 4096) throw new Error('CONTENT_INVALID')
       const nodes: TransferredCasNode[] = []
       let bytes = 0
+      // A compressed node body (`encodeCasBody`) is inflated and hash-checked like a plain one.
+      // The batch limit counts the bytes sent; what they inflate to has its own, larger bound.
+      const inflate = { inflated: 0, max: LOG_SERVICE_CONTENT_BATCH_PLAIN_BYTES }
       for (const raw of rawNodes as unknown[]) {
         const n = raw as Partial<TransferredCasNode> | null
         if (n === null || typeof n !== 'object' || typeof n.hash !== 'string' || !/^[0-9a-f]{64}$/u.test(n.hash) || !(n.encoded instanceof Uint8Array)) {
           throw new Error('CONTENT_INVALID')
         }
         if (n.partition !== 'public') throw new Error('CONTENT_NOT_PUBLIC: private content travels sealed')
+        let encoded: Uint8Array
+        try { encoded = plainCasTransferBody(n.hash, n.encoded, this.cas.maxChunkBytes + 65_536, inflate) } catch { throw new Error('CONTENT_BATCH_TOO_LARGE') }
         bytes += n.encoded.byteLength
-        nodes.push({ hash: n.hash, encoded: n.encoded, partition: 'public' })
+        nodes.push({ hash: n.hash, encoded, partition: 'public' })
       }
       const roots = rawRoots as unknown[]
       if (bytes > LOG_SERVICE_CONTENT_BATCH_BYTES) throw new Error('CONTENT_BATCH_TOO_LARGE')
@@ -4799,27 +4820,36 @@ export class LogService {
     return null
   }
 
-  /** Public content of a log by hash: the nodes held, and the hashes it does not hold. */
+  /**
+   * Public content of a log by hash: the nodes held, and the hashes it does not hold. With
+   * `encodings: ['deflate-raw']` a node stored compressed comes back as its compressed body
+   * (`encodeCasBody`), which the caller inflates and hash-checks; the answer's byte budget counts
+   * plain bytes either way.
+   */
   getContent(
     logId: string,
     hashes: readonly string[],
+    options?: { readonly encodings?: readonly string[] },
   ): Promise<{ readonly nodes: readonly TransferredCasNode[]; readonly absent: readonly string[] }> {
     return this.#run(async () => {
       await this.#getLog(logId)
       if (!Array.isArray(hashes) || hashes.length > 4096) throw new Error('CONTENT_INVALID')
+      const compression = acceptsDeflate(options) ? 'deflate-raw' : 'none'
       const nodes: TransferredCasNode[] = []
       const absent: string[] = []
-      let bytes = 0
+      let bytes = 0, plainBytes = 0
       for (const hash of hashes) {
         if (typeof hash !== 'string' || !/^[0-9a-f]{64}$/u.test(hash)) throw new Error('CONTENT_INVALID')
-        const encoded = (await this.#get<number>(LogStoreKeys.content(logId, hash))) === null ? null : await this.cas.getRaw(hash, 'public')
-        if (encoded === null) {
+        const got = (await this.#get<number>(LogStoreKeys.content(logId, hash))) === null ? null : await this.cas.getTransferBody(hash, compression)
+        if (got === null) {
           absent.push(hash)
           continue
         }
-        if (nodes.length > 0 && bytes + encoded.byteLength > LOG_SERVICE_CONTENT_BATCH_BYTES) break
-        nodes.push({ hash, encoded, partition: 'public' })
-        bytes += encoded.byteLength
+        if (nodes.length > 0 && (bytes + got.body.byteLength > LOG_SERVICE_CONTENT_BATCH_BYTES ||
+          plainBytes + got.plainByteLength > LOG_SERVICE_CONTENT_BATCH_PLAIN_BYTES)) break
+        nodes.push({ hash, encoded: got.body, partition: 'public' })
+        bytes += got.body.byteLength
+        plainBytes += got.plainByteLength
       }
       return { nodes, absent }
     })
@@ -5935,7 +5965,7 @@ export async function transferLog(params: {
     const absent = new Set<string>()
     let want = [...(await to.adoptCasNodes(logId, [], page.roots, adopt('cas'))).missing]
     while (want.length > 0) {
-      const batch = await from.exportCasNodes(request('export_log', { hashes: want.slice(0, 1024) }))
+      const batch = await from.exportCasNodes(request('export_log', { hashes: want.slice(0, 1024), encodings: ['deflate-raw'] }))
       for (const h of batch.absent) absent.add(h)
       if (batch.nodes.length === 0 && batch.absent.length === 0) throw new Error('TRANSFER_CAS_STALLED')
       const res = batch.nodes.length > 0 ? await to.adoptCasNodes(logId, batch.nodes, [], adopt('cas')) : { missing: [] }
@@ -7904,7 +7934,7 @@ export class LogSession {
     if (limits !== undefined) {
       if (cas === undefined) throw new Error('CONTENT_FETCH_UNAVAILABLE')
       const host = this.host
-      return fetchBoundedContent(cas, hashes, limits, host === null ? undefined : requested => host.getContent(this.logId, requested))
+      return fetchBoundedContent(cas, hashes, limits, host === null ? undefined : requested => host.getContent(this.logId, requested, { encodings: ['deflate-raw'] }))
     }
     if (cas === undefined || !this.host) return 0
     const want = [...new Set(hashes)]
@@ -7912,22 +7942,26 @@ export class LogSession {
     let fetched = 0
     while (want.length > 0) {
       const todo: string[] = []
-      for (const h of want.splice(0, 1024)) {
+      for (const h of want.splice(0, 4096)) {
         if (seen.has(h)) continue
         seen.add(h)
         if (!(await cas.ensureLoaded(h))) todo.push(h)
       }
       if (todo.length === 0) continue
       progress?.signal?.throwIfAborted()
-      const got = await this.host.getContent(this.logId, todo)
+      const got = await this.host.getContent(this.logId, todo, { encodings: ['deflate-raw'] })
       if (got.absent.length > 0) throw new Error(`CONTENT_MISSING:${got.absent[0]}`)
-      if (got.nodes.length > 0) {
-        await cas.putManyVerified(got.nodes.map(n => ({ hash: n.hash, bytes: n.encoded, partition: 'public' as const })))
-        progress?.onBytes?.(got.nodes.reduce((n, node) => n + node.encoded.byteLength, 0))
+      // Compressed bodies inflate to the plain bytes `putManyVerified` checks, and links are read from those.
+      const inflate = { inflated: 0 }
+      const nodes = got.nodes.map(n => ({ hash: n.hash, bytes: plainCasTransferBody(n.hash, n.encoded, cas.maxChunkBytes + 65_536, inflate), partition: 'public' as const }))
+      if (nodes.length > 0) {
+        await cas.putManyVerified(nodes)
+        // Plain bytes, as a builtin's expected size counts them
+        progress?.onBytes?.(nodes.reduce((n, node) => n + node.bytes.byteLength, 0))
       }
-      fetched += got.nodes.length
-      const answered = new Set(got.nodes.map(n => n.hash))
-      if (progress?.links !== false) for (const n of got.nodes) for (const link of decodeCasNode(n.encoded).links) if (!seen.has(link)) want.push(link)
+      fetched += nodes.length
+      const answered = new Set(nodes.map(n => n.hash))
+      if (progress?.links !== false) for (const n of nodes) for (const link of decodeCasNode(n.bytes).links) if (!seen.has(link)) want.push(link)
       // An answer stops at its byte budget: ask again for the rest
       for (const h of todo) if (!answered.has(h)) { seen.delete(h); want.push(h) }
     }
@@ -7941,21 +7975,25 @@ export class LogSession {
     if (!this.host) throw new Error('SESSION_NO_HOST')
     const hashes = [...(await cas.reachable(roots))]
     let batch: TransferredCasNode[] = []
-    let bytes = 0
+    let bytes = 0, plainBytes = 0
     let sent = 0
     const flush = async (last: boolean) => {
       if (batch.length === 0 && !last) return
       await this.#withHostClock(() => this.host!.putContent(this.#request('put_content', this.logId, { nodes: batch, roots: last ? [...roots] : [] })))
       sent += batch.length
       batch = []
-      bytes = 0
+      bytes = 0; plainBytes = 0
     }
     for (const hash of hashes) {
-      const encoded = await cas.getRaw(hash, 'public')
-      if (encoded === null) throw new Error(`CONTENT_NOT_PUBLIC:${hash}`)
-      if (batch.length > 0 && bytes + encoded.byteLength > LOG_SERVICE_CONTENT_BATCH_BYTES) await flush(false)
-      batch.push({ hash, encoded, partition: 'public' })
-      bytes += encoded.byteLength
+      // A node stored compressed goes as its compressed body: a batch is bounded by the bytes
+      // sent and, more loosely, by the plain bytes they stand for (as the service checks).
+      const got = await cas.getTransferBody(hash)
+      if (got === null) throw new Error(`CONTENT_NOT_PUBLIC:${hash}`)
+      if (batch.length > 0 && (bytes + got.body.byteLength > LOG_SERVICE_CONTENT_BATCH_BYTES ||
+        plainBytes + got.plainByteLength > LOG_SERVICE_CONTENT_BATCH_PLAIN_BYTES || batch.length >= 4096)) await flush(false)
+      batch.push({ hash, encoded: got.body, partition: 'public' })
+      bytes += got.body.byteLength
+      plainBytes += got.plainByteLength
     }
     await flush(true)
     return sent

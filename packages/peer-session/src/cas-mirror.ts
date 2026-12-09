@@ -13,10 +13,15 @@ import { canonicalJson, isDerivationClaimKind, isSigningPublicKeyHex, verifyClai
 import {
   casRef,
   computeCasHash,
+  CAS_TRANSFER_MAX_INFLATED_BYTES,
+  decodeCasBody,
   decodeCasNode,
   decodeTreeNode,
+  encodeCasBody,
   encodeCasNode,
   hashCasNode,
+  isCompressedCasBody,
+  type CasCompression,
   normalizePosixPath,
   parseCasRef,
   tryParseCasRef,
@@ -29,6 +34,13 @@ const HEX32 = /^[0-9a-f]{64}$/u
 
 export const CAS_NODE_MEDIA_TYPE = 'application/vnd.chronolog.cas-node+cbor'
 export const CAS_SUBGRAPH_MEDIA_TYPE = 'application/vnd.chronolog.cas-subgraph+cbor'
+/**
+ * Says which node body encodings a side reads (`deflate-raw`). On a request: the client reads
+ * compressed bodies in a subgraph reply. On a response: the server reads them in a pushed batch
+ * or node. Only the plain canonical bytes are ever hashed; a body's encoding is in its first bytes
+ * (`encodeCasBody`), so a reader never relies on this header to decode one.
+ */
+export const CAS_BODY_ENCODING_HEADER = 'Chronolog-Cas-Encoding'
 
 /** A derivation claim (`build`, `publication`, `state`, `control`, `checkpoint`) a mirror serves per drv hash. */
 export type MirrorDerivationClaim = SignedClaim
@@ -61,10 +73,26 @@ export function verifyMirrorAuditClaim(att: unknown): att is MirrorAuditClaim {
   return verifyClaim(att as SignedClaim, 'audit')
 }
 
-/** Verify raw or pre-encoded CAS node bytes against expectedHash and return canonical CasNode bytes. */
-export function normalizeVerifiedCasNode(expectedHash: string, raw: Uint8Array, maxBytes = 4 * 1024 * 1024): Uint8Array | null {
+/**
+ * Verify raw, pre-encoded or compressed (`encodeCasBody`) CAS node bytes against expectedHash and
+ * return canonical CasNode bytes. A compressed body is inflated within `maxBytes` and checked by
+ * the hash of what it inflates to; `budget.inflated` totals one transfer's inflated bytes.
+ */
+export function normalizeVerifiedCasNode(
+  expectedHash: string, raw: Uint8Array, maxBytes = 4 * 1024 * 1024,
+  budget: { inflated: number; readonly max?: number } = { inflated: 0 },
+): Uint8Array | null {
   if (!HEX32.test(expectedHash)) return null
   if (raw.byteLength > maxBytes + 65_536) return null
+  if (isCompressedCasBody(raw)) {
+    let plain: Uint8Array | null = null
+    try { plain = decodeCasBody(raw, maxBytes + 65_536) } catch { /* maybe a bare leaf that looks like a frame */ }
+    if (plain !== null) {
+      budget.inflated += plain.byteLength
+      if (budget.inflated > (budget.max ?? CAS_TRANSFER_MAX_INFLATED_BYTES)) return null
+      if (hashCasNode(plain) === expectedHash) return normalizeVerifiedCasNode(expectedHash, plain, maxBytes)
+    }
+  }
   if (hashCasNode(raw) === expectedHash) {
     try {
       const node = decodeCasNode(raw)
@@ -123,6 +151,8 @@ export interface BytesStoreCasMirrorStoreOptions {
   readonly prefix?: string
   /** Upper bound on distinct attestations kept per derivation / package hash (default 64). */
   readonly maxAttestationsPerSubject?: number
+  /** How node bodies are held (`deflate-raw`, the default, or `none`); either reads back. */
+  readonly compression?: CasCompression
 }
 
 function attestationSlot(signer: string, discriminator: JsonValue): string {
@@ -191,8 +221,10 @@ export function createBytesStoreCasMirrorStore(store: BytesStore, options: Bytes
     async hasNode(hash: string): Promise<boolean> {
       return (await store.get(`${prefix}cas/${hash}`)) !== null
     },
+    // Held compressed when that saves (`encodeCasBody`); `getNode` returns the stored body, which
+    // the handler verifies by inflating and hashing it.
     async putNode(hash: string, encodedNode: Uint8Array): Promise<void> {
-      await store.put(`${prefix}cas/${hash}`, encodedNode)
+      await store.put(`${prefix}cas/${hash}`, options.compression === 'none' ? encodedNode : encodeCasBody(encodedNode))
     },
   }
   if (scan === null) return nodes
@@ -228,7 +260,8 @@ export function createCasAdapterMirrorStore(
     })
     : undefined
   return {
-    getNode: hash => cas.getRaw(hash, 'public'),
+    // The stored compressed body where there is one, so a subgraph reply need not deflate again.
+    getNode: async hash => (await cas.getTransferBody(hash))?.body ?? null,
     hasNode: async hash => cas.hasSync(hash, 'public') || (await cas.getRaw(hash, 'public')) !== null,
     putNode: async (hash, encodedNode) => {
       await cas.putRaw(hash, encodedNode, 'public')
@@ -366,6 +399,18 @@ export interface CasMirrorHandlerOptions {
   readonly maxTreeFileBytes?: number
   /** Extra CORS headers (e.g. `{ 'Access-Control-Allow-Origin': '*' }`). */
   readonly headers?: Readonly<Record<string, string>>
+  /**
+   * `deflate-raw` (default): subgraph replies to a client that sends `Chronolog-Cas-Encoding:
+   * deflate-raw` carry the store's compressed bodies as they are, and every response says the
+   * handler reads compressed pushes. `none`: every body is served plain. Pushed compressed bodies
+   * are read either way. Single-node `GET`s are always plain (they serve `Range` requests).
+   */
+  readonly compression?: CasCompression
+}
+
+/** True when a request or response says its side reads `deflate-raw` node bodies. */
+export function acceptsCompressedCasBodies(headers: Headers): boolean {
+  return (headers.get(CAS_BODY_ENCODING_HEADER) ?? '').split(',').some(value => value.trim().toLowerCase() === 'deflate-raw')
 }
 
 function jsonResponse(body: unknown, status = 200, extra?: Readonly<Record<string, string>>): Response {
@@ -381,9 +426,19 @@ function jsonResponse(body: unknown, status = 200, extra?: Readonly<Record<strin
  * derivation/audit attestations, and `chronolog-tree/v1` static files with metadata-first 304 & Range/206.
  */
 export function createCasMirrorHandler(options: CasMirrorHandlerOptions): (request: Request) => Promise<Response> {
+  const handle = createCasMirrorRoutes(options)
+  if (options.compression === 'none') return handle
+  return async request => {
+    const response = await handle(request)
+    response.headers.set(CAS_BODY_ENCODING_HEADER, 'deflate-raw')
+    return response
+  }
+}
+
+function createCasMirrorRoutes(options: CasMirrorHandlerOptions): (request: Request) => Promise<Response> {
   const basePath = (options.basePath ?? '').replace(/\/+$/u, '')
   const maxNodeBytes = options.maxNodeBytes ?? 4 * 1024 * 1024
-  const maxSubgraphNodes = options.maxSubgraphNodes ?? 256
+  const maxSubgraphNodes = options.maxSubgraphNodes ?? 2048
   const maxSubgraphBytes = options.maxSubgraphBytes ?? 8 * 1024 * 1024
   const maxTreeFileBytes = options.maxTreeFileBytes ?? 16 * 1024 * 1024
 
@@ -421,9 +476,15 @@ export function createCasMirrorHandler(options: CasMirrorHandlerOptions): (reque
         return jsonResponse({ error: 'too_many_nodes' }, 413, options.headers)
       }
       let stored = 0
+      // Compressed bodies may inflate to the plain bytes a batch could carry, no more.
+      const budget = { inflated: 0, max: maxSubgraphBytes + 65_536 }
       for (const item of bundle.nodes) {
-        const verified = normalizeVerifiedCasNode(item.hash, item.bytes, maxNodeBytes)
-        if (verified === null) return jsonResponse({ error: 'hash_mismatch', hash: item.hash }, 400, options.headers)
+        const verified = normalizeVerifiedCasNode(item.hash, item.bytes, maxNodeBytes, budget)
+        if (verified === null) {
+          return budget.inflated > budget.max
+            ? jsonResponse({ error: 'payload_too_large' }, 413, options.headers)
+            : jsonResponse({ error: 'hash_mismatch', hash: item.hash }, 400, options.headers)
+        }
         await options.store.putNode(item.hash, verified)
         stored += 1
       }
@@ -472,6 +533,9 @@ export function createCasMirrorHandler(options: CasMirrorHandlerOptions): (reque
         const visited = new Set<string>([hash])
         const queue: string[] = [hash]
         const collected: MirrorCasNode[] = []
+        // A stored compressed body goes out as it is to a client that reads it; the byte limit
+        // still counts plain bytes, so a reply holds the same nodes either way.
+        const compressed = options.compression !== 'none' && acceptsCompressedCasBodies(request.headers)
         let totalBytes = 0
         while (queue.length > 0 && collected.length < limitNodes) {
           const cur = queue.shift()!
@@ -483,7 +547,7 @@ export function createCasMirrorHandler(options: CasMirrorHandlerOptions): (reque
           const verified = normalizeVerifiedCasNode(cur, raw, maxNodeBytes)
           if (verified === null) return jsonResponse({ error: 'integrity_mismatch', hash: cur }, 503, options.headers)
           if (totalBytes + verified.byteLength > limitBytes && collected.length > 0) break
-          collected.push({ hash: cur, bytes: verified })
+          collected.push({ hash: cur, bytes: compressed && isCompressedCasBody(raw) ? raw : verified })
           totalBytes += verified.byteLength
           const decoded = decodeCasNode(verified)
           for (const link of decoded.links) {
@@ -494,7 +558,8 @@ export function createCasMirrorHandler(options: CasMirrorHandlerOptions): (reque
         const headers = new Headers(options.headers)
         headers.set('Content-Type', CAS_SUBGRAPH_MEDIA_TYPE)
         headers.set('Cache-Control', 'public, max-age=31536000, immutable')
-        headers.set('ETag', `"subgraph:${hash}:${collected.length}"`)
+        headers.set('ETag', `"subgraph:${hash}:${collected.length}${compressed ? ':deflate-raw' : ''}"`)
+        headers.set('Vary', CAS_BODY_ENCODING_HEADER)
         headers.set('X-Content-Type-Options', 'nosniff')
         headers.set('Content-Length', String(encoded.byteLength))
         if (request.method === 'HEAD') return new Response(null, { status: 200, headers })
@@ -665,6 +730,12 @@ export function createCasMirrorHandler(options: CasMirrorHandlerOptions): (reque
 export interface CasMirrorClientOptions {
   readonly fetch?: typeof fetch
   readonly headers?: Readonly<Record<string, string>>
+  /**
+   * `deflate-raw` (default): ask for compressed bodies in subgraph replies, and push compressed
+   * bodies once the mirror has said it reads them (`Chronolog-Cas-Encoding` on any response).
+   * `none`: plain bodies only. Compressed bodies received are inflated and hash-checked either way.
+   */
+  readonly compression?: CasCompression
 }
 
 export interface CasMirrorClient {
@@ -690,8 +761,20 @@ export interface CasMirrorClient {
  */
 export function createCasMirrorClient(baseUrl: string, options: CasMirrorClientOptions = {}): CasMirrorClient {
   const base = baseUrl.replace(/\/+$/u, '')
-  const doFetch = options.fetch ?? fetch
-  const baseHeaders = options.headers ?? {}
+  const compression = options.compression ?? 'deflate-raw'
+  // Pushes stay plain until a response from this mirror says it reads compressed bodies.
+  let mirrorReadsCompressed = false
+  const fetchMirror: typeof fetch = async (input, init) => {
+    const response = await (options.fetch ?? fetch)(input, init)
+    if (compression !== 'none' && acceptsCompressedCasBodies(response.headers)) mirrorReadsCompressed = true
+    return response
+  }
+  const doFetch = fetchMirror
+  const baseHeaders: Readonly<Record<string, string>> = compression === 'none' ? options.headers ?? {}
+    : { ...options.headers, [CAS_BODY_ENCODING_HEADER]: 'deflate-raw' }
+  // Only a canonical node is compressed: a bare leaf is pushed as it is.
+  const pushBody = (hash: string, bytes: Uint8Array): Uint8Array =>
+    mirrorReadsCompressed && bytes[0] === 0x82 && hashCasNode(bytes) === hash ? encodeCasBody(bytes) : bytes
 
   const fetchNode = async (hash: string): Promise<MirrorCasNode | null> => {
     const clean = tryParseCasRef(hash) ?? hash
@@ -720,8 +803,9 @@ export function createCasMirrorClient(baseUrl: string, options: CasMirrorClientO
         if (contentType.includes('cas-subgraph')) {
           const decoded = decodeCasSubgraphBundle(buf)
           const verified: MirrorCasNode[] = []
+          const budget = { inflated: 0 }
           for (const item of decoded.nodes) {
-            const norm = normalizeVerifiedCasNode(item.hash, item.bytes)
+            const norm = normalizeVerifiedCasNode(item.hash, item.bytes, undefined, budget)
             if (norm !== null) verified.push({ hash: item.hash, bytes: norm })
           }
           if (verified.length > 0) return verified
@@ -779,13 +863,13 @@ export function createCasMirrorClient(baseUrl: string, options: CasMirrorClientO
       const resp = await doFetch(`${base}/cas/sha256-${clean}`, {
         method: 'PUT',
         headers: { ...baseHeaders, 'Content-Type': CAS_NODE_MEDIA_TYPE },
-        body: bytes.slice(),
+        body: pushBody(clean, bytes).slice(),
       })
       return resp.ok
     },
     async pushSubgraph(rootHash: string, nodes: readonly MirrorCasNode[]): Promise<boolean> {
       const clean = tryParseCasRef(rootHash) ?? rootHash
-      const bundle = encodeCasSubgraphBundle(clean, nodes)
+      const bundle = encodeCasSubgraphBundle(clean, nodes.map(node => ({ hash: node.hash, bytes: pushBody(node.hash, node.bytes) })))
       const resp = await doFetch(`${base}/cas/batch`, {
         method: 'POST',
         headers: { ...baseHeaders, 'Content-Type': CAS_SUBGRAPH_MEDIA_TYPE },

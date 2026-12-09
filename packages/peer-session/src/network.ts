@@ -136,7 +136,8 @@ type Message =
   | { readonly kind: 'want'; readonly requestId: string; readonly partition: CasPartition; readonly ids: readonly string[] }
   /** Facts batch; a non-empty requestId answers a `want` (sent once, on the final batch). */
   | { readonly kind: 'facts'; readonly requestId: string; readonly facts: WireFacts }
-  | { readonly kind: 'cas-want'; readonly requestId: string; readonly hashes: readonly string[]; readonly subgraph?: boolean }
+  /** `encodings`: the requester reads compressed public node bodies (`encodeCasBody`) in the reply. */
+  | { readonly kind: 'cas-want'; readonly requestId: string; readonly hashes: readonly string[]; readonly subgraph?: boolean; readonly encodings?: readonly string[] }
   | { readonly kind: 'cas'; readonly requestId: string; readonly nodes: readonly SessionCasNode[] }
   /** Batched, signed retention receipt for facts this peer received from us. */
   | { readonly kind: 'receipt'; readonly evidence: RetentionEvidence }
@@ -491,7 +492,7 @@ export async function connectApplicationPeer(session: ApplicationSession, option
           for (const hash of missing) asked.add(hash)
           const requestId = crypto.randomUUID()
           const done = new Promise<void>((resolve, reject) => casRequests.set(requestId, { resolve, reject }))
-          void post({ kind: 'cas-want', requestId, hashes: missing, subgraph: true })
+          void post({ kind: 'cas-want', requestId, hashes: missing, subgraph: true, encodings: ['deflate-raw'] })
           await interruptibleWait(done, signal)
         }
       })()
@@ -733,7 +734,9 @@ export async function connectApplicationPeer(session: ApplicationSession, option
               const nodes = await session.exportCasNodes(
                 message.hashes.filter((h: unknown): h is string => typeof h === 'string' && /^[0-9a-f]{64}$/u.test(h)),
                 privateAllowed(),
-                { subgraph: message.subgraph !== false },
+                // Public nodes stored compressed leave as they are to a peer that reads them (the
+                // channel's AES-GCM records carry their bytes; private nodes always go plain).
+                { subgraph: message.subgraph !== false, maxNodes: 2048, compression: Array.isArray(message.encodings) && message.encodings.includes('deflate-raw') ? 'deflate-raw' : 'none' },
               )
               void post({ kind: 'cas', requestId: message.requestId, nodes })
               break

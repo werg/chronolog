@@ -30,6 +30,7 @@ import {
   parseCasRef,
   tryParseCasRef,
   type BytesStore,
+  type CasCompression,
   type BytesStoreEntry,
   type CasPartition,
   type CasPublication,
@@ -3280,11 +3281,15 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     return this.#facts.exportById(partition, ids)
   }
 
-  /** CAS nodes by hash for an on-demand peer pull; walks explicit CasNode.links when subgraph=true. */
+  /**
+   * CAS nodes by hash for an on-demand peer pull; walks explicit CasNode.links when subgraph=true.
+   * `compression: 'deflate-raw'` returns public nodes stored compressed as their compressed bodies,
+   * for a receiver that inflates them (`putManyVerified`); private nodes are always plain.
+   */
   exportCasNodes(
     hashes: readonly string[],
     includePrivate: boolean,
-    options: { readonly subgraph?: boolean; readonly maxNodes?: number; readonly maxBytes?: number } = {},
+    options: { readonly subgraph?: boolean; readonly maxNodes?: number; readonly maxBytes?: number; readonly compression?: CasCompression } = {},
   ): Promise<SessionCasNode[]> {
     return this.#casApi.exportCasNodes(hashes, includePrivate, options)
   }

@@ -1,4 +1,4 @@
-import { computeCasHash, decodeCasNode, type ContentAddressedStore } from '@chronolog/records'
+import { compressedCasBodyPlainLength, computeCasHash, decodeCasBody, decodeCasNode, isCompressedCasBody, type ContentAddressedStore } from '@chronolog/records'
 
 /** Local admission limits for one public content-graph traversal, including cached nodes. */
 export interface ContentFetchLimits {
@@ -97,8 +97,12 @@ export async function fetchBoundedContent(
           item.partition !== 'public' || !(item.encoded instanceof Uint8Array)) throw new Error('CONTENT_FETCH_RESPONSE_INVALID')
       // Check the budget before copying a response buffer. The private copy is also what CAS
       // verifies and stores, so a host cannot mutate bytes between inspection and persistence.
-      if (item.encoded.byteLength > maxBytes - bytes) throw new Error('CONTENT_FETCH_LIMIT_EXCEEDED:bytes')
-      const encoded = new Uint8Array(item.encoded)
+      // A compressed body is held to the budget by the plain length it declares, before inflating.
+      if (Math.max(item.encoded.byteLength, compressedCasBodyPlainLength(item.encoded) ?? 0) > maxBytes - bytes) throw new Error('CONTENT_FETCH_LIMIT_EXCEEDED:bytes')
+      let encoded: Uint8Array = new Uint8Array(item.encoded)
+      if (isCompressedCasBody(encoded)) {
+        try { encoded = decodeCasBody(encoded, maxBytes - bytes) } catch { throw new Error('CONTENT_FETCH_NODE_INVALID') }
+      }
       const links = admit(item.hash, encoded)
       answered.add(item.hash)
       captured.push({ hash: item.hash, bytes: encoded, partition: 'public' })

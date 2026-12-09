@@ -18,7 +18,7 @@ import { decryptEpochPayload, encryptEpochPayload } from '@chronolog/crypto'
 import type { ApplicationContent, ContentGetOptions } from './content.js'
 import type { casMirrorContentSource as casMirrorContentSourceFn } from './content-mirror.js'
 import { isPrivateContentReference, type BlobReference, type ContentPutInput, type ContentPutOptions } from './content-bytes.js'
-import type { CasMirrorClient } from './cas-mirror.js'
+import { normalizeVerifiedCasNode, type CasMirrorClient } from './cas-mirror.js'
 import { DEFAULT_HISTORY_RETENTION, MAX_WITHDRAW_FACTS, historyRetentionOf, type GuestWritesRegister, type HistoryRetention, defaultJoinRoleOf, displayNameKey, effectiveRole, validDisplayName, recoveryShareCount, groupAdmits, inviteAccountDigest, inviteIdOf, isProposable, proposalEndorsements, proposalIdOf, quorumApproverAccounts, signInviteRedeem, type DelegableRole, type DelegationGrant, type DelegationViewChanges, type QuorumConfig, type ProposalRegister, type GroupPolicy, type BranchPolicy, type AdmissionMode, type ApprovalScope, type AuthorityAssertion, type AuthorityRole, type InviteRegister, type JoinAttestation, type JoinRequest, type ReleaseFile, type ReleaseRegister } from './datalog-authority.js'
 import { createSessionEffects, type LogSessionEffects } from './effect-release.js'
 import { openLogSqlBranch, type LogSqlBranch } from './log-sql-branch.js'
@@ -587,14 +587,21 @@ function logContentMirror(hostOf: () => LogServiceApi, logId: string): CasMirror
   const unsupported = () => Promise.reject(new Error('LOG_CONTENT_MIRROR_READ_ONLY'))
   return {
     baseUrl: `log:${logId}`,
+    // Every node is checked against its hash here, after a compressed body is inflated: a mirror
+    // client returns canonical bytes only.
     async fetchNode(hash) {
-      const got = await hostOf().getContent(logId, [hash])
-      const node = got.nodes[0]
-      return node === undefined ? null : { hash: node.hash, bytes: node.encoded }
+      const got = await hostOf().getContent(logId, [hash], { encodings: ['deflate-raw'] })
+      const node = got.nodes.find(n => n.hash === hash)
+      const bytes = node === undefined ? null : normalizeVerifiedCasNode(hash, node.encoded)
+      return bytes === null ? null : { hash, bytes }
     },
     async fetchSubgraph(hash) {
-      const got = await hostOf().getContent(logId, [hash])
-      return got.nodes.map(n => ({ hash: n.hash, bytes: n.encoded }))
+      const got = await hostOf().getContent(logId, [hash], { encodings: ['deflate-raw'] })
+      const budget = { inflated: 0 }
+      return got.nodes.flatMap(n => {
+        const bytes = normalizeVerifiedCasNode(n.hash, n.encoded, undefined, budget)
+        return bytes === null ? [] : [{ hash: n.hash, bytes }]
+      })
     },
     pushNode: unsupported,
     pushSubgraph: unsupported,

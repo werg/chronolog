@@ -76,12 +76,13 @@ function transport(options: {
       return { accepted, rejected, casRejected }
     },
   }
-  const handler = createHttpSyncHandler({ store, ...(options.requestBytes === undefined ? {} : { maxRequestBytes: options.requestBytes }),
+  // Exact wire-byte boundaries: plain bodies (compressed ones are covered in cas-compression tests).
+  const handler = createHttpSyncHandler({ store, compression: 'none', ...(options.requestBytes === undefined ? {} : { maxRequestBytes: options.requestBytes }),
     ...(options.responseBytes === undefined ? {} : { maxResponseBytes: options.responseBytes }) })
   const requests: HttpSyncPayload[] = [], replies: HttpSyncPayload[] = [], requestSizes: number[] = [], replySizes: number[] = []
   let loseReplyAt = 0
   const http = createHttpSyncClient('https://host.example', {
-    retryDelayMs: 0,
+    retryDelayMs: 0, compression: 'none',
     ...(options.maxRounds === undefined ? {} : { maxRounds: options.maxRounds }),
     ...(options.requestBytes === undefined ? {} : { maxRequestBytes: options.requestBytes }),
     fetch: async (input, init) => {
@@ -233,12 +234,12 @@ describe('Layer 3: byte-bounded HTTP fact and CAS reconciliation', () => {
     const nodes = [node('exact-reply-1', 1000), node('exact-reply-2', 1000)]
     const root = new FactIdSet().summary('')
     const limit = encodeHttpSyncPayload({ format: 'chronolog-http-sync/v3', ranges: [], push: [], want: [], root, casPush: [nodes[0]!], casMore: true }).byteLength
-    const handler = createHttpSyncHandler({ maxResponseBytes: limit, store: {
+    const handler = createHttpSyncHandler({ maxResponseBytes: limit, compression: 'none', store: {
       listIds: async () => [], getFacts: async () => [], putFacts: async () => ({ accepted: 0 }),
       getCasNodes: async (_scope, hashes) => nodes.filter(item => hashes.includes(item.hash)),
     } })
     const sizes: number[] = [], replies: HttpSyncPayload[] = [], received = new Set<string>()
-    const http = createHttpSyncClient('https://host.example', { fetch: async (input, init) => {
+    const http = createHttpSyncClient('https://host.example', { compression: 'none', fetch: async (input, init) => {
       const response = await handler(new Request(input, init))
       expect(response.status).toBe(200)
       const bytes = new Uint8Array(await response.clone().arrayBuffer())
@@ -283,7 +284,7 @@ describe('Layer 3: byte-bounded HTTP fact and CAS reconciliation', () => {
     const p = transport({ responseBytes: 4096, serverNodes: [item] })
     await expect(p.http.reconcile('control', { ...p.local, casWant: [item.hash] })).rejects.toThrow('HTTP_SYNC_ITEM_TOO_LARGE:casPush')
     let requests = 0
-    const http = createHttpSyncClient('https://host.example', { maxRounds: 3, fetch: async () => {
+    const http = createHttpSyncClient('https://host.example', { maxRounds: 3, compression: 'none', fetch: async () => {
       requests++
       return new Response(encodeHttpSyncPayload({ format: 'chronolog-http-sync/v3', ranges: [], push: [], want: [], casMore: true,
         root: new FactIdSet().summary('') }).slice())
@@ -297,7 +298,7 @@ describe('Layer 3: byte-bounded HTTP fact and CAS reconciliation', () => {
     const created = await createLogGenesis({ creator: { publicKey: device.identity.publicKey, wrapKey: device.wrapKey.publicKey }, privateLog: false })
     const session = await createApplicationSession({ device, genesis: created.genesisBytes, casNodes: created.casNodes })
     const held = new Map<string, Uint8Array>()
-    const handler = createHttpSyncHandler({ store: {
+    const handler = createHttpSyncHandler({ compression: 'none', store: {
       listIds: async () => [...held.keys()], getFacts: async () => [],
       putFacts: async (_scope, items) => { for (const item of items) held.set(item.id, item.bytes); return { accepted: items.length } },
     } })

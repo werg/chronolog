@@ -1,10 +1,12 @@
-import type { BytesStore, BytesStoreEntry } from '@chronolog/records'
+import { plainPrivateCasValue, type BytesStore, type BytesStoreEntry } from '@chronolog/records'
 import { bytesToHex } from '@chronolog/protocol'
 import { reserveCheckpointStore, retireDeviceStore } from './checkpoint-lifecycle.js'
 import { deriveAesKey, validateMetadata } from './checkpoint-codec.js'
 import { assertDeviceNotRetired, CHECKPOINT_FORMAT, DEVICE_RETIRED_KEY,
   type CheckpointMetadata, type CheckpointOutboxRecord } from './checkpoint.js'
 
+/** A private CAS node's key under any CAS prefix (`<prefix>priv/<hash>`). */
+const PRIVATE_CAS_KEY = /(?:^|\/)priv\/[0-9a-f]{64}$/u
 const MAGIC = Uint8Array.of(67, 76, 67, 80, 2)
 const BLOCK = 65_536, MAX_FRAME = 2 * 1024 * 1024
 const text = new TextEncoder(), utf8 = new TextDecoder('utf-8', { fatal: true })
@@ -100,9 +102,12 @@ export async function exportDeviceCheckpointStream(store: BytesStore, options: E
       await options.sink.write(join(uint(encrypted.length), encrypted))
       if (hash) digest = await chain(digest, frame)
     }
-    for await (const entry of store.iterateEntries()) {
-      if (entry.key === DEVICE_RETIRED_KEY) continue
-      keyValid(entry.key)
+    for await (const stored of store.iterateEntries()) {
+      if (stored.key === DEVICE_RETIRED_KEY) continue
+      keyValid(stored.key)
+      // Private CAS bodies leave plain: the frames below are not padded, so a compressed body
+      // would show how compressible private plaintext is (`plainPrivateCasValue`).
+      const entry = PRIVATE_CAS_KEY.test(stored.key) ? { key: stored.key, value: plainPrivateCasValue(stored.value) } : stored
       if (++count > maxEntries || entry.value.length > maxValue || total + entry.value.length > maxBytes) throw fail('CHECKPOINT_LIMIT_EXCEEDED')
       total += entry.value.length
       await write(jsonFrame(1, { key: entry.key, bytes: entry.value.length }))
