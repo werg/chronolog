@@ -10,7 +10,7 @@ import type {
   SqliteQueryResult,
 } from '@chronolog/materializer'
 
-export const SQLITE_CAS_BUILTIN_ID = 'sqlite-cas@1#sha256-e04c25ef69a97929d450959e142fc0a0c0ca36c5fee4b1dbb131b58bc7891673'
+export const SQLITE_CAS_BUILTIN_ID = 'sqlite-cas@1#sha256-142ac1e8eb391b7b1ed70dffcd1841f746284f2903b64e90cc55965a004e7748'
 import type { JsonValue } from '@chronolog/protocol'
 import { MerklePageFile } from '@chronolog/records'
 
@@ -47,7 +47,7 @@ interface EmscriptenSqliteModule {
   _malloc(size: number): number
   _free(ptr: number): void
   _chronolog_init(): number
-  _chronolog_set_context(actorPtr: number, opIdPtr: number, opTimeMs: number): void
+  _chronolog_set_context(actorPtr: number, opIdPtr: number, factIdPtr: number, opTimeMs: number): void
   _chronolog_set_tx_meta(operationIdPtr: number, visibilityPtr: number, isReadOnly: number): void
   _chronolog_set_mode(mode: number): void
   _chronolog_open(): number
@@ -418,7 +418,9 @@ export async function createSqliteCasDriver(options: CreateSqliteCasDriverOption
         const setContext = (): void => {
           withCString(mod, openOpts.actor, actorPtr => {
             withCString(mod, openOpts.opId, opIdPtr => {
-              mod._chronolog_set_context(actorPtr, opIdPtr, Number(openOpts.opTimeMs))
+              withCString(mod, openOpts.factId ?? openOpts.opId, factIdPtr => {
+                mod._chronolog_set_context(actorPtr, opIdPtr, factIdPtr, Number(openOpts.opTimeMs))
+              })
             })
           })
           withCString(mod, openOpts.introspection?.operationId ?? '', opNamePtr => {

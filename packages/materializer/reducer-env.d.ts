@@ -165,7 +165,9 @@ declare module 'chronolog/reducer' {
     /**
      * Page log: the fact id of the write being folded, shared by every part of a multi-part write.
      * It is the id the fold's last writes name once the write is accepted (`ctx.topicLastOpId`,
-     * `ctx.authorLastOpId`, SQL `chronolog_topic_last_op`, `chronolog_author_last_op`).
+     * `ctx.authorLastOpId`, SQL `chronolog_topic_last_op`, `chronolog_author_last_op`). SQL
+     * `chronolog_tx.fact_id` answers it. Absent on `TopicKernel`, which names writes by operation
+     * id: there `chronolog_tx.fact_id` is the operation id (`opId`).
      */
     readonly factId?: string
     readonly author: string

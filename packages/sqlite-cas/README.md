@@ -10,7 +10,7 @@ Deterministic stock SQLite with FTS5 and `sqlite-vec`, compiled to a static `sql
   - `xCurrentTime` and `localtime` resolve to the signed operation's UTC `op_time()`.
   - `changes()` and `last_insert_rowid()` reset on every `openDb()`.
 - **Introspection bound by the kernel:** scalar functions `actor()`, `op_id()`, `operation_id()`, `op_time()`, `tx_visibility()`, `chronolog_can(capability[, actor])`, `chronolog_topic(name)`, `chronolog_topic_last_op(name)`, `chronolog_op(op_id)`, `chronolog_author_last_op([author])` and `chronolog_topic_query(topic[, input_json])`, plus three eponymous read-only virtual tables:
-  - `chronolog_tx(op_id, author, author_timestamp_ms, operation_id, visibility)`: the current transaction;
+  - `chronolog_tx(op_id, author, author_timestamp_ms, operation_id, visibility, fact_id)`: the current transaction. `fact_id` is the id the fold's last-write lookups (`chronolog_topic_last_op`, `chronolog_author_last_op`) name the write by once it is accepted: a page log's `tx.factId` (shared by every part of a multi-part write), and on `TopicKernel`, which names writes by operation id, the operation id (`op_id`);
   - `chronolog_topics`: cross-topic reducer state;
   - `chronolog_history(seq, op_id, author, operation_id, author_timestamp_ms, visibility, outcome, rejection_code)`: local top-level query diagnostics; empty in reducers, assumption queries and nested queries.
   The `chronolog_*` namespace is reserved against user DDL and DML.

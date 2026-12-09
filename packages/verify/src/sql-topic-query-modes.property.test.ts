@@ -26,7 +26,9 @@ import {
  * (the state before the write); a read after it differs only where the write itself moved them
  * (its topic's last write, and its author's), which name the write: on the page log its
  * `tx.factId` (shared by every part of a multi-part write), on `TopicKernel` its `tx.opId`, and
- * `chronolog_tx` answers as `tx`. Checked for random inputs on
+ * `chronolog_tx` answers as `tx`: its `fact_id` is `tx.factId` on the page log and the operation id
+ * on `TopicKernel` (which has no `tx.factId`), the id the topic's last write names after it.
+ * Checked for random inputs on
  * both engines: the page log (`LogSession`, whose reads once ran nested queries with no topic
  * programs, so `chronolog_topic_query` ignored its input, and whose programs once got NULL for
  * every last write) and `TopicKernel`.
@@ -56,10 +58,10 @@ const ask = (input, ctx) => {
 // The write also keeps its own ids: tx's, chronolog_tx's, and every part's tx.factId
 export default {
   reduce(state, tx, ctx) {
-    const row = openDb(null).query('SELECT op_id, operation_id FROM chronolog_tx').rows[0];
+    const row = openDb(null).query('SELECT op_id, operation_id, fact_id FROM chronolog_tx').rows[0];
     const factId = tx.factId ?? null;
     const parts = (tx.updateIndex ?? 0) > 0 ? [...state.parts, factId] : [factId];
-    return { ok: true, state: { asked: ask(tx.payload, ctx), tx: { opId: tx.opId, factId, operationId: tx.operationId, sql: [row[0], row[1]] }, parts } };
+    return { ok: true, state: { asked: ask(tx.payload, ctx), tx: { opId: tx.opId, factId, operationId: tx.operationId, sql: [row[0], row[1], row[2]] }, parts } };
   },
   query(state, input, ctx) { return { stored: state, now: ask(input, ctx) }; },
 };`
@@ -80,7 +82,7 @@ interface Asked {
 }
 interface Stored {
   readonly asked: Asked
-  readonly tx: { readonly opId: string; readonly factId: string | null; readonly operationId: string; readonly sql: readonly [string, string] }
+  readonly tx: { readonly opId: string; readonly factId: string | null; readonly operationId: string; readonly sql: readonly [string, string, string] }
   readonly parts: readonly (string | null)[]
 }
 interface Answers { readonly stored: Stored; readonly now: Asked }
@@ -155,8 +157,8 @@ describe('SQL chronolog_* functions answer a read as they answer a write', () =>
       expect(stored.tx.factId).toBe(res.factId)
       expect(session.topicLastOp('probe')).toBe(stored.tx.factId)
       expect(stored.parts).toEqual(twoParts ? [res.factId, res.factId] : [res.factId])
-      // chronolog_tx answers as tx does
-      expect(stored.tx.sql).toEqual([stored.tx.opId, stored.tx.operationId])
+      // chronolog_tx answers as tx does: its fact_id is tx.factId, every part's
+      expect(stored.tx.sql).toEqual([stored.tx.opId, stored.tx.operationId, stored.tx.factId])
       const now = afterWrite(stored.asked, stored.tx.factId!, who === 0, timeMs)
       expect(await session.query('app', 'probe', input)).toEqual({ stored, now })
       expect(await session.queryAtSnapshot(session.captureSnapshot(), 'app', 'probe', input)).toEqual({ stored, now })
@@ -192,9 +194,11 @@ describe('SQL chronolog_* functions answer a read as they answer a write', () =>
       expect((await op.materialized()).outcome).toBe('accepted')
       const answer = (await session.query('probe', input)).value as Answers
       expect(answer.stored.asked).toEqual(before)
-      // TopicKernel names writes by operation id: tx.opId, as chronolog_tx answers it
+      // TopicKernel names writes by operation id: tx.opId, as chronolog_tx answers it, and its
+      // fact_id is that id too (there is no tx.factId): what the topic's last write names after it
       expect(answer.stored.tx.factId).toBeNull()
-      expect(answer.stored.tx.sql).toEqual([op.id, answer.stored.tx.operationId])
+      expect(answer.stored.tx.sql).toEqual([op.id, answer.stored.tx.operationId, op.id])
+      expect(answer.now.probeLastOp).toBe(answer.stored.tx.sql[2])
       expect(answer.stored.tx.opId).toBe(op.id)
       expect(answer.now).toEqual(afterWrite(answer.stored.asked, op.id, who === 0, Number(timeMs)))
       expect((answer.stored.asked.topicQuery as { echo: unknown }).echo).toEqual(input)

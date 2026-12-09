@@ -133,6 +133,8 @@ struct tm* localtime(const time_t* timer) {
 #define CHRONOLOG_ACTOR_HEX_LEN (1952 * 2)
 static char g_actor[CHRONOLOG_ACTOR_HEX_LEN + 1];
 static char g_op_id[65] = "0000000000000000000000000000000000000000000000000000000000000000";
+/* The id the fold's last-write lookups name this write by: a page log's fact id, else the op id. */
+static char g_fact_id[65] = "0000000000000000000000000000000000000000000000000000000000000000";
 static char g_operation_id[257] = "";
 static char g_visibility[17] = "";
 static sqlite3_int64 g_op_time_ms = 0;
@@ -335,7 +337,7 @@ static int cvConnect(sqlite3* db, void* pAux, int argc, const char* const* argv,
   (void)argc; (void)argv; (void)pzErr;
   int kind = (int)(intptr_t)pAux;
   const char* schema =
-    kind == 0 ? "CREATE TABLE x(op_id TEXT, author TEXT, author_timestamp_ms INTEGER, operation_id TEXT, visibility TEXT)" :
+    kind == 0 ? "CREATE TABLE x(op_id TEXT, author TEXT, author_timestamp_ms INTEGER, operation_id TEXT, visibility TEXT, fact_id TEXT)" :
     kind == 1 ? "CREATE TABLE x(topic TEXT, last_op_id TEXT, state_json TEXT)" :
                 "CREATE TABLE x(seq INTEGER, op_id TEXT, author TEXT, operation_id TEXT, author_timestamp_ms INTEGER, visibility TEXT, outcome TEXT, rejection_code TEXT)";
   int rc = sqlite3_declare_vtab(db, schema);
@@ -398,6 +400,7 @@ static int cvColumn(sqlite3_vtab_cursor* pCur, sqlite3_context* ctx, int col) {
     else if (col == 2) sqlite3_result_int64(ctx, g_op_time_ms);
     else if (col == 3) { if (g_operation_id[0]) sqlite3_result_text(ctx, g_operation_id, -1, SQLITE_TRANSIENT); else sqlite3_result_null(ctx); }
     else if (col == 4) { if (g_visibility[0]) sqlite3_result_text(ctx, g_visibility, -1, SQLITE_TRANSIENT); else sqlite3_result_null(ctx); }
+    else if (col == 5) sqlite3_result_text(ctx, g_fact_id, 64, SQLITE_TRANSIENT);
     else sqlite3_result_null(ctx);
     return SQLITE_OK;
   }
@@ -565,11 +568,13 @@ EMSCRIPTEN_KEEPALIVE int chronolog_init(void) {
   return sqlite3_auto_extension((void(*)(void))sqlite3_vec_init);
 }
 
-EMSCRIPTEN_KEEPALIVE void chronolog_set_context(const char* actor, const char* opId, double opTimeMs) {
+EMSCRIPTEN_KEEPALIVE void chronolog_set_context(const char* actor, const char* opId, const char* factId, double opTimeMs) {
   if (actor && strlen(actor) == CHRONOLOG_ACTOR_HEX_LEN) { memcpy(g_actor, actor, sizeof(g_actor)); }
   else { memset(g_actor, '0', CHRONOLOG_ACTOR_HEX_LEN); g_actor[CHRONOLOG_ACTOR_HEX_LEN] = '\0'; }
   if (opId && strlen(opId) == 64) { memcpy(g_op_id, opId, 65); }
   else { memset(g_op_id, '0', 64); g_op_id[64] = '\0'; }
+  if (factId && strlen(factId) == 64) { memcpy(g_fact_id, factId, 65); }
+  else { memcpy(g_fact_id, g_op_id, 65); }
   g_op_time_ms = (sqlite3_int64)opTimeMs;
 }
 

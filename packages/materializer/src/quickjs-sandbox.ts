@@ -260,6 +260,11 @@ export interface SqliteBuiltinDriver {
     readonly partition: CasPartition
     readonly actor: string
     readonly opId: string
+    /**
+     * `chronolog_tx.fact_id`: the id the fold's last-write lookups name this write by (a page log's
+     * `tx.factId`). Omitted, it is `opId` (`TopicKernel` names writes by operation id).
+     */
+    readonly factId?: string
     readonly opTimeMs: bigint
     readonly readOnly: boolean
     readonly onMissingCas: (hash: string, parent?: string) => never
@@ -1911,6 +1916,7 @@ export class QuickJsSandbox {
                 partition: input.casPartition,
                 actor: input.tx?.author ?? '0'.repeat(3904),
                 opId: input.tx?.opId ?? '0'.repeat(64),
+                ...(input.tx?.factId === undefined ? {} : { factId: input.tx.factId }),
                 opTimeMs: BigInt(input.tx?.authorTimestampMs ?? 0),
                 readOnly: input.readOnly,
                 onMissingCas: (hash, parent) => tripMissing(hash, 'sqlite', parent),
