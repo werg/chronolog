@@ -710,7 +710,8 @@ async function benchBootCatchupAndNegentropy() {
     host,
     domains: genesis.domains,
     programs: [counterProg],
-    initialBindings: [{ domain: 'app', topic: 'counter', programHash: counterProg.hash, initialState: CP_HEIGHT }],
+    // The genesis binding: the device reaches the checkpoint's state by replaying, not by trusting it
+    initialBindings: [{ domain: 'app', topic: 'counter', programHash: counterProg.hash, initialState: 0 }],
   })
   const tBoot0 = performance.now()
   const bootRes = await bobBootS.bootFromHost({
@@ -721,6 +722,9 @@ async function benchBootCatchupAndNegentropy() {
   assert(bootRes.principalProofVerified, '1-RTT principalProof verification failed')
   assert(bootRes.unwrappedLockboxCount === 1, '1-RTT lockbox unwrap failed')
   assert(bootRes.response.deltaEntries['app']?.length === REAL_ENTRIES - CP_HEIGHT, '1-RTT delta count mismatch')
+  // A checkpoint claim is a candidate, not verified state: boot folds nothing past it, and the first
+  // sync replays the original facts (CRDT_CONTRACT section 4), converging on the same state
+  await bobBootS.syncWithHost()
   assert(bobBootS.getEngine('app').getTopicState('counter') === REAL_ENTRIES, '1-RTT converged state mismatch')
 
   // Benchmark full sequenced pullAfter catch-up (200 entries)
