@@ -2217,24 +2217,36 @@ export class LogService {
   }
 
   /**
-   * Keep lockboxes whose key matches the epoch's on-log commitment. A lockbox for an epoch and
-   * recipient is kept once; all or none of a batch is accepted.
+   * Check lockboxes against their epochs' on-log key commitments: one that names an unknown epoch
+   * or another key fails the whole batch. A slot (group, epoch, recipient) is written once: a
+   * lockbox for a slot already filled, or filled earlier in the same batch, is answered as present
+   * and the box already kept stays (two devices delivering the same key at once both succeed).
+   * `fresh` are the lockboxes to keep; `present` the batch indexes of slots already filled.
    */
   async #checkLockboxes(
     log: HostLogState,
     registers: AuthorityRegisters,
     lockboxes: readonly GroupLockbox[],
-  ): Promise<{ readonly ok: true } | { readonly ok: false; readonly reason: string }> {
-    for (const lb of lockboxes) {
+  ): Promise<
+    | { readonly ok: true; readonly fresh: readonly GroupLockbox[]; readonly present: readonly number[] }
+    | { readonly ok: false; readonly reason: string }
+  > {
+    const fresh: GroupLockbox[] = []
+    const present: number[] = []
+    const slots = new Set<string>()
+    for (const [i, lb] of lockboxes.entries()) {
       const commitment = registers.groups.get(lb.group)?.commitments.get(lb.epoch)
       if (commitment === undefined) return { ok: false, reason: `LOCKBOX_EPOCH_UNKNOWN:${lb.group}@${lb.epoch}` }
       if (commitment !== lb.keyCommitment) return { ok: false, reason: `LOCKBOX_COMMITMENT_MISMATCH:${lb.group}@${lb.epoch}` }
-      const existing = await this.#get<GroupLockbox>(LogStoreKeys.lockbox(log.genesis.logId, lb.group, lb.epoch, lb.recipientHex))
-      if (existing !== null && !equalBytes(encodeKernelCbor(existing), encodeKernelCbor(lb))) {
-        return { ok: false, reason: `LOCKBOX_ALREADY_STORED:${lb.group}@${lb.epoch}` }
+      const slot = LogStoreKeys.lockbox(log.genesis.logId, lb.group, lb.epoch, lb.recipientHex)
+      if (slots.has(slot) || (await this.#get<GroupLockbox>(slot)) !== null) {
+        present.push(i)
+        continue
       }
+      slots.add(slot)
+      fresh.push(lb)
     }
-    return { ok: true }
+    return { ok: true, fresh, present }
   }
 
   /**
@@ -2311,12 +2323,14 @@ export class LogService {
 
   /**
    * Store lockboxes uploaded by a reader of the log (signed `store_lockboxes` request). Each must
-   * carry its epoch's on-log key commitment; pre-sealed boxes for future devices are allowed.
+   * carry its epoch's on-log key commitment; pre-sealed boxes for future devices are allowed. A
+   * slot is written once: `present` lists the indexes of lockboxes whose slot was already filled,
+   * which keeps its first box. That is success, not a conflict: the recipient holds the epoch's key.
    */
   storeLockboxes(
     logId: string,
     request: SignedHostRequest<{ readonly lockboxes: readonly GroupLockbox[] }>,
-  ): Promise<{ readonly ok: true } | { readonly ok: false; readonly reason: string }> {
+  ): Promise<{ readonly ok: true; readonly present: readonly number[] } | { readonly ok: false; readonly reason: string }> {
     return this.#run(async () => {
       const log = await this.#getLog(logId)
       if (log.chain.sequencerHex !== this.identity.publicKeyHex) return { ok: false, reason: 'LOG_HANDED_OVER' }
@@ -2336,12 +2350,12 @@ export class LogService {
           return { ok: false, reason: 'LOCKBOX_UNAUTHORIZED_RECIPIENT' }
         }
       }
-      const ok = await this.#checkLockboxes(log, log.authority, lockboxes)
-      if (!ok.ok) return ok
-      for (const lb of lockboxes) this.#putLockbox(log, lb)
+      const boxes = await this.#checkLockboxes(log, log.authority, lockboxes)
+      if (!boxes.ok) return boxes
+      for (const lb of boxes.fresh) this.#putLockbox(log, lb)
       // A member waiting for its key hears of it as of a new fact (it has no timer while pushed)
-      if (lockboxes.length > 0) this.#appended.add(logId)
-      return { ok: true as const }
+      if (boxes.fresh.length > 0) this.#appended.add(logId)
+      return { ok: true as const, present: boxes.present }
     })
   }
 
@@ -2619,7 +2633,7 @@ export class LogService {
       publicFact: fact,
     }
     await this.#appendEntry(logId, entry)
-    for (const lb of lockboxes) this.#putLockbox(log, lb)
+    for (const lb of checked.fresh) this.#putLockbox(log, lb)
     const committed = await this.#commitAuthorityHeight(log, nowMs, [entry])
     // Wake subscribers of every group that moved to a new epoch, so sleeping clients fetch the
     // new lockbox before their next write (§9.2).

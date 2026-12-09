@@ -2058,13 +2058,23 @@ export class LogApplicationSession {
   }
 
   readonly #delivered = new Set<string>()
+  /** The delivery in progress: deliveries run one at a time, each after the one before it. */
+  #delivering: Promise<void> = Promise.resolve()
 
   /**
    * As a member who may admit: seal each group's keys to members who have none yet, every epoch
    * this device holds and not only the current one. A member reads the log in order, so a key it
    * lacks for an earlier epoch would stop it before every later fact, those it could read included.
+   * One delivery runs at a time (a sync and an admission both deliver): the next one starts from
+   * what the last one delivered, so this device seals each lockbox once.
    */
-  async #deliverKeys(): Promise<void> {
+  #deliverKeys(): Promise<void> {
+    const run = this.#delivering.catch(() => {}).then(() => this.#deliverKeysNow())
+    this.#delivering = run
+    return run
+  }
+
+  async #deliverKeysNow(): Promise<void> {
     const at = this.session.authority?.latest()
     if (at === undefined || (!this.can('admit') && !this.can('deliver_keys'))) return
     // Every (group, epoch, member) this device can key and has not checked yet; the host is asked a

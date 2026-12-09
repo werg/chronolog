@@ -79,7 +79,7 @@ describe('batched lockbox questions (Layer 3)', () => {
       // The stored set, uploaded in requests of `chunk` lockboxes (sealed for this log id)
       const lockboxes = stored.map(c => ({ ...boxes[c.e]![c.m]!, logId }))
       for (let i = 0; i < lockboxes.length; i += chunk) {
-        expect(await host.storeLockboxes(logId, req(owner, 'store_lockboxes', { lockboxes: lockboxes.slice(i, i + chunk) }))).toEqual({ ok: true })
+        expect(await host.storeLockboxes(logId, req(owner, 'store_lockboxes', { lockboxes: lockboxes.slice(i, i + chunk) }))).toEqual({ ok: true, present: [] })
       }
       const has = new Set(stored.map(c => `${c.e}:${c.m}`))
 

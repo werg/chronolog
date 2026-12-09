@@ -485,7 +485,7 @@ describe('host actions need signed facts or signed requests', () => {
   }
 
   it('stores only lockboxes from readers that match the on-log key commitment, once', async () => {
-    const { host, owner, writer, outsider, genesis, box, req } = await teamLog()
+    const { host, owner, writer, outsider, group, genesis, box, req } = await teamLog()
     const good = await box(writer)
     expect((await host.storeLockboxes(genesis.logId, req(outsider, 'store_lockboxes', { lockboxes: [good] }))).ok).toBe(false)
     const forged = await box(writer, generateEpochKey())
@@ -493,8 +493,13 @@ describe('host actions need signed facts or signed requests', () => {
     const request = req(owner, 'store_lockboxes', { lockboxes: [good] })
     expect((await host.storeLockboxes(genesis.logId, request)).ok).toBe(true)
     expect((await host.storeLockboxes(genesis.logId, request)).ok).toBe(false) // replayed nonce
+    // A slot is written once: another sealing of the same key for it is answered as present, per
+    // slot, and the first box stays
     const replacement = await box(writer)
-    expect((await host.storeLockboxes(genesis.logId, req(owner, 'store_lockboxes', { lockboxes: [replacement] }))).ok).toBe(false)
+    const other = await box(owner)
+    expect(await host.storeLockboxes(genesis.logId, req(owner, 'store_lockboxes', { lockboxes: [replacement, other, other] }))).toEqual({ ok: true, present: [0, 2] })
+    expect(await host.fetchLockbox(genesis.logId, group, 1, writer.publicKeyHex)).toEqual(good)
+    expect(await host.fetchLockbox(genesis.logId, group, 1, owner.publicKeyHex)).toEqual(other)
   })
 
   it('refuses requests issued too far from the service clock, so a replay cannot outlive its nonce', async () => {
