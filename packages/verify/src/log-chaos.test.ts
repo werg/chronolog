@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it } from 'vitest'
+import { beforeAll, beforeEach, describe, expect, it } from 'vitest'
 import {
   bytesToHex,
   copyBytes,
@@ -1311,195 +1311,198 @@ describe('Adversarial Chaos & Property-Fuzz Verification Suite', () => {
   // =========================================================================
   // 4. Honest Offline-Writer Rewrap Chaos
   // =========================================================================
-  describe('4. Honest Offline-Writer Rewrap Chaos', () => {
-    it('preserves 100% of honest offline writes across concurrent multi-epoch member removals while blocking removed members from all post-removal epochs (12 randomized traces)', async () => {
-      const rng = mulberry32(0x40ff_11e0)
-      const notesProgram: DomainProgram = {
-        hash: bytesToHex(sha256Sync(utf8('chaos/rewrap-notes/v1'))),
-        reduce(state, cmd, input, ctx) {
-          const prev = Array.isArray(state) ? (state as Array<{ id: string; text: string; author: string }>) : []
-          if (cmd === 'add') {
-            const rec = (input ?? {}) as Record<string, unknown>
-            const text = typeof rec['text'] === 'string' ? rec['text'] : ''
-            return {
-              state: [...prev, { id: ctx.factId, text, author: ctx.authorHex.slice(0, 12) }],
-            }
+  describe('4. Honest Offline-Writer Rewrap Chaos (12 randomized traces)', () => {
+    // Each trace is its own test: one runs about 60 ML-DSA-65 signatures (offline writes signed and
+    // then rewrapped, rotations, the sequencer's statements and claims, signed host requests),
+    // so twelve in one test came within reach of the 30 s timeout on a loaded machine. The traces
+    // are drawn up front from the one seeded stream, in the order the single test drew them.
+    const rng = mulberry32(0x40ff_11e0)
+    const traces = Array.from({ length: 12 }, (_, trial) => {
+      const off1Count = randInt(rng, 2, 4)
+      const off2Count = randInt(rng, 2, 4)
+      return { trial, off1Count, off2Count, removalsCount: randInt(rng, 1, 3) }
+    })
+    const notesProgram: DomainProgram = {
+      hash: bytesToHex(sha256Sync(utf8('chaos/rewrap-notes/v1'))),
+      reduce(state, cmd, input, ctx) {
+        const prev = Array.isArray(state) ? (state as Array<{ id: string; text: string; author: string }>) : []
+        if (cmd === 'add') {
+          const rec = (input ?? {}) as Record<string, unknown>
+          const text = typeof rec['text'] === 'string' ? rec['text'] : ''
+          return {
+            state: [...prev, { id: ctx.factId, text, author: ctx.authorHex.slice(0, 12) }],
           }
-          return { state: prev }
-        },
-      }
+        }
+        return { state: prev }
+      },
+    }
 
-      // Reuse 6 identities across 12 randomized chaos scenarios for speed
-      const ids = Array.from({ length: 6 }, (_, i) => createLogIdentity({ accountId: `acct:u${i}` }))
+    // The 6 identities are shared by the traces, for speed
+    let ids: ReturnType<typeof createLogIdentity>[] = []
+    beforeAll(() => {
+      ids = Array.from({ length: 6 }, (_, i) => createLogIdentity({ accountId: `acct:u${i}` }))
+    })
+
+    for (const { trial, off1Count, off2Count, removalsCount } of traces) it(`trace ${trial} (${off1Count}+${off2Count} offline writes, ${removalsCount} removals): preserves 100% of honest offline writes across concurrent multi-epoch member removals while blocking removed members from all post-removal epochs`, async () => {
       const admin = ids[0]!
       const honestOffline1 = ids[1]!
       const honestOffline2 = ids[2]!
       const removablePool = [ids[3]!, ids[4]!, ids[5]!]
-
-      let totalOfflineWritesPreserved = 0
       let totalEpochsRotated = 0
       let totalRemovedAttemptsBlocked = 0
 
-      for (let trial = 0; trial < 12; trial += 1) {
-        const host = new LogService({ now: clock.now })
-        const groupId = bytesToHex(sha256Sync(utf8(`chaos:rewrap-group:${trial}`)))
-        const epoch1Key = generateEpochKey()
+      const host = new LogService({ now: clock.now })
+      const groupId = bytesToHex(sha256Sync(utf8(`chaos:rewrap-group:${trial}`)))
+      const epoch1Key = generateEpochKey()
 
-        const genesis = await createLog(host, {
-          creator: admin,
-          domains: [{ domain: 'team', label: groupId, isDefaultDomain: true, topics: ['notes'], order: 'authored' }],
-          initialGroups: [groupEpoch(groupId, epoch1Key)],
+      // Every member is admitted in the genesis authority fact: one authority height instead of
+      // one per member (each a signed fact, statement and claim, and a height every session
+      // replays). The trial is about removal and rewrap, not admission.
+      const genesis = await createLog(host, {
+        creator: admin,
+        domains: [{ domain: 'team', label: groupId, isDefaultDomain: true, topics: ['notes'], order: 'authored' }],
+        initialGroups: [groupEpoch(groupId, epoch1Key)],
+        initialAuthority: ids.slice(1).map(member => ({ relation: 'admit' as const, principalHex: member.publicKeyHex, role: 'writer' as const })),
+      })
+
+      const makeSession = (identity: ReturnType<typeof createLogIdentity>) => {
+        const s = new LogSession({
+          now: clock.now,
+          logId: genesis.logId,
+          identity,
+          host,
+          domains: genesis.domains,
+          programs: [notesProgram],
+          initialBindings: [{ domain: 'team', topic: 'notes', programHash: notesProgram.hash, initialState: [] }],
         })
-        for (const member of ids.slice(1)) {
-          await admitPrincipal(host, genesis.logId, { admitter: admin, principalHex: member.publicKeyHex, role: 'writer' })
-        }
-
-        const makeSession = (identity: ReturnType<typeof createLogIdentity>) => {
-          const s = new LogSession({
-            now: clock.now,
-            logId: genesis.logId,
-            identity,
-            host,
-            domains: genesis.domains,
-            programs: [notesProgram],
-            initialBindings: [{ domain: 'team', topic: 'notes', programHash: notesProgram.hash, initialState: [] }],
-          })
-          s.setGroupKey(groupId, 1, epoch1Key)
-          return s
-        }
-
-        const adminS = makeSession(admin)
-        const off1S = makeSession(honestOffline1)
-        const off2S = makeSession(honestOffline2)
-        const remSessions = removablePool.map(makeSession)
-
-        // Both honest writers go offline and accumulate writes at epoch 1!
-        off1S.setOnline(false)
-        off2S.setOnline(false)
-
-        const expectedHonestTexts = new Set<string>()
-        const off1Count = randInt(rng, 2, 4)
-        const off2Count = randInt(rng, 2, 4)
-        let logicalTime = 10_000 + trial * 100_000
-
-        for (let i = 0; i < off1Count; i += 1) {
-          const text = `t${trial}-off1-w${i}`
-          await off1S.authorCommand({ domain: 'team', topic: 'notes', command: 'add', input: { text }, authorTimeMs: (logicalTime += 100) })
-          expectedHonestTexts.add(text)
-        }
-        for (let i = 0; i < off2Count; i += 1) {
-          const text = `t${trial}-off2-w${i}`
-          await off2S.authorCommand({ domain: 'team', topic: 'notes', command: 'add', input: { text }, authorTimeMs: (logicalTime += 100) })
-          expectedHonestTexts.add(text)
-        }
-
-        // Meanwhile, admin removes 1..3 members sequentially across multiple epoch rotations (epoch 2..4)!
-        const removalsCount = randInt(rng, 1, 3)
-        const activeSurvivors = [admin, honestOffline1, honestOffline2, ...removablePool]
-        const removedIndices: number[] = []
-        let currentEpoch = 1
-
-        for (let r = 0; r < removalsCount; r += 1) {
-          const remIdx = r
-          const removedId = removablePool[remIdx]!
-          const removePos = activeSurvivors.findIndex(x => x.publicKeyHex === removedId.publicKeyHex)
-          activeSurvivors.splice(removePos, 1)
-          removedIndices.push(remIdx)
-
-          currentEpoch += 1
-          const nextKey = generateEpochKey()
-          const lockboxes = await Promise.all(
-            activeSurvivors.map(survivor =>
-              sealGroupLockbox({
-                logId: genesis.logId,
-                group: groupId,
-                epoch: currentEpoch,
-                epochKey: nextKey,
-                recipientPublicKeyHex: survivor.publicKeyHex,
-                recipientWrapPublicKey: survivor.wrapPublicKey,
-              }),
-            ),
-          )
-          clock.set((logicalTime += 500))
-          const rot = await removeMemberAndRotateGroup(host, genesis.logId, {
-            remover: admin,
-            removedPrincipalHex: removedId.publicKeyHex,
-            next: groupEpoch(groupId, nextKey, currentEpoch),
-            newLockboxes: lockboxes,
-          })
-          expect(rot.minWriteEpoch).toBe(currentEpoch)
-          adminS.setGroupKey(groupId, currentEpoch, nextKey)
-          totalEpochsRotated += 1
-
-          // Admin writes a post-removal confidential message under the new epoch
-          const adminText = `t${trial}-admin-ep${currentEpoch}`
-          await adminS.authorCommand({ domain: 'team', topic: 'notes', command: 'add', input: { text: adminText }, authorTimeMs: (logicalTime += 100) })
-          clock.set(logicalTime)
-          await adminS.syncWithHost()
-          expectedHonestTexts.add(adminText)
-
-          // Removed member tries to write under stale epoch AND sync -> MUST be blocked & decrypt 0 post-removal epochs!
-          const remSession = remSessions[remIdx]!
-          await remSession.authorCommand({
-            domain: 'team',
-            topic: 'notes',
-            command: 'add',
-            input: { text: `FORBIDDEN-rem${remIdx}-ep${currentEpoch}` },
-            authorTimeMs: (logicalTime += 50),
-          })
-          clock.set(logicalTime)
-          const remSync = await remSession.syncWithHost()
-          expect(remSync.pushedCount).toBe(0)
-          expect(remSync.rejected.some(x => x.code === 'MEMBER_REMOVED_NO_KEY')).toBe(true)
-          expect(remSession.getGroupKey(groupId, currentEpoch)).toBeNull()
-          const remNotes = remSession.getEngine('team').getTopicState('notes') as Array<{ text: string }>
-          expect(remNotes.some(n => n.text === adminText)).toBe(false)
-          totalRemovedAttemptsBlocked += 1
-        }
-
-        // Honest offline writers reconnect after multiple epoch rotations -> 0 offline edits lost!
-        off1S.setOnline(true)
-        off2S.setOnline(true)
-
-        clock.set((logicalTime += 500))
-        const sync1 = await off1S.syncWithHost()
-        expect(sync1.rewrappedCount).toBe(off1Count)
-        expect(sync1.pushedCount).toBe(off1Count)
-        expect(sync1.rejected).toHaveLength(0)
-        expect(off1S.getGroupKey(groupId)?.epoch).toBe(currentEpoch)
-
-        clock.set((logicalTime += 500))
-        const sync2 = await off2S.syncWithHost()
-        expect(sync2.rewrappedCount).toBe(off2Count)
-        expect(sync2.pushedCount).toBe(off2Count)
-        expect(sync2.rejected).toHaveLength(0)
-        expect(off2S.getGroupKey(groupId)?.epoch).toBe(currentEpoch)
-
-        totalOfflineWritesPreserved += off1Count + off2Count
-
-        // All surviving peers sync & converge bit-identically with 100% honest writes & 0 removed writes!
-        clock.set((logicalTime += 100))
-        await adminS.syncWithHost()
-        clock.set((logicalTime += 100))
-        await off1S.syncWithHost()
-        clock.set(logicalTime + 100)
-        await off2S.syncWithHost()
-
-        const rootAdmin = adminS.getEngine('team').computeStateRoot()
-        const rootOff1 = off1S.getEngine('team').computeStateRoot()
-        const rootOff2 = off2S.getEngine('team').computeStateRoot()
-        expect(rootAdmin).toBe(rootOff1)
-        expect(rootOff1).toBe(rootOff2)
-
-        const finalNotes = adminS.getEngine('team').getTopicState('notes') as Array<{ text: string }>
-        const finalTexts = new Set(finalNotes.map(n => n.text))
-        expect(finalTexts).toEqual(expectedHonestTexts)
-        expect([...finalTexts].some(t => t.startsWith('FORBIDDEN'))).toBe(false)
+        s.setGroupKey(groupId, 1, epoch1Key)
+        return s
       }
 
-      expect(totalOfflineWritesPreserved).toBeGreaterThanOrEqual(48)
-      expect(totalEpochsRotated).toBeGreaterThanOrEqual(12)
-      expect(totalRemovedAttemptsBlocked).toBeGreaterThanOrEqual(12)
+      const adminS = makeSession(admin)
+      const off1S = makeSession(honestOffline1)
+      const off2S = makeSession(honestOffline2)
+      const remSessions = removablePool.map(makeSession)
+
+      // Both honest writers go offline and accumulate writes at epoch 1!
+      off1S.setOnline(false)
+      off2S.setOnline(false)
+
+      const expectedHonestTexts = new Set<string>()
+      let logicalTime = 10_000 + trial * 100_000
+
+      for (let i = 0; i < off1Count; i += 1) {
+        const text = `t${trial}-off1-w${i}`
+        await off1S.authorCommand({ domain: 'team', topic: 'notes', command: 'add', input: { text }, authorTimeMs: (logicalTime += 100) })
+        expectedHonestTexts.add(text)
+      }
+      for (let i = 0; i < off2Count; i += 1) {
+        const text = `t${trial}-off2-w${i}`
+        await off2S.authorCommand({ domain: 'team', topic: 'notes', command: 'add', input: { text }, authorTimeMs: (logicalTime += 100) })
+        expectedHonestTexts.add(text)
+      }
+
+      // Meanwhile, admin removes 1..3 members sequentially across multiple epoch rotations (epoch 2..4)!
+      const activeSurvivors = [admin, honestOffline1, honestOffline2, ...removablePool]
+      const removedIndices: number[] = []
+      let currentEpoch = 1
+
+      for (let r = 0; r < removalsCount; r += 1) {
+        const remIdx = r
+        const removedId = removablePool[remIdx]!
+        const removePos = activeSurvivors.findIndex(x => x.publicKeyHex === removedId.publicKeyHex)
+        activeSurvivors.splice(removePos, 1)
+        removedIndices.push(remIdx)
+
+        currentEpoch += 1
+        const nextKey = generateEpochKey()
+        const lockboxes = await Promise.all(
+          activeSurvivors.map(survivor =>
+            sealGroupLockbox({
+              logId: genesis.logId,
+              group: groupId,
+              epoch: currentEpoch,
+              epochKey: nextKey,
+              recipientPublicKeyHex: survivor.publicKeyHex,
+              recipientWrapPublicKey: survivor.wrapPublicKey,
+            }),
+          ),
+        )
+        clock.set((logicalTime += 500))
+        const rot = await removeMemberAndRotateGroup(host, genesis.logId, {
+          remover: admin,
+          removedPrincipalHex: removedId.publicKeyHex,
+          next: groupEpoch(groupId, nextKey, currentEpoch),
+          newLockboxes: lockboxes,
+        })
+        expect(rot.minWriteEpoch).toBe(currentEpoch)
+        adminS.setGroupKey(groupId, currentEpoch, nextKey)
+        totalEpochsRotated += 1
+
+        // Admin writes a post-removal confidential message under the new epoch
+        const adminText = `t${trial}-admin-ep${currentEpoch}`
+        await adminS.authorCommand({ domain: 'team', topic: 'notes', command: 'add', input: { text: adminText }, authorTimeMs: (logicalTime += 100) })
+        clock.set(logicalTime)
+        await adminS.syncWithHost()
+        expectedHonestTexts.add(adminText)
+
+        // Removed member tries to write under stale epoch AND sync -> MUST be blocked & decrypt 0 post-removal epochs!
+        const remSession = remSessions[remIdx]!
+        await remSession.authorCommand({
+          domain: 'team',
+          topic: 'notes',
+          command: 'add',
+          input: { text: `FORBIDDEN-rem${remIdx}-ep${currentEpoch}` },
+          authorTimeMs: (logicalTime += 50),
+        })
+        clock.set(logicalTime)
+        const remSync = await remSession.syncWithHost()
+        expect(remSync.pushedCount).toBe(0)
+        expect(remSync.rejected.some(x => x.code === 'MEMBER_REMOVED_NO_KEY')).toBe(true)
+        expect(remSession.getGroupKey(groupId, currentEpoch)).toBeNull()
+        const remNotes = remSession.getEngine('team').getTopicState('notes') as Array<{ text: string }>
+        expect(remNotes.some(n => n.text === adminText)).toBe(false)
+        totalRemovedAttemptsBlocked += 1
+      }
+
+      // Honest offline writers reconnect after multiple epoch rotations -> 0 offline edits lost!
+      off1S.setOnline(true)
+      off2S.setOnline(true)
+
+      clock.set((logicalTime += 500))
+      const sync1 = await off1S.syncWithHost()
+      expect(sync1.rewrappedCount).toBe(off1Count)
+      expect(sync1.pushedCount).toBe(off1Count)
+      expect(sync1.rejected).toHaveLength(0)
+      expect(off1S.getGroupKey(groupId)?.epoch).toBe(currentEpoch)
+
+      clock.set((logicalTime += 500))
+      const sync2 = await off2S.syncWithHost()
+      expect(sync2.rewrappedCount).toBe(off2Count)
+      expect(sync2.pushedCount).toBe(off2Count)
+      expect(sync2.rejected).toHaveLength(0)
+      expect(off2S.getGroupKey(groupId)?.epoch).toBe(currentEpoch)
+
+      // All surviving peers sync & converge bit-identically with 100% honest writes & 0 removed writes!
+      clock.set((logicalTime += 100))
+      await adminS.syncWithHost()
+      clock.set((logicalTime += 100))
+      await off1S.syncWithHost()
+      clock.set(logicalTime + 100)
+      await off2S.syncWithHost()
+
+      const rootAdmin = adminS.getEngine('team').computeStateRoot()
+      const rootOff1 = off1S.getEngine('team').computeStateRoot()
+      const rootOff2 = off2S.getEngine('team').computeStateRoot()
+      expect(rootAdmin).toBe(rootOff1)
+      expect(rootOff1).toBe(rootOff2)
+
+      const finalNotes = adminS.getEngine('team').getTopicState('notes') as Array<{ text: string }>
+      const finalTexts = new Set(finalNotes.map(n => n.text))
+      expect(finalTexts).toEqual(expectedHonestTexts)
+      expect([...finalTexts].some(t => t.startsWith('FORBIDDEN'))).toBe(false)
+      expect(totalEpochsRotated).toBe(removalsCount)
+      expect(totalRemovedAttemptsBlocked).toBe(removalsCount)
     })
   })
 
