@@ -1,0 +1,187 @@
+import { readFileSync } from 'node:fs'
+import { describe, expect, it } from 'vitest'
+import { utf8 } from '@chronolog/canonical'
+import { canonicalJson, type JsonValue } from '@chronolog/protocol'
+import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
+import { DerivationTable, type DerivationClaim, type DerivePolicy } from './derivation-table.js'
+import { MACHINE_BUILTIN_ID } from './machine-bridge.js'
+import { MACHINE_DESCRIPTOR_FORMAT, MACHINE_PROFILE, putMachineDescriptor } from './machine-derivation.js'
+import { QuickJsSandbox, type ReducerInvocationInput, type ReducerInvocationResult } from './quickjs-sandbox.js'
+
+const EMULATOR = new Uint8Array(readFileSync(new URL('../assets/machine/riscv-reactor.wasm', import.meta.url)))
+
+/** A descriptor host: the "run" adds an input to a context value, and records that it read it. */
+const HOST = `
+import { open } from 'chronolog:machine';
+export default {
+  derive({ inputs, context }) { return { sum: inputs.a + context.b, reads: { b: context.b }, opened: typeof open }; },
+  query(context, q) { return q.query === 'valid' && q.output.reads.b === context.b; },
+};
+`
+
+const REDUCER = `
+import { derive } from 'chronolog:derive';
+export default {
+  reduce(state, tx) {
+    const p = tx.payload;
+    if (p.swallow) {
+      try { return { ok: true, state: { out: derive(p.req) } }; }
+      catch (e) { return { ok: true, state: { caught: String(e && e.message) } }; }
+    }
+    return { ok: true, state: { out: derive(p.req) } };
+  },
+};
+`
+
+async function setup() {
+  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+  const emulator = await cas.put(EMULATOR, [], 'public')
+  const host = `cas:sha256-${await cas.put(utf8(HOST), [], 'public')}`
+  const reducer = `cas:sha256-${await cas.put(utf8(REDUCER), [], 'public')}`
+  const fn = await putMachineDescriptor(cas, {
+    format: MACHINE_DESCRIPTOR_FORMAT, profile: MACHINE_PROFILE, emulator: `cas:sha256-${emulator}`, builtin: MACHINE_BUILTIN_ID,
+    host: { module: host, imports: {} }, maxRamBytes: 1 << 20, maxFuel: 1_000_000,
+  })
+  return { cas, fn, reducer }
+}
+
+type Env = Awaited<ReturnType<typeof setup>>
+
+/** A sandbox that counts runs (`derive`) and validity checks (`query`) made through it. */
+function counting(sandbox: QuickJsSandbox) {
+  const counts = { runs: 0, checks: 0 }
+  return {
+    counts,
+    invoke(input: ReducerInvocationInput): Promise<ReducerInvocationResult> {
+      if (input.method === 'derive') counts.runs++
+      if (input.method === 'query') counts.checks++
+      return sandbox.invoke(input)
+    },
+  }
+}
+
+function table(env: Env, sandbox: QuickJsSandbox, policy: DerivePolicy, claims: DerivationClaim[] = [], allowed = [env.fn]) {
+  const s = counting(sandbox)
+  const t = new DerivationTable({ cas: env.cas, sandbox: s, allowed: new Set(allowed), policy, claims: () => claims })
+  return { t, counts: s.counts }
+}
+
+function call(env: Env, derive: DerivationTable, payload: JsonValue): ReducerInvocationInput {
+  return {
+    imports: { 'app/r': env.reducer },
+    builtins: {},
+    derive,
+    moduleSpecifier: 'app/r',
+    exportName: 'default',
+    method: 'reduce',
+    logId: 'a'.repeat(64),
+    state: null,
+    payload,
+    tx: { logId: 'a'.repeat(64), opId: 'b'.repeat(64), author: 'c'.repeat(64), authorTimestampMs: 1, operationId: 'b'.repeat(64) },
+    topics: {},
+    executionState: null,
+    publicOnly: true,
+    cas: env.cas,
+    casPartition: 'public',
+    readOnly: false,
+    maxMemoryBytes: 32 * 1024 * 1024,
+    maxFuel: 1_000_000,
+    reportUsage: true,
+  }
+}
+
+const value = (r: ReducerInvocationResult) => {
+  if (!r.ok) throw new Error(`${r.code} ${r.detail ?? ''}`)
+  return (r.value as { state: Record<string, unknown> }).state
+}
+
+/** What an honest submitter claims: the output, stored. */
+async function honestClaim(env: Env, output: JsonValue, signerHex: string): Promise<DerivationClaim> {
+  return { signerHex, outputRoot: `cas:sha256-${await env.cas.put(utf8(canonicalJson(output)), [], 'public')}`, factId: 'f'.repeat(64) }
+}
+
+const ALICE = '1'.repeat(64)
+const BOB = '2'.repeat(64)
+
+describe('chronolog:derive', () => {
+  it('runs a derivation once, answers it again from the table, and the pending interrupt is uncatchable', async () => {
+    const env = await setup()
+    const sandbox = new QuickJsSandbox()
+    const { t, counts } = table(env, sandbox, { mode: 'execute' })
+    const req = { fn: env.fn, inputs: { a: 2 }, context: { b: 40 } }
+    expect(value(await sandbox.invoke(call(env, t, { req })))).toEqual({ out: { sum: 42, reads: { b: 40 }, opened: 'function' } })
+    expect(counts.runs).toBe(1)
+    // A reducer that catches everything still never sees the interrupt
+    expect(value(await sandbox.invoke(call(env, t, { req: { ...req, inputs: { a: 3 } }, swallow: true })))).toEqual({ out: { sum: 43, reads: { b: 40 }, opened: 'function' } })
+    expect(counts.runs).toBe(2)
+    // Known answers cost no run
+    expect(value(await sandbox.invoke(call(env, t, { req })))).toEqual({ out: { sum: 42, reads: { b: 40 }, opened: 'function' } })
+    expect(counts.runs).toBe(2)
+    // Another context is another answer
+    expect(value(await sandbox.invoke(call(env, t, { req: { ...req, context: { b: 1 } } })))).toEqual({ out: { sum: 3, reads: { b: 1 }, opened: 'function' } })
+    expect(counts.runs).toBe(3)
+    sandbox.dispose()
+  })
+
+  it('takes a trusted claim valid for the context, recomputes a stale one, and ignores untrusted or too few signers', async () => {
+    const env = await setup()
+    const sandbox = new QuickJsSandbox()
+    const req = { fn: env.fn, inputs: { a: 2 }, context: { b: 40 } }
+    const honest = await honestClaim(env, { sum: 42, reads: { b: 40 }, opened: 'function' }, ALICE)
+    const trust = (threshold: number): DerivePolicy => ({ mode: 'trust', trustedSigners: new Set([ALICE, BOB]), threshold })
+
+    const taken = table(env, sandbox, trust(1), [honest])
+    expect(value(await sandbox.invoke(call(env, taken.t, { req })))).toEqual({ out: { sum: 42, reads: { b: 40 }, opened: 'function' } })
+    expect(taken.counts).toEqual({ runs: 0, checks: 1 })
+    expect(taken.t.known(req)?.basis).toBe('claimed')
+
+    // The drive moved on: what the claim read is no longer there, so it runs
+    const stale = table(env, sandbox, trust(1), [honest])
+    expect(value(await sandbox.invoke(call(env, stale.t, { req: { ...req, context: { b: 7 } } })))).toEqual({ out: { sum: 9, reads: { b: 7 }, opened: 'function' } })
+    expect(stale.counts).toEqual({ runs: 1, checks: 1 })
+
+    const untrusted = table(env, sandbox, trust(1), [{ ...honest, signerHex: '3'.repeat(64) }])
+    await sandbox.invoke(call(env, untrusted.t, { req }))
+    expect(untrusted.counts).toEqual({ runs: 1, checks: 0 })
+
+    const tooFew = table(env, sandbox, trust(2), [honest])
+    await sandbox.invoke(call(env, tooFew.t, { req }))
+    expect(tooFew.counts).toEqual({ runs: 1, checks: 0 })
+
+    const quorum = table(env, sandbox, trust(2), [honest, { ...honest, signerHex: BOB }])
+    await sandbox.invoke(call(env, quorum.t, { req }))
+    expect(quorum.counts).toEqual({ runs: 0, checks: 1 })
+    sandbox.dispose()
+  })
+
+  it('charges the guest the same whether a replica trusted a claim or ran it', async () => {
+    const env = await setup()
+    const sandbox = new QuickJsSandbox()
+    const req = { fn: env.fn, inputs: { a: 2 }, context: { b: 40 } }
+    const honest = await honestClaim(env, { sum: 42, reads: { b: 40 }, opened: 'function' }, ALICE)
+    const executed = await sandbox.invoke(call(env, table(env, sandbox, { mode: 'execute' }).t, { req }))
+    const claimed = await sandbox.invoke(call(env, table(env, sandbox, { mode: 'trust', trustedSigners: new Set([ALICE]), threshold: 1 }, [honest]).t, { req }))
+    expect(executed.ok && claimed.ok).toBe(true)
+    expect(claimed.usage).toEqual(executed.usage)
+    sandbox.dispose()
+  })
+
+  it('refuses a descriptor the binding was not granted, as an error the guest sees', async () => {
+    const env = await setup()
+    const sandbox = new QuickJsSandbox()
+    const { t, counts } = table(env, sandbox, { mode: 'execute' }, [], [])
+    expect(value(await sandbox.invoke(call(env, t, { req: { fn: env.fn, inputs: {}, context: null }, swallow: true })))).toEqual({ caught: 'DERIVE_FN_NOT_GRANTED' })
+    expect(counts.runs).toBe(0)
+    sandbox.dispose()
+  })
+
+  it('is only granted by the invocation', async () => {
+    const env = await setup()
+    const sandbox = new QuickJsSandbox()
+    const { derive: _drop, ...without } = call(env, table(env, sandbox, { mode: 'execute' }).t, { req: { fn: env.fn, inputs: {}, context: null } })
+    const r = await sandbox.invoke(without)
+    expect(r.ok).toBe(false)
+    expect(r.ok ? '' : `${r.code} ${r.detail ?? ''}`).toContain('chronolog:derive')
+    sandbox.dispose()
+  })
+})
