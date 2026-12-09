@@ -175,16 +175,22 @@ async function benchColdReader(n: number) {
   const authorMs = performance.now() - tw
   await writer.close()
 
+  const modes: Record<string, unknown> = {}
+  for (const mode of ['checkpoint', 'replay'] as const) modes[mode] = await coldRead(host, genesis, n, mode)
+  return { facts: n, authorMs: round(authorMs, 0), ...modes }
+}
+
+async function coldRead(host: ReturnType<typeof openLogServiceHost>, genesis: Awaited<ReturnType<typeof createLog>>, n: number, mode: 'checkpoint' | 'replay') {
   const handler = createLogServiceHandler(host, { prefix: '/log' })
   let up = 0, down = 0, calls = 0
   const fetchShim = async (input: string, init: RequestInit) => {
     calls++
-    const body = typeof init.body === 'string' ? init.body : ''
-    up += body.length
+    const body = typeof init.body === 'string' ? init.body : init.body instanceof Uint8Array ? init.body : ''
+    up += typeof body === 'string' ? body.length : body.byteLength
     const res = (await handler(new Request(input, init)))!
-    const text = await res.text()
-    down += text.length
-    return new Response(text, { status: res.status, headers: res.headers })
+    const bytes = new Uint8Array(await res.arrayBuffer())
+    down += bytes.byteLength
+    return new Response(bytes, { status: res.status, headers: res.headers })
   }
   const wire = connectLogService('http://page.test/log', { fetch: fetchShim, webSocket: false })
   // A fresh browser has verified nothing: drop the signature memo the in-process service filled
@@ -193,34 +199,34 @@ async function benchColdReader(n: number) {
   const inspector = PROFILE ? new Session() : null
   if (inspector) { inspector.connect(); await inspector.post('Profiler.enable'); await inspector.post('Profiler.start') }
   const t0 = performance.now()
-  const reader = await LogApplicationSession.open({ genesis, identity: createLogIdentity({}), host: wire, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+  const reader = await LogApplicationSession.open({
+    genesis, identity: createLogIdentity({}), host: wire, store: new MemoryBytesStore(), syncIntervalMs: 0,
+    checkpoints: { trust: mode === 'replay' ? 'none' : 'admins' },
+  })
   await reader.sync()
   const readMs = performance.now() - t0
   if (inspector) {
     const { profile } = await inspector.post('Profiler.stop')
-    writeFileSync(`${PROFILE}/coldread-${n}.cpuprofile`, JSON.stringify(profile))
+    writeFileSync(`${PROFILE}/coldread-${mode}-${n}.cpuprofile`, JSON.stringify(profile))
     inspector.disconnect()
   }
   const state = await reader.query<{ n: number }>('counter', null)
   const counters = perfCounters()
+  const base = reader.session.checkpointBaseOf('app')
+  const notes = [...reader.checkpointNotes]
   await reader.close()
   if (state?.n !== n) throw new Error(`reader state ${state?.n} != ${n}`)
+  if (mode === 'checkpoint' && base === undefined) throw new Error(`no checkpoint installed: ${JSON.stringify(notes)}`)
   const out = {
-    facts: n,
-    authorMs: round(authorMs, 0),
+    checkpointAt: base?.position ?? null,
     coldReadMs: round(readMs, 0),
-    factsPerSecond: round(n / (readMs / 1000), 0),
-    msPerFact: round(readMs / n, 3),
     wireDownBytes: down,
-    wireBytesPerFact: round(down / n, 0),
     wireUpBytes: up,
     httpCalls: calls,
-    mldsaVerifiesPerFact: round(((counters['mldsa65.verify'] ?? 0)) / n, 3),
-    quickjsCallsPerFact: round(Object.entries(counters).filter(([k]) => /^vm\.(reduce|apply|newContext)$/u.test(k)).reduce((s, [, v]) => s + v, 0) / n, 3),
-    counters,
+    mldsaVerifies: counters['mldsa65.verify'] ?? 0,
+    quickjsCalls: Object.entries(counters).filter(([k]) => /^vm\.(reduce|apply|newContext)$/u.test(k)).reduce((s, [, v]) => s + v, 0),
   }
-  const { counters: _c, ...brief } = out
-  console.log('coldReader', JSON.stringify(brief))
+  console.log('coldReader', n, mode, JSON.stringify(out))
   return out
 }
 
