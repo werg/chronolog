@@ -6,7 +6,7 @@ import { MerklePageFile, type CasPartition, type ContentAddressedStore } from '@
  * a device-host module steps synchronously from inside the sandbox.
  *
  * The emulator is content: a reactor module named by its CAS hash, run as the pinned machine of a
- * `riscv-linux-v1` derivation. Its only imports are `chronolog_pages` (guest RAM as 64 KiB Merkle
+ * `riscv-linux-v1` derivation. Its only imports are `chronolog_pages` (guest RAM in 4 KiB Merkle
  * pages, faulted in from the content store as the guest touches them); it has no clock, RNG or I/O,
  * so a machine's state is a function of its starting roots and the calls it receives.
  *
@@ -29,8 +29,12 @@ export interface MachineGrant {
 
 /** Guest cycles per fuel unit (a fuel unit is ~10k metered WASM instructions; a cycle costs ~50). */
 export const MACHINE_CYCLES_PER_FUEL = 200
-/** Machine RAM pages: the emulator's 64 KiB page. */
-export const MACHINE_PAGE_SIZE = 65536
+/**
+ * The leaf of a machine's RAM and device-snapshot page files. The emulator hands RAM over in its own
+ * 64 KiB pages; stored as 4 KiB leaves, a command that changes a few words of a page adds only the
+ * pieces it changed, and zero pieces add nothing.
+ */
+export const MACHINE_PAGE_SIZE = 4096
 
 export const MACHINE_MODULE_SHIM = `
 const _h = globalThis.__chronologHost;
@@ -72,8 +76,8 @@ export const MACHINE_BUILTIN_DESCRIPTOR = JSON.stringify({
   shim: MACHINE_MODULE_SHIM,
   abi: 'chronolog-machine-reactor/v1: cm_init cm_boot cm_step cm_stop_arg0 cm_stop_arg1 cm_cycles cm_mtime cm_9p_request cm_9p_complete cm_vsock_push cm_vsock_drain cm_uart_drain cm_snapshot cm_commit cm_alloc cm_free cm_out_ptr; imports chronolog_pages only',
   ram: { pageSize: MACHINE_PAGE_SIZE, slot: 0 },
-  snapshot: 'device snapshot bytes in a 64 KiB MerklePageFile',
-  boot: 'open({ boot }): a fresh machine (no snapshot, no RAM) given cm_boot the bundle bytes of a 64 KiB MerklePageFile',
+  snapshot: 'device snapshot bytes in a 4 KiB MerklePageFile',
+  boot: 'open({ boot }): a fresh machine (no snapshot, no RAM) given cm_boot the bundle bytes of a 4 KiB MerklePageFile',
   metering: { cycles: 'wasmOps', cyclesPerFuel: MACHINE_CYCLES_PER_FUEL, stepClamp: 'affordable cycles', pages: 'per CAS node', bytes: 'hostBytesFuel' },
   stop: ['cycles', 'wfi', 'virtio9p', 'halted', 'fatal', 'virtioMmio9p', 'virtioMmioVsock'],
 })

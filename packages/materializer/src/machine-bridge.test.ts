@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
 import { utf8 } from '@chronolog/canonical'
 import { ContentAddressedStore, MemoryBytesStore, MerklePageFile } from '@chronolog/records'
-import { MACHINE_BUILTIN_ID, MACHINE_CYCLES_PER_FUEL } from './machine-bridge.js'
+import { MACHINE_BUILTIN_ID, MACHINE_CYCLES_PER_FUEL, MACHINE_PAGE_SIZE } from './machine-bridge.js'
 import { QuickJsSandbox, type ReducerInvocationInput } from './quickjs-sandbox.js'
 
 const missing = (h: string): never => { throw new Error(`missing ${h}`) }
@@ -37,7 +37,7 @@ export default {
 async function setup() {
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
   const emulator = await cas.put(EMULATOR, [], 'public')
-  const ram = new MerklePageFile({ dbRoot: null, cas, partition: 'public', pageSize: 65536, onMissingCas: missing })
+  const ram = new MerklePageFile({ dbRoot: null, cas, partition: 'public', pageSize: MACHINE_PAGE_SIZE, onMissingCas: missing })
   ram.writeFrom(0, COUNTER_PROGRAM)
   const ramRoot = ram.commit()
   const modRef = `cas:sha256-${await cas.put(utf8(MODULE), [], 'public')}`
@@ -91,7 +91,7 @@ describe('chronolog:machine', () => {
     expect(s.ramRoot).not.toBe(f.ramRoot)
 
     // The guest's count is in RAM: 6000 cycles of a 3-instruction loop after one auipc
-    const ram = new MerklePageFile({ dbRoot: s.ramRoot.slice('cas:sha256-'.length), cas: env.cas, partition: 'public', pageSize: 65536, onMissingCas: missing })
+    const ram = new MerklePageFile({ dbRoot: s.ramRoot.slice('cas:sha256-'.length), cas: env.cas, partition: 'public', pageSize: MACHINE_PAGE_SIZE, onMissingCas: missing })
     const count = new DataView(ram.readRange(256, 8).buffer).getBigUint64(0, true)
     expect(count).toBe(2000n) // the k-th store lands on cycle 3k
     expect(whole.usage!.wasmOps).toBe(6000)
@@ -135,7 +135,7 @@ describe('chronolog:machine', () => {
     dv.setUint32(0, 0, true); dv.setUint32(4, COUNTER_PROGRAM.byteLength, true); dv.setUint32(8, 0, true); dv.setUint32(12, args.byteLength, true)
     bundle.set(COUNTER_PROGRAM, 16)
     bundle.set(args, 16 + COUNTER_PROGRAM.byteLength)
-    const file = new MerklePageFile({ dbRoot: null, cas: env.cas, partition: 'public', pageSize: 65536, onMissingCas: missing })
+    const file = new MerklePageFile({ dbRoot: null, cas: env.cas, partition: 'public', pageSize: MACHINE_PAGE_SIZE, onMissingCas: missing })
     file.writeFrom(0, bundle)
     const bootRef = `cas:sha256-${file.commit()}`
     const BOOT_MODULE = `
