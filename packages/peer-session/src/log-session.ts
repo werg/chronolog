@@ -9081,7 +9081,7 @@ export class LogSession {
     const intentId = computeIntentId(fact)
     return [...used.values()]
       .filter(a => a.basis === 'executed')
-      .map(a => buildClaimPart({ kind: 'execution', derivationHash: a.keys.drvHash, outputRoot: a.outputRoot, runtime: 'riscv-linux-v1', intentId, context: { reads: a.readsRoot } }))
+      .map(a => buildClaimPart({ kind: 'execution', derivationHash: a.keys.drvHash, outputRoot: a.outputRoot, runtime: a.profile, intentId, context: { reads: a.readsRoot } }))
   }
 
   /**
@@ -9229,11 +9229,11 @@ export class LogSession {
     const byDomain = new Map<string, FactPart[]>()
     for (const [key, { domain, answer: a }] of this.#pendingAttestations) {
       this.#pendingAttestations.delete(key)
-      const claimed = this.#derivationClaims?.claims(a.keys.drvHash).some(c => c.signerHex === mine && c.readsRoot === a.readsRoot && c.outputRoot === a.outputRoot) ?? false
+      const claimed = this.#derivationClaims?.claims(a.keys.drvHash).some(c => c.signerHex === mine && c.runtime === a.profile && c.readsRoot === a.readsRoot && c.outputRoot === a.outputRoot) ?? false
       if (claimed || !this.#domainSpecs.has(domain)) continue
       let parts = byDomain.get(domain)
       if (parts === undefined) byDomain.set(domain, parts = [])
-      parts.push(buildClaimPart({ kind: 'execution', derivationHash: a.keys.drvHash, outputRoot: a.outputRoot, runtime: 'riscv-linux-v1', context: { reads: a.readsRoot } }))
+      parts.push(buildClaimPart({ kind: 'execution', derivationHash: a.keys.drvHash, outputRoot: a.outputRoot, runtime: a.profile, context: { reads: a.readsRoot } }))
     }
     let queued = 0
     for (const [domain, parts] of byDomain) {

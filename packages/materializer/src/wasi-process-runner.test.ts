@@ -1,13 +1,13 @@
 import { describe, expect, it, vi } from 'vitest'
 import { decodeUtf8, utf8 } from '@chronolog/canonical'
 import {
-  casRef, ContentAddressedStore, decodeTreeNode, derivationInputRefs, MemoryBytesStore,
+  casRef, ContentAddressedStore, decodeTreeNode, DEFAULT_CAS_MAX_CHUNK_BYTES, derivationInputRefs, MemoryBytesStore,
   MerklePageFile, parseCasRef, putBlobDag, putDerivationNode, putTreeDag, readBlobDag,
   type ChronologDerivationNode,
 } from '@chronolog/records'
 import { evaluateDerivation, verifyDerivationOutput } from './derivation.js'
 import { createWasiProcessRunner, decodeWasiProcessResultNode, readWasiProcessResultNode } from './wasi-process-runner.js'
-import { buildInvocationWasiProcWasm, buildTestWasiProcWasm } from './wasi-process-test-fixture.js'
+import { buildInvocationWasiProcWasm, buildManyFilesWasiProcWasm, buildTestWasiProcWasm } from './wasi-process-test-fixture.js'
 
 const params = { args: ['tool', '--arg'], env: { A: '1', B: '2' }, intentId: 'invocation-1', authorTimestampMs: 1_700_000_000_123, pageRoots: [] }
 const runner = createWasiProcessRunner()
@@ -129,6 +129,39 @@ describe('canonical WASI process derivations', () => {
     const unlinked = await cas.put(stored!.bytes, [], 'public')
     await expect(readWasiProcessResultNode(cas, unlinked)).rejects.toThrow('WASI_PROCESS_RESULT_LINKS_INVALID')
     expect(() => decodeWasiProcessResultNode(utf8('{}'))).toThrow()
+  })
+
+  it('refuses oversized final tree metadata from a real guest before publishing any output nodes', async () => {
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const wasm = buildManyFilesWasiProcWasm()
+    expect(WebAssembly.validate(wasm as BufferSource)).toBe(true)
+    const drv = { ...await descriptor(cas, wasm), limits: { maxMemoryBytes: 16 * 1024 * 1024, maxFuel: 10_000_000 } }
+    const before = cas.listKnownHashes('public').slice().sort()
+    await expect(runner(drv, {}, cas, 'public')).rejects.toMatchObject({
+      name: 'WasiProcessRejectedError', rejection: 'wasi:output_limit', message: 'WASI_PROCESS_OUTPUT_TREE_LIMIT',
+    })
+    expect(cas.listKnownHashes('public').slice().sort()).toEqual(before)
+    // At 530 encoded bytes per pathname/reference pair, 7,913 files fit and 7,914 do not.
+    // The limit counts actual canonical metadata rather than rejecting useful small files by count.
+    const largest = { ...await descriptor(cas, buildManyFilesWasiProcWasm(7913)), limits: drv.limits }
+    const accepted = await readWasiProcessResultNode(cas, await runner(largest, {}, cas, 'public'))
+    const tree = (await cas.get(parseCasRef(accepted.filesRef), 'public'))!
+    expect(tree.bytes.byteLength).toBeLessThanOrEqual(DEFAULT_CAS_MAX_CHUNK_BYTES)
+    expect(Object.keys(decodeTreeNode(tree.bytes).entries)).toHaveLength(7913)
+    const next = { ...await descriptor(cas, buildManyFilesWasiProcWasm(7914)), limits: drv.limits }
+    await expect(runner(next, {}, cas, 'public')).rejects.toMatchObject({
+      rejection: 'wasi:output_limit', message: 'WASI_PROCESS_OUTPUT_TREE_LIMIT',
+    })
+  })
+
+  it('keeps a device-local CAS ceiling below the profile bound as a host interruption', async () => {
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore(), maxChunkBytes: 2048 })
+    const drv = await descriptor(cas, buildManyFilesWasiProcWasm(4))
+    const before = cas.listKnownHashes('public').slice().sort()
+    const execution = runner(drv, {}, cas, 'public')
+    await expect(execution).rejects.toThrow('CAS_CHUNK_TOO_LARGE')
+    await expect(execution).rejects.not.toHaveProperty('rejection')
+    expect(cas.listKnownHashes('public').slice().sort()).toEqual(before)
   })
 
   it('refuses input trees whose files are not retained by their explicit links', async () => {

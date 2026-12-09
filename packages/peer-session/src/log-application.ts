@@ -229,6 +229,12 @@ export interface LogSubmission {
   readonly operationId?: string
   readonly authorTimeMs?: number
   /**
+   * Carry this write's reducer derivation claims in the same signed fact (`chronolog:derive`).
+   * Defaults to false. An `operationId` retry returns the original write unchanged, including
+   * its original claims; changing this option does not attest or reauthor that earlier write.
+   */
+  readonly attest?: boolean
+  /**
    * `family`: the write is valid in every log of this log's fork family (REDESIGN §8.5), so copies
    * that follow this log, or this log's parent merging from it, can admit it with its signature.
    * Only on public domains. Defaults to this log alone.
@@ -1000,6 +1006,7 @@ export class LogApplicationSession {
       ...(rest.length > 0 ? { more: rest.map(u => ({ topic: u.topic, command: commandOf(u), input: u.input })) } : {}),
       // The caller's operation id is the request's command id: programs see it as `tx.operationId`
       ...(operationId !== undefined ? { commandId: operationId } : {}),
+      ...(submission.attest === true ? { attest: true } : {}),
       ...(submission.assumes !== undefined ? { assumes: submission.assumes } : {}),
       ...(submission.content !== undefined && submission.content.length > 0 ? { content: submission.content } : {}),
     })

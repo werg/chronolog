@@ -37,6 +37,37 @@ export function str(s: string): number[] {
   return [...leb(b.length), ...b]
 }
 
+/** Create/close uniquely named empty files whose directory metadata can exceed one CAS node. */
+export function buildManyFilesWasiProcWasm(count = 8000): Uint8Array {
+  const c = (n: number): number[] => [0x41, ...sleb(n)]
+  const path = utf8('a'.repeat(200) + '/' + 'b'.repeat(245) + '0000')
+  const table = utf8('0123456789abcdef')
+  const body = [1, 1, 0x7f, 0x03, 0x40] // one i32 counter, then the creation loop
+  for (let digit = 0; digit < 4; digit++) body.push(
+    ...c(64 + path.length - 4 + digit), ...c(1024), 0x20, 0,
+    ...c((3 - digit) * 4), 0x76, ...c(15), 0x71, 0x6a, 0x2d, 0, 0, 0x3a, 0, 0,
+  )
+  body.push(
+    // path_open(preopen, path, create, ...), then close the resulting fd.
+    ...c(3), ...c(0), ...c(64), ...c(path.length), ...c(1), 0x42, 0, 0x42, 0,
+    ...c(0), ...c(32), 0x10, 0, 0x1a,
+    ...c(32), 0x28, 2, 0, 0x10, 1, 0x1a,
+    0x20, 0, ...c(1), 0x6a, 0x22, 0, ...c(count), 0x49, 0x0d, 0, 0x0b, 0x0b,
+  )
+  return Uint8Array.from([
+    0, 97, 115, 109, 1, 0, 0, 0,
+    ...section(1, [3, 0x60, 9, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7e, 0x7e, 0x7f, 0x7f, 1, 0x7f,
+      0x60, 1, 0x7f, 1, 0x7f, 0x60, 0, 0]),
+    ...section(2, [2, ...str('wasi_snapshot_preview1'), ...str('path_open'), 0, 0,
+      ...str('wasi_snapshot_preview1'), ...str('fd_close'), 0, 1]),
+    ...section(3, [1, 2]), ...section(5, [1, 1, 1, 1]),
+    ...section(7, [2, ...str('memory'), 2, 0, ...str('_start'), 0, 2]),
+    ...section(10, [1, ...leb(body.length), ...body]),
+    ...section(11, [2, 0, ...c(64), 0x0b, ...leb(path.length), ...path,
+      0, ...c(1024), 0x0b, ...leb(table.length), ...table]),
+  ])
+}
+
 /**
  * Hand-assembled minimal valid `wasi-proc-v1` + `chronolog_pages` WASM module:
  * - Imports:

@@ -52,6 +52,14 @@ External execution adapters register by profile and function: `runners[profile][
 
 `createWasiProcessRunner()` evaluates a complete, explicit command through the same derivation API. The `wasi-proc-v1` profile binds the Wasm program, argv, environment, stdin, initial file tree and page roots, logical time, RNG intent, fuel and memory limits. It returns a `chronolog-wasi-process-result/v1` CAS node containing the exit code, stdout/stderr/file references, committed page roots and deterministic usage. The runner admits no host filesystem, network, native jet, external precompiled-module override or wall clock. See [Deterministic WASI processes](WASI_PROCESSES.md) for the exact contract, examples, limits and failure behavior.
 
+Page-log reducers can invoke that same runner through `chronolog:derive` with a
+`putWasiProcessDescriptor()` grant in their binding. The shared `DerivationTable`
+resolves WASI command descriptors and emulated machine descriptors through the
+same claim, context-validity and independent-verification pipeline. A command's
+result becomes part of the invoking fact's ordinary atomic state transition;
+there is no separate host-side adoption transaction. See [commands inside
+reducers](WASI_PROCESSES.md#commands-inside-reducers).
+
 A bounded computation over a captured input cut can be a derived view. Its artifacts and intermediate cache values need no new fact merely because a worker computed them. `readView()` captures coherent inputs; `createLiveView()` and `createProjection()` can derive revision-tagged presentation values. These host callbacks do not execute in consensus, establish finality or authorize state changes. A supervisor must drive computations that must progress without view subscribers or new input facts.
 
 An application records facts for decisions that select authoritative inputs, schedules, state adoption or external effects. To adopt a newly claimed output as an independently verified process result, it verifies the derivation and checks the captured read set and current ownership/state fences. Effects use the existing settled effect-release and durable-delivery APIs. An attestation authenticates who claimed an output; independent execution establishes the output relative to the named inputs. A deterministic step may consume an explicitly authorized application checkpoint as its starting CAS input without claiming independent proof of the seed's earlier history. This does not change the default page-log checkpoint policy. The process profile does not serialize arbitrary Wasm stacks or turn fuel traps into continuations.

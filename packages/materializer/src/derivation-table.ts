@@ -5,6 +5,8 @@ import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import { contentResourceHashes, type CasPartition, type ContentAddressedStore } from '@chronolog/records'
 import { deriveKeys, deriveRecord, type DeriveHost, type DeriveKeys, type DeriveRequest, type DeriveRefusal } from './derive-bridge.js'
 import { MACHINE_PROFILE, readMachineDescriptor, type MachineDescriptor } from './machine-derivation.js'
+import { readWasiProcessDescriptor, WASI_PROCESS_PROFILE, type WasiProcessDescriptor } from './wasi-process-derivation.js'
+import type { createWasiProcessDescriptorRunner } from './wasi-process-derive-runner.js'
 import { DEFAULT_RUNTIME_MANIFEST } from '@chronolog/protocol'
 import type { ReducerInvocationInput, ReducerInvocationResult } from './quickjs-sandbox.js'
 import { MissingDependencyError } from './sandbox-errors.js'
@@ -33,6 +35,8 @@ export type DerivePolicy =
 type ClaimPolicy = Extract<DerivePolicy, { mode: 'trust' | 'claims-only' }>
 
 export interface DerivationClaim {
+  /** Profile named by the signed claim. An untagged legacy claim applies only to the machine profile. */
+  readonly runtime?: string | null
   readonly signerHex: string
   readonly outputRoot: string
   /** The claimed run's read set (`cas:sha256-`); a claim without one cannot be checked and counts for nothing. */
@@ -60,6 +64,8 @@ export interface DerivationOverturn {
 export type DerivationBasis = 'executed' | 'claimed'
 
 export interface DerivationAnswer {
+  /** The executed descriptor's profile, carried unchanged by publication and verification. */
+  readonly profile: DerivationDescriptor['profile']
   readonly request: DeriveRequest
   readonly keys: DeriveKeys
   readonly output: JsonValue
@@ -106,6 +112,12 @@ export interface DerivationTableOptions {
   readonly isDeterministicCode?: (code: string) => boolean
 }
 
+export type DerivationDescriptor = MachineDescriptor | WasiProcessDescriptor
+
+function descriptorLimits(d: DerivationDescriptor) {
+  return { profile: d.profile, maxMemoryBytes: d.profile === WASI_PROCESS_PROFILE ? d.maxMemoryBytes : d.maxRamBytes, maxFuel: d.maxFuel }
+}
+
 const CAS_REF = /^cas:sha256-([0-9a-f]{64})$/u
 const HOST_SPECIFIER = 'chronolog/machine-host'
 
@@ -117,7 +129,8 @@ const HOST_SPECIFIER = 'chronolog/machine-host'
  */
 export class DerivationTable implements DeriveHost {
   readonly #options: DerivationTableOptions
-  readonly #descriptors = new Map<string, MachineDescriptor>()
+  readonly #descriptors = new Map<string, DerivationDescriptor>()
+  #wasiProcessRunner: ReturnType<typeof createWasiProcessDescriptorRunner> | undefined
   readonly #answers = new Map<string, DerivationAnswer>()
 
   constructor(options: DerivationTableOptions) {
@@ -133,8 +146,8 @@ export class DerivationTable implements DeriveHost {
     return null
   }
 
-  #keys(request: DeriveRequest, d: MachineDescriptor): DeriveKeys {
-    return deriveKeys(request, { profile: d.profile, maxMemoryBytes: d.maxRamBytes, maxFuel: d.maxFuel })
+  #keys(request: DeriveRequest, d: DerivationDescriptor): DeriveKeys {
+    return deriveKeys(request, descriptorLimits(d))
   }
 
   answer(request: DeriveRequest): { readonly output: JsonValue } | DeriveRefusal | undefined {
@@ -157,14 +170,21 @@ export class DerivationTable implements DeriveHost {
   /** The derivation record a claim for `request` names (its hash is the claim's `derivationHash`). */
   async record(request: DeriveRequest): Promise<ReturnType<typeof deriveRecord>> {
     const d = await this.#descriptor(request.fn)
-    return deriveRecord(request, { profile: d.profile, maxMemoryBytes: d.maxRamBytes, maxFuel: d.maxFuel })
+    return deriveRecord(request, descriptorLimits(d))
   }
 
-  async #descriptor(fn: string): Promise<MachineDescriptor> {
+  async #descriptor(fn: string): Promise<DerivationDescriptor> {
     let d = this.#descriptors.get(fn)
     if (d === undefined) {
-      d = await readMachineDescriptor(this.#options.cas, fn)
-      if (d.profile !== MACHINE_PROFILE) throw new Error(`DERIVE_PROFILE_UNSUPPORTED:${String(d.profile)}`)
+      const hash = CAS_REF.exec(fn)?.[1]
+      if (hash === undefined) throw new Error('DERIVE_DESCRIPTOR_REF_INVALID')
+      const partition = this.#options.partition ?? 'public'
+      const node = await this.#options.cas.get(hash, partition)
+      if (node === null) throw new MissingDependencyError(hash, 'cas')
+      const raw = JSON.parse(new TextDecoder().decode(node.bytes)) as { profile?: unknown } | null
+      d = raw?.profile === WASI_PROCESS_PROFILE
+        ? await readWasiProcessDescriptor(this.#options.cas, fn, partition)
+        : await readMachineDescriptor(this.#options.cas, fn, partition)
       this.#descriptors.set(fn, d)
     }
     return d
@@ -192,7 +212,7 @@ export class DerivationTable implements DeriveHost {
     this.#learn(await this.#executed(d, request, keys))
   }
 
-  async #executed(d: MachineDescriptor, request: DeriveRequest, keys: DeriveKeys): Promise<DerivationAnswer> {
+  async #executed(d: DerivationDescriptor, request: DeriveRequest, keys: DeriveKeys): Promise<DerivationAnswer> {
     const run = await this.#execute(d, request)
     const partition = this.#options.partition ?? 'public'
     // Each node links the content it names (machine checkpoints, drive pages): a claim declares the
@@ -200,7 +220,7 @@ export class DerivationTable implements DeriveHost {
     const store = (v: JsonValue) => this.#options.cas.put(utf8(canonicalJson(v)), contentResourceHashes([v]), partition)
     const outputRoot = `cas:sha256-${await store(run.output)}`
     const readsRoot = `cas:sha256-${await store(run.reads)}`
-    return { request, keys, output: run.output, outputRoot, readsRoot, basis: 'executed', claimers: [] }
+    return { profile: d.profile, request, keys, output: run.output, outputRoot, readsRoot, basis: 'executed', claimers: [] }
   }
 
   /** Whether this replica runs derivations (every policy but `claims-only`). */
@@ -244,13 +264,13 @@ export class DerivationTable implements DeriveHost {
    * The output eligible claims agree on for this context, or null (none reached the threshold, or
    * two did: a dispute, which is reported and executed instead of tie-broken).
    */
-  async #fromClaims(d: MachineDescriptor, request: DeriveRequest, keys: DeriveKeys, policy: ClaimPolicy): Promise<DerivationAnswer | 'disputed' | null> {
+  async #fromClaims(d: DerivationDescriptor, request: DeriveRequest, keys: DeriveKeys, policy: ClaimPolicy): Promise<DerivationAnswer | 'disputed' | null> {
     // A replica that cannot run it must have what the claims name; one that can runs instead
     const strict = policy.mode === 'claims-only'
     // (read set, output) -> signers, from trusted signers that do not equivocate
     const bySigner = new Map<string, Map<string, Set<string>>>() // signer -> readsRoot -> outputs
     for (const c of this.#options.claims?.(keys.drvHash) ?? []) {
-      if (!policy.trustedSigners.has(c.signerHex) || c.readsRoot === null) continue
+      if ((c.runtime ?? MACHINE_PROFILE) !== d.profile || !policy.trustedSigners.has(c.signerHex) || c.readsRoot === null) continue
       let runs = bySigner.get(c.signerHex)
       if (runs === undefined) bySigner.set(c.signerHex, runs = new Map<string, Set<string>>())
       let outs = runs.get(c.readsRoot)
@@ -291,7 +311,7 @@ export class DerivationTable implements DeriveHost {
     const output = await this.#readJson(qualifying[0]!.outputRoot, strict)
     if (output === undefined) return null
     return {
-      request, keys, output,
+      profile: d.profile, request, keys, output,
       outputRoot: qualifying[0]!.outputRoot,
       readsRoot: qualifying[0]!.readsRoot,
       basis: 'claimed',
@@ -312,7 +332,7 @@ export class DerivationTable implements DeriveHost {
   async #readJson(ref: string, strict = false): Promise<JsonValue | undefined> {
     const m = CAS_REF.exec(ref)
     if (m === null) return undefined
-    const node = await this.#options.cas.get(m[1]!, 'any')
+    const node = await this.#options.cas.get(m[1]!, this.#options.partition ?? 'public')
     if (node === null) {
       if (strict) throw new MissingDependencyError(m[1]!, 'cas')
       return undefined
@@ -356,7 +376,8 @@ export class DerivationTable implements DeriveHost {
   }
 
   /** Whether a run that read `reads` would read the same in this request's context: the descriptor's `valid` query decides. */
-  async #valid(d: MachineDescriptor, request: DeriveRequest, reads: JsonValue): Promise<boolean> {
+  async #valid(d: DerivationDescriptor, request: DeriveRequest, reads: JsonValue): Promise<boolean> {
+    if (d.profile === WASI_PROCESS_PROFILE) return canonicalJson(reads) === canonicalJson({ context: request.context })
     const res = await this.#invoke(d, 'query', request.context, { query: 'valid', inputs: request.inputs, reads })
     return res.ok && res.value === true
   }
@@ -366,7 +387,15 @@ export class DerivationTable implements DeriveHost {
    * the guest is an output too (it fails for everyone); it read nothing anyone can rely on, so its
    * read set is the whole context.
    */
-  async #execute(d: MachineDescriptor, request: DeriveRequest): Promise<{ output: JsonValue; reads: JsonValue }> {
+  async #execute(d: DerivationDescriptor, request: DeriveRequest): Promise<{ output: JsonValue; reads: JsonValue }> {
+    if (d.profile === WASI_PROCESS_PROFILE) {
+      if (this.#wasiProcessRunner === undefined) {
+        const { createWasiProcessDescriptorRunner } = await import('./wasi-process-derive-runner.js')
+        this.#wasiProcessRunner = createWasiProcessDescriptorRunner()
+      }
+      const output = await this.#wasiProcessRunner(this.#options.cas, d, request.inputs, this.#options.partition ?? 'public')
+      return { output, reads: { context: request.context } }
+    }
     const res = await this.#invoke(d, 'derive', null, { inputs: request.inputs, context: request.context, emulator: d.emulator })
     if (!res.ok && (res.code === 'content:undeclared' || !(this.#options.isDeterministicCode?.(res.code) ?? false))) {
       // Not the run's outcome but this device's: the fold waits and tries again
@@ -391,12 +420,12 @@ export class DerivationClaimIndex {
       const drvHash = CAS_REF.exec(c.derivationHash)?.[1] ?? c.derivationHash
       const ctx = c.context as { readonly reads?: unknown } | null
       const readsRoot = ctx !== null && typeof ctx === 'object' && typeof ctx.reads === 'string' && CAS_REF.test(ctx.reads) ? ctx.reads : null
-      const key = `${c.factId}:${drvHash}:${c.outputRoot}:${readsRoot}`
+      const key = `${c.factId}:${drvHash}:${c.outputRoot}:${readsRoot}:${c.runtime ?? ''}`
       if (this.#seen.has(key)) continue
       this.#seen.add(key)
       let list = this.#byDrv.get(drvHash)
       if (list === undefined) this.#byDrv.set(drvHash, list = [])
-      list.push({ signerHex: c.signerHex, outputRoot: c.outputRoot, readsRoot, factId: c.factId })
+      list.push({ runtime: c.runtime, signerHex: c.signerHex, outputRoot: c.outputRoot, readsRoot, factId: c.factId })
     }
   }
 

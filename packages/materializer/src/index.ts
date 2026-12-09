@@ -4,6 +4,12 @@ export * from './quickjs-sandbox.js'
 export * from './builtin-runtime.js'
 export * from './machine-bridge.js'
 export * from './machine-derivation.js'
+export {
+  WASI_PROCESS_DESCRIPTOR_FORMAT, WASI_PROCESS_PROFILE,
+  putWasiProcessDescriptor, readWasiProcessDescriptor, validateWasiProcessDescriptor,
+  type WasiProcessDescriptor, type WasiProcessDerivationOutput,
+} from './wasi-process-derivation.js'
+export { WasiProcessRejectedError, WasiProcessInputMissingError } from './wasi-process-errors.js'
 export * from './derive-bridge.js'
 export * from './derivation-table.js'
 export { DEFAULT_VM_IMAGE_BUDGET_BYTES, setVmImageBudget, vmImageBudget } from './quickjs-images.js'

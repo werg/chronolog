@@ -9,7 +9,11 @@ import { SQLITE_PROVIDER_ID } from './builtin-providers.js'
 
 const LOG = 'ab'.repeat(32)
 const hex = (n: number) => n.toString(16).padStart(2, '0').repeat(32)
-const DESCRIPTOR = hex(1), IMAGE = hex(2), RAM_S1 = hex(3), RAM_S2 = hex(4), HOT = hex(5)
+// Hints classify metadata only; execution validates the descriptor's full profile later.
+const MACHINE_DESCRIPTOR = new TextEncoder().encode(JSON.stringify({ format: 'chronolog-machine-descriptor/v1', profile: 'riscv-linux-v1' }))
+const descriptorCas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+const DESCRIPTOR = descriptorCas.putSync(MACHINE_DESCRIPTOR, [], 'public')
+const IMAGE = hex(2), RAM_S1 = hex(3), RAM_S2 = hex(4), HOT = hex(5)
 
 function binding(b: Omit<BindRegister, 'programHash' | 'exportName' | 'initialState' | 'builtins'> & Partial<BindRegister>): BindRegister {
   const full = { exportName: 'default', builtins: {}, initialState: null, ...b }
@@ -55,9 +59,11 @@ async function hintsFor(options: {
   const sqlite = fakeSqlite()
   const builtins = new BuiltinRuntime({ providers: [sqlite.provider, machineProvider()], schedule: now, saveData: options.saveData ?? false })
   const { session, fetched } = stubSession(options.bindings, options.states)
+  const cas = options.cas ?? new ContentAddressedStore({ store: new MemoryBytesStore() })
+  cas.putSync(MACHINE_DESCRIPTOR, [], 'public')
   const policy = options.policy === undefined || options.policy === 'execute' ? { mode: 'execute' as const } : { mode: options.policy, trustedSigners: new Set<string>(), threshold: 1 }
   const hints = new LogBuiltinHints({
-    logId: LOG, session, builtins, cas: options.cas ?? new ContentAddressedStore({ store: new MemoryBytesStore() }), store: options.store ?? new MemoryBytesStore(),
+    logId: LOG, session, builtins, cas, store: options.store ?? new MemoryBytesStore(),
     derive: { policy, ...(options.attest === true ? { attest: true } : {}) }, now: options.clock ?? Date.now,
     ...(options.prefetch !== undefined ? { prefetch: options.prefetch } : {}),
   })
@@ -116,6 +122,28 @@ describe('page-log builtin hints', () => {
     hints.afterSync()
     await settle()
     expect(fetchedRoots(fetched)).toEqual([DESCRIPTOR])
+  })
+
+  it('direct WASI descriptors neither load the machine builtin nor prefetch machine images', async () => {
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const wasm = cas.putSync(new Uint8Array([0, 97, 115, 109]), [], 'public')
+    const descriptor = cas.putSync(new TextEncoder().encode(JSON.stringify({
+      format: 'chronolog-wasi-process-descriptor/v1', profile: 'wasi-proc-v1',
+      program: `cas:sha256-${wasm}`, maxMemoryBytes: 65_536, maxFuel: 1000,
+    })), [wasm], 'public')
+    const wasi = binding({ ...vmBinding, topic: 'wasi', config: { derive: { descriptors: [`cas:sha256-${descriptor}`] } } })
+    const { hints, builtins, fetched } = await hintsFor({ bindings: [wasi], states: { wasi: vmState }, cas })
+    hints.bootAnswer(tail('wasi'))
+    hints.authored([{ topic: 'wasi', input: { session: 's1' } }])
+    hints.afterSync()
+    await settle()
+    expect(builtins.progress('chronolog:machine').phase).toBe('idle')
+    expect(fetched).toEqual([])
+
+    const mixed = binding({ ...wasi, config: { derive: { descriptors: [`cas:sha256-${descriptor}`, `cas:sha256-${DESCRIPTOR}`] } } })
+    const both = await hintsFor({ bindings: [mixed], cas })
+    expect(fetchedRoots(both.fetched)).toEqual([DESCRIPTOR])
+    expect(both.builtins.progress('chronolog:machine').phase).toBe('ready')
   })
 
   it('claims-only replicas fetch neither code nor images of a machine others ran', async () => {

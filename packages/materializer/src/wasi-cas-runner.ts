@@ -18,6 +18,8 @@ import {
   type MerklePageSize,
 } from '@chronolog/records'
 import type { WasiDerivationRunner } from './derivation.js'
+import { WasiProcessRejectedError } from './wasi-process-errors.js'
+import { HostFaultError } from './sandbox-errors.js'
 import {
   ALLOWED_PAGES_IMPORTS,
   FuelMeter,
@@ -26,6 +28,7 @@ import {
   PAGES_IMPORT_MODULE,
   validateMeteringPolicy,
   WASM_DEPTH_GLOBAL_EXPORT,
+  WASM_GROW_REFUSED_GLOBAL_EXPORT,
   WASM_FUEL_GLOBAL_EXPORT,
   WASM_MAX_CALL_DEPTH,
   WasmStackExhaustedError,
@@ -604,7 +607,7 @@ export async function runWasiProcess(options: WasiProcessOptions): Promise<WasiP
     throw new Error('WASI_PROGRAM_HASH_MISMATCH')
   }
   const programHash = sourceProgramHash ?? options.programHash ?? ''
-  const fuelExhausted = (cause?: unknown): Error => new Error(`WASI_FUEL_EXHAUSTED:${String(maxFuel)}`, cause === undefined ? undefined : { cause })
+  const fuelExhausted = (cause?: unknown): Error => new WasiProcessRejectedError('wasi:fuel_exhausted', `WASI_FUEL_EXHAUSTED:${String(maxFuel)}`, cause === undefined ? undefined : { cause })
 
   if (maxHostBytes === undefined && options.auditMode !== true && options.jetRegistry !== undefined && programHash.length > 0) {
     const jet = options.jetRegistry.resolve(programHash, { profileId: 'wasi-proc-v1' })
@@ -650,7 +653,7 @@ export async function runWasiProcess(options: WasiProcessOptions): Promise<WasiP
   let hostBytes = 0
   const reserveHost = (count: number): void => {
     if (maxHostBytes === undefined) return
-    if (!Number.isSafeInteger(count) || count < 0 || count > maxHostBytes - hostBytes) throw new Error('WASI_HOST_LIMIT_EXCEEDED')
+    if (!Number.isSafeInteger(count) || count < 0 || count > maxHostBytes - hostBytes) throw new WasiProcessRejectedError('wasi:host_limit', 'WASI_HOST_LIMIT_EXCEEDED')
     hostBytes += count
   }
   /** Replace a writable file's bytes with a buffer of `size` bytes, charging every newly allocated byte. */
@@ -1131,15 +1134,19 @@ export async function runWasiProcess(options: WasiProcessOptions): Promise<WasiP
     [PAGES_IMPORT_MODULE]: pagesImports,
   })
   const exp = instance.exports
-  if (!(exp.memory instanceof WebAssembly.Memory)) throw new Error('WASI_MEMORY_EXPORT_REQUIRED')
+  if (!(exp.memory instanceof WebAssembly.Memory)) throw new WasiProcessRejectedError('wasi:module_rejected', 'WASI_MEMORY_EXPORT_REQUIRED')
   if (exp.memory.buffer.byteLength > maxMemoryBytes) {
-    throw new Error(`WASI_MEMORY_LIMIT_EXCEEDED:${String(exp.memory.buffer.byteLength)}>${String(maxMemoryBytes)}`)
+    throw new WasiProcessRejectedError('wasi:memory_limit', `WASI_MEMORY_LIMIT_EXCEEDED:${String(exp.memory.buffer.byteLength)}>${String(maxMemoryBytes)}`)
   }
-  if (typeof exp._start !== 'function') throw new Error('WASI_START_EXPORT_REQUIRED')
+  if (typeof exp._start !== 'function') throw new WasiProcessRejectedError('wasi:module_rejected', 'WASI_START_EXPORT_REQUIRED')
   memBox.current = exp.memory
 
   const fuelGlobal = exp[WASM_FUEL_GLOBAL_EXPORT] instanceof WebAssembly.Global ? exp[WASM_FUEL_GLOBAL_EXPORT] : null
   const depthGlobal = exp[WASM_DEPTH_GLOBAL_EXPORT] instanceof WebAssembly.Global ? exp[WASM_DEPTH_GLOBAL_EXPORT] : null
+  const growRefused = exp[WASM_GROW_REFUSED_GLOBAL_EXPORT] instanceof WebAssembly.Global ? exp[WASM_GROW_REFUSED_GLOBAL_EXPORT] : null
+  const checkHostGrowth = (): void => {
+    if (growRefused !== null && growRefused.value !== 0) throw new HostFaultError('wasi: the host refused to grow memory below the module maximum')
+  }
   const startFuelBudget = BigInt(Math.max(1, maxFuel))
   if (fuelGlobal !== null) fuelGlobal.value = startFuelBudget
   if (depthGlobal !== null) depthGlobal.value = 0
@@ -1148,6 +1155,7 @@ export async function runWasiProcess(options: WasiProcessOptions): Promise<WasiP
   try {
     ;(exp._start as () => void)()
   } catch (err) {
+    checkHostGrowth()
     if (err instanceof WasiExit) {
       exitCode = err.code
     } else if (fuel.stuck) {
@@ -1156,10 +1164,13 @@ export async function runWasiProcess(options: WasiProcessOptions): Promise<WasiP
       throw fuelExhausted(err)
     } else if (depthGlobal !== null && typeof depthGlobal.value === 'number' && depthGlobal.value > WASM_MAX_CALL_DEPTH) {
       throw new WasmStackExhaustedError()
+    } else if (err instanceof WebAssembly.RuntimeError) {
+      throw new WasiProcessRejectedError('wasi:trap', err.message, { cause: err })
     } else {
       throw err
     }
   }
+  checkHostGrowth()
   if (fuelGlobal !== null && typeof fuelGlobal.value === 'bigint') {
     // Recorded in the usage vector only: instructions have their own `maxFuel` budget (the global).
     const spent = Number(startFuelBudget - fuelGlobal.value)
@@ -1167,7 +1178,7 @@ export async function runWasiProcess(options: WasiProcessOptions): Promise<WasiP
   }
   if (exp.memory.buffer.byteLength > maxMemoryBytes) {
     // Only reachable for a precompiled module instrumented with a larger memory clamp.
-    throw new Error(`WASI_MEMORY_LIMIT_EXCEEDED:${String(exp.memory.buffer.byteLength)}>${String(maxMemoryBytes)}`)
+    throw new WasiProcessRejectedError('wasi:memory_limit', `WASI_MEMORY_LIMIT_EXCEEDED:${String(exp.memory.buffer.byteLength)}>${String(maxMemoryBytes)}`)
   }
 
   const collectStream = (chunks: readonly Uint8Array[]): Uint8Array => {
