@@ -8,6 +8,7 @@ on:
       - 'packages/materializer/src/sequence-*'
       - 'packages/materializer/src/std/sequence-records.ts'
       - 'packages/materializer/src/wasm-sandbox.ts'
+      - 'packages/materializer/src/wasm-instrumentation.ts'
       - 'packages/materializer/assets/sequence-*.wasm'
       - 'packages/verify/src/sequence-*'
       - 'packages/protocol/**'
