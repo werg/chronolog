@@ -36,6 +36,31 @@ const PROG_V2 = bytesToHex(sha256Sync(utf8('prog:v2')))
 const VIEW_H = bytesToHex(sha256Sync(utf8('view:notify:v1')))
 
 describe('@chronolog/kernel Phase 1 codecs, sovereign fuel, and crypto suite registry', () => {
+  it('signs topic assumptions into the fact and refuses malformed ones', () => {
+    const alice = makeIdentity('alice')
+    const fact: UnsignedFact = {
+      v: 1, author: alice.pub, authorTime: 1, target: { kind: 'log', logId: LOG_A }, label: 'public',
+      parts: [{ kind: 'command', topic: 'notes', command: 'add', input: {} }],
+    }
+    const assumes = [{ topic: 'notes', lastOpId: PROG_V2 }, { topic: 'other', lastOpId: null }]
+    const signed = signFact({ ...fact, assumes }, alice.seed)
+    const roundTrip = decodeSignedFact(encodeSignedFact(signed))
+    expect(roundTrip.assumes).toEqual(assumes)
+    expect(verifySignedFact(roundTrip)).toBe(true)
+    // Part of the fact's identity
+    expect(computeFactId(signed)).not.toBe(computeFactId(signFact(fact, alice.seed)))
+    for (const bad of [
+      [],
+      [{ topic: 'notes', lastOpId: 'xyz' }],
+      [{ topic: '', lastOpId: null }],
+      [{ topic: 'notes', lastOpId: null }, { topic: 'notes', lastOpId: PROG_V2 }],
+      [{ topic: 'notes', lastOpId: null, extra: 1 }],
+      Array.from({ length: 65 }, (_, i) => ({ topic: `t${i}`, lastOpId: null })),
+    ]) {
+      expect(() => signFact({ ...fact, assumes: bad as never }, alice.seed)).toThrow(KernelCodecError)
+    }
+  })
+
   it('signs, encodes, decodes, verifies facts and rejects non-log authority assertions', () => {
     const alice = makeIdentity('alice')
     const fact: UnsignedFact = {

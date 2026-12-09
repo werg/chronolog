@@ -557,6 +557,22 @@ export type AuthorityAssertion =
    * threshold of listed guardians and its delay has passed. The request is used up.
    */
   | { readonly relation: 'recover'; readonly principalHex: string }
+  /**
+   * A member names itself (`validDisplayName`; `null` clears it): for its account when it has one
+   * (every device of the account shows it), else for its key. Only ever for itself.
+   */
+  | { readonly relation: 'display_name'; readonly displayName: string | null }
+
+/** The longest display name, in UTF-16 code units. */
+export const MAX_DISPLAY_NAME = 64
+/** A display name: 1 to `MAX_DISPLAY_NAME` characters, not only spaces, no control characters. */
+export function validDisplayName(name: string): boolean {
+  // eslint-disable-next-line no-control-regex
+  return name.length > 0 && name.length <= MAX_DISPLAY_NAME && name.trim().length > 0 && !/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/u.test(name)
+}
+/** Where a member's display name is kept: its account's, else its key's (`AuthorityRegisters.displayNames`). */
+export const displayNameKey = (principalHex: string, accountId: string | undefined): string =>
+  accountId !== undefined ? `account:${accountId}` : `pk:${principalHex}`
 
 /**
  * Who approves governance under a quorum: members holding one of `roles` or a stronger role, members
@@ -640,7 +656,7 @@ export const MAX_PROPOSAL_TTL_MS = 30 * 24 * 60 * 60 * 1000
 const NOT_PROPOSABLE: ReadonlySet<string> = new Set([
   'join', 'open_join', 'redeem', 'wrap_key', 'bad_notice', 'bad_notice_confirm', 'group_epoch', 'group_pseudonyms',
   'propose', 'endorse', 'withdraw_proposal',
-  'recovery_request', 'recovery_share', 'recover',
+  'recovery_request', 'recovery_share', 'recover', 'display_name',
 ])
 /** Whether `a` may be part of a proposal. */
 export function isProposable(a: AuthorityAssertion): boolean {
@@ -1047,6 +1063,8 @@ function assertionToPart(a: AuthorityAssertion): FactPart {
       return { kind: 'assertion', relation: 'cancel_recovery', tuple: [a.principalHex] }
     case 'recover':
       return { kind: 'assertion', relation: 'recover', tuple: [a.principalHex] }
+    case 'display_name':
+      return { kind: 'assertion', relation: 'display_name', tuple: [a.displayName ?? ''] }
   }
 }
 
@@ -1362,6 +1380,9 @@ export function partToAssertion(part: FactPart): AuthorityAssertion | null {
     case 'recover':
       if (t.length !== 1 || typeof t[0] !== 'string' || !DEVICE_HEX.test(t[0])) return null
       return { relation: part.relation, principalHex: t[0] }
+    case 'display_name':
+      if (t.length !== 1 || typeof t[0] !== 'string' || (t[0] !== '' && !validDisplayName(t[0]))) return null
+      return { relation: 'display_name', displayName: t[0] === '' ? null : t[0] }
     default:
       return null
   }
@@ -2092,6 +2113,8 @@ export interface AuthorityRegistersRecord {
   readonly banned?: ReadonlySet<string>
   /** Withdrawn facts (`withdraw`). */
   readonly withdrawn?: ReadonlySet<string>
+  /** Members' display names, by `displayNameKey`. */
+  readonly displayNames?: ReadonlyMap<string, string>
 }
 
 /**
@@ -2476,6 +2499,8 @@ export class AuthorityRegisters {
   readonly banned = new Set<string>()
   /** Withdrawn facts (`withdraw`), by fact id. */
   readonly withdrawn = new Set<string>()
+  /** Members' display names (`display_name`), by `displayNameKey`. */
+  readonly displayNames = new Map<string, string>()
 
   isSealed(action: string, resource: string): boolean {
     return this.seals.has(`${action}:${resource}`)
@@ -2532,6 +2557,7 @@ export class AuthorityRegisters {
     r.guestWrites = this.guestWrites
     for (const v of this.banned) r.banned.add(v)
     for (const v of this.withdrawn) r.withdrawn.add(v)
+    for (const [k, v] of this.displayNames) r.displayNames.set(k, v)
     return r
   }
 
@@ -2575,6 +2601,7 @@ export class AuthorityRegisters {
       ...(this.guestWrites !== null ? { guestWrites: this.guestWrites } : {}),
       ...(this.banned.size > 0 ? { banned: this.banned } : {}),
       ...(this.withdrawn.size > 0 ? { withdrawn: this.withdrawn } : {}),
+      ...(this.displayNames.size > 0 ? { displayNames: this.displayNames } : {}),
     }
   }
 
@@ -2616,6 +2643,7 @@ export class AuthorityRegisters {
     r.guestWrites = record.guestWrites ?? null
     for (const v of record.banned ?? []) r.banned.add(v)
     for (const v of record.withdrawn ?? []) r.withdrawn.add(v)
+    for (const [k, v] of record.displayNames ?? []) r.displayNames.set(k, v)
     return r
   }
 
@@ -2915,6 +2943,7 @@ export function applyAuthorityFact(
     next.joinRequests.delete(device)
     next.delegatedJoins.delete(device)
     next.recoveryRequests.delete(device)
+    next.displayNames.delete(displayNameKey(device, undefined))
   }
   const isKeyring = (device: string): boolean => next.guardians?.keyringHex === device
 
@@ -3502,6 +3531,13 @@ export function applyAuthorityFact(
           next.joinRequests.delete(a.principalHex)
           next.recoveryRequests.delete(a.principalHex)
           recovered.add(a.principalHex)
+          break
+        }
+        case 'display_name': {
+          if (!has('read')) return reject('AUTHORITY_UNAUTHORIZED', 'naming oneself needs read')
+          const key = displayNameKey(author, next.accounts.get(author))
+          if (a.displayName === null) next.displayNames.delete(key)
+          else next.displayNames.set(key, a.displayName)
           break
         }
       }

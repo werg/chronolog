@@ -75,7 +75,25 @@ export interface UnsignedFact {
    * request (`tx.operationId`) and derive the same effect ids. Absent: the fact's intent id.
    */
   readonly commandId?: string
+  /**
+   * What the author read before writing (optimistic concurrency): each named topic's last accepted
+   * write as of the fact's place in the fold. A fact whose assumption no longer holds there is
+   * refused whole (`ASSUMPTION_FAILED:<topic>`). Absent: no assumption.
+   */
+  readonly assumes?: readonly FactAssumption[]
 }
+
+/**
+ * One assumption of a fact (`UnsignedFact.assumes`): `topic`'s last accepted write is the fact
+ * `lastOpId`, or `null` for a topic no write has changed yet. Topics are distinct, in the fact's domain.
+ */
+export interface FactAssumption {
+  readonly topic: string
+  readonly lastOpId: string | null
+}
+
+/** The most assumptions one fact carries. */
+export const MAX_FACT_ASSUMPTIONS = 64
 
 /** A command id (`UnsignedFact.commandId`): 1 to 128 characters, starting with a letter or digit. */
 export const COMMAND_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_.:#-]{0,127}$/u
@@ -321,6 +339,7 @@ export function validateUnsignedFact(fact: UnsignedFact): void {
   if (fact.commandId !== undefined && (typeof fact.commandId !== 'string' || !COMMAND_ID_RE.test(fact.commandId))) {
     throw new KernelCodecError('CODEC_INVALID_COMMAND_ID', 'commandId must be 1 to 128 of [A-Za-z0-9_.:#-], starting with a letter or digit')
   }
+  if (fact.assumes !== undefined) validateAssumptions(fact.assumes)
   if (hasAssertion && fact.target.kind !== 'log') {
     throw new KernelCodecError(
       'CODEC_ASSERTION_NON_LOG_TARGET',
@@ -335,6 +354,28 @@ export function validateUnsignedFact(fact: UnsignedFact): void {
         throw new KernelCodecError('CODEC_INVALID_CROSS_LINK', 'crossLink.height must be >= 0')
       }
     }
+  }
+}
+
+function validateAssumptions(assumes: readonly FactAssumption[]): void {
+  if (!Array.isArray(assumes) || assumes.length === 0 || assumes.length > MAX_FACT_ASSUMPTIONS) {
+    throw new KernelCodecError('CODEC_INVALID_ASSUMPTION', `assumes must list 1 to ${MAX_FACT_ASSUMPTIONS} assumptions`)
+  }
+  const topics = new Set<string>()
+  for (const a of assumes as readonly unknown[]) {
+    const rec = a as Record<string, unknown> | null
+    if (rec === null || typeof rec !== 'object' || Object.keys(rec).length !== 2) {
+      throw new KernelCodecError('CODEC_INVALID_ASSUMPTION', 'an assumption is exactly { topic, lastOpId }')
+    }
+    const topic = rec['topic']
+    const lastOpId = rec['lastOpId']
+    if (typeof topic !== 'string' || topic.length === 0 || topics.has(topic)) {
+      throw new KernelCodecError('CODEC_INVALID_ASSUMPTION', 'assumption topics are distinct non-empty strings')
+    }
+    if (lastOpId !== null && (typeof lastOpId !== 'string' || !HASH_HEX_RE.test(lastOpId))) {
+      throw new KernelCodecError('CODEC_INVALID_ASSUMPTION', 'assumption lastOpId is null or a 64-hex fact id')
+    }
+    topics.add(topic)
   }
 }
 
@@ -361,6 +402,7 @@ export function encodeUnsignedFactPayload(fact: UnsignedFact): Uint8Array {
   }
   if (fact.nonce !== undefined) payload['nonce'] = fact.nonce
   if (fact.commandId !== undefined) payload['commandId'] = fact.commandId
+  if (fact.assumes !== undefined) payload['assumes'] = fact.assumes
   return encodeKernelCbor(payload)
 }
 
@@ -416,6 +458,7 @@ export function encodeSignedFact(fact: SignedFact): Uint8Array {
   }
   if (fact.nonce !== undefined) record['nonce'] = fact.nonce
   if (fact.commandId !== undefined) record['commandId'] = fact.commandId
+  if (fact.assumes !== undefined) record['assumes'] = fact.assumes
   if (fact.outerNoticeHeader !== undefined) {
     record['outerNoticeHeader'] = fact.outerNoticeHeader
   }
@@ -459,6 +502,7 @@ export function computeIntentId(fact: UnsignedFact): string {
   }
   if (fact.nonce !== undefined) canonicalCore['nonce'] = fact.nonce
   if (fact.commandId !== undefined) canonicalCore['commandId'] = fact.commandId
+  if (fact.assumes !== undefined) canonicalCore['assumes'] = fact.assumes
   const coreBytes = encodeKernelCbor(canonicalCore)
   return bytesToHex(createSha256().update(INTENT_ID_DOMAIN).update(coreBytes).digest())
 }

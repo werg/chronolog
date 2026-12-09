@@ -270,6 +270,8 @@ export interface DomainFoldState {
   readonly topics: readonly (readonly [string, string | null, unknown])[]
   readonly prefixBindings: readonly (readonly [string, string])[]
   readonly settledHeight: number
+  /** `[topic, factId]`: each written topic's last accepted write (what `UnsignedFact.assumes` names), by topic. */
+  readonly lastOps?: readonly (readonly [string, string])[]
 }
 
 export class DomainFoldEngine {
@@ -282,6 +284,7 @@ export class DomainFoldEngine {
   readonly #prefixBindings = new Map<string, string>() // topicPrefix -> default programHash for dynamic topics
   readonly #state = new Map<string, unknown>()   // topic -> current topic state
   readonly #outcomes = new Map<string, CommandOutcomeRecord>() // `${factId}:${partIdx}` -> outcome
+  readonly #lastOps = new Map<string, string>() // topic -> fact id of its last accepted write
   readonly #effects: DomainEffect[] = []
   readonly #pathSeals: PathSealRule[] = []
   #costSchedule: CostSchedule
@@ -376,6 +379,11 @@ export class DomainFoldEngine {
     return this.#state.get(topic)
   }
 
+  /** The fact id of `topic`'s last accepted write; `null` while no write changed it. */
+  getTopicLastOp(topic: string): string | null {
+    return this.#lastOps.get(topic) ?? null
+  }
+
   getOutcome(factId: string, partIndex: number): CommandOutcomeRecord | undefined {
     return this.#outcomes.get(`${factId}:${partIndex}`)
   }
@@ -396,14 +404,22 @@ export class DomainFoldEngine {
   exportState(): DomainFoldState {
     const topics: Array<readonly [string, string | null, unknown]> = []
     for (const topic of [...this.topics].sort()) topics.push([topic, this.#bindings.get(topic) ?? null, this.#state.get(topic) ?? null])
-    return { topics, prefixBindings: [...this.#prefixBindings].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)), settledHeight: this.#settledHeight }
+    const byKey = ([a]: readonly [string, string], [b]: readonly [string, string]) => (a < b ? -1 : a > b ? 1 : 0)
+    return {
+      topics,
+      prefixBindings: [...this.#prefixBindings].sort(byKey),
+      settledHeight: this.#settledHeight,
+      ...(this.#lastOps.size > 0 ? { lastOps: [...this.#lastOps].sort(byKey) } : {}),
+    }
   }
 
   /** Put an exported state into this engine (its programs must be registered by the caller). */
   importState(state: DomainFoldState): void {
     this.#state.clear()
     this.#outcomes.clear()
+    this.#lastOps.clear()
     this.#effects.length = 0
+    for (const [topic, factId] of state.lastOps ?? []) this.#lastOps.set(topic, factId)
     for (const [topic, binding, value] of state.topics) {
       if (!this.topics.has(topic)) (this.topics as Set<string>).add(topic)
       if (binding !== null) this.#bindings.set(topic, binding)
@@ -414,9 +430,12 @@ export class DomainFoldEngine {
   }
 
   computeStateRoot(): string {
-    const entries: Array<[string, string, unknown]> = []
+    const entries: Array<[string, string, unknown] | [string, string, unknown, string]> = []
     for (const topic of [...this.topics].sort()) {
-      entries.push([topic, this.#bindings.get(topic) ?? '', this.#state.get(topic) ?? null])
+      // A written topic commits its last write too: an assumption on it decides outcomes
+      const lastOp = this.#lastOps.get(topic)
+      const entry: [string, string, unknown] = [topic, this.#bindings.get(topic) ?? '', this.#state.get(topic) ?? null]
+      entries.push(lastOp === undefined ? entry : [...entry, lastOp])
     }
     return bytesToHex(sha256Sync(encodeKernelCbor(entries)))
   }
@@ -435,6 +454,14 @@ export class DomainFoldEngine {
   }
 
   #batches: Promise<void> = Promise.resolve()
+
+  /** Why `assumes` fails here (`ASSUMPTION_FAILED:<topic>`), or null when every assumption holds. */
+  #failedAssumption(assumes: readonly { readonly topic: string; readonly lastOpId: string | null }[]): string | null {
+    for (const a of assumes) {
+      if (!this.topics.has(a.topic) || (this.#lastOps.get(a.topic) ?? null) !== a.lastOpId) return `ASSUMPTION_FAILED:${a.topic}`
+    }
+    return null
+  }
 
   async #applyBatch(params: ApplyBatchParams): Promise<ApplyBatchResult> {
     const outcomes: CommandOutcomeRecord[] = []
@@ -484,6 +511,19 @@ export class DomainFoldEngine {
         lastAuthorHex = authorHex
       }
       const effectiveTimeMs = fact.authorTime ?? params.statementTimeMs
+
+      // Optimistic concurrency: a fact assuming a topic's last write is refused whole once it moved
+      const failedAssumption = fact.assumes === undefined ? null : this.#failedAssumption(fact.assumes)
+      if (failedAssumption !== null) {
+        for (let partIndex = 0; partIndex < fact.parts.length; partIndex++) {
+          const part = fact.parts[partIndex]!
+          if (part.kind === 'assertion') continue
+          const rec: CommandOutcomeRecord = { factId, partIndex, topic: part.topic, status: 'rejected', reason: failedAssumption, usage: ZERO_USAGE, totalFuel: 0 }
+          this.#outcomes.set(`${factId}:${partIndex}`, rec)
+          outcomes.push(rec)
+        }
+        continue
+      }
 
       // Stage all parts of a multi-part SignedFact before committing so failure in any later part
       // rolls back earlier parts atomically (zero partial state, binding, or effect commits).
@@ -751,6 +791,7 @@ export class DomainFoldEngine {
         for (const [t, nextVal] of stagedState) this.#state.set(t, nextVal)
         for (const [t, nextHash] of stagedBindings) this.#bindings.set(t, nextHash)
         for (const eff of stagedEffects) this.#effects.push(eff)
+        for (const part of fact.parts) if (part.kind !== 'assertion') this.#lastOps.set(part.topic, factId)
       }
 
       for (const rec of stagedOutcomes) {
@@ -801,6 +842,7 @@ export class DomainFoldEngine {
     for (const [prefix, hash] of this.#prefixBindings) copy.#prefixBindings.set(prefix, hash)
     for (const [topic, state] of this.#state) copy.#state.set(topic, state)
     for (const [key, outcome] of this.#outcomes) copy.#outcomes.set(key, outcome)
+    for (const [topic, factId] of this.#lastOps) copy.#lastOps.set(topic, factId)
     copy.#effects.push(...this.#effects)
     copy.#pathSeals.push(...this.#pathSeals)
     copy.#settledHeight = this.#settledHeight
@@ -833,6 +875,8 @@ export class DomainFoldEngine {
     for (const t of selectedTopics) {
       const b = this.#bindings.get(t)
       if (b !== undefined) child.bindInitial(t, b, this.#state.get(t))
+      const lastOp = this.#lastOps.get(t)
+      if (lastOp !== undefined) child.#lastOps.set(t, lastOp)
     }
     for (const s of this.#pathSeals) {
       if (selectedTopics.includes(s.topic)) child.addPathSeal(s)

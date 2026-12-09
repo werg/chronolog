@@ -7,7 +7,7 @@
  */
 import type { QuickJsSandboxOptions, ReducerSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, type BytesStore } from '@chronolog/records'
-import type { CommandOutcomeRecord } from '@chronolog/kernel'
+import type { CommandOutcomeRecord, FactAssumption } from '@chronolog/kernel'
 import { COMMAND_ID_RE, computeIntentId } from '@chronolog/kernel'
 import { bytesToHex, hexToBytes, utf8 } from '@chronolog/canonical'
 import { importSigningPrivateKey, LOG_CAPABILITIES } from '@chronolog/protocol'
@@ -16,8 +16,9 @@ import type { ApplicationContent, ContentGetOptions } from './content.js'
 import type { casMirrorContentSource as casMirrorContentSourceFn } from './content-mirror.js'
 import { isPrivateContentReference, type BlobReference, type ContentPutInput, type ContentPutOptions } from './content-bytes.js'
 import type { CasMirrorClient } from './cas-mirror.js'
-import { MAX_WITHDRAW_FACTS, type GuestWritesRegister, defaultJoinRoleOf, effectiveRole, recoveryShareCount, groupAdmits, inviteAccountDigest, inviteIdOf, isProposable, proposalEndorsements, proposalIdOf, quorumApproverAccounts, signInviteRedeem, type DelegableRole, type DelegationGrant, type DelegationViewChanges, type QuorumConfig, type ProposalRegister, type GroupPolicy, type BranchPolicy, type AdmissionMode, type ApprovalScope, type AuthorityAssertion, type AuthorityRole, type InviteRegister, type JoinAttestation, type JoinRequest, type ReleaseFile, type ReleaseRegister } from './datalog-authority.js'
+import { MAX_WITHDRAW_FACTS, type GuestWritesRegister, defaultJoinRoleOf, displayNameKey, effectiveRole, validDisplayName, recoveryShareCount, groupAdmits, inviteAccountDigest, inviteIdOf, isProposable, proposalEndorsements, proposalIdOf, quorumApproverAccounts, signInviteRedeem, type DelegableRole, type DelegationGrant, type DelegationViewChanges, type QuorumConfig, type ProposalRegister, type GroupPolicy, type BranchPolicy, type AdmissionMode, type ApprovalScope, type AuthorityAssertion, type AuthorityRole, type InviteRegister, type JoinAttestation, type JoinRequest, type ReleaseFile, type ReleaseRegister } from './datalog-authority.js'
 import { createSessionEffects, type LogSessionEffects } from './effect-release.js'
+import { openLogSqlBranch, type LogSqlBranch } from './log-sql-branch.js'
 import { createGuardians, openRecoveryShare, rebuildRecoveryKeyring, recoveryMatchCode, sealRecoveryShare, type RecoveryGuardianSpec } from './log-recovery.js'
 import { createEffectDeliverySupervisor, deliverLogEffects, type EffectSink, type LogEffectDeliveryPass } from './effect-delivery.js'
 import { createLiveRuntime, type LiveRuntime, type LiveRuntimeOptions } from './live-runtime.js'
@@ -37,6 +38,7 @@ import {
   type LogPrincipalIdentity,
   type LogServiceApi,
   type SettledCommand,
+  type FoldedCommand,
   type BootResponse,
   encodeCheckpointBundle,
   publishCheckpointClaim,
@@ -51,6 +53,8 @@ export interface LogMember {
   readonly capabilities: readonly string[]
   /** Whether its wrap key is on-log, so members can seal group keys to it. */
   readonly wrapKey: boolean
+  /** The name it gave itself (`setDisplayName`), its account's when it has one. */
+  readonly displayName?: string
 }
 
 /** A pending governance proposal, with how many approver accounts endorse it now. */
@@ -182,6 +186,12 @@ function commandOfUpdate(u: LogTopicUpdate): string {
   return u.command ?? (typeof named === 'string' && named.length > 0 ? named : 'update')
 }
 
+/**
+ * A write's assumption (`LogSubmission.assumes`): `topic`'s last accepted write is still `lastOpId`
+ * (as a read view's `topicLastOpId` gave it; `null`: no write changed the topic yet).
+ */
+export type LogTopicAssumption = FactAssumption
+
 /** What a submission would do (`LogApplicationSession.simulate`). */
 export interface LogSimulation {
   readonly outcomes: readonly {
@@ -210,6 +220,13 @@ export interface LogSubmission {
    * Only on public domains. Defaults to this log alone.
    */
   readonly target?: 'log' | 'family'
+  /**
+   * Optimistic concurrency: the topics' last writes this write was made from (each a topic of the
+   * write's domain). Signed into the write; wherever it folds, a topic that moved since refuses
+   * the whole write (`ASSUMPTION_FAILED:<topic>`), so it never applies over a change its author
+   * did not see.
+   */
+  readonly assumes?: readonly LogTopicAssumption[]
 }
 
 /** A state of the application: `digest` changes whenever any topic state does. */
@@ -271,6 +288,7 @@ export interface LogChange {
 
 /** One coherent read of the application at a revision. */
 export interface LogReadView {
+  readonly applicationId: string
   readonly revision: LogRevision
   /** Canonical SHA-256 state root of this captured immutable snapshot. */
   readonly stateRoot: string
@@ -284,8 +302,51 @@ export interface LogReadView {
   readonly topics: readonly string[]
   topic<T = unknown>(name: string): T | undefined
   query<T = unknown>(topic: string, input?: unknown): Promise<T>
+  /** The fact id of `topic`'s last accepted write at this revision (`null`: none yet): what `LogSubmission.assumes` names. */
+  topicLastOpId(topic: string): string | null
+  /** The writes this revision folded, in fold order, a page at a time (`LogEvents`). */
+  readEvents(options?: LogReadEventsOptions): Promise<LogEvents>
   can(capability: string, principalHex?: string): boolean
   release(): void
+}
+
+/** One update of a write a revision folded (`LogReadView.readEvents`). */
+export interface LogEvent {
+  /** `<opId>:<partIndex>`. */
+  readonly id: string
+  /** The write's fact id (`LogOperation.id`). */
+  readonly opId: string
+  /** The request it carries (`LogOperation.operationId`): the caller's operation id, else the fact id. */
+  readonly operationId: string
+  readonly partIndex: number
+  readonly author: string
+  readonly authorTimeMs: number | null
+  readonly topic: string
+  readonly command: string
+  /** The update's input (the reducer's `tx.payload`). */
+  readonly payload: unknown
+  /** Its outcome in this revision's fold. */
+  readonly outcome: 'accepted' | 'rejected' | 'fuel_exhausted' | 'yielded'
+  readonly reason: string | null
+  /** Where the log service settled it; `null` while provisional (its outcome can still change). */
+  readonly settlement: { readonly height: number; readonly position: number; readonly statementTimeMs: number } | null
+}
+
+export interface LogReadEventsOptions {
+  /** Keep updates of these topics. */
+  readonly topics?: readonly string[]
+  /** The previous page's `cursor` (omit to start at the first write). */
+  readonly cursor?: string
+  /** Events per page (default 100, at most 1000). */
+  readonly limit?: number
+}
+
+/** A page of events: `cursor` continues it on the same view, while `hasMore`. */
+export interface LogEvents {
+  readonly revision: LogRevision
+  readonly events: readonly LogEvent[]
+  readonly hasMore: boolean
+  readonly cursor: string | null
 }
 
 /** Alias naming the immutable captured-revision contract. */
@@ -420,6 +481,40 @@ const outcomeOf = (opId: string, revision: LogRevision, outcomes: readonly Comma
   return refused === undefined
     ? { opId, revision, outcome: 'accepted', rejectionCode: null }
     : { opId, revision, outcome: 'rejected', rejectionCode: refused.reason ?? refused.status }
+}
+
+/**
+ * The events of folded commands across domains: settled writes in the order the service settled
+ * them (statement time, then domain, height and position, as `history` pages them), then
+ * provisional ones by author time; one event per update.
+ */
+function foldedEvents(commands: readonly FoldedCommand[]): readonly LogEvent[] {
+  const order = (c: FoldedCommand): readonly [number, number, number, number] => c.settlement !== undefined
+    ? [0, c.settlement.statementTimeMs, c.settlement.height, c.settlement.position]
+    : [1, c.authorTimeMs ?? 0, 0, 0]
+  const sorted = commands.map((c, i) => ({ c, i, k: order(c) })).sort((a, b) =>
+    a.k[0] - b.k[0] || a.k[1] - b.k[1] || (a.c.domain < b.c.domain ? -1 : a.c.domain > b.c.domain ? 1 : 0) || a.k[2] - b.k[2] || a.k[3] - b.k[3] || a.i - b.i)
+  const out: LogEvent[] = []
+  for (const { c } of sorted) {
+    c.parts.forEach((part, partIndex) => {
+      if (part.kind === 'assertion' || part.outcome === undefined) return
+      out.push(Object.freeze({
+        id: `${c.factId}:${partIndex}`,
+        opId: c.factId,
+        operationId: c.operationId,
+        partIndex,
+        author: c.authorHex,
+        authorTimeMs: c.authorTimeMs,
+        topic: part.topic,
+        command: part.command ?? part.kind,
+        payload: part.input === undefined ? null : structuredClone(part.input),
+        outcome: part.outcome,
+        reason: part.reason ?? null,
+        settlement: c.settlement ?? null,
+      }))
+    })
+  }
+  return Object.freeze(out)
 }
 
 /** Facts settled past a domain's last checkpoint before an owner or admin device publishes another. */
@@ -678,7 +773,10 @@ export class LogApplicationSession {
     const topics = Object.freeze([...snapshot.topicToDomain.keys()].sort())
     const selfHex = this.publicKeyHex
     let released = false
+    let events: readonly LogEvent[] | null = null
+    const eventsOf = (): readonly LogEvent[] => (events ??= foldedEvents([...snapshot.domains.keys()].flatMap(d => this.session.foldedCommands(snapshot, d))))
     return Promise.resolve({
+      applicationId: this.applicationId,
       revision,
       stateRoot: snapshot.stateRoot,
       authorityRoot: snapshot.authorityRoot,
@@ -697,6 +795,29 @@ export class LogApplicationSession {
         const domain = snapshot.topicToDomain.get(topic)
         if (domain === undefined) throw new Error(`UNKNOWN_TOPIC:${topic}`)
         return (await this.session.queryAtSnapshot(snapshot, domain, topic, input)) as T
+      },
+      topicLastOpId: (topic: string): string | null => {
+        if (released) throw new Error('READ_VIEW_RELEASED')
+        const domain = snapshot.topicToDomain.get(topic)
+        if (domain === undefined) throw new Error(`UNKNOWN_TOPIC:${topic}`)
+        return snapshot.domains.get(domain)?.lastOps.get(topic) ?? null
+      },
+      readEvents: ({ topics: wanted, cursor, limit = 100 }: LogReadEventsOptions = {}): Promise<LogEvents> => {
+        if (released) return Promise.reject(new Error('READ_VIEW_RELEASED'))
+        const all = eventsOf()
+        const max = Math.max(1, Math.min(1000, Math.floor(limit)))
+        const from = cursor === undefined ? 0 : Number(cursor)
+        if (!Number.isSafeInteger(from) || from < 0 || from > all.length || (cursor !== undefined && String(from) !== cursor)) {
+          return Promise.reject(Object.assign(new Error('EVENTS_CURSOR_INVALID'), { code: 'EVENTS_CURSOR_INVALID' }))
+        }
+        const keep = wanted === undefined || wanted.length === 0 ? null : new Set(wanted)
+        const page: LogEvent[] = []
+        let at = from
+        for (; at < all.length && page.length < max; at++) if (keep === null || keep.has(all[at]!.topic)) page.push(all[at]!)
+        // Skip to the next match, so `hasMore` says whether one is left
+        while (at < all.length && keep !== null && !keep.has(all[at]!.topic)) at++
+        const hasMore = at < all.length
+        return Promise.resolve({ revision, events: page, hasMore, cursor: hasMore ? String(at) : null })
       },
       can: (capability: string, principalHex = selfHex): boolean => {
         if (released) throw new Error('READ_VIEW_RELEASED')
@@ -719,6 +840,12 @@ export class LogApplicationSession {
   topic<T = unknown>(name: string): T | undefined {
     const domain = this.session.domainOfTopic(name)
     return domain === undefined ? undefined : (this.session.getEngine(domain).getTopicState(name) as T | undefined)
+  }
+
+  /** The fact id of `topic`'s last accepted write in the current state (`null`: none yet), for `LogSubmission.assumes`. */
+  topicLastOpId(topic: string): string | null {
+    if (this.session.domainOfTopic(topic) === undefined) throw new Error(`UNKNOWN_TOPIC:${topic}`)
+    return this.session.topicLastOp(topic)
   }
 
   /** Ask a topic's program (`query(state, input, ctx)`). */
@@ -767,6 +894,7 @@ export class LogApplicationSession {
     for (const u of rest) {
       if (this.session.domainOfTopic(u.topic) !== domain) throw new Error(`CROSS_DOMAIN_WRITE:${first.topic},${u.topic}`)
     }
+    this.#checkAssumptions(domain, submission.assumes)
     // A member writes only to the groups it holds (others' keys never reach it)
     const group = this.groupOfTopic(first.topic)
     if (group !== null && this.session.authority !== null && this.isMember() && !this.holdsGroup(group)) {
@@ -799,6 +927,7 @@ export class LogApplicationSession {
       ...(rest.length > 0 ? { more: rest.map(u => ({ topic: u.topic, command: commandOf(u), input: u.input })) } : {}),
       // The caller's operation id is the request's command id: programs see it as `tx.operationId`
       ...(operationId !== undefined ? { commandId: operationId } : {}),
+      ...(submission.assumes !== undefined ? { assumes: submission.assumes } : {}),
     })
     const record: StoredOperation = {
       domain,
@@ -826,7 +955,7 @@ export class LogApplicationSession {
    * state after it, folded into a fork of this device's local state (`LogSession.simulateCommand`).
    * Nothing is stored or sent; the operation id, if any, is not taken.
    */
-  async simulate(submission: Pick<LogSubmission, 'updates' | 'authorTimeMs'>): Promise<LogSimulation> {
+  async simulate(submission: Pick<LogSubmission, 'updates' | 'authorTimeMs' | 'assumes'>): Promise<LogSimulation> {
     if (this.#closed) throw new Error('SESSION_CLOSED')
     const [first, ...rest] = submission.updates
     if (first === undefined) throw new Error('SUBMIT_EMPTY')
@@ -835,9 +964,12 @@ export class LogApplicationSession {
     for (const u of rest) {
       if (this.session.domainOfTopic(u.topic) !== domain) throw new Error(`CROSS_DOMAIN_WRITE:${first.topic},${u.topic}`)
     }
+    this.#checkAssumptions(domain, submission.assumes)
     const parts = submission.updates.map(u => ({ topic: u.topic, command: commandOfUpdate(u), input: u.input }))
     const { outcomes, topicStates } = await this.session.simulateCommand({
-      domain, parts, ...(submission.authorTimeMs !== undefined ? { authorTimeMs: submission.authorTimeMs } : {}),
+      domain, parts,
+      ...(submission.authorTimeMs !== undefined ? { authorTimeMs: submission.authorTimeMs } : {}),
+      ...(submission.assumes !== undefined ? { assumes: submission.assumes } : {}),
     })
     return {
       outcomes: outcomes.map((o, i) => ({
@@ -847,6 +979,28 @@ export class LogApplicationSession {
         fuel: o.totalFuel,
       })),
       states: topicStates,
+    }
+  }
+
+  /**
+   * A SQL branch of `topic` (a `chronolog/sql` topic, or a program speaking its `exec` and `sql`
+   * envelopes): an isolated candidate of the topic's database as this device holds it now, to run
+   * statements on, diff, turn into a reviewable proposal, or merge as one write (`LogSqlBranch`).
+   */
+  async forkSql(topic: string): Promise<LogSqlBranch<LogOperation>> {
+    if (this.#closed) throw new Error('SESSION_CLOSED')
+    const domain = this.session.domainOfTopic(topic)
+    if (domain === undefined) throw new Error(`UNKNOWN_TOPIC:${topic}`)
+    const candidate = await this.session.openCandidate(domain)
+    return openLogSqlBranch({ topic, candidate, cas: this.cas, session: { submit: submission => this.submit(submission) } })
+  }
+
+  /** A write assumes only topics of its own domain: what it cannot read, it cannot assume. */
+  #checkAssumptions(domain: string, assumes: readonly LogTopicAssumption[] | undefined): void {
+    for (const a of assumes ?? []) {
+      if (this.session.domainOfTopic(a.topic) !== domain) {
+        throw Object.assign(new Error(`ASSUMPTION_CROSS_DOMAIN:${a.topic}`), { code: 'ASSUMPTION_CROSS_DOMAIN' })
+      }
     }
   }
 
@@ -1085,15 +1239,29 @@ export class LogApplicationSession {
     const out: LogMember[] = []
     for (const [principalHex, capabilities] of Object.entries(grants)) {
       const accountId = at.registers.accounts.get(principalHex)
+      const displayName = at.registers.displayNames.get(displayNameKey(principalHex, accountId))
       out.push({
         principalHex,
         role: effectiveRole(at.registers, this.genesis, principalHex),
         ...(accountId !== undefined ? { accountId } : {}),
         capabilities,
         wrapKey: at.registers.wrapKeys.has(principalHex),
+        ...(displayName !== undefined ? { displayName } : {}),
       })
     }
     return out
+  }
+
+  /**
+   * Name this member for the others (`members()[].displayName`): its account's name when it
+   * signed in with one (every device of the account shows it), else its key's; `null` clears it.
+   * Any member names itself, and only itself.
+   */
+  async setDisplayName(displayName: string | null): Promise<void> {
+    if (displayName !== null && !validDisplayName(displayName)) {
+      throw Object.assign(new Error('DISPLAY_NAME_INVALID'), { code: 'DISPLAY_NAME_INVALID' })
+    }
+    await this.#authority([{ relation: 'display_name', displayName }])
   }
 
   /** The role a waiting device gets: its invite's, else its account's (null: the log's default join role is none). */
@@ -1376,6 +1544,24 @@ export class LogApplicationSession {
       if (res.code === 'AUTHORITY_QUORUM_REQUIRED') Object.assign(err, { assertions: assertions.filter(isProposable) })
       throw err
     }
+    this.#emitStatus()
+  }
+
+  /**
+   * Bind `topic` to a pinned module on-log (needs `bind`): a topic of the log gets another program
+   * (keeping its state), a new topic joins `domain` and starts from `initialState`. `domain`
+   * defaults to the topic's own, else to the log's only domain. Every device folds the binding
+   * from the authority height it settled at: the topic then shows in read views and takes writes.
+   */
+  async bindTopic(params: Omit<Parameters<LogSession['bindTopic']>[0], 'domain'> & { readonly domain?: string }): Promise<void> {
+    const domains = this.genesis.domains
+    // A new topic goes to the log's default domain (else its only one) unless the caller names one
+    const domain = params.domain ?? this.session.domainOfTopic(params.topic)
+      ?? domains.find(d => d.isDefaultDomain)?.domain ?? (domains.length === 1 ? domains[0]!.domain : undefined)
+    if (domain === undefined) throw Object.assign(new Error(`BIND_DOMAIN_REQUIRED:${params.topic}`), { code: 'BIND_DOMAIN_REQUIRED' })
+    if (!domains.some(d => d.domain === domain)) throw Object.assign(new Error(`BIND_DOMAIN_UNKNOWN:${domain}`), { code: 'BIND_DOMAIN_UNKNOWN' })
+    const res = await this.session.bindTopic({ ...params, domain })
+    if (!res.ok) throw Object.assign(new Error(`${res.code}: ${'reason' in res ? String(res.reason) : ''}`), { code: res.code })
     this.#emitStatus()
   }
 

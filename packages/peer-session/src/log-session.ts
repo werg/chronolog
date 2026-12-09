@@ -65,6 +65,7 @@ import type {
   DomainOrderMode,
   DomainProgram,
   EncryptedFactEnvelope,
+  FactAssumption,
   FactLabel,
   FactTarget,
   ForeignImportCutRef,
@@ -5343,8 +5344,55 @@ export interface LogSessionSnapshot {
     readonly stateRoot: string
     readonly states: ReadonlyMap<string, unknown>
     readonly programs: ReadonlyMap<string, ModuleProgram | undefined>
+    /** Each written topic's last accepted write (fact id), as `UnsignedFact.assumes` names it. */
+    readonly lastOps: ReadonlyMap<string, string>
+    /** The commands this state folded, in fold order (`LogSession.foldedCommands`). */
+    readonly folded: FoldedCut
   }>
   readonly authorityGrants: Readonly<Record<string, readonly string[]>> | undefined
+}
+
+/** What one domain's captured state folded: immutable references, read lazily. */
+export interface FoldedCut {
+  /** The settled records; the state folded the first `settledCount`. */
+  readonly settled: readonly SettledCommandRecord[]
+  readonly settledCount: number
+  /** The provisional facts folded after them, in fold order. */
+  readonly provisional: readonly SignedFact[]
+  /** The engine holding their outcomes (outcomes of folded facts never change in it). */
+  readonly engine: DomainFoldEngine
+}
+
+/** A domain state an isolated candidate reads (`LogSession.openCandidate`). */
+export interface CandidateState {
+  topicState(topic: string): unknown
+  /** The fact id of `topic`'s last accepted write; `null` while none changed it. */
+  topicLastOp(topic: string): string | null
+  /** The topic's `query(state, input, ctx)` against this state. */
+  query(topic: string, input: unknown): Promise<unknown>
+}
+
+/** An isolated candidate of one domain (`LogSession.openCandidate`): its base state, and what writes do to it. */
+export interface DomainCandidate extends CandidateState {
+  readonly domain: string
+  /** Fold `parts` as one write signed here onto a fresh copy of the base: the outcome and the state after it. */
+  simulate(
+    parts: readonly { readonly topic: string; readonly command: string; readonly input: unknown }[],
+    options?: { readonly authorTimeMs?: number; readonly assumes?: readonly FactAssumption[] },
+  ): Promise<CandidateState & { readonly factId: string; readonly outcomes: readonly CommandOutcomeRecord[] }>
+}
+
+/** A command a state folded (`LogSession.foldedCommands`): settled, or provisional (no `settlement`). */
+export interface FoldedCommand {
+  readonly domain: string
+  readonly factId: string
+  readonly authorHex: string
+  readonly authorTimeMs: number | null
+  /** The request it carries: the fact's signed command id, else its fact id. */
+  readonly operationId: string
+  /** Where the service settled it; absent while provisional. */
+  readonly settlement?: { readonly height: number; readonly position: number; readonly statementTimeMs: number }
+  readonly parts: SettledCommand['parts']
 }
 
 export interface LogSessionOptions {
@@ -5645,6 +5693,12 @@ export class LogSession {
   readonly #invalidEntries: InvalidLogEntry[] = []
   readonly #settledHistory = new Map<string, SettledCommandRecord[]>() // domain -> ordered settled commands with exact links
   readonly #settledFactIds = new Map<string, Set<string>>() // domain -> O(1) settled factId set
+  /**
+   * Per domain, what the live engine folded: the first `settledCount` records of `settled`, then
+   * `provisional` in fold order. Never changed in place (a snapshot keeps it): a settled record
+   * inserted inside that prefix copies the history array first.
+   */
+  readonly #liveFold = new Map<string, Omit<FoldedCut, 'engine'>>()
   readonly #pendingOutbox: PendingOutboxItem[] = []
   readonly #notificationViews = new Map<string, NotificationViewSpec>()
   #activeNotificationView: NotificationViewSpec | null = null
@@ -5987,6 +6041,39 @@ export class LogSession {
     if (history === undefined || this.#settledFactIds.get(domain)?.has(factId) !== true) return undefined
     const index = history.findIndex(rec => rec.factId === factId)
     return index < 0 ? undefined : this.#describeSettled(domain, history, index)
+  }
+
+  /**
+   * The commands a snapshot's domain state folded, in fold order: its settled prefix (from the
+   * domain's checkpoint, when it started from one), then the provisional facts on top. Each part
+   * carries its outcome in that state. Facts this device cannot read are not folded, so not listed.
+   */
+  foldedCommands(snapshot: LogSessionSnapshot, domain: string): readonly FoldedCommand[] {
+    const captured = snapshot.domains.get(domain)
+    if (captured === undefined) throw new Error(`SESSION_UNKNOWN_DOMAIN:${domain}`)
+    const { settled, settledCount, provisional, engine } = captured.folded
+    const describe = (factId: string, fact: SignedFact, settlement?: FoldedCommand['settlement']): FoldedCommand => ({
+      domain,
+      factId,
+      authorHex: bytesToHex(fact.author),
+      authorTimeMs: fact.authorTime,
+      operationId: fact.commandId ?? factId,
+      ...(settlement !== undefined ? { settlement } : {}),
+      parts: fact.parts.map((part, partIndex) => {
+        const outcome = engine.getOutcome(factId, partIndex)
+        const folded = outcome === undefined ? {} : { outcome: outcome.status, ...(outcome.reason !== undefined ? { reason: outcome.reason } : {}) }
+        return part.kind === 'command'
+          ? { kind: 'command' as const, topic: part.topic, command: part.command, input: part.input, ...folded }
+          : { kind: part.kind, topic: (part as { topic?: string }).topic ?? '', ...folded }
+      }),
+    })
+    const out: FoldedCommand[] = []
+    for (let i = 0; i < settledCount; i++) {
+      const rec = settled[i]!
+      out.push(describe(rec.factId, rec.fact, { height: rec.height, position: rec.position, statementTimeMs: rec.statementTimeMs }))
+    }
+    for (const fact of provisional) out.push(describe(computeFactId(fact), fact))
+    return out
   }
 
   /** Whether a fact is settled (sequenced by the host and verified here). */
@@ -6845,12 +6932,7 @@ export class LogSession {
    * topic bindings, authority grants, and registered local Prolly view roots.
    */
   captureSnapshot(): LogSessionSnapshot {
-    const domains = new Map<string, {
-      readonly label: string
-      readonly stateRoot: string
-      readonly states: ReadonlyMap<string, unknown>
-      readonly programs: ReadonlyMap<string, ModuleProgram | undefined>
-    }>()
+    const domains = new Map<string, LogSessionSnapshot['domains'] extends ReadonlyMap<string, infer D> ? D : never>()
     const topicToDomain = new Map<string, string>()
     for (const [domain, engine] of [...this.#engines.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) {
       const states = new Map<string, unknown>()
@@ -6860,8 +6942,15 @@ export class LogSession {
         programs.set(topic, this.programOf(domain, topic))
         topicToDomain.set(topic, domain)
       }
+      const lastOps = new Map<string, string>()
+      for (const topic of states.keys()) {
+        const lastOp = engine.getTopicLastOp(topic)
+        if (lastOp !== null) lastOps.set(topic, lastOp)
+      }
       const domainRoot = engine.computeStateRoot()
-      domains.set(domain, { label: engine.label, stateRoot: domainRoot, states, programs })
+      // What this state folded: references to records never changed in place
+      const folded: FoldedCut = { ...(this.#liveFold.get(domain) ?? { settled: [], settledCount: 0, provisional: [] }), engine }
+      domains.set(domain, { label: engine.label, stateRoot: domainRoot, states, programs, lastOps, folded })
     }
     const rawGrants = this.#authorityView !== null ? this.#authorityView.grants(Number.MAX_SAFE_INTEGER) : undefined
     const authorityGrants = rawGrants === undefined
@@ -6903,15 +6992,7 @@ export class LogSession {
   async query(domain: string, topic: string, input: unknown): Promise<unknown> {
     const engine = this.#engines.get(domain)
     if (!engine) throw new Error(`SESSION_UNKNOWN_DOMAIN:${domain}`)
-    const program = this.programOf(domain, topic)
-    if (program === undefined) throw new Error(`SESSION_TOPIC_NOT_QUERYABLE:${topic}`)
-    const topics: Record<string, unknown> = {}
-    for (const [t, v] of engine.topicStates()) topics[t] = v
-    return program.query(engine.getTopicState(topic), input, {
-      topics,
-      label: engine.label,
-      ...(this.#authorityView !== null ? { authorityGrants: this.#authorityView.grants(Number.MAX_SAFE_INTEGER) } : {}),
-    })
+    return this.#queryEngine(engine, topic, input)
   }
 
   /**
@@ -7679,6 +7760,8 @@ export class LogSession {
     readonly more?: readonly { readonly topic: string; readonly command: string; readonly input: unknown }[]
     /** The request's command id (`COMMAND_ID_RE`), signed into the fact: a retry of it keeps it. */
     readonly commandId?: string
+    /** Topics' last writes the fact assumes (`UnsignedFact.assumes`): refused whole once one moved. */
+    readonly assumes?: readonly FactAssumption[]
   }): Promise<{
     readonly fact: SignedFact
     readonly factId: string
@@ -7724,6 +7807,7 @@ export class LogSession {
         ...(params.crossLinks !== undefined ? { crossLinks: params.crossLinks } : {}),
         nonce: globalThis.crypto.getRandomValues(new Uint8Array(12)),
         ...(params.commandId !== undefined ? { commandId: params.commandId } : {}),
+        ...(params.assumes !== undefined && params.assumes.length > 0 ? { assumes: params.assumes } : {}),
       },
       this.identity.signingSeed,
     )
@@ -7740,13 +7824,16 @@ export class LogSession {
       const engine = this.#engines.get(params.domain)!
       const foreignSnapshot = Object.fromEntries(this.#latestForeignCut.entries())
       await this.#syncBindings(engine, params.domain, Number.MAX_SAFE_INTEGER)
-      return engine.applyBatch({
+      const applied = await engine.applyBatch({
         facts: [fact],
         authorityPosition: Number.MAX_SAFE_INTEGER,
         authority: this.#makeAuthorityOracle(foreignSnapshot),
         statementTimeMs: nowMs,
         isSettled: false,
       })
+      const live = this.#liveFold.get(params.domain) ?? { settled: [], settledCount: 0, provisional: [] }
+      if (this.#engines.get(params.domain) === engine) this.#liveFold.set(params.domain, { ...live, provisional: [...live.provisional, fact] })
+      return applied
     })
 
     const viewToUse = params.authoredView ?? this.#activeNotificationView ?? undefined
@@ -7781,46 +7868,96 @@ export class LogSession {
 
   /**
    * What a write would do, without making it: the fact is signed as `authorCommand` signs it and
-   * folded into a fork of the domain at this device's local cut (`fork({ baseCut: 'local' })`),
-   * never stored, sent or shown to the live engine. Returns each part's outcome and the touched
-   * topics' state after it.
+   * folded into a candidate of the domain at this device's local cut (`openCandidate`), never
+   * stored, sent or shown to the live engine. Returns each part's outcome and the touched topics'
+   * state after it.
    */
   async simulateCommand(params: {
     readonly domain: string
     readonly parts: readonly { readonly topic: string; readonly command: string; readonly input: unknown }[]
     readonly authorTimeMs?: number
+    readonly assumes?: readonly FactAssumption[]
   }): Promise<{ readonly outcomes: readonly CommandOutcomeRecord[]; readonly topicStates: Readonly<Record<string, unknown>> }> {
-    const spec = this.#domainSpecs.get(params.domain)
-    if (!spec) throw new Error(`SESSION_UNKNOWN_DOMAIN:${params.domain}`)
-    if (params.parts.length === 0) throw new Error('SIMULATE_EMPTY')
-    const nowMs = params.authorTimeMs ?? this.#now()
-    const epoch = spec.label === 'public' ? undefined : (this.getGroupKey(spec.label)?.epoch ?? 1)
-    const fact = signFact(
-      {
-        v: 1,
-        author: this.identity.publicKey,
-        authorTime: nowMs,
-        target: { kind: 'log', logId: this.logId },
-        label: spec.label,
-        ...(epoch !== undefined ? { epoch } : {}),
-        parts: params.parts.map(p => ({ kind: 'command' as const, topic: p.topic, command: p.command, input: p.input })),
-        nonce: globalThis.crypto.getRandomValues(new Uint8Array(12)),
-      },
-      this.identity.signingSeed,
-    )
-    // The fork starts from the live engine with the log's current bindings
-    await this.#syncBindings(this.#engines.get(params.domain)!, params.domain, Number.MAX_SAFE_INTEGER)
-    const { engine } = await this.fork({ scope: 'log', lifetime: 'in-memory', baseCut: 'local', following: 'none', domain: params.domain })
-    const { outcomes } = await engine.applyBatch({
-      facts: [fact],
-      authorityPosition: Number.MAX_SAFE_INTEGER,
-      authority: this.#makeAuthorityOracle(Object.fromEntries(this.#latestForeignCut.entries())),
-      statementTimeMs: nowMs,
-      isSettled: false,
+    const candidate = await this.openCandidate(params.domain)
+    const run = await candidate.simulate(params.parts, {
+      ...(params.authorTimeMs !== undefined ? { authorTimeMs: params.authorTimeMs } : {}),
+      ...(params.assumes !== undefined ? { assumes: params.assumes } : {}),
     })
     const topicStates: Record<string, unknown> = {}
-    for (const topic of new Set(params.parts.map(p => p.topic))) topicStates[topic] = engine.getTopicState(topic)
-    return { outcomes, topicStates }
+    for (const topic of new Set(params.parts.map(p => p.topic))) topicStates[topic] = run.topicState(topic)
+    return { outcomes: run.outcomes, topicStates }
+  }
+
+  /**
+   * An isolated candidate of a domain: a copy of this device's local cut (settled facts, then
+   * pending ones) that writes fold onto apart from the live state. Each `simulate` signs its parts
+   * as `authorCommand` would and folds them onto a fresh copy of the candidate's base, through the
+   * same engine and programs as the log; nothing is stored, sent or shown to the live engine. The
+   * base stays as it was when the candidate opened, whatever the log does meanwhile.
+   */
+  async openCandidate(domain: string): Promise<DomainCandidate> {
+    const spec = this.#domainSpecs.get(domain)
+    if (!spec) throw new Error(`SESSION_UNKNOWN_DOMAIN:${domain}`)
+    // The candidate starts from the live engine with the log's current bindings
+    await this.#syncBindings(this.#engines.get(domain)!, domain, Number.MAX_SAFE_INTEGER)
+    const base = this.#engines.get(domain)!.clone()
+    const view = (engine: DomainFoldEngine): CandidateState => ({
+      topicState: topic => engine.getTopicState(topic),
+      topicLastOp: topic => engine.getTopicLastOp(topic),
+      query: (topic, input) => this.#queryEngine(engine, topic, input),
+    })
+    return {
+      domain,
+      ...view(base),
+      simulate: async (parts, options = {}) => {
+        if (parts.length === 0) throw new Error('SIMULATE_EMPTY')
+        const nowMs = options.authorTimeMs ?? this.#now()
+        const epoch = spec.label === 'public' ? undefined : (this.getGroupKey(spec.label)?.epoch ?? 1)
+        const fact = signFact(
+          {
+            v: 1,
+            author: this.identity.publicKey,
+            authorTime: nowMs,
+            target: { kind: 'log', logId: this.logId },
+            label: spec.label,
+            ...(epoch !== undefined ? { epoch } : {}),
+            parts: parts.map(p => ({ kind: 'command' as const, topic: p.topic, command: p.command, input: p.input })),
+            nonce: globalThis.crypto.getRandomValues(new Uint8Array(12)),
+            ...(options.assumes !== undefined && options.assumes.length > 0 ? { assumes: options.assumes } : {}),
+          },
+          this.identity.signingSeed,
+        )
+        const engine = base.clone()
+        const { outcomes } = await engine.applyBatch({
+          facts: [fact],
+          authorityPosition: Number.MAX_SAFE_INTEGER,
+          authority: this.#makeAuthorityOracle(Object.fromEntries(this.#latestForeignCut.entries())),
+          statementTimeMs: nowMs,
+          isSettled: false,
+        })
+        return { ...view(engine), factId: computeFactId(fact), outcomes }
+      },
+    }
+  }
+
+  /** A topic's `query(state, input, ctx)` against `engine`'s state, through the program the engine binds. */
+  async #queryEngine(engine: DomainFoldEngine, topic: string, input: unknown): Promise<unknown> {
+    const hash = engine.getBinding(topic)
+    const program = hash === undefined ? undefined : this.#modulePrograms?.get(hash)
+    if (program === undefined) throw new Error(`SESSION_TOPIC_NOT_QUERYABLE:${topic}`)
+    const topics: Record<string, unknown> = {}
+    for (const [t, v] of engine.topicStates()) topics[t] = v
+    return program.query(engine.getTopicState(topic), input, {
+      topics,
+      label: engine.label,
+      ...(this.#authorityView !== null ? { authorityGrants: this.#authorityView.grants(Number.MAX_SAFE_INTEGER) } : {}),
+    })
+  }
+
+  /** The fact id of `topic`'s last accepted write in the local state; `null` while none changed it. */
+  topicLastOp(topic: string): string | null {
+    const domain = this.domainOfTopic(topic)
+    return domain === undefined ? null : (this.#engines.get(domain)?.getTopicLastOp(topic) ?? null)
   }
 
   /**
@@ -8183,7 +8320,15 @@ export class LogSession {
         else hi = mid
       }
     }
-    history.splice(lo, 0, rec)
+    const live = this.#liveFold.get(domain)
+    if (live !== undefined && live.settled === history && lo < live.settledCount) {
+      // The live fold (and snapshots of it) hold this array: they keep the order they folded
+      const copy = history.slice()
+      copy.splice(lo, 0, rec)
+      this.#settledHistory.set(domain, copy)
+    } else {
+      history.splice(lo, 0, rec)
+    }
     const base = this.#settledEngines.get(domain)
     if (base !== undefined && lo < base.applied) this.#settledEngines.delete(domain)
   }
@@ -8302,6 +8447,7 @@ export class LogSession {
       })
     }
     this.#engines.set(domain, engine)
+    this.#liveFold.set(domain, { settled, settledCount: applied, provisional })
     this.#notifyChange([domain])
   }
 

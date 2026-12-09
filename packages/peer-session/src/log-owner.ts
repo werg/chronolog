@@ -12,7 +12,9 @@ import type {
   LogApplicationSession,
   LogApplicationStatus,
   LogChange,
+  LogEvents,
   LogHistoryPage,
+  LogReadEventsOptions,
   LogSimulation,
   LogInvitation,
   LogJoin,
@@ -23,8 +25,11 @@ import type {
   LogRevision,
   LogSignal,
   LogSignalSendOptions,
+  LogOperation,
   LogSubmission,
 } from './log-application.js'
+import type { LogSqlBranch, LogSqlMergeGuard, SqlStatement } from './log-sql-branch.js'
+import type { JsonValue } from '@chronolog/protocol'
 
 /** The part of a `MessagePort` (or Worker, or worker scope) the protocol needs. */
 export interface LogOwnerPort {
@@ -47,6 +52,8 @@ interface Snapshot {
   readonly logId: string
   readonly publicKeyHex: string
   readonly topics: Readonly<Record<string, unknown>>
+  /** Each topic's last accepted write (`topicLastOpId`), null while none. */
+  readonly lastOps: Readonly<Record<string, string | null>>
   readonly grants: Readonly<Record<string, readonly string[]>>
   readonly revision: LogRevision
   readonly status: LogApplicationStatus
@@ -66,6 +73,7 @@ type OwnerMessage =
       readonly event: 'change'
       readonly change: LogChange
       readonly topics: Readonly<Record<string, unknown>>
+      readonly lastOps: Readonly<Record<string, string | null>>
       readonly grants: Readonly<Record<string, readonly string[]>>
     }
   | {
@@ -91,17 +99,24 @@ export interface LogOwnerExtensions {
 export type LogOwnerAccess = 'read' | 'write' | 'admin'
 
 const READ_METHODS = new Set([
-  'snapshot', 'query', 'readView.open', 'readView.query', 'readView.release', 'members', 'invites',
+  'snapshot', 'query', 'readView.open', 'readView.query', 'readView.readEvents', 'readView.release', 'members', 'invites',
   'operation.get', 'operation.inspect', 'operation.materialized', 'operation.finalized',
   'content.get', 'content.has', 'content.isPinned', 'sync', 'signals.send', 'signals.subscribe', 'signals.unsubscribe',
   'releases', 'routes', 'history', 'simulate',
+  'sqlBranch.open', 'sqlBranch.exec', 'sqlBranch.query', 'sqlBranch.diff', 'sqlBranch.toProposal', 'sqlBranch.close',
 ])
-const WRITE_METHODS = new Set([...READ_METHODS, 'submit', 'operation.retry', 'content.put', 'content.pin', 'content.unpin', 'setOnline', 'join'])
+const WRITE_METHODS = new Set([...READ_METHODS, 'submit', 'operation.retry', 'content.put', 'content.pin', 'content.unpin', 'setOnline', 'join', 'setDisplayName', 'sqlBranch.merge'])
 
 function topicsOf(session: LogApplicationSession, names?: readonly string[]): Record<string, unknown> {
   const out: Record<string, unknown> = {}
   const all = names ?? [...session.session.captureSnapshot().topicToDomain.keys()]
   for (const t of all) out[t] = session.topic(t) ?? null
+  return out
+}
+
+function lastOpsOf(session: LogApplicationSession, names: readonly string[]): Record<string, string | null> {
+  const out: Record<string, string | null> = {}
+  for (const t of names) out[t] = session.session.topicLastOp(t)
   return out
 }
 
@@ -138,28 +153,45 @@ export function serveLogApplication(
   const subscriptions = new Map<number, AbortController>()
   const openViews = new Map<number, LogReadView>()
   let nextViewId = 1
+  const branches = new Map<number, LogSqlBranch<LogOperation>>()
+  let nextBranchId = 1
+  const branch = (id: number) => {
+    const found = branches.get(id)
+    if (found === undefined) throw Object.assign(new Error('SQL_BRANCH_CLOSED'), { code: 'SQL_BRANCH_CLOSED' })
+    return found
+  }
   const op = async (operationId: string) => {
     const found = await session.operations.get(operationId)
     if (found === null) throw Object.assign(new Error('LOG_OPERATION_UNKNOWN'), { code: 'LOG_OPERATION_UNKNOWN' })
     return found
   }
   const methods: Record<string, (...args: never[]) => unknown> = {
-    snapshot: (): Snapshot => ({
+    snapshot: (): Snapshot => {
+      const topics = topicsOf(session)
+      return {
       logId: session.logId,
       publicKeyHex: session.publicKeyHex,
-      topics: topicsOf(session),
+      topics,
+      lastOps: lastOpsOf(session, Object.keys(topics)),
       grants: grantsOf(session),
       revision: session.revision,
       status: session.status,
-    }),
+      }
+    },
     query: (topic: string, input: unknown) => session.query(topic, input),
     'readView.open': async () => {
       const view = await session.readView()
       const id = nextViewId++
       openViews.set(id, view)
       const states: Record<string, unknown> = {}
-      for (const t of view.topics) states[t] = view.topic(t) ?? null
+      const lastOps: Record<string, string | null> = {}
+      for (const t of view.topics) {
+        states[t] = view.topic(t) ?? null
+        lastOps[t] = view.topicLastOpId(t)
+      }
       return {
+        applicationId: view.applicationId,
+        lastOps,
         id,
         revision: view.revision,
         stateRoot: view.stateRoot,
@@ -176,12 +208,37 @@ export function serveLogApplication(
       if (view === undefined) throw Object.assign(new Error('READ_VIEW_RELEASED'), { code: 'READ_VIEW_RELEASED' })
       return view.query(topic, input)
     },
+    'readView.readEvents': async (viewId: number, readOptions?: LogReadEventsOptions) => {
+      const view = openViews.get(viewId)
+      if (view === undefined) throw Object.assign(new Error('READ_VIEW_RELEASED'), { code: 'READ_VIEW_RELEASED' })
+      return view.readEvents(readOptions)
+    },
     'readView.release': (viewId: number) => {
       const view = openViews.get(viewId)
       if (view !== undefined) {
         view.release()
         openViews.delete(viewId)
       }
+      return true
+    },
+    'sqlBranch.open': async (topic: string) => {
+      const opened = await session.forkSql(topic)
+      const id = nextBranchId++
+      branches.set(id, opened)
+      return { id, topic: opened.topic, baseRoot: opened.baseRoot, baseLastOpId: opened.baseLastOpId, root: opened.root }
+    },
+    'sqlBranch.exec': async (id: number, text: string, params?: readonly JsonValue[]) => {
+      const b = branch(id)
+      await b.exec(text, params)
+      return { root: b.root, statements: b.statements }
+    },
+    'sqlBranch.query': (id: number, text: string, params?: readonly JsonValue[]) => branch(id).query(text, params),
+    'sqlBranch.diff': (id: number) => branch(id).diff(),
+    'sqlBranch.toProposal': (id: number, proposalOptions?: { readonly withRowGuards?: boolean }) => branch(id).toProposal(proposalOptions),
+    'sqlBranch.merge': async (id: number, mergeOptions?: { readonly guard?: LogSqlMergeGuard; readonly operationId?: string }) => wire(await branch(id).merge(mergeOptions)),
+    'sqlBranch.close': (id: number) => {
+      branches.get(id)?.close()
+      branches.delete(id)
       return true
     },
     submit: async (submission: LogSubmission) => wire(await session.submit(submission)),
@@ -197,6 +254,8 @@ export function serveLogApplication(
     join: (how: LogJoin) => session.join(how),
     admitMember: (params: { principalHex: string; role: AuthorityRole; accountId?: string }) => session.admitMember(params),
     removeMember: (principalHex: string) => session.removeMember(principalHex),
+    setDisplayName: (displayName: string | null) => session.setDisplayName(displayName),
+    bindTopic: (params: Parameters<LogApplicationSession['bindTopic']>[0]) => session.bindTopic(params),
     sync: () => session.sync(),
     setOnline: (online: boolean) => session.setOnline(online),
     'content.put': (bytes: Uint8Array, putOptions?: ContentPutOptions) => session.content.put(bytes, putOptions),
@@ -261,7 +320,7 @@ export function serveLogApplication(
   port.addEventListener('message', onMessage)
   port.start?.()
   const stopChange = session.onChange(change =>
-    post({ protocol: LOG_OWNER_PROTOCOL, event: 'change', change, topics: topicsOf(session, change.changedTopics), grants: grantsOf(session) }))
+    post({ protocol: LOG_OWNER_PROTOCOL, event: 'change', change, topics: topicsOf(session, change.changedTopics), lastOps: lastOpsOf(session, change.changedTopics), grants: grantsOf(session) }))
   const stopStatus = session.onStatus(status => post({ protocol: LOG_OWNER_PROTOCOL, event: 'status', status, grants: grantsOf(session) }))
   const stopExtension = extensions?.subscribe?.(message => post({ protocol: LOG_OWNER_PROTOCOL, event: 'extension', message }))
   return () => {
@@ -273,6 +332,8 @@ export function serveLogApplication(
     subscriptions.clear()
     for (const view of openViews.values()) view.release()
     openViews.clear()
+    for (const b of branches.values()) b.close()
+    branches.clear()
   }
 }
 
@@ -296,6 +357,8 @@ export interface RemoteLogApplication {
   readonly signal: AbortSignal
   readonly revision: LogRevision
   topic<T = unknown>(name: string): T | undefined
+  /** The fact id of `topic`'s last accepted write (`LogApplicationSession.topicLastOpId`). */
+  topicLastOpId(topic: string): string | null
   query<T = unknown>(topic: string, input?: unknown): Promise<T>
   readView(): Promise<LogReadView>
   onChange(listener: (change: LogChange) => void): () => void
@@ -317,7 +380,7 @@ export interface RemoteLogApplication {
   /** The log's settled commands, a page at a time (`LogApplicationSession.history`). */
   history(params?: { readonly topics?: readonly string[]; readonly cursor?: string; readonly limit?: number }): Promise<LogHistoryPage>
   /** What a submission would do, without making it (`LogApplicationSession.simulate`). */
-  simulate(submission: Pick<LogSubmission, 'updates' | 'authorTimeMs'>): Promise<LogSimulation>
+  simulate(submission: Pick<LogSubmission, 'updates' | 'authorTimeMs' | 'assumes'>): Promise<LogSimulation>
   routes(): Promise<Readonly<Record<string, string>>>
   publishRelease(params: { readonly branch?: string; readonly treeRoot: string; readonly entry: string; readonly files: Readonly<Record<string, ReleaseFile>> }): Promise<void>
   unpublishRelease(branch: string): Promise<void>
@@ -327,6 +390,12 @@ export interface RemoteLogApplication {
   join(how: LogJoin): Promise<void>
   admitMember(params: { readonly principalHex: string; readonly role: AuthorityRole; readonly accountId?: string }): Promise<void>
   removeMember(principalHex: string): Promise<void>
+  /** Name this member for the others (`LogApplicationSession.setDisplayName`). */
+  setDisplayName(displayName: string | null): Promise<void>
+  /** Bind a topic to a pinned module on-log (`LogApplicationSession.bindTopic`). */
+  bindTopic(params: Parameters<LogApplicationSession['bindTopic']>[0]): Promise<void>
+  /** A SQL branch the owner holds (`LogApplicationSession.forkSql`); `exec` keeps `root` and `statements` current. */
+  forkSql(topic: string): Promise<LogSqlBranch<RemoteLogOperation>>
   readonly content: {
     put(bytes: Uint8Array, options?: ContentPutOptions): Promise<BlobReference>
     get(target: BlobReference | string, options?: ContentGetOptions): Promise<Uint8Array | null>
@@ -378,6 +447,7 @@ export async function connectLogApplication(port: LogOwnerPort, options: { reado
   const lifetime = new AbortController()
   const pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: unknown) => void }>()
   let topics: Record<string, unknown> = {}
+  let lastOps: Record<string, string | null> = {}
   let grants: Readonly<Record<string, readonly string[]>> = {}
   let revision: LogRevision
   let status: LogApplicationStatus
@@ -402,6 +472,7 @@ export async function connectLogApplication(port: LogOwnerPort, options: { reado
     if ('event' in m) {
       if (m.event === 'change') {
         topics = { ...topics, ...m.topics }
+        lastOps = { ...lastOps, ...m.lastOps }
         grants = m.grants
         revision = m.change.revision
         each(changeListeners, m.change)
@@ -444,6 +515,7 @@ export async function connectLogApplication(port: LogOwnerPort, options: { reado
     }),
   ]).finally(() => clearTimeout(timer))
   topics = { ...first.topics }
+  lastOps = { ...first.lastOps }
   grants = first.grants
   revision = first.revision
   status = first.status
@@ -478,10 +550,16 @@ export async function connectLogApplication(port: LogOwnerPort, options: { reado
       return revision
     },
     topic: <T>(name: string) => topics[name] as T | undefined,
+    topicLastOpId: (name: string) => {
+      if (!Object.hasOwn(topics, name)) throw new Error(`UNKNOWN_TOPIC:${name}`)
+      return lastOps[name] ?? null
+    },
     query,
     async readView() {
       const opened = await call<{
         readonly id: number
+        readonly applicationId: string
+        readonly lastOps: Readonly<Record<string, string | null>>
         readonly revision: LogRevision
         readonly stateRoot: string
         readonly authorityRoot: string | null
@@ -494,6 +572,7 @@ export async function connectLogApplication(port: LogOwnerPort, options: { reado
       let released = false
       const capturedTopics = Object.freeze([...opened.topics])
       return {
+        applicationId: opened.applicationId,
         revision: opened.revision,
         stateRoot: opened.stateRoot,
         authorityRoot: opened.authorityRoot,
@@ -509,6 +588,15 @@ export async function connectLogApplication(port: LogOwnerPort, options: { reado
           released
             ? Promise.reject(new Error('READ_VIEW_RELEASED'))
             : call<T>('readView.query', opened.id, topic, input),
+        topicLastOpId: (topic: string) => {
+          if (released) throw new Error('READ_VIEW_RELEASED')
+          if (!Object.hasOwn(opened.lastOps, topic)) throw new Error(`UNKNOWN_TOPIC:${topic}`)
+          return opened.lastOps[topic] ?? null
+        },
+        readEvents: (readOptions?: LogReadEventsOptions) =>
+          released
+            ? Promise.reject(new Error('READ_VIEW_RELEASED'))
+            : call<LogEvents>('readView.readEvents', opened.id, readOptions ?? {}),
         can: (capability: string, principalHex = first.publicKeyHex) => {
           if (released) throw new Error('READ_VIEW_RELEASED')
           const list = opened.grants[principalHex]
@@ -577,6 +665,42 @@ export async function connectLogApplication(port: LogOwnerPort, options: { reado
     join: how => call('join', how),
     admitMember: params => call('admitMember', params),
     removeMember: principalHex => call('removeMember', principalHex),
+    setDisplayName: displayName => call('setDisplayName', displayName),
+    bindTopic: params => call('bindTopic', params),
+    async forkSql(topic) {
+      const opened = await call<{ id: number; topic: string; baseRoot: string | null; baseLastOpId: string | null; root: string | null }>('sqlBranch.open', topic)
+      let root = opened.root
+      let statements: readonly SqlStatement[] = []
+      let closed = false
+      // Calls go in order over the port, so the branch's statements run in the order given
+      const live = <T>(method: string, ...args: unknown[]) =>
+        closed ? Promise.reject(Object.assign(new Error('SQL_BRANCH_CLOSED'), { code: 'SQL_BRANCH_CLOSED' })) : call<T>(method, opened.id, ...args)
+      return {
+        topic: opened.topic,
+        baseRoot: opened.baseRoot,
+        baseLastOpId: opened.baseLastOpId,
+        get root() {
+          return root
+        },
+        get statements() {
+          return statements.slice()
+        },
+        exec: async (text, params = []) => {
+          const after = await live<{ root: string | null; statements: readonly SqlStatement[] }>('sqlBranch.exec', text, params)
+          root = after.root
+          statements = after.statements
+        },
+        query: (text, params = []) => live('sqlBranch.query', text, params),
+        diff: () => live('sqlBranch.diff'),
+        toProposal: proposalOptions => live('sqlBranch.toProposal', proposalOptions ?? {}),
+        merge: async mergeOptions => operation(await live('sqlBranch.merge', mergeOptions ?? {}))!,
+        close() {
+          if (closed) return
+          closed = true
+          void call('sqlBranch.close', opened.id).catch(() => {})
+        },
+      }
+    },
     content: {
       // An AbortSignal cannot cross the port: it is honored here, and the call goes without it
       put: (bytes, putOptions) => abortable(putOptions?.signal, () => call('content.put', bytes, withoutSignal(putOptions))),

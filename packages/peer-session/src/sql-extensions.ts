@@ -1,26 +1,10 @@
 import { createSqliteCasDriver } from 'chronolog-db'
-import { casRef, diffMerklePageRoots, parseCasRef, ContentAddressedStore, MemoryBytesStore, type CasPartition, type MerkleDbDiff } from '@chronolog/records'
+import { casRef, diffMerklePageRoots, parseCasRef, ContentAddressedStore, MemoryBytesStore, type CasPartition } from '@chronolog/records'
 import type { JsonValue } from '@chronolog/protocol'
 import type { SqliteBuiltinDriver, SqliteDbHandle, SqliteExecOptions, SqliteExecResult, SqliteQueryResult } from '@chronolog/materializer'
+import { EMPTY_TABLE, diffTableRows, sqlRowGuards, type SqlBranchDiff, type SqlTableSnapshot, type TableRowDiff } from './sql-diff.js'
 
-export interface TableRowDiff {
-  readonly table: string
-  readonly keyColumns: readonly string[]
-  readonly inserted: readonly Record<string, JsonValue>[]
-  readonly updated: readonly {
-    readonly key: Record<string, JsonValue>
-    readonly before: Record<string, JsonValue>
-    readonly after: Record<string, JsonValue>
-  }[]
-  readonly deleted: readonly Record<string, JsonValue>[]
-}
-
-export interface SqlBranchDiff {
-  readonly baseRoot: string | null
-  readonly branchRoot: string | null
-  readonly merkle: MerkleDbDiff
-  readonly tables: readonly TableRowDiff[]
-}
+export type { SqlBranchDiff, TableRowDiff } from './sql-diff.js'
 
 export interface SqlBranchProposal {
   readonly topic: string
@@ -54,11 +38,7 @@ function listUserTables(db: SqliteDbHandle): string[] {
   return res.rows.map(r => (typeof r[0] === 'string' ? r[0] : ''))
 }
 
-function readTableSnapshot(db: SqliteDbHandle, table: string): {
-  readonly columns: readonly string[]
-  readonly pkColumns: readonly string[]
-  readonly rows: readonly Record<string, JsonValue>[]
-} {
+function readTableSnapshot(db: SqliteDbHandle, table: string): SqlTableSnapshot {
   const qTable = quoteIdent(table)
   const res = db.query(`SELECT * FROM ${qTable}`, [])
   const cols = res.columns
@@ -164,46 +144,10 @@ export function openSqlBranch(options: {
       const tableDiffs: TableRowDiff[] = []
 
       for (const table of allTables) {
-        const beforeSnap = baseTables.has(table)
-          ? readTableSnapshot(baseDb, table)
-          : { columns: [] as string[], pkColumns: [] as string[], rows: [] as Record<string, JsonValue>[] }
-        const afterSnap = branchTables.has(table)
-          ? readTableSnapshot(branchDb, table)
-          : { columns: [] as string[], pkColumns: [] as string[], rows: [] as Record<string, JsonValue>[] }
-
-        const keyColumns = afterSnap.pkColumns.length > 0 ? afterSnap.pkColumns : beforeSnap.pkColumns
-        const keyFor = (row: Record<string, JsonValue>): string =>
-          JSON.stringify(keyColumns.map(k => row[k] ?? null))
-        const keyObjFor = (row: Record<string, JsonValue>): Record<string, JsonValue> => {
-          const out: Record<string, JsonValue> = {}
-          for (const k of keyColumns) out[k] = row[k] ?? null
-          return out
-        }
-
-        const beforeMap = new Map<string, Record<string, JsonValue>>()
-        for (const r of beforeSnap.rows) beforeMap.set(keyFor(r), r)
-        const afterMap = new Map<string, Record<string, JsonValue>>()
-        for (const r of afterSnap.rows) afterMap.set(keyFor(r), r)
-
-        const inserted: Record<string, JsonValue>[] = []
-        const updated: { key: Record<string, JsonValue>; before: Record<string, JsonValue>; after: Record<string, JsonValue> }[] = []
-        const deleted: Record<string, JsonValue>[] = []
-
-        for (const [k, afterRow] of afterMap) {
-          const beforeRow = beforeMap.get(k)
-          if (beforeRow === undefined) {
-            inserted.push(afterRow)
-          } else if (JSON.stringify(beforeRow) !== JSON.stringify(afterRow)) {
-            updated.push({ key: keyObjFor(afterRow), before: beforeRow, after: afterRow })
-          }
-        }
-        for (const [k, beforeRow] of beforeMap) {
-          if (!afterMap.has(k)) deleted.push(beforeRow)
-        }
-
-        if (inserted.length > 0 || updated.length > 0 || deleted.length > 0) {
-          tableDiffs.push({ table, keyColumns, inserted, updated, deleted })
-        }
+        const d = diffTableRows(table,
+          baseTables.has(table) ? readTableSnapshot(baseDb, table) : EMPTY_TABLE,
+          branchTables.has(table) ? readTableSnapshot(branchDb, table) : EMPTY_TABLE)
+        if (d !== null) tableDiffs.push(d)
       }
 
       return { baseRoot: options.baseRoot, branchRoot, merkle, tables: tableDiffs }
@@ -230,40 +174,7 @@ export function openSqlBranch(options: {
     diff: computeDiff,
     toProposal(proposalOpts = {}) {
       const diff = computeDiff()
-      const preconditions: JsonValue[] = []
-      if (proposalOpts.withRowGuards !== false) {
-        for (const tbl of diff.tables) {
-          for (const upd of tbl.updated) {
-            if (typeof upd.before._last_op_id === 'string') {
-              preconditions.push({
-                kind: 'based_on_row',
-                table: tbl.table,
-                where: upd.key,
-                lastOpId: upd.before._last_op_id,
-              })
-            } else {
-              preconditions.push({
-                kind: 'row_matches',
-                table: tbl.table,
-                where: upd.key,
-                expect: upd.before,
-              })
-            }
-          }
-          for (const del of tbl.deleted) {
-            const where: Record<string, JsonValue> = {}
-            for (const k of tbl.keyColumns) where[k] = del[k] ?? null
-            if (typeof del._last_op_id === 'string') {
-              preconditions.push({
-                kind: 'based_on_row',
-                table: tbl.table,
-                where,
-                lastOpId: del._last_op_id,
-              })
-            }
-          }
-        }
-      }
+      const preconditions = proposalOpts.withRowGuards !== false ? sqlRowGuards(diff.tables) : []
       return {
         topic: options.topic,
         baseRoot: options.baseRoot,
