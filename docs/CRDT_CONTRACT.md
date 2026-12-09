@@ -147,8 +147,8 @@ Protocol signing and delivery obligations have a separate lifetime from rewindab
 
 ### Page-log checkpoints: readers start from them
 
-On a page log (`LogSession`, `LogApplicationSession`), a reader starts each domain from the newest checkpoint that an owner or admin of the log claimed. It then fetches and folds only the facts after that checkpoint. This is the default, and it does not change in a refactor. A checkpoint bundle (`exportCheckpoint`, format `chronolog-checkpoint/v1`) holds three things:
-- the domain's fold state (`DomainFoldEngine.exportState`);
+On a page log (`LogSession`, `LogApplicationSession`), a reader starts each domain from the newest checkpoint that an owner or admin of the log claimed. It then fetches and folds only the facts after that checkpoint. This is the default, and it does not change in a refactor. A checkpoint bundle (`exportCheckpoint`, format `chronolog-checkpoint/v2`; a reader refuses a v1 bundle, which lacks author heads, with `CHECKPOINT_FORMAT_OUTDATED`) holds three things:
+- the domain's fold state (`DomainFoldEngine.exportState`), with each topic's and each author's last write (`lastOps`, `authorLastOps`);
 - the authority registers at the height the domain statement links;
 - the content nodes the state references.
 

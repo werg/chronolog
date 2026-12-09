@@ -6,7 +6,7 @@
  * `{ ok, state }` or `{ ok: false, code }`; `query(state, input, ctx)` answers reads.
  */
 import { bytesToHex, sha256Sync } from '@chronolog/canonical'
-import type { DomainFoldContext, DomainProgram, UsageCounterKind } from '@chronolog/kernel'
+import type { DomainFoldContext, DomainFoldHeads, DomainProgram, UsageCounterKind } from '@chronolog/kernel'
 import type { ReducerInvocationInput, ReducerSandbox } from '@chronolog/materializer'
 import { DEFAULT_RUNTIME_MANIFEST, type JsonValue } from '@chronolog/protocol'
 import type { CasPartition, ContentAddressedStore } from '@chronolog/records'
@@ -25,7 +25,8 @@ export interface ModuleProgram extends DomainProgram {
 /**
  * What a program reads beyond its own state. A write (`reduce`, from the fold's context) and a read
  * (`query`) hand the program the same surfaces, so `ctx.query`, `ctx.can` and SQL
- * `chronolog_topic`, `chronolog_topic_query` and `chronolog_can` answer a read as they answer a write.
+ * `chronolog_topic`, `chronolog_topic_query`, `chronolog_can`, `chronolog_topic_last_op` and
+ * `chronolog_author_last_op` answer a read as they answer a write.
  */
 export interface ProgramReadContext {
   readonly label: string
@@ -34,6 +35,8 @@ export interface ProgramReadContext {
   /** The program hash each topic runs, so a nested read of a topic runs that topic's `query`. */
   readonly topicPrograms: ReadonlyMap<string, string>
   readonly authorityGrants?: Readonly<Record<string, readonly string[]>> | undefined
+  /** The domain's topic and author heads: in a write, as they stood before it. */
+  readonly foldHeads: DomainFoldHeads
 }
 
 export interface ProgramQueryOptions extends ProgramReadContext {
@@ -93,7 +96,7 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
     return out
   }
   // One invocation shape for writes and reads: only the method, its input and `tx` differ
-  const base = ({ label, topics, topicPrograms, authorityGrants }: ProgramReadContext) => {
+  const base = ({ label, topics, topicPrograms, authorityGrants, foldHeads }: ProgramReadContext) => {
     const nested = topicBindings(topicPrograms)
     return {
       imports: binding.imports,
@@ -104,7 +107,9 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
       ...(binding.config !== undefined ? { config: binding.config as JsonValue } : {}),
       logId: options.logId,
       topics: topics as Readonly<Record<string, JsonValue>>,
+      // The fold's own history is its heads: a page log keeps no execution state
       executionState: null,
+      foldHeads,
       // The fold already hands a program only the topics its domain may read (`readableTopics`), so
       // a public domain's programs read and query each other (`publicOnly` is the v2 private-log
       // rule that public operations read `$*` topics alone)
@@ -123,7 +128,7 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
     binding,
     async reduce(state, command, input, ctx) {
       const invocation: ReducerInvocationInput = {
-        ...base({ label: ctx.label, topics: ctx.readableTopics(), topicPrograms: ctx.topicPrograms(), authorityGrants: ctx.authorityGrants() }),
+        ...base({ label: ctx.label, topics: ctx.readableTopics(), topicPrograms: ctx.topicPrograms(), authorityGrants: ctx.authorityGrants(), foldHeads: ctx.foldHeads() }),
         localViewReader: (d, v, k) => ctx.importLocalView(d, v, k) as JsonValue | undefined,
         method: 'reduce',
         state: (state ?? null) as JsonValue,

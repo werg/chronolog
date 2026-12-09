@@ -306,6 +306,23 @@ export interface QuickJsSandboxOptions {
   readonly nestedQueryMemo?: boolean
 }
 
+/** A domain fold's topic and author heads (structurally `DomainFoldHeads` of `@chronolog/kernel`). */
+export interface InvocationFoldHeads {
+  readonly topics: ReadonlyMap<string, string>
+  readonly authors: ReadonlyMap<string, { readonly opId: string; readonly authorTimestampMs: number }>
+  readonly complete: { readonly topics: boolean; readonly authors: boolean }
+}
+
+/** What a page-log program gets for a fact's outcome (`ctx.opOutcome`, SQL `chronolog_op`). */
+export const OP_OUTCOME_UNAVAILABLE = 'op_outcome:unavailable: a page-log program cannot read a fact\'s outcome (a checkpoint carries none); read topic or author last writes'
+
+/** A history lookup a page-log fold cannot answer: the program gets it as an ordinary error. */
+class FoldHistoryUnavailableError extends Error {}
+
+function unknownFoldHead(kind: 'topic' | 'author', key: string): string {
+  return `fold_heads:unknown: this fold does not know the last write of ${kind} ${key.slice(0, 16)} (it keeps none, or started from a state that did not record them)`
+}
+
 export interface AssumptionFailureInfo {
   readonly code: string
   readonly detail?: string
@@ -328,6 +345,16 @@ export interface ReducerInvocationInput {
    * otherwise it asks the `$admission` topic.
    */
   readonly authorityGrants?: Readonly<Record<string, readonly string[]>> | undefined
+  /**
+   * A page-log domain fold's own history as data (`DomainFoldHeads` of `@chronolog/kernel`), read
+   * instead of `executionState`: `ctx.topicLastOpId` / SQL `chronolog_topic_last_op` and
+   * `ctx.authorLastOpId` / `ctx.authorLastOpTime` / SQL `chronolog_author_last_op` answer from it,
+   * and a lookup it cannot answer (`complete` false and not in the map) throws
+   * (`fold_heads:unknown`) rather than answering null. A page log keeps no outcome per fact as
+   * state (a reader starting from a checkpoint holds none before it), so with it `ctx.opOutcome`
+   * / SQL `chronolog_op` throw (`op_outcome:unavailable`).
+   */
+  readonly foldHeads?: InvocationFoldHeads | undefined
   /** Optional local incremental Datalog/Prolly view lookup callback (`ctx.importLocalView`). */
   readonly localViewReader?: ((domain: string, viewName: string, key: string) => JsonValue | undefined) | undefined
   readonly observationValues?: Readonly<Record<string, JsonValue>> | undefined
@@ -1043,6 +1070,7 @@ export class QuickJsSandbox {
       keyExposureValues: input.keyExposureValues,
       ...(input.authorityGrants === undefined ? {} : { authorityGrants: input.authorityGrants }),
       ...(input.localViewReader === undefined ? {} : { localViewReader: input.localViewReader }),
+      ...(input.foldHeads === undefined ? {} : { foldHeads: input.foldHeads }),
       state: topicState,
       payload: normalizeJsonValue(rawQueryInput),
       topics: input.topics,
@@ -1221,14 +1249,37 @@ export class QuickJsSandbox {
         throw error
       }
     }
-    const opOutcome = (opId: string): 'accepted' | 'rejected' | null => readExecution(() => executionReceipt(input.cas, executionState, opId)?.outcome ?? null)
-    const topicLastOpId = (topic: string): string | null => input.publicOnly && !isControlTopic(topic)
-      ? null : readExecution(() => executionTopicHead(input.cas, executionState, topic))
-    const authorLastOpId = (author: string): string | null => readExecution(() => executionAuthorHead(input.cas, executionState, author)?.opId ?? null)
-    const authorLastOpTime = (author: string): number | null => readExecution(() => {
-      const head = executionAuthorHead(input.cas, executionState, author)
-      return head === null ? null : Number(head.authorTimestampMs)
-    })
+    // One lookup per question for SQL and `ctx` alike: a page-log fold's heads, else the execution state
+    const foldHeads = input.foldHeads
+    const foldAuthorHead = (heads: InvocationFoldHeads, author: string): { readonly opId: string; readonly authorTimestampMs: number } | null => {
+      const head = heads.authors.get(author)
+      if (head !== undefined) return head
+      if (!heads.complete.authors) throw new FoldHistoryUnavailableError(unknownFoldHead('author', author))
+      return null
+    }
+    const opOutcome = (opId: string): 'accepted' | 'rejected' | null => {
+      if (foldHeads !== undefined) throw new FoldHistoryUnavailableError(OP_OUTCOME_UNAVAILABLE)
+      return readExecution(() => executionReceipt(input.cas, executionState, opId)?.outcome ?? null)
+    }
+    const topicLastOpId = (topic: string): string | null => {
+      if (foldHeads !== undefined) {
+        const head = foldHeads.topics.get(topic)
+        if (head !== undefined) return head
+        if (!foldHeads.complete.topics) throw new FoldHistoryUnavailableError(unknownFoldHead('topic', topic))
+        return null
+      }
+      return input.publicOnly && !isControlTopic(topic) ? null : readExecution(() => executionTopicHead(input.cas, executionState, topic))
+    }
+    const authorLastOpId = (author: string): string | null => foldHeads !== undefined
+      ? foldAuthorHead(foldHeads, author)?.opId ?? null
+      : readExecution(() => executionAuthorHead(input.cas, executionState, author)?.opId ?? null)
+    const authorLastOpTime = (author: string): number | null => {
+      if (foldHeads !== undefined) return foldAuthorHead(foldHeads, author)?.authorTimestampMs ?? null
+      return readExecution(() => {
+        const head = executionAuthorHead(input.cas, executionState, author)
+        return head === null ? null : Number(head.authorTimestampMs)
+      })
+    }
     const inspectModule = (hash: string): DecodedCasModule => {
       modules?.add(hash)
       return this.#inspectCasModuleSync(hash, input.cas, readPartition, h => tripMissing(h, 'module'))
@@ -2318,6 +2369,7 @@ export class QuickJsSandbox {
           } catch (err) {
             latchInterruption(err)
             if (err instanceof VmThrow) return { error: err.error }
+            if (err instanceof FoldHistoryUnavailableError) return { error: ctx.newError(err.message) }
             if (err instanceof StackExhaustedSignal || isHostStackOverflow(err)) stack.exhausted = true
             throw err
           }

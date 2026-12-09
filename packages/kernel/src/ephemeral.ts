@@ -8,10 +8,11 @@ import {
   type SignedFact,
 } from './codec.js'
 import type { PersistenceTier } from './contracts.js'
-import type {
-  AuthorityOracle,
-  DomainFoldContext,
-  DomainProgram,
+import {
+  UNKNOWN_FOLD_HEADS,
+  type AuthorityOracle,
+  type DomainFoldContext,
+  type DomainProgram,
 } from './domain-fold.js'
 import { SovereignFuelMeter, ZERO_USAGE, type CostSchedule, DEFAULT_COST_SCHEDULE } from './fuel.js'
 
@@ -265,6 +266,8 @@ export class EphemeralTopicEngine {
         readableTopics: () => structuredClone(readableDurable),
         authorityGrants: () => authority.grants?.(authorityPosition),
         topicPrograms: () => new Map([[part.topic, rt.spec.program.hash]]),
+        // An ephemeral topic keeps no fold history: its programs cannot ask for last writes
+        foldHeads: () => UNKNOWN_FOLD_HEADS,
         can: (action, resource, pHex) => authority.can(pHex ?? authorHex, action, resource, authorityPosition),
         readTopic: (t) => (Object.hasOwn(readableDurable, t) ? structuredClone(readableDurable[t]) : undefined),
         importLocalView: (d, v, k) => params.localViewReader?.(d, v, k),

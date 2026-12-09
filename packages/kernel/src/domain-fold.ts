@@ -58,6 +58,33 @@ export interface DomainEffect {
   readonly payload: unknown
 }
 
+/** An author's last accepted write in a domain fold: its fact id and effective time. */
+export interface DomainAuthorHead {
+  readonly opId: string
+  readonly authorTimestampMs: number
+}
+
+/**
+ * What a domain fold knows of its own history, as programs read it (`ctx.topicLastOpId`,
+ * `ctx.authorLastOpId`, `ctx.authorLastOpTime`, SQL `chronolog_topic_last_op`,
+ * `chronolog_author_last_op`). Ids are fact ids, as `UnsignedFact.assumes` names them. `complete`
+ * says whether a topic or author missing from a map never wrote (`true`) or is unknown here
+ * (`false`: the fold started from a state that did not record it), which a program must not take
+ * for "never wrote".
+ */
+export interface DomainFoldHeads {
+  readonly topics: ReadonlyMap<string, string>
+  readonly authors: ReadonlyMap<string, DomainAuthorHead>
+  readonly complete: { readonly topics: boolean; readonly authors: boolean }
+}
+
+/** Heads of a fold that keeps none (an ephemeral topic): every lookup is unknown, never "never wrote". */
+export const UNKNOWN_FOLD_HEADS: DomainFoldHeads = Object.freeze({
+  topics: new Map<string, string>(),
+  authors: new Map<string, DomainAuthorHead>(),
+  complete: Object.freeze({ topics: false, authors: false }),
+})
+
 export interface DomainFoldContext {
   readonly author: Uint8Array
   readonly authorHex: string
@@ -90,6 +117,8 @@ export interface DomainFoldContext {
   authorityGrants(): Readonly<Record<string, readonly string[]>> | undefined
   /** The program hash each topic of this domain runs, for nested reads of other topics. */
   topicPrograms(): ReadonlyMap<string, string>
+  /** The domain's topic and author heads before this write (the whole fact: its parts commit together). */
+  foldHeads(): DomainFoldHeads
   can(action: string, resource: string, principalHex?: string): boolean
   /** Present when the author wrote as a guest (`guest_writes`): it holds no role on the log. */
   readonly guest?: GuestStanding
@@ -274,6 +303,12 @@ export interface DomainFoldState {
   readonly settledHeight: number
   /** `[topic, factId]`: each written topic's last accepted write (what `UnsignedFact.assumes` names), by topic. */
   readonly lastOps?: readonly (readonly [string, string])[]
+  /**
+   * `[author, factId, effectiveTimeMs]`: each author's last accepted write, by author. Present in
+   * every export of a fold that knew them all; a state without it (made before they were kept)
+   * leaves authors unknown (`DomainFoldHeads.complete.authors` false).
+   */
+  readonly authorLastOps?: readonly (readonly [string, string, number])[]
 }
 
 export class DomainFoldEngine {
@@ -287,6 +322,10 @@ export class DomainFoldEngine {
   readonly #state = new Map<string, unknown>()   // topic -> current topic state
   readonly #outcomes = new Map<string, CommandOutcomeRecord>() // `${factId}:${partIdx}` -> outcome
   readonly #lastOps = new Map<string, string>() // topic -> fact id of its last accepted write
+  readonly #authorLastOps = new Map<string, DomainAuthorHead>() // author hex -> its last accepted write
+  /** False when the state came from an export that did not record author heads. */
+  #authorLastOpsComplete = true
+  #heads: DomainFoldHeads | null = null
   readonly #effects: DomainEffect[] = []
   readonly #pathSeals: PathSealRule[] = []
   #costSchedule: CostSchedule
@@ -391,6 +430,19 @@ export class DomainFoldEngine {
     return this.#lastOps.get(topic) ?? null
   }
 
+  /**
+   * The topic and author heads, live (shared maps: callers must not change them, and copy them to
+   * keep a point in time). Facts change them only when a fact commits.
+   */
+  foldHeads(): DomainFoldHeads {
+    this.#heads ??= {
+      topics: this.#lastOps,
+      authors: this.#authorLastOps,
+      complete: { topics: true, authors: this.#authorLastOpsComplete },
+    }
+    return this.#heads
+  }
+
   getOutcome(factId: string, partIndex: number): CommandOutcomeRecord | undefined {
     return this.#outcomes.get(`${factId}:${partIndex}`)
   }
@@ -417,7 +469,16 @@ export class DomainFoldEngine {
       prefixBindings: [...this.#prefixBindings].sort(byKey),
       settledHeight: this.#settledHeight,
       ...(this.#lastOps.size > 0 ? { lastOps: [...this.#lastOps].sort(byKey) } : {}),
+      // A state that never knew every author's last write does not claim to
+      ...(this.#authorLastOpsComplete ? { authorLastOps: this.#authorHeadEntries() } : {}),
     }
+  }
+
+  #authorHeadEntries(): (readonly [string, string, number])[] {
+    return [...this.#authorLastOps.keys()].sort().map(a => {
+      const h = this.#authorLastOps.get(a)!
+      return [a, h.opId, h.authorTimestampMs] as const
+    })
   }
 
   /** Put an exported state into this engine (its programs must be registered by the caller). */
@@ -425,8 +486,12 @@ export class DomainFoldEngine {
     this.#state.clear()
     this.#outcomes.clear()
     this.#lastOps.clear()
+    this.#authorLastOps.clear()
     this.#effects.length = 0
     for (const [topic, factId] of state.lastOps ?? []) this.#lastOps.set(topic, factId)
+    for (const [author, opId, authorTimestampMs] of state.authorLastOps ?? []) this.#authorLastOps.set(author, { opId, authorTimestampMs })
+    this.#authorLastOpsComplete = state.authorLastOps !== undefined
+    this.#heads = null
     for (const [topic, binding, value] of state.topics) {
       if (!this.topics.has(topic)) (this.topics as Set<string>).add(topic)
       if (binding !== null) this.#bindings.set(topic, binding)
@@ -444,7 +509,9 @@ export class DomainFoldEngine {
       const entry: [string, string, unknown] = [topic, this.#bindings.get(topic) ?? '', this.#state.get(topic) ?? null]
       entries.push(lastOp === undefined ? entry : [...entry, lastOp])
     }
-    return bytesToHex(sha256Sync(encodeKernelCbor(entries)))
+    // Author heads decide outcomes too (`ctx.authorLastOpId`): committed once any author wrote
+    const authors = this.#authorHeadEntries()
+    return bytesToHex(sha256Sync(encodeKernelCbor(authors.length === 0 ? entries : [entries, authors])))
   }
 
   /**
@@ -664,6 +731,7 @@ export class DomainFoldEngine {
           settled: params.isSettled,
           meter,
           authorityGrants: () => params.authority.grants?.(params.authorityPosition),
+          foldHeads: () => this.foldHeads(),
           topicPrograms: () => {
             if (stagedBindings.size === 0) return this.#bindings
             const merged = new Map(this.#bindings)
@@ -798,7 +866,9 @@ export class DomainFoldEngine {
         for (const [t, nextVal] of stagedState) this.#state.set(t, nextVal)
         for (const [t, nextHash] of stagedBindings) this.#bindings.set(t, nextHash)
         for (const eff of stagedEffects) this.#effects.push(eff)
-        for (const part of fact.parts) if (part.kind !== 'assertion') this.#lastOps.set(part.topic, factId)
+        let wrote = false
+        for (const part of fact.parts) if (part.kind !== 'assertion') { this.#lastOps.set(part.topic, factId); wrote = true }
+        if (wrote) this.#authorLastOps.set(authorHex, { opId: factId, authorTimestampMs: effectiveTimeMs })
       }
 
       for (const rec of stagedOutcomes) {
@@ -850,6 +920,8 @@ export class DomainFoldEngine {
     for (const [topic, state] of this.#state) copy.#state.set(topic, state)
     for (const [key, outcome] of this.#outcomes) copy.#outcomes.set(key, outcome)
     for (const [topic, factId] of this.#lastOps) copy.#lastOps.set(topic, factId)
+    for (const [author, head] of this.#authorLastOps) copy.#authorLastOps.set(author, head)
+    copy.#authorLastOpsComplete = this.#authorLastOpsComplete
     copy.#effects.push(...this.#effects)
     copy.#pathSeals.push(...this.#pathSeals)
     copy.#settledHeight = this.#settledHeight
@@ -885,6 +957,8 @@ export class DomainFoldEngine {
       const lastOp = this.#lastOps.get(t)
       if (lastOp !== undefined) child.#lastOps.set(t, lastOp)
     }
+    for (const [author, head] of this.#authorLastOps) child.#authorLastOps.set(author, head)
+    child.#authorLastOpsComplete = this.#authorLastOpsComplete
     for (const s of this.#pathSeals) {
       if (selectedTopics.includes(s.topic)) child.addPathSeal(s)
     }

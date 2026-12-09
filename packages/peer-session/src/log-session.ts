@@ -80,6 +80,7 @@ import type {
   SettlementTrackerSnapshot,
   DomainSettlementStatement,
   DomainFoldState,
+  DomainFoldHeads,
   SettlementStatementBody,
   SignedFact,
 } from '@chronolog/kernel'
@@ -241,6 +242,11 @@ export interface BootAuthProof {
 }
 
 const BOOT_AUTH_DOMAIN = utf8('chronolog/boot-auth/v3')
+
+/** A fold's heads at this point: the engine's live maps change as later facts commit. */
+function copyFoldHeads(heads: DomainFoldHeads): DomainFoldHeads {
+  return { topics: new Map(heads.topics), authors: new Map(heads.authors), complete: heads.complete }
+}
 
 function concatBytes(a: Uint8Array, b: Uint8Array): Uint8Array {
   const out = new Uint8Array(a.length + b.length)
@@ -1372,8 +1378,12 @@ export function checkpointDerivation(logId: string, domain: string, statement: D
   }
 }
 
-/** The format of a checkpoint bundle's header (`LogSession.exportCheckpoint`). */
-export const LOG_CHECKPOINT_FORMAT = 'chronolog-checkpoint/v1'
+/**
+ * The format of a checkpoint bundle's header (`LogSession.exportCheckpoint`). v2 states carry each
+ * author's last write (`DomainFoldState.authorLastOps`); a v1 bundle is refused
+ * (`CHECKPOINT_FORMAT_OUTDATED`), so a reader replays rather than start without them.
+ */
+export const LOG_CHECKPOINT_FORMAT = 'chronolog-checkpoint/v2'
 
 /**
  * What a checkpoint states: a domain's settled fold at one of its statements, with the authority
@@ -5921,6 +5931,8 @@ export interface LogSessionSnapshot {
     readonly programs: ReadonlyMap<string, ModuleProgram | undefined>
     /** Each written topic's last accepted write (fact id), as `UnsignedFact.assumes` names it. */
     readonly lastOps: ReadonlyMap<string, string>
+    /** The fold's topic and author heads at the capture, as programs read them. */
+    readonly foldHeads: DomainFoldHeads
     /** The commands this state folded, in fold order (`LogSession.foldedCommands`). */
     readonly folded: FoldedCut
   }>
@@ -6381,7 +6393,11 @@ export class LogSession {
       this.#authorityCursor = loaded.authorityCursor
     }
     const withdrawnNow = this.#authorityView?.latest().registers.withdrawn.size ?? 0
-    for (const [domain, base] of this.#checkpointBases) if ((base.withdrawn ?? 0) < withdrawnNow) this.#checkpointStale.add(domain)
+    for (const [domain, base] of this.#checkpointBases) {
+      // A base older than its log's withdrawals, or one stored before author heads were kept
+      // (its fold answers unknown authors with an error, and is never handed on as a checkpoint)
+      if ((base.withdrawn ?? 0) < withdrawnNow || base.state.authorLastOps === undefined) this.#checkpointStale.add(domain)
+    }
     for (const [domain, facts] of loaded.facts) {
       const known = this.#knownFacts.get(domain)
       if (known === undefined) continue
@@ -7431,6 +7447,7 @@ export class LogSession {
         const header = decoded.header
         domain = String(header?.domain)
         const spec = this.#domainSpecs.get(domain)
+        if ((header?.format as string | undefined) === 'chronolog-checkpoint/v1') throw new Error('CHECKPOINT_FORMAT_OUTDATED')
         if (header?.format !== LOG_CHECKPOINT_FORMAT || header.logId !== this.logId || spec === undefined) throw new Error('CHECKPOINT_NOT_THIS_LOG')
         if (checkpointStateRoot(decoded.headerText) !== checkpoint.stateRoot || header.height !== checkpoint.height) throw new Error('CHECKPOINT_ROOT_MISMATCH')
         if (rebase.has(domain)) {
@@ -7562,7 +7579,7 @@ export class LogSession {
       const domainRoot = engine.computeStateRoot()
       // What this state folded: references to records never changed in place
       const folded: FoldedCut = { ...(this.#liveFold.get(domain) ?? { settled: [], settledCount: 0, provisional: [] }), engine }
-      domains.set(domain, { label: engine.label, stateRoot: domainRoot, states, programs, lastOps, folded })
+      domains.set(domain, { label: engine.label, stateRoot: domainRoot, states, programs, lastOps, foldHeads: copyFoldHeads(engine.foldHeads()), folded })
     }
     const rawGrants = this.#authorityView !== null ? this.#authorityView.grants(Number.MAX_SAFE_INTEGER) : undefined
     const authorityGrants = rawGrants === undefined
@@ -7601,6 +7618,7 @@ export class LogSession {
       topicPrograms,
       label: captured.label,
       authorityGrants: snapshot.authorityGrants,
+      foldHeads: captured.foldHeads,
     })
   }
 
@@ -8712,7 +8730,7 @@ export class LogSession {
    * topic runs and the latest grants, the surfaces a write's fold context hands it
    * (`ProgramReadContext`), so nested reads and SQL `chronolog_*` functions answer alike.
    */
-  #programReadContext(engine: DomainFoldEngine): { label: string; topics: Record<string, unknown>; topicPrograms: Map<string, string>; authorityGrants: Readonly<Record<string, readonly string[]>> | undefined } {
+  #programReadContext(engine: DomainFoldEngine): { label: string; topics: Record<string, unknown>; topicPrograms: Map<string, string>; authorityGrants: Readonly<Record<string, readonly string[]>> | undefined; foldHeads: DomainFoldHeads } {
     const topics: Record<string, unknown> = {}
     for (const [t, v] of engine.topicStates()) topics[t] = v
     return {
@@ -8720,6 +8738,7 @@ export class LogSession {
       topics,
       topicPrograms: new Map(engine.topicPrograms()),
       authorityGrants: this.#authorityView?.grants(Number.MAX_SAFE_INTEGER),
+      foldHeads: copyFoldHeads(engine.foldHeads()),
     }
   }
 

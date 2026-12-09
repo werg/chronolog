@@ -271,6 +271,55 @@ describe('topics bound on-log to pinned modules', () => {
     expect(await a.session.queryFinal('app', 'probe', input)).toMatchObject({ kind: 'final', value: { stored: expected, now: expected } })
   }, 120_000)
 
+  it('gives programs the fold\'s topic and author last writes (before the write in a write); fact outcomes fail loudly', async () => {
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const owner = createLogIdentity()
+    const stranger = createLogIdentity()
+    const genesis = await createLog(host, {
+      creator: owner,
+      domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['counter', 'probe'], order: 'arrival' }],
+    })
+    const a = await device(host, genesis, owner)
+    await a.session.bootFromHost()
+    const counter = 'export default { reduce(state) { return { ok: true, state: { n: (state?.n ?? 0) + 1 } }; } };'
+    const probe = `import { openDb } from 'chronolog:sqlite';
+    const heads = (who, ctx) => {
+      const r = openDb(null).query("SELECT chronolog_topic_last_op('counter'), chronolog_topic_last_op('probe'), chronolog_author_last_op(?)", [who]).rows[0];
+      return { sql: { counter: r[0], probe: r[1], author: r[2] },
+        vm: { counter: ctx.topicLastOpId('counter'), probe: ctx.topicLastOpId('probe'), author: ctx.authorLastOpId(who), time: ctx.authorLastOpTime(who) } };
+    };
+    const outcome = (input, ctx) => input.sql ? openDb(null).query('SELECT chronolog_op(?)', [input.id]).rows : ctx.opOutcome(input.id);
+    export default {
+      reduce(state, tx, ctx) { return { ok: true, state: tx.payload.id !== undefined ? outcome(tx.payload, ctx) : heads(tx.payload.who, ctx) }; },
+      query(state, input, ctx) { return input.id !== undefined ? outcome(input, ctx) : heads(input.who, ctx); },
+    };`
+    for (const [topic, source] of [['counter', counter], ['probe', probe]] as const) {
+      const module = `cas:sha256-${await a.cas.put(utf8(source), [], 'public')}`
+      expect((await a.session.bindTopic({ domain: 'app', topic, module, initialState: null })).ok).toBe(true)
+    }
+    const at = (ms: number) => ({ authorTimeMs: ms })
+    const tick = await a.session.authorCommand({ domain: 'app', topic: 'counter', command: 'tick', input: null, ...at(1_000) })
+    const asked = await a.session.authorCommand({ domain: 'app', topic: 'probe', command: 'ask', input: { who: owner.publicKeyHex }, ...at(2_000) })
+    expect(asked.provisionalOutcome?.status).toBe('accepted')
+    // In the write: the state before it (the author's last write is the tick, the probe has none)
+    const before = { counter: tick.factId, probe: null, author: tick.factId }
+    expect(a.session.getEngine('app').getTopicState('probe')).toEqual({ sql: before, vm: { ...before, time: 1_000 } })
+    // In a read: the state after it, as topicLastOpId reports it
+    expect(a.session.topicLastOp('probe')).toBe(asked.factId)
+    const after = { counter: tick.factId, probe: asked.factId, author: asked.factId }
+    expect(await a.session.query('app', 'probe', { who: owner.publicKeyHex })).toEqual({ sql: after, vm: { ...after, time: 2_000 } })
+    const never = { counter: tick.factId, probe: asked.factId, author: null }
+    expect(await a.session.query('app', 'probe', { who: stranger.publicKeyHex })).toEqual({ sql: never, vm: { ...never, time: null } })
+
+    // A fact's outcome is not state on a page log: an error, never a null
+    for (const sql of [false, true]) {
+      const refused = await a.session.authorCommand({ domain: 'app', topic: 'probe', command: 'ask', input: { id: tick.factId, sql } })
+      expect(refused.provisionalOutcome).toMatchObject({ status: 'rejected' })
+      expect(refused.provisionalOutcome?.reason).toMatch(/op_outcome:unavailable/u)
+      await expect(a.session.query('app', 'probe', { id: tick.factId, sql })).rejects.toThrow(/op_outcome:unavailable/u)
+    }
+  }, 120_000)
+
   it('keeps offline writes across a reload and delivers them when back online', async () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity()

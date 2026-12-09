@@ -164,6 +164,72 @@ describe('checkpoints: a reader starts from the newest trusted checkpoint, not f
     await app.close()
   }, 120_000)
 
+  it('refuses a v1 checkpoint (no author last writes) and replays, so it never starts without them', async () => {
+    const { host, owner, genesis } = await publicPage()
+    const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0, checkpoints: { publishEvery: 0 } })
+    for (let i = 0; i < 6; i++) await app.write('counter', 'inc', { i })
+    await app.sync()
+    const height = app.session.chainTipOf('app')!.height
+    const bundle = (await app.session.exportCheckpoint('app'))!
+    expect(bundle.header.format).toBe('chronolog-checkpoint/v2')
+    expect(bundle.header.state.authorLastOps).toEqual([[owner.publicKeyHex, app.session.topicLastOp('counter'), expect.any(Number)]])
+    // What a device before author heads published: an honest v1 state without them, honestly claimed
+    const { authorLastOps: _dropped, ...v1State } = bundle.header.state
+    const v1 = { ...bundle.header, format: 'chronolog-checkpoint/v1', state: v1State } as unknown as typeof bundle.header
+    const { checkpointStateRoot, encodeCheckpointBundle } = await import('./log-session.js')
+    const ref = await app.content.put(encodeCheckpointBundle({ header: v1, stateRoot: checkpointStateRoot(v1), nodes: bundle.nodes }), { visibility: 'public' })
+    const root = (ref as { hash: string }).hash
+    await app.session.publishContent([root])
+    await publishCheckpointClaim(host, genesis.logId, { domain: 'app', height, stateRoot: checkpointStateRoot(v1), signer: owner, bundle: { roots: [root], refs: [ref] } })
+    const reader = await LogApplicationSession.open({ genesis, identity: createLogIdentity(), host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+    await reader.sync()
+    expect(reader.checkpointNotes.get('app')).toBe('CHECKPOINT_FORMAT_OUTDATED')
+    expect(reader.session.checkpointBaseOf('app')).toBeUndefined()
+    expect((await reader.query<{ n: number }>('counter', null)).n).toBe(6)
+    expect(reader.session.getEngine('app').foldHeads().authors.get(owner.publicKeyHex)?.opId).toBe(app.session.topicLastOp('counter'))
+    await reader.close()
+    await app.close()
+  }, 120_000)
+
+  it('a device whose stored checkpoint base predates author heads answers unknown authors with an error and never hands that state on', async () => {
+    const { host, owner, writer, genesis } = await publicPage()
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() } })
+    await setup.bootFromHost()
+    const probe = 'export default { reduce(state) { return { ok: true, state } }, query(state, input, ctx) { return ctx.authorLastOpId(input.who) } }'
+    const module = `cas:sha256-${await cas.put(new TextEncoder().encode(probe), [], 'public')}`
+    expect((await setup.bindTopic({ domain: 'app', topic: 'tasks', module, initialState: null })).ok).toBe(true)
+    const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0, checkpoints: { publishEvery: 0 } })
+    for (let i = 0; i < 4; i++) await app.write('counter', 'inc', { i })
+    await app.sync()
+    expect((await app.publishCheckpoint('app')).length).toBe(1)
+
+    const store = new MemoryBytesStore()
+    const reader = await LogApplicationSession.open({ genesis, identity: createLogIdentity(), host, store, syncIntervalMs: 0 })
+    await reader.sync()
+    expect(reader.session.checkpointBaseOf('app')).toBeDefined()
+    expect(await reader.query('tasks', { who: owner.publicKeyHex })).toBe(app.session.topicLastOp('counter'))
+    await reader.close()
+    // What a device before author heads stored: the same base without them
+    const { decodeKernelCbor, encodeKernelCbor } = await import('@chronolog/kernel')
+    const key = (await store.keys()).find(k => k.endsWith('/b/app'))!
+    const base = decodeKernelCbor((await store.get(key))!) as { state: Record<string, unknown> }
+    delete base.state.authorLastOps
+    await store.put(key, encodeKernelCbor(base))
+
+    const old = await LogApplicationSession.open({ genesis, identity: createLogIdentity(), host, store, syncIntervalMs: 0 })
+    expect(old.session.checkpointStale('app')).toBe(true)
+    expect(await old.session.exportCheckpoint('app')).toBeNull()
+    await expect(old.query('tasks', { who: owner.publicKeyHex })).rejects.toThrow(/fold_heads:unknown/u)
+    // An author that wrote since the base is known
+    const w = await LogApplicationSession.open({ genesis, identity: writer, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+    await w.sync()
+    await (await w.write('counter', 'inc', { by: 'writer' })).finalized()
+    await old.sync()
+    expect(await old.query('tasks', { who: writer.publicKeyHex })).toBe(w.session.topicLastOp('counter'))
+    for (const s of [old, w, app]) await s.close()
+  }, 120_000)
+
   it('a reader that started from a checkpoint fetches the family facts before it on demand (following, merging)', async () => {
     const { host, owner, genesis } = await publicPage()
     const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0, writeTarget: 'family', checkpoints: { publishEvery: 20 } })
