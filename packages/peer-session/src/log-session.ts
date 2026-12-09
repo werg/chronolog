@@ -8810,7 +8810,7 @@ export class LogSession {
     const intentId = computeIntentId(fact)
     return [...used.values()]
       .filter(a => a.basis === 'executed')
-      .map(a => buildClaimPart({ kind: 'execution', derivationHash: a.keys.drvHash, outputRoot: a.outputRoot, runtime: 'riscv-linux-v1', intentId }))
+      .map(a => buildClaimPart({ kind: 'execution', derivationHash: a.keys.drvHash, outputRoot: a.outputRoot, runtime: 'riscv-linux-v1', intentId, context: { reads: a.readsRoot } }))
   }
 
   /**

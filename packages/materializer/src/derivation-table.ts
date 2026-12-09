@@ -12,11 +12,15 @@ import type { ReducerInvocationInput, ReducerInvocationResult } from './quickjs-
  * Who a replica believes about derivation outputs.
  *
  * - `execute`: nobody; every derivation runs here (the reference: claims are never needed).
- * - `trust`: an output that at least `threshold` of `trustedSigners` claimed, and that the
- *   descriptor finds valid for this request's context, is taken as is; otherwise it runs here.
+ * - `trust`: an output at least `threshold` of `trustedSigners` claimed for a read set the
+ *   descriptor finds valid for this request's context is taken as is, when it is the only one;
+ *   otherwise it runs here.
  *
- * An honest claim gives the output execution would, so replicas with different policies agree on
- * every state; a dishonest one is caught by any replica that executes (see the challenge path).
+ * A run's identity is its derivation and its read set (what it observed of the context, with the
+ * values it saw): a claim names both (`context.reads`), so claims made against different contexts
+ * are claims about different runs, and a signer equivocates exactly when it claims two outputs for
+ * one (derivation, read set). An honest claim gives the output execution would, so replicas with
+ * different policies agree on every state; a dishonest one is caught by any replica that executes.
  */
 export type DerivePolicy =
   | { readonly mode: 'execute' }
@@ -25,7 +29,16 @@ export type DerivePolicy =
 export interface DerivationClaim {
   readonly signerHex: string
   readonly outputRoot: string
+  /** The claimed run's read set (`cas:sha256-`); a claim without one cannot be checked and counts for nothing. */
+  readonly readsRoot: string | null
   readonly factId: string
+}
+
+/** Eligible claims that disagree: two outputs reached the threshold for runs valid in one context. */
+export interface DerivationDispute {
+  readonly request: DeriveRequest
+  readonly drvHash: string
+  readonly outputs: readonly { readonly outputRoot: string; readonly readsRoot: string; readonly signers: readonly string[] }[]
 }
 
 /** How this replica knows an answer: it ran it, or it took a valid eligible claim (provisional until challenge-free). */
@@ -37,6 +50,8 @@ export interface DerivationAnswer {
   readonly output: JsonValue
   /** The output as stored (`cas:sha256-`): what a claim names. */
   readonly outputRoot: string
+  /** The run's read set as stored (`cas:sha256-`): the claim's `context.reads`. */
+  readonly readsRoot: string
   readonly basis: DerivationBasis
   /** For a claimed answer: the signers whose claim it took. */
   readonly claimers: readonly string[]
@@ -56,6 +71,10 @@ export interface DerivationTableOptions {
   readonly onAnswer?: (answer: DerivationAnswer) => void
   /** Called each time an invocation is given an answer. */
   readonly onUse?: (answer: DerivationAnswer) => void
+  /** Eligible claims disagreed; the answer was executed instead (the evidence for a challenge). */
+  readonly onDispute?: (dispute: DerivationDispute) => void
+  /** Signers that claimed two outputs for one run; none of their claims count. */
+  readonly onEquivocation?: (signerHex: string, drvHash: string, readsRoot: string) => void
 }
 
 const CAS_REF = /^cas:sha256-([0-9a-f]{64})$/u
@@ -128,18 +147,74 @@ export class DerivationTable implements DeriveHost {
     if (this.#answers.has(keys.execKey)) return
     const policy = this.#options.policy
     if (policy.mode === 'trust') {
-      for (const c of this.#candidates(keys.drvHash, policy)) {
-        const output = await this.#readOutput(c.outputRoot)
-        if (output === undefined) continue
-        if (await this.#valid(d, request, output)) {
-          this.#learn({ request, keys, output, outputRoot: c.outputRoot, basis: 'claimed', claimers: c.signers })
-          return
-        }
+      const taken = await this.#fromClaims(d, request, keys, policy)
+      if (taken !== null) {
+        this.#learn(taken)
+        return
       }
     }
-    const output = await this.#execute(d, request)
-    const outputRoot = `cas:sha256-${await this.#options.cas.put(utf8(canonicalJson(output)), [], this.#options.partition ?? 'public')}`
-    this.#learn({ request, keys, output, outputRoot, basis: 'executed', claimers: [] })
+    const run = await this.#execute(d, request)
+    const partition = this.#options.partition ?? 'public'
+    const outputRoot = `cas:sha256-${await this.#options.cas.put(utf8(canonicalJson(run.output)), [], partition)}`
+    const readsRoot = `cas:sha256-${await this.#options.cas.put(utf8(canonicalJson(run.reads)), [], partition)}`
+    this.#learn({ request, keys, output: run.output, outputRoot, readsRoot, basis: 'executed', claimers: [] })
+  }
+
+  /**
+   * The output eligible claims agree on for this context, or null (none reached the threshold, or
+   * two did: a dispute, which is reported and executed instead of tie-broken).
+   */
+  async #fromClaims(d: MachineDescriptor, request: DeriveRequest, keys: DeriveKeys, policy: Extract<DerivePolicy, { mode: 'trust' }>): Promise<DerivationAnswer | null> {
+    // (read set, output) -> signers, from trusted signers that do not equivocate
+    const bySigner = new Map<string, Map<string, Set<string>>>() // signer -> readsRoot -> outputs
+    for (const c of this.#options.claims?.(keys.drvHash) ?? []) {
+      if (!policy.trustedSigners.has(c.signerHex) || c.readsRoot === null) continue
+      let runs = bySigner.get(c.signerHex)
+      if (runs === undefined) bySigner.set(c.signerHex, runs = new Map<string, Set<string>>())
+      let outs = runs.get(c.readsRoot)
+      if (outs === undefined) runs.set(c.readsRoot, outs = new Set())
+      outs.add(c.outputRoot)
+    }
+    const byRun = new Map<string, Map<string, Set<string>>>() // readsRoot -> outputRoot -> signers
+    for (const [signer, runs] of bySigner) {
+      for (const [readsRoot, outs] of runs) {
+        if (outs.size > 1) {
+          this.#options.onEquivocation?.(signer, keys.drvHash, readsRoot)
+          continue
+        }
+        let byOut = byRun.get(readsRoot)
+        if (byOut === undefined) byRun.set(readsRoot, byOut = new Map<string, Set<string>>())
+        const out = [...outs][0]!
+        let signers = byOut.get(out)
+        if (signers === undefined) byOut.set(out, signers = new Set())
+        signers.add(signer)
+      }
+    }
+    // Every read set valid for this context, each checked once
+    const qualifying: { outputRoot: string; readsRoot: string; signers: string[] }[] = []
+    for (const readsRoot of [...byRun.keys()].sort()) {
+      const byOut = byRun.get(readsRoot)!
+      const enough = [...byOut.entries()].filter(([, signers]) => signers.size >= policy.threshold)
+      if (enough.length === 0) continue
+      const reads = await this.#readJson(readsRoot)
+      if (reads === undefined || !(await this.#valid(d, request, reads))) continue
+      for (const [outputRoot, signers] of enough) qualifying.push({ outputRoot, readsRoot, signers: [...signers].sort() })
+    }
+    const outputs = new Set(qualifying.map(q => q.outputRoot))
+    if (outputs.size > 1) {
+      this.#options.onDispute?.({ request, drvHash: keys.drvHash, outputs: qualifying })
+      return null
+    }
+    if (qualifying.length === 0) return null
+    const output = await this.#readJson(qualifying[0]!.outputRoot)
+    if (output === undefined) return null
+    return {
+      request, keys, output,
+      outputRoot: qualifying[0]!.outputRoot,
+      readsRoot: qualifying[0]!.readsRoot,
+      basis: 'claimed',
+      claimers: [...new Set(qualifying.flatMap(q => q.signers))].sort(),
+    }
   }
 
   #learn(a: DerivationAnswer): void {
@@ -147,22 +222,7 @@ export class DerivationTable implements DeriveHost {
     this.#options.onAnswer?.(a)
   }
 
-  /** Outputs eligible signers claimed, by support (most first), then by output root. */
-  #candidates(drvHash: string, policy: Extract<DerivePolicy, { mode: 'trust' }>): { outputRoot: string; signers: string[] }[] {
-    const byOutput = new Map<string, Set<string>>()
-    for (const c of this.#options.claims?.(drvHash) ?? []) {
-      if (!policy.trustedSigners.has(c.signerHex)) continue
-      let set = byOutput.get(c.outputRoot)
-      if (set === undefined) byOutput.set(c.outputRoot, set = new Set())
-      set.add(c.signerHex)
-    }
-    return [...byOutput.entries()]
-      .filter(([, s]) => s.size >= policy.threshold)
-      .sort((a, b) => b[1].size - a[1].size || (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
-      .map(([outputRoot, s]) => ({ outputRoot, signers: [...s].sort() }))
-  }
-
-  async #readOutput(ref: string): Promise<JsonValue | undefined> {
+  async #readJson(ref: string): Promise<JsonValue | undefined> {
     const m = CAS_REF.exec(ref)
     if (m === null) return undefined
     const node = await this.#options.cas.get(m[1]!, 'any')
@@ -195,17 +255,22 @@ export class DerivationTable implements DeriveHost {
     })
   }
 
-  /** Whether a claimed output holds for this request's context: the descriptor's `valid` query decides. */
-  async #valid(d: MachineDescriptor, request: DeriveRequest, output: JsonValue): Promise<boolean> {
-    const res = await this.#invoke(d, 'query', request.context, { query: 'valid', inputs: request.inputs, output })
+  /** Whether a run that read `reads` would read the same in this request's context: the descriptor's `valid` query decides. */
+  async #valid(d: MachineDescriptor, request: DeriveRequest, reads: JsonValue): Promise<boolean> {
+    const res = await this.#invoke(d, 'query', request.context, { query: 'valid', inputs: request.inputs, reads })
     return res.ok && res.value === true
   }
 
-  /** Run it: the descriptor's host `derive`. A run that fails in the guest is an output too: it fails for everyone. */
-  async #execute(d: MachineDescriptor, request: DeriveRequest): Promise<JsonValue> {
+  /**
+   * Run it: the descriptor's host `derive`, which answers `{ output, reads }`. A run that fails in
+   * the guest is an output too (it fails for everyone); it read nothing anyone can rely on, so its
+   * read set is the whole context.
+   */
+  async #execute(d: MachineDescriptor, request: DeriveRequest): Promise<{ output: JsonValue; reads: JsonValue }> {
     const res = await this.#invoke(d, 'derive', null, { inputs: request.inputs, context: request.context, emulator: d.emulator })
-    if (res.ok) return res.value
-    return { rejected: res.code }
+    const v = res.ok ? res.value as { output?: JsonValue; reads?: JsonValue } | null : null
+    if (v !== null && typeof v === 'object' && 'output' in v && v.output !== undefined && v.reads !== undefined) return { output: v.output, reads: v.reads }
+    return { output: { rejected: res.ok ? 'derive:invalid_output' : res.code }, reads: { context: request.context } }
   }
 }
 
@@ -218,12 +283,14 @@ export class DerivationClaimIndex {
     for (const c of extractClaimAssertions(fact)) {
       if (c.kind !== 'execution') continue
       const drvHash = CAS_REF.exec(c.derivationHash)?.[1] ?? c.derivationHash
-      const key = `${c.factId}:${drvHash}:${c.outputRoot}`
+      const ctx = c.context as { readonly reads?: unknown } | null
+      const readsRoot = ctx !== null && typeof ctx === 'object' && typeof ctx.reads === 'string' && CAS_REF.test(ctx.reads) ? ctx.reads : null
+      const key = `${c.factId}:${drvHash}:${c.outputRoot}:${readsRoot}`
       if (this.#seen.has(key)) continue
       this.#seen.add(key)
       let list = this.#byDrv.get(drvHash)
       if (list === undefined) this.#byDrv.set(drvHash, list = [])
-      list.push({ signerHex: c.signerHex, outputRoot: c.outputRoot, factId: c.factId })
+      list.push({ signerHex: c.signerHex, outputRoot: c.outputRoot, readsRoot, factId: c.factId })
     }
   }
 

@@ -140,10 +140,14 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
     }
     return out
   }
+  // One host per binding: its answers serve every fold of it (re-runs, later parts, candidates)
+  const derive = options.deriveHost?.(binding)
   // One invocation shape for writes and reads: only the method, its input and `tx` differ
   const base = ({ label, topics, topicPrograms, authorityGrants, foldHeads }: ProgramReadContext) => {
     const nested = topicBindings(topicPrograms)
     return {
+      // A module that imports `chronolog:derive` loads for reads too
+      ...(derive !== undefined ? { derive } : {}),
       imports: binding.imports,
       builtins,
       moduleSpecifier: binding.module,
@@ -168,14 +172,11 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
     }
   }
 
-  // One host per binding: its answers serve every fold of it (re-runs, later parts, candidates)
-  const derive = options.deriveHost?.(binding)
   return {
     hash: binding.programHash,
     binding,
     async reduce(state, command, input, ctx) {
       const invocation: ReducerInvocationInput = {
-        ...(derive !== undefined ? { derive } : {}),
         ...base({ label: ctx.label, topics: ctx.readableTopics(), topicPrograms: ctx.topicPrograms(), authorityGrants: ctx.authorityGrants(), foldHeads: ctx.foldHeads() }),
         localViewReader: (d, v, k) => ctx.importLocalView(d, v, k) as JsonValue | undefined,
         method: 'reduce',

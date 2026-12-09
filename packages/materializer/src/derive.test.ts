@@ -14,8 +14,8 @@ const EMULATOR = new Uint8Array(readFileSync(new URL('../assets/machine/riscv-re
 const HOST = `
 import { open } from 'chronolog:machine';
 export default {
-  derive({ inputs, context }) { return { sum: inputs.a + context.b, reads: { b: context.b }, opened: typeof open }; },
-  query(context, q) { return q.query === 'valid' && q.output.reads.b === context.b; },
+  derive({ inputs, context }) { return { output: { sum: inputs.a + context.b, opened: typeof open }, reads: { b: context.b } }; },
+  query(context, q) { return q.query === 'valid' && q.reads.b === context.b; },
 };
 `
 
@@ -95,9 +95,11 @@ const value = (r: ReducerInvocationResult) => {
   return (r.value as { state: Record<string, unknown> }).state
 }
 
-/** What an honest submitter claims: the output, stored. */
-async function honestClaim(env: Env, output: JsonValue, signerHex: string): Promise<DerivationClaim> {
-  return { signerHex, outputRoot: `cas:sha256-${await env.cas.put(utf8(canonicalJson(output)), [], 'public')}`, factId: 'f'.repeat(64) }
+const put = async (env: Env, v: JsonValue) => `cas:sha256-${await env.cas.put(utf8(canonicalJson(v)), [], 'public')}`
+
+/** A claim: the output and the read set of the run it reports, stored. */
+async function claim(env: Env, output: JsonValue, reads: JsonValue, signerHex: string): Promise<DerivationClaim> {
+  return { signerHex, outputRoot: await put(env, output), readsRoot: await put(env, reads), factId: 'f'.repeat(64) }
 }
 
 const ALICE = '1'.repeat(64)
@@ -109,16 +111,16 @@ describe('chronolog:derive', () => {
     const sandbox = new QuickJsSandbox()
     const { t, counts } = table(env, sandbox, { mode: 'execute' })
     const req = { fn: env.fn, inputs: { a: 2 }, context: { b: 40 } }
-    expect(value(await sandbox.invoke(call(env, t, { req })))).toEqual({ out: { sum: 42, reads: { b: 40 }, opened: 'function' } })
+    expect(value(await sandbox.invoke(call(env, t, { req })))).toEqual({ out: { sum: 42, opened: 'function' } })
     expect(counts.runs).toBe(1)
     // A reducer that catches everything still never sees the interrupt
-    expect(value(await sandbox.invoke(call(env, t, { req: { ...req, inputs: { a: 3 } }, swallow: true })))).toEqual({ out: { sum: 43, reads: { b: 40 }, opened: 'function' } })
+    expect(value(await sandbox.invoke(call(env, t, { req: { ...req, inputs: { a: 3 } }, swallow: true })))).toEqual({ out: { sum: 43, opened: 'function' } })
     expect(counts.runs).toBe(2)
     // Known answers cost no run
-    expect(value(await sandbox.invoke(call(env, t, { req })))).toEqual({ out: { sum: 42, reads: { b: 40 }, opened: 'function' } })
+    expect(value(await sandbox.invoke(call(env, t, { req })))).toEqual({ out: { sum: 42, opened: 'function' } })
     expect(counts.runs).toBe(2)
     // Another context is another answer
-    expect(value(await sandbox.invoke(call(env, t, { req: { ...req, context: { b: 1 } } })))).toEqual({ out: { sum: 3, reads: { b: 1 }, opened: 'function' } })
+    expect(value(await sandbox.invoke(call(env, t, { req: { ...req, context: { b: 1 } } })))).toEqual({ out: { sum: 3, opened: 'function' } })
     expect(counts.runs).toBe(3)
     sandbox.dispose()
   })
@@ -127,17 +129,17 @@ describe('chronolog:derive', () => {
     const env = await setup()
     const sandbox = new QuickJsSandbox()
     const req = { fn: env.fn, inputs: { a: 2 }, context: { b: 40 } }
-    const honest = await honestClaim(env, { sum: 42, reads: { b: 40 }, opened: 'function' }, ALICE)
+    const honest = await claim(env, { sum: 42, opened: 'function' }, { b: 40 }, ALICE)
     const trust = (threshold: number): DerivePolicy => ({ mode: 'trust', trustedSigners: new Set([ALICE, BOB]), threshold })
 
     const taken = table(env, sandbox, trust(1), [honest])
-    expect(value(await sandbox.invoke(call(env, taken.t, { req })))).toEqual({ out: { sum: 42, reads: { b: 40 }, opened: 'function' } })
+    expect(value(await sandbox.invoke(call(env, taken.t, { req })))).toEqual({ out: { sum: 42, opened: 'function' } })
     expect(taken.counts).toEqual({ runs: 0, checks: 1 })
     expect(taken.t.known(req)?.basis).toBe('claimed')
 
     // The drive moved on: what the claim read is no longer there, so it runs
     const stale = table(env, sandbox, trust(1), [honest])
-    expect(value(await sandbox.invoke(call(env, stale.t, { req: { ...req, context: { b: 7 } } })))).toEqual({ out: { sum: 9, reads: { b: 7 }, opened: 'function' } })
+    expect(value(await sandbox.invoke(call(env, stale.t, { req: { ...req, context: { b: 7 } } })))).toEqual({ out: { sum: 9, opened: 'function' } })
     expect(stale.counts).toEqual({ runs: 1, checks: 1 })
 
     const untrusted = table(env, sandbox, trust(1), [{ ...honest, signerHex: '3'.repeat(64) }])
@@ -151,6 +153,39 @@ describe('chronolog:derive', () => {
     const quorum = table(env, sandbox, trust(2), [honest, { ...honest, signerHex: BOB }])
     await sandbox.invoke(call(env, quorum.t, { req }))
     expect(quorum.counts).toEqual({ runs: 0, checks: 1 })
+
+    // A claim that names no read set cannot be checked: it counts for nothing
+    const unchecked = table(env, sandbox, trust(1), [{ ...honest, readsRoot: null }])
+    await sandbox.invoke(call(env, unchecked.t, { req }))
+    expect(unchecked.counts).toEqual({ runs: 1, checks: 0 })
+    sandbox.dispose()
+  })
+
+  it('drops a signer that claims two outputs for one run, and runs a disputed derivation instead of choosing', async () => {
+    const env = await setup()
+    const sandbox = new QuickJsSandbox()
+    const req = { fn: env.fn, inputs: { a: 2 }, context: { b: 40 } }
+    const trust = (threshold: number): DerivePolicy => ({ mode: 'trust', trustedSigners: new Set([ALICE, BOB]), threshold })
+    const right = await claim(env, { sum: 42, opened: 'function' }, { b: 40 }, ALICE)
+    const wrong = await claim(env, { sum: 99, opened: 'function' }, { b: 40 }, ALICE)
+
+    // Alice equivocates (two outputs for one read set): only Bob's claim counts
+    const seen: string[] = []
+    const s1 = counting(sandbox)
+    const t1 = new DerivationTable({ cas: env.cas, sandbox: s1, allowed: new Set([env.fn]), policy: trust(1), claims: () => [right, wrong, { ...right, signerHex: BOB }], onEquivocation: signer => { seen.push(signer) } })
+    expect(value(await sandbox.invoke(call(env, t1, { req })))).toEqual({ out: { sum: 42, opened: 'function' } })
+    expect(seen).toEqual([ALICE])
+    expect(s1.counts).toEqual({ runs: 0, checks: 1 })
+    expect(t1.known(req)?.claimers).toEqual([BOB])
+
+    // Two eligible signers, two outputs for one valid run: a dispute, so it runs
+    const disputes: unknown[] = []
+    const s2 = counting(sandbox)
+    const t2 = new DerivationTable({ cas: env.cas, sandbox: s2, allowed: new Set([env.fn]), policy: trust(1), claims: () => [right, { ...wrong, signerHex: BOB }], onDispute: d => { disputes.push(d) } })
+    expect(value(await sandbox.invoke(call(env, t2, { req })))).toEqual({ out: { sum: 42, opened: 'function' } })
+    expect(disputes).toHaveLength(1)
+    expect(s2.counts.runs).toBe(1)
+    expect(t2.known(req)?.basis).toBe('executed')
     sandbox.dispose()
   })
 
@@ -158,7 +193,7 @@ describe('chronolog:derive', () => {
     const env = await setup()
     const sandbox = new QuickJsSandbox()
     const req = { fn: env.fn, inputs: { a: 2 }, context: { b: 40 } }
-    const honest = await honestClaim(env, { sum: 42, reads: { b: 40 }, opened: 'function' }, ALICE)
+    const honest = await claim(env, { sum: 42, opened: 'function' }, { b: 40 }, ALICE)
     const executed = await sandbox.invoke(call(env, table(env, sandbox, { mode: 'execute' }).t, { req }))
     const claimed = await sandbox.invoke(call(env, table(env, sandbox, { mode: 'trust', trustedSigners: new Set([ALICE]), threshold: 1 }, [honest]).t, { req }))
     expect(executed.ok && claimed.ok).toBe(true)
