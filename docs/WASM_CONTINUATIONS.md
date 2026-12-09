@@ -207,6 +207,14 @@ size, defaults to 32 bytes, and accepts 8 through 1,024 bytes. Counter exhaustio
 This is an explicit resource bound; the prototype does not claim a mathematical infinity of
 representable prefixes.
 
+For a machine spanning multiple kernel/user instances, the source-only
+[shared work meter](WASM_SHARED_WORK.md) supplies one transition cap, a separate
+soft machine allowance and persistent per-task user slices. It charges restoration
+and snapshot work to the hard cap without letting that overhead force zero-work
+soft yields. This helper is not a new accepted profile or a replacement for the
+single-module experiment above; its adapter must supply complete state and pinned
+safe-point, host-work and failure semantics.
+
 ## Checkpoint identity and trust
 
 The canonical checkpoint array commits to its format, prepared program, entry and exact argument

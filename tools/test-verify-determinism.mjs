@@ -7,6 +7,7 @@
  *   4. WASI process derivation with logical time, intent-seeded randomness and page commits
  *   5. Experimental automatic Wasm continuations, with fresh instances and renewable quanta
  *   6. Source-pinned native admission with constructor accounting and live vector restoration
+ *   7. Shared machine work accounting with persistent task scheduling slices
  *
  * Runs the EXACT same verification workload across:
  *   - Two independent Node subprocesses
@@ -91,6 +92,7 @@ import { DEFAULT_RUNTIME_MANIFEST, operationIdDigest } from '@chronolog/protocol
 import { createTlaTsDerivationRunner } from './packages/verify/src/tla.ts';
 import { buildTestWasiProcWasm } from './packages/materializer/src/wasi-process-test-fixture.ts';
 import { runWasmContinuationQuantum } from './packages/materializer/src/wasm-continuation-prototype.ts';
+import { createContinuationWorkMeter } from './tools/prototypes/continuation-work.mjs';
 
 const PINNED_TLA_REF = 'cas:sha256-' + '42'.repeat(32);
 const FENCES_SPEC = ${JSON.stringify(readFileSync(join(root, 'specs/tla/OwnershipFences.tla'), 'utf8'))};
@@ -170,6 +172,52 @@ function nativeProbe() {
     checkpoints.push([digest(saved.memory), digest(saved.stack), saved.globals, String(saved.fuel), saved.depth]);
   }
   throw new Error('native_progress_failed');
+}
+
+function sharedWorkProbe() {
+  const policy = { fuelPolicy: 'per-transition', maxFuel: 256, taskSliceFuel: 23, maxTasks: 2, maxCounterBytes: 8 };
+  const schedule = [7, 11, 4], snapshots = [];
+  let work = createContinuationWorkMeter(policy), transition = 0;
+  const begin = () => {
+    work.beginTransition({ quantumFuel: schedule[transition % schedule.length] });
+    work.debit({ kind: 'restore', units: 3 });
+    if (work.shouldYield()) throw new Error('restoration_spent_execution_allowance');
+  };
+  const finish = () => {
+    work.debit({ kind: 'snapshot', units: 5 });
+    work.finishTransition();
+    const snapshot = work.snapshot();
+    snapshots.push(bytesToHex(sha256Sync(utf8(JSON.stringify(snapshot)))));
+    // Reconstruct from JSON instead of preserving any object identity.
+    work = createContinuationWorkMeter(policy, JSON.parse(JSON.stringify(snapshot)));
+    transition++;
+  };
+  begin();
+  for (let i = 0; i < 48; i++) {
+    work.debit({ kind: 'kernel', units: 2 });
+    work.debit({ kind: 'user', units: 1 + i % 7, taskId: i % 2 });
+    work.debit({ kind: 'host', units: 1 });
+    if (work.task(i % 2).preemptionRequested) work.acknowledgeTaskSlice(i % 2);
+    if (work.shouldYield() && i !== 47) { finish(); begin(); }
+  }
+  finish();
+  const result = work.snapshot();
+  if (result.byKind.kernel !== '96' || result.byKind.user !== '189' || result.byKind.host !== '48' ||
+      BigInt(result.byKind.restore) !== BigInt(transition * 3) || BigInt(result.byKind.snapshot) !== BigInt(transition * 5) ||
+      result.tasks.some(task => BigInt(task.completedSlices) < 3n)) throw new Error('shared_work_observation_invalid');
+  const failing = createContinuationWorkMeter({ ...policy, maxFuel: 10 });
+  failing.beginTransition({ quantumFuel: 4 });
+  failing.debit({ kind: 'kernel', units: 4 });
+  failing.debit({ kind: 'user', units: 4, taskId: 0 });
+  const failures = [];
+  for (const action of [() => failing.debit({ kind: 'host', units: 3 }), () => failing.finishTransition(), () => failing.snapshot()]) {
+    try { action(); throw new Error('failed_work_published'); }
+    catch (error) { failures.push(String(error)); }
+  }
+  if (!failures[0].includes('HARD_FUEL') || !failures.slice(1).every(error => error.includes('FAILED_CANDIDATE'))) {
+    throw new Error('shared_work_failure_atomicity_invalid');
+  }
+  return { result, checkpoints: bytesToHex(sha256Sync(utf8(JSON.stringify(snapshots)))), failures };
 }
 
 export async function runVerifyProbe(wasmModule) {
@@ -254,7 +302,8 @@ export async function runVerifyProbe(wasmModule) {
     const continuation = await continuationProbe();
     return { qjsDrv: qjs.drvRef, qjsOut: qjs.outputRef, tlaDrv: tla.drvRef, tlaOut: tla.outputRef,
       fencesDrv: fences.drvRef, fencesOut: fences.outputRef,
-      processDrv: processResult.drvRef, processOut: processResult.outputRef, application, continuation, native: nativeProbe() };
+      processDrv: processResult.drvRef, processOut: processResult.outputRef, application, continuation,
+      native: nativeProbe(), sharedWork: sharedWorkProbe() };
 
   } finally {
     sandbox.dispose();
