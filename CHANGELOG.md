@@ -6,6 +6,13 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ## Unreleased
 
+- Fuel no longer depends on what a replica has cached. A call restored from a warm QuickJS image charged its phase 1 as bare fuel units, so its `UsageVector` lacked phase 1's `jsTicks` (0 where a cold call counted 1 or more). A memoized nested query likewise lost its counters. Both also charged units recorded under another cost schedule. A page log's fold charges each call's usage to the fact's meter (`chargeUsage`), so replicas with and without warm images folded the same fact to different meters, and at a tight budget to different outcomes and state roots.
+  - `FuelMeter.record()` / `replay()` now record and replay every charge: each counter, the units under the replaying meter's schedule, and exhaustion on the same charge. Images and the nested-query memo store these recordings, and neither cache key holds the budget any more.
+  - Once a meter is exhausted, later charges throw before counting.
+  - The heap is measured at fixed interrupt-tick counts of each context, not at positions of the shared meter.
+  - Usage is reported on every outcome, including one that ends in phase 1.
+  - Layer 3 property `fuel-usage-invariance.property.test.ts` in `@chronolog/verify` runs random programs and budgets through cold, warm-image, memo, reducer-worker and mixed replicas. It checks sandbox results and usage, page-log fold meters, and `TopicKernel` roots, outcomes and usage. `lazy-builtins.property.test.ts` now also runs with images and with a fresh SQLite-CAS instance.
+
 - Heavy builtins load lazily through one provider registry. `BuiltinRuntime` (`@chronolog/materializer/builtin-runtime`) holds one provider per heavy builtin: `chronolog:sqlite` now and `chronolog:machine` (its emulator, device host and images are content). Small builtins stay eager. `QuickJsSandbox({ builtins })` loads a provided builtin the first time a call imports it: the import latches the uncatchable interrupt, the builtin loads once (single flight, tried again after a failure, the driver's `builtinId` pinned to the provider's id, `BUILTIN_PROVIDER_ID_MISMATCH`), and the call runs again from the start. Only the final attempt's fuel, usage and perf counts are reported. A failed load stays an interruption of the call (a fault of this device). `ReplicaKernels` loads through the same runtime and hands the compiled module to a reducer worker host once, so it is downloaded and compiled once per device.
   - Providers (`@chronolog/peer-session`):
     - `sqliteProvider({} | { url, fetch? } | { module } | { load })`, where `{ module }` is for a module injected statically (workerd);
