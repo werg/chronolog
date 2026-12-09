@@ -390,9 +390,13 @@ export type AuthorityAssertion =
   /**
    * Ask the guardians to recover the log's recovery role onto the signing device (any device the
    * log has not removed, member or not). `wrapKeyHex` is the device's ML-KEM-768 public key: the
-   * guardians reseal their shares to it. A pending request is kept as it is (retry-safe).
+   * guardians reseal their shares to it. When the guardians name an account, only a device signed
+   * in as it asks: one the log already knows as that account (an attested join or join request), or
+   * one carrying a trusted issuer's fresh `attestation` of that account for itself. A pending
+   * request is kept as it is (retry-safe); a full queue refuses new ones
+   * (`AUTHORITY_RECOVERY_REQUESTS_FULL`) and never drops a request that holds a share.
    */
-  | { readonly relation: 'recovery_request'; readonly wrapKeyHex: string; readonly label?: string }
+  | { readonly relation: 'recovery_request'; readonly wrapKeyHex: string; readonly label?: string; readonly attestation?: JoinAttestation }
   /**
    * A guardian's share for a pending request (a listed guardian only, member or not, once the
    * guardians' `delayMs` has passed since the request settled): its share resealed to the
@@ -606,8 +610,13 @@ export interface RecoveryRequestRegister {
 export const MAX_GUARDIANS = 16
 /** The longest delay a guardian set may impose before shares are accepted. */
 export const MAX_RECOVERY_DELAY_MS = 30 * 24 * 60 * 60 * 1000
-/** Pending recovery requests a log keeps at most (beyond, the oldest holding the fewest shares gives way). */
+/**
+ * Pending recovery requests a log keeps at most, one per requesting device. A full queue refuses new
+ * requests; only a request holding no share past `RECOVERY_REQUEST_TTL_MS` after its ready time gives way.
+ */
 export const MAX_RECOVERY_REQUESTS = 32
+/** How long after its delay has passed a request no guardian answered stays in the way of new ones. */
+export const RECOVERY_REQUEST_TTL_MS = 7 * 24 * 60 * 60 * 1000
 const WRAP_KEY_HEX = /^[0-9a-f]{2368}$/u
 const SEALED_SHARE_KEY_HEX = /^[0-9a-f]{2176}$/u
 const SEALED_SHARE_CIPHERTEXT_HEX = /^[0-9a-f]{96}$/u
@@ -666,18 +675,20 @@ export function recoveryShareCount(guardians: Pick<LogGuardiansConfig, 'guardian
   return guardians.guardians.filter(g => Object.hasOwn(request.shares, g.principalHex)).length
 }
 
-/** Queue `device`'s recovery request, within the per-log bound: the oldest holding the fewest shares gives way. */
-function queueRecoveryRequest(requests: Map<string, RecoveryRequestRegister>, device: string, request: RecoveryRequestRegister): void {
-  requests.set(device, request)
-  while (requests.size > MAX_RECOVERY_REQUESTS) {
-    let victim: string | null = null
-    let fewest = Infinity
+/**
+ * Queue `device`'s recovery request within the per-log bound. Nothing is evicted: only requests no
+ * guardian answered within `RECOVERY_REQUEST_TTL_MS` of their ready time lapse to make room, and a
+ * queue still full refuses the request (false).
+ */
+function queueRecoveryRequest(requests: Map<string, RecoveryRequestRegister>, device: string, request: RecoveryRequestRegister, delayMs: number, nowMs: number): boolean {
+  if (requests.size >= MAX_RECOVERY_REQUESTS) {
     for (const [d, r] of requests) {
-      const n = Object.keys(r.shares).length
-      if (n < fewest) { fewest = n; victim = d }
+      if (Object.keys(r.shares).length === 0 && nowMs > r.requestedAtMs + delayMs + RECOVERY_REQUEST_TTL_MS) requests.delete(d)
     }
-    requests.delete(victim!)
+    if (requests.size >= MAX_RECOVERY_REQUESTS) return false
   }
+  requests.set(device, request)
+  return true
 }
 
 /** How signed-in devices join a log (`admission_mode`). */
@@ -827,8 +838,14 @@ function assertionToPart(a: AuthorityAssertion): FactPart {
       return { kind: 'assertion', relation: 'withdraw_proposal', tuple: [a.proposalId] }
     case 'guardians':
       return { kind: 'assertion', relation: 'guardians', tuple: [a.guardians === null ? '' : bytesToHex(encodeKernelCbor(canonicalGuardians(a.guardians)))] }
-    case 'recovery_request':
-      return { kind: 'assertion', relation: 'recovery_request', tuple: [a.wrapKeyHex, a.label ?? ''] }
+    case 'recovery_request': {
+      const t = a.attestation
+      return {
+        kind: 'assertion',
+        relation: 'recovery_request',
+        tuple: [a.wrapKeyHex, a.label ?? '', ...(t !== undefined ? [t.issuerHex, t.issuedAtMs, t.expiresAtMs, t.signatureHex, (t.groups ?? []).join(',')] : [])],
+      }
+    }
     case 'recovery_share':
       return { kind: 'assertion', relation: 'recovery_share', tuple: [a.principalHex, a.sealedShare.encapsulatedKeyHex, a.sealedShare.ciphertextHex] }
     case 'cancel_recovery':
@@ -1113,9 +1130,17 @@ export function partToAssertion(part: FactPart): AuthorityAssertion | null {
       try { guardians = parseGuardians(decodeKernelCbor(hexToBytes(t[0]))) } catch { return null }
       return guardians === null ? null : { relation: 'guardians', guardians }
     }
-    case 'recovery_request':
-      if (t.length !== 2 || typeof t[0] !== 'string' || !WRAP_KEY_HEX.test(t[0]) || typeof t[1] !== 'string' || (t[1] !== '' && !validRecoveryLabel(t[1]))) return null
-      return { relation: 'recovery_request', wrapKeyHex: t[0], ...(t[1] !== '' ? { label: t[1] } : {}) }
+    case 'recovery_request': {
+      if ((t.length !== 2 && t.length !== 7) || typeof t[0] !== 'string' || !WRAP_KEY_HEX.test(t[0]) || typeof t[1] !== 'string' || (t[1] !== '' && !validRecoveryLabel(t[1]))) return null
+      let attestation: JoinAttestation | undefined
+      if (t.length === 7) {
+        if (!isStr(t[2]) || !isInt(t[3]) || !isInt(t[4]) || !isStr(t[5]) || typeof t[6] !== 'string') return null
+        const groups = t[6] === '' ? [] : t[6].split(',')
+        if (!validOrgGroups(groups)) return null
+        attestation = { issuerHex: t[2], issuedAtMs: t[3], expiresAtMs: t[4], signatureHex: t[5], ...(groups.length > 0 ? { groups } : {}) }
+      }
+      return { relation: 'recovery_request', wrapKeyHex: t[0], ...(t[1] !== '' ? { label: t[1] } : {}), ...(attestation !== undefined ? { attestation } : {}) }
+    }
     case 'recovery_share':
       if (t.length !== 3 || typeof t[0] !== 'string' || !DEVICE_HEX.test(t[0])) return null
       if (!validSealedShare({ encapsulatedKeyHex: t[1], ciphertextHex: t[2] })) return null
@@ -2422,6 +2447,10 @@ export type AuthorityRejection =
   | 'AUTHORITY_RECOVERY_DELAY'
   /** A `recover` while fewer than the threshold of listed guardians answered the request. */
   | 'AUTHORITY_RECOVERY_BELOW_THRESHOLD'
+  /** A `recovery_request` from a device not signed in as the account the guardians recover. */
+  | 'AUTHORITY_RECOVERY_ACCOUNT'
+  /** A `recovery_request` while the log holds `MAX_RECOVERY_REQUESTS` pending requests. */
+  | 'AUTHORITY_RECOVERY_REQUESTS_FULL'
   /** The recovery keyring signs only `recover`, and only `guardians` changes it. */
   | 'AUTHORITY_RECOVERY_KEYRING'
 
@@ -2991,11 +3020,26 @@ export function applyAuthorityFact(
         case 'recovery_request': {
           if (next.guardians === null) return reject('AUTHORITY_RECOVERY_NOT_SET', 'this log has no recovery guardians')
           if (next.revoked.has(author)) return reject('AUTHORITY_UNAUTHORIZED', 'this device was removed; an admin re-admits it')
+          // Guardians of an account recover it onto a device signed in as that account, so other accounts'
+          // devices cannot crowd its request out: one the log knows as the account, or one carrying a fresh
+          // attestation of it from a trusted issuer
+          const account = next.guardians.accountId
+          if (account !== undefined) {
+            const known = next.settledJoins.get(author) ?? next.delegatedJoins.get(author) ?? next.joinRequests.get(author)?.accountId ?? next.accounts.get(author)
+            const t = a.attestation
+            const attested = t !== undefined && genesis.trustedIssuers.includes(t.issuerHex) &&
+              t.issuedAtMs - genesis.maxAttestationSkewMs <= nowMs && nowMs <= t.expiresAtMs &&
+              verifyJoinAttestation(t.issuerHex, { logId: genesis.logId, deviceHex: author, accountId: account, issuedAtMs: t.issuedAtMs, expiresAtMs: t.expiresAtMs, groups: t.groups ?? [] }, t.signatureHex)
+            if (known !== account && !attested) {
+              return reject('AUTHORITY_RECOVERY_ACCOUNT', 'only a device signed in as the recovered account asks its guardians')
+            }
+          }
           // A request already pending stays as it is: a retry neither restarts its delay nor drops its shares
           if (next.recoveryRequests.has(author)) break
-          queueRecoveryRequest(next.recoveryRequests, author, {
+          const queued = queueRecoveryRequest(next.recoveryRequests, author, {
             wrapKeyHex: a.wrapKeyHex, requestedAtMs: nowMs, ...(a.label !== undefined ? { label: a.label } : {}), shares: {},
-          })
+          }, next.guardians.delayMs, nowMs)
+          if (!queued) return reject('AUTHORITY_RECOVERY_REQUESTS_FULL', `the log holds ${MAX_RECOVERY_REQUESTS} pending recovery requests`)
           break
         }
         case 'recovery_share': {

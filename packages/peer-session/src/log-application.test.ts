@@ -538,7 +538,11 @@ describe('guardian recovery', () => {
     expect(a.members().find(m => m.principalHex === first.keyringHex)).toMatchObject({ role: 'reader', wrapKey: true })
     const device = createLogIdentity()
     const d = await open(device)
-    const { matchCode } = await d.requestRecovery({ label: 'new laptop' })
+    // The guardians recover the owner's account: only a device signed in as it asks
+    const signIn = (who: typeof owner, accountId: string) => host.issueJoinAttestation(genesis.logId, { deviceHex: who.publicKeyHex, accountId, issuedAtMs: Date.now() })
+    await expect(d.requestRecovery()).rejects.toThrow('AUTHORITY_RECOVERY_ACCOUNT')
+    await expect(d.requestRecovery({ attestation: signIn(device, 'acct:eve') })).rejects.toThrow('AUTHORITY_RECOVERY_ACCOUNT')
+    const { matchCode } = await d.requestRecovery({ label: 'new laptop', attestation: signIn(device, 'acct:owner') })
     const g0 = await open(guardians[0]!)
     expect(g0.recoveryMatchCode(device.publicKeyHex)).toBe(matchCode)
     await expect(g0.approveRecovery(device.publicKeyHex, guardians[0]!)).rejects.toThrow('AUTHORITY_RECOVERY_DELAY')
@@ -558,7 +562,7 @@ describe('guardian recovery', () => {
     await (await a.write('notes', 'add', { text: 'epoch three' })).finalized()
     await a.close() // nobody online who holds a key
 
-    await d.requestRecovery()
+    await d.requestRecovery({ attestation: signIn(device, 'acct:owner') })
     await g0.approveRecovery(device.publicKeyHex, guardians[0]!)
     await expect(g0.approveRecovery(device.publicKeyHex, stranger)).rejects.toThrow('AUTHORITY_RECOVERY_NOT_GUARDIAN')
     // One share is below the threshold

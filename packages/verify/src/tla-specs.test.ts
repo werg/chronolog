@@ -295,6 +295,9 @@ describe('Layer 1 — Chronolog TLA+ Protocol Specifications (checked via tla-ts
     ['a retired keyring completing a recovery', 'KeyringGuard(k) == k = gen', 'KeyringGuard(k) == TRUE', 'NoRecoveryByRetiredKeyring'],
     ['a share from a removed guardian', 'ShareAllowed(g) == g \\in Guardians(gen)', 'ShareAllowed(g) == g \\in AllGuardians', 'SharesOfCurrentSetOnly'],
     ['replacing guardians without dropping requests', 'ReplaceShares == {}', 'ReplaceShares == shares', 'SharesOfCurrentSetOnly'],
+    ['a full queue evicting the oldest request', 'EvictOnFull == FALSE', 'EvictOnFull == TRUE', 'NoAnsweredRequestDropped'],
+    ['an answered request lapsing', 'LapseGuard == shares = {}', 'LapseGuard == TRUE', 'NoAnsweredRequestDropped'],
+    ['requests from devices not signed in as the account', 'ForeignAllowed == ~accountBound', 'ForeignAllowed == TRUE', 'NoForeignRequestsForAccount'],
   ])('refutes guardian recovery mutation: %s', async (_name, guarded, weakened, invariant) => {
     const source = await readFile(resolve(root, 'specs/tla/GuardianRecovery.tla'), 'utf8')
     const config = await readFile(resolve(root, 'specs/tla/GuardianRecovery.cfg'), 'utf8')

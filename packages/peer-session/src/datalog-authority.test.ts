@@ -8,7 +8,7 @@ import {
   replayAuthority,
   signJoinAttestation,
 } from './datalog-authority.js'
-import { defaultJoinRoleOf, delegatedMembers, delegationViewEntries, delegationViewRoot, effectiveRole, groupAdmits, MAX_JOIN_REQUESTS_PER_ACCOUNT, MAX_PROPOSALS_PER_ACCOUNT, parseQuorum, proposalEndorsements, proposalIdOf, quorumApproverAccounts, signHostRequest } from './datalog-authority.js'
+import { MAX_RECOVERY_REQUESTS, RECOVERY_REQUEST_TTL_MS, defaultJoinRoleOf, delegatedMembers, delegationViewEntries, delegationViewRoot, effectiveRole, groupAdmits, MAX_JOIN_REQUESTS_PER_ACCOUNT, MAX_PROPOSALS_PER_ACCOUNT, parseQuorum, proposalEndorsements, proposalIdOf, quorumApproverAccounts, signHostRequest } from './datalog-authority.js'
 import type { AuthorityAssertion, AuthorityGenesis, AuthorityRole, DelegationGrant, HostRequestAction, SourceGenesis } from './datalog-authority.js'
 import { encodeKernelCbor, signFact } from '@chronolog/kernel'
 import {
@@ -1316,6 +1316,10 @@ describe('delegation: roles a source log (a Home) lists', () => {
 })
 
 describe('guardian recovery', () => {
+  const attest = (issuer: LogPrincipalIdentity, device: LogPrincipalIdentity, accountId: string, issuedAtMs: number) => ({
+    issuerHex: issuer.publicKeyHex, issuedAtMs, expiresAtMs: issuedAtMs + 60_000,
+    signatureHex: signJoinAttestation(issuer.signingSeed, { logId: LOG, deviceHex: device.publicKeyHex, accountId, issuedAtMs, expiresAtMs: issuedAtMs + 60_000 }),
+  })
   // Keys are slow to make: one pool for the block
   const guardianKeys = [createLogIdentity(), createLogIdentity(), createLogIdentity()]
   const spare = [createLogIdentity(), createLogIdentity()]
@@ -1334,8 +1338,12 @@ describe('guardian recovery', () => {
       const sealedShare = await sealRecoveryShare({ logId: LOG, keyringHex: g.keyringHex, shareIndex: mine.shareIndex, share, recipientHex: device.publicKeyHex, recipientWrapPublicKey: device.wrapPublicKey })
       return s.submit(guardianKeys[i]!, [{ relation: 'recovery_share', principalHex: device.publicKeyHex, sealedShare }], timeMs)
     }
-    const request = (device: LogPrincipalIdentity, timeMs = 1_000) =>
-      s.submit(device, [{ relation: 'recovery_request', wrapKeyHex: Buffer.from(device.wrapPublicKey).toString('hex'), label: 'new laptop' }], timeMs)
+    // The guardians recover the owner's account: a requesting device carries the issuer's sign-in for it
+    const request = (device: LogPrincipalIdentity, timeMs = 1_000, accountId: string | null = 'acct:owner') =>
+      s.submit(device, [{
+        relation: 'recovery_request', wrapKeyHex: Buffer.from(device.wrapPublicKey).toString('hex'), label: 'new laptop',
+        ...(accountId !== null ? { attestation: attest(s.issuer, device, accountId, timeMs) } : {}),
+      }], timeMs)
     const rebuild = (device: LogPrincipalIdentity) =>
       rebuildRecoveryKeyring({ logId: LOG, guardians: s.regs().guardians!, shares: s.regs().recoveryRequests.get(device.publicKeyHex)?.shares ?? {}, recipient: device })
     return { ...s, config, answer, request, rebuild }
@@ -1475,6 +1483,49 @@ describe('guardian recovery', () => {
     expect(s.regs().revoked.has(current)).toBe(true)
     expect(s.request(device)).toMatchObject({ ok: false, code: 'AUTHORITY_RECOVERY_NOT_SET' })
     expect(Object.keys(s.regs().toRecord())).not.toContain('guardians')
+  })
+
+  it('takes requests for an account only from devices signed in as it, so other accounts cannot flood them out', async () => {
+    const s = await withGuardians({ delayMs: 0 })
+    const device = spare[0]!, eve = spare[1]!
+    expect(s.request(device).ok).toBe(true)
+    // No sign-in, another account's, an untrusted issuer's, a stale one, or one for another device: refused
+    expect(s.request(eve, 1_000, null)).toMatchObject({ ok: false, code: 'AUTHORITY_RECOVERY_ACCOUNT' })
+    expect(s.request(eve, 1_000, 'acct:eve')).toMatchObject({ ok: false, code: 'AUTHORITY_RECOVERY_ACCOUNT' })
+    const wrapKeyHex = Buffer.from(eve.wrapPublicKey).toString('hex')
+    expect(s.submit(eve, [{ relation: 'recovery_request', wrapKeyHex, attestation: attest(eve, eve, 'acct:owner', 1_000) }])).toMatchObject({ ok: false, code: 'AUTHORITY_RECOVERY_ACCOUNT' })
+    expect(s.submit(eve, [{ relation: 'recovery_request', wrapKeyHex, attestation: attest(s.issuer, eve, 'acct:owner', 1_000) }], 1_000_000)).toMatchObject({ ok: false, code: 'AUTHORITY_RECOVERY_ACCOUNT' })
+    expect(s.submit(eve, [{ relation: 'recovery_request', wrapKeyHex, attestation: attest(s.issuer, device, 'acct:owner', 1_000) }])).toMatchObject({ ok: false, code: 'AUTHORITY_RECOVERY_ACCOUNT' })
+    expect([...s.regs().recoveryRequests.keys()]).toEqual([device.publicKeyHex])
+    // A device the log knows as the account (its attested join) asks without carrying the sign-in again
+    const laptop = createLogIdentity()
+    expect(s.join(laptop, 'acct:owner', 1_000, 1_000).ok).toBe(true)
+    expect(s.request(laptop, 1_000, null).ok).toBe(true)
+  })
+
+  it('without an account, refuses new requests when full instead of evicting, and never drops one holding a share', async () => {
+    const s = setup()
+    const owner = createLogIdentity()
+    // An owner device with no account sets guardians: anyone may ask
+    expect(s.submit(s.owner, [{ relation: 'admit', principalHex: owner.publicKeyHex, role: 'owner' }]).ok).toBe(true)
+    const config = await createGuardians({ logId: LOG, guardians: [{ publicKeyHex: guardianKeys[0]!.publicKeyHex, wrapPublicKey: guardianKeys[0]!.wrapPublicKey }], threshold: 1, role: 'writer', delayMs: 0 })
+    expect(s.submit(owner, [{ relation: 'guardians', guardians: config }]).ok).toBe(true)
+    expect(s.regs().guardians!.accountId).toBe(undefined)
+    const ask = (d: LogPrincipalIdentity, t: number) => s.submit(d, [{ relation: 'recovery_request', wrapKeyHex: Buffer.from(d.wrapPublicKey).toString('hex') }], t)
+    const real = spare[0]!
+    expect(ask(real, 1_000).ok).toBe(true)
+    expect(s.submit(guardianKeys[0]!, [{ relation: 'recovery_share', principalHex: real.publicKeyHex, sealedShare: config.guardians[0]!.sealedShare }], 1_000).ok).toBe(true)
+    const flood = Array.from({ length: MAX_RECOVERY_REQUESTS }, () => createLogIdentity())
+    for (const d of flood.slice(0, MAX_RECOVERY_REQUESTS - 1)) expect(ask(d, 1_000).ok).toBe(true)
+    // Full: one request per device, and the next one is refused, never an eviction
+    expect(ask(flood.at(-1)!, 2_000)).toMatchObject({ ok: false, code: 'AUTHORITY_RECOVERY_REQUESTS_FULL' })
+    expect(s.regs().recoveryRequests.size).toBe(MAX_RECOVERY_REQUESTS)
+    expect(ask(real, 2_000).ok).toBe(true) // a retry of a pending request is no new one
+    // Requests no guardian answered lapse a while after their ready time; the answered one stays
+    const later = 1_000 + RECOVERY_REQUEST_TTL_MS + 1
+    expect(ask(flood.at(-1)!, later).ok).toBe(true)
+    expect(s.regs().recoveryRequests.size).toBe(2)
+    expect(s.regs().recoveryRequests.has(real.publicKeyHex)).toBe(true)
   })
 
   it('recovers at most the setter\'s role, and an admin role is quorum governance', async () => {

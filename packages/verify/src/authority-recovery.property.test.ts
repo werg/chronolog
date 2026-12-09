@@ -13,6 +13,7 @@ import {
   evaluateAuthority,
   openRecoveryShare,
   replayAuthority,
+  signJoinAttestation,
   type AuthorityAssertion,
   type AuthorityGenesis,
   type AuthorityRole,
@@ -26,6 +27,7 @@ const RANK: Record<AuthorityRole, number> = { reader: 0, writer: 1, 'key-courier
 // Keys are slow to make: one pool for every run
 const owner = createLogIdentity({ accountId: 'acct:owner' })
 const stranger = createLogIdentity()
+const issuer = createLogIdentity()
 const guardianKeys = Array.from({ length: 4 }, () => createLogIdentity())
 const devices = Array.from({ length: 2 }, () => createLogIdentity())
 const hex = (b: Uint8Array) => Buffer.from(b).toString('hex')
@@ -58,7 +60,7 @@ async function guardianSets(): Promise<{ readonly config: LogGuardiansConfig; re
 
 type Step =
   | { readonly kind: 'tick'; readonly dt: number }
-  | { readonly kind: 'request'; readonly device: number }
+  | { readonly kind: 'request'; readonly device: number; readonly signIn: 'acct:owner' | 'acct:eve' | null }
   | { readonly kind: 'share'; readonly guardian: number; readonly device: number }
   | { readonly kind: 'cancel'; readonly by: 'owner' | 'device' | 'stranger'; readonly device: number }
   | { readonly kind: 'replace'; readonly set: number | null }
@@ -68,7 +70,7 @@ type Step =
 const device = fc.constantFrom(0, 0, 0, 1)
 const step: fc.Arbitrary<Step> = fc.oneof(
   { arbitrary: fc.record({ kind: fc.constant('tick' as const), dt: fc.constantFrom(0, 400, 1_200) }), weight: 2 },
-  { arbitrary: fc.record({ kind: fc.constant('request' as const), device }), weight: 2 },
+  { arbitrary: fc.record({ kind: fc.constant('request' as const), device, signIn: fc.constantFrom('acct:owner' as const, 'acct:owner' as const, 'acct:eve' as const, null) }), weight: 2 },
   { arbitrary: fc.record({ kind: fc.constant('share' as const), guardian: fc.constantFrom(0, 1, 2, 0, 1, 2, 3, 4), device }), weight: 5 },
   { arbitrary: fc.record({ kind: fc.constant('cancel' as const), by: fc.constantFrom('owner' as const, 'device' as const, 'stranger' as const), device }), weight: 1 },
   { arbitrary: fc.record({ kind: fc.constant('replace' as const), set: fc.option(fc.nat({ max: 2 }), { nil: null, freq: 4 }) }), weight: 1 },
@@ -76,7 +78,8 @@ const step: fc.Arbitrary<Step> = fc.oneof(
 )
 
 /**
- * Layer 3: guardian recovery against a reference model. Under random requests, shares (from current,
+ * Layer 3: guardian recovery against a reference model. Under random requests (signed in as the
+ * guardians' account, another account, or none, with and without an account on the guardians), shares (from current,
  * removed and non-guardians), cancels, guardian replacements, time steps and recover attempts signed
  * by the current or a retired keyring (whose secret colluding guardians hold), the authority recovers
  * a device exactly when its uncancelled request holds shares of at least the threshold of the current
@@ -88,12 +91,13 @@ describe('guardian recovery (Layer 3)', () => {
   it('recovers exactly at threshold shares of the current set, after the delay, never after cancel or by a retired keyring', async () => {
     const sets = await guardianSets()
     const sealedShare = sets[0]!.config.guardians[0]!.sealedShare
-    const genesis: AuthorityGenesis = {
-      logId: LOG, creatorPublicKeyHex: owner.publicKeyHex, creatorAccountId: 'acct:owner',
-      admissionPreset: 'attestedAdmission', trustedIssuers: [], defaultSelfAdmitRole: 'reader', openRoles: [], maxAttestationSkewMs: 300_000,
-    }
     let recoveries = 0
-    fc.assert(fc.property(fc.array(step, { minLength: 8, maxLength: 24 }), steps => {
+    fc.assert(fc.property(fc.boolean(), fc.array(step, { minLength: 8, maxLength: 24 }), (withAccount, steps) => {
+      // With an account, the owner's guardians recover it: only a device signed in as it asks
+      const genesis: AuthorityGenesis = {
+        logId: LOG, creatorPublicKeyHex: owner.publicKeyHex, ...(withAccount ? { creatorAccountId: 'acct:owner' } : {}),
+        admissionPreset: 'attestedAdmission', trustedIssuers: [issuer.publicKeyHex], defaultSelfAdmitRole: 'reader', openRoles: [], maxAttestationSkewMs: 300_000,
+      }
       let regs = AuthorityRegisters.initial(genesis)
       const history: { fact: ReturnType<typeof createAuthorityFact>; timeMs: number }[] = []
       let t = 1_000
@@ -117,7 +121,7 @@ describe('guardian recovery (Layer 3)', () => {
       expect(submit(owner, [{ relation: 'guardians', guardians: sets[0]!.config }])).toBe('ok')
 
       // Every run starts with the first device asking
-      for (const s of [{ kind: 'request', device: 0 } as const, ...steps]) {
+      for (const s of [{ kind: 'request', device: 0, signIn: 'acct:owner' } as const, ...steps]) {
         const cfg = current === null ? null : sets[current]!.config
         switch (s.kind) {
           case 'tick':
@@ -125,8 +129,14 @@ describe('guardian recovery (Layer 3)', () => {
             break
           case 'request': {
             const d = devices[s.device]!
-            const got = submit(d, [{ relation: 'recovery_request', wrapKeyHex: hex(d.wrapPublicKey) }])
+            const attestation = s.signIn === null ? undefined : {
+              issuerHex: issuer.publicKeyHex, issuedAtMs: t, expiresAtMs: t + 60_000,
+              signatureHex: signJoinAttestation(issuer.signingSeed, { logId: LOG, deviceHex: d.publicKeyHex, accountId: s.signIn, issuedAtMs: t, expiresAtMs: t + 60_000 }),
+            }
+            const got = submit(d, [{ relation: 'recovery_request', wrapKeyHex: hex(d.wrapPublicKey), ...(attestation !== undefined ? { attestation } : {}) }])
             if (cfg === null) { expect(got).toBe('AUTHORITY_RECOVERY_NOT_SET'); break }
+            // A recovered device holds the setter's account, so the log knows it as that account
+            if (withAccount && s.signIn !== 'acct:owner' && !recovered.has(s.device)) { expect(got).toBe('AUTHORITY_RECOVERY_ACCOUNT'); break }
             expect(got).toBe('ok')
             if (!pending.has(s.device)) pending.set(s.device, { at: t, shares: new Set() })
             break

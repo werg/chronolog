@@ -1456,14 +1456,20 @@ export class LogApplicationSession {
 
   /**
    * Ask the log's guardians to recover its recovery role onto this device (which holds no keys yet,
-   * and need not be a member). Show `matchCode` to each guardian; once enough answered, call
-   * `completeRecovery`. Retrying keeps the pending request.
+   * and need not be a member). When the guardians recover an account (`guardians.accountId`), pass
+   * the page host's sign-in `attestation` of that account for this device (or join as it first).
+   * Show `matchCode` to each guardian; once enough answered, call `completeRecovery`. Retrying keeps
+   * the pending request; a full queue refuses (`AUTHORITY_RECOVERY_REQUESTS_FULL`).
    */
-  async requestRecovery(options: { readonly label?: string } = {}): Promise<{ readonly matchCode: string; readonly readyAtMs: number }> {
+  async requestRecovery(options: { readonly label?: string; readonly attestation?: JoinAttestation } = {}): Promise<{ readonly matchCode: string; readonly readyAtMs: number }> {
     await this.#boot()
-    await this.#authority([{ relation: 'recovery_request', wrapKeyHex: bytesToHex(this.identity.wrapPublicKey), ...(options.label !== undefined ? { label: options.label } : {}) }])
+    await this.#authority([{
+      relation: 'recovery_request', wrapKeyHex: bytesToHex(this.identity.wrapPublicKey),
+      ...(options.label !== undefined ? { label: options.label } : {}),
+      ...(options.attestation !== undefined ? { attestation: options.attestation } : {}),
+    }])
     const request = this.recoveryRequests().find(r => r.principalHex === this.publicKeyHex)
-    if (request === undefined) throw Object.assign(new Error('RECOVERY_REQUEST_DROPPED: the log holds too many pending requests'), { code: 'RECOVERY_REQUEST_DROPPED' })
+    if (request === undefined) throw Object.assign(new Error('AUTHORITY_RECOVERY_REQUEST_UNKNOWN'), { code: 'AUTHORITY_RECOVERY_REQUEST_UNKNOWN' })
     return { matchCode: request.matchCode, readyAtMs: request.readyAtMs }
   }
 
