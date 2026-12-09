@@ -99,6 +99,7 @@ import type { BytesStore, BytesStoreEntry } from '@chronolog/records'
 import {
   applyAuthorityFact,
   AUTHORITY_DOMAIN,
+  bindingProgramHash,
   type BindRegister,
   AuthorityRegisters,
   createAuthorityFact,
@@ -5372,6 +5373,9 @@ export interface CandidateState {
   query(topic: string, input: unknown): Promise<unknown>
 }
 
+/** A program a candidate runs a topic under instead of its binding's (`LogSession.openCandidate`). */
+export type CandidateProgram = Pick<BindRegister, 'module' | 'exportName' | 'imports' | 'builtins' | 'config'>
+
 /** An isolated candidate of one domain (`LogSession.openCandidate`): its base state, and what writes do to it. */
 export interface DomainCandidate extends CandidateState {
   readonly domain: string
@@ -7895,12 +7899,24 @@ export class LogSession {
    * same engine and programs as the log; nothing is stored, sent or shown to the live engine. The
    * base stays as it was when the candidate opened, whatever the log does meanwhile.
    */
-  async openCandidate(domain: string): Promise<DomainCandidate> {
+  async openCandidate(domain: string, options: { readonly programs?: Readonly<Record<string, CandidateProgram>> } = {}): Promise<DomainCandidate> {
     const spec = this.#domainSpecs.get(domain)
     if (!spec) throw new Error(`SESSION_UNKNOWN_DOMAIN:${domain}`)
     // The candidate starts from the live engine with the log's current bindings
     await this.#syncBindings(this.#engines.get(domain)!, domain, Number.MAX_SAFE_INTEGER)
     const base = this.#engines.get(domain)!.clone()
+    // Topics the caller runs under another program in this candidate only (their state as it is)
+    for (const [topic, p] of Object.entries(options.programs ?? {})) {
+      if (this.domainOfTopic(topic) !== domain) throw new Error(`UNKNOWN_TOPIC:${topic}`)
+      if (this.#modulePrograms === null) throw new Error('SESSION_NO_MODULE_PROGRAMS')
+      const binding: BindRegister = {
+        topic, domain, module: p.module, exportName: p.exportName, imports: p.imports, builtins: p.builtins, initialState: null,
+        ...(p.config !== undefined ? { config: p.config } : {}), programHash: bindingProgramHash(p),
+      }
+      const program = await this.#programFor(binding)
+      if (!base.hasProgram(program.hash)) base.registerProgram(program)
+      base.rebind(topic, program.hash)
+    }
     const view = (engine: DomainFoldEngine): CandidateState => ({
       topicState: topic => engine.getTopicState(topic),
       topicLastOp: topic => engine.getTopicLastOp(topic),

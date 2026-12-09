@@ -284,6 +284,25 @@ describe('SQL branches of a page log', () => {
     await b.close()
   }, 180_000)
 
+  it('drafts on a topic whose program is composed over chronolog/sql, through the module it imports', async () => {
+    const { a, b, rows } = await sqlLog()
+    // The topic's own program takes no raw SQL; it composes chronolog/sql
+    const guarded = 'import sql from "chronolog/sql"; export default { ...sql, reduce(state, tx, ctx) { return tx.payload?.command === "exec" ? { ok: false, code: "no_raw_sql" } : sql.reduce(state, tx, ctx) } }'
+    const imports = a.session.authority!.latest().registers.bindings.get('db')!.imports
+    const module = `cas:sha256-${await a.cas.put(new TextEncoder().encode(guarded), [], 'public')}`
+    await a.bindTopic({ topic: 'db', module, imports: { ...imports, 'app/guarded': module } })
+    await a.sync()
+    const branch = await a.forkSql('db')
+    await branch.exec("UPDATE stock SET qty = 7 WHERE id = 'one'")
+    expect((await branch.query('SELECT qty FROM stock WHERE id = ?', ['one'])).rows).toEqual([[7]])
+    expect((await branch.toProposal()).diff.tables[0]!.updated).toHaveLength(1)
+    // Applying it is the topic's own program's call
+    expect(await (await branch.merge()).finalized()).toMatchObject({ outcome: 'rejected', rejectionCode: 'no_raw_sql' })
+    expect(await rows(a)).toEqual([['one', 1], ['two', 2]])
+    await a.close()
+    await b.close()
+  }, 180_000)
+
   it('works the same from a client of the owner (a page talking to its worker)', async () => {
     const { serveLogApplication, connectLogApplication } = await import('./log-owner.js')
     const { a, b, rows, dbRoot } = await sqlLog()

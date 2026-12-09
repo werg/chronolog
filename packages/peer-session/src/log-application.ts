@@ -993,7 +993,18 @@ export class LogApplicationSession {
     if (this.#closed) throw new Error('SESSION_CLOSED')
     const domain = this.session.domainOfTopic(topic)
     if (domain === undefined) throw new Error(`UNKNOWN_TOPIC:${topic}`)
-    const candidate = await this.session.openCandidate(domain)
+    // Statements run as `chronolog/sql`'s `exec` on the topic's database: through the topic's own
+    // program when it is that module, else through the version of it the topic's binding imports
+    // (a program composed over it, such as a reviewed-SQL wrapper), with the binding's config
+    const binding = this.session.authority?.latest().registers.bindings.get(topic)
+    const sql = binding?.imports['chronolog/sql']
+    if (binding === undefined || sql === undefined) {
+      throw Object.assign(new Error(`SQL_BRANCH_UNSUPPORTED:${topic}`), { code: 'SQL_BRANCH_UNSUPPORTED' })
+    }
+    const own = binding.module === sql && binding.exportName === 'default'
+    const candidate = await this.session.openCandidate(domain, own ? {} : {
+      programs: { [topic]: { module: sql, exportName: 'default', imports: binding.imports, builtins: binding.builtins, config: binding.config } },
+    })
     return openLogSqlBranch({ topic, candidate, cas: this.cas, session: { submit: submission => this.submit(submission) } })
   }
 
