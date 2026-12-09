@@ -1818,7 +1818,9 @@ export class LogService {
    * new key lockboxes): a `$log`
    * signal from the service, which no participant can send (their topics start with a letter or
    * digit). It is not kept in the ring, so it never displaces participants' signals; a listener
-   * that misses one syncs when its stream reconnects.
+   * that misses one syncs when its stream reconnects. It carries the log's settlement mark
+   * (`logSettlementMark`): the ring's cursor does not move for it, so a public pull names the mark
+   * to get a page made after the notice from a cache in front of the service.
    */
   #noticeAppended(): void {
     if (this.#appended.size === 0) return
@@ -1827,8 +1829,10 @@ export class LogService {
     if (this.signalListener === null) return
     for (const logId of logs) {
       const ring = this.#ring(logId)
+      const log = this.#logs.get(logId)
+      const payload = log === undefined ? null : { mark: logSettlementMark(log) }
       try {
-        this.signalListener(logId, { seq: ring.seq, from: this.identity.publicKeyHex, to: null, topic: LOG_CHANGED_SIGNAL, payload: null, sentAtMs: this.#now() })
+        this.signalListener(logId, { seq: ring.seq, from: this.identity.publicKeyHex, to: null, topic: LOG_CHANGED_SIGNAL, payload, sentAtMs: this.#now() })
       } catch {
         // A host's push failure is its own
       }
@@ -3832,6 +3836,8 @@ export class LogService {
         log.chain = sequencerChainOf(log.genesis, takeovers, { nowMs: this.#now() })
         log.takeovers = takeovers
         this.#saveMeta(log)
+        // Pulls now answer the new takeovers: listeners hear it (the settlement mark counts takeovers)
+        this.#appended.add(logId)
       }
       return { epoch: log.chain.epoch, sequencerHex: log.chain.sequencerHex }
     })
@@ -4191,6 +4197,8 @@ export class LogService {
       log.authorityClaim = this.#authorityClaim(log, takeover.statement, log.authorityRoot)
       this.#saveAuthority(log)
       this.#saveMeta(log)
+      // Its listeners pull the log from this sequencer now
+      this.#appended.add(logId)
       this.#del(LogStoreKeys.staging(logId))
       await this.#retain(logId, params.roots)
       this.#tick(log)
@@ -6155,6 +6163,17 @@ interface PendingOutboxItem {
 /** A settled command as `LogSession.settledCommands` reads it. */
 /** The topic of the service's notice that a log settled new facts (see `LogService.signalListener`). */
 export const LOG_CHANGED_SIGNAL = '$log'
+
+/**
+ * A log's settlement mark: its sequencer epoch count and the sum of its domains' statement heights.
+ * Every settled statement raises it, it survives a restart (both are stored), and every listener
+ * of one notice hears the same mark.
+ */
+function logSettlementMark(log: HostLogState): string {
+  let heights = 0
+  for (const dom of log.domains.values()) heights += dom.tip?.height ?? 0
+  return `${log.takeovers.length}-${heights}`
+}
 
 export interface SettledCommand {
   readonly domain: string

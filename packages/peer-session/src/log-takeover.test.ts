@@ -12,6 +12,7 @@ import {
   openLogServiceHost,
 } from './log-service.js'
 import {
+  LOG_CHANGED_SIGNAL,
   LogService,
   LogSession,
   activateForeignImport,
@@ -384,9 +385,16 @@ describe('sequencer takeover', () => {
     const forged = await createTakeover({ transfer: anchor, successorHex: createLogIdentity().publicKeyHex, signers: [createLogIdentity(), createLogIdentity()], timeMs: now() })
     await expect(a.noteTakeovers(source.logId, [forged])).rejects.toThrow(/too few governed signers/u)
 
+    // Its listeners hear of the takeover (pulls answer it now) with a settlement mark they have not heard
+    const marks: unknown[] = []
+    a.signalListener = (_logId, signal) => { if (signal.topic === LOG_CHANGED_SIGNAL) marks.push((signal.payload as { mark?: unknown } | null)?.mark) }
     expect(await a.noteTakeovers(source.logId, [takeover])).toEqual({ epoch: 2, sequencerHex: b.identity.publicKeyHex })
+    expect(marks).toHaveLength(1)
+    expect(marks[0]).toMatch(/^1-[0-9]+$/u)
     // Learning it again changes nothing; a chain that drops it is refused
     expect((await a.noteTakeovers(source.logId, [takeover])).epoch).toBe(2)
+    expect(marks).toHaveLength(1)
+    a.signalListener = null
     await expect(a.noteTakeovers(source.logId, [])).rejects.toThrow(/TAKEOVERS_DIVERGE/u)
 
     const stale = memberSession(a, source, member)

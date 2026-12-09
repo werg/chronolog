@@ -8,6 +8,7 @@ import type { BytesStore, BytesStoreEntry } from '@chronolog/records'
 import { verifyEnvelopeOuter, verifySignedFact, type EncryptedFactEnvelope, type SignedFact } from '@chronolog/kernel'
 import { acceptMLDSA65Receipts, collectMLDSA65Receipts } from '@chronolog/protocol/primitives'
 import {
+  LOG_CHANGED_SIGNAL,
   LOG_SERVICE_METHODS,
   LogService,
   type LogPrincipalIdentity,
@@ -434,8 +435,9 @@ export const PULL_CACHE_TAIL_SECONDS = 30
  * A public domain's pull as a GET (`<prefix>/pullAfter?a=<wire args>&s=<notice>`), which caches in
  * front of the service (an edge cache, the browser's) may keep: a page with more after it holds only
  * settled entries, kept `PULL_CACHE_SETTLED_SECONDS`; the last page is kept `PULL_CACHE_TAIL_SECONDS`
- * only when the pull names the notice it follows (`s`, the client's last signal), so a pull after a
- * notice gets a page made after it. A withdrawn entry's body may stay in such a cache that long.
+ * only when the pull names the notice it follows (`s`: the client's last signal and the settlement
+ * mark of the last `$log` notice it heard), so a pull after a notice gets a page made after it. A
+ * withdrawn entry's body may stay in such a cache that long.
  * A signed (non-public) pull is a POST.
  */
 async function pullByGet(host: { call(method: LogServiceMethod, args: readonly unknown[]): Promise<unknown> }, url: URL): Promise<Response> {
@@ -490,12 +492,20 @@ export function connectLogService(
   const base = baseUrl.replace(/\/$/u, '')
   const doFetch = options?.fetch ?? ((input: string, init: RequestInit) => fetch(input, init))
   const timeoutMs = options?.timeoutMs ?? 60_000
-  // The last notice this connection heard (signal ring and cursor) and how many writes it sent: a
-  // public pull names both, so a cache in front of the service answers it with a page made after them
+  // The last notice this connection heard (signal ring and cursor, and the settlement mark of the
+  // last `$log` notice, which does not move the cursor) and how many writes it sent: a public pull
+  // names them, so a cache in front of the service answers it with a page made after them
   let notice: string | null = null
+  let mark = '0'
   let writes = 0
-  const heard = (frame: { readonly ring?: unknown; readonly cursor?: unknown } | undefined) => {
-    if (typeof frame?.ring === 'string' && typeof frame.cursor === 'number') notice = `${frame.ring}.${frame.cursor}`
+  const heard = (frame: { readonly ring?: unknown; readonly cursor?: unknown; readonly signals?: unknown } | undefined) => {
+    if (Array.isArray(frame?.signals)) {
+      for (const s of frame.signals as readonly { readonly topic?: unknown; readonly payload?: { readonly mark?: unknown } | null }[]) {
+        const m = s?.topic === LOG_CHANGED_SIGNAL ? s.payload?.mark : undefined
+        if (typeof m === 'string' && /^[0-9]{1,15}-[0-9]{1,15}$/u.test(m)) mark = m
+      }
+    }
+    if (typeof frame?.ring === 'string' && typeof frame.cursor === 'number') notice = `${frame.ring}.${frame.cursor}.${mark}`
   }
   const call = async (method: LogServiceMethod, args: readonly unknown[]): Promise<unknown> => {
     let trimmed = args.length

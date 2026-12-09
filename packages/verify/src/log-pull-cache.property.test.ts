@@ -1,0 +1,149 @@
+/**
+ * Layer 3: public pulls by GET (`pullByGet`) may be kept by a cache in front of the service (a
+ * page's router keeps them by URL while they say `public`). A client that heard every notice the
+ * service pushed, `$log` notices of newly settled facts included, must get every settled entry
+ * from such a cache: a pull names the last notice it heard, and the next notice changes that name.
+ * Whatever the interleaving of settlements (application facts, authority facts admitting devices,
+ * withdrawals that drop settled bodies), participants' signals and pulls of either domain from any
+ * position, a pull through the cache answers what the service itself answers, and each `$log`
+ * notice names a settlement mark no earlier notice named.
+ */
+import { describe, expect, it } from 'vitest'
+import fc from 'fast-check'
+import { MemoryBytesStore } from '@chronolog/records'
+import { signFact } from '@chronolog/kernel'
+import { createAuthorityFact, createLog, createLogIdentity } from '@chronolog/peer-session'
+import { connectLogService, createLogServiceHandler, encodeLogWire, LOG_CHANGED_SIGNAL, openLogServiceHost, type RelayedSignal } from '@chronolog/peer-session/log-service'
+
+type Domain = 'app' | 'authority'
+type Step =
+  | { readonly kind: 'settle'; readonly n: number }
+  | { readonly kind: 'admit' }
+  | { readonly kind: 'withdraw'; readonly pick: number }
+  | { readonly kind: 'signal' }
+  | { readonly kind: 'pull'; readonly domain: Domain; readonly from: number }
+
+const step: fc.Arbitrary<Step> = fc.oneof(
+  fc.record({ kind: fc.constant('settle' as const), n: fc.integer({ min: 1, max: 2 }) }),
+  fc.record({ kind: fc.constant('admit' as const) }),
+  fc.record({ kind: fc.constant('withdraw' as const), pick: fc.nat() }),
+  fc.record({ kind: fc.constant('signal' as const) }),
+  fc.record({ kind: fc.constant('pull' as const), domain: fc.constantFrom<Domain>('app', 'authority'), from: fc.integer({ min: 0, max: 8 }) }),
+)
+
+/** What a pull answers that a reader acts on: each entry with whether it still has its body, and the tips. */
+function answer(page: { readonly entries: readonly { readonly factId: string; readonly publicFact?: unknown }[]; readonly nextPosition: number; readonly tipHeight: number; readonly authorityRoot: string }) {
+  return { entries: page.entries.map(e => [e.factId, e.publicFact !== undefined]), nextPosition: page.nextPosition, tipHeight: page.tipHeight, authorityRoot: page.authorityRoot }
+}
+
+/** A pushed signal stream as a page host relays it: each frame the service's `signalListener` reports. */
+function pushedStreams(): { readonly Socket: new (url: string) => WebSocket; push(frame: unknown): void } {
+  const sockets = new Set<{ push(frame: unknown): void }>()
+  class Socket {
+    readonly #listeners = new Map<string, ((event: { data?: unknown }) => void)[]>()
+    constructor() {
+      sockets.add(this)
+      queueMicrotask(() => this.#emit('open', {}))
+    }
+    addEventListener(type: string, fn: (event: { data?: unknown }) => void): void {
+      this.#listeners.set(type, [...(this.#listeners.get(type) ?? []), fn])
+    }
+    send(): void {
+      this.push({ ring: 'ring', cursor: 0, signals: [] })
+    }
+    close(): void {
+      sockets.delete(this)
+      this.#emit('close', {})
+    }
+    push(frame: unknown): void {
+      this.#emit('message', { data: encodeLogWire(frame) })
+    }
+    #emit(type: string, event: { data?: unknown }): void {
+      for (const fn of this.#listeners.get(type) ?? []) fn(event)
+    }
+  }
+  return { Socket: Socket as unknown as new (url: string) => WebSocket, push: frame => { for (const s of sockets) s.push(frame) } }
+}
+
+describe('Layer 3: cached public pulls after notices', () => {
+  it('a pull through a URL-keyed cache answers what the service answers after every notice the client heard', async () => {
+    await fc.assert(
+      fc.asyncProperty(fc.array(step, { minLength: 1, maxLength: 14 }), async steps => {
+        const host = openLogServiceHost({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+        const service = host.service
+        const owner = createLogIdentity()
+        const genesis = await createLog(service, {
+          creator: owner,
+          domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['t'], order: 'arrival' }],
+        })
+        const logId = genesis.logId
+        let n = 0
+        const settled: string[] = []
+        const authority = async (assertion: Parameters<typeof createAuthorityFact>[0]['assertions'][number]) => {
+          const res = await service.submitAuthorityFact(logId, createAuthorityFact({ logId, author: owner, authorTimeMs: 1_000_000 + n++, assertions: [assertion] }))
+          expect(res.ok).toBe(true)
+        }
+        const fact = () => signFact({ v: 1, author: owner.publicKey, authorTime: 1_000_000 + n++, target: { kind: 'log', logId }, label: 'public',
+          parts: [{ kind: 'command', topic: 't', command: 'c', input: { n } }] }, owner.signingSeed)
+        const handler = createLogServiceHandler(host, { prefix: '/log' })
+        const cache = new Map<string, Response>()
+        const streams = pushedStreams()
+        const marks: string[] = []
+        let ringSeq = 0
+        service.signalListener = (_logId, signal: RelayedSignal) => {
+          if (signal.topic === LOG_CHANGED_SIGNAL) marks.push(String((signal.payload as { mark?: unknown } | null)?.mark))
+          streams.push({ ring: 'ring', cursor: signal.seq, signals: [signal] })
+        }
+        const api = connectLogService('https://svc.test/log', {
+          pullByGet: true,
+          webSocket: streams.Socket,
+          fetch: async (url, init) => {
+            const kept = (init.method ?? 'GET') === 'GET' ? cache.get(url) : undefined
+            if (kept !== undefined) return kept.clone()
+            const res = (await handler(new Request(url, init)))!
+            if (/\bpublic\b/u.test(res.headers.get('cache-control') ?? '')) cache.set(url, res.clone())
+            return res
+          },
+        })
+        const stop = new AbortController()
+        const watching = api.watchSignals!({} as never, () => {}, stop.signal)
+        try {
+          // The stream is open (its first frame heard) before anything settles
+          await new Promise(resolve => setTimeout(resolve, 0))
+          for (const s of steps) {
+            if (s.kind === 'settle') {
+              for (let i = 0; i < s.n; i++) {
+                const res = await service.submitEntry(logId, { domain: 'app', publicFact: fact() })
+                expect(res.ok).toBe(true)
+              }
+              settled.splice(0, settled.length, ...(await service.pullAfter(logId, 'app', 0)).entries.map(e => e.factId))
+            } else if (s.kind === 'admit') {
+              await authority({ relation: 'admit', principalHex: createLogIdentity().publicKeyHex, role: 'reader' })
+            } else if (s.kind === 'withdraw') {
+              // The service drops the withdrawn body: a pull's answer changes with the authority statement
+              if (settled.length > 0) await authority({ relation: 'withdraw', factIds: [settled[s.pick % settled.length]!] })
+            } else if (s.kind === 'signal') {
+              // A participant's signal moves the ring's cursor
+              ringSeq += 1
+              streams.push({ ring: 'ring', cursor: ringSeq, signals: [] })
+            } else {
+              const cached = await api.pullAfter(logId, s.domain, s.from)
+              const fresh = await service.pullAfter(logId, s.domain, s.from)
+              expect(answer(cached)).toEqual(answer(fresh))
+            }
+          }
+          // Every notice names a mark no earlier notice named
+          expect(new Set(marks).size).toBe(marks.length)
+        } finally {
+          stop.abort()
+          await watching
+        }
+      }),
+      { numRuns: 25, examples: [
+        [[{ kind: 'settle', n: 1 }, { kind: 'pull', domain: 'app', from: 0 }, { kind: 'settle', n: 1 }, { kind: 'pull', domain: 'app', from: 0 }]],
+        [[{ kind: 'settle', n: 2 }, { kind: 'pull', domain: 'app', from: 0 }, { kind: 'withdraw', pick: 0 }, { kind: 'pull', domain: 'app', from: 0 }]],
+        [[{ kind: 'pull', domain: 'authority', from: 0 }, { kind: 'admit' }, { kind: 'pull', domain: 'authority', from: 0 }]],
+      ] },
+    )
+  }, 120_000)
+})

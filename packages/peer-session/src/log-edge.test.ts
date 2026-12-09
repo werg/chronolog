@@ -83,6 +83,68 @@ describe('edge checks', () => {
     const signed = encodeURIComponent(encodeLogWire([logId, 'app', 0, { reader: { body: {} } }]))
     expect((await handler(new Request(`https://svc.test/log/pullAfter?a=${signed}`)))!.status).toBe(400)
   })
+
+  it('a pull after a notice of newly settled facts misses a cache that kept the page before it', async () => {
+    const { host, service, logId, fact } = await openLog()
+    expect((await service.submitEntry(logId, { domain: 'app', publicFact: fact() })).ok).toBe(true)
+    const handler = createLogServiceHandler(host, { prefix: '/log' })
+    // A cache in front of the service, as a page's router keeps public pulls: by URL, while public
+    const cache = new Map<string, Response>()
+    const fetchThroughCache = async (url: string, init: RequestInit): Promise<Response> => {
+      const kept = (init.method ?? 'GET') === 'GET' ? cache.get(url) : undefined
+      if (kept !== undefined) return kept.clone()
+      const res = (await handler(new Request(url, init)))!
+      if (/\bpublic\b/u.test(res.headers.get('cache-control') ?? '')) cache.set(url, res.clone())
+      return res
+    }
+    // The service's pushed stream, as a page host relays it: participants' signals and its `$log` notices
+    const sockets = new Set<FakeSocket>()
+    class FakeSocket {
+      readonly #listeners = new Map<string, ((event: { data?: unknown }) => void)[]>()
+      constructor() {
+        sockets.add(this)
+        queueMicrotask(() => this.#emit('open', {}))
+      }
+      addEventListener(type: string, fn: (event: { data?: unknown }) => void): void {
+        this.#listeners.set(type, [...(this.#listeners.get(type) ?? []), fn])
+      }
+      send(): void {
+        this.push({ ring: 'ring', cursor: 0, signals: [] })
+      }
+      close(): void {
+        sockets.delete(this)
+        this.#emit('close', {})
+      }
+      push(frame: unknown): void {
+        this.#emit('message', { data: encodeLogWire(frame) })
+      }
+      #emit(type: string, event: { data?: unknown }): void {
+        for (const fn of this.#listeners.get(type) ?? []) fn(event)
+      }
+    }
+    service.signalListener = (_logId, signal) => {
+      for (const socket of sockets) socket.push({ ring: 'ring', cursor: signal.seq, signals: [signal] })
+    }
+    const api = connectLogService('https://svc.test/log', {
+      pullByGet: true,
+      fetch: fetchThroughCache,
+      webSocket: FakeSocket as unknown as new (url: string) => WebSocket,
+    })
+    const stop = new AbortController()
+    const watching = api.watchSignals!({} as never, () => {}, stop.signal)
+    // A fact settles: the stream hears the notice, and the pull after it is kept
+    expect((await service.submitEntry(logId, { domain: 'app', publicFact: fact() })).ok).toBe(true)
+    const first = await api.pullAfter(logId, 'app', 1)
+    expect(first.entries).toHaveLength(1)
+    expect(cache.size).toBe(1)
+    // Another settles: its notice leaves the ring's cursor where it was, and names a new mark
+    expect((await service.submitEntry(logId, { domain: 'app', publicFact: fact() })).ok).toBe(true)
+    const after = await api.pullAfter(logId, 'app', 1)
+    expect(after.entries).toHaveLength(2)
+    expect(cache.size).toBe(2)
+    stop.abort()
+    await watching
+  })
 })
 
 describe('wire', () => {
