@@ -58,7 +58,7 @@ jobs:
 
   verify:
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@v6
         with:
@@ -73,7 +73,9 @@ jobs:
       - run: pnpm docs:check
       - run: pnpm bench:check
       - run: pnpm verify:formal --skip-crypto --skip-lean --json artifacts/formal-js-summary.json
-      - run: pnpm test:coverage --no-file-parallelism
+      # fast-js runs the same suite with its real deadlines. Coverage instrumentation
+      # slows CPU-bound suites several-fold, so this pass measures coverage only.
+      - run: pnpm test:coverage --no-file-parallelism --testTimeout=900000 --hookTimeout=900000
       - run: pnpm build
       - name: Install pinned Rust toolchain and fetch protocol crates
         shell: bash
