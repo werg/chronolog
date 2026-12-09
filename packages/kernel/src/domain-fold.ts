@@ -64,6 +64,11 @@ export interface DomainFoldContext {
   readonly factId: string
   /** Semantic invocation identity independent of hedged signatures and optional evidence parts. */
   readonly intentId: string
+  /**
+   * The request this command belongs to: the fact's signed `commandId`, else its `intentId`.
+   * Retries of one request share it (programs' `tx.operationId` and effect identity).
+   */
+  readonly commandId: string
   readonly effectiveTimeMs: number
   /** The domain the command folds in, and its label. */
   readonly domain: string
@@ -574,6 +579,7 @@ export class DomainFoldEngine {
           authorHex,
           factId,
           intentId,
+          commandId: fact.commandId ?? intentId,
           effectiveTimeMs,
           domain: this.domain,
           label: this.label,

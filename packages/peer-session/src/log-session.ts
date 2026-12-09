@@ -7444,6 +7444,8 @@ export class LogSession {
     readonly overrideNoticeTags?: readonly string[]
     /** More commands of the same domain in the same fact (one atomic write). */
     readonly more?: readonly { readonly topic: string; readonly command: string; readonly input: unknown }[]
+    /** The request's command id (`COMMAND_ID_RE`), signed into the fact: a retry of it keeps it. */
+    readonly commandId?: string
   }): Promise<{
     readonly fact: SignedFact
     readonly factId: string
@@ -7482,6 +7484,7 @@ export class LogSession {
         ],
         ...(params.crossLinks !== undefined ? { crossLinks: params.crossLinks } : {}),
         nonce: globalThis.crypto.getRandomValues(new Uint8Array(12)),
+        ...(params.commandId !== undefined ? { commandId: params.commandId } : {}),
       },
       this.identity.signingSeed,
     )

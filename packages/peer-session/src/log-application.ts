@@ -8,7 +8,7 @@
 import type { QuickJsSandboxOptions, ReducerSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, type BytesStore } from '@chronolog/records'
 import type { CommandOutcomeRecord } from '@chronolog/kernel'
-import { computeIntentId } from '@chronolog/kernel'
+import { COMMAND_ID_RE, computeIntentId } from '@chronolog/kernel'
 import { bytesToHex, hexToBytes, utf8 } from '@chronolog/canonical'
 import { importSigningPrivateKey, LOG_CAPABILITIES } from '@chronolog/protocol'
 import { decryptEpochPayload, encryptEpochPayload } from '@chronolog/crypto'
@@ -197,8 +197,10 @@ export interface LogSimulation {
 export interface LogSubmission {
   readonly updates: readonly LogTopicUpdate[]
   /**
-   * The caller's stable id for this write: submitting the same id again (after a reload, a lost
-   * reply) returns the write already made instead of making another.
+   * The caller's stable id for this write (`COMMAND_ID_RE`): submitting the same id again (after a
+   * reload, a lost reply) returns the write already made instead of making another. It is signed
+   * into the write as its command id, so programs see it as `tx.operationId` and a retry signed
+   * elsewhere (another device of the author) is the same request to them.
    */
   readonly operationId?: string
   readonly authorTimeMs?: number
@@ -436,7 +438,6 @@ function concatParts(parts: readonly Uint8Array[]): Uint8Array {
   return out
 }
 
-const OPERATION_ID = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/u
 const FACT_ID = /^[0-9a-f]{64}$/u
 
 /** A content mirror over the log service's public content (`getContent`): ciphertext for private content. */
@@ -755,7 +756,7 @@ export class LogApplicationSession {
     if (this.#closed) throw new Error('SESSION_CLOSED')
     const operationId = submission.operationId
     if (operationId !== undefined) {
-      if (!OPERATION_ID.test(operationId)) throw Object.assign(new Error('OPERATION_ID_INVALID'), { code: 'OPERATION_ID_INVALID' })
+      if (!COMMAND_ID_RE.test(operationId)) throw Object.assign(new Error('OPERATION_ID_INVALID'), { code: 'OPERATION_ID_INVALID' })
       const existing = await this.operations.get(operationId)
       if (existing !== null) return existing
     }
@@ -796,6 +797,8 @@ export class LogApplicationSession {
       input: first.input,
       authorTimeMs,
       ...(rest.length > 0 ? { more: rest.map(u => ({ topic: u.topic, command: commandOf(u), input: u.input })) } : {}),
+      // The caller's operation id is the request's command id: programs see it as `tx.operationId`
+      ...(operationId !== undefined ? { commandId: operationId } : {}),
     })
     const record: StoredOperation = {
       domain,
@@ -807,8 +810,7 @@ export class LogApplicationSession {
     const id = operationId ?? authored.factId
     this.#operations.set(id, record)
     // Kept by the caller's operation id, by fact id and by intent id: what a program sees as the
-    // write (`tx.opId`, `tx.operationId`: the intent id) finds it again, as do writes made without
-    // an operation id
+    // write (`tx.opId`: the intent id) finds it again, as do writes made without an operation id
     const bytes = utf8(JSON.stringify(record))
     if (operationId !== undefined) await this.#store.put(this.#operationKey(operationId), bytes)
     await this.#store.put(this.#factOperationKey(authored.factId), bytes)
@@ -910,7 +912,7 @@ export class LogApplicationSession {
   readonly operations = {
     get: async (operationId: string): Promise<LogOperation | null> => {
       let record = this.#operations.get(operationId)
-      if (record === undefined && OPERATION_ID.test(operationId)) {
+      if (record === undefined && COMMAND_ID_RE.test(operationId)) {
         const raw = (await this.#store.get(this.#operationKey(operationId)))
           ?? (FACT_ID.test(operationId) ? await this.#store.get(this.#factOperationKey(operationId)) : null)
         if (raw !== null) {

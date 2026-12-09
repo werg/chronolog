@@ -81,11 +81,12 @@ export const stateMachineComponent = {
       if (rule.distinctFromCreator === true && tx.author === item.createdBy) {
         return { ok: false, code: 'workflow:separation_of_duties' };
       }
+      // Each role is a capability (`ctx.can`'s grammar): `administrator`, `writer`, `reader`, ...
       const roles = Array.isArray(rule.roles) && rule.roles.length > 0 ? rule.roles : ['writer'];
       const authorized = roles.some(role => {
-        if (role === 'administrator' || role === 'admin') return isAdmin;
+        if (role === 'administrator') return isAdmin;
         if (role === 'writer') return isWriter;
-        return ctx.can('scope:' + role, tx.author);
+        return typeof role === 'string' && ctx.can(role, tx.author);
       });
       if (!authorized) return { ok: false, code: 'workflow:role_required' };
 

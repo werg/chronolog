@@ -25,21 +25,45 @@ export const HOST_ATTESTATION_SKEW_MS = 120_000
 export const HOST_ATTESTATION_MAX_AGE_MS = 3_600_000
 
 /**
- * The one capability vocabulary of a log with Datalog authority (`LogAuthorityView.grants`): its
- * authority actions (`role_capability`), the role word each one implies, and `agent` (a member's
- * device signed in as an agent account). Reducers' `ctx.can`, SQL `chronolog_can()` and
- * `LogApplicationSession.can` all name one of these; any other name is a program error
- * (`capability:unknown`), never a silent no.
+ * Capabilities on a log with Datalog authority (the page log), whose roles are owner > admin >
+ * key-courier > writer > reader. Its authority actions (`role_capability`) are
+ * `LOG_AUTHORITY_ACTIONS`. Programs ask in the one capability grammar (reducers' `ctx.can`, SQL
+ * `chronolog_can()`), and on the page log each word means holding one of the actions
+ * `LOG_PROGRAM_CAPABILITIES` lists for it:
+ * - `reader`, `member`: `read` (every member);
+ * - `writer`: `write` (writers and up);
+ * - `publisher`: `bind`, which binds programs and publishes releases (admins and up);
+ * - `administrator`: `bind` or `admin`. Whoever may rebind a program can already do anything it
+ *   allows, so binders administer the application (admins and up); `admin` (the owner) governs
+ *   the log itself;
+ * - `agent`: a member's device signed in as an agent account.
+ * `guardian` and `scope:<name>` mean nothing on the page log. Asking for them, or for any other
+ * name, is a program error (`capability:unknown`), never a silent no.
  */
 export const LOG_AUTHORITY_ACTIONS: readonly string[] = Object.freeze(['admin', 'bind', 'admit', 'deliver_keys', 'write', 'read'])
-export const LOG_CAPABILITY_WORDS: Readonly<Record<string, readonly string[]>> = Object.freeze({
-  admin: Object.freeze(['administrator']),
-  // Whoever binds programs and publishes releases is a publisher (the `chronolog/source` module's word)
-  bind: Object.freeze(['publisher']),
-  write: Object.freeze(['writer']),
-  read: Object.freeze(['reader', 'member']),
+export const LOG_PROGRAM_CAPABILITIES: Readonly<Record<string, readonly string[]>> = Object.freeze({
+  reader: Object.freeze(['read']),
+  member: Object.freeze(['read']),
+  writer: Object.freeze(['write']),
+  publisher: Object.freeze(['bind']),
+  administrator: Object.freeze(['bind', 'admin']),
 })
-export const LOG_CAPABILITIES: ReadonlySet<string> = new Set([...LOG_AUTHORITY_ACTIONS, ...Object.values(LOG_CAPABILITY_WORDS).flat(), 'agent'])
+/** The names a program may ask on the page log: `LOG_PROGRAM_CAPABILITIES` and `agent`. */
+export const LOG_PROGRAM_CAPABILITY_NAMES: ReadonlySet<string> = new Set([...Object.keys(LOG_PROGRAM_CAPABILITIES), 'agent'])
+/** What a page-log session answers (`LogApplicationSession.can`): the authority actions and the program names. */
+export const LOG_CAPABILITIES: ReadonlySet<string> = new Set([...LOG_AUTHORITY_ACTIONS, ...LOG_PROGRAM_CAPABILITY_NAMES])
+
+/**
+ * Everything a principal holding the authority `actions` can (`LOG_CAPABILITIES`, in a fixed
+ * order): those actions and each program word one of them grants. `agent` is the caller's to add.
+ */
+export function logCapabilitiesOf(actions: readonly string[]): string[] {
+  const out = LOG_AUTHORITY_ACTIONS.filter(a => actions.includes(a))
+  for (const [word, grantedBy] of Object.entries(LOG_PROGRAM_CAPABILITIES)) {
+    if (grantedBy.some(a => actions.includes(a))) out.push(word)
+  }
+  return out
+}
 
 /**
  * Host passes: a `chronolog/host-attestation/v2` record with `grant: 'pass'`, `capabilities` and

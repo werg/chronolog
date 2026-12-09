@@ -65,7 +65,7 @@ describe('the application session over a log service', () => {
     expect(await rowsOf(b)).toEqual(['a1', 'admin-row'])
     await a.write('tasks', 'exec', { command: 'exec', arguments: { statements: [{ sql: "DELETE FROM tasks WHERE id = 'admin-row'", params: [] }] } })
 
-    // A write is found by its fact id too (what a program sees as tx.opId / tx.operationId)
+    // A write is found by its fact id too (what a program sees as tx.opId)
     const named = await a.write('tasks', 'exec', { command: 'exec', arguments: { statements: [{ sql: 'INSERT INTO tasks(id) VALUES (?)', params: ['a2'] }] } }, { operationId: 'named-write' })
     const factId = (await named.inspect()).opId
     // Submitted twice at once (a double click, two handlers): one write

@@ -4,7 +4,7 @@ import { componentProgram } from 'chronolog/reducer';
 function hasWriter(ctx, author) {
   const cfg = ctx.config && typeof ctx.config === 'object' ? ctx.config : {};
   if (cfg.allowPublicWrite === true) return true;
-  return ctx.can('writer', author) || ctx.can('write', author) || ctx.can('admin', author);
+  return ctx.can('writer', author);
 }
 
 /** Consumed continuation steps and fork descriptors a process remembers (the oldest are forgotten first). */
@@ -239,7 +239,7 @@ export const procComponent = {
 
     if (action === 'signal') {
       // A process is signalled by the device that spawned it, or an administrator
-      if (tx.author !== cur.owner && !ctx.can('admin', tx.author)) return { ok: false, code: 'proc:not_owner' };
+      if (tx.author !== cur.owner && !ctx.can('administrator', tx.author)) return { ok: false, code: 'proc:not_owner' };
       // An exited or killed process keeps its exit code
       if (cur.status === 'exited' || cur.status === 'killed') return { ok: false, code: 'proc:already_terminated' };
       const sig = typeof input.signal === 'string' ? input.signal : 'SIGTERM';

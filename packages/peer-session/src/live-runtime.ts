@@ -14,7 +14,7 @@ import {
   type EphemeralTopicSpec,
   type PersistenceTier,
 } from '@chronolog/kernel'
-import type { JsonValue } from '@chronolog/protocol'
+import { logCapabilitiesOf, type JsonValue } from '@chronolog/protocol'
 import type { LogApplicationSession, LogSignalSendOptions, SnapshotHandle } from './log-application.js'
 
 export type { PersistenceTier }
@@ -166,7 +166,7 @@ function sessionAuthorityOracle(session: LogApplicationSession): AuthorityOracle
       return false
     },
     grants() {
-      return session.session.authority?.grants(Number.MAX_SAFE_INTEGER) ?? { [session.publicKeyHex]: ['admin', 'write', 'read'] }
+      return session.session.authority?.grants(Number.MAX_SAFE_INTEGER) ?? { [session.publicKeyHex]: logCapabilitiesOf(['admin', 'write', 'read']) }
     },
     isSealed() {
       return false

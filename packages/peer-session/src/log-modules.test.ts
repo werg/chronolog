@@ -129,12 +129,14 @@ describe('topics bound on-log to pinned modules', () => {
     await a.session.syncWithHost()
     expect(a.session.getEngine('board').getTopicState('board')).toEqual([{ by: owner.publicKeyHex.slice(0, 8), text: 'hello', writer: true }])
     expect(await a.session.query('board', 'board', { who: reader.publicKeyHex })).toEqual({ size: 1, readerIsMember: true, publisher: false })
-    // Whoever may bind is a publisher (the chronolog/source module's word for who pushes)
+    // Whoever may bind publishes releases: a publisher
     expect(await a.session.query('board', 'board', { who: owner.publicKeyHex })).toMatchObject({ publisher: true })
-    // One vocabulary: a name outside it (a v2 scope, a typo) is a program error, never a silent no
-    expect(await a.session.query('board', 'board', { who: owner.publicKeyHex, ask: 'admin' })).toBe(true)
-    await expect(a.session.query('board', 'board', { who: owner.publicKeyHex, ask: 'scope:drafts' })).rejects.toThrow(/capability:unknown/u)
-    await expect(a.session.query('board', 'board', { who: owner.publicKeyHex, ask: 'adminstrator' })).rejects.toThrow(/capability:unknown/u)
+    // One grammar: a name outside it (an authority action, a v2 scope or guardian, a typo) is a
+    // program error, never a silent no
+    expect(await a.session.query('board', 'board', { who: owner.publicKeyHex, ask: 'administrator' })).toBe(true)
+    for (const ask of ['admin', 'write', 'bind', 'guardian', 'scope:drafts', 'adminstrator']) {
+      await expect(a.session.query('board', 'board', { who: owner.publicKeyHex, ask })).rejects.toThrow(/capability:unknown/u)
+    }
 
     // A writer who is no administrator: the log lets it write, the program refuses it (a principal
     // the log does not let write never reaches the program: the fold rejects it as UNAUTHORIZED_WRITE)

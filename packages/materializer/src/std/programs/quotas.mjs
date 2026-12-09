@@ -36,18 +36,18 @@ export function consumeTokenBucket(buckets, actor, nowMs, { capacity = 60, refil
 
 /**
  * One-line guard for open/public collaborative reducers: enforces payload size cap and
- * per-author cooldown/token bucket (administrators and moderators exempt from rate limits).
+ * per-author cooldown/token bucket. Administrators are exempt; so are holders of `moderator`, a
+ * capability the application names when its log has one (e.g. `'scope:moderate'` under
+ * `$admission`; the page log has no scopes, so there administrators moderate).
  */
-export function enforcePublicQuota(buckets, tx, ctx, { maxPayloadBytes = 16384, minIntervalMs = 0, capacity = 0, refillPerSec = 1, maxBuckets = 2048 } = {}) {
-  if (ctx && typeof ctx.can === 'function' && ctx.can('administrator', tx.author)) {
-    return { ok: true, buckets: buckets || {} };
-  }
+export function enforcePublicQuota(buckets, tx, ctx, { maxPayloadBytes = 16384, minIntervalMs = 0, capacity = 0, refillPerSec = 1, maxBuckets = 2048, moderator = null } = {}) {
+  if (ctx.can('administrator', tx.author)) return { ok: true, buckets: buckets || {} };
   if (maxPayloadBytes > 0 && JSON.stringify(tx.payload ?? null).length > maxPayloadBytes) {
     return { ok: false, code: 'quota:payload_too_large' };
   }
-  const isMod = Boolean(ctx && typeof ctx.can === 'function' && ctx.can('scope:moderate', tx.author));
+  const isMod = typeof moderator === 'string' && ctx.can(moderator, tx.author);
   const nowMs = Number(tx.authorTimestampMs || 0);
-  if (!isMod && minIntervalMs > 0 && ctx && typeof ctx.authorLastOpTime === 'function') {
+  if (!isMod && minIntervalMs > 0 && typeof ctx.authorLastOpTime === 'function') {
     const prev = ctx.authorLastOpTime(tx.author);
     if (prev !== null && nowMs - prev < minIntervalMs) {
       return { ok: false, code: 'quota:rate_limited', retryAfterMs: minIntervalMs - (nowMs - prev) };
@@ -59,9 +59,9 @@ export function enforcePublicQuota(buckets, tx, ctx, { maxPayloadBytes = 16384, 
   return { ok: true, buckets: buckets || {} };
 }
 
-/** Moderator/admin hide or tombstone helper for public collaborative feeds. */
-export function moderateItem(hidden, itemId, hide, tx, ctx, reason = '') {
-  if (!ctx || typeof ctx.can !== 'function' || (!ctx.can('administrator', tx.author) && !ctx.can('scope:moderate', tx.author))) {
+/** Hide or tombstone helper for public collaborative feeds: administrators, and holders of `moderator` (see `enforcePublicQuota`). */
+export function moderateItem(hidden, itemId, hide, tx, ctx, reason = '', { moderator = null } = {}) {
+  if (!ctx.can('administrator', tx.author) && !(typeof moderator === 'string' && ctx.can(moderator, tx.author))) {
     return { ok: false, code: 'moderator_required' };
   }
   if (typeof itemId !== 'string' || itemId.length === 0) return { ok: false, code: 'invalid_item_id' };

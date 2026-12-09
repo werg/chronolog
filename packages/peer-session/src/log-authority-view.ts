@@ -7,7 +7,7 @@
  */
 import { vString, type ReferenceResult } from '@chronolog/datalog'
 import type { DomainSettlementStatement, SignedFact } from '@chronolog/kernel'
-import { LOG_AUTHORITY_ACTIONS, LOG_CAPABILITY_WORDS } from '@chronolog/protocol'
+import { LOG_AUTHORITY_ACTIONS, logCapabilitiesOf } from '@chronolog/protocol'
 import {
   AuthorityRegisters,
   applyAuthorityFact,
@@ -174,9 +174,8 @@ export class LogAuthorityView {
   readonly #grants = new Map<AuthorityRegisters, Readonly<Record<string, readonly string[]>>>()
 
   /**
-   * Each member's capabilities at `height`, in the names reducers ask `ctx.can` for: Datalog
-   * actions (`admin`, `bind`, `admit`, `write`, `read`), the role words programs use
-   * (`administrator`, `publisher`, `writer`, `reader`, `member`), and `agent` for an agent account's devices.
+   * Each member's capabilities at `height` (`LOG_CAPABILITIES`): the Datalog actions it holds, the
+   * program words they grant (`logCapabilitiesOf`), and `agent` for an agent account's devices.
    */
   grants(height: number): Readonly<Record<string, readonly string[]>> {
     const at = this.at(height)
@@ -185,10 +184,7 @@ export class LogAuthorityView {
     const table: Record<string, string[]> = {}
     const principals = authorityPrincipals(at.registers)
     for (const p of [...principals].sort()) {
-      const caps: string[] = []
-      for (const action of LOG_AUTHORITY_ACTIONS) {
-        if (authorityAllows(at.evaluation, p, action, this.#logId)) caps.push(action, ...(LOG_CAPABILITY_WORDS[action] ?? []))
-      }
+      const caps = logCapabilitiesOf(LOG_AUTHORITY_ACTIONS.filter(action => authorityAllows(at.evaluation, p, action, this.#logId)))
       // A member's device signed in as an agent account (`agent:…`, issued by a trusted issuer)
       // is an agent: programs keep people's decisions from agents (`ctx.can('agent')`)
       if (caps.length > 0 && AGENT_ACCOUNT.test(at.registers.accounts.get(p) ?? '')) caps.push('agent')

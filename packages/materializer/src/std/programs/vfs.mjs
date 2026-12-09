@@ -16,7 +16,7 @@ const TREE_ROOT_REF = /^cas:sha256-[0-9a-f]{64}$/;
 function hasWriter(ctx, author) {
   const cfg = ctx.config && typeof ctx.config === 'object' ? ctx.config : {};
   if (cfg.allowPublicWrite === true) return true;
-  return ctx.can('writer', author) || ctx.can('write', author) || ctx.can('admin', author);
+  return ctx.can('writer', author);
 }
 
 function normalizePath(raw) {

@@ -68,7 +68,17 @@ export interface UnsignedFact {
   readonly parts: readonly FactPart[]
   readonly crossLinks?: readonly CrossLogLink[]
   readonly nonce?: Uint8Array
+  /**
+   * The author's command id: the caller-chosen name of the logical request this fact carries
+   * (`COMMAND_ID_RE`). Request identity is `(logId, application owner, scope, author, commandId)`:
+   * a retry of one request, re-signed later or on another device, keeps it, so programs see one
+   * request (`tx.operationId`) and derive the same effect ids. Absent: the fact's intent id.
+   */
+  readonly commandId?: string
 }
+
+/** A command id (`UnsignedFact.commandId`): 1 to 128 characters, starting with a letter or digit. */
+export const COMMAND_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_.:#-]{0,127}$/u
 
 export interface SignedFact extends UnsignedFact {
   readonly signature: Uint8Array
@@ -306,6 +316,9 @@ export function validateUnsignedFact(fact: UnsignedFact): void {
       throw new KernelCodecError('CODEC_INVALID_PART', 'Unknown fact part kind')
     }
   }
+  if (fact.commandId !== undefined && (typeof fact.commandId !== 'string' || !COMMAND_ID_RE.test(fact.commandId))) {
+    throw new KernelCodecError('CODEC_INVALID_COMMAND_ID', 'commandId must be 1 to 128 of [A-Za-z0-9_.:#-], starting with a letter or digit')
+  }
   if (hasAssertion && fact.target.kind !== 'log') {
     throw new KernelCodecError(
       'CODEC_ASSERTION_NON_LOG_TARGET',
@@ -345,6 +358,7 @@ export function encodeUnsignedFactPayload(fact: UnsignedFact): Uint8Array {
     payload['crossLinks'] = fact.crossLinks
   }
   if (fact.nonce !== undefined) payload['nonce'] = fact.nonce
+  if (fact.commandId !== undefined) payload['commandId'] = fact.commandId
   return encodeKernelCbor(payload)
 }
 
@@ -399,6 +413,7 @@ export function encodeSignedFact(fact: SignedFact): Uint8Array {
     record['crossLinks'] = fact.crossLinks
   }
   if (fact.nonce !== undefined) record['nonce'] = fact.nonce
+  if (fact.commandId !== undefined) record['commandId'] = fact.commandId
   if (fact.outerNoticeHeader !== undefined) {
     record['outerNoticeHeader'] = fact.outerNoticeHeader
   }
@@ -441,6 +456,7 @@ export function computeIntentId(fact: UnsignedFact): string {
     canonicalCore['crossLinks'] = fact.crossLinks
   }
   if (fact.nonce !== undefined) canonicalCore['nonce'] = fact.nonce
+  if (fact.commandId !== undefined) canonicalCore['commandId'] = fact.commandId
   const coreBytes = encodeKernelCbor(canonicalCore)
   return bytesToHex(createSha256().update(INTENT_ID_DOMAIN).update(coreBytes).digest())
 }

@@ -30,6 +30,7 @@ async function repo() {
   const adminDevice = await openApplicationDevice({ store: new MemoryBytesStore(), create: true })
   const otherDevice = await openApplicationDevice({ store: new MemoryBytesStore(), create: true })
   const writerDevice = await openApplicationDevice({ store: new MemoryBytesStore(), create: true })
+  const readerDevice = await openApplicationDevice({ store: new MemoryBytesStore(), create: true })
   const created = await createLogGenesis({
     creator: { publicKey: adminDevice.identity.publicKey, wrapKey: adminDevice.wrapKey.publicKey, reader: true, writer: true, administrator: true, publisher: true },
     privateLog: false,
@@ -40,14 +41,14 @@ async function repo() {
   })
   const open = (device: typeof adminDevice) => createApplicationSession({ device, genesis: created.genesisBytes, casNodes: created.casNodes })
   const admin = await open(adminDevice)
-  for (const [device, publisher, at] of [[otherDevice, true, 100n], [writerDevice, false, 200n]] as const) {
-    await (await admin.admitMember({ publicKey: device.identity.publicKey, wrapKey: device.wrapKey.publicKey, reader: true, writer: true, publisher, authorTimestampMs: at })).materialized()
+  for (const [device, writer, publisher, at] of [[otherDevice, true, true, 100n], [writerDevice, true, false, 200n], [readerDevice, false, false, 300n]] as const) {
+    await (await admin.admitMember({ publicKey: device.identity.publicKey, wrapKey: device.wrapKey.publicKey, reader: true, writer, publisher, authorTimestampMs: at })).materialized()
   }
   const other = await open(otherDevice)
   const writer = await open(writerDevice)
-  await other.mergeFacts(await admin.exportFacts())
-  await writer.mergeFacts(await admin.exportFacts())
-  return { admin, other, writer }
+  const reader = await open(readerDevice)
+  for (const session of [other, writer, reader]) await session.mergeFacts(await admin.exportFacts())
+  return { admin, other, writer, reader }
 }
 
 type Session = Awaited<ReturnType<typeof repo>>['admin']
@@ -56,8 +57,8 @@ const push = async (session: Session, operationId: string, at: bigint, input: Re
 const query = async (session: Session, input: Record<string, unknown>) => (await session.query('source', input)).value as any // eslint-disable-line @typescript-eslint/no-explicit-any
 
 describe('chronolog/source (SQL repository)', () => {
-  it('verifies commit hashes, keeps signatures and mergetags verbatim, and enforces publisher, parent and tree-reference rules', async () => {
-    const { admin, writer } = await repo()
+  it('verifies commit hashes, keeps signatures and mergetags verbatim, and enforces writer, parent and tree-reference rules', async () => {
+    const { admin, reader } = await repo()
     const c1 = commit([], 1_700_000_000, 'Initial\n')
     const signed = commit([c1.sha], 1_700_000_060, 'Signed\n', {
       gpgsig: '-----BEGIN PGP SIGNATURE-----\n\niQEzBAABCAAdFiEE\n=abcd\n-----END PGP SIGNATURE-----',
@@ -83,7 +84,7 @@ describe('chronolog/source (SQL repository)', () => {
     await rejected({ commits: [{ ...next.item, treeRef: { ...next.item.treeRef, extra: 1 } }] }, 'source:invalid_tree_ref')
     await rejected({ commits: [{ ...next.item, files: 1_000_000 }] }, 'source:tree_too_large')
     await rejected({ commits: [commit([hex64(1).slice(0, 40)], 1, 'Orphan\n').item] }, 'source:missing_parent')
-    await rejected({ ref: 'refs/heads/main', expectedOldSha: signed.sha, newSha: next.sha, commits: [next.item] }, 'publisher_required', writer)
+    await rejected({ ref: 'refs/heads/main', expectedOldSha: signed.sha, newSha: next.sha, commits: [next.item] }, 'writer_required', reader)
     await rejected({ ref: 'refs/heads/main', expectedOldSha: signed.sha, newSha: c1.sha }, 'non_fast_forward')
     await rejected({ ref: 'refs/conflicts/x', newSha: c1.sha }, 'source:invalid_ref')
     expect((await query(admin, { kind: 'summary' })).commitCount).toBe(2)
@@ -207,11 +208,18 @@ describe('chronolog/source (SQL repository)', () => {
       }],
     })).materialized()
     expect(cfg.outcome).toBe('accepted')
+    // `main` is published by publishers only, so is its source ref
+    const mainCfg = await (await admin.submit({
+      operationId: 'cfg-main', authorTimestampMs: 6_100n, visibility: 'public',
+      updates: [{ topic: '$publications', input: { action: 'configureBranch', branch: 'main', policy: { kind: 'shared', write: { mode: 'publishers' } } } }],
+    })).materialized()
+    expect(mainCfg.outcome).toBe('accepted')
     await writer.mergeFacts(await admin.exportFacts())
 
     const bobCommit = commit([c3.sha], 1_700_000_200, 'Bob personal view\n')
     expect((await push(writer, 'bob-main-denied', 7_000n, { ref: 'refs/heads/main', expectedOldSha: c3.sha, newSha: bobCommit.sha, commits: [bobCommit.item] })).rejectionCode).toBe('publisher_required')
-    expect((await push(writer, 'bob-tag-denied', 7_100n, { ref: 'refs/tags/bob', expectedOldSha: null, newSha: c3.sha })).rejectionCode).toBe('publisher_required')
+    // A ref no branch policy governs takes any writer's push
+    expect((await push(writer, 'bob-tag', 7_100n, { ref: 'refs/tags/bob', expectedOldSha: null, newSha: c3.sha })).outcome).toBe('accepted')
     expect((await push(writer, 'bob-ok', 8_000n, { ref: 'refs/heads/bob', expectedOldSha: null, newSha: bobCommit.sha, commits: [bobCommit.item] })).outcome).toBe('accepted')
     // A branch writer cannot change its own branch policy (only label / description) nor the
     // default branch.

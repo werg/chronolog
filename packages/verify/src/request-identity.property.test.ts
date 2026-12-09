@@ -1,0 +1,151 @@
+/**
+ * Layer 3: the page log's capability grammar and request identity.
+ *
+ * 1. Capability parity. Every member's role (owner > admin > key-courier > writer > reader, and a
+ *    stranger) answers every capability name the same way along each reference path: the
+ *    reference table below (roles to the grammar's words), the session's grants
+ *    (`LogAuthorityView.grants`, what `LogApplicationSession.can` reads), a program's `ctx.can`
+ *    and SQL `chronolog_can()`. Names outside the grammar (authority actions, `guardian`,
+ *    `scope:*`, anything else) are a program error on both program paths, never a silent no.
+ * 2. Idempotent retries. For random pushes to `chronolog/source` under a small pool of command
+ *    ids, each signed anew (new time and nonce, so a new write): once a command id's push was
+ *    accepted, every later write with that id is accepted and leaves the repository unchanged, its
+ *    request record keeps the first outcome, and `ctx.effectId` and `tx.operationId` are the same
+ *    for every write of one command id and differ between command ids.
+ */
+import { describe, expect, it } from 'vitest'
+import fc from 'fast-check'
+import { utf8 } from '@chronolog/canonical'
+import { QuickJsSandbox, seedStandardModules } from '@chronolog/materializer'
+import { ContentAddressedStore, encodeGitCommitPayload, MemoryBytesStore, sha1Hex } from '@chronolog/records'
+import { LogService, LogSession, admitPrincipal, createLog, createLogIdentity } from '@chronolog/peer-session'
+import type { AuthorityRole, LogPrincipalIdentity } from '@chronolog/peer-session'
+import { createSqliteCasDriver } from 'chronolog-db'
+
+const WORDS = ['administrator', 'publisher', 'writer', 'reader', 'member', 'agent'] as const
+/** The reference meaning of the grammar on the page log, by role. */
+const HOLDS: Readonly<Record<AuthorityRole | 'stranger', readonly string[]>> = {
+  owner: ['administrator', 'publisher', 'writer', 'reader', 'member'],
+  admin: ['administrator', 'publisher', 'writer', 'reader', 'member'],
+  'key-courier': ['writer', 'reader', 'member'],
+  writer: ['writer', 'reader', 'member'],
+  reader: ['reader', 'member'],
+  stranger: [],
+}
+const NOT_IN_GRAMMAR = ['admin', 'bind', 'admit', 'deliver_keys', 'write', 'read', 'guardian', 'scope:moderate', 'adminstrator', '']
+
+const PROBE = `
+import { openDb } from 'chronolog:sqlite';
+const unknown = e => /capability:unknown/.test(String(e && e.message || e)) ? 'unknown' : 'error:' + String(e && e.message || e);
+export default {
+  reduce(state, tx, ctx) {
+    const s = Array.isArray(state) ? state : [];
+    return { ok: true, state: [...s, { operationId: tx.operationId, opId: tx.opId, effect: ctx.effectId('slot') }] };
+  },
+  query(state, input, ctx) {
+    if (input.kind === 'log') return state;
+    let can, sql;
+    try { can = ctx.can(input.capability, input.who); } catch (e) { can = unknown(e); }
+    const db = openDb(null);
+    try { sql = db.query('SELECT chronolog_can(?, ?)', [input.capability, input.who]).rows[0][0] === 1; } catch (e) { sql = unknown(e); } finally { db.close(); }
+    return { can, sql };
+  },
+};`
+
+async function pageLog(roles: readonly AuthorityRole[]) {
+  const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+  const owner = createLogIdentity()
+  const genesis = await createLog(host, { creator: owner, domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['source', 'probe'], order: 'arrival' }] })
+  const members: [AuthorityRole, LogPrincipalIdentity][] = [['owner', owner]]
+  for (const role of roles) {
+    const who = createLogIdentity()
+    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: who.publicKeyHex, role })
+    members.push([role, who])
+  }
+  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+  const session = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains,
+    modules: { cas, sandbox: new QuickJsSandbox({ sqliteDriver: await createSqliteCasDriver() }) } })
+  await session.bootFromHost()
+  const imports = await seedStandardModules(cas)
+  expect((await session.bindTopic({ domain: 'app', topic: 'source', module: imports['chronolog/source']!, exportName: 'sourceRepo', imports })).ok).toBe(true)
+  const probe = `cas:sha256-${await cas.put(utf8(PROBE), [], 'public')}`
+  expect((await session.bindTopic({ domain: 'app', topic: 'probe', module: probe, initialState: [] })).ok).toBe(true)
+  await session.syncWithHost()
+  return { session, members }
+}
+
+const b64 = (bytes: Uint8Array): string => Buffer.from(bytes).toString('base64')
+const hex64 = (n: number): string => n.toString(16).padStart(64, '0')
+/** A linear chain of Git commits with push items naming fake trees. */
+const CHAIN = (() => {
+  const out: { sha: string; item: Record<string, unknown> }[] = []
+  for (let i = 0; i < 4; i++) {
+    const who = { name: 'Dev', email: 'dev@example.com', timestampSec: 1_700_000_000 + i, tzOffset: '+0000' }
+    const raw = encodeGitCommitPayload({ treeSha: sha1Hex(utf8(`tree:${i}`)), parents: i === 0 ? [] : [out[i - 1]!.sha], author: who, committer: who, message: `c${i}\n` })
+    const sha = sha1Hex(new Uint8Array([...utf8(`commit ${raw.byteLength}\0`), ...raw]))
+    out.push({ sha, item: { sha, raw: b64(raw), treeHash: hex64(i + 1), files: 1, bytes: 10,
+      treeRef: { profile: 'chronolog-blob-v2', visibility: 'public', hash: hex64(i + 1), bytes: 20, mediaType: 'application/vnd.chronolog.source-tree+json' } } })
+  }
+  return out
+})()
+
+describe('page-log request identity and capabilities (Layer 3)', () => {
+  it('every role answers every capability name alike on the reference table, the grants, ctx.can and chronolog_can', async () => {
+    const { session, members } = await pageLog(['admin', 'key-courier', 'writer', 'reader'])
+    const people: [AuthorityRole | 'stranger', string][] = [...members.map(([role, who]) => [role, who.publicKeyHex] as [AuthorityRole, string]), ['stranger', createLogIdentity().publicKeyHex]]
+    const grants = session.authority!.grants(Number.MAX_SAFE_INTEGER)
+    await fc.assert(fc.asyncProperty(
+      fc.constantFrom(...people),
+      fc.oneof(fc.constantFrom(...WORDS, ...NOT_IN_GRAMMAR), fc.string({ maxLength: 12 })),
+      async ([role, who], capability) => {
+        const inGrammar = (WORDS as readonly string[]).includes(capability)
+        const expected = inGrammar ? HOLDS[role].includes(capability) : 'unknown'
+        const got = await session.query('app', 'probe', { capability, who })
+        expect(got, `${role} ${capability}`).toEqual({ can: expected, sql: expected })
+        if (inGrammar) expect((grants[who] ?? []).includes(capability), `${role} ${capability}`).toBe(expected)
+      },
+    ), { numRuns: 60 })
+  }, 300_000)
+
+  it('a retried request changes nothing once accepted, and keeps its operation id and effect ids', async () => {
+    const step = fc.record({
+      cmd: fc.constantFrom('r0', 'r1', 'r2'),
+      target: fc.integer({ min: 0, max: CHAIN.length - 1 }),
+      expected: fc.option(fc.integer({ min: 0, max: CHAIN.length - 1 }), { nil: null }),
+      force: fc.boolean(),
+    })
+    await fc.assert(fc.asyncProperty(fc.array(step, { minLength: 2, maxLength: 7 }), async steps => {
+      const { session, members } = await pageLog([])
+      const author = members[0]![1].publicKeyHex
+      const engine = session.getEngine('app')
+      const recorded = new Map<string, unknown>()
+      let at = 1_000
+      for (const s of steps) {
+        const before = engine.getTopicState('source')
+        const res = await session.authorCommand({
+          domain: 'app', topic: 'source', command: 'push', commandId: s.cmd, authorTimeMs: at += 10,
+          input: { action: 'push', ref: 'refs/heads/main', newSha: CHAIN[s.target]!.sha, expectedOldSha: s.expected === null ? null : CHAIN[s.expected]!.sha,
+            ...(s.force ? { force: true } : {}), commits: CHAIN.slice(0, s.target + 1).map(c => c.item) },
+          more: [{ topic: 'probe', command: 'note', input: null }],
+        })
+        const outcome = res.provisionalOutcome!
+        if (recorded.has(s.cmd)) {
+          expect(outcome.status, s.cmd).toBe('accepted')
+          expect(engine.getTopicState('source')).toEqual(before)
+          expect(await session.query('app', 'source', { kind: 'request', author, operationId: s.cmd })).toEqual(recorded.get(s.cmd))
+        } else if (outcome.status === 'accepted') {
+          recorded.set(s.cmd, await session.query('app', 'source', { kind: 'request', author, operationId: s.cmd }))
+          expect(recorded.get(s.cmd)).toMatchObject({ sha: CHAIN[s.target]!.sha })
+        }
+      }
+      const notes = await session.query('app', 'probe', { kind: 'log' }) as { operationId: string; opId: string; effect: string }[]
+      const effectOf = new Map<string, string>()
+      for (const n of notes) {
+        expect(effectOf.get(n.operationId) ?? n.effect).toBe(n.effect)
+        effectOf.set(n.operationId, n.effect)
+      }
+      expect(new Set(effectOf.values()).size).toBe(effectOf.size)
+      expect(new Set(notes.map(n => n.opId)).size).toBe(notes.length)
+    }), { numRuns: 8 })
+  }, 600_000)
+})

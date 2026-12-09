@@ -6,7 +6,9 @@ import { withDb } from './shared/sqlite-db.mjs';
  *
  * Relational state (`chronolog:sqlite`): `commits` (the exact Git commit object, base64, whose SHA-1
  * the reducer recomputes, so signatures, mergetags and any extra header round-trip), `parents`,
- * `refs`, `requests` (per author and operationId, for idempotent retries) and `settings`.
+ * `refs`, `requests` and `settings`. A request is `(author, tx.operationId)`, the write's command id
+ * (the caller's operation id): a retry of a recorded push or ref deletion changes nothing, and the
+ * `request` query answers the first outcome.
  *
  * File bytes never enter the log: a commit names its root tree's content reference (`treeRef`,
  * a public `chronolog-blob-v2` blob or a private `authored-content-v1` reference). Readers verify
@@ -19,7 +21,9 @@ import { withDb } from './shared/sqlite-db.mjs';
  * `refs/conflicts/<branch>/<opId prefix>` instead of dropping it.
  *
  * Writes to a branch follow that branch's `$publications` policy (`shared/branch-policy.mjs`), so one policy
- * governs both the branch's source ref and its published release; other refs need a publisher.
+ * governs both the branch's source ref and its published release. Other refs, and storing commits,
+ * need a writer or a publisher; force-pushing the default branch and choosing it need an
+ * administrator; the mirror setting needs a publisher.
  */
 
 const FORMAT = 'chronolog-source/v2';
@@ -41,7 +45,10 @@ function isPublisherOrAdmin(ctx, author) {
   return ctx.can('publisher', author) || ctx.can('administrator', author);
 }
 
-
+/** Who writes where no branch policy says otherwise: writers and publishers. */
+function mayPush(ctx, author) {
+  return isPublisherOrAdmin(ctx, author) || ctx.can('writer', author);
+}
 
 function branchOfRef(ref) {
   if (typeof ref !== 'string') return null;
@@ -55,22 +62,13 @@ function branchOfRef(ref) {
 }
 
 function checkRefWriteAuth(ctx, author, ref) {
-  const pub = ctx.topic('$publications');
+  const pub = ref === undefined ? null : ctx.topic('$publications');
   const branches = pub && typeof pub === 'object' && pub.branches && typeof pub.branches === 'object' ? pub.branches : null;
-  if (ref === undefined) {
-    if (isPublisherOrAdmin(ctx, author)) return { ok: true };
-    if (branches) {
-      for (const entry of Object.values(branches)) {
-        if (entry && entry.policy && branchWriteAllowed(ctx, branchAdmissionOf(ctx), author, entry.policy, a => isPublisherOrAdmin(ctx, a)).ok) return { ok: true };
-      }
-    }
-    return { ok: false, code: 'publisher_required' };
-  }
   const branch = branchOfRef(ref);
   if (branch && branches && branches[branch] && branches[branch].policy) {
     return branchWriteAllowed(ctx, branchAdmissionOf(ctx), author, branches[branch].policy, a => isPublisherOrAdmin(ctx, a));
   }
-  return isPublisherOrAdmin(ctx, author) ? { ok: true } : { ok: false, code: 'publisher_required' };
+  return mayPush(ctx, author) ? { ok: true } : { ok: false, code: 'writer_required' };
 }
 
 function conflictRefFor(ref, opId) {
@@ -437,6 +435,12 @@ function push(db, ctx, tx, input) {
   return { ok: true, ref, sha: newSha, outcome, conflictRef, oldSha: current, added };
 }
 
+/** The recorded request `(author, operationId)`, if any. */
+function requestOf(db, author, operationId) {
+  if (typeof operationId !== 'string' || operationId.length === 0 || operationId.length > 512) return null;
+  return one(db, 'SELECT op_id, ref, sha, outcome, conflict_ref FROM requests WHERE author = ? AND operation_id = ?', [author, operationId]);
+}
+
 function recordRequest(db, tx, result) {
   if (typeof tx.operationId !== 'string' || tx.operationId.length === 0 || tx.operationId.length > 512) return;
   db.exec('INSERT OR REPLACE INTO requests(author, operation_id, op_id, ref, sha, outcome, conflict_ref) VALUES(?, ?, ?, ?, ?, ?, ?)',
@@ -467,6 +471,11 @@ export const sourceRepo = {
     }
     return withDb(rootOf(state), db => {
       ensureSchema(db);
+      // A retry of a recorded request (one command id, signed again) changes nothing: it never
+      // acts on a ref state its caller did not see
+      if ((action === 'push' || action === 'deleteRef') && rootOf(state) !== null && requestOf(db, tx.author, tx.operationId) !== null) {
+        return { ok: true, state };
+      }
       let events;
       if (action === 'push') {
         const result = push(db, ctx, tx, input);
@@ -584,7 +593,7 @@ export const sourceRepo = {
       }
       if (kind === 'request') {
         if (typeof q.author !== 'string' || typeof q.operationId !== 'string') return null;
-        const row = one(db, 'SELECT op_id, ref, sha, outcome, conflict_ref FROM requests WHERE author = ? AND operation_id = ?', [q.author, q.operationId]);
+        const row = requestOf(db, q.author, q.operationId);
         return row ? { opId: row[0], ref: row[1], sha: row[2], outcome: row[3], conflictRef: row[4] } : null;
       }
       return null;
