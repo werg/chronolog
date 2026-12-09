@@ -40,6 +40,8 @@ import {
   type SettledCommand,
   type FoldedCommand,
   type BootResponse,
+  type LogHistoryExport,
+  type LogHistoryRequest,
   encodeCheckpointBundle,
   publishCheckpointClaim,
 } from './log-session.js'
@@ -1082,6 +1084,16 @@ export class LogApplicationSession {
     for (const [domain, place] of Object.entries(scanned)) if (!cut.has(domain)) next[domain] = place
     for (const c of commands) if (cut.has(c.domain)) next[c.domain] = { height: c.height, position: c.position }
     return { commands, next: encodeHistoryCursor(next), more: merged.length > max }
+  }
+
+  /**
+   * The log's signed facts and the statements its sequencer settled them in, as this device
+   * verified and keeps them, for an observer to check without this device (`verifyLogHistory`):
+   * a domain's statements by height, or facts by id (a sealed one disclosed as this device reads
+   * it), with the authority's chain from height 0 when this device holds it (`LogSession.exportHistory`).
+   */
+  exportHistory(request: LogHistoryRequest): Promise<LogHistoryExport> {
+    return this.session.exportHistory(request)
   }
 
   /** This device's writes, by the caller's operation id or by fact id. */

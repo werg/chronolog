@@ -29,6 +29,7 @@ import type {
   LogSubmission,
 } from './log-application.js'
 import type { LogSqlBranch, LogSqlMergeGuard, SqlStatement } from './log-sql-branch.js'
+import type { LogHistoryExport, LogHistoryRequest } from './log-session.js'
 import type { JsonValue } from '@chronolog/protocol'
 
 /** The part of a `MessagePort` (or Worker, or worker scope) the protocol needs. */
@@ -102,7 +103,7 @@ const READ_METHODS = new Set([
   'snapshot', 'query', 'readView.open', 'readView.query', 'readView.readEvents', 'readView.release', 'members', 'invites',
   'operation.get', 'operation.inspect', 'operation.materialized', 'operation.finalized',
   'content.get', 'content.has', 'content.isPinned', 'sync', 'signals.send', 'signals.subscribe', 'signals.unsubscribe',
-  'releases', 'routes', 'history', 'simulate',
+  'releases', 'routes', 'history', 'exportHistory', 'simulate',
   'sqlBranch.open', 'sqlBranch.exec', 'sqlBranch.query', 'sqlBranch.diff', 'sqlBranch.toProposal', 'sqlBranch.close',
 ])
 const WRITE_METHODS = new Set([...READ_METHODS, 'submit', 'operation.retry', 'content.put', 'content.pin', 'content.unpin', 'setOnline', 'join', 'setDisplayName', 'sqlBranch.merge'])
@@ -285,6 +286,7 @@ export function serveLogApplication(
     },
     releases: () => session.releases(),
     history: (params?: Parameters<LogApplicationSession['history']>[0]) => session.history(params ?? {}),
+    exportHistory: (request: LogHistoryRequest) => session.exportHistory(request),
     simulate: (submission: Parameters<LogApplicationSession['simulate']>[0]) => session.simulate(submission),
     routes: () => session.routes(),
     publishRelease: (params: Parameters<LogApplicationSession['publishRelease']>[0]) => session.publishRelease(params),
@@ -379,6 +381,8 @@ export interface RemoteLogApplication {
   releases(): Promise<Readonly<Record<string, ReleaseRegister>>>
   /** The log's settled commands, a page at a time (`LogApplicationSession.history`). */
   history(params?: { readonly topics?: readonly string[]; readonly cursor?: string; readonly limit?: number }): Promise<LogHistoryPage>
+  /** The log's signed facts with the statements that settled them, for `verifyLogHistory` (`LogApplicationSession.exportHistory`). */
+  exportHistory(request: LogHistoryRequest): Promise<LogHistoryExport>
   /** What a submission would do, without making it (`LogApplicationSession.simulate`). */
   simulate(submission: Pick<LogSubmission, 'updates' | 'authorTimeMs' | 'assumes'>): Promise<LogSimulation>
   routes(): Promise<Readonly<Record<string, string>>>
@@ -655,6 +659,7 @@ export async function connectLogApplication(port: LogOwnerPort, options: { reado
     invites: () => call('invites'),
     releases: () => call('releases'),
     history: params => call('history', params ?? {}),
+    exportHistory: request => call('exportHistory', request),
     simulate: submission => call('simulate', submission),
     routes: () => call('routes'),
     publishRelease: params => call('publishRelease', params),
