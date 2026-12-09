@@ -4,7 +4,7 @@ import {
   type PeerMediaController, type PeerSignalingMessage, type PeerStreamsController,
   type RtcPeerConnection, type RtcSignalMessage, type WebRtcOptions, type WebRtcRoute,
 } from '@chronolog/transport-webrtc'
-import type { FramedPeerConnection } from '@chronolog/records'
+import type { FramedPeerConnection, PeerLiveLane } from '@chronolog/records'
 import { isSigningPublicKeyHex } from '@chronolog/protocol'
 import { awaitOwnedTask } from './lifetime.js'
 import { workerRtcLanes, type Lane } from './worker-transport-lanes.js'
@@ -22,6 +22,8 @@ export interface ApplicationWorkerEndpoint {
   close?(): void
 }
 export interface WorkerWebRtcConnection extends FramedPeerConnection {
+  /** The connection's unordered live lane, relayed from the page. */
+  readonly live: PeerLiveLane
   getRoute(): Promise<WebRtcRoute>
   attachInBandSignaling(options: InBandSignalingOptions & { readonly peerId: string }): InBandSignalingHandle
 }

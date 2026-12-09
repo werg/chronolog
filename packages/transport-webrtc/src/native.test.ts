@@ -4,8 +4,8 @@ import { syncBuiltinESMExports } from 'node:module'
 import { describe, expect, it, vi } from 'vitest'
 import { RtpHeader, RtpPacket } from 'werift'
 
-import { MediaStreamTrack } from 'werift'
-import { createNativePeerConnection } from './native.js'
+import type { MediaStreamTrack } from 'werift'
+import { createNativeAudioTrack, createNativePeerConnection } from './native.js'
 import { openWebRtcConnection } from './negotiation.js'
 import type { PeerDescription, PeerSignaling, PeerSignalingMessage } from './types.js'
 
@@ -114,8 +114,8 @@ describe('native WebRTC interoperability', () => {
       const receivedTrack = new Promise<MediaStreamTrack>(resolve => {
         right.session.media.onTrack(event => { resolve(event.track as MediaStreamTrack) })
       })
-      const localAudio = new MediaStreamTrack({ kind: 'audio' })
-      left.session.media.addTrack(localAudio)
+      const localAudio = createNativeAudioTrack()
+      left.session.media.addTrack(localAudio.raw)
       const remoteAudio = await receivedTrack
       expect(remoteAudio.kind).toBe('audio')
 
@@ -125,7 +125,8 @@ describe('native WebRTC interoperability', () => {
       })
       const payload = Buffer.from([0xf8, 0xff, 0xfe, 1, 2, 3, 4])
       const header = new RtpHeader({ payloadType: 96, sequenceNumber: 1, timestamp: 960, ssrc: 0x12345678 })
-      const packet = new RtpPacket(header, payload)
+      // Serialized RTP in a plain Uint8Array (not a Node Buffer), as a portable publisher writes it
+      const packet = Uint8Array.from(new RtpPacket(header, payload).serialize())
       // Allow SRTP keys/transceiver to finish settling after answer before pumping packets.
       const pump = setInterval(() => { try { localAudio.writeRtp(packet) } catch { /* Wait for SRTP readiness. */ } }, 25)
       try {

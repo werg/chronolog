@@ -20,7 +20,10 @@ export function createNativeAudioTrack(): NativeAudioTrack {
     kind: 'audio',
     raw: track,
     writeRtp(packet) {
-      track.writeRtp(packet as Parameters<MediaStreamTrack['writeRtp']>[0])
+      // Werift parses only a Node Buffer as serialized RTP; any other value must be an RtpPacket
+      track.writeRtp(packet instanceof Uint8Array
+        ? Buffer.from(packet.buffer, packet.byteOffset, packet.byteLength)
+        : packet as Parameters<MediaStreamTrack['writeRtp']>[0])
     },
     onRtp(listener) {
       const sub = track.onReceiveRtp.subscribe(packet => {

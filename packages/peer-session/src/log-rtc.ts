@@ -11,9 +11,10 @@
  */
 import { bytesToHex, hexToBytes, utf8 } from '@chronolog/canonical'
 import { canonicalJson, signMLDSA65Sync, verifyMLDSA65Sync, type JsonValue } from '@chronolog/protocol'
-import { openWebRtcConnection, validateRtcSignalMessage, type PeerSignaling, type PeerSignalingMessage, type WebRtcOptions, type WebRtcSession } from '@chronolog/transport-webrtc'
-import type { LiveMessageConnection } from '@chronolog/records'
+import { openWebRtcConnection, validateRtcSignalMessage, type InBandSignalingHandle, type PeerSignaling, type PeerSignalingMessage, type WebRtcOptions, type WebRtcRoute, type WebRtcSession } from '@chronolog/transport-webrtc'
+import type { LiveMessageConnection, PeerLiveLane } from '@chronolog/records'
 import type { LogApplicationSession } from './log-application.js'
+import { openWorkerWebRtcConnection, type ApplicationWorkerEndpoint, type WorkerWebRtcConnection } from './worker-transport.js'
 
 /** The live-signal topic page-log WebRTC signalling uses. */
 export const LOG_RTC_SIGNAL_TOPIC = 'rtc'
@@ -157,37 +158,16 @@ export function logPeerSignaling(app: LogApplicationSession, peer: string, signa
   }
 }
 
+/** The lower key offers; the answerer is the polite side of later in-band negotiations. */
+function offers(app: LogApplicationSession, peer: string): boolean {
+  return app.publicKeyHex < peer
+}
+
 /**
- * Open a direct WebRTC connection to another member of the log: both devices call it with each
- * other's key; the lower key offers. Resolves with the connection (its `session` carries
- * `streams` for `app:*` data channels and `media` for tracks) once DTLS/SCTP is up.
+ * Later negotiations (tracks, ICE restarts) go over the connection itself, authenticated by DTLS:
+ * its reliable lane carries nothing else.
  */
-export async function connectLogPeer(app: LogApplicationSession, options: ConnectLogPeerOptions): Promise<LogPeerConnection> {
-  const timeoutMs = options.timeoutMs ?? 30_000
-  // The connection's lifetime (the rendezvous and negotiation are bounded by `timeoutMs` alone)
-  const signal = options.signal === undefined ? app.signal : AbortSignal.any([app.signal, options.signal])
-  const signaling = logPeerSignaling(app, options.peer, signal)
-  const offerer = app.publicKeyHex < options.peer
-  let connection: Awaited<ReturnType<typeof openWebRtcConnection>>
-  try {
-    connection = await openWebRtcConnection({
-      role: offerer ? 'offerer' : 'answerer',
-      signaling,
-      signal,
-      timeoutMs,
-      ...(options.configuration !== undefined ? { configuration: options.configuration } : {}),
-      ...(options.createPeerConnection !== undefined ? { createPeerConnection: options.createPeerConnection } : {}),
-      ...(options.gatheringTimeoutMs !== undefined ? { gatheringTimeoutMs: options.gatheringTimeoutMs } : {}),
-      ...(options.trickle !== undefined ? { trickle: options.trickle } : {}),
-    })
-  } finally {
-    void signaling.close()
-  }
-  // Later negotiations (tracks, ICE restarts) go over the connection itself: authenticated by DTLS
-  const inBand = connection.session.attachInBandSignaling({
-    polite: !offerer,
-    send: async message => { await connection.send(utf8(JSON.stringify(message))) },
-  })
+function serveInBand(connection: { frames(): AsyncIterable<Uint8Array> }, inBand: InBandSignalingHandle): void {
   void (async () => {
     const decoder = new TextDecoder()
     try {
@@ -196,11 +176,98 @@ export async function connectLogPeer(app: LogApplicationSession, options: Connec
       }
     } catch { /* the connection closed */ } finally { inBand.close() }
   })()
+}
+
+function negotiation(options: ConnectLogPeerOptions | ConnectWorkerLogPeerOptions) {
+  return {
+    timeoutMs: options.timeoutMs ?? 30_000,
+    ...(options.configuration !== undefined ? { configuration: options.configuration } : {}),
+    ...(options.gatheringTimeoutMs !== undefined ? { gatheringTimeoutMs: options.gatheringTimeoutMs } : {}),
+    ...(options.trickle !== undefined ? { trickle: options.trickle } : {}),
+  }
+}
+
+/**
+ * Open a direct WebRTC connection to another member of the log: both devices call it with each
+ * other's key; the lower key offers. Resolves with the connection (its `session` carries
+ * `streams` for `app:*` data channels and `media` for tracks) once DTLS/SCTP is up.
+ */
+export async function connectLogPeer(app: LogApplicationSession, options: ConnectLogPeerOptions): Promise<LogPeerConnection> {
+  // The connection's lifetime (the rendezvous and negotiation are bounded by `timeoutMs` alone)
+  const signal = options.signal === undefined ? app.signal : AbortSignal.any([app.signal, options.signal])
+  const signaling = logPeerSignaling(app, options.peer, signal)
+  const offerer = offers(app, options.peer)
+  let connection: Awaited<ReturnType<typeof openWebRtcConnection>>
+  try {
+    connection = await openWebRtcConnection({
+      role: offerer ? 'offerer' : 'answerer',
+      signaling,
+      signal,
+      ...negotiation(options),
+      ...(options.createPeerConnection !== undefined ? { createPeerConnection: options.createPeerConnection } : {}),
+    })
+  } finally {
+    void signaling.close()
+  }
+  serveInBand(connection, connection.session.attachInBandSignaling({
+    polite: !offerer,
+    send: async message => { await connection.send(utf8(JSON.stringify(message))) },
+  }))
   return {
     peer: options.peer,
     session: connection.session,
     live: connection.live,
     signal: connection.signal,
+    close: () => connection.close(),
+  }
+}
+
+/**
+ * A direct connection opened from a Worker: the Worker holds the signing key, the signalling and
+ * the connection's lanes; the RTCPeerConnection, its media tracks and its `app:*` data channels
+ * live in the page that serves `serveWorkerWebRtcConnections` on the endpoint, where the
+ * connection is listed (`peers()`, `onPeer`) once it is up.
+ */
+export interface WorkerLogPeerConnection {
+  readonly peer: string
+  /** Disposable frames over the connection, relayed through the page. */
+  readonly live: PeerLiveLane
+  readonly signal: AbortSignal
+  /** The ICE route the page's RTCPeerConnection selected. */
+  getRoute(): Promise<WebRtcRoute>
+  close(): Promise<void>
+}
+
+export type ConnectWorkerLogPeerOptions = Omit<ConnectLogPeerOptions, 'createPeerConnection'>
+
+/**
+ * `connectLogPeer` for a session that runs in a Worker, where browsers have no RTCPeerConnection:
+ * the rendezvous and every signature stay in the Worker (the signing key never crosses the
+ * endpoint) and the page connects. `endpoint` is the Worker's end of the channel the page serves
+ * with `serveWorkerWebRtcConnections`. The other device calls `connectLogPeer` (or this) with this
+ * device's key, as with `connectLogPeer`.
+ */
+export async function connectWorkerLogPeer(app: LogApplicationSession, endpoint: ApplicationWorkerEndpoint, options: ConnectWorkerLogPeerOptions): Promise<WorkerLogPeerConnection> {
+  const signal = options.signal === undefined ? app.signal : AbortSignal.any([app.signal, options.signal])
+  const signaling = logPeerSignaling(app, options.peer, signal)
+  const offerer = offers(app, options.peer)
+  let connection: WorkerWebRtcConnection
+  try {
+    connection = await openWorkerWebRtcConnection(endpoint, { role: offerer ? 'offerer' : 'answerer', signaling, signal, ...negotiation(options) })
+  } finally {
+    void signaling.close()
+  }
+  // Names the peer to the page, which lists the connection from here on
+  serveInBand(connection, connection.attachInBandSignaling({
+    peerId: options.peer,
+    polite: !offerer,
+    send: async message => { await connection.send(utf8(JSON.stringify(message))) },
+  }))
+  return {
+    peer: options.peer,
+    live: connection.live,
+    signal: connection.signal,
+    getRoute: () => connection.getRoute(),
     close: () => connection.close(),
   }
 }
