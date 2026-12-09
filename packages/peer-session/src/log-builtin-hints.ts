@@ -170,6 +170,7 @@ export class LogBuiltinHints {
 
   async #scan(): Promise<void> {
     const builtins = this.#o.builtins
+    if (!builtins.prefetching) return
     const policy = this.#o.derive?.policy ?? { mode: 'execute' as const }
     const found = new Set<ProvidedBuiltin>()
     for (const b of this.#o.session.bindings()) {

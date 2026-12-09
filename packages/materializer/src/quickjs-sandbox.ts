@@ -1167,7 +1167,8 @@ export class QuickJsSandbox {
             // the start. The interrupted attempt left nothing behind but unreachable CAS nodes,
             // and only the final attempt's meter and result are reported.
             provisions++
-            if (await this.#provide(err, input.logId ?? null)) continue
+            // A failed (or aborted) load leaves the call interrupted: a fault of this host
+            if (await this.#provide(err, input.logId ?? null).catch(() => false)) continue
             throw err
           }
           if (err instanceof DerivationPendingError && input.derive !== undefined) {

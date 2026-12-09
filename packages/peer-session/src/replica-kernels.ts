@@ -275,8 +275,10 @@ export class ReplicaKernels {
   async loadSqlite(reason: 'required' | 'declared' = 'required'): Promise<SqliteBuiltinDriver> {
     if (this.#driver !== undefined) return this.#driver
     const driver = await this.#o.builtins.load('chronolog:sqlite', { reason })
-    this.#o.sandboxOptions.reducerHost?.useSqliteWasm?.(driver.wasmModule)
-    this.#driver ??= driver
+    if (this.#driver === undefined) {
+      this.#driver = driver
+      this.#o.sandboxOptions.reducerHost?.useSqliteWasm?.(driver.wasmModule)
+    }
     return this.#driver
   }
 
