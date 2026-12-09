@@ -142,6 +142,25 @@ describe('checkpoints: a reader starts from the newest trusted checkpoint, not f
     await app.close()
   }, 120_000)
 
+  it('a Paranoid log (every join approved) has no checkpoints: its readers replay', async () => {
+    const { host, owner, genesis } = await publicPage()
+    const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0, checkpoints: { publishEvery: 5 } })
+    for (let i = 0; i < 12; i++) await app.write('counter', 'inc', { i })
+    await app.sync()
+    await app.sync()
+    expect(await host.getLatestCheckpoint(genesis.logId, 'app')).not.toBeNull()
+    await app.setApprovalScope('every')
+    for (let i = 0; i < 12; i++) await app.write('counter', 'inc', { i })
+    await app.sync()
+    await app.sync()
+    const reader = await LogApplicationSession.open({ genesis, identity: createLogIdentity(), host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+    await reader.sync()
+    expect(reader.session.checkpointBaseOf('app')).toBeUndefined()
+    expect((await reader.query<{ n: number }>('counter', null)).n).toBe(24)
+    await reader.close()
+    await app.close()
+  }, 120_000)
+
   it('a private domain: the bundle is encrypted under the group, and a member starts from it', async () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity()

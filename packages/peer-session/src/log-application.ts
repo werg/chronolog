@@ -1972,7 +1972,9 @@ export class LogApplicationSession {
     if (!this.session.online) return
     try {
       if (boot) {
-        await this.session.bootFromHost({ beforeCatchUp: response => this.#startFromCheckpoints(response) })
+        await this.session.bootFromHost(this.#checkpointTrust === 'none'
+          ? { checkpoints: false }
+          : { beforeCatchUp: response => this.#startFromCheckpoints(response) })
         this.#needsBoot = false
       }
       const res = await this.session.syncWithHost()
@@ -2085,7 +2087,8 @@ export class LogApplicationSession {
 
   /** Publish checkpoints of the domains `publishEvery` facts past their last one (owner and admin devices). */
   async #checkpointIfDue(): Promise<void> {
-    if (this.#checkpointEvery === 0 || !this.isAdministrator()) return
+    // A Paranoid log's readers replay: nothing to publish for them
+    if (this.#checkpointEvery === 0 || !this.isAdministrator() || this.approvalScope === 'every') return
     for (const spec of this.session.domains) {
       const tip = this.session.chainTipOf(spec.domain)
       if (tip === undefined) continue

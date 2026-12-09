@@ -722,6 +722,8 @@ export interface BootRequest {
   readonly authProof?: BootAuthProof
   readonly trustedClaimers?: ReadonlySet<string>
   readonly knownPositions?: Readonly<Record<string, number>>
+  /** `false`: the reader replays from the genesis, so the answer offers no checkpoints (and its delta starts where the reader stands). */
+  readonly checkpoints?: boolean
 }
 
 export interface BootResponse {
@@ -2558,8 +2560,9 @@ export class LogService {
         if (dom.spec.label !== 'public' && !authenticated) continue
         domainStatements[dName] = dom.tip!
 
-        // Choose newest acceptable checkpoint matching client's trustedClaimers rule
-        const allCps = dom.ladder.list()
+        // The newest checkpoint the reader accepts: none for a reader that replays, and none on a log
+        // whose every join needs approval (Paranoid: its readers compute the state themselves)
+        const allCps = request.checkpoints === false || log.authority.approvalScope === 'every' ? [] : dom.ladder.list()
         let bestCp: LadderCheckpoint | null = null
         for (let i = allCps.length - 1; i >= 0; i--) {
           const cp = allCps[i]!
@@ -6503,6 +6506,8 @@ export class LogSession {
         const authority = await this.#verifiedAuthorityAt(chain, authorityGenesis, header.authority.height, header.authority.registers)
         const role = effectiveRole(authority.registers.toRecord(), authorityGenesis, claim.signerHex)
         if (role === null || !trustedRoles.has(role)) throw new Error('CHECKPOINT_CLAIMER_UNTRUSTED')
+        // A Paranoid log (every join approved): its readers compute the state themselves
+        if (authority.registers.approvalScope === 'every') throw new Error('CHECKPOINT_PARANOID_LOG')
         // The content: every node the header names, each hashing to its name
         const byHash = new Map(decoded.nodes.map(n => [n.hash, n]))
         if (header.nodes.some(h => !byHash.has(h)) || decoded.nodes.length !== header.nodes.length) throw new Error('CHECKPOINT_CONTENT_INCOMPLETE')
@@ -7036,6 +7041,8 @@ export class LogSession {
   async bootFromHost(options?: {
     readonly authenticated?: boolean
     readonly trustedClaimers?: ReadonlySet<string>
+    /** `false`: replay from the genesis; the boot answer offers no checkpoints. */
+    readonly checkpoints?: boolean
     /**
      * Runs once the boot answer is in and lockboxes are open, before the authority is pulled: the
      * place to start empty domains from the answer's checkpoints (`installCheckpoints`), so
@@ -7065,6 +7072,7 @@ export class LogSession {
         logId: this.logId,
         ...(authProof !== undefined ? { authProof } : {}),
         ...(options?.trustedClaimers !== undefined ? { trustedClaimers: options.trustedClaimers } : {}),
+        ...(options?.checkpoints === false ? { checkpoints: false } : {}),
         knownPositions,
       })
     }
