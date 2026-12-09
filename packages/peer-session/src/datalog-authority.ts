@@ -155,6 +155,44 @@ export const DEFAULT_GUEST_LIMITS: Required<GuestLimits> = Object.freeze({
   maxFactBytes: 64 * 1024,
 })
 
+/**
+ * How much settled history the log's service keeps (`history_retention`). `all`: every fact's body,
+ * forever. `auto` (the default, also when the register is absent): the service may drop the bodies
+ * of facts a checkpoint covers once they are old and the domain is large, never eagerly: only
+ * behind the domain's second-newest checkpoint, older than `minAgeMs`, in a domain past
+ * `minEntries`. Family facts (what following forks import) and the authority's history are always
+ * kept, and a Paranoid log (every join approved) keeps everything, since its readers replay.
+ */
+export interface HistoryRetention {
+  readonly keep: 'all' | 'auto'
+  readonly minAgeMs?: number
+  readonly minEntries?: number
+}
+
+export const DEFAULT_HISTORY_RETENTION: Required<HistoryRetention> = Object.freeze({
+  keep: 'auto',
+  minAgeMs: 30 * 86_400_000,
+  minEntries: 10_000,
+})
+
+/** A `history_retention` register in canonical form, or null when malformed. */
+export function parseHistoryRetention(raw: unknown): HistoryRetention | null {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const v = raw as Record<string, unknown>
+  if (Object.keys(v).some(k => k !== 'keep' && k !== 'minAgeMs' && k !== 'minEntries')) return null
+  if (v.keep !== 'all' && v.keep !== 'auto') return null
+  if (v.minAgeMs !== undefined && (!isInt(v.minAgeMs) || v.minAgeMs < 86_400_000 || v.minAgeMs > 3650 * 86_400_000)) return null
+  if (v.minEntries !== undefined && (!isInt(v.minEntries) || v.minEntries < 1_000)) return null
+  if (v.keep === 'all') return { keep: 'all' }
+  return { keep: 'auto', ...(v.minAgeMs !== undefined ? { minAgeMs: v.minAgeMs } : {}), ...(v.minEntries !== undefined ? { minEntries: v.minEntries } : {}) }
+}
+
+/** The retention a log's registers say, with the defaults filled in; `all` on a Paranoid log. */
+export function historyRetentionOf(regs: Pick<AuthorityRegisters, 'historyRetention' | 'approvalScope'>): Required<HistoryRetention> {
+  if (regs.approvalScope === 'every') return { ...DEFAULT_HISTORY_RETENTION, keep: 'all' }
+  return { ...DEFAULT_HISTORY_RETENTION, ...(regs.historyRetention ?? {}) }
+}
+
 /** Most fact ids one `withdraw` names. */
 export const MAX_WITHDRAW_FACTS = 256
 /** Most topics a `guest_writes` names. */
@@ -338,6 +376,7 @@ export type AuthorityAssertion =
    * them. Guests never bind, upgrade or assert authority, and folds tell them apart (`ctx.guest`).
    */
   | { readonly relation: 'guest_writes'; readonly guestWrites: GuestWritesRegister | null }
+  | { readonly relation: 'history_retention'; readonly retention: HistoryRetention | null }
   /**
    * Stop a guest key or an account (`account:<id>`) from writing as a guest or joining (needs
    * `admin`), or lift the ban (`banned: false`). Members leave with `revoke_device`.
@@ -970,6 +1009,11 @@ function assertionToPart(a: AuthorityAssertion): FactPart {
       return { kind: 'assertion', relation: 'open_join', tuple: [a.role] }
     case 'open_roles':
       return { kind: 'assertion', relation: 'open_roles', tuple: [[...a.roles].sort().join(',')] }
+    case 'history_retention': {
+      const r = a.retention === null ? null : parseHistoryRetention(a.retention)
+      if (a.retention !== null && r === null) throw new Error('AUTHORITY_MALFORMED: invalid history_retention')
+      return { kind: 'assertion', relation: 'history_retention', tuple: [r === null ? '' : bytesToHex(encodeKernelCbor(r))] }
+    }
     case 'guest_writes':
       return { kind: 'assertion', relation: 'guest_writes', tuple: [a.guestWrites === null ? '' : bytesToHex(encodeKernelCbor(canonicalGuestWrites(a.guestWrites)))] }
     case 'ban':
@@ -1175,6 +1219,13 @@ export function partToAssertion(part: FactPart): AuthorityAssertion | null {
       const roles = t[0] === '' ? [] : t[0].split(',')
       if (!roles.every((r, i) => OPEN_ROLES.has(r) && (i === 0 || roles[i - 1]! < r))) return null
       return { relation: 'open_roles', roles: roles as AuthorityRole[] }
+    }
+    case 'history_retention': {
+      if (t.length !== 1 || typeof t[0] !== 'string') return null
+      if (t[0] === '') return { relation: 'history_retention', retention: null }
+      let retention: HistoryRetention | null
+      try { retention = parseHistoryRetention(decodeKernelCbor(hexToBytes(t[0]))) } catch { return null }
+      return retention === null ? null : { relation: 'history_retention', retention }
     }
     case 'guest_writes': {
       if (t.length !== 1 || typeof t[0] !== 'string') return null
@@ -2113,6 +2164,8 @@ export interface AuthorityRegistersRecord {
   readonly recoveryRequests?: ReadonlyMap<string, RecoveryRequestRegister>
   /** Writes without joining (`guest_writes`); absent: none. */
   readonly guestWrites?: GuestWritesRegister | null
+  /** How much history the service keeps (`history_retention`); absent: the default. */
+  readonly historyRetention?: HistoryRetention | null
   /** Banned guest keys and accounts (`ban`). */
   readonly banned?: ReadonlySet<string>
   /** Withdrawn facts (`withdraw`). */
@@ -2499,6 +2552,8 @@ export class AuthorityRegisters {
   readonly recoveryRequests = new Map<string, RecoveryRequestRegister>()
   /** Writes without joining (`guest_writes`); null: none. */
   guestWrites: GuestWritesRegister | null = null
+  /** How much history the service keeps (`history_retention`); null: the default (`historyRetentionOf`). */
+  historyRetention: HistoryRetention | null = null
   /** Banned guest keys and accounts (`ban`: a key's hex, or `account:<id>`). */
   readonly banned = new Set<string>()
   /** Withdrawn facts (`withdraw`), by fact id. */
@@ -2559,6 +2614,7 @@ export class AuthorityRegisters {
     r.guardians = this.guardians
     for (const [k, v] of this.recoveryRequests) r.recoveryRequests.set(k, v)
     r.guestWrites = this.guestWrites
+    r.historyRetention = this.historyRetention
     for (const v of this.banned) r.banned.add(v)
     for (const v of this.withdrawn) r.withdrawn.add(v)
     for (const [k, v] of this.displayNames) r.displayNames.set(k, v)
@@ -2603,6 +2659,7 @@ export class AuthorityRegisters {
       ...(this.guardians !== null ? { guardians: this.guardians } : {}),
       ...(this.recoveryRequests.size > 0 ? { recoveryRequests: this.recoveryRequests } : {}),
       ...(this.guestWrites !== null ? { guestWrites: this.guestWrites } : {}),
+      ...(this.historyRetention !== null ? { historyRetention: this.historyRetention } : {}),
       ...(this.banned.size > 0 ? { banned: this.banned } : {}),
       ...(this.withdrawn.size > 0 ? { withdrawn: this.withdrawn } : {}),
       ...(this.displayNames.size > 0 ? { displayNames: this.displayNames } : {}),
@@ -2645,6 +2702,7 @@ export class AuthorityRegisters {
     r.guardians = record.guardians ?? null
     for (const [k, v] of record.recoveryRequests ?? []) r.recoveryRequests.set(k, v)
     r.guestWrites = record.guestWrites ?? null
+    r.historyRetention = record.historyRetention ?? null
     for (const v of record.banned ?? []) r.banned.add(v)
     for (const v of record.withdrawn ?? []) r.withdrawn.add(v)
     for (const [k, v] of record.displayNames ?? []) r.displayNames.set(k, v)
@@ -3392,6 +3450,11 @@ export function applyAuthorityFact(
         case 'guest_writes': {
           if (!has('admin')) return reject('AUTHORITY_UNAUTHORIZED', 'letting guests write, or stopping them, needs admin')
           next.guestWrites = a.guestWrites
+          break
+        }
+        case 'history_retention': {
+          if (!has('admin')) return reject('AUTHORITY_UNAUTHORIZED', 'setting how much history the log keeps needs admin')
+          next.historyRetention = a.retention
           break
         }
         case 'ban': {

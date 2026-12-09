@@ -108,6 +108,11 @@ export {
   parseGuestWrites,
   type GuestLimits,
   type GuestWritesRegister,
+  // How much settled history the service keeps
+  DEFAULT_HISTORY_RETENTION,
+  historyRetentionOf,
+  parseHistoryRetention,
+  type HistoryRetention,
   sequencerChainOf,
   signHostRequest,
   statementInChain,

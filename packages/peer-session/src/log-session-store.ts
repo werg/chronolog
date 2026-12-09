@@ -223,6 +223,11 @@ export class LogSessionStore {
     this.#put(`hc/${seg(domain)}`, 1)
   }
 
+  /** Note that `domain`'s kept history no longer goes back to height 0 (it started again from a checkpoint). */
+  markHistoryIncomplete(domain: string): void {
+    this.#del(`hc/${seg(domain)}`)
+  }
+
   async #getMany(keys: readonly string[]): Promise<readonly (Uint8Array | null)[]> {
     return this.#store.getMany ? this.#store.getMany(keys) : Promise.all(keys.map(k => this.#store.get(k)))
   }

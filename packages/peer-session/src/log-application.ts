@@ -16,7 +16,7 @@ import type { ApplicationContent, ContentGetOptions } from './content.js'
 import type { casMirrorContentSource as casMirrorContentSourceFn } from './content-mirror.js'
 import { isPrivateContentReference, type BlobReference, type ContentPutInput, type ContentPutOptions } from './content-bytes.js'
 import type { CasMirrorClient } from './cas-mirror.js'
-import { MAX_WITHDRAW_FACTS, type GuestWritesRegister, defaultJoinRoleOf, displayNameKey, effectiveRole, validDisplayName, recoveryShareCount, groupAdmits, inviteAccountDigest, inviteIdOf, isProposable, proposalEndorsements, proposalIdOf, quorumApproverAccounts, signInviteRedeem, type DelegableRole, type DelegationGrant, type DelegationViewChanges, type QuorumConfig, type ProposalRegister, type GroupPolicy, type BranchPolicy, type AdmissionMode, type ApprovalScope, type AuthorityAssertion, type AuthorityRole, type InviteRegister, type JoinAttestation, type JoinRequest, type ReleaseFile, type ReleaseRegister } from './datalog-authority.js'
+import { DEFAULT_HISTORY_RETENTION, MAX_WITHDRAW_FACTS, historyRetentionOf, type GuestWritesRegister, type HistoryRetention, defaultJoinRoleOf, displayNameKey, effectiveRole, validDisplayName, recoveryShareCount, groupAdmits, inviteAccountDigest, inviteIdOf, isProposable, proposalEndorsements, proposalIdOf, quorumApproverAccounts, signInviteRedeem, type DelegableRole, type DelegationGrant, type DelegationViewChanges, type QuorumConfig, type ProposalRegister, type GroupPolicy, type BranchPolicy, type AdmissionMode, type ApprovalScope, type AuthorityAssertion, type AuthorityRole, type InviteRegister, type JoinAttestation, type JoinRequest, type ReleaseFile, type ReleaseRegister } from './datalog-authority.js'
 import { createSessionEffects, type LogSessionEffects } from './effect-release.js'
 import { openLogSqlBranch, type LogSqlBranch } from './log-sql-branch.js'
 import { createGuardians, openRecoveryShare, rebuildRecoveryKeyring, recoveryMatchCode, sealRecoveryShare, type RecoveryGuardianSpec } from './log-recovery.js'
@@ -1410,6 +1410,21 @@ export class LogApplicationSession {
     await this.#authority([{ relation: 'open_roles', roles: [...new Set(roles)].sort() }])
   }
 
+  /** How much settled history the log's service keeps (`history_retention`), defaults filled in. */
+  historyRetention(): Required<HistoryRetention> {
+    const regs = this.session.authority?.latest().registers
+    return regs === undefined ? { ...DEFAULT_HISTORY_RETENTION } : historyRetentionOf(regs)
+  }
+
+  /**
+   * Set how much history the service keeps (needs `admin`): `{ keep: 'all' }` keeps every fact's
+   * body; `{ keep: 'auto', minAgeMs?, minEntries? }` (the default, also `null`) lets it drop old
+   * bodies a checkpoint covers. A Paranoid log keeps everything whatever this says.
+   */
+  async setHistoryRetention(retention: HistoryRetention | null): Promise<void> {
+    await this.#authority([{ relation: 'history_retention', retention }])
+  }
+
   /** Who may write without joining (`guest_writes`), where and how much; null: nobody. */
   guestWrites(): GuestWritesRegister | null {
     return this.session.authority?.latest().registers.guestWrites ?? null
@@ -2284,7 +2299,14 @@ export class LogApplicationSession {
           : { beforeCatchUp: response => this.#startFromCheckpoints(response) })
         this.#needsBoot = false
       }
-      const res = await this.session.syncWithHost()
+      let res = await this.session.syncWithHost()
+      // The service no longer keeps history some domain had not read (its retention): start those
+      // domains again from the newest checkpoint, then go on from there
+      const behind = this.session.prunedBehind()
+      if (behind.length > 0 && this.#checkpointTrust !== 'none') {
+        await this.session.bootFromHost({ beforeCatchUp: response => this.#startFromCheckpoints(response, new Set(behind)) })
+        res = await this.session.syncWithHost()
+      }
       await this.#checkpointIfDue()
       await this.#ensureWrapKey()
       await this.#rotateStale()
@@ -2311,21 +2333,21 @@ export class LogApplicationSession {
    */
   #readingCheckpoints = false
 
-  async #startFromCheckpoints(response: BootResponse): Promise<void> {
+  async #startFromCheckpoints(response: BootResponse, rebase?: ReadonlySet<string>): Promise<void> {
     if (this.#checkpointTrust === 'none') return
     this.#readingCheckpoints = true
     try {
-      await this.#startFromCheckpointsNow(response)
+      await this.#startFromCheckpointsNow(response, rebase)
     } finally {
       this.#readingCheckpoints = false
     }
   }
 
-  async #startFromCheckpointsNow(response: BootResponse): Promise<void> {
+  async #startFromCheckpointsNow(response: BootResponse, rebase?: ReadonlySet<string>): Promise<void> {
     const candidates: { checkpoint: LadderCheckpoint; bundle: Uint8Array }[] = []
     for (const [domain, cp] of Object.entries(response.bestCheckpoints)) {
       if (cp === null || cp.bundle === undefined) continue
-      if (this.session.chainTipOf(domain) !== undefined || this.session.checkpointBaseOf(domain) !== undefined) continue
+      if (rebase !== undefined ? !rebase.has(domain) : (this.session.chainTipOf(domain) !== undefined || this.session.checkpointBaseOf(domain) !== undefined)) continue
       try {
         const parts: Uint8Array[] = []
         for (const ref of cp.bundle.refs) {
@@ -2339,7 +2361,7 @@ export class LogApplicationSession {
       }
     }
     if (candidates.length === 0) return
-    const res = await this.session.installCheckpoints(candidates)
+    const res = await this.session.installCheckpoints(candidates, rebase !== undefined ? { rebase } : undefined)
     for (const r of res.refused) this.checkpointNotes.set(r.domain, r.reason)
     for (const d of res.installed) {
       this.checkpointNotes.delete(d)

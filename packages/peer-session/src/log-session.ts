@@ -124,6 +124,7 @@ import {
   isBindConfig,
   guestStanding,
   guestLimitsOf,
+  historyRetentionOf,
   credentialOf,
   credentialPart,
 } from './datalog-authority.js'
@@ -907,6 +908,8 @@ interface HostDomainRuntime {
   nextPosition: number
   /** The domain's latest statement (`null` only while the log is opening). */
   tip: DomainSettlementStatement | null
+  /** The last position whose body the retention policy considered (`#pruneHistory`); 0: none. */
+  prunedThrough: number
 }
 
 /**
@@ -937,6 +940,16 @@ interface HostLogState {
 /** Where a log service keeps each record in its `BytesStore`. */
 const seg = (part: string): string => encodeURIComponent(part)
 const pad = (n: number): string => String(n).padStart(15, '0')
+/** A `submitEntries` call waiting in its domain's queue. */
+interface SubmitWaiter {
+  readonly items: readonly { readonly publicFact?: SignedFact; readonly encryptedEnvelope?: EncryptedFactEnvelope }[]
+  readonly resolve: (results: readonly SubmitEntryResult[]) => void
+  readonly reject: (err: unknown) => void
+}
+
+/** Most entries one checkpoint's retention pass drops the bodies of (`#pruneHistory`). */
+const PRUNE_BATCH_ENTRIES = 2_000
+
 const LogStoreKeys = {
   log: (logId: string) => `log/${logId}/`,
   /** A domain's persistent Negentropy index (`NegentropyIndex`); rebuilt, never transferred. */
@@ -1077,6 +1090,7 @@ interface StoredDomainHead {
   readonly tip: DomainSettlementStatement | null
   readonly tracker: SettlementTrackerSnapshot
   readonly ladder: readonly LadderCheckpoint[]
+  readonly prunedThrough?: number
 }
 
 /** The authority's committed root and claim; its registers are stored row by row (`LogStoreKeys.authorityRow`). */
@@ -1483,6 +1497,11 @@ export class LogService {
 
   /** Wall clock that signed requests are checked against (not a log's logical clock). */
   readonly #now: () => number
+  readonly #batchWindowMs: number
+  /** Submits waiting to share a statement, by log and domain (`submitEntries`). */
+  readonly #submitQueues = new Map<string, { waiters: SubmitWaiter[]; scheduled: boolean }>()
+  /** When each log and domain last settled a statement from submits (wall clock). */
+  readonly #lastBatchAt = new Map<string, number>()
   readonly #suspendedAccount: ((logId: string, accountId: string) => boolean) | null
 
   constructor(options?: {
@@ -1495,8 +1514,16 @@ export class LogService {
      * (`PRINCIPAL_SUSPENDED`), before an administrator removes them on the log itself.
      */
     readonly suspendedAccount?: (logId: string, accountId: string) => boolean
+    /**
+     * Statements per domain at most one per this many milliseconds under load (0, the default:
+     * none held back). A write after a quiet spell is settled at once; writes arriving within the
+     * window of the last statement wait for it to pass and share the next statement, so a busy
+     * log costs the service one statement and one signature a window, not one a write.
+     */
+    readonly batchWindowMs?: number
   }) {
     this.#now = options?.now ?? Date.now
+    this.#batchWindowMs = Math.max(0, Math.min(10_000, Math.floor(options?.batchWindowMs ?? 0)))
     this.#suspendedAccount = options?.suspendedAccount ?? null
     this.identity = options?.identity ?? createLogIdentity({ accountId: 'log-service' })
     this.store = options?.store ?? new MemoryBytesStore()
@@ -1673,6 +1700,7 @@ export class LogService {
       tip: dom.tip,
       tracker: dom.tracker.snapshot(),
       ladder: dom.ladder.list(),
+      ...(dom.prunedThrough > 0 ? { prunedThrough: dom.prunedThrough } : {}),
     }
     this.#put(LogStoreKeys.domain(log.genesis.logId, name), head)
   }
@@ -1751,6 +1779,7 @@ export class LogService {
         ladder,
         nextPosition: head.nextPosition,
         tip: head.tip,
+        prunedThrough: head.prunedThrough ?? 0,
       })
     }
     const subscriptions = new Map<string, NoticeSubscription>()
@@ -1865,6 +1894,47 @@ export class LogService {
     return this.#get<StoredLogEntry>(LogStoreKeys.entry(log.genesis.logId, domain, idx.position))
   }
 
+  /**
+   * Drop the bodies of settled facts the log's retention lets go (`history_retention`, by default
+   * `auto`): behind the domain's second-newest checkpoint, older than its `minAgeMs`, in a domain
+   * past `minEntries`; a batch per checkpoint, never the authority's, never a family fact (what
+   * following forks import), never on a Paranoid log. The entry stays, without its body, so its
+   * statement still verifies; a reader behind it starts again from a checkpoint (`HISTORY_PRUNED`).
+   */
+  async #pruneHistory(log: HostLogState, domain: string): Promise<void> {
+    if (domain === AUTHORITY_DOMAIN) return
+    const retention = historyRetentionOf(log.authority)
+    if (retention.keep === 'all') return
+    const dom = log.domains.get(domain)!
+    if (dom.nextPosition - 1 < retention.minEntries) return
+    const ladder = dom.ladder.list()
+    if (ladder.length < 2) return
+    const cut = await this.#statementAt(log, domain, ladder[ladder.length - 2]!.height)
+    if (cut === null) return
+    const before = this.#now() - retention.minAgeMs
+    const logId = log.genesis.logId
+    const last = Math.min(cut.to, dom.prunedThrough + PRUNE_BATCH_ENTRIES)
+    const times = new Map<number, number>()
+    let through = dom.prunedThrough
+    for (let p = dom.prunedThrough + 1; p <= last; p++) {
+      const entry = await this.#get<StoredLogEntry>(LogStoreKeys.entry(logId, domain, p))
+      if (entry === null) break
+      let time = times.get(entry.statementHeight)
+      if (time === undefined) {
+        time = (await this.#statementAt(log, domain, entry.statementHeight))?.time ?? Number.MAX_SAFE_INTEGER
+        times.set(entry.statementHeight, time)
+      }
+      if (time > before) break
+      const target = entry.publicFact?.target ?? entry.encryptedEnvelope?.target
+      if (target !== undefined && target.kind !== 'family') {
+        const { publicFact: _f, encryptedEnvelope: _e, ...kept } = entry
+        this.#put(LogStoreKeys.entry(logId, domain, p), kept)
+      }
+      through = p
+    }
+    dom.prunedThrough = through
+  }
+
   /** Drop a withdrawn fact's body wherever the log settled it (garbage collection of `withdraw`). */
   async #dropWithdrawnBody(log: HostLogState, factId: string): Promise<void> {
     for (const domain of log.domains.keys()) {
@@ -1966,6 +2036,7 @@ export class LogService {
         ),
         ladder: new CheckpointLadder(),
         nextPosition: 1,
+        prunedThrough: 0,
         tip: null,
       })
     }
@@ -2667,7 +2738,7 @@ export class LogService {
       readonly encryptedEnvelope?: EncryptedFactEnvelope
     },
   ): Promise<SubmitEntryResult> {
-    return this.#run(async () => (await this.#submitEntries(logId, params.domain, [params]))[0]!)
+    return this.submitEntries(logId, { domain: params.domain, items: [params] }).then(r => r[0]!)
   }
 
   /** Sequence up to `SUBMIT_BATCH_ENTRIES` facts of one domain under one statement; a result per item. */
@@ -2678,7 +2749,58 @@ export class LogService {
       readonly items: readonly { readonly publicFact?: SignedFact; readonly encryptedEnvelope?: EncryptedFactEnvelope }[]
     },
   ): Promise<readonly SubmitEntryResult[]> {
-    return this.#run(() => this.#submitEntries(logId, params.domain, params.items))
+    if (params.items.length > SUBMIT_BATCH_ENTRIES) return Promise.reject(new Error(`SUBMIT_BATCH_TOO_LARGE: at most ${SUBMIT_BATCH_ENTRIES} entries`))
+    if (params.items.length === 0) return Promise.resolve([])
+    // Submits that wait together share one statement (group commit): calls arriving while
+    // another commit runs, or within the batch window of the last statement
+    const key = `${logId}\0${params.domain}`
+    return new Promise<readonly SubmitEntryResult[]>((resolve, reject) => {
+      let q = this.#submitQueues.get(key)
+      if (q === undefined) this.#submitQueues.set(key, (q = { waiters: [], scheduled: false }))
+      q.waiters.push({ items: params.items, resolve, reject })
+      if (!q.scheduled) this.#scheduleSubmits(key, logId, params.domain)
+    })
+  }
+
+  #scheduleSubmits(key: string, logId: string, domain: string): void {
+    const q = this.#submitQueues.get(key)!
+    q.scheduled = true
+    const wait = this.#batchWindowMs === 0 ? 0 : Math.max(0, (this.#lastBatchAt.get(key) ?? -Infinity) + this.#batchWindowMs - this.#now())
+    const flush = () => { void this.#run(() => this.#flushSubmits(key, logId, domain)).catch(() => undefined) }
+    if (wait > 0) setTimeout(flush, wait)
+    else flush()
+  }
+
+  /** Settle the waiting submits of one log and domain under one statement, up to a batch's worth. */
+  async #flushSubmits(key: string, logId: string, domain: string): Promise<void> {
+    const q = this.#submitQueues.get(key)
+    if (q === undefined) return
+    const taken: SubmitWaiter[] = []
+    let count = 0
+    while (q.waiters.length > 0 && count + q.waiters[0]!.items.length <= SUBMIT_BATCH_ENTRIES) {
+      const w = q.waiters.shift()!
+      taken.push(w)
+      count += w.items.length
+    }
+    if (q.waiters.length === 0) this.#submitQueues.delete(key)
+    else {
+      // The rest go in the next statement, at once
+      q.scheduled = false
+      this.#lastBatchAt.delete(key)
+      this.#scheduleSubmits(key, logId, domain)
+    }
+    try {
+      const results = await this.#submitEntries(logId, domain, taken.flatMap(w => w.items))
+      if (this.#batchWindowMs > 0) this.#lastBatchAt.set(key, this.#now())
+      let at = 0
+      for (const w of taken) {
+        w.resolve(results.slice(at, at + w.items.length))
+        at += w.items.length
+      }
+    } catch (err) {
+      for (const w of taken) w.reject(err)
+      throw err
+    }
   }
 
   /**
@@ -3032,9 +3154,23 @@ export class LogService {
         }
       }
       const cp: LadderCheckpoint = { height: params.height, stateRoot: params.stateRoot, claim, ...(bundle !== undefined ? { bundle: { roots: [...bundle.roots], refs: [...bundle.refs] } } : {}) }
+      const before = dom.ladder.list()
       dom.ladder.add(cp)
-      this.#saveDomain(log, params.domain)
       await this.#retain(logId, [params.stateRoot, ...(bundle?.roots ?? [])])
+      // Checkpoints the ladder thinned out: their content goes, unless a kept one names it too
+      const kept = dom.ladder.list()
+      const keptRoots = new Set(kept.flatMap(k => [k.stateRoot, ...(k.bundle?.roots ?? [])]))
+      for (const gone of before) {
+        if (kept.some(k => k.height === gone.height && k.stateRoot === gone.stateRoot)) continue
+        for (const r of [gone.stateRoot, ...(gone.bundle?.roots ?? [])]) {
+          if (keptRoots.has(r)) continue
+          this.#del(LogStoreKeys.logRoot(logId, r))
+          this.#del(LogStoreKeys.rootHolder(r, logId))
+          this.#del(LogStoreKeys.content(logId, r))
+        }
+      }
+      await this.#pruneHistory(log, params.domain)
+      this.#saveDomain(log, params.domain)
       return cp
     })
   }
@@ -6489,6 +6625,15 @@ export class LogSession {
     return this.#authorityView
   }
 
+  /**
+   * The authority height this device has verified: its verified chain tip, which counts heights
+   * that settled no fact (a write after a quiet spell links a fresh one), so never below the view's
+   * last fact. A domain fact linking a height at or below it folds settled.
+   */
+  #authorityReached(): number {
+    return Math.max(this.#authorityView?.height ?? 0, this.#chainTips.get(AUTHORITY_DOMAIN)?.height ?? 0)
+  }
+
   #authorityCursor = 0
   #chainFor: { readonly takeovers: readonly SequencerTakeover[]; readonly chain: SequencerChain } | null = null
 
@@ -6597,6 +6742,14 @@ export class LogSession {
       this.#settledEngines.delete(domain)
       await this.#rebuildDomainEngine(domain)
     }
+  }
+
+  /** Domains whose unread history the service dropped (`HISTORY_PRUNED`): they start again from a checkpoint. */
+  readonly #prunedBehind = new Set<string>()
+
+  /** Domains this device fell behind the service's kept history on: install a newer checkpoint with `rebase`. */
+  prunedBehind(): readonly string[] {
+    return [...this.#prunedBehind]
   }
 
   /** Domains whose checkpoint base was made before the log's latest withdrawal (`#foldWithoutWithdrawn`). */
@@ -6745,7 +6898,7 @@ export class LogSession {
       if (base === undefined || tip === undefined || base.applied !== settled.length) return null
       if ((this.#cursors.get(domain) ?? 0) !== tip.to) return null
       const authorityHeight = tip.statement.links.authorityHeight
-      if (this.#authorityView!.height < authorityHeight || this.#authorityView!.baseHeight > authorityHeight) return null
+      if (this.#authorityReached() < authorityHeight || this.#authorityView!.baseHeight > authorityHeight) return null
       // A state still holding facts withdrawn since its own base is not one to hand on
       if (this.#checkpointStale.has(domain)) return null
       const withdrawn = this.#authorityView!.latest().registers.withdrawn.size
@@ -6759,7 +6912,8 @@ export class LogSession {
         height: tip.height,
         position: tip.to,
         statementHash: tip.hash,
-        authority: { height: authority.height, registers: authority.registers.toRecord() },
+        // The height the statement links (one that settled no fact has the registers of the one before)
+        authority: { height: authorityHeight, registers: authority.registers.toRecord() },
         state,
         nodes: nodes.map(n => n.hash),
         ...(withdrawn > 0 ? { withdrawn } : {}),
@@ -6815,9 +6969,18 @@ export class LogSession {
    */
   async installCheckpoints(
     candidates: readonly { readonly checkpoint: LadderCheckpoint; readonly bundle: Uint8Array }[],
-    options?: { readonly trustedRoles?: readonly AuthorityRole[] },
+    options?: {
+      readonly trustedRoles?: readonly AuthorityRole[]
+      /**
+       * Domains to start again from the checkpoint though they hold history: ones the service's
+       * kept history moved past (`prunedBehind`). The checkpoint must reach past the domain's cursor;
+       * the history before it is left behind (and this device no longer restores the service).
+       */
+      readonly rebase?: ReadonlySet<string>
+    },
   ): Promise<{ readonly installed: readonly string[]; readonly refused: readonly { readonly domain: string; readonly reason: string }[] }> {
     const trustedRoles = new Set<AuthorityRole>(options?.trustedRoles ?? ['owner', 'admin'])
+    const rebase = options?.rebase ?? new Set<string>()
     const refused: { domain: string; reason: string }[] = []
     const installed: string[] = []
     if (!this.host) return { installed, refused: candidates.map(() => ({ domain: '?', reason: 'SESSION_NO_HOST' })) }
@@ -6834,7 +6997,9 @@ export class LogSession {
         const spec = this.#domainSpecs.get(domain)
         if (header?.format !== LOG_CHECKPOINT_FORMAT || header.logId !== this.logId || spec === undefined) throw new Error('CHECKPOINT_NOT_THIS_LOG')
         if (checkpointStateRoot(decoded.headerText) !== checkpoint.stateRoot || header.height !== checkpoint.height) throw new Error('CHECKPOINT_ROOT_MISMATCH')
-        if ((this.#cursors.get(domain) ?? 0) > 0 || (this.#settledHistory.get(domain)?.length ?? 0) > 0) throw new Error('CHECKPOINT_DOMAIN_NOT_EMPTY')
+        if (rebase.has(domain)) {
+          if (header.position <= (this.#cursors.get(domain) ?? 0)) throw new Error('CHECKPOINT_BEHIND_CURSOR')
+        } else if ((this.#cursors.get(domain) ?? 0) > 0 || (this.#settledHistory.get(domain)?.length ?? 0) > 0) throw new Error('CHECKPOINT_DOMAIN_NOT_EMPTY')
         const signed = spec.label !== 'public'
         const statement = await this.host.getStatement(this.logId, domain, header.height, signed ? { reader: this.#request('pull', this.logId, { domain }) } : undefined)
         if (statement === null || statement.domain !== domain || statement.log !== this.logId || !statementInChain(chain, statement)) throw new Error('CHECKPOINT_STATEMENT_UNSIGNED')
@@ -6883,6 +7048,13 @@ export class LogSession {
       this.#checkpointBases.set(header.domain, base)
       this.#store?.putDomainBase(header.domain, base)
       this.#settledEngines.delete(header.domain)
+      if (rebase.has(header.domain)) {
+        // The settled history so far is in the checkpoint's state; its facts stay known as settled
+        this.#settledHistory.set(header.domain, [])
+        this.#historyComplete.delete(header.domain)
+        this.#store?.markHistoryIncomplete(header.domain)
+        this.#prunedBehind.delete(header.domain)
+      }
       const tip: ChainTip = { height: a.statement.height, hash: header.statementHash, to: header.position, statement: a.statement }
       this.#setCursor(header.domain, header.position, tip)
       installed.push(header.domain)
@@ -8168,6 +8340,15 @@ export class LogSession {
           const pulled = await this.#withHostClock(() => this.host!.pullAfter(this.logId, dName, cursor, {
             reader: this.#request('pull', this.logId, { domain: dName }),
           }))
+          // The service no longer keeps history this device has not read yet (`history_retention`):
+          // the domain starts again from a newer checkpoint (`installCheckpoints` with `rebase`)
+          const pruned = pulled.entries.find(e => e.position > cursor && e.publicFact === undefined && e.encryptedEnvelope === undefined
+            && this.#authorityView?.withdrawn(e.factId, Number.MAX_SAFE_INTEGER) !== true)
+          if (pruned !== undefined) {
+            this.#prunedBehind.add(dName)
+            rejected.push({ factId: `domain:${dName}`, code: 'HISTORY_PRUNED', reason: `${dName}: the service dropped history from position ${pruned.position}; start again from a checkpoint` })
+            break
+          }
           const walk = await this.#walkChain(dName, cursor, pulled.entries, pulled.statements, pulled.takeovers, true)
           const page = await this.#ingestChainedPage(dName, cursor, pulled.entries, walk)
           pulledCount += page.newCount
@@ -8201,6 +8382,15 @@ export class LogSession {
       } finally {
         if (domainTouched) await this.#rebuildDomainEngine(dName)
       }
+    }
+
+    // A domain statement may link an authority height settled after the authority was pulled above
+    // (a write after a quiet spell settles a fresh one): pull it, so those commands fold settled now
+    const authorityHeight = this.#authorityReached()
+    const waiting = [...this.#chainTips].filter(([d, t]) => d !== AUTHORITY_DOMAIN && t.statement.links.authorityHeight > authorityHeight).map(([d]) => d)
+    if (waiting.length > 0 && !this.#divergence.has(AUTHORITY_DOMAIN)) {
+      await this.#pullAuthority()
+      for (const d of waiting) await this.#rebuildDomainEngine(d)
     }
 
     await this.#store?.flush()
@@ -8434,7 +8624,7 @@ export class LogSession {
     for (let i = base.applied; i < settled.length; i++) {
       const rec = settled[i]!
       // A command folds under the authority its statement links: wait for the authority to get there
-      if (this.#authorityView !== null && rec.links.authorityHeight > this.#authorityView.height) break
+      if (this.#authorityView !== null && rec.links.authorityHeight > this.#authorityReached()) break
       await this.#syncBindings(base.engine, domain, rec.links.authorityHeight)
       // Replay each settled command strictly against its exact committed `links.foreignImports` cut!
       await base.engine.applyBatch({
@@ -9094,7 +9284,7 @@ export class LogSession {
     const settled = this.#settledHistory.get(domain) ?? []
     for (const rec of settled) {
       if (maxHeight !== undefined && rec.height > maxHeight) break
-      if (this.#authorityView !== null && rec.links.authorityHeight > this.#authorityView.height) break
+      if (this.#authorityView !== null && rec.links.authorityHeight > this.#authorityReached()) break
       await this.#syncBindings(engine, domain, rec.links.authorityHeight)
       const { outcomes } = await engine.applyBatch({
         facts: [rec.fact],

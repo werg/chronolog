@@ -6,6 +6,10 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ## Unreleased
 
+- Page-log history retention: the `history_retention` authority register (`app.setHistoryRetention`, `historyRetentionOf`, default `{ keep: 'auto', minAgeMs: 30 days, minEntries: 10000 }`; `keep: 'all'` and Paranoid logs keep everything). When an owner or admin device publishes a checkpoint, the service drops the bodies of a batch (up to 2,000) of old entries behind the domain's second-newest checkpoint, keeping each entry's position, id, label and time so statements still verify; the authority and family facts are never pruned, and dropped checkpoints release their content retention. A reader whose unread range was pruned gets `HISTORY_PRUNED` and `LogApplicationSession` rebases that domain onto the newest checkpoint (`installCheckpoints(..., { rebase })`).
+- Sequencer batching: `submitEntry`/`submitEntries` calls that wait together settle under one statement (group commit), and `new LogService({ batchWindowMs })` settles at most one statement per domain a window under load (a write after a quiet spell is settled at once).
+- A domain statement linking an authority height that settled no fact no longer blocks checkpoints or settled folds on a device whose authority view's last fact is older.
+
 ### Outer shell
 
 - Effects on the page log, with the v2 session's model: `createSessionEffects` takes a `LogApplicationSession` (`app.effects()`, `LogSessionEffects`: `request`, `release`, `releases`) and releases a program's `ctx.effectId(slot, generation)` effects from the log's final prefix (new `LogSession.queryFinal`, settlement `{ kind: 'log-final' }`), from the sealed `chronolog/effects` program `bindLogEffects(app, config)` binds; `app.deliverEffects({ sink })` / `deliverLogEffects` is a resumable delivery pass with a durable per-sink cursor; `createTransactionalEffectSink` takes either session. Removed `createLogApplicationEffects` and `logEffectId` (an effect named by `(fact, part)` was released again when a request was retried). Layer 3 property in `@chronolog/verify` (exactly once across lost replies, crashes, retried requests and replicas).
