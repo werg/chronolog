@@ -6,6 +6,7 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ## Unreleased
 
+- A domain fold no longer refolds the log's authority for every command: `LogAuthorityView` keeps the last few folded states besides its checkpoints, so a command's linked height and the latest (asked in turn) no longer evict each other, and a reader folding N commands under A authority facts checks O(N + A) signatures instead of O(N x A). Layer 3 property in `@chronolog/verify` (every answer equals a fresh fold under any arrival order).
 - Edge checks: `edgeCheckLogCall(method, args, { maxSignatures })` checks a write call's signatures in a stateless tier in front of the service and returns receipts; `acceptLogCallReceipts` (the service's tier, from a channel it controls) takes them so the service does not check those signatures again (`collectMLDSA65Receipts` / `acceptMLDSA65Receipts` in `@chronolog/protocol/primitives`).
 - Cacheable public pulls: `connectLogService(base, { pullByGet: true })` sends an unsigned `pullAfter` as `GET <base>/pullAfter?a=<wire args>&s=<last notice>.<writes>`, and `createLogServiceHandler` answers it with `Cache-Control: public` (`PULL_CACHE_SETTLED_SECONDS` for a page with more after it, `PULL_CACHE_TAIL_SECONDS` for the last page when the pull names a notice). `LogSession` no longer signs pulls of public domains. `openLogServiceHost({ batchWindowMs })`.
 - Wire: a byte string of 512 bytes or more that repeats in one message (an author's key on every fact) is sent once (`$B`, then `$r`).

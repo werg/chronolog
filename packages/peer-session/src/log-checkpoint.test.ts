@@ -80,6 +80,28 @@ describe('checkpoints: a reader starts from the newest trusted checkpoint, not f
     await again.close()
   }, 300_000)
 
+  it('a fold below the checkpoint interval checks each fact once, however many authority facts came after it', async () => {
+    const { host, owner, genesis } = await publicPage()
+    const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0, checkpoints: { publishEvery: 0 } })
+    for (let i = 0; i < 60; i++) await app.write('counter', 'inc', { i })
+    await app.sync()
+    await app.close()
+    // Devices admitted after the data: each data fact links an older authority height than the latest
+    for (let i = 0; i < 12; i++) await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: createLogIdentity().publicKeyHex, role: 'reader' })
+
+    clearMLDSA65Memo()
+    resetPerfCounters()
+    const reader = await LogApplicationSession.open({ genesis, identity: createLogIdentity(), host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+    await reader.sync()
+    expect((await reader.query<{ n: number }>('counter', null)).n).toBe(60)
+    expect(reduces()).toBeLessThanOrEqual(60 + 5)
+    // Signature checks, fresh or remembered, stay linear in the 74 facts read (about 115): the
+    // authority is not folded again for every command, which made it about 1,000
+    const checks = verifies() + (perfCounters()['mldsa65.memo'] ?? 0)
+    expect(checks).toBeLessThanOrEqual(2 * (60 + 14))
+    await reader.close()
+  }, 120_000)
+
   it('follows new facts after starting from a checkpoint, and keeps following across reopen', async () => {
     const { host, owner, genesis } = await publicPage()
     const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0, checkpoints: { publishEvery: 20 } })

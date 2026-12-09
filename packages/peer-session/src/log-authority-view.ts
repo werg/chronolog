@@ -35,6 +35,12 @@ export interface AuthorityAt {
 }
 
 const CHECKPOINT_EVERY = 32
+/**
+ * Folded states kept besides the checkpoints. A fold asks for two heights in turn (a command's
+ * linked height, then the latest for withdrawals); with one cursor each question refolded the
+ * other's facts, re-checking their signatures, so a domain fold cost O(facts x authority facts).
+ */
+const RECENT_STATES = 4
 const AGENT_ACCOUNT = /^agent:./u
 
 /**
@@ -52,7 +58,8 @@ export class LogAuthorityView {
   readonly #ids = new Set<string>()
   /** States after the first `i` entries, for `i` a multiple of CHECKPOINT_EVERY. */
   readonly #checkpoints = new Map<number, AuthorityAt>()
-  #cursor: { count: number; at: AuthorityAt } | null = null
+  /** Recently folded states by entry count, least recently used first (`RECENT_STATES`). */
+  readonly #recent = new Map<number, AuthorityAt>()
   /** Facts the service settled that this replay refused (divergence evidence). */
   readonly diverged: { readonly factId: string; readonly height: number; readonly code: string }[] = []
   /** The height the view starts from: 0, or a verified base's (`base`). Facts at or below it are known. */
@@ -112,7 +119,7 @@ export class LogAuthorityView {
     }
     if (firstChanged !== Infinity) {
       for (const k of [...this.#checkpoints.keys()]) if (k > firstChanged) this.#checkpoints.delete(k)
-      if (this.#cursor !== null && this.#cursor.count > firstChanged) this.#cursor = null
+      for (const k of [...this.#recent.keys()]) if (k > firstChanged) this.#recent.delete(k)
       // Refusals from the fold being redone are decided again, under the facts now before them
       const redone = new Set(this.#entries.slice(firstChanged).map(e => e.factId))
       for (let i = this.diverged.length - 1; i >= 0; i--) if (redone.has(this.diverged[i]!.factId)) this.diverged.splice(i, 1)
@@ -131,16 +138,17 @@ export class LogAuthorityView {
       else hi = mid
     }
     const count = lo
-    let start: { count: number; at: AuthorityAt }
-    if (this.#cursor !== null && this.#cursor.count <= count && this.#cursor.count >= count - CHECKPOINT_EVERY) {
-      start = this.#cursor
-    } else {
-      const base = Math.floor(count / CHECKPOINT_EVERY) * CHECKPOINT_EVERY
-      let k = base
-      while (!this.#checkpoints.has(k)) k -= CHECKPOINT_EVERY
-      start = { count: k, at: this.#checkpoints.get(k)! }
-      if (this.#cursor !== null && this.#cursor.count <= count && this.#cursor.count > k) start = this.#cursor
+    const known = this.#recent.get(count)
+    if (known !== undefined) {
+      this.#recent.delete(count)
+      this.#recent.set(count, known)
+      return known
     }
+    // Fold from the closest state at or below `count`: a checkpoint, or a recently folded state
+    let k = Math.floor(count / CHECKPOINT_EVERY) * CHECKPOINT_EVERY
+    while (!this.#checkpoints.has(k)) k -= CHECKPOINT_EVERY
+    let start = { count: k, at: this.#checkpoints.get(k)! }
+    for (const [c, at] of this.#recent) if (c <= count && c > start.count) start = { count: c, at }
     let { registers, evaluation } = start.at
     for (let i = start.count; i < count; i++) {
       const e = this.#entries[i]!
@@ -158,7 +166,8 @@ export class LogAuthorityView {
       }
     }
     const at: AuthorityAt = { height: count === 0 ? this.baseHeight : this.#entries[count - 1]!.height, registers, evaluation }
-    this.#cursor = { count, at }
+    this.#recent.set(count, at)
+    if (this.#recent.size > RECENT_STATES) this.#recent.delete(this.#recent.keys().next().value!)
     return at
   }
 
