@@ -70,7 +70,7 @@ import {
 } from './wasm-sandbox.js'
 import type { CostSchedule, UsageVector } from '@chronolog/kernel'
 import { JsonBridge, VIEW_PRELUDE } from './vm-json-bridge.js'
-import { contentResourceHashes } from './resource-refs.js'
+import { contentResourceHashes } from '@chronolog/records'
 import { meteredCasOf, PAGES_MODULE_SHIM, PROLLY_MODULE_SHIM, type CasNodeMeter } from './pages-bridge.js'
 import { MACHINE_CYCLES_PER_FUEL, MACHINE_MODULE_SHIM, MachineInstance, machineEmulatorModule, type MachineGrant } from './machine-bridge.js'
 import { DERIVE_MODULE_SHIM, DerivationPendingError, type DeriveHost, type DeriveRequest } from './derive-bridge.js'
@@ -79,8 +79,9 @@ import { admissionActorIsTimeIndependent, isStandardAdmissionModule } from './st
 import { ensureVmImageSlot, hasVmImageSlot, retainVmImage, retireVmImageSlot, touchVmImage, vmImageSlot } from './quickjs-images.js'
 import { executionAuthorHead, executionReceipt, executionTopicHead, type ExecutionStateView } from './execution-state.js'
 import type { ReducerHost } from './reducer-host.js'
-import { MissingDependencyError, OperationalTimeoutError, UnsupportedReducerRuntimeError } from './sandbox-errors.js'
-export { MissingDependencyError, OperationalTimeoutError, UnsupportedReducerRuntimeError, UnsupportedInterpretationScopeError } from './sandbox-errors.js'
+import { HostFaultError, MissingDependencyError, OperationalTimeoutError, UnsupportedReducerRuntimeError } from './sandbox-errors.js'
+import { guardedCasOf, hostFaultOf } from './cas-fault-guard.js'
+export { HostFaultError, MissingDependencyError, OperationalTimeoutError, UnsupportedReducerRuntimeError, UnsupportedInterpretationScopeError } from './sandbox-errors.js'
 
 export const QUICKJS_RUNTIME_ID = DEFAULT_RUNTIME_MANIFEST.js
 export const CRYPTO_BUILTIN_ID = 'crypto@5'
@@ -130,6 +131,40 @@ const MEMORY_CHECK_TICKS = 64
 function heapUsedBytes(runtime: QuickJSRuntime): number {
   const match = /^memory used\s+\d+\s+(\d+)/mu.exec(runtime.dumpMemoryUsage())
   return match === null ? 0 : Number(match[1])
+}
+
+/** The QuickJS build's linear-memory maximum (`maximum: 32768` pages): the same on every host. */
+const QUICKJS_MEMORY_MAX_BYTES = 2 ** 31
+
+/** Growth of a QuickJS instance's memory that the host refused (`watchGrowth`). */
+interface GrowthWatch { refused: number }
+const growthWatches = new WeakMap<WebAssembly.Memory, GrowthWatch>()
+
+/**
+ * Count the times the host refuses to grow `qjs`'s linear memory below the build's own maximum. The
+ * engine's allocator asks for memory through `memory.grow` and turns a refusal into an out-of-memory
+ * error the program could catch; the sandbox reads the count around each invocation instead, so a
+ * refusal ends the invocation as a host fault or, at the program's measured limit, as `vm:limit`.
+ */
+function watchGrowth(qjs: QuickJSWASMModule): GrowthWatch {
+  const memory = qjs.getWasmMemory()
+  let watch = growthWatches.get(memory)
+  if (watch === undefined) {
+    const w: GrowthWatch = { refused: 0 }
+    Object.defineProperty(memory, 'grow', {
+      configurable: true,
+      value: (delta: number): number => {
+        try {
+          return WebAssembly.Memory.prototype.grow.call(memory, delta)
+        } catch (err) {
+          if (memory.buffer.byteLength + delta * 65_536 <= QUICKJS_MEMORY_MAX_BYTES) w.refused++
+          throw err
+        }
+      },
+    })
+    growthWatches.set(memory, (watch = w))
+  }
+  return watch
 }
 
 /** `JSRuntime` words of this QuickJS-NG build (wasm32): `malloc_state` and `malloc_gc_threshold`. */
@@ -453,6 +488,19 @@ export interface ReducerInvocationInput {
   }[])
   /** Visible topic states; read lazily by `ctx.topic()` / `ctx.query()` through host calls. */
   readonly topics: Readonly<Record<string, JsonValue>>
+  /**
+   * What content the invocation may read, so that what it reads is a function of its inputs and not
+   * of what this device happens to hold. Given, every content root it opens (`chronolog:cas` reads,
+   * page, prolly and SQLite roots, `chronolog:wasm` modules) and every link it writes must be
+   * `declared`, referenced from its state, a readable topic or its binding's `config`
+   * (`contentResourceHashes`), produced by the invocation, linked from a node it read, or named in a
+   * `chronolog:derive` answer; anything else ends it as `content:undeclared` before any read, and so
+   * does a returned value, or a derivation request, that references such content. Nested queries
+   * inherit it. The page-log fold passes the content a fact declares (its references), which the
+   * service holds before it settles the fact, so a fold never waits on content nobody publishes.
+   * A derivation run gets the content its request and descriptor name (see `DerivationTable`).
+   */
+  readonly contentReads?: { readonly declared: readonly string[] }
   /** The topic binding's `config`, exposed deep-frozen as `ctx.config`. */
   readonly config?: JsonValue
   readonly cas: ContentAddressedStore
@@ -798,6 +846,18 @@ interface StackLatch {
   corrupted: boolean
   /** Shared with nested queries: catching a forbidden dependency cannot turn it into a result. */
   forbiddenDependency: string | undefined
+  /**
+   * The device failed under the invocation (storage, memory growth, a host allocation): latched by
+   * every host bridge and by the guarded CAS at the fault's source, shared with nested queries, and
+   * thrown out of the invocation whatever the program did with the error it saw.
+   */
+  hostFault: HostFaultError | null
+  /** Content outside the invocation's `contentReads` it reached for: the call ends `content:undeclared`. */
+  undeclaredContent: string | undefined
+}
+
+function newStackLatch(): StackLatch {
+  return { exhausted: false, corrupted: false, forbiddenDependency: undefined, hostFault: null, undeclaredContent: undefined }
 }
 
 /** Uncatchable host-level signal that the invocation's stack is exhausted (see `QUICKJS_STACK_BYTES`). */
@@ -845,6 +905,14 @@ export class QuickJsSandbox {
   /** Content-addressed immutable cache: casHash -> parsed chronolog-pkg/v1 manifest or decoded UTF-8 JS source. */
   readonly #moduleCache = new Map<string, DecodedCasModule>()
   readonly #wasmSandbox = new WasmSandbox()
+  /** The invocation tree running now: where the guarded CAS reports a host fault (`#guardCas`). */
+  #faultLatch: StackLatch | null = null
+  readonly #faultSink = { fault: (err: HostFaultError): void => { if (this.#faultLatch !== null) this.#faultLatch.hostFault ??= err } }
+
+  /** `cas` as the program's builtins see it: every storage failure a host fault (`guardedCasOf`). */
+  #guardCas(cas: ContentAddressedStore): ContentAddressedStore {
+    return guardedCasOf(this, cas, () => this.#faultSink)
+  }
 
   readonly #onObservationRead: QuickJsSandboxOptions['onObservationRead']
   readonly #onKeyExposureRead: QuickJsSandboxOptions['onKeyExposureRead']
@@ -1019,7 +1087,7 @@ export class QuickJsSandbox {
                 topics: input.topics,
                 ...(input.config === undefined ? {} : { config: input.config }),
                 host: {
-                  cas: input.cas,
+                  cas: this.#guardCas(input.cas),
                   readPartition,
                   writePartition: input.casPartition,
                   readOnly: input.readOnly,
@@ -1036,7 +1104,7 @@ export class QuickJsSandbox {
           if (this.#vmImages && (!hasVmImageSlot(this.#wasmModule, 0) || !hasVmImageSlot(this.#wasmModule, 1))) {
             await Promise.all([ensureVmImageSlot(this.#wasmModule, 0), ensureVmImageSlot(this.#wasmModule, 1)])
           }
-          const result = this.#invokeSync(qjs, input, 0, fuel, { exhausted: false, corrupted: false, forbiddenDependency: undefined })
+          const result = this.#invokeSync(qjs, input, 0, fuel, newStackLatch())
           if (fuel.stuck) throw new ReducerStuckError()
           return result
         } catch (err) {
@@ -1109,6 +1177,7 @@ export class QuickJsSandbox {
       ...(input.authorityGrants === undefined ? {} : { authorityGrants: input.authorityGrants }),
       ...(input.localViewReader === undefined ? {} : { localViewReader: input.localViewReader }),
       ...(input.foldHeads === undefined ? {} : { foldHeads: input.foldHeads }),
+      ...(input.contentReads === undefined ? {} : { contentReads: input.contentReads }),
       state: topicState,
       payload: normalizeJsonValue(rawQueryInput),
       topics: input.topics,
@@ -1182,21 +1251,29 @@ export class QuickJsSandbox {
     input: ReducerInvocationInput,
     depth: number,
     fuel: FuelMeter,
-    stack: StackLatch = { exhausted: false, corrupted: false, forbiddenDependency: undefined },
+    stack: StackLatch = newStackLatch(),
     purity?: PurityProbe,
   ): ReducerInvocationResult {
+    const outerLatch = this.#faultLatch
+    this.#faultLatch = stack
     try {
       const result = this.#invokeContext(qjs, input, depth, fuel, stack, purity)
+      // A host fault decides the invocation whatever the program made of the error it saw
+      if (stack.hostFault !== null) throw stack.hostFault
       if (!stack.exhausted) return result
       // A nested query or host bridge exhausted the stack; the reducer may have caught the error.
       if (depth > 0) throw new StackExhaustedSignal()
       return { ok: false, code: 'vm:stack_exhausted' }
     } catch (err) {
+      if (stack.hostFault !== null) throw stack.hostFault
+      const fault = hostFaultOf(err)
+      if (fault !== null) throw (stack.hostFault = fault)
       if (!(err instanceof StackExhaustedSignal) && !isHostStackOverflow(err)) throw err
       stack.exhausted = true
       if (depth > 0) throw err instanceof StackExhaustedSignal ? err : new StackExhaustedSignal()
       return { ok: false, code: 'vm:stack_exhausted' }
     } finally {
+      this.#faultLatch = outerLatch
       // A native overflow unwound through QuickJS's WASM frames: never reuse this instance.
       if (depth === 0 && stack.corrupted) retiredQuickJs.add(qjs)
     }
@@ -1240,13 +1317,40 @@ export class QuickJsSandbox {
     let openMachines: Map<number, MachineInstance> | null = null
     let nextMachineId = 1
     let interruption: MissingDependencyError | UnsupportedReducerRuntimeError | DerivationPendingError | null = null
+    /**
+     * Every host bridge (`callHost`, `callMember`, `callView`, nested queries, the module loader and
+     * normalizer, SQL's host functions) passes what it caught through here: a missing node, an
+     * unsupported runtime or a pending derivation interrupts, a host fault (`hostFaultOf`) latches
+     * `stack.hostFault`, and either ends the invocation at the next interrupt check, so the program
+     * cannot catch it.
+     */
     const latchInterruption = (error: unknown): void => {
       if (error instanceof MissingDependencyError || error instanceof UnsupportedReducerRuntimeError || error instanceof DerivationPendingError) interruption ??= error
+      else {
+        const fault = hostFaultOf(error)
+        if (fault !== null) stack.hostFault ??= fault
+      }
     }
+    /** The content store every builtin reads and writes: its failures are host faults. */
+    const cas = this.#guardCas(input.cas)
     const moduleLoadState: { error: Error | null } = { error: null }
     let timedOut = false
     /** The heap outgrew `maxMemoryBytes` (see `heapUsedBytes`); the call ends `vm:limit`. */
     let memoryExceeded = false
+    const growth = watchGrowth(slot !== undefined ? slot.qjs : qjs)
+    const refusedBefore = growth.refused
+    /**
+     * The host refused to grow memory during this invocation (the program may have caught the
+     * out-of-memory error it raised). Measured against the program's own limit: at or over it, the
+     * program ran out (`vm:limit`); under it, the device did (`stack.hostFault`).
+     */
+    const settleGrowth = (): void => {
+      if (growth.refused === refusedBefore || memoryExceeded || stack.hostFault !== null) return
+      let heap = -1
+      try { heap = heapUsedBytes(runtime) } catch { /* unmeasurable: decided as the device's */ }
+      if (heap >= input.maxMemoryBytes) memoryExceeded = true
+      else stack.hostFault = new HostFaultError(`memory: the host refused to grow the heap at ${heap < 0 ? 'unmeasured' : heap} of ${input.maxMemoryBytes} bytes`)
+    }
     let healthy = true
     const deadline = local ? Date.now() + this.#watchdogMs : Infinity
     /** Charge a host bridge; a thrown FuelExhaustedError latches the meter (interrupt follows). */
@@ -1261,7 +1365,7 @@ export class QuickJsSandbox {
       throw err
     }
     /** `chronolog:pages` / `chronolog:prolly` walks: every CAS node they touch is charged as it is visited. */
-    const metered = meteredCasOf(input.cas)
+    const metered = meteredCasOf(cas)
     const meterNodes: CasNodeMeter = (kind, bytes) => {
       fuel.chargeResource(kind === 'read' ? 'pageReads' : 'pageWrites', 1, hostBytesFuel(bytes))
     }
@@ -1273,7 +1377,29 @@ export class QuickJsSandbox {
      * produced by it) is state, which GC already follows; any other root came from the operation (its
      * payload or a foreign source), so it is a replay input and reported like `chronolog:cas` reads.
      */
+    /** Content an invocation under `contentReads` may open: see `ReducerInvocationInput.contentReads`. */
+    const contentScope = input.contentReads
+    let declaredContent: ReadonlySet<string> | null = null
+    let stateContent: ReadonlySet<string> | null = null
+    let topicContent: ReadonlySet<string> | null = null
+    let configContent: ReadonlySet<string> | null = null
+    /** Links of nodes this invocation read: reachable from content it was allowed to open. */
+    const linkedContent = new Set<string>()
+    const contentAdmitted = (hash: string): boolean => {
+      if (contentScope === undefined || producedRoots.has(hash) || linkedContent.has(hash)) return true
+      if ((declaredContent ??= new Set(contentScope.declared)).has(hash)) return true
+      if ((stateContent ??= new Set(contentResourceHashes([input.state]))).has(hash)) return true
+      if ((configContent ??= new Set(contentResourceHashes([input.config ?? null]))).has(hash)) return true
+      return (topicContent ??= new Set(contentResourceHashes([input.topics]))).has(hash)
+    }
+    /** Before any read: content outside the scope ends the call, whatever this device holds. */
+    const admitContent = (hash: string): void => {
+      if (contentAdmitted(hash)) return
+      stack.undeclaredContent ??= hash
+      throw new Error(`CONTENT_UNDECLARED:${hash}`)
+    }
     const reportRootRead = (hash: string): void => {
+      admitContent(hash)
       if (input.onCasRead === undefined || producedRoots.has(hash)) return
       stateRoots ??= new Set(contentResourceHashes([input.state]))
       if (!stateRoots.has(hash)) input.onCasRead(hash)
@@ -1286,7 +1412,11 @@ export class QuickJsSandbox {
     const readExecution = <T>(read: () => T): T => {
       try { return read() } catch (error) {
         if (error instanceof CasMissingNodeError) return tripMissing(error.hash, 'cas')
-        throw error
+        // The kernel wrote these registers: a read that fails otherwise is the device's fault
+        if (error instanceof MissingDependencyError || error instanceof HostFaultError) throw error
+        const fault = new HostFaultError(`execution state: ${error instanceof Error ? error.message : String(error)}`, { cause: error })
+        stack.hostFault ??= fault
+        throw fault
       }
     }
     // One lookup per question for SQL and `ctx` alike: a page-log fold's heads, else the execution state
@@ -1322,7 +1452,7 @@ export class QuickJsSandbox {
     }
     const inspectModule = (hash: string): DecodedCasModule => {
       modules?.add(hash)
-      return this.#inspectCasModuleSync(hash, input.cas, readPartition, h => tripMissing(h, 'module'))
+      return this.#inspectCasModuleSync(hash, cas, readPartition, h => tripMissing(h, 'module'))
     }
 
     const resolveCasTargetToCanonical = (ref: string, subpath: string): string | { error: Error } => {
@@ -1341,6 +1471,7 @@ export class QuickJsSandbox {
         if (subpath !== '.') return { error: new Error(`LEAF_MODULE_NO_SUBPATH:${ref}:${subpath}`) }
         return `cas:${hash}`
       } catch (err) {
+        latchInterruption(err)
         if (err instanceof MissingDependencyError) return { error: err }
         return { error: err instanceof Error ? err : new Error(String(err)) }
       }
@@ -1355,7 +1486,8 @@ export class QuickJsSandbox {
       const onLogOnly = input.executionEnvironment === 'on-log'
       const interrupt = onLogOnly
         ? (): boolean => {
-          if (interruption !== null || fuel.exhausted || stack.exhausted || memoryExceeded || stack.forbiddenDependency !== undefined) return true
+          settleGrowth()
+          if (interruption !== null || stack.hostFault !== null || fuel.exhausted || stack.exhausted || memoryExceeded || stack.forbiddenDependency !== undefined || stack.undeclaredContent !== undefined) return true
           try { fuel.chargeResource('jsTicks', 1, 1) } catch { return true }
           const used = fuel.used
           if ((used <= MEMORY_CHECK_TICKS ? (used & (used - 1)) === 0 : used % MEMORY_CHECK_TICKS === 0) &&
@@ -1371,7 +1503,8 @@ export class QuickJsSandbox {
           return false
         }
         : (): boolean => {
-          if (interruption !== null || fuel.exhausted || stack.exhausted || memoryExceeded) return true
+          settleGrowth()
+          if (interruption !== null || stack.hostFault !== null || fuel.exhausted || stack.exhausted || memoryExceeded || stack.undeclaredContent !== undefined) return true
           try { fuel.chargeResource('jsTicks', 1, 1) } catch { return true }
           const used = fuel.used
           if ((used <= MEMORY_CHECK_TICKS ? (used & (used - 1)) === 0 : used % MEMORY_CHECK_TICKS === 0) &&
@@ -1465,6 +1598,7 @@ export class QuickJsSandbox {
               if (fileEntry.kind !== 'source') return { error: new Error(`PACKAGE_FILE_NOT_SOURCE:${filePath}`) }
               return fileEntry.text
             } catch (err) {
+              latchInterruption(err)
               if (err instanceof MissingDependencyError) return { error: err }
               return { error: err instanceof Error ? err : new Error(String(err)) }
             }
@@ -1476,6 +1610,7 @@ export class QuickJsSandbox {
               if (entry.kind !== 'source') return { error: new Error(`MODULE_NOT_SOURCE:${moduleName}`) }
               return entry.text
             } catch (err) {
+              latchInterruption(err)
               if (err instanceof MissingDependencyError) return { error: err }
               return { error: err instanceof Error ? err : new Error(String(err)) }
             }
@@ -1508,6 +1643,7 @@ export class QuickJsSandbox {
                   }
                 }
               } catch (err) {
+                latchInterruption(err)
                 if (err instanceof MissingDependencyError) return { error: err }
                 const wrapped = err instanceof Error ? err : new Error(String(err))
                 moduleLoadState.error ??= wrapped
@@ -1541,6 +1677,7 @@ export class QuickJsSandbox {
               }
               return { error: new Error(`PACKAGE_FILE_NOT_FOUND:${pkgHash}/${resolved}`) }
             } catch (err) {
+              latchInterruption(err)
               if (err instanceof MissingDependencyError) return { error: err }
               return { error: err instanceof Error ? err : new Error(String(err)) }
             }
@@ -1563,6 +1700,7 @@ export class QuickJsSandbox {
                 }
               }
             } catch (err) {
+              latchInterruption(err)
               if (err instanceof MissingDependencyError) return { error: err }
               return { error: err instanceof Error ? err : new Error(String(err)) }
             }
@@ -1823,7 +1961,10 @@ export class QuickJsSandbox {
               const rawLinks = linksH === undefined ? [] : (exactDump(linksH))
               if (!Array.isArray(rawLinks) || !rawLinks.every(l => typeof l === 'string')) throw new Error('CAS_PUT_LINKS_INVALID')
               chargeBytes(bytes.byteLength)
-              const hash = input.cas.putSync(bytes, rawLinks, writePartition)
+              if (!rawLinks.every(l => /^[0-9a-f]{64}$/u.test(l))) throw new Error('CAS_PUT_LINKS_INVALID')
+              for (const link of rawLinks) admitContent(link)
+              const hash = cas.putSync(bytes, rawLinks, writePartition)
+              producedRoots.add(hash)
               return ctx.newString(hash)
             })
 
@@ -1831,11 +1972,13 @@ export class QuickJsSandbox {
               const rawHash = exactString(hashH)
               const hash = tryParseCasRef(rawHash) ?? rawHash
               if (!/^[0-9a-f]{64}$/u.test(hash)) throw new Error('CAS_HASH_INVALID')
-              const node = input.cas.getSync(hash, readPartition)
+              admitContent(hash)
+              const node = cas.getSync(hash, readPartition)
               if (node === null) {
                 tripMissing(hash, 'cas')
                 return ctx.undefined
               }
+              if (contentScope !== undefined) for (const link of node.links) linkedContent.add(link)
               input.onCasRead?.(hash)
               chargeBytes(node.bytes.byteLength)
               return ctx.newString(JSON.stringify({ bytesHex: bytesToHex(node.bytes), links: node.links }))
@@ -1849,13 +1992,14 @@ export class QuickJsSandbox {
               const rawRef = exactString(refH)
               const hash = tryParseCasRef(rawRef) ?? rawRef
               if (!/^[0-9a-f]{64}$/u.test(hash)) throw new Error('WASM_HASH_INVALID')
+              admitContent(hash)
               const exportName = exactString(exportH)
               const args = JSON.parse(exactString(argsJsonH)) as number[]
               if (!Array.isArray(args) || !args.every(n => typeof n === 'number' && Number.isFinite(n))) {
                 throw new Error('WASM_ARGS_INVALID')
               }
               const result = this.#wasmSandbox.invokeNumeric(hash, exportName, args, {
-                cas: input.cas,
+                cas,
                 readPartition,
                 writePartition,
                 readOnly: input.readOnly,
@@ -1870,10 +2014,11 @@ export class QuickJsSandbox {
               const rawRef = exactString(refH)
               const hash = tryParseCasRef(rawRef) ?? rawRef
               if (!/^[0-9a-f]{64}$/u.test(hash)) throw new Error('WASM_HASH_INVALID')
+              admitContent(hash)
               const exportName = exactString(exportH)
               const parsedInput = normalizeJsonValue(JSON.parse(exactString(inputJsonH)) as unknown)
               const result = this.#wasmSandbox.invokeJson(hash, exportName, parsedInput, {
-                cas: input.cas,
+                cas,
                 readPartition,
                 writePartition,
                 readOnly: input.readOnly,
@@ -1906,7 +2051,8 @@ export class QuickJsSandbox {
               authorLastOpId,
               topicQueryJson: (topic: string, inputJson: string) => {
                 try { return JSON.stringify(queryTopic(topic, inputJson)) } catch (err) {
-                  if (err instanceof MissingDependencyError || err instanceof UnsupportedReducerRuntimeError) throw err
+                  latchInterruption(err)
+                  if (err instanceof MissingDependencyError || err instanceof UnsupportedReducerRuntimeError || err instanceof HostFaultError) throw err
                   return null
                 }
               },
@@ -1923,7 +2069,8 @@ export class QuickJsSandbox {
                   }
                   return queryTopic('$admission', JSON.stringify(qInput)) === true
                 } catch (err) {
-                  if (err instanceof MissingDependencyError || err instanceof UnsupportedReducerRuntimeError) throw err
+                  latchInterruption(err)
+                  if (err instanceof MissingDependencyError || err instanceof UnsupportedReducerRuntimeError || err instanceof HostFaultError) throw err
                   return false
                 }
               },
@@ -1952,9 +2099,10 @@ export class QuickJsSandbox {
               const rawRoot = exactDump(rootH)
               if (rawRoot !== null && rawRoot !== undefined && typeof rawRoot !== 'string') throw new Error('SQLITE_ROOT_INVALID')
               const dbRoot = typeof rawRoot === 'string' ? parseCasRef(rawRoot) : null
+              if (dbRoot !== null) admitContent(dbRoot)
               const db = driver.openDb({
                 dbRoot,
-                cas: input.cas,
+                cas,
                 partition: input.casPartition,
                 actor: input.tx?.author ?? '0'.repeat(3904),
                 opId: input.tx?.opId ?? '0'.repeat(64),
@@ -1995,7 +2143,9 @@ export class QuickJsSandbox {
             bindFn('sqlCommit', (idH) => {
               const db = openDbs?.get(ctx.getNumber(idH))
               if (db === undefined) throw new Error('SQLITE_HANDLE_CLOSED')
-              return ctx.newString(casRef(db.commit()))
+              const root = db.commit()
+              producedRoots.add(root)
+              return ctx.newString(casRef(root))
             })
             bindFn('sqlClose', (idH) => {
               const id = ctx.getNumber(idH)
@@ -2238,6 +2388,8 @@ export class QuickJsSandbox {
               fuel.charge(HOST_CALL_FUEL)
               chargeBytes(utf8(json).length)
               const request = JSON.parse(json) as DeriveRequest
+              // A run reads what its request names: the reducer may name only what it may read
+              for (const hash of contentResourceHashes([request])) admitContent(hash)
               const answer = host.answer(request)
               if (answer === undefined) {
                 const err = new DerivationPendingError(request)
@@ -2245,6 +2397,8 @@ export class QuickJsSandbox {
                 throw err
               }
               if ('error' in answer) throw new Error(answer.error)
+              // What the answer names (machine checkpoints) is readable: its claim or its run published it
+              if (contentScope !== undefined) for (const hash of contentResourceHashes([answer.output])) linkedContent.add(hash)
               const out = canonicalJson(answer.output)
               chargeBytes(utf8(out).length)
               return ctx.newString(out)
@@ -2481,7 +2635,8 @@ export class QuickJsSandbox {
               try {
                 return queryTopic('$admission', JSON.stringify(qInput)) === true ? ctx.true : ctx.false
               } catch (err) {
-                if (err instanceof MissingDependencyError || err instanceof UnsupportedReducerRuntimeError) throw err
+                latchInterruption(err)
+                if (err instanceof MissingDependencyError || err instanceof UnsupportedReducerRuntimeError || err instanceof HostFaultError) throw err
                 return ctx.false
               }
             }
@@ -2586,6 +2741,8 @@ export class QuickJsSandbox {
           if (loadRes.error) {
             const dumped = ctx.dump(loadRes.error) as unknown
             loadRes.error.dispose()
+            settleGrowth()
+            if (stack.hostFault !== null) throw stack.hostFault
             if (interruption !== null) throw interruption as Error
             if (memoryExceeded) return { ok: false, code: 'vm:limit', detail: 'out of memory' }
             if (fuel.exhausted) return { ok: false, code: 'vm:fuel_exhausted' }
@@ -2686,9 +2843,19 @@ export class QuickJsSandbox {
           if (runResult.kind === 'error') runResult.error.dispose()
           return { ok: false, code: 'execution:external_dependency', detail: `${stack.forbiddenDependency} is unavailable in the on-log execution environment` }
         }
+        if (stack.undeclaredContent !== undefined) {
+          if (runResult.kind === 'error') runResult.error.dispose()
+          // A node missing before it was reached for, the program may have caught: that decides first
+          settleGrowth()
+          if (stack.hostFault !== null) throw stack.hostFault
+          if (interruption !== null) throw interruption as Error
+          return { ok: false, code: 'content:undeclared', detail: stack.undeclaredContent }
+        }
         if (runResult.kind === 'error') {
           const dumped = ctx.dump(runResult.error) as unknown
           runResult.error.dispose()
+          settleGrowth()
+          if (stack.hostFault !== null) throw stack.hostFault
           if (interruption !== null) throw interruption as Error
           if (memoryExceeded) return { ok: false, code: 'vm:limit', detail: 'out of memory' }
           if (fuel.exhausted) return { ok: false, code: 'vm:fuel_exhausted' }
@@ -2710,6 +2877,8 @@ export class QuickJsSandbox {
             }
           }
           const detail = formatJsError(dumped)
+          // An out-of-memory error here, with no growth refused (`settleGrowth`), is the engine's own
+          // allocation limit (`setMemoryLimit`, counted the same on every host)
           const code = /out of memory|memory limit/i.test(detail)
             ? 'vm:limit'
             : QUICKJS_STACK_ERROR.test(detail) || detail === 'WASM_STACK_EXHAUSTED'
@@ -2721,6 +2890,8 @@ export class QuickJsSandbox {
           return { ok: false, code, detail, ...withUsage }
         }
         const withUsage = input.costSchedule !== undefined || input.reportUsage === true ? { usage: fuel.usage() } : {}
+        settleGrowth()
+        if (stack.hostFault !== null) throw stack.hostFault
         if (interruption !== null) throw interruption as Error
         if (memoryExceeded) return { ok: false, code: 'vm:limit', detail: 'out of memory', ...withUsage }
         if (fuel.exhausted) return { ok: false, code: 'vm:fuel_exhausted', ...withUsage }
@@ -2735,6 +2906,11 @@ export class QuickJsSandbox {
         } catch (err) {
           if (err instanceof FuelExhaustedError) return { ok: false, code: 'vm:fuel_exhausted', ...withUsage }
           return { ok: false, code: 'vm:invalid_output', detail: err instanceof Error ? err.message : String(err), ...withUsage }
+        }
+        // What it returns (a reducer's next state) may reference only content it could have read
+        if (contentScope !== undefined) {
+          const undeclared = contentResourceHashes([value]).find(hash => !contentAdmitted(hash))
+          if (undeclared !== undefined) return { ok: false, code: 'content:undeclared', detail: undeclared, ...withUsage }
         }
         return { ok: true, value, ...withUsage }
       } catch (err) {
@@ -2764,7 +2940,7 @@ export class QuickJsSandbox {
       throw err
     } finally {
       cell.call = UNBOUND_CALL
-      if (timedOut || fuel.exhausted || interruption !== null || stack.exhausted || stack.forbiddenDependency !== undefined || memoryExceeded) healthy = false
+      if (timedOut || fuel.exhausted || interruption !== null || stack.hostFault !== null || stack.exhausted || stack.forbiddenDependency !== undefined || stack.undeclaredContent !== undefined || memoryExceeded) healthy = false
       if (slot !== undefined) {
         slot.busy = false
         if (stack.corrupted) retireVmImageSlot(slot)

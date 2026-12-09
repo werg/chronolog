@@ -2,7 +2,7 @@ import { utf8 } from '@chronolog/canonical'
 import { extractClaimAssertions } from '@chronolog/derivations'
 import { FoldInterruptedError, type SignedFact } from '@chronolog/kernel'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
-import type { CasPartition, ContentAddressedStore } from '@chronolog/records'
+import { contentResourceHashes, type CasPartition, type ContentAddressedStore } from '@chronolog/records'
 import { deriveKeys, deriveRecord, type DeriveHost, type DeriveKeys, type DeriveRequest, type DeriveRefusal } from './derive-bridge.js'
 import { MACHINE_PROFILE, readMachineDescriptor, type MachineDescriptor } from './machine-derivation.js'
 import { DEFAULT_RUNTIME_MANIFEST } from '@chronolog/protocol'
@@ -188,8 +188,11 @@ export class DerivationTable implements DeriveHost {
   async #executed(d: MachineDescriptor, request: DeriveRequest, keys: DeriveKeys): Promise<DerivationAnswer> {
     const run = await this.#execute(d, request)
     const partition = this.#options.partition ?? 'public'
-    const outputRoot = `cas:sha256-${await this.#options.cas.put(utf8(canonicalJson(run.output)), [], partition)}`
-    const readsRoot = `cas:sha256-${await this.#options.cas.put(utf8(canonicalJson(run.reads)), [], partition)}`
+    // Each node links the content it names (machine checkpoints, drive pages): a claim declares the
+    // two roots, so whoever settles it holds, and every replica can fetch, all that its output names
+    const store = (v: JsonValue) => this.#options.cas.put(utf8(canonicalJson(v)), contentResourceHashes([v]), partition)
+    const outputRoot = `cas:sha256-${await store(run.output)}`
+    const readsRoot = `cas:sha256-${await store(run.reads)}`
     return { request, keys, output: run.output, outputRoot, readsRoot, basis: 'executed', claimers: [] }
   }
 
@@ -294,7 +297,11 @@ export class DerivationTable implements DeriveHost {
     this.#options.onAnswer?.(a)
   }
 
-  /** A stored JSON value; absent content is skipped, or (`strict`) fetched: the fold waits for it. */
+  /**
+   * A stored JSON value that links every content it names (as `#executed` stores it, so that
+   * holding the root's closure is holding what it names); anything else counts as absent. Absent
+   * content is skipped, or (`strict`) fetched: the fold waits for it.
+   */
   async #readJson(ref: string, strict = false): Promise<JsonValue | undefined> {
     const m = CAS_REF.exec(ref)
     if (m === null) return undefined
@@ -303,12 +310,22 @@ export class DerivationTable implements DeriveHost {
       if (strict) throw new MissingDependencyError(m[1]!, 'cas')
       return undefined
     }
-    try { return JSON.parse(new TextDecoder().decode(node.bytes)) as JsonValue } catch { return undefined }
+    let value: JsonValue
+    try { value = JSON.parse(new TextDecoder().decode(node.bytes)) as JsonValue } catch { return undefined }
+    const links = new Set(node.links)
+    return contentResourceHashes([value]).every(h => links.has(h)) ? value : undefined
   }
 
+  /**
+   * A run reads only what its request names (inputs, context, a claimed read set) and its
+   * descriptor: the reducer that asked could read all of it, so it is held wherever the fold runs.
+   * Anything else it reaches for ends it `content:undeclared`, which `#execute` treats as a fault of
+   * the run, never as its outcome: a replica that trusted a claim would otherwise fold differently.
+   */
   #invoke(d: MachineDescriptor, method: 'derive' | 'query', state: JsonValue, payload: JsonValue) {
     const partition = this.#options.partition ?? 'public'
     return this.#options.sandbox.invoke({
+      contentReads: { declared: contentResourceHashes([state, payload, d.emulator, d.host.module, d.host.imports]) },
       imports: { ...d.host.imports, [HOST_SPECIFIER]: d.host.module },
       builtins: DEFAULT_RUNTIME_MANIFEST.builtins,
       // The host imports `chronolog:machine` whatever it is asked; only `derive` opens a machine
@@ -344,7 +361,7 @@ export class DerivationTable implements DeriveHost {
    */
   async #execute(d: MachineDescriptor, request: DeriveRequest): Promise<{ output: JsonValue; reads: JsonValue }> {
     const res = await this.#invoke(d, 'derive', null, { inputs: request.inputs, context: request.context, emulator: d.emulator })
-    if (!res.ok && !(this.#options.isDeterministicCode?.(res.code) ?? false)) {
+    if (!res.ok && (res.code === 'content:undeclared' || !(this.#options.isDeterministicCode?.(res.code) ?? false))) {
       // Not the run's outcome but this device's: the fold waits and tries again
       throw new FoldInterruptedError({ reason: 'host-fault', detail: `DERIVATION_RUN_FAILED:${res.code}${res.detail === undefined ? '' : `: ${res.detail}`}` })
     }

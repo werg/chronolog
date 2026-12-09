@@ -37,6 +37,8 @@ export const ALLOWED_PAGES_IMPORTS = new Set(['open', 'size', 'read', 'write', '
 export const WASM_FUEL_GLOBAL_EXPORT = '__chronolog_fuel'
 /** Export name of the injected call-depth counter global (reserved). */
 export const WASM_DEPTH_GLOBAL_EXPORT = '__chronolog_depth'
+/** Export name of the injected flag set when the host refused `memory.grow` below the maximum (reserved). */
+export const WASM_GROW_REFUSED_GLOBAL_EXPORT = '__chronolog_grow_refused'
 
 /** A module the deterministic WASM profile refuses (malformed, non-MVP feature, unmeterable construct). */
 export class WasmModuleRejectedError extends Error {
@@ -69,6 +71,10 @@ export class WasmModuleRejectedError extends Error {
 //   call on every engine (`vm:stack_exhausted`), well before any native stack limit.
 // - Memory: at most one memory, which must declare a maximum; a call is refused (`vm:limit`) when
 //   that maximum exceeds genesis `maxMemoryBytes`, so `memory.grow` failures are deterministic.
+//   A host may still refuse to grow a memory below its maximum (it is out of memory itself): every
+//   `memory.grow` is followed by a check that, when the grow failed although the new size was within
+//   the maximum, sets the exported `__chronolog_grow_refused` flag and traps, so the program never
+//   sees that `-1` and the call ends as a fault of the host, not as the program's outcome.
 // - Floats: every arithmetic op that may produce a NaN with a platform-dependent payload
 //   (add/sub/mul/div/sqrt/min/max/ceil/floor/trunc/nearest/demote/promote) is followed by a
 //   select that replaces any NaN with the canonical quiet NaN, making results bit-identical.
@@ -386,11 +392,30 @@ function depthExitSequence(depthGlobal: number, weight: number): number[] {
 interface FunctionMetering {
   readonly fuelGlobal: number
   readonly depthGlobal: number
+  readonly growGlobal: number
+  /** The memory's declared maximum in pages (`memory.grow` beyond it fails on every host). */
+  readonly memoryMaxPages: number
   /** Block type (encoded) of the function's results, for the depth-accounting wrapper block. */
   readonly resultBlockType: readonly number[]
   readonly parameterWeight: number
   readonly policy: InstrumentationPolicy
   readonly stats: { maxFuelDebit: number; sites: number }
+}
+
+/**
+ * After `memory.grow` (the delta saved in `delta`, the result on the stack): a `-1` for a size within
+ * the declared maximum is the host's refusal, so raise the flag and trap; otherwise leave the result.
+ */
+function growCheckSequence(growGlobal: number, delta: number, result: number, maxPages: number): number[] {
+  const d = encodeU32(delta)
+  const g = encodeU32(result)
+  return [
+    0x22, ...g, 0x41, 0x7f, 0x46, 0x04, 0x40,
+    0x3f, 0x00, 0xad, 0x20, ...d, 0xad, 0x7c, 0x42, ...encodeS64(BigInt(maxPages)), 0x58, 0x04, 0x40,
+    0x41, 0x01, 0x24, ...encodeU32(growGlobal), 0x00,
+    0x0b, 0x0b,
+    0x20, ...g,
+  ]
 }
 
 function instrumentFunctionBody(body: Uint8Array, typeParamCount: number, metering: FunctionMetering): number[] {
@@ -408,11 +433,13 @@ function instrumentFunctionBody(body: Uint8Array, typeParamCount: number, meteri
     if (localCount > 50_000) throw new WasmModuleRejectedError('too_many_locals')
     locals.push(...encodeU32(n), t)
   }
-  // Three scratch locals appended after all existing ones: i32 (bulk length), f32, f64 (NaN checks).
+  // Four scratch locals appended after all existing ones: i32 (bulk length, grow delta), f32, f64
+  // (NaN checks), i32 (grow result). The frame weight counts three, as it did before the fourth.
   const scratchI32 = localCount
   const scratchF32 = localCount + 1
   const scratchF64 = localCount + 2
-  const out: number[] = [...encodeU32(localGroups + 3), ...locals, 0x01, 0x7f, 0x01, 0x7d, 0x01, 0x7c]
+  const scratchGrow = localCount + 3
+  const out: number[] = [...encodeU32(localGroups + 4), ...locals, 0x01, 0x7f, 0x01, 0x7d, 0x01, 0x7c, 0x01, 0x7f]
   const weight = 1 + Math.floor((localWeight + 3) / WASM_LOCALS_PER_DEPTH_UNIT)
   const exit = depthExitSequence(depthGlobal, weight)
   out.push(...depthEnterSequence(depthGlobal, weight), 0x02, ...metering.resultBlockType)
@@ -441,7 +468,9 @@ function instrumentFunctionBody(body: Uint8Array, typeParamCount: number, meteri
       for (const b of bulkChargeSequence(fuelGlobal, scratchI32, policy.poll)) segment.push(b)
     }
     if (op === 0x0f) for (const b of exit) segment.push(b)
+    if (op === 0x40) segment.push(0x22, ...encodeU32(scratchI32))
     for (let i = start; i < r.pos; i++) segment.push(body[i]!)
+    if (op === 0x40) segment.push(...growCheckSequence(metering.growGlobal, scratchI32, scratchGrow, metering.memoryMaxPages))
     if (FLOAT32_NAN_OPS.has(op)) segment.push(...canonicalizeF32(scratchF32))
     else if (FLOAT64_NAN_OPS.has(op)) segment.push(...canonicalizeF64(scratchF64))
     if (op === 0x02 || op === 0x04) depth++
@@ -663,7 +692,7 @@ function rewriteWasm(bytes: Uint8Array, options: InstrumentWasmOptions, policy: 
       throw new WasmModuleRejectedError(`section_${id}`)
     }
   }
-  if (exportNames.has(WASM_FUEL_GLOBAL_EXPORT) || exportNames.has(WASM_DEPTH_GLOBAL_EXPORT)) throw new WasmModuleRejectedError('reserved_export')
+  if (exportNames.has(WASM_FUEL_GLOBAL_EXPORT) || exportNames.has(WASM_DEPTH_GLOBAL_EXPORT) || exportNames.has(WASM_GROW_REFUSED_GLOBAL_EXPORT)) throw new WasmModuleRejectedError('reserved_export')
   if ((codeBodies?.length ?? 0) !== funcTypes.length - importedFuncs) throw new WasmModuleRejectedError('function_code_mismatch')
   if (policy.poll !== undefined) {
     const hook = policy.poll
@@ -679,12 +708,15 @@ function rewriteWasm(bytes: Uint8Array, options: InstrumentWasmOptions, policy: 
   // Global imports are forbidden in both admissions, so new indices follow defined globals.
   const fuelGlobal = definedGlobals
   const depthGlobal = definedGlobals + 1
-  const newGlobalEntries = [[0x7e, 0x01, 0x42, 0x00, 0x0b], [0x7f, 0x01, 0x41, 0x00, 0x0b]]
+  const growGlobal = definedGlobals + 2
+  const newGlobalEntries = [[0x7e, 0x01, 0x42, 0x00, 0x0b], [0x7f, 0x01, 0x41, 0x00, 0x0b], [0x7f, 0x01, 0x41, 0x00, 0x0b]]
   const exportEntry = (name: string, globalIndex: number): number[] => {
     const bytes = utf8(name)
     return [...encodeU32(bytes.byteLength), ...bytes, 0x03, ...encodeU32(globalIndex)]
   }
-  const newExportEntries = [exportEntry(WASM_FUEL_GLOBAL_EXPORT, fuelGlobal), exportEntry(WASM_DEPTH_GLOBAL_EXPORT, depthGlobal)]
+  const newExportEntries = [
+    exportEntry(WASM_FUEL_GLOBAL_EXPORT, fuelGlobal), exportEntry(WASM_DEPTH_GLOBAL_EXPORT, depthGlobal), exportEntry(WASM_GROW_REFUSED_GLOBAL_EXPORT, growGlobal),
+  ]
 
   // Wrapper block types: none / single value type / a `[] -> results` type index (appended when the
   // function's own type takes parameters).
@@ -795,7 +827,7 @@ function rewriteWasm(bytes: Uint8Array, options: InstrumentWasmOptions, policy: 
         const params = typeParamCounts[funcTypes[importedFuncs + i]!]
         if (params === undefined) throw new WasmModuleRejectedError('type_index')
         const instrumented = instrumentFunctionBody(fnBody, params, {
-          fuelGlobal, depthGlobal, resultBlockType: blockTypes[i]!,
+          fuelGlobal, depthGlobal, growGlobal, memoryMaxPages: memoryMaxBytes / 65_536, resultBlockType: blockTypes[i]!,
           parameterWeight: typeParamWeights[funcTypes[importedFuncs + i]!]!,
           policy: importedFuncs + i === unpolledStartFunctionIndex ? constructorPolicy : policy, stats,
         })

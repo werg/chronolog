@@ -1,7 +1,7 @@
 import { bytesToHex, sha256Sync } from '@chronolog/canonical'
 import { DEFAULT_RUNTIME_MANIFEST } from '@chronolog/protocol'
-import { UnsupportedReducerRuntimeError } from './sandbox-errors.js'
-import { FuelMeter, FuelExhaustedError, hostBytesFuel, instrumentWasmModule, WASM_DEPTH_GLOBAL_EXPORT, WASM_FUEL_GLOBAL_EXPORT, WASM_INSTRUCTIONS_PER_FUEL, WASM_MAX_CALL_DEPTH, WasmStackExhaustedError } from './wasm-sandbox.js'
+import { HostFaultError, UnsupportedReducerRuntimeError } from './sandbox-errors.js'
+import { FuelMeter, FuelExhaustedError, hostBytesFuel, instrumentWasmModule, WASM_DEPTH_GLOBAL_EXPORT, WASM_FUEL_GLOBAL_EXPORT, WASM_GROW_REFUSED_GLOBAL_EXPORT, WASM_INSTRUCTIONS_PER_FUEL, WASM_MAX_CALL_DEPTH, WasmStackExhaustedError } from './wasm-sandbox.js'
 export interface ReceiptProof { readonly receipt: Uint8Array; readonly journal: Uint8Array }
 export interface ReceiptLimits { readonly fuel?: FuelMeter; readonly maxMemoryBytes?: number }
 export interface ReceiptVerifierProfile {
@@ -39,7 +39,7 @@ export async function createPinnedReceiptVerifier(wasm: Uint8Array | undefined, 
     }
   }
   const compiled = module
-  const requiredExports = { memory: 'memory', chronolog_zk_alloc: 'function', chronolog_zk_free: 'function', chronolog_zk_verify: 'function', [WASM_FUEL_GLOBAL_EXPORT]: 'global', [WASM_DEPTH_GLOBAL_EXPORT]: 'global' }
+  const requiredExports = { memory: 'memory', chronolog_zk_alloc: 'function', chronolog_zk_free: 'function', chronolog_zk_verify: 'function', [WASM_FUEL_GLOBAL_EXPORT]: 'global', [WASM_DEPTH_GLOBAL_EXPORT]: 'global', [WASM_GROW_REFUSED_GLOBAL_EXPORT]: 'global' }
   const actualExports = new Map(WebAssembly.Module.exports(module).map(item => [item.name, item.kind]))
   if (Object.entries(requiredExports).some(([name, kind]) => actualExports.get(name) !== kind)) throw new Error(`${profile.errorPrefix}_ABI_INVALID`)
   if (WebAssembly.Module.imports(module).length !== 0) throw new Error(`${profile.errorPrefix}_AMBIENT_IMPORTS`)
@@ -77,6 +77,8 @@ export async function createPinnedReceiptVerifier(wasm: Uint8Array | undefined, 
         }
         fuel.charge(Number((budget - left + perFuel - 1n) / perFuel))
         if ((depth.value as number) > WASM_MAX_CALL_DEPTH) throw new WasmStackExhaustedError()
+        // The host, not the verifier, ran out of memory: never a verdict on the proof
+        if (((exports[WASM_GROW_REFUSED_GLOBAL_EXPORT] as WebAssembly.Global).value as number) !== 0) throw new HostFaultError(`${profile.errorPrefix}: the host refused to grow memory`)
       }
       if (failure !== undefined) throw failure instanceof Error ? failure : new Error(`${profile.errorPrefix}_TRAP`, { cause: failure })
     },

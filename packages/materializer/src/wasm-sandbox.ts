@@ -1,12 +1,12 @@
 import {
   instrumentWasmModule, WasmModuleRejectedError,
   WASM_MAX_CALL_DEPTH,
-  WASM_FUEL_GLOBAL_EXPORT, WASM_DEPTH_GLOBAL_EXPORT,
+  WASM_FUEL_GLOBAL_EXPORT, WASM_DEPTH_GLOBAL_EXPORT, WASM_GROW_REFUSED_GLOBAL_EXPORT,
 } from './wasm-instrumentation.js'
 export {
   instrumentWasmModule, WasmModuleRejectedError,
   WASM_MAX_CALL_DEPTH, WASM_LOCALS_PER_DEPTH_UNIT,
-  WASM_FUEL_GLOBAL_EXPORT, WASM_DEPTH_GLOBAL_EXPORT,
+  WASM_FUEL_GLOBAL_EXPORT, WASM_DEPTH_GLOBAL_EXPORT, WASM_GROW_REFUSED_GLOBAL_EXPORT,
   PAGES_IMPORT_MODULE, ALLOWED_PAGES_IMPORTS,
 } from './wasm-instrumentation.js'
 export type { InstrumentWasmOptions, InstrumentedWasm } from './wasm-instrumentation.js'
@@ -31,6 +31,7 @@ import {
   type CasPartition,
   type ContentAddressedStore,
 } from '@chronolog/records'
+import { HostFaultError, isHostAllocationFailure } from './sandbox-errors.js'
 
 export const WASM_BUILTIN_ID = 'wasm@1'
 
@@ -494,6 +495,8 @@ export class WasmSandbox {
     fuelGlobal = g
     const depth = instance.exports[WASM_DEPTH_GLOBAL_EXPORT]
     if (!(depth instanceof WebAssembly.Global)) throw new Error('WASM_DEPTH_GLOBAL_MISSING')
+    const growRefused = instance.exports[WASM_GROW_REFUSED_GLOBAL_EXPORT]
+    if (!(growRefused instanceof WebAssembly.Global)) throw new Error('WASM_GROW_GLOBAL_MISSING')
     const perFuel = BigInt(WASM_INSTRUCTIONS_PER_FUEL)
     const settle = (budget: bigint): void => { settleWasmOps(host.fuel, budget, g.value as bigint) }
     const metered = <T>(fn: () => T): T => {
@@ -507,6 +510,8 @@ export class WasmSandbox {
         result = fn()
       } catch (err) {
         settle(budget)
+        // The instrumented `memory.grow` check trapped: the host, not the program, ran out of memory
+        if ((growRefused.value as number) !== 0) throw new HostFaultError('wasm: the host refused to grow memory below the module maximum', { cause: err })
         if ((depth.value as number) > WASM_MAX_CALL_DEPTH || isHostStackOverflow(err)) throw new WasmStackExhaustedError()
         throw err
       }
@@ -620,6 +625,9 @@ export class WasmSandbox {
       if (err !== null && typeof err === 'object' && 'code' in err && (err as { code?: unknown }).code === 'MISSING_DEPENDENCY') {
         throw err
       }
+      // The device failed (storage, or memory the host could not allocate): never the program's outcome
+      if (err instanceof HostFaultError) throw err
+      if (isHostAllocationFailure(err)) throw new HostFaultError(`wasm: ${(err as Error).message}`, { cause: err })
       const withUsage = input.host.fuel.costSchedule !== null ? { usage: input.host.fuel.usage() } : {}
       if (err instanceof FuelExhaustedError || input.host.fuel.exhausted) return { ok: false, code: 'vm:fuel_exhausted', ...withUsage }
       if (err instanceof WasmStackExhaustedError) return { ok: false, code: 'vm:stack_exhausted', ...withUsage }

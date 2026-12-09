@@ -4,7 +4,7 @@ import { DEFAULT_RUNTIME_MANIFEST, type JsonValue } from '@chronolog/protocol'
 import { casRef, ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { PAGES_BUILTIN_ID, PROLLY_BUILTIN_ID } from './pages-bridge.js'
 import { QuickJsSandbox } from './quickjs-sandbox.js'
-import { contentResourceHashes } from './resource-refs.js'
+import { contentResourceHashes } from '@chronolog/records'
 import { STANDARD_MODULE_SOURCES } from './std-modules.js'
 
 const LOG = 'a'.repeat(64)

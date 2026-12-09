@@ -1,4 +1,4 @@
-import { contentResourceHashes } from './resource-refs.js'
+import { contentResourceHashes } from '@chronolog/records'
 import { MLDSA65_PUBLIC_KEY_BYTES, MLDSA65_SIGNATURE_BYTES } from '@chronolog/protocol'
 import {
   assertCanonicalCbor,

@@ -8,8 +8,12 @@ import { LogService, LogSession, admitPrincipal, createLog, createLogIdentity } 
 const b64 = (bytes: Uint8Array): string => Buffer.from(bytes).toString('base64')
 const hex64 = (n: number): string => n.toString(16).padStart(64, '0')
 
-/** A raw Git commit and the push item naming a fake tree blob. */
-function commit(parents: readonly string[], timestampSec: number, message: string) {
+/**
+ * A raw Git commit and the push item naming its tree blob, put in `cas`: a write declares the
+ * content it names, so the blob goes on the log (`publishContent`) before the push settles.
+ */
+async function commit(cas: ContentAddressedStore, parents: readonly string[], timestampSec: number, message: string) {
+  const tree = await cas.put(new TextEncoder().encode(`tree:${message}`), [], 'public')
   const who = { name: 'Dev', email: 'dev@example.com', timestampSec, tzOffset: '+0000' }
   const raw = encodeGitCommitPayload({ treeSha: sha1Hex(new TextEncoder().encode(`tree:${message}`)), parents, author: who, committer: who, message })
   const sha = sha1Hex(new Uint8Array([...new TextEncoder().encode(`commit ${raw.byteLength}\0`), ...raw]))
@@ -17,8 +21,9 @@ function commit(parents: readonly string[], timestampSec: number, message: strin
     sha,
     item: {
       sha, raw: b64(raw), treeHash: hex64(timestampSec), files: 1, bytes: 10,
-      treeRef: { profile: 'chronolog-blob-v2', visibility: 'public', hash: hex64(timestampSec), bytes: 20, mediaType: 'application/vnd.chronolog.source-tree+json' },
+      treeRef: { profile: 'chronolog-blob-v2', visibility: 'public', hash: tree, bytes: 20, mediaType: 'application/vnd.chronolog.source-tree+json' },
     },
+    tree,
   }
 }
 
@@ -32,8 +37,9 @@ describe('chronolog/source on the page log', () => {
     await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: admin.publicKeyHex, role: 'admin' })
     await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.publicKeyHex, role: 'writer' })
     const setupStore = new MemoryBytesStore()
+    const setupCas = new ContentAddressedStore({ store: setupStore })
     const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains,
-      modules: { cas: new ContentAddressedStore({ store: setupStore }), sandbox: new QuickJsSandbox() } })
+      modules: { cas: setupCas, sandbox: new QuickJsSandbox() } })
     await setup.bootFromHost()
     const imports = await seedStandardModules(new ContentAddressedStore({ store: setupStore }))
     expect((await setup.bindTopic({ domain: 'app', topic: 'source', module: imports['chronolog/source']!, exportName: 'sourceRepo', imports })).ok).toBe(true)
@@ -55,9 +61,10 @@ describe('chronolog/source on the page log', () => {
       expect([o, a, w].map(app => ['administrator', 'publisher', 'writer', 'reader'].filter(c => o.can(c, app.publicKeyHex))))
         .toEqual([['administrator', 'publisher', 'writer', 'reader'], ['administrator', 'publisher', 'writer', 'reader'], ['writer', 'reader']])
 
-      const c0 = commit([], 1_700_000_000, 'Base\n')
-      const c1 = commit([c0.sha], 1_700_000_100, 'Writer\n')
-      const c2 = commit([c1.sha], 1_700_000_200, 'Owner\n')
+      const c0 = await commit(setupCas, [], 1_700_000_000, 'Base\n')
+      const c1 = await commit(setupCas, [c0.sha], 1_700_000_100, 'Writer\n')
+      const c2 = await commit(setupCas, [c1.sha], 1_700_000_200, 'Owner\n')
+      await setup.publishContent([c0.tree, c1.tree, c2.tree])
       expect(await push(o, 'base', { ref: 'refs/heads/main', expectedOldSha: null, newSha: c0.sha, commits: [c0.item] })).toMatchObject({ outcome: 'accepted' })
       await w.sync()
       // A writer pushes, and finds its request by the id it chose
@@ -88,7 +95,8 @@ describe('chronolog/source on the page log', () => {
       // A push of the most commits the program takes fits one page-log write's fuel
       await w.sync()
       const long = [c2]
-      for (let i = 0; i < 65; i++) long.push(commit([long.at(-1)!.sha], 1_700_001_000 + i, `Long ${i}\n`))
+      for (let i = 0; i < 65; i++) long.push(await commit(setupCas, [long.at(-1)!.sha], 1_700_001_000 + i, `Long ${i}\n`))
+      await setup.publishContent(long.map(c => c.tree))
       const tooMany = long.slice(1)
       expect(await push(w, 'too-many', { commits: tooMany.map(c => c.item) })).toMatchObject({ outcome: 'rejected', rejectionCode: 'source:batch_too_large' })
       const most = long.slice(1, 65)

@@ -292,6 +292,9 @@ describe('WasmSandbox deterministic metering', () => {
     const call = instance.exports.grow as (n: number) => number
     expect(call(1)).toBe(1)
     expect(call(1)).toBe(-1)
+    // Past the maximum (even by 2^32 - 1 pages) the program sees -1: the host refused nothing
+    expect(call(-1)).toBe(-1)
+    expect((instance.exports.__chronolog_grow_refused as WebAssembly.Global).value).toBe(0)
     expect(() => instrumentWasmModule(grow, { memoryMaxBytes: 0 })).toThrow(/memory_limit/)
   })
 })

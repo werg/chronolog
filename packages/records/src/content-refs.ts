@@ -1,8 +1,12 @@
-import { parseCasRef } from '@chronolog/records'
+import { parseCasRef } from './cas-objects.js'
 
 const HASH = /^[0-9a-f]{64}$/u
 
-/** Explicit content references in immutable values, including authored-content and blob descriptors. */
+/**
+ * Explicit content references in immutable values: `cas:sha256-` references and authored-content
+ * and blob descriptors. What retention follows, what a replay counts as its inputs, and what a
+ * page-log fact declares it reads (the service holds a fact's declared content before settling it).
+ */
 export function contentResourceHashes(values: readonly unknown[]): readonly string[] {
   const hashes = new Set<string>()
   const scan = (value: unknown): void => {

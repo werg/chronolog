@@ -4,6 +4,7 @@ const MISSING_DEP_BRAND = Symbol.for('chronolog.MissingDependencyError')
 const OP_TIMEOUT_BRAND = Symbol.for('chronolog.OperationalTimeoutError')
 const UNSUPPORTED_RUNTIME_BRAND = Symbol.for('chronolog.UnsupportedReducerRuntimeError')
 const UNSUPPORTED_SCOPE_BRAND = Symbol.for('chronolog.UnsupportedInterpretationScopeError')
+const HOST_FAULT_BRAND = Symbol.for('chronolog.HostFaultError')
 
 /** Errors a reducer invocation ends with, shared by the sandbox and the reducer host (reducer-host.ts). */
 
@@ -19,6 +20,29 @@ export class MissingDependencyError extends Error {
   static override [Symbol.hasInstance](value: unknown): boolean {
     return typeof value === 'object' && value !== null && (MISSING_DEP_BRAND in value || Object.prototype.isPrototypeOf.call(MissingDependencyError.prototype, value))
   }
+}
+
+/**
+ * Uncatchable host-level signal that the device running the program failed, not the program: a
+ * storage read or write failed, the host could not grow memory below the program's limit, a host
+ * allocation failed. Raised like `MissingDependencyError` (the invocation ends whatever the program
+ * catches), so a caller retries it later and never records it as the program's outcome.
+ */
+export class HostFaultError extends Error {
+  readonly code = 'HOST_FAULT' as const
+  readonly [HOST_FAULT_BRAND] = true
+  constructor(readonly detail: string, options?: ErrorOptions) {
+    super(`HOST_FAULT: ${detail}`, options)
+    this.name = 'HostFaultError'
+  }
+  static override [Symbol.hasInstance](value: unknown): boolean {
+    return typeof value === 'object' && value !== null && (HOST_FAULT_BRAND in value || Object.prototype.isPrototypeOf.call(HostFaultError.prototype, value))
+  }
+}
+
+/** A host allocation that failed (`RangeError` from an engine that could not allocate). */
+export function isHostAllocationFailure(err: unknown): boolean {
+  return err instanceof RangeError && /allocation failed|could not allocate|cannot allocate|out of memory/iu.test(err.message)
 }
 
 /**

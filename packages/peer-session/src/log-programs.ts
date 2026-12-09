@@ -6,11 +6,11 @@
  * `{ ok, state }` or `{ ok: false, code }`; `query(state, input, ctx)` answers reads.
  */
 import { bytesToHex, sha256Sync } from '@chronolog/canonical'
-import { FoldInterruptedError, ProgramRejectedError, type DomainFoldContext, type DomainFoldHeads, type DomainProgram, type UsageCounterKind } from '@chronolog/kernel'
+import { FoldInterruptedError, ProgramRejectedError, type DomainFoldContext, type FactPart, type DomainFoldHeads, type DomainProgram, type UsageCounterKind } from '@chronolog/kernel'
 import type { DeriveHost, ReducerInvocationInput, ReducerSandbox } from '@chronolog/materializer'
 import { DEFAULT_RUNTIME_MANIFEST, type JsonValue } from '@chronolog/protocol'
-import type { CasPartition, ContentAddressedStore } from '@chronolog/records'
-import { bindingProgramHash, type BindRegister } from './datalog-authority.js'
+import { contentResourceHashes, type CasPartition, type ContentAddressedStore } from '@chronolog/records'
+import { bindingProgramHash, partToAssertion, type BindRegister } from './datalog-authority.js'
 
 /** Default memory ceiling for one reducer call. */
 export const PROGRAM_MAX_MEMORY_BYTES = 256 * 1024 * 1024
@@ -80,9 +80,12 @@ export const DEFAULT_PROGRAM_BUILTINS: Readonly<Record<string, string>> = DEFAUL
  * - `vm:module_load_error`, `vm:module_rejected`, `vm:missing_method:*`: the pinned module does not
  *   load, validate, or export the method (its content is present: a missing node interrupts instead).
  * - `execution:external_dependency`: the program reached for something no on-log program has.
+ * - `content:undeclared`: the program opened (or returned a reference to) content its fact does not
+ *   declare and its state does not reach (`ReducerInvocationInput.contentReads`), decided before any read.
  * Every other code (`vm:prelude_failed`: the runtime's own prelude did not start; codes this list
  * does not know) is a fault of this device, and so is anything the sandbox throws
- * (`MissingDependencyError` for a content node it lacks, interrupts, timeouts, a crashed runtime):
+ * (`MissingDependencyError` for a content node it lacks, `HostFaultError` for storage or memory
+ * the device failed to provide, interrupts, timeouts, a crashed runtime):
  * the fold stops before the fact (`FoldInterruptedError`) and tries it again later.
  */
 const DETERMINISTIC_SANDBOX_CODES: ReadonlySet<string> = new Set([
@@ -95,6 +98,7 @@ const DETERMINISTIC_SANDBOX_CODES: ReadonlySet<string> = new Set([
   'vm:module_load_error',
   'vm:module_rejected',
   'execution:external_dependency',
+  'content:undeclared',
 ])
 
 /** Whether a sandbox result code is a deterministic outcome of the program (`DETERMINISTIC_SANDBOX_CODES`). */
@@ -107,6 +111,31 @@ function sandboxFailure(code: string, detail: string | undefined): Error {
   return isDeterministicSandboxCode(code)
     ? new ProgramRejectedError(code, detail)
     : new FoldInterruptedError({ reason: 'host-fault', detail: detail === undefined ? code : `${code}: ${detail}` })
+}
+
+/**
+ * The content a fact declares: what its command inputs reference (`contentResourceHashes`: `cas:`
+ * references, blob and authored-content descriptors), the output and read set its execution claims
+ * name (`claim` assertions: an output's node links the content it names, such as machine
+ * checkpoints), and the module, imports, config and initial state of the topics it binds (`bind`
+ * assertions, such as `config.derive.descriptors`). The service holds a public fact's declared
+ * content before it settles the fact, so every replica can fetch it. The service cannot read a
+ * private fact, so a private fact declares nothing: its programs read what their state and binding
+ * reach, and content the fold itself produced.
+ */
+export function declaredContent(label: string, parts: readonly FactPart[]): readonly string[] {
+  if (label !== 'public') return []
+  const named: unknown[] = []
+  for (const part of parts) {
+    if (part.kind === 'command') named.push(part.input)
+    // [kind, derivationHash, outputRoot, height, runtime, targetIntentId, stepsRef, context]
+    else if (part.kind === 'assertion' && part.relation === 'claim') named.push(part.tuple[2], part.tuple[7])
+    else if (part.kind === 'assertion' && part.relation === 'bind') {
+      const a = partToAssertion(part)
+      if (a?.relation === 'bind') named.push(a.module, a.imports, a.config ?? null, a.initialState ?? null)
+    }
+  }
+  return contentResourceHashes(named)
 }
 
 function partitionOf(label: string): CasPartition {
@@ -215,6 +244,7 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
         },
         readOnly: false,
         maxFuel: Math.max(1, ctx.meter.remaining),
+        contentReads: { declared: declaredContent(ctx.label, ctx.updates.map(u => ({ kind: 'command', topic: u.topic, command: '', input: u.input }))) },
       }
       const res = await options.sandbox.invoke(invocation)
       chargeUsage(ctx, res.usage)

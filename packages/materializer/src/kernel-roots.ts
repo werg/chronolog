@@ -14,7 +14,7 @@ import {
   type JsonValue,
 } from '@chronolog/protocol'
 import { jsonDigest } from './json-tree.js'
-import { contentResourceHashes } from './resource-refs.js'
+import { contentResourceHashes } from '@chronolog/records'
 import type { EmittedKernelEvent, KernelMaterializedCache } from './materialized-cache.js'
 
 /** Control/public partition name (`$*` topics, and all topics on non-private logs). */

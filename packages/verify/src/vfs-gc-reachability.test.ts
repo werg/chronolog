@@ -4,7 +4,7 @@ import { bytesToBase64 } from '@chronolog/canonical'
 import { DEFAULT_RUNTIME_MANIFEST, type JsonValue } from '@chronolog/protocol'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { QuickJsSandbox, seedStandardModules } from '@chronolog/materializer'
-import { contentResourceHashes } from '../../materializer/src/resource-refs.js'
+import { contentResourceHashes } from '@chronolog/records'
 
 const LOG = '11'.repeat(32)
 const PATHS = ['/a', '/a/x', '/a/y', '/a/y/deep', '/b', '/b/z'] as const

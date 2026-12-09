@@ -180,9 +180,13 @@ describe('Layer 1 — Chronolog TLA+ Protocol Specifications (checked via tla-ts
 
   it.each([
     // The split-brain bug: a device lacking a content node (or with a crashed sandbox) refused the fact
-    ['a missing node or host fault committed as a refusal', "/\\ waiting' = cursorB + 1\n  /\\ UNCHANGED <<cursorA, outA, cursorB, outB, held, fault, cp>>", "/\\ waiting' = 0\n  /\\ outB' = [outB EXCEPT ![cursorB + 1] = \"rejected\"]\n  /\\ cursorB' = cursorB + 1\n  /\\ UNCHANGED <<cursorA, outA, held, fault, cp>>", 'NoFaultDecides'],
-    ['skipping the fact the fold stopped before', "/\\ waiting' = cursorB + 1\n  /\\ UNCHANGED <<cursorA, outA, cursorB, outB, held, fault, cp>>", "/\\ waiting' = cursorB + 1\n  /\\ cursorB' = cursorB + 1\n  /\\ UNCHANGED <<cursorA, outA, outB, held, fault, cp>>", 'PrefixFold'],
+    ['a missing node or host fault committed as a refusal', "/\\ waiting' = cursorB + 1\n  /\\ UNCHANGED <<kind, pub, status, sub, cursorA, outA, cursorB, outB, heldB, fault, cp>>", "/\\ waiting' = 0\n  /\\ outB' = [outB EXCEPT ![cursorB + 1] = \"rejected\"]\n  /\\ cursorB' = cursorB + 1\n  /\\ UNCHANGED <<kind, pub, status, sub, cursorA, outA, heldB, fault, cp>>", 'NoFaultDecides'],
+    ['skipping the fact the fold stopped before', "/\\ waiting' = cursorB + 1\n  /\\ UNCHANGED <<kind, pub, status, sub, cursorA, outA, cursorB, outB, heldB, fault, cp>>", "/\\ waiting' = cursorB + 1\n  /\\ cursorB' = cursorB + 1\n  /\\ UNCHANGED <<kind, pub, status, sub, cursorA, outA, outB, heldB, fault, cp>>", 'PrefixFold'],
     ['a checkpoint past where the fold stands', "/\\ cp' = cursorB\n", "/\\ cp' = N\n", 'CheckpointDecided'],
+    // The stall: one writer names content nobody publishes, and every fold waits on it forever
+    ['settling a fact whose declared content the service lacks', 'IF Reads(sub + 1) /\\ ~pub THEN "refused" ELSE "settled"', '"settled"', 'SettledContentHeld'],
+    ['a fold reading content its fact does not declare', 'CanFoldB(i) == ~fault /\\ (status[i] = "refused" \\/ ~Reads(i) \\/ heldB)', 'CanFoldB(i) == ~fault /\\ (status[i] = "refused" \\/ kind[i] = "plain" \\/ heldB)', 'NoWaitOnUnpublished'],
+    ['an undeclared read decided by what the device holds', "/\\ outB' = [outB EXCEPT ![cursorB + 1] = Verdict(cursorB + 1)]", "/\\ outB' = [outB EXCEPT ![cursorB + 1] = IF kind[cursorB + 1] = \"undeclared\" /\\ heldB THEN \"accepted\" ELSE Verdict(cursorB + 1)]", 'NoFaultDecides'],
   ])('refutes page-log fold mutation: %s', async (_name, guarded, weakened, invariant) => {
     const source = await readFile(resolve(root, 'specs/tla/PageLogFold.tla'), 'utf8')
     const config = await readFile(resolve(root, 'specs/tla/PageLogFold.cfg'), 'utf8')

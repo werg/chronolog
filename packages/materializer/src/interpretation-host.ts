@@ -12,7 +12,7 @@ import { CasMissingNodeError, decodeCasNode, putBlobDag, readBlobDag, type Conte
 import { combineHistoryDigests, computeStateRoot, TopicKernel, type TopicKernelOptions, type KernelOperationInput } from './kernel.js'
 import { decodeMaterializedCache, encodeMaterializedCache } from './materialized-cache.js'
 import { replayHistoryResourceHashes } from './history.js'
-import { contentResourceHashes } from './resource-refs.js'
+import { contentResourceHashes } from '@chronolog/records'
 import { VerifiedObservationContext } from './observation-context.js'
 import { MissingDependencyError, OperationalTimeoutError, UnsupportedInterpretationScopeError, UnsupportedReducerRuntimeError } from './sandbox-errors.js'
 

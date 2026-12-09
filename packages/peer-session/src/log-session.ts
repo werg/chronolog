@@ -101,7 +101,7 @@ import {
   verifyProllyProof,
 } from '@chronolog/prolly'
 import type { ProllyKeyMode, ProllyProof } from '@chronolog/prolly'
-import { BYTES_STORE_CONDITIONAL_BATCH_LIMIT, ContentAddressedStore, MemoryBytesStore, decodeCasNode } from '@chronolog/records'
+import { BYTES_STORE_CONDITIONAL_BATCH_LIMIT, ContentAddressedStore, MemoryBytesStore, contentResourceHashes, decodeCasNode } from '@chronolog/records'
 import type { BytesStore, BytesStoreEntry } from '@chronolog/records'
 import {
   applyAuthorityFact,
@@ -151,7 +151,7 @@ import {
 import { readDelegationImport } from './delegation-import.js'
 import { evaluateNotificationRules } from './notification-rules.js'
 import { LogAuthorityView, authorityAllows, authorityGenesisAtEpoch, authorityViewEntries } from './log-authority-view.js'
-import { bindingDerivations, isDeterministicSandboxCode, ModulePrograms, type ModuleProgram } from './log-programs.js'
+import { bindingDerivations, declaredContent, isDeterministicSandboxCode, ModulePrograms, type ModuleProgram } from './log-programs.js'
 import { LogSessionStore } from './log-session-store.js'
 import type { ReducerSandbox } from '@chronolog/materializer'
 import { DerivationClaimIndex, DerivationTable, type DerivationAnswer, type DerivePolicy } from '@chronolog/materializer/derivation-table'
@@ -915,7 +915,7 @@ export type SubmitEntryResult =
     }
   | {
       readonly ok: false
-      readonly code: 'UNAUTHORIZED' | 'PRINCIPAL_SUSPENDED' | 'INVALID_SIGNATURE' | 'UNKNOWN_DOMAIN' | 'UNKNOWN_LOG'
+      readonly code: 'UNAUTHORIZED' | 'PRINCIPAL_SUSPENDED' | 'INVALID_SIGNATURE' | 'UNKNOWN_DOMAIN' | 'UNKNOWN_LOG' | 'CONTENT_UNAVAILABLE'
       readonly reason: string
     }
 
@@ -1003,6 +1003,8 @@ const LogStoreKeys = {
   logRoots: (logId: string) => `retain/log/${logId}/`,
   /** Public content a participant put for the log (`putContent`): served to anyone who reads it. */
   content: (logId: string, hash: string) => `log/${logId}/c/${hash}`,
+  /** A content root whose every node the log holds (checked once, when a fact first declares it). */
+  contentComplete: (logId: string, root: string) => `log/${logId}/cc/${root}`,
   /** A log being adopted from another sequencer (`beginAdoption`), until `completeAdoption`. */
   staging: (logId: string) => `log/${logId}/staging`,
   /** A log being restored from a replica's history (`beginRestore`), until `completeRestore`. */
@@ -2578,6 +2580,11 @@ export class LogService {
     if ((await this.#entryByFactId(log, AUTHORITY_DOMAIN, factId)) !== null) {
       return { ok: false, code: 'DUPLICATE_FACT', reason: 'this authority fact is already settled' }
     }
+    // A binding declares its module, imports, config and initial state: folds read them from here
+    const absent = await this.#absentContent(logId, declaredContent('public', fact.parts))
+    if (absent !== null) {
+      return { ok: false, code: 'CONTENT_UNAVAILABLE', reason: `CONTENT_UNAVAILABLE: the fact declares content ${absent} the log does not hold; put it first (putContent)` }
+    }
     const nowMs = this.#tick(log)
     const genesis = authorityGenesisOf(log.genesis, log.chain)
     // Time-dependent rules (attestation freshness, grant windows) read the authority clock now.
@@ -3091,6 +3098,16 @@ export class LogService {
       return { ok: true, entry: existing, statement: (await this.#statementAt(log, params.domain, existing.statementHeight))! }
     }
 
+    // A fold may read the content a fact declares, and every reader fetches it from here: so a fact
+    // declaring content the log does not hold in full is refused, never settled (`declaredContent`)
+    if (params.publicFact !== undefined) {
+      const declared = declaredContent(label, params.publicFact.parts)
+      const absent = await this.#absentContent(logId, declared)
+      if (absent !== null) {
+        return { ok: false, code: 'CONTENT_UNAVAILABLE', reason: `CONTENT_UNAVAILABLE: the fact declares content ${absent} the log does not hold; put it first (putContent)` }
+      }
+    }
+
     const nowMs = this.#tick(log)
 
     if (guest !== undefined) {
@@ -3272,6 +3289,7 @@ export class LogService {
           this.#del(LogStoreKeys.logRoot(logId, r))
           this.#del(LogStoreKeys.rootHolder(r, logId))
           this.#del(LogStoreKeys.content(logId, r))
+          this.#del(LogStoreKeys.contentComplete(logId, r))
         }
       }
       await this.#pruneHistory(log, params.domain)
@@ -4704,6 +4722,27 @@ export class LogService {
     })
   }
 
+  /**
+   * The first node under `roots` the log does not hold as content (`putContent`), or null when it
+   * holds them all. A root found whole is remembered (`contentComplete`): content is immutable and
+   * retained for the log, so each root is walked once.
+   */
+  async #absentContent(logId: string, roots: readonly string[]): Promise<string | null> {
+    for (const root of roots) {
+      if ((await this.#get<number>(LogStoreKeys.contentComplete(logId, root))) !== null) continue
+      const seen = new Set<string>([root])
+      const todo = [root]
+      while (todo.length > 0) {
+        const hash = todo.pop()!
+        const encoded = (await this.#get<number>(LogStoreKeys.content(logId, hash))) === null ? null : await this.cas.getRaw(hash, 'public')
+        if (encoded === null) return hash
+        for (const link of decodeCasNode(encoded).links) if (!seen.has(link)) { seen.add(link); todo.push(link) }
+      }
+      this.#put(LogStoreKeys.contentComplete(logId, root), 1)
+    }
+    return null
+  }
+
   /** Public content of a log by hash: the nodes held, and the hashes it does not hold. */
   getContent(
     logId: string,
@@ -4915,7 +4954,7 @@ export type AuthorityFactResult =
       /** Layer-1 `epoch_rotation` wakeups sent to subscribers of groups the fact rotated. */
       readonly epochWakeups: number
     }
-  | { readonly ok: false; readonly code: AuthorityRejection | 'DUPLICATE_FACT' | 'LOCKBOX_REJECTED'; readonly reason: string }
+  | { readonly ok: false; readonly code: AuthorityRejection | 'DUPLICATE_FACT' | 'LOCKBOX_REJECTED' | 'CONTENT_UNAVAILABLE'; readonly reason: string }
 
 /**
  * The service methods a remote caller may use: each takes only public data and the caller's own
@@ -7820,10 +7859,8 @@ export class LogSession {
       throw Object.assign(new Error('BIND_CONFIG_INVALID'), { code: 'BIND_CONFIG_INVALID' })
     }
     const imports = params.imports ?? {}
-    const refs = [params.module, ...Object.values(imports)]
-      .map(r => /^cas:sha256-([0-9a-f]{64})$/u.exec(r)?.[1])
-      .filter((h): h is string => h !== undefined)
-    await this.publishContent([...new Set(refs)])
+    // The binding declares what it names: the service settles it only once it holds all of it
+    await this.publishContent(contentResourceHashes([params.module, imports, params.config ?? null, params.initialState ?? null]))
     return this.submitAuthority([{
       relation: 'bind',
       topic: params.topic,
@@ -9069,6 +9106,7 @@ export class LogSession {
               chunk.push({ item, encryptedEnvelope: await this.#wrapFactForEpoch(item, spec.label, epoch, key) })
             }
             if (chunk.length === 0) continue
+            if (spec.label === 'public') await this.#publishDeclaredContent(chunk.map(c => c.item.fact))
             const results = await this.host.submitEntries(this.logId, {
               domain,
               items: chunk.map(c => (c.publicFact !== undefined ? { publicFact: c.publicFact } : { encryptedEnvelope: c.encryptedEnvelope! })),
@@ -9255,6 +9293,34 @@ export class LogSession {
     if (seed === undefined) throw new Error(`HIDDEN_WRITE_NEEDS_PSEUDONYM:${group}@${epoch}`)
     return seed
   }
+
+  /**
+   * Put the content public facts declare (`declaredContent`) on the log before they go out, when
+   * this device holds it: the service refuses a fact whose declared content it lacks
+   * (`CONTENT_UNAVAILABLE`). Content this device lacks, or may not put, is left for the service to judge.
+   */
+  async #publishDeclaredContent(facts: readonly SignedFact[]): Promise<void> {
+    const cas = this.#modulePrograms?.options.cas
+    if (cas === undefined) return
+    const roots = new Set<string>()
+    for (const fact of facts) {
+      for (const root of declaredContent(fact.label, fact.parts)) {
+        if (!this.#publishedContent.has(root)) roots.add(root)
+      }
+    }
+    for (const root of roots) {
+      if (!(await cas.ensureLoaded(root, 'public'))) continue
+      try {
+        await this.publishContent([root])
+        this.#publishedContent.add(root)
+      } catch {
+        // Not all of it here, or not this device's to put: the service decides on the fact
+      }
+    }
+  }
+
+  /** Content roots this device put on the log (`#publishDeclaredContent`), so each goes once. */
+  readonly #publishedContent = new Set<string>()
 
   /** Why the service refused this device's write `factId` for good, if it did. */
   refusalOf(factId: string): { readonly domain: string; readonly code: string; readonly reason?: string } | undefined {

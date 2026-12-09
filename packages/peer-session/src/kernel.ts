@@ -263,4 +263,4 @@ export { createSequenceProofVerifier, sequenceSnapshotCommitment, createSequence
 export type { SequenceScalar, SequenceExpression, SequenceProgram, SequenceProof, SequenceProofBundle, SequenceProofLimits, SequenceAuthentication, SequenceProjection, SequenceRequirement } from '@chronolog/materializer'
 export { FuelMeter, FuelExhaustedError } from '@chronolog/materializer'
 
-export { contentResourceHashes } from '../../materializer/src/resource-refs.js'
+export { contentResourceHashes } from '@chronolog/records'
