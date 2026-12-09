@@ -508,6 +508,75 @@ describe('keyrings', () => {
   }, 60_000)
 })
 
+describe('guardian recovery', () => {
+  it('recovers the role and every key onto a fresh device from threshold guardians, with no member online', async () => {
+    const { QuickJsSandbox } = await import('@chronolog/materializer')
+    const { utf8 } = await import('@chronolog/canonical')
+    const { generateEpochKey, groupEpoch } = await import('./log-session.js')
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const owner = createLogIdentity({ accountId: 'acct:owner' }), carol = createLogIdentity(), stranger = createLogIdentity()
+    const guardians = [createLogIdentity(), createLogIdentity(), createLogIdentity()]
+    const group = 'e'.repeat(64)
+    const key = generateEpochKey()
+    const genesis = await createLog(host, { creator: owner, domains: [{ domain: 'notes', label: group, isDefaultDomain: true, topics: ['notes'], order: 'arrival' }], initialGroups: [groupEpoch(group, key)] })
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() } })
+    await setup.bootFromHost()
+    const module = `cas:sha256-${await cas.put(utf8('export default { reduce(s, tx) { return { ok: true, state: [...(s ?? []), tx.payload] } } }'), [], 'public')}`
+    expect((await setup.bindTopic({ domain: 'notes', topic: 'notes', module, initialState: [] })).ok).toBe(true)
+    const open = (identity: typeof owner) => LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+    const specs = guardians.map((g, i) => ({ publicKeyHex: g.publicKeyHex, wrapPublicKey: g.wrapPublicKey, label: `guardian ${i}` }))
+    const a = await open(owner)
+    a.session.setGroupKey(group, 1, key)
+    await a.sync()
+    await (await a.write('notes', 'add', { text: 'epoch one' })).finalized()
+
+    // Guardians with a day's delay: a request is refused an answer until it passes
+    expect(await a.setGuardians({ guardians: specs, threshold: 2 })).toBe(null)
+    const first = a.guardians!
+    expect(first).toMatchObject({ threshold: 2, role: 'admin', delayMs: 24 * 60 * 60 * 1000, accountId: 'acct:owner' })
+    expect(a.members().find(m => m.principalHex === first.keyringHex)).toMatchObject({ role: 'reader', wrapKey: true })
+    const device = createLogIdentity()
+    const d = await open(device)
+    const { matchCode } = await d.requestRecovery({ label: 'new laptop' })
+    const g0 = await open(guardians[0]!)
+    expect(g0.recoveryMatchCode(device.publicKeyHex)).toBe(matchCode)
+    await expect(g0.approveRecovery(device.publicKeyHex, guardians[0]!)).rejects.toThrow('AUTHORITY_RECOVERY_DELAY')
+    // A live device of the account sees the request and cancels it
+    await a.sync()
+    expect(a.recoveryRequests()).toMatchObject([{ principalHex: device.publicKeyHex, label: 'new laptop', shares: 0, threshold: 2, matchCode }])
+    await a.cancelRecovery(device.publicKeyHex)
+    expect(a.recoveryRequests()).toEqual([])
+
+    // Replacing the guardians retires the old keyring (its key group rotates) and keeps the new one current
+    expect(await a.setGuardians({ guardians: specs, threshold: 2, delayMs: 0 })).toBe(null)
+    expect(a.guardians!.keyringHex).not.toBe(first.keyringHex)
+    expect(a.members().some(m => m.principalHex === first.keyringHex)).toBe(false)
+    await (await a.write('notes', 'add', { text: 'epoch two' })).finalized()
+    await a.admitMember({ principalHex: carol.publicKeyHex, role: 'reader' })
+    await a.removeMember(carol.publicKeyHex)
+    await (await a.write('notes', 'add', { text: 'epoch three' })).finalized()
+    await a.close() // nobody online who holds a key
+
+    await d.requestRecovery()
+    await g0.approveRecovery(device.publicKeyHex, guardians[0]!)
+    await expect(g0.approveRecovery(device.publicKeyHex, stranger)).rejects.toThrow('AUTHORITY_RECOVERY_NOT_GUARDIAN')
+    // One share is below the threshold
+    await expect(d.completeRecovery()).rejects.toThrow('RECOVERY_SHARES_BELOW_THRESHOLD')
+    const g2 = await open(guardians[2]!)
+    await g2.approveRecovery(device.publicKeyHex, guardians[2]!)
+    expect(await d.completeRecovery()).toEqual({ role: 'admin', keys: 3 })
+    expect(d.topic('notes')).toEqual([{ text: 'epoch one' }, { text: 'epoch two' }, { text: 'epoch three' }])
+    expect(d.can('admit')).toBe(true)
+    expect(d.recoveryRequests()).toEqual([])
+    expect(d.status.awaitingKeys).toBe(false)
+    // Guardians never became members, and the recovered device writes
+    expect(g2.isMember(guardians[2]!.publicKeyHex)).toBe(false)
+    expect((await (await d.write('notes', 'add', { text: 'recovered' })).finalized()).outcome).toBe('accepted')
+    for (const s of [d, g0, g2]) await s.close()
+  }, 120_000)
+})
+
 describe('members and keys over a log service', () => {
   it('admits, delivers keys to new members, and locks a removed member out of later writes', async () => {
     const { QuickJsSandbox } = await import('@chronolog/materializer')

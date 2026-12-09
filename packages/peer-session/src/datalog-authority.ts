@@ -380,6 +380,34 @@ export type AuthorityAssertion =
   | { readonly relation: 'endorse'; readonly proposalId: string }
   /** Withdraw a pending proposal (a device of the proposer's account). */
   | { readonly relation: 'withdraw_proposal'; readonly proposalId: string }
+  /**
+   * Name the log's recovery guardians, replace them, or (`null`) clear them (needs `admit`, and
+   * `admin` when the recovery role, or the role of the guardians it replaces, is admin; the role is
+   * never more than the setter's own). See `LogGuardiansConfig`. The previous recovery keyring is
+   * removed in the same fact, its pending requests with it.
+   */
+  | { readonly relation: 'guardians'; readonly guardians: LogGuardiansConfig | null }
+  /**
+   * Ask the guardians to recover the log's recovery role onto the signing device (any device the
+   * log has not removed, member or not). `wrapKeyHex` is the device's ML-KEM-768 public key: the
+   * guardians reseal their shares to it. A pending request is kept as it is (retry-safe).
+   */
+  | { readonly relation: 'recovery_request'; readonly wrapKeyHex: string; readonly label?: string }
+  /**
+   * A guardian's share for a pending request (a listed guardian only, member or not, once the
+   * guardians' `delayMs` has passed since the request settled): its share resealed to the
+   * requesting device. A later one from the same guardian replaces it.
+   */
+  | { readonly relation: 'recovery_share'; readonly principalHex: string; readonly sealedShare: SealedRecoveryShare }
+  /** Cancel a pending recovery request (an admitter, a device of the recovered account, or the requesting device). */
+  | { readonly relation: 'cancel_recovery'; readonly principalHex: string }
+  /**
+   * Complete a recovery (signed by the recovery keyring, which only a holder of the reconstructed
+   * secret can sign as): the requesting device gets the recovery role (an existing stronger role
+   * stays), the guardians' account and its wrap key, once the request holds shares of at least the
+   * threshold of listed guardians and its delay has passed. The request is used up.
+   */
+  | { readonly relation: 'recover'; readonly principalHex: string }
 
 /**
  * Who approves governance under a quorum: members holding one of `roles` or a stronger role, members
@@ -463,6 +491,7 @@ export const MAX_PROPOSAL_TTL_MS = 30 * 24 * 60 * 60 * 1000
 const NOT_PROPOSABLE: ReadonlySet<string> = new Set([
   'join', 'open_join', 'redeem', 'wrap_key', 'bad_notice', 'bad_notice_confirm', 'group_epoch', 'group_pseudonyms',
   'propose', 'endorse', 'withdraw_proposal',
+  'recovery_request', 'recovery_share', 'recover',
 ])
 /** Whether `a` may be part of a proposal. */
 export function isProposable(a: AuthorityAssertion): boolean {
@@ -505,6 +534,150 @@ function canonicalQuorum(quorum: QuorumConfig): QuorumConfig {
     throw new Error(lower ? `AUTHORITY_MALFORMED: a quorum's approver roles are ${QUORUM_APPROVER_ROLES.join(' or ')}` : 'AUTHORITY_MALFORMED: invalid quorum')
   }
   return parsed
+}
+
+/** A recovery share sealed to one recipient's ML-KEM-768 wrap key (`sealRecoveryShare`). */
+export interface SealedRecoveryShare {
+  /** The HPKE encapsulated key (1088 bytes, hex). */
+  readonly encapsulatedKeyHex: string
+  /** The sealed 32-byte share and its tag (48 bytes, hex). */
+  readonly ciphertextHex: string
+}
+
+/** One recovery guardian: who it is, and its Shamir share of the recovery secret, sealed to it. */
+export interface LogGuardian {
+  /** The guardian's ML-DSA-65 key: it signs its `recovery_share`. It need not be a member. */
+  readonly principalHex: string
+  /** Its ML-KEM-768 public key (hex): its share is sealed to it. */
+  readonly wrapKeyHex: string
+  /** The share's Shamir x-coordinate (1..255, distinct among the guardians). */
+  readonly shareIndex: number
+  /** `recoveryShareCommitment` of the share: a recovering device checks each share it opens. */
+  readonly shareCommitment: string
+  readonly sealedShare: SealedRecoveryShare
+  readonly label?: string
+}
+
+/**
+ * The log's recovery guardians (`guardians`), "trusted contacts": a recovery keyring (a principal
+ * derived from a 32-byte recovery secret, `deriveRecoveryKeyring`) is a reader member, sealed every
+ * epoch's keys like any member, and the secret is Shamir-split `threshold`-of-N among the guardians,
+ * each share sealed to its guardian. A device that lost everything asks (`recovery_request`); each
+ * guardian, after checking the request's match code with the person out of band, reseals its share
+ * to the device (`recovery_share`), no sooner than `delayMs` after the request settled, so live
+ * devices of the account (or an admitter) can `cancel_recovery` first. With `threshold` shares the
+ * device rebuilds the secret, derives the keyring, signs `recover` as it (gaining `role`) and adopts
+ * the keys sealed to it.
+ *
+ * The keyring itself only reads and signs `recover` (any other fact it signs is refused,
+ * `AUTHORITY_RECOVERY_KEYRING`); `role` is what a recovered device gets, never `owner`. Guardians
+ * never see application data. Residual trust: `threshold` guardians together can rebuild the secret
+ * and read what the log seals to the keyring; recovering a role still takes the on-log request and
+ * its delay, which the account's devices see and can cancel.
+ */
+export interface LogGuardiansConfig {
+  readonly threshold: number
+  /** The recovery keyring's ML-DSA-65 key and ML-KEM-768 public key (hex). */
+  readonly keyringHex: string
+  readonly keyringWrapKeyHex: string
+  /** The role a recovered device gets (never `owner`). */
+  readonly role: AuthorityRole
+  /** How long after a request settles (authority time) guardians may answer it. */
+  readonly delayMs: number
+  /** Ordered by `shareIndex`. */
+  readonly guardians: readonly LogGuardian[]
+}
+
+/** The `guardians` register: the config, and the account a recovered device is bound to (the setter's, if any). */
+export interface LogGuardiansRegister extends LogGuardiansConfig {
+  readonly accountId?: string
+  readonly setAtMs: number
+}
+
+/** A pending recovery request (`recovery_request`), by requesting device. */
+export interface RecoveryRequestRegister {
+  readonly wrapKeyHex: string
+  readonly requestedAtMs: number
+  readonly label?: string
+  /** Shares resealed to the requesting device, by guardian. */
+  readonly shares: Readonly<Record<string, SealedRecoveryShare>>
+}
+
+export const MAX_GUARDIANS = 16
+/** The longest delay a guardian set may impose before shares are accepted. */
+export const MAX_RECOVERY_DELAY_MS = 30 * 24 * 60 * 60 * 1000
+/** Pending recovery requests a log keeps at most (beyond, the oldest holding the fewest shares gives way). */
+export const MAX_RECOVERY_REQUESTS = 32
+const WRAP_KEY_HEX = /^[0-9a-f]{2368}$/u
+const SEALED_SHARE_KEY_HEX = /^[0-9a-f]{2176}$/u
+const SEALED_SHARE_CIPHERTEXT_HEX = /^[0-9a-f]{96}$/u
+const validRecoveryLabel = (v: unknown): v is string =>
+  typeof v === 'string' && v.length >= 1 && v.length <= 64 && [...v].every(c => c.charCodeAt(0) >= 0x20 && c.charCodeAt(0) !== 0x7f)
+const validSealedShare = (v: unknown): v is SealedRecoveryShare => {
+  if (v === null || typeof v !== 'object' || Array.isArray(v)) return false
+  const r = v as Record<string, unknown>
+  return Object.keys(r).length === 2 && typeof r.encapsulatedKeyHex === 'string' && SEALED_SHARE_KEY_HEX.test(r.encapsulatedKeyHex) &&
+    typeof r.ciphertextHex === 'string' && SEALED_SHARE_CIPHERTEXT_HEX.test(r.ciphertextHex)
+}
+
+/** A guardian set in canonical form (ordered by share index), or null when malformed. */
+export function parseGuardians(raw: unknown): LogGuardiansConfig | null {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const v = raw as Record<string, unknown>
+  const keys = ['threshold', 'keyringHex', 'keyringWrapKeyHex', 'role', 'delayMs', 'guardians']
+  if (Object.keys(v).length !== keys.length || keys.some(k => !Object.hasOwn(v, k))) return null
+  if (typeof v.keyringHex !== 'string' || !DEVICE_HEX.test(v.keyringHex)) return null
+  if (typeof v.keyringWrapKeyHex !== 'string' || !WRAP_KEY_HEX.test(v.keyringWrapKeyHex)) return null
+  if (!isRole(v.role) || v.role === 'owner') return null
+  if (!isInt(v.delayMs) || v.delayMs < 0 || v.delayMs > MAX_RECOVERY_DELAY_MS) return null
+  if (!Array.isArray(v.guardians) || v.guardians.length === 0 || v.guardians.length > MAX_GUARDIANS) return null
+  if (!isInt(v.threshold) || v.threshold < 1 || v.threshold > v.guardians.length) return null
+  const guardians: LogGuardian[] = []
+  for (const g of v.guardians as unknown[]) {
+    if (g === null || typeof g !== 'object' || Array.isArray(g)) return null
+    const r = g as Record<string, unknown>
+    const fields = ['principalHex', 'wrapKeyHex', 'shareIndex', 'shareCommitment', 'sealedShare']
+    if (fields.some(k => !Object.hasOwn(r, k)) || Object.keys(r).some(k => !fields.includes(k) && k !== 'label')) return null
+    if (typeof r.principalHex !== 'string' || !DEVICE_HEX.test(r.principalHex) || r.principalHex === v.keyringHex) return null
+    if (typeof r.wrapKeyHex !== 'string' || !WRAP_KEY_HEX.test(r.wrapKeyHex)) return null
+    if (!isInt(r.shareIndex) || r.shareIndex < 1 || r.shareIndex > 255) return null
+    if (typeof r.shareCommitment !== 'string' || !HEX32.test(r.shareCommitment) || !validSealedShare(r.sealedShare)) return null
+    if (r.label !== undefined && !validRecoveryLabel(r.label)) return null
+    guardians.push({
+      principalHex: r.principalHex, wrapKeyHex: r.wrapKeyHex, shareIndex: r.shareIndex, shareCommitment: r.shareCommitment,
+      sealedShare: { encapsulatedKeyHex: r.sealedShare.encapsulatedKeyHex, ciphertextHex: r.sealedShare.ciphertextHex },
+      ...(r.label !== undefined ? { label: r.label } : {}),
+    })
+  }
+  guardians.sort((a, b) => a.shareIndex - b.shareIndex)
+  if (guardians.some((g, i) => i > 0 && g.shareIndex === guardians[i - 1]!.shareIndex)) return null
+  if (new Set(guardians.map(g => g.principalHex)).size !== guardians.length) return null
+  return { threshold: v.threshold, keyringHex: v.keyringHex, keyringWrapKeyHex: v.keyringWrapKeyHex, role: v.role, delayMs: v.delayMs, guardians }
+}
+
+function canonicalGuardians(guardians: LogGuardiansConfig): LogGuardiansConfig {
+  const parsed = parseGuardians(guardians)
+  if (parsed === null) throw new Error('AUTHORITY_MALFORMED: invalid guardians')
+  return parsed
+}
+
+/** How many listed guardians have answered `request`: a recovery needs the threshold. */
+export function recoveryShareCount(guardians: Pick<LogGuardiansConfig, 'guardians'>, request: Pick<RecoveryRequestRegister, 'shares'>): number {
+  return guardians.guardians.filter(g => Object.hasOwn(request.shares, g.principalHex)).length
+}
+
+/** Queue `device`'s recovery request, within the per-log bound: the oldest holding the fewest shares gives way. */
+function queueRecoveryRequest(requests: Map<string, RecoveryRequestRegister>, device: string, request: RecoveryRequestRegister): void {
+  requests.set(device, request)
+  while (requests.size > MAX_RECOVERY_REQUESTS) {
+    let victim: string | null = null
+    let fewest = Infinity
+    for (const [d, r] of requests) {
+      const n = Object.keys(r.shares).length
+      if (n < fewest) { fewest = n; victim = d }
+    }
+    requests.delete(victim!)
+  }
 }
 
 /** How signed-in devices join a log (`admission_mode`). */
@@ -652,6 +825,16 @@ function assertionToPart(a: AuthorityAssertion): FactPart {
       return { kind: 'assertion', relation: 'endorse', tuple: [a.proposalId] }
     case 'withdraw_proposal':
       return { kind: 'assertion', relation: 'withdraw_proposal', tuple: [a.proposalId] }
+    case 'guardians':
+      return { kind: 'assertion', relation: 'guardians', tuple: [a.guardians === null ? '' : bytesToHex(encodeKernelCbor(canonicalGuardians(a.guardians)))] }
+    case 'recovery_request':
+      return { kind: 'assertion', relation: 'recovery_request', tuple: [a.wrapKeyHex, a.label ?? ''] }
+    case 'recovery_share':
+      return { kind: 'assertion', relation: 'recovery_share', tuple: [a.principalHex, a.sealedShare.encapsulatedKeyHex, a.sealedShare.ciphertextHex] }
+    case 'cancel_recovery':
+      return { kind: 'assertion', relation: 'cancel_recovery', tuple: [a.principalHex] }
+    case 'recover':
+      return { kind: 'assertion', relation: 'recover', tuple: [a.principalHex] }
   }
 }
 
@@ -923,6 +1106,24 @@ export function partToAssertion(part: FactPart): AuthorityAssertion | null {
     case 'withdraw_proposal':
       if (t.length !== 1 || typeof t[0] !== 'string' || !HEX32.test(t[0])) return null
       return { relation: part.relation, proposalId: t[0] }
+    case 'guardians': {
+      if (t.length !== 1 || typeof t[0] !== 'string') return null
+      if (t[0] === '') return { relation: 'guardians', guardians: null }
+      let guardians: LogGuardiansConfig | null
+      try { guardians = parseGuardians(decodeKernelCbor(hexToBytes(t[0]))) } catch { return null }
+      return guardians === null ? null : { relation: 'guardians', guardians }
+    }
+    case 'recovery_request':
+      if (t.length !== 2 || typeof t[0] !== 'string' || !WRAP_KEY_HEX.test(t[0]) || typeof t[1] !== 'string' || (t[1] !== '' && !validRecoveryLabel(t[1]))) return null
+      return { relation: 'recovery_request', wrapKeyHex: t[0], ...(t[1] !== '' ? { label: t[1] } : {}) }
+    case 'recovery_share':
+      if (t.length !== 3 || typeof t[0] !== 'string' || !DEVICE_HEX.test(t[0])) return null
+      if (!validSealedShare({ encapsulatedKeyHex: t[1], ciphertextHex: t[2] })) return null
+      return { relation: 'recovery_share', principalHex: t[0], sealedShare: { encapsulatedKeyHex: t[1] as string, ciphertextHex: t[2] as string } }
+    case 'cancel_recovery':
+    case 'recover':
+      if (t.length !== 1 || typeof t[0] !== 'string' || !DEVICE_HEX.test(t[0])) return null
+      return { relation: part.relation, principalHex: t[0] }
     default:
       return null
   }
@@ -1518,6 +1719,10 @@ export interface AuthorityRegistersRecord {
   readonly delegatedJoins?: ReadonlyMap<string, string>
   /** The role a sign-in gets when nothing names its account (`default_join_role`); absent: the genesis's. */
   readonly defaultJoinRole?: AuthorityRole | null | undefined
+  /** The log's recovery guardians (`guardians`); absent: none. */
+  readonly guardians?: LogGuardiansRegister | null
+  /** Pending recovery requests by requesting device. */
+  readonly recoveryRequests?: ReadonlyMap<string, RecoveryRequestRegister>
 }
 
 /**
@@ -1731,7 +1936,8 @@ export function groupAdmits(
   if (policy === undefined) return true
   const account = regs.accounts.get(principalHex) ?? regs.settledJoins.get(principalHex)
   if (account !== undefined && policy.excludeAccountPrefixes?.some(p => account.startsWith(p))) return false
-  const role = effectiveRole(regs, genesis, principalHex)
+  // The recovery keyring holds what the role it recovers holds: a recovered device opens it all
+  const role = regs.guardians?.keyringHex === principalHex ? regs.guardians.role : effectiveRole(regs, genesis, principalHex)
   // A role admits every stronger role too (`roles: ['writer']` includes admins and owners), as everywhere else
   if (role !== null && policy.roles?.some(r => ROLE_RANK[role] >= ROLE_RANK[r])) return true
   if (policy.owners && (principalHex === genesis.creatorPublicKeyHex || (account !== undefined && regs.accountRoles.get(account) === 'owner'))) return true
@@ -1874,6 +2080,10 @@ export class AuthorityRegisters {
   readonly delegatedJoins = new Map<string, string>()
   /** The role a sign-in gets when nothing names its account (`default_join_role`); undefined: the genesis's. */
   defaultJoinRole: AuthorityRole | null | undefined = undefined
+  /** The log's recovery guardians (`guardians`); null: none. */
+  guardians: LogGuardiansRegister | null = null
+  /** Pending recovery requests by requesting device, oldest first. */
+  readonly recoveryRequests = new Map<string, RecoveryRequestRegister>()
 
   isSealed(action: string, resource: string): boolean {
     return this.seals.has(`${action}:${resource}`)
@@ -1925,6 +2135,8 @@ export class AuthorityRegisters {
     for (const [k, v] of this.delegations) r.delegations.set(k, v)
     for (const [k, v] of this.delegatedJoins) r.delegatedJoins.set(k, v)
     r.defaultJoinRole = this.defaultJoinRole
+    r.guardians = this.guardians
+    for (const [k, v] of this.recoveryRequests) r.recoveryRequests.set(k, v)
     return r
   }
 
@@ -1963,6 +2175,8 @@ export class AuthorityRegisters {
       ...(this.delegations.size > 0 ? { delegations: this.delegations } : {}),
       ...(this.delegatedJoins.size > 0 ? { delegatedJoins: this.delegatedJoins } : {}),
       ...(this.defaultJoinRole !== undefined ? { defaultJoinRole: this.defaultJoinRole } : {}),
+      ...(this.guardians !== null ? { guardians: this.guardians } : {}),
+      ...(this.recoveryRequests.size > 0 ? { recoveryRequests: this.recoveryRequests } : {}),
     }
   }
 
@@ -1999,6 +2213,8 @@ export class AuthorityRegisters {
     for (const [k, v] of record.delegations ?? []) r.delegations.set(k, v)
     for (const [k, v] of record.delegatedJoins ?? []) r.delegatedJoins.set(k, v)
     r.defaultJoinRole = record.defaultJoinRole
+    r.guardians = record.guardians ?? null
+    for (const [k, v] of record.recoveryRequests ?? []) r.recoveryRequests.set(k, v)
     return r
   }
 
@@ -2196,6 +2412,18 @@ export type AuthorityRejection =
   | 'AUTHORITY_QUORUM_LOCKOUT'
   | 'AUTHORITY_PROPOSAL_UNKNOWN'
   | 'AUTHORITY_PROPOSAL_EXPIRED'
+  /** No guardians are set (`guardians`). */
+  | 'AUTHORITY_RECOVERY_NOT_SET'
+  /** A `recovery_share` from a key the current guardians do not list. */
+  | 'AUTHORITY_RECOVERY_NOT_GUARDIAN'
+  /** No pending recovery request for that device (never made, cancelled, used, or the guardians changed). */
+  | 'AUTHORITY_RECOVERY_REQUEST_UNKNOWN'
+  /** A share or recovery before the guardians' delay has passed since the request settled. */
+  | 'AUTHORITY_RECOVERY_DELAY'
+  /** A `recover` while fewer than the threshold of listed guardians answered the request. */
+  | 'AUTHORITY_RECOVERY_BELOW_THRESHOLD'
+  /** The recovery keyring signs only `recover`, and only `guardians` changes it. */
+  | 'AUTHORITY_RECOVERY_KEYRING'
 
 export type AuthorityApplyResult =
   | { readonly ok: true; readonly registers: AuthorityRegisters; readonly evaluation: ReferenceResult }
@@ -2238,9 +2466,17 @@ export function applyAuthorityFact(
   if (assertions.length > 1 && assertions.some(a => a.relation === 'propose' || a.relation === 'endorse' || a.relation === 'withdraw_proposal')) {
     return reject('AUTHORITY_MALFORMED', 'a proposal, endorsement or withdrawal stands alone in its fact')
   }
+  // What a device that holds no role (a recovering device, a guardian) signs stands alone
+  if (assertions.length > 1 && assertions.some(a => a.relation === 'recovery_request' || a.relation === 'recovery_share')) {
+    return reject('AUTHORITY_MALFORMED', 'a recovery request or share stands alone in its fact')
+  }
 
   const author = bytesToHex(fact.author)
   const logId = vString(genesis.logId)
+  // The recovery keyring holds the log's keys for whoever rebuilds its secret: it signs nothing but `recover`
+  if (regs.guardians !== null && author === regs.guardians.keyringHex && assertions.some(a => a.relation !== 'recover')) {
+    return reject('AUTHORITY_RECOVERY_KEYRING', 'the recovery keyring only completes recoveries')
+  }
   // Delegated grants that lapsed by now (expired, or a stale cut) are gone before the fact is judged
   const lapsed = lapsedImports(regs, nowMs)
   const base = lapsed.length === 0 ? regs : regs.clone()
@@ -2260,6 +2496,20 @@ export function applyAuthorityFact(
   let openJoinRole: AuthorityRole | undefined
   // Whether this fact applied a proposal (then the quorum consented to what it changes)
   let appliedProposal = false
+  // Devices this fact recovered (`recover`): the guardians the log set decided their role and account
+  const recovered = new Set<string>()
+  const removeDevice = (device: string): void => {
+    next.revoked.add(device)
+    next.wrapKeys.delete(device)
+    next.roles.delete(device)
+    next.settledJoins.delete(device)
+    next.openJoins.delete(device)
+    next.joinGroups.delete(device)
+    next.joinRequests.delete(device)
+    next.delegatedJoins.delete(device)
+    next.recoveryRequests.delete(device)
+  }
+  const isKeyring = (device: string): boolean => next.guardians?.keyringHex === device
 
   // Apply `list` as authored by `author` holding what `has` grants: the fact's own assertions, or a
   // proposal's once its quorum is reached (each checked as if an administrator authored it)
@@ -2270,6 +2520,7 @@ export function applyAuthorityFact(
           if (a.principalHex === genesis.creatorPublicKeyHex && author !== genesis.creatorPublicKeyHex) {
             return reject('AUTHORITY_UNAUTHORIZED', 'only the creator changes the creator role')
           }
+          if (isKeyring(a.principalHex)) return reject('AUTHORITY_RECOVERY_KEYRING', 'only guardians change the recovery keyring')
           // Account roles and group policies follow accounts: binding a device to an account that
           // carries anything by name (other than the one its attested join request or its earlier
           // binding verified) needs the owner's admin. A fresh account (an invite keyring's) needs admit
@@ -2291,14 +2542,8 @@ export function applyAuthorityFact(
             const need = isStrong(a.principalHex) ? 'admin' : 'admit'
             if (!has(need)) return reject('AUTHORITY_UNAUTHORIZED', `removing this device needs ${need}`)
           }
-          next.revoked.add(a.principalHex)
-          next.wrapKeys.delete(a.principalHex)
-          next.roles.delete(a.principalHex)
-          next.settledJoins.delete(a.principalHex)
-          next.openJoins.delete(a.principalHex)
-          next.joinGroups.delete(a.principalHex)
-          next.joinRequests.delete(a.principalHex)
-          next.delegatedJoins.delete(a.principalHex)
+          if (isKeyring(a.principalHex)) return reject('AUTHORITY_RECOVERY_KEYRING', 'clearing the guardians removes the recovery keyring')
+          removeDevice(a.principalHex)
           break
         }
         case 'admission_mode': {
@@ -2557,6 +2802,7 @@ export function applyAuthorityFact(
         }
         case 'member_wrap_key': {
           if (!has('admit')) return reject('AUTHORITY_UNAUTHORIZED', "stating a member's wrap key needs admit")
+          if (isKeyring(a.principalHex)) return reject('AUTHORITY_RECOVERY_KEYRING', 'only guardians change the recovery keyring')
           if (!next.roles.has(a.principalHex) || next.revoked.has(a.principalHex)) return reject('AUTHORITY_MALFORMED', 'the wrap key must name a current member')
           if (!next.wrapKeys.has(a.principalHex)) next.wrapKeys.set(a.principalHex, a.wrapKeyHex)
           break
@@ -2718,6 +2964,81 @@ export function applyAuthorityFact(
           next.proposals.delete(a.proposalId)
           break
         }
+        case 'guardians': {
+          const old = next.guardians
+          // Whoever could admit the recovery role (or the one it replaces) sets it, never above its own role
+          const strong = (a.guardians !== null && STRONG_ROLES.has(a.guardians.role)) || (old !== null && STRONG_ROLES.has(old.role))
+          if (!has(strong ? 'admin' : 'admit')) return reject('AUTHORITY_UNAUTHORIZED', `setting recovery guardians for this role needs ${strong ? 'admin' : 'admit'}`)
+          const own = effectiveRole(next, genesis, author)
+          if (a.guardians !== null && (own === null || ROLE_RANK[a.guardians.role] > ROLE_RANK[own])) {
+            return reject('AUTHORITY_UNAUTHORIZED', `guardians recover at most the setter's own role (${own ?? 'none'})`)
+          }
+          // The previous keyring leaves as a removed device does (its groups need a new epoch), its requests with it
+          if (old !== null) removeDevice(old.keyringHex)
+          next.recoveryRequests.clear()
+          next.guardians = null
+          if (a.guardians === null) break
+          const k = a.guardians.keyringHex
+          if (next.revoked.has(k) || next.roles.has(k) || authorityPrincipals(next).has(k)) {
+            return reject('AUTHORITY_MALFORMED', 'a recovery keyring is a fresh key')
+          }
+          next.roles.set(k, 'reader')
+          next.wrapKeys.set(k, a.guardians.keyringWrapKeyHex)
+          const accountId = next.accounts.get(author) ?? next.settledJoins.get(author)
+          next.guardians = { ...a.guardians, ...(accountId !== undefined ? { accountId } : {}), setAtMs: nowMs }
+          break
+        }
+        case 'recovery_request': {
+          if (next.guardians === null) return reject('AUTHORITY_RECOVERY_NOT_SET', 'this log has no recovery guardians')
+          if (next.revoked.has(author)) return reject('AUTHORITY_UNAUTHORIZED', 'this device was removed; an admin re-admits it')
+          // A request already pending stays as it is: a retry neither restarts its delay nor drops its shares
+          if (next.recoveryRequests.has(author)) break
+          queueRecoveryRequest(next.recoveryRequests, author, {
+            wrapKeyHex: a.wrapKeyHex, requestedAtMs: nowMs, ...(a.label !== undefined ? { label: a.label } : {}), shares: {},
+          })
+          break
+        }
+        case 'recovery_share': {
+          const g = next.guardians
+          if (g === null) return reject('AUTHORITY_RECOVERY_NOT_SET', 'this log has no recovery guardians')
+          if (!g.guardians.some(x => x.principalHex === author)) return reject('AUTHORITY_RECOVERY_NOT_GUARDIAN', 'only a listed guardian answers a recovery request')
+          const request = next.recoveryRequests.get(a.principalHex)
+          if (request === undefined) return reject('AUTHORITY_RECOVERY_REQUEST_UNKNOWN', 'no pending recovery request for this device')
+          if (nowMs < request.requestedAtMs + g.delayMs) {
+            return reject('AUTHORITY_RECOVERY_DELAY', `guardians answer a recovery request from ${request.requestedAtMs + g.delayMs} (authority time)`)
+          }
+          next.recoveryRequests.set(a.principalHex, { ...request, shares: { ...request.shares, [author]: a.sealedShare } })
+          break
+        }
+        case 'cancel_recovery': {
+          const request = next.recoveryRequests.get(a.principalHex)
+          if (request === undefined) return reject('AUTHORITY_RECOVERY_REQUEST_UNKNOWN', 'no pending recovery request for this device')
+          const account = next.guardians?.accountId
+          const ofAccount = account !== undefined && isMemberOf(next, author) && (next.accounts.get(author) ?? next.settledJoins.get(author)) === account
+          if (author !== a.principalHex && !ofAccount && !has('admit')) {
+            return reject('AUTHORITY_UNAUTHORIZED', 'cancelling a recovery needs admit, or a device of the recovered account')
+          }
+          next.recoveryRequests.delete(a.principalHex)
+          break
+        }
+        case 'recover': {
+          const g = next.guardians
+          if (g === null) return reject('AUTHORITY_RECOVERY_NOT_SET', 'this log has no recovery guardians')
+          if (author !== g.keyringHex) return reject('AUTHORITY_UNAUTHORIZED', 'only the recovery keyring completes a recovery')
+          const request = next.recoveryRequests.get(a.principalHex)
+          if (request === undefined) return reject('AUTHORITY_RECOVERY_REQUEST_UNKNOWN', 'no pending recovery request for this device')
+          if (nowMs < request.requestedAtMs + g.delayMs) return reject('AUTHORITY_RECOVERY_DELAY', 'the recovery delay has not passed')
+          const shares = recoveryShareCount(g, request)
+          if (shares < g.threshold) return reject('AUTHORITY_RECOVERY_BELOW_THRESHOLD', `${shares} of ${g.threshold} guardians answered`)
+          const current = next.roles.get(a.principalHex)
+          if (current === undefined || ROLE_RANK[current] < ROLE_RANK[g.role]) next.roles.set(a.principalHex, g.role)
+          if (g.accountId !== undefined && !next.accounts.has(a.principalHex)) next.accounts.set(a.principalHex, g.accountId)
+          next.wrapKeys.set(a.principalHex, request.wrapKeyHex)
+          next.joinRequests.delete(a.principalHex)
+          next.recoveryRequests.delete(a.principalHex)
+          recovered.add(a.principalHex)
+          break
+        }
       }
     }
     return null
@@ -2824,7 +3145,7 @@ export function applyAuthorityFact(
     for (const d of membersOf(next)) {
       if (!quorumApproves(next, genesis, d)) continue
       const key = approverKey(next, d)
-      if (counts(base, d, key) || counts(relayed, d, key) || next.quorum.approvers.principals?.includes(d) === true) continue
+      if (counts(base, d, key) || counts(relayed, d, key) || next.quorum.approvers.principals?.includes(d) === true || recovered.has(d)) continue
       const attested = joinedAccountOf(next, d) ?? base.joinRequests.get(d)?.accountId
       if (attested !== undefined && key === `account:${attested}`) continue
       return reject('AUTHORITY_QUORUM_REQUIRED', `this would make device ${d.slice(0, 16)} an approver of the log's quorum (${key}): propose it`)

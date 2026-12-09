@@ -278,6 +278,7 @@ export * from './log-programs.js'
 export * from './log-authority-view.js'
 export * from './log-session-store.js'
 export * from './log-application.js'
+export * from './log-recovery.js'
 export * from './live-runtime.js'
 export * from './vfs-git-bridge.js'
 export {

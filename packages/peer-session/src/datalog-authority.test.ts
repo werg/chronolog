@@ -15,6 +15,7 @@ import {
   createBootAuthProof,
   createPseudonym,
   createLogIdentity,
+  deriveLogPrincipal,
   encryptFactForGroup,
   generateEpochKey,
   groupEpoch,
@@ -32,6 +33,7 @@ import {
   rotateGroupEpoch,
 } from './log-session.js'
 import type { BootRequest, BootResponse, LogPrincipalIdentity } from './log-session.js'
+import { createGuardians, openRecoveryShare, rebuildRecoveryKeyring, sealRecoveryShare } from './log-recovery.js'
 import type { DomainProgram } from '@chronolog/kernel'
 
 const LOG = 'f'.repeat(64)
@@ -1310,5 +1312,185 @@ describe('delegation: roles a source log (a Home) lists', () => {
     const replayed = replayAuthority(s.genesis, s.history)
     expect(replayed.rejected).toBe(0)
     expect(encodeKernelCbor(replayed.registers.toRecord())).toEqual(encodeKernelCbor(s.regs().toRecord()))
+  })
+})
+
+describe('guardian recovery', () => {
+  // Keys are slow to make: one pool for the block
+  const guardianKeys = [createLogIdentity(), createLogIdentity(), createLogIdentity()]
+  const spare = [createLogIdentity(), createLogIdentity()]
+  async function withGuardians(options: { readonly role?: AuthorityRole; readonly delayMs?: number; readonly threshold?: number } = {}) {
+    const s = setup()
+    const config = await createGuardians({
+      logId: LOG, guardians: guardianKeys.map((g, i) => ({ publicKeyHex: g.publicKeyHex, wrapPublicKey: g.wrapPublicKey, label: `g${i}` })),
+      threshold: options.threshold ?? 2, role: options.role ?? 'admin', delayMs: options.delayMs ?? 5_000,
+    })
+    expect(s.submit(s.owner, [{ relation: 'guardians', guardians: config }]).ok).toBe(true)
+    /** Guardian `i` reseals its share to `device` at `timeMs`. */
+    const answer = async (i: number, device: LogPrincipalIdentity, timeMs: number) => {
+      const g = s.regs().guardians!
+      const mine = g.guardians.find(x => x.principalHex === guardianKeys[i]!.publicKeyHex)!
+      const share = await openRecoveryShare({ logId: LOG, keyringHex: g.keyringHex, shareIndex: mine.shareIndex, sealed: mine.sealedShare, recipient: guardianKeys[i]! })
+      const sealedShare = await sealRecoveryShare({ logId: LOG, keyringHex: g.keyringHex, shareIndex: mine.shareIndex, share, recipientHex: device.publicKeyHex, recipientWrapPublicKey: device.wrapPublicKey })
+      return s.submit(guardianKeys[i]!, [{ relation: 'recovery_share', principalHex: device.publicKeyHex, sealedShare }], timeMs)
+    }
+    const request = (device: LogPrincipalIdentity, timeMs = 1_000) =>
+      s.submit(device, [{ relation: 'recovery_request', wrapKeyHex: Buffer.from(device.wrapPublicKey).toString('hex'), label: 'new laptop' }], timeMs)
+    const rebuild = (device: LogPrincipalIdentity) =>
+      rebuildRecoveryKeyring({ logId: LOG, guardians: s.regs().guardians!, shares: s.regs().recoveryRequests.get(device.publicKeyHex)?.shares ?? {}, recipient: device })
+    return { ...s, config, answer, request, rebuild }
+  }
+
+  it('derives a keyring principal by the HKDF-SHA256 chain WebCrypto computes (as downstream keyrings do)', async () => {
+    const secret = new Uint8Array(32).fill(5)
+    const hkdf = async (ikm: Uint8Array, salt: Uint8Array, info: string, length: number) => {
+      const key = await crypto.subtle.importKey('raw', Uint8Array.from(ikm), 'HKDF', false, ['deriveBits'])
+      return new Uint8Array(await crypto.subtle.deriveBits({ name: 'HKDF', hash: 'SHA-256', salt: Uint8Array.from(salt), info: new TextEncoder().encode(info) }, key, length * 8))
+    }
+    const seed = await hkdf(secret, Buffer.from(LOG, 'hex'), 'tendriller/keyring/v1', 32)
+    const expected = createLogIdentity({
+      signingSeed: await hkdf(seed, new Uint8Array(0), 'tendriller/keyring/v1/ML-DSA-65', 32),
+      wrapSeed: await hkdf(seed, new Uint8Array(0), 'tendriller/keyring/v1/ML-KEM-768', 64),
+    })
+    const derived = deriveLogPrincipal(secret, 'tendriller/keyring/v1', { salt: Buffer.from(LOG, 'hex') })
+    expect(derived.publicKeyHex).toBe(expected.publicKeyHex)
+    expect(derived.wrapPublicKey).toEqual(expected.wrapPublicKey)
+    expect(deriveLogPrincipal(secret, 'other').publicKeyHex).not.toBe(expected.publicKeyHex)
+    expect(() => deriveLogPrincipal(new Uint8Array(16), 'x')).toThrow('PRINCIPAL_SECRET_INVALID')
+  })
+
+  it('sets a reader keyring holding the keys of the recovery role, bound to the setter\'s account', async () => {
+    const s = await withGuardians()
+    const g = s.regs().guardians!
+    expect(g).toMatchObject({ threshold: 2, role: 'admin', delayMs: 5_000, accountId: 'acct:owner', setAtMs: 1_000 })
+    expect(effectiveRole(s.regs(), s.genesis, g.keyringHex)).toBe('reader')
+    expect(s.regs().wrapKeys.get(g.keyringHex)).toBe(g.keyringWrapKeyHex)
+    // It holds every group its recovery role holds
+    expect(s.submit(s.owner, [{ relation: 'group_policy', group: 'ops', policy: { roles: ['admin'] } }]).ok).toBe(true)
+    expect(groupAdmits(s.regs(), s.genesis, 'ops', g.keyringHex)).toBe(true)
+    // Guardians are not members
+    for (const k of guardianKeys) expect(effectiveRole(s.regs(), s.genesis, k.publicKeyHex)).toBe(null)
+    // Only guardians change the keyring
+    expect(s.submit(s.owner, [{ relation: 'revoke_device', principalHex: g.keyringHex }])).toMatchObject({ ok: false, code: 'AUTHORITY_RECOVERY_KEYRING' })
+    expect(s.submit(s.owner, [{ relation: 'admit', principalHex: g.keyringHex, role: 'admin' }])).toMatchObject({ ok: false, code: 'AUTHORITY_RECOVERY_KEYRING' })
+  })
+
+  it('recovers the role onto a new device with threshold shares, after the delay, and only then', async () => {
+    const s = await withGuardians()
+    const device = spare[0]!
+    expect(s.request(device, 1_000).ok).toBe(true)
+    expect(s.regs().recoveryRequests.get(device.publicKeyHex)).toMatchObject({ requestedAtMs: 1_000, label: 'new laptop', shares: {} })
+    // A retry keeps the request (its delay does not restart)
+    expect(s.request(device, 3_000).ok).toBe(true)
+    expect(s.regs().recoveryRequests.get(device.publicKeyHex)!.requestedAtMs).toBe(1_000)
+    // Before the delay, a guardian is refused; a non-guardian always
+    expect(await s.answer(0, device, 5_999)).toMatchObject({ ok: false, code: 'AUTHORITY_RECOVERY_DELAY' })
+    const stranger = spare[1]!
+    const someShare = s.regs().guardians!.guardians[0]!.sealedShare
+    expect(s.submit(stranger, [{ relation: 'recovery_share', principalHex: device.publicKeyHex, sealedShare: someShare }], 7_000)).toMatchObject({ ok: false, code: 'AUTHORITY_RECOVERY_NOT_GUARDIAN' })
+    // A guardian's share stands alone in its fact
+    expect(s.submit(guardianKeys[0]!, [{ relation: 'recovery_share', principalHex: device.publicKeyHex, sealedShare: someShare }, { relation: 'open_join', role: 'writer' }], 7_000)).toMatchObject({ ok: false, code: 'AUTHORITY_MALFORMED' })
+    expect((await s.answer(0, device, 6_000)).ok).toBe(true)
+    // One share is below the threshold: the device cannot rebuild the keyring, and the log refuses a recover
+    await expect(s.rebuild(device)).rejects.toThrow('RECOVERY_SHARES_BELOW_THRESHOLD')
+    expect((await s.answer(1, device, 6_500)).ok).toBe(true)
+    const keyring = await s.rebuild(device)
+    expect(keyring.publicKeyHex).toBe(s.regs().guardians!.keyringHex)
+    // Only the keyring recovers, and only a pending request
+    expect(s.submit(device, [{ relation: 'recover', principalHex: device.publicKeyHex }], 7_000)).toMatchObject({ ok: false, code: 'AUTHORITY_UNAUTHORIZED' })
+    expect(s.submit(keyring, [{ relation: 'recover', principalHex: stranger.publicKeyHex }], 7_000)).toMatchObject({ ok: false, code: 'AUTHORITY_RECOVERY_REQUEST_UNKNOWN' })
+    expect(s.submit(keyring, [{ relation: 'admit', principalHex: stranger.publicKeyHex, role: 'reader' }], 7_000)).toMatchObject({ ok: false, code: 'AUTHORITY_RECOVERY_KEYRING' })
+    expect(s.submit(keyring, [{ relation: 'recover', principalHex: device.publicKeyHex }], 7_000).ok).toBe(true)
+    expect(effectiveRole(s.regs(), s.genesis, device.publicKeyHex)).toBe('admin')
+    expect(s.regs().accounts.get(device.publicKeyHex)).toBe('acct:owner')
+    expect(s.regs().wrapKeys.get(device.publicKeyHex)).toBe(Buffer.from(device.wrapPublicKey).toString('hex'))
+    expect(s.regs().recoveryRequests.size).toBe(0)
+    expect(s.can(device, 'admit')).toBe(true)
+    // Used up: the keyring cannot recover it again
+    expect(s.submit(keyring, [{ relation: 'recover', principalHex: device.publicKeyHex }], 8_000)).toMatchObject({ ok: false, code: 'AUTHORITY_RECOVERY_REQUEST_UNKNOWN' })
+    const replayed = replayAuthority(s.genesis, s.history)
+    expect(replayed.rejected).toBe(0)
+    expect(encodeKernelCbor(replayed.registers.toRecord())).toEqual(encodeKernelCbor(s.regs().toRecord()))
+  })
+
+  it('refuses a recover below the threshold even when the keyring signs it', async () => {
+    const s = await withGuardians({ delayMs: 0 })
+    const device = spare[0]!
+    expect(s.request(device).ok).toBe(true)
+    expect((await s.answer(2, device, 1_000)).ok).toBe(true)
+    // Threshold guardians colluding off-log rebuild the secret: the log still wants threshold on-log shares
+    const offLog = await (async () => {
+      const g = s.regs().guardians!
+      const shares: Record<string, { encapsulatedKeyHex: string; ciphertextHex: string }> = {}
+      for (const i of [0, 1]) {
+        const mine = g.guardians.find(x => x.principalHex === guardianKeys[i]!.publicKeyHex)!
+        const share = await openRecoveryShare({ logId: LOG, keyringHex: g.keyringHex, shareIndex: mine.shareIndex, sealed: mine.sealedShare, recipient: guardianKeys[i]! })
+        shares[mine.principalHex] = await sealRecoveryShare({ logId: LOG, keyringHex: g.keyringHex, shareIndex: mine.shareIndex, share, recipientHex: device.publicKeyHex, recipientWrapPublicKey: device.wrapPublicKey })
+      }
+      return rebuildRecoveryKeyring({ logId: LOG, guardians: g, shares, recipient: device })
+    })()
+    expect(s.submit(offLog, [{ relation: 'recover', principalHex: device.publicKeyHex }])).toMatchObject({ ok: false, code: 'AUTHORITY_RECOVERY_BELOW_THRESHOLD' })
+  })
+
+  it('lets the account\'s devices, an admitter or the requester cancel; nothing answers a cancelled request', async () => {
+    const s = await withGuardians({ delayMs: 0 })
+    const device = spare[0]!, stranger = spare[1]!
+    expect(s.request(device).ok).toBe(true)
+    expect(s.submit(stranger, [{ relation: 'cancel_recovery', principalHex: device.publicKeyHex }])).toMatchObject({ ok: false, code: 'AUTHORITY_UNAUTHORIZED' })
+    // A device of the owner's account (signed in) cancels
+    const ownerLaptop = createLogIdentity()
+    expect(s.join(ownerLaptop, 'acct:owner', 1_000, 1_000).ok).toBe(true)
+    expect((await s.answer(0, device, 1_000)).ok).toBe(true)
+    expect(s.submit(ownerLaptop, [{ relation: 'cancel_recovery', principalHex: device.publicKeyHex }]).ok).toBe(true)
+    expect(await s.answer(1, device, 2_000)).toMatchObject({ ok: false, code: 'AUTHORITY_RECOVERY_REQUEST_UNKNOWN' })
+    // A new request starts over, without the old shares
+    expect(s.request(device, 3_000).ok).toBe(true)
+    expect(s.regs().recoveryRequests.get(device.publicKeyHex)!.shares).toEqual({})
+    expect(s.submit(device, [{ relation: 'cancel_recovery', principalHex: device.publicKeyHex }]).ok).toBe(true)
+    expect(s.request(device, 4_000).ok).toBe(true)
+    expect(s.submit(s.owner, [{ relation: 'cancel_recovery', principalHex: device.publicKeyHex }]).ok).toBe(true)
+    // A removed device asks for nothing
+    expect(s.submit(s.owner, [{ relation: 'revoke_device', principalHex: stranger.publicKeyHex }]).ok).toBe(true)
+    expect(s.request(stranger)).toMatchObject({ ok: false, code: 'AUTHORITY_UNAUTHORIZED' })
+  })
+
+  it('retires the replaced keyring: its groups rotate, its requests go, and its secret recovers nothing', async () => {
+    const s = await withGuardians({ delayMs: 0 })
+    expect(s.submit(s.owner, [{ relation: 'group_epoch', group: 'g', epoch: 1, keyCommitment: 'c1', pseudonyms: [] }]).ok).toBe(true)
+    const device = spare[0]!
+    expect(s.request(device).ok).toBe(true)
+    expect((await s.answer(0, device, 1_000)).ok).toBe(true)
+    expect((await s.answer(1, device, 1_000)).ok).toBe(true)
+    const oldKeyring = await s.rebuild(device)
+    const replacement = await createGuardians({ logId: LOG, guardians: guardianKeys.slice(0, 2).map(g => ({ publicKeyHex: g.publicKeyHex, wrapPublicKey: g.wrapPublicKey })), threshold: 2, role: 'writer', delayMs: 0 })
+    expect(s.submit(s.owner, [{ relation: 'guardians', guardians: replacement }]).ok).toBe(true)
+    expect(s.regs().revoked.has(oldKeyring.publicKeyHex)).toBe(true)
+    expect(s.regs().staleGroups.has('g')).toBe(true)
+    expect(s.regs().recoveryRequests.size).toBe(0)
+    expect(s.submit(oldKeyring, [{ relation: 'recover', principalHex: device.publicKeyHex }])).toMatchObject({ ok: false, code: 'AUTHORITY_UNAUTHORIZED' })
+    // Clearing removes the keyring too
+    const current = s.regs().guardians!.keyringHex
+    expect(s.submit(s.owner, [{ relation: 'guardians', guardians: null }]).ok).toBe(true)
+    expect(s.regs().guardians).toBe(null)
+    expect(s.regs().revoked.has(current)).toBe(true)
+    expect(s.request(device)).toMatchObject({ ok: false, code: 'AUTHORITY_RECOVERY_NOT_SET' })
+    expect(Object.keys(s.regs().toRecord())).not.toContain('guardians')
+  })
+
+  it('recovers at most the setter\'s role, and an admin role is quorum governance', async () => {
+    const s = setup()
+    const admin = createLogIdentity()
+    expect(s.submit(s.owner, [{ relation: 'admit', principalHex: admin.publicKeyHex, role: 'admin', accountId: 'acct:a' }]).ok).toBe(true)
+    const make = (role: AuthorityRole) => createGuardians({ logId: LOG, guardians: [{ publicKeyHex: guardianKeys[0]!.publicKeyHex, wrapPublicKey: guardianKeys[0]!.wrapPublicKey }], threshold: 1, role, delayMs: 0 })
+    // An admin-role device admits (not admin): it cannot set an admin recovery, but can a writer one
+    expect(s.submit(admin, [{ relation: 'guardians', guardians: await make('admin') }])).toMatchObject({ ok: false, code: 'AUTHORITY_UNAUTHORIZED' })
+    expect(s.submit(admin, [{ relation: 'guardians', guardians: await make('writer') }]).ok).toBe(true)
+    expect(s.regs().guardians!.accountId).toBe('acct:a')
+    // Owners never come back through guardians
+    await expect(make('owner').then(g => s.submit(s.owner, [{ relation: 'guardians', guardians: g }]))).rejects.toThrow('AUTHORITY_MALFORMED')
+    // Under a quorum, an admin recovery is a proposal's
+    expect(s.submit(s.owner, [{ relation: 'admit', principalHex: spare[1]!.publicKeyHex, role: 'admin', accountId: 'acct:b' }]).ok).toBe(true)
+    expect(s.submit(s.owner, [{ relation: 'quorum', quorum: { threshold: 2, approvers: { roles: ['admin'] } } }]).ok).toBe(true)
+    expect(s.submit(s.owner, [{ relation: 'guardians', guardians: await make('admin') }])).toMatchObject({ ok: false, code: 'AUTHORITY_QUORUM_REQUIRED' })
   })
 })

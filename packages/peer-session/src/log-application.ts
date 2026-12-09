@@ -16,8 +16,9 @@ import type { ApplicationContent, ContentGetOptions } from './content.js'
 import type { casMirrorContentSource as casMirrorContentSourceFn } from './content-mirror.js'
 import { isPrivateContentReference, type BlobReference, type ContentPutInput, type ContentPutOptions } from './content-bytes.js'
 import type { CasMirrorClient } from './cas-mirror.js'
-import { defaultJoinRoleOf, effectiveRole, groupAdmits, inviteAccountDigest, inviteIdOf, isProposable, proposalEndorsements, proposalIdOf, quorumApproverAccounts, signInviteRedeem, type DelegableRole, type DelegationGrant, type QuorumConfig, type ProposalRegister, type GroupPolicy, type BranchPolicy, type AdmissionMode, type ApprovalScope, type AuthorityAssertion, type AuthorityRole, type InviteRegister, type JoinAttestation, type JoinRequest, type ReleaseFile, type ReleaseRegister } from './datalog-authority.js'
+import { defaultJoinRoleOf, effectiveRole, recoveryShareCount, groupAdmits, inviteAccountDigest, inviteIdOf, isProposable, proposalEndorsements, proposalIdOf, quorumApproverAccounts, signInviteRedeem, type DelegableRole, type DelegationGrant, type QuorumConfig, type ProposalRegister, type GroupPolicy, type BranchPolicy, type AdmissionMode, type ApprovalScope, type AuthorityAssertion, type AuthorityRole, type InviteRegister, type JoinAttestation, type JoinRequest, type ReleaseFile, type ReleaseRegister } from './datalog-authority.js'
 import { createLogApplicationEffects } from './effect-release.js'
+import { createGuardians, openRecoveryShare, rebuildRecoveryKeyring, recoveryMatchCode, sealRecoveryShare, type RecoveryGuardianSpec } from './log-recovery.js'
 import { createEffectDeliverySupervisor, type EffectSink } from './effect-delivery.js'
 import { createLiveRuntime, type LiveRuntime, type LiveRuntimeOptions } from './live-runtime.js'
 import {
@@ -88,6 +89,51 @@ export interface LogDelegation {
   /** The accounts and device keys the cut lists (lapsed grants left out). */
   readonly grants: readonly DelegationGrant[]
 }
+
+/** The log's recovery guardians as `LogApplicationSession.guardians` shows them (no sealed shares). */
+export interface LogGuardians {
+  readonly threshold: number
+  /** The recovery keyring (a reader member holding the keys a recovered device adopts). */
+  readonly keyringHex: string
+  /** The role a recovered device gets. */
+  readonly role: AuthorityRole
+  readonly delayMs: number
+  /** The account a recovered device is bound to (the setter's), if any. */
+  readonly accountId?: string
+  readonly setAtMs: number
+  readonly guardians: readonly { readonly principalHex: string; readonly shareIndex: number; readonly label?: string }[]
+}
+
+/** Who sets guardians, and how (`LogApplicationSession.setGuardians`). */
+export interface LogGuardiansSetup {
+  /** Each guardian's ML-DSA-65 key and ML-KEM-768 public key; guardians need not be members. */
+  readonly guardians: readonly RecoveryGuardianSpec[]
+  /** How many guardians must answer (1..guardians). */
+  readonly threshold: number
+  /** The role a recovered device gets: this device's own role, capped at admin, by default. */
+  readonly role?: AuthorityRole
+  /** How long guardians wait after a request before answering (default `DEFAULT_RECOVERY_DELAY_MS`). */
+  readonly delayMs?: number
+  /** For a proposal under a quorum: when it lapses. */
+  readonly expiresAtMs?: number
+}
+
+/** A pending recovery request, as live devices and guardians see it. */
+export interface LogRecoveryRequest {
+  readonly principalHex: string
+  readonly label?: string
+  readonly requestedAtMs: number
+  /** Authority time from which guardians may answer it. */
+  readonly readyAtMs: number
+  /** Listed guardians that answered, of `threshold`. */
+  readonly shares: number
+  readonly threshold: number
+  /** The code the requesting device shows: guardians compare it with the person before answering. */
+  readonly matchCode: string
+}
+
+/** The default wait between a recovery request and the guardians' answers: a day for the account's devices to cancel it. */
+export const DEFAULT_RECOVERY_DELAY_MS = 24 * 60 * 60 * 1000
 
 /** How long a proposal stays open by default, by the service's clock. */
 const PROPOSAL_TTL_MS = 7 * 24 * 60 * 60 * 1000
@@ -1347,6 +1393,140 @@ export class LogApplicationSession {
       await this.#deliverKeys()
     }
     return { proposalId, applied }
+  }
+
+  // --- guardian recovery ("trusted contacts"; see LogGuardiansConfig) ---
+
+  /** The log's recovery guardians (null: none). */
+  get guardians(): LogGuardians | null {
+    const g = this.session.authority?.latest().registers.guardians ?? null
+    if (g === null) return null
+    return {
+      threshold: g.threshold, keyringHex: g.keyringHex, role: g.role, delayMs: g.delayMs,
+      ...(g.accountId !== undefined ? { accountId: g.accountId } : {}), setAtMs: g.setAtMs,
+      guardians: g.guardians.map(x => ({ principalHex: x.principalHex, shareIndex: x.shareIndex, ...(x.label !== undefined ? { label: x.label } : {}) })),
+    }
+  }
+
+  /**
+   * Name the guardians who can together recover `role` onto a new device, replacing any earlier set
+   * (whose keyring is removed and whose key groups rotate), or clear them (`null`). Needs `admit`,
+   * and `admin` for an admin role; under a quorum an admin role is proposed (resolves the proposal).
+   * A fresh recovery secret derives a keyring member that is sealed every epoch's keys from now on;
+   * each guardian gets one Shamir share of the secret, sealed to its wrap key.
+   */
+  async setGuardians(setup: LogGuardiansSetup | null): Promise<LogProposalResult | null> {
+    let assertion: AuthorityAssertion
+    if (setup === null) {
+      assertion = { relation: 'guardians', guardians: null }
+    } else {
+      const own = effectiveRole(this.session.authority!.latest().registers, this.genesis, this.publicKeyHex)
+      const role = setup.role ?? (own === 'owner' ? 'admin' : own)
+      if (role === null || role === 'owner') throw Object.assign(new Error('RECOVERY_ROLE_INVALID: guardians recover at most admin, and this device\'s own role'), { code: 'RECOVERY_ROLE_INVALID' })
+      assertion = { relation: 'guardians', guardians: await createGuardians({ logId: this.logId, guardians: setup.guardians, threshold: setup.threshold, role, delayMs: setup.delayMs ?? DEFAULT_RECOVERY_DELAY_MS }) }
+    }
+    try {
+      await this.#authority([assertion])
+    } catch (err) {
+      if (isQuorumRequired(err)) return this.propose([assertion], setup?.expiresAtMs !== undefined ? { expiresAtMs: setup.expiresAtMs } : {})
+      throw err
+    }
+    // The replaced keyring held the current keys: rotate them; the new one gets every epoch's keys
+    await this.#rotateStale()
+    await this.#deliverKeys()
+    return null
+  }
+
+  /** Pending recovery requests, oldest first: a live device of the account sees them and can cancel one. */
+  recoveryRequests(): readonly LogRecoveryRequest[] {
+    const regs = this.session.authority?.latest().registers
+    const g = regs?.guardians ?? null
+    if (regs === undefined || g === null) return []
+    return [...regs.recoveryRequests].map(([principalHex, r]) => ({
+      principalHex, ...(r.label !== undefined ? { label: r.label } : {}), requestedAtMs: r.requestedAtMs,
+      readyAtMs: r.requestedAtMs + g.delayMs, shares: recoveryShareCount(g, r), threshold: g.threshold,
+      matchCode: recoveryMatchCode(this.logId, principalHex),
+    }))
+  }
+
+  /** The match code of a requesting device (this one by default), as it and every guardian compute it. */
+  recoveryMatchCode(principalHex: string = this.publicKeyHex): string {
+    return recoveryMatchCode(this.logId, principalHex)
+  }
+
+  /**
+   * Ask the log's guardians to recover its recovery role onto this device (which holds no keys yet,
+   * and need not be a member). Show `matchCode` to each guardian; once enough answered, call
+   * `completeRecovery`. Retrying keeps the pending request.
+   */
+  async requestRecovery(options: { readonly label?: string } = {}): Promise<{ readonly matchCode: string; readonly readyAtMs: number }> {
+    await this.#boot()
+    await this.#authority([{ relation: 'recovery_request', wrapKeyHex: bytesToHex(this.identity.wrapPublicKey), ...(options.label !== undefined ? { label: options.label } : {}) }])
+    const request = this.recoveryRequests().find(r => r.principalHex === this.publicKeyHex)
+    if (request === undefined) throw Object.assign(new Error('RECOVERY_REQUEST_DROPPED: the log holds too many pending requests'), { code: 'RECOVERY_REQUEST_DROPPED' })
+    return { matchCode: request.matchCode, readyAtMs: request.readyAtMs }
+  }
+
+  /**
+   * As guardian `guardian` (its keys, held by whoever runs this; it need not be a member): open its
+   * share and reseal it to the requesting device. Compare `recoveryMatchCode(requestDeviceHex)`
+   * with the person first. Refused before the guardians' delay has passed.
+   */
+  async approveRecovery(requestDeviceHex: string, guardian: LogPrincipalIdentity): Promise<void> {
+    await this.#boot()
+    await this.sync()
+    const regs = this.session.authority!.latest().registers
+    const g = regs.guardians
+    if (g === null) throw Object.assign(new Error('AUTHORITY_RECOVERY_NOT_SET'), { code: 'AUTHORITY_RECOVERY_NOT_SET' })
+    const mine = g.guardians.find(x => x.principalHex === guardian.publicKeyHex)
+    if (mine === undefined) throw Object.assign(new Error('AUTHORITY_RECOVERY_NOT_GUARDIAN'), { code: 'AUTHORITY_RECOVERY_NOT_GUARDIAN' })
+    const request = regs.recoveryRequests.get(requestDeviceHex)
+    if (request === undefined) throw Object.assign(new Error('AUTHORITY_RECOVERY_REQUEST_UNKNOWN'), { code: 'AUTHORITY_RECOVERY_REQUEST_UNKNOWN' })
+    const share = await openRecoveryShare({ logId: this.logId, keyringHex: g.keyringHex, shareIndex: mine.shareIndex, sealed: mine.sealedShare, recipient: guardian })
+    try {
+      const sealedShare = await sealRecoveryShare({
+        logId: this.logId, keyringHex: g.keyringHex, shareIndex: mine.shareIndex, share,
+        recipientHex: requestDeviceHex, recipientWrapPublicKey: hexToBytes(request.wrapKeyHex),
+      })
+      const res = await this.session.submitAuthorityAs(guardian, [{ relation: 'recovery_share', principalHex: requestDeviceHex, sealedShare }])
+      if (!res.ok) throw Object.assign(new Error(`${res.code}: ${'reason' in res ? String(res.reason) : ''}`), { code: res.code })
+    } finally {
+      share.fill(0)
+    }
+    this.#emitStatus()
+  }
+
+  /** Cancel a pending recovery request (an admitter, a device of the recovered account, or the requesting device). */
+  async cancelRecovery(requestDeviceHex: string): Promise<void> {
+    await this.#authority([{ relation: 'cancel_recovery', principalHex: requestDeviceHex }])
+  }
+
+  /**
+   * On the requesting device, once at least the threshold of guardians answered: rebuild the
+   * recovery secret from their shares, sign `recover` as the keyring it derives (this device gets
+   * the recovery role), then adopt every key sealed to the keyring. No other member needs to be online.
+   */
+  async completeRecovery(): Promise<{ readonly role: AuthorityRole; readonly keys: number }> {
+    await this.#boot()
+    await this.sync()
+    const regs = this.session.authority!.latest().registers
+    const g = regs.guardians
+    if (g === null) throw Object.assign(new Error('AUTHORITY_RECOVERY_NOT_SET'), { code: 'AUTHORITY_RECOVERY_NOT_SET' })
+    const request = regs.recoveryRequests.get(this.publicKeyHex)
+    if (request === undefined) throw Object.assign(new Error('AUTHORITY_RECOVERY_REQUEST_UNKNOWN'), { code: 'AUTHORITY_RECOVERY_REQUEST_UNKNOWN' })
+    const keyring = await rebuildRecoveryKeyring({ logId: this.logId, guardians: g, shares: request.shares, recipient: this.identity })
+    const res = await this.session.submitAuthorityAs(keyring, [{ relation: 'recover', principalHex: this.publicKeyHex }])
+    if (!res.ok) throw Object.assign(new Error(`${res.code}: ${'reason' in res ? String(res.reason) : ''}`), { code: res.code })
+    const keys = await this.session.adoptGroupKeys(keyring)
+    await this.sync()
+    return { role: effectiveRole(this.session.authority!.latest().registers, this.genesis, this.publicKeyHex) ?? g.role, keys }
+  }
+
+  /** Boot from the host once, for a device that is not a member yet. */
+  async #boot(): Promise<void> {
+    if (!this.#needsBoot) return
+    await this.session.bootFromHost()
+    this.#needsBoot = false
   }
 
   /** Admit a device with a role (needs `admit`; `admin` for owners and admins). */

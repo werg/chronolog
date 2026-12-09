@@ -9,6 +9,7 @@ import {
   encryptEpochPayload,
   epochKeyCommitment,
   generateMlKemKeyPair,
+  hkdfSha256,
   hmacSha256Sync,
   KEY_BOX_SUITE_MLKEM,
   mldsa65PublicKeyFromSeedSync,
@@ -175,6 +176,32 @@ export function createLogIdentity(options?: {
     wrapPublicKey: kem.publicKey,
     wrapSecretKey: kem.secretKey,
     ...(options?.accountId !== undefined ? { accountId: options.accountId } : {}),
+  }
+}
+
+/**
+ * A principal whose keys all derive from one secret of at least 32 bytes (a keyring: a passkey's
+ * PRF output, a recovery secret): `seed = HKDF-SHA256(secret, salt, info)`, then its ML-DSA-65
+ * signing seed `HKDF(seed, '', info + '/ML-DSA-65')` and its 64-byte ML-KEM-768 seed
+ * `HKDF(seed, '', info + '/ML-KEM-768')`. Whoever holds the secret derives the same principal;
+ * another `info` or `salt` (a log id, say) gives an unrelated one. The caller zeroes `secret`.
+ */
+export function deriveLogPrincipal(
+  secret: Uint8Array,
+  info: string,
+  options: { readonly salt?: Uint8Array; readonly accountId?: string } = {},
+): LogPrincipalIdentity {
+  if (!(secret instanceof Uint8Array) || secret.byteLength < 32) throw new Error('PRINCIPAL_SECRET_INVALID: a principal secret has at least 32 bytes')
+  if (info.length === 0) throw new Error('PRINCIPAL_INFO_INVALID: name what the principal is for')
+  const seed = hkdfSha256(secret, options.salt ?? new Uint8Array(0), utf8(info), 32)
+  const signingSeed = hkdfSha256(seed, new Uint8Array(0), utf8(`${info}/ML-DSA-65`), 32)
+  const wrapSeed = hkdfSha256(seed, new Uint8Array(0), utf8(`${info}/ML-KEM-768`), 64)
+  try {
+    return createLogIdentity({ signingSeed, wrapSeed, ...(options.accountId !== undefined ? { accountId: options.accountId } : {}) })
+  } finally {
+    seed.fill(0)
+    signingSeed.fill(0)
+    wrapSeed.fill(0)
   }
 }
 

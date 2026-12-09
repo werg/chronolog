@@ -36,6 +36,7 @@ const SPECS = [
   'AuthorityAndTakeover',
   'QuorumGovernance',
   'DelegatedRoles',
+  'GuardianRecovery',
 ] as const
 
 describe('Layer 1 — Chronolog TLA+ Protocol Specifications (checked via tla-ts)', () => {
@@ -281,6 +282,22 @@ describe('Layer 1 — Chronolog TLA+ Protocol Specifications (checked via tla-ts
   ])('refutes delegated-role mutation: %s', async (_name, guarded, weakened, invariant) => {
     const source = await readFile(resolve(root, 'specs/tla/DelegatedRoles.tla'), 'utf8')
     const config = await readFile(resolve(root, 'specs/tla/DelegatedRoles.cfg'), 'utf8')
+    expect(source).toContain(guarded)
+    const res = await runTlaCheck({ source: source.replace(guarded, weakened), config, maxStates: 100_000, maxDepth: 48 })
+    expect(res.verdict).toBe('refuted')
+    expect(res.violationName).toBe(invariant)
+  })
+
+  it.each([
+    ['a recover below the threshold', 'RecoverQuorum(S) == Cardinality(S \\cap Guardians(gen)) >= T', 'RecoverQuorum(S) == S # {}', 'NoRecoveryBelowThreshold'],
+    ['a share before the delay', 'ShareOpen == now >= reqAt + Delay', 'ShareOpen == TRUE', 'NoRecoveryBeforeDelay'],
+    ['a cancel that leaves the request pending', 'CancelEffect == "none"', 'CancelEffect == req', 'NoRecoveryAfterCancel'],
+    ['a retired keyring completing a recovery', 'KeyringGuard(k) == k = gen', 'KeyringGuard(k) == TRUE', 'NoRecoveryByRetiredKeyring'],
+    ['a share from a removed guardian', 'ShareAllowed(g) == g \\in Guardians(gen)', 'ShareAllowed(g) == g \\in AllGuardians', 'SharesOfCurrentSetOnly'],
+    ['replacing guardians without dropping requests', 'ReplaceShares == {}', 'ReplaceShares == shares', 'SharesOfCurrentSetOnly'],
+  ])('refutes guardian recovery mutation: %s', async (_name, guarded, weakened, invariant) => {
+    const source = await readFile(resolve(root, 'specs/tla/GuardianRecovery.tla'), 'utf8')
+    const config = await readFile(resolve(root, 'specs/tla/GuardianRecovery.cfg'), 'utf8')
     expect(source).toContain(guarded)
     const res = await runTlaCheck({ source: source.replace(guarded, weakened), config, maxStates: 100_000, maxDepth: 48 })
     expect(res.verdict).toBe('refuted')
