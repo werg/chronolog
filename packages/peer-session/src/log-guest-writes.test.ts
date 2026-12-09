@@ -5,7 +5,7 @@ import { describe, expect, it } from 'vitest'
 import { LogApplicationSession } from './log-application.js'
 import { LogService, LogSession, createLog, createLogIdentity, restoreLog, type DomainLogGenesis, type StoredLogEntry } from './log-session.js'
 import type { DomainSettlementStatement } from '@chronolog/kernel'
-import { accountBanSubject, credentialPart, guestStanding } from './datalog-authority.js'
+import { accountBanSubject, credentialPart, guestNamePart, guestStanding } from './datalog-authority.js'
 
 // Counts writes and remembers who the last one was: a member, or a guest (and its account)
 const GUESTBOOK = `export default {
@@ -65,6 +65,56 @@ const sourceOf = (genesis: DomainLogGenesis, history: Awaited<ReturnType<typeof 
 })
 
 const book = async (app: LogApplicationSession) => app.query<{ n: number; last?: string }>('book', null)
+
+// Remembers the name the last guest wrote under (or that it wrote unnamed)
+const NAMEBOOK = `export default {
+  reduce(state, tx) {
+    return { ok: true, state: { last: tx.guest === undefined ? 'member' : (tx.guest.displayName === undefined ? null : tx.guest.displayName) } }
+  },
+  query(state) { return state }
+}`
+
+describe('guest names', () => {
+  it('a signed-in guest writes under the name it keeps, or anonymously; anyone\'s write carries no name', async () => {
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const owner = createLogIdentity()
+    const genesis = await createLog(host, { creator: owner, domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['book'], order: 'authored' }] })
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() } })
+    await setup.bootFromHost()
+    const module = `cas:sha256-${await cas.put(new TextEncoder().encode(NAMEBOOK), [], 'public')}`
+    expect((await setup.bindTopic({ domain: 'app', topic: 'book', module, initialState: {} })).ok).toBe(true)
+    const owned = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+    await owned.sync()
+    await owned.setGuestWrites({ who: 'signed-in', topics: ['book'] })
+    const visitor = createLogIdentity()
+    const guest = await LogApplicationSession.open({ genesis, identity: visitor, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+    await guest.sync()
+    const signIn = (displayName?: string) => ({ accountId: 'acct:visitor', attestation: host.issueJoinAttestation(genesis.logId, { deviceHex: visitor.publicKeyHex, accountId: 'acct:visitor', issuedAtMs: Date.now() }), ...(displayName !== undefined ? { displayName } : {}) })
+    const last = async () => { await owned.sync(); return (await owned.query<{ last: string | null }>('book', null)).last }
+    expect(() => guest.writeAsGuest(signIn('\u0007'))).toThrow('DISPLAY_NAME_INVALID')
+    guest.writeAsGuest(signIn('Ada'))
+    await (await guest.write('book', 'sign', 1)).finalized()
+    expect(await last()).toBe('Ada')
+    // Posting anonymously: the same sign-in, no name
+    guest.writeAsGuest(signIn())
+    await (await guest.write('book', 'sign', 2)).finalized()
+    expect(await last()).toBeNull()
+    // A name the guest carries without a sign-in names no one: anyone's write is anonymous
+    await owned.setGuestWrites({ who: 'anyone', topics: ['book'] })
+    const stranger = createLogIdentity()
+    const anyone = await LogApplicationSession.open({ genesis, identity: stranger, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+    await anyone.sync()
+    const forged = signFact({ v: 1, author: stranger.publicKey, authorTime: Date.now(), target: { kind: 'log', logId: genesis.logId }, label: 'public',
+      parts: [{ kind: 'command', topic: 'book', command: 'sign', input: 3 }, guestNamePart('Mallory')], nonce: new Uint8Array(12) }, stranger.signingSeed)
+    expect(guestStanding({ logId: genesis.logId, trustedIssuers: [host.identity.publicKeyHex] }, { guestWrites: { who: 'anyone', topics: null }, banned: new Set() }, forged, 'book', Date.now())).toEqual({ account: null })
+    await (await anyone.write('book', 'sign', 4)).finalized()
+    expect(await last()).toBeNull()
+    await anyone.close()
+    await owned.close()
+    await guest.close()
+  }, 120_000)
+})
 
 describe('guest writes: writing to a public log without joining it', () => {
   it('a log takes no guest writes until an administrator opens them; then signed-in guests write under their account, and nobody joins', async () => {

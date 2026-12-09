@@ -137,6 +137,8 @@ export interface AuthorityOracle {
 /** A guest writer's standing: the account its credential names, or `null` (anyone's write). */
 export interface GuestStanding {
   readonly account: string | null
+  /** The name a signed-in guest writes under (`guest_name`); absent when it stays anonymous. */
+  readonly displayName?: string
 }
 
 export type ForkScope = 'log' | { readonly domain: string } | { readonly topic: string }

@@ -1,12 +1,16 @@
 import { describe, expect, it } from 'vitest'
 import fc from 'fast-check'
+import { signFact } from '@chronolog/kernel'
 import {
   AuthorityRegisters,
   applyAuthorityFact,
   createAuthorityFact,
   createLogIdentity,
+  credentialPart,
   displayNameKey,
   evaluateAuthority,
+  guestNamePart,
+  guestStanding,
   replayAuthority,
   signJoinAttestation,
   type AuthorityAssertion,
@@ -138,6 +142,43 @@ describe('join-carried display names (Layer 3)', () => {
       }
       expect(replayAuthority(genesis, history).registers.displayNames).toEqual(regs.displayNames)
     }), { numRuns: 40 })
+  }, 300_000)
+})
+
+/**
+ * Layer 3: a guest's name never decides whether or as whom it writes. A guest fact with a
+ * `guest_name` part has exactly the standing of the same fact without it, plus the name when, and
+ * only when, a valid sign-in credential makes it a signed-in guest; anyone's write is never named.
+ */
+describe('guest names (Layer 3)', () => {
+  it('add only a name, and only to a signed-in guest', () => {
+    const genesis = { logId: LOG, trustedIssuers: [issuer.publicKeyHex] }
+    const guestKey = devices[0]!
+    fc.assert(fc.property(
+      fc.constantFrom<'signed-in' | 'anyone'>('signed-in', 'anyone'),
+      fc.constantFrom('valid', 'forged', 'other-key', 'none'),
+      fc.option(fc.constantFrom(...NAMES, ' ', 'x'.repeat(65)), { nil: null }),
+      fc.boolean(),
+      (who, credential, name, banned) => {
+        const t = 5_000
+        const signer = credential === 'forged' ? devices[1]! : issuer
+        const deviceHex = credential === 'other-key' ? devices[2]!.publicKeyHex : guestKey.publicKeyHex
+        const attestation = { issuerHex: issuer.publicKeyHex, issuedAtMs: t, expiresAtMs: t + 60_000,
+          signatureHex: signJoinAttestation(signer.signingSeed, { logId: LOG, deviceHex, accountId: 'mail:ada', issuedAtMs: t, expiresAtMs: t + 60_000 }) }
+        const command = { kind: 'command' as const, topic: 'book', command: 'sign', input: 1 }
+        const parts = [command, ...(credential === 'none' ? [] : [credentialPart('mail:ada', attestation)])]
+        const fact = (withName: boolean) => signFact({ v: 1, author: guestKey.publicKey, authorTime: t, target: { kind: 'log', logId: LOG }, label: 'public',
+          parts: [...parts, ...(withName && name !== null ? [guestNamePart(name)] : [])], nonce: new Uint8Array(12) }, guestKey.signingSeed)
+        const regs = { guestWrites: { who, topics: null }, banned: new Set(banned ? ['account:mail:ada'] : []) }
+        const plain = guestStanding(genesis, regs, fact(false), 'book', t)
+        const named = guestStanding(genesis, regs, fact(true), 'book', t)
+        const { displayName, ...rest } = named ?? {}
+        expect(named === undefined).toBe(plain === undefined)
+        if (named !== undefined) expect(rest).toEqual(plain)
+        const validName = name !== null && name.trim().length > 0 && name.length <= 64
+        expect(displayName).toBe(named?.account !== null && named !== undefined && validName ? name : undefined)
+      },
+    ), { numRuns: 60 })
   }, 300_000)
 })
 

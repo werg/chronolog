@@ -251,6 +251,23 @@ export function credentialPart(accountId: string, attestation: JoinAttestation):
   }
 }
 
+/**
+ * The name a signed-in guest writes under, carried as a `guest_name` evidence part with its
+ * credential (`validDisplayName`). Programs see it as `tx.guest.displayName`; a guest without a
+ * credential (anyone's write), or one that stays anonymous, carries none.
+ */
+export function guestNamePart(displayName: string): FactPart {
+  return { kind: 'assertion', relation: 'guest_name', tuple: [displayName] }
+}
+
+/** The name a fact's guest writes under (`guestNamePart`); null when it carries none, two, or an invalid one. */
+export function guestNameOf(fact: Pick<SignedFact, 'parts'>): string | null {
+  const parts = fact.parts.filter(p => p.kind === 'assertion' && p.relation === 'guest_name')
+  if (parts.length !== 1) return null
+  const t = (parts[0] as { readonly tuple: readonly unknown[] }).tuple
+  return t.length === 1 && typeof t[0] === 'string' && validDisplayName(t[0]) ? t[0] : null
+}
+
 /** The credential a fact carries (`credentialPart`), unverified; null when it carries none (or two). */
 export function credentialOf(fact: Pick<SignedFact, 'parts'>): ({ readonly accountId: string } & JoinAttestation) | null {
   const parts = fact.parts.filter(p => p.kind === 'assertion' && p.relation === 'credential')
@@ -288,7 +305,7 @@ export function guestStanding(
   fact: Pick<SignedFact, 'author' | 'parts' | 'target'>,
   topic: string,
   timeMs: number,
-): { readonly account: string | null } | undefined {
+): { readonly account: string | null; readonly displayName?: string } | undefined {
   const g = regs.guestWrites
   if (g === null || (g.topics !== null && !g.topics.includes(topic))) return undefined
   if (fact.target.kind !== 'log' || fact.target.logId !== genesis.logId) return undefined
@@ -296,7 +313,10 @@ export function guestStanding(
   if (regs.banned.has(authorHex)) return undefined
   const c = credentialOf(fact)
   if (c !== null && timeMs >= c.issuedAtMs && timeMs <= c.expiresAtMs && credentialVerifies(genesis, authorHex, c)) {
-    return regs.banned.has(accountBanSubject(c.accountId)) ? undefined : { account: c.accountId }
+    if (regs.banned.has(accountBanSubject(c.accountId))) return undefined
+    // A signed-in guest may write under a name it chose (or stay anonymous: none)
+    const name = guestNameOf(fact)
+    return { account: c.accountId, ...(name !== null ? { displayName: name } : {}) }
   }
   return g.who === 'anyone' ? { account: null } : undefined
 }
@@ -1113,6 +1133,7 @@ function assertionToPart(a: AuthorityAssertion): FactPart {
       return { kind: 'assertion', relation: 'recover', tuple: [a.principalHex] }
     case 'display_name':
       return { kind: 'assertion', relation: 'display_name', tuple: [a.displayName ?? ''] }
+
   }
 }
 

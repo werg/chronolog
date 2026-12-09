@@ -51,9 +51,10 @@ export interface ReducerTx<TPayload extends ReducerJsonValue = ReducerJsonValue>
   readonly updates?: readonly { readonly topic: string; readonly input: ReducerJsonValue }[]
   /**
    * Present when the author wrote without joining (a page log's `guest_writes`): the account its
-   * sign-in credential names, or `null` for anyone's write. Absent: the author is a member.
+   * sign-in credential names, or `null` for anyone's write, and the name a signed-in guest chose to
+   * write under (`displayName`; absent when it stays anonymous). Absent: the author is a member.
    */
-  readonly guest?: { readonly account: string | null }
+  readonly guest?: { readonly account: string | null; readonly displayName?: string }
 }
 
 export interface ReducerContext<TConfig extends ReducerJsonValue = ReducerJsonValue> {

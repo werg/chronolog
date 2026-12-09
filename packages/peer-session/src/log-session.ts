@@ -127,6 +127,7 @@ import {
   historyRetentionOf,
   credentialOf,
   credentialPart,
+  guestNamePart,
 } from './datalog-authority.js'
 import {
   AUTHORITY_INDEX_FUNCTION,
@@ -2838,7 +2839,7 @@ export class LogService {
     const genesis = authorityGenesisOf(log.genesis, log.chain)
     let standing: { readonly account: string | null } | undefined
     for (const part of fact.parts) {
-      if (part.kind === 'assertion') { if (part.relation !== 'credential') return undefined; continue }
+      if (part.kind === 'assertion') { if (part.relation !== 'credential' && part.relation !== 'guest_name') return undefined; continue }
       if (part.kind !== 'command') return undefined
       standing = guestStanding(genesis, log.authority, fact, part.topic, this.#tick(log))
       if (standing === undefined) return undefined
@@ -7887,13 +7888,14 @@ export class LogSession {
     return this.#authorityView?.can(this.identity.publicKeyHex, action, this.logId, Number.MAX_SAFE_INTEGER) ?? false
   }
 
-  #guestCredential: { readonly accountId: string; readonly attestation: JoinAttestation } | null = null
+  #guestCredential: { readonly accountId: string; readonly attestation: JoinAttestation; readonly displayName?: string } | null = null
 
   /**
    * Write as a guest under this sign-in (`guest_writes` of `signed-in`): facts this device writes
-   * while it holds no write carry the credential (`credentialPart`). `null` writes as anyone.
+   * while it holds no write carry the credential (`credentialPart`), and the name the guest writes
+   * under when it keeps one (`guestNamePart`). `null` writes as anyone.
    */
-  setGuestCredential(credential: { readonly accountId: string; readonly attestation: JoinAttestation } | null): void {
+  setGuestCredential(credential: { readonly accountId: string; readonly attestation: JoinAttestation; readonly displayName?: string } | null): void {
     this.#guestCredential = credential
   }
 
@@ -7966,7 +7968,11 @@ export class LogSession {
     // its sign-in credential when it has one (`writeAsGuest`)
     const asGuest = spec.label === 'public' && this.#authorityView !== null && !this.#authorityAllowsMe('write') &&
       this.#authorityView.latest().registers.guestWrites !== null
-    const credential = asGuest && this.#guestCredential !== null ? [credentialPart(this.#guestCredential.accountId, this.#guestCredential.attestation)] : []
+    const credential = asGuest && this.#guestCredential !== null ? [
+      credentialPart(this.#guestCredential.accountId, this.#guestCredential.attestation),
+      // The name it writes under, unless it stays anonymous
+      ...(this.#guestCredential.displayName !== undefined ? [guestNamePart(this.#guestCredential.displayName)] : []),
+    ] : []
     const fact = signFact(
       {
         v: 1,

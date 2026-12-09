@@ -1443,7 +1443,10 @@ export class LogApplicationSession {
    * Write as a guest of this sign-in (the host's attestation for this device's key and account,
    * as for `join`): later writes carry it while this device holds no write. `null`: write as anyone.
    */
-  writeAsGuest(credential: { readonly accountId: string; readonly attestation: JoinAttestation } | null): void {
+  writeAsGuest(credential: { readonly accountId: string; readonly attestation: JoinAttestation; readonly displayName?: string } | null): void {
+    if (credential?.displayName !== undefined && !validDisplayName(credential.displayName)) {
+      throw Object.assign(new Error('DISPLAY_NAME_INVALID'), { code: 'DISPLAY_NAME_INVALID' })
+    }
     this.session.setGuestCredential(credential)
   }
 
