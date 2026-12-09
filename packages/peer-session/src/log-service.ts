@@ -5,6 +5,8 @@
  * implementation of any rule: a remote caller and an in-process caller both run `LogService`.
  */
 import type { BytesStore, BytesStoreEntry } from '@chronolog/records'
+import { verifyEnvelopeOuter, verifySignedFact, type EncryptedFactEnvelope, type SignedFact } from '@chronolog/kernel'
+import { acceptMLDSA65Receipts, collectMLDSA65Receipts } from '@chronolog/protocol/primitives'
 import {
   LOG_SERVICE_METHODS,
   LogService,
@@ -147,11 +149,14 @@ export function openLogServiceHost(options: {
   readonly now?: () => number
   /** Accounts the service no longer serves on a log (see `LogService`'s `suspendedAccount`). */
   readonly suspendedAccount?: (logId: string, accountId: string) => boolean
+  /** At most one statement per domain per this many milliseconds under load (see `LogService`). */
+  readonly batchWindowMs?: number
 }): LogServiceHost {
   const service = new LogService({
     identity: options.identity,
     store: options.store,
     ...(options.now ? { now: options.now } : {}),
+    ...(options.batchWindowMs !== undefined ? { batchWindowMs: options.batchWindowMs } : {}),
     ...(options.suspendedAccount ? { suspendedAccount: options.suspendedAccount } : {}),
   })
   const call = async (method: LogServiceMethod, args: readonly unknown[]): Promise<unknown> => {
@@ -161,6 +166,51 @@ export function openLogServiceHost(options: {
   }
   const api = Object.fromEntries(LOG_SERVICE_METHODS.map(method => [method, (...args: unknown[]) => call(method, args)])) as unknown as LogServiceApi
   return Object.assign(api, { service, call })
+}
+
+// ---------------------------------------------------------------------------
+// Edge checks: signatures checked by a stateless tier in front of the service
+// ---------------------------------------------------------------------------
+
+/**
+ * Check the signatures of a call's facts ahead of the service, in a stateless tier in front of it
+ * (an edge Worker before a page's Durable Object), and return receipts for the ones that verified.
+ * The service's tier takes them (`acceptLogCallReceipts`) and does not check those signatures again;
+ * every other rule it still checks itself. Only calls that carry facts are looked at
+ * (`submitEntry`, `submitEntries`, `submitAuthorityFact`), and nothing at all when the call carries
+ * more than `maxSignatures` signatures (default 1: one ML-DSA-65 check is about 4 ms of CPU, and an
+ * edge tier may have a small CPU budget per request), so a large batch goes to the service unchecked.
+ */
+export function edgeCheckLogCall(method: string, args: readonly unknown[], options?: { readonly maxSignatures?: number }): readonly string[] {
+  const max = options?.maxSignatures ?? 1
+  const facts: SignedFact[] = []
+  const envelopes: EncryptedFactEnvelope[] = []
+  const item = (x: unknown) => {
+    if (x === null || typeof x !== 'object') return
+    const { publicFact, encryptedEnvelope } = x as { publicFact?: SignedFact; encryptedEnvelope?: EncryptedFactEnvelope }
+    if (publicFact !== undefined) facts.push(publicFact)
+    if (encryptedEnvelope !== undefined) envelopes.push(encryptedEnvelope)
+  }
+  if (method === 'submitEntry') item(args[1])
+  else if (method === 'submitEntries') {
+    const items = (args[1] as { items?: unknown } | undefined)?.items
+    if (!Array.isArray(items)) return []
+    for (const x of items) item(x)
+  } else if (method === 'submitAuthorityFact') {
+    if (args[1] !== null && typeof args[1] === 'object') facts.push(args[1] as SignedFact)
+  } else return []
+  const count = facts.reduce((n, f) => n + (f.outerNoticeHeader !== undefined ? 2 : 1), 0) + envelopes.length
+  if (count === 0 || count > max) return []
+  return collectMLDSA65Receipts(() => {
+    for (const f of facts) verifySignedFact(f)
+    // The service decides which mailbox keys it lists; a receipt only says the tag verified
+    for (const e of envelopes) verifyEnvelopeOuter(e, () => true)
+  }).receipts
+}
+
+/** Take receipts from the tier in front of the service (`edgeCheckLogCall`): only from one the host controls. */
+export function acceptLogCallReceipts(receipts: readonly string[]): number {
+  return acceptMLDSA65Receipts(receipts)
 }
 
 // ---------------------------------------------------------------------------
@@ -350,6 +400,7 @@ export function createLogServiceHandler(
     if (path !== prefix && !path.startsWith(`${prefix}/`)) return null
     const method = path.slice(prefix.length + 1)
     if (!allowed.has(method)) return reply(404, { error: `LOG_METHOD_UNKNOWN: ${method}` })
+    if (request.method === 'GET' && method === 'pullAfter') return pullByGet(host, new URL(request.url))
     if (request.method !== 'POST') return reply(405, { error: 'LOG_METHOD_NOT_ALLOWED: use POST' })
     const maxBody = defaultMaxBody
     const declaredHeader = request.headers.get('content-length')
@@ -374,6 +425,44 @@ export function createLogServiceHandler(
   }
 }
 
+/** How long a cache may keep a public pull's page whose entries are all settled (`more`). */
+export const PULL_CACHE_SETTLED_SECONDS = 300
+/** How long a cache may keep a public pull's last page, when the pull names the notice it follows. */
+export const PULL_CACHE_TAIL_SECONDS = 30
+
+/**
+ * A public domain's pull as a GET (`<prefix>/pullAfter?a=<wire args>&s=<notice>`), which caches in
+ * front of the service (an edge cache, the browser's) may keep: a page with more after it holds only
+ * settled entries, kept `PULL_CACHE_SETTLED_SECONDS`; the last page is kept `PULL_CACHE_TAIL_SECONDS`
+ * only when the pull names the notice it follows (`s`, the client's last signal), so a pull after a
+ * notice gets a page made after it. A withdrawn entry's body may stay in such a cache that long.
+ * A signed (non-public) pull is a POST.
+ */
+async function pullByGet(host: { call(method: LogServiceMethod, args: readonly unknown[]): Promise<unknown> }, url: URL): Promise<Response> {
+  const reply = (status: number, body: unknown, cache = 'no-store'): Response =>
+    new Response(encodeLogWire(body), { status, headers: { 'content-type': 'application/json', 'cache-control': cache } })
+  let args: unknown
+  try {
+    const a = url.searchParams.get('a')
+    args = a === null || a.length > 4096 ? null : decodeLogWire(a)
+  } catch {
+    args = null
+  }
+  if (!Array.isArray(args) || args.length < 3 || args.length > 4) return reply(400, { error: 'LOG_WIRE_MALFORMED: a GET pull carries its arguments in a' })
+  const options = args[3] as { reader?: unknown; limit?: unknown } | undefined
+  if (options !== undefined && (options === null || typeof options !== 'object' || options.reader !== undefined || Object.keys(options).some(k => k !== 'limit'))) {
+    return reply(400, { error: 'LOG_WIRE_MALFORMED: a signed pull is a POST' })
+  }
+  try {
+    const result = (await host.call('pullAfter', args)) as { readonly more?: boolean }
+    const cache = result.more === true ? `public, max-age=${PULL_CACHE_SETTLED_SECONDS}`
+      : url.searchParams.has('s') ? `public, max-age=${PULL_CACHE_TAIL_SECONDS}` : 'no-store'
+    return reply(200, { result }, cache)
+  } catch (err) {
+    return reply(400, { error: err instanceof Error ? err.message : String(err) })
+  }
+}
+
 /** A `LogServiceApi` over HTTP, against a `createLogServiceHandler` at `baseUrl` (say, `https://host/log`). */
 export function connectLogService(
   baseUrl: string,
@@ -395,21 +484,34 @@ export function connectLogService(
   const base = baseUrl.replace(/\/$/u, '')
   const doFetch = options?.fetch ?? ((input: string, init: RequestInit) => fetch(input, init))
   const timeoutMs = options?.timeoutMs ?? 60_000
+  // The last notice this connection heard (signal ring and cursor) and how many writes it sent: a
+  // public pull names both, so a cache in front of the service answers it with a page made after them
+  let notice: string | null = null
+  let writes = 0
+  const heard = (frame: { readonly ring?: unknown; readonly cursor?: unknown } | undefined) => {
+    if (typeof frame?.ring === 'string' && typeof frame.cursor === 'number') notice = `${frame.ring}.${frame.cursor}`
+  }
   const call = async (method: LogServiceMethod, args: readonly unknown[]): Promise<unknown> => {
     let trimmed = args.length
     while (trimmed > 0 && args[trimmed - 1] === undefined) trimmed--
+    if (method === 'submitEntry' || method === 'submitEntries' || method === 'submitAuthorityFact') writes += 1
+    const options3 = args[3] as { reader?: unknown } | undefined
+    const publicPull = method === 'pullAfter' && (options3 === undefined || (options3 !== null && typeof options3 === 'object' && options3.reader === undefined))
     const waitMs = method === 'pollSignals' ? Number((args[0] as { body?: { waitMs?: unknown } } | undefined)?.body?.waitMs ?? 0) : 0
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(), timeoutMs + (Number.isFinite(waitMs) && waitMs > 0 ? waitMs : 0))
     let response: Response
     let text: string
     try {
-      response = await doFetch(`${base}/${method}`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: encodeLogWire(args.slice(0, trimmed)),
-        signal: controller.signal,
-      })
+      const encoded = encodeLogWire(args.slice(0, trimmed))
+      response = publicPull && encoded.length <= 2048
+        ? await doFetch(`${base}/pullAfter?a=${encodeURIComponent(encoded)}${notice !== null ? `&s=${encodeURIComponent(`${notice}.${writes}`)}` : ''}`, { method: 'GET', signal: controller.signal })
+        : await doFetch(`${base}/${method}`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: encoded,
+          signal: controller.signal,
+        })
       text = await response.text()
     } catch (err) {
       if (controller.signal.aborted) throw new Error(`LOG_SERVICE_TIMEOUT: ${method} took over ${timeoutMs} ms`, { cause: err })
@@ -424,6 +526,7 @@ export function connectLogService(
       throw new Error(`LOG_SERVICE_UNREACHABLE: ${response.status} ${text.slice(0, 200)}`)
     }
     if (!response.ok || body.error !== undefined) throw new Error(body.error ?? `LOG_SERVICE_ERROR: ${response.status}`)
+    if (method === 'pollSignals') heard(body.result as { ring?: unknown; cursor?: unknown } | undefined)
     return body.result
   }
   const methods = Object.fromEntries(LOG_SERVICE_METHODS.map(method => [method, (...args: unknown[]) => call(method, args)]))
@@ -456,6 +559,7 @@ export function connectLogService(
             reject(new Error(frame.error))
             return
           }
+          heard(frame)
           onSignals(frame)
         } catch {
           // A malformed frame is skipped

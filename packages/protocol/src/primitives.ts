@@ -1,5 +1,6 @@
 import { bytesToHex, perfCount, sha256, sha256Sync } from '@chronolog/canonical'
 import { ml_dsa65 } from '@noble/post-quantum/ml-dsa.js'
+import { verifyMLDSA65Cached } from './mldsa65-verify.js'
 
 import { concatBytes, utf8 } from './bytes.js'
 import { ProtocolError, protocolInvariant } from './errors.js'
@@ -180,6 +181,41 @@ function memoKey(publicKey: Uint8Array, message: Uint8Array, signature: Uint8Arr
 }
 export function clearMLDSA65Memo(): void { verifyMemo.clear() }
 
+let receipts: string[] | null = null
+/**
+ * Run `fn`, collecting a receipt for each ML-DSA-65 signature it accepted: a digest of the key, the
+ * signature and the message (never the message itself). A front tier that checks signatures before
+ * a service (a stateless edge Worker in front of a page's Durable Object) hands the receipts to the
+ * tier behind it, which takes them with `acceptMLDSA65Receipts` and so does not check those
+ * signatures again. Synchronous only: receipts of work `fn` leaves pending are not collected.
+ */
+export function collectMLDSA65Receipts<T>(fn: () => T): { readonly value: T; readonly receipts: readonly string[] } {
+  const outer = receipts
+  const mine: string[] = []
+  receipts = mine
+  try {
+    return { value: fn(), receipts: mine }
+  } finally {
+    receipts = outer
+  }
+}
+
+/**
+ * Take receipts (`collectMLDSA65Receipts`) as checked signatures. Only over a channel the receiving
+ * tier controls end to end: a receipt asserts a signature verified, so one from anyone else would let
+ * them forge any signature. Malformed receipts are ignored.
+ */
+export function acceptMLDSA65Receipts(list: readonly string[]): number {
+  let taken = 0
+  for (const r of list.slice(0, VERIFY_MEMO_ENTRIES)) {
+    if (!/^[0-9a-f]{64}$/u.test(r)) continue
+    verifyMemo.delete(r); verifyMemo.set(r, true)
+    taken += 1
+  }
+  while (verifyMemo.size > VERIFY_MEMO_ENTRIES) verifyMemo.delete(verifyMemo.keys().next().value!)
+  return taken
+}
+
 /** The one deterministic signature acceptance rule used by every host, reducer and replica. */
 export function verifyMLDSA65Sync(publicKey: Uint8Array, message: Uint8Array, signature: Uint8Array): boolean {
   if (publicKey.length !== MLDSA65_PUBLIC_KEY_BYTES || signature.length !== MLDSA65_SIGNATURE_BYTES) return false
@@ -188,12 +224,15 @@ export function verifyMLDSA65Sync(publicKey: Uint8Array, message: Uint8Array, si
   if (known !== undefined) {
     verifyMemo.delete(key); verifyMemo.set(key, known)
     perfCount('mldsa65.memo')
+    if (known) receipts?.push(key)
     return known
   }
   let ok = false
-  try { ok = ml_dsa65.verify(signature, message, publicKey, { context: signingContext }) }
+  // noble's verify with the per-key work cached (mldsa65-verify.ts): the same answers, faster
+  try { ok = verifyMLDSA65Cached(signature, message, publicKey, signingContext) }
   catch { /* Invalid encodings fail closed on every runtime. */ }
   perfCount('mldsa65.verify')
+  if (ok) receipts?.push(key)
   verifyMemo.set(key, ok)
   if (verifyMemo.size > VERIFY_MEMO_ENTRIES) verifyMemo.delete(verifyMemo.keys().next().value!)
   return ok

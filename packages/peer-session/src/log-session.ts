@@ -8889,9 +8889,9 @@ export class LogSession {
           }
           const cursor = this.#cursors.get(dName) ?? 0
           const tipBefore = this.#chainTips.get(dName)?.hash
-          const pulled = await this.#withHostClock(() => this.host!.pullAfter(this.logId, dName, cursor, {
-            reader: this.#request('pull', this.logId, { domain: dName }),
-          }))
+          // A public domain's pull is unsigned, so caches in front of the service may answer it
+          const pulled = await this.#withHostClock(() => this.host!.pullAfter(this.logId, dName, cursor,
+            this.#domainSpecs.get(dName)?.label === 'public' ? undefined : { reader: this.#request('pull', this.logId, { domain: dName }) }))
           // The service no longer keeps history this device has not read yet (`history_retention`):
           // the domain starts again from a newer checkpoint (`installCheckpoints` with `rebase`)
           const pruned = pulled.entries.find(e => e.position > cursor && e.publicFact === undefined && e.encryptedEnvelope === undefined
