@@ -12,6 +12,10 @@
  * - Stock SQLite + FTS5 + sqlite-vec
  * - Minimal VFS delegating page I/O to host Merkle-paged CAS (4 KiB pages)
  * - Deterministic clock (VFS xCurrentTime = op_time(), localtime = fixed UTC)
+ * - No ambient host access: built with SQLITE_OS_OTHER (no os_unix.c, so no syscalls, clock or
+ *   environment), the CAS VFS as the only VFS (sqlite3_os_init below), gmtime/localtime computed
+ *   here in C, and assert failures trapping here; the module imports only the js_* functions this
+ *   file declares and Emscripten's memory-growth pair (tools/build-sqlite-cas.mjs checks the list)
  * - Disabled random()/randomblob()
  * - Kernel-bound actor(), op_id(), op_time() SQL scalar functions
  * - Three-mode sqlite3_set_authorizer: admin (0), user (1), readonly (2)
@@ -120,12 +124,52 @@ EM_JS(int, js_chronolog_can, (const char* capability, const char* actor), {
   return fn ? (fn(UTF8ToString(capability), UTF8ToString(actor)) ? 1 : 0) : 0;
 });
 
-/* Override localtime/localtime_r in WASM libc so SQLite 'localtime' modifier is ALWAYS fixed UTC! */
+/* gmtime/localtime in C (Emscripten's libc computes them in JavaScript, a host import), and the
+ * SQLite 'localtime' modifier is ALWAYS fixed UTC. Proleptic Gregorian calendar, any time_t. */
+struct tm* gmtime_r(const time_t* timer, struct tm* result) {
+  long long t = (long long)*timer;
+  long long days = t / 86400, secs = t % 86400;
+  if (secs < 0) { secs += 86400; days -= 1; }
+  result->tm_hour = (int)(secs / 3600);
+  result->tm_min = (int)((secs % 3600) / 60);
+  result->tm_sec = (int)(secs % 60);
+  result->tm_wday = (int)(((days % 7) + 11) % 7); /* 1970-01-01 was a Thursday (4) */
+  /* Days to civil date (H. Hinnant's algorithm), eras of 400 years from 0000-03-01 */
+  long long z = days + 719468;
+  long long era = (z >= 0 ? z : z - 146096) / 146097;
+  long long doe = z - era * 146097;
+  long long yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+  long long doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+  long long mp = (5 * doy + 2) / 153;
+  int mday = (int)(doy - (153 * mp + 2) / 5 + 1);
+  int mon = (int)(mp < 10 ? mp + 3 : mp - 9);
+  long long year = yoe + era * 400 + (mon <= 2 ? 1 : 0);
+  int leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+  static const int before[12] = { 0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334 };
+  result->tm_year = (int)(year - 1900);
+  result->tm_mon = mon - 1;
+  result->tm_mday = mday;
+  result->tm_yday = before[mon - 1] + mday - 1 + (leap && mon > 2 ? 1 : 0);
+  result->tm_isdst = 0;
+  result->tm_gmtoff = 0;
+  result->tm_zone = "UTC";
+  return result;
+}
+struct tm* gmtime(const time_t* timer) {
+  static struct tm g_tm;
+  return gmtime_r(timer, &g_tm);
+}
 struct tm* localtime_r(const time_t* timer, struct tm* result) {
   return gmtime_r(timer, result);
 }
 struct tm* localtime(const time_t* timer) {
   return gmtime(timer);
+}
+
+/* A failed assert (sqlite-vec checks its arguments) traps here instead of calling into the host */
+void __assert_fail(const char* expr, const char* file, int line, const char* func) {
+  (void)expr; (void)file; (void)line; (void)func;
+  __builtin_trap();
 }
 
 /* Kernel-bound execution context (never set from JS reducer arguments) */
@@ -249,6 +293,10 @@ static sqlite3_vfs g_cas_vfs = {
   NULL,
   vfsCurrentTimeInt64
 };
+
+/* SQLITE_OS_OTHER: SQLite has no built-in VFS; the CAS VFS is the default and only one */
+int sqlite3_os_init(void) { return sqlite3_vfs_register(&g_cas_vfs, 1); }
+int sqlite3_os_end(void) { return SQLITE_OK; }
 
 /* ── Deterministic SQL functions ──────────────────────────────────────────── */
 

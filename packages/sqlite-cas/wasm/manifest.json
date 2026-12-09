@@ -1,9 +1,29 @@
 {
   "format": 2,
-  "builtinId": "sqlite-cas@1#sha256-142ac1e8eb391b7b1ed70dffcd1841f746284f2903b64e90cc55965a004e7748",
-  "wasmSha256": "142ac1e8eb391b7b1ed70dffcd1841f746284f2903b64e90cc55965a004e7748",
-  "wasmBytes": 1352795,
-  "mjsSha256": "7a2a016a4a8f681ee43797ccdd5154a0b80e4cf1ce06cda37f732f80b60c0510",
+  "builtinId": "sqlite-cas@1#sha256-972cd7a37ab329d2fcfd6abfa0db71407b70324b4c79730f69949669420f4e63",
+  "wasmSha256": "972cd7a37ab329d2fcfd6abfa0db71407b70324b4c79730f69949669420f4e63",
+  "wasmBytes": 1327148,
+  "mjsSha256": "faa49c6c350f26738148fb96ba6a3085d1b9ef49b22dd0ac4f5b9d67ea09502d",
+  "imports": [
+    "env.js_chronolog_topic_json",
+    "env.js_chronolog_topic_last_op",
+    "env.js_chronolog_op_outcome",
+    "env.js_chronolog_author_last_op",
+    "env.js_chronolog_topic_query",
+    "env.js_chronolog_can",
+    "env.js_ddl_authorize",
+    "env.js_progress",
+    "env.js_cas_filesize",
+    "env.js_cas_read",
+    "env.js_cas_write",
+    "env.js_cas_truncate",
+    "env.js_chronolog_topics_count",
+    "env.js_chronolog_history_count",
+    "env.js_chronolog_topics_col",
+    "env.js_chronolog_history_num",
+    "env.js_chronolog_history_col",
+    "env.emscripten_resize_heap"
+  ],
   "toolchain": {
     "emscripten": "4.0.16",
     "releasesCommit": "e68ea3dc5ca3eda4e2bba62359b033074e506925",
@@ -14,7 +34,7 @@
   "sources": [
     {
       "path": "c/chronolog_sqlite_cas.c",
-      "sha256": "0fe9aaee4ca1ce2809d51b29a1b6e9d6c1161ff0dfa4d7d8b8c1dc984c4d9a96"
+      "sha256": "bd3585c2541eb2dc46e31ebbeafd792b13f1ba3cf4870c66c76226f2f2a40888"
     },
     {
       "path": "vendor/sqlite-vec.c",
@@ -49,5 +69,5 @@
       "archiveSha256": "3acd67cb4aff080c7050926fd3cf8227905fe5b7ee3829d8ee5024ab1283cf61"
     }
   },
-  "sourceSha256": "c2c391ccd0b24260c5472eda6a21a6a4cb45ca67b786596686267d06228804e7"
+  "sourceSha256": "2e76470832e300d5d5d6b3864060e1de24a77bd625f6b62f14d781cd877d8c22"
 }

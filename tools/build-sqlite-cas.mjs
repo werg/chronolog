@@ -13,7 +13,8 @@
 //                                             the committed wasm, glue and manifest (CI)
 //   node tools/build-sqlite-cas.mjs --check   build nothing: fail when the sources, flags or
 //                                             toolchain changed since the manifest, the committed
-//                                             wasm or glue do not match it, or a pin is stale
+//                                             wasm or glue do not match it, a pin is stale, or
+//                                             the wasm imports anything off ALLOWED_IMPORTS
 import { Buffer } from 'node:buffer'
 import { createHash } from 'node:crypto'
 import { spawnSync } from 'node:child_process'
@@ -93,6 +94,8 @@ const FLAGS = Object.freeze([
   '-DSQLITE_DEFAULT_PAGE_SIZE=4096',
   '-DSQLITE_THREADSAFE=0',
   '-DSQLITE_TEMP_STORE=3',
+  // No built-in VFS (os_unix.c: syscalls, the host clock, getenv): the CAS VFS is the only one
+  '-DSQLITE_OS_OTHER=1',
   '-DSQLITE_MAX_EXPR_DEPTH=256',
   '-sMODULARIZE=1',
   '-sEXPORT_ES6=1',
@@ -106,6 +109,8 @@ const FLAGS = Object.freeze([
   '-sMAXIMUM_MEMORY=134217728',
   '-sSTACK_SIZE=2097152',
   '-sNO_EXIT_RUNTIME=1',
+  // No JavaScript file system (and so no stdio or syscall imports)
+  '-sFILESYSTEM=0',
   `-sEXPORTED_FUNCTIONS=${JSON.stringify(exportedFunctions)}`,
   '-sEXPORTED_RUNTIME_METHODS=["UTF8ToString","stringToUTF8","lengthBytesUTF8","HEAPU8","HEAPU32","getValue","setValue"]',
   '-Wno-unused-function',
@@ -115,6 +120,61 @@ const FLAGS = Object.freeze([
 ])
 // The fixed environment of the compiler (SOURCE_DATE_EPOCH fixes __DATE__/__TIME__ should any
 // source use them; none does today)
+// Every import the module may have: the Chronolog host functions c/chronolog_sqlite_cas.c declares
+// (EM_JS js_*), and Emscripten's heap growth, which only grows the module's own memory. No clock,
+// randomness, environment, file system or syscall: SQLITE_OS_OTHER drops os_unix.c, -sFILESYSTEM=0
+// the JavaScript file system, and the C file computes gmtime/localtime and traps failed asserts.
+// The build, --check and --verify fail on any other import (sqlite-cas.test.ts asserts the list).
+const ALLOWED_IMPORTS = Object.freeze([
+  'env.js_cas_filesize', 'env.js_cas_read', 'env.js_cas_truncate', 'env.js_cas_write',
+  'env.js_chronolog_author_last_op', 'env.js_chronolog_can', 'env.js_chronolog_history_col',
+  'env.js_chronolog_history_count', 'env.js_chronolog_history_num', 'env.js_chronolog_op_outcome',
+  'env.js_chronolog_topic_json', 'env.js_chronolog_topic_last_op', 'env.js_chronolog_topic_query',
+  'env.js_chronolog_topics_col', 'env.js_chronolog_topics_count', 'env.js_ddl_authorize', 'env.js_progress',
+  'env.emscripten_resize_heap',
+])
+
+/** The import section of a wasm binary, parsed from its bytes: `module.name` and kind of each import. */
+function wasmImports(bytes) {
+  if (bytes.readUInt32LE(0) !== 0x6d736100 || bytes.readUInt32LE(4) !== 1) throw new Error('SQLITE_CAS_NOT_WASM')
+  let at = 8
+  const leb = () => {
+    let result = 0, shift = 0, byte
+    do { byte = bytes[at++]; result += (byte & 0x7f) * 2 ** shift; shift += 7 } while (byte & 0x80)
+    return result
+  }
+  const name = () => { const n = leb(); const s = bytes.subarray(at, at + n).toString('utf8'); at += n; return s }
+  const limits = () => { const flags = bytes[at++]; leb(); if (flags & 1) leb() }
+  const kinds = ['function', 'table', 'memory', 'global', 'tag']
+  while (at < bytes.length) {
+    const id = bytes[at++]
+    const size = leb()
+    const end = at + size
+    if (id !== 2) { at = end; continue }
+    const imports = []
+    for (let count = leb(); count > 0; count--) {
+      const mod = name(), field = name(), kind = bytes[at++]
+      if (kind === 0) leb()
+      else if (kind === 1) { at++; limits() }
+      else if (kind === 2) limits()
+      else if (kind === 3) at += 2
+      else if (kind === 4) { at++; leb() }
+      else throw new Error(`SQLITE_CAS_IMPORT_KIND_UNKNOWN: ${kind}`)
+      imports.push({ name: `${mod}.${field}`, kind: kinds[kind] })
+    }
+    if (at !== end) throw new Error('SQLITE_CAS_IMPORT_SECTION_MALFORMED')
+    return imports
+  }
+  return []
+}
+
+/** The problems with a wasm's imports: anything not an allowed function import. */
+function importProblems(bytes) {
+  return wasmImports(bytes)
+    .filter(i => i.kind !== 'function' || !ALLOWED_IMPORTS.includes(i.name))
+    .map(i => `sqlite-cas.wasm imports ${i.kind} ${i.name}, which is not on the allowlist (ALLOWED_IMPORTS in tools/build-sqlite-cas.mjs)`)
+}
+
 const BUILD_ENV = Object.freeze({ SOURCE_DATE_EPOCH: '0', LC_ALL: 'C', TZ: 'UTC', PYTHONHASHSEED: '0' })
 const PREFIX_BUILD = '/chronolog/packages/sqlite-cas'
 const PREFIX_TOOLCHAIN = '/emsdk'
@@ -166,6 +226,8 @@ async function build() {
     const wasm = readFileSync(join(dir, 'out/sqlite-cas.wasm'))
     const mjs = readFileSync(join(dir, 'out/sqlite-cas.mjs'))
     if (wasm.includes(Buffer.from(dir)) || mjs.includes(Buffer.from(dir))) throw new Error('SQLITE_CAS_BUILD_PATH_EMBEDDED')
+    const imports = importProblems(wasm)
+    if (imports.length > 0) throw new Error(`SQLITE_CAS_IMPORT_NOT_ALLOWED: ${imports.join('; ')}`)
     return { sources, wasm, mjs }
   } finally {
     rmSync(dir, { recursive: true, force: true })
@@ -180,6 +242,7 @@ function manifestFor({ sources, wasm, mjs }) {
     wasmSha256,
     wasmBytes: wasm.byteLength,
     mjsSha256: sha256(mjs),
+    imports: wasmImports(wasm).map(i => i.name),
     toolchain: EMSCRIPTEN_TOOLCHAIN,
     sources,
     upstream: UPSTREAM,
@@ -206,7 +269,9 @@ if (mode === 'check') {
   const problems = []
   try { checkVendor(sources) } catch (err) { problems.push(err.message) }
   if (manifest.sourceSha256 !== sourceDigest(sources)) problems.push('the sources, flags or toolchain changed since sqlite-cas.wasm was built')
-  if (manifest.wasmSha256 !== sha256(readFileSync(join(distDir, 'sqlite-cas.wasm')))) problems.push('sqlite-cas.wasm does not match its manifest')
+  const wasm = readFileSync(join(distDir, 'sqlite-cas.wasm'))
+  if (manifest.wasmSha256 !== sha256(wasm)) problems.push('sqlite-cas.wasm does not match its manifest')
+  problems.push(...importProblems(wasm))
   if (manifest.mjsSha256 !== sha256(readFileSync(join(distDir, 'sqlite-cas.mjs')))) problems.push('sqlite-cas.mjs does not match its manifest')
   if (manifest.builtinId !== `sqlite-cas@1#sha256-${manifest.wasmSha256}`) problems.push('the manifest builtinId does not name its wasm')
   problems.push(...stalePins(manifest.builtinId).map(p => `${p} is not ${manifest.builtinId}`))
