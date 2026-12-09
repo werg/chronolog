@@ -31,6 +31,7 @@ const SPECS = [
   'UpgradeGovernance',
   'PrivateProjectionCoverage',
   'SettlementAndFreshReads',
+  'DerivedCommands',
   'EffectReleaseAndDelivery',
   'PartitionConsensusAndFastInterpreters',
   'AuthorityAndTakeover',
@@ -52,6 +53,20 @@ describe('Layer 1 — Chronolog TLA+ Protocol Specifications (checked via tla-ts
       expect(res.distinctStates).toBeGreaterThan(5)
     })
   }
+
+  it.each([
+    ['releasing a claim before its challenge window closes', '(basis[r] = "claimed" /\\ closed /\\ ~challenged)', 'basis[r] = "claimed"', 'NoReleaseFromChallengeableClaim'],
+    ['a paranoid replica folding claims', '/\\ basis[r] = "none" /\\ r = "truster" /\\ Valid', '/\\ basis[r] = "none" /\\ Valid', 'ParanoidNeverFromClaims'],
+    ['taking a claim whose read set does not hold', '/\\ basis[r] = "none" /\\ r = "truster" /\\ Valid', '/\\ basis[r] = "none" /\\ r = "truster"', 'FinalResultsAgree'],
+    ['a host fault folded as a rejection', "/\\ basis[r] = \"none\" /\\ ~missing[r]\n  /\\ (r = \"paranoid\" \\/ ~Valid)\n  /\\ out' = [out EXCEPT ![r] = Truth(at)]", "/\\ basis[r] = \"none\"\n  /\\ (r = \"paranoid\" \\/ ~Valid)\n  /\\ out' = [out EXCEPT ![r] = IF missing[r] THEN \"reject\" ELSE Truth(at)]", 'ReleasedIsExecutionResult'],
+  ])('refutes derived-command mutation: %s', async (_name, guarded, weakened, invariant) => {
+    const source = await readFile(resolve(root, 'specs/tla/DerivedCommands.tla'), 'utf8')
+    const config = await readFile(resolve(root, 'specs/tla/DerivedCommands.cfg'), 'utf8')
+    expect(source).toContain(guarded)
+    const result = await runTlaCheck({ source: source.replace(guarded, weakened), config, maxStates: 100_000, maxDepth: 48 })
+    expect(result.verdict).toBe('refuted')
+    expect(result.violationName).toBe(invariant)
+  })
 
   it.each([
     ['preview-authorized exports', "authority' = IF originals THEN 1 ELSE 0", "authority' = IF originals \\/ candidate # 0 THEN 1 ELSE 0", 'NoAuthorityFromPreview'],

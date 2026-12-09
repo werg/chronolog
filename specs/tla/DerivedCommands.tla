@@ -1,0 +1,80 @@
+---- MODULE DerivedCommands ----
+\* One machine command (a `chronolog:derive` derivation) folded by two replicas: a paranoid one,
+\* which always executes, and a trusting one, which takes the submitter's claim when the claim's
+\* read set holds for the drive as ordered. A concurrent drive write may be ordered before the
+\* command (the drive the fold sees, `at`, may differ from the one the submitter saw, `seen`); the
+\* command may or may not have read the file it wrote; the claim may be honest or not; a replica
+\* may lack a content node (a host fault) until it fetches it.
+\*
+\* Assumptions: execution is deterministic; a run that observes the same values computes the same
+\* output (read-set completeness); a dishonest claim that holds for the drive is challenged by some
+\* executing replica before its challenge window closes.
+EXTENDS Naturals
+VARIABLES out, basis, missing, challenged, closed, released, reads, seen, at, honest
+vars == <<out, basis, missing, challenged, closed, released, reads, seen, at, honest>>
+Replicas == {"paranoid", "truster"}
+Other(o) == IF o = "accept" THEN "reject" ELSE "accept"
+\* The command's outcome on the drive at version v: it depends on v only if it read the written file.
+Truth(v) == IF reads /\ v = 1 THEN "reject" ELSE "accept"
+Claimed == IF honest THEN Truth(seen) ELSE Other(Truth(seen))
+\* The claim's read set holds for the drive as ordered.
+Valid == ~reads \/ seen = at
+Init ==
+  /\ reads \in BOOLEAN /\ seen \in 0..1 /\ at \in 0..1 /\ honest \in BOOLEAN
+  /\ out = [r \in Replicas |-> "none"]
+  /\ basis = [r \in Replicas |-> "none"]
+  /\ missing \in [Replicas -> BOOLEAN]
+  /\ challenged = FALSE /\ closed = FALSE
+  /\ released = [r \in Replicas |-> FALSE]
+Execute(r) ==
+  /\ basis[r] = "none" /\ ~missing[r]
+  /\ (r = "paranoid" \/ ~Valid)
+  /\ out' = [out EXCEPT ![r] = Truth(at)]
+  /\ basis' = [basis EXCEPT ![r] = "executed"]
+  /\ UNCHANGED <<missing, challenged, closed, released, reads, seen, at, honest>>
+FoldClaim(r) ==
+  /\ basis[r] = "none" /\ r = "truster" /\ Valid
+  /\ out' = [out EXCEPT ![r] = Claimed]
+  /\ basis' = [basis EXCEPT ![r] = "claimed"]
+  /\ UNCHANGED <<missing, challenged, closed, released, reads, seen, at, honest>>
+Fetch(r) ==
+  /\ missing[r]
+  /\ missing' = [missing EXCEPT ![r] = FALSE]
+  /\ UNCHANGED <<out, basis, challenged, closed, released, reads, seen, at, honest>>
+Challenge ==
+  /\ ~challenged /\ ~closed /\ Valid /\ Claimed # Truth(at)
+  /\ \E r \in Replicas : basis[r] = "executed"
+  /\ challenged' = TRUE
+  /\ UNCHANGED <<out, basis, missing, closed, released, reads, seen, at, honest>>
+Rewind(r) ==
+  /\ basis[r] = "claimed" /\ challenged
+  /\ out' = [out EXCEPT ![r] = "none"]
+  /\ basis' = [basis EXCEPT ![r] = "none"]
+  /\ UNCHANGED <<missing, challenged, closed, released, reads, seen, at, honest>>
+Close ==
+  /\ ~closed /\ (honest \/ challenged \/ ~Valid)
+  /\ closed' = TRUE
+  /\ UNCHANGED <<out, basis, missing, challenged, released, reads, seen, at, honest>>
+Release(r) ==
+  /\ ~released[r] /\ out[r] # "none"
+  /\ (basis[r] = "executed" \/ (basis[r] = "claimed" /\ closed /\ ~challenged))
+  /\ released' = [released EXCEPT ![r] = TRUE]
+  /\ UNCHANGED <<out, basis, missing, challenged, closed, reads, seen, at, honest>>
+Next ==
+  \/ \E r \in Replicas : Execute(r) \/ FoldClaim(r) \/ Fetch(r) \/ Rewind(r) \/ Release(r)
+  \/ Challenge \/ Close
+TypeOK ==
+  /\ out \in [Replicas -> {"none", "accept", "reject"}]
+  /\ basis \in [Replicas -> {"none", "executed", "claimed"}]
+  /\ missing \in [Replicas -> BOOLEAN]
+  /\ challenged \in BOOLEAN /\ closed \in BOOLEAN
+  /\ released \in [Replicas -> BOOLEAN]
+  /\ reads \in BOOLEAN /\ seen \in 0..1 /\ at \in 0..1 /\ honest \in BOOLEAN
+\* A replica's result is final when it executed, or took a claim whose window closed unchallenged.
+Final(r) == basis[r] = "executed" \/ (basis[r] = "claimed" /\ closed /\ ~challenged)
+ParanoidNeverFromClaims == basis["paranoid"] # "claimed"
+NoReleaseFromChallengeableClaim == \A r \in Replicas : (released[r] /\ basis[r] = "claimed") => closed
+ReleasedIsExecutionResult == \A r \in Replicas : released[r] => out[r] = Truth(at)
+\* No fact is accepted on one replica and rejected on another, once both are final.
+FinalResultsAgree == \A r1, r2 \in Replicas : (Final(r1) /\ Final(r2)) => out[r1] = out[r2]
+====
