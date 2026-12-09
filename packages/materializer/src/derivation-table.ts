@@ -360,6 +360,8 @@ export class DerivationClaimIndex {
   readonly #seen = new Set<string>()
 
   ingest(fact: SignedFact): void {
+    // Most facts carry no claim: checking the signature again for them is work for nothing
+    if (!fact.parts.some(p => p.kind === 'assertion' && p.relation === 'claim')) return
     for (const c of extractClaimAssertions(fact)) {
       if (c.kind !== 'execution') continue
       const drvHash = CAS_REF.exec(c.derivationHash)?.[1] ?? c.derivationHash
