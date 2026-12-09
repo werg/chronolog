@@ -25,6 +25,10 @@ interface Vector {
 // extracting the shared meter. Raw input bytes keep this gate independent of
 // Binaryen emission. Updating these values requires a reviewed semantic change;
 // the native-only experimental admission must not change existing profiles.
+// Reviewed change (2669c473): every module gains the `__chronolog_grow_refused`
+// global and export, one scratch local per function, and a check after each
+// `memory.grow` that traps when the host refused growth within the declared
+// maximum. The metered hashes moved; fuel, depth, results and memory did not.
 const vectors: readonly Vector[] = [
   {
     "name": "loop, branch and indirect nested call",
@@ -33,7 +37,7 @@ const vectors: readonly Vector[] = [
     "args": [
       13
     ],
-    "meteredHash": "e753281ebb1506f3323be7a8e49367ef29188076f86e025281ac08e4eef9347d",
+    "meteredHash": "b937b12fe925d818a6185b04a37672e1682d2e36b9ed4cbc129776eab1cbe86f",
     "maxMemoryBytes": 0,
     "result": "199",
     "resultType": "number",
@@ -47,7 +51,7 @@ const vectors: readonly Vector[] = [
     "source": "0061736d010000000105016000017e03020100050401010101071002066d656d6f727902000372756e00000a4f014d004100440000000000000000440000000000000000a3390300410843000080bf913802004110440000000000000000440000000000000080a43903004118435634927fbb39030041002903000b",
     "options": {},
     "args": [],
-    "meteredHash": "2a1e04a42496584f1c891dfff637b60a9e280723cf139f65b758161310b309eb",
+    "meteredHash": "758510ef05c3c5a119d2064bd266d42b562df316231944ccaca00dee59a389cb",
     "maxMemoryBytes": 65536,
     "result": "9221120237041090560",
     "resultType": "bigint",
@@ -63,7 +67,7 @@ const vectors: readonly Vector[] = [
       "memoryMaxBytes": 131072
     },
     "args": [],
-    "meteredHash": "9152e30742cab9e2a3ddaf305e0a4fb7c658f0641ec3ed756b8aba6b61b5525e",
+    "meteredHash": "a6ef108f4fe191292b8d7001f47bf1feafb197e55d4b32e1a90daad83e329b6f",
     "maxMemoryBytes": 131072,
     "result": "-1",
     "resultType": "number",
@@ -79,7 +83,7 @@ const vectors: readonly Vector[] = [
     "args": [
       9
     ],
-    "meteredHash": "517f36b132f38dfbaeb052afa3eec9bec862f0c0f9f80ff37495e14d7459c416",
+    "meteredHash": "4ff1fc70250129708e82ec76aeb7c44c17a9330022c7f85ed212f2a30dbad25b",
     "maxMemoryBytes": 0,
     "result": "52",
     "resultType": "number",
@@ -95,7 +99,7 @@ const vectors: readonly Vector[] = [
     "args": [
       5
     ],
-    "meteredHash": "1d251d80c266221fb228b3fc62a005f8f06dc8e08f17eead919736c663c715e1",
+    "meteredHash": "59a60edc19c9f2fa30e0ce8d49f1fd39b12c5bb08c05d9a13f848389405b8625",
     "maxMemoryBytes": 0,
     "result": "12",
     "resultType": "number",
@@ -113,7 +117,7 @@ const vectors: readonly Vector[] = [
     "args": [
       6
     ],
-    "meteredHash": "3d46cf1d005a2c0e72f9f0a9c3971b55169662040b2532fc851e44081befcd44",
+    "meteredHash": "3d3b060e7759c7793f933d48a474a5f805f3d9d240827af1771ca2d78bb3ab9a",
     "maxMemoryBytes": 0,
     "result": "14",
     "resultType": "number",
@@ -131,7 +135,7 @@ const vectors: readonly Vector[] = [
     "args": [
       8
     ],
-    "meteredHash": "664c42d3f17fb0574db25eaf8f295d225a34451bd7fa7285c9a38825e13c3cce",
+    "meteredHash": "7c237f9fd3685169690f76e310680f422790fe598137a3aee4e1f67144011b82",
     "maxMemoryBytes": 0,
     "result": "16",
     "resultType": "number",
