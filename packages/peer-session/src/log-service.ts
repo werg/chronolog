@@ -82,6 +82,7 @@ export {
   type DelegatedMember,
   type DelegationGrant,
   groupAdmits,
+  keyFingerprint,
   parseGroupPolicy,
   parseBranchPolicy,
   type GroupPolicy,

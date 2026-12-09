@@ -3,7 +3,7 @@ import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { createSqliteCasDriver } from 'chronolog-db'
 import { describe, expect, it, vi } from 'vitest'
 import { isQuorumRequired, LogApplicationSession, type QuorumRequiredError } from './log-application.js'
-import type { DelegationGrant } from './datalog-authority.js'
+import { keyFingerprint, type DelegationGrant } from './datalog-authority.js'
 import { LOG_SERVICE_METHODS, LogService, LogSession, admitPrincipal, createLog, createLogIdentity, type LogServiceApi, type RelayedSignal } from './log-session.js'
 
 const rowsOf = async (app: LogApplicationSession) =>
@@ -1564,6 +1564,31 @@ describe('key group policies', () => {
     expect(a.session.authority!.latest().registers.staleGroups.has(personal)).toBe(false)
     await b2.sync()
     expect(b2.session.getGroupKey(personal, keyed + 1)).toBeNull()
+    for (const s of [a, b1, b2]) await s.close()
+  }, 120_000)
+
+  it('keys a group to the one device its policy names by key fingerprint, whatever account it signs in as', async () => {
+    const owner = createLogIdentity({ accountId: 'acct:owner' })
+    const { personal, personalKey, sharedKey, shared, open, attested } = await setupLog(owner, { keyPersonal: true })
+    const a = await open(owner)
+    a.session.setGroupKey(shared, 1, sharedKey)
+    a.session.setGroupKey(personal, 1, personalKey)
+    await a.sync()
+    const [w1, w2] = [createLogIdentity(), createLogIdentity()]
+    const b1 = await open(w1), b2 = await open(w2)
+    await b1.join(attested(w1, 'acct:w'))
+    await b2.join(attested(w2, 'acct:w'))
+    // A whole key is no policy entry (3,904 hex); its fingerprint is
+    await expect(a.setGroupPolicy(personal, { principals: [w1.publicKeyHex] })).rejects.toThrow(/AUTHORITY_MALFORMED/u)
+    await a.setGroupPolicy(personal, { principals: [keyFingerprint(w1.publicKeyHex)] })
+    for (const s of [b1, b2, a]) await s.sync()
+    expect(a.groupPolicy(personal)).toEqual({ principals: [keyFingerprint(w1.publicKeyHex)] })
+    expect([a.holdsGroup(personal, w1.publicKeyHex), a.holdsGroup(personal, w2.publicKeyHex), a.holdsGroup(personal)]).toEqual([true, false, false])
+    const epoch = a.session.authority!.latest().registers.groups.get(personal)!.currentEpoch
+    expect(epoch).toBeGreaterThan(1)
+    expect(b1.session.getGroupKey(personal, epoch)).not.toBeNull()
+    // The other device of the same account holds nothing of it
+    expect(b2.session.getGroupKey(personal, epoch)).toBeNull()
     for (const s of [a, b1, b2]) await s.close()
   }, 120_000)
 

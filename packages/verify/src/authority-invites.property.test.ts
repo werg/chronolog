@@ -10,6 +10,8 @@ import {
   evaluateAuthority,
   groupAdmits,
   inviteAccountDigest,
+  keyFingerprint,
+  parseGroupPolicy,
   inviteIdOf,
   MAX_PROPOSALS_PER_ACCOUNT,
   proposalIdOf,
@@ -367,4 +369,66 @@ describe('quorum governance (Layer 3)', () => {
       expect(encodeKernelCbor(replayed.registers.toRecord())).toEqual(encodeKernelCbor(regs.toRecord()))
     }), { numRuns: 25 })
   }, 300_000)
+})
+
+/**
+ * Layer 3: a group policy names device keys by fingerprint (sha256 of the key, 64 hex): a policy
+ * fact listing fingerprints settles and admits exactly the listed devices whatever their role and
+ * account, the whole 3,904-hex key is never an entry (the fact is refused and changes nothing), and
+ * the grammar accepts a `principals` list exactly when every entry is a lowercase 64-hex fingerprint.
+ */
+describe('group policies name device keys by fingerprint (Layer 3)', () => {
+  it('admits exactly the listed keys; a whole key is refused', () => {
+    fc.assert(fc.property(
+      fc.subarray([0, 1, 2]),
+      fc.array(fc.record({ role: fc.constantFrom(...ROLES), account: fc.option(fc.constantFrom(...ACCOUNTS), { nil: undefined }) }), { minLength: 3, maxLength: 3 }),
+      fc.option(fc.nat({ max: devices.length - 1 }), { nil: undefined }),
+      (listed, members, whole) => {
+        const genesis: AuthorityGenesis = {
+          logId: LOG, creatorPublicKeyHex: owner.publicKeyHex, creatorAccountId: 'acct:owner',
+          admissionPreset: 'attestedAdmission', trustedIssuers: [issuer.publicKeyHex], defaultSelfAdmitRole: 'reader',
+          openRoles: [], maxAttestationSkewMs: 300_000,
+        }
+        let regs = AuthorityRegisters.initial(genesis)
+        let t = 1_000
+        const submit = (assertions: AuthorityAssertion[]) => {
+          t += 1
+          let fact
+          try { fact = createAuthorityFact({ logId: LOG, author: owner, authorTimeMs: t, assertions }) } catch { return false }
+          const res = applyAuthorityFact(genesis, regs, evaluateAuthority(genesis, regs, t), fact, t)
+          if (res.ok) regs = res.registers
+          return res.ok
+        }
+        members.forEach(({ role, account }, i) => {
+          expect(submit([{ relation: 'admit', principalHex: devices[i]!.publicKeyHex, role, ...(account !== undefined ? { accountId: account } : {}) }])).toBe(true)
+        })
+        if (whole !== undefined) {
+          const before = regs
+          expect(submit([{ relation: 'group_policy', group: 'g', policy: { principals: [devices[whole]!.publicKeyHex] } }])).toBe(false)
+          expect(regs).toBe(before)
+        }
+        const principals = listed.map(i => keyFingerprint(devices[i]!.publicKeyHex))
+        const ok = submit([{ relation: 'group_policy', group: 'g', policy: { principals } }])
+        expect(ok).toBe(true)
+        devices.forEach((d, i) => expect(groupAdmits(regs, genesis, 'g', d.publicKeyHex)).toBe(listed.includes(i)))
+        // The owner is not listed: a policy admits by nothing it does not name
+        expect(groupAdmits(regs, genesis, 'g', owner.publicKeyHex)).toBe(false)
+      },
+    ), { numRuns: 40 })
+  })
+
+  it('accepts a principals list exactly when every entry is a 64-hex fingerprint', () => {
+    const entry = fc.oneof(
+      fc.stringMatching(/^[0-9a-f]{64}$/u),
+      fc.stringMatching(/^[0-9a-fA-F]{1,80}$/u),
+      fc.constant(owner.publicKeyHex),
+      fc.string({ maxLength: 70 }),
+    )
+    fc.assert(fc.property(fc.array(entry, { maxLength: 6 }), entries => {
+      const parsed = parseGroupPolicy({ principals: entries })
+      const valid = entries.every(e => /^[0-9a-f]{64}$/u.test(e))
+      expect(parsed !== null).toBe(valid)
+      if (parsed !== null && entries.length > 0) expect(parsed.principals).toEqual([...new Set(entries)].sort())
+    }))
+  })
 })
