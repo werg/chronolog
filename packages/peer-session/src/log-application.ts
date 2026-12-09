@@ -477,7 +477,9 @@ export interface OpenLogApplicationOptions {
 }
 
 const outcomeOf = (opId: string, revision: LogRevision, outcomes: readonly CommandOutcomeRecord[]): LogMaterialized => {
-  const refused = outcomes.find(o => o.status !== 'accepted')
+  // A refused write names its cause: the part that refused, not the parts rolled back with it
+  const refused = outcomes.find(o => o.status !== 'accepted' && o.reason !== 'ATOMIC_FACT_ROLLED_BACK')
+    ?? outcomes.find(o => o.status !== 'accepted')
   return refused === undefined
     ? { opId, revision, outcome: 'accepted', rejectionCode: null }
     : { opId, revision, outcome: 'rejected', rejectionCode: refused.reason ?? refused.status }

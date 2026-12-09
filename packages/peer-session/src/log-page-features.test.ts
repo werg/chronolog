@@ -5,7 +5,7 @@ import { describe, expect, it } from 'vitest'
 import { LogApplicationSession } from './log-application.js'
 import { LogService, LogSession, admitPrincipal, createLog, createLogIdentity } from './log-session.js'
 
-const NOTES = 'export default { reduce(state, tx) { return { ok: true, state: [...(state ?? []), tx.payload] } }, query(state) { return state ?? [] } }'
+const NOTES = 'export default { reduce(state, tx) { return tx.payload === "refuse" ? { ok: false, code: "refused" } : { ok: true, state: [...(state ?? []), tx.payload] } }, query(state) { return state ?? [] } }'
 
 /** A log with one public domain whose `notes` topic appends each write, an owner and a writer. */
 async function notesLog(topics: readonly string[] = ['notes']) {
@@ -68,6 +68,19 @@ describe('page-log writes assume the topic revision they were made from', () => 
     await a.close()
     await b.close()
   }, 120_000)
+
+  it('names the part that refused a write, not the parts rolled back with it', async () => {
+    const { a, b } = await notesLog(['notes', 'other'])
+    const both = await a.submit({ updates: [
+      { topic: 'other', input: 'kept back' },
+      { topic: 'notes', input: 'refuse' },
+    ] })
+    expect(await both.finalized()).toMatchObject({ outcome: 'rejected', rejectionCode: 'refused' })
+    expect((await both.inspect()).materialized?.rejectionCode).toBe('refused')
+    expect(await a.query('other', null)).toEqual([])
+    await a.close()
+    await b.close()
+  }, 60_000)
 
   it('assumes only topics of the write\'s own domain', async () => {
     const { a, b } = await notesLog()
