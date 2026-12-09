@@ -1,19 +1,33 @@
-import type { ApplicationChange as InlineApplicationChange } from './session-types.js'
 import type { ApplicationReadView, MaterializedRevision, SessionStatus } from './session-types.js'
 import { createIndexedDbSnapshotStorage, type LiveViewSnapshotStorage } from './browser-profile.js'
-export interface LiveViewSnapshot<Value> { readonly revision: MaterializedRevision; readonly value: Value; readonly stale?: boolean }
-export interface LiveView<Value> { readonly snapshot: LiveViewSnapshot<Value> | null; readonly status: SessionStatus | null; readonly error: unknown; ready(options?: { readonly signal?: AbortSignal; readonly timeoutMs?: number }): Promise<LiveViewSnapshot<Value>>; refresh(): Promise<LiveViewSnapshot<Value>>; subscribe(listener: (value: LiveViewSnapshot<Value>) => void): () => void; close(): void }
-export interface ReactiveReadView { readonly revision: MaterializedRevision; release(): void | Promise<void> }
-export interface ReactiveSession<View extends ReactiveReadView = ApplicationReadView> { readView(options?: { readonly provisional?: boolean }): Promise<View>; onChange(listener: (change: InlineApplicationChange) => void): () => void; onStatus(listener: (value: SessionStatus) => void): () => void }
+/**
+ * What a live view reads of a revision: its identity (`digest`, and `eventsFrom` where events
+ * replay), and whether the state it names is provisional (never persisted). A v2
+ * `MaterializedRevision` and a page log's `LogRevision` are both one.
+ */
+export interface ReactiveRevision {
+  readonly digest: string
+  readonly eventsFrom?: number
+  readonly basis?: { readonly state: string; readonly control?: unknown }
+}
+/** What a live view reads of a session status (`SessionStatus`, `LogApplicationStatus`). */
+export interface ReactiveStatus { readonly phase: string; readonly database?: string; readonly presentation?: unknown }
+/** What a live view reads of a change notice (`ApplicationChange`, `LogChange`). */
+export interface ReactiveChange { readonly kind: string; readonly changedTopics?: readonly string[]; readonly changedTables?: readonly string[] }
+export interface LiveViewSnapshot<Value, Revision extends ReactiveRevision = MaterializedRevision> { readonly revision: Revision; readonly value: Value; readonly stale?: boolean }
+export interface LiveView<Value, Revision extends ReactiveRevision = MaterializedRevision, Status extends ReactiveStatus = SessionStatus> { readonly snapshot: LiveViewSnapshot<Value, Revision> | null; readonly status: Status | null; readonly error: unknown; ready(options?: { readonly signal?: AbortSignal; readonly timeoutMs?: number }): Promise<LiveViewSnapshot<Value, Revision>>; refresh(): Promise<LiveViewSnapshot<Value, Revision>>; subscribe(listener: (value: LiveViewSnapshot<Value, Revision>) => void): () => void; close(): void }
+export interface ReactiveReadView<Revision extends ReactiveRevision = ReactiveRevision> { readonly revision: Revision; release(): void | Promise<void> }
+/** A session a live view follows: a v2 `ApplicationSession`, a page log's `LogApplicationSession`, or a client of either. */
+export interface ReactiveSession<View extends ReactiveReadView = ApplicationReadView, Status extends ReactiveStatus = SessionStatus> { readView(options?: { readonly provisional?: boolean }): Promise<View>; onChange(listener: (change: ReactiveChange) => void): () => void; onStatus(listener: (value: Status) => void): () => void }
 export type { LiveViewSnapshotStorage } from './browser-profile.js'
 
 /** Serialized snapshots above this size are not persisted. */
 const MAX_PERSISTED_SNAPSHOT_CHARS = 512 * 1024
 
-function parsePersistedSnapshot<Value>(raw: string | null): LiveViewSnapshot<Value> | null {
+function parsePersistedSnapshot<Value, Revision extends ReactiveRevision>(raw: string | null): LiveViewSnapshot<Value, Revision> | null {
   try {
     if (!raw) return null
-    const parsed = JSON.parse(raw) as { readonly revision?: MaterializedRevision; readonly value?: Value }
+    const parsed = JSON.parse(raw) as { readonly revision?: Revision; readonly value?: Value }
     if (!parsed || typeof parsed !== 'object' || !parsed.revision || typeof parsed.revision.digest !== 'string') return null
     if (parsed.revision.basis?.state === 'provisional') return null
     return { revision: parsed.revision, value: parsed.value as Value, stale: true }
@@ -22,7 +36,7 @@ function parsePersistedSnapshot<Value>(raw: string | null): LiveViewSnapshot<Val
   }
 }
 
-function serializeSnapshot<Value>(snap: LiveViewSnapshot<Value>): string | null {
+function serializeSnapshot<Value, Revision extends ReactiveRevision>(snap: LiveViewSnapshot<Value, Revision>): string | null {
   try {
     const serialized = JSON.stringify({ revision: snap.revision, value: snap.value })
     return serialized.length <= MAX_PERSISTED_SNAPSHOT_CHARS ? serialized : null
@@ -34,13 +48,13 @@ function serializeSnapshot<Value>(snap: LiveViewSnapshot<Value>): string | null 
  * snapshot is stored and painted (marked `stale: true`) before the first real read finishes:
  * the stored read starts at creation and is emitted only if no derivation has landed yet.
  */
-export function createLiveView<Value, View extends ReactiveReadView = ApplicationReadView>(
-  session: ReactiveSession<View>,
+export function createLiveView<Value, View extends ReactiveReadView = ApplicationReadView, Status extends ReactiveStatus = SessionStatus>(
+  session: ReactiveSession<View, Status>,
   derive: (view: View) => Value | Promise<Value>,
   options: {
     readonly signal?: AbortSignal
     readonly onError?: (error: unknown) => void
-    readonly onStatus?: (status: SessionStatus) => void
+    readonly onStatus?: (status: Status) => void
     /** Optional topic filter: skip re-derivation when a forward materialization only touched unrelated topics. */
     readonly watchTopics?: readonly string[]
     /** Optional SQL table filter: skip re-derivation when a forward SQL update only touched unrelated tables. */
@@ -55,7 +69,8 @@ export function createLiveView<Value, View extends ReactiveReadView = Applicatio
     /** Caller-supplied sync or async snapshot storage; replaces the IndexedDB default. */
     readonly storage?: LiveViewSnapshotStorage
   } = {},
-): LiveView<Value> {
+): LiveView<Value, View['revision'], Status> {
+  type Snapshot = LiveViewSnapshot<Value, View['revision']>
   const persistKey = options.persistKey
   let persistStorage: LiveViewSnapshotStorage | undefined
   if (persistKey !== undefined) {
@@ -63,11 +78,11 @@ export function createLiveView<Value, View extends ReactiveReadView = Applicatio
     else if (options.profileId === undefined) throw new Error('LIVE_VIEW_PROFILE_REQUIRED')
     else if (typeof indexedDB !== 'undefined') persistStorage = createIndexedDbSnapshotStorage(options.profileId)
   }
-  let snapshot: LiveViewSnapshot<Value> | null = null
+  let snapshot: Snapshot | null = null
   /** A derivation has landed: a stored snapshot read must never overwrite it. */
   let derived = false
   let writes: Promise<void> = Promise.resolve()
-  const persist = (snap: LiveViewSnapshot<Value>): void => {
+  const persist = (snap: Snapshot): void => {
     if (persistKey === undefined || persistStorage === undefined || snap.revision.basis?.state === 'provisional') return
     const serialized = serializeSnapshot(snap)
     if (serialized === null) return
@@ -75,8 +90,8 @@ export function createLiveView<Value, View extends ReactiveReadView = Applicatio
     // Chain writes so an older snapshot never lands after a newer one.
     writes = writes.then(() => storage.setItem(persistKey, serialized)).catch(() => { /* quota: best effort */ })
   }
-  let status: SessionStatus | null = null, error: unknown = null, closed = false, dirty = false, running = false
-  const listeners = new Set<(snapshot: LiveViewSnapshot<Value>) => void>(), waiters = new Set<{ resolve(value: LiveViewSnapshot<Value>): void; reject(error: unknown): void }>()
+  let status: Status | null = null, error: unknown = null, closed = false, dirty = false, running = false
+  const listeners = new Set<(snapshot: Snapshot) => void>(), waiters = new Set<{ resolve(value: Snapshot): void; reject(error: unknown): void }>()
   let stopChange: () => void = () => {}, stopStatus: () => void = () => {}
   const notify = (fn: () => void): void => { try { fn() } catch { /* Observers do not control the session. */ } }
   const run = async (): Promise<void> => {
@@ -116,14 +131,14 @@ export function createLiveView<Value, View extends ReactiveReadView = Applicatio
   }
   const invalidate = (): void => { dirty = true; void run() }
   const close = (): void => { if (closed) return; closed = true; stopChange(); stopStatus(); options.signal?.removeEventListener('abort', close); for (const waiter of waiters) waiter.reject(new Error('LIVE_VIEW_CLOSED')); waiters.clear(); listeners.clear() }
-  const ready = (input: { readonly signal?: AbortSignal; readonly timeoutMs?: number } = {}): Promise<LiveViewSnapshot<Value>> => {
+  const ready = (input: { readonly signal?: AbortSignal; readonly timeoutMs?: number } = {}): Promise<Snapshot> => {
     if (closed) return Promise.reject(new Error('LIVE_VIEW_CLOSED')); if (input.signal?.aborted) return Promise.reject(input.signal.reason); if (snapshot !== null && snapshot.stale !== true) return Promise.resolve(snapshot)
     const timeoutMs = input.timeoutMs ?? 30_000
     if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 120_000) return Promise.reject(new Error('LIVE_VIEW_WAIT_LIMIT'))
     return new Promise((resolve, reject) => {
       const done = (): void => { clearTimeout(timer); input.signal?.removeEventListener('abort', abort); waiters.delete(waiter) }
       const abort = (): void => { done(); reject(input.signal?.reason) }
-      const waiter = { resolve(value: LiveViewSnapshot<Value>) { done(); resolve(value) }, reject(failure: unknown) { done(); reject(failure) } }
+      const waiter = { resolve(value: Snapshot) { done(); resolve(value) }, reject(failure: unknown) { done(); reject(failure) } }
       const timer = setTimeout(() => { done(); reject(new Error('LIVE_VIEW_TIMEOUT')) }, timeoutMs); waiters.add(waiter); input.signal?.addEventListener('abort', abort, { once: true }); invalidate()
     })
   }
@@ -144,7 +159,7 @@ export function createLiveView<Value, View extends ReactiveReadView = Applicatio
   options.signal?.addEventListener('abort', close, { once: true }); if (options.signal?.aborted) close(); else invalidate()
   if (persistKey !== undefined && persistStorage !== undefined && !closed) {
     const paint = (raw: string | null): void => {
-      const stale = parsePersistedSnapshot<Value>(raw)
+      const stale = parsePersistedSnapshot<Value, View['revision']>(raw)
       if (stale === null || closed || derived || snapshot !== null) return
       snapshot = stale
       for (const listener of listeners) notify(() => listener(stale))

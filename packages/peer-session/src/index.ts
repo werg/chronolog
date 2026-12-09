@@ -283,13 +283,21 @@ export * from './log-recovery.js'
 export * from './live-runtime.js'
 export * from './vfs-git-bridge.js'
 export {
-  createLogApplicationEffects,
+  createSessionEffects,
   isVerifiedEffectRelease,
+  type EffectReleasePage,
+  type EffectReleaseRequest,
   type EffectReleaseResult,
+  type EffectSettlement,
+  type EffectSource,
+  type LogSessionEffects,
   type VerifiedEffectRelease,
 } from './effect-release.js'
 export {
   createEffectDeliverySupervisor,
+  createTransactionalEffectSink,
+  deliverLogEffects,
+  type LogEffectDeliveryPass,
   type EffectDeliveryRecord,
   type EffectDispatchRequest,
   type EffectLookup,

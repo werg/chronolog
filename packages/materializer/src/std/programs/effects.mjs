@@ -51,6 +51,19 @@ export const effects = defineReducer({
       input: effectInput,
       run(state, input) { return withDb(state, db => readRelease(db, input.effectId)); },
     },
+    releases: {
+      description: 'Effect decisions in the order they were recorded, after sequence number `after`: a delivery cursor that needs no history.',
+      input: { type: 'object', additionalProperties: false, properties: {
+        after: { type: 'integer', minimum: 0 }, limit: { type: 'integer', minimum: 1, maximum: 256 },
+      }, required: ['after', 'limit'] },
+      run(state, input) {
+        return withDb(state, db => {
+          if (!db.query("SELECT name FROM sqlite_master WHERE name='effect_releases'").rows.length) return { records: [], next: input.after };
+          const rows = db.query('SELECT rowid, record FROM effect_releases WHERE rowid > ? ORDER BY rowid LIMIT ?', [input.after, input.limit]).rows;
+          return { records: rows.map(row => JSON.parse(row[1])), next: rows.length ? rows[rows.length - 1][0] : input.after };
+        });
+      },
+    },
   },
 });
 export default effects;

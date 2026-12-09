@@ -69,6 +69,12 @@ export interface DomainFoldContext {
    * Retries of one request share it (programs' `tx.operationId` and effect identity).
    */
   readonly commandId: string
+  /**
+   * The fact's command parts in order (`tx.updates`), and which of them this one is
+   * (`tx.updateIndex`): two updates of one topic in one write are two updates.
+   */
+  readonly updates: readonly { readonly topic: string; readonly command: string; readonly input: unknown }[]
+  readonly updateIndex: number
   readonly effectiveTimeMs: number
   /** The domain the command folds in, and its label. */
   readonly domain: string
@@ -476,6 +482,7 @@ export class DomainFoldEngine {
       const getStagedBinding = (topic: string): string | undefined =>
         stagedBindings.has(topic) ? stagedBindings.get(topic) : this.#bindings.get(topic)
 
+      let updates: DomainFoldContext['updates'] | undefined
       for (let partIndex = 0; partIndex < fact.parts.length; partIndex++) {
         const part = fact.parts[partIndex]!
         if (part.kind === 'assertion') continue
@@ -574,12 +581,15 @@ export class DomainFoldEngine {
           ...(this.#verificationMaxFuel !== undefined ? { verificationMaxFuel: this.#verificationMaxFuel } : {}),
         })
 
+        updates ??= fact.parts.flatMap(p => p.kind === 'command' ? [{ topic: p.topic, command: p.command, input: p.input }] : [])
         const ctx: DomainFoldContext = {
           author: fact.author,
           authorHex,
           factId,
           intentId,
           commandId: fact.commandId ?? intentId,
+          updates,
+          updateIndex: fact.parts.slice(0, partIndex).filter(p => p.kind === 'command').length,
           effectiveTimeMs,
           domain: this.domain,
           label: this.label,

@@ -52,14 +52,34 @@ export interface BindRegister {
   readonly imports: Readonly<Record<string, string>>
   readonly builtins: Readonly<Record<string, string>>
   readonly initialState: unknown
-  /** The program's identity: the hash of its module, export, imports and builtins. */
+  /** The binding's configuration (a JSON value), deep-frozen into the program's `ctx.config`; absent: `null`. */
+  readonly config?: unknown
+  /** The program's identity: the hash of its module, export, imports, builtins and config. */
   readonly programHash: string
 }
 
-/** The program hash a binding names: equal bindings run the same program. */
-export function bindingProgramHash(b: Pick<BindRegister, 'module' | 'exportName' | 'imports' | 'builtins'>): string {
+/** The program hash a binding names: equal bindings run the same program with the same `ctx.config`. */
+export function bindingProgramHash(b: Pick<BindRegister, 'module' | 'exportName' | 'imports' | 'builtins' | 'config'>): string {
   const sorted = (r: Readonly<Record<string, string>>): [string, string][] => Object.entries(r).sort(([a], [b2]) => (a < b2 ? -1 : a > b2 ? 1 : 0))
-  return bytesToHex(sha256Sync(encodeKernelCbor(['chronolog/bind/v1', b.module, b.exportName, sorted(b.imports), sorted(b.builtins)])))
+  const config = b.config ?? null
+  return bytesToHex(sha256Sync(encodeKernelCbor(['chronolog/bind/v1', b.module, b.exportName, sorted(b.imports), sorted(b.builtins), ...(config === null ? [] : [config])])))
+}
+
+/** Largest binding `config`, in canonical JSON bytes. */
+export const MAX_BIND_CONFIG_BYTES = 64 * 1024
+
+/** A binding config is plain JSON (no bytes, no non-finite or unsafe numbers), at most 32 deep and `MAX_BIND_CONFIG_BYTES`. */
+export function isBindConfig(value: unknown): boolean {
+  const plain = (v: unknown, depth: number): boolean => {
+    if (depth > 32) return false
+    if (v === null || typeof v === 'string' || typeof v === 'boolean') return true
+    if (typeof v === 'number') return Number.isFinite(v) && (!Number.isInteger(v) || Number.isSafeInteger(v))
+    if (Array.isArray(v)) return v.every(x => plain(x, depth + 1))
+    if (typeof v !== 'object' || Object.getPrototypeOf(v) !== Object.prototype && Object.getPrototypeOf(v) !== null) return false
+    return Object.values(v).every(x => plain(x, depth + 1))
+  }
+  if (!plain(value, 0)) return false
+  return utf8(JSON.stringify(value)).byteLength <= MAX_BIND_CONFIG_BYTES
 }
 
 const isStringRecord = (v: unknown): v is Record<string, string> =>
@@ -290,6 +310,8 @@ export type AuthorityAssertion =
       readonly imports: Readonly<Record<string, string>>
       readonly builtins: Readonly<Record<string, string>>
       readonly initialState: unknown
+      /** The program's `ctx.config` (`isBindConfig`); part of its program hash. */
+      readonly config?: unknown
     }
   /**
    * Seal a capability on a resource for good (needs `admin`): `bind` on a topic freezes its
@@ -796,7 +818,7 @@ function assertionToPart(a: AuthorityAssertion): FactPart {
       return {
         kind: 'assertion',
         relation: 'bind',
-        tuple: [a.topic, a.domain, a.module, a.exportName, bytesToHex(encodeKernelCbor({ imports: a.imports, builtins: a.builtins, initialState: a.initialState ?? null }))],
+        tuple: [a.topic, a.domain, a.module, a.exportName, bytesToHex(encodeKernelCbor({ imports: a.imports, builtins: a.builtins, initialState: a.initialState ?? null, ...(a.config === undefined || a.config === null ? {} : { config: a.config }) }))],
       }
     case 'seal':
       return { kind: 'assertion', relation: 'seal', tuple: [a.action, a.resource] }
@@ -1001,8 +1023,9 @@ export function partToAssertion(part: FactPart): AuthorityAssertion | null {
     case 'bind': {
       if (t.length !== 5 || !isStr(t[0]) || !isStr(t[1]) || !isStr(t[2]) || !MODULE_REF.test(t[2]) || !isStr(t[3]) || !isStr(t[4])) return null
       try {
-        const rest = decodeKernelCbor(hexToBytes(t[4])) as { imports?: unknown; builtins?: unknown; initialState?: unknown }
+        const rest = decodeKernelCbor(hexToBytes(t[4])) as { imports?: unknown; builtins?: unknown; initialState?: unknown; config?: unknown }
         if (!isStringRecord(rest.imports) || !isStringRecord(rest.builtins)) return null
+        if (rest.config !== undefined && (rest.config === null || !isBindConfig(rest.config))) return null
         return {
           relation: 'bind',
           topic: t[0],
@@ -1012,6 +1035,7 @@ export function partToAssertion(part: FactPart): AuthorityAssertion | null {
           imports: rest.imports,
           builtins: rest.builtins,
           initialState: rest.initialState ?? null,
+          ...(rest.config !== undefined ? { config: rest.config } : {}),
         }
       } catch {
         return null
@@ -2978,6 +3002,7 @@ export function applyAuthorityFact(
             imports: a.imports,
             builtins: a.builtins,
             initialState: a.initialState,
+            ...(a.config === undefined || a.config === null ? {} : { config: a.config }),
             programHash: bindingProgramHash(a),
           })
           break

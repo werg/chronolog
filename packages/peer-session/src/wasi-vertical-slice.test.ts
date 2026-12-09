@@ -4,7 +4,6 @@ import { evaluateClaimFacts, signClaimFact } from '@chronolog/derivations'
 import { computeDerivationHash, type DerivationRecordV2 } from '@chronolog/kernel'
 import { QuickJsSandbox, runWasiProcess, STANDARD_MODULE_SOURCES } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
-import type { EffectSink } from './effect-delivery.js'
 import { createCloudflareDoAlarmScheduler, createWakeScheduler, type ChannelFrame } from './live-runtime.js'
 import { LogApplicationSession } from './log-application.js'
 import { createLog, createLogIdentity, LogService, LogSession } from './log-session.js'
@@ -310,52 +309,6 @@ describe('Phase 6: End-to-End WASI Vertical Slice (vfs + proc + SnapshotHandle +
     expect(staleEval.basis).toBe('replay')
     expect(staleEval.staleClaims).toHaveLength(1)
     expect(staleEval.sanctions).toHaveLength(0) // Stale claim on older base is NEVER fraud!
-
-    // 8. Built-in Verified Effect Release (`app.effects()`) + Durable Delivery Supervisor (`app.createEffectSupervisor()`)!
-    const effects = app.effects({ destinations: ['webhook://build-done'] })
-    // The effect is the accepted settled write itself: the caller names it, never its payload
-    const relRes = await effects.release({
-      domain: 'os',
-      topic: 'vfs',
-      releaseFactId: promoteFact.factId,
-      destination: 'webhook://build-done',
-    })
-    expect(relRes.kind).toBe('released')
-    if (relRes.kind !== 'released') throw new Error('expected released')
-    expect(relRes.release.record.payload).toMatchObject({ command: 'writeFile', arguments: { path: '/work/output.bin' } })
-    // A write the log refused is never released
-    const refused = await effects.release({ domain: 'os', topic: 'vfs', releaseFactId: stalePromote.id, destination: 'webhook://build-done' })
-    expect(refused).toEqual({ kind: 'unsupported', reason: 'release-operation-not-accepted' })
-
-    let dispatchCount = 0
-    const sink: EffectSink = {
-      contract: {
-        format: 'chronolog-effect-sink/v1',
-        id: 'sink-build-done',
-        destination: 'webhook://build-done',
-        deduplication: 'durable',
-      },
-      dispatch: req => {
-        dispatchCount++
-        return Promise.resolve({
-          format: 'chronolog-effect-receipt/v1',
-          releaseId: req.releaseId,
-          effectId: req.effectId,
-          payloadDigest: relRes.release.record.payloadDigest,
-          result: { delivered: true, fence: req.fence },
-        })
-      },
-      lookup: () => Promise.resolve({ kind: 'absent' }),
-    }
-    const supervisor = app.createEffectSupervisor({ sink })
-    const rec1 = await supervisor.execute({ release: relRes.release })
-    expect(rec1.status).toBe('completed')
-    expect(dispatchCount).toBe(1)
-
-    // Idempotent second execution returns cached completed receipt without re-dispatching!
-    const rec2 = await supervisor.execute({ release: relRes.release })
-    expect(rec2.status).toBe('completed')
-    expect(dispatchCount).toBe(1)
 
     snap.release()
     await app.close()

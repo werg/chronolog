@@ -5,8 +5,9 @@ import {
   effectPayloadDigest, effectReleaseKey, effectReleaseId, normalizeEffectOwner, normalizeEffectReleaseRecord,
   type EffectOwner, type EffectReleaseRecord,
 } from '../../protocol/src/effect-values.js'
-import { createSessionEffects, isVerifiedEffectRelease, type VerifiedEffectRelease } from './effect-release.js'
+import { createSessionEffects, isVerifiedEffectRelease, type LogSessionEffects, type VerifiedEffectRelease } from './effect-release.js'
 import type { ApplicationSession } from './session.js'
+import type { LogApplicationSession } from './log-application.js'
 import { awaitOwnedTask } from './lifetime.js'
 
 export interface EffectSinkContract {
@@ -95,7 +96,10 @@ export function createEffectDeliverySupervisor(options: {
   const contract = checkedContract(sink.contract), sinkId = interpretationCommitment('effect-sink-contract', contract)
   const timeoutMs = options.dispatchTimeoutMs ?? 30_000, now = options.now ?? Date.now
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 300_000) throw new EffectReleaseError('EFFECT_TIMEOUT_INVALID')
-  const prefix = 'chronolog-effect-delivery:' + interpretationCommitment('effect-delivery-owner', owner) + ':'
+  // One record space per (owner, destination): an effect has one destination, so sinks of other
+  // destinations share a store without meeting, and a changed contract for this one is refused
+  const prefix = 'chronolog-effect-delivery:' + interpretationCommitment('effect-delivery-owner',
+    { owner: owner as unknown as JsonValue, destination: contract.destination }) + ':'
   const keyOf = (effectId: string) => { effectReleaseKey(owner, effectId); return prefix + effectId }
   const parse = (effectId: string, bytes: Uint8Array): EffectDeliveryRecord => {
     effectReleaseKey(owner, effectId)
@@ -253,13 +257,17 @@ export function createEffectDeliverySupervisor(options: {
  */
 export function createTransactionalEffectSink(options: {
   readonly store: BytesStore
-  readonly session: ApplicationSession
+  readonly session: ApplicationSession | LogApplicationSession
   readonly topic?: string
   readonly destination: string
   readonly initialState: JsonValue
   readonly transition: (state: JsonValue, payload: JsonValue) => { readonly state: JsonValue; readonly result: JsonValue }
 }): EffectSink & { readState(): Promise<JsonValue> } {
-  const source = createSessionEffects(options.session, { topic: options.topic ?? 'effects' }), store = options.store
+  const topic = options.topic ?? 'effects'
+  const source = 'domains' in options.session.genesis
+    ? createSessionEffects(options.session as LogApplicationSession, { topic })
+    : createSessionEffects(options.session as ApplicationSession, { topic })
+  const store = options.store
   if (store.conditionalBatch === undefined) throw new EffectReleaseError('EFFECT_ATOMIC_STORE_REQUIRED')
   if (typeof options.destination !== 'string' || options.destination.length < 1 || options.destination.length > 256) throw new EffectReleaseError('EFFECT_DESTINATION_INVALID')
   const scope = interpretationCommitment('effect-recipient', { owner: source.owner, destination: options.destination })
@@ -319,4 +327,77 @@ export function createTransactionalEffectSink(options: {
     },
     readState: async () => structuredClone((await state()).value.state),
   })
+}
+
+/** What one `deliverLogEffects` pass did. */
+export interface LogEffectDeliveryPass {
+  /** The delivery records this pass executed, in order. */
+  readonly records: readonly EffectDeliveryRecord[]
+  /** Why new releases could not be read yet (the log's final prefix lags), else null. */
+  readonly pending: string | null
+  /** `maxEffects` stopped the pass before it ran out of work. */
+  readonly more: boolean
+}
+
+/**
+ * One bounded delivery pass for a page log's effects (`LogApplicationSession.deliverEffects`):
+ * first every delivery a crash or a timeout left unfinished in `store` (re-verified against the
+ * log, so a record never authorizes itself), then the log's final releases to the sink's
+ * destination after this sink's durable cursor, in the order the effects program recorded them.
+ * The cursor moves past a page only once each of its releases has a durable delivery record, so a
+ * crash at any point resumes without skipping one, and the supervisor's record and the sink's
+ * idempotency key keep a resumed or repeated pass from dispatching an effect twice.
+ */
+export async function deliverLogEffects(options: {
+  readonly effects: LogSessionEffects
+  readonly store: BytesStore
+  readonly sink: EffectSink
+  readonly signal?: AbortSignal
+  readonly maxEffects?: number
+  readonly now?: () => number
+  readonly dispatchTimeoutMs?: number
+}): Promise<LogEffectDeliveryPass> {
+  const max = options.maxEffects ?? 256
+  if (!Number.isSafeInteger(max) || max < 1 || max > 4096) throw new EffectReleaseError('EFFECT_RECONCILE_LIMIT')
+  const { effects, store, sink, signal } = options
+  const supervisor = createEffectDeliverySupervisor({ store, owner: effects.owner, sink,
+    ...(options.now !== undefined ? { now: options.now } : {}),
+    ...(options.dispatchTimeoutMs !== undefined ? { dispatchTimeoutMs: options.dispatchTimeoutMs } : {}) })
+  const contract = checkedContract(sink.contract)
+  const cursorKey = 'chronolog-effect-cursor:' + interpretationCommitment('effect-delivery-cursor',
+    { owner: normalizeEffectOwner(effects.owner) as unknown as JsonValue, topic: effects.topic, sink: interpretationCommitment('effect-sink-contract', contract) })
+  const records: EffectDeliveryRecord[] = []
+  const execute = async (release: VerifiedEffectRelease) => {
+    records.push(await supervisor.execute({ release, ...(signal !== undefined ? { signal } : {}) }))
+  }
+  // 1. Unfinished deliveries; an unknown outcome at a sink without deduplication waits for an operator
+  let after: string | undefined
+  for (;;) {
+    const page = await supervisor.list({ ...(after !== undefined ? { after } : {}), limit: 256 })
+    for (const record of page.records) {
+      if (record.status === 'completed' || (record.status === 'outcomeUnknown' && contract.deduplication === 'none')) continue
+      if (records.length >= max) return { records, pending: null, more: true }
+      signal?.throwIfAborted()
+      const result = await effects.release(record.effectId)
+      if (result.kind === 'released') await execute(result.release)
+    }
+    if (!page.hasMore) break
+    after = page.next
+  }
+  // 2. New final releases after the cursor
+  const stored = await store.get(cursorKey)
+  let cursor = stored === null ? 0 : decode<number>(stored)
+  if (!Number.isSafeInteger(cursor) || cursor < 0) throw new EffectReleaseError('EFFECT_DELIVERY_CORRUPT')
+  for (;;) {
+    if (records.length >= max) return { records, pending: null, more: true }
+    signal?.throwIfAborted()
+    const page = await effects.releases({ after: cursor, limit: Math.min(64, max - records.length) })
+    if (page.kind !== 'final') return { records, pending: page.reason, more: false }
+    for (const release of page.releases) if (release.record.destination === contract.destination) await execute(release)
+    if (page.next > cursor) {
+      cursor = page.next
+      await store.put(cursorKey, encode(cursor), { durability: 'strict' })
+    }
+    if (!page.more) return { records, pending: null, more: false }
+  }
 }

@@ -17,9 +17,9 @@ import type { casMirrorContentSource as casMirrorContentSourceFn } from './conte
 import { isPrivateContentReference, type BlobReference, type ContentPutInput, type ContentPutOptions } from './content-bytes.js'
 import type { CasMirrorClient } from './cas-mirror.js'
 import { defaultJoinRoleOf, effectiveRole, recoveryShareCount, groupAdmits, inviteAccountDigest, inviteIdOf, isProposable, proposalEndorsements, proposalIdOf, quorumApproverAccounts, signInviteRedeem, type DelegableRole, type DelegationGrant, type DelegationViewChanges, type QuorumConfig, type ProposalRegister, type GroupPolicy, type BranchPolicy, type AdmissionMode, type ApprovalScope, type AuthorityAssertion, type AuthorityRole, type InviteRegister, type JoinAttestation, type JoinRequest, type ReleaseFile, type ReleaseRegister } from './datalog-authority.js'
-import { createLogApplicationEffects } from './effect-release.js'
+import { createSessionEffects, type LogSessionEffects } from './effect-release.js'
 import { createGuardians, openRecoveryShare, rebuildRecoveryKeyring, recoveryMatchCode, sealRecoveryShare, type RecoveryGuardianSpec } from './log-recovery.js'
-import { createEffectDeliverySupervisor, type EffectSink } from './effect-delivery.js'
+import { createEffectDeliverySupervisor, deliverLogEffects, type EffectSink, type LogEffectDeliveryPass } from './effect-delivery.js'
 import { createLiveRuntime, type LiveRuntime, type LiveRuntimeOptions } from './live-runtime.js'
 import {
   LOG_CHANGED_SIGNAL,
@@ -2316,11 +2316,28 @@ export class LogApplicationSession {
   }
 
   /**
-   * Built-in source-settled effects facade (`createLogApplicationEffects`), gated by prefix-stable
-   * domain settlement and explicit destination allowlists.
+   * The log's effects (`createSessionEffects`): releases of the sealed `chronolog/effects` program
+   * on `topic` (default `effects`, see `bindLogEffects`), read from the log's final prefix.
    */
-  effects(options: { readonly destinations: readonly string[] }): ReturnType<typeof createLogApplicationEffects> {
-    return createLogApplicationEffects(this, options)
+  effects(options: { readonly topic?: string } = {}): LogSessionEffects {
+    return createSessionEffects(this, options)
+  }
+
+  /**
+   * One bounded delivery pass of the log's final releases to `sink` (`deliverLogEffects`), with
+   * delivery records and the sink's cursor in this session's store: run it after syncs, and again
+   * after a crash, to resume.
+   */
+  deliverEffects(options: {
+    readonly sink: EffectSink
+    readonly topic?: string
+    readonly signal?: AbortSignal
+    readonly maxEffects?: number
+    readonly dispatchTimeoutMs?: number
+    readonly now?: () => number
+  }): Promise<LogEffectDeliveryPass> {
+    const { topic, ...rest } = options
+    return deliverLogEffects({ ...rest, effects: this.effects(topic !== undefined ? { topic } : {}), store: this.#store })
   }
 
   /**

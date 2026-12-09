@@ -118,6 +118,7 @@ import {
   delegationViewEntries,
   effectiveRole,
   type AuthorityRegistersRecord,
+  isBindConfig,
 } from './datalog-authority.js'
 import {
   AUTHORITY_INDEX_FUNCTION,
@@ -5429,6 +5430,13 @@ export interface SettledCommand {
   }[]
 }
 
+/** A domain's final prefix (`LogSession.queryFinal`): its last folded entry, or the checkpoint the fold started from (no time). */
+export interface FinalCut {
+  readonly height: number
+  readonly position: number
+  readonly statementTimeMs: number | null
+}
+
 interface SettledCommandRecord {
   readonly height: number
   /** The entry's position: a statement settles a batch, in position order. */
@@ -5885,6 +5893,50 @@ export class LogSession {
       if (rec.factId === factId) return rec.position <= cursor
     }
     return false
+  }
+
+  /**
+   * Ask a topic's program against the domain's final state: the settled fold, when every fact it
+   * folded is final (`isFinal`), so every replica holding that prefix answers alike and no later
+   * fact can change the answer's cut. `cut` is the last folded entry (else the checkpoint the fold
+   * started from); `binding` is the program that answered. `pending` while the fold holds a fact
+   * past the pulled prefix, or the topic has no program there.
+   */
+  async queryFinal(domain: string, topic: string, input: unknown): Promise<
+    | { readonly kind: 'final'; readonly value: unknown; readonly binding: BindRegister; readonly cut: FinalCut }
+    | { readonly kind: 'pending'; readonly reason: 'not-folded' | 'prefix-incomplete' | 'topic-not-bound' }
+  > {
+    return this.#withDomainLock(domain, async () => {
+      let base = this.#settledEngines.get(domain)
+      if (base === undefined) {
+        if (!this.#domainSpecs.has(domain) || (this.#settledHistory.get(domain)?.length ?? 0) > 0) return { kind: 'pending', reason: 'not-folded' } as const
+        // A domain with no settled fact yet: its final prefix is empty (or its checkpoint)
+        base = { engine: await this.#baseEngine(domain), applied: 0 }
+        this.#settledEngines.set(domain, base)
+      }
+      const last = base.applied > 0 ? this.#settledHistory.get(domain)![base.applied - 1]! : undefined
+      if (last !== undefined && last.position > (this.#cursors.get(domain) ?? 0)) return { kind: 'pending', reason: 'prefix-incomplete' } as const
+      const hash = base.engine.getBinding(topic)
+      // A topic bound since the fold's last fact has no fact of its program yet: its initial state
+      const latest = this.#authorityView?.latest().registers.bindings.get(topic)
+      const program = hash !== undefined ? this.#modulePrograms?.get(hash)
+        : latest !== undefined && latest.domain === domain && this.#modulePrograms !== null ? await this.#programFor(latest) : undefined
+      if (program === undefined) return { kind: 'pending', reason: 'topic-not-bound' } as const
+      const topics: Record<string, unknown> = {}
+      for (const [t, v] of base.engine.topicStates()) topics[t] = v
+      const state = hash !== undefined ? base.engine.getTopicState(topic) : structuredClone(latest!.initialState)
+      if (hash === undefined) topics[topic] = state
+      const value = await program.query(state, input, {
+        topics,
+        label: base.engine.label,
+        ...(this.#authorityView !== null ? { authorityGrants: this.#authorityView.grants(Number.MAX_SAFE_INTEGER) } : {}),
+      })
+      const cp = this.#checkpointBases.get(domain)
+      const cut: FinalCut = last !== undefined
+        ? { height: last.height, position: last.position, statementTimeMs: last.statementTimeMs }
+        : { height: cp?.height ?? 0, position: cp?.position ?? 0, statementTimeMs: null }
+      return { kind: 'final', value, binding: program.binding, cut } as const
+    })
   }
 
   /** Resolve once the session's local writes are durable. */
@@ -6776,8 +6828,13 @@ export class LogSession {
     readonly imports?: Readonly<Record<string, string>>
     readonly builtins?: Readonly<Record<string, string>>
     readonly initialState?: unknown
+    /** The program's `ctx.config`: a JSON value signed into the binding and part of its program hash. */
+    readonly config?: unknown
   }): Promise<AuthorityFactResult> {
     if (!this.host) throw new Error('SESSION_NO_HOST')
+    if (params.config !== undefined && params.config !== null && !isBindConfig(params.config)) {
+      throw Object.assign(new Error('BIND_CONFIG_INVALID'), { code: 'BIND_CONFIG_INVALID' })
+    }
     const imports = params.imports ?? {}
     const refs = [params.module, ...Object.values(imports)]
       .map(r => /^cas:sha256-([0-9a-f]{64})$/u.exec(r)?.[1])
@@ -6792,6 +6849,7 @@ export class LogSession {
       imports,
       builtins: params.builtins ?? {},
       initialState: params.initialState ?? null,
+      ...(params.config === undefined || params.config === null ? {} : { config: params.config }),
     }])
   }
 

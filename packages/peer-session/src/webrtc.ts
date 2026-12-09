@@ -9,6 +9,7 @@ export type {
   PeerMediaController, PeerStreamsController, PeerTrackEvent, WebRtcSession, WebRtcRoute,
 } from '@chronolog/transport-webrtc'
 export { openWebRtcConnection, WEBRTC_LIMITS, APP_STREAM_PREFIX, MAX_APP_STREAMS } from '@chronolog/transport-webrtc'
+export { connectLogPeer, logPeerSignaling, LOG_RTC_SIGNAL_TOPIC, type ConnectLogPeerOptions, type LogPeerConnection } from './log-rtc.js'
 export {
   serveWorkerWebRtcConnections, openWorkerWebRtcConnection,
   type ApplicationWorkerEndpoint, type WorkerWebRtcConnection,

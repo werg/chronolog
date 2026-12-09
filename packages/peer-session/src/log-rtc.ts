@@ -1,0 +1,206 @@
+/**
+ * Direct WebRTC between two members of a page log, signalled through the log's own live signals.
+ *
+ * The log service relays signals and never stores them (on a private log it relays ciphertext), so
+ * it is the rendezvous; it is not trusted with the connection. Every signalling message is signed
+ * by the sending device's ML-DSA-65 key and bound to the log, both devices and both sides' fresh
+ * nonces, so the SDP (and with it the DTLS fingerprints the connection authenticates against)
+ * comes from the named member and from this attempt only: a service that drops, replays or
+ * rewrites signals can stop a connection, never splice itself into one. Each side takes a peer
+ * only while the log lets it read.
+ */
+import { bytesToHex, hexToBytes, utf8 } from '@chronolog/canonical'
+import { canonicalJson, signMLDSA65Sync, verifyMLDSA65Sync, type JsonValue } from '@chronolog/protocol'
+import { openWebRtcConnection, validateRtcSignalMessage, type PeerSignaling, type PeerSignalingMessage, type WebRtcOptions, type WebRtcSession } from '@chronolog/transport-webrtc'
+import type { LiveMessageConnection } from '@chronolog/records'
+import type { LogApplicationSession } from './log-application.js'
+
+/** The live-signal topic page-log WebRTC signalling uses. */
+export const LOG_RTC_SIGNAL_TOPIC = 'rtc'
+const HELLO_INTERVAL_MS = 1_000
+const NONCE = /^[0-9a-f]{32}$/u
+
+type RtcBody = { readonly kind: 'hello' } | { readonly kind: 'rtc'; readonly message: PeerSignalingMessage }
+interface RtcWire {
+  readonly v: 1
+  readonly from: string
+  readonly to: string
+  readonly nonce: string
+  /** The nonce of the receiver's attempt this message answers; null in a first hello. */
+  readonly peerNonce: string | null
+  readonly seq: number
+  readonly body: RtcBody
+  readonly sig: string
+}
+
+function signedBytes(logId: string, w: Omit<RtcWire, 'sig' | 'v'>): Uint8Array {
+  return utf8('chronolog/log-rtc/v1\u0000' + canonicalJson([logId, w.from, w.to, w.nonce, w.peerNonce, w.seq, w.body as unknown as JsonValue]))
+}
+
+function randomNonce(): string {
+  return bytesToHex(crypto.getRandomValues(new Uint8Array(16)))
+}
+
+/**
+ * A direct connection to another member. `session.streams` opens `app:*` data channels and
+ * `session.media` adds tracks (renegotiated in-band over the connection's reliable lane, which
+ * carries nothing else); `live` sends disposable frames.
+ */
+export interface LogPeerConnection {
+  readonly peer: string
+  readonly session: WebRtcSession
+  readonly live: LiveMessageConnection
+  readonly signal: AbortSignal
+  close(): Promise<void>
+}
+
+export interface ConnectLogPeerOptions extends Pick<WebRtcOptions, 'configuration' | 'createPeerConnection' | 'gatheringTimeoutMs' | 'trickle'> {
+  /** The other device's public key: it calls `connectLogPeer` with this device's. */
+  readonly peer: string
+  readonly signal?: AbortSignal
+  /** Rendezvous and negotiation, together (default 30 s). */
+  readonly timeoutMs?: number
+}
+
+/**
+ * Signalling between this device and `peer` over the log's signals: a hello exchange fixes both
+ * sides' nonces, then WebRTC messages flow, each signed and in order. Exported for tests.
+ */
+export function logPeerSignaling(app: LogApplicationSession, peer: string, signal: AbortSignal): PeerSignaling {
+  if (peer === app.publicKeyHex) throw new Error('LOG_RTC_SELF')
+  if (!app.isReader(peer)) throw Object.assign(new Error('LOG_RTC_NOT_A_MEMBER'), { code: 'LOG_RTC_NOT_A_MEMBER' })
+  const me = app.publicKeyHex
+  const nonce = randomNonce()
+  const stop = new AbortController()
+  const done = AbortSignal.any([signal, stop.signal, app.signal])
+  let peerNonce: string | null = null
+  /** The peer named this attempt's nonce: its nonce is fixed. */
+  let fixed = false
+  /** The peer is fixed on this attempt too (it sent a WebRTC message naming it). */
+  let heardBack = false
+  let sent = 0
+  let received = -1
+  const inbox: PeerSignalingMessage[] = []
+  let wake: (() => void) | null = null
+  const notify = (): void => { const w = wake; wake = null; w?.() }
+  const send = async (body: RtcBody): Promise<void> => {
+    const unsigned = { from: me, to: peer, nonce, peerNonce, seq: sent++, body }
+    const sig = bytesToHex(signMLDSA65Sync(app.identity.signingSeed, signedBytes(app.logId, unsigned)))
+    await app.signals.send(LOG_RTC_SIGNAL_TOPIC, { v: 1, ...unsigned, sig } satisfies RtcWire, { to: peer, signal: done })
+  }
+  const accept = (authorId: string, payload: unknown): void => {
+    const w = payload as Partial<RtcWire> | null
+    if (authorId !== peer || w === null || typeof w !== 'object' || w.v !== 1 || w.from !== peer || w.to !== me ||
+      typeof w.nonce !== 'string' || !NONCE.test(w.nonce) || !(w.peerNonce === null || (typeof w.peerNonce === 'string' && NONCE.test(w.peerNonce))) ||
+      typeof w.seq !== 'number' || !Number.isSafeInteger(w.seq) || typeof w.sig !== 'string' || w.body === null || typeof w.body !== 'object') return
+    // Another attempt of the peer's (one it abandoned, or one this attempt never named)
+    if (fixed && w.nonce !== peerNonce) return
+    if (w.peerNonce !== null && w.peerNonce !== nonce) return
+    if (w.seq <= received && w.nonce === peerNonce) return
+    let ok: boolean
+    try {
+      ok = verifyMLDSA65Sync(hexToBytes(peer), signedBytes(app.logId, { from: peer, to: me, nonce: w.nonce, peerNonce: w.peerNonce, seq: w.seq, body: w.body }), hexToBytes(w.sig))
+    } catch { ok = false }
+    if (!ok || !app.isReader(peer)) return
+    if (w.nonce !== peerNonce) received = -1
+    received = w.seq
+    peerNonce = w.nonce
+    if (w.peerNonce === nonce) fixed = true
+    if (w.body.kind === 'rtc' && fixed) {
+      heardBack = true
+      inbox.push(w.body.message)
+      notify()
+    }
+  }
+  // Listen first, then say hello until the peer answers this attempt
+  void (async () => {
+    try {
+      for await (const s of app.signals.subscribe({ topics: [LOG_RTC_SIGNAL_TOPIC], signal: done })) {
+        accept(s.authorId, s.payload)
+        if (done.aborted) break
+      }
+    } catch { /* the session closed */ }
+    notify()
+  })()
+  void (async () => {
+    while (!done.aborted && !heardBack) {
+      await send({ kind: 'hello' }).catch(() => undefined)
+      await new Promise<void>(resolve => {
+        const t = setTimeout(resolve, HELLO_INTERVAL_MS)
+        done.addEventListener('abort', () => { clearTimeout(t); resolve() }, { once: true })
+      })
+    }
+  })()
+  let ready: Promise<void> | null = null
+  const whenFixed = (): Promise<void> => ready ??= new Promise<void>((resolve, reject) => {
+    const check = setInterval(() => {
+      if (fixed) { clearInterval(check); resolve() } else if (done.aborted) { clearInterval(check); reject(done.reason ?? new Error('LOG_RTC_CLOSED')) }
+    }, 25)
+  })
+  return {
+    messages: (async function* () {
+      for (;;) {
+        while (inbox.length > 0) yield inbox.shift()!
+        if (done.aborted) return
+        await new Promise<void>(resolve => { wake = resolve; if (done.aborted || inbox.length > 0) resolve() })
+        wake = null
+      }
+    })(),
+    async send(message: PeerSignalingMessage) {
+      await whenFixed()
+      await send({ kind: 'rtc', message: JSON.parse(JSON.stringify(message)) as PeerSignalingMessage })
+    },
+    close() {
+      stop.abort(new Error('LOG_RTC_SIGNALING_CLOSED'))
+      notify()
+    },
+  }
+}
+
+/**
+ * Open a direct WebRTC connection to another member of the log: both devices call it with each
+ * other's key; the lower key offers. Resolves with the connection (its `session` carries
+ * `streams` for `app:*` data channels and `media` for tracks) once DTLS/SCTP is up.
+ */
+export async function connectLogPeer(app: LogApplicationSession, options: ConnectLogPeerOptions): Promise<LogPeerConnection> {
+  const timeoutMs = options.timeoutMs ?? 30_000
+  // The connection's lifetime (the rendezvous and negotiation are bounded by `timeoutMs` alone)
+  const signal = options.signal === undefined ? app.signal : AbortSignal.any([app.signal, options.signal])
+  const signaling = logPeerSignaling(app, options.peer, signal)
+  const offerer = app.publicKeyHex < options.peer
+  let connection: Awaited<ReturnType<typeof openWebRtcConnection>>
+  try {
+    connection = await openWebRtcConnection({
+      role: offerer ? 'offerer' : 'answerer',
+      signaling,
+      signal,
+      timeoutMs,
+      ...(options.configuration !== undefined ? { configuration: options.configuration } : {}),
+      ...(options.createPeerConnection !== undefined ? { createPeerConnection: options.createPeerConnection } : {}),
+      ...(options.gatheringTimeoutMs !== undefined ? { gatheringTimeoutMs: options.gatheringTimeoutMs } : {}),
+      ...(options.trickle !== undefined ? { trickle: options.trickle } : {}),
+    })
+  } finally {
+    void signaling.close()
+  }
+  // Later negotiations (tracks, ICE restarts) go over the connection itself: authenticated by DTLS
+  const inBand = connection.session.attachInBandSignaling({
+    polite: !offerer,
+    send: async message => { await connection.send(utf8(JSON.stringify(message))) },
+  })
+  void (async () => {
+    const decoder = new TextDecoder()
+    try {
+      for await (const frame of connection.frames()) {
+        try { await inBand.receive(validateRtcSignalMessage(JSON.parse(decoder.decode(frame)))) } catch { /* a malformed renegotiation is dropped */ }
+      }
+    } catch { /* the connection closed */ } finally { inBand.close() }
+  })()
+  return {
+    peer: options.peer,
+    session: connection.session,
+    live: connection.live,
+    signal: connection.signal,
+    close: () => connection.close(),
+  }
+}

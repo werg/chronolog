@@ -1107,6 +1107,14 @@ describe('a session served over a message port', () => {
 
     const app = await LogApplicationSession.open({ genesis, identity: owner, host, store, syncIntervalMs: 0 })
     await app.sync()
+    // A live view over the session itself: typed by its read view, revision and status
+    const { createLiveView: liveOf } = await import('./live-view.js')
+    const direct = liveOf(app, async v => ({ notes: v.topic<unknown[]>('notes')?.length ?? 0, plus: await v.query<number>('notes', { plus: 10 }) }), { watchTopics: ['notes'] })
+    const first = await direct.ready()
+    expect(first.value).toEqual({ notes: 0, plus: 10 })
+    expect(first.revision.basis.state).toBe('settled')
+    expect(direct.status?.phase ?? 'ready').toBe('ready')
+    direct.close()
     const { port1, port2 } = new MessageChannel()
     let pushed: ((message: unknown) => void) | null = null
     const stop = serveLogApplication(app, port1, {
@@ -1145,7 +1153,7 @@ describe('a session served over a message port', () => {
     expect(await view.query('notes', { plus: 1 })).toBe(2)
     view.release()
     const { createLiveView } = await import('./live-view.js')
-    const live = createLiveView(remote as never, async v => ((v as unknown as { topic(name: string): unknown[] }).topic('notes')).length)
+    const live = createLiveView(remote, v => v.topic<unknown[]>('notes')?.length ?? 0)
     expect((await live.ready()).value).toBe(1)
     const next = new Promise<number>(resolve => { live.subscribe(snap => { if (snap.value === 2) resolve(snap.value) }) })
     await remote.write('notes', 'add', { text: 'second' })

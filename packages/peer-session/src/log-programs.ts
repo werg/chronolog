@@ -71,12 +71,12 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
   const builtins = Object.keys(binding.builtins).length > 0 ? binding.builtins : DEFAULT_PROGRAM_BUILTINS
   const topicBindings = (programs: ReadonlyMap<string, string> | undefined) => {
     if (programs === undefined || options.bindingOf === undefined) return undefined
-    const out: Record<string, { module: string; export: string }> = {}
+    const out: Record<string, { module: string; export: string; config?: JsonValue }> = {}
     for (const [topic, hash] of programs) {
       const b = options.bindingOf(hash)
       // A nested program resolves through this binding's import map: only same-map bindings nest
       if (b !== undefined && (b.imports === binding.imports || JSON.stringify(b.imports) === JSON.stringify(binding.imports))) {
-        out[topic] = { module: b.module, export: b.exportName }
+        out[topic] = { module: b.module, export: b.exportName, ...(b.config !== undefined ? { config: b.config as JsonValue } : {}) }
       }
     }
     return out
@@ -86,10 +86,15 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
     builtins,
     moduleSpecifier: binding.module,
     exportName: binding.exportName,
+    // The binding's signed config, deep-frozen as `ctx.config` (part of the program hash)
+    ...(binding.config !== undefined ? { config: binding.config as JsonValue } : {}),
     logId: options.logId,
     topics: topics as Readonly<Record<string, JsonValue>>,
     executionState: null,
-    publicOnly: label === 'public',
+    // The fold already hands a program only the topics its domain may read (`readableTopics`), so
+    // a public domain's programs read and query each other (`publicOnly` is the v2 private-log
+    // rule that public operations read `$*` topics alone)
+    publicOnly: false,
     cas: options.cas,
     casPartition: partitionOf(label),
     maxMemoryBytes,
@@ -120,8 +125,9 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
           operationId: ctx.commandId,
           intent: command,
           visibility: ctx.label === 'public' ? 'public' : 'encrypted',
-          updates: [{ topic: ctx.topic, input: (input ?? null) as JsonValue }],
-          updateIndex: 0,
+          // The fact's command parts and this one's place among them
+          updates: ctx.updates.map(u => ({ topic: u.topic, input: (u.input ?? null) as JsonValue })),
+          updateIndex: ctx.updateIndex,
         },
         // `ctx.effectId(slot)`: the request identity `(logId, application, scope, author, commandId)`,
         // so a retried request derives the same effect ids

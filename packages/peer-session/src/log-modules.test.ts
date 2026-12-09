@@ -148,6 +148,91 @@ describe('topics bound on-log to pinned modules', () => {
     expect(r.session.getEngine('board').getTopicState('board')).toHaveLength(1)
   }, 120_000)
 
+  it('gives a program its binding config as a deep-frozen ctx.config that every replica folds alike', async () => {
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const owner = createLogIdentity()
+    const genesis = await createLog(host, {
+      creator: owner,
+      domains: [{ domain: 'board', label: 'public', isDefaultDomain: true, topics: ['board'], order: 'arrival' }],
+    })
+    const a = await device(host, genesis, owner)
+    await a.session.bootFromHost()
+    const source = `export default {
+      reduce(state, tx, ctx) {
+        const s = Array.isArray(state) ? state : [];
+        if (s.length >= ctx.config.limits.maxItems) return { ok: false, code: 'board:full' };
+        let frozen = false;
+        try { ctx.config.limits.maxItems = 1e9 } catch { frozen = true }
+        return { ok: true, state: [...s, { text: String(tx.payload.text), label: ctx.config.label, frozen: frozen && Object.isFrozen(ctx.config.limits) }] };
+      },
+      query(state, input, ctx) { return ctx.config; },
+    };`
+    const module = `cas:sha256-${await a.cas.put(utf8(source), [], 'public')}`
+    const config = { label: 'small', limits: { maxItems: 2 } }
+    expect((await a.session.bindTopic({ domain: 'board', topic: 'board', module, initialState: [], config })).ok).toBe(true)
+    // Not JSON: refused before signing
+    await expect(a.session.bindTopic({ domain: 'board', topic: 'board', module, config: { at: new Date(0) } })).rejects.toThrow('BIND_CONFIG_INVALID')
+    await expect(a.session.bindTopic({ domain: 'board', topic: 'board', module, config: { n: Number.NaN } })).rejects.toThrow('BIND_CONFIG_INVALID')
+    expect(await a.session.query('board', 'board', null)).toEqual(config)
+    for (const text of ['one', 'two', 'three']) await a.session.authorCommand({ domain: 'board', topic: 'board', command: 'post', input: { text } })
+    expect(a.session.getEngine('board').getTopicState('board')).toEqual([
+      { text: 'one', label: 'small', frozen: true },
+      { text: 'two', label: 'small', frozen: true },
+    ])
+    await a.session.syncWithHost()
+
+    // The config is part of the program: the same module under another config is another program
+    const first = a.session.programOf('board', 'board')!
+    expect(first.binding.config).toEqual(config)
+    expect((await a.session.bindTopic({ domain: 'board', topic: 'board', module, initialState: [], config: { label: 'big', limits: { maxItems: 3 } } })).ok).toBe(true)
+    const second = a.session.programOf('board', 'board')!
+    expect(second.hash).not.toBe(first.hash)
+    await a.session.authorCommand({ domain: 'board', topic: 'board', command: 'post', input: { text: 'four' } })
+    await a.session.syncWithHost()
+    expect(a.session.getEngine('board').getTopicState('board')).toHaveLength(3)
+
+    // A replica with an empty store folds the same bindings and state
+    const b = await device(host, genesis, owner)
+    await b.session.bootFromHost()
+    await b.session.syncWithHost()
+    expect(b.session.programOf('board', 'board')!.hash).toBe(second.hash)
+    expect(b.session.getEngine('board').getTopicState('board')).toEqual(a.session.getEngine('board').getTopicState('board'))
+    expect(b.session.getEngine('board').computeStateRoot()).toBe(a.session.getEngine('board').computeStateRoot())
+  }, 120_000)
+
+  it('gives each part of a multi-part write its own tx.updateIndex and the whole tx.updates', async () => {
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const owner = createLogIdentity()
+    const genesis = await createLog(host, {
+      creator: owner,
+      domains: [{ domain: 'feed', label: 'public', isDefaultDomain: true, topics: ['feed', 'other'], order: 'arrival' }],
+    })
+    const a = await device(host, genesis, owner)
+    await a.session.bootFromHost()
+    // An event id per update: a second update of the topic in one write is a second event, not a duplicate
+    const source = `export default {
+      reduce(state, tx, ctx) {
+        const s = Array.isArray(state) ? state : [];
+        const eventId = tx.opId + ':' + tx.updateIndex;
+        if (s.some(e => e.eventId === eventId)) return { ok: false, code: 'feed:duplicate_event' };
+        return { ok: true, state: [...s, { eventId, index: tx.updateIndex, of: tx.updates.map(u => u.topic), text: tx.payload.text, effect: ctx.effectId('event:' + tx.updateIndex) }] };
+      },
+    };`
+    const module = `cas:sha256-${await a.cas.put(utf8(source), [], 'public')}`
+    for (const topic of ['feed', 'other']) expect((await a.session.bindTopic({ domain: 'feed', topic, module, initialState: [] })).ok).toBe(true)
+    const res = await a.session.authorCommand({
+      domain: 'feed', topic: 'feed', command: 'post', input: { text: 'first' },
+      more: [{ topic: 'other', command: 'post', input: { text: 'aside' } }, { topic: 'feed', command: 'post', input: { text: 'second' } }],
+    })
+    expect(res.provisionalOutcome?.status).toBe('accepted')
+    await a.session.syncWithHost()
+    const feed = a.session.getEngine('feed').getTopicState('feed') as { index: number; of: string[]; text: string; effect: string }[]
+    expect(feed.map(e => [e.index, e.text])).toEqual([[0, 'first'], [2, 'second']])
+    expect(feed[0]!.of).toEqual(['feed', 'other', 'feed'])
+    expect(feed[0]!.effect).not.toBe(feed[1]!.effect)
+    expect((a.session.getEngine('feed').getTopicState('other') as { index: number }[]).map(e => e.index)).toEqual([1])
+  }, 120_000)
+
   it('keeps offline writes across a reload and delivers them when back online', async () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity()

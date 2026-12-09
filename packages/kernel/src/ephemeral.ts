@@ -206,6 +206,7 @@ export class EphemeralTopicEngine {
     const results: EphemeralApplyResult[] = []
     const readableDurable = params.durableTopics ?? {}
 
+    const commands = fact.parts.flatMap(p => p.kind === 'command' ? [{ topic: p.topic, command: p.command, input: p.input, part: p }] : [])
     for (const part of fact.parts) {
       if (part.kind !== 'command') continue
       const rt = this.#topics.get(part.topic)
@@ -256,6 +257,8 @@ export class EphemeralTopicEngine {
         factId,
         intentId,
         commandId: fact.commandId ?? intentId,
+        updates: commands,
+        updateIndex: commands.findIndex(u => u.part === part),
         effectiveTimeMs: fact.authorTime ?? nowMs,
         settled: false,
         meter,
