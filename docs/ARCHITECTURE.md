@@ -276,7 +276,8 @@ On `privateLog: true`, the control topics (`$reducers`, `$admission`, `$seals`, 
 
 ### Snapshots, views and signals
 
-- **Snapshots:** a replica can stage a materialized snapshot while independently replaying its original facts. The candidate must match that replay before supplying verified reads or permissions. Explicit provisional UI views may present application data using verified code and controls. See the [CRDT contract](CRDT_CONTRACT.md).
+- **Page-log checkpoints:** a page-log reader starts each domain from the newest checkpoint an owner or admin claimed. It verifies the checkpoint against the sequencer's statement and the signed authority root, and folds only the facts after it. Replay from the genesis is opt-in (CRDT contract §4, "Page-log checkpoints").
+- **Kernel snapshots (`TopicKernel`):** a replica can stage a materialized snapshot while independently replaying its original facts. The candidate must match that replay before supplying verified reads or permissions. Explicit provisional UI views may present application data using verified code and controls. See the [CRDT contract](CRDT_CONTRACT.md).
 - **Reactive views:** `createLiveView` (coherent snapshots with topic and SQL-table invalidation), `forwardSessionEvents` (explicit retractions on suffix rewind) and `createViewStore` (local drafts).
 - **Signals:** `@chronolog/signals` is a signed, bounded, ephemeral live lane governed by the `$admission` signal rules.
 

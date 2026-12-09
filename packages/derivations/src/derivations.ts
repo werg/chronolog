@@ -527,6 +527,12 @@ export interface LadderCheckpoint {
   readonly height: number
   readonly stateRoot: string
   readonly claim: SignedFact
+  /**
+   * Where the state is: the bundle's content roots on the log (its parts, in order; the service
+   * retains them while the checkpoint is on the ladder) and their references as the claimer's
+   * content API returned them (a private part's reference carries what a reader needs to open it).
+   */
+  readonly bundle?: { readonly roots: readonly string[]; readonly refs: readonly unknown[] }
 }
 
 /**
