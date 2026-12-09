@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { utf8 } from '@chronolog/canonical'
 import { casRef, ContentAddressedStore, parseCasRef, putDerivationNode } from '@chronolog/records'
+import type { DerivationRunner } from '@chronolog/materializer'
 import { deferred } from './content-test-fixture.js'
 import { openApplicationDevice } from './device.js'
 import { createApplicationSession } from './runtime.js'
@@ -51,23 +52,24 @@ describe('session content publication ownership', () => {
     expect(reopened.topic('retained')).toBe('after-gc')
   })
 
-  it('holds a running derivation, publishes exact memo roots, and releases unrelated intermediate nodes', async () => {
+  it.each(['wasi-cas-v1', 'wasi-proc-v1'] as const)('holds a running %s derivation, publishes exact memo roots, and releases intermediate nodes', async profile => {
     const fixture = await sessionFixture({ count: 1, privateLog: false })
     const session = await fixture.open(0); cleanup.push(() => session.close())
     const builder = await session.cas.put(utf8('test WASI runner identity'), [], 'public')
     const drv = await putDerivationNode(session.cas, {
-      format: 'chronolog-drv/v2', profile: 'wasi-cas-v1', fn: casRef(builder), inputs: [], params: {}, verifiable: true,
+      format: 'chronolog-drv/v2', profile, fn: casRef(builder), inputs: [], params: {}, verifiable: true,
       limits: { maxMemoryBytes: 1024 * 1024, maxFuel: 1000 },
     }, 'public')
     const entered = deferred<void>(), resume = deferred<void>()
     let intermediate = '', output = ''
-    const evaluating = session.evaluateDerivation(drv.ref, { wasiRunners: { '*': async (_drv, _inputs, cas, partition) => {
+    const runner: DerivationRunner = async (_drv, _inputs, cas, partition) => {
       intermediate = await cas.put(utf8('unreferenced scratch data'), [], partition)
       const leaf = await cas.put(utf8('retained output leaf'), [], partition)
       output = await cas.put(utf8('retained output root'), [leaf], partition)
       entered.resolve(); await resume.promise
       return casRef(output)
-    } } })
+    }
+    const evaluating = session.evaluateDerivation(drv.ref, { runners: { [profile]: { '*': runner } } })
     await entered.promise
     const collector = new ContentAddressedStore({ store: fixture.stores[0]! })
     try {
@@ -82,11 +84,12 @@ describe('session content publication ownership', () => {
     expect(await collector.get(intermediate, 'public')).toBeNull()
     expect(await collector.get(output, 'public')).not.toBeNull()
     const reopened = await fixture.open(0); cleanup.push(() => reopened.close())
-    await expect(reopened.evaluateDerivation(drv.ref)).rejects.toThrow('DERIVATION_WASI_RUNNER_MISSING')
-    const replayed = await reopened.evaluateDerivation(drv.ref, { wasiRunners: { '*': async (_drv, _inputs, cas, partition) => {
+    await expect(reopened.evaluateDerivation(drv.ref)).rejects.toThrow(`DERIVATION_RUNNER_MISSING:${profile}`)
+    const replayRunner: DerivationRunner = async (_drv, _inputs, cas, partition) => {
       const leaf = await cas.put(utf8('retained output leaf'), [], partition)
       return casRef(await cas.put(utf8('retained output root'), [leaf], partition))
-    } } })
+    }
+    const replayed = await reopened.evaluateDerivation(drv.ref, { runners: { [profile]: { '*': replayRunner } } })
     expect(replayed.fromCache).toBe(false)
     expect(replayed.outputRef).toBe(result.outputRef)
   })

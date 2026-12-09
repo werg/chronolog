@@ -9,7 +9,7 @@ import {
 } from '@chronolog/canonical'
 import { computeCasHash, type CasPartition, type ContentAddressedStore } from './cas.js'
 import { CasMissingNodeError } from './cas-map.js'
-import { derivationNodeShapeError } from './derivation-shape.js'
+import { derivationNodeShapeError, type DERIVATION_PROFILES } from './derivation-shape.js'
 
 const HEX32 = /^[0-9a-f]{64}$/u
 const CAS_REF_RE = /^cas:sha256-([0-9a-f]{64})$/u
@@ -57,7 +57,7 @@ export interface ChronologPackageNode {
  * How a derivation's `fn` is evaluated. `external` records a build made by a tool Chronolog cannot
  * pin or re-run (e.g. a host bundler); such a node is always `verifiable: false`.
  */
-export type DerivationProfile = 'quickjs-inline' | 'wasi-cas-v1' | 'chronolog-replay-v1' | 'external'
+export type DerivationProfile = typeof DERIVATION_PROFILES[number]
 
 /** A public input: a plain CAS reference (a link of the node). */
 export interface DerivationPublicInput {
@@ -111,12 +111,10 @@ export function isSaltedDerivationInput(input: DerivationInput): input is Deriva
 
 /** Named public input refs. Throws `DRV_INPUT_SALTED:<name>` when a salted input would be needed. */
 export function derivationInputRefs(drv: ChronologDerivationNode): Readonly<Record<string, string>> {
-  const out: Record<string, string> = {}
-  for (const input of drv.inputs) {
+  return Object.fromEntries(drv.inputs.map(input => {
     if (isSaltedDerivationInput(input)) throw new Error(`DRV_INPUT_SALTED:${input.name}`)
-    out[input.name] = input.ref
-  }
-  return out
+    return [input.name, input.ref]
+  }))
 }
 
 /** One public input's ref, or undefined when absent (throws when it is salted). */
@@ -240,12 +238,10 @@ function cborToUnknown(value: CborValue): unknown {
       if (!Number.isFinite(n)) throw new Error('CAS_OBJECT_NON_FINITE_NUMBER')
       return n
     }
-    const out: Record<string, unknown> = {}
-    for (const [k, v] of value as ReadonlyMap<CborMapKey, CborValue>) {
+    return Object.fromEntries([...value as ReadonlyMap<CborMapKey, CborValue>].map(([k, v]) => {
       if (typeof k !== 'string') throw new Error('CAS_OBJECT_KEY_INVALID')
-      out[k] = cborToUnknown(v)
-    }
-    return out
+      return [k, cborToUnknown(v)]
+    }))
   }
   throw new Error('CAS_OBJECT_UNSUPPORTED_CBOR')
 }
@@ -363,13 +359,18 @@ export async function statBlobDag(
   return { hash: rootHash, bytes: node.bytes.byteLength, chunked: false }
 }
 
-/** Read the full bytes of a leaf or chunked chronolog-blob/v1 DAG from CAS. */
+/**
+ * Read the full bytes of a leaf or chunked chronolog-blob/v1 DAG from CAS.
+ * `canonical: true` requires a finite `maxBytes` and validates the exact bounded tree topology
+ * and explicit links produced by `putBlobDag`. Use it for untrusted computation inputs.
+ */
 export async function readBlobDag(
   cas: ContentAddressedStore,
   rootHash: string,
   partition: CasPartition | 'any' = 'any',
-  options: { readonly maxBytes?: number } = {},
+  options: { readonly maxBytes?: number; readonly canonical?: boolean } = {},
 ): Promise<Uint8Array | null> {
+  if (options.canonical === true) return readCanonicalBlobDag(cas, rootHash, partition, options.maxBytes)
   const root = await cas.get(rootHash, partition)
   if (root === null) return null
   const tree = tryDecodeBlobTreeNode(root.bytes, root.links)
@@ -402,6 +403,71 @@ export async function readBlobDag(
     await walk(child.hash)
   }
   if (offset !== out.byteLength) throw new Error('CAS_BLOB_INCOMPLETE')
+  return out
+}
+
+/**
+ * Strict reads have O(payload bytes) work even when a malicious DAG repeats an interior node.
+ * Depth comes from the root's bounded byte length, never from attacker-chosen nesting. A raw
+ * linkless leaf is also accepted, including larger code blobs stored without chunking.
+ */
+async function readCanonicalBlobDag(
+  cas: ContentAddressedStore,
+  rootHash: string,
+  partition: CasPartition | 'any',
+  maxBytes: number | undefined,
+): Promise<Uint8Array | null> {
+  if (typeof maxBytes !== 'number' || !Number.isSafeInteger(maxBytes) || maxBytes < 0) throw new Error('CAS_BLOB_READ_LIMIT_REQUIRED')
+  if (!HEX32.test(rootHash)) throw new Error('CAS_BLOB_CANONICAL_INVALID')
+  const root = await cas.get(rootHash, partition)
+  if (root === null) return null
+  if (root.links.length === 0) {
+    if (root.bytes.byteLength > maxBytes) throw new Error('CAS_BLOB_READ_LIMIT_EXCEEDED')
+    return root.bytes
+  }
+  const branch = (node: { readonly bytes: Uint8Array; readonly links: readonly string[] }): BlobTreeNode => {
+    // A canonical 64-child node is under 5 KiB, even with safe-integer byte counts. Check
+    // before CBOR decoding so a false zero-byte claim cannot hide unbounded metadata work.
+    if (node.bytes.byteLength > 8192 || node.links.length === 0 || node.links.length > CAS_BLOB_FANOUT) {
+      throw new Error('CAS_BLOB_CANONICAL_INVALID')
+    }
+    const tree = tryDecodeBlobTreeNode(node.bytes, node.links)
+    if (tree === null || !Number.isSafeInteger(tree.bytes) || tree.bytes <= 0 ||
+        tree.children.length > CAS_BLOB_FANOUT || tree.children.some(child => !Number.isSafeInteger(child.bytes) || child.bytes <= 0)) {
+      throw new Error('CAS_BLOB_CANONICAL_INVALID')
+    }
+    const encoded = encodeBlobTreeNode(tree)
+    if (!equalBytes(node.bytes, encoded.bytes) || node.links.length !== encoded.links.length ||
+        node.links.some((link, index) => link !== encoded.links[index])) throw new Error('CAS_BLOB_CANONICAL_INVALID')
+    return tree
+  }
+  const tree = branch(root)
+  if (tree.bytes > maxBytes) throw new Error('CAS_BLOB_READ_LIMIT_EXCEEDED')
+  const depth = blobDagHeight(tree.bytes)
+  if (depth === 0) throw new Error('CAS_BLOB_CANONICAL_INVALID')
+  const out = new Uint8Array(tree.bytes)
+  let offset = 0
+  const walk = async (nodeHash: string, expectedBytes: number, height: number, loaded?: typeof root): Promise<void> => {
+    const node = loaded ?? await cas.get(nodeHash, partition)
+    if (node === null) throw new CasMissingNodeError(nodeHash, partition)
+    if (height === 0) {
+      if (node.links.length !== 0 || node.bytes.byteLength !== expectedBytes) throw new Error('CAS_BLOB_CANONICAL_INVALID')
+      out.set(node.bytes, offset)
+      offset += expectedBytes
+      return
+    }
+    const current = loaded === root ? tree : branch(node)
+    const capacity = CAS_BLOB_CHUNK_BYTES * CAS_BLOB_FANOUT ** (height - 1)
+    const childCount = Math.ceil(expectedBytes / capacity)
+    if (current.bytes !== expectedBytes || current.children.length !== childCount) throw new Error('CAS_BLOB_CANONICAL_INVALID')
+    for (let index = 0; index < childCount; index++) {
+      const child = current.children[index]!
+      const size = Math.min(capacity, expectedBytes - index * capacity)
+      if (child.bytes !== size) throw new Error('CAS_BLOB_CANONICAL_INVALID')
+      await walk(child.hash, size, height - 1)
+    }
+  }
+  await walk(rootHash, tree.bytes, depth, root)
   return out
 }
 
@@ -909,11 +975,10 @@ export function decodeTreeNode(rawBytes: Uint8Array): ChronologTreeNode {
   }
   const rawEntries = map.get('entries')
   if (!(rawEntries instanceof Map)) throw new Error('TREE_NODE_INVALID')
-  const entries: Record<string, string> = {}
-  for (const [k, v] of rawEntries as ReadonlyMap<CborMapKey, CborValue>) {
+  const entries = Object.fromEntries([...rawEntries as ReadonlyMap<CborMapKey, CborValue>].map(([k, v]) => {
     if (typeof k !== 'string' || typeof v !== 'string') throw new Error('TREE_ENTRY_INVALID')
-    entries[normalizePosixPath(k)] = casRef(parseCasRef(v))
-  }
+    return [normalizePosixPath(k), casRef(parseCasRef(v))]
+  }))
   return { format: 'chronolog-tree/v1', entries }
 }
 
@@ -922,15 +987,15 @@ export async function putTreeDag(
   files: Readonly<Record<string, string | Uint8Array>>,
   partition: CasPartition = 'public',
 ): Promise<{ readonly hash: string; readonly ref: string; readonly tree: ChronologTreeNode }> {
-  const entries: Record<string, string> = {}
+  const entries: Array<readonly [string, string]> = []
   const enc = new TextEncoder()
   for (const [rawPath, content] of Object.entries(files).sort(compareEntryKeys)) {
     const path = normalizePosixPath(rawPath)
     const bytes = typeof content === 'string' ? enc.encode(content) : content
     const stored = await putBlobDag(cas, bytes, partition)
-    entries[path] = casRef(stored.hash)
+    entries.push([path, casRef(stored.hash)])
   }
-  const tree: ChronologTreeNode = { format: 'chronolog-tree/v1', entries }
+  const tree: ChronologTreeNode = { format: 'chronolog-tree/v1', entries: Object.fromEntries(entries) }
   const encoded = encodeTreeNode(tree)
   const hash = await cas.put(encoded.bytes, encoded.links, partition)
   return { hash, ref: casRef(hash), tree }
@@ -996,7 +1061,8 @@ export function encodeDerivationNode(drv: ChronologDerivationNode): {
   return { bytes: encodeCanonicalCbor(map), links: [...linkSet].sort() }
 }
 
-export function decodeDerivationNode(rawBytes: Uint8Array): ChronologDerivationNode {
+/** Decode canonical metadata; when supplied, verify its exact explicit dependency links too. */
+export function decodeDerivationNode(rawBytes: Uint8Array, links?: readonly string[]): ChronologDerivationNode {
   const decoded = assertCanonicalCbor(rawBytes, DEFAULT_DECODE_LIMITS)
   if (!(decoded instanceof Map)) throw new Error('DRV_NODE_INVALID')
   const map = decoded as ReadonlyMap<CborMapKey, CborValue>
@@ -1052,7 +1118,11 @@ export function decodeDerivationNode(rawBytes: Uint8Array): ChronologDerivationN
     },
     verifiable,
   })
-  if (!equalBytes(encodeDerivationNode(node).bytes, rawBytes)) throw new Error('DRV_NODE_NONCANONICAL')
+  const encoded = encodeDerivationNode(node)
+  if (!equalBytes(encoded.bytes, rawBytes)) throw new Error('DRV_NODE_NONCANONICAL')
+  if (links !== undefined && (links.length !== encoded.links.length || links.some((link, index) => link !== encoded.links[index]))) {
+    throw new Error('DRV_NODE_LINKS_INVALID')
+  }
   return node
 }
 

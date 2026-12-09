@@ -1,0 +1,178 @@
+import { utf8 } from '@chronolog/canonical'
+import { QuickJsSandbox } from '@chronolog/materializer'
+import { computeCasHash, ContentAddressedStore, encodeCasNode, MemoryBytesStore } from '@chronolog/records'
+import { describe, expect, it, vi } from 'vitest'
+import { fetchBoundedContent, type ContentFetchLimits } from './content-fetch.js'
+import { createLog, createLogIdentity, LogService, LogSession } from './log-session.js'
+
+const fresh = () => new ContentAddressedStore({ store: new MemoryBytesStore(), maxCacheBytes: 1 })
+const limits = (overrides: Partial<ContentFetchLimits> = {}): ContentFetchLimits => ({
+  maxRoots: 4, maxNodes: 16, maxBytes: 4096, maxEdges: 32, ...overrides,
+})
+
+async function graph() {
+  const cas = fresh()
+  const left = await cas.put(utf8('left leaf'), [], 'public')
+  const right = await cas.put(utf8('right leaf'), [], 'public')
+  const root = await cas.put(utf8('root'), [left, right], 'public')
+  const encoded = new Map<string, Uint8Array>()
+  for (const hash of [root, left, right]) encoded.set(hash, (await cas.getRaw(hash, 'public'))!)
+  const fetch = vi.fn(async (hashes: readonly string[]) => ({
+    nodes: hashes.filter(hash => encoded.has(hash)).map(hash => ({ hash, encoded: encoded.get(hash)!, partition: 'public' as const })),
+    absent: hashes.filter(hash => !encoded.has(hash)),
+  }))
+  return { cas, root, left, right, encoded, fetch, bytes: [...encoded.values()].reduce((sum, bytes) => sum + bytes.length, 0) }
+}
+
+describe('bounded public content retrieval', () => {
+  it('hydrates a partial cached graph through the real session API without changing legacy behavior', async () => {
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const identity = createLogIdentity()
+    const genesis = await createLog(host, {
+      creator: identity,
+      domains: [{ domain: 'files', label: 'public', isDefaultDomain: true, topics: ['files'], order: 'arrival' }],
+    })
+    const source = await graph()
+    const publisher = new LogSession({
+      logId: genesis.logId, identity, host, domains: genesis.domains,
+      modules: { cas: source.cas, sandbox: new QuickJsSandbox() },
+    })
+    await publisher.bootFromHost()
+    await publisher.publishContent([source.root])
+    const cas = fresh()
+    await cas.putRaw(source.root, source.encoded.get(source.root)!, 'public')
+    const reader = new LogSession({
+      logId: genesis.logId, identity, host, domains: genesis.domains,
+      modules: { cas, sandbox: new QuickJsSandbox() },
+    })
+    expect(await reader.fetchContent([source.root])).toBe(0)
+    expect(await cas.get(source.left, 'public')).toBeNull()
+    expect(await reader.fetchContent([source.root], limits({ maxRoots: 1, maxNodes: 3, maxBytes: source.bytes, maxEdges: 2 }))).toBe(2)
+    expect(await cas.getRaw(source.left, 'public')).toEqual(source.encoded.get(source.left))
+    expect(await reader.fetchContent([source.root], limits({ maxRoots: 1, maxNodes: 3, maxBytes: source.bytes, maxEdges: 2 }))).toBe(0)
+    // Cached data consumes the same closure budget as a cold transfer.
+    await expect(reader.fetchContent([source.root], limits({ maxBytes: source.bytes - 1 })))
+      .rejects.toThrow('CONTENT_FETCH_LIMIT_EXCEEDED:bytes')
+  })
+
+  it('rejects root, discovered-node and edge overflows before following or storing the offending batch', async () => {
+    const source = await graph()
+    const cases: readonly [Partial<ContentFetchLimits>, string, number][] = [
+      [{ maxRoots: 0 }, 'roots', 0],
+      [{ maxNodes: 2 }, 'nodes', 1],
+      [{ maxEdges: 1 }, 'edges', 1],
+    ]
+    for (const [bound, code, calls] of cases) {
+      const cas = fresh()
+      source.fetch.mockClear()
+      await expect(fetchBoundedContent(cas, [source.root], limits(bound), source.fetch))
+        .rejects.toThrow(`CONTENT_FETCH_LIMIT_EXCEEDED:${code}`)
+      expect(source.fetch).toHaveBeenCalledTimes(calls)
+      expect(await cas.get(source.root, 'public')).toBeNull()
+      expect(await cas.get(source.left, 'public')).toBeNull()
+    }
+  })
+
+  it('checks a whole response before storing any row, and resumes a valid prefix on a later attempt', async () => {
+    const source = await graph()
+    const cas = fresh()
+    await expect(fetchBoundedContent(cas, [source.root], limits({ maxBytes: source.bytes - 1 }), source.fetch))
+      .rejects.toThrow('CONTENT_FETCH_LIMIT_EXCEEDED:bytes')
+    // The small root was a prior admitted response; neither leaf from the oversized next
+    // response is stored, even though its first row would fit independently.
+    expect(await cas.get(source.root, 'public')).not.toBeNull()
+    expect(await cas.get(source.left, 'public')).toBeNull()
+    expect(await cas.get(source.right, 'public')).toBeNull()
+    expect(await fetchBoundedContent(cas, [source.root], limits({ maxBytes: source.bytes }), source.fetch)).toBe(2)
+  })
+
+  it('handles byte-capped host replies and counts shared children once', async () => {
+    const source = await graph()
+    const other = await source.cas.put(utf8('another root'), [source.left], 'public')
+    source.encoded.set(other, (await source.cas.getRaw(other, 'public'))!)
+    const fetch = vi.fn(async (hashes: readonly string[]) => ({
+      nodes: [{ hash: hashes[0]!, encoded: source.encoded.get(hashes[0]!)!, partition: 'public' as const }], absent: [],
+    }))
+    const bytes = [...source.encoded.values()].reduce((sum, value) => sum + value.length, 0)
+    expect(await fetchBoundedContent(fresh(), [source.root, other], limits({ maxRoots: 2, maxNodes: 4, maxBytes: bytes, maxEdges: 3 }), fetch)).toBe(4)
+    expect(fetch).toHaveBeenCalledTimes(4)
+  })
+
+  it('keeps every requested node across queue compaction under minimal host progress', async () => {
+    const encoded = new Map(Array.from({ length: 64 }, (_, index) => {
+      const bytes = utf8(`bounded leaf ${index}`)
+      return [computeCasHash(bytes, []), encodeCasNode(bytes, [])] as const
+    }))
+    const cas = fresh()
+    const fetch = vi.fn(async (hashes: readonly string[]) => ({
+      nodes: [{ hash: hashes.at(-1)!, encoded: encoded.get(hashes.at(-1)!)!, partition: 'public' as const }], absent: [],
+    }))
+    expect(await fetchBoundedContent(cas, [...encoded.keys()], {
+      maxRoots: 64, maxNodes: 64, maxEdges: 0,
+      maxBytes: [...encoded.values()].reduce((sum, bytes) => sum + bytes.length, 0),
+    }, fetch)).toBe(64)
+    expect(fetch).toHaveBeenCalledTimes(64)
+    for (const [hash, bytes] of encoded) expect(await cas.getRaw(hash, 'public')).toEqual(bytes)
+  })
+
+  it('rejects unsolicited, duplicate, private, mismatched and no-progress responses without persistence', async () => {
+    const source = await graph()
+    const row = { hash: source.left, encoded: source.encoded.get(source.left)!, partition: 'public' as const }
+    const cases = [
+      { response: { nodes: [{ ...row, hash: source.right }], absent: [] }, error: 'CONTENT_FETCH_NODE_INVALID', roots: [source.right] },
+      { response: { nodes: [{ ...row, hash: source.root }], absent: [] }, error: 'CONTENT_FETCH_RESPONSE_INVALID', roots: [source.left] },
+      { response: { nodes: [row, row], absent: [] }, error: 'CONTENT_FETCH_RESPONSE_INVALID', roots: [source.left, source.right] },
+      { response: { nodes: [{ ...row, partition: 'private' as const }], absent: [] }, error: 'CONTENT_FETCH_RESPONSE_INVALID', roots: [source.left] },
+      { response: { nodes: [], absent: [] }, error: 'CONTENT_FETCH_NO_PROGRESS', roots: [source.left] },
+    ]
+    for (const { response, error, roots } of cases) {
+      const cas = fresh()
+      const fetch = vi.fn(async () => response)
+      await expect(fetchBoundedContent(cas, roots, limits(), fetch)).rejects.toThrow(error)
+      expect(fetch).toHaveBeenCalledTimes(1)
+      for (const hash of [source.root, source.left, source.right]) expect(await cas.get(hash, 'public')).toBeNull()
+    }
+  })
+
+  it('does not use private cache entries as public content and fails closed offline', async () => {
+    const source = await graph()
+    const cas = fresh()
+    await cas.putRaw(source.left, source.encoded.get(source.left)!, 'private')
+    await expect(fetchBoundedContent(cas, [source.left], limits())).rejects.toThrow(`CONTENT_MISSING:${source.left}`)
+    expect(await cas.get(source.left, 'public')).toBeNull()
+    expect(await fetchBoundedContent(cas, [source.left], limits(), source.fetch)).toBe(1)
+    expect(await cas.getRaw(source.left, 'public')).toEqual(source.encoded.get(source.left))
+  })
+
+  it('validates resident graphs through an offline LogSession and refuses missing descendants', async () => {
+    const source = await graph()
+    const identity = createLogIdentity()
+    const session = (cas: ContentAddressedStore) => new LogSession({
+      logId: 'offline-content', identity,
+      domains: [{ domain: 'files', label: 'public', isDefaultDomain: true, topics: ['files'], order: 'arrival' }],
+      modules: { cas, sandbox: new QuickJsSandbox() },
+    })
+    const complete = session(source.cas)
+    expect(complete.host).toBeNull()
+    expect(await complete.fetchContent([source.root], limits())).toBe(0)
+    const partial = fresh()
+    await partial.putRaw(source.root, source.encoded.get(source.root)!, 'public')
+    await expect(session(partial).fetchContent([source.root], limits())).rejects.toThrow('CONTENT_MISSING:')
+  })
+
+  it('captures immutable limits and roots before awaiting an untrusted source', async () => {
+    const source = await graph()
+    const cas = fresh()
+    const bound = { ...limits({ maxBytes: source.encoded.get(source.root)!.length }) }
+    const roots = [source.root]
+    const fetch = async (hashes: readonly string[]) => {
+      bound.maxBytes = Number.MAX_SAFE_INTEGER
+      roots.push(source.left)
+      return source.fetch(hashes)
+    }
+    await expect(fetchBoundedContent(cas, roots, bound, fetch)).rejects.toThrow('CONTENT_FETCH_LIMIT_EXCEEDED:bytes')
+    expect(await cas.get(source.left, 'public')).toBeNull()
+    await expect(fetchBoundedContent(cas, [], limits({ maxBytes: Infinity }), source.fetch)).rejects.toThrow('CONTENT_FETCH_LIMITS_INVALID')
+    expect(await fetchBoundedContent(cas, [], limits({ maxRoots: 0, maxNodes: 0, maxBytes: 0, maxEdges: 0 }))).toBe(0)
+  })
+})

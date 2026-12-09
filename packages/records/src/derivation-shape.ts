@@ -3,7 +3,7 @@
  * (`assertValidDerivationNode`) and the in-consensus reader bundled into `chronolog/builders` and
  * `chronolog/publications` (`std/programs/shared/drv-node.mjs`) validate identically.
  */
-export const DERIVATION_PROFILES: readonly string[] = Object.freeze(['quickjs-inline', 'wasi-cas-v1', 'chronolog-replay-v1', 'external'])
+export const DERIVATION_PROFILES = Object.freeze(['quickjs-inline', 'wasi-cas-v1', 'wasi-proc-v1', 'chronolog-replay-v1', 'external'] as const)
 export const MAX_DERIVATION_INPUTS = 256
 const CAS_REF = /^cas:sha256-[0-9a-f]{64}$/u
 const HASH = /^[0-9a-f]{64}$/u
@@ -20,7 +20,7 @@ const isRecord = (value: unknown): value is Readonly<Record<string, unknown>> =>
  */
 export function derivationNodeShapeError(node: unknown): string | null {
   if (!isRecord(node) || node.format !== 'chronolog-drv/v2') return 'DRV_FORMAT_INVALID'
-  if (typeof node.profile !== 'string' || !DERIVATION_PROFILES.includes(node.profile)) return `DRV_PROFILE_INVALID:${String(node.profile)}`
+  if (typeof node.profile !== 'string' || !(DERIVATION_PROFILES as readonly string[]).includes(node.profile)) return `DRV_PROFILE_INVALID:${String(node.profile)}`
   if (typeof node.fn !== 'string' || !CAS_REF.test(node.fn)) return `CAS_REF_INVALID:${String(node.fn)}`
   const inputs = node.inputs
   if (!Array.isArray(inputs) || inputs.length > MAX_DERIVATION_INPUTS) return 'DRV_INPUTS_INVALID'

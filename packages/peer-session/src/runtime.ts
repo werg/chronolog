@@ -1,6 +1,6 @@
 import type { CasMirrorClient } from './cas-mirror.js'
 import type { LogGenesis } from '@chronolog/protocol'
-import type { KernelTraceEvent, QuickJsSandboxOptions, WasiDerivationRunner } from '@chronolog/materializer'
+import type { DerivationRunnerRegistry, KernelTraceEvent, QuickJsSandboxOptions, WasiDerivationRunner } from '@chronolog/materializer'
 import { claimApplicationDevice, type ApplicationDevice } from './device.js'
 import type { ApplicationDefinition } from './definition.js'
 import { ApplicationSession, type SessionCasNode } from './session.js'
@@ -59,7 +59,9 @@ export interface CreateApplicationSessionOptions<D extends ApplicationDefinition
   readonly autoGc?: false | { readonly afterBytes?: number }
   /** Optional read-only untrusted HTTP CAS mirror URLs (GET <mirror>/cas/sha256-<hex>). */
   readonly casMirrors?: readonly (string | CasMirrorClient)[]
-  /** Optional WASI runners for independent evaluation of `wasi-cas-v1` computations. */
+  /** Deterministic runners scoped by execution profile and pinned function reference. */
+  readonly verificationRunners?: DerivationRunnerRegistry
+  /** Existing wasi-cas-v1 registrations; prefer the profile-scoped `verificationRunners`. */
   readonly verificationWasiRunners?: Readonly<Record<string, WasiDerivationRunner>>
   /** Override this client's SemVer used for advisory `$admission.minClientVersion` checks (defaults to `CHRONOLOG_VERSION`). */
   readonly clientVersion?: string

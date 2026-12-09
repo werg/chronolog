@@ -81,11 +81,11 @@ export async function saltedInputMatches(input: DerivationSaltedInput, ref: stri
 
 /** Every input's ref by name, opening salted inputs with `keys`. */
 export async function resolveDerivationInputs(drv: ChronologDerivationNode, keys?: DerivationSaltKeys): Promise<Readonly<Record<string, string>>> {
-  const out: Record<string, string> = {}
+  const entries: Array<readonly [string, string]> = []
   for (const input of drv.inputs) {
-    out[input.name] = isSaltedDerivationInput(input) ? await openSaltedDerivationInput(input, keys) : input.ref
+    entries.push([input.name, isSaltedDerivationInput(input) ? await openSaltedDerivationInput(input, keys) : input.ref])
   }
-  return out
+  return Object.fromEntries(entries)
 }
 
 /** Input spec for `buildDerivationNode`: public, or private (salted under the given group key). */

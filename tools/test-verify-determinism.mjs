@@ -4,12 +4,17 @@
  *   1. `chronolog-prop-qjs` over `quickjs-inline`
  *   2. Bounded `tla-ts`, including the ownership-fence model (OwnershipFences)
  *   3. Production application replay, request conflicts and stable command effect identities
+ *   4. WASI process derivation with logical time, intent-seeded randomness and page commits
+ *   5. Experimental automatic Wasm continuations, with fresh instances and renewable quanta
+ *   6. Source-pinned native admission with constructor accounting and live vector restoration
+ *   7. Shared machine work accounting with persistent task scheduling slices
  *
  * Runs the EXACT same verification workload across:
  *   - Two independent Node subprocesses
  *   - Real Chromium via Playwright (when installed in node_modules/.pnpm)
  *
- * Fails unless EVERY host produces byte-identical `drvRef` and `outputRef` CAS hashes.
+ * Fails unless EVERY host produces identical verification hashes, application observations,
+ * and experimental continuation checkpoint/memory/global-image hashes.
  */
 import { execFileSync } from 'node:child_process'
 import console from 'node:console'
@@ -25,16 +30,195 @@ const here = dirname(fileURLToPath(import.meta.url))
 const root = resolve(here, '..')
 const { values } = parseArgs({ options: { 'chromium-executable': { type: 'string' }, 'require-browser': { type: 'boolean', default: false } } })
 
+// Compile offline once. Every host then executes identical transformed bytes; Binaryen is
+// never bundled into the browser/runtime. Compiler repeatability has a separate unit test.
+const CONTINUATION_WAT = `(module
+  (type $step (func (param i32) (result i32)))
+  (memory (export "memory") 1 2)
+  (global $wide (mut i64) (i64.const 9007199254740993))
+  (table 1 1 funcref) (elem (i32.const 0) $step)
+  (func $step (type $step) (param $x i32) (result i32)
+    (global.set $wide (i64.add (global.get $wide) (i64.const 1)))
+    (i32.add (local.get $x) (i32.const 7)))
+  (func (export "run") (param $n i32) (result i64)
+    (local $i i32) (local $sum i32)
+    (loop $again
+      (local.set $sum (i32.add (local.get $sum)
+        (call_indirect (type $step) (local.get $i) (i32.const 0))))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br_if $again (i32.lt_u (local.get $i) (local.get $n))))
+    (i32.store (i32.const 0) (local.get $sum))
+    (i64.store (i32.const 8) (global.get $wide))
+    (i64.add (global.get $wide) (i64.extend_i32_u (local.get $sum)))))`
+const NATIVE_WAT = `(module
+  (import "env" "memory" (memory 1 1))
+  (global $counter (mut i32) (i32.const 0))
+  (func $construct (memory.fill (i32.const 16) (i32.const 91) (i32.const 64)))
+  (start $construct)
+  (func $inner (param $x i32) (result v128)
+    (global.set $counter (i32.add (global.get $counter) (i32.const 1)))
+    (i32x4.splat (i32.add (local.get $x) (i32.const 3))))
+  (func (export "run") (param $n i32) (result i32) (local $i i32) (local $sum i32) (local $bias v128)
+    (local.set $bias (v128.const i32x4 2 4 6 8))
+    (loop $again
+      (local.set $sum (i32.add (local.get $sum)
+        (i32x4.extract_lane 0 (i32x4.add (local.get $bias) (call $inner (local.get $i))))))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br_if $again (i32.lt_u (local.get $i) (local.get $n))))
+    (i32.store (i32.const 0) (global.get $counter))
+    (local.get $sum)))`
+const preparedPrograms = JSON.parse(execFileSync(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', `
+  import binaryen from 'binaryen';
+  import { bytesToHex, sha256Sync } from './packages/canonical/src/index.ts';
+  import { compileWasmContinuationPrototype } from './tools/prototypes/compile-wasm-continuation.ts';
+  import { compilePinnedNativeWasmContinuation } from './tools/prototypes/compile-native-wasm-continuation.ts';
+  const module = binaryen.parseText(${JSON.stringify(CONTINUATION_WAT)});
+  let bytes; try { bytes = module.emitBinary(); } finally { module.dispose(); }
+  const program = await compileWasmContinuationPrototype(bytes, { maxMemoryBytes: 131072, stackMemoryBytes: 65536 });
+  const nativeModule = binaryen.parseText(${JSON.stringify(NATIVE_WAT)});
+  let nativeBytes; try { nativeModule.setFeatures(binaryen.Features.All); nativeBytes = nativeModule.emitBinary(); } finally { nativeModule.dispose(); }
+  const native = compilePinnedNativeWasmContinuation(nativeBytes, {
+    expectedSourceHash: bytesToHex(sha256Sync(nativeBytes)), maxMemoryBytes: 65536,
+    stackMemoryBytes: 65536, constructorFuelLimit: 100000,
+  });
+  console.log(JSON.stringify({ continuation: { ...program, bytes: [...program.bytes] }, native: { ...native, bytes: [...native.bytes] } }));
+`], { cwd: root, encoding: 'utf8' }).trim())
+
 const PROBE_FN = `
-import { utf8 } from '@chronolog/canonical';
-import { ContentAddressedStore, MemoryBytesStore, decodeVerifyResultNode, putDerivationNode, putPackageDag, putTreeDag } from '@chronolog/records';
-import { evaluateDerivation, QuickJsSandbox, TopicKernel, verifyReducerPackage } from '@chronolog/materializer';
+import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical';
+import { casRef, ContentAddressedStore, MemoryBytesStore, decodeVerifyResultNode, putBlobDag, putDerivationNode, putPackageDag, putTreeDag } from '@chronolog/records';
+import { createWasiProcessRunner, decodeWasiProcessResultNode, evaluateDerivation, QuickJsSandbox, TopicKernel, verifyReducerPackage } from '@chronolog/materializer';
 import { DEFAULT_RUNTIME_MANIFEST, operationIdDigest } from '@chronolog/protocol';
 import { createTlaTsDerivationRunner } from './packages/verify/src/tla.ts';
+import { buildTestWasiProcWasm } from './packages/materializer/src/wasi-process-test-fixture.ts';
+import { runWasmContinuationQuantum } from './packages/materializer/src/wasm-continuation-prototype.ts';
+import { createContinuationWorkMeter } from './tools/prototypes/continuation-work.mjs';
 
 const PINNED_TLA_REF = 'cas:sha256-' + '42'.repeat(32);
 const FENCES_SPEC = ${JSON.stringify(readFileSync(join(root, 'specs/tla/OwnershipFences.tla'), 'utf8'))};
 const FENCES_CONFIG = ${JSON.stringify(readFileSync(join(root, 'specs/tla/OwnershipFences.cfg'), 'utf8'))};
+const CONTINUATION_PROGRAM = ${JSON.stringify(preparedPrograms.continuation)};
+const NATIVE_PROGRAM = ${JSON.stringify(preparedPrograms.native)};
+
+async function continuationProbe() {
+  const program = { ...CONTINUATION_PROGRAM, bytes: Uint8Array.from(CONTINUATION_PROGRAM.bytes) };
+  const hashes = [];
+  const schedule = [3, 11, 5];
+  let checkpoint;
+  for (let step = 0; step < 256; step++) {
+    const outcome = await runWasmContinuationQuantum(program, {
+      entry: 'run', args: [12], fuelPolicy: 'per-transition', maxFuel: 64,
+      quantumFuel: schedule[step % schedule.length],
+    }, checkpoint);
+    if (outcome.status === 'suspended') { checkpoint = outcome.checkpoint; hashes.push(outcome.checkpointHash); continue; }
+    if (hashes.length === 0 || outcome.cumulativeFuelUsed <= 64n || outcome.value !== 9007199254741155n) {
+      throw new Error('continuation_observation_invalid');
+    }
+    return { program: program.moduleHash, transitions: step + 1, value: String(outcome.value),
+      cumulativeFuel: String(outcome.cumulativeFuelUsed),
+      checkpoints: bytesToHex(sha256Sync(utf8(JSON.stringify(hashes)))),
+      memory: bytesToHex(sha256Sync(outcome.memory)), globals: bytesToHex(sha256Sync(outcome.globals)) };
+  }
+  throw new Error('continuation_progress_failed');
+}
+
+function nativeProbe() {
+  const program = NATIVE_PROGRAM;
+  const compiled = new WebAssembly.Module(Uint8Array.from(program.bytes));
+  const fuel = new WebAssembly.Global({ value: 'i64', mutable: true }, 100000n);
+  const depth = new WebAssembly.Global({ value: 'i32', mutable: true }, 0);
+  const digest = bytes => bytesToHex(sha256Sync(bytes));
+  const checkpoints = [], schedule = [3, 11, 5];
+  let saved;
+  for (let step = 0; step < 256; step++) {
+    // Ordinary imported memory also runs without cross-origin-isolation headers. Shared-memory
+    // aliases and one-executor scheduling have separate native/OS tests, not this browser claim.
+    const memory = new WebAssembly.Memory({ initial: 1, maximum: 1 });
+    let guest, suspended = false, boundary = -1n;
+    const poll = () => {
+      if (!guest) throw new Error('native_constructor_poll_before_registration');
+      if (guest.exports.asyncify_get_state() === 2) { guest.exports.asyncify_stop_rewind(); return; }
+      if (fuel.value > boundary) return;
+      suspended = true;
+      const stack = guest.exports[program.stackExport];
+      new Uint8Array(stack.buffer).fill(0);
+      const view = new DataView(stack.buffer);
+      view.setUint32(0, 8, true); view.setUint32(4, stack.buffer.byteLength, true);
+      guest.exports.asyncify_start_unwind(0);
+    };
+    if (saved) { fuel.value = BigInt(program.constructorFuelLimit); depth.value = 0; }
+    guest = new WebAssembly.Instance(compiled, {
+      env: { memory }, [program.fuelImport.module]: { fuel, depth, poll },
+    });
+    guest.exports[program.pollEnabledExport].value = 1;
+    const stack = guest.exports[program.stackExport];
+    if (saved) {
+      new Uint8Array(memory.buffer).set(saved.memory); new Uint8Array(stack.buffer).set(saved.stack);
+      program.globals.forEach((name, i) => { guest.exports[name].value = saved.globals[i]; });
+      fuel.value = saved.fuel; depth.value = saved.depth;
+      guest.exports.asyncify_start_rewind(0);
+    }
+    boundary = fuel.value - BigInt(schedule[step % schedule.length]);
+    const value = guest.exports.run(9);
+    if (!suspended) {
+      if (value !== 81 || depth.value !== 0 || checkpoints.length < 2) throw new Error('native_observation_invalid');
+      return { program: program.hash, transitions: step + 1, value, cumulativeFuel: String(100000n - fuel.value),
+        checkpoints: digest(utf8(JSON.stringify(checkpoints))), memory: digest(new Uint8Array(memory.buffer)),
+        globals: program.mutable.map(item => guest.exports[item.exported].value) };
+    }
+    guest.exports.asyncify_stop_unwind();
+    saved = { memory: new Uint8Array(memory.buffer).slice(), stack: new Uint8Array(stack.buffer).slice(),
+      globals: program.globals.map(name => guest.exports[name].value), fuel: fuel.value, depth: depth.value };
+    checkpoints.push([digest(saved.memory), digest(saved.stack), saved.globals, String(saved.fuel), saved.depth]);
+  }
+  throw new Error('native_progress_failed');
+}
+
+function sharedWorkProbe() {
+  const policy = { fuelPolicy: 'per-transition', maxFuel: 256, taskSliceFuel: 23, maxTasks: 2, maxCounterBytes: 8 };
+  const schedule = [7, 11, 4], snapshots = [];
+  let work = createContinuationWorkMeter(policy), transition = 0;
+  const begin = () => {
+    work.beginTransition({ quantumFuel: schedule[transition % schedule.length] });
+    work.debit({ kind: 'restore', units: 3 });
+    if (work.shouldYield()) throw new Error('restoration_spent_execution_allowance');
+  };
+  const finish = () => {
+    work.debit({ kind: 'snapshot', units: 5 });
+    work.finishTransition();
+    const snapshot = work.snapshot();
+    snapshots.push(bytesToHex(sha256Sync(utf8(JSON.stringify(snapshot)))));
+    // Reconstruct from JSON instead of preserving any object identity.
+    work = createContinuationWorkMeter(policy, JSON.parse(JSON.stringify(snapshot)));
+    transition++;
+  };
+  begin();
+  for (let i = 0; i < 48; i++) {
+    work.debit({ kind: 'kernel', units: 2 });
+    work.debit({ kind: 'user', units: 1 + i % 7, taskId: i % 2 });
+    work.debit({ kind: 'host', units: 1 });
+    if (work.task(i % 2).preemptionRequested) work.acknowledgeTaskSlice(i % 2);
+    if (work.shouldYield() && i !== 47) { finish(); begin(); }
+  }
+  finish();
+  const result = work.snapshot();
+  if (result.byKind.kernel !== '96' || result.byKind.user !== '189' || result.byKind.host !== '48' ||
+      BigInt(result.byKind.restore) !== BigInt(transition * 3) || BigInt(result.byKind.snapshot) !== BigInt(transition * 5) ||
+      result.tasks.some(task => BigInt(task.completedSlices) < 3n)) throw new Error('shared_work_observation_invalid');
+  const failing = createContinuationWorkMeter({ ...policy, maxFuel: 10 });
+  failing.beginTransition({ quantumFuel: 4 });
+  failing.debit({ kind: 'kernel', units: 4 });
+  failing.debit({ kind: 'user', units: 4, taskId: 0 });
+  const failures = [];
+  for (const action of [() => failing.debit({ kind: 'host', units: 3 }), () => failing.finishTransition(), () => failing.snapshot()]) {
+    try { action(); throw new Error('failed_work_published'); }
+    catch (error) { failures.push(String(error)); }
+  }
+  if (!failures[0].includes('HARD_FUEL') || !failures.slice(1).every(error => error.includes('FAILED_CANDIDATE'))) {
+    throw new Error('shared_work_failure_atomicity_invalid');
+  }
+  return { result, checkpoints: bytesToHex(sha256Sync(utf8(JSON.stringify(snapshots)))), failures };
+}
 
 export async function runVerifyProbe(wasmModule) {
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() });
@@ -84,6 +268,20 @@ export async function runVerifyProbe(wasmModule) {
       const node = await cas.get(result.outputHash, 'public');
       if (!node || decodeVerifyResultNode(node.bytes).verdict !== 'proved') throw new Error('model_verification_failed');
     }
+    const processCode = await putBlobDag(cas, buildTestWasiProcWasm());
+    const processFiles = await putTreeDag(cas, Object.fromEntries([['__proto__', 'ordinary file'], ['data/input.txt', 'process input']]));
+    const processDrv = await putDerivationNode(cas, {
+      format: 'chronolog-drv/v2', profile: 'wasi-proc-v1', fn: casRef(processCode.hash),
+      inputs: [{ name: 'files', ref: processFiles.ref }],
+      params: { args: ['deterministic-process'], env: { LANG: 'C' }, intentId: 'process-determinism-probe', authorTimestampMs: 1700000000000, pageRoots: [] },
+      limits: { maxMemoryBytes: 16 * 1024 * 1024, maxFuel: 1000000 }, verifiable: true,
+    });
+    const processResult = await evaluateDerivation({
+      drvRefOrHash: processDrv.ref, cas,
+      runners: { 'wasi-proc-v1': { '*': createWasiProcessRunner() } },
+    });
+    const processNode = await cas.get(processResult.outputHash, 'public');
+    if (!processNode || decodeWasiProcessResultNode(processNode.bytes).exitCode !== 0) throw new Error('process_derivation_failed');
     const genesis = {
       version: 1, privateLog: false, salt: new Uint8Array(16).fill(7),
       initialTopics: { $reducers: { runtime: { js: DEFAULT_RUNTIME_MANIFEST.js, builtins: {} }, imports: {}, topics: { app: { module: pkg.ref } } }, app: null },
@@ -101,8 +299,11 @@ export async function runVerifyProbe(wasmModule) {
     const application = { revision: computed.revision.digest, state: kernel.topic('app'),
       outcomes: computed.outcomes.map(outcome => ({ outcome: outcome.outcome, events: outcome.events.map(event => event.id) })) };
     kernel.dispose();
+    const continuation = await continuationProbe();
     return { qjsDrv: qjs.drvRef, qjsOut: qjs.outputRef, tlaDrv: tla.drvRef, tlaOut: tla.outputRef,
-      fencesDrv: fences.drvRef, fencesOut: fences.outputRef, application };
+      fencesDrv: fences.drvRef, fencesOut: fences.outputRef,
+      processDrv: processResult.drvRef, processOut: processResult.outputRef, application, continuation,
+      native: nativeProbe(), sharedWork: sharedWorkProbe() };
 
   } finally {
     sandbox.dispose();
