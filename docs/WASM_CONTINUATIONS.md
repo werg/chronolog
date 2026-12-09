@@ -1,10 +1,10 @@
 # Portable Wasm continuation experiments
 
-Three runnable experiments test the difficult execution questions behind a direct Wasm OS:
+These experiments test the difficult execution questions behind a direct Wasm OS:
 automatic suspension inside ordinary guest control flow, and suspension across a reentrant
-kernel/user module boundary, followed by a real compiled Linux module's bootstrap export. They
+kernel/user module boundary, followed by real compiled Linux bootstrap and userspace boundaries. They
 are isolated prototypes. They introduce no accepted derivation profile or public package export,
-and do not yet resume real Linux tasks or userspace syscalls.
+and each result applies only to its declared input and state inventory.
 
 The production bounded-command contract remains [WASI processes](WASI_PROCESSES.md). These
 experiments do not change its fuel-exhaustion or atomic-failure semantics.
@@ -16,7 +16,10 @@ From the repository root, with the pinned dependencies installed:
 ```sh
 corepack pnpm exec vitest run \
   packages/materializer/src/wasm-continuation-prototype.test.ts \
+  packages/materializer/src/native-wasm-continuation.test.ts \
   packages/verify/src/wasm-continuation-prototype.test.ts \
+  packages/verify/src/native-wasm-metering.test.ts \
+  packages/verify/src/wasm-metering-compatibility.test.ts \
   packages/verify/src/cross-module-continuation.test.ts
 
 node tools/prototypes/cross-module-continuation.mjs
@@ -69,6 +72,83 @@ compare against the original instrumented execution and cover live operands, nes
 calls, active data, memory growth, hidden i64 values above JS's exact-number range, f32/f64 signed
 zero and NaN bits, different quantum schedules, malformed checkpoints and explicit unsupported
 features. Repeated suspension cannot reset the original weighted call-depth counter.
+
+## Source-pinned native metering experiment
+
+The separate [native offline compiler](../tools/prototypes/compile-native-wasm-continuation.ts)
+prepares explicitly audited native kernel/user fixtures. It uses the same
+[bytecode meter](../packages/materializer/src/wasm-instrumentation.ts) through an internal
+admission policy. Production `instrumentWasmModule` keeps its previous admission, return shape
+and exact emitted bytecode. Independent [compatibility vectors](../packages/verify/src/wasm-metering-compatibility.test.ts)
+pin those bytes, successful fuel/depth/results and one-unit-short failures, including WASI and
+page imports. They also retain the production rejection classes under every allowed option set.
+
+The native lane is not an untrusted-module sandbox or accepted profile. Its caller supplies the
+exact hash of the normalized source, a deterministic host adapter and the state audit. The original
+bytes are validated before synthetic controls are added. Admission is limited to Wasm32, one
+bounded memory (including imported shared memory), numeric values, static tables, a fixed list of
+integer/bitvector SIMD instructions and nonblocking atomic operations. Reference values, table
+mutation, vector floating-point arithmetic, exceptions, tail calls and memory64 remain rejected.
+Raw `memory.atomic.wait32`, `wait64` and `notify` are rejected too: a prior pinned transformation
+must replace them with the adapter's explicit logical wait/notification protocol.
+
+The compiler applies the existing hard-fuel, weighted-depth and scalar-NaN rules, inserts automatic
+soft polls, imports the synthetic ledgers, then runs Binaryen 123 Asyncify followed by
+`simplify-locals`, `reorder-locals` and `coalesce-locals`. These passes remove unused temporaries and
+reuse disjoint temporary-local lifetimes after Asyncify's flattening; they do not
+change the pre-Asyncify debit schedule. Native cost units are canonical charges on normalized guest
+bytecode, after the separately pinned wait/import normalization and Binaryen round-trip; they are
+not a claim that the original kernel artifact's instruction layout is unchanged. A v128 local or
+parameter counts as four scalar slots in the
+native depth weight. Polls follow successful hard checks, so a failed hard debit cannot become a
+successful soft checkpoint. Metering, compiler settings, transformed bytes and normalizer must all
+be pinned as part of the consuming experiment's identity.
+
+Preparation is trusted offline build work, outside guest fuel. Binaryen optimization can use
+nonlinear work in the number of transformed locals; simplifying and removing unused locals before
+coalescing avoids an observed resource explosion in the selected kernel. A source hash establishes
+identity, not a bound on compiler work. The native experiment consumes fixed audited artifacts and
+uses separate host limits for preparation; this API supplies no general untrusted compiler budget.
+
+Every module of a machine receives the same mutable i64 fuel global. Kernel and user instances
+belonging to one logical task also receive the same mutable i32 depth global. Different tasks retain
+their own depth ledger. Entering a foreign module, creating an instance or changing the CPU owner
+must not reset either applicable budget. The [native Layer 3 tests](../packages/verify/src/native-wasm-metering.test.ts)
+generate instance-switch schedules, recurse across alternating imports and resume live vector
+operands/locals in fresh shared-memory instances. Different quantum schedules preserve successful
+guest observations and cumulative fuel; repeating one schedule reproduces its checkpoint bytes.
+
+Original construction and checkpoint reconstruction have different accounting:
+
+- Creating a **new guest instance** spends the current transition's real fuel, additionally bounded
+  by `constructorFuelLimit`. Its original initialization is not free renewed credit.
+- Recreating an **existing checkpoint's instance** uses separately bounded normalization credit,
+  then restores the saved semantic fuel/depth, memories and globals. It must not add guest time,
+  output, notifications or other semantic effects during this verification overhead.
+
+Automatic polls remain disabled until an instance is registered. If the compiler proves the start
+function has no post-start entry through exports, direct calls or element references, it omits that
+function's impossible soft polls. All original hard/depth checks and imports remain. The proof
+depends on the native rejection of other function-reference paths; an exported, directly callable
+or table-referenced constructor keeps ordinary guarded polls. The result reports the normalized
+`unpolledStartFunctionIndex`, or `null`. This avoids thousands of suspension sites in linker memory
+initialization without exempting its work. Original constructor imports still undergo Asyncify;
+the adapter must reject any actual constructor blocking or unsupported host behavior.
+
+The prepared descriptor exports every original mutable global with an explicit semantic alias,
+all per-instance continuation globals, the private Asyncify memory and the ledger/import names.
+This native fixture codec currently requires i32 mutable globals; it does not silently serialize
+arbitrary float or reference state as JSON. Normalizers can supply existing exported aliases for
+original globals so semantic names such as `current_task` do not depend on debug sections. The
+compiler includes those names in its emitted export aliases and therefore its transformed hash.
+
+Memory maxima are clamped in the actual memory declaration, including imported shared memories.
+The existing production cost of `memory.grow` remains one opcode; the native adapter must check
+aggregate guest and private-stack capacity before allocation or restoration. Per-memory maxima
+are not a complete host-RAM or snapshot-copy bound. Host imports, passive segment normalization,
+runtime clocks/entropy, buffered effects and every active host frame still need the exact adapter's
+state codec and independent restoration checks. Shared memory here assumes one deterministic
+executor; it makes no claim about concurrent workers.
 
 ## Soft quanta and hard fuel
 
@@ -205,11 +285,27 @@ and an optional `--kernel` overriding the built artifact.
 This boundary is **before the queued kernel worker starts**. It proves preservation across the
 actual module's bootstrap imports; it does not demonstrate a running task scheduler, userspace
 syscalls, automatic fuel checks in that kernel, or live user/kernel control-stack suspension.
-The task-scheduler gate below remains open.
+The separate task and userspace experiment below crosses that boundary.
+
+## Real Linux task and userspace boundary
+
+The companion [userspace experiment](https://github.com/werg/chronolog-os/blob/codex/wasm-jobs-log-plan/experiments/linux-wasm/kernel-user-continuation.mjs)
+runs a pinned native C `/init` through the real Linux kernel under one executor. It performs a file
+round trip, an explicit callback clone into a separate user memory, and a real `wait4`. At the wait
+boundary, the captured invocation includes kernel → user → kernel frames and their deferred host
+postludes. Fresh kernel/user instances, memories, globals, control stacks, wait queues and host
+frames reproduce the retained-instance continuation through child exit and kernel termination.
+
+The [recorded result](https://github.com/werg/chronolog-os/blob/codex/wasm-jobs-log-plan/experiments/linux-wasm/user-continuation-observed-result.json)
+reaches `wait4` after 1,326 dispatches and terminates after 1,330, with child PID 26 and wait status
+1,792. Repeated inputs reproduce the checkpoint and final snapshot; no wait result is delivered
+prematurely, and syscall/clone postludes complete exactly once. Removing the saved wait host frame
+causes restoration to fail. This is a fixed callback-clone fixture, not arbitrary POSIX fork,
+general signal/exec replacement, untrusted checkpoint admission or automatic instruction fuel.
 
 ## Next real-kernel gate
 
-The next integration must run the real kernel worker and userspace, with automatic checkpoints
+The next integration must run that real kernel worker and userspace with automatic checkpoints
 through their foreign-call graph and serialized host resources. Its acceptance test must destroy
 the participating instances at quantum boundaries and reproduce uninterrupted process state and
 observable syscall results from the restored prefix.
