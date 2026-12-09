@@ -13,6 +13,7 @@ describe('standalone signal package boundary', () => {
     expect(inputs.filter(path => path.startsWith('packages/protocol/')).sort()).toEqual([
       'packages/protocol/src/bytes.ts',
       'packages/protocol/src/errors.ts',
+      'packages/protocol/src/mldsa65-verify.ts',
       'packages/protocol/src/primitives.ts',
       'packages/protocol/src/standard-constants.ts',
     ])
