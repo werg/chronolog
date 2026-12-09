@@ -255,6 +255,7 @@ export class EphemeralTopicEngine {
         authorHex,
         factId,
         intentId,
+        commandId: fact.commandId ?? intentId,
         effectiveTimeMs: fact.authorTime ?? nowMs,
         settled: false,
         meter,

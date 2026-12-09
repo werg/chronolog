@@ -64,6 +64,11 @@ export interface DomainFoldContext {
   readonly factId: string
   /** Semantic invocation identity independent of hedged signatures and optional evidence parts. */
   readonly intentId: string
+  /**
+   * The request this command belongs to: the fact's signed `commandId`, else its `intentId`.
+   * Retries of one request share it (programs' `tx.operationId` and effect identity).
+   */
+  readonly commandId: string
   readonly effectiveTimeMs: number
   /** The domain the command folds in, and its label. */
   readonly domain: string
@@ -238,6 +243,14 @@ export function flowRulePermitsRead(readerLabel: FactLabel, targetLabel: FactLab
  *  - built-in `outcome(FactId, PartIdx, Status, Usage)` lookup map,
  *  - unified fork (`local` provisional cut vs. `settled` cut) for offline `simulate` / `forkSql` and durable forks.
  */
+/** A domain's settled state as data (`DomainFoldEngine.exportState`): what a checkpoint carries. */
+export interface DomainFoldState {
+  /** `[topic, programHash or null, state]`, by topic. */
+  readonly topics: readonly (readonly [string, string | null, unknown])[]
+  readonly prefixBindings: readonly (readonly [string, string])[]
+  readonly settledHeight: number
+}
+
 export class DomainFoldEngine {
   readonly domain: string
   readonly label: FactLabel
@@ -352,6 +365,31 @@ export class DomainFoldEngine {
 
   listEffects(): readonly DomainEffect[] {
     return [...this.#effects]
+  }
+
+  /**
+   * The domain's settled state as data: each topic's binding and state, and the settled height.
+   * A checkpoint carries it (`importState` puts it into a fresh engine); outcomes and effects of
+   * the facts before it are history, not state, and stay out.
+   */
+  exportState(): DomainFoldState {
+    const topics: Array<readonly [string, string | null, unknown]> = []
+    for (const topic of [...this.topics].sort()) topics.push([topic, this.#bindings.get(topic) ?? null, this.#state.get(topic) ?? null])
+    return { topics, prefixBindings: [...this.#prefixBindings].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)), settledHeight: this.#settledHeight }
+  }
+
+  /** Put an exported state into this engine (its programs must be registered by the caller). */
+  importState(state: DomainFoldState): void {
+    this.#state.clear()
+    this.#outcomes.clear()
+    this.#effects.length = 0
+    for (const [topic, binding, value] of state.topics) {
+      if (!this.topics.has(topic)) (this.topics as Set<string>).add(topic)
+      if (binding !== null) this.#bindings.set(topic, binding)
+      this.#state.set(topic, structuredClone(value))
+    }
+    for (const [prefix, hash] of state.prefixBindings) this.#prefixBindings.set(prefix, hash)
+    this.#settledHeight = state.settledHeight
   }
 
   computeStateRoot(): string {
@@ -541,6 +579,7 @@ export class DomainFoldEngine {
           authorHex,
           factId,
           intentId,
+          commandId: fact.commandId ?? intentId,
           effectiveTimeMs,
           domain: this.domain,
           label: this.label,

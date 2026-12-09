@@ -7,7 +7,7 @@
  */
 import { vString, type ReferenceResult } from '@chronolog/datalog'
 import type { DomainSettlementStatement, SignedFact } from '@chronolog/kernel'
-import { LOG_AUTHORITY_ACTIONS, LOG_CAPABILITY_WORDS } from '@chronolog/protocol'
+import { LOG_AUTHORITY_ACTIONS, logCapabilitiesOf } from '@chronolog/protocol'
 import {
   AuthorityRegisters,
   applyAuthorityFact,
@@ -54,20 +54,34 @@ export class LogAuthorityView {
   #cursor: { count: number; at: AuthorityAt } | null = null
   /** Facts the service settled that this replay refused (divergence evidence). */
   readonly diverged: { readonly factId: string; readonly height: number; readonly code: string }[] = []
+  /** The height the view starts from: 0, or a verified base's (`base`). Facts at or below it are known. */
+  readonly baseHeight: number
 
   constructor(params: {
     readonly logId: string
     /** The authority genesis in force under sequencer epoch `epoch` (issuers follow takeovers). */
     readonly genesisAt: (epoch: number) => AuthorityGenesis
+    /**
+     * Start from the registers settled at `height` (checked against the sequencer's signed root
+     * by the caller, `verifyAuthorityBase`) instead of the genesis: the view then folds only facts
+     * settled above it, and answers for heights at or above it.
+     */
+    readonly base?: { readonly height: number; readonly registers: AuthorityRegisters; readonly evaluation: ReferenceResult }
   }) {
     this.#logId = params.logId
     this.#genesisAt = params.genesisAt
-    const initial = AuthorityRegisters.initial(params.genesisAt(1))
-    this.#checkpoints.set(0, { height: 0, registers: initial, evaluation: evaluateAuthority(params.genesisAt(1), initial, 0) })
+    if (params.base !== undefined) {
+      this.baseHeight = params.base.height
+      this.#checkpoints.set(0, { height: params.base.height, registers: params.base.registers, evaluation: params.base.evaluation })
+    } else {
+      this.baseHeight = 0
+      const initial = AuthorityRegisters.initial(params.genesisAt(1))
+      this.#checkpoints.set(0, { height: 0, registers: initial, evaluation: evaluateAuthority(params.genesisAt(1), initial, 0) })
+    }
   }
 
   get height(): number {
-    return this.#entries.at(-1)?.height ?? 0
+    return this.#entries.at(-1)?.height ?? this.baseHeight
   }
 
   get size(): number {
@@ -83,7 +97,7 @@ export class LogAuthorityView {
     let added = 0
     let firstChanged = Infinity
     for (const e of entries) {
-      if (this.#ids.has(e.factId)) continue
+      if (this.#ids.has(e.factId) || e.height <= this.baseHeight) continue
       this.#ids.add(e.factId)
       const last = this.#entries.at(-1)
       if (last !== undefined && last.height > e.height) {
@@ -142,7 +156,7 @@ export class LogAuthorityView {
         this.#checkpoints.set(i + 1, { height: e.height, registers, evaluation })
       }
     }
-    const at: AuthorityAt = { height: count === 0 ? 0 : this.#entries[count - 1]!.height, registers, evaluation }
+    const at: AuthorityAt = { height: count === 0 ? this.baseHeight : this.#entries[count - 1]!.height, registers, evaluation }
     this.#cursor = { count, at }
     return at
   }
@@ -160,9 +174,8 @@ export class LogAuthorityView {
   readonly #grants = new Map<AuthorityRegisters, Readonly<Record<string, readonly string[]>>>()
 
   /**
-   * Each member's capabilities at `height`, in the names reducers ask `ctx.can` for: Datalog
-   * actions (`admin`, `bind`, `admit`, `write`, `read`), the role words programs use
-   * (`administrator`, `publisher`, `writer`, `reader`, `member`), and `agent` for an agent account's devices.
+   * Each member's capabilities at `height` (`LOG_CAPABILITIES`): the Datalog actions it holds, the
+   * program words they grant (`logCapabilitiesOf`), and `agent` for an agent account's devices.
    */
   grants(height: number): Readonly<Record<string, readonly string[]>> {
     const at = this.at(height)
@@ -171,10 +184,7 @@ export class LogAuthorityView {
     const table: Record<string, string[]> = {}
     const principals = authorityPrincipals(at.registers)
     for (const p of [...principals].sort()) {
-      const caps: string[] = []
-      for (const action of LOG_AUTHORITY_ACTIONS) {
-        if (authorityAllows(at.evaluation, p, action, this.#logId)) caps.push(action, ...(LOG_CAPABILITY_WORDS[action] ?? []))
-      }
+      const caps = logCapabilitiesOf(LOG_AUTHORITY_ACTIONS.filter(action => authorityAllows(at.evaluation, p, action, this.#logId)))
       // A member's device signed in as an agent account (`agent:…`, issued by a trusted issuer)
       // is an agent: programs keep people's decisions from agents (`ctx.can('agent')`)
       if (caps.length > 0 && AGENT_ACCOUNT.test(at.registers.accounts.get(p) ?? '')) caps.push('agent')

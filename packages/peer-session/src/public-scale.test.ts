@@ -17,13 +17,13 @@ export default {
     const s = state && typeof state === 'object' ? state : { posts: {}, hidden: {}, quotas: {} };
     const input = tx.payload || {};
     if (input.action === 'hide' || input.action === 'unhide') {
-      const mod = moderateItem(s.hidden, input.id, input.action === 'hide', tx, ctx, input.reason);
+      const mod = moderateItem(s.hidden, input.id, input.action === 'hide', tx, ctx, input.reason, { moderator: 'scope:moderate' });
       if (!mod.ok) return mod;
       return { ok: true, state: { ...s, hidden: mod.hidden } };
     }
     if (input.action === 'post') {
       if (!ctx.can('writer') && !ctx.can('scope:comment')) return { ok: false, code: 'unauthorized' };
-      const q = enforcePublicQuota(s.quotas, tx, ctx, { capacity: 2, refillPerSec: 0.01, maxBuckets: 32, maxPayloadBytes: 512 });
+      const q = enforcePublicQuota(s.quotas, tx, ctx, { capacity: 2, refillPerSec: 0.01, maxBuckets: 32, maxPayloadBytes: 512, moderator: 'scope:moderate' });
       if (!q.ok) return q;
       const posts = { ...(s.posts || {}), [input.id]: { author: tx.author, text: String(input.text || '') } };
       return { ok: true, state: { ...s, posts, quotas: q.buckets } };

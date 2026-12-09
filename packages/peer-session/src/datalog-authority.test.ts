@@ -620,7 +620,7 @@ describe('host actions need signed facts or signed requests', () => {
     expect(status.notifyRevoked).toBe(false)
   })
 
-  it('accepts checkpoint claims from writers that name the domain statement', async () => {
+  it('accepts checkpoint claims from owners and admins that name the domain statement', async () => {
     const host = new LogService()
     const owner = createLogIdentity()
     const writer = createLogIdentity()
@@ -635,11 +635,15 @@ describe('host actions need signed facts or signed requests', () => {
     await expect(
       host.publishCheckpoint(genesis.logId, { domain: 'public', height: stmt.height, stateRoot: root, claim: claimBy(outsider) }),
     ).rejects.toThrow(/UNAUTHORIZED/u)
+    // A checkpoint stands in for history: a writer cannot claim one
     await expect(
-      host.publishCheckpoint(genesis.logId, { domain: 'public', height: stmt.height, stateRoot: 'f'.repeat(64), claim: claimBy(writer) }),
+      host.publishCheckpoint(genesis.logId, { domain: 'public', height: stmt.height, stateRoot: root, claim: claimBy(writer) }),
+    ).rejects.toThrow(/UNAUTHORIZED/u)
+    await expect(
+      host.publishCheckpoint(genesis.logId, { domain: 'public', height: stmt.height, stateRoot: 'f'.repeat(64), claim: claimBy(owner) }),
     ).rejects.toThrow(/MISMATCH/u)
-    const cp = await host.publishCheckpoint(genesis.logId, { domain: 'public', height: stmt.height, stateRoot: root, claim: claimBy(writer) })
-    expect(cp.claim.author).toEqual(writer.publicKey)
+    const cp = await host.publishCheckpoint(genesis.logId, { domain: 'public', height: stmt.height, stateRoot: root, claim: claimBy(owner) })
+    expect(cp.claim.author).toEqual(owner.publicKey)
   })
 })
 

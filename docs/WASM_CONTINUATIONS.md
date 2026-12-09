@@ -141,13 +141,24 @@ program descriptor. Neither hashing nor a valid checkpoint codec proves that the
 was reached. Resuming supplied bytes is a **conditional transition**, not verified ancestry,
 initial task authorization, permission to adopt state or permission to release an external effect.
 
-Production integration must use the existing derivation and verification model: pin the compiler
-and execution semantics, derive the initial state from exact authorized inputs, bind each finite
-step's predecessor and selected budget, and independently reproduce received prefixes. A local
-verified-prefix capability may cache completed verification; deserializing a checkpoint must not
-mint one. Resource closure and retention must remain explicit through fetch, verification and
-adoption. See [the state contract](CRDT_CONTRACT.md#independently-verified-snapshots) and
-[derivations](DERIVATIONS.md).
+Production integration must declare the authority of its starting state and the computation it
+claims to verify. Page-log readers (`LogSession` / `LogApplicationSession`) start from an acceptable
+owner/admin-trusted checkpoint by default, after checking its statement chain, authority root,
+claimer, content and claimed root. They fetch and fold the needed tail. Full genesis replay is
+opt-in (`checkpoints: { trust: 'none' }`, including Paranoid pages), or the fallback when no
+acceptable checkpoint exists. Continuation work must preserve that policy: accepting an explicitly
+authorized trusted seed does not require independently reconstructing the history before it.
+
+Pin the compiler and execution semantics, bind the accepted seed and exact authorized inputs,
+then bind and verify each needed tail step's predecessor and selected budget. A computation proof
+from that seed proves the conditional tail, not the seed's entire history. A local verified-prefix
+capability may cache completed tail verification, with its seed and trust policy in the identity;
+deserializing a checkpoint alone must not mint such evidence. Independently verified ancestry
+remains a separate claim with its existing verification requirements. Resource closure and
+retention remain explicit through fetch, verification and adoption. See the
+[page-log checkpoint policy](CRDT_CONTRACT.md#page-log-checkpoints-readers-start-from-them), the
+separate [TopicKernel snapshot contract](CRDT_CONTRACT.md),
+and [derivations](DERIVATIONS.md).
 
 Such internal quanta can be off-log view computations. They need no new fact merely because a
 local supervisor computed another deterministic step. External inputs, chosen authoritative
@@ -211,8 +222,8 @@ randomness and clocks must each have a codec or an explicit admission rule. The 
 kernel and application code must share one fixed instrumentation/cost contract.
 
 Only after that gate can a complete bounded step become a new standard derivation profile, with
-independent finite-prefix verification, optional off-log caching and the existing explicit
-adoption/effect protocol. These experiments narrow the execution uncertainty; they do not mark
+seed-bound tail verification under the application's checkpoint policy, optional off-log caching
+and the existing explicit adoption/effect protocol. These experiments narrow the execution uncertainty; they do not mark
 the full arbitrary-WASI or direct-Linux milestones complete.
 
 The transformation mechanics are documented in the pinned upstream

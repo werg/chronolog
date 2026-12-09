@@ -145,7 +145,23 @@ Optional consensus is an input-settlement policy inside the existing session adm
 
 Protocol signing and delivery obligations have a separate lifetime from rewindable application state. The shared step journal uses strict conditional storage and identity fences; a Rust transition yields persistence effects and cannot continue until the exact effect is acknowledged after durability. The session driver's signing and transport intentions are durable before exposure. Restoring an application cache does not reset those obligations. These selected crash-fault Raft and Byzantine Tendermint-family profiles settle inputs; replication acknowledgments do not certify application execution. See [the common driver and model scope](../protocols/README.md).
 
-### Independently verified snapshots
+### Page-log checkpoints: readers start from them
+
+On a page log (`LogSession`, `LogApplicationSession`), a reader starts each domain from the newest checkpoint that an owner or admin of the log claimed. It then fetches and folds only the facts after that checkpoint. This is the default, and it does not change in a refactor. A checkpoint bundle (`exportCheckpoint`, format `chronolog-checkpoint/v1`) holds three things:
+- the domain's fold state (`DomainFoldEngine.exportState`);
+- the authority registers at the height the domain statement links;
+- the content nodes the state references.
+
+Its root, `checkpointStateRoot`, is the hash of the header, and the claim signs that root (`signCheckpointClaim`). A reader (`installCheckpoints`) accepts the checkpoint only if all of these hold:
+- the domain statement is in the sequencer's chain at the claimed height and position;
+- the registers commit to the `authorityRoot` that the linked authority statement signed;
+- the claimer is an owner or admin in those registers;
+- the bundle hashes to the claimed root;
+- the bundle's content is complete.
+
+After that, the authority view and the domain fold go on from the checkpoint, and the device store keeps the checkpoint for reopen (`putAuthorityBase`, `putDomainBase`). The trust is explicit and bounded. A reader trusts that the log's owners and admins folded honestly; they can already change the log's rules and bindings, so no new party is trusted. A reader that wants independent computation replays from the genesis (`checkpoints: { trust: 'none' }`; Paranoid pages do this). The kernel snapshots below describe the separate `TopicKernel` engine. Their replay-before-use rule does not apply to page logs.
+
+### Independently verified snapshots (`TopicKernel`)
 
 A snapshot is a v6 distribution bundle (`snapshot-codec.ts`) whose sealed header commits to its claimed state, execution roots, signed-operation coverage, encrypted-envelope coverage, admission evidence and optional replay derivation. The seal authenticates the publisher and bytes. It does not prove execution, even when the publisher is an administrator or the receiving device's own signing identity.
 

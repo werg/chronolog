@@ -14,7 +14,16 @@ import { decodeKernelCbor, decodeSignedFact, encodeKernelCbor, encodeSignedFact 
 import type { BytesStore } from '@chronolog/records'
 import type { AuthorityViewEntry } from './log-authority-view.js'
 import type { SequencerTakeover } from './datalog-authority.js'
-import type { StoredLogEntry } from './log-session.js'
+import type { LogCheckpointBase, StoredLogEntry } from './log-session.js'
+
+/** The authority a session started from instead of the genesis (a checkpoint's, verified when installed). */
+export interface StoredAuthorityBase {
+  readonly height: number
+  readonly epoch: number
+  readonly timeMs: number
+  /** The registers record in the log service's wire JSON (`encodeLogWire`), which keeps its maps and sets. */
+  readonly registers: string
+}
 
 const seg = (s: string): string => encodeURIComponent(s)
 const pad = (n: number): string => String(n).padStart(15, '0')
@@ -66,6 +75,10 @@ export interface LoadedSessionState {
   readonly groupKeys: readonly { readonly group: string; readonly epoch: number; readonly key: Uint8Array; readonly pseudonymSeed?: Uint8Array }[]
   /** Domains (`authority` included) whose kept history starts at height 0. */
   readonly historyComplete: ReadonlySet<string>
+  /** The authority's starting point when the session booted from a checkpoint. */
+  readonly authorityBase: StoredAuthorityBase | null
+  /** Each domain's checkpoint, when it booted from one: its fold starts there. */
+  readonly domainBases: ReadonlyMap<string, LogCheckpointBase>
 }
 
 /** A kept entry: a public fact by reference (its statement height and id), anything else whole. */
@@ -154,6 +167,14 @@ export class LogSessionStore {
 
   putAuthorityEntry(entry: AuthorityViewEntry): void {
     this.#put(`a/${pad(entry.height)}/${entry.factId}`, { ...entry, fact: encodeSignedFact(entry.fact) })
+  }
+
+  putAuthorityBase(base: StoredAuthorityBase): void {
+    this.#put('ab', base)
+  }
+
+  putDomainBase(domain: string, base: LogCheckpointBase): void {
+    this.#put(`b/${seg(domain)}`, base)
   }
 
   putTakeovers(takeovers: readonly SequencerTakeover[]): void {
@@ -253,6 +274,8 @@ export class LogSessionStore {
     const groupKeys: LoadedSessionState['groupKeys'][number][] = []
     const historyComplete = new Set<string>()
     let authorityCursor = 0
+    let authorityBase: StoredAuthorityBase | null = null
+    const domainBases = new Map<string, LogCheckpointBase>()
     let takeovers: readonly SequencerTakeover[] = []
     for await (const e of this.#store.iteratePrefix!(this.#prefix)) {
       const rest = e.key.slice(this.#prefix.length)
@@ -301,6 +324,12 @@ export class LogSessionStore {
         case 'hc':
           historyComplete.add(decodeURIComponent(parts[1]!))
           break
+        case 'ab':
+          authorityBase = value as StoredAuthorityBase
+          break
+        case 'b':
+          domainBases.set(decodeURIComponent(parts[1]!), value as LogCheckpointBase)
+          break
         default:
           break
       }
@@ -319,6 +348,8 @@ export class LogSessionStore {
       outbox,
       groupKeys,
       historyComplete,
+      authorityBase,
+      domainBases,
     }
   }
 }

@@ -1,0 +1,102 @@
+import { QuickJsSandbox, seedStandardModules } from '@chronolog/materializer'
+import { ContentAddressedStore, encodeGitCommitPayload, MemoryBytesStore, sha1Hex } from '@chronolog/records'
+import { createSqliteCasDriver } from 'chronolog-db'
+import { describe, expect, it } from 'vitest'
+import { LogApplicationSession } from './log-application.js'
+import { LogService, LogSession, admitPrincipal, createLog, createLogIdentity } from './log-session.js'
+
+const b64 = (bytes: Uint8Array): string => Buffer.from(bytes).toString('base64')
+const hex64 = (n: number): string => n.toString(16).padStart(64, '0')
+
+/** A raw Git commit and the push item naming a fake tree blob. */
+function commit(parents: readonly string[], timestampSec: number, message: string) {
+  const who = { name: 'Dev', email: 'dev@example.com', timestampSec, tzOffset: '+0000' }
+  const raw = encodeGitCommitPayload({ treeSha: sha1Hex(new TextEncoder().encode(`tree:${message}`)), parents, author: who, committer: who, message })
+  const sha = sha1Hex(new Uint8Array([...new TextEncoder().encode(`commit ${raw.byteLength}\0`), ...raw]))
+  return {
+    sha,
+    item: {
+      sha, raw: b64(raw), treeHash: hex64(timestampSec), files: 1, bytes: 10,
+      treeRef: { profile: 'chronolog-blob-v2', visibility: 'public', hash: hex64(timestampSec), bytes: 20, mediaType: 'application/vnd.chronolog.source-tree+json' },
+    },
+  }
+}
+
+describe('chronolog/source on the page log', () => {
+  it('writers push, binders administer, and a request keeps its caller-chosen id across retries signed anywhere', async () => {
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const owner = createLogIdentity()
+    const admin = createLogIdentity()
+    const writer = createLogIdentity()
+    const genesis = await createLog(host, { creator: owner, domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['source'], order: 'authored' }] })
+    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: admin.publicKeyHex, role: 'admin' })
+    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.publicKeyHex, role: 'writer' })
+    const setupStore = new MemoryBytesStore()
+    const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains,
+      modules: { cas: new ContentAddressedStore({ store: setupStore }), sandbox: new QuickJsSandbox() } })
+    await setup.bootFromHost()
+    const imports = await seedStandardModules(new ContentAddressedStore({ store: setupStore }))
+    expect((await setup.bindTopic({ domain: 'app', topic: 'source', module: imports['chronolog/source']!, exportName: 'sourceRepo', imports })).ok).toBe(true)
+
+    const sqliteDriver = await createSqliteCasDriver()
+    const open = async (identity: typeof owner) => {
+      const app = await LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), sqliteDriver, syncIntervalMs: 0 })
+      await app.sync()
+      return app
+    }
+    const [o, a, w] = [await open(owner), await open(admin), await open(writer)]
+    const push = async (app: LogApplicationSession, operationId: string, input: Record<string, unknown>) =>
+      (await app.submit({ operationId, updates: [{ topic: 'source', input: { action: 'push', ...input } }] })).finalized()
+    const request = (app: LogApplicationSession, author: string, operationId: string) =>
+      app.query<{ opId: string; outcome: string; sha: string } | null>('source', { kind: 'request', author, operationId })
+    const main = async (app: LogApplicationSession) => (await app.query<{ sha: string | null }>('source', { kind: 'resolve', ref: 'main' })).sha
+    try {
+      // The capability grammar on the page log: the admin role binds, so it publishes and administers
+      expect([o, a, w].map(app => ['administrator', 'publisher', 'writer', 'reader'].filter(c => o.can(c, app.publicKeyHex))))
+        .toEqual([['administrator', 'publisher', 'writer', 'reader'], ['administrator', 'publisher', 'writer', 'reader'], ['writer', 'reader']])
+
+      const c0 = commit([], 1_700_000_000, 'Base\n')
+      const c1 = commit([c0.sha], 1_700_000_100, 'Writer\n')
+      const c2 = commit([c1.sha], 1_700_000_200, 'Owner\n')
+      expect(await push(o, 'base', { ref: 'refs/heads/main', expectedOldSha: null, newSha: c0.sha, commits: [c0.item] })).toMatchObject({ outcome: 'accepted' })
+      await w.sync()
+      // A writer pushes, and finds its request by the id it chose
+      expect(await push(w, 'writer-push', { ref: 'refs/heads/main', expectedOldSha: c0.sha, newSha: c1.sha, commits: [c1.item] })).toMatchObject({ outcome: 'accepted' })
+      const first = await request(w, writer.publicKeyHex, 'writer-push')
+      expect(first).toMatchObject({ outcome: 'updated', sha: c1.sha })
+      // ... but neither picks the default branch nor force-pushes it: an administrator does
+      const setDefault = async (app: LogApplicationSession, id: string) =>
+        (await (await app.submit({ operationId: id, updates: [{ topic: 'source', input: { action: 'setDefaultBranch', branch: 'main' } }] })).finalized())
+      expect(await setDefault(w, 'writer-default')).toMatchObject({ outcome: 'rejected', rejectionCode: 'admin_required' })
+      await a.sync()
+      expect(await setDefault(a, 'admin-default')).toMatchObject({ outcome: 'accepted' })
+
+      await o.sync()
+      expect(await push(o, 'owner-push', { ref: 'refs/heads/main', expectedOldSha: c1.sha, newSha: c2.sha, commits: [c2.item] })).toMatchObject({ outcome: 'accepted' })
+      // The writer's request, retried from another device that never saw the first: a new write
+      // with the same command id, which changes nothing (it would otherwise leave a conflict ref)
+      const elsewhere = await open(writer)
+      try {
+        const retry = await elsewhere.submit({ operationId: 'writer-push', updates: [{ topic: 'source', input: { action: 'push', ref: 'refs/heads/main', expectedOldSha: c0.sha, newSha: c1.sha, commits: [c1.item] } }] })
+        expect(await retry.finalized()).toMatchObject({ outcome: 'accepted' })
+        expect((await retry.inspect()).opId).not.toBe(first!.opId)
+        expect(await main(elsewhere)).toBe(c2.sha)
+        expect((await elsewhere.query<{ refs: unknown[] }>('source', { kind: 'refs', prefix: 'refs/conflicts/' })).refs).toEqual([])
+        expect(await request(elsewhere, writer.publicKeyHex, 'writer-push')).toEqual(first)
+      } finally { await elsewhere.close() }
+
+      // A push of the most commits the program takes fits one page-log write's fuel
+      await w.sync()
+      const long = [c2]
+      for (let i = 0; i < 65; i++) long.push(commit([long.at(-1)!.sha], 1_700_001_000 + i, `Long ${i}\n`))
+      const tooMany = long.slice(1)
+      expect(await push(w, 'too-many', { commits: tooMany.map(c => c.item) })).toMatchObject({ outcome: 'rejected', rejectionCode: 'source:batch_too_large' })
+      const most = long.slice(1, 65)
+      expect(await push(w, 'most', { ref: 'refs/heads/main', expectedOldSha: c2.sha, newSha: most.at(-1)!.sha, commits: most.map(c => c.item) }))
+        .toMatchObject({ outcome: 'accepted' })
+      expect(await main(w)).toBe(most.at(-1)!.sha)
+    } finally {
+      for (const app of [o, a, w]) await app.close()
+    }
+  }, 120_000)
+})

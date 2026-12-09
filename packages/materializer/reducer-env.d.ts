@@ -475,8 +475,8 @@ declare module 'chronolog/guards' {
 declare module 'chronolog/quotas' {
   import type { BuiltReducer } from 'chronolog/reducer'
   export function consumeTokenBucket(bucket: Record<string, unknown>, nowMs: number, cost?: number, config?: Record<string, unknown>): { readonly ok: boolean; readonly bucket: Record<string, unknown>; readonly code?: string }
-  export function enforcePublicQuota(state: unknown, tx: unknown, ctx: unknown, config?: Record<string, unknown>): unknown
-  export function moderateItem(state: unknown, input: Record<string, unknown>, tx: unknown, ctx: unknown): unknown
+  export function enforcePublicQuota(buckets: unknown, tx: unknown, ctx: unknown, config?: Record<string, unknown> & { readonly moderator?: string | null }): unknown
+  export function moderateItem(hidden: unknown, itemId: string, hide: boolean, tx: unknown, ctx: unknown, reason?: string, options?: { readonly moderator?: string | null }): unknown
   export const tokenBucketQuotas: BuiltReducer
   export default tokenBucketQuotas
 }

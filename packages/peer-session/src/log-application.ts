@@ -8,7 +8,7 @@
 import type { QuickJsSandboxOptions, ReducerSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, type BytesStore } from '@chronolog/records'
 import type { CommandOutcomeRecord } from '@chronolog/kernel'
-import { computeIntentId } from '@chronolog/kernel'
+import { COMMAND_ID_RE, computeIntentId } from '@chronolog/kernel'
 import { bytesToHex, hexToBytes, utf8 } from '@chronolog/canonical'
 import { importSigningPrivateKey, LOG_CAPABILITIES } from '@chronolog/protocol'
 import { decryptEpochPayload, encryptEpochPayload } from '@chronolog/crypto'
@@ -37,7 +37,11 @@ import {
   type LogPrincipalIdentity,
   type LogServiceApi,
   type SettledCommand,
+  type BootResponse,
+  encodeCheckpointBundle,
+  publishCheckpointClaim,
 } from './log-session.js'
+import type { LadderCheckpoint } from '@chronolog/derivations'
 import type { SignedFact } from '@chronolog/kernel'
 
 export interface LogMember {
@@ -193,8 +197,10 @@ export interface LogSimulation {
 export interface LogSubmission {
   readonly updates: readonly LogTopicUpdate[]
   /**
-   * The caller's stable id for this write: submitting the same id again (after a reload, a lost
-   * reply) returns the write already made instead of making another.
+   * The caller's stable id for this write (`COMMAND_ID_RE`): submitting the same id again (after a
+   * reload, a lost reply) returns the write already made instead of making another. It is signed
+   * into the write as its command id, so programs see it as `tx.operationId` and a retry signed
+   * elsewhere (another device of the author) is the same request to them.
    */
   readonly operationId?: string
   readonly authorTimeMs?: number
@@ -399,6 +405,14 @@ export interface OpenLogApplicationOptions {
    * command so the log's copies can follow it and merge back (private domains stay `log`).
    */
   readonly writeTarget?: 'log' | 'family'
+  /**
+   * Checkpoints, the default way into a log: an empty domain starts from the newest checkpoint
+   * claimed by an owner or admin of the log and fetches only what came after it (`trust:
+   * 'admins'`, the default); `'none'` replays every domain from the genesis (Paranoid pages).
+   * `publishEvery`: an owner or admin device publishes a checkpoint of a domain once that many
+   * facts settled past the last one (default 256; 0 never).
+   */
+  readonly checkpoints?: { readonly trust?: 'admins' | 'none'; readonly publishEvery?: number }
 }
 
 const outcomeOf = (opId: string, revision: LogRevision, outcomes: readonly CommandOutcomeRecord[]): LogMaterialized => {
@@ -408,7 +422,22 @@ const outcomeOf = (opId: string, revision: LogRevision, outcomes: readonly Comma
     : { opId, revision, outcome: 'rejected', rejectionCode: refused.reason ?? refused.status }
 }
 
-const OPERATION_ID = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/u
+/** Facts settled past a domain's last checkpoint before an owner or admin device publishes another. */
+export const DEFAULT_CHECKPOINT_EVERY = 256
+/** A checkpoint bundle is put as content in parts of at most this size (under the blob limit). */
+const CHECKPOINT_PART_BYTES = 8 * 1024 * 1024
+
+function concatParts(parts: readonly Uint8Array[]): Uint8Array {
+  if (parts.length === 1) return parts[0]!
+  const out = new Uint8Array(parts.reduce((n, p) => n + p.byteLength, 0))
+  let at = 0
+  for (const p of parts) {
+    out.set(p, at)
+    at += p.byteLength
+  }
+  return out
+}
+
 const FACT_ID = /^[0-9a-f]{64}$/u
 
 /** A content mirror over the log service's public content (`getContent`): ciphertext for private content. */
@@ -472,6 +501,12 @@ export class LogApplicationSession {
   #closed = false
   readonly #intervalMs: number
   readonly #writeTarget: 'log' | 'family'
+  readonly #checkpointTrust: 'admins' | 'none'
+  readonly #checkpointEvery: number
+  /** Each domain's position at the last checkpoint this device published or started from. */
+  readonly #checkpointedAt = new Map<string, number>()
+  /** Why the last checkpoint install or publish did not happen, by domain (diagnostics). */
+  readonly checkpointNotes = new Map<string, string>()
   readonly #unsubscribe: () => void
   readonly content: LogContent
   readonly #contentStore: ApplicationContent
@@ -499,7 +534,11 @@ export class LogApplicationSession {
       storageId: `log:${options.genesis.logId}`,
       authority: {
         applicationId: options.genesis.logId,
-        isReader: pk => this.isReader(pk),
+        // A log with public domains is readable by anyone (a signed-out visitor reads its public
+        // content, a public checkpoint among it); private content still needs the group's key.
+        // While starting from checkpoints the authority is not pulled yet: the group key the boot
+        // answer's lockbox gave is what opens a private bundle
+        isReader: pk => this.isReader(pk) || this.#readingCheckpoints || options.genesis.domains.some(d => d.label === 'public'),
         currentEpoch: group => {
           const g = group ?? defaultGroup()
           return g === undefined ? 0 : (this.session.authority?.latest().registers.groups.get(g)?.currentEpoch ?? 0)
@@ -552,6 +591,8 @@ export class LogApplicationSession {
     this.#sandbox = sandbox
     this.#intervalMs = options.syncIntervalMs ?? 2_000
     this.#writeTarget = options.writeTarget ?? 'log'
+    this.#checkpointTrust = options.checkpoints?.trust ?? 'admins'
+    this.#checkpointEvery = Math.max(0, Math.floor(options.checkpoints?.publishEvery ?? DEFAULT_CHECKPOINT_EVERY))
     this.#store = options.store
     this.#unsubscribe = session.onChange((domains, source) => {
       const topics = new Set<string>()
@@ -715,7 +756,7 @@ export class LogApplicationSession {
     if (this.#closed) throw new Error('SESSION_CLOSED')
     const operationId = submission.operationId
     if (operationId !== undefined) {
-      if (!OPERATION_ID.test(operationId)) throw Object.assign(new Error('OPERATION_ID_INVALID'), { code: 'OPERATION_ID_INVALID' })
+      if (!COMMAND_ID_RE.test(operationId)) throw Object.assign(new Error('OPERATION_ID_INVALID'), { code: 'OPERATION_ID_INVALID' })
       const existing = await this.operations.get(operationId)
       if (existing !== null) return existing
     }
@@ -756,6 +797,8 @@ export class LogApplicationSession {
       input: first.input,
       authorTimeMs,
       ...(rest.length > 0 ? { more: rest.map(u => ({ topic: u.topic, command: commandOf(u), input: u.input })) } : {}),
+      // The caller's operation id is the request's command id: programs see it as `tx.operationId`
+      ...(operationId !== undefined ? { commandId: operationId } : {}),
     })
     const record: StoredOperation = {
       domain,
@@ -767,8 +810,7 @@ export class LogApplicationSession {
     const id = operationId ?? authored.factId
     this.#operations.set(id, record)
     // Kept by the caller's operation id, by fact id and by intent id: what a program sees as the
-    // write (`tx.opId`, `tx.operationId`: the intent id) finds it again, as do writes made without
-    // an operation id
+    // write (`tx.opId`: the intent id) finds it again, as do writes made without an operation id
     const bytes = utf8(JSON.stringify(record))
     if (operationId !== undefined) await this.#store.put(this.#operationKey(operationId), bytes)
     await this.#store.put(this.#factOperationKey(authored.factId), bytes)
@@ -870,7 +912,7 @@ export class LogApplicationSession {
   readonly operations = {
     get: async (operationId: string): Promise<LogOperation | null> => {
       let record = this.#operations.get(operationId)
-      if (record === undefined && OPERATION_ID.test(operationId)) {
+      if (record === undefined && COMMAND_ID_RE.test(operationId)) {
         const raw = (await this.#store.get(this.#operationKey(operationId)))
           ?? (FACT_ID.test(operationId) ? await this.#store.get(this.#factOperationKey(operationId)) : null)
         if (raw !== null) {
@@ -1828,6 +1870,28 @@ export class LogApplicationSession {
   }
 
   /**
+   * `familyFacts` that also reaches before a domain's checkpoint, fetching those facts from the
+   * service (`LogSession.fetchFamilyFacts`): what following and merging use, since a device that
+   * started from a checkpoint holds only the facts after it.
+   */
+  async fetchFamilyFacts(after: Readonly<Record<string, { readonly height: number; readonly position: number }>> = {}, limit = 256): Promise<{
+    readonly facts: readonly { readonly domain: string; readonly factId: string; readonly fact: SignedFact }[]
+    readonly next: Readonly<Record<string, { readonly height: number; readonly position: number }>>
+  }> {
+    const facts: { domain: string; factId: string; fact: SignedFact }[] = []
+    const next: Record<string, { height: number; position: number }> = { ...after }
+    for (const { domain, label } of this.genesis.domains) {
+      if (label !== 'public') continue
+      const page = await this.session.fetchFamilyFacts(domain, { ...(after[domain] !== undefined ? { after: after[domain] } : {}), limit })
+      for (const f of page) {
+        facts.push({ domain, factId: f.factId, fact: f.fact })
+        next[domain] = { height: f.height, position: f.position }
+      }
+    }
+    return { facts, next }
+  }
+
+  /**
    * Admit another family log's command facts with their original signatures (following a parent,
    * merging from a copy): each under this log's own rules, so an author it does not let write is
    * refused. Facts are grouped by the domain of their topic here.
@@ -1932,10 +1996,13 @@ export class LogApplicationSession {
     if (!this.session.online) return
     try {
       if (boot) {
-        await this.session.bootFromHost()
+        await this.session.bootFromHost(this.#checkpointTrust === 'none'
+          ? { checkpoints: false }
+          : { beforeCatchUp: response => this.#startFromCheckpoints(response) })
         this.#needsBoot = false
       }
       const res = await this.session.syncWithHost()
+      await this.#checkpointIfDue()
       await this.#ensureWrapKey()
       await this.#rotateStale()
       await this.#deliverKeys()
@@ -1952,6 +2019,114 @@ export class LogApplicationSession {
     }
     for (const w of [...this.#settleWaiters]) w()
     this.#emitStatus()
+  }
+
+  /**
+   * Start each empty domain from the boot answer's checkpoint: fetch its bundle (its parts, in
+   * order) and hand it to the session, which checks it against the sequencer's statements and the
+   * claimer's role. A refused or missing checkpoint leaves the domain to replay from the genesis.
+   */
+  #readingCheckpoints = false
+
+  async #startFromCheckpoints(response: BootResponse): Promise<void> {
+    if (this.#checkpointTrust === 'none') return
+    this.#readingCheckpoints = true
+    try {
+      await this.#startFromCheckpointsNow(response)
+    } finally {
+      this.#readingCheckpoints = false
+    }
+  }
+
+  async #startFromCheckpointsNow(response: BootResponse): Promise<void> {
+    const candidates: { checkpoint: LadderCheckpoint; bundle: Uint8Array }[] = []
+    for (const [domain, cp] of Object.entries(response.bestCheckpoints)) {
+      if (cp === null || cp.bundle === undefined) continue
+      if (this.session.chainTipOf(domain) !== undefined || this.session.checkpointBaseOf(domain) !== undefined) continue
+      try {
+        const parts: Uint8Array[] = []
+        for (const ref of cp.bundle.refs) {
+          const bytes = await this.content.get(ref as BlobReference)
+          if (bytes === null) throw new Error('CHECKPOINT_BUNDLE_UNAVAILABLE')
+          parts.push(bytes)
+        }
+        candidates.push({ checkpoint: cp, bundle: concatParts(parts) })
+      } catch (err) {
+        this.checkpointNotes.set(domain, err instanceof Error ? err.message : String(err))
+      }
+    }
+    if (candidates.length === 0) return
+    const res = await this.session.installCheckpoints(candidates)
+    for (const r of res.refused) this.checkpointNotes.set(r.domain, r.reason)
+    for (const d of res.installed) {
+      this.checkpointNotes.delete(d)
+      const base = this.session.checkpointBaseOf(d)
+      if (base !== undefined) this.#checkpointedAt.set(d, base.position)
+    }
+  }
+
+  /**
+   * Publish a checkpoint of each domain (or of `domain`) at its verified chain tip: the state as
+   * content on the log (encrypted under the domain's group on a private domain), and a claim this
+   * device signs. Needs an owner or admin device. Returns the checkpoints published.
+   */
+  async publishCheckpoint(domain?: string): Promise<readonly LadderCheckpoint[]> {
+    const host = this.session.host
+    if (host === null) throw new Error('SESSION_NO_HOST')
+    const out: LadderCheckpoint[] = []
+    const domains = domain !== undefined ? [domain] : this.session.domains.map(d => d.domain)
+    for (const d of domains) {
+      const spec = this.session.domains.find(x => x.domain === d)
+      if (spec === undefined) throw new Error(`SESSION_UNKNOWN_DOMAIN:${d}`)
+      const bundle = await this.session.exportCheckpoint(d)
+      if (bundle === null) continue
+      const bytes = encodeCheckpointBundle(bundle)
+      const roots: string[] = []
+      const refs: BlobReference[] = []
+      for (let at = 0; at < bytes.byteLength || at === 0; at += CHECKPOINT_PART_BYTES) {
+        const part = bytes.subarray(at, Math.min(bytes.byteLength, at + CHECKPOINT_PART_BYTES))
+        const ref = await this.#contentStore.put(part, {
+          visibility: spec.label === 'public' ? 'public' : 'private',
+          mediaType: 'application/vnd.chronolog.checkpoint+cbor',
+          // Convergent under the group's key: devices publishing the same checkpoint put the same content
+          ...(spec.label === 'public' ? {} : { group: spec.label, deduplicate: true }),
+        })
+        const root = rootOf(ref)
+        await this.session.publishContent([root])
+        roots.push(root)
+        refs.push(ref)
+        if (bytes.byteLength === 0) break
+      }
+      out.push(await publishCheckpointClaim(host, this.logId, {
+        domain: d,
+        height: bundle.header.height,
+        stateRoot: bundle.stateRoot,
+        signer: this.identity,
+        bundle: { roots, refs },
+      }))
+      this.#checkpointedAt.set(d, bundle.header.position)
+    }
+    return out
+  }
+
+  /** Publish checkpoints of the domains `publishEvery` facts past their last one (owner and admin devices). */
+  async #checkpointIfDue(): Promise<void> {
+    // A Paranoid log's readers replay: nothing to publish for them
+    if (this.#checkpointEvery === 0 || !this.isAdministrator() || this.approvalScope === 'every') return
+    for (const spec of this.session.domains) {
+      const tip = this.session.chainTipOf(spec.domain)
+      if (tip === undefined) continue
+      const last = this.#checkpointedAt.get(spec.domain) ?? this.session.checkpointBaseOf(spec.domain)?.position ?? 0
+      if (tip.to - last < this.#checkpointEvery) continue
+      try {
+        await this.publishCheckpoint(spec.domain)
+        this.checkpointNotes.delete(spec.domain)
+      } catch (err) {
+        // A checkpoint is an optimization for readers: a failed one never fails the sync
+        this.checkpointNotes.set(spec.domain, err instanceof Error ? err.message : String(err))
+        this.#checkpointedAt.set(spec.domain, tip.to)
+      }
+    }
   }
 
   /** Take what sibling sessions over the same device store wrote (other tabs of a profile). */

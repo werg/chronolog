@@ -77,6 +77,7 @@ import type {
   SettlementContract,
   SettlementTrackerSnapshot,
   DomainSettlementStatement,
+  DomainFoldState,
   SettlementStatementBody,
   SignedFact,
 } from '@chronolog/kernel'
@@ -115,6 +116,8 @@ import {
   statementInChain,
   takeoverClauseOf,
   delegationViewEntries,
+  effectiveRole,
+  type AuthorityRegistersRecord,
 } from './datalog-authority.js'
 import {
   AUTHORITY_INDEX_FUNCTION,
@@ -721,6 +724,8 @@ export interface BootRequest {
   readonly authProof?: BootAuthProof
   readonly trustedClaimers?: ReadonlySet<string>
   readonly knownPositions?: Readonly<Record<string, number>>
+  /** `false`: the reader replays from the genesis, so the answer offers no checkpoints (and its delta starts where the reader stands). */
+  readonly checkpoints?: boolean
 }
 
 export interface BootResponse {
@@ -1256,6 +1261,67 @@ export function checkpointDerivation(logId: string, domain: string, statement: D
     params: { height: statement.height },
     limits: { maxFuel: 5_000_000 },
   }
+}
+
+/** The format of a checkpoint bundle's header (`LogSession.exportCheckpoint`). */
+export const LOG_CHECKPOINT_FORMAT = 'chronolog-checkpoint/v1'
+
+/**
+ * What a checkpoint states: a domain's settled fold at one of its statements, with the authority
+ * registers at the height that statement links, and the content nodes the state references.
+ */
+export interface LogCheckpointHeader {
+  readonly format: typeof LOG_CHECKPOINT_FORMAT
+  readonly logId: string
+  readonly domain: string
+  /** The domain statement the state stands at, its last position and its hash. */
+  readonly height: number
+  readonly position: number
+  readonly statementHash: string
+  readonly authority: { readonly height: number; readonly registers: AuthorityRegistersRecord }
+  readonly state: DomainFoldState
+  /** Hashes of the content nodes the bundle carries (the state's `cas:` references and their links). */
+  readonly nodes: readonly string[]
+}
+
+/** A checkpoint ready to publish: the header, its root (what a claim signs) and the content it names. */
+export interface LogCheckpointBundle {
+  readonly header: LogCheckpointHeader
+  readonly stateRoot: string
+  readonly nodes: readonly TransferredCasNode[]
+}
+
+/** Where a domain's settled fold starts when it booted from a checkpoint. */
+export interface LogCheckpointBase {
+  readonly height: number
+  readonly position: number
+  readonly authorityHeight: number
+  readonly state: DomainFoldState
+}
+
+/**
+ * A checkpoint header's encoding: the log service's wire JSON, which keeps the registers' maps
+ * and sets as the service stores them. The root is the hash of exactly these bytes.
+ */
+export function encodeCheckpointHeader(header: LogCheckpointHeader): string {
+  return encodeLogWire(header)
+}
+
+/** The root a checkpoint claim signs: the hash of its encoded header (which names its content by hash). */
+export function checkpointStateRoot(header: LogCheckpointHeader | string): string {
+  return bytesToHex(sha256Sync(utf8(typeof header === 'string' ? header : encodeCheckpointHeader(header))))
+}
+
+/** A checkpoint bundle's bytes (what is stored as content and fetched by readers). */
+export function encodeCheckpointBundle(bundle: LogCheckpointBundle): Uint8Array {
+  return encodeKernelCbor({ header: encodeCheckpointHeader(bundle.header), nodes: bundle.nodes })
+}
+
+/** A checkpoint bundle's header (as sent, and decoded) and content nodes. */
+export function decodeCheckpointBundle(bytes: Uint8Array): { readonly headerText: string; readonly header: LogCheckpointHeader; readonly nodes: readonly TransferredCasNode[] } {
+  const decoded = decodeKernelCbor(bytes) as { header?: unknown; nodes?: unknown }
+  if (typeof decoded?.header !== 'string' || !Array.isArray(decoded.nodes)) throw new Error('CHECKPOINT_BUNDLE_MALFORMED')
+  return { headerText: decoded.header, header: decodeLogWire(decoded.header) as LogCheckpointHeader, nodes: decoded.nodes as TransferredCasNode[] }
 }
 
 /** Sign a checkpoint claim for a domain statement as a single-signed `SignedFact` (`publishCheckpoint`). */
@@ -2496,8 +2562,9 @@ export class LogService {
         if (dom.spec.label !== 'public' && !authenticated) continue
         domainStatements[dName] = dom.tip!
 
-        // Choose newest acceptable checkpoint matching client's trustedClaimers rule
-        const allCps = dom.ladder.list()
+        // The newest checkpoint the reader accepts: none for a reader that replays, and none on a log
+        // whose every join needs approval (Paranoid: its readers compute the state themselves)
+        const allCps = request.checkpoints === false || log.authority.approvalScope === 'every' ? [] : dom.ladder.list()
         let bestCp: LadderCheckpoint | null = null
         for (let i = allCps.length - 1; i >= 0; i--) {
           const cp = allCps[i]!
@@ -2825,8 +2892,10 @@ export class LogService {
       readonly domain: string
       readonly height: number
       readonly stateRoot: string
-      /** The single-signed `SignedFact` claim by a principal that can write the domain (`signCheckpointClaim`). */
+      /** The single-signed `SignedFact` claim by an owner or admin of the log (`signCheckpointClaim`). */
       readonly claim: SignedFact
+      /** The bundle's parts as content on the log (`putContent` first): readers fetch the state from them. */
+      readonly bundle?: { readonly roots: readonly string[]; readonly refs: readonly unknown[] }
     },
   ): Promise<LadderCheckpoint> {
     return this.#run(async () => {
@@ -2849,13 +2918,26 @@ export class LogService {
         throw new Error('CHECKPOINT_CLAIM_MISMATCH')
       }
       const signerHex = matched.signerHex
-      if (!authorityAllows(log.authorityEval, signerHex, 'write', logId)) {
-        throw new Error('CHECKPOINT_CLAIM_UNAUTHORIZED')
+      // A checkpoint stands in for the history before it: only the log's owners and admins claim one
+      // (a reader checks the role again in the registers the checkpoint carries)
+      const role = effectiveRole(log.authority.toRecord(), authorityGenesisOf(log.genesis, log.chain), signerHex)
+      if (role !== 'owner' && role !== 'admin') throw new Error('CHECKPOINT_CLAIM_UNAUTHORIZED')
+      const bundle = params.bundle
+      if (bundle !== undefined) {
+        const roots: unknown = bundle.roots
+        const refs: unknown = bundle.refs
+        if (!Array.isArray(roots) || !Array.isArray(refs) || roots.length === 0 || roots.length > 256 || refs.length !== roots.length
+          || roots.some(r => typeof r !== 'string' || !/^[0-9a-f]{64}$/u.test(r)) || JSON.stringify(refs).length > 256 * 1024) {
+          throw new Error('CHECKPOINT_BUNDLE_INVALID')
+        }
+        for (const r of roots as string[]) {
+          if ((await this.#get<number>(LogStoreKeys.content(logId, r))) === null) throw new Error('CHECKPOINT_BUNDLE_UNKNOWN: put the bundle as content first')
+        }
       }
-      const cp: LadderCheckpoint = { height: params.height, stateRoot: params.stateRoot, claim }
+      const cp: LadderCheckpoint = { height: params.height, stateRoot: params.stateRoot, claim, ...(bundle !== undefined ? { bundle: { roots: [...bundle.roots], refs: [...bundle.refs] } } : {}) }
       dom.ladder.add(cp)
       this.#saveDomain(log, params.domain)
-      await this.#retain(logId, [params.stateRoot])
+      await this.#retain(logId, [params.stateRoot, ...(bundle?.roots ?? [])])
       return cp
     })
   }
@@ -4653,6 +4735,8 @@ export async function publishCheckpointClaim(
     readonly height: number
     readonly stateRoot: string
     readonly signer: { readonly publicKey: Uint8Array; readonly signingSeed: Uint8Array }
+    /** Where readers fetch the state (`LogSession.exportCheckpoint`'s bundle, put as content in parts). */
+    readonly bundle?: { readonly roots: readonly string[]; readonly refs: readonly unknown[] }
   },
 ): Promise<LadderCheckpoint> {
   const genesis = await service.genesisOf(logId)
@@ -4671,7 +4755,7 @@ export async function publishCheckpointClaim(
   const statement = await service.getStatement(logId, params.domain, params.height, reader !== undefined ? { reader } : undefined)
   if (statement === null) throw new Error(`UNKNOWN_HEIGHT:${params.height}`)
   const claim = signCheckpointClaim({ logId, domain: params.domain, statement, stateRoot: params.stateRoot, signer: params.signer })
-  return service.publishCheckpoint(logId, { domain: params.domain, height: params.height, stateRoot: params.stateRoot, claim })
+  return service.publishCheckpoint(logId, { domain: params.domain, height: params.height, stateRoot: params.stateRoot, claim, ...(params.bundle !== undefined ? { bundle: params.bundle } : {}) })
 }
 
 /** `admitter` signs an `admit` fact for `principalHex`; the service sequences it with any lockboxes. */
@@ -5533,6 +5617,15 @@ export class LogSession {
       if (!byEpoch) this.#groupKeys.set(k.group, (byEpoch = new Map<number, Uint8Array>()))
       byEpoch.set(k.epoch, k.key)
     }
+    if (loaded.authorityBase !== null) {
+      // A checkpoint's authority, verified when it was installed: the view goes on from it
+      const b = loaded.authorityBase
+      const chain = sequencerChainOf(genesis, this.#takeovers, { nowMs: this.#now() })
+      const registers = AuthorityRegisters.fromRecord(decodeLogWire(b.registers) as AuthorityRegistersRecord)
+      const evaluation = evaluateAuthority(authorityGenesisAtEpoch(authorityGenesisOf(genesis), chain, b.epoch), registers, b.timeMs)
+      this.#authorityView = this.#newAuthorityView(genesis, { height: b.height, registers, evaluation })
+    }
+    for (const [domain, base] of loaded.domainBases) if (this.#domainSpecs.has(domain)) this.#checkpointBases.set(domain, base)
     if (loaded.authority.length > 0 || loaded.authorityCursor > 0) {
       this.#ensureAuthorityView(genesis).ingest(loaded.authority)
       this.#authorityCursor = loaded.authorityCursor
@@ -5548,6 +5641,8 @@ export class LogSession {
         const st = settled?.get(factId)
         if (st === undefined) continue
         ids.add(factId)
+        const cp = this.#checkpointBases.get(domain)
+        if (cp !== undefined && st.height <= cp.height) continue
         history.push({ height: st.height, position: st.position, factId, fact, statementTimeMs: st.statementTimeMs, links: st.links })
       }
       history.sort((a, b) => a.height - b.height || a.position - b.position)
@@ -5650,6 +5745,50 @@ export class LogSession {
       if (after !== undefined && (rec.height < after.height || (rec.height === after.height && rec.position <= after.position))) continue
       if (rec.fact.target.kind !== 'family') continue
       out.push({ height: rec.height, position: rec.position, factId: rec.factId, fact: rec.fact })
+    }
+    return out
+  }
+
+  /**
+   * `familyFacts`, reaching before the domain's checkpoint when the session started from one: the
+   * settled facts the checkpoint stands in for are fetched from the service (a page at a time),
+   * each in a statement the sequencer signed that commits to it, each fact's signature checked. They
+   * are returned, not folded or kept. After the checkpoint, the local history answers.
+   */
+  async fetchFamilyFacts(
+    domain: string,
+    { after, limit = 100 }: { readonly after?: { readonly height: number; readonly position: number }; readonly limit?: number } = {},
+  ): Promise<readonly { readonly height: number; readonly position: number; readonly factId: string; readonly fact: SignedFact }[]> {
+    const base = this.#checkpointBases.get(domain)
+    const from = after?.position ?? 0
+    if (base === undefined || from >= base.position || !this.host) return this.familyFacts(domain, { ...(after !== undefined ? { after } : {}), limit })
+    const spec = this.#domainSpecs.get(domain)
+    if (spec?.label !== 'public') throw new Error(`FAMILY_IMPORT_PRIVATE_DOMAIN:${domain}`)
+    const out: { height: number; position: number; factId: string; fact: SignedFact }[] = []
+    let cursor = from
+    while (out.length < limit && cursor < base.position) {
+      const pulled = await this.#withHostClock(() => this.host!.pullAfter(this.logId, domain, cursor))
+      const settling = await this.#settlingStatements(domain, pulled.entries, pulled.statements, pulled.takeovers)
+      let reached = cursor
+      for (const e of [...pulled.entries].sort((a, b) => a.position - b.position)) {
+        if (e.position <= reached) continue
+        // In order, each in a statement that verified; anything else ends the page (never skipped)
+        if (e.position !== reached + 1 || !settling.has(e.statementHeight)) break
+        reached = e.position
+        if (e.position > base.position) break
+        const fact = e.publicFact
+        if (fact === undefined || !targetMatchesLog(fact.target, this.#genesis ?? { logId: this.logId }) || !verifySignedFact(fact)) continue
+        if (fact.target.kind !== 'family') continue
+        out.push({ height: e.statementHeight, position: e.position, factId: e.factId, fact })
+        if (out.length >= limit) break
+      }
+      if (reached === cursor) throw new Error(`FAMILY_HISTORY_UNAVAILABLE:${domain}@${cursor}`)
+      cursor = reached
+    }
+    if (out.length < limit) {
+      const last = out[out.length - 1]
+      const rest = this.familyFacts(domain, { after: last !== undefined ? { height: last.height, position: last.position } : { height: base.height, position: base.position }, limit: limit - out.length })
+      out.push(...rest)
     }
     return out
   }
@@ -6094,20 +6233,29 @@ export class LogSession {
 
   #ensureAuthorityView(genesis: DomainLogGenesis): LogAuthorityView {
     if (this.#authorityView === null) {
-      const base = authorityGenesisOf(genesis)
-      this.#authorityView = new LogAuthorityView({
-        logId: this.logId,
-        genesisAt: epoch => {
-          if (this.#chainFor?.takeovers !== this.#takeovers) {
-            this.#chainFor = { takeovers: this.#takeovers, chain: sequencerChainOf(genesis, this.#takeovers, { nowMs: this.#now() }) }
-          }
-          return authorityGenesisAtEpoch(base, this.#chainFor.chain, epoch)
-        },
-      })
+      this.#authorityView = this.#newAuthorityView(genesis)
       // Folds made without the log's authority are redone under it
       this.#settledEngines.clear()
     }
     return this.#authorityView
+  }
+
+  /** An authority view of this log: from the genesis, or from a verified `base` (a checkpoint's). */
+  #newAuthorityView(
+    genesis: DomainLogGenesis,
+    base?: { readonly height: number; readonly registers: AuthorityRegisters; readonly evaluation: ReferenceResult },
+  ): LogAuthorityView {
+    const authorityGenesis = authorityGenesisOf(genesis)
+    return new LogAuthorityView({
+      logId: this.logId,
+      genesisAt: epoch => {
+        if (this.#chainFor?.takeovers !== this.#takeovers) {
+          this.#chainFor = { takeovers: this.#takeovers, chain: sequencerChainOf(genesis, this.#takeovers, { nowMs: this.#now() }) }
+        }
+        return authorityGenesisAtEpoch(authorityGenesis, this.#chainFor.chain, epoch)
+      },
+      ...(base !== undefined ? { base } : {}),
+    })
   }
 
   /** Pull the authority domain's new facts and fold them; returns how many were new. One pull at a time. */
@@ -6276,6 +6424,198 @@ export class LogSession {
       importedViewRoots: Object.freeze(importedViewRoots),
       stateRoot,
     }
+  }
+
+  // ── Checkpoints: a domain's settled state as data, so a reader starts from it, not from height 0 ──
+
+  /** Domains whose settled fold starts from a checkpoint instead of the genesis (`installCheckpoints`). */
+  readonly #checkpointBases = new Map<string, LogCheckpointBase>()
+
+  /** Where a domain's settled fold starts: its checkpoint, if it booted from one. */
+  checkpointBaseOf(domain: string): { readonly height: number; readonly position: number } | undefined {
+    const b = this.#checkpointBases.get(domain)
+    return b === undefined ? undefined : { height: b.height, position: b.position }
+  }
+
+  /**
+   * The domain's settled state at its verified chain tip, as a checkpoint bundle: the state, the
+   * content it references (SQLite pages and the like), and the authority registers at the height
+   * the tip links, so a reader needs no history before it. `null` while settled facts wait to be
+   * folded or the tip is not yet reached. `stateRoot` is what a claim signs.
+   */
+  async exportCheckpoint(domain: string): Promise<LogCheckpointBundle | null> {
+    if (!this.#domainSpecs.has(domain)) throw new Error(`SESSION_UNKNOWN_DOMAIN:${domain}`)
+    if (this.#authorityView === null) return null
+    await this.#rebuildDomainEngine(domain)
+    return this.#withDomainLock(domain, async () => {
+      const base = this.#settledEngines.get(domain)
+      const settled = this.#settledHistory.get(domain) ?? []
+      const tip = this.#chainTips.get(domain)
+      if (base === undefined || tip === undefined || base.applied !== settled.length) return null
+      if ((this.#cursors.get(domain) ?? 0) !== tip.to) return null
+      const authorityHeight = tip.statement.links.authorityHeight
+      if (this.#authorityView!.height < authorityHeight || this.#authorityView!.baseHeight > authorityHeight) return null
+      const authority = this.#authorityView!.at(authorityHeight)
+      const state = base.engine.exportState()
+      const nodes = await this.#contentClosure(state)
+      const header: LogCheckpointHeader = {
+        format: LOG_CHECKPOINT_FORMAT,
+        logId: this.logId,
+        domain,
+        height: tip.height,
+        position: tip.to,
+        statementHash: tip.hash,
+        authority: { height: authority.height, registers: authority.registers.toRecord() },
+        state,
+        nodes: nodes.map(n => n.hash),
+      }
+      return { header, stateRoot: checkpointStateRoot(header), nodes }
+    })
+  }
+
+  /** Every content node the state references (`cas:sha256-…` values) and everything they link. */
+  async #contentClosure(state: DomainFoldState): Promise<TransferredCasNode[]> {
+    const cas = this.#modulePrograms?.options.cas
+    if (cas === undefined) return []
+    const roots = new Set<string>()
+    const scan = (v: unknown): void => {
+      if (typeof v === 'string') {
+        const m = /^cas:sha256-([0-9a-f]{64})$/u.exec(v)
+        if (m !== null) roots.add(m[1]!)
+      } else if (Array.isArray(v)) for (const x of v) scan(x)
+      else if (v !== null && typeof v === 'object') for (const x of Object.values(v as Record<string, unknown>)) scan(x)
+    }
+    for (const [, , value] of state.topics) scan(value)
+    const out: TransferredCasNode[] = []
+    const seen = new Set<string>()
+    const todo = [...roots]
+    while (todo.length > 0) {
+      const hash = todo.pop()!
+      if (seen.has(hash)) continue
+      seen.add(hash)
+      let partition: 'public' | 'private' = 'public'
+      let encoded = await cas.getRaw(hash, 'public')
+      if (encoded === null) {
+        encoded = await cas.getRaw(hash, 'private')
+        partition = 'private'
+      }
+      if (encoded === null) throw new Error(`CHECKPOINT_CONTENT_MISSING:${hash}`)
+      out.push({ hash, encoded, partition })
+      for (const link of decodeCasNode(encoded).links) if (!seen.has(link)) todo.push(link)
+    }
+    out.sort((a, b) => (a.hash < b.hash ? -1 : a.hash > b.hash ? 1 : 0))
+    return out
+  }
+
+  /**
+   * Start empty domains from checkpoints instead of their history. Each bundle must hash to its
+   * claim's output root, the claim must name the domain's statement the bundle stands at, that
+   * statement and the authority statement it links must be signed in the sequencer chain, and the
+   * bundle's authority registers must rebuild the authority root that statement signs: so the
+   * reader takes only the sequencer's word (as it does for order) plus the claimer's for the fold.
+   * `trust` decides whose claims count; the default takes a claimer that held one of
+   * `trustedRoles` (owner or admin) in those verified registers. The authority starts from the
+   * lowest checkpoint's height, so every domain's later facts fold under heights it can answer.
+   * Returns the domains installed and why others were not (they replay from the genesis instead).
+   */
+  async installCheckpoints(
+    candidates: readonly { readonly checkpoint: LadderCheckpoint; readonly bundle: Uint8Array }[],
+    options?: { readonly trustedRoles?: readonly AuthorityRole[] },
+  ): Promise<{ readonly installed: readonly string[]; readonly refused: readonly { readonly domain: string; readonly reason: string }[] }> {
+    const trustedRoles = new Set<AuthorityRole>(options?.trustedRoles ?? ['owner', 'admin'])
+    const refused: { domain: string; reason: string }[] = []
+    const installed: string[] = []
+    if (!this.host) return { installed, refused: candidates.map(() => ({ domain: '?', reason: 'SESSION_NO_HOST' })) }
+    const genesis = await this.#logGenesis()
+    const chain = sequencerChainOf(genesis, this.#takeovers, { nowMs: this.#now() })
+    const authorityGenesis = authorityGenesisOf(genesis)
+    const accepted: { header: LogCheckpointHeader; nodes: readonly TransferredCasNode[]; statement: DomainSettlementStatement; authority: { statement: DomainSettlementStatement; registers: AuthorityRegisters; evaluation: ReferenceResult } }[] = []
+    for (const { checkpoint, bundle } of candidates) {
+      let domain = '?'
+      try {
+        const decoded = decodeCheckpointBundle(bundle)
+        const header = decoded.header
+        domain = String(header?.domain)
+        const spec = this.#domainSpecs.get(domain)
+        if (header?.format !== LOG_CHECKPOINT_FORMAT || header.logId !== this.logId || spec === undefined) throw new Error('CHECKPOINT_NOT_THIS_LOG')
+        if (checkpointStateRoot(decoded.headerText) !== checkpoint.stateRoot || header.height !== checkpoint.height) throw new Error('CHECKPOINT_ROOT_MISMATCH')
+        if ((this.#cursors.get(domain) ?? 0) > 0 || (this.#settledHistory.get(domain)?.length ?? 0) > 0) throw new Error('CHECKPOINT_DOMAIN_NOT_EMPTY')
+        const signed = spec.label !== 'public'
+        const statement = await this.host.getStatement(this.logId, domain, header.height, signed ? { reader: this.#request('pull', this.logId, { domain }) } : undefined)
+        if (statement === null || statement.domain !== domain || statement.log !== this.logId || !statementInChain(chain, statement)) throw new Error('CHECKPOINT_STATEMENT_UNSIGNED')
+        if (computeStatementHash(statement) !== header.statementHash || statement.to !== header.position) throw new Error('CHECKPOINT_STATEMENT_MISMATCH')
+        if (statement.links.authorityHeight !== header.authority.height) throw new Error('CHECKPOINT_AUTHORITY_HEIGHT_MISMATCH')
+        // The claim: signed, by a principal this reader trusts, over this statement's checkpoint derivation
+        const expectedDrv = computeDerivationHash(checkpointDerivation(this.logId, domain, statement))
+        const claim = extractClaimAssertions(checkpoint.claim).find(c => c.derivationHash === expectedDrv && c.outputRoot === checkpoint.stateRoot && c.height === header.height)
+        if (claim === undefined) throw new Error('CHECKPOINT_CLAIM_INVALID')
+        const authority = await this.#verifiedAuthorityAt(chain, authorityGenesis, header.authority.height, header.authority.registers)
+        const role = effectiveRole(authority.registers.toRecord(), authorityGenesis, claim.signerHex)
+        if (role === null || !trustedRoles.has(role)) throw new Error('CHECKPOINT_CLAIMER_UNTRUSTED')
+        // A Paranoid log (every join approved): its readers compute the state themselves
+        if (authority.registers.approvalScope === 'every') throw new Error('CHECKPOINT_PARANOID_LOG')
+        // The content: every node the header names, each hashing to its name
+        const byHash = new Map(decoded.nodes.map(n => [n.hash, n]))
+        if (header.nodes.some(h => !byHash.has(h)) || decoded.nodes.length !== header.nodes.length) throw new Error('CHECKPOINT_CONTENT_INCOMPLETE')
+        accepted.push({ header, nodes: decoded.nodes, statement, authority: { statement: authority.statement, registers: authority.registers, evaluation: authority.evaluation } })
+      } catch (err) {
+        refused.push({ domain, reason: err instanceof Error ? err.message : String(err) })
+      }
+    }
+    if (accepted.length === 0) return { installed, refused }
+    // The authority starts at the lowest checkpoint's height (only on a session that has none yet)
+    const lowest = accepted.reduce((a, b) => (a.header.authority.height <= b.header.authority.height ? a : b))
+    if (this.#authorityView === null && this.#authorityCursor === 0) {
+      const st = lowest.authority.statement
+      this.#authorityView = this.#newAuthorityView(genesis, { height: st.height, registers: lowest.authority.registers, evaluation: lowest.authority.evaluation })
+      const tip: ChainTip = { height: st.height, hash: computeStatementHash(st), to: st.to, statement: st }
+      this.#store?.putAuthorityBase({ height: st.height, epoch: st.epoch, timeMs: st.time, registers: encodeLogWire(lowest.header.authority.registers) })
+      this.#setCursor(AUTHORITY_DOMAIN, st.to, tip)
+    }
+    const view = this.#authorityView
+    for (const a of accepted) {
+      const { header } = a
+      if (view === null || view.baseHeight > header.authority.height) {
+        refused.push({ domain: header.domain, reason: 'CHECKPOINT_AUTHORITY_AHEAD' })
+        continue
+      }
+      const cas = this.#modulePrograms?.options.cas
+      if (cas !== undefined && a.nodes.length > 0) await cas.putManyVerified(a.nodes.map(n => ({ hash: n.hash, bytes: n.encoded, partition: n.partition })))
+      const base: LogCheckpointBase = { height: header.height, position: header.position, authorityHeight: header.authority.height, state: header.state }
+      this.#checkpointBases.set(header.domain, base)
+      this.#store?.putDomainBase(header.domain, base)
+      this.#settledEngines.delete(header.domain)
+      const tip: ChainTip = { height: a.statement.height, hash: header.statementHash, to: header.position, statement: a.statement }
+      this.#setCursor(header.domain, header.position, tip)
+      installed.push(header.domain)
+    }
+    for (const d of installed) await this.#rebuildDomainEngine(d)
+    if (installed.length > 0) this.#notifyChange(installed)
+    return { installed, refused }
+  }
+
+  /**
+   * The authority registers at `height`, checked against the authority statement the sequencer
+   * signed there: they must rebuild its `authorityRoot` (the index covers every register row and
+   * every derived `can` tuple, so equal roots mean equal authority).
+   */
+  async #verifiedAuthorityAt(
+    chain: SequencerChain,
+    authorityGenesis: AuthorityGenesis,
+    height: number,
+    record: AuthorityRegistersRecord,
+  ): Promise<{ statement: DomainSettlementStatement; registers: AuthorityRegisters; evaluation: ReferenceResult }> {
+    const statement = await this.host!.getStatement(this.logId, AUTHORITY_DOMAIN, height)
+    if (statement === null || statement.domain !== AUTHORITY_DOMAIN || statement.log !== this.logId || !statementInChain(chain, statement)) {
+      throw new Error('CHECKPOINT_AUTHORITY_STATEMENT_UNSIGNED')
+    }
+    const registers = AuthorityRegisters.fromRecord(record)
+    const genesisAt = authorityGenesisAtEpoch(authorityGenesis, chain, statement.epoch)
+    const evaluation = evaluateAuthority(genesisAt, registers, statement.time)
+    const scratch = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const { root } = await commitAuthorityIndex(scratch, null, registers, evaluation)
+    if (root !== statement.context?.['authorityRoot']) throw new Error('CHECKPOINT_AUTHORITY_ROOT_MISMATCH')
+    return { statement, registers, evaluation }
   }
 
   /** Number of currently pinned immutable snapshots (prevents premature CAS GC while handles are open). */
@@ -6754,6 +7094,14 @@ export class LogSession {
   async bootFromHost(options?: {
     readonly authenticated?: boolean
     readonly trustedClaimers?: ReadonlySet<string>
+    /** `false`: replay from the genesis; the boot answer offers no checkpoints. */
+    readonly checkpoints?: boolean
+    /**
+     * Runs once the boot answer is in and lockboxes are open, before the authority is pulled: the
+     * place to start empty domains from the answer's checkpoints (`installCheckpoints`), so
+     * neither the authority nor the domains are replayed from the genesis.
+     */
+    readonly beforeCatchUp?: (response: BootResponse) => Promise<void>
   }): Promise<{
     readonly response: BootResponse
     readonly principalProofVerified: boolean
@@ -6777,6 +7125,7 @@ export class LogSession {
         logId: this.logId,
         ...(authProof !== undefined ? { authProof } : {}),
         ...(options?.trustedClaimers !== undefined ? { trustedClaimers: options.trustedClaimers } : {}),
+        ...(options?.checkpoints === false ? { checkpoints: false } : {}),
         knownPositions,
       })
     }
@@ -6807,6 +7156,8 @@ export class LogSession {
         // Ignore lockboxes not meant for us
       }
     }
+
+    if (options?.beforeCatchUp !== undefined) await options.beforeCatchUp(response)
 
     // The log's authority (public) comes first: domain commands fold under the heights they link
     await this.#pullAuthority()
@@ -7102,6 +7453,8 @@ export class LogSession {
     readonly overrideNoticeTags?: readonly string[]
     /** More commands of the same domain in the same fact (one atomic write). */
     readonly more?: readonly { readonly topic: string; readonly command: string; readonly input: unknown }[]
+    /** The request's command id (`COMMAND_ID_RE`), signed into the fact: a retry of it keeps it. */
+    readonly commandId?: string
   }): Promise<{
     readonly fact: SignedFact
     readonly factId: string
@@ -7140,6 +7493,7 @@ export class LogSession {
         ],
         ...(params.crossLinks !== undefined ? { crossLinks: params.crossLinks } : {}),
         nonce: globalThis.crypto.getRandomValues(new Uint8Array(12)),
+        ...(params.commandId !== undefined ? { commandId: params.commandId } : {}),
       },
       this.identity.signingSeed,
     )
@@ -7574,6 +7928,9 @@ export class LogSession {
       statementTimeMs: statement.time,
       links: statement.links,
     })
+    // A fact the domain's checkpoint already holds the effect of: settled, never folded again
+    const cp = this.#checkpointBases.get(domain)
+    if (cp !== undefined && statement.height <= cp.height) return
     // A statement settles a batch: within it, entries go in position order. A record arriving out
     // of order is inserted in place; only one landing before what the settled engine already folded
     // makes it fold again from the start
@@ -7593,6 +7950,25 @@ export class LogSession {
     history.splice(lo, 0, rec)
     const base = this.#settledEngines.get(domain)
     if (base !== undefined && lo < base.applied) this.#settledEngines.delete(domain)
+  }
+
+  /**
+   * The engine a domain's settled fold starts from: its checkpoint's state when it booted from
+   * one (with the programs its bindings name), else the genesis bindings.
+   */
+  async #baseEngine(domain: string): Promise<DomainFoldEngine> {
+    const engine = this.#freshEngine(domain)
+    const cp = this.#checkpointBases.get(domain)
+    if (cp === undefined) return engine
+    if (this.#authorityView !== null && this.#modulePrograms !== null) {
+      for (const b of this.#authorityView.bindings(cp.authorityHeight).values()) {
+        if (b.domain !== domain) continue
+        const program = await this.#programFor(b)
+        if (!engine.hasProgram(program.hash)) engine.registerProgram(program)
+      }
+    }
+    engine.importState(cp.state)
+    return engine
   }
 
   /** An engine with the domain's programs and initial bindings, nothing applied. */
@@ -7644,7 +8020,7 @@ export class LogSession {
   async #rebuildDomainEngineNow(domain: string): Promise<void> {
     let base = this.#settledEngines.get(domain)
     if (base === undefined) {
-      base = { engine: this.#freshEngine(domain), applied: 0 }
+      base = { engine: await this.#baseEngine(domain), applied: 0 }
       this.#settledEngines.set(domain, base)
     }
     const settled = this.#settledHistory.get(domain) ?? []

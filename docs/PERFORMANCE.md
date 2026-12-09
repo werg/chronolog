@@ -258,6 +258,11 @@ store read, one on receipt); private 16 MiB `put` fell from ~3–4.8 s to ~0.5 s
 
 ## Cold open and snapshot bootstrap
 
+**Page logs start from checkpoints.** A cold page-log reader installs the newest owner- or
+admin-claimed checkpoint of each domain and folds only the facts after it. Its signature
+verifications and reducer calls are O(tail), not O(history), and `log-checkpoint.test.ts`
+counts them. The rest of this section describes the `TopicKernel` engine.
+
 **Local storage provenance and snapshot verification.** Physical storage fast paths may reuse
 locally authenticated records; they do not let a snapshot authorize computed state. Current
 cold restoration independently replays retained originals before accepting a serialized cache

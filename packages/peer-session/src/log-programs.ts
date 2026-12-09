@@ -110,25 +110,28 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
         method: 'reduce',
         state: (state ?? null) as JsonValue,
         payload: (input ?? null) as JsonValue,
+        // `opId` names this write; `operationId` names the request it carries (the fact's signed
+        // `commandId`, else its intent id), which a retry of the request keeps
         tx: {
           logId: options.logId,
           opId: ctx.intentId,
           author: ctx.authorHex,
           authorTimestampMs: ctx.effectiveTimeMs,
-          operationId: ctx.intentId,
+          operationId: ctx.commandId,
           intent: command,
           visibility: ctx.label === 'public' ? 'public' : 'encrypted',
           updates: [{ topic: ctx.topic, input: (input ?? null) as JsonValue }],
           updateIndex: 0,
         },
-        // `ctx.effectId(slot)`: driven by semantic `intentId` (independent of outer signatures/evidence)
+        // `ctx.effectId(slot)`: the request identity `(logId, application, scope, author, commandId)`,
+        // so a retried request derives the same effect ids
         effectIdentity: {
           request: {
             logId: options.logId,
             topic: 'application',
             partition: ctx.label === 'public' ? 'public' : `encrypted/${ctx.label}`,
             author: ctx.authorHex,
-            commandId: ctx.intentId,
+            commandId: ctx.commandId,
           },
           prefix: '',
         },
