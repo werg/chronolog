@@ -5,12 +5,14 @@
  *   2. Bounded `tla-ts`, including the ownership-fence model (OwnershipFences)
  *   3. Production application replay, request conflicts and stable command effect identities
  *   4. WASI process derivation with logical time, intent-seeded randomness and page commits
+ *   5. Experimental automatic Wasm continuations, with fresh instances and renewable quanta
  *
  * Runs the EXACT same verification workload across:
  *   - Two independent Node subprocesses
  *   - Real Chromium via Playwright (when installed in node_modules/.pnpm)
  *
- * Fails unless EVERY host produces byte-identical `drvRef` and `outputRef` CAS hashes.
+ * Fails unless EVERY host produces identical verification hashes, application observations,
+ * and experimental continuation checkpoint/memory/global-image hashes.
  */
 import { execFileSync } from 'node:child_process'
 import console from 'node:console'
@@ -26,17 +28,70 @@ const here = dirname(fileURLToPath(import.meta.url))
 const root = resolve(here, '..')
 const { values } = parseArgs({ options: { 'chromium-executable': { type: 'string' }, 'require-browser': { type: 'boolean', default: false } } })
 
+// Compile offline once. Every host then executes identical transformed bytes; Binaryen is
+// never bundled into the browser/runtime. Compiler repeatability has a separate unit test.
+const CONTINUATION_WAT = `(module
+  (type $step (func (param i32) (result i32)))
+  (memory (export "memory") 1 2)
+  (global $wide (mut i64) (i64.const 9007199254740993))
+  (table 1 1 funcref) (elem (i32.const 0) $step)
+  (func $step (type $step) (param $x i32) (result i32)
+    (global.set $wide (i64.add (global.get $wide) (i64.const 1)))
+    (i32.add (local.get $x) (i32.const 7)))
+  (func (export "run") (param $n i32) (result i64)
+    (local $i i32) (local $sum i32)
+    (loop $again
+      (local.set $sum (i32.add (local.get $sum)
+        (call_indirect (type $step) (local.get $i) (i32.const 0))))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br_if $again (i32.lt_u (local.get $i) (local.get $n))))
+    (i32.store (i32.const 0) (local.get $sum))
+    (i64.store (i32.const 8) (global.get $wide))
+    (i64.add (global.get $wide) (i64.extend_i32_u (local.get $sum)))))`
+const continuationProgram = JSON.parse(execFileSync(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', `
+  import binaryen from 'binaryen';
+  import { compileWasmContinuationPrototype } from './tools/prototypes/compile-wasm-continuation.ts';
+  const module = binaryen.parseText(${JSON.stringify(CONTINUATION_WAT)});
+  let bytes; try { bytes = module.emitBinary(); } finally { module.dispose(); }
+  const program = await compileWasmContinuationPrototype(bytes, { maxMemoryBytes: 131072, stackMemoryBytes: 65536 });
+  console.log(JSON.stringify({ ...program, bytes: [...program.bytes] }));
+`], { cwd: root, encoding: 'utf8' }).trim())
+
 const PROBE_FN = `
-import { utf8 } from '@chronolog/canonical';
+import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical';
 import { casRef, ContentAddressedStore, MemoryBytesStore, decodeVerifyResultNode, putBlobDag, putDerivationNode, putPackageDag, putTreeDag } from '@chronolog/records';
 import { createWasiProcessRunner, decodeWasiProcessResultNode, evaluateDerivation, QuickJsSandbox, TopicKernel, verifyReducerPackage } from '@chronolog/materializer';
 import { DEFAULT_RUNTIME_MANIFEST, operationIdDigest } from '@chronolog/protocol';
 import { createTlaTsDerivationRunner } from './packages/verify/src/tla.ts';
 import { buildTestWasiProcWasm } from './packages/materializer/src/wasi-process-test-fixture.ts';
+import { runWasmContinuationQuantum } from './packages/materializer/src/wasm-continuation-prototype.ts';
 
 const PINNED_TLA_REF = 'cas:sha256-' + '42'.repeat(32);
 const FENCES_SPEC = ${JSON.stringify(readFileSync(join(root, 'specs/tla/OwnershipFences.tla'), 'utf8'))};
 const FENCES_CONFIG = ${JSON.stringify(readFileSync(join(root, 'specs/tla/OwnershipFences.cfg'), 'utf8'))};
+const CONTINUATION_PROGRAM = ${JSON.stringify(continuationProgram)};
+
+async function continuationProbe() {
+  const program = { ...CONTINUATION_PROGRAM, bytes: Uint8Array.from(CONTINUATION_PROGRAM.bytes) };
+  const hashes = [];
+  const schedule = [3, 11, 5];
+  let checkpoint;
+  for (let step = 0; step < 256; step++) {
+    const outcome = await runWasmContinuationQuantum(program, {
+      entry: 'run', args: [12], fuelPolicy: 'per-transition', maxFuel: 64,
+      quantumFuel: schedule[step % schedule.length],
+    }, checkpoint);
+    if (outcome.status === 'suspended') { checkpoint = outcome.checkpoint; hashes.push(outcome.checkpointHash); continue; }
+    if (hashes.length === 0 || outcome.cumulativeFuelUsed <= 64n || outcome.value !== 9007199254741155n) {
+      throw new Error('continuation_observation_invalid');
+    }
+    return { program: program.moduleHash, transitions: step + 1, value: String(outcome.value),
+      cumulativeFuel: String(outcome.cumulativeFuelUsed),
+      checkpoints: bytesToHex(sha256Sync(utf8(JSON.stringify(hashes)))),
+      memory: bytesToHex(sha256Sync(outcome.memory)), globals: bytesToHex(sha256Sync(outcome.globals)) };
+  }
+  throw new Error('continuation_progress_failed');
+}
 
 export async function runVerifyProbe(wasmModule) {
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() });
@@ -117,9 +172,10 @@ export async function runVerifyProbe(wasmModule) {
     const application = { revision: computed.revision.digest, state: kernel.topic('app'),
       outcomes: computed.outcomes.map(outcome => ({ outcome: outcome.outcome, events: outcome.events.map(event => event.id) })) };
     kernel.dispose();
+    const continuation = await continuationProbe();
     return { qjsDrv: qjs.drvRef, qjsOut: qjs.outputRef, tlaDrv: tla.drvRef, tlaOut: tla.outputRef,
       fencesDrv: fences.drvRef, fencesOut: fences.outputRef,
-      processDrv: processResult.drvRef, processOut: processResult.outputRef, application };
+      processDrv: processResult.drvRef, processOut: processResult.outputRef, application, continuation };
 
   } finally {
     sandbox.dispose();
