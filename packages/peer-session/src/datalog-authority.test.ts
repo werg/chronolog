@@ -1391,6 +1391,16 @@ describe('guardian recovery', () => {
     // It holds every group its recovery role holds
     expect(s.submit(s.owner, [{ relation: 'group_policy', group: 'ops', policy: { roles: ['admin'] } }]).ok).toBe(true)
     expect(groupAdmits(s.regs(), s.genesis, 'ops', g.keyringHex)).toBe(true)
+    // and every group the account it recovers holds: an owner-only group, a group naming the account
+    expect(s.submit(s.owner, [{ relation: 'group_policy', group: 'own', policy: { owners: true } }]).ok).toBe(true)
+    expect(groupAdmits(s.regs(), s.genesis, 'own', g.keyringHex)).toBe(true)
+    expect(s.submit(s.owner, [{ relation: 'group_policy', group: 'named', policy: { accounts: ['acct:owner'] } }]).ok).toBe(true)
+    expect(groupAdmits(s.regs(), s.genesis, 'named', g.keyringHex)).toBe(true)
+    // but not another account's, nor one excluding its account
+    expect(s.submit(s.owner, [{ relation: 'group_policy', group: 'theirs', policy: { accounts: ['acct:other'] } }]).ok).toBe(true)
+    expect(groupAdmits(s.regs(), s.genesis, 'theirs', g.keyringHex)).toBe(false)
+    expect(s.submit(s.owner, [{ relation: 'group_policy', group: 'ops', policy: { roles: ['admin'], excludeAccountPrefixes: ['acct:'] } }]).ok).toBe(true)
+    expect(groupAdmits(s.regs(), s.genesis, 'ops', g.keyringHex)).toBe(false)
     // Guardians are not members
     for (const k of guardianKeys) expect(effectiveRole(s.regs(), s.genesis, k.publicKeyHex)).toBe(null)
     // Only guardians change the keyring

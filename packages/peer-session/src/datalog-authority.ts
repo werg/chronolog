@@ -2079,10 +2079,12 @@ export function groupAdmits(
 ): boolean {
   const policy = regs.groupPolicies?.get(group)
   if (policy === undefined) return true
-  const account = regs.accounts.get(principalHex) ?? regs.settledJoins.get(principalHex)
+  // The recovery keyring holds what the device it recovers will hold, the role and the account it
+  // recovers (an owner account's groups too): a recovered device opens it all
+  const keyring = regs.guardians?.keyringHex === principalHex ? regs.guardians : null
+  const account = keyring !== null ? keyring.accountId : regs.accounts.get(principalHex) ?? regs.settledJoins.get(principalHex)
   if (account !== undefined && policy.excludeAccountPrefixes?.some(p => account.startsWith(p))) return false
-  // The recovery keyring holds what the role it recovers holds: a recovered device opens it all
-  const role = regs.guardians?.keyringHex === principalHex ? regs.guardians.role : effectiveRole(regs, genesis, principalHex)
+  const role = keyring !== null ? keyring.role : effectiveRole(regs, genesis, principalHex)
   // A role admits every stronger role too (`roles: ['writer']` includes admins and owners), as everywhere else
   if (role !== null && policy.roles?.some(r => ROLE_RANK[role] >= ROLE_RANK[r])) return true
   if (policy.owners && (principalHex === genesis.creatorPublicKeyHex || (account !== undefined && regs.accountRoles.get(account) === 'owner'))) return true
