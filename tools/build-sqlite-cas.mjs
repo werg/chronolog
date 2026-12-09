@@ -1,17 +1,68 @@
-/* global console, process */
+#!/usr/bin/env node
+// Builds packages/sqlite-cas/wasm/sqlite-cas.{wasm,mjs} from source with the pinned Emscripten
+// toolchain (tools/lib/emscripten-toolchain.mjs) and records the toolchain, every source's hash,
+// the flags and the outputs' hashes in packages/sqlite-cas/wasm/manifest.json. The build is
+// reproducible: it copies the sources into a fresh temporary directory, compiles them by relative
+// path with that directory (and the toolchain's) mapped to fixed prefixes, in a scrubbed
+// environment with SOURCE_DATE_EPOCH, LC_ALL and TZ fixed, so the bytes do not depend on where the
+// checkout or the cache sits.
+//
+//   node tools/build-sqlite-cas.mjs           build, write the outputs and manifest, update the pins
+//                                             (SQLITE_CAS_BUILTIN_ID, DEFAULT_RUNTIME_MANIFEST)
+//   node tools/build-sqlite-cas.mjs --verify  rebuild from source and fail unless the bytes match
+//                                             the committed wasm, glue and manifest (CI)
+//   node tools/build-sqlite-cas.mjs --check   build nothing: fail when the sources, flags or
+//                                             toolchain changed since the manifest, the committed
+//                                             wasm or glue do not match it, or a pin is stale
+import { Buffer } from 'node:buffer'
 import { createHash } from 'node:crypto'
 import { spawnSync } from 'node:child_process'
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
+import console from 'node:console'
+import process from 'node:process'
+import { EMSCRIPTEN_TOOLCHAIN, installEmscripten, writeEmscriptenConfig } from './lib/emscripten-toolchain.mjs'
 
 const workspace = resolve(import.meta.dirname, '..')
 const pkgDir = join(workspace, 'packages/sqlite-cas')
-const vendorDir = join(pkgDir, 'vendor')
-const cDir = join(pkgDir, 'c')
 const distDir = join(pkgDir, 'wasm')
-mkdirSync(distDir, { recursive: true })
+const manifestPath = join(distDir, 'manifest.json')
+const driverPath = join(pkgDir, 'src/driver.ts')
+const protocolPath = join(workspace, 'packages/protocol/src/v2.ts')
+const sha256 = bytes => createHash('sha256').update(bytes).digest('hex')
 
-const emcc = process.env.EMSDK ? join(process.env.EMSDK, 'upstream/emscripten/emcc') : 'emcc'
+// Vendored upstream sources, pinned by hash: the build refuses any other bytes. Changing one is a
+// deliberate edit of this table (and a new builtin id), never a silent drift.
+//  - sqlite3.c (FTS5, JSON1 and R*Tree included): the SQLite 3.54.1 amalgamation (Fossil check-in
+//    555e07ef33f69a0957d24d8e555b702464a1) regenerated with the UPDATE/DELETE ... LIMIT parser
+//    (`SQLITE_UDL_CAPABLE_PARSER`). It differs from the release amalgamation (`upstream`) only in
+//    that define and inside parse.c; sqlite3.h and sqlite3ext.h are the release's.
+//  - sqlite-vec.c: sqlite-vec v0.1.9 (e9f598abfa0c06b328d8fe5da9c3760cce74be10) with local patches
+//    (INTEGER PRIMARY KEY shadow rowids, innocuous vtab, untyped int8/bit BLOB inserts);
+//    sqlite-vec.h is the release's.
+const VENDOR = Object.freeze({
+  'vendor/sqlite3.c': '75a4760a7b9727a4c4c877aec92eacf39e52a8f2921ce00bd33be6d3a8e8e254',
+  'vendor/sqlite3.h': 'd6c84557261893439b341d2e6c35187ae3ea24fbfd843ad94616f72d89242b8c',
+  'vendor/sqlite3ext.h': '48963abfefb41ac329ef9d706acb5eadba952a99a748285c9ded6b5e0942721b',
+  'vendor/sqlite-vec.c': '2ce3cbab643f407cdb6ad03f61dce793e59d3240ca4be374203e7d5eef1ea1d3',
+  'vendor/sqlite-vec.h': '8e4d7bfcd779c89bd19a6b2959fce24ee391b2eaf79a85a979377a36627cb060',
+})
+const UPSTREAM = Object.freeze({
+  sqlite: {
+    version: '3.54.1',
+    archive: 'https://www.sqlite.org/2026/sqlite-amalgamation-3540100.zip',
+    archiveSha256: '0a9c8e34352dad46006aa82836d5383bff9dc6bc9ce5a60553c05aa30e6ad1f9',
+  },
+  'sqlite-vec': {
+    version: 'v0.1.9',
+    archive: 'https://github.com/asg017/sqlite-vec/releases/download/v0.1.9/sqlite-vec-0.1.9-amalgamation.tar.gz',
+    archiveSha256: '3acd67cb4aff080c7050926fd3cf8227905fe5b7ee3829d8ee5024ab1283cf61',
+  },
+})
+const OWN_SOURCES = ['c/chronolog_sqlite_cas.c']
+// Compiled in this order (the link order is the order of this list)
+const COMPILE_UNITS = ['vendor/sqlite3.c', 'vendor/sqlite-vec.c', 'c/chronolog_sqlite_cas.c']
 
 const exportedFunctions = [
   '_malloc', '_free',
@@ -26,9 +77,10 @@ const exportedFunctions = [
   '_chronolog_validate_expr',
 ]
 
-const args = [
+// Every flag but the path maps, which name the temporary build and toolchain directories
+const FLAGS = Object.freeze([
   '-O2',
-  '-I', vendorDir,
+  '-I', 'vendor',
   '-DSQLITE_CORE',
   '-DSQLITE_ENABLE_FTS5',
   '-DSQLITE_ENABLE_JSON1',
@@ -58,33 +110,138 @@ const args = [
   '-sEXPORTED_RUNTIME_METHODS=["UTF8ToString","stringToUTF8","lengthBytesUTF8","HEAPU8","HEAPU32","getValue","setValue"]',
   '-Wno-unused-function',
   '-Wno-deprecated-non-prototype',
-  join(vendorDir, 'sqlite3.c'),
-  join(vendorDir, 'sqlite-vec.c'),
-  join(cDir, 'chronolog_sqlite_cas.c'),
-  '-o', join(distDir, 'sqlite-cas.mjs'),
-]
+  ...COMPILE_UNITS,
+  '-o', 'out/sqlite-cas.mjs',
+])
+// The fixed environment of the compiler (SOURCE_DATE_EPOCH fixes __DATE__/__TIME__ should any
+// source use them; none does today)
+const BUILD_ENV = Object.freeze({ SOURCE_DATE_EPOCH: '0', LC_ALL: 'C', TZ: 'UTC', PYTHONHASHSEED: '0' })
+const PREFIX_BUILD = '/chronolog/packages/sqlite-cas'
+const PREFIX_TOOLCHAIN = '/emsdk'
 
-console.log('Compiling sqlite-cas.wasm with emcc...')
-const res = spawnSync(emcc, args, { stdio: 'inherit', cwd: pkgDir })
-if (res.error) throw res.error
-if (res.status !== 0) process.exit(res.status ?? 1)
-
-const wasmBytes = readFileSync(join(distDir, 'sqlite-cas.wasm'))
-const sha256 = createHash('sha256').update(wasmBytes).digest('hex')
-const manifest = {
-  format: 1,
-  builtinId: `sqlite-cas@1#sha256-${sha256}`,
-  wasmSha256: sha256,
-  wasmBytes: wasmBytes.byteLength,
+function sourceFiles() {
+  const files = [...Object.keys(VENDOR), ...OWN_SOURCES].sort()
+  return files.map(path => ({ path, sha256: sha256(readFileSync(join(pkgDir, path))) }))
 }
-writeFileSync(join(distDir, 'manifest.json'), JSON.stringify(manifest, null, 2) + '\n')
-const driverPath = join(pkgDir, 'src/driver.ts')
-const driver = readFileSync(driverPath, 'utf8')
-if (!/export const SQLITE_CAS_BUILTIN_ID = '[^']+'/.test(driver)) throw new Error('SQLITE_BUILTIN_ID_DECLARATION_MISSING')
-writeFileSync(driverPath, driver.replace(/export const SQLITE_CAS_BUILTIN_ID = '[^']+'/, `export const SQLITE_CAS_BUILTIN_ID = '${manifest.builtinId}'`))
-const protocolPath = join(workspace, 'packages/protocol/src/v2.ts')
-const protocol = readFileSync(protocolPath, 'utf8')
-const sqlitePin = /'chronolog:sqlite': 'sqlite-cas@1#sha256-[0-9a-f]{64}'/
-if (!sqlitePin.test(protocol)) throw new Error('SQLITE_DEFAULT_RUNTIME_PIN_MISSING')
-writeFileSync(protocolPath, protocol.replace(sqlitePin, `'chronolog:sqlite': '${manifest.builtinId}'`))
-console.log('Built sqlite-cas.wasm:', manifest)
+
+/** One digest over the toolchain pin, the flags, the environment and every source. */
+function sourceDigest(sources) {
+  const h = createHash('sha256')
+  h.update(JSON.stringify({ toolchain: EMSCRIPTEN_TOOLCHAIN, flags: FLAGS, env: BUILD_ENV, prefixes: [PREFIX_BUILD, PREFIX_TOOLCHAIN] }))
+  for (const s of sources) h.update(`\0${s.path}\0${s.sha256}`)
+  return h.digest('hex')
+}
+
+function checkVendor(sources) {
+  const drift = sources.filter(s => Object.hasOwn(VENDOR, s.path) && VENDOR[s.path] !== s.sha256)
+  if (drift.length > 0) {
+    throw new Error(`SQLITE_CAS_VENDOR_UNPINNED: ${drift.map(s => `${s.path} is ${s.sha256}`).join('; ')}. Vendored sources change only with their pin in tools/build-sqlite-cas.mjs`)
+  }
+}
+
+/** Compile in a fresh temporary directory; returns the wasm and glue bytes. */
+async function build() {
+  const sources = sourceFiles()
+  checkVendor(sources)
+  const toolchain = await installEmscripten()
+  const dir = mkdtempSync(join(tmpdir(), 'chronolog-sqlite-cas-'))
+  try {
+    for (const { path } of sources) {
+      mkdirSync(join(dir, path, '..'), { recursive: true })
+      copyFileSync(join(pkgDir, path), join(dir, path))
+    }
+    mkdirSync(join(dir, 'out'))
+    const config = writeEmscriptenConfig(toolchain, join(dir, 'emscripten-config.py'))
+    // Nothing from the caller's environment that emcc or clang reads: no EMCC_CFLAGS, EM_*, CC...
+    const env = { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: dir, ...BUILD_ENV, EM_CONFIG: config }
+    const args = [
+      `-ffile-prefix-map=${dir}=${PREFIX_BUILD}`,
+      `-ffile-prefix-map=${toolchain.install}=${PREFIX_TOOLCHAIN}`,
+      ...FLAGS,
+    ]
+    console.log(`Compiling sqlite-cas.wasm with Emscripten ${EMSCRIPTEN_TOOLCHAIN.emscripten} in ${dir}...`)
+    const res = spawnSync(toolchain.emcc, args, { stdio: 'inherit', cwd: dir, env })
+    if (res.error) throw res.error
+    if (res.status !== 0) throw new Error(`SQLITE_CAS_BUILD_FAILED: emcc exited ${res.status}`)
+    const wasm = readFileSync(join(dir, 'out/sqlite-cas.wasm'))
+    const mjs = readFileSync(join(dir, 'out/sqlite-cas.mjs'))
+    if (wasm.includes(Buffer.from(dir)) || mjs.includes(Buffer.from(dir))) throw new Error('SQLITE_CAS_BUILD_PATH_EMBEDDED')
+    return { sources, wasm, mjs }
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+}
+
+function manifestFor({ sources, wasm, mjs }) {
+  const wasmSha256 = sha256(wasm)
+  return {
+    format: 2,
+    builtinId: `sqlite-cas@1#sha256-${wasmSha256}`,
+    wasmSha256,
+    wasmBytes: wasm.byteLength,
+    mjsSha256: sha256(mjs),
+    toolchain: EMSCRIPTEN_TOOLCHAIN,
+    sources,
+    upstream: UPSTREAM,
+    sourceSha256: sourceDigest(sources),
+  }
+}
+
+const driverPin = /export const SQLITE_CAS_BUILTIN_ID = '([^']+)'/
+const protocolPin = /'chronolog:sqlite': '(sqlite-cas@1#sha256-[0-9a-f]{64})'/
+
+function stalePins(builtinId) {
+  const problems = []
+  if (driverPin.exec(readFileSync(driverPath, 'utf8'))?.[1] !== builtinId) problems.push('SQLITE_CAS_BUILTIN_ID in packages/sqlite-cas/src/driver.ts')
+  if (protocolPin.exec(readFileSync(protocolPath, 'utf8'))?.[1] !== builtinId) problems.push("DEFAULT_RUNTIME_MANIFEST 'chronolog:sqlite' in packages/protocol/src/v2.ts")
+  return problems
+}
+
+const mode = process.argv.includes('--check') ? 'check' : process.argv.includes('--verify') ? 'verify' : 'build'
+const committed = () => JSON.parse(readFileSync(manifestPath, 'utf8'))
+
+if (mode === 'check') {
+  const manifest = committed()
+  const sources = sourceFiles()
+  const problems = []
+  try { checkVendor(sources) } catch (err) { problems.push(err.message) }
+  if (manifest.sourceSha256 !== sourceDigest(sources)) problems.push('the sources, flags or toolchain changed since sqlite-cas.wasm was built')
+  if (manifest.wasmSha256 !== sha256(readFileSync(join(distDir, 'sqlite-cas.wasm')))) problems.push('sqlite-cas.wasm does not match its manifest')
+  if (manifest.mjsSha256 !== sha256(readFileSync(join(distDir, 'sqlite-cas.mjs')))) problems.push('sqlite-cas.mjs does not match its manifest')
+  if (manifest.builtinId !== `sqlite-cas@1#sha256-${manifest.wasmSha256}`) problems.push('the manifest builtinId does not name its wasm')
+  problems.push(...stalePins(manifest.builtinId).map(p => `${p} is not ${manifest.builtinId}`))
+  if (problems.length > 0) {
+    console.error(`SQLITE_CAS_STALE: ${problems.join('; ')}. Run: pnpm build:sqlite-cas`)
+    process.exit(1)
+  }
+  console.log('sqlite-cas.wasm is up to date', manifest.wasmSha256)
+} else if (mode === 'verify') {
+  const built = manifestFor(await build())
+  const manifest = committed()
+  const differs = ['sourceSha256', 'wasmSha256', 'wasmBytes', 'mjsSha256', 'builtinId'].filter(k => built[k] !== manifest[k])
+  if (differs.length > 0) {
+    console.error(`SQLITE_CAS_NOT_REPRODUCED: a rebuild from source differs in ${differs.join(', ')}`)
+    for (const k of differs) console.error(`  ${k}: committed ${manifest[k]}, rebuilt ${built[k]}`)
+    process.exit(1)
+  }
+  const stale = stalePins(built.builtinId)
+  if (stale.length > 0) {
+    console.error(`SQLITE_CAS_PIN_STALE: ${stale.join('; ')} is not ${built.builtinId}`)
+    process.exit(1)
+  }
+  console.log('sqlite-cas.wasm reproduced from source:', built.wasmSha256)
+} else {
+  const out = await build()
+  const manifest = manifestFor(out)
+  mkdirSync(distDir, { recursive: true })
+  writeFileSync(join(distDir, 'sqlite-cas.wasm'), out.wasm)
+  writeFileSync(join(distDir, 'sqlite-cas.mjs'), out.mjs)
+  writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + '\n')
+  const driver = readFileSync(driverPath, 'utf8')
+  if (!driverPin.test(driver)) throw new Error('SQLITE_BUILTIN_ID_DECLARATION_MISSING')
+  writeFileSync(driverPath, driver.replace(driverPin, `export const SQLITE_CAS_BUILTIN_ID = '${manifest.builtinId}'`))
+  const protocol = readFileSync(protocolPath, 'utf8')
+  if (!protocolPin.test(protocol)) throw new Error('SQLITE_DEFAULT_RUNTIME_PIN_MISSING')
+  writeFileSync(protocolPath, protocol.replace(protocolPin, `'chronolog:sqlite': '${manifest.builtinId}'`))
+  console.log('Built sqlite-cas.wasm:', { builtinId: manifest.builtinId, wasmBytes: manifest.wasmBytes, mjsSha256: manifest.mjsSha256 })
+}

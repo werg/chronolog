@@ -11,11 +11,12 @@
   "scripts": {
     "build": "node tools/compile-std-programs.mjs && tsc -p tsconfig.build.json",
     "build:sqlite-cas": "node tools/build-sqlite-cas.mjs",
+    "check:sqlite-cas": "node tools/build-sqlite-cas.mjs --check",
     "build:authority-jet": "node tools/build-authority-jet.mjs",
     "typecheck": "tsc -p tsconfig.json",
     "lint": "eslint . --cache --cache-strategy content --cache-location node_modules/.cache/eslint/.eslintcache --max-warnings 0",
     "lint:fix": "pnpm lint --fix",
-    "check:commit": "node tools/compile-std-programs.mjs --check && node tools/check-reducer-env.mjs && pnpm lint && pnpm typecheck",
+    "check:commit": "node tools/compile-std-programs.mjs --check && node tools/check-reducer-env.mjs && node tools/build-sqlite-cas.mjs --check && pnpm lint && pnpm typecheck",
     "test": "vitest run",
     "test:fast": "vitest run --no-file-parallelism",
     "test:watch": "vitest",

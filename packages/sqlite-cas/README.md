@@ -19,4 +19,18 @@ Deterministic stock SQLite with FTS5 and `sqlite-vec`, compiled to a static `sql
 - **Authorizer and `chronolog/rls`:** `mode: 'admin' | 'user' | 'readonly'` with optional `ddl` allowlists (`createTable`, `alterTable`, `dropTable`, `indexOn`, `createView`, `dropView`), `PRAGMA recursive_triggers = ON`, and `db.validateExpr()` for Postgres-style write RLS triggers.
 - **Cloudflare Workers:** pass a pre-compiled `WebAssembly.Module` with `createSqliteCasDriver({ wasmModule })` to avoid runtime compilation.
 
-Inside reducers the driver is reached through `chronolog:sqlite` (`openDb`) or the `chronolog/sql` standard module. Rebuild the WASM with `pnpm build:sqlite-cas`.
+Inside reducers the driver is reached through `chronolog:sqlite` (`openDb`) or the `chronolog/sql` standard module.
+
+## Reproducible build and pinned toolchain
+
+`sqlite-cas.wasm` is a Tier 1 WASM module: logs pin its hash (`DEFAULT_RUNTIME_MANIFEST` builtin `chronolog:sqlite`, `SQLITE_CAS_BUILTIN_ID`), so anyone must be able to rebuild the same bytes from source.
+
+- **Toolchain:** Emscripten 4.0.16 (emscripten-releases commit `e68ea3dc5ca3eda4e2bba62359b033074e506925`), pinned in `tools/lib/emscripten-toolchain.mjs`. `node tools/install-emscripten.mjs [<absolute-cache-dir>]` fetches the official Linux x86_64 release archive, checks its SHA-256 (`c1ad0e92…7561`) before extracting it, and installs it under `$CHRONOLOG_EMSCRIPTEN_CACHE` (default `~/.cache/chronolog/emscripten`). No emsdk checkout, `latest` alias or global default is used. Other hosts are refused: their compilers are not qualified to produce the pinned bytes. The build uses the release's prebuilt sysroot with a frozen cache. 4.0.16 is the release that built the binary pinned before this pin existed, which it reproduces byte for byte.
+- **Sources:** `c/chronolog_sqlite_cas.c` plus the vendored `vendor/` files, each pinned by SHA-256 in `tools/build-sqlite-cas.mjs` (the build refuses any other bytes). `sqlite3.c` (FTS5, JSON1 and R*Tree included) is the SQLite 3.54.1 amalgamation regenerated with the `UPDATE/DELETE … LIMIT` parser. It differs from the release amalgamation only in `SQLITE_UDL_CAPABLE_PARSER` and inside `parse.c`. `sqlite-vec.c` is sqlite-vec v0.1.9 with local patches. `wasm/manifest.json` records the upstream archives and their digests.
+- **Determinism:** the build copies the sources into a fresh temporary directory and compiles them by relative path, in a fixed link order. It maps that directory and the toolchain to fixed prefixes (`-ffile-prefix-map`, which implies `-fdebug-prefix-map` and `-fmacro-prefix-map`). It runs emcc in a scrubbed environment (no `EMCC_CFLAGS`, `EM_*` or `CC` from the caller) with `SOURCE_DATE_EPOCH=0`, `LC_ALL=C` and `TZ=UTC`, and it fails if the build directory appears in the output. The bytes do not depend on where the checkout or the cache sits.
+- **Commands:**
+  - `pnpm build:sqlite-cas` rebuilds the module. It writes `wasm/sqlite-cas.{wasm,mjs}` and `wasm/manifest.json` (toolchain, source hashes, a digest over sources, flags and toolchain, and the output hashes) and updates both builtin-id pins.
+  - `pnpm build:sqlite-cas --verify` rebuilds from source and fails unless the bytes match the committed ones. CI's `sqlite-cas.wasm reproducible build` workflow runs it.
+  - `pnpm check:sqlite-cas` (part of `pnpm check:commit`) builds nothing. It fails when a source, flag or the toolchain changed since the manifest, when the committed wasm or glue do not match the manifest, or when a pin is stale.
+
+Changing the toolchain, a flag or a source changes the builtin id that new logs pin, so a toolchain upgrade is a deliberate change with its own CHANGELOG entry.

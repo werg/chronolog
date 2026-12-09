@@ -1,6 +1,53 @@
 {
-  "format": 1,
-  "builtinId": "sqlite-cas@1#sha256-4efd11cfeee830f3775b7010d10022325644d6499daa663bcfa1c5505a12e3c1",
-  "wasmSha256": "4efd11cfeee830f3775b7010d10022325644d6499daa663bcfa1c5505a12e3c1",
-  "wasmBytes": 1352690
+  "format": 2,
+  "builtinId": "sqlite-cas@1#sha256-e04c25ef69a97929d450959e142fc0a0c0ca36c5fee4b1dbb131b58bc7891673",
+  "wasmSha256": "e04c25ef69a97929d450959e142fc0a0c0ca36c5fee4b1dbb131b58bc7891673",
+  "wasmBytes": 1352626,
+  "mjsSha256": "7a2a016a4a8f681ee43797ccdd5154a0b80e4cf1ce06cda37f732f80b60c0510",
+  "toolchain": {
+    "emscripten": "4.0.16",
+    "releasesCommit": "e68ea3dc5ca3eda4e2bba62359b033074e506925",
+    "host": "linux-x86_64",
+    "archive": "https://storage.googleapis.com/webassembly/emscripten-releases-builds/linux/e68ea3dc5ca3eda4e2bba62359b033074e506925/wasm-binaries.tar.xz",
+    "archiveSha256": "c1ad0e9259eec965eb9724bbe5ca3fce45939da58d840f9eda71c52f83447561"
+  },
+  "sources": [
+    {
+      "path": "c/chronolog_sqlite_cas.c",
+      "sha256": "657cb84a9d4cb177818b033d806ef603f1ac7103f220bdc61ea1dc7d6e1866d8"
+    },
+    {
+      "path": "vendor/sqlite-vec.c",
+      "sha256": "2ce3cbab643f407cdb6ad03f61dce793e59d3240ca4be374203e7d5eef1ea1d3"
+    },
+    {
+      "path": "vendor/sqlite-vec.h",
+      "sha256": "8e4d7bfcd779c89bd19a6b2959fce24ee391b2eaf79a85a979377a36627cb060"
+    },
+    {
+      "path": "vendor/sqlite3.c",
+      "sha256": "75a4760a7b9727a4c4c877aec92eacf39e52a8f2921ce00bd33be6d3a8e8e254"
+    },
+    {
+      "path": "vendor/sqlite3.h",
+      "sha256": "d6c84557261893439b341d2e6c35187ae3ea24fbfd843ad94616f72d89242b8c"
+    },
+    {
+      "path": "vendor/sqlite3ext.h",
+      "sha256": "48963abfefb41ac329ef9d706acb5eadba952a99a748285c9ded6b5e0942721b"
+    }
+  ],
+  "upstream": {
+    "sqlite": {
+      "version": "3.54.1",
+      "archive": "https://www.sqlite.org/2026/sqlite-amalgamation-3540100.zip",
+      "archiveSha256": "0a9c8e34352dad46006aa82836d5383bff9dc6bc9ce5a60553c05aa30e6ad1f9"
+    },
+    "sqlite-vec": {
+      "version": "v0.1.9",
+      "archive": "https://github.com/asg017/sqlite-vec/releases/download/v0.1.9/sqlite-vec-0.1.9-amalgamation.tar.gz",
+      "archiveSha256": "3acd67cb4aff080c7050926fd3cf8227905fe5b7ee3829d8ee5024ab1283cf61"
+    }
+  },
+  "sourceSha256": "e3e48cdc42b2f61bc503e7c9959d0da890be59b86019e030d41471b194dfd068"
 }
