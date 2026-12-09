@@ -137,6 +137,10 @@ describe('exporting and verifying a log history', () => {
     const verified = await verifyLogHistory(await ownerSession.exportHistory({ factIds: [pending.factId, feedFact] }), { logId: genesis.logId })
     expect(verified.facts.map(f => [f.factId, f.settlement?.binding ?? null])).toEqual([[pending.factId, null], [feedFact, 'fact']])
     expect(verified.facts[0]!.operationId).toBe('observer-op-1')
+    // A device that never synced takes the genesis from its service to export its own write
+    const fresh = await open(owner)
+    const offline = await fresh.authorCommand({ domain: 'feed', topic: 'feed', command: 'add', input: { text: 'fresh' } })
+    expect((await verifyLogHistory(await fresh.exportHistory({ factIds: [offline.factId] }), { logId: genesis.logId })).facts[0]!.settlement).toBeNull()
     await ownerSession.syncWithHost()
     const settled = await verifyLogHistory(await ownerSession.exportHistory({ factIds: [pending.factId] }), { logId: genesis.logId })
     expect(settled.facts[0]!.settlement!.factId).toBe(pending.factId)

@@ -7833,8 +7833,11 @@ export class LogSession {
    */
   async exportHistory(request: LogHistoryRequest): Promise<LogHistoryExport> {
     const store = this.#store
-    const genesis = this.#genesis
-    if (store === null || genesis === null) throw historyFailure('notHeld', 'no device store keeps this log\'s history')
+    if (store === null) throw historyFailure('notHeld', 'no device store keeps this log\'s history')
+    // The genesis, checked against the log id, once this device took it (from its service if not yet)
+    let genesis = this.#genesis
+    if (genesis === null && this.host !== null) genesis = await this.#logGenesis().catch(() => null)
+    if (genesis === null) throw historyFailure('notHeld', 'this device holds no genesis of the log yet: sync with its service first')
     await store.flush()
     const r = request as Partial<{ domain: unknown; fromHeight: unknown; toHeight: unknown; factIds: unknown }> | null
     const heights = new Map<string, Set<number>>()
