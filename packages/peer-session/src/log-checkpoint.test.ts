@@ -142,6 +142,33 @@ describe('checkpoints: a reader starts from the newest trusted checkpoint, not f
     await app.close()
   }, 120_000)
 
+  it('a reader that started from a checkpoint fetches the family facts before it on demand (following, merging)', async () => {
+    const { host, owner, genesis } = await publicPage()
+    const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0, writeTarget: 'family', checkpoints: { publishEvery: 20 } })
+    for (let i = 0; i < 45; i++) await app.write('counter', 'inc', { i })
+    await app.sync()
+    await app.sync()
+    const reader = await LogApplicationSession.open({ genesis, identity: createLogIdentity(), host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+    await reader.sync()
+    expect(reader.session.checkpointBaseOf('app')).toBeDefined()
+    // What it holds is the tail; fetching pages through the rest, in order, ending at the tip
+    expect(reader.familyFacts({}, 1000).facts.length).toBeLessThan(45)
+    const seen: unknown[] = []
+    let place = {}
+    for (;;) {
+      const { facts, next } = await reader.fetchFamilyFacts(place, 7)
+      seen.push(...facts.map(f => f.factId))
+      place = next
+      if (facts.length < 7) break
+    }
+    expect(seen.length).toBe(45)
+    expect(new Set(seen).size).toBe(45)
+    const all = await reader.fetchFamilyFacts({}, 1000)
+    expect(all.facts.map(f => f.factId)).toEqual(app.familyFacts({}, 1000).facts.map(f => f.factId))
+    await reader.close()
+    await app.close()
+  }, 120_000)
+
   it('a Paranoid log (every join approved) has no checkpoints: its readers replay', async () => {
     const { host, owner, genesis } = await publicPage()
     const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0, checkpoints: { publishEvery: 5 } })

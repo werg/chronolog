@@ -5748,6 +5748,50 @@ export class LogSession {
   }
 
   /**
+   * `familyFacts`, reaching before the domain's checkpoint when the session started from one: the
+   * settled facts the checkpoint stands in for are fetched from the service (a page at a time),
+   * each in a statement the sequencer signed that commits to it, each fact's signature checked. They
+   * are returned, not folded or kept. After the checkpoint, the local history answers.
+   */
+  async fetchFamilyFacts(
+    domain: string,
+    { after, limit = 100 }: { readonly after?: { readonly height: number; readonly position: number }; readonly limit?: number } = {},
+  ): Promise<readonly { readonly height: number; readonly position: number; readonly factId: string; readonly fact: SignedFact }[]> {
+    const base = this.#checkpointBases.get(domain)
+    const from = after?.position ?? 0
+    if (base === undefined || from >= base.position || !this.host) return this.familyFacts(domain, { ...(after !== undefined ? { after } : {}), limit })
+    const spec = this.#domainSpecs.get(domain)
+    if (spec?.label !== 'public') throw new Error(`FAMILY_IMPORT_PRIVATE_DOMAIN:${domain}`)
+    const out: { height: number; position: number; factId: string; fact: SignedFact }[] = []
+    let cursor = from
+    while (out.length < limit && cursor < base.position) {
+      const pulled = await this.#withHostClock(() => this.host!.pullAfter(this.logId, domain, cursor))
+      const settling = await this.#settlingStatements(domain, pulled.entries, pulled.statements, pulled.takeovers)
+      let reached = cursor
+      for (const e of [...pulled.entries].sort((a, b) => a.position - b.position)) {
+        if (e.position <= reached) continue
+        // In order, each in a statement that verified; anything else ends the page (never skipped)
+        if (e.position !== reached + 1 || !settling.has(e.statementHeight)) break
+        reached = e.position
+        if (e.position > base.position) break
+        const fact = e.publicFact
+        if (fact === undefined || !targetMatchesLog(fact.target, this.#genesis ?? { logId: this.logId }) || !verifySignedFact(fact)) continue
+        if (fact.target.kind !== 'family') continue
+        out.push({ height: e.statementHeight, position: e.position, factId: e.factId, fact })
+        if (out.length >= limit) break
+      }
+      if (reached === cursor) throw new Error(`FAMILY_HISTORY_UNAVAILABLE:${domain}@${cursor}`)
+      cursor = reached
+    }
+    if (out.length < limit) {
+      const last = out[out.length - 1]
+      const rest = this.familyFacts(domain, { after: last !== undefined ? { height: last.height, position: last.position } : { height: base.height, position: base.position }, limit: limit - out.length })
+      out.push(...rest)
+    }
+    return out
+  }
+
+  /**
    * Admit command facts of another log of this log's fork family, with their original signatures
    * (a union merge, REDESIGN §8.5): following a parent, or merging from a copy. The facts keep their
    * authors and author times; this log's rules alone decide each one, as for a write of its own, so

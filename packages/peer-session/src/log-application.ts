@@ -1868,6 +1868,28 @@ export class LogApplicationSession {
   }
 
   /**
+   * `familyFacts` that also reaches before a domain's checkpoint, fetching those facts from the
+   * service (`LogSession.fetchFamilyFacts`): what following and merging use, since a device that
+   * started from a checkpoint holds only the facts after it.
+   */
+  async fetchFamilyFacts(after: Readonly<Record<string, { readonly height: number; readonly position: number }>> = {}, limit = 256): Promise<{
+    readonly facts: readonly { readonly domain: string; readonly factId: string; readonly fact: SignedFact }[]
+    readonly next: Readonly<Record<string, { readonly height: number; readonly position: number }>>
+  }> {
+    const facts: { domain: string; factId: string; fact: SignedFact }[] = []
+    const next: Record<string, { height: number; position: number }> = { ...after }
+    for (const { domain, label } of this.genesis.domains) {
+      if (label !== 'public') continue
+      const page = await this.session.fetchFamilyFacts(domain, { ...(after[domain] !== undefined ? { after: after[domain] } : {}), limit })
+      for (const f of page) {
+        facts.push({ domain, factId: f.factId, fact: f.fact })
+        next[domain] = { height: f.height, position: f.position }
+      }
+    }
+    return { facts, next }
+  }
+
+  /**
    * Admit another family log's command facts with their original signatures (following a parent,
    * merging from a copy): each under this log's own rules, so an author it does not let write is
    * refused. Facts are grouped by the domain of their topic here.
