@@ -7973,7 +7973,9 @@ export class LogSession {
     const cas = this.#modulePrograms?.options.cas
     if (cas === undefined) throw new Error('SESSION_NO_MODULE_STORE')
     if (!this.host) throw new Error('SESSION_NO_HOST')
-    const hashes = [...(await cas.reachable(roots))]
+    // Only what the host does not hold yet: a machine's next state shares all but a few pages
+    // with the one it already took, so the walk stops at every subtree it took before
+    const hashes = [...(await cas.reachableExcept(roots, this.#hostHolds))]
     let batch: TransferredCasNode[] = []
     let bytes = 0, plainBytes = 0
     let sent = 0
@@ -7996,6 +7998,8 @@ export class LogSession {
       plainBytes += got.plainByteLength
     }
     await flush(true)
+    // Closed under links: each node sent links only to nodes sent with it or held before
+    for (const hash of hashes) this.#hostHolds.add(hash)
     return sent
   }
 
@@ -9543,14 +9547,13 @@ export class LogSession {
     const roots = new Set<string>()
     for (const fact of facts) {
       for (const root of declaredContent(fact)) {
-        if (!this.#publishedContent.has(root)) roots.add(root)
+        if (!this.#hostHolds.has(root)) roots.add(root)
       }
     }
     for (const root of roots) {
       if (!(await cas.ensureLoaded(root, 'public'))) continue
       try {
         await this.publishContent([root])
-        this.#publishedContent.add(root)
       } catch {
         // Not all of it here, or not this device's to put: the service decides on the fact
       }
@@ -9570,8 +9573,11 @@ export class LogSession {
     return [...ids].sort()
   }
 
-  /** Content roots this device put on the log (`#publishDeclaredContent`), so each goes once. */
-  readonly #publishedContent = new Set<string>()
+  /**
+   * Content this session put on the host (`publishContent`), closed under links: a node in it has
+   * its whole subgraph in it. Later publications send only what lies outside it.
+   */
+  readonly #hostHolds = new Set<string>()
 
   /** Why the service refused this device's write `factId` for good, if it did. */
   refusalOf(factId: string): { readonly domain: string; readonly code: string; readonly reason?: string } | undefined {

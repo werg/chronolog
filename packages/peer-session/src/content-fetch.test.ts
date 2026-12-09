@@ -55,6 +55,36 @@ describe('bounded public content retrieval', () => {
       .rejects.toThrow('CONTENT_FETCH_LIMIT_EXCEEDED:bytes')
   })
 
+  it('publishes only what the host does not hold yet: a second root sharing a subtree sends just its new nodes', async () => {
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const identity = createLogIdentity()
+    const genesis = await createLog(host, {
+      creator: identity,
+      domains: [{ domain: 'files', label: 'public', isDefaultDomain: true, topics: ['files'], order: 'arrival' }],
+    })
+    const source = await graph()
+    const publisher = new LogSession({
+      logId: genesis.logId, identity, host, domains: genesis.domains,
+      modules: { cas: source.cas, sandbox: new QuickJsSandbox() },
+    })
+    await publisher.bootFromHost()
+    expect(await publisher.publishContent([source.root])).toBe(3)
+    // A new root over the same left leaf and a new right one: two new nodes, the shared leaf stays home
+    const right = await source.cas.put(utf8('another right leaf'), [], 'public')
+    const next = await source.cas.put(utf8('next root'), [source.left, right], 'public')
+    expect(await publisher.publishContent([next])).toBe(2)
+    expect(await publisher.publishContent([next, source.root])).toBe(0)
+    // A reader fetches the whole of the new root from the host
+    const readerCas = fresh()
+    const reader = new LogSession({
+      logId: genesis.logId, identity, host, domains: genesis.domains,
+      modules: { cas: readerCas, sandbox: new QuickJsSandbox() },
+    })
+    await reader.bootFromHost()
+    await reader.fetchContent([next])
+    for (const hash of [next, source.left, right]) expect(await readerCas.get(hash, 'public')).not.toBeNull()
+  })
+
   it('rejects root, discovered-node and edge overflows before following or storing the offending batch', async () => {
     const source = await graph()
     const cases: readonly [Partial<ContentFetchLimits>, string, number][] = [
