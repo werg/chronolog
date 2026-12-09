@@ -1,7 +1,7 @@
 import { expect, it } from 'vitest'
 import { createSigningIdentity } from '@chronolog/authority'
 import { KEY_BOX_SUITE_MLKEM, readKeyTreeFromCas } from '@chronolog/crypto'
-import { ContentAddressedStore, decodeCasNode, MemoryBytesStore, parseCasRef, type BytesStoreCondition, type BytesStoreMutation, type BytesStoreWriteOptions } from '@chronolog/records'
+import { CAS_COMPRESSED_MAX_PLAIN_BYTES, ContentAddressedStore, decodeCasBody, decodeCasNode, MemoryBytesStore, parseCasRef, type BytesStoreCondition, type BytesStoreMutation, type BytesStoreWriteOptions } from '@chronolog/records'
 import { openApplicationDevice } from './device.js'
 import { createLogGenesis } from './genesis.js'
 import { createApplicationSession } from './runtime.js'
@@ -10,7 +10,7 @@ import { readLockboxFromSet, resolveGrantedBox } from './lockbox-set.js'
 
 function treeMutation(change: BytesStoreMutation): boolean {
   if (!change.key.startsWith('cas/pub/') || change.value === null) return false
-  const bytes = decodeCasNode(change.value).bytes
+  const bytes = decodeCasNode(decodeCasBody(change.value, CAS_COMPRESSED_MAX_PLAIN_BYTES)).bytes
   if (bytes[0] !== 123) return false
   const value = JSON.parse(new TextDecoder().decode(bytes)) as { readonly format?: unknown }
   return typeof value.format === 'string' && value.format.startsWith('chronolog-keytree-')
@@ -91,7 +91,7 @@ it('retains large flat lockbox sets and grant manifests before signed publicatio
       let written = false
       for (const change of changes) {
         if (!change.key.startsWith('cas/pub/') || change.value === null) continue
-        const bytes = decodeCasNode(change.value).bytes
+        const bytes = decodeCasNode(decodeCasBody(change.value, CAS_COMPRESSED_MAX_PLAIN_BYTES)).bytes
         if (bytes[0] !== 123) continue
         const value = JSON.parse(new TextDecoder().decode(bytes)) as { readonly format?: unknown }
         if (typeof value.format !== 'string' || !value.format.startsWith('chronolog-lockbox')) continue

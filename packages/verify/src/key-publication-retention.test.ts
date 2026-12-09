@@ -1,7 +1,7 @@
 import { expect, it } from 'vitest'
 import fc from 'fast-check'
 import { readKeyTreeFromCas } from '@chronolog/crypto'
-import { ContentAddressedStore, decodeCasNode, MemoryBytesStore, parseCasRef,
+import { CAS_COMPRESSED_MAX_PLAIN_BYTES, ContentAddressedStore, decodeCasBody, decodeCasNode, MemoryBytesStore, parseCasRef,
   type BytesStoreCondition, type BytesStoreMutation, type BytesStoreWriteOptions } from '@chronolog/records'
 import { createApplicationSession, createLogGenesis, openApplicationDevice } from '@chronolog/peer-session'
 
@@ -20,7 +20,7 @@ it('generated tree membership changes retain every published graph across compet
           if (!committed || !this.armed) return committed
           const wroteTree = changes.some(change => {
             if (!change.key.startsWith('cas/pub/') || change.value === null) return false
-            const bytes = decodeCasNode(change.value).bytes
+            const bytes = decodeCasNode(decodeCasBody(change.value, CAS_COMPRESSED_MAX_PLAIN_BYTES)).bytes
             if (bytes[0] !== 123) return false
             const value = JSON.parse(new TextDecoder().decode(bytes)) as { readonly format?: unknown }
             return typeof value.format === 'string' && value.format.startsWith('chronolog-keytree-')
