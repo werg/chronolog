@@ -157,7 +157,7 @@ export interface LogInvitation {
 }
 
 /** How a device not yet a member joins a log. */
-export type LogJoin =
+export type LogJoin = (
   /** The page host's sign-in attestation for the device's account (attested admission). */
   | { readonly accountId: string; readonly attestation: JoinAttestation }
   /**
@@ -171,6 +171,14 @@ export type LogJoin =
     }
   /** One of an open log's open roles. */
   | { readonly openRole: AuthorityRole }
+) & {
+  /**
+   * The name the device's person confirmed for others to see (`validDisplayName`). It rides in the
+   * join fact: the member's display name once the log admits it, shown with its request while it
+   * waits for approval.
+   */
+  readonly displayName?: string
+}
 
 /** One write of a submission: a topic and its reducer input (the reducer's `tx.payload`). */
 export interface LogTopicUpdate {
@@ -1976,6 +1984,10 @@ export class LogApplicationSession {
       await this.session.bootFromHost()
       this.#needsBoot = false
     }
+    if (how.displayName !== undefined && !validDisplayName(how.displayName)) {
+      throw Object.assign(new Error('DISPLAY_NAME_INVALID'), { code: 'DISPLAY_NAME_INVALID' })
+    }
+    const name = how.displayName !== undefined ? { displayName: how.displayName } : {}
     let res
     if ('inviteToken' in how) {
       const seed = hexToBytes(how.inviteToken)
@@ -1985,9 +1997,12 @@ export class LogApplicationSession {
       res = await this.session.selfAdmit({
         invite: { inviteId, signatureHex: signInviteRedeem(seed, { logId: this.logId, inviteId, deviceHex: this.publicKeyHex }) },
         ...(how.accountId !== undefined && how.attestation !== undefined ? { accountId: how.accountId, attestation: how.attestation } : {}),
+        ...name,
       })
+    } else if ('openRole' in how) {
+      res = await this.session.selfAdmit({ openRole: how.openRole, ...name })
     } else {
-      res = await this.session.selfAdmit(how)
+      res = await this.session.selfAdmit({ accountId: how.accountId, attestation: how.attestation, ...name })
     }
     if (!res.ok) throw Object.assign(new Error(`JOIN_REJECTED: ${res.reason ?? ''}`), { code: res.reason ?? 'JOIN_REJECTED' })
     await this.sync()

@@ -202,6 +202,57 @@ describe('authority as sequenced signed facts', () => {
     expect(s.can(other, 'read')).toBe(false)
   })
 
+  it('takes the name a join carries: the member\'s at once, its request\'s until approved', () => {
+    const s = setup()
+    const wrap = (who: LogPrincipalIdentity) => ({ relation: 'wrap_key' as const, wrapKeyHex: Buffer.from(who.wrapPublicKey).toString('hex') })
+    const name = (displayName: string | null) => ({ relation: 'display_name' as const, displayName })
+    const attested = (device: LogPrincipalIdentity, accountId: string): AuthorityAssertion => ({
+      relation: 'join', accountId, issuerHex: s.issuer.publicKeyHex, issuedAtMs: 1_000, expiresAtMs: 61_000,
+      signatureHex: signJoinAttestation(s.issuer.signingSeed, { logId: LOG, deviceHex: device.publicKeyHex, accountId, issuedAtMs: 1_000, expiresAtMs: 61_000 }),
+    })
+    const named = () => Object.fromEntries(s.regs().displayNames)
+    // An open join: the device's key is named
+    const visitor = createLogIdentity()
+    expect(s.submit(visitor, [{ relation: 'open_join', role: 'writer' }, wrap(visitor), name('Vera')]).ok).toBe(true)
+    expect(named()[`pk:${visitor.publicKeyHex}`]).toBe('Vera')
+    // An attested join names the account, for every device of it; a join without a wrap key may still carry one
+    const laptop = createLogIdentity()
+    expect(s.submit(laptop, [attested(laptop, 'acct:ada'), wrap(laptop), name('Ada')]).ok).toBe(true)
+    const phone = createLogIdentity()
+    expect(s.submit(phone, [attested(phone, 'acct:ada'), name('Ada L.')]).ok).toBe(true)
+    expect(named()['account:acct:ada']).toBe('Ada L.')
+    // The name comes last, once; a join never clears a name; a stranger names no one
+    const other = createLogIdentity()
+    expect(s.submit(other, [{ relation: 'open_join', role: 'writer' }, name('X'), wrap(other)])).toMatchObject({ ok: false, code: 'AUTHORITY_MALFORMED' })
+    expect(s.submit(other, [{ relation: 'open_join', role: 'writer' }, wrap(other), name('X'), name('Y')])).toMatchObject({ ok: false, code: 'AUTHORITY_MALFORMED' })
+    expect(s.submit(other, [{ relation: 'open_join', role: 'writer' }, wrap(other), name(null)])).toMatchObject({ ok: false, code: 'AUTHORITY_MALFORMED' })
+    expect(s.submit(other, [name('X')])).toMatchObject({ ok: false, code: 'AUTHORITY_UNAUTHORIZED' })
+    // Under approval the name waits with the request: approvers see it, and it is the member's once let in
+    expect(s.submit(s.owner, [{ relation: 'admission_mode', mode: 'approval' }]).ok).toBe(true)
+    const grace = createLogIdentity()
+    expect(s.submit(grace, [attested(grace, 'acct:grace'), wrap(grace), name('Grace')]).ok).toBe(true)
+    expect(s.regs().joinRequests.get(grace.publicKeyHex)).toMatchObject({ accountId: 'acct:grace', displayName: 'Grace' })
+    expect(named()['account:acct:grace']).toBeUndefined()
+    expect(s.submit(s.owner, [{ relation: 'approve_join', principalHex: grace.publicKeyHex }]).ok).toBe(true)
+    expect(named()['account:acct:grace']).toBe('Grace')
+    // Admitted with a role directly, it keeps the name for the identity it claimed; bound to another account, it names no one
+    const guest = createLogIdentity()
+    expect(s.submit(guest, [{ relation: 'open_join', role: 'reader' }, wrap(guest), name('Guest')]).ok).toBe(true)
+    expect(s.submit(s.owner, [{ relation: 'admit', principalHex: guest.publicKeyHex, role: 'reader' }]).ok).toBe(true)
+    expect(named()[`pk:${guest.publicKeyHex}`]).toBe('Guest')
+    const claimant = createLogIdentity()
+    expect(s.submit(claimant, [attested(claimant, 'acct:mallory'), name('Ada')]).ok).toBe(true)
+    expect(s.submit(s.owner, [{ relation: 'admit', principalHex: claimant.publicKeyHex, role: 'writer', accountId: 'acct:other' }]).ok).toBe(true)
+    expect(named()['account:acct:other']).toBeUndefined()
+    // A declined request takes its name with it
+    const late = createLogIdentity()
+    expect(s.submit(late, [attested(late, 'acct:late'), name('Late')]).ok).toBe(true)
+    expect(s.submit(s.owner, [{ relation: 'decline_join', principalHex: late.publicKeyHex }]).ok).toBe(true)
+    expect(named()['account:acct:late']).toBeUndefined()
+    // Replay agrees
+    expect(Object.fromEntries(replayAuthority(s.genesis, s.history).registers.displayNames)).toEqual(named())
+  })
+
   it('replays settled authority facts to the same answers', () => {
     const { genesis, owner, submit, join, history, regs } = setup()
     const writer = createLogIdentity()

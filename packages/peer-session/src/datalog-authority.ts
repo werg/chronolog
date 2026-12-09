@@ -559,7 +559,9 @@ export type AuthorityAssertion =
   | { readonly relation: 'recover'; readonly principalHex: string }
   /**
    * A member names itself (`validDisplayName`; `null` clears it): for its account when it has one
-   * (every device of the account shows it), else for its key. Only ever for itself.
+   * (every device of the account shows it), else for its key. Only ever for itself. A join fact may
+   * end with it (after its `wrap_key`): the name the device's person confirmed rides with the join,
+   * taken once the join admits the device, or kept with its join request until an admitter lets it in.
    */
   | { readonly relation: 'display_name'; readonly displayName: string | null }
 
@@ -913,6 +915,8 @@ export interface JoinRequest {
   readonly role?: AuthorityRole
   /** The organization groups the device's attestation named, for whoever approves it. */
   readonly groups?: readonly string[]
+  /** The name its join carried (`display_name`): approvers see it, and it is the member's once let in. */
+  readonly displayName?: string
   readonly requestedAtMs: number
 }
 
@@ -2891,13 +2895,19 @@ export function applyAuthorityFact(
   }
   const selfJoins = assertions.filter(a => a.relation === 'join' || a.relation === 'open_join')
   // A join stands alone, except an attested join followed by the redemption of an invite bound to its
-  // account, and the joining device's wrap key last (so it is sealed keys without coming back)
-  const joinParts = assertions.at(-1)?.relation === 'wrap_key' ? assertions.slice(0, -1) : assertions
+  // account, then the joining device's wrap key (so it is sealed keys without coming back), then its
+  // display name (so the others know it by the name its person confirmed, without another fact)
+  const named = assertions.at(-1)?.relation === 'display_name' ? assertions.slice(0, -1) : assertions
+  const joinParts = named.at(-1)?.relation === 'wrap_key' ? named.slice(0, -1) : named
   const boundRedemption = joinParts.length === 2 && joinParts[0]!.relation === 'join' && joinParts[1]!.relation === 'redeem'
   const selfAdmission = joinParts.length === 1 && ['join', 'open_join', 'redeem'].includes(joinParts[0]!.relation)
   if (assertions.length === 0 || (selfJoins.length > 0 && !selfAdmission && !boundRedemption)) {
     return reject('AUTHORITY_MALFORMED', 'a join stands alone in its fact')
   }
+  // The name a join carries is applied once the join is decided (below): to the member, or to its request
+  const joinName = (selfAdmission || boundRedemption) && named !== assertions ? (assertions.at(-1) as Extract<AuthorityAssertion, { relation: 'display_name' }>).displayName : undefined
+  if (joinName === null) return reject('AUTHORITY_MALFORMED', 'a join names its device, it does not clear a name')
+  const ruled = joinName === undefined ? assertions : named
   if (assertions.length > 1 && assertions.some(a => a.relation === 'propose' || a.relation === 'endorse' || a.relation === 'withdraw_proposal')) {
     return reject('AUTHORITY_MALFORMED', 'a proposal, endorsement or withdrawal stands alone in its fact')
   }
@@ -2946,6 +2956,12 @@ export function applyAuthorityFact(
     next.displayNames.delete(displayNameKey(device, undefined))
   }
   const isKeyring = (device: string): boolean => next.guardians?.keyringHex === device
+  // A device let in from its join request takes the name its join carried, for the identity it
+  // claimed it for (an admitter binding it to another account names no one)
+  const adoptRequestName = (device: string, request: JoinRequest | undefined): void => {
+    if (request?.displayName === undefined || next.accounts.get(device) !== request.accountId) return
+    next.displayNames.set(displayNameKey(device, request.accountId), request.displayName)
+  }
 
   // Apply `list` as authored by `author` holding what `has` grants: the fact's own assertions, or a
   // proposal's once its quorum is reached (each checked as if an administrator authored it)
@@ -2964,10 +2980,12 @@ export function applyAuthorityFact(
           const unverifiedAccount = a.accountId !== undefined && a.accountId !== verifiedAccount && accountCarriesGrants(next, a.accountId)
           const need = (STRONG_ROLES.has(a.role) || isStrong(a.principalHex) || next.revoked.has(a.principalHex) || unverifiedAccount) ? 'admin' : 'admit'
           if (!has(need)) return reject('AUTHORITY_UNAUTHORIZED', `admitting a ${a.role} needs ${need}`)
+          const request = next.joinRequests.get(a.principalHex)
           next.roles.set(a.principalHex, a.role)
           next.revoked.delete(a.principalHex)
           next.joinRequests.delete(a.principalHex)
           if (a.accountId !== undefined) next.accounts.set(a.principalHex, a.accountId)
+          adoptRequestName(a.principalHex, request)
           break
         }
         case 'revoke_device': {
@@ -3029,6 +3047,7 @@ export function applyAuthorityFact(
           next.accounts.set(a.principalHex, request.accountId)
           if (request.groups !== undefined && request.groups.length > 0) next.joinGroups.set(a.principalHex, request.groups)
           else next.joinGroups.delete(a.principalHex)
+          adoptRequestName(a.principalHex, request)
           break
         }
         case 'default_join_role': {
@@ -3563,7 +3582,7 @@ export function applyAuthorityFact(
     quorumRequired = true
     return false
   }
-  const failed = run(assertions, author, direct)
+  const failed = run(ruled, author, direct)
   if (failed !== null) {
     return quorumRequired ? reject('AUTHORITY_QUORUM_REQUIRED', `${failed.reason}: this log's administrators act by quorum, so propose it`) : failed
   }
@@ -3627,6 +3646,15 @@ export function applyAuthorityFact(
   const evaluation = evaluateAuthority(genesis, next, nowMs)
   if (openJoinRole !== undefined && !evaluation.contains('member_role', [vString(author), vString(openJoinRole)])) {
     return reject('AUTHORITY_OPEN_ROLE_REJECTED', `${openJoinRole} is not an open role, or the device was removed`)
+  }
+  // The name a join carried: the member's now, else its request's (names are not authority inputs)
+  if (joinName !== undefined) {
+    const request = next.joinRequests.get(author)
+    if (evaluation.contains('can', [vString(author), vString('read'), logId])) {
+      next.displayNames.set(displayNameKey(author, next.accounts.get(author)), joinName)
+    } else if (request !== undefined) {
+      next.joinRequests.set(author, { ...request, displayName: joinName })
+    }
   }
   // A quorum its approvers cannot reach would lock governance for good. What other logs decide
   // (delegated cuts this fact relays, grants that lapsed) is never this fact's to refuse: it is

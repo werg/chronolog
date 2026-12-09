@@ -193,6 +193,40 @@ describe('members name themselves', () => {
     expect(a.members().map(m => [m.accountId, m.displayName])).toEqual([['user:ada', 'Ada'], ['user:ada', 'Ada']])
     await a.close()
   }, 60_000)
+
+  it('carries the name its person confirmed in the join, and shows it with a join request until approved', async () => {
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const owner = createLogIdentity()
+    const genesis = await createLog(host, {
+      creator: owner,
+      domains: [{ domain: 'notes', label: 'public', isDefaultDomain: true, topics: ['notes'], order: 'arrival' }],
+      admissionPreset: 'attestedAdmission',
+      trustedIssuers: [host.identity.publicKeyHex],
+      defaultSelfAdmitRole: 'writer',
+    })
+    const open = (identity: ReturnType<typeof createLogIdentity>) => LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+    const attested = (id: ReturnType<typeof createLogIdentity>, accountId: string) =>
+      ({ accountId, attestation: host.issueJoinAttestation(genesis.logId, { deviceHex: id.publicKeyHex, accountId, issuedAtMs: Date.now() }) })
+    const a = await open(owner)
+    await a.sync()
+    const ada = createLogIdentity()
+    const b = await open(ada)
+    await expect(b.join({ ...attested(ada, 'user:ada'), displayName: '\u0007' })).rejects.toMatchObject({ code: 'DISPLAY_NAME_INVALID' })
+    await b.join({ ...attested(ada, 'user:ada'), displayName: 'Ada' })
+    await a.sync()
+    expect(a.members().find(m => m.principalHex === ada.publicKeyHex)).toMatchObject({ accountId: 'user:ada', displayName: 'Ada' })
+    // Under approval the request shows the name; approving makes it the member's
+    await a.setAdmissionMode('approval')
+    const grace = createLogIdentity()
+    const c = await open(grace)
+    await c.join({ ...attested(grace, 'user:grace'), displayName: 'Grace' })
+    await a.sync()
+    expect(a.joinRequests()).toMatchObject([{ principalHex: grace.publicKeyHex, displayName: 'Grace' }])
+    await a.approveJoin(grace.publicKeyHex)
+    await c.sync()
+    expect(c.members().find(m => m.principalHex === grace.publicKeyHex)?.displayName).toBe('Grace')
+    for (const s of [a, b, c]) await s.close()
+  }, 120_000)
 })
 
 /** A public log whose `db` topic runs `chronolog/sql`, with a stamped `stock` table, an owner and a writer. */
