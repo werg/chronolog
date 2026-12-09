@@ -1213,8 +1213,13 @@ export class LogApplicationSession {
   }
 
   #settled(record: StoredOperation, signal?: AbortSignal): Promise<LogMaterialized> {
-    // Final, not merely settled: an earlier peer write still to be pulled could change the outcome
-    const read = (): LogMaterialized | null => (this.session.isFinal(record.domain, record.factId) ? this.#outcomes(record) : null)
+    // Final, not merely settled: an earlier peer write still to be pulled could change the outcome.
+    // A write the service refused for good is final too: it never reaches the log
+    const read = (): LogMaterialized | null => {
+      const refused = this.session.refusalOf(record.factId)
+      if (refused !== undefined) return { opId: record.factId, revision: this.revision, outcome: 'rejected', rejectionCode: refused.code }
+      return this.session.isFinal(record.domain, record.factId) ? this.#outcomes(record) : null
+    }
     const now = read()
     if (now !== null) return Promise.resolve(now)
     return new Promise((resolve, reject) => {

@@ -122,6 +122,31 @@ describe('the application session over a log service', () => {
     await app.close()
   }, 60_000)
 
+  it('finalizes a write the service refused for good as rejected, with the service\'s code, instead of waiting forever', async () => {
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const owner = createLogIdentity()
+    const genesis = await createLog(host, {
+      creator: owner,
+      domains: [{ domain: 'notes', label: 'public', isDefaultDomain: true, topics: ['notes'], order: 'arrival' }],
+    })
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains,
+      modules: { cas, sandbox: new (await import('@chronolog/materializer')).QuickJsSandbox() } })
+    await setup.bootFromHost()
+    const program = 'export default { reduce(state, tx) { return { ok: true, state: [...(state ?? []), tx.payload] } }, query(state) { return state ?? [] } }'
+    const module = `cas:sha256-${await cas.put(new TextEncoder().encode(program), [], 'public')}`
+    expect((await setup.bindTopic({ domain: 'notes', topic: 'notes', module, initialState: [] })).ok).toBe(true)
+    const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+    await app.sync()
+    // It names content nobody holds: the service refuses it (CONTENT_UNAVAILABLE), for good
+    const write = await app.write('notes', 'add', { ref: `cas:sha256-${'e'.repeat(64)}` })
+    await app.sync()
+    const done = await write.finalized()
+    expect(done.outcome).toBe('rejected')
+    expect(done.rejectionCode).toBe('CONTENT_UNAVAILABLE')
+    await app.close()
+  }, 60_000)
+
   it('tells programs which writers are agents (ctx.can(\'agent\')): an agent account\'s devices, not people', async () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity({ accountId: 'user:owner' })
