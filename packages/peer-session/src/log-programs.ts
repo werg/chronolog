@@ -133,11 +133,14 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
         method: 'reduce',
         state: (state ?? null) as JsonValue,
         payload: (input ?? null) as JsonValue,
-        // `opId` names this write; `operationId` names the request it carries (the fact's signed
-        // `commandId`, else its intent id), which a retry of the request keeps
+        // `opId` names this write (its intent id) and `factId` the signed fact carrying it;
+        // `operationId` names the request it carries (the fact's signed `commandId`, else its
+        // intent id), which a retry of the request keeps
         tx: {
           logId: options.logId,
           opId: ctx.intentId,
+          // The fact's id: what the fold's last writes name once it is accepted (`ctx.topicLastOpId`)
+          factId: ctx.factId,
           author: ctx.authorHex,
           authorTimestampMs: ctx.effectiveTimeMs,
           operationId: ctx.commandId,

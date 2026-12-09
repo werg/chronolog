@@ -245,7 +245,7 @@ const BOOT_AUTH_DOMAIN = utf8('chronolog/boot-auth/v3')
 
 /** A fold's heads at this point: the engine's live maps change as later facts commit. */
 function copyFoldHeads(heads: DomainFoldHeads): DomainFoldHeads {
-  return { topics: new Map(heads.topics), authors: new Map(heads.authors), complete: heads.complete }
+  return { topics: new Map(heads.topics), authors: new Map(heads.authors), known: heads.known }
 }
 
 function concatBytes(a: Uint8Array, b: Uint8Array): Uint8Array {
@@ -1379,9 +1379,9 @@ export function checkpointDerivation(logId: string, domain: string, statement: D
 }
 
 /**
- * The format of a checkpoint bundle's header (`LogSession.exportCheckpoint`). v2 states carry each
- * author's last write (`DomainFoldState.authorLastOps`); a v1 bundle is refused
- * (`CHECKPOINT_FORMAT_OUTDATED`), so a reader replays rather than start without them.
+ * The format of a checkpoint bundle's header (`LogSession.exportCheckpoint`) and of the base a
+ * device stores from it. A bundle or stored base of any other format is unreadable: a reader
+ * refuses the bundle, and a device drops the base and folds the domain again from the start.
  */
 export const LOG_CHECKPOINT_FORMAT = 'chronolog-checkpoint/v2'
 
@@ -1417,6 +1417,8 @@ export interface LogCheckpointBundle {
 
 /** Where a domain's settled fold starts when it booted from a checkpoint. */
 export interface LogCheckpointBase {
+  /** The checkpoint's format (`LOG_CHECKPOINT_FORMAT`). */
+  readonly format: typeof LOG_CHECKPOINT_FORMAT
   readonly height: number
   readonly position: number
   readonly authorityHeight: number
@@ -6387,17 +6389,22 @@ export class LogSession {
       const evaluation = evaluateAuthority(authorityGenesisAtEpoch(authorityGenesisOf(genesis), chain, b.epoch), registers, b.timeMs)
       this.#authorityView = this.#newAuthorityView(genesis, { height: b.height, registers, evaluation })
     }
-    for (const [domain, base] of loaded.domainBases) if (this.#domainSpecs.has(domain)) this.#checkpointBases.set(domain, base)
+    // A base of another format is unreadable: the domain is pulled and folded again from the start
+    const refolded = new Set<string>()
+    for (const [domain, base] of loaded.domainBases) {
+      if (!this.#domainSpecs.has(domain)) continue
+      if ((base.format as string | undefined) === LOG_CHECKPOINT_FORMAT) this.#checkpointBases.set(domain, base)
+      else {
+        refolded.add(domain)
+        this.#store?.dropDomainFold(domain)
+      }
+    }
     if (loaded.authority.length > 0 || loaded.authorityCursor > 0) {
       this.#ensureAuthorityView(genesis).ingest(loaded.authority)
       this.#authorityCursor = loaded.authorityCursor
     }
     const withdrawnNow = this.#authorityView?.latest().registers.withdrawn.size ?? 0
-    for (const [domain, base] of this.#checkpointBases) {
-      // A base older than its log's withdrawals, or one stored before author heads were kept
-      // (its fold answers unknown authors with an error, and is never handed on as a checkpoint)
-      if ((base.withdrawn ?? 0) < withdrawnNow || base.state.authorLastOps === undefined) this.#checkpointStale.add(domain)
-    }
+    for (const [domain, base] of this.#checkpointBases) if ((base.withdrawn ?? 0) < withdrawnNow) this.#checkpointStale.add(domain)
     for (const [domain, facts] of loaded.facts) {
       const known = this.#knownFacts.get(domain)
       if (known === undefined) continue
@@ -6406,7 +6413,7 @@ export class LogSession {
       const ids = this.#settledFactIds.get(domain)!
       for (const [factId, fact] of facts) {
         known.set(factId, fact)
-        const st = settled?.get(factId)
+        const st = refolded.has(domain) ? undefined : settled?.get(factId)
         if (st === undefined) continue
         ids.add(factId)
         const cp = this.#checkpointBases.get(domain)
@@ -6415,11 +6422,11 @@ export class LogSession {
       }
       history.sort((a, b) => a.height - b.height || a.position - b.position)
     }
-    for (const [domain, position] of loaded.cursors) if (this.#cursors.has(domain)) this.#cursors.set(domain, position)
+    for (const [domain, position] of loaded.cursors) if (this.#cursors.has(domain) && !refolded.has(domain)) this.#cursors.set(domain, position)
     for (const [domain, tip] of loaded.chainTips) {
-      if (domain === AUTHORITY_DOMAIN || this.#cursors.has(domain)) this.#chainTips.set(domain, tip)
+      if (domain === AUTHORITY_DOMAIN || (this.#cursors.has(domain) && !refolded.has(domain))) this.#chainTips.set(domain, tip)
     }
-    for (const domain of loaded.historyComplete) this.#historyComplete.add(domain)
+    for (const domain of loaded.historyComplete) if (!refolded.has(domain)) this.#historyComplete.add(domain)
     for (const item of loaded.outbox) {
       this.#pendingOutbox.push({
         domain: item.domain,
@@ -7447,7 +7454,6 @@ export class LogSession {
         const header = decoded.header
         domain = String(header?.domain)
         const spec = this.#domainSpecs.get(domain)
-        if ((header?.format as string | undefined) === 'chronolog-checkpoint/v1') throw new Error('CHECKPOINT_FORMAT_OUTDATED')
         if (header?.format !== LOG_CHECKPOINT_FORMAT || header.logId !== this.logId || spec === undefined) throw new Error('CHECKPOINT_NOT_THIS_LOG')
         if (checkpointStateRoot(decoded.headerText) !== checkpoint.stateRoot || header.height !== checkpoint.height) throw new Error('CHECKPOINT_ROOT_MISMATCH')
         if (rebase.has(domain)) {
@@ -7494,7 +7500,7 @@ export class LogSession {
       }
       const cas = this.#modulePrograms?.options.cas
       if (cas !== undefined && a.nodes.length > 0) await cas.putManyVerified(a.nodes.map(n => ({ hash: n.hash, bytes: n.encoded, partition: n.partition })))
-      const base: LogCheckpointBase = { height: header.height, position: header.position, authorityHeight: header.authority.height, state: header.state, ...(header.withdrawn !== undefined ? { withdrawn: header.withdrawn } : {}) }
+      const base: LogCheckpointBase = { format: LOG_CHECKPOINT_FORMAT, height: header.height, position: header.position, authorityHeight: header.authority.height, state: header.state, ...(header.withdrawn !== undefined ? { withdrawn: header.withdrawn } : {}) }
       // Made before the log's latest withdrawals: usable, until an administrator's later one
       if ((header.withdrawn ?? 0) < (this.#authorityView?.latest().registers.withdrawn.size ?? 0)) this.#checkpointStale.add(header.domain)
       else this.#checkpointStale.delete(header.domain)

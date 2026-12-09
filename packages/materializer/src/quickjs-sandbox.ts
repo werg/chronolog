@@ -310,7 +310,8 @@ export interface QuickJsSandboxOptions {
 export interface InvocationFoldHeads {
   readonly topics: ReadonlyMap<string, string>
   readonly authors: ReadonlyMap<string, { readonly opId: string; readonly authorTimestampMs: number }>
-  readonly complete: { readonly topics: boolean; readonly authors: boolean }
+  /** False for a fold that keeps no history (an ephemeral topic): every lookup fails. */
+  readonly known: boolean
 }
 
 /** What a page-log program gets for a fact's outcome (`ctx.opOutcome`, SQL `chronolog_op`). */
@@ -320,7 +321,7 @@ export const OP_OUTCOME_UNAVAILABLE = 'op_outcome:unavailable: a page-log progra
 class FoldHistoryUnavailableError extends Error {}
 
 function unknownFoldHead(kind: 'topic' | 'author', key: string): string {
-  return `fold_heads:unknown: this fold does not know the last write of ${kind} ${key.slice(0, 16)} (it keeps none, or started from a state that did not record them)`
+  return `fold_heads:unknown: this fold keeps no history, so it does not know the last write of ${kind} ${key.slice(0, 16)}`
 }
 
 export interface AssumptionFailureInfo {
@@ -349,7 +350,7 @@ export interface ReducerInvocationInput {
    * A page-log domain fold's own history as data (`DomainFoldHeads` of `@chronolog/kernel`), read
    * instead of `executionState`: `ctx.topicLastOpId` / SQL `chronolog_topic_last_op` and
    * `ctx.authorLastOpId` / `ctx.authorLastOpTime` / SQL `chronolog_author_last_op` answer from it,
-   * and a lookup it cannot answer (`complete` false and not in the map) throws
+   * and a fold that keeps no history (`known` false: an ephemeral topic) throws
    * (`fold_heads:unknown`) rather than answering null. A page log keeps no outcome per fact as
    * state (a reader starting from a checkpoint holds none before it), so with it `ctx.opOutcome`
    * / SQL `chronolog_op` throw (`op_outcome:unavailable`).
@@ -392,6 +393,12 @@ export interface ReducerInvocationInput {
     readonly historyInclusion?: JsonValue
     readonly attestation?: { readonly payload: JsonValue; readonly signature: string }
     readonly opId: string
+    /**
+     * Page log: the fact id of the write being folded (every part of a multi-part write shares
+     * it), the id `ctx.topicLastOpId` / `ctx.authorLastOpId` name once it is accepted; `opId` is
+     * its intent id.
+     */
+    readonly factId?: string
     readonly author: string
     readonly authorTimestampMs: number
     readonly operationId: string
@@ -1254,7 +1261,7 @@ export class QuickJsSandbox {
     const foldAuthorHead = (heads: InvocationFoldHeads, author: string): { readonly opId: string; readonly authorTimestampMs: number } | null => {
       const head = heads.authors.get(author)
       if (head !== undefined) return head
-      if (!heads.complete.authors) throw new FoldHistoryUnavailableError(unknownFoldHead('author', author))
+      if (!heads.known) throw new FoldHistoryUnavailableError(unknownFoldHead('author', author))
       return null
     }
     const opOutcome = (opId: string): 'accepted' | 'rejected' | null => {
@@ -1265,7 +1272,7 @@ export class QuickJsSandbox {
       if (foldHeads !== undefined) {
         const head = foldHeads.topics.get(topic)
         if (head !== undefined) return head
-        if (!foldHeads.complete.topics) throw new FoldHistoryUnavailableError(unknownFoldHead('topic', topic))
+        if (!foldHeads.known) throw new FoldHistoryUnavailableError(unknownFoldHead('topic', topic))
         return null
       }
       return input.publicOnly && !isControlTopic(topic) ? null : readExecution(() => executionTopicHead(input.cas, executionState, topic))

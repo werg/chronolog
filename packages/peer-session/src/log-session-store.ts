@@ -177,6 +177,21 @@ export class LogSessionStore {
     this.#put(`b/${seg(domain)}`, base)
   }
 
+  /**
+   * Forget what this store holds of `domain`'s fold: its checkpoint base, cursor, settlements and
+   * history mark (its facts stay). The session pulls and folds the domain again from the start.
+   */
+  dropDomainFold(domain: string): void {
+    const store = this.#store
+    const d = seg(domain)
+    this.#write(async () => {
+      const keys: string[] = [`${this.#prefix}b/${d}`, `${this.#prefix}c/${d}`, `${this.#prefix}hc/${d}`]
+      for await (const e of store.iteratePrefix!(`${this.#prefix}s/${d}/`)) keys.push(e.key)
+      if (store.deleteMany !== undefined) await store.deleteMany(keys)
+      else if (store.delete !== undefined) for (const k of keys) await store.delete(k)
+    })
+  }
+
   putTakeovers(takeovers: readonly SequencerTakeover[]): void {
     this.#put('t', takeovers)
   }

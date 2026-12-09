@@ -81,7 +81,7 @@ const apply = (e: DomainFoldEngine, fact: SignedFact) =>
 
 const headsOf = (e: DomainFoldEngine) => {
   const h = e.foldHeads()
-  return { topics: Object.fromEntries(h.topics), authors: Object.fromEntries(h.authors), complete: h.complete }
+  return { topics: Object.fromEntries(h.topics), authors: Object.fromEntries(h.authors), known: h.known }
 }
 
 describe('page-log fold heads: what the fold keeps of its history, from a checkpoint as from the genesis', () => {
@@ -119,7 +119,7 @@ describe('page-log fold heads: what the fold keeps of its history, from a checkp
             }
             authorHeads.set(by.publicKeyHex, { opId: factId, authorTimestampMs: timeMs })
           }
-          expect(headsOf(full)).toEqual({ topics: Object.fromEntries(topicHeads), authors: Object.fromEntries(authorHeads), complete: { topics: true, authors: true } })
+          expect(headsOf(full)).toEqual({ topics: Object.fromEntries(topicHeads), authors: Object.fromEntries(authorHeads), known: true })
           if (resumed !== null) await apply(resumed, fact)
           if (i + 1 === cut) {
             resumed = engine()
@@ -135,7 +135,7 @@ describe('page-log fold heads: what the fold keeps of its history, from a checkp
     )
   }, 300_000)
 
-  it('commits author heads in the state root, and a state that never recorded them says so', async () => {
+  it('commits author heads in the state root', async () => {
     const one = engine()
     const two = engine()
     const write = (by: number, n: number, topic: Topic) => signFact({
@@ -150,17 +150,6 @@ describe('page-log fold heads: what the fold keeps of its history, from a checkp
     await apply(two, shared)
     expect(one.getTopicLastOp('b')).toBe(two.getTopicLastOp('b'))
     expect(one.computeStateRoot()).not.toBe(two.computeStateRoot())
-
-    // A state exported before author heads were kept: authors are unknown, and stay unclaimed
-    const { authorLastOps: _dropped, ...legacy } = one.exportState()
-    const old = engine()
-    old.importState(legacy)
-    expect(old.foldHeads().complete).toEqual({ topics: true, authors: false })
-    expect(old.foldHeads().authors.size).toBe(0)
-    expect(old.exportState().authorLastOps).toBeUndefined()
-    await apply(old, write(0, 10, 'a'))
-    expect(old.foldHeads().authors.get(AUTHOR_HEX[0]!)?.authorTimestampMs).toBe(10)
-    expect(old.foldHeads().complete.authors).toBe(false)
   })
 
   it('end to end: SQL and ctx last writes answer alike from a published checkpoint and from the genesis', async () => {

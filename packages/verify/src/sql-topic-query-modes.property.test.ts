@@ -24,7 +24,9 @@ import {
  * in the VM (`ctx.query`, `ctx.topicLastOpId`, `ctx.authorLastOpId`, `ctx.authorLastOpTime`)
  * stores the answers in a write. Inside the write they are the answers of a read just before it
  * (the state before the write); a read after it differs only where the write itself moved them
- * (its topic's last write, and its author's), which name the write. Checked for random inputs on
+ * (its topic's last write, and its author's), which name the write: on the page log its
+ * `tx.factId` (shared by every part of a multi-part write), on `TopicKernel` its `tx.opId`, and
+ * `chronolog_tx` answers as `tx`. Checked for random inputs on
  * both engines: the page log (`LogSession`, whose reads once ran nested queries with no topic
  * programs, so `chronolog_topic_query` ignored its input, and whose programs once got NULL for
  * every last write) and `TopicKernel`.
@@ -51,8 +53,14 @@ const ask = (input, ctx) => {
     vm: { counter: ctx.topicLastOpId('counter'), probe: ctx.topicLastOpId('probe'), author: ctx.authorLastOpId(input.who), time: ctx.authorLastOpTime(input.who) },
   };
 };
+// The write also keeps its own ids: tx's, chronolog_tx's, and every part's tx.factId
 export default {
-  reduce(state, tx, ctx) { return { ok: true, state: ask(tx.payload, ctx) }; },
+  reduce(state, tx, ctx) {
+    const row = openDb(null).query('SELECT op_id, operation_id FROM chronolog_tx').rows[0];
+    const factId = tx.factId ?? null;
+    const parts = (tx.updateIndex ?? 0) > 0 ? [...state.parts, factId] : [factId];
+    return { ok: true, state: { asked: ask(tx.payload, ctx), tx: { opId: tx.opId, factId, operationId: tx.operationId, sql: [row[0], row[1]] }, parts } };
+  },
   query(state, input, ctx) { return { stored: state, now: ask(input, ctx) }; },
 };`
 
@@ -70,7 +78,12 @@ interface Asked {
   readonly authorLastOp: string | null
   readonly vm: { readonly counter: string | null; readonly probe: string | null; readonly author: string | null; readonly time: number | null }
 }
-interface Answers { readonly stored: Asked; readonly now: Asked }
+interface Stored {
+  readonly asked: Asked
+  readonly tx: { readonly opId: string; readonly factId: string | null; readonly operationId: string; readonly sql: readonly [string, string] }
+  readonly parts: readonly (string | null)[]
+}
+interface Answers { readonly stored: Stored; readonly now: Asked }
 
 /** What a read after the write answers: the write moved its topic's last write, and its author's. */
 function afterWrite(before: Asked, id: string, ownWrite: boolean, timeMs: number): Asked {
@@ -116,7 +129,7 @@ describe('SQL chronolog_* functions answer a read as they answer a write', () =>
     const actors = [owner.publicKeyHex, writer.publicKeyHex, createLogIdentity().publicKeyHex]
     let at = 1_000
 
-    await fc.assert(fc.asyncProperty(jsonArb, fc.nat(2), fc.constantFrom('none', 'owner', 'writer'), async (q, who, tick) => {
+    await fc.assert(fc.asyncProperty(jsonArb, fc.nat(2), fc.constantFrom('none', 'owner', 'writer'), fc.boolean(), async (q, who, tick, twoParts) => {
       if (tick === 'owner') await session.authorCommand({ domain: 'app', topic: 'counter', command: 'tick', input: null, authorTimeMs: at++ })
       if (tick === 'writer') {
         await other.syncWithHost()
@@ -127,16 +140,24 @@ describe('SQL chronolog_* functions answer a read as they answer a write', () =>
       const input = { who: actors[who]!, q }
       const before = (await session.query('app', 'probe', input) as Answers).now
       const timeMs = at++
-      const res = await session.authorCommand({ domain: 'app', topic: 'probe', command: 'ask', input, authorTimeMs: timeMs })
-      expect(res.provisionalOutcome?.status).toBe('accepted')
-      const stored = session.getEngine('app').getTopicState('probe') as Asked
-      // Inside the write: exactly what a read just before it answered
-      expect(stored).toEqual(before)
+      const res = await session.authorCommand({
+        domain: 'app', topic: 'probe', command: 'ask', input, authorTimeMs: timeMs,
+        ...(twoParts ? { more: [{ topic: 'probe', command: 'ask', input }] } : {}),
+      })
+      expect(res.provisionalOutcomes.every(o => o.status === 'accepted')).toBe(true)
+      const stored = session.getEngine('app').getTopicState('probe') as Stored
+      // Inside the write (each part): exactly what a read just before it answered
+      expect(stored.asked).toEqual(before)
       // The nested query ran the counter's program on this input, never answered its whole state
-      expect(stored.topicQuery).toEqual({ echo: input, n: (session.getEngine('app').getTopicState('counter') as { n: number } | null)?.n ?? 0 })
-      expect(stored.lastOp).toBe(session.topicLastOp('counter'))
-      const now = afterWrite(stored, res.factId, who === 0, timeMs)
-      expect(now.probeLastOp).toBe(session.topicLastOp('probe'))
+      expect(stored.asked.topicQuery).toEqual({ echo: input, n: (session.getEngine('app').getTopicState('counter') as { n: number } | null)?.n ?? 0 })
+      expect(stored.asked.lastOp).toBe(session.topicLastOp('counter'))
+      // The write's tx.factId is what the fold names it after: every part shares it
+      expect(stored.tx.factId).toBe(res.factId)
+      expect(session.topicLastOp('probe')).toBe(stored.tx.factId)
+      expect(stored.parts).toEqual(twoParts ? [res.factId, res.factId] : [res.factId])
+      // chronolog_tx answers as tx does
+      expect(stored.tx.sql).toEqual([stored.tx.opId, stored.tx.operationId])
+      const now = afterWrite(stored.asked, stored.tx.factId!, who === 0, timeMs)
       expect(await session.query('app', 'probe', input)).toEqual({ stored, now })
       expect(await session.queryAtSnapshot(session.captureSnapshot(), 'app', 'probe', input)).toEqual({ stored, now })
     }), { numRuns: 20 })
@@ -170,9 +191,13 @@ describe('SQL chronolog_* functions answer a read as they answer a write', () =>
       const op = await session.submit({ visibility, operationId: `ask-${timeMs}`, authorTimestampMs: timeMs, updates: [{ topic: 'probe', input }] })
       expect((await op.materialized()).outcome).toBe('accepted')
       const answer = (await session.query('probe', input)).value as Answers
-      expect(answer.stored).toEqual(before)
-      expect(answer.now).toEqual(afterWrite(answer.stored, op.id, who === 0, Number(timeMs)))
-      expect((answer.stored.topicQuery as { echo: unknown }).echo).toEqual(input)
+      expect(answer.stored.asked).toEqual(before)
+      // TopicKernel names writes by operation id: tx.opId, as chronolog_tx answers it
+      expect(answer.stored.tx.factId).toBeNull()
+      expect(answer.stored.tx.sql).toEqual([op.id, answer.stored.tx.operationId])
+      expect(answer.stored.tx.opId).toBe(op.id)
+      expect(answer.now).toEqual(afterWrite(answer.stored.asked, op.id, who === 0, Number(timeMs)))
+      expect((answer.stored.asked.topicQuery as { echo: unknown }).echo).toEqual(input)
     }), { numRuns: 20 })
   }, 240_000)
 })

@@ -160,7 +160,14 @@ declare module 'chronolog/reducer' {
     readonly effectId?: string
   }
   export interface ReducerTx<TPayload = unknown> {
+    /** This write's id: the operation id (a page log: the intent id). */
     readonly opId: string
+    /**
+     * Page log: the fact id of the write being folded, shared by every part of a multi-part write.
+     * It is the id the fold's last writes name once the write is accepted (`ctx.topicLastOpId`,
+     * `ctx.authorLastOpId`, SQL `chronolog_topic_last_op`, `chronolog_author_last_op`).
+     */
+    readonly factId?: string
     readonly author: string
     readonly authorTimestampMs: number
     readonly operationId: string
@@ -179,7 +186,9 @@ declare module 'chronolog/reducer' {
     reject(code: string, detail?: string): never
     mount(name: string): unknown
     mountQuery<T = unknown>(name: string, topic: string, input?: unknown): T
+    /** A page log keeps no outcome per fact: there it throws `op_outcome:unavailable`. */
     opOutcome(opId: string): 'accepted' | 'rejected' | null
+    /** Inside a write, as before it. Page log: a fact id (compare with `tx.factId`). */
     topicLastOpId(topic: string): string | null
     authorLastOpId(author: string): string | null
     authorLastOpTime(author: string): number | null
