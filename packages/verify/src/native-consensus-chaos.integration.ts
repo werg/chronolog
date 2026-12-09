@@ -10,7 +10,6 @@ import { attachConsensusDriver, type SessionConsensusDriver } from '../../peer-s
 import { signConsensusTransport, type SignedConsensusTransport } from '../../peer-session/src/consensus-config.js'
 import { createNativeProtocolEngine } from '../../materializer/src/native-protocol.js'
 import { createWasiProtocolEngine } from '../../materializer/src/protocol-wasi.js'
-import { PROTOCOL_ENGINE_MANIFESTS } from '../../materializer/src/protocol-artifacts.generated.js'
 import {
   createEffectDeliverySupervisor,
   createSessionEffects,
@@ -19,11 +18,11 @@ import {
   effectReleaseProgram,
   type EffectSink,
 } from '../../peer-session/src/effects.js'
-import { nativeProtocolFixture } from '../../../test/native-protocol-fixture.js'
+import { builtProtocolManifest, nativeProtocolFixture } from '../../../test/native-protocol-fixture.js'
 
 const BINARY = resolve('protocols/target/release/chronolog-consensus-step')
 async function makeEngines(profile: 'raft-cft' | 'tendermint-bft', count: number, includeWasi = true) {
-  const manifest = PROTOCOL_ENGINE_MANIFESTS[profile === 'raft-cft' ? 'raft' : 'bft']
+  const manifest = await builtProtocolManifest(profile, BINARY)
   const wasmBytes = includeWasi ? new Uint8Array(await readFile('packages/materializer/wasm/engine.wasm')) : null
   const native = await createNativeProtocolEngine({ path: BINARY, profile, manifest })
   const wasm = wasmBytes === null ? native : await createWasiProtocolEngine({ bytes: wasmBytes, manifest })

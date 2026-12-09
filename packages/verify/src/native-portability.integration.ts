@@ -5,12 +5,12 @@ import { createNativeProtocolEngine } from '../../materializer/src/native-protoc
 import { createWasiProtocolEngine } from '../../materializer/src/protocol-wasi.js'
 import { PROTOCOL_ENGINE_MANIFESTS } from '../../materializer/src/protocol-artifacts.generated.js'
 import { applyProtocolPersistence } from '../../materializer/src/protocol-delta.js'
-import { nativeProtocolFixture } from '../../../test/native-protocol-fixture.js'
+import { builtProtocolManifest, nativeProtocolFixture } from '../../../test/native-protocol-fixture.js'
 const cleanups: (() => Promise<void>)[] = []
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup() })
 const binary = resolve('protocols/target/release/chronolog-consensus-step')
 async function engines(profile: 'raft-cft' | 'tendermint-bft') {
-  const manifest = PROTOCOL_ENGINE_MANIFESTS[profile === 'raft-cft' ? 'raft' : 'bft']
+  const manifest = await builtProtocolManifest(profile, binary)
   return { native: await createNativeProtocolEngine({ path: binary, profile, manifest }),
     wasm: await createWasiProtocolEngine({ bytes: new Uint8Array(await readFile('packages/materializer/wasm/engine.wasm')), manifest }) }
 }

@@ -1,11 +1,25 @@
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { createHash } from 'node:crypto'
+import { arch, platform } from 'node:process'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createApplicationSession, createLogGenesis, openApplicationDevice, type ApplicationSession } from '@chronolog/peer-session'
 import { consensusContractId } from '@chronolog/authority/settlement'
 import { NativeBytesStore } from '@chronolog/records/native'
 import { attachConsensusDriver, type SessionConsensusDriver } from '../packages/peer-session/src/consensus-driver.js'
-import type { ProtocolEngineFactory, ProtocolEngineProfile } from '../packages/materializer/src/protocol-engine.js'
+import type { ProtocolEngineFactory, ProtocolEngineManifest, ProtocolEngineProfile } from '../packages/materializer/src/protocol-engine.js'
+import { PROTOCOL_ENGINE_MANIFESTS } from '../packages/materializer/src/protocol-artifacts.generated.js'
+
+/**
+ * The pinned engine manifest with this machine's native target pinned to the binary built here.
+ * The WASI reactor is checked in and reproducible, so its pin stays; a native binary differs per
+ * toolchain and linker, so tests pin the one `pnpm test:protocols` just built.
+ */
+export async function builtProtocolManifest(profile: ProtocolEngineProfile, binaryPath: string): Promise<ProtocolEngineManifest> {
+  const pinned = PROTOCOL_ENGINE_MANIFESTS[profile === 'raft-cft' ? 'raft' : 'bft']
+  const sha256 = createHash('sha256').update(await readFile(binaryPath)).digest('hex')
+  return { ...pinned, artifacts: { ...pinned.artifacts, [`native-${platform}-${arch}`]: sha256 } }
+}
 
 const source = `import {defineReducer} from 'chronolog/reducer'; export default defineReducer({initialState:[],
  commands:{add:{input:{type:'integer'},run(state,value){return [...state,value];}}},
