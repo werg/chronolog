@@ -305,6 +305,9 @@ importers:
       '@chronolog/canonical':
         specifier: workspace:*
         version: link:../canonical
+      fflate:
+        specifier: 0.8.3
+        version: 0.8.3
 
   packages/signals:
     dependencies:

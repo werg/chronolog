@@ -14,6 +14,7 @@ import {
 import { deleteBytesMany, writeBytesMany, type BytesStore, type BytesStoreEntry } from './bytes-store.js'
 import { CasRetention, casRetentionOwner, type CasRetentionRevision, type CasRetentionUpdate, type CasRetentionNode } from './cas-retention.js'
 import { decodePrivateCasEnvelope, encodePrivateCasEnvelope } from './private-cas-envelope.js'
+import { CAS_COMPRESSION_MIN_BYTES, CAS_TRANSFER_MAX_INFLATED_BYTES, decodeCasBody, encodeCasBody, isCompressedCasBody, type CasCompression } from './cas-body-encoding.js'
 
 export type CasPartition = 'public' | 'private'
 
@@ -63,6 +64,11 @@ export interface CasOptions {
   /** Byte bound of the in-memory read cache (encoded plus decoded bytes; default 64 MiB). */
   readonly maxCacheBytes?: number
   readonly maxChunkBytes?: number
+  /**
+   * How node bodies are written at rest (`deflate-raw`, the default, or `none`). Bodies of either
+   * encoding are always readable, and hashes cover the plain canonical bytes either way.
+   */
+  readonly compression?: CasCompression
 }
 
 /** Default byte bound of a store's in-memory read cache (`CasOptions.maxCacheBytes`). */
@@ -191,6 +197,25 @@ export function hashCasNode(encoded: Uint8Array): string {
   return hash
 }
 
+/**
+ * The canonical bytes a transferred body stands for when it is a compressed frame
+ * (`encodeCasBody`) that inflates, within `maxPlainBytes`, to a node hashing to `expectedHash`;
+ * otherwise `body` itself (a canonical node or bare leaf, which the caller verifies as before).
+ * `budget.inflated` totals the bytes inflated across one transfer, which throws
+ * `CAS_TRANSFER_TOO_LARGE` past `budget.max` (default `CAS_TRANSFER_MAX_INFLATED_BYTES`).
+ */
+export function plainCasTransferBody(
+  expectedHash: string, body: Uint8Array, maxPlainBytes: number,
+  budget: { inflated: number; readonly max?: number } = { inflated: 0 },
+): Uint8Array {
+  if (!isCompressedCasBody(body)) return body
+  let plain: Uint8Array
+  try { plain = decodeCasBody(body, maxPlainBytes) } catch { return body }
+  budget.inflated += plain.byteLength
+  if (budget.inflated > (budget.max ?? CAS_TRANSFER_MAX_INFLATED_BYTES)) throw new Error('CAS_TRANSFER_TOO_LARGE')
+  return hashCasNode(plain) === expectedHash ? plain : body
+}
+
 export function computeCasHash(bytes: Uint8Array, links: readonly string[] = []): string {
   return hashFreshCasNode(encodeCasNode(bytes, links))
 }
@@ -228,6 +253,7 @@ export class ContentAddressedStore {
   readonly #cache = new Map<string, CacheEntry>()
   #cacheBytes = 0
   readonly #maxCacheBytes: number
+  readonly #compression: CasCompression
   readonly #staged = new Map<string, StagedNode>()
   /**
    * Nodes a reducer staged while no open batch could take them (none open, or every open one
@@ -273,6 +299,7 @@ export class ContentAddressedStore {
     this.#maxCacheEntries = options.maxCacheEntries ?? 4096
     this.#maxCacheBytes = options.maxCacheBytes ?? DEFAULT_CAS_CACHE_BYTES
     this.#maxChunkBytes = options.maxChunkBytes ?? 4 * 1024 * 1024
+    this.#compression = options.compression ?? 'deflate-raw'
   }
 
   /** `createOverlay({ readThrough: true })`: the store whose in-memory nodes synchronous reads fall back to. */
@@ -293,11 +320,15 @@ export class ContentAddressedStore {
       store: new OverlayBytesStore(this.#store), prefix: this.#prefix,
       ...(this.#scope === null ? {} : { scope: this.#scope }),
       maxCacheEntries: this.#maxCacheEntries, maxCacheBytes: this.#maxCacheBytes, maxChunkBytes: this.#maxChunkBytes,
+      compression: this.#compression,
     })
     candidate.markPartial()
     if (options.readThrough === true) candidate.#syncParent = this
     return candidate
   }
+
+  /** Largest node payload this store accepts (`CasOptions.maxChunkBytes`). */
+  get maxChunkBytes(): number { return this.#maxChunkBytes }
 
   /** Private bytes are shared physically; a hash alone never grants a scoped reader access. */
   get scope(): string | null { return this.#scope }
@@ -312,10 +343,23 @@ export class ContentAddressedStore {
     return parts !== undefined && this.#readable(hash, parts, partition)
   }
 
-  #readBody(raw: Uint8Array, partition: CasPartition): Uint8Array | null {
-    if (partition === 'public') return copyBytes(raw)
-    const envelope = decodePrivateCasEnvelope(raw, { maxBodyBytes: this.#maxChunkBytes + 65_536 })
-    return this.#scope === null || envelope.scopes.includes(this.#scope) ? envelope.body : null
+  /**
+   * The plain canonical bytes of a stored value, or null when this scope may not read it. A
+   * compressed body that does not inflate within bounds is the same corruption as a body whose
+   * hash differs (`CAS_CORRUPT`); callers still verify the hash of what this returns.
+   */
+  #readBody(raw: Uint8Array, partition: CasPartition, hash: string): Uint8Array | null {
+    let body: Uint8Array
+    if (partition === 'public') body = raw
+    else {
+      const envelope = decodePrivateCasEnvelope(raw, { maxBodyBytes: this.#maxChunkBytes + 65_536 })
+      if (this.#scope !== null && !envelope.scopes.includes(this.#scope)) return null
+      body = envelope.body
+    }
+    let plain: Uint8Array
+    try { plain = decodeCasBody(body, this.#maxChunkBytes + 65_536) } catch { throw new Error(`CAS_CORRUPT: ${hash}`) }
+    // A plain public body is the store's buffer: copy it, as before. Inflated and envelope bodies are fresh.
+    return plain === raw ? copyBytes(raw) : plain
   }
 
   #grantRead(hash: string, partition: CasPartition): void {
@@ -324,13 +368,14 @@ export class ContentAddressedStore {
 
   async #prepareWrite(node: WriteNode): Promise<BytesStoreEntry> {
     const key = this.#key(node.partition, node.hash)
-    if (node.partition === 'public') return { key, value: copyBytes(node.encoded) }
+    const body = encodeCasBody(node.encoded, this.#compression)
+    if (node.partition === 'public') return { key, value: body === node.encoded ? copyBytes(body) : body }
     const old = await this.#store.get(key)
     const envelope = old === null ? null : decodePrivateCasEnvelope(old, { maxBodyBytes: this.#maxChunkBytes + 65_536 })
     // The incoming body was verified before this transaction. It can repair corrupt stored
     // bytes while preserving the separately validated grants attached to this content key.
     const scopes = this.#scope === null ? envelope?.scopes ?? [] : [...envelope?.scopes ?? [], this.#scope]
-    return { key, value: encodePrivateCasEnvelope(node.encoded, scopes, { maxBodyBytes: this.#maxChunkBytes + 65_536 }) }
+    return { key, value: encodePrivateCasEnvelope(body, scopes, { maxBodyBytes: this.#maxChunkBytes + 65_536 }) }
   }
 
   #nodeOf(entry: CacheEntry): CasNode {
@@ -420,7 +465,7 @@ export class ContentAddressedStore {
     else if (rest.startsWith('priv/')) { partition = 'private'; hash = rest.slice(5) }
     else return true
     if (!HEX32.test(hash)) return true
-    const encoded = this.#readBody(entry.value, partition)
+    const encoded = this.#readBody(entry.value, partition, hash)
     if (encoded === null) return true
     const verifyHash = options.verifyHash ?? true
     if (verifyHash) {
@@ -837,8 +882,13 @@ export class ContentAddressedStore {
   async #putRaw(expectedHash: string, encoded: Uint8Array, partition: CasPartition, publication?: PublicationData): Promise<void> {
     assertHashHex(expectedHash)
     if (encoded.byteLength > this.#maxChunkBytes + 65_536) throw new Error('CAS_CHUNK_TOO_LARGE')
-    const captured = copyBytes(encoded)
-    const actual = hashAgainstExpected(expectedHash, captured)
+    let captured = copyBytes(encoded)
+    let actual = hashAgainstExpected(expectedHash, captured)
+    if (actual !== expectedHash && isCompressedCasBody(captured)) {
+      // A compressed transfer body: only its inflated canonical bytes are hashed and stored.
+      const plain = this.#inflateTransferred(captured, { inflated: 0 })
+      if (plain !== null) { captured = plain; actual = hashAgainstExpected(expectedHash, plain) }
+    }
     if (actual !== expectedHash) throw new Error(`CAS_HASH_MISMATCH: expected ${expectedHash}, got ${actual}`)
     const node = decodeCasNode(captured)
     assertStrictlyAscendingLinks(node.links)
@@ -846,7 +896,26 @@ export class ContentAddressedStore {
     this.#touchCache(expectedHash, captured, node, partition, true)
   }
 
-  /** Batched put for peer/host CAS sync (single putMany per 128 chunks instead of N transactions). */
+  /**
+   * A compressed transfer body's canonical bytes, or null when it does not inflate within bounds
+   * (the caller then treats the bytes as they are, which fails the hash check unless they are a
+   * bare leaf that happens to start like a frame). `budget.inflated` totals one call's inflated
+   * bytes against `CAS_TRANSFER_MAX_INFLATED_BYTES`, so a batch of small frames cannot expand
+   * without bound.
+   */
+  #inflateTransferred(body: Uint8Array, budget: { inflated: number }): Uint8Array | null {
+    let plain: Uint8Array
+    try { plain = decodeCasBody(body, this.#maxChunkBytes + 65_536) } catch { return null }
+    budget.inflated += plain.byteLength
+    if (budget.inflated > CAS_TRANSFER_MAX_INFLATED_BYTES) throw new Error('CAS_TRANSFER_TOO_LARGE')
+    return plain
+  }
+
+  /**
+   * Batched put for peer/host CAS sync (single putMany per 128 chunks instead of N transactions).
+   * Each item is a canonical node, its compressed transfer body (`encodeCasBody`), or a bare leaf;
+   * whichever it is, the hash is checked over the canonical bytes before anything is stored.
+   */
   putManyVerified(
     items: readonly { readonly hash: string; readonly bytes: Uint8Array; readonly partition: CasPartition }[],
   ): Promise<number> { return this.#putManyVerified(items) }
@@ -855,10 +924,15 @@ export class ContentAddressedStore {
     publication?: PublicationData,
   ): Promise<number> {
     const stagedMeta: { hash: string; encoded: Uint8Array; node: CasNode; partition: CasPartition }[] = []
+    const budget = { inflated: 0 }
     for (const item of items) {
       assertHashHex(item.hash)
       if (item.bytes.byteLength > this.#maxChunkBytes + 65_536) throw new Error('CAS_CHUNK_TOO_LARGE')
-      const captured = copyBytes(item.bytes)
+      let captured = copyBytes(item.bytes)
+      if (isCompressedCasBody(captured)) {
+        const plain = this.#inflateTransferred(captured, budget)
+        if (plain !== null && hashAgainstExpected(item.hash, plain) === item.hash) captured = plain
+      }
       let encoded: Uint8Array
       let node: CasNode
       const cached = this.#cache.get(item.hash)
@@ -948,11 +1022,11 @@ export class ContentAddressedStore {
         const { hash } = batch[i]!
         let { partition } = batch[i]!
         let stored = raws[i] ?? null
-        let raw = stored === null ? null : this.#readBody(stored, partition)
+        let raw = stored === null ? null : this.#readBody(stored, partition, hash)
         if (raw === null && allowedPartition === 'any') {
           partition = partition === 'public' ? 'private' : 'public'
           stored = await this.#store.get(this.#key(partition, hash))
-          raw = stored === null ? null : this.#readBody(stored, partition)
+          raw = stored === null ? null : this.#readBody(stored, partition, hash)
         }
         if (raw === null) continue
         if (hashAgainstExpected(hash, raw) !== hash) throw new Error(`CAS_CORRUPT: ${hash}`)
@@ -1042,7 +1116,7 @@ export class ContentAddressedStore {
     for (const partition of partitions) {
       const stored = await this.#store.get(this.#key(partition, hash))
       if (stored === null) continue
-      const raw = this.#readBody(stored, partition)
+      const raw = this.#readBody(stored, partition, hash)
       if (raw === null) continue
       if (hashAgainstExpected(hash, raw) !== hash) throw new Error(`CAS_CORRUPT: ${hash}`)
       const node = decodeCasNode(raw)
@@ -1073,7 +1147,7 @@ export class ContentAddressedStore {
     for (const partition of partitions) {
       const stored = await this.#store.get(this.#key(partition, hash))
       if (stored === null) continue
-      const raw = this.#readBody(stored, partition)
+      const raw = this.#readBody(stored, partition, hash)
       if (raw !== null) {
         if (hashAgainstExpected(hash, raw) !== hash) throw new Error(`CAS_CORRUPT: ${hash}`)
         this.#grantRead(hash, partition)
@@ -1084,6 +1158,31 @@ export class ContentAddressedStore {
       }
     }
     return null
+  }
+
+  /**
+   * A public node for transfer: its stored compressed body (checked by inflating and hashing it)
+   * when it is stored compressed, else its plain bytes as `getRaw` returns them. Never compresses
+   * anything itself: a body stored plain did not save enough to be worth it.
+   */
+  async getTransferBody(hash: string, compression: CasCompression = 'deflate-raw'): Promise<{ readonly body: Uint8Array; readonly plainByteLength: number } | null> {
+    assertHashHex(hash)
+    const got = compression === 'none' ? await this.getRaw(hash, 'public') : await this.#getTransferPublic(hash)
+    if (got === null) return null
+    return got instanceof Uint8Array ? { body: got, plainByteLength: got.byteLength } : { body: got.body, plainByteLength: got.plain.byteLength }
+  }
+
+  async #getTransferPublic(hash: string): Promise<Uint8Array | { readonly plain: Uint8Array; readonly body: Uint8Array } | null> {
+    const cached = this.#staged.get(hash)?.encoded ?? this.#cache.get(hash)?.encoded
+    if (cached !== undefined && cached.byteLength < CAS_COMPRESSION_MIN_BYTES) return this.getRaw(hash, 'public')
+    const stored = await this.#store.get(this.#key('public', hash))
+    if (stored === null || !isCompressedCasBody(stored)) return this.getRaw(hash, 'public')
+    const plain = this.#readBody(stored, 'public', hash)!
+    if (hashAgainstExpected(hash, plain) !== hash) throw new Error(`CAS_CORRUPT: ${hash}`)
+    const parts = this.#known.get(hash) ?? new Set<CasPartition>()
+    parts.add('public')
+    this.#known.set(hash, parts)
+    return { plain, body: stored }
   }
 
   hasSync(hash: string, allowedPartition: CasPartition | 'any' = 'any'): boolean {
@@ -1177,10 +1276,18 @@ export class ContentAddressedStore {
     options: {
       readonly allowedPartition?: CasPartition | 'any'
       readonly maxNodes?: number
+      /** Bound on the nodes' canonical (plain) bytes, whatever encoding they are returned in. */
       readonly maxBytes?: number
+      /**
+       * `deflate-raw`: return a public node as its stored compressed body when it has one, for a
+       * receiver that inflates it (`putManyVerified`, `normalizeVerifiedCasNode`). Private nodes
+       * and nodes held plain are always returned plain. Default `none`.
+       */
+      readonly compression?: CasCompression
     } = {},
   ): Promise<readonly { readonly hash: string; readonly bytes: Uint8Array; readonly partition: CasPartition }[]> {
     const allowed = options.allowedPartition ?? 'any'
+    const compression = options.compression ?? 'none'
     const maxNodes = options.maxNodes ?? 256
     const maxBytes = options.maxBytes ?? 8 * 1024 * 1024
     const visited = new Set<string>()
@@ -1199,17 +1306,19 @@ export class ContentAddressedStore {
       const partitions: readonly CasPartition[] = allowed === 'any' ? ['public', 'private'] : [allowed]
       let chosenPartition: CasPartition | null = null
       let raw: Uint8Array | null = null
+      let body: Uint8Array | null = null
       for (const p of partitions) {
-        const candidate = await this.getRaw(current, p)
+        const candidate = p === 'public' && compression !== 'none' ? await this.#getTransferPublic(current) : await this.getRaw(current, p)
         if (candidate !== null) {
           chosenPartition = p
-          raw = candidate
+          if (candidate instanceof Uint8Array) raw = body = candidate
+          else ({ plain: raw, body } = candidate)
           break
         }
       }
-      if (raw === null || chosenPartition === null) continue
+      if (raw === null || body === null || chosenPartition === null) continue
       if (out.length > 0 && totalBytes + raw.byteLength > maxBytes) break
-      out.push({ hash: current, bytes: raw, partition: chosenPartition })
+      out.push({ hash: current, bytes: body, partition: chosenPartition })
       totalBytes += raw.byteLength
       const node = decodeCasNode(raw)
       for (const link of node.links) {

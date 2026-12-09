@@ -1,4 +1,5 @@
 import { hexToBytes } from '@chronolog/canonical'
+import { CAS_COMPRESSED_MAX_PLAIN_BYTES, casBodyEncoding, decodeCasBody } from './cas-body-encoding.js'
 
 /** Local physical storage framing; these bytes are never hashed or sent as a CAS node. */
 export interface PrivateCasEnvelope {
@@ -26,13 +27,14 @@ function bodyLimit(options: PrivateCasEnvelopeOptions): number {
 }
 
 function assertBody(body: Uint8Array, limit: number): void {
-  if (!(body instanceof Uint8Array) || body.byteLength === 0 || body[0] !== 0x82) throw new Error('CAS_PRIVATE_BODY_INVALID')
+  if (!(body instanceof Uint8Array) || casBodyEncoding(body) === null) throw new Error('CAS_PRIVATE_BODY_INVALID')
   if (body.byteLength > limit) throw new Error('CAS_PRIVATE_BODY_TOO_LARGE')
 }
 
 /**
- * Capture the canonical node and normalize its explicit log grants. Host-only nodes use their
- * unchanged canonical body (whose outer two-element array starts 0x82); granted nodes use CPN1.
+ * Capture the stored node body and normalize its explicit log grants. The body is the canonical
+ * node (whose outer two-element array starts 0x82) or its `CZB1` compressed frame
+ * (`cas-body-encoding.ts`). Host-only nodes store the body unchanged; granted nodes use CPN1.
  * The CAS layer must verify the full body and atomically union grants before storing this value.
  */
 export function encodePrivateCasEnvelope(
@@ -75,7 +77,7 @@ export function decodePrivateCasEnvelope(
 ): PrivateCasEnvelope {
   const limit = bodyLimit(options)
   if (!(encoded instanceof Uint8Array) || encoded.byteLength === 0) throw new Error('CAS_PRIVATE_ENVELOPE_INVALID')
-  if (encoded[0] === 0x82) {
+  if (encoded[0] === 0x82 || casBodyEncoding(encoded) === 'deflate-raw') {
     assertBody(encoded, limit)
     return Object.freeze({ body: Uint8Array.from(encoded), scopes: NO_SCOPES })
   }
@@ -85,7 +87,7 @@ export function decodePrivateCasEnvelope(
   if (count === 0 || count > MAX_PRIVATE_CAS_SCOPES) throw new Error('CAS_PRIVATE_ENVELOPE_INVALID')
   if (bodyLength > limit) throw new Error('CAS_PRIVATE_BODY_TOO_LARGE')
   const bodyOffset = HEADER_BYTES + 32 * count
-  if (bodyLength === 0 || encoded.byteLength !== bodyOffset + bodyLength || encoded[bodyOffset] !== 0x82) throw new Error('CAS_PRIVATE_ENVELOPE_INVALID')
+  if (bodyLength === 0 || encoded.byteLength !== bodyOffset + bodyLength || casBodyEncoding(encoded.subarray(bodyOffset)) === null) throw new Error('CAS_PRIVATE_ENVELOPE_INVALID')
   const scopes: string[] = []
   let offset = HEADER_BYTES
   for (let index = 0; index < count; index++) {
@@ -95,4 +97,19 @@ export function decodePrivateCasEnvelope(
     scopes.push(scope)
   }
   return Object.freeze({ body: Uint8Array.from(encoded.subarray(bodyOffset)), scopes: Object.freeze(scopes) })
+}
+
+/**
+ * A stored private value with its body inflated (`identity`), or the value itself when its body
+ * is plain or it is not a private envelope. A device checkpoint exports private nodes this way:
+ * it encrypts without padding, so a compressed body there would show how compressible the
+ * private plaintext is, which the plain length alone does not.
+ */
+export function plainPrivateCasValue(value: Uint8Array): Uint8Array {
+  let envelope: PrivateCasEnvelope
+  try { envelope = decodePrivateCasEnvelope(value, { maxBodyBytes: 0xffff_ffff }) } catch { return value }
+  if (casBodyEncoding(envelope.body) !== 'deflate-raw') return value
+  let plain: Uint8Array
+  try { plain = decodeCasBody(envelope.body, CAS_COMPRESSED_MAX_PLAIN_BYTES) } catch { return value }
+  return encodePrivateCasEnvelope(plain, envelope.scopes, { maxBodyBytes: 0xffff_ffff })
 }

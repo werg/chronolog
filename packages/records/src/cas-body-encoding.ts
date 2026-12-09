@@ -1,0 +1,108 @@
+import { deflateSync, inflateSync } from 'fflate'
+
+/**
+ * How a CAS node's canonical bytes are held at rest or carried in transfer. Only the plain
+ * canonical bytes are ever hashed, signed or handed to a reader: the encoding is physical
+ * framing, like the private envelope, and two replicas holding a node in different encodings
+ * hold the same node.
+ *
+ * - `identity`: the canonical node itself (a two-element CBOR array, first byte 0x82).
+ * - `deflate-raw`: `CZB1` magic, the plain length as a big-endian u32, then RFC 1951 raw
+ *   deflate of the canonical node.
+ *
+ * The first byte tells them apart, so bodies written before compression existed read unchanged.
+ */
+export type CasBodyEncoding = 'identity' | 'deflate-raw'
+
+/** `CasOptions.compression` and transfer settings: `deflate-raw` (default) or `none`. */
+export type CasCompression = 'deflate-raw' | 'none'
+
+const MAGIC = [0x43, 0x5a, 0x42, 0x01] as const
+const HEADER_BYTES = 8
+/** Bodies shorter than this are kept plain: deflate's fixed cost outweighs what they could save. */
+export const CAS_COMPRESSION_MIN_BYTES = 512
+/** Hard ceiling on a compressed body's declared plain length, whatever the caller allows. */
+export const CAS_COMPRESSED_MAX_PLAIN_BYTES = 256 * 1024 * 1024
+/**
+ * Most bytes one transfer batch (`putManyVerified`, a mirror bundle, a sync reply) may inflate from
+ * compressed bodies, whatever its per-node limits: a batch of small frames cannot expand past this.
+ */
+export const CAS_TRANSFER_MAX_INFLATED_BYTES = 64 * 1024 * 1024
+/** Bytes of a body whose byte histogram decides whether deflate is tried at all. */
+const SAMPLE_BYTES = 4 * 1024
+/**
+ * Order-0 entropy (bits per byte) above which deflate is not tried: Huffman coding alone cannot
+ * then save the required 1/8, so only long repeats could, which ciphertext and packed media lack.
+ */
+const MAX_ENTROPY_BITS = 7
+const LEVEL = 6
+
+/** True when `bytes` is a `deflate-raw` framed body (not a plain canonical node). */
+export function isCompressedCasBody(bytes: Uint8Array): boolean {
+  return bytes.byteLength >= HEADER_BYTES && bytes[0] === MAGIC[0] && bytes[1] === MAGIC[1] && bytes[2] === MAGIC[2] && bytes[3] === MAGIC[3]
+}
+
+/** The plain length a compressed body declares (unchecked until it is inflated), or null for any other body. */
+export function compressedCasBodyPlainLength(bytes: Uint8Array): number | null {
+  return isCompressedCasBody(bytes) ? new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(4) : null
+}
+
+/** The encoding a stored or received body uses, or null when it is neither form. */
+export function casBodyEncoding(bytes: Uint8Array): CasBodyEncoding | null {
+  if (bytes.byteLength > 0 && bytes[0] === 0x82) return 'identity'
+  return isCompressedCasBody(bytes) ? 'deflate-raw' : null
+}
+
+const counts = new Uint32Array(256)
+/** Order-0 entropy in bits per byte of `bytes` (its middle 4 KiB when longer): about 20x cheaper than deflate. */
+function byteEntropy(bytes: Uint8Array): number {
+  const from = bytes.byteLength <= SAMPLE_BYTES ? 0 : (bytes.byteLength - SAMPLE_BYTES) >>> 1
+  const to = Math.min(bytes.byteLength, from + SAMPLE_BYTES), n = to - from
+  counts.fill(0)
+  for (let i = from; i < to; i++) counts[bytes[i]!]!++
+  let sum = 0
+  for (let i = 0; i < 256; i++) { const c = counts[i]!; if (c > 1) sum += c * Math.log2(c) }
+  return Math.log2(n) - sum / n
+}
+
+/** Saves at least 1/8 of the plain length, header included. */
+function saves(compressedBytes: number, plainBytes: number): boolean {
+  return HEADER_BYTES + compressedBytes <= plainBytes - (plainBytes >>> 3)
+}
+
+/**
+ * Frame canonical node bytes for storage or transfer: `deflate-raw` when it saves at least
+ * 12.5% (bodies of 512 B or more whose byte entropy, over at most a 4 KiB sample, leaves room
+ * for that), otherwise the input itself. The result may alias `plain`; callers that keep it copy as they would `plain`.
+ */
+export function encodeCasBody(plain: Uint8Array, compression: CasCompression = 'deflate-raw'): Uint8Array {
+  if (compression === 'none' || plain.byteLength < CAS_COMPRESSION_MIN_BYTES || plain.byteLength > CAS_COMPRESSED_MAX_PLAIN_BYTES) return plain
+  if (byteEntropy(plain) > MAX_ENTROPY_BITS) return plain
+  const compressed = deflateSync(plain, { level: LEVEL })
+  if (!saves(compressed.byteLength, plain.byteLength)) return plain
+  const framed = new Uint8Array(HEADER_BYTES + compressed.byteLength)
+  framed.set(MAGIC)
+  new DataView(framed.buffer).setUint32(4, plain.byteLength)
+  framed.set(compressed, HEADER_BYTES)
+  return framed
+}
+
+/**
+ * The canonical node bytes a framed body holds. A plain body is returned as is (it may alias the
+ * input). A compressed body declaring more than `maxPlainBytes` (or 256 MiB), or whose stream
+ * does not inflate to exactly its declared length, throws `CAS_BODY_INVALID` before or without
+ * allocating past the bound. The caller still verifies the hash of the result.
+ */
+export function decodeCasBody(body: Uint8Array, maxPlainBytes: number): Uint8Array {
+  if (body.byteLength > 0 && body[0] === 0x82) return body
+  if (!isCompressedCasBody(body)) throw new Error('CAS_BODY_INVALID: unknown encoding')
+  const declared = new DataView(body.buffer, body.byteOffset, body.byteLength).getUint32(4)
+  if (declared === 0 || declared > Math.min(maxPlainBytes, CAS_COMPRESSED_MAX_PLAIN_BYTES)) throw new Error('CAS_BODY_INVALID: declared length out of bounds')
+  // One spare byte: a stream that inflates past its declared length fills it and is rejected,
+  // where an exact-size buffer would silently truncate.
+  let plain: Uint8Array
+  try { plain = inflateSync(body.subarray(HEADER_BYTES), { out: new Uint8Array(declared + 1) }) }
+  catch { throw new Error('CAS_BODY_INVALID: corrupt deflate stream') }
+  if (plain.byteLength !== declared || plain[0] !== 0x82) throw new Error('CAS_BODY_INVALID: length mismatch')
+  return plain
+}

@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { IndexedDbBytesStore } from './indexeddb-bytes-store.js'
+import { casBodyEncoding } from './cas-body-encoding.js'
+import { ContentAddressedStore, PUBLIC_CAS_STORE_PREFIX } from './cas.js'
 
 // Minimal in-memory IndexedDB covering exactly the surface IndexedDbBytesStore
 // uses (fake-indexeddb is not a workspace dependency). Transactions run one at
@@ -397,6 +399,20 @@ describe('IndexedDbBytesStore', () => {
     const store = await IndexedDbBytesStore.open('invalid')
     await expect(store.readChangesSince(-1)).rejects.toThrow('BYTES_STORE_SEQ_INVALID')
     await expect(IndexedDbBytesStore.open('invalid', { changelogWindow: 0 })).rejects.toThrow('INDEXEDDB_STORE_OPTIONS_INVALID')
+    await store.close()
+  })
+
+  it('holds compressed CAS bodies and reads them back, also synchronously after a fault', async () => {
+    const store = await IndexedDbBytesStore.open('cas-compressed')
+    const page = new Uint8Array(4096); page[17] = 1; page[4000] = 2
+    const hash = await new ContentAddressedStore({ store }).put(page, [], 'public')
+    const stored = (await store.get(`${PUBLIC_CAS_STORE_PREFIX}${hash}`))!
+    expect(casBodyEncoding(stored)).toBe('deflate-raw')
+    expect(stored.byteLength).toBeLessThan(128)
+    const reader = new ContentAddressedStore({ store })
+    reader.markPartial()
+    expect(await reader.ensureLoaded(hash, 'public')).toBe(true)
+    expect(reader.getSync(hash, 'public')!.bytes).toEqual(page)
     await store.close()
   })
 })
