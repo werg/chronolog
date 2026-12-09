@@ -84,6 +84,17 @@ describe('chronolog/source on the page log', () => {
         expect((await elsewhere.query<{ refs: unknown[] }>('source', { kind: 'refs', prefix: 'refs/conflicts/' })).refs).toEqual([])
         expect(await request(elsewhere, writer.publicKeyHex, 'writer-push')).toEqual(first)
       } finally { await elsewhere.close() }
+
+      // A push of the most commits the program takes fits one page-log write's fuel
+      await w.sync()
+      const long = [c2]
+      for (let i = 0; i < 65; i++) long.push(commit([long.at(-1)!.sha], 1_700_001_000 + i, `Long ${i}\n`))
+      const tooMany = long.slice(1)
+      expect(await push(w, 'too-many', { commits: tooMany.map(c => c.item) })).toMatchObject({ outcome: 'rejected', rejectionCode: 'source:batch_too_large' })
+      const most = long.slice(1, 65)
+      expect(await push(w, 'most', { ref: 'refs/heads/main', expectedOldSha: c2.sha, newSha: most.at(-1)!.sha, commits: most.map(c => c.item) }))
+        .toMatchObject({ outcome: 'accepted' })
+      expect(await main(w)).toBe(most.at(-1)!.sha)
     } finally {
       for (const app of [o, a, w]) await app.close()
     }

@@ -122,13 +122,13 @@ describe('chronolog/source (SQL repository)', () => {
     expect((await query(admin, { kind: 'resolve', ref: 'main' })).sha).toBe(ff.sha)
   })
 
-  it('stores long histories in chunks of 256 and pages the log under the VM output limit', async () => {
+  it('stores long histories in chunks of 64 and pages the log under the VM output limit', async () => {
     const { admin } = await repo()
     const chain: ReturnType<typeof commit>[] = []
     for (let i = 0; i < 1_000; i++) chain.push(commit(i ? [chain[i - 1]!.sha] : [], 1_700_000_000 + i, `Commit ${i}\n`))
-    for (let start = 0, n = 0; start < chain.length; start += 256, n++) {
-      const slice = chain.slice(start, start + 256)
-      const last = start + 256 >= chain.length
+    for (let start = 0, n = 0; start < chain.length; start += 64, n++) {
+      const slice = chain.slice(start, start + 64)
+      const last = start + 64 >= chain.length
       const result = await push(admin, `chunk-${n}`, BigInt(1_000 + n), last
         ? { ref: 'refs/heads/main', newSha: chain.at(-1)!.sha, commits: slice.map(c => c.item) }
         : { commits: slice.map(c => c.item) })

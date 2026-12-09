@@ -30,7 +30,8 @@ const FORMAT = 'chronolog-source/v2';
 const SHA1_HEX = /^[0-9a-f]{40}$/;
 const HEX64 = /^[0-9a-f]{64}$/;
 const B64 = /^[A-Za-z0-9+/]*={0,2}$/;
-const MAX_COMMITS_PER_PUSH = 256;
+// A push of this many commits stays well inside one page-log write's fuel (1,000,000; about 5,000 a commit)
+const MAX_COMMITS_PER_PUSH = 64;
 const MAX_COMMIT_BYTES = 256 * 1024;
 const MAX_TREE_FILES = 100000;
 const MAX_TREE_BYTES = 4 * 1024 * 1024 * 1024;
