@@ -1,4 +1,4 @@
-import { describe, expect, it, type TestContext } from 'vitest'
+import { describe, expect, it, vi, type TestContext } from 'vitest'
 import { extractClaimAssertions } from '@chronolog/derivations'
 import {
   WASI_PROCESS_DESCRIPTOR_FORMAT, WASI_PROCESS_PROFILE, putWasiProcessDescriptor,
@@ -6,7 +6,7 @@ import {
 import { MemoryBytesStore, casRef, putBlobDag, putPackageDag } from '@chronolog/records'
 import { buildInvocationWasiProcWasm } from '../../materializer/src/wasi-process-test-fixture.js'
 import { LogApplicationSession } from './log-application.js'
-import { createLog, createLogIdentity, LogService } from './log-session.js'
+import { admitPrincipal, createLog, createLogIdentity, LogService } from './log-session.js'
 
 const REDUCER = `
 import { derive } from 'chronolog:derive';
@@ -55,7 +55,22 @@ async function setup(context: TestContext) {
       config: { derive: { descriptors: [descriptor] } } })).ok).toBe(true)
   }
   await app.sync()
-  return { app, store, genesis, owner, host }
+  return { app, store, genesis, owner, host, descriptor, programHash: wasm.hash }
+}
+
+async function coldWriter(context: TestContext, fixture: Awaited<ReturnType<typeof setup>>) {
+  const { genesis, owner, host, descriptor, programHash } = fixture
+  const identity = createLogIdentity({ accountId: 'cold-writer' })
+  await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: identity.publicKeyHex, role: 'writer' })
+  const app = await LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(),
+    syncIntervalMs: 0, prefetch: false, derive: { policy: { mode: 'execute' }, attest: false },
+  })
+  context.onTestFinished(() => app.close())
+  await app.sync()
+  // A descriptor can be known without its code. Correctness cannot depend on advisory prefetch.
+  await app.session.fetchContent([descriptor.slice('cas:sha256-'.length)], undefined, { links: false })
+  expect(await app.cas.get(programHash, 'public')).toBeNull()
+  return app
 }
 
 const updates = (stdin: string, reject = false) => [
@@ -64,6 +79,51 @@ const updates = (stdin: string, reject = false) => [
 ]
 
 describe('application submissions with same-fact derivation claims', () => {
+  it('hydrates a cold author\'s pinned program before attesting the first command', async context => {
+    const fixture = await setup(context)
+    const app = await coldWriter(context, fixture)
+    const operation = await app.submit({ operationId: 'cold-author', updates: updates('cold'), attest: true })
+    expect(await app.cas.get(fixture.programHash, 'public')).not.toBeNull()
+    await app.sync()
+    expect(await operation.finalized()).toMatchObject({ outcome: 'accepted', rejectionCode: null })
+    expect(await app.query('process', null)).toMatchObject({ count: 1, text: 'echo\0cold' })
+    expect(await app.query('publication', null)).toBe(1)
+    const fact = (await app.exportHistory({ factIds: [operation.id] })).facts[0]!.fact
+    expect(extractClaimAssertions(fact)).toMatchObject([{ kind: 'execution', runtime: 'wasi-proc-v1' }])
+    expect(extractClaimAssertions(fact)).toHaveLength(1)
+    expect(app.builtins.progress('chronolog:machine').phase).toBe('idle')
+    expect(app.builtins.progress('chronolog:sqlite').phase).toBe('idle')
+  })
+
+  it('authors nothing while a preflight program is unavailable, then retries once content returns', async context => {
+    const fixture = await setup(context)
+    const app = await coldWriter(context, fixture)
+    const { host, programHash } = fixture
+    const getContent = host.getContent.bind(host)
+    const missing = vi.spyOn(host, 'getContent').mockImplementation(async (logId, hashes, options) => {
+      const answer = await getContent(logId, hashes, options)
+      return { nodes: answer.nodes.filter(node => node.hash !== programHash),
+        absent: [...answer.absent, ...hashes.filter(hash => hash === programHash)] }
+    })
+    context.onTestFinished(() => missing.mockRestore())
+    const submission = { operationId: 'waiting-author', updates: updates('after recovery'), attest: true }
+    await expect(app.submit(submission)).rejects.toMatchObject({
+      code: 'FOLD_INTERRUPTED', reason: 'missing-content', missing: [programHash],
+    })
+    expect(missing.mock.calls.flatMap(([, hashes]) => hashes).filter(hash => hash === programHash)).toHaveLength(1)
+    expect(await app.operations.get(submission.operationId)).toBeNull()
+    expect(app.history({ topics: ['process'], limit: 32 }).commands).toEqual([])
+    expect(await app.query('process', null)).toBeNull()
+    expect(await app.query('publication', null)).toBeNull()
+    missing.mockRestore()
+
+    const operation = await app.submit(submission)
+    await app.sync()
+    expect((await operation.finalized()).outcome).toBe('accepted')
+    expect(await app.query('process', null)).toMatchObject({ count: 1, text: 'echo\0after recovery' })
+    expect(app.history({ topics: ['process'], limit: 32 }).commands).toHaveLength(1)
+  })
+
   it('attests once, finalizes both parts, and retains the original write across concurrent retries and reopen', async context => {
     const { app, store, genesis, owner, host } = await setup(context)
     app.setOnline(false)

@@ -9067,7 +9067,10 @@ export class LogSession {
       const engine = live.clone()
       this.#derivationUses = used
       try {
-        await engine.applyBatch({
+        // The isolated preflight demand-pages the same content as ordinary folding. A cold
+        // author may know a descriptor before its code; unavailable content still interrupts
+        // before any fact is authored, and advisory prefetch never determines correctness.
+        await this.#fold(engine, {
           facts: [fact],
           authorityPosition: Number.MAX_SAFE_INTEGER,
           authority: this.#makeAuthorityOracle(Object.fromEntries(this.#latestForeignCut.entries())),

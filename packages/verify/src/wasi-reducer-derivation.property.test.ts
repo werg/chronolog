@@ -1,20 +1,83 @@
 import fc from 'fast-check'
 import { describe, expect, it } from 'vitest'
 import { utf8 } from '@chronolog/canonical'
+import { extractClaimAssertions } from '@chronolog/derivations'
 import {
-  DerivationTable, WASI_PROCESS_DESCRIPTOR_FORMAT, WASI_PROCESS_PROFILE,
+  DerivationTable, QuickJsSandbox, WASI_PROCESS_DESCRIPTOR_FORMAT, WASI_PROCESS_PROFILE,
   createWasiProcessRunner, evaluateDerivation, putWasiProcessDescriptor,
   type DerivationClaim, type WasiProcessDerivationOutput,
 } from '@chronolog/materializer'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
-import { ContentAddressedStore, MemoryBytesStore, casRef, contentResourceHashes, putBlobDag } from '@chronolog/records'
+import { ContentAddressedStore, MemoryBytesStore, casRef, contentResourceHashes, putBlobDag, putPackageDag } from '@chronolog/records'
 import { buildInvocationWasiProcWasm, buildManyFilesWasiProcWasm } from '../../materializer/src/wasi-process-test-fixture.js'
+import { createLog, createLogIdentity, LogService, LogSession } from '../../peer-session/src/log-session.js'
 
 const signer = '1'.repeat(64)
 const sandbox = { invoke: async (): Promise<never> => { throw new Error('not a machine execution') } }
 const ascii = fc.array(fc.integer({ min: 32, max: 126 }), { maxLength: 20 }).map(bytes => String.fromCharCode(...bytes))
 
 describe('Layer 3 — reducer WASI derivations', () => {
+  it('reproduces cold authored preflights on a warm independent executor across generated inputs', async () => {
+    const sandbox = new QuickJsSandbox()
+    try {
+      await fc.assert(fc.asyncProperty(ascii, async text => {
+        const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+        const wasm = await putBlobDag(cas, buildInvocationWasiProcWasm(), 'public')
+        const descriptor = await putWasiProcessDescriptor(cas, {
+          format: WASI_PROCESS_DESCRIPTOR_FORMAT, profile: WASI_PROCESS_PROFILE, program: casRef(wasm.hash),
+          maxMemoryBytes: 1024 * 1024, maxFuel: 1_000_000,
+        })
+        const module = await putPackageDag(cas, {
+          name: 'test/cold-wasi-preflight', version: '1.0.0', runtime: 'esm-quickjs',
+          files: { 'index.mjs': `
+            import { derive } from 'chronolog:derive';
+            import { put } from 'chronolog:cas';
+            export default {
+              reduce(state, tx, ctx) {
+                const stdin = 'cas:sha256-' + put(tx.payload.stdin);
+                const result = derive({ fn: ctx.config.derive.descriptors[0], context: null, inputs: {
+                  inputs: { stdin }, params: { args: ['echo'], env: {}, intentId: tx.opId,
+                    authorTimestampMs: tx.authorTimestampMs, pageRoots: [] },
+                } });
+                return { ok: true, state: result };
+              },
+              query(state) { return state; },
+            };
+          ` }, exports: { '.': 'index.mjs' }, builtins: ['chronolog:derive', 'chronolog:cas'],
+        }, 'public')
+        const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+        const owner = createLogIdentity()
+        const genesis = await createLog(host, { creator: owner, domains: [
+          { domain: 'os', label: 'public', isDefaultDomain: true, topics: ['process'], order: 'arrival' },
+        ] })
+        const warm = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains,
+          modules: { cas, sandbox, derive: { policy: { mode: 'execute' }, attest: false } },
+        })
+        await warm.bootFromHost()
+        expect((await warm.bindTopic({ domain: 'os', topic: 'process', module: module.ref, imports: {},
+          config: { derive: { descriptors: [descriptor] } } })).ok).toBe(true)
+        await warm.syncWithHost()
+        const coldCas = new ContentAddressedStore({ store: new MemoryBytesStore(), maxCacheEntries: 1 })
+        const cold = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains,
+          modules: { cas: coldCas, sandbox, derive: { policy: { mode: 'execute' }, attest: false } },
+        })
+        await cold.bootFromHost()
+        await cold.fetchContent([descriptor.slice('cas:sha256-'.length)], undefined, { links: false })
+        expect(await coldCas.get(wasm.hash, 'public')).toBeNull()
+        const authored = await cold.authorCommand({ domain: 'os', topic: 'process', command: 'run',
+          input: { stdin: text }, attest: true,
+        })
+        expect(authored.provisionalOutcome?.status).toBe('accepted')
+        expect(extractClaimAssertions(authored.fact)).toMatchObject([{ kind: 'execution', runtime: 'wasi-proc-v1' }])
+        await cold.syncWithHost()
+        await warm.syncWithHost()
+        expect(await cold.query('os', 'process', null)).toEqual(await warm.query('os', 'process', null))
+        expect(cold.interruptedFolds.size).toBe(0)
+        expect(warm.interruptedFolds.size).toBe(0)
+      }), { numRuns: 6 })
+    } finally { sandbox.dispose() }
+  })
+
   it('refuses generated oversized file inventories identically on cold executors without publishing guest artifacts', async () => {
     await fc.assert(fc.asyncProperty(fc.integer({ min: 8000, max: 8015 }), async count => {
       const store = new MemoryBytesStore()
