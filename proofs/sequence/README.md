@@ -77,11 +77,33 @@ fold has been removed. Authority now uses ordinary replay of the exact pinned in
 command/query programs and shared request ledger, including ordinary facts that can consume an
 endorsement's request identity. A separate endorsement-only guest cannot prove that computation.
 
-Historical authority receipts remain only as cryptographic negative-test fixtures in the coherent
-receipt manifest. The public sequence verifier rejects their removed program profile; observation
-verification rejects them as current authority evidence. Qualified record/attribute receipts remain
-pinned to their existing guest images. Rebuilding any guest requires fresh receipts and independent
-portable verification before a changed image can be qualified.
+The public sequence verifier rejects the removed `authority` program profile; observation
+verification rejects authority projections even when genuine current receipts back them.
+
+## Regenerating the committed artifacts
+
+Every committed receipt is pinned to the guest images it was proven by. Any change to a guest
+source, the shared proof code or the records template (which follows the standard
+`sequence-records` program and the pinned QuickJS runtime version; it enables no builtins, so
+builtin rebuilds leave it alone) changes an image and invalidates every receipt. One script rebuilds
+everything in dependency order: the records template and fresh signed witnesses, the guests,
+image IDs and raw/metered verifier, all six receipts (authenticate with its real unresolved
+receipt, attribute, authorization, snapshot, and the derived disclosed-signature witness),
+`fixtures/receipt-bundle.json`, then the verification commands above and `qualification.json`:
+
+```sh
+source <toolchain-cache>/env.sh
+CHRONOLOG_SEGMENT_PO2=19 node tools/regenerate-sequence-proof.mjs
+```
+
+Proving goes through the bounded launcher described above, one job at a time. After an interruption,
+`--from prove` resumes from verified checkpoints; `--from fixtures` starts over with a new identity.
+
+The ordinary test suite catches drift without the toolchain:
+`packages/verify/src/sequence-proof-pins.test.ts` checks that the guest sources still hash to
+`build-inputs.json` (written by the build), that the template and every witness genesis match the
+current standard program, that the shipped verifier assets are the pinned build and its metered
+instrumentation, and that the receipt bundle names the current images.
 
 The [shared cryptographic profile](../common/README.md) records exact roots and
 assumptions. In particular, proof soundness targets are independent of ML-DSA-65's

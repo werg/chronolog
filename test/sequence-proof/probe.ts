@@ -14,10 +14,6 @@ export interface ProbeInput {
   unresolved: SerializedProof
   state: Record<string, Record<string, string | boolean | number | null>>
   salt: number[]
-  historicalAuthority: {
-    authentication: SerializedProof
-    projection: SerializedProof
-  }
 }
 function proof(p: SerializedProof): SequenceProof { return { receipt: Uint8Array.from(p.receipt), journal: Uint8Array.from(p.journal) } }
 function assert(value: unknown, message: string): asserts value { if (!value) throw new Error(message) }
@@ -82,13 +78,6 @@ export async function probe(input: ProbeInput, staticModule?: WebAssembly.Module
   reject(() => verifier.verify({ ...bundle, projection: { ...attribute, receipt: altered } }, requirement))
   reject(() => verifier.verify({ ...bundle, projection: { ...attribute, receipt: attribute.receipt.slice(0, 40) } }, requirement))
   reject(() => verifier.verify(bundle, requirement, { fuel: new FuelMeter(1) }))
-  // These genuine receipts certify a retired endorsement-only profile. The public
-  // API rejects the profile even though its historical cryptographic proof is valid.
-  const historicalAuth = proof(input.historicalAuthority.authentication)
-  const historicalQuery = proof(input.historicalAuthority.projection)
-  const historicalStatement = JSON.parse(new TextDecoder().decode(historicalQuery.journal)) as typeof query
-  reject(() => verifier.verify({ projection: historicalQuery, authentication: [historicalAuth] }, historicalStatement))
-  reject(() => verifier.verify({ ...bundle, authentication: [historicalAuth] }, requirement))
   if (!staticModule) {
     const corrupt = wasm.slice(); corrupt[corrupt.length - 1] = corrupt[corrupt.length - 1]! ^ 1
     let failed = false; try { await createSequenceProofVerifier(corrupt) } catch { failed = true }; assert(failed, 'wrong verifier accepted'); rejected++

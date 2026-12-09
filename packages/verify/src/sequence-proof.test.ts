@@ -1,4 +1,3 @@
-import { createHash } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
 import { describe, expect, it } from 'vitest'
 import { probe, type ProbeInput } from '../../../test/sequence-proof/probe.js'
@@ -18,12 +17,7 @@ async function input(): Promise<ProbeInput> {
     readFile(new URL('expected-state.json', fixture), 'utf8'), readFile(new URL('snapshot.json', fixture), 'utf8'),
   ])
   const external={...await get('external'),signatures:JSON.parse(await readFile(new URL('external.signatures.json',fixture),'utf8')) as ProbeInput['external']['signatures']}
-  const historicalAuthority = {
-    authentication: await get('authority-authenticate'), projection: await get('authority-authorization'),
-  }
-
   return { wasm: [...wasm], metered: [...metered], authentication, external, attribute, authorization, snapshot,
-    historicalAuthority,
     unresolved: { receipt: [...unresolved], journal: authentication.journal },
     state: JSON.parse(state) as ProbeInput['state'], salt: (JSON.parse(witness) as { snapshot_salt: number[] }).snapshot_salt }
 }
@@ -47,9 +41,3 @@ describe('Layer 3 — actual linked private sequence proofs', () => {
   })
 })
 
-
-it('pins one coherent receipt fixture bundle and its compiled verifier',async()=>{
-  const manifest=JSON.parse(await readFile(new URL('receipt-bundle.json',fixture),'utf8')) as {files:Record<string,string>;verifierSha256:string}
-  for(const [name,digest]of Object.entries(manifest.files))expect(createHash('sha256').update(await readFile(new URL(name,fixture))).digest('hex'),name).toBe(digest)
-  expect(createHash('sha256').update(await readFile(new URL('../../materializer/assets/sequence-verifier.wasm',import.meta.url))).digest('hex')).toBe(manifest.verifierSha256)
-})

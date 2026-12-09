@@ -5,9 +5,7 @@ Status: implementation and qualification of `chronolog-sequence/v1`. Consult the
 exact supported profiles. A passing native execution is not a cryptographic proof.
 
 Authority uses ordinary replay of the exact pinned interpretation and command/query
-programs. The former endorsement-only proof profile has been removed. Historical
-authority receipts remain frozen negative-test fixtures; their cryptographic validity
-does not admit them as current authority evidence.
+programs. The former endorsement-only proof profile has been removed.
 
 ## 1. Object being proved
 
@@ -404,7 +402,7 @@ receipt. Projection references forbid it. The table is bounded to 256 operations
 and 3 MiB. Cache identity includes its complete canonical encoding; only successful
 combined checks enter the cache, and warm checks charge the same deterministic
 fuel. Private authentication receipts remain available and link to the same
-projection commitments. The original two guest image IDs are unchanged.
+projection commitments. The disclosed-signature guest does not change the other two images.
 
 This discloses author keys and signatures and enables candidate-core tests. The
 representative is deterministic: batch salts do not blind it. A hidden random
@@ -430,11 +428,9 @@ can bind the same logical request as a later endorsement. An endorsement-only fo
 that computation. The former native authority Rust profile and fixture generator have been removed,
 and `authority` is absent from the public sequence-program grammar.
 
-Historical authority receipts remain in the coherent fixture manifest solely for negative tests.
-They may authenticate a correct execution of their frozen guest while being invalid evidence for
-current authority. Tests check the genuine cryptographic receipt, reject it at the typed sequence
-verification boundary, and reject it again as an observation. Neither a profile name nor a valid
-old image can authorize a different program.
+Tests reject an `authority` program at the typed sequence verification boundary and reject an
+authority projection as an observation even when genuine current receipts back it. A profile name
+cannot authorize a different program.
 
 The supported proof profiles remain `signed-updates` and `records`. Authority and outbox queries use
 `operation-sequence/v1` and the same pinned runtime as source execution. General QuickJS/SQLite

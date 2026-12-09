@@ -28,9 +28,6 @@ const input = {
   unresolved: { receipt: [...await readFile(`${dir}/authenticate-unresolved.receipt`)], journal: [...await readFile(`${dir}/authenticate.journal`)] },
   state: JSON.parse(await readFile(`${dir}/expected-state.json`, 'utf8')),
   salt: JSON.parse(await readFile(`${dir}/snapshot.json`, 'utf8')).snapshot_salt,
-  historicalAuthority: {
-    authentication: await getProof('authority-authenticate'), projection: await getProof('authority-authorization'),
-  },
 }
 const entry = `${root}test/sequence-proof/probe.ts`
 const plugins = packageRoot ? [{

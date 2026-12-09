@@ -18,7 +18,10 @@ export async function createSequenceRecordsGenesis(input: {
     limits: { maxMemoryBytes: 16 * 1024 * 1024, maxTopicStateBytes: 1024 * 1024, maxUpdatesPerOp: 1, maxFuel: 200000 },
     initialTopics: {
       $reducers: {
-        runtime: { ...DEFAULT_RUNTIME_MANIFEST },
+        // The records program imports no builtin. Enabling none keeps this genesis, the proof
+        // template the sequence guests embed and every receipt over it independent of builtin
+        // rebuilds (a new sqlite-cas hash would otherwise invalidate all of them).
+        runtime: { js: DEFAULT_RUNTIME_MANIFEST.js, builtins: {} },
         imports: { 'chronolog/sequence-records/v1': moduleRef },
         topics: {
           $admission: { module: 'chronolog/sequence-records/v1', export: 'governance' },

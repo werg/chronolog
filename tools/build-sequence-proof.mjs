@@ -16,6 +16,8 @@ function run(command, args, extra = {}) {
   return r.stdout
 }
 await mkdir(`${base}/artifacts`, { recursive: true })
+// The records guest embeds this template; it follows the current standard programs.
+run(process.execPath, ['--import', 'tsx', 'tools/sequence-proof-fixture.ts', '--template-only'])
 const images = {}
 for (const stage of ['authenticate', 'project']) {
   run(cargo, ['+1.93.1', 'build', '--locked', '--manifest-path', `${base}/Cargo.toml`, '-p', 'chronolog-sequence-prover', '--release', ...(stage === 'project' ? ['--features', 'project'] : [])])
@@ -44,4 +46,5 @@ await writeFile(`${root}packages/materializer/src/sequence-proof-artifact.ts`, `
 run(process.execPath, ['--import', 'tsx', 'tools/instrument-sequence-proof.ts'])
 await copyFile(`${base}/artifacts/sequence-verifier.wasm`, `${root}packages/materializer/assets/sequence-verifier.wasm`)
 await copyFile(`${base}/artifacts/sequence-verifier-metered.wasm`, `${root}packages/materializer/assets/sequence-verifier-metered.wasm`)
+run(process.execPath, ['--import', 'tsx', 'tools/sequence-proof-inputs.ts', '--write'])
 console.log(`Built sequence verifier: ${raw.length} bytes, sha256 ${sha(raw)}`)
