@@ -20,8 +20,6 @@ import {
   verifyMLDSA65Sync,
 } from '@chronolog/crypto'
 import {
-  evaluateProgram,
-  FUEL_AND_NOTIFICATIONS_RULES,
   vInt,
   vString,
 } from '@chronolog/datalog'
@@ -97,7 +95,6 @@ import { BYTES_STORE_CONDITIONAL_BATCH_LIMIT, ContentAddressedStore, MemoryBytes
 import type { BytesStore, BytesStoreEntry } from '@chronolog/records'
 import {
   applyAuthorityFact,
-  authorityPrincipals,
   AUTHORITY_DOMAIN,
   type BindRegister,
   AuthorityRegisters,
@@ -132,6 +129,7 @@ import {
   type AuthorityIndexState,
 } from './authority-index.js'
 import { readDelegationImport } from './delegation-import.js'
+import { evaluateNotificationRules } from './notification-rules.js'
 import { LogAuthorityView, authorityAllows, authorityGenesisAtEpoch, authorityViewEntries } from './log-authority-view.js'
 import { ModulePrograms, type ModuleProgram } from './log-programs.js'
 import { LogSessionStore } from './log-session-store.js'
@@ -2156,55 +2154,30 @@ export class LogService {
     return this.#run(async () => this.#groupEpochs(await this.#getLog(logId), group))
   }
 
-  /** Evaluate Datalog `FUEL_AND_NOTIFICATIONS_RULES` for tumbling ingress rate windows & bad_notice revocation. */
+  /**
+   * Evaluate Datalog `FUEL_AND_NOTIFICATIONS_RULES` (tumbling ingress rate windows, bad_notice
+   * revocation) for `subject` alone (`evaluateNotificationRules`): O(its events and reports).
+   */
   #evaluateNotificationsAndRateDatalog(
     log: HostLogState,
     group: string,
     nowMs: number,
-    /** Rate this principal alone (a hidden sender's pseudonym, which never holds the label). */
-    ratedAlone?: string,
+    subject: string,
+    /** Rate `subject` whether or not it holds the label (a hidden sender's pseudonym, which never does). */
+    rateAlone = false,
   ): ReferenceResult {
-    const activePrincipals = new Set<string>()
-    for (const pk of authorityPrincipals(log.authority)) {
-      if (log.authority.revoked.has(pk)) continue
-      if (authorityAllows(log.authorityEval, pk, 'read', log.genesis.logId)) {
-        activePrincipals.add(pk)
-      }
-    }
-    const rated = ratedAlone !== undefined ? [ratedAlone] : [...activePrincipals]
-
-    const rateLimit = log.genesis.ingressRateLimit?.maxPerWindow ?? 10_000
-    const windowMs = log.genesis.ingressRateLimit?.windowMs ?? DEFAULT_INGRESS_WINDOW_MS
-
-    return evaluateProgram(FUEL_AND_NOTIFICATIONS_RULES, {
-      facts: {
-        config: [
-          [vString('clock_time'), vInt(nowMs)],
-          [vString('ingress_rate_limit'), vInt(rateLimit)],
-          [vString('ingress_window_ms'), vInt(windowMs)],
-          [vString('bad_notice_threshold'), vInt(log.genesis.badNoticeThreshold)],
-        ],
-        principal_active: rated.map(p => [vString(p)]),
-        label_holder: [...activePrincipals].map(p => [vString(group), vString(p)]),
-        ingress_event: log.ingressEvents.map(e => [vString(e.principal), vString(e.eventId), vInt(e.time)]),
-        bad_notice: [...log.authority.badNotices.values()].map(b => [
-          vString(b.group),
-          vString(b.sender),
-          vString(b.factHash),
-          vString(b.by),
-        ]),
-        bad_notice_confirm: [...log.authority.badNoticeConfirms.values()].map(b => [
-          vString(b.group),
-          vString(b.sender),
-          vString(b.factHash),
-          vString(b.by),
-        ]),
-      },
-      windowOverrides: {
-        ingress_event: { timeColumnIndex: 2, windowMs: BigInt(windowMs), retainBuckets: 0n },
-      },
-      currentTime: BigInt(nowMs),
-    })
+    const logId = log.genesis.logId
+    return evaluateNotificationRules({
+      group,
+      nowMs,
+      rateLimit: log.genesis.ingressRateLimit?.maxPerWindow ?? 10_000,
+      windowMs: log.genesis.ingressRateLimit?.windowMs ?? DEFAULT_INGRESS_WINDOW_MS,
+      badNoticeThreshold: log.genesis.badNoticeThreshold,
+      isActive: p => !log.authority.revoked.has(p) && authorityAllows(log.authorityEval, p, 'read', logId),
+      events: log.ingressEvents,
+      badNotices: log.authority.badNotices.values(),
+      badNoticeConfirms: log.authority.badNoticeConfirms.values(),
+    }, subject, { rateAlone })
   }
 
   // --- Authority ---
@@ -2740,7 +2713,7 @@ export class LogService {
       // Only the current window counts; earlier events are dropped, so the record stays bounded
       log.ingressEvents = log.ingressEvents.filter(e => Math.floor(e.time / windowMs) === bucket)
       const rated = hiddenPseudonym !== null ? `pseudonym:${hiddenPseudonym}` : senderHex
-      const rateEval = this.#evaluateNotificationsAndRateDatalog(log, label, nowMs, hiddenPseudonym !== null ? rated : undefined)
+      const rateEval = this.#evaluateNotificationsAndRateDatalog(log, label, nowMs, rated, hiddenPseudonym !== null)
       if (!rateEval.contains('rate_allowed', [vString(rated), vInt(BigInt(bucket))])) {
         this.#put(LogStoreKeys.ingress(logId), log.ingressEvents)
         return {
@@ -3190,7 +3163,7 @@ export class LogService {
   }
 
   #canNotifyAt(log: HostLogState, group: string, senderHex: string, nowMs: number): boolean {
-    const evalRes = this.#evaluateNotificationsAndRateDatalog(log, group, nowMs)
+    const evalRes = this.#evaluateNotificationsAndRateDatalog(log, group, nowMs, senderHex)
     return authorityAllows(evalRes, senderHex, 'notify', group)
   }
 
@@ -3198,7 +3171,7 @@ export class LogService {
   badNoticeStatus(logId: string, group: string, senderHex: string): Promise<{ readonly confirmedCount: number; readonly notifyRevoked: boolean }> {
     return this.#run(async () => {
       const log = await this.#getLog(logId)
-      const evalRes = this.#evaluateNotificationsAndRateDatalog(log, group, log.clockMs)
+      const evalRes = this.#evaluateNotificationsAndRateDatalog(log, group, log.clockMs, senderHex)
       const confirmed = evalRes
         .query('confirmed_bad_notice')
         .filter(t => t[0]?.kind === 'string' && t[0].value === group && t[1]?.kind === 'string' && t[1].value === senderHex)
