@@ -1,3 +1,4 @@
+export { machineProvider, machineImageContent, type MachineProviderOptions } from './machine-provider.js'
 export { normalizeInterpretationBinding } from '@chronolog/protocol'
 export {
   TopicKernel,

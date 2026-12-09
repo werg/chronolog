@@ -1,6 +1,5 @@
 import { QuickJsSandbox, seedStandardModules } from '@chronolog/materializer'
 import { ContentAddressedStore, encodeGitCommitPayload, MemoryBytesStore, sha1Hex } from '@chronolog/records'
-import { createSqliteCasDriver } from 'chronolog-db'
 import { describe, expect, it } from 'vitest'
 import { LogApplicationSession } from './log-application.js'
 import { LogService, LogSession, admitPrincipal, createLog, createLogIdentity } from './log-session.js'
@@ -44,9 +43,8 @@ describe('chronolog/source on the page log', () => {
     const imports = await seedStandardModules(new ContentAddressedStore({ store: setupStore }))
     expect((await setup.bindTopic({ domain: 'app', topic: 'source', module: imports['chronolog/source']!, exportName: 'sourceRepo', imports })).ok).toBe(true)
 
-    const sqliteDriver = await createSqliteCasDriver()
     const open = async (identity: typeof owner) => {
-      const app = await LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), sqliteDriver, syncIntervalMs: 0 })
+      const app = await LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
       await app.sync()
       return app
     }

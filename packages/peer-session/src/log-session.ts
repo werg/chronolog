@@ -156,7 +156,19 @@ import { LogAuthorityView, authorityAllows, authorityGenesisAtEpoch, authorityVi
 import { bindingDerivations, declaredContent, isDeterministicSandboxCode, ModulePrograms, sealedPartContent, type ModuleProgram } from './log-programs.js'
 import { LogSessionStore } from './log-session-store.js'
 import type { ReducerSandbox } from '@chronolog/materializer'
-import { DerivationClaimIndex, DerivationTable, type DerivationAnswer, type DerivePolicy } from '@chronolog/materializer/derivation-table'
+import type { DerivationClaimIndex, DerivationTable, DerivationAnswer, DerivePolicy } from '@chronolog/materializer/derivation-table'
+
+/**
+ * `chronolog:derive` and the machine behind it load with the first binding that may derive: a
+ * passive entry that imports this module never loads the machine bridge.
+ */
+type DerivationModule = typeof import('@chronolog/materializer/derivation-table')
+let derivationModule: Promise<DerivationModule> | null = null
+const loadDerivationModule = (): Promise<DerivationModule> => {
+  derivationModule ??= import('@chronolog/materializer/derivation-table')
+  derivationModule.catch(() => { derivationModule = null })
+  return derivationModule
+}
 import { buildClaimPart } from '@chronolog/derivations'
 import type { FactPart, UnsignedFact } from '@chronolog/kernel'
 import type {
@@ -786,6 +798,12 @@ export interface BootResponse {
   readonly nowMs: number
   readonly groupEpochs: Readonly<Record<string, { readonly currentEpoch: number; readonly minWriteEpoch: number }>>
   readonly lockboxes: readonly GroupLockbox[]
+  /**
+   * Heavy builtins the hosting service expects this log's page to use (`chronolog:sqlite`,
+   * `chronolog:machine`): the client prefetches their code at low priority (`BuiltinRuntime`).
+   * A hint, never a grant: what programs may use is what their bindings say.
+   */
+  readonly prefetch?: readonly string[]
 }
 
 export interface NoticeSubscription {
@@ -1614,6 +1632,7 @@ export class LogService {
   /** When each log and domain last settled a statement from submits (wall clock). */
   readonly #lastBatchAt = new Map<string, number>()
   readonly #suspendedAccount: ((logId: string, accountId: string) => boolean) | null
+  readonly #prefetch: ((logId: string) => readonly string[] | undefined) | null
 
   constructor(options?: {
     readonly identity?: LogPrincipalIdentity
@@ -1632,8 +1651,14 @@ export class LogService {
      * log costs the service one statement and one signature a window, not one a write.
      */
     readonly batchWindowMs?: number
+    /**
+     * The heavy builtins a log's page uses, as the hosting service knows it (a SQL page, a VM page):
+     * sent in the boot answer (`BootResponse.prefetch`) so clients start loading them with the boot.
+     */
+    readonly prefetch?: (logId: string) => readonly string[] | undefined
   }) {
     this.#now = options?.now ?? Date.now
+    this.#prefetch = options?.prefetch ?? null
     this.#batchWindowMs = Math.max(0, Math.min(10_000, Math.floor(options?.batchWindowMs ?? 0)))
     this.#suspendedAccount = options?.suspendedAccount ?? null
     this.identity = options?.identity ?? createLogIdentity({ accountId: 'log-service' })
@@ -2768,6 +2793,7 @@ export class LogService {
       const authStmt = log.domains.get(AUTHORITY_DOMAIN)!.tip!
       const authorityRoot = log.authorityRoot
       const authorityClaim = log.authorityClaim!
+      const prefetch = this.#prefetch?.(request.logId)
 
       const groupEpochs: Record<string, { readonly currentEpoch: number; readonly minWriteEpoch: number }> = {}
       for (const [gName, gState] of log.authority.groups.entries()) {
@@ -2845,6 +2871,7 @@ export class LogService {
         nowMs: this.#now(),
         groupEpochs,
         lockboxes: authenticated && principalHex !== null ? await this.#lockboxesFor(log, principalHex) : [],
+        ...(prefetch !== undefined && prefetch.length > 0 ? { prefetch: [...prefetch] } : {}),
       }
     })
   }
@@ -6120,6 +6147,11 @@ export interface LogSessionOptions {
     }
   }
   /**
+   * The log's bindings changed (`bindings()`): called after the authority is pulled or a checkpoint
+   * installed, before the domains fold under the new bindings.
+   */
+  readonly onBindings?: () => void
+  /**
    * The device's local store: the session keeps its facts, settlements, cursors, outbox, authority
    * and keys there, and `LogSession.open` restores them, so it authors offline and survives reloads.
    */
@@ -6404,6 +6436,27 @@ export class LogSession {
   readonly #knownFacts = new Map<string, Map<string, SignedFact>>() // domain -> factId -> SignedFact
   /** Execution claims in the facts this session knows, by derivation (`chronolog:derive`). */
   #derivationClaims: DerivationClaimIndex | null = null
+  /** Facts seen before the derivation module loaded (`#ensureDerivations` indexes them then). */
+  #claimBacklog: SignedFact[] | null = null
+  #derivations: DerivationModule | null = null
+
+  /** Index a fact's execution claims (kept until the derivation module loads). */
+  #ingestClaims(fact: SignedFact): void {
+    if (this.#derivationClaims !== null) this.#derivationClaims.ingest(fact)
+    else this.#claimBacklog?.push(fact)
+  }
+
+  /** Load `chronolog:derive` (once), and index the claims seen so far. */
+  async #ensureDerivations(): Promise<void> {
+    if (this.#derivations !== null || this.#claimBacklog === null) return
+    const module = await loadDerivationModule()
+    if (this.#derivations !== null) return
+    this.#derivations = module
+    const index = new module.DerivationClaimIndex()
+    for (const fact of this.#claimBacklog) index.ingest(fact)
+    this.#claimBacklog = null
+    this.#derivationClaims = index
+  }
   /** Derivation answers this session's folds learned, by execution key: how each is known (executed or claimed). */
   readonly #derivationAnswers = new Map<string, DerivationAnswer>()
   /** While `authorCommand` attests a write: the derivations its fold asked for. */
@@ -6445,16 +6498,18 @@ export class LogSession {
   #takeovers: readonly SequencerTakeover[] = []
   readonly #modulePrograms: ModulePrograms | null
   readonly #store: LogSessionStore | null
+  readonly #onBindings: (() => void) | undefined
 
   constructor(options: LogSessionOptions) {
     this.logId = options.logId
     this.identity = options.identity
     this.#host = options.host ?? null
     this.#resolveService = options.resolveService ?? null
+    this.#onBindings = options.onBindings
     this.#now = options.now ?? Date.now
     this.#store = options.store === undefined ? null : new LogSessionStore(options.store, options.logId)
     const modules = options.modules
-    if (modules !== undefined) this.#derivationClaims = new DerivationClaimIndex()
+    if (modules !== undefined) this.#claimBacklog = []
     this.#modulePrograms = modules === undefined ? null : new ModulePrograms({
       logId: options.logId,
       cas: modules.cas,
@@ -6465,7 +6520,7 @@ export class LogSession {
         if (descriptors === null) return undefined
         const claims = this.#derivationClaims!
         const evidence = (e: DerivationEvidence) => { this.#derivationEvidence.push(e) }
-        const table = new DerivationTable({
+        const table = new this.#derivations!.DerivationTable({
           cas: modules.cas,
           // Outputs, read sets and checkpoints are stored and published as plain content: a private
           // domain's would leak, so its derivations are refused until they are sealed
@@ -6583,7 +6638,7 @@ export class LogSession {
       const ids = this.#settledFactIds.get(domain)!
       for (const [factId, fact] of facts) {
         known.set(factId, fact)
-        this.#derivationClaims?.ingest(fact)
+        this.#ingestClaims(fact)
         const st = refolded.has(domain) ? undefined : settled?.get(factId)
         if (st === undefined) continue
         ids.add(factId)
@@ -7362,7 +7417,11 @@ export class LogSession {
         break
       }
     }
-    if (added > 0) await this.#applyNewBindings()
+    if (added > 0) {
+      // Before the domains fold under them: a heavy builtin their programs use starts loading now
+      this.#onBindings?.()
+      await this.#applyNewBindings()
+    }
     if (view.latest().registers.withdrawn.size > withdrawnBefore) await this.#foldWithoutWithdrawn()
     return added
   }
@@ -7431,9 +7490,15 @@ export class LogSession {
 
   async #programFor(b: BindRegister): Promise<ModuleProgram> {
     const programs = this.#modulePrograms!
+    if (bindingDerivations(b) !== null) await this.#ensureDerivations()
     const missing = await programs.missing(b)
     if (missing.length > 0) await this.fetchContent(missing)
     return programs.forBinding(b)
+  }
+
+  /** The log's on-log bindings as this session's authority view holds them now (empty before it has one). */
+  bindings(): readonly BindRegister[] {
+    return this.#authorityView === null ? [] : [...this.#authorityView.bindings(Number.MAX_SAFE_INTEGER).values()]
   }
 
   /** The program a topic of a domain runs now, when it is bound on-log to a module. */
@@ -7671,6 +7736,7 @@ export class LogSession {
     if (this.#authorityView === null && this.#authorityCursor === 0) {
       const st = lowest.authority.statement
       this.#authorityView = this.#newAuthorityView(genesis, { height: st.height, registers: lowest.authority.registers, evaluation: lowest.authority.evaluation })
+      this.#onBindings?.()
       const tip: ChainTip = { height: st.height, hash: computeStatementHash(st), to: st.to, statement: st }
       this.#store?.putAuthorityBase({ height: st.height, epoch: st.epoch, timeMs: st.time, registers: encodeLogWire(lowest.header.authority.registers) })
       this.#setCursor(AUTHORITY_DOMAIN, st.to, tip)
@@ -7825,7 +7891,14 @@ export class LogSession {
    * entire reachable graph, including cached roots with missing descendants, and checks each
    * fetched batch before storing or following it. Limits do not establish retention ownership.
    */
-  async fetchContent(hashes: readonly string[], limits?: ContentFetchLimits): Promise<number> {
+  async fetchContent(hashes: readonly string[], limits?: ContentFetchLimits, progress?: {
+    /** Bytes of the nodes each answer brought (a prefetch's progress). */
+    readonly onBytes?: (bytes: number) => void
+    /** Stop between answers (a cancelled prefetch). */
+    readonly signal?: AbortSignal
+    /** `false`: fetch the named nodes alone, not what they link (pages of a working set). */
+    readonly links?: false
+  }): Promise<number> {
     const cas = this.#modulePrograms?.options.cas
     if (limits !== undefined) {
       if (cas === undefined) throw new Error('CONTENT_FETCH_UNAVAILABLE')
@@ -7844,14 +7917,16 @@ export class LogSession {
         if (!(await cas.ensureLoaded(h))) todo.push(h)
       }
       if (todo.length === 0) continue
+      progress?.signal?.throwIfAborted()
       const got = await this.host.getContent(this.logId, todo)
       if (got.absent.length > 0) throw new Error(`CONTENT_MISSING:${got.absent[0]}`)
       if (got.nodes.length > 0) {
         await cas.putManyVerified(got.nodes.map(n => ({ hash: n.hash, bytes: n.encoded, partition: 'public' as const })))
+        progress?.onBytes?.(got.nodes.reduce((n, node) => n + node.encoded.byteLength, 0))
       }
       fetched += got.nodes.length
       const answered = new Set(got.nodes.map(n => n.hash))
-      for (const n of got.nodes) for (const link of decodeCasNode(n.encoded).links) if (!seen.has(link)) want.push(link)
+      if (progress?.links !== false) for (const n of got.nodes) for (const link of decodeCasNode(n.encoded).links) if (!seen.has(link)) want.push(link)
       // An answer stops at its byte budget: ask again for the rest
       for (const h of todo) if (!answered.has(h)) { seen.delete(h); want.push(h) }
     }
@@ -8885,7 +8960,7 @@ export class LogSession {
 
     const { outcomes } = await this.#withDomainLock(domain, async () => {
       this.#knownFacts.get(domain)!.set(factId, fact)
-      this.#derivationClaims?.ingest(fact)
+      this.#ingestClaims(fact)
       const engine = this.#engines.get(domain)!
       const foreignSnapshot = Object.fromEntries(this.#latestForeignCut.entries())
       await this.#syncBindings(engine, domain, Number.MAX_SAFE_INTEGER)
@@ -9513,7 +9588,7 @@ export class LogSession {
     const factId = computeFactId(fact)
     const isNew = !known.has(factId)
     known.set(factId, fact)
-    this.#derivationClaims?.ingest(fact)
+    this.#ingestClaims(fact)
     if (isNew) this.#store?.putFact(domain, factId, fact)
     if (statement !== undefined) {
       this.#recordSettledCommand(domain, fact, statement, factId, entry.position)
@@ -9742,7 +9817,7 @@ export class LogSession {
       const id = computeFactId(f)
       if (!known.has(id)) {
         known.set(id, f)
-        this.#derivationClaims?.ingest(f)
+        this.#ingestClaims(f)
         this.#store?.putFact(domain, id, f)
         added += 1
       }
@@ -9775,7 +9850,7 @@ export class LogSession {
       for (const [id, f] of facts) {
         if (known.has(id) || !verifySignedFact(f)) continue
         known.set(id, f)
-        this.#derivationClaims?.ingest(f)
+        this.#ingestClaims(f)
         added += 1
       }
       if (added > 0) {

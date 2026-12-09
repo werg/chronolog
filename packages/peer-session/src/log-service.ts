@@ -153,6 +153,8 @@ export function openLogServiceHost(options: {
   readonly suspendedAccount?: (logId: string, accountId: string) => boolean
   /** At most one statement per domain per this many milliseconds under load (see `LogService`). */
   readonly batchWindowMs?: number
+  /** The heavy builtins a log's page uses, sent in its boot answer (see `LogService`'s `prefetch`). */
+  readonly prefetch?: (logId: string) => readonly string[] | undefined
 }): LogServiceHost {
   const service = new LogService({
     identity: options.identity,
@@ -160,6 +162,7 @@ export function openLogServiceHost(options: {
     ...(options.now ? { now: options.now } : {}),
     ...(options.batchWindowMs !== undefined ? { batchWindowMs: options.batchWindowMs } : {}),
     ...(options.suspendedAccount ? { suspendedAccount: options.suspendedAccount } : {}),
+    ...(options.prefetch ? { prefetch: options.prefetch } : {}),
   })
   const call = async (method: LogServiceMethod, args: readonly unknown[]): Promise<unknown> => {
     if (!LOG_SERVICE_METHODS.includes(method)) throw new Error(`LOG_METHOD_UNKNOWN: ${String(method)}`)
@@ -601,4 +604,6 @@ export { LOG_OWNER_PROTOCOL, connectLogApplication, serveLogApplication, type Lo
 export { QuickJsSandbox, seedStandardModules } from '@chronolog/materializer'
 export { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 export { IndexedDbBytesStore } from '@chronolog/records/indexeddb-browser'
-export { createSqliteCasDriver } from 'chronolog-db'
+export { createBuiltinRuntime, fetchWasmModule, sqliteProvider, SQLITE_PROVIDER_ID, type CreateBuiltinRuntimeOptions, type SqliteProviderSource } from './builtin-providers.js'
+export { machineProvider, machineImageContent, type MachineProviderOptions } from './machine-provider.js'
+export { BuiltinRuntime, PROVIDED_BUILTINS, isProvidedBuiltin, type BuiltinProvider, type BuiltinProgress, type BuiltinLoadContext, type BuiltinContent, type BuiltinUse, type BuiltinTopicUse, type RuntimeLoadState, type RuntimeLoadPhase, type RuntimeLoadReason, type ProvidedBuiltin, type MachineBuiltinDriver } from '@chronolog/materializer/builtin-runtime'

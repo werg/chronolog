@@ -140,7 +140,9 @@ for (const entry of ['index', 'browser', 'worker', 'webrtc', 'websocket', 'kerne
   inspect(entryOut[0]);
 }
 
-// Verify passive browser/worker/index entrypoints do not eagerly load durable storage, QuickJS, or SQLite-CAS.
+// Verify passive browser/worker/index entrypoints do not eagerly load durable storage, QuickJS,
+// SQLite-CAS or the machine bridge, and that no entry loads SQLite-CAS eagerly: heavy builtins
+// come from a provider (`builtin-providers.ts`) when a program first needs them.
 const outputName = path => relative(packageRoot, resolve(root, path)).replaceAll('\\', '/');
 const runtimeModules = Object.fromEntries(Object.entries(allOutputs).map(([path, value]) => [outputName(path), {
   inputs: Object.entries(value.inputs).filter(([, input]) => input.bytesInOutput > 0).map(([src]) => src).sort(),
@@ -148,7 +150,7 @@ const runtimeModules = Object.fromEntries(Object.entries(allOutputs).map(([path,
 }]));
 
 const eagerHeavyImpl = path =>
-  /^(?:packages\/peer-session\/src\/(?:browser-storage-selector|browser-capabilities|session|content|network-content)\.ts|packages\/materializer\/src\/(?:kernel|quickjs-sandbox)\.ts|packages\/sqlite-cas\/|packages\/records\/src\/(?:browser|native|record-envelope|indexeddb-bytes-store)\.ts)/u.test(path);
+  /^(?:packages\/peer-session\/src\/(?:browser-storage-selector|browser-capabilities|session|content|network-content)\.ts|packages\/materializer\/src\/(?:kernel|quickjs-sandbox|machine-bridge|machine-derivation|derivation-table)\.ts|packages\/sqlite-cas\/|packages\/records\/src\/(?:browser|native|record-envelope|indexeddb-bytes-store)\.ts)/u.test(path);
 
 for (const entry of ['index', 'browser', 'worker']) {
   const entryOut = Object.entries(bundled.metafile.outputs).find(([, value]) =>
@@ -167,6 +169,26 @@ for (const entry of ['index', 'browser', 'worker']) {
           `Page ${entry} entry loads participant ownership: ${input}`);
       }
     }
+    for (const dependency of mod.imports) {
+      if (!dependency.external && dependency.kind !== 'dynamic-import') inspect(dependency.path);
+    }
+  };
+  inspect(outputName(entryOut[0]));
+}
+
+// The entries a page and its worker load (`log-service` opens the page's session) reach SQLite-CAS
+// only through a dynamic import: the `chronolog:sqlite` provider's load.
+for (const entry of ['index', 'browser', 'worker', 'log-service', 'webrtc', 'websocket']) {
+  const entryOut = Object.entries(bundled.metafile.outputs).find(([, value]) =>
+    value.entryPoint === relative(root, entries[entry]).replaceAll('\\', '/'));
+  if (!entryOut) continue;
+  const visited = new Set();
+  const inspect = path => {
+    if (visited.has(path)) return;
+    visited.add(path);
+    const mod = runtimeModules[path];
+    assert(mod, `Missing emitted module: ${path}`);
+    for (const input of mod.inputs) assert(!input.startsWith('packages/sqlite-cas/'), `Entry ${entry} eagerly loads SQLite-CAS: ${input}`);
     for (const dependency of mod.imports) {
       if (!dependency.external && dependency.kind !== 'dynamic-import') inspect(dependency.path);
     }

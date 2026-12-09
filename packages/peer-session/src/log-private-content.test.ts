@@ -1,6 +1,5 @@
 import { QuickJsSandbox, seedStandardModules } from '@chronolog/materializer'
 import { ContentAddressedStore, encodeGitCommitPayload, MemoryBytesStore, sha1Hex } from '@chronolog/records'
-import { createSqliteCasDriver } from 'chronolog-db'
 import { describe, expect, it } from 'vitest'
 import { LogApplicationSession } from './log-application.js'
 import { computeIntentId, encodeEnvelopeOuterPayload, signFact, verifyEnvelopeOuter, type UnsignedFact } from '@chronolog/kernel'
@@ -33,9 +32,8 @@ async function privatePage(bind: (setup: LogSession, cas: ContentAddressedStore)
   const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas: setupCas, sandbox: new QuickJsSandbox() } })
   await setup.bootFromHost()
   await bind(setup, setupCas)
-  const sqliteDriver = await createSqliteCasDriver()
   const open = async () => {
-    const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), sqliteDriver, syncIntervalMs: 0 })
+    const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
     app.session.setGroupKey(group, 1, key)
     await app.sync()
     return app

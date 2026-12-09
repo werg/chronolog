@@ -1,6 +1,5 @@
 import { describe, expect, it } from 'vitest'
 import fc from 'fast-check'
-import { createSqliteCasDriver } from 'chronolog-db'
 import { QuickJsSandbox, seedStandardModules } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { LogApplicationSession, LogService, LogSession, createLog, createLogIdentity } from '@chronolog/peer-session'
@@ -47,9 +46,8 @@ async function sqlLog() {
   await setup.bootFromHost()
   const imports = await seedStandardModules(new ContentAddressedStore({ store }))
   expect((await setup.bindTopic({ domain: 'app', topic: 'db', module: imports['chronolog/sql']!, imports })).ok).toBe(true)
-  const sqliteDriver = await createSqliteCasDriver()
   const open = async () => {
-    const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), sqliteDriver, syncIntervalMs: 0 })
+    const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
     await app.sync()
     return app
   }

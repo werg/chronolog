@@ -5,6 +5,7 @@ import { createSqliteCasDriver } from 'chronolog-db'
 import { createLogGenesis } from './genesis.js'
 import { openApplicationDevice } from './device.js'
 import { createApplicationSession } from './runtime.js'
+import { createBuiltinRuntime, sqliteProvider } from './builtin-providers.js'
 
 it('prepares the declared SQLite runtime before public admission evaluates original history', async () => {
   const device = await openApplicationDevice({ store: new MemoryBytesStore(), create: true })
@@ -38,10 +39,10 @@ it('prepares the declared SQLite runtime before public admission evaluates origi
   let loads = 0
   const session = await createApplicationSession({
     device, genesis: created.genesisBytes, casNodes: created.casNodes,
-    sqliteWasmLoader: async () => {
+    builtins: createBuiltinRuntime({ providers: [sqliteProvider({ load: async () => {
       loads++
       return WebAssembly.compile(await readFile(new URL('../../sqlite-cas/wasm/sqlite-cas.wasm', import.meta.url)))
-    },
+    } })] }),
   })
   try {
     expect(loads).toBe(1)
@@ -63,10 +64,10 @@ it('provisions once when a received public batch first binds SQLite and then wri
   let loads = 0
   const replica = await createApplicationSession({
     device: reader!, genesis: created.genesisBytes, casNodes: created.casNodes,
-    sqliteWasmLoader: async () => {
+    builtins: createBuiltinRuntime({ providers: [sqliteProvider({ load: async () => {
       loads++
       return WebAssembly.compile(await readFile(new URL('../../sqlite-cas/wasm/sqlite-cas.wasm', import.meta.url)))
-    },
+    } })] }),
   })
   try {
     expect(loads).toBe(0)

@@ -9,8 +9,9 @@ import { observationVerificationBudget, UnsupportedReducerRuntimeError } from '@
  *   created when evidence excludes one;
  * - `probe` (public log / blind host with evidence): judges history before `main` folds it;
  * - `final`: the finalized view under a non-open history policy.
- * Every kernel is built by `newKernel()`; the SQLite-CAS driver is loaded lazily, only when the
- * reducers need it, and a kernel built before it loaded is swapped for one that has it.
+ * Every kernel is built by `newKernel()`; the SQLite-CAS driver comes from the device's
+ * `BuiltinRuntime`, loaded only when the reducers need it, and a kernel built before it loaded is
+ * swapped for one that has it.
  */
 import { evaluateAdmission, type AdmissionDecision } from '@chronolog/authority'
 import { verifiedKeyExposures, type KeyExposure, ObservationContextTracker, observationEvidenceRefs, type VerifiedObservationContext, createPublicEvaluationStore, TopicKernel, type KernelMaterializedCache, type KernelMaterializeOptions, type KernelOperationInput, type KernelTraceEvent, type QuickJsSandboxOptions, type SqliteBuiltinDriver } from '@chronolog/materializer'
@@ -20,7 +21,8 @@ import { admissionOpRef, finalizedInputs, materializeControl } from './control-p
 import type { FactStore } from './fact-store.js'
 import type { KeyGroups } from './key-groups.js'
 import type { AdmissionRosterView, SessionAdmission } from './admission.js'
-import { reducersNeedSqlite } from './sqlite-need.js'
+import { reducersNeedBuiltins } from './builtin-need.js'
+import type { BuiltinRuntime } from '@chronolog/materializer/builtin-runtime'
 import { openForkInitialState } from './forks.js'
 import type { ForkInitialState } from '@chronolog/materializer/fork-bootstrap'
 
@@ -33,9 +35,9 @@ export interface ReplicaKernelsOptions {
   readonly sandboxOptions: QuickJsSandboxOptions
   /** Main-kernel suffix folding (OpenApplicationSessionOptions.fold). */
   readonly fold?: { readonly high: number; readonly keep: number; readonly checkpoint?: number }
+  /** A driver loaded already (eager); otherwise `builtins` provides it when the reducers need it. */
   readonly sqliteDriver?: SqliteBuiltinDriver
-  readonly sqliteWasmModule?: WebAssembly.Module
-  readonly sqliteWasmLoader?: () => Promise<WebAssembly.Module>
+  readonly builtins: BuiltinRuntime
   /** Called whenever the main kernel is replaced (its snapshot frontier goes with it). */
   readonly onReplace: () => void
   /** Optional zero-overhead trace observer for main kernel operation outcomes. */
@@ -81,7 +83,6 @@ export class ReplicaKernels {
   #keyExposures: readonly KeyExposure[] = []
   get observationMissing(): readonly string[] { return [...this.#observations.missing] }
   #driver: SqliteBuiltinDriver | undefined
-  #loading: Promise<SqliteBuiltinDriver> | undefined
   /** `$reducers` / `$mounts` configurations already scanned and found not to need SQLite. */
   readonly #negative = new Set<string>()
   readonly #branchMissingCas = new Set<string>()
@@ -266,43 +267,36 @@ export class ReplicaKernels {
     return Promise.all([...this.#retirements, ...this.all().map(kernel => kernel.retentionSettled), ...[...this.#retired].map(kernel => kernel.retentionSettled)]).then(() => undefined)
   }
 
-  /** The one lazy SQLite-CAS driver load (a failed load is retried on the next call). */
-  async loadSqlite(): Promise<SqliteBuiltinDriver> {
+  /**
+   * The SQLite-CAS driver, from the device's builtin runtime (one load shared by every session on
+   * the device; a failed load is tried again on the next call). A reducer worker host gets the same
+   * compiled module, so the worker never downloads or compiles it again.
+   */
+  async loadSqlite(reason: 'required' | 'declared' = 'required'): Promise<SqliteBuiltinDriver> {
     if (this.#driver !== undefined) return this.#driver
-    const loader = this.#loading ??= (async () => {
-      const { createSqliteCasDriver } = await import('chronolog-db')
-      const wasmModule = this.#o.sqliteWasmModule ?? (this.#o.sqliteWasmLoader !== undefined ? await this.#o.sqliteWasmLoader() : undefined)
-      // A reducer worker opens its own driver from the same compiled module.
-      this.#o.sandboxOptions.reducerHost?.useSqliteWasm?.(wasmModule)
-      return createSqliteCasDriver({ ...(wasmModule === undefined ? {} : { wasmModule }) })
-    })()
-    try {
-      this.#driver = await loader
-    } catch (err) {
-      if (this.#loading === loader) this.#loading = undefined
-      throw err
-    }
+    const driver = await this.#o.builtins.load('chronolog:sqlite', { reason })
+    this.#o.sandboxOptions.reducerHost?.useSqliteWasm?.(driver.wasmModule)
+    this.#driver ??= driver
     return this.#driver
   }
 
   /**
-   * Retry a replay once after provisioning a builtin this SDK actually supplies.
+   * Retry a replay once after provisioning the provided builtins it needs (`BuiltinRuntime`).
    * A received batch can install a program and invoke it before configuration discovery
    * sees the new binding. Availability is a host concern; the original facts replay
    * unchanged on a fresh owner, never as rejected commands or with a substitute pin.
+   * A builtin no provider supplies at the pinned id stays unsupported.
    */
   async withSupportedRuntime<T>(work: () => Promise<T>, rebuild: () => void | Promise<void>): Promise<T> {
     try {
       return await work()
     } catch (error) {
-      if (!(error instanceof UnsupportedReducerRuntimeError) ||
-          error.required.js !== error.supported.js ||
-          Object.keys(error.required.builtins ?? {}).length !== 1 ||
-          error.supported.builtins?.['chronolog:sqlite'] !== undefined) throw error
-      const required = error.required.builtins?.['chronolog:sqlite']
-      const { SQLITE_CAS_BUILTIN_ID } = await import('chronolog-db')
-      if (required !== SQLITE_CAS_BUILTIN_ID ||
-          (this.#driver !== undefined && this.#driver.builtinId !== required)) throw error
+      if (!(error instanceof UnsupportedReducerRuntimeError) || error.required.js !== error.supported.js) throw error
+      const required = Object.entries(error.required.builtins ?? {})
+      // Kernels take only SQLite as an engine option; the machine is granted per derivation run
+      if (required.length === 0 || required.some(([name, id]) => name !== 'chronolog:sqlite' ||
+          error.supported.builtins?.[name] !== undefined || !this.#o.builtins.provides(name, id) ||
+          (this.#driver !== undefined && this.#driver.builtinId !== id))) throw error
       await this.loadSqlite()
       await rebuild()
       // Deliberately outside the catch: a second failure remains unavailable.
@@ -332,6 +326,7 @@ export class ReplicaKernels {
 
   /** Prepare the shared lazy runtime for an explicitly requested foreign replay. */
   async replaySandboxOptions(): Promise<QuickJsSandboxOptions> {
+    if (this.#o.builtins.provider('chronolog:sqlite') === undefined) return this.#o.sandboxOptions
     return { ...this.#o.sandboxOptions, sqliteDriver: await this.loadSqlite() }
   }
 
@@ -357,15 +352,16 @@ export class ReplicaKernels {
     if (reducersRaw === null) return false
     const mountsRaw = mountsOverride !== undefined ? mountsOverride : main.topic('$mounts')
     const skip = (topic: string): boolean => this.#o.blindHostMode && this.#o.privateLog && !isControlTopic(topic)
-    const { needs, incomplete } = await reducersNeedSqlite(this.#o.cas, reducersRaw, mountsRaw, skip, extraReducers)
-    if (!needs) {
+    if (this.#o.builtins.provider('chronolog:sqlite') === undefined) return false
+    const { builtins, incomplete } = await reducersNeedBuiltins(this.#o.cas, reducersRaw, mountsRaw, skip, extraReducers)
+    if (!builtins.has('chronolog:sqlite')) {
       if (!incomplete) {
         if (this.#negative.size > 64) this.#negative.clear()
         this.#negative.add(memoKey)
       }
       return false
     }
-    await this.loadSqlite()
+    await this.loadSqlite('declared')
     return !this.#mainHasSqlite
   }
 

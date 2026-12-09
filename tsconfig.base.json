@@ -55,6 +55,9 @@
       "@chronolog/materializer/derivation-table": [
         "packages/materializer/src/derivation-table.ts"
       ],
+      "@chronolog/materializer/builtin-runtime": [
+        "packages/materializer/src/builtin-runtime.ts"
+      ],
       "@chronolog/materializer/std-modules": [
         "packages/materializer/src/std-modules.ts"
       ],

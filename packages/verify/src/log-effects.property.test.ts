@@ -17,7 +17,6 @@ import { describe, expect, it } from 'vitest'
 import fc from 'fast-check'
 import { utf8 } from '@chronolog/canonical'
 import { MemoryBytesStore } from '@chronolog/records'
-import { createSqliteCasDriver } from 'chronolog-db'
 import { LogApplicationSession, LogService, admitPrincipal, createLog, createLogIdentity, bindingProgramHash } from '@chronolog/peer-session'
 import { bindLogEffects, createTransactionalEffectSink, effectPayloadDigest, type EffectSink } from '@chronolog/peer-session/effects'
 
@@ -45,13 +44,12 @@ const step = fc.oneof(
 
 describe('page-log effects and binding configs (Layer 3)', () => {
   it('delivers each released request exactly once across lost replies, crashes, retries and replicas', async () => {
-    const sqliteDriver = await createSqliteCasDriver()
     await fc.assert(fc.asyncProperty(fc.array(step, { minLength: 4, maxLength: 12 }), async steps => {
       const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
       const owner = createLogIdentity()
       const genesis = await createLog(host, { creator: owner, domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['payments'], order: 'arrival' }] })
       const device = new MemoryBytesStore()
-      const open = () => LogApplicationSession.open({ genesis, identity: owner, host, store: device, sqliteDriver, syncIntervalMs: 0 })
+      const open = () => LogApplicationSession.open({ genesis, identity: owner, host, store: device, syncIntervalMs: 0 })
       let app = await open()
       await app.sync()
       const module = `cas:sha256-${await app.cas.put(utf8(PAYMENTS), [], 'public')}`
@@ -114,7 +112,7 @@ describe('page-log effects and binding configs (Layer 3)', () => {
       expect(await ledger(app).readState()).toBe([...released].reduce((sum, r) => sum + r + 1, 0))
 
       // A replica from the service releases the same records
-      const replica = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), sqliteDriver, syncIntervalMs: 0 })
+      const replica = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
       await replica.sync()
       const mine = await app.effects().releases({ limit: 256 })
       const theirs = await replica.effects().releases({ limit: 256 })
@@ -126,7 +124,6 @@ describe('page-log effects and binding configs (Layer 3)', () => {
   }, 600_000)
 
   it('a config is part of its program: one hash per value, and replicas bind and fold it alike', async () => {
-    const sqliteDriver = await createSqliteCasDriver()
     const json = fc.letrec(tie => ({
       value: fc.oneof({ depthSize: 'small' }, fc.constant(null), fc.boolean(), fc.integer(), fc.string({ maxLength: 8 }),
         fc.array(tie('value'), { maxLength: 3 }), fc.dictionary(fc.stringMatching(/^[a-z]{1,6}$/u), tie('value'), { maxKeys: 3 })),
@@ -149,7 +146,7 @@ describe('page-log effects and binding configs (Layer 3)', () => {
       const owner = createLogIdentity(), reader = createLogIdentity()
       const genesis = await createLog(host, { creator: owner, domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['t'], order: 'arrival' }] })
       await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: reader.publicKeyHex, role: 'reader' })
-      const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), sqliteDriver, syncIntervalMs: 0 })
+      const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
       await app.sync()
       const module = `cas:sha256-${await app.cas.put(utf8(PROGRAM), [], 'public')}`
       for (const [i, config] of configs.entries()) {
@@ -158,7 +155,7 @@ describe('page-log effects and binding configs (Layer 3)', () => {
         expect(await app.query('t', null)).toEqual(normalize(config))
       }
       await app.sync()
-      const replica = await LogApplicationSession.open({ genesis, identity: reader, host, store: new MemoryBytesStore(), sqliteDriver, syncIntervalMs: 0 })
+      const replica = await LogApplicationSession.open({ genesis, identity: reader, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
       await replica.sync()
       expect(replica.session.programOf('app', 't')!.hash).toBe(app.session.programOf('app', 't')!.hash)
       expect(replica.topic('t')).toEqual(app.topic('t'))

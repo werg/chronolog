@@ -401,6 +401,7 @@ export async function createSqliteCasDriver(options: CreateSqliteCasDriverOption
 
     return {
       builtinId: manifestMod.default.builtinId,
+      ...(staticMod === undefined ? {} : { wasmModule: staticMod }),
       openDb(openOpts): SqliteDbHandle {
         missingCasError = null
         const pageFile = new MerklePageFile({

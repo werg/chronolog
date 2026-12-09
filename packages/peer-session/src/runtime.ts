@@ -23,9 +23,8 @@ export interface CreateApplicationSessionOptions<D extends ApplicationDefinition
   /** Flow-rule visible labels (`new Set(['public'])` for a zero-key host). */
   readonly visibleLabels?: ReadonlySet<string>
   readonly blindHostMode?: boolean
-  readonly sqliteWasmModule?: WebAssembly.Module
-  readonly sqliteWasmLoader?: () => Promise<WebAssembly.Module>
-  readonly sqliteWasmBytes?: Uint8Array
+  /** Heavy builtins to prefetch (`OpenApplicationSessionOptions.prefetch`); `false` turns prefetching off. */
+  readonly prefetch?: readonly string[] | false
   readonly materializedSnapshot?: Uint8Array
   /** Return with provisional presentation while original application history replays. Default false. */
   readonly backgroundReplay?: boolean

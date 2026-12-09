@@ -3,7 +3,7 @@ import { afterEach, expect, it } from 'vitest'
 import { MemoryBytesStore } from '@chronolog/records'
 import { bytesToHex, decodeSignedOperation, verifySignedOperation } from '@chronolog/protocol'
 import { UnsupportedReducerRuntimeError } from '@chronolog/materializer'
-import { createApplicationSession, createLogGenesis, openApplicationDevice, type ApplicationSession } from '@chronolog/peer-session'
+import { createApplicationSession, createBuiltinRuntime, createLogGenesis, openApplicationDevice, sqliteProvider, type ApplicationSession } from '@chronolog/peer-session'
 import { createReplaySqliteDriver } from '@chronolog/peer-session/kernel'
 import { openSnapshotBundle } from '@chronolog/peer-session/testing'
 import { ReplicaKernels } from '../../peer-session/src/replica-kernels.js'
@@ -77,7 +77,7 @@ async function privateFixture() {
   return { store, created, query, facts, roots, writeId: write.id }
 }
 type Fixture = Awaited<ReturnType<typeof privateFixture>>
-async function reopen(f: Fixture, options: Pick<Parameters<typeof createApplicationSession>[0], 'backgroundReplay' | 'sqliteDriver' | 'sqliteWasmLoader'>) {
+async function reopen(f: Fixture, options: Pick<Parameters<typeof createApplicationSession>[0], 'backgroundReplay' | 'sqliteDriver' | 'builtins'>) {
   const session = await createApplicationSession({ device: await openApplicationDevice({ store: f.store }), genesis: f.created.genesisBytes, ...options })
   sessions.push(session)
   return session
@@ -95,7 +95,7 @@ async function expectOriginals(f: Fixture, session: ApplicationSession) {
 it.each([false, true])('reopens a private SQLite cache with one supplied runtime and unchanged signed originals (background=%s)', async backgroundReplay => {
   const f = await privateFixture()
   let loads = 0
-  const session = await reopen(f, { backgroundReplay, sqliteWasmLoader: async () => { loads++; return wasmModule() } })
+  const session = await reopen(f, { backgroundReplay, builtins: createBuiltinRuntime({ providers: [sqliteProvider({ load: async () => { loads++; return wasmModule() } })] })})
   await expectOriginals(f, session)
   expect(loads).toBe(1)
 })
@@ -104,10 +104,10 @@ it('preserves a caller runtime-loading failure and the saved originals for a lat
   const f = await privateFixture()
   const unavailable = new Error('caller SQLite module is unavailable')
   let attempts = 0
-  await expect(reopen(f, { sqliteWasmLoader: async () => { attempts++; throw unavailable } })).rejects.toBe(unavailable)
+  await expect(reopen(f, { builtins: createBuiltinRuntime({ providers: [sqliteProvider({ load: async () => { attempts++; throw unavailable } })] })})).rejects.toBe(unavailable)
   expect(attempts).toBe(1)
   let loads = 0
-  const recovered = await reopen(f, { sqliteWasmLoader: async () => { loads++; return wasmModule() } })
+  const recovered = await reopen(f, { builtins: createBuiltinRuntime({ providers: [sqliteProvider({ load: async () => { loads++; return wasmModule() } })] })})
   await expectOriginals(f, recovered)
   expect(loads).toBe(1)
 })
@@ -118,10 +118,10 @@ it('does not replace an explicitly supplied incompatible runtime when restoring 
   let loads = 0
   await expect(reopen(f, {
     sqliteDriver: { ...provided, builtinId: 'sqlite-cas@different' },
-    sqliteWasmLoader: async () => { loads++; return wasmModule() },
+    builtins: createBuiltinRuntime({ providers: [sqliteProvider({ load: async () => { loads++; return wasmModule() } })] }),
   })).rejects.toBeInstanceOf(UnsupportedReducerRuntimeError)
   expect(loads).toBe(0)
-  const recovered = await reopen(f, { sqliteWasmLoader: async () => { loads++; return wasmModule() } })
+  const recovered = await reopen(f, { builtins: createBuiltinRuntime({ providers: [sqliteProvider({ load: async () => { loads++; return wasmModule() } })] })})
   await expectOriginals(f, recovered)
   expect(loads).toBe(1)
 })
@@ -158,7 +158,7 @@ it('restores an actual own control cache and a stale main owner through the same
   let loads = 0
   const kernels = new ReplicaKernels({
     genesisBytes: created.genesisBytes, privateLog: true, blindHostMode: false, cas: source.cas, sandboxOptions: {},
-    onReplace: () => {}, sqliteWasmLoader: async () => { loads++; return wasmModule() },
+    onReplace: () => {}, builtins: createBuiltinRuntime({ providers: [sqliteProvider({ load: async () => { loads++; return wasmModule() } })] }),
   })
   try {
     const oldControl = kernels.control, oldMain = kernels.main

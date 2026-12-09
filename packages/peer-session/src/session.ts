@@ -1,4 +1,6 @@
 import { normalizePartition, partitionKey, type Partition } from '@chronolog/authority/settlement'
+import type { BuiltinRuntime } from '@chronolog/materializer/builtin-runtime'
+import { createBuiltinRuntime } from './builtin-providers.js'
 import type { SettledReadViewResult } from './settled-view.js'
 import { interpretationMode, isPrefixStableInterpreter } from '../../materializer/src/interpretation-program.js'
 import type { CreateExecutionWitnessResult, ExecutionWitnessBudget, ExecutionWitnessQuery } from '../../materializer/src/execution-witness.js'
@@ -219,8 +221,13 @@ export interface OpenApplicationSessionOptions<D extends ApplicationDefinition =
   /** Flow-rule visible labels (`new Set(['public'])` for a zero-key host). */
   readonly visibleLabels?: ReadonlySet<string>
   readonly blindHostMode?: boolean
-  readonly sqliteWasmModule?: WebAssembly.Module
-  readonly sqliteWasmLoader?: () => Promise<WebAssembly.Module>
+  /**
+   * Heavy builtins to load before replay needs them (`BuiltinRuntime.prefetch`; `chronolog:sqlite`,
+   * `chronolog:machine`): an application that knows its log uses SQL says so here. `false` turns
+   * every prefetch off. Loads replay needs happen either way. `builtins` (the device runtime,
+   * default `createBuiltinRuntime()`) supplies them.
+   */
+  readonly prefetch?: readonly string[] | false
   /** A provenance-bearing snapshot bundle to start from, typically one this device sealed earlier. */
   readonly materializedSnapshot?: Uint8Array
   /** Allow UI owners to return a pending snapshot session before application replay completes. */
@@ -287,6 +294,11 @@ const SIGNAL_POLICY_CACHE_AUTHORS = 512
 const EMPTY_IDS: ReadonlySet<string> = new Set()
 
 export class ApplicationSession<D extends ApplicationDefinition = ApplicationDefinition> {
+  /**
+   * The heavy builtins this session's reducers load on demand (`chronolog:sqlite`), with their load
+   * state and progress (`state()`, `progress()`, `subscribe()`) and `prefetch()`.
+   */
+  readonly builtins: BuiltinRuntime
   readonly applicationId: string
   readonly logId: string
   readonly genesis: LogGenesis
@@ -418,6 +430,8 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     }
     this.#reducerHost = options.reducerHost
     this.#sandboxOptions = sandboxOptions
+    this.builtins = options.builtins ?? createBuiltinRuntime(options.prefetch === false ? { prefetch: false } : {})
+    if (options.prefetch !== undefined && options.prefetch !== false) this.builtins.prefetch(options.prefetch, 'explicit')
     this.#kernels = new ReplicaKernels({
       genesisBytes: this.genesisBytes,
       privateLog: this.genesis.privateLog,
@@ -427,8 +441,7 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       sandboxOptions,
       ...(options.fold === undefined ? {} : { fold: options.fold }),
       ...(options.sqliteDriver === undefined ? {} : { sqliteDriver: options.sqliteDriver }),
-      ...(options.sqliteWasmModule === undefined ? {} : { sqliteWasmModule: options.sqliteWasmModule }),
-      ...(options.sqliteWasmLoader === undefined ? {} : { sqliteWasmLoader: options.sqliteWasmLoader }),
+      builtins: this.builtins,
       ...(options.onKernelTrace === undefined ? {} : { onKernelTrace: options.onKernelTrace }),
       onReplace: () => { this.#controlSnapshots.mainReplaced() },
     })

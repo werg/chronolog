@@ -2,7 +2,6 @@ import { perfCounters, resetPerfCounters } from '@chronolog/canonical'
 import { clearMLDSA65Memo } from '@chronolog/protocol/primitives'
 import { QuickJsSandbox, seedStandardModules } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
-import { createSqliteCasDriver } from 'chronolog-db'
 import { describe, expect, it } from 'vitest'
 import { LogApplicationSession } from './log-application.js'
 import { LogService, LogSession, admitPrincipal, createLog, createLogIdentity, groupEpoch, generateEpochKey, publishCheckpointClaim } from './log-session.js'
@@ -36,8 +35,7 @@ const reduces = () => perfCounters()['vm.reduce'] ?? 0
 describe('checkpoints: a reader starts from the newest trusted checkpoint, not from the genesis', () => {
   it('an admin device publishes checkpoints as facts settle; a signed-out reader folds only what came after', async () => {
     const { host, owner, genesis } = await publicPage({ sql: true })
-    const sqliteDriver = await createSqliteCasDriver()
-    const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), sqliteDriver, syncIntervalMs: 0, checkpoints: { publishEvery: 100 } })
+    const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0, checkpoints: { publishEvery: 100 } })
     await app.sync()
     await (await app.write('tasks', 'migrate', { command: 'migrate', arguments: { statements: ['CREATE TABLE tasks (id TEXT PRIMARY KEY, n INTEGER)'] } })).finalized()
     for (let i = 0; i < 330; i++) {
@@ -57,7 +55,7 @@ describe('checkpoints: a reader starts from the newest trusted checkpoint, not f
     clearMLDSA65Memo()
     resetPerfCounters()
     const store = new MemoryBytesStore()
-    const reader = await LogApplicationSession.open({ genesis, identity: createLogIdentity(), host, store, sqliteDriver, syncIntervalMs: 0 })
+    const reader = await LogApplicationSession.open({ genesis, identity: createLogIdentity(), host, store, syncIntervalMs: 0 })
     await reader.sync()
     expect([...reader.checkpointNotes]).toEqual([])
     expect(reader.session.checkpointBaseOf('app')).toBeDefined()
@@ -72,7 +70,7 @@ describe('checkpoints: a reader starts from the newest trusted checkpoint, not f
 
     // Reopened from its own store: the checkpoint is local, nothing before it is folded again
     resetPerfCounters()
-    const again = await LogApplicationSession.open({ genesis, identity: createLogIdentity(), host, store, sqliteDriver, syncIntervalMs: 0 })
+    const again = await LogApplicationSession.open({ genesis, identity: createLogIdentity(), host, store, syncIntervalMs: 0 })
     expect((await again.query<{ n: number }>('counter', null)).n).toBe(330)
     const again2 = await again.query<{ rows: { c: number }[] }>('tasks', { query: 'sql', arguments: { sql: 'SELECT count(*) AS c FROM tasks', format: 'objects' } })
     expect(again2.rows[0]).toEqual({ c: 33 })

@@ -6,7 +6,7 @@ import {createApplicationOwner} from '../../peer-session/src/session-owner.js'
 import {connectApplicationOwner} from '../../peer-session/src/worker-application.js'
 import type {ApplicationWorkerEndpoint} from '../../peer-session/src/worker-transport.js'
 import {MemoryBytesStore} from '@chronolog/records'
-import {createApplicationSession,createLogGenesis,openApplicationDevice,type ApplicationSession} from '@chronolog/peer-session'
+import {createApplicationSession,createBuiltinRuntime,createLogGenesis,openApplicationDevice,sqliteProvider,type ApplicationSession} from '@chronolog/peer-session'
 import {authorityCommandId,encodeSignedOperation,hexToBytes,signOperationCore,type AuthorityCommand,type JsonValue} from '@chronolog/protocol'
 
 const sessions:ApplicationSession[]=[]
@@ -53,7 +53,7 @@ it('delivers an encrypted invitation through the pinned outbox and admits with t
   const sourceFacts=await f.source.exportFacts()
   let replayLoads=0
   const mailbox=await createApplicationSession({device:await openApplicationDevice({store:f.receiverStore}),genesis:f.source.genesisBytes,casNodes:sourceFacts.casNodes,
-    sqliteWasmLoader:async()=>{replayLoads++;return WebAssembly.compile(await readFile(new URL('../../sqlite-cas/wasm/sqlite-cas.wasm',import.meta.url)))}})
+    builtins: createBuiltinRuntime({ providers: [sqliteProvider({ load: async()=>{replayLoads++;return WebAssembly.compile(await readFile(new URL('../../sqlite-cas/wasm/sqlite-cas.wasm',import.meta.url)))} })] })})
   expect(replayLoads).toBe(0)
   sessions.push(mailbox);mailbox.observations.stopMaintenance()
   await mailbox.mergeFacts(sourceFacts)

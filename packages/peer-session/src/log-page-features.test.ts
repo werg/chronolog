@@ -1,6 +1,5 @@
 import { QuickJsSandbox, seedStandardModules } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
-import { createSqliteCasDriver } from 'chronolog-db'
 import { describe, expect, it } from 'vitest'
 import { LogApplicationSession } from './log-application.js'
 import { LogService, LogSession, admitPrincipal, createLog, createLogIdentity } from './log-session.js'
@@ -245,9 +244,8 @@ export async function sqlLog() {
   await setup.bootFromHost()
   const imports = await seedStandardModules(new ContentAddressedStore({ store }))
   expect((await setup.bindTopic({ domain: 'app', topic: 'db', module: imports['chronolog/sql']!, imports })).ok).toBe(true)
-  const sqliteDriver = await createSqliteCasDriver()
-  const a = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), sqliteDriver, syncIntervalMs: 0 })
-  const b = await LogApplicationSession.open({ genesis, identity: peer, host, store: new MemoryBytesStore(), sqliteDriver, syncIntervalMs: 0 })
+  const a = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+  const b = await LogApplicationSession.open({ genesis, identity: peer, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
   await a.sync()
   await b.sync()
   const migrate = await a.write('db', 'migrate', { command: 'migrate', arguments: {

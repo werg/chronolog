@@ -1,6 +1,5 @@
 import { utf8 } from '@chronolog/canonical'
 import { MemoryBytesStore } from '@chronolog/records'
-import { createSqliteCasDriver } from 'chronolog-db'
 import { describe, expect, it } from 'vitest'
 import { effectPayloadDigest, type EffectProgramConfig } from '../../protocol/src/effect-values.js'
 import { bindLogEffects } from './effects-program.js'
@@ -36,9 +35,8 @@ async function setup() {
     domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['payments'], order: 'arrival' }],
   })
   await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.publicKeyHex, role: 'writer' })
-  const sqliteDriver = await createSqliteCasDriver()
   const device = new MemoryBytesStore()
-  const open = (who = owner, store = device) => LogApplicationSession.open({ genesis, identity: who, host, store, sqliteDriver, syncIntervalMs: 0 })
+  const open = (who = owner, store = device) => LogApplicationSession.open({ genesis, identity: who, host, store, syncIntervalMs: 0 })
   const app = await open()
   await app.sync()
   const module = `cas:sha256-${await app.cas.put(utf8(PAYMENTS), [], 'public')}`

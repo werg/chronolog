@@ -1,6 +1,5 @@
 import { seedStandardModules } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
-import { createSqliteCasDriver } from 'chronolog-db'
 import { describe, expect, it, vi } from 'vitest'
 import { isQuorumRequired, LogApplicationSession, type QuorumRequiredError } from './log-application.js'
 import { keyFingerprint, type DelegationGrant } from './datalog-authority.js'
@@ -28,10 +27,9 @@ describe('the application session over a log service', () => {
     const imports = await seedStandardModules(new ContentAddressedStore({ store: setupStore }))
     expect((await setup.bindTopic({ domain: 'tasks', topic: 'tasks', module: imports['chronolog/sql']!, imports })).ok).toBe(true)
 
-    const sqliteDriver = await createSqliteCasDriver()
     const deviceA = new MemoryBytesStore()
-    const a = await LogApplicationSession.open({ genesis, identity: owner, host, store: deviceA, sqliteDriver, syncIntervalMs: 0 })
-    const b = await LogApplicationSession.open({ genesis, identity: peer, host, store: new MemoryBytesStore(), sqliteDriver, syncIntervalMs: 0 })
+    const a = await LogApplicationSession.open({ genesis, identity: owner, host, store: deviceA, syncIntervalMs: 0 })
+    const b = await LogApplicationSession.open({ genesis, identity: peer, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
     await a.sync()
     await b.sync()
     expect(a.isAdministrator()).toBe(true)
@@ -87,7 +85,7 @@ describe('the application session over a log service', () => {
     // Reopened from the device store, offline: the table is there before any sync, and writes
     // are found by operation id and by fact id, including one made without an operation id
     await a.close()
-    const reopened = await LogApplicationSession.open({ genesis, identity: owner, host, store: deviceA, sqliteDriver, syncIntervalMs: 0 })
+    const reopened = await LogApplicationSession.open({ genesis, identity: owner, host, store: deviceA, syncIntervalMs: 0 })
     reopened.setOnline(false)
     expect(await rowsOf(reopened)).toEqual(['a1', 'a2'])
     expect((await (await reopened.operations.get('named-write'))!.inspect()).opId).toBe(factId)

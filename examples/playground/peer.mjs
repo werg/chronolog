@@ -1,13 +1,13 @@
 /* global self, WebAssembly, fetch */
-import { createApplicationSession, createLogGenesis, openApplicationDevice, MemoryBytesStore } from '@chronolog/peer-session'
+import { createApplicationSession, createBuiltinRuntime, createLogGenesis, openApplicationDevice, MemoryBytesStore, sqliteProvider } from '@chronolog/peer-session'
 import { seatTopics, seatHolder } from '../seat-log.mjs'
 import { initializePolicy, requestSeat, admissionQuery } from './policies.mjs'
 
 const device = await openApplicationDevice({ store: new MemoryBytesStore(), create: true })
 const member = { publicKey: device.identity.publicKey, wrapKey: device.wrapKey.publicKey, reader: true, writer: true }
-const [wasmModule, sqliteWasmModule] = await Promise.all(['quickjs.wasm', 'sqlite-cas.wasm'].map(
-  async file => WebAssembly.compile(await (await fetch(file)).arrayBuffer()),
-))
+const wasmModule = await WebAssembly.compile(await (await fetch('quickjs.wasm')).arrayBuffer())
+// SQLite-CAS loads when a policy's reducers first need it
+const builtins = createBuiltinRuntime({ providers: [sqliteProvider({ url: 'sqlite-cas.wasm' })] })
 const sessions = {}, arrivals = new Map()
 const policies = Object.keys(admissionQuery)
 async function receive({ id, name, time, facts }) {
@@ -26,7 +26,7 @@ async function handle({ action, input }) {
       for (const policy of policies) {
         const replica = await openApplicationDevice({ store: new MemoryBytesStore(), create: true,
           managedSigner: device.identity, managedWrapKey: device.wrapKey })
-        sessions[policy] = await createApplicationSession({ device: replica, ...input, wasmModule, sqliteWasmModule })
+        sessions[policy] = await createApplicationSession({ device: replica, ...input, wasmModule, builtins })
       }
       return
     case 'schema': {

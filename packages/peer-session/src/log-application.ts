@@ -5,7 +5,10 @@
  * background. Writes are local first: `submit` resolves once the write is durable on the device
  * and folded provisionally; `finalized()` resolves when the log service has settled it.
  */
-import type { QuickJsSandboxOptions, ReducerSandbox } from '@chronolog/materializer'
+import type { ReducerSandbox } from '@chronolog/materializer'
+import type { BuiltinRuntime } from '@chronolog/materializer/builtin-runtime'
+import { createBuiltinRuntime, sqliteProvider } from './builtin-providers.js'
+import { LogBuiltinHints } from './log-builtin-hints.js'
 import { ContentAddressedStore, type BytesStore } from '@chronolog/records'
 import type { CommandOutcomeRecord, FactAssumption, FoldInterruption } from '@chronolog/kernel'
 import { COMMAND_ID_RE, computeIntentId } from '@chronolog/kernel'
@@ -478,9 +481,24 @@ export interface OpenLogApplicationOptions {
   readonly store: BytesStore
   /** Content store (defaults to one over `store`). */
   readonly cas?: ContentAddressedStore
-  /** Reducer sandbox (defaults to an in-process QuickJS sandbox, with SQLite when `sqliteDriver` is given). */
+  /**
+   * Reducer sandbox (default: an in-process QuickJS sandbox over `builtins`). A sandbox given here
+   * loads heavy builtins through the runtime it was made with (`new QuickJsSandbox({ builtins })`).
+   */
   readonly sandbox?: ReducerSandbox
-  readonly sqliteDriver?: QuickJsSandboxOptions['sqliteDriver']
+  /**
+   * The device's heavy builtins (`chronolog:sqlite`, `chronolog:machine`), loaded when a program
+   * first needs one or a hint asks (docs/PERFORMANCE.md, "Lazy builtins"). Default: the given
+   * sandbox's runtime, else `createBuiltinRuntime({ providers: [sqliteProvider(), machineProvider()] })`.
+   * One runtime may serve every session of a page's worker.
+   */
+  readonly builtins?: BuiltinRuntime
+  /**
+   * Builtins this page is known to use (`['chronolog:sqlite']` for a SQL page): their code loads at
+   * low priority while the session boots. `false` turns every prefetch hint off (declared, recent
+   * and the service's); loads a program needs still happen.
+   */
+  readonly prefetch?: readonly string[] | false
   /** Who this device believes about derivations (`chronolog:derive`) and whether it attests what it runs (`LogSessionOptions.modules.derive`). */
   readonly derive?: NonNullable<LogSessionOptions['modules']>['derive']
   /** Background sync period while online (default 2 s); 0 syncs only on writes and `sync()`. */
@@ -608,6 +626,13 @@ export class LogApplicationSession {
   readonly identity: LogPrincipalIdentity
   readonly cas: ContentAddressedStore
   readonly #sandbox: ReducerSandbox
+  #hints: LogBuiltinHints | null = null
+  /**
+   * The heavy builtins this session's programs load on demand, with their load state and progress
+   * (`state()`, `progress('chronolog:machine')`, `subscribe()`): "Loading the Linux machine (34 of
+   * 52 MB)" instead of a page that looks frozen.
+   */
+  builtins!: BuiltinRuntime
   readonly #changeListeners = new Set<(change: LogChange) => void>()
   readonly #lifetime = new AbortController()
   /** Aborts when the session closes. */
@@ -738,13 +763,18 @@ export class LogApplicationSession {
   static async open(options: OpenLogApplicationOptions): Promise<LogApplicationSession> {
     const cas = options.cas ?? new ContentAddressedStore({ store: options.store })
     // Loaded on open: the package's passive entries never pull in the reducer runtime or content store
-    const [{ QuickJsSandbox }, { ApplicationContent: Content }, { casMirrorContentSource }] = await Promise.all([
+    const [{ QuickJsSandbox }, { ApplicationContent: Content }, { casMirrorContentSource }, { machineProvider }] = await Promise.all([
       import('@chronolog/materializer'),
       import('./content.js'),
       import('./content-mirror.js'),
+      import('./machine-provider.js'),
     ])
-    const sandbox = options.sandbox ?? new QuickJsSandbox(options.sqliteDriver !== undefined ? { sqliteDriver: options.sqliteDriver } : {})
+    const builtins = options.builtins ?? (options.sandbox as { readonly builtins?: BuiltinRuntime } | undefined)?.builtins ??
+      createBuiltinRuntime({ providers: [sqliteProvider(), machineProvider()] })
+    const sandbox = options.sandbox ?? new QuickJsSandbox({ builtins })
+    let hints: LogBuiltinHints | null = null
     const session = await LogSession.open({
+      onBindings: () => hints?.bindingsChanged(),
       logId: options.genesis.logId,
       identity: options.identity,
       host: options.host,
@@ -758,6 +788,13 @@ export class LogApplicationSession {
       ApplicationContent: Content,
       casMirrorContentSource,
     })
+    app.builtins = builtins
+    hints = app.#hints = new LogBuiltinHints({
+      logId: options.genesis.logId, session, builtins, cas, store: options.store, now: options.now ?? Date.now,
+      ...(options.derive !== undefined ? { derive: options.derive } : {}),
+      ...(options.prefetch !== undefined ? { prefetch: options.prefetch } : {}),
+    })
+    await hints.open()
     // Restored state is readable at once; the host catches it up in the background
     app.#kick(0)
     // A host that pushes keeps a stream open: notices of new facts replace the sync timer
@@ -959,6 +996,7 @@ export class LogApplicationSession {
       ...(submission.assumes !== undefined ? { assumes: submission.assumes } : {}),
       ...(submission.content !== undefined && submission.content.length > 0 ? { content: submission.content } : {}),
     })
+    this.#hints?.authored([first, ...rest])
     const record: StoredOperation = {
       domain,
       factId: authored.factId,
@@ -2344,8 +2382,8 @@ export class LogApplicationSession {
     try {
       if (boot) {
         await this.session.bootFromHost(this.#checkpointTrust === 'none'
-          ? { checkpoints: false }
-          : { beforeCatchUp: response => this.#startFromCheckpoints(response) })
+          ? { checkpoints: false, beforeCatchUp: async response => { this.#hints?.bootAnswer(response) } }
+          : { beforeCatchUp: response => { this.#hints?.bootAnswer(response); return this.#startFromCheckpoints(response) } })
         this.#needsBoot = false
       }
       let res = await this.session.syncWithHost()
@@ -2367,6 +2405,7 @@ export class LogApplicationSession {
       // Keys that arrived let the next pass read and send what waited for them
       if ((await this.session.fetchGroupKeys()) > 0) this.#syncAgain = true
       this.#lastSyncAtMs = Date.now()
+      this.#hints?.afterSync()
       this.#syncError = res.rejected.length > 0 ? `${res.rejected[0]!.code}${res.rejected[0]!.reason !== undefined ? `: ${res.rejected[0]!.reason}` : ''}` : null
     } catch (err) {
       this.#syncError = err instanceof Error ? err.message : String(err)
@@ -2736,6 +2775,7 @@ export class LogApplicationSession {
     this.#closed = true
     this.#liveRuntime?.close()
     this.#liveRuntime = null
+    this.#hints?.close()
     this.#lifetime.abort(new Error('SESSION_CLOSED'))
     this.#signalWatchStop?.abort()
     if (this.#timer !== null) clearTimeout(this.#timer)

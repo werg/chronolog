@@ -8,6 +8,7 @@
     "./fork-bootstrap": "./src/fork-bootstrap.ts",
     "./derivation-table": "./src/derivation-table.ts",
     "./reducer-host": "./src/reducer-host.ts",
+    "./builtin-runtime": "./src/builtin-runtime.ts",
     "./protocol-engine": "./src/protocol-engine.ts",
     "./protocol-wasi": "./src/protocol-wasi.ts",
     "./native-protocol": "./src/native-protocol.ts",

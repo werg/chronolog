@@ -72,7 +72,8 @@ import type { CostSchedule, UsageVector } from '@chronolog/kernel'
 import { JsonBridge, VIEW_PRELUDE } from './vm-json-bridge.js'
 import { contentResourceHashes } from '@chronolog/records'
 import { meteredCasOf, PAGES_MODULE_SHIM, PROLLY_MODULE_SHIM, type CasNodeMeter } from './pages-bridge.js'
-import { MACHINE_CYCLES_PER_FUEL, MACHINE_MODULE_SHIM, MachineInstance, machineEmulatorModule, type MachineGrant } from './machine-bridge.js'
+import { MACHINE_BUILTIN_ID, MACHINE_CYCLES_PER_FUEL, MACHINE_MODULE_SHIM, MachineInstance, machineEmulatorModule, type MachineGrant } from './machine-bridge.js'
+import { PROVIDED_BUILTINS, type BuiltinRuntime } from './builtin-runtime.js'
 import { DERIVE_MODULE_SHIM, DerivationPendingError, type DeriveHost, type DeriveRequest } from './derive-bridge.js'
 import { jsonDigest } from './json-tree.js'
 import { admissionActorIsTimeIndependent, isStandardAdmissionModule } from './std-modules.js'
@@ -293,6 +294,8 @@ export interface SqliteIntrospectionHooks {
 
 export interface SqliteBuiltinDriver {
   readonly builtinId: string
+  /** The compiled SQLite-CAS module the driver runs: a reducer worker instantiates the same one (never a second download). */
+  readonly wasmModule?: WebAssembly.Module
   openDb(options: {
     readonly dbRoot: string | null
     readonly cas: ContentAddressedStore
@@ -333,7 +336,14 @@ export interface QuickJsSandboxOptions {
   readonly reducerHost?: ReducerHost
   /** Optional static pre-compiled WebAssembly.Module (required on Cloudflare Workers). */
   readonly wasmModule?: WebAssembly.Module
+  /** A loaded SQLite-CAS driver (eager). Without one, `builtins` can provide it when a program first needs it. */
   readonly sqliteDriver?: SqliteBuiltinDriver
+  /**
+   * Heavy builtins loaded on demand (`builtin-runtime.ts`): an invocation that imports a provided
+   * builtin this sandbox has not loaded is interrupted, the builtin is loaded once, and the
+   * invocation runs again from the start (same result, fuel and usage as with it preloaded).
+   */
+  readonly builtins?: BuiltinRuntime
   /** Wall-clock budget for `local: true` invocations only (default 2000 ms). */
   readonly watchdogMs?: number
   /** LOCAL wall-clock watchdog of unmetered consensus invocations (default 30 s); see `ReducerStuckError`. */
@@ -889,7 +899,8 @@ type DecodedCasModule =
 
 export class QuickJsSandbox {
   readonly #wasmModule: WebAssembly.Module | undefined
-  readonly #sqliteDriver: SqliteBuiltinDriver | undefined
+  #sqliteDriver: SqliteBuiltinDriver | undefined
+  readonly #builtins: BuiltinRuntime | undefined
   readonly #watchdogMs: number
   readonly #unmeteredWatchdogMs: number
   readonly #runtimePool: ({ readonly qjs: QuickJSWASMModule; readonly runtime: QuickJSRuntime } | undefined)[] = []
@@ -923,6 +934,7 @@ export class QuickJsSandbox {
     // Warm the shared instance; invocations resolve it again (a retired instance is replaced).
     loadQuickJsModule(options.wasmModule).catch(() => { /* surfaced by the first invocation */ })
     this.#sqliteDriver = options.sqliteDriver
+    this.#builtins = options.builtins
     this.#watchdogMs = options.watchdogMs ?? 2_000
     this.#unmeteredWatchdogMs = options.unmeteredWatchdogMs ?? 30_000
     this.#vmImages = options.vmImages !== false
@@ -945,6 +957,40 @@ export class QuickJsSandbox {
 
   get sqliteBuiltinId(): string | null {
     return this.#sqliteDriver?.builtinId ?? null
+  }
+
+  /** The heavy builtins this sandbox loads on demand. */
+  get builtins(): BuiltinRuntime | undefined {
+    return this.#builtins
+  }
+
+  /** Take drivers a prefetch already loaded (so an invocation needs no interrupted first attempt). */
+  #adoptReady(): void {
+    if (this.#sqliteDriver === undefined) this.#sqliteDriver = this.#builtins?.ready('chronolog:sqlite')
+  }
+
+  /**
+   * Load the provided builtins an interrupted invocation required; true when the sandbox now has
+   * every one of them (the caller runs the invocation again from the start). A failed load leaves
+   * the interruption as it was: a fault of this host, never an outcome of the program.
+   */
+  async #provide(error: UnsupportedReducerRuntimeError, logId: string | null): Promise<boolean> {
+    const builtins = this.#builtins
+    if (builtins === undefined) return false
+    const required = Object.entries(error.required.builtins ?? {})
+    if (required.length === 0 || error.required.js !== QUICKJS_RUNTIME_ID) return false
+    for (const [name, id] of required) {
+      if (!builtins.provides(name, id)) return false
+    }
+    for (const [name] of required) {
+      if (name === 'chronolog:sqlite') {
+        if (this.#sqliteDriver !== undefined && this.#sqliteDriver.builtinId !== error.required.builtins?.[name]) return false
+        this.#sqliteDriver = await builtins.load('chronolog:sqlite', { logId })
+      } else if (name === 'chronolog:machine') {
+        await builtins.load('chronolog:machine', { logId })
+      }
+    }
+    return true
   }
 
   get wasmSandbox(): WasmSandbox {
@@ -1057,13 +1103,16 @@ export class QuickJsSandbox {
     // working set exceeds the LRU cache.
     const faulted = new Set<string>()
     let derivations = 0
+    let provisions = 0
+    // One count per call, however many attempts it took
+    perfCount(`vm.${input.method}`)
+    this.#adoptReady()
     const release = input.cas.retainReads()
     try {
       for (let repeats = 0; repeats < MAX_REPEAT_FAULTS;) {
         const fuel = this.#meterFor(input)
         meters.push(fuel)
         try {
-          perfCount(`vm.${input.method}`)
           // Check if target module is a standalone pure-WASM package (chronolog-pkg/v1 with runtime: 'wasm-pure')
           const targetRef = tryParseCasRef(input.moduleSpecifier) !== null
             ? input.moduleSpecifier
@@ -1112,6 +1161,14 @@ export class QuickJsSandbox {
             if (faulted.has(err.hash)) repeats++
             faulted.add(err.hash)
             continue
+          }
+          if (err instanceof UnsupportedReducerRuntimeError && provisions < PROVIDED_BUILTINS.length) {
+            // A provided builtin this sandbox has not loaded: load it and run the call again from
+            // the start. The interrupted attempt left nothing behind but unreachable CAS nodes,
+            // and only the final attempt's meter and result are reported.
+            provisions++
+            if (await this.#provide(err, input.logId ?? null)) continue
+            throw err
           }
           if (err instanceof DerivationPendingError && input.derive !== undefined) {
             // The derivation's output is not known yet: resolve it (a valid claim, or execution), then
@@ -1554,6 +1611,7 @@ export class QuickJsSandbox {
               latchInterruption(error)
               return { error }
             }
+            this.#builtins?.noteUse('chronolog:sqlite', input.logId ?? null)
             installHost('chronolog:sqlite')
             return SQLITE_MODULE_SHIM
           }
@@ -1566,6 +1624,15 @@ export class QuickJsSandbox {
           }
           if (moduleName === 'chronolog:machine') {
             if (input.machine === undefined) return { error: new Error('BUILTIN_NOT_ENABLED:chronolog:machine') }
+            // With a machine provider, the machine loads through it (its state and progress show
+            // in the runtime): until it has, the import interrupts like an unsupported runtime
+            if (this.#builtins?.provider('chronolog:machine') !== undefined && this.#builtins.ready('chronolog:machine') === undefined) {
+              const error = new UnsupportedReducerRuntimeError('chronolog:machine not loaded yet',
+                { js: QUICKJS_RUNTIME_ID, builtins: { 'chronolog:machine': MACHINE_BUILTIN_ID } }, { js: QUICKJS_RUNTIME_ID, builtins: {} })
+              latchInterruption(error)
+              return { error }
+            }
+            this.#builtins?.noteUse('chronolog:machine', input.logId ?? null)
             installHost('chronolog:machine')
             return MACHINE_MODULE_SHIM
           }

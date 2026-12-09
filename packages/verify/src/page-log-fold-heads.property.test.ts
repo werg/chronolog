@@ -189,7 +189,7 @@ describe('page-log fold heads: what the fold keeps of its history, from a checkp
           }
           const who = [owner.publicKeyHex, writer.publicKeyHex, stranger.publicKeyHex]
           const open = (identity: typeof owner, checkpoints?: { trust?: 'none'; publishEvery?: number }) =>
-            LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), sqliteDriver, syncIntervalMs: 0, checkpoints: checkpoints ?? { publishEvery: 0 } })
+            LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0, checkpoints: checkpoints ?? { publishEvery: 0 } })
           const devices = [await open(owner), await open(writer)]
           const run = async (steps: readonly { by: number; topic: 'counter' | 'probe' }[]) => {
             for (const s of steps) {

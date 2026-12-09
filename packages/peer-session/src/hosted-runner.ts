@@ -51,7 +51,11 @@ export interface RunEphemeralHostedSessionOptions {
   readonly wasmModule?: QuickJsSandboxOptions['wasmModule']
   /** Pinned build-time proof modules for hosts that prohibit runtime WASM compilation. */
   readonly observationProofModules?: QuickJsSandboxOptions['observationProofModules']
-  readonly sqliteWasmModule?: WebAssembly.Module
+  /**
+   * The device's heavy builtins (default `createBuiltinRuntime()`). On Cloudflare Workers, wrap the
+   * statically injected module: `createBuiltinRuntime({ providers: [sqliteProvider({ module })] })`.
+   */
+  readonly builtins?: QuickJsSandboxOptions['builtins']
   readonly maxSnapshotBytes?: number
   readonly unsealPrivateCas?: (hash: string, sealed: Uint8Array) => Promise<Uint8Array | null>
   readonly sealPrivateCas?: (hash: string, plain: Uint8Array) => Promise<Uint8Array>
@@ -152,7 +156,7 @@ export async function runEphemeralHostedSession<T>(
     ...(options.casMirrors === undefined ? {} : { casMirrors: options.casMirrors }),
     ...(options.wasmModule === undefined ? {} : { wasmModule: options.wasmModule }),
     ...(options.observationProofModules === undefined ? {} : { observationProofModules: options.observationProofModules }),
-    ...(options.sqliteWasmModule === undefined ? {} : { sqliteWasmModule: options.sqliteWasmModule }),
+    ...(options.builtins === undefined ? {} : { builtins: options.builtins }),
   })
 
   if (loadPublicCas !== undefined) session.cas.markPartial()
