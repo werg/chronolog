@@ -17,7 +17,7 @@ Deterministic stock SQLite with FTS5 and `sqlite-vec`, compiled to a static `sql
 - **State-only guards:** `chronolog_op`, `chronolog_topic_last_op` and `chronolog_author_last_op` read the invocation's explicit execution-state CAS roots. They need no signed history stream. Lookups hydrate only the requested shared-map path; missing nodes suspend execution instead of appearing as SQL `NULL`. Reading `chronolog_topics.topic` does not load its revision column. Row revisions such as `_last_op_id`, audit tables and conflict rows remain ordinary application database state.
 - **Fuel:** a progress handler charges the caller's shared `FuelMeter` one unit per 1,000 VDBE opcodes and per 32 KiB of page I/O, so SQL work is bounded by the same deterministic budget as the reducer that runs it.
 - **Authorizer and `chronolog/rls`:** `mode: 'admin' | 'user' | 'readonly'` with optional `ddl` allowlists (`createTable`, `alterTable`, `dropTable`, `indexOn`, `createView`, `dropView`), `PRAGMA recursive_triggers = ON`, and `db.validateExpr()` for Postgres-style write RLS triggers.
-- **Cloudflare Workers:** pass a pre-compiled `WebAssembly.Module` with `createSqliteCasDriver({ wasmModule })` to avoid runtime compilation.
+- **Cloudflare Workers:** pass a pre-compiled `WebAssembly.Module` with `createSqliteCasDriver({ wasmModule })` to avoid runtime compilation. Sessions load the driver lazily through a `BuiltinRuntime` provider (`sqliteProvider({ module })` from `@chronolog/peer-session`), so a page or log that uses no SQL never loads it (docs/PERFORMANCE.md, "Lazy builtins").
 
 Inside reducers the driver is reached through `chronolog:sqlite` (`openDb`) or the `chronolog/sql` standard module.
 

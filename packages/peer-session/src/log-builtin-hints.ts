@@ -157,11 +157,16 @@ export class LogBuiltinHints {
 
   close(): void {
     this.#closed = true
+    this.#lifetime.abort()
     this.#stopUse()
   }
 
+  /** Ends this session's content prefetches when it closes (the runtime may serve other sessions). */
+  readonly #lifetime = new AbortController()
+
   readonly #fetcher: BuiltinContentFetcher = async (item, onBytes, signal) => {
-    await this.#o.session.fetchContent([item.root], undefined, { onBytes, signal, ...(item.closure === false ? { links: false } : {}) })
+    if (this.#closed) throw new Error('SESSION_CLOSED')
+    await this.#o.session.fetchContent([item.root], undefined, { onBytes, signal: AbortSignal.any([signal, this.#lifetime.signal]), ...(item.closure === false ? { links: false } : {}) })
   }
 
   #vmBindings(): BindRegister[] {

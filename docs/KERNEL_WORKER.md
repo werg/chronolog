@@ -42,7 +42,9 @@ query never delays replay.
 Session to worker:
 
 - `init { quickjs?: WebAssembly.Module }` once per worker; `sqlite { module?: WebAssembly.Module }`
-  when a kernel first needs `chronolog:sqlite` (a compiled module, posted, never recompiled).
+  when a kernel first needs `chronolog:sqlite` (a compiled module, posted, never recompiled). The
+  session's `BuiltinRuntime` loads it once and hands the same module to the worker
+  (`ReducerHost.useSqliteWasm`), so it is never downloaded or compiled twice.
 - `open { sid, options }` / `close { sid }`: one sandbox per kernel (engine options only).
 - `invoke { id, sid, cid, input, topics, capTopics }`: the invocation input without its `cas`
   object and callbacks; `cid` names the session CAS it reads and writes. Topic states are sent as a

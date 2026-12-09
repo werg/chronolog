@@ -256,6 +256,82 @@ SHA-256 for a private 16 MiB pull fell from 128 MiB hashed to 32 MiB (one hash o
 store read, one on receipt); private 16 MiB `put` fell from ~3–4.8 s to ~0.5 s. Raw results:
 `bench/results/content-before.json`, `bench/results/content-after.json`.
 
+## Lazy builtins
+
+Small builtins (`chronolog:crypto`, `cas`, `wasm`, `pages`, `prolly`) are part of the sandbox.
+Heavy ones come from a provider and load only when needed. `chronolog:sqlite` is about 1.3 MB of
+WebAssembly. `chronolog:machine` is a small bridge, but its emulator, device host and images are
+content of 0.4 MB to tens of MB. A device holds them in one `BuiltinRuntime`
+(`@chronolog/materializer/builtin-runtime`); one runtime can serve every session of a page's
+worker.
+
+- **One load, on demand.** `QuickJsSandbox({ builtins })` loads a provided builtin the first time
+  an invocation imports it. The import latches an uncatchable interruption
+  (`UnsupportedReducerRuntimeError`). The sandbox loads the builtin once (`load` is single flight
+  and is tried again after a failure), takes its driver, and runs the call again from the start.
+  Only the final attempt's meter, usage and result are reported, and `vm.<method>` counts the call
+  once. A failed or aborted load leaves the interruption in place. A fold treats that as a fault
+  of this device, never a program outcome (`DERIVATION_RUN_FAILED` for a derivation), and tries
+  the call again on its next pass.
+- **Same bytes for workers.** `TopicKernel` owners (`ReplicaKernels`) load through the same
+  runtime. They forward the compiled module to a reducer worker host (`useSqliteWasm`), so a
+  worker never downloads or compiles it again.
+- **Providers.** `sqliteProvider()` reads the installed file (Node, Deno, Bun) or lets the glue
+  fetch it. The other sources are:
+  - `{ url }`: fetched with byte progress, then compiled;
+  - `{ module }`: a module the host injected statically (Cloudflare Workers, no fetch);
+  - `{ load }`: the caller compiles it.
+
+  `machineProvider({ load?, content? })` returns the bridge id and names images to prefetch.
+  Neither changes replay: outcomes, usage and state roots are identical whether a builtin was
+  preloaded, prefetched, loaded lazily mid-replay or loaded after a failed attempt
+  (`packages/verify/src/lazy-builtins.property.test.ts`).
+- **State and progress.** `session.builtins.state()` lists each builtin's code and every content
+  prefetch. Each entry has a phase (`idle | fetching | compiling | ready | failed`), loaded and
+  total bytes, the reason it started and its error. `progress(builtin)` sums code and content
+  ("Loading the Linux machine (34 of 52 MB)"), and `subscribe(listener)` reports every change.
+
+### Hints (page logs, `log-builtin-hints.ts`)
+
+A hint only starts a load early. No fold waits on one. Prefetches run at low priority (idle time,
+`fetch` priority `low`), one content item at a time. They never block boot. They are skipped when
+`navigator.connection.saveData` is set or when the page passes `prefetch: false`, and are aborted
+when the session closes. Content is deduplicated by hash across every log the runtime serves.
+
+From strongest to weakest:
+
+1. **Declared.** As soon as the session knows the log's bindings (restored at open, from a
+   checkpoint's authority, or pulled before the domains fold), it scans each binding:
+   - A builtin a bound program imports (its module closure, among the builtins the binding grants)
+     has its code prefetched.
+   - A binding that may derive (`config.derive.descriptors`) declares the machine. Its descriptors
+     (emulator reactor, device-host package and imports) are fetched at high priority under the
+     `execute` derive policy, low under `trust`, and never under `claims-only`.
+2. **Explicit.** These name builtins whose code is prefetched at boot:
+   - the page's `prefetch: ['chronolog:sqlite', ...]` option;
+   - the hosting service's boot answer (`BootResponse.prefetch`, set by `LogService({ prefetch })`).
+
+   A service that knows a page is a SQL page or a VM page also sends an HTTP
+   `Link: <…/sqlite-cas.wasm>; rel=preload; as=fetch; crossorigin` header, so the browser fetches
+   the module beside the boot.
+3. **Recent activity.** The session remembers, per log on the device (`chronolog-log-builtins/<logId>`
+   in its store), which builtins programs used and which vm topics this device wrote to.
+   `RECENT_USE_MS` is 14 days.
+   - **Code:** a builtin used on this log within 14 days is prefetched at the next open.
+   - **Machine images:** images are prefetched only for a vm topic this device will run soon. That
+     holds when this device authored a command on the topic within 14 days, or when its policy
+     runs machines (`execute`, or `attest` on) and the boot answer's tail holds a command on the
+     topic (public domains: facts after the checkpoints, not yet folded here). Images are never
+     prefetched because the topic is merely bound, or because someone else ran it (a claim).
+     Priority is high under `execute` and low otherwise.
+
+     Which images: the provider's `content(use)` decides, from the topic's current state and the
+     sessions this device's commands named (`input.session`). The default `machineImageContent`
+     takes the topic's `image` and the `machine` record of each session this device ran. A
+     record's `hotPages` working set (page hashes, or one manifest node that links them) comes
+     first, each page alone (`closure: false`) at high priority, and later pages are left to
+     on-demand faults. Without `hotPages` it fetches the roots with everything they link.
+
 ## Cold open and snapshot bootstrap
 
 **Page logs start from checkpoints.** A cold page-log reader installs the newest owner- or
