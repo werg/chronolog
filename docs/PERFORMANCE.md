@@ -332,6 +332,45 @@ From strongest to weakest:
      first, each page alone (`closure: false`) at high priority, and later pages are left to
      on-demand faults. Without `hotPages` it fetches the roots with everything they link.
 
+## CAS body compression
+
+Node bodies are stored, and public ones sent, as `deflate-raw` frames when that saves at least 1/8
+(see [`@chronolog/records`](../packages/records/README.md#compressed-bodies)); hashes stay over the
+plain bytes. `bench/cas-compression.bench.ts` writes 1024 nodes of 4 KiB (MerklePageFile pages:
+guest RAM, SQLite-CAS) per workload as one reducer batch, then reads every node back through a
+fresh store (cold) and collects them for transfer. Loaded 16-core machine (load average 12 to 24),
+two runs; throughputs vary by up to 2x between runs, sizes do not. Raw results:
+`bench/results/cas-compression.json`.
+
+| 4 KiB workload | stored / plain | write MB/s, memory: off → on | write MB/s, node:sqlite: off → on | cold read MB/s, memory: off → on |
+|---|---|---|---|---|
+| `ram` (sparse words in zero pages) | 0.752 → 0.029 | 39–63 → 20–28 | 20–21 → 13–16 | 49–102 → 38–70 |
+| `heap` (small ints, pointers) | 1.00 → 0.128 | 73–74 → 14–16 | 22 → 10 | 123–220 → 84–100 |
+| `text` (TypeScript sources) | 1.00 → 0.353 | 76–160 → 9–15 | 16–20 → 8–10 | 73–157 → 30–61 |
+| `code` (x86-64 libc) | 1.00 → 0.543 | 56–81 → 6–11 | 12–22 → 4–6 | 76–77 → 22–44 |
+| `cipher` (random) | 1.00 → 1.00 | 60–95 → 66–107 | 17–18 → 18–20 | 57–100 → 116–142 |
+| `mix` (RAM-like proportions) | 0.852 → 0.182 | 57–77 → 18–21 | 16–23 → 8–11 | 58–102 → 66–85 |
+| 64 KiB ciphertext chunks | 1.00 → 1.00 | 183–186 → 149–504 | 42–58 → 38–53 | 157–231 → 139–212 |
+
+- **Size:** RAM-like 4 KiB pages shrink about 5x (`mix` 0.182 of plain, transfer bytes alike); the
+  kept-session `true` command's 1236 KiB of new RAM pages measured about 254 KiB deflated. Zero-heavy
+  pages shrink 30x, text 3x, machine code 2x.
+- **Writes** pay deflate, which runs at roughly 10–30 MB/s per core for compressible 4 KiB pages
+  under this load (fflate is about 1.5–2x slower than native zlib, which Tier 1 code cannot use):
+  about 0.15–0.4 ms a page, 50–120 ms for 300 pages. Level 1 and level 6 cost the same at 4 KiB
+  (per-call setup dominates), so level 6 is used.
+- **Ciphertext costs nothing:** a byte-entropy check over at most 4 KiB (about 400 MB/s) skips
+  bodies above 7 bits/byte, where Huffman coding cannot save 1/8, so encrypted content and packed
+  media are never deflated. Before the check, 4 KiB random pages wrote at 18 MB/s instead of 107.
+- **Reads:** the in-memory cache holds plain bytes, so `getSync` and every hot read never inflate.
+  A cold read inflates at 40–180 MB/s per core; zero-heavy pages read about as fast as plain ones,
+  since there are 30x fewer bytes to load.
+- **Transfer:** a node goes out as its stored frame (never deflated again), only to a receiver that
+  asked for frames. Batches stay large for small nodes: peer `cas-want` replies and mirror subgraphs
+  carry up to 2048 nodes (8 MiB of plain 4 KiB pages) per round trip, and a log-service content batch
+  is bounded by 2 MiB of sent bytes and 16 MiB of plain bytes (up to 4096 nodes), so 4096 compressed
+  RAM pages fit one `getContent` or `putContent` call where 512 plain ones did.
+
 ## Cold open and snapshot bootstrap
 
 **Page logs start from checkpoints.** A cold page-log reader installs the newest owner- or
