@@ -8,7 +8,7 @@ import {
   replayAuthority,
   signJoinAttestation,
 } from './datalog-authority.js'
-import { MAX_RECOVERY_REQUESTS, RECOVERY_REQUEST_TTL_MS, defaultJoinRoleOf, delegatedMembers, delegationViewChanges, delegationViewEntries, delegationViewRoot, effectiveRole, groupAdmits, MAX_JOIN_REQUESTS_PER_ACCOUNT, MAX_PROPOSALS_PER_ACCOUNT, parseQuorum, proposalEndorsements, proposalIdOf, quorumApproverAccounts, signHostRequest } from './datalog-authority.js'
+import { MAX_RECOVERY_REQUESTS, RECOVERY_REQUEST_TTL_MS, defaultJoinRoleOf, delegatedMembers, delegationViewChanges, delegationViewEntries, delegationViewRoot, effectiveRole, groupAdmits, keyFingerprint, parseGroupPolicy, sequencerKeyHash, MAX_JOIN_REQUESTS_PER_ACCOUNT, MAX_PROPOSALS_PER_ACCOUNT, parseQuorum, proposalEndorsements, proposalIdOf, quorumApproverAccounts, signHostRequest } from './datalog-authority.js'
 import type { AuthorityAssertion, AuthorityGenesis, AuthorityRole, DelegationGrant, DelegationViewChanges, HostRequestAction, SourceGenesis } from './datalog-authority.js'
 import { encodeKernelCbor, signFact } from '@chronolog/kernel'
 import {
@@ -656,6 +656,29 @@ describe('group policy roles', () => {
     const admits = (p: string) => groupAdmits(regs as never, genesis as never, 'g', p)
     expect(['a', 'w', 'k'].map(admits)).toEqual([true, true, true])
     expect(admits('r')).toBe(false)
+  })
+
+  it('name device keys by fingerprint: a full ML-DSA-65 key fits no policy entry, its fingerprint does', async () => {
+    const [listed, other] = [createLogIdentity(), createLogIdentity()]
+    expect(listed.publicKeyHex.length).toBe(3904)
+    expect(keyFingerprint(listed.publicKeyHex)).toMatch(/^[0-9a-f]{64}$/u)
+    expect(keyFingerprint(listed.publicKeyHex)).toBe(sequencerKeyHash(listed.publicKeyHex))
+    expect(parseGroupPolicy({ principals: [listed.publicKeyHex] })).toBeNull()
+    expect(parseGroupPolicy({ principals: ['F'.repeat(64)] })).toBeNull()
+    expect(parseGroupPolicy({ principals: ['f'.repeat(63)] })).toBeNull()
+    const policy = parseGroupPolicy({ principals: [keyFingerprint(listed.publicKeyHex)] })
+    expect(policy).toEqual({ principals: [keyFingerprint(listed.publicKeyHex)] })
+    const regs = {
+      roles: new Map([[listed.publicKeyHex, 'reader'], [other.publicKeyHex, 'admin'], [keyFingerprint(listed.publicKeyHex), 'reader'], ['not hex', 'reader']] as const),
+      accounts: new Map<string, string>(), accountRoles: new Map<string, 'owner'>(), settledJoins: new Map<string, string>(),
+      groupPolicies: new Map([['g', policy!]]),
+    }
+    const admits = (p: string) => groupAdmits(regs as never, { defaultSelfAdmitRole: null, creatorPublicKeyHex: 'c' } as never, 'g', p)
+    expect(admits(listed.publicKeyHex)).toBe(true)
+    expect(admits(other.publicKeyHex)).toBe(false)
+    // The fingerprint names the key it hashes, never a principal spelled as the fingerprint itself
+    expect(admits(keyFingerprint(listed.publicKeyHex))).toBe(false)
+    expect(admits('not hex')).toBe(false)
   })
 })
 
@@ -1391,6 +1414,16 @@ describe('guardian recovery', () => {
     // It holds every group its recovery role holds
     expect(s.submit(s.owner, [{ relation: 'group_policy', group: 'ops', policy: { roles: ['admin'] } }]).ok).toBe(true)
     expect(groupAdmits(s.regs(), s.genesis, 'ops', g.keyringHex)).toBe(true)
+    // and every group the account it recovers holds: an owner-only group, a group naming the account
+    expect(s.submit(s.owner, [{ relation: 'group_policy', group: 'own', policy: { owners: true } }]).ok).toBe(true)
+    expect(groupAdmits(s.regs(), s.genesis, 'own', g.keyringHex)).toBe(true)
+    expect(s.submit(s.owner, [{ relation: 'group_policy', group: 'named', policy: { accounts: ['acct:owner'] } }]).ok).toBe(true)
+    expect(groupAdmits(s.regs(), s.genesis, 'named', g.keyringHex)).toBe(true)
+    // but not another account's, nor one excluding its account
+    expect(s.submit(s.owner, [{ relation: 'group_policy', group: 'theirs', policy: { accounts: ['acct:other'] } }]).ok).toBe(true)
+    expect(groupAdmits(s.regs(), s.genesis, 'theirs', g.keyringHex)).toBe(false)
+    expect(s.submit(s.owner, [{ relation: 'group_policy', group: 'ops', policy: { roles: ['admin'], excludeAccountPrefixes: ['acct:'] } }]).ok).toBe(true)
+    expect(groupAdmits(s.regs(), s.genesis, 'ops', g.keyringHex)).toBe(false)
     // Guardians are not members
     for (const k of guardianKeys) expect(effectiveRole(s.regs(), s.genesis, k.publicKeyHex)).toBe(null)
     // Only guardians change the keyring

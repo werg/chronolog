@@ -1757,9 +1757,17 @@ export function followTakeovers(params: {
   return { ok: true, chain: { logId: params.logId, epoch, sequencerHex, sequencers, lastHeights, takeoverHashes } }
 }
 
-/** What a takeover statement's `successor` holds: the hash of the new sequencer's public key. */
-export function sequencerKeyHash(publicKeyHex: string): string {
+/**
+ * A public key's fingerprint: SHA-256 of the key's bytes, 64 lowercase hex. How the log names a key
+ * compactly: a takeover's `successor`, a group policy's `principals`.
+ */
+export function keyFingerprint(publicKeyHex: string): string {
   return bytesToHex(sha256Sync(hexToBytes(publicKeyHex)))
+}
+
+/** What a takeover statement's `successor` holds: the new sequencer's key fingerprint. */
+export function sequencerKeyHash(publicKeyHex: string): string {
+  return keyFingerprint(publicKeyHex)
 }
 
 /** The domain tips a takeover statement names (`context.domainTips`), or `null` if malformed. */
@@ -1875,7 +1883,8 @@ export interface AuthorityRegistersRecord {
  * entry prefixes its account and any of the rest names it: its role or a weaker one (`roles`: owner >
  * admin > key-courier > writer > reader), the log's owner
  * account (`owners`: an account with the on-log owner role, and the creator), its account
- * (`accounts`), its device key (`principals`), or a prefix of its account (`accountPrefixes`).
+ * (`accounts`), its device key (`principals`, by `keyFingerprint`: an ML-DSA-65 key is 3,904 hex,
+ * its fingerprint 64), or a prefix of its account (`accountPrefixes`).
  */
 export interface GroupPolicy {
   readonly roles?: readonly AuthorityRole[]
@@ -1887,6 +1896,7 @@ export interface GroupPolicy {
 }
 
 const MAX_POLICY_ENTRIES = 64
+const FINGERPRINT = /^[0-9a-f]{64}$/u
 const sortedStrings = (v: unknown, valid: (x: string) => boolean = () => true, maxLength = 256): string[] | null =>
   Array.isArray(v) && v.length <= MAX_POLICY_ENTRIES && v.every(x => typeof x === 'string' && x.length > 0 && x.length <= maxLength && valid(x))
     ? [...new Set(v as string[])].sort()
@@ -1901,7 +1911,7 @@ export function parseGroupPolicy(raw: unknown): GroupPolicy | null {
   const out: { -readonly [K in keyof GroupPolicy]: GroupPolicy[K] } = {}
   for (const key of ['roles', 'accounts', 'principals', 'accountPrefixes', 'excludeAccountPrefixes'] as const) {
     if (v[key] === undefined) continue
-    const list = sortedStrings(v[key], key === 'roles' ? x => isRole(x) : undefined)
+    const list = sortedStrings(v[key], key === 'roles' ? x => isRole(x) : key === 'principals' ? x => FINGERPRINT.test(x) : undefined)
     if (list === null) return null
     if (list.length > 0) (out as Record<string, unknown>)[key] = list
   }
@@ -2061,7 +2071,6 @@ const isMemberOf = (regs: AuthorityRegistersRecord, principalHex: string): boole
   (regs.roles.has(principalHex) || openJoinRole(regs, principalHex) !== null || delegatedRole(regs, principalHex) !== null ||
     (regs.settledJoins.has(principalHex) && (regs.defaultJoinRole !== null || roleOf(regs, null, principalHex, true) !== null)))
 
-/** Whether `group`'s policy admits a member (a group without a policy admits every member). */
 /** Whether the log grants `account` anything by name: an account role, a key group policy naming it, or its quorum's approval. */
 function accountCarriesGrants(regs: AuthorityRegistersRecord, account: string): boolean {
   if (regs.accountRoles.has(account) || regs.quorum?.approvers.accounts?.includes(account) === true) return true
@@ -2071,6 +2080,20 @@ function accountCarriesGrants(regs: AuthorityRegistersRecord, account: string): 
   return false
 }
 
+// Fingerprints of the keys group policies were last asked about (a key is hashed once, not per check)
+const fingerprints = new Map<string, string>()
+const fingerprintOf = (principalHex: string): string => {
+  let f = fingerprints.get(principalHex)
+  if (f === undefined) {
+    // Not a key (no hex bytes): a fingerprint nothing is listed under
+    f = /^(?:[0-9a-f]{2})+$/u.test(principalHex) ? keyFingerprint(principalHex) : ''
+    if (fingerprints.size >= 4096) fingerprints.clear()
+    fingerprints.set(principalHex, f)
+  }
+  return f
+}
+
+/** Whether `group`'s policy admits a member (a group without a policy admits every member). */
 export function groupAdmits(
   regs: AuthorityRegistersRecord,
   genesis: Pick<AuthorityGenesis, 'defaultSelfAdmitRole' | 'creatorPublicKeyHex'>,
@@ -2079,15 +2102,17 @@ export function groupAdmits(
 ): boolean {
   const policy = regs.groupPolicies?.get(group)
   if (policy === undefined) return true
-  const account = regs.accounts.get(principalHex) ?? regs.settledJoins.get(principalHex)
+  // The recovery keyring holds what the device it recovers will hold, the role and the account it
+  // recovers (an owner account's groups too): a recovered device opens it all
+  const keyring = regs.guardians?.keyringHex === principalHex ? regs.guardians : null
+  const account = keyring !== null ? keyring.accountId : regs.accounts.get(principalHex) ?? regs.settledJoins.get(principalHex)
   if (account !== undefined && policy.excludeAccountPrefixes?.some(p => account.startsWith(p))) return false
-  // The recovery keyring holds what the role it recovers holds: a recovered device opens it all
-  const role = regs.guardians?.keyringHex === principalHex ? regs.guardians.role : effectiveRole(regs, genesis, principalHex)
+  const role = keyring !== null ? keyring.role : effectiveRole(regs, genesis, principalHex)
   // A role admits every stronger role too (`roles: ['writer']` includes admins and owners), as everywhere else
   if (role !== null && policy.roles?.some(r => ROLE_RANK[role] >= ROLE_RANK[r])) return true
   if (policy.owners && (principalHex === genesis.creatorPublicKeyHex || (account !== undefined && regs.accountRoles.get(account) === 'owner'))) return true
   if (account !== undefined && policy.accounts?.includes(account)) return true
-  if (policy.principals?.includes(principalHex)) return true
+  if (policy.principals !== undefined && policy.principals.includes(fingerprintOf(principalHex))) return true
   if (account !== undefined && policy.accountPrefixes?.some(p => account.startsWith(p))) return true
   return false
 }

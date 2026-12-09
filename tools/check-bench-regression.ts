@@ -55,6 +55,7 @@ import {
   createLog,
   evaluateAuthority,
   publishCheckpointClaim,
+  evaluateNotificationRules,
   readDelegationImport,
   replayAuthority,
   signHostRequest,
@@ -635,6 +636,32 @@ async function checkKeyDeliveryRequests(): Promise<Record<string, number>> {
   }
 }
 
+/**
+ * The service's ingress rate and notify check for one write (`evaluateNotificationRules`) on a log
+ * of `members` active members with 3 ingress events each: it must look at the writer's events, not
+ * every member's (the whole-log evaluation took 700 ms a write at 1,000 members).
+ */
+function measureNotificationCheck(members: number): number {
+  const principals = Array.from({ length: members }, (_, i) => bytesToHex(sha256Sync(utf8(`bench:notify:${i}`))).repeat(61))
+  const events = principals.flatMap((principal, i) => [0, 1, 2].map(k => ({ principal, eventId: `e${i}:${k}`, time: 500 + k })))
+  const inputs = { group: 'g', nowMs: 900, rateLimit: 100, windowMs: 60_000, badNoticeThreshold: 3, isActive: () => true, events, badNotices: [], badNoticeConfirms: [] }
+  const start = performance.now()
+  for (let i = 0; i < 20; i++) {
+    const r = evaluateNotificationRules(inputs, principals[i]!)
+    assert(r.contains('can', [vString(principals[i]!), vString('notify'), vString('g')]), 'an active member under its rate notifies')
+  }
+  return (performance.now() - start) / 20
+}
+
+function checkNotificationCheckScaling(): Record<string, number> {
+  const at100 = measureNotificationCheck(100)
+  const at1000 = measureNotificationCheck(1_000)
+  assert(at1000 <= 25, `a write's rate and notify check at 1,000 members took ${at1000.toFixed(2)} ms (> 25 ms)`)
+  assert(at1000 <= Math.max(at100, 1) * 4, `a write's rate and notify check grew with members: ${at100.toFixed(2)} ms at 100, ${at1000.toFixed(2)} ms at 1,000`)
+  const round = (x: number): number => Math.round(x * 100) / 100
+  return { checkMs100: round(at100), checkMs1000: round(at1000) }
+}
+
 async function checkDelegationImportScaling(): Promise<Record<string, number>> {
   const at1k = await measureDelegationImport(1_000)
   const at10k = await measureDelegationImport(10_000)
@@ -968,6 +995,7 @@ const report = {
   authorityAdmissionScaling: checkAuthorityAdmissionScaling(),
   delegationImportScaling: await checkDelegationImportScaling(),
   keyDeliveryRequests: await checkKeyDeliveryRequests(),
+  notificationCheckScaling: checkNotificationCheckScaling(),
   negentropyO1PrefixFingerprints: checkNegentropyO1PrefixFingerprints(),
   logSessionBatchedCatchup: await checkLogSessionBatchedCatchup(),
   sqliteCasCleanForkScaling: await checkSqliteCasCleanForkScaling(),

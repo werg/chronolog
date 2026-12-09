@@ -11,6 +11,7 @@ import {
   deriveRecoveryKeyring,
   effectiveRole,
   evaluateAuthority,
+  groupAdmits,
   openRecoveryShare,
   replayAuthority,
   signJoinAttestation,
@@ -84,8 +85,9 @@ const step: fc.Arbitrary<Step> = fc.oneof(
  * by the current or a retired keyring (whose secret colluding guardians hold), the authority recovers
  * a device exactly when its uncancelled request holds shares of at least the threshold of the current
  * guardians, answered after the delay, and the current keyring signs it; every other fact is refused
- * with the model's code and changes nothing. Retired keyrings are removed, and replay reaches the same
- * registers.
+ * with the model's code and changes nothing. The current keyring holds exactly the key groups the
+ * device it recovers will hold (its role's and its account's), retired keyrings are removed and hold
+ * none, and replay reaches the same registers.
  */
 describe('guardian recovery (Layer 3)', () => {
   it('recovers exactly at threshold shares of the current set, after the delay, never after cancel or by a retired keyring', async () => {
@@ -119,6 +121,12 @@ describe('guardian recovery (Layer 3)', () => {
       const pending = new Map<number, { at: number; shares: Set<string> }>()
       const recovered = new Map<number, AuthorityRole>()
       expect(submit(owner, [{ relation: 'guardians', guardians: sets[0]!.config }])).toBe('ok')
+      // Key groups: the owner account's, administrators', another account's
+      expect(submit(owner, [
+        { relation: 'group_policy', group: 'own', policy: { owners: true } },
+        { relation: 'group_policy', group: 'ops', policy: { roles: ['admin'] } },
+        { relation: 'group_policy', group: 'eve', policy: { accounts: ['acct:eve'] } },
+      ])).toBe('ok')
 
       // Every run starts with the first device asking
       for (const s of [{ kind: 'request', device: 0, signIn: 'acct:owner' } as const, ...steps]) {
@@ -199,6 +207,14 @@ describe('guardian recovery (Layer 3)', () => {
         for (const [i, p] of pending) expect(new Set(Object.keys(regs.recoveryRequests.get(devices[i]!.publicKeyHex)!.shares))).toEqual(p.shares)
       }
       recoveries += recovered.size
+      // The current keyring holds the groups the device it recovers will hold: its role's, and its
+      // account's (the owner's, when the guardians name it); a retired keyring holds none
+      for (const [i, set] of sets.entries()) {
+        const live = i === current
+        expect(groupAdmits(regs, genesis, 'own', set.keyring.publicKeyHex)).toBe(live && withAccount)
+        expect(groupAdmits(regs, genesis, 'ops', set.keyring.publicKeyHex)).toBe(live && set.config.role === 'admin')
+        expect(groupAdmits(regs, genesis, 'eve', set.keyring.publicKeyHex)).toBe(false)
+      }
       // Exactly the recovered devices hold roles, at the recovery role; guardians never do
       for (const [i, d] of devices.entries()) expect(effectiveRole(regs, genesis, d.publicKeyHex)).toBe(recovered.get(i) ?? null)
       for (const g of guardianKeys) expect(effectiveRole(regs, genesis, g.publicKeyHex)).toBe(null)
