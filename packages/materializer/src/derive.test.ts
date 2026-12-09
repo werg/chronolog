@@ -3,7 +3,9 @@ import { describe, expect, it } from 'vitest'
 import { utf8 } from '@chronolog/canonical'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
+import { FoldInterruptedError } from '@chronolog/kernel'
 import { DerivationTable, type DerivationClaim, type DerivePolicy } from './derivation-table.js'
+import { MissingDependencyError } from './sandbox-errors.js'
 import { MACHINE_BUILTIN_ID } from './machine-bridge.js'
 import { MACHINE_DESCRIPTOR_FORMAT, MACHINE_PROFILE, putMachineDescriptor } from './machine-derivation.js'
 import { QuickJsSandbox, type ReducerInvocationInput, type ReducerInvocationResult } from './quickjs-sandbox.js'
@@ -198,6 +200,84 @@ describe('chronolog:derive', () => {
     const claimed = await sandbox.invoke(call(env, table(env, sandbox, { mode: 'trust', trustedSigners: new Set([ALICE]), threshold: 1 }, [honest]).t, { req }))
     expect(executed.ok && claimed.ok).toBe(true)
     expect(claimed.usage).toEqual(executed.usage)
+    sandbox.dispose()
+  })
+
+  it('claims-only: waits for attestation or on a dispute, never runs, and takes a valid eligible claim', async () => {
+    const env = await setup()
+    const sandbox = new QuickJsSandbox()
+    const req = { fn: env.fn, inputs: { a: 2 }, context: { b: 40 } }
+    const policy: DerivePolicy = { mode: 'claims-only', trustedSigners: new Set([ALICE, BOB]), threshold: 1 }
+    const waiting = table(env, sandbox, policy)
+    const err = await sandbox.invoke(call(env, waiting.t, { req })).then(() => null, (e: unknown) => e)
+    expect(err).toBeInstanceOf(FoldInterruptedError)
+    expect((err as FoldInterruptedError).detail).toMatch(/^DERIVATION_AWAITING_ATTESTATION:/u)
+    expect(waiting.counts.runs).toBe(0)
+
+    const right = await claim(env, { sum: 42, opened: 'function' }, { b: 40 }, ALICE)
+    const wrong = await claim(env, { sum: 7, opened: 'function' }, { b: 40 }, BOB)
+    const disputed = table(env, sandbox, policy, [right, wrong])
+    const err2 = await sandbox.invoke(call(env, disputed.t, { req })).then(() => null, (e: unknown) => e)
+    expect((err2 as FoldInterruptedError).detail).toMatch(/^DERIVATION_DISPUTED:/u)
+    expect(disputed.counts.runs).toBe(0)
+
+    const attested = table(env, sandbox, policy, [right])
+    expect(value(await sandbox.invoke(call(env, attested.t, { req })))).toEqual({ out: { sum: 42, opened: 'function' } })
+    expect(attested.t.executes).toBe(false)
+    sandbox.dispose()
+  })
+
+  it('a failed run is an output only when its code is deterministic; else the fold waits', async () => {
+    const env = await setup()
+    const sandbox = new QuickJsSandbox()
+    const req = { fn: env.fn, inputs: { a: 2 }, context: { b: 40 } }
+    const failing = {
+      invoke: (input: ReducerInvocationInput): Promise<ReducerInvocationResult> => input.method === 'derive'
+        ? Promise.resolve({ ok: false, code: 'vm:timeout' } as unknown as ReducerInvocationResult)
+        : sandbox.invoke(input),
+    }
+    const fault = new DerivationTable({ cas: env.cas, sandbox: failing, allowed: new Set([env.fn]), policy: { mode: 'execute' } })
+    const err = await sandbox.invoke(call(env, fault, { req })).then(() => null, (e: unknown) => e)
+    expect(err).toBeInstanceOf(FoldInterruptedError)
+    expect((err as FoldInterruptedError).reason).toBe('host-fault')
+    const outcome = new DerivationTable({ cas: env.cas, sandbox: failing, allowed: new Set([env.fn]), policy: { mode: 'execute' }, isDeterministicCode: c => c === 'vm:timeout' })
+    expect(value(await sandbox.invoke(call(env, outcome, { req })))).toEqual({ out: { rejected: 'vm:timeout' } })
+    sandbox.dispose()
+  })
+
+  it('a missing descriptor is missing content (fetched, then tried again), never an outcome', async () => {
+    const env = await setup()
+    const sandbox = new QuickJsSandbox()
+    const absent = `cas:sha256-${'e'.repeat(64)}`
+    const { t } = table(env, sandbox, { mode: 'execute' }, [], [absent])
+    const err = await sandbox.invoke(call(env, t, { req: { fn: absent, inputs: {}, context: null } })).then(() => null, (e: unknown) => e)
+    expect(err).toBeInstanceOf(MissingDependencyError)
+    sandbox.dispose()
+  })
+
+  it('verifyClaimed runs what was taken from claims: a match becomes executed, a contradiction is replaced and reported', async () => {
+    const env = await setup()
+    const sandbox = new QuickJsSandbox()
+    const req = { fn: env.fn, inputs: { a: 2 }, context: { b: 40 } }
+    const lie = await claim(env, { sum: 1000, opened: 'function' }, { b: 40 }, ALICE)
+    const overturns: unknown[] = []
+    const s1 = counting(sandbox)
+    const t = new DerivationTable({ cas: env.cas, sandbox: s1, allowed: new Set([env.fn]), policy: { mode: 'trust', trustedSigners: new Set([ALICE]), threshold: 1 }, claims: () => [lie], onOverturn: o => { overturns.push(o) } })
+    expect(value(await sandbox.invoke(call(env, t, { req })))).toEqual({ out: { sum: 1000, opened: 'function' } })
+    expect(t.hasClaimed).toBe(true)
+    const r = await t.verifyClaimed()
+    expect(r.verified).toBe(0)
+    expect(r.overturned).toHaveLength(1)
+    expect(overturns).toHaveLength(1)
+    expect(t.hasClaimed).toBe(false)
+    expect(t.known(req)?.basis).toBe('executed')
+    expect(value(await sandbox.invoke(call(env, t, { req })))).toEqual({ out: { sum: 42, opened: 'function' } })
+
+    const honest = await claim(env, { sum: 42, opened: 'function' }, { b: 40 }, ALICE)
+    const t2 = new DerivationTable({ cas: env.cas, sandbox: counting(sandbox), allowed: new Set([env.fn]), policy: { mode: 'trust', trustedSigners: new Set([ALICE]), threshold: 1 }, claims: () => [honest] })
+    await sandbox.invoke(call(env, t2, { req }))
+    expect((await t2.verifyClaimed()).verified).toBe(1)
+    expect(t2.known(req)?.basis).toBe('executed')
     sandbox.dispose()
   })
 

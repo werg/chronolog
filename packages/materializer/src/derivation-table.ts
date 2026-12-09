@@ -1,12 +1,13 @@
 import { utf8 } from '@chronolog/canonical'
 import { extractClaimAssertions } from '@chronolog/derivations'
-import type { SignedFact } from '@chronolog/kernel'
+import { FoldInterruptedError, type SignedFact } from '@chronolog/kernel'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import type { CasPartition, ContentAddressedStore } from '@chronolog/records'
 import { deriveKeys, deriveRecord, type DeriveHost, type DeriveKeys, type DeriveRequest, type DeriveRefusal } from './derive-bridge.js'
 import { MACHINE_PROFILE, readMachineDescriptor, type MachineDescriptor } from './machine-derivation.js'
 import { DEFAULT_RUNTIME_MANIFEST } from '@chronolog/protocol'
 import type { ReducerInvocationInput, ReducerInvocationResult } from './quickjs-sandbox.js'
+import { MissingDependencyError } from './sandbox-errors.js'
 
 /**
  * Who a replica believes about derivation outputs.
@@ -15,6 +16,9 @@ import type { ReducerInvocationInput, ReducerInvocationResult } from './quickjs-
  * - `trust`: an output at least `threshold` of `trustedSigners` claimed for a read set the
  *   descriptor finds valid for this request's context is taken as is, when it is the only one;
  *   otherwise it runs here.
+ * - `claims-only`: as `trust`, but it never runs anything: with no such output (or a dispute) the
+ *   fold waits (`FoldInterruptedError`, `DERIVATION_AWAITING_ATTESTATION` / `DERIVATION_DISPUTED`)
+ *   and tries again as claims arrive. For a replica that cannot run the machine.
  *
  * A run's identity is its derivation and its read set (what it observed of the context, with the
  * values it saw): a claim names both (`context.reads`), so claims made against different contexts
@@ -24,7 +28,9 @@ import type { ReducerInvocationInput, ReducerInvocationResult } from './quickjs-
  */
 export type DerivePolicy =
   | { readonly mode: 'execute' }
-  | { readonly mode: 'trust'; readonly trustedSigners: ReadonlySet<string>; readonly threshold: number }
+  | { readonly mode: 'trust' | 'claims-only'; readonly trustedSigners: ReadonlySet<string>; readonly threshold: number }
+
+type ClaimPolicy = Extract<DerivePolicy, { mode: 'trust' | 'claims-only' }>
 
 export interface DerivationClaim {
   readonly signerHex: string
@@ -39,6 +45,15 @@ export interface DerivationDispute {
   readonly request: DeriveRequest
   readonly drvHash: string
   readonly outputs: readonly { readonly outputRoot: string; readonly readsRoot: string; readonly signers: readonly string[] }[]
+}
+
+/** A claimed answer that running it contradicted (`verifyClaimed`): the evidence for a challenge. */
+export interface DerivationOverturn {
+  readonly request: DeriveRequest
+  readonly drvHash: string
+  readonly claimedOutputRoot: string
+  readonly executedOutputRoot: string
+  readonly claimers: readonly string[]
 }
 
 /** How this replica knows an answer: it ran it, or it took a valid eligible claim (provisional until challenge-free). */
@@ -75,6 +90,14 @@ export interface DerivationTableOptions {
   readonly onDispute?: (dispute: DerivationDispute) => void
   /** Signers that claimed two outputs for one run; none of their claims count. */
   readonly onEquivocation?: (signerHex: string, drvHash: string, readsRoot: string) => void
+  /** A claimed answer `verifyClaimed` contradicted. */
+  readonly onOverturn?: (overturn: DerivationOverturn) => void
+  /**
+   * Whether a failed run's sandbox code is the run's own deterministic outcome (it then becomes
+   * the output, `{ rejected: code }`). Any other failure is a fault of this device and interrupts
+   * the fold. Default: every failure is a fault.
+   */
+  readonly isDeterministicCode?: (code: string) => boolean
 }
 
 const CAS_REF = /^cas:sha256-([0-9a-f]{64})$/u
@@ -92,7 +115,7 @@ export class DerivationTable implements DeriveHost {
   readonly #answers = new Map<string, DerivationAnswer>()
 
   constructor(options: DerivationTableOptions) {
-    if (options.policy.mode === 'trust' && !(Number.isSafeInteger(options.policy.threshold) && options.policy.threshold >= 1)) {
+    if (options.policy.mode !== 'execute' && !(Number.isSafeInteger(options.policy.threshold) && options.policy.threshold >= 1)) {
       throw new Error('DERIVE_POLICY_THRESHOLD_INVALID')
     }
     this.#options = options
@@ -146,25 +169,74 @@ export class DerivationTable implements DeriveHost {
     const keys = this.#keys(request, d)
     if (this.#answers.has(keys.execKey)) return
     const policy = this.#options.policy
-    if (policy.mode === 'trust') {
+    if (policy.mode !== 'execute') {
       const taken = await this.#fromClaims(d, request, keys, policy)
-      if (taken !== null) {
+      if (taken !== null && taken !== 'disputed') {
         this.#learn(taken)
         return
       }
+      if (policy.mode === 'claims-only') {
+        throw new FoldInterruptedError({
+          reason: 'host-fault',
+          detail: `${taken === 'disputed' ? 'DERIVATION_DISPUTED' : 'DERIVATION_AWAITING_ATTESTATION'}:${keys.drvHash}`,
+        })
+      }
     }
+    this.#learn(await this.#executed(d, request, keys))
+  }
+
+  async #executed(d: MachineDescriptor, request: DeriveRequest, keys: DeriveKeys): Promise<DerivationAnswer> {
     const run = await this.#execute(d, request)
     const partition = this.#options.partition ?? 'public'
     const outputRoot = `cas:sha256-${await this.#options.cas.put(utf8(canonicalJson(run.output)), [], partition)}`
     const readsRoot = `cas:sha256-${await this.#options.cas.put(utf8(canonicalJson(run.reads)), [], partition)}`
-    this.#learn({ request, keys, output: run.output, outputRoot, readsRoot, basis: 'executed', claimers: [] })
+    return { request, keys, output: run.output, outputRoot, readsRoot, basis: 'executed', claimers: [] }
+  }
+
+  /** Whether this replica runs derivations (every policy but `claims-only`). */
+  get executes(): boolean {
+    return this.#options.policy.mode !== 'claims-only'
+  }
+
+  /** Whether this replica holds answers it took from claims and has not run itself. */
+  get hasClaimed(): boolean {
+    for (const a of this.#answers.values()) if (a.basis === 'claimed') return true
+    return false
+  }
+
+  /**
+   * Run every answer this replica took from claims. One that matches becomes executed; one that
+   * does not is replaced by what running it gave, and reported (`onOverturn`): a fold that used it
+   * must fold again. Before anything leaves the replica on the strength of a claimed answer (an
+   * effect, a published checkpoint), it is run here.
+   */
+  async verifyClaimed(): Promise<{ readonly verified: number; readonly overturned: readonly DerivationOverturn[] }> {
+    let verified = 0
+    const overturned: DerivationOverturn[] = []
+    for (const a of [...this.#answers.values()]) {
+      if (a.basis !== 'claimed') continue
+      const d = await this.#descriptor(a.request.fn)
+      const executed = await this.#executed(d, a.request, a.keys)
+      this.#answers.set(a.keys.execKey, executed)
+      this.#options.onAnswer?.(executed)
+      if (executed.outputRoot === a.outputRoot) {
+        verified++
+        continue
+      }
+      const o: DerivationOverturn = { request: a.request, drvHash: a.keys.drvHash, claimedOutputRoot: a.outputRoot, executedOutputRoot: executed.outputRoot, claimers: a.claimers }
+      overturned.push(o)
+      this.#options.onOverturn?.(o)
+    }
+    return { verified, overturned }
   }
 
   /**
    * The output eligible claims agree on for this context, or null (none reached the threshold, or
    * two did: a dispute, which is reported and executed instead of tie-broken).
    */
-  async #fromClaims(d: MachineDescriptor, request: DeriveRequest, keys: DeriveKeys, policy: Extract<DerivePolicy, { mode: 'trust' }>): Promise<DerivationAnswer | null> {
+  async #fromClaims(d: MachineDescriptor, request: DeriveRequest, keys: DeriveKeys, policy: ClaimPolicy): Promise<DerivationAnswer | 'disputed' | null> {
+    // A replica that cannot run it must have what the claims name; one that can runs instead
+    const strict = policy.mode === 'claims-only'
     // (read set, output) -> signers, from trusted signers that do not equivocate
     const bySigner = new Map<string, Map<string, Set<string>>>() // signer -> readsRoot -> outputs
     for (const c of this.#options.claims?.(keys.drvHash) ?? []) {
@@ -196,17 +268,17 @@ export class DerivationTable implements DeriveHost {
       const byOut = byRun.get(readsRoot)!
       const enough = [...byOut.entries()].filter(([, signers]) => signers.size >= policy.threshold)
       if (enough.length === 0) continue
-      const reads = await this.#readJson(readsRoot)
+      const reads = await this.#readJson(readsRoot, strict)
       if (reads === undefined || !(await this.#valid(d, request, reads))) continue
       for (const [outputRoot, signers] of enough) qualifying.push({ outputRoot, readsRoot, signers: [...signers].sort() })
     }
     const outputs = new Set(qualifying.map(q => q.outputRoot))
     if (outputs.size > 1) {
       this.#options.onDispute?.({ request, drvHash: keys.drvHash, outputs: qualifying })
-      return null
+      return 'disputed'
     }
     if (qualifying.length === 0) return null
-    const output = await this.#readJson(qualifying[0]!.outputRoot)
+    const output = await this.#readJson(qualifying[0]!.outputRoot, strict)
     if (output === undefined) return null
     return {
       request, keys, output,
@@ -222,11 +294,15 @@ export class DerivationTable implements DeriveHost {
     this.#options.onAnswer?.(a)
   }
 
-  async #readJson(ref: string): Promise<JsonValue | undefined> {
+  /** A stored JSON value; absent content is skipped, or (`strict`) fetched: the fold waits for it. */
+  async #readJson(ref: string, strict = false): Promise<JsonValue | undefined> {
     const m = CAS_REF.exec(ref)
     if (m === null) return undefined
     const node = await this.#options.cas.get(m[1]!, 'any')
-    if (node === null) return undefined
+    if (node === null) {
+      if (strict) throw new MissingDependencyError(m[1]!, 'cas')
+      return undefined
+    }
     try { return JSON.parse(new TextDecoder().decode(node.bytes)) as JsonValue } catch { return undefined }
   }
 
@@ -268,6 +344,10 @@ export class DerivationTable implements DeriveHost {
    */
   async #execute(d: MachineDescriptor, request: DeriveRequest): Promise<{ output: JsonValue; reads: JsonValue }> {
     const res = await this.#invoke(d, 'derive', null, { inputs: request.inputs, context: request.context, emulator: d.emulator })
+    if (!res.ok && !(this.#options.isDeterministicCode?.(res.code) ?? false)) {
+      // Not the run's outcome but this device's: the fold waits and tries again
+      throw new FoldInterruptedError({ reason: 'host-fault', detail: `DERIVATION_RUN_FAILED:${res.code}${res.detail === undefined ? '' : `: ${res.detail}`}` })
+    }
     const v = res.ok ? res.value as { output?: JsonValue; reads?: JsonValue } | null : null
     if (v !== null && typeof v === 'object' && 'output' in v && v.output !== undefined && v.reads !== undefined) return { output: v.output, reads: v.reads }
     return { output: { rejected: res.ok ? 'derive:invalid_output' : res.code }, reads: { context: request.context } }

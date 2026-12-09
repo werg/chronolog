@@ -2,6 +2,7 @@ import { utf8 } from '@chronolog/canonical'
 import type { CasPartition, ContentAddressedStore } from '@chronolog/records'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import { MACHINE_BUILTIN_ID } from './machine-bridge.js'
+import { MissingDependencyError } from './sandbox-errors.js'
 
 /**
  * `riscv-linux-v1`: a machine command as a derivation.
@@ -68,6 +69,6 @@ export async function putMachineDescriptor(cas: ContentAddressedStore, d: Machin
 
 export async function readMachineDescriptor(cas: ContentAddressedStore, ref: string, partition: CasPartition | 'any' = 'any'): Promise<MachineDescriptor> {
   const node = await cas.get(refHash(ref, 'REF'), partition)
-  if (node === null) throw new Error(`MACHINE_DESCRIPTOR_MISSING:${ref}`)
+  if (node === null) throw new MissingDependencyError(refHash(ref, 'REF'), 'cas')
   return validateMachineDescriptor(JSON.parse(new TextDecoder().decode(node.bytes)))
 }

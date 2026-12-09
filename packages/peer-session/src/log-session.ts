@@ -151,7 +151,7 @@ import {
 import { readDelegationImport } from './delegation-import.js'
 import { evaluateNotificationRules } from './notification-rules.js'
 import { LogAuthorityView, authorityAllows, authorityGenesisAtEpoch, authorityViewEntries } from './log-authority-view.js'
-import { bindingDerivations, ModulePrograms, type ModuleProgram } from './log-programs.js'
+import { bindingDerivations, isDeterministicSandboxCode, ModulePrograms, type ModuleProgram } from './log-programs.js'
 import { LogSessionStore } from './log-session-store.js'
 import type { ReducerSandbox } from '@chronolog/materializer'
 import { DerivationClaimIndex, DerivationTable, type DerivationAnswer, type DerivePolicy } from '@chronolog/materializer/derivation-table'
@@ -6004,6 +6004,12 @@ export interface FoldedCommand {
   readonly parts: SettledCommand['parts']
 }
 
+/** Claims a session found contradicted (`LogSession.derivationEvidence`). */
+export type DerivationEvidence =
+  | { readonly kind: 'dispute'; readonly domain: string; readonly topic: string; readonly drvHash: string; readonly outputs: readonly { readonly outputRoot: string; readonly readsRoot: string; readonly signers: readonly string[] }[] }
+  | { readonly kind: 'equivocation'; readonly domain: string; readonly topic: string; readonly drvHash: string; readonly signerHex: string; readonly readsRoot: string }
+  | { readonly kind: 'overturn'; readonly domain: string; readonly topic: string; readonly drvHash: string; readonly claimedOutputRoot: string; readonly executedOutputRoot: string; readonly claimers: readonly string[] }
+
 export interface LogSessionOptions {
   readonly logId: string
   readonly identity: LogPrincipalIdentity
@@ -6326,6 +6332,15 @@ export class LogSession {
   readonly #derivationAnswers = new Map<string, DerivationAnswer>()
   /** While `authorCommand` attests a write: the derivations its fold asked for. */
   #derivationUses: Map<string, DerivationAnswer> | null = null
+  /** Each domain's derivation tables (one per granted binding). */
+  readonly #derivationTables = new Map<string, Set<DerivationTable>>()
+  /** What claims this session saw contradicted: disputes, equivocations, overturned answers. */
+  readonly #derivationEvidence: DerivationEvidence[] = []
+
+  /** Claims this session found contradicted (the evidence a challenge carries), oldest first. */
+  get derivationEvidence(): readonly DerivationEvidence[] {
+    return [...this.#derivationEvidence]
+  }
   readonly #invalidEntries: InvalidLogEntry[] = []
   readonly #settledHistory = new Map<string, SettledCommandRecord[]>() // domain -> ordered settled commands with exact links
   readonly #settledFactIds = new Map<string, Set<string>>() // domain -> O(1) settled factId set
@@ -6371,16 +6386,25 @@ export class LogSession {
         const descriptors = bindingDerivations(binding)
         if (descriptors === null) return undefined
         const claims = this.#derivationClaims!
-        return new DerivationTable({
+        const evidence = (e: DerivationEvidence) => { this.#derivationEvidence.push(e) }
+        const table = new DerivationTable({
           cas: modules.cas,
           sandbox: modules.sandbox,
           allowed: new Set(descriptors),
           policy: modules.derive?.policy ?? { mode: 'execute' },
           claims: drvHash => claims.claims(drvHash),
           logId: options.logId,
+          isDeterministicCode: isDeterministicSandboxCode,
           onAnswer: a => { this.#derivationAnswers.set(a.keys.execKey, a) },
           onUse: a => { this.#derivationUses?.set(a.keys.execKey, a) },
+          onDispute: d => evidence({ kind: 'dispute', domain: binding.domain, topic: binding.topic, drvHash: d.drvHash, outputs: d.outputs }),
+          onEquivocation: (signerHex, drvHash, readsRoot) => evidence({ kind: 'equivocation', domain: binding.domain, topic: binding.topic, drvHash, signerHex, readsRoot }),
+          onOverturn: o => evidence({ kind: 'overturn', domain: binding.domain, topic: binding.topic, drvHash: o.drvHash, claimedOutputRoot: o.claimedOutputRoot, executedOutputRoot: o.executedOutputRoot, claimers: o.claimers }),
         })
+        let tables = this.#derivationTables.get(binding.domain)
+        if (tables === undefined) this.#derivationTables.set(binding.domain, tables = new Set())
+        tables.add(table)
+        return table
       },
     })
     this.#localAxes = {
@@ -6773,9 +6797,22 @@ export class LogSession {
    */
   async queryFinal(domain: string, topic: string, input: unknown): Promise<
     | { readonly kind: 'final'; readonly value: unknown; readonly binding: BindRegister; readonly cut: FinalCut }
-    | { readonly kind: 'pending'; readonly reason: 'not-folded' | 'prefix-incomplete' | 'topic-not-bound' }
+    | { readonly kind: 'pending'; readonly reason: 'not-folded' | 'prefix-incomplete' | 'topic-not-bound' | 'unverified-claims' }
   > {
     return this.#withDomainLock(domain, async () => {
+      // A final read is what leaves the replica (effects are released from it): nothing in it may
+      // rest on a claim this replica has not run. Run them; a contradicted one is folded again.
+      let overturned = false
+      for (const table of this.#derivationTables.get(domain) ?? []) {
+        if (!table.hasClaimed) continue
+        // A replica that cannot run them cannot release on their strength
+        if (!table.executes) return { kind: 'pending', reason: 'unverified-claims' } as const
+        if ((await table.verifyClaimed()).overturned.length > 0) overturned = true
+      }
+      if (overturned) {
+        this.#settledEngines.delete(domain)
+        await this.#rebuildDomainEngineNow(domain)
+      }
       let base = this.#settledEngines.get(domain)
       if (base === undefined) {
         if (!this.#domainSpecs.has(domain) || (this.#settledHistory.get(domain)?.length ?? 0) > 0) return { kind: 'pending', reason: 'not-folded' } as const
