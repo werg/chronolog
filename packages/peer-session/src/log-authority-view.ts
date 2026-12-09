@@ -36,6 +36,14 @@ export interface AuthorityAt {
 const CHECKPOINT_EVERY = 32
 const AGENT_ACCOUNT = /^agent:./u
 
+/**
+ * Whether `evaluation` derives `can(principalHex, action, resource)`: a membership test, where
+ * `queryCan` would also search out a provenance proof nobody reads.
+ */
+export function authorityAllows(evaluation: ReferenceResult, principalHex: string, action: string, resource: string): boolean {
+  return evaluation.contains('can', [vString(principalHex), vString(action), vString(resource)])
+}
+
 export class LogAuthorityView {
   readonly #genesisAt: (epoch: number) => AuthorityGenesis
   readonly #logId: string
@@ -146,9 +154,7 @@ export class LogAuthorityView {
   /** Whether `principalHex` may `action` on `resource` (a topic, or the log itself) at `height`. */
   can(principalHex: string, action: string, resource: string, height: number): boolean {
     const { evaluation } = this.at(height)
-    const p = vString(principalHex)
-    const a = vString(action)
-    return evaluation.queryCan(p, a, vString(resource)).allowed || evaluation.queryCan(p, a, vString(this.#logId)).allowed
+    return authorityAllows(evaluation, principalHex, action, resource) || authorityAllows(evaluation, principalHex, action, this.#logId)
   }
 
   readonly #grants = new Map<AuthorityRegisters, Readonly<Record<string, readonly string[]>>>()
@@ -162,13 +168,12 @@ export class LogAuthorityView {
     const at = this.at(height)
     let out = this.#grants.get(at.registers)
     if (out !== undefined) return out
-    const log = vString(this.#logId)
     const table: Record<string, string[]> = {}
     const principals = authorityPrincipals(at.registers)
     for (const p of [...principals].sort()) {
       const caps: string[] = []
       for (const action of LOG_AUTHORITY_ACTIONS) {
-        if (at.evaluation.queryCan(vString(p), vString(action), log).allowed) caps.push(action, ...(LOG_CAPABILITY_WORDS[action] ?? []))
+        if (authorityAllows(at.evaluation, p, action, this.#logId)) caps.push(action, ...(LOG_CAPABILITY_WORDS[action] ?? []))
       }
       // A member's device signed in as an agent account (`agent:…`, issued by a trusted issuer)
       // is an agent: programs keep people's decisions from agents (`ctx.can('agent')`)

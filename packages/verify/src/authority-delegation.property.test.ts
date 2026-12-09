@@ -8,6 +8,8 @@ import {
   createLog,
   createLogIdentity,
   delegatedRole,
+  delegationGrantKey,
+  delegationViewChanges,
   delegationViewEntries,
   effectiveRole,
   evaluateAuthority,
@@ -50,6 +52,8 @@ const listing = (k: number): DelegationGrant[] => [
   ...keyed.flatMap((d, i) => ((k * 7 + i * 3) % 5 === 4 ? [] : [{ deviceHex: d.publicKeyHex, role: DELEGABLE[(k * 7 + i * 3) % 5]! }])),
   ...ACCOUNTS.flatMap((accountId, i) => (k > 0 && (k + i) % 3 === 0 ? [] : [{ accountId, role: DELEGABLE[(k + 2 * i) % 4]! }])),
 ]
+
+const grantMap = (grants: readonly DelegationGrant[]): Map<string, DelegationGrant> => new Map(grants.map(g => [delegationGrantKey(g), g]))
 
 let homeGenesis: DomainLogGenesis
 const cuts: { readonly view: PublishedExportView; readonly grants: DelegationGrant[] }[] = []
@@ -116,7 +120,9 @@ describe('delegation (Layer 3)', () => {
       const relay = (k: number, declare: boolean): AuthorityAssertion => ({
         relation: 'import', alias: 'home', sourceLogId: homeGenesis.logId, viewName: 'delegation',
         ...(declare ? { sourceGenesis: homeGenesis as unknown as SourceGenesis } : {}),
-        statement: cuts[k]!.view.statement, grants: cuts[k]!.grants,
+        statement: cuts[k]!.view.statement,
+        // What changed since the cut the page holds (everything, the first time)
+        grants: delegationViewChanges(declare ? null : regs.imports.get('home')?.cut ?? regs.imports.get('home')?.grants ?? null, grantMap(cuts[k]!.grants)),
       })
 
       // The page (requiring approval, or not) imports cut 0, delegates to it and sets its default join role

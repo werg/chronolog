@@ -255,7 +255,7 @@ describe('sequencer takeover', () => {
     await b.beginAdoption({ genesis: source, takeovers: [current], request: adopt(logId, 'begin', admins[0]!) })
 
     // A forged record is caught by the root it must rebuild
-    const forged = later.records.map(r => (r.key === 'auth' ? { key: r.key, value: new TextEncoder().encode(new TextDecoder().decode(r.value).replace(/"reader"/u, '"admin"')) } : r))
+    const forged = later.records.map(r => (r.key.startsWith('ar/m/roles/') ? { key: r.key, value: new TextEncoder().encode(new TextDecoder().decode(r.value).replace(/"reader"/u, '"admin"')) } : r))
     expect(forged).not.toEqual(later.records)
     await stage(a, b, logId, admins[0]!, forged, later.last.roots)
     await expect(b.completeAdoption(logId, { roots: later.last.roots, notices: [] }, adopt(logId, 'complete', admins[0]!))).rejects.toThrow(/ADOPT_AUTHORITY_MISMATCH/u)

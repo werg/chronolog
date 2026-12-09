@@ -796,6 +796,24 @@ export class ReferenceResult {
     return this.relations.get(relation)?.has(tuple) ?? false
   }
 
+  /**
+   * The tuples of `relation` this result holds and `previous` does not (`added`), and the reverse
+   * (`removed`), each in canonical order. Two snapshots of an incremental evaluation share the set
+   * of a relation that did not change: then nothing is compared. Otherwise it costs one membership
+   * probe per tuple of each side.
+   */
+  relationChanges(relation: string, previous: ReferenceResult): { readonly added: DatalogTuple[]; readonly removed: DatalogTuple[] } {
+    const now = this.relations.get(relation)
+    const before = previous.relations.get(relation)
+    if (now === before) return { added: [], removed: [] }
+    const diff = (from: TupleSet | undefined, against: TupleSet | undefined): DatalogTuple[] => {
+      const out: [string, DatalogTuple][] = []
+      for (const [key, tuple] of from?.keyedEntries() ?? []) if (against?.hasKey(key) !== true) out.push([key, tuple])
+      return sortEntries(out).map(e => e[1])
+    }
+    return { added: diff(now, before), removed: diff(before, now) }
+  }
+
   /** Returns all relation names with at least one tuple. */
   relationNames(): readonly string[] {
     return Array.from(this.relations.keys()).sort()

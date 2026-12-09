@@ -30,7 +30,7 @@ import {
   verifyStatementSignature,
 } from '@chronolog/kernel'
 import type { DomainSettlementStatement, FactPart, SignedFact } from '@chronolog/kernel'
-import { prollyTreeRoot } from '@chronolog/prolly'
+import { ProllyMemoryTree, prollyTreeRoot } from '@chronolog/prolly'
 
 export const AUTHORITY_DOMAIN = 'authority' as const
 
@@ -261,10 +261,13 @@ export type AuthorityAssertion =
       /** The source log's sequencer takeovers since the import's sequencer, oldest first. */
       readonly takeovers?: readonly SequencerTakeover[]
       /**
-       * The whole cut of a `chronolog-delegation-view/v1` view (`delegationViewEntries`): its root
-       * must be the cut's view root. An import a `delegate` rule names advances only with them.
+       * What changed in a `chronolog-delegation-view/v1` view since the cut the import holds (since
+       * an empty view when it holds none, or is declared afresh): applied to the held grants they
+       * must give the cut's view root. `partial` stages them for the same cut, to be completed by a
+       * later fact (a large first import spans several). An import a `delegate` rule names
+       * advances only with them.
        */
-      readonly grants?: readonly DelegationGrant[]
+      readonly grants?: DelegationViewChanges
     }
   /**
    * Let the current cut of import `alias` (a delegation view, imported with its grants) give roles
@@ -784,7 +787,7 @@ function assertionToPart(a: AuthorityAssertion): FactPart {
           a.sourceGenesis === undefined ? '' : bytesToHex(encodeKernelCbor(a.sourceGenesis)),
           bytesToHex(encodeKernelCbor(a.statement)),
           a.takeovers === undefined || a.takeovers.length === 0 ? '' : bytesToHex(encodeKernelCbor(a.takeovers)),
-          ...(a.grants !== undefined ? [bytesToHex(encodeKernelCbor(canonicalGrants(a.grants).map(grantToCbor)))] : []),
+          ...(a.grants !== undefined ? [bytesToHex(encodeKernelCbor(changesToCbor(canonicalChanges(a.grants))))] : []),
         ],
       }
     case 'delegate':
@@ -976,7 +979,7 @@ export function partToAssertion(part: FactPart): AuthorityAssertion | null {
         const sourceGenesis = t[3] === '' ? undefined : (decodeKernelCbor(hexToBytes(t[3])) as SourceGenesis)
         const takeovers = t[5] === '' ? undefined : (decodeKernelCbor(hexToBytes(t[5])) as SequencerTakeover[])
         if (takeovers !== undefined && !Array.isArray(takeovers)) return null
-        const grants = t.length === 7 ? grantsFromCbor(decodeKernelCbor(hexToBytes(t[6] as string))) : undefined
+        const grants = t.length === 7 ? changesFromCbor(decodeKernelCbor(hexToBytes(t[6] as string))) : undefined
         if (grants === null) return null
         return {
           relation: 'import',
@@ -1229,10 +1232,19 @@ export interface ImportRegister {
   readonly height: number
   readonly statementHash: string
   readonly root: string
-  /** A delegation view's grants at the cut, by device (imported with its `grants`). */
+  /** A delegation view's grants that hold, by view key (imported with its `grants`): the cut's, less those lapsed. */
   readonly grants?: ReadonlyMap<string, DelegationGrant>
+  /** The cut's whole grants once some lapsed (else `grants` is the cut): the next import's changes apply to it. */
+  readonly cut?: ReadonlyMap<string, DelegationGrant>
+  /** The earliest `expiresAtMs` of `grants` (none: no grant expires), so a fact that lapses none looks at none. */
+  readonly nextExpiryMs?: number
   /** The cut statement's source time, for a delegation's `maxStalenessMs` (with `grants`). */
   readonly cutTimeMs?: number
+  /**
+   * Changes `author` staged by `partial` imports of the cut `statementHash` (a removal is `null`).
+   * Another author's staging, or another cut's, replaces them: one relayer cannot spoil another's.
+   */
+  readonly staged?: { readonly statementHash: string; readonly author: string; readonly changes: ReadonlyMap<string, DelegationGrant | null> }
 }
 
 // ---------------------------------------------------------------------------
@@ -1248,13 +1260,14 @@ const isDelegableRole = (v: unknown): v is DelegableRole => isRole(v) && v !== '
  * listing who holds a role. An entry is keyed `account:<accountId>` (an account: its devices that
  * joined the target with the host's sign-in attestation for it) or by a device public key in
  * lowercase hex (a device keeping one key across logs: a native app, an agent); its value is the
- * canonical CBOR map `{ role, expiresAtMs? }`. `delegationViewEntries` builds them; a target imports
- * a whole cut (`import` with `grants`) and recomputes its root, so its roles never rest on anything
- * but the source sequencer's signature.
+ * canonical CBOR map `{ role, expiresAtMs? }`. `delegationViewEntries` builds them. A target imports
+ * what changed since the cut it holds (`import` with `grants`, `delegationViewChanges`) and keeps
+ * the view's prolly tree, so it recomputes the new root in O(changed) and its roles never rest on
+ * anything but the source sequencer's signature.
  */
 export const DELEGATION_VIEW_FORMAT = 'chronolog-delegation-view/v1' as const
-/** Entries one delegation view holds at most (the whole cut travels in the importing fact). */
-export const MAX_DELEGATION_GRANTS = 256
+/** Entries one delegation view holds at most, and changes one import stages at most: a memory bound. */
+export const MAX_DELEGATION_GRANTS = 100_000
 /** Delegations (`delegate` rules) a log keeps at most. */
 export const MAX_DELEGATIONS = 16
 const ACCOUNT_KEY = 'account:'
@@ -1308,30 +1321,133 @@ function canonicalGrants(grants: readonly DelegationGrant[]): DelegationGrant[] 
 // In a fact a device key travels as bytes (half the size of its hex), an account as `account:<id>`
 const grantToCbor = (g: DelegationGrant): unknown[] => [g.deviceHex !== undefined ? hexToBytes(g.deviceHex) : delegationGrantKey(g), g.role, g.expiresAtMs ?? null]
 
-function grantsFromCbor(raw: unknown): DelegationGrant[] | null {
-  if (!Array.isArray(raw) || raw.length > MAX_DELEGATION_GRANTS) return null
-  const out: DelegationGrant[] = []
-  let last: string | null = null
-  for (const item of raw as unknown[]) {
+/**
+ * What changed in a delegation view between two cuts: the grants `set` (added or changed) and the
+ * keys `removed`, each sorted and distinct, none in both. `partial` marks changes a later import
+ * of the same cut completes.
+ */
+export interface DelegationViewChanges {
+  readonly set: readonly DelegationGrant[]
+  readonly removed: readonly string[]
+  readonly partial?: true
+}
+
+const validGrantKey = (key: unknown): key is string =>
+  typeof key === 'string' && validGrant(grantOf(key, 'reader', undefined))
+
+/** `changes` sorted by key and checked (see `DelegationViewChanges`). Throws otherwise. */
+function canonicalChanges(changes: DelegationViewChanges): DelegationViewChanges {
+  if (typeof changes !== 'object' || changes === null || !Array.isArray(changes.set) || !Array.isArray(changes.removed)) {
+    throw new Error('AUTHORITY_MALFORMED: delegation view changes are { set, removed }')
+  }
+  if (changes.set.length + changes.removed.length > MAX_DELEGATION_GRANTS) throw new Error(`AUTHORITY_MALFORMED: an import changes at most ${MAX_DELEGATION_GRANTS} entries`)
+  const set = canonicalGrants(changes.set)
+  const removed: string[] = [...(changes.removed as readonly string[])].sort()
+  const setKeys = new Set(set.map(delegationGrantKey))
+  removed.forEach((key, i) => {
+    if (!validGrantKey(key)) throw new Error('AUTHORITY_MALFORMED: a removed delegation key names an account or an ML-DSA-65 device key')
+    if ((i > 0 && removed[i - 1] === key) || setKeys.has(key)) throw new Error('AUTHORITY_MALFORMED: a delegation view change names each key once')
+  })
+  return { set, removed, ...(changes.partial === true ? { partial: true as const } : {}) }
+}
+
+// In a fact a device key travels as bytes (half the size of its hex), an account as `account:<id>`
+const keyToCbor = (key: string): Uint8Array | string => (key.startsWith(ACCOUNT_KEY) ? key : hexToBytes(key))
+const keyFromCbor = (raw: unknown): string | null =>
+  raw instanceof Uint8Array ? bytesToHex(raw) : typeof raw === 'string' && raw.startsWith(ACCOUNT_KEY) ? raw : null
+
+const changesToCbor = (c: DelegationViewChanges): unknown[] => [c.set.map(grantToCbor), c.removed.map(keyToCbor), c.partial === true]
+
+function changesFromCbor(raw: unknown): DelegationViewChanges | null {
+  if (!Array.isArray(raw) || raw.length !== 3 || !Array.isArray(raw[0]) || !Array.isArray(raw[1]) || typeof raw[2] !== 'boolean') return null
+  if ((raw[0] as unknown[]).length + (raw[1] as unknown[]).length > MAX_DELEGATION_GRANTS) return null
+  const set: DelegationGrant[] = []
+  for (const item of raw[0] as unknown[]) {
     if (!Array.isArray(item) || item.length !== 3) return null
     const [rawKey, role, expiresAtMs] = item as [unknown, unknown, unknown]
-    const key = rawKey instanceof Uint8Array ? bytesToHex(rawKey) : typeof rawKey === 'string' && rawKey.startsWith(ACCOUNT_KEY) ? rawKey : null
+    const key = keyFromCbor(rawKey)
     if (key === null || !isDelegableRole(role) || !(expiresAtMs === null || isInt(expiresAtMs))) return null
-    const g = grantOf(key, role, expiresAtMs ?? undefined)
-    // Canonical: valid and strictly ascending by key
-    if (!validGrant(g) || (last !== null && last >= key)) return null
-    last = key
-    out.push(g)
+    set.push(grantOf(key, role, expiresAtMs ?? undefined))
   }
-  return out
+  const removed: string[] = []
+  for (const rawKey of raw[1] as unknown[]) {
+    const key = keyFromCbor(rawKey)
+    if (key === null) return null
+    removed.push(key)
+  }
+  const changes: DelegationViewChanges = { set, removed, ...(raw[2] === true ? { partial: true as const } : {}) }
+  // Canonical: exactly what `canonicalChanges` gives back
+  try {
+    const c = canonicalChanges(changes)
+    if (c.set.some((g, i) => delegationGrantKey(g) !== delegationGrantKey(set[i]!)) || c.removed.some((k, i) => k !== removed[i])) return null
+  } catch {
+    return null
+  }
+  return changes
+}
+
+/**
+ * The changes that take a delegation view from the grants `from` (null: an empty view) to `to`
+ * (`importExportedView` sends them; `parseDelegationViewEntries` reads either side).
+ */
+export function delegationViewChanges(from: ReadonlyMap<string, DelegationGrant> | null, to: ReadonlyMap<string, DelegationGrant>): DelegationViewChanges {
+  const set: DelegationGrant[] = []
+  const removed: string[] = []
+  for (const [key, g] of to) {
+    const was = from?.get(key)
+    if (was === undefined || was.role !== g.role || was.expiresAtMs !== g.expiresAtMs) set.push(g)
+  }
+  for (const key of from?.keys() ?? []) if (!to.has(key)) removed.push(key)
+  return canonicalChanges({ set, removed })
+}
+
+const grantValue = (g: DelegationGrant): Uint8Array =>
+  encodeKernelCbor({ role: g.role, ...(g.expiresAtMs !== undefined ? { expiresAtMs: g.expiresAtMs } : {}) })
+
+// The prolly tree of each held cut, built once: an import's changes mutate it to the next cut's root
+const VIEW_TREES = new WeakMap<ReadonlyMap<string, DelegationGrant>, { readonly viewName: string; readonly tree: ProllyMemoryTree }>()
+const NO_GRANTS: ReadonlyMap<string, DelegationGrant> = new Map()
+
+function viewTree(viewName: string, grants: ReadonlyMap<string, DelegationGrant>): ProllyMemoryTree {
+  const held = VIEW_TREES.get(grants)
+  if (held !== undefined && held.viewName === viewName) return held.tree
+  const tree = ProllyMemoryTree.build([...grants].map(([key, g]) => ({ key: utf8(key), value: grantValue(g) })), { keyMode: 'order-keyed', domain: `export:${viewName}` })
+  VIEW_TREES.set(grants, { viewName, tree })
+  return tree
+}
+
+/**
+ * Apply `changes` to the grants `base` of a view: the new grants, if they are the view whose root
+ * is `root`, else null. Hashing is O(changes) against the held tree of `base`.
+ */
+function applyViewChanges(
+  viewName: string,
+  base: ReadonlyMap<string, DelegationGrant>,
+  changes: ReadonlyMap<string, DelegationGrant | null>,
+  root: string,
+): Map<string, DelegationGrant> | null {
+  const tree = viewTree(viewName, base).mutate([...changes].map(([key, g]) =>
+    g === null ? { type: 'delete' as const, key: utf8(key) } : { type: 'set' as const, key: utf8(key), value: grantValue(g) }))
+  if (tree.root !== root) return null
+  const grants = new Map(base)
+  for (const [key, g] of changes) {
+    if (g === null) grants.delete(key)
+    else grants.set(key, g)
+  }
+  VIEW_TREES.set(grants, { viewName, tree })
+  return grants
+}
+
+/** The earliest expiry of `grants` (undefined: none expires). */
+function nextExpiry(grants: Iterable<DelegationGrant>): number | undefined {
+  let min: number | undefined
+  for (const g of grants) if (g.expiresAtMs !== undefined && (min === undefined || g.expiresAtMs < min)) min = g.expiresAtMs
+  return min
 }
 
 /** The entries of a `chronolog-delegation-view/v1` view, for `publishExportedView` (with `keyMode: 'order-keyed'`). */
 export function delegationViewEntries(grants: readonly DelegationGrant[]): [string, Uint8Array][] {
-  return canonicalGrants(grants).map(g => [
-    delegationGrantKey(g),
-    encodeKernelCbor({ role: g.role, ...(g.expiresAtMs !== undefined ? { expiresAtMs: g.expiresAtMs } : {}) }),
-  ])
+  return canonicalGrants(grants).map(g => [delegationGrantKey(g), grantValue(g)])
 }
 
 /** The view root a delegation view of `grants` published as `viewName` has. */
@@ -1339,27 +1455,26 @@ export function delegationViewRoot(viewName: string, grants: readonly Delegation
   return prollyTreeRoot(delegationViewEntries(grants).map(([k, v]) => ({ key: utf8(k), value: v })), { keyMode: 'order-keyed', domain: `export:${viewName}` })
 }
 
+/** The grant one delegation view entry holds; throws when it is not one (its value encoded canonically included). */
+export function parseDelegationViewEntry(key: Uint8Array | string, value: Uint8Array): DelegationGrant {
+  const k = typeof key === 'string' ? key : new TextDecoder().decode(key)
+  let v: unknown
+  try {
+    v = decodeKernelCbor(value)
+  } catch {
+    throw new Error(`DELEGATION_VIEW_INVALID: the value for ${k.slice(0, 24)} is not CBOR`)
+  }
+  const r = (v ?? {}) as { role?: unknown; expiresAtMs?: unknown }
+  const g = grantOf(k, r.role as DelegableRole, r.expiresAtMs as number | undefined)
+  if (!validGrant(g)) throw new Error(`DELEGATION_VIEW_INVALID: ${k.slice(0, 24)} is not a delegation grant`)
+  // The value must be the canonical encoding, or the root a target recomputes would differ
+  if (bytesToHex(grantValue(g)) !== bytesToHex(value)) throw new Error(`DELEGATION_VIEW_INVALID: the value for ${k.slice(0, 24)} is not canonical`)
+  return g
+}
+
 /** The grants of a delegation view's entries (as an exported view's cut lists them); throws when they are not one. */
 export function parseDelegationViewEntries(entries: Iterable<{ readonly key: Uint8Array | string; readonly value: Uint8Array }>): DelegationGrant[] {
-  const list = [...entries].map(({ key, value }) => ({ key: typeof key === 'string' ? key : new TextDecoder().decode(key), value }))
-  const grants: DelegationGrant[] = []
-  for (const { key, value } of list) {
-    let v: unknown
-    try {
-      v = decodeKernelCbor(value)
-    } catch {
-      throw new Error(`DELEGATION_VIEW_INVALID: the value for ${key.slice(0, 24)} is not CBOR`)
-    }
-    const r = (v ?? {}) as { role?: unknown; expiresAtMs?: unknown }
-    grants.push(grantOf(key, r.role as DelegableRole, r.expiresAtMs as number | undefined))
-  }
-  const canonical = canonicalGrants(grants)
-  // Values must be the canonical encoding, or the root a target recomputes would differ
-  const encoded = new Map(delegationViewEntries(canonical))
-  for (const { key, value } of list) {
-    if (bytesToHex(encoded.get(key)!) !== bytesToHex(value)) throw new Error(`DELEGATION_VIEW_INVALID: the value for ${key.slice(0, 24)} is not canonical`)
-  }
-  return canonical
+  return canonicalGrants([...entries].map(e => parseDelegationViewEntry(e.key, e.value)))
 }
 
 /** The account a device signed in as on this log (an attested join, or a join a delegation let in). */
@@ -1446,8 +1561,13 @@ function lapsedImports(regs: AuthorityRegistersRecord, nowMs: number): [string, 
     const imp = regs.imports.get(alias)
     if (imp?.grants === undefined || imp.grants.size === 0) continue
     const stale = d.maxStalenessMs !== undefined && nowMs - (imp.cutTimeMs ?? 0) > d.maxStalenessMs
+    // Nothing expires before the earliest expiry: a fact looks at no grant until then
+    if (!stale && (imp.nextExpiryMs === undefined || nowMs <= imp.nextExpiryMs)) continue
     const kept = stale ? [] : [...imp.grants].filter(([, g]) => g.expiresAtMs === undefined || nowMs <= g.expiresAtMs)
-    if (kept.length !== imp.grants.size) out.push([alias, { ...imp, grants: new Map(kept) }])
+    if (kept.length === imp.grants.size) continue
+    const { nextExpiryMs: _, ...rest } = imp
+    const later = nextExpiry(kept.map(([, g]) => g))
+    out.push([alias, { ...rest, grants: new Map(kept), cut: imp.cut ?? imp.grants, ...(later !== undefined ? { nextExpiryMs: later } : {}) }])
   }
   return out
 }
@@ -2763,17 +2883,7 @@ export function applyAuthorityFact(
           if (!has(relay ? 'read' : 'bind')) {
             return reject('AUTHORITY_UNAUTHORIZED', relay ? 'relaying an import cut needs read' : 'declaring an import needs bind')
           }
-          let grants: DelegationGrant[] | undefined
-          if (a.grants !== undefined) {
-            // The whole cut, checked against the root the source sequencer signed
-            try {
-              grants = canonicalGrants(a.grants)
-              if (delegationViewRoot(a.viewName, grants) !== cut.root) return reject('AUTHORITY_MALFORMED', `the grants of import ${a.alias} are not the delegation view the cut commits to`)
-            } catch (err) {
-              return reject('AUTHORITY_MALFORMED', String(err instanceof Error ? err.message : err))
-            }
-          }
-          next.imports.set(a.alias, {
+          const register: ImportRegister = {
             sourceLogId: a.sourceLogId,
             viewName: a.viewName,
             sequencerHex: followed.chain.sequencerHex,
@@ -2782,8 +2892,35 @@ export function applyAuthorityFact(
             height: cut.height,
             statementHash: cut.statementHash,
             root: cut.root,
-            ...(grants !== undefined ? { grants: new Map(grants.map(g => [delegationGrantKey(g), g])), cutTimeMs: a.statement.time } : {}),
-          })
+          }
+          if (a.grants === undefined) {
+            next.imports.set(a.alias, register)
+            break
+          }
+          let changes: DelegationViewChanges
+          try {
+            changes = canonicalChanges(a.grants)
+          } catch (err) {
+            return reject('AUTHORITY_MALFORMED', String(err instanceof Error ? err.message : err))
+          }
+          // Changes this author staged for this same cut come first; any other staging is dropped
+          const held = relay ? declared : undefined
+          const own = held?.staged !== undefined && held.staged.statementHash === cut.statementHash && held.staged.author === author
+          const staged = new Map(own ? held.staged.changes : [])
+          for (const g of changes.set) staged.set(delegationGrantKey(g), g)
+          for (const key of changes.removed) staged.set(key, null)
+          if (staged.size > MAX_DELEGATION_GRANTS) return reject('AUTHORITY_MALFORMED', `an import stages at most ${MAX_DELEGATION_GRANTS} changes`)
+          if (changes.partial === true) {
+            // Nothing holds until the cut is complete: the import keeps the cut it has (a new one holds none yet)
+            next.imports.set(a.alias, { ...(held ?? register), staged: { statementHash: cut.statementHash, author, changes: staged } })
+            break
+          }
+          // The held cut and the changes must give the root the source sequencer signed
+          const grants = applyViewChanges(a.viewName, held?.cut ?? held?.grants ?? NO_GRANTS, staged, cut.root)
+          if (grants === null) return reject('AUTHORITY_MALFORMED', `the changes of import ${a.alias} do not give the delegation view the cut commits to`)
+          if (grants.size > MAX_DELEGATION_GRANTS) return reject('AUTHORITY_MALFORMED', `a delegation view holds at most ${MAX_DELEGATION_GRANTS} entries`)
+          const expiry = nextExpiry(grants.values())
+          next.imports.set(a.alias, { ...register, grants, cutTimeMs: a.statement.time, ...(expiry !== undefined ? { nextExpiryMs: expiry } : {}) })
           break
         }
         case 'delegate': {

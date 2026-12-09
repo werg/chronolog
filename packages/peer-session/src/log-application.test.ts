@@ -1,8 +1,9 @@
 import { seedStandardModules } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { createSqliteCasDriver } from 'chronolog-db'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { isQuorumRequired, LogApplicationSession, type QuorumRequiredError } from './log-application.js'
+import type { DelegationGrant } from './datalog-authority.js'
 import { LOG_SERVICE_METHODS, LogService, LogSession, admitPrincipal, createLog, createLogIdentity, type LogServiceApi, type RelayedSignal } from './log-session.js'
 
 const rowsOf = async (app: LogApplicationSession) =>
@@ -1000,6 +1001,48 @@ describe('delegation from a Home log', () => {
     expect(onPage.isWriter()).toBe(false)
     for (const s of [home, page, onPage]) await s.close()
   }, 120_000)
+  it('follows a roster of thousands: read in pages, imported in parts, then only what changed', async () => {
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const person = createLogIdentity({ accountId: 'acct:ada' })
+    const domains = [{ domain: 'notes', label: 'public', isDefaultDomain: true, topics: ['notes'], order: 'arrival' as const }]
+    const homeGenesis = await createLog(host, { creator: person, domains })
+    const pageGenesis = await createLog(host, { creator: person, domains })
+    const open = (genesis: typeof homeGenesis) =>
+      LogApplicationSession.open({ genesis, identity: person, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+    const home = await open(homeGenesis)
+    const page = await open(pageGenesis)
+    await home.sync()
+    await page.sync()
+
+    // More accounts than one page of the view holds (MAX_EXPORTED_VIEW_READ), and device keys past one import fact
+    const roster: DelegationGrant[] = Array.from({ length: 5_000 }, (_, i) => ({ accountId: `acct:member-${i}`, role: i % 10 === 0 ? 'admin' : 'writer' }))
+    const devices = Array.from({ length: 300 }, () => createLogIdentity())
+    await home.publishDelegationView([...roster, ...devices.map(d => ({ deviceHex: d.publicKeyHex, role: 'reader' as const }))])
+    const reads = vi.spyOn(host, 'readExportedView')
+    const submit = vi.spyOn(host, 'submitAuthorityFact')
+    const imports = () => submit.mock.calls.filter(([, fact]) => fact.parts.some(part => part.kind === 'assertion' && part.relation === 'import')).length
+    expect(await page.importView({ alias: 'home', sourceHost: host, sourceLogId: homeGenesis.logId, viewName: 'delegation' })).toMatchObject({ grants: 5_300 })
+    expect(reads.mock.calls.length).toBeGreaterThan(1)
+    expect(imports()).toBeGreaterThan(1)
+    await page.setDelegation('home', 'admin')
+    expect(page.delegations()[0]!.grants).toHaveLength(5_300)
+
+    // A roster change publishes and imports only what changed
+    reads.mockClear()
+    submit.mockClear()
+    await home.publishDelegationView({ set: [{ accountId: 'acct:member-1', role: 'reader' }, { accountId: 'acct:newcomer', role: 'writer' }], removed: ['account:acct:member-2'] })
+    expect(await page.followDelegation('home', host)).toMatchObject({ grants: 5_300 })
+    expect(imports()).toBe(1)
+    const entries = await Promise.all(reads.mock.results.map(r => r.value as ReturnType<LogService['readExportedView']>))
+    expect(entries.flatMap(e => e.entries)).toHaveLength(3)
+    const grants = new Map(page.delegations()[0]!.grants.map(g => [g.accountId ?? g.deviceHex, g.role]))
+    expect(grants.get('acct:member-1')).toBe('reader')
+    expect(grants.get('acct:newcomer')).toBe('writer')
+    expect(grants.has('acct:member-2')).toBe(false)
+    submit.mockRestore()
+    reads.mockRestore()
+    for (const s of [home, page]) await s.close()
+  }, 300_000)
   it('with no default join role, a Home drop takes a signed-in account\'s role away entirely', async () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const person = createLogIdentity({ accountId: 'acct:ada' })

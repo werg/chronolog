@@ -35,6 +35,7 @@ import {
 import type { JetGrantInput, WasmJetInput } from '@chronolog/datalog'
 import {
   NegentropyReconciler,
+  encodeKernelCbor,
 } from '@chronolog/kernel'
 import type { DomainProgram, NegentropyItem } from '@chronolog/kernel'
 import {
@@ -51,9 +52,12 @@ import {
   createLog,
   evaluateAuthority,
   publishCheckpointClaim,
+  readDelegationImport,
   replayAuthority,
+  signHostRequest,
+  delegationViewEntries,
 } from '@chronolog/peer-session'
-import type { AuthorityAssertion, AuthorityGenesis } from '@chronolog/peer-session'
+import type { AuthorityAssertion, AuthorityGenesis, DelegationGrant, SourceGenesis } from '@chronolog/peer-session'
 import {
   buildProllyTree,
   diffProllyTreeHashes,
@@ -465,6 +469,112 @@ function checkAuthorityAdmissionScaling(): Record<string, number> {
   }
 }
 
+/**
+ * A page log following a Home's delegation view of `size` accounts: the first import (every grant,
+ * read in pages and sent in as many facts as it takes), then one roster change of 3 entries. The
+ * change must read, carry and hash O(changed): the service diffs the two cuts, the fact carries
+ * the 3 entries, and the authority mutates the view tree it keeps to the signed root.
+ */
+async function measureDelegationImport(size: number): Promise<{
+  readonly firstFacts: number
+  readonly firstMs: number
+  readonly changeReadEntries: number
+  readonly changeFactBytes: number
+  readonly changeHashes: number
+  readonly changeMs: number
+}> {
+  const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+  const homeOwner = createLogIdentity({ accountId: 'acct:home' })
+  const domains = [{ domain: 'notes', label: 'public', isDefaultDomain: true, topics: ['notes'], order: 'arrival' as const }]
+  const home = await createLog(host, { creator: homeOwner, domains })
+  const publish = (body: { entries: [string, Uint8Array][] } | { changes: { set: [string, Uint8Array][]; removed: string[] } }) =>
+    host.publishExportedView(home.logId, signHostRequest({
+      action: 'publish_export', logId: home.logId, issuedAtMs: Date.now(), signer: homeOwner,
+      body: { domain: 'notes', viewName: 'delegation', keyMode: 'order-keyed' as const, ...body },
+    }))
+  const roster: DelegationGrant[] = Array.from({ length: size }, (_, i) => ({ accountId: `acct:member-${i}`, role: i % 10 === 0 ? 'admin' : 'writer' }))
+  await publish({ entries: delegationViewEntries(roster) })
+
+  const owner = createLogIdentity({ accountId: 'acct:owner' })
+  const logId = bytesToHex(sha256Sync(utf8(`bench:delegation-import:${size}`)))
+  const genesis: AuthorityGenesis = {
+    logId, creatorPublicKeyHex: owner.publicKeyHex, creatorAccountId: 'acct:owner',
+    admissionPreset: 'attestedAdmission', trustedIssuers: [], defaultSelfAdmitRole: 'writer', openRoles: [], maxAttestationSkewMs: 300_000,
+  }
+  let regs = AuthorityRegisters.initial(genesis)
+  let t = 1_000
+  const importAll = async (): Promise<{ readonly facts: number; readonly bytes: number; readonly ms: number; readonly entries: number }> => {
+    const held = regs.imports.get('home')
+    const reads = { entries: 0 }
+    const source = {
+      readExportedView: async (...args: Parameters<LogService['readExportedView']>) => {
+        const page = await host.readExportedView(...args)
+        reads.entries += page.entries.length
+        return page
+      },
+    }
+    const { cut, facts } = await readDelegationImport(source, { sourceLogId: home.logId, viewName: 'delegation', ...(held !== undefined ? { held } : {}) })
+    let bytes = 0
+    let ms = 0
+    for (const [i, grants] of facts.entries()) {
+      t += 1
+      const fact = createAuthorityFact({
+        logId, author: owner, authorTimeMs: t,
+        assertions: [{
+          relation: 'import', alias: 'home', sourceLogId: home.logId, viewName: 'delegation',
+          ...(held === undefined && i === 0 ? { sourceGenesis: home as unknown as SourceGenesis } : {}),
+          statement: cut.statement, grants,
+        }],
+      })
+      bytes += encodeKernelCbor(fact).length
+      const start = performance.now()
+      const res = applyAuthorityFact(genesis, regs, evaluateAuthority(genesis, regs, t), fact, t)
+      ms += performance.now() - start
+      assert(res.ok, `delegation import at ${size} rejected: ${JSON.stringify(res)}`)
+      if (res.ok) regs = res.registers
+    }
+    return { facts: facts.length, bytes, ms, entries: reads.entries }
+  }
+  const first = await importAll()
+  assert(regs.imports.get('home')?.grants?.size === size, `the first import must hold all ${size} grants`)
+
+  await publish({ changes: {
+    set: delegationViewEntries([{ accountId: 'acct:member-1', role: 'reader' }, { accountId: 'acct:newcomer', role: 'writer' }]),
+    removed: ['account:acct:member-2'],
+  } })
+  resetPerfCounters()
+  const change = await importAll()
+  const hashes = perfCounters()['sha256Sync'] ?? 0
+  assert(regs.imports.get('home')?.grants?.size === size, `the change must leave ${size} grants`)
+  return { firstFacts: first.facts, firstMs: first.ms, changeReadEntries: change.entries, changeFactBytes: change.bytes, changeHashes: hashes, changeMs: change.ms }
+}
+
+async function checkDelegationImportScaling(): Promise<Record<string, number>> {
+  const at1k = await measureDelegationImport(1_000)
+  const at10k = await measureDelegationImport(10_000)
+  // Counters: a roster change reads 3 entries, rides in one small fact, and hashes O(changed log n)
+  assert(at10k.changeReadEntries === 3, `a 3-entry roster change read ${at10k.changeReadEntries} entries at 10k`)
+  // (A fact's signatures, key and the signed cut statement are ~17 KiB of it, whatever the roster)
+  assert(at10k.changeFactBytes <= at1k.changeFactBytes + 64 && at10k.changeFactBytes <= 24 * 1024, `a 3-entry roster change took ${at10k.changeFactBytes} bytes at 10k (${at1k.changeFactBytes} at 1k)`)
+  // (the service's diff and the authority's tree both: a whole rebuild would hash every one of the 10k entries)
+  assert(at10k.changeHashes <= at1k.changeHashes * 3, `a roster change hashed ${at10k.changeHashes} times at 10k vs ${at1k.changeHashes} at 1k: not O(changed)`)
+  assert(at10k.changeHashes <= 1_500, `a roster change hashed ${at10k.changeHashes} times at 10k (> 1,500)`)
+  // Wall time, generous: the whole roster's first import, and a change past it
+  assert(at10k.firstMs <= 20_000, `the first import of a 10k roster took ${Math.round(at10k.firstMs)} ms (> 20 s)`)
+  assert(at10k.changeMs <= 2_000, `a roster change at 10k took ${Math.round(at10k.changeMs)} ms (> 2 s)`)
+  return {
+    firstFacts10k: at10k.firstFacts,
+    firstMs10k: Math.round(at10k.firstMs),
+    changeReadEntries10k: at10k.changeReadEntries,
+    changeFactBytes1k: at1k.changeFactBytes,
+    changeFactBytes10k: at10k.changeFactBytes,
+    changeHashes1k: at1k.changeHashes,
+    changeHashes10k: at10k.changeHashes,
+    changeMs1k: Math.round(at1k.changeMs),
+    changeMs10k: Math.round(at10k.changeMs),
+  }
+}
+
 function checkNegentropyO1PrefixFingerprints(): Record<string, number> {
   const shared: NegentropyItem[] = Array.from({ length: 1990 }, (_, i) => ({
     timestamp: 1000 + i * 10,
@@ -770,6 +880,7 @@ const report = {
   prollyOlogNMutationAndDiff: await checkProllyOlogNMutationAndDiff(),
   datalogO1DeltaAndSemiNaiveJet: await checkDatalogO1DeltaAndSemiNaiveJet(),
   authorityAdmissionScaling: checkAuthorityAdmissionScaling(),
+  delegationImportScaling: await checkDelegationImportScaling(),
   negentropyO1PrefixFingerprints: checkNegentropyO1PrefixFingerprints(),
   logSessionBatchedCatchup: await checkLogSessionBatchedCatchup(),
   sqliteCasCleanForkScaling: await checkSqliteCasCleanForkScaling(),

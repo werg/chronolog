@@ -1,5 +1,6 @@
 import {
   bytesToHex,
+  compareBytes,
   equalBytes,
   sha256Sync,
   utf8,
@@ -85,6 +86,8 @@ import type { SqliteBuiltinDriver } from '@chronolog/materializer'
 import {
   buildProllyTree,
   createEmptyProllyTree,
+  diffProllyTreeHashes,
+  mutateProllyTree,
   proveProllyLookup,
   rangeProllyEntries,
   verifyProllyProof,
@@ -115,15 +118,27 @@ import {
   statementInChain,
   takeoverClauseOf,
   delegationViewEntries,
-  parseDelegationViewEntries,
 } from './datalog-authority.js'
-import { LogAuthorityView, authorityGenesisAtEpoch, authorityViewEntries } from './log-authority-view.js'
+import {
+  AUTHORITY_INDEX_FUNCTION,
+  RegisterRowOrder,
+  canLookupKey,
+  commitAuthorityIndex,
+  groupEpochLookupKey,
+  registerRowAt,
+  registerRowChanges,
+  registerRowPath,
+  registersFromRows,
+  type AuthorityIndexState,
+} from './authority-index.js'
+import { readDelegationImport } from './delegation-import.js'
+import { LogAuthorityView, authorityAllows, authorityGenesisAtEpoch, authorityViewEntries } from './log-authority-view.js'
 import { ModulePrograms, type ModuleProgram } from './log-programs.js'
 import { LogSessionStore } from './log-session-store.js'
 import type { ReducerSandbox } from '@chronolog/materializer'
 import type {
-  AuthorityRegistersRecord,
   DelegationGrant,
+  DelegationViewChanges,
   SequencerChain,
   SequencerTakeover,
   SequencerTakeoverClause,
@@ -779,10 +794,15 @@ export interface PublishedExportView {
   readonly statement: DomainSettlementStatement
 }
 
-/** A whole cut of an `order-keyed` exported view (`LogService.readExportedView`). */
-export interface ExportedViewCut extends PublishedExportView {
-  /** Every entry of the view at the cut, in key order. */
-  readonly entries: readonly { readonly key: Uint8Array; readonly value: Uint8Array }[]
+/**
+ * A page of an `order-keyed` exported view at a cut (`LogService.readExportedView`): its entries,
+ * or with `since` the entries that changed since the cut at that height (`value` null: removed).
+ */
+export interface ExportedViewPage extends PublishedExportView {
+  /** In key order, after the page's `after` key. */
+  readonly entries: readonly { readonly key: Uint8Array; readonly value: Uint8Array | null }[]
+  /** The key the next page starts after (pass it as `after`, with `atHeight` this cut's height); null on the last page. */
+  readonly next: Uint8Array | null
   /** The source log's sequencer takeovers, for checking who signed `statement`. */
   readonly takeovers: readonly SequencerTakeover[]
 }
@@ -790,8 +810,12 @@ export interface ExportedViewCut extends PublishedExportView {
 /** The view name a log publishes its delegation view as, unless told otherwise. */
 export const DEFAULT_DELEGATION_VIEW = 'delegation'
 
-/** Entries `readExportedView` returns at most: a whole view travels in one answer. */
+const isGrantList = (g: readonly DelegationGrant[] | Pick<DelegationViewChanges, 'set' | 'removed'>): g is readonly DelegationGrant[] => Array.isArray(g)
+
+/** Entries one `readExportedView` page holds at most. */
 export const MAX_EXPORTED_VIEW_READ = 4096
+/** Bytes of keys and values one `readExportedView` page holds at most (beyond its first entry). */
+export const EXPORTED_VIEW_PAGE_BYTES = 1024 * 1024
 
 export interface ExportedViewLookupBundle {
   readonly logId: string
@@ -878,6 +902,9 @@ const LogStoreKeys = {
   meta: (logId: string) => `log/${logId}/meta`,
   clock: (logId: string) => `log/${logId}/clock`,
   auth: (logId: string) => `log/${logId}/auth`,
+  /** One row of the authority registers (`registerRowPath`): a fact rewrites only the rows it changed. */
+  authorityRow: (logId: string, path: string) => `log/${logId}/ar/${path}`,
+  authorityRows: (logId: string) => `log/${logId}/ar/`,
   ingress: (logId: string) => `log/${logId}/ingress`,
   domain: (logId: string, domain: string) => `log/${logId}/d/${seg(domain)}`,
   statement: (logId: string, domain: string, height: number) => `log/${logId}/d/${seg(domain)}/s/${pad(height)}`,
@@ -957,7 +984,7 @@ export const RESTORE_PAGE_STATEMENTS = 1024
 export const RESTORE_PAGE_ENTRIES = 1024
 
 /** The parts of a log's store a successor adopts (`LogService.adoptLog`); keys are relative to the log. */
-const TRANSFERRED_RECORDS = /^(?:auth|clock|ingress|d\/[^/]+(?:\/(?:s|e|f)\/[^/]+)?|lb\/[^/]+\/[0-9]+\/[0-9a-f]+|lbr\/[0-9a-f]+\/[^/]+\/[0-9]+|xv\/[^/]+\/[0-9]+|xvl\/[^/]+|sub\/[^/]+)$/u
+const TRANSFERRED_RECORDS = /^(?:auth|ar\/(?:[vg]\/[^/]+|e\/[^/]+\/[0-9]+|[ms]\/[^/]+\/[^/]+)|clock|ingress|d\/[^/]+(?:\/(?:s|e|f)\/[^/]+)?|lb\/[^/]+\/[0-9]+\/[0-9a-f]+|lbr\/[0-9a-f]+\/[^/]+\/[0-9]+|xv\/[^/]+\/[0-9]+|xvl\/[^/]+|sub\/[^/]+)$/u
 
 /**
  * One page of a log being handed to a successor (`LogService.exportLog`). Every page names the
@@ -1007,10 +1034,22 @@ interface StoredDomainHead {
   readonly ladder: readonly LadderCheckpoint[]
 }
 
+/** The authority's committed root and claim; its registers are stored row by row (`LogStoreKeys.authorityRow`). */
 interface StoredAuthority {
-  readonly registers: AuthorityRegistersRecord
   readonly root: string
   readonly claim: SignedFact | null
+}
+
+/** A stored register row (`RegisterRowOrder`): its value, and its place among its field's keys. */
+interface StoredRegisterRecord {
+  readonly o?: number
+  readonly v: unknown
+}
+
+/** Registers as a service stored them, with the order their rows keep. */
+interface StoredRegisters {
+  readonly registers: AuthorityRegisters
+  readonly order: RegisterRowOrder
 }
 
 interface StoredLogMeta {
@@ -1103,11 +1142,6 @@ export interface GroupEpochSpec {
   readonly keyCommitment: string
   /** Sorted pseudonym hashes (`pseudonymHash`) of the epoch's hidden senders. */
   readonly pseudonyms: readonly string[]
-}
-
-/** The authority-tree key of a group epoch's on-log entry: its key commitment and pseudonyms. */
-export function groupEpochLookupKey(group: string, epoch: number): Uint8Array {
-  return utf8(`group_epoch:${group}:${epoch}`)
 }
 
 /**
@@ -1484,8 +1518,35 @@ export class LogService {
   }
 
   #saveAuthority(log: HostLogState): void {
-    const auth: StoredAuthority = { registers: log.authority.toRecord(), root: log.authorityRoot, claim: log.authorityClaim }
+    const auth: StoredAuthority = { root: log.authorityRoot, claim: log.authorityClaim }
     this.#put(LogStoreKeys.auth(log.genesis.logId), auth)
+    this.#storedRegisters.set(log, this.#putRegisterRows(log.genesis.logId, this.#storedRegisters.get(log) ?? null, log.authority))
+  }
+
+  /** Registers each cached log's store rows hold (a log stored before this call writes only rows that changed). */
+  readonly #storedRegisters = new WeakMap<HostLogState, StoredRegisters>()
+  /** The authority index each cached log's root was built from, to build the next root from. */
+  readonly #authorityIndexes = new WeakMap<HostLogState, AuthorityIndexState>()
+
+  /** Store the register rows `registers` changed since `stored` (null: every row). */
+  #putRegisterRows(logId: string, stored: StoredRegisters | null, registers: AuthorityRegisters): StoredRegisters {
+    const order = stored?.order ?? new RegisterRowOrder()
+    for (const { row, ordinal } of order.place(registers, registerRowChanges(stored?.registers ?? null, registers))) {
+      const key = LogStoreKeys.authorityRow(logId, registerRowPath(row))
+      if (row.value === undefined) this.#del(key)
+      else this.#put(key, (ordinal === undefined ? { v: row.value } : { o: ordinal, v: row.value }) satisfies StoredRegisterRecord)
+    }
+    return { registers, order }
+  }
+
+  /** The registers a log's store rows hold. */
+  async #readRegisterRows(logId: string): Promise<StoredRegisters> {
+    const prefix = LogStoreKeys.authorityRows(logId)
+    const rows = (await this.#scan(prefix)).map(e => {
+      const rec = decodeRecord<StoredRegisterRecord>(e.value)
+      return { row: registerRowAt(e.key.slice(prefix.length), rec.v), ...(rec.o !== undefined ? { ordinal: rec.o } : {}) }
+    })
+    return { registers: registersFromRows(rows), order: RegisterRowOrder.of(rows) }
   }
 
   #saveDomain(log: HostLogState, name: string): void {
@@ -1559,6 +1620,7 @@ export class LogService {
       this.#get<HostLogState['ingressEvents']>(LogStoreKeys.ingress(logId)),
     ])
     if (auth === null) throw new Error(`LOG_STORE_INCOMPLETE:${logId}`)
+    const stored = await this.#readRegisterRows(logId)
     const genesis = meta.genesis
     const domains = new Map<string, HostDomainRuntime>()
     for (const spec of [AUTHORITY_SPEC, ...genesis.domains]) {
@@ -1579,7 +1641,7 @@ export class LogService {
       const sub = decodeRecord<NoticeSubscription>(e.value)
       subscriptions.set(sub.subscriptionId, sub)
     }
-    const authority = AuthorityRegisters.fromRecord(auth.registers)
+    const authority = stored.registers
     const authTip = domains.get(AUTHORITY_DOMAIN)!.tip
     const chain = sequencerChainOf(genesis, meta.takeovers, { nowMs: this.#now() })
     const log: HostLogState = {
@@ -1598,6 +1660,7 @@ export class LogService {
       deleted: meta.deleted,
       frozen: meta.frozen ?? null,
     }
+    this.#storedRegisters.set(log, stored)
     this.#touched.add(logId)
     this.#logs.set(logId, log)
     return log
@@ -1886,7 +1949,7 @@ export class LogService {
     const nonceKey = `request:${log.genesis.logId}:${signerHex}:${req.nonce}`
     const fresh = await this.#checkFresh(nonceKey, req.issuedAtMs)
     if (fresh !== null) return { ok: false, reason: `REQUEST_${fresh}` }
-    if (need !== null && !log.authorityEval.queryCan(vString(signerHex), vString(need), vString(log.genesis.logId)).allowed) {
+    if (need !== null && !authorityAllows(log.authorityEval, signerHex, need, log.genesis.logId)) {
       return { ok: false, reason: `REQUEST_UNAUTHORIZED:${need}` }
     }
     this.#useNonce(nonceKey, req.issuedAtMs)
@@ -1956,9 +2019,9 @@ export class LogService {
       if (!checked.ok) return checked
       const lockboxes = request.body.lockboxes
       const canDistribute =
-        log.authorityEval.queryCan(vString(checked.signerHex), vString('admit'), vString(logId)).allowed ||
-        log.authorityEval.queryCan(vString(checked.signerHex), vString('deliver_keys'), vString(logId)).allowed ||
-        log.authorityEval.queryCan(vString(checked.signerHex), vString('admin'), vString(logId)).allowed
+        authorityAllows(log.authorityEval, checked.signerHex, 'admit', logId) ||
+        authorityAllows(log.authorityEval, checked.signerHex, 'deliver_keys', logId) ||
+        authorityAllows(log.authorityEval, checked.signerHex, 'admin', logId)
       for (const lb of lockboxes) {
         if (typeof lb?.recipientHex !== 'string' || !/^[0-9a-f]{3904}$/u.test(lb.recipientHex)) {
           return { ok: false, reason: 'LOCKBOX_RECIPIENT_INVALID' }
@@ -1997,7 +2060,7 @@ export class LogService {
         if (body?.group !== group || body.epoch !== epoch || body.recipientHex !== recipientHex) throw new Error('LOCKBOX_FETCH_UNAUTHORIZED: REQUEST_MISMATCH')
         const checked = await this.#checkRequest(log, reader, 'fetch_lockbox', null)
         if (!checked.ok) throw new Error(checked.reason)
-        if (checked.signerHex !== recipientHex && !log.authorityEval.queryCan(vString(checked.signerHex), vString('deliver_keys'), vString(logId)).allowed) {
+        if (checked.signerHex !== recipientHex && !authorityAllows(log.authorityEval, checked.signerHex, 'deliver_keys', logId)) {
           throw new Error('LOCKBOX_FETCH_UNAUTHORIZED: only the recipient or a key courier')
         }
       }
@@ -2020,7 +2083,7 @@ export class LogService {
     const activePrincipals = new Set<string>()
     for (const pk of authorityPrincipals(log.authority)) {
       if (log.authority.revoked.has(pk)) continue
-      if (log.authorityEval.queryCan(vString(pk), vString('read'), vString(log.genesis.logId)).allowed) {
+      if (authorityAllows(log.authorityEval, pk, 'read', log.genesis.logId)) {
         activePrincipals.add(pk)
       }
     }
@@ -2062,32 +2125,15 @@ export class LogService {
 
   // --- Authority ---
 
-  /** The authority can-index (`can` tuples and group epochs) of the registers, as a prolly tree. */
-  async #buildAuthorityRoot(evaluation: ReferenceResult, registers: AuthorityRegisters): Promise<string> {
-    const prollyEntries = evaluation.query('can').map(t => {
-      const p = t[0]?.kind === 'string' ? t[0].value : ''
-      const a = t[1]?.kind === 'string' ? t[1].value : ''
-      const r = t[2]?.kind === 'string' ? t[2].value : ''
-      return {
-        key: utf8(`can:${p}:${a}:${r}`),
-        value: encodeKernelCbor({ allowed: true, principal: p, action: a, resource: r }),
-      }
-    })
-    // Each group epoch's on-log keys, so a member can prove what it opened against a signed root
-    for (const [group, g] of registers.groups) {
-      for (const [epoch, keyCommitment] of g.commitments) {
-        prollyEntries.push({
-          key: groupEpochLookupKey(group, epoch),
-          value: encodeKernelCbor({ group, epoch, keyCommitment, pseudonyms: [...(g.pseudonyms.get(epoch) ?? [])].sort() }),
-        })
-      }
-    }
-    // Commit complete authority registers so handover adoption verifies accountRoles, accounts, imports & badNotices.
-    prollyEntries.push({
-      key: utf8('authority:registers'),
-      value: encodeKernelCbor(registers.toRecord()),
-    })
-    return buildProllyTree(this.cas, prollyEntries, { keyMode: 'hash-keyed', domain: 'authority:can' })
+  /**
+   * The authority index root of `registers` and `evaluation` (`commitAuthorityIndex`): built from
+   * `log`'s previous index by the entries that changed, or whole when there is none.
+   */
+  async #indexAuthority(log: HostLogState | null, evaluation: ReferenceResult, registers: AuthorityRegisters): Promise<string> {
+    const base = log === null ? null : this.#authorityIndexes.get(log) ?? null
+    const next = await commitAuthorityIndex(this.cas, base, registers, evaluation)
+    if (log !== null) this.#authorityIndexes.set(log, next)
+    return next.root
   }
 
   #authorityClaim(log: HostLogState, stmt: DomainSettlementStatement, authorityRoot: string): SignedFact {
@@ -2095,7 +2141,7 @@ export class LogService {
       v: 1,
       format: 'chronolog-drv/v1',
       kind: 'index',
-      fnHash: bytesToHex(sha256Sync(utf8('chronolog/datalog/authority-index/v3'))),
+      fnHash: bytesToHex(sha256Sync(utf8(AUTHORITY_INDEX_FUNCTION))),
       inputs: { logId: log.genesis.logId, statementHash: computeStatementHash(stmt) },
       params: { height: stmt.height },
       limits: { maxFuel: 5_000_000 },
@@ -2126,7 +2172,7 @@ export class LogService {
   ): Promise<{ height: number; authorityRoot: string; statement: DomainSettlementStatement }> {
     const logId = log.genesis.logId
     const authDom = log.domains.get(AUTHORITY_DOMAIN)!
-    const authorityRoot = await this.#buildAuthorityRoot(log.authorityEval, log.authority)
+    const authorityRoot = await this.#indexAuthority(log, log.authorityEval, log.authority)
     const prevStmt = authDom.tip
     const height = prevStmt ? prevStmt.height + 1 : 0
     const predecessor = prevStmt ? computeStatementHash(prevStmt) : null
@@ -2326,7 +2372,7 @@ export class LogService {
       const res = await this.#submitAuthorityFact(logId, params.joinFact, params.lockboxes ? { lockboxes: params.lockboxes } : undefined)
       if (!res.ok) return { ok: false as const, reason: res.code }
       const log = await this.#getLog(logId)
-      const principalProof = await proveProllyLookup(this.cas, res.authorityRoot, utf8(`can:${deviceHex}:read:${logId}`))
+      const principalProof = await proveProllyLookup(this.cas, res.authorityRoot, canLookupKey(deviceHex, 'read', logId))
       return {
         ok: true as const,
         authorityHeight: res.authorityHeight,
@@ -2373,11 +2419,10 @@ export class LogService {
         if (fresh !== null) throw new Error(`BOOT_AUTH_PROOF_${fresh}`)
         this.#useNonce(nonceKey, request.authProof.issuedAtMs)
         const candidateHex = bytesToHex(request.authProof.principal)
-        const canRead = log.authorityEval.queryCan(vString(candidateHex), vString('read'), vString(request.logId))
-        if (canRead.allowed) {
+        if (authorityAllows(log.authorityEval, candidateHex, 'read', request.logId)) {
           authenticated = true
           principalHex = candidateHex
-          principalProof = await proveProllyLookup(this.cas, authorityRoot, utf8(`can:${candidateHex}:read:${request.logId}`))
+          principalProof = await proveProllyLookup(this.cas, authorityRoot, canLookupKey(candidateHex, 'read', request.logId))
         }
       }
 
@@ -2588,8 +2633,7 @@ export class LogService {
     // Named senders need write; a hidden sender proved key-holding with the epoch mailbox tag.
     if (senderHex !== 'anonymous') {
       if (this.#isSuspended(log, senderHex)) return { ok: false, code: 'PRINCIPAL_SUSPENDED', reason: `Principal ${senderHex.slice(0, 12)} is suspended on this service` }
-      const canWrite = log.authorityEval.queryCan(vString(senderHex), vString('write'), vString(logId))
-      if (!canWrite.allowed) {
+      if (!authorityAllows(log.authorityEval, senderHex, 'write', logId)) {
         return { ok: false, code: 'UNAUTHORIZED', reason: `Principal ${senderHex.slice(0, 12)} lacks write capability` }
       }
     }
@@ -2746,7 +2790,7 @@ export class LogService {
         throw new Error('CHECKPOINT_CLAIM_MISMATCH')
       }
       const signerHex = matched.signerHex
-      if (!log.authorityEval.queryCan(vString(signerHex), vString('write'), vString(logId)).allowed) {
+      if (!authorityAllows(log.authorityEval, signerHex, 'write', logId)) {
         throw new Error('CHECKPOINT_CLAIM_UNAUTHORIZED')
       }
       const cp: LadderCheckpoint = { height: params.height, stateRoot: params.stateRoot, claim }
@@ -3063,7 +3107,7 @@ export class LogService {
 
   #canNotifyAt(log: HostLogState, group: string, senderHex: string, nowMs: number): boolean {
     const evalRes = this.#evaluateNotificationsAndRateDatalog(log, group, nowMs)
-    return evalRes.queryCan(vString(senderHex), vString('notify'), vString(group)).allowed
+    return authorityAllows(evalRes, senderHex, 'notify', group)
   }
 
   /** How many members confirmed a bad notice from `senderHex` in `group`, and whether its notices are revoked. */
@@ -3089,7 +3133,9 @@ export class LogService {
     request: SignedHostRequest<{
       readonly domain: string
       readonly viewName: string
-      readonly entries: readonly (readonly [string, Uint8Array])[]
+      /** The whole view; or `changes` to the view's latest cut (O(changed) for the service). */
+      readonly entries?: readonly (readonly [string, Uint8Array])[]
+      readonly changes?: { readonly set: readonly (readonly [string, Uint8Array])[]; readonly removed: readonly string[] }
       readonly keyMode?: ProllyKeyMode
     }>,
   ): Promise<PublishedExportView> {
@@ -3104,8 +3150,21 @@ export class LogService {
       const nowMs = this.#tick(log)
       const keyMode: ProllyKeyMode = request.body.keyMode ?? 'hash-keyed'
 
-      const prollyEntries = [...new Map(request.body.entries).entries()].map(([k, v]) => ({ key: utf8(k), value: v }))
-      const viewRoot = await buildProllyTree(this.cas, prollyEntries, { keyMode, domain: `export:${viewName}` })
+      const { entries, changes } = request.body
+      if ((entries === undefined) === (changes === undefined)) throw new Error('EXPORT_VIEW_BODY: publish entries or changes')
+      let viewRoot: string
+      if (entries !== undefined) {
+        const prollyEntries = [...new Map(entries).entries()].map(([k, v]) => ({ key: utf8(k), value: v }))
+        viewRoot = await buildProllyTree(this.cas, prollyEntries, { keyMode, domain: `export:${viewName}` })
+      } else {
+        const latest = await this.#get<number>(LogStoreKeys.latestView(logId, viewName))
+        const base = latest === null ? null : await this.#get<PublishedExportView>(LogStoreKeys.view(logId, viewName, latest))
+        if (!base || base.domain !== domain || base.keyMode !== keyMode) throw new Error(`EXPORT_VIEW_NO_BASE:${viewName} has no ${keyMode} cut in ${domain} to change`)
+        viewRoot = await mutateProllyTree(this.cas, base.viewRoot, [
+          ...changes!.removed.map(k => ({ type: 'delete' as const, key: utf8(k) })),
+          ...changes!.set.map(([k, v]) => ({ type: 'set' as const, key: utf8(k), value: v })),
+        ])
+      }
       await this.#retain(logId, [viewRoot])
 
       // Advance the domain statement to anchor this settled exported cut
@@ -3192,10 +3251,7 @@ export class LogService {
   ): Promise<ExportedViewLookupBundle> {
     return this.#run(async () => {
       const log = await this.#getLog(logId)
-      const targetHeight = atHeight ?? (await this.#get<number>(LogStoreKeys.latestView(logId, viewName)))
-      if (targetHeight === null) throw new Error(`EXPORT_VIEW_NOT_FOUND:${viewName}`)
-      const view = await this.#get<PublishedExportView>(LogStoreKeys.view(logId, viewName, targetHeight))
-      if (!view) throw new Error(`EXPORT_VIEW_HEIGHT_NOT_FOUND:${viewName}@${targetHeight}`)
+      const view = await this.#exportedView(logId, viewName, atHeight)
       const proof = await proveProllyLookup(this.cas, view.viewRoot, key)
       return {
         logId,
@@ -3213,22 +3269,56 @@ export class LogService {
   }
 
   /**
-   * Every entry of an `order-keyed` exported view at a cut (the latest by default), with the
-   * statement settling it: what a target needs to import a small view whole (a delegation view).
-   * Public, as lookups of the view are.
+   * A page of an `order-keyed` exported view at a cut (the latest by default, or `atHeight`), with
+   * the statement settling it: its entries in key order after `after`, or with `since` only those
+   * that changed since the cut at that height (O(changed) to find). What a target needs to import a
+   * delegation view, and to follow it. Public, as lookups of the view are.
    */
-  readExportedView(logId: string, viewName: string, atHeight?: number): Promise<ExportedViewCut> {
+  readExportedView(
+    logId: string,
+    viewName: string,
+    options: { readonly atHeight?: number; readonly since?: number; readonly after?: Uint8Array; readonly limit?: number } = {},
+  ): Promise<ExportedViewPage> {
     return this.#run(async () => {
       const log = await this.#getLog(logId)
-      const height = atHeight ?? (await this.#get<number>(LogStoreKeys.latestView(logId, viewName)))
-      if (height === null) throw new Error(`EXPORT_VIEW_NOT_FOUND:${viewName}`)
-      const view = await this.#get<PublishedExportView>(LogStoreKeys.view(logId, viewName, height))
-      if (!view) throw new Error(`EXPORT_VIEW_HEIGHT_NOT_FOUND:${viewName}@${height}`)
+      const view = await this.#exportedView(logId, viewName, options.atHeight)
       if (view.keyMode !== 'order-keyed') throw new Error(`EXPORT_VIEW_NOT_ENUMERABLE:${viewName} is hash-keyed`)
-      const entries = await rangeProllyEntries(this.cas, view.viewRoot, { limit: MAX_EXPORTED_VIEW_READ + 1 })
-      if (entries.length > MAX_EXPORTED_VIEW_READ) throw new Error(`EXPORT_VIEW_TOO_LARGE:${viewName}`)
-      return { ...view, entries: entries.map(e => ({ key: e.key, value: e.value })), takeovers: log.takeovers }
+      const limit = Math.max(1, Math.min(options.limit ?? MAX_EXPORTED_VIEW_READ, MAX_EXPORTED_VIEW_READ))
+      const after = options.after
+      let found: { readonly key: Uint8Array; readonly value: Uint8Array | null }[]
+      if (options.since === undefined) {
+        const range = await rangeProllyEntries(this.cas, view.viewRoot, { ...(after !== undefined ? { start: after, startInclusive: false } : {}), limit })
+        found = range.map(e => ({ key: e.key, value: e.value }))
+      } else {
+        const from = await this.#exportedView(logId, viewName, options.since)
+        const diff = await diffProllyTreeHashes(this.cas, from.viewRoot, view.viewRoot)
+        const keys = [...diff.added, ...diff.changed.map(c => ({ key: c.key, valueHash: c.newValueHash })), ...diff.removed.map(r => ({ key: r.key, valueHash: null }))]
+          .filter(e => after === undefined || compareBytes(e.key, after) > 0)
+          .sort((a, b) => compareBytes(a.key, b.key))
+          .slice(0, limit)
+        found = []
+        for (const e of keys) found.push({ key: e.key, value: e.valueHash === null ? null : (await this.cas.get(e.valueHash))!.bytes })
+      }
+      // Within a page of bytes (at least one entry); the next page goes on after the last
+      const entries: { readonly key: Uint8Array; readonly value: Uint8Array | null }[] = []
+      let bytes = 0
+      for (const e of found) {
+        const size = e.key.byteLength + (e.value?.byteLength ?? 0)
+        if (entries.length > 0 && bytes + size > EXPORTED_VIEW_PAGE_BYTES) break
+        entries.push(e)
+        bytes += size
+      }
+      const more = entries.length < found.length || found.length === limit
+      return { ...view, entries, next: more && entries.length > 0 ? entries[entries.length - 1]!.key : null, takeovers: log.takeovers }
     })
+  }
+
+  async #exportedView(logId: string, viewName: string, atHeight: number | undefined): Promise<PublishedExportView> {
+    const height = atHeight ?? (await this.#get<number>(LogStoreKeys.latestView(logId, viewName)))
+    if (height === null) throw new Error(`EXPORT_VIEW_NOT_FOUND:${viewName}`)
+    const view = await this.#get<PublishedExportView>(LogStoreKeys.view(logId, viewName, height))
+    if (!view) throw new Error(`EXPORT_VIEW_HEIGHT_NOT_FOUND:${viewName}@${height}`)
+    return view
   }
 
   /** Prove a group epoch's on-log keys against the latest authority root. */
@@ -3588,7 +3678,7 @@ export class LogService {
       if (authDom.tip === null || computeStatementHash(authDom.tip) !== computeStatementHash(takeover.anchor)) {
         throw new Error('ADOPT_ANCHOR_MISMATCH: the staged log is not the log as of the takeover anchor')
       }
-      if ((await this.#buildAuthorityRoot(log.authorityEval, log.authority)) !== log.authorityRoot || log.authorityRoot !== takeover.anchor.context?.['authorityRoot']) {
+      if ((await this.#indexAuthority(log, log.authorityEval, log.authority)) !== log.authorityRoot || log.authorityRoot !== takeover.anchor.context?.['authorityRoot']) {
         throw new Error('ADOPT_AUTHORITY_MISMATCH: the registers do not rebuild the anchor authority root')
       }
       if (tips.size !== genesis.domains.length) throw new Error('ADOPT_TIPS_MISMATCH: the takeover must name every domain tip')
@@ -3730,8 +3820,8 @@ export class LogService {
         if (e.key !== LogStoreKeys.meta(logId)) throw new Error('RESTORE_STORE_NOT_EMPTY: records of the log remain here')
       }
       this.#put(LogStoreKeys.restoring(logId), { genesis, takeovers, evalEpoch: 1, evalTimeMs: genesis.createdAtMs } satisfies StoredRestore)
-      const initial: StoredAuthority = { registers: AuthorityRegisters.initial(authorityGenesisOf(genesis)).toRecord(), root: '', claim: null }
-      this.#put(LogStoreKeys.auth(logId), initial)
+      this.#put(LogStoreKeys.auth(logId), { root: '', claim: null } satisfies StoredAuthority)
+      this.#putRegisterRows(logId, null, AuthorityRegisters.initial(authorityGenesisOf(genesis)))
       return this.#restoreProgress(genesis)
     })
   }
@@ -3780,8 +3870,11 @@ export class LogService {
       let tip = head?.tip ?? null
       const auth = isAuthority ? await this.#get<StoredAuthority>(LogStoreKeys.auth(logId)) : null
       if (isAuthority && auth === null) throw new Error('RESTORE_NOT_BEGUN: the staged authority is missing')
-      let registers = auth !== null ? AuthorityRegisters.fromRecord(auth.registers) : null
+      const stored = auth !== null ? await this.#readRegisterRows(logId) : null
+      let registers = stored?.registers ?? null
       let root = auth?.root ?? ''
+      // Each height's root is built from the previous one's index (the page's first, whole)
+      let index: AuthorityIndexState | null = null
       let { evalEpoch, evalTimeMs } = staged
       const genesisAt = (epoch: number) => authorityGenesisAtEpoch(authorityGenesisOf(genesis), chain, epoch)
       let emptyDelta: string | null = null
@@ -3883,7 +3976,8 @@ export class LogService {
             }
             evalEpoch = st.epoch
             evalTimeMs = st.time
-            root = await this.#buildAuthorityRoot(evaluation!, registers!)
+            index = await commitAuthorityIndex(this.cas, index, registers!, evaluation!)
+            root = index.root
             if (root !== committed) throw new Error(`RESTORE_AUTHORITY_MISMATCH:${at}`)
           } else if (committed !== root) {
             // An empty height commits the evaluation the service held: the last fact's, or (after a
@@ -3896,7 +3990,9 @@ export class LogService {
               if (tried.has(`${epoch}:${time}`)) continue
               tried.add(`${epoch}:${time}`)
               const g = genesisAt(epoch)
-              if ((await this.#buildAuthorityRoot(evaluateAuthority(g, registers!, time), registers!)) !== committed) continue
+              const candidate = await commitAuthorityIndex(this.cas, index, registers!, evaluateAuthority(g, registers!, time))
+              if (candidate.root !== committed) continue
+              index = candidate
               evalEpoch = epoch
               evalTimeMs = time
               root = committed
@@ -3918,7 +4014,8 @@ export class LogService {
         this.#put(LogStoreKeys.domain(logId, domain), stored)
       }
       if (isAuthority) {
-        this.#put(LogStoreKeys.auth(logId), { registers: registers!.toRecord(), root, claim: null } satisfies StoredAuthority)
+        this.#put(LogStoreKeys.auth(logId), { root, claim: null } satisfies StoredAuthority)
+        this.#putRegisterRows(logId, stored, registers!)
         this.#put(LogStoreKeys.restoring(logId), { ...staged, evalEpoch, evalTimeMs } satisfies StoredRestore)
       }
       return this.#restoreProgress(genesis)
@@ -3954,7 +4051,7 @@ export class LogService {
       if (log === null) throw new Error('RESTORE_INCOMPLETE')
       const authTip = log.domains.get(AUTHORITY_DOMAIN)!.tip!
       if (log.authorityRoot !== authTip.context?.['authorityRoot']) throw new Error('RESTORE_AUTHORITY_MISMATCH: the registers do not rebuild the latest authority root')
-      if (!log.authorityEval.queryCan(vString(signerHex), vString('admin'), vString(logId)).allowed) {
+      if (!authorityAllows(log.authorityEval, signerHex, 'admin', logId)) {
         throw new Error('RESTORE_UNAUTHORIZED: only an admin of the restored log opens it')
       }
       log.authorityClaim = this.#authorityClaim(log, authTip, log.authorityRoot)
@@ -3977,10 +4074,10 @@ export class LogService {
       const signerHex = await this.#checkRestoreRequest(logId, request, 'abort')
       if (signerHex !== this.identity.publicKeyHex) {
         const auth = await this.#get<StoredAuthority>(LogStoreKeys.auth(logId))
-        const registers = auth === null ? null : AuthorityRegisters.fromRecord(auth.registers)
+        const registers = auth === null ? null : (await this.#readRegisterRows(logId)).registers
         const chain = sequencerChainOf(staged.genesis, staged.takeovers, { nowMs: this.#now() })
         const g = authorityGenesisAtEpoch(authorityGenesisOf(staged.genesis), chain, staged.evalEpoch)
-        if (registers === null || !evaluateAuthority(g, registers, staged.evalTimeMs).queryCan(vString(signerHex), vString('admin'), vString(logId)).allowed) {
+        if (registers === null || !authorityAllows(evaluateAuthority(g, registers, staged.evalTimeMs), signerHex, 'admin', logId)) {
           throw new Error('RESTORE_UNAUTHORIZED: only an admin of the staged log, or this service, drops it')
         }
       }
@@ -4190,7 +4287,7 @@ export class LogService {
     if (request.logId !== log.genesis.logId || !verifyHostRequestSignature(request)) throw new Error('SIGNAL_REQUEST_INVALID')
     if (!Number.isFinite(request.issuedAtMs) || Math.abs(this.#now() - request.issuedAtMs) > REQUEST_FRESHNESS_MS) throw new Error('SIGNAL_REQUEST_STALE')
     const signerHex = bytesToHex(request.signer)
-    if (!log.authorityEval.queryCan(vString(signerHex), vString('read'), vString(log.genesis.logId)).allowed) throw new Error('SIGNAL_UNAUTHORIZED')
+    if (!authorityAllows(log.authorityEval, signerHex, 'read', log.genesis.logId)) throw new Error('SIGNAL_UNAUTHORIZED')
     const ring = this.#ring(request.logId)
     const nonceKey = `${signerHex}:${request.nonce}`
     if (ring.nonces.has(nonceKey)) throw new Error('SIGNAL_REQUEST_REPLAYED')
@@ -4245,7 +4342,7 @@ export class LogService {
     return this.#run(async () => {
       const log = await this.#getLog(logId)
       if (this.#isSuspended(log, principalHex)) return false
-      return log.authorityEval.queryCan(vString(principalHex), vString('read'), vString(log.genesis.logId)).allowed
+      return authorityAllows(log.authorityEval, principalHex, 'read', log.genesis.logId)
     })
   }
 
@@ -4733,8 +4830,8 @@ export async function activateForeignImport(
     readonly statement: DomainSettlementStatement
     /** The source log's takeovers since the sequencer the import follows (`takeoversOf(sourceLogId)`). */
     readonly takeovers?: readonly SequencerTakeover[]
-    /** A delegation view's whole cut (`parseDelegationViewEntries`); a delegated import needs it. */
-    readonly grants?: readonly DelegationGrant[]
+    /** A delegation view's changes since the cut the import holds (`readDelegationImport`); a delegated import needs them. */
+    readonly grants?: DelegationViewChanges
     readonly authorTimeMs?: number
   },
 ): Promise<DomainSettlementStatement> {
@@ -6615,7 +6712,7 @@ export class LogSession {
       verifyAuthorityBinding(response.genesis, response.authorityStatement, response.authorityRoot, response.takeovers)
     if (rootBound && response.authenticated && response.principalProof !== null) {
       const verified = verifyProllyProof(response.authorityRoot, response.principalProof, {
-        expectedKey: utf8(`can:${this.identity.publicKeyHex}:read:${this.logId}`),
+        expectedKey: canLookupKey(this.identity.publicKeyHex, 'read', this.logId),
         expectedKeyMode: 'hash-keyed',
         expectedDomain: 'authority:can',
       })
@@ -6721,7 +6818,7 @@ export class LogSession {
       genesis.logId === this.logId &&
       verifyAuthorityBinding(genesis, res.authorityStatement, res.authorityRoot, res.takeovers)
     const verified = verifyProllyProof(res.authorityRoot, res.principalProof, {
-      expectedKey: utf8(`can:${this.identity.publicKeyHex}:read:${this.logId}`),
+      expectedKey: canLookupKey(this.identity.publicKeyHex, 'read', this.logId),
     })
     let unwrapped = 0
     for (const lb of res.lockboxes) {
@@ -7949,20 +8046,24 @@ export class LogSession {
       root: bundle.viewRoot,
     })
 
-    // An import a delegation gives roles through moves only with its whole cut
-    const grants = this.authority?.latest().registers.imports.get(localAlias)?.grants !== undefined
-      ? parseDelegationViewEntries((await sub.sourceHost.readExportedView(sub.sourceLogId, sub.viewName, bundle.height)).entries)
-      : undefined
-    const targetStmt = await activateForeignImport(this.host, this.logId, {
-      activator: this.identity,
-      alias: localAlias,
-      sourceLogId: sub.sourceLogId,
-      viewName: sub.viewName,
-      sourceGenesis: sub.sourceGenesis,
-      statement: bundle.statement,
-      takeovers: bundle.takeovers ?? [],
-      ...(grants !== undefined ? { grants } : {}),
-    })
+    // An import a delegation gives roles through moves only with what changed in its grants
+    const held = this.authority?.latest().registers.imports.get(localAlias)
+    const facts = held?.grants !== undefined
+      ? (await readDelegationImport(sub.sourceHost, { sourceLogId: sub.sourceLogId, viewName: sub.viewName, atHeight: bundle.height, held })).facts
+      : [undefined]
+    let targetStmt: DomainSettlementStatement | undefined
+    for (const grants of facts) {
+      targetStmt = await activateForeignImport(this.host, this.logId, {
+        activator: this.identity,
+        alias: localAlias,
+        sourceLogId: sub.sourceLogId,
+        viewName: sub.viewName,
+        sourceGenesis: sub.sourceGenesis,
+        statement: bundle.statement,
+        takeovers: bundle.takeovers ?? [],
+        ...(grants !== undefined ? { grants } : {}),
+      })
+    }
     const acked = wakeups.flatMap(n => (n.id !== undefined && n.position <= bundle.height ? [n.id] : []))
     if (acked.length > 0) await sub.sourceHost.ackNotices(this.#request('deliver_notices', sub.sourceLogId, { ids: acked }))
 
@@ -7971,24 +8072,28 @@ export class LogSession {
       sourceHeight: bundle.height,
       sourceViewRoot: bundle.viewRoot,
       keyIncluded,
-      targetAuthorityHeight: targetStmt.height,
-      targetStatementHash: computeStatementHash(targetStmt),
+      targetAuthorityHeight: targetStmt!.height,
+      targetStatementHash: computeStatementHash(targetStmt!),
     }
   }
 
   /**
    * Publish this log's delegation view (`chronolog-delegation-view/v1`, needs `bind`): the accounts
    * and device keys that hold roles on logs delegating to it (`delegate`). Each publication is a new
-   * cut; the full set replaces the last one.
+   * cut: `grants`, the full set, replaces the last one; or `{ set, removed }` changes the latest one
+   * (O(changed) for the service, and for the logs that follow it).
    */
   async publishDelegationView(
-    grants: readonly DelegationGrant[],
+    grants: readonly DelegationGrant[] | Pick<DelegationViewChanges, 'set' | 'removed'>,
     options: { readonly viewName?: string; readonly domain?: string } = {},
   ): Promise<PublishedExportView> {
     if (!this.host) throw new Error('SESSION_NO_HOST')
     const domain = options.domain ?? [...this.#domainSpecs.values()].find(d => d.isDefaultDomain)?.domain ?? [...this.#domainSpecs.keys()][0]
     if (domain === undefined) throw new Error('DELEGATION_VIEW_NO_DOMAIN')
-    const body = { domain, viewName: options.viewName ?? DEFAULT_DELEGATION_VIEW, entries: delegationViewEntries(grants), keyMode: 'order-keyed' as const }
+    const viewName = options.viewName ?? DEFAULT_DELEGATION_VIEW
+    const body = isGrantList(grants)
+      ? { domain, viewName, entries: delegationViewEntries(grants), keyMode: 'order-keyed' as const }
+      : { domain, viewName, changes: { set: delegationViewEntries(grants.set), removed: [...grants.removed] }, keyMode: 'order-keyed' as const }
     return this.#withHostClock(() => this.host!.publishExportedView(this.logId, this.#request('publish_export', this.logId, body)))
   }
 
@@ -7996,7 +8101,8 @@ export class LogSession {
    * Import view `viewName` of `sourceLogId` (served by `sourceHost`) under `alias`, or move a declared
    * import to the source's latest cut (or `atHeight`). A new alias is declared (needs `bind`, the
    * source genesis checked against its id); a declared one is relayed (needs `read`). A delegation
-   * view travels whole, with its grants, so a delegation (`delegate`) can give roles from it.
+   * view brings what changed in its grants since the cut held (`readDelegationImport`, in as many
+   * facts as that takes), so a delegation (`delegate`) can give roles from it.
    */
   async importExportedView(params: {
     readonly sourceHost: LogServiceApi
@@ -8012,31 +8118,39 @@ export class LogSession {
     const viewName = params.viewName ?? declared?.viewName
     if (sourceLogId === undefined || viewName === undefined) throw new Error(`IMPORT_UNKNOWN:${params.alias} is not declared: name its source log and view`)
     const relay = declared !== undefined && declared.sourceLogId === sourceLogId && declared.viewName === viewName
-    const cut = await params.sourceHost.readExportedView(sourceLogId, viewName, params.atHeight)
-    let grants: DelegationGrant[] | undefined
+    let delegation: Awaited<ReturnType<typeof readDelegationImport>> | null = null
     try {
-      grants = parseDelegationViewEntries(cut.entries)
+      delegation = await readDelegationImport(params.sourceHost, {
+        sourceLogId, viewName,
+        ...(params.atHeight !== undefined ? { atHeight: params.atHeight } : {}),
+        ...(relay ? { held: declared } : {}),
+      })
     } catch (err) {
       // Not a delegation view: imported as an ordinary one, unless a delegation gives roles through it
-      if (registers?.delegations.has(params.alias) === true) throw err
+      if (registers?.delegations.has(params.alias) === true || !/DELEGATION_VIEW_INVALID|AUTHORITY_MALFORMED/u.test(String(err))) throw err
     }
+    const cut = delegation?.cut ?? (await params.sourceHost.readExportedView(sourceLogId, viewName, { ...(params.atHeight !== undefined ? { atHeight: params.atHeight } : {}), limit: 1 }))
     let sourceGenesis: DomainLogGenesis | undefined
     if (!relay) {
       sourceGenesis = await params.sourceHost.genesisOf(sourceLogId)
       if (sourceGenesis.logId !== sourceLogId || computeGenesisLogId(sourceGenesis) !== sourceLogId) throw new Error('FOREIGN_SOURCE_GENESIS_MISMATCH')
     }
-    const res = await this.submitAuthority([{
-      relation: 'import',
-      alias: params.alias,
-      sourceLogId,
-      viewName,
-      ...(sourceGenesis !== undefined ? { sourceGenesis: sourceGenesis as unknown as SourceGenesis } : {}),
-      statement: cut.statement,
-      ...(cut.takeovers.length > 0 ? { takeovers: cut.takeovers } : {}),
-      ...(grants !== undefined ? { grants } : {}),
-    }])
-    if (!res.ok) throw Object.assign(new Error(`${res.code}: ${res.reason}`), { code: res.code })
-    return { height: cut.height, statementHash: cut.statementHash, grants: grants?.length ?? null }
+    // A large change spans several facts: the first declares the import, the last completes the cut
+    for (const [i, grants] of (delegation?.facts ?? [undefined]).entries()) {
+      const res = await this.submitAuthority([{
+        relation: 'import',
+        alias: params.alias,
+        sourceLogId,
+        viewName,
+        ...(sourceGenesis !== undefined && i === 0 ? { sourceGenesis: sourceGenesis as unknown as SourceGenesis } : {}),
+        statement: cut.statement,
+        ...(cut.takeovers.length > 0 ? { takeovers: cut.takeovers } : {}),
+        ...(grants !== undefined ? { grants } : {}),
+      }])
+      if (!res.ok) throw Object.assign(new Error(`${res.code}: ${res.reason}`), { code: res.code })
+    }
+    const grants = delegation === null ? null : this.authority?.latest().registers.imports.get(params.alias)?.grants?.size ?? null
+    return { height: cut.height, statementHash: cut.statementHash, grants }
   }
 
   /** Query whether `lookupKey` was verified included at a specific committed foreign cut! */

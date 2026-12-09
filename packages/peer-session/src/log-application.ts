@@ -16,7 +16,7 @@ import type { ApplicationContent, ContentGetOptions } from './content.js'
 import type { casMirrorContentSource as casMirrorContentSourceFn } from './content-mirror.js'
 import { isPrivateContentReference, type BlobReference, type ContentPutInput, type ContentPutOptions } from './content-bytes.js'
 import type { CasMirrorClient } from './cas-mirror.js'
-import { defaultJoinRoleOf, effectiveRole, recoveryShareCount, groupAdmits, inviteAccountDigest, inviteIdOf, isProposable, proposalEndorsements, proposalIdOf, quorumApproverAccounts, signInviteRedeem, type DelegableRole, type DelegationGrant, type QuorumConfig, type ProposalRegister, type GroupPolicy, type BranchPolicy, type AdmissionMode, type ApprovalScope, type AuthorityAssertion, type AuthorityRole, type InviteRegister, type JoinAttestation, type JoinRequest, type ReleaseFile, type ReleaseRegister } from './datalog-authority.js'
+import { defaultJoinRoleOf, effectiveRole, recoveryShareCount, groupAdmits, inviteAccountDigest, inviteIdOf, isProposable, proposalEndorsements, proposalIdOf, quorumApproverAccounts, signInviteRedeem, type DelegableRole, type DelegationGrant, type DelegationViewChanges, type QuorumConfig, type ProposalRegister, type GroupPolicy, type BranchPolicy, type AdmissionMode, type ApprovalScope, type AuthorityAssertion, type AuthorityRole, type InviteRegister, type JoinAttestation, type JoinRequest, type ReleaseFile, type ReleaseRegister } from './datalog-authority.js'
 import { createLogApplicationEffects } from './effect-release.js'
 import { createGuardians, openRecoveryShare, rebuildRecoveryKeyring, recoveryMatchCode, sealRecoveryShare, type RecoveryGuardianSpec } from './log-recovery.js'
 import { createEffectDeliverySupervisor, type EffectSink } from './effect-delivery.js'
@@ -1303,7 +1303,8 @@ export class LogApplicationSession {
   /**
    * Import view `viewName` of `sourceLogId` from its log service under `alias` (needs `bind`), or move
    * a declared import to the source's latest cut (or `atHeight`; needs `read`). A delegation view
-   * travels whole, so a delegation can give roles from it.
+   * brings its grants (what changed since the cut held, in as many facts as that takes), so a
+   * delegation can give roles from it.
    */
   async importView(params: { readonly alias: string; readonly sourceHost: LogServiceApi; readonly sourceLogId?: string; readonly viewName?: string; readonly atHeight?: number }): Promise<{ readonly height: number; readonly grants: number | null }> {
     const res = await this.session.importExportedView(params)
@@ -1323,9 +1324,10 @@ export class LogApplicationSession {
    * Publish this log's delegation view (needs `bind`; `chronolog-delegation-view/v1`): the accounts
    * (`{ accountId, role }`, the usual entry) and device keys (`{ deviceHex, role }`, for a device
    * keeping one key across logs) that hold roles on logs delegating to this one. The full set
-   * replaces the last; logs following it lose the roles of whoever it leaves out.
+   * replaces the last, and logs following it lose the roles of whoever it leaves out; or
+   * `{ set, removed }` changes the latest cut (what a roster change needs, at any roster size).
    */
-  publishDelegationView(grants: readonly DelegationGrant[], options: { readonly viewName?: string; readonly domain?: string } = {}): Promise<PublishedExportView> {
+  publishDelegationView(grants: readonly DelegationGrant[] | Pick<DelegationViewChanges, 'set' | 'removed'>, options: { readonly viewName?: string; readonly domain?: string } = {}): Promise<PublishedExportView> {
     return this.session.publishDelegationView(grants, options)
   }
 
