@@ -1,5 +1,6 @@
 import { bytesToHex, decodeUtf8, hexToBytes, utf8 } from '@chronolog/canonical'
 import type { CasNode, CasPartition, ContentAddressedStore } from './cas.js'
+import { CasMissingNodeError } from './cas-map.js'
 
 export const MERKLE_PAGE_SIZE = 4096
 export const MERKLE_FANOUT = 64
@@ -88,6 +89,73 @@ function requiredDepth(pageCount: number): number {
     if (depth > MAX_MERKLE_DEPTH) throw new Error('MERKLE_PAGE_MAX_DEPTH_EXCEEDED')
   }
   return depth
+}
+
+/** An authenticated, bounded page-file graph ready for an isolated synchronous executor. */
+export interface MerklePageGraph {
+  readonly nodes: readonly { readonly hash: string; readonly bytes: Uint8Array; readonly links: readonly string[] }[]
+  /** Encoded payload, explicit links and fixed metadata accounting per distinct node. */
+  readonly bytes: number
+}
+
+/**
+ * Read and validate every typed page-file edge before execution. A child already present in
+ * another input or in a warm CAS cache cannot repair an omitted manifest/interior link.
+ * Sparse logical length does not allocate data: the budget counts actual distinct CAS nodes.
+ */
+export async function readMerklePageGraph(
+  cas: ContentAddressedStore,
+  rootHash: string,
+  partition: CasPartition,
+  options: { readonly maxBytes: number },
+): Promise<MerklePageGraph> {
+  if (!HEX32.test(rootHash)) throw new Error('MERKLE_PAGE_GRAPH_INVALID')
+  const maxBytes = options.maxBytes
+  if (!Number.isSafeInteger(maxBytes) || maxBytes < 0) throw new Error('MERKLE_PAGE_GRAPH_LIMIT_INVALID')
+  const nodes = new Map<string, CasNode>()
+  const validated = new Set<string>()
+  let bytes = 0
+  const load = async (hash: string): Promise<CasNode> => {
+    const previous = nodes.get(hash)
+    if (previous !== undefined) return previous
+    const node = await cas.get(hash, partition)
+    if (node === null) throw new CasMissingNodeError(hash, partition)
+    const size = node.bytes.byteLength + node.links.length * 32 + 64
+    if (!Number.isSafeInteger(size) || size > maxBytes - bytes) throw new Error('MERKLE_PAGE_GRAPH_LIMIT_EXCEEDED')
+    bytes += size
+    nodes.set(hash, node)
+    return node
+  }
+  const checkLinks = (node: CasNode, expected: readonly string[]): void => {
+    if (node.links.length !== expected.length || node.links.some((link, index) => link !== expected[index])) {
+      throw new Error('MERKLE_PAGE_GRAPH_INVALID')
+    }
+  }
+  const root = await load(rootHash)
+  const manifest = parseManifest(root.bytes)
+  checkLinks(root, manifest.treeRoot === null ? [] : [manifest.treeRoot])
+  const visit = async (hash: string, depth: number): Promise<void> => {
+    const key = `${depth}:${hash}`
+    if (validated.has(key)) return
+    validated.add(key)
+    const node = await load(hash)
+    if (depth === 0) {
+      if (node.bytes.byteLength !== manifest.pageSize) throw new Error('MERKLE_PAGE_GRAPH_INVALID')
+      checkLinks(node, [])
+      return
+    }
+    if (node.bytes.byteLength !== INTERIOR_NODE_BYTES) throw new Error('MERKLE_PAGE_GRAPH_INVALID')
+    const children = new Set<string>()
+    for (let slot = 0; slot < MERKLE_FANOUT; slot++) {
+      const child = bytesToHex(node.bytes.subarray(slot * HASH_BYTES, (slot + 1) * HASH_BYTES))
+      if (child !== ZERO_HASH) children.add(child)
+    }
+    const links = [...children].sort()
+    checkLinks(node, links)
+    for (const child of links) await visit(child, depth - 1)
+  }
+  if (manifest.treeRoot !== null) await visit(manifest.treeRoot, manifest.depth)
+  return { nodes: [...nodes].map(([hash, node]) => ({ hash, ...node })), bytes }
 }
 
 export interface MerklePageFileOptions {

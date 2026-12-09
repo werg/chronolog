@@ -1,0 +1,114 @@
+# Deterministic WASI processes
+
+`createWasiProcessRunner()` runs a bounded Wasm command as a standard `chronolog-drv/v2` derivation. It returns content-addressed artifacts that another peer can independently reproduce through `evaluateDerivation()` or `verifyDerivationOutput()`. This is the command execution layer for applications that capture their own inputs and decide when to adopt outputs. It does not create an operating-system process, advance a log, dispatch effects or install computed state.
+
+## Descriptor and execution
+
+```ts
+import { utf8 } from '@chronolog/canonical'
+import { casRef, putBlobDag, putDerivationNode, putTreeDag } from '@chronolog/records'
+import {
+  createWasiProcessRunner,
+  evaluateDerivation,
+  readWasiProcessResultNode,
+  verifyDerivationOutput,
+} from '@chronolog/materializer'
+
+// cas and wasmBytes belong to the caller's captured input/publication scope.
+const code = await putBlobDag(cas, wasmBytes, 'public')
+const files = await putTreeDag(cas, { 'work/input.txt': 'hello' }, 'public')
+const stdin = await putBlobDag(cas, utf8('input stream'), 'public')
+const derivation = await putDerivationNode(cas, {
+  format: 'chronolog-drv/v2',
+  profile: 'wasi-proc-v1',
+  fn: casRef(code.hash),
+  inputs: [
+    { name: 'files', ref: files.ref },
+    { name: 'stdin', ref: casRef(stdin.hash) },
+  ],
+  params: {
+    args: ['tool', 'work/input.txt'],
+    env: { LANG: 'C' },
+    intentId: 'logical-request-42',
+    authorTimestampMs: 1_700_000_000_000,
+    pageRoots: [],
+  },
+  limits: { maxMemoryBytes: 64 * 1024 * 1024, maxFuel: 10_000_000 },
+  verifiable: true,
+}, 'public')
+
+// Reuse this runner instance to reuse its bounded compiled-module cache.
+const runners = { 'wasi-proc-v1': { '*': createWasiProcessRunner() } }
+const evaluation = await evaluateDerivation({
+  cas, drvRefOrHash: derivation.ref, runners,
+})
+const result = await readWasiProcessResultNode(cas, evaluation.outputRef)
+
+// A peer checks a claimed output through independent canonical execution.
+const check = await verifyDerivationOutput({
+  cas, drvRefOrHash: derivation.ref,
+  expectedOutputRef: evaluation.outputRef, runners,
+})
+if (!check.valid) throw new Error('process result mismatch')
+```
+
+The direct evaluator needs no QuickJS sandbox for this profile. `ApplicationSession.evaluateDerivation()` accepts the same profile-scoped `runners` registry and uses the existing CAS publication and memo ownership machinery. `verificationRunners` supplies session verification/audit defaults. The legacy `wasiRunners` registry remains scoped to `wasi-cas-v1`; its wildcard never executes a `wasi-proc-v1` descriptor. Explicit profile maps replace the legacy mapping rather than merging with it.
+
+## Complete inputs
+
+`fn` is a raw Wasm leaf or a `putBlobDag()` Wasm blob reference. This adapter does not infer a package entry or read host paths. The module must satisfy the existing deterministic Wasm restrictions and export `memory` and `_start`.
+
+The five `params` fields are mandatory. Unknown keys are rejected, including attempted metering, jet, precompiled-module or watchdog overrides.
+
+| Parameter | Meaning |
+| --- | --- |
+| `args` | The complete argv string array, including argv[0] when wanted. No implicit program name. |
+| `env` | The complete string-valued environment. Entries reach WASI in code-point key order; there is no inherited environment. Empty keys, `=` in keys and NUL bytes in keys/values are rejected. |
+| `intentId` | Nonempty string that seeds deterministic `random_get`. It identifies the semantic invocation, not its signature or worker attempt. |
+| `authorTimestampMs` | Nonnegative safe integer exposed by `clock_time_get`, converted to nanoseconds. It never advances with host elapsed time. |
+| `pageRoots` | Array of input names or `null`, defining `chronolog_pages.open(slot, pageSize)` roots. Empty arrays are valid. An entry cannot name `files` or `stdin`. |
+
+Argv and intent strings cannot contain NUL. Parameters are copied before asynchronous input loading; execution never reads a later mutable caller parameter object.
+
+Named inputs are the optional `files` tree, optional `stdin` blob, and inputs named in `pageRoots`. Every input must be consumed by one of these roles. Omitting `files` means an empty file map; omitting `stdin` means an empty byte stream. A tree is a canonical `chronolog-tree/v1` with normalized relative paths and exact graph links. Both initial files and guest-created files named `__proto__`, `constructor` or `toString` remain ordinary own entries through CAS encoding and decoding.
+
+Page roots are ordinary input links, so the derivation commits them and CAS collection sees their ancestry. `readMerklePageGraph()` validates the exact manifest, interior and leaf links before the runner stages them in a private execution overlay. A different named root cannot supply omitted dependencies through a warm cache. Synchronous page reads therefore behave identically with a warm or cold caller cache. A missing input is an unavailable computation; it is never replaced with an empty file or an empty page root. Private inputs and outputs use the requested CAS partition and its access scope. Public derivations still obey the existing salted-input rules.
+
+## Profile version, fuel and memory
+
+`wasi-proc-v1` is the versioned canonical contract. It fixes the bytecode instrumentation, NaN handling, instruction accounting, host fuel weights, stack cap, clock/RNG rules, input-image accounting and result format of this implementation. A change that affects accepted computations, observable output or usage requires a new profile version. Applications may additionally pin the exact Chronolog source version they deploy.
+
+The adapter always uses sovereign bytecode metering and the canonical executor. It admits no caller-supplied native jet or precompiled module. Internally it keeps at most eight compiled modules and at most 16 MiB of source bytes represented by those entries. Entries are keyed by raw program hash and memory limit under this fixed profile; failed compilations are removed. A fresh WebAssembly instance executes every call. This cache saves validation/compilation work and cannot reuse a process result or skip replay.
+
+`limits.maxMemoryBytes` must be at least one 64 KiB Wasm page. It independently limits guest linear memory and the hydrated input image. The latter counts program bytes, stdin and file content, file-tree metadata and paths, intent bytes, argv/environment bytes and pointer/terminator overhead, and each distinct page root's validated graph including links and per-node overhead. A strict bounded blob reader validates branch sizes, topology and explicit links before allocating output. Oversized input images fail with `WASI_PROCESS_INPUT_LIMIT`.
+
+The profile also derives a cumulative host-work ceiling (`runWasiProcess.maxHostBytes`) and a prepared-output-image ceiling from the same memory limit. Host work counts initial buffers, data copies, file resizing, paths/descriptors/page metadata, stream chunks and eight bytes per iovec scanned; it is checked before work or allocation. Empty writes do not allocate stream chunks, and streams are assembled without variadic argument limits. Exhaustion throws `WASI_HOST_LIMIT_EXCEEDED`. Complete output streams/files/page graphs, names and serialization reserves are checked before artifact preparation (`WASI_PROCESS_OUTPUT_LIMIT`). These conservative deterministic ceilings bound work and images, not total engine RSS: code compilation, temporary copies and the host's runtime have their own memory overhead. Repeated I/O can consume the cumulative ceiling even when little data remains live. Raising a descriptor's memory limit changes its derivation identity.
+
+`limits.maxFuel` is a positive safe integer. Wasm instruction usage and weighted host usage each obey the existing `wasi-proc-v1` fuel limits. The result records the complete deterministic `UsageVector`. Host storage or compilation failures leave evaluation unavailable; they do not establish a different valid process output.
+
+## Results, failures and retention
+
+`readWasiProcessResultNode(cas, refOrHash, partition)` checks the canonical metadata and its exact CAS graph links. It does not verify computation. The node has these fields:
+
+| Field | Content |
+| --- | --- |
+| `format` | `chronolog-wasi-process-result/v1` |
+| `exitCode` | WASI exit code, including nonzero exits. |
+| `stdoutRef`, `stderrRef` | Standard blob references. |
+| `filesRef` | A complete final file tree, including unchanged initial files. |
+| `committedPageRoots` | Handle-string to committed Merkle page-file reference. |
+| `usage` | Deterministic instruction and host-resource counters. |
+
+Use the standard bounded `readBlobDag(..., { canonical: true, maxBytes })` reader for untrusted claimed stdout/stderr or files, and `decodeTreeNode()` to inspect the file tree. File contents, streams and page roots are real graph edges; retaining the result retains the artifacts. The caller must keep an appropriate publication/retention owner until adopting or discarding them. A raw CAS put alone does not establish durable application ownership.
+
+A nonzero `proc_exit` produces a normal result with captured files and streams. Whether to adopt those outputs is application policy. A trap, stack exhaustion or fuel exhaustion produces no result node and publishes none of the guest's staged page writes to the caller CAS. The runner executes against a private overlay and copies only a completed result graph outward. If storage fails while publishing artifacts, a partial unrooted graph may remain; no application state or release authority is created.
+
+Fuel exhaustion is an atomic failed computation. It does not expose a recoverable Wasm stack, a successful partial result or a continuation. A resumable quantum requires a separately specified execution profile with serializable continuations, deterministic safe points and an explicit distinction between yield budget and hard failure limits. A checkpoint that an application writes explicitly can already be an input of another bounded process; it carries no proof of its own ancestry without verification of the producing computation.
+
+## Views, authoritative state and effects
+
+Use a captured `readView()` to select coherent input files and state, then derive a bounded process result. A local projection or `createLiveView()` may present that result at the captured revision. This requires no fact for every internal work unit. Live views can contain provisional state and may publish a completed derive while a newer input cut already exists; their values are not settlement certificates. A supervisor is responsible for liveness, retries and scheduling when no subscriber is watching.
+
+When a decision selects an input cut, changes authoritative state or releases an external action, it belongs in the application's log protocol. Before adopting outputs, independently verify the derivation and check the captured read set, process ownership and current state fences. Claims identify who asserted a result; signatures alone never prove its computation. Only the settled effect-release API and durable delivery supervisor may dispatch an accepted external effect. Their durable attempts and receipts survive guest rollback.
+
+This profile supplies the current WASI Preview 1 file/process subset and `chronolog_pages`. It does not supply Linux syscalls, fork/exec, shared-memory threads, sockets, signals, an interactive scheduler or arbitrary stack snapshots. Empty directories are not persisted as independent objects: directory creation/removal calls currently return success without recording directory objects. `poll_oneoff` returns `NOSYS`. Applications need a compatible WASI port or remain on their existing execution path.

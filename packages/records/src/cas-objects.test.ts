@@ -5,6 +5,7 @@ import {
   ContentAddressedStore,
   decodeDerivationNode,
   derivationInput,
+  derivationInputRefs,
   decodeEncBlobManifest,
   decodePackageNode,
   decodeTreeNode,
@@ -23,6 +24,47 @@ import {
 } from './index.js'
 
 describe('Unified CAS Merkle-DAG objects', () => {
+  it('round-trips the WASI process profile, prototype-named files and invocation environment keys', async () => {
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const names = ['__proto__', 'constructor', 'toString']
+    const tree = await putTreeDag(cas, Object.fromEntries(names.map(name => [name, `file:${name}`])))
+    const decodedTree = decodeTreeNode((await cas.get(tree.hash))!.bytes)
+    expect(Object.getPrototypeOf(decodedTree.entries)).toBe(Object.prototype)
+    expect(Object.keys(decodedTree.entries).sort()).toEqual(names)
+    for (const name of names) {
+      expect(Object.hasOwn(tree.tree.entries, name)).toBe(true)
+      expect(new TextDecoder().decode((await readBlobDag(cas, parseCasRef(decodedTree.entries[name]!)))!)).toBe(`file:${name}`)
+    }
+    const params = {
+      args: ['process'],
+      env: Object.fromEntries(names.map(name => [name, `env:${name}`])),
+      intentId: 'process-input',
+      authorTimestampMs: 0,
+      pageRoots: [],
+    }
+    const program = await putBlobDag(cas, Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0))
+    const stored = await putDerivationNode(cas, {
+      format: 'chronolog-drv/v2', profile: 'wasi-proc-v1', fn: casRef(program.hash),
+      inputs: [{ name: 'files', ref: tree.ref }], params,
+      limits: { maxFuel: 1000, maxMemoryBytes: 65_536 }, verifiable: true,
+    })
+    const decoded = decodeDerivationNode((await cas.get(stored.hash))!.bytes)
+    expect(decoded.profile).toBe('wasi-proc-v1')
+    expect(decoded.params).toEqual(params)
+    expect(Object.getPrototypeOf(decoded.params.env)).toBe(Object.prototype)
+    expect(Object.hasOwn(decoded.params.env as object, '__proto__')).toBe(true)
+    expect((await cas.reachable([stored.hash])).has(tree.hash)).toBe(true)
+
+    const namedInputs = derivationInputRefs({
+      ...decoded,
+      profile: 'quickjs-inline',
+      inputs: names.map(name => ({ name, ref: tree.ref })),
+    })
+    expect(Object.keys(namedInputs)).toEqual(names)
+    expect(Object.hasOwn(namedInputs, '__proto__')).toBe(true)
+    expect(namedInputs.__proto__).toBe(tree.ref)
+  })
+
   it('stores, stats, reads, and streams small and multi-chunk chronolog-blob/v1 DAGs', async () => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
 

@@ -4,6 +4,7 @@
  *   1. `chronolog-prop-qjs` over `quickjs-inline`
  *   2. Bounded `tla-ts`, including the ownership-fence model (OwnershipFences)
  *   3. Production application replay, request conflicts and stable command effect identities
+ *   4. WASI process derivation with logical time, intent-seeded randomness and page commits
  *
  * Runs the EXACT same verification workload across:
  *   - Two independent Node subprocesses
@@ -27,10 +28,11 @@ const { values } = parseArgs({ options: { 'chromium-executable': { type: 'string
 
 const PROBE_FN = `
 import { utf8 } from '@chronolog/canonical';
-import { ContentAddressedStore, MemoryBytesStore, decodeVerifyResultNode, putDerivationNode, putPackageDag, putTreeDag } from '@chronolog/records';
-import { evaluateDerivation, QuickJsSandbox, TopicKernel, verifyReducerPackage } from '@chronolog/materializer';
+import { casRef, ContentAddressedStore, MemoryBytesStore, decodeVerifyResultNode, putBlobDag, putDerivationNode, putPackageDag, putTreeDag } from '@chronolog/records';
+import { createWasiProcessRunner, decodeWasiProcessResultNode, evaluateDerivation, QuickJsSandbox, TopicKernel, verifyReducerPackage } from '@chronolog/materializer';
 import { DEFAULT_RUNTIME_MANIFEST, operationIdDigest } from '@chronolog/protocol';
 import { createTlaTsDerivationRunner } from './packages/verify/src/tla.ts';
+import { buildTestWasiProcWasm } from './packages/materializer/src/wasi-process-test-fixture.ts';
 
 const PINNED_TLA_REF = 'cas:sha256-' + '42'.repeat(32);
 const FENCES_SPEC = ${JSON.stringify(readFileSync(join(root, 'specs/tla/OwnershipFences.tla'), 'utf8'))};
@@ -84,6 +86,20 @@ export async function runVerifyProbe(wasmModule) {
       const node = await cas.get(result.outputHash, 'public');
       if (!node || decodeVerifyResultNode(node.bytes).verdict !== 'proved') throw new Error('model_verification_failed');
     }
+    const processCode = await putBlobDag(cas, buildTestWasiProcWasm());
+    const processFiles = await putTreeDag(cas, Object.fromEntries([['__proto__', 'ordinary file'], ['data/input.txt', 'process input']]));
+    const processDrv = await putDerivationNode(cas, {
+      format: 'chronolog-drv/v2', profile: 'wasi-proc-v1', fn: casRef(processCode.hash),
+      inputs: [{ name: 'files', ref: processFiles.ref }],
+      params: { args: ['deterministic-process'], env: { LANG: 'C' }, intentId: 'process-determinism-probe', authorTimestampMs: 1700000000000, pageRoots: [] },
+      limits: { maxMemoryBytes: 16 * 1024 * 1024, maxFuel: 1000000 }, verifiable: true,
+    });
+    const processResult = await evaluateDerivation({
+      drvRefOrHash: processDrv.ref, cas,
+      runners: { 'wasi-proc-v1': { '*': createWasiProcessRunner() } },
+    });
+    const processNode = await cas.get(processResult.outputHash, 'public');
+    if (!processNode || decodeWasiProcessResultNode(processNode.bytes).exitCode !== 0) throw new Error('process_derivation_failed');
     const genesis = {
       version: 1, privateLog: false, salt: new Uint8Array(16).fill(7),
       initialTopics: { $reducers: { runtime: { js: DEFAULT_RUNTIME_MANIFEST.js, builtins: {} }, imports: {}, topics: { app: { module: pkg.ref } } }, app: null },
@@ -102,7 +118,8 @@ export async function runVerifyProbe(wasmModule) {
       outcomes: computed.outcomes.map(outcome => ({ outcome: outcome.outcome, events: outcome.events.map(event => event.id) })) };
     kernel.dispose();
     return { qjsDrv: qjs.drvRef, qjsOut: qjs.outputRef, tlaDrv: tla.drvRef, tlaOut: tla.outputRef,
-      fencesDrv: fences.drvRef, fencesOut: fences.outputRef, application };
+      fencesDrv: fences.drvRef, fencesOut: fences.outputRef,
+      processDrv: processResult.drvRef, processOut: processResult.outputRef, application };
 
   } finally {
     sandbox.dispose();

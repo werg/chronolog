@@ -1,0 +1,117 @@
+import { computeCasHash, decodeCasNode, type ContentAddressedStore } from '@chronolog/records'
+
+/** Local admission limits for one public content-graph traversal, including cached nodes. */
+export interface ContentFetchLimits {
+  /** Number of supplied roots, before deduplication. */
+  readonly maxRoots: number
+  /** Number of distinct nodes in the complete reachable graph. */
+  readonly maxNodes: number
+  /** Sum of canonical encoded node bytes, including payloads and explicit links. */
+  readonly maxBytes: number
+  /** Sum of explicit links across the distinct visited nodes. */
+  readonly maxEdges: number
+}
+
+interface ContentResponse {
+  readonly nodes: readonly { readonly hash: string; readonly encoded: Uint8Array; readonly partition: 'public' | 'private' }[]
+  readonly absent: readonly string[]
+}
+
+const HASH = /^[0-9a-f]{64}$/u
+// Preserve the readonly API types; Array.isArray's built-in predicate narrows them to any[].
+const isArray = (value: unknown): boolean => Array.isArray(value)
+
+/**
+ * Traverse cached nodes as well as downloaded ones. Each received batch is admitted in full
+ * before any of it is stored or followed. Earlier valid batches may remain cached on failure;
+ * fetching does not create retention or application authority. Transport response allocation
+ * is outside these limits and must have its own transport-level bound.
+ */
+export async function fetchBoundedContent(
+  cas: ContentAddressedStore,
+  roots: readonly string[],
+  limits: ContentFetchLimits,
+  fetch?: (hashes: readonly string[]) => Promise<ContentResponse>,
+): Promise<number> {
+  // Capture limits and roots before the first await: a mutable caller cannot expand the budget.
+  const { maxRoots, maxNodes, maxBytes, maxEdges } = limits
+  if ([maxRoots, maxNodes, maxBytes, maxEdges].some(value => !Number.isSafeInteger(value) || value < 0)) {
+    throw new Error('CONTENT_FETCH_LIMITS_INVALID')
+  }
+  if (!isArray(roots) || roots.length > maxRoots) throw new Error('CONTENT_FETCH_LIMIT_EXCEEDED:roots')
+  const pending: string[] = []
+  const discovered = new Set<string>()
+  const visited = new Set<string>()
+  const discover = (hash: string): void => {
+    if (typeof hash !== 'string' || !HASH.test(hash)) throw new Error('CONTENT_FETCH_HASH_INVALID')
+    if (discovered.has(hash)) return
+    if (discovered.size >= maxNodes) throw new Error('CONTENT_FETCH_LIMIT_EXCEEDED:nodes')
+    discovered.add(hash)
+    pending.push(hash)
+  }
+  for (const hash of roots) discover(hash)
+  let bytes = 0
+  let edges = 0
+  let fetched = 0
+  let cursor = 0
+  const admit = (hash: string, encoded: Uint8Array): readonly string[] => {
+    if (encoded.byteLength > maxBytes - bytes) throw new Error('CONTENT_FETCH_LIMIT_EXCEEDED:bytes')
+    bytes += encoded.byteLength
+    const node = decodeCasNode(encoded)
+    if (node.links.some((link, index) => index > 0 && link <= node.links[index - 1]!) || computeCasHash(node.bytes, node.links) !== hash) {
+      throw new Error('CONTENT_FETCH_NODE_INVALID')
+    }
+    if (node.links.length > maxEdges - edges) throw new Error('CONTENT_FETCH_LIMIT_EXCEEDED:edges')
+    edges += node.links.length
+    return node.links
+  }
+  while (cursor < pending.length) {
+    // A byte-capped host can answer one requested node at a time. Discard processed queue
+    // prefixes so unanswered-node retries cannot retain quadratic bookkeeping history.
+    if (cursor >= 1024 && cursor >= pending.length / 2) { pending.splice(0, cursor); cursor = 0 }
+    const batch = pending.slice(cursor, cursor + 1024)
+    cursor += batch.length
+    const missing: string[] = []
+    for (const hash of batch) {
+      if (visited.has(hash)) continue
+      const encoded = await cas.getRaw(hash, 'public')
+      if (encoded === null) { missing.push(hash); continue }
+      const links = admit(hash, encoded)
+      visited.add(hash)
+      for (const link of links) discover(link)
+    }
+    if (missing.length === 0) continue
+    if (fetch === undefined) throw new Error(`CONTENT_MISSING:${missing[0]}`)
+    const response = await fetch(missing)
+    const requested = new Set(missing)
+    if (response === null || typeof response !== 'object' || !isArray(response.nodes) || !isArray(response.absent) ||
+        response.nodes.length > missing.length || response.absent.length > missing.length ||
+        response.absent.some(hash => !requested.has(hash))) throw new Error('CONTENT_FETCH_RESPONSE_INVALID')
+    if (response.absent.length > 0) throw new Error(`CONTENT_MISSING:${response.absent[0]}`)
+    if (response.nodes.length === 0) throw new Error('CONTENT_FETCH_NO_PROGRESS')
+    const answered = new Set<string>()
+    const captured: { hash: string; bytes: Uint8Array; partition: 'public' }[] = []
+    const children = new Set<string>()
+    for (const item of response.nodes) {
+      if (item === null || typeof item !== 'object' || !requested.has(item.hash) || answered.has(item.hash) ||
+          item.partition !== 'public' || !(item.encoded instanceof Uint8Array)) throw new Error('CONTENT_FETCH_RESPONSE_INVALID')
+      // Check the budget before copying a response buffer. The private copy is also what CAS
+      // verifies and stores, so a host cannot mutate bytes between inspection and persistence.
+      if (item.encoded.byteLength > maxBytes - bytes) throw new Error('CONTENT_FETCH_LIMIT_EXCEEDED:bytes')
+      const encoded = new Uint8Array(item.encoded)
+      const links = admit(item.hash, encoded)
+      answered.add(item.hash)
+      captured.push({ hash: item.hash, bytes: encoded, partition: 'public' })
+      for (const link of links) if (!discovered.has(link)) children.add(link)
+      if (children.size > maxNodes - discovered.size) throw new Error('CONTENT_FETCH_LIMIT_EXCEEDED:nodes')
+    }
+    await cas.putManyVerified(captured)
+    fetched += captured.length
+    for (const hash of answered) visited.add(hash)
+    for (const link of children) discover(link)
+    // A real host may stop a response at its byte cap. Require progress, then retry only the
+    // unanswered requested nodes; they remain within the original distinct-node budget.
+    for (const hash of missing) if (!answered.has(hash)) pending.push(hash)
+  }
+  return fetched
+}

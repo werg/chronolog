@@ -9,6 +9,7 @@ import {
   type CasPartition,
   type ChronologDerivationNode,
   type ContentAddressedStore,
+  type DerivationProfile,
 } from '@chronolog/records'
 import { MissingDependencyError } from './quickjs-sandbox.js'
 import type { ReducerSandbox } from './reducer-host.js'
@@ -21,13 +22,22 @@ export class DerivationNotVerifiableError extends Error {
   constructor(readonly drvHash: string) { super(`DRV_NOT_VERIFIABLE:${drvHash}`) }
 }
 
-export type WasiDerivationRunner = (
+export type DerivationRunner = (
   drv: ChronologDerivationNode,
   /** Every input's ref by name (salted inputs already opened). */
   inputs: Readonly<Record<string, string>>,
   cas: ContentAddressedStore,
   partition: CasPartition,
 ) => Promise<string>
+
+/** Compatibility name for deterministic CAS-backed WASI runner implementations. */
+export type WasiDerivationRunner = DerivationRunner
+
+/** Built-in QuickJS and replay profiles cannot be replaced by a host registration. */
+export type RegisteredDerivationProfile = Extract<DerivationProfile, 'wasi-cas-v1' | 'wasi-proc-v1'>
+
+/** A wildcard applies only within its declared execution profile. */
+export type DerivationRunnerRegistry = Readonly<Partial<Record<RegisteredDerivationProfile, Readonly<Record<string, DerivationRunner>>>>>
 
 export interface DerivationMemoCache {
   get(drvHash: string): Promise<string | null>
@@ -57,10 +67,13 @@ export function createBytesStoreDerivationMemo(store: BytesStore, prefix = 'drv-
 export interface EvaluateDerivationOptions {
   readonly drvRefOrHash: string
   readonly cas: ContentAddressedStore
-  readonly sandbox: ReducerSandbox
+  /** Required only by the built-in `quickjs-inline` profile. */
+  readonly sandbox?: ReducerSandbox
   readonly partition?: CasPartition
   readonly memo?: DerivationMemoCache
   readonly skipMemo?: boolean
+  readonly runners?: DerivationRunnerRegistry
+  /** Existing wasi-cas-v1 registrations; never used for another profile. Prefer `runners`. */
   readonly wasiRunners?: Readonly<Record<string, WasiDerivationRunner>>
   readonly imports?: Readonly<Record<string, string>>
   /** Runtime dependencies for the pinned Chronolog replay engine (e.g. SQLite's deterministic driver). */
@@ -80,10 +93,10 @@ export interface DerivationEvalResult {
 /**
  * Evaluate a content-addressed chronolog-drv/v2 derivation deterministically (CAS -> CAS).
  * - 'quickjs-inline' derivations execute directly in QuickJsSandbox (zero external authority).
- * - 'wasi-cas-v1' derivations execute via a registered deterministic CAS-backed runner.
+ * - WASI derivations execute via a deterministic CAS-backed runner registered for their profile.
  * Results are permanently memoizable by drvHash because execution is pure and deterministic.
  */
-const verifiedMemo = new WeakMap<DerivationMemoCache, Map<string, { output: string; sandbox: ReducerSandbox; runner: WasiDerivationRunner | undefined }>>()
+const verifiedMemo = new WeakMap<DerivationMemoCache, Map<string, { output: string; sandbox: ReducerSandbox | undefined; runner: DerivationRunner | undefined }>>()
 
 export async function evaluateDerivation(options: EvaluateDerivationOptions): Promise<DerivationEvalResult> {
   const drvHash = tryParseCasRef(options.drvRefOrHash) ?? options.drvRefOrHash
@@ -91,9 +104,12 @@ export async function evaluateDerivation(options: EvaluateDerivationOptions): Pr
   const partition: CasPartition = options.partition ?? 'public'
   const drvNode = await options.cas.get(drvHash, partition)
   if (drvNode === null) throw new MissingDependencyError(drvHash, 'cas')
-  const drv = decodeDerivationNode(drvNode.bytes)
+  const drv = decodeDerivationNode(drvNode.bytes, drvNode.links)
   if (!drv.verifiable) throw new DerivationNotVerifiableError(drvHash)
-  const runner = drv.profile === 'wasi-cas-v1' ? options.wasiRunners?.[drv.fn] ?? options.wasiRunners?.['*'] : undefined
+  const registrations = drv.profile === 'wasi-cas-v1'
+    ? options.runners?.[drv.profile] ?? options.wasiRunners
+    : drv.profile === 'wasi-proc-v1' ? options.runners?.[drv.profile] : undefined
+  const runner = registrations?.[drv.fn] ?? registrations?.['*']
   const hasCustomImports = options.imports !== undefined && Object.keys(options.imports).length > 0
   const memoEligible = !hasCustomImports && options.replayOptions === undefined
   const local = options.memo === undefined ? undefined : verifiedMemo.get(options.memo)?.get(drvHash)
@@ -105,6 +121,7 @@ export async function evaluateDerivation(options: EvaluateDerivationOptions): Pr
 
   let outputHash: string
   if (drv.profile === 'quickjs-inline') {
+    if (options.sandbox === undefined) throw new Error('DERIVATION_SANDBOX_MISSING:quickjs-inline')
     // If `drv.fn` is a `chronolog-pkg/v1` declaring pinned `chronolog/*` dependencies, prefer
     // those exact CAS-pinned hashes over the host's installed `STANDARD_MODULE_IMPORTS` so
     // replay stays deterministic across Chronolog versions!
@@ -170,7 +187,7 @@ export async function evaluateDerivation(options: EvaluateDerivationOptions): Pr
     outputHash = await runReplayDerivation(drv, options.cas, partition, options.replayOptions)
   } else {
     if (runner === undefined) {
-      throw new Error(`DERIVATION_WASI_RUNNER_MISSING:${drv.fn}`)
+      throw new Error(`DERIVATION_RUNNER_MISSING:${drv.profile}:${drv.fn}`)
     }
     const rawOut = await runner(drv, inputs, options.cas, partition)
     const parsedOut = tryParseCasRef(rawOut) ?? rawOut

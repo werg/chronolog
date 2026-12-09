@@ -4,7 +4,7 @@ Chronolog has one model for every derived value: reducer packages built from sou
 
 ## The model in brief
 
-1. **Derivation.** A `chronolog-drv/v2` node names a pinned `fn`, pinned inputs (private ones salted), params and limits. `profile` says how to re-run it: `quickjs-inline`, `wasi-cas-v1` (including the pinned esbuild-wasm packer), `chronolog-replay-v1` (snapshots and checkpoints), or `external` (not re-runnable, so `verifiable: false`).
+1. **Derivation.** A `chronolog-drv/v2` node names a pinned `fn`, pinned inputs (private ones salted), params and limits. `profile` says how to re-run it: `quickjs-inline`, `wasi-cas-v1` (including the pinned esbuild-wasm packer), `wasi-proc-v1` (bounded deterministic processes), `chronolog-replay-v1` (snapshots and checkpoints), or `external` (not re-runnable, so `verifiable: false`).
 2. **Claim.** A signer vouches `{ kind, drvRef, outputRef, runtime, steps? }` with an ML-DSA-65 signature. Sealed snapshots carry their sealer's claim in the bundle header.
 3. **Use.** Every client independently verifies the computation. `ClaimVerifier` recomputes; a signer or quorum cannot substitute for that result.
 4. **Replay ancestry.** A previous computation (`base`) is independently replayed before its suffix. State-only asserted ancestry is rejected. Coverage identifies operations; it does not certify their computed state.
@@ -17,6 +17,7 @@ Chronolog has one model for every derived value: reducer packages built from sou
 ## Contents
 
 - [Derivation nodes](#derivation-nodes)
+- [Process derivations and views](#process-derivations-and-views)
 - [Salted private inputs](#salted-private-inputs)
 - [Claims](#claims)
 - [Where derivations appear](#where-derivations-appear)
@@ -35,13 +36,23 @@ A `chronolog-drv/v2` node is canonical CBOR in the CAS:
 | Field | Meaning |
 |---|---|
 | `fn` | The pinned function (`cas:sha256-…`): a builder package, a WASI module, the replay engine descriptor, or an identifier of an external tool. |
-| `profile` | How `fn` runs: `quickjs-inline`, `wasi-cas-v1`, `chronolog-replay-v1`, or `external` (not runnable by Chronolog). |
+| `profile` | How `fn` runs: `quickjs-inline`, `wasi-cas-v1`, `wasi-proc-v1`, `chronolog-replay-v1`, or `external` (not runnable by Chronolog). |
 | `inputs` | `[{ name, ref }]` for public inputs, `[{ name, salted, sealed, group, epoch }]` for private ones, sorted by unique `name`. |
 | `params` | Canonical JSON parameters. |
 | `limits` | `maxMemoryBytes`, `maxFuel`. |
 | `verifiable` | `false` for an `external` build, `true` otherwise. |
 
 `evaluateDerivation()` runs a node deterministically (CAS to CAS) and memoizes `drvHash -> outputHash` only for complete recomputations. `derivationInputRefs(node)` and `derivationInput(node, name)` read public inputs.
+
+External execution adapters register by profile and function: `runners[profile][fn]`, with an optional `'*'` fallback inside that profile. `createWasiCasRunner()` and `createWasiProcessRunner()` use this interface. The older `wasiRunners` option remains a compatibility alias only for `wasi-cas-v1`; it cannot execute a process descriptor. An explicitly supplied profile map replaces that alias, including when the map is empty. The direct evaluator needs a `sandbox` only for `quickjs-inline`. Sessions accept the same `runners` option, and `verificationRunners` supplies their default audit/verification registry. A registered runner implements the profile's pinned computation; registering a host callback does not prove its correctness.
+
+## Process derivations and views
+
+`createWasiProcessRunner()` evaluates a complete, explicit command through the same derivation API. The `wasi-proc-v1` profile binds the Wasm program, argv, environment, stdin, initial file tree and page roots, logical time, RNG intent, fuel and memory limits. It returns a `chronolog-wasi-process-result/v1` CAS node containing the exit code, stdout/stderr/file references, committed page roots and deterministic usage. The runner admits no host filesystem, network, native jet, external precompiled-module override or wall clock. See [Deterministic WASI processes](WASI_PROCESSES.md) for the exact contract, examples, limits and failure behavior.
+
+A bounded computation over a captured input cut can be a derived view. Its artifacts and intermediate cache values need no new fact merely because a worker computed them. `readView()` captures coherent inputs; `createLiveView()` and `createProjection()` can derive revision-tagged presentation values. These host callbacks do not execute in consensus, establish finality or authorize state changes. A supervisor must drive computations that must progress without view subscribers or new input facts.
+
+An application records facts for decisions that select authoritative inputs, schedules, state adoption or external effects. It verifies a process derivation before adopting its files, checks the captured read set and current ownership/state fences, and releases effects only through the existing settled effect-release and durable-delivery APIs. An attestation authenticates who claimed an output; independent replay establishes whether that output is correct. A deterministic step may consume an earlier application checkpoint as a CAS input, but this profile does not serialize arbitrary Wasm stacks or turn fuel traps into continuations.
 
 ## Salted private inputs
 

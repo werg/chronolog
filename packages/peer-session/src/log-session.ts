@@ -152,6 +152,8 @@ import type {
 } from './datalog-authority.js'
 import { decodeLogWire, encodeLogWire } from './log-wire.js'
 import { NegentropyIndex } from './negentropy-index.js'
+import { fetchBoundedContent, type ContentFetchLimits } from './content-fetch.js'
+export type { ContentFetchLimits } from './content-fetch.js'
 
 // ---------------------------------------------------------------------------
 // 1. Identities, PQ Lockboxes, Encryption & Notification Views
@@ -6394,10 +6396,17 @@ export class LogSession {
 
   /**
    * Fetch public content of the log (and everything it links) into the module store. Throws
-   * `CONTENT_MISSING` when the host does not hold a node.
+   * `CONTENT_MISSING` when the host does not hold a node. With explicit limits, validates the
+   * entire reachable graph, including cached roots with missing descendants, and checks each
+   * fetched batch before storing or following it. Limits do not establish retention ownership.
    */
-  async fetchContent(hashes: readonly string[]): Promise<number> {
+  async fetchContent(hashes: readonly string[], limits?: ContentFetchLimits): Promise<number> {
     const cas = this.#modulePrograms?.options.cas
+    if (limits !== undefined) {
+      if (cas === undefined) throw new Error('CONTENT_FETCH_UNAVAILABLE')
+      const host = this.host
+      return fetchBoundedContent(cas, hashes, limits, host === null ? undefined : requested => host.getContent(this.logId, requested))
+    }
     if (cas === undefined || !this.host) return 0
     const want = [...new Set(hashes)]
     const seen = new Set<string>()

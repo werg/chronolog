@@ -86,6 +86,10 @@ Object codecs (`cas-objects.ts`):
 
 References use `casRef`, `parseCasRef` and `tryParseCasRef` (`cas:sha256-<64 hex>`). See [CAS, packages and derivations](../../docs/PACKAGES_AND_DERIVATIONS.md).
 
+For untrusted computation inputs, use `readBlobDag(cas, hash, partition, { canonical: true, maxBytes })` directly. This mode requires a nonnegative safe byte limit and accepts a linkless raw leaf or the exact tree topology produced by `putBlobDag`. It checks branch metadata before decoding, authenticates every explicit child link, and checks subtree and leaf lengths at their expected depth. A false zero-byte claim or a repeatedly nested DAG cannot turn a small declared input into unbounded traversal. The ordinary `statBlobDag` metadata read alone does not establish those guarantees. `decodeDerivationNode(bytes, links)` additionally checks a derivation's exact explicit function/input links; the evaluator always uses that check before execution or memo reuse.
+
+`readMerklePageGraph(cas, rootHash, partition, { maxBytes })` validates and returns a complete typed page-file graph for a synchronous executor. Manifest links must name the declared tree root, interior links must match their nonzero hash slots, and leaves must have the declared page size and no child links. The budget counts each distinct node's payload, 32 bytes per link and 64 bytes of metadata. Sparse logical length does not allocate its full contents. The returned graph can be staged in an isolated CAS without depending on the caller's cache or on unrelated inputs supplying missing edges.
+
 ## Framed channels
 
 `FramedPeerConnection` (a reliable lane plus a `PeerLiveLane`), `framePeerMessageChannels`, `frameMessageChannel`, `framePeerStream`, `frameLivePeerStream`, with bounded message sizes (`PEER_MESSAGE_LIMITS`), credit-based backpressure and write deadlines. WebRTC and WebSocket transports both use this framing.
