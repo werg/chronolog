@@ -12,6 +12,7 @@ export {
 export { WasiProcessRejectedError, WasiProcessInputMissingError } from './wasi-process-errors.js'
 export * from './derive-bridge.js'
 export * from './derivation-table.js'
+export * from './continuation-chain.js'
 export { DEFAULT_VM_IMAGE_BUDGET_BYTES, setVmImageBudget, vmImageBudget } from './quickjs-images.js'
 export * from './wasm-sandbox.js'
 export * from './derivation.js'

@@ -55,6 +55,21 @@ Replay ancestry is bounded to 64 recursive levels. An evaluator does not accept 
 
 `TopicKernel.evaluateTransition()` and replay step proofs check a conditional transition from a supplied pre-state. They do not authenticate that pre-state as log truth, and cannot produce a verified frontier receipt or install live state. This preserves bounded step checks without a state-trust bootstrap path.
 
+## Finite computation prefixes (`continuation-chain.ts`)
+
+`ContinuationChain` uses the existing `DerivationTable` to extend an application-authorized
+checkpoint through a bounded number of independently executed steps. A definition pins the
+descriptor, interpreted revision, process incarnation, immutable input roots, logical work and
+clock. `advance()` returns a finite frontier even for an endless computation; `verifyCandidate()`
+checks every intermediate step before adopting a received tail atomically. Waiting and terminated
+states return immediately. `advanceContinuationRound()` gives already discovered runnable chains
+one step each under a bounded round-robin policy.
+
+The host must supply its existing seed-acceptance policy and the same public CAS used by the
+derivation table. These helpers create neither log operations nor effect authority. A descriptor
+must implement the continuation output ABI under a separately qualified execution profile; this
+API does not register native Linux. See [verified finite computation prefixes](../../docs/CONTINUATION_CHAINS.md).
+
 ## Standard modules (`@chronolog/materializer/std-modules`)
 
 `STANDARD_MODULE_SOURCES`, `STANDARD_MODULE_IMPORTS`, `STANDARD_MODULE_BUILTINS`,

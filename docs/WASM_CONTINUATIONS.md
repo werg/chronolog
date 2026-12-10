@@ -142,6 +142,28 @@ arbitrary float or reference state as JSON. Normalizers can supply existing expo
 original globals so semantic names such as `current_task` do not depend on debug sections. The
 compiler includes those names in its emitted export aliases and therefore its transformed hash.
 
+New compiler outputs also carry a
+[`chronolog-native-continuation-inventory/v1` inventory](../tools/prototypes/native-continuation-inventory.ts).
+It enumerates the guest and control memories, their sharing and bounds, every global and its
+separate-ledger or saved-image role, fixed tables, data and element segments, function exports,
+and host imports. It identifies the saved Asyncify-state and poll-enabled globals explicitly, so
+an adapter can refuse a received rewinding or polling-disabled image before creating an instance.
+The inventory is produced from the admitted module; a received manifest cannot declare its own
+missing state away. The consuming adapter must pin this metadata alongside the code and compiler.
+
+This inventory makes unresolved obligations explicit. Passive data is labelled
+`audited-constructor-normalization`, not serialized or universally reconstructible. Mutable
+tables, references and exceptions remain refused. The adapter must supply its complete host-frame,
+executable-generation and resource inventory; independent execution still establishes ancestry.
+The compiler rejects source inputs above 64 MiB before copying, hashing or decoding them, but this
+size ceiling is not a general bound on Binaryen's nonlinear transformation cost. Frozen earlier
+fixture compilers retain their original metadata and are not silently upgraded.
+
+The [inventory verification suite](../packages/verify/src/native-continuation-inventory.test.ts)
+checks exact engine-visible state coverage, explicit passive-segment obligations, unsupported
+state refusal and generated fresh-instance equivalence. The OS adapter separately checks the
+bounded received snapshot graph before allocating Wasm memories or running normalization imports.
+
 Memory maxima are clamped in the actual memory declaration, including imported shared memories.
 The existing production cost of `memory.grow` remains one opcode; the native adapter must check
 aggregate guest and private-stack capacity before allocation or restoration. Per-memory maxima
@@ -311,12 +333,14 @@ prematurely, and syscall/clone postludes complete exactly once. Removing the sav
 causes restoration to fail. This is a fixed callback-clone fixture, not arbitrary POSIX fork,
 general signal/exec replacement, untrusted checkpoint admission or automatic instruction fuel.
 
-## Next real-kernel gate
+## Qualification beyond the original userspace gate
 
-The next integration must run that real kernel worker and userspace with automatic checkpoints
-through their foreign-call graph and serialized host resources. Its acceptance test must destroy
-the participating instances at quantum boundaries and reproduce uninterrupted process state and
-observable syscall results from the restored prefix.
+The companion [native Linux work](https://github.com/werg/chronolog-os/pull/2) extends the
+original userspace gate with automatic kernel/user checkpoints, deterministic logical preemption,
+bounded received-state admission, nested signal/exec qualification and paged CAS persistence.
+Those source-pinned conformance fixtures retain their own compiler and host identities. Their
+acceptance tests destroy participating instances at selected boundaries and compare complete
+successors with the retained execution. They do not automatically qualify arbitrary executables.
 
 In particular, the direct-Wasm Linux candidates' worker parking and atomic waits require a real
 deterministic logical scheduler with serialized wait/wake state; replacing waits with no-ops is
@@ -329,6 +353,12 @@ Only after that gate can a complete bounded step become a new standard derivatio
 seed-bound tail verification under the application's checkpoint policy, optional off-log caching
 and the existing explicit adoption/effect protocol. These experiments narrow the execution uncertainty; they do not mark
 the full arbitrary-WASI or direct-Linux milestones complete.
+
+[Verified finite computation prefixes](CONTINUATION_CHAINS.md) now supply the generic bounded
+tail contract through the existing derivation table. The executable evidence uses an ordinary
+QuickJS descriptor. A native adapter must separately bind its exact canonical step allowance,
+actual accumulated work, logical clock, input cut, complete state and failure classifications;
+its soft polling allowance cannot be assumed to equal exact guest instruction consumption.
 
 The transformation mechanics are documented in the pinned upstream
 [Binaryen 123 Asyncify implementation](https://github.com/WebAssembly/binaryen/blob/version_123/src/passes/Asyncify.cpp).
