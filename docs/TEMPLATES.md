@@ -36,23 +36,33 @@ template upgrades.
 ## Upgrade logs when the template changes
 
 ```ts
-import { dryRunReducerUpgrade, planReducerSync } from '@chronolog/peer-session/kernel'
+import { normalizeJsonValue } from '@chronolog/peer-session'
+import {
+  dryRunReducerUpgrade, planReducerSync, type ReducersStateLike, type SealsStateLike,
+} from '@chronolog/peer-session/kernel'
 
 const plan = await planReducerSync({
-  current: await session.topic('$reducers'),
-  seals: await session.topic('$seals'),
+  current: await session.topic('$reducers') as ReducersStateLike,
+  seals: await session.topic('$seals') as SealsStateLike,
   includeStandardModules: true, // optional: also diff pinned chronolog/* std modules
   ...template,
 })
 if (plan.input) {
+  const sources: Readonly<Record<string, string>> = template.imports ?? {}
   for (const spec of plan.changedImports) {
-    if (template.imports?.[spec] !== undefined) {
-      const dry = await dryRunReducerUpgrade({ specifier: spec, source: template.imports[spec] })
+    const source = sources[spec]
+    if (source !== undefined) {
+      const dry = await dryRunReducerUpgrade({ specifier: spec, source })
       if (!dry.ok) throw Error(dry.error)
     }
   }
   await session.mergeFacts({ publicOps: [], encryptedEnvelopes: [], casNodes: plan.casNodes, retentions: [], evidence: [] })
-  await session.submit({ visibility: 'public', operationId: `template-${version}`, updates: [{ topic: '$reducers', input: plan.input }] })
+  const upgrade = await session.submit({
+    visibility: 'public', operationId: `template-${version}`,
+    updates: [{ topic: '$reducers', input: normalizeJsonValue(plan.input) }],
+  })
+  const result = await upgrade.materialized()
+  if (result.outcome !== 'accepted') throw Error(result.rejectionCode ?? 'Upgrade failed')
 }
 ```
 

@@ -1,4 +1,5 @@
-import { generateSigningKeyPair } from '@chronolog/protocol'
+import { generateSigningKeyPair, normalizeJsonValue } from '@chronolog/protocol'
+import { readFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { describe, expect, it } from 'vitest'
 import { bytesToHex, utf8 } from '@chronolog/canonical'
@@ -11,6 +12,7 @@ import {
   openApplicationDevice,
 } from './index.js'
 import { createFramedPeerConnectionPair } from './network-wire.js'
+import { planReducerSync, type ReducersStateLike, type SealsStateLike } from './reducer-sync.js'
 
 
 function newMemoryDevice() {
@@ -215,6 +217,62 @@ describe('Unified CAS, subgraph peer pull, HTTP CAS mirrors, private app code, R
       await new Promise<void>(resolve => server.close(() => resolve()))
       await admin.close()
       await blind.close()
+    }
+  })
+
+  it('adds packages.versions to a live registry without rewriting its releases or revocations', async () => {
+    // Frozen chronolog/registry bytes from std-programs.generated.ts immediately before a476af6.
+    const legacy = readFileSync(new URL('../../../test/fixtures/registry/b73a4cd.mjs', import.meta.url), 'utf8')
+    const device = await newMemoryDevice()
+    const genesis = await createLogGenesis({
+      creator: { publicKey: device.identity.publicKey },
+      privateLog: false,
+      imports: { 'chronolog/registry': legacy },
+      topics: { packages: { module: 'chronolog/registry', export: 'packageRegistry' } },
+    })
+    const session = await createApplicationSession({ device, genesis: genesis.genesisBytes, casNodes: genesis.casNodes })
+    try {
+      const registry = new RegistryClient(session)
+      const name = 'python'
+      const publish = (version: string) => registry.publish({
+        name, version, pkgRef: 'cas:sha256-' + computeBlobDagHash(utf8(version)), runtime: 'wasi-proc-v3',
+      })
+      await publish('3.13.0')
+      await publish('3.13.1')
+      await session.command('packages.revoke', { name, version: '3.13.0' }, { awaitMaterialized: true })
+      const previous = await registry.resolve(name, '3.13.1')
+      expect(previous).not.toBeNull()
+      await registry.attestAudit({ pkgRef: previous!.pkgRef, verdict: 'revoked' })
+      const before = session.topic('packages')
+      await expect(registry.versions(name)).rejects.toThrow('APPLICATION_QUERY_UNKNOWN:packages.versions')
+
+      const planUpgrade = () => planReducerSync({
+        current: session.topic('$reducers') as ReducersStateLike,
+        seals: session.topic('$seals') as SealsStateLike,
+        includeStandardModules: ['chronolog/registry'],
+      })
+      const plan = await planUpgrade()
+      expect(plan.changedImports).toEqual(['chronolog/registry'])
+      expect(plan.changedTopics).toEqual([])
+      expect(plan.blockedBySeals).toEqual([])
+      await session.mergeFacts({ publicOps: [], encryptedEnvelopes: [], casNodes: plan.casNodes, retentions: [], evidence: [] })
+      const upgrade = await session.submit({
+        visibility: 'public', updates: [{ topic: '$reducers', input: normalizeJsonValue(plan.input) }],
+      })
+      expect((await upgrade.materialized()).outcome).toBe('accepted')
+      expect(session.topic('packages')).toEqual(before)
+      expect((await planUpgrade()).input).toBeNull()
+      expect(await registry.resolve(name, '3.13.1')).toMatchObject({
+        pkgRef: previous!.pkgRef, attestations: [{ kind: 'audit', verdict: 'revoked' }],
+      })
+      await publish('3.13.2')
+      expect(await registry.versions(name)).toMatchObject([
+        { version: '3.13.0', revoked: true },
+        { version: '3.13.1', revoked: true },
+        { version: '3.13.2', revoked: false },
+      ])
+    } finally {
+      await session.close()
     }
   })
 
