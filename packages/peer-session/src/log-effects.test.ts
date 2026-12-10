@@ -5,7 +5,7 @@ import { effectPayloadDigest, type EffectProgramConfig } from '../../protocol/sr
 import { bindLogEffects } from './effects-program.js'
 import { createTransactionalEffectSink, type EffectSink } from './effect-delivery.js'
 import { LogApplicationSession } from './log-application.js'
-import { LogService, admitPrincipal, createLog, createLogIdentity } from './log-session.js'
+import { LogService, admitPrincipal, createLog, createLogIdentity, generateEpochKey, groupEpoch } from './log-session.js'
 import { EFFECTS_PROGRAM_REF } from './effect-release.js'
 
 /** A payments program: each request names its effect by `ctx.effectId`, so a retry names the same one. */
@@ -59,6 +59,52 @@ function ledger(app: LogApplicationSession, store = new MemoryBytesStore()) {
 }
 
 describe('effects on the page log', () => {
+  it('settles a private effect and lets a cold member read only the encrypted response reference', async context => {
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const owner = createLogIdentity()
+    const group = 'a1'.repeat(32), key = generateEpochKey()
+    const genesis = await createLog(host, {
+      creator: owner, initialGroups: [groupEpoch(group, key)],
+      domains: [{ domain: 'app', label: group, isDefaultDomain: true, topics: ['payments', 'responses', 'effects'], order: 'arrival' }],
+    })
+    const open = async () => {
+      const app = await LogApplicationSession.open({ genesis, host, identity: owner, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+      context.onTestFinished(() => app.close())
+      app.session.setGroupKey(group, 1, key)
+      await app.sync()
+      return app
+    }
+    const gateway = await open()
+    for (const [topic, source] of [
+      ['payments', PAYMENTS],
+      ['responses', 'export default { reduce(state, tx) { return { ok: true, state: tx.payload }; }, query(state) { return state; } };'],
+    ] as const) {
+      const module = 'cas:sha256-' + await gateway.cas.put(utf8(source), [], 'public')
+      expect((await gateway.session.bindTopic({ domain: 'app', topic, module, initialState: null })).ok).toBe(true)
+    }
+    await bindLogEffects(gateway, CONFIG)
+    await gateway.sync()
+    const payment = await gateway.write('payments', 'pay', { amount: 7, to: 'team' })
+    expect(await payment.finalized()).toMatchObject({ outcome: 'accepted' })
+    const [intent] = await intentions(gateway)
+    const effects = gateway.effects()
+    const request = await effects.request({ effectId: intent!.id, payloadDigest: effectPayloadDigest(intent!.payload), destination: 'ledger' })
+    expect(await request.finalized()).toMatchObject({ outcome: 'accepted' })
+    expect(await effects.release(intent!.id)).toMatchObject({ kind: 'released' })
+    const body = utf8('private result '.repeat(2048))
+    const content = await gateway.content.put(body, { visibility: 'private', group, deduplicate: true })
+    if (!('id' in content)) throw new Error('expected encrypted content')
+    expect(content).toMatchObject({ profile: 'authored-content-v1', group, epoch: 1, bytes: body.length })
+    const receipt = { effectId: intent!.id, bodyRef: 'cas:sha256-' + content.id, content }
+    const recorded = await gateway.write('responses', 'observe', receipt)
+    expect(await recorded.finalized()).toMatchObject({ outcome: 'accepted' })
+    const reader = await open()
+    const stored = await reader.query<typeof receipt>('responses', null)
+    expect(stored).toEqual(receipt)
+    expect(await reader.content.get(stored.content, { maxBytes: body.length })).toEqual(body)
+    expect(await reader.effects().release(intent!.id)).toMatchObject({ kind: 'released' })
+  }, 60_000)
+
   it('releases a request\'s effect once its release is final, and delivers it exactly once', async () => {
     const { app, writer, open } = await setup()
     await app.write('payments', 'pay', { amount: 5, to: 'bob' }, { operationId: 'pay-1' })

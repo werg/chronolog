@@ -390,6 +390,45 @@ describe('application submissions with same-fact derivation claims', () => {
 })
 
 describe('public compute executors', () => {
+  it('counts a restarted worker once and resumes a blocked reader only after the second signature', async context => {
+    const { genesis, host, owner, app, descriptor, programHash } = await setup(context)
+    const alice = createLogIdentity(), bob = createLogIdentity()
+    for (const identity of [alice, bob]) {
+      await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: identity.publicKeyHex, role: 'writer' })
+    }
+    const work = await app.submit({ operationId: 'retry-work', updates: updates('restart'), attest: 'deferred' })
+    await app.sync()
+    expect((await work.finalized()).outcome).toBe('accepted')
+    const run = async (identity: typeof alice) => {
+      const worker = await createComputeExecutor({
+        targets: [{ genesis, host, identity }], auditMode: true, syncIntervalMs: 0,
+      })
+      try {
+        expect(await worker.sync()).toMatchObject([{ signer: identity.publicKeyHex, evidence: [], status: {
+          interruptedFolds: [], pendingOperations: 0, syncError: null,
+        } }])
+      } finally {
+        await worker.close()
+      }
+    }
+    await run(alice)
+    await run(alice)
+    const reader = await LogApplicationSession.open({
+      genesis, identity: createLogIdentity(), host, store: new MemoryBytesStore(), syncIntervalMs: 0, prefetch: false,
+      derive: { policy: { mode: 'claims-only', trustedSigners: new Set([alice.publicKeyHex, bob.publicKeyHex]), threshold: 2 } },
+    })
+    context.onTestFinished(() => reader.close())
+    await reader.session.fetchContent([descriptor.slice('cas:sha256-'.length)], undefined, { links: false })
+    await reader.sync()
+    expect(reader.session.interruptedFolds.get('os')?.message).toContain('DERIVATION_AWAITING_ATTESTATION')
+    expect(await reader.query('process', null)).toBeNull()
+    await run(bob)
+    await reader.sync()
+    expect(reader.session.interruptedFolds.size).toBe(0)
+    expect(await reader.query('process', null)).toMatchObject({ count: 1, text: 'echo\0restart' })
+    expect(await reader.cas.get(programHash, 'public')).toBeNull()
+  }, 60_000)
+
   it('publishes verifiable independent claims and reaches a two-worker claims-only quorum', async context => {
     const { genesis, host, app, owner, descriptor, programHash } = await setup(context)
     const identities = [createLogIdentity(), createLogIdentity()]
