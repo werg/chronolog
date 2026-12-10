@@ -447,11 +447,12 @@ export function createWasiCasRunner(options: WasiCasRunnerOptions = {}): WasiDer
 }
 
 // ---------------------------------------------------------------------------
-// Consolidated `wasi-proc-v1` capability-profiled process runner
+// Consolidated `wasi-proc-v2` capability-profiled process runner
 // ---------------------------------------------------------------------------
 
 /** Deterministic SHA-256 CTR PRNG seeded ONLY by semantic `intentId` (never `factId` or evidence). */
 function createIntentRng(intentId: string): (out: Uint8Array) => void {
+  // v2 preserves v1's valid-program random bytes; only invalid/bounded-admission outcomes change.
   const seed = sha256Sync(utf8(`chronolog/wasi-proc-v1/rng:${intentId}`))
   let counter = 0n
   let buf: Uint8Array = new Uint8Array(0)
@@ -522,7 +523,7 @@ export interface WasiProcessOptions {
 }
 
 /**
- * Deterministic fuel weights of `wasi-proc-v1` host calls, per `UsageVector` unit. Host fuel is
+ * Deterministic fuel weights of `wasi-proc-v2` host calls, per `UsageVector` unit. Host fuel is
  * this linear function of the usage vector (`wasiHostFuel`), so a jet's reported usage is charged
  * exactly as the canonical run would have been. WASM instructions have their own `maxFuel` budget.
  */
@@ -537,14 +538,14 @@ export const WASI_HOST_FUEL_WEIGHTS: Readonly<Record<UsageCounterKind, number>> 
   sigVerifies: 0,
 })
 
-/** Host fuel a `wasi-proc-v1` run with this usage spent (`WASI_HOST_FUEL_WEIGHTS`). */
+/** Host fuel a `wasi-proc-v2` run with this usage spent (`WASI_HOST_FUEL_WEIGHTS`). */
 export function wasiHostFuel(usage: UsageVector): number {
   let total = 0
   for (const kind of USAGE_COUNTER_KINDS) total += usage[kind] * WASI_HOST_FUEL_WEIGHTS[kind]
   return total
 }
 
-/** Result a `wasi-proc-v1` jet returns as its `JetOutcome.value`. */
+/** Result a `wasi-proc-v2` jet returns as its `JetOutcome.value`. */
 export type WasiProcessJetValue = Omit<WasiProcessResult, 'usage' | 'viaJet'>
 
 export interface WasiProcessResult {
@@ -562,7 +563,7 @@ const DEFAULT_WASI_MAX_MEMORY_BYTES = 128 * 1024 * 1024
 const DEFAULT_WASI_MAX_FUEL = 10_000_000
 
 /**
- * Compile a `wasi-proc-v1` WASM module under the requested metering policy, validating that
+ * Compile a `wasi-proc-v2` WASM module under the requested metering policy, validating that
  * imports are strictly restricted to `wasi_snapshot_preview1` and `chronolog_pages`.
  */
 export async function compileWasiProcessModule(
@@ -585,9 +586,9 @@ export async function compileWasiProcessModule(
 }
 
 /**
- * Execute a deterministic `wasi-proc-v1` process over a capability-scoped VFS and optional
- * `chronolog_pages` Merkle-paged files. Shares the exact WASI syscall semantics with
- * `wasi-cas-v1` while adding `authorTimestampMs` clock, `intentId`-seeded `random_get`,
+ * Execute a deterministic `wasi-proc-v2` process over a capability-scoped VFS and optional
+ * `chronolog_pages` Merkle-paged files. Its process profile fixes the checked guest-memory
+ * contract, `authorTimestampMs` clock, `intentId`-seeded `random_get`,
  * full `fd_seek`/`fd_tell`/writable VFS, opt-in metering, and `JetRegistry` dispatch.
  */
 export async function runWasiProcess(options: WasiProcessOptions): Promise<WasiProcessResult> {
@@ -610,7 +611,7 @@ export async function runWasiProcess(options: WasiProcessOptions): Promise<WasiP
   const fuelExhausted = (cause?: unknown): Error => new WasiProcessRejectedError('wasi:fuel_exhausted', `WASI_FUEL_EXHAUSTED:${String(maxFuel)}`, cause === undefined ? undefined : { cause })
 
   if (maxHostBytes === undefined && options.auditMode !== true && options.jetRegistry !== undefined && programHash.length > 0) {
-    const jet = options.jetRegistry.resolve(programHash, { profileId: 'wasi-proc-v1' })
+    const jet = options.jetRegistry.resolve(programHash, { profileId: 'wasi-proc-v2' })
     if (jet !== null) {
       const outcome = await jet.invoke(options, { hostCapabilities: options.hostCapabilities })
       if (isJetOutcome(outcome)) {
@@ -687,15 +688,24 @@ export async function runWasiProcess(options: WasiProcessOptions): Promise<WasiP
   const memBox: { current: WebAssembly.Memory | null } = { current: null }
   const memView = (): DataView => new DataView(memBox.current!.buffer)
   const memU8 = (): Uint8Array => new Uint8Array(memBox.current!.buffer)
+  const guestRange = (ptr: number, length: number): void => {
+    const size = memBox.current?.buffer.byteLength ?? 0
+    if (!Number.isSafeInteger(ptr) || !Number.isSafeInteger(length) || ptr < 0 || length < 0 || ptr > size - length) {
+      throw new WasiProcessRejectedError('wasi:trap', 'WASI_GUEST_MEMORY_RANGE_INVALID')
+    }
+  }
   const prepareIovecs = (ptr: number, count: number): boolean => {
     // Keep the existing local watchdog check even for EOF/empty-vector calls.
     charge('casBytes', 0)
     const bytes = count * 8
     if (ptr < 0 || count < 0 || ptr > memU8().byteLength - bytes) return false
     reserveHost(bytes)
+    const view = memView()
+    for (let i = 0; i < count; i++) guestRange(view.getUint32(ptr + i * 8, true), view.getUint32(ptr + i * 8 + 4, true))
     return true
   }
   const pathBytes = (ptr: number, length: number): Uint8Array => {
+    guestRange(ptr, length)
     const bytes = memU8().subarray(ptr, ptr + length)
     reserveHost(bytes.byteLength * 2 + 64)
     return bytes
@@ -721,12 +731,14 @@ export async function runWasiProcess(options: WasiProcessOptions): Promise<WasiP
 
   const wasiImports = {
     args_sizes_get(argcPtr: number, argvBufSizePtr: number): number {
+      guestRange(argcPtr, 4); guestRange(argvBufSizePtr, 4)
       const dv = memView()
       dv.setUint32(argcPtr, argsList.length, true)
       dv.setUint32(argvBufSizePtr, argsBytes, true)
       return ERRNO_SUCCESS
     },
     args_get(argvPtr: number, argvBufPtr: number): number {
+      guestRange(argvPtr, argsList.length * 4); guestRange(argvBufPtr, argsBytes)
       reserveHost(argsBytes + argsList.length * 4)
       const dv = memView(); const u8 = memU8()
       let bufOff = argvBufPtr
@@ -738,12 +750,14 @@ export async function runWasiProcess(options: WasiProcessOptions): Promise<WasiP
       return ERRNO_SUCCESS
     },
     environ_sizes_get(countPtr: number, bufSizePtr: number): number {
+      guestRange(countPtr, 4); guestRange(bufSizePtr, 4)
       const dv = memView()
       dv.setUint32(countPtr, envList.length, true)
       dv.setUint32(bufSizePtr, envBytes, true)
       return ERRNO_SUCCESS
     },
     environ_get(envPtr: number, envBufPtr: number): number {
+      guestRange(envPtr, envList.length * 4); guestRange(envBufPtr, envBytes)
       reserveHost(envBytes + envList.length * 4)
       const dv = memView(); const u8 = memU8()
       let bufOff = envBufPtr
@@ -755,14 +769,17 @@ export async function runWasiProcess(options: WasiProcessOptions): Promise<WasiP
       return ERRNO_SUCCESS
     },
     clock_time_get(_id: number, _precision: bigint, timePtr: number): number {
+      guestRange(timePtr, 8)
       memView().setBigUint64(timePtr, timeNs, true)
       return ERRNO_SUCCESS
     },
     clock_res_get(_id: number, resPtr: number): number {
+      guestRange(resPtr, 8)
       memView().setBigUint64(resPtr, 1_000_000n, true)
       return ERRNO_SUCCESS
     },
     random_get(bufPtr: number, bufLen: number): number {
+      guestRange(bufPtr, bufLen)
       charge('bytesHashed', bufLen)
       nextRand(memU8().subarray(bufPtr, bufPtr + bufLen))
       return ERRNO_SUCCESS
@@ -771,6 +788,7 @@ export async function runWasiProcess(options: WasiProcessOptions): Promise<WasiP
       throw new WasiExit(code)
     },
     fd_prestat_get(fd: number, bufPtr: number): number {
+      guestRange(bufPtr, 8)
       const entry = fds.get(fd)
       if (entry === undefined || entry.kind !== 'preopen') return ERRNO_BADF
       const dv = memView()
@@ -779,6 +797,7 @@ export async function runWasiProcess(options: WasiProcessOptions): Promise<WasiP
       return ERRNO_SUCCESS
     },
     fd_prestat_dir_name(fd: number, pathPtr: number, pathLen: number): number {
+      guestRange(pathPtr, pathLen)
       const entry = fds.get(fd)
       if (entry === undefined || entry.kind !== 'preopen') return ERRNO_BADF
       const bytes = utf8(entry.path)
@@ -797,6 +816,7 @@ export async function runWasiProcess(options: WasiProcessOptions): Promise<WasiP
       fdFlags: number,
       outFdPtr: number,
     ): number {
+      guestRange(outFdPtr, 4)
       const dir = fds.get(dirFd)
       if (dir === undefined || dir.kind !== 'preopen') return ERRNO_BADF
       const rawPath = new TextDecoder().decode(pathBytes(pathPtr, pathLen))
@@ -821,6 +841,7 @@ export async function runWasiProcess(options: WasiProcessOptions): Promise<WasiP
       return ERRNO_SUCCESS
     },
     fd_read(fd: number, iovsPtr: number, iovsLen: number, nreadPtr: number): number {
+      guestRange(nreadPtr, 4)
       const entry = fds.get(fd)
       if (entry === undefined || entry.kind === 'preopen') return ERRNO_BADF
       if (!prepareIovecs(iovsPtr, iovsLen)) return ERRNO_INVAL
@@ -844,6 +865,7 @@ export async function runWasiProcess(options: WasiProcessOptions): Promise<WasiP
       return ERRNO_SUCCESS
     },
     fd_write(fd: number, iovsPtr: number, iovsLen: number, nwrittenPtr: number): number {
+      guestRange(nwrittenPtr, 4)
       const entry = fds.get(fd)
       if (entry === undefined || entry.kind === 'preopen') return ERRNO_BADF
       if (!entry.writable) return ERRNO_ROFS
@@ -875,6 +897,7 @@ export async function runWasiProcess(options: WasiProcessOptions): Promise<WasiP
       return ERRNO_SUCCESS
     },
     fd_seek(fd: number, offset: bigint, whence: number, newOffsetPtr: number): number {
+      guestRange(newOffsetPtr, 8)
       const entry = fds.get(fd)
       if (entry === undefined || entry.kind !== 'file') return ERRNO_BADF
       const size = dataOf(entry).byteLength
@@ -883,18 +906,20 @@ export async function runWasiProcess(options: WasiProcessOptions): Promise<WasiP
       else if (whence === 1) next = entry.offset + Number(offset)
       else if (whence === 2) next = size + Number(offset)
       else return ERRNO_INVAL
-      if (next < 0) return ERRNO_INVAL
+      if (!Number.isSafeInteger(next) || next < 0) return ERRNO_INVAL
       entry.offset = next
       memView().setBigUint64(newOffsetPtr, BigInt(next), true)
       return ERRNO_SUCCESS
     },
     fd_tell(fd: number, offsetPtr: number): number {
+      guestRange(offsetPtr, 8)
       const entry = fds.get(fd)
       if (entry === undefined || entry.kind !== 'file') return ERRNO_BADF
       memView().setBigUint64(offsetPtr, BigInt(entry.offset), true)
       return ERRNO_SUCCESS
     },
     fd_fdstat_get(fd: number, statPtr: number): number {
+      guestRange(statPtr, 24)
       const entry = fds.get(fd)
       if (entry === undefined) return ERRNO_BADF
       const dv = memView()
@@ -905,6 +930,7 @@ export async function runWasiProcess(options: WasiProcessOptions): Promise<WasiP
       return ERRNO_SUCCESS
     },
     fd_filestat_get(fd: number, bufPtr: number): number {
+      guestRange(bufPtr, 64)
       const entry = fds.get(fd)
       if (entry === undefined) return ERRNO_BADF
       const dv = memView()
@@ -920,6 +946,7 @@ export async function runWasiProcess(options: WasiProcessOptions): Promise<WasiP
       return ERRNO_SUCCESS
     },
     path_filestat_get(dirFd: number, _flags: number, pathPtr: number, pathLen: number, bufPtr: number): number {
+      guestRange(bufPtr, 64)
       const dir = fds.get(dirFd)
       if (dir === undefined || dir.kind !== 'preopen') return ERRNO_BADF
       const rawPath = new TextDecoder().decode(pathBytes(pathPtr, pathLen))
@@ -952,6 +979,8 @@ export async function runWasiProcess(options: WasiProcessOptions): Promise<WasiP
       return ERRNO_SUCCESS
     },
     fd_pread(fd: number, iovsPtr: number, iovsLen: number, offset: bigint, nreadPtr: number): number {
+      guestRange(nreadPtr, 4)
+      if (offset < 0n || offset > BigInt(Number.MAX_SAFE_INTEGER)) return ERRNO_INVAL
       const entry = fds.get(fd)
       if (entry === undefined || entry.kind === 'preopen') return ERRNO_BADF
       if (!prepareIovecs(iovsPtr, iovsLen)) return ERRNO_INVAL
@@ -976,6 +1005,8 @@ export async function runWasiProcess(options: WasiProcessOptions): Promise<WasiP
       return ERRNO_SUCCESS
     },
     fd_pwrite(fd: number, iovsPtr: number, iovsLen: number, offset: bigint, nwrittenPtr: number): number {
+      guestRange(nwrittenPtr, 4)
+      if (offset < 0n || offset > BigInt(Number.MAX_SAFE_INTEGER)) return ERRNO_INVAL
       const entry = fds.get(fd)
       if (entry === undefined || entry.kind !== 'file') return ERRNO_BADF
       if (!entry.writable) return ERRNO_ROFS
@@ -1011,6 +1042,8 @@ export async function runWasiProcess(options: WasiProcessOptions): Promise<WasiP
       return ERRNO_SUCCESS
     },
     fd_readdir(fd: number, bufPtr: number, bufLen: number, cookie: bigint, bufUsedPtr: number): number {
+      guestRange(bufPtr, bufLen); guestRange(bufUsedPtr, 4)
+      if (cookie < 0n || cookie > BigInt(Number.MAX_SAFE_INTEGER)) return ERRNO_INVAL
       const entry = fds.get(fd)
       if (entry === undefined || entry.kind !== 'preopen') return ERRNO_BADF
       for (const path of vfs.keys()) reserveHost(path.length * 2 + 24)
@@ -1086,6 +1119,8 @@ export async function runWasiProcess(options: WasiProcessOptions): Promise<WasiP
       return file.byteLength
     },
     read(handle: number, offset: number, destPtr: number, length: number): number {
+      guestRange(destPtr, length)
+      if (offset < 0) return -1
       const file = pageFiles.get(handle)
       if (file === undefined) return -1
       const logicalPages = length <= 0 ? 0 : Math.ceil(length / file.pageSize)
@@ -1095,6 +1130,8 @@ export async function runWasiProcess(options: WasiProcessOptions): Promise<WasiP
       return file.readInto(offset, dest) ? length : -1
     },
     write(handle: number, offset: number, srcPtr: number, length: number): number {
+      guestRange(srcPtr, length)
+      if (offset < 0) return -1
       const file = pageFiles.get(handle)
       if (file === undefined) return -1
       const logicalPages = length <= 0 ? 0 : Math.ceil(length / file.pageSize)
@@ -1105,6 +1142,7 @@ export async function runWasiProcess(options: WasiProcessOptions): Promise<WasiP
       return length
     },
     truncate(handle: number, size: number): number {
+      if (size < 0) return -1
       const file = pageFiles.get(handle)
       if (file === undefined) return -1
       charge('pageWrites', 1)
@@ -1113,6 +1151,7 @@ export async function runWasiProcess(options: WasiProcessOptions): Promise<WasiP
       return 0
     },
     commit(handle: number, outHashPtr: number): number {
+      if (outHashPtr !== 0) guestRange(outHashPtr, 64)
       const file = pageFiles.get(handle)
       if (file === undefined) return -1
       charge('pageWrites', 1)

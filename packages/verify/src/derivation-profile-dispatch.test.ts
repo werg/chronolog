@@ -7,13 +7,13 @@ import { buildTestWasiProcWasm } from '../../materializer/src/wasi-process-test-
 
 describe('Layer 3 — derivation profile and invocation isolation', () => {
   it('cannot route a computation through another profile or authorize it with a forged persisted memo', async () => {
+    const profiles = fc.constantFrom<RegisteredDerivationProfile>('wasi-cas-v1', 'wasi-proc-v1', 'wasi-proc-v2')
     await fc.assert(fc.asyncProperty(
-      fc.constantFrom<RegisteredDerivationProfile>('wasi-cas-v1', 'wasi-proc-v1'),
+      fc.tuple(profiles, profiles).filter(([a, b]) => a !== b),
       fc.uint8Array({ minLength: 1, maxLength: 64 }),
-      async (profile, payload) => {
+      async ([profile, other], payload) => {
         const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
         const fn = casRef(await cas.put(utf8('profile-bound runtime'), [], 'public'))
-        const other: RegisteredDerivationProfile = profile === 'wasi-cas-v1' ? 'wasi-proc-v1' : 'wasi-cas-v1'
         const spec = {
           format: 'chronolog-drv/v2' as const, fn, inputs: [], params: {},
           limits: { maxFuel: 1000, maxMemoryBytes: 65_536 }, verifiable: true,
@@ -68,7 +68,7 @@ describe('Layer 3 — derivation profile and invocation isolation', () => {
       }
       const fn = casRef(await cas.put(utf8('program'), [], 'public'))
       const drv = await putDerivationNode(cas, {
-        format: 'chronolog-drv/v2', profile: 'wasi-proc-v1', fn,
+        format: 'chronolog-drv/v2', profile: 'wasi-proc-v2', fn,
         inputs: [{ name: 'files', ref: tree.ref }], params,
         limits: { maxFuel: 1000, maxMemoryBytes: 65_536 }, verifiable: true,
       })
@@ -88,12 +88,12 @@ describe('Layer 3 — derivation profile and invocation isolation', () => {
         const files = await putTreeDag(cas, Object.fromEntries([['__proto__', bytes], ['input.bin', bytes]]), partition)
         const stdin = await putBlobDag(cas, bytes, partition)
         const drv = await putDerivationNode(cas, {
-          format: 'chronolog-drv/v2', profile: 'wasi-proc-v1', fn: casRef(program.hash),
+          format: 'chronolog-drv/v2', profile: 'wasi-proc-v2', fn: casRef(program.hash),
           inputs: [{ name: 'files', ref: files.ref }, { name: 'stdin', ref: casRef(stdin.hash) }],
           params: { args: ['process'], env: {}, intentId: `generated-${timestamp}`, authorTimestampMs: timestamp, pageRoots: [] },
           limits: { maxFuel: 100_000, maxMemoryBytes: 2 * 1024 * 1024 }, verifiable: true,
         }, partition)
-        const runners = { 'wasi-proc-v1': { '*': createWasiProcessRunner() } }
+        const runners = { 'wasi-proc-v2': { '*': createWasiProcessRunner() } }
         const evaluated = await evaluateDerivation({ cas, drvRefOrHash: drv.ref, runners, partition })
         const result = await readWasiProcessResultNode(cas, evaluated.outputRef, partition)
         expect(result.exitCode).toBe(0)
@@ -136,14 +136,14 @@ describe('Layer 3 — derivation profile and invocation isolation', () => {
           input = await cas.put(bytes, [input], 'public')
         }
         const drv = await putDerivationNode(cas, {
-          format: 'chronolog-drv/v2', profile: 'wasi-proc-v1', fn: casRef(program.hash),
+          format: 'chronolog-drv/v2', profile: 'wasi-proc-v2', fn: casRef(program.hash),
           inputs: [{ name: 'stdin', ref: casRef(input) }],
           params: { args: ['process'], env: {}, intentId: 'hostile-input', authorTimestampMs: 0, pageRoots: [] },
           limits: { maxFuel: 100_000, maxMemoryBytes: 2 * 1024 * 1024 }, verifiable: true,
         })
         const before = cas.listKnownHashes('public').slice().sort()
         await expect(evaluateDerivation({
-          cas, drvRefOrHash: drv.ref, runners: { 'wasi-proc-v1': { '*': createWasiProcessRunner() } },
+          cas, drvRefOrHash: drv.ref, runners: { 'wasi-proc-v2': { '*': createWasiProcessRunner() } },
         })).rejects.toThrow('CAS_BLOB_CANONICAL_INVALID')
         expect(cas.listKnownHashes('public').slice().sort()).toEqual(before)
       },
@@ -164,7 +164,7 @@ describe('Layer 3 — derivation profile and invocation isolation', () => {
       const unlinked = await cas.put(manifest.bytes, [], 'public')
       expect(unlinked).not.toBe(legitimate)
       const drv = await putDerivationNode(cas, {
-        format: 'chronolog-drv/v2', profile: 'wasi-proc-v1', fn: casRef(program.hash),
+        format: 'chronolog-drv/v2', profile: 'wasi-proc-v2', fn: casRef(program.hash),
         inputs: [{ name: 'bad', ref: casRef(unlinked) }, { name: 'good', ref: casRef(legitimate) }],
         params: { args: ['process'], env: {}, intentId: 'page-ancestry', authorTimestampMs: 0, pageRoots: ['bad', 'good'] },
         limits: { maxFuel: 100_000, maxMemoryBytes: 2 * 1024 * 1024 }, verifiable: true,
@@ -173,7 +173,7 @@ describe('Layer 3 — derivation profile and invocation isolation', () => {
       await copy.putManyVerified(await cas.collectSubgraph([drv.hash], { allowedPartition: 'public' }))
       const before = copy.listKnownHashes('public').slice().sort()
       await expect(evaluateDerivation({
-        cas: copy, drvRefOrHash: drv.ref, runners: { 'wasi-proc-v1': { '*': createWasiProcessRunner() } },
+        cas: copy, drvRefOrHash: drv.ref, runners: { 'wasi-proc-v2': { '*': createWasiProcessRunner() } },
       })).rejects.toThrow('MERKLE_PAGE_GRAPH_INVALID')
       expect(copy.listKnownHashes('public').slice().sort()).toEqual(before)
     }), { numRuns: 12 })

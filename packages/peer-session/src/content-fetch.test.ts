@@ -25,7 +25,7 @@ async function graph() {
 }
 
 describe('bounded public content retrieval', () => {
-  it('hydrates a partial cached graph through the real session API without changing legacy behavior', async () => {
+  it('hydrates a partial cached graph and honors an explicit root-only fetch', async () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const identity = createLogIdentity()
     const genesis = await createLog(host, {
@@ -45,11 +45,17 @@ describe('bounded public content retrieval', () => {
       logId: genesis.logId, identity, host, domains: genesis.domains,
       modules: { cas, sandbox: new QuickJsSandbox() },
     })
-    expect(await reader.fetchContent([source.root])).toBe(0)
+    expect(await reader.fetchContent([source.root], undefined, { links: false })).toBe(0)
     expect(await cas.get(source.left, 'public')).toBeNull()
     expect(await reader.fetchContent([source.root], limits({ maxRoots: 1, maxNodes: 3, maxBytes: source.bytes, maxEdges: 2 }))).toBe(2)
     expect(await cas.getRaw(source.left, 'public')).toEqual(source.encoded.get(source.left))
     expect(await reader.fetchContent([source.root], limits({ maxRoots: 1, maxNodes: 3, maxBytes: source.bytes, maxEdges: 2 }))).toBe(0)
+    const partial = fresh()
+    await partial.putRaw(source.root, source.encoded.get(source.root)!, 'public')
+    const legacy = new LogSession({ logId: genesis.logId, identity, host, domains: genesis.domains,
+      modules: { cas: partial, sandbox: new QuickJsSandbox() } })
+    expect(await legacy.fetchContent([source.root])).toBe(2)
+    expect(await partial.getRaw(source.left, 'public')).toEqual(source.encoded.get(source.left))
     // Cached data consumes the same closure budget as a cold transfer.
     await expect(reader.fetchContent([source.root], limits({ maxBytes: source.bytes - 1 })))
       .rejects.toThrow('CONTENT_FETCH_LIMIT_EXCEEDED:bytes')

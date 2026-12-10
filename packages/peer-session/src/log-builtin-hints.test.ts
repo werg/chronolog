@@ -128,7 +128,7 @@ describe('page-log builtin hints', () => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const wasm = cas.putSync(new Uint8Array([0, 97, 115, 109]), [], 'public')
     const descriptor = cas.putSync(new TextEncoder().encode(JSON.stringify({
-      format: 'chronolog-wasi-process-descriptor/v1', profile: 'wasi-proc-v1',
+      format: 'chronolog-wasi-process-descriptor/v1', profile: 'wasi-proc-v2',
       program: `cas:sha256-${wasm}`, maxMemoryBytes: 65_536, maxFuel: 1000,
     })), [wasm], 'public')
     const wasi = binding({ ...vmBinding, topic: 'wasi', config: { derive: { descriptors: [`cas:sha256-${descriptor}`] } } })

@@ -38,7 +38,7 @@ export function str(s: string): number[] {
 }
 
 /** Create/close uniquely named empty files whose directory metadata can exceed one CAS node. */
-export function buildManyFilesWasiProcWasm(count = 8000): Uint8Array {
+export function buildManyFilesWasiProcWasm(count = 8000, distinctContents = false): Uint8Array {
   const c = (n: number): number[] => [0x41, ...sleb(n)]
   const path = utf8('a'.repeat(200) + '/' + 'b'.repeat(245) + '0000')
   const table = utf8('0123456789abcdef')
@@ -51,17 +51,24 @@ export function buildManyFilesWasiProcWasm(count = 8000): Uint8Array {
     // path_open(preopen, path, create, ...), then close the resulting fd.
     ...c(3), ...c(0), ...c(64), ...c(path.length), ...c(1), 0x42, 0, 0x42, 0,
     ...c(0), ...c(32), 0x10, 0, 0x1a,
+    ...(distinctContents ? [
+      ...c(1200), 0x20, 0, 0x36, 2, 0,
+      ...c(16), ...c(1200), 0x36, 2, 0, ...c(20), ...c(4), 0x36, 2, 0,
+      ...c(32), 0x28, 2, 0, ...c(16), ...c(1), ...c(24), 0x10, 2, 0x1a,
+    ] : []),
     ...c(32), 0x28, 2, 0, 0x10, 1, 0x1a,
     0x20, 0, ...c(1), 0x6a, 0x22, 0, ...c(count), 0x49, 0x0d, 0, 0x0b, 0x0b,
   )
   return Uint8Array.from([
     0, 97, 115, 109, 1, 0, 0, 0,
-    ...section(1, [3, 0x60, 9, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7e, 0x7e, 0x7f, 0x7f, 1, 0x7f,
-      0x60, 1, 0x7f, 1, 0x7f, 0x60, 0, 0]),
-    ...section(2, [2, ...str('wasi_snapshot_preview1'), ...str('path_open'), 0, 0,
-      ...str('wasi_snapshot_preview1'), ...str('fd_close'), 0, 1]),
+    ...section(1, [distinctContents ? 4 : 3, 0x60, 9, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7e, 0x7e, 0x7f, 0x7f, 1, 0x7f,
+      0x60, 1, 0x7f, 1, 0x7f, 0x60, 0, 0,
+      ...(distinctContents ? [0x60, 4, 0x7f, 0x7f, 0x7f, 0x7f, 1, 0x7f] : [])]),
+    ...section(2, [distinctContents ? 3 : 2, ...str('wasi_snapshot_preview1'), ...str('path_open'), 0, 0,
+      ...str('wasi_snapshot_preview1'), ...str('fd_close'), 0, 1,
+      ...(distinctContents ? [...str('wasi_snapshot_preview1'), ...str('fd_write'), 0, 3] : [])]),
     ...section(3, [1, 2]), ...section(5, [1, 1, 1, 1]),
-    ...section(7, [2, ...str('memory'), 2, 0, ...str('_start'), 0, 2]),
+    ...section(7, [2, ...str('memory'), 2, 0, ...str('_start'), 0, distinctContents ? 3 : 2]),
     ...section(10, [1, ...leb(body.length), ...body]),
     ...section(11, [2, 0, ...c(64), 0x0b, ...leb(path.length), ...path,
       0, ...c(1024), 0x0b, ...leb(table.length), ...table]),
@@ -69,7 +76,7 @@ export function buildManyFilesWasiProcWasm(count = 8000): Uint8Array {
 }
 
 /**
- * Hand-assembled minimal valid `wasi-proc-v1` + `chronolog_pages` WASM module:
+ * Hand-assembled minimal valid `wasi-proc-v2` + `chronolog_pages` WASM module:
  * - Imports:
  *   0: wasi_snapshot_preview1.clock_time_get(i32, i64, i32) -> i32
  *   1: wasi_snapshot_preview1.random_get(i32, i32) -> i32
@@ -206,5 +213,22 @@ export function buildInvocationWasiProcWasm(exitCode = 0): Uint8Array {
     ...types, ...imports, ...section(3, [1, 4]), ...section(5, [1, 1, 1, 2]),
     ...section(7, [2, ...str('memory'), 2, 0, ...str('_start'), 0, 8]),
     ...section(10, [1, ...leb(body.length), ...body]), ...data,
+  ])
+}
+
+/** One bounded guest import call, with an optional initialized iovec/path buffer. */
+export function buildWasiImportCallWasm(
+  name: string, args: readonly (number | bigint)[],
+  options: { readonly module?: string; readonly data?: Uint8Array } = {},
+): Uint8Array {
+  const body = [0, ...args.flatMap(n => typeof n === 'bigint' ? [0x42, ...sleb(Number(n))] : [0x41, ...sleb(n)]), 0x10, 0, 0x1a, 0x0b]
+  return Uint8Array.from([
+    0, 97, 115, 109, 1, 0, 0, 0,
+    ...section(1, [2, 0x60, ...leb(args.length), ...args.map(n => typeof n === 'bigint' ? 0x7e : 0x7f), 1, 0x7f, 0x60, 0, 0]),
+    ...section(2, [1, ...str(options.module ?? 'wasi_snapshot_preview1'), ...str(name), 0, 0]),
+    ...section(3, [1, 1]), ...section(5, [1, 1, 1, 1]),
+    ...section(7, [2, ...str('memory'), 2, 0, ...str('_start'), 0, 1]),
+    ...section(10, [1, ...leb(body.length), ...body]),
+    ...(options.data === undefined ? [] : section(11, [1, 0, 0x41, 0, 0x0b, ...leb(options.data.length), ...options.data])),
   ])
 }

@@ -9,7 +9,7 @@ import {
   WASI_PROCESS_DESCRIPTOR_FORMAT, WASI_PROCESS_PROFILE, putWasiProcessDescriptor,
   readWasiProcessDescriptor, type WasiProcessDerivationOutput,
 } from './wasi-process-derivation.js'
-import { buildInvocationWasiProcWasm, buildManyFilesWasiProcWasm, buildTestWasiProcWasm } from './wasi-process-test-fixture.js'
+import { buildInvocationWasiProcWasm, buildManyFilesWasiProcWasm, buildTestWasiProcWasm, buildWasiImportCallWasm } from './wasi-process-test-fixture.js'
 import { MissingDependencyError } from './sandbox-errors.js'
 import { WASM_GROW_REFUSED_GLOBAL_EXPORT } from './wasm-sandbox.js'
 
@@ -32,6 +32,118 @@ async function setup(wasm = buildInvocationWasiProcWasm(7), maxFuel = 1_000_000,
 }
 
 describe('WASI processes inside the reducer derivation table', () => {
+  it('requires a separately pinned runtime for a legacy process descriptor', async () => {
+    const env = await setup()
+    const descriptor = await readWasiProcessDescriptor(env.cas, env.fn)
+    const legacy = { ...descriptor, profile: 'wasi-proc-v1' }
+    const fn = `cas:sha256-${await env.cas.put(utf8(canonicalJson(legacy)), [parseCasRef(descriptor.program)], 'public')}`
+    const table = new DerivationTable({ cas: env.cas, sandbox, allowed: new Set([fn]), policy: { mode: 'execute' } })
+    await expect(table.resolve({ ...env.request, fn })).rejects.toThrow('DERIVE_RUNTIME_UNAVAILABLE:wasi-proc-v1')
+    await expect(readWasiProcessDescriptor(env.cas, fn)).rejects.toThrow('WASI_PROCESS_DESCRIPTOR_INVALID')
+  })
+
+  it('keeps its execution store and partition when the caller mutates constructor options', async () => {
+    const env = await setup()
+    const options = { cas: env.cas, sandbox, allowed: new Set([env.fn]), policy: { mode: 'execute' as const }, partition: 'public' as 'public' | 'private' }
+    const table = new DerivationTable(options)
+    options.cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    options.partition = 'private'
+    expect(table.cas).toBe(env.cas)
+    expect(table.partition).toBe('public')
+    const answer = await table.verifyRequest(env.request)
+    expect(answer?.basis).toBe('executed')
+    expect(await env.cas.get(parseCasRef(answer!.outputRoot), 'public')).not.toBeNull()
+    expect(await options.cas.get(parseCasRef(answer!.outputRoot), 'private')).toBeNull()
+  })
+
+  it('preserves reserved-looking environment names through the stored invocation and independent replay', async () => {
+    const env = await setup()
+    for (const value of ['NaN', '1.25', '']) {
+      const request = { ...env.request, inputs: { ...env.request.inputs, params: { ...params, env: { $f: value } } } }
+      await env.table.resolve(request)
+      const result = env.table.known(request)!.output as unknown as WasiProcessDerivationOutput
+      expect(new TextDecoder().decode((await readBlobDag(env.cas, parseCasRef(result.stdoutRef)))!)).toBe(`echo\0$f=${value}\0native reducer input`)
+      const cold = new ContentAddressedStore({ store: env.store, maxCacheEntries: 1, maxCacheBytes: 1 })
+      const replay = await evaluateDerivation({ cas: cold, drvRefOrHash: result.derivationRef, runners: { 'wasi-proc-v2': { '*': createWasiProcessRunner() } } })
+      expect(replay.outputRef).toBe(result.resultRef)
+    }
+  })
+
+  it('keeps maximum accepted contexts claimable and treats oversized claimed reads as ineligible', async () => {
+    const env = await setup()
+    let context: JsonValue = null
+    for (let i = 0; i < 32; i++) context = [context]
+    const request = { ...env.request, context }
+    await env.table.resolve(request)
+    const expected = env.table.known(request)!
+    const honest: DerivationClaim = { runtime: WASI_PROCESS_PROFILE, signerHex: signer, outputRoot: expected.outputRoot, readsRoot: expected.readsRoot, factId: 'f'.repeat(64) }
+    const make = (claim: DerivationClaim, mode: 'trust' | 'claims-only') => new DerivationTable({
+      cas: env.cas, sandbox, allowed: new Set([env.fn]), policy: { mode, trustedSigners: new Set([signer]), threshold: 1 }, claims: () => [claim],
+    })
+    const reader = make(honest, 'claims-only')
+    await reader.resolve(request)
+    expect(reader.known(request)?.outputRoot).toBe(expected.outputRoot)
+    for (const malformed of [{ context: 'x'.repeat(70_000) }, { context: [context] }]) {
+      const readsRoot = `cas:sha256-${await env.cas.put(utf8(JSON.stringify(malformed)), [], 'public')}`
+      const claim = { ...honest, readsRoot }
+      const trusting = make(claim, 'trust')
+      await trusting.resolve(request)
+      expect(trusting.known(request)).toMatchObject({ basis: 'executed', outputRoot: expected.outputRoot })
+      await expect(make(claim, 'claims-only').resolve(request)).rejects.toThrow('DERIVATION_AWAITING_ATTESTATION')
+    }
+  })
+
+  it('verifies just the requested claimed answer and leaves unrelated claims unexecuted', async () => {
+    const env = await setup()
+    const other = { ...env.request, inputs: { ...env.request.inputs, params: { ...params, args: ['unrelated'] } } }
+    await env.table.resolve(env.request); await env.table.resolve(other)
+    const first = env.table.known(env.request)!, second = env.table.known(other)!
+    const badOutput = `cas:sha256-${await env.cas.put(utf8('{"rejected":"forged"}'), [], 'public')}`
+    const onAnswer = vi.fn(), onOverturn = vi.fn()
+    const table = new DerivationTable({ cas: env.cas, sandbox, allowed: new Set([env.fn]),
+      policy: { mode: 'claims-only', trustedSigners: new Set([signer]), threshold: 1 }, onAnswer, onOverturn,
+      claims: hash => [{ runtime: WASI_PROCESS_PROFILE, signerHex: signer, outputRoot: badOutput,
+        readsRoot: hash === first.keys.drvHash ? first.readsRoot : second.readsRoot, factId: 'f'.repeat(64) }],
+    })
+    await table.resolve(env.request); await table.resolve(other)
+    onAnswer.mockClear()
+    expect(await table.verifyRequest(env.request)).toMatchObject({ basis: 'executed', outputRoot: first.outputRoot })
+    expect(table.known(other)?.basis).toBe('claimed')
+    expect(onOverturn).toHaveBeenCalledTimes(1); expect(onAnswer).toHaveBeenCalledTimes(1)
+    await table.verifyRequest(env.request)
+    expect(onOverturn).toHaveBeenCalledTimes(1); expect(onAnswer).toHaveBeenCalledTimes(1)
+    expect(await table.verifyRequest({ ...env.request, fn: `cas:sha256-${'0'.repeat(64)}` })).toBeUndefined()
+  })
+
+  it.each([
+    ['args_sizes_get', [65_536, 0]], ['args_get', [65_536, 0]],
+    ['environ_sizes_get', [0, 65_536]], ['environ_get', [0, 65_536]],
+    ['clock_time_get', [0, 0n, 65_535]], ['clock_res_get', [0, -1]],
+    ['random_get', [65_535, 2]], ['fd_read', [0, 0, 0, 65_536]],
+    ['fd_write', [1, 0, 0, -1]], ['fd_fdstat_get', [1, 65_520]],
+    ['fd_filestat_get', [1, 65_500]], ['fd_readdir', [3, 65_535, 2, 0n, 0]],
+    ['path_open', [3, 0, 65_536, 1, 1, 0n, 0n, 0, 32]],
+  ] as const)('records invalid guest pointers in %s as deterministic traps', async (name, args) => {
+    const env = await setup(buildWasiImportCallWasm(name, args))
+    await env.table.resolve(env.request)
+    expect(env.table.known(env.request)?.output).toEqual({ rejected: 'wasi:trap' })
+  })
+
+  it('refuses clipped iovec and page ranges before they can become successful partial copies', async () => {
+    const data = new Uint8Array(8), view = new DataView(data.buffer)
+    view.setUint32(0, 65_535, true); view.setUint32(4, 2, true)
+    for (const wasm of [
+      buildWasiImportCallWasm('fd_write', [1, 0, 1, 16], { data }),
+      buildWasiImportCallWasm('fd_read', [0, 0, 1, 16], { data }),
+      buildWasiImportCallWasm('read', [1, 0, 65_535, 2], { module: 'chronolog_pages' }),
+      buildWasiImportCallWasm('write', [1, 0, 65_535, 2], { module: 'chronolog_pages' }),
+      buildWasiImportCallWasm('commit', [1, 65_500], { module: 'chronolog_pages' }),
+    ]) {
+      const env = await setup(wasm)
+      await env.table.resolve(env.request)
+      expect(env.table.known(env.request)?.output).toEqual({ rejected: 'wasi:trap' })
+    }
+  })
   it('records an oversized guest files tree as a stable output refusal without publishing its files', async () => {
     const env = await setup(buildManyFilesWasiProcWasm(), 10_000_000, 16 * 1024 * 1024)
     const before = new Set(await env.store.keys(''))
@@ -52,7 +164,7 @@ describe('WASI processes inside the reducer derivation table', () => {
       const output = first.output as unknown as WasiProcessDerivationOutput
       expect(output.exitCode).toBe(7)
       expect(new TextDecoder().decode((await readBlobDag(env.cas, parseCasRef(output.stdoutRef)))!)).toBe('echo\0LANG=C\0native reducer input')
-      const replay = await evaluateDerivation({ cas: env.cas, drvRefOrHash: output.derivationRef, runners: { 'wasi-proc-v1': { '*': createWasiProcessRunner() } } })
+      const replay = await evaluateDerivation({ cas: env.cas, drvRefOrHash: output.derivationRef, runners: { 'wasi-proc-v2': { '*': createWasiProcessRunner() } } })
       expect(replay.outputRef).toBe(output.resultRef)
       expect((await env.table.record(env.request)).profile).toBe(WASI_PROCESS_PROFILE)
 
@@ -80,7 +192,7 @@ describe('WASI processes inside the reducer derivation table', () => {
     await trusted.resolve(env.request)
     expect(trusted.known(env.request)).toMatchObject({ basis: 'claimed', profile: WASI_PROCESS_PROFILE, output: first.output })
     expect(await trusted.verifyClaimed()).toEqual({ verified: 1, overturned: [] })
-    for (const runtime of [null, 'riscv-linux-v1', 'wasm-pure']) {
+    for (const runtime of [null, 'wasi-proc-v1', 'riscv-linux-v1', 'wasm-pure']) {
       await expect(claiming([{ ...honest, runtime }]).resolve(env.request)).rejects.toThrow('DERIVATION_AWAITING_ATTESTATION')
     }
     await expect(claiming([honest]).resolve({ ...env.request, context: { version: 2 } })).rejects.toThrow('DERIVATION_AWAITING_ATTESTATION')

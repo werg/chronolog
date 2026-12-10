@@ -120,6 +120,9 @@ function descriptorLimits(d: DerivationDescriptor) {
 
 const CAS_REF = /^cas:sha256-([0-9a-f]{64})$/u
 const HOST_SPECIFIER = 'chronolog/machine-host'
+// A request context is bounded independently. Its recorded read-set adds exactly one
+// object, one depth level and twelve JSON bytes ({"context":...}).
+const READ_SET_LIMITS = { maxBytes: 65_536 + 12, maxNodes: 8192 + 1, maxDepth: 32 + 1 }
 
 /**
  * The host of `chronolog:derive` for a binding: answers requests from what it knows, and learns
@@ -137,8 +140,13 @@ export class DerivationTable implements DeriveHost {
     if (options.policy.mode !== 'execute' && !(Number.isSafeInteger(options.policy.threshold) && options.policy.threshold >= 1)) {
       throw new Error('DERIVE_POLICY_THRESHOLD_INVALID')
     }
-    this.#options = options
+    // The execution namespace belongs to this table, not a mutable caller options object.
+    this.#options = { ...options, partition: options.partition ?? 'public' }
   }
+
+  /** Actual content store and partition used for every descriptor, execution and claimed read. */
+  get cas(): ContentAddressedStore { return this.#options.cas }
+  get partition(): CasPartition { return this.#options.partition ?? 'public' }
 
   #refusal(request: DeriveRequest): DeriveRefusal | null {
     if (this.#options.refuse !== undefined) return { error: this.#options.refuse }
@@ -182,6 +190,7 @@ export class DerivationTable implements DeriveHost {
       const node = await this.#options.cas.get(hash, partition)
       if (node === null) throw new MissingDependencyError(hash, 'cas')
       const raw = JSON.parse(new TextDecoder().decode(node.bytes)) as { profile?: unknown } | null
+      if (raw?.profile === 'wasi-proc-v1') throw new Error('DERIVE_RUNTIME_UNAVAILABLE:wasi-proc-v1')
       d = raw?.profile === WASI_PROCESS_PROFILE
         ? await readWasiProcessDescriptor(this.#options.cas, fn, partition)
         : await readMachineDescriptor(this.#options.cas, fn, partition)
@@ -217,9 +226,9 @@ export class DerivationTable implements DeriveHost {
     const partition = this.#options.partition ?? 'public'
     // Each node links the content it names (machine checkpoints, drive pages): a claim declares the
     // two roots, so whoever settles it holds, and every replica can fetch, all that its output names
-    const store = (v: JsonValue) => this.#options.cas.put(utf8(canonicalJson(v)), contentResourceHashes([v]), partition)
+    const store = (v: JsonValue, reads = false) => this.#options.cas.put(utf8(canonicalJson(v, reads ? READ_SET_LIMITS : undefined)), contentResourceHashes([v]), partition)
     const outputRoot = `cas:sha256-${await store(run.output)}`
-    const readsRoot = `cas:sha256-${await store(run.reads)}`
+    const readsRoot = `cas:sha256-${await store(run.reads, true)}`
     return { profile: d.profile, request, keys, output: run.output, outputRoot, readsRoot, basis: 'executed', claimers: [] }
   }
 
@@ -235,6 +244,29 @@ export class DerivationTable implements DeriveHost {
   }
 
   /**
+   * Resolve and independently execute only this granted request. Finite continuation
+   * consumers use this boundary so verifying one predecessor never starts unrelated work.
+   */
+  async verifyRequest(request: DeriveRequest): Promise<DerivationAnswer | undefined> {
+    if (this.#refusal(request) !== null) return undefined
+    await this.resolve(request)
+    const answer = this.known(request)
+    if (answer?.basis === 'claimed') await this.#verifyAnswer(answer)
+    return this.known(request)
+  }
+
+  async #verifyAnswer(a: DerivationAnswer): Promise<DerivationOverturn | null> {
+    const d = await this.#descriptor(a.request.fn)
+    const executed = await this.#executed(d, a.request, a.keys)
+    this.#answers.set(a.keys.execKey, executed)
+    this.#options.onAnswer?.(executed)
+    if (executed.outputRoot === a.outputRoot) return null
+    const overturn: DerivationOverturn = { request: a.request, drvHash: a.keys.drvHash, claimedOutputRoot: a.outputRoot, executedOutputRoot: executed.outputRoot, claimers: a.claimers }
+    this.#options.onOverturn?.(overturn)
+    return overturn
+  }
+
+  /**
    * Run every answer this replica took from claims. One that matches becomes executed; one that
    * does not is replaced by what running it gave, and reported (`onOverturn`): a fold that used it
    * must fold again. Before anything leaves the replica on the strength of a claimed answer (an
@@ -245,17 +277,12 @@ export class DerivationTable implements DeriveHost {
     const overturned: DerivationOverturn[] = []
     for (const a of [...this.#answers.values()]) {
       if (a.basis !== 'claimed') continue
-      const d = await this.#descriptor(a.request.fn)
-      const executed = await this.#executed(d, a.request, a.keys)
-      this.#answers.set(a.keys.execKey, executed)
-      this.#options.onAnswer?.(executed)
-      if (executed.outputRoot === a.outputRoot) {
+      const overturn = await this.#verifyAnswer(a)
+      if (overturn === null) {
         verified++
         continue
       }
-      const o: DerivationOverturn = { request: a.request, drvHash: a.keys.drvHash, claimedOutputRoot: a.outputRoot, executedOutputRoot: executed.outputRoot, claimers: a.claimers }
-      overturned.push(o)
-      this.#options.onOverturn?.(o)
+      overturned.push(overturn)
     }
     return { verified, overturned }
   }
@@ -298,7 +325,7 @@ export class DerivationTable implements DeriveHost {
       const byOut = byRun.get(readsRoot)!
       const enough = [...byOut.entries()].filter(([, signers]) => signers.size >= policy.threshold)
       if (enough.length === 0) continue
-      const reads = await this.#readJson(readsRoot, strict)
+      const reads = await this.#readJson(readsRoot, strict, true)
       if (reads === undefined || !(await this.#valid(d, request, reads))) continue
       for (const [outputRoot, signers] of enough) qualifying.push({ outputRoot, readsRoot, signers: [...signers].sort() })
     }
@@ -329,7 +356,7 @@ export class DerivationTable implements DeriveHost {
    * holding the root's closure is holding what it names); anything else counts as absent. Absent
    * content is skipped, or (`strict`) fetched: the fold waits for it.
    */
-  async #readJson(ref: string, strict = false): Promise<JsonValue | undefined> {
+  async #readJson(ref: string, strict = false, reads = false): Promise<JsonValue | undefined> {
     const m = CAS_REF.exec(ref)
     if (m === null) return undefined
     const node = await this.#options.cas.get(m[1]!, this.#options.partition ?? 'public')
@@ -338,7 +365,12 @@ export class DerivationTable implements DeriveHost {
       return undefined
     }
     let value: JsonValue
-    try { value = JSON.parse(new TextDecoder().decode(node.bytes)) as JsonValue } catch { return undefined }
+    try {
+      value = JSON.parse(new TextDecoder().decode(node.bytes)) as JsonValue
+      // Claimed metadata is untrusted. Oversized/deep values are ineligible evidence,
+      // never a host failure that prevents trust-mode execution fallback.
+      canonicalJson(value, reads ? READ_SET_LIMITS : undefined)
+    } catch { return undefined }
     const links = new Set(node.links)
     return contentResourceHashes([value]).every(h => links.has(h)) ? value : undefined
   }
@@ -377,7 +409,7 @@ export class DerivationTable implements DeriveHost {
 
   /** Whether a run that read `reads` would read the same in this request's context: the descriptor's `valid` query decides. */
   async #valid(d: DerivationDescriptor, request: DeriveRequest, reads: JsonValue): Promise<boolean> {
-    if (d.profile === WASI_PROCESS_PROFILE) return canonicalJson(reads) === canonicalJson({ context: request.context })
+    if (d.profile === WASI_PROCESS_PROFILE) return canonicalJson(reads, READ_SET_LIMITS) === canonicalJson({ context: request.context }, READ_SET_LIMITS)
     const res = await this.#invoke(d, 'query', request.context, { query: 'valid', inputs: request.inputs, reads })
     return res.ok && res.value === true
   }

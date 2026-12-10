@@ -36,7 +36,7 @@ describe('WASI process byte identity', () => {
         const registry = new JetRegistry()
         let invocations = 0
         registry.register({
-          jetId: 'pinned-process', profileId: 'wasi-proc-v1', programHash: hash, version: '1',
+          jetId: 'pinned-process', profileId: 'wasi-proc-v2', programHash: hash, version: '1',
           invoke: () => { invocations++; throw new Error('WRONG_PROGRAM_JET_INVOKED') },
         })
         await expect(runWasiProcess({
@@ -71,7 +71,7 @@ describe('WASI process byte identity', () => {
         const base = { wasmBytes, programHash, stdin, args: ['tool'], env: { K: 'V' }, intentId: 'host-budget-property', authorTimestampMs: 1 }
         let jetCalls = 0
         const registry = new JetRegistry()
-        registry.register({ jetId: 'must-not-bypass', profileId: 'wasi-proc-v1', programHash, version: '1',
+        registry.register({ jetId: 'must-not-bypass', profileId: 'wasi-proc-v2', programHash, version: '1',
           invoke: () => { jetCalls++; throw new Error('HOST_LIMIT_JET_BYPASS') } })
         const execute = async () => {
           try { return { kind: 'result' as const, value: await runWasiProcess({ ...base, maxHostBytes, jetRegistry: registry }) } }

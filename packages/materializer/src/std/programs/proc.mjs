@@ -96,7 +96,7 @@ export const procComponent = {
       cur.status = 'running';
       cur.owner = tx.author;
       cur.pid = typeof input.pid === 'string' && input.pid.length > 0 ? input.pid : tx.opId.slice(0, 16);
-      cur.profileId = typeof input.profileId === 'string' ? input.profileId : 'wasi-proc-v1';
+      cur.profileId = typeof input.profileId === 'string' ? input.profileId : 'wasi-proc-v2';
       cur.programRef = input.programRef;
       cur.parentTopic = typeof input.parentTopic === 'string' ? input.parentTopic : null;
       cur.branchId = typeof input.branchId === 'string' && input.branchId.length > 0 ? input.branchId : 'main';

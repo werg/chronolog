@@ -10,7 +10,19 @@ import { verifyJetEquivalence } from './wasm-sandbox.js'
 
 import { buildTestWasiProcWasm, leb, sleb, section, str } from './wasi-process-test-fixture.js'
 
-describe('Phase 5: chronolog:pages builtin, wasi-proc-v1, opt-in metering, and JetRegistry', () => {
+describe('Phase 5: chronolog:pages builtin, wasi-proc-v2, opt-in metering, and JetRegistry', () => {
+  it('does not dispatch a v2 process through a jet qualified only for the v1 profile', async () => {
+    const wasm = buildTestWasiProcWasm(), registry = new JetRegistry()
+    const invoke = vi.fn((): never => { throw new Error('LEGACY_PROCESS_JET_INVOKED') })
+    registry.register({ jetId: 'legacy-process', version: '1', profileId: 'wasi-proc-v1', programHash: bytesToHex(sha256Sync(wasm)), invoke })
+    const result = await runWasiProcess({ wasmBytes: wasm, intentId: 'legacy-jet-isolation', authorTimestampMs: 1,
+      cas: new ContentAddressedStore({ store: new MemoryBytesStore() }), jetRegistry: registry })
+    expect(result.viaJet).toBe(false)
+    expect(result.exitCode).toBe(0)
+    expect(result.usage.wasmOps).toBeGreaterThan(0)
+    expect(invoke).not.toHaveBeenCalled()
+  })
+
   it('exposes chronolog:pages (MerklePageFile + diffRoots) inside QuickJsSandbox with logical usage accounting', async () => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const modSrc = `
@@ -106,7 +118,7 @@ describe('Phase 5: chronolog:pages builtin, wasi-proc-v1, opt-in metering, and J
     const registry = new JetRegistry()
     registry.register({
       jetId: 'substituted-program',
-      profileId: 'wasi-proc-v1',
+      profileId: 'wasi-proc-v2',
       programHash: claimedHash,
       version: '1',
       invoke: () => { throw new Error('SUBSTITUTED_JET_INVOKED') },
@@ -133,7 +145,7 @@ describe('Phase 5: chronolog:pages builtin, wasi-proc-v1, opt-in metering, and J
     let invocations = 0
     const registry = new JetRegistry()
     registry.register({
-      jetId: 'async-malformed', profileId: 'wasi-proc-v1', programHash: bytesToHex(sha256Sync(original)), version: '1',
+      jetId: 'async-malformed', profileId: 'wasi-proc-v2', programHash: bytesToHex(sha256Sync(original)), version: '1',
       invoke: async () => { invocations++; await paused; return null as never },
     })
     const running = runWasiProcess({
@@ -165,7 +177,7 @@ describe('Phase 5: chronolog:pages builtin, wasi-proc-v1, opt-in metering, and J
     expect(JSON.parse(JSON.stringify(result.files))).toEqual(JSON.parse(JSON.stringify(files)))
   })
 
-  it('runs wasi-proc-v1 with intentId-seeded RNG, authorTimestampMs clock, chronolog_pages, opt-in metering, and JetRegistry', async () => {
+  it('runs wasi-proc-v2 with intentId-seeded RNG, authorTimestampMs clock, chronolog_pages, opt-in metering, and JetRegistry', async () => {
     const wasm = buildTestWasiProcWasm()
     const programHash = bytesToHex(sha256Sync(wasm))
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
@@ -232,7 +244,7 @@ describe('Phase 5: chronolog:pages builtin, wasi-proc-v1, opt-in metering, and J
     const registry = new JetRegistry()
     registry.register({
       jetId: 'test-wasi-jet',
-      profileId: 'wasi-proc-v1',
+      profileId: 'wasi-proc-v2',
       programHash,
       version: '1.0.0',
       invoke: () => ({ value: meteredValue, usage: meteredUsage, maxCallDepth: 1 }),
@@ -275,7 +287,7 @@ describe('Phase 5: chronolog:pages builtin, wasi-proc-v1, opt-in metering, and J
     // Bad jet diverges -> verifyJetEquivalence automatically quarantines it!
     const badJet = {
       jetId: 'buggy-jet',
-      profileId: 'wasi-proc-v1' as const,
+      profileId: 'wasi-proc-v2' as const,
       programHash,
       version: '1.0.1',
       invoke: () => ({ value: { exitCode: 99 }, usage: ZERO_USAGE, maxCallDepth: 0 }),
@@ -289,7 +301,7 @@ describe('Phase 5: chronolog:pages builtin, wasi-proc-v1, opt-in metering, and J
     })
     expect(check.ok).toBe(false)
     expect(registry.isQuarantined('buggy-jet')).toBe(true)
-    expect(registry.resolve(programHash, { profileId: 'wasi-proc-v1' })).toBeNull()
+    expect(registry.resolve(programHash, { profileId: 'wasi-proc-v2' })).toBeNull()
   })
 
   it('ends an infinite loop deterministically on fuel, and refuses a wall-clock watchdog on sovereign runs', async () => {

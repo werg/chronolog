@@ -307,7 +307,7 @@ From strongest to weakest:
    - A binding with a `riscv-linux-v1` descriptor (`config.derive.descriptors`) declares the machine.
      Descriptor metadata is read before its closure: machine code (emulator reactor, device-host
      package and imports) is fetched at high priority under the `execute` derive policy, low under
-     `trust`, and never under `claims-only`. A `wasi-proc-v1` command does not load the machine or
+     `trust`, and never under `claims-only`. A `wasi-proc-v2` command does not load the machine or
      SQLite provider; its accepted evaluator loads when that derivation first executes.
 2. **Explicit.** These name builtins whose code is prefetched at boot:
    - the page's `prefetch: ['chronolog:sqlite', ...]` option;

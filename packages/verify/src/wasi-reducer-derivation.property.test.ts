@@ -9,7 +9,7 @@ import {
 } from '@chronolog/materializer'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import { ContentAddressedStore, MemoryBytesStore, casRef, contentResourceHashes, putBlobDag, putPackageDag } from '@chronolog/records'
-import { buildInvocationWasiProcWasm, buildManyFilesWasiProcWasm } from '../../materializer/src/wasi-process-test-fixture.js'
+import { buildInvocationWasiProcWasm, buildManyFilesWasiProcWasm, buildWasiImportCallWasm } from '../../materializer/src/wasi-process-test-fixture.js'
 import { createLog, createLogIdentity, LogService, LogSession } from '../../peer-session/src/log-session.js'
 
 const signer = '1'.repeat(64)
@@ -17,6 +17,30 @@ const sandbox = { invoke: async (): Promise<never> => { throw new Error('not a m
 const ascii = fc.array(fc.integer({ min: 32, max: 126 }), { maxLength: 20 }).map(bytes => String.fromCharCode(...bytes))
 
 describe('Layer 3 — reducer WASI derivations', () => {
+  it('agrees on invalid guest ranges across cold hosts without turning host RangeErrors into guest outcomes', async () => {
+    await fc.assert(fc.asyncProperty(fc.integer({ min: 65_533, max: 65_560 }), fc.integer({ min: 4, max: 32 }), async (pointer, length) => {
+      const store = new MemoryBytesStore(), cas = new ContentAddressedStore({ store })
+      const wasm = await putBlobDag(cas, buildWasiImportCallWasm('random_get', [pointer, length]), 'public')
+      const fn = await putWasiProcessDescriptor(cas, { format: WASI_PROCESS_DESCRIPTOR_FORMAT, profile: WASI_PROCESS_PROFILE,
+        program: casRef(wasm.hash), maxMemoryBytes: 1024 * 1024, maxFuel: 100_000 })
+      const request = { fn, inputs: { inputs: {}, params: { args: [], env: {}, intentId: 'ranges', authorTimestampMs: 1, pageRoots: [] } }, context: null }
+      const execute = async (target: ContentAddressedStore) => {
+        const table = new DerivationTable({ cas: target, sandbox, allowed: new Set([fn]), policy: { mode: 'execute' } })
+        await table.resolve(request)
+        return table.known(request)!
+      }
+      const first = await execute(cas)
+      const cold = await execute(new ContentAddressedStore({ store, maxCacheEntries: 1, maxCacheBytes: 1 }))
+      expect(first.output).toEqual({ rejected: 'wasi:trap' }); expect(cold.outputRoot).toBe(first.outputRoot)
+      const hostFault = new ContentAddressedStore({ store })
+      const get = hostFault.get.bind(hostFault)
+      hostFault.get = async (hash, partition) => {
+        if (hash === wasm.hash) throw new RangeError('device allocation failed')
+        return get(hash, partition)
+      }
+      await expect(execute(hostFault)).rejects.toThrow('device allocation failed')
+    }), { numRuns: 20 })
+  })
   it('reproduces cold authored preflights on a warm independent executor across generated inputs', async () => {
     const sandbox = new QuickJsSandbox()
     try {
@@ -68,7 +92,7 @@ describe('Layer 3 — reducer WASI derivations', () => {
           input: { stdin: text }, attest: true,
         })
         expect(authored.provisionalOutcome?.status).toBe('accepted')
-        expect(extractClaimAssertions(authored.fact)).toMatchObject([{ kind: 'execution', runtime: 'wasi-proc-v1' }])
+        expect(extractClaimAssertions(authored.fact)).toMatchObject([{ kind: 'execution', runtime: 'wasi-proc-v2' }])
         await cold.syncWithHost()
         await warm.syncWithHost()
         expect(await cold.query('os', 'process', null)).toEqual(await warm.query('os', 'process', null))
@@ -118,7 +142,7 @@ describe('Layer 3 — reducer WASI derivations', () => {
     await fc.assert(fc.asyncProperty(ascii, fc.array(ascii, { maxLength: 4 }), fc.nat(10_000), fc.nat(4), async (text, args, time, contextVersion) => {
       const stdin = await putBlobDag(cas, utf8(text), 'public')
       const request = {
-        fn, inputs: { inputs: { stdin: casRef(stdin.hash) }, params: { args, env: { LANG: 'C' }, intentId: `work-${time}`, authorTimestampMs: time, pageRoots: [] } },
+        fn, inputs: { inputs: { stdin: casRef(stdin.hash) }, params: { args, env: { $f: text }, intentId: `work-${time}`, authorTimestampMs: time, pageRoots: [] } },
         context: { version: contextVersion },
       }
       await executor.resolve(request)
@@ -126,7 +150,7 @@ describe('Layer 3 — reducer WASI derivations', () => {
       const output = answer.output as unknown as WasiProcessDerivationOutput
       // Another store/cache and runner independently reproduce the canonical process node.
       const cold = new ContentAddressedStore({ store, maxCacheEntries: 1, maxCacheBytes: 1 })
-      const replay = await evaluateDerivation({ cas: cold, drvRefOrHash: output.derivationRef, runners: { 'wasi-proc-v1': { '*': independent } } })
+      const replay = await evaluateDerivation({ cas: cold, drvRefOrHash: output.derivationRef, runners: { 'wasi-proc-v2': { '*': independent } } })
       expect(replay.outputRef).toBe(output.resultRef)
 
       const claim: DerivationClaim = { runtime: WASI_PROCESS_PROFILE, signerHex: signer, outputRoot: answer.outputRoot, readsRoot: answer.readsRoot, factId: 'f'.repeat(64) }

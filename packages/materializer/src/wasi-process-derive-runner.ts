@@ -1,9 +1,10 @@
 import type { JsonValue } from '@chronolog/protocol'
+import { compareEntryKeys } from '@chronolog/canonical'
 import { CasMissingNodeError, putDerivationNode, type CasPartition, type ContentAddressedStore } from '@chronolog/records'
 import { evaluateDerivation, type DerivationRunner } from './derivation.js'
 import { MissingDependencyError } from './sandbox-errors.js'
 import { WasiProcessInputMissingError, WasiProcessRejectedError } from './wasi-process-errors.js'
-import { createWasiProcessRunner, readWasiProcessResultNode } from './wasi-process-runner.js'
+import { createWasiProcessRunner, processParams, readWasiProcessResultNode } from './wasi-process-runner.js'
 import { WASI_PROCESS_PROFILE, type WasiProcessDescriptor } from './wasi-process-derivation.js'
 import { FuelExhaustedError, WasmModuleRejectedError, WasmStackExhaustedError } from './wasm-sandbox.js'
 
@@ -33,9 +34,14 @@ async function executeWasiProcessDescriptor(
     if (entries.length > 256 || entries.some(([name, ref]) => name.length === 0 || name.length > 256 || typeof ref !== 'string' || !CAS_REF.test(ref))) {
       throw new WasiProcessRejectedError('wasi:invalid_input', 'WASI_PROCESS_INVOCATION_INVALID')
     }
+    const params = processParams(input.params)
+    const environment = Object.entries(params.env).sort(compareEntryKeys)
     const invocation = await putDerivationNode(cas, {
       format: 'chronolog-drv/v2', profile: WASI_PROCESS_PROFILE, fn: d.program,
-      inputs: entries.map(([name, ref]) => ({ name, ref: ref as string })), params: input.params,
+      inputs: entries.map(([name, ref]) => ({ name, ref: ref as string })),
+      // Preserve ordinary environment parameter encoding within this profile. Only the
+      // ambiguous singleton float-marker shape needs the lossless pair representation.
+      params: { ...params, env: environment.length === 1 && environment[0]![0] === '$f' ? environment : params.env },
       limits: { maxMemoryBytes: d.maxMemoryBytes, maxFuel: d.maxFuel }, verifiable: true,
     }, partition)
     const evaluated = await evaluateDerivation({

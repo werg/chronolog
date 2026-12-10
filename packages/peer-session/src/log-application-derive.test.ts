@@ -89,7 +89,7 @@ describe('application submissions with same-fact derivation claims', () => {
     expect(await app.query('process', null)).toMatchObject({ count: 1, text: 'echo\0cold' })
     expect(await app.query('publication', null)).toBe(1)
     const fact = (await app.exportHistory({ factIds: [operation.id] })).facts[0]!.fact
-    expect(extractClaimAssertions(fact)).toMatchObject([{ kind: 'execution', runtime: 'wasi-proc-v1' }])
+    expect(extractClaimAssertions(fact)).toMatchObject([{ kind: 'execution', runtime: 'wasi-proc-v2' }])
     expect(extractClaimAssertions(fact)).toHaveLength(1)
     expect(app.builtins.progress('chronolog:machine').phase).toBe('idle')
     expect(app.builtins.progress('chronolog:sqlite').phase).toBe('idle')
@@ -144,7 +144,7 @@ describe('application submissions with same-fact derivation claims', () => {
     expect(app.session.settledCommand('os', first.id)?.parts.map(part => part.outcome)).toEqual(['accepted', 'accepted'])
     const original = (await app.exportHistory({ factIds: [first.id] })).facts[0]!.fact
     expect(original.parts.filter(part => part.kind === 'command')).toHaveLength(2)
-    expect(extractClaimAssertions(original)).toMatchObject([{ kind: 'execution', runtime: 'wasi-proc-v1' }])
+    expect(extractClaimAssertions(original)).toMatchObject([{ kind: 'execution', runtime: 'wasi-proc-v2' }])
     expect(extractClaimAssertions(original)).toHaveLength(1)
     expect(app.builtins.progress('chronolog:machine').phase).toBe('idle')
     expect(app.builtins.progress('chronolog:sqlite').phase).toBe('idle')

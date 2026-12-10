@@ -501,7 +501,7 @@ export interface InstrumentedWasm {
  * `WasmModuleRejectedError` for anything outside the profile.
  */
 export interface InstrumentWasmOptions {
-  /** Allow `wasi_snapshot_preview1` function imports (for `wasi-cas-v1` / `wasi-proc-v1`). */
+  /** Allow `wasi_snapshot_preview1` function imports (for `wasi-cas-v1` / `wasi-proc-v2`). */
   readonly allowWasiImports?: boolean
   /** Allow `chronolog_pages` Merkle-paged file host imports. */
   readonly allowPagesImports?: boolean

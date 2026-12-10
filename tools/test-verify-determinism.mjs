@@ -271,14 +271,14 @@ export async function runVerifyProbe(wasmModule) {
     const processCode = await putBlobDag(cas, buildTestWasiProcWasm());
     const processFiles = await putTreeDag(cas, Object.fromEntries([['__proto__', 'ordinary file'], ['data/input.txt', 'process input']]));
     const processDrv = await putDerivationNode(cas, {
-      format: 'chronolog-drv/v2', profile: 'wasi-proc-v1', fn: casRef(processCode.hash),
+      format: 'chronolog-drv/v2', profile: 'wasi-proc-v2', fn: casRef(processCode.hash),
       inputs: [{ name: 'files', ref: processFiles.ref }],
       params: { args: ['deterministic-process'], env: { LANG: 'C' }, intentId: 'process-determinism-probe', authorTimestampMs: 1700000000000, pageRoots: [] },
       limits: { maxMemoryBytes: 16 * 1024 * 1024, maxFuel: 1000000 }, verifiable: true,
     });
     const processResult = await evaluateDerivation({
       drvRefOrHash: processDrv.ref, cas,
-      runners: { 'wasi-proc-v1': { '*': createWasiProcessRunner() } },
+      runners: { 'wasi-proc-v2': { '*': createWasiProcessRunner() } },
     });
     const processNode = await cas.get(processResult.outputHash, 'public');
     if (!processNode || decodeWasiProcessResultNode(processNode.bytes).exitCode !== 0) throw new Error('process_derivation_failed');

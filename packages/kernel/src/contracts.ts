@@ -10,6 +10,7 @@ export type ExecutionProfileId =
   | 'wasm-pure'
   | 'wasi-cas-v1'
   | 'wasi-proc-v1'
+  | 'wasi-proc-v2'
   | 'datalog-v1'
   | 'riscv-linux-v1'
 

@@ -6,7 +6,7 @@ import type { WasiProcessResultNode } from './wasi-process-runner.js'
 
 /** A grant to execute one pinned bounded WASI command from `chronolog:derive`. */
 export const WASI_PROCESS_DESCRIPTOR_FORMAT = 'chronolog-wasi-process-descriptor/v1'
-export const WASI_PROCESS_PROFILE = 'wasi-proc-v1'
+export const WASI_PROCESS_PROFILE = 'wasi-proc-v2'
 
 export interface WasiProcessDescriptor {
   readonly format: typeof WASI_PROCESS_DESCRIPTOR_FORMAT

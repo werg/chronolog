@@ -6490,8 +6490,8 @@ export class LogSession {
   }
   /** Derivation answers this session's folds learned, by execution key: how each is known (executed or claimed). */
   readonly #derivationAnswers = new Map<string, DerivationAnswer>()
-  /** While `authorCommand` attests a write: the derivations its fold asked for. */
-  #derivationUses: Map<string, DerivationAnswer> | null = null
+  /** While a domain-locked authoring fold attests a write: only that domain's derivations. */
+  readonly #derivationUses = new Map<string, Map<string, DerivationAnswer>>()
   /** Executed answers an attesting session has yet to publish claims for (`publishAttestations`). */
   readonly #pendingAttestations = new Map<string, { readonly domain: string; readonly answer: DerivationAnswer }>()
   /** Each domain's derivation tables (one per granted binding). */
@@ -6565,9 +6565,9 @@ export class LogSession {
           onAnswer: a => {
             this.#derivationAnswers.set(a.keys.execKey, a)
             // An attestation of its own write goes in that fact (`authorCommand({ attest })`)
-            if (modules.derive?.attest === true && a.basis === 'executed' && this.#derivationUses === null) this.#pendingAttestations.set(a.keys.execKey, { domain: binding.domain, answer: a })
+            if (modules.derive?.attest === true && a.basis === 'executed' && !this.#derivationUses.has(binding.domain)) this.#pendingAttestations.set(a.keys.execKey, { domain: binding.domain, answer: a })
           },
-          onUse: a => { this.#derivationUses?.set(a.keys.execKey, a) },
+          onUse: a => { this.#derivationUses.get(binding.domain)?.set(a.keys.execKey, a) },
           onDispute: d => evidence({ kind: 'dispute', domain: binding.domain, topic: binding.topic, drvHash: d.drvHash, outputs: d.outputs }),
           onEquivocation: (signerHex, drvHash, readsRoot) => evidence({ kind: 'equivocation', domain: binding.domain, topic: binding.topic, drvHash, signerHex, readsRoot }),
           onOverturn: o => evidence({ kind: 'overturn', domain: binding.domain, topic: binding.topic, drvHash: o.drvHash, claimedOutputRoot: o.claimedOutputRoot, executedOutputRoot: o.executedOutputRoot, claimers: o.claimers }),
@@ -6996,7 +6996,7 @@ export class LogSession {
       const hash = base.engine.getBinding(topic)
       // A topic bound since the fold's last fact has no fact of its program yet: its initial state
       const latest = this.#authorityView?.latest().registers.bindings.get(topic)
-      const program = hash !== undefined ? this.#modulePrograms?.get(hash)
+      const program = hash !== undefined ? this.#modulePrograms?.get(hash, domain)
         : latest !== undefined && latest.domain === domain && this.#modulePrograms !== null ? await this.#programFor(latest) : undefined
       if (program === undefined) return { kind: 'pending', reason: 'topic-not-bound' } as const
       const read = this.#programReadContext(base.engine)
@@ -7535,7 +7535,7 @@ export class LogSession {
   /** The program a topic of a domain runs now, when it is bound on-log to a module. */
   programOf(domain: string, topic: string): ModuleProgram | undefined {
     const hash = this.#engines.get(domain)?.getBinding(topic)
-    return hash === undefined ? undefined : this.#modulePrograms?.get(hash)
+    return hash === undefined ? undefined : this.#modulePrograms?.get(hash, domain)
   }
 
   /** Register an incremental Datalog/Prolly view engine for `domain` (readable by ephemeral topics via `ctx.importLocalView`, never by durable reducers). */
@@ -7945,7 +7945,9 @@ export class LogSession {
       for (const h of want.splice(0, 4096)) {
         if (seen.has(h)) continue
         seen.add(h)
-        if (!(await cas.ensureLoaded(h))) todo.push(h)
+        const node = await cas.get(h, 'public')
+        if (node === null) todo.push(h)
+        else if (progress?.links !== false) for (const link of node.links) if (!seen.has(link)) want.push(link)
       }
       if (todo.length === 0) continue
       progress?.signal?.throwIfAborted()
@@ -8980,28 +8982,31 @@ export class LogSession {
     readonly provisionalOutcome: CommandOutcomeRecord | undefined
     readonly provisionalOutcomes: readonly CommandOutcomeRecord[]
   }> {
+    const additionalContent = options.content === undefined ? undefined : [...options.content]
     const declare = (u: UnsignedFact): UnsignedFact => {
-      const content = this.#declarations(u, options.content)
+      const content = this.#declarations(u, additionalContent)
       return content.length > 0 ? { ...u, content } : u
     }
-    let fact = signFact(declare(unsigned), this.identity.signingSeed)
-    if (options.attest) {
-      const claims = await this.#attestDerivations(domain, fact, options.nowMs)
-      // Claims are evidence: the intent (and so every derivation's inputs) stays the same
-      if (claims.length > 0) fact = signFact(declare({ ...unsigned, parts: [...unsigned.parts, ...claims] }), this.identity.signingSeed)
-    }
-    // Fold the fact as every other replica will: decoded from its canonical bytes (an input's keys
-    // in canonical order), never the caller's objects
-    fact = decodeSignedFact(encodeSignedFact(fact))
-    const factId = computeFactId(fact)
-    // A fact rides in one request body: refuse it here, before it is stored or acknowledged, rather
-    // than leave a write in the outbox that every sync fails to deliver
-    const wireBytes = encodeLogWire(fact).length
-    if (wireBytes > LOG_BATCH_BYTES) {
-      throw new Error(`FACT_TOO_LARGE:${wireBytes}>${LOG_BATCH_BYTES} (put large data in content and reference it)`)
-    }
+    // The preflight and final fold see the same canonical key order. Otherwise a reducer
+    // deriving from JSON.stringify(input) could attest a different run than readers request.
+    let fact = decodeSignedFact(encodeSignedFact(signFact(declare(unsigned), this.identity.signingSeed)))
+    const { outcomes, factId } = await this.#withDomainLock(domain, async () => {
+      if (options.attest) {
+        const claims = await this.#attestDerivations(domain, fact, options.nowMs)
+        // Claims are evidence: the intent (and so every derivation's inputs) stays the same
+        if (claims.length > 0) fact = signFact(declare({ ...fact, parts: [...fact.parts, ...claims] }), this.identity.signingSeed)
+      }
+      // Fold the fact as every other replica will: decoded from its canonical bytes (an input's keys
+      // in canonical order), never the caller's objects
+      fact = decodeSignedFact(encodeSignedFact(fact))
+      const factId = computeFactId(fact)
+      // A fact rides in one request body: refuse it here, before it is stored or acknowledged, rather
+      // than leave a write in the outbox that every sync fails to deliver
+      const wireBytes = encodeLogWire(fact).length
+      if (wireBytes > LOG_BATCH_BYTES) {
+        throw new Error(`FACT_TOO_LARGE:${wireBytes}>${LOG_BATCH_BYTES} (put large data in content and reference it)`)
+      }
 
-    const { outcomes } = await this.#withDomainLock(domain, async () => {
       this.#knownFacts.get(domain)!.set(factId, fact)
       this.#ingestClaims(fact)
       const engine = this.#engines.get(domain)!
@@ -9026,7 +9031,7 @@ export class LogSession {
       }
       const live = this.#liveFold.get(domain) ?? { settled: [], settledCount: 0, provisional: [] }
       if (this.#engines.get(domain) === engine) this.#liveFold.set(domain, { ...live, provisional: [...live.provisional, fact] })
-      return applied
+      return { ...applied, factId }
     })
 
     const viewToUse = options.authoredView ?? this.#activeNotificationView ?? undefined
@@ -9060,31 +9065,29 @@ export class LogSession {
   }
 
   /**
-   * Fold `fact` on a copy of the domain's live state, recording the derivations it asks for; return an
+   * Under the caller's domain lock, fold `fact` on a copy of live state, recording its derivations; return an
    * execution claim for each this device ran (an output it took from someone else's claim is theirs).
    */
   async #attestDerivations(domain: string, fact: SignedFact, nowMs: number): Promise<FactPart[]> {
     const used = new Map<string, DerivationAnswer>()
-    await this.#withDomainLock(domain, async () => {
-      const live = this.#engines.get(domain)!
-      await this.#syncBindings(live, domain, Number.MAX_SAFE_INTEGER)
-      const engine = live.clone()
-      this.#derivationUses = used
-      try {
-        // The isolated preflight demand-pages the same content as ordinary folding. A cold
-        // author may know a descriptor before its code; unavailable content still interrupts
-        // before any fact is authored, and advisory prefetch never determines correctness.
-        await this.#fold(engine, {
-          facts: [fact],
-          authorityPosition: Number.MAX_SAFE_INTEGER,
-          authority: this.#makeAuthorityOracle(Object.fromEntries(this.#latestForeignCut.entries())),
-          statementTimeMs: nowMs,
-          isSettled: false,
-        })
-      } finally {
-        this.#derivationUses = null
-      }
-    })
+    const live = this.#engines.get(domain)!
+    await this.#syncBindings(live, domain, Number.MAX_SAFE_INTEGER)
+    const engine = live.clone()
+    this.#derivationUses.set(domain, used)
+    try {
+      // The isolated preflight demand-pages the same content as ordinary folding. A cold
+      // author may know a descriptor before its code; unavailable content still interrupts
+      // before any fact is authored, and advisory prefetch never determines correctness.
+      await this.#fold(engine, {
+        facts: [fact],
+        authorityPosition: Number.MAX_SAFE_INTEGER,
+        authority: this.#makeAuthorityOracle(Object.fromEntries(this.#latestForeignCut.entries())),
+        statementTimeMs: nowMs,
+        isSettled: false,
+      })
+    } finally {
+      this.#derivationUses.delete(domain)
+    }
     const intentId = computeIntentId(fact)
     return [...used.values()]
       .filter(a => a.basis === 'executed')
@@ -9180,7 +9183,7 @@ export class LogSession {
   /** A topic's `query(state, input, ctx)` against `engine`'s state, through the program the engine binds. */
   async #queryEngine(engine: DomainFoldEngine, topic: string, input: unknown): Promise<unknown> {
     const hash = engine.getBinding(topic)
-    const program = hash === undefined ? undefined : this.#modulePrograms?.get(hash)
+    const program = hash === undefined ? undefined : this.#modulePrograms?.get(hash, engine.domain)
     if (program === undefined) throw new Error(`SESSION_TOPIC_NOT_QUERYABLE:${topic}`)
     return program.query(engine.getTopicState(topic), input, this.#programReadContext(engine))
   }

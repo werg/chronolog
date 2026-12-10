@@ -51,7 +51,7 @@ describe('bounded native Wasm commands as page-log reducers', () => {
       expect((await writer.bindTopic({ domain: 'os', topic: 'process', module: module.ref, imports: {}, config: { derive: { descriptors: [descriptor] } } })).ok).toBe(true)
       const written = await writer.authorCommand({ domain: 'os', topic: 'process', command: 'run', input: { stdin: 'hello from inside the reducer' }, attest: true })
       expect(written.provisionalOutcome?.status).toBe('accepted')
-      expect(extractClaimAssertions(written.fact)).toMatchObject([{ kind: 'execution', runtime: 'wasi-proc-v1' }])
+      expect(extractClaimAssertions(written.fact)).toMatchObject([{ kind: 'execution', runtime: 'wasi-proc-v2' }])
       await writer.syncWithHost()
       const expected = await writer.query('os', 'process', null)
       expect(expected).toMatchObject({ count: 1, text: 'echo\0hello from inside the reducer', out: { exitCode: 0 } })

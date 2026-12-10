@@ -13,7 +13,7 @@ import { compileWasiProcessModule, runWasiProcess } from './wasi-cas-runner.js'
 import { WasiProcessInputMissingError, WasiProcessRejectedError } from './wasi-process-errors.js'
 import { guardedCasOf } from './cas-fault-guard.js'
 
-/** Complete explicit parameters of the canonical `wasi-proc-v1` derivation profile. */
+/** Complete explicit parameters of the canonical `wasi-proc-v2` derivation profile. */
 export interface WasiProcessDerivationParams {
   readonly args: readonly string[]
   readonly env: Readonly<Record<string, string>>
@@ -40,22 +40,31 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === 'object' && !Array.isArray(value)
 const isCString = (value: unknown): value is string => typeof value === 'string' && !value.includes('\0')
 
-function processParams(value: unknown): WasiProcessDerivationParams {
+export function processParams(value: unknown): WasiProcessDerivationParams {
   if (!isRecord(value) || Object.keys(value).length !== PARAM_KEYS.size || Object.keys(value).some(key => !PARAM_KEYS.has(key))) {
     throw new WasiProcessRejectedError('wasi:invalid_input', 'WASI_PROCESS_PARAMS_INVALID')
   }
-  if (!Array.isArray(value.args) || !value.args.every(isCString) || !isRecord(value.env) ||
+  if (!Array.isArray(value.args) || !value.args.every(isCString) || (!isRecord(value.env) && !Array.isArray(value.env)) ||
       !isCString(value.intentId) || value.intentId.length === 0 || !Number.isSafeInteger(value.authorTimestampMs) ||
       (value.authorTimestampMs as number) < 0 || !Array.isArray(value.pageRoots) || value.pageRoots.length > 256 ||
       !value.pageRoots.every(name => name === null || (typeof name === 'string' && name.length > 0 && name !== 'files' && name !== 'stdin'))) {
     throw new WasiProcessRejectedError('wasi:invalid_input', 'WASI_PROCESS_PARAMS_INVALID')
   }
-  const env = Object.entries(value.env)
-  if (env.some(([key, val]) => !isCString(key) || key.length === 0 || key.includes('=') || !isCString(val))) {
+  // Ambiguous descriptor environments use sorted pairs: an ordinary map with the
+  // sole key "$f" is otherwise ambiguous with the derivation codec's float.
+  // Existing records with unambiguous environment maps remain readable.
+  const entries = Array.isArray(value.env) ? value.env as unknown[] : Object.entries(value.env)
+  const env = entries.map((entry): [string, string] => {
+    if (!Array.isArray(entry) || entry.length !== 2 || !isCString(entry[0]) || entry[0].length === 0 || entry[0].includes('=') || !isCString(entry[1])) {
+      throw new WasiProcessRejectedError('wasi:invalid_input', 'WASI_PROCESS_ENV_INVALID')
+    }
+    return [entry[0], entry[1]]
+  })
+  if (new Set(env.map(entry => entry[0])).size !== env.length) {
     throw new WasiProcessRejectedError('wasi:invalid_input', 'WASI_PROCESS_ENV_INVALID')
   }
   return {
-    args: [...value.args] as string[], env: Object.fromEntries(env) as Record<string, string>,
+    args: [...value.args] as string[], env: Object.fromEntries(env),
     intentId: value.intentId, authorTimestampMs: value.authorTimestampMs as number,
     pageRoots: [...value.pageRoots as readonly (string | null)[]],
   }
@@ -128,10 +137,11 @@ export async function readWasiProcessResultNode(
 }
 
 /**
- * Canonical CAS -> CAS process runner. Register under `runners['wasi-proc-v1']`.
+ * Canonical CAS -> CAS process runner. Register under `runners['wasi-proc-v2']`.
  *
  * The version fixes bytecode instrumentation, NaN handling, host fuel weights, stack limits,
  * clock/RNG rules and outcome encoding. A semantic change requires a new profile version.
+ * This factory refuses v1; reproducing old v1 records requires their separately pinned runtime.
  * There are no ambient inputs, native jets, precompiled-module overrides, or external effects.
  * Input images (including hydrated page graphs) are bounded by `limits.maxMemoryBytes`;
  * the same limit independently clamps guest linear memory. Fuel exhaustion is an atomic
@@ -163,7 +173,7 @@ export function createWasiProcessRunner(): DerivationRunner {
     // Distinguish storage faults from deterministic format/limit failures before the bounded
     // readers inspect them. A backend cannot turn its own exception text into a guest refusal.
     const cas = guardedCasOf(modules, suppliedCas, () => null)
-    if (drv.profile !== 'wasi-proc-v1' || drv.verifiable !== true) throw new WasiProcessRejectedError('wasi:invalid_input', 'WASI_PROCESS_PROFILE_INVALID')
+    if (drv.profile !== 'wasi-proc-v2' || drv.verifiable !== true) throw new WasiProcessRejectedError('wasi:invalid_input', 'WASI_PROCESS_PROFILE_INVALID')
     const params = processParams(drv.params)
     const { maxMemoryBytes, maxFuel } = drv.limits
     if (!Number.isSafeInteger(maxMemoryBytes) || maxMemoryBytes < 65_536 || !Number.isSafeInteger(maxFuel) || maxFuel <= 0) {
@@ -295,6 +305,16 @@ export function createWasiProcessRunner(): DerivationRunner {
       const stdout = await putBlobDag(executionCas, result.stdout, partition)
       const stderr = await putBlobDag(executionCas, result.stderr, partition)
       const files = await putTreeDag(executionCas, result.files, partition)
+      const filesNode = await executionCas.get(parseCasRef(files.ref), partition)
+      if (filesNode === null) throw new Error('WASI_PROCESS_OUTPUT_FILES_MISSING')
+      // The persisted CAS envelope is [payload, unique 32-byte links]. The default
+      // cold-read limit includes only 64 KiB of envelope overhead; distinct files can
+      // exceed it even when the tree payload fits. Check before copying any artifacts.
+      const canonicalNodeBytes = (bytes: number, links: number): number =>
+        1 + headerBytes(bytes) + bytes + headerBytes(links) + links * 34
+      if (canonicalNodeBytes(filesNode.bytes.byteLength, filesNode.links.length) > DEFAULT_CAS_MAX_CHUNK_BYTES + 65_536) {
+        throw new WasiProcessRejectedError('wasi:output_limit', 'WASI_PROCESS_OUTPUT_TREE_LIMIT')
+      }
       const outcome: WasiProcessResultNode = {
         format: 'chronolog-wasi-process-result/v1', exitCode: result.exitCode,
         stdoutRef: casRef(stdout.hash), stderrRef: casRef(stderr.hash), filesRef: files.ref,
@@ -302,7 +322,10 @@ export function createWasiProcessRunner(): DerivationRunner {
         usage: result.usage,
       }
       const encoded = resultEncoding(outcome)
-      if (encoded.bytes.byteLength > DEFAULT_CAS_MAX_CHUNK_BYTES) throw new WasiProcessRejectedError('wasi:output_limit', 'WASI_PROCESS_OUTPUT_RESULT_LIMIT')
+      if (encoded.bytes.byteLength > DEFAULT_CAS_MAX_CHUNK_BYTES ||
+          canonicalNodeBytes(encoded.bytes.byteLength, encoded.links.length) > DEFAULT_CAS_MAX_CHUNK_BYTES + 65_536) {
+        throw new WasiProcessRejectedError('wasi:output_limit', 'WASI_PROCESS_OUTPUT_RESULT_LIMIT')
+      }
       const resultHash = await executionCas.put(encoded.bytes, encoded.links, partition)
       const published = new Set<string>()
       const publish = async (hash: string): Promise<void> => {

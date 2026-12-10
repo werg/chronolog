@@ -52,7 +52,7 @@ describe('session content publication ownership', () => {
     expect(reopened.topic('retained')).toBe('after-gc')
   })
 
-  it.each(['wasi-cas-v1', 'wasi-proc-v1'] as const)('holds a running %s derivation, publishes exact memo roots, and releases intermediate nodes', async profile => {
+  it.each(['wasi-cas-v1', 'wasi-proc-v1', 'wasi-proc-v2'] as const)('holds a running %s derivation, publishes exact memo roots, and releases intermediate nodes', async profile => {
     const fixture = await sessionFixture({ count: 1, privateLog: false })
     const session = await fixture.open(0); cleanup.push(() => session.close())
     const builder = await session.cas.put(utf8('test WASI runner identity'), [], 'public')
