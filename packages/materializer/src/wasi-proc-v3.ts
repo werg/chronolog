@@ -1,4 +1,4 @@
-import { bytesToHex, concatBytes, decodeUtf8, equalBytes, sha256Sync, utf8 } from '@chronolog/canonical'
+import { base64ToBytes, bytesToBase64, bytesToHex, concatBytes, decodeUtf8, equalBytes, sha256Sync, utf8 } from '@chronolog/canonical'
 import type { ExecutionProfileId, JetRegistry, UsageVector } from '@chronolog/kernel'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import { getProllyEntrySync, rangeProllyEntriesSync } from '@chronolog/prolly'
@@ -348,14 +348,6 @@ function nextPrefixEnd(prefix: Uint8Array): Uint8Array | undefined {
     }
   }
   return undefined
-}
-
-function bytesToBase64(bytes: Uint8Array): string {
-  return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('base64')
-}
-
-function base64ToBytes(b64: string): Uint8Array {
-  return new Uint8Array(Buffer.from(b64, 'base64'))
 }
 
 interface PkgFileIndex {
