@@ -1,6 +1,141 @@
 # Deterministic WASI processes
 
-`createWasiProcessRunner()` runs a bounded Wasm command as a standard `chronolog-drv/v2` derivation. It returns content-addressed artifacts that another peer can independently reproduce through `evaluateDerivation()` or `verifyDerivationOutput()`. This is the command execution layer for applications that capture their own inputs and decide when to adopt outputs. It does not create an operating-system process, advance a log, dispatch effects or install computed state.
+`createWasiProcessRunner()` runs a bounded Wasm command as a standard `chronolog-drv/v2` derivation. It returns content-addressed artifacts that another peer can independently reproduce through `evaluateDerivation()` or `verifyDerivationOutput()`. A reducer can run the same command through `chronolog:derive`, using the log's existing execution claims and committing its result as part of the invoking fact. The runner itself does not create an operating-system process or dispatch effects.
+
+## Commands inside reducers
+
+`putWasiProcessDescriptor()` stores a `chronolog-wasi-process-descriptor/v1` grant:
+one exact program and its fixed limits. Bind its reference in the topic's
+`config.derive.descriptors`, just as for a machine descriptor. There is one
+`DerivationTable`, claim policy and verification boundary for both profiles.
+
+```ts
+import { casRef, putBlobDag } from '@chronolog/records'
+import { putWasiProcessDescriptor } from '@chronolog/materializer'
+
+const code = await putBlobDag(cas, wasmBytes, 'public')
+const descriptor = await putWasiProcessDescriptor(cas, {
+  format: 'chronolog-wasi-process-descriptor/v1',
+  profile: 'wasi-proc-v2',
+  program: casRef(code.hash),
+  maxMemoryBytes: 64 * 1024 * 1024,
+  maxFuel: 10_000_000,
+})
+// Binding config: { derive: { descriptors: [descriptor] } }
+```
+
+The reducer captures its invocation and uses the returned result directly:
+
+```js
+import { derive } from 'chronolog:derive'
+import { put } from 'chronolog:cas'
+
+export default {
+  reduce(state, tx, ctx) {
+    const stdin = 'cas:sha256-' + put(tx.payload.text)
+    const result = derive({
+      fn: ctx.config.derive.descriptors[0],
+      inputs: {
+        inputs: { stdin },
+        params: {
+          args: ['tool'], env: {}, intentId: tx.opId,
+          authorTimestampMs: tx.authorTimestampMs, pageRoots: [],
+        },
+      },
+      context: null,
+    })
+    if (result.rejected) return { ok: false, code: result.rejected }
+    return { ok: true, state: { result } }
+  },
+  query(state) { return state }
+}
+```
+
+`inputs` contains exactly `inputs` (a named CAS-reference map) and `params`
+(the complete parameters specified below). A program, fuel ceiling, memory
+limit, native jet or metering override cannot be supplied by the invocation.
+The descriptor's program reference is an exact graph link, so keeping the
+descriptor keeps its code. Inputs created with `chronolog:cas.put` remain
+available when the sandbox suspends to resolve the derivation and retries.
+
+The answer has the result-node fields below, plus `resultRef` and
+`derivationRef`: the ordinary process result and its independently executable
+`chronolog-drv/v2` computation. Streams and files remain standard CAS artifacts;
+the bridge does not add another file encoding. Reading the answer grants the
+reducer access to its referenced output graph under the existing content rule.
+
+Reducer requests require canonical UTF-8 text in the arguments, environment,
+intent ID, input names and page slots. An isolated UTF-16 surrogate produces
+`wasi:invalid_input` before the invocation is stored. The complete reducer
+answer, including both references and every committed page handle, must fit
+the bridge's 65,536-byte canonical JSON limit. An oversized answer produces
+`wasi:output_limit` before any guest artifacts are published. Standalone
+derivations return a result reference and retain their existing CAS bounds.
+
+This profile conservatively records the complete supplied `context` as its
+read set. A claim is reusable only when that context is canonically equal; use
+`null` when the entire input cut already appears in `inputs`. The actual
+execution runtime, `wasi-proc-v2`, is recorded on the execution claim. A claim
+tagged for another runtime is ineligible. Existing untagged machine claims
+remain compatible with the original machine profile only.
+
+The recorded context wrapper has its own bounded allowance, so every context
+accepted by the request boundary can also be stored and claimed. Oversized or
+overly deep claimed read sets are ineligible evidence; an executing replica
+falls back to the canonical runner. `DerivationTable.verifyRequest(request)`
+independently verifies one granted request without executing unrelated cached
+claims, which lets a finite continuation consumer bound its verification work.
+
+Attested authoring decodes the canonical fact before preflight and keeps that
+preflight and the final local fold under one domain lock. Different domains can
+still progress concurrently: their claim collectors and cached program instances
+are separate, even when they bind identical code and configuration. Private
+bindings retain their own refusal boundary in either binding order.
+
+Use `tx.opId` for derivation inputs that identify an attested write. Adding an
+execution claim changes `tx.factId`. The author checks the requests again on the
+final signed bytes, using memoized answers for unchanged requests. If an input,
+read set or output changes, submission fails with `ATTESTATION_REQUEST_CHANGED`
+before the write enters local state or the outbox. Its operation ID remains
+available. Concurrent simulations cannot contribute claims to the write.
+An attesting replica retains independently executed answers for ordinary
+publication if preflight fails. A matching same-fact claim suppresses duplicates.
+
+The reducer bridge checks the complete return value, including page handles and
+both result references, against its 65,536-byte canonical JSON limit before it
+publishes guest artifacts. It rejects unpaired UTF-16 surrogates in invocation
+text as `wasi:invalid_input`. A single valid CAS node can travel alone even if
+it exceeds the 2 MiB multi-node batch target. The default HTTP body limit for
+`putContent` is 6 MiB to allow for base64 and the signed envelope. An explicit
+deployment limit still applies.
+
+Execution uses the canonical runner with its bounded compilation cache and a
+fresh instance per call. Stable guest failures return `{ rejected }`, including
+`wasi:fuel_exhausted`, `wasi:stack_exhausted`, `wasi:trap`,
+`wasi:module_rejected`, `wasi:invalid_input`, `wasi:input_limit`,
+`wasi:output_limit` and `wasi:host_limit`. They produce no process result and
+publish no guest page writes. Missing input content, failed storage, unavailable
+execution support and a host's refusal to grow memory below its bound interrupt
+the fold; they never become successful output or deterministic guest refusal.
+Malformed canonical blob, file-tree and page-graph inputs return `wasi:invalid_input`.
+Invalid source Wasm, unsupported imports and mismatched parameter or result
+types return `wasi:module_rejected`. Each occurrence of a function import is
+checked against the profile, including unused imports. A host supplying only
+a precompiled module must validate its source with `compileWasiProcessModule`
+at build time and bind the module to that source's hash.
+
+A guest trap while initializing an active segment returns `wasi:trap`, as does
+an out-of-bounds guest buffer. Both `fd_read` and `fd_pread` snapshot the
+vector table before copying data, so a read that overwrites a later descriptor
+still uses its original destination and length. Engine failures while compiling
+or linking validated code and host allocation failures leave the request
+available for retry.
+
+The existing execute, trust and claims-only policies apply unchanged. Claimed
+answers must still be independently executed before checkpoints or effects leave
+the replica. Private-domain derivations are refused until their outputs can be
+sealed. This integration is a bounded WASI command as a native reducer operation;
+it does not admit the experimental native Linux continuation profile.
 
 ## Descriptor and execution
 
@@ -20,7 +155,7 @@ const files = await putTreeDag(cas, { 'work/input.txt': 'hello' }, 'public')
 const stdin = await putBlobDag(cas, utf8('input stream'), 'public')
 const derivation = await putDerivationNode(cas, {
   format: 'chronolog-drv/v2',
-  profile: 'wasi-proc-v1',
+  profile: 'wasi-proc-v2',
   fn: casRef(code.hash),
   inputs: [
     { name: 'files', ref: files.ref },
@@ -38,7 +173,7 @@ const derivation = await putDerivationNode(cas, {
 }, 'public')
 
 // Reuse this runner instance to reuse its bounded compiled-module cache.
-const runners = { 'wasi-proc-v1': { '*': createWasiProcessRunner() } }
+const runners = { 'wasi-proc-v2': { '*': createWasiProcessRunner() } }
 const evaluation = await evaluateDerivation({
   cas, drvRefOrHash: derivation.ref, runners,
 })
@@ -52,7 +187,7 @@ const check = await verifyDerivationOutput({
 if (!check.valid) throw new Error('process result mismatch')
 ```
 
-The direct evaluator needs no QuickJS sandbox for this profile. `ApplicationSession.evaluateDerivation()` accepts the same profile-scoped `runners` registry and uses the existing CAS publication and memo ownership machinery. `verificationRunners` supplies session verification/audit defaults. The legacy `wasiRunners` registry remains scoped to `wasi-cas-v1`; its wildcard never executes a `wasi-proc-v1` descriptor. Explicit profile maps replace the legacy mapping rather than merging with it.
+The direct evaluator needs no QuickJS sandbox for this profile. `ApplicationSession.evaluateDerivation()` accepts the same profile-scoped `runners` registry and uses the existing CAS publication and memo ownership machinery. `verificationRunners` supplies session verification/audit defaults. The legacy `wasiRunners` registry remains scoped to `wasi-cas-v1`; its wildcard never executes a `wasi-proc-v2` descriptor. Explicit profile maps replace the legacy mapping rather than merging with it.
 
 ## Complete inputs
 
@@ -70,13 +205,55 @@ The five `params` fields are mandatory. Unknown keys are rejected, including att
 
 Argv and intent strings cannot contain NUL. Parameters are copied before asynchronous input loading; execution never reads a later mutable caller parameter object.
 
+An environment map containing only the literal name `$f` is stored as key/value
+pairs by the descriptor adapter, avoiding the generic derivation codec's numeric
+marker. Independent replay accepts those pairs and checks their string keys,
+values and uniqueness. Ordinary environment maps retain their existing parameter
+encoding; changing the execution profile still changes invocation identity.
+Direct derivation authors may also supply `env` as an array
+of key/value pairs when a literal name could collide with that numeric marker.
+
 Named inputs are the optional `files` tree, optional `stdin` blob, and inputs named in `pageRoots`. Every input must be consumed by one of these roles. Omitting `files` means an empty file map; omitting `stdin` means an empty byte stream. A tree is a canonical `chronolog-tree/v1` with normalized relative paths and exact graph links. Both initial files and guest-created files named `__proto__`, `constructor` or `toString` remain ordinary own entries through CAS encoding and decoding.
 
 Page roots are ordinary input links, so the derivation commits them and CAS collection sees their ancestry. `readMerklePageGraph()` validates the exact manifest, interior and leaf links before the runner stages them in a private execution overlay. A different named root cannot supply omitted dependencies through a warm cache. Synchronous page reads therefore behave identically with a warm or cold caller cache. A missing input is an unavailable computation; it is never replaced with an empty file or an empty page root. Private inputs and outputs use the requested CAS partition and its access scope. Public derivations still obey the existing salted-input rules.
 
 ## Profile version, fuel and memory
 
-`wasi-proc-v1` is the versioned canonical contract. It fixes the bytecode instrumentation, NaN handling, instruction accounting, host fuel weights, stack cap, clock/RNG rules, input-image accounting and result format of this implementation. A change that affects accepted computations, observable output or usage requires a new profile version. Applications may additionally pin the exact Chronolog source version they deploy.
+`wasi-proc-v2` is the versioned canonical contract. It fixes the bytecode instrumentation, NaN handling, instruction accounting, host fuel weights, stack cap, clock/RNG rules, input-image accounting and result format of this implementation. A change that affects accepted computations, observable output or usage requires a new profile version. Applications may additionally pin the exact Chronolog source version they deploy.
+
+### Upgrading from wasi-proc-v1
+
+Version 2 makes guest memory bounds, safe offsets, literal environment names and
+the complete output CAS envelope part of the checked process contract. Some v1
+operations silently truncated out-of-range guest buffers and could return a
+successful result. Reusing the v1 profile name for the corrected outcomes would
+allow the same derivation to mean different computations, so the hardened runner
+and newly granted process descriptors use `wasi-proc-v2`.
+
+For programs with valid guest ranges, ordinary environment maps and outputs
+within the documented bounds, Wasm instrumentation, instruction accounting,
+host fuel weights, clock values, random bytes and output artifacts remain
+unchanged. The RNG intentionally retains its v1 domain separator. Parameter
+encoding remains unchanged for ordinary environments. Descriptor, derivation
+and claim identities do change because they commit the new profile. The
+descriptor and result schemas remain `chronolog-wasi-process-descriptor/v1` and
+`chronolog-wasi-process-result/v1`.
+
+Update runner registries, descriptor grants and process/jet profile identifiers
+to v2, then independently execute the new derivations before using their
+results. A formerly successful invalid-pointer result must be recomputed under
+the upgraded pinned runtime; neither an old memo nor an old execution claim
+establishes its v2 result. Preserve old signed v1 facts and receipts as history.
+
+Old v1 derivation records still decode and can be inspected. Reproducing their
+historical computation requires a separately pinned legacy runtime registered
+explicitly under `wasi-proc-v1`. The current `createWasiProcessRunner()` refuses
+v1 even if registered under that name, the reducer table reports
+`DERIVE_RUNTIME_UNAVAILABLE:wasi-proc-v1` for an old descriptor, and a v1 claim
+or profile-specific jet cannot satisfy a v2 computation. The separate
+`wasi-cas-v1` runner is unchanged.
+
+### Execution bounds
 
 The adapter always uses sovereign bytecode metering and the canonical executor. It admits no caller-supplied native jet or precompiled module. Internally it keeps at most eight compiled modules and at most 16 MiB of source bytes represented by those entries. Entries are keyed by raw program hash and memory limit under this fixed profile; failed compilations are removed. A fresh WebAssembly instance executes every call. This cache saves validation/compilation work and cannot reuse a process result or skip replay.
 
@@ -84,7 +261,9 @@ The adapter always uses sovereign bytecode metering and the canonical executor. 
 
 The profile also derives a cumulative host-work ceiling (`runWasiProcess.maxHostBytes`) and a prepared-output-image ceiling from the same memory limit. Host work counts initial buffers, data copies, file resizing, paths/descriptors/page metadata, stream chunks and eight bytes per iovec scanned; it is checked before work or allocation. Empty writes do not allocate stream chunks, and streams are assembled without variadic argument limits. Exhaustion throws `WASI_HOST_LIMIT_EXCEEDED`. Complete output streams/files/page graphs, names and serialization reserves are checked before artifact preparation (`WASI_PROCESS_OUTPUT_LIMIT`). These conservative deterministic ceilings bound work and images, not total engine RSS: code compilation, temporary copies and the host's runtime have their own memory overhead. Repeated I/O can consume the cumulative ceiling even when little data remains live. Raising a descriptor's memory limit changes its derivation identity.
 
-`limits.maxFuel` is a positive safe integer. Wasm instruction usage and weighted host usage each obey the existing `wasi-proc-v1` fuel limits. The result records the complete deterministic `UsageVector`. Host storage or compilation failures leave evaluation unavailable; they do not establish a different valid process output.
+The final files tree and process-result metadata each fit the normal 4 MiB CAS payload bound, independently of the aggregate image allowance. The runner also counts the full canonical CAS envelope, including every distinct blob link, against the cold-read limit of 4 MiB plus 64 KiB. It checks the payload before serializing and the complete envelope before publishing any artifacts. Thousands of long names or distinct contents therefore produce a stable `wasi:output_limit` refusal instead of publishing a result that a cold reader cannot open. A backend with a smaller local storage limit can still fail as a host interruption; its exceptions are never relabeled as guest outcomes.
+
+`limits.maxFuel` is a positive safe integer. Wasm instruction usage and weighted host usage each obey the existing `wasi-proc-v2` fuel limits. The result records the complete deterministic `UsageVector`. Host storage or compilation failures leave evaluation unavailable; they do not establish a different valid process output.
 
 ## Results, failures and retention
 

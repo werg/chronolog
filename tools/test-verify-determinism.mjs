@@ -8,6 +8,9 @@
  *   5. Experimental automatic Wasm continuations, with fresh instances and renewable quanta
  *   6. Source-pinned native admission with constructor accounting and live vector restoration
  *   7. Shared machine work accounting with persistent task scheduling slices
+ *   8. Verified finite computation prefixes and cold adoption through the derivation table
+ *   9. Nested interrupt reservations and callback debt after cold reconstruction
+ *  10. Exact-descriptor Wasm continuation execution and independent replay from a public seed
  *
  * Runs the EXACT same verification workload across:
  *   - Two independent Node subprocesses
@@ -87,18 +90,70 @@ const preparedPrograms = JSON.parse(execFileSync(process.execPath, ['--import', 
 const PROBE_FN = `
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical';
 import { casRef, ContentAddressedStore, MemoryBytesStore, decodeVerifyResultNode, putBlobDag, putDerivationNode, putPackageDag, putTreeDag } from '@chronolog/records';
-import { createWasiProcessRunner, decodeWasiProcessResultNode, evaluateDerivation, QuickJsSandbox, TopicKernel, verifyReducerPackage } from '@chronolog/materializer';
-import { DEFAULT_RUNTIME_MANIFEST, operationIdDigest } from '@chronolog/protocol';
+import { createWasiProcessRunner, decodeWasiProcessResultNode, evaluateDerivation, QuickJsSandbox, TopicKernel, verifyReducerPackage,
+  ContinuationChain, DerivationTable, MACHINE_BUILTIN_ID, MACHINE_DESCRIPTOR_FORMAT, MACHINE_PROFILE,
+  CONTINUATION_DEFINITION_FORMAT, CONTINUATION_SEED_FORMAT, putMachineDescriptor, putContinuationDefinition, putContinuationSeed } from '@chronolog/materializer';
+import { canonicalJson, DEFAULT_RUNTIME_MANIFEST, operationIdDigest } from '@chronolog/protocol';
 import { createTlaTsDerivationRunner } from './packages/verify/src/tla.ts';
 import { buildTestWasiProcWasm } from './packages/materializer/src/wasi-process-test-fixture.ts';
+import { pinnedFixture } from './packages/materializer/src/pinned-continuation-fixture.ts';
 import { runWasmContinuationQuantum } from './packages/materializer/src/wasm-continuation-prototype.ts';
-import { createContinuationWorkMeter } from './tools/prototypes/continuation-work.mjs';
+import { createContinuationWorkMeter, createInterruptWorkMeter } from './tools/prototypes/continuation-work.mjs';
 
 const PINNED_TLA_REF = 'cas:sha256-' + '42'.repeat(32);
 const FENCES_SPEC = ${JSON.stringify(readFileSync(join(root, 'specs/tla/OwnershipFences.tla'), 'utf8'))};
 const FENCES_CONFIG = ${JSON.stringify(readFileSync(join(root, 'specs/tla/OwnershipFences.cfg'), 'utf8'))};
 const CONTINUATION_PROGRAM = ${JSON.stringify(preparedPrograms.continuation)};
 const NATIVE_PROGRAM = ${JSON.stringify(preparedPrograms.native)};
+const PREFIX_SOURCE = ${JSON.stringify(readFileSync(join(root, 'packages/materializer/src/fixtures/continuation-counter.mjs'), 'utf8'))};
+
+async function finitePrefixProbe(wasmModule) {
+  const store = new MemoryBytesStore(), cas = new ContentAddressedStore({ store });
+  const put = async value => casRef(await cas.put(utf8(canonicalJson(value)), [], 'public'));
+  // This descriptor's ordinary QuickJS host needs only CAS. The valid empty emulator
+  // is an inert pinned dependency; no emulator or native Linux result is claimed.
+  const emulator = casRef(await cas.put(Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0), [], 'public'));
+  const host = casRef(await cas.put(utf8(PREFIX_SOURCE), [], 'public'));
+  const fn = await putMachineDescriptor(cas, { format: MACHINE_DESCRIPTOR_FORMAT, profile: MACHINE_PROFILE,
+    emulator, builtin: MACHINE_BUILTIN_ID, host: { module: host, imports: {} }, maxRamBytes: 1048576, maxFuel: 1000000 });
+  const authorityRef = await put({ authorized: true });
+  const definition = { format: CONTINUATION_DEFINITION_FORMAT, logId: 'a'.repeat(64), topic: 'vm/probe',
+    incarnation: 'b'.repeat(64), revision: await put({ revision: 1 }), fn, inputs: [], quantumWork: 100,
+    clock: { epochNanoseconds: '1000', nanosecondsPerWorkUnit: '3' } };
+  const definitionRef = await putContinuationDefinition(cas, definition);
+  const seedRef = await putContinuationSeed(cas, { format: CONTINUATION_SEED_FORMAT, definition: definitionRef,
+    sequence: 900000, stateRef: await put({ count: 0, time: '0', stopAt: 100, finish: 'terminated', failAt: null }),
+    status: 'runnable', authorityRef });
+  const acceptSeed = async seed => seed.authorityRef === authorityRef && seed.sequence === 900000 && seed.definition === definitionRef;
+  const sandbox = new QuickJsSandbox(wasmModule ? { wasmModule } : undefined);
+  const coldSandbox = new QuickJsSandbox(wasmModule ? { wasmModule } : undefined);
+  try {
+    const table = new DerivationTable({ cas, allowed: new Set([fn]), sandbox, policy: { mode: 'execute' } });
+    const chain = await ContinuationChain.open({ cas, table, definition, seedRef, acceptSeed });
+    const partial = await chain.advance({ target: 900003, maxTransitions: 1 });
+    if (!partial.pending || partial.sequence !== 900001) throw new Error('prefix_bound_failed');
+    const view = await chain.advance({ target: 900003, maxTransitions: 2 });
+    const coldCas = new ContentAddressedStore({ store });
+    const coldTable = new DerivationTable({ cas: coldCas, allowed: new Set([fn]), sandbox: coldSandbox, policy: { mode: 'execute' } });
+    const cold = await ContinuationChain.open({ cas: coldCas, table: coldTable, definition, seedRef, acceptSeed });
+    const verified = await cold.verifyCandidate(view.ref, 3);
+    if (verified.ref !== view.ref || verified.sequence !== 900003) throw new Error('prefix_cold_adoption_failed');
+    return { definition: definitionRef, seed: seedRef, head: view.ref, state: verified.stateRef,
+      sequence: verified.sequence, status: verified.status };
+  } finally { sandbox.dispose(); coldSandbox.dispose(); }
+}
+
+async function pinnedAdapterProbe() {
+  const example = await pinnedFixture();
+  const producer = await example.open();
+  const view = await producer.advance({ target: 3, maxTransitions: 3 });
+  const cold = await example.open(example.table({ cas: new ContentAddressedStore({ store: example.store }) }));
+  const replay = await cold.verifyCandidate(view.ref, 3);
+  if (replay.ref !== view.ref || replay.stateRef !== await example.put(3) || example.executed.length !== 6) {
+    throw new Error('continuation_adapter_replay_failed');
+  }
+  return { fn: example.fn, definition: example.definitionRef, seed: example.seedRef, head: view.ref, state: replay.stateRef };
+}
 
 async function continuationProbe() {
   const program = { ...CONTINUATION_PROGRAM, bytes: Uint8Array.from(CONTINUATION_PROGRAM.bytes) };
@@ -172,6 +227,28 @@ function nativeProbe() {
     checkpoints.push([digest(saved.memory), digest(saved.stack), saved.globals, String(saved.fuel), saved.depth]);
   }
   throw new Error('native_progress_failed');
+}
+
+function interruptWorkProbe() {
+  const policy = { fuelPolicy: 'per-transition', maxFuel: 256, taskSliceFuel: 23, maxTasks: 2, maxCounterBytes: 8 };
+  let work = createInterruptWorkMeter(policy);
+  const checkpoints = [];
+  for (const units of [27, 24, 19]) {
+    work.beginTransition({ quantumFuel: 32 });
+    work.debit({ kind: 'user', units, taskId: 0 });
+    if (work.task(0).preemptionRequested) work.reserveTaskSlice(0);
+    work.finishTransition();
+    const bytes = JSON.stringify(work.snapshot());
+    checkpoints.push(bytesToHex(sha256Sync(utf8(bytes))));
+    work = createInterruptWorkMeter(policy, JSON.parse(bytes));
+  }
+  work.beginTransition({ quantumFuel: 32 });
+  work.acknowledgeTaskSlice(0, 2n);
+  work.debit({ kind: 'user', units: 4, taskId: 0 });
+  work.acknowledgeTaskSlice(0, 1n);
+  if (!work.task(0).preemptionRequested || work.task(0).completedSlices !== 2n) throw new Error('lost_callback_work');
+  work.finishTransition();
+  return { checkpoints, result: work.snapshot() };
 }
 
 function sharedWorkProbe() {
@@ -271,14 +348,14 @@ export async function runVerifyProbe(wasmModule) {
     const processCode = await putBlobDag(cas, buildTestWasiProcWasm());
     const processFiles = await putTreeDag(cas, Object.fromEntries([['__proto__', 'ordinary file'], ['data/input.txt', 'process input']]));
     const processDrv = await putDerivationNode(cas, {
-      format: 'chronolog-drv/v2', profile: 'wasi-proc-v1', fn: casRef(processCode.hash),
+      format: 'chronolog-drv/v2', profile: 'wasi-proc-v2', fn: casRef(processCode.hash),
       inputs: [{ name: 'files', ref: processFiles.ref }],
       params: { args: ['deterministic-process'], env: { LANG: 'C' }, intentId: 'process-determinism-probe', authorTimestampMs: 1700000000000, pageRoots: [] },
       limits: { maxMemoryBytes: 16 * 1024 * 1024, maxFuel: 1000000 }, verifiable: true,
     });
     const processResult = await evaluateDerivation({
       drvRefOrHash: processDrv.ref, cas,
-      runners: { 'wasi-proc-v1': { '*': createWasiProcessRunner() } },
+      runners: { 'wasi-proc-v2': { '*': createWasiProcessRunner() } },
     });
     const processNode = await cas.get(processResult.outputHash, 'public');
     if (!processNode || decodeWasiProcessResultNode(processNode.bytes).exitCode !== 0) throw new Error('process_derivation_failed');
@@ -303,7 +380,8 @@ export async function runVerifyProbe(wasmModule) {
     return { qjsDrv: qjs.drvRef, qjsOut: qjs.outputRef, tlaDrv: tla.drvRef, tlaOut: tla.outputRef,
       fencesDrv: fences.drvRef, fencesOut: fences.outputRef,
       processDrv: processResult.drvRef, processOut: processResult.outputRef, application, continuation,
-      native: nativeProbe(), sharedWork: sharedWorkProbe() };
+      native: nativeProbe(), sharedWork: sharedWorkProbe(), interruptWork: interruptWorkProbe(),
+      finitePrefix: await finitePrefixProbe(wasmModule), pinnedAdapter: await pinnedAdapterProbe() };
 
   } finally {
     sandbox.dispose();

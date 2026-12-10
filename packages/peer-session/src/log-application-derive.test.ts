@@ -1,0 +1,262 @@
+import { describe, expect, it, vi, type TestContext } from 'vitest'
+import { extractClaimAssertions } from '@chronolog/derivations'
+import {
+  WASI_PROCESS_DESCRIPTOR_FORMAT, WASI_PROCESS_PROFILE, putWasiProcessDescriptor,
+} from '@chronolog/materializer'
+import { MemoryBytesStore, casRef, putBlobDag, putPackageDag } from '@chronolog/records'
+import { buildInvocationWasiProcWasm } from '../../materializer/src/wasi-process-test-fixture.js'
+import { LogApplicationSession } from './log-application.js'
+import { admitPrincipal, createLog, createLogIdentity, LogService } from './log-session.js'
+
+const REDUCER = `
+import { derive } from 'chronolog:derive';
+import { put, get } from 'chronolog:cas';
+export default {
+  reduce(state, tx, ctx) {
+    if (tx.intent === 'guard') {
+      return tx.payload.reject ? { ok: false, code: 'test:publication_refused' }
+        : { ok: true, state: (state ?? 0) + 1 };
+    }
+    const stdin = 'cas:sha256-' + put(tx.payload.stdin);
+    const result = derive({ fn: ctx.config.derive.descriptors[0], inputs: {
+      inputs: { stdin }, params: { args: [tx.payload.useFactId ? tx.factId : 'echo'], env: {}, intentId: tx.opId, authorTimestampMs: tx.authorTimestampMs, pageRoots: [] },
+    }, context: null });
+    if (result.rejected) return { ok: false, code: result.rejected };
+    const node = JSON.parse(get(result.stdoutRef));
+    let text = '';
+    for (let i = 0; i < node.bytesHex.length; i += 2) text += String.fromCharCode(parseInt(node.bytesHex.slice(i, i + 2), 16));
+    return { ok: true, state: { count: (state?.count ?? 0) + 1, operationId: tx.operationId, opId: tx.opId, text, result } };
+  },
+  query(state) { return state; },
+};
+`
+
+async function setup(context: TestContext, publish = false) {
+  const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+  const owner = createLogIdentity({ accountId: 'owner' })
+  const genesis = await createLog(host, { creator: owner, domains: [
+    { domain: 'os', label: 'public', isDefaultDomain: true, topics: ['process', 'publication'], order: 'arrival' },
+  ] })
+  const store = new MemoryBytesStore()
+  const app = await LogApplicationSession.open({ genesis, identity: owner, host, store, syncIntervalMs: 0, derive: { policy: { mode: 'execute' }, attest: publish } })
+  context.onTestFinished(() => app.close())
+  await app.sync()
+  const wasm = await putBlobDag(app.cas, buildInvocationWasiProcWasm(), 'public')
+  const descriptor = await putWasiProcessDescriptor(app.cas, {
+    format: WASI_PROCESS_DESCRIPTOR_FORMAT, profile: WASI_PROCESS_PROFILE, program: casRef(wasm.hash),
+    maxMemoryBytes: 1024 * 1024, maxFuel: 1_000_000,
+  })
+  const module = await putPackageDag(app.cas, {
+    name: 'test/application-wasi-reducer', version: '1.0.0', runtime: 'esm-quickjs',
+    files: { 'index.mjs': REDUCER }, exports: { '.': 'index.mjs' }, builtins: ['chronolog:derive', 'chronolog:cas'],
+  }, 'public')
+  for (const topic of ['process', 'publication']) {
+    expect((await app.session.bindTopic({ domain: 'os', topic, module: module.ref, imports: {},
+      config: { derive: { descriptors: [descriptor] } } })).ok).toBe(true)
+  }
+  await app.sync()
+  return { app, store, genesis, owner, host, descriptor, programHash: wasm.hash }
+}
+
+async function coldWriter(context: TestContext, fixture: Awaited<ReturnType<typeof setup>>) {
+  const { genesis, owner, host, descriptor, programHash } = fixture
+  const identity = createLogIdentity({ accountId: 'cold-writer' })
+  await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: identity.publicKeyHex, role: 'writer' })
+  const app = await LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(),
+    syncIntervalMs: 0, prefetch: false, derive: { policy: { mode: 'execute' }, attest: false },
+  })
+  context.onTestFinished(() => app.close())
+  await app.sync()
+  // A descriptor can be known without its code. Correctness cannot depend on advisory prefetch.
+  await app.session.fetchContent([descriptor.slice('cas:sha256-'.length)], undefined, { links: false })
+  expect(await app.cas.get(programHash, 'public')).toBeNull()
+  return app
+}
+
+const updates = (stdin: string, reject = false) => [
+  { topic: 'process', command: 'run', input: { stdin } },
+  { topic: 'publication', command: 'guard', input: { reject } },
+]
+
+describe('application submissions with same-fact derivation claims', () => {
+  it('uses the captured session attestation default and honors an explicit opt-out', async context => {
+    const { app } = await setup(context, true)
+    const first = await app.submit({ operationId: 'defaulted', updates: updates('signed') })
+    const second = await app.submit({ operationId: 'opt-out', updates: updates('plain'), attest: false })
+    await app.sync()
+    const fact = async (id: string) => (await app.exportHistory({ factIds: [id] })).facts[0]!.fact
+    expect(extractClaimAssertions(await fact(first.id))).toMatchObject([{ runtime: 'wasi-proc-v2' }])
+    expect(extractClaimAssertions(await fact(second.id))).toEqual([])
+  })
+
+  it('refuses evidence that would change the invocation, without recording a fact or consuming the operation ID', async context => {
+    const { app } = await setup(context, true)
+    const submission = { operationId: 'stable-request', attest: true }
+    await expect(app.submit({ ...submission, updates: [
+      { topic: 'process', command: 'run', input: { stdin: 'abc', useFactId: true } },
+    ] })).rejects.toThrow('ATTESTATION_REQUEST_CHANGED')
+    expect(await app.operations.get(submission.operationId)).toBeNull()
+    expect(await app.query('process', null)).toBeNull()
+    // Both attempts executed. Neither is attested by the refused fact.
+    expect(await app.session.publishAttestations()).toBe(2)
+    expect(await app.session.publishAttestations()).toBe(0)
+    const retry = await app.submit({ ...submission, updates: updates('stable') })
+    expect(await app.session.publishAttestations()).toBe(0)
+    await app.sync()
+    expect(await retry.finalized()).toMatchObject({ outcome: 'accepted' })
+    expect(await app.query('process', null)).toMatchObject({ count: 1, text: 'echo\0stable' })
+  })
+
+  it('keeps same-domain simulation answers out of a preflight stalled on a cold program', async context => {
+    const fixture = await setup(context)
+    const app = await coldWriter(context, fixture)
+    const candidate = await app.session.openCandidate('os')
+    const { host, programHash } = fixture
+    const getContent = host.getContent.bind(host)
+    let simulated = false
+    const hook = vi.spyOn(host, 'getContent').mockImplementation(async (logId, hashes, options) => {
+      if (!simulated && hashes.includes(programHash)) {
+        simulated = true
+        const run = await candidate.simulate(updates('simulation'))
+        expect(run.topicState('process')).toMatchObject({ text: 'echo\0simulation' })
+      }
+      return getContent(logId, hashes, options)
+    })
+    context.onTestFinished(() => hook.mockRestore())
+    const operation = await app.submit({ operationId: 'isolated', updates: updates('author'), attest: true })
+    expect(simulated).toBe(true)
+    await app.sync()
+    const fact = (await app.exportHistory({ factIds: [operation.id] })).facts[0]!.fact
+    expect(extractClaimAssertions(fact)).toHaveLength(1)
+    expect(await app.query('process', null)).toMatchObject({ count: 1, text: 'echo\0author' })
+  })
+
+  it('hydrates a cold author\'s pinned program before attesting the first command', async context => {
+    const fixture = await setup(context)
+    const app = await coldWriter(context, fixture)
+    const operation = await app.submit({ operationId: 'cold-author', updates: updates('cold'), attest: true })
+    expect(await app.cas.get(fixture.programHash, 'public')).not.toBeNull()
+    await app.sync()
+    expect(await operation.finalized()).toMatchObject({ outcome: 'accepted', rejectionCode: null })
+    expect(await app.query('process', null)).toMatchObject({ count: 1, text: 'echo\0cold' })
+    expect(await app.query('publication', null)).toBe(1)
+    const fact = (await app.exportHistory({ factIds: [operation.id] })).facts[0]!.fact
+    expect(extractClaimAssertions(fact)).toMatchObject([{ kind: 'execution', runtime: 'wasi-proc-v2' }])
+    expect(extractClaimAssertions(fact)).toHaveLength(1)
+    expect(app.builtins.progress('chronolog:machine').phase).toBe('idle')
+    expect(app.builtins.progress('chronolog:sqlite').phase).toBe('idle')
+  })
+
+  it('authors nothing while a preflight program is unavailable, then retries once content returns', async context => {
+    const fixture = await setup(context)
+    const app = await coldWriter(context, fixture)
+    const { host, programHash } = fixture
+    const getContent = host.getContent.bind(host)
+    const missing = vi.spyOn(host, 'getContent').mockImplementation(async (logId, hashes, options) => {
+      const answer = await getContent(logId, hashes, options)
+      return { nodes: answer.nodes.filter(node => node.hash !== programHash),
+        absent: [...answer.absent, ...hashes.filter(hash => hash === programHash)] }
+    })
+    context.onTestFinished(() => missing.mockRestore())
+    const submission = { operationId: 'waiting-author', updates: updates('after recovery'), attest: true }
+    await expect(app.submit(submission)).rejects.toMatchObject({
+      code: 'FOLD_INTERRUPTED', reason: 'missing-content', missing: [programHash],
+    })
+    expect(missing.mock.calls.flatMap(([, hashes]) => hashes).filter(hash => hash === programHash)).toHaveLength(1)
+    expect(await app.operations.get(submission.operationId)).toBeNull()
+    expect(app.history({ topics: ['process'], limit: 32 }).commands).toEqual([])
+    expect(await app.query('process', null)).toBeNull()
+    expect(await app.query('publication', null)).toBeNull()
+    missing.mockRestore()
+
+    const operation = await app.submit(submission)
+    await app.sync()
+    expect((await operation.finalized()).outcome).toBe('accepted')
+    expect(await app.query('process', null)).toMatchObject({ count: 1, text: 'echo\0after recovery' })
+    expect(app.history({ topics: ['process'], limit: 32 }).commands).toHaveLength(1)
+  })
+
+  it('attests once, finalizes both parts, and retains the original write across concurrent retries and reopen', async context => {
+    const { app, store, genesis, owner, host } = await setup(context)
+    app.setOnline(false)
+    const submission = { operationId: 'attested-command', updates: updates('original'), attest: true }
+    const [first, concurrent] = await Promise.all([
+      app.submit(submission),
+      app.submit({ ...submission, updates: updates('ignored concurrent retry'), attest: false }),
+    ])
+    expect(concurrent.id).toBe(first.id)
+    expect(await first.inspect()).toMatchObject({ finalized: false, materialized: { outcome: 'accepted' } })
+    expect(await app.query('process', null)).toMatchObject({ count: 1, operationId: submission.operationId, text: 'echo\0original' })
+    expect(await app.query('publication', null)).toBe(1)
+
+    app.setOnline(true)
+    await app.sync()
+    expect(await first.finalized()).toMatchObject({ opId: first.id, outcome: 'accepted', rejectionCode: null })
+    expect(await concurrent.finalized()).toMatchObject({ opId: first.id, outcome: 'accepted', rejectionCode: null })
+    expect(app.session.settledCommand('os', first.id)?.parts.map(part => part.outcome)).toEqual(['accepted', 'accepted'])
+    const original = (await app.exportHistory({ factIds: [first.id] })).facts[0]!.fact
+    expect(original.parts.filter(part => part.kind === 'command')).toHaveLength(2)
+    expect(extractClaimAssertions(original)).toMatchObject([{ kind: 'execution', runtime: 'wasi-proc-v2' }])
+    expect(extractClaimAssertions(original)).toHaveLength(1)
+    expect(app.builtins.progress('chronolog:machine').phase).toBe('idle')
+    expect(app.builtins.progress('chronolog:sqlite').phase).toBe('idle')
+    const expected = await app.query('process', null)
+
+    const reader = await LogApplicationSession.open({ genesis, identity: createLogIdentity(), host,
+      store: new MemoryBytesStore(), syncIntervalMs: 0,
+      derive: { policy: { mode: 'claims-only', trustedSigners: new Set([owner.publicKeyHex]), threshold: 1 } },
+    })
+    context.onTestFinished(() => reader.close())
+    await reader.sync()
+    expect(reader.session.interruptedFolds.size).toBe(0)
+    expect(await reader.query('process', null)).toEqual(expected)
+    await reader.close()
+
+    await app.close()
+    const reopened = await LogApplicationSession.open({ genesis, identity: owner, host, store, syncIntervalMs: 0 })
+    context.onTestFinished(() => reopened.close())
+    await reopened.sync()
+    const retry = await reopened.submit({ ...submission, updates: updates('ignored durable retry'), attest: false })
+    expect(retry.id).toBe(first.id)
+    expect(await retry.finalized()).toMatchObject({ outcome: 'accepted', rejectionCode: null })
+    expect(await reopened.query('process', null)).toEqual(expected)
+    expect(await reopened.query('publication', null)).toBe(1)
+    expect((await reopened.exportHistory({ factIds: [retry.id] })).facts[0]!.fact).toEqual(original)
+
+    // Attestation is evidence policy, not a second operation identity. Opting in on a retry
+    // of an unattested write must likewise return that original signed fact unchanged.
+    const plain = await reopened.submit({ operationId: 'plain-command', updates: updates('plain') })
+    await reopened.sync()
+    expect((await plain.finalized()).outcome).toBe('accepted')
+    const optedInRetry = await reopened.submit({ operationId: 'plain-command', updates: updates('ignored'), attest: true })
+    expect(optedInRetry.id).toBe(plain.id)
+    const plainFact = (await reopened.exportHistory({ factIds: [plain.id] })).facts[0]!.fact
+    expect(extractClaimAssertions(plainFact)).toEqual([])
+    expect(await reopened.query('process', null)).toMatchObject({ count: 2, text: 'echo\0plain' })
+    expect(await reopened.query('publication', null)).toBe(2)
+  }, 30_000)
+
+  it('finalizes an attested atomic write with the actual refusing part code and preserves both predecessor states', async context => {
+    const { app } = await setup(context)
+    const accepted = await app.submit({ operationId: 'before', updates: updates('before'), attest: true })
+    await app.sync()
+    expect((await accepted.finalized()).outcome).toBe('accepted')
+    const before = await app.query('process', null)
+
+    const refused = await app.submit({ operationId: 'refused', updates: updates('must not become state', true), attest: true })
+    await app.sync()
+    expect(await refused.finalized()).toMatchObject({
+      opId: refused.id, outcome: 'rejected', rejectionCode: 'test:publication_refused',
+    })
+    expect(app.session.settledCommand('os', refused.id)?.parts).toMatchObject([
+      { outcome: 'rejected', reason: 'ATOMIC_FACT_ROLLED_BACK' },
+      { outcome: 'rejected', reason: 'test:publication_refused' },
+    ])
+    expect(await app.query('process', null)).toEqual(before)
+    expect(await app.query('publication', null)).toBe(1)
+    const retry = await app.submit({ operationId: 'refused', updates: updates('cannot replace the refusal'), attest: false })
+    expect(retry.id).toBe(refused.id)
+    expect(await retry.finalized()).toMatchObject({ outcome: 'rejected', rejectionCode: 'test:publication_refused' })
+    expect(await app.query('process', null)).toEqual(before)
+  }, 30_000)
+})

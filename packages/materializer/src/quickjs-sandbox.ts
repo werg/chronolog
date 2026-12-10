@@ -2501,7 +2501,7 @@ export class QuickJsSandbox {
               const request = JSON.parse(json) as DeriveRequest
               // A run reads what its request names: the reducer may name only what it may read
               for (const hash of contentResourceHashes([request])) admitContent(hash)
-              const answer = host.answer(request, deriveView(input))
+              const answer = host.answer(request, deriveView(input), input.tx?.factId)
               if (answer === undefined) {
                 const err = new DerivationPendingError(request)
                 interruption ??= err
@@ -2575,10 +2575,17 @@ export class QuickJsSandbox {
                 resume = null
               }
               const list = resume?.charges ?? []
-              const result = run(list, resume, index)
               log.pending = null
-              log.calls.push({ name, key, result, charges: list })
-              return result
+              try {
+                const result = run(list, resume, index)
+                log.calls.push({ name, key, result, charges: list })
+                return result
+              } catch (error) {
+                // Only a clean stop installs a pending call. A legacy reactor unwinds
+                // through Wasm and may already have mutated RAM and advanced its clock.
+                if (error instanceof MissingDependencyError && log.pending === null) log.reset()
+                throw error
+              }
             }
             /** A host call a missing node refused (it changed nothing): continue it in the next attempt. */
             const refused = (m: MachineInstance, outcome: MachineCallOutcome, pending: PendingMachineCall): void => {

@@ -9,9 +9,10 @@
  * - recent: a builtin programs on this log used on this device in the last `RECENT_USE_MS`;
  * - declared: a builtin the log's bound programs import (their module closure, among the builtins
  *   the binding grants), as soon as the bindings are known, before the domains fold. A binding
- *   that may derive (`config.derive.descriptors`) declares the machine: its descriptors (emulator,
- *   device-host package and imports) are fetched at high priority under the `execute` policy, low
- *   under `trust`, never under `claims-only`.
+ *   with machine derivations (`config.derive.descriptors`, profile `riscv-linux-v1`) declares the
+ *   machine: its descriptors (emulator, device-host package and imports) are fetched at high
+ *   priority under `execute`, low under `trust`, never under `claims-only`. Other derivation
+ *   profiles, including direct WASI commands, do not load a machine provider.
  *
  * Content (machine images, `BuiltinProvider.content`), only for a vm topic (a binding that may
  * derive) this device will run soon:
@@ -62,6 +63,8 @@ export class LogBuiltinHints {
   readonly #tailTopics = new Set<string>()
   /** Bindings already scanned (by program hash) with a complete answer. */
   readonly #scanned = new Set<string>()
+  /** Machine descriptors found in each binding; other profiles never imply a machine builtin. */
+  readonly #machineDescriptors = new Map<string, readonly string[]>()
   #scanning: Promise<void> | null = null
   #rescan = false
   #stopUse: () => void = () => {}
@@ -120,7 +123,9 @@ export class LogBuiltinHints {
 
   /** This device authored commands: remember runs of vm topics (the recent-use rule for images). */
   authored(updates: readonly { readonly topic: string; readonly input?: unknown }[]): void {
-    const vm = new Set(this.#vmBindings().map(b => b.topic))
+    // Remember a run even if its descriptor scan has not finished yet. Only a binding whose
+    // descriptors actually identify a machine can turn this memory into an image prefetch.
+    const vm = new Set(this.#o.session.bindings().filter(b => bindingDerivations(b) !== null).map(b => b.topic))
     let changed = false
     for (const u of updates) {
       if (!vm.has(u.topic)) continue
@@ -170,7 +175,31 @@ export class LogBuiltinHints {
   }
 
   #vmBindings(): BindRegister[] {
-    return this.#o.session.bindings().filter(b => bindingDerivations(b) !== null)
+    return this.#o.session.bindings().filter(b => (this.#machineDescriptors.get(b.programHash)?.length ?? 0) > 0)
+  }
+
+  /** Read just descriptor metadata before deciding whether its potentially large closure is useful. */
+  async #machineRefs(descriptors: readonly string[], fetch: boolean): Promise<{ refs: string[]; complete: boolean }> {
+    const refs: string[] = []
+    let complete = true
+    for (const ref of descriptors) {
+      const hash = hashOf(ref)
+      if (hash === null) continue
+      let node = await this.#o.cas.get(hash, 'public')
+      if (node === null && fetch) {
+        await this.#o.session.fetchContent([hash], undefined, { links: false, signal: this.#lifetime.signal }).catch(() => 0)
+        node = await this.#o.cas.get(hash, 'public')
+      }
+      if (node === null) { complete = false; continue }
+      // This is an advisory classification, never descriptor admission. The derivation table
+      // validates the exact descriptor when executing; the hint stays small and dependency-free.
+      if (node.bytes.byteLength > 65_536) continue
+      try {
+        const value = JSON.parse(new TextDecoder().decode(node.bytes)) as { format?: unknown; profile?: unknown } | null
+        if (value?.format === 'chronolog-machine-descriptor/v1' && value.profile === 'riscv-linux-v1') refs.push(ref)
+      } catch { /* malformed descriptors give no hint */ }
+    }
+    return { refs, complete }
   }
 
   async #scan(): Promise<void> {
@@ -182,19 +211,24 @@ export class LogBuiltinHints {
       if (this.#closed) return
       if (this.#scanned.has(b.programHash)) continue
       const descriptors = bindingDerivations(b)
-      if (descriptors !== null && builtins.provider('chronolog:machine') !== undefined && policy.mode !== 'claims-only' && builtins.prefetching) {
+      const machines = descriptors === null ? { refs: [], complete: true } : await this.#machineRefs(descriptors, policy.mode !== 'claims-only')
+      this.#machineDescriptors.set(b.programHash, machines.refs)
+      if (machines.refs.length > 0 && builtins.provider('chronolog:machine') !== undefined && policy.mode !== 'claims-only' && builtins.prefetching) {
         found.add('chronolog:machine')
-        const items = descriptors.map(hashOf).filter((h): h is string => h !== null).map(root => ({ root, label: 'Machine emulator' }))
+        const items = machines.refs.map(hashOf).filter((h): h is string => h !== null).map(root => ({ root, label: 'Machine emulator' }))
         builtins.prefetchContent('chronolog:machine', items, this.#fetcher, { reason: 'declared', priority: policy.mode === 'execute' ? 'high' : 'low' })
       }
-      if (builtins.provider('chronolog:sqlite') === undefined || builtins.ready('chronolog:sqlite') !== undefined) { this.#scanned.add(b.programHash); continue }
+      if (builtins.provider('chronolog:sqlite') === undefined || builtins.ready('chronolog:sqlite') !== undefined) {
+        if (machines.complete) this.#scanned.add(b.programHash)
+        continue
+      }
       // The program's code is small and the fold fetches it next anyway: fetch it now to read it
       const refs = [b.module, ...Object.values(b.imports)].map(hashOf).filter((h): h is string => h !== null)
       await this.#o.session.fetchContent(refs).catch(() => 0)
       const granted = Object.keys(b.builtins).length > 0 ? b.builtins : DEFAULT_PROGRAM_BUILTINS
       const need = await moduleBuiltins(this.#o.cas, b.module, b.imports, granted)
       for (const name of need.builtins) found.add(name)
-      if (!need.incomplete) this.#scanned.add(b.programHash)
+      if (!need.incomplete && machines.complete) this.#scanned.add(b.programHash)
     }
     if (found.size > 0) builtins.prefetch(found, 'declared')
   }

@@ -1,21 +1,21 @@
 import { describe, expect, it, vi } from 'vitest'
 import { decodeUtf8, utf8 } from '@chronolog/canonical'
 import {
-  casRef, ContentAddressedStore, decodeTreeNode, derivationInputRefs, MemoryBytesStore,
+  casRef, ContentAddressedStore, decodeDerivationNode, decodeTreeNode, DEFAULT_CAS_MAX_CHUNK_BYTES, derivationInputRefs, MemoryBytesStore,
   MerklePageFile, parseCasRef, putBlobDag, putDerivationNode, putTreeDag, readBlobDag,
   type ChronologDerivationNode,
 } from '@chronolog/records'
 import { evaluateDerivation, verifyDerivationOutput } from './derivation.js'
 import { createWasiProcessRunner, decodeWasiProcessResultNode, readWasiProcessResultNode } from './wasi-process-runner.js'
-import { buildInvocationWasiProcWasm, buildTestWasiProcWasm } from './wasi-process-test-fixture.js'
+import { buildInvocationWasiProcWasm, buildManyFilesWasiProcWasm, buildTestWasiProcWasm } from './wasi-process-test-fixture.js'
 
 const params = { args: ['tool', '--arg'], env: { A: '1', B: '2' }, intentId: 'invocation-1', authorTimestampMs: 1_700_000_000_123, pageRoots: [] }
 const runner = createWasiProcessRunner()
-const runners = { 'wasi-proc-v1': { '*': runner } }
+const runners = { 'wasi-proc-v2': { '*': runner } }
 async function descriptor(cas: ContentAddressedStore, wasm = buildTestWasiProcWasm()): Promise<ChronologDerivationNode> {
   const code = await putBlobDag(cas, wasm, 'public')
   return {
-    format: 'chronolog-drv/v2', profile: 'wasi-proc-v1', fn: casRef(code.hash), inputs: [], params,
+    format: 'chronolog-drv/v2', profile: 'wasi-proc-v2', fn: casRef(code.hash), inputs: [], params,
     limits: { maxMemoryBytes: 1024 * 1024, maxFuel: 1_000_000 }, verifiable: true,
   }
 }
@@ -30,6 +30,21 @@ async function blobText(cas: ContentAddressedStore, ref: string): Promise<string
 }
 
 describe('canonical WASI process derivations', () => {
+  it('keeps legacy records inspectable without running or relabeling them under v2 semantics', async () => {
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const current = await descriptor(cas)
+    const currentNode = await putDerivationNode(cas, current)
+    const legacy = await putDerivationNode(cas, { ...current, profile: 'wasi-proc-v1' })
+    expect(legacy.hash).not.toBe(currentNode.hash)
+    expect(decodeDerivationNode((await cas.get(legacy.hash))!.bytes).profile).toBe('wasi-proc-v1')
+    const before = cas.listKnownHashes('public').slice().sort()
+    await expect(evaluateDerivation({ cas, drvRefOrHash: legacy.ref, runners }))
+      .rejects.toThrow('DERIVATION_RUNNER_MISSING:wasi-proc-v1')
+    await expect(evaluateDerivation({ cas, drvRefOrHash: legacy.ref, runners: { 'wasi-proc-v1': { '*': runner } } }))
+      .rejects.toThrow('WASI_PROCESS_PROFILE_INVALID')
+    expect(cas.listKnownHashes('public').slice().sort()).toEqual(before)
+  })
+
   it('pins argv/env/stdin/files and captures stdout/stderr/files/usage even for a nonzero exit', async () => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const initial = await putTreeDag(cas, Object.fromEntries([['keep.txt', 'kept'], ['__proto__', 'ordinary file']]), 'public')
@@ -131,6 +146,55 @@ describe('canonical WASI process derivations', () => {
     expect(() => decodeWasiProcessResultNode(utf8('{}'))).toThrow()
   })
 
+  it('refuses oversized final tree metadata from a real guest before publishing any output nodes', async () => {
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const wasm = buildManyFilesWasiProcWasm()
+    expect(WebAssembly.validate(wasm as BufferSource)).toBe(true)
+    const drv = { ...await descriptor(cas, wasm), limits: { maxMemoryBytes: 16 * 1024 * 1024, maxFuel: 10_000_000 } }
+    const before = cas.listKnownHashes('public').slice().sort()
+    await expect(runner(drv, {}, cas, 'public')).rejects.toMatchObject({
+      name: 'WasiProcessRejectedError', rejection: 'wasi:output_limit', message: 'WASI_PROCESS_OUTPUT_TREE_LIMIT',
+    })
+    expect(cas.listKnownHashes('public').slice().sort()).toEqual(before)
+    // At 530 encoded bytes per pathname/reference pair, 7,913 files fit and 7,914 do not.
+    // The limit counts actual canonical metadata rather than rejecting useful small files by count.
+    const largest = { ...await descriptor(cas, buildManyFilesWasiProcWasm(7913)), limits: drv.limits }
+    const accepted = await readWasiProcessResultNode(cas, await runner(largest, {}, cas, 'public'))
+    const tree = (await cas.get(parseCasRef(accepted.filesRef), 'public'))!
+    expect(tree.bytes.byteLength).toBeLessThanOrEqual(DEFAULT_CAS_MAX_CHUNK_BYTES)
+    expect(Object.keys(decodeTreeNode(tree.bytes).entries)).toHaveLength(7913)
+    const next = { ...await descriptor(cas, buildManyFilesWasiProcWasm(7914)), limits: drv.limits }
+    await expect(runner(next, {}, cas, 'public')).rejects.toMatchObject({
+      rejection: 'wasi:output_limit', message: 'WASI_PROCESS_OUTPUT_TREE_LIMIT',
+    })
+  })
+
+  it('keeps a device-local CAS ceiling below the profile bound as a host interruption', async () => {
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore(), maxChunkBytes: 2048 })
+    const drv = await descriptor(cas, buildManyFilesWasiProcWasm(4))
+    const before = cas.listKnownHashes('public').slice().sort()
+    const execution = runner(drv, {}, cas, 'public')
+    await expect(execution).rejects.toThrow('CAS_CHUNK_TOO_LARGE')
+    await expect(execution).rejects.not.toHaveProperty('rejection')
+    expect(cas.listKnownHashes('public').slice().sort()).toEqual(before)
+  })
+
+  it('bounds distinct blob links in a files tree before publishing and cold-reads the accepted boundary', async () => {
+    const store = new MemoryBytesStore(), cas = new ContentAddressedStore({ store })
+    const acceptedDrv = { ...await descriptor(cas, buildManyFilesWasiProcWasm(7500, true)),
+      limits: { maxMemoryBytes: 16 * 1024 * 1024, maxFuel: 10_000_000 } }
+    const accepted = await runner(acceptedDrv, {}, cas, 'public')
+    const cold = new ContentAddressedStore({ store, maxCacheEntries: 1, maxCacheBytes: 1 })
+    const result = await readWasiProcessResultNode(cold, accepted)
+    const files = await cold.get(parseCasRef(result.filesRef), 'public')
+    expect(files!.links).toHaveLength(7500)
+    expect(Object.keys(decodeTreeNode(files!.bytes).entries)).toHaveLength(7500)
+    const refused = { ...await descriptor(cas, buildManyFilesWasiProcWasm(7913, true)), limits: acceptedDrv.limits }
+    const before = new Set(await store.keys(''))
+    await expect(runner(refused, {}, cas, 'public')).rejects.toMatchObject({ rejection: 'wasi:output_limit' })
+    expect((await store.keys('')).filter(key => !before.has(key))).toEqual([])
+  }, 30_000)
+
   it('refuses input trees whose files are not retained by their explicit links', async () => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const drv = await descriptor(cas)
@@ -144,7 +208,7 @@ describe('canonical WASI process derivations', () => {
   it('reuses bounded trusted compiled modules while running fresh instances with exact cold-run outputs and usage', async () => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const cached = createWasiProcessRunner()
-    const localRunners = { 'wasi-proc-v1': { '*': cached } }
+    const localRunners = { 'wasi-proc-v2': { '*': cached } }
     const drv = await descriptor(cas, buildInvocationWasiProcWasm())
     const stored = await putDerivationNode(cas, drv, 'public')
     const compile = vi.spyOn(WebAssembly, 'compile')
@@ -153,7 +217,7 @@ describe('canonical WASI process derivations', () => {
       const second = await evaluateDerivation({ cas, drvRefOrHash: stored.ref, runners: localRunners })
       expect(second.outputHash).toBe(first.outputHash)
       expect(compile).toHaveBeenCalledTimes(1)
-      const cold = await evaluateDerivation({ cas, drvRefOrHash: stored.ref, runners: { 'wasi-proc-v1': { '*': createWasiProcessRunner() } } })
+      const cold = await evaluateDerivation({ cas, drvRefOrHash: stored.ref, runners: { 'wasi-proc-v2': { '*': createWasiProcessRunner() } } })
       expect(cold.outputHash).toBe(first.outputHash)
       const differentArgs = await putDerivationNode(cas, { ...drv, params: { ...params, args: ['new-instance'] } }, 'public')
       const changed = await evaluateDerivation({ cas, drvRefOrHash: differentArgs.ref, runners: localRunners })

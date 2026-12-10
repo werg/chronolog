@@ -44,7 +44,7 @@ function str(s: string): number[] {
 }
 
 /**
- * Minimal valid `wasi-proc-v1` WASM process:
+ * Minimal valid `wasi-proc-v2` WASM process:
  * Reads 16 bytes from stdin (`fd_read(0)`), mixes with 8 bytes of `intentId`-seeded `random_get`,
  * writes the 24-byte result to stdout (`fd_write(1)`).
  */
@@ -173,7 +173,7 @@ describe('Phase 6: End-to-End WASI Vertical Slice (vfs + proc + SnapshotHandle +
     const inputBytes = base64ToBytes(inputRead.base64)
     expect(decodeUtf8(inputBytes)).toBe('INPUT_PAYLOAD_01')
 
-    // 3. Execute real `wasi-proc-v1` WASM process against captured snapshot bytes
+    // 3. Execute real `wasi-proc-v2` WASM process against captured snapshot bytes
     const wasmBytes = buildWorkerWasm()
     // The program as content the log holds: a write naming it declares it, and the session publishes it
     const wasmRef = `cas:sha256-${await app.cas.put(wasmBytes, [], 'public')}`
@@ -201,10 +201,11 @@ describe('Phase 6: End-to-End WASI Vertical Slice (vfs + proc + SnapshotHandle +
 
     // 5. Spawn, yield DurableContinuation, schedule wake, and resume on a second runner with continuation fencing!
     const spawnSub = await app.submit({
-      updates: [{ topic: 'proc/1', input: { command: 'spawn', arguments: { pid: 'p1', profileId: 'wasi-proc-v1', programRef: wasmRef } } }],
+      updates: [{ topic: 'proc/1', input: { command: 'spawn', arguments: { pid: 'p1', programRef: wasmRef } } }],
     })
     await app.sync()
     expect((await spawnSub.finalized()).outcome).toBe('accepted')
+    expect(await app.session.query('os', 'proc/1', { query: 'status', arguments: {} })).toMatchObject({ profileId: 'wasi-proc-v2' })
 
     const checkpointRoot = bytesToHex(sha256Sync(utf8('checkpoint-1')))
     const yieldSub = await app.submit({
@@ -287,7 +288,7 @@ describe('Phase 6: End-to-End WASI Vertical Slice (vfs + proc + SnapshotHandle +
     // 7. Unified `SignedFact` claim assertion for `chronolog-drv/v2` + stale claim != fraud!
     const drvOld: DerivationRecordV2 = {
       format: 'chronolog-drv/v2',
-      profile: 'wasi-proc-v1',
+      profile: 'wasi-proc-v2',
       fn: wasmRef,
       inputs: [{ name: '/work/input.txt', ref: inputStat.pageRoot }],
       params: { intentId },
@@ -304,7 +305,7 @@ describe('Phase 6: End-to-End WASI Vertical Slice (vfs + proc + SnapshotHandle +
       authorPublicKey: peer.publicKey,
       signingSeed: peer.signingSeed,
       authorTime: 1_700_000_006_000,
-      claim: { kind: 'execution', derivationHash: oldDrvHash, outputRoot, height: 1, runtime: 'wasi-proc-v1', intentId },
+      claim: { kind: 'execution', derivationHash: oldDrvHash, outputRoot, height: 1, runtime: 'wasi-proc-v2', intentId },
     })
     const staleEval = evaluateClaimFacts(drvCurrent, [staleClaimFact], { mode: 'replay' }, () => outputRoot)
     expect(staleEval.basis).toBe('replay')

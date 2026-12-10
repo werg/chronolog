@@ -6,7 +6,7 @@ This document describes computationally verified derivations, including the sepa
 
 ## The model in brief
 
-1. **Derivation.** A `chronolog-drv/v2` node names a pinned `fn`, pinned inputs (private ones salted), params and limits. `profile` says how to re-run it: `quickjs-inline`, `wasi-cas-v1` (including the pinned esbuild-wasm packer), `wasi-proc-v1` (bounded deterministic processes), `chronolog-replay-v1` (snapshots and checkpoints), or `external` (not re-runnable, so `verifiable: false`).
+1. **Derivation.** A `chronolog-drv/v2` node names a pinned `fn`, pinned inputs (private ones salted), params and limits. `profile` says how to re-run it: `quickjs-inline`, `wasi-cas-v1` (including the pinned esbuild-wasm packer), `wasi-proc-v2` (bounded deterministic processes), `chronolog-replay-v1` (snapshots and checkpoints), or `external` (not re-runnable, so `verifiable: false`).
 2. **Claim.** A signer vouches `{ kind, drvRef, outputRef, runtime, steps? }` with an ML-DSA-65 signature. Sealed snapshots carry their sealer's claim in the bundle header.
 3. **Use.** Every client independently verifies the computation. `ClaimVerifier` recomputes; a signer or quorum cannot substitute for that result.
 4. **Replay ancestry.** A previous computation (`base`) is independently replayed before its suffix. State-only asserted ancestry is rejected. Coverage identifies operations; it does not certify their computed state.
@@ -38,7 +38,7 @@ A `chronolog-drv/v2` node is canonical CBOR in the CAS:
 | Field | Meaning |
 |---|---|
 | `fn` | The pinned function (`cas:sha256-…`): a builder package, a WASI module, the replay engine descriptor, or an identifier of an external tool. |
-| `profile` | How `fn` runs: `quickjs-inline`, `wasi-cas-v1`, `wasi-proc-v1`, `chronolog-replay-v1`, or `external` (not runnable by Chronolog). |
+| `profile` | How `fn` runs: `quickjs-inline`, `wasi-cas-v1`, `wasi-proc-v2`, legacy `wasi-proc-v1`, `chronolog-replay-v1`, or `external` (not runnable by Chronolog). |
 | `inputs` | `[{ name, ref }]` for public inputs, `[{ name, salted, sealed, group, epoch }]` for private ones, sorted by unique `name`. |
 | `params` | Canonical JSON parameters. |
 | `limits` | `maxMemoryBytes`, `maxFuel`. |
@@ -46,11 +46,39 @@ A `chronolog-drv/v2` node is canonical CBOR in the CAS:
 
 `evaluateDerivation()` runs a node deterministically (CAS to CAS) and memoizes `drvHash -> outputHash` only for complete recomputations. `derivationInputRefs(node)` and `derivationInput(node, name)` read public inputs.
 
+The opt-in `wasm-linux-step-experimental-v1` profile dispatches **only** an exact,
+own function key. It has no wildcard, legacy WASI alias or built-in executor. Its
+function is a content-addressed descriptor binding limits and a program manifest
+for the transformed kernel, userspace, boot images and adapter policy. The registered adapter must verify
+those pins, admit a bounded predecessor, and publish only a complete successor.
+A step proves the transition conditional on its input; verify ancestry back to
+an accepted seed separately. Existing pinned standard modules retain their old
+profile vocabulary. The revised builders and publications readers recognize the
+new descriptor; this does not turn it into a production guest ABI.
+
+For resumable execution through a reducer, see [finite continuation
+chains](CONTINUATION_CHAINS.md). The separate `wasm-continuation-v1` adapter
+requires a pinned local runner and an accepted seed. A reader re-executes each
+edge before using its stored step reference as a predecessor.
+
 External execution adapters register by profile and function: `runners[profile][fn]`, with an optional `'*'` fallback inside that profile. `createWasiCasRunner()` and `createWasiProcessRunner()` use this interface. The older `wasiRunners` option remains a compatibility alias only for `wasi-cas-v1`; it cannot execute a process descriptor. An explicitly supplied profile map replaces that alias, including when the map is empty. The direct evaluator needs a `sandbox` only for `quickjs-inline`. Sessions accept the same `runners` option, and `verificationRunners` supplies their default audit/verification registry. A registered runner implements the profile's pinned computation; registering a host callback does not prove its correctness.
+
+The current process runner accepts `wasi-proc-v2` only. Legacy v1 records remain
+inspectable and can be dispatched to an explicitly supplied pinned legacy
+runtime. Their profile, derivation hash, claims and memo results are never
+silently upgraded to v2. See [process profile migration](WASI_PROCESSES.md#upgrading-from-wasi-proc-v1).
 
 ## Process derivations and views
 
-`createWasiProcessRunner()` evaluates a complete, explicit command through the same derivation API. The `wasi-proc-v1` profile binds the Wasm program, argv, environment, stdin, initial file tree and page roots, logical time, RNG intent, fuel and memory limits. It returns a `chronolog-wasi-process-result/v1` CAS node containing the exit code, stdout/stderr/file references, committed page roots and deterministic usage. The runner admits no host filesystem, network, native jet, external precompiled-module override or wall clock. See [Deterministic WASI processes](WASI_PROCESSES.md) for the exact contract, examples, limits and failure behavior.
+`createWasiProcessRunner()` evaluates a complete, explicit command through the same derivation API. The `wasi-proc-v2` profile binds the Wasm program, argv, environment, stdin, initial file tree and page roots, logical time, RNG intent, fuel and memory limits. It returns a `chronolog-wasi-process-result/v1` CAS node containing the exit code, stdout/stderr/file references, committed page roots and deterministic usage. The runner admits no host filesystem, network, native jet, external precompiled-module override or wall clock. See [Deterministic WASI processes](WASI_PROCESSES.md) for the exact contract, examples, limits and failure behavior.
+
+Page-log reducers can invoke that same runner through `chronolog:derive` with a
+`putWasiProcessDescriptor()` grant in their binding. The shared `DerivationTable`
+resolves WASI command descriptors and emulated machine descriptors through the
+same claim, context-validity and independent-verification pipeline. A command's
+result becomes part of the invoking fact's ordinary atomic state transition;
+there is no separate host-side adoption transaction. See [commands inside
+reducers](WASI_PROCESSES.md#commands-inside-reducers).
 
 A bounded computation over a captured input cut can be a derived view. Its artifacts and intermediate cache values need no new fact merely because a worker computed them. `readView()` captures coherent inputs; `createLiveView()` and `createProjection()` can derive revision-tagged presentation values. These host callbacks do not execute in consensus, establish finality or authorize state changes. A supervisor must drive computations that must progress without view subscribers or new input facts.
 

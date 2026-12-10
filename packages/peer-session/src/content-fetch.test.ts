@@ -25,7 +25,7 @@ async function graph() {
 }
 
 describe('bounded public content retrieval', () => {
-  it('hydrates a partial cached graph through the real session API without changing legacy behavior', async () => {
+  it('hydrates a partial cached graph and honors an explicit root-only fetch', async () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const identity = createLogIdentity()
     const genesis = await createLog(host, {
@@ -45,14 +45,48 @@ describe('bounded public content retrieval', () => {
       logId: genesis.logId, identity, host, domains: genesis.domains,
       modules: { cas, sandbox: new QuickJsSandbox() },
     })
-    expect(await reader.fetchContent([source.root])).toBe(0)
+    expect(await reader.fetchContent([source.root], undefined, { links: false })).toBe(0)
     expect(await cas.get(source.left, 'public')).toBeNull()
     expect(await reader.fetchContent([source.root], limits({ maxRoots: 1, maxNodes: 3, maxBytes: source.bytes, maxEdges: 2 }))).toBe(2)
     expect(await cas.getRaw(source.left, 'public')).toEqual(source.encoded.get(source.left))
     expect(await reader.fetchContent([source.root], limits({ maxRoots: 1, maxNodes: 3, maxBytes: source.bytes, maxEdges: 2 }))).toBe(0)
+    const partial = fresh()
+    await partial.putRaw(source.root, source.encoded.get(source.root)!, 'public')
+    const legacy = new LogSession({ logId: genesis.logId, identity, host, domains: genesis.domains,
+      modules: { cas: partial, sandbox: new QuickJsSandbox() } })
+    expect(await legacy.fetchContent([source.root])).toBe(2)
+    expect(await partial.getRaw(source.left, 'public')).toEqual(source.encoded.get(source.left))
     // Cached data consumes the same closure budget as a cold transfer.
     await expect(reader.fetchContent([source.root], limits({ maxBytes: source.bytes - 1 })))
       .rejects.toThrow('CONTENT_FETCH_LIMIT_EXCEEDED:bytes')
+  })
+
+  it('stops a cancelled prefetch during cached reads, including the last leaf', async () => {
+    const source = await graph()
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const reader = new LogSession({
+      logId: 'a'.repeat(64), identity: createLogIdentity(), host,
+      domains: [{ domain: 'files', label: 'public', isDefaultDomain: true, topics: ['files'], order: 'arrival' }],
+      modules: { cas: source.cas, sandbox: new QuickJsSandbox() },
+    })
+    const read = source.cas.get.bind(source.cas)
+    const requests = vi.spyOn(host, 'getContent')
+    for (const stopAfter of [0, 1, 2, 3]) {
+      const controller = new AbortController()
+      const reason = new Error('no longer needed')
+      let reads = 0
+      if (stopAfter === 0) controller.abort(reason)
+      const spy = vi.spyOn(source.cas, 'get').mockImplementation(async (...args) => {
+        const node = await read(...args)
+        if (++reads === stopAfter) controller.abort(reason)
+        return node
+      })
+      await expect(reader.fetchContent([source.root], undefined, { signal: controller.signal })).rejects.toBe(reason)
+      expect(reads).toBe(stopAfter)
+      spy.mockRestore()
+    }
+    expect(await reader.fetchContent([source.root])).toBe(0)
+    expect(requests).not.toHaveBeenCalled()
   })
 
   it('publishes only what the host does not hold yet: a second root sharing a subtree sends just its new nodes', async () => {

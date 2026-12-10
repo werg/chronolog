@@ -1,4 +1,4 @@
-import { MemoryBytesStore, type BytesStore } from '@chronolog/records'
+import { computeCasHash, DEFAULT_CAS_MAX_CHUNK_BYTES, encodeCasNode, MemoryBytesStore, type BytesStore } from '@chronolog/records'
 import { signFact, type DomainProgram } from '@chronolog/kernel'
 import { describe, expect, it } from 'vitest'
 import {
@@ -45,6 +45,27 @@ describe('hosted log service', () => {
     expect(back.s.has('x')).toBe(true)
     expect(back.u).toEqual([undefined, null])
     expect(back.n).toBe(-3.5)
+  })
+
+  it('transports one full-sized artifact intact, keeps the batch cap and honors explicit HTTP limits', async () => {
+    const service = openLogServiceHost({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const { client } = overHttp(service)
+    const owner = createLogIdentity({ accountId: 'artifact-owner' })
+    const { logId } = await createLog(client, { creator: owner, domains: [
+      { domain: 'd', label: 'public', isDefaultDomain: true, topics: ['t'], order: 'arrival' },
+    ] })
+    const node = (data: Uint8Array) => ({ hash: computeCasHash(data), encoded: encodeCasNode(data, []), partition: 'public' as const })
+    const upload = (nodes: ReturnType<typeof node>[]) => signHostRequest({
+      action: 'put_content', logId, signer: owner, issuedAtMs: Date.now(), body: { nodes, roots: nodes.map(n => n.hash) },
+    })
+    const full = node(new Uint8Array(DEFAULT_CAS_MAX_CHUNK_BYTES))
+    const request = upload([full])
+    await expect(overHttp(service, { maxBodyBytes: 4 * 1024 * 1024 }).client.putContent(request)).rejects.toThrow('LOG_BODY_TOO_LARGE')
+    expect(await client.putContent(request)).toEqual({ stored: 1 })
+    const got = await client.getContent(logId, [full.hash])
+    expect(got.nodes[0]?.encoded.byteLength).toBe(full.encoded.byteLength)
+    const half = new Uint8Array(1024 * 1024)
+    await expect(client.putContent(upload([node(half), node(half.fill(1))]))).rejects.toThrow('CONTENT_BATCH_TOO_LARGE')
   })
 
   it('serves sessions over HTTP and goes on from its store after a restart, without replaying anything', async () => {

@@ -45,7 +45,7 @@ export interface ProgramQueryOptions extends ProgramReadContext {
 
 export interface ModuleProgramOptions {
   /** The binding of a program hash, so a reducer's `ctx.query(topic)` runs that topic's program. */
-  readonly bindingOf?: (programHash: string) => BindRegister | undefined
+  readonly bindingOf?: (programHash: string, domain?: string) => BindRegister | undefined
   readonly logId: string
   readonly cas: ContentAddressedStore
   readonly sandbox: ReducerSandbox
@@ -183,7 +183,7 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
     if (options.bindingOf === undefined) return undefined
     const out: Record<string, { module: string; export: string; config?: JsonValue }> = {}
     for (const [topic, hash] of programs) {
-      const b = options.bindingOf(hash)
+      const b = options.bindingOf(hash, binding.domain)
       // A nested program resolves through this binding's import map: only same-map bindings nest
       if (b !== undefined && (b.imports === binding.imports || JSON.stringify(b.imports) === JSON.stringify(binding.imports))) {
         out[topic] = { module: b.module, export: b.exportName, ...(b.config !== undefined ? { config: b.config as JsonValue } : {}) }
@@ -307,19 +307,30 @@ export class ModulePrograms {
   readonly #programs = new Map<string, ModuleProgram>()
   readonly options: ModuleProgramOptions
   constructor(options: ModuleProgramOptions) {
-    this.options = { ...options, bindingOf: hash => this.#programs.get(hash)?.binding }
+    this.options = { ...options, bindingOf: (hash, domain) => this.get(hash, domain)?.binding }
   }
 
-  get(programHash: string): ModuleProgram | undefined {
-    return this.#programs.get(programHash)
+  get(programHash: string, domain?: string): ModuleProgram | undefined {
+    if (domain !== undefined) return this.#programs.get(JSON.stringify([domain, programHash]))
+    // Legacy callers may omit the domain only when the program is unambiguous.
+    let found: ModuleProgram | undefined
+    for (const program of this.#programs.values()) {
+      if (program.hash !== programHash) continue
+      if (found !== undefined) return undefined
+      found = program
+    }
+    return found
   }
 
   /** The program for `binding`, created on first use. */
   forBinding(binding: BindRegister): ModuleProgram {
-    let program = this.#programs.get(binding.programHash)
+    // The program hash describes immutable code/config, not execution scope. Derivation
+    // grants, claims and private-domain refusal callbacks belong to one domain.
+    const key = JSON.stringify([binding.domain, binding.programHash])
+    let program = this.#programs.get(key)
     if (program === undefined) {
       program = createModuleProgram(binding, this.options)
-      this.#programs.set(binding.programHash, program)
+      this.#programs.set(key, program)
     }
     return program
   }

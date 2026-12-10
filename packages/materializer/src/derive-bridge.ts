@@ -102,9 +102,10 @@ export interface DeriveRefusal { readonly error: string }
  * The host side of `chronolog:derive` for one invocation (see `DerivationTable`). `answer` is
  * synchronous: an output, a refusal, or undefined (not known yet: the invocation is interrupted
  * and `resolve` runs before it is tried again). Both get the invocation's `view` of the log.
+ * A guest use also identifies its fact for the invocation's attestation collector.
  */
 export interface DeriveHost {
-  answer(request: DeriveRequest, view?: DeriveView): { readonly output: JsonValue } | DeriveRefusal | undefined
+  answer(request: DeriveRequest, view?: DeriveView, factId?: string): { readonly output: JsonValue } | DeriveRefusal | undefined
   resolve(request: DeriveRequest, view?: DeriveView): Promise<void>
 }
 

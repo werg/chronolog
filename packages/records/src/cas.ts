@@ -78,6 +78,8 @@ export interface CasOptions {
 
 /** Default byte bound of a store's in-memory read cache (`CasOptions.maxCacheBytes`). */
 export const DEFAULT_CAS_CACHE_BYTES = 64 * 1024 * 1024
+/** Default maximum payload of one CAS node (`CasOptions.maxChunkBytes`). */
+export const DEFAULT_CAS_MAX_CHUNK_BYTES = 4 * 1024 * 1024
 
 interface CacheEntry {
   readonly hash: string
@@ -303,7 +305,7 @@ export class ContentAddressedStore {
     this.retention = new CasRetention(this.#store, { casPrefix: this.#prefix })
     this.#maxCacheBytes = options.maxCacheBytes ?? DEFAULT_CAS_CACHE_BYTES
     this.#maxCacheEntries = options.maxCacheEntries ?? Math.max(4096, Math.floor(this.#maxCacheBytes / 1024))
-    this.#maxChunkBytes = options.maxChunkBytes ?? 4 * 1024 * 1024
+    this.#maxChunkBytes = options.maxChunkBytes ?? DEFAULT_CAS_MAX_CHUNK_BYTES
     this.#compression = options.compression ?? 'deflate-raw'
   }
 

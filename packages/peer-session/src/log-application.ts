@@ -9,6 +9,7 @@ import type { ReducerSandbox } from '@chronolog/materializer'
 import type { BuiltinRuntime } from '@chronolog/materializer/builtin-runtime'
 import { createBuiltinRuntime, sqliteProvider } from './builtin-providers.js'
 import { LogBuiltinHints } from './log-builtin-hints.js'
+import { captureLogDeriveOptions } from './log-derive-options.js'
 import { ContentAddressedStore, type BytesStore } from '@chronolog/records'
 import type { CommandOutcomeRecord, FactAssumption, FoldInterruption } from '@chronolog/kernel'
 import { COMMAND_ID_RE, computeIntentId } from '@chronolog/kernel'
@@ -240,6 +241,12 @@ export interface LogSubmission {
   readonly operationId?: string
   readonly authorTimeMs?: number
   /**
+   * Carry this write's reducer derivation claims in the same signed fact (`chronolog:derive`).
+   * Defaults to the session’s `derive.attest` setting. An `operationId` retry returns the original write unchanged, including
+   * its original claims; changing this option does not attest or reauthor that earlier write.
+   */
+  readonly attest?: boolean
+  /**
    * `family`: the write is valid in every log of this log's fork family (REDESIGN §8.5), so copies
    * that follow this log, or this log's parent merging from it, can admit it with its signature.
    * Only on public domains. Defaults to this log alone.
@@ -259,12 +266,6 @@ export interface LogSubmission {
    * here a `cas:` reference it should read (one whose node is on the log).
    */
   readonly content?: readonly string[]
-  /**
-   * Run the write's derivations (machine runs, `chronolog:derive`) before signing and carry a signed
-   * execution claim for each in the write itself, so replicas that trust this device take the
-   * outputs instead of running them. Defaults to this session's `derive.attest`.
-   */
-  readonly attest?: boolean
 }
 
 /** A state of the application: `digest` changes whenever any topic state does. */
@@ -688,11 +689,11 @@ export class LogApplicationSession {
   readonly #contentStore: ApplicationContent
   readonly #unpublished = new Set<string>()
   #liveRuntime: LiveRuntime | null = null
-  /** Whether this device attests its own writes' derivations by default (`derive.attest`). */
   readonly #attests: boolean
 
   private constructor(
     session: LogSession,
+    attests: boolean,
     options: OpenLogApplicationOptions,
     cas: ContentAddressedStore,
     sandbox: ReducerSandbox,
@@ -700,7 +701,7 @@ export class LogApplicationSession {
     lazy: { readonly ApplicationContent: typeof ApplicationContent; readonly casMirrorContentSource: typeof casMirrorContentSourceFn },
   ) {
     this.session = session
-    this.#attests = options.derive?.attest === true
+    this.#attests = attests
     const { ApplicationContent: Content, casMirrorContentSource } = lazy
     const defaultGroup = (): string | undefined => {
       const label = options.genesis.domains.find(d => d.isDefaultDomain && d.label !== 'public')?.label
@@ -791,6 +792,7 @@ export class LogApplicationSession {
 
   /** Open the application session: restore the device state, then boot and sync in the background. */
   static async open(options: OpenLogApplicationOptions): Promise<LogApplicationSession> {
+    const derive = captureLogDeriveOptions(options.derive)
     const cas = options.cas ?? new ContentAddressedStore({ store: options.store })
     // Loaded on open: the package's passive entries never pull in the reducer runtime or content store
     const [{ QuickJsSandbox }, { ApplicationContent: Content }, { casMirrorContentSource }, { machineProvider }] = await Promise.all([
@@ -809,19 +811,19 @@ export class LogApplicationSession {
       identity: options.identity,
       host: options.host,
       domains: options.genesis.domains,
-      modules: { cas, sandbox, ...(options.derive !== undefined ? { derive: options.derive } : {}) },
+      modules: { cas, sandbox, ...(derive !== undefined ? { derive } : {}) },
       store: options.store,
       ...(options.now !== undefined ? { now: options.now } : {}),
       ...(options.resolveService !== undefined ? { resolveService: options.resolveService } : {}),
     })
-    const app = new LogApplicationSession(session, options, cas, sandbox, await importSigningPrivateKey(options.identity.signingSeed, false), {
+    const app = new LogApplicationSession(session, derive?.attest === true, options, cas, sandbox, await importSigningPrivateKey(options.identity.signingSeed, false), {
       ApplicationContent: Content,
       casMirrorContentSource,
     })
     app.builtins = builtins
     hints = app.#hints = new LogBuiltinHints({
       logId: options.genesis.logId, session, builtins, cas, store: options.store, now: options.now ?? Date.now,
-      ...(options.derive !== undefined ? { derive: options.derive } : {}),
+      ...(derive !== undefined ? { derive } : {}),
       ...(options.prefetch !== undefined ? { prefetch: options.prefetch } : {}),
     })
     await hints.open()
@@ -1023,9 +1025,9 @@ export class LogApplicationSession {
       ...(rest.length > 0 ? { more: rest.map(u => ({ topic: u.topic, command: commandOf(u), input: u.input })) } : {}),
       // The caller's operation id is the request's command id: programs see it as `tx.operationId`
       ...(operationId !== undefined ? { commandId: operationId } : {}),
+      ...((submission.attest ?? this.#attests) === true ? { attest: true } : {}),
       ...(submission.assumes !== undefined ? { assumes: submission.assumes } : {}),
       ...(submission.content !== undefined && submission.content.length > 0 ? { content: submission.content } : {}),
-      ...((submission.attest ?? this.#attests) === true ? { attest: true } : {}),
     })
     this.#hints?.authored([first, ...rest])
     const record: StoredOperation = {

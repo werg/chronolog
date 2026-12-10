@@ -23,7 +23,7 @@ const bundled = await build({ entryPoints: [entry], outfile: join(output, 'index
   bundle: true, platform: 'browser', format: 'esm', target: 'es2022', metafile: true, absWorkingDir: root });
 const runtimeInputs = Object.keys(bundled.metafile.inputs).sort();
 const unexpected = runtimeInputs.filter(path => !(/^packages\/(signals|canonical)\/src\//u.test(path) ||
-  /^packages\/protocol\/src\/(?:primitives|bytes|errors|standard-constants)\.ts$/u.test(path) ||
+  /^packages\/protocol\/src\/(?:primitives|bytes|errors|standard-constants|mldsa65-verify)\.ts$/u.test(path) ||
   /(?:^|\/)node_modules\/@noble\/(?:post-quantum|hashes)\//u.test(path) ||
   /(?:^|\/)node_modules\/@noble\/curves\/(?:abstract\/(?:fft|modular)|utils)\.js$/u.test(path)));
 assert.equal(unexpected.length, 0, `Signals artifact must contain only signal, canonical codec and shared signature primitives: ${unexpected.join(', ')}`);
