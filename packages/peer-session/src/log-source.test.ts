@@ -105,4 +105,85 @@ describe('chronolog/source on the page log', () => {
       for (const app of [o, a, w]) await app.close()
     }
   }, 120_000)
+
+  it('applyFrom applies staged source pushes from another topic in the same fact, all or none', async () => {
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const owner = createLogIdentity()
+    const genesis = await createLog(host, {
+      creator: owner,
+      domains: [{ domain: 'os', label: 'public', isDefaultDomain: true, topics: ['stage', 'source'], order: 'arrival' }],
+    })
+    const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+    await app.sync()
+    try {
+      const imports = await seedStandardModules(app.cas)
+      const stager = await app.cas.put(new TextEncoder().encode(`
+        export default {
+          reduce(state, tx) {
+            return { ok: true, state: { staged: { opId: tx.opId, topics: tx.payload.topics } } };
+          },
+          query(state) { return state; },
+        };
+      `), [], 'public')
+      expect((await app.session.bindTopic({ domain: 'os', topic: 'stage', module: `cas:sha256-${stager}`, imports: {} })).ok).toBe(true)
+      expect((await app.session.bindTopic({ domain: 'os', topic: 'source', module: imports['chronolog/source']!, exportName: 'sourceRepo', imports })).ok).toBe(true)
+      await app.sync()
+
+      const c0 = await commit(app.cas, [], 1_700_000_000, 'Staged base\n')
+      const c1 = await commit(app.cas, [c0.sha], 1_700_000_100, 'Staged feature\n')
+      await app.session.publishContent([c0.tree, c1.tree])
+
+      // Stage two pushes in one fact: both apply with distinct sub-operationIds
+      const op = await app.submit({
+        operationId: 'vm-git-push',
+        updates: [
+          {
+            topic: 'stage',
+            command: 'run',
+            input: {
+              topics: {
+                source: [
+                  { command: 'push', arguments: { ref: 'refs/heads/main', expectedOldSha: null, newSha: c0.sha, commits: [c0.item] } },
+                  { command: 'push', arguments: { ref: 'refs/heads/feat', expectedOldSha: null, newSha: c1.sha, commits: [c1.item] } },
+                ],
+              },
+            },
+          },
+          { topic: 'source', command: 'applyFrom', input: { topic: 'stage' } },
+        ],
+      })
+      await app.sync()
+      expect(await op.finalized()).toMatchObject({ outcome: 'accepted' })
+      expect((await app.query<{ sha: string | null }>('source', { kind: 'resolve', ref: 'main' })).sha).toBe(c0.sha)
+      expect((await app.query<{ sha: string | null }>('source', { kind: 'resolve', ref: 'feat' })).sha).toBe(c1.sha)
+
+      // Refusal in a second staged command rolls back the entire fact (atomic all-or-none)
+      const c2 = await commit(app.cas, [c1.sha], 1_700_000_200, 'Should roll back\n')
+      await app.session.publishContent([c2.tree])
+      const bad = await app.submit({
+        operationId: 'vm-git-bad',
+        updates: [
+          {
+            topic: 'stage',
+            command: 'run',
+            input: {
+              topics: {
+                source: [
+                  { command: 'push', arguments: { ref: 'refs/heads/feat', expectedOldSha: c1.sha, newSha: c2.sha, commits: [c2.item] } },
+                  { command: 'deleteRef', arguments: { ref: 'refs/heads/main' } },
+                ],
+              },
+            },
+          },
+          { topic: 'source', command: 'applyFrom', input: { topic: 'stage' } },
+        ],
+      })
+      await app.sync()
+      expect(await bad.finalized()).toMatchObject({ outcome: 'rejected', rejectionCode: 'source:cannot_delete_default_branch' })
+      // feat did NOT move because the second command failed
+      expect((await app.query<{ sha: string | null }>('source', { kind: 'resolve', ref: 'feat' })).sha).toBe(c1.sha)
+    } finally {
+      await app.close()
+    }
+  }, 60_000)
 })

@@ -460,7 +460,31 @@ export const sourceRepo = {
   reduce(state, tx, ctx) {
     const input = tx.payload;
     if (!input || typeof input !== 'object' || Array.isArray(input)) return { ok: false, code: 'source:invalid_input' };
-    const action = typeof input.action === 'string' ? input.action : '';
+    const action = typeof input.action === 'string' ? input.action : (typeof tx.intent === 'string' ? tx.intent : '');
+    if (action === 'applyFrom') {
+      // Apply the writes another topic of this domain staged for this same operation (a machine
+      // command's: `{ staged: { opId, topics: { [topic]: [{ command, arguments }] } } }`), all or none.
+      const self = Array.isArray(tx.updates) && Number.isSafeInteger(tx.updateIndex) ? tx.updates[tx.updateIndex] : null;
+      const source = typeof input.topic === 'string' && typeof ctx.topic === 'function' ? ctx.topic(input.topic) : null;
+      const staged = source && typeof source === 'object' ? source.staged : null;
+      if (!self || typeof self.topic !== 'string' || !staged || staged.opId !== tx.opId || !staged.topics || typeof staged.topics !== 'object') {
+        return { ok: false, code: 'source:nothing_to_apply' };
+      }
+      const commands = staged.topics[self.topic] ?? [];
+      if (!Array.isArray(commands)) return { ok: false, code: 'source:invalid_input' };
+      let next = state;
+      const events = [];
+      for (let i = 0; i < commands.length; i++) {
+        const c = commands[i];
+        if (!c || typeof c.command !== 'string' || c.command === 'applyFrom') return { ok: false, code: 'source:invalid_input' };
+        const subOpId = typeof tx.operationId === 'string' && tx.operationId.length > 0 ? `${tx.operationId}:${i}` : tx.operationId;
+        const out = sourceRepo.reduce(next, { ...tx, operationId: subOpId, payload: { ...(c.arguments || {}), action: c.command } }, ctx);
+        if (!out || out.ok !== true) return out || { ok: false, code: 'source:rejected' };
+        next = out.state;
+        if (Array.isArray(out.events)) for (const e of out.events) events.push(e);
+      }
+      return { ok: true, state: next, events };
+    }
     if (!['push', 'deleteRef', 'setDefaultBranch', 'setMirror'].includes(action)) return { ok: false, code: 'source:unknown_action' };
     if (action === 'setDefaultBranch') {
       if (!ctx.can('administrator', tx.author)) return { ok: false, code: 'admin_required' };
