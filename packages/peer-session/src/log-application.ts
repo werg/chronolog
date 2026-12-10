@@ -1999,8 +1999,8 @@ export class LogApplicationSession {
    * lockbox of every epoch this device holds, each opening, with the keyring's own keys, to the
    * epoch key this device holds. It fills only what is missing: a write-once slot that holds
    * something else is refused, never replaced (`KEYRING_ACCOUNT_CONFLICT`,
-   * `KEYRING_WRAP_KEY_CONFLICT`, `KEYRING_LOCKBOX_CONFLICT`), and keys the host still lacks after a
-   * delivery throw `MEMBER_KEYS_NOT_STORED` (enroll again to retry).
+   * `KEYRING_WRAP_KEY_CONFLICT`, `KEYRING_LOCKBOX_CONFLICT`). A delivery the host did not take, or
+   * keys it still lacks after one, throw `MEMBER_KEYS_NOT_STORED` (enroll again to retry).
    */
   async enrollKeyring(keyring: LogPrincipalIdentity, accountId: string, options: { readonly role?: AuthorityRole } = {}): Promise<KeyringEnrollment> {
     const principalHex = keyring.publicKeyHex
@@ -2026,7 +2026,11 @@ export class LogApplicationSession {
     }
     // Lockboxes this device delivered before may since have been lost by the host: ask it again
     if ((await this.#keyringLockboxes(keyring)).missing > 0) {
-      await this.#deliverKeys(principalHex)
+      // A delivery the host did not take is the same answer as keys still missing: enroll again
+      await this.#deliverKeys(principalHex).catch((error: unknown) => {
+        const cause = error instanceof Error ? error.message : String(error)
+        throw Object.assign(keyringError('MEMBER_KEYS_NOT_STORED', `the host did not take the keyring's lockboxes (${cause})`), { cause: error })
+      })
       if ((await this.#keyringLockboxes(keyring)).missing > 0) {
         throw keyringError('MEMBER_KEYS_NOT_STORED', 'the host does not hold every lockbox of the keyring yet')
       }
