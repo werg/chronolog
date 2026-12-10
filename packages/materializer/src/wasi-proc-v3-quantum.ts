@@ -88,6 +88,13 @@ interface StoredOpenFd {
   readonly dataBase64: string
 }
 
+export interface ProcTtySpec {
+  readonly cols: number
+  readonly rows: number
+  readonly raw?: boolean
+  readonly blockingStdin?: boolean
+}
+
 interface StoredWasiHostState {
   readonly args: readonly string[]
   readonly env: Readonly<Record<string, string>>
@@ -102,6 +109,8 @@ interface StoredWasiHostState {
   readonly deletedPaths: readonly string[]
   readonly openFds?: readonly StoredOpenFd[]
   readonly nextFd?: number
+  readonly tty?: ProcTtySpec
+  readonly frame?: JsonValue | null
 }
 
 interface StoredMerkleCheckpoint {
@@ -123,12 +132,14 @@ interface StoredMerkleCheckpoint {
 
 export interface WasiProcV3QuantumOutput {
   readonly status: 'suspended' | 'exited'
-  readonly waitReason?: 'quantum' | 'input'
+  readonly waitReason?: 'quantum' | 'input' | 'stdin'
   readonly waitTimeoutMs?: number | null
   readonly exitCode?: number
   readonly value?: JsonValue
   readonly stdout?: string
+  readonly stdoutDelta?: string
   readonly stderr?: string
+  readonly frame?: JsonValue | null
   readonly commands?: readonly { readonly command: string; readonly arguments: Readonly<Record<string, JsonValue>> }[]
   readonly checkpointRoot?: string
   readonly memoryRoot: string
@@ -321,12 +332,14 @@ function buildQuantumWasiHost(init: {
   readonly imports: WebAssembly.Imports
   readonly bindMemory: (mem: WebAssembly.Memory) => void
   readonly shouldYield: () => boolean
-  readonly waitReason: () => 'quantum' | 'input'
+  readonly waitReason: () => 'quantum' | 'input' | 'stdin'
   readonly waitTimeoutMs: () => number | null
   readonly snapshotState: () => StoredWasiHostState
   readonly stagedCommands: () => readonly { readonly command: string; readonly arguments: Readonly<Record<string, JsonValue>> }[]
   readonly stdoutText: () => string
+  readonly stdoutDeltaText: () => string
   readonly stderrText: () => string
+  readonly latestFrame: () => JsonValue | null
   readonly remainingInbox: () => number
 } {
   let memory: WebAssembly.Memory | null = null
@@ -349,7 +362,10 @@ function buildQuantumWasiHost(init: {
   const deleted = new Set<string>(init.state.deletedPaths)
   let lastOut: Uint8Array = new Uint8Array(0)
   let wantInputYield = false
+  let wantYieldReason: 'quantum' | 'input' | 'stdin' = 'quantum'
   let waitTimeout: number | null = null
+  let latestFrame: JsonValue | null = init.state.frame ?? null
+  const tty = init.state.tty
 
   const fds = new Map<number, { kind: 'preopen' | 'file'; path: string; data: Uint8Array; offset: number; writable: boolean; append: boolean; dirty: boolean }>([
     [3, { kind: 'preopen', path: '/', data: new Uint8Array(0), offset: 0, writable: true, append: false, dirty: false }],
@@ -375,7 +391,10 @@ function buildQuantumWasiHost(init: {
     nextFd = init.state.nextFd
   }
 
-  const envList = Object.entries({ PWD: init.state.cwd, ...init.state.env })
+  const ttyEnv: Record<string, string> = tty !== undefined
+    ? { TERM: 'xterm-256color', COLUMNS: String(tty.cols), LINES: String(tty.rows) }
+    : {}
+  const envList = Object.entries({ PWD: init.state.cwd, ...ttyEnv, ...init.state.env })
     .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
     .map(([k, v]) => `${k}=${v}`)
   const argBytes = init.state.args.map(a => utf8(a))
@@ -505,6 +524,11 @@ function buildQuantumWasiHost(init: {
           }
         }
         view.setUint32(nreadPtr >>> 0, total, true)
+        if (total === 0 && tty !== undefined && tty.blockingStdin !== false) {
+          wantInputYield = true
+          wantYieldReason = 'stdin'
+          return 6 // WASI EAGAIN: Asyncify unwinds cleanly waiting for stdin delivery
+        }
         return 0
       }
       const entry = fds.get(fd)
@@ -662,8 +686,20 @@ function buildQuantumWasiHost(init: {
     await_input: (timeoutMs: number) => {
       if (inbox.length > 0 || stdinOff < stdinBuf.byteLength) return 1
       wantInputYield = true
+      wantYieldReason = 'input'
       waitTimeout = timeoutMs > 0 ? timeoutMs : null
       return 0
+    },
+    tty_size: () => (tty !== undefined ? (((tty.cols & 0xffff) << 16) | (tty.rows & 0xffff)) : 0),
+    present_frame: (ptr: number, len: number) => {
+      const n = len >>> 0
+      if (n === 0 || n > 256 * 1024) return -1
+      try {
+        latestFrame = JSON.parse(readStr(ptr, n)) as JsonValue
+        return n
+      } catch {
+        return -1
+      }
     },
   }
 
@@ -671,7 +707,7 @@ function buildQuantumWasiHost(init: {
     imports: { wasi_snapshot_preview1: wasi, chronolog_proc: chronologProc },
     bindMemory: (m) => { memory = m },
     shouldYield: () => wantInputYield,
-    waitReason: () => (wantInputYield ? 'input' : 'quantum'),
+    waitReason: () => (wantInputYield ? wantYieldReason : 'quantum'),
     waitTimeoutMs: () => waitTimeout,
     snapshotState: () => {
       const overlayFiles: Record<string, string> = {}
@@ -703,6 +739,8 @@ function buildQuantumWasiHost(init: {
         overlayFiles,
         deletedPaths: [...deleted].sort(),
         ...(openFds.length > 0 ? { openFds, nextFd } : {}),
+        ...(tty !== undefined ? { tty } : {}),
+        ...(latestFrame !== null ? { frame: latestFrame } : {}),
       }
     },
     stagedCommands: () => {
@@ -716,7 +754,9 @@ function buildQuantumWasiHost(init: {
       return cmds
     },
     stdoutText: () => decodeUtf8(concatBytes(...stdoutChunks)),
+    stdoutDeltaText: () => decodeUtf8(concatBytes(...stdoutChunks.slice(1))),
     stderrText: () => decodeUtf8(concatBytes(...stderrChunks)),
+    latestFrame: () => latestFrame,
     remainingInbox: () => inbox.length,
   }
 }
@@ -821,12 +861,22 @@ export async function executeWasiProcV3Quantum(options: {
         nextInbox.push(d)
       }
     }
+    const rawTty = quantum.tty
+    const nextTty: ProcTtySpec | undefined = (rawTty && typeof rawTty === 'object' && !Array.isArray(rawTty))
+      ? {
+          cols: Math.max(1, Math.min(512, Number((rawTty as { cols?: unknown }).cols) || 80)),
+          rows: Math.max(1, Math.min(256, Number((rawTty as { rows?: unknown }).rows) || 24)),
+          ...((rawTty as { raw?: unknown }).raw === true ? { raw: true } : {}),
+          ...((rawTty as { blockingStdin?: unknown }).blockingStdin === false ? { blockingStdin: false } : {}),
+        }
+      : baseState.tty
     wasiHost = buildQuantumWasiHost({
       state: {
         ...baseState,
         stdinBase64: bytesToBase64(concatBytes(...extraStdin)),
         stdinOffset: 0,
         inbox: nextInbox,
+        ...(nextTty !== undefined ? { tty: nextTty } : {}),
       },
       timeMs,
       intentId,
@@ -905,7 +955,9 @@ export async function executeWasiProcV3Quantum(options: {
       quantumFuelUsed: res.quantumFuelUsed,
       ...(wasiHost !== null ? {
         stdout: wasiHost.stdoutText(),
+        stdoutDelta: wasiHost.stdoutDeltaText(),
         stderr: wasiHost.stderrText(),
+        ...(wasiHost.latestFrame() !== null ? { frame: wasiHost.latestFrame() } : {}),
         remainingInbox: wasiHost.remainingInbox(),
       } : {}),
       usage,
@@ -927,7 +979,9 @@ export async function executeWasiProcV3Quantum(options: {
     quantumFuelUsed: res.quantumFuelUsed,
     ...(wasiHost !== null ? {
       stdout: wasiHost.stdoutText(),
+      stdoutDelta: wasiHost.stdoutDeltaText(),
       stderr: wasiHost.stderrText(),
+      ...(wasiHost.latestFrame() !== null ? { frame: wasiHost.latestFrame() } : {}),
       commands: wasiHost.stagedCommands(),
       remainingInbox: wasiHost.remainingInbox(),
     } : {}),
