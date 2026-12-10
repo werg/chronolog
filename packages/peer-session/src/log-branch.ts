@@ -1,0 +1,136 @@
+import type { CommandOutcomeRecord, FactAssumption } from '@chronolog/kernel'
+import type { DomainLogGenesis } from './log-session.js'
+import type { LogOperation, LogSimulation, LogSubmission } from './log-application.js'
+
+export type LogBranchUpdate = LogSubmission['updates'][number]
+export type LogBranchOutcome = LogSimulation['outcomes'][number]
+
+/** One submission accepted on a branch and not yet published back onto the parent log. */
+export interface LogBranchEntry {
+  readonly factId: string
+  readonly submission: Pick<LogSubmission, 'updates' | 'authorTimeMs' | 'assumes'>
+  readonly outcomes: readonly LogBranchOutcome[]
+}
+
+/** Result of submitting one command/update batch onto a branch. */
+export interface LogBranchSubmitResult {
+  readonly factId: string
+  readonly accepted: boolean
+  readonly outcomes: readonly LogBranchOutcome[]
+  readonly states: Readonly<Record<string, unknown>>
+}
+
+/** One entry that rejected when rebasing a local branch onto a newer parent log cut. */
+export interface LogBranchConflict {
+  readonly entry: LogBranchEntry
+  readonly outcomes: readonly LogBranchOutcome[]
+}
+
+/** Outcome of rebasing a local branch onto the parent log's current state. */
+export interface LogBranchRebaseResult {
+  readonly rebased: number
+  readonly conflicts: readonly LogBranchConflict[]
+}
+
+export interface LogBranchOptions {
+  /** Domain to branch (defaults to the log's default domain). */
+  readonly domain?: string
+  /**
+   * `false` (default): local in-memory branch over a clone of the real `DomainFoldEngine`
+   * (zero host writes, zero RTT; real bindings, derivations, `applyFrom`, and claim policy).
+   * `true`: shared branch backed by a child log on the host with O(1) CAS state sharing;
+   * other participants join via `app.joinBranch(branch.genesis)`.
+   */
+  readonly shared?: boolean
+  /**
+   * Automatically rebase a local branch when the parent log advances (default: `true`).
+   * Ignored for shared branches (which sync directly through their child log).
+   */
+  readonly follow?: boolean
+  /** Called whenever an automatic or manual rebase completes on a local branch. */
+  readonly onRebase?: (result: LogBranchRebaseResult) => void
+}
+
+/**
+ * A live branch over a log's real fold engine — local (in-memory) or shared (a child log
+ * participants join). Uses the log's real bindings, derivations (`chronolog:derive`), `applyFrom`,
+ * and claim policy; nothing touches the parent log until `publish()` promotes entries back.
+ */
+export interface LogBranch {
+  readonly domain: string
+  readonly shared: boolean
+  /** Present for shared branches: pass to `peerApp.joinBranch(branch.genesis)` to collaborate. */
+  readonly genesis?: DomainLogGenesis
+  /** Present for shared branches: the child log's ID. */
+  readonly logId?: string
+  /** Uncommitted accepted submissions currently held on this branch. */
+  readonly pending: readonly LogBranchEntry[]
+  /** Run an update batch on the branch using the real reducers, derivations, and `applyFrom`. */
+  submit(submission: Pick<LogSubmission, 'updates' | 'authorTimeMs' | 'assumes' | 'attest'>): Promise<LogBranchSubmitResult>
+  /** Convenience single-topic write on the branch (mirrors `app.write`). */
+  write(topic: string, command: string, input: unknown, options?: { readonly attest?: boolean; readonly authorTimeMs?: number }): Promise<LogBranchSubmitResult>
+  /** Query a topic against the branch's current state. */
+  query(topic: string, input: unknown): Promise<unknown>
+  /** Read a topic's raw folded state from the branch. */
+  topicState(topic: string): unknown
+  /** Preview a submission against the branch's current state without keeping its mutations. */
+  simulate(submission: Pick<LogSubmission, 'updates' | 'authorTimeMs' | 'assumes'>): Promise<LogSimulation>
+  /** Subscribe to branch state updates (local submits, rebases, or shared-branch syncs). */
+  subscribe(listener: () => void): () => void
+  /** Rebase a local branch onto the parent log's current state (or sync a shared branch). */
+  rebase(): Promise<LogBranchRebaseResult>
+  /**
+   * Cherry-pick pending entries back onto the parent log (all entries, or the given indices).
+   * Derivations already executed on a local branch reuse their cached answers when read sets hold.
+   */
+  publish(options?: { readonly indices?: readonly number[]; readonly attest?: boolean }): Promise<readonly LogOperation[]>
+  /** Unsubscribe and release branch resources. */
+  close(): Promise<void>
+}
+
+/** Low-level stateful local branch engine exposed by `LogSession.openBranch`. */
+export interface SessionBranchEngine {
+  readonly domain: string
+  topicState(topic: string): unknown
+  query(topic: string, input: unknown): Promise<unknown>
+  apply(
+    parts: readonly { readonly topic: string; readonly command: string; readonly input: unknown }[],
+    options?: { readonly authorTimeMs?: number; readonly assumes?: readonly FactAssumption[] },
+  ): Promise<{
+    readonly factId: string
+    readonly accepted: boolean
+    readonly outcomes: readonly CommandOutcomeRecord[]
+    readonly topicStates: Readonly<Record<string, unknown>>
+  }>
+  simulate(
+    parts: readonly { readonly topic: string; readonly command: string; readonly input: unknown }[],
+    options?: { readonly authorTimeMs?: number; readonly assumes?: readonly FactAssumption[] },
+  ): Promise<{
+    readonly factId: string
+    readonly outcomes: readonly CommandOutcomeRecord[]
+    readonly topicStates: Readonly<Record<string, unknown>>
+  }>
+  resetToParent(): Promise<void>
+}
+
+export function mapBranchOutcomes(
+  parts: readonly { readonly command: string }[],
+  outcomes: readonly CommandOutcomeRecord[],
+): readonly LogBranchOutcome[] {
+  return outcomes.map((o, i) => ({
+    topic: o.topic,
+    command: parts[i]?.command ?? null,
+    outcome: o.status === 'accepted' ? 'accepted' : 'rejected',
+    reason: o.status === 'accepted' ? null : (o.reason ?? o.status),
+    fuel: o.totalFuel,
+  }))
+}
+
+export function branchCommandOfUpdate(u: LogBranchUpdate): string {
+  if (u.command !== undefined) return u.command
+  if (u.input !== null && typeof u.input === 'object' && !Array.isArray(u.input)) {
+    const cmd = (u.input as Record<string, unknown>)['command']
+    if (typeof cmd === 'string') return cmd
+  }
+  return 'write'
+}

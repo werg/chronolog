@@ -158,6 +158,7 @@ import { LogSessionStore } from './log-session-store.js'
 import type { ReducerSandbox, WasmLinuxStepRunners } from '@chronolog/materializer'
 import type { DerivationClaimIndex, DerivationTable, DerivationAnswer, DerivationTableOptions, DerivePolicy } from '@chronolog/materializer/derivation-table'
 import { captureLogDeriveOptions } from './log-derive-options.js'
+import type { SessionBranchEngine } from './log-branch.js'
 import type * as DerivationTableModule from '@chronolog/materializer/derivation-table'
 
 /**
@@ -6504,6 +6505,8 @@ export class LogSession {
   readonly #overturnedDomains = new Set<string>()
   /** Executed answers an attesting session has yet to publish claims for (`publishAttestations`). */
   readonly #pendingAttestations = new Map<string, { readonly domain: string; readonly answer: DerivationAnswer }>()
+  /** Non-zero while folding an unpublished local branch (cache answers, never queue parent attestations). */
+  #suppressPendingAttestations = 0
   /** Each domain's derivation tables (one per granted binding). */
   readonly #derivationTables = new Map<string, Set<DerivationTable>>()
   /** What claims this session saw contradicted: disputes, equivocations, overturned answers. */
@@ -6581,7 +6584,7 @@ export class LogSession {
             this.#derivationAnswers.set(a.keys.execKey, a)
             // Queue executions even if a later part interrupts preflight. Publication deduplicates
             // against the signed fact once authoring completes.
-            if (derive?.attest === true && a.basis === 'executed') this.#pendingAttestations.set(JSON.stringify([binding.domain, a.keys.execKey]), { domain: binding.domain, answer: a })
+            if (derive?.attest === true && a.basis === 'executed' && this.#suppressPendingAttestations === 0) this.#pendingAttestations.set(JSON.stringify([binding.domain, a.keys.execKey]), { domain: binding.domain, answer: a })
           },
           onUse: (a, factId) => {
             const collector = this.#derivationUses.get(binding.domain)
@@ -9219,6 +9222,88 @@ export class LogSession {
           isSettled: false,
         })
         return { ...view(engine), factId: computeFactId(fact), outcomes }
+      },
+    }
+  }
+
+  /**
+   * Open a stateful local in-memory branch over `domain`'s real `DomainFoldEngine`.
+   * Runs real bindings, derivations (`chronolog:derive`), and `applyFrom` without mutating or
+   * publishing to the parent log, and can reset/rebase onto the parent log's latest state.
+   */
+  async openBranch(domain: string): Promise<SessionBranchEngine> {
+    const spec = this.#domainSpecs.get(domain)
+    if (!spec) throw new Error(`SESSION_UNKNOWN_DOMAIN:${domain}`)
+    const cloneParent = async (): Promise<DomainFoldEngine> => {
+      const live = this.#engines.get(domain)!
+      await this.#syncBindings(live, domain, Number.MAX_SAFE_INTEGER)
+      return live.clone()
+    }
+    let current = await cloneParent()
+    const buildFact = (
+      parts: readonly { readonly topic: string; readonly command: string; readonly input: unknown }[],
+      options: { readonly authorTimeMs?: number; readonly assumes?: readonly FactAssumption[] } = {},
+    ): { readonly fact: SignedFact; readonly nowMs: number } => {
+      if (parts.length === 0) throw new Error('BRANCH_EMPTY')
+      const nowMs = options.authorTimeMs ?? this.#now()
+      const epoch = spec.label === 'public' ? undefined : (this.getGroupKey(spec.label)?.epoch ?? 1)
+      const unsigned: UnsignedFact = {
+        v: 1,
+        author: this.identity.publicKey,
+        authorTime: nowMs,
+        target: { kind: 'log', logId: this.logId },
+        label: spec.label,
+        ...(epoch !== undefined ? { epoch } : {}),
+        parts: parts.map(p => ({ kind: 'command' as const, topic: p.topic, command: p.command, input: p.input })),
+        nonce: globalThis.crypto.getRandomValues(new Uint8Array(12)),
+        ...(options.assumes !== undefined && options.assumes.length > 0 ? { assumes: options.assumes } : {}),
+      }
+      const content = this.#declarations(unsigned)
+      return { fact: signFact(content.length > 0 ? { ...unsigned, content } : unsigned, this.identity.signingSeed), nowMs }
+    }
+    const snapshotStates = (engine: DomainFoldEngine): Record<string, unknown> => {
+      const states: Record<string, unknown> = {}
+      for (const t of engine.topics) states[t] = engine.getTopicState(t)
+      return states
+    }
+    const foldOn = async (
+      engine: DomainFoldEngine,
+      parts: readonly { readonly topic: string; readonly command: string; readonly input: unknown }[],
+      options?: { readonly authorTimeMs?: number; readonly assumes?: readonly FactAssumption[] },
+    ) => {
+      const { fact, nowMs } = buildFact(parts, options)
+      this.#suppressPendingAttestations++
+      try {
+        const { outcomes } = await this.#fold(engine, {
+          facts: [fact],
+          authorityPosition: Number.MAX_SAFE_INTEGER,
+          authority: this.#makeAuthorityOracle(Object.fromEntries(this.#latestForeignCut.entries())),
+          statementTimeMs: nowMs,
+          isSettled: false,
+        })
+        return { factId: computeFactId(fact), outcomes }
+      } finally {
+        this.#suppressPendingAttestations--
+      }
+    }
+    return {
+      domain,
+      topicState: topic => current.getTopicState(topic),
+      query: (topic, input) => this.#queryEngine(current, topic, input),
+      apply: async (parts, options) => {
+        const next = current.clone()
+        const { factId, outcomes } = await foldOn(next, parts, options)
+        const accepted = outcomes.length > 0 && outcomes.every(o => o.status === 'accepted')
+        if (accepted) current = next
+        return { factId, accepted, outcomes, topicStates: snapshotStates(current) }
+      },
+      simulate: async (parts, options) => {
+        const probe = current.clone()
+        const { factId, outcomes } = await foldOn(probe, parts, options)
+        return { factId, outcomes, topicStates: snapshotStates(probe) }
+      },
+      resetToParent: async () => {
+        current = await cloneParent()
       },
     }
   }

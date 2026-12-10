@@ -24,9 +24,6 @@ export type ExecutionProfileId =
  */
 export type MeteringPolicy = 'bytecode' | 'cooperative' | 'none'
 
-/** Persistence tier for a Chronolog topic or live channel. */
-export type PersistenceTier = 'persistent' | 'ephemeral-shared' | 'ephemeral-local'
-
 /** Optional non-consensus WebGPU capability metadata (strictly for ephemeral UIs and verified local Jets). */
 export interface WebGpuCapability {
   readonly available: boolean

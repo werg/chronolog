@@ -4,7 +4,7 @@ import { evaluateClaimFacts, signClaimFact } from '@chronolog/derivations'
 import { computeDerivationHash, type DerivationRecordV2 } from '@chronolog/kernel'
 import { QuickJsSandbox, runWasiProcess, STANDARD_MODULE_SOURCES } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
-import { createCloudflareDoAlarmScheduler, createWakeScheduler, type ChannelFrame } from './live-runtime.js'
+import { createCloudflareDoAlarmScheduler, createWakeScheduler } from './wake-scheduler.js'
 import { LogApplicationSession } from './log-application.js'
 import { createLog, createLogIdentity, LogService, LogSession } from './log-session.js'
 
@@ -190,14 +190,24 @@ describe('Phase 6: End-to-End WASI Vertical Slice (vfs + proc + SnapshotHandle +
     expect(procRun.exitCode).toBe(0)
     expect(procRun.stdout.byteLength).toBe(24)
 
-    // 4. Stream live ephemeral preview anchored to `snap.revision.stateRoot` via `createLiveRuntime`
-    const live = app.live()
-    const previewFrames: ChannelFrame[] = []
-    const previewChan = live.openChannel({ channelId: 'proc/1/preview', kind: 'preview', tier: 'ephemeral-shared', anchor: snap })
-    previewChan.onFrame(f => previewFrames.push(f))
-    await previewChan.send({ stage: 'computed', bytes: bytesToHex(procRun.stdout) })
-    expect(previewFrames).toHaveLength(1)
-    expect(previewFrames[0]!.anchorStateRoot).toBe(snap.revision.stateRoot)
+    // 4. Preview on an isolated local branch over the real fold engine (nothing touches the parent log)
+    const branch = await app.branch({ domain: 'os' })
+    const branchRes = await branch.submit({
+      updates: [{
+        topic: 'vfs',
+        input: {
+          command: 'writeFile',
+          arguments: {
+            path: '/work/output.bin',
+            base64: bytesToBase64(procRun.stdout),
+            basedOnReads: { '/work/input.txt': inputStat.pageRoot },
+          },
+        },
+      }],
+    })
+    expect(branchRes.accepted).toBe(true)
+    expect(await branch.query('vfs', { query: 'stat', arguments: { path: '/work/output.bin' } })).not.toBeNull()
+    expect(await app.query('vfs', { query: 'stat', arguments: { path: '/work/output.bin' } })).toBeNull()
 
     // 5. Spawn, yield DurableContinuation, schedule wake, and resume on a second runner with continuation fencing!
     const spawnSub = await app.submit({
@@ -252,17 +262,12 @@ describe('Phase 6: End-to-End WASI Vertical Slice (vfs + proc + SnapshotHandle +
     await app.sync()
     expect((await lateKill.finalized()).rejectionCode).toContain('proc:already_terminated')
 
-    // 6. Promote output to VFS guarded by `basedOnReads`; then prove late conflicting write fails `vfs:stale_read`!
-    const promoteFact = await previewChan.promote('vfs', {
-      command: 'writeFile',
-      arguments: {
-        path: '/work/output.bin',
-        base64: bytesToBase64(procRun.stdout),
-        basedOnReads: { '/work/input.txt': inputStat.pageRoot },
-      },
-    })
+    // 6. Promote branch output to parent VFS guarded by `basedOnReads`; then prove late conflicting write fails `vfs:stale_read`!
+    const [promoteOp] = await branch.publish()
+    await branch.close()
     await app.sync()
-    expect(app.session.isSettled('os', promoteFact.factId)).toBe(true)
+    expect((await promoteOp!.finalized()).outcome).toBe('accepted')
+    expect(app.session.isSettled('os', promoteOp!.id)).toBe(true)
 
     // Mutate `/work/input.txt` -> now an op based on `inputStat.pageRoot` MUST reject with `vfs:stale_read`!
     await app.submit({ updates: [{ topic: 'vfs', input: { command: 'writeFile', arguments: { path: '/work/input.txt', text: 'CONCURRENT_CHANGE' } } }] })

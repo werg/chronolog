@@ -10,7 +10,7 @@ import type { BuiltinRuntime } from '@chronolog/materializer/builtin-runtime'
 import { createBuiltinRuntime, sqliteProvider } from './builtin-providers.js'
 import { LogBuiltinHints } from './log-builtin-hints.js'
 import { captureLogDeriveOptions } from './log-derive-options.js'
-import { ContentAddressedStore, type BytesStore } from '@chronolog/records'
+import { ContentAddressedStore, MemoryBytesStore, type BytesStore } from '@chronolog/records'
 import type { CommandOutcomeRecord, FactAssumption, FoldInterruption } from '@chronolog/kernel'
 import { COMMAND_ID_RE, computeIntentId } from '@chronolog/kernel'
 import { bytesToHex, hexToBytes, utf8 } from '@chronolog/canonical'
@@ -23,9 +23,20 @@ import { normalizeVerifiedCasNode, type CasMirrorClient } from './cas-mirror.js'
 import { DEFAULT_HISTORY_RETENTION, MAX_WITHDRAW_FACTS, historyRetentionOf, type GuestWritesRegister, type HistoryRetention, defaultJoinRoleOf, displayNameKey, effectiveRole, validDisplayName, recoveryShareCount, groupAdmits, inviteAccountDigest, inviteIdOf, isProposable, proposalEndorsements, proposalIdOf, quorumApproverAccounts, signInviteRedeem, type DelegableRole, type DelegationGrant, type DelegationViewChanges, type QuorumConfig, type ProposalRegister, type GroupPolicy, type BranchPolicy, type AdmissionMode, type ApprovalScope, type AuthorityAssertion, type AuthorityRole, type InviteRegister, type JoinAttestation, type JoinRequest, type ReleaseFile, type ReleaseRegister } from './datalog-authority.js'
 import { createSessionEffects, type LogSessionEffects } from './effect-release.js'
 import { openLogSqlBranch, type LogSqlBranch } from './log-sql-branch.js'
+import {
+  branchCommandOfUpdate,
+  mapBranchOutcomes,
+  type LogBranch,
+  type LogBranchConflict,
+  type LogBranchEntry,
+  type LogBranchOptions,
+  type LogBranchOutcome,
+  type LogBranchRebaseResult,
+  type LogBranchSubmitResult,
+  type LogBranchUpdate,
+} from './log-branch.js'
 import { createGuardians, openRecoveryShare, rebuildRecoveryKeyring, recoveryMatchCode, sealRecoveryShare, type RecoveryGuardianSpec } from './log-recovery.js'
 import { createEffectDeliverySupervisor, deliverLogEffects, type EffectSink, type LogEffectDeliveryPass } from './effect-delivery.js'
-import { createLiveRuntime, type LiveRuntime, type LiveRuntimeOptions } from './live-runtime.js'
 import {
   LOG_CHANGED_SIGNAL,
   LogSession,
@@ -688,7 +699,7 @@ export class LogApplicationSession {
   readonly content: LogContent
   readonly #contentStore: ApplicationContent
   readonly #unpublished = new Set<string>()
-  #liveRuntime: LiveRuntime | null = null
+  readonly #openOptions: OpenLogApplicationOptions
   readonly #attests: boolean
 
   private constructor(
@@ -768,6 +779,7 @@ export class LogApplicationSession {
     this.genesis = options.genesis
     this.identity = options.identity
     this.cas = cas
+    this.#openOptions = options
     this.#sandbox = sandbox
     this.#intervalMs = options.syncIntervalMs ?? 2_000
     this.#writeTarget = options.writeTarget ?? 'log'
@@ -2862,21 +2874,315 @@ export class LogApplicationSession {
   }
 
   /**
-   * Built-in self-sovereign ephemeral runtime (`EphemeralTopicEngine` + typed `FramedChannel`s).
-   * Lazily initialized on first access and automatically closed when the session closes.
+   * Open a live branch over this log's real fold engine — local (in-memory, zero host RTT) or
+   * shared (a child log participants join via `joinBranch`). Runs the log's real bindings,
+   * derivations (`chronolog:derive`), `applyFrom`, and claim policy; nothing touches the parent
+   * log until `branch.publish()` promotes entries back.
    */
-  live(options?: LiveRuntimeOptions): LiveRuntime {
-    if (this.#liveRuntime === null) {
-      this.#liveRuntime = createLiveRuntime(this, options)
+  async branch(options: LogBranchOptions = {}): Promise<LogBranch> {
+    if (this.#closed) throw new Error('SESSION_CLOSED')
+    const domain = options.domain ?? this.genesis.domains.find(d => d.isDefaultDomain)?.domain ?? this.genesis.domains[0]!.domain
+    if (options.shared === true) {
+      const forked = await this.session.fork({
+        domain,
+        scope: { domain },
+        lifetime: 'ephemeral',
+        baseCut: 'settled',
+        following: options.follow === true ? { domain } : 'none',
+      })
+      if (forked.childGenesis === undefined) throw new Error('BRANCH_SHARED_REQUIRES_HOST')
+      const { sandbox: _parentSandbox, ...childOpts } = this.#openOptions
+      const child = await LogApplicationSession.open({
+        ...childOpts,
+        genesis: forked.childGenesis,
+        store: new MemoryBytesStore(),
+        cas: this.cas,
+        builtins: this.builtins,
+        syncIntervalMs: this.#openOptions.syncIntervalMs ?? 0,
+      })
+      await child.sync()
+      const bindings = this.session.authority?.latest().registers.bindings
+      if (bindings !== undefined) {
+        for (const b of bindings.values()) {
+          if (b.domain !== domain) continue
+          const state = forked.engine.getTopicState(b.topic)
+          const res = await child.session.bindTopic({
+            domain,
+            topic: b.topic,
+            module: b.module,
+            exportName: b.exportName,
+            imports: b.imports,
+            builtins: b.builtins,
+            initialState: state === undefined ? b.initialState : structuredClone(state),
+            ...(b.config !== undefined ? { config: b.config } : {}),
+          })
+          if (!res.ok) {
+            await child.close()
+            throw new Error(`BRANCH_BIND_FAILED:${b.topic}:${res.code}`)
+          }
+        }
+        await child.sync()
+      }
+      return this.#wrapSharedBranch(domain, child, forked.childGenesis)
     }
-    return this.#liveRuntime
+
+    const engine = await this.session.openBranch(domain)
+    const pending: LogBranchEntry[] = []
+    const listeners = new Set<() => void>()
+    let closed = false
+    const notify = (): void => {
+      for (const l of listeners) {
+        try { l() } catch { /* listener failure is its own */ }
+      }
+    }
+    const checkUpdates = (updates: readonly LogBranchUpdate[]): readonly { readonly topic: string; readonly command: string; readonly input: unknown }[] => {
+      if (updates.length === 0) throw new Error('SUBMIT_EMPTY')
+      for (const u of updates) {
+        if (this.session.domainOfTopic(u.topic) !== domain) throw new Error(`CROSS_DOMAIN_WRITE:${domain},${u.topic}`)
+      }
+      return updates.map(u => ({ topic: u.topic, command: branchCommandOfUpdate(u), input: u.input }))
+    }
+    const doRebase = async (): Promise<LogBranchRebaseResult> => {
+      if (closed) return { rebased: 0, conflicts: [] }
+      await engine.resetToParent()
+      const previous = pending.splice(0, pending.length)
+      const conflicts: LogBranchConflict[] = []
+      for (const entry of previous) {
+        const parts = checkUpdates(entry.submission.updates)
+        const res = await engine.apply(parts, {
+          ...(entry.submission.authorTimeMs !== undefined ? { authorTimeMs: entry.submission.authorTimeMs } : {}),
+          ...(entry.submission.assumes !== undefined ? { assumes: entry.submission.assumes } : {}),
+        })
+        const mapped = mapBranchOutcomes(parts, res.outcomes)
+        if (res.accepted) pending.push({ factId: res.factId, submission: entry.submission, outcomes: mapped })
+        else conflicts.push({ entry, outcomes: mapped })
+      }
+      const result: LogBranchRebaseResult = { rebased: pending.length, conflicts }
+      options.onRebase?.(result)
+      notify()
+      return result
+    }
+    let rebasing: Promise<unknown> = Promise.resolve()
+    const unsubParent = (options.follow ?? true)
+      ? this.onChange(() => {
+          if (closed) return
+          rebasing = rebasing.then(() => doRebase()).catch(() => undefined)
+        })
+      : () => {}
+
+    const branch: LogBranch = {
+      domain,
+      shared: false,
+      get pending() { return [...pending] },
+      submit: async (submission): Promise<LogBranchSubmitResult> => {
+        if (closed || this.#closed) throw new Error('BRANCH_CLOSED')
+        await rebasing
+        this.#checkAssumptions(domain, submission.assumes)
+        const parts = checkUpdates(submission.updates)
+        const res = await engine.apply(parts, {
+          ...(submission.authorTimeMs !== undefined ? { authorTimeMs: submission.authorTimeMs } : {}),
+          ...(submission.assumes !== undefined ? { assumes: submission.assumes } : {}),
+        })
+        const mapped = mapBranchOutcomes(parts, res.outcomes)
+        if (res.accepted) {
+          pending.push({
+            factId: res.factId,
+            submission: {
+              updates: submission.updates,
+              ...(submission.authorTimeMs !== undefined ? { authorTimeMs: submission.authorTimeMs } : {}),
+              ...(submission.assumes !== undefined ? { assumes: submission.assumes } : {}),
+            },
+            outcomes: mapped,
+          })
+          notify()
+        }
+        return { factId: res.factId, accepted: res.accepted, outcomes: mapped, states: res.topicStates }
+      },
+      write: (topic, command, input, writeOpts = {}) => branch.submit({
+        updates: [{ topic, command, input }],
+        ...(writeOpts.authorTimeMs !== undefined ? { authorTimeMs: writeOpts.authorTimeMs } : {}),
+      }),
+      query: async (topic, input) => {
+        if (closed || this.#closed) throw new Error('BRANCH_CLOSED')
+        await rebasing
+        return engine.query(topic, input)
+      },
+      topicState: topic => engine.topicState(topic),
+      simulate: async (submission): Promise<LogSimulation> => {
+        if (closed || this.#closed) throw new Error('BRANCH_CLOSED')
+        await rebasing
+        this.#checkAssumptions(domain, submission.assumes)
+        const parts = checkUpdates(submission.updates)
+        const res = await engine.simulate(parts, {
+          ...(submission.authorTimeMs !== undefined ? { authorTimeMs: submission.authorTimeMs } : {}),
+          ...(submission.assumes !== undefined ? { assumes: submission.assumes } : {}),
+        })
+        return { outcomes: mapBranchOutcomes(parts, res.outcomes), states: res.topicStates }
+      },
+      subscribe: listener => {
+        listeners.add(listener)
+        return () => { listeners.delete(listener) }
+      },
+      rebase: async () => {
+        if (closed || this.#closed) throw new Error('BRANCH_CLOSED')
+        await rebasing
+        return doRebase()
+      },
+      publish: async (pubOpts = {}) => {
+        if (closed || this.#closed) throw new Error('BRANCH_CLOSED')
+        await rebasing
+        const selected = pubOpts.indices !== undefined
+          ? pubOpts.indices.map(i => pending[i]).filter((e): e is LogBranchEntry => e !== undefined)
+          : [...pending]
+        const promoted = new Set<LogBranchEntry>(selected)
+        for (let i = pending.length - 1; i >= 0; i--) {
+          if (promoted.has(pending[i]!)) pending.splice(i, 1)
+        }
+        const ops: LogOperation[] = []
+        for (const entry of selected) {
+          const op = await this.submit({
+            ...entry.submission,
+            ...(pubOpts.attest !== undefined ? { attest: pubOpts.attest } : {}),
+          })
+          ops.push(op)
+        }
+        await rebasing
+        await doRebase()
+        return ops
+      },
+      close: async () => {
+        if (closed) return
+        closed = true
+        unsubParent()
+        listeners.clear()
+        pending.length = 0
+      },
+    }
+    return branch
+  }
+
+  /** Join an existing shared branch created by `app.branch({ shared: true })`. */
+  async joinBranch(genesis: DomainLogGenesis, options: { readonly domain?: string } = {}): Promise<LogBranch> {
+    if (this.#closed) throw new Error('SESSION_CLOSED')
+    const domain = options.domain ?? genesis.domains.find(d => d.isDefaultDomain)?.domain ?? genesis.domains[0]!.domain
+    const { sandbox: _parentSandbox, ...childOpts } = this.#openOptions
+    const child = await LogApplicationSession.open({
+      ...childOpts,
+      genesis,
+      store: new MemoryBytesStore(),
+      cas: this.cas,
+      builtins: this.builtins,
+      syncIntervalMs: this.#openOptions.syncIntervalMs ?? 0,
+    })
+    await child.sync()
+    return this.#wrapSharedBranch(domain, child, genesis)
+  }
+
+  #wrapSharedBranch(domain: string, child: LogApplicationSession, genesis: DomainLogGenesis): LogBranch {
+    const pending: LogBranchEntry[] = []
+    const listeners = new Set<() => void>()
+    let closed = false
+    const notify = (): void => {
+      for (const l of listeners) {
+        try { l() } catch { /* listener failure is its own */ }
+      }
+    }
+    const unsubChild = child.onChange(() => { if (!closed) notify() })
+    const snapshotStates = (): Record<string, unknown> => {
+      const states: Record<string, unknown> = {}
+      for (const t of child.session.getEngine(domain).topics) states[t] = child.topic(t)
+      return states
+    }
+    const branch: LogBranch = {
+      domain,
+      shared: true,
+      genesis,
+      logId: genesis.logId,
+      get pending() { return [...pending] },
+      submit: async (submission): Promise<LogBranchSubmitResult> => {
+        if (closed || this.#closed) throw new Error('BRANCH_CLOSED')
+        const op = await child.submit(submission)
+        await child.sync()
+        const fin = await op.finalized()
+        const parts = submission.updates.map(u => ({ topic: u.topic, command: branchCommandOfUpdate(u) }))
+        const settled = child.session.settledCommand(domain, op.id)
+        const outcomes: LogBranchOutcome[] = parts.map((p, i) => {
+          const sp = settled?.parts[i]
+          return {
+            topic: p.topic,
+            command: p.command,
+            outcome: sp?.outcome === 'accepted' || (sp === undefined && fin.outcome === 'accepted') ? 'accepted' : 'rejected',
+            reason: sp?.reason ?? fin.rejectionCode,
+            fuel: 0,
+          }
+        })
+        const accepted = fin.outcome === 'accepted'
+        if (accepted) {
+          pending.push({
+            factId: op.id,
+            submission: {
+              updates: submission.updates,
+              ...(submission.authorTimeMs !== undefined ? { authorTimeMs: submission.authorTimeMs } : {}),
+              ...(submission.assumes !== undefined ? { assumes: submission.assumes } : {}),
+            },
+            outcomes,
+          })
+        }
+        return { factId: op.id, accepted, outcomes, states: snapshotStates() }
+      },
+      write: (topic, command, input, writeOpts = {}) => branch.submit({
+        updates: [{ topic, command, input }],
+        ...(writeOpts.attest !== undefined ? { attest: writeOpts.attest } : {}),
+        ...(writeOpts.authorTimeMs !== undefined ? { authorTimeMs: writeOpts.authorTimeMs } : {}),
+      }),
+      query: (topic, input) => child.query(topic, input),
+      topicState: topic => child.topic(topic),
+      simulate: submission => child.simulate(submission),
+      subscribe: listener => {
+        listeners.add(listener)
+        return () => { listeners.delete(listener) }
+      },
+      rebase: async () => {
+        if (closed || this.#closed) throw new Error('BRANCH_CLOSED')
+        await child.sync()
+        notify()
+        return { rebased: 0, conflicts: [] }
+      },
+      publish: async (pubOpts = {}) => {
+        if (closed || this.#closed) throw new Error('BRANCH_CLOSED')
+        const selected = pubOpts.indices !== undefined
+          ? pubOpts.indices.map(i => pending[i]).filter((e): e is LogBranchEntry => e !== undefined)
+          : [...pending]
+        const ops: LogOperation[] = []
+        const promoted = new Set<LogBranchEntry>()
+        for (const entry of selected) {
+          const op = await this.submit({
+            ...entry.submission,
+            ...(pubOpts.attest !== undefined ? { attest: pubOpts.attest } : {}),
+          })
+          ops.push(op)
+          promoted.add(entry)
+        }
+        for (let i = pending.length - 1; i >= 0; i--) {
+          if (promoted.has(pending[i]!)) pending.splice(i, 1)
+        }
+        return ops
+      },
+      close: async () => {
+        if (closed) return
+        closed = true
+        unsubChild()
+        listeners.clear()
+        pending.length = 0
+        await child.close()
+      },
+    }
+    return branch
   }
 
   async close(): Promise<void> {
     if (this.#closed) return
     this.#closed = true
-    this.#liveRuntime?.close()
-    this.#liveRuntime = null
     this.#hints?.close()
     this.#lifetime.abort(new Error('SESSION_CLOSED'))
     this.#signalWatchStop?.abort()
