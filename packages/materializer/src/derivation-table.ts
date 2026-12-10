@@ -3,7 +3,7 @@ import { extractClaimAssertions } from '@chronolog/derivations'
 import { FoldInterruptedError, type SignedFact } from '@chronolog/kernel'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import { contentResourceHashes, type CasPartition, type ContentAddressedStore } from '@chronolog/records'
-import { deriveKeys, deriveRecord, type DeriveHost, type DeriveKeys, type DeriveRequest, type DeriveRefusal } from './derive-bridge.js'
+import { deriveKeys, deriveRecord, type DeriveHost, type DeriveKeys, type DeriveRequest, type DeriveRefusal, type DeriveView } from './derive-bridge.js'
 import { MACHINE_PROFILE, readMachineDescriptor, type MachineDescriptor } from './machine-derivation.js'
 import { DEFAULT_RUNTIME_MANIFEST } from '@chronolog/protocol'
 import type { ReducerInvocationInput, ReducerInvocationResult } from './quickjs-sandbox.js'
@@ -70,6 +70,10 @@ export interface DerivationAnswer {
   readonly basis: DerivationBasis
   /** For a claimed answer: the signers whose claim it took. */
   readonly claimers: readonly string[]
+  /** The run's read set itself (what `readsRoot` stores). */
+  readonly reads: JsonValue
+  /** For a descriptor that queries the log: the view it was learned in (`verifyClaimed` runs it there). */
+  readonly view?: DeriveView | undefined
 }
 
 export interface DerivationTableOptions {
@@ -119,6 +123,8 @@ export class DerivationTable implements DeriveHost {
   readonly #options: DerivationTableOptions
   readonly #descriptors = new Map<string, MachineDescriptor>()
   readonly #answers = new Map<string, DerivationAnswer>()
+  /** For a descriptor that queries the log: the views (by topics) each answer was checked valid in. */
+  readonly #validIn = new Map<string, WeakSet<object>>()
 
   constructor(options: DerivationTableOptions) {
     if (options.policy.mode !== 'execute' && !(Number.isSafeInteger(options.policy.threshold) && options.policy.threshold >= 1)) {
@@ -137,13 +143,20 @@ export class DerivationTable implements DeriveHost {
     return deriveKeys(request, { profile: d.profile, maxMemoryBytes: d.maxRamBytes, maxFuel: d.maxFuel })
   }
 
-  answer(request: DeriveRequest): { readonly output: JsonValue } | DeriveRefusal | undefined {
+  /**
+   * The output this replica knows for the request. For a descriptor that queries the log, only an
+   * answer checked valid in this view: the same request in another view (the log moved on, a fold
+   * of another order) is checked again (`resolve`) before it is used.
+   */
+  answer(request: DeriveRequest, view?: DeriveView): { readonly output: JsonValue } | DeriveRefusal | undefined {
     const refusal = this.#refusal(request)
     if (refusal !== null) return refusal
     const d = this.#descriptors.get(request.fn)
     if (d === undefined) return undefined
-    const a = this.#answers.get(this.#keys(request, d).execKey)
+    const execKey = this.#keys(request, d).execKey
+    const a = this.#answers.get(execKey)
     if (a === undefined) return undefined
+    if (d.queriesLog === true && !(view !== undefined && this.#validIn.get(execKey)?.has(view.topics) === true)) return undefined
     this.#options.onUse?.(a)
     return { output: a.output }
   }
@@ -170,16 +183,28 @@ export class DerivationTable implements DeriveHost {
     return d
   }
 
-  async resolve(request: DeriveRequest): Promise<void> {
+  async resolve(request: DeriveRequest, view?: DeriveView): Promise<void> {
     if (this.#refusal(request) !== null) return
     const d = await this.#descriptor(request.fn)
     const keys = this.#keys(request, d)
-    if (this.#answers.has(keys.execKey)) return
+    const known = this.#answers.get(keys.execKey)
+    if (known !== undefined) {
+      if (d.queriesLog !== true) return
+      if (view === undefined) throw new Error('DERIVE_VIEW_REQUIRED')
+      if (this.#validIn.get(keys.execKey)?.has(view.topics) === true) return
+      if (await this.#valid(d, request, known.reads, view)) {
+        this.#validIn.get(keys.execKey)!.add(view.topics)
+        return
+      }
+      // What it queried answers differently here: it is another run
+      this.#answers.delete(keys.execKey)
+      this.#validIn.delete(keys.execKey)
+    }
     const policy = this.#options.policy
     if (policy.mode !== 'execute') {
-      const taken = await this.#fromClaims(d, request, keys, policy)
+      const taken = await this.#fromClaims(d, request, keys, policy, view)
       if (taken !== null && taken !== 'disputed') {
-        this.#learn(taken)
+        this.#learn(taken, view)
         return
       }
       if (policy.mode === 'claims-only') {
@@ -189,18 +214,18 @@ export class DerivationTable implements DeriveHost {
         })
       }
     }
-    this.#learn(await this.#executed(d, request, keys))
+    this.#learn(await this.#executed(d, request, keys, view), view)
   }
 
-  async #executed(d: MachineDescriptor, request: DeriveRequest, keys: DeriveKeys): Promise<DerivationAnswer> {
-    const run = await this.#execute(d, request)
+  async #executed(d: MachineDescriptor, request: DeriveRequest, keys: DeriveKeys, view: DeriveView | undefined): Promise<DerivationAnswer> {
+    const run = await this.#execute(d, request, view)
     const partition = this.#options.partition ?? 'public'
     // Each node links the content it names (machine checkpoints, drive pages): a claim declares the
     // two roots, so whoever settles it holds, and every replica can fetch, all that its output names
     const store = (v: JsonValue) => this.#options.cas.put(utf8(canonicalJson(v)), contentResourceHashes([v]), partition)
     const outputRoot = `cas:sha256-${await store(run.output)}`
     const readsRoot = `cas:sha256-${await store(run.reads)}`
-    return { request, keys, output: run.output, outputRoot, readsRoot, basis: 'executed', claimers: [] }
+    return { request, keys, output: run.output, outputRoot, readsRoot, basis: 'executed', claimers: [], reads: run.reads, ...(d.queriesLog === true ? { view } : {}) }
   }
 
   /** Whether this replica runs derivations (every policy but `claims-only`). */
@@ -226,7 +251,7 @@ export class DerivationTable implements DeriveHost {
     for (const a of [...this.#answers.values()]) {
       if (a.basis !== 'claimed') continue
       const d = await this.#descriptor(a.request.fn)
-      const executed = await this.#executed(d, a.request, a.keys)
+      const executed = await this.#executed(d, a.request, a.keys, a.view)
       this.#answers.set(a.keys.execKey, executed)
       this.#options.onAnswer?.(executed)
       if (executed.outputRoot === a.outputRoot) {
@@ -244,7 +269,7 @@ export class DerivationTable implements DeriveHost {
    * The output eligible claims agree on for this context, or null (none reached the threshold, or
    * two did: a dispute, which is reported and executed instead of tie-broken).
    */
-  async #fromClaims(d: MachineDescriptor, request: DeriveRequest, keys: DeriveKeys, policy: ClaimPolicy): Promise<DerivationAnswer | 'disputed' | null> {
+  async #fromClaims(d: MachineDescriptor, request: DeriveRequest, keys: DeriveKeys, policy: ClaimPolicy, view: DeriveView | undefined): Promise<DerivationAnswer | 'disputed' | null> {
     // A replica that cannot run it must have what the claims name; one that can runs instead
     const strict = policy.mode === 'claims-only'
     // (read set, output) -> signers, from trusted signers that do not equivocate
@@ -273,18 +298,18 @@ export class DerivationTable implements DeriveHost {
       }
     }
     // Every read set valid for this context, each checked once
-    const qualifying: { outputRoot: string; readsRoot: string; signers: string[] }[] = []
+    const qualifying: { outputRoot: string; readsRoot: string; reads: JsonValue; signers: string[] }[] = []
     for (const readsRoot of [...byRun.keys()].sort()) {
       const byOut = byRun.get(readsRoot)!
       const enough = [...byOut.entries()].filter(([, signers]) => signers.size >= policy.threshold)
       if (enough.length === 0) continue
       const reads = await this.#readJson(readsRoot, strict)
-      if (reads === undefined || !(await this.#valid(d, request, reads))) continue
-      for (const [outputRoot, signers] of enough) qualifying.push({ outputRoot, readsRoot, signers: [...signers].sort() })
+      if (reads === undefined || !(await this.#valid(d, request, reads, view))) continue
+      for (const [outputRoot, signers] of enough) qualifying.push({ outputRoot, readsRoot, reads, signers: [...signers].sort() })
     }
     const outputs = new Set(qualifying.map(q => q.outputRoot))
     if (outputs.size > 1) {
-      this.#options.onDispute?.({ request, drvHash: keys.drvHash, outputs: qualifying })
+      this.#options.onDispute?.({ request, drvHash: keys.drvHash, outputs: qualifying.map(({ reads: _reads, ...q }) => q) })
       return 'disputed'
     }
     if (qualifying.length === 0) return null
@@ -296,11 +321,14 @@ export class DerivationTable implements DeriveHost {
       readsRoot: qualifying[0]!.readsRoot,
       basis: 'claimed',
       claimers: [...new Set(qualifying.flatMap(q => q.signers))].sort(),
+      reads: qualifying[0]!.reads,
+      ...(d.queriesLog === true ? { view } : {}),
     }
   }
 
-  #learn(a: DerivationAnswer): void {
+  #learn(a: DerivationAnswer, view: DeriveView | undefined): void {
     this.#answers.set(a.keys.execKey, a)
+    if (view !== undefined) this.#validIn.set(a.keys.execKey, new WeakSet([view.topics]))
     this.#options.onAnswer?.(a)
   }
 
@@ -329,11 +357,15 @@ export class DerivationTable implements DeriveHost {
    * Anything else it reaches for ends it `content:undeclared`, which `#execute` treats as a fault of
    * the run, never as its outcome: a replica that trusted a claim would otherwise fold differently.
    */
-  #invoke(d: MachineDescriptor, method: 'derive' | 'query', state: JsonValue, payload: JsonValue) {
+  #invoke(d: MachineDescriptor, method: 'derive' | 'query', state: JsonValue, payload: JsonValue, view: DeriveView | undefined) {
     const partition = this.#options.partition ?? 'public'
+    // A host that queries the log reads it as the asking reducer does: its topics, through their programs
+    const log = d.queriesLog === true ? view : undefined
+    if (d.queriesLog === true && log === undefined) throw new Error('DERIVE_VIEW_REQUIRED')
     return this.#options.sandbox.invoke({
-      contentReads: { declared: contentResourceHashes([state, payload, d.emulator, d.host.module, d.host.imports]) },
-      imports: { ...d.host.imports, [HOST_SPECIFIER]: d.host.module },
+      contentReads: { declared: contentResourceHashes([state, payload, d.emulator, d.host.module, d.host.imports, ...(log === undefined ? [] : [log.topics as JsonValue, log.imports as JsonValue])]) },
+      imports: { ...log?.imports, ...d.host.imports, [HOST_SPECIFIER]: d.host.module },
+      ...(log?.topicBindings === undefined ? {} : { topicBindings: log.topicBindings }),
       builtins: DEFAULT_RUNTIME_MANIFEST.builtins,
       // The host imports `chronolog:machine` whatever it is asked; only `derive` opens a machine
       machine: { emulators: [CAS_REF.exec(d.emulator)![1]!], maxRamBytes: d.maxRamBytes },
@@ -343,9 +375,10 @@ export class DerivationTable implements DeriveHost {
       logId: this.#options.logId ?? null,
       state,
       payload,
-      topics: {},
+      topics: log?.topics ?? {},
       executionState: null,
-      publicOnly: partition === 'public',
+      // The view is already what the asking reducer may read (its domain's readable topics)
+      publicOnly: log === undefined && partition === 'public',
       cas: this.#options.cas,
       casPartition: partition,
       readOnly: method === 'query',
@@ -355,9 +388,12 @@ export class DerivationTable implements DeriveHost {
     })
   }
 
-  /** Whether a run that read `reads` would read the same in this request's context: the descriptor's `valid` query decides. */
-  async #valid(d: MachineDescriptor, request: DeriveRequest, reads: JsonValue): Promise<boolean> {
-    const res = await this.#invoke(d, 'query', request.context, { query: 'valid', inputs: request.inputs, reads })
+  /**
+   * Whether a run that read `reads` would read the same in this request's context (and, for a
+   * descriptor that queries the log, in this view): the descriptor's `valid` query decides.
+   */
+  async #valid(d: MachineDescriptor, request: DeriveRequest, reads: JsonValue, view: DeriveView | undefined): Promise<boolean> {
+    const res = await this.#invoke(d, 'query', request.context, { query: 'valid', inputs: request.inputs, reads }, view)
     return res.ok && res.value === true
   }
 
@@ -366,8 +402,8 @@ export class DerivationTable implements DeriveHost {
    * the guest is an output too (it fails for everyone); it read nothing anyone can rely on, so its
    * read set is the whole context.
    */
-  async #execute(d: MachineDescriptor, request: DeriveRequest): Promise<{ output: JsonValue; reads: JsonValue }> {
-    const res = await this.#invoke(d, 'derive', null, { inputs: request.inputs, context: request.context, emulator: d.emulator })
+  async #execute(d: MachineDescriptor, request: DeriveRequest, view: DeriveView | undefined): Promise<{ output: JsonValue; reads: JsonValue }> {
+    const res = await this.#invoke(d, 'derive', null, { inputs: request.inputs, context: request.context, emulator: d.emulator }, view)
     if (!res.ok && (res.code === 'content:undeclared' || !(this.#options.isDeterministicCode?.(res.code) ?? false))) {
       // Not the run's outcome but this device's: the fold waits and tries again
       throw new FoldInterruptedError({ reason: 'host-fault', detail: `DERIVATION_RUN_FAILED:${res.code}${res.detail === undefined ? '' : `: ${res.detail}`}` })
