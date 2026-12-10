@@ -6,13 +6,13 @@ can ask for a finite frontier even when the guest is an endless service. No new
 operation is authored to make a pure successor exist, and a received claim never
 becomes a predecessor until this replica independently executes it.
 
-This is a reusable computation contract. It does not register a native Linux
-execution profile or turn experimental Wasm snapshots into accepted checkpoints.
-The descriptor must implement the continuation output ABI using an existing,
-qualified execution profile. The executable fixtures use an ordinary pinned
-QuickJS descriptor through the real derivation table and public CAS. Native
-Linux's compiler, complete state inventory, kernel boundary discipline and
-received-state admission remain separate qualification requirements.
+The chain requires a descriptor implementing the continuation output ABI below.
+The executable fixtures use a pinned QuickJS descriptor through the real
+derivation table and public CAS. The separate [experimental Linux step
+profile](DERIVATIONS.md) takes a single state reference and returns
+`{ derivationRef, resultRef }`. Using it in a chain would require an adapter
+that also binds the definition, predecessor, sequence and status. The
+application still decides which checkpoint can serve as an accepted seed.
 
 ## Exact input and time cuts
 

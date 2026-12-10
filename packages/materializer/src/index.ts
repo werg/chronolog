@@ -5,6 +5,11 @@ export * from './builtin-runtime.js'
 export * from './machine-bridge.js'
 export * from './machine-derivation.js'
 export {
+  WASM_LINUX_STEP_DESCRIPTOR_FORMAT, WASM_LINUX_STEP_PROFILE,
+  putWasmLinuxStepDescriptor, readWasmLinuxStepDescriptor, validateWasmLinuxStepDescriptor,
+  type WasmLinuxStepDescriptor, type WasmLinuxStepRunners,
+} from './wasm-linux-step-derivation.js'
+export {
   WASI_PROCESS_DESCRIPTOR_FORMAT, WASI_PROCESS_PROFILE,
   putWasiProcessDescriptor, readWasiProcessDescriptor, validateWasiProcessDescriptor,
   type WasiProcessDescriptor, type WasiProcessDerivationOutput,

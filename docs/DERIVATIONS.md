@@ -46,6 +46,16 @@ A `chronolog-drv/v2` node is canonical CBOR in the CAS:
 
 `evaluateDerivation()` runs a node deterministically (CAS to CAS) and memoizes `drvHash -> outputHash` only for complete recomputations. `derivationInputRefs(node)` and `derivationInput(node, name)` read public inputs.
 
+The opt-in `wasm-linux-step-experimental-v1` profile dispatches **only** an exact,
+own function key. It has no wildcard, legacy WASI alias or built-in executor. Its
+function is a content-addressed descriptor binding limits and a program manifest
+for the transformed kernel, userspace, boot images and adapter policy. The registered adapter must verify
+those pins, admit a bounded predecessor, and publish only a complete successor.
+A step proves the transition conditional on its input; verify ancestry back to
+an accepted seed separately. Existing pinned standard modules retain their old
+profile vocabulary. The revised builders and publications readers recognize the
+new descriptor; this does not turn it into a production guest ABI.
+
 External execution adapters register by profile and function: `runners[profile][fn]`, with an optional `'*'` fallback inside that profile. `createWasiCasRunner()` and `createWasiProcessRunner()` use this interface. The older `wasiRunners` option remains a compatibility alias only for `wasi-cas-v1`; it cannot execute a process descriptor. An explicitly supplied profile map replaces that alias, including when the map is empty. The direct evaluator needs a `sandbox` only for `quickjs-inline`. Sessions accept the same `runners` option, and `verificationRunners` supplies their default audit/verification registry. A registered runner implements the profile's pinned computation; registering a host callback does not prove its correctness.
 
 The current process runner accepts `wasi-proc-v2` only. Legacy v1 records remain
