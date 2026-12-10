@@ -95,7 +95,7 @@ function storageInventory(bytes: Uint8Array): {
   const name = (): string => {
     const length = u32(), begin = at; at += length
     if (at > end) return fail('memory-import')
-    return new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(begin, at))
+    return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes.subarray(begin, at))
   }
   const memories: { import: Import; minimum: number; maximum: number; shared: boolean }[] = []
   const dataSegments: { bytes: number; passive: boolean }[] = []

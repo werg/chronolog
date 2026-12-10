@@ -56,6 +56,17 @@ describe('bounded public content retrieval', () => {
       modules: { cas: partial, sandbox: new QuickJsSandbox() } })
     expect(await legacy.fetchContent([source.root])).toBe(2)
     expect(await partial.getRaw(source.left, 'public')).toEqual(source.encoded.get(source.left))
+    const controller = new AbortController()
+    const get = partial.get.bind(partial)
+    const reads = vi.spyOn(partial, 'get').mockImplementationOnce(async (...args) => {
+      const node = await get(...args)
+      controller.abort(new Error('prefetch cancelled'))
+      return node
+    })
+    try {
+      await expect(legacy.fetchContent([source.root], undefined, { signal: controller.signal })).rejects.toThrow('prefetch cancelled')
+      expect(reads).toHaveBeenCalledTimes(1)
+    } finally { reads.mockRestore() }
     // Cached data consumes the same closure budget as a cold transfer.
     await expect(reader.fetchContent([source.root], limits({ maxBytes: source.bytes - 1 })))
       .rejects.toThrow('CONTENT_FETCH_LIMIT_EXCEEDED:bytes')

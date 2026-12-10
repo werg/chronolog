@@ -177,7 +177,10 @@ policy explicitly. The helper does not add another acceptance journal or trust
 policy that competes with the log.
 
 For every next step, `DerivationTable.verifyRequest` resolves and independently
-executes only the requested answer. This matters when a table contains many
+executes only the requested answer. On a `claims-only` replica this method
+returns `undefined`, even for a qualifying claim. Both advancing and verifying
+a candidate leave the frontier unchanged. On executing replicas, targeted
+verification matters when a table contains many
 unrelated provisional claims: a one-step view cannot accidentally verify all of
 them. A dishonest claim is replaced by the executed result and the normal
 overturn callback fires. The continuation wrapper then checks the exact

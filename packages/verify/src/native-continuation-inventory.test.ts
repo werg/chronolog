@@ -60,6 +60,14 @@ it('enumerates every engine state surface and names explicit reconstruction obli
   expect((guest.exports.run as () => number)()).toBe(5)
 })
 
+it('preserves a leading U+FEFF in both memory import names', () => {
+  const program = prepare(`(module (import "\\ef\\bb\\bfenv" "\\ef\\bb\\bfmemory" (memory 1 1 shared))
+    (func (export "run") (result i32) (i32.load (i32.const 0))))`)
+  const expected = { module: '\uFEFFenv', name: '\uFEFFmemory' }
+  expect(program.reconstructionInventory.memories[0]!.import).toEqual(expected)
+  expect(WebAssembly.Module.imports(new WebAssembly.Module(program.bytes))).toContainEqual({ ...expected, kind: 'memory' })
+})
+
 it('does not present passive data as serialized state or certify arbitrary constructor normalization', () => {
   const program = prepare(`(module (import "env" "memory" (memory 1 1 shared))
     (data $segment "not yet dropped")

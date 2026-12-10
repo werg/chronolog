@@ -80,6 +80,26 @@ describe('finite continuation prefixes through the existing derivation table', (
     } finally { env.dispose() }
   })
 
+  it('keeps an ordinary machine claim provisional on a claims-only reader', async () => {
+    const env = await continuationFixture()
+    try {
+      const producer = env.createTable(), chain = await env.open(producer.table)
+      const request = continuationRequest(env.definition, chain.frontier)
+      const target = await chain.advance({ target: 1, maxTransitions: 1 })
+      const { outputRoot, readsRoot } = producer.table.known(request)!
+      const signerHex = 'c'.repeat(64)
+      const { table, counts } = env.createTable({ mode: 'claims-only', trustedSigners: new Set([signerHex]), threshold: 1 },
+        () => [{ signerHex, outputRoot, readsRoot, factId: 'd'.repeat(64) }])
+      await table.resolve(request)
+      const reader = await env.open(table), before = reader.frontier
+      await expect(reader.advance({ target: 1, maxTransitions: 1 })).rejects.toThrow('VERIFICATION_REQUIRED')
+      await expect(reader.verifyCandidate(target.ref, 1)).rejects.toThrow('VERIFICATION_REQUIRED')
+      expect(reader.frontier).toEqual(before)
+      expect(table.known(request)?.basis).toBe('claimed')
+      expect(counts.runs).toBe(0)
+    } finally { env.dispose() }
+  })
+
   it('verifies a complete received tail and rejects a forged interior without moving its accepted frontier', async () => {
     const env = await continuationFixture()
     try {
@@ -87,12 +107,18 @@ describe('finite continuation prefixes through the existing derivation table', (
       const { table, counts } = env.createTable(), cold = await env.open(table)
       expect(await cold.verifyCandidate(target.ref, 3)).toEqual(producer.frontier)
       expect(counts.runs).toBe(3)
-      const node = await env.cas.get(target.ref.slice(11), 'public')
-      const honest = JSON.parse(new TextDecoder().decode(node!.bytes)) as Record<string, JsonValue>
-      const forged = { ...honest, stateRef: env.stateRef }
-      const badRef = await env.put(forged)
-      const verifier = await env.open(), before = verifier.frontier
+      const readStep = async (ref: string) => {
+        const node = await env.cas.get(ref.slice(11), 'public')
+        return JSON.parse(new TextDecoder().decode(node!.bytes)) as Record<string, JsonValue> & { predecessor: string }
+      }
+      const head = await readStep(target.ref)
+      const interior = await readStep(head.predecessor)
+      const forged = await env.put({ ...interior, stateRef: env.stateRef })
+      const badRef = await env.put({ ...head, predecessor: forged })
+      const checking = env.createTable()
+      const verifier = await env.open(checking.table), before = verifier.frontier
       await expect(verifier.verifyCandidate(badRef, 3)).rejects.toThrow('CANDIDATE_MISMATCH')
+      expect(checking.counts.runs).toBe(2)
       expect(verifier.frontier).toEqual(before)
       await expect(verifier.verifyCandidate(target.ref, 2)).rejects.toThrow('TAIL_LIMIT')
       expect(verifier.frontier).toEqual(before)

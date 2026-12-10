@@ -189,6 +189,47 @@ function readValType(r: WasmReader, policy: InstrumentationPolicy): number {
   return t
 }
 
+/**
+ * Inspect the exact function imports of a process, even without bytecode
+ * metering. Module.imports() exposes names and kinds but omits the types.
+ * Only the type and import sections are needed. Check each occurrence since
+ * two imports of a single name can reference different type indices.
+ */
+export function visitWasmFunctionImports(bytes: Uint8Array, visit: (
+  module: string, name: string, params: Uint8Array, results: Uint8Array,
+) => void): void {
+  const top = new WasmReader(bytes)
+  top.skip(8)
+  const types: { params: Uint8Array; results: Uint8Array }[] = []
+  while (!top.done) {
+    const id = top.byte()
+    if (id > 2) return
+    const size = top.u32(), start = top.pos
+    top.skip(size)
+    if (id === 0) continue
+    const section = new WasmReader(bytes.subarray(start, top.pos))
+    const count = section.u32()
+    const vector = (): Uint8Array => {
+      const length = section.u32(), first = section.pos
+      for (let i = 0; i < length; i++) readValType(section, PRODUCTION_ADMISSION)
+      return section.bytes.subarray(first, section.pos)
+    }
+    for (let i = 0; i < count; i++) {
+      if (id === 1) {
+        if (section.byte() !== 0x60) throw new WasmModuleRejectedError('non_func_type')
+        types.push({ params: vector(), results: vector() })
+      } else {
+        const module = section.name(), name = section.name()
+        if (section.byte() !== 0) throw new WasmModuleRejectedError('non_func_import')
+        const type = types[section.u32()]
+        if (!type) throw new WasmModuleRejectedError('type_index')
+        visit(module, name, type.params, type.results)
+      }
+    }
+    if (!section.done) throw new WasmModuleRejectedError('section_size')
+  }
+}
+
 function readLimits(r: WasmReader, kind: 'memory' | 'table', policy: InstrumentationPolicy): {
   readonly min: number; readonly max: number | null; readonly shared: boolean
 } {

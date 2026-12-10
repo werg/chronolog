@@ -25,7 +25,7 @@ export default {
     const stops = [];
     for (const n of p.steps) {
       if (p.swallow) { try { stops.push(m.step(n)); } catch (e) { stops.push({ kind: 'caught' }); } }
-      else stops.push(m.step(n));
+      else stops.push(m.step(n, p.advance ?? 0));
     }
     const roots = m.checkpoint();
     m.close();
@@ -35,13 +35,14 @@ export default {
 `
 
 async function setup() {
-  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+  const store = new MemoryBytesStore()
+  const cas = new ContentAddressedStore({ store })
   const emulator = await cas.put(EMULATOR, [], 'public')
   const ram = new MerklePageFile({ dbRoot: null, cas, partition: 'public', pageSize: 65536, onMissingCas: missing })
   ram.writeFrom(0, COUNTER_PROGRAM)
   const ramRoot = ram.commit()
   const modRef = `cas:sha256-${await cas.put(utf8(MODULE), [], 'public')}`
-  return { cas, ramRoot, modRef, emulator }
+  return { cas, ramRoot, modRef, emulator, store }
 }
 
 function invocation(env: Awaited<ReturnType<typeof setup>>, state: unknown, steps: number[], extra: Partial<ReducerInvocationInput> = {}): ReducerInvocationInput {
@@ -72,6 +73,40 @@ function invocation(env: Awaited<ReturnType<typeof setup>>, state: unknown, step
 type MachineState = { snapshot: string; ramRoot: string; stops: { kind: string; cycles: number }[] }
 
 describe('chronolog:machine', () => {
+  it('reproduces the exact checkpoint and meter after a cold RAM fault in the pinned legacy reactor', async () => {
+    const env = await setup()
+    const image = new MerklePageFile({ dbRoot: env.ramRoot, cas: env.cas, partition: 'public', pageSize: 65536, onMissingCas: missing })
+    image.writeFrom(12, new Uint8Array(new Uint32Array([
+      0x00010397, // auipc x7, 16
+      0xff43b403, // ld x8, -12(x7): touch the second page only after x5 was stored
+      0xff1ff06f, // jal x0, -16
+    ]).buffer))
+    const data = new Uint8Array(65536)
+    data[0] = 42
+    image.writeFrom(65536, data)
+    env.ramRoot = image.commit()
+    await env.cas.looseSettled
+    const cold = new ContentAddressedStore({ store: env.store })
+    const page = await env.cas.put(data, [], 'public')
+    const preload = async (hash: string): Promise<void> => {
+      if (hash === page) return
+      const node = await cold.get(hash, 'public')
+      await Promise.all(node!.links.map(preload))
+    }
+    await Promise.all([env.ramRoot, env.emulator, env.modRef.slice('cas:sha256-'.length)].map(preload))
+    expect(cold.getSync(page, 'public')).toBeNull()
+    const sandbox = new QuickJsSandbox()
+    try {
+      const base = invocation(env, null, [1_000, 2_000])
+      const request = { ...base, payload: { ...base.payload as object, advance: 37 } }
+      const warm = await sandbox.invoke(request)
+      expect(warm.ok).toBe(true)
+      const restored = await sandbox.invoke({ ...request, cas: cold })
+      expect(cold.getSync(page, 'public')).not.toBeNull()
+      expect(restored).toEqual(warm)
+    } finally { sandbox.dispose() }
+  })
+
   it('steps a pinned emulator; a checkpoint resumes exactly where an unbroken run would be', async () => {
     const env = await setup()
     const sandbox = new QuickJsSandbox()

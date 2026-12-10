@@ -382,6 +382,9 @@ export class DerivationTable implements DeriveHost {
     if (this.#refusal(request) !== null) return undefined
     request = this.#capture(request)
     await this.#resolve(request, view)
+    // Preserve the profile's refusal when resolving. A qualifying claim
+    // cannot authorize execution on a claims-only replica either.
+    if (!this.executes) return undefined
     const answer = this.known(request)
     if (answer?.basis === 'claimed') await this.#verifyAnswer(answer)
     return this.known(request)

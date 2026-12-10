@@ -20,6 +20,7 @@ import {
 import type { WasiDerivationRunner } from './derivation.js'
 import { WasiProcessRejectedError } from './wasi-process-errors.js'
 import { HostFaultError } from './sandbox-errors.js'
+import { visitWasmFunctionImports } from './wasm-instrumentation.js'
 import {
   ALLOWED_PAGES_IMPORTS,
   FuelMeter,
@@ -481,7 +482,9 @@ export interface WasiProcessOptions {
   /**
    * Canonical source hash used for `JetRegistry` lookup. Verified against `wasmBytes` when
    * provided, and computed from them if omitted. A static host must bind an opaque
-   * `precompiledModule` to its source hash itself.
+   * `precompiledModule` to its source hash itself and validate its import ABI
+   * with `compileWasiProcessModule` at build time. Supply source bytes as well
+   * to repeat that signature check on a static host without compiling again.
    */
   readonly programHash?: string
   /** Semantic invocation identity (independent of signatures/evidence); seeds deterministic `random_get`. */
@@ -562,9 +565,50 @@ export interface WasiProcessResult {
 const DEFAULT_WASI_MAX_MEMORY_BYTES = 128 * 1024 * 1024
 const DEFAULT_WASI_MAX_FUEL = 10_000_000
 
+// The ABI is the guest's Wasm type, including parameters ignored by a host
+// implementation. Every function returns one i32 except proc_exit (void).
+const I32 = 0x7f, I64 = 0x7e
+const WASI_PARAMS: Readonly<Record<string, readonly number[]>> = {
+  args_sizes_get: [I32, I32], args_get: [I32, I32],
+  environ_sizes_get: [I32, I32], environ_get: [I32, I32],
+  clock_time_get: [I32, I64, I32], clock_res_get: [I32, I32],
+  random_get: [I32, I32], proc_exit: [I32],
+  fd_prestat_get: [I32, I32], fd_prestat_dir_name: [I32, I32, I32],
+  path_open: [I32, I32, I32, I32, I32, I64, I64, I32, I32],
+  fd_read: [I32, I32, I32, I32], fd_write: [I32, I32, I32, I32],
+  fd_seek: [I32, I64, I32, I32], fd_tell: [I32, I32],
+  fd_fdstat_get: [I32, I32], fd_filestat_get: [I32, I32],
+  path_filestat_get: [I32, I32, I32, I32, I32],
+  path_unlink_file: [I32, I32, I32], fd_close: [I32],
+  fd_pread: [I32, I32, I32, I64, I32], fd_pwrite: [I32, I32, I32, I64, I32],
+  fd_filestat_set_size: [I32, I64], fd_readdir: [I32, I32, I32, I64, I32],
+  path_rename: [I32, I32, I32, I32, I32, I32],
+  path_remove_directory: [I32, I32, I32], path_create_directory: [I32, I32, I32],
+  fd_advise: [I32, I64, I64, I32], fd_sync: [I32], fd_datasync: [I32],
+  poll_oneoff: [I32, I32, I32, I32],
+}
+const PAGE_PARAMS: Readonly<Record<string, readonly number[]>> = {
+  open: [I32, I32], size: [I32], read: [I32, I32, I32, I32], write: [I32, I32, I32, I32],
+  truncate: [I32, I32], commit: [I32, I32], close: [I32],
+}
+
+function checkProcessSignatures(bytes: Uint8Array): void {
+  visitWasmFunctionImports(bytes, (module, name, params, results) => {
+    const table = module === 'wasi_snapshot_preview1' ? WASI_PARAMS : module === PAGES_IMPORT_MODULE ? PAGE_PARAMS : null
+    if (!table || !Object.hasOwn(table, name)) {
+      throw new WasiProcessRejectedError('wasi:module_rejected', `WASI_DISALLOWED_HOST_IMPORT:${module}.${name}`)
+    }
+    const expected = table[name]!
+    const resultOK = name === 'proc_exit' ? results.length === 0 : results.length === 1 && results[0] === I32
+    if (!resultOK || params.length !== expected.length || params.some((type, i) => type !== expected[i])) {
+      throw new WasiProcessRejectedError('wasi:module_rejected', `WASI_IMPORT_SIGNATURE:${module}.${name}`)
+    }
+  })
+}
+
 function checkProcessImports(mod: WebAssembly.Module, imports?: WebAssembly.Imports): void {
   for (const imp of WebAssembly.Module.imports(mod)) {
-    const okWasi = imp.module === 'wasi_snapshot_preview1'
+    const okWasi = imp.module === 'wasi_snapshot_preview1' && Object.hasOwn(WASI_PARAMS, imp.name)
     const okPages = imp.module === PAGES_IMPORT_MODULE && ALLOWED_PAGES_IMPORTS.has(imp.name)
     // JS may resolve inherited properties as imports. Admit only functions
     // implemented by this profile and let genuine linker faults interrupt the fold.
@@ -586,8 +630,12 @@ export async function compileWasiProcessModule(
   const metering = validateMeteringPolicy(options.metering ?? 'bytecode', options.sovereign ?? true)
   const compileBytes = metering === 'bytecode'
     ? instrumentWasmModule(wasmBytes, { allowWasiImports: true, allowPagesImports: true, memoryMaxBytes: options.maxMemoryBytes ?? DEFAULT_WASI_MAX_MEMORY_BYTES }).bytes
-    : wasmBytes
-  const mod = await WebAssembly.compile(compileBytes.slice())
+    : new Uint8Array(wasmBytes)
+  if (metering !== 'bytecode' && !WebAssembly.validate(compileBytes)) {
+    throw new WasiProcessRejectedError('wasi:module_rejected', 'WASI_INVALID_MODULE')
+  }
+  checkProcessSignatures(compileBytes)
+  const mod = await WebAssembly.compile(compileBytes)
   checkProcessImports(mod)
   return mod
 }
@@ -636,6 +684,7 @@ export async function runWasiProcess(options: WasiProcessOptions): Promise<WasiP
     if (wasmBytes === undefined) throw new Error('WASI_PROC_MODULE_MISSING')
     mod = await compileWasiProcessModule(wasmBytes, { metering, sovereign, maxMemoryBytes })
   } else {
+    if (wasmBytes !== undefined) checkProcessSignatures(wasmBytes)
     if (metering === 'bytecode') {
       const exportNames = new Set(WebAssembly.Module.exports(mod).map(e => e.name))
       if (!exportNames.has(WASM_FUEL_GLOBAL_EXPORT) || !exportNames.has(WASM_DEPTH_GLOBAL_EXPORT)) {
@@ -694,15 +743,17 @@ export async function runWasiProcess(options: WasiProcessOptions): Promise<WasiP
       throw new WasiProcessRejectedError('wasi:trap', 'WASI_GUEST_MEMORY_RANGE_INVALID')
     }
   }
-  const prepareIovecs = (ptr: number, count: number): boolean => {
+  const prepareIovecs = (ptr: number, count: number, snapshot = false): DataView | null => {
     // Keep the existing local watchdog check even for EOF/empty-vector calls.
     charge('casBytes', 0)
     const bytes = count * 8
-    if (ptr < 0 || count < 0 || ptr > memU8().byteLength - bytes) return false
+    if (ptr < 0 || count < 0 || ptr > memU8().byteLength - bytes) return null
     reserveHost(bytes)
-    const view = memView()
-    for (let i = 0; i < count; i++) guestRange(view.getUint32(ptr + i * 8, true), view.getUint32(ptr + i * 8 + 4, true))
-    return true
+    // A read destination may overlap the next descriptor. Freeze exactly the
+    // already reserved table bytes before validating or writing any buffers.
+    const view = snapshot ? new DataView(memU8().slice(ptr, ptr + bytes).buffer) : new DataView(memU8().buffer, ptr, bytes)
+    for (let i = 0; i < count; i++) guestRange(view.getUint32(i * 8, true), view.getUint32(i * 8 + 4, true))
+    return view
   }
   const pathBytes = (ptr: number, length: number): Uint8Array => {
     guestRange(ptr, length)
@@ -844,12 +895,13 @@ export async function runWasiProcess(options: WasiProcessOptions): Promise<WasiP
       guestRange(nreadPtr, 4)
       const entry = fds.get(fd)
       if (entry === undefined || entry.kind === 'preopen') return ERRNO_BADF
-      if (!prepareIovecs(iovsPtr, iovsLen)) return ERRNO_INVAL
+      const iovs = prepareIovecs(iovsPtr, iovsLen, true)
+      if (iovs === null) return ERRNO_INVAL
       const dv = memView(); const u8 = memU8()
       let total = 0
       for (let i = 0; i < iovsLen; i++) {
-        const ptr = dv.getUint32(iovsPtr + i * 8, true)
-        const len = dv.getUint32(iovsPtr + i * 8 + 4, true)
+        const ptr = iovs.getUint32(i * 8, true)
+        const len = iovs.getUint32(i * 8 + 4, true)
         const data = dataOf(entry)
         const avail = Math.max(0, data.byteLength - entry.offset)
         const toRead = Math.min(len, avail)
@@ -983,14 +1035,15 @@ export async function runWasiProcess(options: WasiProcessOptions): Promise<WasiP
       if (offset < 0n || offset > BigInt(Number.MAX_SAFE_INTEGER)) return ERRNO_INVAL
       const entry = fds.get(fd)
       if (entry === undefined || entry.kind === 'preopen') return ERRNO_BADF
-      if (!prepareIovecs(iovsPtr, iovsLen)) return ERRNO_INVAL
+      const iovs = prepareIovecs(iovsPtr, iovsLen, true)
+      if (iovs === null) return ERRNO_INVAL
       const dv = memView(); const u8 = memU8()
       const data = dataOf(entry)
       let pos = Number(offset)
       let total = 0
       for (let i = 0; i < iovsLen; i++) {
-        const ptr = dv.getUint32(iovsPtr + i * 8, true)
-        const len = dv.getUint32(iovsPtr + i * 8 + 4, true)
+        const ptr = iovs.getUint32(i * 8, true)
+        const len = iovs.getUint32(i * 8 + 4, true)
         const avail = Math.max(0, data.byteLength - pos)
         const toRead = Math.min(len, avail)
         if (toRead > 0) {
@@ -1170,7 +1223,14 @@ export async function runWasiProcess(options: WasiProcessOptions): Promise<WasiP
 
   const imports = { wasi_snapshot_preview1: wasiImports, [PAGES_IMPORT_MODULE]: pagesImports }
   checkProcessImports(mod, imports)
-  const instance = await WebAssembly.instantiate(mod, imports)
+  let instance: WebAssembly.Instance
+  try {
+    instance = await WebAssembly.instantiate(mod, imports)
+  } catch (err) {
+    // Active segments can trap before _start. Linker and host errors remain retryable.
+    if (err instanceof WebAssembly.RuntimeError) throw new WasiProcessRejectedError('wasi:trap', err.message, { cause: err })
+    throw err
+  }
   const exp = instance.exports
   if (!(exp.memory instanceof WebAssembly.Memory)) throw new WasiProcessRejectedError('wasi:module_rejected', 'WASI_MEMORY_EXPORT_REQUIRED')
   if (exp.memory.buffer.byteLength > maxMemoryBytes) {

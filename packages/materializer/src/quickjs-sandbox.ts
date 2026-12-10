@@ -1848,7 +1848,7 @@ export class QuickJsSandbox {
       const own = (h: QuickJSHandle): QuickJSHandle => { owned.push(h); return h }
       try {
         const preludeFailure = (): ReducerInvocationResult => {
-          if (interruption !== null) throw interruption as Error
+          if (interruption !== null) throw interruption
           if (timedOut) throw new OperationalTimeoutError()
           if (memoryExceeded) return { ok: false, code: 'vm:limit', detail: 'out of memory' }
           if (fuel.exhausted) return { ok: false, code: 'vm:fuel_exhausted' }
@@ -2575,10 +2575,17 @@ export class QuickJsSandbox {
                 resume = null
               }
               const list = resume?.charges ?? []
-              const result = run(list, resume, index)
               log.pending = null
-              log.calls.push({ name, key, result, charges: list })
-              return result
+              try {
+                const result = run(list, resume, index)
+                log.calls.push({ name, key, result, charges: list })
+                return result
+              } catch (error) {
+                // Only a clean stop installs a pending call. A legacy reactor unwinds
+                // through Wasm and may already have mutated RAM and advanced its clock.
+                if (error instanceof MissingDependencyError && log.pending === null) log.reset()
+                throw error
+              }
             }
             /** A host call a missing node refused (it changed nothing): continue it in the next attempt. */
             const refused = (m: MachineInstance, outcome: MachineCallOutcome, pending: PendingMachineCall): void => {

@@ -7970,6 +7970,7 @@ export class LogSession {
     const seen = new Set<string>()
     let fetched = 0
     while (want.length > 0) {
+      progress?.signal?.throwIfAborted()
       const todo: string[] = []
       for (const h of want.splice(0, 4096)) {
         if (seen.has(h)) continue
@@ -7978,8 +7979,8 @@ export class LogSession {
         if (node === null) todo.push(h)
         else if (progress?.links !== false) for (const link of node.links) if (!seen.has(link)) want.push(link)
       }
-      if (todo.length === 0) continue
       progress?.signal?.throwIfAborted()
+      if (todo.length === 0) continue
       const got = await this.host.getContent(this.logId, todo, { encodings: ['deflate-raw'] })
       if (got.absent.length > 0) throw new Error(`CONTENT_MISSING:${got.absent[0]}`)
       // Compressed bodies inflate to the plain bytes `putManyVerified` checks, and links are read from those.

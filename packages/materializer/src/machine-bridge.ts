@@ -251,9 +251,8 @@ export class MachineInstance {
 
   /** After `pageMissing`, once the store holds the node: the rest of that step, `maxCycles` being what it had left. */
   resume(maxCycles: number): MachineStepResult {
-    const resume = this.#x.cm_resume
-    if (resume === undefined) throw new Error('MACHINE_NOT_RESUMABLE')
-    return this.#stop(resume(BigInt(maxCycles)))
+    if (this.#x.cm_resume === undefined) throw new Error('MACHINE_NOT_RESUMABLE')
+    return this.#stop(this.#x.cm_resume(BigInt(maxCycles)))
   }
 
   /** The error the missing node raised (a `MissingDependencyError` from `onMissingCas`), once. */

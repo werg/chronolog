@@ -4,6 +4,7 @@ import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import { ContentAddressedStore, MemoryBytesStore, contentResourceHashes, parseCasRef, putBlobDag, readBlobDag } from '@chronolog/records'
 import { DerivationTable, type DerivationClaim } from './derivation-table.js'
 import { createWasiProcessRunner } from './wasi-process-runner.js'
+import { compileWasiProcessModule, runWasiProcess } from './wasi-cas-runner.js'
 import { evaluateDerivation } from './derivation.js'
 import {
   WASI_PROCESS_DESCRIPTOR_FORMAT, WASI_PROCESS_PROFILE, putWasiProcessDescriptor,
@@ -109,6 +110,8 @@ describe('WASI processes inside the reducer derivation table', () => {
     const reader = make(honest, 'claims-only')
     await reader.resolve(request)
     expect(reader.known(request)?.outputRoot).toBe(expected.outputRoot)
+    expect(await reader.verifyRequest(request)).toBeUndefined()
+    expect(reader.known(request)?.basis).toBe('claimed')
     for (const malformed of [{ context: 'x'.repeat(70_000) }, { context: [context] }]) {
       const readsRoot = `cas:sha256-${await env.cas.put(utf8(JSON.stringify(malformed)), [], 'public')}`
       const claim = { ...honest, readsRoot }
@@ -127,7 +130,7 @@ describe('WASI processes inside the reducer derivation table', () => {
     const badOutput = `cas:sha256-${await env.cas.put(utf8('{"rejected":"forged"}'), [], 'public')}`
     const onAnswer = vi.fn(), onOverturn = vi.fn()
     const table = new DerivationTable({ cas: env.cas, sandbox, allowed: new Set([env.fn]),
-      policy: { mode: 'claims-only', trustedSigners: new Set([signer]), threshold: 1 }, onAnswer, onOverturn,
+      policy: { mode: 'trust', trustedSigners: new Set([signer]), threshold: 1 }, onAnswer, onOverturn,
       claims: hash => [{ runtime: WASI_PROCESS_PROFILE, signerHex: signer, outputRoot: badOutput,
         readsRoot: hash === first.keys.drvHash ? first.readsRoot : second.readsRoot, factId: 'f'.repeat(64) }],
     })
@@ -301,6 +304,36 @@ describe('WASI processes inside the reducer derivation table', () => {
       }
       expect(link).not.toHaveBeenCalled()
     } finally { link.mockRestore() }
+  })
+
+  it('refuses incorrect guest import signatures before compilation or instantiation', async () => {
+    const badResult = buildWasiImportCallWasm('args_sizes_get', [0, 4])
+    // The first type declares two i32 arguments. Returning i64 is valid Wasm
+    // but would coerce the host errno to a BigInt at the JS boundary.
+    expect(badResult[16]).toBe(0x7f)
+    badResult[16] = 0x7e
+    const precompiledModule = await WebAssembly.compile(badResult.slice())
+    const compile = vi.spyOn(WebAssembly, 'compile')
+    const link = vi.spyOn(WebAssembly, 'instantiate')
+    try {
+      for (const wasmBytes of [
+        badResult, buildWasiImportCallWasm('clock_time_get', [0, 0, 4]),
+        buildWasiImportCallWasm('proc_exit', [0]), buildWasiImportCallWasm('fd_sync', []),
+        buildWasiImportCallWasm('write', [1, 0n, 0, 0], { module: 'chronolog_pages' }),
+      ]) {
+        expect(WebAssembly.validate(wasmBytes.slice())).toBe(true)
+        const env = await setup(wasmBytes)
+        expect((await env.table.verifyRequest(env.request))?.output).toEqual({ rejected: 'wasi:module_rejected' })
+        for (const metering of ['cooperative', 'none'] as const) {
+          await expect(compileWasiProcessModule(wasmBytes, { metering, sovereign: false }))
+            .rejects.toMatchObject({ rejection: 'wasi:module_rejected' })
+        }
+      }
+      await expect(runWasiProcess({ wasmBytes: badResult, precompiledModule, metering: 'none', sovereign: false,
+        intentId: 'precompiled', authorTimestampMs: 0 })).rejects.toMatchObject({ rejection: 'wasi:module_rejected' })
+      expect(compile).not.toHaveBeenCalled()
+      expect(link).not.toHaveBeenCalled()
+    } finally { compile.mockRestore(); link.mockRestore() }
   })
 
   it('refuses malformed code and input graphs, but fetches missing graph children and preserves compiler faults', async () => {
