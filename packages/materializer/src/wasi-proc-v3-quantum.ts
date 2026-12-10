@@ -18,6 +18,8 @@ import {
   casRef,
   MerklePageFile,
   parseCasRef,
+  putBlobDag,
+  readBlobDag,
   sha1Hex,
   type CasPartition,
   type ContentAddressedStore,
@@ -131,7 +133,8 @@ export async function putWasmContinuationProgram(
   program: WasmContinuationProgram,
   partition: CasPartition = 'public',
 ): Promise<string> {
-  const moduleCasHash = await cas.put(program.bytes, [], partition)
+  const moduleBlob = await putBlobDag(cas, program.bytes, partition)
+  const moduleCasHash = moduleBlob.hash
   const manifest: StoredContinuationManifest = {
     format: WASM_CONTINUATION_CAS_FORMAT,
     transform: program.format,
@@ -163,13 +166,13 @@ async function readContinuationProgram(
     throw new Error('WASI_PROC_V3_CONTINUATION_PROGRAM_INVALID')
   }
   const moduleCasHash = parseCasRef(parsed.moduleRef)
-  const modNode = await cas.get(moduleCasHash, partition)
-  if (modNode === null) throw new MissingDependencyError(moduleCasHash, 'cas')
+  const modBytes = await readBlobDag(cas, moduleCasHash, partition)
+  if (modBytes === null) throw new MissingDependencyError(moduleCasHash, 'cas')
   return {
     format: parsed.transform!,
     sourceHash: parsed.sourceHash!,
     moduleHash: parsed.moduleHash!,
-    bytes: modNode.bytes,
+    bytes: modBytes,
     maxMemoryBytes: parsed.maxMemoryBytes!,
     stackMemoryBytes: parsed.stackMemoryBytes!,
     globals: parsed.globals!,

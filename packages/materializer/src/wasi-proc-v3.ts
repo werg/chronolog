@@ -11,6 +11,7 @@ import {
   inflateRawBounded,
   MerklePageFile,
   parseCasRef,
+  readBlobDagSync,
   sha1Hex,
   tryParseCasRef,
   type CasPartition,
@@ -247,6 +248,10 @@ function compileV3Module(wasmHash: string, bytes: Uint8Array, maxMemoryBytes: nu
   return mod
 }
 
+function isWasmMagic(bytes: Uint8Array): boolean {
+  return bytes.byteLength >= 4 && bytes[0] === 0x00 && bytes[1] === 0x61 && bytes[2] === 0x73 && bytes[3] === 0x6d
+}
+
 function resolveExecutableWasm(
   cas: ContentAddressedStore,
   refOrHash: string,
@@ -257,16 +262,19 @@ function resolveExecutableWasm(
   if (!HEX64_RE.test(hash)) throw new Error(`WASI_PROC_V3_INVALID_HASH:${refOrHash}`)
   const node = cas.getSyncView(hash, partition)
   if (node === null) return onMissing(hash)
-  if (node.bytes.byteLength >= 4 && node.bytes[0] === 0x00 && node.bytes[1] === 0x61 && node.bytes[2] === 0x73 && node.bytes[3] === 0x6d) {
+  if (isWasmMagic(node.bytes)) {
     return { wasmHash: hash, bytes: node.bytes }
+  }
+  const blobBytes = readBlobDagSync(cas, hash, partition, onMissing)
+  if (isWasmMagic(blobBytes)) {
+    return { wasmHash: hash, bytes: blobBytes }
   }
   const pkg = decodePackageNode(node.bytes)
   const entry = pkg.wasm?.entry ?? pkg.exports['.']
   if (entry === undefined || pkg.files[entry] === undefined) throw new Error('WASI_PROC_V3_PKG_ENTRY_MISSING')
   const entryHash = parseCasRef(pkg.files[entry])
-  const entryNode = cas.getSyncView(entryHash, partition)
-  if (entryNode === null) return onMissing(entryHash)
-  return { wasmHash: entryHash, bytes: entryNode.bytes }
+  const entryBytes = readBlobDagSync(cas, entryHash, partition, onMissing)
+  return { wasmHash: entryHash, bytes: entryBytes }
 }
 
 // --- Demand-paged VFS + /pkg + /tmp overlay ------------------------------------------------------
