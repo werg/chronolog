@@ -246,3 +246,18 @@ try {
 Omit the interval to follow service notices with a two-second polling fallback. Independent logs catch up concurrently. Each slot preserves the log's settlement order and runs its derivations, including commands submitted with `attest: 'deferred'`. The session publishes its own signed execution claims. Workers never sign a remote party's supplied answer. Configure readers with `derive.policy` and their chosen signer set and threshold. Only a reader that executes independently can detect a false quorum.
 
 Slots default to memory stores. Supply a dedicated store per slot to keep progress between runs. Automatic checkpoint publication is disabled. Checkpoint trust defaults to administrators and can be disabled explicitly with `checkpointTrust: 'none'`. Private domains remain unavailable because the execution output and reads are public.
+
+## Sharing pinned public builds
+
+Use `createPureBuildCache` from `@chronolog/peer-session/mirror` for a package or tree whose output root is already known independently, for example from a signed lock or a previous local build.
+
+```js
+const cache = createPureBuildCache({ mirror, trustedSigners: new Set(builderKeys), threshold: 2 })
+const pin = { pure: true, drvRef, outputRef, runtime: 'build/v1' }
+// Each builder publishes after reproducing this output.
+await cache.publish(buildCas, pin, builderPublicKeyHex, builderPrivateKey)
+// A different log with the same public derivation can restore the pinned output.
+if (!await cache.restore(consumerCas, pin)) await rebuildLocally()
+```
+
+Only the public output closure and signed build claim are published. The cache rejects salted inputs and private or missing output nodes before upload. Restore checks distinct ML-DSA signers, ignores conflicting signers, verifies all reachable node hashes and requires a complete closure within 16,384 nodes and 64 MiB. A failed transfer or missing quorum is a cache miss. These are artifact transfers. Deterministic folds retain their execution policy, and no remote answer is inserted into the verified execution memo.
