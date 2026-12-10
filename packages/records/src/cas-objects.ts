@@ -7,7 +7,7 @@ import {
   type CborValue,
   compareEntryKeys,
 } from '@chronolog/canonical'
-import { computeCasHash, type CasPartition, type ContentAddressedStore } from './cas.js'
+import { computeCasHash, type CasNode, type CasPartition, type ContentAddressedStore } from './cas.js'
 import { CasMissingNodeError } from './cas-map.js'
 import { derivationNodeShapeError, type DERIVATION_PROFILES } from './derivation-shape.js'
 
@@ -425,6 +425,89 @@ export async function readBlobDag(
   return out
 }
 
+function decodeCanonicalBlobBranch(node: CasNode): BlobTreeNode {
+  // A canonical 64-child node is under 5 KiB, even with safe-integer byte counts. Check
+  // before CBOR decoding so a false zero-byte claim cannot hide unbounded metadata work.
+  if (node.bytes.byteLength > 8192 || node.links.length === 0 || node.links.length > CAS_BLOB_FANOUT) {
+    throw new Error('CAS_BLOB_CANONICAL_INVALID')
+  }
+  const tree = tryDecodeBlobTreeNode(node.bytes, node.links)
+  if (tree === null || !Number.isSafeInteger(tree.bytes) || tree.bytes <= 0 ||
+      tree.children.length > CAS_BLOB_FANOUT || tree.children.some(child => !Number.isSafeInteger(child.bytes) || child.bytes <= 0)) {
+    throw new Error('CAS_BLOB_CANONICAL_INVALID')
+  }
+  const encoded = encodeBlobTreeNode(tree)
+  if (!equalBytes(node.bytes, encoded.bytes) || node.links.length !== encoded.links.length ||
+      node.links.some((link, index) => link !== encoded.links[index])) throw new Error('CAS_BLOB_CANONICAL_INVALID')
+  return tree
+}
+
+export interface BlobDagReader {
+  readonly byteLength: number
+  /** Copy up to target.byteLength bytes, returning zero at or beyond EOF. */
+  readInto(offset: number, target: Uint8Array): number
+}
+
+/**
+ * Open a raw leaf or canonical chronolog-blob/v1 for synchronous random access. File size
+ * comes from the root. Only intersecting paths are fetched, and each visited branch must
+ * match the child sizes, fanout and explicit links of putBlobDag. Cache at most one decoded
+ * interior node per height, local to this reader and its partition. No leaf buffers escape.
+ */
+export function openBlobDagSync(
+  cas: ContentAddressedStore,
+  rootHash: string,
+  partition: CasPartition | 'any',
+  onMissing: (hash: string) => never,
+): BlobDagReader {
+  const load = (hash: string): CasNode => cas.getSyncView(hash, partition) ?? onMissing(hash)
+  const root = load(rootHash)
+  const tree = root.links.length === 0 ? null : decodeCanonicalBlobBranch(root)
+  const byteLength = tree?.bytes ?? root.bytes.byteLength
+  const depth = tree === null ? 0 : blobDagHeight(byteLength)
+  if (tree !== null && depth === 0) throw new Error('CAS_BLOB_CANONICAL_INVALID')
+  const cache: { readonly hash: string; readonly tree: BlobTreeNode }[] = []
+  if (tree !== null) cache[depth] = { hash: rootHash, tree }
+  function copy(hash: string, size: number, height: number, offset: number, target: Uint8Array): void {
+    if (height === 0) {
+      const leaf = depth === 0 ? root : load(hash)
+      if (leaf.links.length !== 0 || leaf.bytes.byteLength !== size) throw new Error('CAS_BLOB_CANONICAL_INVALID')
+      target.set(leaf.bytes.subarray(offset, offset + target.byteLength))
+      return
+    }
+    let entry = cache[height]
+    if (entry?.hash !== hash) {
+      entry = { hash, tree: decodeCanonicalBlobBranch(load(hash)) }
+      cache[height] = entry
+    }
+    const capacity = CAS_BLOB_CHUNK_BYTES * CAS_BLOB_FANOUT ** (height - 1)
+    const children = entry.tree.children
+    if (entry.tree.bytes !== size || children.length !== Math.ceil(size / capacity)) {
+      throw new Error('CAS_BLOB_CANONICAL_INVALID')
+    }
+    let written = 0
+    while (written < target.byteLength) {
+      const index = Math.floor((offset + written) / capacity)
+      const child = children[index]!
+      const start = index * capacity
+      if (child.bytes !== Math.min(capacity, size - start)) throw new Error('CAS_BLOB_CANONICAL_INVALID')
+      const pos = offset + written - start
+      const take = Math.min(child.bytes - pos, target.byteLength - written)
+      copy(child.hash, child.bytes, height - 1, pos, target.subarray(written, written + take))
+      written += take
+    }
+  }
+  return {
+    byteLength,
+    readInto(offset, target) {
+      if (!Number.isSafeInteger(offset) || offset < 0) throw new Error('CAS_BLOB_OFFSET_INVALID')
+      const take = Math.min(Math.max(0, byteLength - offset), target.byteLength)
+      if (take > 0) copy(rootHash, byteLength, depth, offset, target.subarray(0, take))
+      return take
+    },
+  }
+}
+
 /**
  * Strict reads have O(payload bytes) work even when a malicious DAG repeats an interior node.
  * Depth comes from the root's bounded byte length, never from attacker-chosen nesting. A raw
@@ -444,23 +527,7 @@ async function readCanonicalBlobDag(
     if (root.bytes.byteLength > maxBytes) throw new Error('CAS_BLOB_READ_LIMIT_EXCEEDED')
     return root.bytes
   }
-  const branch = (node: { readonly bytes: Uint8Array; readonly links: readonly string[] }): BlobTreeNode => {
-    // A canonical 64-child node is under 5 KiB, even with safe-integer byte counts. Check
-    // before CBOR decoding so a false zero-byte claim cannot hide unbounded metadata work.
-    if (node.bytes.byteLength > 8192 || node.links.length === 0 || node.links.length > CAS_BLOB_FANOUT) {
-      throw new Error('CAS_BLOB_CANONICAL_INVALID')
-    }
-    const tree = tryDecodeBlobTreeNode(node.bytes, node.links)
-    if (tree === null || !Number.isSafeInteger(tree.bytes) || tree.bytes <= 0 ||
-        tree.children.length > CAS_BLOB_FANOUT || tree.children.some(child => !Number.isSafeInteger(child.bytes) || child.bytes <= 0)) {
-      throw new Error('CAS_BLOB_CANONICAL_INVALID')
-    }
-    const encoded = encodeBlobTreeNode(tree)
-    if (!equalBytes(node.bytes, encoded.bytes) || node.links.length !== encoded.links.length ||
-        node.links.some((link, index) => link !== encoded.links[index])) throw new Error('CAS_BLOB_CANONICAL_INVALID')
-    return tree
-  }
-  const tree = branch(root)
+  const tree = decodeCanonicalBlobBranch(root)
   if (tree.bytes > maxBytes) throw new Error('CAS_BLOB_READ_LIMIT_EXCEEDED')
   const depth = blobDagHeight(tree.bytes)
   if (depth === 0) throw new Error('CAS_BLOB_CANONICAL_INVALID')
@@ -475,7 +542,7 @@ async function readCanonicalBlobDag(
       offset += expectedBytes
       return
     }
-    const current = loaded === root ? tree : branch(node)
+    const current = loaded === root ? tree : decodeCanonicalBlobBranch(node)
     const capacity = CAS_BLOB_CHUNK_BYTES * CAS_BLOB_FANOUT ** (height - 1)
     const childCount = Math.ceil(expectedBytes / capacity)
     if (current.bytes !== expectedBytes || current.children.length !== childCount) throw new Error('CAS_BLOB_CANONICAL_INVALID')
