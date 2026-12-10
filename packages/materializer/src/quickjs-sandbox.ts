@@ -69,11 +69,11 @@ import {
   WASM_BUILTIN_ID,
   WasmSandbox,
 } from './wasm-sandbox.js'
-import type { CostSchedule, UsageVector } from '@chronolog/kernel'
+import type { CostSchedule, UsageCounterKind, UsageVector } from '@chronolog/kernel'
 import { JsonBridge, VIEW_PRELUDE } from './vm-json-bridge.js'
 import { contentResourceHashes } from '@chronolog/records'
 import { meteredCasOf, PAGES_MODULE_SHIM, PROLLY_MODULE_SHIM, type CasNodeMeter } from './pages-bridge.js'
-import { MACHINE_BUILTIN_ID, MACHINE_CYCLES_PER_FUEL, MACHINE_MODULE_SHIM, MachineInstance, machineEmulatorModule, type MachineGrant } from './machine-bridge.js'
+import { MACHINE_BUILTIN_ID, MACHINE_CYCLES_PER_FUEL, MACHINE_MODULE_SHIM, MachineCallLog, MachineInstance, MachineReplayDivergedError, machineEmulatorModule, type MachineCallOutcome, type MachineCharge, type MachineGrant, type PendingMachineCall } from './machine-bridge.js'
 import { PROVIDED_BUILTINS, type BuiltinRuntime } from './builtin-runtime.js'
 import { DERIVE_MODULE_SHIM, DerivationPendingError, type DeriveHost, type DeriveRequest, type DeriveView } from './derive-bridge.js'
 import { jsonDigest } from './json-tree.js'
@@ -942,6 +942,8 @@ export class QuickJsSandbox {
   /** Content-addressed immutable cache: casHash -> parsed chronolog-pkg/v1 manifest or decoded UTF-8 JS source. */
   readonly #moduleCache = new Map<string, DecodedCasModule>()
   readonly #wasmSandbox = new WasmSandbox()
+  /** Each running top-level invocation's machine calls, across its attempts (`MachineCallLog`). */
+  readonly #machineLogs = new WeakMap<ReducerInvocationInput, MachineCallLog>()
   /** The invocation tree running now: where the guarded CAS reports a host fault (`#guardCas`). */
   #faultLatch: StackLatch | null = null
   readonly #faultSink = { fault: (err: HostFaultError): void => { if (this.#faultLatch !== null) this.#faultLatch.hostFault ??= err } }
@@ -1134,6 +1136,9 @@ export class QuickJsSandbox {
     perfCount(`vm.${input.method}`)
     this.#adoptReady()
     const release = input.cas.retainReads()
+    // Machine calls across the attempts: a missing node costs the reducer's JS again, never the guest's cycles
+    this.#machineLogs.set(input, new MachineCallLog())
+    let diverged = 0
     try {
       for (let repeats = 0; repeats < MAX_REPEAT_FAULTS;) {
         const fuel = this.#meterFor(input)
@@ -1197,6 +1202,7 @@ export class QuickJsSandbox {
             if (await this.#provide(err, input.logId ?? null).catch(() => false)) continue
             throw err
           }
+          if (err instanceof MachineReplayDivergedError && ++diverged <= 1) continue
           if (err instanceof DerivationPendingError && input.derive !== undefined) {
             // The derivation's output is not known yet: resolve it (a valid claim, or execution), then
             // run again. A resolution that leaves it unknown is a host fault, never a guest outcome.
@@ -1215,6 +1221,7 @@ export class QuickJsSandbox {
       if (fuel.stuck) throw new ReducerStuckError()
       return withUsage(input, result, fuel)
     } finally {
+      this.#machineLogs.delete(input)
       release()
     }
   }
@@ -1407,8 +1414,7 @@ export class QuickJsSandbox {
     let openPageFiles: Map<number, { readonly file: MerklePageFile; readonly readOnly: boolean }> | null = null
     let nextPageFileId = 1
     let openMachines: Map<number, MachineInstance> | null = null
-    let nextMachineId = 1
-    let interruption: MissingDependencyError | UnsupportedReducerRuntimeError | DerivationPendingError | null = null
+    let interruption: MissingDependencyError | UnsupportedReducerRuntimeError | DerivationPendingError | MachineReplayDivergedError | null = null
     /**
      * Every host bridge (`callHost`, `callMember`, `callView`, nested queries, the module loader and
      * normalizer, SQL's host functions) passes what it caught through here: a missing node, an
@@ -1417,7 +1423,7 @@ export class QuickJsSandbox {
      * cannot catch it.
      */
     const latchInterruption = (error: unknown): void => {
-      if (error instanceof MissingDependencyError || error instanceof UnsupportedReducerRuntimeError || error instanceof DerivationPendingError) interruption ??= error
+      if (error instanceof MissingDependencyError || error instanceof UnsupportedReducerRuntimeError || error instanceof DerivationPendingError || error instanceof MachineReplayDivergedError) interruption ??= error
       else {
         const fault = hostFaultOf(error)
         if (fault !== null) stack.hostFault ??= fault
@@ -2514,8 +2520,79 @@ export class QuickJsSandbox {
             registeredBuiltins |= 64
             const grant = input.machine
             if (grant === undefined) throw new Error('BUILTIN_NOT_ENABLED:chronolog:machine')
-            const machine = (idH: QuickJSHandle): MachineInstance => {
-              const m = openMachines?.get(ctx.getNumber(idH))
+            // The invocation's machine calls across its attempts (`MachineCallLog`): an attempt replays
+            // the calls an earlier one made and continues the one a missing node stopped
+            const log = this.#machineLogs.get(input) ?? new MachineCallLog()
+            let cursor = 0
+            /** Charges that are also written down, so a replay of the call charges exactly them. */
+            const charging = (list: MachineCharge[]) => ({
+              resource: (kind: UsageCounterKind, delta: number, units?: number): void => {
+                list.push([kind, delta, units ?? null])
+                if (units === undefined) fuel.chargeResource(kind, delta)
+                else fuel.chargeResource(kind, delta, units)
+              },
+              latch: (): void => {
+                list.push(['$latch', 0, null])
+                fuel.charge(fuel.remaining + 1)
+              },
+            })
+            type Charging = ReturnType<typeof charging>
+            const replayCharges = (list: readonly MachineCharge[]): void => {
+              for (const [kind, delta, units] of list) {
+                if (kind === '$latch') fuel.charge(fuel.remaining + 1)
+                else if (units === null) fuel.chargeResource(kind as UsageCounterKind, delta)
+                else fuel.chargeResource(kind as UsageCounterKind, delta, units)
+              }
+            }
+            const nodesOf = (c: Charging): CasNodeMeter => (kind, bytes) => {
+              c.resource(kind === 'read' ? 'pageReads' : 'pageWrites', 1, hostBytesFuel(bytes))
+            }
+            const bytesFee = (c: Charging, n: number): void => { c.resource('casBytes', n, hostBytesFuel(n)) }
+            /**
+             * One machine call: answered from the log when an earlier attempt finished it; continued
+             * (`resume` is its pending record, whose charges are replayed first) when a missing node
+             * stopped it; else run. `key` is what it was asked: a replay asking otherwise has diverged.
+             */
+            const logged = (name: string, key: string, run: (list: MachineCharge[], resume: PendingMachineCall | null, index: number) => unknown): unknown => {
+              const index = cursor++
+              const done = log.calls[index]
+              if (done !== undefined) {
+                if (done.name !== name || done.key !== key) {
+                  log.reset()
+                  throw new MachineReplayDivergedError(`${index}:${name}`)
+                }
+                replayCharges(done.charges)
+                return done.result
+              }
+              let resume = log.pending
+              if (resume !== null && resume.index === index) {
+                if (resume.name !== name || resume.key !== key) {
+                  log.reset()
+                  throw new MachineReplayDivergedError(`${index}:${name}`)
+                }
+                replayCharges(resume.charges)
+              } else {
+                resume = null
+              }
+              const list = resume?.charges ?? []
+              const result = run(list, resume, index)
+              log.pending = null
+              log.calls.push({ name, key, result, charges: list })
+              return result
+            }
+            /** A host call a missing node refused (it changed nothing): continue it in the next attempt. */
+            const refused = (m: MachineInstance, outcome: MachineCallOutcome, pending: PendingMachineCall): void => {
+              if (outcome === 'missing') {
+                log.pending = pending
+                throw m.takeMiss()
+              }
+              if (outcome === 'lost') {
+                log.reset()
+                throw m.takeMiss()
+              }
+            }
+            const machine = (id: number): MachineInstance => {
+              const m = openMachines?.get(id)
               if (m === undefined) throw new Error('MACHINE_HANDLE_CLOSED')
               return m
             }
@@ -2523,10 +2600,8 @@ export class QuickJsSandbox {
               const view = ctx.getArrayBuffer(h)
               try { return view.value.slice() } finally { view.dispose() }
             }
-            const bytesOut = (b: Uint8Array): QuickJSHandle => {
-              chargeBytes(b.byteLength)
-              return ctx.newArrayBuffer(b.byteOffset === 0 && b.byteLength === b.buffer.byteLength ? b.buffer : b.slice().buffer)
-            }
+            const bufferOf = (b: Uint8Array): QuickJSHandle =>
+              ctx.newArrayBuffer(b.byteOffset === 0 && b.byteLength === b.buffer.byteLength ? b.buffer : b.slice().buffer)
             const rootOrNull = (raw: unknown, what: string): string | null => {
               if (raw === null || raw === undefined) return null
               const hash = typeof raw === 'string' ? (tryParseCasRef(raw) ?? raw) : ''
@@ -2535,70 +2610,134 @@ export class QuickJsSandbox {
               return hash
             }
             bindFn('machineOpen', (optsH) => {
-              const opts = JSON.parse(exactString(optsH)) as { emulator?: unknown; snapshot?: unknown; ramRoot?: unknown; profile?: unknown; ramSize?: unknown }
+              const optsJson = exactString(optsH)
+              const opts = JSON.parse(optsJson) as { emulator?: unknown; snapshot?: unknown; ramRoot?: unknown; profile?: unknown; ramSize?: unknown }
               const emulator = rootOrNull(opts.emulator, 'EMULATOR')
               if (emulator === null || !grant.emulators.includes(emulator)) throw new Error('MACHINE_EMULATOR_NOT_GRANTED')
               const ramSize = opts.ramSize ?? 256 * 1024 * 1024
               if (typeof ramSize !== 'number' || !Number.isSafeInteger(ramSize) || ramSize <= 0 || ramSize > grant.maxRamBytes || ramSize % 65536 !== 0) throw new Error('MACHINE_RAM_SIZE_INVALID')
               const profile = opts.profile ?? 1
               if (profile !== 1 && profile !== 2 && profile !== 3) throw new Error('MACHINE_PROFILE_INVALID')
-              const module = machineEmulatorModule(metered.cas, emulator, h => tripMissing(h, 'cas'))
-              const m = metered.run(meterNodes, () => new MachineInstance({
-                cas: metered.cas,
-                partition: writePartition,
-                readPartitions: readPartition === 'public' ? ['public'] : [writePartition, 'public'],
-                module,
-                snapshotRoot: rootOrNull(opts.snapshot, 'SNAPSHOT'),
-                ramRoot: rootOrNull(opts.ramRoot, 'RAM_ROOT'),
-                profile,
-                ramSize,
-                onMissingCas: (h, parent) => tripMissing(h, 'cas', parent),
-              }))
-              const id = nextMachineId++
+              const snapshotRoot = rootOrNull(opts.snapshot, 'SNAPSHOT')
+              const ramRoot = rootOrNull(opts.ramRoot, 'RAM_ROOT')
+              // A machine that failed to open is opened afresh (its partial charges were never logged)
+              const id = logged('open', optsJson, (list) => {
+                const module = machineEmulatorModule(metered.cas, emulator, h => tripMissing(h, 'cas'))
+                const m = metered.run(nodesOf(charging(list)), () => new MachineInstance({
+                  cas: metered.cas,
+                  partition: writePartition,
+                  readPartitions: readPartition === 'public' ? ['public'] : [writePartition, 'public'],
+                  module,
+                  snapshotRoot,
+                  ramRoot,
+                  profile,
+                  ramSize,
+                  onMissingCas: (h, parent) => tripMissing(h, 'cas', parent),
+                }))
+                const opened = log.nextId++
+                log.live.set(opened, m)
+                return opened
+              }) as number
+              const m = log.live.get(id)
+              if (m === undefined) throw new Error('MACHINE_HANDLE_CLOSED')
               openMachines ??= new Map()
               openMachines.set(id, m)
               return ctx.newNumber(id)
             })
             bindFn('machineStep', (idH, maxH, advanceH) => {
-              const m = machine(idH)
+              const id = ctx.getNumber(idH)
               const requested = ctx.getNumber(maxH)
               const advance = ctx.getNumber(advanceH)
               if (!Number.isSafeInteger(requested) || requested < 0 || !Number.isSafeInteger(advance) || advance < 0) throw new Error('MACHINE_STEP_INVALID')
-              fuel.chargeResource('wasmOps', 0, HOST_CALL_FUEL)
-              // Never past what the remaining fuel affords: exhaustion lands on the same cycle everywhere
-              const weight = fuel.costSchedule?.weights.wasmOps
-              const affordable = weight !== undefined && weight > 0 ? Math.floor(fuel.remaining / weight) : fuel.remaining * MACHINE_CYCLES_PER_FUEL
-              const budget = Math.min(requested, affordable)
-              const before = m.cycles
-              const res = metered.run(meterNodes, () => m.step(budget, advance))
-              const ran = res.cycles - before
-              fuel.chargeResource('wasmOps', ran, Math.ceil(ran / MACHINE_CYCLES_PER_FUEL))
-              // Out of fuel before the step's own stop: latch the meter, so no reducer catch can resume
-              if (budget < requested && res.kind === 'cycles') fuel.charge(fuel.remaining + 1)
-              return ctx.newString(JSON.stringify(res))
+              const key = `${id}:${requested}:${advance}`
+              const out = logged('step', key, (list, resume, index) => {
+                const m = machine(id)
+                const c = charging(list)
+                let budget: number
+                let before: number
+                if (resume === null) {
+                  c.resource('wasmOps', 0, HOST_CALL_FUEL)
+                  // Never past what the remaining fuel affords: exhaustion lands on the same cycle everywhere
+                  const weight = fuel.costSchedule?.weights.wasmOps
+                  const affordable = weight !== undefined && weight > 0 ? Math.floor(fuel.remaining / weight) : fuel.remaining * MACHINE_CYCLES_PER_FUEL
+                  budget = Math.min(requested, affordable)
+                  before = m.cycles
+                } else {
+                  budget = resume.budget ?? 0
+                  before = resume.before ?? 0
+                }
+                // A step a missing node stopped continues with the cycles it had left: one step, as the guest sees it
+                const res = metered.run(nodesOf(c), () => (resume === null ? m.step(budget, advance) : m.resume(budget - (m.cycles - before))))
+                if (res.kind === 'pageMissing') refused(m, 'missing', { index, name: 'step', key, id, charges: list, budget, before })
+                if (res.kind === 'pageLost') refused(m, 'lost', { index, name: 'step', key, id, charges: list })
+                const ran = res.cycles - before
+                c.resource('wasmOps', ran, Math.ceil(ran / MACHINE_CYCLES_PER_FUEL))
+                // Out of fuel before the step's own stop: latch the meter, so no reducer catch can resume
+                if (budget < requested && res.kind === 'cycles') c.latch()
+                return JSON.stringify(res)
+              }) as string
+              return ctx.newString(out)
             })
-            bindFn('machineRead9p', (idH) => bytesOut(machine(idH).read9p()))
-            bindFn('machineComplete9p', (idH, bytesH) => {
+            bindFn('machineRead9p', (idH) => {
+              const id = ctx.getNumber(idH)
+              return bufferOf(logged('read9p', `${id}`, (list) => {
+                const b = machine(id).read9p()
+                bytesFee(charging(list), b.byteLength)
+                return b
+              }) as Uint8Array)
+            })
+            const pushBytes = (name: 'complete9p' | 'vsockPush', idH: QuickJSHandle, bytesH: QuickJSHandle): void => {
+              const id = ctx.getNumber(idH)
               const b = bytesArg(bytesH)
-              chargeBytes(b.byteLength)
-              metered.run(meterNodes, () => machine(idH).complete9p(b))
+              const key = `${id}:${b.byteLength}`
+              logged(name, key, (list, resume, index) => {
+                const c = charging(list)
+                if (resume === null) bytesFee(c, b.byteLength)
+                const m = machine(id)
+                const outcome = metered.run(nodesOf(c), () => (name === 'complete9p' ? m.complete9p(b) : m.vsockPush(b)))
+                refused(m, outcome, { index, name, key, id, charges: list })
+                return null
+              })
+            }
+            bindFn('machineComplete9p', (idH, bytesH) => { pushBytes('complete9p', idH, bytesH) })
+            bindFn('machineVsockPush', (idH, bytesH) => { pushBytes('vsockPush', idH, bytesH) })
+            bindFn('machineVsockDrain', (idH) => {
+              const id = ctx.getNumber(idH)
+              return bufferOf(logged('vsockDrain', `${id}`, (list) => {
+                const c = charging(list)
+                const b = metered.run(nodesOf(c), () => machine(id).vsockDrain())
+                bytesFee(c, b.byteLength)
+                return b
+              }) as Uint8Array)
             })
-            bindFn('machineVsockPush', (idH, bytesH) => {
-              const b = bytesArg(bytesH)
-              chargeBytes(b.byteLength)
-              metered.run(meterNodes, () => machine(idH).vsockPush(b))
+            bindFn('machineUart', (idH) => {
+              const id = ctx.getNumber(idH)
+              return bufferOf(logged('uart', `${id}`, (list) => {
+                const b = machine(id).uart()
+                bytesFee(charging(list), b.byteLength)
+                return b
+              }) as Uint8Array)
             })
-            bindFn('machineVsockDrain', (idH) => bytesOut(metered.run(meterNodes, () => machine(idH).vsockDrain())))
-            bindFn('machineUart', (idH) => bytesOut(machine(idH).uart()))
             bindFn('machineCheckpoint', (idH) => {
               if (input.readOnly) throw new Error('MACHINE_READ_ONLY')
-              const roots = metered.run(meterNodes, () => machine(idH).checkpoint())
+              const id = ctx.getNumber(idH)
+              const roots = logged('checkpoint', `${id}`, (list) => {
+                try {
+                  return metered.run(nodesOf(charging(list)), () => machine(id).checkpoint())
+                } catch (err) {
+                  // Stopped part way through its writes: the machine is not to be continued
+                  log.reset()
+                  throw err
+                }
+              }) as { readonly snapshot: string; readonly ramRoot: string }
               producedRoots.add(roots.snapshot)
               producedRoots.add(roots.ramRoot)
               return ctx.newString(JSON.stringify({ snapshot: casRef(roots.snapshot), ramRoot: casRef(roots.ramRoot) }))
             })
             bindFn('machineClose', (idH) => {
-              openMachines?.delete(ctx.getNumber(idH))
+              const id = ctx.getNumber(idH)
+              logged('close', `${id}`, () => null)
+              openMachines?.delete(id)
             })
           }
         }

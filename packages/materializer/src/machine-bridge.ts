@@ -78,7 +78,20 @@ export const MACHINE_BUILTIN_DESCRIPTOR = JSON.stringify({
 })
 export const MACHINE_BUILTIN_ID = `chronolog:machine@1:${bytesToHex(sha256Sync(utf8(MACHINE_BUILTIN_DESCRIPTOR)))}`
 
-const STOP_KINDS = ['cycles', 'wfi', 'virtio9p', 'halted', 'fatal', 'virtioMmio9p', 'virtioMmioVsock'] as const
+const STOP_KINDS = ['cycles', 'wfi', 'virtio9p', 'halted', 'fatal', 'virtioMmio9p', 'virtioMmioVsock', 'pageMissing', 'pageLost'] as const
+
+/**
+ * Resumable page faults (an emulator that exports `cm_resume`): `chronolog_pages.read` answers
+ * `PAGE_MISSING` for a node the store does not hold, instead of throwing through the emulator. The
+ * emulator then stops cleanly (`pageMissing`: the faulting instruction did not happen) or refuses
+ * the host call that needed it (nothing changed), so the host fetches the node and continues the
+ * same machine; `pageLost` (`-3` from a host call) means it could not stop cleanly and is unusable.
+ * None of this is visible to the guest: a step ends exactly where an uninterrupted one would.
+ */
+const PAGE_MISSING = -2
+
+/** A host call's outcome on a resumable machine: done, refused for a missing page (call it again), or the machine is unusable. */
+export type MachineCallOutcome = 'done' | 'missing' | 'lost'
 
 interface ReactorExports {
   readonly memory: WebAssembly.Memory
@@ -87,13 +100,14 @@ interface ReactorExports {
   cm_out_ptr(): number
   cm_init(ptr: number, len: number, profile: number, ramSize: bigint): number
   cm_step(maxCycles: bigint, advanceMtime: bigint): number
+  cm_resume?(maxCycles: bigint): number
   cm_stop_arg0(): bigint
   cm_stop_arg1(): bigint
   cm_cycles(): bigint
   cm_mtime(): bigint
   cm_9p_request(): number
   cm_9p_complete(ptr: number, len: number): number
-  cm_vsock_push(ptr: number, len: number): void
+  cm_vsock_push(ptr: number, len: number): number | undefined
   cm_vsock_drain(): number
   cm_uart_drain(): number
   cm_snapshot(): number
@@ -121,6 +135,8 @@ export interface MachineStepResult {
   readonly exitCode?: number
   readonly reqLen?: number
   readonly pendingTx?: number
+  /** `pageMissing` / `pageLost`: the RAM page index. Never seen by the guest. */
+  readonly page?: number
 }
 
 export interface MachineOpenOptions {
@@ -144,9 +160,15 @@ function toSafe(v: bigint, what: string): number {
 export class MachineInstance {
   readonly #x: ReactorExports
   readonly #options: MachineOpenOptions
+  /** The emulator stops for a missing page instead of failing (`cm_resume`). */
+  readonly resumable: boolean
+  /** The missing-node error the last refused read raised, for the host to throw once the call ends. */
+  #miss: unknown = null
+  #missing = false
 
   constructor(options: MachineOpenOptions) {
     this.#options = options
+    this.resumable = WebAssembly.Module.exports(options.module).some(e => e.name === 'cm_resume')
     const ram: { file: MerklePageFile | null } = { file: null }
     const mem = (): Uint8Array => new Uint8Array(this.#x.memory.buffer)
     const pages = {
@@ -158,7 +180,15 @@ export class MachineInstance {
       // RAM past the end of the image is zero (`readInto` zero-fills; a missing node throws)
       read: (_h: number, offset: number, ptr: number, len: number): number => {
         if (ram.file === null) return -1
-        ram.file.readInto(offset >>> 0, mem().subarray(ptr, ptr + len))
+        this.#missing = false
+        try {
+          ram.file.readInto(offset >>> 0, mem().subarray(ptr, ptr + len))
+        } catch (e) {
+          // A node the store lacks: the emulator stops cleanly; the host fetches it and continues
+          if (!this.resumable || !this.#missing) throw e
+          this.#miss = e
+          return PAGE_MISSING
+        }
         return len
       },
       write: (_h: number, offset: number, ptr: number, len: number): number => {
@@ -178,6 +208,7 @@ export class MachineInstance {
     this.#x = instance.exports as unknown as ReactorExports
     const snapshot = options.snapshotRoot === null ? new Uint8Array(0) : this.#readPageFile(options.snapshotRoot)
     const rc = this.#withInput(snapshot, (p, n) => this.#x.cm_init(p, n, options.profile, BigInt(options.ramSize)))
+    if (rc !== 0 && this.#miss !== null) throw this.takeMiss()
     if (rc !== 0) throw new Error(`MACHINE_RESTORE_FAILED:${rc}`)
   }
 
@@ -188,7 +219,10 @@ export class MachineInstance {
       partition: this.#options.partition,
       allowedReadPartitions: this.#options.readPartitions,
       pageSize: MACHINE_PAGE_SIZE,
-      onMissingCas: (hash, parent) => this.#options.onMissingCas(hash, parent),
+      onMissingCas: (hash, parent) => {
+        this.#missing = true
+        return this.#options.onMissingCas(hash, parent)
+      },
     })
   }
 
@@ -212,7 +246,24 @@ export class MachineInstance {
   get cycles(): number { return toSafe(this.#x.cm_cycles(), 'CYCLES') }
 
   step(maxCycles: number, advanceMtime: number): MachineStepResult {
-    const tag = this.#x.cm_step(BigInt(maxCycles), BigInt(advanceMtime))
+    return this.#stop(this.#x.cm_step(BigInt(maxCycles), BigInt(advanceMtime)))
+  }
+
+  /** After `pageMissing`, once the store holds the node: the rest of that step, `maxCycles` being what it had left. */
+  resume(maxCycles: number): MachineStepResult {
+    const resume = this.#x.cm_resume
+    if (resume === undefined) throw new Error('MACHINE_NOT_RESUMABLE')
+    return this.#stop(resume(BigInt(maxCycles)))
+  }
+
+  /** The error the missing node raised (a `MissingDependencyError` from `onMissingCas`), once. */
+  takeMiss(): unknown {
+    const miss = this.#miss ?? new Error('MACHINE_PAGE_LOST')
+    this.#miss = null
+    return miss
+  }
+
+  #stop(tag: number): MachineStepResult {
     const kind = STOP_KINDS[tag] ?? 'fatal'
     const a0 = this.#x.cm_stop_arg0()
     const a1 = this.#x.cm_stop_arg1()
@@ -224,14 +275,23 @@ export class MachineInstance {
       ...(kind === 'halted' ? { exitCode: Number(BigInt.asIntN(32, a0)) } : {}),
       ...(kind === 'virtioMmio9p' ? { reqLen: Number(a0) } : {}),
       ...(kind === 'virtioMmioVsock' ? { pendingTx: Number(a0) } : {}),
+      ...(kind === 'pageMissing' || kind === 'pageLost' ? { page: Number(a0) } : {}),
     }
   }
 
-  read9p(): Uint8Array { return this.#out(this.#x.cm_9p_request()) }
-  complete9p(bytes: Uint8Array): void {
-    if (this.#withInput(bytes, (p, n) => this.#x.cm_9p_complete(p, n)) !== 0) throw new Error('MACHINE_9P_NOT_PENDING')
+  #outcome(rc: number | undefined): MachineCallOutcome {
+    if (rc === -2) return 'missing'
+    if (rc === -3) return 'lost'
+    return 'done'
   }
-  vsockPush(bytes: Uint8Array): void { this.#withInput(bytes, (p, n) => this.#x.cm_vsock_push(p, n)) }
+
+  read9p(): Uint8Array { return this.#out(this.#x.cm_9p_request()) }
+  complete9p(bytes: Uint8Array): MachineCallOutcome {
+    const rc = this.#withInput(bytes, (p, n) => this.#x.cm_9p_complete(p, n))
+    if (rc === -1) throw new Error('MACHINE_9P_NOT_PENDING')
+    return this.#outcome(rc)
+  }
+  vsockPush(bytes: Uint8Array): MachineCallOutcome { return this.#outcome(this.#withInput(bytes, (p, n) => this.#x.cm_vsock_push(p, n))) }
   /** `[u32 len][packet]*` */
   vsockDrain(): Uint8Array { return this.#out(this.#x.cm_vsock_drain()) }
   uart(): Uint8Array { return this.#out(this.#x.cm_uart_drain()) }
@@ -245,5 +305,60 @@ export class MachineInstance {
     const root = this.#out(this.#x.cm_commit())
     if (root.byteLength !== 64) throw new Error('MACHINE_RAM_COMMIT_FAILED')
     return { snapshot, ramRoot: new TextDecoder().decode(root) }
+  }
+}
+
+/** One fuel charge a machine call made: `[resource, delta, unscheduled units]`, or `['$latch']` (exhaust the meter). */
+export type MachineCharge = readonly [resource: string, delta: number, units: number | null]
+
+/** A machine call that finished: replayed (its result, its charges) when the invocation runs again. */
+export interface LoggedMachineCall {
+  readonly name: string
+  /** What the call was asked (a replay that asks otherwise has diverged). */
+  readonly key: string
+  readonly result: unknown
+  readonly charges: readonly MachineCharge[]
+}
+
+/** A call a missing node stopped: what it charged so far, and what continuing it needs. */
+export interface PendingMachineCall {
+  readonly index: number
+  readonly name: string
+  readonly key: string
+  readonly id: number
+  readonly charges: MachineCharge[]
+  /** `step`: the cycles it may run in all, and the cycle count it started at. */
+  readonly budget?: number
+  readonly before?: number
+}
+
+/**
+ * The machine calls of one top-level invocation, across the attempts its missing nodes cost
+ * (`QuickJsSandbox.#invokeTop`). An attempt runs the reducer again from the start; every machine
+ * call it repeats is answered from here, with the same charges, and the open machines stay live. The
+ * call a missing node stopped continues where it stopped (`MachineInstance.resume`, or the refused
+ * host call again), so an attempt costs the reducer's own JS, never the guest's cycles again. The
+ * result, the charges in their order and the meter at every call are the uninterrupted run's.
+ */
+export class MachineCallLog {
+  calls: LoggedMachineCall[] = []
+  readonly live = new Map<number, MachineInstance>()
+  pending: PendingMachineCall | null = null
+  nextId = 1
+
+  /** Forget everything: the next attempt runs every call afresh (a machine that could not stop cleanly). */
+  reset(): void {
+    this.calls = []
+    this.live.clear()
+    this.pending = null
+    this.nextId = 1
+  }
+}
+
+/** A replay that asked a different machine call than the attempt before: the log is reset; run again. */
+export class MachineReplayDivergedError extends Error {
+  constructor(detail: string) {
+    super(`MACHINE_REPLAY_DIVERGED:${detail}`)
+    this.name = 'MachineReplayDivergedError'
   }
 }
