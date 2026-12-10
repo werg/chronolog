@@ -141,6 +141,15 @@ function descriptorLimits(d: DerivationDescriptor) {
   return { profile: d.profile, maxMemoryBytes: d.profile === MACHINE_PROFILE ? d.maxRamBytes : d.maxMemoryBytes, maxFuel: d.maxFuel }
 }
 
+function queryPrograms(view: DeriveView): string {
+  // Maps are rebuilt for each invocation. Key just the programs, never the (large) topic states.
+  return JSON.stringify([view.imports, view.topicBindings])
+}
+
+function claimKey(keys: DeriveKeys, readsRoot: string, outputRoot: string): string {
+  return `${keys.execKey}:${readsRoot}:${outputRoot}`
+}
+
 const CAS_REF = /^cas:sha256-([0-9a-f]{64})$/u
 const HOST_SPECIFIER = 'chronolog/machine-host'
 // A request context is bounded independently. Its recorded read-set adds exactly one
@@ -158,11 +167,15 @@ export class DerivationTable implements DeriveHost {
   readonly #linuxStepRunners: WasmLinuxStepRunners
   readonly #descriptors = new Map<string, DerivationDescriptor>()
   #wasiProcessRunner: ReturnType<typeof createWasiProcessDescriptorRunner> | undefined
-  readonly #validIn = new Map<string, WeakSet<object>>()
   readonly #answers = new Map<string, DerivationAnswer>()
   readonly #continuationRunners = new Map<string, ContinuationRunner>()
   readonly #pendingContinuations = new Map<string, Promise<void>>()
   readonly #executedSteps = new Set<string>()
+  /** Query answers are valid for a topics snapshot and the programs answering its queries. */
+  readonly #validIn = new Map<string, WeakMap<object, string>>()
+  /** A newer view may displace a claim that already contributed to a provisional fold. */
+  readonly #displaced = new Set<DerivationAnswer>()
+  readonly #disproved = new Set<string>()
 
   constructor(options: DerivationTableOptions) {
     if (options.policy.mode !== 'execute' && !(Number.isSafeInteger(options.policy.threshold) && options.policy.threshold >= 1)) {
@@ -204,6 +217,11 @@ export class DerivationTable implements DeriveHost {
     return deriveKeys(request, descriptorLimits(d))
   }
 
+  /**
+   * The output this replica knows for the request. For a descriptor that queries the log, only an
+   * answer checked valid in this view: the same request in another view (the log moved on, a fold
+   * of another order) is checked again (`resolve`) before it is used.
+   */
   answer(request: DeriveRequest, viewOrFactId?: DeriveView | string, factId?: string): { readonly output: JsonValue } | DeriveRefusal | undefined {
     const refusal = this.#refusal(request)
     if (refusal !== null) return refusal
@@ -212,10 +230,8 @@ export class DerivationTable implements DeriveHost {
     const execKey = this.#keys(request, d).execKey
     const a = this.#answers.get(execKey)
     if (a === undefined) return undefined
-    // Direct continuation users can still supply only a fact identity.
     const view = typeof viewOrFactId === 'string' ? undefined : viewOrFactId
-    if (d.profile === MACHINE_PROFILE && d.queriesLog === true &&
-        (view === undefined || this.#validIn.get(execKey)?.has(view.topics) !== true)) return undefined
+    if (d.profile === MACHINE_PROFILE && d.queriesLog && (view === undefined || this.#validIn.get(execKey)?.get(view.topics) !== queryPrograms(view))) return undefined
     this.#options.onUse?.(a, typeof viewOrFactId === 'string' ? viewOrFactId : factId)
     return { output: a.output }
   }
@@ -278,18 +294,25 @@ export class DerivationTable implements DeriveHost {
     if (this.#refusal(request) !== null) return
     const d = await this.#descriptor(request.fn)
     const keys = this.#keys(request, d)
-    const known = this.#answers.get(keys.execKey)
-    if (known !== undefined) {
-      if (d.profile !== MACHINE_PROFILE || d.queriesLog !== true) return
+    for (;;) {
+      const known = this.#answers.get(keys.execKey)
+      if (known === undefined) break
+      if (d.profile !== MACHINE_PROFILE || !d.queriesLog) return
       if (view === undefined) throw new Error('DERIVE_VIEW_REQUIRED')
-      if (this.#validIn.get(keys.execKey)?.has(view.topics) === true) return
-      if (await this.#valid(d, request, known.reads, view)) {
-        this.#validIn.get(keys.execKey)!.add(view.topics)
+      const programs = queryPrograms(view)
+      if (this.#validIn.get(keys.execKey)?.get(view.topics) === programs) return
+      const valid = await this.#valid(d, request, known.reads, view)
+      // A concurrent fold may have installed another answer while the query was running.
+      if (this.#answers.get(keys.execKey) !== known) continue
+      if (valid) {
+        this.#validIn.get(keys.execKey)!.set(view.topics, programs)
         return
       }
       // What it queried answers differently here: it is another run
+      if (known.basis === 'claimed') this.#displaced.add(known)
       this.#answers.delete(keys.execKey)
       this.#validIn.delete(keys.execKey)
+      break
     }
     const policy = this.#options.policy
     if (d.profile === CONTINUATION_PROFILE) {
@@ -346,6 +369,7 @@ export class DerivationTable implements DeriveHost {
 
   /** Whether this replica holds answers it took from claims and has not run itself. */
   get hasClaimed(): boolean {
+    if (this.#displaced.size > 0) return true
     for (const a of this.#answers.values()) if (a.basis === 'claimed') return true
     return false
   }
@@ -366,11 +390,11 @@ export class DerivationTable implements DeriveHost {
   async #verifyAnswer(a: DerivationAnswer): Promise<DerivationOverturn | null> {
     const d = await this.#descriptor(a.request.fn)
     const executed = await this.#executed(d, a.request, a.keys, a.view)
-    // If the claimed reads were wrong, other views must revalidate the executed reads.
-    if (executed.view !== undefined) this.#validIn.set(a.keys.execKey, new WeakSet([executed.view.topics]))
-    this.#answers.set(a.keys.execKey, executed)
-    this.#options.onAnswer?.(executed)
-    if (executed.outputRoot === a.outputRoot) return null
+    if (this.#answers.get(a.keys.execKey) === a) this.#learn(executed)
+    this.#displaced.delete(a)
+    // An incomplete read set could make a matching output get reused in a later, different view.
+    if (executed.outputRoot === a.outputRoot && (a.view === undefined || executed.readsRoot === a.readsRoot)) return null
+    if (a.view !== undefined) this.#disproved.add(claimKey(a.keys, a.readsRoot, a.outputRoot))
     const overturn: DerivationOverturn = { request: a.request, drvHash: a.keys.drvHash, claimedOutputRoot: a.outputRoot, executedOutputRoot: executed.outputRoot, claimers: a.claimers }
     this.#options.onOverturn?.(overturn)
     return overturn
@@ -385,7 +409,7 @@ export class DerivationTable implements DeriveHost {
   async verifyClaimed(): Promise<{ readonly verified: number; readonly overturned: readonly DerivationOverturn[] }> {
     let verified = 0
     const overturned: DerivationOverturn[] = []
-    for (const a of [...this.#answers.values()]) {
+    for (const a of [...this.#displaced, ...this.#answers.values()]) {
       if (a.basis !== 'claimed') continue
       const overturn = await this.#verifyAnswer(a)
       if (overturn === null) {
@@ -437,7 +461,10 @@ export class DerivationTable implements DeriveHost {
       if (enough.length === 0) continue
       const reads = await this.#readJson(readsRoot, strict, true)
       if (reads === undefined || !(await this.#valid(d, request, reads, view))) continue
-      for (const [outputRoot, signers] of enough) qualifying.push({ outputRoot, readsRoot, reads, signers: [...signers].sort() })
+      for (const [outputRoot, signers] of enough) {
+        if (this.#disproved.has(claimKey(keys, readsRoot, outputRoot))) continue
+        qualifying.push({ outputRoot, readsRoot, reads, signers: [...signers].sort() })
+      }
     }
     const outputs = new Set(qualifying.map(q => q.outputRoot))
     if (outputs.size > 1) {
@@ -451,15 +478,14 @@ export class DerivationTable implements DeriveHost {
       profile: d.profile, request, keys, output,
       outputRoot: qualifying[0]!.outputRoot,
       readsRoot: qualifying[0]!.readsRoot,
-      reads: qualifying[0]!.reads,
-      ...(d.profile === MACHINE_PROFILE && d.queriesLog === true ? { view } : {}),
       basis: 'claimed',
       claimers: [...new Set(qualifying.flatMap(q => q.signers))].sort(),
+      reads: qualifying[0]!.reads,
+      ...(d.profile === MACHINE_PROFILE && d.queriesLog ? { view } : {}),
     }
   }
 
   #learn(a: DerivationAnswer): void {
-    if (a.view !== undefined) this.#validIn.set(a.keys.execKey, new WeakSet([a.view.topics]))
     if (a.profile === CONTINUATION_PROFILE) {
       if (a.basis !== 'executed' || a.continuationStepRef === undefined) throw new Error('CONTINUATION_EXECUTION_REQUIRED')
       this.#executedSteps.add(a.continuationStepRef)
@@ -467,7 +493,10 @@ export class DerivationTable implements DeriveHost {
       Object.freeze(a.claimers)
       Object.freeze(a)
     }
+    const previous = this.#answers.get(a.keys.execKey)
+    if (previous?.basis === 'claimed' && previous.view !== undefined) this.#displaced.add(previous)
     this.#answers.set(a.keys.execKey, a)
+    if (a.view !== undefined) this.#validIn.set(a.keys.execKey, new WeakMap([[a.view.topics, queryPrograms(a.view)]]))
     this.#options.onAnswer?.(a)
   }
 

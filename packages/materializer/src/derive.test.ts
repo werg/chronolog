@@ -8,7 +8,10 @@ import { DerivationTable, type DerivationClaim, type DerivePolicy } from './deri
 import { MissingDependencyError } from './sandbox-errors.js'
 import { MACHINE_BUILTIN_ID } from './machine-bridge.js'
 import { MACHINE_DESCRIPTOR_FORMAT, MACHINE_PROFILE, putMachineDescriptor } from './machine-derivation.js'
+import { pinnedFixture } from './pinned-continuation-fixture.js'
 import { QuickJsSandbox, type ReducerInvocationInput, type ReducerInvocationResult } from './quickjs-sandbox.js'
+import { putWasiProcessDescriptor, WASI_PROCESS_DESCRIPTOR_FORMAT, WASI_PROCESS_PROFILE } from './wasi-process-derivation.js'
+import { buildInvocationWasiProcWasm } from './wasi-process-test-fixture.js'
 
 const EMULATOR = new Uint8Array(readFileSync(new URL('../assets/machine/riscv-reactor.wasm', import.meta.url)))
 
@@ -350,6 +353,116 @@ async function readDescriptorEmulator(env: Env): Promise<string> {
 }
 
 describe('chronolog:derive reading the log', () => {
+  it('keeps pinned continuation and WASI runs independent of the log view and attributes each use to its fact', async () => {
+    const e = await pinnedFixture()
+    const program = `cas:sha256-${await e.cas.put(buildInvocationWasiProcWasm(), [], 'public')}`
+    const wasi = await putWasiProcessDescriptor(e.cas, { format: WASI_PROCESS_DESCRIPTOR_FORMAT,
+      profile: WASI_PROCESS_PROFILE, program, maxMemoryBytes: 1 << 20, maxFuel: 1_000_000 })
+    const env = { cas: e.cas, fn: e.fn, reducer: `cas:sha256-${await e.cas.put(utf8(REDUCER), [], 'public')}` }
+    const facts: string[] = []
+    const t = e.table({ allowed: new Set([e.fn, wasi]), onUse: (_answer, id) => { if (id !== undefined) facts.push(id) } })
+    const sandbox = new QuickJsSandbox()
+    try {
+      for (const req of [{ ...e.request }, { fn: wasi, context: null, inputs: { inputs: {}, params: {
+        args: ['tick'], env: {}, intentId: 'wasi', authorTimestampMs: 1, pageRoots: [] } } }]) {
+        const run = async (price: number, factId: string) => {
+          const input = call(env, t, { req })
+          return value(await sandbox.invoke({ ...input, topics: { prices: { tea: price } }, tx: { ...input.tx!, factId } }))
+        }
+        const first = await run(3, ALICE)
+        expect(first.out).toMatchObject(req.fn === wasi ? { exitCode: 0 } : { sequence: 1 })
+        const answer = t.known(req)!
+        expect(answer.view).toBeUndefined()
+        expect(answer.reads).toEqual({ context: null })
+        expect(await run(4, BOB)).toEqual(first)
+        expect(t.known(req)).toBe(answer)
+      }
+      expect(e.executed).toEqual([e.request.inputs])
+      expect(facts).toEqual([ALICE, BOB, ALICE, BOB])
+    } finally { sandbox.dispose() }
+  })
+
+  it('checks a changed query program even when the topics object is unchanged', async () => {
+    const { env, at } = await logSetup(true)
+    const sandbox = new QuickJsSandbox()
+    const { t } = table(env, sandbox, { mode: 'execute' })
+    const req = { fn: env.fn, inputs: { k: 'tea' }, context: null }
+    const input = at({ prices: { tea: 3, cake: 8 } }, t, req)
+    const replacement = `cas:sha256-${await env.cas.put(utf8(PRICES.replace('state[q.key]', 'state.cake')), [], 'public')}`
+    try {
+      expect(value(await sandbox.invoke(input))).toEqual({ out: { price: 3 } })
+      const imports = { ...input.imports, 'app/prices': replacement, 'app/old': input.imports['app/prices']! }
+      expect(value(await sandbox.invoke({ ...input, imports }))).toEqual({ out: { price: 8 } })
+      const topicBindings = { prices: { module: 'app/old', export: 'default' } }
+      expect(value(await sandbox.invoke({ ...input, imports, topicBindings }))).toEqual({ out: { price: 3 } })
+    } finally { sandbox.dispose() }
+  })
+
+  it('never attaches a delayed validity check to the replacement answer of a concurrent fold', async () => {
+    const { env, at } = await logSetup(true)
+    const sandbox = new QuickJsSandbox()
+    let pause!: () => void, resume!: () => void
+    const paused = new Promise<void>(resolve => { pause = resolve })
+    const resumed = new Promise<void>(resolve => { resume = resolve })
+    const checking = { prices: { tea: 3 } }
+    const t = new DerivationTable({ cas: env.cas, allowed: new Set([env.fn]), policy: { mode: 'execute' },
+      sandbox: { async invoke(input) {
+        if (input.method === 'query' && input.topics === checking) { pause(); await resumed }
+        return sandbox.invoke(input)
+      } } })
+    const req = { fn: env.fn, inputs: { k: 'tea' }, context: null }
+    try {
+      await t.resolve(req, at({ prices: { tea: 3 } }, t, req))
+      const earlier = at(checking, t, req)
+      const later = at({ prices: { tea: 4 } }, t, req)
+      const pending = t.resolve(req, earlier)
+      await paused
+      await t.resolve(req, later)
+      expect(t.answer(req, later)).toEqual({ output: { price: 4 } })
+      resume()
+      await pending
+      expect(t.answer(req, earlier)).toEqual({ output: { price: 3 } })
+    } finally { resume(); sandbox.dispose() }
+  })
+
+  it('checks a displaced provisional result against its original log view before finality', async () => {
+    const { env, at } = await logSetup(true)
+    const sandbox = new QuickJsSandbox()
+    const claims = [await claim(env, { price: 99 }, { prices: [{ q: { key: 'tea' }, answer: 3 }] }, ALICE)]
+    const overturned: string[] = []
+    const t = new DerivationTable({ cas: env.cas, sandbox, allowed: new Set([env.fn]),
+      policy: { mode: 'trust', trustedSigners: new Set([ALICE]), threshold: 1 },
+      claims: () => claims, onOverturn: o => overturned.push(o.claimedOutputRoot) })
+    const req = { fn: env.fn, inputs: { k: 'tea' }, context: null }
+    try {
+      expect(value(await sandbox.invoke(at({ prices: { tea: 3 } }, t, req)))).toEqual({ out: { price: 99 } })
+      expect(value(await sandbox.invoke(at({ prices: { tea: 4 } }, t, req)))).toEqual({ out: { price: 4 } })
+      expect(t.hasClaimed).toBe(true)
+      await t.verifyClaimed()
+      expect(t.hasClaimed).toBe(false)
+      expect(overturned).toEqual([claims[0]!.outputRoot])
+      expect(t.known(req)?.output).toEqual({ price: 4 })
+      // Rebuilding the fold must not select the just-disproved claim again.
+      expect(value(await sandbox.invoke(at({ prices: { tea: 3 } }, t, req)))).toEqual({ out: { price: 3 } })
+    } finally { sandbox.dispose() }
+  })
+
+  it.each([3, 99])('invalidates a weaker read set across views even if its initial output (%i) was right', async price => {
+    const { env, at } = await logSetup(true)
+    const sandbox = new QuickJsSandbox()
+    const claims = [await claim(env, { price }, { prices: [] }, ALICE)]
+    const { t } = table(env, sandbox, { mode: 'trust', trustedSigners: new Set([ALICE]), threshold: 1 }, claims)
+    const req = { fn: env.fn, inputs: { k: 'tea' }, context: null }
+    const second = at({ prices: { tea: 4 } }, t, req)
+    try {
+      expect(value(await sandbox.invoke(at({ prices: { tea: 3 } }, t, req)))).toEqual({ out: { price } })
+      expect(value(await sandbox.invoke(second))).toEqual({ out: { price } })
+      // The earlier claim remains in the log. It cannot determine the rebuilt result.
+      expect((await t.verifyClaimed()).overturned).toHaveLength(1)
+      expect(value(await sandbox.invoke(second))).toEqual({ out: { price: 4 } })
+    } finally { sandbox.dispose() }
+  })
+
   it("a host that queries the log reads the asking reducer's view, and its answer is used only where those queries answer the same", async () => {
     const { env, at } = await logSetup(true)
     const sandbox = new QuickJsSandbox()
