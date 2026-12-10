@@ -668,6 +668,7 @@ export async function runWasiProcess(options: WasiProcessOptions): Promise<WasiP
   if (maxHostBytes === undefined && options.auditMode !== true && options.jetRegistry !== undefined && programHash.length > 0) {
     const jet = options.jetRegistry.resolve(programHash, { profileId: 'wasi-proc-v2' })
     if (jet !== null) {
+      if (wasmBytes !== undefined) checkProcessSignatures(wasmBytes)
       const outcome = await jet.invoke(options, { hostCapabilities: options.hostCapabilities })
       if (isJetOutcome(outcome)) {
         // Enforce exactly the canonical run's limits on the jet's reported usage.
