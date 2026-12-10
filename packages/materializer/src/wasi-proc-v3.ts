@@ -87,11 +87,23 @@ export interface WasiProcV3Output {
   readonly usage: UsageVector
 }
 
+/** The synchronous instance surface used by the shared WASI import table. */
+export type WasiProcV3Instantiate = (
+  instrumentedBytes: Uint8Array,
+  imports: WebAssembly.Imports,
+  wasmHash: string,
+) => { readonly exports: Readonly<Record<string, unknown>> }
+
 export interface WasiProcV3JetInput {
   readonly programHash: string
   readonly descriptor: WasiProcV3Descriptor
   readonly inputs: JsonValue
   readonly context: JsonValue
+  /** Run the same host, deterministic metering and child spawns using a local engine. */
+  readonly runWithEngine: (instantiate: WasiProcV3Instantiate) => Promise<{
+    readonly output: JsonValue
+    readonly reads: WasiProcV3Reads
+  }>
 }
 
 const CAS_REF_RE = /^cas:sha256-[0-9a-f]{64}$/u
@@ -237,9 +249,14 @@ export function clearPureWasiProcV3Memo(): void {
 
 // --- Compiled module cache -----------------------------------------------------------------------
 
-const compiledV3Cache = new Map<string, WebAssembly.Module>()
+interface CompiledV3Module {
+  readonly bytes: Uint8Array
+  module?: WebAssembly.Module
+  engineHash?: string
+}
+const compiledV3Cache = new Map<string, CompiledV3Module>()
 
-function compileV3Module(wasmHash: string, bytes: Uint8Array, maxMemoryBytes: number): WebAssembly.Module {
+function compileV3Module(wasmHash: string, bytes: Uint8Array, maxMemoryBytes: number): CompiledV3Module {
   const key = `${wasmHash}:${maxMemoryBytes}`
   const hit = compiledV3Cache.get(key)
   if (hit !== undefined) {
@@ -253,7 +270,7 @@ function compileV3Module(wasmHash: string, bytes: Uint8Array, maxMemoryBytes: nu
     allowProcImports: true,
     memoryMaxBytes: maxMemoryBytes,
   })
-  const mod = new WebAssembly.Module(instrumented.bytes.slice())
+  const mod: CompiledV3Module = { bytes: instrumented.bytes }
   if (compiledV3Cache.size >= MAX_COMPILED_CACHE) {
     const oldest = compiledV3Cache.keys().next().value
     if (oldest !== undefined) compiledV3Cache.delete(oldest)
@@ -918,11 +935,12 @@ function prepareWrite(entry: OpenFd, end: number): void {
 }
 
 interface ResolvedProgram {
-  readonly mod: WebAssembly.Module
+  readonly mod: CompiledV3Module
   readonly defaults: Readonly<Record<string, string>>
 }
 
 interface SharedProcState {
+  readonly instantiate: WasiProcV3Instantiate | undefined
   readonly resolveProgram: (ref: string, bin?: string) => ResolvedProgram
   readonly vfs: DemandVfs
   readonly fuel: FuelMeter
@@ -957,7 +975,7 @@ function deterministicRandomBytes(intentId: string, counter: number, len: number
 
 function runSingleWasmInstance(
   shared: SharedProcState,
-  mod: WebAssembly.Module,
+  mod: CompiledV3Module,
   invocation: {
     readonly args: readonly string[]
     readonly env: Readonly<Record<string, string>>
@@ -1606,10 +1624,15 @@ function runSingleWasmInstance(
     },
   }
 
-  const inst = new WebAssembly.Instance(mod, {
+  const imports: WebAssembly.Imports = {
     wasi_snapshot_preview1: wasi,
     chronolog_proc: chronologProc,
-  })
+  }
+  // Hash the actual metered module, including the memory cap. Only give the
+  // local engine a copy so it cannot modify the canonical audit's input.
+  const inst = shared.instantiate === undefined
+    ? new WebAssembly.Instance(mod.module ??= new WebAssembly.Module(mod.bytes.slice()), imports)
+    : shared.instantiate(mod.bytes.slice(), imports, mod.engineHash ??= bytesToHex(sha256Sync(mod.bytes)))
   const exports = inst.exports as Record<string, unknown>
   runtime.memory = exports.memory as WebAssembly.Memory
   runtime.fuelGlobal = exports[WASM_FUEL_GLOBAL_EXPORT] as WebAssembly.Global
@@ -1685,7 +1708,7 @@ export async function executeWasiProcV3(options: ExecuteWasiProcV3Options): Prom
   }
 
   const programHash = parseCasRef(descriptor.program)
-  const runCanonical = async (): Promise<{ readonly output: JsonValue; readonly reads: WasiProcV3Reads }> => {
+  const runCanonical = async (instantiate?: WasiProcV3Instantiate): Promise<{ readonly output: JsonValue; readonly reads: WasiProcV3Reads }> => {
     const queryCache = new Map<string, { readonly value?: JsonValue; readonly error?: string }>()
     const drive = isRecord(context) && isRecord(context.drive) ? context.drive : null
     const treeRoot = drive !== null && typeof drive.treeRoot === 'string' && CAS_REF_RE.test(drive.treeRoot) ? parseCasRef(drive.treeRoot) : null
@@ -1722,6 +1745,7 @@ export async function executeWasiProcV3(options: ExecuteWasiProcV3Options): Prom
           onMissing,
         })
         const shared: SharedProcState = {
+          instantiate,
           resolveProgram,
           vfs,
           fuel,
@@ -1759,7 +1783,8 @@ export async function executeWasiProcV3(options: ExecuteWasiProcV3Options): Prom
             usage: fuel.usage(),
           }
           const result = { output: output as unknown as JsonValue, reads }
-          if (drvHash !== undefined && pure) storePureWasiProcV3Memo(drvHash, result)
+          // A candidate must never enter the shared cache before audit.
+          if (instantiate === undefined && drvHash !== undefined && pure) storePureWasiProcV3Memo(drvHash, result)
           return result
         } catch (err) {
           if (err instanceof MissingDependencyError) {
@@ -1793,7 +1818,15 @@ export async function executeWasiProcV3(options: ExecuteWasiProcV3Options): Prom
     ? jetRegistry.resolve(programHash, { profileId: WASI_PROC_V3_PROFILE as ExecutionProfileId })
     : null
   if (jet !== null) {
-    const jetRes = await jet.invoke({ programHash, descriptor, inputs, context } satisfies WasiProcV3JetInput, undefined)
+    let jetRes
+    try {
+      jetRes = await jet.invoke({ programHash, descriptor, inputs, context, runWithEngine: runCanonical } satisfies WasiProcV3JetInput, undefined)
+    } catch (error) {
+      // Engine capability is a local decision. Retry from a fresh invocation
+      // with the portable executor and preserve ordinary guest failures.
+      if (error && typeof error === 'object' && 'code' in error && error.code === 'WASI_JET_UNSUPPORTED') return runCanonical()
+      throw error
+    }
     const candidate = jetRes.value as { readonly output: JsonValue; readonly reads: WasiProcV3Reads }
     if (jetRegistry!.shouldAudit(drvHash ?? intentId)) {
       jetRegistry!.recordAudit()

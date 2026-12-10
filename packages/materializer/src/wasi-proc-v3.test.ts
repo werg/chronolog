@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { utf8 } from '@chronolog/canonical'
+import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import { JetRegistry, ZERO_USAGE } from '@chronolog/kernel'
 import type { JsonValue } from '@chronolog/protocol'
 import { createEmptyProllyTreeSync, mutateProllyTreeSync } from '@chronolog/prolly'
@@ -326,6 +326,35 @@ describe('wasi-proc-v3: demand-paged VFS, direct host imports, /pkg store, spawn
     expect(res.reads.pure).toBe(false)
     expect(Object.keys(res.reads.entries)).toContain('/hello.txt')
     expect(res.reads.log).toHaveLength(1)
+
+    // The alternate engine shares the host on every synchronous restart and
+    // every child. A byte-for-byte audit also checks the full UsageVector.
+    const registry = new JetRegistry({ auditSampleRate: 1 })
+    const hashes = new Set<string>()
+    let lastResult
+    registry.register<WasiProcV3JetInput, undefined, unknown>({
+      jetId: 'v3-engine', version: '1', profileId: WASI_PROC_V3_PROFILE,
+      programHash: mainRef.slice('cas:sha256-'.length),
+      async invoke({ runWithEngine }) {
+        const value = await runWithEngine((bytes, imports, hash) => {
+          hashes.add(hash)
+          expect(bytesToHex(sha256Sync(bytes))).toBe(hash)
+          const module = new WebAssembly.Module(bytes.slice())
+          bytes.fill(0)
+          return new WebAssembly.Instance(module, imports)
+        })
+        lastResult = value
+        return { value, usage: (value.output as unknown as WasiProcV3Output).usage, maxCallDepth: 0 }
+      },
+    })
+    const viaEngine = await executeWasiProcV3({
+      cas, descriptor: desc, inputs: { args: ['main'], timeMs: 1_700_000_000_000, intentId: '1'.repeat(64) },
+      context: { drive: drive1 }, partition: 'public', queryTopic, jetRegistry: registry,
+    })
+    expect(hashes.size).toBe(2)
+    expect(viaEngine).toEqual(res)
+    expect(lastResult).toEqual(res)
+    expect(registry.diagnostics()).toMatchObject({ audits: 1, quarantined: [] })
 
     // Fine-grained readsHold: unrelated VFS file edit keeps claim VALID!
     const driveUnrelatedEdit = await seedVfsTree(cas, { '/hello.txt': 'from-prolly-vfs', '/unrelated.txt': 'v2-changed' })

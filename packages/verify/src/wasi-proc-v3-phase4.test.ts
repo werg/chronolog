@@ -4,11 +4,13 @@ import { utf8 } from '@chronolog/canonical'
 import { ZERO_USAGE } from '@chronolog/kernel'
 import {
   clearPureWasiProcV3Memo,
+  executeWasiProcV3,
   putWasiProcV3Descriptor,
   putWasmContinuationProgram,
   seedStandardModules,
   WASI_PROC_V3_DESCRIPTOR_FORMAT,
   WASI_PROC_V3_PROFILE,
+  type WasiProcV3JetInput,
 } from '@chronolog/materializer'
 import {
   admitPrincipal,
@@ -20,7 +22,7 @@ import {
   setDefaultJetRegistry,
 } from '@chronolog/peer-session'
 import { connectLogApplication, serveLogApplication } from '@chronolog/peer-session/log-service'
-import { casRef, MemoryBytesStore } from '@chronolog/records'
+import { casRef, ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { compileWasmContinuationPrototype } from '../../../tools/prototypes/compile-wasm-continuation.js'
 
 function wasmFromWat(wat: string): Uint8Array {
@@ -69,6 +71,33 @@ export default {
   query(state) { return state; },
 };
 `
+
+it('falls back from unsupported engines and never shares unaudited candidate bytes with the oracle', async () => {
+  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+  const hash = await cas.put(buildPureWasm(), [], 'public')
+  const registry = new JetRegistry({ auditSampleRate: 1 })
+  let hits = 0
+  registry.register<WasiProcV3JetInput, undefined, unknown>({
+    jetId: 'unsupported', version: '1', programHash: hash, profileId: WASI_PROC_V3_PROFILE,
+    async invoke({ runWithEngine }) {
+      const value = await runWithEngine(bytes => {
+        hits++
+        bytes.fill(0)
+        throw Object.assign(new Error('unsupported feature'), { code: 'WASI_JET_UNSUPPORTED' })
+      })
+      return { value, usage: ZERO_USAGE, maxCallDepth: 0 }
+    },
+  })
+  const run = (auditMode: boolean) => executeWasiProcV3({
+    cas, partition: 'public', jetRegistry: registry, auditMode, context: {}, inputs: {},
+    descriptor: { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE,
+      program: casRef(hash), maxFuel: 100_000, maxMemoryBytes: 256 * 1024 },
+  })
+  const result = await run(false)
+  expect(result.output).toMatchObject({ stdout: 'pure-memo-ok' })
+  expect(await run(true)).toEqual(result)
+  expect(hits).toBe(1)
+})
 
 /** Multi-step stateful loop suitable for Asyncify quantum suspension and O(1) CoW fork. */
 const LOOP_SUM_WAT = `(module
