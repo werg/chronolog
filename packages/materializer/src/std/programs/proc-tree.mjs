@@ -33,7 +33,20 @@ const SIGNAL_NUMBERS = {
   SIGUSR1: 10,
   SIGUSR2: 12,
   SIGTERM: 15,
+  SIGWINCH: 28,
 };
+
+function parseTty(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const cols = Number.isSafeInteger(raw.cols) && raw.cols > 0 ? Math.min(512, raw.cols) : 80;
+  const rows = Number.isSafeInteger(raw.rows) && raw.rows > 0 ? Math.min(256, raw.rows) : 24;
+  return {
+    cols,
+    rows,
+    ...(raw.raw === true ? { raw: true } : {}),
+    ...(raw.blockingStdin === false ? { blockingStdin: false } : {}),
+  };
+}
 
 function normalizeState(state) {
   if (!state || typeof state !== 'object' || state.format !== PROC_TREE_FORMAT) {
@@ -213,7 +226,7 @@ function runOneQuantum(proc, tx, ctx, opts) {
         ...capabilities,
         entry: proc.entry,
         args: proc.args,
-        ...(proc.wasi ? { wasi: true, argv: proc.argv, env: proc.env, cwd: proc.cwd, ...(proc.step === 0 && proc.initialStdin ? { stdin: proc.initialStdin } : {}) } : {}),
+        ...(proc.wasi ? { wasi: true, argv: proc.argv, env: proc.env, cwd: proc.cwd, ...(proc.tty ? { tty: proc.tty } : {}), ...(proc.step === 0 && proc.initialStdin ? { stdin: proc.initialStdin } : {}) } : {}),
         fuelPolicy: proc.halt.fuelPolicy,
         maxFuel: proc.halt.maxFuel,
         quantumFuel,
@@ -239,7 +252,9 @@ function runOneQuantum(proc, tx, ctx, opts) {
     lastTimeMs: nowMs,
     ramRoot: typeof out.memoryRoot === 'string' ? out.memoryRoot : proc.ramRoot,
     stdout: typeof out.stdout === 'string' ? out.stdout : proc.stdout,
+    stdoutDelta: typeof out.stdoutDelta === 'string' ? out.stdoutDelta : '',
     stderr: typeof out.stderr === 'string' ? out.stderr : proc.stderr,
+    frame: out.frame !== undefined ? out.frame : (proc.frame ?? null),
   };
   let driveCommands = [];
 
@@ -248,7 +263,7 @@ function runOneQuantum(proc, tx, ctx, opts) {
       return { ok: false, code: 'proc:halt_budget_exceeded' };
     }
     const http = out.httpRequest && out.waitReason === 'http:' + out.httpRequest.id;
-    const waitReason = http ? out.waitReason : out.waitReason === 'input' ? 'input' : 'quantum';
+    const waitReason = http || out.waitReason === 'stdin' || out.waitReason === 'input' ? out.waitReason : 'quantum';
     const wakeAtMs = http ? null : Number.isSafeInteger(out.waitTimeoutMs) && out.waitTimeoutMs > 0
       ? nowMs + out.waitTimeoutMs
       : (Number.isSafeInteger(opts?.wakeAtMs) ? opts.wakeAtMs : null);
@@ -375,6 +390,7 @@ export const procTreeComponent = {
         argv: Array.isArray(input.argv) ? input.argv.map(String) : [pid],
         env: input.env && typeof input.env === 'object' && !Array.isArray(input.env) ? input.env : {},
         cwd: typeof input.cwd === 'string' && input.cwd.startsWith('/') ? input.cwd : '/mnt',
+        tty: parseTty(input.tty),
         initialStdin: typeof input.stdin === 'string' ? input.stdin : '',
         status: 'running',
         waitReason: null,
@@ -389,7 +405,9 @@ export const procTreeComponent = {
         consumedSteps: {},
         inbox: [],
         stdout: '',
+        stdoutDelta: '',
         stderr: '',
+        frame: null,
         resultValue: null,
         exitCode: null,
         lastSignal: null,
@@ -493,6 +511,41 @@ export const procTreeComponent = {
       };
       proc.stateRoot = computeProcRoot(proc);
       const events = [{ type: 'proc.delivered', payload: { pid, kind, bytes: data.length } }];
+      if (input.step === true) {
+        if (!checkPermission(proc.permissions.compute, proc, tx, ctx)) {
+          return { ok: false, code: 'proc:compute_denied' };
+        }
+        const ran = runOneQuantum(proc, tx, ctx, input);
+        if (!ran.ok) return ran;
+        proc = ran.proc;
+        events.push(ran.event);
+        stageWrites(cur, ran, tx);
+      }
+      cur.procs[pid] = proc;
+      return { ok: true, state: cur, events };
+    }
+
+    if (action === 'resize') {
+      if (!checkPermission(existing.permissions.deliver, existing, tx, ctx) && !checkPermission(existing.permissions.signal, existing, tx, ctx)) {
+        return { ok: false, code: 'proc:resize_denied' };
+      }
+      if (existing.status === 'exited' || existing.status === 'killed') {
+        return { ok: false, code: 'proc:terminated' };
+      }
+      if (existing.httpRequest && input.step === true) return { ok: false, code: 'proc:http_pending' };
+      const nextTty = parseTty({ ...(existing.tty ?? {}), cols: input.cols, rows: input.rows });
+      if (!nextTty) return { ok: false, code: 'proc:invalid_tty' };
+      const sendSig = input.signal !== false;
+      let proc = {
+        ...existing,
+        tty: nextTty,
+        inbox: sendSig
+          ? [{ kind: 'signal', signal: 'SIGWINCH', signo: SIGNAL_NUMBERS.SIGWINCH, author: principalOf(tx), opId: tx.opId, timestampMs: nowMs }, ...existing.inbox].slice(0, MAX_INBOX)
+          : existing.inbox,
+        lastTimeMs: nowMs,
+      };
+      proc.stateRoot = computeProcRoot(proc);
+      const events = [{ type: 'proc.resized', payload: { pid, cols: nextTty.cols, rows: nextTty.rows } }];
       if (input.step === true) {
         if (!checkPermission(proc.permissions.compute, proc, tx, ctx)) {
           return { ok: false, code: 'proc:compute_denied' };
@@ -645,16 +698,17 @@ export const procTreeComponent = {
         profile: 'wasi-proc-v3',
         drive: cur.drive,
         processCount: Object.keys(cur.procs).length,
-        capabilities: ['spawn', 'step', 'deliver', 'signal', 'fork', 'vfs', 'await_http', 'timers'],
+        capabilities: ['spawn', 'step', 'deliver', 'resize', 'signal', 'fork', 'vfs', 'tty', 'canvas-frame', 'await_http', 'timers'],
         supportsBranchPreview: true,
         supportsContinuations: true,
         supportsCowFork: true,
         supportsInterrupts: true,
         commands: {
-          spawn: { description: 'Start an ephemeral or resident process with deterministic halt & permission policies' },
+          spawn: { description: 'Start an ephemeral or resident process with deterministic halt, tty & permission policies' },
           step: { description: 'Advance a suspended process by one bounded quantum (enforces permissions.compute)' },
           deliver: { description: 'Send stdin or message payload into a suspended process inbox (optional immediate step)' },
-          signal: { description: 'Send SIGKILL or enqueue a catchable interrupt (SIGINT/SIGTERM/SIGUSR1/SIGHUP)' },
+          resize: { description: 'Resize virtual TTY dimensions (cols, rows) and optionally deliver SIGWINCH + step' },
+          signal: { description: 'Send SIGKILL or enqueue a catchable interrupt (SIGINT/SIGTERM/SIGUSR1/SIGHUP/SIGWINCH)' },
           fork: { description: 'O(1) CoW fork a live process into a child PID sharing checkpointRoot and ramRoot' },
         },
       };
@@ -674,6 +728,7 @@ export const procTreeComponent = {
         { name: 'spawn', description: 'Start an ephemeral or resident process with halt & permission policies', input: anyObj },
         { name: 'step', description: 'Advance a suspended process by one bounded quantum', input: anyObj },
         { name: 'deliver', description: 'Deliver stdin or message event into a suspended process inbox', input: anyObj },
+        { name: 'resize', description: 'Resize virtual TTY dimensions (cols, rows) and optionally deliver SIGWINCH', input: anyObj },
         { name: 'signal', description: 'Deliver SIGKILL or catchable interrupt signal', input: anyObj },
         { name: 'fork', description: 'O(1) CoW fork a live process into a child PID', input: anyObj },
       ],

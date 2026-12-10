@@ -113,6 +113,7 @@ describe('settled proc-tree observations', () => {
       { ...deliver, fence: {} }, { kind: 'message', data: 'other', step: true },
     ]) expect(await send('deliver', payload)).toMatchObject({ outcome: 'rejected' })
     expect(await send('step')).toMatchObject({ outcome: 'rejected' })
+    expect(await send('resize', { cols: 90, rows: 40, step: true })).toMatchObject({ outcome: 'rejected' })
     expect(await get()).toEqual({ ...waiting, children: ['b'] })
     expect(await send('deliver', { kind: 'message', data: 'queue' })).toMatchObject({ outcome: 'accepted' })
     const queued = await app.query<ProcessRow[]>('procs', { query: 'tree', arguments: {} })
@@ -124,6 +125,8 @@ describe('settled proc-tree observations', () => {
     expect(JSON.parse(done.stdout)).toEqual(receipt)
     expect(await send('deliver', deliver)).toMatchObject({ outcome: 'rejected' })
     expect(await get('b')).toEqual(clone)
+    expect(await send('resize', { pid: 'b', cols: 90, rows: 40 })).toMatchObject({ outcome: 'accepted' })
+    expect(await get('b')).toMatchObject({ status: 'waiting', waitReason: 'http:weather', tty: { cols: 90, rows: 40 } })
     expect(await send('deliver', { ...deliver, pid: 'b', fence: fence(clone) })).toMatchObject({ outcome: 'accepted' })
     expect((await get('b')).stdout).toBe(done.stdout)
   })

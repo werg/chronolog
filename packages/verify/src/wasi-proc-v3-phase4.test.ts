@@ -678,4 +678,140 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
     context.onTestFinished(() => optOut.close())
     expect(optOut.jetDiagnostics()).toEqual({ auditMode: false, registry: null })
   })
+
+  it('suspends automatically on empty TTY fd_read(0), streams stdoutDelta, handles resize/SIGWINCH, and preserves Canvas2D present_frame across fork', async context => {
+    // WASI module that:
+    // 1. Writes "ready:" to stdout and presents initial Canvas2D frame `{"v":1,"ops":[]}`
+    // 2. Loops calling fd_read(0) until bytes arrive (auto-suspends with waitReason:'stdin' on EAGAIN=6!)
+    // 3. Reads tty_size() and echoes received bytes + checks resize, presents updated frame, exits
+    const wat = `
+      (module
+        (import "wasi_snapshot_preview1" "fd_read" (func $fd_read (param i32 i32 i32 i32) (result i32)))
+        (import "wasi_snapshot_preview1" "fd_write" (func $fd_write (param i32 i32 i32 i32) (result i32)))
+        (import "chronolog_proc" "tty_size" (func $tty_size (result i32)))
+        (import "chronolog_proc" "present_frame" (func $present_frame (param i32 i32) (result i32)))
+        (memory (export "memory") 1 4)
+        (data (i32.const 16) "ready:")
+        (data (i32.const 32) "{\\"ops\\":[{\\"op\\":\\"clear\\"}]}")
+        (data (i32.const 80) "{\\"ops\\":[{\\"op\\":\\"rect\\",\\"w\\":120}]}")
+        (func (export "_start") (local $rc i32) (local $nread i32) (local $sz i32)
+          ;; write "ready:"
+          (i32.store (i32.const 256) (i32.const 16))
+          (i32.store (i32.const 260) (i32.const 6))
+          (drop (call $fd_write (i32.const 1) (i32.const 256) (i32.const 1) (i32.const 264)))
+          ;; present initial frame (24 bytes)
+          (drop (call $present_frame (i32.const 32) (i32.const 24)))
+          ;; read from stdin (fd=0) until non-EAGAIN with nread > 0
+          (i32.store (i32.const 256) (i32.const 512))
+          (i32.store (i32.const 260) (i32.const 64))
+          (loop $wait
+            (local.set $rc (call $fd_read (i32.const 0) (i32.const 256) (i32.const 1) (i32.const 264)))
+            (local.set $nread (i32.load (i32.const 264)))
+            (br_if $wait (i32.or (i32.eq (local.get $rc) (i32.const 6)) (i32.eqz (local.get $nread))))
+          )
+          ;; echo received bytes to stdout
+          (i32.store (i32.const 256) (i32.const 512))
+          (i32.store (i32.const 260) (local.get $nread))
+          (drop (call $fd_write (i32.const 1) (i32.const 256) (i32.const 1) (i32.const 264)))
+          ;; check tty_size() == (120 << 16) | 40
+          (local.set $sz (call $tty_size))
+          (if (i32.eq (local.get $sz) (i32.const 7864360))
+            (then
+              (drop (call $present_frame (i32.const 80) (i32.const 31)))
+            )
+          )
+        )
+      )
+    `
+    const compiled = await compileWasmContinuationPrototype(wasmFromWat(wat), {
+      maxMemoryBytes: 256 * 1024,
+      stackMemoryBytes: 64 * 1024,
+      allowWasi: true,
+    })
+
+    const alice = createLogIdentity({ accountId: 'alice-tty' })
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const genesis = await createLog(host, {
+      creator: alice,
+      domains: [{ domain: 'os', label: 'public', isDefaultDomain: true, topics: ['vfs', 'procs'], order: 'arrival' }],
+    })
+    const app = await LogApplicationSession.open({
+      genesis,
+      identity: alice,
+      host,
+      store: new MemoryBytesStore(),
+      syncIntervalMs: 0,
+      derive: { policy: { mode: 'execute' }, attest: true },
+    })
+    context.onTestFinished(() => app.close())
+    await app.sync()
+
+    const std = await seedStandardModules(app.cas)
+    const progRef = await putWasmContinuationProgram(app.cas, compiled, 'public')
+    const descRef = await putWasiProcV3Descriptor(app.cas, {
+      format: WASI_PROC_V3_DESCRIPTOR_FORMAT,
+      profile: WASI_PROC_V3_PROFILE,
+      program: progRef,
+      maxMemoryBytes: 256 * 1024,
+      maxFuel: 500_000,
+    })
+    expect((await app.session.bindTopic({ domain: 'os', topic: 'vfs', module: std['chronolog/vfs']!, imports: std })).ok).toBe(true)
+    expect((await app.session.bindTopic({ domain: 'os', topic: 'procs', module: std['chronolog/proc-tree']!, imports: std, config: { derive: { descriptors: [descRef] } } })).ok).toBe(true)
+    await app.sync()
+
+    // 1. Spawn interactive TTY process -> should auto-suspend on fd_read(0) with waitReason: 'stdin'
+    const sp = await app.submit({
+      attest: true,
+      updates: [{
+        topic: 'procs',
+        input: {
+          command: 'spawn',
+          arguments: {
+            pid: 'tui-1',
+            lifecycle: 'resident',
+            tty: { cols: 80, rows: 24, raw: true },
+            halt: { mode: 'quantum', quantumFuel: 200_000, maxFuel: 500_000 },
+            entry: '_start',
+            wasi: true,
+          },
+        },
+      }],
+    })
+    await app.sync()
+    expect((await sp.finalized()).outcome).toBe('accepted')
+    const p1 = await app.query<{ readonly status: string; readonly waitReason: string; readonly stdout: string; readonly stdoutDelta: string; readonly frame: unknown; readonly tty: { cols: number; rows: number } }>('procs', { query: 'get', arguments: { pid: 'tui-1' } })
+    expect(p1.status).toBe('waiting')
+    expect(p1.waitReason).toBe('stdin')
+    expect(p1.stdout).toBe('ready:')
+    expect(p1.stdoutDelta).toBe('ready:')
+    expect(p1.frame).toEqual({ ops: [{ op: 'clear' }] })
+    expect(p1.tty).toEqual({ cols: 80, rows: 24, raw: true })
+
+    // 2. O(1) CoW fork preserves tty + frame before resizing/delivering to original
+    const fk = await app.submit({
+      attest: true,
+      updates: [{ topic: 'procs', input: { command: 'fork', arguments: { pid: 'tui-1', childPid: 'tui-fork' } } }],
+    })
+    await app.sync()
+    expect((await fk.finalized()).outcome).toBe('accepted')
+    const forked = await app.query<{ readonly frame: unknown; readonly tty: { cols: number; rows: number } }>('procs', { query: 'get', arguments: { pid: 'tui-fork' } })
+    expect(forked.frame).toEqual({ ops: [{ op: 'clear' }] })
+    expect(forked.tty).toEqual({ cols: 80, rows: 24, raw: true })
+
+    // 3. Resize tui-1 to 120x40 and deliver stdin -> resumes, echoes delta, sees new tty_size(), presents frame #2
+    const rs = await app.submit({
+      attest: true,
+      updates: [
+        { topic: 'procs', input: { command: 'resize', arguments: { pid: 'tui-1', cols: 120, rows: 40, step: false } } },
+        { topic: 'procs', input: { command: 'deliver', arguments: { pid: 'tui-1', kind: 'stdin', data: 'hi!', step: true } } },
+      ],
+    })
+    await app.sync()
+    expect((await rs.finalized()).outcome).toBe('accepted')
+    const p2 = await app.query<{ readonly status: string; readonly stdout: string; readonly stdoutDelta: string; readonly frame: unknown }>('procs', { query: 'get', arguments: { pid: 'tui-1' } })
+    expect(p2.status).toBe('exited')
+    expect(p2.stdout).toBe('ready:hi!')
+    expect(p2.stdoutDelta).toBe('hi!')
+    expect(p2.frame).toEqual({ ops: [{ op: 'rect', w: 120 }] })
+  }, 30_000)
 })
