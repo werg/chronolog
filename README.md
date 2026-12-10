@@ -26,6 +26,20 @@ node node_modules/@chronolog/peer-session/examples/reducer.mjs
 
 Continue with [Getting started](docs/GETTING_STARTED.md) or [Building on Chronolog (External DX)](docs/EXTERNAL_DX.md) for the `chronolog` CLI, TypeScript reducer types, npm package catalog (umbrella vs à la carte), and testing harness.
 
+**Run a log with no server.** From a checkout, `pnpm peer` creates a public or private log, admits members, and syncs devices directly over Iroh. There is no hosted service to run: a device that stays online serves the log to the others, and peers can find each other from the log ID alone through the BitTorrent mainline DHT.
+
+```sh
+pnpm install --frozen-lockfile
+pnpm peer init ./alice && pnpm peer init ./bob
+pnpm peer create ./alice --member ./bob/member.json   # add --private for a private log
+pnpm peer join ./bob ./alice/join.json
+pnpm peer serve ./alice                                # prints a ticket; leave it running
+pnpm peer sync ./bob <ticket>                          # in a second terminal
+pnpm peer read ./bob
+```
+
+[Hostless logs](docs/HOSTLESS.md) covers admitting and removing members, key rotation, live follow, DHT discovery and the limits: the tool carries a built-in notes application, and a log is available only while some peer that holds it is online.
+
 ## Transactional eventual consistency
 
 **[Try it in your browser](https://werg.github.io/chronolog/)** · [Write a two-peer reducer](https://werg.github.io/chronolog/tutorial.html)
@@ -257,7 +271,7 @@ The application runtime requires **Node.js >= 22.15** outside the browser and ha
 - **Browsers:** each tab's dedicated Worker owns keys, storage and reducer execution over shared multi-tab IndexedDB; the page itself stays light ([browser storage](docs/browser-storage.md)).
 - **Edge runtimes such as Cloudflare Workers:** the sandboxes accept pre-compiled WebAssembly modules, and the blind-host kernel and content mirror do not depend on Node.
 
-Replicate with [Iroh](docs/IROH.md), WebRTC, WebSocket, or HTTP. The [session API](packages/peer-session/README.md) documents every entry point.
+Replicate with [Iroh](docs/IROH.md), WebRTC, WebSocket, or HTTP. Devices can also sync with no server at all: see [Hostless logs](docs/HOSTLESS.md). The [session API](packages/peer-session/README.md) documents every entry point.
 
 ---
 
@@ -274,6 +288,7 @@ pnpm package:session     # standalone @chronolog/peer-session tarball (zero nati
 ## Documentation
 
 - [Getting started](docs/GETTING_STARTED.md): the counter, the reservation demo, restart and inspection, and the admission trace.
+- [Hostless logs](docs/HOSTLESS.md): running a public or private log between your own devices over Iroh with no hosted service, including admission and removal, live follow and DHT discovery.
 - [Chronolog architecture](docs/ARCHITECTURE.md): the full reference this README summarizes, including [Core Architecture](docs/ARCHITECTURE.md#core-architecture).
 - [Datalog formal specification](docs/DATALOG_SPEC.md): normative value universe, Biscuit-style syntax, stratification, prolly-tree proof keys and evaluator parity law for `@chronolog/datalog`.
 - [Post-quantum cryptography](docs/POST_QUANTUM_CRYPTOGRAPHY.md): ML-DSA-65, pure ML-KEM-768, and Key-Tagged TreeKEM.
