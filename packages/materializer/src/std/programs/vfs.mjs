@@ -172,6 +172,12 @@ export const vfsComponent = {
       const source = typeof input.topic === 'string' && typeof ctx.topic === 'function' ? ctx.topic(input.topic) : null;
       const staged = source && typeof source === 'object' ? source.driveOutput : null;
       if (!staged || staged.opId !== tx.opId || !Array.isArray(staged.commands)) return { ok: false, code: 'vfs:nothing_to_apply' };
+      if (staged.topics !== undefined) {
+        const target = tx.updates?.[tx.updateIndex]?.topic;
+        if (!Array.isArray(staged.topics) || typeof target !== 'string' || !staged.topics.includes(target)) {
+          return { ok: false, code: 'vfs:topic_denied' };
+        }
+      }
       let next = cur;
       const events = [];
       for (const c of staged.commands) {

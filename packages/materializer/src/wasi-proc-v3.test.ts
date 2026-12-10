@@ -1,9 +1,9 @@
 import { describe, expect, it } from 'vitest'
-import { utf8 } from '@chronolog/canonical'
+import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import { JetRegistry, ZERO_USAGE } from '@chronolog/kernel'
 import type { JsonValue } from '@chronolog/protocol'
 import { createEmptyProllyTreeSync, mutateProllyTreeSync } from '@chronolog/prolly'
-import { casRef, ContentAddressedStore, MemoryBytesStore, MerklePageFile, putTreeDag, sha1Hex } from '@chronolog/records'
+import { CAS_BLOB_CHUNK_BYTES, CAS_BLOB_FANOUT, casRef, ContentAddressedStore, MemoryBytesStore, MerklePageFile, putPackageDag, putTreeDag, sha1Hex } from '@chronolog/records'
 import {
   clearPureWasiProcV3Memo,
   executeWasiProcV3,
@@ -266,6 +266,49 @@ async function seedVfsTree(cas: ContentAddressedStore, files: Record<string, str
 }
 
 describe('wasi-proc-v3: demand-paged VFS, direct host imports, /pkg store, spawn, pure memo & jets', () => {
+  it('faults cold executables by blob branch without hydrating unrelated package files', async () => {
+    // Force a second tree level and a read-ahead budget smaller than one branch.
+    const store = new MemoryBytesStore()
+    const writer = new ContentAddressedStore({ store, compression: 'none' })
+    const hello = buildHelloWasm('branch')
+    const padding = CAS_BLOB_CHUNK_BYTES * (CAS_BLOB_FANOUT + 3)
+    const header = new Uint8Array([...hello, 0, ...uleb(padding), ...str('padding')])
+    const wasm = new Uint8Array(hello.length + 1 + uleb(padding).length + padding)
+    wasm.set(header)
+    for (let i = 1; i * CAS_BLOB_CHUNK_BYTES < wasm.length; i++) wasm[i * CAS_BLOB_CHUNK_BYTES] = i
+    const lib = await writer.put(utf8('unrelated library'), [], 'public')
+    const pkg = await putPackageDag(writer, {
+      runtime: 'wasi-proc-v3',
+      wasm: { entry: 'bin/main.wasm', abi: 'wasi-proc-v3' },
+      files: { 'bin/main.wasm': wasm },
+      fileRefs: { 'lib/data': casRef(lib) },
+    })
+    const raw = pkg.manifest.files['bin/main.wasm']!
+    for (const program of [pkg.ref, raw]) {
+      const cas = new ContentAddressedStore({ store, maxCacheEntries: 32 })
+      cas.markPartial()
+      const ensureLoaded = cas.ensureLoaded.bind(cas)
+      let faults = 0
+      const branches = new Set<string>()
+      cas.ensureLoaded = async (hash, partition, options) => {
+        faults++
+        if (options?.siblingsOf !== undefined) branches.add(options.siblingsOf)
+        return ensureLoaded(hash, partition, options)
+      }
+      const result = await executeWasiProcV3({
+        cas, partition: 'public', inputs: {}, context: {},
+        descriptor: {
+          format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program,
+          maxMemoryBytes: 4 * 1024 * 1024, maxFuel: 1_000_000,
+        },
+      })
+      expect(result.output).toMatchObject({ stdout: 'branch', exitCode: 0 })
+      expect(cas.hasLoadedSync(lib, 'public')).toBe(false)
+      expect([...branches].some(parent => casRef(parent) !== raw)).toBe(true)
+      expect(faults).toBeLessThan(CAS_BLOB_FANOUT)
+    }
+  })
+
   it('reads/writes /mnt lazily, calls direct crypto/compress/log_query/spawn host imports, and validates fine-grained reads', async () => {
     clearPureWasiProcV3Memo()
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
@@ -326,6 +369,35 @@ describe('wasi-proc-v3: demand-paged VFS, direct host imports, /pkg store, spawn
     expect(res.reads.pure).toBe(false)
     expect(Object.keys(res.reads.entries)).toContain('/hello.txt')
     expect(res.reads.log).toHaveLength(1)
+
+    // The alternate engine shares the host on every synchronous restart and
+    // every child. A byte-for-byte audit also checks the full UsageVector.
+    const registry = new JetRegistry({ auditSampleRate: 1 })
+    const hashes = new Set<string>()
+    let lastResult
+    registry.register<WasiProcV3JetInput, undefined, unknown>({
+      jetId: 'v3-engine', version: '1', profileId: WASI_PROC_V3_PROFILE,
+      programHash: mainRef.slice('cas:sha256-'.length),
+      async invoke({ runWithEngine }) {
+        const value = await runWithEngine((bytes, imports, hash) => {
+          hashes.add(hash)
+          expect(bytesToHex(sha256Sync(bytes))).toBe(hash)
+          const module = new WebAssembly.Module(bytes.slice())
+          bytes.fill(0)
+          return new WebAssembly.Instance(module, imports)
+        })
+        lastResult = value
+        return { value, usage: (value.output as unknown as WasiProcV3Output).usage, maxCallDepth: 0 }
+      },
+    })
+    const viaEngine = await executeWasiProcV3({
+      cas, descriptor: desc, inputs: { args: ['main'], timeMs: 1_700_000_000_000, intentId: '1'.repeat(64) },
+      context: { drive: drive1 }, partition: 'public', queryTopic, jetRegistry: registry,
+    })
+    expect(hashes.size).toBe(2)
+    expect(viaEngine).toEqual(res)
+    expect(lastResult).toEqual(res)
+    expect(registry.diagnostics()).toMatchObject({ audits: 1, quarantined: [] })
 
     // Fine-grained readsHold: unrelated VFS file edit keeps claim VALID!
     const driveUnrelatedEdit = await seedVfsTree(cas, { '/hello.txt': 'from-prolly-vfs', '/unrelated.txt': 'v2-changed' })

@@ -53,6 +53,8 @@ The `wasi-proc-v3` profile (`putWasiProcV3Descriptor`, format `chronolog-wasi-pr
 
 In the ordinary `executeWasiProcV3` command path, `fd_read` and `fd_pread` copy only the requested ranges from committed drive files and immutable package blobs into guest buffers. A package directory can be inspected without fetching its `libRoot` index. A file stat reads its blob root to determine logical size. The first write to a committed drive file still materializes a writable copy. Repeated append writes grow that copy geometrically. The per-invocation program cache reuses compiled modules on CAS and query retries while each execution gets fresh guest memory.
 
+Compilers that track header identity by inode can set `inputs.packageInodes` to `"path-v1"`. For descendants of `/pkg`, both directory entries and file stat use 2^48 plus the first 48 bits of SHA-256 over the normalized absolute UTF-8 path. Two headers with identical bytes at different paths therefore have independent identities. Older requests retain their original inode values. This option is part of the derivation key.
+
 The virtual `/dev` directory offers `stdin`, `stdout`, `stderr`, `null`, `zero` and `full`. Stream aliases refer to this invocation's descriptors. Writes to `full` report `ENOSPC`. `fd_allocate` can extend a writable file up to the descriptor's memory ceiling. The separate resumable quantum adapter retains its own descriptor model.
 
 For finite standalone continuation chains, see [finite continuation
@@ -220,3 +222,44 @@ A quorum is a fallback. A replay claim can also be proven wrong by anyone, witho
 - **Governance stays trusted.** Administrators choose who may verify. A compromised administrator quorum can appoint colluding verifiers. That risk is the same as for any `$builders` or `$admission` change.
 
 Bounded replay step proofs currently require a source without `$admission` state or binding and refuse `$admission`/`$reducers` mutations. An empty evidence list alone does not establish open history admission; custom admission needs an exact policy-state witness before this proof profile can support it. Full independent replay still supports history-admission policies.
+
+## Public compute workers
+
+`createComputeExecutor` from `@chronolog/peer-session` opens one participant per assigned public log. All host endpoints, identities and genesis documents come from the operator. Provision each worker as a writer on the log. Use a distinct principal per independent worker so each counts separately towards a signature threshold.
+
+```js
+const pool = await createComputeExecutor({
+  targets: [{ genesis, host, identity }],
+  syncIntervalMs: 0,
+  auditMode: true,
+})
+try {
+  const reports = await pool.sync()
+  for (const { status, evidence } of reports) {
+    if (status.syncError || status.interruptedFolds.length || evidence.length) {
+      console.warn(status.syncError, status.interruptedFolds, evidence)
+    }
+  }
+} finally {
+  await pool.close()
+}
+```
+
+Omit the interval to follow service notices with a two-second polling fallback. Independent logs catch up concurrently. Each slot preserves the log's settlement order and runs its derivations, including commands submitted with `attest: 'deferred'`. The session publishes its own signed execution claims. Workers never sign a remote party's supplied answer. Configure readers with `derive.policy` and their chosen signer set and threshold. Only a reader that executes independently can detect a false quorum.
+
+Slots default to memory stores. Supply a dedicated store per slot to keep progress between runs. Automatic checkpoint publication is disabled. Checkpoint trust defaults to administrators and can be disabled explicitly with `checkpointTrust: 'none'`. Private domains remain unavailable because the execution output and reads are public.
+
+## Sharing pinned public builds
+
+Use `createPureBuildCache` from `@chronolog/peer-session/mirror` for a package or tree whose output root is already known independently, for example from a signed lock or a previous local build.
+
+```js
+const cache = createPureBuildCache({ mirror, trustedSigners: new Set(builderKeys), threshold: 2 })
+const pin = { pure: true, drvRef, outputRef, runtime: 'build/v1' }
+// Each builder publishes after reproducing this output.
+await cache.publish(buildCas, pin, builderPublicKeyHex, builderPrivateKey)
+// A different log with the same public derivation can restore the pinned output.
+if (!await cache.restore(consumerCas, pin)) await rebuildLocally()
+```
+
+Only the public output closure and signed build claim are published. The cache rejects salted inputs and private or missing output nodes before upload. Restore checks distinct ML-DSA signers, ignores conflicting signers, verifies all reachable node hashes and requires a complete closure within 16,384 nodes and 64 MiB. A failed transfer or missing quorum is a cache miss. These are artifact transfers. Deterministic folds retain their execution policy, and no remote answer is inserted into the verified execution memo.

@@ -1,4 +1,4 @@
-import { sha256 } from 'chronolog:crypto';
+import { canonicalJson, sha256, verifyMLDSA65 } from 'chronolog:crypto';
 import { derive } from 'chronolog:derive';
 import { componentProgram } from 'chronolog/reducer';
 
@@ -122,6 +122,47 @@ function parseHalt(raw) {
   return { mode, fuelPolicy, maxFuel, quantumFuel, onSuspend };
 }
 
+// Missing fields inherit the ceiling. Empty arrays revoke a capability.
+// Treat paths as complete segments so /mnt/bot cannot match /mnt/bot-2.
+function attenuate(ceiling, request) {
+  if (request === undefined) return ceiling;
+  if (!request || typeof request !== 'object' || Array.isArray(request) ||
+      Object.keys(request).some(k => !['vfsAllow', 'topicWrites', 'fuelBudget'].includes(k))) return null;
+  const result = { ...ceiling };
+  for (const kind of ['vfsAllow', 'topicWrites']) {
+    if (request[kind] === undefined) continue;
+    const list = request[kind];
+    if (!Array.isArray(list) || list.length > 64) return null;
+    const values = [];
+    for (let value of list) {
+      if (typeof value !== 'string' || !value || value.length > 1024) return null;
+      if (kind === 'vfsAllow') {
+        value = value.replace(/\/$/u, '');
+        if (!(value === '/mnt' || value.startsWith('/mnt/')) || value.includes('\0') || value.includes('\\') ||
+            value.slice(1).split('/').some(p => !p || p === '.' || p === '..' || p.length > 255)) return null;
+        if (ceiling.vfsAllow && !ceiling.vfsAllow.some(p => value === p || value.startsWith(p + '/'))) return null;
+      } else if (!/^[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)*$/u.test(value) ||
+                 (ceiling.topicWrites && !ceiling.topicWrites.includes(value))) return null;
+      if (!values.includes(value)) values.push(value);
+    }
+    result[kind] = values.sort();
+  }
+  if (request.fuelBudget !== undefined) {
+    if (!Number.isSafeInteger(request.fuelBudget) || request.fuelBudget < 1 ||
+        (ceiling.fuelBudget !== undefined && request.fuelBudget > ceiling.fuelBudget)) return null;
+    result.fuelBudget = request.fuelBudget;
+  }
+  return result;
+}
+
+function stageWrites(cur, ran, tx) {
+  const topics = ran.proc.capabilities?.topicWrites;
+  if (ran.driveCommands.length > 0) {
+    cur.driveOutput = { opId: tx.opId, commands: ran.driveCommands, ...(topics ? { topics } : {}) };
+  }
+  if (ran.writes) cur.staged = { opId: tx.opId, topics: ran.writes };
+}
+
 function computeProcRoot(p) {
   return sha256(JSON.stringify({
     pid: p.pid,
@@ -133,19 +174,56 @@ function computeProcRoot(p) {
     ramRoot: p.ramRoot,
     exitCode: p.exitCode,
     inboxLen: p.inbox.length,
+    waitReason: p.waitReason,
+    httpRequest: p.httpRequest ?? null,
+    capabilities: p.capabilities ?? {},
   }));
+}
+
+function matchesFence(proc, fence) {
+  return proc.pendingContinuation && fence && typeof fence === 'object' &&
+    fence.incarnation === proc.incarnation &&
+    fence.expectedCheckpointRoot === proc.checkpointRoot &&
+    fence.consumedStepId === proc.pendingContinuation.stepId &&
+    proc.consumedSteps[fence.consumedStepId] !== true;
+}
+
+function receiptData(input, request, tx, ctx) {
+  try {
+    const receipt = typeof input.data === 'string' ? JSON.parse(input.data) : input.data;
+    if (receipt?.format !== 'chronolog-http-response/v1' || receipt.id !== input.requestId ||
+        receipt.signer !== tx.author || receipt.logId !== ctx.logId || typeof ctx.logId !== 'string' ||
+        receipt.requestDigest !== sha256('chronolog/effects/v1/payload:' + canonicalJson(request)) ||
+        !Number.isSafeInteger(receipt.status) || receipt.status < 100 || receipt.status > 599 ||
+        !Number.isSafeInteger(receipt.fetchedAtMs) || receipt.fetchedAtMs < 0 ||
+        !/^[a-f0-9]{64}$/u.test(receipt.sha256) || !/^[a-f0-9]{64}$/u.test(receipt.effectId) ||
+        typeof receipt.signature !== 'string') return null;
+    if (receipt.bodyRef !== undefined) {
+      if (receipt.base64 !== undefined || !/^cas:sha256-[0-9a-f]{64}$/u.test(receipt.bodyRef) ||
+          receipt.bodyRef !== 'cas:sha256-' + (receipt.content?.hash ?? receipt.content?.id)) return null;
+    } else if (typeof receipt.base64 !== 'string' || receipt.base64.length > 5464 || receipt.content !== undefined) return null;
+    const data = canonicalJson(receipt, { maxBytes: 16384, maxNodes: 65536, maxDepth: 32 });
+    const { signature, ...signed } = receipt;
+    return verifyMLDSA65(tx.author, 'chronolog/http/witness/v1:' + canonicalJson(signed), signature) ? data : null;
+  } catch { return null; }
 }
 
 function runOneQuantum(proc, tx, ctx, opts) {
   const nowMs = Number(tx.authorTimestampMs || 0);
-  const quantumFuel = Number.isSafeInteger(opts?.quantumFuel) && opts.quantumFuel > 0
+  const requestedFuel = Number.isSafeInteger(opts?.quantumFuel) && opts.quantumFuel > 0
     ? Math.min(opts.quantumFuel, proc.halt.maxFuel)
     : proc.halt.quantumFuel;
+  const capabilities = proc.capabilities ?? {};
+  const budget = capabilities.fuelBudget;
+  const quantumFuel = budget === undefined ? requestedFuel : Math.min(requestedFuel, budget - Number(proc.fuelUsed));
+  if (!(quantumFuel > 0)) return { ok: false, code: 'proc:fuel_budget' };
   const deliveries = proc.inbox.slice();
   const out = derive({
     fn: proc.descriptorRef,
     inputs: {
       quantum: {
+        inspect: true,
+        ...capabilities,
         entry: proc.entry,
         args: proc.args,
         ...(proc.wasi ? { wasi: true, argv: proc.argv, env: proc.env, cwd: proc.cwd, ...(proc.tty ? { tty: proc.tty } : {}), ...(proc.step === 0 && proc.initialStdin ? { stdin: proc.initialStdin } : {}) } : {}),
@@ -163,9 +241,13 @@ function runOneQuantum(proc, tx, ctx, opts) {
   if (!out || out.rejected !== undefined) {
     return { ok: false, code: 'proc:' + String(out?.rejected ?? 'quantum_failed') };
   }
+  if (budget !== undefined && !(Number(out.cumulativeFuelUsed) <= budget)) return { ok: false, code: 'proc:fuel_budget' };
   const next = {
     ...proc,
     inbox: [],
+    httpRequest: null,
+    fuelUsed: out.cumulativeFuelUsed,
+    openFds: out.status === 'suspended' && Array.isArray(out.openFds) ? out.openFds : [],
     step: proc.step + 1,
     lastTimeMs: nowMs,
     ramRoot: typeof out.memoryRoot === 'string' ? out.memoryRoot : proc.ramRoot,
@@ -180,11 +262,14 @@ function runOneQuantum(proc, tx, ctx, opts) {
     if (proc.halt.mode === 'runToCompletion' || proc.halt.onSuspend === 'abort') {
       return { ok: false, code: 'proc:halt_budget_exceeded' };
     }
-    const waitReason = out.waitReason === 'stdin' ? 'stdin' : (out.waitReason === 'input' ? 'input' : 'quantum');
-    const wakeAtMs = Number.isSafeInteger(out.waitTimeoutMs) && out.waitTimeoutMs > 0
+    const http = out.httpRequest && out.waitReason === 'http:' + out.httpRequest.id;
+    const waitReason = http || out.waitReason === 'stdin' || out.waitReason === 'input' ? out.waitReason : 'quantum';
+    const wakeAtMs = http ? null : Number.isSafeInteger(out.waitTimeoutMs) && out.waitTimeoutMs > 0
       ? nowMs + out.waitTimeoutMs
       : (Number.isSafeInteger(opts?.wakeAtMs) ? opts.wakeAtMs : null);
-    next.status = (waitReason === 'input' || waitReason === 'stdin') ? 'waiting' : 'yielded';
+    if (wakeAtMs !== null && !Number.isSafeInteger(wakeAtMs)) return { ok: false, code: 'proc:invalid_deadline' };
+    next.status = waitReason === 'quantum' ? 'yielded' : 'waiting';
+    next.httpRequest = http ? out.httpRequest : null;
     next.waitReason = waitReason;
     next.checkpointRoot = out.checkpointRoot;
     next.nextDeadlineMs = wakeAtMs;
@@ -215,11 +300,27 @@ function runOneQuantum(proc, tx, ctx, opts) {
     next.checkpointRoot = null;
   }
   if (Array.isArray(out.commands)) driveCommands = out.commands;
+  // Independently check every staged command, including trusted claim results,
+  // before allowing an applyFrom in the same fact.
+  if (capabilities.vfsAllow) {
+    for (const c of driveCommands) {
+      const path = c.arguments?.path;
+      if (!['writeFile', 'delete'].includes(c.command) || typeof path !== 'string' || !path.startsWith('/') ||
+          path.split('/').some(p => p === '.' || p === '..') ||
+          !capabilities.vfsAllow.some(p => '/mnt' + path === p || ('/mnt' + path).startsWith(p + '/'))) {
+        return { ok: false, code: 'proc:path_denied' };
+      }
+    }
+  }
+  if (out.writes && Object.keys(out.writes).some(topic => !capabilities.topicWrites?.includes(topic))) {
+    return { ok: false, code: 'proc:topic_denied' };
+  }
   next.stateRoot = computeProcRoot(next);
   return {
     ok: true,
     proc: next,
     driveCommands,
+    writes: out.writes,
     event: { type: 'proc.exited', payload: { pid: next.pid, exitCode: next.exitCode, value: next.resultValue, ramRoot: next.ramRoot } },
   };
 }
@@ -253,8 +354,19 @@ export const procTreeComponent = {
         return { ok: false, code: 'proc:invalid_permissions' };
       }
       const parentPid = typeof input.parentPid === 'string' && input.parentPid.length > 0 ? input.parentPid : null;
-      if (parentPid !== null && cur.procs[parentPid] === undefined) {
+      if (parentPid !== null && !Object.hasOwn(cur.procs, parentPid)) {
         return { ok: false, code: 'proc:unknown_parent' };
+      }
+      if (parentPid !== null && !checkPermission(cur.procs[parentPid].permissions.fork, cur.procs[parentPid], tx, ctx)) {
+        return { ok: false, code: 'proc:fork_denied' };
+      }
+      const ceiling = parentPid === null ? attenuate({}, ctx.config?.capabilities) : cur.procs[parentPid].capabilities ?? {};
+      const capabilities = ceiling && attenuate(ceiling, input.capabilities);
+      if (!capabilities) return { ok: false, code: 'proc:invalid_capabilities' };
+      if (capabilities.fuelBudget !== undefined) {
+        halt.maxFuel = Math.min(halt.maxFuel, capabilities.fuelBudget);
+        halt.quantumFuel = Math.min(halt.maxFuel, halt.quantumFuel);
+        halt.fuelPolicy = 'lifetime';
       }
 
       const entry = typeof input.entry === 'string' && input.entry.length > 0 ? input.entry : '_start';
@@ -270,6 +382,7 @@ export const procTreeComponent = {
         programRef: typeof input.programRef === 'string' ? input.programRef : null,
         lifecycle,
         halt,
+        capabilities,
         permissions,
         entry,
         wasi,
@@ -281,6 +394,9 @@ export const procTreeComponent = {
         initialStdin: typeof input.stdin === 'string' ? input.stdin : '',
         status: 'running',
         waitReason: null,
+        httpRequest: null,
+        fuelUsed: '0',
+        openFds: [],
         incarnation: 1,
         step: 0,
         checkpointRoot: typeof input.checkpointRoot === 'string' ? input.checkpointRoot : null,
@@ -304,16 +420,13 @@ export const procTreeComponent = {
       proc.stateRoot = computeProcRoot(proc);
 
       const events = [{ type: 'proc.spawned', payload: { pid, parentPid, lifecycle, haltMode: halt.mode } }];
-      let driveOutput = null;
       const runFirst = input.runFirstQuantum !== false;
       if (runFirst) {
         const ran = runOneQuantum(proc, tx, ctx, input);
         if (!ran.ok) return ran;
         proc = ran.proc;
         events.push(ran.event);
-        if (ran.driveCommands.length > 0) {
-          driveOutput = { opId: tx.opId, commands: ran.driveCommands };
-        }
+        stageWrites(cur, ran, tx);
       }
 
       if (parentPid !== null) {
@@ -326,12 +439,11 @@ export const procTreeComponent = {
         const oldest = cur.order.shift();
         if (oldest && cur.procs[oldest]?.status === 'exited') delete cur.procs[oldest];
       }
-      cur.driveOutput = driveOutput;
       return { ok: true, state: cur, events };
     }
 
     const pid = typeof input.pid === 'string' ? input.pid : '';
-    const existing = cur.procs[pid];
+    const existing = Object.hasOwn(cur.procs, pid) ? cur.procs[pid] : null;
     if (!existing) return { ok: false, code: 'proc:unknown_pid' };
 
     if (action === 'step') {
@@ -342,15 +454,21 @@ export const procTreeComponent = {
         return { ok: false, code: 'proc:terminated' };
       }
       let proc = { ...existing, consumedSteps: { ...existing.consumedSteps } };
+      if (proc.httpRequest) return { ok: false, code: 'proc:http_pending' };
+      if (input.deadlineMs !== undefined) {
+        if (!matchesFence(proc, input.fence)) return { ok: false, code: 'proc:continuation_fenced' };
+        if (!Number.isSafeInteger(input.deadlineMs) || input.deadlineMs !== proc.nextDeadlineMs || nowMs < input.deadlineMs) {
+          return { ok: false, code: 'proc:deadline_not_due' };
+        }
+        if (proc.waitReason === 'input') {
+          proc.inbox = [...proc.inbox, { kind: 'timer', timestampMs: nowMs, deadlineMs: input.deadlineMs }];
+        }
+      } else if (proc.status === 'waiting' && proc.inbox.length === 0) {
+        return { ok: false, code: 'proc:input_pending' };
+      }
       if (input.fence && typeof input.fence === 'object') {
         const fence = input.fence;
-        if (
-          !proc.pendingContinuation ||
-          fence.incarnation !== proc.incarnation ||
-          fence.expectedCheckpointRoot !== proc.checkpointRoot ||
-          fence.consumedStepId !== proc.pendingContinuation.stepId ||
-          proc.consumedSteps[fence.consumedStepId] === true
-        ) {
+        if (!matchesFence(proc, fence)) {
           return { ok: false, code: 'proc:continuation_fenced' };
         }
         proc.consumedSteps[fence.consumedStepId] = true;
@@ -360,7 +478,7 @@ export const procTreeComponent = {
       const ran = runOneQuantum(proc, tx, ctx, input);
       if (!ran.ok) return ran;
       cur.procs[pid] = ran.proc;
-      cur.driveOutput = ran.driveCommands.length > 0 ? { opId: tx.opId, commands: ran.driveCommands } : null;
+      stageWrites(cur, ran, tx);
       return { ok: true, state: cur, events: [ran.event] };
     }
 
@@ -371,18 +489,28 @@ export const procTreeComponent = {
       if (existing.status === 'exited' || existing.status === 'killed') {
         return { ok: false, code: 'proc:terminated' };
       }
-      const kind = input.kind === 'message' ? 'message' : 'stdin';
-      const data = typeof input.data === 'string' ? input.data : JSON.stringify(input.data ?? '');
-      if (existing.inbox.length >= MAX_INBOX) return { ok: false, code: 'proc:inbox_full' };
+      const kind = input.kind === 'http' ? 'http' : input.kind === 'message' ? 'message' : 'stdin';
+      if (kind === 'http') {
+        if (!ctx.can('administrator', tx.author)) return { ok: false, code: 'proc:gateway_required' };
+        if (!matchesFence(existing, input.fence) || !existing.httpRequest ||
+            input.requestId !== existing.httpRequest.id || input.step !== true) {
+          return { ok: false, code: 'proc:continuation_fenced' };
+        }
+      } else {
+        if (existing.httpRequest && input.step === true) return { ok: false, code: 'proc:http_pending' };
+        if (existing.inbox.length >= MAX_INBOX) return { ok: false, code: 'proc:inbox_full' };
+      }
+      const data = kind === 'http' ? receiptData(input, existing.httpRequest, tx, ctx) :
+        typeof input.data === 'string' ? input.data : JSON.stringify(input.data ?? '');
+      if (data === null) return { ok: false, code: 'proc:invalid_receipt' };
       let proc = {
         ...existing,
-        inbox: [...existing.inbox, { kind, data, author: principalOf(tx), opId: tx.opId, timestampMs: nowMs }],
+        inbox: [...existing.inbox, { kind, data, ...(kind === 'http' ? { requestId: input.requestId } : {}),
+          author: principalOf(tx), opId: tx.opId, timestampMs: nowMs }],
         lastTimeMs: nowMs,
       };
       proc.stateRoot = computeProcRoot(proc);
       const events = [{ type: 'proc.delivered', payload: { pid, kind, bytes: data.length } }];
-      let driveOutput = null;
-
       if (input.step === true) {
         if (!checkPermission(proc.permissions.compute, proc, tx, ctx)) {
           return { ok: false, code: 'proc:compute_denied' };
@@ -391,10 +519,9 @@ export const procTreeComponent = {
         if (!ran.ok) return ran;
         proc = ran.proc;
         events.push(ran.event);
-        if (ran.driveCommands.length > 0) driveOutput = { opId: tx.opId, commands: ran.driveCommands };
+        stageWrites(cur, ran, tx);
       }
       cur.procs[pid] = proc;
-      cur.driveOutput = driveOutput;
       return { ok: true, state: cur, events };
     }
 
@@ -405,6 +532,7 @@ export const procTreeComponent = {
       if (existing.status === 'exited' || existing.status === 'killed') {
         return { ok: false, code: 'proc:terminated' };
       }
+      if (existing.httpRequest && input.step === true) return { ok: false, code: 'proc:http_pending' };
       const nextTty = parseTty({ ...(existing.tty ?? {}), cols: input.cols, rows: input.rows });
       if (!nextTty) return { ok: false, code: 'proc:invalid_tty' };
       const sendSig = input.signal !== false;
@@ -418,7 +546,6 @@ export const procTreeComponent = {
       };
       proc.stateRoot = computeProcRoot(proc);
       const events = [{ type: 'proc.resized', payload: { pid, cols: nextTty.cols, rows: nextTty.rows } }];
-      let driveOutput = null;
       if (input.step === true) {
         if (!checkPermission(proc.permissions.compute, proc, tx, ctx)) {
           return { ok: false, code: 'proc:compute_denied' };
@@ -427,10 +554,9 @@ export const procTreeComponent = {
         if (!ran.ok) return ran;
         proc = ran.proc;
         events.push(ran.event);
-        if (ran.driveCommands.length > 0) driveOutput = { opId: tx.opId, commands: ran.driveCommands };
+        stageWrites(cur, ran, tx);
       }
       cur.procs[pid] = proc;
-      cur.driveOutput = driveOutput;
       return { ok: true, state: cur, events };
     }
 
@@ -447,6 +573,9 @@ export const procTreeComponent = {
         const killed = {
           ...existing,
           status: 'killed',
+          waitReason: null,
+          httpRequest: null,
+          openFds: [],
           lastSignal: sig,
           exitCode: 128 + signo,
           pendingContinuation: null,
@@ -460,6 +589,7 @@ export const procTreeComponent = {
         return { ok: true, state: cur, events: [{ type: 'proc.killed', payload: { pid, signal: sig, exitCode: killed.exitCode } }] };
       }
       // Catchable interrupt: prepend to inbox and optionally wake & deliver in the exact same fact!
+      if (existing.httpRequest && input.step === true) return { ok: false, code: 'proc:http_pending' };
       let proc = {
         ...existing,
         lastSignal: sig,
@@ -468,7 +598,6 @@ export const procTreeComponent = {
       };
       proc.stateRoot = computeProcRoot(proc);
       const events = [{ type: 'proc.signaled', payload: { pid, signal: sig, signo } }];
-      let driveOutput = null;
       if (input.step === true) {
         if (!checkPermission(proc.permissions.compute, proc, tx, ctx)) {
           return { ok: false, code: 'proc:compute_denied' };
@@ -477,10 +606,9 @@ export const procTreeComponent = {
         if (!ran.ok) return ran;
         proc = ran.proc;
         events.push(ran.event);
-        if (ran.driveCommands.length > 0) driveOutput = { opId: tx.opId, commands: ran.driveCommands };
+        stageWrites(cur, ran, tx);
       }
       cur.procs[pid] = proc;
-      cur.driveOutput = driveOutput;
       return { ok: true, state: cur, events };
     }
 
@@ -495,9 +623,14 @@ export const procTreeComponent = {
         ? input.childPid
         : `${pid}-${tx.opId.slice(0, 8)}`;
       if (cur.procs[childPid] !== undefined) return { ok: false, code: 'proc:pid_exists' };
+      const capabilities = attenuate(existing.capabilities ?? {}, input.capabilities);
+      if (!capabilities || capabilities.fuelBudget <= Number(existing.fuelUsed ?? 0)) {
+        return { ok: false, code: 'proc:invalid_capabilities' };
+      }
 
       const child = {
         ...existing,
+        capabilities,
         pid: childPid,
         parentPid: pid,
         children: [],
@@ -513,8 +646,8 @@ export const procTreeComponent = {
           stepId: tx.opId,
           incarnation: existing.incarnation + 1,
           checkpointRoot: existing.checkpointRoot,
-          reason: 'forked',
-          wakeAtMs: null,
+          reason: existing.waitReason ?? 'forked',
+          wakeAtMs: existing.nextDeadlineMs,
         } : null,
       };
       child.stateRoot = computeProcRoot(child);
@@ -549,6 +682,12 @@ export const procTreeComponent = {
         step: p.step,
         exitCode: p.exitCode,
         nextDeadlineMs: p.nextDeadlineMs,
+        inboxLen: p.inbox.length,
+        pendingContinuation: p.pendingContinuation,
+        openFds: p.openFds ?? [],
+        fuelUsed: p.fuelUsed ?? '0',
+        maxFuel: Math.min(p.halt.maxFuel, p.capabilities?.fuelBudget ?? p.halt.maxFuel),
+        capabilities: p.capabilities ?? {},
       }));
     }
     if (kind === 'describe') {
@@ -559,7 +698,7 @@ export const procTreeComponent = {
         profile: 'wasi-proc-v3',
         drive: cur.drive,
         processCount: Object.keys(cur.procs).length,
-        capabilities: ['spawn', 'step', 'deliver', 'resize', 'signal', 'fork', 'vfs', 'tty', 'canvas-frame'],
+        capabilities: ['spawn', 'step', 'deliver', 'resize', 'signal', 'fork', 'vfs', 'tty', 'canvas-frame', 'await_http', 'timers'],
         supportsBranchPreview: true,
         supportsContinuations: true,
         supportsCowFork: true,

@@ -69,7 +69,8 @@ interface StoredContinuationManifest {
 }
 
 export interface ProcInboxDelivery {
-  readonly kind: 'stdin' | 'message' | 'signal'
+  readonly kind: 'stdin' | 'message' | 'signal' | 'http' | 'timer'
+  readonly requestId?: string
   readonly data?: string
   readonly signal?: string
   readonly signo?: number
@@ -95,7 +96,12 @@ export interface ProcTtySpec {
   readonly blockingStdin?: boolean
 }
 
+type TopicWrite = { readonly command: string; readonly arguments: Record<string, JsonValue> }
+type TopicWrites = Record<string, TopicWrite[]>
+
 interface StoredWasiHostState {
+  readonly httpResultBase64?: string
+  readonly writes?: TopicWrites
   readonly args: readonly string[]
   readonly env: Readonly<Record<string, string>>
   readonly cwd: string
@@ -132,7 +138,10 @@ interface StoredMerkleCheckpoint {
 
 export interface WasiProcV3QuantumOutput {
   readonly status: 'suspended' | 'exited'
-  readonly waitReason?: 'quantum' | 'input' | 'stdin'
+  readonly waitReason?: 'quantum' | 'input' | 'stdin' | `http:${string}`
+  readonly httpRequest?: Readonly<Record<string, JsonValue>>
+  readonly openFds?: readonly number[]
+  readonly writes?: TopicWrites
   readonly waitTimeoutMs?: number | null
   readonly exitCode?: number
   readonly value?: JsonValue
@@ -326,13 +335,18 @@ function normVfsPath(raw: string): string | null {
 /** Build checkpointable WASI preview1 + `chronolog_proc` imports for a resumable WASI continuation. */
 function buildQuantumWasiHost(init: {
   readonly state: StoredWasiHostState
+  readonly vfsAllow: readonly string[] | undefined
+  readonly topicWrites: readonly string[]
   readonly timeMs: number
   readonly intentId: string
 }): {
   readonly imports: WebAssembly.Imports
   readonly bindMemory: (mem: WebAssembly.Memory) => void
   readonly shouldYield: () => boolean
-  readonly waitReason: () => 'quantum' | 'input' | 'stdin'
+  readonly waitReason: () => 'quantum' | 'input' | 'stdin' | `http:${string}`
+  readonly request: () => Readonly<Record<string, JsonValue>> | null
+  readonly openFds: () => readonly number[]
+  readonly writes: TopicWrites
   readonly waitTimeoutMs: () => number | null
   readonly snapshotState: () => StoredWasiHostState
   readonly stagedCommands: () => readonly { readonly command: string; readonly arguments: Readonly<Record<string, JsonValue>> }[]
@@ -356,11 +370,20 @@ function buildQuantumWasiHost(init: {
   let stderrTotal = stderrChunks[0]!.byteLength
   let rngCounter = init.state.rngCounter
   const inbox: ProcInboxDelivery[] = [...init.state.inbox]
+  // Narrowed forks inherit the checkpoint image, but paths and pending
+  // effects outside their new scope cannot be reopened, read or applied.
+  const allowed = (path: string): boolean => init.vfsAllow === undefined ||
+    (normVfsPath(path) === path && init.vfsAllow.some(p => path === p || path.startsWith(p + '/')))
   const overlay = new Map<string, Uint8Array>(
-    Object.entries(init.state.overlayFiles).map(([k, v]) => [k, base64ToBytes(v)]),
+    Object.entries(init.state.overlayFiles).filter(([k]) => allowed('/mnt' + k)).map(([k, v]) => [k, base64ToBytes(v)]),
   )
-  const deleted = new Set<string>(init.state.deletedPaths)
-  let lastOut: Uint8Array = new Uint8Array(0)
+  const deleted = new Set<string>(init.state.deletedPaths.filter(p => allowed('/mnt' + p)))
+  const writes = Object.fromEntries(Object.entries(init.state.writes ?? {}).filter(([topic]) => init.topicWrites.includes(topic)))
+  let writeCount = Object.values(writes).reduce((n, list) => n + list.length, 0)
+  // A fuel poll may split await_http and read_last_out across two quanta.
+  let keepResult = init.state.httpResultBase64 !== undefined
+  let lastOut: Uint8Array = base64ToBytes(init.state.httpResultBase64 ?? '')
+  let httpRequest: (Record<string, JsonValue> & { id: string }) | null = null
   let wantInputYield = false
   let wantYieldReason: 'quantum' | 'input' | 'stdin' = 'quantum'
   let waitTimeout: number | null = null
@@ -373,7 +396,7 @@ function buildQuantumWasiHost(init: {
   let nextFd = 4
   if (init.state.openFds !== undefined) {
     for (const saved of init.state.openFds) {
-      if (saved.fd > 3) {
+      if (saved.fd > 3 && allowed(saved.path)) {
         fds.set(saved.fd, {
           kind: 'file',
           path: saved.path,
@@ -401,6 +424,7 @@ function buildQuantumWasiHost(init: {
   const envBytes = envList.map(e => utf8(e))
 
   const writeOut = (bytes: Uint8Array, outPtr: number, outCap: number): number => {
+    keepResult = false
     lastOut = bytes
     const copyLen = Math.min(bytes.byteLength, outCap >>> 0)
     if (copyLen > 0) u8().set(bytes.subarray(0, copyLen), outPtr >>> 0)
@@ -623,6 +647,7 @@ function buildQuantumWasiHost(init: {
     path_open: (dirFd: number, _dirFlags: number, pathPtr: number, pathLen: number, oflags: number, _rb: bigint, _ri: bigint, fdflags: number, outFdPtr: number) => {
       const full = resolveRel(dirFd, pathPtr, pathLen)
       if (full === null) return 28
+      if (!allowed(full)) return 76 // ENOTCAPABLE
       const sub = stripMnt(full)
       if (sub === null) return 69
       const creat = (oflags & 1) !== 0
@@ -646,6 +671,7 @@ function buildQuantumWasiHost(init: {
     path_unlink_file: (dirFd: number, pathPtr: number, pathLen: number) => {
       const full = resolveRel(dirFd, pathPtr, pathLen)
       if (full === null) return 28
+      if (!allowed(full)) return 76
       const sub = stripMnt(full)
       if (sub === null) return 69
       overlay.delete(sub)
@@ -660,7 +686,27 @@ function buildQuantumWasiHost(init: {
     },
   }
 
+  const stage = (kind: 'db' | 'source') => (tp: number, tl: number, rp: number, rl: number) => {
+    if ((tl >>> 0) > 128 || (rl >>> 0) > 8192 || (tp >>> 0) + tl > u8().length || (rp >>> 0) + rl > u8().length) return -1
+    const topic = readStr(tp, tl) || kind
+    const pattern = kind === 'db' ? /^db(\/[A-Za-z0-9_.-]+)?$/u : /^source(\/[A-Za-z0-9_.-]+)?$/u
+    if (!pattern.test(topic)) return -2
+    if (!init.topicWrites.includes(topic)) return -3
+    if (writeCount >= 64) return -4
+    try {
+      const args = JSON.parse(readStr(rp, rl)) as Record<string, JsonValue>
+      if (!args || Array.isArray(args) || typeof args !== 'object') return -1
+      canonicalJson(args)
+      const command = kind === 'db' ? 'exec' : args.action === 'deleteRef' ? 'deleteRef' : 'push'
+      if (kind === 'source') delete args.action
+      ;(writes[topic] ??= []).push({ command, arguments: args })
+      writeCount++
+      return 0
+    } catch { return -1 }
+  }
   const chronologProc: Record<string, (...a: never[]) => unknown> = {
+    sql_exec: stage('db'),
+    source_push: stage('source'),
     last_out_len: () => lastOut.byteLength,
     read_last_out: (outPtr: number, outCap: number) => {
       const n = Math.min(lastOut.byteLength, outCap >>> 0)
@@ -682,6 +728,34 @@ function buildQuantumWasiHost(init: {
       const ev = inbox.shift()!
       const bytes = utf8(JSON.stringify(ev))
       return writeOut(bytes, outPtr, outCap)
+    },
+    // Cooperative ABI, matching await_input. The guest loops at a metered
+    // poll until a matching, committed observation is available. No host I/O.
+    await_http: (ptr: number, len: number) => {
+      if (len < 1 || len > 8192 || (ptr >>> 0) + len > u8().length) return -1
+      let request: Record<string, JsonValue>
+      try {
+        request = JSON.parse(readStr(ptr, len)) as Record<string, JsonValue>
+        if (request?.format !== 'chronolog-http/v2' || typeof request.id !== 'string' ||
+            !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/u.test(request.id) || Object.hasOwn(Object.prototype, request.id) ||
+            typeof request.url !== 'string' || !request.url.startsWith('https://') ||
+            typeof request.method !== 'string' || !['GET', 'POST', 'PUT', 'PATCH', 'DELETE'].includes(request.method) ||
+            (request.body !== undefined && request.bodyRef !== undefined) ||
+            (request.method === 'GET' && (request.body !== undefined || request.bodyRef !== undefined)) ||
+            (request.bodyRef !== undefined && (typeof request.bodyRef !== 'string' || !CAS_REF_RE.test(request.bodyRef))) ||
+            (request.secret !== undefined && typeof request.secret !== 'string') ||
+            Object.keys(request).some(key => !['format', 'id', 'url', 'method', 'body', 'bodyRef', 'secret'].includes(key)) ||
+            utf8(canonicalJson(request)).length > 8192) return -1
+      } catch { return -1 }
+      const i = inbox.findIndex(d => d.kind === 'http' && d.requestId === request.id)
+      if (i < 0) {
+        httpRequest = { ...request, id: request.id }
+        return 0
+      }
+      const [receipt] = inbox.splice(i, 1)
+      lastOut = utf8(receipt!.data!)
+      keepResult = true
+      return lastOut.length
     },
     await_input: (timeoutMs: number) => {
       if (inbox.length > 0 || stdinOff < stdinBuf.byteLength) return 1
@@ -706,8 +780,11 @@ function buildQuantumWasiHost(init: {
   return {
     imports: { wasi_snapshot_preview1: wasi, chronolog_proc: chronologProc },
     bindMemory: (m) => { memory = m },
-    shouldYield: () => wantInputYield,
-    waitReason: () => (wantInputYield ? wantYieldReason : 'quantum'),
+    shouldYield: () => wantInputYield || httpRequest !== null,
+    waitReason: () => httpRequest !== null ? `http:${httpRequest.id}` : wantInputYield ? wantYieldReason : 'quantum',
+    request: () => httpRequest,
+    openFds: () => [0, 1, 2, ...fds.keys()],
+    writes,
     waitTimeoutMs: () => waitTimeout,
     snapshotState: () => {
       const overlayFiles: Record<string, string> = {}
@@ -727,6 +804,8 @@ function buildQuantumWasiHost(init: {
           dataBase64: bytesToBase64(entry.data),
         }))
       return {
+        ...(keepResult ? { httpResultBase64: bytesToBase64(lastOut) } : {}),
+        ...(writeCount > 0 ? { writes } : {}),
         args: init.state.args,
         env: init.state.env,
         cwd: init.state.cwd,
@@ -871,6 +950,8 @@ export async function executeWasiProcV3Quantum(options: {
         }
       : baseState.tty
     wasiHost = buildQuantumWasiHost({
+      vfsAllow: quantum.vfsAllow === undefined ? undefined : Array.isArray(quantum.vfsAllow) ? quantum.vfsAllow as string[] : [],
+      topicWrites: Array.isArray(quantum.topicWrites) ? quantum.topicWrites as string[] : [],
       state: {
         ...baseState,
         stdinBase64: bytesToBase64(concatBytes(...extraStdin)),
@@ -946,6 +1027,8 @@ export async function executeWasiProcV3Quantum(options: {
     const ckptHash = await cas.put(utf8(canonicalJson(stored as unknown as JsonValue)), [parseCasRef(memoryRoot), stackHash], partition)
     const output: WasiProcV3QuantumOutput = {
       status: 'suspended',
+      ...(wasiHost?.request() ? { httpRequest: wasiHost.request()! } : {}),
+      ...(quantum.inspect === true && wasiHost !== null ? { openFds: wasiHost.openFds() } : {}),
       waitReason: wasiHost !== null ? wasiHost.waitReason() : 'quantum',
       waitTimeoutMs: wasiHost !== null ? wasiHost.waitTimeoutMs() : null,
       checkpointRoot: casRef(ckptHash),
@@ -983,6 +1066,7 @@ export async function executeWasiProcV3Quantum(options: {
       stderr: wasiHost.stderrText(),
       ...(wasiHost.latestFrame() !== null ? { frame: wasiHost.latestFrame() } : {}),
       commands: wasiHost.stagedCommands(),
+      ...(Object.keys(wasiHost.writes).length > 0 ? { writes: wasiHost.writes } : {}),
       remainingInbox: wasiHost.remainingInbox(),
     } : {}),
     usage,

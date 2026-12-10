@@ -6,6 +6,7 @@ import {
 import { MemoryBytesStore, casRef, putBlobDag, putPackageDag } from '@chronolog/records'
 import { buildInvocationWasiProcWasm } from '../../materializer/src/wasi-process-test-fixture.js'
 import { LogApplicationSession } from './log-application.js'
+import { createComputeExecutor } from './compute-executor.js'
 import { admitPrincipal, createLog, createLogIdentity, LogService } from './log-session.js'
 
 const REDUCER = `
@@ -386,4 +387,88 @@ describe('application submissions with same-fact derivation claims', () => {
     expect(await readerAny.query('process', null)).toMatchObject({ count: 3, text: 'echo\0guest deferred' })
     expect(await readerAny.cas.get(programHash, 'public')).toBeNull()
   }, 30_000)
+})
+
+describe('public compute executors', () => {
+  it('counts a restarted worker once and resumes a blocked reader only after the second signature', async context => {
+    const { genesis, host, owner, app, descriptor, programHash } = await setup(context)
+    const alice = createLogIdentity(), bob = createLogIdentity()
+    for (const identity of [alice, bob]) {
+      await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: identity.publicKeyHex, role: 'writer' })
+    }
+    const work = await app.submit({ operationId: 'retry-work', updates: updates('restart'), attest: 'deferred' })
+    await app.sync()
+    expect((await work.finalized()).outcome).toBe('accepted')
+    const run = async (identity: typeof alice) => {
+      const worker = await createComputeExecutor({
+        targets: [{ genesis, host, identity }], auditMode: true, syncIntervalMs: 0,
+      })
+      try {
+        expect(await worker.sync()).toMatchObject([{ signer: identity.publicKeyHex, evidence: [], status: {
+          interruptedFolds: [], pendingOperations: 0, syncError: null,
+        } }])
+      } finally {
+        await worker.close()
+      }
+    }
+    await run(alice)
+    await run(alice)
+    const reader = await LogApplicationSession.open({
+      genesis, identity: createLogIdentity(), host, store: new MemoryBytesStore(), syncIntervalMs: 0, prefetch: false,
+      derive: { policy: { mode: 'claims-only', trustedSigners: new Set([alice.publicKeyHex, bob.publicKeyHex]), threshold: 2 } },
+    })
+    context.onTestFinished(() => reader.close())
+    await reader.session.fetchContent([descriptor.slice('cas:sha256-'.length)], undefined, { links: false })
+    await reader.sync()
+    expect(reader.session.interruptedFolds.get('os')?.message).toContain('DERIVATION_AWAITING_ATTESTATION')
+    expect(await reader.query('process', null)).toBeNull()
+    await run(bob)
+    await reader.sync()
+    expect(reader.session.interruptedFolds.size).toBe(0)
+    expect(await reader.query('process', null)).toMatchObject({ count: 1, text: 'echo\0restart' })
+    expect(await reader.cas.get(programHash, 'public')).toBeNull()
+  }, 60_000)
+
+  it('publishes verifiable independent claims and reaches a two-worker claims-only quorum', async context => {
+    const { genesis, host, app, owner, descriptor, programHash } = await setup(context)
+    const identities = [createLogIdentity(), createLogIdentity()]
+    for (const identity of identities) {
+      await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: identity.publicKeyHex, role: 'writer' })
+    }
+    const workers = await Promise.all(identities.map(identity => createComputeExecutor({
+      targets: [{ genesis, host, identity }], auditMode: true, syncIntervalMs: 0,
+    })))
+    context.onTestFinished(async () => { await Promise.all(workers.map(worker => worker.close())) })
+    const op = await app.submit({ operationId: 'external-work', updates: updates('external-worker'), attest: 'deferred' })
+    await app.sync()
+    expect((await op.finalized()).outcome).toBe('accepted')
+    const statuses = await Promise.all(workers.map(worker => worker.sync()))
+    for (const [i, status] of statuses.entries()) {
+      expect(status).toMatchObject([{
+        logId: genesis.logId, signer: identities[i]!.publicKeyHex,
+        status: { syncError: null, interruptedFolds: [], pendingOperations: 0 }, jets: { auditMode: true },
+      }])
+    }
+    // The author's own result is not trusted. Both workers must independently agree.
+    const reader = await LogApplicationSession.open({
+      genesis, identity: createLogIdentity(), host, store: new MemoryBytesStore(), syncIntervalMs: 0, prefetch: false,
+      derive: { policy: { mode: 'claims-only', trustedSigners: new Set(identities.map(i => i.publicKeyHex)), threshold: 2 } },
+    })
+    context.onTestFinished(() => reader.close())
+    await reader.session.fetchContent([descriptor.slice('cas:sha256-'.length)], undefined, { links: false })
+    await reader.sync()
+    expect(reader.session.interruptedFolds.size).toBe(0)
+    expect(await reader.query('process', null)).toMatchObject({ text: 'echo\0external-worker' })
+    expect(await reader.cas.get(programHash, 'public')).toBeNull()
+    await workers[0]!.close()
+    await expect(workers[0]!.sync()).rejects.toThrow('COMPUTE_CLOSED')
+  })
+
+  it('checks all assigned logs before opening any workers', async context => {
+    const { genesis, host, owner: identity } = await setup(context)
+    const target = { genesis, host, identity }
+    await expect(createComputeExecutor({ targets: [target, target] })).rejects.toThrow('COMPUTE_DUPLICATE_LOG')
+    const privateGenesis = { ...genesis, domains: genesis.domains.map(d => ({ ...d, label: 'team' as const })) }
+    await expect(createComputeExecutor({ targets: [{ ...target, genesis: privateGenesis }] })).rejects.toThrow('COMPUTE_PRIVATE_DOMAIN_UNSUPPORTED')
+  })
 })

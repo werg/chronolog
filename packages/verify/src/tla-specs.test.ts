@@ -18,6 +18,7 @@ const SPECS = [
   'SequenceProofComposition',
   'ControlMirrorDelivery',
   'OwnershipFences',
+  'ProcHttpFences',
   'ObservationFullCuts',
   'InvitationCapsules',
   'ReplaySequencePages',
