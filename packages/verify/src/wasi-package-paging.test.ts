@@ -110,3 +110,65 @@ it('dispatches a root bin, merges env overrides and pages only the selected immu
   expect(cold.getSyncView(computeBlobDagHash(archive.subarray(131072)))).toBeNull()
   expect(actual).toEqual(await run(source, 'read'))
 })
+
+it('exposes deterministic character devices and stages a single write after preallocation and appends', async () => {
+  const wasm = compile(`(module
+    (import "wasi_snapshot_preview1" "path_open" (func $open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
+    (import "wasi_snapshot_preview1" "fd_filestat_get" (func $stat (param i32 i32) (result i32)))
+    (import "wasi_snapshot_preview1" "fd_read" (func $read (param i32 i32 i32 i32) (result i32)))
+    (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
+    (import "wasi_snapshot_preview1" "fd_allocate" (func $allocate (param i32 i64 i64) (result i32)))
+    (import "wasi_snapshot_preview1" "fd_fdstat_set_flags" (func $flags (param i32 i32) (result i32)))
+    (memory (export "memory") 1 2)
+    (data (i32.const 512) "/dev/null/dev/zero/dev/full/dev/stdout/mnt/out")
+    (data (i32.const 256) "TEXT")
+    (func $file (param $start i32) (param $size i32) (result i32)
+      (if (call $open (i32.const 3) (i32.const 0) (local.get $start) (local.get $size)
+            (i32.const 1) (i64.const 66) (i64.const 0) (i32.const 0) (i32.const 16)) (then (unreachable)))
+      (i32.load (i32.const 16)))
+    (func $send (param $fd i32) (result i32)
+      (call $write (local.get $fd) (i32.const 0) (i32.const 1) (i32.const 8)))
+    (func (export "_start") (local $fd i32) (local $count i32)
+      (i32.store (i32.const 0) (i32.const 256))
+      (i32.store (i32.const 4) (i32.const 4))
+      (local.set $fd (call $file (i32.const 512) (i32.const 9)))
+      (if (call $send (local.get $fd)) (then (unreachable)))
+      (if (i32.ne (i32.load (i32.const 8)) (i32.const 4)) (then (unreachable)))
+      (if (call $read (local.get $fd) (i32.const 0) (i32.const 1) (i32.const 8)) (then (unreachable)))
+      (if (i32.load (i32.const 8)) (then (unreachable)))
+      (if (i32.ne (call $send (call $file (i32.const 530) (i32.const 9))) (i32.const 51)) (then (unreachable)))
+      (if (call $send (call $file (i32.const 539) (i32.const 11))) (then (unreachable)))
+      (local.set $fd (call $file (i32.const 550) (i32.const 8)))
+      (if (call $allocate (local.get $fd) (i64.const 0) (i64.const 2)) (then (unreachable)))
+      (if (call $flags (local.get $fd) (i32.const 1)) (then (unreachable)))
+      (loop $again
+        (if (call $send (local.get $fd)) (then (unreachable)))
+        (local.set $count (i32.add (local.get $count) (i32.const 1)))
+        (br_if $again (i32.lt_u (local.get $count) (i32.const 257))))
+      (local.set $fd (call $file (i32.const 521) (i32.const 9)))
+      (if (call $stat (local.get $fd) (i32.const 64)) (then (unreachable)))
+      (if (i32.ne (i32.load8_u (i32.const 80)) (i32.const 2)) (then (unreachable)))
+      (if (call $read (local.get $fd) (i32.const 0) (i32.const 1) (i32.const 8)) (then (unreachable)))
+      (if (i32.ne (i32.load (i32.const 8)) (i32.const 4)) (then (unreachable)))
+      (if (i32.load (i32.const 256)) (then (unreachable)))))`)
+  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+  const program = await putPackageDag(cas, {
+    runtime: WASI_PROC_V3_PROFILE, files: { 'bin/dev.wasm': wasm }, tool: { bin: { dev: 'bin/dev.wasm' } },
+  })
+  const run = () => executeWasiProcV3({
+    cas, partition: 'public', inputs: { args: ['dev'] }, context: {},
+    descriptor: {
+      format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program: program.ref,
+      maxFuel: 1_000_000, maxMemoryBytes: 131072,
+    },
+  })
+  const result = await run()
+  expect(result.output).toMatchObject({
+    stdout: 'TEXT', stderr: '', exitCode: 0,
+    commands: [{
+      command: 'writeFile',
+      arguments: { path: '/out', base64: Buffer.from('\0\0' + 'TEXT'.repeat(257)).toString('base64') },
+    }],
+  })
+  expect(await run()).toEqual(result)
+})

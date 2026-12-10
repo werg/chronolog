@@ -110,13 +110,19 @@ const ERRNO_SUCCESS = 0
 const ERRNO_ACCES = 2
 const ERRNO_BADF = 8
 const ERRNO_EXIST = 20
+const ERRNO_FBIG = 22
 const ERRNO_INVAL = 28
 const ERRNO_ISDIR = 31
 const ERRNO_NOENT = 44
+const ERRNO_NOSPC = 51
 const ERRNO_NOSYS = 52
 const ERRNO_NOTDIR = 54
 const ERRNO_NOTEMPTY = 55
 const ERRNO_ROFS = 69
+
+// Per-invocation character devices. No host device paths or ambient entropy.
+const DEVICE_NAMES = ['full', 'null', 'stderr', 'stdin', 'stdout', 'zero']
+const STDIO_DEVICE_FDS = new Map([['/dev/stdin', 0], ['/dev/stdout', 1], ['/dev/stderr', 2]])
 
 const FILETYPE_CHARACTER_DEVICE = 2
 const FILETYPE_DIRECTORY = 3
@@ -519,7 +525,7 @@ class DemandVfs {
     return idx
   }
 
-  #split(rawPath: string): { readonly ns: 'root' | 'mnt' | 'pkg' | 'tmp'; readonly sub: string } | null {
+  #split(rawPath: string): { readonly ns: 'root' | 'mnt' | 'pkg' | 'tmp' | 'dev'; readonly sub: string } | null {
     const p = normPath(rawPath)
     if (p === null) return null
     if (p === '/') return { ns: 'root', sub: '/' }
@@ -527,6 +533,8 @@ class DemandVfs {
     if (p.startsWith('/mnt/')) return { ns: 'mnt', sub: p.slice(4) }
     if (p === '/pkg') return { ns: 'pkg', sub: '/' }
     if (p.startsWith('/pkg/')) return { ns: 'pkg', sub: p.slice(4) }
+    if (p === '/dev') return { ns: 'dev', sub: '/' }
+    if (p.startsWith('/dev/')) return { ns: 'dev', sub: p.slice(4) }
     if (p === '/tmp') return { ns: 'tmp', sub: '/' }
     if (p.startsWith('/tmp/')) return { ns: 'tmp', sub: p.slice(4) }
     return null
@@ -540,10 +548,15 @@ class DemandVfs {
     return false
   }
 
-  stat(rawPath: string): { readonly kind: 'file' | 'dir' | 'symlink'; readonly ino: number; readonly size: number; readonly mode: number; readonly updatedAtMs: number; readonly target?: string; readonly readOnly: boolean; readonly reader?: BlobDagReader } | null {
+  stat(rawPath: string): { readonly kind: 'file' | 'dir' | 'symlink' | 'device'; readonly ino: number; readonly size: number; readonly mode: number; readonly updatedAtMs: number; readonly target?: string; readonly readOnly: boolean; readonly reader?: BlobDagReader } | null {
     const s = this.#split(rawPath)
     if (s === null) return null
     if (s.ns === 'root') return { kind: 'dir', ino: 1, size: 0, mode: 0o555, updatedAtMs: 0, readOnly: true }
+    if (s.ns === 'dev') {
+      if (s.sub === '/') return { kind: 'dir', ino: 20, size: 0, mode: 0o555, updatedAtMs: 0, readOnly: true }
+      const index = DEVICE_NAMES.indexOf(s.sub.slice(1))
+      return index < 0 ? null : { kind: 'device', ino: 21 + index, size: 0, mode: 0o666, updatedAtMs: 0, readOnly: false }
+    }
     if (s.ns === 'tmp') {
       const n = this.tmpNodes.get(s.sub)
       if (n === undefined) return null
@@ -578,15 +591,19 @@ class DemandVfs {
     return node?.bytes.slice() ?? new Uint8Array(0)
   }
 
-  readdir(rawPath: string): { readonly name: string; readonly kind: 'file' | 'dir' | 'symlink'; readonly ino: number }[] | null {
+  readdir(rawPath: string): { readonly name: string; readonly kind: 'file' | 'dir' | 'symlink' | 'device'; readonly ino: number }[] | null {
     const s = this.#split(rawPath)
     if (s === null) return null
     if (s.ns === 'root') {
       return [
+        { name: 'dev', kind: 'dir', ino: 20 },
         { name: 'mnt', kind: 'dir', ino: 1 },
         { name: 'pkg', kind: 'dir', ino: 3 },
         { name: 'tmp', kind: 'dir', ino: 2 },
       ]
+    }
+    if (s.ns === 'dev') {
+      return s.sub === '/' ? DEVICE_NAMES.map((name, i) => ({ name, kind: 'device' as const, ino: 21 + i })) : null
     }
     if (s.ns === 'tmp') {
       const dir = this.tmpNodes.get(s.sub)
@@ -642,10 +659,12 @@ class DemandVfs {
     return [...byName.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([name, info]) => ({ name, ...info }))
   }
 
+  // File descriptors own their backing buffers. Opening a second descriptor snapshots
+  // via readOverlay(), so the overlay can take the view without another full-file copy.
   writeFile(rawPath: string, bytes: Uint8Array, mode = 0o644): number {
     const s = this.#split(rawPath)
     if (s === null) return ERRNO_INVAL
-    if (s.ns === 'root' || s.ns === 'pkg') return ERRNO_ROFS
+    if (s.ns !== 'tmp' && s.ns !== 'mnt') return ERRNO_ROFS
     const parent = parentOf(s.sub)
     const parentFull = `/${s.ns}${parent === '/' ? '' : parent}`
     const pst = this.stat(parentFull)
@@ -654,7 +673,7 @@ class DemandVfs {
     const cur = this.stat(rawPath)
     if (cur !== null && cur.kind === 'dir') return ERRNO_ISDIR
     const map = s.ns === 'tmp' ? this.tmpNodes : this.mntOverlay
-    map.set(s.sub, { kind: 'file', ino: cur?.ino ?? this.#nextIno++, mode: cur?.mode ?? mode, bytes: bytes.slice(), updatedAtMs: this.#timeMs })
+    map.set(s.sub, { kind: 'file', ino: cur?.ino ?? this.#nextIno++, mode: cur?.mode ?? mode, bytes, updatedAtMs: this.#timeMs })
     if (s.ns === 'mnt') this.mntDeleted.delete(s.sub)
     return ERRNO_SUCCESS
   }
@@ -662,7 +681,7 @@ class DemandVfs {
   mkdir(rawPath: string, mode = 0o755): number {
     const s = this.#split(rawPath)
     if (s === null) return ERRNO_INVAL
-    if (s.ns === 'root' || s.ns === 'pkg') return ERRNO_ROFS
+    if (s.ns !== 'tmp' && s.ns !== 'mnt') return ERRNO_ROFS
     if (s.sub === '/') return ERRNO_EXIST
     if (this.stat(rawPath) !== null) return ERRNO_EXIST
     const parent = parentOf(s.sub)
@@ -678,7 +697,7 @@ class DemandVfs {
   unlink(rawPath: string, requireDir: boolean): number {
     const s = this.#split(rawPath)
     if (s === null) return ERRNO_INVAL
-    if (s.ns === 'root' || s.ns === 'pkg') return ERRNO_ROFS
+    if (s.ns !== 'tmp' && s.ns !== 'mnt') return ERRNO_ROFS
     if (s.sub === '/') return ERRNO_ACCES
     const cur = this.stat(rawPath)
     if (cur === null) return ERRNO_NOENT
@@ -701,7 +720,7 @@ class DemandVfs {
     const from = this.#split(fromRaw)
     const to = this.#split(toRaw)
     if (from === null || to === null) return ERRNO_INVAL
-    if (from.ns !== to.ns || from.ns === 'root' || from.ns === 'pkg') return ERRNO_ROFS
+    if (from.ns !== to.ns || (from.ns !== 'tmp' && from.ns !== 'mnt')) return ERRNO_ROFS
     const st = this.stat(fromRaw)
     if (st === null) return ERRNO_NOENT
     if (st.kind === 'file') {
@@ -847,14 +866,13 @@ class PendingProcQueryError extends Error {
 }
 
 interface OpenFd {
-  readonly kind: 'stdin' | 'stdout' | 'stderr' | 'preopen' | 'file' | 'dir'
+  readonly kind: 'stdin' | 'stdout' | 'stderr' | 'preopen' | 'file' | 'dir' | 'device'
   readonly path: string
   readonly writable: boolean
-  readonly append: boolean
+  append: boolean
   offset: number
   data: Uint8Array
   reader?: BlobDagReader | MerklePageFile
-  dirty: boolean
 }
 
 function fdSize(entry: OpenFd): number {
@@ -862,8 +880,8 @@ function fdSize(entry: OpenFd): number {
 }
 
 // A committed drive file keeps the snapshot it had at open, until the first mutation.
-function resizeFd(entry: OpenFd, length: number): void {
-  const next = new Uint8Array(length)
+function resizeFd(entry: OpenFd, length: number, capacity = length): void {
+  const next = new Uint8Array(capacity).subarray(0, length)
   if (entry.reader !== undefined) {
     entry.reader.readInto(0, next.subarray(0, entry.reader.byteLength))
     delete entry.reader
@@ -883,6 +901,19 @@ export interface ExecuteWasiProcV3Options {
   readonly jetRegistry?: JetRegistry
   readonly auditMode?: boolean
   readonly drvHash?: string
+}
+
+// Geometric growth avoids recopying the full prefix on each successive write(2).
+// Explicit truncation always allocates a fresh backing store, so new holes are zero-filled.
+function prepareWrite(entry: OpenFd, end: number): void {
+  const oldSize = fdSize(entry)
+  if (entry.reader === undefined && end <= oldSize) return
+  const length = Math.max(oldSize, end)
+  if (entry.reader === undefined && length <= entry.data.buffer.byteLength) {
+    entry.data = new Uint8Array(entry.data.buffer, 0, length)
+    return
+  }
+  resizeFd(entry, length, Math.max(length, Math.min(oldSize * 2, oldSize + 16 * 1024 * 1024)))
 }
 
 interface ResolvedProgram {
@@ -942,10 +973,10 @@ function runSingleWasmInstance(
   let lastOut: Uint8Array = new Uint8Array(0)
 
   const fds = new Map<number, OpenFd>([
-    [0, { kind: 'stdin', path: '/dev/stdin', writable: false, append: false, offset: 0, data: invocation.stdin, dirty: false }],
-    [1, { kind: 'stdout', path: '/dev/stdout', writable: true, append: true, offset: 0, data: new Uint8Array(0), dirty: false }],
-    [2, { kind: 'stderr', path: '/dev/stderr', writable: true, append: true, offset: 0, data: new Uint8Array(0), dirty: false }],
-    [3, { kind: 'preopen', path: '/', writable: true, append: false, offset: 0, data: new Uint8Array(0), dirty: false }],
+    [0, { kind: 'stdin', path: '/dev/stdin', writable: false, append: false, offset: 0, data: invocation.stdin }],
+    [1, { kind: 'stdout', path: '/dev/stdout', writable: true, append: true, offset: 0, data: new Uint8Array(0) }],
+    [2, { kind: 'stderr', path: '/dev/stderr', writable: true, append: true, offset: 0, data: new Uint8Array(0) }],
+    [3, { kind: 'preopen', path: '/', writable: true, append: false, offset: 0, data: new Uint8Array(0) }],
   ])
   let nextFd = 4
 
@@ -989,7 +1020,7 @@ function runSingleWasmInstance(
     const p = bufPtr >>> 0
     view.setBigUint64(p, 1n, true) // dev
     view.setBigUint64(p + 8, BigInt(st.ino), true) // ino
-    view.setUint8(p + 16, st.kind === 'dir' ? FILETYPE_DIRECTORY : st.kind === 'symlink' ? FILETYPE_SYMBOLIC_LINK : FILETYPE_REGULAR_FILE)
+    view.setUint8(p + 16, st.kind === 'device' ? FILETYPE_CHARACTER_DEVICE : st.kind === 'dir' ? FILETYPE_DIRECTORY : st.kind === 'symlink' ? FILETYPE_SYMBOLIC_LINK : FILETYPE_REGULAR_FILE)
     view.setBigUint64(p + 24, 1n, true) // nlink
     view.setBigUint64(p + 32, BigInt(st.size), true) // size
     const ns = BigInt(st.updatedAtMs) * 1_000_000n
@@ -1101,7 +1132,7 @@ function runSingleWasmInstance(
       if (entry === undefined) return ERRNO_BADF
       const view = dv()
       const p = outPtr >>> 0
-      const ft = entry.kind === 'stdin' || entry.kind === 'stdout' || entry.kind === 'stderr'
+      const ft = entry.kind === 'device' || entry.kind === 'stdin' || entry.kind === 'stdout' || entry.kind === 'stderr'
         ? FILETYPE_CHARACTER_DEVICE
         : entry.kind === 'preopen' || entry.kind === 'dir' ? FILETYPE_DIRECTORY : FILETYPE_REGULAR_FILE
       view.setUint8(p, ft)
@@ -1111,7 +1142,25 @@ function runSingleWasmInstance(
       view.setBigUint64(p + 16, rights, true)
       return ERRNO_SUCCESS
     },
-    fd_fdstat_set_flags: () => ERRNO_SUCCESS,
+    fd_fdstat_set_flags: (fd: number, flags: number) => {
+      chargeHost()
+      const entry = fds.get(fd)
+      if (entry === undefined) return ERRNO_BADF
+      if (entry.kind === 'file') entry.append = (flags & 1) !== 0
+      return ERRNO_SUCCESS
+    },
+    fd_allocate: (fd: number, offset: bigint, length: bigint) => {
+      chargeHost()
+      const entry = fds.get(fd)
+      if (entry === undefined || entry.kind !== 'file') return ERRNO_BADF
+      if (!entry.writable) return ERRNO_ACCES
+      if (offset < 0n || length <= 0n) return ERRNO_INVAL
+      const end = offset + length
+      if (end <= BigInt(fdSize(entry))) return ERRNO_SUCCESS
+      if (end > BigInt(shared.descriptor.maxMemoryBytes)) return ERRNO_FBIG
+      resizeFd(entry, Number(end))
+      return shared.vfs.writeFile(entry.path, entry.data)
+    },
     fd_filestat_get: (fd: number, outPtr: number) => {
       chargeHost()
       const entry = fds.get(fd)
@@ -1134,23 +1183,23 @@ function runSingleWasmInstance(
       if (!entry.writable) return ERRNO_ACCES
       if (size < 0n || size > BigInt(Number.MAX_SAFE_INTEGER)) return ERRNO_INVAL
       resizeFd(entry, Number(size))
-      entry.dirty = true
       return shared.vfs.writeFile(entry.path, entry.data)
     },
     fd_read: (fd: number, iovsPtr: number, iovsLen: number, nreadPtr: number) => {
       const entry = fds.get(fd)
-      if (entry === undefined || (entry.kind !== 'stdin' && entry.kind !== 'file')) return ERRNO_BADF
+      if (entry === undefined || (entry.kind !== 'stdin' && entry.kind !== 'file' && entry.kind !== 'device')) return ERRNO_BADF
       const view = dv()
       const mem = u8()
       let total = 0
       for (let i = 0; i < (iovsLen >>> 0); i++) {
         const base = view.getUint32((iovsPtr >>> 0) + i * 8, true)
         const len = view.getUint32((iovsPtr >>> 0) + i * 8 + 4, true)
-        const avail = Math.max(0, fdSize(entry) - entry.offset)
+        const avail = entry.kind === 'device' && entry.path !== '/dev/null' ? len : Math.max(0, fdSize(entry) - entry.offset)
         const take = Math.min(len, avail)
         if (take > 0) {
           if (base + take > mem.byteLength) return ERRNO_INVAL
-          if (entry.reader !== undefined) entry.reader.readInto(entry.offset, mem.subarray(base, base + take))
+          if (entry.kind === 'device') mem.fill(0, base, base + take)
+          else if (entry.reader !== undefined) entry.reader.readInto(entry.offset, mem.subarray(base, base + take))
           else mem.set(entry.data.subarray(entry.offset, entry.offset + take), base)
           entry.offset += take
           total += take
@@ -1179,25 +1228,30 @@ function runSingleWasmInstance(
       for (let i = 0; i < (iovsLen >>> 0); i++) {
         const base = view.getUint32((iovsPtr >>> 0) + i * 8, true)
         const len = view.getUint32((iovsPtr >>> 0) + i * 8 + 4, true)
-        const chunk = mem.slice(base, base + len)
+        if (base + len > mem.byteLength) return ERRNO_INVAL
+        if (len === 0) continue
+        if (entry.kind === 'device' && entry.path === '/dev/full') {
+          chargeHost()
+          return ERRNO_NOSPC
+        }
+        const chunk = mem.subarray(base, base + len)
         if (entry.kind === 'stdout') {
-          if (stdoutTotal + chunk.byteLength <= MAX_STDIO_BYTES) stdoutChunks.push(chunk)
+          if (stdoutTotal + chunk.byteLength <= MAX_STDIO_BYTES) stdoutChunks.push(chunk.slice())
           stdoutTotal += chunk.byteLength
         } else if (entry.kind === 'stderr') {
-          if (stderrTotal + chunk.byteLength <= MAX_STDIO_BYTES) stderrChunks.push(chunk)
+          if (stderrTotal + chunk.byteLength <= MAX_STDIO_BYTES) stderrChunks.push(chunk.slice())
           stderrTotal += chunk.byteLength
         } else if (entry.kind === 'file') {
           const pos = entry.append ? fdSize(entry) : entry.offset
           const end = pos + chunk.byteLength
-          if (entry.reader !== undefined || end > entry.data.byteLength) resizeFd(entry, Math.max(fdSize(entry), end))
+          prepareWrite(entry, end)
           entry.data.set(chunk, pos)
           entry.offset = end
-          entry.dirty = true
         }
         total += len
       }
       chargeHost(total)
-      if (entry.kind === 'file' && entry.dirty) {
+      if (entry.kind === 'file' && total > 0) {
         const rc = shared.vfs.writeFile(entry.path, entry.data)
         if (rc !== ERRNO_SUCCESS) return rc
       }
@@ -1249,7 +1303,7 @@ function runSingleWasmInstance(
         view.setBigUint64((bufPtr >>> 0) + off, BigInt(i + 1), true)
         view.setBigUint64((bufPtr >>> 0) + off + 8, BigInt(it.ino), true)
         view.setUint32((bufPtr >>> 0) + off + 16, nameBytes.byteLength, true)
-        view.setUint8((bufPtr >>> 0) + off + 20, it.kind === 'dir' ? FILETYPE_DIRECTORY : it.kind === 'symlink' ? FILETYPE_SYMBOLIC_LINK : FILETYPE_REGULAR_FILE)
+        view.setUint8((bufPtr >>> 0) + off + 20, it.kind === 'device' ? FILETYPE_CHARACTER_DEVICE : it.kind === 'dir' ? FILETYPE_DIRECTORY : it.kind === 'symlink' ? FILETYPE_SYMBOLIC_LINK : FILETYPE_REGULAR_FILE)
         off += 24
         const copy = Math.min(nameBytes.byteLength, cap - off)
         mem.set(nameBytes.subarray(0, copy), (bufPtr >>> 0) + off)
@@ -1264,7 +1318,6 @@ function runSingleWasmInstance(
       chargeHost()
       const entry = fds.get(fd)
       if (entry === undefined) return ERRNO_BADF
-      if (entry.kind === 'file' && entry.dirty) shared.vfs.writeFile(entry.path, entry.data)
       if (fd > 3) fds.delete(fd)
       return ERRNO_SUCCESS
     },
@@ -1292,7 +1345,18 @@ function runSingleWasmInstance(
       if (wantDir && st.kind !== 'dir') return ERRNO_NOTDIR
       if (st.kind === 'dir') {
         const fd = nextFd++
-        fds.set(fd, { kind: 'dir', path: full, writable: !st.readOnly, append: false, offset: 0, data: new Uint8Array(0), dirty: false })
+        fds.set(fd, { kind: 'dir', path: full, writable: !st.readOnly, append: false, offset: 0, data: new Uint8Array(0) })
+        dv().setUint32(outFdPtr >>> 0, fd, true)
+        return ERRNO_SUCCESS
+      }
+      if (st.kind === 'device') {
+        const target = STDIO_DEVICE_FDS.get(full)
+        const device: OpenFd | undefined = target === undefined
+          ? { kind: 'device', path: full, writable: true, append: false, offset: 0, data: new Uint8Array(0) }
+          : fds.get(target)
+        if (device === undefined) return ERRNO_BADF
+        const fd = nextFd++
+        fds.set(fd, device)
         dv().setUint32(outFdPtr >>> 0, fd, true)
         return ERRNO_SUCCESS
       }
@@ -1304,7 +1368,7 @@ function runSingleWasmInstance(
         if (rc !== ERRNO_SUCCESS) return rc
       }
       const fd = nextFd++
-      fds.set(fd, { kind: 'file', path: full, writable: !st.readOnly, append, offset: 0, data, ...(reader === undefined ? {} : { reader }), dirty: trunc })
+      fds.set(fd, { kind: 'file', path: full, writable: !st.readOnly, append, offset: 0, data, ...(reader === undefined ? {} : { reader }) })
       dv().setUint32(outFdPtr >>> 0, fd, true)
       return ERRNO_SUCCESS
     },
@@ -1556,9 +1620,6 @@ function runSingleWasmInstance(
       if ((runtime.depthGlobal.value as number) > WASM_MAX_CALL_DEPTH) throw new WasmStackExhaustedError()
       throw err
     }
-  }
-  for (const fd of fds.values()) {
-    if (fd.kind === 'file' && fd.dirty) shared.vfs.writeFile(fd.path, fd.data)
   }
   return { exitCode, stdout: concatBytes(...stdoutChunks), stderr: concatBytes(...stderrChunks) }
 }
