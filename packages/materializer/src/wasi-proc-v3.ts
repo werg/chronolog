@@ -873,6 +873,7 @@ interface OpenFd {
   offset: number
   data: Uint8Array
   reader?: BlobDagReader | MerklePageFile
+  packageDir?: NonNullable<ReturnType<DemandVfs['readdir']>>
 }
 
 function fdSize(entry: OpenFd): number {
@@ -1289,21 +1290,34 @@ function runSingleWasmInstance(
     fd_readdir: (fd: number, bufPtr: number, bufLen: number, cookie: bigint, outUsedPtr: number) => {
       const entry = fds.get(fd)
       if (entry === undefined || (entry.kind !== 'dir' && entry.kind !== 'preopen')) return ERRNO_BADF
-      const items = shared.vfs.readdir(entry.path)
+      if (cookie < 0n) return ERRNO_INVAL
+      const items = entry.packageDir ?? shared.vfs.readdir(entry.path)
       if (items === null) return ERRNO_NOENT
+      if (entry.path === '/pkg' || entry.path.startsWith('/pkg/')) entry.packageDir = items
       const startIdx = Number(cookie)
       const view = dv()
       const mem = u8()
       let off = 0
       const cap = bufLen >>> 0
-      for (let i = startIdx; i < items.length; i++) {
+      for (let i = startIdx; i < items.length && off < cap; i++) {
         const it = items[i]!
         const nameBytes = utf8(it.name)
-        if (off + 24 > cap) break
-        view.setBigUint64((bufPtr >>> 0) + off, BigInt(i + 1), true)
-        view.setBigUint64((bufPtr >>> 0) + off + 8, BigInt(it.ino), true)
-        view.setUint32((bufPtr >>> 0) + off + 16, nameBytes.byteLength, true)
-        view.setUint8((bufPtr >>> 0) + off + 20, it.kind === 'device' ? FILETYPE_CHARACTER_DEVICE : it.kind === 'dir' ? FILETYPE_DIRECTORY : it.kind === 'symlink' ? FILETYPE_SYMBOLIC_LINK : FILETYPE_REGULAR_FILE)
+        // WASI preview1 truncates the final dirent, even inside its 24-byte header.
+        // A short result signals EOF to wasi-libc and can hide later Python modules.
+        const partial = cap - off < 24
+        const header = partial ? new DataView(new ArrayBuffer(24)) : view
+        const base = partial ? 0 : (bufPtr >>> 0) + off
+        header.setBigUint64(base, BigInt(i + 1), true)
+        header.setBigUint64(base + 8, BigInt(it.ino), true)
+        header.setUint32(base + 16, nameBytes.byteLength, true)
+        const type = it.kind === 'device' ? FILETYPE_CHARACTER_DEVICE : it.kind === 'dir' ? FILETYPE_DIRECTORY
+          : it.kind === 'symlink' ? FILETYPE_SYMBOLIC_LINK : FILETYPE_REGULAR_FILE
+        header.setUint32(base + 20, type, true) // d_type followed by three padding bytes
+        if (partial) {
+          mem.set(new Uint8Array(header.buffer, 0, cap - off), (bufPtr >>> 0) + off)
+          off = cap
+          break
+        }
         off += 24
         const copy = Math.min(nameBytes.byteLength, cap - off)
         mem.set(nameBytes.subarray(0, copy), (bufPtr >>> 0) + off)
