@@ -73,6 +73,7 @@ export const MACHINE_BUILTIN_DESCRIPTOR = JSON.stringify({
   abi: 'chronolog-machine-reactor/v1: cm_init cm_boot cm_step cm_stop_arg0 cm_stop_arg1 cm_cycles cm_mtime cm_9p_request cm_9p_complete cm_vsock_push cm_vsock_drain cm_uart_drain cm_snapshot cm_commit cm_alloc cm_free cm_out_ptr; imports chronolog_pages only',
   ram: { pageSize: MACHINE_PAGE_SIZE, slot: 0 },
   snapshot: 'device snapshot bytes in a 64 KiB MerklePageFile',
+  boot: 'open({ boot }): a fresh machine (no snapshot, no RAM) given cm_boot the bundle bytes of a 64 KiB MerklePageFile',
   metering: { cycles: 'wasmOps', cyclesPerFuel: MACHINE_CYCLES_PER_FUEL, stepClamp: 'affordable cycles', pages: 'per CAS node', bytes: 'hostBytesFuel' },
   stop: ['cycles', 'wfi', 'virtio9p', 'halted', 'fatal', 'virtioMmio9p', 'virtioMmioVsock'],
 })
@@ -99,6 +100,7 @@ interface ReactorExports {
   cm_free(ptr: number, len: number): void
   cm_out_ptr(): number
   cm_init(ptr: number, len: number, profile: number, ramSize: bigint): number
+  cm_boot(ptr: number, len: number): number
   cm_step(maxCycles: bigint, advanceMtime: bigint): number
   cm_resume?(maxCycles: bigint): number
   cm_stop_arg0(): bigint
@@ -146,6 +148,12 @@ export interface MachineOpenOptions {
   readonly module: WebAssembly.Module
   readonly snapshotRoot: string | null
   readonly ramRoot: string | null
+  /**
+   * A fresh machine booted from a bundle (`[fw_len][img_len][initrd_len][args_len][fw][img][initrd][args]`,
+   * little-endian u32 lengths, as a page file in the store) instead of restored: how a machine image
+   * is made by a derivation. Exclusive with `snapshotRoot` and `ramRoot`.
+   */
+  readonly bootRoot?: string | null
   readonly profile: number
   readonly ramSize: number
   readonly onMissingCas: (hash: string, parent?: string) => never
@@ -210,6 +218,11 @@ export class MachineInstance {
     const rc = this.#withInput(snapshot, (p, n) => this.#x.cm_init(p, n, options.profile, BigInt(options.ramSize)))
     if (rc !== 0 && this.#miss !== null) throw this.takeMiss()
     if (rc !== 0) throw new Error(`MACHINE_RESTORE_FAILED:${rc}`)
+    if (options.bootRoot != null) {
+      const bundle = this.#readPageFile(options.bootRoot)
+      const booted = this.#withInput(bundle, (p, n) => this.#x.cm_boot(p, n))
+      if (booted !== 0) throw new Error(`MACHINE_BOOT_FAILED:${booted}`)
+    }
   }
 
   #pageFile(root: string | null): MerklePageFile {
@@ -251,9 +264,8 @@ export class MachineInstance {
 
   /** After `pageMissing`, once the store holds the node: the rest of that step, `maxCycles` being what it had left. */
   resume(maxCycles: number): MachineStepResult {
-    const resume = this.#x.cm_resume
-    if (resume === undefined) throw new Error('MACHINE_NOT_RESUMABLE')
-    return this.#stop(resume(BigInt(maxCycles)))
+    if (this.#x.cm_resume === undefined) throw new Error('MACHINE_NOT_RESUMABLE')
+    return this.#stop(this.#x.cm_resume(BigInt(maxCycles)))
   }
 
   /** The error the missing node raised (a `MissingDependencyError` from `onMissingCas`), once. */

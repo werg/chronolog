@@ -1848,7 +1848,7 @@ export class QuickJsSandbox {
       const own = (h: QuickJSHandle): QuickJSHandle => { owned.push(h); return h }
       try {
         const preludeFailure = (): ReducerInvocationResult => {
-          if (interruption !== null) throw interruption as Error
+          if (interruption !== null) throw interruption
           if (timedOut) throw new OperationalTimeoutError()
           if (memoryExceeded) return { ok: false, code: 'vm:limit', detail: 'out of memory' }
           if (fuel.exhausted) return { ok: false, code: 'vm:fuel_exhausted' }
@@ -2611,7 +2611,7 @@ export class QuickJsSandbox {
             }
             bindFn('machineOpen', (optsH) => {
               const optsJson = exactString(optsH)
-              const opts = JSON.parse(optsJson) as { emulator?: unknown; snapshot?: unknown; ramRoot?: unknown; profile?: unknown; ramSize?: unknown }
+              const opts = JSON.parse(optsJson) as { emulator?: unknown; snapshot?: unknown; ramRoot?: unknown; profile?: unknown; ramSize?: unknown; boot?: unknown }
               const emulator = rootOrNull(opts.emulator, 'EMULATOR')
               if (emulator === null || !grant.emulators.includes(emulator)) throw new Error('MACHINE_EMULATOR_NOT_GRANTED')
               const ramSize = opts.ramSize ?? 256 * 1024 * 1024
@@ -2620,6 +2620,9 @@ export class QuickJsSandbox {
               if (profile !== 1 && profile !== 2 && profile !== 3) throw new Error('MACHINE_PROFILE_INVALID')
               const snapshotRoot = rootOrNull(opts.snapshot, 'SNAPSHOT')
               const ramRoot = rootOrNull(opts.ramRoot, 'RAM_ROOT')
+              // A fresh machine started from a boot bundle (firmware, kernel, initrd, arguments) instead of a snapshot
+              const bootRoot = rootOrNull(opts.boot, 'BOOT')
+              if (bootRoot !== null && (snapshotRoot !== null || ramRoot !== null)) throw new Error('MACHINE_BOOT_WITH_STATE')
               // A machine that failed to open is opened afresh (its partial charges were never logged)
               const id = logged('open', optsJson, (list) => {
                 const module = machineEmulatorModule(metered.cas, emulator, h => tripMissing(h, 'cas'))
@@ -2630,6 +2633,7 @@ export class QuickJsSandbox {
                   module,
                   snapshotRoot,
                   ramRoot,
+                  bootRoot,
                   profile,
                   ramSize,
                   onMissingCas: (h, parent) => tripMissing(h, 'cas', parent),

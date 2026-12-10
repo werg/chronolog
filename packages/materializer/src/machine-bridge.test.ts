@@ -125,4 +125,48 @@ describe('chronolog:machine', () => {
     expect(other.ok).toBe(false)
     if (!other.ok) expect(`${other.code} ${other.detail ?? ''}`).toContain('MACHINE_EMULATOR_NOT_GRANTED')
   })
+
+  it('boots a fresh machine from a bundle in the store, the same on every replica; never over a restored one', async () => {
+    const env = await setup()
+    // [fw_len][img_len][initrd_len][args_len][fw][img][initrd][args]: the counter as the kernel
+    const args = utf8('console=ttyS0')
+    const bundle = new Uint8Array(16 + COUNTER_PROGRAM.byteLength + args.byteLength)
+    const dv = new DataView(bundle.buffer)
+    dv.setUint32(0, 0, true); dv.setUint32(4, COUNTER_PROGRAM.byteLength, true); dv.setUint32(8, 0, true); dv.setUint32(12, args.byteLength, true)
+    bundle.set(COUNTER_PROGRAM, 16)
+    bundle.set(args, 16 + COUNTER_PROGRAM.byteLength)
+    const file = new MerklePageFile({ dbRoot: null, cas: env.cas, partition: 'public', pageSize: 65536, onMissingCas: missing })
+    file.writeFrom(0, bundle)
+    const bootRef = `cas:sha256-${file.commit()}`
+    const BOOT_MODULE = `
+import { open } from 'chronolog:machine';
+export default {
+  reduce(state, tx) {
+    const p = tx.payload;
+    const m = open({ emulator: p.emulator, boot: p.boot, ...(p.withRam ? { ramRoot: p.ramRoot } : {}), ramSize: 67108864 });
+    const stop = m.step(3000);
+    const roots = m.checkpoint();
+    m.close();
+    return { ok: true, state: { ...roots, stop } };
+  },
+};
+`
+    const bootMod = `cas:sha256-${await env.cas.put(utf8(BOOT_MODULE), [], 'public')}`
+    const sandbox = new QuickJsSandbox()
+    const run = (extra: Record<string, unknown>) => sandbox.invoke(invocation({ ...env, modRef: bootMod }, null, [], {
+      payload: { emulator: `cas:sha256-${env.emulator}`, boot: bootRef, ramRoot: `cas:sha256-${env.ramRoot}`, ...extra },
+      machine: { emulators: [env.emulator], maxRamBytes: 67108864 },
+    }))
+    const a = await run({})
+    const b = await run({})
+    if (!a.ok || !b.ok) throw new Error(JSON.stringify([a, b]).slice(0, 500))
+    const sa = (a.value as { state: MachineState & { stop: { kind: string; cycles: number } } }).state
+    const sb = (b.value as { state: MachineState }).state
+    expect(sa.stop.cycles).toBeGreaterThan(0)
+    expect(sa.ramRoot).toBe(sb.ramRoot)
+    expect(sa.snapshot).toBe(sb.snapshot)
+    const refused = await run({ withRam: true })
+    expect(refused.ok).toBe(false)
+    if (!refused.ok) expect(`${refused.code} ${refused.detail ?? ''}`).toContain('MACHINE_BOOT_WITH_STATE')
+  })
 })
