@@ -36,7 +36,7 @@ export const PROC_IMPORT_MODULE = 'chronolog_proc'
 export const ALLOWED_PROC_IMPORTS = new Set([
   'log_query', 'sql_query', 'sql_exec', 'source_query', 'source_push',
   'cas_get', 'cas_put', 'sha256', 'sha1', 'deflate_raw', 'inflate_raw',
-  'spawn', 'last_out_len', 'read_last_out',
+  'spawn', 'last_out_len', 'read_last_out', 'poll_event', 'await_input',
 ])
 
 /** Export name of the injected fuel counter global (reserved; user modules may not export it). */

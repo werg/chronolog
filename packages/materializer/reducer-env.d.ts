@@ -569,3 +569,11 @@ declare module 'chronolog/proc-quantum' {
   export const procQuantumComponent: BuiltReducer
   export default procQuantumComponent
 }
+
+declare module 'chronolog/proc-tree' {
+  import type { BuiltReducer } from 'chronolog/reducer'
+  export const PROC_TREE_FORMAT: string
+  export const PROC_SPEC_FORMAT: string
+  export const procTreeComponent: BuiltReducer
+  export default procTreeComponent
+}

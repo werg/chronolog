@@ -55,6 +55,20 @@ export interface WasmContinuationQuantumOptions {
   readonly maxFuel: number
   /** This transition's allowance. A later transition may choose a different allowance. */
   readonly quantumFuel: number
+  /** Optional host imports (e.g. `wasi_snapshot_preview1` / `chronolog_proc`) for WASI continuations. */
+  readonly extraImports?: WebAssembly.Imports
+  /** Optional callback receiving the live guest linear memory right after instantiation. */
+  readonly onMemory?: (memory: WebAssembly.Memory) => void
+  /** Optional cooperative yield predicate checked at poll sites (e.g. `chronolog_proc.await_input`). */
+  readonly shouldYield?: () => boolean
+}
+
+export class WasmContinuationExitSignal extends Error {
+  readonly code: number
+  constructor(code: number) {
+    super(`WASM_CONTINUATION_EXIT:${code}`)
+    this.code = code
+  }
 }
 interface QuantumObservations {
   readonly memory: Uint8Array
@@ -244,7 +258,7 @@ export async function runWasmContinuationQuantum(
     if (state === 2) { functionExport(instance, 'asyncify_stop_rewind')(); return }
     if (state !== 0) return fail('ASYNCIFY_STATE')
     const remaining = globalExport(instance, WASM_FUEL_GLOBAL_EXPORT).value as bigint
-    if (remaining > threshold) return
+    if (remaining > threshold && options.shouldYield?.() !== true) return
     const stack = memoryExport(instance, WASM_CONTINUATION_STACK)
     // This memory is compiler-private. Clearing unused bytes makes repeated checkpoints exact.
     new Uint8Array(stack.buffer).fill(0)
@@ -255,8 +269,12 @@ export async function runWasmContinuationQuantum(
     functionExport(instance, 'asyncify_start_unwind')(0)
   }
   // The compiler rejects Wasm start functions, so the import cannot run during construction.
-  const instance = new WebAssembly.Instance(module, { [WASM_CONTINUATION_IMPORT_MODULE]: { [WASM_CONTINUATION_IMPORT_NAME]: poll } })
+  const instance = new WebAssembly.Instance(module, {
+    ...(options.extraImports ?? {}),
+    [WASM_CONTINUATION_IMPORT_MODULE]: { [WASM_CONTINUATION_IMPORT_NAME]: poll },
+  })
   const memory = memoryExport(instance, WASM_CONTINUATION_MEMORY)
+  options.onMemory?.(memory)
   const stack = memoryExport(instance, WASM_CONTINUATION_STACK)
   if (previous !== undefined) {
     if (previous.memory.length < memory.buffer.byteLength) return fail('CHECKPOINT_MEMORY')
@@ -290,11 +308,15 @@ export async function runWasmContinuationQuantum(
     value = functionExport(instance, entryName)(...decodeArgs(entry.params, argsImage))
     if (suspended) functionExport(instance, 'asyncify_stop_unwind')()
   } catch (error) {
-    if ((fuelGlobal.value as bigint) < 0n) return fail('FUEL_EXHAUSTED')
-    if ((globalExport(instance, WASM_DEPTH_GLOBAL_EXPORT).value as number) > WASM_MAX_CALL_DEPTH) return fail('DEPTH_EXHAUSTED')
-    if (suspended) return fail('STACK_EXHAUSTED')
-    if (error instanceof WebAssembly.RuntimeError) return fail('GUEST_TRAP')
-    throw error
+    if (error instanceof WasmContinuationExitSignal) {
+      value = error.code
+    } else {
+      if ((fuelGlobal.value as bigint) < 0n) return fail('FUEL_EXHAUSTED')
+      if ((globalExport(instance, WASM_DEPTH_GLOBAL_EXPORT).value as number) > WASM_MAX_CALL_DEPTH) return fail('DEPTH_EXHAUSTED')
+      if (suspended) return fail('STACK_EXHAUSTED')
+      if (error instanceof WebAssembly.RuntimeError) return fail('GUEST_TRAP')
+      throw error
+    }
   }
   if (functionExport(instance, 'asyncify_get_state')() !== 0) return fail('ASYNCIFY_STATE')
   const memoryImage = new Uint8Array(memory.buffer).slice()

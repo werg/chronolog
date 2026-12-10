@@ -857,6 +857,14 @@ export class LogApplicationSession {
     return app
   }
 
+  /** Diagnostics for any `JetRegistry` attached to this session (`null` when no jets are registered). */
+  jetDiagnostics(): { readonly auditMode: boolean; readonly registry: ReturnType<JetRegistry['diagnostics']> | null } {
+    return {
+      auditMode: this.#openOptions.auditMode === true,
+      registry: this.#openOptions.jetRegistry?.diagnostics() ?? null,
+    }
+  }
+
   get logId(): string {
     return this.genesis.logId
   }

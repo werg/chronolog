@@ -1542,6 +1542,8 @@ export async function executeWasiProcV3(options: ExecuteWasiProcV3Options): Prom
       programRef: descriptor.program,
       descriptorMaxFuel: descriptor.maxFuel,
       quantum: inputs.quantum,
+      ...(typeof inputs.timeMs === 'number' ? { timeMs: inputs.timeMs } : {}),
+      ...(typeof inputs.intentId === 'string' ? { intentId: inputs.intentId } : {}),
       partition,
     })
     if (drvHash !== undefined && qRes.reads.pure) storePureWasiProcV3Memo(drvHash, qRes)
@@ -1650,6 +1652,7 @@ export async function executeWasiProcV3(options: ExecuteWasiProcV3Options): Prom
     const jetRes = await jet.invoke({ programHash, descriptor, inputs, context } satisfies WasiProcV3JetInput, undefined)
     const candidate = jetRes.value as { readonly output: JsonValue; readonly reads: WasiProcV3Reads }
     if (jetRegistry!.shouldAudit(drvHash ?? intentId)) {
+      jetRegistry!.recordAudit()
       const oracle = await runCanonical()
       if (canonicalJson(candidate as unknown as JsonValue) !== canonicalJson(oracle as unknown as JsonValue)) {
         jetRegistry!.recordDivergence(jet, 'wasi-proc-v3 differential mismatch')

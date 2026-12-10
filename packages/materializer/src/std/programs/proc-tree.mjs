@@ -1,0 +1,550 @@
+import { sha256 } from 'chronolog:crypto';
+import { derive } from 'chronolog:derive';
+import { componentProgram } from 'chronolog/reducer';
+
+/**
+ * `chronolog/proc-tree` (`chronolog-proc-spec/v1`): Declarative Process Tree Reducer.
+ *
+ * Manages an entire tree of ephemeral and resident Wasm/WASI processes inside ONE topic
+ * (no per-child authority `bindTopic` required!), with:
+ * - Declarative `spawn` specifying `lifecycle` (`ephemeral` | `resident`), deterministic `halt`
+ *   policy (`runToCompletion` | `quantum` with `quantumFuel`, `maxFuel`, `fuelPolicy`, `onSuspend`),
+ *   and fine-grained per-process `permissions` (`compute`, `deliver`, `signal`, `fork`).
+ * - Deterministic `deliver` inbox (`stdin` | `message`) driving incoming information into a
+ *   suspended continuation (with optional immediate `step: true` in the same fact).
+ * - Catchable interrupts & hard kills via `signal` (`SIGINT`, `SIGTERM`, `SIGUSR1`, `SIGHUP`, `SIGKILL`).
+ * - Permissioned continuation stepping (`step`) with continuation fencing and 4 KiB Merkle-paged
+ *   `ramRoot` + `checkpointRoot` + optional atomic `vfs.applyFrom` (`driveOutput`).
+ * - O(1) CoW `fork` cloning a child PID sharing `checkpointRoot` & `ramRoot` with zero bytes copied.
+ */
+
+export const PROC_TREE_FORMAT = 'chronolog-proc-tree/v1';
+export const PROC_SPEC_FORMAT = 'chronolog-proc-spec/v1';
+const MAX_PROCS = 256;
+const MAX_INBOX = 128;
+const MAX_REMEMBERED = 128;
+const PID_RE = /^[A-Za-z0-9._-]{1,64}$/u;
+
+const SIGNAL_NUMBERS = {
+  SIGHUP: 1,
+  SIGINT: 2,
+  SIGQUIT: 3,
+  SIGKILL: 9,
+  SIGUSR1: 10,
+  SIGUSR2: 12,
+  SIGTERM: 15,
+};
+
+function normalizeState(state) {
+  if (!state || typeof state !== 'object' || state.format !== PROC_TREE_FORMAT) {
+    return {
+      format: PROC_TREE_FORMAT,
+      drive: 'vfs',
+      procs: {},
+      order: [],
+      driveOutput: null,
+    };
+  }
+  return {
+    format: PROC_TREE_FORMAT,
+    drive: typeof state.drive === 'string' ? state.drive : 'vfs',
+    procs: { ...(state.procs || {}) },
+    order: Array.isArray(state.order) ? state.order.slice() : [],
+    driveOutput: null,
+  };
+}
+
+function principalOf(tx) {
+  return typeof tx.account === 'string' && tx.account !== '' ? tx.account : String(tx.author);
+}
+
+function hasWriter(ctx, author) {
+  const cfg = ctx.config && typeof ctx.config === 'object' ? ctx.config : {};
+  if (cfg.allowPublicWrite === true) return true;
+  return ctx.can('writer', author);
+}
+
+function parseRule(raw, fallback) {
+  if (raw === undefined || raw === null) return fallback;
+  if (raw === 'owner' || raw === 'writers' || raw === 'admins' || raw === 'anyone') return raw;
+  if (typeof raw === 'object' && !Array.isArray(raw) && Array.isArray(raw.principals)) {
+    const list = raw.principals.filter(p => typeof p === 'string' && p.length > 0).slice(0, 64);
+    return { principals: list };
+  }
+  return null;
+}
+
+function checkPermission(rule, proc, tx, ctx) {
+  if (ctx.can('administrator', tx.author)) return true;
+  const who = principalOf(tx);
+  if (rule === 'anyone') return true;
+  if (rule === 'owner') return who === proc.owner || tx.author === proc.ownerKey;
+  if (rule === 'writers') return hasWriter(ctx, tx.author);
+  if (rule === 'admins') return false;
+  if (rule && typeof rule === 'object' && Array.isArray(rule.principals)) {
+    return rule.principals.includes(who) || rule.principals.includes(String(tx.author));
+  }
+  return false;
+}
+
+function resolveDescriptor(ctx, requested) {
+  const list = ctx.config && ctx.config.derive && Array.isArray(ctx.config.derive.descriptors)
+    ? ctx.config.derive.descriptors
+    : [];
+  if (typeof requested === 'string' && requested.length > 0) {
+    return list.includes(requested) ? requested : null;
+  }
+  return typeof list[0] === 'string' ? list[0] : null;
+}
+
+function parseHalt(raw) {
+  const h = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+  const mode = h.mode === 'runToCompletion' ? 'runToCompletion' : 'quantum';
+  const fuelPolicy = h.fuelPolicy === 'per-transition' ? 'per-transition' : 'lifetime';
+  const maxFuel = Number.isSafeInteger(h.maxFuel) && h.maxFuel > 0 ? h.maxFuel : 1_000_000;
+  const quantumFuel = mode === 'runToCompletion'
+    ? maxFuel
+    : (Number.isSafeInteger(h.quantumFuel) && h.quantumFuel > 0 ? Math.min(h.quantumFuel, maxFuel) : Math.min(50_000, maxFuel));
+  const onSuspend = h.onSuspend === 'abort' ? 'abort' : 'checkpoint';
+  return { mode, fuelPolicy, maxFuel, quantumFuel, onSuspend };
+}
+
+function computeProcRoot(p) {
+  return sha256(JSON.stringify({
+    pid: p.pid,
+    status: p.status,
+    lifecycle: p.lifecycle,
+    incarnation: p.incarnation,
+    step: p.step,
+    checkpointRoot: p.checkpointRoot,
+    ramRoot: p.ramRoot,
+    exitCode: p.exitCode,
+    inboxLen: p.inbox.length,
+  }));
+}
+
+function runOneQuantum(proc, tx, ctx, opts) {
+  const nowMs = Number(tx.authorTimestampMs || 0);
+  const quantumFuel = Number.isSafeInteger(opts?.quantumFuel) && opts.quantumFuel > 0
+    ? Math.min(opts.quantumFuel, proc.halt.maxFuel)
+    : proc.halt.quantumFuel;
+  const deliveries = proc.inbox.slice();
+  const out = derive({
+    fn: proc.descriptorRef,
+    inputs: {
+      quantum: {
+        entry: proc.entry,
+        args: proc.args,
+        ...(proc.wasi ? { wasi: true, argv: proc.argv, env: proc.env, cwd: proc.cwd, ...(proc.step === 0 && proc.initialStdin ? { stdin: proc.initialStdin } : {}) } : {}),
+        fuelPolicy: proc.halt.fuelPolicy,
+        maxFuel: proc.halt.maxFuel,
+        quantumFuel,
+        ...(proc.checkpointRoot !== null ? { checkpointRoot: proc.checkpointRoot } : {}),
+        ...(deliveries.length > 0 ? { deliveries } : {}),
+      },
+      timeMs: nowMs,
+      intentId: tx.opId,
+    },
+    context: {},
+  });
+  if (!out || out.rejected !== undefined) {
+    return { ok: false, code: 'proc:' + String(out?.rejected ?? 'quantum_failed') };
+  }
+  const next = {
+    ...proc,
+    inbox: [],
+    step: proc.step + 1,
+    lastTimeMs: nowMs,
+    ramRoot: typeof out.memoryRoot === 'string' ? out.memoryRoot : proc.ramRoot,
+    stdout: typeof out.stdout === 'string' ? out.stdout : proc.stdout,
+    stderr: typeof out.stderr === 'string' ? out.stderr : proc.stderr,
+  };
+  let driveCommands = [];
+
+  if (out.status === 'suspended') {
+    if (proc.halt.mode === 'runToCompletion' || proc.halt.onSuspend === 'abort') {
+      return { ok: false, code: 'proc:halt_budget_exceeded' };
+    }
+    const waitReason = out.waitReason === 'input' ? 'input' : 'quantum';
+    const wakeAtMs = Number.isSafeInteger(out.waitTimeoutMs) && out.waitTimeoutMs > 0
+      ? nowMs + out.waitTimeoutMs
+      : (Number.isSafeInteger(opts?.wakeAtMs) ? opts.wakeAtMs : null);
+    next.status = waitReason === 'input' ? 'waiting' : 'yielded';
+    next.waitReason = waitReason;
+    next.checkpointRoot = out.checkpointRoot;
+    next.nextDeadlineMs = wakeAtMs;
+    next.pendingContinuation = {
+      stepId: tx.opId,
+      incarnation: next.incarnation,
+      checkpointRoot: next.checkpointRoot,
+      reason: waitReason,
+      wakeAtMs,
+    };
+    next.stateRoot = computeProcRoot(next);
+    return {
+      ok: true,
+      proc: next,
+      driveCommands,
+      event: { type: 'proc.suspended', payload: { pid: next.pid, status: next.status, waitReason, stepId: tx.opId, checkpointRoot: next.checkpointRoot, ramRoot: next.ramRoot } },
+    };
+  }
+
+  next.status = 'exited';
+  next.waitReason = null;
+  next.exitCode = Number.isSafeInteger(out.exitCode) ? out.exitCode : 0;
+  next.resultValue = out.value ?? null;
+  next.pendingContinuation = null;
+  next.nextDeadlineMs = null;
+  if (next.lifecycle === 'ephemeral') {
+    // Ephemeral processes drop checkpoints on exit to stay zero-bloat
+    next.checkpointRoot = null;
+  }
+  if (Array.isArray(out.commands)) driveCommands = out.commands;
+  next.stateRoot = computeProcRoot(next);
+  return {
+    ok: true,
+    proc: next,
+    driveCommands,
+    event: { type: 'proc.exited', payload: { pid: next.pid, exitCode: next.exitCode, value: next.resultValue, ramRoot: next.ramRoot } },
+  };
+}
+
+export const procTreeComponent = {
+  reduce(state, tx, ctx) {
+    const input = tx.payload;
+    if (!input || typeof input !== 'object') return { ok: false, code: 'invalid_input' };
+    const action = typeof input.action === 'string' ? input.action : 'step';
+    const cur = normalizeState(state);
+    const nowMs = Number(tx.authorTimestampMs || 0);
+
+    if (action === 'spawn') {
+      if (!hasWriter(ctx, tx.author)) return { ok: false, code: 'writer_required' };
+      const pid = typeof input.pid === 'string' && input.pid.length > 0 ? input.pid : tx.opId.slice(0, 16);
+      if (!PID_RE.test(pid)) return { ok: false, code: 'proc:invalid_pid' };
+      if (cur.procs[pid] !== undefined) return { ok: false, code: 'proc:pid_exists' };
+      const descriptorRef = resolveDescriptor(ctx, input.descriptorRef);
+      if (descriptorRef === null) return { ok: false, code: 'proc:no_descriptor' };
+
+      const lifecycle = input.lifecycle === 'ephemeral' ? 'ephemeral' : 'resident';
+      const halt = parseHalt(input.halt);
+      const rawPerms = input.permissions && typeof input.permissions === 'object' ? input.permissions : {};
+      const permissions = {
+        compute: parseRule(rawPerms.compute, 'writers'),
+        deliver: parseRule(rawPerms.deliver, 'owner'),
+        signal: parseRule(rawPerms.signal, 'owner'),
+        fork: parseRule(rawPerms.fork, 'owner'),
+      };
+      if (!permissions.compute || !permissions.deliver || !permissions.signal || !permissions.fork) {
+        return { ok: false, code: 'proc:invalid_permissions' };
+      }
+      const parentPid = typeof input.parentPid === 'string' && input.parentPid.length > 0 ? input.parentPid : null;
+      if (parentPid !== null && cur.procs[parentPid] === undefined) {
+        return { ok: false, code: 'proc:unknown_parent' };
+      }
+
+      const entry = typeof input.entry === 'string' && input.entry.length > 0 ? input.entry : '_start';
+      const wasi = input.wasi === true || entry === '_start';
+      let proc = {
+        specFormat: PROC_SPEC_FORMAT,
+        pid,
+        parentPid,
+        children: [],
+        owner: principalOf(tx),
+        ownerKey: String(tx.author),
+        descriptorRef,
+        programRef: typeof input.programRef === 'string' ? input.programRef : null,
+        lifecycle,
+        halt,
+        permissions,
+        entry,
+        wasi,
+        args: Array.isArray(input.args) ? input.args : [],
+        argv: Array.isArray(input.argv) ? input.argv.map(String) : [pid],
+        env: input.env && typeof input.env === 'object' && !Array.isArray(input.env) ? input.env : {},
+        cwd: typeof input.cwd === 'string' && input.cwd.startsWith('/') ? input.cwd : '/mnt',
+        initialStdin: typeof input.stdin === 'string' ? input.stdin : '',
+        status: 'running',
+        waitReason: null,
+        incarnation: 1,
+        step: 0,
+        checkpointRoot: typeof input.checkpointRoot === 'string' ? input.checkpointRoot : null,
+        ramRoot: typeof input.ramRoot === 'string' ? input.ramRoot : null,
+        pendingContinuation: null,
+        consumedSteps: {},
+        inbox: [],
+        stdout: '',
+        stderr: '',
+        resultValue: null,
+        exitCode: null,
+        lastSignal: null,
+        nextDeadlineMs: null,
+        vmgenid: sha256('vmgenid:' + pid + ':' + tx.opId),
+        createdAtMs: nowMs,
+        lastTimeMs: nowMs,
+        stateRoot: null,
+      };
+      proc.stateRoot = computeProcRoot(proc);
+
+      const events = [{ type: 'proc.spawned', payload: { pid, parentPid, lifecycle, haltMode: halt.mode } }];
+      let driveOutput = null;
+      const runFirst = input.runFirstQuantum !== false;
+      if (runFirst) {
+        const ran = runOneQuantum(proc, tx, ctx, input);
+        if (!ran.ok) return ran;
+        proc = ran.proc;
+        events.push(ran.event);
+        if (ran.driveCommands.length > 0) {
+          driveOutput = { opId: tx.opId, commands: ran.driveCommands };
+        }
+      }
+
+      if (parentPid !== null) {
+        const parent = cur.procs[parentPid];
+        cur.procs[parentPid] = { ...parent, children: [...parent.children, pid] };
+      }
+      cur.procs[pid] = proc;
+      cur.order.push(pid);
+      while (cur.order.length > MAX_PROCS) {
+        const oldest = cur.order.shift();
+        if (oldest && cur.procs[oldest]?.status === 'exited') delete cur.procs[oldest];
+      }
+      cur.driveOutput = driveOutput;
+      return { ok: true, state: cur, events };
+    }
+
+    const pid = typeof input.pid === 'string' ? input.pid : '';
+    const existing = cur.procs[pid];
+    if (!existing) return { ok: false, code: 'proc:unknown_pid' };
+
+    if (action === 'step') {
+      if (!checkPermission(existing.permissions.compute, existing, tx, ctx)) {
+        return { ok: false, code: 'proc:compute_denied' };
+      }
+      if (existing.status === 'exited' || existing.status === 'killed') {
+        return { ok: false, code: 'proc:terminated' };
+      }
+      let proc = { ...existing, consumedSteps: { ...existing.consumedSteps } };
+      if (input.fence && typeof input.fence === 'object') {
+        const fence = input.fence;
+        if (
+          !proc.pendingContinuation ||
+          fence.incarnation !== proc.incarnation ||
+          fence.expectedCheckpointRoot !== proc.checkpointRoot ||
+          fence.consumedStepId !== proc.pendingContinuation.stepId ||
+          proc.consumedSteps[fence.consumedStepId] === true
+        ) {
+          return { ok: false, code: 'proc:continuation_fenced' };
+        }
+        proc.consumedSteps[fence.consumedStepId] = true;
+        const keys = Object.keys(proc.consumedSteps);
+        for (let i = 0; i < keys.length - MAX_REMEMBERED; i++) delete proc.consumedSteps[keys[i]];
+      }
+      const ran = runOneQuantum(proc, tx, ctx, input);
+      if (!ran.ok) return ran;
+      cur.procs[pid] = ran.proc;
+      cur.driveOutput = ran.driveCommands.length > 0 ? { opId: tx.opId, commands: ran.driveCommands } : null;
+      return { ok: true, state: cur, events: [ran.event] };
+    }
+
+    if (action === 'deliver') {
+      if (!checkPermission(existing.permissions.deliver, existing, tx, ctx)) {
+        return { ok: false, code: 'proc:deliver_denied' };
+      }
+      if (existing.status === 'exited' || existing.status === 'killed') {
+        return { ok: false, code: 'proc:terminated' };
+      }
+      const kind = input.kind === 'message' ? 'message' : 'stdin';
+      const data = typeof input.data === 'string' ? input.data : JSON.stringify(input.data ?? '');
+      if (existing.inbox.length >= MAX_INBOX) return { ok: false, code: 'proc:inbox_full' };
+      let proc = {
+        ...existing,
+        inbox: [...existing.inbox, { kind, data, author: principalOf(tx), opId: tx.opId, timestampMs: nowMs }],
+        lastTimeMs: nowMs,
+      };
+      proc.stateRoot = computeProcRoot(proc);
+      const events = [{ type: 'proc.delivered', payload: { pid, kind, bytes: data.length } }];
+      let driveOutput = null;
+
+      if (input.step === true) {
+        if (!checkPermission(proc.permissions.compute, proc, tx, ctx)) {
+          return { ok: false, code: 'proc:compute_denied' };
+        }
+        const ran = runOneQuantum(proc, tx, ctx, input);
+        if (!ran.ok) return ran;
+        proc = ran.proc;
+        events.push(ran.event);
+        if (ran.driveCommands.length > 0) driveOutput = { opId: tx.opId, commands: ran.driveCommands };
+      }
+      cur.procs[pid] = proc;
+      cur.driveOutput = driveOutput;
+      return { ok: true, state: cur, events };
+    }
+
+    if (action === 'signal') {
+      if (!checkPermission(existing.permissions.signal, existing, tx, ctx)) {
+        return { ok: false, code: 'proc:signal_denied' };
+      }
+      if (existing.status === 'exited' || existing.status === 'killed') {
+        return { ok: false, code: 'proc:already_terminated' };
+      }
+      const sig = typeof input.signal === 'string' && Object.hasOwn(SIGNAL_NUMBERS, input.signal) ? input.signal : 'SIGTERM';
+      const signo = SIGNAL_NUMBERS[sig];
+      if (sig === 'SIGKILL' || input.immediate === true) {
+        const killed = {
+          ...existing,
+          status: 'killed',
+          lastSignal: sig,
+          exitCode: 128 + signo,
+          pendingContinuation: null,
+          nextDeadlineMs: null,
+          checkpointRoot: null,
+          lastTimeMs: nowMs,
+          step: existing.step + 1,
+        };
+        killed.stateRoot = computeProcRoot(killed);
+        cur.procs[pid] = killed;
+        return { ok: true, state: cur, events: [{ type: 'proc.killed', payload: { pid, signal: sig, exitCode: killed.exitCode } }] };
+      }
+      // Catchable interrupt: prepend to inbox and optionally wake & deliver in the exact same fact!
+      let proc = {
+        ...existing,
+        lastSignal: sig,
+        inbox: [{ kind: 'signal', signal: sig, signo, author: principalOf(tx), opId: tx.opId, timestampMs: nowMs }, ...existing.inbox].slice(0, MAX_INBOX),
+        lastTimeMs: nowMs,
+      };
+      proc.stateRoot = computeProcRoot(proc);
+      const events = [{ type: 'proc.signaled', payload: { pid, signal: sig, signo } }];
+      let driveOutput = null;
+      if (input.step === true) {
+        if (!checkPermission(proc.permissions.compute, proc, tx, ctx)) {
+          return { ok: false, code: 'proc:compute_denied' };
+        }
+        const ran = runOneQuantum(proc, tx, ctx, input);
+        if (!ran.ok) return ran;
+        proc = ran.proc;
+        events.push(ran.event);
+        if (ran.driveCommands.length > 0) driveOutput = { opId: tx.opId, commands: ran.driveCommands };
+      }
+      cur.procs[pid] = proc;
+      cur.driveOutput = driveOutput;
+      return { ok: true, state: cur, events };
+    }
+
+    if (action === 'fork') {
+      if (!checkPermission(existing.permissions.fork, existing, tx, ctx)) {
+        return { ok: false, code: 'proc:fork_denied' };
+      }
+      if (existing.status === 'exited' || existing.status === 'killed') {
+        return { ok: false, code: 'proc:terminated' };
+      }
+      const childPid = typeof input.childPid === 'string' && PID_RE.test(input.childPid)
+        ? input.childPid
+        : `${pid}-${tx.opId.slice(0, 8)}`;
+      if (cur.procs[childPid] !== undefined) return { ok: false, code: 'proc:pid_exists' };
+
+      const child = {
+        ...existing,
+        pid: childPid,
+        parentPid: pid,
+        children: [],
+        owner: principalOf(tx),
+        ownerKey: String(tx.author),
+        incarnation: existing.incarnation + 1,
+        consumedSteps: {},
+        inbox: [],
+        vmgenid: sha256('vmgenid:fork:' + childPid + ':' + tx.opId),
+        createdAtMs: nowMs,
+        lastTimeMs: nowMs,
+        pendingContinuation: existing.checkpointRoot !== null ? {
+          stepId: tx.opId,
+          incarnation: existing.incarnation + 1,
+          checkpointRoot: existing.checkpointRoot,
+          reason: 'forked',
+          wakeAtMs: null,
+        } : null,
+      };
+      child.stateRoot = computeProcRoot(child);
+      cur.procs[pid] = { ...existing, children: [...existing.children, childPid] };
+      cur.procs[childPid] = child;
+      cur.order.push(childPid);
+      return {
+        ok: true,
+        state: cur,
+        events: [{ type: 'proc.forked', payload: { parentPid: pid, childPid, checkpointRoot: child.checkpointRoot, ramRoot: child.ramRoot } }],
+      };
+    }
+
+    return { ok: false, code: 'proc:unknown_action' };
+  },
+
+  query(state, req) {
+    const cur = normalizeState(state);
+    const q = req && typeof req === 'object' ? req : {};
+    const kind = q.query ?? q.kind ?? 'list';
+    if (kind === 'get') {
+      return typeof q.pid === 'string' ? (cur.procs[q.pid] ?? null) : null;
+    }
+    if (kind === 'tree') {
+      return Object.values(cur.procs).map(p => ({
+        pid: p.pid,
+        parentPid: p.parentPid,
+        children: p.children,
+        status: p.status,
+        lifecycle: p.lifecycle,
+        waitReason: p.waitReason,
+        step: p.step,
+        exitCode: p.exitCode,
+        nextDeadlineMs: p.nextDeadlineMs,
+      }));
+    }
+    if (kind === 'describe') {
+      return {
+        format: 'chronolog-tool/v1',
+        specFormat: PROC_SPEC_FORMAT,
+        kind: 'wasm-proc-tree',
+        profile: 'wasi-proc-v3',
+        drive: cur.drive,
+        processCount: Object.keys(cur.procs).length,
+        capabilities: ['spawn', 'step', 'deliver', 'signal', 'fork', 'vfs'],
+        supportsBranchPreview: true,
+        supportsContinuations: true,
+        supportsCowFork: true,
+        supportsInterrupts: true,
+        commands: {
+          spawn: { description: 'Start an ephemeral or resident process with deterministic halt & permission policies' },
+          step: { description: 'Advance a suspended process by one bounded quantum (enforces permissions.compute)' },
+          deliver: { description: 'Send stdin or message payload into a suspended process inbox (optional immediate step)' },
+          signal: { description: 'Send SIGKILL or enqueue a catchable interrupt (SIGINT/SIGTERM/SIGUSR1/SIGHUP)' },
+          fork: { description: 'O(1) CoW fork a live process into a child PID sharing checkpointRoot and ramRoot' },
+        },
+      };
+    }
+    return {
+      format: cur.format,
+      drive: cur.drive,
+      procs: cur.procs,
+      order: cur.order,
+    };
+  },
+
+  describe() {
+    const anyObj = { type: 'object', properties: {}, additionalProperties: true };
+    return {
+      commands: [
+        { name: 'spawn', description: 'Start an ephemeral or resident process with halt & permission policies', input: anyObj },
+        { name: 'step', description: 'Advance a suspended process by one bounded quantum', input: anyObj },
+        { name: 'deliver', description: 'Deliver stdin or message event into a suspended process inbox', input: anyObj },
+        { name: 'signal', description: 'Deliver SIGKILL or catchable interrupt signal', input: anyObj },
+        { name: 'fork', description: 'O(1) CoW fork a live process into a child PID', input: anyObj },
+      ],
+      queries: [
+        { name: 'list', description: 'List all processes in the tree', input: anyObj },
+        { name: 'get', description: 'Read one process by pid', input: anyObj },
+        { name: 'tree', description: 'Read process hierarchy and lifecycle statuses', input: anyObj },
+        { name: 'describe', description: 'Unified chronolog-tool/v1 descriptor', input: anyObj },
+      ],
+    };
+  },
+};
+
+export default componentProgram(procTreeComponent);

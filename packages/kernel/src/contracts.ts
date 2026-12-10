@@ -277,12 +277,45 @@ export interface JetRegistryOptions {
  * Registry of conforming local accelerators with audit-mode disable, deterministic sampling,
  * and runtime quarantine.
  */
+export interface JetRegistryDiagnostics {
+  readonly auditSampleRate: number
+  readonly hostAbi: JetAbi | null
+  readonly registered: readonly {
+    readonly jetId: string
+    readonly version: string
+    readonly programHash: string
+    readonly profileId?: ExecutionProfileId
+    readonly quarantined: boolean
+  }[]
+  readonly quarantined: readonly QuarantinedJetInfo[]
+  readonly divergences: readonly JetDivergenceRecord[]
+  readonly hits: number
+  readonly audits: number
+}
+
+/** Detect the current runtime's native jet ABI (safe in Node, browsers, and Cloudflare Workers). */
+export function detectHostJetAbi(): JetAbi | null {
+  const proc = (globalThis as { process?: { platform?: string; arch?: string } }).process
+  if (proc && typeof proc.platform === 'string' && typeof proc.arch === 'string') {
+    const key = `${proc.platform}-${proc.arch}`
+    if (key === 'linux-x64') return 'napi-linux-x64'
+    if (key === 'linux-arm64') return 'napi-linux-arm64'
+    if (key === 'darwin-arm64') return 'napi-darwin-arm64'
+    if (key === 'darwin-x64') return 'napi-darwin-x64'
+    if (key === 'win32-x64') return 'napi-win32-x64'
+    return 'host-native-v1'
+  }
+  return 'wasm-aot-v1'
+}
+
 export class JetRegistry {
   readonly #byKey = new Map<string, ChronologJet>()
   readonly #quarantined = new Map<string, QuarantinedJetInfo>()
   readonly #divergences: JetDivergenceRecord[] = []
   readonly #auditSampleRate: number
   readonly #onDivergence: ((record: JetDivergenceRecord) => void) | undefined
+  #hits = 0
+  #audits = 0
 
   constructor(options: JetRegistryOptions = {}) {
     const rate = options.auditSampleRate ?? 0
@@ -372,10 +405,33 @@ export class JetRegistry {
     const candidate = exact ?? this.#byKey.get(JetRegistry.#key(programHash))
     if (candidate === undefined) return null
     if (this.#quarantined.has(candidate.jetId)) return null
+    this.#hits++
     return candidate
+  }
+
+  recordAudit(): void {
+    this.#audits++
   }
 
   list(): readonly ChronologJet[] {
     return [...this.#byKey.values()]
+  }
+
+  diagnostics(): JetRegistryDiagnostics {
+    return {
+      auditSampleRate: this.#auditSampleRate,
+      hostAbi: detectHostJetAbi(),
+      registered: [...this.#byKey.values()].map(j => ({
+        jetId: j.jetId,
+        version: j.version,
+        programHash: j.programHash,
+        ...(j.profileId !== undefined ? { profileId: j.profileId } : {}),
+        quarantined: this.#quarantined.has(j.jetId),
+      })),
+      quarantined: [...this.#quarantined.values()],
+      divergences: this.#divergences.slice(),
+      hits: this.#hits,
+      audits: this.#audits,
+    }
   }
 }

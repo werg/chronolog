@@ -158,18 +158,21 @@ const PASS_KEYS = [
  */
 export function compileWasmContinuationPrototype(
   source: Uint8Array,
-  options: { readonly maxMemoryBytes: number; readonly stackMemoryBytes?: number; readonly maxCounterBytes?: number },
+  options: { readonly maxMemoryBytes: number; readonly stackMemoryBytes?: number; readonly maxCounterBytes?: number; readonly allowWasi?: boolean },
 ): Promise<WasmContinuationProgram> {
   try {
     const raw = new Uint8Array(source)
-    const { maxMemoryBytes, stackMemoryBytes = 4 * PAGE, maxCounterBytes = 32 } = options
+    const { maxMemoryBytes, stackMemoryBytes = 4 * PAGE, maxCounterBytes = 32, allowWasi = false } = options
     if (!Number.isSafeInteger(maxMemoryBytes) || maxMemoryBytes < PAGE || maxMemoryBytes % PAGE !== 0 ||
         !Number.isSafeInteger(stackMemoryBytes) || stackMemoryBytes < PAGE || stackMemoryBytes % PAGE !== 0 ||
         stackMemoryBytes >= 2 ** 32 || maxMemoryBytes >= 2 ** 32 || raw.length > maxMemoryBytes ||
         !Number.isSafeInteger(maxCounterBytes) || maxCounterBytes < 8 || maxCounterBytes > 1024) {
       throw new Error('WASM_CONTINUATION_LIMIT_INVALID')
     }
-    const instrumented = instrumentWasmModule(raw, { memoryMaxBytes: maxMemoryBytes })
+    const instrumented = instrumentWasmModule(raw, {
+      memoryMaxBytes: maxMemoryBytes,
+      ...(allowWasi ? { allowWasiImports: true, allowProcImports: true } : {}),
+    })
     const module = binaryen.readBinary(instrumented.bytes)
     const settings = {
       optimize: binaryen.getOptimizeLevel(), shrink: binaryen.getShrinkLevel(), debug: binaryen.getDebugInfo(),
@@ -194,7 +197,10 @@ export function compileWasmContinuationPrototype(
       const functions = Array.from({ length: module.getNumFunctions() }, (_, i) => module.getFunctionByIndex(i))
       for (const fn of functions) {
         const info = binaryen.getFunctionInfo(fn)
-        if (info.module !== '' && info.module !== null) reject('host_import')
+        if (info.module !== '' && info.module !== null) {
+          const allowedWasiMod = allowWasi && (info.module === 'wasi_snapshot_preview1' || info.module === 'chronolog_proc')
+          if (!allowedWasiMod) reject('host_import')
+        }
         numericTypes(info.params); numericTypes(info.results); info.vars.forEach(numeric)
       }
       for (let i = 0; i < module.getNumGlobals(); i++) numeric(binaryen.getGlobalInfo(module.getGlobalByIndex(i)).type)
@@ -225,8 +231,10 @@ export function compileWasmContinuationPrototype(
       module.addFunctionImport(POLL, WASM_CONTINUATION_IMPORT_MODULE, WASM_CONTINUATION_IMPORT_NAME, binaryen.none, binaryen.none)
       const debit = { max: 0, checks: 0, bulk: false }
       for (const fn of functions) {
-        const body = binaryen.getFunctionInfo(fn).body
-        set('FunctionSetBody', fn, instrumentPolls(module, body, fuelName, debit))
+        const info = binaryen.getFunctionInfo(fn)
+        if (info.module !== '' && info.module !== null) continue
+        if (info.body === 0) continue
+        set('FunctionSetBody', fn, instrumentPolls(module, info.body, fuelName, debit))
       }
       if (debit.checks === 0 && functions.length > 0) throw new Error('WASM_CONTINUATION_NO_CHECKPOINT_SITES')
       const saved = PASS_KEYS.map(key => [key, binaryen.getPassArgument(key)] as const)

@@ -2,10 +2,13 @@ import {
   assertCanonicalCbor,
   base64ToBytes,
   bytesToBase64,
+  bytesToHex,
+  concatBytes,
   decodeUtf8,
   DEFAULT_DECODE_LIMITS,
   encodeCanonicalCbor,
   equalBytes,
+  sha256Sync,
   utf8,
   type CborValue,
 } from '@chronolog/canonical'
@@ -15,6 +18,7 @@ import {
   casRef,
   MerklePageFile,
   parseCasRef,
+  sha1Hex,
   type CasPartition,
   type ContentAddressedStore,
 } from '@chronolog/records'
@@ -22,6 +26,7 @@ import { MissingDependencyError } from './sandbox-errors.js'
 import {
   runWasmContinuationQuantum,
   WASM_CONTINUATION_CHECKPOINT,
+  WasmContinuationExitSignal,
   type ContinuationEntry,
   type ContinuationGlobal,
   type WASM_CONTINUATION_TRANSFORM,
@@ -29,18 +34,22 @@ import {
 } from './wasm-continuation-prototype.js'
 
 /**
- * Merkle-paged resumable Wasm continuations for `wasi-proc-v3` and `chronolog/proc`.
+ * Merkle-paged resumable Wasm & WASI continuations for `wasi-proc-v3`, `chronolog/proc-quantum`,
+ * and `chronolog/proc-tree` (`chronolog-proc-spec/v1`).
  *
- * Instead of storing flat monolithic RAM blobs on every suspension, linear memory is stored in a
- * 4 KiB `MerklePageFile` (`memoryRoot`), writing only dirty 4 KiB pages per quantum. Forking a
- * process (`proc/<id>` `fork`) shares `checkpointRoot` and `memoryRoot` in O(1) with zero bytes
- * copied (copy-on-write on subsequent mutations).
+ * - Stores linear memory in a 4 KiB `MerklePageFile` (`memoryRoot`), writing only dirty 4 KiB
+ *   pages per quantum so O(1) CoW forks share unchanged memory pages with zero copying.
+ * - Stores the Asyncify unwind stack in a separate CAS blob (`stackRoot`).
+ * - Supports BOTH pure numeric Wasm continuations AND full `wasi_snapshot_preview1` +
+ *   `chronolog_proc` continuations (preserving stdout/stderr, stdin stream, `/mnt` VFS overlay,
+ *   deterministic inbox events/signals, and cooperative `await_input` suspension across facts!).
  */
 
 export const WASM_CONTINUATION_CAS_FORMAT = 'chronolog-wasm-continuation-program/v1' as const
 export const WASM_MERKLE_CHECKPOINT_FORMAT = 'chronolog-wasm-merkle-checkpoint/v1' as const
 const CHECKPOINT_PAGE_SIZE = 4096 as const
 const CAS_REF_RE = /^cas:sha256-[0-9a-f]{64}$/u
+const MAX_STDIO_BYTES = 4 * 1024 * 1024
 
 interface StoredContinuationManifest {
   readonly format: typeof WASM_CONTINUATION_CAS_FORMAT
@@ -57,6 +66,30 @@ interface StoredContinuationManifest {
   readonly maxCounterBytes: number
 }
 
+export interface ProcInboxDelivery {
+  readonly kind: 'stdin' | 'message' | 'signal'
+  readonly data?: string
+  readonly signal?: string
+  readonly signo?: number
+  readonly author?: string
+  readonly opId?: string
+  readonly timestampMs?: number
+}
+
+interface StoredWasiHostState {
+  readonly args: readonly string[]
+  readonly env: Readonly<Record<string, string>>
+  readonly cwd: string
+  readonly stdinBase64: string
+  readonly stdinOffset: number
+  readonly stdoutBase64: string
+  readonly stderrBase64: string
+  readonly rngCounter: number
+  readonly inbox: readonly ProcInboxDelivery[]
+  readonly overlayFiles: Readonly<Record<string, string>> // vfs path -> base64
+  readonly deletedPaths: readonly string[]
+}
+
 interface StoredMerkleCheckpoint {
   readonly format: typeof WASM_MERKLE_CHECKPOINT_FORMAT
   readonly commitment: string
@@ -71,17 +104,24 @@ interface StoredMerkleCheckpoint {
   readonly memoryBytes: number
   readonly stackRoot: string
   readonly globalsBase64: string
+  readonly wasiState?: StoredWasiHostState
 }
 
 export interface WasiProcV3QuantumOutput {
   readonly status: 'suspended' | 'exited'
+  readonly waitReason?: 'quantum' | 'input'
+  readonly waitTimeoutMs?: number | null
   readonly exitCode?: number
   readonly value?: JsonValue
+  readonly stdout?: string
+  readonly stderr?: string
+  readonly commands?: readonly { readonly command: string; readonly arguments: Readonly<Record<string, JsonValue>> }[]
   readonly checkpointRoot?: string
   readonly memoryRoot: string
   readonly stepIndex: number
   readonly cumulativeFuelUsed: string
   readonly quantumFuelUsed: number
+  readonly remainingInbox?: number
   readonly usage: UsageVector
 }
 
@@ -180,7 +220,7 @@ async function writeDirtyMerkleMemory(
   prevMemoryBytes: Uint8Array | null,
   nextMemory: Uint8Array,
   partition: CasPartition,
-): Promise<string> {
+): Promise<{ readonly rootRef: string; readonly dirtyPages: number }> {
   const prevRootHash = prevMemoryRootRef !== null ? parseCasRef(prevMemoryRootRef) : null
   const release = cas.retainReads()
   try {
@@ -193,10 +233,11 @@ async function writeDirtyMerkleMemory(
           pageSize: CHECKPOINT_PAGE_SIZE,
           onMissingCas: h => { throw new MissingDependencyError(h, 'cas') },
         })
+        let dirtyPages = 0
         if (prevMemoryBytes === null || prevRootHash === null) {
           pf.writeFrom(0, nextMemory)
+          dirtyPages = Math.ceil(nextMemory.byteLength / CHECKPOINT_PAGE_SIZE)
         } else {
-          // Copy-on-write: only write 4 KiB pages that actually changed since the previous checkpoint!
           for (let off = 0; off < nextMemory.byteLength; off += CHECKPOINT_PAGE_SIZE) {
             const end = Math.min(off + CHECKPOINT_PAGE_SIZE, nextMemory.byteLength)
             const nextPage = nextMemory.subarray(off, end)
@@ -205,10 +246,11 @@ async function writeDirtyMerkleMemory(
               : null
             if (prevPage === null || prevPage.byteLength !== nextPage.byteLength || !equalBytes(prevPage, nextPage)) {
               pf.writeFrom(off, nextPage)
+              dirtyPages++
             }
           }
         }
-        return casRef(pf.commit())
+        return { rootRef: casRef(pf.commit()), dirtyPages }
       } catch (err) {
         if (err instanceof MissingDependencyError) {
           const loaded = await cas.ensureLoaded(err.hash, partition)
@@ -245,14 +287,384 @@ function serializeQuantumReturn(value: number | bigint | readonly (number | bigi
   return value.map(item => (typeof item === 'bigint' ? item.toString() : item))
 }
 
+function normVfsPath(raw: string): string | null {
+  const segs: string[] = []
+  for (const part of raw.split('/')) {
+    if (part === '' || part === '.') continue
+    if (part === '..') segs.pop()
+    else segs.push(part)
+  }
+  return '/' + segs.join('/')
+}
+
+/** Build checkpointable WASI preview1 + `chronolog_proc` imports for a resumable WASI continuation. */
+function buildQuantumWasiHost(init: {
+  readonly state: StoredWasiHostState
+  readonly timeMs: number
+  readonly intentId: string
+}): {
+  readonly imports: WebAssembly.Imports
+  readonly bindMemory: (mem: WebAssembly.Memory) => void
+  readonly shouldYield: () => boolean
+  readonly waitReason: () => 'quantum' | 'input'
+  readonly waitTimeoutMs: () => number | null
+  readonly snapshotState: () => StoredWasiHostState
+  readonly stagedCommands: () => readonly { readonly command: string; readonly arguments: Readonly<Record<string, JsonValue>> }[]
+  readonly stdoutText: () => string
+  readonly stderrText: () => string
+  readonly remainingInbox: () => number
+} {
+  let memory: WebAssembly.Memory | null = null
+  const dv = () => new DataView(memory!.buffer)
+  const u8 = () => new Uint8Array(memory!.buffer)
+  const readMem = (ptr: number, len: number): Uint8Array => u8().subarray(ptr >>> 0, (ptr >>> 0) + (len >>> 0))
+  const readStr = (ptr: number, len: number): string => decodeUtf8(readMem(ptr, len))
+
+  const stdinBuf = base64ToBytes(init.state.stdinBase64)
+  let stdinOff = init.state.stdinOffset
+  const stdoutChunks: Uint8Array[] = [base64ToBytes(init.state.stdoutBase64)]
+  let stdoutTotal = stdoutChunks[0]!.byteLength
+  const stderrChunks: Uint8Array[] = [base64ToBytes(init.state.stderrBase64)]
+  let stderrTotal = stderrChunks[0]!.byteLength
+  let rngCounter = init.state.rngCounter
+  const inbox: ProcInboxDelivery[] = [...init.state.inbox]
+  const overlay = new Map<string, Uint8Array>(
+    Object.entries(init.state.overlayFiles).map(([k, v]) => [k, base64ToBytes(v)]),
+  )
+  const deleted = new Set<string>(init.state.deletedPaths)
+  let lastOut: Uint8Array = new Uint8Array(0)
+  let wantInputYield = false
+  let waitTimeout: number | null = null
+
+  const fds = new Map<number, { kind: 'preopen' | 'file'; path: string; data: Uint8Array; offset: number; writable: boolean; append: boolean; dirty: boolean }>([
+    [3, { kind: 'preopen', path: '/', data: new Uint8Array(0), offset: 0, writable: true, append: false, dirty: false }],
+  ])
+  let nextFd = 4
+
+  const envList = Object.entries({ PWD: init.state.cwd, ...init.state.env })
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+    .map(([k, v]) => `${k}=${v}`)
+  const argBytes = init.state.args.map(a => utf8(a))
+  const envBytes = envList.map(e => utf8(e))
+
+  const writeOut = (bytes: Uint8Array, outPtr: number, outCap: number): number => {
+    lastOut = bytes
+    const copyLen = Math.min(bytes.byteLength, outCap >>> 0)
+    if (copyLen > 0) u8().set(bytes.subarray(0, copyLen), outPtr >>> 0)
+    return bytes.byteLength
+  }
+
+  const resolveRel = (dirFd: number, ptr: number, len: number): string | null => {
+    const base = fds.get(dirFd)
+    if (base === undefined) return null
+    const rel = readStr(ptr, len)
+    const combined = rel.startsWith('/') ? rel : (base.path === '/' ? `/${rel}` : `${base.path}/${rel}`)
+    return normVfsPath(combined)
+  }
+
+  const stripMnt = (p: string): string | null => {
+    if (p === '/mnt') return '/'
+    if (p.startsWith('/mnt/')) return p.slice(4)
+    return null
+  }
+
+  const wasi: Record<string, (...a: never[]) => unknown> = {
+    args_sizes_get: (argcPtr: number, bufSizePtr: number) => {
+      dv().setUint32(argcPtr >>> 0, argBytes.length, true)
+      dv().setUint32(bufSizePtr >>> 0, argBytes.reduce((s, b) => s + b.byteLength + 1, 0), true)
+      return 0
+    },
+    args_get: (argvPtr: number, bufPtr: number) => {
+      let ptr = bufPtr >>> 0
+      const view = dv()
+      const mem = u8()
+      for (let i = 0; i < argBytes.length; i++) {
+        view.setUint32((argvPtr >>> 0) + i * 4, ptr, true)
+        mem.set(argBytes[i]!, ptr)
+        mem[ptr + argBytes[i]!.byteLength] = 0
+        ptr += argBytes[i]!.byteLength + 1
+      }
+      return 0
+    },
+    environ_sizes_get: (countPtr: number, bufSizePtr: number) => {
+      dv().setUint32(countPtr >>> 0, envBytes.length, true)
+      dv().setUint32(bufSizePtr >>> 0, envBytes.reduce((s, b) => s + b.byteLength + 1, 0), true)
+      return 0
+    },
+    environ_get: (environPtr: number, bufPtr: number) => {
+      let ptr = bufPtr >>> 0
+      const view = dv()
+      const mem = u8()
+      for (let i = 0; i < envBytes.length; i++) {
+        view.setUint32((environPtr >>> 0) + i * 4, ptr, true)
+        mem.set(envBytes[i]!, ptr)
+        mem[ptr + envBytes[i]!.byteLength] = 0
+        ptr += envBytes[i]!.byteLength + 1
+      }
+      return 0
+    },
+    clock_res_get: (_id: number, outPtr: number) => {
+      dv().setBigUint64(outPtr >>> 0, 1_000_000n, true)
+      return 0
+    },
+    clock_time_get: (_id: number, _prec: bigint, outPtr: number) => {
+      dv().setBigUint64(outPtr >>> 0, BigInt(init.timeMs) * 1_000_000n, true)
+      return 0
+    },
+    random_get: (bufPtr: number, bufLen: number) => {
+      const n = bufLen >>> 0
+      const out = new Uint8Array(n)
+      let off = 0
+      while (off < n) {
+        const d = sha256Sync(utf8(`${init.intentId}\0${rngCounter++}`))
+        const take = Math.min(d.byteLength, n - off)
+        out.set(d.subarray(0, take), off)
+        off += take
+      }
+      u8().set(out, bufPtr >>> 0)
+      return 0
+    },
+    fd_prestat_get: (fd: number, outPtr: number) => {
+      const entry = fds.get(fd)
+      if (entry === undefined || entry.kind !== 'preopen') return 8
+      dv().setUint8(outPtr >>> 0, 0)
+      dv().setUint32((outPtr >>> 0) + 4, utf8(entry.path).byteLength, true)
+      return 0
+    },
+    fd_prestat_dir_name: (fd: number, pathPtr: number, pathLen: number) => {
+      const entry = fds.get(fd)
+      if (entry === undefined || entry.kind !== 'preopen') return 8
+      const b = utf8(entry.path)
+      u8().set(b.subarray(0, pathLen >>> 0), pathPtr >>> 0)
+      return 0
+    },
+    fd_fdstat_get: (fd: number, outPtr: number) => {
+      const p = outPtr >>> 0
+      const view = dv()
+      if (fd <= 2) {
+        view.setUint8(p, 2)
+        view.setBigUint64(p + 8, 0x1fff_ffffn, true)
+        view.setBigUint64(p + 16, 0x1fff_ffffn, true)
+        return 0
+      }
+      const entry = fds.get(fd)
+      if (entry === undefined) return 8
+      view.setUint8(p, entry.kind === 'preopen' ? 3 : 4)
+      view.setBigUint64(p + 8, 0x1fff_ffffn, true)
+      view.setBigUint64(p + 16, 0x1fff_ffffn, true)
+      return 0
+    },
+    fd_read: (fd: number, iovsPtr: number, iovsLen: number, nreadPtr: number) => {
+      const view = dv()
+      const mem = u8()
+      let total = 0
+      if (fd === 0) {
+        for (let i = 0; i < (iovsLen >>> 0); i++) {
+          const base = view.getUint32((iovsPtr >>> 0) + i * 8, true)
+          const len = view.getUint32((iovsPtr >>> 0) + i * 8 + 4, true)
+          const avail = Math.max(0, stdinBuf.byteLength - stdinOff)
+          const take = Math.min(len, avail)
+          if (take > 0) {
+            mem.set(stdinBuf.subarray(stdinOff, stdinOff + take), base)
+            stdinOff += take
+            total += take
+          }
+        }
+        view.setUint32(nreadPtr >>> 0, total, true)
+        return 0
+      }
+      const entry = fds.get(fd)
+      if (entry === undefined || entry.kind !== 'file') return 8
+      for (let i = 0; i < (iovsLen >>> 0); i++) {
+        const base = view.getUint32((iovsPtr >>> 0) + i * 8, true)
+        const len = view.getUint32((iovsPtr >>> 0) + i * 8 + 4, true)
+        const avail = Math.max(0, entry.data.byteLength - entry.offset)
+        const take = Math.min(len, avail)
+        if (take > 0) {
+          mem.set(entry.data.subarray(entry.offset, entry.offset + take), base)
+          entry.offset += take
+          total += take
+        }
+      }
+      view.setUint32(nreadPtr >>> 0, total, true)
+      return 0
+    },
+    fd_write: (fd: number, iovsPtr: number, iovsLen: number, nwrittenPtr: number) => {
+      const view = dv()
+      const mem = u8()
+      let total = 0
+      for (let i = 0; i < (iovsLen >>> 0); i++) {
+        const base = view.getUint32((iovsPtr >>> 0) + i * 8, true)
+        const len = view.getUint32((iovsPtr >>> 0) + i * 8 + 4, true)
+        const chunk = mem.slice(base, base + len)
+        if (fd === 1) {
+          if (stdoutTotal + chunk.byteLength <= MAX_STDIO_BYTES) stdoutChunks.push(chunk)
+          stdoutTotal += chunk.byteLength
+        } else if (fd === 2) {
+          if (stderrTotal + chunk.byteLength <= MAX_STDIO_BYTES) stderrChunks.push(chunk)
+          stderrTotal += chunk.byteLength
+        } else {
+          const entry = fds.get(fd)
+          if (entry === undefined || entry.kind !== 'file' || !entry.writable) return 8
+          const pos = entry.append ? entry.data.byteLength : entry.offset
+          const end = pos + chunk.byteLength
+          if (end > entry.data.byteLength) {
+            const grown = new Uint8Array(end)
+            grown.set(entry.data)
+            entry.data = grown
+          }
+          entry.data.set(chunk, pos)
+          entry.offset = end
+          entry.dirty = true
+          const sub = stripMnt(entry.path)
+          if (sub !== null) {
+            overlay.set(sub, entry.data.slice())
+            deleted.delete(sub)
+          }
+        }
+        total += len
+      }
+      view.setUint32(nwrittenPtr >>> 0, total, true)
+      return 0
+    },
+    fd_close: (fd: number) => {
+      if (fd > 3) fds.delete(fd)
+      return 0
+    },
+    fd_seek: (fd: number, delta: bigint, whence: number, outPtr: number) => {
+      const entry = fds.get(fd)
+      if (entry === undefined || entry.kind !== 'file') return 8
+      const d = Number(delta)
+      const next = whence === 0 ? d : whence === 1 ? entry.offset + d : entry.data.byteLength + d
+      if (next < 0) return 28
+      entry.offset = next
+      dv().setBigUint64(outPtr >>> 0, BigInt(next), true)
+      return 0
+    },
+    path_open: (dirFd: number, _dirFlags: number, pathPtr: number, pathLen: number, oflags: number, _rb: bigint, _ri: bigint, fdflags: number, outFdPtr: number) => {
+      const full = resolveRel(dirFd, pathPtr, pathLen)
+      if (full === null) return 28
+      const sub = stripMnt(full)
+      if (sub === null) return 69
+      const creat = (oflags & 1) !== 0
+      const trunc = (oflags & 8) !== 0
+      const append = (fdflags & 1) !== 0
+      let data = overlay.get(sub)
+      if (data === undefined) {
+        if (!creat) return 44
+        data = new Uint8Array(0)
+        overlay.set(sub, data)
+        deleted.delete(sub)
+      } else if (trunc) {
+        data = new Uint8Array(0)
+        overlay.set(sub, data)
+      }
+      const fd = nextFd++
+      fds.set(fd, { kind: 'file', path: full, data: data.slice(), offset: 0, writable: true, append, dirty: trunc })
+      dv().setUint32(outFdPtr >>> 0, fd, true)
+      return 0
+    },
+    path_unlink_file: (dirFd: number, pathPtr: number, pathLen: number) => {
+      const full = resolveRel(dirFd, pathPtr, pathLen)
+      if (full === null) return 28
+      const sub = stripMnt(full)
+      if (sub === null) return 69
+      overlay.delete(sub)
+      deleted.add(sub)
+      return 0
+    },
+    fd_sync: () => 0,
+    fd_datasync: () => 0,
+    sched_yield: () => 0,
+    proc_exit: (code: number) => {
+      throw new WasmContinuationExitSignal(code | 0)
+    },
+  }
+
+  const chronologProc: Record<string, (...a: never[]) => unknown> = {
+    last_out_len: () => lastOut.byteLength,
+    read_last_out: (outPtr: number, outCap: number) => {
+      const n = Math.min(lastOut.byteLength, outCap >>> 0)
+      if (n > 0) u8().set(lastOut.subarray(0, n), outPtr >>> 0)
+      return n
+    },
+    sha256: (ptr: number, len: number, outHexPtr: number) => {
+      const hex = utf8(bytesToHex(sha256Sync(readMem(ptr, len))))
+      u8().set(hex, outHexPtr >>> 0)
+      return 64
+    },
+    sha1: (ptr: number, len: number, outHexPtr: number) => {
+      const hex = utf8(sha1Hex(readMem(ptr, len)))
+      u8().set(hex, outHexPtr >>> 0)
+      return 40
+    },
+    poll_event: (outPtr: number, outCap: number) => {
+      if (inbox.length === 0) return 0
+      const ev = inbox.shift()!
+      const bytes = utf8(JSON.stringify(ev))
+      return writeOut(bytes, outPtr, outCap)
+    },
+    await_input: (timeoutMs: number) => {
+      if (inbox.length > 0 || stdinOff < stdinBuf.byteLength) return 1
+      wantInputYield = true
+      waitTimeout = timeoutMs > 0 ? timeoutMs : null
+      return 0
+    },
+  }
+
+  return {
+    imports: { wasi_snapshot_preview1: wasi, chronolog_proc: chronologProc },
+    bindMemory: (m) => { memory = m },
+    shouldYield: () => wantInputYield,
+    waitReason: () => (wantInputYield ? 'input' : 'quantum'),
+    waitTimeoutMs: () => waitTimeout,
+    snapshotState: () => {
+      const overlayFiles: Record<string, string> = {}
+      for (const [k, v] of [...overlay.entries()].sort(([a], [b]) => (a < b ? -1 : 1))) {
+        overlayFiles[k] = bytesToBase64(v)
+      }
+      return {
+        args: init.state.args,
+        env: init.state.env,
+        cwd: init.state.cwd,
+        stdinBase64: bytesToBase64(stdinBuf.subarray(stdinOff)),
+        stdinOffset: 0,
+        stdoutBase64: bytesToBase64(concatBytes(...stdoutChunks)),
+        stderrBase64: bytesToBase64(concatBytes(...stderrChunks)),
+        rngCounter,
+        inbox: [...inbox],
+        overlayFiles,
+        deletedPaths: [...deleted].sort(),
+      }
+    },
+    stagedCommands: () => {
+      const cmds: { command: string; arguments: Record<string, JsonValue> }[] = []
+      for (const p of [...deleted].sort()) {
+        if (!overlay.has(p)) cmds.push({ command: 'delete', arguments: { path: p } })
+      }
+      for (const [p, bytes] of [...overlay.entries()].sort(([a], [b]) => (a < b ? -1 : 1))) {
+        cmds.push({ command: 'writeFile', arguments: { path: p, base64: bytesToBase64(bytes), mode: 0o644 } })
+      }
+      return cmds
+    },
+    stdoutText: () => decodeUtf8(concatBytes(...stdoutChunks)),
+    stderrText: () => decodeUtf8(concatBytes(...stderrChunks)),
+    remainingInbox: () => inbox.length,
+  }
+}
+
 export async function executeWasiProcV3Quantum(options: {
   readonly cas: ContentAddressedStore
   readonly programRef: string
   readonly descriptorMaxFuel: number
   readonly quantum: Record<string, unknown>
+  readonly timeMs?: number
+  readonly intentId?: string
   readonly partition: CasPartition
 }): Promise<{ readonly output: JsonValue; readonly reads: { readonly entries: Record<string, string | null>; readonly dirs: Record<string, string>; readonly log: readonly []; readonly pure: true } }> {
   const { cas, programRef, descriptorMaxFuel, quantum, partition } = options
+  const timeMs = options.timeMs ?? 0
+  const intentId = options.intentId ?? '0'.repeat(64)
   const program = await readContinuationProgram(cas, programRef, partition)
   const entryName = typeof quantum.entry === 'string' && quantum.entry.length > 0 ? quantum.entry : 'run'
   const entryDef = program.entries.find(e => e.name === entryName)
@@ -268,11 +680,13 @@ export async function executeWasiProcV3Quantum(options: {
     : maxFuel
   const rawArgs = Array.isArray(quantum.args) ? quantum.args : []
   const args = coerceQuantumArgs(entryDef, rawArgs)
+  const useWasi = quantum.wasi === true || entryName === '_start'
 
   let prevCheckpointCbor: Uint8Array | undefined
   let prevMemoryRoot: string | null = null
   let prevMemoryBytes: Uint8Array | null = null
   let prevStepIndex = 0
+  let prevWasiState: StoredWasiHostState | undefined
 
   if (typeof quantum.checkpointRoot === 'string' && CAS_REF_RE.test(quantum.checkpointRoot)) {
     const ckptHash = parseCasRef(quantum.checkpointRoot)
@@ -288,6 +702,7 @@ export async function executeWasiProcV3Quantum(options: {
     const stackNode = await cas.get(stackHash, partition)
     if (stackNode === null) throw new MissingDependencyError(stackHash, 'cas')
     prevStepIndex = Number(BigInt(ckpt.index ?? '0'))
+    prevWasiState = ckpt.wasiState
     const row: readonly CborValue[] = [
       WASM_CONTINUATION_CHECKPOINT,
       ckpt.commitment!,
@@ -305,22 +720,82 @@ export async function executeWasiProcV3Quantum(options: {
     prevCheckpointCbor = encodeCanonicalCbor(row)
   }
 
+  // Build WASI + chronolog_proc host state if enabled, applying any newly delivered inbox events!
+  let wasiHost: ReturnType<typeof buildQuantumWasiHost> | null = null
+  if (useWasi) {
+    const baseState: StoredWasiHostState = prevWasiState ?? {
+      args: Array.isArray(quantum.argv) ? quantum.argv.map(String) : [entryName],
+      env: (quantum.env && typeof quantum.env === 'object' && !Array.isArray(quantum.env))
+        ? Object.fromEntries(Object.entries(quantum.env as Record<string, unknown>).map(([k, v]) => [k, String(v)]))
+        : {},
+      cwd: typeof quantum.cwd === 'string' && quantum.cwd.startsWith('/') ? quantum.cwd : '/mnt',
+      stdinBase64: typeof quantum.stdinBase64 === 'string'
+        ? quantum.stdinBase64
+        : typeof quantum.stdin === 'string' ? bytesToBase64(utf8(quantum.stdin)) : '',
+      stdinOffset: 0,
+      stdoutBase64: '',
+      stderrBase64: '',
+      rngCounter: 0,
+      inbox: [],
+      overlayFiles: {},
+      deletedPaths: [],
+    }
+    const deliveries = Array.isArray(quantum.deliveries) ? (quantum.deliveries as ProcInboxDelivery[]) : []
+    const extraStdin: Uint8Array[] = [base64ToBytes(baseState.stdinBase64).subarray(baseState.stdinOffset)]
+    const nextInbox: ProcInboxDelivery[] = [...baseState.inbox]
+    for (const d of deliveries) {
+      if (d.kind === 'stdin' && typeof d.data === 'string') {
+        extraStdin.push(utf8(d.data))
+      } else if (d.kind === 'signal') {
+        // Signals are high priority interrupts at the front of the inbox
+        nextInbox.unshift(d)
+      } else {
+        nextInbox.push(d)
+      }
+    }
+    wasiHost = buildQuantumWasiHost({
+      state: {
+        ...baseState,
+        stdinBase64: bytesToBase64(concatBytes(...extraStdin)),
+        stdinOffset: 0,
+        inbox: nextInbox,
+      },
+      timeMs,
+      intentId,
+    })
+  }
+
   let res: Awaited<ReturnType<typeof runWasmContinuationQuantum>>
   try {
-    res = await runWasmContinuationQuantum(program, { entry: entryName, args, fuelPolicy, maxFuel, quantumFuel }, prevCheckpointCbor)
+    res = await runWasmContinuationQuantum(
+      program,
+      {
+        entry: entryName,
+        args,
+        fuelPolicy,
+        maxFuel,
+        quantumFuel,
+        ...(wasiHost !== null ? {
+          extraImports: wasiHost.imports,
+          onMemory: wasiHost.bindMemory,
+          shouldYield: wasiHost.shouldYield,
+        } : {}),
+      },
+      prevCheckpointCbor,
+    )
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'WASM_CONTINUATION_FAILED'
     return { output: { rejected: `wasi:${msg.toLowerCase()}` }, reads: { entries: {}, dirs: {}, log: [], pure: true } }
   }
 
-  const memoryRoot = await writeDirtyMerkleMemory(cas, prevMemoryRoot, prevMemoryBytes, res.memory, partition)
+  const { rootRef: memoryRoot, dirtyPages } = await writeDirtyMerkleMemory(cas, prevMemoryRoot, prevMemoryBytes, res.memory, partition)
   const usage: UsageVector = {
     wasmOps: res.quantumFuelUsed,
     jsTicks: 0,
     sqlSteps: 0,
     pageReads: prevMemoryBytes !== null ? Math.ceil(prevMemoryBytes.byteLength / CHECKPOINT_PAGE_SIZE) : 0,
-    pageWrites: Math.ceil(res.memory.byteLength / CHECKPOINT_PAGE_SIZE),
-    casBytes: res.memory.byteLength,
+    pageWrites: dirtyPages,
+    casBytes: dirtyPages * CHECKPOINT_PAGE_SIZE,
     bytesHashed: 0,
     sigVerifies: 0,
   }
@@ -348,15 +823,23 @@ export async function executeWasiProcV3Quantum(options: {
       memoryBytes: res.memory.byteLength,
       stackRoot: casRef(stackHash),
       globalsBase64: bytesToBase64(decoded[11] as Uint8Array),
+      ...(wasiHost !== null ? { wasiState: wasiHost.snapshotState() } : {}),
     }
     const ckptHash = await cas.put(utf8(canonicalJson(stored as unknown as JsonValue)), [parseCasRef(memoryRoot), stackHash], partition)
     const output: WasiProcV3QuantumOutput = {
       status: 'suspended',
+      waitReason: wasiHost !== null ? wasiHost.waitReason() : 'quantum',
+      waitTimeoutMs: wasiHost !== null ? wasiHost.waitTimeoutMs() : null,
       checkpointRoot: casRef(ckptHash),
       memoryRoot,
       stepIndex: Number(decoded[7]),
       cumulativeFuelUsed: res.cumulativeFuelUsed.toString(),
       quantumFuelUsed: res.quantumFuelUsed,
+      ...(wasiHost !== null ? {
+        stdout: wasiHost.stdoutText(),
+        stderr: wasiHost.stderrText(),
+        remainingInbox: wasiHost.remainingInbox(),
+      } : {}),
       usage,
     }
     return {
@@ -365,14 +848,21 @@ export async function executeWasiProcV3Quantum(options: {
     }
   }
 
+  const exitCode = useWasi && typeof res.value === 'number' ? res.value : 0
   const output: WasiProcV3QuantumOutput = {
     status: 'exited',
-    exitCode: 0,
+    exitCode,
     value: serializeQuantumReturn(res.value),
     memoryRoot,
     stepIndex: prevStepIndex + 1,
     cumulativeFuelUsed: res.cumulativeFuelUsed.toString(),
     quantumFuelUsed: res.quantumFuelUsed,
+    ...(wasiHost !== null ? {
+      stdout: wasiHost.stdoutText(),
+      stderr: wasiHost.stderrText(),
+      commands: wasiHost.stagedCommands(),
+      remainingInbox: wasiHost.remainingInbox(),
+    } : {}),
     usage,
   }
   return {

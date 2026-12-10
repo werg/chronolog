@@ -4,8 +4,8 @@ export * from './quickjs-sandbox.js'
 export * from './builtin-runtime.js'
 export * from './machine-bridge.js'
 export {
-  JET_MANIFEST_FORMAT, JetRegistry, parseJetManifest,
-  type ChronologJet, type JetAbi, type JetDivergenceRecord, type JetManifest, type JetOutcome, type JetRegistryOptions, type QuarantinedJetInfo,
+  detectHostJetAbi, JET_MANIFEST_FORMAT, JetRegistry, parseJetManifest,
+  type ChronologJet, type JetAbi, type JetDivergenceRecord, type JetManifest, type JetOutcome, type JetRegistryDiagnostics, type JetRegistryOptions, type QuarantinedJetInfo,
 } from '@chronolog/kernel'
 export * from './machine-derivation.js'
 export {
