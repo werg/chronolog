@@ -629,6 +629,7 @@ export const procTreeComponent = {
         step: p.step,
         exitCode: p.exitCode,
         nextDeadlineMs: p.nextDeadlineMs,
+        inboxLen: p.inbox.length,
         pendingContinuation: p.pendingContinuation,
         openFds: p.openFds ?? [],
         fuelUsed: p.fuelUsed ?? '0',

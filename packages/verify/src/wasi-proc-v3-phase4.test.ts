@@ -22,7 +22,7 @@ import {
   setDefaultJetRegistry,
 } from '@chronolog/peer-session'
 import { connectLogApplication, serveLogApplication } from '@chronolog/peer-session/log-service'
-import { casRef, ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
+import { casRef, ContentAddressedStore, MemoryBytesStore, putTreeDag } from '@chronolog/records'
 import { compileWasmContinuationPrototype } from '../../../tools/prototypes/compile-wasm-continuation.js'
 
 function wasmFromWat(wat: string): Uint8Array {
@@ -97,6 +97,44 @@ it('falls back from unsupported engines and never shares unaudited candidate byt
   expect(result.output).toMatchObject({ stdout: 'pure-memo-ok' })
   expect(await run(true)).toEqual(result)
   expect(hits).toBe(1)
+})
+
+it('gives package headers stable distinct inodes matching readdir only when the request opts in', async () => {
+  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+  const headers = await putTreeDag(cas, { 'a.h': 'same bytes', 'b.h': 'same bytes' }, 'public')
+  const program = wasmFromWat(`(module
+    (import "wasi_snapshot_preview1" "path_filestat_get" (func $stat (param i32 i32 i32 i32 i32) (result i32)))
+    (import "wasi_snapshot_preview1" "path_open" (func $open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
+    (import "wasi_snapshot_preview1" "fd_readdir" (func $read (param i32 i32 i32 i64 i32) (result i32)))
+    (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+    (memory (export "memory") 1 2)
+    (data (i32.const 64) "/pkg/cc/a.h")
+    (data (i32.const 96) "/pkg/cc/b.h")
+    (func $ino (param $ptr i32) (result i64)
+      (if (call $stat (i32.const 3) (i32.const 0) (local.get $ptr) (i32.const 11) (i32.const 128))
+        (then (unreachable)))
+      (i64.load (i32.const 136)))
+    (func (export "_start") (local $a i64) (local $b i64)
+      (local.set $a (call $ino (i32.const 64)))
+      (local.set $b (call $ino (i32.const 96)))
+      (if (i64.eq (local.get $a) (local.get $b)) (then (call $exit (i32.const 5))))
+      (if (call $open (i32.const 3) (i32.const 0) (i32.const 64) (i32.const 7) (i32.const 2)
+            (i64.const 0) (i64.const 0) (i32.const 0) (i32.const 0)) (then (unreachable)))
+      (if (call $read (i32.load (i32.const 0)) (i32.const 256) (i32.const 96) (i64.const 0) (i32.const 4))
+        (then (unreachable)))
+      (if (i64.ne (local.get $a) (i64.load (i32.const 264))) (then (unreachable)))
+      (if (i64.ne (local.get $b) (i64.load (i32.const 291))) (then (unreachable)))
+      (if (i64.ne (local.get $a) (call $ino (i32.const 64))) (then (unreachable)))))`)
+  const hash = await cas.put(program, [], 'public')
+  const run = (enable: boolean) => executeWasiProcV3({
+    cas, partition: 'public', context: {}, inputs: enable ? { packageInodes: 'path-v1' } : {},
+    descriptor: { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE,
+      program: casRef(hash), packages: { cc: headers.ref }, maxFuel: 100_000, maxMemoryBytes: 256 * 1024 },
+  })
+  expect((await run(false)).output).toMatchObject({ exitCode: 5 })
+  const first = await run(true)
+  expect(first.output).toMatchObject({ exitCode: 0 })
+  expect(await run(true)).toEqual(first)
 })
 
 /** Multi-step stateful loop suitable for Asyncify quantum suspension and O(1) CoW fork. */

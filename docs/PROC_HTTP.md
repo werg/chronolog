@@ -35,6 +35,10 @@ Only an administrator with a matching ML-DSA-65 signed `chronolog-http-response/
 
 ## Timers and inspection
 
+The tree includes `inboxLen` so an alarm handler can check for queued work without fetching message bodies. A process waiting for a specific HTTP receipt still needs that receipt even if its ordinary inbox has messages.
+
+For private arrival-ordered domains, stage an effect through ordinary topic commands. Store large bodies with `content.put(bytes, { visibility: 'private', group, deduplicate: true })` and retain the complete encrypted reference alongside `bodyRef`. A cold group member can then recover the bytes. The derivation runtime still refuses private domains because execution claims currently refer to public output and read-set nodes.
+
 Use `{ query: 'tree', arguments: {} }` for deadline, open FD numbers, fuel, hierarchy and continuation metadata. Cumulative fuel is a decimal string, since long-lived processes can exceed JavaScript's safe integer range. For a timer, send `{ command: 'step', arguments: { pid, deadlineMs, fence } }` with the exact observed `nextDeadlineMs`. Fact author time must reach that deadline. A successful input timeout enqueues a `timer` event before the step so the guest can leave its wait loop. An early timer, a stale continuation or a bare step while waiting for input is refused.
 
 ## Process capabilities

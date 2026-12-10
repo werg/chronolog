@@ -417,6 +417,7 @@ class DemandVfs {
   readonly #partition: CasPartition | 'any'
   readonly #treeRoot: string | null
   readonly #packages: Readonly<Record<string, string>>
+  readonly #pathInodes: boolean
   readonly #onMissing: (hash: string) => never
   readonly #timeMs: number
 
@@ -434,6 +435,7 @@ class DemandVfs {
     readonly partition: CasPartition | 'any'
     readonly treeRoot: string | null
     readonly packages: Readonly<Record<string, string>>
+    readonly pathInodes: boolean
     readonly timeMs: number
     readonly onMissing: (hash: string) => never
   }) {
@@ -441,9 +443,17 @@ class DemandVfs {
     this.#partition = options.partition
     this.#treeRoot = options.treeRoot
     this.#packages = options.packages
+    this.#pathInodes = options.pathInodes
     this.#timeMs = options.timeMs
     this.#onMissing = options.onMissing
     this.tmpNodes.set('/', { kind: 'dir', ino: 2, mode: 0o777, bytes: new Uint8Array(0), updatedAtMs: options.timeMs })
+  }
+
+  // Header-search tools identify files by (device, inode). Keep file stat
+  // and readdir in sync, independent of access order and graph pagination.
+  // Requests predating this opt-in keep their original observable values.
+  #packageInode(path: string, legacy: number): number {
+    return this.#pathInodes ? 2 ** 48 + Number.parseInt(digestStr('/pkg' + path).slice(0, 12), 16) : legacy
   }
 
   #prollyGet(vfsPath: string): VfsEntry | null {
@@ -586,11 +596,11 @@ class DemandVfs {
       const rel = parts.length === 1 ? '/' : '/' + parts.slice(1).join('/')
       const idx = this.#pkgIndex(pkgName, rel)
       if (idx === null) return null
-      if (idx.dirs.has(rel)) return { kind: 'dir', ino: 4, size: 0, mode: 0o555, updatedAtMs: 0, readOnly: true }
+      if (idx.dirs.has(rel)) return { kind: 'dir', ino: this.#packageInode(s.sub, 4), size: 0, mode: 0o555, updatedAtMs: 0, readOnly: true }
       const fHash = idx.files.get(rel)
       if (fHash === undefined) return null
       const reader = openBlobDagSync(this.#cas, fHash, this.#partition, missingPackageIndex)
-      return { kind: 'file', ino: 5, reader, size: reader.byteLength, mode: 0o444, updatedAtMs: 0, readOnly: true }
+      return { kind: 'file', ino: this.#packageInode(s.sub, 5), reader, size: reader.byteLength, mode: 0o444, updatedAtMs: 0, readOnly: true }
     }
     // /mnt
     const o = this.mntOverlay.get(s.sub)
@@ -636,7 +646,7 @@ class DemandVfs {
     }
     if (s.ns === 'pkg') {
       if (s.sub === '/') {
-        return Object.keys(this.#packages).sort().map((name, i) => ({ name, kind: 'dir' as const, ino: 100 + i }))
+        return Object.keys(this.#packages).sort().map((name, i) => ({ name, kind: 'dir' as const, ino: this.#packageInode('/' + name, 100 + i) }))
       }
       const parts = s.sub.slice(1).split('/')
       const rel = parts.length === 1 ? '/' : '/' + parts.slice(1).join('/')
@@ -651,7 +661,8 @@ class DemandVfs {
       for (const f of idx.files.keys()) {
         if (f.startsWith(prefix) && !f.slice(prefix.length).includes('/')) seen.set(f.slice(prefix.length), 'file')
       }
-      return [...seen.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([name, kind], i) => ({ name, kind, ino: 200 + i }))
+      return [...seen.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+        .map(([name, kind], i) => ({ name, kind, ino: this.#packageInode(s.sub + '/' + name, 200 + i) }))
     }
     // /mnt
     const st = this.stat(rawPath)
@@ -1741,6 +1752,7 @@ export async function executeWasiProcV3(options: ExecuteWasiProcV3Options): Prom
           partition,
           treeRoot,
           packages: effectivePackages,
+          pathInodes: inputs.packageInodes === 'path-v1',
           timeMs,
           onMissing,
         })
