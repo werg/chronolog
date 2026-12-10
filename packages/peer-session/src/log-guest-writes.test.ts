@@ -322,4 +322,34 @@ describe('guest writes: writing to a public log without joining it', () => {
 
     await Promise.all([guest.close(), owned.close()])
   }, 60_000)
+
+  it('guest command facts may carry same-fact execution claims, but never checkpoint claims or command-less claims', async () => {
+    const { host, owned, genesis } = await guestbookPage()
+    await owned.setGuestWrites({ who: 'signed-in', topics: ['book'] })
+    const outHash = await owned.cas.put(new TextEncoder().encode('execution-output'), [], 'public')
+    await owned.session.publishContent([outHash])
+    const visitor = createLogIdentity()
+    const now = Date.now()
+    const att = host.issueJoinAttestation(genesis.logId, { deviceHex: visitor.publicKeyHex, accountId: 'acct:attest-guest', issuedAtMs: now })
+    const cred = credentialPart('acct:attest-guest', att)
+    const cmd = { kind: 'command' as const, topic: 'book', command: 'sign', input: { ok: true } }
+    const execClaim = { kind: 'assertion' as const, relation: 'claim', tuple: ['execution', 'a'.repeat(64), `cas:sha256-${outHash}`, null, 'wasi-proc-v3', null, null, null] }
+    const ckptClaim = { kind: 'assertion' as const, relation: 'claim', tuple: ['checkpoint', 'a'.repeat(64), `cas:sha256-${outHash}`, 1, null, null, null, null] }
+    const mk = (parts: Parameters<typeof signFact>[0]['parts']) =>
+      signFact({ v: 1, author: visitor.publicKey, authorTime: now, target: { kind: 'log', logId: genesis.logId }, label: 'public', parts, nonce: globalThis.crypto.getRandomValues(new Uint8Array(12)) }, visitor.signingSeed)
+
+    // Same-fact execution claim alongside an authorized guest command is accepted
+    const okRes = await host.submitEntry(genesis.logId, { domain: 'app', publicFact: mk([cmd, cred, execClaim]) })
+    expect(okRes.ok, JSON.stringify(okRes)).toBe(true)
+
+    // Checkpoint claim from a guest is refused
+    const badCkpt = await host.submitEntry(genesis.logId, { domain: 'app', publicFact: mk([cmd, cred, ckptClaim]) })
+    expect(badCkpt.ok).toBe(false)
+
+    // Standalone execution claim without any command part is refused
+    const badAlone = await host.submitEntry(genesis.logId, { domain: 'app', publicFact: mk([cred, execClaim]) })
+    expect(badAlone.ok).toBe(false)
+
+    await owned.close()
+  }, 60_000)
 })

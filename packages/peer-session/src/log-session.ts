@@ -3015,7 +3015,11 @@ export class LogService {
     const genesis = authorityGenesisOf(log.genesis, log.chain)
     let standing: { readonly account: string | null } | undefined
     for (const part of fact.parts) {
-      if (part.kind === 'assertion') { if (part.relation !== 'credential' && part.relation !== 'guest_name') return undefined; continue }
+      if (part.kind === 'assertion') {
+        const isExecutionClaim = part.relation === 'claim' && Array.isArray(part.tuple) && part.tuple[0] === 'execution'
+        if (part.relation !== 'credential' && part.relation !== 'guest_name' && !isExecutionClaim) return undefined
+        continue
+      }
       if (part.kind !== 'command') return undefined
       standing = guestStanding(genesis, log.authority, fact, part.topic, this.#tick(log))
       if (standing === undefined) return undefined
