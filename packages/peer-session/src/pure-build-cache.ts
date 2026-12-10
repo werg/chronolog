@@ -103,7 +103,7 @@ export function createPureBuildCache({ mirror, trustedSigners, threshold }: Pure
           const { drvRef, outputRef, runtime, context } = claim.payload
           if (drvRef !== snapshot.drvRef || runtime !== snapshot.runtime ||
               !context || typeof context !== 'object' || Array.isArray(context) ||
-              context.format !== CACHE || context.pure !== true) continue
+              !('format' in context) || context.format !== CACHE || !('pure' in context) || context.pure !== true) continue
           if (outputRef === snapshot.outputRef) matching.add(claim.signer)
           else conflicting.add(claim.signer)
         }
