@@ -171,7 +171,7 @@ export function compileWasmContinuationPrototype(
     }
     const instrumented = instrumentWasmModule(raw, {
       memoryMaxBytes: maxMemoryBytes,
-      ...(allowWasi ? { allowWasiImports: true, allowProcImports: true } : {}),
+      ...(allowWasi ? { allowWasiImports: true, allowProcImports: true, allowHttpWait: true } : {}),
     })
     const module = binaryen.readBinary(instrumented.bytes)
     const settings = {

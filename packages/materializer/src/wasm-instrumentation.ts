@@ -554,6 +554,8 @@ export interface InstrumentWasmOptions {
   readonly allowPagesImports?: boolean
   /** Allow `chronolog_proc` direct log/VFS/CAS/crypto/compress/spawn host imports (`wasi-proc-v3`). */
   readonly allowProcImports?: boolean
+  /** Only an Asyncify continuation can suspend for an external observation. */
+  readonly allowHttpWait?: boolean
   /**
    * Clamp linear memory to this many bytes (whole 64 KiB pages): a memory without a maximum, or
    * with a larger one, is rewritten to declare this maximum, so `memory.grow` fails at the same
@@ -678,7 +680,8 @@ function rewriteWasm(bytes: Uint8Array, options: InstrumentWasmOptions, policy: 
         const allowedChronolog = mod === ALLOWED_IMPORT_MODULE && kind === 0x00 && ALLOWED_CHRONOLOG_IMPORTS.has(field)
         const allowedWasi = allowWasiImports && mod === 'wasi_snapshot_preview1' && kind === 0x00
         const allowedPages = allowPagesImports && mod === PAGES_IMPORT_MODULE && kind === 0x00 && ALLOWED_PAGES_IMPORTS.has(field)
-        const allowedProc = allowProcImports && mod === PROC_IMPORT_MODULE && kind === 0x00 && ALLOWED_PROC_IMPORTS.has(field)
+        const allowedProc = allowProcImports && mod === PROC_IMPORT_MODULE && kind === 0x00 &&
+          (ALLOWED_PROC_IMPORTS.has(field) || (options.allowHttpWait === true && field === 'await_http'))
         if (policy.native && kind === 0x02) {
           const limits = memoryLimits(s)
           rewritten.push(...body.subarray(importStart, headerEnd), ...limits)

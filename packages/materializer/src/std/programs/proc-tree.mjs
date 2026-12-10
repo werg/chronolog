@@ -1,4 +1,4 @@
-import { sha256 } from 'chronolog:crypto';
+import { canonicalJson, sha256, verifyMLDSA65 } from 'chronolog:crypto';
 import { derive } from 'chronolog:derive';
 import { componentProgram } from 'chronolog/reducer';
 
@@ -120,7 +120,37 @@ function computeProcRoot(p) {
     ramRoot: p.ramRoot,
     exitCode: p.exitCode,
     inboxLen: p.inbox.length,
+    waitReason: p.waitReason,
+    httpRequest: p.httpRequest ?? null,
   }));
+}
+
+function matchesFence(proc, fence) {
+  return proc.pendingContinuation && fence && typeof fence === 'object' &&
+    fence.incarnation === proc.incarnation &&
+    fence.expectedCheckpointRoot === proc.checkpointRoot &&
+    fence.consumedStepId === proc.pendingContinuation.stepId &&
+    proc.consumedSteps[fence.consumedStepId] !== true;
+}
+
+function receiptData(input, request, tx, ctx) {
+  try {
+    const receipt = typeof input.data === 'string' ? JSON.parse(input.data) : input.data;
+    if (receipt?.format !== 'chronolog-http-response/v1' || receipt.id !== input.requestId ||
+        receipt.signer !== tx.author || receipt.logId !== ctx.logId || typeof ctx.logId !== 'string' ||
+        receipt.requestDigest !== sha256('chronolog/effects/v1/payload:' + canonicalJson(request)) ||
+        !Number.isSafeInteger(receipt.status) || receipt.status < 100 || receipt.status > 599 ||
+        !Number.isSafeInteger(receipt.fetchedAtMs) || receipt.fetchedAtMs < 0 ||
+        !/^[a-f0-9]{64}$/u.test(receipt.sha256) || !/^[a-f0-9]{64}$/u.test(receipt.effectId) ||
+        typeof receipt.signature !== 'string') return null;
+    if (receipt.bodyRef !== undefined) {
+      if (receipt.base64 !== undefined || !/^cas:sha256-[0-9a-f]{64}$/u.test(receipt.bodyRef) ||
+          receipt.bodyRef !== 'cas:sha256-' + (receipt.content?.hash ?? receipt.content?.id)) return null;
+    } else if (typeof receipt.base64 !== 'string' || receipt.base64.length > 5464 || receipt.content !== undefined) return null;
+    const data = canonicalJson(receipt, { maxBytes: 16384, maxNodes: 65536, maxDepth: 32 });
+    const { signature, ...signed } = receipt;
+    return verifyMLDSA65(tx.author, 'chronolog/http/witness/v1:' + canonicalJson(signed), signature) ? data : null;
+  } catch { return null; }
 }
 
 function runOneQuantum(proc, tx, ctx, opts) {
@@ -133,6 +163,7 @@ function runOneQuantum(proc, tx, ctx, opts) {
     fn: proc.descriptorRef,
     inputs: {
       quantum: {
+        inspect: true,
         entry: proc.entry,
         args: proc.args,
         ...(proc.wasi ? { wasi: true, argv: proc.argv, env: proc.env, cwd: proc.cwd, ...(proc.step === 0 && proc.initialStdin ? { stdin: proc.initialStdin } : {}) } : {}),
@@ -153,6 +184,9 @@ function runOneQuantum(proc, tx, ctx, opts) {
   const next = {
     ...proc,
     inbox: [],
+    httpRequest: null,
+    fuelUsed: out.cumulativeFuelUsed,
+    openFds: out.status === 'suspended' && Array.isArray(out.openFds) ? out.openFds : [],
     step: proc.step + 1,
     lastTimeMs: nowMs,
     ramRoot: typeof out.memoryRoot === 'string' ? out.memoryRoot : proc.ramRoot,
@@ -165,11 +199,14 @@ function runOneQuantum(proc, tx, ctx, opts) {
     if (proc.halt.mode === 'runToCompletion' || proc.halt.onSuspend === 'abort') {
       return { ok: false, code: 'proc:halt_budget_exceeded' };
     }
-    const waitReason = out.waitReason === 'input' ? 'input' : 'quantum';
-    const wakeAtMs = Number.isSafeInteger(out.waitTimeoutMs) && out.waitTimeoutMs > 0
+    const http = out.httpRequest && out.waitReason === 'http:' + out.httpRequest.id;
+    const waitReason = http ? out.waitReason : out.waitReason === 'input' ? 'input' : 'quantum';
+    const wakeAtMs = http ? null : Number.isSafeInteger(out.waitTimeoutMs) && out.waitTimeoutMs > 0
       ? nowMs + out.waitTimeoutMs
       : (Number.isSafeInteger(opts?.wakeAtMs) ? opts.wakeAtMs : null);
-    next.status = waitReason === 'input' ? 'waiting' : 'yielded';
+    if (wakeAtMs !== null && !Number.isSafeInteger(wakeAtMs)) return { ok: false, code: 'proc:invalid_deadline' };
+    next.status = waitReason === 'quantum' ? 'yielded' : 'waiting';
+    next.httpRequest = http ? out.httpRequest : null;
     next.waitReason = waitReason;
     next.checkpointRoot = out.checkpointRoot;
     next.nextDeadlineMs = wakeAtMs;
@@ -265,6 +302,9 @@ export const procTreeComponent = {
         initialStdin: typeof input.stdin === 'string' ? input.stdin : '',
         status: 'running',
         waitReason: null,
+        httpRequest: null,
+        fuelUsed: '0',
+        openFds: [],
         incarnation: 1,
         step: 0,
         checkpointRoot: typeof input.checkpointRoot === 'string' ? input.checkpointRoot : null,
@@ -313,7 +353,7 @@ export const procTreeComponent = {
     }
 
     const pid = typeof input.pid === 'string' ? input.pid : '';
-    const existing = cur.procs[pid];
+    const existing = Object.hasOwn(cur.procs, pid) ? cur.procs[pid] : null;
     if (!existing) return { ok: false, code: 'proc:unknown_pid' };
 
     if (action === 'step') {
@@ -324,15 +364,21 @@ export const procTreeComponent = {
         return { ok: false, code: 'proc:terminated' };
       }
       let proc = { ...existing, consumedSteps: { ...existing.consumedSteps } };
+      if (proc.httpRequest) return { ok: false, code: 'proc:http_pending' };
+      if (input.deadlineMs !== undefined) {
+        if (!matchesFence(proc, input.fence)) return { ok: false, code: 'proc:continuation_fenced' };
+        if (!Number.isSafeInteger(input.deadlineMs) || input.deadlineMs !== proc.nextDeadlineMs || nowMs < input.deadlineMs) {
+          return { ok: false, code: 'proc:deadline_not_due' };
+        }
+        if (proc.waitReason === 'input') {
+          proc.inbox = [...proc.inbox, { kind: 'timer', timestampMs: nowMs, deadlineMs: input.deadlineMs }];
+        }
+      } else if (proc.status === 'waiting' && proc.inbox.length === 0) {
+        return { ok: false, code: 'proc:input_pending' };
+      }
       if (input.fence && typeof input.fence === 'object') {
         const fence = input.fence;
-        if (
-          !proc.pendingContinuation ||
-          fence.incarnation !== proc.incarnation ||
-          fence.expectedCheckpointRoot !== proc.checkpointRoot ||
-          fence.consumedStepId !== proc.pendingContinuation.stepId ||
-          proc.consumedSteps[fence.consumedStepId] === true
-        ) {
+        if (!matchesFence(proc, fence)) {
           return { ok: false, code: 'proc:continuation_fenced' };
         }
         proc.consumedSteps[fence.consumedStepId] = true;
@@ -353,12 +399,24 @@ export const procTreeComponent = {
       if (existing.status === 'exited' || existing.status === 'killed') {
         return { ok: false, code: 'proc:terminated' };
       }
-      const kind = input.kind === 'message' ? 'message' : 'stdin';
-      const data = typeof input.data === 'string' ? input.data : JSON.stringify(input.data ?? '');
-      if (existing.inbox.length >= MAX_INBOX) return { ok: false, code: 'proc:inbox_full' };
+      const kind = input.kind === 'http' ? 'http' : input.kind === 'message' ? 'message' : 'stdin';
+      if (kind === 'http') {
+        if (!ctx.can('administrator', tx.author)) return { ok: false, code: 'proc:gateway_required' };
+        if (!matchesFence(existing, input.fence) || !existing.httpRequest ||
+            input.requestId !== existing.httpRequest.id || input.step !== true) {
+          return { ok: false, code: 'proc:continuation_fenced' };
+        }
+      } else {
+        if (existing.httpRequest && input.step === true) return { ok: false, code: 'proc:http_pending' };
+        if (existing.inbox.length >= MAX_INBOX) return { ok: false, code: 'proc:inbox_full' };
+      }
+      const data = kind === 'http' ? receiptData(input, existing.httpRequest, tx, ctx) :
+        typeof input.data === 'string' ? input.data : JSON.stringify(input.data ?? '');
+      if (data === null) return { ok: false, code: 'proc:invalid_receipt' };
       let proc = {
         ...existing,
-        inbox: [...existing.inbox, { kind, data, author: principalOf(tx), opId: tx.opId, timestampMs: nowMs }],
+        inbox: [...existing.inbox, { kind, data, ...(kind === 'http' ? { requestId: input.requestId } : {}),
+          author: principalOf(tx), opId: tx.opId, timestampMs: nowMs }],
         lastTimeMs: nowMs,
       };
       proc.stateRoot = computeProcRoot(proc);
@@ -393,6 +451,9 @@ export const procTreeComponent = {
         const killed = {
           ...existing,
           status: 'killed',
+          waitReason: null,
+          httpRequest: null,
+          openFds: [],
           lastSignal: sig,
           exitCode: 128 + signo,
           pendingContinuation: null,
@@ -406,6 +467,7 @@ export const procTreeComponent = {
         return { ok: true, state: cur, events: [{ type: 'proc.killed', payload: { pid, signal: sig, exitCode: killed.exitCode } }] };
       }
       // Catchable interrupt: prepend to inbox and optionally wake & deliver in the exact same fact!
+      if (existing.httpRequest && input.step === true) return { ok: false, code: 'proc:http_pending' };
       let proc = {
         ...existing,
         lastSignal: sig,
@@ -459,8 +521,8 @@ export const procTreeComponent = {
           stepId: tx.opId,
           incarnation: existing.incarnation + 1,
           checkpointRoot: existing.checkpointRoot,
-          reason: 'forked',
-          wakeAtMs: null,
+          reason: existing.waitReason ?? 'forked',
+          wakeAtMs: existing.nextDeadlineMs,
         } : null,
       };
       child.stateRoot = computeProcRoot(child);
@@ -495,6 +557,10 @@ export const procTreeComponent = {
         step: p.step,
         exitCode: p.exitCode,
         nextDeadlineMs: p.nextDeadlineMs,
+        pendingContinuation: p.pendingContinuation,
+        openFds: p.openFds ?? [],
+        fuelUsed: p.fuelUsed ?? '0',
+        maxFuel: p.halt.maxFuel,
       }));
     }
     if (kind === 'describe') {
@@ -505,7 +571,7 @@ export const procTreeComponent = {
         profile: 'wasi-proc-v3',
         drive: cur.drive,
         processCount: Object.keys(cur.procs).length,
-        capabilities: ['spawn', 'step', 'deliver', 'signal', 'fork', 'vfs'],
+        capabilities: ['spawn', 'step', 'deliver', 'signal', 'fork', 'vfs', 'await_http', 'timers'],
         supportsBranchPreview: true,
         supportsContinuations: true,
         supportsCowFork: true,
