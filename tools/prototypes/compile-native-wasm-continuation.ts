@@ -5,6 +5,7 @@
  * host imports, mutable tables, or exceptions is not supplied here.
  */
 import binaryen from 'binaryen'
+import { validateNativeContinuationInventory, type NativeContinuationInventory } from './native-program-inventory.mjs'
 import { bytesToHex, sha256Sync, utf8 } from '../../packages/canonical/src/index.js'
 import {
   instrumentPinnedNativeWasm, WASM_DEPTH_GLOBAL_EXPORT, WASM_FUEL_GLOBAL_EXPORT,
@@ -39,6 +40,8 @@ export interface PinnedNativeContinuationOptions {
 }
 
 export interface PinnedNativeContinuationProgram {
+  /** Independently reconstructed from emitted bytes, not Binaryen symbol metadata. */
+  readonly inventory: NativeContinuationInventory
   readonly transform: typeof NATIVE_CONTINUATION_TRANSFORM
   readonly sourceHash: string
   readonly hash: string
@@ -114,7 +117,8 @@ export function compilePinnedNativeWasmContinuation(
       const info = binaryen.getExportInfo(module.getExportByIndex(index))
       const { name } = info
       originalExports.set(name, info)
-      if (name.startsWith(PREFIX) || name === WASM_FUEL_GLOBAL_EXPORT || name === WASM_DEPTH_GLOBAL_EXPORT) {
+      if (name.startsWith(PREFIX) || name.startsWith('asyncify_') ||
+          name === WASM_FUEL_GLOBAL_EXPORT || name === WASM_DEPTH_GLOBAL_EXPORT) {
         reject('reserved_export')
       }
     }
@@ -208,8 +212,8 @@ export function compilePinnedNativeWasmContinuation(
     if (!module.validate()) throw new Error('NATIVE_CONTINUATION_TRANSFORM_INVALID')
     stage = 'emit prepared bytecode'
     const bytes = new Uint8Array(module.emitBinary())
-    if (!WebAssembly.validate(bytes)) throw new Error('NATIVE_CONTINUATION_ENGINE_INVALID')
-    return {
+    stage = 'audit emitted continuation state'
+    const prepared: Omit<PinnedNativeContinuationProgram, 'inventory'> = {
       transform: NATIVE_CONTINUATION_TRANSFORM, sourceHash, hash: hash(bytes), bytes, size: bytes.length,
       maxMemoryBytes: metered.maxMemoryBytes, maxFuelDebit: metered.maxFuelDebit, meteringSites: metered.meteringSites,
       unpolledStartFunctionIndex: metered.unpolledStartFunctionIndex,
@@ -220,6 +224,7 @@ export function compilePinnedNativeWasmContinuation(
       pollImport: { module: NATIVE_CONTINUATION_IMPORT_MODULE, name: 'poll' },
       globals, mutable,
     }
+    return { ...prepared, inventory: validateNativeContinuationInventory(prepared, bytes) }
   } catch (error) {
     throw new Error(`NATIVE_CONTINUATION_COMPILER:${stage}:${error instanceof Error ? error.message : String(error)}`, { cause: error })
   } finally {
