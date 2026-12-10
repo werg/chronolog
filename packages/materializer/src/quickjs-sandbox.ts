@@ -75,7 +75,7 @@ import { contentResourceHashes } from '@chronolog/records'
 import { meteredCasOf, PAGES_MODULE_SHIM, PROLLY_MODULE_SHIM, type CasNodeMeter } from './pages-bridge.js'
 import { MACHINE_BUILTIN_ID, MACHINE_CYCLES_PER_FUEL, MACHINE_MODULE_SHIM, MachineInstance, machineEmulatorModule, type MachineGrant } from './machine-bridge.js'
 import { PROVIDED_BUILTINS, type BuiltinRuntime } from './builtin-runtime.js'
-import { DERIVE_MODULE_SHIM, DerivationPendingError, type DeriveHost, type DeriveRequest } from './derive-bridge.js'
+import { DERIVE_MODULE_SHIM, DerivationPendingError, type DeriveHost, type DeriveRequest, type DeriveView } from './derive-bridge.js'
 import { jsonDigest } from './json-tree.js'
 import { admissionActorIsTimeIndependent, isStandardAdmissionModule } from './std-modules.js'
 import { ensureVmImageSlot, hasVmImageSlot, retainVmImage, retireVmImageSlot, touchVmImage, vmImageSlot } from './quickjs-images.js'
@@ -695,6 +695,18 @@ function configJson(value: unknown): string {
   return json
 }
 
+const deriveViews = new WeakMap<ReducerInvocationInput, DeriveView>()
+
+/** An invocation's view of the log for `chronolog:derive`: one object per invocation, every attempt. */
+function deriveView(input: ReducerInvocationInput): DeriveView {
+  let view = deriveViews.get(input)
+  if (view === undefined) {
+    view = { topics: input.topics, topicBindings: input.topicBindings, imports: input.imports }
+    deriveViews.set(input, view)
+  }
+  return view
+}
+
 function nestedQueryMemoKey(input: ReducerInvocationInput, depth: number, payloadJson: string): string {
   // The state enters by its (memoized) Merkle hash, so building the key costs O(1) in its size.
   return JSON.stringify([
@@ -1189,8 +1201,8 @@ export class QuickJsSandbox {
             // The derivation's output is not known yet: resolve it (a valid claim, or execution), then
             // run again. A resolution that leaves it unknown is a host fault, never a guest outcome.
             if (++derivations > MAX_DERIVATIONS_PER_INVOCATION) throw new Error('DERIVATION_LIMIT', { cause: err })
-            await input.derive.resolve(err.request)
-            if (input.derive.answer(err.request) === undefined) throw new Error(`DERIVATION_UNRESOLVED:${err.request.fn}`, { cause: err })
+            await input.derive.resolve(err.request, deriveView(input))
+            if (input.derive.answer(err.request, deriveView(input)) === undefined) throw new Error(`DERIVATION_UNRESOLVED:${err.request.fn}`, { cause: err })
             continue
           }
           throw err
@@ -2483,7 +2495,7 @@ export class QuickJsSandbox {
               const request = JSON.parse(json) as DeriveRequest
               // A run reads what its request names: the reducer may name only what it may read
               for (const hash of contentResourceHashes([request])) admitContent(hash)
-              const answer = host.answer(request, input.tx?.factId)
+              const answer = host.answer(request, deriveView(input), input.tx?.factId)
               if (answer === undefined) {
                 const err = new DerivationPendingError(request)
                 interruption ??= err

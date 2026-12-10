@@ -29,6 +29,12 @@ export interface MachineDescriptor {
   readonly maxRamBytes: number
   /** Fuel ceiling of one command (guest cycles are charged at `MACHINE_CYCLES_PER_FUEL`). */
   readonly maxFuel: number
+  /**
+   * The host queries the log (`ctx.query`) as the asking reducer sees it. Its runs then depend on
+   * what those queries answered, which its `valid` query checks against a reducer's view, and an
+   * answer is used only in a view it was checked in. Absent: its host sees no topics.
+   */
+  readonly queriesLog?: true
 }
 
 const CAS_REF = /^cas:sha256-([0-9a-f]{64})$/u
@@ -53,6 +59,7 @@ export function validateMachineDescriptor(d: unknown): MachineDescriptor {
   const imports = host['imports'] as Record<string, unknown> | null
   if (imports === null || typeof imports !== 'object') throw new Error('MACHINE_DESCRIPTOR_IMPORTS_INVALID')
   for (const v of Object.values(imports)) refHash(String(v), 'IMPORT')
+  if (r['queriesLog'] !== undefined && r['queriesLog'] !== true) throw new Error('MACHINE_DESCRIPTOR_QUERIES_LOG_INVALID')
   for (const k of ['maxRamBytes', 'maxFuel'] as const) {
     const v = r[k]
     if (typeof v !== 'number' || !Number.isSafeInteger(v) || v <= 0) throw new Error(`MACHINE_DESCRIPTOR_${k.toUpperCase()}_INVALID`)

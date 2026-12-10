@@ -83,17 +83,30 @@ export function deriveKeys(request: DeriveRequest, limits: DeriveDescriptorLimit
   return { drvHash, contextHash, execKey: `${drvHash}:${contextHash}` }
 }
 
+/**
+ * What the asking invocation reads of the log: its topics, the programs that answer queries on
+ * them, and the import map they resolve through. A descriptor that queries the log
+ * (`MachineDescriptor.queriesLog`) runs against it, so its host's `ctx.query` sees exactly what the
+ * reducer's would; any other descriptor never sees it.
+ */
+export interface DeriveView {
+  readonly topics: Readonly<Record<string, JsonValue>>
+  readonly topicBindings?: Readonly<Record<string, { readonly module: string; readonly export?: string; readonly config?: JsonValue; readonly closedImports?: boolean }>> | undefined
+  readonly imports: Readonly<Record<string, string>>
+}
+
 /** A deterministic refusal the guest sees as a thrown error (a descriptor it may not run, a malformed request). */
 export interface DeriveRefusal { readonly error: string }
 
 /**
  * The host side of `chronolog:derive` for one invocation (see `DerivationTable`). `answer` is
  * synchronous: an output, a refusal, or undefined (not known yet: the invocation is interrupted
- * and `resolve` runs before it is tried again).
+ * and `resolve` runs before it is tried again). Both get the invocation's `view` of the log.
+ * A guest use also identifies its fact for the invocation's attestation collector.
  */
 export interface DeriveHost {
-  answer(request: DeriveRequest, factId?: string): { readonly output: JsonValue } | DeriveRefusal | undefined
-  resolve(request: DeriveRequest): Promise<void>
+  answer(request: DeriveRequest, view?: DeriveView, factId?: string): { readonly output: JsonValue } | DeriveRefusal | undefined
+  resolve(request: DeriveRequest, view?: DeriveView): Promise<void>
 }
 
 const PENDING_BRAND = Symbol.for('chronolog.derivation-pending')

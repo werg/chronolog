@@ -242,7 +242,7 @@ export interface LogSubmission {
   readonly authorTimeMs?: number
   /**
    * Carry this write's reducer derivation claims in the same signed fact (`chronolog:derive`).
-   * Defaults to false. An `operationId` retry returns the original write unchanged, including
+   * Defaults to the session’s `derive.attest` setting. An `operationId` retry returns the original write unchanged, including
    * its original claims; changing this option does not attest or reauthor that earlier write.
    */
   readonly attest?: boolean
@@ -689,9 +689,11 @@ export class LogApplicationSession {
   readonly #contentStore: ApplicationContent
   readonly #unpublished = new Set<string>()
   #liveRuntime: LiveRuntime | null = null
+  readonly #attests: boolean
 
   private constructor(
     session: LogSession,
+    attests: boolean,
     options: OpenLogApplicationOptions,
     cas: ContentAddressedStore,
     sandbox: ReducerSandbox,
@@ -699,6 +701,7 @@ export class LogApplicationSession {
     lazy: { readonly ApplicationContent: typeof ApplicationContent; readonly casMirrorContentSource: typeof casMirrorContentSourceFn },
   ) {
     this.session = session
+    this.#attests = attests
     const { ApplicationContent: Content, casMirrorContentSource } = lazy
     const defaultGroup = (): string | undefined => {
       const label = options.genesis.domains.find(d => d.isDefaultDomain && d.label !== 'public')?.label
@@ -813,7 +816,7 @@ export class LogApplicationSession {
       ...(options.now !== undefined ? { now: options.now } : {}),
       ...(options.resolveService !== undefined ? { resolveService: options.resolveService } : {}),
     })
-    const app = new LogApplicationSession(session, options, cas, sandbox, await importSigningPrivateKey(options.identity.signingSeed, false), {
+    const app = new LogApplicationSession(session, derive?.attest === true, options, cas, sandbox, await importSigningPrivateKey(options.identity.signingSeed, false), {
       ApplicationContent: Content,
       casMirrorContentSource,
     })
@@ -1022,7 +1025,7 @@ export class LogApplicationSession {
       ...(rest.length > 0 ? { more: rest.map(u => ({ topic: u.topic, command: commandOf(u), input: u.input })) } : {}),
       // The caller's operation id is the request's command id: programs see it as `tx.operationId`
       ...(operationId !== undefined ? { commandId: operationId } : {}),
-      ...(submission.attest === true ? { attest: true } : {}),
+      ...((submission.attest ?? this.#attests) === true ? { attest: true } : {}),
       ...(submission.assumes !== undefined ? { assumes: submission.assumes } : {}),
       ...(submission.content !== undefined && submission.content.length > 0 ? { content: submission.content } : {}),
     })

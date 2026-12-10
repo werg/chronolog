@@ -79,6 +79,16 @@ const updates = (stdin: string, reject = false) => [
 ]
 
 describe('application submissions with same-fact derivation claims', () => {
+  it('uses the captured session attestation default and honors an explicit opt-out', async context => {
+    const { app } = await setup(context, true)
+    const first = await app.submit({ operationId: 'defaulted', updates: updates('signed') })
+    const second = await app.submit({ operationId: 'opt-out', updates: updates('plain'), attest: false })
+    await app.sync()
+    const fact = async (id: string) => (await app.exportHistory({ factIds: [id] })).facts[0]!.fact
+    expect(extractClaimAssertions(await fact(first.id))).toMatchObject([{ runtime: 'wasi-proc-v2' }])
+    expect(extractClaimAssertions(await fact(second.id))).toEqual([])
+  })
+
   it('refuses evidence that would change the invocation, without recording a fact or consuming the operation ID', async context => {
     const { app } = await setup(context, true)
     const submission = { operationId: 'stable-request', attest: true }

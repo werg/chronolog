@@ -310,3 +310,106 @@ describe('chronolog:derive', () => {
     sandbox.dispose()
   })
 })
+
+/** A host that reads the log: the price of `inputs.k` in the `prices` topic, through its program. */
+const LOG_HOST = `
+export default {
+  derive({ inputs }, ctx) {
+    const q = { key: inputs.k };
+    const price = ctx.query('prices', q);
+    return { output: { price }, reads: { prices: [{ q, answer: price }] } };
+  },
+  query(context, q, ctx) {
+    return q.query === 'valid' && q.reads.prices.every(r => ctx.query('prices', r.q) === r.answer);
+  },
+};
+`
+const PRICES = `export default { reduce(s) { return { ok: true, state: s } }, query(state, q) { return state === null ? null : (state[q.key] ?? null) } };`
+
+async function logSetup(queriesLog: boolean) {
+  const env = await setup()
+  const host = `cas:sha256-${await env.cas.put(utf8(LOG_HOST), [], 'public')}`
+  const prices = `cas:sha256-${await env.cas.put(utf8(PRICES), [], 'public')}`
+  const fn = await putMachineDescriptor(env.cas, {
+    format: MACHINE_DESCRIPTOR_FORMAT, profile: MACHINE_PROFILE, emulator: await readDescriptorEmulator(env),
+    builtin: MACHINE_BUILTIN_ID, host: { module: host, imports: {} }, maxRamBytes: 1 << 20, maxFuel: 1_000_000,
+    ...(queriesLog ? { queriesLog: true as const } : {}),
+  })
+  const at = (topics: Record<string, JsonValue>, derive: DerivationTable, req: JsonValue): ReducerInvocationInput => ({
+    ...call({ ...env, fn }, derive, { req }),
+    imports: { 'app/r': env.reducer, 'app/prices': prices },
+    topics,
+    topicBindings: { prices: { module: 'app/prices', export: 'default' } },
+  })
+  return { env: { ...env, fn }, at }
+}
+
+async function readDescriptorEmulator(env: Env): Promise<string> {
+  const { readMachineDescriptor } = await import('./machine-derivation.js')
+  return (await readMachineDescriptor(env.cas, env.fn)).emulator
+}
+
+describe('chronolog:derive reading the log', () => {
+  it("a host that queries the log reads the asking reducer's view, and its answer is used only where those queries answer the same", async () => {
+    const { env, at } = await logSetup(true)
+    const sandbox = new QuickJsSandbox()
+    const { t, counts } = table(env, sandbox, { mode: 'execute' })
+    const req = { fn: env.fn, inputs: { k: 'tea' }, context: null }
+    expect(value(await sandbox.invoke(at({ prices: { tea: 3, cake: 5 } }, t, req)))).toEqual({ out: { price: 3 } })
+    expect(counts.runs).toBe(1)
+    // Another view where tea still costs 3 (cake does not matter): checked, not run again
+    expect(value(await sandbox.invoke(at({ prices: { tea: 3, cake: 9 } }, t, req)))).toEqual({ out: { price: 3 } })
+    expect([counts.runs, counts.checks]).toEqual([1, 1])
+    // The same view again: no check either
+    const view = { prices: { tea: 3 } }
+    await sandbox.invoke(at(view, t, req))
+    const checks = counts.checks
+    await sandbox.invoke(at(view, t, req))
+    expect(counts.checks).toBe(checks)
+    // Tea costs 4 now: the old answer is not this view's; it runs again
+    expect(value(await sandbox.invoke(at({ prices: { tea: 4 } }, t, req)))).toEqual({ out: { price: 4 } })
+    expect(counts.runs).toBe(2)
+    sandbox.dispose()
+  })
+
+  it('takes a trusted claim only when its queries answer the same in this view', async () => {
+    const { env, at } = await logSetup(true)
+    const sandbox = new QuickJsSandbox()
+    const claims = [await claim(env, { price: 3 }, { prices: [{ q: { key: 'tea' }, answer: 3 }] }, ALICE)]
+    const { t, counts } = table(env, sandbox, { mode: 'trust', trustedSigners: new Set([ALICE]), threshold: 1 }, claims)
+    const req = { fn: env.fn, inputs: { k: 'tea' }, context: null }
+    expect(value(await sandbox.invoke(at({ prices: { tea: 3 } }, t, req)))).toEqual({ out: { price: 3 } })
+    expect(counts.runs).toBe(0)
+    expect(t.known(req)?.basis).toBe('claimed')
+    // Where tea costs 4 the claim is no run of this view's: it runs
+    expect(value(await sandbox.invoke(at({ prices: { tea: 4 } }, t, req)))).toEqual({ out: { price: 4 } })
+    expect(counts.runs).toBe(1)
+    sandbox.dispose()
+  })
+
+  it('discards views accepted from incomplete claimed reads when verification replaces them', async () => {
+    const { env, at } = await logSetup(true)
+    const sandbox = new QuickJsSandbox()
+    try {
+      const claims = [await claim(env, { price: 9 }, { prices: [] }, ALICE)]
+      const { t } = table(env, sandbox, { mode: 'trust', trustedSigners: new Set([ALICE]), threshold: 1 }, claims)
+      const req = { fn: env.fn, inputs: { k: 'tea' }, context: null }
+      const first = at({ prices: { tea: 3 } }, t, req)
+      const later = at({ prices: { tea: 4 } }, t, req)
+      expect(value(await sandbox.invoke(first))).toEqual({ out: { price: 9 } })
+      expect(value(await sandbox.invoke(later))).toEqual({ out: { price: 9 } })
+      claims.length = 0
+      expect((await t.verifyClaimed()).overturned).toHaveLength(1)
+      expect(value(await sandbox.invoke(first))).toEqual({ out: { price: 3 } })
+      expect(value(await sandbox.invoke(later))).toEqual({ out: { price: 4 } })
+    } finally { sandbox.dispose() }
+  })
+
+  it('a host that does not declare it sees no topics', async () => {
+    const { env, at } = await logSetup(false)
+    const sandbox = new QuickJsSandbox()
+    const { t } = table(env, sandbox, { mode: 'execute' })
+    expect(value(await sandbox.invoke(at({ prices: { tea: 3 } }, t, { fn: env.fn, inputs: { k: 'tea' }, context: null })))).toEqual({ out: { price: null } })
+    sandbox.dispose()
+  })
+})
