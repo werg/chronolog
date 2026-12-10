@@ -220,3 +220,29 @@ A quorum is a fallback. A replay claim can also be proven wrong by anyone, witho
 - **Governance stays trusted.** Administrators choose who may verify. A compromised administrator quorum can appoint colluding verifiers. That risk is the same as for any `$builders` or `$admission` change.
 
 Bounded replay step proofs currently require a source without `$admission` state or binding and refuse `$admission`/`$reducers` mutations. An empty evidence list alone does not establish open history admission; custom admission needs an exact policy-state witness before this proof profile can support it. Full independent replay still supports history-admission policies.
+
+## Public compute workers
+
+`createComputeExecutor` from `@chronolog/peer-session` opens one participant per assigned public log. All host endpoints, identities and genesis documents come from the operator. Provision each worker as a writer on the log. Use a distinct principal per independent worker so each counts separately towards a signature threshold.
+
+```js
+const pool = await createComputeExecutor({
+  targets: [{ genesis, host, identity }],
+  syncIntervalMs: 0,
+  auditMode: true,
+})
+try {
+  const reports = await pool.sync()
+  for (const { status, evidence } of reports) {
+    if (status.syncError || status.interruptedFolds.length || evidence.length) {
+      console.warn(status.syncError, status.interruptedFolds, evidence)
+    }
+  }
+} finally {
+  await pool.close()
+}
+```
+
+Omit the interval to follow service notices with a two-second polling fallback. Independent logs catch up concurrently. Each slot preserves the log's settlement order and runs its derivations, including commands submitted with `attest: 'deferred'`. The session publishes its own signed execution claims. Workers never sign a remote party's supplied answer. Configure readers with `derive.policy` and their chosen signer set and threshold. Only a reader that executes independently can detect a false quorum.
+
+Slots default to memory stores. Supply a dedicated store per slot to keep progress between runs. Automatic checkpoint publication is disabled. Checkpoint trust defaults to administrators and can be disabled explicitly with `checkpointTrust: 'none'`. Private domains remain unavailable because the execution output and reads are public.
