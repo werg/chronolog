@@ -266,4 +266,31 @@ describe('guest writes: writing to a public log without joining it', () => {
     const fresh = await LogApplicationSession.open({ genesis, identity: createLogIdentity(), host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
     await Promise.all([g1.close(), g2.close(), fresh.close(), owned.close()])
   }, 120_000)
+
+  it('signed-in guest writers can simulate and run local ephemeral branches with their guest credential', async () => {
+    const { host, owned, genesis } = await guestbookPage()
+    await owned.setGuestWrites({ who: 'signed-in', topics: ['book'] })
+    const visitorId = createLogIdentity()
+    const guest = await LogApplicationSession.open({ genesis, identity: visitorId, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+    await guest.sync()
+    const att = host.issueJoinAttestation(genesis.logId, { deviceHex: visitorId.publicKeyHex, accountId: 'acct:branch-guest', issuedAtMs: Date.now() })
+    guest.writeAsGuest({ accountId: 'acct:branch-guest', attestation: att, displayName: 'Branch Guest' })
+
+    const branch = await guest.branch({ domain: 'app' })
+    const sim = await branch.simulate({ updates: [{ topic: 'book', command: 'sign', input: { hello: 'sim' } }] })
+    expect(sim.outcomes.every(o => o.outcome === 'accepted')).toBe(true)
+
+    const ran = await branch.submit({ updates: [{ topic: 'book', command: 'sign', input: { hello: 'local' } }] })
+    expect(ran.accepted).toBe(true)
+    expect((await book(owned)).n).toBe(0)
+
+    const published = await branch.publish()
+    expect(published).toHaveLength(1)
+    expect((await published[0]!.finalized()).outcome).toBe('accepted')
+    await owned.sync()
+    expect((await book(owned)).n).toBe(1)
+
+    await branch.close()
+    await Promise.all([guest.close(), owned.close()])
+  }, 60_000)
 })

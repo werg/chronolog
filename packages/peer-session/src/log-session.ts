@@ -8872,6 +8872,17 @@ export class LogSession {
 
   #guestCredential: { readonly accountId: string; readonly attestation: JoinAttestation; readonly displayName?: string } | null = null
 
+  /** Credential/name assertions attached when this device writes as a guest (`guest_writes`). */
+  #guestCredentialParts(spec: DomainSpec): readonly FactPart[] {
+    const asGuest = spec.label === 'public' && this.#authorityView !== null && !this.#authorityAllowsMe('write') &&
+      this.#authorityView.latest().registers.guestWrites !== null
+    return asGuest && this.#guestCredential !== null ? [
+      credentialPart(this.#guestCredential.accountId, this.#guestCredential.attestation),
+      // The name it writes under, unless it stays anonymous
+      ...(this.#guestCredential.displayName !== undefined ? [guestNamePart(this.#guestCredential.displayName)] : []),
+    ] : []
+  }
+
   /**
    * Write as a guest under this sign-in (`guest_writes` of `signed-in`): facts this device writes
    * while it holds no write carry the credential (`credentialPart`), and the name the guest writes
@@ -8962,11 +8973,7 @@ export class LogSession {
     // its sign-in credential when it has one (`writeAsGuest`)
     const asGuest = spec.label === 'public' && this.#authorityView !== null && !this.#authorityAllowsMe('write') &&
       this.#authorityView.latest().registers.guestWrites !== null
-    const credential = asGuest && this.#guestCredential !== null ? [
-      credentialPart(this.#guestCredential.accountId, this.#guestCredential.attestation),
-      // The name it writes under, unless it stays anonymous
-      ...(this.#guestCredential.displayName !== undefined ? [guestNamePart(this.#guestCredential.displayName)] : []),
-    ] : []
+    const credential = this.#guestCredentialParts(spec)
     const unsigned: UnsignedFact = {
         v: 1,
         author: this.identity.publicKey,
@@ -9206,7 +9213,10 @@ export class LogSession {
           target: { kind: 'log', logId: this.logId },
           label: spec.label,
           ...(epoch !== undefined ? { epoch } : {}),
-          parts: parts.map(p => ({ kind: 'command' as const, topic: p.topic, command: p.command, input: p.input })),
+          parts: [
+            ...parts.map(p => ({ kind: 'command' as const, topic: p.topic, command: p.command, input: p.input })),
+            ...this.#guestCredentialParts(spec),
+          ],
           nonce: globalThis.crypto.getRandomValues(new Uint8Array(12)),
           ...(options.assumes !== undefined && options.assumes.length > 0 ? { assumes: options.assumes } : {}),
         }
@@ -9254,7 +9264,10 @@ export class LogSession {
         target: { kind: 'log', logId: this.logId },
         label: spec.label,
         ...(epoch !== undefined ? { epoch } : {}),
-        parts: parts.map(p => ({ kind: 'command' as const, topic: p.topic, command: p.command, input: p.input })),
+        parts: [
+          ...parts.map(p => ({ kind: 'command' as const, topic: p.topic, command: p.command, input: p.input })),
+          ...this.#guestCredentialParts(spec),
+        ],
         nonce: globalThis.crypto.getRandomValues(new Uint8Array(12)),
         ...(options.assumes !== undefined && options.assumes.length > 0 ? { assumes: options.assumes } : {}),
       }
