@@ -124,6 +124,11 @@ export interface DomainFoldContext {
   can(action: string, resource: string, principalHex?: string): boolean
   /** Present when the author wrote as a guest (`guest_writes`): it holds no role on the log. */
   readonly guest?: GuestStanding
+  /**
+   * The account the author signed in as (`tx.account`): a member device's account, or a signed-in
+   * guest's. Absent for a device that joined without one and for anyone's write.
+   */
+  readonly account?: string
   readTopic(topic: string): unknown
   importLocalView(domain: string, viewName: string, key: string): unknown
 }
@@ -167,6 +172,8 @@ export interface AuthorityOracle {
    * credential, `null` when the log takes anyone's writes. `undefined`: no guest write.
    */
   guest?(fact: SignedFact, topic: string, position: number, timeMs: number): GuestStanding | undefined
+  /** The account member device `principalHex` signed in as at `position` (absent: none). */
+  account?(principalHex: string, position: number): string | undefined
   /** Whether a moderator withdrew fact `factId` (`withdraw`) as of `position`: replicas fold it as if never sent. */
   withdrawn?(factId: string, position: number): boolean
 }
@@ -797,6 +804,7 @@ export class DomainFoldEngine {
           // guest (`guest_writes`) writes commands only: never an upgrade, never a binding
           const writer = part.kind !== 'command' || params.authority.can(authorHex, 'write', part.topic, params.authorityPosition)
           const guest = writer ? undefined : params.authority.guest?.(fact, part.topic, params.authorityPosition, effectiveTimeMs)
+          const account = guest !== undefined ? (guest.account ?? undefined) : params.authority.account?.(authorHex, params.authorityPosition)
           if (!writer && guest === undefined) {
             stagedOutcomes.push({
               factId,
@@ -877,6 +885,7 @@ export class DomainFoldEngine {
             can: (action, resource, pHex) =>
               params.authority.can(pHex ?? authorHex, action, resource, params.authorityPosition),
             ...(guest !== undefined ? { guest } : {}),
+            ...(account !== undefined ? { account } : {}),
             readTopic: targetTopic => {
               if (this.topics.has(targetTopic)) return cloneTopicState(getStagedState(targetTopic))
               // Flow rule + domain isolation (§3.3, §3.4):

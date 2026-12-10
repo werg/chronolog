@@ -8863,6 +8863,7 @@ export class LogSession {
       ...(this.#authorityView !== null ? {
         grants: (position: number) => this.#authorityView!.grants(position),
         guest: (fact: SignedFact, topic: string, position: number, timeMs: number) => this.#authorityView!.guest(fact, topic, position, timeMs),
+        account: (principalHex: string, position: number) => this.#authorityView!.account(principalHex, position),
         // A withdrawn fact never happened: the latest withdrawals apply wherever it stands
         withdrawn: (factId: string) => this.#authorityView!.withdrawn(factId, Number.MAX_SAFE_INTEGER),
       } : {}),

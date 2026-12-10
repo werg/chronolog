@@ -251,6 +251,8 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
           updateIndex: ctx.updateIndex,
           // A guest (`guest_writes`) holds no role: programs tell it apart from members
           ...(ctx.guest !== undefined ? { guest: { account: ctx.guest.account, ...(ctx.guest.displayName !== undefined ? { displayName: ctx.guest.displayName } : {}) } } : {}),
+          // The account the author signed in as, member or guest: one person's devices share it
+          ...(ctx.account !== undefined ? { account: ctx.account } : {}),
         },
         // `ctx.effectId(slot)`: the request identity `(logId, application, scope, author, commandId)`,
         // so a retried request derives the same effect ids
