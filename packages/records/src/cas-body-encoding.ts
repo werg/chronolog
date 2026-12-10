@@ -1,5 +1,25 @@
 import { deflateSync, inflateSync } from 'fflate'
 
+type NativeZlib = {
+  deflateRawSync(buf: Uint8Array, options?: { readonly level?: number }): Uint8Array
+  inflateRawSync(buf: Uint8Array, options?: { readonly maxOutputLength?: number }): Uint8Array
+}
+
+/**
+ * Node's native zlib raw deflate/inflate (5–10x faster than pure-JS fflate), resolved synchronously
+ * via `process.getBuiltinModule` so browser/Worker bundles never import `node:zlib` and fall back
+ * to `fflate`. Both produce RFC 1951 streams; hashes cover plain canonical bytes only.
+ */
+const nativeZlib: NativeZlib | null = (() => {
+  try {
+    const proc = (globalThis as { process?: { getBuiltinModule?: (id: string) => unknown } }).process
+    const mod = proc?.getBuiltinModule?.('node:zlib') as NativeZlib | undefined
+    return mod && typeof mod.deflateRawSync === 'function' && typeof mod.inflateRawSync === 'function' ? mod : null
+  } catch {
+    return null
+  }
+})()
+
 /**
  * How a CAS node's canonical bytes are held at rest or carried in transfer. Only the plain
  * canonical bytes are ever hashed, signed or handed to a reader: the encoding is physical
@@ -78,7 +98,7 @@ function saves(compressedBytes: number, plainBytes: number): boolean {
 export function encodeCasBody(plain: Uint8Array, compression: CasCompression = 'deflate-raw'): Uint8Array {
   if (compression === 'none' || plain.byteLength < CAS_COMPRESSION_MIN_BYTES || plain.byteLength > CAS_COMPRESSED_MAX_PLAIN_BYTES) return plain
   if (byteEntropy(plain) > MAX_ENTROPY_BITS) return plain
-  const compressed = deflateSync(plain, { level: LEVEL })
+  const compressed = nativeZlib !== null ? nativeZlib.deflateRawSync(plain, { level: LEVEL }) : deflateSync(plain, { level: LEVEL })
   if (!saves(compressed.byteLength, plain.byteLength)) return plain
   const framed = new Uint8Array(HEADER_BYTES + compressed.byteLength)
   framed.set(MAGIC)
@@ -101,8 +121,19 @@ export function decodeCasBody(body: Uint8Array, maxPlainBytes: number): Uint8Arr
   // One spare byte: a stream that inflates past its declared length fills it and is rejected,
   // where an exact-size buffer would silently truncate.
   let plain: Uint8Array
-  try { plain = inflateSync(body.subarray(HEADER_BYTES), { out: new Uint8Array(declared + 1) }) }
-  catch { throw new Error('CAS_BODY_INVALID: corrupt deflate stream') }
+  try {
+    if (nativeZlib !== null) {
+      const raw = nativeZlib.inflateRawSync(body.subarray(HEADER_BYTES), { maxOutputLength: declared + 1 })
+      plain = raw.constructor === Uint8Array ? raw : new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength)
+    } else {
+      plain = inflateSync(body.subarray(HEADER_BYTES), { out: new Uint8Array(declared + 1) })
+    }
+  } catch (err) {
+    if (err !== null && typeof err === 'object' && (err as { code?: unknown }).code === 'ERR_BUFFER_TOO_LARGE') {
+      throw new Error('CAS_BODY_INVALID: length mismatch', { cause: err })
+    }
+    throw new Error('CAS_BODY_INVALID: corrupt deflate stream', { cause: err })
+  }
   if (plain.byteLength !== declared || plain[0] !== 0x82) throw new Error('CAS_BODY_INVALID: length mismatch')
   return plain
 }

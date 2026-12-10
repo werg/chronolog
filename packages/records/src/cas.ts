@@ -981,14 +981,14 @@ export class ContentAddressedStore {
         || this.#retained.get(hash)?.partitions.has('public') === true
         || this.#known.get(hash)?.has('public') === true
         ? 'public' : 'private'
-    const held = this.getSync(hash, allowedPartition)
+    const held = this.getSyncView(hash, allowedPartition)
     if (held !== null) { this.#retain(hash, held, partitionOf()); return true }
     const loaded = await this.get(hash, allowedPartition)
     if (loaded === null) return false
     this.#retain(hash, loaded, partitionOf())
     if (options.prefetch !== false) {
       // A faulted leaf (an SQLite page) has no links; its parent's links are the pages a scan reads next.
-      const parent = options.siblingsOf === undefined || !HEX32.test(options.siblingsOf) ? null : this.getSync(options.siblingsOf, allowedPartition)
+      const parent = options.siblingsOf === undefined || !HEX32.test(options.siblingsOf) ? null : this.getSyncView(options.siblingsOf, allowedPartition)
       await this.#prefetchLinks([...loaded.links, ...(parent?.links ?? [])], allowedPartition)
     }
     return true
@@ -1094,25 +1094,33 @@ export class ContentAddressedStore {
     return false
   }
 
-  /** Synchronous read from staged RAM + LRU cache (respecting partition visibility). */
-  getSync(hash: string, allowedPartition: CasPartition | 'any' = 'any'): CasNode | null {
+  /**
+   * Zero-copy synchronous read from staged/retained/LRU RAM tiers (respecting partition visibility).
+   * Callers MUST treat the returned `bytes` and `links` as strictly read-only.
+   */
+  getSyncView(hash: string, allowedPartition: CasPartition | 'any' = 'any'): CasNode | null {
     assertHashHex(hash)
     const staged = this.#staged.get(hash)
     if (staged !== undefined && (allowedPartition === 'any' || staged.partitions.has(allowedPartition))) {
-      return { bytes: copyBytes(staged.node.bytes), links: [...staged.node.links] }
+      return staged.node
     }
     const retained = this.#retained.get(hash)
     if (retained !== undefined && (allowedPartition === 'any' || retained.partitions.has(allowedPartition))) {
-      return { bytes: copyBytes(retained.node.bytes), links: [...retained.node.links] }
+      return retained.node
     }
     const cached = this.#cache.get(hash)
     if (cached !== undefined && (allowedPartition === 'any' || cached.partitions.has(allowedPartition))) {
       this.#cache.delete(hash)
       this.#cache.set(hash, cached)
-      const node = this.#nodeOf(cached)
-      return { bytes: copyBytes(node.bytes), links: [...node.links] }
+      return this.#nodeOf(cached)
     }
-    return this.#syncParent?.getSync(hash, allowedPartition) ?? null
+    return this.#syncParent?.getSyncView(hash, allowedPartition) ?? null
+  }
+
+  /** Synchronous read from staged RAM + LRU cache (respecting partition visibility). */
+  getSync(hash: string, allowedPartition: CasPartition | 'any' = 'any'): CasNode | null {
+    const view = this.getSyncView(hash, allowedPartition)
+    return view === null ? null : { bytes: copyBytes(view.bytes), links: [...view.links] }
   }
 
   /** Async read checking RAM cache first, then BytesStore (respecting partition visibility). */

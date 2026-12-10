@@ -115,6 +115,11 @@ export interface DerivationTableOptions {
   readonly maxContinuationReplaySteps?: number
   /** The claims this replica has seen for a derivation (see `DerivationClaimIndex`). */
   readonly claims?: (drvHash: string) => readonly DerivationClaim[]
+  /**
+   * Fetch missing claimed-answer JSON nodes (`readsRoot` / `outputRoot` alone, without walking
+   * their linked page trees) from the log host before giving up on eligible claims in `trust` mode.
+   */
+  readonly fetchClaimNodes?: (hashes: readonly string[]) => Promise<void>
   readonly partition?: CasPartition
   readonly logId?: string | null
   /** Called once per answer as it becomes known. */
@@ -456,9 +461,32 @@ export class DerivationTable implements DeriveHost {
         signers.add(signer)
       }
     }
+    // Fetch any missing reads/output JSON nodes for eligible claims in one batch (without pulling
+    // linked machine page trees) so a cold `trust` replica takes valid claims instead of re-running.
+    const partition = this.#options.partition ?? 'public'
+    const sortedReads = [...byRun.keys()].sort()
+    if (this.#options.fetchClaimNodes !== undefined && sortedReads.length > 0) {
+      const missing: string[] = []
+      const checked = new Set<string>()
+      const checkRef = async (ref: string): Promise<void> => {
+        const m = CAS_REF.exec(ref)
+        if (m === null) return
+        const hash = m[1]!
+        if (checked.has(hash)) return
+        checked.add(hash)
+        if (await this.#options.cas.get(hash, partition) === null) missing.push(hash)
+      }
+      for (const readsRoot of sortedReads) {
+        const enough = [...byRun.get(readsRoot)!.entries()].filter(([, signers]) => signers.size >= policy.threshold)
+        if (enough.length === 0) continue
+        await checkRef(readsRoot)
+        for (const [outputRoot] of enough) await checkRef(outputRoot)
+      }
+      if (missing.length > 0) await this.#options.fetchClaimNodes(missing).catch(() => {})
+    }
     // Every read set valid for this context, each checked once
     const qualifying: { outputRoot: string; readsRoot: string; reads: JsonValue; signers: string[] }[] = []
-    for (const readsRoot of [...byRun.keys()].sort()) {
+    for (const readsRoot of sortedReads) {
       const byOut = byRun.get(readsRoot)!
       const enough = [...byOut.entries()].filter(([, signers]) => signers.size >= policy.threshold)
       if (enough.length === 0) continue

@@ -614,7 +614,7 @@ export function readBlobDagSync(
   const stack: string[] = tree.children.map(c => c.hash).reverse()
   while (stack.length > 0) {
     const h = stack.pop()!
-    const node = cas.getSync(h, partition)
+    const node = cas.getSyncView !== undefined ? cas.getSyncView(h, partition) : cas.getSync(h, partition)
     if (node === null) onMissing(h)
     const sub = tryDecodeBlobTreeNode(node.bytes, node.links)
     if (sub === null) {

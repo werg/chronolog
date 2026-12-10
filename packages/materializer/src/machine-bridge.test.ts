@@ -203,5 +203,26 @@ export default {
     const refused = await run({ withRam: true })
     expect(refused.ok).toBe(false)
     if (!refused.ok) expect(`${refused.code} ${refused.detail ?? ''}`).toContain('MACHINE_BOOT_WITH_STATE')
+
+    // Cold boot from a multi-page bundle streams the page file in one pass and matches warm state & usage exactly
+    const bigArgs = new Uint8Array(MACHINE_PAGE_SIZE * 5)
+    bigArgs.set(args)
+    const bigBundle = new Uint8Array(16 + COUNTER_PROGRAM.byteLength + bigArgs.byteLength)
+    const bdv = new DataView(bigBundle.buffer)
+    bdv.setUint32(0, 0, true); bdv.setUint32(4, COUNTER_PROGRAM.byteLength, true); bdv.setUint32(8, 0, true); bdv.setUint32(12, bigArgs.byteLength, true)
+    bigBundle.set(COUNTER_PROGRAM, 16)
+    bigBundle.set(bigArgs, 16 + COUNTER_PROGRAM.byteLength)
+    const bigFile = new MerklePageFile({ dbRoot: null, cas: env.cas, partition: 'public', pageSize: MACHINE_PAGE_SIZE, onMissingCas: missing })
+    bigFile.writeFrom(0, bigBundle)
+    const bigBootRef = `cas:sha256-${bigFile.commit()}`
+    await env.cas.looseSettled
+    const warmBig = await run({ boot: bigBootRef })
+    const coldCas = new ContentAddressedStore({ store: env.store })
+    coldCas.markPartial()
+    const coldBig = await sandbox.invoke(invocation({ ...env, cas: coldCas, modRef: bootMod }, null, [], {
+      payload: { emulator: `cas:sha256-${env.emulator}`, boot: bigBootRef, ramRoot: `cas:sha256-${env.ramRoot}` },
+      machine: { emulators: [env.emulator], maxRamBytes: 67108864 },
+    }))
+    expect(coldBig).toEqual(warmBig)
   })
 })

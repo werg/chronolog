@@ -1,6 +1,8 @@
 import type { RuntimeManifest } from '@chronolog/protocol'
+import type { MerklePageSize } from '@chronolog/records'
 
 const MISSING_DEP_BRAND = Symbol.for('chronolog.MissingDependencyError')
+const MISSING_PAGE_FILE_BRAND = Symbol.for('chronolog.MissingPageFileError')
 const OP_TIMEOUT_BRAND = Symbol.for('chronolog.OperationalTimeoutError')
 const UNSUPPORTED_RUNTIME_BRAND = Symbol.for('chronolog.UnsupportedReducerRuntimeError')
 const UNSUPPORTED_SCOPE_BRAND = Symbol.for('chronolog.UnsupportedInterpretationScopeError')
@@ -19,6 +21,28 @@ export class MissingDependencyError extends Error {
   }
   static override [Symbol.hasInstance](value: unknown): boolean {
     return typeof value === 'object' && value !== null && (MISSING_DEP_BRAND in value || Object.prototype.isPrototypeOf.call(MissingDependencyError.prototype, value))
+  }
+}
+
+/**
+ * Uncatchable host-level signal that a whole Merkle page file read (a machine device snapshot or
+ * boot bundle) hit an unloaded node. Carrying `pageFileRoot` lets the sandbox stream the entire
+ * file asynchronously in one pass (or ask the session to fetch the file's whole closure once)
+ * instead of re-reading from byte 0 on every 512-node read-ahead boundary.
+ */
+export class MissingPageFileError extends MissingDependencyError {
+  readonly [MISSING_PAGE_FILE_BRAND] = true
+  constructor(
+    hash: string,
+    readonly pageFileRoot: string,
+    readonly pageSize: MerklePageSize,
+    parent?: string,
+  ) {
+    super(hash, 'cas', parent)
+    this.name = 'MissingPageFileError'
+  }
+  static override [Symbol.hasInstance](value: unknown): boolean {
+    return typeof value === 'object' && value !== null && (MISSING_PAGE_FILE_BRAND in value || Object.prototype.isPrototypeOf.call(MissingPageFileError.prototype, value))
   }
 }
 

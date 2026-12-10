@@ -47,6 +47,7 @@ import {
   MerklePageFile,
   parseCasRef,
   readBlobDagSync,
+  readMerklePageFile,
   resolvePackageRelativePath,
   tryDecodePackageNode,
   tryParseCasRef,
@@ -73,7 +74,7 @@ import type { CostSchedule, UsageCounterKind, UsageVector } from '@chronolog/ker
 import { JsonBridge, VIEW_PRELUDE } from './vm-json-bridge.js'
 import { contentResourceHashes } from '@chronolog/records'
 import { meteredCasOf, PAGES_MODULE_SHIM, PROLLY_MODULE_SHIM, type CasNodeMeter } from './pages-bridge.js'
-import { MACHINE_BUILTIN_ID, MACHINE_CYCLES_PER_FUEL, MACHINE_MODULE_SHIM, MachineCallLog, MachineInstance, MachineReplayDivergedError, machineEmulatorModule, type MachineCallOutcome, type MachineCharge, type MachineGrant, type PendingMachineCall } from './machine-bridge.js'
+import { MACHINE_BUILTIN_ID, MACHINE_CYCLES_PER_FUEL, MACHINE_MODULE_SHIM, MACHINE_PAGE_SIZE, MachineCallLog, MachineInstance, MachineReplayDivergedError, machineEmulatorModule, type MachineCallOutcome, type MachineCharge, type MachineGrant, type PendingMachineCall } from './machine-bridge.js'
 import { PROVIDED_BUILTINS, type BuiltinRuntime } from './builtin-runtime.js'
 import { DERIVE_MODULE_SHIM, DerivationPendingError, type DeriveHost, type DeriveRequest, type DeriveView } from './derive-bridge.js'
 import { jsonDigest } from './json-tree.js'
@@ -81,7 +82,7 @@ import { admissionActorIsTimeIndependent, isStandardAdmissionModule } from './st
 import { ensureVmImageSlot, hasVmImageSlot, retainVmImage, retireVmImageSlot, touchVmImage, vmImageSlot } from './quickjs-images.js'
 import { executionAuthorHead, executionReceipt, executionTopicHead, type ExecutionStateView } from './execution-state.js'
 import type { ReducerHost } from './reducer-host.js'
-import { HostFaultError, MissingDependencyError, OperationalTimeoutError, UnsupportedReducerRuntimeError } from './sandbox-errors.js'
+import { HostFaultError, MissingDependencyError, MissingPageFileError, OperationalTimeoutError, UnsupportedReducerRuntimeError } from './sandbox-errors.js'
 import { guardedCasOf, hostFaultOf } from './cas-fault-guard.js'
 export { HostFaultError, MissingDependencyError, OperationalTimeoutError, UnsupportedReducerRuntimeError, UnsupportedInterpretationScopeError } from './sandbox-errors.js'
 
@@ -1188,6 +1189,16 @@ export class QuickJsSandbox {
           if (fuel.stuck) throw new ReducerStuckError()
           return withUsage(input, result, fuel)
         } catch (err) {
+          if (err instanceof MissingPageFileError) {
+            const readPartitions: readonly CasPartition[] = readPartition === 'public' ? ['public'] : [input.casPartition, 'public']
+            const loaded = await readMerklePageFile(input.cas, err.pageFileRoot, readPartitions, err.pageSize)
+            if (loaded !== null) {
+              this.#machineLogs.get(input)?.preloadedFiles.set(err.pageFileRoot, loaded)
+              continue
+            }
+            // Absent from local disk: ask the session to fetch the page file's whole closure in one pass
+            throw new MissingDependencyError(err.pageFileRoot, 'cas')
+          }
           if (err instanceof MissingDependencyError && await input.cas.ensureLoaded(err.hash, readPartition, err.parent === undefined ? {} : { siblingsOf: err.parent })) {
             if (faulted.has(err.hash)) repeats++
             faulted.add(err.hash)
@@ -1459,6 +1470,11 @@ export class QuickJsSandbox {
 
     const tripMissing = (hash: string, kind: 'cas' | 'module' | 'sqlite', parent?: string): never => {
       const err = new MissingDependencyError(hash, kind, parent)
+      interruption ??= err
+      throw err
+    }
+    const tripMissingPageFile = (root: string, hash: string, pageSize: MerklePageSize, parent?: string): never => {
+      const err = new MissingPageFileError(hash, root, pageSize, parent)
       interruption ??= err
       throw err
     }
@@ -2633,7 +2649,8 @@ export class QuickJsSandbox {
               // A machine that failed to open is opened afresh (its partial charges were never logged)
               const id = logged('open', optsJson, (list) => {
                 const module = machineEmulatorModule(metered.cas, emulator, h => tripMissing(h, 'cas'))
-                const m = metered.run(nodesOf(charging(list)), () => new MachineInstance({
+                const meter = nodesOf(charging(list))
+                const m = metered.run(meter, () => new MachineInstance({
                   cas: metered.cas,
                   partition: writePartition,
                   readPartitions: readPartition === 'public' ? ['public'] : [writePartition, 'public'],
@@ -2643,6 +2660,9 @@ export class QuickJsSandbox {
                   bootRoot,
                   profile,
                   ramSize,
+                  preloadedFiles: log.preloadedFiles,
+                  onPreloadedRead: bytes => meter('read', bytes),
+                  onMissingPageFile: (root, h, parent) => tripMissingPageFile(root, h, MACHINE_PAGE_SIZE, parent),
                   onMissingCas: (h, parent) => tripMissing(h, 'cas', parent),
                 }))
                 const opened = log.nextId++

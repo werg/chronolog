@@ -290,7 +290,7 @@ export class CasMap<V> {
     if (node !== undefined) {
       if (!cas.hasLoadedSync(hash, partition)) throw new CasMissingNodeError(hash, partition)
     } else {
-      const raw = cas.getSync(hash, partition)
+      const raw = cas.getSyncView !== undefined ? cas.getSyncView(hash, partition) : cas.getSync(hash, partition)
       if (raw === null) throw new CasMissingNodeError(hash, partition)
       node = this.#decode(raw.bytes, raw.links)
       remember(cas, cacheKey, node)

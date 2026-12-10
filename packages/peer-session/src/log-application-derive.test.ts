@@ -259,4 +259,29 @@ describe('application submissions with same-fact derivation claims', () => {
     expect(await retry.finalized()).toMatchObject({ outcome: 'rejected', rejectionCode: 'test:publication_refused' })
     expect(await app.query('process', null)).toEqual(before)
   }, 30_000)
+
+  it('a cold trust replica fetches eligible claim nodes instead of re-executing the derivation', async context => {
+    const { app, genesis, host, owner, descriptor, programHash } = await setup(context)
+    const first = await app.submit({ operationId: 'attested-trust', updates: updates('hello trust'), attest: true })
+    await app.sync()
+    expect((await first.finalized()).outcome).toBe('accepted')
+    const expected = await app.query('process', null)
+
+    const bob = await LogApplicationSession.open({
+      genesis,
+      identity: createLogIdentity(),
+      host,
+      store: new MemoryBytesStore(),
+      syncIntervalMs: 0,
+      prefetch: false,
+      derive: { policy: { mode: 'trust', trustedSigners: new Set([owner.publicKeyHex]), threshold: 1 } },
+    })
+    context.onTestFinished(() => bob.close())
+    await bob.session.fetchContent([descriptor.slice('cas:sha256-'.length)], undefined, { links: false })
+    await bob.sync()
+    expect(bob.session.interruptedFolds.size).toBe(0)
+    expect(await bob.query('process', null)).toEqual(expected)
+    // Bob took the claim without fetching or executing the derivation's program binary
+    expect(await bob.cas.get(programHash, 'public')).toBeNull()
+  }, 30_000)
 })

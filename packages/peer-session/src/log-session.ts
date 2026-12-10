@@ -6574,6 +6574,7 @@ export class LogSession {
           ...(derive?.maxContinuationReplaySteps === undefined ? {} : { maxContinuationReplaySteps: derive.maxContinuationReplaySteps }),
           ...(derive?.linuxStepRunners === undefined ? {} : { linuxStepRunners: derive.linuxStepRunners }),
           claims: drvHash => claims.claims(drvHash),
+          fetchClaimNodes: async hashes => { await this.fetchContent(hashes, undefined, { links: false }) },
           logId: this.logId,
           isDeterministicCode: isDeterministicSandboxCode,
           onAnswer: a => {

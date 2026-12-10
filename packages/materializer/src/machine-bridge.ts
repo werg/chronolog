@@ -1,5 +1,5 @@
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
-import { MerklePageFile, type CasPartition, type ContentAddressedStore } from '@chronolog/records'
+import { MerklePageFile, type CasPartition, type ContentAddressedStore, type ReadMerklePageFileResult } from '@chronolog/records'
 
 /**
  * Host half of the `chronolog:machine` builtin: a pinned machine emulator (a WebAssembly reactor) that
@@ -123,10 +123,10 @@ interface ReactorExports {
 const compiled = new Map<string, WebAssembly.Module>()
 
 /** The emulator module CAS node `hash` names, compiled once per process. Throws `missing(hash)` when absent. */
-export function machineEmulatorModule(cas: Pick<ContentAddressedStore, 'getSync'>, hash: string, missing: (hash: string) => never): WebAssembly.Module {
+export function machineEmulatorModule(cas: Pick<ContentAddressedStore, 'getSync'> & { getSyncView?: ContentAddressedStore['getSyncView'] }, hash: string, missing: (hash: string) => never): WebAssembly.Module {
   const cached = compiled.get(hash)
   if (cached !== undefined) return cached
-  const node = cas.getSync(hash, 'any')
+  const node = cas.getSyncView !== undefined ? cas.getSyncView(hash, 'any') : cas.getSync(hash, 'any')
   if (node === null) return missing(hash)
   const mod = new WebAssembly.Module(node.bytes as Uint8Array<ArrayBuffer>)
   compiled.set(hash, mod)
@@ -161,6 +161,12 @@ export interface MachineOpenOptions {
   readonly profile: number
   readonly ramSize: number
   readonly onMissingCas: (hash: string, parent?: string) => never
+  /** Whole page files already streamed asynchronously for this invocation (boot bundle, device snapshot). */
+  readonly preloadedFiles?: ReadonlyMap<string, ReadMerklePageFileResult>
+  /** Replay the exact per-node read metering for a preloaded page file so warm and cold runs charge identically. */
+  readonly onPreloadedRead?: (bytes: number) => void
+  /** Called when a whole page-file read (`snapshotRoot` / `bootRoot`) misses a node synchronously. */
+  readonly onMissingPageFile?: (root: string, hash: string, parent?: string) => never
 }
 
 function toSafe(v: bigint, what: string): number {
@@ -244,7 +250,25 @@ export class MachineInstance {
   }
 
   #readPageFile(root: string): Uint8Array {
-    const file = this.#pageFile(root)
+    const preloaded = this.#options.preloadedFiles?.get(root)
+    if (preloaded !== undefined) {
+      for (const size of preloaded.readSizes) this.#options.onPreloadedRead?.(size)
+      return preloaded.bytes
+    }
+    const onMissing = this.#options.onMissingPageFile !== undefined
+      ? (hash: string, parent?: string): never => this.#options.onMissingPageFile!(root, hash, parent)
+      : (hash: string, parent?: string): never => {
+          this.#missing = true
+          return this.#options.onMissingCas(hash, parent)
+        }
+    const file = new MerklePageFile({
+      dbRoot: root,
+      cas: this.#options.cas,
+      partition: this.#options.partition,
+      allowedReadPartitions: this.#options.readPartitions,
+      pageSize: MACHINE_PAGE_SIZE,
+      onMissingCas: onMissing,
+    })
     return file.readRange(0, file.byteLength)
   }
 
@@ -359,6 +383,8 @@ export interface PendingMachineCall {
 export class MachineCallLog {
   calls: LoggedMachineCall[] = []
   readonly live = new Map<number, MachineInstance>()
+  /** Whole immutable page files streamed asynchronously across attempts of one invocation. */
+  readonly preloadedFiles = new Map<string, ReadMerklePageFileResult>()
   pending: PendingMachineCall | null = null
   nextId = 1
 

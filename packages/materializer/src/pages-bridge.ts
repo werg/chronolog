@@ -28,6 +28,12 @@ class MeteredCas {
     try { return fn() } finally { this.#meter = previous }
   }
 
+  getSyncView(hash: string, partition: CasPartition | 'any' = 'any'): CasNode | null {
+    const node = this.#base.getSyncView !== undefined ? this.#base.getSyncView(hash, partition) : this.#base.getSync(hash, partition)
+    if (node !== null) this.#meter?.('read', node.bytes.byteLength)
+    return node
+  }
+
   getSync(hash: string, partition: CasPartition | 'any' = 'any'): CasNode | null {
     const node = this.#base.getSync(hash, partition)
     if (node !== null) this.#meter?.('read', node.bytes.byteLength)

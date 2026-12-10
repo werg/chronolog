@@ -283,7 +283,7 @@ export class MerklePageFile {
 
   #getNode(hash: string, parent?: string): { readonly bytes: Uint8Array; readonly links: readonly string[] } {
     for (const p of this.#allowedReadPartitions) {
-      const node = this.#cas.getSync(hash, p)
+      const node = this.#cas.getSyncView !== undefined ? this.#cas.getSyncView(hash, p) : this.#cas.getSync(hash, p)
       if (node !== null) return node
     }
     this.#onMissingCas(hash, parent)
@@ -634,19 +634,134 @@ export interface MerkleDbDiff {
 }
 
 /**
+ * Result of streaming a whole Merkle page file asynchronously (`readMerklePageFile`).
+ * `readSizes` lists the exact byte length of every CAS node a sequential `MerklePageFile.readRange`
+ * visits (manifest, each distinct non-zero interior node, and each non-zero leaf page), so
+ * metered sandboxes charge identical `pageReads` and fuel whether read cold or warm.
+ */
+export interface ReadMerklePageFileResult {
+  readonly bytes: Uint8Array
+  readonly readSizes: readonly number[]
+}
+
+/**
+ * Stream a whole Merkle page file directly from CAS into one contiguous buffer without polluting
+ * the synchronous LRU cache or re-reading prefixes on demand-page faults. Returns `null` if any
+ * node of the file is absent from the store.
+ */
+export async function readMerklePageFile(
+  cas: ContentAddressedStore,
+  rootHash: string,
+  allowedReadPartitions: readonly CasPartition[],
+  expectedPageSize?: MerklePageSize,
+): Promise<ReadMerklePageFileResult | null> {
+  const getNode = async (hash: string): Promise<CasNode | null> => {
+    for (const p of allowedReadPartitions) {
+      const hit = cas.getSyncView !== undefined ? cas.getSyncView(hash, p) : cas.getSync(hash, p)
+      if (hit !== null) return hit
+    }
+    for (const p of allowedReadPartitions) {
+      const node = await cas.get(hash, p, { cache: false })
+      if (node !== null) return node
+    }
+    return null
+  }
+
+  const manifestNode = await getNode(rootHash)
+  if (manifestNode === null) return null
+  const manifest = parseManifest(manifestNode.bytes, expectedPageSize)
+  const readSizes: number[] = [manifestNode.bytes.byteLength]
+  const out = new Uint8Array(manifest.byteLength)
+  if (manifest.treeRoot === null || manifest.byteLength === 0) {
+    return { bytes: out, readSizes }
+  }
+
+  const livePages = Math.ceil(manifest.byteLength / manifest.pageSize)
+  type LevelItem = { readonly hash: string; readonly basePageIndex: number }
+  let level: LevelItem[] = [{ hash: manifest.treeRoot, basePageIndex: 0 }]
+  const seenInteriors = new Map<string, Uint8Array>()
+
+  for (let d = manifest.depth; d > 0; d--) {
+    const stride = MERKLE_FANOUT ** (d - 1)
+    const missingHashes: string[] = []
+    for (const item of level) {
+      if (!seenInteriors.has(item.hash)) {
+        seenInteriors.set(item.hash, new Uint8Array(0))
+        missingHashes.push(item.hash)
+      }
+    }
+    for (let offset = 0; offset < missingHashes.length; offset += 64) {
+      const batch = missingHashes.slice(offset, offset + 64)
+      const nodes = await Promise.all(batch.map(getNode))
+      for (let i = 0; i < batch.length; i++) {
+        const node = nodes[i]
+        if (node === null || node === undefined) return null
+        if (node.bytes.byteLength !== INTERIOR_NODE_BYTES) throw new Error('MERKLE_PAGE_INTERIOR_CORRUPT')
+        seenInteriors.set(batch[i]!, node.bytes)
+        readSizes.push(node.bytes.byteLength)
+      }
+    }
+    const nextLevel: LevelItem[] = []
+    for (const item of level) {
+      const bytes = seenInteriors.get(item.hash)!
+      for (let slot = 0; slot < MERKLE_FANOUT; slot++) {
+        const childBase = item.basePageIndex + slot * stride
+        if (childBase >= livePages) break
+        const hex = bytesToHex(bytes.subarray(slot * HASH_BYTES, (slot + 1) * HASH_BYTES))
+        if (hex !== ZERO_HASH) nextLevel.push({ hash: hex, basePageIndex: childBase })
+      }
+    }
+    level = nextLevel
+  }
+
+  // Deduplicate disk fetches for identical leaf hashes, while recording one read charge per
+  // live non-zero page index (matching sequential MerklePageFile.readRange).
+  const leafByHash = new Map<string, number[]>()
+  for (const item of level) {
+    if (item.basePageIndex >= livePages) continue
+    let indices = leafByHash.get(item.hash)
+    if (indices === undefined) {
+      indices = []
+      leafByHash.set(item.hash, indices)
+    }
+    indices.push(item.basePageIndex)
+  }
+  const uniqueLeafHashes = [...leafByHash.keys()]
+  for (let offset = 0; offset < uniqueLeafHashes.length; offset += 64) {
+    const batch = uniqueLeafHashes.slice(offset, offset + 64)
+    const nodes = await Promise.all(batch.map(getNode))
+    for (let i = 0; i < batch.length; i++) {
+      const node = nodes[i]
+      if (node === null || node === undefined) return null
+      if (node.bytes.byteLength !== manifest.pageSize) throw new Error('MERKLE_PAGE_LEAF_CORRUPT')
+      for (const pageIndex of leafByHash.get(batch[i]!)!) {
+        const destOffset = pageIndex * manifest.pageSize
+        const len = Math.min(manifest.pageSize, manifest.byteLength - destOffset)
+        out.set(node.bytes.subarray(0, len), destOffset)
+        readSizes.push(manifest.pageSize)
+      }
+    }
+  }
+
+  return { bytes: out, readSizes }
+}
+
+/**
  * Walk two 64-way Merkle page trees in lockstep, skipping identical subtree hashes in O(1),
  * and return the exact list of added, removed, and modified page indices.
  */
 export function diffMerklePageRoots(
-  cas: Pick<ContentAddressedStore, 'getSync'>,
+  cas: Pick<ContentAddressedStore, 'getSync'> & { getSyncView?: ContentAddressedStore['getSyncView'] },
   baseRoot: string | null,
   nextRoot: string | null,
   partition: CasPartition | 'any' = 'any',
 ): MerkleDbDiff {
+  const readNode = (hash: string): CasNode | null =>
+    cas.getSyncView !== undefined ? cas.getSyncView(hash, partition) : cas.getSync(hash, partition)
   if (baseRoot === nextRoot) {
     let byteLength = 0
     if (baseRoot !== null) {
-      const node = cas.getSync(baseRoot, partition)
+      const node = readNode(baseRoot)
       // Never a guess from what this replica happens to hold: the caller fetches the node and retries
       if (node === null) throw new Error(`MERKLE_PAGE_MISSING_ROOT:${baseRoot}`)
       byteLength = parseManifest(node.bytes).byteLength
@@ -665,7 +780,7 @@ export function diffMerklePageRoots(
 
   const readManifest = (root: string | null, fallbackSize: MerklePageSize): RootManifest => {
     if (root === null) return { v: 1, pageSize: fallbackSize, byteLength: 0, depth: 0, treeRoot: null }
-    const node = cas.getSync(root, partition)
+    const node = readNode(root)
     if (node === null) throw new Error(`MERKLE_PAGE_MISSING_ROOT:${root}`)
     return parseManifest(node.bytes)
   }
@@ -694,7 +809,7 @@ export function diffMerklePageRoots(
     if (depth > actualDepth) {
       return slot === 0 ? nodeHash : null
     }
-    const node = cas.getSync(nodeHash, partition)
+    const node = readNode(nodeHash)
     if (node === null) throw new Error(`MERKLE_PAGE_MISSING_NODE:${nodeHash}`)
     if (node.bytes.byteLength !== INTERIOR_NODE_BYTES) {
       throw new Error('MERKLE_PAGE_INTERIOR_CORRUPT')
@@ -777,6 +892,13 @@ export function createScopedCas(
   }
 
   return {
+    getSyncView(hash: string, partition: CasPartition | 'any' = 'any'): CasNode | null {
+      for (const p of resolveReadPartition(partition)) {
+        const node = baseCas.getSyncView !== undefined ? baseCas.getSyncView(hash, p) : baseCas.getSync(hash, p)
+        if (node !== null) return node
+      }
+      return null
+    },
     getSync(hash: string, partition: CasPartition | 'any' = 'any'): CasNode | null {
       for (const p of resolveReadPartition(partition)) {
         const node = baseCas.getSync(hash, p)
