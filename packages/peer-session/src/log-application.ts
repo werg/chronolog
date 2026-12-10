@@ -11,7 +11,7 @@ import { createBuiltinRuntime, sqliteProvider } from './builtin-providers.js'
 import { LogBuiltinHints } from './log-builtin-hints.js'
 import { captureLogDeriveOptions } from './log-derive-options.js'
 import { ContentAddressedStore, MemoryBytesStore, type BytesStore } from '@chronolog/records'
-import type { CommandOutcomeRecord, FactAssumption, FoldInterruption } from '@chronolog/kernel'
+import type { CommandOutcomeRecord, FactAssumption, FoldInterruption, JetRegistry } from '@chronolog/kernel'
 import { COMMAND_ID_RE, computeIntentId } from '@chronolog/kernel'
 import { bytesToHex, hexToBytes, utf8 } from '@chronolog/canonical'
 import { importSigningPrivateKey, LOG_CAPABILITIES } from '@chronolog/protocol'
@@ -515,6 +515,10 @@ export interface OpenLogApplicationOptions {
    * loads heavy builtins through the runtime it was made with (`new QuickJsSandbox({ builtins })`).
    */
   readonly sandbox?: ReducerSandbox
+  /** Optional local accelerator registry (`JetRegistry`) passed to the sandbox when no custom `sandbox` is supplied. */
+  readonly jetRegistry?: JetRegistry
+  /** When true, bypass all registered jets and execute canonical WebAssembly modules directly. */
+  readonly auditMode?: boolean
   /**
    * The device's heavy builtins (`chronolog:sqlite`, `chronolog:machine`), loaded when a program
    * first needs one or a hint asks (docs/PERFORMANCE.md, "Lazy builtins"). Default: the given
@@ -815,7 +819,11 @@ export class LogApplicationSession {
     ])
     const builtins = options.builtins ?? (options.sandbox as { readonly builtins?: BuiltinRuntime } | undefined)?.builtins ??
       createBuiltinRuntime({ providers: [sqliteProvider(), machineProvider()] })
-    const sandbox = options.sandbox ?? new QuickJsSandbox({ builtins })
+    const sandbox = options.sandbox ?? new QuickJsSandbox({
+      builtins,
+      ...(options.jetRegistry !== undefined ? { jetRegistry: options.jetRegistry } : {}),
+      ...(options.auditMode !== undefined ? { auditMode: options.auditMode } : {}),
+    })
     let hints: LogBuiltinHints | null = null
     const session = await LogSession.open({
       onBindings: () => hints?.bindingsChanged(),

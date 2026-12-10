@@ -1,4 +1,5 @@
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
+import type { ExecutionProfileId, JetRegistry } from '@chronolog/kernel'
 import { MerklePageFile, type CasPartition, type ContentAddressedStore, type ReadMerklePageFileResult } from '@chronolog/records'
 
 /**
@@ -120,6 +121,120 @@ interface ReactorExports {
   cm_commit(): number
 }
 
+/** Profile id used when resolving native reactor jets from `JetRegistry`. */
+export const MACHINE_JET_PROFILE = 'riscv-linux-v1' as ExecutionProfileId
+
+/** Host page callbacks passed to both Wasm and native reactor backends (shared `MerklePageFile` + `FuelMeter`). */
+export interface MachinePagesCallbacks {
+  open(slot: number): number
+  /** Fill `out` starting at byte `offset`; returns bytes read or `-2` (`PAGE_MISSING`). */
+  read(handle: number, offset: number, out: Uint8Array): number
+  /** Write `data` starting at byte `offset`; returns bytes written or `< 0`. */
+  write(handle: number, offset: number, data: Uint8Array): number
+  /** Commit dirty pages and return the 64-char hex root string, or `null` on failure. */
+  commit(handle: number): string | null
+  close(handle: number): number
+}
+
+/**
+ * Synchronous backend contract for `MachineInstance`: implemented by the canonical Wasm reactor
+ * (`WasmMachineReactorBackend`) and by any conforming native jet (e.g. Cranelift RV64GC JIT).
+ */
+export interface MachineReactorBackend {
+  readonly resumable: boolean
+  init(snapshot: Uint8Array, profile: number, ramSize: number): number
+  boot(bundle: Uint8Array): number
+  step(maxCycles: number, advanceMtime: number): number
+  resume?(maxCycles: number): number
+  stopArg0(): bigint
+  stopArg1(): bigint
+  cycles(): bigint
+  mtime(): bigint
+  read9p(): Uint8Array
+  complete9p(bytes: Uint8Array): number
+  vsockPush(bytes: Uint8Array): number | undefined
+  vsockDrain(): Uint8Array
+  uartDrain(): Uint8Array
+  snapshot(): Uint8Array
+  commit(): Uint8Array
+  close?(): void
+}
+
+/** Input passed to a `ChronologJet` registered under `(emulatorHash, MACHINE_JET_PROFILE)`. */
+export interface MachineReactorJetInput {
+  readonly pages: MachinePagesCallbacks
+  readonly emulatorHash: string
+}
+
+class WasmMachineReactorBackend implements MachineReactorBackend {
+  readonly #x: ReactorExports
+  readonly resumable: boolean
+
+  constructor(module: WebAssembly.Module, pages: MachinePagesCallbacks) {
+    this.resumable = WebAssembly.Module.exports(module).some(e => e.name === 'cm_resume')
+    const ref: { x?: ReactorExports } = {}
+    const mem = (): Uint8Array => new Uint8Array(ref.x!.memory.buffer)
+    const imports = {
+      open: (slot: number): number => pages.open(slot),
+      read: (h: number, offset: number, ptr: number, len: number): number =>
+        pages.read(h, offset >>> 0, mem().subarray(ptr, ptr + len)),
+      write: (h: number, offset: number, ptr: number, len: number): number =>
+        pages.write(h, offset >>> 0, mem().subarray(ptr, ptr + len)),
+      commit: (h: number, outPtr: number): number => {
+        const root = pages.commit(h)
+        if (root === null) return -1
+        mem().set(utf8(root), outPtr)
+        return root.length
+      },
+      close: (h: number): number => pages.close(h),
+    }
+    const instance = new WebAssembly.Instance(module, { chronolog_pages: imports })
+    ref.x = instance.exports as unknown as ReactorExports
+    this.#x = ref.x
+  }
+
+  #withInput<T>(bytes: Uint8Array, fn: (ptr: number, len: number) => T): T {
+    const n = bytes.byteLength
+    const p = this.#x.cm_alloc(n)
+    new Uint8Array(this.#x.memory.buffer).set(bytes, p)
+    try { return fn(p, n) } finally { this.#x.cm_free(p, n) }
+  }
+
+  #out(len: number): Uint8Array {
+    const p = this.#x.cm_out_ptr()
+    return new Uint8Array(this.#x.memory.buffer).slice(p, p + len)
+  }
+
+  init(snapshot: Uint8Array, profile: number, ramSize: number): number {
+    return this.#withInput(snapshot, (p, n) => this.#x.cm_init(p, n, profile, BigInt(ramSize)))
+  }
+
+  boot(bundle: Uint8Array): number {
+    return this.#withInput(bundle, (p, n) => this.#x.cm_boot(p, n))
+  }
+
+  step(maxCycles: number, advanceMtime: number): number {
+    return this.#x.cm_step(BigInt(maxCycles), BigInt(advanceMtime))
+  }
+
+  resume(maxCycles: number): number {
+    if (this.#x.cm_resume === undefined) throw new Error('MACHINE_NOT_RESUMABLE')
+    return this.#x.cm_resume(BigInt(maxCycles))
+  }
+
+  stopArg0(): bigint { return this.#x.cm_stop_arg0() }
+  stopArg1(): bigint { return this.#x.cm_stop_arg1() }
+  cycles(): bigint { return this.#x.cm_cycles() }
+  mtime(): bigint { return this.#x.cm_mtime() }
+  read9p(): Uint8Array { return this.#out(this.#x.cm_9p_request()) }
+  complete9p(bytes: Uint8Array): number { return this.#withInput(bytes, (p, n) => this.#x.cm_9p_complete(p, n)) }
+  vsockPush(bytes: Uint8Array): number | undefined { return this.#withInput(bytes, (p, n) => this.#x.cm_vsock_push(p, n)) }
+  vsockDrain(): Uint8Array { return this.#out(this.#x.cm_vsock_drain()) }
+  uartDrain(): Uint8Array { return this.#out(this.#x.cm_uart_drain()) }
+  snapshot(): Uint8Array { return this.#out(this.#x.cm_snapshot()) }
+  commit(): Uint8Array { return this.#out(this.#x.cm_commit()) }
+}
+
 const compiled = new Map<string, WebAssembly.Module>()
 
 /** The emulator module CAS node `hash` names, compiled once per process. Throws `missing(hash)` when absent. */
@@ -149,7 +264,14 @@ export interface MachineOpenOptions {
   readonly cas: ContentAddressedStore
   readonly partition: CasPartition
   readonly readPartitions: readonly CasPartition[]
-  readonly module: WebAssembly.Module
+  /** Canonical WebAssembly reactor module (optional when `jetRegistry` resolves a native backend for `emulatorHash`). */
+  readonly module?: WebAssembly.Module
+  /** Canonical CAS hash of the emulator module (used for `JetRegistry` resolution). */
+  readonly emulatorHash?: string
+  /** Optional local accelerator registry (bypassed when `auditMode` is true). */
+  readonly jetRegistry?: JetRegistry
+  /** When true, always execute the canonical WebAssembly reactor even if a jet is registered. */
+  readonly auditMode?: boolean
   readonly snapshotRoot: string | null
   readonly ramRoot: string | null
   /**
@@ -176,62 +298,88 @@ function toSafe(v: bigint, what: string): number {
 
 /** One open machine. Calls touching the content store run inside the caller's meter. */
 export class MachineInstance {
-  readonly #x: ReactorExports
+  readonly #backend: MachineReactorBackend
   readonly #options: MachineOpenOptions
   /** The emulator stops for a missing page instead of failing (`cm_resume`). */
   readonly resumable: boolean
+  /** True when this instance is running on a registered native jet rather than the Wasm reactor. */
+  readonly jetted: boolean
   /** The missing-node error the last refused read raised, for the host to throw once the call ends. */
   #miss: unknown = null
   #missing = false
+  #closed = false
 
   constructor(options: MachineOpenOptions) {
     this.#options = options
-    this.resumable = WebAssembly.Module.exports(options.module).some(e => e.name === 'cm_resume')
     const ram: { file: MerklePageFile | null } = { file: null }
-    const mem = (): Uint8Array => new Uint8Array(this.#x.memory.buffer)
-    const pages = {
+    const pages: MachinePagesCallbacks = {
       open: (slot: number): number => {
         if (slot !== 0) return -1
         ram.file = this.#pageFile(options.ramRoot)
         return 1
       },
       // RAM past the end of the image is zero (`readInto` zero-fills; a missing node throws)
-      read: (_h: number, offset: number, ptr: number, len: number): number => {
+      read: (_h: number, offset: number, out: Uint8Array): number => {
         if (ram.file === null) return -1
         this.#missing = false
         try {
-          ram.file.readInto(offset >>> 0, mem().subarray(ptr, ptr + len))
+          ram.file.readInto(offset >>> 0, out)
         } catch (e) {
           // A node the store lacks: the emulator stops cleanly; the host fetches it and continues
           if (!this.resumable || !this.#missing) throw e
           this.#miss = e
           return PAGE_MISSING
         }
-        return len
+        return out.byteLength
       },
-      write: (_h: number, offset: number, ptr: number, len: number): number => {
+      write: (_h: number, offset: number, data: Uint8Array): number => {
         if (ram.file === null) return -1
-        ram.file.writeFrom(offset >>> 0, mem().subarray(ptr, ptr + len))
-        return len
+        ram.file.writeFrom(offset >>> 0, data)
+        return data.byteLength
       },
-      commit: (_h: number, outPtr: number): number => {
-        if (ram.file === null) return -1
-        const root = ram.file.commit()
-        mem().set(utf8(root), outPtr)
-        return root.length
+      commit: (): string | null => {
+        if (ram.file === null) return null
+        return ram.file.commit()
       },
       close: (): number => 0,
     }
-    const instance = new WebAssembly.Instance(options.module, { chronolog_pages: pages })
-    this.#x = instance.exports as unknown as ReactorExports
+
+    let backend: MachineReactorBackend | null = null
+    let jetted = false
+    if (options.jetRegistry !== undefined && options.emulatorHash !== undefined && options.auditMode !== true) {
+      const jet = options.jetRegistry.resolve(options.emulatorHash, { profileId: MACHINE_JET_PROFILE })
+      if (jet !== null) {
+        const outcome = jet.invoke({ pages, emulatorHash: options.emulatorHash } satisfies MachineReactorJetInput, undefined)
+        if (outcome instanceof Promise) throw new Error('MACHINE_JET_MUST_BE_SYNCHRONOUS')
+        backend = outcome.value as MachineReactorBackend
+        jetted = true
+      }
+    }
+    if (backend === null) {
+      if (options.module === undefined) throw new Error('MACHINE_MODULE_REQUIRED')
+      backend = new WasmMachineReactorBackend(options.module, pages)
+    }
+    this.#backend = backend
+    this.resumable = backend.resumable
+    this.jetted = jetted
+
     const snapshot = options.snapshotRoot === null ? new Uint8Array(0) : this.#readPageFile(options.snapshotRoot)
-    const rc = this.#withInput(snapshot, (p, n) => this.#x.cm_init(p, n, options.profile, BigInt(options.ramSize)))
-    if (rc !== 0 && this.#miss !== null) throw this.takeMiss()
-    if (rc !== 0) throw new Error(`MACHINE_RESTORE_FAILED:${rc}`)
+    const rc = this.#backend.init(snapshot, options.profile, options.ramSize)
+    if (rc !== 0 && this.#miss !== null) {
+      this.close()
+      throw this.takeMiss()
+    }
+    if (rc !== 0) {
+      this.close()
+      throw new Error(`MACHINE_RESTORE_FAILED:${rc}`)
+    }
     if (options.bootRoot != null) {
       const bundle = this.#readPageFile(options.bootRoot)
-      const booted = this.#withInput(bundle, (p, n) => this.#x.cm_boot(p, n))
-      if (booted !== 0) throw new Error(`MACHINE_BOOT_FAILED:${booted}`)
+      const booted = this.#backend.boot(bundle)
+      if (booted !== 0) {
+        this.close()
+        throw new Error(`MACHINE_BOOT_FAILED:${booted}`)
+      }
     }
   }
 
@@ -272,28 +420,16 @@ export class MachineInstance {
     return file.readRange(0, file.byteLength)
   }
 
-  #withInput<T>(bytes: Uint8Array, fn: (ptr: number, len: number) => T): T {
-    const n = bytes.byteLength
-    const p = this.#x.cm_alloc(n)
-    new Uint8Array(this.#x.memory.buffer).set(bytes, p)
-    try { return fn(p, n) } finally { this.#x.cm_free(p, n) }
-  }
-
-  #out(len: number): Uint8Array {
-    const p = this.#x.cm_out_ptr()
-    return new Uint8Array(this.#x.memory.buffer).slice(p, p + len)
-  }
-
-  get cycles(): number { return toSafe(this.#x.cm_cycles(), 'CYCLES') }
+  get cycles(): number { return toSafe(this.#backend.cycles(), 'CYCLES') }
 
   step(maxCycles: number, advanceMtime: number): MachineStepResult {
-    return this.#stop(this.#x.cm_step(BigInt(maxCycles), BigInt(advanceMtime)))
+    return this.#stop(this.#backend.step(maxCycles, advanceMtime))
   }
 
   /** After `pageMissing`, once the store holds the node: the rest of that step, `maxCycles` being what it had left. */
   resume(maxCycles: number): MachineStepResult {
-    if (this.#x.cm_resume === undefined) throw new Error('MACHINE_NOT_RESUMABLE')
-    return this.#stop(this.#x.cm_resume(BigInt(maxCycles)))
+    if (!this.resumable || this.#backend.resume === undefined) throw new Error('MACHINE_NOT_RESUMABLE')
+    return this.#stop(this.#backend.resume(maxCycles))
   }
 
   /** The error the missing node raised (a `MissingDependencyError` from `onMissingCas`), once. */
@@ -305,12 +441,12 @@ export class MachineInstance {
 
   #stop(tag: number): MachineStepResult {
     const kind = STOP_KINDS[tag] ?? 'fatal'
-    const a0 = this.#x.cm_stop_arg0()
-    const a1 = this.#x.cm_stop_arg1()
+    const a0 = this.#backend.stopArg0()
+    const a1 = this.#backend.stopArg1()
     return {
       kind,
-      cycles: toSafe(this.#x.cm_cycles(), 'CYCLES'),
-      mtime: toSafe(this.#x.cm_mtime(), 'MTIME'),
+      cycles: toSafe(this.#backend.cycles(), 'CYCLES'),
+      mtime: toSafe(this.#backend.mtime(), 'MTIME'),
       ...(kind === 'wfi' ? { wakeAtMtime: a1 === 1n ? toSafe(a0, 'MTIME') : null } : {}),
       ...(kind === 'halted' ? { exitCode: Number(BigInt.asIntN(32, a0)) } : {}),
       ...(kind === 'virtioMmio9p' ? { reqLen: Number(a0) } : {}),
@@ -325,26 +461,33 @@ export class MachineInstance {
     return 'done'
   }
 
-  read9p(): Uint8Array { return this.#out(this.#x.cm_9p_request()) }
+  read9p(): Uint8Array { return this.#backend.read9p() }
   complete9p(bytes: Uint8Array): MachineCallOutcome {
-    const rc = this.#withInput(bytes, (p, n) => this.#x.cm_9p_complete(p, n))
+    const rc = this.#backend.complete9p(bytes)
     if (rc === -1) throw new Error('MACHINE_9P_NOT_PENDING')
     return this.#outcome(rc)
   }
-  vsockPush(bytes: Uint8Array): MachineCallOutcome { return this.#outcome(this.#withInput(bytes, (p, n) => this.#x.cm_vsock_push(p, n))) }
+  vsockPush(bytes: Uint8Array): MachineCallOutcome { return this.#outcome(this.#backend.vsockPush(bytes)) }
   /** `[u32 len][packet]*` */
-  vsockDrain(): Uint8Array { return this.#out(this.#x.cm_vsock_drain()) }
-  uart(): Uint8Array { return this.#out(this.#x.cm_uart_drain()) }
+  vsockDrain(): Uint8Array { return this.#backend.vsockDrain() }
+  uart(): Uint8Array { return this.#backend.uartDrain() }
 
   /** Store the machine: the device snapshot as a page file, RAM's changed pages. Both roots. */
   checkpoint(): { readonly snapshot: string; readonly ramRoot: string } {
-    const snap = this.#out(this.#x.cm_snapshot())
+    const snap = this.#backend.snapshot()
     const file = this.#pageFile(null)
     file.writeFrom(0, snap)
     const snapshot = file.commit()
-    const root = this.#out(this.#x.cm_commit())
+    const root = this.#backend.commit()
     if (root.byteLength !== 64) throw new Error('MACHINE_RAM_COMMIT_FAILED')
     return { snapshot, ramRoot: new TextDecoder().decode(root) }
+  }
+
+  /** Release any native backend resources held by this machine. Safe to call repeatedly. */
+  close(): void {
+    if (this.#closed) return
+    this.#closed = true
+    this.#backend.close?.()
   }
 }
 
@@ -390,6 +533,7 @@ export class MachineCallLog {
 
   /** Forget everything: the next attempt runs every call afresh (a machine that could not stop cleanly). */
   reset(): void {
+    for (const m of this.live.values()) m.close()
     this.calls = []
     this.live.clear()
     this.pending = null

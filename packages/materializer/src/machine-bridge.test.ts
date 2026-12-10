@@ -2,7 +2,8 @@ import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
 import { utf8 } from '@chronolog/canonical'
 import { ContentAddressedStore, MemoryBytesStore, MerklePageFile } from '@chronolog/records'
-import { MACHINE_BUILTIN_ID, MACHINE_CYCLES_PER_FUEL, MACHINE_PAGE_SIZE } from './machine-bridge.js'
+import { JET_MANIFEST_FORMAT, JetRegistry, parseJetManifest, ZERO_USAGE } from '@chronolog/kernel'
+import { MACHINE_BUILTIN_ID, MACHINE_CYCLES_PER_FUEL, MACHINE_JET_PROFILE, MACHINE_PAGE_SIZE, type MachineReactorBackend, type MachineReactorJetInput } from './machine-bridge.js'
 import { QuickJsSandbox, type ReducerInvocationInput } from './quickjs-sandbox.js'
 
 const missing = (h: string): never => { throw new Error(`missing ${h}`) }
@@ -224,5 +225,102 @@ export default {
       machine: { emulators: [env.emulator], maxRamBytes: 67108864 },
     }))
     expect(coldBig).toEqual(warmBig)
+  })
+
+  it('dispatches a registered MachineReactorBackend jet via JetRegistry, frees on close, and bypasses in auditMode', async () => {
+    const env = await setup()
+    let jetOpens = 0
+    let jetCloses = 0
+    const divergences: unknown[] = []
+    const registry = new JetRegistry({ auditSampleRate: 0.5, onDivergence: d => divergences.push(d) })
+    const manifest = parseJetManifest({
+      format: JET_MANIFEST_FORMAT,
+      jetId: 'test-machine-jet',
+      version: '1.0.0',
+      targetProgram: `cas:sha256-${env.emulator}`,
+      profile: MACHINE_JET_PROFILE,
+      abi: 'host-native-v1',
+      artifact: `cas:sha256-${env.emulator}`,
+      usageParity: 'exact',
+      buildAttestation: { builder: 'alice', sourceCommit: 'deadbeef', reproducible: true },
+    })
+    expect(manifest.targetProgram).toBe(env.emulator)
+    expect(typeof registry.shouldAudit('fact-1')).toBe('boolean')
+
+    const wasmMod = new WebAssembly.Module(env.cas.getSync(env.emulator, 'public')!.bytes as Uint8Array<ArrayBuffer>)
+    registry.register<MachineReactorJetInput, undefined, MachineReactorBackend>({
+      jetId: manifest.jetId,
+      version: manifest.version,
+      programHash: manifest.targetProgram,
+      profileId: manifest.profile,
+      invoke({ pages }) {
+        jetOpens++
+        type MockExports = Record<string, (...args: unknown[]) => unknown> & { memory: WebAssembly.Memory }
+        const ref: { x?: MockExports } = {}
+        const mem = () => new Uint8Array(ref.x!.memory.buffer)
+        const inst = new WebAssembly.Instance(wasmMod, {
+          chronolog_pages: {
+            open: (s: number) => pages.open(s),
+            read: (h: number, off: number, ptr: number, len: number) => pages.read(h, off >>> 0, mem().subarray(ptr, ptr + len)),
+            write: (h: number, off: number, ptr: number, len: number) => pages.write(h, off >>> 0, mem().subarray(ptr, ptr + len)),
+            commit: (h: number, outPtr: number) => {
+              const r = pages.commit(h)
+              if (r === null) return -1
+              mem().set(utf8(r), outPtr)
+              return r.length
+            },
+            close: (h: number) => pages.close(h),
+          },
+        })
+        const x = inst.exports as unknown as MockExports
+        ref.x = x
+        const withIn = <T>(b: Uint8Array, fn: (p: number, n: number) => T): T => {
+          const p = x.cm_alloc!(b.byteLength) as number
+          mem().set(b, p)
+          try { return fn(p, b.byteLength) } finally { x.cm_free!(p, b.byteLength) }
+        }
+        const out = (len: number) => {
+          const p = x.cm_out_ptr!() as number
+          return mem().slice(p, p + len)
+        }
+        const backend: MachineReactorBackend = {
+          resumable: typeof x.cm_resume === 'function',
+          init: (snap, profile, ramSize) => withIn(snap, (p, n) => x.cm_init!(p, n, profile, BigInt(ramSize)) as number),
+          boot: bundle => withIn(bundle, (p, n) => x.cm_boot!(p, n) as number),
+          step: (maxC, adv) => x.cm_step!(BigInt(maxC), BigInt(adv)) as number,
+          ...(typeof x.cm_resume === 'function' ? { resume: (maxC: number) => x.cm_resume!(BigInt(maxC)) as number } : {}),
+          stopArg0: () => x.cm_stop_arg0!() as bigint,
+          stopArg1: () => x.cm_stop_arg1!() as bigint,
+          cycles: () => x.cm_cycles!() as bigint,
+          mtime: () => x.cm_mtime!() as bigint,
+          read9p: () => out(x.cm_9p_request!() as number),
+          complete9p: b => withIn(b, (p, n) => x.cm_9p_complete!(p, n) as number),
+          vsockPush: b => withIn(b, (p, n) => x.cm_vsock_push!(p, n) as number),
+          vsockDrain: () => out(x.cm_vsock_drain!() as number),
+          uartDrain: () => out(x.cm_uart_drain!() as number),
+          snapshot: () => out(x.cm_snapshot!() as number),
+          commit: () => out(x.cm_commit!() as number),
+          close: () => { jetCloses++ },
+        }
+        return { value: backend, usage: ZERO_USAGE, maxCallDepth: 0 }
+      },
+    })
+
+    const jetSandbox = new QuickJsSandbox({ jetRegistry: registry })
+    const auditSandbox = new QuickJsSandbox({ jetRegistry: registry, auditMode: true })
+
+    const jetted = await jetSandbox.invoke(invocation(env, null, [1000]))
+    const audited = await auditSandbox.invoke(invocation(env, null, [1000]))
+    expect(jetted).toEqual(audited)
+    expect(jetOpens).toBe(1)
+    expect(jetCloses).toBe(1)
+
+    // Quarantining via recordDivergence stops further jet dispatch and emits structured divergence evidence
+    registry.recordDivergence({ jetId: manifest.jetId, programHash: manifest.targetProgram, profileId: manifest.profile }, 'test-mismatch')
+    expect(divergences).toHaveLength(1)
+    expect(registry.isQuarantined(manifest.jetId)).toBe(true)
+    const fallback = await jetSandbox.invoke(invocation(env, null, [1000]))
+    expect(fallback).toEqual(audited)
+    expect(jetOpens).toBe(1)
   })
 })

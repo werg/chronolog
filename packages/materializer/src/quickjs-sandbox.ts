@@ -70,7 +70,7 @@ import {
   WASM_BUILTIN_ID,
   WasmSandbox,
 } from './wasm-sandbox.js'
-import type { CostSchedule, UsageCounterKind, UsageVector } from '@chronolog/kernel'
+import type { CostSchedule, JetRegistry, UsageCounterKind, UsageVector } from '@chronolog/kernel'
 import { JsonBridge, VIEW_PRELUDE } from './vm-json-bridge.js'
 import { contentResourceHashes } from '@chronolog/records'
 import { meteredCasOf, PAGES_MODULE_SHIM, PROLLY_MODULE_SHIM, type CasNodeMeter } from './pages-bridge.js'
@@ -360,6 +360,10 @@ export interface QuickJsSandboxOptions {
    * true). Outcomes and fuel are identical either way; `false` is the reference for differential tests.
    */
   readonly nestedQueryMemo?: boolean
+  /** Local accelerator registry (`JetRegistry`) for `chronolog:wasm` and `chronolog:machine` jets. */
+  readonly jetRegistry?: JetRegistry
+  /** When true, bypass all registered jets and execute canonical WebAssembly modules directly. */
+  readonly auditMode?: boolean
 }
 
 /** A domain fold's topic and author heads (structurally `DomainFoldHeads` of `@chronolog/kernel`). */
@@ -942,7 +946,9 @@ export class QuickJsSandbox {
   readonly #nestedQueryMemo = new Map<string, { readonly value: JsonValue; readonly charges: FuelRecording }>()
   /** Content-addressed immutable cache: casHash -> parsed chronolog-pkg/v1 manifest or decoded UTF-8 JS source. */
   readonly #moduleCache = new Map<string, DecodedCasModule>()
-  readonly #wasmSandbox = new WasmSandbox()
+  readonly #wasmSandbox: WasmSandbox
+  readonly #jetRegistry: JetRegistry | undefined
+  readonly #auditMode: boolean
   /** Each running top-level invocation's machine calls, across its attempts (`MachineCallLog`). */
   readonly #machineLogs = new WeakMap<ReducerInvocationInput, MachineCallLog>()
   /** The invocation tree running now: where the guarded CAS reports a host fault (`#guardCas`). */
@@ -968,6 +974,12 @@ export class QuickJsSandbox {
     this.#unmeteredWatchdogMs = options.unmeteredWatchdogMs ?? 30_000
     this.#vmImages = options.vmImages !== false
     this.#nestedMemo = options.onObservationRead === undefined && options.onKeyExposureRead === undefined && options.nestedQueryMemo !== false
+    this.#jetRegistry = options.jetRegistry
+    this.#auditMode = options.auditMode === true
+    this.#wasmSandbox = new WasmSandbox({
+      ...(options.jetRegistry !== undefined ? { jetRegistry: options.jetRegistry } : {}),
+      ...(options.auditMode !== undefined ? { auditMode: options.auditMode } : {}),
+    })
   }
 
   readonly #vmImages: boolean
@@ -1232,6 +1244,7 @@ export class QuickJsSandbox {
       if (fuel.stuck) throw new ReducerStuckError()
       return withUsage(input, result, fuel)
     } finally {
+      this.#machineLogs.get(input)?.reset()
       this.#machineLogs.delete(input)
       release()
     }
@@ -2667,13 +2680,23 @@ export class QuickJsSandbox {
               if (bootRoot !== null && (snapshotRoot !== null || ramRoot !== null)) throw new Error('MACHINE_BOOT_WITH_STATE')
               // A machine that failed to open is opened afresh (its partial charges were never logged)
               const id = logged('open', optsJson, (list) => {
-                const module = machineEmulatorModule(metered.cas, emulator, h => tripMissing(h, 'cas'))
+                const useJet = this.#jetRegistry !== undefined && !this.#auditMode &&
+                  this.#jetRegistry.resolve(emulator, { profileId: 'riscv-linux-v1' }) !== null
+                let module: WebAssembly.Module | undefined
+                if (useJet) {
+                  if (!metered.cas.hasSync(emulator, 'any')) tripMissing(emulator, 'cas')
+                } else {
+                  module = machineEmulatorModule(metered.cas, emulator, h => tripMissing(h, 'cas'))
+                }
                 const meter = nodesOf(charging(list))
                 const m = metered.run(meter, () => new MachineInstance({
                   cas: metered.cas,
                   partition: writePartition,
                   readPartitions: readPartition === 'public' ? ['public'] : [writePartition, 'public'],
-                  module,
+                  ...(module !== undefined ? { module } : {}),
+                  emulatorHash: emulator,
+                  ...(this.#jetRegistry !== undefined ? { jetRegistry: this.#jetRegistry } : {}),
+                  auditMode: this.#auditMode,
                   snapshotRoot,
                   ramRoot,
                   bootRoot,
@@ -2786,7 +2809,11 @@ export class QuickJsSandbox {
             })
             bindFn('machineClose', (idH) => {
               const id = ctx.getNumber(idH)
-              logged('close', `${id}`, () => null)
+              logged('close', `${id}`, () => {
+                log.live.get(id)?.close()
+                log.live.delete(id)
+                return null
+              })
               openMachines?.delete(id)
             })
           }

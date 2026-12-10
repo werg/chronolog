@@ -185,21 +185,129 @@ export function isJetOutcome(value: unknown): value is JetOutcome {
   return true
 }
 
+export const JET_MANIFEST_FORMAT = 'chronolog-jet-manifest/v1' as const
+
+export type JetAbi = 'wasm-aot-v1' | 'wasm-component-v1' | 'napi-linux-x64' | 'napi-linux-arm64' | 'napi-darwin-arm64' | 'napi-darwin-x64' | 'napi-win32-x64' | 'host-native-v1'
+
+/**
+ * Signed/shareable descriptor advertising a conforming accelerator for a canonical program.
+ * A jet never changes consensus identity (`targetProgram`, `profile`); hosts admit it only
+ * when its builder attestation satisfies local policy and can differentially audit it anytime.
+ */
+export interface JetManifest {
+  readonly format: typeof JET_MANIFEST_FORMAT
+  readonly jetId: string
+  readonly version: string
+  /** Canonical CAS hash (64 hex or `cas:sha256-...`) of the accelerated program or emulator. */
+  readonly targetProgram: string
+  readonly profile: ExecutionProfileId
+  readonly abi: JetAbi
+  /** CAS reference to the jet binary or portable Wasm accelerator. */
+  readonly artifact: string
+  readonly usageParity: 'exact' | 'bounded-oracle'
+  readonly buildAttestation?: {
+    readonly builder: string
+    readonly sourceCommit: string
+    readonly reproducible: boolean
+  }
+}
+
+const HEX64_OR_CAS_RE = /^(?:cas:sha256-)?([0-9a-f]{64})$/u
+
+/** Parse and validate a `chronolog-jet-manifest/v1` record, normalizing `targetProgram` to 64-hex. */
+export function parseJetManifest(value: unknown): JetManifest {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) throw new Error('JET_MANIFEST_INVALID')
+  const v = value as Record<string, unknown>
+  if (v.format !== JET_MANIFEST_FORMAT) throw new Error('JET_MANIFEST_FORMAT_INVALID')
+  if (typeof v.jetId !== 'string' || v.jetId.length === 0 || v.jetId.length > 128) throw new Error('JET_MANIFEST_ID_INVALID')
+  if (typeof v.version !== 'string' || v.version.length === 0 || v.version.length > 64) throw new Error('JET_MANIFEST_VERSION_INVALID')
+  const targetMatch = typeof v.targetProgram === 'string' ? HEX64_OR_CAS_RE.exec(v.targetProgram) : null
+  if (targetMatch === null) throw new Error('JET_MANIFEST_TARGET_INVALID')
+  if (typeof v.profile !== 'string' || v.profile.length === 0) throw new Error('JET_MANIFEST_PROFILE_INVALID')
+  if (typeof v.abi !== 'string' || v.abi.length === 0) throw new Error('JET_MANIFEST_ABI_INVALID')
+  if (typeof v.artifact !== 'string' || !HEX64_OR_CAS_RE.test(v.artifact)) throw new Error('JET_MANIFEST_ARTIFACT_INVALID')
+  if (v.usageParity !== 'exact' && v.usageParity !== 'bounded-oracle') throw new Error('JET_MANIFEST_PARITY_INVALID')
+  let buildAttestation: JetManifest['buildAttestation']
+  if (v.buildAttestation !== undefined) {
+    if (v.buildAttestation === null || typeof v.buildAttestation !== 'object' || Array.isArray(v.buildAttestation)) {
+      throw new Error('JET_MANIFEST_ATTESTATION_INVALID')
+    }
+    const a = v.buildAttestation as Record<string, unknown>
+    if (typeof a.builder !== 'string' || a.builder.length === 0 || typeof a.sourceCommit !== 'string' || typeof a.reproducible !== 'boolean') {
+      throw new Error('JET_MANIFEST_ATTESTATION_INVALID')
+    }
+    buildAttestation = { builder: a.builder, sourceCommit: a.sourceCommit, reproducible: a.reproducible }
+  }
+  return {
+    format: JET_MANIFEST_FORMAT,
+    jetId: v.jetId,
+    version: v.version,
+    targetProgram: targetMatch[1]!,
+    profile: v.profile as ExecutionProfileId,
+    abi: v.abi as JetAbi,
+    artifact: v.artifact,
+    usageParity: v.usageParity,
+    ...(buildAttestation !== undefined ? { buildAttestation } : {}),
+  }
+}
+
+export interface JetDivergenceRecord {
+  readonly jetId: string
+  readonly programHash: string
+  readonly profileId?: ExecutionProfileId
+  readonly reason: string
+  readonly detectedAtMs: number
+}
+
 export interface QuarantinedJetInfo {
   readonly jetId: string
   readonly reason: string
   readonly quarantinedAtMs: number
 }
 
+export interface JetRegistryOptions {
+  /** Fraction `[0, 1]` of invocations to differentially audit against the canonical oracle (default `0`). */
+  readonly auditSampleRate?: number
+  /** Hook called whenever a jet diverges and is quarantined (e.g. to publish evidence to a registry log). */
+  readonly onDivergence?: (record: JetDivergenceRecord) => void
+}
+
 /**
- * Registry of conforming local accelerators with audit-mode disable and runtime quarantine.
+ * Registry of conforming local accelerators with audit-mode disable, deterministic sampling,
+ * and runtime quarantine.
  */
 export class JetRegistry {
   readonly #byKey = new Map<string, ChronologJet>()
   readonly #quarantined = new Map<string, QuarantinedJetInfo>()
+  readonly #divergences: JetDivergenceRecord[] = []
+  readonly #auditSampleRate: number
+  readonly #onDivergence: ((record: JetDivergenceRecord) => void) | undefined
+
+  constructor(options: JetRegistryOptions = {}) {
+    const rate = options.auditSampleRate ?? 0
+    if (!Number.isFinite(rate) || rate < 0 || rate > 1) throw new Error('JET_AUDIT_SAMPLE_RATE_INVALID')
+    this.#auditSampleRate = rate
+    this.#onDivergence = options.onDivergence
+  }
 
   static #key(programHash: string, profileId?: ExecutionProfileId): string {
     return profileId === undefined ? programHash : `${profileId}:${programHash}`
+  }
+
+  get auditSampleRate(): number {
+    return this.#auditSampleRate
+  }
+
+  /** Deterministic audit sampling decision for an invocation key (e.g. factId or derivation key). */
+  shouldAudit(sampleKey: string): boolean {
+    if (this.#auditSampleRate <= 0) return false
+    if (this.#auditSampleRate >= 1) return true
+    let h = 2166136261
+    for (let i = 0; i < sampleKey.length; i++) {
+      h ^= sampleKey.charCodeAt(i)
+      h = Math.imul(h, 16777619)
+    }
+    return ((h >>> 0) / 0x1_0000_0000) < this.#auditSampleRate
   }
 
   register<TInput, TContext, TResult>(jet: ChronologJet<TInput, TContext, TResult>): void {
@@ -215,6 +323,29 @@ export class JetRegistry {
 
   quarantine(jetId: string, reason: string, nowMs = Date.now()): void {
     this.#quarantined.set(jetId, { jetId, reason, quarantinedAtMs: nowMs })
+  }
+
+  /** Quarantine `jet` after a differential mismatch and emit a structured `JetDivergenceRecord`. */
+  recordDivergence(
+    jet: Pick<ChronologJet, 'jetId' | 'programHash' | 'profileId'>,
+    reason: string,
+    nowMs = Date.now(),
+  ): JetDivergenceRecord {
+    this.quarantine(jet.jetId, reason, nowMs)
+    const record: JetDivergenceRecord = {
+      jetId: jet.jetId,
+      programHash: jet.programHash,
+      ...(jet.profileId !== undefined ? { profileId: jet.profileId } : {}),
+      reason,
+      detectedAtMs: nowMs,
+    }
+    this.#divergences.push(record)
+    this.#onDivergence?.(record)
+    return record
+  }
+
+  divergences(): readonly JetDivergenceRecord[] {
+    return this.#divergences.slice()
   }
 
   unquarantine(jetId: string): boolean {
