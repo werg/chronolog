@@ -308,4 +308,82 @@ describe('application submissions with same-fact derivation claims', () => {
     expect(await reader.query('process', null)).toEqual(expected)
     expect(await reader.cas.get(programHash, 'public')).toBeNull()
   }, 30_000)
+
+  it('attest: "deferred" enqueues command intents immediately without blocking on execution and publishes claims asynchronously', async context => {
+    const { app, genesis, host, owner, descriptor, programHash } = await setup(context, false)
+    // 1. Submit two concurrent shared-machine commands via the deferred fast path:
+    //    neither blocks on local derivation execution or carries inline execution claims.
+    const first = await app.submit({ operationId: 'deferred-1', updates: updates('first deferred'), attest: 'deferred' })
+    const second = await app.submit({ operationId: 'deferred-2', updates: updates('second deferred'), attest: 'deferred' })
+    // Neither has folded provisionally yet — zero local execution latency on submit()!
+    expect((await first.inspect()).materialized).toBeNull()
+    expect((await second.inspect()).materialized).toBeNull()
+    expect(await app.query('process', null)).toBeNull()
+
+    // 2. Sync sequences both intents immediately, folds once in final settled order, and
+    //    automatically publishes their execution claims via publishAttestations().
+    await app.sync()
+    expect((await first.finalized()).outcome).toBe('accepted')
+    expect((await second.finalized()).outcome).toBe('accepted')
+    const expected = await app.query('process', null)
+    expect(expected).toMatchObject({ count: 2, text: 'echo\0second deferred' })
+
+    // The original intent facts themselves carried ZERO inline claims (fast path!).
+    const firstFact = (await app.exportHistory({ factIds: [first.id] })).facts[0]!.fact
+    expect(extractClaimAssertions(firstFact)).toEqual([])
+
+    // 3. A cold claims-only trusting replica converges from the deferred claim fact with ZERO execution!
+    const reader = await LogApplicationSession.open({
+      genesis,
+      identity: createLogIdentity(),
+      host,
+      store: new MemoryBytesStore(),
+      syncIntervalMs: 0,
+      prefetch: false,
+      derive: { policy: { mode: 'claims-only', trustedSigners: new Set([owner.publicKeyHex]), threshold: 1 } },
+    })
+    context.onTestFinished(() => reader.close())
+    await reader.session.fetchContent([descriptor.slice('cas:sha256-'.length)], undefined, { links: false })
+    await reader.sync()
+    expect(reader.session.interruptedFolds.size).toBe(0)
+    expect(await reader.query('process', null)).toEqual(expected)
+    expect(await reader.cas.get(programHash, 'public')).toBeNull()
+
+    // 4. Signed-in guest writer can also use attest: 'deferred' and publish its deferred claim cleanly!
+    await app.setGuestWrites({ who: 'signed-in', topics: null })
+    await app.sync()
+    const guestId = createLogIdentity()
+    const guestApp = await LogApplicationSession.open({
+      genesis,
+      identity: guestId,
+      host,
+      store: new MemoryBytesStore(),
+      syncIntervalMs: 0,
+      derive: { policy: { mode: 'trust', trustedSigners: '*', threshold: 1 }, attest: 'deferred' },
+    })
+    context.onTestFinished(() => guestApp.close())
+    const att = host.issueJoinAttestation(genesis.logId, { deviceHex: guestId.publicKeyHex, accountId: 'acct:guest-fast', issuedAtMs: Date.now() })
+    guestApp.writeAsGuest({ accountId: 'acct:guest-fast', attestation: att })
+    await guestApp.sync()
+    const guestOp = await guestApp.submit({ operationId: 'deferred-guest', updates: updates('guest deferred') })
+    expect((await guestOp.inspect()).materialized).toBeNull()
+    await guestApp.sync()
+    expect((await guestOp.finalized()).outcome).toBe('accepted')
+
+    const readerAny = await LogApplicationSession.open({
+      genesis,
+      identity: createLogIdentity(),
+      host,
+      store: new MemoryBytesStore(),
+      syncIntervalMs: 0,
+      prefetch: false,
+      derive: { policy: { mode: 'claims-only', trustedSigners: '*', threshold: 1 } },
+    })
+    context.onTestFinished(() => readerAny.close())
+    await readerAny.session.fetchContent([descriptor.slice('cas:sha256-'.length)], undefined, { links: false })
+    await readerAny.sync()
+    expect(readerAny.session.interruptedFolds.size).toBe(0)
+    expect(await readerAny.query('process', null)).toMatchObject({ count: 3, text: 'echo\0guest deferred' })
+    expect(await readerAny.cas.get(programHash, 'public')).toBeNull()
+  }, 30_000)
 })

@@ -82,8 +82,9 @@ export interface LogBranch {
   /**
    * Cherry-pick pending entries back onto the parent log (all entries, or the given indices).
    * Derivations already executed on a local branch reuse their cached answers when read sets hold.
+   * Pass `attest: 'deferred'` to enqueue immediately without waiting for inline re-attestation.
    */
-  publish(options?: { readonly indices?: readonly number[]; readonly attest?: boolean }): Promise<readonly LogOperation[]>
+  publish(options?: { readonly indices?: readonly number[]; readonly attest?: boolean | 'deferred' }): Promise<readonly LogOperation[]>
   /** Unsubscribe and release branch resources. */
   close(): Promise<void>
 }

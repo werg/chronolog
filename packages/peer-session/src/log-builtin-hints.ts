@@ -46,7 +46,7 @@ export interface LogBuiltinHintsOptions {
   readonly builtins: BuiltinRuntime
   readonly cas: ContentAddressedStore
   readonly store: BytesStore
-  readonly derive?: { readonly policy: DerivePolicy; readonly attest?: boolean } | undefined
+  readonly derive?: { readonly policy: DerivePolicy; readonly attest?: boolean | 'deferred' } | undefined
   /** The application's explicit hint; `false` turns every hint off. */
   readonly prefetch?: readonly string[] | false | undefined
   readonly now: () => number
@@ -144,7 +144,7 @@ export class LogBuiltinHints {
     const provider = this.#o.builtins.provider('chronolog:machine')
     if (provider?.content === undefined) return
     const policy = this.#o.derive?.policy ?? { mode: 'execute' as const }
-    const runsHere = policy.mode === 'execute' || this.#o.derive?.attest === true
+    const runsHere = policy.mode === 'execute' || this.#o.derive?.attest === true || this.#o.derive?.attest === 'deferred'
     const since = this.#o.now() - RECENT_USE_MS
     const topics = []
     for (const b of this.#vmBindings()) {

@@ -252,11 +252,15 @@ export interface LogSubmission {
   readonly operationId?: string
   readonly authorTimeMs?: number
   /**
-   * Carry this write's reducer derivation claims in the same signed fact (`chronolog:derive`).
-   * Defaults to the session’s `derive.attest` setting. An `operationId` retry returns the original write unchanged, including
-   * its original claims; changing this option does not attest or reauthor that earlier write.
+   * Carry this write's reducer derivation claims (`chronolog:derive`):
+   * - `true`: attach inline execution claims in the same signed fact (blocking local preflight).
+   * - `'deferred'`: shared-machine fast path — enqueue the intent immediately without waiting for
+   *   local VM/Wasm execution; once settled in global order, execute once (or take a faster peer's
+   *   claim) and publish the claim asynchronously via `publishAttestations()`.
+   * Defaults to the session’s `derive.attest` setting. An `operationId` retry returns the original
+   * write unchanged, including its original claims.
    */
-  readonly attest?: boolean
+  readonly attest?: boolean | 'deferred'
   /**
    * `family`: the write is valid in every log of this log's fork family (REDESIGN §8.5), so copies
    * that follow this log, or this log's parent merging from it, can admit it with its signature.
@@ -704,11 +708,11 @@ export class LogApplicationSession {
   readonly #contentStore: ApplicationContent
   readonly #unpublished = new Set<string>()
   readonly #openOptions: OpenLogApplicationOptions
-  readonly #attests: boolean
+  readonly #attests: boolean | 'deferred'
 
   private constructor(
     session: LogSession,
-    attests: boolean,
+    attests: boolean | 'deferred',
     options: OpenLogApplicationOptions,
     cas: ContentAddressedStore,
     sandbox: ReducerSandbox,
@@ -836,7 +840,7 @@ export class LogApplicationSession {
       ...(options.now !== undefined ? { now: options.now } : {}),
       ...(options.resolveService !== undefined ? { resolveService: options.resolveService } : {}),
     })
-    const app = new LogApplicationSession(session, derive?.attest === true, options, cas, sandbox, await importSigningPrivateKey(options.identity.signingSeed, false), {
+    const app = new LogApplicationSession(session, derive?.attest ?? false, options, cas, sandbox, await importSigningPrivateKey(options.identity.signingSeed, false), {
       ApplicationContent: Content,
       casMirrorContentSource,
     })
@@ -1053,7 +1057,7 @@ export class LogApplicationSession {
       ...(rest.length > 0 ? { more: rest.map(u => ({ topic: u.topic, command: commandOf(u), input: u.input })) } : {}),
       // The caller's operation id is the request's command id: programs see it as `tx.operationId`
       ...(operationId !== undefined ? { commandId: operationId } : {}),
-      ...((submission.attest ?? this.#attests) === true ? { attest: true } : {}),
+      ...((submission.attest ?? this.#attests) !== false ? { attest: submission.attest ?? this.#attests } : {}),
       ...(submission.assumes !== undefined ? { assumes: submission.assumes } : {}),
       ...(submission.content !== undefined && submission.content.length > 0 ? { content: submission.content } : {}),
     })

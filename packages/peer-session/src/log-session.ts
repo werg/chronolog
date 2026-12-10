@@ -3010,19 +3010,34 @@ export class LogService {
    * A fact's guest standing (`guestStanding`) under the latest authority: every command part's
    * topic open to guests, and nothing else in it (no upgrade, no authority assertion but its credential).
    */
-  #guestOf(log: HostLogState, fact: SignedFact): { readonly account: string | null } | undefined {
+  async #guestOf(log: HostLogState, domain: string, fact: SignedFact): Promise<{ readonly account: string | null } | undefined> {
     if (log.authority.guestWrites === null) return undefined
     const genesis = authorityGenesisOf(log.genesis, log.chain)
     let standing: { readonly account: string | null } | undefined
+    const claimIntentIds: (string | null)[] = []
     for (const part of fact.parts) {
       if (part.kind === 'assertion') {
         const isExecutionClaim = part.relation === 'claim' && Array.isArray(part.tuple) && part.tuple[0] === 'execution'
+        if (isExecutionClaim) {
+          claimIntentIds.push(typeof part.tuple[5] === 'string' && /^[0-9a-f]{64}$/u.test(part.tuple[5]) ? part.tuple[5] : null)
+        }
         if (part.relation !== 'credential' && part.relation !== 'guest_name' && !isExecutionClaim) return undefined
         continue
       }
       if (part.kind !== 'command') return undefined
       standing = guestStanding(genesis, log.authority, fact, part.topic, this.#tick(log))
       if (standing === undefined) return undefined
+    }
+    if (standing === undefined && claimIntentIds.length > 0 && claimIntentIds.every((id): id is string => id !== null)) {
+      // Deferred execution-claim-only fact from a guest writer (`attest: 'deferred'`):
+      // ONLY accepted when EVERY claim names a settled command fact authored by THIS SAME guest!
+      const senderHex = bytesToHex(fact.author)
+      for (const intentId of claimIntentIds) {
+        const prior = await this.#entryByFactId(log, domain, intentId)
+        if (prior?.publicFact === undefined || bytesToHex(prior.publicFact.author) !== senderHex) return undefined
+      }
+      const c = credentialOf(fact)
+      standing = guestContentStanding(genesis, log.authority, senderHex, c, this.#tick(log))
     }
     return standing
   }
@@ -3159,7 +3174,7 @@ export class LogService {
     if (senderHex !== 'anonymous') {
       if (this.#isSuspended(log, senderHex)) return { ok: false, code: 'PRINCIPAL_SUSPENDED', reason: `Principal ${senderHex.slice(0, 12)} is suspended on this service` }
       if (!authorityAllows(log.authorityEval, senderHex, 'write', logId)) {
-        guest = params.publicFact !== undefined ? this.#guestOf(log, params.publicFact) : undefined
+        guest = params.publicFact !== undefined ? await this.#guestOf(log, params.domain, params.publicFact) : undefined
         if (guest === undefined) return { ok: false, code: 'UNAUTHORIZED', reason: `Principal ${senderHex.slice(0, 12)} lacks write capability` }
       }
     }
@@ -6193,12 +6208,14 @@ export interface LogSessionOptions {
       /** Locally reexecute at most this many missing continuation predecessors per request (0–255, default 0). */
       readonly maxContinuationReplaySteps?: number
       /**
-       * Attest what this device runs for others: every derivation it executes while folding (a
-       * command whose claim was stale, missing or untrusted here) is signed into an execution claim
-       * and published (`publishAttestations`, also at the end of each `syncWithHost`), so replicas
-       * that only take claims (`claims-only`) and trust this device can go on.
+       * Attest what this device runs for others:
+       * - `true`: attach inline execution claims on authored facts (blocking preflight) AND publish
+       *   claims for any derivations executed while folding (`publishAttestations`).
+       * - `'deferred'`: fast path for shared machines — enqueue authored command intents immediately
+       *   without waiting for local execution, then publish execution claims asynchronously via
+       *   `publishAttestations()` once settled and folded in global order.
        */
-      readonly attest?: boolean
+      readonly attest?: boolean | 'deferred'
     }
   }
   /**
@@ -6518,7 +6535,9 @@ export class LogSession {
   readonly #derivationUses = new Map<string, { factId: string; answers: Map<string, DerivationAnswer> }>()
   readonly #overturnedDomains = new Set<string>()
   /** Executed answers an attesting session has yet to publish claims for (`publishAttestations`). */
-  readonly #pendingAttestations = new Map<string, { readonly domain: string; readonly answer: DerivationAnswer }>()
+  readonly #pendingAttestations = new Map<string, { readonly domain: string; readonly answer: DerivationAnswer; readonly intentId?: string }>()
+  /** Fact ids authored with `attest: 'deferred'` whose executed answers should be published when folded. */
+  readonly #deferredAttestFacts = new Set<string>()
   /** Non-zero while folding an unpublished local branch (cache answers, never queue parent attestations). */
   #suppressPendingAttestations = 0
   /** Each domain's derivation tables (one per granted binding). */
@@ -6598,11 +6617,21 @@ export class LogSession {
             this.#derivationAnswers.set(a.keys.execKey, a)
             // Queue executions even if a later part interrupts preflight. Publication deduplicates
             // against the signed fact once authoring completes.
-            if (derive?.attest === true && a.basis === 'executed' && this.#suppressPendingAttestations === 0) this.#pendingAttestations.set(JSON.stringify([binding.domain, a.keys.execKey]), { domain: binding.domain, answer: a })
+            if ((derive?.attest === true || derive?.attest === 'deferred') && a.basis === 'executed' && this.#suppressPendingAttestations === 0) {
+              this.#pendingAttestations.set(JSON.stringify([binding.domain, a.keys.execKey]), { domain: binding.domain, answer: a })
+            }
           },
           onUse: (a, factId) => {
             const collector = this.#derivationUses.get(binding.domain)
             if (collector !== undefined && collector.factId === factId) collector.answers.set(a.keys.execKey, a)
+            if (a.basis === 'executed' && this.#suppressPendingAttestations === 0 && factId !== undefined) {
+              const key = JSON.stringify([binding.domain, a.keys.execKey])
+              const shouldQueue = derive?.attest === true || derive?.attest === 'deferred' || this.#deferredAttestFacts.has(factId)
+              if (shouldQueue) {
+                this.#pendingAttestations.set(key, { domain: binding.domain, answer: a, intentId: factId })
+                this.#deferredAttestFacts.delete(factId)
+              }
+            }
           },
           onDispute: d => evidence({ kind: 'dispute', domain: binding.domain, topic: binding.topic, drvHash: d.drvHash, outputs: d.outputs }),
           onEquivocation: (signerHex, drvHash, readsRoot) => evidence({ kind: 'equivocation', domain: binding.domain, topic: binding.topic, drvHash, signerHex, readsRoot }),
@@ -8969,11 +8998,15 @@ export class LogSession {
      */
     readonly content?: readonly string[]
     /**
-     * Attest the write's derivations (`chronolog:derive`): fold it once before signing, run every
-     * derivation it asks for, and carry a signed execution claim for each in the fact itself, so a
-     * replica that trusts this device takes the outputs instead of running them.
+     * Attest the write's derivations (`chronolog:derive`):
+     * - `true`: fold it once before signing, run every derivation it asks for, and carry a signed
+     *   execution claim for each in the fact itself.
+     * - `'deferred'`: shared-machine fast path — sign and enqueue the intent to the sequencer
+     *   immediately without blocking on local computation; once settled in global order, execute
+     *   once against settled state (or adopt a faster peer's claim) and publish the claim
+     *   asynchronously via `publishAttestations()`. Falls back to normal local fold when offline.
      */
-    readonly attest?: boolean
+    readonly attest?: boolean | 'deferred'
   }): Promise<{
     readonly fact: SignedFact
     readonly factId: string
@@ -9022,7 +9055,7 @@ export class LogSession {
     }
     return this.#commitAuthored(params.domain, unsigned, {
       nowMs,
-      attest: params.attest === true,
+      attest: params.attest ?? false,
       ...(currentEpoch !== undefined ? { currentEpoch } : {}),
       ...(params.authoredView !== undefined ? { authoredView: params.authoredView } : {}),
       ...(params.overrideNoticeTags !== undefined ? { overrideNoticeTags: params.overrideNoticeTags } : {}),
@@ -9033,7 +9066,7 @@ export class LogSession {
   /** Sign, fold, store and queue one authored fact (`authorCommand`, `publishAttestations`). */
   async #commitAuthored(domain: string, unsigned: UnsignedFact, options: {
     readonly nowMs: number
-    readonly attest: boolean
+    readonly attest: boolean | 'deferred'
     readonly currentEpoch?: number
     readonly authoredView?: NotificationViewSpec
     readonly overrideNoticeTags?: readonly string[]
@@ -9050,11 +9083,12 @@ export class LogSession {
       const content = this.#declarations(u, additionalContent)
       return content.length > 0 ? { ...u, content } : u
     }
+    const deferExecution = options.attest === 'deferred' && this.#host !== null && this.#online
     // The preflight and final fold see the same canonical key order. Otherwise a reducer
     // deriving from JSON.stringify(input) could attest a different run than readers request.
     let fact = decodeSignedFact(encodeSignedFact(signFact(declare(unsigned), this.identity.signingSeed)))
     const { outcomes, factId } = await this.#withDomainLock(domain, async () => {
-      if (options.attest) {
+      if (options.attest === true) {
         const executions = await this.#attestDerivations(domain, fact, options.nowMs)
         if (executions.size > 0) {
           const intentId = computeIntentId(fact)
@@ -9085,6 +9119,13 @@ export class LogSession {
 
       this.#knownFacts.get(domain)!.set(factId, fact)
       this.#ingestClaims(fact)
+      if (deferExecution) {
+        // Shared-machine fast path: enqueue the signed intent immediately without blocking on local
+        // VM/Wasm execution or holding the domain lock. Once sequenced, the settled fold executes it
+        // once against true settled state (or adopts a faster peer's claim) and publishes the claim.
+        this.#deferredAttestFacts.add(factId)
+        return { outcomes: [] as CommandOutcomeRecord[], statementFuelUsed: 0, factId }
+      }
       const engine = this.#engines.get(domain)!
       const foreignSnapshot = Object.fromEntries(this.#latestForeignCut.entries())
       await this.#syncBindings(engine, domain, Number.MAX_SAFE_INTEGER)
@@ -9245,13 +9286,19 @@ export class LogSession {
         const content = this.#declarations(unsigned)
         const fact = signFact(content.length > 0 ? { ...unsigned, content } : unsigned, this.identity.signingSeed)
         const engine = base.clone()
-        const { outcomes } = await this.#fold(engine, {
-          facts: [fact],
-          authorityPosition: Number.MAX_SAFE_INTEGER,
-          authority: this.#makeAuthorityOracle(Object.fromEntries(this.#latestForeignCut.entries())),
-          statementTimeMs: nowMs,
-          isSettled: false,
-        })
+        this.#suppressPendingAttestations++
+        let outcomes: readonly CommandOutcomeRecord[]
+        try {
+          ;({ outcomes } = await this.#fold(engine, {
+            facts: [fact],
+            authorityPosition: Number.MAX_SAFE_INTEGER,
+            authority: this.#makeAuthorityOracle(Object.fromEntries(this.#latestForeignCut.entries())),
+            statementTimeMs: nowMs,
+            isSettled: false,
+          }))
+        } finally {
+          this.#suppressPendingAttestations--
+        }
         return { ...view(engine), factId: computeFactId(fact), outcomes }
       },
     }
@@ -9399,20 +9446,28 @@ export class LogSession {
   async publishAttestations(): Promise<number> {
     const mine = bytesToHex(this.identity.publicKey)
     const byDomain = new Map<string, FactPart[]>()
-    for (const [key, { domain, answer: a }] of this.#pendingAttestations) {
+    for (const [key, { domain, answer: a, intentId }] of this.#pendingAttestations) {
       if (this.#derivationUses.has(domain)) continue
       this.#pendingAttestations.delete(key)
       const claimed = this.#derivationClaims?.claims(a.keys.drvHash).some(c => c.signerHex === mine && c.runtime === a.profile && c.readsRoot === a.readsRoot && c.outputRoot === a.outputRoot) ?? false
       if (claimed || !this.#domainSpecs.has(domain)) continue
       let parts = byDomain.get(domain)
       if (parts === undefined) byDomain.set(domain, parts = [])
-      parts.push(buildClaimPart({ kind: 'execution', derivationHash: a.keys.drvHash, outputRoot: a.outputRoot, runtime: a.profile, context: { reads: a.readsRoot } }))
+      parts.push(buildClaimPart({
+        kind: 'execution',
+        derivationHash: a.keys.drvHash,
+        outputRoot: a.outputRoot,
+        runtime: a.profile,
+        ...(intentId !== undefined ? { intentId } : {}),
+        context: { reads: a.readsRoot },
+      }))
     }
     let queued = 0
     for (const [domain, parts] of byDomain) {
       const spec = this.#domainSpecs.get(domain)!
       const nowMs = this.#now()
       const currentEpoch = spec.label === 'public' ? undefined : (this.getGroupKey(spec.label)?.epoch ?? 1)
+      const credential = this.#guestCredentialParts(spec)
       await this.#commitAuthored(domain, {
         v: 1,
         author: this.identity.publicKey,
@@ -9420,7 +9475,7 @@ export class LogSession {
         target: { kind: 'log', logId: this.logId },
         label: spec.label,
         ...(currentEpoch !== undefined ? { epoch: currentEpoch } : {}),
-        parts,
+        parts: credential.length > 0 ? [...parts, ...credential] : parts,
         nonce: globalThis.crypto.getRandomValues(new Uint8Array(12)),
       }, { nowMs, attest: false, ...(currentEpoch !== undefined ? { currentEpoch } : {}) })
       queued += parts.length
