@@ -584,7 +584,7 @@ describe('enrolling a keyring again', () => {
     const { a, faults, lockboxOf, key } = await keyringLog()
     const keyring = createLogIdentity(seeds(3))
     faults.failLockboxes = true
-    await expect(a.enrollKeyring(keyring, 'keyring:account')).rejects.toThrow(/NETWORK_DOWN/u)
+    await expect(a.enrollKeyring(keyring, 'keyring:account')).rejects.toMatchObject({ code: 'MEMBER_KEYS_NOT_STORED', message: expect.stringMatching(/NETWORK_DOWN/u) })
     // The log names the keyring, with its wrap key; the host holds no lockbox for it
     expect(a.members().find(m => m.principalHex === keyring.publicKeyHex)).toMatchObject({ accountId: 'keyring:account', wrapKey: true })
     expect(await lockboxOf(keyring.publicKeyHex)).toBeNull()
