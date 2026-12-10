@@ -565,7 +565,7 @@ const CAS_MODULE_SHIM = `
 const _h = globalThis.__chronologHost;
 const _casPut = _h.casPut, _casGet = _h.casGet;
 delete _h.casPut; delete _h.casGet;
-export function put(bytes, links = []) { return _casPut(bytes, links); }
+export function put(bytes, links = []) { return _casPut(bytes instanceof Uint8Array ? Array.from(bytes) : bytes, links); }
 export function get(hash) { return _casGet(hash); }
 `
 
@@ -2264,6 +2264,21 @@ export class QuickJsSandbox {
               const sql = exactString(sqlH)
               const params = JSON.parse(exactString(paramsH)) as JsonValue[]
               const res = db.query(sql, params)
+              // Content references stored inside an already-admitted SQLite database (e.g.
+              // chronolog/source commit treeRefs) are reachable from that topic's on-log state.
+              if (contentScope !== undefined) {
+                for (const row of res.rows) {
+                  for (const cell of row) {
+                    if (typeof cell !== 'string') continue
+                    for (const hash of contentResourceHashes([cell])) linkedContent.add(hash)
+                    if (cell.startsWith('{') || cell.startsWith('[')) {
+                      try {
+                        for (const hash of contentResourceHashes([JSON.parse(cell) as JsonValue])) linkedContent.add(hash)
+                      } catch { /* plain text, not JSON */ }
+                    }
+                  }
+                }
+              }
               return ctx.newString(JSON.stringify(res))
             })
             bindFn('sqlValidateExpr', (idH, tableH, opH, exprH) => {

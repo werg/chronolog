@@ -600,7 +600,7 @@ export function connectLogService(
 
 /** The WebSocket subprotocol of a log service's pushed signal stream (`<base>/signals`). */
 export const LOG_SIGNAL_PROTOCOL = 'chronolog-log-signals.v1'
-export { LOG_OWNER_PROTOCOL, connectLogApplication, serveLogApplication, type LogOwnerAccess, type LogOwnerPort, type RemoteLogApplication, type RemoteLogOperation } from './log-owner.js'
+export { LOG_OWNER_PROTOCOL, connectLogApplication, serveLogApplication, type LogOwnerAccess, type LogOwnerPort, type RemoteLogApplication, type RemoteLogBranch, type RemoteLogOperation } from './log-owner.js'
 // What a page's Worker or a native owner needs to open a log application session
 export { QuickJsSandbox, seedStandardModules } from '@chronolog/materializer'
 export { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'

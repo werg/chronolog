@@ -3,6 +3,7 @@ import { MemoryBytesStore, casRef, putBlobDag, putPackageDag } from '@chronolog/
 import { WASI_PROCESS_DESCRIPTOR_FORMAT, WASI_PROCESS_PROFILE, putWasiProcessDescriptor } from '@chronolog/materializer'
 import { buildInvocationWasiProcWasm } from '../../materializer/src/wasi-process-test-fixture.js'
 import { LogApplicationSession } from './log-application.js'
+import { connectLogApplication, serveLogApplication } from './log-owner.js'
 import { admitPrincipal, createLog, createLogIdentity, LogService } from './log-session.js'
 
 const COUNTER_MODULE = `
@@ -228,4 +229,32 @@ describe('LogApplicationSession.branch', () => {
     expect((await promoted[0]!.finalized()).outcome).toBe('accepted')
     expect(await alice.query('counter', null)).toBe(10)
   }, 30_000)
+
+  it('forwards local branches over MessageChannel via serveLogApplication / connectLogApplication', async context => {
+    const { app } = await setupCounter(context)
+    const ch = new MessageChannel()
+    const stop = serveLogApplication(app, ch.port1, { access: 'write' })
+    context.onTestFinished(() => {
+      stop()
+      ch.port1.close()
+      ch.port2.close()
+    })
+    const client = await connectLogApplication(ch.port2)
+    context.onTestFinished(() => client.close())
+
+    const branch = await client.branch({ domain: 'app' })
+    context.onTestFinished(() => branch.close())
+    expect(branch.shared).toBe(false)
+    expect((await branch.write('counter', 'add', { delta: 4, tag: 'remote-1' })).accepted).toBe(true)
+    expect(branch.pending).toHaveLength(1)
+    expect(await branch.query('counter', null)).toBe(4)
+    expect(client.topic('counter')).toBeNull()
+
+    const ops = await branch.publish()
+    expect(ops).toHaveLength(1)
+    await client.sync()
+    expect((await ops[0]!.finalized()).outcome).toBe('accepted')
+    expect(await client.query('counter', null)).toBe(4)
+    expect(branch.pending).toHaveLength(0)
+  })
 })

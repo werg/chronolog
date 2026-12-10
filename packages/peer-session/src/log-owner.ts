@@ -29,7 +29,14 @@ import type {
   LogSubmission,
 } from './log-application.js'
 import type { LogSqlBranch, LogSqlMergeGuard, SqlStatement } from './log-sql-branch.js'
-import type { LogHistoryExport, LogHistoryRequest } from './log-session.js'
+import type {
+  LogBranch,
+  LogBranchEntry,
+  LogBranchOptions,
+  LogBranchRebaseResult,
+  LogBranchSubmitResult,
+} from './log-branch.js'
+import type { DomainLogGenesis, LogHistoryExport, LogHistoryRequest } from './log-session.js'
 import type { JsonValue } from '@chronolog/protocol'
 
 /** The part of a `MessagePort` (or Worker, or worker scope) the protocol needs. */
@@ -105,8 +112,9 @@ const READ_METHODS = new Set([
   'content.get', 'content.has', 'content.isPinned', 'sync', 'signals.send', 'signals.subscribe', 'signals.unsubscribe',
   'releases', 'routes', 'history', 'exportHistory', 'simulate',
   'sqlBranch.open', 'sqlBranch.exec', 'sqlBranch.query', 'sqlBranch.diff', 'sqlBranch.toProposal', 'sqlBranch.close',
+  'branch.open', 'branch.submit', 'branch.query', 'branch.topicState', 'branch.simulate', 'branch.rebase', 'branch.close',
 ])
-const WRITE_METHODS = new Set([...READ_METHODS, 'submit', 'operation.retry', 'content.put', 'content.pin', 'content.unpin', 'setOnline', 'join', 'setDisplayName', 'sqlBranch.merge'])
+const WRITE_METHODS = new Set([...READ_METHODS, 'submit', 'operation.retry', 'content.put', 'content.pin', 'content.unpin', 'setOnline', 'join', 'setDisplayName', 'sqlBranch.merge', 'branch.join', 'branch.publish'])
 
 function topicsOf(session: LogApplicationSession, names?: readonly string[]): Record<string, unknown> {
   const out: Record<string, unknown> = {}
@@ -161,6 +169,21 @@ export function serveLogApplication(
     if (found === undefined) throw Object.assign(new Error('SQL_BRANCH_CLOSED'), { code: 'SQL_BRANCH_CLOSED' })
     return found
   }
+  const logBranches = new Map<number, LogBranch>()
+  let nextLogBranchId = 1
+  const logBranch = (id: number) => {
+    const found = logBranches.get(id)
+    if (found === undefined) throw Object.assign(new Error('LOG_BRANCH_CLOSED'), { code: 'LOG_BRANCH_CLOSED' })
+    return found
+  }
+  const wireLogBranch = (id: number, opened: LogBranch) => ({
+    id,
+    domain: opened.domain,
+    shared: opened.shared,
+    ...(opened.genesis !== undefined ? { genesis: opened.genesis } : {}),
+    ...(opened.logId !== undefined ? { logId: opened.logId } : {}),
+    pending: opened.pending,
+  })
   const op = async (operationId: string) => {
     const found = await session.operations.get(operationId)
     if (found === null) throw Object.assign(new Error('LOG_OPERATION_UNKNOWN'), { code: 'LOG_OPERATION_UNKNOWN' })
@@ -240,6 +263,45 @@ export function serveLogApplication(
     'sqlBranch.close': (id: number) => {
       branches.get(id)?.close()
       branches.delete(id)
+      return true
+    },
+    'branch.open': async (branchOptions?: Omit<LogBranchOptions, 'onRebase'>) => {
+      if (branchOptions?.shared === true && access === 'read') {
+        throw Object.assign(new Error('LOG_OWNER_METHOD_REFUSED'), { code: 'LOG_OWNER_METHOD_REFUSED' })
+      }
+      const opened = await session.branch(branchOptions ?? {})
+      const id = nextLogBranchId++
+      logBranches.set(id, opened)
+      return wireLogBranch(id, opened)
+    },
+    'branch.join': async (genesis: DomainLogGenesis) => {
+      const opened = await session.joinBranch(genesis)
+      const id = nextLogBranchId++
+      logBranches.set(id, opened)
+      return wireLogBranch(id, opened)
+    },
+    'branch.submit': async (id: number, submission: Parameters<LogBranch['submit']>[0]) => {
+      const b = logBranch(id)
+      const result = await b.submit(submission)
+      return { result, pending: b.pending }
+    },
+    'branch.query': (id: number, topic: string, input: unknown) => logBranch(id).query(topic, input),
+    'branch.topicState': (id: number, topic: string) => logBranch(id).topicState(topic),
+    'branch.simulate': (id: number, submission: Parameters<LogBranch['simulate']>[0]) => logBranch(id).simulate(submission),
+    'branch.rebase': async (id: number) => {
+      const b = logBranch(id)
+      const result = await b.rebase()
+      return { result, pending: b.pending }
+    },
+    'branch.publish': async (id: number, publishOptions?: Parameters<LogBranch['publish']>[0]) => {
+      const b = logBranch(id)
+      const ops = await b.publish(publishOptions)
+      return { ops: ops.map(o => wire(o)!), pending: b.pending }
+    },
+    'branch.close': async (id: number) => {
+      const b = logBranches.get(id)
+      logBranches.delete(id)
+      await b?.close()
       return true
     },
     submit: async (submission: LogSubmission) => wire(await session.submit(submission)),
@@ -336,6 +398,8 @@ export function serveLogApplication(
     openViews.clear()
     for (const b of branches.values()) b.close()
     branches.clear()
+    for (const b of logBranches.values()) void b.close()
+    logBranches.clear()
   }
 }
 
@@ -348,6 +412,23 @@ export interface RemoteLogOperation {
   materialized(): Promise<LogMaterialized>
   retained(): Promise<readonly never[]>
   finalized(): Promise<LogMaterialized>
+}
+
+/** A live branch served by the owner over a message port. */
+export interface RemoteLogBranch {
+  readonly domain: string
+  readonly shared: boolean
+  readonly genesis?: DomainLogGenesis
+  readonly logId?: string
+  readonly pending: readonly LogBranchEntry[]
+  submit(submission: Pick<LogSubmission, 'updates' | 'authorTimeMs' | 'assumes' | 'attest'>): Promise<LogBranchSubmitResult>
+  write(topic: string, command: string, input: unknown, options?: { readonly attest?: boolean; readonly authorTimeMs?: number }): Promise<LogBranchSubmitResult>
+  query<T = unknown>(topic: string, input?: unknown): Promise<T>
+  topicState<T = unknown>(topic: string): Promise<T | undefined>
+  simulate(submission: Pick<LogSubmission, 'updates' | 'authorTimeMs' | 'assumes'>): Promise<LogSimulation>
+  rebase(): Promise<LogBranchRebaseResult>
+  publish(options?: { readonly indices?: readonly number[]; readonly attest?: boolean }): Promise<readonly RemoteLogOperation[]>
+  close(): Promise<void>
 }
 
 /** The client of a served session: the session's application API. */
@@ -400,6 +481,10 @@ export interface RemoteLogApplication {
   bindTopic(params: Parameters<LogApplicationSession['bindTopic']>[0]): Promise<void>
   /** A SQL branch the owner holds (`LogApplicationSession.forkSql`); `exec` keeps `root` and `statements` current. */
   forkSql(topic: string): Promise<LogSqlBranch<RemoteLogOperation>>
+  /** A live branch the owner holds (`LogApplicationSession.branch`): local in-memory or shared child log. */
+  branch(options?: Omit<LogBranchOptions, 'onRebase'>): Promise<RemoteLogBranch>
+  /** Join a shared branch started by another peer (`LogApplicationSession.joinBranch`). */
+  joinBranch(genesis: DomainLogGenesis): Promise<RemoteLogBranch>
   readonly content: {
     put(bytes: Uint8Array, options?: ContentPutOptions): Promise<BlobReference>
     get(target: BlobReference | string, options?: ContentGetOptions): Promise<Uint8Array | null>
@@ -544,6 +629,62 @@ export async function connectLogApplication(port: LogOwnerPort, options: { reado
     }
   }
   const query = <T>(topic: string, input: unknown = null) => call<T>('query', topic, input)
+
+  type OpenedRemoteBranch = {
+    id: number
+    domain: string
+    shared: boolean
+    genesis?: DomainLogGenesis
+    logId?: string
+    pending: readonly LogBranchEntry[]
+  }
+  const wrapRemoteBranch = (opened: OpenedRemoteBranch): RemoteLogBranch => {
+    let pendingEntries = opened.pending
+    let closed = false
+    const live = <T>(method: string, ...args: unknown[]) =>
+      closed ? Promise.reject(Object.assign(new Error('LOG_BRANCH_CLOSED'), { code: 'LOG_BRANCH_CLOSED' })) : call<T>(method, opened.id, ...args)
+    return {
+      domain: opened.domain,
+      shared: opened.shared,
+      ...(opened.genesis !== undefined ? { genesis: opened.genesis } : {}),
+      ...(opened.logId !== undefined ? { logId: opened.logId } : {}),
+      get pending() {
+        return pendingEntries
+      },
+      submit: async submission => {
+        const after = await live<{ result: LogBranchSubmitResult; pending: readonly LogBranchEntry[] }>('branch.submit', submission)
+        pendingEntries = after.pending
+        return after.result
+      },
+      write: async (topic, command, input, writeOptions) => {
+        const after = await live<{ result: LogBranchSubmitResult; pending: readonly LogBranchEntry[] }>('branch.submit', {
+          updates: [{ topic, command, input }],
+          ...(writeOptions?.attest !== undefined ? { attest: writeOptions.attest } : {}),
+          ...(writeOptions?.authorTimeMs !== undefined ? { authorTimeMs: writeOptions.authorTimeMs } : {}),
+        })
+        pendingEntries = after.pending
+        return after.result
+      },
+      query: <T>(topic: string, input: unknown = null) => live<T>('branch.query', topic, input),
+      topicState: <T>(topic: string) => live<T | undefined>('branch.topicState', topic),
+      simulate: submission => live<LogSimulation>('branch.simulate', submission),
+      rebase: async () => {
+        const after = await live<{ result: LogBranchRebaseResult; pending: readonly LogBranchEntry[] }>('branch.rebase')
+        pendingEntries = after.pending
+        return after.result
+      },
+      publish: async publishOptions => {
+        const after = await live<{ ops: readonly WireOperation[]; pending: readonly LogBranchEntry[] }>('branch.publish', publishOptions ?? {})
+        pendingEntries = after.pending
+        return after.ops.map(o => operation(o)!)
+      },
+      close: async () => {
+        if (closed) return
+        closed = true
+        await call('branch.close', opened.id).catch(() => {})
+      },
+    }
+  }
 
   const client: RemoteLogApplication = {
     logId: first.logId,
@@ -705,6 +846,12 @@ export async function connectLogApplication(port: LogOwnerPort, options: { reado
           void call('sqlBranch.close', opened.id).catch(() => {})
         },
       }
+    },
+    async branch(branchOptions) {
+      return wrapRemoteBranch(await call<OpenedRemoteBranch>('branch.open', branchOptions ?? {}))
+    },
+    async joinBranch(genesis) {
+      return wrapRemoteBranch(await call<OpenedRemoteBranch>('branch.join', genesis))
     },
     content: {
       // An AbortSignal cannot cross the port: it is honored here, and the call goes without it
