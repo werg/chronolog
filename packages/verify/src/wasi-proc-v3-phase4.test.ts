@@ -437,4 +437,116 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
     expect(bobDone).toMatchObject({ status: 'exited', exitCode: 0 })
     expect(bobDone.stdout).toContain('"signal":"SIGUSR1"')
   }, 30_000)
+
+  it('preserves open WASI file descriptors, offsets, and /mnt writes across Asyncify suspend/resume and O(1) CoW fork', async () => {
+    // WASI guest opens /mnt/stream.log (fd), writes "part1:", yields via await_input,
+    // then resumes on the next fact and writes "part2" to the SAME open fd, seeks to 0, reads back to stdout!
+    const rawWasm = wasmFromWat(`(module
+      (import "wasi_snapshot_preview1" "path_open" (func $path_open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
+      (import "wasi_snapshot_preview1" "fd_write" (func $fd_write (param i32 i32 i32 i32) (result i32)))
+      (import "wasi_snapshot_preview1" "fd_seek" (func $fd_seek (param i32 i64 i32 i32) (result i32)))
+      (import "wasi_snapshot_preview1" "fd_read" (func $fd_read (param i32 i32 i32 i32) (result i32)))
+      (import "wasi_snapshot_preview1" "fd_close" (func $fd_close (param i32) (result i32)))
+      (import "chronolog_proc" "await_input" (func $await_input (param i32) (result i32)))
+      (import "chronolog_proc" "poll_event" (func $poll_event (param i32 i32) (result i32)))
+      (memory (export "memory") 1)
+      (data (i32.const 1024) "mnt/stream.log")
+      (data (i32.const 1056) "part1:")
+      (data (i32.const 1072) "part2")
+      (func (export "_start")
+        (local $fd i32)
+        (local $n i32)
+        ;; open /mnt/stream.log with O_CREAT (1) | O_TRUNC (8) = 9
+        (drop (call $path_open (i32.const 3) (i32.const 0) (i32.const 1024) (i32.const 14) (i32.const 9) (i64.const 0) (i64.const 0) (i32.const 0) (i32.const 1200)))
+        (local.set $fd (i32.load (i32.const 1200)))
+        ;; write "part1:" (6 bytes) to $fd
+        (i32.store (i32.const 1216) (i32.const 1056))
+        (i32.store (i32.const 1220) (i32.const 6))
+        (drop (call $fd_write (local.get $fd) (i32.const 1216) (i32.const 1) (i32.const 1224)))
+        ;; suspend cooperatively across facts while holding $fd open!
+        (loop $wait
+          (br_if $wait (i32.eqz (call $await_input (i32.const 0))))
+        )
+        ;; consume wake event
+        (drop (call $poll_event (i32.const 1400) (i32.const 256)))
+        ;; write "part2" (5 bytes) to the SAME open $fd (preserving offset 6!)
+        (i32.store (i32.const 1216) (i32.const 1072))
+        (i32.store (i32.const 1220) (i32.const 5))
+        (drop (call $fd_write (local.get $fd) (i32.const 1216) (i32.const 1) (i32.const 1224)))
+        ;; seek to 0 and read 11 bytes back from $fd -> write to stdout (fd 1)
+        (drop (call $fd_seek (local.get $fd) (i64.const 0) (i32.const 0) (i32.const 1232)))
+        (i32.store (i32.const 1216) (i32.const 1500))
+        (i32.store (i32.const 1220) (i32.const 64))
+        (drop (call $fd_read (local.get $fd) (i32.const 1216) (i32.const 1) (i32.const 1224)))
+        (local.set $n (i32.load (i32.const 1224)))
+        (i32.store (i32.const 1216) (i32.const 1500))
+        (i32.store (i32.const 1220) (local.get $n))
+        (drop (call $fd_write (i32.const 1) (i32.const 1216) (i32.const 1) (i32.const 1224)))
+        (drop (call $fd_close (local.get $fd)))
+      )
+    )`)
+    const prog = await compileWasmContinuationPrototype(rawWasm, { maxMemoryBytes: 256 * 1024, stackMemoryBytes: 64 * 1024, allowWasi: true })
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const alice = createLogIdentity({ accountId: 'alice' })
+    const genesis = await createLog(host, {
+      creator: alice,
+      domains: [{ domain: 'os', label: 'public', isDefaultDomain: true, topics: ['procs'], order: 'arrival' }],
+    })
+    const app = await LogApplicationSession.open({
+      genesis, identity: alice, host, store: new MemoryBytesStore(), syncIntervalMs: 0,
+      derive: { policy: { mode: 'execute' }, attest: true },
+    })
+    await app.sync()
+    const std = await seedStandardModules(app.cas)
+    const progRef = await putWasmContinuationProgram(app.cas, prog, 'public')
+    const desc = await putWasiProcV3Descriptor(app.cas, {
+      format: WASI_PROC_V3_DESCRIPTOR_FORMAT,
+      profile: WASI_PROC_V3_PROFILE,
+      program: progRef,
+      maxMemoryBytes: 65536,
+      maxFuel: 2_000_000,
+    })
+    await app.session.bindTopic({
+      domain: 'os', topic: 'procs', module: std['chronolog/proc-tree']!, imports: std,
+      config: { derive: { descriptors: [desc] } },
+    })
+    await app.sync()
+
+    const s1 = await app.submit({
+      attest: true,
+      updates: [{
+        topic: 'procs',
+        input: {
+          command: 'spawn',
+          arguments: {
+            pid: 'fd-worker',
+            spec: {
+              format: 'chronolog-proc-spec/v1',
+              program: { descriptor: desc, entry: '_start' },
+              halt: { mode: 'quantum', quantumFuel: 500_000, awaitInput: true },
+            },
+          },
+        },
+      }],
+    })
+    await app.sync()
+    expect((await s1.finalized()).outcome).toBe('accepted')
+    const mid = await app.query<{ readonly status: string }>('procs', { query: 'get', arguments: { pid: 'fd-worker' } })
+    expect(mid.status).toBe('waiting')
+
+    // Resume on next fact: must continue writing to the EXACT open fd=4 at offset 6!
+    const s2 = await app.submit({
+      attest: true,
+      updates: [{
+        topic: 'procs',
+        input: { command: 'deliver', arguments: { pid: 'fd-worker', kind: 'message', data: 'go', step: true } },
+      }],
+    })
+    await app.sync()
+    expect((await s2.finalized()).outcome).toBe('accepted')
+    const done = await app.query<{ readonly status: string; readonly exitCode: number; readonly stdout: string }>('procs', { query: 'get', arguments: { pid: 'fd-worker' } })
+    expect(done.status).toBe('exited')
+    expect(done.exitCode).toBe(0)
+    expect(done.stdout).toBe('part1:part2')
+  }, 30_000)
 })

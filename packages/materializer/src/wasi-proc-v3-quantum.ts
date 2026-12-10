@@ -78,6 +78,16 @@ export interface ProcInboxDelivery {
   readonly timestampMs?: number
 }
 
+interface StoredOpenFd {
+  readonly fd: number
+  readonly path: string
+  readonly offset: number
+  readonly writable: boolean
+  readonly append: boolean
+  readonly dirty: boolean
+  readonly dataBase64: string
+}
+
 interface StoredWasiHostState {
   readonly args: readonly string[]
   readonly env: Readonly<Record<string, string>>
@@ -90,6 +100,8 @@ interface StoredWasiHostState {
   readonly inbox: readonly ProcInboxDelivery[]
   readonly overlayFiles: Readonly<Record<string, string>> // vfs path -> base64
   readonly deletedPaths: readonly string[]
+  readonly openFds?: readonly StoredOpenFd[]
+  readonly nextFd?: number
 }
 
 interface StoredMerkleCheckpoint {
@@ -343,6 +355,25 @@ function buildQuantumWasiHost(init: {
     [3, { kind: 'preopen', path: '/', data: new Uint8Array(0), offset: 0, writable: true, append: false, dirty: false }],
   ])
   let nextFd = 4
+  if (init.state.openFds !== undefined) {
+    for (const saved of init.state.openFds) {
+      if (saved.fd > 3) {
+        fds.set(saved.fd, {
+          kind: 'file',
+          path: saved.path,
+          data: base64ToBytes(saved.dataBase64),
+          offset: saved.offset,
+          writable: saved.writable,
+          append: saved.append,
+          dirty: saved.dirty,
+        })
+        if (saved.fd >= nextFd) nextFd = saved.fd + 1
+      }
+    }
+  }
+  if (typeof init.state.nextFd === 'number' && Number.isSafeInteger(init.state.nextFd) && init.state.nextFd > nextFd) {
+    nextFd = init.state.nextFd
+  }
 
   const envList = Object.entries({ PWD: init.state.cwd, ...init.state.env })
     .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
@@ -544,6 +575,27 @@ function buildQuantumWasiHost(init: {
       dv().setBigUint64(outPtr >>> 0, BigInt(next), true)
       return 0
     },
+    fd_tell: (fd: number, outPtr: number) => {
+      const entry = fds.get(fd)
+      if (entry === undefined || entry.kind !== 'file') return 8
+      dv().setBigUint64(outPtr >>> 0, BigInt(entry.offset), true)
+      return 0
+    },
+    fd_filestat_get: (fd: number, outPtr: number) => {
+      const p = outPtr >>> 0
+      const view = dv()
+      u8().fill(0, p, p + 64)
+      if (fd <= 2) {
+        view.setUint8(p + 16, 2)
+        return 0
+      }
+      const entry = fds.get(fd)
+      if (entry === undefined) return 8
+      view.setUint8(p + 16, entry.kind === 'preopen' ? 3 : 4)
+      view.setBigUint64(p + 24, 1n, true)
+      view.setBigUint64(p + 32, BigInt(entry.data.byteLength), true)
+      return 0
+    },
     path_open: (dirFd: number, _dirFlags: number, pathPtr: number, pathLen: number, oflags: number, _rb: bigint, _ri: bigint, fdflags: number, outFdPtr: number) => {
       const full = resolveRel(dirFd, pathPtr, pathLen)
       if (full === null) return 28
@@ -626,6 +678,18 @@ function buildQuantumWasiHost(init: {
       for (const [k, v] of [...overlay.entries()].sort(([a], [b]) => (a < b ? -1 : 1))) {
         overlayFiles[k] = bytesToBase64(v)
       }
+      const openFds: StoredOpenFd[] = [...fds.entries()]
+        .filter(([fd, entry]) => fd > 3 && entry.kind === 'file')
+        .sort(([a], [b]) => a - b)
+        .map(([fd, entry]) => ({
+          fd,
+          path: entry.path,
+          offset: entry.offset,
+          writable: entry.writable,
+          append: entry.append,
+          dirty: entry.dirty,
+          dataBase64: bytesToBase64(entry.data),
+        }))
       return {
         args: init.state.args,
         env: init.state.env,
@@ -638,6 +702,7 @@ function buildQuantumWasiHost(init: {
         inbox: [...inbox],
         overlayFiles,
         deletedPaths: [...deleted].sort(),
+        ...(openFds.length > 0 ? { openFds, nextFd } : {}),
       }
     },
     stagedCommands: () => {

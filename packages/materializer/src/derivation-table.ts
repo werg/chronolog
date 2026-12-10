@@ -608,6 +608,10 @@ export class DerivationTable implements DeriveHost {
         ...(binding.config !== undefined ? { config: binding.config } : {}),
         cas: this.#options.cas,
         casPartition: partition,
+        derive: {
+          answer: () => ({ error: 'derive:read_only' }),
+          resolve: async () => {},
+        },
         readOnly: true,
         maxMemoryBytes: 128 * 1024 * 1024,
         maxFuel,
