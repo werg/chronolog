@@ -284,4 +284,28 @@ describe('application submissions with same-fact derivation claims', () => {
     // Bob took the claim without fetching or executing the derivation's program binary
     expect(await bob.cas.get(programHash, 'public')).toBeNull()
   }, 30_000)
+
+  it('supports wildcard trustedSigners: "*" in trust mode (submitter-attested pages)', async context => {
+    const { app, genesis, host, descriptor, programHash } = await setup(context)
+    const first = await app.submit({ operationId: 'attested-wildcard', updates: updates('hello wildcard'), attest: true })
+    await app.sync()
+    expect((await first.finalized()).outcome).toBe('accepted')
+    const expected = await app.query('process', null)
+
+    const reader = await LogApplicationSession.open({
+      genesis,
+      identity: createLogIdentity(),
+      host,
+      store: new MemoryBytesStore(),
+      syncIntervalMs: 0,
+      prefetch: false,
+      derive: { policy: { mode: 'trust', trustedSigners: '*', threshold: 1 }, attest: true },
+    })
+    context.onTestFinished(() => reader.close())
+    await reader.session.fetchContent([descriptor.slice('cas:sha256-'.length)], undefined, { links: false })
+    await reader.sync()
+    expect(reader.session.interruptedFolds.size).toBe(0)
+    expect(await reader.query('process', null)).toEqual(expected)
+    expect(await reader.cas.get(programHash, 'public')).toBeNull()
+  }, 30_000)
 })

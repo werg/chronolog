@@ -45,7 +45,7 @@ import { MissingDependencyError } from './sandbox-errors.js'
  */
 export type DerivePolicy =
   | { readonly mode: 'execute' }
-  | { readonly mode: 'trust' | 'claims-only'; readonly trustedSigners: ReadonlySet<string>; readonly threshold: number }
+  | { readonly mode: 'trust' | 'claims-only'; readonly trustedSigners: ReadonlySet<string> | '*'; readonly threshold: number }
 
 type ClaimPolicy = Extract<DerivePolicy, { mode: 'trust' | 'claims-only' }>
 
@@ -197,7 +197,7 @@ export class DerivationTable implements DeriveHost {
     this.#linuxStepRunners = Object.freeze({ ...options.linuxStepRunners })
     // Capture consent before the first asynchronous read, including the policy and grants.
     const policy = options.policy.mode === 'execute' ? { mode: 'execute' as const } :
-      { ...options.policy, trustedSigners: new Set(options.policy.trustedSigners) }
+      { ...options.policy, trustedSigners: options.policy.trustedSigners === '*' ? '*' as const : new Set(options.policy.trustedSigners) }
     const { continuationRunners, ...rest } = options
     const limit = rest.maxContinuationReplaySteps
     if (limit !== undefined && (!Number.isSafeInteger(limit) || limit < 0 || limit >= MAX_CONTINUATION_STEPS_PER_CALL)) {
@@ -448,7 +448,7 @@ export class DerivationTable implements DeriveHost {
     // (read set, output) -> signers, from trusted signers that do not equivocate
     const bySigner = new Map<string, Map<string, Set<string>>>() // signer -> readsRoot -> outputs
     for (const c of this.#options.claims?.(keys.drvHash) ?? []) {
-      if ((c.runtime ?? MACHINE_PROFILE) !== d.profile || !policy.trustedSigners.has(c.signerHex) || c.readsRoot === null) continue
+      if ((c.runtime ?? MACHINE_PROFILE) !== d.profile || (policy.trustedSigners !== '*' && !policy.trustedSigners.has(c.signerHex)) || c.readsRoot === null) continue
       let runs = bySigner.get(c.signerHex)
       if (runs === undefined) bySigner.set(c.signerHex, runs = new Map<string, Set<string>>())
       let outs = runs.get(c.readsRoot)
