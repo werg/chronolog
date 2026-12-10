@@ -25,10 +25,12 @@ function normalizeProc(state) {
       checkpointRoot: null,
       ramRoot: null,
       outputRoot: null,
+      resultValue: null,
       exitCode: null,
       lastSignal: null,
       monotonicTime: true,
       lastTimeMs: 0,
+      nextDeadlineMs: null,
       pendingContinuation: null,
       consumedSteps: {},
       children: [],
@@ -107,6 +109,7 @@ export const procComponent = {
       cur.label = typeof input.label === 'string' ? input.label : null;
       cur.vmgenid = sha256('vmgenid:' + cur.pid + ':' + cur.branchId + ':' + String(cur.incarnation) + ':' + tx.opId);
       cur.lastTimeMs = nowMs;
+      cur.nextDeadlineMs = null;
       cur.step = 1;
       cur.stateRoot = computeProcStateRoot(cur);
       return {
@@ -279,6 +282,18 @@ export const procComponent = {
     if (qKind === 'continuation') {
       return cur.pendingContinuation;
     }
+    if (qKind === 'describe') {
+      return {
+        format: 'chronolog-tool/v1',
+        kind: 'wasm-proc',
+        profile: cur.profileId ?? 'wasi-proc-v3',
+        status: cur.status,
+        pid: cur.pid,
+        supportsBranchPreview: true,
+        supportsContinuations: true,
+        supportsCowFork: true,
+      };
+    }
     return cur;
   },
 
@@ -297,6 +312,7 @@ export const procComponent = {
       queries: [
         { name: 'status', description: 'Read current process lifecycle state & roots', input: anyObj },
         { name: 'continuation', description: 'Read pending durable continuation fence if yielded', input: anyObj },
+        { name: 'describe', description: 'Unified chronolog-tool/v1 process contract descriptor', input: anyObj },
       ],
     };
   },

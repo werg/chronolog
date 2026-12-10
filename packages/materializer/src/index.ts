@@ -19,6 +19,7 @@ export {
   type WasiProcessDescriptor, type WasiProcessDerivationOutput,
 } from './wasi-process-derivation.js'
 export * from './wasi-proc-v3.js'
+export * from './wasi-proc-v3-quantum.js'
 export { WasiProcessRejectedError, WasiProcessInputMissingError } from './wasi-process-errors.js'
 export * from './derive-bridge.js'
 export * from './derivation-table.js'

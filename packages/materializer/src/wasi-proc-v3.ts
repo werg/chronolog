@@ -18,6 +18,7 @@ import {
   type MerklePageSize,
 } from '@chronolog/records'
 import { MissingDependencyError } from './sandbox-errors.js'
+import { executeWasiProcV3Quantum } from './wasi-proc-v3-quantum.js'
 import {
   FuelExhaustedError,
   FuelMeter,
@@ -1534,6 +1535,17 @@ export async function executeWasiProcV3(options: ExecuteWasiProcV3Options): Prom
 
   if (!isRecord(inputs)) {
     return { output: { rejected: 'wasi:invalid_input' }, reads: { entries: {}, dirs: {}, log: [], pure: false } }
+  }
+  if (isRecord(inputs.quantum)) {
+    const qRes = await executeWasiProcV3Quantum({
+      cas,
+      programRef: descriptor.program,
+      descriptorMaxFuel: descriptor.maxFuel,
+      quantum: inputs.quantum,
+      partition,
+    })
+    if (drvHash !== undefined && qRes.reads.pure) storePureWasiProcV3Memo(drvHash, qRes)
+    return qRes
   }
   const args = Array.isArray(inputs.args) ? inputs.args.map(String) : []
   const env: Record<string, string> = isRecord(inputs.env)

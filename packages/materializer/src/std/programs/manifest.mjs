@@ -38,6 +38,7 @@ export const STANDARD_PROGRAMS = [
   { name: 'chronolog/fs', file: 'fs.mjs', builtins: [] },
   { name: 'chronolog/vfs', file: 'vfs.mjs', builtins: ['chronolog:pages', 'chronolog:prolly', 'chronolog:crypto'] },
   { name: 'chronolog/proc', file: 'proc.mjs', builtins: ['chronolog:crypto'] },
+  { name: 'chronolog/proc-quantum', file: 'proc-quantum.mjs', builtins: ['chronolog:crypto', 'chronolog:derive'] },
   { name: 'chronolog/source', file: 'source.mjs', builtins: ['chronolog:sqlite'] },
   { name: 'chronolog/mounts', file: 'mounts.mjs', builtins: ['chronolog:crypto'] },
   { name: 'chronolog/observations', file: 'observations.mjs', builtins: [] },

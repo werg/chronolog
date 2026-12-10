@@ -563,3 +563,9 @@ declare module 'chronolog/proc' {
   export const procComponent: BuiltReducer
   export default procComponent
 }
+
+declare module 'chronolog/proc-quantum' {
+  import type { BuiltReducer } from 'chronolog/reducer'
+  export const procQuantumComponent: BuiltReducer
+  export default procQuantumComponent
+}
