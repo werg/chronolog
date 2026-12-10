@@ -293,4 +293,33 @@ describe('guest writes: writing to a public log without joining it', () => {
     await branch.close()
     await Promise.all([guest.close(), owned.close()])
   }, 60_000)
+
+  it('signed-in guest writers can upload public CAS content (derivation outputs/files) while unauthenticated or banned guests are rejected', async () => {
+    const { host, owned, genesis } = await guestbookPage()
+    await owned.setGuestWrites({ who: 'signed-in', topics: ['book'] })
+    const visitorId = createLogIdentity()
+    const guest = await LogApplicationSession.open({ genesis, identity: visitorId, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+    await guest.sync()
+
+    const payload = new TextEncoder().encode('guest-public-cas-node')
+    const hash = await guest.cas.put(payload, [], 'public')
+    // Without a guest credential, putContent is refused on a signed-in-only log
+    await expect(guest.session.publishContent([hash])).rejects.toThrow(/CONTENT_UNAUTHORIZED:REQUEST_UNAUTHORIZED:write/u)
+
+    // With a valid signed-in guest credential, putContent succeeds and another device can fetch it
+    const att = host.issueJoinAttestation(genesis.logId, { deviceHex: visitorId.publicKeyHex, accountId: 'acct:cas-guest', issuedAtMs: Date.now() })
+    guest.writeAsGuest({ accountId: 'acct:cas-guest', attestation: att })
+    expect(await guest.session.publishContent([hash])).toBe(1)
+    await owned.session.fetchContent([hash])
+    expect(await owned.cas.get(hash, 'public')).not.toBeNull()
+
+    // Once banned, the guest can no longer upload public CAS content
+    await owned.ban(accountBanSubject('acct:cas-guest'))
+    await guest.sync()
+    const payload2 = new TextEncoder().encode('banned-guest-cas-node')
+    const hash2 = await guest.cas.put(payload2, [], 'public')
+    await expect(guest.session.publishContent([hash2])).rejects.toThrow(/CONTENT_UNAUTHORIZED:REQUEST_UNAUTHORIZED:write/u)
+
+    await Promise.all([guest.close(), owned.close()])
+  }, 60_000)
 })

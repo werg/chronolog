@@ -132,6 +132,7 @@ import {
   type AuthorityRegistersRecord,
   isBindConfig,
   guestStanding,
+  guestContentStanding,
   guestLimitsOf,
   historyRetentionOf,
   credentialOf,
@@ -4759,13 +4760,22 @@ export class LogService {
    * content never comes here in plaintext; it travels sealed.
    */
   putContent(
-    request: SignedHostRequest<{ readonly nodes: readonly TransferredCasNode[]; readonly roots: readonly string[] }>,
+    request: SignedHostRequest<{
+      readonly nodes: readonly TransferredCasNode[]
+      readonly roots: readonly string[]
+      readonly credential?: { readonly accountId: string } & JoinAttestation
+    }>,
   ): Promise<{ readonly stored: number }> {
     return this.#run(async () => {
       const log = await this.#getLog(request.logId)
-      const checked = await this.#checkRequest(log, request, 'put_content', 'write')
+      const checked = await this.#checkRequest(log, request, 'put_content', null)
       if (!checked.ok) throw new Error(`CONTENT_UNAUTHORIZED:${checked.reason}`)
       const body: unknown = request.body
+      const rawCredential: unknown = body !== null && typeof body === 'object' ? (body as Record<string, unknown>)['credential'] : undefined
+      if (!authorityAllows(log.authorityEval, checked.signerHex, 'write', log.genesis.logId)) {
+        const guest = guestContentStanding(authorityGenesisOf(log.genesis, log.chain), log.authority, checked.signerHex, rawCredential, this.#tick(log))
+        if (guest === undefined) throw new Error('CONTENT_UNAUTHORIZED:REQUEST_UNAUTHORIZED:write')
+      }
       const rawNodes: unknown = body !== null && typeof body === 'object' ? (body as Record<string, unknown>)['nodes'] : undefined
       const rawRoots: unknown = body !== null && typeof body === 'object' ? (body as Record<string, unknown>)['roots'] : undefined
       if (!Array.isArray(rawNodes) || !Array.isArray(rawRoots) || rawRoots.length > 4096) throw new Error('CONTENT_INVALID')
@@ -8015,9 +8025,16 @@ export class LogSession {
     let batch: TransferredCasNode[] = []
     let bytes = 0, plainBytes = 0
     let sent = 0
+    const guestCred = !this.#authorityAllowsMe('write') && this.#guestCredential !== null
+      ? { accountId: this.#guestCredential.accountId, ...this.#guestCredential.attestation }
+      : undefined
     const flush = async (last: boolean) => {
       if (batch.length === 0 && !last) return
-      await this.#withHostClock(() => this.host!.putContent(this.#request('put_content', this.logId, { nodes: batch, roots: last ? [...roots] : [] })))
+      await this.#withHostClock(() => this.host!.putContent(this.#request('put_content', this.logId, {
+        nodes: batch,
+        roots: last ? [...roots] : [],
+        ...(guestCred !== undefined ? { credential: guestCred } : {}),
+      })))
       sent += batch.length
       batch = []
       bytes = 0; plainBytes = 0

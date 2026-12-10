@@ -321,6 +321,45 @@ export function guestStanding(
   return g.who === 'anyone' ? { account: null } : undefined
 }
 
+/**
+ * Whether `authorHex` may upload public CAS content (`putContent`) as a guest under `regs`
+ * (`guest_writes`) at authority time `timeMs`: returns the verified account (`null` for `anyone`)
+ * or `undefined` when not permitted.
+ */
+export function guestContentStanding(
+  genesis: Pick<AuthorityGenesis, 'logId' | 'trustedIssuers'>,
+  regs: Pick<AuthorityRegisters, 'guestWrites' | 'banned'>,
+  authorHex: string,
+  rawCredential: unknown,
+  timeMs: number,
+): { readonly account: string | null } | undefined {
+  const g = regs.guestWrites
+  if (g === null) return undefined
+  if (regs.banned.has(authorHex)) return undefined
+  if (rawCredential !== null && typeof rawCredential === 'object') {
+    const r = rawCredential as Record<string, unknown>
+    const groups = r['groups'] === undefined ? [] : r['groups']
+    if (
+      isStr(r['accountId']) && isStr(r['issuerHex']) && isInt(r['issuedAtMs']) && isInt(r['expiresAtMs']) &&
+      isStr(r['signatureHex']) && Array.isArray(groups) && groups.every(isStr) && validOrgGroups(groups)
+    ) {
+      const c: { readonly accountId: string } & JoinAttestation = {
+        accountId: r['accountId'],
+        issuerHex: r['issuerHex'],
+        issuedAtMs: r['issuedAtMs'],
+        expiresAtMs: r['expiresAtMs'],
+        signatureHex: r['signatureHex'],
+        ...(groups.length > 0 ? { groups } : {}),
+      }
+      if (timeMs >= c.issuedAtMs && timeMs <= c.expiresAtMs && credentialVerifies(genesis, authorHex, c)) {
+        if (regs.banned.has(accountBanSubject(c.accountId))) return undefined
+        return { account: c.accountId }
+      }
+    }
+  }
+  return g.who === 'anyone' ? { account: null } : undefined
+}
+
 const INVITE_REDEEM_DOMAIN = new TextEncoder().encode('chronolog/invite-redeem/v1\0')
 
 /** What an invite key signs to admit one device: the log, the invite and the device. */
