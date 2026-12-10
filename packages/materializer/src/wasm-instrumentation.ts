@@ -155,6 +155,29 @@ function encodeU32(n: number): number[] {
   return out
 }
 
+type ByteSpan = readonly number[] | Uint8Array
+
+// Hold source sections as views. Keep rewritten code in packed pages until
+// the LEB length of its section is known, then allocate the final module once.
+// Compiler-sized guests otherwise require two module-sized number[] copies.
+class PackedCode {
+  readonly #pages: Uint8Array[] = []
+  #page: Uint8Array = new Uint8Array(0)
+  #used = 0
+  append(bytes: ByteSpan): void {
+    if (this.#page.length - this.#used < bytes.length) {
+      if (this.#used > 0) this.#pages.push(this.#page.subarray(0, this.#used))
+      this.#page = new Uint8Array(Math.max(64 * 1024, bytes.length))
+      this.#used = 0
+    }
+    this.#page.set(bytes, this.#used)
+    this.#used += bytes.length
+  }
+  get pages(): Uint8Array[] {
+    return [...this.#pages, this.#page.subarray(0, this.#used)]
+  }
+}
+
 function encodeS64(n: bigint): number[] {
   const out: number[] = []
   let v = n
@@ -603,7 +626,7 @@ function rewriteWasm(bytes: Uint8Array, options: InstrumentWasmOptions, policy: 
   const clampPages = options.memoryMaxBytes === undefined ? null : Math.floor(options.memoryMaxBytes / 65_536)
   if (clampPages !== null && (!Number.isSafeInteger(clampPages) || clampPages < 0)) throw new Error('WASM_MEMORY_MAX_INVALID')
   let memorySection: number[] | null = null
-  let importSection: number[] | null = null
+  let importSection: ByteSpan[] | null = null
   if (bytes.byteLength < 8 || bytes[0] !== 0x00 || bytes[1] !== 0x61 || bytes[2] !== 0x73 || bytes[3] !== 0x6d) {
     throw new WasmModuleRejectedError('bad_magic')
   }
@@ -670,7 +693,7 @@ function rewriteWasm(bytes: Uint8Array, options: InstrumentWasmOptions, policy: 
       }
     } else if (id === 2) {
       const n = s.u32()
-      const rewritten: number[] = [...encodeU32(n)]
+      const rewritten: ByteSpan[] | null = policy.native ? [encodeU32(n)] : null
       for (let i = 0; i < n; i++) {
         const importStart = s.pos
         const mod = s.name()
@@ -684,7 +707,7 @@ function rewriteWasm(bytes: Uint8Array, options: InstrumentWasmOptions, policy: 
           (ALLOWED_PROC_IMPORTS.has(field) || (options.allowHttpWait === true && field === 'await_http'))
         if (policy.native && kind === 0x02) {
           const limits = memoryLimits(s)
-          rewritten.push(...body.subarray(importStart, headerEnd), ...limits)
+          rewritten?.push(body.subarray(importStart, headerEnd), limits)
           continue
         }
         if (!allowedChronolog && !allowedWasi && !allowedPages && !allowedProc && !(policy.native && kind === 0x00)) {
@@ -692,7 +715,7 @@ function rewriteWasm(bytes: Uint8Array, options: InstrumentWasmOptions, policy: 
         }
         funcTypes.push(s.u32())
         importedFuncs++
-        rewritten.push(...body.subarray(importStart, s.pos))
+        rewritten?.push(body.subarray(importStart, s.pos))
       }
       if (policy.native) importSection = rewritten
     } else if (id === 3) {
@@ -849,15 +872,17 @@ function rewriteWasm(bytes: Uint8Array, options: InstrumentWasmOptions, policy: 
   const unpolledStartFunctionIndex = isolatedStart()
   const constructorPolicy: InstrumentationPolicy = { native: true }
 
-  const out: number[] = [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]
-  const emit = (id: number, content: readonly number[] | Uint8Array): void => {
-    out.push(id, ...encodeU32(content.length))
-    for (const b of content) out.push(b)
+  const out: ByteSpan[] = [bytes.subarray(0, 8)]
+  const emitParts = (id: number, parts: readonly ByteSpan[]): void => {
+    const length = parts.reduce((n, span) => n + span.length, 0)
+    out.push([id, ...encodeU32(length)])
+    for (const part of parts) out.push(part)
   }
-  const appendEntries = (body: Uint8Array, entries: readonly (readonly number[])[]): number[] => {
+  const emit = (id: number, content: ByteSpan): void => emitParts(id, [content])
+  const appendEntries = (body: Uint8Array, entries: readonly (readonly number[])[]): ByteSpan[] => {
     const s = new WasmReader(body)
     const n = s.u32()
-    return [...encodeU32(n + entries.length), ...body.subarray(s.pos), ...entries.flat()]
+    return [encodeU32(n + entries.length), body.subarray(s.pos), ...entries]
   }
   // Canonical section order (data count 12 sits between element 9 and code 10).
   const rank = (id: number): number => (id === 12 ? 9.5 : id)
@@ -870,13 +895,14 @@ function rewriteWasm(bytes: Uint8Array, options: InstrumentWasmOptions, policy: 
   for (const { id, body } of sections) {
     if (id === 0) continue // custom sections (names, producers) carry no semantics; drop them
     emitMissingBefore(id)
-    if (id === 1 && extraTypes.length > 0) { emit(1, appendEntries(body, extraTypes)); continue }
-    if (id === 6) { emit(6, appendEntries(body, newGlobalEntries)); globalDone = true; continue }
-    if (id === 7) { emit(7, appendEntries(body, newExportEntries)); exportDone = true; continue }
-    if (id === 2 && importSection !== null) { emit(2, importSection); continue }
+    if (id === 1 && extraTypes.length > 0) { emitParts(1, appendEntries(body, extraTypes)); continue }
+    if (id === 6) { emitParts(6, appendEntries(body, newGlobalEntries)); globalDone = true; continue }
+    if (id === 7) { emitParts(7, appendEntries(body, newExportEntries)); exportDone = true; continue }
+    if (id === 2 && importSection !== null) { emitParts(2, importSection); continue }
     if (id === 5 && memorySection !== null) { emit(5, memorySection); continue }
     if (id === 10 && codeBodies !== null) {
-      const content: number[] = [...encodeU32(codeBodies.length)]
+      const content = new PackedCode()
+      content.append(encodeU32(codeBodies.length))
       codeBodies.forEach((fnBody, i) => {
         const params = typeParamCounts[funcTypes[importedFuncs + i]!]
         if (params === undefined) throw new WasmModuleRejectedError('type_index')
@@ -885,16 +911,19 @@ function rewriteWasm(bytes: Uint8Array, options: InstrumentWasmOptions, policy: 
           parameterWeight: typeParamWeights[funcTypes[importedFuncs + i]!]!,
           policy: importedFuncs + i === unpolledStartFunctionIndex ? constructorPolicy : policy, stats,
         })
-        content.push(...encodeU32(instrumented.length))
-        for (const b of instrumented) content.push(b)
+        content.append(encodeU32(instrumented.length))
+        content.append(instrumented)
       })
-      emit(10, content)
+      emitParts(10, content.pages)
       continue
     }
     emit(id, body)
   }
   emitMissingBefore(11)
-  return { bytes: Uint8Array.from(out), maxMemoryBytes: memoryMaxBytes,
+  const result = new Uint8Array(out.reduce((size, span) => size + span.length, 0))
+  let offset = 0
+  for (const span of out) { result.set(span, offset); offset += span.length }
+  return { bytes: result, maxMemoryBytes: memoryMaxBytes,
     maxFuelDebit: stats.maxFuelDebit, meteringSites: stats.sites, unpolledStartFunctionIndex }
 }
 

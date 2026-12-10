@@ -197,6 +197,21 @@ function wasm(wat: string): Uint8Array {
 }
 
 describe('published Wasm metering compatibility', () => {
+  it('assembles code spanning multiple pages with a large function and an untouched data tail', () => {
+    const source = wasm('(module (memory (export "memory") 1 1) ' +
+      '(func (nop)) '.repeat(1500) +
+      '(func (export "run") (result i32) ' + '(nop) '.repeat(70000) +
+      '(i32.load8_u (i32.const 65535))) (data (i32.const 65535) "x"))')
+    const metered = instrumentWasmModule(source)
+    expect(metered.bytes.length).toBeGreaterThan(2 * 65536)
+    const { exports } = new WebAssembly.Instance(new WebAssembly.Module(metered.bytes))
+    const fuel = exports[WASM_FUEL_GLOBAL_EXPORT] as WebAssembly.Global
+    fuel.value = 70003n
+    expect((exports.run as () => number)()).toBe(120)
+    expect(fuel.value).toBe(0n)
+    expect((exports[WASM_DEPTH_GLOBAL_EXPORT] as WebAssembly.Global).value).toBe(0)
+  })
+
   it.each(vectors)('preserves canonical bytes, fuel and behavior: $name', vector => {
     const instance = instantiate(vector, 100_000)
     const result = instance.run()
