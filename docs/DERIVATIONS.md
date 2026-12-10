@@ -56,6 +56,11 @@ an accepted seed separately. Existing pinned standard modules retain their old
 profile vocabulary. The revised builders and publications readers recognize the
 new descriptor; this does not turn it into a production guest ABI.
 
+For resumable execution through a reducer, see [finite continuation
+chains](CONTINUATION_CHAINS.md). The separate `wasm-continuation-v1` adapter
+requires a pinned local runner and an accepted seed. A reader re-executes each
+edge before using its stored step reference as a predecessor.
+
 External execution adapters register by profile and function: `runners[profile][fn]`, with an optional `'*'` fallback inside that profile. `createWasiCasRunner()` and `createWasiProcessRunner()` use this interface. The older `wasiRunners` option remains a compatibility alias only for `wasi-cas-v1`; it cannot execute a process descriptor. An explicitly supplied profile map replaces that alias, including when the map is empty. The direct evaluator needs a `sandbox` only for `quickjs-inline`. Sessions accept the same `runners` option, and `verificationRunners` supplies their default audit/verification registry. A registered runner implements the profile's pinned computation; registering a host callback does not prove its correctness.
 
 The current process runner accepts `wasi-proc-v2` only. Legacy v1 records remain

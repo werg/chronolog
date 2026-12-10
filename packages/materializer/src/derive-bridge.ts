@@ -92,7 +92,7 @@ export interface DeriveRefusal { readonly error: string }
  * and `resolve` runs before it is tried again).
  */
 export interface DeriveHost {
-  answer(request: DeriveRequest): { readonly output: JsonValue } | DeriveRefusal | undefined
+  answer(request: DeriveRequest, factId?: string): { readonly output: JsonValue } | DeriveRefusal | undefined
   resolve(request: DeriveRequest): Promise<void>
 }
 

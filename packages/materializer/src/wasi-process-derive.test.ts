@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { utf8 } from '@chronolog/canonical'
+import { CanonicalError, utf8 } from '@chronolog/canonical'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import { ContentAddressedStore, MemoryBytesStore, contentResourceHashes, parseCasRef, putBlobDag, readBlobDag } from '@chronolog/records'
 import { DerivationTable, type DerivationClaim } from './derivation-table.js'
@@ -9,7 +9,7 @@ import {
   WASI_PROCESS_DESCRIPTOR_FORMAT, WASI_PROCESS_PROFILE, putWasiProcessDescriptor,
   readWasiProcessDescriptor, type WasiProcessDerivationOutput,
 } from './wasi-process-derivation.js'
-import { buildInvocationWasiProcWasm, buildManyFilesWasiProcWasm, buildTestWasiProcWasm, buildWasiImportCallWasm } from './wasi-process-test-fixture.js'
+import { buildInvocationWasiProcWasm, buildManyFilesWasiProcWasm, buildManyPageHandlesWasiProcWasm, buildTestWasiProcWasm, buildWasiImportCallWasm } from './wasi-process-test-fixture.js'
 import { MissingDependencyError } from './sandbox-errors.js'
 import { WASM_GROW_REFUSED_GLOBAL_EXPORT } from './wasm-sandbox.js'
 
@@ -67,6 +67,32 @@ describe('WASI processes inside the reducer derivation table', () => {
       const replay = await evaluateDerivation({ cas: cold, drvRefOrHash: result.derivationRef, runners: { 'wasi-proc-v2': { '*': createWasiProcessRunner() } } })
       expect(replay.outputRef).toBe(result.resultRef)
     }
+  })
+
+  it('refuses unencodable invocation text before writing any invocation, while preserving valid surrogate pairs', async () => {
+    const env = await setup()
+    const bad = '\ud800', fields = env.request.inputs
+    const before = new Set(await env.store.keys(''))
+    for (const inputs of [
+      { ...fields, inputs: { [bad]: fields.inputs.stdin } },
+      ...[{ args: [bad] }, { env: { [bad]: '1', LANG: 'C' } }, { env: { LANG: '\udfff' } },
+        { intentId: bad }, { pageRoots: [bad] }].map(change => ({ ...fields, params: { ...params, ...change } })),
+    ]) {
+      const answer = await env.table.verifyRequest({ ...env.request, inputs })
+      expect(answer?.output).toEqual({ rejected: 'wasi:invalid_input' })
+    }
+    expect((await env.store.keys('')).filter(key => !before.has(key))).toHaveLength(2) // refusal and read set
+    const valid = { ...env.request, inputs: { ...fields, params: { ...params, args: ['\ud83c\udf10'] } } }
+    expect((await env.table.verifyRequest(valid))?.output).toMatchObject({ exitCode: 7 })
+  })
+
+  it('keeps a backend encoding fault distinct from malformed invocation text', async () => {
+    const env = await setup(), fault = new CanonicalError('INVALID_UTF8', 'storage fault')
+    const write = vi.spyOn(env.cas, 'put').mockRejectedValueOnce(fault)
+    try {
+      await expect(env.table.resolve(env.request)).rejects.toBe(fault)
+      expect(env.table.known(env.request)).toBeUndefined()
+    } finally { write.mockRestore() }
   })
 
   it('keeps maximum accepted contexts claimable and treats oversized claimed reads as ineligible', async () => {
@@ -144,6 +170,18 @@ describe('WASI processes inside the reducer derivation table', () => {
       expect(env.table.known(env.request)?.output).toEqual({ rejected: 'wasi:trap' })
     }
   })
+  it('bounds the full reducer result before publishing even when all page handles have one root', async () => {
+    const env = await setup(buildManyPageHandlesWasiProcWasm(900), 10_000_000)
+    const before = new Set(await env.store.keys(''))
+    const answer = await env.table.verifyRequest(env.request)
+    expect(answer?.output).toEqual({ rejected: 'wasi:output_limit' })
+    expect((await env.store.keys('')).filter(key => !before.has(key))).toHaveLength(3)
+    const small = await setup(buildManyPageHandlesWasiProcWasm(700), 10_000_000)
+    const result = (await small.table.verifyRequest(small.request))!.output as unknown as WasiProcessDerivationOutput
+    expect(Object.keys(result.committedPageRoots)).toHaveLength(700)
+    expect(new Set(Object.values(result.committedPageRoots)).size).toBe(1)
+  })
+
   it('records an oversized guest files tree as a stable output refusal without publishing its files', async () => {
     const env = await setup(buildManyFilesWasiProcWasm(), 10_000_000, 16 * 1024 * 1024)
     const before = new Set(await env.store.keys(''))

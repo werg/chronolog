@@ -37,6 +37,24 @@ export function str(s: string): number[] {
   return [...leb(b.length), ...b]
 }
 
+/** Many handles share one empty Merkle page root, but each needs its own result entry. */
+export function buildManyPageHandlesWasiProcWasm(count: number): Uint8Array {
+  const c = (n: number): number[] => [0x41, ...sleb(n)]
+  const body = [
+    1, 1, 0x7f, 0x03, 0x40, // local i32 counter, loop
+    ...c(-1), ...c(4096), 0x10, 0, ...c(0), 0x10, 1, 0x1a, // commit(open(-1, 4096), 0)
+    0x20, 0, ...c(1), 0x6a, 0x22, 0, ...c(count), 0x49, 0x0d, 0, 0x0b, 0x0b,
+  ]
+  return Uint8Array.from([
+    0, 97, 115, 109, 1, 0, 0, 0,
+    ...section(1, [2, 0x60, 2, 0x7f, 0x7f, 1, 0x7f, 0x60, 0, 0]),
+    ...section(2, [2, ...str('chronolog_pages'), ...str('open'), 0, 0, ...str('chronolog_pages'), ...str('commit'), 0, 0]),
+    ...section(3, [1, 1]), ...section(5, [1, 1, 1, 1]),
+    ...section(7, [2, ...str('memory'), 2, 0, ...str('_start'), 0, 2]),
+    ...section(10, [1, ...leb(body.length), ...body]),
+  ])
+}
+
 /** Create/close uniquely named empty files whose directory metadata can exceed one CAS node. */
 export function buildManyFilesWasiProcWasm(count = 8000, distinctContents = false): Uint8Array {
   const c = (n: number): number[] => [0x41, ...sleb(n)]

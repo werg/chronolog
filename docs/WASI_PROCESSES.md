@@ -64,6 +64,14 @@ The answer has the result-node fields below, plus `resultRef` and
 the bridge does not add another file encoding. Reading the answer grants the
 reducer access to its referenced output graph under the existing content rule.
 
+Reducer requests require canonical UTF-8 text in the arguments, environment,
+intent ID, input names and page slots. An isolated UTF-16 surrogate produces
+`wasi:invalid_input` before the invocation is stored. The complete reducer
+answer, including both references and every committed page handle, must fit
+the bridge's 65,536-byte canonical JSON limit. An oversized answer produces
+`wasi:output_limit` before any guest artifacts are published. Standalone
+derivations return a result reference and retain their existing CAS bounds.
+
 This profile conservatively records the complete supplied `context` as its
 read set. A claim is reusable only when that context is canonically equal; use
 `null` when the entire input cut already appears in `inputs`. The actual
@@ -83,6 +91,23 @@ preflight and the final local fold under one domain lock. Different domains can
 still progress concurrently: their claim collectors and cached program instances
 are separate, even when they bind identical code and configuration. Private
 bindings retain their own refusal boundary in either binding order.
+
+Use `tx.opId` for derivation inputs that identify an attested write. Adding an
+execution claim changes `tx.factId`. The author checks the requests again on the
+final signed bytes, using memoized answers for unchanged requests. If an input,
+read set or output changes, submission fails with `ATTESTATION_REQUEST_CHANGED`
+before the write enters local state or the outbox. Its operation ID remains
+available. Concurrent simulations cannot contribute claims to the write.
+An attesting replica retains independently executed answers for ordinary
+publication if preflight fails. A matching same-fact claim suppresses duplicates.
+
+The reducer bridge checks the complete return value, including page handles and
+both result references, against its 65,536-byte canonical JSON limit before it
+publishes guest artifacts. It rejects unpaired UTF-16 surrogates in invocation
+text as `wasi:invalid_input`. A single valid CAS node can travel alone even if
+it exceeds the 2 MiB multi-node batch target. The default HTTP body limit for
+`putContent` is 6 MiB to allow for base64 and the signed envelope. An explicit
+deployment limit still applies.
 
 Execution uses the canonical runner with its bounded compilation cache and a
 fresh instance per call. Stable guest failures return `{ rejected }`, including

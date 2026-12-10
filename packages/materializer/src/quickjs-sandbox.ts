@@ -2483,7 +2483,7 @@ export class QuickJsSandbox {
               const request = JSON.parse(json) as DeriveRequest
               // A run reads what its request names: the reducer may name only what it may read
               for (const hash of contentResourceHashes([request])) admitContent(hash)
-              const answer = host.answer(request)
+              const answer = host.answer(request, input.tx?.factId)
               if (answer === undefined) {
                 const err = new DerivationPendingError(request)
                 interruption ??= err

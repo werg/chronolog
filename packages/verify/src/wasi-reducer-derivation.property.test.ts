@@ -4,12 +4,12 @@ import { utf8 } from '@chronolog/canonical'
 import { extractClaimAssertions } from '@chronolog/derivations'
 import {
   DerivationTable, QuickJsSandbox, WASI_PROCESS_DESCRIPTOR_FORMAT, WASI_PROCESS_PROFILE,
-  createWasiProcessRunner, evaluateDerivation, putWasiProcessDescriptor,
+  createWasiProcessRunner, evaluateDerivation, putWasiProcessDescriptor, readWasiProcessResultNode,
   type DerivationClaim, type WasiProcessDerivationOutput,
 } from '@chronolog/materializer'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
-import { ContentAddressedStore, MemoryBytesStore, casRef, contentResourceHashes, putBlobDag, putPackageDag } from '@chronolog/records'
-import { buildInvocationWasiProcWasm, buildManyFilesWasiProcWasm, buildWasiImportCallWasm } from '../../materializer/src/wasi-process-test-fixture.js'
+import { ContentAddressedStore, MemoryBytesStore, casRef, contentResourceHashes, putBlobDag, putDerivationNode, putPackageDag } from '@chronolog/records'
+import { buildInvocationWasiProcWasm, buildManyFilesWasiProcWasm, buildManyPageHandlesWasiProcWasm, buildWasiImportCallWasm } from '../../materializer/src/wasi-process-test-fixture.js'
 import { createLog, createLogIdentity, LogService, LogSession } from '../../peer-session/src/log-session.js'
 
 const signer = '1'.repeat(64)
@@ -17,6 +17,25 @@ const sandbox = { invoke: async (): Promise<never> => { throw new Error('not a m
 const ascii = fc.array(fc.integer({ min: 32, max: 126 }), { maxLength: 20 }).map(bytes => String.fromCharCode(...bytes))
 
 describe('Layer 3 — reducer WASI derivations', () => {
+  it('accepts a page inventory precisely when the complete standalone result fits the reducer JSON boundary', async () => {
+    await fc.assert(fc.asyncProperty(fc.integer({ min: 740, max: 830 }), async count => {
+      const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+      const program = casRef((await putBlobDag(cas, buildManyPageHandlesWasiProcWasm(count), 'public')).hash)
+      const limits = { maxMemoryBytes: 1024 * 1024, maxFuel: 10_000_000 }
+      const params = { args: [], env: {}, intentId: 'handles', authorTimestampMs: 1, pageRoots: [] }
+      const fn = await putWasiProcessDescriptor(cas, { format: WASI_PROCESS_DESCRIPTOR_FORMAT, profile: WASI_PROCESS_PROFILE, program, ...limits })
+      const table = new DerivationTable({ cas, sandbox, allowed: new Set([fn]), policy: { mode: 'execute' } })
+      const answer = await table.verifyRequest({ fn, inputs: { inputs: {}, params }, context: null })
+      const { ref: derivationRef } = await putDerivationNode(cas, { format: 'chronolog-drv/v2',
+        profile: WASI_PROCESS_PROFILE, fn: program, inputs: [], params, limits, verifiable: true }, 'public')
+      const { outputRef: resultRef } = await evaluateDerivation({ cas, drvRefOrHash: derivationRef,
+        runners: { [WASI_PROCESS_PROFILE]: { '*': createWasiProcessRunner() } } })
+      const result = { ...await readWasiProcessResultNode(cas, resultRef), derivationRef, resultRef }
+      expect(Object.keys(result.committedPageRoots)).toHaveLength(count)
+      expect(answer?.output).toEqual(utf8(JSON.stringify(result)).length > 65_536 ? { rejected: 'wasi:output_limit' } : result)
+    }), { numRuns: 10 })
+  })
+
   it('agrees on invalid guest ranges across cold hosts without turning host RangeErrors into guest outcomes', async () => {
     await fc.assert(fc.asyncProperty(fc.integer({ min: 65_533, max: 65_560 }), fc.integer({ min: 4, max: 32 }), async (pointer, length) => {
       const store = new MemoryBytesStore(), cas = new ContentAddressedStore({ store })

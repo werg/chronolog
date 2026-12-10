@@ -344,7 +344,7 @@ export function createSqlLogStorage(sql: LogSqlRunner): BytesStore {
 // HTTP
 // ---------------------------------------------------------------------------
 
-/** Largest request body the handler reads (4 MiB). */
+/** Default request limit, except for individually bounded CAS uploads. */
 export const LOG_SERVICE_MAX_BODY_BYTES = 4 * 1024 * 1024
 
 
@@ -397,7 +397,6 @@ export function createLogServiceHandler(
 ): (request: Request) => Promise<Response | null> {
   const prefix = (options?.prefix ?? '/log').replace(/\/$/u, '')
   const allowed = new Set<string>(options?.methods ?? LOG_SERVICE_METHODS)
-  const defaultMaxBody = options?.maxBodyBytes ?? LOG_SERVICE_MAX_BODY_BYTES
   const reply = (status: number, body: unknown): Response =>
     new Response(encodeLogWire(body), { status, headers: { 'content-type': 'application/json', 'cache-control': 'no-store' } })
   return async request => {
@@ -407,7 +406,9 @@ export function createLogServiceHandler(
     if (!allowed.has(method)) return reply(404, { error: `LOG_METHOD_UNKNOWN: ${method}` })
     if (request.method === 'GET' && method === 'pullAfter') return pullByGet(host, new URL(request.url))
     if (request.method !== 'POST') return reply(405, { error: 'LOG_METHOD_NOT_ALLOWED: use POST' })
-    const maxBody = defaultMaxBody
+    // Allow one 4 MiB node, its link envelope, base64 expansion and the signed root list.
+    // Explicit deployment limits still take precedence for every method.
+    const maxBody = options?.maxBodyBytes ?? (method === 'putContent' ? 6 * 1024 * 1024 : LOG_SERVICE_MAX_BODY_BYTES)
     const declaredHeader = request.headers.get('content-length')
     if (declaredHeader !== null) {
       const declared = Number(declaredHeader)

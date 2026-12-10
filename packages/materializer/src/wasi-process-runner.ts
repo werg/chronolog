@@ -147,7 +147,11 @@ export async function readWasiProcessResultNode(
  * the same limit independently clamps guest linear memory. Fuel exhaustion is an atomic
  * failed computation, never a successful continuation or an authorization to advance state.
  */
-export function createWasiProcessRunner(): DerivationRunner {
+export function createWasiProcessRunner(options: {
+  /** Optional consumer envelope check, after encoding but before publishing any staged artifacts. */
+  readonly validateResult?: (result: WasiProcessResultNode) => void
+} = {}): DerivationRunner {
+  const { validateResult } = options
   // Only modules compiled here enter this cache. Source identity, the memory clamp and this
   // factory's fixed profile identify a module; every execution still creates a fresh instance.
   const modules = new Map<string, { readonly module: Promise<WebAssembly.Module>; readonly sourceBytes: number }>()
@@ -326,6 +330,7 @@ export function createWasiProcessRunner(): DerivationRunner {
           canonicalNodeBytes(encoded.bytes.byteLength, encoded.links.length) > DEFAULT_CAS_MAX_CHUNK_BYTES + 65_536) {
         throw new WasiProcessRejectedError('wasi:output_limit', 'WASI_PROCESS_OUTPUT_RESULT_LIMIT')
       }
+      validateResult?.(outcome)
       const resultHash = await executionCas.put(encoded.bytes, encoded.links, partition)
       const published = new Set<string>()
       const publish = async (hash: string): Promise<void> => {

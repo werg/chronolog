@@ -10,6 +10,10 @@ import { bytesToHex, sha256Sync, utf8 } from '../../packages/canonical/src/index
 import {
   instrumentPinnedNativeWasm, WASM_DEPTH_GLOBAL_EXPORT, WASM_FUEL_GLOBAL_EXPORT,
 } from '../../packages/materializer/src/wasm-instrumentation.js'
+import {
+  inventoryPinnedNativeContinuation, NATIVE_CONTINUATION_MAX_SOURCE_BYTES,
+  type NativeContinuationInventory as NativeReconstructionInventory,
+} from './native-continuation-inventory.js'
 
 const PAGE = 65_536
 const PREFIX = '__chronolog_native_'
@@ -63,6 +67,8 @@ export interface PinnedNativeContinuationProgram {
   readonly globals: readonly string[]
   /** The fixture's original mutable globals, before normalization strips their names. */
   readonly mutable: readonly { readonly internal: string; readonly exported: string }[]
+  /** Complete reconstruction inventory. Passive segments still require a pinned constructor audit. */
+  readonly reconstructionInventory: NativeReconstructionInventory
 }
 
 function wholePages(value: number, label: string): number {
@@ -86,6 +92,7 @@ export function compilePinnedNativeWasmContinuation(
     readonly onStage?: (stage: string) => void
   },
 ): PinnedNativeContinuationProgram {
+  if (input.byteLength > NATIVE_CONTINUATION_MAX_SOURCE_BYTES) throw new Error('NATIVE_CONTINUATION_SOURCE_SIZE')
   const source = new Uint8Array(input)
   const sourceHash = hash(source)
   if (sourceHash !== options.expectedSourceHash || !/^[0-9a-f]{64}$/.test(options.expectedSourceHash)) {
@@ -213,7 +220,7 @@ export function compilePinnedNativeWasmContinuation(
     stage = 'emit prepared bytecode'
     const bytes = new Uint8Array(module.emitBinary())
     stage = 'audit emitted continuation state'
-    const prepared: Omit<PinnedNativeContinuationProgram, 'inventory'> = {
+    const prepared: Omit<PinnedNativeContinuationProgram, 'inventory' | 'reconstructionInventory'> = {
       transform: NATIVE_CONTINUATION_TRANSFORM, sourceHash, hash: hash(bytes), bytes, size: bytes.length,
       maxMemoryBytes: metered.maxMemoryBytes, maxFuelDebit: metered.maxFuelDebit, meteringSites: metered.meteringSites,
       unpolledStartFunctionIndex: metered.unpolledStartFunctionIndex,
@@ -224,7 +231,19 @@ export function compilePinnedNativeWasmContinuation(
       pollImport: { module: NATIVE_CONTINUATION_IMPORT_MODULE, name: 'poll' },
       globals, mutable,
     }
-    return { ...prepared, inventory: validateNativeContinuationInventory(prepared, bytes) }
+    // First check the emitted bytes independently, including their size, Wasm
+    // validation, alias coverage and segment lifetime. Then audit reconstruction.
+    const inventory = validateNativeContinuationInventory(prepared, bytes)
+    stage = 'reconcile reconstruction obligations'
+    const reconstructionInventory = inventoryPinnedNativeContinuation(module, bytes, {
+      fuel: fuelName, depth: depthName, saved: globals, stackExport: NATIVE_CONTINUATION_STACK,
+      pollEnabledExport: NATIVE_CONTINUATION_POLL_ENABLED,
+    })
+    if (inventory.controls.asyncifyState !== reconstructionInventory.asyncifyStateGlobal ||
+        inventory.controls.pollEnabled !== reconstructionInventory.pollEnabledGlobal) {
+      throw new Error('NATIVE_CONTINUATION_CONTROL_MISMATCH')
+    }
+    return { ...prepared, inventory, reconstructionInventory }
   } catch (error) {
     throw new Error(`NATIVE_CONTINUATION_COMPILER:${stage}:${error instanceof Error ? error.message : String(error)}`, { cause: error })
   } finally {

@@ -19,7 +19,7 @@ export default {
     }
     const stdin = 'cas:sha256-' + put(tx.payload.stdin);
     const result = derive({ fn: ctx.config.derive.descriptors[0], inputs: {
-      inputs: { stdin }, params: { args: ['echo'], env: {}, intentId: tx.opId, authorTimestampMs: tx.authorTimestampMs, pageRoots: [] },
+      inputs: { stdin }, params: { args: [tx.payload.useFactId ? tx.factId : 'echo'], env: {}, intentId: tx.opId, authorTimestampMs: tx.authorTimestampMs, pageRoots: [] },
     }, context: null });
     if (result.rejected) return { ok: false, code: result.rejected };
     const node = JSON.parse(get(result.stdoutRef));
@@ -31,14 +31,14 @@ export default {
 };
 `
 
-async function setup(context: TestContext) {
+async function setup(context: TestContext, publish = false) {
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const owner = createLogIdentity({ accountId: 'owner' })
   const genesis = await createLog(host, { creator: owner, domains: [
     { domain: 'os', label: 'public', isDefaultDomain: true, topics: ['process', 'publication'], order: 'arrival' },
   ] })
   const store = new MemoryBytesStore()
-  const app = await LogApplicationSession.open({ genesis, identity: owner, host, store, syncIntervalMs: 0 })
+  const app = await LogApplicationSession.open({ genesis, identity: owner, host, store, syncIntervalMs: 0, derive: { policy: { mode: 'execute' }, attest: publish } })
   context.onTestFinished(() => app.close())
   await app.sync()
   const wasm = await putBlobDag(app.cas, buildInvocationWasiProcWasm(), 'public')
@@ -79,6 +79,48 @@ const updates = (stdin: string, reject = false) => [
 ]
 
 describe('application submissions with same-fact derivation claims', () => {
+  it('refuses evidence that would change the invocation, without recording a fact or consuming the operation ID', async context => {
+    const { app } = await setup(context, true)
+    const submission = { operationId: 'stable-request', attest: true }
+    await expect(app.submit({ ...submission, updates: [
+      { topic: 'process', command: 'run', input: { stdin: 'abc', useFactId: true } },
+    ] })).rejects.toThrow('ATTESTATION_REQUEST_CHANGED')
+    expect(await app.operations.get(submission.operationId)).toBeNull()
+    expect(await app.query('process', null)).toBeNull()
+    // Both attempts executed. Neither is attested by the refused fact.
+    expect(await app.session.publishAttestations()).toBe(2)
+    expect(await app.session.publishAttestations()).toBe(0)
+    const retry = await app.submit({ ...submission, updates: updates('stable') })
+    expect(await app.session.publishAttestations()).toBe(0)
+    await app.sync()
+    expect(await retry.finalized()).toMatchObject({ outcome: 'accepted' })
+    expect(await app.query('process', null)).toMatchObject({ count: 1, text: 'echo\0stable' })
+  })
+
+  it('keeps same-domain simulation answers out of a preflight stalled on a cold program', async context => {
+    const fixture = await setup(context)
+    const app = await coldWriter(context, fixture)
+    const candidate = await app.session.openCandidate('os')
+    const { host, programHash } = fixture
+    const getContent = host.getContent.bind(host)
+    let simulated = false
+    const hook = vi.spyOn(host, 'getContent').mockImplementation(async (logId, hashes, options) => {
+      if (!simulated && hashes.includes(programHash)) {
+        simulated = true
+        const run = await candidate.simulate(updates('simulation'))
+        expect(run.topicState('process')).toMatchObject({ text: 'echo\0simulation' })
+      }
+      return getContent(logId, hashes, options)
+    })
+    context.onTestFinished(() => hook.mockRestore())
+    const operation = await app.submit({ operationId: 'isolated', updates: updates('author'), attest: true })
+    expect(simulated).toBe(true)
+    await app.sync()
+    const fact = (await app.exportHistory({ factIds: [operation.id] })).facts[0]!.fact
+    expect(extractClaimAssertions(fact)).toHaveLength(1)
+    expect(await app.query('process', null)).toMatchObject({ count: 1, text: 'echo\0author' })
+  })
+
   it('hydrates a cold author\'s pinned program before attesting the first command', async context => {
     const fixture = await setup(context)
     const app = await coldWriter(context, fixture)

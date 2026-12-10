@@ -215,14 +215,14 @@ try {
   assert.deepEqual(after.signaling, before.signaling)
   passed('original-retry-coverage-and-peer-history-converge')
 
-  phase = 'offline-opfs-reopen'; intentionalClose = true
+  phase = 'offline-reopen'; intentionalClose = true
   const reopened = await page.evaluate(() => (globalThis as unknown as TestWindow).authoredRtcTest.reopen())
   await waitFor(async () => introduction!.stats.active === 0, 'closed Worker RTC peer retires', 10_000)
   assert.equal(reopened.publicKey, identity.publicKey); assert.equal(reopened.storageId, identity.storageId)
   assert.deepEqual(reopened.events, converged.events); assert.deepEqual(reopened.revision.digest, converged.revision.digest)
   const reopenedContent = await page.evaluate(reference => (globalThis as unknown as TestWindow).authoredRtcTest.content(reference), reference)
   assert.equal(reopenedContent.sha256, contentHash); assert.equal(reopenedContent.bytes, content.length)
-  passed('offline-opfs-reopen-preserves-history-and-content')
+  passed('offline-reopen-preserves-history-and-content')
   await native.close()
   phase = 'browser-only-signed-frontier'
   const finalized = await page.evaluate(() => (globalThis as unknown as TestWindow).authoredRtcTest.finalize())
