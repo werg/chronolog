@@ -197,6 +197,26 @@ export const packageRegistryComponent = {
         return rows.map(r => ({ name: r[0], description: r[1], latestVersion: r[2], publisher: r[3], updatedAt: r[4] }));
       }
 
+      if (q === 'versions') {
+        // Keyset pagination uses the (name, version) primary key. The client decides
+        // which version syntax to apply, then resolves the exact release for its claims.
+        const name = typeof req.name === 'string' ? req.name : '';
+        const after = typeof req.after === 'string' ? req.after : '';
+        const limit = Number.isInteger(req.limit) && req.limit > 0 ? Math.min(100, req.limit) : 100;
+        const result = db.query(
+          `SELECT v.name, v.version, v.pkg_ref, v.drv_ref, v.runtime,
+                  v.revoked OR EXISTS (
+                    SELECT 1 FROM attestations a WHERE a.target_ref = v.pkg_ref
+                      AND a.kind = 'audit' AND a.verdict = 'revoked'
+                  )
+           FROM versions v WHERE v.name = ? AND v.version > ? ORDER BY v.version LIMIT ?`,
+          [name, after, limit],
+        );
+        return result.rows.map(r => ({
+          name: r[0], version: r[1], pkgRef: r[2], drvRef: r[3], runtime: r[4], revoked: Boolean(r[5]),
+        }));
+      }
+
       if (q === 'resolve') {
         const name = typeof req.name === 'string' ? req.name : '';
         const version = typeof req.version === 'string' && req.version.length > 0 ? req.version : null;
@@ -272,6 +292,8 @@ export const packageRegistryComponent = {
       ],
       queries: [
         { name: 'search', description: 'Full-text search packages.', input: object({ q: text, limit: { type: 'integer', minimum: 1, maximum: 100 } }) },
+        { name: 'versions', description: 'List package releases in binary version order after an exclusive cursor.',
+          input: object({ name: text, after: text, limit: { type: 'integer', minimum: 1, maximum: 100 } }, ['name']) },
         { name: 'resolve', description: 'Resolve a package name/version to its CAS root and attestations.', input: object({ name: text, version: text }, ['name']) },
         { name: 'resolveByHash', description: 'Look up package provenance by its CAS root.', input: object({ pkgRef: ref }, ['pkgRef']) },
         { name: 'attestations', description: 'List verified attestations for a CAS root.', input: object({ targetRef: ref }, ['targetRef']) },

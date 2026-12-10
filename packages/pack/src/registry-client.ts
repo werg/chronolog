@@ -42,6 +42,8 @@ export interface RegistryResolvedPackage {
   }[]
 }
 
+export type RegistryVersion = Pick<RegistryResolvedPackage, 'name' | 'version' | 'pkgRef' | 'drvRef' | 'runtime' | 'revoked'>
+
 /**
  * Ergonomic client wrapper around a dogfooded Chronolog Registry session (`createRegistryGenesis`).
  * Supports publishing packages + CAS DAGs, recording signed build/audit attestations,
@@ -139,6 +141,25 @@ export class RegistryClient {
   async search(q: string, limit = 25): Promise<readonly RegistryPackageMatch[]> {
     const res = await this.session.query('packages.search', { q, limit })
     return Array.isArray(res.value) ? (res.value as readonly RegistryPackageMatch[]) : []
+  }
+
+  /** Page all releases in registry order. Apply range semantics locally and resolve the selected pin for attestations. */
+  async versions(name: string): Promise<readonly RegistryVersion[]> {
+    const versions: RegistryVersion[] = []
+    const seen = new Set<string>()
+    let after = ''
+    for (;;) {
+      const { value } = await this.session.query('packages.versions', { name, after, limit: 100 })
+      if (!Array.isArray(value) || value.length > 100) throw new Error('REGISTRY_VERSIONS_INVALID')
+      for (const row of value as readonly RegistryVersion[]) {
+        if (row?.name !== name || typeof row.version !== 'string' || !row.version || seen.has(row.version) ||
+            typeof row.pkgRef !== 'string' || typeof row.revoked !== 'boolean') throw new Error('REGISTRY_VERSIONS_INVALID')
+        seen.add(row.version)
+        versions.push(row)
+        after = row.version
+      }
+      if (value.length < 100) return versions
+    }
   }
 
   async resolve(name: string, version?: string): Promise<RegistryResolvedPackage | null> {

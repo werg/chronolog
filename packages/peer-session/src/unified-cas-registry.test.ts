@@ -218,6 +218,39 @@ describe('Unified CAS, subgraph peer pull, HTTP CAS mirrors, private app code, R
     }
   })
 
+  it('pages release candidates by name and version, preserving explicit and audit revocations', async () => {
+    const device = await newMemoryDevice()
+    const genesis = await createRegistryGenesis({ creator: { publicKey: device.identity.publicKey } })
+    const session = await createApplicationSession({ device, genesis: genesis.genesisBytes, casNodes: genesis.casNodes })
+    try {
+      const registry = new RegistryClient(session)
+      expect(await registry.versions('python')).toEqual([])
+      const names = ['3.9.0', '3.13.2', '3.13.1']
+      const pins = names.map(version => 'cas:sha256-' + computeBlobDagHash(utf8(version)))
+      for (const [i, version] of names.entries()) {
+        await registry.publish({ name: 'python', version, pkgRef: pins[i]!, runtime: 'wasi-proc-v3' })
+      }
+      const first = await session.query('packages.versions', { name: 'python', limit: 1 })
+      expect(first.value).toMatchObject([{ version: '3.13.1', revoked: false }])
+      const next = await session.query('packages.versions', { name: 'python', after: '3.13.1', limit: 1 })
+      expect(next.value).toMatchObject([{ version: '3.13.2', revoked: false }])
+      await session.submit({
+        awaitMaterialized: true,
+        updates: [{ topic: 'packages', input: { command: 'revoke', arguments: { name: 'python', version: '3.13.2' } } }],
+      })
+      const signer = await generateSigningKeyPair()
+      await registry.attestAudit({
+        pkgRef: pins[0]!, signer: bytesToHex(signer.publicKeyBytes), privateKey: signer.privateKey, verdict: 'revoked',
+      })
+      expect(await registry.versions('python')).toEqual([2, 1, 0].map(i => ({
+        name: 'python', version: names[i], pkgRef: pins[i], runtime: 'wasi-proc-v3', drvRef: null, revoked: i !== 2,
+      })))
+      expect(await registry.versions('other')).toEqual([])
+    } finally {
+      await session.close()
+    }
+  })
+
   it('dogfoods a Registry Chronolog (SQLite+FTS5+attestations) and enforces mounted Registry approval in an App Log', async () => {
     const regDev = await newMemoryDevice()
     const appAdminDev = await newMemoryDevice()
