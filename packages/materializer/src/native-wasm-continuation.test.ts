@@ -2,6 +2,7 @@ import binaryen from 'binaryen'
 import { describe, expect, it } from 'vitest'
 import { bytesToHex, sha256Sync } from '@chronolog/canonical'
 import { compilePinnedNativeWasmContinuation, type PinnedNativeContinuationProgram } from '../../../tools/prototypes/compile-native-wasm-continuation.js'
+import { inspectNativeContinuationModule, validateNativeContinuationInventory } from '../../../tools/prototypes/native-program-inventory.mjs'
 
 const PAGE = 65_536
 const hash = (bytes: Uint8Array): string => bytesToHex(sha256Sync(bytes))
@@ -24,6 +25,72 @@ function instance(program: PinnedNativeContinuationProgram, memory: WebAssembly.
 }
 
 describe('pinned native continuation compiler', () => {
+  it('reconstructs the prepared ABI and state without running a constructor or importing its host', () => {
+    const program = compile(wasm(`(module
+      (import "env" "memory" (memory 1 4 shared))
+      (import "env" "note" (func $note (param i32)))
+      (global $g (export "task") (mut i32) (i32.const 9))
+      (table 3 3 funcref) (elem (i32.const 1) $read)
+      (data "hello")
+      (func $construct (call $note (i32.const 7))
+        (memory.init 0 (i32.const 0) (i32.const 0) (i32.const 5)) (data.drop 0))
+      (start $construct)
+      (func $read (export "read") (param i32) (result i32) (global.get $g)))`),
+    [{ internal: 'current_task', exported: 'task' }])
+    const { inventory, bytes, ...oldMetadata } = program
+    expect(inventory.memories).toEqual([
+      { imported: true, shared: true, initial: 1, maximum: 2 },
+      { imported: false, shared: false, initial: 1, maximum: 1 },
+    ])
+    expect(inventory.tables).toEqual([{ initial: 3, maximum: 3, shared: false }])
+    expect(inventory.elementSegments).toEqual([{ table: 0, length: 1 }])
+    expect(inventory.dataSegments).toEqual([{ memory: null, size: 5 }])
+    expect(inventory.imports).toContainEqual({ module: 'env', name: 'note', kind: 'function', type: 'i32->' })
+    expect(inventory.exports).toContainEqual(expect.objectContaining({ name: 'read', type: 'i32->i32' }))
+    expect(inventory.mutable[0]?.internal).toBe('current_task')
+    expect(inventory.start).not.toBeNull()
+    expect(validateNativeContinuationInventory(oldMetadata, bytes)).toEqual(inventory)
+    expect(validateNativeContinuationInventory(program, bytes)).toEqual(inventory)
+    expect(() => validateNativeContinuationInventory({ ...program, stackPages: 2 }, bytes)).toThrow('MANIFEST')
+    expect(() => validateNativeContinuationInventory({ ...program, maxMemoryBytes: 4 * PAGE }, bytes)).toThrow('MANIFEST')
+    expect(() => validateNativeContinuationInventory({ ...program, pollImport: program.fuelImport }, bytes)).toThrow('MANIFEST')
+    expect(() => validateNativeContinuationInventory({ ...program,
+      inventory: { ...inventory, dataSegments: [] } }, bytes)).toThrow('MANIFEST')
+  })
+
+  it('rejects hidden segment state, memory and tables that fresh instances cannot reconstruct', () => {
+    const memory = '(import "env" "memory" (memory 1 2 shared))'
+    expect(() => compile(wasm(`(module ${memory} (data "abc")
+      (func (export "drop") (data.drop 0)))`))).toThrow('SEGMENT_LIFETIME')
+    for (const expose of ['(export "reset" (func $ctor))', '(func (export "reset") (call $ctor))',
+      '(table 1 funcref) (elem (i32.const 0) $ctor)']) {
+      expect(() => compile(wasm(`(module ${memory} (data "abc") (func $ctor (data.drop 0))
+        (start $ctor) ${expose})`))).toThrow('SEGMENT_LIFETIME')
+    }
+    expect(() => compile(wasm('(module (memory 1 2) (func (export "run")))'))).toThrow('INVENTORY_MEMORY')
+    expect(() => compile(wasm(`(module ${memory} (func (export "asyncify_get_state")))`))).toThrow('reserved_export')
+    expect(() => inspectNativeContinuationModule(wasm(`(module ${memory}
+      (table 1 funcref) (func (table.set 0 (i32.const 0) (table.get 0 (i32.const 0)))))`))).toThrow('TABLE_STATE')
+    expect(() => inspectNativeContinuationModule(wasm(`(module ${memory} (table 1 externref))`))).toThrow('TABLE_TYPE')
+  })
+
+  it('rejects structurally valid Wasm with missing aliases and substituted ledger imports', () => {
+    const program = compile(wasm('(module (import "env" "memory" (memory 1 2 shared)) (func (export "run")))'))
+    const damaged = (before: string, after: string): Uint8Array<ArrayBuffer> => {
+      const copy = program.bytes.slice()
+      const at = Buffer.from(copy).indexOf(before)
+      expect(at).toBeGreaterThan(0)
+      copy.set(new TextEncoder().encode(after), at)
+      expect(WebAssembly.validate(copy)).toBe(true)
+      return copy
+    }
+    expect(() => inspectNativeContinuationModule(damaged('fuel', 'fual'))).toThrow('LEDGER')
+    expect(() => inspectNativeContinuationModule(damaged('__chronolog_native_saved_0', 'X'))).toThrow('MISSING_GLOBAL')
+    expect(() => inspectNativeContinuationModule(program.bytes.slice(0, -1))).toThrow('MODULE')
+    expect(() => inspectNativeContinuationModule(new Uint8Array(new SharedArrayBuffer(PAGE)))).toThrow('BYTE_LIMIT')
+    expect(() => inspectNativeContinuationModule(new Uint8Array(64 * 1024 * 1024 + 1))).toThrow('BYTE_LIMIT')
+  })
+
   it('charges original constructors to the shared ledger without calling an unregistered poll', () => {
     const bytes = wasm(`(module
       (import "env" "memory" (memory 1 4 shared))

@@ -5,12 +5,14 @@
  * host imports, mutable tables, or exceptions is not supplied here.
  */
 import binaryen from 'binaryen'
+import { validateNativeContinuationInventory, type NativeContinuationInventory } from './native-program-inventory.mjs'
 import { bytesToHex, sha256Sync, utf8 } from '../../packages/canonical/src/index.js'
 import {
   instrumentPinnedNativeWasm, WASM_DEPTH_GLOBAL_EXPORT, WASM_FUEL_GLOBAL_EXPORT,
 } from '../../packages/materializer/src/wasm-instrumentation.js'
 import {
-  inventoryPinnedNativeContinuation, NATIVE_CONTINUATION_MAX_SOURCE_BYTES, type NativeContinuationInventory,
+  inventoryPinnedNativeContinuation, NATIVE_CONTINUATION_MAX_SOURCE_BYTES,
+  type NativeContinuationInventory as NativeReconstructionInventory,
 } from './native-continuation-inventory.js'
 
 const PAGE = 65_536
@@ -42,6 +44,8 @@ export interface PinnedNativeContinuationOptions {
 }
 
 export interface PinnedNativeContinuationProgram {
+  /** Independently reconstructed from emitted bytes, not Binaryen symbol metadata. */
+  readonly inventory: NativeContinuationInventory
   readonly transform: typeof NATIVE_CONTINUATION_TRANSFORM
   readonly sourceHash: string
   readonly hash: string
@@ -64,7 +68,7 @@ export interface PinnedNativeContinuationProgram {
   /** The fixture's original mutable globals, before normalization strips their names. */
   readonly mutable: readonly { readonly internal: string; readonly exported: string }[]
   /** Complete reconstruction inventory. Passive segments still require a pinned constructor audit. */
-  readonly inventory: NativeContinuationInventory
+  readonly reconstructionInventory: NativeReconstructionInventory
 }
 
 function wholePages(value: number, label: string): number {
@@ -120,7 +124,8 @@ export function compilePinnedNativeWasmContinuation(
       const info = binaryen.getExportInfo(module.getExportByIndex(index))
       const { name } = info
       originalExports.set(name, info)
-      if (name.startsWith(PREFIX) || name === WASM_FUEL_GLOBAL_EXPORT || name === WASM_DEPTH_GLOBAL_EXPORT) {
+      if (name.startsWith(PREFIX) || name.startsWith('asyncify_') ||
+          name === WASM_FUEL_GLOBAL_EXPORT || name === WASM_DEPTH_GLOBAL_EXPORT) {
         reject('reserved_export')
       }
     }
@@ -214,12 +219,8 @@ export function compilePinnedNativeWasmContinuation(
     if (!module.validate()) throw new Error('NATIVE_CONTINUATION_TRANSFORM_INVALID')
     stage = 'emit prepared bytecode'
     const bytes = new Uint8Array(module.emitBinary())
-    if (!WebAssembly.validate(bytes)) throw new Error('NATIVE_CONTINUATION_ENGINE_INVALID')
-    const inventory = inventoryPinnedNativeContinuation(module, bytes, {
-      fuel: fuelName, depth: depthName, saved: globals, stackExport: NATIVE_CONTINUATION_STACK,
-      pollEnabledExport: NATIVE_CONTINUATION_POLL_ENABLED,
-    })
-    return {
+    stage = 'audit emitted continuation state'
+    const prepared: Omit<PinnedNativeContinuationProgram, 'inventory' | 'reconstructionInventory'> = {
       transform: NATIVE_CONTINUATION_TRANSFORM, sourceHash, hash: hash(bytes), bytes, size: bytes.length,
       maxMemoryBytes: metered.maxMemoryBytes, maxFuelDebit: metered.maxFuelDebit, meteringSites: metered.meteringSites,
       unpolledStartFunctionIndex: metered.unpolledStartFunctionIndex,
@@ -228,8 +229,21 @@ export function compilePinnedNativeWasmContinuation(
       fuelImport: { module: NATIVE_CONTINUATION_IMPORT_MODULE, name: 'fuel' },
       depthImport: { module: NATIVE_CONTINUATION_IMPORT_MODULE, name: 'depth' },
       pollImport: { module: NATIVE_CONTINUATION_IMPORT_MODULE, name: 'poll' },
-      globals, mutable, inventory,
+      globals, mutable,
     }
+    // First check the emitted bytes independently, including their size, Wasm
+    // validation, alias coverage and segment lifetime. Then audit reconstruction.
+    const inventory = validateNativeContinuationInventory(prepared, bytes)
+    stage = 'reconcile reconstruction obligations'
+    const reconstructionInventory = inventoryPinnedNativeContinuation(module, bytes, {
+      fuel: fuelName, depth: depthName, saved: globals, stackExport: NATIVE_CONTINUATION_STACK,
+      pollEnabledExport: NATIVE_CONTINUATION_POLL_ENABLED,
+    })
+    if (inventory.controls.asyncifyState !== reconstructionInventory.asyncifyStateGlobal ||
+        inventory.controls.pollEnabled !== reconstructionInventory.pollEnabledGlobal) {
+      throw new Error('NATIVE_CONTINUATION_CONTROL_MISMATCH')
+    }
+    return { ...prepared, inventory, reconstructionInventory }
   } catch (error) {
     throw new Error(`NATIVE_CONTINUATION_COMPILER:${stage}:${error instanceof Error ? error.message : String(error)}`, { cause: error })
   } finally {

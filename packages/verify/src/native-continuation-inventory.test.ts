@@ -35,8 +35,11 @@ it('enumerates every engine state surface and names explicit reconstruction obli
     (elem (i32.const 1) $target)
     (data (i32.const 32) "state")
     (func (export "run") (result i32) (call_indirect (result i32) (i32.const 1))))`)
-  const inventory = program.inventory
+  const inventory = program.reconstructionInventory
   expect(inventory.format).toBe(NATIVE_CONTINUATION_INVENTORY)
+  expect(program.inventory.format).toBe('chronolog-native-program-inventory/v1')
+  expect(program.inventory.controls.asyncifyState).toBe(inventory.asyncifyStateGlobal)
+  expect(program.inventory.controls.pollEnabled).toBe(inventory.pollEnabledGlobal)
   expect(inventory.memories).toEqual([
     { role: 'guest', import: { module: 'env', name: 'memory' }, exports: [], minimum: 1, maximum: 1, shared: true },
     { role: 'control', import: null, exports: [program.stackExport], minimum: 1, maximum: 1, shared: false },
@@ -60,12 +63,20 @@ it('enumerates every engine state surface and names explicit reconstruction obli
 it('does not present passive data as serialized state or certify arbitrary constructor normalization', () => {
   const program = prepare(`(module (import "env" "memory" (memory 1 1 shared))
     (data $segment "not yet dropped")
+    (func $construct
+      (memory.init $segment (i32.const 0) (i32.const 0) (i32.const 4))
+      (data.drop $segment))
+    (start $construct)
+    (func (export "run") (result i32) (i32.load (i32.const 0))))`)
+  expect(program.inventory.dataSegments).toEqual([{ memory: null, size: 15 }])
+  expect(program.reconstructionInventory.dataSegments).toEqual([{ bytes: 15, passive: true }])
+  expect(program.reconstructionInventory.obligations.passiveData).toBe('audited-constructor-normalization')
+  expect(program.reconstructionInventory.obligations.ancestry).toBe('independent-verification-required')
+  expect(() => prepare(`(module (import "env" "memory" (memory 1 1 shared))
+    (data $segment "not yet dropped")
     (func (export "run")
       (memory.init $segment (i32.const 0) (i32.const 0) (i32.const 4))
-      (data.drop $segment)))`)
-  expect(program.inventory.dataSegments).toEqual([{ bytes: 15, passive: true }])
-  expect(program.inventory.obligations.passiveData).toBe('audited-constructor-normalization')
-  expect(program.inventory.obligations.ancestry).toBe('independent-verification-required')
+      (data.drop $segment)))`)).toThrow('SEGMENT_LIFETIME')
 })
 
 it.each([
@@ -91,7 +102,7 @@ it('generated complete inventories reconstruct identical state in fresh instance
     new Uint8Array(cold.memory.buffer).set(image)
     // Restore only the compiler-declared saved globals and separately shared
     // ledgers. Every mutable global must be covered by exactly one of these.
-    program.inventory.globals.forEach(item => {
+    program.reconstructionInventory.globals.forEach(item => {
       if (item.role === 'saved') (cold.guest.exports[item.savedExport!] as WebAssembly.Global).value = saved[program.globals.indexOf(item.savedExport!)]!
     })
     cold.fuel.value = warm.fuel.value; cold.depth.value = warm.depth.value

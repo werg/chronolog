@@ -19,6 +19,10 @@ corepack pnpm exec vitest run \
   packages/materializer/src/native-wasm-continuation.test.ts \
   packages/verify/src/wasm-continuation-prototype.test.ts \
   packages/verify/src/native-wasm-metering.test.ts \
+  packages/verify/src/native-continuation-inventory.test.ts \
+  packages/verify/src/native-program-inventory.property.test.ts \
+  packages/verify/src/interrupt-work.test.ts \
+  packages/verify/src/continuation-work-model.test.ts \
   packages/verify/src/wasm-metering-compatibility.test.ts \
   packages/verify/src/cross-module-continuation.test.ts
 
@@ -142,17 +146,23 @@ arbitrary float or reference state as JSON. Normalizers can supply existing expo
 original globals so semantic names such as `current_task` do not depend on debug sections. The
 compiler includes those names in its emitted export aliases and therefore its transformed hash.
 
-New compiler outputs also carry a
+The native compiler returns two complementary inventories. `program.inventory` is the
+independent [emitted-byte audit](#checking-prepared-native-state-before-instantiation).
+`program.reconstructionInventory` is the compiler's
 [`chronolog-native-continuation-inventory/v1` inventory](../tools/prototypes/native-continuation-inventory.ts).
 It enumerates the guest and control memories, their sharing and bounds, every global and its
 separate-ledger or saved-image role, fixed tables, data and element segments, function exports,
 and host imports. It identifies the saved Asyncify-state and poll-enabled globals explicitly, so
 an adapter can refuse a received rewinding or polling-disabled image before creating an instance.
-The inventory is produced from the admitted module; a received manifest cannot declare its own
-missing state away. The consuming adapter must pin this metadata alongside the code and compiler.
+The compiler compares the Asyncify state and polling control aliases from both inspections and
+rejects disagreement. The adapter must pin the reconstruction metadata alongside the code and
+compiler. Older experimental compilers that returned reconstruction metadata in `inventory`
+remain pinned to their original revisions. The two formats cannot be substituted for one another.
 
 This inventory makes unresolved obligations explicit. Passive data is labelled
-`audited-constructor-normalization`, not serialized or universally reconstructible. Mutable
+`audited-constructor-normalization` even after the emitted-byte check has proved that segment
+operations occur only in an unreachable-after-start constructor. The adapter still needs to
+establish that constructor normalization is safe and deterministic. Mutable
 tables, references and exceptions remain refused. The adapter must supply its complete host-frame,
 executable-generation and resource inventory; independent execution still establishes ancestry.
 The compiler rejects source inputs above 64 MiB before copying, hashing or decoding them, but this
@@ -171,6 +181,38 @@ are not a complete host-RAM or snapshot-copy bound. Host imports, passive segmen
 runtime clocks/entropy, buffered effects and every active host frame still need the exact adapter's
 state codec and independent restoration checks. Shared memory here assumes one deterministic
 executor; it makes no claim about concurrent workers.
+
+### Checking prepared native state before instantiation
+
+The [source-only inventory reader](../tools/prototypes/native-program-inventory.mjs) inspects
+the **emitted bytes**, independently of Binaryen's symbol tables. The native compiler runs
+this check before returning a descriptor. A loader can call
+`validateNativeContinuationInventory(metadata, bytes)` after authenticating its pinned code
+and before allocating memories or running any constructor. It returns the reconstructed
+`chronolog-native-program-inventory/v1`, comparing the complete `program.inventory` when
+present. Older pinned descriptors without this field can be checked using the same function.
+Use the returned inventory for byte-level controls. The byte reader cannot independently
+verify the compiler's separate reconstruction obligations or authorize a checkpoint.
+
+The reader checks the guest and private memory declarations, the three shared-ledger/poll
+imports, control signatures, and one saved i32 slot per mutable global except the shared
+fuel/depth pair. It resolves semantic aliases and Asyncify state/data, poll-enabled and
+growth-refusal controls by their actual global indices. The numeric suffix of a saved
+export is **not** its Wasm global index. The module must import or export its guest memory.
+Static function tables and active element segments are reconstructible from the same
+pinned code. Table mutation, passive elements and unhandled instruction forms are refused.
+The reader admits `memory.init` and `data.drop` only inside a start function with no
+post-start path via direct calls, exports, or table elements. Thus no subsequently runnable
+code can observe a changed segment lifecycle; this is not a generic codec for dropped data.
+
+The parser takes at most 64 MiB of unshared Wasm32 bytes, with bounded section, vector,
+name, and aggregate ABI sizes. It neither constructs an instance nor calls guest code.
+This structural check does not authenticate the transform or prove its semantic costs:
+separately pin the code hash, normalization, compiler and approved host-import policy.
+Validate the enclosing snapshot and its resource limits before allocating or restoring it.
+Never infer an accepted derivation profile or verified ancestry from a valid inventory.
+The [independent tests](../packages/verify/src/native-program-inventory.property.test.ts)
+compare generated inventories with real engine imports, exports and live global behavior.
 
 ## Soft quanta and hard fuel
 
@@ -236,6 +278,10 @@ and snapshot work to the hard cap without letting that overhead force zero-work
 soft yields. This helper is not a new accepted profile or a replacement for the
 single-module experiment above; its adapter must supply complete state and pinned
 safe-point, host-work and failure semantics.
+
+For nested user callbacks, the [interrupt work meter](NATIVE_INTERRUPT_WORK.md)
+reserves each interrupted slice separately. A kernel return acknowledges only its
+own reservation; work already done in a signal handler survives the return.
 
 ## Checkpoint identity and trust
 

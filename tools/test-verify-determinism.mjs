@@ -9,6 +9,7 @@
  *   6. Source-pinned native admission with constructor accounting and live vector restoration
  *   7. Shared machine work accounting with persistent task scheduling slices
  *   8. Verified finite computation prefixes and cold adoption through the derivation table
+ *   9. Nested interrupt reservations and callback debt after cold reconstruction
  *
  * Runs the EXACT same verification workload across:
  *   - Two independent Node subprocesses
@@ -95,7 +96,7 @@ import { canonicalJson, DEFAULT_RUNTIME_MANIFEST, operationIdDigest } from '@chr
 import { createTlaTsDerivationRunner } from './packages/verify/src/tla.ts';
 import { buildTestWasiProcWasm } from './packages/materializer/src/wasi-process-test-fixture.ts';
 import { runWasmContinuationQuantum } from './packages/materializer/src/wasm-continuation-prototype.ts';
-import { createContinuationWorkMeter } from './tools/prototypes/continuation-work.mjs';
+import { createContinuationWorkMeter, createInterruptWorkMeter } from './tools/prototypes/continuation-work.mjs';
 
 const PINNED_TLA_REF = 'cas:sha256-' + '42'.repeat(32);
 const FENCES_SPEC = ${JSON.stringify(readFileSync(join(root, 'specs/tla/OwnershipFences.tla'), 'utf8'))};
@@ -212,6 +213,28 @@ function nativeProbe() {
     checkpoints.push([digest(saved.memory), digest(saved.stack), saved.globals, String(saved.fuel), saved.depth]);
   }
   throw new Error('native_progress_failed');
+}
+
+function interruptWorkProbe() {
+  const policy = { fuelPolicy: 'per-transition', maxFuel: 256, taskSliceFuel: 23, maxTasks: 2, maxCounterBytes: 8 };
+  let work = createInterruptWorkMeter(policy);
+  const checkpoints = [];
+  for (const units of [27, 24, 19]) {
+    work.beginTransition({ quantumFuel: 32 });
+    work.debit({ kind: 'user', units, taskId: 0 });
+    if (work.task(0).preemptionRequested) work.reserveTaskSlice(0);
+    work.finishTransition();
+    const bytes = JSON.stringify(work.snapshot());
+    checkpoints.push(bytesToHex(sha256Sync(utf8(bytes))));
+    work = createInterruptWorkMeter(policy, JSON.parse(bytes));
+  }
+  work.beginTransition({ quantumFuel: 32 });
+  work.acknowledgeTaskSlice(0, 2n);
+  work.debit({ kind: 'user', units: 4, taskId: 0 });
+  work.acknowledgeTaskSlice(0, 1n);
+  if (!work.task(0).preemptionRequested || work.task(0).completedSlices !== 2n) throw new Error('lost_callback_work');
+  work.finishTransition();
+  return { checkpoints, result: work.snapshot() };
 }
 
 function sharedWorkProbe() {
@@ -343,7 +366,8 @@ export async function runVerifyProbe(wasmModule) {
     return { qjsDrv: qjs.drvRef, qjsOut: qjs.outputRef, tlaDrv: tla.drvRef, tlaOut: tla.outputRef,
       fencesDrv: fences.drvRef, fencesOut: fences.outputRef,
       processDrv: processResult.drvRef, processOut: processResult.outputRef, application, continuation,
-      native: nativeProbe(), sharedWork: sharedWorkProbe(), finitePrefix: await finitePrefixProbe(wasmModule) };
+      native: nativeProbe(), sharedWork: sharedWorkProbe(), interruptWork: interruptWorkProbe(),
+      finitePrefix: await finitePrefixProbe(wasmModule) };
 
   } finally {
     sandbox.dispose();
