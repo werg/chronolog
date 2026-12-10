@@ -259,6 +259,12 @@ export interface LogSubmission {
    * here a `cas:` reference it should read (one whose node is on the log).
    */
   readonly content?: readonly string[]
+  /**
+   * Run the write's derivations (machine runs, `chronolog:derive`) before signing and carry a signed
+   * execution claim for each in the write itself, so replicas that trust this device take the
+   * outputs instead of running them. Defaults to this session's `derive.attest`.
+   */
+  readonly attest?: boolean
 }
 
 /** A state of the application: `digest` changes whenever any topic state does. */
@@ -682,6 +688,8 @@ export class LogApplicationSession {
   readonly #contentStore: ApplicationContent
   readonly #unpublished = new Set<string>()
   #liveRuntime: LiveRuntime | null = null
+  /** Whether this device attests its own writes' derivations by default (`derive.attest`). */
+  readonly #attests: boolean
 
   private constructor(
     session: LogSession,
@@ -692,6 +700,7 @@ export class LogApplicationSession {
     lazy: { readonly ApplicationContent: typeof ApplicationContent; readonly casMirrorContentSource: typeof casMirrorContentSourceFn },
   ) {
     this.session = session
+    this.#attests = options.derive?.attest === true
     const { ApplicationContent: Content, casMirrorContentSource } = lazy
     const defaultGroup = (): string | undefined => {
       const label = options.genesis.domains.find(d => d.isDefaultDomain && d.label !== 'public')?.label
@@ -1016,6 +1025,7 @@ export class LogApplicationSession {
       ...(operationId !== undefined ? { commandId: operationId } : {}),
       ...(submission.assumes !== undefined ? { assumes: submission.assumes } : {}),
       ...(submission.content !== undefined && submission.content.length > 0 ? { content: submission.content } : {}),
+      ...((submission.attest ?? this.#attests) === true ? { attest: true } : {}),
     })
     this.#hints?.authored([first, ...rest])
     const record: StoredOperation = {
