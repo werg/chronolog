@@ -36,8 +36,8 @@ import {
 } from './wasm-continuation-prototype.js'
 
 /**
- * Merkle-paged resumable Wasm & WASI continuations for `wasi-proc-v3`, `chronolog/proc-quantum`,
- * and `chronolog/proc-tree` (`chronolog-proc-spec/v1`).
+ * Merkle-paged resumable Wasm & WASI continuations for `wasi-proc-v3` and `chronolog/proc-tree`
+ * (`chronolog-proc-spec/v1`).
  *
  * - Stores linear memory in a 4 KiB `MerklePageFile` (`memoryRoot`), writing only dirty 4 KiB
  *   pages per quantum so O(1) CoW forks share unchanged memory pages with zero copying.

@@ -156,7 +156,7 @@ import { evaluateNotificationRules } from './notification-rules.js'
 import { LogAuthorityView, authorityAllows, authorityGenesisAtEpoch, authorityViewEntries } from './log-authority-view.js'
 import { bindingDerivations, declaredContent, isDeterministicSandboxCode, ModulePrograms, sealedPartContent, type ModuleProgram } from './log-programs.js'
 import { LogSessionStore } from './log-session-store.js'
-import type { ReducerSandbox, WasmLinuxStepRunners } from '@chronolog/materializer'
+import type { ReducerSandbox } from '@chronolog/materializer'
 import type { DerivationClaimIndex, DerivationTable, DerivationAnswer, DerivationTableOptions, DerivePolicy } from '@chronolog/materializer/derivation-table'
 import { captureLogDeriveOptions } from './log-derive-options.js'
 import type { SessionBranchEngine } from './log-branch.js'
@@ -6201,8 +6201,6 @@ export interface LogSessionOptions {
      */
     readonly derive?: {
       readonly policy: DerivePolicy
-      /** Local, execute-only adapters keyed by exact experimental Linux descriptor reference. */
-      readonly linuxStepRunners?: WasmLinuxStepRunners
       /** Locally installed implementations keyed by exact public continuation descriptor. */
       readonly continuationRunners?: NonNullable<DerivationTableOptions['continuationRunners']>
       /** Locally reexecute at most this many missing continuation predecessors per request (0–255, default 0). */
@@ -6608,7 +6606,6 @@ export class LogSession {
           policy: derive?.policy ?? { mode: 'execute' },
           ...(derive?.continuationRunners === undefined ? {} : { continuationRunners: derive.continuationRunners }),
           ...(derive?.maxContinuationReplaySteps === undefined ? {} : { maxContinuationReplaySteps: derive.maxContinuationReplaySteps }),
-          ...(derive?.linuxStepRunners === undefined ? {} : { linuxStepRunners: derive.linuxStepRunners }),
           claims: drvHash => claims.claims(drvHash),
           fetchClaimNodes: async hashes => { await this.fetchContent(hashes, undefined, { links: false }) },
           logId: this.logId,

@@ -164,99 +164,75 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
       maxFuel: 100_000,
     })
 
-    for (const topic of ['proc/p1', 'proc/p2']) {
-      expect((await writer.session.bindTopic({
-        domain: 'os',
-        topic,
-        module: std['chronolog/proc-quantum']!,
-        imports: std,
-        config: { derive: { descriptors: [descRef] } },
-      })).ok).toBe(true)
-    }
+    expect((await writer.session.bindTopic({
+      domain: 'os',
+      topic: 'procs',
+      module: std['chronolog/proc-tree']!,
+      imports: std,
+      config: { derive: { descriptors: [descRef] } },
+    })).ok).toBe(true)
     await writer.sync()
 
-    // 1. Spawn proc/p1
+    // 1. Spawn p1 with bounded quantumFuel = 20 (must suspend mid-loop!)
     const spawn1 = await writer.submit({
-      updates: [{ topic: 'proc/p1', input: { command: 'spawn', arguments: { pid: 'p1', programRef: progRef } } }],
+      attest: true,
+      updates: [{
+        topic: 'procs',
+        input: {
+          command: 'spawn',
+          arguments: {
+            pid: 'p1',
+            programRef: progRef,
+            entry: 'run',
+            args: [25],
+            wasi: false,
+            halt: { mode: 'quantum', fuelPolicy: 'lifetime', maxFuel: 10_000, quantumFuel: 20 },
+          },
+        },
+      }],
     })
     await writer.sync()
     expect((await spawn1.finalized()).outcome).toBe('accepted')
 
     // Check unified chronolog-tool/v1 describe query
-    const desc = await writer.query<{ readonly format: string; readonly supportsContinuations: boolean; readonly supportsCowFork: boolean }>('proc/p1', { query: 'describe', arguments: {} })
+    const desc = await writer.query<{ readonly format: string; readonly supportsContinuations: boolean; readonly supportsCowFork: boolean }>('procs', { query: 'describe', arguments: {} })
     expect(desc).toMatchObject({ format: 'chronolog-tool/v1', supportsContinuations: true, supportsCowFork: true })
 
-    // 2. Run first bounded quantum (quantumFuel = 20 -> must suspend mid-loop!)
-    const q1 = await writer.submit({
-      attest: true,
-      updates: [{
-        topic: 'proc/p1',
-        input: {
-          command: 'runQuantum',
-          arguments: {
-            quantum: { entry: 'run', args: [25], fuelPolicy: 'lifetime', maxFuel: 10_000, quantumFuel: 20 },
-          },
-        },
-      }],
-    })
-    await writer.sync()
-    expect((await q1.finalized()).outcome).toBe('accepted')
-    const s1 = await writer.query<{ readonly status: string; readonly checkpointRoot: string; readonly ramRoot: string; readonly pendingContinuation: { readonly stepId: string; readonly incarnation: number; readonly branchId: string; readonly checkpointRoot: string } }>('proc/p1', null)
+    const s1 = await writer.query<{ readonly status: string; readonly checkpointRoot: string; readonly ramRoot: string; readonly pendingContinuation: { readonly stepId: string; readonly incarnation: number; readonly checkpointRoot: string } }>('procs', { query: 'get', arguments: { pid: 'p1' } })
     expect(s1.status).toBe('yielded')
     expect(s1.checkpointRoot).toMatch(/^cas:sha256-/u)
     expect(s1.ramRoot).toMatch(/^cas:sha256-/u)
 
-    // 3. O(1) CoW fork proc/p1 -> proc/p2 sharing exact checkpointRoot & ramRoot!
+    // 2. O(1) CoW fork p1 -> p2 inside the SAME proc-tree topic sharing exact checkpointRoot & ramRoot!
     const fk = await writer.submit({
-      updates: [{ topic: 'proc/p1', input: { command: 'fork', arguments: { childTopic: 'proc/p2', branchId: 'child-1' } } }],
+      updates: [{ topic: 'procs', input: { command: 'fork', arguments: { pid: 'p1', childPid: 'p2' } } }],
     })
     await writer.sync()
     expect((await fk.finalized()).outcome).toBe('accepted')
-    const p1AfterFork = await writer.query<{ readonly children: readonly { readonly childTopic: string; readonly checkpointRoot: string; readonly ramRoot: string; readonly incarnation: number; readonly branchId: string }[] }>('proc/p1', null)
-    const childDesc = p1AfterFork.children[0]!
-    expect(childDesc.checkpointRoot).toBe(s1.checkpointRoot)
-    expect(childDesc.ramRoot).toBe(s1.ramRoot)
+    const p2Start = await writer.query<{ readonly status: string; readonly checkpointRoot: string; readonly ramRoot: string }>('procs', { query: 'get', arguments: { pid: 'p2' } })
+    expect(p2Start.checkpointRoot).toBe(s1.checkpointRoot)
+    expect(p2Start.ramRoot).toBe(s1.ramRoot)
 
-    const spawn2 = await writer.submit({
-      updates: [{
-        topic: 'proc/p2',
-        input: {
-          command: 'spawn',
-          arguments: {
-            pid: 'p2',
-            programRef: progRef,
-            parentTopic: 'proc/p1',
-            branchId: childDesc.branchId,
-            incarnation: childDesc.incarnation,
-            checkpointRoot: childDesc.checkpointRoot,
-            ramRoot: childDesc.ramRoot,
-          },
-        },
-      }],
-    })
-    await writer.sync()
-    expect((await spawn2.finalized()).outcome).toBe('accepted')
-
-    // 4. Resume BOTH proc/p1 (with fenced continuation) and CoW fork proc/p2 to completion!
-    const finishProc = async (topic: string) => {
+    // 3. Resume BOTH p1 (with fenced continuation) and CoW fork p2 to completion!
+    const finishProc = async (pid: string) => {
       for (let i = 0; i < 20; i++) {
-        const cur = await writer.query<{ readonly status: string; readonly checkpointRoot: string; readonly pendingContinuation: { readonly stepId: string; readonly incarnation: number; readonly branchId: string; readonly checkpointRoot: string } | null; readonly resultValue: number | null }>(`${topic}`, null)
+        const cur = await writer.query<{ readonly status: string; readonly checkpointRoot: string; readonly pendingContinuation: { readonly stepId: string; readonly incarnation: number; readonly checkpointRoot: string } | null; readonly resultValue: number | null }>('procs', { query: 'get', arguments: { pid } })
         if (cur.status === 'exited') return cur.resultValue
         const fence = cur.pendingContinuation !== null ? {
           incarnation: cur.pendingContinuation.incarnation,
-          branchId: cur.pendingContinuation.branchId,
           expectedCheckpointRoot: cur.pendingContinuation.checkpointRoot,
           consumedStepId: cur.pendingContinuation.stepId,
         } : undefined
         const step = await writer.submit({
           attest: true,
           updates: [{
-            topic,
+            topic: 'procs',
             input: {
-              command: 'runQuantum',
+              command: 'step',
               arguments: {
+                pid,
+                quantumFuel: 200,
                 ...(fence !== undefined ? { fence } : {}),
-                quantum: { entry: 'run', args: [25], fuelPolicy: 'lifetime', maxFuel: 10_000, quantumFuel: 200 },
               },
             },
           }],
@@ -264,17 +240,17 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
         await writer.sync()
         expect((await step.finalized()).outcome).toBe('accepted')
       }
-      throw new Error(`DID_NOT_FINISH:${topic}`)
+      throw new Error(`DID_NOT_FINISH:${pid}`)
     }
 
     const expectedSum = (25 * 26) / 2 // 325
-    expect(await finishProc('proc/p1')).toBe(expectedSum)
-    expect(await finishProc('proc/p2')).toBe(expectedSum)
+    expect(await finishProc('p1')).toBe(expectedSum)
+    expect(await finishProc('p2')).toBe(expectedSum)
 
-    // 5. Zero-exec trusting replica syncs BOTH parent and forked child processes without executing Wasm!
+    // 4. Zero-exec trusting replica syncs BOTH parent and forked child processes without executing Wasm!
     await truster.sync()
-    expect(await truster.query<{ readonly status: string; readonly resultValue: number }>('proc/p1', null)).toMatchObject({ status: 'exited', resultValue: expectedSum })
-    expect(await truster.query<{ readonly status: string; readonly resultValue: number }>('proc/p2', null)).toMatchObject({ status: 'exited', resultValue: expectedSum })
+    expect(await truster.query<{ readonly status: string; readonly resultValue: number }>('procs', { query: 'get', arguments: { pid: 'p1' } })).toMatchObject({ status: 'exited', resultValue: expectedSum })
+    expect(await truster.query<{ readonly status: string; readonly resultValue: number }>('procs', { query: 'get', arguments: { pid: 'p2' } })).toMatchObject({ status: 'exited', resultValue: expectedSum })
   }, 30_000)
 
   it('runs WASI + Asyncify continuations inside chronolog/proc-tree with halt/permission specs, await_input, deliver, catchable signals, and O(1) CoW fork', async context => {

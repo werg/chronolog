@@ -78,6 +78,8 @@ export interface WasiProcV3Output {
   readonly exitCode: number
   readonly stdout: string
   readonly stderr: string
+  /** Optional final working directory reported by a shell via `/tmp/.chronolog_cwd`. */
+  readonly cwd?: string
   readonly commands: readonly { readonly command: string; readonly arguments: Readonly<Record<string, JsonValue>> }[]
   readonly writes: Readonly<Record<string, readonly { readonly command: string; readonly arguments: Readonly<Record<string, JsonValue>> }[]>>
   readonly usage: UsageVector
@@ -1609,10 +1611,14 @@ export async function executeWasiProcV3(options: ExecuteWasiProcV3Options): Prom
           const snap = vfs.snapshotReads()
           const pure = Object.keys(snap.entries).length === 0 && Object.keys(snap.dirs).length === 0 && shared.logReads.length === 0
           const reads: WasiProcV3Reads = { entries: snap.entries, dirs: snap.dirs, log: shared.logReads, pure }
+          const cwdNode = vfs.tmpNodes.get('/.chronolog_cwd')
+          const rawCwd = cwdNode !== undefined && cwdNode.kind === 'file' ? decodeUtf8(cwdNode.bytes).trim() : ''
+          const finalCwd = rawCwd.startsWith('/') ? (normPath(rawCwd) ?? undefined) : undefined
           const output: WasiProcV3Output = {
             exitCode: res.exitCode,
             stdout: decodeUtf8(res.stdout),
             stderr: decodeUtf8(res.stderr),
+            ...(finalCwd !== undefined ? { cwd: finalCwd } : {}),
             commands: vfs.stagedVfsCommands(),
             writes: shared.stagedWrites,
             usage: fuel.usage(),

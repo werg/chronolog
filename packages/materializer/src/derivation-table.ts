@@ -14,10 +14,6 @@ import {
   executeWasiProcV3, readWasiProcV3Descriptor, validateWasiProcV3Reads,
   WASI_PROC_V3_PROFILE, type ProcTopicQueryFn, type WasiProcV3Descriptor,
 } from './wasi-proc-v3.js'
-import {
-  readWasmLinuxStepDescriptor, runWasmLinuxStep, WASM_LINUX_STEP_PROFILE,
-  type WasmLinuxStepDescriptor, type WasmLinuxStepRunners,
-} from './wasm-linux-step-derivation.js'
 import type { createWasiProcessDescriptorRunner } from './wasi-process-derive-runner.js'
 import { DEFAULT_RUNTIME_MANIFEST } from '@chronolog/protocol'
 import type { ReducerInvocationInput, ReducerInvocationResult } from './quickjs-sandbox.js'
@@ -111,8 +107,6 @@ export interface DerivationTableOptions {
    */
   readonly refuse?: string
   readonly policy: DerivePolicy
-  /** Experimental Linux steps require execute policy and an exact public descriptor registration. */
-  readonly linuxStepRunners?: WasmLinuxStepRunners
   /** Explicit local consent, by exact descriptor reference, in addition to the binding grant. */
   readonly continuationRunners?: ContinuationRunners
   /** Reexecute up to this many missing predecessors per continuation request after restart (0–255, default 0). */
@@ -144,7 +138,7 @@ export interface DerivationTableOptions {
   readonly isDeterministicCode?: (code: string) => boolean
 }
 
-export type DerivationDescriptor = MachineDescriptor | WasiProcessDescriptor | WasiProcV3Descriptor | WasmLinuxStepDescriptor | ContinuationDescriptor
+export type DerivationDescriptor = MachineDescriptor | WasiProcessDescriptor | WasiProcV3Descriptor | ContinuationDescriptor
 
 function doesQueryLog(d: DerivationDescriptor): boolean {
   return (d.profile === MACHINE_PROFILE || d.profile === WASI_PROC_V3_PROFILE) && d.queriesLog === true
@@ -177,7 +171,6 @@ const READ_SET_LIMITS = { maxBytes: 65_536 + 12, maxNodes: 8192 + 1, maxDepth: 3
  */
 export class DerivationTable implements DeriveHost {
   readonly #options: DerivationTableOptions
-  readonly #linuxStepRunners: WasmLinuxStepRunners
   readonly #descriptors = new Map<string, DerivationDescriptor>()
   #wasiProcessRunner: ReturnType<typeof createWasiProcessDescriptorRunner> | undefined
   readonly #answers = new Map<string, DerivationAnswer>()
@@ -194,7 +187,6 @@ export class DerivationTable implements DeriveHost {
     if (options.policy.mode !== 'execute' && !(Number.isSafeInteger(options.policy.threshold) && options.policy.threshold >= 1)) {
       throw new Error('DERIVE_POLICY_THRESHOLD_INVALID')
     }
-    this.#linuxStepRunners = Object.freeze({ ...options.linuxStepRunners })
     // Capture consent before the first asynchronous read, including the policy and grants.
     const policy = options.policy.mode === 'execute' ? { mode: 'execute' as const } :
       { ...options.policy, trustedSigners: options.policy.trustedSigners === '*' ? '*' as const : new Set(options.policy.trustedSigners) }
@@ -271,16 +263,7 @@ export class DerivationTable implements DeriveHost {
       if (node === null) throw new MissingDependencyError(hash, 'cas')
       const raw = JSON.parse(new TextDecoder().decode(node.bytes)) as { profile?: unknown } | null
       if (raw?.profile === 'wasi-proc-v1') throw new Error('DERIVE_RUNTIME_UNAVAILABLE:wasi-proc-v1')
-      if (raw?.profile === WASM_LINUX_STEP_PROFILE) {
-        // A local executor is a second grant in addition to the log binding.
-        // Require both before consulting any answer or signed claim.
-        const runners = this.#linuxStepRunners
-        if (partition !== 'public' || this.#options.policy.mode !== 'execute' ||
-            !Object.hasOwn(runners, fn) || typeof runners[fn] !== 'function') {
-          throw new FoldInterruptedError({ reason: 'host-fault', detail: `DERIVE_RUNTIME_UNAVAILABLE:${WASM_LINUX_STEP_PROFILE}:${fn}` })
-        }
-        d = await readWasmLinuxStepDescriptor(this.#options.cas, fn)
-      } else if (raw?.profile === CONTINUATION_PROFILE) d = await readContinuationDescriptor(this.#options.cas, fn, partition)
+      if (raw?.profile === CONTINUATION_PROFILE) d = await readContinuationDescriptor(this.#options.cas, fn, partition)
       else if (raw?.profile === WASI_PROC_V3_PROFILE) d = await readWasiProcV3Descriptor(this.#options.cas, fn, partition)
       else if (raw?.profile === WASI_PROCESS_PROFILE) d = await readWasiProcessDescriptor(this.#options.cas, fn, partition)
       else d = await readMachineDescriptor(this.#options.cas, fn, partition)
@@ -341,7 +324,7 @@ export class DerivationTable implements DeriveHost {
       this.#pendingContinuations.set(keys.execKey, execution)
       try { await execution } finally { this.#pendingContinuations.delete(keys.execKey) }
       return
-    } else if (d.profile !== WASM_LINUX_STEP_PROFILE && policy.mode !== 'execute') {
+    } else if (policy.mode !== 'execute') {
       const taken = await this.#fromClaims(d, request, keys, policy, view)
       if (taken !== null && taken !== 'disputed') {
         this.#learn(taken)
@@ -638,7 +621,6 @@ export class DerivationTable implements DeriveHost {
    * descriptor that queries the log, in this view): the descriptor's `valid` query decides.
    */
   async #valid(d: DerivationDescriptor, request: DeriveRequest, reads: JsonValue, view?: DeriveView): Promise<boolean> {
-    if (d.profile === WASM_LINUX_STEP_PROFILE) return false
     if (d.profile === CONTINUATION_PROFILE) return false
     if (d.profile === WASI_PROCESS_PROFILE) return canonicalJson(reads, READ_SET_LIMITS) === canonicalJson({ context: request.context }, READ_SET_LIMITS)
     if (d.profile === WASI_PROC_V3_PROFILE) {
@@ -655,10 +637,6 @@ export class DerivationTable implements DeriveHost {
    * read set is the whole context.
    */
   async #execute(d: DerivationDescriptor, request: DeriveRequest, maxReplaySteps: number, view?: DeriveView): Promise<{ output: JsonValue; reads: JsonValue }> {
-    if (d.profile === WASM_LINUX_STEP_PROFILE) {
-      const output = await runWasmLinuxStep(this.cas, d, request, this.#linuxStepRunners[request.fn]!)
-      return { output, reads: { context: request.context } }
-    }
     if (d.profile === CONTINUATION_PROFILE) {
       const runner = this.#continuationRunners.get(request.fn)
       if (runner === undefined) throw new FoldInterruptedError({

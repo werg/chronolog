@@ -7,7 +7,7 @@ import { buildTestWasiProcWasm } from '../../materializer/src/wasi-process-test-
 
 describe('Layer 3 — derivation profile and invocation isolation', () => {
   it('cannot route a computation through another profile or authorize it with a forged persisted memo', async () => {
-    const profiles = fc.constantFrom<RegisteredDerivationProfile>('wasi-cas-v1', 'wasi-proc-v1', 'wasi-proc-v2', 'wasm-linux-step-experimental-v1')
+    const profiles = fc.constantFrom<RegisteredDerivationProfile>('wasi-cas-v1', 'wasi-proc-v1', 'wasi-proc-v2')
     await fc.assert(fc.asyncProperty(
       fc.tuple(profiles, profiles).filter(([a, b]) => a !== b),
       fc.uint8Array({ minLength: 1, maxLength: 64 }),

@@ -34,9 +34,9 @@ export type DerivationRunner = (
 export type WasiDerivationRunner = DerivationRunner
 
 /** Built-in QuickJS and replay profiles cannot be replaced by a host registration. */
-export type RegisteredDerivationProfile = Extract<DerivationProfile, 'wasi-cas-v1' | 'wasi-proc-v1' | 'wasi-proc-v2' | 'wasm-linux-step-experimental-v1'>
+export type RegisteredDerivationProfile = Extract<DerivationProfile, 'wasi-cas-v1' | 'wasi-proc-v1' | 'wasi-proc-v2'>
 
-/** A wildcard applies only within a WASI profile. Experimental Linux steps require an exact own key. */
+/** A wildcard applies within a WASI profile. */
 export type DerivationRunnerRegistry = Readonly<Partial<Record<RegisteredDerivationProfile, Readonly<Record<string, DerivationRunner>>>>>
 
 export interface DerivationMemoCache {
@@ -108,17 +108,9 @@ export async function evaluateDerivation(options: EvaluateDerivationOptions): Pr
   if (!drv.verifiable) throw new DerivationNotVerifiableError(drvHash)
   const registrations = drv.profile === 'wasi-cas-v1'
     ? options.runners?.[drv.profile] ?? options.wasiRunners
-    : drv.profile === 'wasi-proc-v1' || drv.profile === 'wasi-proc-v2' || drv.profile === 'wasm-linux-step-experimental-v1'
+    : drv.profile === 'wasi-proc-v1' || drv.profile === 'wasi-proc-v2'
       ? options.runners?.[drv.profile] : undefined
-  // An experimental Linux machine is authorized by exact function identity.
-  // A catch-all Wasm runner cannot admit arbitrary checkpoints or code.
-  const runner = drv.profile === 'wasm-linux-step-experimental-v1'
-    ? options.runners && Object.hasOwn(options.runners, drv.profile) && registrations && Object.hasOwn(registrations, drv.fn)
-      ? registrations[drv.fn] : undefined
-    : registrations?.[drv.fn] ?? registrations?.['*']
-  if (drv.profile === 'wasm-linux-step-experimental-v1' && typeof runner !== 'function') {
-    throw new Error(`DERIVATION_RUNNER_MISSING:${drv.profile}:${drv.fn}`)
-  }
+  const runner = registrations?.[drv.fn] ?? registrations?.['*']
   const hasCustomImports = options.imports !== undefined && Object.keys(options.imports).length > 0
   const memoEligible = !hasCustomImports && options.replayOptions === undefined
   const local = options.memo === undefined ? undefined : verifiedMemo.get(options.memo)?.get(drvHash)
