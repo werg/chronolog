@@ -9,9 +9,14 @@ type NativeZlib = {
  * Node's native zlib raw deflate/inflate (5–10x faster than pure-JS fflate), resolved synchronously
  * via `process.getBuiltinModule` so browser/Worker bundles never import `node:zlib` and fall back
  * to `fflate`. Both produce RFC 1951 streams; hashes cover plain canonical bytes only.
+ *
+ * Excluded on Cloudflare Workers (`workerd` with `nodejs_compat`): workerd exposes `node:zlib`,
+ * but its `inflateRawSync` enforces a tight internal memory cap and throws `RangeError: Memory
+ * limit exceeded` on normal CAS modules and pages (~64 KiB+).
  */
 const nativeZlib: NativeZlib | null = (() => {
   try {
+    if ((globalThis as { navigator?: { userAgent?: string } }).navigator?.userAgent === 'Cloudflare-Workers') return null
     const proc = (globalThis as { process?: { getBuiltinModule?: (id: string) => unknown } }).process
     const mod = proc?.getBuiltinModule?.('node:zlib') as NativeZlib | undefined
     return mod && typeof mod.deflateRawSync === 'function' && typeof mod.inflateRawSync === 'function' ? mod : null
