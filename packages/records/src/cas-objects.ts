@@ -39,7 +39,19 @@ const ALLOWED_BUILTINS = new Set<string>([
   'chronolog:derive',
 ])
 
-export type ChronologPackageRuntime = 'esm-quickjs' | 'wasm-pure' | 'hybrid'
+export type ChronologPackageRuntime = 'esm-quickjs' | 'wasm-pure' | 'hybrid' | 'wasi-proc-v3'
+export type ChronologWasmAbi = 'chronolog-wasm/v1' | 'wasi-proc-v3'
+
+export interface ChronologPackageToolMeta {
+  /** Named executable entrypoints relative to package files (e.g. `{ python3: 'bin/python3.wasm' }`). */
+  readonly bin?: Readonly<Record<string, string>>
+  /** Optional immutable CAS `chronolog-tree/v1` mounted read-only at `/pkg/<name>/lib`. */
+  readonly libRoot?: string
+  /** Default environment variables merged when spawning this tool. */
+  readonly env?: Readonly<Record<string, string>>
+  /** Short human/agent description. */
+  readonly description?: string
+}
 
 export interface ChronologPackageNode {
   readonly format: 'chronolog-pkg/v1'
@@ -55,7 +67,9 @@ export interface ChronologPackageNode {
   /** Capability allowlist for THIS package only */
   readonly builtins: readonly ChronologBuiltinName[]
   /** Optional WASM module entry (required when runtime === 'wasm-pure') */
-  readonly wasm?: { readonly entry: string; readonly abi: 'chronolog-wasm/v1' }
+  readonly wasm?: { readonly entry: string; readonly abi: ChronologWasmAbi }
+  /** Optional executable tool metadata for `runtime === 'wasi-proc-v3'` `/pkg/<name>` packages. */
+  readonly tool?: ChronologPackageToolMeta
 }
 
 /**
@@ -725,7 +739,7 @@ export function decodeEncBlobManifest(rawBytes: Uint8Array): CasEncryptedBlobMan
 
 export function assertValidPackageNode(pkg: ChronologPackageNode): ChronologPackageNode {
   if (pkg.format !== 'chronolog-pkg/v1') throw new Error('PKG_FORMAT_INVALID')
-  if (pkg.runtime !== 'esm-quickjs' && pkg.runtime !== 'wasm-pure' && pkg.runtime !== 'hybrid') {
+  if (pkg.runtime !== 'esm-quickjs' && pkg.runtime !== 'wasm-pure' && pkg.runtime !== 'hybrid' && pkg.runtime !== 'wasi-proc-v3') {
     throw new Error(`PKG_RUNTIME_INVALID:${String(pkg.runtime)}`)
   }
   if (pkg.name !== undefined && (typeof pkg.name !== 'string' || pkg.name.length === 0 || pkg.name.length > 256)) {
@@ -748,7 +762,7 @@ export function assertValidPackageNode(pkg: ChronologPackageNode): ChronologPack
     if (!Object.hasOwn(files, normTarget)) throw new Error(`PKG_EXPORT_MISSING_FILE:${subpath}:${normTarget}`)
     exportsMap[subpath] = normTarget
   }
-  if (pkg.runtime !== 'wasm-pure' && Object.keys(exportsMap).length === 0) {
+  if (pkg.runtime !== 'wasm-pure' && pkg.runtime !== 'wasi-proc-v3' && Object.keys(exportsMap).length === 0) {
     throw new Error('PKG_EXPORTS_EMPTY')
   }
 
@@ -767,16 +781,53 @@ export function assertValidPackageNode(pkg: ChronologPackageNode): ChronologPack
   }
   const builtins = [...builtinsSet].sort()
 
-  let wasm: { readonly entry: string; readonly abi: 'chronolog-wasm/v1' } | undefined
+  let wasm: { readonly entry: string; readonly abi: ChronologWasmAbi } | undefined
   if (pkg.wasm !== undefined) {
     const entry = normalizePosixPath(pkg.wasm.entry)
     if (!Object.hasOwn(files, entry)) throw new Error(`PKG_WASM_ENTRY_MISSING:${entry}`)
-    if (pkg.wasm.abi !== 'chronolog-wasm/v1') throw new Error(`PKG_WASM_ABI_INVALID:${String(pkg.wasm.abi)}`)
-    wasm = { entry, abi: 'chronolog-wasm/v1' }
+    if (pkg.wasm.abi !== 'chronolog-wasm/v1' && pkg.wasm.abi !== 'wasi-proc-v3') throw new Error(`PKG_WASM_ABI_INVALID:${String(pkg.wasm.abi)}`)
+    wasm = { entry, abi: pkg.wasm.abi }
   } else if (pkg.runtime === 'wasm-pure') {
     throw new Error('PKG_WASM_ENTRY_REQUIRED')
   }
 
+  let tool: ChronologPackageToolMeta | undefined
+  if (pkg.tool !== undefined) {
+    const raw = pkg.tool
+    let bin: Record<string, string> | undefined
+    if (raw.bin !== undefined) {
+      bin = {}
+      for (const [cmdName, relPath] of Object.entries(raw.bin).sort(compareEntryKeys)) {
+        if (!/^[A-Za-z0-9._-]{1,64}$/u.test(cmdName)) throw new Error(`PKG_TOOL_BIN_INVALID:${cmdName}`)
+        const normTarget = normalizePosixPath(relPath)
+        if (!Object.hasOwn(files, normTarget)) throw new Error(`PKG_TOOL_BIN_MISSING_FILE:${cmdName}:${normTarget}`)
+        bin[cmdName] = normTarget
+      }
+    }
+    let libRoot: string | undefined
+    if (raw.libRoot !== undefined) {
+      libRoot = casRef(parseCasRef(raw.libRoot))
+    }
+    let env: Record<string, string> | undefined
+    if (raw.env !== undefined) {
+      env = {}
+      for (const [k, v] of Object.entries(raw.env).sort(compareEntryKeys)) {
+        if (k.length === 0 || k.length > 128 || typeof v !== 'string' || v.length > 4096) throw new Error(`PKG_TOOL_ENV_INVALID:${k}`)
+        env[k] = v
+      }
+    }
+    let description: string | undefined
+    if (raw.description !== undefined) {
+      if (typeof raw.description !== 'string' || raw.description.length > 512) throw new Error('PKG_TOOL_DESCRIPTION_INVALID')
+      description = raw.description
+    }
+    tool = {
+      ...(bin !== undefined ? { bin } : {}),
+      ...(libRoot !== undefined ? { libRoot } : {}),
+      ...(env !== undefined ? { env } : {}),
+      ...(description !== undefined ? { description } : {}),
+    }
+  }
 
   return {
     format: 'chronolog-pkg/v1',
@@ -788,6 +839,7 @@ export function assertValidPackageNode(pkg: ChronologPackageNode): ChronologPack
     dependencies,
     builtins,
     ...(wasm === undefined ? {} : { wasm }),
+    ...(tool === undefined ? {} : { tool }),
   }
 }
 
@@ -824,6 +876,25 @@ export function encodePackageNode(pkg: ChronologPackageNode): {
       ['abi', clean.wasm.abi],
       ['entry', clean.wasm.entry],
     ]))
+  }
+  if (clean.tool !== undefined) {
+    const toolMap = new Map<CborMapKey, CborValue>()
+    if (clean.tool.bin !== undefined) {
+      const binMap = new Map<CborMapKey, CborValue>()
+      for (const [k, v] of Object.entries(clean.tool.bin)) binMap.set(k, v)
+      toolMap.set('bin', binMap)
+    }
+    if (clean.tool.description !== undefined) toolMap.set('description', clean.tool.description)
+    if (clean.tool.env !== undefined) {
+      const envMap = new Map<CborMapKey, CborValue>()
+      for (const [k, v] of Object.entries(clean.tool.env)) envMap.set(k, v)
+      toolMap.set('env', envMap)
+    }
+    if (clean.tool.libRoot !== undefined) {
+      toolMap.set('libRoot', clean.tool.libRoot)
+      linkSet.add(parseCasRef(clean.tool.libRoot))
+    }
+    map.set('tool', toolMap)
   }
   return { bytes: encodeCanonicalCbor(map), links: [...linkSet].sort() }
 }
@@ -865,14 +936,34 @@ export function tryDecodePackageNode(rawBytes: Uint8Array): ChronologPackageNode
     const name = map.get('name')
     const version = map.get('version')
     const rawWasm = map.get('wasm')
-    let wasm: { readonly entry: string; readonly abi: 'chronolog-wasm/v1' } | undefined
+    let wasm: { readonly entry: string; readonly abi: ChronologWasmAbi } | undefined
     if (rawWasm !== undefined) {
       if (!(rawWasm instanceof Map)) return null
       const wasmMap = rawWasm as ReadonlyMap<CborMapKey, CborValue>
       const entry = wasmMap.get('entry')
       const abi = wasmMap.get('abi')
-      if (typeof entry !== 'string' || abi !== 'chronolog-wasm/v1') return null
+      if (typeof entry !== 'string' || (abi !== 'chronolog-wasm/v1' && abi !== 'wasi-proc-v3')) return null
       wasm = { entry, abi }
+    }
+    const rawTool = map.get('tool')
+    let tool: ChronologPackageToolMeta | undefined
+    if (rawTool !== undefined) {
+      if (!(rawTool instanceof Map)) return null
+      const toolMap = rawTool as ReadonlyMap<CborMapKey, CborValue>
+      const rawBin = toolMap.get('bin')
+      const rawLibRoot = toolMap.get('libRoot')
+      const rawEnv = toolMap.get('env')
+      const rawDesc = toolMap.get('description')
+      if (rawBin !== undefined && !(rawBin instanceof Map)) return null
+      if (rawLibRoot !== undefined && typeof rawLibRoot !== 'string') return null
+      if (rawEnv !== undefined && !(rawEnv instanceof Map)) return null
+      if (rawDesc !== undefined && typeof rawDesc !== 'string') return null
+      tool = {
+        ...(rawBin instanceof Map ? { bin: toStringRecord(rawBin as ReadonlyMap<CborMapKey, CborValue>) } : {}),
+        ...(typeof rawLibRoot === 'string' ? { libRoot: rawLibRoot } : {}),
+        ...(rawEnv instanceof Map ? { env: toStringRecord(rawEnv as ReadonlyMap<CborMapKey, CborValue>) } : {}),
+        ...(typeof rawDesc === 'string' ? { description: rawDesc } : {}),
+      }
     }
     return assertValidPackageNode({
       format: 'chronolog-pkg/v1',
@@ -884,6 +975,7 @@ export function tryDecodePackageNode(rawBytes: Uint8Array): ChronologPackageNode
       dependencies: toStringRecord(rawDeps as ReadonlyMap<CborMapKey, CborValue>),
       builtins,
       ...(wasm === undefined ? {} : { wasm }),
+      ...(tool === undefined ? {} : { tool }),
     })
   } catch {
     return null
@@ -901,11 +993,14 @@ export interface PutPackageInput {
   readonly version?: string
   readonly runtime?: ChronologPackageRuntime
   /** POSIX path -> raw UTF-8 string or Uint8Array bytes */
-  readonly files: Readonly<Record<string, string | Uint8Array>>
+  readonly files?: Readonly<Record<string, string | Uint8Array>>
+  /** Optional pre-stored POSIX path -> `cas:sha256-...` file refs (avoids re-chunking large binaries). */
+  readonly fileRefs?: Readonly<Record<string, string>>
   readonly exports?: Readonly<Record<string, string>>
   readonly dependencies?: Readonly<Record<string, string>>
   readonly builtins?: readonly ChronologBuiltinName[]
-  readonly wasm?: { readonly entry: string; readonly abi: 'chronolog-wasm/v1' }
+  readonly wasm?: { readonly entry: string; readonly abi: ChronologWasmAbi }
+  readonly tool?: ChronologPackageToolMeta
 }
 
 /** Store all package files (as chronolog-blob/v1) and its chronolog-pkg/v1 manifest into CAS. */
@@ -916,7 +1011,10 @@ export async function putPackageDag(
 ): Promise<{ readonly hash: string; readonly ref: string; readonly manifest: ChronologPackageNode }> {
   const fileRefs: Record<string, string> = {}
   const enc = new TextEncoder()
-  for (const [rawPath, content] of Object.entries(input.files).sort(compareEntryKeys)) {
+  for (const [rawPath, ref] of Object.entries(input.fileRefs ?? {}).sort(compareEntryKeys)) {
+    fileRefs[normalizePosixPath(rawPath)] = casRef(parseCasRef(ref))
+  }
+  for (const [rawPath, content] of Object.entries(input.files ?? {}).sort(compareEntryKeys)) {
     const path = normalizePosixPath(rawPath)
     const bytes = typeof content === 'string' ? enc.encode(content) : content
     const stored = await putBlobDag(cas, bytes, partition)
@@ -924,7 +1022,7 @@ export async function putPackageDag(
   }
   const runtime = input.runtime ?? (input.wasm !== undefined && Object.keys(fileRefs).length === 1 ? 'wasm-pure' : 'esm-quickjs')
   const firstFile = Object.keys(fileRefs).sort()[0]
-  const exportsMap = input.exports ?? (runtime === 'wasm-pure' ? {} : (firstFile === undefined ? {} : { '.': firstFile }))
+  const exportsMap = input.exports ?? (runtime === 'wasm-pure' || runtime === 'wasi-proc-v3' ? {} : (firstFile === undefined ? {} : { '.': firstFile }))
   const manifest = assertValidPackageNode({
     format: 'chronolog-pkg/v1',
     ...(input.name === undefined ? {} : { name: input.name }),
@@ -935,6 +1033,7 @@ export async function putPackageDag(
     dependencies: input.dependencies ?? {},
     builtins: input.builtins ?? [],
     ...(input.wasm === undefined ? {} : { wasm: input.wasm }),
+    ...(input.tool === undefined ? {} : { tool: input.tool }),
   })
   const encoded = encodePackageNode(manifest)
   const hash = await cas.put(encoded.bytes, encoded.links, partition)

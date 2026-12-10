@@ -6,7 +6,7 @@ This document describes computationally verified derivations, including the sepa
 
 ## The model in brief
 
-1. **Derivation.** A `chronolog-drv/v2` node names a pinned `fn`, pinned inputs (private ones salted), params and limits. `profile` says how to re-run it: `quickjs-inline`, `wasi-cas-v1` (including the pinned esbuild-wasm packer), `wasi-proc-v2` (bounded deterministic processes), `chronolog-replay-v1` (snapshots and checkpoints), or `external` (not re-runnable, so `verifiable: false`).
+1. **Derivation.** A `chronolog-drv/v2` node names a pinned `fn`, pinned inputs (private ones salted), params and limits. `profile` says how to re-run it: `quickjs-inline`, `wasi-cas-v1` (including the pinned esbuild-wasm packer), `wasi-proc-v2` (bounded deterministic processes), `wasi-proc-v3` (Chronolog-native Wasm OS & resumable process trees over demand-paged `/mnt`, immutable CAS `/pkg`, and `chronolog_proc` imports), `chronolog-replay-v1` (snapshots and checkpoints), or `external` (not re-runnable, so `verifiable: false`).
 2. **Claim.** A signer vouches `{ kind, drvRef, outputRef, runtime, steps? }` with an ML-DSA-65 signature. Sealed snapshots carry their sealer's claim in the bundle header.
 3. **Use.** Every client independently verifies the computation. `ClaimVerifier` recomputes; a signer or quorum cannot substitute for that result.
 4. **Replay ancestry.** A previous computation (`base`) is independently replayed before its suffix. State-only asserted ancestry is rejected. Coverage identifies operations; it does not certify their computed state.
@@ -38,7 +38,7 @@ A `chronolog-drv/v2` node is canonical CBOR in the CAS:
 | Field | Meaning |
 |---|---|
 | `fn` | The pinned function (`cas:sha256-…`): a builder package, a WASI module, the replay engine descriptor, or an identifier of an external tool. |
-| `profile` | How `fn` runs: `quickjs-inline`, `wasi-cas-v1`, `wasi-proc-v2`, legacy `wasi-proc-v1`, `chronolog-replay-v1`, or `external` (not runnable by Chronolog). |
+| `profile` | How `fn` runs: `quickjs-inline`, `wasi-cas-v1`, `wasi-proc-v2`, `wasi-proc-v3`, legacy `wasi-proc-v1`, `chronolog-replay-v1`, or `external` (not runnable by Chronolog). |
 | `inputs` | `[{ name, ref }]` for public inputs, `[{ name, salted, sealed, group, epoch }]` for private ones, sorted by unique `name`. |
 | `params` | Canonical JSON parameters. |
 | `limits` | `maxMemoryBytes`, `maxFuel`. |
@@ -46,17 +46,12 @@ A `chronolog-drv/v2` node is canonical CBOR in the CAS:
 
 `evaluateDerivation()` runs a node deterministically (CAS to CAS) and memoizes `drvHash -> outputHash` only for complete recomputations. `derivationInputRefs(node)` and `derivationInput(node, name)` read public inputs.
 
-The opt-in `wasm-linux-step-experimental-v1` profile dispatches **only** an exact,
-own function key. It has no wildcard, legacy WASI alias or built-in executor. Its
-function is a content-addressed descriptor binding limits and a program manifest
-for the transformed kernel, userspace, boot images and adapter policy. The registered adapter must verify
-those pins, admit a bounded predecessor, and publish only a complete successor.
-A step proves the transition conditional on its input; verify ancestry back to
-an accepted seed separately. Existing pinned standard modules retain their old
-profile vocabulary. The revised builders and publications readers recognize the
-new descriptor; this does not turn it into a production guest ABI.
+The `wasi-proc-v3` profile (`putWasiProcV3Descriptor`, format `chronolog-wasi-process-descriptor/v2`) is the primary Chronolog-native Wasm process and process-tree runtime:
+- Mounts `chronolog/vfs` demand-paged at `/mnt` with fine-grained path/directory read-set digests (`validateWasiProcV3Reads`), immutable CAS `/pkg/<name>` tool packages (`chronolog-pkg/v1`, `runtime: 'wasi-proc-v3'`, including lazy CAS `tool.libRoot` trees), and ephemeral `/tmp`.
+- Exposes direct `chronolog_proc` host imports (`log_query`, `sql_query`, `sql_exec`, `source_query`, `source_push`, `cas_get`, `cas_put`, `sha256`, `sha1`, `deflate_raw`, `inflate_raw`, `spawn`, `await_input`, `poll_event`) and supports Asyncify 4 KiB Merkle-paged resumable continuations inside `chronolog/proc-tree` (`chronolog-proc-spec/v1`).
+- Supports `JetRegistry` local acceleration with deterministic differential audit & quarantine, global context-free cross-log memoization when `reads.pure === true`, and non-blocking `attest: 'deferred'` execution claims for low-contention shared computers.
 
-For resumable execution through a reducer, see [finite continuation
+For finite standalone continuation chains, see [finite continuation
 chains](CONTINUATION_CHAINS.md). The separate `wasm-continuation-v1` adapter
 requires a pinned local runner and an accepted seed. A reader re-executes each
 edge before using its stored step reference as a predecessor.

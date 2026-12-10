@@ -259,7 +259,8 @@ function resolveExecutableWasm(
   refOrHash: string,
   partition: CasPartition | 'any',
   onMissing: (hash: string) => never,
-): { readonly wasmHash: string; readonly bytes: Uint8Array } {
+  binName?: string,
+): { readonly wasmHash: string; readonly bytes: Uint8Array; readonly toolEnv?: Readonly<Record<string, string>> } {
   const hash = tryParseCasRef(refOrHash) ?? refOrHash
   if (!HEX64_RE.test(hash)) throw new Error(`WASI_PROC_V3_INVALID_HASH:${refOrHash}`)
   const node = cas.getSyncView(hash, partition)
@@ -272,11 +273,17 @@ function resolveExecutableWasm(
     return { wasmHash: hash, bytes: blobBytes }
   }
   const pkg = decodePackageNode(node.bytes)
-  const entry = pkg.wasm?.entry ?? pkg.exports['.']
+  const binEntry = binName !== undefined ? pkg.tool?.bin?.[binName] : undefined
+  const firstBin = pkg.tool?.bin !== undefined ? Object.values(pkg.tool.bin)[0] : undefined
+  const entry = binEntry ?? pkg.wasm?.entry ?? firstBin ?? pkg.exports['.']
   if (entry === undefined || pkg.files[entry] === undefined) throw new Error('WASI_PROC_V3_PKG_ENTRY_MISSING')
   const entryHash = parseCasRef(pkg.files[entry])
   const entryBytes = readBlobDagSync(cas, entryHash, partition, onMissing)
-  return { wasmHash: entryHash, bytes: entryBytes }
+  return {
+    wasmHash: entryHash,
+    bytes: entryBytes,
+    ...(pkg.tool?.env !== undefined ? { toolEnv: pkg.tool.env } : {}),
+  }
 }
 
 // --- Demand-paged VFS + /pkg + /tmp overlay ------------------------------------------------------
@@ -473,16 +480,41 @@ class DemandVfs {
             addParents(p)
           }
         }
-        parsed = true
-      } catch { /* try tree node */ }
-      if (!parsed) {
-        const tree = decodeTreeNode(node.bytes)
-        for (const [rawPath, fref] of Object.entries(tree.entries)) {
-          const p = normPath(rawPath)
-          if (p !== null && p !== '/') {
-            files.set(p, parseCasRef(fref))
-            addParents(p)
+        // Mount demand-paged immutable CAS library tree (`tool.libRoot`) read-only under `/pkg/<name>/lib/...`
+        if (pkg.tool?.libRoot !== undefined) {
+          const libHash = parseCasRef(pkg.tool.libRoot)
+          const libNode = this.#cas.getSyncView(libHash, this.#partition)
+          if (libNode === null) return this.#onMissing(libHash)
+          const libTree = decodeTreeNode(libNode.bytes)
+          dirs.add('/lib')
+          for (const [rawPath, fref] of Object.entries(libTree.entries)) {
+            const rel = normPath(rawPath)
+            if (rel !== null && rel !== '/') {
+              const p = `/lib${rel}`
+              files.set(p, parseCasRef(fref))
+              addParents(p)
+            }
           }
+        }
+        parsed = true
+      } catch (err) {
+        if (err instanceof MissingDependencyError) throw err
+        /* try tree or chunked blob node */
+      }
+      if (!parsed) {
+        try {
+          const tree = decodeTreeNode(node.bytes)
+          for (const [rawPath, fref] of Object.entries(tree.entries)) {
+            const p = normPath(rawPath)
+            if (p !== null && p !== '/') {
+              files.set(p, parseCasRef(fref))
+              addParents(p)
+            }
+          }
+          parsed = true
+        } catch {
+          // Chunked chronolog-blob/v1 executable binary
+          files.set(`/${name}.wasm`, hash)
         }
       }
     }
@@ -869,6 +901,7 @@ interface SharedProcState {
   readonly cas: ContentAddressedStore
   readonly partition: CasPartition
   readonly descriptor: WasiProcV3Descriptor
+  readonly packages: Readonly<Record<string, string>>
   readonly timeMs: number
   readonly intentId: string
   spawnCount: number
@@ -1462,7 +1495,7 @@ function runSingleWasmInstance(
       }
       chargeHost(reqLen >>> 0)
       const targetRef = typeof req.package === 'string'
-        ? shared.descriptor.packages?.[req.package]
+        ? shared.packages[req.package]
         : typeof req.program === 'string' && shared.admittedCas.has(tryParseCasRef(req.program) ?? req.program)
           ? req.program
           : undefined
@@ -1470,13 +1503,17 @@ function runSingleWasmInstance(
         return writeOut(utf8(JSON.stringify({ ok: false, code: 'proc:unknown_package' })), outPtr, outCap)
       }
       shared.spawnCount++
-      const childExec = resolveExecutableWasm(shared.cas, targetRef, shared.partition, shared.onMissing)
+      const childArgs = Array.isArray(req.args) ? req.args.map(String) : [req.package ?? 'child']
+      const childExec = resolveExecutableWasm(shared.cas, targetRef, shared.partition, shared.onMissing, req.package ?? childArgs[0])
       const childStdin = typeof req.stdinBase64 === 'string'
         ? base64ToBytes(req.stdinBase64)
         : typeof req.stdin === 'string' ? utf8(req.stdin) : new Uint8Array(0)
+      const baseEnv = isRecord(req.env)
+        ? Object.fromEntries(Object.entries(req.env).map(([k, v]) => [k, String(v)]))
+        : invocation.env
       const childRes = runSingleWasmInstance(shared, childExec.wasmHash, childExec.bytes, {
-        args: Array.isArray(req.args) ? req.args.map(String) : [req.package ?? 'child'],
-        env: isRecord(req.env) ? Object.fromEntries(Object.entries(req.env).map(([k, v]) => [k, String(v)])) : invocation.env,
+        args: childArgs,
+        env: childExec.toolEnv !== undefined ? { ...childExec.toolEnv, ...baseEnv } : baseEnv,
         cwd: typeof req.cwd === 'string' ? req.cwd : invocation.cwd,
         stdin: childStdin,
       }, depth + 1)
@@ -1565,6 +1602,12 @@ export async function executeWasiProcV3(options: ExecuteWasiProcV3Options): Prom
   const maxFuel = typeof inputs.maxFuel === 'number' && Number.isSafeInteger(inputs.maxFuel) && inputs.maxFuel > 0
     ? Math.min(inputs.maxFuel, descriptor.maxFuel)
     : descriptor.maxFuel
+  const effectivePackages: Record<string, string> = { ...(descriptor.packages ?? {}) }
+  if (isRecord(inputs.packages)) {
+    for (const [k, v] of Object.entries(inputs.packages)) {
+      if (PKG_NAME_RE.test(k) && typeof v === 'string' && CAS_REF_RE.test(v)) effectivePackages[k] = v
+    }
+  }
 
   const programHash = parseCasRef(descriptor.program)
   const runCanonical = async (): Promise<{ readonly output: JsonValue; readonly reads: WasiProcV3Reads }> => {
@@ -1584,7 +1627,7 @@ export async function executeWasiProcV3(options: ExecuteWasiProcV3Options): Prom
           cas,
           partition,
           treeRoot,
-          packages: descriptor.packages ?? {},
+          packages: effectivePackages,
           timeMs,
           onMissing,
         })
@@ -1600,6 +1643,7 @@ export async function executeWasiProcV3(options: ExecuteWasiProcV3Options): Prom
           cas,
           partition,
           descriptor,
+          packages: effectivePackages,
           timeMs,
           intentId,
           spawnCount: 0,
