@@ -18,7 +18,7 @@ Every structured node is canonical CBOR (or canonical JSON for nodes reducers pa
 | --- | --- |
 | `chronolog-blob/v1` | Files up to 64 KiB are a single raw leaf (`links: []`); larger files form a 64-way fanout tree of 64 KiB leaves (`putBlobDag`, `readBlobDag`, `statBlobDag`, `blobDagIndex`). Used by `session.content.put(bytes, { visibility: 'public' })` and `publishRelease()`. |
 | `chronolog-enc-blob/v1` | Manifest of 64 KiB chunks encrypted under a key-group epoch key. The manifest and ciphertext chunks may live in public CAS; plaintext stays private. `ContentReference.id` is the manifest CAS root, enabling exact closure transfer; readers decrypt lazily using the original application scope and epoch key. |
-| `chronolog-pkg/v1` | Executable package (`putPackageDag`): `runtime` (`'esm-quickjs' \| 'wasm-pure' \| 'hybrid' \| 'wasi-proc-v3'`), `files` (POSIX path to blob ref), subpath `exports`, package-scoped `dependencies`, a per-package `builtins` allowlist (`chronolog:crypto`, `chronolog:cas`, `chronolog:sqlite`, `chronolog:wasm`), optional `wasm` (`{ entry, abi: 'chronolog-wasm/v1' \| 'wasi-proc-v3' }`), and optional `tool` (`{ bin, libRoot, env, description }`) for `/pkg/<name>` WASI tool packages with demand-paged CAS library trees. Provenance lives outside the package: a `$reducers` binding or `chronolog/registry` release names its `derivation`. |
+| `chronolog-pkg/v1` | Executable package (`putPackageDag`): `runtime` (`'esm-quickjs' \| 'wasm-pure' \| 'hybrid' \| 'wasi-proc-v3'`), `files` (POSIX path to blob ref), subpath `exports`, package-scoped `dependencies`, a per-package `builtins` allowlist (`chronolog:crypto`, `chronolog:cas`, `chronolog:sqlite`, `chronolog:wasm`), optional `wasm` (`{ entry, abi: 'chronolog-wasm/v1' \| 'wasi-proc-v3' }`), and optional `tool` (`{ bin, libRoot, env, description, schema }`) for `/pkg/<name>` WASI tool packages with demand-paged CAS library trees. Provenance lives outside the package: a `$reducers` binding or `chronolog/registry` release names its `derivation`. |
 | `chronolog-tree/v1` | Canonical sorted directory tree: source trees, npm/JSR tarball ingestion, and `$publications` release roots (`treeRoot`). A release names each file twice, each for one job: `files[].hash` is the SHA-256 of the bytes (what a host stores and HTTP readers verify), and `treeRoot` maps each path to its `chronolog-blob/v1` ref (how peers and CAS mirrors address it). Every release carries a `treeRoot` (`publication_tree_root_required`): without it no peer could address, retain or recover the files once a host drops them; `publishRelease` computes it from bytes and requires the signed one for files given by hash only. |
 | `chronolog-cas-map/v1` | The one persistent content-addressed map over 32-byte keys: a hash-array-mapped trie (16-way branches indexed by `SHA-256("chronolog-cas-map/v1 position" ‖ key)`, leaves of ≤ 32 entries) whose shape depends only on the key set. Every node binds its value `kind` (`history-op`, `exec-op`, `exec-handle`); every read checks position prefixes and parent-claimed counts. Lookups read O(log₁₆ n) small nodes and updates rewrite only touched paths. |
 | `chronolog-history/v4` | Exact signed operations: a `history-op` map (op id → ordering header + signed-body hash; each body stored as raw `[tag, coreBytes, signature]`) plus explicit links to payload resources, nested histories and attachment roots. Extending a history rewrites only the touched map paths without fetching old signed bodies; explicit links retain the dependency closure for transfer and GC. |
@@ -70,3 +70,34 @@ Both execution state (`chronolog-exec/v4`) and replay history (`chronolog-histor
 
 - **`packReducers()` and `packNpmTarball()`:** deterministic esbuild bundling of TypeScript/JS and npm/JSR packages (ESM, tree-shaken), the static determinism linter (`lintDeterminism`), minimal `builtins` detection (`detectRequiredBuiltins`), `chronolog-pkg/v1` + `chronolog-drv/v2` output, and `chronolog.lock.json` lockfiles. The result plugs into `createLogGenesis({ bundle })` or `session.installPackage(...)`. See the [package README](../packages/pack/README.md).
 - **Registry log (`createRegistryGenesis` + `RegistryClient`):** an ordinary Chronolog log running `chronolog/registry` (SQLite + FTS5 search, releases, signed build and audit attestations) for public or organization-private package discovery and verified installation.
+
+
+### Selecting and mounting a WASI tool
+
+`await registry.versions(name)` returns release candidates from a registry running the current standard program. The underlying `packages.versions` query accepts `{ name, after?, limit? }` and returns at most 100 records in ascending binary version order. Pass the previous page's last version as the exclusive cursor. A candidate carries `name`, `version`, `pkgRef`, `drvRef`, `runtime` and `revoked`. Both publisher revocations and revoked audit verdicts mark a candidate as revoked.
+
+Filter out revoked candidates and apply the channel's version range semantics locally. Binary ordering puts `3.13` before `3.9`. Call `registry.resolve(name, version)` on the selected version and recheck the exact package and derivation references, revocations and trusted claims before installing. Keep the exact pins in the lock. Existing registry logs need a standard program upgrade before they can answer the new query.
+
+For a language runtime, store the library tree separately and mount the resulting package under the same name as its home directory.
+
+```ts
+import { putPackageDag, putTreeDag } from '@chronolog/records'
+
+const lib = await putTreeDag(cas, stdlibFiles)
+const python = await putPackageDag(cas, {
+  name: 'python3',
+  runtime: 'wasi-proc-v3',
+  files: { 'bin/python3.wasm': wasmBytes },
+  wasm: { entry: 'bin/python3.wasm', abi: 'wasi-proc-v3' },
+  tool: {
+    bin: { python3: 'bin/python3.wasm', py: 'bin/python3.wasm' },
+    libRoot: lib.ref,
+    env: { PYTHONHOME: '/pkg/python3' },
+    schema: { format: 'chronolog-tool/v1', input: { type: 'object' } },
+  },
+})
+```
+
+Set the process descriptor's `program` to `python.ref` and its `packages` to `{ python3: python.ref }`. The regular WASI runner selects a root bin by `args[0]` or uses the default entry. The spawn API looks up the requested package name in the mount table first. Mount a second alias explicitly to spawn it by name. Invocation variables override package environment defaults.
+
+The optional JSON `tool.schema` participates in the package hash and gives discovery clients a portable description. It grants no execution rights. The CAS codec reserves the singleton string property `$f` for floating point numbers.

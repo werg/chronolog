@@ -51,6 +51,10 @@ The `wasi-proc-v3` profile (`putWasiProcV3Descriptor`, format `chronolog-wasi-pr
 - Exposes direct `chronolog_proc` host imports (`log_query`, `sql_query`, `sql_exec`, `source_query`, `source_push`, `cas_get`, `cas_put`, `sha256`, `sha1`, `deflate_raw`, `inflate_raw`, `spawn`, `await_input`, `poll_event`) and supports Asyncify 4 KiB Merkle-paged resumable continuations inside `chronolog/proc-tree` (`chronolog-proc-spec/v1`).
 - Supports `JetRegistry` local acceleration with deterministic differential audit & quarantine, global context-free cross-log memoization when `reads.pure === true`, and non-blocking `attest: 'deferred'` execution claims for low-contention shared computers.
 
+In the ordinary `executeWasiProcV3` command path, `fd_read` and `fd_pread` copy only the requested ranges from committed drive files and immutable package blobs into guest buffers. A package directory can be inspected without fetching its `libRoot` index. A file stat reads its blob root to determine logical size. The first write to a committed drive file still materializes a writable copy. Repeated append writes grow that copy geometrically. The per-invocation program cache reuses compiled modules on CAS and query retries while each execution gets fresh guest memory.
+
+The virtual `/dev` directory offers `stdin`, `stdout`, `stderr`, `null`, `zero` and `full`. Stream aliases refer to this invocation's descriptors. Writes to `full` report `ENOSPC`. `fd_allocate` can extend a writable file up to the descriptor's memory ceiling. The separate resumable quantum adapter retains its own descriptor model.
+
 For finite standalone continuation chains, see [finite continuation
 chains](CONTINUATION_CHAINS.md). The separate `wasm-continuation-v1` adapter
 requires a pinned local runner and an accepted seed. A reader re-executes each

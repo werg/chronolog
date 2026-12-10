@@ -1,6 +1,7 @@
 import {
   assertCanonicalCbor,
   DEFAULT_DECODE_LIMITS,
+  JSON_VALUE_LIMITS,
   equalBytes,
   encodeCanonicalCbor,
   type CborMapKey,
@@ -42,7 +43,13 @@ const ALLOWED_BUILTINS = new Set<string>([
 export type ChronologPackageRuntime = 'esm-quickjs' | 'wasm-pure' | 'hybrid' | 'wasi-proc-v3'
 export type ChronologWasmAbi = 'chronolog-wasm/v1' | 'wasi-proc-v3'
 
+/** Portable JSON metadata, with no dependency from records on the protocol package. */
+export type ChronologToolSchema = null | boolean | number | string
+  | readonly ChronologToolSchema[] | { readonly [key: string]: ChronologToolSchema }
+
 export interface ChronologPackageToolMeta {
+  /** Optional chronolog-tool/v1 discovery schema. Metadata never grants a capability. */
+  readonly schema?: ChronologToolSchema
   /** Named executable entrypoints relative to package files (e.g. `{ python3: 'bin/python3.wasm' }`). */
   readonly bin?: Readonly<Record<string, string>>
   /** Optional immutable CAS `chronolog-tree/v1` mounted read-only at `/pkg/<name>/lib`. */
@@ -804,6 +811,26 @@ export function decodeEncBlobManifest(rawBytes: Uint8Array): CasEncryptedBlobMan
 // chronolog-pkg/v1 — Executable Package Merkle-DAG
 // ---------------------------------------------------------------------------
 
+function normalizeToolSchema(input: unknown): ChronologToolSchema {
+  let remaining = JSON_VALUE_LIMITS.maxNodes
+  function visit(value: unknown, depth: number): ChronologToolSchema {
+    if (--remaining < 0 || depth > JSON_VALUE_LIMITS.maxDepth) throw new Error('PKG_TOOL_SCHEMA_LIMIT')
+    if (value === null || typeof value === 'string' || typeof value === 'boolean') return value
+    if (typeof value === 'number' && Number.isFinite(value)) return Object.is(value, -0) ? 0 : value
+    if (Array.isArray(value)) return Array.from(value, item => visit(item, depth + 1))
+    if (typeof value !== 'object' || (Object.getPrototypeOf(value) !== Object.prototype && Object.getPrototypeOf(value) !== null)) {
+      throw new Error('PKG_TOOL_SCHEMA_INVALID')
+    }
+    const entries = Object.entries(value)
+    // A singleton string $f is reserved by the CAS JSON/CBOR codec for fractional values.
+    if (entries.length === 1 && entries[0]![0] === '$f' && typeof entries[0]![1] === 'string') {
+      throw new Error('PKG_TOOL_SCHEMA_RESERVED_FLOAT')
+    }
+    return Object.fromEntries(entries.map(([k, v]) => [k, visit(v, depth + 1)]))
+  }
+  return visit(input, 0)
+}
+
 export function assertValidPackageNode(pkg: ChronologPackageNode): ChronologPackageNode {
   if (pkg.format !== 'chronolog-pkg/v1') throw new Error('PKG_FORMAT_INVALID')
   if (pkg.runtime !== 'esm-quickjs' && pkg.runtime !== 'wasm-pure' && pkg.runtime !== 'hybrid' && pkg.runtime !== 'wasi-proc-v3') {
@@ -889,6 +916,7 @@ export function assertValidPackageNode(pkg: ChronologPackageNode): ChronologPack
       description = raw.description
     }
     tool = {
+      ...(raw.schema === undefined ? {} : { schema: normalizeToolSchema(raw.schema) }),
       ...(bin !== undefined ? { bin } : {}),
       ...(libRoot !== undefined ? { libRoot } : {}),
       ...(env !== undefined ? { env } : {}),
@@ -951,6 +979,7 @@ export function encodePackageNode(pkg: ChronologPackageNode): {
       for (const [k, v] of Object.entries(clean.tool.bin)) binMap.set(k, v)
       toolMap.set('bin', binMap)
     }
+    if (clean.tool.schema !== undefined) toolMap.set('schema', unknownToCbor(clean.tool.schema))
     if (clean.tool.description !== undefined) toolMap.set('description', clean.tool.description)
     if (clean.tool.env !== undefined) {
       const envMap = new Map<CborMapKey, CborValue>()
@@ -1021,11 +1050,13 @@ export function tryDecodePackageNode(rawBytes: Uint8Array): ChronologPackageNode
       const rawLibRoot = toolMap.get('libRoot')
       const rawEnv = toolMap.get('env')
       const rawDesc = toolMap.get('description')
+      const rawSchema = toolMap.get('schema')
       if (rawBin !== undefined && !(rawBin instanceof Map)) return null
       if (rawLibRoot !== undefined && typeof rawLibRoot !== 'string') return null
       if (rawEnv !== undefined && !(rawEnv instanceof Map)) return null
       if (rawDesc !== undefined && typeof rawDesc !== 'string') return null
       tool = {
+        ...(rawSchema === undefined ? {} : { schema: cborToUnknown(rawSchema) as ChronologToolSchema }),
         ...(rawBin instanceof Map ? { bin: toStringRecord(rawBin as ReadonlyMap<CborMapKey, CborValue>) } : {}),
         ...(typeof rawLibRoot === 'string' ? { libRoot: rawLibRoot } : {}),
         ...(rawEnv instanceof Map ? { env: toStringRecord(rawEnv as ReadonlyMap<CborMapKey, CborValue>) } : {}),

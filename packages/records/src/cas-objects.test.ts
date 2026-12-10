@@ -65,6 +65,22 @@ describe('Unified CAS Merkle-DAG objects', () => {
     expect(namedInputs.__proto__).toBe(tree.ref)
   })
 
+  it('pins portable tool schemas without changing the hash of packages that omit them', async () => {
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const base = {
+      runtime: 'wasi-proc-v3' as const, files: { 'bin/run.wasm': Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0) },
+      tool: { bin: { run: 'bin/run.wasm' } },
+    }
+    const schema = { format: 'chronolog-tool/v1', input: { type: 'number', minimum: 0.5 }, examples: [null, false, 1] }
+    const put = (value: typeof schema) => putPackageDag(cas, { ...base, tool: { ...base.tool, schema: value } })
+    const stored = await put(schema)
+    expect(decodePackageNode((await cas.get(stored.hash))!.bytes).tool?.schema).toEqual(schema)
+    expect((await put({ examples: schema.examples, input: schema.input, format: schema.format })).hash).toBe(stored.hash)
+    expect((await putPackageDag(cas, base)).hash).not.toBe(stored.hash)
+    await expect(put({ ...schema, examples: [NaN] })).rejects.toThrow('PKG_TOOL_SCHEMA_INVALID')
+    await expect(put({ ...schema, examples: [Infinity] })).rejects.toThrow('PKG_TOOL_SCHEMA_INVALID')
+  })
+
   it('stores, stats, reads, and streams small and multi-chunk chronolog-blob/v1 DAGs', async () => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
 
