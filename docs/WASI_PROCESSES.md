@@ -118,11 +118,18 @@ publish no guest page writes. Missing input content, failed storage, unavailable
 execution support and a host's refusal to grow memory below its bound interrupt
 the fold; they never become successful output or deterministic guest refusal.
 Malformed canonical blob, file-tree and page-graph inputs return `wasi:invalid_input`.
-Invalid source Wasm and imports outside the profile's supported functions
-return `wasi:module_rejected`. An engine failure while compiling or linking
-validated code with supported imports leaves the request available for retry.
-Guest pointer ranges are checked explicitly before WASI memory reads or writes;
-an invalid range is `wasi:trap`. Host allocation `RangeError`s remain host faults.
+Invalid source Wasm, unsupported imports and mismatched parameter or result
+types return `wasi:module_rejected`. Each occurrence of a function import is
+checked against the profile, including unused imports. A host supplying only
+a precompiled module must validate its source with `compileWasiProcessModule`
+at build time and bind the module to that source's hash.
+
+A guest trap while initializing an active segment returns `wasi:trap`, as does
+an out-of-bounds guest buffer. Both `fd_read` and `fd_pread` snapshot the
+vector table before copying data, so a read that overwrites a later descriptor
+still uses its original destination and length. Engine failures while compiling
+or linking validated code and host allocation failures leave the request
+available for retry.
 
 The existing execute, trust and claims-only policies apply unchanged. Claimed
 answers must still be independently executed before checkpoints or effects leave

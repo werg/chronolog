@@ -7954,7 +7954,7 @@ export class LogSession {
   async fetchContent(hashes: readonly string[], limits?: ContentFetchLimits, progress?: {
     /** Bytes of the nodes each answer brought (a prefetch's progress). */
     readonly onBytes?: (bytes: number) => void
-    /** Stop between answers (a cancelled prefetch). */
+    /** Stop between local reads and host requests when a prefetch is cancelled. */
     readonly signal?: AbortSignal
     /** `false`: fetch the named nodes alone, not what they link (pages of a working set). */
     readonly links?: false
@@ -7976,10 +7976,10 @@ export class LogSession {
         if (seen.has(h)) continue
         seen.add(h)
         const node = await cas.get(h, 'public')
+        progress?.signal?.throwIfAborted()
         if (node === null) todo.push(h)
         else if (progress?.links !== false) for (const link of node.links) if (!seen.has(link)) want.push(link)
       }
-      progress?.signal?.throwIfAborted()
       if (todo.length === 0) continue
       const got = await this.host.getContent(this.logId, todo, { encodings: ['deflate-raw'] })
       if (got.absent.length > 0) throw new Error(`CONTENT_MISSING:${got.absent[0]}`)

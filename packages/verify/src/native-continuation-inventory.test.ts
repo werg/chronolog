@@ -60,11 +60,12 @@ it('enumerates every engine state surface and names explicit reconstruction obli
   expect((guest.exports.run as () => number)()).toBe(5)
 })
 
-it('preserves a leading U+FEFF in both memory import names', () => {
-  const program = prepare(`(module (import "\\ef\\bb\\bfenv" "\\ef\\bb\\bfmemory" (memory 1 1 shared))
+it('preserves a leading U+FEFF in both parts of a memory import', () => {
+  const program = prepare(String.raw`(module (import "\ef\bb\bfenv" "\ef\bb\bfmemory" (memory 1 1 shared))
     (func (export "run") (result i32) (i32.load (i32.const 0))))`)
   const expected = { module: '\uFEFFenv', name: '\uFEFFmemory' }
-  expect(program.reconstructionInventory.memories[0]!.import).toEqual(expected)
+  expect(program.reconstructionInventory.memories[0]?.import).toEqual(expected)
+  expect(program.inventory.imports).toContainEqual({ ...expected, kind: 'memory' })
   expect(WebAssembly.Module.imports(new WebAssembly.Module(program.bytes))).toContainEqual({ ...expected, kind: 'memory' })
 })
 

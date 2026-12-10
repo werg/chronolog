@@ -56,20 +56,37 @@ describe('bounded public content retrieval', () => {
       modules: { cas: partial, sandbox: new QuickJsSandbox() } })
     expect(await legacy.fetchContent([source.root])).toBe(2)
     expect(await partial.getRaw(source.left, 'public')).toEqual(source.encoded.get(source.left))
-    const controller = new AbortController()
-    const get = partial.get.bind(partial)
-    const reads = vi.spyOn(partial, 'get').mockImplementationOnce(async (...args) => {
-      const node = await get(...args)
-      controller.abort(new Error('prefetch cancelled'))
-      return node
-    })
-    try {
-      await expect(legacy.fetchContent([source.root], undefined, { signal: controller.signal })).rejects.toThrow('prefetch cancelled')
-      expect(reads).toHaveBeenCalledTimes(1)
-    } finally { reads.mockRestore() }
     // Cached data consumes the same closure budget as a cold transfer.
     await expect(reader.fetchContent([source.root], limits({ maxBytes: source.bytes - 1 })))
       .rejects.toThrow('CONTENT_FETCH_LIMIT_EXCEEDED:bytes')
+  })
+
+  it('stops a cancelled prefetch during cached reads, including the last leaf', async () => {
+    const source = await graph()
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const reader = new LogSession({
+      logId: 'a'.repeat(64), identity: createLogIdentity(), host,
+      domains: [{ domain: 'files', label: 'public', isDefaultDomain: true, topics: ['files'], order: 'arrival' }],
+      modules: { cas: source.cas, sandbox: new QuickJsSandbox() },
+    })
+    const read = source.cas.get.bind(source.cas)
+    const requests = vi.spyOn(host, 'getContent')
+    for (const stopAfter of [0, 1, 2, 3]) {
+      const controller = new AbortController()
+      const reason = new Error('no longer needed')
+      let reads = 0
+      if (stopAfter === 0) controller.abort(reason)
+      const spy = vi.spyOn(source.cas, 'get').mockImplementation(async (...args) => {
+        const node = await read(...args)
+        if (++reads === stopAfter) controller.abort(reason)
+        return node
+      })
+      await expect(reader.fetchContent([source.root], undefined, { signal: controller.signal })).rejects.toBe(reason)
+      expect(reads).toBe(stopAfter)
+      spy.mockRestore()
+    }
+    expect(await reader.fetchContent([source.root])).toBe(0)
+    expect(requests).not.toHaveBeenCalled()
   })
 
   it('publishes only what the host does not hold yet: a second root sharing a subtree sends just its new nodes', async () => {

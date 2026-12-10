@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { utf8 } from '@chronolog/canonical'
 import type { JsonValue } from '@chronolog/protocol'
-import { ContentAddressedStore, contentResourceHashes } from '@chronolog/records'
+import { ContentAddressedStore, contentResourceHashes, parseCasRef } from '@chronolog/records'
 import { DerivationTable } from './derivation-table.js'
 import { continuationFixture } from './continuation-test-fixture.js'
 import { ContinuationChain, continuationDefinitionRef, continuationRequest,
@@ -80,23 +80,27 @@ describe('finite continuation prefixes through the existing derivation table', (
     } finally { env.dispose() }
   })
 
-  it('keeps an ordinary machine claim provisional on a claims-only reader', async () => {
+  it('does not execute an eligible machine claim during claims-only advancement or tail verification', async () => {
     const env = await continuationFixture()
     try {
-      const producer = env.createTable(), chain = await env.open(producer.table)
-      const request = continuationRequest(env.definition, chain.frontier)
-      const target = await chain.advance({ target: 1, maxTransitions: 1 })
+      const producer = env.createTable(), source = await env.open(producer.table)
+      const request = continuationRequest(env.definition, source.frontier)
+      const target = await source.advance({ target: 1, maxTransitions: 1 })
       const { outputRoot, readsRoot } = producer.table.known(request)!
       const signerHex = 'c'.repeat(64)
       const { table, counts } = env.createTable({ mode: 'claims-only', trustedSigners: new Set([signerHex]), threshold: 1 },
         () => [{ signerHex, outputRoot, readsRoot, factId: 'd'.repeat(64) }])
       await table.resolve(request)
-      const reader = await env.open(table), before = reader.frontier
-      await expect(reader.advance({ target: 1, maxTransitions: 1 })).rejects.toThrow('VERIFICATION_REQUIRED')
-      await expect(reader.verifyCandidate(target.ref, 1)).rejects.toThrow('VERIFICATION_REQUIRED')
-      expect(reader.frontier).toEqual(before)
       expect(table.known(request)?.basis).toBe('claimed')
+      const chain = await env.open(table), before = chain.frontier
+      await expect(chain.advance({ target: 1, maxTransitions: 1 })).rejects.toThrow('CONTINUATION_VERIFICATION_REQUIRED')
+      await expect(chain.verifyCandidate(target.ref, 1)).rejects.toThrow('CONTINUATION_VERIFICATION_REQUIRED')
+      expect(chain.frontier).toEqual(before)
       expect(counts.runs).toBe(0)
+      expect(table.known(request)?.basis).toBe('claimed')
+      expect(await table.verifyClaimed()).toEqual({ verified: 1, overturned: [] })
+      expect(counts.runs).toBe(1)
+      expect(table.known(request)?.basis).toBe('executed')
     } finally { env.dispose() }
   })
 
@@ -108,17 +112,15 @@ describe('finite continuation prefixes through the existing derivation table', (
       expect(await cold.verifyCandidate(target.ref, 3)).toEqual(producer.frontier)
       expect(counts.runs).toBe(3)
       const readStep = async (ref: string) => {
-        const node = await env.cas.get(ref.slice(11), 'public')
+        const node = await env.cas.get(parseCasRef(ref), 'public')
         return JSON.parse(new TextDecoder().decode(node!.bytes)) as Record<string, JsonValue> & { predecessor: string }
       }
-      const head = await readStep(target.ref)
-      const interior = await readStep(head.predecessor)
-      const forged = await env.put({ ...interior, stateRef: env.stateRef })
-      const badRef = await env.put({ ...head, predecessor: forged })
-      const checking = env.createTable()
-      const verifier = await env.open(checking.table), before = verifier.frontier
+      const head = await readStep(target.ref), interior = await readStep(head.predecessor)
+      const forgedInterior = await env.put({ ...interior, stateRef: env.stateRef })
+      const badRef = await env.put({ ...head, predecessor: forgedInterior })
+      const check = env.createTable(), verifier = await env.open(check.table), before = verifier.frontier
       await expect(verifier.verifyCandidate(badRef, 3)).rejects.toThrow('CANDIDATE_MISMATCH')
-      expect(checking.counts.runs).toBe(2)
+      expect(check.counts.runs).toBe(2)
       expect(verifier.frontier).toEqual(before)
       await expect(verifier.verifyCandidate(target.ref, 2)).rejects.toThrow('TAIL_LIMIT')
       expect(verifier.frontier).toEqual(before)

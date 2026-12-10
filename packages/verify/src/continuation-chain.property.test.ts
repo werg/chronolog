@@ -14,11 +14,12 @@ describe('finite-prefix continuation equivalence and authority isolation', () =>
           const a = await env.open(), b = await env.open(), target = start + length
           await a.advance({ target, maxTransitions: length })
           for (let batch = 0; b.frontier.sequence < target; batch++) {
-            const before = b.frontier.sequence
-            const result = await b.advance({ target, maxTransitions: schedule[batch % schedule.length]! })
-            expect(b.frontier.sequence).toBeGreaterThan(before)
-            expect(result.sequence).toBe(before + result.transitions)
-            expect(result.transitions).toBeLessThanOrEqual(schedule[batch % schedule.length]!)
+            const before = b.frontier.sequence, maxTransitions = schedule[batch % schedule.length]!
+            const result = await b.advance({ target, maxTransitions })
+            expect(result.sequence).toBeGreaterThan(before)
+            expect(b.frontier.sequence).toBe(result.sequence)
+            expect(result.transitions).toBe(result.sequence - before)
+            expect(result.transitions).toBeLessThanOrEqual(maxTransitions)
             expect(result.sequence).toBeLessThanOrEqual(target)
           }
           expect(b.frontier).toEqual(a.frontier)
