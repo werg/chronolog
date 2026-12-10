@@ -56,9 +56,6 @@ try {
   const engine = process.env.CHRONOLOG_STORAGE_BROWSER === 'webkit' ? webkit : chromium
   const executablePath = process.env.CHRONOLOG_STORAGE_BROWSER_EXECUTABLE
   const launch = () => engine.launchPersistentContext(profile, { headless: true, ...(executablePath ? { executablePath } : {}) })
-  // WebKit's private contexts expose getDirectory(), but reject it with
-  // UnknownError. Qualify durable storage in a fresh normal profile instead;
-  // never weaken fail-closed backend selection to accommodate private mode.
   context = await launch()
   const name = 'browser-storage-' + randomUUID()
   const initial = await command(context, 'run', name)
@@ -67,7 +64,7 @@ try {
   const resumed = await command(context, 'resume', name)
   assert.equal(initial.id, resumed.id)
   assert.equal(initial.storageId, resumed.storageId)
-  assert.ok(initial.backend === 'opfs' || initial.backend === 'indexeddb')
+  assert.equal(initial.backend, 'indexeddb')
   console.log('Browser record stores, backend pin, legacy protection and browser restart passed:', engine.name(), initial.backend)
 } finally {
   try { await context?.close() } finally {
