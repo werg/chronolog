@@ -16,6 +16,20 @@ async function fixture(profile: DerivationProfile = 'wasi-proc-v2') {
 }
 
 describe('derivation execution profile dispatch', () => {
+  it('only executes an explicitly registered Linux machine, even with an inherited exact key', async () => {
+    const profile = 'wasm-linux-step-experimental-v1'
+    const { cas, fn, drv } = await fixture(profile)
+    const wrong = vi.fn<DerivationRunner>()
+    const exact = vi.fn<DerivationRunner>(async () => casRef(await cas.put(utf8('step'), [], 'public')))
+    const registry: Record<string, DerivationRunner> = Object.assign(Object.create({ [fn]: wrong }) as Record<string, DerivationRunner>, { '*': wrong })
+    const options = { cas, drvRefOrHash: drv.ref, runners: { [profile]: registry, 'wasi-proc-v2': { [fn]: wrong } } }
+    await expect(evaluateDerivation(options)).rejects.toThrow('DERIVATION_RUNNER_MISSING:' + profile)
+    registry[fn] = exact
+    await evaluateDerivation(options)
+    expect(exact).toHaveBeenCalledOnce()
+    expect(wrong).not.toHaveBeenCalled()
+  })
+
   it('dispatches the exact process function without a QuickJS sandbox and preserves named inputs', async () => {
     const { cas, fn, inputRef, drv } = await fixture()
     const runner = vi.fn<DerivationRunner>(async (node, inputs, store, partition) => {

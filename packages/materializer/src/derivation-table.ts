@@ -6,6 +6,10 @@ import { contentResourceHashes, type CasPartition, type ContentAddressedStore } 
 import { deriveKeys, deriveRecord, type DeriveHost, type DeriveKeys, type DeriveRequest, type DeriveRefusal } from './derive-bridge.js'
 import { MACHINE_PROFILE, readMachineDescriptor, type MachineDescriptor } from './machine-derivation.js'
 import { readWasiProcessDescriptor, WASI_PROCESS_PROFILE, type WasiProcessDescriptor } from './wasi-process-derivation.js'
+import {
+  readWasmLinuxStepDescriptor, runWasmLinuxStep, WASM_LINUX_STEP_PROFILE,
+  type WasmLinuxStepDescriptor, type WasmLinuxStepRunners,
+} from './wasm-linux-step-derivation.js'
 import type { createWasiProcessDescriptorRunner } from './wasi-process-derive-runner.js'
 import { DEFAULT_RUNTIME_MANIFEST } from '@chronolog/protocol'
 import type { ReducerInvocationInput, ReducerInvocationResult } from './quickjs-sandbox.js'
@@ -90,6 +94,8 @@ export interface DerivationTableOptions {
    */
   readonly refuse?: string
   readonly policy: DerivePolicy
+  /** Experimental Linux steps require execute policy and an exact public descriptor registration. */
+  readonly linuxStepRunners?: WasmLinuxStepRunners
   /** The claims this replica has seen for a derivation (see `DerivationClaimIndex`). */
   readonly claims?: (drvHash: string) => readonly DerivationClaim[]
   readonly partition?: CasPartition
@@ -112,10 +118,10 @@ export interface DerivationTableOptions {
   readonly isDeterministicCode?: (code: string) => boolean
 }
 
-export type DerivationDescriptor = MachineDescriptor | WasiProcessDescriptor
+export type DerivationDescriptor = MachineDescriptor | WasiProcessDescriptor | WasmLinuxStepDescriptor
 
 function descriptorLimits(d: DerivationDescriptor) {
-  return { profile: d.profile, maxMemoryBytes: d.profile === WASI_PROCESS_PROFILE ? d.maxMemoryBytes : d.maxRamBytes, maxFuel: d.maxFuel }
+  return { profile: d.profile, maxMemoryBytes: d.profile === MACHINE_PROFILE ? d.maxRamBytes : d.maxMemoryBytes, maxFuel: d.maxFuel }
 }
 
 const CAS_REF = /^cas:sha256-([0-9a-f]{64})$/u
@@ -132,6 +138,7 @@ const READ_SET_LIMITS = { maxBytes: 65_536 + 12, maxNodes: 8192 + 1, maxDepth: 3
  */
 export class DerivationTable implements DeriveHost {
   readonly #options: DerivationTableOptions
+  readonly #linuxStepRunners: WasmLinuxStepRunners
   readonly #descriptors = new Map<string, DerivationDescriptor>()
   #wasiProcessRunner: ReturnType<typeof createWasiProcessDescriptorRunner> | undefined
   readonly #answers = new Map<string, DerivationAnswer>()
@@ -142,6 +149,7 @@ export class DerivationTable implements DeriveHost {
     }
     // The execution namespace belongs to this table, not a mutable caller options object.
     this.#options = { ...options, partition: options.partition ?? 'public' }
+    this.#linuxStepRunners = Object.freeze({ ...options.linuxStepRunners })
   }
 
   /** Actual content store and partition used for every descriptor, execution and claimed read. */
@@ -191,9 +199,20 @@ export class DerivationTable implements DeriveHost {
       if (node === null) throw new MissingDependencyError(hash, 'cas')
       const raw = JSON.parse(new TextDecoder().decode(node.bytes)) as { profile?: unknown } | null
       if (raw?.profile === 'wasi-proc-v1') throw new Error('DERIVE_RUNTIME_UNAVAILABLE:wasi-proc-v1')
-      d = raw?.profile === WASI_PROCESS_PROFILE
-        ? await readWasiProcessDescriptor(this.#options.cas, fn, partition)
-        : await readMachineDescriptor(this.#options.cas, fn, partition)
+      if (raw?.profile === WASM_LINUX_STEP_PROFILE) {
+        // A local executor is a second grant in addition to the log binding.
+        // Require both before consulting any answer or signed claim.
+        const runners = this.#linuxStepRunners
+        if (partition !== 'public' || this.#options.policy.mode !== 'execute' ||
+            !Object.hasOwn(runners, fn) || typeof runners[fn] !== 'function') {
+          throw new FoldInterruptedError({ reason: 'host-fault', detail: `DERIVE_RUNTIME_UNAVAILABLE:${WASM_LINUX_STEP_PROFILE}:${fn}` })
+        }
+        d = await readWasmLinuxStepDescriptor(this.#options.cas, fn)
+      } else {
+        d = raw?.profile === WASI_PROCESS_PROFILE
+          ? await readWasiProcessDescriptor(this.#options.cas, fn, partition)
+          : await readMachineDescriptor(this.#options.cas, fn, partition)
+      }
       this.#descriptors.set(fn, d)
     }
     return d
@@ -201,11 +220,13 @@ export class DerivationTable implements DeriveHost {
 
   async resolve(request: DeriveRequest): Promise<void> {
     if (this.#refusal(request) !== null) return
-    const d = await this.#descriptor(request.fn)
+    const fn = request.fn
+    const d = await this.#descriptor(fn)
+    if (request.fn !== fn) throw new Error('DERIVE_DESCRIPTOR_CHANGED')
     const keys = this.#keys(request, d)
     if (this.#answers.has(keys.execKey)) return
     const policy = this.#options.policy
-    if (policy.mode !== 'execute') {
+    if (d.profile !== WASM_LINUX_STEP_PROFILE && policy.mode !== 'execute') {
       const taken = await this.#fromClaims(d, request, keys, policy)
       if (taken !== null && taken !== 'disputed') {
         this.#learn(taken)
@@ -409,6 +430,7 @@ export class DerivationTable implements DeriveHost {
 
   /** Whether a run that read `reads` would read the same in this request's context: the descriptor's `valid` query decides. */
   async #valid(d: DerivationDescriptor, request: DeriveRequest, reads: JsonValue): Promise<boolean> {
+    if (d.profile === WASM_LINUX_STEP_PROFILE) return false
     if (d.profile === WASI_PROCESS_PROFILE) return canonicalJson(reads, READ_SET_LIMITS) === canonicalJson({ context: request.context }, READ_SET_LIMITS)
     const res = await this.#invoke(d, 'query', request.context, { query: 'valid', inputs: request.inputs, reads })
     return res.ok && res.value === true
@@ -420,6 +442,10 @@ export class DerivationTable implements DeriveHost {
    * read set is the whole context.
    */
   async #execute(d: DerivationDescriptor, request: DeriveRequest): Promise<{ output: JsonValue; reads: JsonValue }> {
+    if (d.profile === WASM_LINUX_STEP_PROFILE) {
+      const output = await runWasmLinuxStep(this.cas, d, request, this.#linuxStepRunners[request.fn]!)
+      return { output, reads: { context: request.context } }
+    }
     if (d.profile === WASI_PROCESS_PROFILE) {
       if (this.#wasiProcessRunner === undefined) {
         const { createWasiProcessDescriptorRunner } = await import('./wasi-process-derive-runner.js')

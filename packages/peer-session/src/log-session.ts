@@ -155,7 +155,7 @@ import { evaluateNotificationRules } from './notification-rules.js'
 import { LogAuthorityView, authorityAllows, authorityGenesisAtEpoch, authorityViewEntries } from './log-authority-view.js'
 import { bindingDerivations, declaredContent, isDeterministicSandboxCode, ModulePrograms, sealedPartContent, type ModuleProgram } from './log-programs.js'
 import { LogSessionStore } from './log-session-store.js'
-import type { ReducerSandbox } from '@chronolog/materializer'
+import type { ReducerSandbox, WasmLinuxStepRunners } from '@chronolog/materializer'
 import type { DerivationClaimIndex, DerivationTable, DerivationAnswer, DerivePolicy } from '@chronolog/materializer/derivation-table'
 import type * as DerivationTableModule from '@chronolog/materializer/derivation-table'
 
@@ -6168,6 +6168,8 @@ export interface LogSessionOptions {
      */
     readonly derive?: {
       readonly policy: DerivePolicy
+      /** Local, execute-only adapters keyed by exact experimental Linux descriptor reference. */
+      readonly linuxStepRunners?: WasmLinuxStepRunners
       /**
        * Attest what this device runs for others: every derivation it executes while folding (a
        * command whose claim was stale, missing or untrusted here) is signed into an execution claim
@@ -6540,6 +6542,7 @@ export class LogSession {
     this.#now = options.now ?? Date.now
     this.#store = options.store === undefined ? null : new LogSessionStore(options.store, options.logId)
     const modules = options.modules
+    const linuxStepRunners = Object.freeze({ ...modules?.derive?.linuxStepRunners })
     if (modules !== undefined) this.#claimBacklog = []
     this.#modulePrograms = modules === undefined ? null : new ModulePrograms({
       logId: options.logId,
@@ -6558,6 +6561,7 @@ export class LogSession {
           ...(this.#domainSpecs.get(binding.domain)?.label !== 'public' ? { refuse: "DERIVE_PRIVATE_DOMAIN_UNSUPPORTED: derivations aren't available in private domains yet" } : {}),
           sandbox: modules.sandbox,
           allowed: new Set(descriptors),
+          linuxStepRunners,
           policy: modules.derive?.policy ?? { mode: 'execute' },
           claims: drvHash => claims.claims(drvHash),
           logId: options.logId,

@@ -6,6 +6,8 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ## Unreleased
 
+- On-log: the builders and publications derivation readers recognize the opt-in `wasm-linux-step-experimental-v1` descriptor. The materializer requires an exact function registration. No default Linux executor is installed.
+
 - Reducer derivations preserve claim identity and execution scope across canonical input ordering, concurrent writers, and identical programs bound to different domains. Attested preflight and the final fold now share one domain lock; collectors and cached program instances remain domain-scoped, including the private-domain refusal boundary. WASI adapters preserve literal `$f` environment names, reject invalid guest memory ranges deterministically, bound full output CAS envelopes for cold replay, and ignore malformed claimed read sets. `DerivationTable.verifyRequest()` verifies one requested answer without starting unrelated claims. Closure fetches traverse cached roots, and the standalone signals package includes its shared ML-DSA verifier.
   - The hardened process contract is explicitly `wasi-proc-v2`: invalid v1 pointer operations could previously return truncated successful outputs. New descriptors, runner registrations, process defaults and qualified jets use v2; old v1 records remain inspectable and require a separately pinned legacy runtime. Existing v1 claims and memo results never authorize v2 execution. Valid-program bytes and fuel accounting remain unchanged, including the RNG domain separator and ordinary parameter encoding; the new profile intentionally changes descriptor and derivation identities. Existing signed v1 history must remain intact, and corrected results require independent v2 recomputation.
 

@@ -3,7 +3,7 @@
  * (`assertValidDerivationNode`) and the in-consensus reader bundled into `chronolog/builders` and
  * `chronolog/publications` (`std/programs/shared/drv-node.mjs`) validate identically.
  */
-export const DERIVATION_PROFILES = Object.freeze(['quickjs-inline', 'wasi-cas-v1', 'wasi-proc-v1', 'wasi-proc-v2', 'chronolog-replay-v1', 'external'] as const)
+export const DERIVATION_PROFILES = Object.freeze(['quickjs-inline', 'wasi-cas-v1', 'wasi-proc-v1', 'wasi-proc-v2', 'wasm-linux-step-experimental-v1', 'chronolog-replay-v1', 'external'] as const)
 export const MAX_DERIVATION_INPUTS = 256
 const CAS_REF = /^cas:sha256-[0-9a-f]{64}$/u
 const HASH = /^[0-9a-f]{64}$/u
