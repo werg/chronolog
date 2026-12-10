@@ -48,3 +48,27 @@ export interface ContinuationWorkMeter {
 export function createContinuationWorkMeter(
   policy: ContinuationWorkPolicy, snapshot?: ContinuationWorkSnapshot,
 ): ContinuationWorkMeter
+
+export const INTERRUPT_WORK_FORMAT: 'chronolog-continuation-interrupt-work/v1'
+export const MAX_INTERRUPT_DEPTH: 16
+export interface InterruptReservation {
+  readonly eventId: bigint
+  readonly userFuel: bigint
+}
+export interface InterruptWorkSnapshot extends Omit<ContinuationWorkSnapshot, 'format' | 'tasks'> {
+  readonly format: typeof INTERRUPT_WORK_FORMAT
+  readonly tasks: readonly (ContinuationWorkSnapshot['tasks'][number] & {
+    readonly reservations: readonly { readonly eventId: string; readonly userFuel: string }[]
+  })[]
+}
+export interface InterruptWorkMeter extends Omit<ContinuationWorkMeter, 'acknowledgeTaskSlice' | 'task' | 'snapshot'> {
+  task(taskId: number): ReturnType<ContinuationWorkMeter['task']> & {
+    readonly reservations: readonly InterruptReservation[]
+  }
+  reserveTaskSlice(taskId: number): InterruptReservation
+  acknowledgeTaskSlice(taskId: number, eventId: bigint): void
+  snapshot(): InterruptWorkSnapshot
+}
+export function createInterruptWorkMeter(
+  policy: ContinuationWorkPolicy, snapshot?: InterruptWorkSnapshot,
+): InterruptWorkMeter

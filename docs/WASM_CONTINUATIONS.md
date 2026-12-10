@@ -19,6 +19,7 @@ corepack pnpm exec vitest run \
   packages/materializer/src/native-wasm-continuation.test.ts \
   packages/verify/src/wasm-continuation-prototype.test.ts \
   packages/verify/src/native-wasm-metering.test.ts \
+  packages/verify/src/native-program-inventory.property.test.ts \
   packages/verify/src/wasm-metering-compatibility.test.ts \
   packages/verify/src/cross-module-continuation.test.ts
 
@@ -150,6 +151,37 @@ runtime clocks/entropy, buffered effects and every active host frame still need 
 state codec and independent restoration checks. Shared memory here assumes one deterministic
 executor; it makes no claim about concurrent workers.
 
+### Checking prepared native state before instantiation
+
+The [source-only inventory reader](../tools/prototypes/native-program-inventory.mjs) inspects
+the **emitted bytes**, independently of Binaryen's symbol tables. The native compiler runs
+this check before returning a descriptor. A loader can call
+`validateNativeContinuationInventory(metadata, bytes)` after authenticating its pinned code
+and before allocating memories or running any constructor. It returns the reconstructed
+`chronolog-native-program-inventory/v1`, comparing the complete inventory when one is
+present. Older pinned descriptors can be checked using the same function; the loader must
+use the returned inventory, not metadata inferred from a missing field.
+
+The reader checks the guest and private memory declarations, the three shared-ledger/poll
+imports, control signatures, and one saved i32 slot per mutable global except the shared
+fuel/depth pair. It resolves semantic aliases and Asyncify state/data, poll-enabled and
+growth-refusal controls by their actual global indices. The numeric suffix of a saved
+export is **not** its Wasm global index. The module must import or export its guest memory.
+Static function tables and active element segments are reconstructible from the same
+pinned code. Table mutation, passive elements and unhandled instruction forms are refused.
+The reader admits `memory.init` and `data.drop` only inside a start function with no
+post-start path via direct calls, exports, or table elements. Thus no subsequently runnable
+code can observe a changed segment lifecycle; this is not a generic codec for dropped data.
+
+The parser takes at most 64 MiB of unshared Wasm32 bytes, with bounded section, vector,
+name, and aggregate ABI sizes. It neither constructs an instance nor calls guest code.
+This structural check does not authenticate the transform or prove its semantic costs:
+separately pin the code hash, normalization, compiler and approved host-import policy.
+Validate the enclosing snapshot and its resource limits before allocating or restoring it.
+Never infer an accepted derivation profile or verified ancestry from a valid inventory.
+The [independent tests](../packages/verify/src/native-program-inventory.property.test.ts)
+compare generated inventories with real engine imports, exports and live global behavior.
+
 ## Soft quanta and hard fuel
 
 The unpublished API makes the policy mandatory:
@@ -214,6 +246,10 @@ and snapshot work to the hard cap without letting that overhead force zero-work
 soft yields. This helper is not a new accepted profile or a replacement for the
 single-module experiment above; its adapter must supply complete state and pinned
 safe-point, host-work and failure semantics.
+
+For nested user callbacks, the [interrupt work meter](NATIVE_INTERRUPT_WORK.md)
+reserves each interrupted slice separately. A kernel return acknowledges only its
+own reservation; work already done in a signal handler survives the return.
 
 ## Checkpoint identity and trust
 
