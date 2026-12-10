@@ -33,6 +33,7 @@ import {
   generateEpochKey,
   groupEpoch,
   sealGroupLockbox,
+  openGroupLockbox,
   type DomainLogGenesis,
   type PublishedExportView,
   type RelayedSignal,
@@ -61,6 +62,16 @@ export interface LogMember {
   readonly wrapKey: boolean
   /** The name it gave itself (`setDisplayName`), its account's when it has one. */
   readonly displayName?: string
+}
+
+/**
+ * What `enrollKeyring` did. `created`: this call admitted the keyring. `repaired`: the keyring was
+ * already a member and this call stored what the host lacked (its wrap key, or a lockbox of an epoch
+ * this device holds). Both false: everything was in place, and the call changed nothing.
+ */
+export interface KeyringEnrollment {
+  readonly created: boolean
+  readonly repaired: boolean
 }
 
 /** A pending governance proposal, with how many approver accounts endorse it now. */
@@ -611,6 +622,9 @@ function logContentMirror(hostOf: () => LogServiceApi, logId: string): CasMirror
     publishAuditAttestation: unsupported,
   }
 }
+
+/** An error carrying `code`, its message starting with it (as the log's refusals do). */
+const keyringError = (code: string, reason: string): Error => Object.assign(new Error(`${code}: ${reason}`), { code })
 
 const rootOf = (ref: BlobReference | string): string => (typeof ref === 'string' ? ref : isPrivateContentReference(ref) ? ref.id : ref.hash)
 
@@ -1974,16 +1988,77 @@ export class LogApplicationSession {
   }
 
   /**
-   * Enroll a keyring: a reader-only member whose keys this device derived (from a passkey's secret)
-   * and holds only now. It is admitted with `accountId` naming it (`keyring:<scope>`), publishes its
-   * own wrap key, and is sealed every epoch's key; later rotations seal to it like to any member.
-   * A device that can derive the same keys later takes them with `unlockWith`.
+   * Enroll a keyring: a member whose keys this device derived (from a passkey's secret, say) and
+   * holds only now. It is admitted as `role` (reader by default) with `accountId` naming it
+   * (`keyring:<scope>`) and its wrap key in the same fact, and sealed every epoch's key; later
+   * rotations seal to it like to any member. A device that can derive the same keys later takes
+   * them with `unlockWith`.
+   *
+   * Enrolling again is safe, and repairs an enrollment that stopped part way (a closed tab, a host
+   * that lost its copy): the call returns only once the host holds the keyring's wrap key and a
+   * lockbox of every epoch this device holds, each opening, with the keyring's own keys, to the
+   * epoch key this device holds. It fills only what is missing: a write-once slot that holds
+   * something else is refused, never replaced (`KEYRING_ACCOUNT_CONFLICT`,
+   * `KEYRING_WRAP_KEY_CONFLICT`, `KEYRING_LOCKBOX_CONFLICT`), and keys the host still lacks after a
+   * delivery throw `MEMBER_KEYS_NOT_STORED` (enroll again to retry).
    */
-  async enrollKeyring(keyring: LogPrincipalIdentity, accountId: string): Promise<void> {
-    await this.#authority([{ relation: 'admit', principalHex: keyring.publicKeyHex, role: 'reader', accountId }])
-    const res = await this.session.submitAuthorityAs(keyring, [{ relation: 'wrap_key', wrapKeyHex: bytesToHex(keyring.wrapPublicKey) }])
-    if (!res.ok) throw Object.assign(new Error(`${res.code}: ${'reason' in res ? String(res.reason) : ''}`), { code: res.code })
-    await this.#deliverKeys()
+  async enrollKeyring(keyring: LogPrincipalIdentity, accountId: string, options: { readonly role?: AuthorityRole } = {}): Promise<KeyringEnrollment> {
+    const principalHex = keyring.publicKeyHex
+    const mine = bytesToHex(keyring.wrapPublicKey)
+    const existing = this.members().find(m => m.principalHex === principalHex)
+    const created = existing === undefined
+    let repaired = false
+    if (existing === undefined) {
+      await this.#authority([
+        { relation: 'admit', principalHex, role: options.role ?? 'reader', accountId },
+        { relation: 'member_wrap_key', principalHex, wrapKeyHex: mine },
+      ])
+    } else if (existing.accountId !== accountId) {
+      throw keyringError('KEYRING_ACCOUNT_CONFLICT', `the keyring is a member as ${existing.accountId ?? 'no account'}, not ${accountId}`)
+    }
+    const onLog = this.session.authority?.latest().registers.wrapKeys.get(principalHex)
+    if (onLog === undefined) {
+      const res = await this.session.submitAuthorityAs(keyring, [{ relation: 'wrap_key', wrapKeyHex: mine }])
+      if (!res.ok) throw Object.assign(new Error(`${res.code}: ${'reason' in res ? String(res.reason) : ''}`), { code: res.code })
+      repaired = !created
+    } else if (onLog !== mine) {
+      throw keyringError('KEYRING_WRAP_KEY_CONFLICT', 'the log holds another wrap key for this keyring')
+    }
+    // Lockboxes this device delivered before may since have been lost by the host: ask it again
+    if ((await this.#keyringLockboxes(keyring)).missing > 0) {
+      await this.#deliverKeys(principalHex)
+      if ((await this.#keyringLockboxes(keyring)).missing > 0) {
+        throw keyringError('MEMBER_KEYS_NOT_STORED', 'the host does not hold every lockbox of the keyring yet')
+      }
+      repaired ||= !created
+    }
+    return { created, repaired }
+  }
+
+  /**
+   * The keyring's lockboxes the host lacks, of every epoch this device holds of the groups the
+   * keyring is entitled to. A box that is there must open, with the keyring's own keys, to the
+   * epoch key this device holds: a slot is write-once, so one that does not is a conflict.
+   */
+  async #keyringLockboxes(keyring: LogPrincipalIdentity): Promise<{ readonly missing: number }> {
+    const at = this.session.authority?.latest()
+    if (at === undefined) throw keyringError('SESSION_NOT_SYNCED', 'the log authority is not loaded')
+    const held = new Map((await this.session.listLockboxes(keyring.publicKeyHex, keyring)).map(lb => [`${lb.group}@${lb.epoch}`, lb]))
+    let missing = 0
+    for (const [group, g] of at.registers.groups) {
+      if (!this.holdsGroup(group, keyring.publicKeyHex)) continue
+      for (let epoch = 1; epoch <= g.currentEpoch; epoch++) {
+        const key = this.session.getGroupKey(group, epoch)
+        if (key === null) continue
+        const lb = held.get(`${group}@${epoch}`)
+        if (lb === undefined) { missing += 1; continue }
+        const opened = await openGroupLockbox({ logId: this.logId, lockbox: lb, identity: keyring }).then(o => o.epochKey, () => null)
+        if (opened === null || bytesToHex(opened) !== bytesToHex(key.key)) {
+          throw keyringError('KEYRING_LOCKBOX_CONFLICT', `the host holds a lockbox of ${group} epoch ${epoch} for this keyring that does not open to the epoch's key`)
+        }
+      }
+    }
+    return { missing }
   }
 
   /**
@@ -2126,8 +2201,12 @@ export class LogApplicationSession {
    * One delivery runs at a time (a sync and an admission both deliver): the next one starts from
    * what the last one delivered, so this device seals each lockbox once.
    */
-  #deliverKeys(): Promise<void> {
-    const run = this.#delivering.catch(() => {}).then(() => this.#deliverKeysNow())
+  #deliverKeys(recheck: string | null = null): Promise<void> {
+    const run = this.#delivering.catch(() => {}).then(() => {
+      // Ask the host again about `recheck`'s lockboxes, whatever this device delivered before
+      if (recheck !== null) for (const id of this.#delivered) if (id.includes(`:${recheck}:`)) this.#delivered.delete(id)
+      return this.#deliverKeysNow()
+    })
     this.#delivering = run
     return run
   }
