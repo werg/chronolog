@@ -83,7 +83,7 @@ export { FoldInterruptedError, ProgramRejectedError, type FoldInterruption, type
 export { LogAuthorityView, authorityGenesisAtEpoch, type AuthorityAt } from './log-authority-view.js'
 export { LogSessionStore } from './log-session-store.js'
 export { deriveRecoveryKeyring, recoveryMatchCode, RECOVERY_KEYRING_INFO, type RecoveryGuardianSpec } from './log-recovery.js'
-export { LogApplicationSession, DEFAULT_CHECKPOINT_EVERY, DEFAULT_RECOVERY_DELAY_MS, type LogGuardians, type LogGuardiansSetup, type LogRecoveryRequest, type LogApplicationStatus, type LogHistoryPage, type LogSimulation, type LogContent, type LogInvitation, type LogJoin, type LogMember, type LogOperation, type LogSubmission, type OpenLogApplicationOptions } from './log-application.js'
+export { LogApplicationSession, DEFAULT_CHECKPOINT_EVERY, DEFAULT_RECOVERY_DELAY_MS, type LogGuardians, type LogGuardiansSetup, type LogRecoveryRequest, type LogApplicationStatus, type LogHistoryPage, type LogSimulation, type LogContent, type LogInvitation, type LogJoin, type LogMember, type KeyringEnrollment, type LogOperation, type LogSubmission, type OpenLogApplicationOptions } from './log-application.js'
 export {
   effectiveRole,
   defaultJoinRoleOf,

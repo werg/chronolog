@@ -1,3 +1,4 @@
+import { bytesToHex } from '@chronolog/canonical'
 import { seedStandardModules } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it, vi } from 'vitest'
@@ -529,6 +530,134 @@ describe('keyrings', () => {
     // A wrong secret opens nothing
     expect(await d.unlockWith(createLogIdentity())).toBe(0)
     await d.close()
+  }, 60_000)
+})
+
+describe('enrolling a keyring again', () => {
+  /** A private log with one epoch, an owner device, and a host whose lockbox uploads can fail. */
+  async function keyringLog() {
+    const { QuickJsSandbox } = await import('@chronolog/materializer')
+    const { utf8 } = await import('@chronolog/canonical')
+    const { generateEpochKey, groupEpoch } = await import('./log-session.js')
+    const hostStore = new MemoryBytesStore()
+    const host = new LogService({ identity: createLogIdentity(), store: hostStore })
+    const owner = createLogIdentity()
+    const group = 'c'.repeat(64)
+    const key = generateEpochKey()
+    const genesis = await createLog(host, { creator: owner, domains: [{ domain: 'notes', label: group, isDefaultDomain: true, topics: ['notes'], order: 'arrival' }], initialGroups: [groupEpoch(group, key)] })
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() } })
+    await setup.bootFromHost()
+    const module = `cas:sha256-${await cas.put(utf8('export default { reduce(s, tx) { return { ok: true, state: [...(s ?? []), tx.payload] } } }'), [], 'public')}`
+    expect((await setup.bindTopic({ domain: 'notes', topic: 'notes', module, initialState: [] })).ok).toBe(true)
+    const faults = { failLockboxes: false, lockboxUploads: 0, authorityFacts: 0 }
+    const wrapped = new Proxy(host, {
+      get(target, prop, receiver) {
+        const value = Reflect.get(target, prop, receiver)
+        if (prop === 'storeLockboxes') {
+          return async (...args: Parameters<LogService['storeLockboxes']>) => {
+            faults.lockboxUploads += 1
+            if (faults.failLockboxes) throw new Error('NETWORK_DOWN')
+            return target.storeLockboxes(...args)
+          }
+        }
+        if (prop === 'submitAuthorityFact') {
+          return async (...args: Parameters<LogService['submitAuthorityFact']>) => { faults.authorityFacts += 1; return target.submitAuthorityFact(...args) }
+        }
+        return typeof value === 'function' ? value.bind(target) : value
+      },
+    }) as LogServiceApi
+    const a = await LogApplicationSession.open({ genesis, identity: owner, host: wrapped, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+    a.session.setGroupKey(group, 1, key)
+    await a.sync()
+    /** The keyring's lockbox of epoch 1, as the host keeps it. */
+    const lockboxOf = (principalHex: string) => host.fetchLockbox(genesis.logId, group, 1, principalHex)
+    /** The host loses every lockbox it holds for `principalHex`. */
+    const loseLockboxes = async (principalHex: string) => {
+      for (const { key: k } of await hostStore.entries()) if (/\/lbr?\//u.test(k) && k.includes(principalHex)) await hostStore.delete(k)
+    }
+    return { a, host, genesis, group, key, faults, lockboxOf, loseLockboxes }
+  }
+  const seeds = (n: number) => ({ signingSeed: new Uint8Array(32).fill(n), wrapSeed: new Uint8Array(64).fill(n + 1) })
+
+  it('repairs an enrollment interrupted before its lockboxes were stored', async () => {
+    const { a, faults, lockboxOf, key } = await keyringLog()
+    const keyring = createLogIdentity(seeds(3))
+    faults.failLockboxes = true
+    await expect(a.enrollKeyring(keyring, 'keyring:account')).rejects.toThrow(/NETWORK_DOWN/u)
+    // The log names the keyring, with its wrap key; the host holds no lockbox for it
+    expect(a.members().find(m => m.principalHex === keyring.publicKeyHex)).toMatchObject({ accountId: 'keyring:account', wrapKey: true })
+    expect(await lockboxOf(keyring.publicKeyHex)).toBeNull()
+    faults.failLockboxes = false
+    expect(await a.enrollKeyring(createLogIdentity(seeds(3)), 'keyring:account')).toEqual({ created: false, repaired: true })
+    const { openGroupLockbox } = await import('./log-session.js')
+    const lb = await lockboxOf(keyring.publicKeyHex)
+    expect(lb).not.toBeNull()
+    expect((await openGroupLockbox({ logId: a.logId, lockbox: lb!, identity: keyring })).epochKey).toEqual(key)
+    await a.close()
+  }, 60_000)
+
+  it('repairs a keyring whose wrap key never reached the log', async () => {
+    const { a, lockboxOf } = await keyringLog()
+    const keyring = createLogIdentity(seeds(5))
+    // Admitted, then the tab closed before the wrap key was published
+    await a.admitMember({ principalHex: keyring.publicKeyHex, role: 'reader', accountId: 'keyring:account' })
+    expect(a.members().find(m => m.principalHex === keyring.publicKeyHex)?.wrapKey).toBe(false)
+    expect(await a.enrollKeyring(keyring, 'keyring:account')).toEqual({ created: false, repaired: true })
+    expect(a.session.authority!.latest().registers.wrapKeys.get(keyring.publicKeyHex)).toBe(bytesToHex(keyring.wrapPublicKey))
+    expect(await lockboxOf(keyring.publicKeyHex)).not.toBeNull()
+    await a.close()
+  }, 60_000)
+
+  it('stores again a lockbox the host lost after this device delivered it', async () => {
+    const { a, lockboxOf, loseLockboxes } = await keyringLog()
+    const keyring = createLogIdentity(seeds(7))
+    expect(await a.enrollKeyring(keyring, 'keyring:account')).toEqual({ created: true, repaired: false })
+    await loseLockboxes(keyring.publicKeyHex)
+    expect(await lockboxOf(keyring.publicKeyHex)).toBeNull()
+    // This device delivered it before, in this session: it asks the host again rather than trusting that
+    expect(await a.enrollKeyring(keyring, 'keyring:account')).toEqual({ created: false, repaired: true })
+    expect(await lockboxOf(keyring.publicKeyHex)).not.toBeNull()
+    await a.close()
+  }, 60_000)
+
+  it('changes nothing when the enrollment is complete', async () => {
+    const { a, faults, lockboxOf } = await keyringLog()
+    const keyring = createLogIdentity(seeds(9))
+    expect(await a.enrollKeyring(keyring, 'keyring:account')).toEqual({ created: true, repaired: false })
+    const box = await lockboxOf(keyring.publicKeyHex)
+    const before = { ...faults }
+    expect(await a.enrollKeyring(keyring, 'keyring:account')).toEqual({ created: false, repaired: false })
+    expect(faults).toEqual(before) // no fact, no upload
+    expect(await lockboxOf(keyring.publicKeyHex)).toEqual(box)
+    await a.close()
+  }, 60_000)
+
+  it('refuses, and keeps, a slot holding something else', async () => {
+    const { a, lockboxOf, group, key } = await keyringLog()
+    const { sealGroupLockbox } = await import('./log-session.js')
+    const other = createLogIdentity()
+
+    // A wrap key the log holds for the keyring that is not the keyring's
+    const k1 = createLogIdentity(seeds(11))
+    await a.admitMember({ principalHex: k1.publicKeyHex, role: 'reader', accountId: 'keyring:account', wrapKeyHex: bytesToHex(other.wrapPublicKey) })
+    await expect(a.enrollKeyring(k1, 'keyring:account')).rejects.toMatchObject({ code: 'KEYRING_WRAP_KEY_CONFLICT' })
+    expect(a.session.authority!.latest().registers.wrapKeys.get(k1.publicKeyHex)).toBe(bytesToHex(other.wrapPublicKey))
+
+    // A lockbox the host holds for the keyring that the keyring cannot open
+    const k2 = createLogIdentity(seeds(13))
+    await a.admitMember({ principalHex: k2.publicKeyHex, role: 'reader', accountId: 'keyring:account' })
+    const foreign = await sealGroupLockbox({ logId: a.logId, group, epoch: 1, epochKey: key, recipientPublicKeyHex: k2.publicKeyHex, recipientWrapPublicKey: other.wrapPublicKey })
+    await a.session.storeLockboxes([foreign])
+    await expect(a.enrollKeyring(k2, 'keyring:account')).rejects.toMatchObject({ code: 'KEYRING_LOCKBOX_CONFLICT' })
+    expect(await lockboxOf(k2.publicKeyHex)).toEqual(foreign)
+
+    // The keyring enrolled under another account
+    const k3 = createLogIdentity(seeds(15))
+    expect((await a.enrollKeyring(k3, 'keyring:home', { role: 'owner' })).created).toBe(true)
+    expect(a.members().find(m => m.principalHex === k3.publicKeyHex)?.role).toBe('owner')
+    await expect(a.enrollKeyring(k3, 'keyring:account')).rejects.toMatchObject({ code: 'KEYRING_ACCOUNT_CONFLICT' })
+    await a.close()
   }, 60_000)
 })
 
