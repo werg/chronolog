@@ -686,12 +686,15 @@ function blobTreeChildren(raw: Uint8Array): readonly { readonly hash: string }[]
   } catch { return [] }
 }
 
-/** Synchronous full read of a leaf or chunked chronolog-blob/v1 (for QuickJS/WASM sync loading). */
+/**
+ * Synchronous full read of a leaf or chunked chronolog-blob/v1 (for QuickJS/WASM sync loading).
+ * A child fault names its immediate parent for bounded sibling read-ahead on retry.
+ */
 export function readBlobDagSync(
   cas: ContentAddressedStore,
   rootHash: string,
   partition: CasPartition | 'any',
-  onMissing: (hash: string) => never,
+  onMissing: (hash: string, parent?: string) => never,
 ): Uint8Array {
   const root = cas.getSync(rootHash, partition)
   if (root === null) onMissing(rootHash)
@@ -699,18 +702,18 @@ export function readBlobDagSync(
   if (tree === null) return root.bytes
   const out = new Uint8Array(tree.bytes)
   let offset = 0
-  const stack: string[] = tree.children.map(c => c.hash).reverse()
+  const stack = tree.children.map(c => ({ hash: c.hash, parent: rootHash })).reverse()
   while (stack.length > 0) {
-    const h = stack.pop()!
+    const { hash: h, parent } = stack.pop()!
     const node = cas.getSyncView !== undefined ? cas.getSyncView(h, partition) : cas.getSync(h, partition)
-    if (node === null) onMissing(h)
+    if (node === null) onMissing(h, parent)
     const sub = tryDecodeBlobTreeNode(node.bytes, node.links)
     if (sub === null) {
       if (offset + node.bytes.byteLength > out.byteLength) throw new Error('CAS_BLOB_SIZE_MISMATCH')
       out.set(node.bytes, offset)
       offset += node.bytes.byteLength
     } else {
-      for (let i = sub.children.length - 1; i >= 0; i--) stack.push(sub.children[i]!.hash)
+      for (let i = sub.children.length - 1; i >= 0; i--) stack.push({ hash: sub.children[i]!.hash, parent: h })
     }
   }
   if (offset !== out.byteLength) throw new Error('CAS_BLOB_INCOMPLETE')

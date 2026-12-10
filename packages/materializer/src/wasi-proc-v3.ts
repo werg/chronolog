@@ -292,7 +292,7 @@ function resolveExecutableWasm(
   cas: ContentAddressedStore,
   refOrHash: string,
   partition: CasPartition | 'any',
-  onMissing: (hash: string) => never,
+  onMissing: (hash: string, parent?: string) => never,
   binName?: string,
 ): { readonly wasmHash: string; readonly bytes: Uint8Array; readonly toolEnv?: Readonly<Record<string, string>> } {
   const hash = tryParseCasRef(refOrHash) ?? refOrHash
@@ -304,9 +304,7 @@ function resolveExecutableWasm(
   }
   const pkg = tryDecodePackageNode(node.bytes)
   if (pkg === null) {
-    const blobBytes = readBlobDagSync(cas, hash, partition, child => {
-      throw new MissingDependencyError(child, 'cas', hash)
-    })
+    const blobBytes = readBlobDagSync(cas, hash, partition, onMissing)
     if (!isWasmMagic(blobBytes)) throw new Error('PKG_NODE_INVALID')
     return { wasmHash: hash, bytes: blobBytes }
   }
@@ -1728,7 +1726,7 @@ export async function executeWasiProcV3(options: ExecuteWasiProcV3Options): Prom
     // Resolve once per invocation, including synchronous restarts after a CAS/query fault.
     // The per-invocation cache does not confer any cross-log or cross-partition grants.
     const programs = new Map<string, ResolvedProgram>()
-    const onMissing = (hash: string): never => { throw new MissingDependencyError(hash, 'cas') }
+    const onMissing = (hash: string, parent?: string): never => { throw new MissingDependencyError(hash, 'cas', parent) }
     const resolveProgram = (ref: string, bin?: string): ResolvedProgram => {
       const key = ref + '\0' + (bin ?? '')
       const cached = programs.get(key)

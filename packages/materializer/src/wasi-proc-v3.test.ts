@@ -3,7 +3,7 @@ import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import { JetRegistry, ZERO_USAGE } from '@chronolog/kernel'
 import type { JsonValue } from '@chronolog/protocol'
 import { createEmptyProllyTreeSync, mutateProllyTreeSync } from '@chronolog/prolly'
-import { casRef, ContentAddressedStore, MemoryBytesStore, MerklePageFile, putTreeDag, sha1Hex } from '@chronolog/records'
+import { CAS_BLOB_CHUNK_BYTES, CAS_BLOB_FANOUT, casRef, ContentAddressedStore, MemoryBytesStore, MerklePageFile, putPackageDag, putTreeDag, sha1Hex } from '@chronolog/records'
 import {
   clearPureWasiProcV3Memo,
   executeWasiProcV3,
@@ -266,6 +266,49 @@ async function seedVfsTree(cas: ContentAddressedStore, files: Record<string, str
 }
 
 describe('wasi-proc-v3: demand-paged VFS, direct host imports, /pkg store, spawn, pure memo & jets', () => {
+  it('faults cold executables by blob branch without hydrating unrelated package files', async () => {
+    // Force a second tree level and a read-ahead budget smaller than one branch.
+    const store = new MemoryBytesStore()
+    const writer = new ContentAddressedStore({ store, compression: 'none' })
+    const hello = buildHelloWasm('branch')
+    const padding = CAS_BLOB_CHUNK_BYTES * (CAS_BLOB_FANOUT + 3)
+    const header = new Uint8Array([...hello, 0, ...uleb(padding), ...str('padding')])
+    const wasm = new Uint8Array(hello.length + 1 + uleb(padding).length + padding)
+    wasm.set(header)
+    for (let i = 1; i * CAS_BLOB_CHUNK_BYTES < wasm.length; i++) wasm[i * CAS_BLOB_CHUNK_BYTES] = i
+    const lib = await writer.put(utf8('unrelated library'), [], 'public')
+    const pkg = await putPackageDag(writer, {
+      runtime: 'wasi-proc-v3',
+      wasm: { entry: 'bin/main.wasm', abi: 'wasi-proc-v3' },
+      files: { 'bin/main.wasm': wasm },
+      fileRefs: { 'lib/data': casRef(lib) },
+    })
+    const raw = pkg.manifest.files['bin/main.wasm']!
+    for (const program of [pkg.ref, raw]) {
+      const cas = new ContentAddressedStore({ store, maxCacheEntries: 32 })
+      cas.markPartial()
+      const ensureLoaded = cas.ensureLoaded.bind(cas)
+      let faults = 0
+      const branches = new Set<string>()
+      cas.ensureLoaded = async (hash, partition, options) => {
+        faults++
+        if (options?.siblingsOf !== undefined) branches.add(options.siblingsOf)
+        return ensureLoaded(hash, partition, options)
+      }
+      const result = await executeWasiProcV3({
+        cas, partition: 'public', inputs: {}, context: {},
+        descriptor: {
+          format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program,
+          maxMemoryBytes: 4 * 1024 * 1024, maxFuel: 1_000_000,
+        },
+      })
+      expect(result.output).toMatchObject({ stdout: 'branch', exitCode: 0 })
+      expect(cas.hasLoadedSync(lib, 'public')).toBe(false)
+      expect([...branches].some(parent => casRef(parent) !== raw)).toBe(true)
+      expect(faults).toBeLessThan(CAS_BLOB_FANOUT)
+    }
+  })
+
   it('reads/writes /mnt lazily, calls direct crypto/compress/log_query/spawn host imports, and validates fine-grained reads', async () => {
     clearPureWasiProcV3Memo()
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
