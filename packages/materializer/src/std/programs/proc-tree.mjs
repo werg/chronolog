@@ -109,6 +109,47 @@ function parseHalt(raw) {
   return { mode, fuelPolicy, maxFuel, quantumFuel, onSuspend };
 }
 
+// Missing fields inherit the ceiling. Empty arrays revoke a capability.
+// Treat paths as complete segments so /mnt/bot cannot match /mnt/bot-2.
+function attenuate(ceiling, request) {
+  if (request === undefined) return ceiling;
+  if (!request || typeof request !== 'object' || Array.isArray(request) ||
+      Object.keys(request).some(k => !['vfsAllow', 'topicWrites', 'fuelBudget'].includes(k))) return null;
+  const result = { ...ceiling };
+  for (const kind of ['vfsAllow', 'topicWrites']) {
+    if (request[kind] === undefined) continue;
+    const list = request[kind];
+    if (!Array.isArray(list) || list.length > 64) return null;
+    const values = [];
+    for (let value of list) {
+      if (typeof value !== 'string' || !value || value.length > 1024) return null;
+      if (kind === 'vfsAllow') {
+        value = value.replace(/\/$/u, '');
+        if (!(value === '/mnt' || value.startsWith('/mnt/')) || value.includes('\0') || value.includes('\\') ||
+            value.slice(1).split('/').some(p => !p || p === '.' || p === '..' || p.length > 255)) return null;
+        if (ceiling.vfsAllow && !ceiling.vfsAllow.some(p => value === p || value.startsWith(p + '/'))) return null;
+      } else if (!/^[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)*$/u.test(value) ||
+                 (ceiling.topicWrites && !ceiling.topicWrites.includes(value))) return null;
+      if (!values.includes(value)) values.push(value);
+    }
+    result[kind] = values.sort();
+  }
+  if (request.fuelBudget !== undefined) {
+    if (!Number.isSafeInteger(request.fuelBudget) || request.fuelBudget < 1 ||
+        (ceiling.fuelBudget !== undefined && request.fuelBudget > ceiling.fuelBudget)) return null;
+    result.fuelBudget = request.fuelBudget;
+  }
+  return result;
+}
+
+function stageWrites(cur, ran, tx) {
+  const topics = ran.proc.capabilities?.topicWrites;
+  if (ran.driveCommands.length > 0) {
+    cur.driveOutput = { opId: tx.opId, commands: ran.driveCommands, ...(topics ? { topics } : {}) };
+  }
+  if (ran.writes) cur.staged = { opId: tx.opId, topics: ran.writes };
+}
+
 function computeProcRoot(p) {
   return sha256(JSON.stringify({
     pid: p.pid,
@@ -122,6 +163,7 @@ function computeProcRoot(p) {
     inboxLen: p.inbox.length,
     waitReason: p.waitReason,
     httpRequest: p.httpRequest ?? null,
+    capabilities: p.capabilities ?? {},
   }));
 }
 
@@ -155,15 +197,20 @@ function receiptData(input, request, tx, ctx) {
 
 function runOneQuantum(proc, tx, ctx, opts) {
   const nowMs = Number(tx.authorTimestampMs || 0);
-  const quantumFuel = Number.isSafeInteger(opts?.quantumFuel) && opts.quantumFuel > 0
+  const requestedFuel = Number.isSafeInteger(opts?.quantumFuel) && opts.quantumFuel > 0
     ? Math.min(opts.quantumFuel, proc.halt.maxFuel)
     : proc.halt.quantumFuel;
+  const capabilities = proc.capabilities ?? {};
+  const budget = capabilities.fuelBudget;
+  const quantumFuel = budget === undefined ? requestedFuel : Math.min(requestedFuel, budget - Number(proc.fuelUsed));
+  if (!(quantumFuel > 0)) return { ok: false, code: 'proc:fuel_budget' };
   const deliveries = proc.inbox.slice();
   const out = derive({
     fn: proc.descriptorRef,
     inputs: {
       quantum: {
         inspect: true,
+        ...capabilities,
         entry: proc.entry,
         args: proc.args,
         ...(proc.wasi ? { wasi: true, argv: proc.argv, env: proc.env, cwd: proc.cwd, ...(proc.step === 0 && proc.initialStdin ? { stdin: proc.initialStdin } : {}) } : {}),
@@ -181,6 +228,7 @@ function runOneQuantum(proc, tx, ctx, opts) {
   if (!out || out.rejected !== undefined) {
     return { ok: false, code: 'proc:' + String(out?.rejected ?? 'quantum_failed') };
   }
+  if (budget !== undefined && !(Number(out.cumulativeFuelUsed) <= budget)) return { ok: false, code: 'proc:fuel_budget' };
   const next = {
     ...proc,
     inbox: [],
@@ -237,11 +285,27 @@ function runOneQuantum(proc, tx, ctx, opts) {
     next.checkpointRoot = null;
   }
   if (Array.isArray(out.commands)) driveCommands = out.commands;
+  // Independently check every staged command, including trusted claim results,
+  // before allowing an applyFrom in the same fact.
+  if (capabilities.vfsAllow) {
+    for (const c of driveCommands) {
+      const path = c.arguments?.path;
+      if (!['writeFile', 'delete'].includes(c.command) || typeof path !== 'string' || !path.startsWith('/') ||
+          path.split('/').some(p => p === '.' || p === '..') ||
+          !capabilities.vfsAllow.some(p => '/mnt' + path === p || ('/mnt' + path).startsWith(p + '/'))) {
+        return { ok: false, code: 'proc:path_denied' };
+      }
+    }
+  }
+  if (out.writes && Object.keys(out.writes).some(topic => !capabilities.topicWrites?.includes(topic))) {
+    return { ok: false, code: 'proc:topic_denied' };
+  }
   next.stateRoot = computeProcRoot(next);
   return {
     ok: true,
     proc: next,
     driveCommands,
+    writes: out.writes,
     event: { type: 'proc.exited', payload: { pid: next.pid, exitCode: next.exitCode, value: next.resultValue, ramRoot: next.ramRoot } },
   };
 }
@@ -275,8 +339,19 @@ export const procTreeComponent = {
         return { ok: false, code: 'proc:invalid_permissions' };
       }
       const parentPid = typeof input.parentPid === 'string' && input.parentPid.length > 0 ? input.parentPid : null;
-      if (parentPid !== null && cur.procs[parentPid] === undefined) {
+      if (parentPid !== null && !Object.hasOwn(cur.procs, parentPid)) {
         return { ok: false, code: 'proc:unknown_parent' };
+      }
+      if (parentPid !== null && !checkPermission(cur.procs[parentPid].permissions.fork, cur.procs[parentPid], tx, ctx)) {
+        return { ok: false, code: 'proc:fork_denied' };
+      }
+      const ceiling = parentPid === null ? attenuate({}, ctx.config?.capabilities) : cur.procs[parentPid].capabilities ?? {};
+      const capabilities = ceiling && attenuate(ceiling, input.capabilities);
+      if (!capabilities) return { ok: false, code: 'proc:invalid_capabilities' };
+      if (capabilities.fuelBudget !== undefined) {
+        halt.maxFuel = Math.min(halt.maxFuel, capabilities.fuelBudget);
+        halt.quantumFuel = Math.min(halt.maxFuel, halt.quantumFuel);
+        halt.fuelPolicy = 'lifetime';
       }
 
       const entry = typeof input.entry === 'string' && input.entry.length > 0 ? input.entry : '_start';
@@ -292,6 +367,7 @@ export const procTreeComponent = {
         programRef: typeof input.programRef === 'string' ? input.programRef : null,
         lifecycle,
         halt,
+        capabilities,
         permissions,
         entry,
         wasi,
@@ -326,16 +402,13 @@ export const procTreeComponent = {
       proc.stateRoot = computeProcRoot(proc);
 
       const events = [{ type: 'proc.spawned', payload: { pid, parentPid, lifecycle, haltMode: halt.mode } }];
-      let driveOutput = null;
       const runFirst = input.runFirstQuantum !== false;
       if (runFirst) {
         const ran = runOneQuantum(proc, tx, ctx, input);
         if (!ran.ok) return ran;
         proc = ran.proc;
         events.push(ran.event);
-        if (ran.driveCommands.length > 0) {
-          driveOutput = { opId: tx.opId, commands: ran.driveCommands };
-        }
+        stageWrites(cur, ran, tx);
       }
 
       if (parentPid !== null) {
@@ -348,7 +421,6 @@ export const procTreeComponent = {
         const oldest = cur.order.shift();
         if (oldest && cur.procs[oldest]?.status === 'exited') delete cur.procs[oldest];
       }
-      cur.driveOutput = driveOutput;
       return { ok: true, state: cur, events };
     }
 
@@ -388,7 +460,7 @@ export const procTreeComponent = {
       const ran = runOneQuantum(proc, tx, ctx, input);
       if (!ran.ok) return ran;
       cur.procs[pid] = ran.proc;
-      cur.driveOutput = ran.driveCommands.length > 0 ? { opId: tx.opId, commands: ran.driveCommands } : null;
+      stageWrites(cur, ran, tx);
       return { ok: true, state: cur, events: [ran.event] };
     }
 
@@ -421,8 +493,6 @@ export const procTreeComponent = {
       };
       proc.stateRoot = computeProcRoot(proc);
       const events = [{ type: 'proc.delivered', payload: { pid, kind, bytes: data.length } }];
-      let driveOutput = null;
-
       if (input.step === true) {
         if (!checkPermission(proc.permissions.compute, proc, tx, ctx)) {
           return { ok: false, code: 'proc:compute_denied' };
@@ -431,10 +501,9 @@ export const procTreeComponent = {
         if (!ran.ok) return ran;
         proc = ran.proc;
         events.push(ran.event);
-        if (ran.driveCommands.length > 0) driveOutput = { opId: tx.opId, commands: ran.driveCommands };
+        stageWrites(cur, ran, tx);
       }
       cur.procs[pid] = proc;
-      cur.driveOutput = driveOutput;
       return { ok: true, state: cur, events };
     }
 
@@ -476,7 +545,6 @@ export const procTreeComponent = {
       };
       proc.stateRoot = computeProcRoot(proc);
       const events = [{ type: 'proc.signaled', payload: { pid, signal: sig, signo } }];
-      let driveOutput = null;
       if (input.step === true) {
         if (!checkPermission(proc.permissions.compute, proc, tx, ctx)) {
           return { ok: false, code: 'proc:compute_denied' };
@@ -485,10 +553,9 @@ export const procTreeComponent = {
         if (!ran.ok) return ran;
         proc = ran.proc;
         events.push(ran.event);
-        if (ran.driveCommands.length > 0) driveOutput = { opId: tx.opId, commands: ran.driveCommands };
+        stageWrites(cur, ran, tx);
       }
       cur.procs[pid] = proc;
-      cur.driveOutput = driveOutput;
       return { ok: true, state: cur, events };
     }
 
@@ -503,9 +570,14 @@ export const procTreeComponent = {
         ? input.childPid
         : `${pid}-${tx.opId.slice(0, 8)}`;
       if (cur.procs[childPid] !== undefined) return { ok: false, code: 'proc:pid_exists' };
+      const capabilities = attenuate(existing.capabilities ?? {}, input.capabilities);
+      if (!capabilities || capabilities.fuelBudget <= Number(existing.fuelUsed ?? 0)) {
+        return { ok: false, code: 'proc:invalid_capabilities' };
+      }
 
       const child = {
         ...existing,
+        capabilities,
         pid: childPid,
         parentPid: pid,
         children: [],
@@ -560,7 +632,8 @@ export const procTreeComponent = {
         pendingContinuation: p.pendingContinuation,
         openFds: p.openFds ?? [],
         fuelUsed: p.fuelUsed ?? '0',
-        maxFuel: p.halt.maxFuel,
+        maxFuel: Math.min(p.halt.maxFuel, p.capabilities?.fuelBudget ?? p.halt.maxFuel),
+        capabilities: p.capabilities ?? {},
       }));
     }
     if (kind === 'describe') {

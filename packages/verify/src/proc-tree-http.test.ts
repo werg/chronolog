@@ -145,3 +145,84 @@ describe('settled proc-tree observations', () => {
     expect(await get()).toMatchObject({ status: 'exited', nextDeadlineMs: null })
   })
 })
+
+const scopedGuest = [
+  '(module',
+  '(import "wasi_snapshot_preview1" "path_open" (func $open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))',
+  '(import "wasi_snapshot_preview1" "fd_tell" (func $tell (param i32 i32) (result i32)))',
+  '(import "chronolog_proc" "await_input" (func $wait (param i32) (result i32)))',
+  '(import "chronolog_proc" "sql_exec" (func $sql (param i32 i32 i32 i32) (result i32)))',
+  '(memory (export "memory") 1 4)',
+  '(data (i32.const 128) "/mnt/bot/file")',
+  '(data (i32.const 192) "/mnt/bot2/file")',
+  '(data (i32.const 256) "/mnt/bot/../file")',
+  '(data (i32.const 320) "db/bot")',
+  '(data (i32.const 384) "{}")',
+  '(func (export "run") (param $at i32) (param $len i32) (param $sleep i32) (result i32) (local $rc i32)',
+  ' (if (i32.eq (local.get $at) (i32.const 320)) (then',
+  '   (return (call $sql (local.get $at) (local.get $len) (i32.const 384) (i32.const 2)))))',
+  ' (local.set $rc (call $open (i32.const 3) (i32.const 0) (local.get $at) (local.get $len)',
+  '   (i32.const 9) (i64.const 0) (i64.const 0) (i32.const 0) (i32.const 16)))',
+  ' (if (local.get $sleep) (then',
+  '   (loop $again (br_if $again (i32.eqz (call $wait (i32.const 0)))))',
+  '   (return (call $tell (i32.load (i32.const 16)) (i32.const 24)))))',
+  ' (local.get $rc)))',
+].join('\n')
+const ceiling = { vfsAllow: ['/mnt/bot/'], topicWrites: ['vfs', 'db/bot'], fuelBudget: 2000 }
+const run = { entry: 'run', wasi: true, args: [128, 13, 0] }
+
+describe('process capability attenuation', () => {
+  it('checks resolved VFS segments, exact topic grants and the binding ceiling', async context => {
+    const { send, get } = await fixture(context, scopedGuest, { capabilities: ceiling })
+    expect(await send('spawn', { ...run, halt: { fuelPolicy: 'per-transition', maxFuel: 999_999 } })).toMatchObject({ outcome: 'accepted' })
+    expect(await get()).toMatchObject({ exitCode: 0, halt: { maxFuel: 2000, fuelPolicy: 'lifetime' } })
+    for (const [pid, args, code] of [
+      ['sibling', [192, 14, 0], 76], ['traversal', [256, 16, 0], 76],
+      ['db', [320, 6, 0], 0], ['denied', [320, 2, 0], -3],
+    ] as const) {
+      expect(await send('spawn', { ...run, pid, args: [...args] })).toMatchObject({ outcome: 'accepted' })
+      expect(await get(pid)).toMatchObject({ exitCode: code })
+    }
+    expect(await send('spawn', { ...run, pid: 'none', capabilities: { topicWrites: [] }, args: [320, 6, 0] })).toMatchObject({ outcome: 'accepted' })
+    expect(await get('none')).toMatchObject({ exitCode: -3 })
+    for (const capabilities of [
+      { vfsAllow: ['/mnt'] }, { vfsAllow: ['/mnt/bot/../other'] }, { vfsAllow: ['/mnt/bot2'] },
+      { topicWrites: ['other'] }, { fuelBudget: 2001 }, { fuelBudget: 0 }, { misspelled: [] },
+    ]) expect(await send('spawn', { ...run, pid: 'invalid', capabilities })).toMatchObject({ outcome: 'rejected' })
+    expect(await send('spawn', { ...run, pid: 'tiny', capabilities: { fuelBudget: 1 } })).toMatchObject({ outcome: 'rejected' })
+  })
+
+  it('restricts both descendants and open descriptors inherited across a narrowed fork', async context => {
+    const { send, get } = await fixture(context, scopedGuest)
+    expect(await send('spawn', { ...run, args: [128, 13, 1], capabilities: ceiling })).toMatchObject({ outcome: 'accepted' })
+    expect(await get()).toMatchObject({ status: 'waiting', openFds: [0, 1, 2, 3, 4] })
+    const wider = { vfsAllow: ['/mnt/bot2'] }
+    expect(await send('fork', { childPid: 'b', capabilities: wider })).toMatchObject({ outcome: 'rejected' })
+    expect(await send('spawn', { ...run, pid: 'b', parentPid: 'a', capabilities: wider })).toMatchObject({ outcome: 'rejected' })
+    expect(await send('fork', { childPid: 'b', capabilities: { vfsAllow: [] } })).toMatchObject({ outcome: 'accepted' })
+    for (const pid of ['a', 'b']) {
+      expect(await send('deliver', { pid, kind: 'message', data: 'wake', step: true })).toMatchObject({ outcome: 'accepted' })
+      expect(await get(pid)).toMatchObject({ exitCode: pid === 'a' ? 0 : 8 })
+    }
+  })
+
+  it('checks the destination of same-fact VFS applyFrom and rolls back a redirected write', async context => {
+    const { app, get } = await fixture(context, scopedGuest, { capabilities: ceiling })
+    const std = await seedStandardModules(app.cas)
+    for (const topic of ['vfs', 'other']) {
+      expect((await app.session.bindTopic({ domain: 'os', topic, module: std['chronolog/vfs']!, imports: std })).ok).toBe(true)
+    }
+    await app.sync()
+    async function write(topic: string) {
+      const op = await app.submit({ updates: [
+        { topic: 'procs', input: { command: 'spawn', arguments: { ...run, pid: 'a' } } },
+        { topic, input: { command: 'applyFrom', arguments: { topic: 'procs' } } },
+      ] })
+      await app.sync()
+      return op.finalized()
+    }
+    expect(await write('other')).toMatchObject({ outcome: 'rejected', rejectionCode: expect.stringContaining('vfs:topic_denied') })
+    expect(await get()).toBeNull()
+    expect(await write('vfs')).toMatchObject({ outcome: 'accepted' })
+  })
+})

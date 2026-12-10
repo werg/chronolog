@@ -36,3 +36,21 @@ Only an administrator with a matching ML-DSA-65 signed `chronolog-http-response/
 ## Timers and inspection
 
 Use `{ query: 'tree', arguments: {} }` for deadline, open FD numbers, fuel, hierarchy and continuation metadata. Cumulative fuel is a decimal string, since long-lived processes can exceed JavaScript's safe integer range. For a timer, send `{ command: 'step', arguments: { pid, deadlineMs, fence } }` with the exact observed `nextDeadlineMs`. Fact author time must reach that deadline. A successful input timeout enqueues a `timer` event before the step so the guest can leave its wait loop. An early timer, a stale continuation or a bare step while waiting for input is refused.
+
+## Process capabilities
+
+Set a ceiling on the topic binding with `config.capabilities`. A spawn or fork may include a narrower `arguments.capabilities`. Each omitted field inherits its ceiling. An empty list grants no access of that kind.
+
+```json
+{
+  "vfsAllow": ["/mnt/home/bot/"],
+  "topicWrites": ["vfs", "db/bot", "source/bot"],
+  "fuelBudget": 50000
+}
+```
+
+- `vfsAllow` matches whole path segments after resolving dot segments. It covers the checkpointable host's file opens and deletes. A narrowed child loses access to excluded open files and pending changes on resume. Forking still inherits guest memory, so start a fresh process when RAM must remain confidential.
+- `topicWrites` limits which VFS may consume staged writes. Explicit database or source topics also enable the `sql_exec` and `source_push` imports for those exact destinations. The destination must still authorize and execute its own `applyFrom` in the same fact. Without explicit grants these imports return -3.
+- `fuelBudget` enforces a lifetime ceiling regardless of the requested renewal policy. Forks retain consumed fuel. A fresh spawn gets its own per-PID allocation. Per-process limits complement the log's aggregate fuel policy.
+
+Use a binding ceiling when writers are untrusted. Per-spawn restrictions alone cannot prevent an authorized writer from requesting an independent root process.
