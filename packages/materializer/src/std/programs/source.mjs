@@ -460,12 +460,13 @@ export const sourceRepo = {
   reduce(state, tx, ctx) {
     const input = tx.payload;
     if (!input || typeof input !== 'object' || Array.isArray(input)) return { ok: false, code: 'source:invalid_input' };
-    const action = typeof input.action === 'string' ? input.action : (typeof tx.intent === 'string' ? tx.intent : '');
+    const action = typeof input.action === 'string' ? input.action : (typeof input.command === 'string' ? input.command : (typeof tx.intent === 'string' ? tx.intent : ''));
     if (action === 'applyFrom') {
       // Apply the writes another topic of this domain staged for this same operation (a machine
       // command's: `{ staged: { opId, topics: { [topic]: [{ command, arguments }] } } }`), all or none.
       const self = Array.isArray(tx.updates) && Number.isSafeInteger(tx.updateIndex) ? tx.updates[tx.updateIndex] : null;
-      const source = typeof input.topic === 'string' && typeof ctx.topic === 'function' ? ctx.topic(input.topic) : null;
+      const fromTopic = typeof input.topic === 'string' ? input.topic : (input.arguments && typeof input.arguments.topic === 'string' ? input.arguments.topic : null);
+      const source = fromTopic !== null && typeof ctx.topic === 'function' ? ctx.topic(fromTopic) : null;
       const staged = source && typeof source === 'object' ? source.staged : null;
       if (!self || typeof self.topic !== 'string' || !staged || staged.opId !== tx.opId || !staged.topics || typeof staged.topics !== 'object') {
         return { ok: false, code: 'source:nothing_to_apply' };

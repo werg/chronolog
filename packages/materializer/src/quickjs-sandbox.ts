@@ -1899,7 +1899,11 @@ export class QuickJsSandbox {
         /** A nested `query()` on a visible topic; the result is a host value (shared, immutable). */
         const queryTopic = (topicName: string, inputJson: string): JsonValue => {
           try {
-            return this.#nestedQuery(qjs, input, depth, fuel, stack, topicName, inputJson)
+            const value = this.#nestedQuery(qjs, input, depth, fuel, stack, topicName, inputJson)
+            // Content references returned by a visible topic's query (e.g. chronolog/source treeRefs
+            // stored inside SQLite) are reachable from that topic and readable through chronolog:cas.
+            if (contentScope !== undefined) for (const hash of contentResourceHashes([value])) linkedContent.add(hash)
+            return value
           } catch (err) {
             latchInterruption(err)
             throw err
