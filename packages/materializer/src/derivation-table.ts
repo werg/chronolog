@@ -2,7 +2,10 @@ import { utf8 } from '@chronolog/canonical'
 import { extractClaimAssertions } from '@chronolog/derivations'
 import { FoldInterruptedError, type SignedFact } from '@chronolog/kernel'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
-import { contentResourceHashes, type CasPartition, type ContentAddressedStore } from '@chronolog/records'
+import { casRef, computeCasHash, contentResourceHashes, type CasPartition, type ContentAddressedStore } from '@chronolog/records'
+import { CONTINUATION_PROFILE, readContinuationDescriptor, type ContinuationDescriptor,
+  type ContinuationRunner, type ContinuationRunners } from './continuation-descriptor.js'
+import { checkedContinuationOutput, continuationStepNode, prepareContinuation, type ContinuationOutput } from './continuation-chain.js'
 import { deriveKeys, deriveRecord, type DeriveHost, type DeriveKeys, type DeriveRequest, type DeriveRefusal } from './derive-bridge.js'
 import { MACHINE_PROFILE, readMachineDescriptor, type MachineDescriptor } from './machine-derivation.js'
 import { readWasiProcessDescriptor, WASI_PROCESS_PROFILE, type WasiProcessDescriptor } from './wasi-process-derivation.js'
@@ -21,6 +24,9 @@ import { MissingDependencyError } from './sandbox-errors.js'
  * - `claims-only`: as `trust`, but it never runs anything: with no such output (or a dispute) the
  *   fold waits (`FoldInterruptedError`, `DERIVATION_AWAITING_ATTESTATION` / `DERIVATION_DISPUTED`)
  *   and tries again as claims arrive. For a replica that cannot run the machine.
+ *
+ * Continuations always require local execution. Their claims are provenance only. A
+ * claims-only replica waits at a continuation, even with a registered implementation.
  *
  * A run's identity is its derivation and its read set (what it observed of the context, with the
  * values it saw): a claim names both (`context.reads`), so claims made against different contexts
@@ -90,6 +96,8 @@ export interface DerivationTableOptions {
    */
   readonly refuse?: string
   readonly policy: DerivePolicy
+  /** Explicit local consent, by exact descriptor reference, in addition to the binding grant. */
+  readonly continuationRunners?: ContinuationRunners
   /** The claims this replica has seen for a derivation (see `DerivationClaimIndex`). */
   readonly claims?: (drvHash: string) => readonly DerivationClaim[]
   readonly partition?: CasPartition
@@ -112,10 +120,10 @@ export interface DerivationTableOptions {
   readonly isDeterministicCode?: (code: string) => boolean
 }
 
-export type DerivationDescriptor = MachineDescriptor | WasiProcessDescriptor
+export type DerivationDescriptor = MachineDescriptor | WasiProcessDescriptor | ContinuationDescriptor
 
 function descriptorLimits(d: DerivationDescriptor) {
-  return { profile: d.profile, maxMemoryBytes: d.profile === WASI_PROCESS_PROFILE ? d.maxMemoryBytes : d.maxRamBytes, maxFuel: d.maxFuel }
+  return { profile: d.profile, maxMemoryBytes: d.profile === MACHINE_PROFILE ? d.maxRamBytes : d.maxMemoryBytes, maxFuel: d.maxFuel }
 }
 
 const CAS_REF = /^cas:sha256-([0-9a-f]{64})$/u
@@ -135,13 +143,27 @@ export class DerivationTable implements DeriveHost {
   readonly #descriptors = new Map<string, DerivationDescriptor>()
   #wasiProcessRunner: ReturnType<typeof createWasiProcessDescriptorRunner> | undefined
   readonly #answers = new Map<string, DerivationAnswer>()
+  readonly #continuationRunners = new Map<string, ContinuationRunner>()
+  readonly #executedSteps = new Set<string>()
 
   constructor(options: DerivationTableOptions) {
     if (options.policy.mode !== 'execute' && !(Number.isSafeInteger(options.policy.threshold) && options.policy.threshold >= 1)) {
       throw new Error('DERIVE_POLICY_THRESHOLD_INVALID')
     }
-    // The execution namespace belongs to this table, not a mutable caller options object.
-    this.#options = { ...options, partition: options.partition ?? 'public' }
+    // Capture consent before the first asynchronous read, including the policy and grants.
+    const policy = options.policy.mode === 'execute' ? { mode: 'execute' as const } :
+      { ...options.policy, trustedSigners: new Set(options.policy.trustedSigners) }
+    const { continuationRunners, ...rest } = options
+    if (continuationRunners !== undefined) {
+      for (const key of Reflect.ownKeys(continuationRunners)) {
+        const slot = Object.getOwnPropertyDescriptor(continuationRunners, key)
+        if (typeof key !== 'string' || !CAS_REF.test(key) || slot?.enumerable !== true || typeof slot.value !== 'function') {
+          throw new Error('CONTINUATION_RUNNER_INVALID')
+        }
+        this.#continuationRunners.set(key, slot.value as ContinuationRunner)
+      }
+    }
+    this.#options = { ...rest, allowed: new Set(options.allowed), policy, partition: options.partition ?? 'public' }
   }
 
   /** Actual content store and partition used for every descriptor, execution and claimed read. */
@@ -191,21 +213,38 @@ export class DerivationTable implements DeriveHost {
       if (node === null) throw new MissingDependencyError(hash, 'cas')
       const raw = JSON.parse(new TextDecoder().decode(node.bytes)) as { profile?: unknown } | null
       if (raw?.profile === 'wasi-proc-v1') throw new Error('DERIVE_RUNTIME_UNAVAILABLE:wasi-proc-v1')
-      d = raw?.profile === WASI_PROCESS_PROFILE
-        ? await readWasiProcessDescriptor(this.#options.cas, fn, partition)
-        : await readMachineDescriptor(this.#options.cas, fn, partition)
+      if (raw?.profile === CONTINUATION_PROFILE) d = await readContinuationDescriptor(this.#options.cas, fn, partition)
+      else if (raw?.profile === WASI_PROCESS_PROFILE) d = await readWasiProcessDescriptor(this.#options.cas, fn, partition)
+      else d = await readMachineDescriptor(this.#options.cas, fn, partition)
       this.#descriptors.set(fn, d)
     }
     return d
   }
 
+  #capture(request: DeriveRequest): DeriveRequest {
+    // Never let a changed caller object redirect a pending descriptor read to a different
+    // runner or change the cut after its derivation key has been computed.
+    const { fn, inputs, context } = request
+    if (!this.#continuationRunners.has(fn)) return { fn, inputs, context }
+    return Object.freeze({ fn, inputs: JSON.parse(canonicalJson(inputs)) as JsonValue, context })
+  }
+
   async resolve(request: DeriveRequest): Promise<void> {
+    if (this.#refusal(request) !== null) return
+    await this.#resolve(this.#capture(request))
+  }
+
+  async #resolve(request: DeriveRequest): Promise<void> {
     if (this.#refusal(request) !== null) return
     const d = await this.#descriptor(request.fn)
     const keys = this.#keys(request, d)
     if (this.#answers.has(keys.execKey)) return
     const policy = this.#options.policy
-    if (policy.mode !== 'execute') {
+    if (d.profile === CONTINUATION_PROFILE) {
+      if (policy.mode === 'claims-only') throw new FoldInterruptedError({
+        reason: 'host-fault', detail: `CONTINUATION_EXECUTION_REQUIRED:${keys.drvHash}`,
+      })
+    } else if (policy.mode !== 'execute') {
       const taken = await this.#fromClaims(d, request, keys, policy)
       if (taken !== null && taken !== 'disputed') {
         this.#learn(taken)
@@ -249,7 +288,8 @@ export class DerivationTable implements DeriveHost {
    */
   async verifyRequest(request: DeriveRequest): Promise<DerivationAnswer | undefined> {
     if (this.#refusal(request) !== null) return undefined
-    await this.resolve(request)
+    request = this.#capture(request)
+    await this.#resolve(request)
     const answer = this.known(request)
     if (answer?.basis === 'claimed') await this.#verifyAnswer(answer)
     return this.known(request)
@@ -347,6 +387,13 @@ export class DerivationTable implements DeriveHost {
   }
 
   #learn(a: DerivationAnswer): void {
+    if (a.profile === CONTINUATION_PROFILE) {
+      if (a.basis !== 'executed') throw new Error('CONTINUATION_EXECUTION_REQUIRED')
+      const node = continuationStepNode(a.output as unknown as ContinuationOutput, a)
+      this.#executedSteps.add(casRef(computeCasHash(node.bytes, node.links)))
+      Object.freeze(a.keys)
+      Object.freeze(a)
+    }
     this.#answers.set(a.keys.execKey, a)
     this.#options.onAnswer?.(a)
   }
@@ -409,6 +456,7 @@ export class DerivationTable implements DeriveHost {
 
   /** Whether a run that read `reads` would read the same in this request's context: the descriptor's `valid` query decides. */
   async #valid(d: DerivationDescriptor, request: DeriveRequest, reads: JsonValue): Promise<boolean> {
+    if (d.profile === CONTINUATION_PROFILE) return false
     if (d.profile === WASI_PROCESS_PROFILE) return canonicalJson(reads, READ_SET_LIMITS) === canonicalJson({ context: request.context }, READ_SET_LIMITS)
     const res = await this.#invoke(d, 'query', request.context, { query: 'valid', inputs: request.inputs, reads })
     return res.ok && res.value === true
@@ -420,6 +468,16 @@ export class DerivationTable implements DeriveHost {
    * read set is the whole context.
    */
   async #execute(d: DerivationDescriptor, request: DeriveRequest): Promise<{ output: JsonValue; reads: JsonValue }> {
+    if (d.profile === CONTINUATION_PROFILE) {
+      const runner = this.#continuationRunners.get(request.fn)
+      if (runner === undefined) throw new FoldInterruptedError({
+        reason: 'host-fault', detail: `CONTINUATION_RUNNER_UNAVAILABLE:${request.fn}`,
+      })
+      const cas = this.#options.cas
+      const prepared = await prepareContinuation(cas, request, this.#options.logId, this.#executedSteps)
+      const output = await checkedContinuationOutput(cas, await runner(cas, d, prepared.inputs), prepared)
+      return { output, reads: { context: null } }
+    }
     if (d.profile === WASI_PROCESS_PROFILE) {
       if (this.#wasiProcessRunner === undefined) {
         const { createWasiProcessDescriptorRunner } = await import('./wasi-process-derive-runner.js')

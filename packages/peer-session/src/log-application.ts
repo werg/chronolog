@@ -9,6 +9,7 @@ import type { ReducerSandbox } from '@chronolog/materializer'
 import type { BuiltinRuntime } from '@chronolog/materializer/builtin-runtime'
 import { createBuiltinRuntime, sqliteProvider } from './builtin-providers.js'
 import { LogBuiltinHints } from './log-builtin-hints.js'
+import { captureLogDeriveOptions } from './log-derive-options.js'
 import { ContentAddressedStore, type BytesStore } from '@chronolog/records'
 import type { CommandOutcomeRecord, FactAssumption, FoldInterruption } from '@chronolog/kernel'
 import { COMMAND_ID_RE, computeIntentId } from '@chronolog/kernel'
@@ -774,6 +775,7 @@ export class LogApplicationSession {
 
   /** Open the application session: restore the device state, then boot and sync in the background. */
   static async open(options: OpenLogApplicationOptions): Promise<LogApplicationSession> {
+    const derive = captureLogDeriveOptions(options.derive)
     const cas = options.cas ?? new ContentAddressedStore({ store: options.store })
     // Loaded on open: the package's passive entries never pull in the reducer runtime or content store
     const [{ QuickJsSandbox }, { ApplicationContent: Content }, { casMirrorContentSource }, { machineProvider }] = await Promise.all([
@@ -792,7 +794,7 @@ export class LogApplicationSession {
       identity: options.identity,
       host: options.host,
       domains: options.genesis.domains,
-      modules: { cas, sandbox, ...(options.derive !== undefined ? { derive: options.derive } : {}) },
+      modules: { cas, sandbox, ...(derive !== undefined ? { derive } : {}) },
       store: options.store,
       ...(options.now !== undefined ? { now: options.now } : {}),
       ...(options.resolveService !== undefined ? { resolveService: options.resolveService } : {}),
@@ -804,7 +806,7 @@ export class LogApplicationSession {
     app.builtins = builtins
     hints = app.#hints = new LogBuiltinHints({
       logId: options.genesis.logId, session, builtins, cas, store: options.store, now: options.now ?? Date.now,
-      ...(options.derive !== undefined ? { derive: options.derive } : {}),
+      ...(derive !== undefined ? { derive } : {}),
       ...(options.prefetch !== undefined ? { prefetch: options.prefetch } : {}),
     })
     await hints.open()

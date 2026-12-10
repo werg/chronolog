@@ -12,7 +12,14 @@ export {
 export { WasiProcessRejectedError, WasiProcessInputMissingError } from './wasi-process-errors.js'
 export * from './derive-bridge.js'
 export * from './derivation-table.js'
-export * from './continuation-chain.js'
+export * from './continuation-descriptor.js'
+export {
+  CONTINUATION_DEFINITION_FORMAT, CONTINUATION_SEED_FORMAT, CONTINUATION_OUTPUT_FORMAT, CONTINUATION_STEP_FORMAT,
+  MAX_CONTINUATION_STEPS_PER_CALL, ContinuationChain, advanceContinuationRound, continuationDefinitionRef,
+  continuationRequest, putContinuationDefinition, putContinuationSeed, validateContinuationDefinition,
+  type ContinuationDefinition, type ContinuationFrontier, type ContinuationOutput, type ContinuationSeed,
+  type ContinuationStatus, type ContinuationStep, type ContinuationView,
+} from './continuation-chain.js'
 export { DEFAULT_VM_IMAGE_BUDGET_BYTES, setVmImageBudget, vmImageBudget } from './quickjs-images.js'
 export * from './wasm-sandbox.js'
 export * from './derivation.js'

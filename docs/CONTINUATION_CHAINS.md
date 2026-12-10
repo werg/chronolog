@@ -6,13 +6,81 @@ can ask for a finite frontier even when the guest is an endless service. No new
 operation is authored to make a pure successor exist, and a received claim never
 becomes a predecessor until this replica independently executes it.
 
-This is a reusable computation contract. It does not register a native Linux
-execution profile or turn experimental Wasm snapshots into accepted checkpoints.
-The descriptor must implement the continuation output ABI using an existing,
-qualified execution profile. The executable fixtures use an ordinary pinned
-QuickJS descriptor through the real derivation table and public CAS. Native
-Linux's compiler, complete state inventory, kernel boundary discipline and
-received-state admission remain separate qualification requirements.
+The chain accepts descriptors that implement its output ABI. The fixtures exercise
+a pinned QuickJS host and a locally installed finite Wasm program through the
+same derivation table and public CAS. Native Linux's compiler, complete state
+inventory, kernel boundary discipline and received-state admission remain
+separate qualification requirements.
+
+## Pinned Wasm adapters
+
+`wasm-continuation-v1` is an opt-in reducer execution profile. A binding must
+grant the exact descriptor in `config.derive.descriptors`. The device must also
+install a trusted implementation for that descriptor when it creates its table
+or opens its application. No executable implementation comes from the log.
+
+```ts
+const fn = await putContinuationDescriptor(cas, {
+  format: CONTINUATION_DESCRIPTOR_FORMAT,
+  profile: CONTINUATION_PROFILE,
+  program,                    // exact public program CAS reference
+  maxMemoryBytes: 64 * 65536,
+  maxFuel: 1000000,
+})
+const continuationRunners = { [fn]: runPinnedProgram }
+const app = await LogApplicationSession.open({
+  genesis, host, identity, store, cas,
+  derive: { policy: { mode: 'execute' }, continuationRunners },
+})
+const table = new DerivationTable({
+  cas, sandbox, allowed: new Set([fn]), policy: { mode: 'execute' },
+  continuationRunners, logId: genesis.logId,
+})
+```
+
+For a lower-level `LogSession`, use `modules.derive.continuationRunners`.
+The five-field descriptor has canonical JSON bytes and a single CAS link to
+its public program. `readContinuationDescriptor` checks both. The application
+captures local registrations and policy before its first asynchronous import.
+Each table captures its own grants, registrations and policy. Wildcards are
+invalid. These registrations cannot replace the machine or WASI runners, and
+the general builder evaluator does not dispatch this profile.
+
+The adapter signature is `async (cas, descriptor, inputs) => output`. Local code
+is trusted to implement the exact pinned program, authenticate each seed against
+the application's accepted checkpoint, admit only qualified state, and enforce
+the descriptor's memory and fuel limits. It must use only explicit public
+inputs, never ambient time, I/O or process state. Its execution is deterministic
+and may be repeated. The core cannot enforce these obligations on arbitrary
+JavaScript. Register only an audited implementation with immutable program and
+authority pins. A descriptor or a signature alone never qualifies a guest
+image, authorizes a seed, or grants delivery of external effects.
+
+Only a null context is accepted. Before calling the adapter the table reads the
+canonical public definition and predecessor, checks their exact links and
+binding to the requested descriptor and log, then reconstructs the entire
+`continuationRequest(definition, predecessor)`. Its inputs include the
+authenticated cut, incarnation, state, sequence, work and logical time. The
+adapter sees the reconstructed request inputs and returns the seven-field
+`ContinuationOutput` below. Its binding and public result roots must match.
+The recorded read set is `{ context: null }`.
+
+The table computes each executed step reference with the same canonical bytes
+and links as `ContinuationChain`. Only predecessors in that table's local set
+of executed steps, or explicitly admitted seeds, can advance. Rotating the
+table discards this set along with its answer cache. Resume from an accepted
+seed and verify the bounded remaining tail with the new table. A supplied
+step root without that local execution cannot start a new chain.
+
+Signed claims carry `wasm-continuation-v1` and identify the output of a run.
+In both `execute` and `trust` mode this profile always executes locally.
+Missing adapters and `claims-only` sessions interrupt at the fact with
+`CONTINUATION_RUNNER_UNAVAILABLE` or `CONTINUATION_EXECUTION_REQUIRED`.
+Missing content and host faults also interrupt the fold. The existing
+private-domain refusal applies. This rule governs execution through the table.
+Application checkpoint admission still follows the log's configured trust
+policy. Use an independently admitted execution seed when resuming guest
+memory from any such checkpoint.
 
 ## Exact input and time cuts
 
@@ -158,11 +226,16 @@ The unit and generated tests exercise the real QuickJS/CAS/derivation path:
   the last accepted frontier.
 - Waiting/terminated states stop, and bounded rounds advance competing endless
   computations fairly without authoring facts.
+- A signed application command executes a finite Wasm program with the same
+  input, result and claim roots as independent chain execution. A fresh reader
+  in trust mode executes the same step. Missing consent, claims-only mode,
+  private bindings and ungranted descriptors cannot dispatch it.
 
 The shared cross-host determinism workload also opens an authorized seed at
 sequence 900,000, evaluates three bounded steps, and independently adopts the
 same tail through fresh CAS and sandbox instances. It compares all resulting
-roots across two Node processes and the required Chromium CI lane. Local runs
+roots and those of the pinned finite Wasm adapter across two Node processes
+and the required Chromium CI lane. Local runs
 report explicitly when Chromium is unavailable.
 
 `ContinuationPrefixes.tla` checks a bounded conditional-tail abstraction with
@@ -171,9 +244,17 @@ an interior check, adopt an unchecked candidate or release a received candidate
 must be refuted. This model assumes deterministic execution and authorized seeds;
 it is not a proof of a Linux adapter or the application's checkpoint policy.
 
+`ContinuationConsent.tla` checks the independent execution requirement across
+received claims and table rotation. Its negative tests remove installation,
+public scope, execution policy, or prior execution checks individually.
+
 ```sh
 pnpm exec vitest run \
   packages/materializer/src/continuation-chain.test.ts \
+  packages/materializer/src/continuation-descriptor.test.ts \
+  packages/peer-session/src/continuation-application.test.ts \
+  packages/verify/src/continuation-consent.property.test.ts \
+  packages/verify/src/continuation-consent-model.test.ts \
   packages/verify/src/continuation-chain.property.test.ts \
   packages/verify/src/continuation-chain-model.test.ts
 ```

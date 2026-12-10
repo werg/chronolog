@@ -156,7 +156,8 @@ import { LogAuthorityView, authorityAllows, authorityGenesisAtEpoch, authorityVi
 import { bindingDerivations, declaredContent, isDeterministicSandboxCode, ModulePrograms, sealedPartContent, type ModuleProgram } from './log-programs.js'
 import { LogSessionStore } from './log-session-store.js'
 import type { ReducerSandbox } from '@chronolog/materializer'
-import type { DerivationClaimIndex, DerivationTable, DerivationAnswer, DerivePolicy } from '@chronolog/materializer/derivation-table'
+import type { DerivationClaimIndex, DerivationTable, DerivationAnswer, DerivationTableOptions, DerivePolicy } from '@chronolog/materializer/derivation-table'
+import { captureLogDeriveOptions } from './log-derive-options.js'
 import type * as DerivationTableModule from '@chronolog/materializer/derivation-table'
 
 /**
@@ -6168,6 +6169,8 @@ export interface LogSessionOptions {
      */
     readonly derive?: {
       readonly policy: DerivePolicy
+      /** Locally installed implementations keyed by exact public continuation descriptor. */
+      readonly continuationRunners?: NonNullable<DerivationTableOptions['continuationRunners']>
       /**
        * Attest what this device runs for others: every derivation it executes while folding (a
        * command whose claim was stale, missing or untrusted here) is signed into an execution claim
@@ -6539,7 +6542,8 @@ export class LogSession {
     this.#onBindings = options.onBindings
     this.#now = options.now ?? Date.now
     this.#store = options.store === undefined ? null : new LogSessionStore(options.store, options.logId)
-    const modules = options.modules
+    const modules = options.modules === undefined ? undefined : { ...options.modules }
+    const derive = captureLogDeriveOptions(modules?.derive)
     if (modules !== undefined) this.#claimBacklog = []
     this.#modulePrograms = modules === undefined ? null : new ModulePrograms({
       logId: options.logId,
@@ -6558,14 +6562,15 @@ export class LogSession {
           ...(this.#domainSpecs.get(binding.domain)?.label !== 'public' ? { refuse: "DERIVE_PRIVATE_DOMAIN_UNSUPPORTED: derivations aren't available in private domains yet" } : {}),
           sandbox: modules.sandbox,
           allowed: new Set(descriptors),
-          policy: modules.derive?.policy ?? { mode: 'execute' },
+          policy: derive?.policy ?? { mode: 'execute' },
+          ...(derive?.continuationRunners === undefined ? {} : { continuationRunners: derive.continuationRunners }),
           claims: drvHash => claims.claims(drvHash),
-          logId: options.logId,
+          logId: this.logId,
           isDeterministicCode: isDeterministicSandboxCode,
           onAnswer: a => {
             this.#derivationAnswers.set(a.keys.execKey, a)
             // An attestation of its own write goes in that fact (`authorCommand({ attest })`)
-            if (modules.derive?.attest === true && a.basis === 'executed' && !this.#derivationUses.has(binding.domain)) this.#pendingAttestations.set(a.keys.execKey, { domain: binding.domain, answer: a })
+            if (derive?.attest === true && a.basis === 'executed' && !this.#derivationUses.has(binding.domain)) this.#pendingAttestations.set(a.keys.execKey, { domain: binding.domain, answer: a })
           },
           onUse: a => { this.#derivationUses.get(binding.domain)?.set(a.keys.execKey, a) },
           onDispute: d => evidence({ kind: 'dispute', domain: binding.domain, topic: binding.topic, drvHash: d.drvHash, outputs: d.outputs }),

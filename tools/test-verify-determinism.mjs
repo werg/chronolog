@@ -10,6 +10,7 @@
  *   7. Shared machine work accounting with persistent task scheduling slices
  *   8. Verified finite computation prefixes and cold adoption through the derivation table
  *   9. Nested interrupt reservations and callback debt after cold reconstruction
+ *  10. Exact-descriptor Wasm continuation execution and independent replay from a public seed
  *
  * Runs the EXACT same verification workload across:
  *   - Two independent Node subprocesses
@@ -95,6 +96,7 @@ import { createWasiProcessRunner, decodeWasiProcessResultNode, evaluateDerivatio
 import { canonicalJson, DEFAULT_RUNTIME_MANIFEST, operationIdDigest } from '@chronolog/protocol';
 import { createTlaTsDerivationRunner } from './packages/verify/src/tla.ts';
 import { buildTestWasiProcWasm } from './packages/materializer/src/wasi-process-test-fixture.ts';
+import { pinnedFixture } from './packages/materializer/src/pinned-continuation-fixture.ts';
 import { runWasmContinuationQuantum } from './packages/materializer/src/wasm-continuation-prototype.ts';
 import { createContinuationWorkMeter, createInterruptWorkMeter } from './tools/prototypes/continuation-work.mjs';
 
@@ -139,6 +141,18 @@ async function finitePrefixProbe(wasmModule) {
     return { definition: definitionRef, seed: seedRef, head: view.ref, state: verified.stateRef,
       sequence: verified.sequence, status: verified.status };
   } finally { sandbox.dispose(); coldSandbox.dispose(); }
+}
+
+async function pinnedAdapterProbe() {
+  const example = await pinnedFixture();
+  const producer = await example.open();
+  const view = await producer.advance({ target: 3, maxTransitions: 3 });
+  const cold = await example.open(example.table({ cas: new ContentAddressedStore({ store: example.store }) }));
+  const replay = await cold.verifyCandidate(view.ref, 3);
+  if (replay.ref !== view.ref || replay.stateRef !== await example.put(3) || example.executed.length !== 6) {
+    throw new Error('continuation_adapter_replay_failed');
+  }
+  return { fn: example.fn, definition: example.definitionRef, seed: example.seedRef, head: view.ref, state: replay.stateRef };
 }
 
 async function continuationProbe() {
@@ -367,7 +381,7 @@ export async function runVerifyProbe(wasmModule) {
       fencesDrv: fences.drvRef, fencesOut: fences.outputRef,
       processDrv: processResult.drvRef, processOut: processResult.outputRef, application, continuation,
       native: nativeProbe(), sharedWork: sharedWorkProbe(), interruptWork: interruptWorkProbe(),
-      finitePrefix: await finitePrefixProbe(wasmModule) };
+      finitePrefix: await finitePrefixProbe(wasmModule), pinnedAdapter: await pinnedAdapterProbe() };
 
   } finally {
     sandbox.dispose();

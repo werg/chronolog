@@ -2,7 +2,7 @@ import { equalBytes, utf8 } from '@chronolog/canonical'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import { casRef, computeCasHash, contentResourceHashes, parseCasRef, type ContentAddressedStore } from '@chronolog/records'
 import type { DeriveRequest } from './derive-bridge.js'
-import type { DerivationTable } from './derivation-table.js'
+import type { DerivationAnswer, DerivationTable } from './derivation-table.js'
 import { MissingDependencyError } from './sandbox-errors.js'
 
 export const CONTINUATION_DEFINITION_FORMAT = 'chronolog-continuation-definition/v1'
@@ -169,7 +169,7 @@ function output(value: unknown, predecessor: ContinuationFrontier, definition: s
     stateRef: ref(v.stateRef), status: status(v.status), intentionsRef: v.intentionsRef === null ? null : ref(v.intentionsRef) }
 }
 
-async function read(cas: ContentAddressedStore, reference: string): Promise<unknown> {
+async function read(cas: ContentAddressedStore, reference: string, definition = false): Promise<unknown> {
   const hash = parseCasRef(ref(reference))
   const node = await cas.get(hash, 'public')
   if (node === null) throw new MissingDependencyError(hash, 'cas')
@@ -178,7 +178,8 @@ async function read(cas: ContentAddressedStore, reference: string): Promise<unkn
   try { value = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(node.bytes)) as JsonValue }
   catch { return invalid('ENCODING') }
   // Schema validation precedes recursive canonical encoding/link extraction.
-  if (value !== null && typeof value === 'object' && !Array.isArray(value) &&
+  if (definition) validateContinuationDefinition(value)
+  else if (value !== null && typeof value === 'object' && !Array.isArray(value) &&
       (value as Record<string, unknown>).format === CONTINUATION_SEED_FORMAT) validateSeed(value)
   else {
     const v = record(value, [...OUTPUT_FIELDS, 'derivationHash', 'outputRef', 'readsRef'])
@@ -209,6 +210,49 @@ export function continuationRequest(definition: ContinuationDefinition, predeces
       workFrom: workFrom.toString(), workTo: workTo.toString(), logicalTimeNanoseconds: time.toString() },
     context: null,
   }
+}
+
+/**
+ * Internal adapter gate. Reconstruct the entire request from the actual public records.
+ * A seed still needs the adapter's explicit authority check. Subsequent steps require
+ * execution by this table, including when a peer has supplied a signed candidate tail.
+ */
+export async function prepareContinuation(
+  cas: ContentAddressedStore, request: DeriveRequest, logId: string | null | undefined, executedSteps: ReadonlySet<string>,
+): Promise<{ readonly definition: string; readonly predecessor: ContinuationFrontier; readonly inputs: JsonValue }> {
+  if (request.context !== null) invalid('CONTEXT')
+  const v = record(request.inputs, ['format', 'definition', 'revision', 'inputs', 'incarnation', 'predecessor', 'stateRef',
+    'sequence', 'workFrom', 'workTo', 'logicalTimeNanoseconds'])
+  if (v.format !== 'chronolog-continuation-request/v1') invalid('REQUEST')
+  const definition = ref(v.definition), predecessorRef = ref(v.predecessor)
+  const d = validateContinuationDefinition(await read(cas, definition, true))
+  if (d.fn !== request.fn || (logId != null && d.logId !== logId)) invalid('REQUEST_BINDING')
+  const parent = await read(cas, predecessorRef) as ContinuationSeed | ContinuationStep
+  if (parent.definition !== definition) invalid('PREDECESSOR_BINDING')
+  if (parent.format === CONTINUATION_STEP_FORMAT && !executedSteps.has(predecessorRef)) invalid('PREDECESSOR_UNVERIFIED')
+  const predecessor = { ref: predecessorRef, sequence: parent.sequence, status: parent.status, stateRef: parent.stateRef }
+  const expected = continuationRequest(d, predecessor)
+  if (canonicalJson(expected.inputs) !== canonicalJson(request.inputs)) invalid('REQUEST_BINDING')
+  await requirePublicNodes(cas, [d.revision, ...d.inputs.map(i => i.ref), parent.stateRef,
+    ...(parent.format === CONTINUATION_SEED_FORMAT ? [parent.authorityRef] : [])])
+  return { definition, predecessor, inputs: Object.freeze(expected.inputs) }
+}
+
+/** The pinned implementation returns an exact bound answer with locally available public roots. */
+export async function checkedContinuationOutput(
+  cas: ContentAddressedStore, value: JsonValue, prepared: Awaited<ReturnType<typeof prepareContinuation>>,
+): Promise<JsonValue> {
+  const result = output(value, prepared.predecessor, prepared.definition)
+  await requirePublicNodes(cas, [result.stateRef, ...(result.intentionsRef === null ? [] : [result.intentionsRef])])
+  return Object.freeze(result)
+}
+
+/** Shared byte identity for local execution admission and the step actually published by the chain. */
+export function continuationStepNode(result: ContinuationOutput, answer: DerivationAnswer): { bytes: Uint8Array; links: string[] } {
+  const step: ContinuationStep = { ...result, format: CONTINUATION_STEP_FORMAT,
+    derivationHash: answer.keys.drvHash, outputRef: answer.outputRoot, readsRef: answer.readsRoot }
+  const value = json(step)
+  return { bytes: encoded(value), links: links(value) }
 }
 
 /**
@@ -265,10 +309,8 @@ export class ContinuationChain {
     const result = output(answer.output, predecessor, this.definitionRef)
     await requirePublicNodes(this.#cas, [answer.outputRoot, answer.readsRoot, result.stateRef,
       ...(result.intentionsRef === null ? [] : [result.intentionsRef])])
-    const step: ContinuationStep = { ...result, format: CONTINUATION_STEP_FORMAT,
-      derivationHash: answer.keys.drvHash, outputRef: answer.outputRoot, readsRef: answer.readsRoot }
-    const value = json(step)
-    const root = casRef(await this.#cas.put(encoded(value), links(value), 'public'))
+    const node = continuationStepNode(result, answer)
+    const root = casRef(await this.#cas.put(node.bytes, node.links, 'public'))
     return Object.freeze({ ref: root, sequence: result.sequence, stateRef: result.stateRef, status: result.status })
   }
 

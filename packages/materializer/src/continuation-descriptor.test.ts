@@ -1,0 +1,127 @@
+import { describe, expect, it, vi } from 'vitest'
+import { utf8 } from '@chronolog/canonical'
+import { canonicalJson, type JsonValue } from '@chronolog/protocol'
+import { casRef, ContentAddressedStore, parseCasRef } from '@chronolog/records'
+import { CONTINUATION_PROFILE, putContinuationDescriptor, readContinuationDescriptor,
+  validateContinuationDescriptor, type ContinuationRunner } from './continuation-descriptor.js'
+import { continuationRequest, putContinuationSeed } from './continuation-chain.js'
+import { pinnedFixture } from './pinned-continuation-fixture.js'
+import { MissingDependencyError } from './sandbox-errors.js'
+import { putWasiProcessDescriptor, WASI_PROCESS_DESCRIPTOR_FORMAT, WASI_PROCESS_PROFILE } from './wasi-process-derivation.js'
+import { buildInvocationWasiProcWasm } from './wasi-process-test-fixture.js'
+
+describe('pinned public continuation descriptors', () => {
+  it('requires canonical metadata, exact links and a present public program', async () => {
+    const { cas, descriptor, fn } = await pinnedFixture()
+    expect(await readContinuationDescriptor(cas, fn)).toEqual(descriptor)
+    for (const invalid of [{ extra: true }, { profile: 'wasi-proc-v2' }, { maxMemoryBytes: 1 }, { maxFuel: NaN },
+      { program: 'https://example.invalid' }, { maxFuel: Number.MAX_SAFE_INTEGER + 1 }]) {
+      expect(() => validateContinuationDescriptor({ ...descriptor, ...invalid })).toThrow('CONTINUATION_DESCRIPTOR')
+    }
+    const bytes = utf8(canonicalJson({ ...descriptor })), program = parseCasRef(descriptor.program)
+    for (const ref of [await cas.put(bytes, [], 'public'), await cas.put(bytes, [program, 'c'.repeat(64)], 'public'),
+      await cas.put(utf8(JSON.stringify(descriptor, null, 2)), [program], 'public')]) {
+      await expect(readContinuationDescriptor(cas, casRef(ref))).rejects.toThrow('CONTINUATION_DESCRIPTOR_ENCODING_INVALID')
+    }
+    const secret = casRef(await cas.put(utf8('private-program'), [], 'private'))
+    await expect(putContinuationDescriptor(cas, { ...descriptor, program: secret })).rejects.toBeInstanceOf(MissingDependencyError)
+    await expect(putContinuationDescriptor(cas, descriptor, 'private')).rejects.toThrow('CONTINUATION_PUBLIC_SCOPE_REQUIRED')
+    await expect(readContinuationDescriptor(cas, fn, 'private')).rejects.toThrow('CONTINUATION_PUBLIC_SCOPE_REQUIRED')
+  })
+
+  it('requires the binding grant and exact local consent, with no wildcard, private or cross-profile dispatch', async () => {
+    const e = await pinnedFixture()
+    const denied = e.table({ allowed: new Set() })
+    expect(denied.answer(e.request)).toEqual({ error: 'DERIVE_FN_NOT_GRANTED' })
+    expect(await denied.verifyRequest(e.request)).toBeUndefined()
+    expect(() => e.table({ continuationRunners: { '*': e.runner } })).toThrow('CONTINUATION_RUNNER_INVALID')
+    const wrong = await putContinuationDescriptor(e.cas, { ...e.descriptor, maxFuel: 99 })
+    await expect(e.table({ continuationRunners: { [wrong]: e.runner } }).resolve(e.request)).rejects.toThrow('CONTINUATION_RUNNER_UNAVAILABLE')
+    const node = (await e.cas.get(parseCasRef(e.fn), 'public'))!
+    await e.cas.put(node.bytes, node.links, 'private')
+    await expect(e.table({ partition: 'private' }).resolve(e.request)).rejects.toThrow('CONTINUATION_PUBLIC_SCOPE_REQUIRED')
+    const program = casRef(await e.cas.put(buildInvocationWasiProcWasm(), [], 'public'))
+    const wasi = await putWasiProcessDescriptor(e.cas, { format: WASI_PROCESS_DESCRIPTOR_FORMAT,
+      profile: WASI_PROCESS_PROFILE, program, maxMemoryBytes: 1 << 20, maxFuel: 1_000_000 })
+    const ordinary = e.table({ allowed: new Set([wasi]), continuationRunners: { [wasi]: e.runner } })
+    const result = await ordinary.verifyRequest({ fn: wasi, context: null, inputs: { inputs: {}, params: {
+      args: ['tick'], env: {}, intentId: 'wasi', authorTimestampMs: 1, pageRoots: [] } } })
+    expect(result?.profile).toBe(WASI_PROCESS_PROFILE)
+    expect(result?.output).toMatchObject({ exitCode: 0 })
+    expect(e.executed).toEqual([])
+  })
+
+  it('captures the runner, policy, grant and exact request before asynchronous work', async () => {
+    const e = await pinnedFixture()
+    const runners = { [e.fn]: e.runner }, allowed = new Set([e.fn])
+    const policy = { mode: 'trust' as 'trust' | 'claims-only', threshold: 1, trustedSigners: new Set<string>() }
+    const table = e.table({ allowed, continuationRunners: runners, policy })
+    runners[e.fn] = async () => { throw new Error('REPLACEMENT') }
+    allowed.clear()
+    policy.mode = 'claims-only'
+    const changed = structuredClone(e.request)
+    const resolving = table.verifyRequest(changed)
+    Object.assign(changed.inputs as object, { sequence: 30 })
+    Object.assign(changed, { fn: e.seedRef })
+    const answer = await resolving
+    expect(answer).toMatchObject({ basis: 'executed', profile: CONTINUATION_PROFILE, request: e.request,
+      output: { sequence: 1, stateRef: await e.put(1) } })
+    expect(e.executed).toEqual([e.request.inputs])
+    expect(Object.isFrozen(e.executed[0])).toBe(true)
+    expect((await table.record(e.request)).profile).toBe(CONTINUATION_PROFILE)
+    expect(new TextDecoder().decode((await e.cas.get(parseCasRef(answer!.readsRoot), 'public'))!.bytes)).toBe('{"context":null}')
+    expect(await table.verifyRequest(e.request)).toBe(answer)
+    expect(e.executed).toHaveLength(1)
+  })
+
+  it('blocks malformed or redirected requests before dispatch and requires separate seed admission', async () => {
+    const e = await pinnedFixture(), runner = vi.fn(e.runner)
+    const table = e.table({ continuationRunners: { [e.fn]: runner } })
+    const inputs = e.request.inputs as Record<string, JsonValue>
+    for (const change of [{ context: false }, ...[{ extra: 1 }, { sequence: 2 }, { workFrom: '10' },
+      { logicalTimeNanoseconds: '0' }, { stateRef: e.seedRef }, { inputs: [] }, { revision: e.fn },
+      { incarnation: 'c'.repeat(64) }].map(diff => ({ inputs: { ...inputs, ...diff } }))]) {
+      await expect(table.resolve({ ...e.request, ...change })).rejects.toThrow('CONTINUATION_')
+    }
+    await expect(e.table({ logId: 'd'.repeat(64) }).resolve(e.request)).rejects.toThrow('CONTINUATION_REQUEST_BINDING')
+    expect(runner).not.toHaveBeenCalled()
+    for (const sequence of [0, 9_000]) {
+      const seed = { ...e.seed, sequence, authorityRef: await e.put('unapproved') }
+      const unauthorized = continuationRequest(e.definition, { ...seed, ref: await putContinuationSeed(e.cas, seed) })
+      await expect(table.resolve(unauthorized)).rejects.toThrow('FIXTURE_UNAUTHORIZED')
+      expect(table.known(unauthorized)).toBeUndefined()
+    }
+    expect(e.executed).toEqual([])
+  })
+
+  it('keeps a missing or invalid result and host faults out of the answer cache', async () => {
+    const e = await pinnedFixture()
+    const fault = new RangeError('host allocation failed')
+    const fail: ContinuationRunner = async () => { throw fault }
+    const table = e.table({ continuationRunners: { [e.fn]: fail } })
+    await expect(table.resolve(e.request)).rejects.toBe(fault)
+    expect(table.known(e.request)).toBeUndefined()
+    const good = await e.runner(e.cas, e.descriptor, e.request.inputs) as Record<string, JsonValue>
+    const secret = casRef(await e.cas.put(utf8('private-state'), [], 'private'))
+    for (const change of [{ extra: true }, { predecessor: e.fn }, { sequence: 0 }, { status: 'bogus' },
+      { stateRef: secret }, { intentionsRef: secret }]) {
+      const broken = e.table({ continuationRunners: { [e.fn]: async () => ({ ...good, ...change }) } })
+      await expect(broken.resolve(e.request)).rejects.toThrow(/CONTINUATION_|MISSING_DEPENDENCY/u)
+      expect(broken.known(e.request)).toBeUndefined()
+    }
+  })
+
+  it('admits only steps this table executed and verifies received candidates in predecessor order from a cold store', async () => {
+    const e = await pinnedFixture(), producer = await e.open()
+    await producer.advance({ target: 3, maxTransitions: 3 })
+    const cold = new ContentAddressedStore({ store: e.store, maxCacheEntries: 1, maxCacheBytes: 1 })
+    const table = e.table({ cas: cold })
+    const next = continuationRequest(e.definition, producer.frontier)
+    await expect(table.resolve(next)).rejects.toThrow('CONTINUATION_PREDECESSOR_UNVERIFIED')
+    expect(e.executed).toHaveLength(3)
+    const reader = await e.open(table)
+    expect(await reader.verifyCandidate(producer.frontier.ref, 3)).toEqual(producer.frontier)
+    expect(e.executed).toHaveLength(6)
+    expect((await table.verifyRequest(next))?.output).toMatchObject({ sequence: 4, stateRef: await e.put(4) })
+  })
+})
