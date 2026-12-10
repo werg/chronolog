@@ -1,0 +1,197 @@
+import { describe, expect, it } from 'vitest'
+import { utf8 } from '@chronolog/canonical'
+import {
+  clearPureWasiProcV3Memo,
+  putWasiProcV3Descriptor,
+  seedStandardModules,
+  WASI_PROC_V3_DESCRIPTOR_FORMAT,
+  WASI_PROC_V3_PROFILE,
+} from '@chronolog/materializer'
+import { casRef, MemoryBytesStore } from '@chronolog/records'
+import { LogApplicationSession } from './log-application.js'
+import { admitPrincipal, createLog, createLogIdentity, LogService } from './log-session.js'
+
+function uleb(n: number): number[] {
+  const out: number[] = []
+  let v = n >>> 0
+  do {
+    let b = v & 0x7f
+    v >>>= 7
+    if (v !== 0) b |= 0x80
+    out.push(b)
+  } while (v !== 0)
+  return out
+}
+function str(s: string): number[] {
+  const b = utf8(s)
+  return [...uleb(b.byteLength), ...b]
+}
+function section(id: number, body: number[]): number[] {
+  return [id, ...uleb(body.length), ...body]
+}
+function i32Const(n: number): number[] {
+  const out: number[] = [0x41]
+  let v = n | 0
+  let more = true
+  while (more) {
+    let b = v & 0x7f
+    v >>= 7
+    if ((v === 0 && (b & 0x40) === 0) || (v === -1 && (b & 0x40) !== 0)) more = false
+    else b |= 0x80
+    out.push(b)
+  }
+  return out
+}
+
+/** Wasm tool that reads `/mnt/in.txt`, writes `hello-v3` to `/mnt/out.txt`, and prints the read bytes to stdout. */
+function buildVfsCopyWasm(): Uint8Array {
+  let cursor = 64
+  const alloc = (s: string) => { const b = utf8(s); const ptr = cursor; cursor += b.byteLength + 1; return { ptr, len: b.byteLength } }
+  const inP = alloc('/mnt/in.txt')
+  const outP = alloc('/mnt/out.txt')
+  const outContent = alloc('hello-v3')
+  const data = new Uint8Array(cursor)
+  data.set(utf8('/mnt/in.txt'), inP.ptr)
+  data.set(utf8('/mnt/out.txt'), outP.ptr)
+  data.set(utf8('hello-v3'), outContent.ptr)
+
+  const IOV = 0, NIO = 8, FDOUT = 12, BUF = 512
+  const body = [
+    0,
+    // open /mnt/in.txt
+    ...i32Const(3), ...i32Const(0), ...i32Const(inP.ptr), ...i32Const(inP.len),
+    ...i32Const(0), 0x42, 0, 0x42, 0, ...i32Const(0), ...i32Const(FDOUT), 0x10, 0x02, 0x1a,
+    // read into BUF
+    ...i32Const(IOV), ...i32Const(BUF), 0x36, 2, 0,
+    ...i32Const(IOV + 4), ...i32Const(256), 0x36, 2, 0,
+    ...i32Const(FDOUT), 0x28, 2, 0, ...i32Const(IOV), ...i32Const(1), ...i32Const(NIO), 0x10, 0x01, 0x1a,
+    ...i32Const(FDOUT), 0x28, 2, 0, 0x10, 0x03, 0x1a,
+    // write read bytes to stdout
+    ...i32Const(IOV), ...i32Const(BUF), 0x36, 2, 0,
+    ...i32Const(IOV + 4), ...i32Const(NIO), 0x28, 2, 0, 0x36, 2, 0,
+    ...i32Const(1), ...i32Const(IOV), ...i32Const(1), ...i32Const(NIO), 0x10, 0x00, 0x1a,
+    // open /mnt/out.txt (O_CREAT|O_TRUNC) and write 'hello-v3'
+    ...i32Const(3), ...i32Const(0), ...i32Const(outP.ptr), ...i32Const(outP.len),
+    ...i32Const(9), 0x42, 0, 0x42, 0, ...i32Const(0), ...i32Const(FDOUT), 0x10, 0x02, 0x1a,
+    ...i32Const(IOV), ...i32Const(outContent.ptr), 0x36, 2, 0,
+    ...i32Const(IOV + 4), ...i32Const(outContent.len), 0x36, 2, 0,
+    ...i32Const(FDOUT), 0x28, 2, 0, ...i32Const(IOV), ...i32Const(1), ...i32Const(NIO), 0x10, 0x00, 0x1a,
+    ...i32Const(FDOUT), 0x28, 2, 0, 0x10, 0x03, 0x1a,
+    0x0b,
+  ]
+  return new Uint8Array([
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+    ...section(1, [
+      4,
+      0x60, 4, 0x7f, 0x7f, 0x7f, 0x7f, 1, 0x7f,
+      0x60, 0, 0,
+      0x60, 9, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7e, 0x7e, 0x7f, 0x7f, 1, 0x7f,
+      0x60, 1, 0x7f, 1, 0x7f,
+    ]),
+    ...section(2, [
+      4,
+      ...str('wasi_snapshot_preview1'), ...str('fd_write'), 0x00, 0,
+      ...str('wasi_snapshot_preview1'), ...str('fd_read'), 0x00, 0,
+      ...str('wasi_snapshot_preview1'), ...str('path_open'), 0x00, 2,
+      ...str('wasi_snapshot_preview1'), ...str('fd_close'), 0x00, 3,
+    ]),
+    ...section(3, [1, 1]),
+    ...section(5, [1, 0x01, 1, 2]),
+    ...section(7, [2, ...str('memory'), 0x02, 0, ...str('_start'), 0x00, 4]),
+    ...section(10, [1, ...uleb(body.length), ...body]),
+    ...section(11, [1, 0x00, ...i32Const(0), 0x0b, ...uleb(data.byteLength), ...data]),
+  ])
+}
+
+const TOOL_REDUCER = `
+import { derive } from 'chronolog:derive';
+export default {
+  reduce(state, tx, ctx) {
+    const fn = ctx.config?.derive?.descriptors?.[0];
+    const out = derive({
+      fn,
+      inputs: { args: ['tool'], timeMs: tx.authorTimestampMs, intentId: tx.opId },
+      context: { drive: ctx.topic('vfs') },
+    });
+    if (out.rejected) return { ok: false, code: out.rejected };
+    const runs = ((state && state.runs) || 0) + 1;
+    return {
+      ok: true,
+      state: { runs, last: out.stdout, exitCode: out.exitCode, driveOutput: { opId: tx.opId, commands: out.commands } },
+    };
+  },
+  query(state) { return state; },
+};
+`
+
+describe('wasi-proc-v3 end-to-end on LogApplicationSession', () => {
+  it('runs demand-paged WASI tool in a derivation with atomic vfs.applyFrom, local branch preview, and zero-exec trusting replica sync', async context => {
+    clearPureWasiProcV3Memo()
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const alice = createLogIdentity({ accountId: 'alice' })
+    const bob = createLogIdentity({ accountId: 'bob' })
+    const genesis = await createLog(host, {
+      creator: alice,
+      domains: [{ domain: 'os', label: 'public', isDefaultDomain: true, topics: ['vfs', 'tool'], order: 'arrival' }],
+    })
+    await admitPrincipal(host, genesis.logId, { admitter: alice, principalHex: bob.publicKeyHex, role: 'writer', accountId: 'bob' })
+
+    const open = async (id: typeof alice, policy: { mode: 'execute' } | { mode: 'trust'; trustedSigners: Set<string>; threshold: number }, attest: boolean) => {
+      const app = await LogApplicationSession.open({
+        genesis, identity: id, host, store: new MemoryBytesStore(), syncIntervalMs: 0,
+        derive: { policy, attest },
+      })
+      context.onTestFinished(() => app.close())
+      await app.sync()
+      return app
+    }
+
+    const writer = await open(alice, { mode: 'execute' }, true)
+    const truster = await open(bob, { mode: 'trust', trustedSigners: new Set([alice.publicKeyHex]), threshold: 1 }, false)
+
+    const std = await seedStandardModules(writer.cas)
+    const wasmRef = casRef(await writer.cas.put(buildVfsCopyWasm(), [], 'public'))
+    const descRef = await putWasiProcV3Descriptor(writer.cas, {
+      format: WASI_PROC_V3_DESCRIPTOR_FORMAT,
+      profile: WASI_PROC_V3_PROFILE,
+      program: wasmRef,
+      maxMemoryBytes: 4 * 1024 * 1024,
+      maxFuel: 10_000_000,
+    })
+    const toolModRef = casRef(await writer.cas.put(utf8(TOOL_REDUCER), [], 'public'))
+    expect((await writer.session.bindTopic({ domain: 'os', topic: 'vfs', module: std['chronolog/vfs']!, imports: std })).ok).toBe(true)
+    expect((await writer.session.bindTopic({ domain: 'os', topic: 'tool', module: toolModRef, config: { derive: { descriptors: [descRef] } } })).ok).toBe(true)
+    await writer.sync()
+
+    // Seed /in.txt on VFS
+    const seedOp = await writer.write('vfs', 'writeFile', { command: 'writeFile', arguments: { path: '/in.txt', text: 'live-prolly-input' } })
+    expect((await seedOp.finalized()).outcome).toBe('accepted')
+
+    // Preview on a local branch first: runs real wasi-proc-v3 + vfs.applyFrom without touching parent log!
+    const branch = await writer.branch({ domain: 'os' })
+    context.onTestFinished(() => branch.close())
+    const preview = await branch.submit({
+      updates: [
+        { topic: 'tool', command: 'run', input: {} },
+        { topic: 'vfs', command: 'applyFrom', input: { command: 'applyFrom', arguments: { topic: 'tool' } } },
+      ],
+    })
+    expect(preview.accepted).toBe(true)
+    expect(await branch.query('vfs', { query: 'readRange', arguments: { path: '/out.txt', encoding: 'utf8' } })).toMatchObject({ text: 'hello-v3' })
+    expect(await writer.query('vfs', { query: 'stat', arguments: { path: '/out.txt' } })).toBeNull()
+
+    // Publish from local branch to the shared log with attestation!
+    const published = await branch.publish({ attest: true })
+    expect(published).toHaveLength(1)
+    await writer.sync()
+    expect((await published[0]!.finalized()).outcome).toBe('accepted')
+    expect(await writer.query('tool', null)).toMatchObject({ runs: 1, last: 'live-prolly-input', exitCode: 0 })
+    expect(await writer.query('vfs', { query: 'readRange', arguments: { path: '/out.txt', encoding: 'utf8' } })).toMatchObject({ text: 'hello-v3' })
+
+    // Trusting replica syncs with ZERO local Wasm execution (program blob never even fetched!)
+    await truster.sync()
+    expect(await truster.query('tool', null)).toMatchObject({ runs: 1, last: 'live-prolly-input', exitCode: 0 })
+    expect(await truster.query('vfs', { query: 'readRange', arguments: { path: '/out.txt', encoding: 'utf8' } })).toMatchObject({ text: 'hello-v3' })
+    expect(await truster.cas.get(wasmRef.replace(/^cas:sha256-/u, ''), 'public')).toBeNull()
+  }, 30_000)
+})

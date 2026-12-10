@@ -32,6 +32,12 @@ const ALLOWED_IMPORT_MODULE = 'chronolog'
 const ALLOWED_CHRONOLOG_IMPORTS = new Set(['sha256', 'cas_put', 'cas_get'])
 export const PAGES_IMPORT_MODULE = 'chronolog_pages'
 export const ALLOWED_PAGES_IMPORTS = new Set(['open', 'size', 'read', 'write', 'truncate', 'commit', 'close'])
+export const PROC_IMPORT_MODULE = 'chronolog_proc'
+export const ALLOWED_PROC_IMPORTS = new Set([
+  'log_query', 'sql_query', 'sql_exec', 'source_query', 'source_push',
+  'cas_get', 'cas_put', 'sha256', 'sha1', 'deflate_raw', 'inflate_raw',
+  'spawn', 'last_out_len', 'read_last_out',
+])
 
 /** Export name of the injected fuel counter global (reserved; user modules may not export it). */
 export const WASM_FUEL_GLOBAL_EXPORT = '__chronolog_fuel'
@@ -546,6 +552,8 @@ export interface InstrumentWasmOptions {
   readonly allowWasiImports?: boolean
   /** Allow `chronolog_pages` Merkle-paged file host imports. */
   readonly allowPagesImports?: boolean
+  /** Allow `chronolog_proc` direct log/VFS/CAS/crypto/compress/spawn host imports (`wasi-proc-v3`). */
+  readonly allowProcImports?: boolean
   /**
    * Clamp linear memory to this many bytes (whole 64 KiB pages): a memory without a maximum, or
    * with a larger one, is rewritten to declare this maximum, so `memory.grow` fails at the same
@@ -589,6 +597,7 @@ export function instrumentPinnedNativeWasm(bytes: Uint8Array, options: PinnedNat
 function rewriteWasm(bytes: Uint8Array, options: InstrumentWasmOptions, policy: InstrumentationPolicy): NativeInstrumentedWasm {
   const allowWasiImports = options.allowWasiImports === true
   const allowPagesImports = options.allowPagesImports === true
+  const allowProcImports = options.allowProcImports === true
   const clampPages = options.memoryMaxBytes === undefined ? null : Math.floor(options.memoryMaxBytes / 65_536)
   if (clampPages !== null && (!Number.isSafeInteger(clampPages) || clampPages < 0)) throw new Error('WASM_MEMORY_MAX_INVALID')
   let memorySection: number[] | null = null
@@ -669,12 +678,13 @@ function rewriteWasm(bytes: Uint8Array, options: InstrumentWasmOptions, policy: 
         const allowedChronolog = mod === ALLOWED_IMPORT_MODULE && kind === 0x00 && ALLOWED_CHRONOLOG_IMPORTS.has(field)
         const allowedWasi = allowWasiImports && mod === 'wasi_snapshot_preview1' && kind === 0x00
         const allowedPages = allowPagesImports && mod === PAGES_IMPORT_MODULE && kind === 0x00 && ALLOWED_PAGES_IMPORTS.has(field)
+        const allowedProc = allowProcImports && mod === PROC_IMPORT_MODULE && kind === 0x00 && ALLOWED_PROC_IMPORTS.has(field)
         if (policy.native && kind === 0x02) {
           const limits = memoryLimits(s)
           rewritten.push(...body.subarray(importStart, headerEnd), ...limits)
           continue
         }
-        if (!allowedChronolog && !allowedWasi && !allowedPages && !(policy.native && kind === 0x00)) {
+        if (!allowedChronolog && !allowedWasi && !allowedPages && !allowedProc && !(policy.native && kind === 0x00)) {
           throw new WasmModuleRejectedError(`import_forbidden:${mod}.${field}`)
         }
         funcTypes.push(s.u32())

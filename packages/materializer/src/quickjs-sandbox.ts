@@ -1005,6 +1005,16 @@ export class QuickJsSandbox {
     return this.#builtins
   }
 
+  /** Local accelerator registry configured on this sandbox, if any. */
+  get jetRegistry(): JetRegistry | undefined {
+    return this.#jetRegistry
+  }
+
+  /** Whether jets are bypassed in favor of canonical WebAssembly execution. */
+  get auditMode(): boolean {
+    return this.#auditMode
+  }
+
   /** Take drivers a prefetch already loaded (so an invocation needs no interrupted first attempt). */
   #adoptReady(): void {
     if (this.#sqliteDriver === undefined) this.#sqliteDriver = this.#builtins?.ready('chronolog:sqlite')

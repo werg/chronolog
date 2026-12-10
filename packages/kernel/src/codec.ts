@@ -222,7 +222,7 @@ export type UnifiedDerivationInput = UnifiedDerivationInputPublic | UnifiedDeriv
 
 export interface DerivationRecordV2 {
   readonly format: 'chronolog-drv/v2'
-  readonly profile: 'quickjs-inline' | 'wasi-cas-v1' | 'chronolog-replay-v1' | 'wasi-proc-v1' | 'wasi-proc-v2' | 'wasm-linux-step-experimental-v1' | 'riscv-linux-v1' | 'wasm-continuation-v1' | 'external'
+  readonly profile: 'quickjs-inline' | 'wasi-cas-v1' | 'chronolog-replay-v1' | 'wasi-proc-v1' | 'wasi-proc-v2' | 'wasi-proc-v3' | 'wasm-linux-step-experimental-v1' | 'riscv-linux-v1' | 'wasm-continuation-v1' | 'external'
   readonly fn: string
   readonly inputs: readonly UnifiedDerivationInput[]
   readonly params: Readonly<Record<string, unknown>>

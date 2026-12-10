@@ -11,6 +11,7 @@ export type ExecutionProfileId =
   | 'wasi-cas-v1'
   | 'wasi-proc-v1'
   | 'wasi-proc-v2'
+  | 'wasi-proc-v3'
   | 'wasm-linux-step-experimental-v1'
   | 'wasm-continuation-v1'
   | 'datalog-v1'

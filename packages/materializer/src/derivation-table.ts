@@ -1,6 +1,6 @@
 import { utf8 } from '@chronolog/canonical'
 import { extractClaimAssertions } from '@chronolog/derivations'
-import { FoldInterruptedError, type SignedFact } from '@chronolog/kernel'
+import { FoldInterruptedError, type JetRegistry, type SignedFact } from '@chronolog/kernel'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import { casRef, contentResourceHashes, type CasPartition, type ContentAddressedStore } from '@chronolog/records'
 import { CONTINUATION_PROFILE, readContinuationDescriptor, type ContinuationDescriptor,
@@ -10,6 +10,10 @@ import { checkedContinuationOutput, continuationStepNode, MAX_CONTINUATION_STEPS
 import { deriveKeys, deriveRecord, type DeriveHost, type DeriveKeys, type DeriveRequest, type DeriveRefusal, type DeriveView } from './derive-bridge.js'
 import { MACHINE_PROFILE, readMachineDescriptor, type MachineDescriptor } from './machine-derivation.js'
 import { readWasiProcessDescriptor, WASI_PROCESS_PROFILE, type WasiProcessDescriptor } from './wasi-process-derivation.js'
+import {
+  executeWasiProcV3, readWasiProcV3Descriptor, validateWasiProcV3Reads,
+  WASI_PROC_V3_PROFILE, type ProcTopicQueryFn, type WasiProcV3Descriptor,
+} from './wasi-proc-v3.js'
 import {
   readWasmLinuxStepDescriptor, runWasmLinuxStep, WASM_LINUX_STEP_PROFILE,
   type WasmLinuxStepDescriptor, type WasmLinuxStepRunners,
@@ -140,7 +144,11 @@ export interface DerivationTableOptions {
   readonly isDeterministicCode?: (code: string) => boolean
 }
 
-export type DerivationDescriptor = MachineDescriptor | WasiProcessDescriptor | WasmLinuxStepDescriptor | ContinuationDescriptor
+export type DerivationDescriptor = MachineDescriptor | WasiProcessDescriptor | WasiProcV3Descriptor | WasmLinuxStepDescriptor | ContinuationDescriptor
+
+function doesQueryLog(d: DerivationDescriptor): boolean {
+  return (d.profile === MACHINE_PROFILE || d.profile === WASI_PROC_V3_PROFILE) && d.queriesLog === true
+}
 
 function descriptorLimits(d: DerivationDescriptor) {
   return { profile: d.profile, maxMemoryBytes: d.profile === MACHINE_PROFILE ? d.maxRamBytes : d.maxMemoryBytes, maxFuel: d.maxFuel }
@@ -236,7 +244,7 @@ export class DerivationTable implements DeriveHost {
     const a = this.#answers.get(execKey)
     if (a === undefined) return undefined
     const view = typeof viewOrFactId === 'string' ? undefined : viewOrFactId
-    if (d.profile === MACHINE_PROFILE && d.queriesLog && (view === undefined || this.#validIn.get(execKey)?.get(view.topics) !== queryPrograms(view))) return undefined
+    if (doesQueryLog(d) && (view === undefined || this.#validIn.get(execKey)?.get(view.topics) !== queryPrograms(view))) return undefined
     this.#options.onUse?.(a, typeof viewOrFactId === 'string' ? viewOrFactId : factId)
     return { output: a.output }
   }
@@ -273,6 +281,7 @@ export class DerivationTable implements DeriveHost {
         }
         d = await readWasmLinuxStepDescriptor(this.#options.cas, fn)
       } else if (raw?.profile === CONTINUATION_PROFILE) d = await readContinuationDescriptor(this.#options.cas, fn, partition)
+      else if (raw?.profile === WASI_PROC_V3_PROFILE) d = await readWasiProcV3Descriptor(this.#options.cas, fn, partition)
       else if (raw?.profile === WASI_PROCESS_PROFILE) d = await readWasiProcessDescriptor(this.#options.cas, fn, partition)
       else d = await readMachineDescriptor(this.#options.cas, fn, partition)
       this.#descriptors.set(fn, d)
@@ -302,7 +311,7 @@ export class DerivationTable implements DeriveHost {
     for (;;) {
       const known = this.#answers.get(keys.execKey)
       if (known === undefined) break
-      if (d.profile !== MACHINE_PROFILE || !d.queriesLog) return
+      if (!doesQueryLog(d)) return
       if (view === undefined) throw new Error('DERIVE_VIEW_REQUIRED')
       const programs = queryPrograms(view)
       if (this.#validIn.get(keys.execKey)?.get(view.topics) === programs) return
@@ -358,7 +367,7 @@ export class DerivationTable implements DeriveHost {
     const outputRoot = `cas:sha256-${await store(run.output)}`
     const readsRoot = `cas:sha256-${await store(run.reads, true)}`
     const answer: DerivationAnswer = { profile: d.profile, request, keys, output: run.output, outputRoot, readsRoot, basis: 'executed', claimers: [],
-      reads: run.reads, ...(d.profile === MACHINE_PROFILE && d.queriesLog === true ? { view } : {}) }
+      reads: run.reads, ...(doesQueryLog(d) ? { view } : {}) }
     if (d.profile !== CONTINUATION_PROFILE) return answer
     // A reducer can execute without a ContinuationChain. Persist the exact predecessor
     // before making it eligible for a later request, including after a failed write.
@@ -512,7 +521,7 @@ export class DerivationTable implements DeriveHost {
       basis: 'claimed',
       claimers: [...new Set(qualifying.flatMap(q => q.signers))].sort(),
       reads: qualifying[0]!.reads,
-      ...(d.profile === MACHINE_PROFILE && d.queriesLog ? { view } : {}),
+      ...(doesQueryLog(d) ? { view } : {}),
     }
   }
 
@@ -592,6 +601,38 @@ export class DerivationTable implements DeriveHost {
     })
   }
 
+  #queryTopicFn(view: DeriveView | undefined, maxFuel: number): ProcTopicQueryFn | undefined {
+    if (view === undefined) return undefined
+    const partition = this.#options.partition ?? 'public'
+    return async (topicName: string, query: JsonValue) => {
+      const topicState: JsonValue = Object.hasOwn(view.topics, topicName) ? view.topics[topicName]! : null
+      const binding = view.topicBindings?.[topicName]
+      if (binding === undefined) return { value: topicState }
+      const res = await this.#options.sandbox.invoke({
+        imports: view.imports,
+        ...(view.topicBindings !== undefined ? { topicBindings: view.topicBindings } : {}),
+        builtins: DEFAULT_RUNTIME_MANIFEST.builtins,
+        moduleSpecifier: binding.module,
+        ...(binding.closedImports === true ? { closedImports: true } : {}),
+        exportName: binding.export ?? 'default',
+        method: 'query',
+        logId: this.#options.logId ?? null,
+        state: topicState,
+        payload: query,
+        topics: view.topics,
+        executionState: null,
+        publicOnly: partition === 'public',
+        ...(binding.config !== undefined ? { config: binding.config } : {}),
+        cas: this.#options.cas,
+        casPartition: partition,
+        readOnly: true,
+        maxMemoryBytes: 128 * 1024 * 1024,
+        maxFuel,
+      })
+      return res.ok ? { value: res.value } : { error: `${res.code}${res.detail ? `:${res.detail}` : ''}` }
+    }
+  }
+
   /**
    * Whether a run that read `reads` would read the same in this request's context (and, for a
    * descriptor that queries the log, in this view): the descriptor's `valid` query decides.
@@ -600,6 +641,10 @@ export class DerivationTable implements DeriveHost {
     if (d.profile === WASM_LINUX_STEP_PROFILE) return false
     if (d.profile === CONTINUATION_PROFILE) return false
     if (d.profile === WASI_PROCESS_PROFILE) return canonicalJson(reads, READ_SET_LIMITS) === canonicalJson({ context: request.context }, READ_SET_LIMITS)
+    if (d.profile === WASI_PROC_V3_PROFILE) {
+      const queryTopic = d.queriesLog === true ? this.#queryTopicFn(view, d.maxFuel) : undefined
+      return validateWasiProcV3Reads(this.#options.cas, this.#options.partition ?? 'public', request.context, reads, queryTopic)
+    }
     const res = await this.#invoke(d, 'query', request.context, { query: 'valid', inputs: request.inputs, reads }, view)
     return res.ok && res.value === true
   }
@@ -630,6 +675,23 @@ export class DerivationTable implements DeriveHost {
       }
       const output = await checkedContinuationOutput(cas, await runner(cas, d, prepared.inputs), prepared)
       return { output, reads: { context: null } }
+    }
+    if (d.profile === WASI_PROC_V3_PROFILE) {
+      const sb = this.#options.sandbox as { readonly jetRegistry?: JetRegistry; readonly auditMode?: boolean }
+      const keys = this.#keys(request, d)
+      const queryTopic = d.queriesLog === true ? this.#queryTopicFn(view, d.maxFuel) : undefined
+      const res = await executeWasiProcV3({
+        cas: this.#options.cas,
+        descriptor: d,
+        inputs: request.inputs,
+        context: request.context,
+        partition: this.#options.partition ?? 'public',
+        ...(queryTopic !== undefined ? { queryTopic } : {}),
+        ...(sb.jetRegistry !== undefined ? { jetRegistry: sb.jetRegistry } : {}),
+        ...(sb.auditMode !== undefined ? { auditMode: sb.auditMode } : {}),
+        drvHash: keys.drvHash,
+      })
+      return { output: res.output, reads: res.reads as unknown as JsonValue }
     }
     if (d.profile === WASI_PROCESS_PROFILE) {
       if (this.#wasiProcessRunner === undefined) {

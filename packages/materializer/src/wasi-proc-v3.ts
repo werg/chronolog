@@ -1,0 +1,1652 @@
+import { bytesToHex, concatBytes, decodeUtf8, equalBytes, sha256Sync, utf8 } from '@chronolog/canonical'
+import type { ExecutionProfileId, JetRegistry, UsageVector } from '@chronolog/kernel'
+import { canonicalJson, type JsonValue } from '@chronolog/protocol'
+import { getProllyEntrySync, rangeProllyEntriesSync } from '@chronolog/prolly'
+import {
+  casRef,
+  contentResourceHashes,
+  decodePackageNode,
+  decodeTreeNode,
+  deflateRawDeterministic,
+  inflateRawBounded,
+  MerklePageFile,
+  parseCasRef,
+  sha1Hex,
+  tryParseCasRef,
+  type CasPartition,
+  type ContentAddressedStore,
+  type MerklePageSize,
+} from '@chronolog/records'
+import { MissingDependencyError } from './sandbox-errors.js'
+import {
+  FuelExhaustedError,
+  FuelMeter,
+  HOST_CALL_FUEL,
+  hostBytesFuel,
+  instrumentWasmModule,
+  WASM_DEPTH_GLOBAL_EXPORT,
+  WASM_FUEL_GLOBAL_EXPORT,
+  WASM_MAX_CALL_DEPTH,
+  WasmModuleRejectedError,
+  WasmStackExhaustedError,
+} from './wasm-sandbox.js'
+
+/**
+ * `wasi-proc-v3`: Chronolog-native Wasm process & process-tree derivation profile.
+ *
+ * Bridges the barbell between monolithic emulated Linux VMs (`vm/<name>`) and eager-copy WASI
+ * filters (`wasi-proc-v2`):
+ * - Demand-paged `/mnt` mounted directly over `chronolog/vfs` Prolly + 4 KiB MerklePageFile,
+ *   tracking fine-grained path/directory read digests so unrelated VFS edits keep claims valid.
+ * - Immutable read-only CAS `/pkg/<name>` mounts (zero bytes copied into checkpoints).
+ * - Ephemeral `/tmp` scratch space shared across spawned children within one derivation.
+ * - Direct `chronolog_proc` host imports (`log_query`, `sql_query`, `sql_exec`, `source_query`,
+ *   `source_push`, `cas_get`, `cas_put`, `sha256`, `sha1`, `deflate_raw`, `inflate_raw`, `spawn`)
+ *   eliminating the 9P/vsock/execd/CLI marshaling stack.
+ * - `cposix/v1` deterministic semantics: logical `authorTimestampMs` clock, fuel monotonic clock,
+ *   `intentId`-seeded SHA-256 CSPRNG, `noatime`, and `ENOSYS` on ambient sockets.
+ * - `JetRegistry` local acceleration with `auditMode` / `shouldAudit` differential quarantine, and
+ *   context-free global pure-derivation memoization when `reads.pure === true`.
+ */
+
+export const WASI_PROC_V3_DESCRIPTOR_FORMAT = 'chronolog-wasi-process-descriptor/v2' as const
+export const WASI_PROC_V3_PROFILE = 'wasi-proc-v3' as const
+
+export interface WasiProcV3Descriptor {
+  readonly format: typeof WASI_PROC_V3_DESCRIPTOR_FORMAT
+  readonly profile: typeof WASI_PROC_V3_PROFILE
+  /** Canonical CAS ref (`cas:sha256-...`) to raw `.wasm` or a `chronolog-pkg/v1` with `wasm.entry`. */
+  readonly program: string
+  /** Immutable CAS packages/trees mounted read-only at `/pkg/<name>` (and spawnable by name). */
+  readonly packages?: Readonly<Record<string, string>>
+  /** Whether `chronolog_proc.{log_query,sql_*,source_*}` are enabled for this descriptor. */
+  readonly queriesLog?: boolean
+  readonly maxMemoryBytes: number
+  readonly maxFuel: number
+}
+
+export interface WasiProcV3Reads {
+  readonly entries: Readonly<Record<string, string | null>>
+  readonly dirs: Readonly<Record<string, string>>
+  readonly log: readonly { readonly topic: string; readonly query: JsonValue; readonly answer: string }[]
+  readonly pure: boolean
+}
+
+export interface WasiProcV3Output {
+  readonly exitCode: number
+  readonly stdout: string
+  readonly stderr: string
+  readonly commands: readonly { readonly command: string; readonly arguments: Readonly<Record<string, JsonValue>> }[]
+  readonly writes: Readonly<Record<string, readonly { readonly command: string; readonly arguments: Readonly<Record<string, JsonValue>> }[]>>
+  readonly usage: UsageVector
+}
+
+export interface WasiProcV3JetInput {
+  readonly programHash: string
+  readonly descriptor: WasiProcV3Descriptor
+  readonly inputs: JsonValue
+  readonly context: JsonValue
+}
+
+const CAS_REF_RE = /^cas:sha256-[0-9a-f]{64}$/u
+const HEX64_RE = /^[0-9a-f]{64}$/u
+const PKG_NAME_RE = /^[A-Za-z0-9._-]{1,64}$/u
+const SQL_TOPIC_RE = /^db(\/[A-Za-z0-9_.-]+)?$/u
+const SOURCE_TOPIC_RE = /^source(\/[A-Za-z0-9_.-]+)?$/u
+const MAX_SPAWN_DEPTH = 16
+const MAX_SPAWN_COUNT = 128
+const MAX_STDIO_BYTES = 4 * 1024 * 1024
+const MAX_COMPRESS_BYTES = 16 * 1024 * 1024
+const MAX_COMPILED_CACHE = 64
+const MAX_PURE_MEMO = 256
+
+const ERRNO_SUCCESS = 0
+const ERRNO_ACCES = 2
+const ERRNO_BADF = 8
+const ERRNO_EXIST = 20
+const ERRNO_INVAL = 28
+const ERRNO_ISDIR = 31
+const ERRNO_NOENT = 44
+const ERRNO_NOSYS = 52
+const ERRNO_NOTDIR = 54
+const ERRNO_NOTEMPTY = 55
+const ERRNO_ROFS = 69
+
+const FILETYPE_CHARACTER_DEVICE = 2
+const FILETYPE_DIRECTORY = 3
+const FILETYPE_REGULAR_FILE = 4
+const FILETYPE_SYMBOLIC_LINK = 7
+
+const isRecord = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === 'object' && !Array.isArray(v)
+
+export function validateWasiProcV3Descriptor(value: unknown): WasiProcV3Descriptor {
+  if (!isRecord(value) || value.format !== WASI_PROC_V3_DESCRIPTOR_FORMAT || value.profile !== WASI_PROC_V3_PROFILE) {
+    throw new Error('WASI_PROC_V3_DESCRIPTOR_INVALID')
+  }
+  for (const k of Object.keys(value)) {
+    if (!['format', 'profile', 'program', 'packages', 'queriesLog', 'maxMemoryBytes', 'maxFuel'].includes(k)) {
+      throw new Error('WASI_PROC_V3_DESCRIPTOR_INVALID')
+    }
+  }
+  if (typeof value.program !== 'string' || !CAS_REF_RE.test(value.program)) {
+    throw new Error('WASI_PROC_V3_DESCRIPTOR_PROGRAM_INVALID')
+  }
+  if (!Number.isSafeInteger(value.maxMemoryBytes) || (value.maxMemoryBytes as number) < 65_536 ||
+      !Number.isSafeInteger(value.maxFuel) || (value.maxFuel as number) < 1) {
+    throw new Error('WASI_PROC_V3_DESCRIPTOR_LIMITS_INVALID')
+  }
+  if (value.queriesLog !== undefined && typeof value.queriesLog !== 'boolean') {
+    throw new Error('WASI_PROC_V3_DESCRIPTOR_INVALID')
+  }
+  let packages: Record<string, string> | undefined
+  if (value.packages !== undefined) {
+    if (!isRecord(value.packages)) throw new Error('WASI_PROC_V3_DESCRIPTOR_PACKAGES_INVALID')
+    const entries = Object.entries(value.packages)
+    if (entries.length > 256) throw new Error('WASI_PROC_V3_DESCRIPTOR_PACKAGES_INVALID')
+    packages = {}
+    for (const [name, ref] of entries.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) {
+      if (!PKG_NAME_RE.test(name) || typeof ref !== 'string' || !CAS_REF_RE.test(ref)) {
+        throw new Error('WASI_PROC_V3_DESCRIPTOR_PACKAGES_INVALID')
+      }
+      packages[name] = ref
+    }
+  }
+  return {
+    format: WASI_PROC_V3_DESCRIPTOR_FORMAT,
+    profile: WASI_PROC_V3_PROFILE,
+    program: value.program,
+    ...(packages !== undefined ? { packages } : {}),
+    ...(value.queriesLog !== undefined ? { queriesLog: value.queriesLog } : {}),
+    maxMemoryBytes: value.maxMemoryBytes as number,
+    maxFuel: value.maxFuel as number,
+  }
+}
+
+function descriptorLinks(d: WasiProcV3Descriptor): string[] {
+  const seen = new Set<string>([parseCasRef(d.program)])
+  if (d.packages !== undefined) {
+    for (const ref of Object.values(d.packages)) seen.add(parseCasRef(ref))
+  }
+  return [...seen].sort()
+}
+
+export async function putWasiProcV3Descriptor(
+  cas: ContentAddressedStore,
+  descriptor: WasiProcV3Descriptor,
+  partition: CasPartition = 'public',
+): Promise<string> {
+  const d = validateWasiProcV3Descriptor(descriptor)
+  return casRef(await cas.put(utf8(canonicalJson(d as unknown as JsonValue)), descriptorLinks(d), partition))
+}
+
+export async function readWasiProcV3Descriptor(
+  cas: ContentAddressedStore,
+  ref: string,
+  partition: CasPartition | 'any' = 'public',
+): Promise<WasiProcV3Descriptor> {
+  const hash = parseCasRef(ref)
+  const node = await cas.get(hash, partition)
+  if (node === null) throw new MissingDependencyError(hash, 'cas')
+  const d = validateWasiProcV3Descriptor(JSON.parse(decodeUtf8(node.bytes)))
+  const expectedLinks = descriptorLinks(d)
+  if (!equalBytes(node.bytes, utf8(canonicalJson(d as unknown as JsonValue))) ||
+      node.links.length !== expectedLinks.length ||
+      node.links.some((l, i) => l !== expectedLinks[i])) {
+    throw new Error('WASI_PROC_V3_DESCRIPTOR_LINKS_INVALID')
+  }
+  return d
+}
+
+// --- Pure derivation global memoization (Fix 2) --------------------------------------------------
+
+const pureMemoCache = new Map<string, { readonly output: JsonValue; readonly reads: WasiProcV3Reads }>()
+
+export function lookupPureWasiProcV3Memo(drvHash: string): { readonly output: JsonValue; readonly reads: WasiProcV3Reads } | undefined {
+  const hit = pureMemoCache.get(drvHash)
+  if (hit !== undefined) {
+    pureMemoCache.delete(drvHash)
+    pureMemoCache.set(drvHash, hit)
+  }
+  return hit
+}
+
+export function storePureWasiProcV3Memo(drvHash: string, entry: { readonly output: JsonValue; readonly reads: WasiProcV3Reads }): void {
+  if (!entry.reads.pure) return
+  if (pureMemoCache.size >= MAX_PURE_MEMO && !pureMemoCache.has(drvHash)) {
+    const oldest = pureMemoCache.keys().next().value
+    if (oldest !== undefined) pureMemoCache.delete(oldest)
+  }
+  pureMemoCache.set(drvHash, entry)
+}
+
+export function clearPureWasiProcV3Memo(): void {
+  pureMemoCache.clear()
+}
+
+// --- Compiled module cache -----------------------------------------------------------------------
+
+const compiledV3Cache = new Map<string, WebAssembly.Module>()
+
+function compileV3Module(wasmHash: string, bytes: Uint8Array, maxMemoryBytes: number): WebAssembly.Module {
+  const key = `${wasmHash}:${maxMemoryBytes}`
+  const hit = compiledV3Cache.get(key)
+  if (hit !== undefined) return hit
+  const instrumented = instrumentWasmModule(bytes, {
+    allowWasiImports: true,
+    allowPagesImports: true,
+    allowProcImports: true,
+    memoryMaxBytes: maxMemoryBytes,
+  })
+  const mod = new WebAssembly.Module(instrumented.bytes.slice())
+  if (compiledV3Cache.size >= MAX_COMPILED_CACHE) {
+    const oldest = compiledV3Cache.keys().next().value
+    if (oldest !== undefined) compiledV3Cache.delete(oldest)
+  }
+  compiledV3Cache.set(key, mod)
+  return mod
+}
+
+function resolveExecutableWasm(
+  cas: ContentAddressedStore,
+  refOrHash: string,
+  partition: CasPartition | 'any',
+  onMissing: (hash: string) => never,
+): { readonly wasmHash: string; readonly bytes: Uint8Array } {
+  const hash = tryParseCasRef(refOrHash) ?? refOrHash
+  if (!HEX64_RE.test(hash)) throw new Error(`WASI_PROC_V3_INVALID_HASH:${refOrHash}`)
+  const node = cas.getSyncView(hash, partition)
+  if (node === null) return onMissing(hash)
+  if (node.bytes.byteLength >= 4 && node.bytes[0] === 0x00 && node.bytes[1] === 0x61 && node.bytes[2] === 0x73 && node.bytes[3] === 0x6d) {
+    return { wasmHash: hash, bytes: node.bytes }
+  }
+  const pkg = decodePackageNode(node.bytes)
+  const entry = pkg.wasm?.entry ?? pkg.exports['.']
+  if (entry === undefined || pkg.files[entry] === undefined) throw new Error('WASI_PROC_V3_PKG_ENTRY_MISSING')
+  const entryHash = parseCasRef(pkg.files[entry])
+  const entryNode = cas.getSyncView(entryHash, partition)
+  if (entryNode === null) return onMissing(entryHash)
+  return { wasmHash: entryHash, bytes: entryNode.bytes }
+}
+
+// --- Demand-paged VFS + /pkg + /tmp overlay ------------------------------------------------------
+
+interface VfsEntry {
+  readonly kind: 'file' | 'dir' | 'symlink'
+  readonly ino?: number
+  readonly path: string
+  readonly mode?: number
+  readonly version?: number
+  readonly size?: number
+  readonly pageRoot?: string
+  readonly pageSize?: number
+  readonly target?: string
+  readonly updatedAtMs?: number
+}
+
+interface OverlayNode {
+  kind: 'file' | 'dir' | 'symlink'
+  ino: number
+  mode: number
+  bytes: Uint8Array
+  target?: string
+  updatedAtMs: number
+}
+
+function normPath(raw: string): string | null {
+  if (typeof raw !== 'string' || raw.includes('\0')) return null
+  const parts: string[] = []
+  for (const seg of raw.split('/')) {
+    if (seg === '' || seg === '.') continue
+    if (seg === '..') {
+      if (parts.length > 0) parts.pop()
+      continue
+    }
+    if (seg.length > 255) return null
+    parts.push(seg)
+  }
+  return '/' + parts.join('/')
+}
+
+function parentOf(p: string): string {
+  if (p === '/') return '/'
+  const idx = p.lastIndexOf('/')
+  return idx <= 0 ? '/' : p.slice(0, idx)
+}
+
+function digestStr(s: string): string {
+  return bytesToHex(sha256Sync(utf8(s)))
+}
+
+function vfsEntryDigest(e: VfsEntry | null): string | null {
+  if (e === null) return null
+  return digestStr(canonicalJson({
+    kind: e.kind,
+    ino: e.ino ?? 0,
+    version: e.version ?? 1,
+    mode: e.mode ?? (e.kind === 'dir' ? 0o755 : 0o644),
+    size: e.size ?? 0,
+    pageRoot: e.pageRoot ?? null,
+    target: e.target ?? null,
+  }))
+}
+
+function nextPrefixEnd(prefix: Uint8Array): Uint8Array | undefined {
+  const out = prefix.slice()
+  for (let i = out.length - 1; i >= 0; i--) {
+    if (out[i]! < 0xff) {
+      out[i] = out[i]! + 1
+      return out.subarray(0, i + 1)
+    }
+  }
+  return undefined
+}
+
+function bytesToBase64(bytes: Uint8Array): string {
+  return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('base64')
+}
+
+function base64ToBytes(b64: string): Uint8Array {
+  return new Uint8Array(Buffer.from(b64, 'base64'))
+}
+
+interface PkgFileIndex {
+  readonly kind: 'dir' | 'file'
+  readonly files: ReadonlyMap<string, string>
+  readonly dirs: ReadonlySet<string>
+}
+
+class DemandVfs {
+  readonly #cas: ContentAddressedStore
+  readonly #partition: CasPartition | 'any'
+  readonly #treeRoot: string | null
+  readonly #packages: Readonly<Record<string, string>>
+  readonly #onMissing: (hash: string) => never
+  readonly #timeMs: number
+
+  readonly mntOverlay = new Map<string, OverlayNode>()
+  readonly mntDeleted = new Set<string>()
+  readonly tmpNodes = new Map<string, OverlayNode>()
+  readonly readEntries = new Map<string, string | null>()
+  readonly readDirs = new Map<string, string>()
+  readonly #pkgIndexCache = new Map<string, PkgFileIndex>()
+  #nextIno = 1_000_000
+
+  constructor(options: {
+    readonly cas: ContentAddressedStore
+    readonly partition: CasPartition | 'any'
+    readonly treeRoot: string | null
+    readonly packages: Readonly<Record<string, string>>
+    readonly timeMs: number
+    readonly onMissing: (hash: string) => never
+  }) {
+    this.#cas = options.cas
+    this.#partition = options.partition
+    this.#treeRoot = options.treeRoot
+    this.#packages = options.packages
+    this.#timeMs = options.timeMs
+    this.#onMissing = options.onMissing
+    this.tmpNodes.set('/', { kind: 'dir', ino: 2, mode: 0o777, bytes: new Uint8Array(0), updatedAtMs: options.timeMs })
+  }
+
+  #prollyGet(vfsPath: string): VfsEntry | null {
+    if (this.#treeRoot === null) {
+      return vfsPath === '/' ? { kind: 'dir', ino: 1, path: '/', mode: 0o755, version: 1, updatedAtMs: 0 } : null
+    }
+    const raw = getProllyEntrySync(this.#cas, this.#treeRoot, utf8(vfsPath), {
+      partition: this.#partition,
+      onMissingCas: this.#onMissing,
+    })
+    return raw === null ? null : (JSON.parse(decodeUtf8(raw)) as VfsEntry)
+  }
+
+  #prollyChildren(vfsDir: string): string[] {
+    if (this.#treeRoot === null) return []
+    const prefix = vfsDir === '/' ? '/' : `${vfsDir}/`
+    const prefixBytes = utf8(prefix)
+    const end = nextPrefixEnd(prefixBytes)
+    const rows = rangeProllyEntriesSync(this.#cas, this.#treeRoot, {
+      partition: this.#partition,
+      start: prefixBytes,
+      ...(end !== undefined ? { end } : {}),
+      onMissingCas: this.#onMissing,
+    })
+    const names = new Set<string>()
+    for (const row of rows) {
+      const p = decodeUtf8(row.key)
+      if (p === vfsDir || !p.startsWith(prefix)) continue
+      const rest = p.slice(prefix.length)
+      const slash = rest.indexOf('/')
+      names.add(slash < 0 ? rest : rest.slice(0, slash))
+    }
+    return [...names].sort()
+  }
+
+  #recordMntRead(vfsPath: string): VfsEntry | null {
+    const entry = this.#prollyGet(vfsPath)
+    if (!this.readEntries.has(vfsPath)) this.readEntries.set(vfsPath, vfsEntryDigest(entry))
+    return entry
+  }
+
+  #readCommittedBytes(entry: VfsEntry): Uint8Array {
+    if (entry.kind !== 'file' || !entry.pageRoot || !entry.size) return new Uint8Array(0)
+    const file = new MerklePageFile({
+      dbRoot: parseCasRef(entry.pageRoot),
+      cas: this.#cas,
+      partition: this.#partition === 'any' ? 'public' : this.#partition,
+      allowedReadPartitions: this.#partition === 'any' ? ['public', 'private'] : [this.#partition],
+      ...(entry.pageSize !== undefined ? { pageSize: entry.pageSize as MerklePageSize } : {}),
+      onMissingCas: this.#onMissing,
+    })
+    return file.readRange(0, entry.size)
+  }
+
+  #pkgIndex(name: string): PkgFileIndex | null {
+    const cached = this.#pkgIndexCache.get(name)
+    if (cached !== undefined) return cached
+    const ref = this.#packages[name]
+    if (ref === undefined) return null
+    const hash = parseCasRef(ref)
+    const node = this.#cas.getSyncView(hash, this.#partition)
+    if (node === null) return this.#onMissing(hash)
+    const files = new Map<string, string>()
+    const dirs = new Set<string>(['/'])
+    const addParents = (p: string) => {
+      let cur = parentOf(p)
+      while (cur !== '/') {
+        dirs.add(cur)
+        cur = parentOf(cur)
+      }
+    }
+    if (node.bytes.byteLength >= 4 && node.bytes[0] === 0x00 && node.bytes[1] === 0x61 && node.bytes[2] === 0x73 && node.bytes[3] === 0x6d) {
+      files.set(`/${name}.wasm`, hash)
+    } else {
+      let parsed = false
+      try {
+        const pkg = decodePackageNode(node.bytes)
+        for (const [k, fref] of Object.entries(pkg.files)) {
+          const p = normPath(k)
+          if (p !== null && p !== '/') {
+            files.set(p, parseCasRef(fref))
+            addParents(p)
+          }
+        }
+        parsed = true
+      } catch { /* try tree node */ }
+      if (!parsed) {
+        const tree = decodeTreeNode(node.bytes)
+        for (const [rawPath, fref] of Object.entries(tree.entries)) {
+          const p = normPath(rawPath)
+          if (p !== null && p !== '/') {
+            files.set(p, parseCasRef(fref))
+            addParents(p)
+          }
+        }
+      }
+    }
+    const idx: PkgFileIndex = { kind: 'dir', files, dirs }
+    this.#pkgIndexCache.set(name, idx)
+    return idx
+  }
+
+  #split(rawPath: string): { readonly ns: 'root' | 'mnt' | 'pkg' | 'tmp'; readonly sub: string } | null {
+    const p = normPath(rawPath)
+    if (p === null) return null
+    if (p === '/') return { ns: 'root', sub: '/' }
+    if (p === '/mnt') return { ns: 'mnt', sub: '/' }
+    if (p.startsWith('/mnt/')) return { ns: 'mnt', sub: p.slice(4) }
+    if (p === '/pkg') return { ns: 'pkg', sub: '/' }
+    if (p.startsWith('/pkg/')) return { ns: 'pkg', sub: p.slice(4) }
+    if (p === '/tmp') return { ns: 'tmp', sub: '/' }
+    if (p.startsWith('/tmp/')) return { ns: 'tmp', sub: p.slice(4) }
+    return null
+  }
+
+  #mntDeletedAnc(sub: string): boolean {
+    if (this.mntDeleted.has(sub)) return true
+    for (let anc = parentOf(sub); anc !== '/'; anc = parentOf(anc)) {
+      if (this.mntDeleted.has(anc) && !this.mntOverlay.has(anc)) return true
+    }
+    return false
+  }
+
+  stat(rawPath: string): { readonly kind: 'file' | 'dir' | 'symlink'; readonly ino: number; readonly size: number; readonly mode: number; readonly updatedAtMs: number; readonly target?: string; readonly readOnly: boolean } | null {
+    const s = this.#split(rawPath)
+    if (s === null) return null
+    if (s.ns === 'root') return { kind: 'dir', ino: 1, size: 0, mode: 0o555, updatedAtMs: 0, readOnly: true }
+    if (s.ns === 'tmp') {
+      const n = this.tmpNodes.get(s.sub)
+      if (n === undefined) return null
+      return { kind: n.kind, ino: n.ino, size: n.bytes.byteLength, mode: n.mode, updatedAtMs: n.updatedAtMs, ...(n.target !== undefined ? { target: n.target } : {}), readOnly: false }
+    }
+    if (s.ns === 'pkg') {
+      if (s.sub === '/') return { kind: 'dir', ino: 3, size: 0, mode: 0o555, updatedAtMs: 0, readOnly: true }
+      const parts = s.sub.slice(1).split('/')
+      const pkgName = parts[0]!
+      const idx = this.#pkgIndex(pkgName)
+      if (idx === null) return null
+      const rel = parts.length === 1 ? '/' : '/' + parts.slice(1).join('/')
+      if (idx.dirs.has(rel)) return { kind: 'dir', ino: 4, size: 0, mode: 0o555, updatedAtMs: 0, readOnly: true }
+      const fHash = idx.files.get(rel)
+      if (fHash === undefined) return null
+      const fNode = this.#cas.getSyncView(fHash, this.#partition)
+      if (fNode === null) return this.#onMissing(fHash)
+      return { kind: 'file', ino: 5, size: fNode.bytes.byteLength, mode: 0o444, updatedAtMs: 0, readOnly: true }
+    }
+    // /mnt
+    const o = this.mntOverlay.get(s.sub)
+    if (o !== undefined) return { kind: o.kind, ino: o.ino, size: o.bytes.byteLength, mode: o.mode, updatedAtMs: o.updatedAtMs, ...(o.target !== undefined ? { target: o.target } : {}), readOnly: false }
+    if (this.#mntDeletedAnc(s.sub)) return null
+    const e = this.#recordMntRead(s.sub)
+    if (e === null) return null
+    return { kind: e.kind, ino: e.ino ?? 10, size: e.size ?? 0, mode: e.mode ?? (e.kind === 'dir' ? 0o755 : 0o644), updatedAtMs: e.updatedAtMs ?? 0, ...(e.target !== undefined ? { target: e.target } : {}), readOnly: false }
+  }
+
+  readFile(rawPath: string): Uint8Array | null {
+    const s = this.#split(rawPath)
+    if (s === null || s.ns === 'root') return null
+    if (s.ns === 'tmp') {
+      const n = this.tmpNodes.get(s.sub)
+      return n !== undefined && n.kind === 'file' ? n.bytes : null
+    }
+    if (s.ns === 'pkg') {
+      const parts = s.sub.slice(1).split('/')
+      const idx = parts[0] ? this.#pkgIndex(parts[0]) : null
+      if (idx === null || parts.length < 2) return null
+      const rel = '/' + parts.slice(1).join('/')
+      const fHash = idx.files.get(rel)
+      if (fHash === undefined) return null
+      const fNode = this.#cas.getSyncView(fHash, this.#partition)
+      if (fNode === null) return this.#onMissing(fHash)
+      return fNode.bytes
+    }
+    const o = this.mntOverlay.get(s.sub)
+    if (o !== undefined) return o.kind === 'file' ? o.bytes : null
+    if (this.#mntDeletedAnc(s.sub)) return null
+    const e = this.#recordMntRead(s.sub)
+    if (e === null || e.kind !== 'file') return null
+    return this.#readCommittedBytes(e)
+  }
+
+  readdir(rawPath: string): { readonly name: string; readonly kind: 'file' | 'dir' | 'symlink'; readonly ino: number }[] | null {
+    const s = this.#split(rawPath)
+    if (s === null) return null
+    if (s.ns === 'root') {
+      return [
+        { name: 'mnt', kind: 'dir', ino: 1 },
+        { name: 'pkg', kind: 'dir', ino: 3 },
+        { name: 'tmp', kind: 'dir', ino: 2 },
+      ]
+    }
+    if (s.ns === 'tmp') {
+      const dir = this.tmpNodes.get(s.sub)
+      if (dir === undefined || dir.kind !== 'dir') return null
+      const prefix = s.sub === '/' ? '/' : `${s.sub}/`
+      const out: { name: string; kind: 'file' | 'dir' | 'symlink'; ino: number }[] = []
+      for (const [p, n] of this.tmpNodes.entries()) {
+        if (p !== s.sub && p.startsWith(prefix) && !p.slice(prefix.length).includes('/')) {
+          out.push({ name: p.slice(prefix.length), kind: n.kind, ino: n.ino })
+        }
+      }
+      return out.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
+    }
+    if (s.ns === 'pkg') {
+      if (s.sub === '/') {
+        return Object.keys(this.#packages).sort().map((name, i) => ({ name, kind: 'dir' as const, ino: 100 + i }))
+      }
+      const parts = s.sub.slice(1).split('/')
+      const idx = this.#pkgIndex(parts[0]!)
+      if (idx === null) return null
+      const rel = parts.length === 1 ? '/' : '/' + parts.slice(1).join('/')
+      if (!idx.dirs.has(rel)) return null
+      const prefix = rel === '/' ? '/' : `${rel}/`
+      const seen = new Map<string, 'file' | 'dir'>()
+      for (const d of idx.dirs) {
+        if (d !== rel && d.startsWith(prefix) && !d.slice(prefix.length).includes('/')) seen.set(d.slice(prefix.length), 'dir')
+      }
+      for (const f of idx.files.keys()) {
+        if (f.startsWith(prefix) && !f.slice(prefix.length).includes('/')) seen.set(f.slice(prefix.length), 'file')
+      }
+      return [...seen.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([name, kind], i) => ({ name, kind, ino: 200 + i }))
+    }
+    // /mnt
+    const st = this.stat(rawPath)
+    if (st === null || st.kind !== 'dir') return null
+    const byName = new Map<string, { kind: 'file' | 'dir' | 'symlink'; ino: number }>()
+    if (!this.#mntDeletedAnc(s.sub)) {
+      const names = this.#prollyChildren(s.sub)
+      if (!this.readDirs.has(s.sub)) this.readDirs.set(s.sub, digestStr(canonicalJson(names)))
+      for (const name of names) {
+        const childSub = s.sub === '/' ? `/${name}` : `${s.sub}/${name}`
+        if (this.mntDeleted.has(childSub) && !this.mntOverlay.has(childSub)) continue
+        const ce = this.#prollyGet(childSub)
+        if (ce !== null) byName.set(name, { kind: ce.kind, ino: ce.ino ?? 10 })
+      }
+    }
+    const prefix = s.sub === '/' ? '/' : `${s.sub}/`
+    for (const [p, o] of this.mntOverlay.entries()) {
+      if (p !== s.sub && p.startsWith(prefix) && !p.slice(prefix.length).includes('/')) {
+        byName.set(p.slice(prefix.length), { kind: o.kind, ino: o.ino })
+      }
+    }
+    return [...byName.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([name, info]) => ({ name, ...info }))
+  }
+
+  writeFile(rawPath: string, bytes: Uint8Array, mode = 0o644): number {
+    const s = this.#split(rawPath)
+    if (s === null) return ERRNO_INVAL
+    if (s.ns === 'root' || s.ns === 'pkg') return ERRNO_ROFS
+    const parent = parentOf(s.sub)
+    const parentFull = `/${s.ns}${parent === '/' ? '' : parent}`
+    const pst = this.stat(parentFull)
+    if (pst === null) return ERRNO_NOENT
+    if (pst.kind !== 'dir') return ERRNO_NOTDIR
+    const cur = this.stat(rawPath)
+    if (cur !== null && cur.kind === 'dir') return ERRNO_ISDIR
+    const map = s.ns === 'tmp' ? this.tmpNodes : this.mntOverlay
+    map.set(s.sub, { kind: 'file', ino: cur?.ino ?? this.#nextIno++, mode: cur?.mode ?? mode, bytes: bytes.slice(), updatedAtMs: this.#timeMs })
+    if (s.ns === 'mnt') this.mntDeleted.delete(s.sub)
+    return ERRNO_SUCCESS
+  }
+
+  mkdir(rawPath: string, mode = 0o755): number {
+    const s = this.#split(rawPath)
+    if (s === null) return ERRNO_INVAL
+    if (s.ns === 'root' || s.ns === 'pkg') return ERRNO_ROFS
+    if (s.sub === '/') return ERRNO_EXIST
+    if (this.stat(rawPath) !== null) return ERRNO_EXIST
+    const parent = parentOf(s.sub)
+    const pst = this.stat(`/${s.ns}${parent === '/' ? '' : parent}`)
+    if (pst === null) return ERRNO_NOENT
+    if (pst.kind !== 'dir') return ERRNO_NOTDIR
+    const map = s.ns === 'tmp' ? this.tmpNodes : this.mntOverlay
+    map.set(s.sub, { kind: 'dir', ino: this.#nextIno++, mode, bytes: new Uint8Array(0), updatedAtMs: this.#timeMs })
+    if (s.ns === 'mnt') this.mntDeleted.delete(s.sub)
+    return ERRNO_SUCCESS
+  }
+
+  unlink(rawPath: string, requireDir: boolean): number {
+    const s = this.#split(rawPath)
+    if (s === null) return ERRNO_INVAL
+    if (s.ns === 'root' || s.ns === 'pkg') return ERRNO_ROFS
+    if (s.sub === '/') return ERRNO_ACCES
+    const cur = this.stat(rawPath)
+    if (cur === null) return ERRNO_NOENT
+    if (requireDir && cur.kind !== 'dir') return ERRNO_NOTDIR
+    if (!requireDir && cur.kind === 'dir') return ERRNO_ISDIR
+    if (requireDir) {
+      const children = this.readdir(rawPath)
+      if (children !== null && children.length > 0) return ERRNO_NOTEMPTY
+    }
+    if (s.ns === 'tmp') {
+      this.tmpNodes.delete(s.sub)
+    } else {
+      this.mntOverlay.delete(s.sub)
+      this.mntDeleted.add(s.sub)
+    }
+    return ERRNO_SUCCESS
+  }
+
+  rename(fromRaw: string, toRaw: string): number {
+    const from = this.#split(fromRaw)
+    const to = this.#split(toRaw)
+    if (from === null || to === null) return ERRNO_INVAL
+    if (from.ns !== to.ns || from.ns === 'root' || from.ns === 'pkg') return ERRNO_ROFS
+    const st = this.stat(fromRaw)
+    if (st === null) return ERRNO_NOENT
+    if (st.kind === 'file') {
+      const bytes = this.readFile(fromRaw) ?? new Uint8Array(0)
+      const rc = this.writeFile(toRaw, bytes, st.mode)
+      if (rc !== ERRNO_SUCCESS) return rc
+      return this.unlink(fromRaw, false)
+    }
+    return ERRNO_NOSYS
+  }
+
+  stagedVfsCommands(): readonly { readonly command: string; readonly arguments: Readonly<Record<string, JsonValue>> }[] {
+    const cmds: { command: string; arguments: Record<string, JsonValue> }[] = []
+    for (const p of [...this.mntDeleted].sort((a, b) => b.length - a.length || (a < b ? -1 : 1))) {
+      if (this.mntOverlay.has(p)) continue
+      if (this.#prollyGet(p) === null) continue
+      cmds.push({ command: 'delete', arguments: { path: p } })
+    }
+    const entries = [...this.mntOverlay.entries()]
+    const byPath = (a: [string, OverlayNode], b: [string, OverlayNode]) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)
+    for (const [p, e] of entries.filter(([, n]) => n.kind === 'dir').sort((a, b) => a[0].length - b[0].length || byPath(a, b))) {
+      cmds.push({ command: 'mkdir', arguments: { path: p, mode: e.mode } })
+    }
+    for (const [p, e] of entries.filter(([, n]) => n.kind === 'symlink').sort(byPath)) {
+      cmds.push({ command: 'symlink', arguments: { path: p, target: e.target ?? '' } })
+    }
+    for (const [p, e] of entries.filter(([, n]) => n.kind === 'file').sort(byPath)) {
+      cmds.push({ command: 'writeFile', arguments: { path: p, base64: bytesToBase64(e.bytes), mode: e.mode } })
+    }
+    return cmds
+  }
+
+  /** Snapshot read sets (excluding paths created/modified purely inside overlay before any prior read). */
+  snapshotReads(): { readonly entries: Record<string, string | null>; readonly dirs: Record<string, string> } {
+    const entries: Record<string, string | null> = {}
+    for (const [k, v] of [...this.readEntries.entries()].sort(([a], [b]) => (a < b ? -1 : 1))) entries[k] = v
+    const dirs: Record<string, string> = {}
+    for (const [k, v] of [...this.readDirs.entries()].sort(([a], [b]) => (a < b ? -1 : 1))) dirs[k] = v
+    return { entries, dirs }
+  }
+}
+
+// --- Read-set validation for trusting replicas (zero Wasm execution!) ----------------------------
+
+export type ProcTopicQueryFn = (topic: string, query: JsonValue) => Promise<{ readonly value?: JsonValue; readonly error?: string }>
+
+export async function validateWasiProcV3Reads(
+  cas: ContentAddressedStore,
+  partition: CasPartition | 'any',
+  context: JsonValue,
+  reads: JsonValue,
+  queryTopic?: ProcTopicQueryFn,
+): Promise<boolean> {
+  if (!isRecord(reads)) return false
+  const r = reads as unknown as Partial<WasiProcV3Reads>
+  if (!isRecord(r.entries) || !isRecord(r.dirs) || !Array.isArray(r.log)) return false
+
+  const drive = isRecord(context) && isRecord(context.drive) ? context.drive : null
+  const treeRootRef = drive !== null && typeof drive.treeRoot === 'string' && CAS_REF_RE.test(drive.treeRoot) ? drive.treeRoot : null
+  const treeRoot = treeRootRef !== null ? parseCasRef(treeRootRef) : null
+
+  const need = Object.entries(r.entries)
+  const dirs = Object.entries(r.dirs)
+  if ((need.length > 0 || dirs.length > 0) && treeRoot !== null) {
+    // Ensure required CAS nodes are loaded into sync cache if store supports ensureLoaded
+    const checkSync = (): boolean => {
+      const onMissing = (h: string): never => { throw new MissingDependencyError(h, 'cas') }
+      for (const [vfsPath, expected] of need) {
+        const raw = getProllyEntrySync(cas, treeRoot, utf8(vfsPath), { partition, onMissingCas: onMissing })
+        const entry = raw === null ? null : (JSON.parse(decodeUtf8(raw)) as VfsEntry)
+        if (vfsEntryDigest(entry) !== expected) return false
+      }
+      for (const [vfsDir, expected] of dirs) {
+        const prefix = vfsDir === '/' ? '/' : `${vfsDir}/`
+        const prefixBytes = utf8(prefix)
+        const end = nextPrefixEnd(prefixBytes)
+        const rows = rangeProllyEntriesSync(cas, treeRoot, { partition, start: prefixBytes, ...(end !== undefined ? { end } : {}), onMissingCas: onMissing })
+        const names = new Set<string>()
+        for (const row of rows) {
+          const p = decodeUtf8(row.key)
+          if (p === vfsDir || !p.startsWith(prefix)) continue
+          const rest = p.slice(prefix.length)
+          const slash = rest.indexOf('/')
+          names.add(slash < 0 ? rest : rest.slice(0, slash))
+        }
+        if (digestStr(canonicalJson([...names].sort())) !== expected) return false
+      }
+      return true
+    }
+    for (let attempt = 0; attempt < 256; attempt++) {
+      try {
+        if (!checkSync()) return false
+        break
+      } catch (err) {
+        if (err instanceof MissingDependencyError) {
+          const loaded = await cas.ensureLoaded(err.hash, partition)
+          if (!loaded) throw err
+          continue
+        }
+        throw err
+      }
+    }
+  } else if (treeRoot === null) {
+    for (const [vfsPath, expected] of need) {
+      const fallback = vfsPath === '/' ? vfsEntryDigest({ kind: 'dir', ino: 1, path: '/', mode: 0o755, version: 1, updatedAtMs: 0 }) : null
+      if (fallback !== expected) return false
+    }
+    for (const [, expected] of dirs) {
+      if (digestStr(canonicalJson([])) !== expected) return false
+    }
+  }
+
+  for (const item of r.log) {
+    if (!isRecord(item) || typeof item.topic !== 'string' || typeof item.answer !== 'string') return false
+    if (queryTopic === undefined) return false
+    const ans = await queryTopic(item.topic, (item.query ?? null) as JsonValue)
+    if (digestStr(canonicalJson(ans)) !== item.answer) return false
+  }
+  return true
+}
+
+// --- Core execution engine -----------------------------------------------------------------------
+
+class WasiExitSignal extends Error {
+  readonly code: number
+  constructor(code: number) {
+    super(`WASI_EXIT:${code}`)
+    this.code = code
+  }
+}
+
+class PendingProcQueryError extends Error {
+  readonly topic: string
+  readonly query: JsonValue
+  constructor(topic: string, query: JsonValue) {
+    super(`PENDING_PROC_QUERY:${topic}`)
+    this.topic = topic
+    this.query = query
+  }
+}
+
+interface OpenFd {
+  readonly kind: 'stdin' | 'stdout' | 'stderr' | 'preopen' | 'file' | 'dir'
+  readonly path: string
+  readonly writable: boolean
+  readonly append: boolean
+  offset: number
+  data: Uint8Array
+  dirty: boolean
+}
+
+export interface ExecuteWasiProcV3Options {
+  readonly cas: ContentAddressedStore
+  readonly descriptor: WasiProcV3Descriptor
+  readonly inputs: JsonValue
+  readonly context: JsonValue
+  readonly partition: CasPartition
+  readonly queryTopic?: ProcTopicQueryFn
+  readonly jetRegistry?: JetRegistry
+  readonly auditMode?: boolean
+  readonly drvHash?: string
+}
+
+interface SharedProcState {
+  readonly vfs: DemandVfs
+  readonly fuel: FuelMeter
+  readonly writesAllowed: ReadonlySet<string>
+  readonly stagedWrites: Record<string, { command: string; arguments: Record<string, JsonValue> }[]>
+  readonly logReads: { readonly topic: string; readonly query: JsonValue; readonly answer: string }[]
+  readonly logReadSeen: Set<string>
+  readonly queryCache: Map<string, { readonly value?: JsonValue; readonly error?: string }>
+  readonly admittedCas: Set<string>
+  readonly cas: ContentAddressedStore
+  readonly partition: CasPartition
+  readonly descriptor: WasiProcV3Descriptor
+  readonly timeMs: number
+  readonly intentId: string
+  spawnCount: number
+  readonly onMissing: (hash: string) => never
+}
+
+function deterministicRandomBytes(intentId: string, counter: number, len: number): Uint8Array {
+  const out = new Uint8Array(len)
+  let off = 0
+  let block = counter
+  while (off < len) {
+    const digest = sha256Sync(utf8(`${intentId}\0${block++}`))
+    const take = Math.min(digest.byteLength, len - off)
+    out.set(digest.subarray(0, take), off)
+    off += take
+  }
+  return out
+}
+
+function runSingleWasmInstance(
+  shared: SharedProcState,
+  wasmHash: string,
+  wasmBytes: Uint8Array,
+  invocation: {
+    readonly args: readonly string[]
+    readonly env: Readonly<Record<string, string>>
+    readonly cwd: string
+    readonly stdin: Uint8Array
+  },
+  depth: number,
+): { readonly exitCode: number; readonly stdout: Uint8Array; readonly stderr: Uint8Array } {
+  const mod = compileV3Module(wasmHash, wasmBytes, shared.descriptor.maxMemoryBytes)
+  const stdoutChunks: Uint8Array[] = []
+  let stdoutTotal = 0
+  const stderrChunks: Uint8Array[] = []
+  let stderrTotal = 0
+  let rngCounter = 0
+  let lastOut: Uint8Array = new Uint8Array(0)
+
+  const fds = new Map<number, OpenFd>([
+    [0, { kind: 'stdin', path: '/dev/stdin', writable: false, append: false, offset: 0, data: invocation.stdin, dirty: false }],
+    [1, { kind: 'stdout', path: '/dev/stdout', writable: true, append: true, offset: 0, data: new Uint8Array(0), dirty: false }],
+    [2, { kind: 'stderr', path: '/dev/stderr', writable: true, append: true, offset: 0, data: new Uint8Array(0), dirty: false }],
+    [3, { kind: 'preopen', path: '/', writable: true, append: false, offset: 0, data: new Uint8Array(0), dirty: false }],
+  ])
+  let nextFd = 4
+
+  const runtime: { memory?: WebAssembly.Memory; fuelGlobal?: WebAssembly.Global; depthGlobal?: WebAssembly.Global } = {}
+
+  const syncFuelFromWasm = (): void => {
+    const rem = Number(runtime.fuelGlobal!.value as bigint)
+    const cap = shared.fuel.remaining
+    if (rem < cap) shared.fuel.chargeResource('wasmOps', cap - rem)
+  }
+  const syncFuelToWasm = (): void => {
+    runtime.fuelGlobal!.value = BigInt(Math.max(0, shared.fuel.remaining))
+  }
+  const chargeHost = (bytes = 0): void => {
+    syncFuelFromWasm()
+    shared.fuel.charge(HOST_CALL_FUEL + (bytes > 0 ? hostBytesFuel(bytes) : 0))
+    syncFuelToWasm()
+  }
+
+  const dv = () => new DataView(runtime.memory!.buffer)
+  const u8 = () => new Uint8Array(runtime.memory!.buffer)
+  const readMem = (ptr: number, len: number): Uint8Array => u8().subarray(ptr >>> 0, (ptr >>> 0) + (len >>> 0))
+  const readStr = (ptr: number, len: number): string => decodeUtf8(readMem(ptr, len))
+  const writeOut = (bytes: Uint8Array, outPtr: number, outCap: number): number => {
+    lastOut = bytes
+    const copyLen = Math.min(bytes.byteLength, outCap >>> 0)
+    if (copyLen > 0) u8().set(bytes.subarray(0, copyLen), outPtr >>> 0)
+    return bytes.byteLength
+  }
+
+  const resolveRel = (dirFd: number, relPtr: number, relLen: number): string | null => {
+    const base = fds.get(dirFd)
+    if (base === undefined || (base.kind !== 'preopen' && base.kind !== 'dir')) return null
+    const rel = readStr(relPtr, relLen)
+    const combined = rel.startsWith('/') ? rel : (base.path === '/' ? `/${rel}` : `${base.path}/${rel}`)
+    return normPath(combined)
+  }
+
+  const writeFilestat = (bufPtr: number, st: NonNullable<ReturnType<DemandVfs['stat']>>) => {
+    const view = dv()
+    const p = bufPtr >>> 0
+    view.setBigUint64(p, 1n, true) // dev
+    view.setBigUint64(p + 8, BigInt(st.ino), true) // ino
+    view.setUint8(p + 16, st.kind === 'dir' ? FILETYPE_DIRECTORY : st.kind === 'symlink' ? FILETYPE_SYMBOLIC_LINK : FILETYPE_REGULAR_FILE)
+    view.setBigUint64(p + 24, 1n, true) // nlink
+    view.setBigUint64(p + 32, BigInt(st.size), true) // size
+    const ns = BigInt(st.updatedAtMs) * 1_000_000n
+    view.setBigUint64(p + 40, ns, true) // atime (noatime -> updatedAtMs)
+    view.setBigUint64(p + 48, ns, true) // mtime
+    view.setBigUint64(p + 56, ns, true) // ctime
+  }
+
+  const askTopic = (topic: string, query: JsonValue): { readonly value?: JsonValue; readonly error?: string } => {
+    if (!shared.descriptor.queriesLog) return { error: 'PROC_LOG_QUERY_DISABLED' }
+    if (shared.stagedWrites[topic] !== undefined) return { error: 'vm:read_after_write' }
+    const key = canonicalJson([topic, query])
+    const ans = shared.queryCache.get(key)
+    if (ans === undefined) throw new PendingProcQueryError(topic, query)
+    if (!shared.logReadSeen.has(key)) {
+      shared.logReadSeen.add(key)
+      shared.logReads.push({ topic, query, answer: digestStr(canonicalJson(ans)) })
+    }
+    if (ans.value !== undefined) {
+      for (const h of contentResourceHashes([ans.value])) shared.admittedCas.add(h)
+    }
+    return ans
+  }
+
+  const envList = Object.entries({ PWD: invocation.cwd, ...invocation.env })
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+    .map(([k, v]) => `${k}=${v}`)
+  const argBytes = invocation.args.map(a => utf8(a))
+  const envBytes = envList.map(e => utf8(e))
+
+  const wasi: Record<string, (...a: never[]) => unknown> = {
+    args_sizes_get: (argcPtr: number, bufSizePtr: number) => {
+      chargeHost()
+      dv().setUint32(argcPtr >>> 0, argBytes.length, true)
+      dv().setUint32(bufSizePtr >>> 0, argBytes.reduce((s, b) => s + b.byteLength + 1, 0), true)
+      return ERRNO_SUCCESS
+    },
+    args_get: (argvPtr: number, bufPtr: number) => {
+      chargeHost()
+      let ptr = bufPtr >>> 0
+      const view = dv()
+      const mem = u8()
+      for (let i = 0; i < argBytes.length; i++) {
+        view.setUint32((argvPtr >>> 0) + i * 4, ptr, true)
+        mem.set(argBytes[i]!, ptr)
+        mem[ptr + argBytes[i]!.byteLength] = 0
+        ptr += argBytes[i]!.byteLength + 1
+      }
+      return ERRNO_SUCCESS
+    },
+    environ_sizes_get: (countPtr: number, bufSizePtr: number) => {
+      chargeHost()
+      dv().setUint32(countPtr >>> 0, envBytes.length, true)
+      dv().setUint32(bufSizePtr >>> 0, envBytes.reduce((s, b) => s + b.byteLength + 1, 0), true)
+      return ERRNO_SUCCESS
+    },
+    environ_get: (environPtr: number, bufPtr: number) => {
+      chargeHost()
+      let ptr = bufPtr >>> 0
+      const view = dv()
+      const mem = u8()
+      for (let i = 0; i < envBytes.length; i++) {
+        view.setUint32((environPtr >>> 0) + i * 4, ptr, true)
+        mem.set(envBytes[i]!, ptr)
+        mem[ptr + envBytes[i]!.byteLength] = 0
+        ptr += envBytes[i]!.byteLength + 1
+      }
+      return ERRNO_SUCCESS
+    },
+    clock_res_get: (_id: number, outPtr: number) => {
+      chargeHost()
+      dv().setBigUint64(outPtr >>> 0, 1_000_000n, true)
+      return ERRNO_SUCCESS
+    },
+    clock_time_get: (id: number, _prec: bigint, outPtr: number) => {
+      chargeHost()
+      // cposix/v1: CLOCK_REALTIME (0) = logical fact time; CLOCK_MONOTONIC (1) = deterministic fuel ticks
+      const ns = id === 0 ? BigInt(shared.timeMs) * 1_000_000n : BigInt(shared.fuel.used) * 1_000n
+      dv().setBigUint64(outPtr >>> 0, ns, true)
+      return ERRNO_SUCCESS
+    },
+    random_get: (bufPtr: number, bufLen: number) => {
+      const n = bufLen >>> 0
+      chargeHost(n)
+      const bytes = deterministicRandomBytes(shared.intentId, rngCounter++, n)
+      u8().set(bytes, bufPtr >>> 0)
+      return ERRNO_SUCCESS
+    },
+    fd_prestat_get: (fd: number, outPtr: number) => {
+      chargeHost()
+      const entry = fds.get(fd)
+      if (entry === undefined || entry.kind !== 'preopen') return ERRNO_BADF
+      const view = dv()
+      view.setUint8(outPtr >>> 0, 0) // PREOPENTYPE_DIR
+      view.setUint32((outPtr >>> 0) + 4, utf8(entry.path).byteLength, true)
+      return ERRNO_SUCCESS
+    },
+    fd_prestat_dir_name: (fd: number, pathPtr: number, pathLen: number) => {
+      chargeHost()
+      const entry = fds.get(fd)
+      if (entry === undefined || entry.kind !== 'preopen') return ERRNO_BADF
+      const b = utf8(entry.path)
+      u8().set(b.subarray(0, pathLen >>> 0), pathPtr >>> 0)
+      return ERRNO_SUCCESS
+    },
+    fd_fdstat_get: (fd: number, outPtr: number) => {
+      chargeHost()
+      const entry = fds.get(fd)
+      if (entry === undefined) return ERRNO_BADF
+      const view = dv()
+      const p = outPtr >>> 0
+      const ft = entry.kind === 'stdin' || entry.kind === 'stdout' || entry.kind === 'stderr'
+        ? FILETYPE_CHARACTER_DEVICE
+        : entry.kind === 'preopen' || entry.kind === 'dir' ? FILETYPE_DIRECTORY : FILETYPE_REGULAR_FILE
+      view.setUint8(p, ft)
+      view.setUint16(p + 2, entry.append ? 1 : 0, true)
+      const rights = 0x1fff_ffffn
+      view.setBigUint64(p + 8, rights, true)
+      view.setBigUint64(p + 16, rights, true)
+      return ERRNO_SUCCESS
+    },
+    fd_fdstat_set_flags: () => ERRNO_SUCCESS,
+    fd_filestat_get: (fd: number, outPtr: number) => {
+      chargeHost()
+      const entry = fds.get(fd)
+      if (entry === undefined) return ERRNO_BADF
+      if (entry.kind === 'file') {
+        const st = shared.vfs.stat(entry.path)
+        writeFilestat(outPtr, st ?? { kind: 'file', ino: 10, size: entry.data.byteLength, mode: 0o644, updatedAtMs: shared.timeMs, readOnly: !entry.writable })
+        dv().setBigUint64((outPtr >>> 0) + 32, BigInt(entry.data.byteLength), true)
+        return ERRNO_SUCCESS
+      }
+      const st = shared.vfs.stat(entry.path)
+      if (st === null) return ERRNO_NOENT
+      writeFilestat(outPtr, st)
+      return ERRNO_SUCCESS
+    },
+    fd_filestat_set_size: (fd: number, size: bigint) => {
+      chargeHost()
+      const entry = fds.get(fd)
+      if (entry === undefined || entry.kind !== 'file') return ERRNO_BADF
+      if (!entry.writable) return ERRNO_ACCES
+      const next = new Uint8Array(Number(size))
+      next.set(entry.data.subarray(0, Math.min(next.byteLength, entry.data.byteLength)))
+      entry.data = next
+      entry.dirty = true
+      return shared.vfs.writeFile(entry.path, entry.data)
+    },
+    fd_read: (fd: number, iovsPtr: number, iovsLen: number, nreadPtr: number) => {
+      const entry = fds.get(fd)
+      if (entry === undefined || (entry.kind !== 'stdin' && entry.kind !== 'file')) return ERRNO_BADF
+      const view = dv()
+      const mem = u8()
+      let total = 0
+      for (let i = 0; i < (iovsLen >>> 0); i++) {
+        const base = view.getUint32((iovsPtr >>> 0) + i * 8, true)
+        const len = view.getUint32((iovsPtr >>> 0) + i * 8 + 4, true)
+        const avail = Math.max(0, entry.data.byteLength - entry.offset)
+        const take = Math.min(len, avail)
+        if (take > 0) {
+          mem.set(entry.data.subarray(entry.offset, entry.offset + take), base)
+          entry.offset += take
+          total += take
+        }
+      }
+      chargeHost(total)
+      view.setUint32(nreadPtr >>> 0, total, true)
+      return ERRNO_SUCCESS
+    },
+    fd_pread: (fd: number, iovsPtr: number, iovsLen: number, offset: bigint, nreadPtr: number) => {
+      const entry = fds.get(fd)
+      if (entry === undefined || entry.kind !== 'file') return ERRNO_BADF
+      const saved = entry.offset
+      entry.offset = Number(offset)
+      const rc = (wasi.fd_read as (a: number, b: number, c: number, d: number) => number)(fd, iovsPtr, iovsLen, nreadPtr)
+      entry.offset = saved
+      return rc
+    },
+    fd_write: (fd: number, iovsPtr: number, iovsLen: number, nwrittenPtr: number) => {
+      const entry = fds.get(fd)
+      if (entry === undefined || !entry.writable) return ERRNO_BADF
+      const view = dv()
+      const mem = u8()
+      let total = 0
+      for (let i = 0; i < (iovsLen >>> 0); i++) {
+        const base = view.getUint32((iovsPtr >>> 0) + i * 8, true)
+        const len = view.getUint32((iovsPtr >>> 0) + i * 8 + 4, true)
+        const chunk = mem.slice(base, base + len)
+        if (entry.kind === 'stdout') {
+          if (stdoutTotal + chunk.byteLength <= MAX_STDIO_BYTES) stdoutChunks.push(chunk)
+          stdoutTotal += chunk.byteLength
+        } else if (entry.kind === 'stderr') {
+          if (stderrTotal + chunk.byteLength <= MAX_STDIO_BYTES) stderrChunks.push(chunk)
+          stderrTotal += chunk.byteLength
+        } else if (entry.kind === 'file') {
+          const pos = entry.append ? entry.data.byteLength : entry.offset
+          const end = pos + chunk.byteLength
+          if (end > entry.data.byteLength) {
+            const grown = new Uint8Array(end)
+            grown.set(entry.data)
+            entry.data = grown
+          }
+          entry.data.set(chunk, pos)
+          entry.offset = end
+          entry.dirty = true
+        }
+        total += len
+      }
+      chargeHost(total)
+      if (entry.kind === 'file' && entry.dirty) {
+        const rc = shared.vfs.writeFile(entry.path, entry.data)
+        if (rc !== ERRNO_SUCCESS) return rc
+      }
+      view.setUint32(nwrittenPtr >>> 0, total, true)
+      return ERRNO_SUCCESS
+    },
+    fd_pwrite: (fd: number, iovsPtr: number, iovsLen: number, offset: bigint, nwrittenPtr: number) => {
+      const entry = fds.get(fd)
+      if (entry === undefined || entry.kind !== 'file' || !entry.writable) return ERRNO_BADF
+      const saved = entry.offset
+      entry.offset = Number(offset)
+      const rc = (wasi.fd_write as (a: number, b: number, c: number, d: number) => number)(fd, iovsPtr, iovsLen, nwrittenPtr)
+      entry.offset = saved
+      return rc
+    },
+    fd_seek: (fd: number, delta: bigint, whence: number, outPtr: number) => {
+      chargeHost()
+      const entry = fds.get(fd)
+      if (entry === undefined || entry.kind !== 'file') return ERRNO_BADF
+      const d = Number(delta)
+      const next = whence === 0 ? d : whence === 1 ? entry.offset + d : whence === 2 ? entry.data.byteLength + d : -1
+      if (next < 0) return ERRNO_INVAL
+      entry.offset = next
+      dv().setBigUint64(outPtr >>> 0, BigInt(next), true)
+      return ERRNO_SUCCESS
+    },
+    fd_tell: (fd: number, outPtr: number) => {
+      chargeHost()
+      const entry = fds.get(fd)
+      if (entry === undefined || entry.kind !== 'file') return ERRNO_BADF
+      dv().setBigUint64(outPtr >>> 0, BigInt(entry.offset), true)
+      return ERRNO_SUCCESS
+    },
+    fd_readdir: (fd: number, bufPtr: number, bufLen: number, cookie: bigint, outUsedPtr: number) => {
+      const entry = fds.get(fd)
+      if (entry === undefined || (entry.kind !== 'dir' && entry.kind !== 'preopen')) return ERRNO_BADF
+      const items = shared.vfs.readdir(entry.path)
+      if (items === null) return ERRNO_NOENT
+      const startIdx = Number(cookie)
+      const view = dv()
+      const mem = u8()
+      let off = 0
+      const cap = bufLen >>> 0
+      for (let i = startIdx; i < items.length; i++) {
+        const it = items[i]!
+        const nameBytes = utf8(it.name)
+        if (off + 24 > cap) break
+        view.setBigUint64((bufPtr >>> 0) + off, BigInt(i + 1), true)
+        view.setBigUint64((bufPtr >>> 0) + off + 8, BigInt(it.ino), true)
+        view.setUint32((bufPtr >>> 0) + off + 16, nameBytes.byteLength, true)
+        view.setUint8((bufPtr >>> 0) + off + 20, it.kind === 'dir' ? FILETYPE_DIRECTORY : it.kind === 'symlink' ? FILETYPE_SYMBOLIC_LINK : FILETYPE_REGULAR_FILE)
+        off += 24
+        const copy = Math.min(nameBytes.byteLength, cap - off)
+        mem.set(nameBytes.subarray(0, copy), (bufPtr >>> 0) + off)
+        off += copy
+        if (copy < nameBytes.byteLength) break
+      }
+      chargeHost(off)
+      view.setUint32(outUsedPtr >>> 0, off, true)
+      return ERRNO_SUCCESS
+    },
+    fd_close: (fd: number) => {
+      chargeHost()
+      const entry = fds.get(fd)
+      if (entry === undefined) return ERRNO_BADF
+      if (entry.kind === 'file' && entry.dirty) shared.vfs.writeFile(entry.path, entry.data)
+      if (fd > 3) fds.delete(fd)
+      return ERRNO_SUCCESS
+    },
+    fd_sync: () => ERRNO_SUCCESS,
+    fd_datasync: () => ERRNO_SUCCESS,
+    fd_advise: () => ERRNO_SUCCESS,
+    path_open: (dirFd: number, _dirFlags: number, pathPtr: number, pathLen: number, oflags: number, _rightsBase: bigint, _rightsInh: bigint, fdflags: number, outFdPtr: number) => {
+      chargeHost(pathLen >>> 0)
+      const full = resolveRel(dirFd, pathPtr, pathLen)
+      if (full === null) return ERRNO_INVAL
+      const creat = (oflags & 1) !== 0
+      const wantDir = (oflags & 2) !== 0
+      const excl = (oflags & 4) !== 0
+      const trunc = (oflags & 8) !== 0
+      const append = (fdflags & 1) !== 0
+      let st = shared.vfs.stat(full)
+      if (st !== null && creat && excl) return ERRNO_EXIST
+      if (st === null) {
+        if (!creat) return ERRNO_NOENT
+        const rc = shared.vfs.writeFile(full, new Uint8Array(0))
+        if (rc !== ERRNO_SUCCESS) return rc
+        st = shared.vfs.stat(full)
+      }
+      if (st === null) return ERRNO_NOENT
+      if (wantDir && st.kind !== 'dir') return ERRNO_NOTDIR
+      if (st.kind === 'dir') {
+        const fd = nextFd++
+        fds.set(fd, { kind: 'dir', path: full, writable: !st.readOnly, append: false, offset: 0, data: new Uint8Array(0), dirty: false })
+        dv().setUint32(outFdPtr >>> 0, fd, true)
+        return ERRNO_SUCCESS
+      }
+      if (trunc && st.readOnly) return ERRNO_ROFS
+      const data = trunc ? new Uint8Array(0) : (shared.vfs.readFile(full) ?? new Uint8Array(0))
+      if (trunc) {
+        const rc = shared.vfs.writeFile(full, data)
+        if (rc !== ERRNO_SUCCESS) return rc
+      }
+      const fd = nextFd++
+      fds.set(fd, { kind: 'file', path: full, writable: !st.readOnly, append, offset: 0, data: data.slice(), dirty: trunc })
+      dv().setUint32(outFdPtr >>> 0, fd, true)
+      return ERRNO_SUCCESS
+    },
+    path_filestat_get: (dirFd: number, _flags: number, pathPtr: number, pathLen: number, outPtr: number) => {
+      chargeHost(pathLen >>> 0)
+      const full = resolveRel(dirFd, pathPtr, pathLen)
+      if (full === null) return ERRNO_INVAL
+      const st = shared.vfs.stat(full)
+      if (st === null) return ERRNO_NOENT
+      writeFilestat(outPtr, st)
+      return ERRNO_SUCCESS
+    },
+    path_create_directory: (dirFd: number, pathPtr: number, pathLen: number) => {
+      chargeHost(pathLen >>> 0)
+      const full = resolveRel(dirFd, pathPtr, pathLen)
+      return full === null ? ERRNO_INVAL : shared.vfs.mkdir(full)
+    },
+    path_remove_directory: (dirFd: number, pathPtr: number, pathLen: number) => {
+      chargeHost(pathLen >>> 0)
+      const full = resolveRel(dirFd, pathPtr, pathLen)
+      return full === null ? ERRNO_INVAL : shared.vfs.unlink(full, true)
+    },
+    path_unlink_file: (dirFd: number, pathPtr: number, pathLen: number) => {
+      chargeHost(pathLen >>> 0)
+      const full = resolveRel(dirFd, pathPtr, pathLen)
+      return full === null ? ERRNO_INVAL : shared.vfs.unlink(full, false)
+    },
+    path_rename: (oldFd: number, oldPtr: number, oldLen: number, newFd: number, newPtr: number, newLen: number) => {
+      chargeHost((oldLen >>> 0) + (newLen >>> 0))
+      const from = resolveRel(oldFd, oldPtr, oldLen)
+      const to = resolveRel(newFd, newPtr, newLen)
+      return from === null || to === null ? ERRNO_INVAL : shared.vfs.rename(from, to)
+    },
+    path_readlink: (dirFd: number, pathPtr: number, pathLen: number, bufPtr: number, bufLen: number, outPtr: number) => {
+      chargeHost(pathLen >>> 0)
+      const full = resolveRel(dirFd, pathPtr, pathLen)
+      if (full === null) return ERRNO_INVAL
+      const st = shared.vfs.stat(full)
+      if (st === null) return ERRNO_NOENT
+      if (st.kind !== 'symlink' || st.target === undefined) return ERRNO_INVAL
+      const tb = utf8(st.target)
+      const n = Math.min(tb.byteLength, bufLen >>> 0)
+      u8().set(tb.subarray(0, n), bufPtr >>> 0)
+      dv().setUint32(outPtr >>> 0, n, true)
+      return ERRNO_SUCCESS
+    },
+    path_symlink: () => ERRNO_NOSYS,
+    path_link: () => ERRNO_NOSYS,
+    path_filestat_set_times: () => ERRNO_SUCCESS,
+    fd_filestat_set_times: () => ERRNO_SUCCESS,
+    poll_oneoff: () => ERRNO_NOSYS,
+    sched_yield: () => ERRNO_SUCCESS,
+    sock_accept: () => ERRNO_NOSYS,
+    sock_recv: () => ERRNO_NOSYS,
+    sock_send: () => ERRNO_NOSYS,
+    sock_shutdown: () => ERRNO_NOSYS,
+    proc_exit: (code: number) => {
+      syncFuelFromWasm()
+      throw new WasiExitSignal(code | 0)
+    },
+    proc_raise: () => ERRNO_NOSYS,
+  }
+
+  // Direct Chronolog host imports (`chronolog_proc`) — zero 9P / vsock / execd / CLI marshaling!
+  const chronologProc: Record<string, (...a: never[]) => unknown> = {
+    last_out_len: () => lastOut.byteLength,
+    read_last_out: (outPtr: number, outCap: number) => {
+      chargeHost(Math.min(lastOut.byteLength, outCap >>> 0))
+      const n = Math.min(lastOut.byteLength, outCap >>> 0)
+      if (n > 0) u8().set(lastOut.subarray(0, n), outPtr >>> 0)
+      return n
+    },
+    sha256: (ptr: number, len: number, outHexPtr: number) => {
+      const data = readMem(ptr, len)
+      chargeHost(data.byteLength)
+      const hex = utf8(bytesToHex(sha256Sync(data)))
+      u8().set(hex, outHexPtr >>> 0)
+      return 64
+    },
+    sha1: (ptr: number, len: number, outHexPtr: number) => {
+      const data = readMem(ptr, len)
+      chargeHost(data.byteLength)
+      const hex = utf8(sha1Hex(data))
+      u8().set(hex, outHexPtr >>> 0)
+      return 40
+    },
+    deflate_raw: (ptr: number, len: number, outPtr: number, outCap: number) => {
+      const data = readMem(ptr, len)
+      if (data.byteLength > MAX_COMPRESS_BYTES) return -1
+      chargeHost(data.byteLength)
+      const compressed = deflateRawDeterministic(data)
+      return writeOut(compressed, outPtr, outCap)
+    },
+    inflate_raw: (ptr: number, len: number, outPtr: number, outCap: number) => {
+      const data = readMem(ptr, len)
+      if (data.byteLength > MAX_COMPRESS_BYTES) return -1
+      chargeHost(data.byteLength)
+      try {
+        const plain = inflateRawBounded(data, MAX_COMPRESS_BYTES)
+        return writeOut(plain, outPtr, outCap)
+      } catch {
+        return -1
+      }
+    },
+    cas_get: (hashPtr: number, hashLen: number, outPtr: number, outCap: number) => {
+      const rawHash = readStr(hashPtr, hashLen)
+      const hash = tryParseCasRef(rawHash) ?? rawHash
+      if (!HEX64_RE.test(hash)) return -2
+      if (!shared.admittedCas.has(hash)) return -3
+      const node = shared.cas.getSyncView(hash, shared.partition)
+      if (node === null) return shared.onMissing(hash)
+      for (const link of node.links) shared.admittedCas.add(link)
+      chargeHost(node.bytes.byteLength)
+      return writeOut(node.bytes, outPtr, outCap)
+    },
+    cas_put: (bytesPtr: number, bytesLen: number, linksPtr: number, linksLen: number, outHashPtr: number) => {
+      const bytes = readMem(bytesPtr, bytesLen).slice()
+      const linksRaw = linksLen > 0 ? (JSON.parse(readStr(linksPtr, linksLen)) as unknown) : []
+      if (!Array.isArray(linksRaw) || !linksRaw.every((l): l is string => typeof l === 'string' && HEX64_RE.test(l))) return -2
+      for (const link of linksRaw) {
+        if (!shared.admittedCas.has(link)) return -3
+      }
+      chargeHost(bytes.byteLength)
+      const hash = shared.cas.putSync(bytes, linksRaw, shared.partition)
+      shared.admittedCas.add(hash)
+      u8().set(utf8(hash), outHashPtr >>> 0)
+      return 64
+    },
+    log_query: (topicPtr: number, topicLen: number, qPtr: number, qLen: number, outPtr: number, outCap: number) => {
+      const topic = readStr(topicPtr, topicLen)
+      const query = qLen > 0 ? (JSON.parse(readStr(qPtr, qLen)) as JsonValue) : null
+      chargeHost((topicLen >>> 0) + (qLen >>> 0))
+      const ans = askTopic(topic, query)
+      const bytes = utf8(JSON.stringify(ans.error !== undefined ? { ok: false, error: ans.error } : { ok: true, value: ans.value ?? null }))
+      return writeOut(bytes, outPtr, outCap)
+    },
+    sql_query: (topicPtr: number, topicLen: number, reqPtr: number, reqLen: number, outPtr: number, outCap: number) => {
+      const topic = readStr(topicPtr, topicLen) || 'db'
+      if (!SQL_TOPIC_RE.test(topic)) return writeOut(utf8(JSON.stringify({ ok: false, code: 'db:invalid_topic' })), outPtr, outCap)
+      const req = JSON.parse(readStr(reqPtr, reqLen)) as { sql?: string; params?: JsonValue[] }
+      chargeHost((topicLen >>> 0) + (reqLen >>> 0))
+      const ans = askTopic(topic, { query: 'sql', arguments: { sql: String(req.sql ?? ''), params: Array.isArray(req.params) ? req.params : [] } })
+      const bytes = utf8(JSON.stringify(ans.error !== undefined ? { ok: false, error: ans.error } : { ok: true, value: ans.value ?? null }))
+      return writeOut(bytes, outPtr, outCap)
+    },
+    sql_exec: (topicPtr: number, topicLen: number, reqPtr: number, reqLen: number) => {
+      const topic = readStr(topicPtr, topicLen) || 'db'
+      if (!SQL_TOPIC_RE.test(topic)) return -2
+      if (!shared.writesAllowed.has(topic)) return -3
+      const req = JSON.parse(readStr(reqPtr, reqLen)) as Record<string, JsonValue>
+      chargeHost((topicLen >>> 0) + (reqLen >>> 0))
+      ;(shared.stagedWrites[topic] ??= []).push({ command: 'exec', arguments: req })
+      return 0
+    },
+    source_query: (topicPtr: number, topicLen: number, reqPtr: number, reqLen: number, outPtr: number, outCap: number) => {
+      const topic = readStr(topicPtr, topicLen) || 'source'
+      if (!SOURCE_TOPIC_RE.test(topic)) return writeOut(utf8(JSON.stringify({ ok: false, code: 'source:invalid_topic' })), outPtr, outCap)
+      const req = JSON.parse(readStr(reqPtr, reqLen)) as JsonValue
+      chargeHost((topicLen >>> 0) + (reqLen >>> 0))
+      const ans = askTopic(topic, req)
+      const bytes = utf8(JSON.stringify(ans.error !== undefined ? { ok: false, error: ans.error } : { ok: true, value: ans.value ?? null }))
+      return writeOut(bytes, outPtr, outCap)
+    },
+    source_push: (topicPtr: number, topicLen: number, reqPtr: number, reqLen: number) => {
+      const topic = readStr(topicPtr, topicLen) || 'source'
+      if (!SOURCE_TOPIC_RE.test(topic)) return -2
+      if (!shared.writesAllowed.has(topic)) return -3
+      const req = JSON.parse(readStr(reqPtr, reqLen)) as Record<string, JsonValue>
+      chargeHost((topicLen >>> 0) + (reqLen >>> 0))
+      const action = req.action === 'deleteRef' ? 'deleteRef' : 'push'
+      const args: Record<string, JsonValue> = { ...req }
+      delete args.action
+      ;(shared.stagedWrites[topic] ??= []).push({ command: action, arguments: args })
+      return 0
+    },
+    spawn: (reqPtr: number, reqLen: number, outPtr: number, outCap: number) => {
+      if (depth >= MAX_SPAWN_DEPTH || shared.spawnCount >= MAX_SPAWN_COUNT) {
+        return writeOut(utf8(JSON.stringify({ ok: false, code: 'proc:spawn_limit' })), outPtr, outCap)
+      }
+      const req = JSON.parse(readStr(reqPtr, reqLen)) as {
+        package?: string
+        program?: string
+        args?: string[]
+        env?: Record<string, string>
+        cwd?: string
+        stdinBase64?: string
+        stdin?: string
+      }
+      chargeHost(reqLen >>> 0)
+      const targetRef = typeof req.package === 'string'
+        ? shared.descriptor.packages?.[req.package]
+        : typeof req.program === 'string' && shared.admittedCas.has(tryParseCasRef(req.program) ?? req.program)
+          ? req.program
+          : undefined
+      if (targetRef === undefined) {
+        return writeOut(utf8(JSON.stringify({ ok: false, code: 'proc:unknown_package' })), outPtr, outCap)
+      }
+      shared.spawnCount++
+      const childExec = resolveExecutableWasm(shared.cas, targetRef, shared.partition, shared.onMissing)
+      const childStdin = typeof req.stdinBase64 === 'string'
+        ? base64ToBytes(req.stdinBase64)
+        : typeof req.stdin === 'string' ? utf8(req.stdin) : new Uint8Array(0)
+      const childRes = runSingleWasmInstance(shared, childExec.wasmHash, childExec.bytes, {
+        args: Array.isArray(req.args) ? req.args.map(String) : [req.package ?? 'child'],
+        env: isRecord(req.env) ? Object.fromEntries(Object.entries(req.env).map(([k, v]) => [k, String(v)])) : invocation.env,
+        cwd: typeof req.cwd === 'string' ? req.cwd : invocation.cwd,
+        stdin: childStdin,
+      }, depth + 1)
+      syncFuelToWasm()
+      const payload = utf8(JSON.stringify({
+        ok: true,
+        exitCode: childRes.exitCode,
+        stdoutBase64: bytesToBase64(childRes.stdout),
+        stderrBase64: bytesToBase64(childRes.stderr),
+      }))
+      return writeOut(payload, outPtr, outCap)
+    },
+  }
+
+  const inst = new WebAssembly.Instance(mod, {
+    wasi_snapshot_preview1: wasi,
+    chronolog_proc: chronologProc,
+  })
+  const exports = inst.exports as Record<string, unknown>
+  runtime.memory = exports.memory as WebAssembly.Memory
+  runtime.fuelGlobal = exports[WASM_FUEL_GLOBAL_EXPORT] as WebAssembly.Global
+  runtime.depthGlobal = exports[WASM_DEPTH_GLOBAL_EXPORT] as WebAssembly.Global
+  syncFuelToWasm()
+  runtime.depthGlobal.value = 0
+
+  let exitCode = 0
+  try {
+    const start = exports._start
+    if (typeof start !== 'function') throw new WasmModuleRejectedError('missing_start_export')
+    ;(start as () => void)()
+    syncFuelFromWasm()
+  } catch (err) {
+    if (err instanceof WasiExitSignal) {
+      exitCode = err.code
+    } else if (err instanceof PendingProcQueryError || err instanceof MissingDependencyError || err instanceof FuelExhaustedError || err instanceof WasmStackExhaustedError || err instanceof WasmModuleRejectedError) {
+      throw err
+    } else {
+      syncFuelFromWasm()
+      if ((runtime.fuelGlobal.value as bigint) <= 0n) throw new FuelExhaustedError()
+      if ((runtime.depthGlobal.value as number) > WASM_MAX_CALL_DEPTH) throw new WasmStackExhaustedError()
+      throw err
+    }
+  }
+  for (const fd of fds.values()) {
+    if (fd.kind === 'file' && fd.dirty) shared.vfs.writeFile(fd.path, fd.data)
+  }
+  return { exitCode, stdout: concatBytes(...stdoutChunks), stderr: concatBytes(...stderrChunks) }
+}
+
+export async function executeWasiProcV3(options: ExecuteWasiProcV3Options): Promise<{ readonly output: JsonValue; readonly reads: WasiProcV3Reads }> {
+  const { cas, descriptor, inputs, context, partition, queryTopic, jetRegistry, auditMode, drvHash } = options
+
+  // Fix 2: global pure-derivation memo hit (context-free!)
+  if (drvHash !== undefined && auditMode !== true) {
+    const memo = lookupPureWasiProcV3Memo(drvHash)
+    if (memo !== undefined) return memo
+  }
+
+  if (!isRecord(inputs)) {
+    return { output: { rejected: 'wasi:invalid_input' }, reads: { entries: {}, dirs: {}, log: [], pure: false } }
+  }
+  const args = Array.isArray(inputs.args) ? inputs.args.map(String) : []
+  const env: Record<string, string> = isRecord(inputs.env)
+    ? Object.fromEntries(Object.entries(inputs.env).map(([k, v]) => [k, typeof v === 'string' ? v : JSON.stringify(v)]))
+    : {}
+  const cwd = typeof inputs.cwd === 'string' && inputs.cwd.startsWith('/') ? inputs.cwd : '/mnt'
+  const stdin = typeof inputs.stdinBase64 === 'string'
+    ? base64ToBytes(inputs.stdinBase64)
+    : typeof inputs.stdin === 'string' ? utf8(inputs.stdin) : new Uint8Array(0)
+  const timeMs = typeof inputs.timeMs === 'number' && Number.isSafeInteger(inputs.timeMs) ? inputs.timeMs : 0
+  const intentId = typeof inputs.intentId === 'string' ? inputs.intentId : '0'.repeat(64)
+  const writesAllowed = new Set<string>(Array.isArray(inputs.writes) ? inputs.writes.filter((w): w is string => typeof w === 'string') : [])
+  const maxFuel = typeof inputs.maxFuel === 'number' && Number.isSafeInteger(inputs.maxFuel) && inputs.maxFuel > 0
+    ? Math.min(inputs.maxFuel, descriptor.maxFuel)
+    : descriptor.maxFuel
+
+  const programHash = parseCasRef(descriptor.program)
+  const runCanonical = async (): Promise<{ readonly output: JsonValue; readonly reads: WasiProcV3Reads }> => {
+    const queryCache = new Map<string, { readonly value?: JsonValue; readonly error?: string }>()
+    const drive = isRecord(context) && isRecord(context.drive) ? context.drive : null
+    const treeRoot = drive !== null && typeof drive.treeRoot === 'string' && CAS_REF_RE.test(drive.treeRoot) ? parseCasRef(drive.treeRoot) : null
+
+    const release = cas.retainReads()
+    try {
+      for (let attempt = 0; attempt < 256; attempt++) {
+        const fuel = new FuelMeter(maxFuel)
+        const onMissing = (hash: string): never => { throw new MissingDependencyError(hash, 'cas') }
+        const admittedCas = new Set<string>([
+          ...contentResourceHashes([inputs, context, descriptor]),
+        ])
+        const vfs = new DemandVfs({
+          cas,
+          partition,
+          treeRoot,
+          packages: descriptor.packages ?? {},
+          timeMs,
+          onMissing,
+        })
+        const shared: SharedProcState = {
+          vfs,
+          fuel,
+          writesAllowed,
+          stagedWrites: {},
+          logReads: [],
+          logReadSeen: new Set(),
+          queryCache,
+          admittedCas,
+          cas,
+          partition,
+          descriptor,
+          timeMs,
+          intentId,
+          spawnCount: 0,
+          onMissing,
+        }
+        try {
+          const exec = resolveExecutableWasm(cas, descriptor.program, partition, onMissing)
+          const res = runSingleWasmInstance(shared, exec.wasmHash, exec.bytes, { args, env, cwd, stdin }, 0)
+          const snap = vfs.snapshotReads()
+          const pure = Object.keys(snap.entries).length === 0 && Object.keys(snap.dirs).length === 0 && shared.logReads.length === 0
+          const reads: WasiProcV3Reads = { entries: snap.entries, dirs: snap.dirs, log: shared.logReads, pure }
+          const output: WasiProcV3Output = {
+            exitCode: res.exitCode,
+            stdout: decodeUtf8(res.stdout),
+            stderr: decodeUtf8(res.stderr),
+            commands: vfs.stagedVfsCommands(),
+            writes: shared.stagedWrites,
+            usage: fuel.usage(),
+          }
+          const result = { output: output as unknown as JsonValue, reads }
+          if (drvHash !== undefined && pure) storePureWasiProcV3Memo(drvHash, result)
+          return result
+        } catch (err) {
+          if (err instanceof MissingDependencyError) {
+            const loaded = await cas.ensureLoaded(err.hash, partition)
+            if (!loaded) throw err
+            continue
+          }
+          if (err instanceof PendingProcQueryError) {
+            if (queryTopic === undefined) throw new Error(`PROC_TOPIC_QUERY_UNAVAILABLE:${err.topic}`, { cause: err })
+            const key = canonicalJson([err.topic, err.query])
+            queryCache.set(key, await queryTopic(err.topic, err.query))
+            continue
+          }
+          if (err instanceof FuelExhaustedError) return { output: { rejected: 'wasi:fuel_exhausted' }, reads: { entries: {}, dirs: {}, log: [], pure: false } }
+          if (err instanceof WasmStackExhaustedError) return { output: { rejected: 'wasi:stack_exhausted' }, reads: { entries: {}, dirs: {}, log: [], pure: false } }
+          if (err instanceof WasmModuleRejectedError) return { output: { rejected: 'wasi:module_rejected' }, reads: { entries: {}, dirs: {}, log: [], pure: false } }
+          throw err
+        }
+      }
+      throw new Error('WASI_PROC_V3_MAX_ATTEMPTS_EXCEEDED')
+    } finally {
+      release()
+    }
+  }
+
+  // JetRegistry dispatch with optional deterministic audit spot-check & automatic quarantine
+  const jet = jetRegistry !== undefined && auditMode !== true
+    ? jetRegistry.resolve(programHash, { profileId: WASI_PROC_V3_PROFILE as ExecutionProfileId })
+    : null
+  if (jet !== null) {
+    const jetRes = await jet.invoke({ programHash, descriptor, inputs, context } satisfies WasiProcV3JetInput, undefined)
+    const candidate = jetRes.value as { readonly output: JsonValue; readonly reads: WasiProcV3Reads }
+    if (jetRegistry!.shouldAudit(drvHash ?? intentId)) {
+      const oracle = await runCanonical()
+      if (canonicalJson(candidate as unknown as JsonValue) !== canonicalJson(oracle as unknown as JsonValue)) {
+        jetRegistry!.recordDivergence(jet, 'wasi-proc-v3 differential mismatch')
+        return oracle
+      }
+    }
+    if (drvHash !== undefined && candidate.reads.pure) storePureWasiProcV3Memo(drvHash, candidate)
+    return candidate
+  }
+
+  return runCanonical()
+}

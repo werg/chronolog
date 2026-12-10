@@ -1,0 +1,389 @@
+import { describe, expect, it } from 'vitest'
+import { utf8 } from '@chronolog/canonical'
+import { JetRegistry, ZERO_USAGE } from '@chronolog/kernel'
+import type { JsonValue } from '@chronolog/protocol'
+import { createEmptyProllyTreeSync, mutateProllyTreeSync } from '@chronolog/prolly'
+import { casRef, ContentAddressedStore, MemoryBytesStore, MerklePageFile, putTreeDag, sha1Hex } from '@chronolog/records'
+import {
+  clearPureWasiProcV3Memo,
+  executeWasiProcV3,
+  lookupPureWasiProcV3Memo,
+  putWasiProcV3Descriptor,
+  readWasiProcV3Descriptor,
+  validateWasiProcV3Reads,
+  WASI_PROC_V3_DESCRIPTOR_FORMAT,
+  WASI_PROC_V3_PROFILE,
+  type WasiProcV3JetInput,
+  type WasiProcV3Output,
+} from './wasi-proc-v3.js'
+
+// Tiny hand-assembled WASM binary helpers (no external compiler needed for unit tests)
+function uleb(n: number): number[] {
+  const out: number[] = []
+  let v = n >>> 0
+  do {
+    let b = v & 0x7f
+    v >>>= 7
+    if (v !== 0) b |= 0x80
+    out.push(b)
+  } while (v !== 0)
+  return out
+}
+function str(s: string): number[] {
+  const b = utf8(s)
+  return [...uleb(b.byteLength), ...b]
+}
+function section(id: number, body: number[]): number[] {
+  return [id, ...uleb(body.length), ...body]
+}
+function i32Const(n: number): number[] {
+  const out: number[] = [0x41]
+  let v = n | 0
+  let more = true
+  while (more) {
+    let b = v & 0x7f
+    v >>= 7
+    if ((v === 0 && (b & 0x40) === 0) || (v === -1 && (b & 0x40) !== 0)) more = false
+    else b |= 0x80
+    out.push(b)
+  }
+  return out
+}
+
+/**
+ * Build a minimal WASI module that writes a fixed UTF-8 string to stdout via `fd_write(1, ...)`
+ * and exits 0. Used to test pure derivation memoization, `spawn`, and `JetRegistry`.
+ */
+function buildHelloWasm(message: string): Uint8Array {
+  const msgBytes = utf8(message)
+  // Memory layout: 0..7 iov { ptr=16, len=msgBytes.length }, 8..11 nwritten, 16.. msgBytes
+  const data = new Uint8Array(16 + msgBytes.byteLength)
+  const dv = new DataView(data.buffer)
+  dv.setUint32(0, 16, true)
+  dv.setUint32(4, msgBytes.byteLength, true)
+  data.set(msgBytes, 16)
+
+  const funcBody = [
+    0, // 0 locals
+    ...i32Const(1), ...i32Const(0), ...i32Const(1), ...i32Const(8),
+    0x10, 0x00, // call fd_write
+    0x1a, // drop
+    0x0b, // end
+  ]
+  return new Uint8Array([
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+    // Type 0: (i32,i32,i32,i32)->i32, Type 1: ()->()
+    ...section(1, [2, 0x60, 4, 0x7f, 0x7f, 0x7f, 0x7f, 1, 0x7f, 0x60, 0, 0]),
+    // Import 0: wasi_snapshot_preview1.fd_write : type 0
+    ...section(2, [1, ...str('wasi_snapshot_preview1'), ...str('fd_write'), 0x00, 0]),
+    // Function 1 (_start): type 1
+    ...section(3, [1, 1]),
+    // Memory: 1..2 pages
+    ...section(5, [1, 0x01, 1, 2]),
+    // Exports: memory, _start
+    ...section(7, [2, ...str('memory'), 0x02, 0, ...str('_start'), 0x00, 1]),
+    // Code
+    ...section(10, [1, ...uleb(funcBody.length), ...funcBody]),
+    // Data segment at offset 0
+    ...section(11, [1, 0x00, ...i32Const(0), 0x0b, ...uleb(data.byteLength), ...data]),
+  ])
+}
+
+/**
+ * Build a `wasi-proc-v3` module that exercises:
+ * - `chronolog_proc.sha1` + `chronolog_proc.deflate_raw` + `chronolog_proc.inflate_raw`
+ * - `chronolog_proc.log_query` + `chronolog_proc.source_push` + `chronolog_proc.spawn`
+ * - `wasi_snapshot_preview1.path_open` + `fd_read` + `fd_write` on `/mnt/...` and `/pkg/...`
+ * Writes the JSON/text results to stdout!
+ */
+function buildProcHostTestWasm(options: {
+  readonly readPath: string
+  readonly writePath: string
+  readonly writeContent: string
+  readonly queryTopic: string
+  readonly queryJson: string
+  readonly spawnJson: string
+  readonly hashInput: string
+}): Uint8Array {
+  // Static data buffer laid out starting at offset 64
+  let cursor = 64
+  const alloc = (s: string): { ptr: number; len: number } => {
+    const b = utf8(s)
+    const ptr = cursor
+    cursor += b.byteLength + 1
+    return { ptr, len: b.byteLength }
+  }
+  const readP = alloc(options.readPath)
+  const writeP = alloc(options.writePath)
+  const writeC = alloc(options.writeContent)
+  const qTopic = alloc(options.queryTopic)
+  const qJson = alloc(options.queryJson)
+  const spJson = alloc(options.spawnJson)
+  const hIn = alloc(options.hashInput)
+  const nl = alloc('\n')
+  const data = new Uint8Array(cursor)
+  const place = (loc: { ptr: number }, s: string) => data.set(utf8(s), loc.ptr)
+  place(readP, options.readPath)
+  place(writeP, options.writePath)
+  place(writeC, options.writeContent)
+  place(qTopic, options.queryTopic)
+  place(qJson, options.queryJson)
+  place(spJson, options.spawnJson)
+  place(hIn, options.hashInput)
+  place(nl, '\n')
+
+  // Scratch slots in memory:
+  // 0..7: iov, 8..11: nread/nwritten, 12..15: fd_out, 2048..4095: read/host output buffer
+  const IOV = 0
+  const NIO = 8
+  const FDOUT = 12
+  const BUF = 2048
+
+  // Emit helper to write (ptr, len) to stdout followed by '\n'
+  const emitStdout = (ptrOps: number[], lenOps: number[]): number[] => [
+    ...i32Const(IOV), ...ptrOps, 0x36, 2, 0, // i32.store iov.ptr
+    ...i32Const(IOV + 4), ...lenOps, 0x36, 2, 0, // i32.store iov.len
+    ...i32Const(1), ...i32Const(IOV), ...i32Const(1), ...i32Const(NIO),
+    0x10, 0x00, 0x1a, // fd_write(1, ...)
+    ...i32Const(IOV), ...i32Const(nl.ptr), 0x36, 2, 0,
+    ...i32Const(IOV + 4), ...i32Const(1), 0x36, 2, 0,
+    ...i32Const(1), ...i32Const(IOV), ...i32Const(1), ...i32Const(NIO),
+    0x10, 0x00, 0x1a,
+  ]
+
+  // Imports:
+  // 0: wasi.fd_write(i32,i32,i32,i32)->i32       (type 0)
+  // 1: wasi.fd_read(i32,i32,i32,i32)->i32        (type 0)
+  // 2: wasi.path_open(i32,i32,i32,i32,i32,i64,i64,i32,i32)->i32 (type 2)
+  // 3: wasi.fd_close(i32)->i32                   (type 3)
+  // 4: chronolog_proc.sha1(i32,i32,i32)->i32     (type 4)
+  // 5: chronolog_proc.log_query(i32,i32,i32,i32,i32,i32)->i32 (type 5)
+  // 6: chronolog_proc.spawn(i32,i32,i32,i32)->i32 (type 0)
+  // 7: chronolog_proc.deflate_raw(i32,i32,i32,i32)->i32 (type 0)
+  // 8: chronolog_proc.inflate_raw(i32,i32,i32,i32)->i32 (type 0)
+  const body: number[] = [
+    1, 2, 0x7f, // 2 i32 locals: local 0 = tmp len, local 1 = tmp len2
+    // 1) Open & read options.readPath via preopen fd 3
+    ...i32Const(3), ...i32Const(0), ...i32Const(readP.ptr), ...i32Const(readP.len),
+    ...i32Const(0), 0x42, 0, 0x42, 0, ...i32Const(0), ...i32Const(FDOUT),
+    0x10, 0x02, 0x1a, // path_open
+    ...i32Const(IOV), ...i32Const(BUF), 0x36, 2, 0,
+    ...i32Const(IOV + 4), ...i32Const(512), 0x36, 2, 0,
+    ...i32Const(FDOUT), 0x28, 2, 0, ...i32Const(IOV), ...i32Const(1), ...i32Const(NIO),
+    0x10, 0x01, 0x1a, // fd_read
+    ...i32Const(FDOUT), 0x28, 2, 0, 0x10, 0x03, 0x1a, // fd_close
+    ...emitStdout(i32Const(BUF), [...i32Const(NIO), 0x28, 2, 0]),
+
+    // 2) Create & write options.writePath with options.writeContent
+    ...i32Const(3), ...i32Const(0), ...i32Const(writeP.ptr), ...i32Const(writeP.len),
+    ...i32Const(9), 0x42, 0, 0x42, 0, ...i32Const(0), ...i32Const(FDOUT), // O_CREAT|O_TRUNC = 9
+    0x10, 0x02, 0x1a,
+    ...i32Const(IOV), ...i32Const(writeC.ptr), 0x36, 2, 0,
+    ...i32Const(IOV + 4), ...i32Const(writeC.len), 0x36, 2, 0,
+    ...i32Const(FDOUT), 0x28, 2, 0, ...i32Const(IOV), ...i32Const(1), ...i32Const(NIO),
+    0x10, 0x00, 0x1a,
+    ...i32Const(FDOUT), 0x28, 2, 0, 0x10, 0x03, 0x1a,
+
+    // 3) sha1(hashInput) -> stdout
+    ...i32Const(hIn.ptr), ...i32Const(hIn.len), ...i32Const(BUF),
+    0x10, 0x04, 0x21, 0x00, // local.set 0
+    ...emitStdout(i32Const(BUF), [0x20, 0x00]),
+
+    // 4) deflate_raw -> inflate_raw round trip -> stdout
+    ...i32Const(hIn.ptr), ...i32Const(hIn.len), ...i32Const(BUF), ...i32Const(512),
+    0x10, 0x07, 0x21, 0x00, // local 0 = compressed len
+    ...i32Const(BUF), 0x20, 0x00, ...i32Const(BUF + 512), ...i32Const(512),
+    0x10, 0x08, 0x21, 0x01, // local 1 = inflated len
+    ...emitStdout(i32Const(BUF + 512), [0x20, 0x01]),
+
+    // 5) log_query(queryTopic, queryJson) -> stdout
+    ...i32Const(qTopic.ptr), ...i32Const(qTopic.len), ...i32Const(qJson.ptr), ...i32Const(qJson.len),
+    ...i32Const(BUF), ...i32Const(1024),
+    0x10, 0x05, 0x21, 0x00,
+    ...emitStdout(i32Const(BUF), [0x20, 0x00]),
+
+    // 6) spawn(spawnJson) -> stdout
+    ...i32Const(spJson.ptr), ...i32Const(spJson.len), ...i32Const(BUF), ...i32Const(1024),
+    0x10, 0x06, 0x21, 0x00,
+    ...emitStdout(i32Const(BUF), [0x20, 0x00]),
+    0x0b,
+  ]
+
+  const types = [
+    6,
+    0x60, 4, 0x7f, 0x7f, 0x7f, 0x7f, 1, 0x7f, // 0
+    0x60, 0, 0, // 1
+    0x60, 9, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7e, 0x7e, 0x7f, 0x7f, 1, 0x7f, // 2: path_open
+    0x60, 1, 0x7f, 1, 0x7f, // 3: fd_close
+    0x60, 3, 0x7f, 0x7f, 0x7f, 1, 0x7f, // 4: sha1
+    0x60, 6, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 1, 0x7f, // 5: log_query
+  ]
+  const imports = [
+    9,
+    ...str('wasi_snapshot_preview1'), ...str('fd_write'), 0x00, 0,
+    ...str('wasi_snapshot_preview1'), ...str('fd_read'), 0x00, 0,
+    ...str('wasi_snapshot_preview1'), ...str('path_open'), 0x00, 2,
+    ...str('wasi_snapshot_preview1'), ...str('fd_close'), 0x00, 3,
+    ...str('chronolog_proc'), ...str('sha1'), 0x00, 4,
+    ...str('chronolog_proc'), ...str('log_query'), 0x00, 5,
+    ...str('chronolog_proc'), ...str('spawn'), 0x00, 0,
+    ...str('chronolog_proc'), ...str('deflate_raw'), 0x00, 0,
+    ...str('chronolog_proc'), ...str('inflate_raw'), 0x00, 0,
+  ]
+
+  return new Uint8Array([
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+    ...section(1, types),
+    ...section(2, imports),
+    ...section(3, [1, 1]),
+    ...section(5, [1, 0x01, 1, 4]),
+    ...section(7, [2, ...str('memory'), 0x02, 0, ...str('_start'), 0x00, 9]),
+    ...section(10, [1, ...uleb(body.length), ...body]),
+    ...section(11, [1, 0x00, ...i32Const(0), 0x0b, ...uleb(data.byteLength), ...data]),
+  ])
+}
+
+async function seedVfsTree(cas: ContentAddressedStore, files: Record<string, string>): Promise<{ format: string; treeRoot: string }> {
+  const onMissing = (h: string): never => { throw new Error(`missing:${h}`) }
+  let root = createEmptyProllyTreeSync(cas, { keyMode: 'order-keyed', domain: 'chronolog/vfs/dentry/v1', partition: 'public' })
+  const ops: { type: 'set'; key: Uint8Array; value: Uint8Array }[] = [
+    { type: 'set', key: utf8('/'), value: utf8(JSON.stringify({ kind: 'dir', ino: 1, path: '/', mode: 0o755, version: 1, updatedAtMs: 0 })) },
+  ]
+  let ino = 2
+  for (const [path, text] of Object.entries(files)) {
+    const bytes = utf8(text)
+    const pf = new MerklePageFile({ dbRoot: null, cas, partition: 'public', pageSize: 4096, onMissingCas: onMissing })
+    pf.writeFrom(0, bytes)
+    const pageRoot = casRef(pf.commit())
+    ops.push({
+      type: 'set',
+      key: utf8(path),
+      value: utf8(JSON.stringify({ kind: 'file', ino: ino++, path, mode: 0o644, version: 1, size: bytes.byteLength, pageRoot, pageSize: 4096, updatedAtMs: 100 })),
+    })
+  }
+  root = mutateProllyTreeSync(cas, root, ops, { partition: 'public', readPartition: 'public', onMissingCas: onMissing })
+  return { format: 'chronolog-vfs/v2', treeRoot: casRef(root) }
+}
+
+describe('wasi-proc-v3: demand-paged VFS, direct host imports, /pkg store, spawn, pure memo & jets', () => {
+  it('reads/writes /mnt lazily, calls direct crypto/compress/log_query/spawn host imports, and validates fine-grained reads', async () => {
+    clearPureWasiProcV3Memo()
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const childWasm = buildHelloWasm('hello-from-child-pkg')
+    const childRef = casRef(await cas.put(childWasm, [], 'public'))
+    const pkgTreeRef = (await putTreeDag(cas, { 'info.txt': utf8('immutable-pkg-data') }, 'public')).ref
+
+    const mainWasm = buildProcHostTestWasm({
+      readPath: '/mnt/hello.txt',
+      writePath: '/mnt/out.txt',
+      writeContent: 'written-from-wasm-v3',
+      queryTopic: 'meta',
+      queryJson: JSON.stringify({ key: 'version' }),
+      spawnJson: JSON.stringify({ package: 'child', args: ['child'] }),
+      hashInput: 'chronolog-native-v3',
+    })
+    const mainRef = casRef(await cas.put(mainWasm, [], 'public'))
+    const descRef = await putWasiProcV3Descriptor(cas, {
+      format: WASI_PROC_V3_DESCRIPTOR_FORMAT,
+      profile: WASI_PROC_V3_PROFILE,
+      program: mainRef,
+      packages: { child: childRef, data: pkgTreeRef },
+      queriesLog: true,
+      maxMemoryBytes: 4 * 1024 * 1024,
+      maxFuel: 10_000_000,
+    })
+    const desc = await readWasiProcV3Descriptor(cas, descRef)
+
+    const drive1 = await seedVfsTree(cas, { '/hello.txt': 'from-prolly-vfs', '/unrelated.txt': 'v1' })
+    let metaValue = 42
+    const queryTopic = async (topic: string, q: JsonValue) => ({ value: { topic, q, val: metaValue } as JsonValue })
+
+    const res = await executeWasiProcV3({
+      cas,
+      descriptor: desc,
+      inputs: { args: ['main'], timeMs: 1_700_000_000_000, intentId: '1'.repeat(64) },
+      context: { drive: drive1 },
+      partition: 'public',
+      queryTopic,
+    })
+
+    const out = res.output as unknown as WasiProcV3Output
+    expect(out.exitCode).toBe(0)
+    const lines = out.stdout.trim().split('\n')
+    expect(lines[0]).toBe('from-prolly-vfs')
+    expect(lines[1]).toBe(sha1Hex(utf8('chronolog-native-v3')))
+    expect(lines[2]).toBe('chronolog-native-v3')
+    expect(JSON.parse(lines[3]!)).toEqual({ ok: true, value: { topic: 'meta', q: { key: 'version' }, val: 42 } })
+    const spawned = JSON.parse(lines[4]!) as { ok: boolean; exitCode: number; stdoutBase64: string }
+    expect(spawned.ok).toBe(true)
+    expect(spawned.exitCode).toBe(0)
+    expect(Buffer.from(spawned.stdoutBase64, 'base64').toString('utf8')).toBe('hello-from-child-pkg')
+
+    // Staged VFS writes ready for atomic vfs.applyFrom
+    expect(out.commands).toEqual([
+      { command: 'writeFile', arguments: { path: '/out.txt', base64: Buffer.from('written-from-wasm-v3').toString('base64'), mode: 0o644 } },
+    ])
+    expect(res.reads.pure).toBe(false)
+    expect(Object.keys(res.reads.entries)).toContain('/hello.txt')
+    expect(res.reads.log).toHaveLength(1)
+
+    // Fine-grained readsHold: unrelated VFS file edit keeps claim VALID!
+    const driveUnrelatedEdit = await seedVfsTree(cas, { '/hello.txt': 'from-prolly-vfs', '/unrelated.txt': 'v2-changed' })
+    expect(await validateWasiProcV3Reads(cas, 'public', { drive: driveUnrelatedEdit }, res.reads as never, queryTopic)).toBe(true)
+
+    // Editing the actually-read file INVALIDATES the claim!
+    const driveReadEdit = await seedVfsTree(cas, { '/hello.txt': 'changed!', '/unrelated.txt': 'v2-changed' })
+    expect(await validateWasiProcV3Reads(cas, 'public', { drive: driveReadEdit }, res.reads as never, queryTopic)).toBe(false)
+
+    // Changing the queried log topic INVALIDATES the claim!
+    metaValue = 99
+    expect(await validateWasiProcV3Reads(cas, 'public', { drive: driveUnrelatedEdit }, res.reads as never, queryTopic)).toBe(false)
+  })
+
+  it('memoizes pure tool invocations globally across logs (Fix 2) and dispatches/quarantines jets', async () => {
+    clearPureWasiProcV3Memo()
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const wasm = buildHelloWasm('pure-result')
+    const progRef = casRef(await cas.put(wasm, [], 'public'))
+    const descRef = await putWasiProcV3Descriptor(cas, {
+      format: WASI_PROC_V3_DESCRIPTOR_FORMAT,
+      profile: WASI_PROC_V3_PROFILE,
+      program: progRef,
+      maxMemoryBytes: 2 * 1024 * 1024,
+      maxFuel: 1_000_000,
+    })
+    const desc = await readWasiProcV3Descriptor(cas, descRef)
+    const drvHash = 'a'.repeat(64)
+
+    const first = await executeWasiProcV3({
+      cas, descriptor: desc, inputs: { args: ['pure'], timeMs: 1, intentId: '2'.repeat(64) }, context: {}, partition: 'public', drvHash,
+    })
+    expect(first.reads.pure).toBe(true)
+    expect((first.output as unknown as WasiProcV3Output).stdout).toBe('pure-result')
+    expect(lookupPureWasiProcV3Memo(drvHash)).toBeDefined()
+
+    // JetRegistry with auditSampleRate: 1 catches a buggy jet, quarantines it, and returns canonical oracle
+    clearPureWasiProcV3Memo()
+    const divergences: unknown[] = []
+    const registry = new JetRegistry({ auditSampleRate: 1, onDivergence: d => divergences.push(d) })
+    registry.register<WasiProcV3JetInput, undefined, unknown>({
+      jetId: 'buggy-pure-jet',
+      version: '1.0.0',
+      programHash: progRef.replace(/^cas:sha256-/u, ''),
+      profileId: WASI_PROC_V3_PROFILE,
+      invoke() {
+        return {
+          value: { output: { exitCode: 0, stdout: 'WRONG-JET-OUTPUT', stderr: '', commands: [], writes: {}, usage: ZERO_USAGE }, reads: { entries: {}, dirs: {}, log: [], pure: true } },
+          usage: ZERO_USAGE,
+          maxCallDepth: 0,
+        }
+      },
+    })
+    const audited = await executeWasiProcV3({
+      cas, descriptor: desc, inputs: { args: ['pure'], timeMs: 1, intentId: '2'.repeat(64) }, context: {}, partition: 'public', jetRegistry: registry,
+    })
+    expect((audited.output as unknown as WasiProcV3Output).stdout).toBe('pure-result')
+    expect(divergences).toHaveLength(1)
+    expect(registry.isQuarantined('buggy-pure-jet')).toBe(true)
+  })
+})

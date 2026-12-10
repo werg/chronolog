@@ -62,6 +62,22 @@ const SAMPLE_BYTES = 4 * 1024
 const MAX_ENTROPY_BITS = 7
 const LEVEL = 6
 
+/** Deterministic RFC 1951 raw deflate (identical output bytes across Node, browsers, and Workers). */
+export function deflateRawDeterministic(plain: Uint8Array, level: 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 = 6): Uint8Array {
+  return deflateSync(plain, { level })
+}
+
+/** Bounded RFC 1951 raw inflate (uses native node:zlib when available, falling back to fflate). */
+export function inflateRawBounded(compressed: Uint8Array, maxBytes: number): Uint8Array {
+  if (nativeZlib !== null) {
+    const out = nativeZlib.inflateRawSync(compressed, { maxOutputLength: maxBytes })
+    return new Uint8Array(out.buffer, out.byteOffset, out.byteLength)
+  }
+  const out = inflateSync(compressed)
+  if (out.byteLength > maxBytes) throw new RangeError('INFLATE_MAX_BYTES_EXCEEDED')
+  return out
+}
+
 /** True when `bytes` is a `deflate-raw` framed body (not a plain canonical node). */
 export function isCompressedCasBody(bytes: Uint8Array): boolean {
   return bytes.byteLength >= HEADER_BYTES && bytes[0] === MAGIC[0] && bytes[1] === MAGIC[1] && bytes[2] === MAGIC[2] && bytes[3] === MAGIC[3]
