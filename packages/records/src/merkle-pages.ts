@@ -4,6 +4,8 @@ import { CasMissingNodeError } from './cas-map.js'
 
 export const MERKLE_PAGE_SIZE = 4096
 export const MERKLE_FANOUT = 64
+/** Interior nodes a page file keeps (2 KiB each): enough for every interior node of 256 MiB in 4 KiB pages. */
+const MAX_CACHED_INTERIOR_NODES = 2048
 export const ALLOWED_MERKLE_PAGE_SIZES = [4096, 16384, 65536] as const
 export type MerklePageSize = (typeof ALLOWED_MERKLE_PAGE_SIZES)[number]
 
@@ -199,6 +201,8 @@ export class MerklePageFile {
   #byteLength = 0
   #dirtyPages = new Map<number, Uint8Array | null>()
   #cleanPageCache = new Map<number, Uint8Array>()
+  /** Interior nodes read so far, by hash (immutable): a page read walks the tree without the store. */
+  #interiorCache = new Map<string, Uint8Array>()
   #mutated = false
 
   constructor(options: MerklePageFileOptions) {
@@ -285,6 +289,20 @@ export class MerklePageFile {
     this.#onMissingCas(hash, parent)
   }
 
+  /** An interior node's 64 child hashes, read once per file. Callers never mutate what this returns. */
+  #interior(hash: string, parent?: string): Uint8Array {
+    const cached = this.#interiorCache.get(hash)
+    if (cached !== undefined) return cached
+    const bytes = this.#getNode(hash, parent).bytes
+    if (bytes.byteLength !== INTERIOR_NODE_BYTES) throw new Error('MERKLE_PAGE_INTERIOR_CORRUPT')
+    if (this.#interiorCache.size >= MAX_CACHED_INTERIOR_NODES) {
+      const oldest = this.#interiorCache.keys().next().value
+      if (oldest !== undefined) this.#interiorCache.delete(oldest)
+    }
+    this.#interiorCache.set(hash, bytes)
+    return bytes
+  }
+
   #cacheCleanPage(pageIndex: number, page: Uint8Array): void {
     if (this.#maxCachedPages === 0) return
     if (this.#cleanPageCache.has(pageIndex)) {
@@ -311,11 +329,7 @@ export class MerklePageFile {
     while (depth > 0 && currentHash !== null) {
       const stride = MERKLE_FANOUT ** (depth - 1)
       const slot = Math.floor(pageIndex / stride) % MERKLE_FANOUT
-      const node = this.#getNode(currentHash, parentHash)
-      if (node.bytes.byteLength !== INTERIOR_NODE_BYTES) {
-        throw new Error('MERKLE_PAGE_INTERIOR_CORRUPT')
-      }
-      const slice = node.bytes.subarray(slot * HASH_BYTES, (slot + 1) * HASH_BYTES)
+      const slice = this.#interior(currentHash, parentHash).subarray(slot * HASH_BYTES, (slot + 1) * HASH_BYTES)
       const hex = bytesToHex(slice)
       parentHash = currentHash
       currentHash = hex === ZERO_HASH ? null : hex
@@ -561,11 +575,7 @@ export class MerklePageFile {
       if (existingHash === null) {
         buf = new Uint8Array(INTERIOR_NODE_BYTES)
       } else {
-        const existingNode = this.#getNode(existingHash)
-        if (existingNode.bytes.byteLength !== INTERIOR_NODE_BYTES) {
-          throw new Error('MERKLE_PAGE_INTERIOR_CORRUPT')
-        }
-        buf = existingNode.bytes.slice()
+        buf = this.#interior(existingHash).slice()
       }
 
       for (const [slot, subUpdates] of bySlot) {

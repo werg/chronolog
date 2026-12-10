@@ -60,6 +60,11 @@ export interface CasOptions {
   readonly prefix?: string
   /** Verified log identity for private-node access. Omit only for trusted host storage utilities. */
   readonly scope?: string
+  /**
+   * Entry bound of the in-memory read cache (default: one entry per KiB of `maxCacheBytes`). The
+   * byte bound is the real limit; this one only caps per-entry overhead, so small nodes (a machine's
+   * 4 KiB RAM pages) get the same room as large ones.
+   */
   readonly maxCacheEntries?: number
   /** Byte bound of the in-memory read cache (encoded plus decoded bytes; default 64 MiB). */
   readonly maxCacheBytes?: number
@@ -298,8 +303,8 @@ export class ContentAddressedStore {
     this.#scope = options.scope ?? null
     if (this.#scope !== null) assertHashHex(this.#scope)
     this.retention = new CasRetention(this.#store, { casPrefix: this.#prefix })
-    this.#maxCacheEntries = options.maxCacheEntries ?? 4096
     this.#maxCacheBytes = options.maxCacheBytes ?? DEFAULT_CAS_CACHE_BYTES
+    this.#maxCacheEntries = options.maxCacheEntries ?? Math.max(4096, Math.floor(this.#maxCacheBytes / 1024))
     this.#maxChunkBytes = options.maxChunkBytes ?? DEFAULT_CAS_MAX_CHUNK_BYTES
     this.#compression = options.compression ?? 'deflate-raw'
   }
