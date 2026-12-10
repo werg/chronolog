@@ -12,7 +12,7 @@ import { LogBuiltinHints } from './log-builtin-hints.js'
 import { captureLogDeriveOptions } from './log-derive-options.js'
 import { ContentAddressedStore, MemoryBytesStore, type BytesStore } from '@chronolog/records'
 import type { CommandOutcomeRecord, FactAssumption, FoldInterruption, JetRegistry } from '@chronolog/kernel'
-import { COMMAND_ID_RE, computeIntentId } from '@chronolog/kernel'
+import { COMMAND_ID_RE, computeIntentId, getDefaultJetRegistry } from '@chronolog/kernel'
 import { bytesToHex, hexToBytes, utf8 } from '@chronolog/canonical'
 import { importSigningPrivateKey, LOG_CAPABILITIES } from '@chronolog/protocol'
 import { decryptEpochPayload, encryptEpochPayload } from '@chronolog/crypto'
@@ -519,8 +519,8 @@ export interface OpenLogApplicationOptions {
    * loads heavy builtins through the runtime it was made with (`new QuickJsSandbox({ builtins })`).
    */
   readonly sandbox?: ReducerSandbox
-  /** Optional local accelerator registry (`JetRegistry`) passed to the sandbox when no custom `sandbox` is supplied. */
-  readonly jetRegistry?: JetRegistry
+  /** Optional local accelerator registry (`JetRegistry`) passed to the sandbox when no custom `sandbox` is supplied. Pass `null` to opt out of any process-wide default registry. */
+  readonly jetRegistry?: JetRegistry | null
   /** When true, bypass all registered jets and execute canonical WebAssembly modules directly. */
   readonly auditMode?: boolean
   /**
@@ -823,9 +823,10 @@ export class LogApplicationSession {
     ])
     const builtins = options.builtins ?? (options.sandbox as { readonly builtins?: BuiltinRuntime } | undefined)?.builtins ??
       createBuiltinRuntime({ providers: [sqliteProvider(), machineProvider()] })
+    const resolvedJetRegistry = options.jetRegistry === null ? undefined : (options.jetRegistry ?? getDefaultJetRegistry() ?? undefined)
     const sandbox = options.sandbox ?? new QuickJsSandbox({
       builtins,
-      ...(options.jetRegistry !== undefined ? { jetRegistry: options.jetRegistry } : {}),
+      ...(resolvedJetRegistry !== undefined ? { jetRegistry: resolvedJetRegistry } : {}),
       ...(options.auditMode !== undefined ? { auditMode: options.auditMode } : {}),
     })
     let hints: LogBuiltinHints | null = null
@@ -863,9 +864,11 @@ export class LogApplicationSession {
 
   /** Diagnostics for any `JetRegistry` attached to this session (`null` when no jets are registered). */
   jetDiagnostics(): { readonly auditMode: boolean; readonly registry: ReturnType<JetRegistry['diagnostics']> | null } {
+    const sb = this.#sandbox as { readonly jetRegistry?: JetRegistry }
+    const registry = sb.jetRegistry ?? (this.#openOptions.jetRegistry === null ? undefined : (this.#openOptions.jetRegistry ?? undefined))
     return {
       auditMode: this.#openOptions.auditMode === true,
-      registry: this.#openOptions.jetRegistry?.diagnostics() ?? null,
+      registry: registry?.diagnostics() ?? null,
     }
   }
 

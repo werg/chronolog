@@ -1,6 +1,7 @@
 import binaryen from 'binaryen'
 import { describe, expect, it } from 'vitest'
 import { utf8 } from '@chronolog/canonical'
+import { ZERO_USAGE } from '@chronolog/kernel'
 import {
   clearPureWasiProcV3Memo,
   putWasiProcV3Descriptor,
@@ -9,7 +10,16 @@ import {
   WASI_PROC_V3_DESCRIPTOR_FORMAT,
   WASI_PROC_V3_PROFILE,
 } from '@chronolog/materializer'
-import { admitPrincipal, createLog, createLogIdentity, LogApplicationSession, LogService } from '@chronolog/peer-session'
+import {
+  admitPrincipal,
+  createLog,
+  createLogIdentity,
+  JetRegistry,
+  LogApplicationSession,
+  LogService,
+  setDefaultJetRegistry,
+} from '@chronolog/peer-session'
+import { connectLogApplication, serveLogApplication } from '@chronolog/peer-session/log-service'
 import { casRef, MemoryBytesStore } from '@chronolog/records'
 import { compileWasmContinuationPrototype } from '../../../tools/prototypes/compile-wasm-continuation.js'
 
@@ -549,4 +559,56 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
     expect(done.exitCode).toBe(0)
     expect(done.stdout).toBe('part1:part2')
   }, 30_000)
+
+  it('auto-attaches process-wide default JetRegistry and proxies jetDiagnostics over LogOwnerPort', async context => {
+    const defaultReg = new JetRegistry({ auditSampleRate: 0.25 })
+    defaultReg.register({
+      jetId: 'test-native-jet',
+      version: '1.0.0',
+      programHash: 'a'.repeat(64),
+      invoke: () => ({ value: null, usage: ZERO_USAGE, maxCallDepth: 0 }),
+    })
+    setDefaultJetRegistry(defaultReg)
+    context.onTestFinished(() => setDefaultJetRegistry(null))
+
+    const identity = createLogIdentity({ accountId: 'jet-user' })
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const genesis = await createLog(host, {
+      creator: identity,
+      domains: [{ domain: 'os', label: 'public', isDefaultDomain: true, topics: ['vfs'], order: 'arrival' }],
+    })
+    const app = await LogApplicationSession.open({
+      genesis,
+      identity,
+      host,
+      store: new MemoryBytesStore(),
+      syncIntervalMs: 0,
+    })
+    context.onTestFinished(() => app.close())
+
+    const direct = app.jetDiagnostics()
+    expect(direct.auditMode).toBe(false)
+    expect(direct.registry?.auditSampleRate).toBe(0.25)
+    expect(direct.registry?.registered.map(j => j.jetId)).toEqual(['test-native-jet'])
+
+    const ch = new MessageChannel()
+    const stop = serveLogApplication(app, ch.port1, { access: 'read' })
+    context.onTestFinished(() => { stop(); ch.port1.close(); ch.port2.close() })
+    const remote = await connectLogApplication(ch.port2)
+    context.onTestFinished(() => remote.close())
+    const proxied = await remote.jetDiagnostics()
+    expect(proxied).toEqual(direct)
+
+    // Explicit `jetRegistry: null` opts out of the process-wide default
+    const optOut = await LogApplicationSession.open({
+      genesis,
+      identity,
+      host,
+      store: new MemoryBytesStore(),
+      syncIntervalMs: 0,
+      jetRegistry: null,
+    })
+    context.onTestFinished(() => optOut.close())
+    expect(optOut.jetDiagnostics()).toEqual({ auditMode: false, registry: null })
+  })
 })

@@ -113,6 +113,7 @@ const READ_METHODS = new Set([
   'releases', 'routes', 'history', 'exportHistory', 'simulate',
   'sqlBranch.open', 'sqlBranch.exec', 'sqlBranch.query', 'sqlBranch.diff', 'sqlBranch.toProposal', 'sqlBranch.close',
   'branch.open', 'branch.submit', 'branch.query', 'branch.topicState', 'branch.simulate', 'branch.rebase', 'branch.close',
+  'jetDiagnostics',
 ])
 const WRITE_METHODS = new Set([...READ_METHODS, 'submit', 'operation.retry', 'content.put', 'content.pin', 'content.unpin', 'setOnline', 'join', 'setDisplayName', 'sqlBranch.merge', 'branch.join', 'branch.publish'])
 
@@ -203,6 +204,7 @@ export function serveLogApplication(
       }
     },
     query: (topic: string, input: unknown) => session.query(topic, input),
+    jetDiagnostics: () => session.jetDiagnostics(),
     'readView.open': async () => {
       const view = await session.readView()
       const id = nextViewId++
@@ -505,6 +507,8 @@ export interface RemoteLogApplication {
     call<T = unknown>(name: string, args?: readonly unknown[]): Promise<T>
     subscribe(listener: (message: unknown) => void): () => void
   }
+  /** Diagnostics for any `JetRegistry` attached to the owner's session. */
+  jetDiagnostics(): Promise<ReturnType<LogApplicationSession['jetDiagnostics']>>
   readonly status: LogApplicationStatus
   onStatus(listener: (status: LogApplicationStatus) => void): () => void
   sync(): Promise<void>
@@ -700,6 +704,7 @@ export async function connectLogApplication(port: LogOwnerPort, options: { reado
       return lastOps[name] ?? null
     },
     query,
+    jetDiagnostics: () => call<ReturnType<LogApplicationSession['jetDiagnostics']>>('jetDiagnostics'),
     async readView() {
       const opened = await call<{
         readonly id: number

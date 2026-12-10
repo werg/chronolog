@@ -434,3 +434,18 @@ export class JetRegistry {
     }
   }
 }
+
+let defaultJetRegistry: JetRegistry | null = null
+
+/**
+ * Configure (or clear with `null`) the process-wide default `JetRegistry` automatically attached
+ * to sessions opened without an explicit `jetRegistry` option.
+ */
+export function setDefaultJetRegistry(registry: JetRegistry | null): void {
+  defaultJetRegistry = registry
+}
+
+/** Return the process-wide default `JetRegistry`, or `null` when none is configured. */
+export function getDefaultJetRegistry(): JetRegistry | null {
+  return defaultJetRegistry
+}

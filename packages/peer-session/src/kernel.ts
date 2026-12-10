@@ -269,4 +269,20 @@ export { createSequenceProofVerifier, sequenceSnapshotCommitment, createSequence
 export type { SequenceScalar, SequenceExpression, SequenceProgram, SequenceProof, SequenceProofBundle, SequenceProofLimits, SequenceAuthentication, SequenceProjection, SequenceRequirement } from '@chronolog/materializer'
 export { FuelMeter, FuelExhaustedError } from '@chronolog/materializer'
 
+export {
+  detectHostJetAbi,
+  getDefaultJetRegistry,
+  JET_MANIFEST_FORMAT,
+  JetRegistry,
+  parseJetManifest,
+  setDefaultJetRegistry,
+  type ChronologJet,
+  type JetAbi,
+  type JetDivergenceRecord,
+  type JetManifest,
+  type JetOutcome,
+  type JetRegistryDiagnostics,
+  type JetRegistryOptions,
+  type QuarantinedJetInfo,
+} from '@chronolog/materializer'
 export { contentResourceHashes } from '@chronolog/records'
