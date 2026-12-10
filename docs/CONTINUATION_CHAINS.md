@@ -79,6 +79,46 @@ table discards this set along with its answer cache. Resume from an accepted
 seed and verify the bounded remaining tail with the new table. A supplied
 step root without that local execution cannot start a new chain.
 
+### Resuming a signed command after a checkpoint
+
+A page-log checkpoint can fall between two signed commands. A fresh reader
+starts with the settled topic state, but its table has never executed the
+predecessor that the next command names. If the application retains short
+continuation tails, opt in to rebuilding those missing steps locally.
+
+```ts
+const app = await LogApplicationSession.open({
+  genesis, host, identity, store, cas,
+  derive: {
+    policy: { mode: 'execute' }, continuationRunners,
+    maxContinuationReplaySteps: 8,
+  },
+})
+```
+
+The same option is available on `DerivationTable` and under `modules.derive`
+on `LogSession`. It defaults to zero. A positive limit allows up to 255
+missing predecessors per request, leaving room for the requested step in
+the 256-transition budget. The reader follows the predecessor links back
+to a seed or a step this table already executed. It checks the definition,
+sequence, runnable status and tail length before any guest runs. The adapter
+must authenticate the seed as usual. The reader then executes each missing
+step in order, checking its full CAS reference before using it. Only the
+requested step enters the new fact's answer and attestation flow.
+
+Overlapping requests for the same step on one table share the in-flight
+execution. A host fault interrupts every waiter. A later retry reuses any
+independently verified prefix and resumes at the first missing edge. Distinct
+tables still verify independently.
+
+An overlong tail interrupts the fold with `CONTINUATION_TAIL_LIMIT`. A
+zero limit keeps the usual `CONTINUATION_PREDECESSOR_UNVERIFIED` refusal.
+An application with longer runs should provide a closer authorized execution
+seed. This recovery never asks for earlier signed facts, changes which log
+checkpoints are trusted, or treats checkpoint contents as guest execution.
+
+### Execution policy
+
 Signed claims carry `wasm-continuation-v1` and identify the output of a run.
 In both `execute` and `trust` mode this profile always executes locally.
 Missing adapters and `claims-only` sessions interrupt at the fact with
@@ -236,7 +276,10 @@ The unit and generated tests exercise the real QuickJS/CAS/derivation path:
   computations fairly without authoring facts.
 - Two signed application commands execute a finite Wasm program with the same
   inputs, results and claim roots as independent chain execution. A fresh reader
-  in trust mode executes both steps. Missing consent, claims-only mode,
+  in trust mode executes both steps. A reader starting from a checkpoint between
+  them rebuilds the missing edge on boot and reopen. Generated tails test
+  bounded recovery, reuse of an executed prefix and forged interior records.
+  Missing consent, claims-only mode,
   private bindings and ungranted descriptors cannot dispatch it.
 
 The shared cross-host determinism workload also opens an authorized seed at

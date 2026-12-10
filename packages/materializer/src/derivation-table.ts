@@ -5,7 +5,8 @@ import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import { casRef, contentResourceHashes, type CasPartition, type ContentAddressedStore } from '@chronolog/records'
 import { CONTINUATION_PROFILE, readContinuationDescriptor, type ContinuationDescriptor,
   type ContinuationRunner, type ContinuationRunners } from './continuation-descriptor.js'
-import { checkedContinuationOutput, continuationStepNode, prepareContinuation, type ContinuationOutput } from './continuation-chain.js'
+import { checkedContinuationOutput, continuationStepNode, MAX_CONTINUATION_STEPS_PER_CALL,
+  prepareContinuation, type ContinuationOutput } from './continuation-chain.js'
 import { deriveKeys, deriveRecord, type DeriveHost, type DeriveKeys, type DeriveRequest, type DeriveRefusal } from './derive-bridge.js'
 import { MACHINE_PROFILE, readMachineDescriptor, type MachineDescriptor } from './machine-derivation.js'
 import { readWasiProcessDescriptor, WASI_PROCESS_PROFILE, type WasiProcessDescriptor } from './wasi-process-derivation.js'
@@ -106,6 +107,8 @@ export interface DerivationTableOptions {
   readonly linuxStepRunners?: WasmLinuxStepRunners
   /** Explicit local consent, by exact descriptor reference, in addition to the binding grant. */
   readonly continuationRunners?: ContinuationRunners
+  /** Reexecute up to this many missing predecessors per continuation request after restart (0–255, default 0). */
+  readonly maxContinuationReplaySteps?: number
   /** The claims this replica has seen for a derivation (see `DerivationClaimIndex`). */
   readonly claims?: (drvHash: string) => readonly DerivationClaim[]
   readonly partition?: CasPartition
@@ -153,6 +156,7 @@ export class DerivationTable implements DeriveHost {
   #wasiProcessRunner: ReturnType<typeof createWasiProcessDescriptorRunner> | undefined
   readonly #answers = new Map<string, DerivationAnswer>()
   readonly #continuationRunners = new Map<string, ContinuationRunner>()
+  readonly #pendingContinuations = new Map<string, Promise<void>>()
   readonly #executedSteps = new Set<string>()
 
   constructor(options: DerivationTableOptions) {
@@ -164,6 +168,10 @@ export class DerivationTable implements DeriveHost {
     const policy = options.policy.mode === 'execute' ? { mode: 'execute' as const } :
       { ...options.policy, trustedSigners: new Set(options.policy.trustedSigners) }
     const { continuationRunners, ...rest } = options
+    const limit = rest.maxContinuationReplaySteps
+    if (limit !== undefined && (!Number.isSafeInteger(limit) || limit < 0 || limit >= MAX_CONTINUATION_STEPS_PER_CALL)) {
+      throw new Error('CONTINUATION_REPLAY_BUDGET_INVALID')
+    }
     if (continuationRunners !== undefined) {
       for (const key of Reflect.ownKeys(continuationRunners)) {
         const slot = Object.getOwnPropertyDescriptor(continuationRunners, key)
@@ -266,6 +274,14 @@ export class DerivationTable implements DeriveHost {
       if (policy.mode === 'claims-only') throw new FoldInterruptedError({
         reason: 'host-fault', detail: `CONTINUATION_EXECUTION_REQUIRED:${keys.drvHash}`,
       })
+      // Concurrent folds may request the same expensive recovery. Share only
+      // within this table's consent and exact cut; a failed attempt is retryable.
+      const pending = this.#pendingContinuations.get(keys.execKey)
+      if (pending !== undefined) return pending
+      const execution = this.#executed(d, request, keys).then(answer => this.#learn(answer))
+      this.#pendingContinuations.set(keys.execKey, execution)
+      try { await execution } finally { this.#pendingContinuations.delete(keys.execKey) }
+      return
     } else if (d.profile !== WASM_LINUX_STEP_PROFILE && policy.mode !== 'execute') {
       const taken = await this.#fromClaims(d, request, keys, policy)
       if (taken !== null && taken !== 'disputed') {
@@ -282,8 +298,9 @@ export class DerivationTable implements DeriveHost {
     this.#learn(await this.#executed(d, request, keys))
   }
 
-  async #executed(d: DerivationDescriptor, request: DeriveRequest, keys: DeriveKeys): Promise<DerivationAnswer> {
-    const run = await this.#execute(d, request)
+  async #executed(d: DerivationDescriptor, request: DeriveRequest, keys: DeriveKeys,
+    maxReplaySteps = this.#options.maxContinuationReplaySteps ?? 0): Promise<DerivationAnswer> {
+    const run = await this.#execute(d, request, maxReplaySteps)
     const partition = this.#options.partition ?? 'public'
     // Each node links the content it names (machine checkpoints, drive pages): a claim declares the
     // two roots, so whoever settles it holds, and every replica can fetch, all that its output names
@@ -496,7 +513,7 @@ export class DerivationTable implements DeriveHost {
    * the guest is an output too (it fails for everyone); it read nothing anyone can rely on, so its
    * read set is the whole context.
    */
-  async #execute(d: DerivationDescriptor, request: DeriveRequest): Promise<{ output: JsonValue; reads: JsonValue }> {
+  async #execute(d: DerivationDescriptor, request: DeriveRequest, maxReplaySteps: number): Promise<{ output: JsonValue; reads: JsonValue }> {
     if (d.profile === WASM_LINUX_STEP_PROFILE) {
       const output = await runWasmLinuxStep(this.cas, d, request, this.#linuxStepRunners[request.fn]!)
       return { output, reads: { context: request.context } }
@@ -507,7 +524,14 @@ export class DerivationTable implements DeriveHost {
         reason: 'host-fault', detail: `CONTINUATION_RUNNER_UNAVAILABLE:${request.fn}`,
       })
       const cas = this.#options.cas
-      const prepared = await prepareContinuation(cas, request, this.#options.logId, this.#executedSteps)
+      const prepared = await prepareContinuation(cas, request, this.#options.logId, this.#executedSteps, maxReplaySteps)
+      for (const edge of prepared.replay) {
+        // Every edge goes through the same adapter and durable step write. No nested
+        // replay, signed claims, or publication of old steps as work of the new fact.
+        const verified = await this.#executed(d, edge.request, this.#keys(edge.request, d), 0)
+        if (verified.continuationStepRef !== edge.ref) throw new Error('CONTINUATION_CANDIDATE_MISMATCH')
+        this.#executedSteps.add(edge.ref)
+      }
       const output = await checkedContinuationOutput(cas, await runner(cas, d, prepared.inputs), prepared)
       return { output, reads: { context: null } }
     }

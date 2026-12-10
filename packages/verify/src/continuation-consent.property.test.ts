@@ -1,5 +1,7 @@
 import fc from 'fast-check'
 import { describe, expect, it } from 'vitest'
+import type { JsonValue } from '@chronolog/protocol'
+import { parseCasRef } from '@chronolog/records'
 import { CONTINUATION_PROFILE, continuationRequest, type ContinuationFrontier, type ContinuationOutput, type DerivationClaim } from '@chronolog/materializer'
 import { pinnedFixture } from '../../materializer/src/pinned-continuation-fixture.js'
 
@@ -22,6 +24,51 @@ describe('Layer 3 continuation execution consent', () => {
       expect(await reader.verifyCandidate(frontier.ref, length)).toEqual(frontier)
       expect(e.executed).toHaveLength(2 * length)
     }), { numRuns: 16 })
+  })
+
+  it('bounds restart work by the missing suffix and verifies each edge before the next dispatch', async () => {
+    await fc.assert(fc.asyncProperty(fc.integer({ min: 0, max: 4 }), fc.integer({ min: 2, max: 6 }),
+      async (warm, missing) => {
+        const e = await pinnedFixture(), chain = await e.open()
+        const length = warm + missing
+        await chain.advance({ target: length, maxTransitions: length })
+        const next = continuationRequest(e.definition, chain.frontier)
+        const before = e.executed.length
+        const limited = e.table({ maxContinuationReplaySteps: length - 1 })
+        await expect(limited.resolve(next)).rejects.toThrow('CONTINUATION_TAIL_LIMIT')
+        expect(e.executed).toHaveLength(before)
+
+        const learned: string[] = []
+        const reader = e.table({ maxContinuationReplaySteps: missing, onAnswer: a => learned.push(a.outputRoot) })
+        if (warm > 0) await (await e.open(reader)).advance({ target: warm, maxTransitions: warm })
+        learned.length = 0
+        const at = e.executed.length
+        const answer = await reader.verifyRequest(next)
+        expect(e.executed).toHaveLength(at + missing + 1)
+        expect(e.executed.slice(at)).toEqual([...e.executed.slice(warm, length), next.inputs])
+        expect(learned).toEqual([answer!.outputRoot])
+        await chain.advance({ target: length + 1, maxTransitions: 1 })
+        expect(answer!.continuationStepRef).toBe(chain.frontier.ref)
+      }), { numRuns: 16 })
+  })
+
+  it('stops at a forged interior even when its surrounding states and requests look correct', async () => {
+    await fc.assert(fc.asyncProperty(fc.integer({ min: 1, max: 5 }), async corruptAt => {
+      const e = await pinnedFixture(), chain = await e.open()
+      let ref = e.seedRef
+      for (let i = 1; i <= 6; i++) {
+        await chain.advance({ target: i, maxTransitions: 1 })
+        const node = await e.cas.get(parseCasRef(chain.frontier.ref), 'public')
+        const step = JSON.parse(new TextDecoder().decode(node!.bytes)) as Record<string, JsonValue>
+        ref = await e.put({ ...step, predecessor: ref, ...(i === corruptAt ? { readsRef: e.fn } : {}) })
+      }
+      const reader = e.table({ maxContinuationReplaySteps: 6 })
+      const next = continuationRequest(e.definition, { ...chain.frontier, ref })
+      const before = e.executed.length
+      await expect(reader.resolve(next)).rejects.toThrow('CONTINUATION_CANDIDATE_MISMATCH')
+      expect(e.executed).toHaveLength(before + corruptAt)
+      expect(reader.known(next)).toBeUndefined()
+    }), { numRuns: 10 })
   })
 
   it('cannot promote an honest, forged, equivocal or cross-profile claim without independent execution', async () => {

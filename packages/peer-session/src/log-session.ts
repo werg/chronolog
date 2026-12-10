@@ -6175,6 +6175,8 @@ export interface LogSessionOptions {
       readonly linuxStepRunners?: WasmLinuxStepRunners
       /** Locally installed implementations keyed by exact public continuation descriptor. */
       readonly continuationRunners?: NonNullable<DerivationTableOptions['continuationRunners']>
+      /** Locally reexecute at most this many missing continuation predecessors per request (0–255, default 0). */
+      readonly maxContinuationReplaySteps?: number
       /**
        * Attest what this device runs for others: every derivation it executes while folding (a
        * command whose claim was stale, missing or untrusted here) is signed into an execution claim
@@ -6569,6 +6571,7 @@ export class LogSession {
           allowed: new Set(descriptors),
           policy: derive?.policy ?? { mode: 'execute' },
           ...(derive?.continuationRunners === undefined ? {} : { continuationRunners: derive.continuationRunners }),
+          ...(derive?.maxContinuationReplaySteps === undefined ? {} : { maxContinuationReplaySteps: derive.maxContinuationReplaySteps }),
           ...(derive?.linuxStepRunners === undefined ? {} : { linuxStepRunners: derive.linuxStepRunners }),
           claims: drvHash => claims.claims(drvHash),
           logId: this.logId,

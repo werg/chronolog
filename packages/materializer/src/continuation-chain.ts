@@ -219,7 +219,13 @@ export function continuationRequest(definition: ContinuationDefinition, predeces
  */
 export async function prepareContinuation(
   cas: ContentAddressedStore, request: DeriveRequest, logId: string | null | undefined, executedSteps: ReadonlySet<string>,
-): Promise<{ readonly definition: string; readonly predecessor: ContinuationFrontier; readonly inputs: JsonValue }> {
+  maxReplaySteps = 0,
+): Promise<{
+  readonly definition: string
+  readonly predecessor: ContinuationFrontier
+  readonly inputs: JsonValue
+  readonly replay: readonly { readonly ref: string; readonly request: DeriveRequest }[]
+}> {
   if (request.context !== null) invalid('CONTEXT')
   const v = record(request.inputs, ['format', 'definition', 'revision', 'inputs', 'incarnation', 'predecessor', 'stateRef',
     'sequence', 'workFrom', 'workTo', 'logicalTimeNanoseconds'])
@@ -229,13 +235,26 @@ export async function prepareContinuation(
   if (d.fn !== request.fn || (logId != null && d.logId !== logId)) invalid('REQUEST_BINDING')
   const parent = await read(cas, predecessorRef) as ContinuationSeed | ContinuationStep
   if (parent.definition !== definition) invalid('PREDECESSOR_BINDING')
-  if (parent.format === CONTINUATION_STEP_FORMAT && !executedSteps.has(predecessorRef)) invalid('PREDECESSOR_UNVERIFIED')
   const predecessor = { ref: predecessorRef, sequence: parent.sequence, status: parent.status, stateRef: parent.stateRef }
   const expected = continuationRequest(d, predecessor)
   if (canonicalJson(expected.inputs) !== canonicalJson(request.inputs)) invalid('REQUEST_BINDING')
+  // A checkpoint restores the application state, not this table's execution history.
+  // Bound the entire missing tail and check its shape before starting any guest.
+  const replay: { ref: string; request: DeriveRequest }[] = []
+  let cursor = predecessorRef, step = parent
+  while (step.format === CONTINUATION_STEP_FORMAT && !executedSteps.has(cursor)) {
+    if (maxReplaySteps === 0) invalid('PREDECESSOR_UNVERIFIED')
+    if (replay.length >= maxReplaySteps) invalid('TAIL_LIMIT')
+    const prev = await read(cas, step.predecessor) as ContinuationSeed | ContinuationStep
+    if (prev.definition !== definition || prev.sequence + 1 !== step.sequence) invalid('PREDECESSOR_BINDING')
+    replay.push({ ref: cursor, request: continuationRequest(d, { ref: step.predecessor, sequence: prev.sequence,
+      status: prev.status, stateRef: prev.stateRef }) })
+    cursor = step.predecessor
+    step = prev
+  }
   await requirePublicNodes(cas, [d.revision, ...d.inputs.map(i => i.ref), parent.stateRef,
     ...(parent.format === CONTINUATION_SEED_FORMAT ? [parent.authorityRef] : [])])
-  return { definition, predecessor, inputs: Object.freeze(expected.inputs) }
+  return { definition, predecessor, inputs: Object.freeze(expected.inputs), replay: replay.reverse() }
 }
 
 /** The pinned implementation returns an exact bound answer with locally available public roots. */

@@ -152,4 +152,50 @@ describe('pinned public continuation descriptors', () => {
     expect(e.executed).toHaveLength(6)
     expect((await table.verifyRequest(next))?.output).toMatchObject({ sequence: 4, stateRef: await e.put(4) })
   })
+
+  it('requires explicit bounded replay consent and adapter admission of the original seed', async () => {
+    const e = await pinnedFixture()
+    for (const limit of [-1, 0.5, NaN, Infinity, 256]) {
+      expect(() => e.table({ maxContinuationReplaySteps: limit })).toThrow('CONTINUATION_REPLAY_BUDGET_INVALID')
+    }
+    const producer = await e.open()
+    await producer.advance({ target: 1, maxTransitions: 1 })
+    const next = continuationRequest(e.definition, producer.frontier)
+    const flags = { maxContinuationReplaySteps: 255 }
+    await expect(e.table({ ...flags, continuationRunners: {} }).resolve(next)).rejects.toThrow('CONTINUATION_RUNNER_UNAVAILABLE')
+    await expect(e.table({ ...flags, policy: { mode: 'claims-only', threshold: 1, trustedSigners: new Set() } })
+      .resolve(next)).rejects.toThrow('CONTINUATION_EXECUTION_REQUIRED')
+    const seed = await putContinuationSeed(e.cas, { ...e.seed, authorityRef: await e.put('unapproved') })
+    const node = await e.cas.get(parseCasRef(producer.frontier.ref), 'public')
+    const step = JSON.parse(new TextDecoder().decode(node!.bytes)) as Record<string, JsonValue>
+    const ref = await e.put({ ...step, predecessor: seed })
+    const forged = continuationRequest(e.definition, { ...producer.frontier, ref })
+    await expect(e.table(flags).resolve(forged)).rejects.toThrow('FIXTURE_UNAUTHORIZED')
+    expect(e.executed).toEqual([e.request.inputs])
+  })
+
+  it('shares overlapping exact retries and publishes only the requested answer after a failed recovery', async () => {
+    const e = await pinnedFixture(), producer = await e.open()
+    await producer.advance({ target: 2, maxTransitions: 2 })
+    const next = continuationRequest(e.definition, producer.frontier)
+    const fault = new Error('REPLAY_UNAVAILABLE')
+    const onAnswer = vi.fn(), onUse = vi.fn()
+    const runner = vi.fn(e.runner).mockImplementationOnce(e.runner).mockRejectedValueOnce(fault)
+    const reader = e.table({ continuationRunners: { [e.fn]: runner }, maxContinuationReplaySteps: 2, onAnswer, onUse })
+    const concurrent = () => Array.from({ length: 8 }, () => reader.verifyRequest(structuredClone(next)))
+    expect(await Promise.allSettled(concurrent())).toEqual(Array(8).fill({ status: 'rejected', reason: fault }))
+    expect(runner).toHaveBeenCalledTimes(2)
+    expect(onAnswer).not.toHaveBeenCalled()
+    expect(reader.known(next)).toBeUndefined()
+    // The independently checked first edge survives. Recover the second edge once and then run the requested step.
+    const answers = await Promise.all(concurrent())
+    expect(answers.every(a => a === reader.known(next))).toBe(true)
+    expect(runner.mock.calls.map(call => (call[2] as { sequence: number }).sequence)).toEqual([1, 2, 2, 3])
+    expect(onAnswer).toHaveBeenCalledOnce()
+    expect(onAnswer).toHaveBeenCalledWith(reader.known(next))
+    expect(onUse).not.toHaveBeenCalled()
+    reader.answer(next, 'current-fact')
+    expect(onUse).toHaveBeenCalledOnce()
+    expect(onUse).toHaveBeenCalledWith(reader.known(next), 'current-fact')
+  })
 })

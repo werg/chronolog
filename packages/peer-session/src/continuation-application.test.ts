@@ -65,6 +65,8 @@ describe('a signed reducer command with a locally installed continuation adapter
       expect(trusting.session.interruptedFolds.size).toBe(0)
       expect(await trusting.query('counter', null)).toEqual(first)
       expect(execute).toHaveBeenCalledOnce()
+      const [checkpoint] = await writer.publishCheckpoint('public')
+      expect(checkpoint).toBeDefined()
       const next = continuationRequest(e.definition, chain.frontier)
       const secondOp = await writer.submit({ operationId: 'tick-2', attest: true, updates: [
         { topic: 'counter', command: 'advance', input: { inputs: next.inputs } },
@@ -85,6 +87,23 @@ describe('a signed reducer command with a locally installed continuation adapter
       expect(cold.session.interruptedFolds.size).toBe(0)
       expect(await cold.query('counter', null)).toEqual(second)
       expect(coldRunner.mock.calls.map(call => call[2])).toEqual([e.request.inputs, next.inputs])
+      // A checkpoint replaces the domain history, never local execution consent.
+      // Rebuild exactly the missing step from the accepted seed on boot and reopen.
+      const identity = createLogIdentity(), store = new MemoryBytesStore()
+      for (const reopen of [false, true]) {
+        const resume = vi.fn(e.runner)
+        const derive = { policy: trusted, continuationRunners: { [e.fn]: resume }, maxContinuationReplaySteps: 1 }
+        const opening = LogApplicationSession.open({ genesis, host, identity, store, syncIntervalMs: 0, derive })
+        derive.maxContinuationReplaySteps = 0
+        const resumed = await opening
+        try {
+          if (!reopen) await resumed.sync()
+          expect(resumed.session.checkpointBaseOf('public')?.height).toBe(checkpoint!.height)
+          expect([...resumed.session.interruptedFolds]).toEqual([])
+          expect(await resumed.query('counter', null)).toEqual(second)
+          expect(resume.mock.calls.map(call => call[2])).toEqual([e.request.inputs, next.inputs])
+        } finally { await resumed.close() }
+      }
       expect(execute.mock.calls[0]![0]).toBe(trusting.cas)
       expect(execute.mock.calls[0]![2]).toEqual(e.request.inputs)
       for (const [app, code] of [
