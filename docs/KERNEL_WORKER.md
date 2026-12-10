@@ -123,7 +123,9 @@ log through the in-process and the worker host and compares state roots and dige
   once they are durable (and hands back the materialization promise). The peer link receipts and
   finishes rounds on ingestion; the HTTP sync link ends a round on ingestion too, and
   `synchronize()` then waits for the materialization and its `casWant` follow-ups outside the
-  coalesced round, so local writes keep reaching the host meanwhile.
+  coalesced round, so local writes keep reaching the host meanwhile. It waits for the
+  materialization of every fact the link has merged, including what an earlier, background or
+  failed round merged, so `revision()` reflects all of them when it resolves.
 - **Persistence and GC** stay on the session thread under the serial lane, as before.
 
 ## Runtimes
