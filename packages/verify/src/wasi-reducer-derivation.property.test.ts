@@ -17,6 +17,23 @@ const sandbox = { invoke: async (): Promise<never> => { throw new Error('not a m
 const ascii = fc.array(fc.integer({ min: 32, max: 126 }), { maxLength: 20 }).map(bytes => String.fromCharCode(...bytes))
 
 describe('Layer 3 — reducer WASI derivations', () => {
+  it('reproduces refusals for unknown process functions on an independent executor', async () => {
+    await fc.assert(fc.asyncProperty(ascii, async suffix => {
+      const store = new MemoryBytesStore(), cas = new ContentAddressedStore({ store })
+      const wasm = await putBlobDag(cas, buildWasiImportCallWasm(`unknown_${suffix}`, []), 'public')
+      const fn = await putWasiProcessDescriptor(cas, { format: WASI_PROCESS_DESCRIPTOR_FORMAT, profile: WASI_PROCESS_PROFILE,
+        program: casRef(wasm.hash), maxMemoryBytes: 1024 * 1024, maxFuel: 100_000 })
+      const request = { fn, inputs: { inputs: {}, params: { args: [], env: {}, intentId: 'imports', authorTimestampMs: 1, pageRoots: [] } }, context: null }
+      const execute = (target: ContentAddressedStore) => new DerivationTable({
+        cas: target, sandbox, allowed: new Set([fn]), policy: { mode: 'execute' },
+      }).verifyRequest(request)
+      const first = await execute(cas)
+      const cold = await execute(new ContentAddressedStore({ store }))
+      expect(first?.output).toEqual({ rejected: 'wasi:module_rejected' })
+      expect(cold?.outputRoot).toBe(first!.outputRoot)
+    }), { numRuns: 20 })
+  })
+
   it('accepts a page inventory precisely when the complete standalone result fits the reducer JSON boundary', async () => {
     await fc.assert(fc.asyncProperty(fc.integer({ min: 740, max: 830 }), async count => {
       const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })

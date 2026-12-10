@@ -562,6 +562,19 @@ export interface WasiProcessResult {
 const DEFAULT_WASI_MAX_MEMORY_BYTES = 128 * 1024 * 1024
 const DEFAULT_WASI_MAX_FUEL = 10_000_000
 
+function checkProcessImports(mod: WebAssembly.Module, imports?: WebAssembly.Imports): void {
+  for (const imp of WebAssembly.Module.imports(mod)) {
+    const okWasi = imp.module === 'wasi_snapshot_preview1'
+    const okPages = imp.module === PAGES_IMPORT_MODULE && ALLOWED_PAGES_IMPORTS.has(imp.name)
+    // JS may resolve inherited properties as imports. Admit only functions
+    // implemented by this profile and let genuine linker faults interrupt the fold.
+    if (imp.kind !== 'function' || (!okWasi && !okPages) ||
+        (imports !== undefined && !Object.hasOwn(imports[imp.module]!, imp.name))) {
+      throw new WasiProcessRejectedError('wasi:module_rejected', `WASI_DISALLOWED_HOST_IMPORT:${imp.module}.${imp.name}`)
+    }
+  }
+}
+
 /**
  * Compile a `wasi-proc-v2` WASM module under the requested metering policy, validating that
  * imports are strictly restricted to `wasi_snapshot_preview1` and `chronolog_pages`.
@@ -575,13 +588,7 @@ export async function compileWasiProcessModule(
     ? instrumentWasmModule(wasmBytes, { allowWasiImports: true, allowPagesImports: true, memoryMaxBytes: options.maxMemoryBytes ?? DEFAULT_WASI_MAX_MEMORY_BYTES }).bytes
     : wasmBytes
   const mod = await WebAssembly.compile(compileBytes.slice())
-  for (const imp of WebAssembly.Module.imports(mod)) {
-    const okWasi = imp.module === 'wasi_snapshot_preview1'
-    const okPages = imp.module === PAGES_IMPORT_MODULE && ALLOWED_PAGES_IMPORTS.has(imp.name)
-    if (!okWasi && !okPages) {
-      throw new Error(`WASI_DISALLOWED_HOST_IMPORT:${imp.module}.${imp.name}`)
-    }
-  }
+  checkProcessImports(mod)
   return mod
 }
 
@@ -633,13 +640,6 @@ export async function runWasiProcess(options: WasiProcessOptions): Promise<WasiP
       const exportNames = new Set(WebAssembly.Module.exports(mod).map(e => e.name))
       if (!exportNames.has(WASM_FUEL_GLOBAL_EXPORT) || !exportNames.has(WASM_DEPTH_GLOBAL_EXPORT)) {
         throw new Error(`WASI_UNINSTRUMENTED_PRECOMPILED_MODULE:${programHash}`)
-      }
-    }
-    for (const imp of WebAssembly.Module.imports(mod)) {
-      const okWasi = imp.module === 'wasi_snapshot_preview1'
-      const okPages = imp.module === PAGES_IMPORT_MODULE && ALLOWED_PAGES_IMPORTS.has(imp.name)
-      if (!okWasi && !okPages) {
-        throw new Error(`WASI_DISALLOWED_HOST_IMPORT:${imp.module}.${imp.name}`)
       }
     }
   }
@@ -1168,10 +1168,9 @@ export async function runWasiProcess(options: WasiProcessOptions): Promise<WasiP
     },
   }
 
-  const instance = await WebAssembly.instantiate(mod, {
-    wasi_snapshot_preview1: wasiImports,
-    [PAGES_IMPORT_MODULE]: pagesImports,
-  })
+  const imports = { wasi_snapshot_preview1: wasiImports, [PAGES_IMPORT_MODULE]: pagesImports }
+  checkProcessImports(mod, imports)
+  const instance = await WebAssembly.instantiate(mod, imports)
   const exp = instance.exports
   if (!(exp.memory instanceof WebAssembly.Memory)) throw new WasiProcessRejectedError('wasi:module_rejected', 'WASI_MEMORY_EXPORT_REQUIRED')
   if (exp.memory.buffer.byteLength > maxMemoryBytes) {

@@ -284,6 +284,25 @@ describe('WASI processes inside the reducer derivation table', () => {
     } finally { failed.mockRestore() }
   })
 
+  it('rejects invalid operand stacks and unsupported imports before linking', async () => {
+    const invalidStack = buildWasiImportCallWasm('fd_sync', [])
+    // Replace call 0 with two nops. The remaining drop has no operand.
+    invalidStack.set([0x01, 0x01], invalidStack.length - 4)
+    expect(WebAssembly.validate(invalidStack.slice())).toBe(false)
+    const link = vi.spyOn(WebAssembly, 'instantiate')
+    try {
+      for (const bytes of [
+        invalidStack, buildWasiImportCallWasm('not_a_syscall', []), buildWasiImportCallWasm('toString', []),
+        buildWasiImportCallWasm('sha256', [], { module: 'chronolog' }),
+        buildWasiImportCallWasm('unknown', [], { module: 'chronolog_pages' }),
+      ]) {
+        const env = await setup(bytes)
+        expect((await env.table.verifyRequest(env.request))?.output).toEqual({ rejected: 'wasi:module_rejected' })
+      }
+      expect(link).not.toHaveBeenCalled()
+    } finally { link.mockRestore() }
+  })
+
   it('refuses malformed code and input graphs, but fetches missing graph children and preserves compiler faults', async () => {
     const invalidCode = await setup(Uint8Array.of(0, 1, 2))
     await invalidCode.table.resolve(invalidCode.request)
@@ -314,6 +333,11 @@ describe('WASI processes inside the reducer derivation table', () => {
       await expect(table.resolve(env.request)).rejects.toThrow('engine unavailable')
       expect(table.known(env.request)).toBeUndefined()
     } finally { compilation.mockRestore() }
+    const link = vi.spyOn(WebAssembly, 'instantiate').mockRejectedValue(new WebAssembly.LinkError('linker unavailable'))
+    try {
+      await expect(table.resolve(env.request)).rejects.toThrow('linker unavailable')
+      expect(table.known(env.request)).toBeUndefined()
+    } finally { link.mockRestore() }
   })
 
   it('cannot turn backend exception text into a deterministic image-limit refusal', async () => {

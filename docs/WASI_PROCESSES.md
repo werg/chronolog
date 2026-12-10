@@ -118,8 +118,9 @@ publish no guest page writes. Missing input content, failed storage, unavailable
 execution support and a host's refusal to grow memory below its bound interrupt
 the fold; they never become successful output or deterministic guest refusal.
 Malformed canonical blob, file-tree and page-graph inputs return `wasi:invalid_input`.
-Invalid source Wasm returns `wasi:module_rejected`; an engine failure while
-compiling already validated instrumented code remains unavailable.
+Invalid source Wasm and imports outside the profile's supported functions
+return `wasi:module_rejected`. An engine failure while compiling or linking
+validated code with supported imports leaves the request available for retry.
 Guest pointer ranges are checked explicitly before WASI memory reads or writes;
 an invalid range is `wasi:trap`. Host allocation `RangeError`s remain host faults.
 
