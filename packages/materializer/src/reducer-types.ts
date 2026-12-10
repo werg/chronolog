@@ -55,6 +55,12 @@ export interface ReducerTx<TPayload extends ReducerJsonValue = ReducerJsonValue>
    * write under (`displayName`; absent when it stays anonymous). Absent: the author is a member.
    */
   readonly guest?: { readonly account: string | null; readonly displayName?: string }
+  /**
+   * The account the author signed in as: a member device's account, or a signed-in guest's (then
+   * `guest.account`). Every device of one person carries the same account; absent for a device that
+   * joined without one and for anyone's write.
+   */
+  readonly account?: string
 }
 
 export interface ReducerContext<TConfig extends ReducerJsonValue = ReducerJsonValue> {

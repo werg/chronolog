@@ -213,6 +213,11 @@ export class LogAuthorityView {
     return guestStanding(this.#genesisAt(this.#epochAt(height)), at.registers, fact, topic, timeMs)
   }
 
+  /** The account member device `deviceHex` signed in as at `height`, if any. */
+  account(deviceHex: string, height: number): string | undefined {
+    return this.at(height).registers.accounts.get(deviceHex)
+  }
+
   /** Whether fact `factId` was withdrawn (`withdraw`) as of `height`. */
   withdrawn(factId: string, height: number): boolean {
     const regs = this.at(height).registers
