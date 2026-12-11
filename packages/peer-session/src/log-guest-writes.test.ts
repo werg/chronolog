@@ -368,4 +368,83 @@ describe('guest writes: writing to a public log without joining it', () => {
     for (let i = 0; i < 4; i++) expect(await put(owned, `member upload ${i}`)).toBe(1)
     await Promise.all([guest.close(), owned.close()])
   }, 60_000)
+
+  it('a guest\'s facts and content uploads draw from one budget: per key, in either order', async () => {
+    const { host, owned, genesis } = await guestbookPage()
+    await owned.setGuestWrites({ who: 'anyone', topics: ['book'], limits: { perKey: 2, windowMs: 86_400_000 } })
+    const open = async () => {
+      const app = await LogApplicationSession.open({ genesis, identity: createLogIdentity(), host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+      await app.sync()
+      return app
+    }
+    const put = async (app: LogApplicationSession, text: string) =>
+      app.session.publishContent([await app.cas.put(new TextEncoder().encode(text), [], 'public')])
+    const fact = (app: LogApplicationSession) => host.submitEntry(genesis.logId, { domain: 'app', publicFact: signFact({ v: 1, author: app.session.identity.publicKey, authorTime: Date.now(),
+      target: { kind: 'log', logId: genesis.logId }, label: 'public', parts: [{ kind: 'command', topic: 'book', command: 'sign', input: {} }],
+      nonce: globalThis.crypto.getRandomValues(new Uint8Array(12)) }, app.session.identity.signingSeed) })
+    const refusedFor = (app: LogApplicationSession) => ({ ok: false, code: 'INGRESS_RATE_LIMITED', principalHex: `key:${app.session.identity.publicKeyHex}` })
+
+    // Facts first: two facts use the key's budget, and its upload is refused before anything is stored
+    const first = await open()
+    expect((await fact(first)).ok).toBe(true)
+    expect((await fact(first)).ok).toBe(true)
+    const hash = await first.cas.put(new TextEncoder().encode('after two facts'), [], 'public')
+    await expect(first.session.publishContent([hash])).rejects.toThrow(/CONTENT_RATE_LIMITED:INGRESS_RATE_LIMITED/u)
+    expect(await host.cas.get(hash, 'public')).toBeNull()
+    expect(await host.getRootRefCount(hash)).toBe(0)
+
+    // Content first: two uploads use another key's budget, and its fact is refused
+    const second = await open()
+    expect(await put(second, 'upload 1')).toBe(1)
+    expect(await put(second, 'upload 2')).toBe(1)
+    expect(await fact(second)).toMatchObject(refusedFor(second))
+    // One of each, and the third request in the window, a fact or an upload, is refused
+    const third = await open()
+    expect(await put(third, 'upload 3')).toBe(1)
+    expect((await fact(third)).ok).toBe(true)
+    expect(await fact(third)).toMatchObject(refusedFor(third))
+    await expect(put(third, 'upload 4')).rejects.toThrow(/CONTENT_RATE_LIMITED:INGRESS_RATE_LIMITED/u)
+    await Promise.all([first.close(), second.close(), third.close(), owned.close()])
+  }, 60_000)
+
+  it('a guest\'s facts and content uploads draw from one budget: per account over its keys, and all guests together', async () => {
+    const { host, owned, genesis } = await guestbookPage()
+    const open = async (accountId: string | null) => {
+      const identity = createLogIdentity()
+      const app = await LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+      await app.sync()
+      const attestation = accountId === null ? null : host.issueJoinAttestation(genesis.logId, { deviceHex: identity.publicKeyHex, accountId, issuedAtMs: Date.now() })
+      if (accountId !== null) app.writeAsGuest({ accountId, attestation: attestation! })
+      const fact = () => host.submitEntry(genesis.logId, { domain: 'app', publicFact: signFact({ v: 1, author: identity.publicKey, authorTime: Date.now(),
+        target: { kind: 'log', logId: genesis.logId }, label: 'public',
+        parts: [{ kind: 'command', topic: 'book', command: 'sign', input: {} }, ...(attestation === null ? [] : [credentialPart(accountId!, attestation)])],
+        nonce: globalThis.crypto.getRandomValues(new Uint8Array(12)) }, identity.signingSeed) })
+      const put = async (text: string) => app.session.publishContent([await app.cas.put(new TextEncoder().encode(text), [], 'public')])
+      return { app, fact, put }
+    }
+
+    // Per account: two keys of one account share its budget of 2, whatever they send
+    await owned.setGuestWrites({ who: 'signed-in', topics: ['book'], limits: { perKey: 5, perAccount: 2, perLog: 100, windowMs: 86_400_000 } })
+    const k1 = await open('acct:shared')
+    const k2 = await open('acct:shared')
+    const other = await open('acct:other')
+    expect((await k1.fact()).ok).toBe(true)
+    expect(await k2.put('account upload 1')).toBe(1)
+    expect(await k2.fact()).toMatchObject({ ok: false, code: 'INGRESS_RATE_LIMITED', principalHex: 'account:acct:shared' })
+    await expect(k1.put('account upload 2')).rejects.toThrow(/CONTENT_RATE_LIMITED:INGRESS_RATE_LIMITED/u)
+    expect(await other.put('other account upload')).toBe(1)
+    expect((await other.fact()).ok).toBe(true)
+
+    // All guests: a log budget of 5 this window, two already used by each account above; anyone's
+    // upload takes the last, and every guest is refused after it
+    await owned.setGuestWrites({ who: 'anyone', topics: ['book'], limits: { perKey: 5, perAccount: 5, perLog: 5, windowMs: 86_400_000 } })
+    await Promise.all([k1.app.sync(), k2.app.sync(), other.app.sync()])
+    const anon = await open(null)
+    expect(await anon.put('log upload')).toBe(1)
+    expect(await anon.fact()).toMatchObject({ ok: false, code: 'INGRESS_RATE_LIMITED', principalHex: 'guests' })
+    await expect(other.put('past the log budget')).rejects.toThrow(/CONTENT_RATE_LIMITED:INGRESS_RATE_LIMITED/u)
+    // Members are not counted
+    expect(await owned.session.publishContent([await owned.cas.put(new TextEncoder().encode('member upload'), [], 'public')])).toBe(1)
+    await Promise.all([k1.app.close(), k2.app.close(), other.app.close(), anon.app.close(), owned.close()])
+  }, 60_000)
 })
