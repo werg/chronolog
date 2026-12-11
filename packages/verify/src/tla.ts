@@ -515,6 +515,7 @@ export function parseTlaCfgCheckedObligations(cfgSource: string): {
  * - `mainModule`: e.g. `'SnapshotTrust.tla'`
  * - `configFile`: e.g. `'SnapshotTrust.cfg'` (for `'check'`)
  * - `maxStates`, `maxDepth`, `checkDeadlock`, `obligations`, `bindingIdentity`
+ * - `stateVars`, `constantsConfig`, `allowStuttering` (trace mode)
  */
 export function createTlaTsDerivationRunner(options?: { readonly engineRef?: string }): WasiDerivationRunner {
   return async (
@@ -658,10 +659,14 @@ export function createTlaTsDerivationRunner(options?: { readonly engineRef?: str
       }
     } else {
       const traceRef = inputs.trace
-      if (traceRef === undefined) throw new Error('TLA_DRV_MISSING_TRACE_REF')
-      const traceBytes = await readBlobDag(cas, parseCasRef(traceRef), partition)
-      if (traceBytes === null) throw new Error(`TLA_DRV_TRACE_MISSING:${traceRef}`)
+      const traceInput = drv.inputs.find(i => i.name === 'trace')
+      if (traceRef === undefined || traceInput === undefined) throw new Error('TLA_DRV_MISSING_TRACE_REF')
+      const salted = isSaltedDerivationInput(traceInput)
+      const publicTraceRef = salted ? `salted:sha256-${traceInput.salted}` : traceRef
+      const traceBytes = await readBlobDag(cas, parseCasRef(traceRef), salted ? 'private' : partition)
+      if (traceBytes === null) throw new Error(`TLA_DRV_TRACE_MISSING:${publicTraceRef}`)
       const trace = decodeTraceNode(traceBytes)
+      const allowStuttering = params.allowStuttering !== false
       const stateVars = Array.isArray(params.stateVars)
         ? (params.stateVars as unknown[]).filter((x): x is string => typeof x === 'string')
         : Object.keys(trace.init).sort()
@@ -671,6 +676,7 @@ export function createTlaTsDerivationRunner(options?: { readonly engineRef?: str
         specSource: files[mainModule],
         trace,
         stateVars,
+        allowStuttering,
         ...(typeof params.constantsConfig === 'string' ? { constantsConfig: params.constantsConfig } : {}),
         modules,
       })
@@ -679,12 +685,16 @@ export function createTlaTsDerivationRunner(options?: { readonly engineRef?: str
         engineRef: drv.fn,
         kind: 'tla-trace',
         verdict: res.verdict === 'proved' ? 'passed-bounded' : res.verdict,
-        reason: res.reason,
+        // A checker diagnostic can contain the failing step or values from the trace.
+        reason: salted && res.reason !== null ? 'private_trace_check_failed' : res.reason,
         bindingIdentity,
         targetRef: publicTargetRef,
         specRef: publicSpecRef,
-        scope: { mainModule, traceSchema: trace.schema, stepCount: trace.steps.length },
-        obligations: [{ name: trace.schema, status: res.verdict === 'proved' ? 'passed-bounded' : res.verdict === 'refuted' ? 'failed' : 'inconclusive' }],
+        scope: {
+          mainModule, allowStuttering, traceRef: publicTraceRef,
+          ...(salted ? {} : { traceSchema: trace.schema, stepCount: trace.steps.length }),
+        },
+        obligations: [{ name: salted ? 'trace' : trace.schema, status: res.verdict === 'proved' ? 'passed-bounded' : res.verdict === 'refuted' ? 'failed' : 'inconclusive' }],
         counterexampleRef: null,
       }
     }

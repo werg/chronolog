@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
+import { derivationInputs, evaluateDerivation } from '@chronolog/materializer'
 import {
   ContentAddressedStore,
   MemoryBytesStore,
@@ -8,6 +9,8 @@ import {
   computeCasHash,
   decodeVerifyResultNode,
   parseCasRef,
+  putDerivationNode,
+  putTraceNode,
   putTreeDag,
 } from '@chronolog/records'
 import {
@@ -127,5 +130,44 @@ describe('TLA+ verifier evidence', () => {
     const trace = rec.build()
     expect((await runTlaTraceValidation({ ...options, trace })).verdict).toBe('proved')
     expect((await runTlaTraceValidation({ ...options, trace, allowStuttering: false })).verdict).toBe('refuted')
+  })
+
+  it.each(['public', 'private'] as const)('checks strict and stuttering traces from %s storage', async partition => {
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const spec = await putTreeDag(cas, { 'Counter.tla': source })
+    const recorder = new TraceRecorder('counter-schedule/v1', { x: 0 })
+    recorder.record('Pause', {}, { x: 0 })
+    const trace = await putTraceNode(cas, recorder.build(), partition)
+    const key = { group: 'default', epoch: 0, epochKey: new Uint8Array(32).fill(7) }
+    const inputs = await derivationInputs([
+      { name: 'spec', ref: spec.ref },
+      { name: 'trace', ref: trace.ref, ...(partition === 'private' ? { private: key } : {}) },
+    ])
+    const { ref } = await loadPinnedTlaTsDescriptor()
+    for (const allowStuttering of [true, false]) {
+      const drv = await putDerivationNode(cas, {
+        format: 'chronolog-drv/v2', profile: 'wasi-cas-v1', fn: ref, inputs,
+        params: { mode: 'trace', allowStuttering },
+        limits: { maxMemoryBytes: 64 * 1024 * 1024, maxFuel: 1_000_000 }, verifiable: true,
+      })
+      const result = await evaluateDerivation({
+        cas, drvRefOrHash: drv.ref, saltKeys: () => key.epochKey,
+        wasiRunners: { [ref]: createTlaTsDerivationRunner() },
+      })
+      const evidence = decodeVerifyResultNode((await cas.get(result.outputHash, 'public'))!.bytes)
+      expect(evidence.kind).toBe('tla-trace')
+      expect(evidence.verdict).toBe(allowStuttering ? 'passed-bounded' : 'refuted')
+      expect(evidence.scope.allowStuttering).toBe(allowStuttering)
+      expect(evidence.counterexampleRef).toBeNull()
+      if (partition === 'private') {
+        expect(evidence.scope.traceRef).toMatch(/^salted:sha256-[a-f0-9]{64}$/u)
+        expect(JSON.stringify(evidence)).not.toContain(trace.hash)
+        expect(JSON.stringify(evidence)).not.toContain('counter-schedule')
+        expect(evidence.scope.stepCount).toBeUndefined()
+        expect(await cas.get(trace.hash, 'public')).toBeNull()
+      } else {
+        expect(evidence.scope).toMatchObject({ traceRef: trace.ref, traceSchema: 'counter-schedule/v1', stepCount: 1 })
+      }
+    }
   })
 })
