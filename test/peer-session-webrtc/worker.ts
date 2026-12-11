@@ -79,16 +79,16 @@ endpoint.addEventListener('message', event => {
         return { stats: link!.stats, signaling: introductions.map(value => value.stats), route: await connection!.getRoute() }
       case 'save': {
         const operation = await session!.command('say', input.text!, { operationId: input.operationId! })
-        const facts = await session!.exportFacts()
-        const raw = facts.encryptedEnvelopes.at(-1)!
+        const [raw] = await session!.exportForkOperations({ opIds: [operation.id] })
+        if (!raw) throw new Error('AUTHORED_RTC_ORIGINAL_MISSING')
         return { state: await operation.inspect(), intent: { proposalId: operation.id, bytesHex: bytesToHex(raw) } }
       }
       case 'publish': {
         const operation = await session!.command('say', input.text!, { operationId: input.operationId! })
         const materialized = await operation.materialized({ signal: AbortSignal.timeout(20_000) })
         await link?.synchronize()
-        const facts = await session!.exportFacts()
-        const raw = facts.encryptedEnvelopes.at(-1)!
+        const [raw] = await session!.exportForkOperations({ opIds: [operation.id] })
+        if (!raw) throw new Error('AUTHORED_RTC_ORIGINAL_MISSING')
         return { materialized, intent: { proposalId: operation.id, bytesHex: bytesToHex(raw) } }
       }
       case 'retained': { await link!.synchronize(); return (await session!.operations.get(input.operationId!))!.retained({ signal: AbortSignal.timeout(20_000) }) }
@@ -104,10 +104,21 @@ endpoint.addEventListener('message', event => {
         return { bytes: offset, sha256: bytesToHex(await sha256(bytes)), retained }
       }
       case 'finalize': {
-        const current = await state(), throughMs = current.events.reduce((time, event) => BigInt(event.authorTimestampMs) > time ? BigInt(event.authorTimestampMs) : time, 0n)
-        const cp = await session!.admission.createCheckpoint({ throughMs }), final = await session!.readView({ view: 'final' })
+        const owned = session!, current = await state()
+        const throughMs = current.events.reduce((time, event) => BigInt(event.authorTimestampMs) > time ? BigInt(event.authorTimestampMs) : time, 0n) + 1n
+        // A signed frontier on a private log covers only the public control partition.
+        const control = await owned.submit({ visibility: 'public', operationId: 'browser-control', authorTimestampMs: throughMs,
+          updates: [{ topic: '$admission', input: { action: 'setPasses', passes: null } }] })
+        if ((await control.materialized()).outcome !== 'accepted') throw new Error('AUTHORED_RTC_CONTROL_REJECTED')
+        const cp = await owned.admission.createCheckpoint({ throughMs })
+        if (!(await control.inspect()).finalized || cp.snapshot.topics.messages !== undefined) throw new Error('AUTHORED_RTC_CONTROL_SCOPE')
+        for (const event of current.events) {
+          const info = await owned.inspectOperation(event.opId)
+          if (info.finalized || info.excluded) throw new Error('AUTHORED_RTC_PRIVATE_FINALITY')
+        }
         const payload = cp.evidence.payload as { readonly closedThroughMs: bigint }
-        try { return { closedThroughMs: payload.closedThroughMs.toString(), events: final.readEvents().events, revision: final.revision, signer: session!.identity.publicKey } } finally { final.release() }
+        const final = owned.readEvents({ view: 'final' })
+        return { closedThroughMs: payload.closedThroughMs.toString(), events: final.events, revision: final.revision, signer: owned.identity.publicKey }
       }
       case 'state': return state()
       case 'reopen':

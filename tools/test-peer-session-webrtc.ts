@@ -11,7 +11,7 @@ import { parseArgs } from 'node:util'
 
 import {
   createApplicationSession, bytesToHex, createLogGenesis,
-  type ApplicationDevice, type ApplicationPeerLink, type ApplicationSession, type ApplicationEventBatch,
+  type ApplicationDevice, type ApplicationPeerLink, type ApplicationSession,
 } from '@chronolog/peer-session'
 import { openNativeDevice } from '@chronolog/peer-session/native'
 import { createWebRtcOfferHandler, WEBRTC_HTTP_LIMITS, type DataChannelConnection, type WebRtcOfferHandler } from '@chronolog/transport-webrtc'
@@ -194,10 +194,21 @@ try {
   let converged!: BrowserState
   await waitFor(async () => {
     converged = await page!.evaluate(() => (globalThis as unknown as TestWindow).authoredRtcTest.state())
-    const current = await owned.query('messages', null)
-    return converged.events.length === 4 && JSON.stringify(converged.events) === JSON.stringify((current.value as ApplicationEventBatch).events) &&
-      converged.revision.digest === current.revision.digest
+    const current = owned.readEvents()
+    return converged.events.length === 4 && current.events.length === 4 && converged.revision.digest === current.revision.digest
   }, 'authored RTC applied histories converge', 20_000)
+  // Reducer projections are message rows. The event stream also carries
+  // operation, author and timestamp metadata. Check each contract separately.
+  const applied = owned.readEvents()
+  assert.deepEqual(converged.events, applied.events)
+  assert.deepEqual(converged.events.map(event => event.operationId).sort(),
+    ['before-reconnect', 'browser-offline', 'native-offline', 'offline-original'])
+  const messages = await owned.query('messages', null)
+  assert.equal(messages.revision.digest, converged.revision.digest)
+  assert.deepEqual(messages.value, {
+    events: converged.events.map(({ opId, payload }) => ({ opId, text: (payload as { text: string }).text, payload })),
+    hasMore: false, cursor: '',
+  })
   const beforeSignal = converged.revision, nativeRevision = native.revision()
   await page.evaluate(() => (globalThis as unknown as TestWindow).authoredRtcTest.signal('browser live'))
   await native.signals.send('typing', { text: 'native live' })
@@ -230,8 +241,13 @@ try {
   await native.close()
   phase = 'browser-only-signed-frontier'
   const finalized = await page.evaluate(() => (globalThis as unknown as TestWindow).authoredRtcTest.finalize())
-  assert.equal(finalized.signer, identity.publicKey); assert.notEqual(finalized.closedThroughMs, null); assert.deepEqual(finalized.events, reopened.events); assert.equal(finalized.revision.view, 'final')
-  passed('browser-owned-checkpoint-closes-authored-time-with-native-absent')
+  assert.equal(finalized.signer, identity.publicKey); assert.equal(finalized.revision.view, 'final')
+  const through = reopened.events.reduce((max, event) => BigInt(event.authorTimestampMs) > max ? BigInt(event.authorTimestampMs) : max, 0n)
+  assert.equal(finalized.closedThroughMs, String(through + 1n))
+  assert.deepEqual(finalized.events.map(event => [event.operationId, event.topic]), [['browser-control', '$admission.policy_field_set']])
+  const local = await page.evaluate(() => (globalThis as unknown as TestWindow).authoredRtcTest.state())
+  assert.deepEqual(local.events, [...reopened.events, ...finalized.events])
+  passed('browser-owned-checkpoint-finalizes-control-only-and-preserves-private-history')
   assert.deepEqual(host, hostBefore); assert.deepEqual(browserRequests, requestsBefore); assert.equal(host.introductions, 2)
   assert.deepEqual(errors, [])
   passed('host-http-and-signaling-remain-idle')

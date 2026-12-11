@@ -16,9 +16,9 @@ it('public control checkpoints neither reveal, finalize nor exclude private hist
   await secret.materialized()
   const control = await session.submit({
     visibility: 'public', authorTimestampMs: 3n,
-    updates: [{ topic: '$admission', input: { action: 'setSnapshotTrust', mode: 'verify' } }],
+    updates: [{ topic: '$admission', input: { action: 'setPasses', passes: null } }],
   })
-  await control.materialized()
+  expect((await control.materialized()).outcome).toBe('accepted')
   const { evidence, snapshot } = await session.admission.createCheckpoint({ throughMs: 10n })
   const payload = evidence.payload as AdmissionCheckpointPayload
   expect(await readCoverageIds(session.cas, payload.coverageRef, 'public')).toEqual([control.id])
