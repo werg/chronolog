@@ -110,7 +110,7 @@ const op: fc.Arbitrary<Op> = fc.record({
 })
 const payloadOf = (o: Op): JsonValue => ({ loop: o.loop, n: o.n, hashes: o.hashes, mode: o.mode })
 
-/** Calls that crossed to a worker (the first calls of a run may stay in process until it listens). */
+/** Calls that crossed to a worker (calls before the worker says `ready` run in process). */
 let workerInvokes = 0
 
 /** A reducer worker served on this thread: calls cross the real wire protocol (structured messages). */
@@ -150,6 +150,10 @@ async function withSandbox<T>(replica: Replica, via: number, run: (sandbox: Redu
 /** Every way a replica may hold its caches; the first is the reference (all cold). */
 function replicas(): { readonly all: readonly Replica[]; dispose(): Promise<void> } {
   const host = inThreadWorkerHost()
+  // Spawn both lanes now: a lane otherwise spawns on its first call, which runs in process, so a
+  // run with fewer than two worker-routed calls never reached the worker (a flaky zero count).
+  // The in-thread worker says `ready` a microtask later, before the cold reference replica's first call returns.
+  host.start()
   const owned: ReducerSandbox[] = []
   const own = <S extends ReducerSandbox>(s: S): S => { owned.push(s); return s }
   const all: Replica[] = [
