@@ -73,7 +73,7 @@
   },
   {
     "id": "ecosystem-scratch-write-parent",
-    "source": "packages/peer-session/src/log-session.ts",
+    "source": "packages/peer-session/src/log-session-branches.ts",
     "find": "const cas = parent.cas.createOverlay({ readThrough: true })",
     "replace": "const cas = parent.cas",
     "suite": "packages/peer-session/src/wasi-proc-v3-e2e.test.ts",
@@ -81,7 +81,7 @@
   },
   {
     "id": "ecosystem-simulate-ignore-nonce",
-    "source": "packages/peer-session/src/log-session.ts",
+    "source": "packages/peer-session/src/log-session-authoring.ts",
     "find": "candidate = { ...authored, nonce: simulated }",
     "replace": "candidate = authored",
     "suite": "packages/peer-session/src/log-application-derive.test.ts",

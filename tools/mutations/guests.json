@@ -1,7 +1,7 @@
 [
   {
     "id": "guests-content-uncounted",
-    "source": "packages/peer-session/src/log-session.ts",
+    "source": "packages/peer-session/src/log-service-runtime.ts",
     "find": "if (guest !== undefined && (nodes.length > 0 || rootHashes.length > 0)) {",
     "replace": "if (guest !== undefined && nodes.length < 0) {",
     "suite": "packages/verify/src/guest-write-budget.test.ts",
@@ -9,7 +9,7 @@
   },
   {
     "id": "guests-content-own-key-budget",
-    "source": "packages/peer-session/src/log-session.ts",
+    "source": "packages/peer-session/src/log-service-runtime.ts",
     "find": "const refused = this.#countGuestRequest(log, checked.signerHex, guest, guestNowMs)",
     "replace": "const refused = this.#countGuestRequest(log, `content:${checked.signerHex}`, guest, guestNowMs)",
     "suite": "packages/verify/src/guest-write-budget.test.ts",
@@ -17,7 +17,7 @@
   },
   {
     "id": "guests-content-skips-account",
-    "source": "packages/peer-session/src/log-session.ts",
+    "source": "packages/peer-session/src/log-service-runtime.ts",
     "find": "const refused = this.#countGuestRequest(log, checked.signerHex, guest, guestNowMs)",
     "replace": "const refused = this.#countGuestRequest(log, checked.signerHex, { account: null }, guestNowMs)",
     "suite": "packages/verify/src/guest-write-budget.test.ts",
@@ -25,7 +25,7 @@
   },
   {
     "id": "guests-empty-batch-counted",
-    "source": "packages/peer-session/src/log-session.ts",
+    "source": "packages/peer-session/src/log-service-runtime.ts",
     "find": "nodes.length > 0 || rootHashes.length > 0",
     "replace": "nodes.length >= 0 || rootHashes.length > 0",
     "suite": "packages/verify/src/guest-write-budget.test.ts",
@@ -33,7 +33,7 @@
   },
   {
     "id": "guests-store-before-refusal",
-    "source": "packages/peer-session/src/log-session.ts",
+    "source": "packages/peer-session/src/log-service-runtime.ts",
     "find": "if (refused !== null && !refused.ok) throw new Error(`CONTENT_RATE_LIMITED:${refused.code}`)",
     "replace": "if (refused !== null && !refused.ok) { await this.cas.putManyVerified(nodes.map(n => ({ hash: n.hash, bytes: n.encoded, partition: 'public' as const }))); throw new Error(`CONTENT_RATE_LIMITED:${refused.code}`) }",
     "suite": "packages/verify/src/guest-write-budget.test.ts",
@@ -41,7 +41,7 @@
   },
   {
     "id": "guests-roots-only-uncounted",
-    "source": "packages/peer-session/src/log-session.ts",
+    "source": "packages/peer-session/src/log-service-runtime.ts",
     "find": "if (guest !== undefined && (nodes.length > 0 || rootHashes.length > 0)) {",
     "replace": "if (guest !== undefined && nodes.length > 0) {",
     "suite": "packages/verify/src/guest-write-budget.test.ts",
@@ -49,7 +49,7 @@
   },
   {
     "id": "guests-window-never-recovers",
-    "source": "packages/peer-session/src/log-session.ts",
+    "source": "packages/peer-session/src/log-service-runtime.ts",
     "find": "if (w === undefined || w.bucket !== bucket || w.windowMs !== limits.windowMs) {",
     "replace": "if (w === undefined || w.windowMs !== limits.windowMs) {",
     "suite": "packages/verify/src/guest-write-budget.test.ts",
@@ -57,7 +57,7 @@
   },
   {
     "id": "guests-limit-off-by-one",
-    "source": "packages/peer-session/src/log-session.ts",
+    "source": "packages/peer-session/src/log-service-runtime.ts",
     "find": "if ((w.counts.get(who) ?? 0) >= max) {",
     "replace": "if ((w.counts.get(who) ?? 0) > max) {",
     "suite": "packages/verify/src/guest-write-budget.test.ts",
@@ -81,7 +81,7 @@
   },
   {
     "id": "guests-decider-ingress-unfiltered",
-    "source": "packages/peer-session/src/log-session.ts",
+    "source": "packages/peer-session/src/log-service-runtime.ts",
     "find": "if (claimIntentIds.length > 0 && !canDecideDerivation(genesis, log.authority, bytesToHex(fact.author), { fact, timeMs: this.#tick(log) })) {",
     "replace": "if (false && claimIntentIds.length > 0 && !canDecideDerivation(genesis, log.authority, bytesToHex(fact.author), { fact, timeMs: this.#tick(log) })) {",
     "suite": "packages/verify/src/derivation-deciders.test.ts",
@@ -113,7 +113,7 @@
   },
   {
     "id": "guests-family-target-inline-claim",
-    "source": "packages/peer-session/src/log-session.ts",
+    "source": "packages/peer-session/src/log-session-authoring.ts",
     "find": "if (fact.target.kind === 'log') {",
     "replace": "if (fact.target.kind === 'log' || fact.target.kind === 'family') {",
     "suite": "packages/peer-session/src/log-application-derive.test.ts",
