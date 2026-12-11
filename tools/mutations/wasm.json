@@ -1,0 +1,10 @@
+[
+  {
+    "id": "wasm-skip-exception-landing-depth-restore",
+    "source": "packages/materializer/src/wasm-instrumentation.ts",
+    "find": "else {\n        closeSegment()\n        out.push(...restoreDepth)\n      }",
+    "replace": "else {\n        closeSegment()\n      }",
+    "suite": "packages/verify/src/wasm-exceptions.test.ts",
+    "test": "restores exact depth over 2,000 recursive unwinds"
+  }
+]

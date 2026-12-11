@@ -11,11 +11,14 @@ import {
   putWasiProcV3Descriptor,
   readWasiProcV3Descriptor,
   validateWasiProcV3Reads,
+  validateWasiProcV3Descriptor,
+  WASI_PROC_V3_EXCEPTIONS_V1,
   WASI_PROC_V3_DESCRIPTOR_FORMAT,
   WASI_PROC_V3_PROFILE,
   type WasiProcV3JetInput,
   type WasiProcV3Output,
 } from './wasi-proc-v3.js'
+import { instrumentWasmModule } from './wasm-instrumentation.js'
 
 // Tiny hand-assembled WASM binary helpers (no external compiler needed for unit tests)
 function uleb(n: number): number[] {
@@ -50,11 +53,21 @@ function i32Const(n: number): number[] {
   return out
 }
 
+// Catch at the block end, bypassing the unreachable on the normal path.
+const caughtThrow = [0x02, 0x40, 0x1f, 0x40, 1, 0, 0, 0, 0x08, 0, 0x0b, 0x00, 0x0b]
+
+function expectValidEhWasm(source: Uint8Array<ArrayBuffer>): void {
+  expect(WebAssembly.validate(source)).toBe(true)
+  expect(WebAssembly.validate(instrumentWasmModule(source, {
+    allowWasiImports: true, allowProcImports: true, allowExceptions: true,
+  }).bytes)).toBe(true)
+}
+
 /**
  * Build a minimal WASI module that writes a fixed UTF-8 string to stdout via `fd_write(1, ...)`
  * and exits 0. Used to test pure derivation memoization, `spawn`, and `JetRegistry`.
  */
-function buildHelloWasm(message: string): Uint8Array {
+function buildHelloWasm(message: string, exceptions = false): Uint8Array<ArrayBuffer> {
   const msgBytes = utf8(message)
   // Memory layout: 0..7 iov { ptr=16, len=msgBytes.length }, 8..11 nwritten, 16.. msgBytes
   const data = new Uint8Array(16 + msgBytes.byteLength)
@@ -65,6 +78,7 @@ function buildHelloWasm(message: string): Uint8Array {
 
   const funcBody = [
     0, // 0 locals
+    ...(exceptions ? caughtThrow : []),
     ...i32Const(1), ...i32Const(0), ...i32Const(1), ...i32Const(8),
     0x10, 0x00, // call fd_write
     0x1a, // drop
@@ -80,6 +94,7 @@ function buildHelloWasm(message: string): Uint8Array {
     ...section(3, [1, 1]),
     // Memory: 1..2 pages
     ...section(5, [1, 0x01, 1, 2]),
+    ...(exceptions ? section(13, [1, 0, 1]) : []),
     // Exports: memory, _start
     ...section(7, [2, ...str('memory'), 0x02, 0, ...str('_start'), 0x00, 1]),
     // Code
@@ -104,7 +119,8 @@ function buildProcHostTestWasm(options: {
   readonly queryJson: string
   readonly spawnJson: string
   readonly hashInput: string
-}): Uint8Array {
+  readonly exceptions?: boolean
+}): Uint8Array<ArrayBuffer> {
   // Static data buffer laid out starting at offset 64
   let cursor = 64
   const alloc = (s: string): { ptr: number; len: number } => {
@@ -163,6 +179,7 @@ function buildProcHostTestWasm(options: {
   // 8: chronolog_proc.inflate_raw(i32,i32,i32,i32)->i32 (type 0)
   const body: number[] = [
     1, 2, 0x7f, // 2 i32 locals: local 0 = tmp len, local 1 = tmp len2
+    ...(options.exceptions ? caughtThrow : []),
     // 1) Open & read options.readPath via preopen fd 3
     ...i32Const(3), ...i32Const(0), ...i32Const(readP.ptr), ...i32Const(readP.len),
     ...i32Const(0), 0x42, 0, 0x42, 0, ...i32Const(0), ...i32Const(FDOUT),
@@ -196,6 +213,8 @@ function buildProcHostTestWasm(options: {
     0x10, 0x08, 0x21, 0x01, // local 1 = inflated len
     ...emitStdout(i32Const(BUF + 512), [0x20, 0x01]),
 
+    // Cover host suspension and child failure with a guest catch_all.
+    ...(options.exceptions ? [0x1f, 0x40, 1, 2, 0] : []),
     // 5) log_query(queryTopic, queryJson) -> stdout
     ...i32Const(qTopic.ptr), ...i32Const(qTopic.len), ...i32Const(qJson.ptr), ...i32Const(qJson.len),
     ...i32Const(BUF), ...i32Const(1024),
@@ -206,6 +225,7 @@ function buildProcHostTestWasm(options: {
     ...i32Const(spJson.ptr), ...i32Const(spJson.len), ...i32Const(BUF), ...i32Const(1024),
     0x10, 0x06, 0x21, 0x00,
     ...emitStdout(i32Const(BUF), [0x20, 0x00]),
+    ...(options.exceptions ? [0x0b] : []),
     0x0b,
   ]
 
@@ -237,6 +257,7 @@ function buildProcHostTestWasm(options: {
     ...section(2, imports),
     ...section(3, [1, 1]),
     ...section(5, [1, 0x01, 1, 4]),
+    ...(options.exceptions ? section(13, [1, 0, 1]) : []),
     ...section(7, [2, ...str('memory'), 0x02, 0, ...str('_start'), 0x00, 9]),
     ...section(10, [1, ...uleb(body.length), ...body]),
     ...section(11, [1, 0x00, ...i32Const(0), 0x0b, ...uleb(data.byteLength), ...data]),
@@ -309,10 +330,10 @@ describe('wasi-proc-v3: demand-paged VFS, direct host imports, /pkg store, spawn
     }
   })
 
-  it('reads/writes /mnt lazily, calls direct crypto/compress/log_query/spawn host imports, and validates fine-grained reads', async () => {
+  it.each([false, true])('executes host imports and a /pkg child with exceptions enabled = %s', async exceptions => {
     clearPureWasiProcV3Memo()
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const childWasm = buildHelloWasm('hello-from-child-pkg')
+    const childWasm = buildHelloWasm('hello-from-child-pkg', exceptions)
     const childRef = casRef(await cas.put(childWasm, [], 'public'))
     const pkgTreeRef = (await putTreeDag(cas, { 'info.txt': utf8('immutable-pkg-data') }, 'public')).ref
 
@@ -324,7 +345,12 @@ describe('wasi-proc-v3: demand-paged VFS, direct host imports, /pkg store, spawn
       queryJson: JSON.stringify({ key: 'version' }),
       spawnJson: JSON.stringify({ package: 'child', args: ['child'] }),
       hashInput: 'chronolog-native-v3',
+      exceptions,
     })
+    if (exceptions) {
+      expectValidEhWasm(mainWasm)
+      expectValidEhWasm(childWasm)
+    }
     const mainRef = casRef(await cas.put(mainWasm, [], 'public'))
     const descRef = await putWasiProcV3Descriptor(cas, {
       format: WASI_PROC_V3_DESCRIPTOR_FORMAT,
@@ -332,10 +358,12 @@ describe('wasi-proc-v3: demand-paged VFS, direct host imports, /pkg store, spawn
       program: mainRef,
       packages: { child: childRef, data: pkgTreeRef },
       queriesLog: true,
+      ...(exceptions ? { exceptions: WASI_PROC_V3_EXCEPTIONS_V1 } : {}),
       maxMemoryBytes: 4 * 1024 * 1024,
       maxFuel: 10_000_000,
     })
     const desc = await readWasiProcV3Descriptor(cas, descRef)
+    expect(desc.exceptions).toBe(exceptions ? WASI_PROC_V3_EXCEPTIONS_V1 : undefined)
 
     const drive1 = await seedVfsTree(cas, { '/hello.txt': 'from-prolly-vfs', '/unrelated.txt': 'v1' })
     let metaValue = 42
@@ -369,6 +397,24 @@ describe('wasi-proc-v3: demand-paged VFS, direct host imports, /pkg store, spawn
     expect(res.reads.pure).toBe(false)
     expect(Object.keys(res.reads.entries)).toContain('/hello.txt')
     expect(res.reads.log).toHaveLength(1)
+
+    if (exceptions) {
+      // The exact same program and limits must fail admission without the opt-in,
+      // including after both EH modules have entered the compiled module cache.
+      const { exceptions: omitted, ...defaultDescriptor } = desc
+      expect(omitted).toBe(WASI_PROC_V3_EXCEPTIONS_V1)
+      const defaultRun = await executeWasiProcV3({ cas, descriptor: defaultDescriptor, inputs: {}, context: {}, partition: 'public' })
+      expect(defaultRun.output).toEqual({ rejected: 'wasi:module_rejected' })
+
+      const childTrap = buildEhWasi([0x08, 0])
+      expectValidEhWasm(childTrap)
+      const child = casRef(await cas.put(childTrap, [], 'public'))
+      const trapped = await executeWasiProcV3({
+        cas, descriptor: { ...desc, packages: { ...desc.packages, child } },
+        inputs: {}, context: { drive: drive1 }, partition: 'public', queryTopic,
+      })
+      expect(trapped.output).toEqual({ rejected: 'wasi:trapped' })
+    }
 
     // The alternate engine shares the host on every synchronous restart and
     // every child. A byte-for-byte audit also checks the full UsageVector.
@@ -457,5 +503,83 @@ describe('wasi-proc-v3: demand-paged VFS, direct host imports, /pkg store, spawn
     expect((audited.output as unknown as WasiProcV3Output).stdout).toBe('pure-result')
     expect(divergences).toHaveLength(1)
     expect(registry.isQuarantined('buggy-pure-jet')).toBe(true)
+  })
+})
+
+function buildEhWasi(code: number[], { recursive = false, importName }: {
+  recursive?: boolean; importName?: 'proc_exit' | 'random_get'
+} = {}): Uint8Array<ArrayBuffer> {
+  const hasImport = importName !== undefined
+  const types = [0x60, 0, 0]
+  if (importName === 'proc_exit') types.push(0x60, 1, 0x7f, 0)
+  if (importName === 'random_get') types.push(0x60, 2, 0x7f, 0x7f, 1, 0x7f)
+  const body = [0, ...code, 0x0b]
+  return Uint8Array.of(
+    0, 97, 115, 109, 1, 0, 0, 0,
+    ...section(1, [hasImport ? 2 : 1, ...types]),
+    ...(hasImport ? section(2, [1, ...str('wasi_snapshot_preview1'), ...str(importName), 0, 1]) : []),
+    ...section(3, recursive ? [2, 0, 0] : [1, 0]),
+    ...section(5, [1, 1, 1, 1]),
+    ...section(13, [1, 0, 0]),
+    ...section(7, [2, ...str('memory'), 2, 0, ...str('_start'), 0, Number(hasImport)]),
+    ...section(10, [recursive ? 2 : 1, ...uleb(body.length), ...body,
+      ...(recursive ? [4, 0, 0x10, Number(hasImport) + 1, 0x0b] : [])]),
+  )
+}
+
+async function runEhWasi(source: Uint8Array<ArrayBuffer>, maxFuel: number) {
+  expectValidEhWasm(source)
+  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+  const descriptor = validateWasiProcV3Descriptor({
+    format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE,
+    program: casRef(await cas.put(source, [], 'public')),
+    exceptions: WASI_PROC_V3_EXCEPTIONS_V1, maxMemoryBytes: 65_536, maxFuel,
+  })
+  return executeWasiProcV3({ cas, descriptor, inputs: {}, context: {}, partition: 'public' })
+}
+
+describe('wasi-proc-v3 exception isolation', () => {
+  const catchAll = [0x1f, 0x40, 1, 2, 0]
+  it.each([
+    ['fuel_exhausted', buildEhWasi([...catchAll, 0x03, 0x40, 0x0c, 0, 0x0b, 0x0b]), 30],
+    ['stack_exhausted', buildEhWasi([...catchAll, 0x10, 1, 0x0b], { recursive: true }), 100_000],
+    ['fuel_exhausted', buildEhWasi([...catchAll, 0x41, 0, 0x41, 10, 0x10, 0, 0x1a, 0x0b], { importName: 'random_get' }), 6],
+    ['trapped', buildEhWasi([0x08, 0]), 2],
+    ['trapped', buildEhWasi([0x00]), 2],
+  ] as const)('reports wasi:%s for an uncatchable failure (%#)', async (reason, source, fuel) => {
+    expect(await runEhWasi(source, fuel)).toEqual({
+      output: { rejected: `wasi:${reason}` }, reads: { entries: {}, dirs: {}, log: [], pure: false },
+    })
+  })
+
+  it('keeps proc_exit outside guest exception handling', async () => {
+    const source = buildEhWasi([...catchAll, 0x41, 7, 0x10, 0, 0x0b], { importName: 'proc_exit' })
+    expect((await runEhWasi(source, 100)).output).toMatchObject({ exitCode: 7 })
+  })
+
+  it('rejects the exception profile for continuation quanta', async () => {
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const source = buildEhWasi(caughtThrow)
+    expectValidEhWasm(source)
+    const result = await executeWasiProcV3({
+      cas, partition: 'public', inputs: { quantum: {} }, context: {},
+      descriptor: {
+        format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE,
+        exceptions: WASI_PROC_V3_EXCEPTIONS_V1,
+        program: casRef(await cas.put(source, [], 'public')), maxMemoryBytes: 65_536, maxFuel: 100,
+      },
+    })
+    expect(result.output).toEqual({ rejected: 'wasi:module_rejected' })
+  })
+
+  it('omits the default descriptor field and rejects unknown exception profiles', () => {
+    const descriptor = {
+      format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE,
+      program: casRef('a'.repeat(64)), maxMemoryBytes: 65_536, maxFuel: 100,
+    }
+    expect(validateWasiProcV3Descriptor({ ...descriptor, exceptions: undefined })).toStrictEqual(descriptor)
+    for (const exceptions of [null, true, 'wasm-eh-v2']) {
+      expect(() => validateWasiProcV3Descriptor({ ...descriptor, exceptions })).toThrow('WASI_PROC_V3_DESCRIPTOR_INVALID')
+    }
   })
 })

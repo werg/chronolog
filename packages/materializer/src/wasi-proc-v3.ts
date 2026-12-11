@@ -29,6 +29,7 @@ import {
   instrumentWasmModule,
   WASM_DEPTH_GLOBAL_EXPORT,
   WASM_FUEL_GLOBAL_EXPORT,
+  WASM_GROW_REFUSED_GLOBAL_EXPORT,
   WASM_MAX_CALL_DEPTH,
   WasmModuleRejectedError,
   WasmStackExhaustedError,
@@ -54,6 +55,7 @@ import {
 
 export const WASI_PROC_V3_DESCRIPTOR_FORMAT = 'chronolog-wasi-process-descriptor/v2' as const
 export const WASI_PROC_V3_PROFILE = 'wasi-proc-v3' as const
+export const WASI_PROC_V3_EXCEPTIONS_V1 = 'wasm-eh-v1' as const
 
 export interface WasiProcV3Descriptor {
   readonly format: typeof WASI_PROC_V3_DESCRIPTOR_FORMAT
@@ -64,6 +66,7 @@ export interface WasiProcV3Descriptor {
   readonly packages?: Readonly<Record<string, string>>
   /** Whether `chronolog_proc.{log_query,sql_*,source_*}` are enabled for this descriptor. */
   readonly queriesLog?: boolean
+  readonly exceptions?: typeof WASI_PROC_V3_EXCEPTIONS_V1
   readonly maxMemoryBytes: number
   readonly maxFuel: number
 }
@@ -147,7 +150,7 @@ export function validateWasiProcV3Descriptor(value: unknown): WasiProcV3Descript
     throw new Error('WASI_PROC_V3_DESCRIPTOR_INVALID')
   }
   for (const k of Object.keys(value)) {
-    if (!['format', 'profile', 'program', 'packages', 'queriesLog', 'maxMemoryBytes', 'maxFuel'].includes(k)) {
+    if (!['format', 'profile', 'program', 'packages', 'queriesLog', 'exceptions', 'maxMemoryBytes', 'maxFuel'].includes(k)) {
       throw new Error('WASI_PROC_V3_DESCRIPTOR_INVALID')
     }
   }
@@ -159,6 +162,9 @@ export function validateWasiProcV3Descriptor(value: unknown): WasiProcV3Descript
     throw new Error('WASI_PROC_V3_DESCRIPTOR_LIMITS_INVALID')
   }
   if (value.queriesLog !== undefined && typeof value.queriesLog !== 'boolean') {
+    throw new Error('WASI_PROC_V3_DESCRIPTOR_INVALID')
+  }
+  if (value.exceptions !== undefined && value.exceptions !== WASI_PROC_V3_EXCEPTIONS_V1) {
     throw new Error('WASI_PROC_V3_DESCRIPTOR_INVALID')
   }
   let packages: Record<string, string> | undefined
@@ -180,6 +186,7 @@ export function validateWasiProcV3Descriptor(value: unknown): WasiProcV3Descript
     program: value.program,
     ...(packages !== undefined ? { packages } : {}),
     ...(value.queriesLog !== undefined ? { queriesLog: value.queriesLog } : {}),
+    ...(value.exceptions !== undefined ? { exceptions: value.exceptions } : {}),
     maxMemoryBytes: value.maxMemoryBytes as number,
     maxFuel: value.maxFuel as number,
   }
@@ -255,8 +262,10 @@ interface CompiledV3Module {
 }
 const compiledV3Cache = new Map<string, CompiledV3Module>()
 
-function compileV3Module(wasmHash: string, bytes: Uint8Array, maxMemoryBytes: number): CompiledV3Module {
-  const key = `${wasmHash}:${maxMemoryBytes}`
+function compileV3Module(
+  wasmHash: string, bytes: Uint8Array, maxMemoryBytes: number, allowExceptions: boolean,
+): CompiledV3Module {
+  const key = `${wasmHash}:${maxMemoryBytes}:${allowExceptions}`
   const hit = compiledV3Cache.get(key)
   if (hit !== undefined) {
     compiledV3Cache.delete(key)
@@ -267,6 +276,7 @@ function compileV3Module(wasmHash: string, bytes: Uint8Array, maxMemoryBytes: nu
     allowWasiImports: true,
     allowPagesImports: true,
     allowProcImports: true,
+    allowExceptions,
     memoryMaxBytes: maxMemoryBytes,
   })
   const mod: CompiledV3Module = { bytes: instrumented.bytes }
@@ -792,6 +802,23 @@ class WasiExitSignal extends Error {
     super(`WASI_EXIT:${code}`)
     this.code = code
   }
+}
+
+class WasiGuestTrap extends Error {}
+
+let trapHostInterrupt: (() => never) | undefined
+
+function trapInterruptedWasm(): never {
+  // A Wasm trap crosses the import boundary without becoming a catchable JS exception.
+  // (module (func (export "abort") unreachable))
+  trapHostInterrupt ??= new WebAssembly.Instance(new WebAssembly.Module(Uint8Array.of(
+    0, 97, 115, 109, 1, 0, 0, 0,
+    1, 4, 1, 0x60, 0, 0,
+    3, 2, 1, 0,
+    7, 9, 1, 5, 97, 98, 111, 114, 116, 0, 0,
+    10, 5, 1, 3, 0, 0x00, 0x0b,
+  ))).exports.abort as () => never
+  return trapHostInterrupt()
 }
 
 class PendingProcQueryError extends Error {
@@ -1546,9 +1573,23 @@ function runSingleWasmInstance(
     },
   }
 
+  const allowExceptions = shared.descriptor.exceptions === WASI_PROC_V3_EXCEPTIONS_V1
+  let hostInterrupt: { error: unknown } | undefined
+  const protectImports = (table: typeof wasi): typeof wasi => {
+    if (!allowExceptions) return table
+    return Object.fromEntries(Object.entries(table).map(([name, fn]) => [name, (...args: never[]) => {
+      if (hostInterrupt !== undefined) return trapInterruptedWasm()
+      try {
+        return fn(...args)
+      } catch (error) {
+        hostInterrupt = { error }
+        return trapInterruptedWasm()
+      }
+    }]))
+  }
   const imports: WebAssembly.Imports = {
-    wasi_snapshot_preview1: wasi,
-    chronolog_proc: chronologProc,
+    wasi_snapshot_preview1: protectImports(wasi),
+    chronolog_proc: protectImports(chronologProc),
   }
   // Hash the actual metered module, including the memory cap. Only give the
   // local engine a copy so it cannot modify the canonical audit's input.
@@ -1567,16 +1608,26 @@ function runSingleWasmInstance(
     const start = exports._start
     if (typeof start !== 'function') throw new WasmModuleRejectedError('missing_start_export')
     ;(start as () => void)()
+    if (hostInterrupt !== undefined) throw hostInterrupt.error
     syncFuelFromWasm()
-  } catch (err) {
+  } catch (error) {
+    const err = hostInterrupt === undefined ? error : hostInterrupt.error
     if (err instanceof WasiExitSignal) {
       exitCode = err.code
     } else if (err instanceof PendingProcQueryError || err instanceof MissingDependencyError || err instanceof FuelExhaustedError || err instanceof WasmStackExhaustedError || err instanceof WasmModuleRejectedError) {
       throw err
     } else {
       syncFuelFromWasm()
-      if ((runtime.fuelGlobal.value as bigint) <= 0n) throw new FuelExhaustedError()
+      const remaining = runtime.fuelGlobal.value as bigint
+      if (remaining < 0n || (!allowExceptions && remaining === 0n)) throw new FuelExhaustedError()
       if ((runtime.depthGlobal.value as number) > WASM_MAX_CALL_DEPTH) throw new WasmStackExhaustedError()
+      if (allowExceptions && hostInterrupt === undefined &&
+          (exports[WASM_GROW_REFUSED_GLOBAL_EXPORT] as WebAssembly.Global).value === 0) {
+        const Exception = (WebAssembly as typeof WebAssembly & { Exception?: typeof Error }).Exception
+        if (err instanceof WebAssembly.RuntimeError || (Exception !== undefined && err instanceof Exception)) {
+          throw new WasiGuestTrap()
+        }
+      }
       throw err
     }
   }
@@ -1601,6 +1652,9 @@ export async function executeWasiProcV3(options: ExecuteWasiProcV3Options): Prom
     return { output: { rejected: 'wasi:invalid_input' }, reads: { entries: {}, dirs: {}, log: [], pure: false } }
   }
   if (isRecord(inputs.quantum)) {
+    if (descriptor.exceptions === WASI_PROC_V3_EXCEPTIONS_V1) {
+      return { output: { rejected: 'wasi:module_rejected' }, reads: { entries: {}, dirs: {}, log: [], pure: false } }
+    }
     const qRes = await executeWasiProcV3Quantum({
       cas,
       programRef: descriptor.program,
@@ -1651,7 +1705,9 @@ export async function executeWasiProcV3(options: ExecuteWasiProcV3Options): Prom
       if (cached !== undefined) return cached
       const exec = resolveExecutableWasm(cas, ref, partition, onMissing, bin)
       const resolved = {
-        mod: compileV3Module(exec.wasmHash, exec.bytes, descriptor.maxMemoryBytes),
+        mod: compileV3Module(
+          exec.wasmHash, exec.bytes, descriptor.maxMemoryBytes, descriptor.exceptions === WASI_PROC_V3_EXCEPTIONS_V1,
+        ),
         defaults: exec.toolEnv ?? {},
       }
       if (programs.size < MAX_COMPILED_CACHE) programs.set(key, resolved)
@@ -1731,6 +1787,7 @@ export async function executeWasiProcV3(options: ExecuteWasiProcV3Options): Prom
           }
           if (err instanceof FuelExhaustedError) return { output: { rejected: 'wasi:fuel_exhausted' }, reads: { entries: {}, dirs: {}, log: [], pure: false } }
           if (err instanceof WasmStackExhaustedError) return { output: { rejected: 'wasi:stack_exhausted' }, reads: { entries: {}, dirs: {}, log: [], pure: false } }
+          if (err instanceof WasiGuestTrap) return { output: { rejected: 'wasi:trapped' }, reads: { entries: {}, dirs: {}, log: [], pure: false } }
           if (err instanceof WasmModuleRejectedError) return { output: { rejected: 'wasi:module_rejected' }, reads: { entries: {}, dirs: {}, log: [], pure: false } }
           throw err
         }
