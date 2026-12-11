@@ -19,9 +19,11 @@ import {
   type VerifyResultNode,
 } from '@chronolog/records'
 import type { WasiDerivationRunner } from '@chronolog/materializer'
-import { check as tlaCheck, prove as tlaProve, type CheckResult, type ProveResult } from 'tla-ts'
+import { check as tlaCheck, parseConfig, prove as tlaProve, type CheckResult, type ModelConfig, type ProveResult } from 'tla-ts'
 
 export const TLA_TS_VERSION = '0.0.10'
+// Changes to verdict or scope semantics must not reuse an existing derivation identity.
+export const TLA_DRIVER_VERSION = 'chronolog.2'
 
 /**
  * Deterministic TLA+ verifier descriptor (`chronolog-verify-engine/v1`).
@@ -31,14 +33,18 @@ export const TLA_TS_VERSION = '0.0.10'
 export const TLA_TS_VERIFIER_DESCRIPTOR_OBJ = {
   format: 'chronolog-verify-engine/v1' as const,
   tool: 'tla-ts',
-  version: TLA_TS_VERSION,
+  version: `${TLA_TS_VERSION}+${TLA_DRIVER_VERSION}`,
   protocol: 'chronolog-verify/v1' as const,
   files: {} as Readonly<Record<string, string>>,
 }
 
 let cachedDescriptor: { readonly bytes: Uint8Array; readonly ref: string; readonly hashes: Readonly<Record<string, string>> } | null = null
 
-const TLA_TS_PINNED_FILES = ['dist/index.js', 'dist/run.js', 'dist/prove.js'] as const
+// The ESM entry points delegate parsing and checking to separate distribution chunks.
+const TLA_TS_PINNED_FILES = [
+  'dist/index.js', 'dist/run.js', 'dist/prove.js', 'dist/transfer.js', 'dist/worker.js',
+  'dist/deciders.js', 'dist/compile.js', 'dist/tlapm.js', 'dist/parallel-worker.js', 'dist/prove-worker.js',
+] as const
 
 /** Compute and cache the pinned file hashes for the installed `tla-ts` distribution. */
 export async function loadPinnedTlaTsDescriptor(): Promise<{
@@ -60,10 +66,7 @@ export async function loadPinnedTlaTsDescriptor(): Promise<{
     hashes[rel] = bytesToHex(sha256Sync(raw))
   }
   const bytes = utf8(canonicalJson({
-    format: 'chronolog-verify-engine/v1',
-    tool: 'tla-ts',
-    version: TLA_TS_VERSION,
-    protocol: 'chronolog-verify/v1',
+    ...TLA_TS_VERIFIER_DESCRIPTOR_OBJ,
     files: hashes,
   }))
   const ref = casRef(computeCasHash(bytes, []))
@@ -163,27 +166,45 @@ function serializeViolationTrace(result: CheckResult): JsonValue[] {
  * - Any budget exhaustion returns `verdict: 'inconclusive'` (never `'proved'`).
  */
 export async function runTlaCheck(options: RunTlaCheckOptions): Promise<TlaCheckVerdict> {
+  return checkModel(options, modelConfig(options.config, options.checkDeadlock))
+}
+
+function modelConfig(source: string, checkDeadlock?: boolean): ModelConfig {
+  // The option supplies a default. TLC rejects duplicate directives, so an explicit
+  // setting in the spec wins even when the option differs. Comments have no effect.
+  if (checkDeadlock === false) {
+    try {
+      return parseConfig(`${source}\nCHECK_DEADLOCK FALSE\n`)
+    } catch {
+      return parseConfig(source)
+    }
+  }
+  return parseConfig(source)
+}
+
+async function checkModel(
+  options: Omit<RunTlaCheckOptions, 'config' | 'checkDeadlock'>,
+  config: ModelConfig,
+): Promise<TlaCheckVerdict> {
   const maxStates = options.maxStates ?? 100_000
   const maxDepth = options.maxDepth ?? 64
   if (!Number.isSafeInteger(maxStates) || maxStates < 1) throw new Error('TLA_INVALID_MAX_STATES')
   if (!Number.isSafeInteger(maxDepth) || maxDepth < 1) throw new Error('TLA_INVALID_MAX_DEPTH')
 
-  const configText = options.checkDeadlock === false && !/CHECK_DEADLOCK/u.test(options.config)
-    ? `${options.config.trimEnd()}\nCHECK_DEADLOCK FALSE\n`
-    : options.config
-
   const modules = options.modules ?? {}
+  let skippedInvariant = false
   let result: CheckResult
   try {
     result = await tlaCheck({
       source: options.source,
-      config: configText,
+      config,
       workers: 1,
       seed: 0n,
       livenessCheck: options.livenessCheck ?? 'default',
       ...(options.maxSetSize === undefined ? {} : { maxSetSize: options.maxSetSize }),
       loadModule: name => modules[name] ?? modules[`${name}.tla`],
       onProgress: progress => {
+        if (progress.kind === 'constant-level-invariant') skippedInvariant = true
         if (progress.kind === 'progress') {
           const { distinctStates, generatedStates, depth } = progress.statistics
           if (distinctStates > maxStates) {
@@ -237,9 +258,16 @@ export async function runTlaCheck(options: RunTlaCheckOptions): Promise<TlaCheck
   }
 
   if (result.status === 'success') {
+    // tla-ts can finish successfully without visiting a state or evaluating an invariant.
+    // A deadlock-only check remains meaningful, but an empty set of checks does not.
+    const hasChecks = config.checkDeadlock || config.invariants.length > 0 || config.postconditions.length > 0 ||
+      (options.livenessCheck !== 'off' && config.properties.length > 0)
+    const reason = result.distinctStates === 0 ? 'empty_state_space'
+      : skippedInvariant ? 'constant_level_invariant'
+        : !hasChecks ? 'no_active_checks' : null
     return {
-      verdict: 'proved',
-      reason: null,
+      verdict: reason === null ? 'proved' : 'inconclusive',
+      reason,
       distinctStates: result.distinctStates,
       generatedStates: result.generatedStates,
       depth: result.depth,
@@ -423,7 +451,7 @@ TraceMatched == traceIdx <= Len(TraceLog)
   })
 
   // If TraceStep cannot match a recorded transition, traceIdx stops early and deadlocks!
-  if (checkRes.verdict === 'proved' && checkRes.depth < states.length) {
+  if ((checkRes.verdict === 'proved' || checkRes.reason === 'empty_state_space') && checkRes.depth < states.length) {
     return {
       ...checkRes,
       verdict: 'refuted',
@@ -471,35 +499,8 @@ export function parseTlaCfgCheckedObligations(cfgSource: string): {
   readonly invariants: ReadonlySet<string>
   readonly properties: ReadonlySet<string>
 } {
-  const withoutBlock = cfgSource.replace(/\(\*[\s\S]*?\*\)/gu, ' ')
-  const invariants = new Set<string>()
-  const properties = new Set<string>()
-  let section: 'none' | 'inv' | 'prop' = 'none'
-  const KEYWORDS = new Set([
-    'INIT', 'NEXT', 'SPECIFICATION', 'CONSTANT', 'CONSTANTS', 'INVARIANT', 'INVARIANTS',
-    'PROPERTY', 'PROPERTIES', 'CONSTRAINT', 'CONSTRAINTS', 'ACTION_CONSTRAINT',
-    'ACTION_CONSTRAINTS', 'SYMMETRY', 'VIEW', 'CHECK_DEADLOCK', 'ALIAS', 'POSTCONDITION',
-  ])
-  for (const rawLine of withoutBlock.split(/\r?\n/u)) {
-    const line = rawLine.replace(/\\\*.*$/u, '').trim()
-    if (line.length === 0) continue
-    const tokens = line.split(/\s+/u)
-    for (const tok of tokens) {
-      if (KEYWORDS.has(tok)) {
-        section = (tok === 'INVARIANT' || tok === 'INVARIANTS')
-          ? 'inv'
-          : (tok === 'PROPERTY' || tok === 'PROPERTIES')
-            ? 'prop'
-            : 'none'
-        continue
-      }
-      if (/^[A-Za-z_][A-Za-z0-9_]*$/u.test(tok)) {
-        if (section === 'inv') invariants.add(tok)
-        else if (section === 'prop') properties.add(tok)
-      }
-    }
-  }
-  return { invariants, properties }
+  const config = parseConfig(cfgSource)
+  return { invariants: new Set(config.invariants), properties: new Set(config.properties) }
 }
 
 /**
@@ -573,28 +574,26 @@ export function createTlaTsDerivationRunner(options?: { readonly engineRef?: str
       if (configFile === undefined || files[configFile] === undefined) throw new Error('TLA_DRV_CONFIG_MISSING')
       const maxStates = typeof params.maxStates === 'number' ? params.maxStates : 100_000
       const maxDepth = typeof params.maxDepth === 'number' ? params.maxDepth : 64
-      const checkDeadlock = params.checkDeadlock !== false
+      const config = modelConfig(files[configFile], params.checkDeadlock !== false)
       const livenessCheck: 'default' | 'off' | 'final' = params.livenessCheck === 'off' || params.livenessCheck === 'final' ? params.livenessCheck : 'default'
       const configHash = bytesToHex(sha256Sync(utf8(files[configFile])))
-      const cfgObligations = parseTlaCfgCheckedObligations(files[configFile])
-      const res = await runTlaCheck({
+      const declared = params.obligations
+      if (declared !== undefined && (
+        !Array.isArray(declared) || declared.length === 0 ||
+        !declared.every((name): name is string => typeof name === 'string' && name.trim().length > 0)
+      )) throw new Error('TLA_DRV_INVALID_OBLIGATIONS')
+      const res = await checkModel({
         source: files[mainModule],
-        config: files[configFile],
         modules,
         maxStates,
         maxDepth,
-        checkDeadlock,
         livenessCheck,
-      })
-      const explicitObligations = Array.isArray(params.obligations)
-      const declaredObligations = explicitObligations
-        ? (params.obligations as unknown[]).filter((x): x is string => typeof x === 'string')
-        : ['model']
+      }, config)
+      const declaredObligations: string[] = declared ?? ['model']
       const isCheckedByCfg = (name: string): boolean => {
-        if (!explicitObligations && name === 'model') return true
-        if (cfgObligations.invariants.has(name)) return true
-        if (livenessCheck !== 'off' && cfgObligations.properties.has(name)) return true
-        return false
+        if (declared === undefined) return livenessCheck !== 'off' || config.properties.length === 0
+        if (config.invariants.includes(name)) return true
+        return livenessCheck !== 'off' && config.properties.includes(name)
       }
       let hasUncheckedObligation = false
       const obligations: VerifyObligationResult[] = declaredObligations.map(name => {
@@ -632,7 +631,7 @@ export function createTlaTsDerivationRunner(options?: { readonly engineRef?: str
           mainModule,
           configFile,
           configSha256: configHash,
-          checkDeadlock,
+          checkDeadlock: config.checkDeadlock,
           livenessCheck,
           maxStates,
           maxDepth,
