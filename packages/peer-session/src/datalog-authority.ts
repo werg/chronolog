@@ -137,11 +137,11 @@ export interface GuestWritesRegister {
 /** How much guests may write per `windowMs` (counted by the sequencer, `INGRESS_RATE_LIMITED`). */
 export interface GuestLimits {
   readonly windowMs?: number
-  /** Facts per guest key. */
+  /** Facts per guest key. A guest's `putContent` batch counts as one fact. */
   readonly perKey?: number
-  /** Facts per signed-in account, over all its keys. */
+  /** Facts per signed-in account, over all its keys (content batches included). */
   readonly perAccount?: number
-  /** Facts by all guests of the log together. */
+  /** Facts by all guests of the log together (content batches included). */
   readonly perLog?: number
   /** Largest guest fact, in encoded bytes. */
   readonly maxFactBytes?: number

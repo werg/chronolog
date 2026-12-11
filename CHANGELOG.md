@@ -7,6 +7,7 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 ## Unreleased
 
 - `chronolog_proc.inflate_raw` (and `inflateRawBounded` in `@chronolog/records`) returns the same answer on every host. It used native `node:zlib` on Node and `fflate` on browsers and Workers, and the two disagree on malformed streams: zlib refuses an empty stream and a stored block whose NLEN is not the complement of LEN, fflate inflates them. A `wasi-proc-v3` guest fed such a stream saw `-1` on Node and the data elsewhere, so replicas could compute different outputs for the same derivation. It now always uses `fflate`, refuses an empty stream, and sizes its one output buffer at `min(limit, 1032 x input) + 1` bytes (the fflate path previously grew without bound before checking the limit).
+- A guest's content upload (`putContent`) counts against the log's guest limits (`guest_writes.limits`: `perKey`, `perAccount`, `perLog`), one per batch, as a guest's fact does; past them the service refuses it with `CONTENT_RATE_LIMITED:INGRESS_RATE_LIMITED`. Since guests could upload content, a log open to `anyone` let any key store and retain public content on its service without bound. Members' uploads are unchanged.
 
 - A reader can set `maxContinuationReplaySteps` to recover a bounded execution tail when the log checkpoint falls between signed commands. Each missing predecessor must reproduce its exact step reference before the next execution. Overlapping requests for the same step share one run on a table.
 

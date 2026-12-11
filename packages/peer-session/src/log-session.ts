@@ -3052,6 +3052,15 @@ export class LogService {
     if (encodeSignedFact(fact).byteLength > limits.maxFactBytes) {
       return { ok: false, code: 'UNAUTHORIZED', reason: `GUEST_FACT_TOO_LARGE: a guest's fact is at most ${limits.maxFactBytes} bytes` }
     }
+    return this.#countGuestRequest(log, keyHex, guest, nowMs)
+  }
+
+  /**
+   * Count one guest request (a fact, or a `putContent` batch) in this window against the log's
+   * guest limits: its key's, its account's and all guests' together.
+   */
+  #countGuestRequest(log: HostLogState, keyHex: string, guest: { readonly account: string | null }, nowMs: number): SubmitEntryResult | null {
+    const limits = guestLimitsOf(log.authority.guestWrites!)
     const bucket = Math.floor(nowMs / limits.windowMs)
     let w = this.#guestWindows.get(log.genesis.logId)
     if (w === undefined || w.bucket !== bucket || w.windowMs !== limits.windowMs) {
@@ -4791,8 +4800,11 @@ export class LogService {
       if (!checked.ok) throw new Error(`CONTENT_UNAUTHORIZED:${checked.reason}`)
       const body: unknown = request.body
       const rawCredential: unknown = body !== null && typeof body === 'object' ? (body as Record<string, unknown>)['credential'] : undefined
+      let guest: { readonly account: string | null } | undefined
+      let guestNowMs = 0
       if (!authorityAllows(log.authorityEval, checked.signerHex, 'write', log.genesis.logId)) {
-        const guest = guestContentStanding(authorityGenesisOf(log.genesis, log.chain), log.authority, checked.signerHex, rawCredential, this.#tick(log))
+        guestNowMs = this.#tick(log)
+        guest = guestContentStanding(authorityGenesisOf(log.genesis, log.chain), log.authority, checked.signerHex, rawCredential, guestNowMs)
         if (guest === undefined) throw new Error('CONTENT_UNAUTHORIZED:REQUEST_UNAUTHORIZED:write')
       }
       const rawNodes: unknown = body !== null && typeof body === 'object' ? (body as Record<string, unknown>)['nodes'] : undefined
@@ -4824,6 +4836,12 @@ export class LogService {
         if (typeof r !== 'string' || !/^[0-9a-f]{64}$/u.test(r)) throw new Error('CONTENT_INVALID')
         if (!known.has(r) && (await this.#get<number>(LogStoreKeys.content(request.logId, r))) === null) throw new Error('CONTENT_ROOT_UNKNOWN')
         rootHashes.push(r)
+      }
+      // A guest's upload counts against the log's guest limits like a guest's fact: without it,
+      // anyone a log lets write as a guest could store and retain content without bound
+      if (guest !== undefined && (nodes.length > 0 || rootHashes.length > 0)) {
+        const refused = this.#countGuestRequest(log, checked.signerHex, guest, guestNowMs)
+        if (refused !== null && !refused.ok) throw new Error(`CONTENT_RATE_LIMITED:${refused.code}`)
       }
       if (nodes.length > 0) await this.cas.putManyVerified(nodes.map(n => ({ hash: n.hash, bytes: n.encoded, partition: 'public' as const })))
       for (const n of nodes) this.#put(LogStoreKeys.content(request.logId, n.hash), 1)
