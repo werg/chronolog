@@ -1,11 +1,19 @@
 ## Change and invariants
 
-<!-- What observable behavior changes? Which invariants must still hold? -->
+<!-- Describe the behavior and the result a broken implementation would produce. -->
 
 ## Verification
 
-<!-- See AGENTS.md and docs/VERIFICATION.md. Link each applicable test or model to the behavior it exercises. Explain any inapplicable layer or variant. -->
+<!-- Follow the [variant checklist](../docs/VERIFICATION.md#review-by-variant). For each applicable row, link the test or model, describe the negative case, and record the command and outcome. Explain exclusions. -->
 
-- [ ] Identify affected variants and exercise both success and failure paths.
-- [ ] List state-machine models, symbolic protocols, implementation properties and Lean proofs added or updated.
-- [ ] Include exact commands and results. Call out skipped checks, missing tools and inconclusive results explicitly.
+| Coverage | Variants and evidence |
+| --- | --- |
+| TLA+ exploration and mutation | |
+| Tamarin and ProVerif | |
+| Implementation, property and recovery tests | |
+| Lean exports and WASI checker | |
+| Browser, native and cross-host comparisons | |
+
+- [ ] Ran `pnpm verify:changes` against the PR base and addressed each requirement.
+- [ ] Ran `pnpm verify:all` or linked equivalent CI runs for this revision.
+- [ ] Listed skipped, blocked or inconclusive checks and any changed verifier identities.
