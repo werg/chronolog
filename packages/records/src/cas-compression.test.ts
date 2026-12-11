@@ -8,6 +8,7 @@ import {
   casBodyEncoding,
   decodeCasBody,
   encodeCasBody,
+  inflateRawBounded,
   isCompressedCasBody,
 } from './cas-body-encoding.js'
 import { ContentAddressedStore, encodeCasNode, hashCasNode, plainCasTransferBody, PUBLIC_CAS_STORE_PREFIX } from './cas.js'
@@ -203,5 +204,31 @@ describe('CAS transfer bodies', () => {
     // Bare leaves that only look like frames still verify as leaves.
     const lookalike = frame(4, Uint8Array.of(1, 2, 3, 4))
     expect(plainCasTransferBody(hash, lookalike, 4 << 20)).toBe(lookalike)
+  })
+})
+
+describe('inflateRawBounded (guest-visible inflate)', () => {
+  it('gives the same answer on every host, including for streams native zlib would refuse', () => {
+    const text = new TextEncoder().encode('chronolog '.repeat(200))
+    expect(inflateRawBounded(deflateSync(text), 1 << 20)).toEqual(text)
+    // A stored block whose NLEN is not ~LEN: native zlib throws "invalid stored block lengths",
+    // fflate inflates it. The result must not depend on whether node:zlib is reachable.
+    const badNlen = Uint8Array.of(0x01, 0x03, 0x00, 0x00, 0x00, 0x61, 0x62, 0x63)
+    expect(inflateRawBounded(badNlen, 1 << 20)).toEqual(Uint8Array.of(0x61, 0x62, 0x63))
+    // An empty stream is refused everywhere (fflate alone would return zero bytes, zlib throws).
+    expect(() => inflateRawBounded(new Uint8Array(0), 1 << 20)).toThrow(/INFLATE_EMPTY_INPUT/u)
+  })
+
+  it('never allocates past its bound', () => {
+    const zeros = new Uint8Array(4 * 1024 * 1024)
+    const bomb = deflateSync(zeros, { level: 9 })
+    expect(bomb.byteLength).toBeLessThan(8 * 1024)
+    expect(() => inflateRawBounded(bomb, 1 << 20)).toThrow(/INFLATE_MAX_BYTES_EXCEEDED/u)
+    // Exactly at the bound is accepted; one byte under it is not.
+    expect(inflateRawBounded(bomb, zeros.byteLength).byteLength).toBe(zeros.byteLength)
+    expect(() => inflateRawBounded(bomb, zeros.byteLength - 1)).toThrow(/INFLATE_MAX_BYTES_EXCEEDED/u)
+    // The output buffer is sized by what the input can expand to, not by the cap.
+    const small = deflateSync(Uint8Array.of(1, 2, 3))
+    expect(inflateRawBounded(small, 1 << 30).buffer.byteLength).toBeLessThanOrEqual(small.byteLength * 1032 + 1)
   })
 })

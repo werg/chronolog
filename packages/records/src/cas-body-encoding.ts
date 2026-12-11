@@ -67,14 +67,28 @@ export function deflateRawDeterministic(plain: Uint8Array, level: 0 | 1 | 2 | 3 
   return deflateSync(plain, { level })
 }
 
-/** Bounded RFC 1951 raw inflate (uses native node:zlib when available, falling back to fflate). */
+/**
+ * Most plain bytes one compressed byte can describe in RFC 1951: a length-258 match whose length
+ * and distance codes are one bit each (no extra bits) yields 258 bytes per 2 bits.
+ */
+const DEFLATE_MAX_RATIO = 1032
+
+/**
+ * Bounded RFC 1951 raw inflate whose result is the same on every host, for guest-visible
+ * (deterministic) use such as the `chronolog_proc.inflate_raw` host import.
+ *
+ * It always runs the pure `fflate` decoder, never native `node:zlib`: the two disagree on
+ * malformed streams (zlib rejects an empty stream and a stored block whose NLEN is not the one's
+ * complement of LEN, both of which fflate accepts), so choosing by host would let Node and
+ * browser/Workers replicas see different results for the same call. The output buffer is
+ * allocated once at `min(maxBytes, 1032 * input) + 1` bytes and never grows; a stream that fills
+ * the spare byte exceeds `maxBytes` and throws `INFLATE_MAX_BYTES_EXCEEDED`. An empty input throws.
+ */
 export function inflateRawBounded(compressed: Uint8Array, maxBytes: number): Uint8Array {
-  if (nativeZlib !== null) {
-    const out = nativeZlib.inflateRawSync(compressed, { maxOutputLength: maxBytes })
-    return new Uint8Array(out.buffer, out.byteOffset, out.byteLength)
-  }
-  const out = inflateSync(compressed)
-  if (out.byteLength > maxBytes) throw new RangeError('INFLATE_MAX_BYTES_EXCEEDED')
+  if (compressed.byteLength === 0) throw new RangeError('INFLATE_EMPTY_INPUT')
+  const limit = Math.max(0, Math.min(Math.floor(maxBytes), compressed.byteLength * DEFLATE_MAX_RATIO))
+  const out = inflateSync(compressed, { out: new Uint8Array(limit + 1) })
+  if (out.byteLength > limit) throw new RangeError('INFLATE_MAX_BYTES_EXCEEDED')
   return out
 }
 
