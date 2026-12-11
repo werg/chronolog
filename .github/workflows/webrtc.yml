@@ -44,6 +44,9 @@ jobs:
       - name: Verify identical computation hashes in Node and Chromium
         if: ${{ !cancelled() && steps.chromium.outcome == 'success' }}
         run: pnpm test:verify-determinism --require-browser
+      - name: Exercise Raft and BFT in a persistent worker across Chromium restart
+        if: ${{ !cancelled() && steps.chromium.outcome == 'success' }}
+        run: pnpm test:browser-consensus
       - name: Qualify portable SharedWorker and DedicatedWorker RTC endpoints
         if: ${{ !cancelled() && steps.chromium.outcome == 'success' }}
         run: pnpm exec tsx tools/test-worker-webrtc-endpoint.ts
@@ -60,6 +63,7 @@ jobs:
         with:
           name: package-browser-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
+            artifacts/browser-consensus/report.json
             artifacts/session-rtc/*.tgz
             artifacts/session-rtc/package/provenance.json
             artifacts/session-relay/*.tgz
