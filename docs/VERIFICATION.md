@@ -97,7 +97,7 @@ pnpm verify:all
 | Command | What must pass |
 | --- | --- |
 | `pnpm verify:formal --json artifacts/formal-summary.json` | Standard sources and reducer declarations, all symbolic proofs, Lean and all exports, every `packages/verify/src/**/*.test.ts` file, including the independent WASI checker |
-| `pnpm test:mutations --json artifacts/mutations.json` | All five [mutation groups](#implementation-and-proof-mutations) must fail at their named assertions or theorems |
+| `pnpm test:mutations --json artifacts/mutations.json` | All six [mutation groups](#implementation-and-proof-mutations) must fail at their named assertions or theorems |
 | `pnpm verify:crypto` | Every declared lemma and query with matching native results, plus both negative controls |
 | `pnpm verify:lean` and `pnpm verify:lean-export` | Core proofs, then warning-checked compilation and exact regeneration of the core and both ledger exports |
 | `pnpm test:strict` and `pnpm test:tools` | Serial Vitest run with every test file and assertion accounted for, plus Node tool tests including peer subprocesses and local loopback transport |
@@ -118,15 +118,16 @@ The strict commands reject incomplete Vitest reports. Keep the [verification bas
 
 ### Implementation and proof mutations
 
-`pnpm test:mutations` runs 26 deliberate defects in addition to the TLA+ and symbolic controls. It runs each original suite or Lean file first. A **killed** mutant means the named test detected the defect. A **survivor** means the tests passed despite the edit. An **invalid** result means the run did not demonstrate the intended failure. Survivors and invalid results both fail CI. These counts describe the selected defects only.
+`pnpm test:mutations` runs 31 deliberate defects in addition to the TLA+ and symbolic controls. It runs each original suite or Lean file first. A **killed** mutant means the named test detected the defect. A **survivor** means the tests passed despite the edit. An **invalid** result means the run did not demonstrate the intended failure. Survivors and invalid results both fail CI. These counts describe the selected defects only.
 
 | Group | Edits | Behavior the tests must catch |
 | --- | ---: | --- |
 | [reducer](../tools/mutations/reducer.json) | 6 | Empty budgets, shared inputs or results, modified upgrade state and ignored or interfering invariants |
 | [quickjs](../tools/mutations/quickjs.json) | 5 | Delayed result capture, reset after rejection, skipped last steps, incorrect counterexample coordinates and truthy verdicts |
-| [recovery](../tools/mutations/recovery.json) | 6 | Stale writers or deltas, writes after lost acknowledgments, incorrect splice replay and cross-partition writes |
+| [recovery](../tools/mutations/recovery.json) | 7 | Stale writers or deltas, writes after lost acknowledgments, incorrect splice replay and cross-partition writes |
 | [lean](../tools/mutations/lean.json) | 5 | Truncated theorem checks, unearned proof credit, incorrect source or body binding and disclosure of private references |
 | [proofs](../tools/mutations/proofs.json) | 4 | Dropped pending facts, inclusion outside the selected scope and extra debits in both ledger versions |
+| [wasm](../tools/mutations/wasm.json) | 4 | Skipped depth restore at an exception landing, and a guest-visible `inflate_raw` that is off by one at its limit, decodes with native zlib or leaks the decoder's own overflow error |
 
 For a focused run, use `pnpm test:mutations --group recovery`. The selected group can pass but its JSON has `complete: false`. Only the `proofs` group needs the pinned native Lean compiler. The `lean` group exercises the host certificate verifier and the bundled WASI checker.
 

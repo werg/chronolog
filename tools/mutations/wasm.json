@@ -6,5 +6,29 @@
     "replace": "else {\n        closeSegment()\n      }",
     "suite": "packages/verify/src/wasm-exceptions.test.ts",
     "test": "restores exact depth over 2,000 recursive unwinds"
+  },
+  {
+    "id": "wasm-inflate-raw-limit-off-by-one",
+    "source": "packages/records/src/cas-body-encoding.ts",
+    "find": "if (out.byteLength > limit) throw",
+    "replace": "if (out.byteLength > limit + 1) throw",
+    "suite": "packages/verify/src/inflate-raw-host-import.test.ts",
+    "test": "refuses every stream past the 16 MiB limit and accepts one that ends exactly on it"
+  },
+  {
+    "id": "wasm-inflate-raw-native-zlib",
+    "source": "packages/records/src/cas-body-encoding.ts",
+    "find": "out = inflateSync(compressed, { out: new Uint8Array(limit + 1) })",
+    "replace": "out = nativeZlib === null ? inflateSync(compressed, { out: new Uint8Array(limit + 1) }) : new Uint8Array(nativeZlib.inflateRawSync(compressed, { maxOutputLength: limit + 1 }))",
+    "suite": "packages/verify/src/inflate-raw-host-import.test.ts",
+    "test": "pins the streams on which fflate and native zlib disagree to one answer"
+  },
+  {
+    "id": "wasm-inflate-raw-stored-overrun-error",
+    "source": "packages/records/src/cas-body-encoding.ts",
+    "find": "error instanceof RangeError && typeof (error as { code?: unknown }).code !== 'number'",
+    "replace": "error instanceof RangeError && (error as { code?: unknown }).code !== undefined",
+    "suite": "packages/verify/src/inflate-raw-host-import.test.ts",
+    "test": "refuses every stream past the 16 MiB limit and accepts one that ends exactly on it"
   }
 ]
