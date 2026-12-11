@@ -352,4 +352,20 @@ describe('guest writes: writing to a public log without joining it', () => {
 
     await owned.close()
   }, 60_000)
+
+  it('a guest\'s content uploads count against the log\'s guest limits; a member\'s do not', async () => {
+    const { host, owned, genesis } = await guestbookPage()
+    await owned.setGuestWrites({ who: 'anyone', topics: ['book'], limits: { perKey: 2, windowMs: 86_400_000 } })
+    const guest = await LogApplicationSession.open({ genesis, identity: createLogIdentity(), host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+    await guest.sync()
+    const put = async (app: LogApplicationSession, text: string) =>
+      app.session.publishContent([await app.cas.put(new TextEncoder().encode(text), [], 'public')])
+    expect(await put(guest, 'guest upload 1')).toBe(1)
+    expect(await put(guest, 'guest upload 2')).toBe(1)
+    // The third upload in the window passes the guest's per-key limit: refused, nothing stored
+    await expect(put(guest, 'guest upload 3')).rejects.toThrow(/CONTENT_RATE_LIMITED:INGRESS_RATE_LIMITED/u)
+    // A member uploads without a guest limit
+    for (let i = 0; i < 4; i++) expect(await put(owned, `member upload ${i}`)).toBe(1)
+    await Promise.all([guest.close(), owned.close()])
+  }, 60_000)
 })
