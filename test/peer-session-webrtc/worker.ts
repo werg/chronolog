@@ -18,9 +18,13 @@ const introductions: Array<ReturnType<typeof createHttpWebRtcSignaling>> = []
 let name = '', bootstrap: Bootstrap | undefined, signalFailure: Error | undefined
 const observed: EphemeralSignal[] = []
 
+// Retain the module across offline reopening after the HTTP fixture stops.
+let quickjs: WebAssembly.Module | undefined
 async function open(cached = false): Promise<void> {
   if (device === undefined || bootstrap === undefined) throw new Error('AUTHORED_RTC_BOOTSTRAP_REQUIRED')
+  quickjs ??= await WebAssembly.compileStreaming(fetch('/quickjs.wasm'))
   session = await createApplicationSession({
+    wasmModule: quickjs,
     device,
     definition,
     ...(cached

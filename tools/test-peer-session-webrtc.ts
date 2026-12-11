@@ -2,10 +2,11 @@ import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { once } from 'node:events'
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
+import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { parseArgs } from 'node:util'
 
 import {
@@ -38,7 +39,10 @@ const forbidden = Object.values(bundle.metafile.outputs).flatMap(value => Object
   .filter(([name, contribution]) => contribution.bytesInOutput > 0 && /(?:werift|transport-webrtc\/src\/native|materializer-doltlite|agent-service|transport-tendriller|runtime-workerd)/u.test(name))
   .map(([name]) => name))
 assert.deepEqual(forbidden, [], 'The Worker data plane must not import native SQL or hosted application paths')
-const files = await Promise.all(['authored-rtc-page.js', 'authored-rtc-worker.js'].map(async file => {
+const materializer = createRequire(join(workspace, 'packages/materializer/package.json'))
+const quickjs = dirname(materializer.resolve('@jitl/quickjs-ng-wasmfile-release-sync/package.json'))
+await copyFile(join(quickjs, 'dist/emscripten-module.wasm'), join(output, 'quickjs.wasm'))
+const files = await Promise.all(['authored-rtc-page.js', 'authored-rtc-worker.js', 'quickjs.wasm'].map(async file => {
   const bytes = await readFile(join(output, file)); return { file, bytes: bytes.length, sha256: digest(bytes) }
 }))
 const inputs = Object.fromEntries(await Promise.all(Object.keys(bundle.metafile.inputs).sort().map(async file => [file, digest(await readFile(resolve(workspace, file)))] as const)))
@@ -81,11 +85,11 @@ const server = createServer((request, response) => {
       result.headers.forEach((value, name) => response.setHeader(name, value)); response.writeHead(result.status); response.end(bytes); return
     }
     if (path === '/favicon.ico') { response.writeHead(204); response.end(); return }
-    const file = new Map([['/authored-rtc-page.js', 'authored-rtc-page.js'], ['/authored-rtc-worker.js', 'authored-rtc-worker.js']]).get(path)
+    const file = files.find(asset => '/' + asset.file === path)?.file
     const bytes = path === '/' ? Buffer.from('<!doctype html><meta charset="utf-8"><title>Peer authored RTC qualification</title><script type="module" src="/authored-rtc-page.js"></script>')
       : file === undefined ? null : await readFile(join(output, file))
     if (bytes === null) { host.applicationRequests++; response.writeHead(404); response.end(); return }
-    response.setHeader('Content-Type', path === '/' ? 'text/html' : 'application/javascript')
+    response.setHeader('Content-Type', path === '/' ? 'text/html' : path === '/quickjs.wasm' ? 'application/wasm' : 'application/javascript')
     host.responseBytes += bytes.length; response.end(bytes)
   }
   void run().catch((error: unknown) => { errors.push(String(error)); response.writeHead(500); response.end('fixture request failed') })
@@ -133,7 +137,7 @@ try {
   introduction = createWebRtcOfferHandler({ allowedOrigins: [base], configuration: { iceServers: [] },
     authorize: request => request.headers.get('Authorization') === `Bearer ${token}`,
     createPeerConnection: configuration => createNativePeerConnection(configuration, {
-      iceInterfaceAddresses: { udp4: '127.0.0.1' }, iceUseIpv6: false, iceUseTcp: false,
+      iceInterfaceAddresses: { udp4: '127.0.0.1' }, iceAdditionalHostAddresses: ['127.0.0.1'], iceUseIpv6: false, iceUseTcp: false,
     }),
     onError(error) {
       const message = error instanceof Error ? error.message : String(error)
