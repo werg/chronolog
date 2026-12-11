@@ -26,6 +26,19 @@ export interface LogBranchConflict {
   readonly outcomes: readonly LogBranchOutcome[]
 }
 
+/** One public CAS node exported from a branch's local CAS overlay for explicit promotion. */
+export interface LogBranchExportedCasNode {
+  readonly hash: string
+  readonly bytes: Uint8Array
+  readonly partition: 'public'
+}
+
+/** Bounds for `branch.exportCas(roots, options)`. */
+export interface LogBranchExportCasOptions {
+  readonly maxNodes?: number
+  readonly maxBytes?: number
+}
+
 /** Outcome of rebasing a local branch onto the parent log's current state. */
 export interface LogBranchRebaseResult {
   readonly rebased: number
@@ -87,6 +100,12 @@ export interface LogBranch {
    * Pass `attest: 'deferred'` to enqueue immediately without waiting for inline re-attestation.
    */
   publish(options?: { readonly indices?: readonly number[]; readonly attest?: boolean | 'deferred' }): Promise<readonly LogOperation[]>
+  /**
+   * Read-only bounded export of reachable public CAS nodes for explicit opt-in promotion (for
+   * example, transferring a locally executed checkpoint DAG before `spawn({ initialCheckpointRoot })`).
+   * Never mutates the parent CAS or publishes branch entries.
+   */
+  exportCas?(roots: readonly string[], options?: LogBranchExportCasOptions): Promise<readonly LogBranchExportedCasNode[]>
   /** Unsubscribe and release branch resources. */
   close(): Promise<void>
 }
@@ -114,6 +133,7 @@ export interface SessionBranchEngine {
     readonly topicStates: Readonly<Record<string, unknown>>
   }>
   resetToParent(): Promise<void>
+  exportCas?(roots: readonly string[], options?: LogBranchExportCasOptions): Promise<readonly LogBranchExportedCasNode[]>
   close(): void
 }
 

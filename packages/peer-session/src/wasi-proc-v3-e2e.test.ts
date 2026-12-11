@@ -7,7 +7,7 @@ import {
   WASI_PROC_V3_DESCRIPTOR_FORMAT,
   WASI_PROC_V3_PROFILE,
 } from '@chronolog/materializer'
-import { casRef, MemoryBytesStore } from '@chronolog/records'
+import { casRef, ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { LogApplicationSession } from './log-application.js'
 import { admitPrincipal, createLog, createLogIdentity, LogService } from './log-session.js'
 
@@ -203,8 +203,19 @@ describe('wasi-proc-v3 end-to-end on LogApplicationSession', () => {
     expect(await readerStore.entries()).toEqual(before)
     expect(await reader.query('vfs', { query: 'stat', arguments: { path: '/out.txt' } })).toBeNull()
     await expect(scratch.publish()).rejects.toThrow('BRANCH_SCRATCHPAD_LOCAL_ONLY')
+    await expect(scratch.exportCas!(['not-a-hash'])).rejects.toThrow('BRANCH_EXPORT_INVALID_ROOT')
+    await expect(scratch.exportCas!([`cas:sha256-${scratchRoot}`], { maxNodes: 1, maxBytes: 1 })).rejects.toThrow('BRANCH_EXPORT_LIMIT_EXCEEDED')
+    const exported = await scratch.exportCas!([`cas:sha256-${scratchRoot}`])
+    expect(exported.length).toBeGreaterThan(0)
+    expect(exported.some(n => n.hash === scratchRoot)).toBe(true)
+    expect(await reader.cas.get(scratchRoot, 'public')).toBeNull()
+    expect(await readerStore.entries()).toEqual(before)
+    const promotedCas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    await promotedCas.putManyVerified(exported)
+    expect(await promotedCas.get(scratchRoot, 'public')).not.toBeNull()
     await scratch.close()
     await expect(scratch.query('vfs', null)).rejects.toThrow('BRANCH_CLOSED')
+    await expect(scratch.exportCas!([`cas:sha256-${scratchRoot}`])).rejects.toThrow('BRANCH_CLOSED')
     expect(await readerStore.entries()).toEqual(before)
 
     // Preview on a local branch first: runs real wasi-proc-v3 + vfs.applyFrom without touching parent log!

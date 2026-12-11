@@ -3101,6 +3101,12 @@ export class LogApplicationSession {
         await doRebase()
         return ops
       },
+      exportCas: async (roots, exportOpts = {}) => {
+        if (closed || this.#closed) throw new Error('BRANCH_CLOSED')
+        await rebasing
+        if (typeof engine.exportCas !== 'function') throw new Error('BRANCH_EXPORT_UNSUPPORTED')
+        return engine.exportCas(roots, exportOpts)
+      },
       close: async () => {
         if (closed) return
         closed = true

@@ -160,7 +160,7 @@ import { LogSessionStore } from './log-session-store.js'
 import type { ReducerSandbox } from '@chronolog/materializer'
 import type { DerivationClaimIndex, DerivationTable, DerivationAnswer, DerivationTableOptions, DerivePolicy } from '@chronolog/materializer/derivation-table'
 import { captureLogDeriveOptions } from './log-derive-options.js'
-import type { SessionBranchEngine } from './log-branch.js'
+import type { LogBranchExportCasOptions, LogBranchExportedCasNode, SessionBranchEngine } from './log-branch.js'
 import type * as DerivationTableModule from '@chronolog/materializer/derivation-table'
 
 /**
@@ -9542,6 +9542,51 @@ export class LogSession {
         const parent = await cloneParent()
         abort.signal.throwIfAborted()
         current = parent
+      },
+      exportCas: async (roots: readonly string[], exportOptions: LogBranchExportCasOptions = {}): Promise<readonly LogBranchExportedCasNode[]> => {
+        active()
+        abort.signal.throwIfAborted()
+        if (spec.label !== 'public') throw new Error('BRANCH_EXPORT_PRIVATE_DOMAIN_UNSUPPORTED')
+        const cas = scratchPrograms?.options.cas ?? this.#modulePrograms?.options.cas
+        if (cas === undefined) throw new Error('SESSION_NO_MODULE_PROGRAMS')
+        const maxNodes = exportOptions.maxNodes ?? 4096
+        const maxBytes = exportOptions.maxBytes ?? (32 * 1024 * 1024)
+        if (!Number.isSafeInteger(maxNodes) || maxNodes < 1 || !Number.isSafeInteger(maxBytes) || maxBytes < 1) {
+          throw new Error('BRANCH_EXPORT_INVALID_BOUNDS')
+        }
+        const queue: string[] = []
+        for (const raw of roots) {
+          if (typeof raw !== 'string') throw new Error('BRANCH_EXPORT_INVALID_ROOT')
+          const m = /^(?:cas:sha256-)?([0-9a-f]{64})$/iu.exec(raw)
+          if (!m) throw new Error('BRANCH_EXPORT_INVALID_ROOT')
+          queue.push(m[1]!.toLowerCase())
+        }
+        const seen = new Set<string>()
+        const out: LogBranchExportedCasNode[] = []
+        let totalBytes = 0
+        while (queue.length > 0) {
+          abort.signal.throwIfAborted()
+          const hash = queue.shift()!
+          if (seen.has(hash)) continue
+          seen.add(hash)
+          if (seen.size > maxNodes) throw new Error('BRANCH_EXPORT_LIMIT_EXCEEDED')
+          let node = await cas.get(hash, 'public')
+          if (node === null && scratchPrograms !== null) {
+            await fetchScratch([hash])
+            abort.signal.throwIfAborted()
+            node = await cas.get(hash, 'public')
+          }
+          if (node === null) throw new Error(`BRANCH_EXPORT_MISSING:${hash}`)
+          const raw = await cas.getRaw(hash, 'public')
+          if (raw === null) throw new Error(`BRANCH_EXPORT_MISSING:${hash}`)
+          totalBytes += raw.byteLength
+          if (totalBytes > maxBytes) throw new Error('BRANCH_EXPORT_LIMIT_EXCEEDED')
+          out.push({ hash, bytes: new Uint8Array(raw), partition: 'public' })
+          for (const link of node.links) {
+            if (!seen.has(link)) queue.push(link)
+          }
+        }
+        return out
       },
       close: () => {
         abort.abort(new Error('BRANCH_CLOSED'))
