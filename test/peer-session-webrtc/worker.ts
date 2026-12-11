@@ -1,5 +1,6 @@
 import { sha256 } from '@chronolog/canonical'
 import { bytesToHex, hexToBytes } from '@chronolog/protocol'
+import { createBuiltinRuntime, sqliteProvider } from '@chronolog/peer-session'
 import { createApplicationSession, openBrowserDevice } from '@chronolog/peer-session/worker'
 import { openWorkerWebRtcConnection, type WorkerWebRtcConnection } from '@chronolog/peer-session/webrtc'
 import { createHttpWebRtcSignaling } from '@chronolog/transport-webrtc'
@@ -18,12 +19,16 @@ const introductions: Array<ReturnType<typeof createHttpWebRtcSignaling>> = []
 let name = '', bootstrap: Bootstrap | undefined, signalFailure: Error | undefined
 const observed: EphemeralSignal[] = []
 
-// Retain the module across offline reopening after the HTTP fixture stops.
+// Checkpoint replay also requires SQLite. Keep both runtimes available across
+// device reopen after the HTTP server is permanently stopped.
+const builtins = createBuiltinRuntime({ providers: [sqliteProvider({ url: '/sqlite-cas.wasm' })] })
 let quickjs: WebAssembly.Module | undefined
 async function open(cached = false): Promise<void> {
   if (device === undefined || bootstrap === undefined) throw new Error('AUTHORED_RTC_BOOTSTRAP_REQUIRED')
   quickjs ??= await WebAssembly.compileStreaming(fetch('/quickjs.wasm'))
+  await builtins.load('chronolog:sqlite')
   session = await createApplicationSession({
+    builtins,
     wasmModule: quickjs,
     device,
     definition,
@@ -123,7 +128,7 @@ endpoint.addEventListener('message', event => {
       case 'state': return state()
       case 'reopen':
         await close(); device = await openBrowserDevice({ name }); await open(true); return state()
-      case 'close': await close(); return null
+      case 'close': await close(); builtins.close(); return null
       default: throw new Error('AUTHORED_RTC_FIXTURE_COMMAND_INVALID')
     }
   }

@@ -42,7 +42,8 @@ assert.deepEqual(forbidden, [], 'The Worker data plane must not import native SQ
 const materializer = createRequire(join(workspace, 'packages/materializer/package.json'))
 const quickjs = dirname(materializer.resolve('@jitl/quickjs-ng-wasmfile-release-sync/package.json'))
 await copyFile(join(quickjs, 'dist/emscripten-module.wasm'), join(output, 'quickjs.wasm'))
-const files = await Promise.all(['authored-rtc-page.js', 'authored-rtc-worker.js', 'quickjs.wasm'].map(async file => {
+await copyFile(join(workspace, 'packages/sqlite-cas/wasm/sqlite-cas.wasm'), join(output, 'sqlite-cas.wasm'))
+const files = await Promise.all(['authored-rtc-page.js', 'authored-rtc-worker.js', 'quickjs.wasm', 'sqlite-cas.wasm'].map(async file => {
   const bytes = await readFile(join(output, file)); return { file, bytes: bytes.length, sha256: digest(bytes) }
 }))
 const inputs = Object.fromEntries(await Promise.all(Object.keys(bundle.metafile.inputs).sort().map(async file => [file, digest(await readFile(resolve(workspace, file)))] as const)))
@@ -89,7 +90,7 @@ const server = createServer((request, response) => {
     const bytes = path === '/' ? Buffer.from('<!doctype html><meta charset="utf-8"><title>Peer authored RTC qualification</title><script type="module" src="/authored-rtc-page.js"></script>')
       : file === undefined ? null : await readFile(join(output, file))
     if (bytes === null) { host.applicationRequests++; response.writeHead(404); response.end(); return }
-    response.setHeader('Content-Type', path === '/' ? 'text/html' : path === '/quickjs.wasm' ? 'application/wasm' : 'application/javascript')
+    response.setHeader('Content-Type', path === '/' ? 'text/html' : path.endsWith('.wasm') ? 'application/wasm' : 'application/javascript')
     host.responseBytes += bytes.length; response.end(bytes)
   }
   void run().catch((error: unknown) => { errors.push(String(error)); response.writeHead(500); response.end('fixture request failed') })
