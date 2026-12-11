@@ -62,9 +62,14 @@ function faultyStore(): { readonly cas: ContentAddressedStore; readonly failing:
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
   const failing = new Set<string>()
   const getSync = cas.getSync.bind(cas)
+  const getSyncView = cas.getSyncView.bind(cas)
   cas.getSync = (hash, partition) => {
     if (failing.has(hash)) throw new Error(`EIO: injected read failure for ${hash}`)
     return getSync(hash, partition)
+  }
+  cas.getSyncView = (hash, partition) => {
+    if (failing.has(hash)) throw new Error(`EIO: injected read failure for ${hash}`)
+    return getSyncView(hash, partition)
   }
   return { cas, failing }
 }
