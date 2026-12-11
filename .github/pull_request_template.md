@@ -12,6 +12,7 @@
 | Tamarin and ProVerif | |
 | Implementation, property and recovery tests | |
 | Lean exports and WASI checker | |
+| Implementation and proof mutations, named failing assertions and survivors | |
 | Browser, native and cross-host comparisons | |
 
 - [ ] Ran `pnpm verify:changes` against the PR base and addressed each requirement.

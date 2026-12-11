@@ -6,7 +6,8 @@ import { verifyReducerEquivalence, verifyReducerInvariants, verifyReducerPackage
 
 const options = {
   initialState: { n: 0 },
-  inputArbitrary: fc.constant({ delta: 1 }),
+  // Generate fresh objects so a mutant cannot contaminate a later property.
+  inputArbitrary: fc.record({ delta: fc.constant(1) }),
   numRuns: 12,
   seed: 71,
 }

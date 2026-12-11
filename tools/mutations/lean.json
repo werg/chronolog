@@ -1,0 +1,42 @@
+[
+  {
+    "id": "lean-truncate-theorem-manifest",
+    "source": "packages/verify/src/lean.ts",
+    "find": "...theorems,",
+    "replace": "...theorems.slice(0, 1),",
+    "suite": "packages/verify/src/lean-cert.test.ts",
+    "test": "checks every reducer proof and reports the missing obligation after a partial success"
+  },
+  {
+    "id": "lean-credit-unchecked-obligation",
+    "source": "packages/verify/src/lean.ts",
+    "find": "status: checkedSet.has(req) ? 'proved' : 'failed'",
+    "replace": "status: 'proved'",
+    "suite": "packages/verify/src/lean-cert.test.ts",
+    "test": "credits only the theorems actually checked before a missing ledger obligation"
+  },
+  {
+    "id": "lean-skip-concrete-source-binding",
+    "source": "packages/verify/src/lean.ts",
+    "find": "cert.srcRef !== options.srcRef && cert.srcRef !== sourceCommitment",
+    "replace": "sourceCommitment !== undefined && cert.srcRef !== options.srcRef && cert.srcRef !== sourceCommitment",
+    "suite": "packages/verify/src/lean-cert.test.ts",
+    "test": "refutes a public certificate reused against another tree with identical entry bytes"
+  },
+  {
+    "id": "lean-omit-body-binding",
+    "source": "packages/verify/src/lean.ts",
+    "find": "[`${expectedNsPrefix}bodyHash`]: extracted.bodyHash,",
+    "replace": "",
+    "suite": "packages/verify/src/lean-cert.test.ts",
+    "test": "enforces on-log lean-cert $seals.specs with real ledger proof (BIND_CONST, namespace check, contract-pinned upgrades v1->v2, and exportName check)"
+  },
+  {
+    "id": "lean-retain-opened-certificate-ref",
+    "source": "packages/verify/src/lean.ts",
+    "find": "scope: sanitizedScope,",
+    "replace": "scope: result.scope,",
+    "suite": "packages/verify/src/lean-cert.test.ts",
+    "test": "enforces NANODA_WASM_SHA256 at runtime and supports salted private Lean inputs with contract-stable specRef across v1->v2 upgrades"
+  }
+]

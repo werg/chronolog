@@ -1,0 +1,42 @@
+[
+  {
+    "id": "quickjs-late-snapshot",
+    "source": "packages/materializer/src/prop-verify.ts",
+    "find": "first = canonicalJson(res1);\n            res2 = runOnce();",
+    "replace": "res2 = runOnce();\n            first = canonicalJson(res1);",
+    "suite": "packages/verify/src/reducer-verification.test.ts",
+    "test": "refutes aliased QuickJS results and never credits obligations skipped on failure"
+  },
+  {
+    "id": "quickjs-reset-after-rejection",
+    "source": "packages/materializer/src/prop-verify.ts",
+    "find": "const nextState = res1.ok ? res1.state : state;",
+    "replace": "const nextState = res1.ok ? res1.state : baseState;",
+    "suite": "packages/verify/src/quickjs-mutation.test.ts",
+    "test": "preserves the last accepted state across a deliberate rejection"
+  },
+  {
+    "id": "quickjs-skip-last-step",
+    "source": "packages/materializer/src/prop-verify.ts",
+    "find": "step < maxSteps;",
+    "replace": "step < maxSteps - 1;",
+    "suite": "packages/verify/src/quickjs-mutation.test.ts",
+    "test": "records the exact failing input and coordinates on the last step of the last run"
+  },
+  {
+    "id": "quickjs-shift-counterexample",
+    "source": "packages/materializer/src/prop-verify.ts",
+    "find": "'invariant_failed:' + invName, seed, run, step, payload: payloadIn",
+    "replace": "'invariant_failed:' + invName, seed, run, step: step + 1, payload: payloadIn",
+    "suite": "packages/verify/src/quickjs-mutation.test.ts",
+    "test": "records the exact failing input and coordinates on the last step of the last run"
+  },
+  {
+    "id": "quickjs-accept-truthy-invariant",
+    "source": "packages/materializer/src/prop-verify.ts",
+    "find": "deepCloneJson(res1)) === true;",
+    "replace": "deepCloneJson(res1)) !== false;",
+    "suite": "packages/verify/src/quickjs-mutation.test.ts",
+    "test": "requires a literal true verdict for an invariant to pass"
+  }
+]

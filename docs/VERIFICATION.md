@@ -97,6 +97,7 @@ pnpm verify:all
 | Command | What must pass |
 | --- | --- |
 | `pnpm verify:formal --json artifacts/formal-summary.json` | Standard sources and reducer declarations, all symbolic proofs, Lean and all exports, every `packages/verify/src/**/*.test.ts` file, including the independent WASI checker |
+| `pnpm test:mutations --json artifacts/mutations.json` | All five [mutation groups](#implementation-and-proof-mutations) must fail at their named assertions or theorems |
 | `pnpm verify:crypto` | Every declared lemma and query with matching native results, plus both negative controls |
 | `pnpm verify:lean` and `pnpm verify:lean-export` | Core proofs, then warning-checked compilation and exact regeneration of the core and both ledger exports |
 | `pnpm test:strict` and `pnpm test:tools` | Serial Vitest run with every test file and assertion accounted for, plus Node tool tests including peer subprocesses and local loopback transport |
@@ -107,13 +108,31 @@ pnpm verify:all
 | `pnpm test:browser-consensus` | Raft and BFT in a browser worker, strict persistence, fresh reads, shutdown and recovery from IndexedDB |
 | `pnpm test:quickjs-stack --require-all` | Identical stack boundaries on Node, Chromium, Firefox, WebKit and workerd. A missing host fails the check |
 | `pnpm test:session-webrtc` | Real Chromium worker and native peer, reconnect, host shutdown, offline writes, content, signals, local reopen and checkpoint |
-| `pnpm verify:all` | Change review, commit checks, tools, all four layers, the full serial suite including fuzz cases, protocol and browser checks, build and documentation links |
+| `pnpm verify:all` | Change review, commit checks, tools, all four layers, mutation tests, the full serial suite including fuzz cases, protocol and browser checks, build and documentation links |
 
-The [formal workflow](../.github/workflows/crypto-verification.yml) runs the strict four-layer command and retains its log and JSON. The report must be both `ok` and `complete`. A missing file, empty suite, repeated title in a file, skipped assertion, missing tool, stale export or failed control fails verification. The diagnostic options `verify:formal --skip-crypto --skip-lean` and `verify:crypto --allow-missing-tools` cannot qualify a change. The former still runs all JS verification tests, including the WASI checker.
+The [formal workflow](../.github/workflows/crypto-verification.yml) runs the mutation suite and the strict four-layer command as separate steps. It retains both logs and JSON reports. Each report must be both `ok` and `complete`. A missing file, empty suite, repeated title in a file, skipped assertion, missing tool, stale export or failed control fails verification. The diagnostic options `verify:formal --skip-crypto --skip-lean` and `verify:crypto --allow-missing-tools` cannot qualify a change. The former still runs all JS verification tests, including the WASI checker.
 
 The [quality workflow](../.github/workflows/ci.yml) separately enforces the change review, coverage thresholds, native protocol tests, portable runtimes, packaging and benchmarks. The ordinary test run treats all unhandled errors as failures. Only the instrumented pass tolerates Vitest 3's known worker update timeout. The [browser workflow](../.github/workflows/webrtc.yml) requires all three browsers and workerd. It retains the four-phase consensus report and the WebRTC session report. CI also exercises WebKit storage, cross-platform WASM, post-quantum interoperability and, on matching paths, reproducible SQLite and sequence proof builds. The local command cannot reproduce all runner operating systems.
 
 The strict commands reject incomplete Vitest reports. Keep the [verification baselines](../tools/lib/verification-report.mjs) and [full and native inventories](../tools/run-fast-tests.mjs) in sync with new coverage. Use `pnpm test` for a focused run or `pnpm test:fast` for an ordinary serial run. The latter can run on platforms that lack some required tools. Keep the strict CI checks required in the protected branch rules.
+
+### Implementation and proof mutations
+
+`pnpm test:mutations` runs 26 deliberate defects in addition to the TLA+ and symbolic controls. It runs each original suite or Lean file first. A **killed** mutant means the named test detected the defect. A **survivor** means the tests passed despite the edit. An **invalid** result means the run did not demonstrate the intended failure. Survivors and invalid results both fail CI. These counts describe the selected defects only.
+
+| Group | Edits | Behavior the tests must catch |
+| --- | ---: | --- |
+| [reducer](../tools/mutations/reducer.json) | 6 | Empty budgets, shared inputs or results, modified upgrade state and ignored or interfering invariants |
+| [quickjs](../tools/mutations/quickjs.json) | 5 | Delayed result capture, reset after rejection, skipped last steps, incorrect counterexample coordinates and truthy verdicts |
+| [recovery](../tools/mutations/recovery.json) | 6 | Stale writers or deltas, writes after lost acknowledgments, incorrect splice replay and cross-partition writes |
+| [lean](../tools/mutations/lean.json) | 5 | Truncated theorem checks, unearned proof credit, incorrect source or body binding and disclosure of private references |
+| [proofs](../tools/mutations/proofs.json) | 4 | Dropped pending facts, inclusion outside the selected scope and extra debits in both ledger versions |
+
+For a focused run, use `pnpm test:mutations --group recovery`. The selected group can pass but its JSON has `complete: false`. Only the `proofs` group needs the pinned native Lean compiler. The `lean` group exercises the host certificate verifier and the bundled WASI checker.
+
+To add a case, write an ordinary deterministic test first. Add an entry in the relevant [manifest directory](../tools/mutations) with a unique group-prefixed ID, source path, exact `find` and `replace` strings, the suite path and one exact test title. Keep each edit small. The [runner](../tools/test-mutations.mjs) applies each TypeScript edit in memory in a fresh Vitest process. It requires the same test inventory as the baseline and a failing assertion in the specified test. An unrelated failure, skip, crash or timeout cannot satisfy the check. If a refactor invalidates an edit, move it to the equivalent decision in the new code and confirm the assertion still catches it.
+
+For native Lean, mutate one line in a definition, leave the theorem unchanged and specify its name and expected diagnostic. The runner uses a temporary copy and checks the diagnostic location within that theorem. A broken definition that fails to compile before the proof earns no credit. Raise the [group minimum](../tools/lib/mutations.mjs) when adding cases.
 
 ### Review by variant
 

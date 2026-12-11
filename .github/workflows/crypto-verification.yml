@@ -28,10 +28,20 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile --ignore-scripts
       - name: Install Lean and leanexport
+        id: lean
         run: bash tools/install-lean.sh "$RUNNER_TEMP/lean"
       - name: Install pinned native proof checkers from official releases
+        id: provers
         run: bash tools/install-crypto-provers.sh "$RUNNER_TEMP/crypto-provers"
+      - name: Detect implementation and Lean definition mutations
+        if: ${{ !cancelled() && steps.lean.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -o pipefail
+          export PATH="$RUNNER_TEMP/lean/bin:$PATH"
+          pnpm test:mutations --json artifacts/mutations.json 2>&1 | tee mutation-tests.log
       - name: Verify all four layers without skips
+        if: ${{ !cancelled() && steps.provers.outcome == 'success' }}
         shell: bash
         run: |
           set -o pipefail
@@ -43,6 +53,8 @@ jobs:
         with:
           name: crypto-proofs-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
+            artifacts/mutations.json
+            mutation-tests.log
             artifacts/formal-summary.json
             formal-verification.log
           if-no-files-found: error

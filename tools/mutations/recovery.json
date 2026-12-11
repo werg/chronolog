@@ -1,0 +1,50 @@
+[
+  {
+    "id": "recovery-stale-writer",
+    "source": "packages/materializer/src/protocol-step-journal.ts",
+    "find": "expected: this.#bytes }, mutations",
+    "replace": "expected: await this.#store.get(this.#headKey) }, mutations",
+    "suite": "packages/materializer/src/protocol-runtime-journal.test.ts",
+    "test": "recovers checkpoints plus bounded deltas and fences old writers without rewriting large history per step"
+  },
+  {
+    "id": "recovery-continue-after-lost-ack",
+    "source": "packages/materializer/src/protocol-step-journal.ts",
+    "find": "this.#failed = true; this.#coreIndices.clear()",
+    "replace": "this.#coreIndices.clear()",
+    "suite": "packages/materializer/src/protocol-runtime-journal.test.ts",
+    "test": "treats a lost strict ACK as recovery-required and retains the actually committed transition"
+  },
+  {
+    "id": "recovery-accept-stale-delta",
+    "source": "packages/materializer/src/protocol-step-journal.ts",
+    "find": "index === null || index.revision !== effect.expectedRevision",
+    "replace": "index === null",
+    "suite": "packages/materializer/src/protocol-runtime-journal.test.ts",
+    "test": "refuses a stale delta even when it matches a stale caller snapshot"
+  },
+  {
+    "id": "recovery-retain-replaced-entries",
+    "source": "packages/materializer/src/protocol-delta.ts",
+    "find": "old.slice(change.from + change.remove)",
+    "replace": "old.slice(change.from)",
+    "suite": "packages/materializer/src/protocol-runtime-journal.test.ts",
+    "test": "replays a splice with its exact prefix, replacement and suffix after reopening"
+  },
+  {
+    "id": "recovery-check-only-first-group",
+    "source": "packages/materializer/src/partition-policy.ts",
+    "find": "for (const u of updates) {\n        const bound = this.#groupOfTopic",
+    "replace": "for (const u of updates.slice(0, 1)) {\n        const bound = this.#groupOfTopic",
+    "suite": "packages/materializer/src/partition-policy.test.ts",
+    "test": "enforces private-log control vs key-group isolation and visibility"
+  },
+  {
+    "id": "recovery-allow-mixed-settled-writes",
+    "source": "packages/materializer/src/partition-policy.ts",
+    "find": "updates.some(u => !settledScope.topics.has(u.topic))",
+    "replace": "updates.every(u => !settledScope.topics.has(u.topic))",
+    "suite": "packages/materializer/src/partition-policy.test.ts",
+    "test": "enforces public-log settled topic-scope write and query isolation and updates across $admission transitions"
+  }
+]
