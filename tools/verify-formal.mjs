@@ -1,12 +1,11 @@
 #!/usr/bin/env node
 import { spawnSync } from 'node:child_process'
 import console from 'node:console'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
-import { dirname, join, resolve } from 'node:path'
+import { mkdirSync, writeFileSync } from 'node:fs'
+import { dirname, resolve } from 'node:path'
 import process from 'node:process'
 import { parseArgs } from 'node:util'
-import { verificationSummary } from './lib/verification-report.mjs'
+import { runVitest, verificationSummary } from './lib/verification-report.mjs'
 
 const root = resolve(import.meta.dirname, '..')
 const { values } = parseArgs({ options: {
@@ -37,7 +36,6 @@ function report(summary) {
   console.log(json)
 }
 
-const workDir = mkdtempSync(join(tmpdir(), 'chronolog-verify-formal-'))
 try {
   run(process.execPath, ['tools/compile-std-programs.mjs', '--check'])
   run(process.execPath, ['tools/check-reducer-env.mjs'])
@@ -56,12 +54,8 @@ try {
     if (!match || Number(match[1]) < 62) throw new Error('Incomplete Lean core export')
     lean = { coreTheorems: Number(match[1]), exportBytes: Number(match[2]) }
   }
-  const path = join(workDir, 'verification.json')
-  run(process.execPath, [
-    'node_modules/vitest/vitest.mjs', 'run', 'packages/verify/src/', '--pool=forks',
-    '--no-file-parallelism', '--no-allowOnly', '--reporter=default', '--reporter=json', '--outputFile=' + path,
-  ])
-  const { tla, implementation, certTestsPassed } = verificationSummary(JSON.parse(readFileSync(path, 'utf8')))
+  const results = runVitest(['packages/verify/src/', '--pool=forks', '--maxWorkers=2', '--minWorkers=1'])
+  const { tla, implementation, certTestsPassed } = verificationSummary(results)
   report({
     ok: true, complete: !values['skip-crypto'] && !values['skip-lean'],
     generatedArtifactsChecked: 2, tla, crypto, implementation, lean: { ...lean, certTestsPassed },
@@ -69,6 +63,4 @@ try {
 } catch (error) {
   report({ ok: false, complete: false, error: error.message })
   throw error
-} finally {
-  rmSync(workDir, { recursive: true, force: true })
 }

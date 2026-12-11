@@ -16,7 +16,7 @@ concurrency:
 jobs:
   fast-js:
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v6
         with:
@@ -37,7 +37,7 @@ jobs:
       # Reducer responsiveness tests spin dedicated workers while checking strict
       # event-loop deadlines. Keep other CPU-heavy suites off those same cores.
       # All test files still run; none of their timing assertions are relaxed.
-      - run: pnpm test:fast
+      - run: pnpm test:strict
 
   protocols:
     name: Consensus engines (Rust + native gate)
@@ -82,9 +82,7 @@ jobs:
       # This pass measures coverage only: instrumentation slows CPU-bound suites several-fold,
       # and a synchronous stretch over vitest's fixed 60 s worker RPC timeout surfaces as an
       # unhandled "Timeout calling onTaskUpdate" after every test passed.
-      - run: >-
-          pnpm test:coverage --no-file-parallelism --testTimeout=900000 --hookTimeout=900000
-          --reporter=default --reporter=./tools/coverage-reporter.mjs --dangerouslyIgnoreUnhandledErrors
+      - run: pnpm test:coverage
       - run: pnpm build
       - name: Install pinned Rust toolchain and fetch protocol crates
         shell: bash

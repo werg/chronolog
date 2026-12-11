@@ -1,8 +1,29 @@
-import { readdirSync } from 'node:fs'
+import { spawnSync } from 'node:child_process'
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import process from 'node:process'
 import { join, relative, resolve, sep } from 'node:path'
 
 const root = resolve(import.meta.dirname, '../..')
 const prefix = 'packages/verify/src/'
+
+// Each invocation gets a fresh directory so a stale report can never qualify
+// the run. Stream Vitest output even while slow model suites are running.
+export function runVitest(args) {
+  const dir = mkdtempSync(join(tmpdir(), 'chronolog-verify-'))
+  try {
+    const path = join(dir, 'results.json')
+    const result = spawnSync(process.execPath, [
+      'node_modules/vitest/vitest.mjs', 'run', ...args, '--no-allowOnly',
+      '--reporter=default', '--reporter=json', '--outputFile=' + path,
+    ], { cwd: root, stdio: 'inherit' })
+    if (result.error) throw result.error
+    if (result.status !== 0) throw new Error('Vitest failed: ' + (result.status ?? result.signal))
+    return JSON.parse(readFileSync(path, 'utf8'))
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+}
 
 export function verificationFiles() {
   return readdirSync(join(root, prefix), { recursive: true })
@@ -31,7 +52,7 @@ export function checkReport(report, expected, cwd = root) {
   }
   if (remaining.size) throw new Error('Missing test files: ' + [...remaining].join(', '))
   if (!report.success || !passed || report.numTotalTests !== passed || report.numPassedTests !== passed ||
-      report.numFailedTests || report.numPendingTests || report.numTodoTests) {
+      report.numFailedTestSuites || report.numPendingTestSuites || report.numFailedTests || report.numPendingTests || report.numTodoTests) {
     throw new Error('Incomplete or inconsistent Vitest report')
   }
   return files
@@ -54,11 +75,14 @@ export function verificationSummary(report) {
     if (![...models].some(title => title.endsWith('exhaustively verifies specs/tla/' + name))) {
       throw new Error('No passing exploration for ' + name)
     }
+    if (![...models].some(title => title.includes('refutes specs/tla/' + name + ': '))) {
+      throw new Error('No passing mutation for ' + name)
+    }
   }
   const passed = [...files.values()].reduce((n, titles) => n + titles.size, 0)
   // Discovery catches omissions from the runner. Floors also catch accidental
   // deletions from the working tree. Raise these as the suite grows.
-  if (specs.length < 33 || models.size < 100 || runner.size < 10 || certs.size < 8 || files.size < 140 || passed < 250) {
+  if (specs.length < 33 || models.size < 150 || runner.size < 17 || certs.size < 8 || files.size < 145 || passed < 527) {
     throw new Error(`Verification below baseline: ${specs.length} models, ${models.size} model checks, ${runner.size} TLA runner checks, ${certs.size} certificate checks, ${passed} implementation checks in ${files.size} files`)
   }
   return {

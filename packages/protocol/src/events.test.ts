@@ -16,7 +16,7 @@ describe('ML-DSA-65 event origin identities', () => {
     expect(cloneEventOrigin({ ...origin, writerCapability: null }).writerCapability).toBeNull()
   })
 
-  it.each(['ab'.repeat(32), signer.slice(2), signer + '00', signer.toUpperCase(), 'zz' + signer.slice(2)])('rejects malformed or classical-sized author %i', authorId => {
+  it.each(['ab'.repeat(32), signer.slice(2), signer + '00', signer.toUpperCase(), 'zz' + signer.slice(2)])('rejects malformed or classical-sized author case %#', authorId => {
     expect(() => cloneEventOrigin({ ...origin, authorId })).toThrow('EVENT_ORIGIN_INVALID')
   })
 

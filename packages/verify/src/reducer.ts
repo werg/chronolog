@@ -121,6 +121,7 @@ export function verifyUpgradeCompatibility<S extends JsonValue, I extends JsonVa
 ): void {
   checkBounds(options)
   const invEntries = Object.entries(options.invariants)
+  if (!invEntries.length) throw new RangeError('An upgrade requires at least one post-upgrade invariant')
   fc.assert(
     fc.property(
       fc.array(options.inputArbitrary, { minLength: 1, maxLength: 12 }),

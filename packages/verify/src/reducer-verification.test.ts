@@ -25,6 +25,10 @@ describe('independent property checks', () => {
     expect(() => verifyReducerEquivalence(counter, counter, { ...options, maxCommands: numRuns })).toThrow('maxCommands')
   })
 
+  it('requires at least one post-upgrade obligation even with a valid budget', () => {
+    expect(() => verifyUpgradeCompatibility(counter, counter, { ...options, invariants: {} })).toThrow('invariant')
+  })
+
   it('compares independent inputs even when the first implementation mutates its argument', () => {
     verifyReducerEquivalence(counter, counter, options)
     const wrong = { reduce(state: { n: number }, input: { delta: number }) {
