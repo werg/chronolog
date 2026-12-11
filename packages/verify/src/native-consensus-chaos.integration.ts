@@ -21,12 +21,12 @@ import {
 import { builtProtocolManifest, nativeProtocolFixture } from '../../../test/native-protocol-fixture.js'
 
 const BINARY = resolve('protocols/target/release/chronolog-consensus-step')
-async function makeEngines(profile: 'raft-cft' | 'tendermint-bft', count: number, includeWasi = true) {
+async function makeEngines(profile: 'raft-cft' | 'tendermint-bft', count: number, wasmIndex = count - 1) {
   const manifest = await builtProtocolManifest(profile, BINARY)
-  const wasmBytes = includeWasi ? new Uint8Array(await readFile('packages/materializer/wasm/engine.wasm')) : null
+  const wasmBytes = new Uint8Array(await readFile('packages/materializer/wasm/engine.wasm'))
   const native = await createNativeProtocolEngine({ path: BINARY, profile, manifest })
-  const wasm = wasmBytes === null ? native : await createWasiProtocolEngine({ bytes: wasmBytes, manifest })
-  return Array.from({ length: count }, (_, idx) => includeWasi && idx === count - 1 ? wasm : native)
+  const wasm = await createWasiProtocolEngine({ bytes: wasmBytes, manifest })
+  return Array.from({ length: count }, (_, idx) => idx === wasmIndex ? wasm : native)
 }
 
 function mulberry32(seed: number): () => number {
@@ -68,7 +68,7 @@ describe('adversarial multi-node Raft & BFT network/Byzantine chaos', () => {
   afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup() })
 
   it('converges 3-node Raft under seeded drops, duplicates, reordering, asymmetric partitions, crash/reopen, and concurrent fresh reads', async () => {
-    const engines = await makeEngines('raft-cft', 3, true)
+    const engines = await makeEngines('raft-cft', 3)
     const f = await nativeProtocolFixture({ members: 3, profile: 'raft-cft', engines, cleanup: fn => cleanups.push(fn) })
     const rng = mulberry32(0xC0FFEE42)
 
@@ -154,7 +154,9 @@ describe('adversarial multi-node Raft & BFT network/Byzantine chaos', () => {
   })
 
   it('resists a Byzantine validator in 4-node BFT (forged frames, wrong epoch/contract, equivocating messages, and withholding) and converges all honest nodes', async () => {
-    const engines = await makeEngines('tendermint-bft', 4, true)
+    // Node 3 withholds its votes. Exercise WASI inside the participating quorum.
+    const engines = await makeEngines('tendermint-bft', 4, 1)
+    expect(engines[1]!.artifact.target).toBe('wasm32-wasip1-step')
     const f = await nativeProtocolFixture({ members: 4, profile: 'tendermint-bft', engines, cleanup: fn => cleanups.push(fn) })
 
     await f.command(1, 10)
@@ -224,7 +226,7 @@ describe('adversarial multi-node Raft & BFT network/Byzantine chaos', () => {
       recipient: null,
       slot: 'byz/equiv-a',
       kind: 'bft',
-      body: { kind: 'prevote', height: 1, round: 0, value: 'a'.repeat(64) },
+      body: { kind: 'vote', sender: 4, height: 1, round: 0, voteType: 'prevote', id: 'a'.repeat(64) },
     }, f.identities[3]!.device.identity.privateKey)
     const equivVoteB = await signConsensusTransport({
       format: 'chronolog-consensus-transport/v1',
@@ -234,11 +236,11 @@ describe('adversarial multi-node Raft & BFT network/Byzantine chaos', () => {
       recipient: null,
       slot: 'byz/equiv-b',
       kind: 'bft',
-      body: { kind: 'prevote', height: 1, round: 0, value: 'b'.repeat(64) },
+      body: { kind: 'vote', sender: 4, height: 1, round: 0, voteType: 'prevote', id: 'b'.repeat(64) },
     }, f.identities[3]!.device.identity.privateKey)
     for (const honest of [0, 1, 2]) {
-      await f.drivers[honest]!.receive(equivVoteA)
-      await f.drivers[honest]!.receive(equivVoteB)
+      expect((await f.drivers[honest]!.receive(equivVoteA)).kind).toBe('received')
+      expect(await f.drivers[honest]!.receive(equivVoteB)).toMatchObject({ kind: 'invalid', reason: 'equivocating vote' })
     }
 
     // Deliver only among honest 3 nodes (node 3 withholds completely!) with drops (first 8 rounds), ticks (view recovery), shuffled order & duplicates.
@@ -298,7 +300,7 @@ describe('adversarial multi-node Raft & BFT network/Byzantine chaos', () => {
 
   it('couples real 3-node Raft+WASI cluster + epoch rollover under packet loss + reopen directly to sealed effect release & transactional sink with exactly-once execution', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'chronolog-raft-effects-'))
-    const engines = await makeEngines('raft-cft', 3, true)
+    const engines = await makeEngines('raft-cft', 3)
     const nodes = await Promise.all(Array.from({ length: 3 }, async (_, i) => {
       const path = join(dir, `node-${i}.sqlite`)
       const store = await NativeBytesStore.open(path)
@@ -420,7 +422,7 @@ describe('adversarial multi-node Raft & BFT network/Byzantine chaos', () => {
 
   it('runs a real 3-node Raft + WASI consensus driver scoped strictly to one topic partition while another topic stays open and eventually consistent', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'chronolog-raft-partition-'))
-    const engines = await makeEngines('raft-cft', 3, true)
+    const engines = await makeEngines('raft-cft', 3)
     const nodes = await Promise.all(Array.from({ length: 3 }, async (_, i) => {
       const store = await NativeBytesStore.open(join(dir, `p-${i}.sqlite`))
       const device = await openApplicationDevice({ store, create: true })

@@ -42,7 +42,7 @@ TypeOK ==
   /\ epochHolders \in [Epochs -> SUBSET Members]
   /\ prevLink \in [Epochs -> BOOLEAN]
   /\ offlineOpEpoch \in Epochs
-  /\ offlineApplied \in {0, 1}
+  /\ offlineApplied \in 0..2
 
 Init ==
   /\ historyPolicy \in {"visible", "from-join"}
@@ -108,7 +108,7 @@ AuthorOfflineOp ==
 RewrapAndApplyOfflineOp ==
   /\ offlineApplied = 0
   /\ offlineOpEpoch' = currentEpoch
-  /\ offlineApplied' = 1
+  /\ offlineApplied' = offlineApplied + 1
   /\ UNCHANGED <<historyPolicy, activeMembers, removedAtEpoch, joinedAtEpoch, currentEpoch, epochHolders, prevLink>>
 
 Next ==

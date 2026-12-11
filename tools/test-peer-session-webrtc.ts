@@ -2,15 +2,16 @@ import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { once } from 'node:events'
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
+import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { parseArgs } from 'node:util'
 
 import {
   createApplicationSession, bytesToHex, createLogGenesis,
-  type ApplicationDevice, type ApplicationPeerLink, type ApplicationSession, type ApplicationEventBatch,
+  type ApplicationDevice, type ApplicationPeerLink, type ApplicationSession,
 } from '@chronolog/peer-session'
 import { openNativeDevice } from '@chronolog/peer-session/native'
 import { createWebRtcOfferHandler, WEBRTC_HTTP_LIMITS, type DataChannelConnection, type WebRtcOfferHandler } from '@chronolog/transport-webrtc'
@@ -38,7 +39,11 @@ const forbidden = Object.values(bundle.metafile.outputs).flatMap(value => Object
   .filter(([name, contribution]) => contribution.bytesInOutput > 0 && /(?:werift|transport-webrtc\/src\/native|materializer-doltlite|agent-service|transport-tendriller|runtime-workerd)/u.test(name))
   .map(([name]) => name))
 assert.deepEqual(forbidden, [], 'The Worker data plane must not import native SQL or hosted application paths')
-const files = await Promise.all(['authored-rtc-page.js', 'authored-rtc-worker.js'].map(async file => {
+const materializer = createRequire(join(workspace, 'packages/materializer/package.json'))
+const quickjs = dirname(materializer.resolve('@jitl/quickjs-ng-wasmfile-release-sync/package.json'))
+await copyFile(join(quickjs, 'dist/emscripten-module.wasm'), join(output, 'quickjs.wasm'))
+await copyFile(join(workspace, 'packages/sqlite-cas/wasm/sqlite-cas.wasm'), join(output, 'sqlite-cas.wasm'))
+const files = await Promise.all(['authored-rtc-page.js', 'authored-rtc-worker.js', 'quickjs.wasm', 'sqlite-cas.wasm'].map(async file => {
   const bytes = await readFile(join(output, file)); return { file, bytes: bytes.length, sha256: digest(bytes) }
 }))
 const inputs = Object.fromEntries(await Promise.all(Object.keys(bundle.metafile.inputs).sort().map(async file => [file, digest(await readFile(resolve(workspace, file)))] as const)))
@@ -81,11 +86,11 @@ const server = createServer((request, response) => {
       result.headers.forEach((value, name) => response.setHeader(name, value)); response.writeHead(result.status); response.end(bytes); return
     }
     if (path === '/favicon.ico') { response.writeHead(204); response.end(); return }
-    const file = new Map([['/authored-rtc-page.js', 'authored-rtc-page.js'], ['/authored-rtc-worker.js', 'authored-rtc-worker.js']]).get(path)
+    const file = files.find(asset => '/' + asset.file === path)?.file
     const bytes = path === '/' ? Buffer.from('<!doctype html><meta charset="utf-8"><title>Peer authored RTC qualification</title><script type="module" src="/authored-rtc-page.js"></script>')
       : file === undefined ? null : await readFile(join(output, file))
     if (bytes === null) { host.applicationRequests++; response.writeHead(404); response.end(); return }
-    response.setHeader('Content-Type', path === '/' ? 'text/html' : 'application/javascript')
+    response.setHeader('Content-Type', path === '/' ? 'text/html' : path.endsWith('.wasm') ? 'application/wasm' : 'application/javascript')
     host.responseBytes += bytes.length; response.end(bytes)
   }
   void run().catch((error: unknown) => { errors.push(String(error)); response.writeHead(500); response.end('fixture request failed') })
@@ -133,7 +138,7 @@ try {
   introduction = createWebRtcOfferHandler({ allowedOrigins: [base], configuration: { iceServers: [] },
     authorize: request => request.headers.get('Authorization') === `Bearer ${token}`,
     createPeerConnection: configuration => createNativePeerConnection(configuration, {
-      iceInterfaceAddresses: { udp4: '127.0.0.1' }, iceUseIpv6: false, iceUseTcp: false,
+      iceInterfaceAddresses: { udp4: '127.0.0.1' }, iceAdditionalHostAddresses: ['127.0.0.1'], iceUseIpv6: false, iceUseTcp: false,
     }),
     onError(error) {
       const message = error instanceof Error ? error.message : String(error)
@@ -190,10 +195,21 @@ try {
   let converged!: BrowserState
   await waitFor(async () => {
     converged = await page!.evaluate(() => (globalThis as unknown as TestWindow).authoredRtcTest.state())
-    const current = await owned.query('messages', null)
-    return converged.events.length === 4 && JSON.stringify(converged.events) === JSON.stringify((current.value as ApplicationEventBatch).events) &&
-      converged.revision.digest === current.revision.digest
+    const current = owned.readEvents()
+    return converged.events.length === 4 && current.events.length === 4 && converged.revision.digest === current.revision.digest
   }, 'authored RTC applied histories converge', 20_000)
+  // Reducer projections are message rows. The event stream also carries
+  // operation, author and timestamp metadata. Check each contract separately.
+  const applied = owned.readEvents()
+  assert.deepEqual(converged.events, applied.events)
+  assert.deepEqual(converged.events.map(event => event.operationId).sort(),
+    ['before-reconnect', 'browser-offline', 'native-offline', 'offline-original'])
+  const messages = await owned.query('messages', null)
+  assert.equal(messages.revision.digest, converged.revision.digest)
+  assert.deepEqual(messages.value, {
+    events: converged.events.map(({ opId, payload }) => ({ opId, text: (payload as { text: string }).text, payload })),
+    hasMore: false, cursor: '',
+  })
   const beforeSignal = converged.revision, nativeRevision = native.revision()
   await page.evaluate(() => (globalThis as unknown as TestWindow).authoredRtcTest.signal('browser live'))
   await native.signals.send('typing', { text: 'native live' })
@@ -226,8 +242,13 @@ try {
   await native.close()
   phase = 'browser-only-signed-frontier'
   const finalized = await page.evaluate(() => (globalThis as unknown as TestWindow).authoredRtcTest.finalize())
-  assert.equal(finalized.signer, identity.publicKey); assert.notEqual(finalized.closedThroughMs, null); assert.deepEqual(finalized.events, reopened.events); assert.equal(finalized.revision.view, 'final')
-  passed('browser-owned-checkpoint-closes-authored-time-with-native-absent')
+  assert.equal(finalized.signer, identity.publicKey); assert.equal(finalized.revision.view, 'final')
+  const through = reopened.events.reduce((max, event) => BigInt(event.authorTimestampMs) > max ? BigInt(event.authorTimestampMs) : max, 0n)
+  assert.equal(finalized.closedThroughMs, String(through + 1n))
+  assert.deepEqual(finalized.events.map(event => [event.operationId, event.topic]), [['browser-control', '$admission.policy_field_set']])
+  const local = await page.evaluate(() => (globalThis as unknown as TestWindow).authoredRtcTest.state())
+  assert.deepEqual(local.events, [...reopened.events, ...finalized.events])
+  passed('browser-owned-checkpoint-finalizes-control-only-and-preserves-private-history')
   assert.deepEqual(host, hostBefore); assert.deepEqual(browserRequests, requestsBefore); assert.equal(host.introductions, 2)
   assert.deepEqual(errors, [])
   passed('host-http-and-signaling-remain-idle')

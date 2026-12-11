@@ -1,3 +1,4 @@
+import { readdirSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { resolve } from 'node:path'
 import { describe, expect, it } from 'vitest'
@@ -11,230 +12,12 @@ import {
 import { evaluateDerivation, QuickJsSandbox } from '@chronolog/materializer'
 import { createTlaTsDerivationRunner, loadPinnedTlaTsDescriptor, runTlaCheck } from './tla.js'
 
-const SPECS = [
-  'SnapshotTrust',
-  'SpeculativePresentation',
-  'StrictReplayAncestry',
-  'SequenceProofComposition',
-  'ControlMirrorDelivery',
-  'OwnershipFences',
-  'ProcHttpFences',
-  'ObservationFullCuts',
-  'InvitationCapsules',
-  'ReplaySequencePages',
-  'BridgeExposureClosure',
-  'PartitionParity',
-  'KeyGroupsAndRewrap',
-  'DeferredRotation',
-  'PostQuantumKeyPolicy',
-  'BranchingAndInclusion',
-  'BuildersAndSpecSeals',
-  'UpgradeGovernance',
-  'PrivateProjectionCoverage',
-  'SettlementAndFreshReads',
-  'DerivedCommands',
-  'EffectReleaseAndDelivery',
-  'PartitionConsensusAndFastInterpreters',
-  'AuthorityAndTakeover',
-  'QuorumGovernance',
-  'DelegatedRoles',
-  'GuardianRecovery',
-  'PageLogFold',
-] as const
+type Mutation = [description: string, guard: string, replacement: string, violatedInvariant: string]
 
-describe('Layer 1 — Chronolog TLA+ Protocol Specifications (checked via tla-ts)', () => {
-  const root = resolve(import.meta.dirname, '../../..')
-
-  for (const name of SPECS) {
-    it(`exhaustively verifies specs/tla/${name}.tla`, async () => {
-      const source = await readFile(resolve(root, `specs/tla/${name}.tla`), 'utf8')
-      const config = await readFile(resolve(root, `specs/tla/${name}.cfg`), 'utf8')
-      const res = await runTlaCheck({ source, config, maxStates: 100_000, maxDepth: 48 })
-      expect(res.verdict, `${name} failed: ${res.reason ?? ''} (${res.violationName ?? ''})`).toBe('proved')
-      expect(res.distinctStates).toBeGreaterThan(5)
-    })
-  }
-
-  it.each([
-    ['releasing a claim before its challenge window closes', '(basis[r] = "claimed" /\\ closed /\\ ~challenged)', 'basis[r] = "claimed"', 'NoReleaseFromChallengeableClaim'],
-    ['a paranoid replica folding claims', '/\\ basis[r] = "none" /\\ r = "truster" /\\ Valid', '/\\ basis[r] = "none" /\\ Valid', 'ParanoidNeverFromClaims'],
-    ['taking a claim whose read set does not hold', '/\\ basis[r] = "none" /\\ r = "truster" /\\ Valid', '/\\ basis[r] = "none" /\\ r = "truster"', 'FinalResultsAgree'],
-    ['a host fault folded as a rejection', "/\\ basis[r] = \"none\" /\\ ~missing[r]\n  /\\ (r = \"paranoid\" \\/ ~Valid)\n  /\\ out' = [out EXCEPT ![r] = Truth(at)]", "/\\ basis[r] = \"none\"\n  /\\ (r = \"paranoid\" \\/ ~Valid)\n  /\\ out' = [out EXCEPT ![r] = IF missing[r] THEN \"reject\" ELSE Truth(at)]", 'ReleasedIsExecutionResult'],
-  ])('refutes derived-command mutation: %s', async (_name, guarded, weakened, invariant) => {
-    const source = await readFile(resolve(root, 'specs/tla/DerivedCommands.tla'), 'utf8')
-    const config = await readFile(resolve(root, 'specs/tla/DerivedCommands.cfg'), 'utf8')
-    expect(source).toContain(guarded)
-    const result = await runTlaCheck({ source: source.replace(guarded, weakened), config, maxStates: 100_000, maxDepth: 48 })
-    expect(result.verdict).toBe('refuted')
-    expect(result.violationName).toBe(invariant)
-  })
-
-  it.each([
-    ['preview-authorized exports', "authority' = IF originals THEN 1 ELSE 0", "authority' = IF originals \\/ candidate # 0 THEN 1 ELSE 0", 'NoAuthorityFromPreview'],
-    ['persisted speculative data', "cached' = Verified", "cached' = shown", 'NoCandidateExport'],
-  ])('refutes presentation mutation: %s', async (_name, guarded, weakened, invariant) => {
-    const source = await readFile(resolve(root, 'specs/tla/SpeculativePresentation.tla'), 'utf8')
-    const config = await readFile(resolve(root, 'specs/tla/SpeculativePresentation.cfg'), 'utf8')
-    expect(source).toContain(guarded)
-    const result = await runTlaCheck({source:source.replace(guarded,weakened),config,maxStates:100_000,maxDepth:48})
-    expect(result.verdict).toBe('refuted')
-    expect(result.violationName).toBe(invariant)
-  })
-
-  it.each([
-    ["unfenced remote writes", "IF v > remote THEN v ELSE remote", "v", "NoStaleMirrorAfterAcknowledgment"],
-    ["stale acknowledgments", "IF v = desired THEN FALSE ELSE wanted", "FALSE", "IntentSurvivesCrash"],
-    ["non-durable intent", "wanted' = TRUE", "wanted' = FALSE", "IntentSurvivesCrash"],
-  ])('refutes control-mirror mutation: %s', async (_name, guarded, weakened, invariant) => {
-    const source = await readFile(resolve(root, 'specs/tla/ControlMirrorDelivery.tla'), 'utf8')
-    const config = await readFile(resolve(root, 'specs/tla/ControlMirrorDelivery.cfg'), 'utf8')
-    expect(source).toContain(guarded)
-    const result = await runTlaCheck({source: source.replace(guarded, weakened), config, maxStates: 100_000, maxDepth: 48})
-    expect(result.verdict).toBe('refuted')
-    expect(result.violationName).toBe(invariant)
-  })
-
-  it('refutes accepting cryptographically valid computation for an unqualified program', async () => {
-    const source = await readFile(resolve(root, 'specs/tla/SequenceProofComposition.tla'), 'utf8')
-    const config = await readFile(resolve(root, 'specs/tla/SequenceProofComposition.cfg'), 'utf8')
-    const guarded = "/\\ accepted' = q /\\ v"
-    expect(source).toContain(guarded)
-    const result = await runTlaCheck({source:source.replace(guarded,"/\\ accepted' = v"),config,maxStates:100_000,maxDepth:48})
-    expect(result.verdict).toBe('refuted')
-    expect(result.violationName).toBe('NoUnqualifiedProgram')
-  })
-
-  it.each([
-    ['owner value comparison', '(readEpoch = epoch)', '(readOwner = owner)', 'NoStaleOwnershipRead'],
-    ['read-cache identity coupling', '(readEpoch = epoch)', '(readEpoch = epoch /\\ readCache = cache)', 'CacheMaintenanceCannotDeny'],
-  ])('refutes ownership-fence mutation: %s', async (_name, guarded, weakened, invariant) => {
-    const source = await readFile(resolve(root, 'specs/tla/OwnershipFences.tla'), 'utf8')
-    const config = await readFile(resolve(root, 'specs/tla/OwnershipFences.cfg'), 'utf8')
-    expect(source).toContain(guarded)
-    const result = await runTlaCheck({source:source.replace(guarded,weakened),config,maxStates:100_000,maxDepth:48})
-    expect(result.verdict).toBe('refuted')
-    expect(result.violationName).toBe(invariant)
-  })
-
-  it('refutes a signed-claim shortcut to independent replay verification', async () => {
-    const source = await readFile(resolve(root, 'specs/tla/StrictReplayAncestry.tla'), 'utf8')
-    const config = await readFile(resolve(root, 'specs/tla/StrictReplayAncestry.cfg'), 'utf8')
-    const guarded = "accepted' = recomputed"
-    expect(source).toContain(guarded)
-    const result = await runTlaCheck({ source: source.replace(guarded, "accepted' = (recomputed \\/ signedClaim)"), config, maxStates: 100_000, maxDepth: 48 })
-    expect(result.verdict).toBe('refuted')
-    expect(result.violationName).toBe('StrictRequiresRoot')
-  })
-
-  it.each([
-    ['classical suite acceptance', 'IF requested = "mlkem"', 'IF requested \\in Schemes', 'InvNoClassicalSuite'],
-    ['active wrap-key downgrade', 'IF m \\in members /\\ requested # "mlkem"', 'IF FALSE', 'InvEveryReaderHasPostQuantumKey'],
-    ['silently omitted reader', "holders' = members", "holders' = {}", 'InvNoReaderSilentlyDropped'],
-  ])('refutes a deliberately weakened post-quantum policy: %s', async (_name, guarded, weakened, invariant) => {
-    const source = await readFile(resolve(root, 'specs/tla/PostQuantumKeyPolicy.tla'), 'utf8')
-    const config = await readFile(resolve(root, 'specs/tla/PostQuantumKeyPolicy.cfg'), 'utf8')
-    expect(source).toContain(guarded)
-    const res = await runTlaCheck({ source: source.replace(guarded, weakened), config, maxStates: 100_000, maxDepth: 48 })
-    expect(res.verdict).toBe('refuted')
-    expect(res.violationName).toBe(invariant)
-  })
-
-  it('refutes certifying a full cut before authenticating every required original', async () => {
-    const source=await readFile(resolve(root,'specs/tla/ObservationFullCuts.tla'),'utf8')
-    const config=await readFile(resolve(root,'specs/tla/ObservationFullCuts.cfg'),'utf8')
-    const weakened=source.replace('required \\subseteq authenticated','TRUE')
-    expect(weakened).not.toBe(source)
-    const res=await runTlaCheck({source:weakened,config,maxStates:100_000,maxDepth:48})
-    expect(res.verdict).toBe('refuted')
-    expect(res.violationName).toBe('NoCompleteWithoutOriginals')
-  })
-
-  it('refutes treating a pending invitation as permission to write',async()=>{
-    const source=await readFile(resolve(root,'specs/tla/InvitationCapsules.tla'),'utf8')
-    const config=await readFile(resolve(root,'specs/tla/InvitationCapsules.cfg'),'utf8')
-    const weakened=source.replace('Write == /\\ MemberAllowed','Write == /\\ (MemberAllowed \\/ ReceiveAllowed)')
-    expect(weakened).not.toBe(source)
-    const res=await runTlaCheck({source:weakened,config,maxStates:10000,maxDepth:32})
-    expect(res.verdict).toBe('refuted')
-    expect(res.violationName).toBe('NoPermissionByPossession')
-  })
-
-  it('refutes reusing a checked suffix after a newly discovered earlier signed fact',async()=>{
-    const source=await readFile(resolve(root,'specs/tla/ReplaySequencePages.tla'),'utf8')
-    const config=await readFile(resolve(root,'specs/tla/ReplaySequencePages.cfg'),'utf8')
-    const weakened=source.replace("/\\ cursor' = 0 /\\ revoked' = FALSE", "/\\ cursor' = cursor /\\ revoked' = revoked")
-    expect(weakened).not.toBe(source)
-    const res=await runTlaCheck({source:weakened,config,maxStates:10000,maxDepth:32})
-    expect(res.verdict).toBe('refuted')
-    expect(res.violationName).toBe('NoStalePrefixPermission')
-  })
-
-  it('refutes generic replay prefix reuse after the complete interpretation context changes',async()=>{
-    const source=await readFile(resolve(root,'specs/tla/ReplaySequencePages.tla'),'utf8')
-    const config=await readFile(resolve(root,'specs/tla/ReplaySequencePages.cfg'),'utf8')
-    const weakened=source.replace('ReuseCachedPrefix == /\\ version = 0 /\\ context = 0','ReuseCachedPrefix == /\\ version = 0')
-    expect(weakened).not.toBe(source)
-    const res=await runTlaCheck({source:weakened,config,maxStates:10000,maxDepth:32})
-    expect(res.verdict).toBe('refuted')
-    expect(res.violationName).toBe('NoStaleContextPermission')
-  })
-
-  it.each([
-    // The split-brain bug: a device lacking a content node (or with a crashed sandbox) refused the fact
-    ['a missing node or host fault committed as a refusal', "/\\ waiting' = cursorB + 1\n  /\\ UNCHANGED <<kind, pub, status, sub, cursorA, outA, cursorB, outB, heldB, fault, cp>>", "/\\ waiting' = 0\n  /\\ outB' = [outB EXCEPT ![cursorB + 1] = \"rejected\"]\n  /\\ cursorB' = cursorB + 1\n  /\\ UNCHANGED <<kind, pub, status, sub, cursorA, outA, heldB, fault, cp>>", 'NoFaultDecides'],
-    ['skipping the fact the fold stopped before', "/\\ waiting' = cursorB + 1\n  /\\ UNCHANGED <<kind, pub, status, sub, cursorA, outA, cursorB, outB, heldB, fault, cp>>", "/\\ waiting' = cursorB + 1\n  /\\ cursorB' = cursorB + 1\n  /\\ UNCHANGED <<kind, pub, status, sub, cursorA, outA, outB, heldB, fault, cp>>", 'PrefixFold'],
-    ['a checkpoint past where the fold stands', "/\\ cp' = cursorB\n", "/\\ cp' = N\n", 'CheckpointDecided'],
-    // The stall: one writer names content nobody publishes, and every fold waits on it forever
-    ['settling a fact whose declared content the service lacks', 'IF Reads(sub + 1) /\\ ~pub THEN "refused" ELSE "settled"', '"settled"', 'SettledContentHeld'],
-    ['a fold reading content its fact does not declare', 'CanFoldB(i) == ~fault /\\ (status[i] = "refused" \\/ ~Reads(i) \\/ heldB)', 'CanFoldB(i) == ~fault /\\ (status[i] = "refused" \\/ kind[i] = "plain" \\/ heldB)', 'NoWaitOnUnpublished'],
-    ['an undeclared read decided by what the device holds', "/\\ outB' = [outB EXCEPT ![cursorB + 1] = Verdict(cursorB + 1)]", "/\\ outB' = [outB EXCEPT ![cursorB + 1] = IF kind[cursorB + 1] = \"undeclared\" /\\ heldB THEN \"accepted\" ELSE Verdict(cursorB + 1)]", 'NoFaultDecides'],
-  ])('refutes page-log fold mutation: %s', async (_name, guarded, weakened, invariant) => {
-    const source = await readFile(resolve(root, 'specs/tla/PageLogFold.tla'), 'utf8')
-    const config = await readFile(resolve(root, 'specs/tla/PageLogFold.cfg'), 'utf8')
-    expect(source).toContain(guarded)
-    const res = await runTlaCheck({ source: source.replace(guarded, weakened), config, maxStates: 100_000, maxDepth: 48 })
-    expect(res.verdict).toBe('refuted')
-    expect(res.violationName).toBe(invariant)
-  })
-
-  it.each([
-    ['completing fresh read before certificate installation', '/\\ installed >= readBarrier', '/\\ TRUE', 'FreshReadLinearizability'],
-    ['completing fresh read with unresolved private envelope', '/\\ installed >= readBarrier\n  /\\ opaqueReady = TRUE', '/\\ installed >= readBarrier', 'PrivateCompleteness'],
-  ])('refutes settlement fresh-read mutation: %s', async (_name, guarded, weakened, invariant) => {
-    const source = await readFile(resolve(root, 'specs/tla/SettlementAndFreshReads.tla'), 'utf8')
-    const config = await readFile(resolve(root, 'specs/tla/SettlementAndFreshReads.cfg'), 'utf8')
-    expect(source).toContain(guarded)
-    const res = await runTlaCheck({ source: source.replace(guarded, weakened), config, maxStates: 100_000, maxDepth: 48 })
-    expect(res.verdict).toBe('refuted')
-    expect(res.violationName).toBe(invariant)
-  })
-
-  it.each([
-    ['retrying uncooperative sink after unknown outcome', '/\\ ~(mode = "uncooperative" /\\ attempts > 0)', '/\\ TRUE', 'UncooperativeSingleAttempt'],
-    ['releasing effect without prefix stability', '/\\ prefixStable = TRUE', '/\\ TRUE', 'ReleaseRequiresPrefixStability'],
-  ])('refutes effect release/delivery mutation: %s', async (_name, guarded, weakened, invariant) => {
-    const source = await readFile(resolve(root, 'specs/tla/EffectReleaseAndDelivery.tla'), 'utf8')
-    const config = await readFile(resolve(root, 'specs/tla/EffectReleaseAndDelivery.cfg'), 'utf8')
-    expect(source).toContain(guarded)
-    const res = await runTlaCheck({ source: source.replace(guarded, weakened), config, maxStates: 100_000, maxDepth: 48 })
-    expect(res.verdict).toBe('refuted')
-    expect(res.violationName).toBe(invariant)
-  })
-
-  it.each([
-    ['open partition P2 write mutating P1 settled prefix', '/\\ p2OpenWrites\' = p2OpenWrites + 1\n  /\\ UNCHANGED <<p1SettledCount, p1ClosedMs, p1PrefixHash, smrHeight, smrPrefix, crossWriteBlocked>>', '/\\ p2OpenWrites\' = p2OpenWrites + 1\n  /\\ p1PrefixHash\' = 0\n  /\\ UNCHANGED <<p1SettledCount, p1ClosedMs, smrHeight, smrPrefix, crossWriteBlocked>>', 'DisjointPartitionIsolation'],
-    ['allowing cross-scope write across P1 and P2', '/\\ crossWriteBlocked = TRUE\n  /\\ UNCHANGED vars', '/\\ crossWriteBlocked\' = FALSE\n  /\\ UNCHANGED <<p1SettledCount, p1ClosedMs, p1PrefixHash, p2OpenWrites, smrHeight, smrPrefix>>', 'NoCrossScopeWrite'],
-    ['SMR batch rewriting committed prefix', '/\\ smrHeight\' = smrHeight + 1\n  /\\ smrPrefix\' = smrPrefix + 1', '/\\ smrHeight\' = smrHeight + 1\n  /\\ smrPrefix\' = 0', 'AppendOnlyNeverReorders'],
-  ])('refutes partition/fast-interpreter mutation: %s', async (_name, guarded, weakened, invariant) => {
-    const source = await readFile(resolve(root, 'specs/tla/PartitionConsensusAndFastInterpreters.tla'), 'utf8')
-    const config = await readFile(resolve(root, 'specs/tla/PartitionConsensusAndFastInterpreters.cfg'), 'utf8')
-    expect(source).toContain(guarded)
-    const res = await runTlaCheck({ source: source.replace(guarded, weakened), config, maxStates: 100_000, maxDepth: 48 })
-    expect(res.verdict).toBe('refuted')
-    expect(res.violationName).toBe(invariant)
-  })
-
-  it.each([
+// Every model needs a positive run and at least one deliberately wrong transition.
+// Require the expected invariant to fail, so syntax errors and budget limits cannot pass.
+const mutations: Record<string, readonly [Mutation, ...Mutation[]]> = {
+  AuthorityAndTakeover: [
     [
       'weakening monotonic recovery fence (revoked standby self-resurrection)',
       '/\\ (~standbyRevoked \\/ anchor < revokedAtHeight)\n  /\\ anchor >= recoveryFence',
@@ -277,16 +60,144 @@ describe('Layer 1 — Chronolog TLA+ Protocol Specifications (checked via tla-ts
       "CommitStatement ==\n  /\\ ~takeoverConflict\n  /\\ ~sameEpochEquivocation\n  /\\ height < MaxHeight\n  /\\ lastVerifiedHeight' = height + 1",
       'HeightStratifiedVerification',
     ],
-  ])('refutes authority/takeover mutation: %s', async (_name, guarded, weakened, invariant) => {
-    const source = await readFile(resolve(root, 'specs/tla/AuthorityAndTakeover.tla'), 'utf8')
-    const config = await readFile(resolve(root, 'specs/tla/AuthorityAndTakeover.cfg'), 'utf8')
-    expect(source).toContain(guarded)
-    const res = await runTlaCheck({ source: source.replace(guarded, weakened), config, maxStates: 100_000, maxDepth: 48 })
-    expect(res.verdict).toBe('refuted')
-    expect(res.violationName).toBe(invariant)
-  })
-
-  it.each([
+  ],
+  BranchingAndInclusion: [
+    ['an effect applied again through a historical cherry-pick', 'appliedCount[op] = 0\n  /\\ appliedCount', 'TRUE\n  /\\ appliedCount', 'InvNoDoubleApplication'],
+    ['partial rollback of an unsuccessful inclusion', "childStateCount' = childStateCount\n", "childStateCount' = childStateCount + 1\n", 'InvEffectCountExact'],
+  ],
+  BridgeExposureClosure: [
+    ['lost ancestor debt after revocation and rollback', "notices' = [notices EXCEPT ![r] = @ \\cup Reach(current)]", "notices' = [notices EXCEPT ![r] = @ \\cup {current}]", 'KnownKeyRequiresRotation'],
+    ['older keys exposed across a chain break', "notices' = [notices EXCEPT ![r] = @ \\cup Reach(current)]", "notices' = [notices EXCEPT ![r] = @ \\cup (0..current)]", 'NoInventedExposure'],
+  ],
+  BuildersAndSpecSeals: [
+    ['clearing a pinned refutation while the appeal is open', 'status \\in {"claim-refuted", "both-refuted", "appeal", "claim-upheld"}', 'status \\in {"claim-refuted", "both-refuted", "claim-upheld"}', 'InvAppealPreservesPinnedFreeze'],
+    ['a mutable quorum overturning a pinned verdict', 'Cardinality(vUp \\cap pinnedVerifiers) < Quorum', 'Cardinality(vUp) < Quorum', 'InvAppealPreservesPinnedFreeze'],
+    ['a fault permitting sealed engine migration', 'MigrateEngine ==\n  /\\ sealGovernance = "builders"', 'MigrateEngine ==\n  /\\ sealGovernance = "sealed"', 'InvConstitutionalEngineImmutable'],
+    ['migration without a fault', '/\\ claimStatus = "faulted"', '/\\ TRUE', 'InvMigrationRequiresFault'],
+    ['downgrading sealed governance', '(sealGovernance = "sealed" => gov = "sealed")', 'TRUE', 'InvConstitutionalEngineImmutable'],
+    ['weakening the freeze policy', '(sealOnRefuted = "freeze" => onRef = "freeze")', 'TRUE', 'InvFreezeMonotonic'],
+    ['unqualified refutation quorum', 'Cardinality(vRef \\cap pinnedVerifiers) >= Quorum', 'Cardinality(vRef) >= Quorum', 'InvFreezeRequiresPinnedQuorum'],
+  ],
+  ContinuationConsent: [
+    ['a signed predecessor', 'parent <= executed', '(parent <= executed \\/ parent = claimed)', 'NoClaimedParent'],
+    ['a missing installation', 'granted /\\ installed /\\ public /\\ mayRun', 'granted /\\ public /\\ mayRun', 'LocalConsent'],
+    ['a private request', 'granted /\\ installed /\\ public /\\ mayRun', 'granted /\\ installed /\\ mayRun', 'LocalConsent'],
+    ['a claims-only execution', 'granted /\\ installed /\\ public /\\ mayRun', 'granted /\\ installed /\\ public', 'LocalConsent'],
+  ],
+  ContinuationPrefixes: [
+    ['trusting a forged interior', '/\\ checked + 1 # corruptAt', '/\\ TRUE', 'NoForgedPrefix'],
+    ['adopting an unchecked candidate', 'checked = candidate /\\ candidateCut = cut', 'candidateCut = cut', 'NoUnverifiedAdoption'],
+    ['releasing from a received candidate', "released' = head", "released' = candidate", 'NoUnverifiedRelease'],
+  ],
+  ContinuationWork: [
+    ['per-instance cap reset', "used' = used", "used' = 0", 'SharedBudget'],
+    ['checkpoint refills task slice', "taskUsed' = taskUsed", "taskUsed' = 0", 'TaskSliceSurvivesMachinePauses'],
+  ],
+  ControlMirrorDelivery: [
+    ["unfenced remote writes", "IF v > remote THEN v ELSE remote", "v", "NoStaleMirrorAfterAcknowledgment"],
+    ["stale acknowledgments", "IF v = desired THEN FALSE ELSE wanted", "FALSE", "IntentSurvivesCrash"],
+    ["non-durable intent", "wanted' = TRUE", "wanted' = FALSE", "IntentSurvivesCrash"],
+  ],
+  DeferredRotation: [
+    ['a write before the removal epoch is repaired', 'epoch >= floor', 'TRUE', 'Safe'],
+  ],
+  DelegatedRoles: [
+    ['relaying an older cut', 'RelayForward(h) == h >= pageH', 'RelayForward(h) == TRUE', 'CutNeverBackwards'],
+    ['re-pointing a delegated import', 'RePointAllowed == maxRole = "none"', 'RePointAllowed == TRUE', 'CutNeverBackwards'],
+    ['a source listing outweighing revoke_device', 'IF m = "none" \\/ d \\in rv THEN', 'IF m = "none" THEN', 'NoRoleAfterRevoke'],
+    ['an uncapped delegated role', 'ELSE Cap(StoredRole(g[KeyOf(d)]), m)', 'ELSE StoredRole(g[KeyOf(d)])', 'CappedAtMaxRole'],
+    ['advancing the cut without its grants', 'RelayedGrants(h, base) == Cut(h)', 'RelayedGrants(h, base) == base', 'RoleMatchesCut'],
+    ['grants that never lapse', 'Lapsed(g, h, t, m) == IF m = "none" THEN g ELSE LapseAt(g, h, t)', 'Lapsed(g, h, t, m) == g', 'RoleMatchesCut'],
+    ['a non-member advancing the cut', 'RelayAuthorized(d, base) == MemberIn(d, base)', 'RelayAuthorized(d, base) == TRUE', 'NoOutsiderAdvance'],
+  ],
+  DerivedCommands: [
+    ['releasing a claim before its challenge window closes', '(basis[r] = "claimed" /\\ closed /\\ ~challenged)', 'basis[r] = "claimed"', 'NoReleaseFromChallengeableClaim'],
+    ['a paranoid replica folding claims', '/\\ basis[r] = "none" /\\ r = "truster" /\\ Valid', '/\\ basis[r] = "none" /\\ Valid', 'ParanoidNeverFromClaims'],
+    ['taking a claim whose read set does not hold', '/\\ basis[r] = "none" /\\ r = "truster" /\\ Valid', '/\\ basis[r] = "none" /\\ r = "truster"', 'FinalResultsAgree'],
+    ['a host fault folded as a rejection', "/\\ basis[r] = \"none\" /\\ ~missing[r]\n  /\\ (r = \"paranoid\" \\/ ~Valid)\n  /\\ out' = [out EXCEPT ![r] = Truth(at)]", "/\\ basis[r] = \"none\"\n  /\\ (r = \"paranoid\" \\/ ~Valid)\n  /\\ out' = [out EXCEPT ![r] = IF missing[r] THEN \"reject\" ELSE Truth(at)]", 'ReleasedIsExecutionResult'],
+  ],
+  EffectReleaseAndDelivery: [
+    ['retrying uncooperative sink after unknown outcome', '/\\ ~(mode = "uncooperative" /\\ attempts > 0)', '/\\ TRUE', 'UncooperativeSingleAttempt'],
+    ['releasing effect without prefix stability', '/\\ prefixStable = TRUE', '/\\ TRUE', 'ReleaseRequiresPrefixStability'],
+  ],
+  GuardianRecovery: [
+    ['a recover below the threshold', 'RecoverQuorum(S) == Cardinality(S \\cap Guardians(gen)) >= T', 'RecoverQuorum(S) == S # {}', 'NoRecoveryBelowThreshold'],
+    ['a share before the delay', 'ShareOpen == now >= reqAt + Delay', 'ShareOpen == TRUE', 'NoRecoveryBeforeDelay'],
+    ['a cancel that leaves the request pending', 'CancelEffect == "none"', 'CancelEffect == req', 'NoRecoveryAfterCancel'],
+    ['a retired keyring completing a recovery', 'KeyringGuard(k) == k = gen', 'KeyringGuard(k) == TRUE', 'NoRecoveryByRetiredKeyring'],
+    ['a share from a removed guardian', 'ShareAllowed(g) == g \\in Guardians(gen)', 'ShareAllowed(g) == g \\in AllGuardians', 'SharesOfCurrentSetOnly'],
+    ['replacing guardians without dropping requests', 'ReplaceShares == {}', 'ReplaceShares == shares', 'SharesOfCurrentSetOnly'],
+    ['a full queue evicting the oldest request', 'EvictOnFull == FALSE', 'EvictOnFull == TRUE', 'NoAnsweredRequestDropped'],
+    ['an answered request lapsing', 'LapseGuard == shares = {}', 'LapseGuard == TRUE', 'NoAnsweredRequestDropped'],
+    ['requests from devices not signed in as the account', 'ForeignAllowed == ~accountBound', 'ForeignAllowed == TRUE', 'NoForeignRequestsForAccount'],
+  ],
+  InterruptWork: [
+    ['lost callback work', "debt' = debt\n", "debt' = 0\n", 'NoLostCallbackWork'],
+    ['spurious callback return', "stack' = stack\n", "stack' = <<>>\n", 'RealReturnsOnly'],
+  ],
+  InvitationCapsules: [
+    ['pending invitation conferring write permission', 'Write == /\\ MemberAllowed', 'Write == /\\ (MemberAllowed \\/ ReceiveAllowed)', 'NoPermissionByPossession'],
+  ],
+  KeyGroupsAndRewrap: [
+    ['pre-join history via an unbroken key chain', "prevLink' = [prevLink EXCEPT ![nextE] = FALSE]", "prevLink' = [prevLink EXCEPT ![nextE] = TRUE]", 'InvFromJoinBlocksPreJoinHistory'],
+    ['removed member receiving the new epoch key', '![nextE] = remaining]', '![nextE] = activeMembers]', 'InvRemovedNeverReachesPostRemoval'],
+    ['reapplying a rewrapped operation', 'RewrapAndApplyOfflineOp ==\n  /\\ offlineApplied = 0', 'RewrapAndApplyOfflineOp ==\n  /\\ TRUE', 'InvRewrapNoDoubleApply'],
+  ],
+  ObservationFullCuts: [
+    ['full cuts missing required originals', 'required \\subseteq authenticated', 'TRUE', 'NoCompleteWithoutOriginals'],
+  ],
+  OwnershipFences: [
+    ['owner value comparison', '(readEpoch = epoch)', '(readOwner = owner)', 'NoStaleOwnershipRead'],
+    ['read-cache identity coupling', '(readEpoch = epoch)', '(readEpoch = epoch /\\ readCache = cache)', 'CacheMaintenanceCannotDeny'],
+  ],
+  PageLogCheckpoint: [
+    ['a checkpoint with a failed format check', '/\\ fault # "format"', '/\\ TRUE', 'ValidBaseOnly'],
+    ['a checkpoint with a failed chain check', '/\\ fault # "chain"', '/\\ TRUE', 'ValidBaseOnly'],
+    ['a checkpoint with a failed authority check', '/\\ fault # "authority"', '/\\ TRUE', 'ValidBaseOnly'],
+    ['a checkpoint with a failed signature check', '/\\ fault # "signature"', '/\\ TRUE', 'ValidBaseOnly'],
+    ['a checkpoint with a failed root check', '/\\ fault # "root"', '/\\ TRUE', 'ValidBaseOnly'],
+    ['a checkpoint with a failed content check', '/\\ fault # "content"', '/\\ TRUE', 'ValidBaseOnly'],
+    ['ignoring an independent replay request', '/\\ trust = "owners"', '/\\ TRUE', 'ParanoidReplays'],
+    ['using present-day authority for a historical claim', '/\\ eligibleAtClaim\n', '/\\ eligibleNow\n', 'ValidBaseOnly'],
+    ['discarding a valid checkpoint after authority changes', '/\\ eligibleAtClaim\n', '/\\ eligibleAtClaim /\\ eligibleNow\n', 'PreferValidBase'],
+    ['restarting from genesis over a stored checkpoint', "cursor' = base\n", "cursor' = 0\n", 'TailOnly'],
+  ],
+  PageLogFold: [
+    // The split-brain bug: a device lacking a content node (or with a crashed sandbox) refused the fact
+    ['a missing node or host fault committed as a refusal', "/\\ waiting' = cursorB + 1\n  /\\ UNCHANGED <<kind, pub, status, sub, cursorA, outA, cursorB, outB, heldB, fault, cp>>", "/\\ waiting' = 0\n  /\\ outB' = [outB EXCEPT ![cursorB + 1] = \"rejected\"]\n  /\\ cursorB' = cursorB + 1\n  /\\ UNCHANGED <<kind, pub, status, sub, cursorA, outA, heldB, fault, cp>>", 'NoFaultDecides'],
+    ['skipping the fact the fold stopped before', "/\\ waiting' = cursorB + 1\n  /\\ UNCHANGED <<kind, pub, status, sub, cursorA, outA, cursorB, outB, heldB, fault, cp>>", "/\\ waiting' = cursorB + 1\n  /\\ cursorB' = cursorB + 1\n  /\\ UNCHANGED <<kind, pub, status, sub, cursorA, outA, outB, heldB, fault, cp>>", 'PrefixFold'],
+    ['a checkpoint past where the fold stands', "/\\ cp' = cursorB\n", "/\\ cp' = N\n", 'CheckpointDecided'],
+    // The stall: one writer names content nobody publishes, and every fold waits on it forever
+    ['settling a fact whose declared content the service lacks', 'IF Reads(sub + 1) /\\ ~pub THEN "refused" ELSE "settled"', '"settled"', 'SettledContentHeld'],
+    ['a fold reading content its fact does not declare', 'CanFoldB(i) == ~fault /\\ (status[i] = "refused" \\/ ~Reads(i) \\/ heldB)', 'CanFoldB(i) == ~fault /\\ (status[i] = "refused" \\/ kind[i] = "plain" \\/ heldB)', 'NoWaitOnUnpublished'],
+    ['an undeclared read decided by what the device holds', "/\\ outB' = [outB EXCEPT ![cursorB + 1] = Verdict(cursorB + 1)]", "/\\ outB' = [outB EXCEPT ![cursorB + 1] = IF kind[cursorB + 1] = \"undeclared\" /\\ heldB THEN \"accepted\" ELSE Verdict(cursorB + 1)]", 'NoFaultDecides'],
+  ],
+  PartitionConsensusAndFastInterpreters: [
+    ['open partition P2 write mutating P1 settled prefix', '/\\ p2OpenWrites\' = p2OpenWrites + 1\n  /\\ UNCHANGED <<p1SettledCount, p1ClosedMs, p1PrefixHash, smrHeight, smrPrefix, crossWriteBlocked>>', '/\\ p2OpenWrites\' = p2OpenWrites + 1\n  /\\ p1PrefixHash\' = 0\n  /\\ UNCHANGED <<p1SettledCount, p1ClosedMs, smrHeight, smrPrefix, crossWriteBlocked>>', 'DisjointPartitionIsolation'],
+    ['allowing cross-scope write across P1 and P2', '/\\ crossWriteBlocked = TRUE\n  /\\ UNCHANGED vars', '/\\ crossWriteBlocked\' = FALSE\n  /\\ UNCHANGED <<p1SettledCount, p1ClosedMs, p1PrefixHash, p2OpenWrites, smrHeight, smrPrefix>>', 'NoCrossScopeWrite'],
+    ['SMR batch rewriting committed prefix', '/\\ smrHeight\' = smrHeight + 1\n  /\\ smrPrefix\' = smrPrefix + 1', '/\\ smrHeight\' = smrHeight + 1\n  /\\ smrPrefix\' = 0', 'AppendOnlyNeverReorders'],
+    ['order-key closure lagging the settled prefix', "p1ClosedMs' = p1ClosedMs + 1", "p1ClosedMs' = p1ClosedMs", 'OrderKeyMonotonicPrefix'],
+  ],
+  PartitionParity: [
+    ['blind admission of late public input', 'op <= pinnedFrontier.closed /\\ op \\notin pinnedFrontier.included', 'FALSE', 'InvBlindHostControlParity'],
+    ['public evidence closing private input', 'e[1] = g', 'e[1] = g /\\ closedThroughPub = 0', 'InvControlEvidenceNeverClosesEncrypted'],
+    ['projecting unrelated groups', 'e[1] = g', 'TRUE', 'InvGroupPartitionIndependence'],
+  ],
+  PostQuantumKeyPolicy: [
+    ['classical suite acceptance', 'IF requested = "mlkem"', 'IF requested \\in Schemes', 'InvNoClassicalSuite'],
+    ['active wrap-key downgrade', 'IF m \\in members /\\ requested # "mlkem"', 'IF FALSE', 'InvEveryReaderHasPostQuantumKey'],
+    ['silently omitted reader', "holders' = members", "holders' = {}", 'InvNoReaderSilentlyDropped'],
+  ],
+  PrivateProjectionCoverage: [
+    ['keeping stale approval after learning a removal', "accepted' = (accepted /\\ (known \\cup {o}) \\subseteq covered)", "accepted' = accepted", 'AcceptedCoversKnowledge'],
+    ['forgetting coverage when a predicate fails', "known' = IF v /\\ q THEN", "known' = IF v /\\ q /\\ p THEN", 'VerifiedCoverageLearned'],
+    ['accepting a projection with no proof', "accepted' = (v /\\ p", "accepted' = (p", 'AcceptedRequiresProof'],
+  ],
+  ProcHttpFences: [
+    ['a delayed receipt accepted by a fork', '(incarnation = 1 /\\ checkpoint = 1', '(checkpoint = 1', 'NoCrossFork'],
+    ['reusing a receipt for a later wait', 'checkpoint = 1 /\\ step = 1)', 'checkpoint = 1)', 'NoStaleWait'],
+  ],
+  QuorumGovernance: [
     ['counting devices instead of distinct accounts', 'GuardCount(M, E) == Count(M, E)', 'GuardCount(M, E) == Cardinality(Counted(M, E))', 'AppliedOnlyAtThreshold'],
     ['counting endorsers that are no longer eligible', 'GuardCount(M, E) == Count(M, E)', 'GuardCount(M, E) == Cardinality({Key(d) : d \\in E})', 'AppliedOnlyAtThreshold'],
     ['endorsing a lapsed proposal', 'EndorseOpen == now <= pExpires', 'EndorseOpen == TRUE', 'NoApplyAfterExpiry'],
@@ -297,50 +208,87 @@ describe('Layer 1 — Chronolog TLA+ Protocol Specifications (checked via tla-ts
     ['day-to-day admission into the approver set', 'DirectAdmitAllowed(a, r) == ~(quorumOn /\\ (a \\in ApproverAccounts \\/ r \\in GatedRoles))', 'DirectAdmitAllowed(a, r) == ~(quorumOn /\\ r \\in GatedRoles)', 'NoUnilateralGovernance'],
     // A quorum naming a role that day-to-day admission grants (QUORUM_APPROVER_ROLES refuses it)
     ['an approver role below admin', 'ApproverRoles == {"admin"}', 'ApproverRoles == {"admin", "writer"}', 'NoUnilateralGovernance'],
-  ])('refutes quorum governance mutation: %s', async (_name, guarded, weakened, invariant) => {
-    const source = await readFile(resolve(root, 'specs/tla/QuorumGovernance.tla'), 'utf8')
-    const config = await readFile(resolve(root, 'specs/tla/QuorumGovernance.cfg'), 'utf8')
-    expect(source).toContain(guarded)
-    const res = await runTlaCheck({ source: source.replace(guarded, weakened), config, maxStates: 100_000, maxDepth: 48 })
-    expect(res.verdict).toBe('refuted')
-    expect(res.violationName).toBe(invariant)
+  ],
+  ReplaySequencePages: [
+    ['reuse after discovering an earlier signed fact', "/\\ cursor' = 0 /\\ revoked' = FALSE", "/\\ cursor' = cursor /\\ revoked' = revoked", 'NoStalePrefixPermission'],
+    ['reuse after a change of interpretation context', 'ReuseCachedPrefix == /\\ version = 0 /\\ context = 0', 'ReuseCachedPrefix == /\\ version = 0', 'NoStaleContextPermission'],
+  ],
+  SequenceProofComposition: [
+    ['keeping approval after learning an uncovered fact', "accepted' = (accepted /\\ (known \\cup {o}) \\subseteq covered)", "accepted' = accepted", 'NoForgottenEvidence'],
+    ['using unauthenticated inputs', 'm /\\ c \\subseteq a /\\ known', 'm /\\ known', 'NoUnauthenticatedComputation'],
+    ['acceptance of an unqualified program', "/\\ accepted' = (q /\\ v", "/\\ accepted' = (v", 'NoUnqualifiedProgram'],
+  ],
+  SettlementAndFreshReads: [
+    ['completing fresh read before certificate installation', '/\\ installed >= readBarrier', '/\\ TRUE', 'FreshReadLinearizability'],
+    ['completing fresh read with unresolved private envelope', '/\\ installed >= readBarrier\n  /\\ opaqueReady = TRUE', '/\\ installed >= readBarrier', 'PrivateCompleteness'],
+  ],
+  SnapshotTrust: [
+    ['signing a checkpoint from pending state', 'SignCheckpoint ==\n  /\\ adoptedKind = "replayed"', 'SignCheckpoint ==\n  /\\ adoptedKind = "pending"', 'InvCheckpointRequiresReplay'],
+    ['retaining a forged result after replay', "adoptedForged' = FALSE\n  /\\ rejectedMem'", "adoptedForged' = adoptedForged\n  /\\ rejectedMem'", 'InvReplayedNeverForged'],
+  ],
+  SpeculativePresentation: [
+    ['preview-authorized exports', "authority' = IF originals THEN 1 ELSE 0", "authority' = IF originals \\/ candidate # 0 THEN 1 ELSE 0", 'NoAuthorityFromPreview'],
+    ['persisted speculative data', "cached' = Verified", "cached' = shown", 'NoCandidateExport'],
+  ],
+  StrictReplayAncestry: [
+    ['a signed claim replacing independent replay', "accepted' = recomputed", "accepted' = (recomputed \\/ signedClaim)", 'StrictRequiresRoot'],
+  ],
+  UpgradeGovernance: [
+    ['loosening inherited authority after sealing', 'AdminChangeInheritedAuthority ==\n  /\\ policySeal = "open"', 'AdminChangeInheritedAuthority ==\n  /\\ TRUE', 'InvSealedPolicyNeverWeakened'],
+    ['an unattested module on a protected topic', '(m \\in attestedModules /\\ ~authorityDistrusted)', 'TRUE', 'InvProtectedTopicAlwaysAttested'],
+  ],
+}
+
+// Preserve the tighter search budgets and reachability floors of the focused suites.
+const bounds: Readonly<Record<string, { maxStates: number; maxDepth: number; minStates: number }>> = {
+  BridgeExposureClosure: { maxStates: 100_000, maxDepth: 32, minStates: 101 },
+  ContinuationConsent: { maxStates: 10_000, maxDepth: 32, minStates: 21 },
+  ContinuationPrefixes: { maxStates: 50_000, maxDepth: 48, minStates: 31 },
+  ContinuationWork: { maxStates: 100_000, maxDepth: 48, minStates: 101 },
+  InterruptWork: { maxStates: 100_000, maxDepth: 48, minStates: 31 },
+  PageLogCheckpoint: { maxStates: 100_000, maxDepth: 48, minStates: 600 },
+  // A conjunction parsed as an action guard used to hide false predicates and stale approval.
+  PrivateProjectionCoverage: { maxStates: 100_000, maxDepth: 48, minStates: 100 },
+  SequenceProofComposition: { maxStates: 100_000, maxDepth: 48, minStates: 500 },
+}
+
+describe('Layer 1 — Chronolog TLA+ Protocol Specifications (checked via tla-ts)', () => {
+  const root = resolve(import.meta.dirname, '../../../specs/tla')
+  const files = readdirSync(root, { recursive: true, encoding: 'utf8' }).filter(file => /\.(tla|cfg)$/u.test(file)).sort()
+
+  it('requires an exact model, configuration and mutation set for each specification', () => {
+    expect(files).toEqual(Object.keys(mutations).flatMap(name => [`${name}.cfg`, `${name}.tla`]).sort())
   })
 
-  it.each([
-    ['relaying an older cut', 'RelayForward(h) == h >= pageH', 'RelayForward(h) == TRUE', 'CutNeverBackwards'],
-    ['re-pointing a delegated import', 'RePointAllowed == maxRole = "none"', 'RePointAllowed == TRUE', 'CutNeverBackwards'],
-    ['a source listing outweighing revoke_device', 'IF m = "none" \\/ d \\in rv THEN', 'IF m = "none" THEN', 'NoRoleAfterRevoke'],
-    ['an uncapped delegated role', 'ELSE Cap(StoredRole(g[KeyOf(d)]), m)', 'ELSE StoredRole(g[KeyOf(d)])', 'CappedAtMaxRole'],
-    ['advancing the cut without its grants', 'RelayedGrants(h, base) == Cut(h)', 'RelayedGrants(h, base) == base', 'RoleMatchesCut'],
-    ['grants that never lapse', 'Lapsed(g, h, t, m) == IF m = "none" THEN g ELSE LapseAt(g, h, t)', 'Lapsed(g, h, t, m) == g', 'RoleMatchesCut'],
-    ['a non-member advancing the cut', 'RelayAuthorized(d, base) == MemberIn(d, base)', 'RelayAuthorized(d, base) == TRUE', 'NoOutsiderAdvance'],
-  ])('refutes delegated-role mutation: %s', async (_name, guarded, weakened, invariant) => {
-    const source = await readFile(resolve(root, 'specs/tla/DelegatedRoles.tla'), 'utf8')
-    const config = await readFile(resolve(root, 'specs/tla/DelegatedRoles.cfg'), 'utf8')
-    expect(source).toContain(guarded)
-    const res = await runTlaCheck({ source: source.replace(guarded, weakened), config, maxStates: 100_000, maxDepth: 48 })
-    expect(res.verdict).toBe('refuted')
-    expect(res.violationName).toBe(invariant)
-  })
+  for (const file of files.filter(file => file.endsWith('.tla'))) {
+    const name = file.slice(0, -4)
+    const { maxStates, maxDepth, minStates } = bounds[name] ?? { maxStates: 100_000, maxDepth: 48, minStates: 6 }
+    const load = async () => {
+      const [source, config] = await Promise.all([
+        readFile(resolve(root, file), 'utf8'),
+        readFile(resolve(root, `${name}.cfg`), 'utf8'),
+      ])
+      return { source, config, maxStates, maxDepth }
+    }
+    it(`exhaustively verifies specs/tla/${name}.tla`, async () => {
+      const result = await runTlaCheck(await load())
+      expect(result.verdict, `${name} failed: ${result.reason ?? ''} (${result.violationName ?? ''})`).toBe('proved')
+      expect(result.distinctStates).toBeGreaterThanOrEqual(minStates)
+      expect(mutations[name]?.length, `${name} needs a negative control`).toBeGreaterThan(0)
+    })
 
-  it.each([
-    ['a recover below the threshold', 'RecoverQuorum(S) == Cardinality(S \\cap Guardians(gen)) >= T', 'RecoverQuorum(S) == S # {}', 'NoRecoveryBelowThreshold'],
-    ['a share before the delay', 'ShareOpen == now >= reqAt + Delay', 'ShareOpen == TRUE', 'NoRecoveryBeforeDelay'],
-    ['a cancel that leaves the request pending', 'CancelEffect == "none"', 'CancelEffect == req', 'NoRecoveryAfterCancel'],
-    ['a retired keyring completing a recovery', 'KeyringGuard(k) == k = gen', 'KeyringGuard(k) == TRUE', 'NoRecoveryByRetiredKeyring'],
-    ['a share from a removed guardian', 'ShareAllowed(g) == g \\in Guardians(gen)', 'ShareAllowed(g) == g \\in AllGuardians', 'SharesOfCurrentSetOnly'],
-    ['replacing guardians without dropping requests', 'ReplaceShares == {}', 'ReplaceShares == shares', 'SharesOfCurrentSetOnly'],
-    ['a full queue evicting the oldest request', 'EvictOnFull == FALSE', 'EvictOnFull == TRUE', 'NoAnsweredRequestDropped'],
-    ['an answered request lapsing', 'LapseGuard == shares = {}', 'LapseGuard == TRUE', 'NoAnsweredRequestDropped'],
-    ['requests from devices not signed in as the account', 'ForeignAllowed == ~accountBound', 'ForeignAllowed == TRUE', 'NoForeignRequestsForAccount'],
-  ])('refutes guardian recovery mutation: %s', async (_name, guarded, weakened, invariant) => {
-    const source = await readFile(resolve(root, 'specs/tla/GuardianRecovery.tla'), 'utf8')
-    const config = await readFile(resolve(root, 'specs/tla/GuardianRecovery.cfg'), 'utf8')
-    expect(source).toContain(guarded)
-    const res = await runTlaCheck({ source: source.replace(guarded, weakened), config, maxStates: 100_000, maxDepth: 48 })
-    expect(res.verdict).toBe('refuted')
-    expect(res.violationName).toBe(invariant)
-  })
+    for (const [description, guard, replacement, invariant] of mutations[name] ?? []) {
+      it(`refutes specs/tla/${name}.tla: ${description}`, async () => {
+        const input = await load()
+        const source = input.source.replace(guard, replacement)
+        expect(source, `${name} mutation no longer matches`).not.toBe(input.source)
+        const result = await runTlaCheck({ ...input, source })
+        expect(result.verdict, result.reason ?? undefined).toBe('refuted')
+        expect(result.violationName).toBe(invariant)
+        expect(result.trace.length).toBeGreaterThan(0)
+      })
+    }
+  }
 
   it('marks unchecked obligations as inconclusive (never proved) and records livenessCheck in scope', async () => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })

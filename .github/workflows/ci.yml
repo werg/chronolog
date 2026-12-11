@@ -16,22 +16,28 @@ concurrency:
 jobs:
   fast-js:
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v6
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
       - uses: pnpm/action-setup@v6
       - uses: actions/setup-node@v6
         with:
           node-version: 24
           cache: pnpm
       - run: pnpm install --frozen-lockfile --ignore-scripts
-      - run: node --test tools/run-fast-tests.test.mjs tools/npm-cli.test.mjs
+      - name: Check verification evidence against the PR merge base
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: pnpm verify:changes --base "$BASE_SHA"
+      - run: pnpm test:tools
       # Reducer responsiveness tests spin dedicated workers while checking strict
       # event-loop deadlines. Keep other CPU-heavy suites off those same cores.
       # All test files still run; none of their timing assertions are relaxed.
-      - run: pnpm test:fast --no-file-parallelism
+      - run: pnpm test:strict
 
   protocols:
     name: Consensus engines (Rust + native gate)
@@ -72,14 +78,11 @@ jobs:
       - run: pnpm check:commit
       - run: pnpm docs:check
       - run: pnpm bench:check
-      - run: pnpm verify:formal --skip-crypto --skip-lean --json artifacts/formal-js-summary.json
       # fast-js runs the same suite with its real deadlines and fails on any unhandled error.
       # This pass measures coverage only: instrumentation slows CPU-bound suites several-fold,
       # and a synchronous stretch over vitest's fixed 60 s worker RPC timeout surfaces as an
       # unhandled "Timeout calling onTaskUpdate" after every test passed.
-      - run: >-
-          pnpm test:coverage --no-file-parallelism --testTimeout=900000 --hookTimeout=900000
-          --dangerouslyIgnoreUnhandledErrors
+      - run: pnpm test:coverage
       - run: pnpm build
       - name: Install pinned Rust toolchain and fetch protocol crates
         shell: bash
@@ -112,7 +115,6 @@ jobs:
         with:
           name: quality-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
-            artifacts/formal-js-summary.json
             coverage/coverage-summary.json
             artifacts/signals/*.tgz
             artifacts/signals/*.consumer.json
@@ -142,5 +144,5 @@ jobs:
           node-version: 24
           cache: pnpm
       - run: pnpm install --frozen-lockfile --ignore-scripts
-      - run: pnpm test:fast --no-file-parallelism
+      - run: pnpm test:fast
       - run: pnpm test:fuzz

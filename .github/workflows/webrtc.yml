@@ -37,13 +37,22 @@ jobs:
           archives=(artifacts/session-rtc/chronolog-peer-session-*.tgz)
           test "${#archives[@]}" -eq 1
           node tools/test-peer-session-package.mjs --artifact "${archives[0]}" --output artifacts/default-session-package-check
-      - name: Install real Chromium and WebKit
+      - name: Install Chromium, Firefox and WebKit
         id: chromium
         if: ${{ !cancelled() && steps.session_artifacts.outcome == 'success' }}
-        run: pnpm exec playwright install --with-deps chromium webkit
+        run: pnpm exec playwright install --with-deps chromium firefox webkit
       - name: Verify identical computation hashes in Node and Chromium
         if: ${{ !cancelled() && steps.chromium.outcome == 'success' }}
         run: pnpm test:verify-determinism --require-browser
+      - name: Check QuickJS stack boundaries on Node, Chromium, Firefox, WebKit and workerd
+        if: ${{ !cancelled() && steps.chromium.outcome == 'success' }}
+        run: pnpm test:quickjs-stack --require-all
+      - name: Qualify authored sessions over real browser and native WebRTC
+        if: ${{ !cancelled() && steps.chromium.outcome == 'success' }}
+        run: pnpm test:session-webrtc
+      - name: Exercise Raft and BFT in a persistent worker across Chromium restart
+        if: ${{ !cancelled() && steps.chromium.outcome == 'success' }}
+        run: pnpm test:browser-consensus
       - name: Qualify portable SharedWorker and DedicatedWorker RTC endpoints
         if: ${{ !cancelled() && steps.chromium.outcome == 'success' }}
         run: pnpm exec tsx tools/test-worker-webrtc-endpoint.ts
@@ -60,6 +69,8 @@ jobs:
         with:
           name: package-browser-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
+            artifacts/browser-consensus/report.json
+            artifacts/peer-session-webrtc/report.json
             artifacts/session-rtc/*.tgz
             artifacts/session-rtc/package/provenance.json
             artifacts/session-relay/*.tgz

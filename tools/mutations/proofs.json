@@ -1,0 +1,34 @@
+[
+  {
+    "id": "proofs-drop-blocked-fact",
+    "source": "specs/lean/ChronologCore.lean",
+    "find": "else ⟨state, fact :: tail⟩",
+    "replace": "else ⟨state, tail⟩",
+    "test": "page_fold_decided_prefix",
+    "diagnostic": "unsolved goals"
+  },
+  {
+    "id": "proofs-include-out-of-scope-operation",
+    "source": "specs/lean/ChronologCore.lean",
+    "find": "else filterScope inScope rest",
+    "replace": "else op :: filterScope inScope rest",
+    "test": "partition_scope_disjoint_isolation",
+    "diagnostic": "unsolved goals"
+  },
+  {
+    "id": "proofs-ledger-v1-extra-debit",
+    "source": "specs/lean/LedgerProofV1.lean",
+    "find": "else Outcome.ok (state + delta)",
+    "replace": "else Outcome.ok (state + delta - 1)",
+    "test": "noOverdraft",
+    "diagnostic": "Application type mismatch: The argument"
+  },
+  {
+    "id": "proofs-ledger-v2-extra-debit",
+    "source": "specs/lean/LedgerProofV2.lean",
+    "find": "else Outcome.ok next",
+    "replace": "else Outcome.ok (next - 1)",
+    "test": "noOverdraft",
+    "diagnostic": "Application type mismatch: The argument"
+  }
+]

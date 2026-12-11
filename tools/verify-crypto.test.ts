@@ -1,8 +1,23 @@
-import { mkdtempSync, writeFileSync, rmSync } from 'node:fs'
+import { spawnSync } from 'node:child_process'
+import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
-import { spawnSync } from 'node:child_process'
 import { expect, it } from 'vitest'
+
+// Samples of ProVerif's printed forms, including the variable renames and [] suffixes.
+const proofs = {
+  'anonymous_envelopes.pv': ['Observational equivalence'],
+  'key_exposure.pv': [
+    'event(Accepted(log_1,group_1,epoch_1,recipient_2)) ==> event(Issued(log_1,group_1,epoch_1,recipient_2)) || event(Compromised(epoch_1))',
+  ],
+  'mlkem_secrecy.pv': ['not attacker(epochkey[])'],
+  'group_recipient.pv': ['not attacker(newEpoch[])', 'not attacker(message[])'],
+  'opaque_partition_settlement.pv': [
+    'not attacker(secretPayload[])',
+    'event(DigestAccepted(groupId[],ct_2)) ==> event(Settled(groupId[],ct_2))',
+    'event(SettledOpened(groupId[],m_1)) ==> event(Authored(groupId[],m_1))',
+  ],
+}
 
 function run(mode: string) {
   const dir = mkdtempSync(join(tmpdir(), 'crypto-runner-'))
@@ -12,26 +27,84 @@ function run(mode: string) {
 const fs = require('node:fs');
 const path = process.argv.at(-1);
 const mode = ${JSON.stringify(mode)};
+const control = path.includes('crypto-control-') && mode !== 'ignored-control';
 if (path.endsWith('.spthy')) {
-  const names = [...fs.readFileSync(path, 'utf8').matchAll(/^lemma\\s+(\\w+)\\s*:/gm)].map(m => m[1]);
-  for (const name of mode === 'missing-lemma' ? names.slice(1) : names) console.log(name + ' (all-traces): ' + (mode === 'false' ? 'falsified - found trace' : 'verified (1 steps)'));
+  const names = [...fs.readFileSync(path, 'utf8').matchAll(/^lemma\\s+(\\w+)\\s*:\\s*(exists-trace)?/gm)];
+  for (const [, name, kind] of mode === 'missing-lemma' ? names.slice(1) : names) {
+    const failed = mode === 'false' || (control && name === 'child_grant_never_leaks_parent_content');
+    console.log(name + ' (' + (mode === 'wrong-kind' ? 'all-traces' : kind || 'all-traces') + '): ' +
+      (failed ? 'falsified - found trace' : 'verified') + ' (1 steps)');
+  }
   if (mode === 'warning') console.log('WARNING: 1 wellformedness check failed!');
   if (mode === 'stderr-warning') console.error('WARNING: 1 wellformedness check failed!');
-} else if (mode !== 'missing-query') console.log('RESULT query is ' + (mode === 'unknown' ? 'unknown' : mode === 'false-query' ? 'false' : 'true') + '.');
+} else {
+  const queries = ${JSON.stringify(proofs)}[require('node:path').basename(path)];
+  if (path.endsWith('group_recipient.pv')) {
+    if (mode === 'missing-query') queries.pop();
+    if (mode === 'duplicate') queries[1] = queries[0];
+    if (mode === 'wrong-query') queries[1] = 'not attacker(unrelated[])';
+  }
+  if (mode === 'inconsistent' && path.endsWith('opaque_partition_settlement.pv')) {
+    queries[1] = queries[1].replace('ct_2', 'ct_3');
+  }
+  for (const query of queries) {
+    const failed = mode === 'false-query' || (control && query.includes('DigestAccepted'));
+    console.log('RESULT ' + query + ' is ' + (mode === 'unknown' ? 'unknown' : failed ? 'false' : 'true') + '.');
+  }
+}
 if (mode === 'exit-error') process.exit(1);
 `
     for (const tool of ['tamarin-prover', 'proverif']) writeFileSync(join(dir, tool), stub, { mode: 0o755 })
     return spawnSync(process.execPath, [resolve('tools/verify-crypto.mjs'), '--require-tools'], {
-      env: { ...process.env, PATH: `${dir}:/usr/bin:/bin` }, encoding: 'utf8',
+      env: { ...process.env, PATH: dir }, encoding: 'utf8',
     })
   } finally { rmSync(dir, { recursive: true, force: true }) }
 }
 
-// These stub executables use POSIX shebangs. The native proof workflow runs them on Linux.
-it.skipIf(process.platform === 'win32')('requires explicit successful proof results, even when native tools exit zero', () => {
+// Stub executables use POSIX shebangs. The native proof workflow runs on Linux.
+it.skipIf(process.platform === 'win32')('requires every native verdict and both negative controls', () => {
   const success = run('true')
   expect(success.status, success.stdout + success.stderr).toBe(0)
-  for (const mode of ['false', 'warning', 'stderr-warning', 'unknown', 'false-query', 'missing-lemma', 'missing-query', 'exit-error']) expect(run(mode).status, mode).not.toBe(0)
+  expect(success.stdout).toContain('COMPLETE: 8 proof files verified; 0 skipped; 0 failed.')
+})
+
+it.skipIf(process.platform === 'win32').each(Object.entries({
+  'false': 'unexpected verdict',
+  'false-query': 'unexpected verdict',
+  'warning': 'wellformedness check failed',
+  'stderr-warning': 'wellformedness check failed',
+  'unknown': 'inconclusive',
+  'missing-lemma': 'missing proof results',
+  'missing-query': 'missing proof results: notattacker(message)',
+  'duplicate': 'duplicate result',
+  'wrong-query': 'unexpected or duplicate result',
+  'wrong-kind': 'unexpected or duplicate result',
+  'ignored-control': 'unexpected verdict',
+  'exit-error': 'checker exited 1',
+  'inconsistent': 'inconsistent query variable',
+}))('rejects %s output from native provers', (mode, reason) => {
+  const result = run(mode)
+  expect(result.status, mode).toBe(1)
+  expect(result.stderr, mode).toContain(reason)
+})
+
+it('detects missing and unregistered models even in diagnostic mode', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'crypto-inventory-'))
+  try {
+    const script = join(dir, 'tools/verify-crypto.mjs')
+    mkdirSync(join(dir, 'tools'))
+    cpSync('tools/verify-crypto.mjs', script)
+    cpSync('specs/crypto', join(dir, 'specs/crypto'), { recursive: true })
+    const runDiagnostic = () => spawnSync(process.execPath, [script, '--allow-missing-tools'], {
+      env: { ...process.env, PATH: '' }, encoding: 'utf8',
+    })
+    const extra = join(dir, 'specs/crypto/new.pv')
+    writeFileSync(extra, 'query attacker(ignored).')
+    expect(runDiagnostic().stderr).toContain('Unregistered proof file: new.pv')
+    rmSync(extra)
+    rmSync(join(dir, 'specs/crypto/treekem_epochs.spthy'))
+    expect(runDiagnostic().stderr).toContain('Missing proof file: treekem_epochs.spthy')
+  } finally { rmSync(dir, { recursive: true, force: true }) }
 })
 
 it('requires native tools by default and labels an explicitly partial run incomplete', () => {

@@ -1,37 +1,36 @@
 #!/usr/bin/env node
-// Chronolog has zero native C/C++ builds — all test suites run in pure JS + WASM + built-in node:sqlite!
-import { execFileSync } from 'node:child_process';
-import { existsSync, readdirSync } from 'node:fs';
-import { join, relative, resolve } from 'node:path';
-import process from 'node:process';
+import { readdirSync } from 'node:fs'
+import { join, resolve } from 'node:path'
+import process from 'node:process'
+import { parseArgs } from 'node:util'
+import { checkReport, runVitest } from './lib/verification-report.mjs'
 
-const root = resolve(import.meta.dirname, '..');
+const root = resolve(import.meta.dirname, '..')
+const { values } = parseArgs({ options: { list: { type: 'boolean' }, native: { type: 'boolean' } } })
 
-function walkTests(dir, out = []) {
-  if (!existsSync(dir)) return out;
-  for (const entry of readdirSync(dir, { withFileTypes: true })) {
-    if (entry.name === 'node_modules' || entry.name === 'dist' || entry.name === 'artifacts' || entry.name === 'vendor') continue;
-    const full = join(dir, entry.name);
-    if (entry.isDirectory()) walkTests(full, out);
-    else if (entry.name.endsWith('.test.ts')) out.push(full);
+function discover(dir) {
+  const files = []
+  for (const entry of readdirSync(join(root, dir), { withFileTypes: true })) {
+    if (['node_modules', 'dist', 'artifacts', 'vendor'].includes(entry.name)) continue
+    const path = dir + '/' + entry.name
+    if (entry.isDirectory()) files.push(...discover(path))
+    else if (values.native ? path.endsWith('.integration.ts') : path.endsWith('.test.ts')) files.push(path)
   }
-  return out;
+  return files
 }
 
-const fastTests = [...walkTests(join(root, 'packages')), ...walkTests(join(root, 'test'))]
-  .map(file => relative(root, file).replaceAll('\\', '/'))
-  .sort();
-
-if (process.argv.includes('--list')) {
-  process.stdout.write(JSON.stringify({ fast: fastTests, excluded: [] }, null, 2) + '\n');
-  process.exit(0);
+// The browser worker is explicitly qualified in the Playwright workflow. Any
+// other integration suite must be picked up by the native Vitest configuration.
+const browser = 'packages/verify/src/browser-consensus.integration.ts'
+const files = values.native ? discover('packages/verify/src').filter(file => file !== browser).sort()
+  : ['packages', 'test', 'tools'].flatMap(discover).sort()
+if (values.list) {
+  process.stdout.write(JSON.stringify(values.native ? { native: files, browser: [browser] } : { fast: files, excluded: [] }, null, 2) + '\n')
+  process.exit(0)
 }
 
-process.stderr.write(`test:fast: running all ${fastTests.length} zero-native-build test files\n`);
-const start = Date.now();
-execFileSync(process.execPath, [join(root, 'node_modules/vitest/vitest.mjs'), 'run', '--maxWorkers=1', '--no-file-parallelism', ...fastTests], {
-  cwd: root,
-  stdio: 'inherit',
-});
-const elapsedSec = ((Date.now() - start) / 1000).toFixed(2);
-process.stderr.write(`test:fast completed in ${elapsedSec}s\n`);
+const results = runVitest(values.native ? ['--config', 'vitest.protocols.config.ts'] : ['--no-file-parallelism'])
+const verified = checkReport(results, files)
+if (values.native && (verified.size < 6 || results.numPassedTests < 23)) throw new Error('Native coverage below baseline')
+if (!values.native && verified.size < 479) throw new Error('Full test inventory below baseline')
+process.stdout.write(`Verified ${results.numPassedTests} assertions across ${verified.size} files without skips\n`)

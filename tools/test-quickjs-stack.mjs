@@ -6,14 +6,24 @@
  * the identical result. A host-native overflow shows up as a different result (or `vm:stack_exhausted`).
  *
  *   node tools/test-quickjs-stack.mjs            # every host found
+ *   pnpm test:quickjs-stack --require-all        # Node + all three browsers + workerd
  *   WORKERD=/path/to/workerd node tools/...      # workerd binary (default: resolved from node_modules)
  */
 import { spawn } from 'node:child_process'
 import { createRequire } from 'node:module'
-import { mkdtempSync, readFileSync, readdirSync, writeFileSync, existsSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, writeFileSync, existsSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
+import { parseArgs } from 'node:util'
 import { build } from 'esbuild'
+import { chromium, firefox, webkit } from '@playwright/test'
+
+const { values } = parseArgs({ options: { 'require-all': { type: 'boolean', default: false } } })
+const browsers = { chromium, firefox, webkit }
+const wanted = process.env.HOSTS?.split(',') ?? null
+if (wanted !== null && (values['require-all'] || wanted.some(host => !Object.hasOwn(browsers, host) && host !== 'workerd'))) {
+  throw new Error('HOSTS must name chromium, firefox, webkit or workerd and cannot restrict --require-all')
+}
 
 const workspace = resolve(import.meta.dirname, '..')
 const probe = join(workspace, 'packages/materializer/src/quickjs-stack-probe.ts')
@@ -45,19 +55,11 @@ const results = {}
 const browserCode = await bundle(`import { runStackProbe } from ${JSON.stringify(probe)}
 const res = await fetch('/quickjs.wasm'); const mod = await WebAssembly.compile(await res.arrayBuffer())
 globalThis.__result = runStackProbe(mod).then(r => JSON.stringify(r), e => 'ERR ' + String(e))`, 'browser')
-let playwright = null
-try { playwright = await import(require.resolve('playwright', { paths: [workspace] })) } catch {
-  // Not a direct dependency: use a copy from the pnpm store when one is installed.
-  const store = join(workspace, 'node_modules/.pnpm')
-  const dirName = existsSync(store) ? readdirSync(store).filter(d => /^playwright@\d/u.test(d)).sort().at(-1) : undefined
-  if (dirName !== undefined) playwright = await import(join(store, dirName, 'node_modules/playwright/index.mjs'))
-}
-const wanted = process.env.HOSTS?.split(',') ?? null
-for (const name of ['chromium', 'firefox', 'webkit']) {
+for (const [name, engine] of Object.entries(browsers)) {
   if (wanted !== null && !wanted.includes(name)) continue
-  if (playwright === null) { results[name] = 'SKIPPED (playwright not installed)'; continue }
   let browser
-  try { browser = await playwright[name].launch() } catch (e) { results[name] = `SKIPPED (${String(e).split('\n')[0]})`; continue }
+  try { browser = await engine.launch(name === 'chromium' && process.env.CHRONOLOG_CHROMIUM_EXECUTABLE
+    ? { executablePath: process.env.CHRONOLOG_CHROMIUM_EXECUTABLE } : {}) } catch (e) { results[name] = `SKIPPED (${String(e).split('\n')[0]})`; continue }
   try {
     const page = await browser.newPage()
     await page.route('https://qjs.test/**', route => {
@@ -115,7 +117,11 @@ rmSync(dir, { recursive: true, force: true })
 const reference = JSON.stringify(results.node)
 let failed = false
 for (const [host, result] of Object.entries(results)) {
-  if (typeof result === 'string' && result.startsWith('SKIPPED')) { console.log(`${host.padEnd(9)} ${result}`); continue }
+  if (typeof result === 'string' && result.startsWith('SKIPPED')) {
+    if (values['require-all'] || wanted !== null) failed = true
+    console.log(`${host.padEnd(9)} ${result}`)
+    continue
+  }
   const same = JSON.stringify(result) === reference
   if (!same) failed = true
   console.log(`${host.padEnd(9)} ${same ? 'identical' : `DIFFERS: ${JSON.stringify(result).slice(0, 600)}`}`)

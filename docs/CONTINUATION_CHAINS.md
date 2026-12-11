@@ -308,9 +308,8 @@ pnpm exec vitest run \
   packages/materializer/src/continuation-descriptor.test.ts \
   packages/peer-session/src/continuation-application.test.ts \
   packages/verify/src/continuation-consent.property.test.ts \
-  packages/verify/src/continuation-consent-model.test.ts \
   packages/verify/src/continuation-chain.property.test.ts \
-  packages/verify/src/continuation-chain-model.test.ts
+  packages/verify/src/tla-specs.test.ts
 ```
 
 See [derivations](DERIVATIONS.md), the [interpretation contract](CRDT_CONTRACT.md)

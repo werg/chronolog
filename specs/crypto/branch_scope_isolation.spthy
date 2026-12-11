@@ -36,14 +36,14 @@ rule CompromiseParentMember:
 /* Parent encrypts attachment under parent logId ($LParent) and seals epoch key only to parent member */
 rule ParentEncryptAttachment:
   [ !ParentPub(P, pkP), Fr(~kParent), Fr(~secretDoc) ]
-  --[ ParentSecret($LParent, ~secretDoc) ]->
-  [ !ParentScope($LParent, ~kParent),
+  --[ ParentSecret($LParent, P, ~secretDoc) ]->
+  [ !ParentScope($LParent, P, ~kParent),
     Out(aenc(<$LParent, ~kParent>, pkP)),
     Out(senc(~secretDoc, hkdf(~kParent, content_aad($LParent, 'app')))) ]
 
 /* Branch creates fresh child epoch key ($LChild) and grants it to child-only member C */
 rule BranchChildGrant:
-  [ !ParentScope($LParent, ~kParent),
+  [ !ParentScope($LParent, P, ~kParent),
     !ParentPub(P, pkP),
     !ChildPub(C, pkC),
     Fr(~kChild) ]
@@ -52,12 +52,13 @@ rule BranchChildGrant:
     Out(aenc(<$LChild, ~kChild>, pkC)) ]
 
 lemma child_member_can_decrypt_child_epoch: exists-trace
-  "Ex L C k #i #j #c. ChildGrant(L, C, k) @ #i & Compromised(C) @ #c & K(k) @ #j"
+  "Ex L C k #i #j #c. ChildGrant(L, C, k) @ #i & Compromised(C) @ #c & K(k) @ #j
+    & #i < #c & #c < #j & (All D #t. Compromised(D) @ #t ==> D = C)"
 
 /* Child membership (even if compromised) NEVER reveals parent attachment plaintext */
 lemma child_grant_never_leaks_parent_content:
-  "All LParent doc #i #j.
-    ParentSecret(LParent, doc) @ #i & K(doc) @ #j
-    ==> Ex P #p #c. ParentMember(P) @ #p & Compromised(P) @ #c"
+  "All LParent P doc #i #j.
+    ParentSecret(LParent, P, doc) @ #i & K(doc) @ #j
+    ==> Ex #c. Compromised(P) @ #c & #c < #j"
 
 end

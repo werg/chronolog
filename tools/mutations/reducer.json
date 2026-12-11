@@ -1,0 +1,50 @@
+[
+  {
+    "id": "reducer-accept-zero-budget",
+    "source": "packages/verify/src/reducer.ts",
+    "find": "!Number.isSafeInteger(n) || n < 1",
+    "replace": "!Number.isSafeInteger(n) || n < 0",
+    "suite": "packages/verify/src/reducer-verification.test.ts",
+    "test": "rejects empty or invalid run budgets (0)"
+  },
+  {
+    "id": "reducer-share-input",
+    "source": "packages/verify/src/reducer.ts",
+    "find": "left.reduce(copy(stateL), copy(input))",
+    "replace": "left.reduce(copy(stateL), input)",
+    "suite": "packages/verify/src/reducer-verification.test.ts",
+    "test": "compares independent inputs even when the first implementation mutates its argument"
+  },
+  {
+    "id": "reducer-reuse-output",
+    "source": "packages/verify/src/reducer.ts",
+    "find": "const r1 = copy(reducer.reduce(copy(state), copy(input)))",
+    "replace": "const r1 = reducer.reduce(copy(state), copy(input))",
+    "suite": "packages/verify/src/reducer-verification.test.ts",
+    "test": "snapshots reused results before replay and checks the actual pre-upgrade state"
+  },
+  {
+    "id": "reducer-overwrite-pre-upgrade-state",
+    "source": "packages/verify/src/reducer.ts",
+    "find": "newReducer.reduce(copy(state), copy(input))",
+    "replace": "newReducer.reduce(state, copy(input))",
+    "suite": "packages/verify/src/reducer-verification.test.ts",
+    "test": "snapshots reused results before replay and checks the actual pre-upgrade state"
+  },
+  {
+    "id": "reducer-invariant-alias",
+    "source": "packages/verify/src/reducer.ts",
+    "find": "fn(copy(state), copy(next), copy(input), r1.ok)",
+    "replace": "fn(copy(state), next, copy(input), r1.ok)",
+    "suite": "packages/verify/src/reducer-verification.test.ts",
+    "test": "isolates invariant observers from each other and subsequent transitions"
+  },
+  {
+    "id": "reducer-ignore-invariant-failure",
+    "source": "packages/verify/src/reducer.ts",
+    "find": "if (fn(copy(state), copy(next), copy(input), r1.ok) !== true)",
+    "replace": "if (fn(copy(state), copy(next), copy(input), r1.ok) === undefined)",
+    "suite": "packages/verify/src/reducer-verification.test.ts",
+    "test": "checks both accepted and rejected transitions against the original state"
+  }
+]

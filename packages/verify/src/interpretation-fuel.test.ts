@@ -94,5 +94,5 @@ describe('one declared invocation fuel policy', () => {
       await expect(deriveInterpretation({genesis:{...created.genesis,interpretation:binding},logId:created.logId,cas,sandbox,facts,environment:{}}))
         .rejects.toThrow('INTERPRETATION_REJECTED:vm:fuel_exhausted')
     } finally {sandbox.dispose()}
-  },30000)
+  })
 })

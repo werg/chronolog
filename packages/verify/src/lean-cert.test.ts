@@ -1,5 +1,7 @@
+import { execFileSync } from 'node:child_process'
 import { readFile } from 'node:fs/promises'
 import { resolve } from 'node:path'
+import process from 'node:process'
 import { afterEach, describe, expect, it } from 'vitest'
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import { createDerivationChallenge, signClaim, type JsonValue, type TopicUpdate } from '@chronolog/protocol'
@@ -28,6 +30,7 @@ import {
   extractLemmaScriptArtifacts,
   loadCompiledNanodaKernel,
   NANODA_VERIFIER_REF,
+  NANODA_VERIFIER_VERSION,
   NANODA_WASM_SHA256,
   runNanodaKernelWasi,
   verifyLeanCertificate,
@@ -73,57 +76,11 @@ export const ledger = {
 
 const BUILD_ENGINE_REF = `cas:sha256-${'ab'.repeat(32)}`
 
-const CHRONOLOG_CORE_THEOREMS = [
-  'Chronolog.Core.opKey_lt_irrefl',
-  'Chronolog.Core.opKey_lt_trans',
-  'Chronolog.Core.opKey_lt_trichotomy',
-  'Chronolog.Core.projectPartition_cons_foreign',
-  'Chronolog.Core.projectPartition_idem',
-  'Chronolog.Core.partition_projection_parity',
-  'Chronolog.Core.specSealLe_refl',
-  'Chronolog.Core.specSealLe_trans',
-  'Chronolog.Core.specSealStar_le',
-  'Chronolog.Core.sealed_governance_irreversible',
-  'Chronolog.Core.freeze_onRefuted_irreversible',
-  'Chronolog.Core.chainReach_le',
-  'Chronolog.Core.chainReach_of_le',
-  'Chronolog.Core.removed_member_cannot_reach_future_epoch',
-  'Chronolog.Core.snapshot_step_preserves_safe',
-  'Chronolog.Core.snapshot_safety_invariants',
-  'Chronolog.Core.signed_provenance_cannot_authorize_pending',
-  'Chronolog.Core.evidence_enrichment_preserves_computation',
-  'Chronolog.Core.identical_cut_identical_revision',
-  'Chronolog.Core.checkpoint_fold_equivalence',
-  'Chronolog.Core.rejected_command_preserves_application',
-  'Chronolog.Core.rejected_command_has_no_effects',
-  'Chronolog.Core.existing_request_is_immutable',
-  'Chronolog.Core.request_binding_preserves_other',
-  'Chronolog.Core.first_request_records_payload_and_outcome',
-  'Chronolog.Core.request_step_preserves_bound',
-  'Chronolog.Core.request_chain_preserves_bound',
-  'Chronolog.Core.completed_witness_refines_full_execution',
-  'Chronolog.Core.absent_required_read_is_incomplete',
-  'Chronolog.Core.stale_atomic_publication_preserves_snapshot',
-  'Chronolog.Core.successful_atomic_publication_changes_every_participant',
-  'Chronolog.Core.atomic_publication_preserves_nonparticipants',
-  'Chronolog.Core.successful_atomic_publication_fences_stale_writer',
-  'Chronolog.Core.atomic_publication_fence_monotone',
-  'Chronolog.Core.atomic_publication_chain_fence_monotone',
-  'Chronolog.Core.public_plan_independent_of_private_input',
-  'Chronolog.Core.public_execution_independent_of_private_input',
-  'Chronolog.Core.consensus_activation_write_once',
-  'Chronolog.Core.consensus_activation_monotone_trace',
-  'Chronolog.Core.epoch_handover_excludes_retired',
-  'Chronolog.Core.closed_prefix_invariant_under_late_excluded',
-  'Chronolog.Core.delivery_step_preserves_invariant',
-  'Chronolog.Core.delivery_trace_at_most_once',
-  'Chronolog.Core.partition_scope_disjoint_isolation',
-  'Chronolog.Core.order_key_primary_prefix_stable',
-  'Chronolog.Core.append_only_prefix_preserved',
-] as const
-
 describe('Phase 4 — Real Rust nanoda_lib Lean 4 Dependent-Type WASI Kernel & On-Log lean-cert Seals', () => {
   const repoRoot = resolve(import.meta.dirname, '../../..')
+  const inventory = JSON.parse(execFileSync(process.execPath, [
+    resolve(repoRoot, 'tools/export-core-proof.mjs'), '--inventory',
+  ], { encoding: 'utf8' })) as Record<string, string[]>
 
   it('extracts deterministic Stage A contracts & body hashes across real pure Chronolog modules', async () => {
     for (const rel of [
@@ -149,25 +106,33 @@ describe('Phase 4 — Real Rust nanoda_lib Lean 4 Dependent-Type WASI Kernel & O
     expect(e3.contractHash).not.toBe(e1.contractHash)
   })
 
-  it('runs real nanoda-lean4.wasm dependent-type kernel on chronolog-core.export (pins binary hash, proves all 37 theorems, rejects ill-typed proof terms, def-as-thm, disallowed axioms, and low fuel)', async () => {
+  it('runs real nanoda-lean4.wasm dependent-type kernel on chronolog-core.export (pins binary hash, checks every core theorem, rejects ill-typed proof terms, def-as-thm, disallowed axioms, and low fuel)', async () => {
     const wasmBytesOnDisk = await readFile(resolve(repoRoot, 'packages/verify/wasm/nanoda-lean4.wasm'))
     expect(bytesToHex(sha256Sync(wasmBytesOnDisk))).toBe(NANODA_WASM_SHA256)
 
     const realExport = await readFile(resolve(repoRoot, 'specs/lean/chronolog-core.export'))
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
 
-    // 1. All 37 real Lean 4 theorems type-check inside fuel-metered WASI!
+    const coreTheorems = inventory['chronolog-core.export']!
+    expect(coreTheorems.length).toBeGreaterThanOrEqual(62)
+    expect(coreTheorems).toEqual(expect.arrayContaining([
+      'Chronolog.Core.zero_key_fold_noninterference',
+      'Chronolog.Core.revoked_standby_takeover_permanently_rejected',
+      'Chronolog.Core.dependency_cut_trace_preserves_settled',
+      'Chronolog.Core.healed_page_agrees_with_uninterrupted_fold',
+    ]))
+    // 1. Require the entire source inventory inside fuel-metered WASI.
     const valid = await runNanodaKernelWasi({
       cas,
       leanExportBytes: realExport,
-      requiredTheorems: CHRONOLOG_CORE_THEOREMS,
+      requiredTheorems: coreTheorems,
       allowedAxioms: ['propext'],
     })
     expect(valid.verdict.ok, JSON.stringify(valid.verdict)).toBe(true)
     expect(valid.verdict.reason).toBeNull()
     expect(valid.verdict.declCount).toBeGreaterThanOrEqual(492)
     expect(valid.verdict.axioms).toEqual(['propext'])
-    expect(valid.verdict.checkedTheorems).toEqual([...CHRONOLOG_CORE_THEOREMS].sort())
+    expect(valid.verdict.checkedTheorems).toEqual([...coreTheorems].sort())
 
     // 2. Identical outputRef with explicitly injected precompiled instrumented kernel (workerd path:
     //    never stores raw wasm bytes in CAS or reads fs)!
@@ -176,7 +141,7 @@ describe('Phase 4 — Real Rust nanoda_lib Lean 4 Dependent-Type WASI Kernel & O
     const valid2 = await runNanodaKernelWasi({
       cas: freshCas,
       leanExportBytes: realExport,
-      requiredTheorems: CHRONOLOG_CORE_THEOREMS,
+      requiredTheorems: coreTheorems,
       allowedAxioms: ['propext'],
       precompiledKernel: precompiled,
     })
@@ -200,7 +165,7 @@ describe('Phase 4 — Real Rust nanoda_lib Lean 4 Dependent-Type WASI Kernel & O
     const illTyped = await runNanodaKernelWasi({
       cas,
       leanExportBytes: utf8(corruptedLines.join('\n')),
-      requiredTheorems: CHRONOLOG_CORE_THEOREMS,
+      requiredTheorems: coreTheorems,
       allowedAxioms: ['propext'],
     })
     expect(illTyped.verdict.ok).toBe(false)
@@ -235,6 +200,72 @@ describe('Phase 4 — Real Rust nanoda_lib Lean 4 Dependent-Type WASI Kernel & O
       maxFuel: 10,
     })).rejects.toThrow(/WASI_FUEL_EXHAUSTED/u)
   }, 60_000)
+
+  it('checks every reducer proof and reports the missing obligation after a partial success', async () => {
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    for (const version of [1, 2]) {
+      expect(inventory[`ledger-v${version}.export`]).toContain('Chronolog.Verified.ledger.noOverdraft')
+    }
+    for (const [target, names] of Object.entries(inventory)) {
+      if (target === 'chronolog-core.export') continue
+      const leanExportBytes = await readFile(resolve(repoRoot, 'specs/lean', target))
+      const { verdict } = await runNanodaKernelWasi({ cas, leanExportBytes, requiredTheorems: names })
+      expect(verdict).toMatchObject({ ok: true, checkedTheorems: [...names].sort() })
+      const absent = 'Chronolog.Verified.ledger.zzMissing'
+      const incomplete = await runNanodaKernelWasi({
+        cas, leanExportBytes, requiredTheorems: [...names, absent],
+      })
+      expect(incomplete.verdict).toMatchObject({
+        ok: false,
+        reason: `missing_required_theorem:${absent}`,
+        checkedTheorems: [...names].filter(name => name < absent).sort(),
+      })
+    }
+  }, 60_000)
+
+  it('credits only the theorems actually checked before a missing ledger obligation', async () => {
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const tree = await putTreeDag(cas, { 'ledger.ts': VERIFIED_LEDGER_TS })
+    const present = 'Chronolog.Verified.ledger.noOverdraft'
+    const absent = 'Chronolog.Verified.ledger.zzMissing'
+    const { certRef, extracted } = await buildProofCertBundle({
+      cas, srcRef: tree.ref, entrySource: VERIFIED_LEDGER_TS, exportName: 'ledger',
+      leanExportBytes: await readFile(resolve(repoRoot, 'specs/lean/ledger-v1.export')),
+      theorems: [present],
+    })
+    const { result } = await verifyLeanCertificate({
+      cas, certRef, srcRef: tree.ref, entryPath: 'ledger.ts', exportName: 'ledger',
+      expectedContractHash: extracted.contractHash, requiredTheorems: [absent, present],
+    })
+    expect(result).toMatchObject({
+      verdict: 'refuted', reason: `missing_required_theorem:${absent}`,
+      obligations: [{ name: present, status: 'proved' }, { name: absent, status: 'failed' }],
+    })
+  })
+
+  it.each(['public', 'private'] as const)('refutes a %s certificate reused against another tree with identical entry bytes', async partition => {
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const source = { 'ledger.ts': VERIFIED_LEDGER_TS }
+    const original = await putTreeDag(cas, source, partition)
+    const changed = await putTreeDag(cas, { ...source, 'extra.ts': 'export const x = 1' }, partition)
+    const requiredTheorems = ['Chronolog.Verified.ledger.noOverdraft']
+    const { certRef, extracted } = await buildProofCertBundle({
+      cas, partition, srcRef: original.ref, entrySource: VERIFIED_LEDGER_TS, exportName: 'ledger',
+      leanExportBytes: await readFile(resolve(repoRoot, 'specs/lean/ledger-v1.export')),
+      theorems: requiredTheorems,
+    })
+    const options = {
+      cas, partition, certRef, srcRef: changed.ref, entryPath: 'ledger.ts', exportName: 'ledger',
+      expectedContractHash: extracted.contractHash, requiredTheorems,
+    }
+    const { result } = await verifyLeanCertificate(options)
+    expect(result).toMatchObject({
+      verdict: 'refuted', reason: 'source_ref_mismatch', targetRef: changed.ref,
+      obligations: [{ name: requiredTheorems[0], status: 'failed' }],
+    })
+    const empty = await verifyLeanCertificate({ ...options, srcRef: original.ref, requiredTheorems: [] })
+    expect(empty.result).toMatchObject({ verdict: 'inconclusive', reason: 'no_required_theorems', obligations: [] })
+  })
 
   it('enforces on-log lean-cert $seals.specs with real ledger proof (BIND_CONST, namespace check, contract-pinned upgrades v1->v2, and exportName check)', async () => {
     const ledgerExportV1 = await readFile(resolve(repoRoot, 'specs/lean/ledger-v1.export'))
@@ -462,7 +493,7 @@ describe('Phase 4 — Real Rust nanoda_lib Lean 4 Dependent-Type WASI Kernel & O
       kind: 'verify',
       drvRef: verifyDrv1.ref,
       outputRef: evalRes1.outputRef,
-      runtime: 'nanoda-lean4/0.4.33-wasi',
+      runtime: `nanoda-lean4/${NANODA_VERIFIER_VERSION}`,
     }, prover.identity.publicKey, prover.identity.privateKey)
     const buildClaim1 = await signClaim({
       kind: 'build',
@@ -474,7 +505,7 @@ describe('Phase 4 — Real Rust nanoda_lib Lean 4 Dependent-Type WASI Kernel & O
       kind: 'verify',
       drvRef: verifyDrv2.ref,
       outputRef: evalRes2.outputRef,
-      runtime: 'nanoda-lean4/0.4.33-wasi',
+      runtime: `nanoda-lean4/${NANODA_VERIFIER_VERSION}`,
     }, prover.identity.publicKey, prover.identity.privateKey)
     const buildClaim2 = await signClaim({
       kind: 'build',
@@ -716,9 +747,12 @@ describe('Phase 4 — Real Rust nanoda_lib Lean 4 Dependent-Type WASI Kernel & O
       partition: 'private',
     })
     const srcTreePriv2 = await putTreeDag(cas, { 'ledger.ts': VERIFIED_LEDGER_V2_TS }, 'private')
+    const epochKey = new Uint8Array(32).fill(0x42)
+    const saltedSrc2 = await saltDerivationInput('src', srcTreePriv2.ref, { group: 'default', epoch: 0, epochKey })
+    // A private certificate can pin the opened tree (v1) or its authenticated commitment (v2).
     const { extracted: ext2, certRef: certRefPriv2 } = await buildProofCertBundle({
       cas,
-      srcRef: srcTreePriv2.ref,
+      srcRef: `salted:sha256-${saltedSrc2.salted}`,
       entrySource: VERIFIED_LEDGER_V2_TS,
       exportName: 'ledger',
       leanExportBytes: ledgerExportV2,
@@ -726,11 +760,9 @@ describe('Phase 4 — Real Rust nanoda_lib Lean 4 Dependent-Type WASI Kernel & O
       partition: 'private',
     })
     expect(ext2.contractRef).toBe(ext1.contractRef)
-    const epochKey = new Uint8Array(32).fill(0x42)
     const saltedContract = await saltDerivationInput('contract', ext1.contractRef, { group: 'default', epoch: 0, epochKey })
     const saltedSrc1 = await saltDerivationInput('src', srcTreePriv1.ref, { group: 'default', epoch: 0, epochKey })
     const saltedCert1 = await saltDerivationInput('cert', certRefPriv1, { group: 'default', epoch: 0, epochKey })
-    const saltedSrc2 = await saltDerivationInput('src', srcTreePriv2.ref, { group: 'default', epoch: 0, epochKey })
     const saltedCert2 = await saltDerivationInput('cert', certRefPriv2, { group: 'default', epoch: 0, epochKey })
 
     const drvPub1 = await putDerivationNode(cas, {
@@ -766,6 +798,8 @@ describe('Phase 4 — Real Rust nanoda_lib Lean 4 Dependent-Type WASI Kernel & O
     try {
       const saltKeys = (group: string, epoch: number) => (group === 'default' && epoch === 0 ? epochKey : undefined)
       const runner = createLeanCertDerivationRunner({ precompiledKernel: precompiled })
+      const previousDriver = 'cas:sha256-011c65e7f43f945a416324bea04a4ef97e148155409d72b272215925a91f36dc'
+      await expect(runner({ ...drvPub1.derivation, fn: previousDriver }, {}, cas, 'public')).rejects.toThrow(/NANODA_ENGINE_MISMATCH/u)
       const ev1 = await evaluateDerivation({ drvRefOrHash: drvPub1.ref, cas, sandbox, partition: 'public', saltKeys, wasiRunners: { [NANODA_VERIFIER_REF]: runner } })
       const ev2 = await evaluateDerivation({ drvRefOrHash: drvPub2.ref, cas, sandbox, partition: 'public', saltKeys, wasiRunners: { [NANODA_VERIFIER_REF]: runner } })
       const pubRes1 = decodeVerifyResultNode((await cas.get(ev1.outputHash, 'public'))!.bytes)
@@ -781,6 +815,24 @@ describe('Phase 4 — Real Rust nanoda_lib Lean 4 Dependent-Type WASI Kernel & O
       expect(pubRes1.scope.certRef).toBe(`salted:sha256-${saltedCert1.salted}`)
       expect(pubRes2.scope.certRef).toBe(`salted:sha256-${saltedCert2.salted}`)
       expect(pubRes1.scope.certRef).not.toBe(pubRes2.scope.certRef)
+
+      const differentTree = await putTreeDag(cas, {
+        'ledger.ts': VERIFIED_LEDGER_V2_TS, 'extra.ts': 'export const x = 1',
+      }, 'private')
+      const differentSrc = await saltDerivationInput('src', differentTree.ref, { group: 'default', epoch: 0, epochKey })
+      const mismatched = await putDerivationNode(cas, {
+        ...drvPub2.derivation, inputs: [saltedCert2, saltedContract, differentSrc],
+      })
+      const rejected = await evaluateDerivation({
+        drvRefOrHash: mismatched.ref, cas, sandbox, partition: 'public', saltKeys,
+        wasiRunners: { [NANODA_VERIFIER_REF]: runner },
+      })
+      const result = decodeVerifyResultNode((await cas.get(rejected.outputHash, 'public'))!.bytes)
+      expect(result).toMatchObject({
+        verdict: 'refuted', reason: 'source_ref_mismatch', targetRef: `salted:sha256-${differentSrc.salted}`,
+        specRef: pubRes2.specRef, scope: { certRef: pubRes2.scope.certRef }, counterexampleRef: null,
+      })
+      expect(JSON.stringify(result)).not.toContain(differentTree.hash)
       // Private contract bytes & certs MUST NOT leak into public partition!
       expect(await cas.get(certRefPriv1.slice('cas:sha256-'.length), 'public')).toBeNull()
       expect(await cas.get(ext1.contractRef.slice('cas:sha256-'.length), 'public')).toBeNull()

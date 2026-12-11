@@ -1,17 +1,28 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { copyFile, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import process from 'node:process'
 import test from 'node:test'
 
 const root = resolve(import.meta.dirname, '..')
-const scriptPath = join(root, 'tools/sync-local-downstream.mjs')
 
 test('sync-local-downstream copies latest tarballs, updates pins, and prunes old archives in target repo', async () => {
   const targetDir = await mkdtemp(join(tmpdir(), 'chronolog-sync-downstream-'))
   try {
+    // Exercise --skip-build from a clean checkout without depending on the
+    // caller's artifacts or changing a real package under development.
+    const sourceDir = join(targetDir, 'source')
+    const scriptPath = join(sourceDir, 'tools/sync-local-downstream.mjs')
+    await mkdir(join(sourceDir, 'tools/lib'), { recursive: true })
+    await copyFile(join(root, 'tools/sync-local-downstream.mjs'), scriptPath)
+    await copyFile(join(root, 'tools/lib/npm-cli.mjs'), join(sourceDir, 'tools/lib/npm-cli.mjs'))
+    for (const key of ['peer-session', 'authority', 'pack']) {
+      const dir = join(sourceDir, 'artifacts', key)
+      await mkdir(dir, { recursive: true })
+      await writeFile(join(dir, `chronolog-${key}-11111111.tgz`), key)
+    }
     await mkdir(join(targetDir, 'test/artifacts'), { recursive: true })
     await writeFile(join(targetDir, 'test/artifacts/chronolog-peer-session-00000000.tgz'), 'old-tarball', 'utf8')
     await writeFile(join(targetDir, 'test/artifacts/chronolog-authority-00000000.tgz'), 'old-tarball', 'utf8')
@@ -59,6 +70,9 @@ test('sync-local-downstream copies latest tarballs, updates pins, and prunes old
     assert.equal(artifactFiles.includes('chronolog-peer-session-00000000.tgz'), false)
     assert.equal(artifactFiles.includes('chronolog-authority-00000000.tgz'), false)
     assert.equal(artifactFiles.length, 3)
+    for (const key of ['peer-session', 'authority', 'pack']) {
+      assert.equal(await readFile(join(targetDir, 'test/artifacts', `chronolog-${key}-11111111.tgz`), 'utf8'), key)
+    }
   } finally {
     await rm(targetDir, { recursive: true, force: true })
   }

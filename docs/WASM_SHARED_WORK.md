@@ -126,7 +126,7 @@ machine pause schedules, including fresh meter reconstruction at each boundary.
 
 The bounded [TLA+ model](../specs/tla/ContinuationWork.tla) checks aggregate
 accounting across instance switches and task-slice conservation across pauses.
-Its [test](../packages/verify/src/continuation-work-model.test.ts) also refutes
+Its [test](../packages/verify/src/tla-specs.test.ts) also refutes
 mutations that refill the hard cap per instance or refill a task slice at a
 machine checkpoint. This is a finite abstraction of accounting, not an unbounded
 proof of the compiler, Linux scheduler or complete host implementation.

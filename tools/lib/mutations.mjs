@@ -1,0 +1,108 @@
+import { createHash } from 'node:crypto'
+import { readFileSync, readdirSync } from 'node:fs'
+import { basename, join, resolve } from 'node:path'
+
+const root = resolve(import.meta.dirname, '../..')
+const minimum = { lean: 5, proofs: 4, quickjs: 5, recovery: 6, reducer: 6 }
+
+export function applyMutation(code, { id, find, replace }) {
+  const start = code.indexOf(find)
+  if (!find.trim() || find.trim() === replace.trim() || start < 0 || code.indexOf(find, start + 1) !== -1) {
+    throw new Error(id + ': expected one unique, effective source edit')
+  }
+  return code.slice(0, start) + replace + code.slice(start + find.length)
+}
+
+export function inventory(directory = join(root, 'tools/mutations')) {
+  const entries = [], ids = new Set(), edits = new Set()
+  const groups = readdirSync(directory).sort()
+  for (const group of Object.keys(minimum)) {
+    if (!groups.includes(group + '.json')) throw new Error('Missing mutation group: ' + group)
+  }
+  for (const name of groups) {
+    if (!/^[a-z][a-z0-9-]*\.json$/u.test(name)) throw new Error('Unexpected mutation file: ' + name)
+    const group = basename(name, '.json')
+    const cases = JSON.parse(readFileSync(join(directory, name), 'utf8'))
+    if (!Array.isArray(cases) || cases.length < (minimum[group] ?? 1)) throw new Error('Below mutation baseline: ' + group)
+    for (const c of cases) {
+      const { source, suite, test, id, find, replace } = c
+      const proof = group === 'proofs'
+      const validTarget = proof
+        ? /^specs\/lean\/\w+\.lean$/u.test(source) && typeof c.diagnostic === 'string' && c.diagnostic.trim()
+        : /^packages\/[\w-]+\/src\/(?:[\w-]+\/)*[\w-]+\.ts$/u.test(source) &&
+          /^packages\/[\w-]+\/src\/(?:[\w-]+\/)*[\w-]+\.test\.ts$/u.test(suite)
+      if (!validTarget || !/^[a-z][a-z0-9-]+$/u.test(id) || !id.startsWith(group + '-') || ids.has(id) ||
+          typeof test !== 'string' || !test.trim() || typeof find !== 'string' || typeof replace !== 'string') {
+        throw new Error('Invalid or duplicate mutation in ' + name + ': ' + id)
+      }
+      ids.add(id)
+      const original = readFileSync(join(root, source), 'utf8').replaceAll('\r\n', '\n')
+      const changed = applyMutation(original, c)
+      const digest = createHash('sha256').update(source).update(changed).digest('hex')
+      if (edits.has(digest)) throw new Error('Duplicate mutation: ' + id)
+      edits.add(digest)
+      entries.push({ ...c, group })
+    }
+  }
+  return entries
+}
+
+// Require the same test inventory in the clean and mutated run. An arbitrary
+// nonzero exit (including a crash or an unrelated failing test) earns no credit.
+export function evaluateTests(run, suite, mutation, baseline) {
+  if (run.applied !== (mutation ? 1 : 0) || run.files.length !== 1 || run.files[0] !== suite ||
+      run.issues.length || !run.tests.length || run.reason === 'interrupted') {
+    throw new Error('Invalid test run: ' + JSON.stringify(run.issues).slice(0, 500))
+  }
+  const names = run.tests.map(t => t.fullName).sort()
+  if (new Set(names).size !== names.length || names.some(name => !name) ||
+      (mutation && JSON.stringify(names) !== JSON.stringify(baseline))) throw new Error('Test inventory changed or duplicated')
+  const failures = []
+  for (const test of run.tests) {
+    if (test.state === 'passed' && test.errors.length === 0) continue
+    if (test.state !== 'failed' || !test.errors.length || test.errors.some(e => e.name !== 'AssertionError')) {
+      throw new Error('Skipped test or non-assertion failure: ' + JSON.stringify(test).slice(0, 500))
+    }
+    failures.push(test.title)
+  }
+  if (run.exit !== (failures.length ? 1 : 0) || run.reason !== (failures.length ? 'failed' : 'passed')) {
+    throw new Error('Test results disagree with process exit or run status')
+  }
+  if (!mutation) {
+    if (failures.length) throw new Error('Unmodified suite failed: ' + failures.join(', '))
+    return names
+  }
+  if (run.tests.filter(t => t.title === mutation.test).length !== 1) throw new Error('Missing or ambiguous witness: ' + mutation.test)
+  if (!failures.length) return 'survived'
+  if (!failures.includes(mutation.test)) throw new Error('Only unrelated assertions failed: ' + failures.join(', '))
+  return 'killed'
+}
+
+// Restrict Lean mutations to definitions before the named theorem and require a
+// proof failure inside that theorem. A syntax error at the edit site is invalid.
+export function theoremLines(source, mutation) {
+  const lines = source.split('\n')
+  const matches = lines.map(line => /^(?:theorem|lemma)\s+(\w+)/u.exec(line)?.[1])
+  const start = matches.indexOf(mutation.test)
+  const prefix = lines.slice(0, start).join('\n')
+  const anchor = prefix.indexOf(mutation.find)
+  const declaration = [...prefix.slice(0, anchor).matchAll(/^(def|theorem|lemma|structure|inductive)\s/gmu)].at(-1)
+  if (start < 0 || start !== matches.lastIndexOf(mutation.test) || anchor < 0 || declaration?.[1] !== 'def' ||
+      mutation.find.includes('\n') || mutation.replace.includes('\n')) {
+    throw new Error('Expected a definition edit before one unchanged theorem: ' + mutation.test)
+  }
+  const end = lines.findIndex((line, i) => i > start && /^(?:theorem|lemma|def|structure|inductive|end)\s/u.test(line))
+  return { first: start + 1, last: end < 0 ? lines.length : end }
+}
+
+export function evaluateProof(exit, diagnostics, mutation, range) {
+  const errors = diagnostics.filter(d => d.severity === 'error')
+  if (exit === 0 && !errors.length) return mutation ? 'survived' : 'passed'
+  const [error] = errors
+  if (!mutation || exit !== 1 || errors.length !== 1 || error.fileName !== basename(mutation.source) ||
+      !(error.pos.line >= range.first && error.pos.line <= range.last) ||
+      error.data.split('\n')[0] !== mutation.diagnostic) {
+    throw new Error('Unexpected Lean failure: ' + JSON.stringify(diagnostics).slice(0, 500))
+  }
+  return 'killed'
+}

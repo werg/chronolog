@@ -8,13 +8,13 @@ Ops == {"add", "remove"}
 Init == /\ known = {} /\ covered = {} /\ authenticated = {}
         /\ computation = FALSE /\ matches = FALSE /\ accepted = FALSE /\ qualified = FALSE
 Learn(o) == /\ o \in Ops /\ known' = known \cup {o}
-            /\ accepted' = accepted /\ (known \cup {o}) \subseteq covered
+            /\ accepted' = (accepted /\ (known \cup {o}) \subseteq covered)
             /\ UNCHANGED <<covered, authenticated, computation, matches, qualified>>
 Receive(c, a, v, m, q) ==
   /\ c \in SUBSET Ops /\ a \in SUBSET Ops /\ v \in BOOLEAN /\ m \in BOOLEAN /\ q \in BOOLEAN
   /\ covered' = c /\ authenticated' = a /\ computation' = v /\ matches' = m
   /\ qualified' = q
-  /\ accepted' = q /\ v /\ m /\ c \subseteq a /\ known \subseteq c
+  /\ accepted' = (q /\ v /\ m /\ c \subseteq a /\ known \subseteq c)
   /\ known' = IF q /\ v /\ m /\ c \subseteq a THEN known \cup c ELSE known
 Next == \/ \E o \in Ops : Learn(o)
         \/ \E c \in SUBSET Ops, a \in SUBSET Ops, v \in BOOLEAN, m \in BOOLEAN, q \in BOOLEAN : Receive(c,a,v,m,q)

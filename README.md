@@ -277,6 +277,8 @@ Replicate with [Iroh](docs/IROH.md), WebRTC, WebSocket, or HTTP. Devices can als
 
 ## Development
 
+Start with `pnpm verify:changes` to identify coverage required for the current diff. The [verification guide](docs/VERIFICATION.md#verification-commands) covers native tool setup, `pnpm verify:all` and the individual checks.
+
 ```sh
 pnpm install --frozen-lockfile
 pnpm lint && pnpm typecheck && pnpm test && pnpm build && pnpm docs:check

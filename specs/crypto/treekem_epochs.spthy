@@ -24,7 +24,7 @@ rule RegisterLeaf:
 
 rule CompromiseLeaf:
   [ !LeafKey($M, ~leafSk) ]
-  --[ LeafCompromised($M) ]->
+  --[ LeafCompromised(pk(~leafSk)) ]->
   [ Out(~leafSk) ]
 
 /* Updater generates fresh path secret, encrypts tagged copath box to sibling & self-box to updater */
@@ -33,7 +33,7 @@ rule TreeUpdateEpoch:
     !LeafPub($Sibling, pkS),
     Fr(~pathSecret) ]
   --[ TreeEpochRoot($G, $E, hkdf(~pathSecret, <$G, $E>)),
-      TreeMembers($G, $E, $Updater, $Sibling) ]->
+      TreeMembers($G, $E, pkU, pkS) ]->
   [ Out(<pubhash(pkS), aenc(<$G, $E, ~pathSecret>, pkS)>),
     Out(<pubhash(pkU), aenc(<$G, $E, ~pathSecret>, pkU)>) ]
 
@@ -41,12 +41,13 @@ rule TreeUpdateEpoch:
 lemma treekem_epoch_secrecy:
   "All G E k U S #i #j.
     TreeEpochRoot(G, E, k) @ #i & TreeMembers(G, E, U, S) @ #i & K(k) @ #j
-    ==> (Ex #c. LeafCompromised(U) @ #c) | (Ex #c. LeafCompromised(S) @ #c)"
+    ==> (Ex #c. LeafCompromised(U) @ #c & #c < #j) | (Ex #c. LeafCompromised(S) @ #c & #c < #j)"
 
 /* A published box is usable: disclosing a recipient key really reveals its epoch. */
 lemma recipient_can_decrypt_tree_epoch: exists-trace
   "Ex G E k U S #i #j #c.
     TreeEpochRoot(G, E, k) @ #i & TreeMembers(G, E, U, S) @ #i
-    & LeafCompromised(S) @ #c & K(k) @ #j"
+    & not (U = S) & LeafCompromised(S) @ #c & K(k) @ #j
+    & #i < #c & #c < #j & (All D #t. LeafCompromised(D) @ #t ==> D = S)"
 
 end

@@ -1,31 +1,75 @@
 #!/usr/bin/env node
-import { execFileSync } from 'node:child_process';
-import console from 'node:console';
-import process from 'node:process';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { execFileSync } from 'node:child_process'
+import console from 'node:console'
+import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { dirname, join, resolve } from 'node:path'
+import process from 'node:process'
+import { fileURLToPath } from 'node:url'
 
-const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-const source = join(root, 'specs/lean/ChronologCore.lean');
-const target = join(root, 'specs/lean/chronolog-core.export');
-const checking = process.argv.includes('--check');
-if (process.argv.slice(2).some(argument => argument !== '--check')) throw new Error('Usage: node tools/export-core-proof.mjs [--check]');
-const names = [...(await readFile(source, 'utf8')).matchAll(/^theorem (\w+)/gm)].map(match => `Chronolog.Core.${match[1]}`);
-if (names.length === 0) throw new Error('No core theorems found');
-const prefix = execFileSync('lean', ['--print-prefix'], { encoding: 'utf8' }).trim();
-const work = await mkdtemp(join(tmpdir(), 'chronolog-lean-export-'));
-try {
-  execFileSync('lean', ['-o', join(work, 'ChronologCore.olean'), source], { cwd: root, stdio: 'pipe' });
-  const bytes = execFileSync(join(prefix, 'bin/leanexport'), ['ChronologCore', '--', ...names], {
-    cwd: root, env: { ...process.env, LEAN_PATH: work }, maxBuffer: 32 * 1024 * 1024,
-  });
-  const firstLine = bytes.subarray(0, bytes.indexOf(10)).toString('utf8');
-  const metadata = JSON.parse(firstLine).meta;
-  if (metadata?.lean?.version !== '4.36.0' || metadata?.format?.version !== '3.1.0') throw new Error('Pinned Lean 4.36.0 / export 3.1.0 required');
-  if (checking) {
-    if (!bytes.equals(await readFile(target))) throw new Error('Core proof export is stale; run pnpm export:lean');
-  } else await writeFile(target, bytes);
-  console.log(`${checking ? 'Verified' : 'Exported'} ${names.length} core theorems (${bytes.length} bytes)`);
-} finally { await rm(work, { recursive: true, force: true }); }
+const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
+const directory = join(root, 'specs/lean')
+const mode = process.argv[2]
+if (process.argv.length > 3 || ![undefined, '--check', '--inventory'].includes(mode)) {
+  throw new Error('Usage: node tools/export-core-proof.mjs [--check | --inventory]')
+}
+
+// Preserve each fixture's original module root. Lean derives internal names from
+// the path relative to its working directory, which affects the export bytes.
+const modules = [
+  { name: 'ChronologCore', target: 'chronolog-core.export', namespace: 'Chronolog.Core', cwd: root, constants: [] },
+  ...[1, 2].map(version => ({
+    name: `LedgerProofV${version}`, target: `ledger-v${version}.export`,
+    namespace: 'Chronolog.Verified.ledger', cwd: directory, constants: ['contractHash', 'bodyHash'],
+  })),
+]
+const registered = new Set(modules.flatMap(m => [`${m.name}.lean`, m.target]))
+for (const file of await readdir(directory)) {
+  if (/\.(lean|export)$/u.test(file) && !registered.has(file)) throw new Error(`Unregistered Lean fixture: ${file}`)
+}
+
+// Both leanexport and the independent WASI checker require every named theorem.
+// A fresh theorem must never depend on someone updating a second list by hand.
+const inventory = {}
+for (const mod of modules) {
+  const source = await readFile(join(directory, `${mod.name}.lean`), 'utf8')
+  const declarations = source.matchAll(/^\s*(?:@\[[^\]]+\]\s*)?(?:theorem|lemma)\s+([^\s:({]+)/gmu)
+  const names = [...declarations].map(match => `${mod.namespace}.${match[1]}`)
+  if (!names.length || names.length !== new Set(names).size) throw new Error(`Missing or duplicate theorems in ${mod.name}`)
+  inventory[mod.target] = names
+}
+
+if (mode === '--inventory') {
+  console.log(JSON.stringify(inventory))
+} else {
+  const checking = mode === '--check'
+  const prefix = execFileSync('lean', ['--print-prefix'], { encoding: 'utf8' }).trim()
+  const work = await mkdtemp(join(tmpdir(), 'chronolog-lean-export-'))
+  try {
+    for (const { name, target, namespace, cwd, constants } of modules) {
+      const source = join(directory, `${name}.lean`)
+      // The existing core uses a deprecated Lean alias. Fail on proof warnings
+      // (including sorry) without renumbering every subsequent exported term.
+      execFileSync('lean', ['-DwarningAsError=true', '-Dlinter.deprecated=false', '-o', join(work, `${name}.olean`), source], {
+        cwd, stdio: 'inherit',
+      })
+      const names = inventory[target]
+      const roots = [...constants.map(c => `${namespace}.${c}`), ...names]
+      const bytes = execFileSync(join(prefix, 'bin/leanexport'), [name, '--', ...roots], {
+        cwd, env: { ...process.env, LEAN_PATH: work }, maxBuffer: 32 * 1024 * 1024,
+      })
+      const metadata = JSON.parse(bytes.subarray(0, bytes.indexOf(10)).toString('utf8')).meta
+      if (metadata?.lean?.version !== '4.36.0' || metadata?.format?.version !== '3.1.0') {
+        throw new Error('Pinned Lean 4.36.0 / export 3.1.0 required')
+      }
+      const path = join(directory, target)
+      if (checking) {
+        if (!bytes.equals(await readFile(path))) throw new Error(`${target} is stale. Run pnpm export:lean`)
+      } else await writeFile(path, bytes)
+      const label = name === 'ChronologCore' ? 'core' : name
+      console.log(`${checking ? 'Verified' : 'Exported'} ${names.length} ${label} theorems (${bytes.length} bytes)`)
+    }
+  } finally {
+    await rm(work, { recursive: true, force: true })
+  }
+}

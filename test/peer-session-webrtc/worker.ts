@@ -1,5 +1,6 @@
 import { sha256 } from '@chronolog/canonical'
 import { bytesToHex, hexToBytes } from '@chronolog/protocol'
+import { createBuiltinRuntime, sqliteProvider } from '@chronolog/peer-session'
 import { createApplicationSession, openBrowserDevice } from '@chronolog/peer-session/worker'
 import { openWorkerWebRtcConnection, type WorkerWebRtcConnection } from '@chronolog/peer-session/webrtc'
 import { createHttpWebRtcSignaling } from '@chronolog/transport-webrtc'
@@ -18,9 +19,17 @@ const introductions: Array<ReturnType<typeof createHttpWebRtcSignaling>> = []
 let name = '', bootstrap: Bootstrap | undefined, signalFailure: Error | undefined
 const observed: EphemeralSignal[] = []
 
+// Checkpoint replay also requires SQLite. Keep both runtimes available across
+// device reopen after the HTTP server is permanently stopped.
+const builtins = createBuiltinRuntime({ providers: [sqliteProvider({ url: '/sqlite-cas.wasm' })] })
+let quickjs: WebAssembly.Module | undefined
 async function open(cached = false): Promise<void> {
   if (device === undefined || bootstrap === undefined) throw new Error('AUTHORED_RTC_BOOTSTRAP_REQUIRED')
+  quickjs ??= await WebAssembly.compileStreaming(fetch('/quickjs.wasm'))
+  await builtins.load('chronolog:sqlite')
   session = await createApplicationSession({
+    builtins,
+    wasmModule: quickjs,
     device,
     definition,
     ...(cached
@@ -75,16 +84,16 @@ endpoint.addEventListener('message', event => {
         return { stats: link!.stats, signaling: introductions.map(value => value.stats), route: await connection!.getRoute() }
       case 'save': {
         const operation = await session!.command('say', input.text!, { operationId: input.operationId! })
-        const facts = await session!.exportFacts()
-        const raw = facts.encryptedEnvelopes.at(-1)!
+        const [raw] = await session!.exportForkOperations({ opIds: [operation.id] })
+        if (!raw) throw new Error('AUTHORED_RTC_ORIGINAL_MISSING')
         return { state: await operation.inspect(), intent: { proposalId: operation.id, bytesHex: bytesToHex(raw) } }
       }
       case 'publish': {
         const operation = await session!.command('say', input.text!, { operationId: input.operationId! })
         const materialized = await operation.materialized({ signal: AbortSignal.timeout(20_000) })
         await link?.synchronize()
-        const facts = await session!.exportFacts()
-        const raw = facts.encryptedEnvelopes.at(-1)!
+        const [raw] = await session!.exportForkOperations({ opIds: [operation.id] })
+        if (!raw) throw new Error('AUTHORED_RTC_ORIGINAL_MISSING')
         return { materialized, intent: { proposalId: operation.id, bytesHex: bytesToHex(raw) } }
       }
       case 'retained': { await link!.synchronize(); return (await session!.operations.get(input.operationId!))!.retained({ signal: AbortSignal.timeout(20_000) }) }
@@ -100,15 +109,26 @@ endpoint.addEventListener('message', event => {
         return { bytes: offset, sha256: bytesToHex(await sha256(bytes)), retained }
       }
       case 'finalize': {
-        const current = await state(), throughMs = current.events.reduce((time, event) => BigInt(event.authorTimestampMs) > time ? BigInt(event.authorTimestampMs) : time, 0n)
-        const cp = await session!.admission.createCheckpoint({ throughMs }), final = await session!.readView({ view: 'final' })
+        const owned = session!, current = await state()
+        const throughMs = current.events.reduce((time, event) => BigInt(event.authorTimestampMs) > time ? BigInt(event.authorTimestampMs) : time, 0n) + 1n
+        // A signed frontier on a private log covers only the public control partition.
+        const control = await owned.submit({ visibility: 'public', operationId: 'browser-control', authorTimestampMs: throughMs,
+          updates: [{ topic: '$admission', input: { action: 'setPasses', passes: null } }] })
+        if ((await control.materialized()).outcome !== 'accepted') throw new Error('AUTHORED_RTC_CONTROL_REJECTED')
+        const cp = await owned.admission.createCheckpoint({ throughMs })
+        if (!(await control.inspect()).finalized || cp.snapshot.topics.messages !== undefined) throw new Error('AUTHORED_RTC_CONTROL_SCOPE')
+        for (const event of current.events) {
+          const info = await owned.inspectOperation(event.opId)
+          if (info.finalized || info.excluded) throw new Error('AUTHORED_RTC_PRIVATE_FINALITY')
+        }
         const payload = cp.evidence.payload as { readonly closedThroughMs: bigint }
-        try { return { closedThroughMs: payload.closedThroughMs.toString(), events: final.readEvents().events, revision: final.revision, signer: session!.identity.publicKey } } finally { final.release() }
+        const final = owned.readEvents({ view: 'final' })
+        return { closedThroughMs: payload.closedThroughMs.toString(), events: final.events, revision: final.revision, signer: owned.identity.publicKey }
       }
       case 'state': return state()
       case 'reopen':
         await close(); device = await openBrowserDevice({ name }); await open(true); return state()
-      case 'close': await close(); return null
+      case 'close': await close(); builtins.close(); return null
       default: throw new Error('AUTHORED_RTC_FIXTURE_COMMAND_INVALID')
     }
   }

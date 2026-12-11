@@ -306,7 +306,10 @@ describe('Layer 3: byte-bounded HTTP fact and CAS reconciliation', () => {
       fetch: async (input, init) => handler(new Request(input, init)) })
     try {
       await link.synchronize()
-      for (let i = 0; i < 3; i++) await (await session.submit({ updates: [{ topic: '$admission', input: { action: 'setSnapshotTrust', mode: 'verify' } }] })).materialized()
+      for (let i = 0; i < 3; i++) {
+        const control = await session.submit({ updates: [{ topic: '$admission', input: { action: 'setMinClientVersion', version: '1.0.' + i } }] })
+        expect((await control.materialized()).outcome).toBe('accepted')
+      }
       expect(link.pendingDelivery).toBe(3)
       const first = await link.synchronize()
       expect(first.control.converged).toBe(false)

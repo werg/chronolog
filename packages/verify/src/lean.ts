@@ -47,10 +47,16 @@ export const LEMMASCRIPT_EXTRACTOR_REF = casRef(computeCasHash(LEMMASCRIPT_EXTRA
 /** Exact SHA-256 digest of the bundled `packages/verify/wasm/nanoda-lean4.wasm` WASI binary. */
 export const NANODA_WASM_SHA256 = '7993c8176b250e7eec98c227026a77e44d3d7af376b0d030c3afeca24389fa52'
 
+// The kernel is unchanged. Pin the host's source-tree check separately so
+// cached verdicts from the former driver cannot share a derivation identity.
+export const NANODA_WASI_VERSION = '0.4.33-wasi'
+export const NANODA_DRIVER_VERSION = 'chronolog.2'
+export const NANODA_VERIFIER_VERSION = `${NANODA_WASI_VERSION}+${NANODA_DRIVER_VERSION}`
+
 export const NANODA_VERIFIER_DESCRIPTOR = utf8(canonicalJson({
   format: 'chronolog-verify-engine/v1',
   tool: 'nanoda-lean4',
-  version: '0.4.33-wasi',
+  version: NANODA_VERIFIER_VERSION,
   protocol: 'chronolog-verify/v1',
   files: {
     'nanoda-lean4.wasm': `sha256-${NANODA_WASM_SHA256}`,
@@ -368,6 +374,12 @@ export async function verifyLeanCertificate(options: VerifyLeanCertOptions): Pro
   readonly result: VerifyResultNode
   readonly cert: ChronologProofCertNode
 }> {
+  return verifyOpenedCertificate(options)
+}
+
+// Only the derivation runner has an authenticated opening for a salted src.
+// A caller of the standalone verifier supplies the concrete source tree.
+async function verifyOpenedCertificate(options: VerifyLeanCertOptions, sourceCommitment?: string) {
   const partition = options.partition ?? 'public'
   const inputPartition: CasPartition | 'any' = options.inputPartition ?? partition
   const workPartition: CasPartition = options.salted === true ? 'private' : partition
@@ -419,6 +431,10 @@ export async function verifyLeanCertificate(options: VerifyLeanCertOptions): Pro
   } else if (bodyLeanBytes === null || new TextDecoder().decode(bodyLeanBytes) !== extracted.bodyLeanSource) {
     verdict = 'refuted'
     reason = 'body_lean_mismatch'
+  } else if (cert.srcRef !== options.srcRef && cert.srcRef !== sourceCommitment) {
+    // The same entry can appear in distinct trees, with different dependencies.
+    verdict = 'refuted'
+    reason = 'source_ref_mismatch'
   } else if (exportBytes === null) {
     verdict = 'inconclusive'
     reason = 'lean_export_missing'
@@ -574,7 +590,8 @@ export function createLeanCertDerivationRunner(options: {
     const contractSalted = contractInput !== undefined && isSaltedDerivationInput(contractInput)
     const anySalted = srcSalted || certSalted || contractSalted
 
-    const { result } = await verifyLeanCertificate({
+    const sourceCommitment = srcSalted ? `salted:sha256-${srcInput.salted}` : undefined
+    const { result } = await verifyOpenedCertificate({
       cas,
       certRef: inputs.cert,
       srcRef: inputs.src,
@@ -591,7 +608,7 @@ export function createLeanCertDerivationRunner(options: {
       maxFuel: drv.limits.maxFuel,
       maxMemoryBytes: drv.limits.maxMemoryBytes,
       ...(options.precompiledKernel === undefined ? {} : { precompiledKernel: options.precompiledKernel }),
-    })
+    }, sourceCommitment)
 
     // When a separate `contract` input (public or salted) is supplied, verify its opened ref
     // matches `extracted.contractRef` so `specRef` pins the immutable contract (not the per-revision cert!)
@@ -603,7 +620,7 @@ export function createLeanCertDerivationRunner(options: {
       finalReason = 'contract_ref_mismatch'
     }
 
-    const publicTargetRef = srcSalted ? `salted:sha256-${srcInput.salted}` : result.targetRef
+    const publicTargetRef = sourceCommitment ?? result.targetRef
     const publicSpecRef = contractInput !== undefined && contractSalted
       ? `salted:sha256-${contractInput.salted}`
       : result.specRef
