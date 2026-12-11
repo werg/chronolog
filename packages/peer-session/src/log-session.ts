@@ -9161,7 +9161,8 @@ export class LogSession {
       }
     }
     let fact = decodeSignedFact(encodeSignedFact(signFact(candidate, this.identity.signingSeed)))
-    const { outcomes, factId } = await this.#withDomainLock(domain, async () => {
+    const { outcomes, factId, separateClaims } = await this.#withDomainLock(domain, async () => {
+      let separateClaims: FactPart[] | null = null
       if (options.attest === true && this.#canIAttest(fact, options.nowMs)) {
         const executions = await this.#attestDerivations(domain, fact, options.nowMs)
         if (executions.size > 0) {
@@ -9170,14 +9171,22 @@ export class LogSession {
             kind: 'execution', derivationHash: a.keys.drvHash, outputRoot: a.outputRoot,
             runtime: a.profile, intentId, context: { reads: a.readsRoot },
           }))
-          fact = decodeSignedFact(encodeSignedFact(signFact(declare({ ...fact, parts: [...fact.parts, ...claims] }), this.identity.signingSeed)))
-          // tx.factId changes when evidence is signed. Recheck the exact fact before admitting
-          // it to the index, live fold or outbox. Stable requests reuse their executed answers.
-          const confirmed = await this.#attestDerivations(domain, fact, options.nowMs)
-          if (executions.size !== confirmed.size || [...executions].some(([key, a]) => {
-            const b = confirmed.get(key)
-            return b?.outputRoot !== a.outputRoot || b.readsRoot !== a.readsRoot
-          })) throw new Error('ATTESTATION_REQUEST_CHANGED')
+          if (fact.target.kind === 'log') {
+            fact = decodeSignedFact(encodeSignedFact(signFact(declare({ ...fact, parts: [...fact.parts, ...claims] }), this.identity.signingSeed)))
+            // tx.factId changes when evidence is signed. Recheck the exact fact before admitting
+            // it to the index, live fold or outbox. Stable requests reuse their executed answers.
+            const confirmed = await this.#attestDerivations(domain, fact, options.nowMs)
+            if (executions.size !== confirmed.size || [...executions].some(([key, a]) => {
+              const b = confirmed.get(key)
+              return b?.outputRoot !== a.outputRoot || b.readsRoot !== a.readsRoot
+            })) throw new Error('ATTESTATION_REQUEST_CHANGED')
+          } else {
+            // Authority assertions (including execution claims) must be strictly log-targeted
+            // (`CODEC_ASSERTION_NON_LOG_TARGET`), while family/lineage-targeted commands follow
+            // across forks. Keep `fact` cleanly targeted and emit its claims as a companion
+            // log-targeted assertion fact right after storing and queuing `fact`.
+            separateClaims = claims
+          }
         }
       }
       // Fold the fact as every other replica will: decoded from its canonical bytes (an input's keys
@@ -9198,7 +9207,7 @@ export class LogSession {
         // VM/Wasm execution or holding the domain lock. Once sequenced, the settled fold executes it
         // once against true settled state (or adopts a faster peer's claim) and publishes the claim.
         this.#deferredAttestFacts.add(factId)
-        return { outcomes: [] as CommandOutcomeRecord[], statementFuelUsed: 0, factId }
+        return { outcomes: [] as CommandOutcomeRecord[], statementFuelUsed: 0, factId, separateClaims }
       }
       const engine = this.#engines.get(domain)!
       const foreignSnapshot = Object.fromEntries(this.#latestForeignCut.entries())
@@ -9222,7 +9231,7 @@ export class LogSession {
       }
       const live = this.#liveFold.get(domain) ?? { settled: [], settledCount: 0, provisional: [] }
       if (this.#engines.get(domain) === engine) this.#liveFold.set(domain, { ...live, provisional: [...live.provisional, fact] })
-      return { ...applied, factId }
+      return { ...applied, factId, separateClaims }
     })
 
     const viewToUse = options.authoredView ?? this.#activeNotificationView ?? undefined
@@ -9250,6 +9259,31 @@ export class LogSession {
       ...(viewToUse !== undefined ? { authoredView: viewToUse } : {}),
       ...(options.overrideNoticeTags !== undefined ? { overrideNoticeTags: options.overrideNoticeTags } : {}),
     })
+
+    if (separateClaims !== null && separateClaims.length > 0) {
+      const spec = this.#domainSpecs.get(domain)
+      if (spec !== undefined) {
+        const claimTarget = { kind: 'log' as const, logId: this.logId }
+        const credential = this.#guestCredentialParts(spec)
+        const allParts = credential.length > 0 ? [...separateClaims, ...credential] : separateClaims
+        if (this.#canIAttest({ author: this.identity.publicKey, parts: allParts, target: claimTarget }, options.nowMs)) {
+          await this.#commitAuthored(domain, {
+            v: 1,
+            author: this.identity.publicKey,
+            authorTime: options.nowMs,
+            target: claimTarget,
+            label: spec.label,
+            ...(options.currentEpoch !== undefined ? { epoch: options.currentEpoch } : {}),
+            parts: allParts,
+            nonce: globalThis.crypto.getRandomValues(new Uint8Array(12)),
+          }, {
+            nowMs: options.nowMs,
+            attest: false,
+            ...(options.currentEpoch !== undefined ? { currentEpoch: options.currentEpoch } : {}),
+          })
+        }
+      }
+    }
 
     this.#notifyChange([domain])
     return { fact, factId, provisionalOutcome: outcomes[0], provisionalOutcomes: outcomes }

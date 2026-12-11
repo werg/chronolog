@@ -653,4 +653,78 @@ describe('per-log derivation_deciders authority controls', () => {
     expect(await reader.query('process', null)).toMatchObject({ count: 2, text: 'echo\0free for all' })
     expect(await reader.cas.get(programHash, 'public')).toBeNull()
   }, 30_000)
+
+  it('keeps family-targeted attested writes valid by emitting execution claims as a companion log-targeted fact', async context => {
+    const { genesis, host, owner, descriptor, programHash } = await setup(context, true)
+
+    // Public pages default to writeTarget: 'family' so commands follow across forks.
+    const familyApp = await LogApplicationSession.open({
+      genesis,
+      identity: owner,
+      host,
+      store: new MemoryBytesStore(),
+      syncIntervalMs: 0,
+      writeTarget: 'family',
+      derive: { policy: { mode: 'execute' }, attest: true },
+    })
+    context.onTestFinished(() => familyApp.close())
+    await familyApp.sync()
+
+    // Inline assertions on a family-targeted fact would fail CODEC_ASSERTION_NON_LOG_TARGET.
+    // The session must keep the command fact cleanly family-targeted and queue its claims
+    // as a separate strictly log-targeted assertion fact in the same sync batch.
+    let op: Awaited<ReturnType<typeof familyApp.submit>> | undefined
+    let submitError: unknown = null
+    try {
+      op = await familyApp.submit({
+        operationId: 'family-attested-cmd',
+        updates: updates('from family target'),
+        attest: true,
+      })
+    } catch (err) {
+      submitError = err
+    }
+    expect(submitError).toBeNull()
+    await familyApp.sync()
+    expect((await op!.finalized()).outcome).toBe('accepted')
+    expect(await familyApp.query('process', null)).toMatchObject({ count: 1, text: 'echo\0from family target' })
+
+    const pulled = await host.pullAfter(genesis.logId, 'os', 0)
+    const facts = pulled.entries.map(e => e.publicFact).filter((f): f is NonNullable<typeof f> => f !== undefined)
+    const cmdFact = facts.find(f => f.parts.some(p => p.kind === 'command' && p.topic === 'process'))
+    const claimFact = facts.find(f => f.parts.some(p => p.kind === 'assertion' && p.relation === 'claim'))
+    expect(cmdFact?.target.kind).toBe('family')
+    expect(cmdFact?.parts.some(p => p.kind === 'assertion')).toBe(false)
+    expect(claimFact?.target).toEqual({ kind: 'log', logId: genesis.logId })
+
+    // A claims-only reader pulling the log converges with zero local execution!
+    const reader = await LogApplicationSession.open({
+      genesis,
+      identity: createLogIdentity(),
+      host,
+      store: new MemoryBytesStore(),
+      syncIntervalMs: 0,
+      prefetch: false,
+      derive: { policy: { mode: 'claims-only', trustedSigners: '*', threshold: 1 } },
+    })
+    context.onTestFinished(() => reader.close())
+    await reader.session.fetchContent([descriptor.slice('cas:sha256-'.length)], undefined, { links: false })
+    await reader.sync()
+    expect(reader.session.interruptedFolds.size).toBe(0)
+    expect(await reader.query('process', null)).toMatchObject({ count: 1, text: 'echo\0from family target' })
+    expect(await reader.cas.get(programHash, 'public')).toBeNull()
+
+    // Deferred attestation on family-targeted writes also stays valid and converges.
+    const deferredOp = await familyApp.submit({
+      operationId: 'family-deferred-cmd',
+      updates: updates('from deferred family'),
+      attest: 'deferred',
+    })
+    await familyApp.sync()
+    expect((await deferredOp.finalized()).outcome).toBe('accepted')
+    await reader.sync()
+    expect(reader.session.interruptedFolds.size).toBe(0)
+    expect(await reader.query('process', null)).toMatchObject({ count: 2, text: 'echo\0from deferred family' })
+    expect(await reader.cas.get(programHash, 'public')).toBeNull()
+  }, 30_000)
 })

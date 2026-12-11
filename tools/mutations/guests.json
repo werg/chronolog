@@ -110,5 +110,13 @@
     "replace": "if (a === undefined) return undefined",
     "suite": "packages/verify/src/derivation-deciders.test.ts",
     "test": "requires a current claim quorum on both warm reuse and cold continuation after an account ban"
+  },
+  {
+    "id": "guests-family-target-inline-claim",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "if (fact.target.kind === 'log') {",
+    "replace": "if (fact.target.kind === 'log' || fact.target.kind === 'family') {",
+    "suite": "packages/peer-session/src/log-application-derive.test.ts",
+    "test": "keeps family-targeted attested writes valid by emitting execution claims as a companion log-targeted fact"
   }
 ]
