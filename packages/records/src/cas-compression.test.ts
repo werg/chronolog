@@ -231,4 +231,39 @@ describe('inflateRawBounded (guest-visible inflate)', () => {
     const small = deflateSync(Uint8Array.of(1, 2, 3))
     expect(inflateRawBounded(small, 1 << 30).buffer.byteLength).toBeLessThanOrEqual(small.byteLength * 1032 + 1)
   })
+
+  it('reports a stored block that overruns the bound as INFLATE_MAX_BYTES_EXCEEDED', () => {
+    // A valid final stored block holding "abc" (LEN 3, NLEN ~3). Copying it into a buffer shorter
+    // than LEN must give the documented limit error, not the decoder's own RangeError.
+    const stored = Uint8Array.of(0x01, 0x03, 0x00, 0xfc, 0xff, 0x61, 0x62, 0x63)
+    for (const maxBytes of [0, 1, 2]) {
+      expect(() => inflateRawBounded(stored, maxBytes)).toThrow(/^INFLATE_MAX_BYTES_EXCEEDED$/u)
+    }
+    expect(inflateRawBounded(stored, 3)).toEqual(Uint8Array.of(0x61, 0x62, 0x63))
+    // The same block after a non-final Huffman block of 64 zeros and an empty stored block (node:zlib
+    // deflateRaw with Z_SYNC_FLUSH): the copy starts at or past the end of the buffer.
+    const chained = Uint8Array.of(0x62, 0x60, 0xa0, 0x0c, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, ...stored)
+    expect(inflateRawBounded(chained, 67)).toEqual(Uint8Array.of(...new Uint8Array(64), 0x61, 0x62, 0x63))
+    for (const maxBytes of [0, 1, 63, 64, 65, 66]) {
+      expect(() => inflateRawBounded(chained, maxBytes)).toThrow(/^INFLATE_MAX_BYTES_EXCEEDED$/u)
+    }
+  })
+
+  it('keeps corrupt streams corrupt whatever the bound', () => {
+    // A reserved block type and a stored block cut short throw the decoder's own coded error at
+    // every bound, never the limit error.
+    for (const corrupt of [Uint8Array.of(0x07, 0x00), Uint8Array.of(0x01, 0x03, 0x00, 0xfc, 0xff, 0x61, 0x62)]) {
+      for (const maxBytes of [0, 1, 2, 1 << 20]) {
+        let thrown: unknown
+        try {
+          inflateRawBounded(corrupt, maxBytes)
+        } catch (error) {
+          thrown = error
+        }
+        expect(thrown).toBeInstanceOf(Error)
+        expect((thrown as Error).message).not.toMatch(/INFLATE_MAX_BYTES_EXCEEDED/u)
+        expect(typeof (thrown as { code?: unknown }).code).toBe('number')
+      }
+    }
+  })
 })

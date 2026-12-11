@@ -83,11 +83,24 @@ const DEFLATE_MAX_RATIO = 1032
  * browser/Workers replicas see different results for the same call. The output buffer is
  * allocated once at `min(maxBytes, 1032 * input) + 1` bytes and never grows; a stream that fills
  * the spare byte exceeds `maxBytes` and throws `INFLATE_MAX_BYTES_EXCEEDED`. An empty input throws.
+ *
+ * fflate copies a stored block into the fixed buffer in one `set`, which throws its own
+ * `RangeError` when the block does not fit; that is the same overflow and also throws
+ * `INFLATE_MAX_BYTES_EXCEEDED`. fflate's corrupt-stream errors carry a numeric `code` and pass
+ * through unchanged.
  */
 export function inflateRawBounded(compressed: Uint8Array, maxBytes: number): Uint8Array {
   if (compressed.byteLength === 0) throw new RangeError('INFLATE_EMPTY_INPUT')
   const limit = Math.max(0, Math.min(Math.floor(maxBytes), compressed.byteLength * DEFLATE_MAX_RATIO))
-  const out = inflateSync(compressed, { out: new Uint8Array(limit + 1) })
+  let out: Uint8Array
+  try {
+    out = inflateSync(compressed, { out: new Uint8Array(limit + 1) })
+  } catch (error) {
+    if (error instanceof RangeError && typeof (error as { code?: unknown }).code !== 'number') {
+      throw new RangeError('INFLATE_MAX_BYTES_EXCEEDED', { cause: error })
+    }
+    throw error
+  }
   if (out.byteLength > limit) throw new RangeError('INFLATE_MAX_BYTES_EXCEEDED')
   return out
 }
