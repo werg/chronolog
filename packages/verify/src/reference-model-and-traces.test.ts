@@ -317,12 +317,13 @@ describe('Restricted reference model and production BuildersAndSpecSeals / KeyGr
         sealGovernance: spec ? (spec.governance ?? 'builders') : 'none',
         sealOnRefuted: spec ? (spec.onRefuted ?? 'advisory') : 'advisory',
         sealEngine: 1,
+        pinnedEngine: spec?.governance === 'sealed' ? 1 : 0,
+        freezeRequired: spec?.onRefuted === 'freeze',
         admissionParanoid: admission.mode === 'paranoid',
         claimStatus: ch?.status ?? 'valid',
         votesRefute: { $tlaSet: votesRefute.sort() },
         votesUphold: { $tlaSet: votesUphold.sort() },
         pinnedVerifiers: { $tlaSet: ['v1', 'v2'] },
-        distrustedByCount: { v1: 0, v2: 0, v3: 0 },
         topicFrozen: frozen,
       }
     }
@@ -372,8 +373,8 @@ describe('Restricted reference model and production BuildersAndSpecSeals / KeyGr
       specSource,
       constantsConfig: 'CONSTANTS\n  Verifiers = {"v1", "v2", "v3"}\n',
       stateVars: [
-        'sealGovernance', 'sealOnRefuted', 'sealEngine', 'admissionParanoid',
-        'claimStatus', 'votesRefute', 'votesUphold', 'pinnedVerifiers', 'distrustedByCount', 'topicFrozen',
+        'sealGovernance', 'sealOnRefuted', 'sealEngine', 'pinnedEngine', 'freezeRequired', 'admissionParanoid',
+        'claimStatus', 'votesRefute', 'votesUphold', 'pinnedVerifiers', 'topicFrozen',
       ],
       trace: {
         format: 'chronolog-trace/v1',

@@ -23,7 +23,7 @@ The model does not make possession an authority grant. It assumes sound signatur
 and AEAD verification and availability of retained notices; it does not prove
 cryptography, global freshness, unbounded liveness, or eventual delivery.
 
-`packages/verify/src/bridge-exposure-model.test.ts` checks the specification and
+`packages/verify/src/tla-specs.test.ts` checks the specification and
 two deliberate mutations. Recording only the directly delivered key produces a
 counterexample after revocation and rollback to a reachable ancestor. Recording
 all numerically older keys produces a counterexample at a chain break. The

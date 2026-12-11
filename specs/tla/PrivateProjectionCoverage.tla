@@ -16,14 +16,14 @@ Init ==
 Learn(o) ==
   /\ o \in Ops
   /\ known' = known \cup {o}
-  /\ accepted' = accepted /\ (known \cup {o}) \subseteq covered
+  /\ accepted' = (accepted /\ (known \cup {o}) \subseteq covered)
   /\ UNCHANGED <<covered, proofValid, predicate, queryMatches>>
 
 Receive(c, v, p, q) ==
   /\ c \in SUBSET Ops
   /\ v \in BOOLEAN /\ p \in BOOLEAN /\ q \in BOOLEAN
   /\ covered' = c /\ proofValid' = v /\ predicate' = p /\ queryMatches' = q
-  /\ accepted' = v /\ p /\ q /\ known \subseteq c
+  /\ accepted' = (v /\ p /\ q /\ known \subseteq c)
   /\ known' = IF v /\ q THEN known \cup c ELSE known
 
 Next ==

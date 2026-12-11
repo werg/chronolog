@@ -12,10 +12,9 @@ VARIABLES
   childStateCount,  \* Number of effects applied in child (tracks exact effect multiset)
   appliedCount,     \* Function [SourceOps -> 0..2] count of times each source op was applied in child
   allowedSources,   \* Destination $admission.logTargets allowed source ops
-  importerCanAct,   \* Whether destination importer currently holds writer role
-  inclusionActive   \* Flag used to verify atomic rollback leaves no partial state
+  importerCanAct    \* Whether destination importer currently holds writer role
 
-vars == <<originPrefix, childStateCount, appliedCount, allowedSources, importerCanAct, inclusionActive>>
+vars == <<originPrefix, childStateCount, appliedCount, allowedSources, importerCanAct>>
 
 TypeOK ==
   /\ originPrefix \subseteq SourceOps
@@ -23,7 +22,6 @@ TypeOK ==
   /\ appliedCount \in [SourceOps -> 0..2]
   /\ allowedSources \subseteq SourceOps
   /\ importerCanAct \in BOOLEAN
-  /\ inclusionActive \in BOOLEAN
 
 Init ==
   /\ originPrefix = {1}
@@ -31,7 +29,6 @@ Init ==
   /\ appliedCount = [op \in SourceOps |-> IF op = 1 THEN 1 ELSE 0]
   /\ allowedSources = {2}
   /\ importerCanAct = TRUE
-  /\ inclusionActive = FALSE
 
 \* Late earlier parent op arrives: NEVER alters originPrefix or double-applies covered ops
 ReceiveRawParentOp(op) ==
@@ -41,7 +38,7 @@ ReceiveRawParentOp(op) ==
   /\ appliedCount[op] = 0            \* Applied-effect map blocks double application!
   /\ appliedCount' = [appliedCount EXCEPT ![op] = @ + 1]
   /\ childStateCount' = childStateCount + 1
-  /\ UNCHANGED <<originPrefix, allowedSources, importerCanAct, inclusionActive>>
+  /\ UNCHANGED <<originPrefix, allowedSources, importerCanAct>>
 
 \* Historical cherry-pick (importedFrom): checks applied-effect map so raw follow + import never double-apply
 CherryPick(op) ==
@@ -51,7 +48,7 @@ CherryPick(op) ==
   /\ appliedCount[op] = 0
   /\ appliedCount' = [appliedCount EXCEPT ![op] = @ + 1]
   /\ childStateCount' = childStateCount + 1
-  /\ UNCHANGED <<originPrefix, allowedSources, importerCanAct, inclusionActive>>
+  /\ UNCHANGED <<originPrefix, allowedSources, importerCanAct>>
 
 \* Atomic historyInclusion over subset S:
 \* - Preflights all ops against PRE-inclusion allowedSources & importerCanAct
@@ -66,17 +63,27 @@ AtomicHistoryInclusionSuccess(S, revokeImporter) ==
   /\ appliedCount' = [op \in SourceOps |-> IF op \in S THEN appliedCount[op] + 1 ELSE appliedCount[op]]
   /\ childStateCount' = childStateCount + Cardinality(S)
   /\ importerCanAct' = IF revokeImporter THEN FALSE ELSE importerCanAct
-  /\ UNCHANGED <<originPrefix, allowedSources, inclusionActive>>
+  /\ UNCHANGED <<originPrefix, allowedSources>>
+
+\* The first operation can execute but the second is disallowed or already applied.
+\* Any staged update must disappear along with the rejected batch.
+AtomicHistoryInclusionFailure(first, second) ==
+  /\ importerCanAct
+  /\ first \in allowedSources /\ appliedCount[first] = 0
+  /\ (second \notin allowedSources \/ appliedCount[second] > 0)
+  /\ childStateCount' = childStateCount
+  /\ UNCHANGED <<originPrefix, appliedCount, allowedSources, importerCanAct>>
 
 \* Admin grants a new source op for future operations (never retroactively within same inclusion)
 GrantSource(op) ==
   /\ op \in SourceOps
   /\ allowedSources' = allowedSources \cup {op}
-  /\ UNCHANGED <<originPrefix, childStateCount, appliedCount, importerCanAct, inclusionActive>>
+  /\ UNCHANGED <<originPrefix, childStateCount, appliedCount, importerCanAct>>
 
 Next ==
   \/ \E op \in SourceOps : ReceiveRawParentOp(op) \/ CherryPick(op) \/ GrantSource(op)
   \/ \E S \in SUBSET SourceOps, rev \in BOOLEAN : AtomicHistoryInclusionSuccess(S, rev)
+  \/ \E i, j \in SourceOps : AtomicHistoryInclusionFailure(i, j)
 
 \* ---- Invariants ----
 

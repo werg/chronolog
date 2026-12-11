@@ -23,7 +23,7 @@ corepack pnpm exec vitest run \
   packages/verify/src/native-continuation-inventory.test.ts \
   packages/verify/src/native-program-inventory.property.test.ts \
   packages/verify/src/interrupt-work.test.ts \
-  packages/verify/src/continuation-work-model.test.ts \
+  packages/verify/src/tla-specs.test.ts \
   packages/verify/src/wasm-metering-compatibility.test.ts \
   packages/verify/src/cross-module-continuation.test.ts
 
