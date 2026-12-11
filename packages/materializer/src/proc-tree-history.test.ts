@@ -17,6 +17,7 @@ async function harness(context: { onTestFinished(fn: () => void): void }, capabi
   let time = 0
   let commands: JsonValue = []
   let fuel: { readonly cumulative: number; readonly quantum: number } | undefined
+  let stdoutFn: ((stepTime: number) => string) | undefined
   const run = async (command: string, args: Record<string, JsonValue>, author = 'b'.repeat(64)) => {
     time++
     const opId = time.toString(16).padStart(64, '0')
@@ -31,7 +32,8 @@ async function harness(context: { onTestFinished(fn: () => void): void }, capabi
         answer() {
           invocations++
           return { output: { status: 'suspended', checkpointRoot: ROOT(time), memoryRoot: ROOT(time + 100),
-            commands, cumulativeFuelUsed: String(fuel?.cumulative ?? time), quantumFuelUsed: fuel?.quantum ?? 1, frame: { n: time }, waitReason: 'quantum' } }
+            commands, cumulativeFuelUsed: String(fuel?.cumulative ?? time), quantumFuelUsed: fuel?.quantum ?? 1, frame: { n: time },
+            ...(stdoutFn ? { stdout: stdoutFn(time) } : {}), waitReason: 'quantum' } }
         },
         resolve: () => Promise.reject(new Error('unexpected pending derivation')),
       },
@@ -41,9 +43,10 @@ async function harness(context: { onTestFinished(fn: () => void): void }, capabi
     if (result.ok) state = result.state
     return result
   }
-  const proc = (pid: string) => (state as unknown as { procs: Record<string, { step: number; stepHistory: { step: number }[] }> }).procs[pid]!
+  const proc = (pid: string) => (state as unknown as { procs: Record<string, { step: number; stdout: string; stepHistory: { step: number; stdout: string }[] }> }).procs[pid]!
   return { run, proc, executions: () => invocations, commands(next: JsonValue) { commands = next },
     fuel(cumulative: number, quantum: number) { fuel = { cumulative, quantum } },
+    stdout(fn: (stepTime: number) => string) { stdoutFn = fn },
   }
 }
 
@@ -105,5 +108,25 @@ describe('chronolog/proc-tree checkpoint history and staged writes', () => {
     expect(await bounded.run('spawn', { pid: 'sandboxed', capabilities: { vfsAllow: ['/mnt'] } })).toMatchObject({ code: 'proc:invalid_capabilities' })
     bounded.commands([{ command: 'writeFile', arguments: { path: '/bot/p' } }])
     expect(await bounded.run('spawn', { pid: 'sandboxed' })).toMatchObject({ ok: true })
+  })
+
+  it('records bounded ANSI stdout per step, restores it on historical fork, and accepts bounded initialStdout on spawn', async context => {
+    const longScreen = 'A'.repeat(10000) + '\x1b[2JSTEP2_TAIL'
+    const h = await harness(context)
+    h.stdout(t => t === 1 ? '\x1b[2JSTEP1' : longScreen)
+    expect(await h.run('spawn', { pid: 'tui' })).toMatchObject({ ok: true })
+    expect(await h.run('step', { pid: 'tui' })).toMatchObject({ ok: true })
+    const hist = h.proc('tui').stepHistory
+    expect(hist.at(-2)?.stdout).toBe('\x1b[2JSTEP1')
+    expect(hist.at(-1)?.stdout.length).toBe(8192)
+    expect(hist.at(-1)?.stdout.endsWith('\x1b[2JSTEP2_TAIL')).toBe(true)
+    expect(await h.run('fork', { pid: 'tui', childPid: 'rewound', fromStep: 1 })).toMatchObject({ ok: true })
+    expect(h.proc('rewound').stdout).toBe('\x1b[2JSTEP1')
+    expect(await h.run('spawn', { pid: 'bad-stdout', runFirstQuantum: false, initialCheckpointRoot: ROOT(1), initialStdout: 'X'.repeat(8193) }))
+      .toMatchObject({ code: 'proc:invalid_initial_stdout' })
+    expect(await h.run('spawn', { pid: 'promoted', runFirstQuantum: false, initialCheckpointRoot: ROOT(1), initialRamRoot: ROOT(101), initialStdout: '\x1b[2JPROMOTED' }))
+      .toMatchObject({ ok: true })
+    expect(h.proc('promoted')).toMatchObject({ stdout: '\x1b[2JPROMOTED', checkpointRoot: ROOT(1), ramRoot: ROOT(101) })
+    expect(h.proc('promoted').stepHistory.at(-1)?.stdout).toBe('\x1b[2JPROMOTED')
   })
 })

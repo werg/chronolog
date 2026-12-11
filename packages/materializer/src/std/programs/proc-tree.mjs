@@ -157,11 +157,17 @@ function attenuate(ceiling, request) {
 }
 
 const STEP_HISTORY_LIMIT = 64;
+const STEP_STDOUT_LIMIT = 8192;
 const CHECKPOINT_REF = /^cas:sha256-[a-f0-9]{64}$/;
+
+function boundedStdout(raw) {
+  if (typeof raw !== 'string') return '';
+  return raw.length > STEP_STDOUT_LIMIT ? raw.slice(-STEP_STDOUT_LIMIT) : raw;
+}
 
 function stepRecord(proc, tx) {
   return { step: proc.step, stepId: tx.opId, checkpointRoot: proc.checkpointRoot,
-    ramRoot: proc.ramRoot, frame: proc.frame, timeMs: proc.lastTimeMs };
+    ramRoot: proc.ramRoot, frame: proc.frame, stdout: boundedStdout(proc.stdout), timeMs: proc.lastTimeMs };
 }
 
 function rememberStep(proc, tx) {
@@ -400,6 +406,9 @@ export const procTreeComponent = {
           return { ok: false, code: 'proc:invalid_initial_root' };
         }
       }
+      if (input.initialStdout !== undefined && (typeof input.initialStdout !== 'string' || input.initialStdout.length > STEP_STDOUT_LIMIT)) {
+        return { ok: false, code: 'proc:invalid_initial_stdout' };
+      }
       const entry = typeof input.entry === 'string' && input.entry.length > 0 ? input.entry : '_start';
       const wasi = input.wasi === true || entry === '_start';
       let proc = {
@@ -436,7 +445,7 @@ export const procTreeComponent = {
         pendingContinuation: null,
         consumedSteps: {},
         inbox: [],
-        stdout: '',
+        stdout: typeof input.initialStdout === 'string' ? input.initialStdout : '',
         stdoutDelta: '',
         stderr: '',
         frame: input.initialFrame ?? null,
@@ -676,7 +685,8 @@ export const procTreeComponent = {
         if (!selected) return { ok: false, code: 'proc:unknown_checkpoint' };
         if (selected.step !== existing.step || selected.checkpointRoot !== existing.checkpointRoot) {
           source = { ...existing, step: selected.step, checkpointRoot: selected.checkpointRoot, ramRoot: selected.ramRoot,
-            frame: selected.frame, status: 'yielded', waitReason: null, httpRequest: null, nextDeadlineMs: null,
+            frame: selected.frame, stdout: typeof selected.stdout === 'string' ? selected.stdout : '',
+            status: 'yielded', waitReason: null, httpRequest: null, nextDeadlineMs: null,
             openFds: [], stdoutDelta: '', resultValue: null, exitCode: null, lastSignal: null };
         }
       }
