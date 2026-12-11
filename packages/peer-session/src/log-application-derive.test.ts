@@ -350,8 +350,9 @@ describe('application submissions with same-fact derivation claims', () => {
     expect(await reader.query('process', null)).toEqual(expected)
     expect(await reader.cas.get(programHash, 'public')).toBeNull()
 
-    // 4. Signed-in guest writer can also use attest: 'deferred' and publish its deferred claim cleanly!
+    // 4. Signed-in guest writer can also use attest: 'deferred' when the log opts signed-in guests in as derivation deciders!
     await app.setGuestWrites({ who: 'signed-in', topics: null })
+    await app.setDerivationDeciders({ roles: ['writer'], guests: 'signed-in' })
     await app.sync()
     const guestId = createLogIdentity()
     const guestApp = await LogApplicationSession.open({
@@ -471,4 +472,154 @@ describe('public compute executors', () => {
     const privateGenesis = { ...genesis, domains: genesis.domains.map(d => ({ ...d, label: 'team' as const })) }
     await expect(createComputeExecutor({ targets: [{ ...target, genesis: privateGenesis }] })).rejects.toThrow('COMPUTE_PRIVATE_DOMAIN_UNSUPPORTED')
   })
+})
+
+describe('per-log derivation_deciders authority controls', () => {
+  it('defaults to writer+ roles only and excludes anonymous guests even under trustedSigners: "*"', async context => {
+    const { app, genesis, host, descriptor, programHash } = await setup(context, true)
+    expect(app.derivationDeciders()).toEqual({ roles: ['writer'], guests: 'none' })
+
+    // Allow anonymous guests to write commands to the log, WITHOUT widening derivation_deciders.
+    await app.setGuestWrites({ who: 'anyone', topics: null })
+    await app.sync()
+
+    const anonId = createLogIdentity()
+    const anonApp = await LogApplicationSession.open({
+      genesis,
+      identity: anonId,
+      host,
+      store: new MemoryBytesStore(),
+      syncIntervalMs: 0,
+      derive: { policy: { mode: 'execute' }, attest: true },
+    })
+    context.onTestFinished(() => anonApp.close())
+    await anonApp.sync()
+
+    // Anonymous guest can still submit the command, but its session will NOT attach an unauthorized claim.
+    const anonOp = await anonApp.submit({ operationId: 'anon-cmd', updates: updates('from anon'), attest: true })
+    await anonApp.sync()
+    expect((await anonOp.finalized()).outcome).toBe('accepted')
+
+    // A claims-only reader with trustedSigners: '*' refuses to settle on an anonymous guest's work until an authorized decider attests it.
+    const reader = await LogApplicationSession.open({
+      genesis,
+      identity: createLogIdentity(),
+      host,
+      store: new MemoryBytesStore(),
+      syncIntervalMs: 0,
+      prefetch: false,
+      derive: { policy: { mode: 'claims-only', trustedSigners: '*', threshold: 1 } },
+    })
+    context.onTestFinished(() => reader.close())
+    await reader.session.fetchContent([descriptor.slice('cas:sha256-'.length)], undefined, { links: false })
+    await reader.sync()
+    expect(reader.session.interruptedFolds.get('os')?.message).toContain('DERIVATION_AWAITING_ATTESTATION')
+
+    // Even if a malicious anonymous guest manually submits a signed fact with an execution claim, ingress rejects it!
+    const { signFact } = await import('@chronolog/kernel')
+    const { buildClaimPart } = await import('@chronolog/derivations')
+    const forgedFact = signFact({
+      v: 1,
+      author: anonId.publicKey,
+      authorTime: Date.now(),
+      target: { kind: 'log', logId: genesis.logId },
+      label: 'public',
+      parts: [
+        { kind: 'command', topic: 'process', command: 'run', input: { stdin: 'forged' } },
+        buildClaimPart({
+          kind: 'execution',
+          derivationHash: 'a'.repeat(64),
+          outputRoot: casRef(programHash),
+          runtime: 'wasi-proc-v2',
+          intentId: 'b'.repeat(64),
+          context: { reads: casRef(programHash) },
+        }),
+      ],
+      nonce: globalThis.crypto.getRandomValues(new Uint8Array(12)),
+    }, anonId.signingSeed)
+    const ingress = await host.submitEntry(genesis.logId, { domain: 'os', publicFact: forgedFact })
+    expect(ingress).toMatchObject({ ok: false, code: 'UNAUTHORIZED' })
+
+    // Once an authorized writer/owner attests, the claims-only reader converges with zero execution.
+    await app.sync()
+    await app.session.publishAttestations()
+    await app.sync()
+    await reader.sync()
+    expect(reader.session.interruptedFolds.size).toBe(0)
+    expect(await reader.query('process', null)).toMatchObject({ count: 1, text: 'echo\0from anon' })
+    expect(await reader.cas.get(programHash, 'public')).toBeNull()
+  }, 30_000)
+
+  it('enforces role tightening (admin-only) and explicit opt-in for free-for-all anonymous public demos', async context => {
+    const { app, genesis, host, owner, descriptor, programHash } = await setup(context, true)
+    const writer = createLogIdentity()
+    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.publicKeyHex, role: 'writer' })
+
+    // Restrict derivation decisions to admins only.
+    await app.setDerivationDeciders({ roles: ['admin'], guests: 'none' })
+    await app.sync()
+    expect(app.derivationDeciders()).toEqual({ roles: ['admin'], guests: 'none' })
+
+    const writerApp = await LogApplicationSession.open({
+      genesis,
+      identity: writer,
+      host,
+      store: new MemoryBytesStore(),
+      syncIntervalMs: 0,
+      derive: { policy: { mode: 'execute' }, attest: true },
+    })
+    context.onTestFinished(() => writerApp.close())
+    await writerApp.sync()
+    const wOp = await writerApp.submit({ operationId: 'writer-cmd', updates: updates('from writer'), attest: true })
+    await writerApp.sync()
+    expect((await wOp.finalized()).outcome).toBe('accepted')
+
+    const reader = await LogApplicationSession.open({
+      genesis,
+      identity: createLogIdentity(),
+      host,
+      store: new MemoryBytesStore(),
+      syncIntervalMs: 0,
+      prefetch: false,
+      derive: { policy: { mode: 'claims-only', trustedSigners: '*', threshold: 1 } },
+    })
+    context.onTestFinished(() => reader.close())
+    await reader.session.fetchContent([descriptor.slice('cas:sha256-'.length)], undefined, { links: false })
+    await reader.sync()
+    // Writer is excluded under roles: ['admin']!
+    expect(reader.session.interruptedFolds.get('os')?.message).toContain('DERIVATION_AWAITING_ATTESTATION')
+
+    // Admin attests wOp, so reader advances past wOp under roles: ['admin'].
+    await app.sync()
+    await app.session.publishAttestations()
+    await app.sync()
+    await reader.sync()
+    expect(reader.session.interruptedFolds.size).toBe(0)
+    expect(await reader.query('process', null)).toMatchObject({ count: 1, text: 'echo\0from writer' })
+
+    // Now open up for a free-for-all public demo: guest_writes: 'anyone' + derivation_deciders: { roles: ['writer'], guests: 'anyone' }
+    await app.setGuestWrites({ who: 'anyone', topics: null })
+    await app.setDerivationDeciders({ roles: ['writer'], guests: 'anyone' })
+    await app.sync()
+
+    // Now an anonymous guest's own claim decides derivations for trustedSigners: '*' readers!
+    const anonApp = await LogApplicationSession.open({
+      genesis,
+      identity: createLogIdentity(),
+      host,
+      store: new MemoryBytesStore(),
+      syncIntervalMs: 0,
+      derive: { policy: { mode: 'execute' }, attest: true },
+    })
+    context.onTestFinished(() => anonApp.close())
+    await anonApp.sync()
+    const demoOp = await anonApp.submit({ operationId: 'demo-anon-cmd', updates: updates('free for all'), attest: true })
+    await anonApp.sync()
+    expect((await demoOp.finalized()).outcome).toBe('accepted')
+
+    await reader.sync()
+    expect(reader.session.interruptedFolds.size).toBe(0)
+    expect(await reader.query('process', null)).toMatchObject({ count: 2, text: 'echo\0free for all' })
+    expect(await reader.cas.get(programHash, 'public')).toBeNull()
+  }, 30_000)
 })

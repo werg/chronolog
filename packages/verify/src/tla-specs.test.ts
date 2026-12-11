@@ -112,9 +112,10 @@ const mutations: Record<string, readonly [Mutation, ...Mutation[]]> = {
   ],
   DerivedCommands: [
     ['releasing a claim before its challenge window closes', '(basis[r] = "claimed" /\\ closed /\\ ~challenged)', 'basis[r] = "claimed"', 'NoReleaseFromChallengeableClaim'],
-    ['a paranoid replica folding claims', '/\\ basis[r] = "none" /\\ r = "truster" /\\ Valid', '/\\ basis[r] = "none" /\\ Valid', 'ParanoidNeverFromClaims'],
-    ['taking a claim whose read set does not hold', '/\\ basis[r] = "none" /\\ r = "truster" /\\ Valid', '/\\ basis[r] = "none" /\\ r = "truster"', 'FinalResultsAgree'],
-    ['a host fault folded as a rejection', "/\\ basis[r] = \"none\" /\\ ~missing[r]\n  /\\ (r = \"paranoid\" \\/ ~Valid)\n  /\\ out' = [out EXCEPT ![r] = Truth(at)]", "/\\ basis[r] = \"none\"\n  /\\ (r = \"paranoid\" \\/ ~Valid)\n  /\\ out' = [out EXCEPT ![r] = IF missing[r] THEN \"reject\" ELSE Truth(at)]", 'ReleasedIsExecutionResult'],
+    ['a paranoid replica folding claims', '/\\ basis[r] = "none" /\\ r = "truster" /\\ Valid /\\ decider', '/\\ basis[r] = "none" /\\ Valid /\\ decider', 'ParanoidNeverFromClaims'],
+    ['taking a claim whose read set does not hold', '/\\ basis[r] = "none" /\\ r = "truster" /\\ Valid /\\ decider', '/\\ basis[r] = "none" /\\ r = "truster" /\\ decider', 'FinalResultsAgree'],
+    ['folding a claim from an unauthorized signer', '/\\ basis[r] = "none" /\\ r = "truster" /\\ Valid /\\ decider', '/\\ basis[r] = "none" /\\ r = "truster" /\\ Valid', 'ClaimRequiresDecider'],
+    ['a host fault folded as a rejection', "/\\ basis[r] = \"none\" /\\ ~missing[r]\n  /\\ (r = \"paranoid\" \\/ ~Valid \\/ ~decider)\n  /\\ out' = [out EXCEPT ![r] = Truth(at)]", "/\\ basis[r] = \"none\"\n  /\\ (r = \"paranoid\" \\/ ~Valid \\/ ~decider)\n  /\\ out' = [out EXCEPT ![r] = IF missing[r] THEN \"reject\" ELSE Truth(at)]", 'FinalResultsAgree'],
   ],
   EffectReleaseAndDelivery: [
     ['retrying uncooperative sink after unknown outcome', '/\\ ~(mode = "uncooperative" /\\ attempts > 0)', '/\\ TRUE', 'UncooperativeSingleAttempt'],

@@ -338,7 +338,12 @@ describe('guest writes: writing to a public log without joining it', () => {
     const mk = (parts: Parameters<typeof signFact>[0]['parts']) =>
       signFact({ v: 1, author: visitor.publicKey, authorTime: now, target: { kind: 'log', logId: genesis.logId }, label: 'public', parts, nonce: globalThis.crypto.getRandomValues(new Uint8Array(12)) }, visitor.signingSeed)
 
-    // Same-fact execution claim alongside an authorized guest command is accepted
+    // By default, guests are excluded from derivation_deciders even when guest_writes is open
+    const refusedDefault = await host.submitEntry(genesis.logId, { domain: 'app', publicFact: mk([cmd, cred, execClaim]) })
+    expect(refusedDefault).toMatchObject({ ok: false, code: 'UNAUTHORIZED' })
+
+    // Once signed-in guests are opted into derivation_deciders, same-fact execution claims alongside an authorized guest command are accepted
+    await owned.setDerivationDeciders({ roles: ['writer'], guests: 'signed-in' })
     const okRes = await host.submitEntry(genesis.logId, { domain: 'app', publicFact: mk([cmd, cred, execClaim]) })
     expect(okRes.ok, JSON.stringify(okRes)).toBe(true)
 

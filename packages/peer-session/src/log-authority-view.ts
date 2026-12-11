@@ -12,10 +12,13 @@ import {
   AuthorityRegisters,
   applyAuthorityFact,
   authorityPrincipals,
+  canDecideDerivation,
+  derivationDecidersOf,
   evaluateAuthority,
   guestStanding,
   type AuthorityGenesis,
   type BindRegister,
+  type DerivationDecidersRegister,
   type SequencerChain,
 } from './datalog-authority.js'
 
@@ -211,6 +214,21 @@ export class LogAuthorityView {
     const at = this.at(height)
     if (at.registers.guestWrites === null) return undefined
     return guestStanding(this.#genesisAt(this.#epochAt(height)), at.registers, fact, topic, timeMs)
+  }
+
+  /** Effective per-log derivation decider policy at `height` (`writer`+ roles only, no guests by default). */
+  derivationDeciders(height = Number.MAX_SAFE_INTEGER): DerivationDecidersRegister {
+    return derivationDecidersOf(this.at(height).registers)
+  }
+
+  /** Whether `signerHex` may decide derivations at `height` under the log's `derivation_deciders` register. */
+  canDecideDerivation(
+    signerHex: string,
+    height: number,
+    opts?: { readonly fact?: Pick<SignedFact, 'author' | 'parts' | 'target'>; readonly timeMs?: number },
+  ): boolean {
+    const at = this.at(height)
+    return canDecideDerivation(this.#genesisAt(this.#epochAt(height)), at.registers, signerHex, opts)
   }
 
   /** The account member device `deviceHex` signed in as at `height`, if any. */

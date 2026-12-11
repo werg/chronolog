@@ -124,6 +124,38 @@ export interface JoinAttestationBody {
   readonly groups?: readonly string[]
 }
 
+/** Guest standing permitted to decide derivations (`derivation_deciders`). */
+export type DerivationDeciderGuests = 'none' | 'signed-in' | 'anyone'
+
+/**
+ * Who may decide derivations on this log (`derivation_deciders`): tied to log roles, optional
+ * explicit accounts/principals, and optional guest standing.
+ */
+export interface DerivationDecidersRegister {
+  /** Roles allowed to decide derivations (each role includes every stronger role: owner > admin > key-courier > writer > reader). */
+  readonly roles: readonly AuthorityRole[]
+  /** Whether guests may decide derivations: `'none'` (default), `'signed-in'`, or `'anyone'` (public free-for-all demos). */
+  readonly guests: DerivationDeciderGuests
+  /** Optional explicit account IDs allowed to decide derivations. */
+  readonly accounts?: readonly string[]
+  /** Optional explicit device public keys (lowercase hex) allowed to decide derivations. */
+  readonly principals?: readonly string[]
+}
+
+/** Input form for `derivation_deciders`: omitted `roles` defaults to `[]`, omitted `guests` defaults to `'none'`. */
+export interface DerivationDecidersInput {
+  readonly roles?: readonly AuthorityRole[]
+  readonly guests?: DerivationDeciderGuests
+  readonly accounts?: readonly string[]
+  readonly principals?: readonly string[]
+}
+
+/** Default per-log derivation decider policy: `writer`+ roles only, all guests excluded. */
+export const DEFAULT_DERIVATION_DECIDERS: DerivationDecidersRegister = Object.freeze({
+  roles: Object.freeze(['writer'] as const),
+  guests: 'none',
+})
+
 /** Who may write without joining (`guest_writes`), where, and how much. */
 export interface GuestWritesRegister {
   /** `signed-in`: facts carrying a sign-in credential for their key; `anyone`: any key. */
@@ -435,6 +467,12 @@ export type AuthorityAssertion =
    * them. Guests never bind, upgrade or assert authority, and folds tell them apart (`ctx.guest`).
    */
   | { readonly relation: 'guest_writes'; readonly guestWrites: GuestWritesRegister | null }
+  /**
+   * Who may decide derivations on this log (needs `admin`): roles (with hierarchy), optional
+   * explicit accounts/principals, and optional guest standing (`none` | `signed-in` | `anyone`).
+   * `null` resets to the default (`writer`+ roles only, guests excluded).
+   */
+  | { readonly relation: 'derivation_deciders'; readonly derivationDeciders: DerivationDecidersInput | null }
   | { readonly relation: 'history_retention'; readonly retention: HistoryRetention | null }
   /**
    * Stop a guest key or an account (`account:<id>`) from writing as a guest or joining (needs
@@ -931,6 +969,87 @@ function canonicalGuardians(guardians: LogGuardiansConfig): LogGuardiansConfig {
   return parsed
 }
 
+/** A `derivation_deciders` register in canonical form, or null when malformed. */
+export function parseDerivationDeciders(raw: unknown): DerivationDecidersRegister | null {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const v = raw as Record<string, unknown>
+  if (Object.keys(v).some(k => k !== 'roles' && k !== 'guests' && k !== 'accounts' && k !== 'principals')) return null
+  let roles: AuthorityRole[] = []
+  if (v['roles'] !== undefined) {
+    if (!Array.isArray(v['roles']) || v['roles'].length > 16 || !v['roles'].every(isRole)) return null
+    roles = [...new Set(v['roles'])].sort()
+  }
+  const guestsRaw = v['guests'] ?? 'none'
+  if (guestsRaw !== 'none' && guestsRaw !== 'signed-in' && guestsRaw !== 'anyone') return null
+  let accounts: string[] | undefined
+  if (v['accounts'] !== undefined) {
+    if (!Array.isArray(v['accounts']) || v['accounts'].length > 4096 ||
+        !v['accounts'].every(a => typeof a === 'string' && a.length > 0 && a.length <= 256)) return null
+    const sorted = [...new Set(v['accounts'] as string[])].sort()
+    if (sorted.length > 0) accounts = sorted
+  }
+  let principals: string[] | undefined
+  if (v['principals'] !== undefined) {
+    if (!Array.isArray(v['principals']) || v['principals'].length > 4096 ||
+        !v['principals'].every(p => typeof p === 'string' && DEVICE_HEX.test(p.toLowerCase()))) return null
+    const sorted = [...new Set((v['principals'] as string[]).map(p => p.toLowerCase()))].sort()
+    if (sorted.length > 0) principals = sorted
+  }
+  return {
+    roles,
+    guests: guestsRaw,
+    ...(accounts !== undefined ? { accounts } : {}),
+    ...(principals !== undefined ? { principals } : {}),
+  }
+}
+
+function canonicalDerivationDeciders(d: DerivationDecidersInput): DerivationDecidersRegister {
+  const parsed = parseDerivationDeciders(d)
+  if (parsed === null) throw new Error('AUTHORITY_MALFORMED: invalid derivation_deciders')
+  return parsed
+}
+
+/** The effective derivation deciders register for `regs` (defaults to `writer`+ roles, no guests). */
+export function derivationDecidersOf(regs: Pick<AuthorityRegistersRecord, 'derivationDeciders'>): DerivationDecidersRegister {
+  return regs.derivationDeciders ?? DEFAULT_DERIVATION_DECIDERS
+}
+
+/**
+ * Whether `signerHex` may decide derivations on this log under `regs.derivationDeciders`
+ * (defaults to `writer`+ roles only; anonymous and signed-in guests are excluded unless opted in).
+ */
+export function canDecideDerivation(
+  genesis: Pick<AuthorityGenesis, 'logId' | 'trustedIssuers' | 'defaultSelfAdmitRole' | 'creatorPublicKeyHex'>,
+  regs: AuthorityRegistersRecord,
+  signerHex: string,
+  opts?: { readonly fact?: Pick<SignedFact, 'author' | 'parts' | 'target'>; readonly timeMs?: number },
+): boolean {
+  const key = signerHex.toLowerCase()
+  if (regs.banned?.has(key)) return false
+  const memberAccount = regs.accounts.get(key) ?? regs.settledJoins.get(key)
+  if (memberAccount !== undefined && regs.banned?.has(accountBanSubject(memberAccount))) return false
+  const policy = derivationDecidersOf(regs)
+  if (policy.principals?.includes(key)) return true
+  if (memberAccount !== undefined && policy.accounts?.includes(memberAccount)) return true
+  const role = effectiveRole(regs, genesis, key)
+  if (role !== null && policy.roles.some(r => ROLE_RANK[role] >= ROLE_RANK[r])) return true
+  if (regs.guestWrites === null || regs.guestWrites === undefined) return false
+  let guestAccount: string | null = null
+  if (opts?.fact !== undefined && opts.timeMs !== undefined) {
+    if (opts.fact.target.kind !== 'log' || opts.fact.target.logId !== genesis.logId) return false
+    const c = credentialOf(opts.fact)
+    if (c !== null && opts.timeMs >= c.issuedAtMs && opts.timeMs <= c.expiresAtMs && credentialVerifies(genesis, key, c)) {
+      if (regs.banned?.has(accountBanSubject(c.accountId))) return false
+      guestAccount = c.accountId
+    }
+  }
+  if (guestAccount !== null && policy.accounts?.includes(guestAccount)) return true
+  if (policy.guests === 'none') return false
+  if (policy.guests === 'signed-in') return guestAccount !== null
+  if (guestAccount !== null) return true
+  return regs.guestWrites.who === 'anyone'
+}
+
 /** A `guest_writes` register in canonical form (topics sorted and distinct, limits within range), or null when malformed. */
 export function parseGuestWrites(raw: unknown): GuestWritesRegister | null {
   if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return null
@@ -1075,6 +1194,8 @@ function assertionToPart(a: AuthorityAssertion): FactPart {
     }
     case 'guest_writes':
       return { kind: 'assertion', relation: 'guest_writes', tuple: [a.guestWrites === null ? '' : bytesToHex(encodeKernelCbor(canonicalGuestWrites(a.guestWrites)))] }
+    case 'derivation_deciders':
+      return { kind: 'assertion', relation: 'derivation_deciders', tuple: [a.derivationDeciders === null ? '' : bytesToHex(encodeKernelCbor(canonicalDerivationDeciders(a.derivationDeciders)))] }
     case 'ban':
       return { kind: 'assertion', relation: 'ban', tuple: [a.subject, a.banned ? 1 : 0] }
     case 'withdraw':
@@ -1293,6 +1414,13 @@ export function partToAssertion(part: FactPart): AuthorityAssertion | null {
       let guestWrites: GuestWritesRegister | null
       try { guestWrites = parseGuestWrites(decodeKernelCbor(hexToBytes(t[0]))) } catch { return null }
       return guestWrites === null ? null : { relation: 'guest_writes', guestWrites }
+    }
+    case 'derivation_deciders': {
+      if (t.length !== 1 || typeof t[0] !== 'string') return null
+      if (t[0] === '') return { relation: 'derivation_deciders', derivationDeciders: null }
+      let derivationDeciders: DerivationDecidersRegister | null
+      try { derivationDeciders = parseDerivationDeciders(decodeKernelCbor(hexToBytes(t[0]))) } catch { return null }
+      return derivationDeciders === null ? null : { relation: 'derivation_deciders', derivationDeciders }
     }
     case 'ban':
       if (t.length !== 2 || !validBanSubject(t[0]) || (t[1] !== 0 && t[1] !== 1)) return null
@@ -2224,6 +2352,8 @@ export interface AuthorityRegistersRecord {
   readonly recoveryRequests?: ReadonlyMap<string, RecoveryRequestRegister>
   /** Writes without joining (`guest_writes`); absent: none. */
   readonly guestWrites?: GuestWritesRegister | null
+  /** Who may decide derivations (`derivation_deciders`); absent: `writer`+ roles only, no guests. */
+  readonly derivationDeciders?: DerivationDecidersRegister | null
   /** How much history the service keeps (`history_retention`); absent: the default. */
   readonly historyRetention?: HistoryRetention | null
   /** Banned guest keys and accounts (`ban`). */
@@ -2612,6 +2742,8 @@ export class AuthorityRegisters {
   readonly recoveryRequests = new Map<string, RecoveryRequestRegister>()
   /** Writes without joining (`guest_writes`); null: none. */
   guestWrites: GuestWritesRegister | null = null
+  /** Who may decide derivations (`derivation_deciders`); null: default (`writer`+ roles, no guests). */
+  derivationDeciders: DerivationDecidersRegister | null = null
   /** How much history the service keeps (`history_retention`); null: the default (`historyRetentionOf`). */
   historyRetention: HistoryRetention | null = null
   /** Banned guest keys and accounts (`ban`: a key's hex, or `account:<id>`). */
@@ -2674,6 +2806,7 @@ export class AuthorityRegisters {
     r.guardians = this.guardians
     for (const [k, v] of this.recoveryRequests) r.recoveryRequests.set(k, v)
     r.guestWrites = this.guestWrites
+    r.derivationDeciders = this.derivationDeciders
     r.historyRetention = this.historyRetention
     for (const v of this.banned) r.banned.add(v)
     for (const v of this.withdrawn) r.withdrawn.add(v)
@@ -2719,6 +2852,7 @@ export class AuthorityRegisters {
       ...(this.guardians !== null ? { guardians: this.guardians } : {}),
       ...(this.recoveryRequests.size > 0 ? { recoveryRequests: this.recoveryRequests } : {}),
       ...(this.guestWrites !== null ? { guestWrites: this.guestWrites } : {}),
+      ...(this.derivationDeciders !== null ? { derivationDeciders: this.derivationDeciders } : {}),
       ...(this.historyRetention !== null ? { historyRetention: this.historyRetention } : {}),
       ...(this.banned.size > 0 ? { banned: this.banned } : {}),
       ...(this.withdrawn.size > 0 ? { withdrawn: this.withdrawn } : {}),
@@ -2762,6 +2896,7 @@ export class AuthorityRegisters {
     r.guardians = record.guardians ?? null
     for (const [k, v] of record.recoveryRequests ?? []) r.recoveryRequests.set(k, v)
     r.guestWrites = record.guestWrites ?? null
+    r.derivationDeciders = record.derivationDeciders ?? null
     r.historyRetention = record.historyRetention ?? null
     for (const v of record.banned ?? []) r.banned.add(v)
     for (const v of record.withdrawn ?? []) r.withdrawn.add(v)
@@ -3510,6 +3645,11 @@ export function applyAuthorityFact(
         case 'guest_writes': {
           if (!has('admin')) return reject('AUTHORITY_UNAUTHORIZED', 'letting guests write, or stopping them, needs admin')
           next.guestWrites = a.guestWrites
+          break
+        }
+        case 'derivation_deciders': {
+          if (!has('admin')) return reject('AUTHORITY_UNAUTHORIZED', 'configuring derivation deciders needs admin')
+          next.derivationDeciders = a.derivationDeciders === null ? null : canonicalDerivationDeciders(a.derivationDeciders)
           break
         }
         case 'history_retention': {

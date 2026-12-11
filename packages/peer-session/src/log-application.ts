@@ -20,7 +20,7 @@ import type { ApplicationContent, ContentGetOptions } from './content.js'
 import type { casMirrorContentSource as casMirrorContentSourceFn } from './content-mirror.js'
 import { isPrivateContentReference, type BlobReference, type ContentPutInput, type ContentPutOptions } from './content-bytes.js'
 import { normalizeVerifiedCasNode, type CasMirrorClient } from './cas-mirror.js'
-import { DEFAULT_HISTORY_RETENTION, MAX_WITHDRAW_FACTS, historyRetentionOf, type GuestWritesRegister, type HistoryRetention, defaultJoinRoleOf, displayNameKey, effectiveRole, validDisplayName, recoveryShareCount, groupAdmits, inviteAccountDigest, inviteIdOf, isProposable, proposalEndorsements, proposalIdOf, quorumApproverAccounts, signInviteRedeem, type DelegableRole, type DelegationGrant, type DelegationViewChanges, type QuorumConfig, type ProposalRegister, type GroupPolicy, type BranchPolicy, type AdmissionMode, type ApprovalScope, type AuthorityAssertion, type AuthorityRole, type InviteRegister, type JoinAttestation, type JoinRequest, type ReleaseFile, type ReleaseRegister } from './datalog-authority.js'
+import { DEFAULT_DERIVATION_DECIDERS, DEFAULT_HISTORY_RETENTION, MAX_WITHDRAW_FACTS, derivationDecidersOf, historyRetentionOf, type DerivationDecidersInput, type DerivationDecidersRegister, type GuestWritesRegister, type HistoryRetention, defaultJoinRoleOf, displayNameKey, effectiveRole, validDisplayName, recoveryShareCount, groupAdmits, inviteAccountDigest, inviteIdOf, isProposable, proposalEndorsements, proposalIdOf, quorumApproverAccounts, signInviteRedeem, type DelegableRole, type DelegationGrant, type DelegationViewChanges, type QuorumConfig, type ProposalRegister, type GroupPolicy, type BranchPolicy, type AdmissionMode, type ApprovalScope, type AuthorityAssertion, type AuthorityRole, type InviteRegister, type JoinAttestation, type JoinRequest, type ReleaseFile, type ReleaseRegister } from './datalog-authority.js'
 import { createSessionEffects, type LogSessionEffects } from './effect-release.js'
 import { openLogSqlBranch, type LogSqlBranch } from './log-sql-branch.js'
 import {
@@ -1578,6 +1578,24 @@ export class LogApplicationSession {
    */
   async setGuestWrites(guestWrites: GuestWritesRegister | null): Promise<void> {
     await this.#authority([{ relation: 'guest_writes', guestWrites }])
+  }
+
+  /**
+   * Who may decide derivations on this log (`derivation_deciders`). Defaults to `writer`+ roles
+   * only with all guests excluded (`{ roles: ['writer'], guests: 'none' }`).
+   */
+  derivationDeciders(): DerivationDecidersRegister {
+    const regs = this.session.authority?.latest().registers
+    return regs !== undefined ? derivationDecidersOf(regs) : DEFAULT_DERIVATION_DECIDERS
+  }
+
+  /**
+   * Configure who may decide derivations on this log (needs `admin`): roles (with hierarchy),
+   * optional explicit `accounts` / `principals`, and optional `guests` (`'none'`, `'signed-in'`,
+   * or `'anyone'` for free-for-all public demos). `null` resets to default (`writer`+ roles only).
+   */
+  async setDerivationDeciders(derivationDeciders: DerivationDecidersInput | null): Promise<void> {
+    await this.#authority([{ relation: 'derivation_deciders', derivationDeciders }])
   }
 
   /**

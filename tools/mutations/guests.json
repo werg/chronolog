@@ -62,5 +62,29 @@
     "replace": "if ((w.counts.get(who) ?? 0) > max) {",
     "suite": "packages/verify/src/guest-write-budget.test.ts",
     "test": "direct: all guests share the log's budget across facts and content; replays, empty batches and members do not count"
+  },
+  {
+    "id": "guests-decider-bypass-ban",
+    "source": "packages/peer-session/src/datalog-authority.ts",
+    "find": "const key = signerHex.toLowerCase()\n  if (regs.banned?.has(key)) return false",
+    "replace": "const key = signerHex.toLowerCase()\n  if (false && regs.banned?.has(key)) return false",
+    "suite": "packages/verify/src/derivation-deciders.test.ts",
+    "test": "blocks unauthorized guest claims at ingress and on claims-only replicas, while honoring role tightening and bans"
+  },
+  {
+    "id": "guests-decider-ignore-policy",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "claims: drvHash => claims.claims(drvHash).filter(c => this.#claimAllowed(c)),",
+    "replace": "claims: drvHash => claims.claims(drvHash),",
+    "suite": "packages/verify/src/derivation-deciders.test.ts",
+    "test": "blocks unauthorized guest claims at ingress and on claims-only replicas, while honoring role tightening and bans"
+  },
+  {
+    "id": "guests-decider-ingress-unfiltered",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "if (claimIntentIds.length > 0 && !canDecideDerivation(genesis, log.authority, bytesToHex(fact.author), { fact, timeMs: this.#tick(log) })) {",
+    "replace": "if (false && claimIntentIds.length > 0 && !canDecideDerivation(genesis, log.authority, bytesToHex(fact.author), { fact, timeMs: this.#tick(log) })) {",
+    "suite": "packages/verify/src/derivation-deciders.test.ts",
+    "test": "blocks unauthorized guest claims at ingress and on claims-only replicas, while honoring role tightening and bans"
   }
 ]

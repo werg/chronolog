@@ -1,0 +1,295 @@
+/**
+ * Layer 3 verification for per-log `derivation_deciders` authority controls:
+ * - Default policy (`writer+` roles only, guests excluded) blocks guest claims at ingress
+ *   and prevents claims-only replicas (even with `trustedSigners: '*'`) from settling on
+ *   unauthorized claims.
+ * - Role tightening (`admin`), explicit `accounts` / `principals`, bans, and claim withdrawals
+ *   are enforced identically on live sessions and cold-reopened / checkpoint-restored replicas.
+ * - Opting in for public demos (`guest_writes: 'anyone'` + `derivation_deciders.guests: 'anyone'`)
+ *   lets anonymous guests self-attest and lets claims-only readers converge without executing code.
+ */
+import { describe, expect, it, type TestContext } from 'vitest'
+import { buildClaimPart } from '@chronolog/derivations'
+import { signFact } from '@chronolog/kernel'
+import {
+  WASI_PROCESS_DESCRIPTOR_FORMAT, WASI_PROCESS_PROFILE, putWasiProcessDescriptor,
+} from '@chronolog/materializer'
+import { MemoryBytesStore, casRef, putBlobDag, putPackageDag } from '@chronolog/records'
+import { LogApplicationSession } from '@chronolog/peer-session'
+import {
+  admitPrincipal,
+  canDecideDerivation,
+  createLog,
+  createLogIdentity,
+  LogService,
+} from '@chronolog/peer-session/log-service'
+import { buildInvocationWasiProcWasm } from '../../materializer/src/wasi-process-test-fixture.js'
+
+const REDUCER = `
+import { derive } from 'chronolog:derive';
+import { put, get } from 'chronolog:cas';
+export default {
+  reduce(state, tx, ctx) {
+    const stdin = 'cas:sha256-' + put(tx.payload.stdin);
+    const result = derive({ fn: ctx.config.derive.descriptors[0], inputs: {
+      inputs: { stdin }, params: { args: ['echo'], env: {}, intentId: tx.opId, authorTimestampMs: tx.authorTimestampMs, pageRoots: [] },
+    }, context: null });
+    if (result.rejected) return { ok: false, code: result.rejected };
+    const node = JSON.parse(get(result.stdoutRef));
+    let text = '';
+    for (let i = 0; i < node.bytesHex.length; i += 2) text += String.fromCharCode(parseInt(node.bytesHex.slice(i, i + 2), 16));
+    return { ok: true, state: { count: (state?.count ?? 0) + 1, text } };
+  },
+  query(state) { return state; },
+};
+`
+
+async function setup(context: TestContext) {
+  const issuer = createLogIdentity()
+  const host = new LogService({ identity: issuer, store: new MemoryBytesStore() })
+  const owner = createLogIdentity({ accountId: 'owner' })
+  const genesis = await createLog(host, {
+    creator: owner,
+    trustedIssuers: [issuer.publicKeyHex],
+    domains: [
+      { domain: 'os', label: 'public', isDefaultDomain: true, topics: ['process'], order: 'arrival' },
+    ],
+  })
+  const app = await LogApplicationSession.open({
+    genesis,
+    identity: owner,
+    host,
+    store: new MemoryBytesStore(),
+    syncIntervalMs: 0,
+    derive: { policy: { mode: 'execute' }, attest: true },
+  })
+  context.onTestFinished(() => app.close())
+  await app.sync()
+  const wasm = await putBlobDag(app.cas, buildInvocationWasiProcWasm(), 'public')
+  const descriptor = await putWasiProcessDescriptor(app.cas, {
+    format: WASI_PROCESS_DESCRIPTOR_FORMAT,
+    profile: WASI_PROCESS_PROFILE,
+    program: casRef(wasm.hash),
+    maxMemoryBytes: 1024 * 1024,
+    maxFuel: 1_000_000,
+  })
+  const module = await putPackageDag(app.cas, {
+    name: 'verify/derivation-deciders-reducer',
+    version: '1.0.0',
+    runtime: 'esm-quickjs',
+    files: { 'index.mjs': REDUCER },
+    exports: { '.': 'index.mjs' },
+    builtins: ['chronolog:derive', 'chronolog:cas'],
+  }, 'public')
+  expect((await app.session.bindTopic({
+    domain: 'os',
+    topic: 'process',
+    module: module.ref,
+    imports: {},
+    config: { derive: { descriptors: [descriptor] } },
+  })).ok).toBe(true)
+  await app.sync()
+  return { app, genesis, host, issuer, owner, descriptor, programHash: wasm.hash }
+}
+
+async function openClaimsReader(
+  context: TestContext,
+  fixture: Awaited<ReturnType<typeof setup>>,
+  store: MemoryBytesStore = new MemoryBytesStore(),
+) {
+  const reader = await LogApplicationSession.open({
+    genesis: fixture.genesis,
+    identity: createLogIdentity(),
+    host: fixture.host,
+    store,
+    syncIntervalMs: 0,
+    prefetch: false,
+    derive: { policy: { mode: 'claims-only', trustedSigners: '*', threshold: 1 } },
+  })
+  context.onTestFinished(() => reader.close())
+  await reader.session.fetchContent([fixture.descriptor.slice('cas:sha256-'.length)], undefined, { links: false })
+  await reader.sync()
+  return reader
+}
+
+describe('derivation_deciders end-to-end verification', () => {
+  it('blocks unauthorized guest claims at ingress and on claims-only replicas, while honoring role tightening and bans', async context => {
+    const fixture = await setup(context)
+    const { app, genesis, host, owner } = fixture
+    const writer = createLogIdentity({ accountId: 'acct:writer' })
+    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.publicKeyHex, role: 'writer', accountId: 'acct:writer' })
+    await app.setGuestWrites({ who: 'anyone', topics: null })
+    await app.sync()
+
+    // 1. Default policy rejects anonymous guest claims at ingress AND never settles on claims-only readers.
+    const anon = createLogIdentity()
+    const anonApp = await LogApplicationSession.open({
+      genesis,
+      identity: anon,
+      host,
+      store: new MemoryBytesStore(),
+      syncIntervalMs: 0,
+      derive: { policy: { mode: 'execute' }, attest: true },
+    })
+    context.onTestFinished(() => anonApp.close())
+    await anonApp.sync()
+    const anonOp = await anonApp.submit({
+      operationId: 'verify-anon-1',
+      updates: [{ topic: 'process', command: 'run', input: { stdin: 'from-anon' } }],
+      attest: true,
+    })
+    await anonApp.sync()
+    expect((await anonOp.finalized()).outcome).toBe('accepted')
+
+    const forged = signFact({
+      v: 1,
+      author: anon.publicKey,
+      authorTime: Date.now(),
+      target: { kind: 'log', logId: genesis.logId },
+      label: 'public',
+      parts: [
+        { kind: 'command', topic: 'process', command: 'run', input: { stdin: 'forged-claim' } },
+        buildClaimPart({
+          kind: 'execution',
+          derivationHash: '1'.repeat(64),
+          outputRoot: casRef(fixture.programHash),
+          runtime: 'wasi-proc-v2',
+          intentId: '2'.repeat(64),
+          context: { reads: casRef(fixture.programHash) },
+        }),
+      ],
+      nonce: globalThis.crypto.getRandomValues(new Uint8Array(12)),
+    }, anon.signingSeed)
+    expect(await host.submitEntry(genesis.logId, { domain: 'os', publicFact: forged })).toMatchObject({ ok: false, code: 'UNAUTHORIZED' })
+
+    const reader = await openClaimsReader(context, fixture)
+    expect(reader.session.interruptedFolds.get('os')?.message).toContain('DERIVATION_AWAITING_ATTESTATION')
+
+    // 2. Writer attests under default policy (writer+): claims-only reader converges without executing Wasm.
+    const writerApp = await LogApplicationSession.open({
+      genesis,
+      identity: writer,
+      host,
+      store: new MemoryBytesStore(),
+      syncIntervalMs: 0,
+      derive: { policy: { mode: 'execute' }, attest: true },
+    })
+    context.onTestFinished(() => writerApp.close())
+    await writerApp.sync()
+    await writerApp.session.publishAttestations()
+    await writerApp.sync()
+    await reader.sync()
+    expect(reader.session.interruptedFolds.size).toBe(0)
+    expect(await reader.query('process', null)).toEqual({ count: 1, text: 'echo\0from-anon' })
+    expect(await reader.cas.get(fixture.programHash, 'public')).toBeNull()
+
+    // 3. Tighten policy to admin-only: writer's next claim is ignored on claims-only replicas even if manually submitted!
+    await app.setDerivationDeciders({ roles: ['admin'], guests: 'none' })
+    await app.sync()
+    const wOp = await writerApp.submit({
+      operationId: 'verify-writer-2',
+      updates: [{ topic: 'process', command: 'run', input: { stdin: 'from-writer' } }],
+      attest: true,
+    })
+    await writerApp.sync()
+    expect((await wOp.finalized()).outcome).toBe('accepted')
+
+    const coldAfterTighten = await openClaimsReader(context, fixture)
+    expect(coldAfterTighten.session.interruptedFolds.get('os')?.message).toContain('DERIVATION_AWAITING_ATTESTATION')
+
+    // Ban check: explicit principal allowlist is overridden by ban.
+    const bannedWorker = createLogIdentity()
+    await app.setDerivationDeciders({ roles: ['admin'], guests: 'none', principals: [bannedWorker.publicKeyHex] })
+    await app.sync()
+    expect(canDecideDerivation(
+      { logId: genesis.logId, trustedIssuers: [fixture.issuer.publicKeyHex], creatorPublicKeyHex: owner.publicKeyHex, defaultSelfAdmitRole: 'reader' },
+      app.session.authority!.latest().registers.toRecord(),
+      bannedWorker.publicKeyHex,
+    )).toBe(true)
+    await app.ban(bannedWorker.publicKeyHex)
+    await app.sync()
+    expect(canDecideDerivation(
+      { logId: genesis.logId, trustedIssuers: [fixture.issuer.publicKeyHex], creatorPublicKeyHex: owner.publicKeyHex, defaultSelfAdmitRole: 'reader' },
+      app.session.authority!.latest().registers.toRecord(),
+      bannedWorker.publicKeyHex,
+    )).toBe(false)
+  }, 30_000)
+
+  it('preserves derivation_deciders across checkpoints and cold reopen, and supports signed-in account allowlist and public demo opt-in', async context => {
+    const fixture = await setup(context)
+    const { app, genesis, host } = fixture
+
+    // Signed-in guest whose account is explicitly allowlisted can decide even when guests: 'none'.
+    await app.setGuestWrites({ who: 'signed-in', topics: null })
+    await app.setDerivationDeciders({ roles: ['admin'], guests: 'none', accounts: ['acct:ci-bot'] })
+    await app.sync()
+
+    const bot = createLogIdentity()
+    const botApp = await LogApplicationSession.open({
+      genesis,
+      identity: bot,
+      host,
+      store: new MemoryBytesStore(),
+      syncIntervalMs: 0,
+      derive: { policy: { mode: 'execute' }, attest: true },
+    })
+    context.onTestFinished(() => botApp.close())
+    const att = host.issueJoinAttestation(genesis.logId, {
+      deviceHex: bot.publicKeyHex,
+      accountId: 'acct:ci-bot',
+      issuedAtMs: Date.now(),
+    })
+    botApp.writeAsGuest({ accountId: 'acct:ci-bot', attestation: att })
+    await botApp.sync()
+
+    const botOp = await botApp.submit({
+      operationId: 'verify-bot-1',
+      updates: [{ topic: 'process', command: 'run', input: { stdin: 'from-bot' } }],
+      attest: true,
+    })
+    await botApp.sync()
+    expect((await botOp.finalized()).outcome).toBe('accepted')
+
+    const reader1 = await openClaimsReader(context, fixture)
+    expect(reader1.session.interruptedFolds.size).toBe(0)
+    expect(await reader1.query('process', null)).toEqual({ count: 1, text: 'echo\0from-bot' })
+    expect(reader1.derivationDeciders()).toEqual({ roles: ['admin'], guests: 'none', accounts: ['acct:ci-bot'] })
+
+    // Publish checkpoint and verify a cold replica booted from the checkpoint preserves derivation_deciders.
+    await app.sync()
+    expect((await app.publishCheckpoint('os')).length).toBe(1)
+    await app.sync()
+
+    const coldFromCheckpoint = await openClaimsReader(context, fixture)
+    expect(coldFromCheckpoint.derivationDeciders()).toEqual({ roles: ['admin'], guests: 'none', accounts: ['acct:ci-bot'] })
+    expect(await coldFromCheckpoint.query('process', null)).toEqual({ count: 1, text: 'echo\0from-bot' })
+
+    // Switch to public free-for-all demo mode: anonymous guest self-attests and checkpointed reader converges with zero execution.
+    await app.setGuestWrites({ who: 'anyone', topics: null })
+    await app.setDerivationDeciders({ roles: ['writer'], guests: 'anyone' })
+    await app.sync()
+
+    const anonApp = await LogApplicationSession.open({
+      genesis,
+      identity: createLogIdentity(),
+      host,
+      store: new MemoryBytesStore(),
+      syncIntervalMs: 0,
+      derive: { policy: { mode: 'execute' }, attest: true },
+    })
+    context.onTestFinished(() => anonApp.close())
+    await anonApp.sync()
+    const anonOp = await anonApp.submit({
+      operationId: 'verify-public-demo-2',
+      updates: [{ topic: 'process', command: 'run', input: { stdin: 'public-demo' } }],
+      attest: true,
+    })
+    await anonApp.sync()
+    expect((await anonOp.finalized()).outcome).toBe('accepted')
+
+    await coldFromCheckpoint.sync()
+    expect(coldFromCheckpoint.session.interruptedFolds.size).toBe(0)
+    expect(await coldFromCheckpoint.query('process', null)).toEqual({ count: 2, text: 'echo\0public-demo' })
+    expect(await coldFromCheckpoint.cas.get(fixture.programHash, 'public')).toBeNull()
+  }, 30_000)
+})

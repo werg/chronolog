@@ -3,8 +3,12 @@ import { vString } from '@chronolog/datalog'
 import {
   applyAuthorityFact,
   AuthorityRegisters,
+  canDecideDerivation,
   createAuthorityFact,
+  credentialPart,
+  derivationDecidersOf,
   evaluateAuthority,
+  parseDerivationDeciders,
   replayAuthority,
   signJoinAttestation,
 } from './datalog-authority.js'
@@ -1651,5 +1655,95 @@ describe('guardian recovery', () => {
     expect(s.submit(s.owner, [{ relation: 'admit', principalHex: spare[1]!.publicKeyHex, role: 'admin', accountId: 'acct:b' }]).ok).toBe(true)
     expect(s.submit(s.owner, [{ relation: 'quorum', quorum: { threshold: 2, approvers: { roles: ['admin'] } } }]).ok).toBe(true)
     expect(s.submit(s.owner, [{ relation: 'guardians', guardians: await make('admin') }])).toMatchObject({ ok: false, code: 'AUTHORITY_QUORUM_REQUIRED' })
+  })
+})
+
+describe('derivation_deciders authority register', () => {
+  it('defaults to writer+ roles only, validates input, requires admin, and enforces role, guest, principal and ban rules', () => {
+    const s = setup()
+    const writer = createLogIdentity({ accountId: 'acct:writer' })
+    const reader = createLogIdentity({ accountId: 'acct:reader' })
+    const worker = createLogIdentity()
+    const anon = createLogIdentity()
+    expect(s.submit(s.owner, [
+      { relation: 'admit', principalHex: writer.publicKeyHex, role: 'writer', accountId: 'acct:writer' },
+      { relation: 'admit', principalHex: reader.publicKeyHex, role: 'reader', accountId: 'acct:reader' },
+    ]).ok).toBe(true)
+
+    // Default: writer+ only, no guests
+    expect(derivationDecidersOf(s.regs())).toEqual({ roles: ['writer'], guests: 'none' })
+    expect(canDecideDerivation(s.genesis, s.regs(), s.owner.publicKeyHex)).toBe(true)
+    expect(canDecideDerivation(s.genesis, s.regs(), writer.publicKeyHex)).toBe(true)
+    expect(canDecideDerivation(s.genesis, s.regs(), reader.publicKeyHex)).toBe(false)
+    expect(canDecideDerivation(s.genesis, s.regs(), worker.publicKeyHex)).toBe(false)
+    expect(canDecideDerivation(s.genesis, s.regs(), anon.publicKeyHex)).toBe(false)
+
+    // Non-admin cannot change derivation_deciders
+    expect(s.submit(writer, [{ relation: 'derivation_deciders', derivationDeciders: { roles: ['writer'], guests: 'anyone' } }])).toMatchObject({ ok: false, code: 'AUTHORITY_UNAUTHORIZED' })
+
+    // Malformed configs rejected by parser
+    expect(parseDerivationDeciders({ roles: ['not-a-role'] })).toBeNull()
+    expect(parseDerivationDeciders({ guests: 'bogus' })).toBeNull()
+    expect(parseDerivationDeciders({ unknown: true })).toBeNull()
+
+    // Admin restricts to admin+ plus an explicit compute worker principal
+    expect(s.submit(s.owner, [{
+      relation: 'derivation_deciders',
+      derivationDeciders: { roles: ['admin'], guests: 'none', principals: [worker.publicKeyHex.toUpperCase()] },
+    }]).ok).toBe(true)
+    expect(canDecideDerivation(s.genesis, s.regs(), s.owner.publicKeyHex)).toBe(true)
+    expect(canDecideDerivation(s.genesis, s.regs(), writer.publicKeyHex)).toBe(false)
+    expect(canDecideDerivation(s.genesis, s.regs(), worker.publicKeyHex)).toBe(true)
+
+    // Ban overrides explicit principal allowlist
+    expect(s.submit(s.owner, [{ relation: 'ban', subject: worker.publicKeyHex, banned: true }]).ok).toBe(true)
+    expect(canDecideDerivation(s.genesis, s.regs(), worker.publicKeyHex)).toBe(false)
+
+    // Public free-for-all demo requires BOTH guest_writes ('anyone') and derivation_deciders.guests ('anyone')
+    expect(s.submit(s.owner, [{ relation: 'derivation_deciders', derivationDeciders: { roles: ['writer'], guests: 'anyone' } }]).ok).toBe(true)
+    expect(canDecideDerivation(s.genesis, s.regs(), anon.publicKeyHex)).toBe(false)
+    expect(s.submit(s.owner, [{ relation: 'guest_writes', guestWrites: { who: 'anyone', topics: null } }]).ok).toBe(true)
+    expect(canDecideDerivation(s.genesis, s.regs(), anon.publicKeyHex)).toBe(true)
+
+    // Explicit accounts allowlist authorizes a verified signed-in guest even while guests is 'none',
+    // and banning that account overrides both explicit accounts and guests: 'anyone'.
+    const bot = createLogIdentity()
+    const nowMs = 1_700_000_000_000
+    const botBody = {
+      logId: s.genesis.logId,
+      deviceHex: bot.publicKeyHex,
+      accountId: 'acct:bot',
+      issuedAtMs: nowMs - 1_000,
+      expiresAtMs: nowMs + 60_000,
+    }
+    const botSig = signJoinAttestation(s.issuer.signingSeed, botBody)
+    const botFact = {
+      author: bot.publicKey,
+      target: { kind: 'log' as const, logId: s.genesis.logId },
+      parts: [credentialPart(botBody.accountId, {
+        issuerHex: s.issuer.publicKeyHex,
+        issuedAtMs: botBody.issuedAtMs,
+        expiresAtMs: botBody.expiresAtMs,
+        signatureHex: botSig,
+      })],
+    }
+    expect(s.submit(s.owner, [{
+      relation: 'derivation_deciders',
+      derivationDeciders: { roles: ['admin'], guests: 'none', accounts: ['acct:bot'] },
+    }]).ok).toBe(true)
+    expect(canDecideDerivation(s.genesis, s.regs(), bot.publicKeyHex, { fact: botFact, timeMs: nowMs })).toBe(true)
+    expect(canDecideDerivation(s.genesis, s.regs(), anon.publicKeyHex)).toBe(false)
+
+    expect(s.submit(s.owner, [
+      { relation: 'derivation_deciders', derivationDeciders: { roles: ['writer'], guests: 'anyone', accounts: ['acct:bot'] } },
+      { relation: 'ban', subject: 'account:acct:bot', banned: true },
+    ]).ok).toBe(true)
+    expect(canDecideDerivation(s.genesis, s.regs(), bot.publicKeyHex, { fact: botFact, timeMs: nowMs })).toBe(false)
+
+    // Resetting to null restores default writer+ policy
+    expect(s.submit(s.owner, [{ relation: 'derivation_deciders', derivationDeciders: null }]).ok).toBe(true)
+    expect(derivationDecidersOf(s.regs())).toEqual({ roles: ['writer'], guests: 'none' })
+    expect(canDecideDerivation(s.genesis, s.regs(), anon.publicKeyHex)).toBe(false)
+    expect(canDecideDerivation(s.genesis, s.regs(), writer.publicKeyHex)).toBe(true)
   })
 })

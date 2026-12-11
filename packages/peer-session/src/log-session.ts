@@ -134,6 +134,7 @@ import {
   guestStanding,
   guestContentStanding,
   guestLimitsOf,
+  canDecideDerivation,
   historyRetentionOf,
   credentialOf,
   credentialPart,
@@ -3027,6 +3028,9 @@ export class LogService {
       if (part.kind !== 'command') return undefined
       standing = guestStanding(genesis, log.authority, fact, part.topic, this.#tick(log))
       if (standing === undefined) return undefined
+    }
+    if (claimIntentIds.length > 0 && !canDecideDerivation(genesis, log.authority, bytesToHex(fact.author), { fact, timeMs: this.#tick(log) })) {
+      return undefined
     }
     if (standing === undefined && claimIntentIds.length > 0 && claimIntentIds.every((id): id is string => id !== null)) {
       // Deferred execution-claim-only fact from a guest writer (`attest: 'deferred'`):
@@ -6524,14 +6528,37 @@ export class LogSession {
   readonly #knownFacts = new Map<string, Map<string, SignedFact>>() // domain -> factId -> SignedFact
   /** Execution claims in the facts this session knows, by derivation (`chronolog:derive`). */
   #derivationClaims: DerivationClaimIndex | null = null
+  /** Claim-carrying facts indexed by factId so replica claim filtering can verify guest credentials and withdrawals. */
+  readonly #claimFacts = new Map<string, { readonly fact: SignedFact; readonly timeMs: number }>()
   /** Facts seen before the derivation module loaded (`#ensureDerivations` indexes them then). */
   #claimBacklog: SignedFact[] | null = null
   #derivations: DerivationModule | null = null
 
   /** Index a fact's execution claims (kept until the derivation module loads). */
-  #ingestClaims(fact: SignedFact): void {
+  #ingestClaims(fact: SignedFact, timeMs?: number): void {
+    if (fact.parts.some(p => p.kind === 'assertion' && p.relation === 'claim')) {
+      this.#claimFacts.set(computeFactId(fact), { fact, timeMs: timeMs ?? fact.authorTime ?? this.#now() })
+    }
     if (this.#derivationClaims !== null) this.#derivationClaims.ingest(fact)
     else this.#claimBacklog?.push(fact)
+  }
+
+  /** Whether an indexed claim is authorized by the log's per-log `derivation_deciders` policy. */
+  #claimAllowed(claim: { readonly signerHex: string; readonly factId: string }): boolean {
+    if (this.#authorityView === null) return true
+    if (this.#authorityView.withdrawn(claim.factId, Number.MAX_SAFE_INTEGER)) return false
+    const meta = this.#claimFacts.get(claim.factId)
+    return this.#authorityView.canDecideDerivation(
+      claim.signerHex,
+      Number.MAX_SAFE_INTEGER,
+      meta !== undefined ? { fact: meta.fact, timeMs: meta.timeMs } : undefined,
+    )
+  }
+
+  /** Whether this session's signer is permitted by the log's `derivation_deciders` policy to publish execution claims. */
+  #canIAttest(fact: Pick<SignedFact, 'author' | 'parts' | 'target'>, timeMs: number): boolean {
+    if (this.#authorityView === null) return true
+    return this.#authorityView.canDecideDerivation(bytesToHex(this.identity.publicKey), Number.MAX_SAFE_INTEGER, { fact, timeMs })
   }
 
   /** Load `chronolog:derive` (once), and index the claims seen so far. */
@@ -6624,7 +6651,7 @@ export class LogSession {
           policy: derive?.policy ?? { mode: 'execute' },
           ...(derive?.continuationRunners === undefined ? {} : { continuationRunners: derive.continuationRunners }),
           ...(derive?.maxContinuationReplaySteps === undefined ? {} : { maxContinuationReplaySteps: derive.maxContinuationReplaySteps }),
-          claims: drvHash => claims.claims(drvHash),
+          claims: drvHash => claims.claims(drvHash).filter(c => this.#claimAllowed(c)),
           fetchClaimNodes: async hashes => { await this.fetchContent(hashes, undefined, { links: false }) },
           logId: this.logId,
           isDeterministicCode: isDeterministicSandboxCode,
@@ -6754,8 +6781,8 @@ export class LogSession {
       const ids = this.#settledFactIds.get(domain)!
       for (const [factId, fact] of facts) {
         known.set(factId, fact)
-        this.#ingestClaims(fact)
         const st = refolded.has(domain) ? undefined : settled?.get(factId)
+        this.#ingestClaims(fact, st?.statementTimeMs)
         if (st === undefined) continue
         ids.add(factId)
         const cp = this.#checkpointBases.get(domain)
@@ -9103,7 +9130,7 @@ export class LogSession {
     // deriving from JSON.stringify(input) could attest a different run than readers request.
     let fact = decodeSignedFact(encodeSignedFact(signFact(declare(unsigned), this.identity.signingSeed)))
     const { outcomes, factId } = await this.#withDomainLock(domain, async () => {
-      if (options.attest === true) {
+      if (options.attest === true && this.#canIAttest(fact, options.nowMs)) {
         const executions = await this.#attestDerivations(domain, fact, options.nowMs)
         if (executions.size > 0) {
           const intentId = computeIntentId(fact)
@@ -9483,14 +9510,17 @@ export class LogSession {
       const nowMs = this.#now()
       const currentEpoch = spec.label === 'public' ? undefined : (this.getGroupKey(spec.label)?.epoch ?? 1)
       const credential = this.#guestCredentialParts(spec)
+      const allParts = credential.length > 0 ? [...parts, ...credential] : parts
+      const target = { kind: 'log' as const, logId: this.logId }
+      if (!this.#canIAttest({ author: this.identity.publicKey, parts: allParts, target }, nowMs)) continue
       await this.#commitAuthored(domain, {
         v: 1,
         author: this.identity.publicKey,
         authorTime: nowMs,
-        target: { kind: 'log', logId: this.logId },
+        target,
         label: spec.label,
         ...(currentEpoch !== undefined ? { epoch: currentEpoch } : {}),
-        parts: credential.length > 0 ? [...parts, ...credential] : parts,
+        parts: allParts,
         nonce: globalThis.crypto.getRandomValues(new Uint8Array(12)),
       }, { nowMs, attest: false, ...(currentEpoch !== undefined ? { currentEpoch } : {}) })
       queued += parts.length
@@ -9872,7 +9902,7 @@ export class LogSession {
     const factId = computeFactId(fact)
     const isNew = !known.has(factId)
     known.set(factId, fact)
-    this.#ingestClaims(fact)
+    this.#ingestClaims(fact, statement?.time)
     if (isNew) this.#store?.putFact(domain, factId, fact)
     if (statement !== undefined) {
       this.#recordSettledCommand(domain, fact, statement, factId, entry.position)
@@ -10130,11 +10160,12 @@ export class LogSession {
     for (const [domain, facts] of loaded.facts) {
       const known = this.#knownFacts.get(domain)
       if (known === undefined) continue
+      const settled = loaded.settlements.get(domain)
       let added = 0
       for (const [id, f] of facts) {
         if (known.has(id) || !verifySignedFact(f)) continue
         known.set(id, f)
-        this.#ingestClaims(f)
+        this.#ingestClaims(f, settled?.get(id)?.statementTimeMs)
         added += 1
       }
       if (added > 0) {
