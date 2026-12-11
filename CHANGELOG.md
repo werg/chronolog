@@ -6,6 +6,8 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ## Unreleased
 
+- `chronolog_proc.inflate_raw` (and `inflateRawBounded` in `@chronolog/records`) returns the same answer on every host. It used native `node:zlib` on Node and `fflate` on browsers and Workers, and the two disagree on malformed streams: zlib refuses an empty stream and a stored block whose NLEN is not the complement of LEN, fflate inflates them. A `wasi-proc-v3` guest fed such a stream saw `-1` on Node and the data elsewhere, so replicas could compute different outputs for the same derivation. It now always uses `fflate`, refuses an empty stream, and sizes its one output buffer at `min(limit, 1032 x input) + 1` bytes (the fflate path previously grew without bound before checking the limit).
+
 - A reader can set `maxContinuationReplaySteps` to recover a bounded execution tail when the log checkpoint falls between signed commands. Each missing predecessor must reproduce its exact step reference before the next execution. Overlapping requests for the same step share one run on a table.
 
 - `wasm-continuation-v1` lets a public reducer use an explicitly installed implementation pinned to one exact continuation descriptor. Binding grants and local consent are both required. The table reconstructs the complete work and time cut, executes independently even under a trust policy, and admits successor steps only after local execution. Missing adapters and claims-only readers interrupt the fold. The adapter remains responsible for authenticating seeds, validating guest state and enforcing limits. See [pinned Wasm adapters](docs/CONTINUATION_CHAINS.md#pinned-wasm-adapters).
