@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 /**
  * Cross-host determinism gate for Chronolog's on-log verification engines:
- *   1. `chronolog-prop-qjs` over `quickjs-inline`
- *   2. Bounded `tla-ts`, including the ownership-fence model (OwnershipFences)
+ *   1. Passing and refuted `chronolog-prop-qjs` runs over `quickjs-inline`
+ *   2. Bounded TLA+ success, counterexample, budget exhaustion and ownership fences
  *   3. Production application replay, request conflicts and stable command effect identities
  *   4. WASI process derivation with logical time, intent-seeded randomness and page commits
  *   5. Experimental automatic Wasm continuations, with fresh instances and renewable quanta
@@ -11,6 +11,7 @@
  *   8. Verified finite computation prefixes and cold adoption through the derivation table
  *   9. Nested interrupt reservations and callback debt after cold reconstruction
  *  10. Exact-descriptor Wasm continuation execution and independent replay from a public seed
+ *  11. Lean kernel acceptance and missing theorem rejection with a pinned WASI checker
  *
  * Runs the EXACT same verification workload across:
  *   - Two independent Node subprocesses
@@ -95,6 +96,8 @@ import { createWasiProcessRunner, decodeWasiProcessResultNode, evaluateDerivatio
   CONTINUATION_DEFINITION_FORMAT, CONTINUATION_SEED_FORMAT, putMachineDescriptor, putContinuationDefinition, putContinuationSeed } from '@chronolog/materializer';
 import { canonicalJson, DEFAULT_RUNTIME_MANIFEST, operationIdDigest } from '@chronolog/protocol';
 import { createTlaTsDerivationRunner } from './packages/verify/src/tla.ts';
+import { compileInstrumentedWasiModule } from '@chronolog/materializer';
+import { DEFAULT_NANODA_MAX_MEMORY_BYTES, runNanodaKernelWasi } from './packages/verify/src/lean.ts';
 import { buildTestWasiProcWasm } from './packages/materializer/src/wasi-process-test-fixture.ts';
 import { pinnedFixture } from './packages/materializer/src/pinned-continuation-fixture.ts';
 import { runWasmContinuationQuantum } from './packages/materializer/src/wasm-continuation-prototype.ts';
@@ -297,7 +300,25 @@ function sharedWorkProbe() {
   return { result, checkpoints: bytesToHex(sha256Sync(utf8(JSON.stringify(snapshots)))), failures };
 }
 
-export async function runVerifyProbe(wasmModule) {
+async function leanProbe(leanExportBytes, wasmBytes) {
+  // Node loads the bundled module. Chromium supplies instrumented code plus
+  // the original bytes so both paths verify its digest and use the same CAS ref.
+  const kernel = wasmBytes ? {
+    wasmBytes, precompiledKernel: await compileInstrumentedWasiModule(wasmBytes, { maxMemoryBytes: DEFAULT_NANODA_MAX_MEMORY_BYTES }),
+  } : {};
+  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() });
+  const check = requiredTheorems => runNanodaKernelWasi({ cas, leanExportBytes, requiredTheorems, ...kernel });
+  const theorem = 'Chronolog.Verified.ledger.noOverdraft';
+  const absent = 'Chronolog.Verified.ledger.zzMissing';
+  const valid = await check([theorem]);
+  const missing = await check([theorem, absent]);
+  if (!valid.verdict.ok || valid.verdict.checkedTheorems.join(',') !== theorem ||
+      missing.verdict.ok || missing.verdict.reason !== 'missing_required_theorem:' + absent ||
+      missing.verdict.checkedTheorems.join(',') !== theorem) throw new Error('lean_verification_failed');
+  return { valid: valid.outputRef, validDrv: valid.drvRef, missing: missing.outputRef, missingDrv: missing.drvRef };
+}
+
+export async function runVerifyProbe(wasmModule, leanExportBytes, nanodaBytes) {
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() });
   const pkg = await putPackageDag(cas, {
     name: 'det-probe',
@@ -308,25 +329,44 @@ export async function runVerifyProbe(wasmModule) {
   const sandbox = new QuickJsSandbox(wasmModule ? { wasmModule } : undefined);
   try {
     const qjs = await verifyReducerPackage({ cas, sandbox, targetRef: pkg.ref, seeds: [1, 2], runsPerSeed: 4, maxSteps: 4 });
-    const tree = await putTreeDag(cas, {
-      'M.tla': '---- MODULE M ----\\nEXTENDS Naturals\\nVARIABLE x\\nInit == x = 0\\nNext == x < 4 /\\\\ x\\' = x + 1\\nSafe == x <= 4\\n====\\n',
-      'M.cfg': 'INIT Init\\nNEXT Next\\nINVARIANT Safe\\nCHECK_DEADLOCK FALSE\\n',
+    const unstable = await putPackageDag(cas, {
+      name: 'unstable', exports: { '.': 'index.js' }, builtins: [],
+      files: { 'index.js': utf8('const r = { ok: true, state: 0 }; export default { reduce() { ++r.state; return r; } };') },
     });
-    const drv = await putDerivationNode(cas, {
-      format: 'chronolog-drv/v2',
-      profile: 'wasi-cas-v1',
-      fn: PINNED_TLA_REF,
-      inputs: [{ name: 'spec', ref: tree.ref }],
-      params: { mode: 'check', mainModule: 'M.tla', configFile: 'M.cfg', maxStates: 64, maxDepth: 16, obligations: ['Safe'] },
-      limits: { maxMemoryBytes: 64 * 1024 * 1024, maxFuel: 1000000 },
-      verifiable: true,
-    });
-    const tla = await evaluateDerivation({
-      drvRefOrHash: drv.ref,
-      cas,
-      sandbox,
-      wasiRunners: { [PINNED_TLA_REF]: createTlaTsDerivationRunner({ engineRef: PINNED_TLA_REF }) },
-    });
+    const refutation = await verifyReducerPackage({ cas, sandbox, targetRef: unstable.ref, seeds: [1], runsPerSeed: 1, maxSteps: 1 });
+    if (refutation.result.verdict !== 'refuted' || !refutation.result.counterexampleRef ||
+        refutation.result.reason !== 'nondeterministic_reduce') throw new Error('property_refutation_missing');
+    const model = async (bound, maxStates, expected) => {
+      const tree = await putTreeDag(cas, {
+        'M.tla': '---- MODULE M ----\\nEXTENDS Naturals\\nVARIABLE x\\nInit == x = 0\\nNext == x < 4 /\\\\ x\\' = x + 1\\nSafe == x <= ' + bound + '\\n====\\n',
+        'M.cfg': 'INIT Init\\nNEXT Next\\nINVARIANT Safe\\nCHECK_DEADLOCK FALSE\\n',
+      });
+      const drv = await putDerivationNode(cas, {
+        format: 'chronolog-drv/v2',
+        profile: 'wasi-cas-v1',
+        fn: PINNED_TLA_REF,
+        inputs: [{ name: 'spec', ref: tree.ref }],
+        params: { mode: 'check', mainModule: 'M.tla', configFile: 'M.cfg', maxStates, maxDepth: 16, obligations: ['Safe'] },
+        limits: { maxMemoryBytes: 64 * 1024 * 1024, maxFuel: 1000000 },
+        verifiable: true,
+      });
+      const tla = await evaluateDerivation({
+        drvRefOrHash: drv.ref,
+        cas,
+        sandbox,
+        wasiRunners: { [PINNED_TLA_REF]: createTlaTsDerivationRunner({ engineRef: PINNED_TLA_REF }) },
+      });
+      const result = decodeVerifyResultNode((await cas.get(tla.outputHash, 'public')).bytes);
+      if (result.verdict !== expected || (result.counterexampleRef !== null) !== (expected === 'refuted')) {
+        throw new Error('incorrect_model_verdict:' + expected);
+      }
+      return { drv: tla.drvRef, output: tla.outputRef, counterexample: result.counterexampleRef };
+    };
+    const modelResults = [
+      await model(4, 64, 'proved'),
+      await model(3, 64, 'refuted'),
+      await model(4, 2, 'inconclusive'),
+    ];
     const fencesTree = await putTreeDag(cas, {
       'OwnershipFences.tla': FENCES_SPEC, 'OwnershipFences.cfg': FENCES_CONFIG,
     });
@@ -341,10 +381,8 @@ export async function runVerifyProbe(wasmModule) {
       wasiRunners: { [PINNED_TLA_REF]: createTlaTsDerivationRunner({ engineRef: PINNED_TLA_REF }) },
     });
     if (qjs.result.verdict !== 'passed-bounded') throw new Error('property_verification_failed');
-    for (const result of [tla, fences]) {
-      const node = await cas.get(result.outputHash, 'public');
-      if (!node || decodeVerifyResultNode(node.bytes).verdict !== 'proved') throw new Error('model_verification_failed');
-    }
+    const fenceNode = await cas.get(fences.outputHash, 'public');
+    if (!fenceNode || decodeVerifyResultNode(fenceNode.bytes).verdict !== 'proved') throw new Error('model_verification_failed');
     const processCode = await putBlobDag(cas, buildTestWasiProcWasm());
     const processFiles = await putTreeDag(cas, Object.fromEntries([['__proto__', 'ordinary file'], ['data/input.txt', 'process input']]));
     const processDrv = await putDerivationNode(cas, {
@@ -377,9 +415,11 @@ export async function runVerifyProbe(wasmModule) {
       outcomes: computed.outcomes.map(outcome => ({ outcome: outcome.outcome, events: outcome.events.map(event => event.id) })) };
     kernel.dispose();
     const continuation = await continuationProbe();
-    return { qjsDrv: qjs.drvRef, qjsOut: qjs.outputRef, tlaDrv: tla.drvRef, tlaOut: tla.outputRef,
+    return { qjsDrv: qjs.drvRef, qjsOut: qjs.outputRef, modelResults,
+      refutedOutput: refutation.outputRef, counterexample: refutation.result.counterexampleRef,
       fencesDrv: fences.drvRef, fencesOut: fences.outputRef,
       processDrv: processResult.drvRef, processOut: processResult.outputRef, application, continuation,
+      lean: await leanProbe(leanExportBytes, nanodaBytes),
       native: nativeProbe(), sharedWork: sharedWorkProbe(), interruptWork: interruptWorkProbe(),
       finitePrefix: await finitePrefixProbe(wasmModule), pinnedAdapter: await pinnedAdapterProbe() };
 
@@ -390,7 +430,8 @@ export async function runVerifyProbe(wasmModule) {
 `
 
 const NODE_ENTRY = `${PROBE_FN}
-runVerifyProbe().then(r => console.log(JSON.stringify(r))).catch(err => { console.error(err); process.exit(1); });
+import { readFileSync } from 'node:fs';
+runVerifyProbe(undefined, readFileSync('specs/lean/ledger-v1.export')).then(r => console.log(JSON.stringify(r))).catch(err => { console.error(err); process.exit(1); });
 `
 
 function runNodeOnce() {
@@ -427,7 +468,10 @@ async function runChromium() {
       contents: `${PROBE_FN}
 const res = await fetch('/quickjs.wasm');
 const mod = await WebAssembly.compile(await res.arrayBuffer());
-globalThis.__verifyResult = runVerifyProbe(mod).then(r => JSON.stringify(r), e => 'ERR ' + String(e));
+const loadBytes = async path => new Uint8Array(await (await fetch(path)).arrayBuffer());
+globalThis.__verifyResult = Promise.all([loadBytes('/ledger-v1.export'), loadBytes('/nanoda.wasm')])
+  .then(([proof, kernel]) => runVerifyProbe(mod, proof, kernel))
+  .then(r => JSON.stringify(r), e => 'ERR ' + String(e));
 `,
       resolveDir: root,
       loader: 'ts',
@@ -464,6 +508,8 @@ globalThis.__verifyResult = runVerifyProbe(mod).then(r => JSON.stringify(r), e =
       const url = route.request().url()
       if (url.endsWith('/probe.js')) return route.fulfill({ body: browserCode, contentType: 'text/javascript' })
       if (url.endsWith('/quickjs.wasm')) return route.fulfill({ body: wasm, contentType: 'application/wasm' })
+      if (url.endsWith('/ledger-v1.export')) return route.fulfill({ path: join(root, 'specs/lean/ledger-v1.export') })
+      if (url.endsWith('/nanoda.wasm')) return route.fulfill({ path: join(root, 'packages/verify/wasm/nanoda-lean4.wasm') })
       return route.fulfill({ body: '<!doctype html><script type="module" src="/probe.js"></script>', contentType: 'text/html' })
     })
     await page.goto('https://chronolog-verify.test/')
