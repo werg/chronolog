@@ -11,7 +11,7 @@ test('the checked-in inventory contains every group and only unique, applicable 
     assert.throws(() => inventory(dir), /Missing mutation group/u)
     cpSync(join(import.meta.dirname, 'mutations'), dir, { recursive: true })
     const cases = inventory(dir)
-    assert.ok(cases.length >= 26)
+    assert.ok(cases.length >= 36)
     const path = join(dir, 'reducer.json')
     const entries = JSON.parse(readFileSync(path, 'utf8'))
     writeFileSync(path, JSON.stringify([...entries, { ...entries[0], id: 'reducer-duplicate' }]))
