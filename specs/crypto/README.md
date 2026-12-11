@@ -1,6 +1,6 @@
 # Symbolic cryptographic verification
 
-Run all six models with the native checkers:
+Run the full suite with the pinned native checkers.
 
 ```sh
 pnpm verify:crypto --require-tools
@@ -9,9 +9,11 @@ pnpm verify:crypto --require-tools
 The command requires every tool by default. A missing executable, timeout,
 nonzero exit, failed Tamarin wellformedness check, falsified lemma, inconclusive
 query or missing proof result fails the run. Both checkers can exit successfully
-after finding an attack, so the runner checks their actual results. Tamarin runs
-with `--quit-on-warning`. ProVerif's search warnings are not verdicts: the final
-`RESULT` must prove the query or equivalence true.
+after a refutation, so the runner checks their actual results. Tamarin runs
+with `--quit-on-warning`. Every declared lemma must have one verified result
+with the matching name and quantifier. For ProVerif the runner matches each
+final `RESULT` to its query or equivalence, even in a file with several queries.
+Partial, duplicate or unrelated results fail the run.
 
 `pnpm verify:crypto --allow-missing-tools` is an explicit partial diagnostic. It
 prints `INCOMPLETE` if any tool is missing and is unsuitable for a verification
@@ -23,8 +25,8 @@ warnings on stdout and stderr, checker failure and absent tools.
 ## Pinned tool installation
 
 The Linux x86-64 installer requires `curl`, `tar`, `unzip`, `make` and a C
-compiler. It downloads official archives and verifies their SHA-256 digests
-before extracting or building them:
+compiler. Run the installer to check the SHA-256 digest of every official
+archive before extracting or building it.
 
 ```sh
 crypto_tools="$(cd .. && pwd)/chronolog-crypto-tools"
@@ -46,10 +48,19 @@ vendored checker binaries. Other platforms may install the same tool versions
 using their upstream instructions, then place `tamarin-prover`, `maude` and
 `proverif` on `PATH`.
 
-## Executed results
+## Coverage
 
-On 2026-12-03, the pinned native tools verified all **nine Tamarin lemmas** and
-all **three ProVerif obligations**. All Tamarin wellformedness checks passed.
+When changing a model, update the per-file obligation counts in
+[`verify-crypto.mjs`](../../tools/verify-crypto.mjs), the native output fixtures in
+[`verify-crypto.test.ts`](../../tools/verify-crypto.test.ts) and this table.
+The runner checks the inventory against every `.spthy` and `.pv` file under
+this directory, even in diagnostic mode. Use one obligation per ProVerif
+`query` declaration, or a `choice` process for observational equivalence.
+Extend the parser and its tests before introducing additional syntax.
+
+The pinned native tools verified all nine Tamarin lemmas and eight ProVerif
+obligations on 2026-12-11. Both negative controls produced the expected
+refutations. The CI log records the results for each revision.
 
 | Model | Verified obligations | Scope |
 | --- | --- | --- |
@@ -59,43 +70,23 @@ all **three ProVerif obligations**. All Tamarin wellformedness checks passed.
 | `anonymous_envelopes.pv` | Observational equivalence | One padded envelope, two possible authors and an honest-but-curious observer without the epoch key; the content the envelope declares in clear is the same in both worlds (it is what the observer learns) |
 | `key_exposure.pv` | Authenticated exposure-event correspondence | Acceptance implies an issued notice with the same scope/recipient or compromise of that epoch key |
 | `mlkem_secrecy.pv` | Epoch-key secrecy under a pure ideal KEM | The recipient secret remains uncompromised |
-| `group_recipient.pv` | Group-box recipient binding & secrecy | Private group row-level boxes stay secret from non-recipients |
-| `opaque_partition_settlement.pv` | Blind-host opaque group-partition settlement secrecy & binding | Blind validators settle `{ kind: 'group', group }` using envelope field-7 group headers and opaque digests without learning plaintext payloads or topic names, while binding accepted digests to the exact scope |
+| `group_recipient.pv` | Epoch and message secrecy | Former member knows the old epoch key plus derived recipient secrets for three other contexts. Each changes one of the scope log, group and epoch fields of `deriveEpochRecipientKeyPair`. |
+| `opaque_partition_settlement.pv` | Payload secrecy, exact settlement correspondence and message origin | A blind validator signs a digest of group and ciphertext. Every accepted pair must match a settlement, even before the recipient attempts decryption. The epoch key stays private. |
 
-Selected native output:
+The four existential decryption witnesses require a trace where the designated
+recipient alone loses its key after the grant or rotation. The removed member can
+still decrypt its old epoch, the newcomer its join epoch, the child its child grant
+and the sibling its TreeKEM epoch. The secrecy proofs require prior compromise
+of an actual holder of the relevant key to explain its disclosure.
 
-```text
-removed_device_can_decrypt_old_epoch (exists-trace): verified (8 steps)
-newcomer_can_decrypt_join_epoch (exists-trace): verified (9 steps)
-post_revocation_forward_secrecy (all-traces): verified (8 steps)
-from_join_backward_secrecy (all-traces): verified (10 steps)
-sole_post_quantum_suite (all-traces): verified (2 steps)
-treekem_epoch_secrecy (all-traces): verified (9 steps)
-recipient_can_decrypt_tree_epoch (exists-trace): verified (8 steps)
-child_member_can_decrypt_child_epoch (exists-trace): verified (9 steps)
-child_grant_never_leaks_parent_content (all-traces): verified (6 steps)
-RESULT Observational equivalence is true.
-RESULT event(Accepted(log_1,group_1,epoch_1,recipient_2)) ==> event(Issued(log_1,group_1,epoch_1,recipient_2)) || event(Compromised(epoch_1)) is true.
-RESULT not attacker(epochkey[]) is true.
-[verify:crypto] COMPLETE: 6 proof files verified; 0 skipped; 0 failed.
-```
+## Negative controls
 
-The four existential decryption witnesses prevent an unusable protocol from
-passing secrecy checks merely because no successful grant or decryption can
-occur. In particular, a removed member can decrypt its old epoch and a newcomer
-can decrypt its own join epoch; the secrecy claims concern the other epochs.
-
-Native negative controls were also executed against temporary mutated copies:
-
-| Deliberate mutation | Observed result |
-| --- | --- |
-| Also disclose the recipient secret in `mlkem_secrecy.pv` | ProVerif: `RESULT not attacker(epochkey[]) is false.` |
-| Add a box for the removed member to `RotateRemove` | Tamarin refutes `post_revocation_forward_secrecy` with an eight-step trace |
-| Seal the parent epoch key to the child-only member in `BranchChildGrant` | Tamarin refutes `child_grant_never_leaks_parent_content` with a seven-step trace |
-
-Those mutation runs are evidence from the recorded review, separate from the
-six positive models executed by the normal gate. The runner tests ensure that
-the corresponding failed verdicts cannot be reported as successful proofs.
+Every native run also checks two temporary copies. One grants the parent epoch
+to a child-only member. Tamarin must refute
+`child_grant_never_leaks_parent_content`. The other omits the settlement digest
+comparison. ProVerif must refute the `DigestAccepted` correspondence while the
+payload secrecy and origin queries remain true. A process error, inconclusive
+answer or unrelated refutation fails the control.
 
 ## Model fidelity and limits
 
@@ -113,8 +104,6 @@ TreeKEM and branch models interpret asymmetric encryption as the sole ML-KEM-768
 suite. The signature models assume ideal ML-DSA authentication and domain
 separation. `mlkem_secrecy.pv` models a single pure recipient KEM, with no
 classical component. It does not prove ML-KEM or ML-DSA computationally secure.
-The recorded earlier native output below predates the pure-KEM cutover; the
-current gate must be rerun before claiming qualification of this revision.
 
 The exposure model permits a legitimate epoch-key holder to issue a notice. It
 does not prove that a box was delivered, that a recipient decrypted it, that a

@@ -3,8 +3,8 @@
    and sign settlement statements over that digest without ever holding the group epoch key.
    Proves:
      1) Plaintext secrecy against blind validators and network attackers.
-     2) Integrity/authenticity: a member opening a settled digest in group G accepts a plaintext
-        only if it was genuinely encrypted for group G (or G's epoch key was compromised). *)
+     2) Members accept only the exact group and ciphertext settled by the validator.
+     3) Opened messages were authored for this group. The epoch key stays private. *)
 
 free net : channel.
 
@@ -25,12 +25,15 @@ free groupId : bitstring.
 free secretPayload : bitstring [private].
 
 event Authored(bitstring, bitstring).
+event Settled(bitstring, bitstring).
+event DigestAccepted(bitstring, bitstring).
 event SettledOpened(bitstring, bitstring).
-event GroupKeyCompromised(bitstring).
 
 query attacker(secretPayload).
+query ct : bitstring;
+  event(DigestAccepted(groupId, ct)) ==> event(Settled(groupId, ct)).
 query m : bitstring;
-  event(SettledOpened(groupId, m)) ==> event(Authored(groupId, m)) || event(GroupKeyCompromised(groupId)).
+  event(SettledOpened(groupId, m)) ==> event(Authored(groupId, m)).
 
 process
   new groupKey : key;
@@ -48,6 +51,7 @@ process
     (* Blind validator settles opaque envelope digest without knowing groupKey *)
     in(net, (g : bitstring, ct : bitstring));
     let d = digest(g, ct) in
+    event Settled(g, ct);
     out(net, (d, sign((g, d), validatorSk)))
   )
   |
@@ -56,6 +60,7 @@ process
     in(net, (ct : bitstring, d : bitstring, sig : bitstring));
     let (=groupId, =d) = checksign(sig, validatorPk) in
     if digest(groupId, ct) = d then
+      event DigestAccepted(groupId, ct);
       let m = aead_dec(ct, groupKey, groupId) in
       event SettledOpened(groupId, m)
   )

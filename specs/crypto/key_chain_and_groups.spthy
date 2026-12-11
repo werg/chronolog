@@ -45,7 +45,7 @@ rule RotateRemove:
     !DevicePub(Admin, pkA), !DevicePub(Removed, pkR),
     Fr(~k1) ]
   --[ Neq(Admin, Removed), EpochKey($G, 'e1', ~k1),
-      RemovedBefore($G, Removed, 'e1'), RevokedEpoch($G, Removed, ~k0, ~k1),
+      RemovedBefore($G, Removed, 'e1'), RevokedEpoch($G, Removed, ~k0, ~k1, Admin),
       ChainLink($G, 'e0', 'e1', c0, commit(~k1)) ]->
   [ !RotatedEpoch($G, $L, 'e1', ~k1, commit(~k1), Admin),
     Out(aenc(<'e1', $G, $L, ~k1>, pkA)),
@@ -58,7 +58,7 @@ rule AdmitFromJoin:
     !DevicePub(New, pkN),
     Fr(~kJoin) ]
   --[ Neq(Admin, New), Neq(Removed, New), EpochKey($G, 'eJoin', ~kJoin),
-      JoinedAt($G, New, 'eJoin', ~k0),
+      JoinedAt($G, New, 'eJoin', ~k0, Admin, Removed),
       NoPrevLink($G, 'eJoin') ]->
   [ !JoinedEpoch($G, $L, 'eJoin', ~kJoin, commit(~kJoin), Admin),
     Out(aenc(<'eJoin', $G, $L, ~kJoin>, pkA)),
@@ -69,23 +69,29 @@ rule AdmitFromJoin:
 restriction distinct_roles:
   "All x y #i. Neq(x,y) @ #i ==> not (x = y)"
 
+/* Each witness must succeed with only the named device compromised. */
 lemma removed_device_can_decrypt_old_epoch: exists-trace
-  "Ex G R old fresh #i #j #k. RevokedEpoch(G, R, old, fresh) @ #i & Compromised(R) @ #j & K(old) @ #k"
+  "Ex G R old fresh A #i #j #k.
+    RevokedEpoch(G, R, old, fresh, A) @ #i & Compromised(R) @ #j & K(old) @ #k
+    & #i < #j & #j < #k & (All D #t. Compromised(D) @ #t ==> D = R)"
 
 lemma newcomer_can_decrypt_join_epoch: exists-trace
-  "Ex G N k old #i #j #c. JoinedAt(G, N, 'eJoin', old) @ #i & EpochKey(G, 'eJoin', k) @ #i & Compromised(N) @ #c & K(k) @ #j"
+  "Ex G N k old A R #i #j #c.
+    JoinedAt(G, N, 'eJoin', old, A, R) @ #i & EpochKey(G, 'eJoin', k) @ #i
+    & Compromised(N) @ #c & K(k) @ #j
+    & #i < #c & #c < #j & (All D #t. Compromised(D) @ #t ==> D = N)"
 
-/* Lemma 1: Post-revocation forward secrecy (compromising removed member does not leak e1 key) */
+/* Only the continuing administrator receives the rotation key. */
 lemma post_revocation_forward_secrecy:
-  "All G k1 R #i #j.
-    EpochKey(G, 'e1', k1) @ #i & RemovedBefore(G, R, 'e1') @ #i & K(k1) @ #j
-    ==> Ex A #c. Compromised(A) @ #c & not (A = R)"
+  "All G k0 k1 A R #i #j.
+    RevokedEpoch(G, R, k0, k1, A) @ #i & K(k1) @ #j
+    ==> Ex #c. Compromised(A) @ #c & #c < #j"
 
-/* Lemma 2: Under history: 'from-join', compromising the newcomer reveals ZERO pre-join keys */
+/* Knowledge of the pre-join key requires earlier compromise of an original holder. */
 lemma from_join_backward_secrecy:
-  "All G k0 N #i #j #m.
-    EpochKey(G, 'e0', k0) @ #i & JoinedAt(G, N, 'eJoin', k0) @ #m & K(k0) @ #j
-    ==> Ex A #c. Compromised(A) @ #c & not (A = N)"
+  "All G k0 N A R #i #j.
+    JoinedAt(G, N, 'eJoin', k0, A, R) @ #i & K(k0) @ #j
+    ==> (Ex #c. Compromised(A) @ #c & #c < #j) | (Ex #c. Compromised(R) @ #c & #c < #j)"
 
 /* Every recorded wrapping identity uses the sole post-quantum suite. */
 lemma sole_post_quantum_suite:
