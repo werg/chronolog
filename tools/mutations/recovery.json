@@ -46,5 +46,13 @@
     "replace": "updates.every(u => !settledScope.topics.has(u.topic))",
     "suite": "packages/materializer/src/partition-policy.test.ts",
     "test": "enforces public-log settled topic-scope write and query isolation and updates across $admission transitions"
+  },
+  {
+    "id": "recovery-drop-suspended-vfs-writes",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "      ...(commands.length > 0 ? { commands } : {}),",
+    "replace": "      ...{},",
+    "suite": "packages/materializer/src/wasi-proc-v3-quantum.test.ts",
+    "test": "flushes at sync during suspension and flushes open dirty descriptors on exit"
   }
 ]

@@ -17,7 +17,14 @@ import {
 import type { createWasiProcessDescriptorRunner } from './wasi-process-derive-runner.js'
 import { DEFAULT_RUNTIME_MANIFEST } from '@chronolog/protocol'
 import type { ReducerInvocationInput, ReducerInvocationResult } from './quickjs-sandbox.js'
+import { wasiDriveRoot } from './wasi-proc-v3-vfs.js'
 import { MissingDependencyError } from './sandbox-errors.js'
+
+function isWasiQuantum(inputs: JsonValue): boolean {
+  if (inputs === null || typeof inputs !== 'object' || !('quantum' in inputs)) return false
+  const quantum = inputs.quantum
+  return quantum != null && typeof quantum === 'object' && !Array.isArray(quantum)
+}
 
 /**
  * Who a replica believes about derivation outputs.
@@ -628,6 +635,11 @@ export class DerivationTable implements DeriveHost {
     if (d.profile === CONTINUATION_PROFILE) return false
     if (d.profile === WASI_PROCESS_PROFILE) return canonicalJson(reads, READ_SET_LIMITS) === canonicalJson({ context: request.context }, READ_SET_LIMITS)
     if (d.profile === WASI_PROC_V3_PROFILE) {
+      if (isWasiQuantum(request.inputs)) {
+        const mounted = wasiDriveRoot(request.context) !== null
+        const recorded = reads !== null && typeof reads === 'object' && 'mountedDrive' in reads ? reads.mountedDrive : undefined
+        if ((recorded ?? false) !== mounted) return false
+      }
       const queryTopic = d.queriesLog === true ? this.#queryTopicFn(view, d.maxFuel) : undefined
       return validateWasiProcV3Reads(this.#options.cas, this.#options.partition ?? 'public', request.context, reads, queryTopic)
     }
@@ -673,7 +685,10 @@ export class DerivationTable implements DeriveHost {
         ...(sb.auditMode !== undefined ? { auditMode: sb.auditMode } : {}),
         drvHash: keys.drvHash,
       })
-      return { output: res.output, reads: res.reads as unknown as JsonValue }
+      const reads = isWasiQuantum(request.inputs) && wasiDriveRoot(request.context) !== null
+        ? { ...res.reads, mountedDrive: true }
+        : res.reads
+      return { output: res.output, reads: reads as unknown as JsonValue }
     }
     if (d.profile === WASI_PROCESS_PROFILE) {
       if (this.#wasiProcessRunner === undefined) {

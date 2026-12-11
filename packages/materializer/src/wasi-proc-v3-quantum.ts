@@ -24,6 +24,10 @@ import {
   type CasPartition,
   type ContentAddressedStore,
 } from '@chronolog/records'
+import {
+  digestStr, getCommittedVfsChildren, getCommittedVfsEntry, openCommittedVfsFile, vfsEntryDigest,
+  wasiDriveRoot, type VfsEntry,
+} from './wasi-proc-v3-vfs.js'
 import { MissingDependencyError } from './sandbox-errors.js'
 import {
   runWasmContinuationQuantum,
@@ -87,6 +91,8 @@ interface StoredOpenFd {
   readonly append: boolean
   readonly dirty: boolean
   readonly dataBase64: string
+  readonly directory?: true
+  readonly detached?: true
 }
 
 export interface ProcTtySpec {
@@ -113,6 +119,8 @@ interface StoredWasiHostState {
   readonly inbox: readonly ProcInboxDelivery[]
   readonly overlayFiles: Readonly<Record<string, string>> // vfs path -> base64
   readonly deletedPaths: readonly string[]
+  readonly overlayDirs?: readonly string[]
+  readonly flushedPaths?: readonly string[]
   readonly openFds?: readonly StoredOpenFd[]
   readonly nextFd?: number
   readonly tty?: ProcTtySpec
@@ -323,6 +331,7 @@ function serializeQuantumReturn(value: number | bigint | readonly (number | bigi
 }
 
 function normVfsPath(raw: string): string | null {
+  if (raw.includes('\0') || raw.includes('\\')) return null
   const segs: string[] = []
   for (const part of raw.split('/')) {
     if (part === '' || part === '.') continue
@@ -332,9 +341,41 @@ function normVfsPath(raw: string): string | null {
   return '/' + segs.join('/')
 }
 
+interface QuantumVfsReads {
+  readonly entries: Record<string, string | null>
+  readonly dirs: Record<string, string>
+  readonly log: readonly []
+  pure: boolean
+}
+
+interface QuantumVfs {
+  readonly cas: ContentAddressedStore
+  readonly partition: CasPartition
+  readonly treeRoot: string | null
+  readonly reads: QuantumVfsReads
+}
+
+interface QuantumFd {
+  readonly kind: 'preopen' | 'dir' | 'file'
+  readonly path: string
+  data: Uint8Array
+  offset: number
+  readonly writable: boolean
+  readonly append: boolean
+  dirty: boolean
+  detached?: boolean
+}
+
+const ERRNO_NOTCAPABLE = 76
+
+function mountPath(sub: string): string {
+  return sub === '/' ? '/mnt' : '/mnt' + sub
+}
+
 /** Build checkpointable WASI preview1 + `chronolog_proc` imports for a resumable WASI continuation. */
 function buildQuantumWasiHost(init: {
   readonly state: StoredWasiHostState
+  readonly vfs: QuantumVfs
   readonly vfsAllow: readonly string[] | undefined
   readonly topicWrites: readonly string[]
   readonly timeMs: number
@@ -349,6 +390,7 @@ function buildQuantumWasiHost(init: {
   readonly writes: TopicWrites
   readonly waitTimeoutMs: () => number | null
   readonly snapshotState: () => StoredWasiHostState
+  readonly flushOpenFiles: () => void
   readonly stagedCommands: () => readonly { readonly command: string; readonly arguments: Readonly<Record<string, JsonValue>> }[]
   readonly stdoutText: () => string
   readonly stdoutDeltaText: () => string
@@ -374,10 +416,51 @@ function buildQuantumWasiHost(init: {
   // effects outside their new scope cannot be reopened, read or applied.
   const allowed = (path: string): boolean => init.vfsAllow === undefined ||
     (normVfsPath(path) === path && init.vfsAllow.some(p => path === p || path.startsWith(p + '/')))
+  const { cas, partition, treeRoot, reads } = init.vfs
+  // An initially empty drive can acquire a tree when the first quantum is applied.
+  const flushedPaths = new Set(init.state.flushedPaths)
   const overlay = new Map<string, Uint8Array>(
-    Object.entries(init.state.overlayFiles).filter(([k]) => allowed('/mnt' + k)).map(([k, v]) => [k, base64ToBytes(v)]),
+    Object.entries(init.state.overlayFiles)
+      .filter(([path]) => allowed(mountPath(path)) && (treeRoot === null || !flushedPaths.has(path)))
+      .map(([path, bytes]) => [path, base64ToBytes(bytes)]),
   )
-  const deleted = new Set<string>(init.state.deletedPaths.filter(p => allowed('/mnt' + p)))
+  const deleted = new Set(treeRoot === null ? init.state.deletedPaths.filter(p => allowed(mountPath(p))) : [])
+  const overlayDirs = new Set(treeRoot === null ? (init.state.overlayDirs ?? []).filter(p => allowed(mountPath(p))) : [])
+  const quantumWritten = new Map<string, Uint8Array>()
+  const quantumDeleted = new Set<string>()
+  const quantumDirs = new Set<string>()
+  const onMissingCas = (hash: string): never => { throw new MissingDependencyError(hash, 'cas') }
+  const committed = new Map<string, VfsEntry | null>()
+  const lookup = (sub: string): VfsEntry | null => {
+    if (treeRoot === null) return sub === '/' ? { kind: 'dir', path: '/', ino: 1 } : null
+    const cached = committed.get(sub)
+    if (cached !== undefined) return cached
+    const entry = getCommittedVfsEntry(cas, treeRoot, sub, partition, onMissingCas)
+    reads.pure = false
+    reads.entries[sub] = vfsEntryDigest(entry)
+    if (committed.size < 4096) committed.set(sub, entry)
+    return entry
+  }
+  const stat = (sub: string): VfsEntry | null => {
+    if (deleted.has(sub)) return null
+    const bytes = overlay.get(sub)
+    if (bytes !== undefined) return { kind: 'file', path: sub, size: bytes.byteLength }
+    if (overlayDirs.has(sub)) return { kind: 'dir', path: sub }
+    return lookup(sub)
+  }
+  const fileType = (kind: VfsEntry['kind']): number => kind === 'dir' ? 3 : kind === 'symlink' ? 7 : 4
+  const writeFilestat = (outPtr: number, entry: VfsEntry): void => {
+    const p = outPtr >>> 0
+    const view = dv()
+    u8().fill(0, p, p + 64)
+    view.setBigUint64(p, 1n, true)
+    view.setBigUint64(p + 8, BigInt(entry.ino ?? 10), true)
+    view.setUint8(p + 16, fileType(entry.kind))
+    view.setBigUint64(p + 24, 1n, true)
+    view.setBigUint64(p + 32, BigInt(entry.size ?? 0), true)
+    const ns = BigInt(entry.updatedAtMs ?? 0) * 1_000_000n
+    for (const offset of [40, 48, 56]) view.setBigUint64(p + offset, ns, true)
+  }
   const writes = Object.fromEntries(Object.entries(init.state.writes ?? {}).filter(([topic]) => init.topicWrites.includes(topic)))
   let writeCount = Object.values(writes).reduce((n, list) => n + list.length, 0)
   // A fuel poll may split await_http and read_last_out across two quanta.
@@ -390,7 +473,7 @@ function buildQuantumWasiHost(init: {
   let latestFrame: JsonValue | null = init.state.frame ?? null
   const tty = init.state.tty
 
-  const fds = new Map<number, { kind: 'preopen' | 'file'; path: string; data: Uint8Array; offset: number; writable: boolean; append: boolean; dirty: boolean }>([
+  const fds = new Map<number, QuantumFd>([
     [3, { kind: 'preopen', path: '/', data: new Uint8Array(0), offset: 0, writable: true, append: false, dirty: false }],
   ])
   let nextFd = 4
@@ -398,13 +481,14 @@ function buildQuantumWasiHost(init: {
     for (const saved of init.state.openFds) {
       if (saved.fd > 3 && allowed(saved.path)) {
         fds.set(saved.fd, {
-          kind: 'file',
+          kind: saved.directory ? 'dir' : 'file',
           path: saved.path,
           data: base64ToBytes(saved.dataBase64),
           offset: saved.offset,
           writable: saved.writable,
           append: saved.append,
           dirty: saved.dirty,
+          ...(saved.detached ? { detached: true } : {}),
         })
         if (saved.fd >= nextFd) nextFd = saved.fd + 1
       }
@@ -433,7 +517,7 @@ function buildQuantumWasiHost(init: {
 
   const resolveRel = (dirFd: number, ptr: number, len: number): string | null => {
     const base = fds.get(dirFd)
-    if (base === undefined) return null
+    if (base === undefined || base.kind === 'file') return null
     const rel = readStr(ptr, len)
     const combined = rel.startsWith('/') ? rel : (base.path === '/' ? `/${rel}` : `${base.path}/${rel}`)
     return normVfsPath(combined)
@@ -443,6 +527,24 @@ function buildQuantumWasiHost(init: {
     if (p === '/mnt') return '/'
     if (p.startsWith('/mnt/')) return p.slice(4)
     return null
+  }
+
+  const flush = (entry: QuantumFd): void => {
+    if (!entry.dirty || entry.detached) return
+    const sub = stripMnt(entry.path)!
+    const bytes = entry.data.slice()
+    overlay.set(sub, bytes)
+    quantumWritten.set(sub, bytes)
+    quantumDeleted.delete(sub)
+    if (treeRoot === null) flushedPaths.add(sub)
+    entry.dirty = false
+  }
+  const syncFd = (fd: number): number => {
+    if (fd >= 0 && fd <= 2) return 0
+    const entry = fds.get(fd)
+    if (entry === undefined) return 8
+    flush(entry)
+    return 0
   }
 
   const wasi: Record<string, (...a: never[]) => unknown> = {
@@ -526,7 +628,7 @@ function buildQuantumWasiHost(init: {
       }
       const entry = fds.get(fd)
       if (entry === undefined) return 8
-      view.setUint8(p, entry.kind === 'preopen' ? 3 : 4)
+      view.setUint8(p, entry.kind === 'file' ? 4 : 3)
       view.setBigUint64(p + 8, 0x1fff_ffffn, true)
       view.setBigUint64(p + 16, 0x1fff_ffffn, true)
       return 0
@@ -599,9 +701,9 @@ function buildQuantumWasiHost(init: {
           entry.offset = end
           entry.dirty = true
           const sub = stripMnt(entry.path)
-          if (sub !== null) {
+          if (sub !== null && !entry.detached) {
             overlay.set(sub, entry.data.slice())
-            deleted.delete(sub)
+            flushedPaths.delete(sub)
           }
         }
         total += len
@@ -610,8 +712,9 @@ function buildQuantumWasiHost(init: {
       return 0
     },
     fd_close: (fd: number) => {
+      const errno = syncFd(fd)
       if (fd > 3) fds.delete(fd)
-      return 0
+      return errno
     },
     fd_seek: (fd: number, delta: bigint, whence: number, outPtr: number) => {
       const entry = fds.get(fd)
@@ -630,56 +733,158 @@ function buildQuantumWasiHost(init: {
       return 0
     },
     fd_filestat_get: (fd: number, outPtr: number) => {
-      const p = outPtr >>> 0
-      const view = dv()
-      u8().fill(0, p, p + 64)
-      if (fd <= 2) {
-        view.setUint8(p + 16, 2)
+      if (fd >= 0 && fd <= 2) {
+        const p = outPtr >>> 0
+        u8().fill(0, p, p + 64)
+        dv().setUint8(p + 16, 2)
         return 0
       }
       const entry = fds.get(fd)
       if (entry === undefined) return 8
-      view.setUint8(p + 16, entry.kind === 'preopen' ? 3 : 4)
-      view.setBigUint64(p + 24, 1n, true)
-      view.setBigUint64(p + 32, BigInt(entry.data.byteLength), true)
+      writeFilestat(outPtr, {
+        kind: entry.kind === 'file' ? 'file' : 'dir',
+        path: entry.path,
+        size: entry.data.byteLength,
+      })
       return 0
     },
     path_open: (dirFd: number, _dirFlags: number, pathPtr: number, pathLen: number, oflags: number, _rb: bigint, _ri: bigint, fdflags: number, outFdPtr: number) => {
       const full = resolveRel(dirFd, pathPtr, pathLen)
       if (full === null) return 28
-      if (!allowed(full)) return 76 // ENOTCAPABLE
+      if (!allowed(full)) return ERRNO_NOTCAPABLE
       const sub = stripMnt(full)
       if (sub === null) return 69
       const creat = (oflags & 1) !== 0
+      const directory = (oflags & 2) !== 0
+      const exclusive = (oflags & 4) !== 0
       const trunc = (oflags & 8) !== 0
       const append = (fdflags & 1) !== 0
-      let data = overlay.get(sub)
-      if (data === undefined) {
-        if (!creat) return 44
-        data = new Uint8Array(0)
+      const existing = stat(sub)
+      if (existing === null && (!creat || directory)) return 44 // ENOENT
+      if (existing !== null && creat && exclusive) return 20 // EEXIST
+      if (existing?.kind === 'symlink') return 32 // ELOOP
+      if (directory && existing?.kind !== 'dir') return 54 // ENOTDIR
+      if (existing?.kind === 'dir' && (creat || trunc)) return 31 // EISDIR
+      const kind = existing?.kind === 'dir' ? 'dir' : 'file'
+      const dirty = existing === null || trunc
+      let data: Uint8Array = new Uint8Array(0)
+      if (dirty) {
         overlay.set(sub, data)
+        flushedPaths.delete(sub)
         deleted.delete(sub)
-      } else if (trunc) {
-        data = new Uint8Array(0)
-        overlay.set(sub, data)
+      } else if (kind === 'file') {
+        const local = overlay.get(sub)
+        const file = local === undefined ? openCommittedVfsFile(cas, existing, partition, onMissingCas) : undefined
+        data = local?.slice() ?? file?.readRange(0, file.byteLength) ?? data
       }
       const fd = nextFd++
-      fds.set(fd, { kind: 'file', path: full, data: data.slice(), offset: 0, writable: true, append, dirty: trunc })
+      fds.set(fd, { kind, path: full, data, offset: 0, writable: kind === 'file', append, dirty })
       dv().setUint32(outFdPtr >>> 0, fd, true)
+      return 0
+    },
+    path_filestat_get: (dirFd: number, _flags: number, pathPtr: number, pathLen: number, outPtr: number) => {
+      const full = resolveRel(dirFd, pathPtr, pathLen)
+      if (full === null) return 28
+      if (!allowed(full)) return ERRNO_NOTCAPABLE
+      const sub = stripMnt(full)
+      if (sub === null) return 69
+      const entry = stat(sub)
+      if (entry === null) return 44
+      writeFilestat(outPtr, entry)
+      return 0
+    },
+    path_create_directory: (dirFd: number, pathPtr: number, pathLen: number) => {
+      const full = resolveRel(dirFd, pathPtr, pathLen)
+      if (full === null) return 28
+      if (!allowed(full)) return ERRNO_NOTCAPABLE
+      const sub = stripMnt(full)
+      if (sub === null) return 69
+      if (stat(sub) !== null) return 20
+      const parent = sub.slice(0, sub.lastIndexOf('/')) || '/'
+      if (allowed(mountPath(parent))) {
+        const entry = stat(parent)
+        if (entry === null) return 44
+        if (entry.kind !== 'dir') return 54
+      }
+      overlayDirs.add(sub)
+      quantumDirs.add(sub)
+      deleted.delete(sub)
       return 0
     },
     path_unlink_file: (dirFd: number, pathPtr: number, pathLen: number) => {
       const full = resolveRel(dirFd, pathPtr, pathLen)
       if (full === null) return 28
-      if (!allowed(full)) return 76
+      if (!allowed(full)) return ERRNO_NOTCAPABLE
       const sub = stripMnt(full)
       if (sub === null) return 69
+      const entry = stat(sub)
+      if (entry === null) return 44
+      if (entry.kind === 'dir') return 31
       overlay.delete(sub)
       deleted.add(sub)
+      quantumWritten.delete(sub)
+      const wasPresent = treeRoot === null ? Object.hasOwn(init.state.overlayFiles, sub) : lookup(sub) !== null
+      if (wasPresent) quantumDeleted.add(sub)
+      flushedPaths.delete(sub)
+      for (const fd of fds.values()) {
+        if (fd.path === full) fd.detached = true
+      }
       return 0
     },
-    fd_sync: () => 0,
-    fd_datasync: () => 0,
+    fd_readdir: (fd: number, bufPtr: number, bufLen: number, cookie: bigint, outUsedPtr: number) => {
+      const entry = fds.get(fd)
+      if (entry === undefined) return 8
+      if (!allowed(entry.path)) return ERRNO_NOTCAPABLE
+      if (entry.kind === 'file') return 54
+      if (cookie < 0n) return 28
+      const sub = stripMnt(entry.path)
+      const items = new Map<string, VfsEntry>()
+      if (sub === null) {
+        items.set('mnt', { kind: 'dir', path: '/', ino: 1 })
+      } else {
+        if (stat(sub)?.kind !== 'dir') return 44
+        const names = new Set<string>()
+        if (treeRoot !== null) {
+          const committedNames = getCommittedVfsChildren(cas, treeRoot, sub, partition, onMissingCas)
+          reads.pure = false
+          reads.dirs[sub] = digestStr(canonicalJson(committedNames))
+          for (const name of committedNames) names.add(name)
+        }
+        const prefix = sub === '/' ? '/' : sub + '/'
+        for (const path of [...overlay.keys(), ...overlayDirs]) {
+          const name = path.slice(prefix.length)
+          if (path.startsWith(prefix) && name && !name.includes('/')) names.add(name)
+        }
+        for (const name of [...names].sort()) {
+          const path = prefix + name
+          if (!allowed(mountPath(path))) continue
+          const child = stat(path)
+          if (child !== null) items.set(name, child)
+        }
+      }
+      const entries = [...items.entries()]
+      let used = 0
+      const cap = bufLen >>> 0
+      for (let i = Number(cookie); i < entries.length && used < cap; i++) {
+        const [name, child] = entries[i]!
+        const bytes = utf8(name)
+        const header = new Uint8Array(24)
+        const view = new DataView(header.buffer)
+        view.setBigUint64(0, BigInt(i + 1), true)
+        view.setBigUint64(8, BigInt(child.ino ?? 10), true)
+        view.setUint32(16, bytes.byteLength, true)
+        view.setUint8(20, fileType(child.kind))
+        for (const part of [header, bytes]) {
+          const take = Math.min(part.byteLength, cap - used)
+          u8().set(part.subarray(0, take), (bufPtr >>> 0) + used)
+          used += take
+        }
+      }
+      dv().setUint32(outUsedPtr >>> 0, used, true)
+      return 0
+    },
+    fd_sync: syncFd,
+    fd_datasync: syncFd,
     sched_yield: () => 0,
     proc_exit: (code: number) => {
       throw new WasmContinuationExitSignal(code | 0)
@@ -787,12 +992,14 @@ function buildQuantumWasiHost(init: {
     writes,
     waitTimeoutMs: () => waitTimeout,
     snapshotState: () => {
+      const dirtyPaths = new Set([...fds.values()].filter(entry => entry.dirty && !entry.detached)
+        .map(entry => stripMnt(entry.path)))
       const overlayFiles: Record<string, string> = {}
       for (const [k, v] of [...overlay.entries()].sort(([a], [b]) => (a < b ? -1 : 1))) {
-        overlayFiles[k] = bytesToBase64(v)
+        if (treeRoot === null || dirtyPaths.has(k)) overlayFiles[k] = bytesToBase64(v)
       }
       const openFds: StoredOpenFd[] = [...fds.entries()]
-        .filter(([fd, entry]) => fd > 3 && entry.kind === 'file')
+        .filter(([fd]) => fd > 3)
         .sort(([a], [b]) => a - b)
         .map(([fd, entry]) => ({
           fd,
@@ -802,6 +1009,8 @@ function buildQuantumWasiHost(init: {
           append: entry.append,
           dirty: entry.dirty,
           dataBase64: bytesToBase64(entry.data),
+          ...(entry.kind === 'dir' ? { directory: true as const } : {}),
+          ...(entry.detached ? { detached: true as const } : {}),
         }))
       return {
         ...(keepResult ? { httpResultBase64: bytesToBase64(lastOut) } : {}),
@@ -816,18 +1025,20 @@ function buildQuantumWasiHost(init: {
         rngCounter,
         inbox: [...inbox],
         overlayFiles,
-        deletedPaths: [...deleted].sort(),
+        deletedPaths: treeRoot === null ? [...deleted].sort() : [],
+        ...(treeRoot === null && flushedPaths.size > 0 ? { flushedPaths: [...flushedPaths].sort() } : {}),
+        ...(treeRoot === null && overlayDirs.size > 0 ? { overlayDirs: [...overlayDirs].sort() } : {}),
         ...(openFds.length > 0 ? { openFds, nextFd } : {}),
         ...(tty !== undefined ? { tty } : {}),
         ...(latestFrame !== null ? { frame: latestFrame } : {}),
       }
     },
+    flushOpenFiles: () => { for (const entry of fds.values()) flush(entry) },
     stagedCommands: () => {
       const cmds: { command: string; arguments: Record<string, JsonValue> }[] = []
-      for (const p of [...deleted].sort()) {
-        if (!overlay.has(p)) cmds.push({ command: 'delete', arguments: { path: p } })
-      }
-      for (const [p, bytes] of [...overlay.entries()].sort(([a], [b]) => (a < b ? -1 : 1))) {
+      for (const p of [...quantumDeleted].sort()) cmds.push({ command: 'delete', arguments: { path: p } })
+      for (const p of [...quantumDirs].sort()) cmds.push({ command: 'mkdir', arguments: { path: p } })
+      for (const [p, bytes] of [...quantumWritten.entries()].sort(([a], [b]) => (a < b ? -1 : 1))) {
         cmds.push({ command: 'writeFile', arguments: { path: p, base64: bytesToBase64(bytes), mode: 0o644 } })
       }
       return cmds
@@ -840,23 +1051,50 @@ function buildQuantumWasiHost(init: {
   }
 }
 
-export async function executeWasiProcV3Quantum(options: {
+interface ExecuteWasiProcV3QuantumOptions {
   readonly cas: ContentAddressedStore
   readonly programRef: string
   readonly descriptorMaxFuel: number
   readonly quantum: Record<string, unknown>
+  readonly context?: JsonValue
   readonly timeMs?: number
   readonly intentId?: string
   readonly partition: CasPartition
-}): Promise<{ readonly output: JsonValue; readonly reads: { readonly entries: Record<string, string | null>; readonly dirs: Record<string, string>; readonly log: readonly []; readonly pure: true } }> {
+}
+
+interface QuantumResult {
+  readonly output: JsonValue
+  readonly reads: QuantumVfsReads
+}
+
+export async function executeWasiProcV3Quantum(options: ExecuteWasiProcV3QuantumOptions): Promise<QuantumResult> {
+  const { cas, partition } = options
+  const treeRoot = wasiDriveRoot(options.context)
+  const release = cas.retainReads()
+  try {
+    for (let attempt = 0; attempt < 256; attempt++) {
+      try {
+        return await runQuantum(options, { cas, partition, treeRoot, reads: { entries: {}, dirs: {}, log: [], pure: true } })
+      } catch (error) {
+        if (!(error instanceof MissingDependencyError) || !await cas.ensureLoaded(error.hash, partition)) throw error
+      }
+    }
+    throw new Error('WASI_PROC_V3_MAX_ATTEMPTS_EXCEEDED')
+  } finally {
+    release()
+  }
+}
+
+async function runQuantum(options: ExecuteWasiProcV3QuantumOptions, vfs: QuantumVfs): Promise<QuantumResult> {
   const { cas, programRef, descriptorMaxFuel, quantum, partition } = options
+  const { reads } = vfs
   const timeMs = options.timeMs ?? 0
   const intentId = options.intentId ?? '0'.repeat(64)
   const program = await readContinuationProgram(cas, programRef, partition)
   const entryName = typeof quantum.entry === 'string' && quantum.entry.length > 0 ? quantum.entry : 'run'
   const entryDef = program.entries.find(e => e.name === entryName)
   if (entryDef === undefined) {
-    return { output: { rejected: 'wasi:unknown_entry' }, reads: { entries: {}, dirs: {}, log: [], pure: true } }
+    return { output: { rejected: 'wasi:unknown_entry' }, reads }
   }
   const fuelPolicy = quantum.fuelPolicy === 'per-transition' ? 'per-transition' : 'lifetime'
   const maxFuel = typeof quantum.maxFuel === 'number' && Number.isSafeInteger(quantum.maxFuel) && quantum.maxFuel > 0
@@ -881,7 +1119,7 @@ export async function executeWasiProcV3Quantum(options: {
     if (ckptNode === null) throw new MissingDependencyError(ckptHash, 'cas')
     const ckpt = JSON.parse(decodeUtf8(ckptNode.bytes)) as Partial<StoredMerkleCheckpoint>
     if (ckpt.format !== WASM_MERKLE_CHECKPOINT_FORMAT || typeof ckpt.memoryRoot !== 'string' || !CAS_REF_RE.test(ckpt.memoryRoot) || typeof ckpt.stackRoot !== 'string' || !CAS_REF_RE.test(ckpt.stackRoot) || !Number.isSafeInteger(ckpt.memoryBytes)) {
-      return { output: { rejected: 'wasi:invalid_checkpoint' }, reads: { entries: {}, dirs: {}, log: [], pure: true } }
+      return { output: { rejected: 'wasi:invalid_checkpoint' }, reads }
     }
     prevMemoryRoot = ckpt.memoryRoot
     prevMemoryBytes = await readMerkleMemory(cas, ckpt.memoryRoot, ckpt.memoryBytes as number, partition)
@@ -950,6 +1188,7 @@ export async function executeWasiProcV3Quantum(options: {
         }
       : baseState.tty
     wasiHost = buildQuantumWasiHost({
+      vfs,
       vfsAllow: quantum.vfsAllow === undefined ? undefined : Array.isArray(quantum.vfsAllow) ? quantum.vfsAllow as string[] : [],
       topicWrites: Array.isArray(quantum.topicWrites) ? quantum.topicWrites as string[] : [],
       state: {
@@ -983,8 +1222,9 @@ export async function executeWasiProcV3Quantum(options: {
       prevCheckpointCbor,
     )
   } catch (err) {
+    if (err instanceof MissingDependencyError) throw err
     const msg = err instanceof Error ? err.message : 'WASM_CONTINUATION_FAILED'
-    return { output: { rejected: `wasi:${msg.toLowerCase()}` }, reads: { entries: {}, dirs: {}, log: [], pure: true } }
+    return { output: { rejected: `wasi:${msg.toLowerCase()}` }, reads }
   }
 
   const { rootRef: memoryRoot, dirtyPages } = await writeDirtyMerkleMemory(cas, prevMemoryRoot, prevMemoryBytes, res.memory, partition)
@@ -1025,8 +1265,10 @@ export async function executeWasiProcV3Quantum(options: {
       ...(wasiHost !== null ? { wasiState: wasiHost.snapshotState() } : {}),
     }
     const ckptHash = await cas.put(utf8(canonicalJson(stored as unknown as JsonValue)), [parseCasRef(memoryRoot), stackHash], partition)
+    const commands = wasiHost?.stagedCommands() ?? []
     const output: WasiProcV3QuantumOutput = {
       status: 'suspended',
+      ...(commands.length > 0 ? { commands } : {}),
       ...(wasiHost?.request() ? { httpRequest: wasiHost.request()! } : {}),
       ...(quantum.inspect === true && wasiHost !== null ? { openFds: wasiHost.openFds() } : {}),
       waitReason: wasiHost !== null ? wasiHost.waitReason() : 'quantum',
@@ -1047,10 +1289,11 @@ export async function executeWasiProcV3Quantum(options: {
     }
     return {
       output: output as unknown as JsonValue,
-      reads: { entries: {}, dirs: {}, log: [], pure: true },
+      reads,
     }
   }
 
+  wasiHost?.flushOpenFiles()
   const exitCode = useWasi && typeof res.value === 'number' ? res.value : 0
   const output: WasiProcV3QuantumOutput = {
     status: 'exited',
@@ -1073,6 +1316,6 @@ export async function executeWasiProcV3Quantum(options: {
   }
   return {
     output: output as unknown as JsonValue,
-    reads: { entries: {}, dirs: {}, log: [], pure: true },
+    reads,
   }
 }

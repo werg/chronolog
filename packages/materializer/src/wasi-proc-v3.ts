@@ -1,7 +1,6 @@
 import { base64ToBytes, bytesToBase64, bytesToHex, concatBytes, decodeUtf8, equalBytes, sha256Sync, utf8 } from '@chronolog/canonical'
 import type { ExecutionProfileId, JetRegistry, UsageVector } from '@chronolog/kernel'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
-import { getProllyEntrySync, rangeProllyEntriesSync } from '@chronolog/prolly'
 import {
   casRef,
   contentResourceHashes,
@@ -9,7 +8,7 @@ import {
   decodeTreeNode,
   deflateRawDeterministic,
   inflateRawBounded,
-  MerklePageFile,
+  type MerklePageFile,
   openBlobDagSync,
   type BlobDagReader,
   parseCasRef,
@@ -18,9 +17,9 @@ import {
   tryParseCasRef,
   type CasPartition,
   type ContentAddressedStore,
-  type MerklePageSize,
 } from '@chronolog/records'
 import { MissingDependencyError } from './sandbox-errors.js'
+import { digestStr, getCommittedVfsChildren, getCommittedVfsEntry, openCommittedVfsFile, vfsEntryDigest, wasiDriveRoot, type VfsEntry } from './wasi-proc-v3-vfs.js'
 import { executeWasiProcV3Quantum } from './wasi-proc-v3-quantum.js'
 import {
   FuelExhaustedError,
@@ -324,19 +323,6 @@ function resolveExecutableWasm(
 
 // --- Demand-paged VFS + /pkg + /tmp overlay ------------------------------------------------------
 
-interface VfsEntry {
-  readonly kind: 'file' | 'dir' | 'symlink'
-  readonly ino?: number
-  readonly path: string
-  readonly mode?: number
-  readonly version?: number
-  readonly size?: number
-  readonly pageRoot?: string
-  readonly pageSize?: number
-  readonly target?: string
-  readonly updatedAtMs?: number
-}
-
 interface OverlayNode {
   kind: 'file' | 'dir' | 'symlink'
   ino: number
@@ -365,34 +351,6 @@ function parentOf(p: string): string {
   if (p === '/') return '/'
   const idx = p.lastIndexOf('/')
   return idx <= 0 ? '/' : p.slice(0, idx)
-}
-
-function digestStr(s: string): string {
-  return bytesToHex(sha256Sync(utf8(s)))
-}
-
-function vfsEntryDigest(e: VfsEntry | null): string | null {
-  if (e === null) return null
-  return digestStr(canonicalJson({
-    kind: e.kind,
-    ino: e.ino ?? 0,
-    version: e.version ?? 1,
-    mode: e.mode ?? (e.kind === 'dir' ? 0o755 : 0o644),
-    size: e.size ?? 0,
-    pageRoot: e.pageRoot ?? null,
-    target: e.target ?? null,
-  }))
-}
-
-function nextPrefixEnd(prefix: Uint8Array): Uint8Array | undefined {
-  const out = prefix.slice()
-  for (let i = out.length - 1; i >= 0; i--) {
-    if (out[i]! < 0xff) {
-      out[i] = out[i]! + 1
-      return out.subarray(0, i + 1)
-    }
-  }
-  return undefined
 }
 
 interface PkgFileIndex {
@@ -460,35 +418,14 @@ class DemandVfs {
     }
     const cached = this.#committed.get(vfsPath)
     if (cached !== undefined) return cached
-    const raw = getProllyEntrySync(this.#cas, this.#treeRoot, utf8(vfsPath), {
-      partition: this.#partition,
-      onMissingCas: this.#onMissing,
-    })
-    const entry = raw === null ? null : (JSON.parse(decodeUtf8(raw)) as VfsEntry)
+    const entry = getCommittedVfsEntry(this.#cas, this.#treeRoot, vfsPath, this.#partition, this.#onMissing)
     if (this.#committed.size < 4096) this.#committed.set(vfsPath, entry)
     return entry
   }
 
   #prollyChildren(vfsDir: string): string[] {
     if (this.#treeRoot === null) return []
-    const prefix = vfsDir === '/' ? '/' : `${vfsDir}/`
-    const prefixBytes = utf8(prefix)
-    const end = nextPrefixEnd(prefixBytes)
-    const rows = rangeProllyEntriesSync(this.#cas, this.#treeRoot, {
-      partition: this.#partition,
-      start: prefixBytes,
-      ...(end !== undefined ? { end } : {}),
-      onMissingCas: this.#onMissing,
-    })
-    const names = new Set<string>()
-    for (const row of rows) {
-      const p = decodeUtf8(row.key)
-      if (p === vfsDir || !p.startsWith(prefix)) continue
-      const rest = p.slice(prefix.length)
-      const slash = rest.indexOf('/')
-      names.add(slash < 0 ? rest : rest.slice(0, slash))
-    }
-    return [...names].sort()
+    return getCommittedVfsChildren(this.#cas, this.#treeRoot, vfsDir, this.#partition, this.#onMissing)
   }
 
   #recordMntRead(vfsPath: string): VfsEntry | null {
@@ -501,17 +438,7 @@ class DemandVfs {
     const path = this.#split(rawPath)
     if (path?.ns !== 'mnt' || this.mntOverlay.has(path.sub) || this.#mntDeletedAnc(path.sub)) return undefined
     const entry = this.#recordMntRead(path.sub)
-    if (entry?.kind !== 'file' || !entry.pageRoot || !entry.size) return undefined
-    const file = new MerklePageFile({
-      dbRoot: parseCasRef(entry.pageRoot),
-      cas: this.#cas,
-      partition: this.#partition === 'any' ? 'public' : this.#partition,
-      allowedReadPartitions: this.#partition === 'any' ? ['public', 'private'] : [this.#partition],
-      ...(entry.pageSize !== undefined ? { pageSize: entry.pageSize as MerklePageSize } : {}),
-      onMissingCas: this.#onMissing,
-    })
-    if (file.byteLength !== entry.size) throw new Error('WASI_PROC_V3_PAGE_FILE_SIZE_MISMATCH')
-    return file
+    return openCommittedVfsFile(this.#cas, entry, this.#partition, this.#onMissing)
   }
 
   #pkgIndex(name: string, rel: string): PkgFileIndex | null {
@@ -804,9 +731,7 @@ export async function validateWasiProcV3Reads(
   const r = reads as unknown as Partial<WasiProcV3Reads>
   if (!isRecord(r.entries) || !isRecord(r.dirs) || !Array.isArray(r.log)) return false
 
-  const drive = isRecord(context) && isRecord(context.drive) ? context.drive : null
-  const treeRootRef = drive !== null && typeof drive.treeRoot === 'string' && CAS_REF_RE.test(drive.treeRoot) ? drive.treeRoot : null
-  const treeRoot = treeRootRef !== null ? parseCasRef(treeRootRef) : null
+  const treeRoot = wasiDriveRoot(context)
 
   const need = Object.entries(r.entries)
   const dirs = Object.entries(r.dirs)
@@ -815,24 +740,12 @@ export async function validateWasiProcV3Reads(
     const checkSync = (): boolean => {
       const onMissing = (h: string): never => { throw new MissingDependencyError(h, 'cas') }
       for (const [vfsPath, expected] of need) {
-        const raw = getProllyEntrySync(cas, treeRoot, utf8(vfsPath), { partition, onMissingCas: onMissing })
-        const entry = raw === null ? null : (JSON.parse(decodeUtf8(raw)) as VfsEntry)
+        const entry = getCommittedVfsEntry(cas, treeRoot, vfsPath, partition, onMissing)
         if (vfsEntryDigest(entry) !== expected) return false
       }
       for (const [vfsDir, expected] of dirs) {
-        const prefix = vfsDir === '/' ? '/' : `${vfsDir}/`
-        const prefixBytes = utf8(prefix)
-        const end = nextPrefixEnd(prefixBytes)
-        const rows = rangeProllyEntriesSync(cas, treeRoot, { partition, start: prefixBytes, ...(end !== undefined ? { end } : {}), onMissingCas: onMissing })
-        const names = new Set<string>()
-        for (const row of rows) {
-          const p = decodeUtf8(row.key)
-          if (p === vfsDir || !p.startsWith(prefix)) continue
-          const rest = p.slice(prefix.length)
-          const slash = rest.indexOf('/')
-          names.add(slash < 0 ? rest : rest.slice(0, slash))
-        }
-        if (digestStr(canonicalJson([...names].sort())) !== expected) return false
+        const names = getCommittedVfsChildren(cas, treeRoot, vfsDir, partition, onMissing)
+        if (digestStr(canonicalJson(names)) !== expected) return false
       }
       return true
     }
@@ -1671,7 +1584,12 @@ function runSingleWasmInstance(
 }
 
 export async function executeWasiProcV3(options: ExecuteWasiProcV3Options): Promise<{ readonly output: JsonValue; readonly reads: WasiProcV3Reads }> {
-  const { cas, descriptor, inputs, context, partition, queryTopic, jetRegistry, auditMode, drvHash } = options
+  const { cas, descriptor, inputs, context, partition, queryTopic, jetRegistry, auditMode } = options
+  const quantumDrive = isRecord(inputs) && isRecord(inputs.quantum) ? wasiDriveRoot(context) : null
+  // Quantum output can depend on whether a drive is mounted even without a committed lookup.
+  const drvHash = quantumDrive !== null && options.drvHash !== undefined
+    ? `${options.drvHash}:${quantumDrive}`
+    : options.drvHash
 
   // Fix 2: global pure-derivation memo hit (context-free!)
   if (drvHash !== undefined && auditMode !== true) {
@@ -1688,6 +1606,7 @@ export async function executeWasiProcV3(options: ExecuteWasiProcV3Options): Prom
       programRef: descriptor.program,
       descriptorMaxFuel: descriptor.maxFuel,
       quantum: inputs.quantum,
+      context,
       ...(typeof inputs.timeMs === 'number' ? { timeMs: inputs.timeMs } : {}),
       ...(typeof inputs.intentId === 'string' ? { intentId: inputs.intentId } : {}),
       partition,
@@ -1719,8 +1638,7 @@ export async function executeWasiProcV3(options: ExecuteWasiProcV3Options): Prom
   const programHash = parseCasRef(descriptor.program)
   const runCanonical = async (instantiate?: WasiProcV3Instantiate): Promise<{ readonly output: JsonValue; readonly reads: WasiProcV3Reads }> => {
     const queryCache = new Map<string, { readonly value?: JsonValue; readonly error?: string }>()
-    const drive = isRecord(context) && isRecord(context.drive) ? context.drive : null
-    const treeRoot = drive !== null && typeof drive.treeRoot === 'string' && CAS_REF_RE.test(drive.treeRoot) ? parseCasRef(drive.treeRoot) : null
+    const treeRoot = wasiDriveRoot(context)
 
     const release = cas.retainReads()
     // Resolve once per invocation, including synchronous restarts after a CAS/query fault.

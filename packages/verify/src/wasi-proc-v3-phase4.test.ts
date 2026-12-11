@@ -567,7 +567,7 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
     const alice = createLogIdentity({ accountId: 'alice' })
     const genesis = await createLog(host, {
       creator: alice,
-      domains: [{ domain: 'os', label: 'public', isDefaultDomain: true, topics: ['procs'], order: 'arrival' }],
+      domains: [{ domain: 'os', label: 'public', isDefaultDomain: true, topics: ['procs', 'vfs'], order: 'arrival' }],
     })
     const app = await LogApplicationSession.open({
       genesis, identity: alice, host, store: new MemoryBytesStore(), syncIntervalMs: 0,
@@ -587,7 +587,14 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
       domain: 'os', topic: 'procs', module: std['chronolog/proc-tree']!, imports: std,
       config: { derive: { descriptors: [desc] } },
     })
+    expect((await app.session.bindTopic({ domain: 'os', topic: 'vfs', module: std['chronolog/vfs']!, imports: std })).ok).toBe(true)
     await app.sync()
+    const initial = await app.submit({ updates: [{ topic: 'vfs', input: {
+      command: 'writeFile', arguments: { path: '/stream.log', text: 'old' },
+    } }] })
+    await app.sync()
+    expect((await initial.finalized()).outcome).toBe('accepted')
+    const readFile = () => app.query('vfs', { query: 'readRange', arguments: { path: '/stream.log', encoding: 'utf8' } })
 
     const s1 = await app.submit({
       attest: true,
@@ -610,6 +617,7 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
     expect((await s1.finalized()).outcome).toBe('accepted')
     const mid = await app.query<{ readonly status: string }>('procs', { query: 'get', arguments: { pid: 'fd-worker' } })
     expect(mid.status).toBe('waiting')
+    expect(await readFile()).toMatchObject({ text: 'old' })
 
     // Resume on next fact: must continue writing to the EXACT open fd=4 at offset 6!
     const s2 = await app.submit({
@@ -617,6 +625,8 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
       updates: [{
         topic: 'procs',
         input: { command: 'deliver', arguments: { pid: 'fd-worker', kind: 'message', data: 'go', step: true } },
+      }, {
+        topic: 'vfs', input: { command: 'applyFrom', arguments: { topic: 'procs' } },
       }],
     })
     await app.sync()
@@ -625,6 +635,7 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
     expect(done.status).toBe('exited')
     expect(done.exitCode).toBe(0)
     expect(done.stdout).toBe('part1:part2')
+    expect(await readFile()).toMatchObject({ text: done.stdout })
   }, 30_000)
 
   it('auto-attaches process-wide default JetRegistry and proxies jetDiagnostics over LogOwnerPort', async context => {

@@ -208,7 +208,7 @@ function receiptData(input, request, tx, ctx) {
   } catch { return null; }
 }
 
-function runOneQuantum(proc, tx, ctx, opts) {
+function runOneQuantum(cur, proc, tx, ctx, opts) {
   const nowMs = Number(tx.authorTimestampMs || 0);
   const requestedFuel = Number.isSafeInteger(opts?.quantumFuel) && opts.quantumFuel > 0
     ? Math.min(opts.quantumFuel, proc.halt.maxFuel)
@@ -218,6 +218,8 @@ function runOneQuantum(proc, tx, ctx, opts) {
   const quantumFuel = budget === undefined ? requestedFuel : Math.min(requestedFuel, budget - Number(proc.fuelUsed));
   if (!(quantumFuel > 0)) return { ok: false, code: 'proc:fuel_budget' };
   const deliveries = proc.inbox.slice();
+  const driveState = typeof ctx.topic === 'function' ? ctx.topic(cur.drive) : undefined;
+  const context = driveState != null ? { drive: driveState } : {};
   const out = derive({
     fn: proc.descriptorRef,
     inputs: {
@@ -236,7 +238,7 @@ function runOneQuantum(proc, tx, ctx, opts) {
       timeMs: nowMs,
       intentId: tx.opId,
     },
-    context: {},
+    context,
   });
   if (!out || out.rejected !== undefined) {
     return { ok: false, code: 'proc:' + String(out?.rejected ?? 'quantum_failed') };
@@ -256,7 +258,19 @@ function runOneQuantum(proc, tx, ctx, opts) {
     stderr: typeof out.stderr === 'string' ? out.stderr : proc.stderr,
     frame: out.frame !== undefined ? out.frame : (proc.frame ?? null),
   };
-  let driveCommands = [];
+  const driveCommands = Array.isArray(out.commands) ? out.commands : [];
+  // Independently check every staged command, including trusted claim results,
+  // before allowing an applyFrom in the same fact.
+  if (capabilities.vfsAllow) {
+    for (const c of driveCommands) {
+      const path = c?.arguments?.path;
+      if (!['writeFile', 'delete', 'mkdir'].includes(c?.command) || typeof path !== 'string' || !path.startsWith('/') ||
+          path.split('/').some(p => p === '.' || p === '..') ||
+          !capabilities.vfsAllow.some(p => '/mnt' + path === p || ('/mnt' + path).startsWith(p + '/'))) {
+        return { ok: false, code: 'proc:path_denied' };
+      }
+    }
+  }
 
   if (out.status === 'suspended') {
     if (proc.halt.mode === 'runToCompletion' || proc.halt.onSuspend === 'abort') {
@@ -298,19 +312,6 @@ function runOneQuantum(proc, tx, ctx, opts) {
   if (next.lifecycle === 'ephemeral') {
     // Ephemeral processes drop checkpoints on exit to stay zero-bloat
     next.checkpointRoot = null;
-  }
-  if (Array.isArray(out.commands)) driveCommands = out.commands;
-  // Independently check every staged command, including trusted claim results,
-  // before allowing an applyFrom in the same fact.
-  if (capabilities.vfsAllow) {
-    for (const c of driveCommands) {
-      const path = c.arguments?.path;
-      if (!['writeFile', 'delete'].includes(c.command) || typeof path !== 'string' || !path.startsWith('/') ||
-          path.split('/').some(p => p === '.' || p === '..') ||
-          !capabilities.vfsAllow.some(p => '/mnt' + path === p || ('/mnt' + path).startsWith(p + '/'))) {
-        return { ok: false, code: 'proc:path_denied' };
-      }
-    }
   }
   if (out.writes && Object.keys(out.writes).some(topic => !capabilities.topicWrites?.includes(topic))) {
     return { ok: false, code: 'proc:topic_denied' };
@@ -422,7 +423,7 @@ export const procTreeComponent = {
       const events = [{ type: 'proc.spawned', payload: { pid, parentPid, lifecycle, haltMode: halt.mode } }];
       const runFirst = input.runFirstQuantum !== false;
       if (runFirst) {
-        const ran = runOneQuantum(proc, tx, ctx, input);
+        const ran = runOneQuantum(cur, proc, tx, ctx, input);
         if (!ran.ok) return ran;
         proc = ran.proc;
         events.push(ran.event);
@@ -475,7 +476,7 @@ export const procTreeComponent = {
         const keys = Object.keys(proc.consumedSteps);
         for (let i = 0; i < keys.length - MAX_REMEMBERED; i++) delete proc.consumedSteps[keys[i]];
       }
-      const ran = runOneQuantum(proc, tx, ctx, input);
+      const ran = runOneQuantum(cur, proc, tx, ctx, input);
       if (!ran.ok) return ran;
       cur.procs[pid] = ran.proc;
       stageWrites(cur, ran, tx);
@@ -515,7 +516,7 @@ export const procTreeComponent = {
         if (!checkPermission(proc.permissions.compute, proc, tx, ctx)) {
           return { ok: false, code: 'proc:compute_denied' };
         }
-        const ran = runOneQuantum(proc, tx, ctx, input);
+        const ran = runOneQuantum(cur, proc, tx, ctx, input);
         if (!ran.ok) return ran;
         proc = ran.proc;
         events.push(ran.event);
@@ -550,7 +551,7 @@ export const procTreeComponent = {
         if (!checkPermission(proc.permissions.compute, proc, tx, ctx)) {
           return { ok: false, code: 'proc:compute_denied' };
         }
-        const ran = runOneQuantum(proc, tx, ctx, input);
+        const ran = runOneQuantum(cur, proc, tx, ctx, input);
         if (!ran.ok) return ran;
         proc = ran.proc;
         events.push(ran.event);
@@ -602,7 +603,7 @@ export const procTreeComponent = {
         if (!checkPermission(proc.permissions.compute, proc, tx, ctx)) {
           return { ok: false, code: 'proc:compute_denied' };
         }
-        const ran = runOneQuantum(proc, tx, ctx, input);
+        const ran = runOneQuantum(cur, proc, tx, ctx, input);
         if (!ran.ok) return ran;
         proc = ran.proc;
         events.push(ran.event);
