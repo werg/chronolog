@@ -888,4 +888,75 @@ theorem dependency_cut_activation_governs_next_height {Cut : Type}
     | nil => rfl
     | cons _ tail ih => exact ih
 
+/-! ## 14. Interrupted page-log folds (PageLogFold.tla)
+
+The settled order and transition function are fixed. State includes the outcomes of
+decided facts, including application refusals. Readiness captures a host fault or
+missing content and can change on each retry. No assumption of eventual recovery
+is needed for the prefix property.
+-/
+
+structure PageCursor (State Fact : Type) where
+  state : State
+  pending : List Fact
+
+def foldReady {State Fact : Type} (step : State → Fact → State)
+    (ready : State → Fact → Bool) (state : State) : List Fact → PageCursor State Fact
+  | [] => ⟨state, []⟩
+  | fact :: tail =>
+    if ready state fact then foldReady step ready (step state fact) tail
+    else ⟨state, fact :: tail⟩
+
+theorem page_fold_decided_prefix {State Fact : Type} (step : State → Fact → State)
+    (ready : State → Fact → Bool) (state : State) (facts : List Fact) :
+    let cursor := foldReady step ready state facts
+    ∃ done, facts = done ++ cursor.pending ∧ cursor.state = foldOps step state done ∧
+      ∀ fact tail, cursor.pending = fact :: tail → ready cursor.state fact = false := by
+  induction facts generalizing state with
+  | nil => exact ⟨[], rfl, rfl, by intro _ _ h; cases h⟩
+  | cons fact tail ih =>
+    cases h : ready state fact with
+    | false =>
+      have stopped : foldReady step ready state (fact :: tail) = ⟨state, fact :: tail⟩ := by
+        simp [foldReady, h]
+      rw [stopped]
+      refine ⟨[], rfl, rfl, ?_⟩
+      intro next rest same
+      cases same
+      exact h
+    | true =>
+      have moved : foldReady step ready state (fact :: tail) =
+          foldReady step ready (step state fact) tail := by simp [foldReady, h]
+      rw [moved]
+      obtain ⟨done, split, decided, waiting⟩ := ih (step state fact)
+      exact ⟨fact :: done, congrArg (fact :: ·) split, decided, waiting⟩
+
+def retryPage {State Fact : Type} (step : State → Fact → State)
+    (cursor : PageCursor State Fact) (ready : State → Fact → Bool) : PageCursor State Fact :=
+  foldReady step ready cursor.state cursor.pending
+
+theorem page_retry_trace_preserves_replay {State Fact : Type} (step : State → Fact → State)
+    (cursor : PageCursor State Fact) (attempts : List (State → Fact → Bool)) :
+    let resumed := attempts.foldl (retryPage step) cursor
+    foldOps step resumed.state resumed.pending = foldOps step cursor.state cursor.pending := by
+  induction attempts generalizing cursor with
+  | nil => rfl
+  | cons ready rest ih =>
+    simp only [List.foldl_cons, ih, retryPage]
+    obtain ⟨done, split, decided, _⟩ := page_fold_decided_prefix step ready cursor.state cursor.pending
+    rw [decided, checkpoint_fold_equivalence, ← split]
+
+theorem healed_page_agrees_with_uninterrupted_fold {State Fact : Type} (step : State → Fact → State)
+    (cursor : PageCursor State Fact) (attempts : List (State → Fact → Bool)) :
+    retryPage step (attempts.foldl (retryPage step) cursor) (fun _ _ => true) =
+      ⟨foldOps step cursor.state cursor.pending, []⟩ := by
+  rw [← page_retry_trace_preserves_replay step cursor attempts]
+  generalize attempts.foldl (retryPage step) cursor = resumed
+  obtain ⟨state, facts⟩ := resumed
+  induction facts generalizing state with
+  | nil => rfl
+  | cons fact tail ih =>
+    simp only [retryPage, foldReady, ite_true]
+    exact ih (step state fact)
+
 end Chronolog.Core
