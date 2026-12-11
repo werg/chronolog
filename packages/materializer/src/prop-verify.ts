@@ -199,6 +199,7 @@ export function runPropSuite(targetMod, suiteMod, payload) {
   const customInvariants = suite && suite.invariants && typeof suite.invariants === 'object' ? suite.invariants : {};
   const customNames = Object.keys(customInvariants).sort();
   const obligationMap = {
+    __proto__: null,
     determinism: 'passed-bounded',
     json_safety: 'passed-bounded',
     no_crash_on_fuzz: 'passed-bounded',
@@ -238,7 +239,7 @@ export function runPropSuite(targetMod, suiteMod, payload) {
         if (payloadIn && typeof payloadIn.command === 'string') namedInvocations++;
         const author = sha256('author:' + seed + ':' + (step % 3));
         const opId = sha256('op:' + seed + ':' + run + ':' + step);
-        const txObj = Object.freeze({
+        const makeTx = () => Object.freeze({
           author,
           authorTimestampMs: 1700000000000 + step * 1000,
           opId,
@@ -248,33 +249,45 @@ export function runPropSuite(targetMod, suiteMod, payload) {
           updates: [{ topic: 'target', input: deepCloneJson(payloadIn) }],
           payload: deepCloneJson(payloadIn),
         });
-        const ctx = makeFakeCtx(author, null, config, txObj.operationId);
-        let res1, res2;
+        // Recreate nested inputs and capture the first response before a second
+        // invocation can mutate the same object and conceal divergence.
+        const runOnce = () => {
+          const tx = makeTx();
+          const ctx = makeFakeCtx(author, null, deepCloneJson(config), tx.operationId);
+          return invokeReducer(reducer, deepCloneJson(state), tx, ctx);
+        };
+        let res1, res2, first, second, vErr;
         try {
-          res1 = invokeReducer(reducer, deepCloneJson(state), txObj, ctx);
-          res2 = invokeReducer(reducer, deepCloneJson(state), txObj, ctx);
+          res1 = runOnce();
+          vErr = validateReducerResult(res1);
+          if (vErr === null) {
+            first = canonicalJson(res1);
+            res2 = runOnce();
+            vErr = validateReducerResult(res2);
+            if (vErr === null) second = canonicalJson(res2);
+          }
         } catch (err) {
           obligationMap.no_crash_on_fuzz = 'failed';
           failure = { reason: 'reducer_threw:' + String(err && err.message || err), seed, run, step, payload: payloadIn };
           break outer;
         }
-        const vErr = validateReducerResult(res1);
         if (vErr !== null) {
           obligationMap.json_safety = 'failed';
           failure = { reason: vErr, seed, run, step, payload: payloadIn };
           break outer;
         }
-        if (canonicalJson(res1) !== canonicalJson(res2)) {
+        if (first !== second) {
           obligationMap.determinism = 'failed';
           failure = { reason: 'nondeterministic_reduce', seed, run, step, payload: payloadIn };
           break outer;
         }
+        res1 = JSON.parse(first);
         if (res1.ok) accepted++; else rejected++;
         const nextState = res1.ok ? res1.state : state;
         for (const invName of customNames) {
           let ok = false;
           try {
-            ok = Boolean(customInvariants[invName](deepCloneJson(state), deepCloneJson(nextState), payloadIn, res1));
+            ok = customInvariants[invName](deepCloneJson(state), deepCloneJson(nextState), deepCloneJson(payloadIn), deepCloneJson(res1)) === true;
           } catch {
             ok = false;
           }
@@ -289,7 +302,9 @@ export function runPropSuite(targetMod, suiteMod, payload) {
     }
   }
 
-  const obligations = Object.keys(obligationMap).sort().map(name => ({ name, status: obligationMap[name] }));
+  const obligations = Object.keys(obligationMap).sort().map(name => ({
+    name, status: failure !== null && obligationMap[name] !== 'failed' ? 'inconclusive' : obligationMap[name],
+  }));
   let counterexampleRef = null;
   if (failure !== null && !salted) {
     counterexampleRef = 'cas:sha256-' + casPut(canonicalJson(failure), []);

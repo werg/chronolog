@@ -1,0 +1,70 @@
+import fc from 'fast-check'
+import { describe, expect, it } from 'vitest'
+import { utf8 } from '@chronolog/canonical'
+import { ContentAddressedStore, MemoryBytesStore, putPackageDag } from '@chronolog/records'
+import { verifyReducerEquivalence, verifyReducerInvariants, verifyReducerPackage, verifyUpgradeCompatibility } from './reducer.js'
+
+const options = {
+  initialState: { n: 0 },
+  inputArbitrary: fc.constant({ delta: 1 }),
+  numRuns: 12,
+  seed: 71,
+}
+const counter = {
+  reduce(state: { n: number }, input: { delta: number }) {
+    return { ok: true as const, state: { n: state.n + input.delta } }
+  },
+}
+
+describe('independent property checks', () => {
+  it.each([0, -1, 1.5, NaN])('rejects empty or invalid run budgets (%s)', numRuns => {
+    const empty = { ...options, numRuns, invariants: {} }
+    expect(() => verifyReducerInvariants(counter, empty)).toThrow('numRuns')
+    expect(() => verifyReducerEquivalence(counter, counter, empty)).toThrow('numRuns')
+    expect(() => verifyUpgradeCompatibility(counter, counter, empty)).toThrow('numRuns')
+    expect(() => verifyReducerEquivalence(counter, counter, { ...options, maxCommands: numRuns })).toThrow('maxCommands')
+  })
+
+  it('compares independent inputs even when the first implementation mutates its argument', () => {
+    verifyReducerEquivalence(counter, counter, options)
+    const wrong = { reduce(state: { n: number }, input: { delta: number }) {
+      input.delta++
+      return counter.reduce(state, input)
+    } }
+    expect(() => verifyReducerEquivalence(wrong, counter, options)).toThrow(/Property failed/u)
+  })
+
+  it('snapshots reused results before replay and checks the actual pre-upgrade state', () => {
+    const shared = { ok: true as const, state: { n: 0 } }
+    const changing = { reduce() { shared.state.n++; return shared } }
+    expect(() => verifyReducerInvariants(changing, { ...options, invariants: {} })).toThrow(/Property failed/u)
+    const rejected = { reduce(state: { n: number }) {
+      state.n = -1
+      return { ok: false as const, code: 'refused' }
+    } }
+    verifyUpgradeCompatibility(rejected, counter, { ...options, invariants: {
+      clean: (before, after) => before.n >= 0 && after.n === before.n + 1,
+    } })
+    const broken = { reduce(state: { n: number }) {
+      state.n++
+      return { ok: true as const, state }
+    } }
+    expect(() => verifyUpgradeCompatibility(counter, broken, { ...options, invariants: {
+      unchanged: (before, after) => before.n === after.n,
+    } })).toThrow(/Property failed/u)
+  })
+
+  it('refutes aliased QuickJS results and never credits obligations skipped on failure', async () => {
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const target = await putPackageDag(cas, {
+      name: 'reused-response', exports: { '.': 'index.js' }, builtins: [],
+      files: { 'index.js': utf8(`const result = { ok: true, state: 0 };
+        export default { reduce() { result.state++; return result; } };`) },
+    })
+    const result = (await verifyReducerPackage({ cas, targetRef: target.ref, seeds: [7], runsPerSeed: 1, maxSteps: 1 })).result
+    expect(result).toMatchObject({ verdict: 'refuted', reason: 'nondeterministic_reduce' })
+    expect(result.counterexampleRef).not.toBeNull()
+    expect(result.obligations).toContainEqual({ name: 'determinism', status: 'failed' })
+    expect(result.obligations.some(o => o.status === 'passed-bounded')).toBe(false)
+  })
+})
