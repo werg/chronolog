@@ -1,3 +1,4 @@
+import { userLookupDigest, userLookupKey, wasiProcUsers } from './wasi-proc-v3-users.js'
 import {
   assertCanonicalCbor,
   base64ToBytes,
@@ -345,6 +346,7 @@ interface QuantumVfsReads {
   readonly entries: Record<string, string | null>
   readonly dirs: Record<string, string>
   readonly log: readonly []
+  users?: Record<string, string>
   pure: boolean
 }
 
@@ -375,6 +377,7 @@ function mountPath(sub: string): string {
 /** Build checkpointable WASI preview1 + `chronolog_proc` imports for a resumable WASI continuation. */
 function buildQuantumWasiHost(init: {
   readonly state: StoredWasiHostState
+  readonly context: JsonValue
   readonly vfs: QuantumVfs
   readonly vfsAllow: readonly string[] | undefined
   readonly topicWrites: readonly string[]
@@ -463,7 +466,7 @@ function buildQuantumWasiHost(init: {
   }
   const writes = Object.fromEntries(Object.entries(init.state.writes ?? {}).filter(([topic]) => init.topicWrites.includes(topic)))
   let writeCount = Object.values(writes).reduce((n, list) => n + list.length, 0)
-  // A fuel poll may split await_http and read_last_out across two quanta.
+  // A fuel poll may split a user lookup or await_http and read_last_out across two quanta.
   let keepResult = init.state.httpResultBase64 !== undefined
   let lastOut: Uint8Array = base64ToBytes(init.state.httpResultBase64 ?? '')
   let httpRequest: (Record<string, JsonValue> & { id: string }) | null = null
@@ -909,7 +912,20 @@ function buildQuantumWasiHost(init: {
       return 0
     } catch { return -1 }
   }
+  const lookupUser = wasiProcUsers(init.context)
   const chronologProc: Record<string, (...a: never[]) => unknown> = {
+    user_lookup: (namePtr: number, nameLen: number, uid: number, outPtr: number, outCap: number) => {
+      const n = nameLen >>> 0
+      if (n > 0 && (namePtr >>> 0) + n > u8().byteLength) return -2
+      const key = userLookupKey(n > 0 ? readStr(namePtr, n) : null, uid)
+      const result = lookupUser(key) ?? null
+      reads.pure = false
+      const userReads = reads.users ??= {}
+      if (!Object.hasOwn(userReads, key)) userReads[key] = userLookupDigest(result)
+      const length = writeOut(utf8(JSON.stringify({ ok: true, value: result })), outPtr, outCap)
+      keepResult = true
+      return length
+    },
     sql_exec: stage('db'),
     source_push: stage('source'),
     last_out_len: () => lastOut.byteLength,
@@ -1189,6 +1205,7 @@ async function runQuantum(options: ExecuteWasiProcV3QuantumOptions, vfs: Quantum
       : baseState.tty
     wasiHost = buildQuantumWasiHost({
       vfs,
+      context: options.context ?? null,
       vfsAllow: quantum.vfsAllow === undefined ? undefined : Array.isArray(quantum.vfsAllow) ? quantum.vfsAllow as string[] : [],
       topicWrites: Array.isArray(quantum.topicWrites) ? quantum.topicWrites as string[] : [],
       state: {

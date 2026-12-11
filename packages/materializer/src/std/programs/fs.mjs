@@ -1,8 +1,9 @@
 import { componentProgram } from 'chronolog/reducer';
-function hasWriter(ctx, author) {
+function canWrite(ctx, tx) {
+  if (tx.guest !== undefined) return true;
   const cfg = ctx.config && typeof ctx.config === 'object' ? ctx.config : {};
   if (cfg.allowPublicWrite === true) return true;
-  return ctx.can('writer', author);
+  return ctx.can('writer', tx.author);
 }
 
 function normalizePath(raw) {
@@ -59,7 +60,7 @@ function ensureParents(entries, path, nowMs, author) {
  */
 export const virtualFsComponent = {
   reduce(state, tx, ctx) {
-    if (!hasWriter(ctx, tx.author)) return { ok: false, code: 'writer_required' };
+    if (!canWrite(ctx, tx)) return { ok: false, code: 'writer_required' };
     const cur = normalizeFs(state);
     const input = tx.payload;
     if (!input || typeof input !== 'object') return { ok: false, code: 'invalid_input' };

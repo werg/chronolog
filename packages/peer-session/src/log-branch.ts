@@ -42,6 +42,8 @@ export interface LogBranchOptions {
    * other participants join via `app.joinBranch(branch.genesis)`.
    */
   readonly shared?: boolean
+  /** Local-only scratch writes go to a disposable CAS overlay; no parent publication. Defaults to not following. */
+  readonly scratchpad?: boolean
   /**
    * Automatically rebase a local branch when the parent log advances (default: `true`).
    * Ignored for shared branches (which sync directly through their child log).
@@ -112,6 +114,7 @@ export interface SessionBranchEngine {
     readonly topicStates: Readonly<Record<string, unknown>>
   }>
   resetToParent(): Promise<void>
+  close(): void
 }
 
 export function mapBranchOutcomes(

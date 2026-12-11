@@ -62,14 +62,15 @@ function branchOfRef(ref) {
   return null;
 }
 
-function checkRefWriteAuth(ctx, author, ref) {
+function checkRefWriteAuth(ctx, tx, ref) {
+  const author = tx.author;
   const pub = ref === undefined ? null : ctx.topic('$publications');
   const branches = pub && typeof pub === 'object' && pub.branches && typeof pub.branches === 'object' ? pub.branches : null;
   const branch = branchOfRef(ref);
   if (branch && branches && branches[branch] && branches[branch].policy) {
     return branchWriteAllowed(ctx, branchAdmissionOf(ctx), author, branches[branch].policy, a => isPublisherOrAdmin(ctx, a));
   }
-  return mayPush(ctx, author) ? { ok: true } : { ok: false, code: 'writer_required' };
+  return tx.guest !== undefined || mayPush(ctx, author) ? { ok: true } : { ok: false, code: 'writer_required' };
 }
 
 function conflictRefFor(ref, opId) {
@@ -492,7 +493,7 @@ export const sourceRepo = {
     } else if (action === 'setMirror') {
       if (!isPublisherOrAdmin(ctx, tx.author)) return { ok: false, code: 'publisher_required' };
     } else {
-      const auth = checkRefWriteAuth(ctx, tx.author, input.ref);
+      const auth = checkRefWriteAuth(ctx, tx, input.ref);
       if (!auth.ok) return auth;
     }
     return withDb(rootOf(state), db => {

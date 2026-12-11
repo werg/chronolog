@@ -1,0 +1,98 @@
+[
+  {
+    "id": "ecosystem-vfs-ignore-home",
+    "source": "packages/materializer/src/std-programs.generated.ts",
+    "find": "if (policy.home && touches(policy.home)) {",
+    "replace": "if (false && policy.home && touches(policy.home)) {",
+    "suite": "packages/materializer/src/vfs-prolly.test.ts",
+    "test": "enforces VFS ACLs on signed principals, normalized paths, conflict siblings and subtrees"
+  },
+  {
+    "id": "ecosystem-vfs-ignore-lock",
+    "source": "packages/materializer/src/std-programs.generated.ts",
+    "find": "return source != null && Object.hasOwn(source, flag) && Boolean(source[flag]);",
+    "replace": "return false;",
+    "suite": "packages/materializer/src/vfs-prolly.test.ts",
+    "test": "enforces VFS ACLs on applyFrom atomically using the writing principal"
+  },
+  {
+    "id": "ecosystem-vfs-ignore-subtree",
+    "source": "packages/materializer/src/std-programs.generated.ts",
+    "find": "const subtree = action === 'delete' || action === 'move';",
+    "replace": "const subtree = false;",
+    "suite": "packages/materializer/src/vfs-prolly.test.ts",
+    "test": "enforces VFS ACLs on signed principals, normalized paths, conflict siblings and subtrees"
+  },
+  {
+    "id": "ecosystem-vfs-allow-dotdot",
+    "source": "packages/materializer/src/std-programs.generated.ts",
+    "find": "if (p === '.' || p === '..' || p.length > 255) return null;",
+    "replace": "if (p === '.' || p.length > 255) return null;",
+    "suite": "packages/materializer/src/vfs-prolly.test.ts",
+    "test": "enforces VFS ACLs on signed principals, normalized paths, conflict siblings and subtrees"
+  },
+  {
+    "id": "ecosystem-vfs-use-caller-size",
+    "source": "packages/materializer/src/std-programs.generated.ts",
+    "find": "size = blobSize(ref) ?? size;",
+    "replace": "size = size;",
+    "suite": "packages/materializer/src/vfs-prolly.test.ts",
+    "test": "enforces VFS byte limits for UTF-8, decoded base64, growth, and CAS references"
+  },
+  {
+    "id": "ecosystem-vfs-allow-oversize",
+    "source": "packages/materializer/src/std-programs.generated.ts",
+    "find": "size = pf.size();\\n          if (policy.max !== undefined && size > policy.max) return { ok: false, code: 'vfs:file_too_large' };",
+    "replace": "size = pf.size();",
+    "suite": "packages/materializer/src/vfs-prolly.test.ts",
+    "test": "enforces VFS byte limits for UTF-8, decoded base64, growth, and CAS references"
+  },
+  {
+    "id": "ecosystem-proc-ignore-history",
+    "source": "packages/materializer/src/std-programs.generated.ts",
+    "find": "if (selected.step !== existing.step || selected.checkpointRoot !== existing.checkpointRoot) {",
+    "replace": "if (false) {",
+    "suite": "packages/materializer/src/proc-tree-history.test.ts",
+    "test": "forks the recorded checkpoint in constant space and spawns from roots without running a quantum"
+  },
+  {
+    "id": "ecosystem-proc-unbounded-history",
+    "source": "packages/materializer/src/std-programs.generated.ts",
+    "find": "(proc.stepHistory ?? []).slice(1 - STEP_HISTORY_LIMIT)",
+    "replace": "(proc.stepHistory ?? [])",
+    "suite": "packages/materializer/src/proc-tree-history.test.ts",
+    "test": "evicts old step history while retaining exactly the most recent 64 snapshots"
+  },
+  {
+    "id": "ecosystem-proc-unchecked-drive-paths",
+    "source": "packages/materializer/src/std-programs.generated.ts",
+    "find": "!driveCommands.every(c => canStageDriveCommand(c, capabilities.vfsAllow))",
+    "replace": "(capabilities.vfsAllow !== undefined && !driveCommands.every(c => canStageDriveCommand(c, capabilities.vfsAllow)))",
+    "suite": "packages/materializer/src/proc-tree-history.test.ts",
+    "test": "rejects malformed or out-of-scope drive writes even without a vfsAllow ceiling"
+  },
+  {
+    "id": "ecosystem-scratch-write-parent",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "const cas = parent.cas.createOverlay({ readThrough: true })",
+    "replace": "const cas = parent.cas",
+    "suite": "packages/peer-session/src/wasi-proc-v3-e2e.test.ts",
+    "test": "runs demand-paged WASI tool in a derivation with atomic vfs.applyFrom, local branch preview, and zero-exec trusting replica sync"
+  },
+  {
+    "id": "ecosystem-simulate-ignore-nonce",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "candidate = { ...authored, nonce: simulated }",
+    "replace": "candidate = authored",
+    "suite": "packages/peer-session/src/log-application-derive.test.ts",
+    "test": "reuses one Wasm execution across a matching explicit simulation and attested submit"
+  },
+  {
+    "id": "ecosystem-proc-restore-old-fuel",
+    "source": "packages/materializer/src/std-programs.generated.ts",
+    "find": "const fuelUsed = actual > accounted ? actual : accounted;",
+    "replace": "const fuelUsed = actual;",
+    "suite": "packages/materializer/src/proc-tree-history.test.ts",
+    "test": "cannot replenish a narrowed fuelBudget by resuming an old process checkpoint"
+  }
+]

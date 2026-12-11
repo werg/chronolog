@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { utf8 } from '@chronolog/canonical'
 import {
   clearPureWasiProcV3Memo,
@@ -166,6 +166,46 @@ describe('wasi-proc-v3 end-to-end on LogApplicationSession', () => {
     // Seed /in.txt on VFS
     const seedOp = await writer.write('vfs', 'writeFile', { command: 'writeFile', arguments: { path: '/in.txt', text: 'live-prolly-input' } })
     expect((await seedOp.finalized()).outcome).toBe('accepted')
+
+    // A cold unsigned-in reader can run the exact same program, but neither fetched nor produced
+    // nodes go to its persistent store or the parent application CAS.
+    const readerStore = new MemoryBytesStore()
+    const reader = await LogApplicationSession.open({ genesis, host, identity: createLogIdentity(), store: readerStore,
+      prefetch: false, syncIntervalMs: 0, derive: { policy: { mode: 'claims-only', trustedSigners: '*', threshold: 1 } },
+    })
+    context.onTestFinished(() => reader.close())
+    await reader.sync()
+    const programHash = wasmRef.slice('cas:sha256-'.length)
+    expect(await reader.cas.get(programHash, 'public')).toBeNull()
+    expect(reader.isWriter()).toBe(false)
+    const before = await readerStore.entries()
+    await expect(reader.branch({ domain: 'os', shared: true, scratchpad: true })).rejects.toThrow('BRANCH_SCRATCHPAD_LOCAL_ONLY')
+    const scratch = await reader.branch({ domain: 'os', follow: false, scratchpad: true })
+    const submission = { updates: [
+      { topic: 'tool', command: 'run', input: {} },
+      { topic: 'vfs', input: { command: 'applyFrom', arguments: { topic: 'tool' } } },
+    ] }
+    const getContent = host.getContent.bind(host)
+    const missing = vi.spyOn(host, 'getContent').mockImplementation((logId, hashes, options) =>
+      hashes.includes(programHash) ? Promise.resolve({ nodes: [], absent: [programHash] }) : getContent(logId, hashes, options))
+    try {
+      await expect(scratch.submit(submission)).rejects.toMatchObject({ reason: 'missing-content' })
+      expect(missing.mock.calls.some(([, hashes]) => hashes.includes(programHash))).toBe(true)
+      expect(scratch.pending).toEqual([])
+      expect(await readerStore.entries()).toEqual(before)
+    } finally { missing.mockRestore() }
+    const scratchResult = await scratch.submit(submission)
+    expect(scratchResult.accepted).toBe(true)
+    expect(await scratch.query('vfs', { query: 'readRange', arguments: { path: '/out.txt', encoding: 'utf8' } })).toMatchObject({ text: 'hello-v3' })
+    const scratchRoot = (scratch.topicState('vfs') as { treeRoot: string }).treeRoot.slice('cas:sha256-'.length)
+    expect(await reader.cas.get(scratchRoot)).toBeNull()
+    expect(await reader.cas.get(programHash, 'public')).toBeNull()
+    expect(await readerStore.entries()).toEqual(before)
+    expect(await reader.query('vfs', { query: 'stat', arguments: { path: '/out.txt' } })).toBeNull()
+    await expect(scratch.publish()).rejects.toThrow('BRANCH_SCRATCHPAD_LOCAL_ONLY')
+    await scratch.close()
+    await expect(scratch.query('vfs', null)).rejects.toThrow('BRANCH_CLOSED')
+    expect(await readerStore.entries()).toEqual(before)
 
     // Preview on a local branch first: runs real wasi-proc-v3 + vfs.applyFrom without touching parent log!
     const branch = await writer.branch({ domain: 'os' })

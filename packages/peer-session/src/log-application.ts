@@ -673,6 +673,7 @@ export class LogApplicationSession {
   readonly identity: LogPrincipalIdentity
   readonly cas: ContentAddressedStore
   readonly #sandbox: ReducerSandbox
+  readonly #scratchpads = new Set<LogBranch>()
   #hints: LogBuiltinHints | null = null
   /**
    * The heavy builtins this session's programs load on demand, with their load state and progress
@@ -1089,10 +1090,14 @@ export class LogApplicationSession {
   /**
    * What a submission would do, without making it: each part's outcome and the touched topics'
    * state after it, folded into a fork of this device's local state (`LogSession.simulateCommand`).
-   * Nothing is stored or sent; the operation id, if any, is not taken.
+   * No fact is stored or sent. With explicit `operationId` and `authorTimeMs`, a matching submit
+   * reuses this simulation’s intent and any still-valid local derivation answers.
    */
-  async simulate(submission: Pick<LogSubmission, 'updates' | 'authorTimeMs' | 'assumes'>): Promise<LogSimulation> {
+  async simulate(submission: Pick<LogSubmission, 'updates' | 'operationId' | 'authorTimeMs' | 'assumes'>): Promise<LogSimulation> {
     if (this.#closed) throw new Error('SESSION_CLOSED')
+    if (submission.operationId !== undefined && !COMMAND_ID_RE.test(submission.operationId)) {
+      throw Object.assign(new Error('OPERATION_ID_INVALID'), { code: 'OPERATION_ID_INVALID' })
+    }
     const [first, ...rest] = submission.updates
     if (first === undefined) throw new Error('SUBMIT_EMPTY')
     const domain = this.session.domainOfTopic(first.topic)
@@ -1104,6 +1109,9 @@ export class LogApplicationSession {
     const parts = submission.updates.map(u => ({ topic: u.topic, command: commandOfUpdate(u), input: u.input }))
     const { outcomes, topicStates } = await this.session.simulateCommand({
       domain, parts,
+      ...(submission.operationId !== undefined ? { commandId: submission.operationId } : {}),
+      ...(this.#writeTarget === 'family' && this.genesis.domains.find(d => d.domain === domain)?.label === 'public'
+        ? { target: { kind: 'family', rootLogId: familyRootOf(this.genesis) } } : {}),
       ...(submission.authorTimeMs !== undefined ? { authorTimeMs: submission.authorTimeMs } : {}),
       ...(submission.assumes !== undefined ? { assumes: submission.assumes } : {}),
     })
@@ -2924,6 +2932,7 @@ export class LogApplicationSession {
     if (this.#closed) throw new Error('SESSION_CLOSED')
     const domain = options.domain ?? this.genesis.domains.find(d => d.isDefaultDomain)?.domain ?? this.genesis.domains[0]!.domain
     if (options.shared === true) {
+      if (options.scratchpad === true) throw new Error('BRANCH_SCRATCHPAD_LOCAL_ONLY')
       const forked = await this.session.fork({
         domain,
         scope: { domain },
@@ -2967,7 +2976,7 @@ export class LogApplicationSession {
       return this.#wrapSharedBranch(domain, child, forked.childGenesis)
     }
 
-    const engine = await this.session.openBranch(domain)
+    const engine = await this.session.openBranch(domain, { scratchpad: options.scratchpad === true })
     const pending: LogBranchEntry[] = []
     const listeners = new Set<() => void>()
     let closed = false
@@ -3004,7 +3013,7 @@ export class LogApplicationSession {
       return result
     }
     let rebasing: Promise<unknown> = Promise.resolve()
-    const unsubParent = (options.follow ?? true)
+    const unsubParent = (options.follow ?? options.scratchpad !== true)
       ? this.onChange(() => {
           if (closed) return
           rebasing = rebasing.then(() => doRebase()).catch(() => undefined)
@@ -3071,6 +3080,7 @@ export class LogApplicationSession {
       },
       publish: async (pubOpts = {}) => {
         if (closed || this.#closed) throw new Error('BRANCH_CLOSED')
+        if (options.scratchpad === true) throw new Error('BRANCH_SCRATCHPAD_LOCAL_ONLY')
         await rebasing
         const selected = pubOpts.indices !== undefined
           ? pubOpts.indices.map(i => pending[i]).filter((e): e is LogBranchEntry => e !== undefined)
@@ -3097,7 +3107,13 @@ export class LogApplicationSession {
         unsubParent()
         listeners.clear()
         pending.length = 0
+        engine.close()
+        this.#scratchpads.delete(branch)
       },
+    }
+    if (options.scratchpad === true) {
+      if (this.#closed) { await branch.close(); throw new Error('SESSION_CLOSED') }
+      this.#scratchpads.add(branch)
     }
     return branch
   }
@@ -3226,6 +3242,7 @@ export class LogApplicationSession {
     this.#closed = true
     this.#hints?.close()
     this.#lifetime.abort(new Error('SESSION_CLOSED'))
+    await Promise.all([...this.#scratchpads].map(branch => branch.close()))
     this.#signalWatchStop?.abort()
     if (this.#timer !== null) clearTimeout(this.#timer)
     while (this.#syncing !== null) await this.#syncing.catch(() => undefined)

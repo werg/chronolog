@@ -118,7 +118,7 @@ The strict commands reject incomplete Vitest reports. Keep the [verification bas
 
 ### Implementation and proof mutations
 
-`pnpm test:mutations` runs 39 deliberate defects in addition to the TLA+ and symbolic controls. It runs each original suite or Lean file first. A **killed** mutant means the named test detected the defect. A **survivor** means the tests passed despite the edit. An **invalid** result means the run did not demonstrate the intended failure. Survivors and invalid results both fail CI. These counts describe the selected defects only.
+`pnpm test:mutations` runs 60 deliberate defects in addition to the TLA+ and symbolic controls. It runs each original suite or Lean file first. A **killed** mutant means the named test detected the defect. A **survivor** means the tests passed despite the edit. An **invalid** result means the run did not demonstrate the intended failure. Survivors and invalid results both fail CI. These counts describe the selected defects only.
 
 | Group | Edits | Behavior the tests must catch |
 | --- | ---: | --- |
@@ -127,12 +127,13 @@ The strict commands reject incomplete Vitest reports. Keep the [verification bas
 | [recovery](../tools/mutations/recovery.json) | 7 | Stale writers or deltas, writes after lost acknowledgments, incorrect splice replay and cross-partition writes |
 | [lean](../tools/mutations/lean.json) | 5 | Truncated theorem checks, unearned proof credit, incorrect source or body binding and disclosure of private references |
 | [proofs](../tools/mutations/proofs.json) | 4 | Dropped pending facts, inclusion outside the selected scope and extra debits in both ledger versions |
-| [wasm](../tools/mutations/wasm.json) | 4 | Skipped depth restore at an exception landing, and a guest-visible `inflate_raw` that is off by one at its limit, decodes with native zlib or leaks the decoder's own overflow error |
-| [guests](../tools/mutations/guests.json) | 8 | Guest content uploads left uncounted, counted on their own key or without their account, roots-only batches left uncounted, empty batches counted, content stored before a refusal, windows that never recover and an off-by-one limit |
+| [wasm](../tools/mutations/wasm.json) | 7 | Exception landing depth, `inflate_raw` bounds/backend, ignored user-read changes, and undeclared or unmetered `topic_write` |
+| [guests](../tools/mutations/guests.json) | 14 | Guest budget accounting, admission to native commands, decider policy/bans, and stale warm claim reuse |
+| [ecosystem](../tools/mutations/ecosystem.json) | 12 | VFS path/size bypasses, unchecked process paths, missing or unbounded historical snapshots, replenished fork fuel, parent CAS pollution and lost simulate-to-submit identity |
 
 For a focused run, use `pnpm test:mutations --group recovery`. The selected group can pass but its JSON has `complete: false`. Only the `proofs` group needs the pinned native Lean compiler. The `lean` group exercises the host certificate verifier and the bundled WASI checker.
 
-To add a case, write an ordinary deterministic test first. Add an entry in the relevant [manifest directory](../tools/mutations) with a unique group-prefixed ID, source path, exact `find` and `replace` strings, the suite path and one exact test title. Keep each edit small. The [runner](../tools/test-mutations.mjs) applies each TypeScript edit in memory in a fresh Vitest process. It requires the same test inventory as the baseline and a failing assertion in the specified test. An unrelated failure, skip, crash or timeout cannot satisfy the check. If a refactor invalidates an edit, move it to the equivalent decision in the new code and confirm the assertion still catches it.
+To add a case, write an ordinary deterministic test first. Add an entry in the relevant [manifest directory](../tools/mutations) with a unique group-prefixed ID, source path, exact `find` and `replace` strings, the suite path and one exact test title. Keep each edit small. The [runner](../tools/test-mutations.mjs) applies each TypeScript edit in memory in a fresh Vitest process. Standard program mutations change the generated source string Vite actually loads; `std:check` separately verifies its source correspondence. It requires the same test inventory as the baseline and a failing assertion in the specified test. An unrelated failure, skip, crash or timeout cannot satisfy the check. If a refactor invalidates an edit, move it to the equivalent decision in the new code and confirm the assertion still catches it.
 
 For native Lean, mutate one line in a definition, leave the theorem unchanged and specify its name and expected diagnostic. The runner uses a temporary copy and checks the diagnostic location within that theorem. A broken definition that fails to compile before the proof earns no credit. Raise the [group minimum](../tools/lib/mutations.mjs) when adding cases.
 
@@ -146,6 +147,37 @@ For each affected row, describe the invariant, an accepting case, a case that mu
 | Authority, groups and publication | Public and private, member and revoked reader, blind and full replicas, tree and flat grants, distinct epochs, delayed or duplicate delivery |
 | Execution, verification and seals | QuickJS and WASM, concrete and salted inputs, dynamic and precompiled kernels, advisory and frozen bindings, successful and refuted verdicts, exhausted budgets |
 | Consensus and transport | Raft and BFT, native and WASI, browser and Node, public and partitioned state, crash before and after persistence, stale acknowledgments and cold reopen |
+
+### Guest commands, process snapshots and local branches
+
+- **Authority and claim reuse:** `DerivedCommands.tla` checks the current authority cut, including
+  signed-in account listing and ban precedence. The cached result is not a grant. Layer 3 bans
+  a claimant before a repeated invocation and compares a warm claims-only reader with a reader
+  restored from a trusted checkpoint. Previously settled results stay intact; both readers wait
+  for eligible evidence for the next invocation. `log-application-derive.test.ts` counts the real
+  WASI descriptor runner across simulate, submit and inline claim preflight, and distinguishes
+  changed input from an exact match. Matching uses the existing intent and read validation; it adds
+  no settlement transition or exception to independent claim verification.
+- **Data commands and ACLs:** `log-guest-writes.test.ts` compares ordinary VFS, SQL and process
+  commands with SQL DDL and process gateway commands that remain privileged. The seeded
+  `vfs-acl.property.test.ts` oracle distinguishes signed-in guests, anonymous guests and admins on
+  a public page. Sandbox tests cover direct and staged ACLs, ancestor deletion/moves, conflict
+  targets, UTF-8/padded base64, sparse growth and CAS size. These checks are reducer-local, not new
+  roles, replication paths or read grants. The page-log guest feature remains public-only; it does
+  not alter private membership, group encryption or blind-host control.
+- **Process checkpoints and WASI reads:** `ProcCheckpointHistory.tla` abstracts the bounded
+  checkpoint window and verifies that the fork selects a recorded identity, including after the
+  parent advances, without replenishing spent fuel. The unit test exhausts the actual 64-entry window and supplies malformed
+  derivation outputs under restricted and unrestricted `vfsAllow`. Layer 3 resumes both a retained
+  historical fork and a process promoted from the same real Wasm checkpoint.
+  `wasi-proc-v3.test.ts` checks selective user reads, changed/missing entries and wildcard
+  enumeration, and the declared-write and metering boundaries of `topic_write`. These imports do
+  not alter governance; they supply deterministic data to the existing derivation and staging paths.
+- **Scratchpad isolation:** `ScratchpadIsolation.tla` abstracts separate stores, interruption,
+  fetch/retry and disposal. The end-to-end cold reader test withholds a Wasm node, then runs the
+  same reducer and staged VFS command as its parent after recovery, and checks the persistent store
+  and parent CAS remain unchanged. Scratchpads do not participate in settlement or publish
+  authority. Private scratchpads still require a held group key and inherit the parent's scoped CAS.
 
 ### Verifier identity and scope
 

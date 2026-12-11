@@ -6161,13 +6161,20 @@ export interface CandidateState {
 /** A program a candidate runs a topic under instead of its binding's (`LogSession.openCandidate`). */
 export type CandidateProgram = Pick<BindRegister, 'module' | 'exportName' | 'imports' | 'builtins' | 'config'>
 
+interface CandidateSimulationOptions {
+  readonly authorTimeMs?: number
+  readonly commandId?: string
+  readonly target?: FactTarget
+  readonly assumes?: readonly FactAssumption[]
+}
+
 /** An isolated candidate of one domain (`LogSession.openCandidate`): its base state, and what writes do to it. */
 export interface DomainCandidate extends CandidateState {
   readonly domain: string
   /** Fold `parts` as one write signed here onto a fresh copy of the base: the outcome and the state after it. */
   simulate(
     parts: readonly { readonly topic: string; readonly command: string; readonly input: unknown }[],
-    options?: { readonly authorTimeMs?: number; readonly assumes?: readonly FactAssumption[] },
+    options?: CandidateSimulationOptions,
   ): Promise<CandidateState & { readonly factId: string; readonly outcomes: readonly CommandOutcomeRecord[] }>
 }
 
@@ -6617,6 +6624,7 @@ export class LogSession {
   #authorityView: LogAuthorityView | null = null
   #takeovers: readonly SequencerTakeover[] = []
   readonly #modulePrograms: ModulePrograms | null
+  readonly #deriveOptions: NonNullable<LogSessionOptions['modules']>['derive']
   readonly #store: LogSessionStore | null
   readonly #onBindings: (() => void) | undefined
 
@@ -6629,7 +6637,7 @@ export class LogSession {
     this.#now = options.now ?? Date.now
     this.#store = options.store === undefined ? null : new LogSessionStore(options.store, options.logId)
     const modules = options.modules === undefined ? undefined : { ...options.modules }
-    const derive = captureLogDeriveOptions(modules?.derive)
+    const derive = this.#deriveOptions = captureLogDeriveOptions(modules?.derive)
     if (modules !== undefined) this.#claimBacklog = []
     this.#modulePrograms = modules === undefined ? null : new ModulePrograms({
       logId: options.logId,
@@ -8054,7 +8062,16 @@ export class LogSession {
       const host = this.host
       return fetchBoundedContent(cas, hashes, limits, host === null ? undefined : requested => host.getContent(this.logId, requested, { encodings: ['deflate-raw'] }))
     }
-    if (cas === undefined || !this.host) return 0
+    return cas === undefined ? 0 : this.#fetchContentInto(cas, hashes, progress)
+  }
+
+  async #fetchContentInto(cas: ContentAddressedStore, hashes: readonly string[], progress?: {
+    readonly onBytes?: (bytes: number) => void
+    readonly signal?: AbortSignal
+    readonly links?: false
+  }): Promise<number> {
+    const host = this.host
+    if (host === null) return 0
     const want = [...new Set(hashes)]
     const seen = new Set<string>()
     let fetched = 0
@@ -8070,7 +8087,7 @@ export class LogSession {
         else if (progress?.links !== false) for (const link of node.links) if (!seen.has(link)) want.push(link)
       }
       if (todo.length === 0) continue
-      const got = await this.host.getContent(this.logId, todo, { encodings: ['deflate-raw'] })
+      const got = await host.getContent(this.logId, todo, { encodings: ['deflate-raw'] })
       if (got.absent.length > 0) throw new Error(`CONTENT_MISSING:${got.absent[0]}`)
       // Compressed bodies inflate to the plain bytes `putManyVerified` checks, and links are read from those.
       const inflate = { inflated: 0 }
@@ -8570,7 +8587,7 @@ export class LogSession {
    * when the content cannot be fetched: a hash in `tried` (already fetched for in this pass) is not
    * asked for again.
    */
-  async #fold(engine: DomainFoldEngine, params: ApplyBatchParams, tried: Set<string> = new Set()): Promise<ApplyBatchResult> {
+  async #fold(engine: DomainFoldEngine, params: ApplyBatchParams, tried = new Set<string>(), fetchMissing = (hashes: readonly string[]) => this.fetchContent(hashes)): Promise<ApplyBatchResult> {
     const outcomes: CommandOutcomeRecord[] = []
     let done = 0
     let fuel = params.statementFuelUsed ?? 0
@@ -8587,7 +8604,7 @@ export class LogSession {
         const fresh = err.reason === 'missing-content' ? err.missing.filter(h => !tried.has(h)) : []
         if (fresh.length > 0) {
           for (const h of fresh) tried.add(h)
-          if (await this.fetchContent(fresh).then(() => true, () => false)) continue
+          if (await fetchMissing(fresh).then(() => true, () => false)) continue
         }
         throw new FoldInterruptedError({
           reason: err.reason,
@@ -9105,6 +9122,10 @@ export class LogSession {
     })
   }
 
+  // Keep the nonce of an explicit, exact simulation so a matching authoring preflight asks
+  // the existing derivation tables for the same intent. Never reserve or consume a command id.
+  readonly #simulatedNonces = new Map<string, Uint8Array>()
+
   /** Sign, fold, store and queue one authored fact (`authorCommand`, `publishAttestations`). */
   async #commitAuthored(domain: string, unsigned: UnsignedFact, options: {
     readonly nowMs: number
@@ -9128,7 +9149,18 @@ export class LogSession {
     const deferExecution = options.attest === 'deferred' && this.#host !== null && this.#online
     // The preflight and final fold see the same canonical key order. Otherwise a reducer
     // deriving from JSON.stringify(input) could attest a different run than readers request.
-    let fact = decodeSignedFact(encodeSignedFact(signFact(declare(unsigned), this.identity.signingSeed)))
+    const authored = declare(unsigned)
+    let candidate = authored
+    if (authored.commandId !== undefined) {
+      const { nonce: _nonce, ...core } = authored
+      const key = computeIntentId(core)
+      const simulated = this.#simulatedNonces.get(key)
+      if (simulated !== undefined) {
+        this.#simulatedNonces.delete(key)
+        candidate = { ...authored, nonce: simulated }
+      }
+    }
+    let fact = decodeSignedFact(encodeSignedFact(signFact(candidate, this.identity.signingSeed)))
     const { outcomes, factId } = await this.#withDomainLock(domain, async () => {
       if (options.attest === true && this.#canIAttest(fact, options.nowMs)) {
         const executions = await this.#attestDerivations(domain, fact, options.nowMs)
@@ -9257,17 +9289,13 @@ export class LogSession {
    * stored, sent or shown to the live engine. Returns each part's outcome and the touched topics'
    * state after it.
    */
-  async simulateCommand(params: {
+  async simulateCommand(params: CandidateSimulationOptions & {
     readonly domain: string
     readonly parts: readonly { readonly topic: string; readonly command: string; readonly input: unknown }[]
-    readonly authorTimeMs?: number
-    readonly assumes?: readonly FactAssumption[]
   }): Promise<{ readonly outcomes: readonly CommandOutcomeRecord[]; readonly topicStates: Readonly<Record<string, unknown>> }> {
-    const candidate = await this.openCandidate(params.domain)
-    const run = await candidate.simulate(params.parts, {
-      ...(params.authorTimeMs !== undefined ? { authorTimeMs: params.authorTimeMs } : {}),
-      ...(params.assumes !== undefined ? { assumes: params.assumes } : {}),
-    })
+    const { domain, parts, ...options } = params
+    const candidate = await this.openCandidate(domain)
+    const run = await candidate.simulate(parts, options)
     const topicStates: Record<string, unknown> = {}
     for (const topic of new Set(params.parts.map(p => p.topic))) topicStates[topic] = run.topicState(topic)
     return { outcomes: run.outcomes, topicStates }
@@ -9287,7 +9315,8 @@ export class LogSession {
     await this.#syncBindings(this.#engines.get(domain)!, domain, Number.MAX_SAFE_INTEGER)
     const base = this.#engines.get(domain)!.clone()
     // Topics the caller runs under another program in this candidate only (their state as it is)
-    for (const [topic, p] of Object.entries(options.programs ?? {})) {
+    const overrides = Object.entries(options.programs ?? {})
+    for (const [topic, p] of overrides) {
       if (this.domainOfTopic(topic) !== domain) throw new Error(`UNKNOWN_TOPIC:${topic}`)
       if (this.#modulePrograms === null) throw new Error('SESSION_NO_MODULE_PROGRAMS')
       const binding: BindRegister = {
@@ -9314,19 +9343,24 @@ export class LogSession {
           v: 1,
           author: this.identity.publicKey,
           authorTime: nowMs,
-          target: { kind: 'log', logId: this.logId },
+          target: spec.label === 'public' && !this.#authorityAllowsMe('write') && this.#authorityView?.latest().registers.guestWrites != null
+            ? { kind: 'log', logId: this.logId } : (options.target ?? { kind: 'log', logId: this.logId }),
           label: spec.label,
           ...(epoch !== undefined ? { epoch } : {}),
           parts: [
             ...parts.map(p => ({ kind: 'command' as const, topic: p.topic, command: p.command, input: p.input })),
             ...this.#guestCredentialParts(spec),
           ],
-          nonce: globalThis.crypto.getRandomValues(new Uint8Array(12)),
+          ...(options.commandId !== undefined ? { commandId: options.commandId } : {}),
           ...(options.assumes !== undefined && options.assumes.length > 0 ? { assumes: options.assumes } : {}),
         }
         // Declared as the write would be, so the candidate reads what the write would read
         const content = this.#declarations(unsigned)
-        const fact = signFact(content.length > 0 ? { ...unsigned, content } : unsigned, this.identity.signingSeed)
+        const core = content.length > 0 ? { ...unsigned, content } : unsigned
+        const cacheKey = options.commandId === undefined || options.authorTimeMs === undefined || overrides.length > 0
+          ? null : computeIntentId(core)
+        const nonce = (cacheKey === null ? undefined : this.#simulatedNonces.get(cacheKey)) ?? globalThis.crypto.getRandomValues(new Uint8Array(12))
+        const fact = decodeSignedFact(encodeSignedFact(signFact({ ...core, nonce }, this.identity.signingSeed)))
         const engine = base.clone()
         this.#suppressPendingAttestations++
         let outcomes: readonly CommandOutcomeRecord[]
@@ -9341,6 +9375,10 @@ export class LogSession {
         } finally {
           this.#suppressPendingAttestations--
         }
+        if (cacheKey !== null && outcomes.length > 0) {
+          this.#simulatedNonces.set(cacheKey, nonce)
+          if (this.#simulatedNonces.size > 64) this.#simulatedNonces.delete(this.#simulatedNonces.keys().next().value!)
+        }
         return { ...view(engine), factId: computeFactId(fact), outcomes }
       },
     }
@@ -9351,15 +9389,63 @@ export class LogSession {
    * Runs real bindings, derivations (`chronolog:derive`), and `applyFrom` without mutating or
    * publishing to the parent log, and can reset/rebase onto the parent log's latest state.
    */
-  async openBranch(domain: string): Promise<SessionBranchEngine> {
+  async openBranch(domain: string, options: { readonly scratchpad?: boolean } = {}): Promise<SessionBranchEngine> {
     const spec = this.#domainSpecs.get(domain)
     if (!spec) throw new Error(`SESSION_UNKNOWN_DOMAIN:${domain}`)
-    const cloneParent = async (): Promise<DomainFoldEngine> => {
-      const live = this.#engines.get(domain)!
-      await this.#syncBindings(live, domain, Number.MAX_SAFE_INTEGER)
-      return live.clone()
+    let scratchPrograms: ModulePrograms | null = null
+    const abort = new AbortController()
+    if (options.scratchpad === true) {
+      const parent = this.#modulePrograms?.options
+      if (parent === undefined) throw new Error('SESSION_NO_MODULE_PROGRAMS')
+      if (spec.label !== 'public' && this.getGroupKey(spec.label) === null) throw new Error('BRANCH_DOMAIN_LOCKED')
+      await this.#ensureDerivations()
+      const cas = parent.cas.createOverlay({ readThrough: true })
+      const derive = this.#deriveOptions
+      scratchPrograms = new ModulePrograms({
+        ...parent, cas,
+        deriveHost: binding => {
+          const descriptors = bindingDerivations(binding)
+          if (descriptors === null) return undefined
+          return new this.#derivations!.DerivationTable({
+            cas, sandbox: parent.sandbox, logId: this.logId, allowed: new Set(descriptors), policy: { mode: 'execute' },
+            ...(spec.label !== 'public' ? { refuse: 'DERIVE_PRIVATE_DOMAIN_UNSUPPORTED' } : {}),
+            ...(derive?.continuationRunners === undefined ? {} : { continuationRunners: derive.continuationRunners }),
+            ...(derive?.maxContinuationReplaySteps === undefined ? {} : { maxContinuationReplaySteps: derive.maxContinuationReplaySteps }),
+            isDeterministicCode: isDeterministicSandboxCode,
+          })
+        },
+      })
     }
-    let current = await cloneParent()
+    const fetchScratch = async (hashes: readonly string[]): Promise<number> => {
+      abort.signal.throwIfAborted()
+      return this.#fetchContentInto(scratchPrograms!.options.cas, hashes, { signal: abort.signal })
+    }
+    const cloneParent = async (): Promise<DomainFoldEngine> => {
+      abort.signal.throwIfAborted()
+      const live = this.#engines.get(domain)!
+      if (scratchPrograms === null) {
+        await this.#syncBindings(live, domain, Number.MAX_SAFE_INTEGER)
+        return live.clone()
+      }
+      const clone = live.clone()
+      for (const binding of this.#authorityView?.bindings(Number.MAX_SAFE_INTEGER).values() ?? []) {
+        if (binding.domain !== domain) continue
+        clone.registerProgram(scratchPrograms.forBinding(binding))
+        if (clone.getBinding(binding.topic) !== binding.programHash) clone.rebind(binding.topic, binding.programHash, binding.initialState)
+      }
+      for (const hash of clone.topicPrograms().values()) {
+        const binding = this.#modulePrograms?.get(hash, domain)?.binding
+        if (scratchPrograms.get(hash, domain) !== undefined) continue
+        if (binding === undefined) throw new Error('BRANCH_SCRATCHPAD_UNSUPPORTED_PROGRAM')
+        clone.registerProgram(scratchPrograms.forBinding(binding))
+      }
+      return clone
+    }
+    let current: DomainFoldEngine | null = await cloneParent()
+    const active = (): DomainFoldEngine => {
+      if (current === null) throw new Error('BRANCH_CLOSED')
+      return current
+    }
     const buildFact = (
       parts: readonly { readonly topic: string; readonly command: string; readonly input: unknown }[],
       options: { readonly authorTimeMs?: number; readonly assumes?: readonly FactAssumption[] } = {},
@@ -9395,46 +9481,80 @@ export class LogSession {
       options?: { readonly authorTimeMs?: number; readonly assumes?: readonly FactAssumption[] },
     ) => {
       const { fact, nowMs } = buildFact(parts, options)
-      this.#suppressPendingAttestations++
+      const base = this.#makeAuthorityOracle(Object.fromEntries(this.#latestForeignCut.entries()))
+      const authority: AuthorityOracle = scratchPrograms === null ? base : {
+        ...base,
+        // Local writes are admitted as guests without granting any ctx.can capability. Existing
+        // membership and role checks, path seals and program policy still apply.
+        guest: (request, topic, position, timeMs) => base.guest?.(request, topic, position, timeMs) ??
+          (engine.getBinding(topic) === undefined ? undefined : { account: base.account?.(this.identity.publicKeyHex, position) ?? null }),
+      }
+      const scratchpad = scratchPrograms !== null
+      if (!scratchpad) this.#suppressPendingAttestations++
       try {
         const { outcomes } = await this.#fold(engine, {
           facts: [fact],
           authorityPosition: Number.MAX_SAFE_INTEGER,
-          authority: this.#makeAuthorityOracle(Object.fromEntries(this.#latestForeignCut.entries())),
+          authority,
           statementTimeMs: nowMs,
           isSettled: false,
-        })
+        }, undefined, scratchpad ? fetchScratch : undefined)
         return { factId: computeFactId(fact), outcomes }
       } finally {
-        this.#suppressPendingAttestations--
+        if (!scratchpad) this.#suppressPendingAttestations--
       }
     }
     return {
       domain,
-      topicState: topic => current.getTopicState(topic),
-      query: (topic, input) => this.#queryEngine(current, topic, input),
+      topicState: topic => active().getTopicState(topic),
+      query: async (topic, input) => {
+        const engine = active()
+        const programs = scratchPrograms
+        const tried = new Set<string>()
+        for (;;) {
+          try {
+            const value = await this.#queryEngine(engine, topic, input, programs ?? undefined)
+            abort.signal.throwIfAborted()
+            return value
+          } catch (err) {
+            if (programs === null || !(err instanceof Error) || !('code' in err) || err.code !== 'MISSING_DEPENDENCY' ||
+                !('hash' in err) || typeof err.hash !== 'string' || tried.has(err.hash)) throw err
+            tried.add(err.hash)
+            if (await fetchScratch([err.hash]) === 0) throw err
+          }
+        }
+      },
       apply: async (parts, options) => {
-        const next = current.clone()
+        const next = active().clone()
         const { factId, outcomes } = await foldOn(next, parts, options)
         const accepted = outcomes.length > 0 && outcomes.every(o => o.status === 'accepted')
+        abort.signal.throwIfAborted()
         if (accepted) current = next
-        return { factId, accepted, outcomes, topicStates: snapshotStates(current) }
+        return { factId, accepted, outcomes, topicStates: snapshotStates(active()) }
       },
       simulate: async (parts, options) => {
-        const probe = current.clone()
+        const probe = active().clone()
         const { factId, outcomes } = await foldOn(probe, parts, options)
+        abort.signal.throwIfAborted()
         return { factId, outcomes, topicStates: snapshotStates(probe) }
       },
       resetToParent: async () => {
-        current = await cloneParent()
+        const parent = await cloneParent()
+        abort.signal.throwIfAborted()
+        current = parent
+      },
+      close: () => {
+        abort.abort(new Error('BRANCH_CLOSED'))
+        current = null
+        scratchPrograms = null
       },
     }
   }
 
   /** A topic's `query(state, input, ctx)` against `engine`'s state, through the program the engine binds. */
-  async #queryEngine(engine: DomainFoldEngine, topic: string, input: unknown): Promise<unknown> {
+  async #queryEngine(engine: DomainFoldEngine, topic: string, input: unknown, programs = this.#modulePrograms): Promise<unknown> {
     const hash = engine.getBinding(topic)
-    const program = hash === undefined ? undefined : this.#modulePrograms?.get(hash, engine.domain)
+    const program = hash === undefined ? undefined : programs?.get(hash, engine.domain)
     if (program === undefined) throw new Error(`SESSION_TOPIC_NOT_QUERYABLE:${topic}`)
     return program.query(engine.getTopicState(topic), input, this.#programReadContext(engine))
   }

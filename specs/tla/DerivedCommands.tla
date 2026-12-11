@@ -10,9 +10,14 @@
 \* output (read-set completeness); a dishonest claim that holds for the drive is challenged by some
 \* executing replica before its challenge window closes.
 EXTENDS Naturals
-VARIABLES out, basis, missing, challenged, closed, released, reads, seen, at, honest, decider
-vars == <<out, basis, missing, challenged, closed, released, reads, seen, at, honest, decider>>
+VARIABLES out, basis, missing, challenged, closed, released, reads, seen, at, honest, standing
+vars == <<out, basis, missing, challenged, closed, released, reads, seen, at, honest, standing>>
 Replicas == {"paranoid", "truster"}
+Standings == [roleOrPrincipal : BOOLEAN, accountListed : BOOLEAN, verifiedGuest : BOOLEAN,
+              bannedAccount : BOOLEAN, guestWrites : BOOLEAN, openDeciders : BOOLEAN]
+CanDecide(s) == ~s.bannedAccount /\ (s.roleOrPrincipal \/
+  (s.guestWrites /\ ((s.accountListed /\ s.verifiedGuest) \/ s.openDeciders)))
+decider == CanDecide(standing)
 Other(o) == IF o = "accept" THEN "reject" ELSE "accept"
 \* The command's outcome on the drive at version v: it depends on v only if it read the written file.
 Truth(v) == IF reads /\ v = 1 THEN "reject" ELSE "accept"
@@ -20,7 +25,7 @@ Claimed == IF honest THEN Truth(seen) ELSE Other(Truth(seen))
 \* The claim's read set holds for the drive as ordered.
 Valid == ~reads \/ seen = at
 Init ==
-  /\ reads \in BOOLEAN /\ seen \in 0..1 /\ at \in 0..1 /\ honest \in BOOLEAN /\ decider \in BOOLEAN
+  /\ reads \in BOOLEAN /\ seen \in 0..1 /\ at \in 0..1 /\ honest \in BOOLEAN /\ standing \in Standings
   /\ out = [r \in Replicas |-> "none"]
   /\ basis = [r \in Replicas |-> "none"]
   /\ missing \in [Replicas -> BOOLEAN]
@@ -31,35 +36,35 @@ Execute(r) ==
   /\ (r = "paranoid" \/ ~Valid \/ ~decider)
   /\ out' = [out EXCEPT ![r] = Truth(at)]
   /\ basis' = [basis EXCEPT ![r] = "executed"]
-  /\ UNCHANGED <<missing, challenged, closed, released, reads, seen, at, honest, decider>>
+  /\ UNCHANGED <<missing, challenged, closed, released, reads, seen, at, honest, standing>>
 FoldClaim(r) ==
   /\ basis[r] = "none" /\ r = "truster" /\ Valid /\ decider
   /\ out' = [out EXCEPT ![r] = Claimed]
   /\ basis' = [basis EXCEPT ![r] = "claimed"]
-  /\ UNCHANGED <<missing, challenged, closed, released, reads, seen, at, honest, decider>>
+  /\ UNCHANGED <<missing, challenged, closed, released, reads, seen, at, honest, standing>>
 Fetch(r) ==
   /\ missing[r]
   /\ missing' = [missing EXCEPT ![r] = FALSE]
-  /\ UNCHANGED <<out, basis, challenged, closed, released, reads, seen, at, honest, decider>>
+  /\ UNCHANGED <<out, basis, challenged, closed, released, reads, seen, at, honest, standing>>
 Challenge ==
   /\ ~challenged /\ ~closed /\ Valid /\ decider /\ Claimed # Truth(at)
   /\ \E r \in Replicas : basis[r] = "executed"
   /\ challenged' = TRUE
-  /\ UNCHANGED <<out, basis, missing, closed, released, reads, seen, at, honest, decider>>
+  /\ UNCHANGED <<out, basis, missing, closed, released, reads, seen, at, honest, standing>>
 Rewind(r) ==
   /\ basis[r] = "claimed" /\ challenged
   /\ out' = [out EXCEPT ![r] = "none"]
   /\ basis' = [basis EXCEPT ![r] = "none"]
-  /\ UNCHANGED <<missing, challenged, closed, released, reads, seen, at, honest, decider>>
+  /\ UNCHANGED <<missing, challenged, closed, released, reads, seen, at, honest, standing>>
 Close ==
   /\ ~closed /\ (honest \/ challenged \/ ~Valid \/ ~decider)
   /\ closed' = TRUE
-  /\ UNCHANGED <<out, basis, missing, challenged, released, reads, seen, at, honest, decider>>
+  /\ UNCHANGED <<out, basis, missing, challenged, released, reads, seen, at, honest, standing>>
 Release(r) ==
   /\ ~released[r] /\ out[r] # "none"
   /\ (basis[r] = "executed" \/ (basis[r] = "claimed" /\ closed /\ ~challenged))
   /\ released' = [released EXCEPT ![r] = TRUE]
-  /\ UNCHANGED <<out, basis, missing, challenged, closed, reads, seen, at, honest, decider>>
+  /\ UNCHANGED <<out, basis, missing, challenged, closed, reads, seen, at, honest, standing>>
 Next ==
   \/ \E r \in Replicas : Execute(r) \/ FoldClaim(r) \/ Fetch(r) \/ Rewind(r) \/ Release(r)
   \/ Challenge \/ Close
@@ -69,10 +74,13 @@ TypeOK ==
   /\ missing \in [Replicas -> BOOLEAN]
   /\ challenged \in BOOLEAN /\ closed \in BOOLEAN
   /\ released \in [Replicas -> BOOLEAN]
-  /\ reads \in BOOLEAN /\ seen \in 0..1 /\ at \in 0..1 /\ honest \in BOOLEAN /\ decider \in BOOLEAN
+  /\ reads \in BOOLEAN /\ seen \in 0..1 /\ at \in 0..1 /\ honest \in BOOLEAN /\ standing \in Standings
 \* A replica's result is final when it executed, or took a claim whose window closed unchallenged.
 Final(r) == basis[r] = "executed" \/ (basis[r] = "claimed" /\ closed /\ ~challenged)
 ParanoidNeverFromClaims == basis["paranoid"] # "claimed"
+NoBannedAccountClaim == \A r \in Replicas : basis[r] = "claimed" => ~standing.bannedAccount
+AllowlistRequiresCredential == \A r \in Replicas :
+  (basis[r] = "claimed" /\ ~standing.roleOrPrincipal /\ ~standing.openDeciders) => standing.verifiedGuest
 ClaimRequiresDecider == \A r \in Replicas : basis[r] = "claimed" => decider
 NoReleaseFromChallengeableClaim == \A r \in Replicas : (released[r] /\ basis[r] = "claimed") => closed
 ReleasedIsExecutionResult == \A r \in Replicas : released[r] => out[r] = Truth(at)

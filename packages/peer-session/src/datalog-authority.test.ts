@@ -1732,10 +1732,13 @@ describe('derivation_deciders authority register', () => {
       derivationDeciders: { roles: ['admin'], guests: 'none', accounts: ['acct:bot'] },
     }]).ok).toBe(true)
     expect(canDecideDerivation(s.genesis, s.regs(), bot.publicKeyHex, { fact: botFact, timeMs: nowMs })).toBe(true)
+    expect(canDecideDerivation(s.genesis, s.regs(), bot.publicKeyHex, { fact: botFact, timeMs: botBody.expiresAtMs + 1 })).toBe(false)
+    expect(canDecideDerivation(s.genesis, s.regs(), bot.publicKeyHex, { fact: { ...botFact, author: anon.publicKey }, timeMs: nowMs })).toBe(false)
+    expect(canDecideDerivation(s.genesis, s.regs(), bot.publicKeyHex, { fact: { ...botFact, target: { kind: 'log', logId: 'e'.repeat(64) } }, timeMs: nowMs })).toBe(false)
     expect(canDecideDerivation(s.genesis, s.regs(), anon.publicKeyHex)).toBe(false)
 
     expect(s.submit(s.owner, [
-      { relation: 'derivation_deciders', derivationDeciders: { roles: ['writer'], guests: 'anyone', accounts: ['acct:bot'] } },
+      { relation: 'derivation_deciders', derivationDeciders: { roles: ['writer'], guests: 'anyone', accounts: ['acct:bot'], principals: [bot.publicKeyHex] } },
       { relation: 'ban', subject: 'account:acct:bot', banned: true },
     ]).ok).toBe(true)
     expect(canDecideDerivation(s.genesis, s.regs(), bot.publicKeyHex, { fact: botFact, timeMs: nowMs })).toBe(false)

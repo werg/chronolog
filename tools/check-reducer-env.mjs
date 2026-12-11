@@ -63,10 +63,11 @@ function extractSourceExports(src) {
 const declared = parseAmbientDeclarations(envText)
 const errors = []
 
-// 1. Verify all 6 sandbox builtins match quickjs-sandbox.ts shims
+// 1. Verify builtin exports match quickjs-sandbox.ts shims
 const shimMap = {
   'chronolog:crypto': /const CRYPTO_MODULE_SHIM = `([\s\S]*?)`/u,
   'chronolog:cas': /const CAS_MODULE_SHIM = `([\s\S]*?)`/u,
+  'chronolog:blob': /const BLOB_MODULE_SHIM = `([\s\S]*?)`/u,
   'chronolog:wasm': /const WASM_MODULE_SHIM = `([\s\S]*?)`/u,
   'chronolog:sqlite': /const SQLITE_MODULE_SHIM = `([\s\S]*?)`/u,
   'chronolog:pages': /export const PAGES_MODULE_SHIM = `([\s\S]*?)`/u,

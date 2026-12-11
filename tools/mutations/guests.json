@@ -86,5 +86,29 @@
     "replace": "if (false && claimIntentIds.length > 0 && !canDecideDerivation(genesis, log.authority, bytesToHex(fact.author), { fact, timeMs: this.#tick(log) })) {",
     "suite": "packages/verify/src/derivation-deciders.test.ts",
     "test": "blocks unauthorized guest claims at ingress and on claims-only replicas, while honoring role tightening and bans"
+  },
+  {
+    "id": "guests-deny-native-vfs",
+    "source": "packages/materializer/src/std-programs.generated.ts",
+    "find": "const TREE_ROOT_REF = /^cas:sha256-[0-9a-f]{64}$/;\\n\\nfunction canWrite(ctx, tx) {\\n  if (tx.guest !== undefined) return true;",
+    "replace": "const TREE_ROOT_REF = /^cas:sha256-[0-9a-f]{64}$/;\\n\\nfunction canWrite(ctx, tx) {",
+    "suite": "packages/peer-session/src/log-guest-writes.test.ts",
+    "test": "runs admitted guests on native VFS, SQL, and proc-tree commands without granting writer standing"
+  },
+  {
+    "id": "guests-decider-ignore-account-ban",
+    "source": "packages/peer-session/src/datalog-authority.ts",
+    "find": "if (regs.banned?.has(accountBanSubject(c.accountId))) return false",
+    "replace": "if (false && regs.banned?.has(accountBanSubject(c.accountId))) return false",
+    "suite": "packages/verify/src/derivation-deciders.test.ts",
+    "test": "preserves derivation_deciders across checkpoints and cold reopen, and supports signed-in account allowlist and public demo opt-in"
+  },
+  {
+    "id": "guests-decider-reuse-revoked-quorum",
+    "source": "packages/materializer/src/derivation-table.ts",
+    "find": "if (a === undefined || (a.basis === 'claimed' && !this.#hasCurrentClaimQuorum(a))) return undefined",
+    "replace": "if (a === undefined) return undefined",
+    "suite": "packages/verify/src/derivation-deciders.test.ts",
+    "test": "requires a current claim quorum on both warm reuse and cold continuation after an account ban"
   }
 ]

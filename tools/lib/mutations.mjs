@@ -3,7 +3,7 @@ import { readFileSync, readdirSync } from 'node:fs'
 import { basename, join, resolve } from 'node:path'
 
 const root = resolve(import.meta.dirname, '../..')
-const minimum = { guests: 8, lean: 5, proofs: 4, quickjs: 5, recovery: 6, reducer: 6, wasm: 4 }
+const minimum = { ecosystem: 12, guests: 14, lean: 5, proofs: 4, quickjs: 5, recovery: 7, reducer: 6, wasm: 7 }
 
 export function applyMutation(code, { id, find, replace }) {
   const start = code.indexOf(find)
@@ -29,7 +29,8 @@ export function inventory(directory = join(root, 'tools/mutations')) {
       const proof = group === 'proofs'
       const validTarget = proof
         ? /^specs\/lean\/\w+\.lean$/u.test(source) && typeof c.diagnostic === 'string' && c.diagnostic.trim()
-        : /^packages\/[\w-]+\/src\/(?:[\w-]+\/)*[\w-]+\.ts$/u.test(source) &&
+        : (/^packages\/[\w-]+\/src\/(?:[\w-]+\/)*[\w-]+\.ts$/u.test(source) ||
+            source === 'packages/materializer/src/std-programs.generated.ts') &&
           /^packages\/[\w-]+\/src\/(?:[\w-]+\/)*[\w-]+\.test\.ts$/u.test(suite)
       if (!validTarget || !/^[a-z][a-z0-9-]+$/u.test(id) || !id.startsWith(group + '-') || ids.has(id) ||
           typeof test !== 'string' || !test.trim() || typeof find !== 'string' || typeof replace !== 'string') {

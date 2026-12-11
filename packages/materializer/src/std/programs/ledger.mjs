@@ -46,7 +46,7 @@ export const doubleEntryLedgerComponent = {
     const input = tx.payload;
     if (!input || typeof input !== 'object') return { ok: false, code: 'invalid_input' };
     const isAdmin = hasCap(ctx, 'administrator', tx.author);
-    const isWriter = isAdmin || hasCap(ctx, 'writer', tx.author);
+    const isWriter = tx.guest !== undefined || isAdmin || hasCap(ctx, 'writer', tx.author);
     const nowMs = Number(tx.authorTimestampMs || 0);
     const action = typeof input.action === 'string' ? input.action : 'post';
 

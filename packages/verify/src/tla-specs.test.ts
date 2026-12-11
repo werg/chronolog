@@ -111,11 +111,24 @@ const mutations: Record<string, readonly [Mutation, ...Mutation[]]> = {
     ['a non-member advancing the cut', 'RelayAuthorized(d, base) == MemberIn(d, base)', 'RelayAuthorized(d, base) == TRUE', 'NoOutsiderAdvance'],
   ],
   DerivedCommands: [
+    ['allowing banned accounts on the derivation allowlist', 'CanDecide(s) == ~s.bannedAccount /\\ (s.roleOrPrincipal \\/', 'CanDecide(s) == (s.roleOrPrincipal \\/', 'NoBannedAccountClaim'],
+    ['allowlisting an unverified guest account', '(s.accountListed /\\ s.verifiedGuest)', 's.accountListed', 'AllowlistRequiresCredential'],
     ['releasing a claim before its challenge window closes', '(basis[r] = "claimed" /\\ closed /\\ ~challenged)', 'basis[r] = "claimed"', 'NoReleaseFromChallengeableClaim'],
     ['a paranoid replica folding claims', '/\\ basis[r] = "none" /\\ r = "truster" /\\ Valid /\\ decider', '/\\ basis[r] = "none" /\\ Valid /\\ decider', 'ParanoidNeverFromClaims'],
     ['taking a claim whose read set does not hold', '/\\ basis[r] = "none" /\\ r = "truster" /\\ Valid /\\ decider', '/\\ basis[r] = "none" /\\ r = "truster" /\\ decider', 'FinalResultsAgree'],
     ['folding a claim from an unauthorized signer', '/\\ basis[r] = "none" /\\ r = "truster" /\\ Valid /\\ decider', '/\\ basis[r] = "none" /\\ r = "truster" /\\ Valid', 'ClaimRequiresDecider'],
     ['a host fault folded as a rejection', "/\\ basis[r] = \"none\" /\\ ~missing[r]\n  /\\ (r = \"paranoid\" \\/ ~Valid \\/ ~decider)\n  /\\ out' = [out EXCEPT ![r] = Truth(at)]", "/\\ basis[r] = \"none\"\n  /\\ (r = \"paranoid\" \\/ ~Valid \\/ ~decider)\n  /\\ out' = [out EXCEPT ![r] = IF missing[r] THEN \"reject\" ELSE Truth(at)]", 'FinalResultsAgree'],
+  ],
+  ProcCheckpointHistory: [
+    ['retaining expired checkpoints', "retained' = Window(step')", "retained' = retained \\cup {step'}", 'BoundedHistory'],
+    ['forking from an unrecorded checkpoint', '/\\ i \\in retained', '/\\ TRUE', 'RecordedAtFork'],
+    ['using the latest checkpoint instead of the selected one', "child' = i", "child' = step", 'ChildSharesSelected'],
+    ['restoring spent fuel from an older checkpoint', "fuel' = fuel + 1", "fuel' = child + 1", 'NoFuelReplenished'],
+  ],
+  ScratchpadIsolation: [
+    ['putting cold scratch dependencies in the parent CAS', '/\\ UNCHANGED <<phase, parent, result>>', "/\\ parent' = parent \\cup {\"cold\"}\n  /\\ UNCHANGED <<phase, result>>", 'ParentUnchangedByScratch'],
+    ['deciding before fault-in', "result' = IF Needed THEN \"accepted\" ELSE \"waiting\"", "result' = \"accepted\"", 'AcceptedOnlyAfterFaultIn'],
+    ['retaining scratch nodes on close', "/\\ overlay' = {}", '/\\ UNCHANGED overlay', 'CloseDiscards'],
   ],
   EffectReleaseAndDelivery: [
     ['retrying uncooperative sink after unknown outcome', '/\\ ~(mode = "uncooperative" /\\ attempts > 0)', '/\\ TRUE', 'UncooperativeSingleAttempt'],

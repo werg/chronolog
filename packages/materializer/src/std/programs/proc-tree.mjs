@@ -71,10 +71,11 @@ function principalOf(tx) {
   return typeof tx.account === 'string' && tx.account !== '' ? tx.account : String(tx.author);
 }
 
-function hasWriter(ctx, author) {
+function canWrite(ctx, tx) {
+  if (tx.guest !== undefined) return true;
   const cfg = ctx.config && typeof ctx.config === 'object' ? ctx.config : {};
   if (cfg.allowPublicWrite === true) return true;
-  return ctx.can('writer', author);
+  return ctx.can('writer', tx.author);
 }
 
 function parseRule(raw, fallback) {
@@ -92,7 +93,7 @@ function checkPermission(rule, proc, tx, ctx) {
   const who = principalOf(tx);
   if (rule === 'anyone') return true;
   if (rule === 'owner') return who === proc.owner || tx.author === proc.ownerKey;
-  if (rule === 'writers') return hasWriter(ctx, tx.author);
+  if (rule === 'writers') return canWrite(ctx, tx);
   if (rule === 'admins') return false;
   if (rule && typeof rule === 'object' && Array.isArray(rule.principals)) {
     return rule.principals.includes(who) || rule.principals.includes(String(tx.author));
@@ -153,6 +154,27 @@ function attenuate(ceiling, request) {
     result.fuelBudget = request.fuelBudget;
   }
   return result;
+}
+
+const STEP_HISTORY_LIMIT = 64;
+const CHECKPOINT_REF = /^cas:sha256-[a-f0-9]{64}$/;
+
+function stepRecord(proc, tx) {
+  return { step: proc.step, stepId: tx.opId, checkpointRoot: proc.checkpointRoot,
+    ramRoot: proc.ramRoot, frame: proc.frame, timeMs: proc.lastTimeMs };
+}
+
+function rememberStep(proc, tx) {
+  proc.stepHistory = [...(proc.stepHistory ?? []).slice(1 - STEP_HISTORY_LIMIT), stepRecord(proc, tx)];
+}
+
+function canStageDriveCommand(c, allowed) {
+  const path = c?.arguments?.path;
+  if (!['writeFile', 'delete', 'mkdir'].includes(c?.command) || typeof path !== 'string' ||
+      !path.startsWith('/') || path.includes('\0') || path.includes('\\') ||
+      path.slice(1).split('/').some(part => !part || part === '.' || part === '..' || part.length > 255)) return false;
+  const mounted = '/mnt' + path;
+  return allowed === undefined || allowed.some(prefix => mounted === prefix || mounted.startsWith(prefix + '/'));
 }
 
 function stageWrites(cur, ran, tx) {
@@ -243,12 +265,18 @@ function runOneQuantum(cur, proc, tx, ctx, opts) {
   if (!out || out.rejected !== undefined) {
     return { ok: false, code: 'proc:' + String(out?.rejected ?? 'quantum_failed') };
   }
-  if (budget !== undefined && !(Number(out.cumulativeFuelUsed) <= budget)) return { ok: false, code: 'proc:fuel_budget' };
+  if (typeof out.cumulativeFuelUsed !== 'string' || !/^[0-9]+$/.test(out.cumulativeFuelUsed) ||
+      !Number.isSafeInteger(out.quantumFuelUsed) || out.quantumFuelUsed < 0) return { ok: false, code: 'proc:invalid_fuel' };
+  const actual = BigInt(out.cumulativeFuelUsed);
+  const accounted = BigInt(proc.fuelUsed) + BigInt(out.quantumFuelUsed);
+  // Checkpoint rewind restores memory, not the process capability's fuel ledger.
+  const fuelUsed = actual > accounted ? actual : accounted;
+  if (budget !== undefined && fuelUsed > BigInt(budget)) return { ok: false, code: 'proc:fuel_budget' };
   const next = {
     ...proc,
     inbox: [],
     httpRequest: null,
-    fuelUsed: out.cumulativeFuelUsed,
+    fuelUsed: fuelUsed.toString(),
     openFds: out.status === 'suspended' && Array.isArray(out.openFds) ? out.openFds : [],
     step: proc.step + 1,
     lastTimeMs: nowMs,
@@ -258,18 +286,13 @@ function runOneQuantum(cur, proc, tx, ctx, opts) {
     stderr: typeof out.stderr === 'string' ? out.stderr : proc.stderr,
     frame: out.frame !== undefined ? out.frame : (proc.frame ?? null),
   };
-  const driveCommands = Array.isArray(out.commands) ? out.commands : [];
-  // Independently check every staged command, including trusted claim results,
-  // before allowing an applyFrom in the same fact.
-  if (capabilities.vfsAllow) {
-    for (const c of driveCommands) {
-      const path = c?.arguments?.path;
-      if (!['writeFile', 'delete', 'mkdir'].includes(c?.command) || typeof path !== 'string' || !path.startsWith('/') ||
-          path.split('/').some(p => p === '.' || p === '..') ||
-          !capabilities.vfsAllow.some(p => '/mnt' + path === p || ('/mnt' + path).startsWith(p + '/'))) {
-        return { ok: false, code: 'proc:path_denied' };
-      }
-    }
+  const driveCommands = out.commands ?? [];
+  // Check even trusted claim outputs and unrestricted processes before staging them.
+  if (!Array.isArray(driveCommands) || !driveCommands.every(c => canStageDriveCommand(c, capabilities.vfsAllow))) {
+    return { ok: false, code: 'proc:path_denied' };
+  }
+  if (out.writes && Object.keys(out.writes).some(topic => !capabilities.topicWrites?.includes(topic))) {
+    return { ok: false, code: 'proc:topic_denied' };
   }
 
   if (out.status === 'suspended') {
@@ -294,6 +317,7 @@ function runOneQuantum(cur, proc, tx, ctx, opts) {
       reason: waitReason,
       wakeAtMs,
     };
+    rememberStep(next, tx);
     next.stateRoot = computeProcRoot(next);
     return {
       ok: true,
@@ -312,9 +336,10 @@ function runOneQuantum(cur, proc, tx, ctx, opts) {
   if (next.lifecycle === 'ephemeral') {
     // Ephemeral processes drop checkpoints on exit to stay zero-bloat
     next.checkpointRoot = null;
-  }
-  if (out.writes && Object.keys(out.writes).some(topic => !capabilities.topicWrites?.includes(topic))) {
-    return { ok: false, code: 'proc:topic_denied' };
+    next.stepHistory = [];
+  } else {
+    // An exited step has no resumable checkpoint; do not pair its frame with an older one.
+    next.stepHistory = [...(next.stepHistory ?? []).slice(1 - STEP_HISTORY_LIMIT), { ...stepRecord(next, tx), checkpointRoot: null }];
   }
   next.stateRoot = computeProcRoot(next);
   return {
@@ -335,7 +360,7 @@ export const procTreeComponent = {
     const nowMs = Number(tx.authorTimestampMs || 0);
 
     if (action === 'spawn') {
-      if (!hasWriter(ctx, tx.author)) return { ok: false, code: 'writer_required' };
+      if (!canWrite(ctx, tx)) return { ok: false, code: 'writer_required' };
       const pid = typeof input.pid === 'string' && input.pid.length > 0 ? input.pid : tx.opId.slice(0, 16);
       if (!PID_RE.test(pid)) return { ok: false, code: 'proc:invalid_pid' };
       if (cur.procs[pid] !== undefined) return { ok: false, code: 'proc:pid_exists' };
@@ -370,6 +395,11 @@ export const procTreeComponent = {
         halt.fuelPolicy = 'lifetime';
       }
 
+      for (const root of [input.initialCheckpointRoot, input.initialRamRoot]) {
+        if (root !== undefined && root !== null && (typeof root !== 'string' || !CHECKPOINT_REF.test(root))) {
+          return { ok: false, code: 'proc:invalid_initial_root' };
+        }
+      }
       const entry = typeof input.entry === 'string' && input.entry.length > 0 ? input.entry : '_start';
       const wasi = input.wasi === true || entry === '_start';
       let proc = {
@@ -400,15 +430,16 @@ export const procTreeComponent = {
         openFds: [],
         incarnation: 1,
         step: 0,
-        checkpointRoot: typeof input.checkpointRoot === 'string' ? input.checkpointRoot : null,
-        ramRoot: typeof input.ramRoot === 'string' ? input.ramRoot : null,
+        checkpointRoot: input.initialCheckpointRoot !== undefined ? input.initialCheckpointRoot : (typeof input.checkpointRoot === 'string' ? input.checkpointRoot : null),
+        ramRoot: input.initialRamRoot !== undefined ? input.initialRamRoot : (typeof input.ramRoot === 'string' ? input.ramRoot : null),
+        stepHistory: [],
         pendingContinuation: null,
         consumedSteps: {},
         inbox: [],
         stdout: '',
         stdoutDelta: '',
         stderr: '',
-        frame: null,
+        frame: input.initialFrame ?? null,
         resultValue: null,
         exitCode: null,
         lastSignal: null,
@@ -418,6 +449,7 @@ export const procTreeComponent = {
         lastTimeMs: nowMs,
         stateRoot: null,
       };
+      rememberStep(proc, tx);
       proc.stateRoot = computeProcRoot(proc);
 
       const events = [{ type: 'proc.spawned', payload: { pid, parentPid, lifecycle, haltMode: halt.mode } }];
@@ -582,6 +614,7 @@ export const procTreeComponent = {
           pendingContinuation: null,
           nextDeadlineMs: null,
           checkpointRoot: null,
+          ...(existing.lifecycle === 'ephemeral' ? { stepHistory: [] } : {}),
           lastTimeMs: nowMs,
           step: existing.step + 1,
         };
@@ -617,8 +650,35 @@ export const procTreeComponent = {
       if (!checkPermission(existing.permissions.fork, existing, tx, ctx)) {
         return { ok: false, code: 'proc:fork_denied' };
       }
-      if (existing.status === 'exited' || existing.status === 'killed') {
+      const historical = input.fromStep !== undefined || input.fromCheckpointRoot !== undefined;
+      if (!historical && (existing.status === 'exited' || existing.status === 'killed')) {
         return { ok: false, code: 'proc:terminated' };
+      }
+      if ((input.fromStep !== undefined && (!Number.isSafeInteger(input.fromStep) || input.fromStep < 0)) ||
+          (input.fromCheckpointRoot !== undefined && (typeof input.fromCheckpointRoot !== 'string' || !CHECKPOINT_REF.test(input.fromCheckpointRoot)))) {
+        return { ok: false, code: 'proc:invalid_checkpoint_selector' };
+      }
+      let source = existing;
+      if (historical) {
+        const records = existing.stepHistory ?? [];
+        let selected = null;
+        for (let i = records.length - 1; i >= 0; i--) {
+          const record = records[i];
+          if (record.checkpointRoot !== null && (input.fromStep === undefined || input.fromStep === record.step) &&
+              (input.fromCheckpointRoot === undefined || input.fromCheckpointRoot === record.checkpointRoot)) {
+            selected = record;
+            break;
+          }
+        }
+        if (!selected && existing.status !== 'exited' && existing.status !== 'killed' && existing.checkpointRoot !== null &&
+            (input.fromStep === undefined || input.fromStep === existing.step) &&
+            (input.fromCheckpointRoot === undefined || input.fromCheckpointRoot === existing.checkpointRoot)) selected = existing;
+        if (!selected) return { ok: false, code: 'proc:unknown_checkpoint' };
+        if (selected.step !== existing.step || selected.checkpointRoot !== existing.checkpointRoot) {
+          source = { ...existing, step: selected.step, checkpointRoot: selected.checkpointRoot, ramRoot: selected.ramRoot,
+            frame: selected.frame, status: 'yielded', waitReason: null, httpRequest: null, nextDeadlineMs: null,
+            openFds: [], stdoutDelta: '', resultValue: null, exitCode: null, lastSignal: null };
+        }
       }
       const childPid = typeof input.childPid === 'string' && PID_RE.test(input.childPid)
         ? input.childPid
@@ -630,7 +690,7 @@ export const procTreeComponent = {
       }
 
       const child = {
-        ...existing,
+        ...source,
         capabilities,
         pid: childPid,
         parentPid: pid,
@@ -643,14 +703,16 @@ export const procTreeComponent = {
         vmgenid: sha256('vmgenid:fork:' + childPid + ':' + tx.opId),
         createdAtMs: nowMs,
         lastTimeMs: nowMs,
-        pendingContinuation: existing.checkpointRoot !== null ? {
+        stepHistory: [],
+        pendingContinuation: source.checkpointRoot !== null ? {
           stepId: tx.opId,
           incarnation: existing.incarnation + 1,
-          checkpointRoot: existing.checkpointRoot,
-          reason: existing.waitReason ?? 'forked',
-          wakeAtMs: existing.nextDeadlineMs,
+          checkpointRoot: source.checkpointRoot,
+          reason: source.waitReason ?? 'forked',
+          wakeAtMs: source.nextDeadlineMs,
         } : null,
       };
+      rememberStep(child, tx);
       child.stateRoot = computeProcRoot(child);
       cur.procs[pid] = { ...existing, children: [...existing.children, childPid] };
       cur.procs[childPid] = child;

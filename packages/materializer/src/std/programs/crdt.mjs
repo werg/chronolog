@@ -1,8 +1,9 @@
 import { componentProgram } from 'chronolog/reducer';
-function hasWriter(ctx, author) {
+function canWrite(ctx, tx) {
+  if (tx.guest !== undefined) return true;
   const cfg = ctx.config && typeof ctx.config === 'object' ? ctx.config : {};
   if (cfg.allowPublicWrite === true) return true;
-  return ctx.can('writer', author);
+  return ctx.can('writer', tx.author);
 }
 
 function compareStamp(a, b) {
@@ -18,7 +19,7 @@ function compareStamp(a, b) {
  */
 export const lwwMapComponent = {
   reduce(state, tx, ctx) {
-    if (!hasWriter(ctx, tx.author)) return { ok: false, code: 'writer_required' };
+    if (!canWrite(ctx, tx)) return { ok: false, code: 'writer_required' };
     const cur = state && typeof state === 'object' && state.entries && typeof state.entries === 'object'
       ? state
       : { entries: {} };
@@ -96,7 +97,7 @@ export const lwwMapComponent = {
  */
 export const orSetComponent = {
   reduce(state, tx, ctx) {
-    if (!hasWriter(ctx, tx.author)) return { ok: false, code: 'writer_required' };
+    if (!canWrite(ctx, tx)) return { ok: false, code: 'writer_required' };
     const cur = state && typeof state === 'object' && state.tags && typeof state.tags === 'object'
       ? state
       : { tags: {}, removed: {} };
@@ -158,7 +159,7 @@ export const orSetComponent = {
  */
 export const pnCounterComponent = {
   reduce(state, tx, ctx) {
-    if (!hasWriter(ctx, tx.author)) return { ok: false, code: 'writer_required' };
+    if (!canWrite(ctx, tx)) return { ok: false, code: 'writer_required' };
     const cur = state && typeof state === 'object' && state.p && state.n ? state : { p: {}, n: {} };
     const input = tx.payload;
     if (!input || typeof input !== 'object') return { ok: false, code: 'invalid_input' };
@@ -236,7 +237,7 @@ function linearizeOrderedNodes(nodes) {
  */
 export const orderedListComponent = {
   reduce(state, tx, ctx) {
-    if (!hasWriter(ctx, tx.author)) return { ok: false, code: 'writer_required' };
+    if (!canWrite(ctx, tx)) return { ok: false, code: 'writer_required' };
     const cur = state && typeof state === 'object' && state.nodes && typeof state.nodes === 'object'
       ? state
       : { nodes: {} };

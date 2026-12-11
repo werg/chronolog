@@ -1,10 +1,11 @@
 import { sha256 } from 'chronolog:crypto';
 import { componentProgram } from 'chronolog/reducer';
 
-function hasWriter(ctx, author) {
+function canWrite(ctx, tx) {
+  if (tx.guest !== undefined) return true;
   const cfg = ctx.config && typeof ctx.config === 'object' ? ctx.config : {};
   if (cfg.allowPublicWrite === true) return true;
-  return ctx.can('writer', author);
+  return ctx.can('writer', tx.author);
 }
 
 /** Consumed continuation steps and fork descriptors a process remembers (the oldest are forgotten first). */
@@ -73,7 +74,7 @@ function computeProcStateRoot(cur) {
  */
 export const procComponent = {
   reduce(state, tx, ctx) {
-    if (!hasWriter(ctx, tx.author)) return { ok: false, code: 'writer_required' };
+    if (!canWrite(ctx, tx)) return { ok: false, code: 'writer_required' };
     const cur = normalizeProc(state);
     const input = tx.payload;
     if (!input || typeof input !== 'object') return { ok: false, code: 'invalid_input' };

@@ -21,6 +21,7 @@ export const CAS_BLOB_FANOUT = 64
 export type ChronologBuiltinName =
   | 'chronolog:crypto'
   | 'chronolog:cas'
+  | 'chronolog:blob'
   | 'chronolog:sqlite'
   | 'chronolog:wasm'
   | 'chronolog:pages'
@@ -31,6 +32,7 @@ export type ChronologBuiltinName =
 const ALLOWED_BUILTINS = new Set<string>([
   'chronolog:crypto',
   'chronolog:cas',
+  'chronolog:blob',
   'chronolog:sqlite',
   'chronolog:wasm',
   'chronolog:pages',

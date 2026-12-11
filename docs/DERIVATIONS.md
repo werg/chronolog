@@ -51,6 +51,60 @@ The `wasi-proc-v3` profile (`putWasiProcV3Descriptor`, format `chronolog-wasi-pr
 - Exposes direct `chronolog_proc` host imports (`log_query`, `sql_query`, `sql_exec`, `source_query`, `source_push`, `cas_get`, `cas_put`, `sha256`, `sha1`, `deflate_raw`, `inflate_raw`, `spawn`, `await_input`, `poll_event`) and supports Asyncify 4 KiB Merkle-paged resumable continuations inside `chronolog/proc-tree` (`chronolog-proc-spec/v1`).
 - Supports `JetRegistry` local acceleration with deterministic differential audit & quarantine, global context-free cross-log memoization when `reads.pure === true`, and non-blocking `attest: 'deferred'` execution claims for low-contention shared computers.
 
+`chronolog_proc.user_lookup(namePtr, nameLen, uid, outPtr, outCap) -> i32` looks up
+`{ user, uid }` in `context.accounts` (a map or array). A nonempty name takes priority over
+`uid`; otherwise a nonnegative `uid` selects a user, and a negative one enumerates users sorted by
+UID and then name. The result is `{ ok: true, value }` with `null` for a miss. As with `log_query`,
+the return value is the JSON byte length, and `last_out_len` / `read_last_out` can retrieve a
+response larger than the provided buffer. Read digests are recorded per lookup, including misses.
+Only enumeration (`user:*`) freezes the whole list; adding unrelated users leaves a name/UID claim
+valid. Put accounts in `context`, not `inputs.env`, to keep them out of the computation key.
+
+The ordinary command path also exposes `chronolog_proc.topic_write(topicPtr, topicLen, reqPtr, reqLen) -> i32`.
+It stages a JSON `{ command, arguments }` in `output.writes[topic]`, returning `0`, `-2` for a malformed
+request or `-3` for a topic not named by `inputs.writes`. Staging neither folds the command nor grants
+standing to write: the reducer and the target's `applyFrom` still authorize the resulting update.
+
+On page logs, `guest_writes` admits commands, not capabilities. Standard data commands accept the
+kernel-supplied `tx.guest`; `ctx.can('writer')`, explicit role/scope checks, administrative SQL and
+key/dispute governance retain their meaning. `derivation_deciders` controls which claims count;
+explicit guest accounts need a verified sign-in, and bans take precedence. A cached claim needs a
+still-eligible quorum when a later invocation uses it, without a policy-only rewind of settled results.
+
+`app.simulate({ updates, operationId, authorTimeMs })` can reuse the same local derivation answers on
+an immediately matching `app.submit`. It does not publish a fact or reserve the ID. The
+semantic intent (`tx.opId`) is reused; `tx.factId` is not a stable derivation input. A different
+invocation or changed reads still require normal execution/validation.
+
+### VFS, process snapshots and scratchpads
+
+A `chronolog/vfs` binding may set `config.policy`:
+
+| Field | Effect |
+| --- | --- |
+| `accountsTopic` / `homePrefix` | Under the home prefix, a non-admin can write only in their registered user's directory. `ctx.topic(accountsTopic).accounts` maps principal IDs to `{ user, uid }`. The principal is the verified `tx.account`, or `tx.author`; IDs outside `[A-Za-z0-9_.-]{1,128}` are represented as `sha256-` plus their lowercase SHA-256. Creating the home prefix itself with `mkdir` is allowed. |
+| `adminPaths` | Absolute prefixes reserved for administrators. |
+| `lockedPaths` | `{ prefix, topic, flag }[]`: a truthy flag on the named topic locks the prefix to non-admin writes. |
+| `maxFileBytes` | Limits resulting file bytes (UTF-8, decoded base64, sparse growth or inspectable CAS blob length). `writeFile` accepts `casRef` for a raw blob or blob DAG. |
+
+These are write ACLs, not read confidentiality. Direct commands and staged `applyFrom` use the same
+policy and normalized absolute paths; `.` and `..` are not path segments. Moves and deletes cannot
+cross protected subtrees. Size checks also apply to administrators. Bind account and lock-flag
+topics in the VFS domain, and govern changes to them separately from file writes.
+
+`chronolog/proc-tree` retains at most 64 step records per process. `fork` can select an existing
+checkpoint by `fromStep`, `fromCheckpointRoot`, or both. The child shares the selected checkpoint
+and RAM roots without copying their content or refunding spent fuel. `spawn` accepts `initialCheckpointRoot`,
+`initialRamRoot`, and `initialFrame`; use `runFirstQuantum: false` to stage a promotion without
+running the Wasm yet. `capabilities.vfsAllow` is a narrowing allowlist of `/mnt` path prefixes;
+malformed paths are rejected even without an allowlist.
+
+`app.branch({ domain, follow: false, scratchpad: true })` gives a local writable branch to a reader
+without conferring any parent-log capabilities. It runs the actual programs and executes local
+derivations in a copy-on-write in-memory CAS. Cold reads consult the parent CAS and remote service;
+fetches and outputs stay in the overlay. It cannot be shared or published and closing it discards
+its local content. Scratchpads do not follow the parent by default.
+
 In the ordinary `executeWasiProcV3` command path, `fd_read` and `fd_pread` copy only the requested ranges from committed drive files and immutable package blobs into guest buffers. A package directory can be inspected without fetching its `libRoot` index. A file stat reads its blob root to determine logical size. The first write to a committed drive file still materializes a writable copy. Repeated append writes grow that copy geometrically. The per-invocation program cache reuses compiled modules on CAS and query retries while each execution gets fresh guest memory.
 
 Compilers that track header identity by inode can set `inputs.packageInodes` to `"path-v1"`. For descendants of `/pkg`, both directory entries and file stat use 2^48 plus the first 48 bits of SHA-256 over the normalized absolute UTF-8 path. Two headers with identical bytes at different paths therefore have independent identities. Older requests retain their original inode values. This option is part of the derivation key.

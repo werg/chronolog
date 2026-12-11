@@ -583,3 +583,93 @@ describe('wasi-proc-v3 exception isolation', () => {
     }
   })
 })
+
+function buildUserLookupWasm(name: string, uid: number): Uint8Array<ArrayBuffer> {
+  const bytes = utf8(name)
+  const type = (n: number) => [0x60, n, ...Array<number>(n).fill(0x7f), 1, 0x7f]
+  const body = [0,
+    ...i32Const(64), ...i32Const(bytes.length), ...i32Const(uid), ...i32Const(0), ...i32Const(0), 0x10, 0, 0x1a,
+    ...i32Const(0), ...i32Const(1024), 0x36, 2, 0, // struct iovec.buf
+    ...i32Const(0), 0x10, 1, 0x36, 2, 4, // struct iovec.buf_len = last_out_len()
+    ...i32Const(1024), 0x10, 1, 0x10, 2, 0x1a, // read_last_out(buf, len)
+    ...i32Const(1), ...i32Const(0), ...i32Const(1), ...i32Const(8), 0x10, 3, 0x1a, 0x0b,
+  ]
+  return new Uint8Array([
+    0, 97, 115, 109, 1, 0, 0, 0,
+    ...section(1, [5, ...type(5), ...type(0), ...type(2), ...type(4), 0x60, 0, 0]),
+    ...section(2, [4, ...str('chronolog_proc'), ...str('user_lookup'), 0, 0,
+      ...str('chronolog_proc'), ...str('last_out_len'), 0, 1,
+      ...str('chronolog_proc'), ...str('read_last_out'), 0, 2,
+      ...str('wasi_snapshot_preview1'), ...str('fd_write'), 0, 3]),
+    ...section(3, [1, 4]), ...section(5, [1, 1, 1, 1]),
+    ...section(7, [2, ...str('memory'), 2, 0, ...str('_start'), 0, 4]),
+    ...section(10, [1, ...uleb(body.length), ...body]),
+    ...section(11, [1, 0, ...i32Const(64), 0x0b, ...uleb(bytes.length), ...bytes]),
+  ])
+}
+
+it('pins only the WASI user lookups that were actually observed, including misses and enumeration', async () => {
+  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+  const alice = { user: 'alice', uid: 1000 }
+  const zoe = { user: 'zoe', uid: 1001 }
+  const original = { accounts: { a: alice } }
+  const larger = { accounts: { z: zoe, differentPrincipal: alice } }
+  const results = [
+    { name: 'alice', uid: -1, key: 'user:name:alice', answer: alice, holdsAfterJoin: true },
+    { name: '', uid: 1000, key: 'user:uid:1000', answer: alice, holdsAfterJoin: true },
+    { name: 'zoe', uid: 1000, key: 'user:name:zoe', answer: null, holdsAfterJoin: false },
+    { name: '', uid: -1, key: 'user:*', answer: [alice], holdsAfterJoin: false },
+  ]
+  for (const [i, { name, uid, key, answer, holdsAfterJoin }] of results.entries()) {
+    const program = casRef(await cas.put(buildUserLookupWasm(name, uid), [], 'public'))
+    const descriptor = { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE,
+      program, maxMemoryBytes: 65_536, maxFuel: 100_000 } as const
+    const drvHash = (i + 1).toString().repeat(64)
+    const run = (context: JsonValue) => executeWasiProcV3({ cas, descriptor, inputs: {}, context, partition: 'public', drvHash })
+    const first = await run(original)
+    expect(JSON.parse((first.output as unknown as WasiProcV3Output).stdout)).toEqual({ ok: true, value: answer })
+    expect(Object.keys(first.reads.users ?? {})).toEqual([key])
+    expect(first.reads.pure).toBe(false)
+    expect(lookupPureWasiProcV3Memo(drvHash)).toBeUndefined()
+    const holds = (context: JsonValue) => validateWasiProcV3Reads(cas, 'public', context, first.reads as never)
+    expect(await holds(larger)).toBe(holdsAfterJoin)
+    const second = await run(larger)
+    if (holdsAfterJoin) {
+      expect(second).toEqual(first)
+      expect(await holds({ accounts: { a: { user: 'renamed', uid: 1002 } } })).toBe(false)
+    } else {
+      expect(second.reads).not.toEqual(first.reads)
+      if (key === 'user:*') expect(JSON.parse((second.output as unknown as WasiProcV3Output).stdout)).toEqual({ ok: true, value: [alice, zoe] })
+    }
+  }
+})
+
+function buildTopicWriteWasm(topic: string, request: string): Uint8Array<ArrayBuffer> {
+  const t = utf8(topic), r = utf8(request)
+  const body = [0, ...i32Const(0), ...i32Const(t.length), ...i32Const(t.length), ...i32Const(r.length), 0x10, 0, 0x10, 1, 0x0b]
+  return new Uint8Array([
+    0, 97, 115, 109, 1, 0, 0, 0,
+    ...section(1, [3, 0x60, 4, 0x7f, 0x7f, 0x7f, 0x7f, 1, 0x7f, 0x60, 1, 0x7f, 0, 0x60, 0, 0]),
+    ...section(2, [2, ...str('chronolog_proc'), ...str('topic_write'), 0, 0, ...str('wasi_snapshot_preview1'), ...str('proc_exit'), 0, 1]),
+    ...section(3, [1, 2]), ...section(5, [1, 1, 1, 1]),
+    ...section(7, [2, ...str('memory'), 2, 0, ...str('_start'), 0, 2]),
+    ...section(10, [1, ...uleb(body.length), ...body]),
+    ...section(11, [1, 0, ...i32Const(0), 0x0b, ...uleb(t.length + r.length), ...t, ...r]),
+  ])
+}
+
+it('stages only declared WASI topic writes and refuses malformed request envelopes', async () => {
+  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+  const run = async (request: string, allowed: string[], maxFuel = 100_000) => {
+    const program = casRef(await cas.put(buildTopicWriteWasm('mail', request), [], 'public'))
+    const descriptor = { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE,
+      program, maxMemoryBytes: 65_536, maxFuel } as const
+    return (await executeWasiProcV3({ cas, descriptor, inputs: { writes: allowed }, context: {}, partition: 'public' })).output
+  }
+  const cmd = { command: 'send', arguments: { body: 'hello' } }
+  expect(await run(JSON.stringify(cmd), ['mail'])).toMatchObject({ exitCode: 0, writes: { mail: [cmd] } })
+  expect(await run(JSON.stringify(cmd), ['mail/archive'])).toMatchObject({ exitCode: -3, writes: {} })
+  expect(await run(JSON.stringify({ command: 'send' }), ['mail'])).toMatchObject({ exitCode: -2, writes: {} })
+  expect(await run('not JSON', ['mail'])).toMatchObject({ exitCode: -2, writes: {} })
+  expect(await run(JSON.stringify(cmd), ['mail'], 8)).toMatchObject({ rejected: 'wasi:fuel_exhausted' })
+})

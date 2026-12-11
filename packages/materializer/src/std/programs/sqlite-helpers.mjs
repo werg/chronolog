@@ -34,7 +34,7 @@ export function defineSqlComponent(spec) {
       const reqAdmin = Boolean(handler.adminOnly);
       if (reqAdmin) {
         if (!checkCap(ctx, 'administrator', tx.author)) return { ok: false, code: 'admin_required' };
-      } else if (!allowPublicWrite && !checkCap(ctx, 'writer', tx.author)) {
+      } else if (tx.guest === undefined && !allowPublicWrite && !checkCap(ctx, 'writer', tx.author)) {
         return { ok: false, code: 'writer_required' };
       }
       const db = openDb(cur.dbRoot ?? null);

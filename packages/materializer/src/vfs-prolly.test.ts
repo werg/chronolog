@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { base64ToBytes, bytesToBase64, equalBytes, utf8 } from '@chronolog/canonical'
 import { DEFAULT_RUNTIME_MANIFEST, type JsonValue } from '@chronolog/protocol'
-import { casRef, ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
+import { casRef, ContentAddressedStore, MemoryBytesStore, putBlobDag } from '@chronolog/records'
 import { PAGES_BUILTIN_ID, PROLLY_BUILTIN_ID } from './pages-bridge.js'
 import { QuickJsSandbox } from './quickjs-sandbox.js'
 import { contentResourceHashes } from '@chronolog/records'
@@ -10,7 +10,7 @@ import { STANDARD_MODULE_SOURCES } from './std-modules.js'
 const LOG = 'a'.repeat(64)
 
 /** A `chronolog/vfs` topic driven straight through the sandbox, one invocation per command. */
-async function vfsHarness(options: { readonly maxFuel?: number; readonly cas?: ContentAddressedStore; readonly state?: JsonValue } = {}) {
+async function vfsHarness(options: { readonly maxFuel?: number; readonly cas?: ContentAddressedStore; readonly state?: JsonValue; readonly policy?: JsonValue; readonly topics?: Record<string, JsonValue>; readonly administrator?: boolean } = {}) {
   const cas = options.cas ?? new ContentAddressedStore({ store: new MemoryBytesStore() })
   const imports: Record<string, string> = {}
   for (const name of ['chronolog/vfs', 'chronolog/reducer', 'chronolog/schema']) {
@@ -27,10 +27,11 @@ async function vfsHarness(options: { readonly maxFuel?: number; readonly cas?: C
     moduleSpecifier: 'chronolog/vfs',
     exportName: 'default',
     logId: LOG,
-    topics: {},
-    config: { allowPublicWrite: true },
+    topics: options.topics ?? {},
+    config: { allowPublicWrite: true, ...(options.policy === undefined ? {} : { policy: options.policy }) },
+    ...(options.administrator === true ? { authorityGrants: { ['c'.repeat(64)]: ['administrator'] } } : {}),
     executionState: null,
-    publicOnly: true,
+    publicOnly: false,
     cas,
     casPartition: 'public' as const,
     maxMemoryBytes: 256 * 1024 * 1024,
@@ -38,7 +39,7 @@ async function vfsHarness(options: { readonly maxFuel?: number; readonly cas?: C
     reportUsage: true,
     onCasRead: (hash: string) => { reads.add(hash) },
   }
-  const run = async (command: string, args: Record<string, unknown>) => {
+  const run = async (command: string, args: Record<string, unknown>, account?: string) => {
     seq++
     const opId = seq.toString(16).padStart(64, '0')
     const batch = cas.beginBatch()
@@ -47,7 +48,7 @@ async function vfsHarness(options: { readonly maxFuel?: number; readonly cas?: C
       method: 'reduce',
       state,
       payload: { command, arguments: args } as JsonValue,
-      tx: { logId: LOG, opId, author: 'c'.repeat(64), authorTimestampMs: 1_700_000_000_000 + seq, operationId: opId },
+      tx: { logId: LOG, opId, author: 'c'.repeat(64), authorTimestampMs: 1_700_000_000_000 + seq, operationId: opId, ...(account === undefined ? {} : { account }) },
       readOnly: false,
     })
     await cas.flushBatch(batch)
@@ -151,4 +152,82 @@ describe('chronolog/vfs over chronolog:prolly + chronolog:pages', () => {
     const full = await h.query<unknown[]>('readdir', { path: '/many' })
     expect(full).toHaveLength(300)
   })
+})
+
+const vfsPolicy = {
+  accountsTopic: 'accounts', homePrefix: '/home', adminPaths: ['/system', '/public/protected'],
+  lockedPaths: [{ prefix: '/demo', topic: 'wm', flag: 'demoLock' }], maxFileBytes: 4,
+}
+const vfsTopics = { accounts: { accounts: { 'acct-alice': { user: 'alice', uid: 1000 } } }, wm: { demoLock: true } }
+
+it('enforces VFS ACLs on signed principals, normalized paths, conflict siblings and subtrees', async () => {
+  const h = await vfsHarness({ policy: vfsPolicy, topics: vfsTopics })
+  const run = (command: string, args: Record<string, unknown>) => h.run(command, args, 'acct-alice')
+  expect(await run('mkdir', { path: '/home' })).toMatchObject({ ok: true })
+  expect(await run('writeFile', { path: '//home/alice/note/', text: 'a' })).toMatchObject({ ok: true })
+  expect(await run('writeFile', { path: '/home/alice/../bob/note', text: 'b' })).toMatchObject({ code: 'vfs:invalid_path' })
+  expect(await run('writeFile', { path: '/home/alice-x/note', text: 'b' })).toMatchObject({ code: 'vfs:home_denied' })
+  expect(await h.run('writeFile', { path: '/home/alice/note', account: 'acct-alice', text: 'b' })).toMatchObject({ code: 'vfs:home_denied' })
+  expect(await run('move', { from: '/home/alice/note', to: '/system/note' })).toMatchObject({ code: 'vfs:admin_only' })
+  expect(await run('chmod', { path: '/demo/note', mode: 0o777 })).toMatchObject({ code: 'vfs:path_locked' })
+  expect(await run('mkdir', { path: '/public' })).toMatchObject({ ok: true })
+  expect(await run('delete', { path: '/public' })).toMatchObject({ code: 'vfs:admin_only' })
+  expect(await run('move', { from: '/public', to: '/unprotected' })).toMatchObject({ code: 'vfs:admin_only' })
+  expect(await run('writeFile', { path: '/systematic', text: 'a' })).toMatchObject({ ok: true })
+  expect(await run('move', { from: '/home/alice/note', to: '/home/bob/note' })).toMatchObject({ code: 'vfs:home_denied' })
+  expect(await run('writeFile', { path: '/home/alice', text: 'a', expectedVersion: 0 })).toMatchObject({ code: 'vfs:path_is_dir' })
+})
+
+it('enforces VFS byte limits for UTF-8, decoded base64, growth, and CAS references', async () => {
+  const h = await vfsHarness({ policy: vfsPolicy })
+  expect(await h.run('writeFile', { path: '/utf8', text: '😀' })).toMatchObject({ ok: true })
+  expect(await h.run('writeFile', { path: '/utf8', text: '😀a' })).toMatchObject({ code: 'vfs:file_too_large' })
+  expect(await h.run('writeFile', { path: '/base64', base64: 'AQIDBA==' })).toMatchObject({ ok: true })
+  expect(await h.run('writeFile', { path: '/base64', base64: 'AQIDBAU=' })).toMatchObject({ code: 'vfs:file_too_large' })
+  expect(await h.run('append', { path: '/base64', bytes: [5] })).toMatchObject({ code: 'vfs:file_too_large' })
+  expect(await h.run('writeRange', { path: '/utf8', bytes: [1], offset: 4 })).toMatchObject({ code: 'vfs:file_too_large' })
+  expect(await h.run('truncate', { path: '/utf8', size: 5 })).toMatchObject({ code: 'vfs:file_too_large' })
+  const casRef = await putBlobDag(h.cas, utf8('elephant'), 'public').then(x => `cas:sha256-${x.hash}`)
+  expect(await h.run('writeFile', { path: '/external', casRef, size: 1 })).toMatchObject({ code: 'vfs:file_too_large' })
+  expect(await h.run('writeFile', { path: '/external', ref: casRef, text: 'a' })).toMatchObject({ code: 'vfs:invalid_ref' })
+  const bigRoot = await putBlobDag(h.cas, new Uint8Array(70_000), 'public').then(x => `cas:sha256-${x.hash}`)
+  expect(await h.run('writeFile', { path: '/external', ref: bigRoot })).toMatchObject({ code: 'vfs:file_too_large' })
+  expect(await h.query('stat', { path: '/external' })).toBeNull()
+})
+
+it('enforces VFS ACLs on applyFrom atomically using the writing principal', async () => {
+  const drive = (command: string, args: JsonValue) => ({ driveOutput: {
+    opId: '1'.padStart(64, '0'), commands: [
+      { command: 'writeFile', arguments: { path: '/home/alice/allowed', text: 'yes' } },
+      { command, arguments: args },
+    ],
+  } })
+  for (const [command, args, code] of [
+    ['writeFile', { path: '/home/alice/../allowed', text: 'x' }, 'vfs:invalid_path'],
+    ['writeFile', { path: '/demo/locked', text: 'x' }, 'vfs:path_locked'],
+    ['writeFile', { path: '/system/denied', text: 'x' }, 'vfs:admin_only'],
+    ['writeFile', { path: '/home/bob/denied', text: 'x' }, 'vfs:home_denied'],
+    ['writeFile', { path: '/home/alice/oversize', text: '😀a' }, 'vfs:file_too_large'],
+  ] as const) {
+    const h = await vfsHarness({ policy: vfsPolicy, topics: { ...vfsTopics, machine: drive(command, args) } })
+    expect(await h.run('applyFrom', { topic: 'machine' }, 'acct-alice')).toMatchObject({ code })
+    expect(await h.query('stat', { path: '/home/alice/allowed' })).toBeNull()
+  }
+  const h = await vfsHarness({ policy: vfsPolicy, topics: { ...vfsTopics, machine: drive('writeFile', { path: '/home/alice/ok', text: 'x' }) } })
+  expect(await h.run('applyFrom', { topic: 'machine' }, 'acct-alice')).toMatchObject({ ok: true })
+  expect(await h.query('stat', { path: '/home/alice/ok' })).toMatchObject({ size: 1 })
+})
+
+it('protects generated VFS conflict targets and permits authorized administrator maintenance', async () => {
+  const policy = { ...vfsPolicy, adminPaths: ['/system', '/file (conflict-cccccccc-000000)'] }
+  const h = await vfsHarness({ policy, topics: vfsTopics })
+  expect(await h.run('writeFile', { path: '/file', text: '1' })).toMatchObject({ ok: true })
+  expect(await h.run('writeFile', { path: '/file', expectedVersion: 0, text: '2' })).toMatchObject({ code: 'vfs:admin_only' })
+  const admin = await vfsHarness({ policy, topics: vfsTopics, administrator: true })
+  for (const path of ['/home/other/p', '/system/p', '/demo/p']) {
+    expect(await admin.run('writeFile', { path, text: 'yes' })).toMatchObject({ ok: true })
+    expect(await admin.run('append', { path, text: '!!' })).toMatchObject({ code: 'vfs:file_too_large' })
+  }
+  const unlocked = await vfsHarness({ policy, topics: { ...vfsTopics, wm: { demoLock: false } } })
+  expect(await unlocked.run('writeFile', { path: '/demo/p', text: 'yes' })).toMatchObject({ ok: true })
 })

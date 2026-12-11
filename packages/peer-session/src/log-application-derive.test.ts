@@ -4,6 +4,7 @@ import {
   WASI_PROCESS_DESCRIPTOR_FORMAT, WASI_PROCESS_PROFILE, putWasiProcessDescriptor,
 } from '@chronolog/materializer'
 import { MemoryBytesStore, casRef, putBlobDag, putPackageDag } from '@chronolog/records'
+import * as processRunner from '../../materializer/src/wasi-process-derive-runner.js'
 import { buildInvocationWasiProcWasm } from '../../materializer/src/wasi-process-test-fixture.js'
 import { LogApplicationSession } from './log-application.js'
 import { createComputeExecutor } from './compute-executor.js'
@@ -88,6 +89,36 @@ describe('application submissions with same-fact derivation claims', () => {
     const fact = async (id: string) => (await app.exportHistory({ factIds: [id] })).facts[0]!.fact
     expect(extractClaimAssertions(await fact(first.id))).toMatchObject([{ runtime: 'wasi-proc-v2' }])
     expect(extractClaimAssertions(await fact(second.id))).toEqual([])
+  })
+
+  it('reuses one Wasm execution across a matching explicit simulation and attested submit', async context => {
+    const { app } = await setup(context, true)
+    const run = vi.fn(processRunner.createWasiProcessDescriptorRunner())
+    const spy = vi.spyOn(processRunner, 'createWasiProcessDescriptorRunner').mockReturnValue(run)
+    context.onTestFinished(() => { spy.mockRestore() })
+    const submission = { operationId: 'simulate-and-submit', authorTimeMs: Date.now(), updates: updates('once') }
+    const simulation = await app.simulate(submission)
+    expect(simulation.outcomes.map(outcome => outcome.outcome)).toEqual(['accepted', 'accepted'])
+    expect(simulation.states['process']).toMatchObject({ text: 'echo\0once', operationId: submission.operationId })
+    expect(await app.operations.get(submission.operationId)).toBeNull()
+    expect(run).toHaveBeenCalledTimes(1)
+    const write = await app.submit(submission)
+    expect(await write.finalized()).toMatchObject({ outcome: 'accepted' })
+    expect(await app.query('process', null)).toEqual(simulation.states['process'])
+    const fact = (await app.exportHistory({ factIds: [write.id] })).facts[0]!.fact
+    expect(extractClaimAssertions(fact)).toHaveLength(1)
+    expect(run).toHaveBeenCalledTimes(1)
+
+    const other = { ...submission, operationId: 'another-write' }
+    await app.simulate(other)
+    const changed = await app.submit({ ...other, updates: updates('changed') })
+    expect(await changed.finalized()).toMatchObject({ outcome: 'accepted' })
+    expect(run).toHaveBeenCalledTimes(3)
+
+    const refused = { ...submission, operationId: 'refused-write', updates: updates('once before refusal', true) }
+    expect((await app.simulate(refused)).outcomes.some(outcome => outcome.reason === 'test:publication_refused')).toBe(true)
+    expect(await (await app.submit(refused)).finalized()).toMatchObject({ outcome: 'rejected', rejectionCode: 'test:publication_refused' })
+    expect(run).toHaveBeenCalledTimes(4)
   })
 
   it('refuses evidence that would change the invocation, without recording a fact or consuming the operation ID', async context => {

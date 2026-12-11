@@ -229,6 +229,32 @@ export class DerivationTable implements DeriveHost {
     return deriveKeys(request, descriptorLimits(d))
   }
 
+  #eligibleClaimOutputs(drvHash: string, profile: DerivationAnswer['profile'], policy: ClaimPolicy): Map<string, Map<string, Set<string>>> {
+    const bySigner = new Map<string, Map<string, Set<string>>>()
+    for (const c of this.#options.claims?.(drvHash) ?? []) {
+      if ((c.runtime ?? MACHINE_PROFILE) !== profile || (policy.trustedSigners !== '*' && !policy.trustedSigners.has(c.signerHex)) || c.readsRoot === null) continue
+      let runs = bySigner.get(c.signerHex)
+      if (runs === undefined) bySigner.set(c.signerHex, runs = new Map<string, Set<string>>())
+      let outs = runs.get(c.readsRoot)
+      if (outs === undefined) runs.set(c.readsRoot, outs = new Set())
+      outs.add(c.outputRoot)
+    }
+    return bySigner
+  }
+
+  /** A cached claim carries no authority: bans, withdrawals or policy cuts can change its quorum. */
+  #hasCurrentClaimQuorum(answer: DerivationAnswer): boolean {
+    const policy = this.#options.policy
+    if (policy.mode === 'execute') return false
+    const eligible = this.#eligibleClaimOutputs(answer.keys.drvHash, answer.profile, policy)
+    let votes = 0
+    for (const signer of answer.claimers) {
+      const outputs = eligible.get(signer)?.get(answer.readsRoot)
+      if (outputs?.size === 1 && outputs.has(answer.outputRoot) && ++votes >= policy.threshold) return true
+    }
+    return false
+  }
+
   /**
    * The output this replica knows for the request. For a descriptor that queries the log, only an
    * answer checked valid in this view: the same request in another view (the log moved on, a fold
@@ -241,7 +267,7 @@ export class DerivationTable implements DeriveHost {
     if (d === undefined) return undefined
     const execKey = this.#keys(request, d).execKey
     const a = this.#answers.get(execKey)
-    if (a === undefined) return undefined
+    if (a === undefined || (a.basis === 'claimed' && !this.#hasCurrentClaimQuorum(a))) return undefined
     const view = typeof viewOrFactId === 'string' ? undefined : viewOrFactId
     if (doesQueryLog(d) && (view === undefined || this.#validIn.get(execKey)?.get(view.topics) !== queryPrograms(view))) return undefined
     this.#options.onUse?.(a, typeof viewOrFactId === 'string' ? viewOrFactId : factId)
@@ -301,6 +327,14 @@ export class DerivationTable implements DeriveHost {
     for (;;) {
       const known = this.#answers.get(keys.execKey)
       if (known === undefined) break
+      if (known.basis === 'claimed' && !this.#hasCurrentClaimQuorum(known)) {
+        // Future uses need a fresh decision; already folded results remain eligible for
+        // independent checking by verifyClaimed(), not an automatic policy-driven rewind.
+        this.#displaced.add(known)
+        this.#answers.delete(keys.execKey)
+        this.#validIn.delete(keys.execKey)
+        break
+      }
       if (!doesQueryLog(d)) return
       if (view === undefined) throw new Error('DERIVE_VIEW_REQUIRED')
       const programs = queryPrograms(view)
@@ -435,16 +469,7 @@ export class DerivationTable implements DeriveHost {
   async #fromClaims(d: DerivationDescriptor, request: DeriveRequest, keys: DeriveKeys, policy: ClaimPolicy, view?: DeriveView): Promise<DerivationAnswer | 'disputed' | null> {
     // A replica that cannot run it must have what the claims name; one that can runs instead
     const strict = policy.mode === 'claims-only'
-    // (read set, output) -> signers, from trusted signers that do not equivocate
-    const bySigner = new Map<string, Map<string, Set<string>>>() // signer -> readsRoot -> outputs
-    for (const c of this.#options.claims?.(keys.drvHash) ?? []) {
-      if ((c.runtime ?? MACHINE_PROFILE) !== d.profile || (policy.trustedSigners !== '*' && !policy.trustedSigners.has(c.signerHex)) || c.readsRoot === null) continue
-      let runs = bySigner.get(c.signerHex)
-      if (runs === undefined) bySigner.set(c.signerHex, runs = new Map<string, Set<string>>())
-      let outs = runs.get(c.readsRoot)
-      if (outs === undefined) runs.set(c.readsRoot, outs = new Set())
-      outs.add(c.outputRoot)
-    }
+    const bySigner = this.#eligibleClaimOutputs(keys.drvHash, d.profile, policy)
     const byRun = new Map<string, Map<string, Set<string>>>() // readsRoot -> outputRoot -> signers
     for (const [signer, runs] of bySigner) {
       for (const [readsRoot, outs] of runs) {

@@ -17,7 +17,9 @@ import {
 import { MemoryBytesStore, casRef, putBlobDag, putPackageDag } from '@chronolog/records'
 import { LogApplicationSession } from '@chronolog/peer-session'
 import {
+  accountBanSubject,
   admitPrincipal,
+  credentialPart,
   canDecideDerivation,
   createLog,
   createLogIdentity,
@@ -32,7 +34,7 @@ export default {
   reduce(state, tx, ctx) {
     const stdin = 'cas:sha256-' + put(tx.payload.stdin);
     const result = derive({ fn: ctx.config.derive.descriptors[0], inputs: {
-      inputs: { stdin }, params: { args: ['echo'], env: {}, intentId: tx.opId, authorTimestampMs: tx.authorTimestampMs, pageRoots: [] },
+      inputs: { stdin }, params: { args: ['echo'], env: {}, intentId: tx.payload.stable ? '0'.repeat(64) : tx.opId, authorTimestampMs: tx.payload.stable ? 0 : tx.authorTimestampMs, pageRoots: [] },
     }, context: null });
     if (result.rejected) return { ok: false, code: result.rejected };
     const node = JSON.parse(get(result.stdoutRef));
@@ -215,6 +217,37 @@ describe('derivation_deciders end-to-end verification', () => {
     )).toBe(false)
   }, 30_000)
 
+  it('requires a current claim quorum on both warm reuse and cold continuation after an account ban', async context => {
+    const fixture = await setup(context)
+    const { app, genesis, host } = fixture
+    const bot = createLogIdentity()
+    const accountId = 'acct:repeatable-bot'
+    await app.setGuestWrites({ who: 'signed-in', topics: ['process'] })
+    await app.setDerivationDeciders({ roles: [], accounts: [accountId], guests: 'none' })
+    const botApp = await LogApplicationSession.open({ genesis, host, identity: bot, store: new MemoryBytesStore(),
+      syncIntervalMs: 0, derive: { policy: { mode: 'execute' }, attest: true },
+    })
+    context.onTestFinished(() => botApp.close())
+    botApp.writeAsGuest({ accountId, attestation: host.issueJoinAttestation(genesis.logId, { deviceHex: bot.publicKeyHex, accountId, issuedAtMs: Date.now() }) })
+    await botApp.sync()
+    const updates = [{ topic: 'process', command: 'run', input: { stdin: 'repeatable', stable: true } }]
+    expect(await (await botApp.submit({ updates })).finalized()).toMatchObject({ outcome: 'accepted' })
+    const warm = await openClaimsReader(context, fixture)
+    const settled = { count: 1, text: 'echo\0repeatable' }
+    expect(await warm.query('process', null)).toEqual(settled)
+    await app.sync()
+    expect(await app.publishCheckpoint('os')).toHaveLength(1)
+    await app.ban(accountBanSubject(accountId))
+    expect(await (await app.submit({ updates, attest: false })).finalized()).toMatchObject({ outcome: 'accepted' })
+    expect(await app.query('process', null)).toMatchObject({ count: 2 })
+    const cold = await openClaimsReader(context, fixture)
+    await warm.sync()
+    for (const app of [warm, cold]) {
+      expect(app.session.interruptedFolds.get('os')).toMatchObject({ message: expect.stringContaining('DERIVATION_AWAITING_ATTESTATION') })
+      expect(await app.query('process', null)).toEqual(settled)
+    }
+  }, 30_000)
+
   it('preserves derivation_deciders across checkpoints and cold reopen, and supports signed-in account allowlist and public demo opt-in', async context => {
     const fixture = await setup(context)
     const { app, genesis, host } = fixture
@@ -263,6 +296,18 @@ describe('derivation_deciders end-to-end verification', () => {
     const coldFromCheckpoint = await openClaimsReader(context, fixture)
     expect(coldFromCheckpoint.derivationDeciders()).toEqual({ roles: ['admin'], guests: 'none', accounts: ['acct:ci-bot'] })
     expect(await coldFromCheckpoint.query('process', null)).toEqual({ count: 1, text: 'echo\0from-bot' })
+
+    // A verified, explicitly allowlisted account is still banned even when its device is also
+    // explicitly named. Evaluate from the reader's verified authority cut, not the host facade.
+    await app.setDerivationDeciders({ roles: ['admin'], guests: 'none', accounts: ['acct:ci-bot'], principals: [bot.publicKeyHex] })
+    const claimSource = { author: bot.publicKey, target: { kind: 'log' as const, logId: genesis.logId }, parts: [credentialPart('acct:ci-bot', att)] }
+    const canBotDecide = () => coldFromCheckpoint.session.authority!.canDecideDerivation(bot.publicKeyHex,
+      Number.MAX_SAFE_INTEGER, { fact: claimSource, timeMs: att.issuedAtMs })
+    await coldFromCheckpoint.sync()
+    expect(canBotDecide()).toBe(true)
+    await app.ban(accountBanSubject('acct:ci-bot'))
+    await coldFromCheckpoint.sync()
+    expect(canBotDecide()).toBe(false)
 
     // Switch to public free-for-all demo mode: anonymous guest self-attests and checkpointed reader converges with zero execution.
     await app.setGuestWrites({ who: 'anyone', topics: null })

@@ -1,3 +1,4 @@
+import { size as blobSize } from 'chronolog:blob';
 import { open as openPageFile } from 'chronolog:pages';
 import {
   createEmpty as prollyEmpty,
@@ -13,20 +14,70 @@ const VFS_PROLLY_DOMAIN = 'chronolog/vfs/dentry/v1';
 const VALID_CONCURRENCY = new Set(['conflict-fork', 'strict-cas', 'append-only', 'lww']);
 const TREE_ROOT_REF = /^cas:sha256-[0-9a-f]{64}$/;
 
-function hasWriter(ctx, author) {
+function canWrite(ctx, tx) {
+  if (tx.guest !== undefined) return true;
   const cfg = ctx.config && typeof ctx.config === 'object' ? ctx.config : {};
   if (cfg.allowPublicWrite === true) return true;
-  return ctx.can('writer', author);
+  return ctx.can('writer', tx.author);
 }
 
 function normalizePath(raw) {
-  if (typeof raw !== 'string') return null;
+  if (typeof raw !== 'string' || !raw.startsWith('/') || raw.includes('\0') || raw.includes('\\')) return null;
   const parts = raw.split('/').filter(Boolean);
   if (parts.length === 0) return '/';
   for (const p of parts) {
     if (p === '.' || p === '..' || p.length > 255) return null;
   }
   return '/' + parts.join('/');
+}
+
+function beneath(path, prefix) {
+  return prefix === '/' || path === prefix || path.startsWith(prefix + '/');
+}
+
+function pathPolicy(ctx) {
+  const policy = ctx.config?.policy;
+  if (policy === undefined) return {};
+  if (!policy || typeof policy !== 'object' || Array.isArray(policy)) return null;
+  const home = policy.homePrefix === undefined ? undefined : normalizePath(policy.homePrefix);
+  if (home === null || home === '/' || (home !== undefined && typeof policy.accountsTopic !== 'string')) return null;
+  const admins = policy.adminPaths === undefined ? [] : Array.isArray(policy.adminPaths) ? policy.adminPaths.map(normalizePath) : null;
+  if (!admins || admins.includes(null)) return null;
+  const locks = [];
+  if (policy.lockedPaths !== undefined) {
+    if (!Array.isArray(policy.lockedPaths)) return null;
+    for (const entry of policy.lockedPaths) {
+      const prefix = normalizePath(entry?.prefix);
+      if (!prefix || typeof entry.topic !== 'string' || !entry.topic || typeof entry.flag !== 'string' || !entry.flag) return null;
+      locks.push({ prefix, topic: entry.topic, flag: entry.flag });
+    }
+  }
+  const max = policy.maxFileBytes;
+  if (max !== undefined && (!Number.isSafeInteger(max) || max < 0)) return null;
+  return { home, accountsTopic: policy.accountsTopic, admins, locks, max };
+}
+
+function pathDenial(policy, path, tx, ctx, action) {
+  if (policy.admins === undefined || ctx.can('administrator', tx.author)) return null;
+  // Removing or moving a directory also touches every protected prefix below it.
+  const subtree = action === 'delete' || action === 'move';
+  const touches = prefix => beneath(path, prefix) || (subtree && beneath(prefix, path));
+  if (policy.admins.some(touches)) return 'vfs:admin_only';
+  if (policy.locks.some(({ prefix, topic, flag }) => {
+    if (!touches(prefix)) return false;
+    const source = ctx.topic(topic);
+    return source != null && Object.hasOwn(source, flag) && Boolean(source[flag]);
+  })) return 'vfs:path_locked';
+  if (policy.home && touches(policy.home)) {
+    if (path === policy.home && action === 'mkdir') return null;
+    const id = typeof tx.account === 'string' && tx.account !== '' ? tx.account : String(tx.author);
+    const principal = /^[A-Za-z0-9_.-]{1,128}$/.test(id) ? id : 'sha256-' + sha256(id);
+    const accounts = ctx.topic(policy.accountsTopic)?.accounts;
+    const user = accounts && Object.hasOwn(accounts, principal) ? accounts[principal]?.user : null;
+    if (typeof user !== 'string' || !user || normalizePath('/' + user) !== '/' + user || user.includes('/') ||
+        !beneath(path, policy.home + '/' + user)) return 'vfs:home_denied';
+  }
+  return null;
 }
 
 function parentPath(p) {
@@ -152,13 +203,13 @@ function checkReadSet(treeRoot, basedOnReads) {
  * - File content crosses as `base64`, `text` (UTF-8) or `bytes` (byte arrays, small writes);
  *   `readRange` answers base64 (or `text` with `encoding: 'utf8'`), so files of any size round-trip.
  * - Mode bits are metadata only (projected to Git as 100644/100755 and to guests); the reducer never
- *   enforces them. Who may write is the topic's `ctx.can('writer')` policy.
+ *   enforces them. The optional binding policy constrains admitted writes by path and file size.
  * - Speaks the `chronolog/fs` queries (`list`, `conflicts`, `resolveConflict`, `tree`) and projects
  *   to/from `chronolog/source` Git remotes without requiring Linux.
  */
 export const vfsComponent = {
   reduce(state, tx, ctx) {
-    if (!hasWriter(ctx, tx.author)) return { ok: false, code: 'writer_required' };
+    if (!canWrite(ctx, tx)) return { ok: false, code: 'writer_required' };
     const cur = normalizeState(state, false);
     const input = tx.payload;
     if (!input || typeof input !== 'object') return { ok: false, code: 'invalid_input' };
@@ -195,11 +246,19 @@ export const vfsComponent = {
       return { ok: false, code: 'vfs:stale_read', detail: stalePath };
     }
 
+    const policy = pathPolicy(ctx);
+    if (policy === null) return { ok: false, code: 'vfs:invalid_policy' };
+    const denied = path => {
+      const code = pathDenial(policy, path, tx, ctx, action);
+      return code === null ? null : { ok: false, code };
+    };
     const ops = [];
 
     if (action === 'mkdir') {
       const path = normalizePath(input.path);
       if (!path || path === '/') return { ok: false, code: 'vfs:invalid_path' };
+      const refusal = denied(path);
+      if (refusal) return refusal;
       const existing = getEntry(cur.treeRoot, path);
       if (existing) {
         if (existing.kind !== 'dir') return { ok: false, code: 'vfs:path_is_file' };
@@ -229,6 +288,8 @@ export const vfsComponent = {
     if (action === 'writeFile' || action === 'writeRange' || action === 'append' || action === 'truncate') {
       const path = normalizePath(input.path);
       if (!path || path === '/') return { ok: false, code: 'vfs:invalid_path' };
+      const refusal = denied(path);
+      if (refusal) return refusal;
       const existing = getEntry(cur.treeRoot, path);
       if (existing && existing.kind === 'dir') return { ok: false, code: 'vfs:path_is_dir' };
       if (!planEnsureParents(cur, path, nowMs, tx.author, ops)) return { ok: false, code: 'vfs:parent_not_dir' };
@@ -254,6 +315,11 @@ export const vfsComponent = {
 
       const forkTarget = hasConflict && concurrency === 'conflict-fork';
       const targetPath = forkTarget ? conflictPathFor(path, tx.author, tx.opId) : path;
+      if (forkTarget) {
+        if (normalizePath(targetPath) !== targetPath) return { ok: false, code: 'vfs:invalid_path' };
+        const refusal = denied(targetPath);
+        if (refusal) return refusal;
+      }
       const baseEntry = forkTarget ? null : existing;
       const baseRoot = action === 'writeFile' && input.replace !== false
         ? null
@@ -263,11 +329,19 @@ export const vfsComponent = {
       let size;
       let pageSize = Number.isSafeInteger(input.pageSize) ? input.pageSize : (baseEntry?.pageSize ?? 4096);
       const data = inputData(input);
+      if ((input.casRef !== undefined && (typeof input.casRef !== 'string' || !TREE_ROOT_REF.test(input.casRef) || input.ref !== undefined)) ||
+          ((input.casRef !== undefined || (policy.max !== undefined && input.ref !== undefined)) && (data !== null || action !== 'writeFile'))) {
+        return { ok: false, code: 'vfs:invalid_ref' };
+      }
+      const ref = input.casRef ?? input.ref;
 
       // Support external `ref` (compatible with `chronolog/fs`) OR paged binary contents via `chronolog:pages`
-      if (action === 'writeFile' && input.ref !== undefined && data === null) {
+      if (action === 'writeFile' && ref !== undefined && data === null) {
         pageRoot = null;
         size = Number.isSafeInteger(input.size) ? input.size : (Number.isSafeInteger(input.bytes) ? input.bytes : 0);
+        if (typeof ref === 'string' && TREE_ROOT_REF.test(ref) && (policy.max !== undefined || input.casRef !== undefined)) size = blobSize(ref) ?? size;
+        if (size < 0) return { ok: false, code: 'vfs:invalid_size' };
+        if (policy.max !== undefined && size > policy.max) return { ok: false, code: 'vfs:file_too_large' };
       } else {
         // An existing file keeps the page size its root records.
         const pf = openPageFile(baseRoot, baseRoot === null ? { pageSize } : {});
@@ -291,8 +365,9 @@ export const vfsComponent = {
             if (!Number.isSafeInteger(offset) || offset < 0) return { ok: false, code: 'vfs:invalid_offset' };
             if (data !== null) pf.write(offset, data);
           }
-          pageRoot = pf.commit();
           size = pf.size();
+          if (policy.max !== undefined && size > policy.max) return { ok: false, code: 'vfs:file_too_large' };
+          pageRoot = pf.commit();
         } finally {
           pf.close();
         }
@@ -304,7 +379,7 @@ export const vfsComponent = {
         ino: baseEntry ? baseEntry.ino : cur.nextIno++,
         path: targetPath,
         ...(forkTarget ? { conflictOf: path } : {}),
-        ...(input.ref !== undefined ? { ref: input.ref } : {}),
+        ...(ref !== undefined ? { ref } : {}),
         pageRoot,
         pageSize,
         size,
@@ -335,6 +410,8 @@ export const vfsComponent = {
       const path = normalizePath(input.path);
       const target = typeof input.target === 'string' ? input.target : '';
       if (!path || path === '/' || target.length === 0) return { ok: false, code: 'vfs:invalid_path' };
+      const refusal = denied(path);
+      if (refusal) return refusal;
       const existing = getEntry(cur.treeRoot, path);
       // Replacing a directory entry would orphan everything below it.
       if (existing && existing.kind === 'dir') return { ok: false, code: 'vfs:path_is_dir', detail: path };
@@ -362,7 +439,10 @@ export const vfsComponent = {
 
     if (action === 'chmod') {
       const path = normalizePath(input.path);
-      const e = path ? getEntry(cur.treeRoot, path) : null;
+      if (!path) return { ok: false, code: 'vfs:invalid_path' };
+      const refusal = denied(path);
+      if (refusal) return refusal;
+      const e = getEntry(cur.treeRoot, path);
       if (!e) return { ok: false, code: 'vfs:not_found' };
       if (!Number.isSafeInteger(input.mode)) return { ok: false, code: 'vfs:invalid_mode' };
       ops.push({
@@ -378,6 +458,8 @@ export const vfsComponent = {
       const from = normalizePath(input.from);
       const to = normalizePath(input.to);
       if (!from || !to || from === '/' || to === '/') return { ok: false, code: 'vfs:invalid_path' };
+      const refusal = denied(from) || denied(to);
+      if (refusal) return refusal;
       const entry = getEntry(cur.treeRoot, from);
       if (!entry) return { ok: false, code: 'vfs:not_found' };
       if (entry.kind === 'dir' && (to === from || to.startsWith(from + '/'))) {
@@ -411,6 +493,8 @@ export const vfsComponent = {
         for (const item of children) {
           const parsed = JSON.parse(item.value);
           const nextP = to + item.key.slice(from.length);
+          const refusal = denied(item.key) || denied(nextP);
+          if (refusal) return refusal;
           ops.push({ type: 'delete', key: item.key });
           ops.push({
             type: 'set',
@@ -426,6 +510,8 @@ export const vfsComponent = {
     if (action === 'delete') {
       const path = normalizePath(input.path);
       if (!path || path === '/') return { ok: false, code: 'vfs:invalid_path' };
+      const refusal = denied(path);
+      if (refusal) return refusal;
       const entry = getEntry(cur.treeRoot, path);
       if (!entry) return { ok: false, code: 'vfs:not_found' };
       ops.push({ type: 'delete', key: path });
@@ -440,14 +526,21 @@ export const vfsComponent = {
 
     if (action === 'resolveConflict') {
       const conflictPath = normalizePath(input.conflictPath);
-      const conflictEntry = conflictPath ? getEntry(cur.treeRoot, conflictPath) : null;
+      if (!conflictPath) return { ok: false, code: 'vfs:invalid_path' };
+      const refusal = denied(conflictPath);
+      if (refusal) return refusal;
+      const conflictEntry = getEntry(cur.treeRoot, conflictPath);
       if (!conflictEntry || !conflictEntry.conflictOf) return { ok: false, code: 'vfs:conflict_not_found' };
       const originalPath = conflictEntry.conflictOf;
       const strategy = input.strategy || 'keep_original';
       if (strategy === 'keep_original') {
         ops.push({ type: 'delete', key: conflictPath });
       } else if (strategy === 'replace_original') {
+        if (normalizePath(originalPath) !== originalPath) return { ok: false, code: 'vfs:invalid_path' };
+        const refusal = denied(originalPath);
+        if (refusal) return refusal;
         const prev = getEntry(cur.treeRoot, originalPath);
+        if (prev?.kind === 'dir') return { ok: false, code: 'vfs:path_is_dir' };
         const nextVersion = prev ? (Number(prev.version) || 0) + 1 : 1;
         const { conflictOf: _drop, ...clean } = conflictEntry;
         ops.push({ type: 'delete', key: conflictPath });

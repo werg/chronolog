@@ -239,7 +239,7 @@ export const sqlDatabaseComponent = {
     const cfg = ctx.config && typeof ctx.config === 'object' ? ctx.config : {};
     const allowPublicWrite = cfg.allowPublicWrite === true;
     const isAdmin = hasCapability(ctx, 'administrator', tx.author);
-    const isWriter = allowPublicWrite || isAdmin || hasCapability(ctx, 'writer', tx.author);
+    const isWriter = tx.guest !== undefined || allowPublicWrite || isAdmin || hasCapability(ctx, 'writer', tx.author);
     const action = typeof input.action === 'string' ? input.action : 'exec';
 
     if (action === 'setConfig') {
@@ -471,7 +471,7 @@ export const sqlDatabaseComponent = {
     const cfg = ctx.config && typeof ctx.config === 'object' ? ctx.config : {};
     const allowPublicWrite = cfg.allowPublicWrite === true;
     const isAdmin = hasCapability(ctx, 'administrator', tx.author);
-    const isWriter = allowPublicWrite || isAdmin || hasCapability(ctx, 'writer', tx.author);
+    const isWriter = tx.guest !== undefined || allowPublicWrite || isAdmin || hasCapability(ctx, 'writer', tx.author);
     if (!isWriter) return { ok: false, code: 'writer_required' };
     const db = openDb(cur.dbRoot);
     try {

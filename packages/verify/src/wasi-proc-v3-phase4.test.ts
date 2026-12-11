@@ -324,6 +324,24 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
     expect(await finishProc('p1')).toBe(expectedSum)
     expect(await finishProc('p2')).toBe(expectedSum)
 
+    // Fork the retained first snapshot after the parent has advanced and exited. Spawn can
+    // promote the very same content-addressed image without executing its first quantum.
+    const cut = (command: string, args: Record<string, unknown>) => writer.submit({ updates: [
+      { topic: 'procs', input: { command, arguments: args } },
+    ] })
+    const old = await cut('fork', { pid: 'p1', childPid: 'historic', fromStep: 1, fromCheckpointRoot: s1.checkpointRoot })
+    expect(await old.finalized()).toMatchObject({ outcome: 'accepted' })
+    const promoted = await cut('spawn', {
+      pid: 'promoted', programRef: progRef, entry: 'run', args: [25], wasi: false,
+      halt: { mode: 'quantum', fuelPolicy: 'lifetime', maxFuel: 10_000, quantumFuel: 20 },
+      initialCheckpointRoot: s1.checkpointRoot, initialRamRoot: s1.ramRoot, runFirstQuantum: false,
+    })
+    expect(await promoted.finalized()).toMatchObject({ outcome: 'accepted' })
+    for (const pid of ['historic', 'promoted']) {
+      expect(await writer.query('procs', { query: 'get', arguments: { pid } })).toMatchObject({ checkpointRoot: s1.checkpointRoot, ramRoot: s1.ramRoot })
+      expect(await finishProc(pid)).toBe(expectedSum)
+    }
+
     // 4. Zero-exec trusting replica syncs BOTH parent and forked child processes without executing Wasm!
     await truster.sync()
     expect(await truster.query<{ readonly status: string; readonly resultValue: number }>('procs', { query: 'get', arguments: { pid: 'p1' } })).toMatchObject({ status: 'exited', resultValue: expectedSum })

@@ -30,5 +30,29 @@
     "replace": "error instanceof RangeError && (error as { code?: unknown }).code !== undefined",
     "suite": "packages/verify/src/inflate-raw-host-import.test.ts",
     "test": "refuses every stream past the 16 MiB limit and accepts one that ends exactly on it"
+  },
+  {
+    "id": "wasm-user-lookup-ignore-read-change",
+    "source": "packages/materializer/src/wasi-proc-v3.ts",
+    "find": "if (answer === undefined || userLookupDigest(answer) !== expected) return false",
+    "replace": "if (answer === undefined) return false",
+    "suite": "packages/materializer/src/wasi-proc-v3.test.ts",
+    "test": "pins only the WASI user lookups that were actually observed, including misses and enumeration"
+  },
+  {
+    "id": "wasm-topic-write-undeclared",
+    "source": "packages/materializer/src/wasi-proc-v3.ts",
+    "find": "      chargeHost(topicLen + reqLen)\n      const topic = readStr(topicPtr, topicLen)\n      if (!shared.writesAllowed.has(topic)) return -3",
+    "replace": "      chargeHost(topicLen + reqLen)\n      const topic = readStr(topicPtr, topicLen)\n      // Missing write grant check.",
+    "suite": "packages/materializer/src/wasi-proc-v3.test.ts",
+    "test": "stages only declared WASI topic writes and refuses malformed request envelopes"
+  },
+  {
+    "id": "wasm-topic-write-unmetered",
+    "source": "packages/materializer/src/wasi-proc-v3.ts",
+    "find": "      chargeHost(topicLen + reqLen)\n      const topic = readStr(topicPtr, topicLen)\n      if (!shared.writesAllowed.has(topic)) return -3",
+    "replace": "      const topic = readStr(topicPtr, topicLen)\n      if (!shared.writesAllowed.has(topic)) return -3",
+    "suite": "packages/materializer/src/wasi-proc-v3.test.ts",
+    "test": "stages only declared WASI topic writes and refuses malformed request envelopes"
   }
 ]

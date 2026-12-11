@@ -57,7 +57,7 @@ function ensureSchema(db) {
 
 export const packageRegistryComponent = {
   reduce(state, tx, ctx) {
-    if (!isWriter(ctx, tx.author)) return { ok: false, code: 'writer_required' };
+    if (tx.guest === undefined && !isWriter(ctx, tx.author)) return { ok: false, code: 'writer_required' };
     const input = tx.payload;
     if (!input || typeof input !== 'object') return { ok: false, code: 'invalid_registry_input' };
     const curRoot = state && typeof state === 'object' && typeof state.dbRoot === 'string' ? state.dbRoot : null;

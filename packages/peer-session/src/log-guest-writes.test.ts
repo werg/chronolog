@@ -1,5 +1,5 @@
 import { MemoryBytesStore, ContentAddressedStore } from '@chronolog/records'
-import { QuickJsSandbox } from '@chronolog/materializer'
+import { QuickJsSandbox, seedStandardModules } from '@chronolog/materializer'
 import { computeFactId, signFact } from '@chronolog/kernel'
 import { describe, expect, it } from 'vitest'
 import { LogApplicationSession } from './log-application.js'
@@ -452,4 +452,39 @@ describe('guest writes: writing to a public log without joining it', () => {
     expect(await owned.session.publishContent([await owned.cas.put(new TextEncoder().encode('member upload'), [], 'public')])).toBe(1)
     await Promise.all([k1.app.close(), k2.app.close(), other.app.close(), anon.app.close(), owned.close()])
   }, 60_000)
+})
+
+it('runs admitted guests on native VFS, SQL, and proc-tree commands without granting writer standing', async context => {
+  const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+  const owner = createLogIdentity()
+  const genesis = await createLog(host, {
+    creator: owner,
+    domains: [{ domain: 'os', label: 'public', isDefaultDomain: true, topics: ['vfs', 'db', 'proc'], order: 'arrival' }],
+  })
+  const open = async (identity: typeof owner) => {
+    const app = await LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+    context.onTestFinished(() => app.close())
+    await app.sync()
+    return app
+  }
+  const admin = await open(owner)
+  const std = await seedStandardModules(admin.cas)
+  // Spawning without the first quantum needs a pinned descriptor name but never opens it.
+  const descriptor = `cas:sha256-${await admin.cas.put(new TextEncoder().encode('{}'), [], 'public')}`
+  for (const [topic, name] of [['vfs', 'vfs'], ['db', 'sql'], ['proc', 'proc-tree']] as const) {
+    expect(await admin.session.bindTopic({ domain: 'os', topic, module: std[`chronolog/${name}`]!, imports: std,
+      ...(topic === 'proc' ? { config: { derive: { descriptors: [descriptor] } } } : {}),
+    })).toMatchObject({ ok: true })
+  }
+  const write = (app: LogApplicationSession, topic: string, command: string, args: Record<string, unknown>) =>
+    app.write(topic, command, { command, arguments: args })
+  expect(await (await write(admin, 'db', 'migrate', { statements: ['CREATE TABLE entries (value TEXT)'] })).finalized()).toMatchObject({ outcome: 'accepted' })
+  await admin.setGuestWrites({ who: 'anyone', topics: ['vfs', 'db', 'proc'] })
+  const guest = await open(createLogIdentity())
+  expect(guest.isWriter()).toBe(false)
+  expect(await (await write(guest, 'vfs', 'writeFile', { path: '/note', text: 'guest' })).finalized()).toMatchObject({ outcome: 'accepted' })
+  expect(await (await write(guest, 'db', 'exec', { sql: "INSERT INTO entries VALUES ('guest')" })).finalized()).toMatchObject({ outcome: 'accepted' })
+  expect(await (await write(guest, 'proc', 'spawn', { pid: 'guest', runFirstQuantum: false })).finalized()).toMatchObject({ outcome: 'accepted' })
+  expect(await (await write(guest, 'db', 'exec', { mode: 'admin', sql: 'DROP TABLE entries' })).finalized()).toMatchObject({ outcome: 'rejected', rejectionCode: 'admin_required' })
+  expect(await (await write(guest, 'proc', 'deliver', { pid: 'guest', kind: 'http' })).finalized()).toMatchObject({ outcome: 'rejected', rejectionCode: 'proc:gateway_required' })
 })

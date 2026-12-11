@@ -1,0 +1,55 @@
+import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
+import { seedStandardModules } from '@chronolog/materializer'
+import { LogApplicationSession } from '@chronolog/peer-session'
+import { createLog, createLogIdentity, LogService } from '@chronolog/peer-session/log-service'
+import { MemoryBytesStore, casRef } from '@chronolog/records'
+import fc from 'fast-check'
+import { expect, it } from 'vitest'
+
+it('public VFS writes agree with a segment-based ACL oracle for members and guests', async context => {
+  const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+  const owner = createLogIdentity()
+  const genesis = await createLog(host, { creator: owner, domains: [
+    { domain: 'fs', label: 'public', isDefaultDomain: true, topics: ['vfs', 'accounts', 'flags'], order: 'arrival' },
+  ] })
+  const open = async (identity: typeof owner) => {
+    const app = await LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+    context.onTestFinished(() => app.close())
+    await app.sync()
+    return app
+  }
+  const admin = await open(owner)
+  const std = await seedStandardModules(admin.cas)
+  const constant = casRef(await admin.cas.put(utf8('export default {query(state) {return state}}'), [], 'public'))
+  const accountId = 'idp:alice'
+  const principal = 'sha256-' + bytesToHex(sha256Sync(utf8(accountId)))
+  expect(await admin.session.bindTopic({ domain: 'fs', topic: 'accounts', module: constant, initialState: { accounts: { [principal]: { user: 'alice', uid: 1000 } } } })).toMatchObject({ ok: true })
+  expect(await admin.session.bindTopic({ domain: 'fs', topic: 'flags', module: constant, initialState: { locked: true } })).toMatchObject({ ok: true })
+  expect(await admin.session.bindTopic({ domain: 'fs', topic: 'vfs', module: std['chronolog/vfs']!, imports: std, config: { policy: {
+    accountsTopic: 'accounts', homePrefix: '/home', adminPaths: ['/system'], lockedPaths: [{ prefix: '/demo', topic: 'flags', flag: 'locked' }], maxFileBytes: 4,
+  } } })).toMatchObject({ ok: true })
+  await admin.setGuestWrites({ who: 'anyone', topics: ['vfs'], limits: { perAccount: 256, perKey: 256 } })
+  const guestId = createLogIdentity()
+  const guest = await open(guestId)
+  guest.writeAsGuest({ accountId, attestation: host.issueJoinAttestation(genesis.logId, { deviceHex: guestId.publicKeyHex, accountId, issuedAtMs: Date.now() }) })
+  const stranger = await open(createLogIdentity())
+
+  await fc.assert(fc.asyncProperty(
+    fc.constantFrom('system', 'systematic', 'demo', 'demo2', 'home/alice', 'home/alice-x', 'home/bob', 'home/alice/..', 'home/alice/.'),
+    fc.constantFrom('', 'a', 'éé', 'ééa', '😀', '😀a'),
+    fc.constantFrom('signed-in', 'anonymous', 'admin'),
+    async (dir, text, actor) => {
+      const app = actor === 'admin' ? admin : actor === 'signed-in' ? guest : stranger
+      const path = '/' + dir + '/note'
+      const parts = dir.split('/')
+      const refusal = parts.includes('.') || parts.includes('..') ? 'vfs:invalid_path'
+        : actor !== 'admin' && parts[0] === 'system' ? 'vfs:admin_only'
+        : actor !== 'admin' && parts[0] === 'demo' ? 'vfs:path_locked'
+        : actor !== 'admin' && parts[0] === 'home' && !(actor === 'signed-in' && parts[1] === 'alice') ? 'vfs:home_denied'
+        : new TextEncoder().encode(text).byteLength > 4 ? 'vfs:file_too_large' : null
+      const op = await app.write('vfs', 'writeFile', { command: 'writeFile', arguments: { path, text } })
+      expect(await op.finalized()).toMatchObject({ outcome: refusal === null ? 'accepted' : 'rejected', rejectionCode: refusal })
+      if (refusal === null) expect(await app.query('vfs', { query: 'readRange', arguments: { path, encoding: 'utf8' } })).toMatchObject({ text })
+    },
+  ), { seed: 78255183, numRuns: 32 })
+}, 30_000)

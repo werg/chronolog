@@ -467,7 +467,7 @@ export interface RemoteLogApplication {
   /** The log's signed facts with the statements that settled them, for `verifyLogHistory` (`LogApplicationSession.exportHistory`). */
   exportHistory(request: LogHistoryRequest): Promise<LogHistoryExport>
   /** What a submission would do, without making it (`LogApplicationSession.simulate`). */
-  simulate(submission: Pick<LogSubmission, 'updates' | 'authorTimeMs' | 'assumes'>): Promise<LogSimulation>
+  simulate(submission: Parameters<LogApplicationSession['simulate']>[0]): Promise<LogSimulation>
   routes(): Promise<Readonly<Record<string, string>>>
   publishRelease(params: { readonly branch?: string; readonly treeRoot: string; readonly entry: string; readonly files: Readonly<Record<string, ReleaseFile>> }): Promise<void>
   unpublishRelease(branch: string): Promise<void>

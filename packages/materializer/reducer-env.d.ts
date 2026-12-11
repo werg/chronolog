@@ -42,6 +42,11 @@ declare module 'chronolog:cas' {
   export function get(hash: string): { readonly bytes: readonly number[]; readonly links: readonly string[] } | null
 }
 
+declare module 'chronolog:blob' {
+  /** Logical bytes of a raw CAS leaf or canonical blob-DAG root; null for other linked nodes. */
+  export function size(ref: string): number | null
+}
+
 declare module 'chronolog:wasm' {
   export function invoke(wasmHashOrRef: string, exportName: string, args?: readonly unknown[]): unknown
   export function invokeJson(wasmHashOrRef: string, exportName: string, input?: unknown): unknown

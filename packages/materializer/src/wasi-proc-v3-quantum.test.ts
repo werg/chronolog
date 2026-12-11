@@ -35,6 +35,9 @@ async function fixture(body: string, partition: 'public' | 'private' = 'public',
     (import "wasi_snapshot_preview1" "path_create_directory" (func $mkdir (param i32 i32 i32) (result i32)))
     (import "wasi_snapshot_preview1" "path_unlink_file" (func $unlink (param i32 i32 i32) (result i32)))
     (import "chronolog_proc" "await_input" (func $wait (param i32) (result i32)))
+    (import "chronolog_proc" "user_lookup" (func $user (param i32 i32 i32 i32 i32) (result i32)))
+    (import "chronolog_proc" "last_out_len" (func $last_len (result i32)))
+    (import "chronolog_proc" "read_last_out" (func $last_read (param i32 i32) (result i32)))
     (memory (export "memory") 1)
     (data (i32.const 64) "/mnt/note/a")
     (data (i32.const 80) "/mnt/note/new")
@@ -216,3 +219,31 @@ for (const initial of ['initialized', 'empty']) {
     expect(await file()).toMatchObject({ text: 'B' })
   })
 }
+
+
+it('pins only the selected account and restores the user lookup output buffer across a quantum', async () => {
+  const { cas, descriptor } = await fixture(`
+    (drop (call $user (i32.const 0) (i32.const 0) (i32.const 1000) (i32.const 0) (i32.const 0)))
+    ${wait}
+    (i32.store (i32.const 8) (i32.const 512))
+    (i32.store (i32.const 12) (call $last_len))
+    (drop (call $last_read (i32.const 512) (call $last_len)))
+    ${check('(call $write (i32.const 1) (i32.const 8) (i32.const 1) (i32.const 16))')}
+  `)
+  const run = (context: JsonValue, quantum = {}) => executeWasiProcV3({ cas, descriptor, partition: 'public', context,
+    inputs: { quantum: { entry: '_start', quantumFuel: 50_000, ...quantum } },
+  })
+  const alice = { user: 'alice', uid: 1000 }
+  const first = await run({ accounts: [alice] })
+  expect(first.output).toMatchObject({ status: 'suspended' })
+  expect(first.reads).toEqual({ entries: {}, dirs: {}, log: [], users: { 'user:uid:1000': expect.any(String) }, pure: false })
+  const next = { accounts: [alice, { user: 'bob', uid: 1001 }] }
+  expect(await validateWasiProcV3Reads(cas, 'public', next, first.reads as never)).toBe(true)
+  expect(await validateWasiProcV3Reads(cas, 'public', { accounts: [] }, first.reads as never)).toBe(false)
+  const second = await run(next, {
+    checkpointRoot: (first.output as { checkpointRoot: string }).checkpointRoot,
+    deliveries: [{ kind: 'message', data: 'go' }],
+  })
+  expect(second.output).toMatchObject({ status: 'exited', stdout: JSON.stringify({ ok: true, value: alice }) })
+  expect(second.reads).toEqual({ entries: {}, dirs: {}, log: [], pure: true })
+})

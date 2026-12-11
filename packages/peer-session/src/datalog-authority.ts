@@ -1028,21 +1028,23 @@ export function canDecideDerivation(
   if (regs.banned?.has(key)) return false
   const memberAccount = regs.accounts.get(key) ?? regs.settledJoins.get(key)
   if (memberAccount !== undefined && regs.banned?.has(accountBanSubject(memberAccount))) return false
+  let guestAccount: string | null = null
+  if (opts?.fact !== undefined) {
+    if (bytesToHex(opts.fact.author) !== key) return false
+    const c = credentialOf(opts.fact)
+    if (opts.timeMs !== undefined && c !== null && opts.timeMs >= c.issuedAtMs &&
+        opts.timeMs <= c.expiresAtMs && credentialVerifies(genesis, key, c)) {
+      if (regs.banned?.has(accountBanSubject(c.accountId))) return false
+      guestAccount = c.accountId
+    }
+  }
   const policy = derivationDecidersOf(regs)
   if (policy.principals?.includes(key)) return true
   if (memberAccount !== undefined && policy.accounts?.includes(memberAccount)) return true
   const role = effectiveRole(regs, genesis, key)
   if (role !== null && policy.roles.some(r => ROLE_RANK[role] >= ROLE_RANK[r])) return true
   if (regs.guestWrites === null || regs.guestWrites === undefined) return false
-  let guestAccount: string | null = null
-  if (opts?.fact !== undefined && opts.timeMs !== undefined) {
-    if (opts.fact.target.kind !== 'log' || opts.fact.target.logId !== genesis.logId) return false
-    const c = credentialOf(opts.fact)
-    if (c !== null && opts.timeMs >= c.issuedAtMs && opts.timeMs <= c.expiresAtMs && credentialVerifies(genesis, key, c)) {
-      if (regs.banned?.has(accountBanSubject(c.accountId))) return false
-      guestAccount = c.accountId
-    }
-  }
+  if (opts?.fact !== undefined && (opts.fact.target.kind !== 'log' || opts.fact.target.logId !== genesis.logId)) return false
   if (guestAccount !== null && policy.accounts?.includes(guestAccount)) return true
   if (policy.guests === 'none') return false
   if (policy.guests === 'signed-in') return guestAccount !== null

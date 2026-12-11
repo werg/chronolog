@@ -47,7 +47,7 @@ export const stateMachineComponent = {
     }
 
     if (action === 'create') {
-      if (!isWriter) return { ok: false, code: 'writer_required' };
+      if (tx.guest === undefined && !isWriter) return { ok: false, code: 'writer_required' };
       const id = typeof input.id === 'string' && input.id.length > 0 ? input.id : tx.opId;
       if (cur.items[id]) return { ok: false, code: 'workflow:item_exists' };
       const initialState = (isAdmin && typeof input.initialState === 'string') ? input.initialState : cur.definition.initialState;
@@ -83,7 +83,7 @@ export const stateMachineComponent = {
       }
       // Each role is a capability (`ctx.can`'s grammar): `administrator`, `writer`, `reader`, ...
       const roles = Array.isArray(rule.roles) && rule.roles.length > 0 ? rule.roles : ['writer'];
-      const authorized = roles.some(role => {
+      const authorized = (rule.roles === undefined && tx.guest !== undefined) || roles.some(role => {
         if (role === 'administrator') return isAdmin;
         if (role === 'writer') return isWriter;
         return typeof role === 'string' && ctx.can(role, tx.author);

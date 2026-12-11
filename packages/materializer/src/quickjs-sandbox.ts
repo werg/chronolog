@@ -45,6 +45,7 @@ import {
   casRef,
   diffMerklePageRoots,
   MerklePageFile,
+  openBlobDagSync,
   parseCasRef,
   readBlobDagSync,
   readMerklePageFile,
@@ -573,6 +574,13 @@ export function put(bytes, links = []) { return _casPut(bytes instanceof Uint8Ar
 export function get(hash) { return _casGet(hash); }
 `
 
+const BLOB_MODULE_SHIM = `
+const _h = globalThis.__chronologHost;
+const _size = _h.blobSize;
+delete _h.blobSize;
+export function size(ref) { return _size(ref); }
+`
+
 const WASM_MODULE_SHIM = `
 const _h = globalThis.__chronologHost;
 const _wasmInvoke = _h.wasmInvoke, _wasmInvokeJson = _h.wasmInvokeJson, _parse = JSON.parse, _stringify = JSON.stringify, _Str = String;
@@ -736,7 +744,7 @@ function entryModuleSource(moduleSpecifier: string, exportName: string): string 
 /** `ctx.mount(name)` body of the former in-VM stub; compiled lazily on first use only. */
 const MOUNT_HELPER_SOURCE = `(m, name) => m && typeof m === 'object' && m.mounts && Object.prototype.hasOwnProperty.call(m.mounts, String(name)) ? m.mounts[String(name)] : null`
 
-type HostBuiltin = 'chronolog:crypto' | 'chronolog:cas' | 'chronolog:wasm' | 'chronolog:sqlite' | 'chronolog:pages' | 'chronolog:prolly' | 'chronolog:machine' | 'chronolog:derive'
+type HostBuiltin = 'chronolog:crypto' | 'chronolog:cas' | 'chronolog:blob' | 'chronolog:wasm' | 'chronolog:sqlite' | 'chronolog:pages' | 'chronolog:prolly' | 'chronolog:machine' | 'chronolog:derive'
 
 /** `ctx` members implemented by host functions, in the prelude's `makeCtx` argument order. */
 const CTX_MEMBER_NAMES = ['keyExposures', 'observe', 'topic', 'query', 'can', 'mount', 'mountQuery', 'opOutcome', 'topicLastOpId', 'authorLastOpId', 'authorLastOpTime', 'effectId', 'importLocalView'] as const
@@ -799,6 +807,7 @@ function vmImageKey(input: ReducerInvocationInput, depth: number, sqliteBuiltinI
 const HOST_BUILTIN_FUNCTIONS: Readonly<Record<HostBuiltin, readonly string[]>> = {
   'chronolog:crypto': ['sha256', 'hmacSha256', 'verifyMLDSA65', 'verifyP256', 'canonicalJson', 'applicationEffectId', 'commandRequestKey'],
   'chronolog:cas': ['casPut', 'casGet'],
+  'chronolog:blob': ['blobSize'],
   'chronolog:wasm': ['wasmInvoke', 'wasmInvokeJson'],
   'chronolog:sqlite': ['sqlOpen', 'sqlExec', 'sqlQuery', 'sqlValidateExpr', 'sqlCommit', 'sqlClose'],
   'chronolog:pages': ['pagesOpen', 'pagesSize', 'pagesPageSize', 'pagesRead', 'pagesWrite', 'pagesTruncate', 'pagesCommit', 'pagesClose', 'pagesDiff'],
@@ -1673,6 +1682,11 @@ export class QuickJsSandbox {
             installHost('chronolog:cas')
             return CAS_MODULE_SHIM
           }
+          if (moduleName === 'chronolog:blob') {
+            if (input.builtins['chronolog:blob'] !== DEFAULT_RUNTIME_MANIFEST.builtins['chronolog:blob']) return { error: new Error('BUILTIN_NOT_ENABLED:chronolog:blob') }
+            installHost('chronolog:blob')
+            return BLOB_MODULE_SHIM
+          }
           if (moduleName === 'chronolog:wasm') {
             if (!Object.hasOwn(input.builtins, 'chronolog:wasm')) return { error: new Error('BUILTIN_NOT_ENABLED:chronolog:wasm') }
             installHost('chronolog:wasm')
@@ -2136,6 +2150,30 @@ export class QuickJsSandbox {
               input.onCasRead?.(hash)
               chargeBytes(node.bytes.byteLength)
               return ctx.newString(JSON.stringify({ bytesHex: bytesToHex(node.bytes), links: node.links }))
+            })
+            return
+          }
+          if (builtin === 'chronolog:blob') {
+            if ((registeredBuiltins & 256) !== 0) return
+            registeredBuiltins |= 256
+            bindFn('blobSize', (refH) => {
+              const hash = parseCasRef(exactString(refH))
+              admitContent(hash)
+              const node = cas.getSyncView(hash, readPartition)
+              if (node === null) {
+                tripMissing(hash, 'cas')
+                return ctx.undefined
+              }
+              input.onCasRead?.(hash)
+              if (node.links.length === 0) return ctx.newNumber(node.bytes.byteLength)
+              chargeBytes(Math.min(node.bytes.byteLength, 8192))
+              try {
+                // Only canonical blob DAG branches have a meaningful file size.
+                return ctx.newNumber(openBlobDagSync(cas, hash, readPartition, () => { throw new Error('CAS_BLOB_ROOT_UNAVAILABLE') }).byteLength)
+              } catch (error) {
+                if (error instanceof Error && error.message === 'CAS_BLOB_CANONICAL_INVALID') return ctx.null
+                throw error
+              }
             })
             return
           }

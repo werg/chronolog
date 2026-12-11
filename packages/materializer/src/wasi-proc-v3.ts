@@ -20,6 +20,7 @@ import {
 } from '@chronolog/records'
 import { MissingDependencyError } from './sandbox-errors.js'
 import { digestStr, getCommittedVfsChildren, getCommittedVfsEntry, openCommittedVfsFile, vfsEntryDigest, wasiDriveRoot, type VfsEntry } from './wasi-proc-v3-vfs.js'
+import { userLookupDigest, userLookupKey, wasiProcUsers } from './wasi-proc-v3-users.js'
 import { executeWasiProcV3Quantum } from './wasi-proc-v3-quantum.js'
 import {
   FuelExhaustedError,
@@ -45,7 +46,7 @@ import {
  * - Immutable read-only CAS `/pkg/<name>` mounts (zero bytes copied into checkpoints).
  * - Ephemeral `/tmp` scratch space shared across spawned children within one derivation.
  * - Direct `chronolog_proc` host imports (`log_query`, `sql_query`, `sql_exec`, `source_query`,
- *   `source_push`, `cas_get`, `cas_put`, `sha256`, `sha1`, `deflate_raw`, `inflate_raw`, `spawn`)
+ *   `source_push`, `topic_write`, `user_lookup`, `cas_get`, `cas_put`, `sha256`, `sha1`, `deflate_raw`, `inflate_raw`, `spawn`)
  *   eliminating the 9P/vsock/execd/CLI marshaling stack.
  * - `cposix/v1` deterministic semantics: logical `authorTimestampMs` clock, fuel monotonic clock,
  *   `intentId`-seeded SHA-256 CSPRNG, `noatime`, and `ENOSYS` on ambient sockets.
@@ -75,6 +76,8 @@ export interface WasiProcV3Reads {
   readonly entries: Readonly<Record<string, string | null>>
   readonly dirs: Readonly<Record<string, string>>
   readonly log: readonly { readonly topic: string; readonly query: JsonValue; readonly answer: string }[]
+  /** Digests of only the named, UID or wildcard account lookups made by the guest. */
+  readonly users?: Readonly<Record<string, string>>
   readonly pure: boolean
 }
 
@@ -85,7 +88,7 @@ export interface WasiProcV3Output {
   /** Optional final working directory reported by a shell via `/tmp/.chronolog_cwd`. */
   readonly cwd?: string
   readonly commands: readonly { readonly command: string; readonly arguments: Readonly<Record<string, JsonValue>> }[]
-  readonly writes: Readonly<Record<string, readonly { readonly command: string; readonly arguments: Readonly<Record<string, JsonValue>> }[]>>
+  readonly writes: Readonly<Record<string, readonly { readonly command: string; readonly arguments: JsonValue }[]>>
   readonly usage: UsageVector
 }
 
@@ -741,6 +744,15 @@ export async function validateWasiProcV3Reads(
   const r = reads as unknown as Partial<WasiProcV3Reads>
   if (!isRecord(r.entries) || !isRecord(r.dirs) || !Array.isArray(r.log)) return false
 
+  if (r.users !== undefined) {
+    if (!isRecord(r.users)) return false
+    const lookup = wasiProcUsers(context)
+    for (const [key, expected] of Object.entries(r.users)) {
+      const answer = lookup(key)
+      if (answer === undefined || userLookupDigest(answer) !== expected) return false
+    }
+  }
+
   const treeRoot = wasiDriveRoot(context)
 
   const need = Object.entries(r.entries)
@@ -894,7 +906,9 @@ interface SharedProcState {
   readonly vfs: DemandVfs
   readonly fuel: FuelMeter
   readonly writesAllowed: ReadonlySet<string>
-  readonly stagedWrites: Record<string, { command: string; arguments: Record<string, JsonValue> }[]>
+  readonly stagedWrites: Record<string, { command: string; arguments: JsonValue }[]>
+  readonly lookupUser: ReturnType<typeof wasiProcUsers>
+  readonly userReads: Map<string, string>
   readonly logReads: { readonly topic: string; readonly query: JsonValue; readonly answer: string }[]
   readonly logReadSeen: Set<string>
   readonly queryCache: Map<string, { readonly value?: JsonValue; readonly error?: string }>
@@ -1478,6 +1492,28 @@ function runSingleWasmInstance(
       u8().set(utf8(hash), outHashPtr >>> 0)
       return 64
     },
+    user_lookup: (namePtr: number, nameLen: number, uid: number, outPtr: number, outCap: number) => {
+      const n = nameLen >>> 0
+      if (n > 0 && (namePtr >>> 0) + n > u8().byteLength) return -2
+      chargeHost(n)
+      const key = userLookupKey(n > 0 ? readStr(namePtr, n) : null, uid)
+      const result = shared.lookupUser(key) ?? null
+      const bytes = utf8(JSON.stringify({ ok: true, value: result }))
+      chargeHost(bytes.byteLength)
+      if (!shared.userReads.has(key)) shared.userReads.set(key, userLookupDigest(result))
+      return writeOut(bytes, outPtr, outCap)
+    },
+    topic_write: (topicPtr: number, topicLen: number, reqPtr: number, reqLen: number) => {
+      if (topicLen <= 0 || reqLen <= 0 || (topicPtr >>> 0) + topicLen > u8().byteLength || (reqPtr >>> 0) + reqLen > u8().byteLength) return -2
+      chargeHost(topicLen + reqLen)
+      const topic = readStr(topicPtr, topicLen)
+      if (!shared.writesAllowed.has(topic)) return -3
+      let req: unknown
+      try { req = JSON.parse(readStr(reqPtr, reqLen)); canonicalJson(req as JsonValue) } catch { return -2 }
+      if (!isRecord(req) || typeof req['command'] !== 'string' || req['command'].length === 0 || !Object.hasOwn(req, 'arguments')) return -2
+      ;(shared.stagedWrites[topic] ??= []).push({ command: req['command'], arguments: req['arguments'] as JsonValue })
+      return 0
+    },
     log_query: (topicPtr: number, topicLen: number, qPtr: number, qLen: number, outPtr: number, outCap: number) => {
       const topic = readStr(topicPtr, topicLen)
       const query = qLen > 0 ? (JSON.parse(readStr(qPtr, qLen)) as JsonValue) : null
@@ -1734,7 +1770,9 @@ export async function executeWasiProcV3(options: ExecuteWasiProcV3Options): Prom
           vfs,
           fuel,
           writesAllowed,
-          stagedWrites: {},
+          stagedWrites: Object.create(null) as SharedProcState['stagedWrites'],
+          lookupUser: wasiProcUsers(context),
+          userReads: new Map(),
           logReads: [],
           logReadSeen: new Set(),
           queryCache,
@@ -1752,8 +1790,10 @@ export async function executeWasiProcV3(options: ExecuteWasiProcV3Options): Prom
           const exec = resolveProgram(descriptor.program, args[0])
           const res = runSingleWasmInstance(shared, exec.mod, { args, env: { ...exec.defaults, ...env }, cwd, stdin }, 0)
           const snap = vfs.snapshotReads()
-          const pure = Object.keys(snap.entries).length === 0 && Object.keys(snap.dirs).length === 0 && shared.logReads.length === 0
-          const reads: WasiProcV3Reads = { entries: snap.entries, dirs: snap.dirs, log: shared.logReads, pure }
+          const pure = Object.keys(snap.entries).length === 0 && Object.keys(snap.dirs).length === 0 && shared.logReads.length === 0 && shared.userReads.size === 0
+          const reads: WasiProcV3Reads = { entries: snap.entries, dirs: snap.dirs, log: shared.logReads, pure,
+            ...(shared.userReads.size === 0 ? {} : { users: Object.fromEntries(shared.userReads) }),
+          }
           const cwdNode = vfs.tmpNodes.get('/.chronolog_cwd')
           const rawCwd = cwdNode !== undefined && cwdNode.kind === 'file' ? decodeUtf8(cwdNode.bytes).trim() : ''
           const finalCwd = rawCwd.startsWith('/') ? (normPath(rawCwd) ?? undefined) : undefined
