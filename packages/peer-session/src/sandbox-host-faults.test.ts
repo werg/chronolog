@@ -61,10 +61,11 @@ const WASM = Uint8Array.from([
 function faultyStore(): { readonly cas: ContentAddressedStore; readonly failing: Set<string> } {
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
   const failing = new Set<string>()
-  const getSync = cas.getSync.bind(cas)
-  cas.getSync = (hash, partition) => {
+  // Both copying reads and the zero-copy page walker use this lookup.
+  const getSyncView = cas.getSyncView.bind(cas)
+  cas.getSyncView = (hash, partition) => {
     if (failing.has(hash)) throw new Error(`EIO: injected read failure for ${hash}`)
-    return getSync(hash, partition)
+    return getSyncView(hash, partition)
   }
   return { cas, failing }
 }

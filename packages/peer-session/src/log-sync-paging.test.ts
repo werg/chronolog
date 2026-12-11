@@ -1,6 +1,6 @@
 import { MemoryBytesStore } from '@chronolog/records'
 import type { DomainProgram } from '@chronolog/kernel'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { encodeLogWire } from './log-wire.js'
 import { LOG_SERVICE_MAX_BODY_BYTES } from './log-service.js'
 import {
@@ -67,7 +67,7 @@ describe('log sync over long logs and wrong clocks', () => {
     const statement = page.statements.at(-1)!
     const cp = await publishCheckpointClaim(host, genesis.logId, { domain: 'feed', height: statement.height, stateRoot: 'a'.repeat(64), signer: owner })
     expect(cp.height).toBe(statement.height)
-  }, 120_000)
+  }, Math.max(120_000, vi.getConfig().testTimeout))
 
   it('keeps every batch and page of large facts inside a request body', async () => {
     const clock = { ms: Date.now() }
