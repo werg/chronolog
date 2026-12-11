@@ -82,7 +82,7 @@ export function verificationSummary(report) {
   const passed = [...files.values()].reduce((n, titles) => n + titles.size, 0)
   // Discovery catches omissions from the runner. Floors also catch accidental
   // deletions from the working tree. Raise these as the suite grows.
-  if (specs.length < 33 || models.size < 150 || runner.size < 17 || certs.size < 8 || files.size < 145 || passed < 527) {
+  if (specs.length < 33 || models.size < 150 || runner.size < 17 || certs.size < 9 || files.size < 146 || passed < 532) {
     throw new Error(`Verification below baseline: ${specs.length} models, ${models.size} model checks, ${runner.size} TLA runner checks, ${certs.size} certificate checks, ${passed} implementation checks in ${files.size} files`)
   }
   return {

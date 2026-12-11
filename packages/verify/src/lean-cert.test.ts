@@ -223,6 +223,26 @@ describe('Phase 4 — Real Rust nanoda_lib Lean 4 Dependent-Type WASI Kernel & O
     }
   }, 60_000)
 
+  it('credits only the theorems actually checked before a missing ledger obligation', async () => {
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const tree = await putTreeDag(cas, { 'ledger.ts': VERIFIED_LEDGER_TS })
+    const present = 'Chronolog.Verified.ledger.noOverdraft'
+    const absent = 'Chronolog.Verified.ledger.zzMissing'
+    const { certRef, extracted } = await buildProofCertBundle({
+      cas, srcRef: tree.ref, entrySource: VERIFIED_LEDGER_TS, exportName: 'ledger',
+      leanExportBytes: await readFile(resolve(repoRoot, 'specs/lean/ledger-v1.export')),
+      theorems: [present],
+    })
+    const { result } = await verifyLeanCertificate({
+      cas, certRef, srcRef: tree.ref, entryPath: 'ledger.ts', exportName: 'ledger',
+      expectedContractHash: extracted.contractHash, requiredTheorems: [absent, present],
+    })
+    expect(result).toMatchObject({
+      verdict: 'refuted', reason: `missing_required_theorem:${absent}`,
+      obligations: [{ name: present, status: 'proved' }, { name: absent, status: 'failed' }],
+    })
+  })
+
   it.each(['public', 'private'] as const)('refutes a %s certificate reused against another tree with identical entry bytes', async partition => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const source = { 'ledger.ts': VERIFIED_LEDGER_TS }

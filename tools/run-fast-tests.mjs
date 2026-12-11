@@ -32,5 +32,5 @@ if (values.list) {
 const results = runVitest(values.native ? ['--config', 'vitest.protocols.config.ts'] : ['--no-file-parallelism'])
 const verified = checkReport(results, files)
 if (values.native && (verified.size < 6 || results.numPassedTests < 23)) throw new Error('Native coverage below baseline')
-if (!values.native && verified.size < 478) throw new Error('Full test inventory below baseline')
+if (!values.native && verified.size < 479) throw new Error('Full test inventory below baseline')
 process.stdout.write(`Verified ${results.numPassedTests} assertions across ${verified.size} files without skips\n`)

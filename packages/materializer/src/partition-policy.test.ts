@@ -68,6 +68,10 @@ describe('PartitionPolicy', () => {
     })
     expect(mismatch.ok).toBe(false)
     if (!mismatch.ok) expect(mismatch.code).toBe('group:mismatch')
+    // A valid first update must not hide a second update to another group.
+    expect(policy.checkWrite({
+      topics, visibility: 'encrypted', group: 'g1', updates: [{ topic: 'vault' }, { topic: 'secrets' }],
+    })).toMatchObject({ ok: false, code: 'group:mismatch' })
 
     // Encrypted op in g1 sees $* + g1 only
     const g1Ok = policy.checkWrite({

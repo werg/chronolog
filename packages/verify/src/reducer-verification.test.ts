@@ -29,6 +29,29 @@ describe('independent property checks', () => {
     expect(() => verifyUpgradeCompatibility(counter, counter, { ...options, invariants: {} })).toThrow('invariant')
   })
 
+  it('isolates invariant observers from each other and subsequent transitions', () => {
+    expect(() => verifyReducerInvariants(counter, { ...options, invariants: {
+      first: (before, after, input) => { before.n = -1; after.n = -2; input.delta = -3; return true },
+      second: (before, after, input) => before.n >= 0 && after.n === before.n + 1 && input.delta === 1,
+    } })).not.toThrow()
+    expect(options.initialState.n).toBe(0)
+  })
+
+  it('checks both accepted and rejected transitions against the original state', () => {
+    const refused = { reduce(state: { n: number }) {
+      state.n++
+      return { ok: false as const, code: 'refused' }
+    } }
+    verifyReducerInvariants(refused, { ...options, invariants: {
+      rollback: (before, after, _, accepted) => !accepted && before.n === 0 && after.n === 0,
+    } })
+    for (const reducer of [counter, refused]) {
+      expect(() => verifyReducerInvariants(reducer, { ...options, invariants: {
+        broken: () => false,
+      } })).toThrow(/Property failed/u)
+    }
+  })
+
   it('compares independent inputs even when the first implementation mutates its argument', () => {
     verifyReducerEquivalence(counter, counter, options)
     const wrong = { reduce(state: { n: number }, input: { delta: number }) {
