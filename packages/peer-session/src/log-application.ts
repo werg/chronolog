@@ -1484,7 +1484,7 @@ export class LogApplicationSession {
   }
 
   /** Members entitled to `group`'s keys who published a wrap key, other than this device. */
-  #recipients(group: string, except: string | null = null): LogMember[] {
+  #recipients(group: string, except: string | null = null, explicitRecipient: string | null = null): LogMember[] {
     const authority = this.session.authority
     if (!authority) return []
     const latest = authority.latest()
@@ -1493,6 +1493,8 @@ export class LogApplicationSession {
     return this.members().filter(m => {
       if (m.principalHex === this.publicKeyHex || m.principalHex === except || !m.wrapKey ||
           !m.capabilities.includes('read') || !this.holdsGroup(group,m.principalHex)) return false
+      // An administrator explicitly admitting or enrolling/repairing a keyring chooses that recipient directly.
+      if (explicitRecipient !== null && m.principalHex === explicitRecipient) return true
       // Rotation and ordinary delivery share this gate. A provisional role or wrap key
       // may disappear on replay; do not make that reversible change disclose an epoch key.
       if (authority.can(m.principalHex,'read',this.logId,through) && groupAdmits(settled.registers,this.genesis,group,m.principalHex) &&
@@ -2306,14 +2308,14 @@ export class LogApplicationSession {
     const run = this.#delivering.catch(() => {}).then(() => {
       // Ask the host again about `recheck`'s lockboxes, whatever this device delivered before
       if (recheck !== null) for (const id of this.#delivered) if (id.includes(`:${recheck}:`)) this.#delivered.delete(id)
-      return this.#deliverKeysNow()
+      return this.#deliverKeysNow(recheck)
     })
     this.#delivering = run
     return run
   }
 
   #keySettlementTimer: ReturnType<typeof setTimeout> | null = null
-  async #deliverKeysNow(): Promise<void> {
+  async #deliverKeysNow(explicitRecipient: string | null = null): Promise<void> {
     const at = this.session.authority?.latest()
     if (at === undefined || (!this.can('admit') && !this.can('deliver_keys'))) return
     // Every (group, epoch, member) this device can key and has not checked yet; the host is asked a
@@ -2321,7 +2323,7 @@ export class LogApplicationSession {
     const todo: { group: string; epoch: number; key: Uint8Array; member: LogMember; id: string; hidden: boolean }[] = []
     for (const [group, g] of at.registers.groups) {
       // A group's keys go only to the members its policy admits
-      const members = this.#recipients(group)
+      const members = this.#recipients(group, null, explicitRecipient)
       for (let epoch = 1; epoch <= g.currentEpoch; epoch++) {
         const key = this.session.getGroupKey(group, epoch)
         if (key === null || key.epoch !== epoch) continue
@@ -2515,6 +2517,12 @@ export class LogApplicationSession {
       if (this.#syncAgain) {
         this.#syncAgain = false
         void this.#cycle()
+      } else if (this.#settleWaiters.size > 0 && this.session.online && this.genesis.watermarkLagMs > 0) {
+        // A receipt can precede its watermark. The passage of time sends no
+        // push notice, even though a final outcome is now available to pull.
+        // Share one timer across callers and stop when the last one settles.
+        const delay = Math.min(5_000, this.genesis.watermarkLagMs + 50)
+        this.#kick(this.#intervalMs > 0 && !this.#pushed ? Math.min(delay, this.#intervalMs) : delay)
       } else if (this.#intervalMs > 0 && !this.#pushed) {
         this.#waitStreak = 0
         this.#kick(this.#fallbackDelay())

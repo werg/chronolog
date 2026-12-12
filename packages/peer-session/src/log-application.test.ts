@@ -368,7 +368,7 @@ describe('background sync scheduling', () => {
 })
 
 describe('notices of new facts pushed by the service', () => {
-  it('syncs on the service\'s notice instead of a timer while its pushed stream is open', async () => {
+  it.each([0, 500])('syncs on the service\'s notice instead of a timer while its pushed stream is open (lag %i ms)', async watermarkLagMs => {
     const { QuickJsSandbox } = await import('@chronolog/materializer')
     const { utf8 } = await import('@chronolog/canonical')
     const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
@@ -397,7 +397,7 @@ describe('notices of new facts pushed by the service', () => {
     }) as unknown as LogServiceApi
     const owner = createLogIdentity()
     const bob = createLogIdentity()
-    const genesis = await createLog(service, { watermarkLagMs: 0, creator: owner, domains: [{ domain: 'notes', label: 'public', isDefaultDomain: true, topics: ['notes'], order: 'arrival' }] })
+    const genesis = await createLog(service, { watermarkLagMs, creator: owner, domains: [{ domain: 'notes', label: 'public', isDefaultDomain: true, topics: ['notes'], order: 'arrival' }] })
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const setup = new LogSession({ logId: genesis.logId, identity: owner, host: service, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() } })
     await setup.bootFromHost()
@@ -407,6 +407,18 @@ describe('notices of new facts pushed by the service', () => {
     const open = (identity: typeof owner) => LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 60_000 })
     const a = await open(owner)
     await a.sync()
+    if (watermarkLagMs > 0) {
+      try {
+        await expect.poll(() => listeners.size).toBe(1)
+        const op = await a.write('notes', 'add', { text: 'only write' })
+        expect((await op.materialized()).outcome).toBe('accepted')
+        expect((await op.finalized({ signal: AbortSignal.timeout(3500) })).outcome).toBe('accepted')
+        const before = pulls
+        await new Promise(resolve => setTimeout(resolve, 750))
+        expect(pulls).toBe(before)
+      } finally { await a.close() }
+      return
+    }
     await a.admitMember({ principalHex: bob.publicKeyHex, role: 'writer' })
     const b = await open(bob)
     await b.sync()
