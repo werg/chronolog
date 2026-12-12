@@ -316,6 +316,14 @@ function credentialVerifies(genesis: Pick<AuthorityGenesis, 'logId' | 'trustedIs
  * at authority time `timeMs`: the account its credential names, `null` for anyone's write, or
  * `undefined` when it may not. Replicas decide this from the fact itself; the service only checks first.
  */
+/** Clock-skew tolerance on guest attestation `issuedAtMs` across stateless edge PoPs (expiry remains strict). */
+const GUEST_ATTESTATION_CLOCK_SKEW_MS = 30_000
+
+/**
+ * Whether `fact` carries valid guest standing to write `topic` under `regs` (`guest_writes`) at
+ * authority time `timeMs`: returns `{ account, displayName? }` (`account: null` for anonymous
+ * `anyone` writes) or `undefined` when not permitted.
+ */
 export function guestStanding(
   genesis: Pick<AuthorityGenesis, 'logId' | 'trustedIssuers'>,
   regs: Pick<AuthorityRegisters, 'guestWrites' | 'banned'>,
@@ -329,7 +337,7 @@ export function guestStanding(
   const authorHex = bytesToHex(fact.author)
   if (regs.banned.has(authorHex)) return undefined
   const c = credentialOf(fact)
-  if (c !== null && timeMs >= c.issuedAtMs && timeMs <= c.expiresAtMs && credentialVerifies(genesis, authorHex, c)) {
+  if (c !== null && timeMs + GUEST_ATTESTATION_CLOCK_SKEW_MS >= c.issuedAtMs && timeMs <= c.expiresAtMs && credentialVerifies(genesis, authorHex, c)) {
     if (regs.banned.has(accountBanSubject(c.accountId))) return undefined
     // A signed-in guest may write under a name it chose (or stay anonymous: none)
     const name = guestNameOf(fact)
@@ -368,7 +376,7 @@ export function guestContentStanding(
         signatureHex: r['signatureHex'],
         ...(groups.length > 0 ? { groups } : {}),
       }
-      if (timeMs >= c.issuedAtMs && timeMs <= c.expiresAtMs && credentialVerifies(genesis, authorHex, c)) {
+      if (timeMs + GUEST_ATTESTATION_CLOCK_SKEW_MS >= c.issuedAtMs && timeMs <= c.expiresAtMs && credentialVerifies(genesis, authorHex, c)) {
         if (regs.banned.has(accountBanSubject(c.accountId))) return undefined
         return { account: c.accountId }
       }
