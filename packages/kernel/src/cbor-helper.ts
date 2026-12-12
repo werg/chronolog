@@ -4,6 +4,7 @@ import {
   encodeCanonicalCbor,
   type CborMapKey,
   type CborValue,
+  type DecodeLimits,
 } from '@chronolog/canonical'
 
 function toCborValue(value: unknown): CborValue {
@@ -87,6 +88,6 @@ export function encodeKernelCbor(value: unknown): Uint8Array {
   return encodeCanonicalCbor(toCborValue(value))
 }
 
-export function decodeKernelCbor(bytes: Uint8Array): unknown {
-  return fromCborValue(decodeCanonicalCbor(bytes, DEFAULT_DECODE_LIMITS))
+export function decodeKernelCbor(bytes: Uint8Array, limits?: Partial<DecodeLimits>): unknown {
+  return fromCborValue(decodeCanonicalCbor(bytes, limits === undefined ? DEFAULT_DECODE_LIMITS : { ...DEFAULT_DECODE_LIMITS, ...limits }))
 }

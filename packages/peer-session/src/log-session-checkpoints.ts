@@ -102,7 +102,8 @@ export async function exportCheckpoint(session: LogSessionCheckpointsAccess, dom
     const withdrawn = session.authorityView!.latest().registers.withdrawn.size
     const authority = session.authorityView!.at(authorityHeight)
     const state = base.engine.exportState()
-    const nodes = await contentClosure(session, state)
+    const spec = session.domainSpecs.get(domain)!
+    const nodes = await contentClosure(session, state, spec.label === 'public')
     const header: LogCheckpointHeader = {
       format: LOG_CHECKPOINT_FORMAT,
       logId: session.logId,
@@ -120,8 +121,13 @@ export async function exportCheckpoint(session: LogSessionCheckpointsAccess, dom
   })
 }
 
+/** Inline node ceiling for public domain checkpoints; larger immutable public blobs stay in host CAS and fault in on demand. */
+const MAX_PUBLIC_CHECKPOINT_NODE_BYTES = 64 * 1024
+/** Total inline node byte budget for a public domain checkpoint so cold boot stays fast (~1 edge-cached GET). */
+const MAX_PUBLIC_CHECKPOINT_INLINE_BYTES = 2 * 1024 * 1024
+
 /** Every content node the state references (`cas:sha256-…` values) and everything they link. */
-async function contentClosure(session: LogSessionCheckpointsAccess, state: DomainFoldState): Promise<TransferredCasNode[]> {
+async function contentClosure(session: LogSessionCheckpointsAccess, state: DomainFoldState, isPublic: boolean): Promise<TransferredCasNode[]> {
   const cas = session.modulePrograms?.options.cas
   if (cas === undefined) return []
   const roots = new Set<string>()
@@ -135,9 +141,11 @@ async function contentClosure(session: LogSessionCheckpointsAccess, state: Domai
   for (const [, , value] of state.topics) scan(value)
   const out: TransferredCasNode[] = []
   const seen = new Set<string>()
-  const todo = [...roots]
-  while (todo.length > 0) {
-    const hash = todo.pop()!
+  const queue = [...roots]
+  let cursor = 0
+  let inlineBytes = 0
+  while (cursor < queue.length) {
+    const hash = queue[cursor++]!
     if (seen.has(hash)) continue
     seen.add(hash)
     let partition: 'public' | 'private' = 'public'
@@ -146,9 +154,23 @@ async function contentClosure(session: LogSessionCheckpointsAccess, state: Domai
       encoded = await cas.getRaw(hash, 'private')
       partition = 'private'
     }
-    if (encoded === null) throw new Error(`CHECKPOINT_CONTENT_MISSING:${hash}`)
+    if (encoded === null) {
+      // On a public domain, an unhydrated external/lazy public CAS node can stay omitted;
+      // on a private domain (or local private node) missing content is still fatal.
+      if (isPublic) continue
+      throw new Error(`CHECKPOINT_CONTENT_MISSING:${hash}`)
+    }
+    // Keep public checkpoints lean: inline small hot state nodes (SQLite pages, directory trees,
+    // descriptors) up to 2 MiB, leaving huge immutable Wasm/binary blobs in host public CAS for
+    // demand-paged edge-cached fetching only when executed.
+    if (isPublic && partition === 'public') {
+      if (encoded.byteLength > MAX_PUBLIC_CHECKPOINT_NODE_BYTES || inlineBytes + encoded.byteLength > MAX_PUBLIC_CHECKPOINT_INLINE_BYTES) {
+        continue
+      }
+      inlineBytes += encoded.byteLength
+    }
     out.push({ hash, encoded, partition })
-    for (const link of decodeCasNode(encoded).links) if (!seen.has(link)) todo.push(link)
+    for (const link of decodeCasNode(encoded).links) if (!seen.has(link)) queue.push(link)
   }
   out.sort((a, b) => (a.hash < b.hash ? -1 : a.hash > b.hash ? 1 : 0))
   return out

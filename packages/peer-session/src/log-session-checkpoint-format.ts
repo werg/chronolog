@@ -94,9 +94,15 @@ export function encodeCheckpointBundle(bundle: LogCheckpointBundle): Uint8Array 
   return encodeKernelCbor({ header: encodeCheckpointHeader(bundle.header), nodes: bundle.nodes })
 }
 
+const CHECKPOINT_CBOR_LIMITS = Object.freeze({
+  maxBytes: 128 * 1024 * 1024,
+  maxTextBytes: 32 * 1024 * 1024,
+  maxBlobBytes: 128 * 1024 * 1024,
+})
+
 /** A checkpoint bundle's header (as sent, and decoded) and content nodes. */
 export function decodeCheckpointBundle(bytes: Uint8Array): { readonly headerText: string; readonly header: LogCheckpointHeader; readonly nodes: readonly TransferredCasNode[] } {
-  const decoded = decodeKernelCbor(bytes) as { header?: unknown; nodes?: unknown }
+  const decoded = decodeKernelCbor(bytes, CHECKPOINT_CBOR_LIMITS) as { header?: unknown; nodes?: unknown }
   if (typeof decoded?.header !== 'string' || !Array.isArray(decoded.nodes)) throw new Error('CHECKPOINT_BUNDLE_MALFORMED')
   return { headerText: decoded.header, header: decodeLogWire(decoded.header) as LogCheckpointHeader, nodes: decoded.nodes as TransferredCasNode[] }
 }
