@@ -3559,14 +3559,20 @@ export class LogService {
     return ring
   }
 
-  /** A signed request to the relay: fresh, not replayed (nonces kept in memory only), and the signer may read. */
+  #canUseSignals(log: HostLogState, principalHex: string): boolean {
+    if (this.#isSuspended(log, principalHex)) return false
+    if (authorityAllows(log.authorityEval, principalHex, 'read', log.genesis.logId)) return true
+    return log.authority.guestWrites?.who === 'anyone' && logSignalDomain(log.genesis)?.label === 'public'
+  }
+
+  /** A signed request to the relay: fresh, not replayed (nonces kept in memory only), and the signer may use signals. */
   async #checkSignalRequest(request: SignedHostRequest, action: 'signal' | 'signal_poll'): Promise<{ readonly signerHex: string; readonly ring: SignalRing }> {
     if (request === null || typeof request !== 'object' || request.action !== action) throw new Error('SIGNAL_REQUEST_INVALID')
     const log = await this.#getLog(request.logId)
     if (request.logId !== log.genesis.logId || !verifyHostRequestSignature(request)) throw new Error('SIGNAL_REQUEST_INVALID')
     if (!Number.isFinite(request.issuedAtMs) || Math.abs(this.#now() - request.issuedAtMs) > REQUEST_FRESHNESS_MS) throw new Error('SIGNAL_REQUEST_STALE')
     const signerHex = bytesToHex(request.signer)
-    if (!authorityAllows(log.authorityEval, signerHex, 'read', log.genesis.logId)) throw new Error('SIGNAL_UNAUTHORIZED')
+    if (!this.#canUseSignals(log, signerHex)) throw new Error('SIGNAL_UNAUTHORIZED')
     const ring = this.#ring(request.logId)
     const nonceKey = `${signerHex}:${request.nonce}`
     if (ring.nonces.has(nonceKey)) throw new Error('SIGNAL_REQUEST_REPLAYED')
@@ -3616,13 +3622,9 @@ export class LogService {
     return { signerHex, ring: ring.id, cursor: ring.seq, signals }
   }
 
-  /** Operator: whether `principalHex` may still read `logId` (a host re-checks pushed listeners). */
+  /** Operator: whether `principalHex` may still receive signals on `logId` (a host re-checks pushed listeners). */
   async canReadLog(logId: string, principalHex: string): Promise<boolean> {
-    return this.#run(async () => {
-      const log = await this.#getLog(logId)
-      if (this.#isSuspended(log, principalHex)) return false
-      return authorityAllows(log.authorityEval, principalHex, 'read', log.genesis.logId)
-    })
+    return this.#run(async () => this.#canUseSignals(await this.#getLog(logId), principalHex))
   }
 
   /**
@@ -3653,6 +3655,11 @@ export class LogService {
     }
     return { ring: ring.id, cursor: Math.max(after, ring.seq), signals: got.map(({ seq, from, to, topic, payload, sentAtMs }) => ({ seq, from, to, topic, payload, sentAtMs })) }
   }
+}
+
+/** Relay admission and signal sealing use the same domain, even on a mixed public/private log. */
+export function logSignalDomain(genesis: DomainLogGenesis): DomainSpec | undefined {
+  return genesis.domains.find(d => d.isDefaultDomain) ?? genesis.domains[0]
 }
 
 interface SignalRing {

@@ -9,6 +9,7 @@ import type { ReducerSandbox } from '@chronolog/materializer'
 import type { BuiltinRuntime } from '@chronolog/materializer/builtin-runtime'
 import { createBuiltinRuntime, sqliteProvider } from './builtin-providers.js'
 import { LogBuiltinHints } from './log-builtin-hints.js'
+import { logSignalDomain } from './log-service-runtime.js'
 import { captureLogDeriveOptions } from './log-derive-options.js'
 import { ContentAddressedStore, MemoryBytesStore, type BytesStore } from '@chronolog/records'
 import type { CommandOutcomeRecord, FactAssumption, FoldInterruption, JetRegistry } from '@chronolog/kernel'
@@ -2707,7 +2708,7 @@ export class LogApplicationSession {
 
   /** The group a private log's signals are sealed under (its default domain's), or null when public. */
   #signalGroup(): string | null {
-    const domain = this.genesis.domains.find(d => d.isDefaultDomain) ?? this.genesis.domains[0]
+    const domain = logSignalDomain(this.genesis)
     return domain === undefined || domain.label === 'public' ? null : domain.label
   }
 
@@ -2761,6 +2762,28 @@ export class LogApplicationSession {
     this.#kick(0)
   }
 
+  /** A grant can wake a denied listener early. Keep a timer: the host can lift a suspension without an authority fact. */
+  async #waitForSignalRetry(delayMs: number, deniedAt?: number): Promise<void> {
+    if (this.#closed || (this.#signalSubscribers.size === 0 && !this.#changeWatch)) return
+    const stop = new AbortController()
+    this.#signalWatchStop = stop
+    await new Promise<void>(resolve => {
+      const done = () => {
+        clearTimeout(timer)
+        unsubscribe?.()
+        resolve()
+      }
+      const timer = setTimeout(done, delayMs)
+      const check = () => {
+        if ((this.session.authority?.height ?? 0) !== deniedAt) done()
+      }
+      const unsubscribe = deniedAt === undefined ? null : this.onStatus(check)
+      stop.signal.addEventListener('abort', done, { once: true })
+      if (unsubscribe !== null) check() // Authority may have advanced during the failed request.
+    })
+    this.#signalWatchStop = null
+  }
+
   async #runSignalLoop(): Promise<void> {
     let ring: string | null = null
     let after = 0
@@ -2790,6 +2813,7 @@ export class LogApplicationSession {
       })
     }
     while (!this.#closed && (this.#signalSubscribers.size > 0 || (watch && this.#changeWatch))) {
+      const authorityHeight = this.session.authority?.height ?? 0
       try {
         if (watch && Date.now() >= pollUntil) {
           // Pushed by the service until the stream ends; then reconnect from the cursor
@@ -2805,26 +2829,32 @@ export class LogApplicationSession {
               this.#setPushed(true)
               deliver(batch.signals)
             }, stop.signal)
+            // A socket that closed before the first batch never confirmed access. Try the poll path.
+            if (!stop.signal.aborted && !this.#pushed) throw new Error('SIGNAL_WATCH_UNAVAILABLE')
           } finally {
             this.#signalWatchStop = null
             this.#setPushed(false)
           }
-          await new Promise(resolve => setTimeout(resolve, 1_000))
+          await this.#waitForSignalRetry(1_000)
           continue
         }
         const res = await this.session.pollSignals({ ring, after, waitMs: SIGNAL_POLL_WAIT_MS })
+        failures = 0
         ring = res.ring
         after = res.cursor
         deliver(res.signals)
       } catch (err) {
         this.#signalWatchStop = null
         if (this.#closed) break
-        // No pushed stream now: long-poll, and try the stream again later
-        if ((err as Error | null)?.message === 'SIGNAL_WATCH_UNAVAILABLE') {
+        const message = (err as Error | null)?.message
+        if (message === 'SIGNAL_WATCH_UNAVAILABLE') {
+          // No pushed stream now: long-poll, and try the stream again later.
           pollUntil = Date.now() + Math.min(5 * 60_000, 5_000 * 2 ** Math.min(streamFailures++, 6))
+        } else {
+          const denied = message === 'SIGNAL_UNAUTHORIZED'
+          const delay = Math.min(60_000, (denied ? 10_000 : 2_000) * 2 ** Math.min(failures++, 5))
+          await this.#waitForSignalRetry(delay, denied ? authorityHeight : undefined)
         }
-        // Offline or refused (not a reader yet): try again later, less often while it keeps failing
-        else await new Promise(resolve => setTimeout(resolve, Math.min(60_000, 2_000 * 2 ** Math.min(failures++, 5))))
       }
     }
     await delivering
@@ -2832,8 +2862,8 @@ export class LogApplicationSession {
   }
 
   /**
-   * Live signals: ephemeral messages between the log's readers, relayed by the log service and
-   * never stored. On a private log they are sealed under its key group, so the service relays
+   * Live signals: ephemeral messages between readers and, on public logs open to anyone's guest
+   * writes, guests. Never stored. On a private log they are sealed under its key group, so the service relays
    * ciphertext. `send` resolves once the service took the signal; `subscribe` yields signals from
    * other devices until its `signal` aborts or the session closes.
    */
