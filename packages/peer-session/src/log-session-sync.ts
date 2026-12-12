@@ -19,6 +19,7 @@ import type { LogAuthorityView } from './log-authority-view.js'
 import type { LogSessionStore } from './log-session-store.js'
 import { encodeLogWire } from './log-wire.js'
 import type {
+  BootResponse,
   DomainSpec,
   DomainLogGenesis,
   StoredLogEntry,
@@ -331,7 +332,13 @@ export async function followSuccessor(session: LogSessionSyncAccess): Promise<bo
   return true
 }
 
-export async function syncWithHostOnce(session: LogSessionSyncAccess): Promise<SessionSyncResult> {
+/** Position alone cannot distinguish an empty successor statement or a conflicting history. */
+export function atBootTip(tip: ChainTip | undefined, cursor: number, announced: DomainSettlementStatement | undefined): boolean {
+  return tip !== undefined && announced !== undefined && cursor === announced.to && tip.to === cursor &&
+    tip.height === announced.height && tip.hash === computeStatementHash(announced)
+}
+
+export async function syncWithHostOnce(session: LogSessionSyncAccess, afterBoot?: BootResponse): Promise<SessionSyncResult> {
   if (!session.host || !session.online) {
     return { pulledCount: 0, pushedCount: 0, rewrappedCount: 0, rejected: [] }
   }
@@ -464,13 +471,27 @@ export async function syncWithHostOnce(session: LogSessionSyncAccess): Promise<S
   for (const domain of refusedDomains) await session.rebuildDomainEngine(domain)
 
   // 2. The authority first (commands fold under the authority heights they link), then every domain
-  await session.pullAuthority()
+  // A push (even one with a lost response) may already have advanced the host beyond boot.
+  const boot = taken.length === 0 && atBootTip(session.chainTips.get(AUTHORITY_DOMAIN), session.authorityCursor, afterBoot?.domainStatements[AUTHORITY_DOMAIN])
+    ? afterBoot : undefined
+  if (boot === undefined) await session.pullAuthority()
   if (session.divergences.has(AUTHORITY_DOMAIN)) rejected.push(session.divergedRejection(AUTHORITY_DOMAIN))
-  let pulledCount = 0
+  // A takeover may have orphaned a tip this device verified before it went offline.
+  const bootChain = boot !== undefined && boot.takeovers.length > 0
+    ? sequencerChainOf(await session.logGenesis(), boot.takeovers, { nowMs: session.now() }) : undefined
   // Domains folded again in this pass: an interrupted fold that was not is tried again below
   const refolded = new Set<string>(refusedDomains)
-  for (const [dName] of session.domainSpecs.entries()) {
+  const pullDomain = async (dName: string) => {
+    const rejected: SessionSyncResult['rejected'][number][] = []
+    let pulledCount = 0
     let domainTouched = false
+    // Only skip the initial request. Once a page says `more`, it supersedes the boot tip.
+    const tip = session.chainTips.get(dName)
+    if (tip !== undefined && !session.divergences.has(dName) && atBootTip(tip, session.cursors.get(dName) ?? 0, boot?.domainStatements[dName]) &&
+      (bootChain === undefined || statementInChain(bootChain, tip.statement))) {
+      session.locked.delete(dName)
+      return { pulledCount, rejected }
+    }
     try {
       // Page through what the domain gained since the cursor, along its verified statement chain
       let retried = false
@@ -529,6 +550,15 @@ export async function syncWithHostOnce(session: LogSessionSyncAccess): Promise<S
         refolded.add(dName)
       }
     }
+    return { pulledCount, rejected }
+  }
+  // Drain all in-flight domains even on a transport failure, then report in domain order.
+  const results = await Promise.all([...session.domainSpecs.keys()].map(domain => pullDomain(domain).catch((error: unknown) => ({ error }))))
+  let pulledCount = 0
+  for (const result of results) {
+    if ('error' in result) throw result.error
+    pulledCount += result.pulledCount
+    rejected.push(...result.rejected)
   }
 
   // A domain statement may link an authority height settled after the authority was pulled above

@@ -100,6 +100,7 @@ import type {
   DomainLogGenesis,
   StoredLogEntry,
   BootRequest,
+  BootCheckpoint,
   BootResponse,
   NoticeSubscription,
   DeliveredNotice,
@@ -1454,7 +1455,7 @@ export class LogService {
       }
 
       const domainStatements: Record<string, DomainSettlementStatement> = { authority: authStmt }
-      const bestCheckpoints: Record<string, LadderCheckpoint | null> = {}
+      const bestCheckpoints: Record<string, BootCheckpoint | null> = {}
       const deltaEntries: Record<string, readonly StoredLogEntry[]> = {}
       const deltaAfter: Record<string, number> = {}
       const deltaStatements: Record<string, readonly DomainSettlementStatement[]> = {}
@@ -1476,10 +1477,14 @@ export class LogService {
           bestCp = cp
           break
         }
-        bestCheckpoints[dName] = bestCp
+        const cpStmt = bestCp === null ? null : bestCp.height === dom.tip?.height ? dom.tip : await this.#statementAt(log, dName, bestCp.height)
+        if (bestCp !== null && cpStmt !== null) {
+          const height = cpStmt.links.authorityHeight
+          const authorityStatement = height === authStmt.height ? authStmt : await this.#statementAt(log, AUTHORITY_DOMAIN, height)
+          bestCheckpoints[dName] = { ...bestCp, statement: cpStmt, ...(authorityStatement !== null ? { authorityStatement } : {}) }
+        } else bestCheckpoints[dName] = bestCp
 
         const knownPos = request.knownPositions?.[dName] ?? 0
-        const cpStmt = bestCp !== null ? await this.#statementAt(log, dName, bestCp.height) : null
         const delta = await this.#statementEntriesAfter(log, dName, Math.max(knownPos, cpStmt?.to ?? 0), BOOT_DELTA_ENTRIES)
         deltaAfter[dName] = delta.after
         deltaEntries[dName] = delta.entries

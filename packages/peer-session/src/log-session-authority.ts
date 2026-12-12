@@ -32,6 +32,7 @@ import type {
 import { computeGenesisLogId, verifyAuthorityBinding, authorityGenesisOf } from './log-session-genesis.js'
 import type { LogCheckpointBase } from './log-session-checkpoint-format.js'
 import type { LogSession } from './log-session.js'
+import { atBootTip } from './log-session-sync.js'
 
 export interface LogSessionAuthorityAccess {
   readonly host: LogSession['host']
@@ -235,7 +236,10 @@ export async function bootFromHost(session: LogSessionAuthorityAccess, options?:
   if (options?.beforeCatchUp !== undefined) await options.beforeCatchUp(response)
 
   // The log's authority (public) comes first: domain commands fold under the heights they link
-  await session.pullAuthority()
+  if (!rootBound || session.authorityView === null || session.takeovers.length !== response.takeovers.length ||
+    !atBootTip(session.chainTips.get(AUTHORITY_DOMAIN), session.authorityCursor, response.authorityStatement)) {
+    await session.pullAuthority()
+  }
 
   // Ingest delta entries returned directly in RTT #1, rebuilding each domain engine ONCE!
   for (const [dName, entries] of Object.entries(response.deltaEntries)) {

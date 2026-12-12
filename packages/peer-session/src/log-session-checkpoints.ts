@@ -1,5 +1,5 @@
 import type { ReferenceResult } from '@chronolog/datalog'
-import { extractClaimAssertions, type LadderCheckpoint } from '@chronolog/derivations'
+import { extractClaimAssertions } from '@chronolog/derivations'
 import type { DomainFoldEngine } from '@chronolog/kernel'
 import {
   computeDerivationHash,
@@ -30,6 +30,7 @@ import type { ModulePrograms } from './log-programs.js'
 import type { LogSessionStore } from './log-session-store.js'
 import { encodeLogWire } from './log-wire.js'
 import type {
+  BootCheckpoint,
   DomainSpec,
   DomainLogGenesis,
   TransferredCasNode,
@@ -188,7 +189,7 @@ async function contentClosure(session: LogSessionCheckpointsAccess, state: Domai
  * Returns the domains installed and why others were not (they replay from the genesis instead).
  */
 export async function installCheckpoints(session: LogSessionCheckpointsAccess,
-  candidates: readonly { readonly checkpoint: LadderCheckpoint; readonly bundle: Uint8Array }[],
+  candidates: readonly { readonly checkpoint: BootCheckpoint; readonly bundle: Uint8Array }[],
   options?: {
     readonly trustedRoles?: readonly AuthorityRole[]
     /**
@@ -203,12 +204,12 @@ export async function installCheckpoints(session: LogSessionCheckpointsAccess,
   const rebase = options?.rebase ?? new Set<string>()
   const refused: { domain: string; reason: string }[] = []
   const installed: string[] = []
-  if (!session.host) return { installed, refused: candidates.map(() => ({ domain: '?', reason: 'SESSION_NO_HOST' })) }
+  const host = session.host
+  if (!host) return { installed, refused: candidates.map(() => ({ domain: '?', reason: 'SESSION_NO_HOST' })) }
   const genesis = await session.logGenesis()
   const chain = sequencerChainOf(genesis, session.takeovers, { nowMs: session.now() })
   const authorityGenesis = authorityGenesisOf(genesis)
-  const accepted: { header: LogCheckpointHeader; nodes: readonly TransferredCasNode[]; statement: DomainSettlementStatement; authority: { statement: DomainSettlementStatement; registers: AuthorityRegisters; evaluation: ReferenceResult } }[] = []
-  for (const { checkpoint, bundle } of candidates) {
+  const verified = await Promise.all(candidates.map(async ({ checkpoint, bundle }) => {
     let domain = '?'
     try {
       const decoded = decodeCheckpointBundle(bundle)
@@ -221,15 +222,16 @@ export async function installCheckpoints(session: LogSessionCheckpointsAccess,
         if (header.position <= (session.cursors.get(domain) ?? 0)) throw new Error('CHECKPOINT_BEHIND_CURSOR')
       } else if ((session.cursors.get(domain) ?? 0) > 0 || (session.settledHistory.get(domain)?.length ?? 0) > 0) throw new Error('CHECKPOINT_DOMAIN_NOT_EMPTY')
       const signed = spec.label !== 'public'
-      const statement = await session.host.getStatement(session.logId, domain, header.height, signed ? { reader: session.request('pull', session.logId, { domain }) } : undefined)
+      const statement = checkpoint.statement !== undefined ? checkpoint.statement
+        : await host.getStatement(session.logId, domain, header.height, signed ? { reader: session.request('pull', session.logId, { domain }) } : undefined)
       if (statement === null || statement.domain !== domain || statement.log !== session.logId || !statementInChain(chain, statement)) throw new Error('CHECKPOINT_STATEMENT_UNSIGNED')
-      if (computeStatementHash(statement) !== header.statementHash || statement.to !== header.position) throw new Error('CHECKPOINT_STATEMENT_MISMATCH')
+      if (statement.height !== header.height || computeStatementHash(statement) !== header.statementHash || statement.to !== header.position) throw new Error('CHECKPOINT_STATEMENT_MISMATCH')
       if (statement.links.authorityHeight !== header.authority.height) throw new Error('CHECKPOINT_AUTHORITY_HEIGHT_MISMATCH')
       // The claim: signed, by a principal this reader trusts, over this statement's checkpoint derivation
       const expectedDrv = computeDerivationHash(checkpointDerivation(session.logId, domain, statement))
       const claim = extractClaimAssertions(checkpoint.claim).find(c => c.derivationHash === expectedDrv && c.outputRoot === checkpoint.stateRoot && c.height === header.height)
       if (claim === undefined) throw new Error('CHECKPOINT_CLAIM_INVALID')
-      const authority = await verifiedAuthorityAt(session, chain, authorityGenesis, header.authority.height, header.authority.registers)
+      const authority = await verifiedAuthorityAt(session, chain, authorityGenesis, statement.links, header.authority.registers, checkpoint.authorityStatement)
       const role = effectiveRole(authority.registers.toRecord(), authorityGenesis, claim.signerHex)
       if (role === null || !trustedRoles.has(role)) throw new Error('CHECKPOINT_CLAIMER_UNTRUSTED')
       // A Paranoid log (every join approved): its readers compute the state themselves
@@ -237,10 +239,16 @@ export async function installCheckpoints(session: LogSessionCheckpointsAccess,
       // The content: every node the header names, each hashing to its name
       const byHash = new Map(decoded.nodes.map(n => [n.hash, n]))
       if (header.nodes.some(h => !byHash.has(h)) || decoded.nodes.length !== header.nodes.length) throw new Error('CHECKPOINT_CONTENT_INCOMPLETE')
-      accepted.push({ header, nodes: decoded.nodes, statement, authority: { statement: authority.statement, registers: authority.registers, evaluation: authority.evaluation } })
+      return { header, nodes: decoded.nodes, statement, authority }
     } catch (err) {
-      refused.push({ domain, reason: err instanceof Error ? err.message : String(err) })
+      return { domain, reason: err instanceof Error ? err.message : String(err) }
     }
+  }))
+  // Install and report refusals in candidate order, regardless of which lookups completed first.
+  const accepted = []
+  for (const result of verified) {
+    if (result.reason !== undefined) refused.push(result)
+    else accepted.push(result)
   }
   if (accepted.length === 0) return { installed, refused }
   // The authority starts at the lowest checkpoint's height (only on a session that has none yet)
@@ -293,13 +301,15 @@ export async function installCheckpoints(session: LogSessionCheckpointsAccess,
 async function verifiedAuthorityAt(session: LogSessionCheckpointsAccess,
   chain: SequencerChain,
   authorityGenesis: AuthorityGenesis,
-  height: number,
+  links: DomainSettlementStatement['links'],
   record: AuthorityRegistersRecord,
+  inline?: DomainSettlementStatement,
 ): Promise<{ statement: DomainSettlementStatement; registers: AuthorityRegisters; evaluation: ReferenceResult }> {
-  const statement = await session.host!.getStatement(session.logId, AUTHORITY_DOMAIN, height)
+  const statement = inline !== undefined ? inline : await session.host!.getStatement(session.logId, AUTHORITY_DOMAIN, links.authorityHeight)
   if (statement === null || statement.domain !== AUTHORITY_DOMAIN || statement.log !== session.logId || !statementInChain(chain, statement)) {
     throw new Error('CHECKPOINT_AUTHORITY_STATEMENT_UNSIGNED')
   }
+  if (statement.height !== links.authorityHeight || computeStatementHash(statement) !== links.authorityStatementHash) throw new Error('CHECKPOINT_AUTHORITY_STATEMENT_MISMATCH')
   const registers = AuthorityRegisters.fromRecord(record)
   const genesisAt = authorityGenesisAtEpoch(authorityGenesis, chain, statement.epoch)
   const evaluation = evaluateAuthority(genesisAt, registers, statement.time)

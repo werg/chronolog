@@ -1,4 +1,4 @@
-import { beforeAll, describe, expect, it } from 'vitest'
+import { beforeAll, describe, expect, it, vi } from 'vitest'
 import fc from 'fast-check'
 import { MemoryBytesStore } from '@chronolog/records'
 import { LogService, LogSession, createLog, createLogIdentity } from '@chronolog/peer-session'
@@ -81,6 +81,24 @@ function withholding(withheld: ReadonlyMap<number, number>, alsoStatements: bool
 const texts = (s: LogSession) => (s.getEngine('feed').getTopicState('notes') as Array<{ text: string }>).map(n => n.text)
 
 describe('log statement chain (Layer 3)', () => {
+  it('finishes pagination when a pull reaches the old boot tip but the service now reports more', async () => {
+    const session = reader(service)
+    const feed = (await service.getStatement(genesis.logId, 'feed', heights[0]!))!
+    const boot = await service.boot({ logId: genesis.logId })
+    // Boot timed out on the delta; by the first paged pull newer writes have settled.
+    const serve = vi.spyOn(service, 'boot').mockResolvedValueOnce({ ...boot, domainStatements: { ...boot.domainStatements, feed }, deltaEntries: { feed: [] } })
+    const pull = service.pullAfter.bind(service)
+    const pages = vi.spyOn(service, 'pullAfter').mockImplementation((id, domain, cursor) => pull(id, domain, cursor, { limit: 1 }))
+    try {
+      const { response } = await session.bootFromHost()
+      expect((await session.syncWithHost(response)).rejected).toEqual([])
+      expect(texts(session)).toEqual(history)
+    } finally {
+      pages.mockRestore()
+      serve.mockRestore()
+    }
+  })
+
   it('a sync over withheld statement batches converges or reports a gap, never skipping one', async () => {
     await fc.assert(
       fc.asyncProperty(

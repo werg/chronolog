@@ -1,7 +1,6 @@
 import { bytesToHex, sha256Sync } from '@chronolog/canonical'
 import { epochKeyCommitment } from '@chronolog/crypto'
 import type { IncrementalDatalogViews, ReferenceResult, RelationDeltaListener } from '@chronolog/datalog'
-import type { LadderCheckpoint } from '@chronolog/derivations'
 import {
   computeFactId,
   DomainFoldEngine,
@@ -137,6 +136,7 @@ import type {
   LogChangeSource,
   DomainLogGenesis,
   StoredLogEntry,
+  BootCheckpoint,
   BootResponse,
   NoticeSubscription,
   PublishedExportView,
@@ -190,6 +190,7 @@ export {
   type CreateDomainLogOptions,
   type StoredLogEntry,
   type BootRequest,
+  type BootCheckpoint,
   type BootResponse,
   type NoticeSubscription,
   type DeliveredNotice,
@@ -1223,7 +1224,7 @@ export class LogSession {
    * Returns the domains installed and why others were not (they replay from the genesis instead).
    */
   installCheckpoints(
-    candidates: readonly { readonly checkpoint: LadderCheckpoint; readonly bundle: Uint8Array }[],
+    candidates: readonly { readonly checkpoint: BootCheckpoint; readonly bundle: Uint8Array }[],
     options?: {
       readonly trustedRoles?: readonly AuthorityRole[]
       /**
@@ -2196,9 +2197,10 @@ export class LogSession {
    *  1. Flush pending offline outbox (with automatic honest-offline-writer rewrap retry on
    *     `EPOCH_ROTATION_REQUIRED`!).
    *  2. Pull sequenced catch-up entries via `pullAfter`, decrypt, and converge local fold state.
+   * Pass `afterBoot` only when continuing the same sync immediately after `bootFromHost`.
    */
-  async syncWithHost(): Promise<SessionSyncResult> {
-    let first = await this.#syncWithHostOnce()
+  async syncWithHost(afterBoot?: BootResponse): Promise<SessionSyncResult> {
+    let first = await this.#syncWithHostOnce(afterBoot === this.#lastBootResponse ? afterBoot : undefined)
     // Handed over: follow the log to its new sequencer and sync there
     if (first.rejected.some(r => r.code === 'LOG_HANDED_OVER') && (await this.followSuccessor())) first = await this.#syncWithHostOnce()
     // What the fold ran for others, attested and sent in the same sync
@@ -2227,8 +2229,8 @@ export class LogSession {
     return followSuccessor(this.#syncAccess)
   }
 
-  #syncWithHostOnce(): Promise<SessionSyncResult> {
-    return syncWithHostOnce(this.#syncAccess)
+  #syncWithHostOnce(afterBoot?: BootResponse): Promise<SessionSyncResult> {
+    return syncWithHostOnce(this.#syncAccess, afterBoot)
   }
 
   #wrapFactForEpoch(

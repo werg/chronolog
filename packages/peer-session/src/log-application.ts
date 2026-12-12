@@ -57,6 +57,7 @@ import {
   type LogServiceApi,
   type SettledCommand,
   type FoldedCommand,
+  type BootCheckpoint,
   type BootResponse,
   type LogHistoryExport,
   type LogHistoryRequest,
@@ -2555,19 +2556,23 @@ export class LogApplicationSession {
   async #runSync(boot: boolean): Promise<void> {
     if (!this.session.online) return
     try {
+      // Only this pass can reuse the boot answer. Notices during it schedule a fresh pass;
+      // explicit syncs and timer polls must still discover writes without a notice.
+      let afterBoot: BootResponse | undefined
       if (boot) {
-        await this.session.bootFromHost(this.#checkpointTrust === 'none'
+        const { response } = await this.session.bootFromHost(this.#checkpointTrust === 'none'
           ? { checkpoints: false, beforeCatchUp: async response => { this.#hints?.bootAnswer(response) } }
           : { beforeCatchUp: response => { this.#hints?.bootAnswer(response); return this.#startFromCheckpoints(response) } })
+        afterBoot = response
         this.#needsBoot = false
       }
-      let res = await this.session.syncWithHost()
+      let res = await this.session.syncWithHost(afterBoot)
       // The service no longer keeps history some domain had not read (its retention): start those
       // domains again from the newest checkpoint, then go on from there
       const behind = this.session.prunedBehind()
       if (behind.length > 0 && this.#checkpointTrust !== 'none') {
-        await this.session.bootFromHost({ beforeCatchUp: response => this.#startFromCheckpoints(response, new Set(behind)) })
-        res = await this.session.syncWithHost()
+        const { response } = await this.session.bootFromHost({ beforeCatchUp: answer => this.#startFromCheckpoints(answer, new Set(behind)) })
+        res = await this.session.syncWithHost(response)
       }
       await this.#checkpointIfDue()
       await this.#ensureWrapKey()
@@ -2629,7 +2634,7 @@ export class LogApplicationSession {
         return { domain, error: err instanceof Error ? err.message : String(err) }
       }
     }))
-    const candidates: { checkpoint: LadderCheckpoint; bundle: Uint8Array }[] = []
+    const candidates: { checkpoint: BootCheckpoint; bundle: Uint8Array }[] = []
     for (const result of results) {
       if (result === undefined) continue
       if (result.error !== undefined) this.checkpointNotes.set(result.domain, result.error)

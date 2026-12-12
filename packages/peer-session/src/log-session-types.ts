@@ -155,6 +155,12 @@ export interface BootRequest {
   readonly checkpoints?: boolean
 }
 
+/** Optional signed evidence saves two lookups; older boot answers supply just the ladder entry. */
+export interface BootCheckpoint extends LadderCheckpoint {
+  readonly statement?: DomainSettlementStatement
+  readonly authorityStatement?: DomainSettlementStatement
+}
+
 export interface BootResponse {
   readonly authenticated: boolean
   readonly principalHex: string | null
@@ -166,7 +172,7 @@ export interface BootResponse {
   readonly authorityClaim: SignedFact
   readonly principalProof: ProllyProof | null
   readonly domainStatements: Readonly<Record<string, DomainSettlementStatement>>
-  readonly bestCheckpoints: Readonly<Record<string, LadderCheckpoint | null>>
+  readonly bestCheckpoints: Readonly<Record<string, BootCheckpoint | null>>
   readonly deltaEntries: Readonly<Record<string, readonly StoredLogEntry[]>>
   /** The statements that settle each domain's `deltaEntries`. */
   readonly deltaStatements: Readonly<Record<string, readonly DomainSettlementStatement[]>>

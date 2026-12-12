@@ -1,5 +1,5 @@
 import { computeCasHash, DEFAULT_CAS_MAX_CHUNK_BYTES, encodeCasNode, MemoryBytesStore, type BytesStore } from '@chronolog/records'
-import { signFact, type DomainProgram } from '@chronolog/kernel'
+import { decodeKernelCbor, signFact, type DomainProgram } from '@chronolog/kernel'
 import { describe, expect, it, vi } from 'vitest'
 import { createAuthorityFact } from './datalog-authority.js'
 import { LogApplicationSession } from './log-application.js'
@@ -48,6 +48,66 @@ describe('hosted log service', () => {
     expect(back.s.has('x')).toBe(true)
     expect(back.u).toEqual([undefined, null])
     expect(back.n).toBe(-3.5)
+  })
+
+  it('caches only found public statements by GET and keeps signed statements on POST', async () => {
+    const host = openLogServiceHost({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const owner = createLogIdentity()
+    const { logId } = await createLog(host, { creator: owner })
+    const handler = createLogServiceHandler(host)
+    const base = 'https://service.test/log'
+    const requests: Request[] = []
+    const client = connectLogService(base, { pullByGet: true, fetch: async (url, init) => {
+      const request = new Request(url, init)
+      requests.push(request)
+      return (await handler(request))!
+    } })
+    const get = async (args: unknown[]) => (await handler(new Request(`${base}/getStatement?a=${encodeURIComponent(encodeLogWire(args))}`)))!
+    const found = await get([logId, 'authority', 0])
+    expect(found.headers.get('cache-control')).toBe('public, max-age=31536000, immutable')
+    const expected = await host.getStatement(logId, 'authority', 0)
+    expect(decodeLogWire(await found.text())).toEqual({ result: expected })
+    const missing = await get([logId, 'authority', 999])
+    expect(missing.headers.get('cache-control')).toBe('no-store')
+    expect(decodeLogWire(await missing.text())).toEqual({ result: null })
+    expect((await get([logId, 'authority', 0, { reader: {} }])).status).toBe(400)
+    const reader = signHostRequest({ action: 'pull', logId, signer: owner, issuedAtMs: Date.now(), body: { domain: 'authority' } })
+    expect(await client.getStatement(logId, 'authority', 0)).toEqual(expected)
+    expect(await client.getStatement(logId, 'authority', 0, { reader })).toEqual(expected)
+    expect(requests.map(r => r.method)).toEqual(['GET', 'POST'])
+  })
+
+  it('negotiates binary content on GET and POST with a smaller body and a JSON fallback', async () => {
+    const bytes = new Uint8Array(4096).fill(255)
+    const hash = computeCasHash(bytes)
+    const result = { nodes: [{ hash, encoded: encodeCasNode(bytes), partition: 'public' }], absent: [] }
+    const handler = createLogServiceHandler({ call: async () => result })
+    const base = 'https://service.test/log'
+    const args = encodeLogWire(['log', [hash]])
+    const url = `${base}/getContent?a=${encodeURIComponent(args)}`
+    const json = (await handler(new Request(url)))!
+    expect(json.headers.get('content-type')).toBe('application/json')
+    expect(json.headers.get('vary')).toBe('Accept')
+    const text = await json.text()
+    for (const pullByGet of [true, false]) {
+      const client = connectLogService(base, { pullByGet, fetch: async (input, init) => {
+        const request = new Request(input, init)
+        expect(request.headers.get('accept')).toBe('application/cbor, application/json')
+        const response = (await handler(request))!
+        expect(response.headers.get('content-type')).toBe('application/cbor')
+        expect(response.headers.get('vary')).toBe('Accept')
+        expect(response.headers.get('cache-control')).toBe(pullByGet ? 'public, max-age=31536000, immutable' : 'no-store')
+        const binary = new Uint8Array(await response.clone().arrayBuffer())
+        expect(binary.byteLength).toBeLessThan(text.length)
+        expect(decodeKernelCbor(binary)).toEqual(decodeLogWire(text))
+        return response
+      } })
+      const got = await client.getContent('log', [hash])
+      expect(got.nodes[0]!.encoded).toBeInstanceOf(Uint8Array)
+      expect(got).toEqual(result)
+    }
+    const legacy = connectLogService(base, { fetch: async () => new Response(text, { headers: { 'content-type': 'application/json' } }) })
+    expect(await legacy.getContent('log', [hash])).toEqual(result)
   })
 
   it('serves immutable content GETs without caching absent, empty or refused answers', async () => {

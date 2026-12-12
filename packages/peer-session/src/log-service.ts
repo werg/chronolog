@@ -5,7 +5,7 @@
  * implementation of any rule: a remote caller and an in-process caller both run `LogService`.
  */
 import type { BytesStore, BytesStoreEntry } from '@chronolog/records'
-import { verifyEnvelopeOuter, verifySignedFact, type EncryptedFactEnvelope, type SignedFact } from '@chronolog/kernel'
+import { decodeKernelCbor, encodeKernelCbor, verifyEnvelopeOuter, verifySignedFact, type EncryptedFactEnvelope, type SignedFact } from '@chronolog/kernel'
 import { acceptMLDSA65Receipts, collectMLDSA65Receipts } from '@chronolog/protocol/primitives'
 import {
   LOG_CHANGED_SIGNAL,
@@ -394,8 +394,8 @@ function reply(status: number, body: unknown, cache = 'no-store'): Response {
 
 /**
  * Serve `POST {prefix}/{method}` for each allowed method: the body is the argument list in wire
- * JSON, the answer `{ result }` or `{ error }`. Public pulls and content also accept GET. A
- * request outside it answers `null`, for the caller to route.
+ * JSON, the answer `{ result }` or `{ error }`. Public pulls, statements and content also accept GET.
+ * `getContent` serves binary results to clients accepting CBOR. Unmatched paths return `null`.
  */
 export function createLogServiceHandler(
   host: { call(method: LogServiceMethod, args: readonly unknown[]): Promise<unknown> },
@@ -414,7 +414,8 @@ export function createLogServiceHandler(
     const method = path.slice(prefix.length + 1)
     if (!allowed.has(method)) return reply(404, { error: `LOG_METHOD_UNKNOWN: ${method}` })
     if (request.method === 'GET' && method === 'pullAfter') return pullByGet(host, new URL(request.url))
-    if (request.method === 'GET' && method === 'getContent') return contentByGet(host, new URL(request.url))
+    if (request.method === 'GET' && method === 'getStatement') return statementByGet(host, new URL(request.url))
+    if (request.method === 'GET' && method === 'getContent') return contentByGet(host, request)
     if (request.method !== 'POST') return reply(405, { error: 'LOG_METHOD_NOT_ALLOWED: use POST' })
     // Allow one 4 MiB node, its link envelope, base64 expansion and the signed root list.
     // Explicit deployment limits still take precedence for every method.
@@ -434,7 +435,8 @@ export function createLogServiceHandler(
     }
     if (!Array.isArray(args)) return reply(400, { error: 'LOG_WIRE_MALFORMED: the body must be an argument list' })
     try {
-      return reply(200, { result: await host.call(method as LogServiceMethod, args) })
+      const result = await host.call(method as LogServiceMethod, args)
+      return method === 'getContent' ? contentReply(request, result) : reply(200, { result })
     } catch (err) {
       return reply(400, { error: err instanceof Error ? err.message : String(err) })
     }
@@ -447,6 +449,7 @@ export const PULL_CACHE_SETTLED_SECONDS = 300
 export const PULL_CACHE_TAIL_SECONDS = 30
 /** Public content is addressed by hash; a missing node can still be published later. */
 export const CONTENT_CACHE_IMMUTABLE_SECONDS = 31_536_000
+const IMMUTABLE_CACHE = `public, max-age=${CONTENT_CACHE_IMMUTABLE_SECONDS}, immutable`
 
 function getArguments(url: URL): unknown {
   try {
@@ -467,15 +470,41 @@ function publicContentArgs(args: unknown): args is readonly unknown[] {
     (Array.isArray(options.encodings) && options.encodings.every(encoding => typeof encoding === 'string')))
 }
 
-async function contentByGet(host: Pick<LogServiceHost, 'call'>, url: URL): Promise<Response> {
+async function statementByGet(host: Pick<LogServiceHost, 'call'>, url: URL): Promise<Response> {
   const args = getArguments(url)
+  if (!Array.isArray(args) || args.length < 3 || args.length > 4 || typeof args[0] !== 'string' ||
+    typeof args[1] !== 'string' || !Number.isSafeInteger(args[2]) || args[2] < 0) {
+    return reply(400, { error: 'LOG_WIRE_MALFORMED: a GET statement request carries logId, domain and height in a' })
+  }
+  const options = args[3] as { reader?: unknown } | undefined
+  if (options !== undefined && (options === null || typeof options !== 'object' || Object.getPrototypeOf(options) !== Object.prototype ||
+    options.reader !== undefined || Object.keys(options).length > 0)) {
+    return reply(400, { error: 'LOG_WIRE_MALFORMED: a signed statement request is a POST' })
+  }
+  try {
+    const result = await host.call('getStatement', args)
+    return reply(200, { result }, result === null ? 'no-store' : IMMUTABLE_CACHE)
+  } catch (err) {
+    return reply(400, { error: err instanceof Error ? err.message : String(err) })
+  }
+}
+
+function contentReply(request: Request, result: unknown, cache = 'no-store'): Response {
+  const binary = request.headers.get('accept')?.includes('application/cbor')
+  return new Response(binary ? encodeKernelCbor({ result }) as BodyInit : encodeLogWire({ result }), {
+    headers: { 'content-type': binary ? 'application/cbor' : 'application/json', 'cache-control': cache, vary: 'Accept' },
+  })
+}
+
+async function contentByGet(host: Pick<LogServiceHost, 'call'>, request: Request): Promise<Response> {
+  const args = getArguments(new URL(request.url))
   if (!publicContentArgs(args)) return reply(400, { error: 'LOG_WIRE_MALFORMED: a GET content request carries only logId, hashes and optional encodings in a' })
   try {
     const result = await host.call('getContent', args) as Awaited<ReturnType<LogServiceApi['getContent']>>
     // A byte-limited prefix is immutable too: omitted hashes are requested separately, not absent.
     const cache = Array.isArray(result.absent) && result.absent.length === 0 && Array.isArray(result.nodes) && result.nodes.length > 0
-      ? `public, max-age=${CONTENT_CACHE_IMMUTABLE_SECONDS}, immutable` : 'no-store'
-    return reply(200, { result }, cache)
+      ? IMMUTABLE_CACHE : 'no-store'
+    return contentReply(request, result, cache)
   } catch (err) {
     return reply(400, { error: err instanceof Error ? err.message : String(err) })
   }
@@ -525,7 +554,7 @@ export function connectLogService(
     readonly timeoutMs?: number
     /**
      * Send an unsigned (public domain) `pullAfter` as a cacheable `GET <base>/pullAfter?a=…&s=…`
-     * and short `getContent` requests as `GET <base>/getContent?a=…`. Only for a base serving
+     * and short unsigned `getContent` and `getStatement` requests as GETs. Only for a base serving
      * these GETs (`createLogServiceHandler` does): a proxy in front
      * of another service may take POSTs only.
      */
@@ -555,25 +584,30 @@ export function connectLogService(
     while (trimmed > 0 && args[trimmed - 1] === undefined) trimmed--
     if (method === 'submitEntry' || method === 'submitEntries' || method === 'submitAuthorityFact') writes += 1
     const options3 = args[3] as { reader?: unknown } | undefined
-    const publicPull = options?.pullByGet === true && method === 'pullAfter' && (options3 === undefined || (options3 !== null && typeof options3 === 'object' && options3.reader === undefined))
+    const unsigned = options3 === undefined || (options3 !== null && typeof options3 === 'object' && options3.reader === undefined)
+    const publicPull = method === 'pullAfter' && unsigned
+    const publicStatement = method === 'getStatement' && unsigned
     const waitMs = method === 'pollSignals' ? Number((args[0] as { body?: { waitMs?: unknown } } | undefined)?.body?.waitMs ?? 0) : 0
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(), timeoutMs + (Number.isFinite(waitMs) && waitMs > 0 ? waitMs : 0))
     let response: Response
-    let text: string
+    let payload: string | Uint8Array
     try {
       const wireArgs = args.slice(0, trimmed)
       const encoded = encodeLogWire(wireArgs)
-      const publicContent = options?.pullByGet === true && method === 'getContent' && publicContentArgs(wireArgs)
-      response = (publicPull || publicContent) && encoded.length <= 2048
-        ? await doFetch(`${base}/${method}?a=${encodeURIComponent(encoded)}${publicPull && notice !== null ? `&s=${encodeURIComponent(`${notice}.${writes}`)}` : ''}`, { method: 'GET', signal: controller.signal })
+      const publicContent = method === 'getContent' && publicContentArgs(wireArgs)
+      const headers: Record<string, string> = {}
+      if (method === 'getContent') headers.accept = 'application/cbor, application/json'
+      response = options?.pullByGet === true && (publicPull || publicStatement || publicContent) && encoded.length <= 2048
+        ? await doFetch(`${base}/${method}?a=${encodeURIComponent(encoded)}${publicPull && notice !== null ? `&s=${encodeURIComponent(`${notice}.${writes}`)}` : ''}`, { method: 'GET', headers, signal: controller.signal })
         : await doFetch(`${base}/${method}`, {
           method: 'POST',
-          headers: { 'content-type': 'application/json' },
+          headers: { ...headers, 'content-type': 'application/json' },
           body: encoded,
           signal: controller.signal,
         })
-      text = await response.text()
+      payload = response.headers.get('content-type')?.startsWith('application/cbor')
+        ? new Uint8Array(await response.arrayBuffer()) : await response.text()
     } catch (err) {
       if (controller.signal.aborted) throw new Error(`LOG_SERVICE_TIMEOUT: ${method} took over ${timeoutMs} ms`, { cause: err })
       throw err
@@ -582,9 +616,10 @@ export function connectLogService(
     }
     let body: { readonly result?: unknown; readonly error?: string }
     try {
-      body = decodeLogWire(text) as typeof body
+      body = (typeof payload === 'string' ? decodeLogWire(payload)
+        : decodeKernelCbor(payload, { maxBytes: 64 * 1024 * 1024, maxBlobBytes: 64 * 1024 * 1024 })) as typeof body
     } catch {
-      throw new Error(`LOG_SERVICE_UNREACHABLE: ${response.status} ${text.slice(0, 200)}`)
+      throw new Error(`LOG_SERVICE_UNREACHABLE: ${response.status} ${typeof payload === 'string' ? payload.slice(0, 200) : 'invalid CBOR'}`)
     }
     if (!response.ok || body.error !== undefined) throw new Error(body.error ?? `LOG_SERVICE_ERROR: ${response.status}`)
     if (method === 'pollSignals') heard(body.result as { ring?: unknown; cursor?: unknown } | undefined)
