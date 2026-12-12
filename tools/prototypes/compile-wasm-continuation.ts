@@ -1,4 +1,5 @@
 /** Offline, pinned Binaryen 123 compiler for the isolated portable-continuation experiment. */
+import { WASI_EXT_IMPORT_MODULE } from '../../packages/materializer/src/wasm-instrumentation.js'
 import binaryen from 'binaryen'
 import { bytesToHex, sha256Sync } from '../../packages/canonical/src/index.js'
 import { instrumentWasmModule, WASM_FUEL_GLOBAL_EXPORT } from '../../packages/materializer/src/wasm-sandbox.js'
@@ -198,7 +199,7 @@ export function compileWasmContinuationPrototype(
       for (const fn of functions) {
         const info = binaryen.getFunctionInfo(fn)
         if (info.module !== '' && info.module !== null) {
-          const allowedWasiMod = allowWasi && (info.module === 'wasi_snapshot_preview1' || info.module === 'chronolog_proc')
+          const allowedWasiMod = allowWasi && (info.module === 'wasi_snapshot_preview1' || info.module === 'chronolog_proc' || info.module === WASI_EXT_IMPORT_MODULE)
           if (!allowedWasiMod) reject('host_import')
         }
         numericTypes(info.params); numericTypes(info.results); info.vars.forEach(numeric)

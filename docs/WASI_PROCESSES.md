@@ -294,6 +294,17 @@ The authority of a command's starting state is a separate application policy. Pa
 
 This profile supplies the current WASI Preview 1 file/process subset and `chronolog_pages`. It does not supply Linux syscalls, fork/exec, shared-memory threads, sockets, signals, an interactive scheduler or arbitrary stack snapshots. Empty directories are not persisted as independent objects: directory creation/removal calls currently return success without recording directory objects. `poll_oneoff` returns `NOSYS`. Applications need a compatible WASI port or remain on their existing execution path.
 
+## Local POSIX imports in wasi-proc-v3
+
+The v3 process host and its WASI continuations provide `wasi_ext` by default. Each call returns an `i32` WASI errno (zero on success). Arguments are `i32` except the `i64` file offset. Pointers address little-endian guest memory. There is no host process, filesystem or network access.
+
+- `pipe(fds)` writes two descriptors, read end first. Use Preview 1 `fd_read`, `fd_write` and `fd_close` for pipes and sockets. `dup2(old, new)` aliases an open description, including its cursor. A full stream or empty live pipe returns `AGAIN`; closing the last writer permits EOF, and closing the last reader makes writes fail with `PIPE`.
+- `posix_spawn(path, pathLen, argv, argvLen, actions, count, pidOut)` runs `/pkg/<name>` synchronously against the remaining fuel and inherited descriptors. Pass a UTF-8 path and NUL-separated argv byte span. Each ordered action occupies three words: `[1, old, new]` or `[2, fd, 0]`. `waitpid(pid, statusOut, options)` reaps once and stores `(exitCode & 255) << 8`; options are zero or `WNOHANG` (1).
+- `mmap(hint, length, prot, flags, fd, offset, addrOut)` ignores the hint. Reserve space at the **top of existing linear memory**, outside the guest allocator. Regions descend in 4 KiB pages. Use Linux `MAP_PRIVATE | MAP_ANONYMOUS` (34), file `MAP_PRIVATE` (2) or `MAP_SHARED` (1) with a 4 KiB-aligned offset. `mprotect(addr, length, prot)` and `munmap(addr, length)` operate on whole mappings. Protection cannot intercept direct Wasm loads or stores. `msync(addr, length, flags)` requires `PROT_WRITE` (2) for shared writeback, does not extend files and never writes private pages. Sync before unmapping.
+- `sock_open(domain, type, fdOut)` accepts `AF_UNIX` (1) or `AF_INET` (2) and `SOCK_STREAM` (1) or `SOCK_DGRAM` (2). `sock_bind(fd, addr, len)` and `sock_connect(fd, addr, len)` use absolute Unix paths or literal `127.0.0.1:port` UTF-8 strings. Stream servers call `sock_listen(fd, backlog)` then `sock_accept(fd, fdOut)`. `sock_poll(fds, count, readyOut)` checks `{i32 fd, i16 events, i16 revents}` records without blocking; masks are `POLLIN` (1), `POLLOUT` (4), `POLLERR` (8), `POLLHUP` (16) and `POLLNVAL` (32).
+
+The local namespace is bounded to 128 endpoints with 64 KiB receive rings and at most 256 queued datagrams per endpoint. Descriptor numbers are below 1024. A process can hold 128 mappings of up to 16 MiB each, subject to its linear memory limit.
+
 ## Optional execution engines for wasi-proc-v3
 
 An explicitly registered program jet can call `await input.runWithEngine(instantiate)`. Its synchronous `instantiate(meteredBytes, imports, wasmHash)` returns an object with WebAssembly-compatible exports for memory, the mutable fuel and depth globals, and `_start`. The hash is SHA-256 over the *instrumented* bytes. Changes to the memory cap or instrumentation therefore select a new artifact. The engine must also segregate machine code by engine version, target and compiler flags.

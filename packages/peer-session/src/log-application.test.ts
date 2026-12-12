@@ -44,7 +44,15 @@ describe('the application session over a log service', () => {
     expect(await migrate.materialized()).toMatchObject({ outcome: 'accepted', rejectionCode: null })
     const insert = await a.submit({ updates: [{ topic: 'tasks', command: 'exec', input: { command: 'exec', arguments: { statements: [{ sql: 'INSERT INTO tasks(id) VALUES (?)', params: ['a1'] }] } } }] })
     expect(await rowsOf(a)).toEqual(['a1'])
+    const stop = new AbortController()
+    const facts = a.operations.subscribe({operationId:insert.operationId,signal:stop.signal})[Symbol.asyncIterator]()
+    expect((await facts.next()).value).toMatchObject({finalized:false, opId:insert.id})
     expect(await insert.finalized()).toMatchObject({ outcome: 'accepted', rejectionCode: null })
+    // The consumer was paused across settlement. No more writes or syncs are needed.
+    const final = facts.next()
+    const timer = setTimeout(() => stop.abort(), 200)
+    try { expect((await final).value).toMatchObject({finalized:true, opId:insert.id}) }
+    finally { clearTimeout(timer); stop.abort() }
     expect(a.status.pendingOperations).toBe(0)
 
     await b.sync()

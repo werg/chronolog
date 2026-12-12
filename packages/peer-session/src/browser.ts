@@ -1,3 +1,4 @@
+export * from './operation-plan.js'
 export { connectApplicationOwner, WorkerApplicationSession, WorkerApplicationOperation, type WorkerApplicationReadView } from './worker-application.js'
 export type * from './owner-types.js'
 export type * from './session-types.js'

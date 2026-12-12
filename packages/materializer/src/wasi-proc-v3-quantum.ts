@@ -1,3 +1,5 @@
+import { ExtDescriptors, WasiExt, type StoredWasiExt } from './wasi-ext.js'
+import { HOST_CALL_FUEL, hostBytesFuel, WASM_FUEL_GLOBAL_EXPORT, WASM_DEPTH_GLOBAL_EXPORT, WASM_MAX_CALL_DEPTH } from './wasm-sandbox.js'
 import { userLookupDigest, userLookupKey, wasiProcUsers } from './wasi-proc-v3-users.js'
 import {
   assertCanonicalCbor,
@@ -84,7 +86,9 @@ export interface ProcInboxDelivery {
   readonly timestampMs?: number
 }
 
+type BuiltinFd = 'stdin' | 'stdout' | 'stderr' | 'preopen'
 interface StoredOpenFd {
+  readonly builtin?: BuiltinFd
   readonly fd: number
   readonly path: string
   readonly offset: number
@@ -123,6 +127,8 @@ interface StoredWasiHostState {
   readonly overlayDirs?: readonly string[]
   readonly flushedPaths?: readonly string[]
   readonly openFds?: readonly StoredOpenFd[]
+  readonly ext?: StoredWasiExt
+  readonly aliases?: readonly [number, number][]
   readonly nextFd?: number
   readonly tty?: ProcTtySpec
   readonly frame?: JsonValue | null
@@ -358,7 +364,7 @@ interface QuantumVfs {
 }
 
 interface QuantumFd {
-  readonly kind: 'preopen' | 'dir' | 'file'
+  readonly kind: BuiltinFd | 'dir' | 'file'
   readonly path: string
   data: Uint8Array
   offset: number
@@ -368,6 +374,8 @@ interface QuantumFd {
   detached?: boolean
 }
 
+const isStdio = (entry?: QuantumFd) => entry?.kind === 'stdin' || entry?.kind === 'stdout' || entry?.kind === 'stderr'
+
 const ERRNO_NOTCAPABLE = 76
 
 function mountPath(sub: string): string {
@@ -376,6 +384,7 @@ function mountPath(sub: string): string {
 
 /** Build checkpointable WASI preview1 + `chronolog_proc` imports for a resumable WASI continuation. */
 function buildQuantumWasiHost(init: {
+  readonly resolveChild: ExecuteWasiProcV3QuantumOptions['resolveChild']
   readonly state: StoredWasiHostState
   readonly context: JsonValue
   readonly vfs: QuantumVfs
@@ -385,7 +394,7 @@ function buildQuantumWasiHost(init: {
   readonly intentId: string
 }): {
   readonly imports: WebAssembly.Imports
-  readonly bindMemory: (mem: WebAssembly.Memory) => void
+  readonly bindMemory: (mem: WebAssembly.Memory, fuel: WebAssembly.Global) => void
   readonly shouldYield: () => boolean
   readonly waitReason: () => 'quantum' | 'input' | 'stdin' | `http:${string}`
   readonly request: () => Readonly<Record<string, JsonValue>> | null
@@ -476,15 +485,22 @@ function buildQuantumWasiHost(init: {
   let latestFrame: JsonValue | null = init.state.frame ?? null
   const tty = init.state.tty
 
-  const fds = new Map<number, QuantumFd>([
+  let extUsed = init.state.ext !== undefined
+  let fds = new Map<number, QuantumFd>([
+    [0, { kind: 'stdin', path: '/dev/stdin', data: new Uint8Array(0), offset: 0, writable: false, append: false, dirty: false }],
+    [1, { kind: 'stdout', path: '/dev/stdout', data: new Uint8Array(0), offset: 0, writable: true, append: true, dirty: false }],
+    [2, { kind: 'stderr', path: '/dev/stderr', data: new Uint8Array(0), offset: 0, writable: true, append: true, dirty: false }],
     [3, { kind: 'preopen', path: '/', data: new Uint8Array(0), offset: 0, writable: true, append: false, dirty: false }],
   ])
+  if (extUsed) fds.clear()
+  const mappedFiles = new Map<number, QuantumFd>()
   let nextFd = 4
   if (init.state.openFds !== undefined) {
     for (const saved of init.state.openFds) {
-      if (saved.fd > 3 && allowed(saved.path)) {
-        fds.set(saved.fd, {
-          kind: saved.directory ? 'dir' : 'file',
+      if (saved.builtin || allowed(saved.path)) {
+        const target = saved.fd < 0 ? mappedFiles : fds
+        target.set(saved.fd, {
+          kind: saved.builtin ?? (saved.directory ? 'dir' : 'file'),
           path: saved.path,
           data: base64ToBytes(saved.dataBase64),
           offset: saved.offset,
@@ -497,18 +513,22 @@ function buildQuantumWasiHost(init: {
       }
     }
   }
-  if (typeof init.state.nextFd === 'number' && Number.isSafeInteger(init.state.nextFd) && init.state.nextFd > nextFd) {
+  for (const [fd, original] of init.state.aliases ?? []) {
+    const entry = fds.get(original)
+    if (entry) fds.set(fd, entry)
+  }
+  if (typeof init.state.nextFd === 'number' && Number.isSafeInteger(init.state.nextFd) && init.state.nextFd >= 4) {
     nextFd = init.state.nextFd
   }
 
   const ttyEnv: Record<string, string> = tty !== undefined
     ? { TERM: 'xterm-256color', COLUMNS: String(tty.cols), LINES: String(tty.rows) }
     : {}
-  const envList = Object.entries({ PWD: init.state.cwd, ...ttyEnv, ...init.state.env })
+  const environment = (defaults: Readonly<Record<string, string>>) => Object.entries({ ...defaults, PWD: init.state.cwd, ...ttyEnv, ...init.state.env })
     .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
     .map(([k, v]) => `${k}=${v}`)
-  const argBytes = init.state.args.map(a => utf8(a))
-  const envBytes = envList.map(e => utf8(e))
+  let argBytes = init.state.args.map(a => utf8(a))
+  let envBytes = environment({}).map(e => utf8(e))
 
   const writeOut = (bytes: Uint8Array, outPtr: number, outCap: number): number => {
     keepResult = false
@@ -520,7 +540,7 @@ function buildQuantumWasiHost(init: {
 
   const resolveRel = (dirFd: number, ptr: number, len: number): string | null => {
     const base = fds.get(dirFd)
-    if (base === undefined || base.kind === 'file') return null
+    if (base?.kind !== 'dir' && base?.kind !== 'preopen') return null
     const rel = readStr(ptr, len)
     const combined = rel.startsWith('/') ? rel : (base.path === '/' ? `/${rel}` : `${base.path}/${rel}`)
     return normVfsPath(combined)
@@ -533,7 +553,7 @@ function buildQuantumWasiHost(init: {
   }
 
   const flush = (entry: QuantumFd): void => {
-    if (!entry.dirty || entry.detached) return
+    if (!entry.dirty || entry.detached || entry.kind !== 'file' || !allowed(entry.path)) return
     const sub = stripMnt(entry.path)!
     const bytes = entry.data.slice()
     overlay.set(sub, bytes)
@@ -543,12 +563,72 @@ function buildQuantumWasiHost(init: {
     entry.dirty = false
   }
   const syncFd = (fd: number): number => {
-    if (fd >= 0 && fd <= 2) return 0
     const entry = fds.get(fd)
     if (entry === undefined) return 8
     flush(entry)
     return 0
   }
+
+  let fuel: WebAssembly.Global
+  let depth = 0
+  const charge = (bytes = 0): void => {
+    extUsed = true
+    fuel.value = (fuel.value as bigint) - BigInt(HOST_CALL_FUEL + (bytes > 0 ? hostBytesFuel(bytes) : 0))
+    if ((fuel.value as bigint) < 0n) throw new Error('WASM_CONTINUATION_FUEL_EXHAUSTED')
+  }
+  function makeExt(table: ExtDescriptors<QuantumFd>): WasiExt<QuantumFd> {
+    return new WasiExt(table, {
+      memory: u8, charge, flush,
+      write(file, offset, bytes) {
+        if (!allowed(file.path)) return ERRNO_NOTCAPABLE
+        file.data.set(bytes, offset)
+        file.dirty = true
+        flush(file)
+        return 0
+      },
+      spawn(name, args, child) {
+        if (depth >= 16) return 6
+        const program = init.resolveChild(name)
+        if (!program) return 44
+        // The synchronous child gets its own execution frame but the same scoped drive,
+        // open descriptions, output streams and remaining continuation fuel.
+        const parent = { memory, fuel, fds, ext, nextFd, argBytes, envBytes, lastOut, keepResult }
+        const childExt = makeExt(child)
+        const { exports } = new WebAssembly.Instance(program.module, {
+          wasi_snapshot_preview1: wasi, chronolog_proc: chronologProc, wasi_ext: childExt.imports,
+        })
+        if (typeof exports._start !== 'function') throw new Error('WASM_CONTINUATION_CHILD_ENTRY')
+        depth++
+        memory = exports.memory as WebAssembly.Memory
+        fuel = exports[WASM_FUEL_GLOBAL_EXPORT] as WebAssembly.Global
+        fuel.value = parent.fuel.value as bigint
+        fds = child.files
+        nextFd = 4
+        ext = childExt
+        argBytes = args.map(a => utf8(a))
+        envBytes = environment(program.defaults).map(e => utf8(e))
+        lastOut = new Uint8Array(0)
+        keepResult = false
+        try {
+          ;(exports._start as () => void)()
+          return { exitCode: 0 }
+        } catch (error) {
+          if (error instanceof WasmContinuationExitSignal) return { exitCode: error.code }
+          if (Number((exports[WASM_DEPTH_GLOBAL_EXPORT] as WebAssembly.Global).value) > WASM_MAX_CALL_DEPTH) {
+            throw new Error('WASM_CONTINUATION_DEPTH_EXHAUSTED', { cause: error })
+          }
+          throw error
+        } finally {
+          for (const file of fds.values()) flush(file)
+          parent.fuel.value = fuel.value as bigint
+          ;({ memory, fuel, fds, ext, nextFd, argBytes, envBytes, lastOut, keepResult } = parent)
+          depth--
+        }
+      },
+    })
+  }
+  let ext = makeExt(new ExtDescriptors(fds))
+  if (init.state.ext) ext.restore(init.state.ext, id => id < 0 ? mappedFiles.get(id) : fds.get(id))
 
   const wasi: Record<string, (...a: never[]) => unknown> = {
     args_sizes_get: (argcPtr: number, bufSizePtr: number) => {
@@ -623,7 +703,7 @@ function buildQuantumWasiHost(init: {
     fd_fdstat_get: (fd: number, outPtr: number) => {
       const p = outPtr >>> 0
       const view = dv()
-      if (fd <= 2) {
+      if (isStdio(fds.get(fd))) {
         view.setUint8(p, 2)
         view.setBigUint64(p + 8, 0x1fff_ffffn, true)
         view.setBigUint64(p + 16, 0x1fff_ffffn, true)
@@ -637,10 +717,11 @@ function buildQuantumWasiHost(init: {
       return 0
     },
     fd_read: (fd: number, iovsPtr: number, iovsLen: number, nreadPtr: number) => {
+      if (ext.table.handles.has(fd)) return ext.transfer(fd, iovsPtr, iovsLen, nreadPtr, false)
       const view = dv()
       const mem = u8()
       let total = 0
-      if (fd === 0) {
+      if (fds.get(fd)?.kind === 'stdin') {
         for (let i = 0; i < (iovsLen >>> 0); i++) {
           const base = view.getUint32((iovsPtr >>> 0) + i * 8, true)
           const len = view.getUint32((iovsPtr >>> 0) + i * 8 + 4, true)
@@ -677,6 +758,7 @@ function buildQuantumWasiHost(init: {
       return 0
     },
     fd_write: (fd: number, iovsPtr: number, iovsLen: number, nwrittenPtr: number) => {
+      if (ext.table.handles.has(fd)) return ext.transfer(fd, iovsPtr, iovsLen, nwrittenPtr, true)
       const view = dv()
       const mem = u8()
       let total = 0
@@ -684,10 +766,10 @@ function buildQuantumWasiHost(init: {
         const base = view.getUint32((iovsPtr >>> 0) + i * 8, true)
         const len = view.getUint32((iovsPtr >>> 0) + i * 8 + 4, true)
         const chunk = mem.slice(base, base + len)
-        if (fd === 1) {
+        if (fds.get(fd)?.kind === 'stdout') {
           if (stdoutTotal + chunk.byteLength <= MAX_STDIO_BYTES) stdoutChunks.push(chunk)
           stdoutTotal += chunk.byteLength
-        } else if (fd === 2) {
+        } else if (fds.get(fd)?.kind === 'stderr') {
           if (stderrTotal + chunk.byteLength <= MAX_STDIO_BYTES) stderrChunks.push(chunk)
           stderrTotal += chunk.byteLength
         } else {
@@ -715,9 +797,10 @@ function buildQuantumWasiHost(init: {
       return 0
     },
     fd_close: (fd: number) => {
-      const errno = syncFd(fd)
-      if (fd > 3) fds.delete(fd)
-      return errno
+      if (fd <= 3 || ext.table.handles.has(fd)) charge()
+      const entry = fds.get(fd)
+      if (entry) flush(entry)
+      return ext.table.close(fd)
     },
     fd_seek: (fd: number, delta: bigint, whence: number, outPtr: number) => {
       const entry = fds.get(fd)
@@ -736,7 +819,7 @@ function buildQuantumWasiHost(init: {
       return 0
     },
     fd_filestat_get: (fd: number, outPtr: number) => {
-      if (fd >= 0 && fd <= 2) {
+      if (isStdio(fds.get(fd))) {
         const p = outPtr >>> 0
         u8().fill(0, p, p + 64)
         dv().setUint8(p + 16, 2)
@@ -757,6 +840,8 @@ function buildQuantumWasiHost(init: {
       if (!allowed(full)) return ERRNO_NOTCAPABLE
       const sub = stripMnt(full)
       if (sub === null) return 69
+      const fd = ext.table.openSlot(nextFd)
+      if (fd < 0) return 33
       const creat = (oflags & 1) !== 0
       const directory = (oflags & 2) !== 0
       const exclusive = (oflags & 4) !== 0
@@ -780,7 +865,7 @@ function buildQuantumWasiHost(init: {
         const file = local === undefined ? openCommittedVfsFile(cas, existing, partition, onMissingCas) : undefined
         data = local?.slice() ?? file?.readRange(0, file.byteLength) ?? data
       }
-      const fd = nextFd++
+      nextFd = fd + 1
       fds.set(fd, { kind, path: full, data, offset: 0, writable: kind === 'file', append, dirty })
       dv().setUint32(outFdPtr >>> 0, fd, true)
       return 0
@@ -838,7 +923,7 @@ function buildQuantumWasiHost(init: {
       const entry = fds.get(fd)
       if (entry === undefined) return 8
       if (!allowed(entry.path)) return ERRNO_NOTCAPABLE
-      if (entry.kind === 'file') return 54
+      if (entry.kind !== 'dir' && entry.kind !== 'preopen') return 54
       if (cookie < 0n) return 28
       const sub = stripMnt(entry.path)
       const items = new Map<string, VfsEntry>()
@@ -999,12 +1084,12 @@ function buildQuantumWasiHost(init: {
   }
 
   return {
-    imports: { wasi_snapshot_preview1: wasi, chronolog_proc: chronologProc },
-    bindMemory: (m) => { memory = m },
+    imports: { wasi_snapshot_preview1: wasi, chronolog_proc: chronologProc, wasi_ext: ext.imports },
+    bindMemory: (m, counter) => { memory = m; fuel = counter },
     shouldYield: () => wantInputYield || httpRequest !== null,
     waitReason: () => httpRequest !== null ? `http:${httpRequest.id}` : wantInputYield ? wantYieldReason : 'quantum',
     request: () => httpRequest,
-    openFds: () => [0, 1, 2, ...fds.keys()],
+    openFds: () => [...fds.keys(), ...ext.table.handles.keys()].sort((a, b) => a - b),
     writes,
     waitTimeoutMs: () => waitTimeout,
     snapshotState: () => {
@@ -1014,20 +1099,28 @@ function buildQuantumWasiHost(init: {
       for (const [k, v] of [...overlay.entries()].sort(([a], [b]) => (a < b ? -1 : 1))) {
         if (treeRoot === null || dirtyPaths.has(k)) overlayFiles[k] = bytesToBase64(v)
       }
-      const openFds: StoredOpenFd[] = [...fds.entries()]
-        .filter(([fd]) => fd > 3)
-        .sort(([a], [b]) => a - b)
-        .map(([fd, entry]) => ({
-          fd,
-          path: entry.path,
-          offset: entry.offset,
-          writable: entry.writable,
-          append: entry.append,
-          dirty: entry.dirty,
-          dataBase64: bytesToBase64(entry.data),
-          ...(entry.kind === 'dir' ? { directory: true as const } : {}),
-          ...(entry.detached ? { detached: true as const } : {}),
-        }))
+      const openFds: StoredOpenFd[] = [], aliases: [number, number][] = []
+      const saved = new Map<QuantumFd, number>()
+      // A shared mapping holds an open description even after its last fd closes. Give
+      // these descriptions negative checkpoint-only slots, never visible to guests.
+      const save = (entry: QuantumFd, fd = -1 - saved.size): number => {
+        const prior = saved.get(entry)
+        if (prior !== undefined) return prior
+        saved.set(entry, fd)
+        openFds.push({
+          fd, path: entry.path, offset: entry.offset, writable: entry.writable, append: entry.append,
+          dirty: entry.dirty, dataBase64: bytesToBase64(entry.data),
+          ...(entry.kind === 'dir' ? { directory: true } : entry.kind === 'file' ? {} : { builtin: entry.kind }),
+          ...(entry.detached ? { detached: true } : {}),
+        })
+        return fd
+      }
+      for (const [fd, file] of [...fds].sort(([a], [b]) => a - b)) {
+        if (!extUsed && fd <= 3) continue
+        const original = save(file, fd)
+        if (original !== fd) aliases.push([fd, original])
+      }
+      const snapshot = extUsed ? ext.snapshot(save) : undefined
       return {
         ...(keepResult ? { httpResultBase64: bytesToBase64(lastOut) } : {}),
         ...(writeCount > 0 ? { writes } : {}),
@@ -1044,7 +1137,8 @@ function buildQuantumWasiHost(init: {
         deletedPaths: treeRoot === null ? [...deleted].sort() : [],
         ...(treeRoot === null && flushedPaths.size > 0 ? { flushedPaths: [...flushedPaths].sort() } : {}),
         ...(treeRoot === null && overlayDirs.size > 0 ? { overlayDirs: [...overlayDirs].sort() } : {}),
-        ...(openFds.length > 0 ? { openFds, nextFd } : {}),
+        ...(openFds.length > 0 || snapshot ? { openFds, nextFd } : {}),
+        ...(snapshot ? { ext: snapshot, aliases } : {}),
         ...(tty !== undefined ? { tty } : {}),
         ...(latestFrame !== null ? { frame: latestFrame } : {}),
       }
@@ -1068,6 +1162,7 @@ function buildQuantumWasiHost(init: {
 }
 
 interface ExecuteWasiProcV3QuantumOptions {
+  readonly resolveChild: (name: string) => { module: WebAssembly.Module; defaults: Readonly<Record<string, string>> } | undefined
   readonly cas: ContentAddressedStore
   readonly programRef: string
   readonly descriptorMaxFuel: number
@@ -1204,6 +1299,7 @@ async function runQuantum(options: ExecuteWasiProcV3QuantumOptions, vfs: Quantum
         }
       : baseState.tty
     wasiHost = buildQuantumWasiHost({
+      resolveChild: options.resolveChild,
       vfs,
       context: options.context ?? null,
       vfsAllow: quantum.vfsAllow === undefined ? undefined : Array.isArray(quantum.vfsAllow) ? quantum.vfsAllow as string[] : [],

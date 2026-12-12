@@ -1,3 +1,4 @@
+import { observeOperation } from './operation-observer.js'
 /**
  * The application session over a log service: what apps and pages call (`topic`, `query`,
  * `submit`, `command`, `onChange`, `status`, roles) on a `LogSession` that keeps the device's
@@ -1251,35 +1252,10 @@ export class LogApplicationSession {
     },
     /** Inspections of one write as it changes, until `signal` aborts or the session closes. */
     subscribe: (params: { readonly operationId: string; readonly signal?: AbortSignal }): AsyncIterable<LogOperationInspection> => {
-      const self = this
-      return {
-        async *[Symbol.asyncIterator]() {
-          let last = ''
-          for (;;) {
-            if (self.#closed || params.signal?.aborted === true) return
-            const op = await self.operations.get(params.operationId)
-            if (op !== null) {
-              const inspection = await op.inspect()
-              const key = JSON.stringify([inspection.materialized?.outcome, inspection.finalized])
-              if (key !== last) {
-                last = key
-                yield inspection
-              }
-              if (inspection.finalized) return
-            }
-            await new Promise<void>(resolve => {
-              const done = () => {
-                stop()
-                params.signal?.removeEventListener('abort', done)
-                resolve()
-              }
-              const stop = self.onChange(done)
-              params.signal?.addEventListener('abort', done, { once: true })
-              if (self.#closed) done()
-            })
-          }
-        },
-      }
+      return observeOperation<LogOperationInspection>(this, params, {
+        key: value => JSON.stringify([value.opId, value.materialized?.outcome, value.materialized?.rejectionCode, value.finalized]),
+        terminal: value => value.finalized,
+      })
     },
   }
 

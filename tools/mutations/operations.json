@@ -1,0 +1,10 @@
+[
+  {
+    "id": "operations-conflict",
+    "source": "packages/peer-session/src/operation-plan.ts",
+    "find": "if (inspection.materialized.conflictRecorded)",
+    "replace": "if (false)",
+    "suite": "packages/verify/src/operation-plan.test.ts",
+    "test": "a recorded conflict cannot release an effect, even at finality"
+  }
+]

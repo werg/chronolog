@@ -71,6 +71,7 @@ export {
 // Runtime derivation helpers live in './kernel' (they load the materializer); the passive index re-exports types only.
 export type { DerivationVerification, DerivationSanction, DerivationVerificationOptions, PublicationDerivationInput } from './derivation-verification.js'
 export type * from './operation.js'
+export * from './operation-plan.js'
 export * from './genesis.js'
 export * from './forks.js'
 export * from './sealed-boxes.js'

@@ -54,5 +54,13 @@
     "replace": "      const topic = readStr(topicPtr, topicLen)\n      if (!shared.writesAllowed.has(topic)) return -3",
     "suite": "packages/materializer/src/wasi-proc-v3.test.ts",
     "test": "stages only declared WASI topic writes and refuses malformed request envelopes"
+  },
+  {
+    "id": "wasm-wasi-ext-reap-twice",
+    "source": "packages/materializer/src/wasi-ext.ts",
+    "find": "this.children.delete(pid)",
+    "replace": "this.children.set(pid, status)",
+    "suite": "packages/verify/src/wasi-ext.test.ts",
+    "test": "executes a child pipeline, shared file writeback and local-only stream/datagram sockets"
   }
 ]

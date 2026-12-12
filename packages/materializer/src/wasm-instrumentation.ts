@@ -33,6 +33,13 @@ const ALLOWED_IMPORT_MODULE = 'chronolog'
 const ALLOWED_CHRONOLOG_IMPORTS = new Set(['sha256', 'cas_put', 'cas_get'])
 export const PAGES_IMPORT_MODULE = 'chronolog_pages'
 export const ALLOWED_PAGES_IMPORTS = new Set(['open', 'size', 'read', 'write', 'truncate', 'commit', 'close'])
+export const WASI_EXT_IMPORT_MODULE = 'wasi_ext'
+// Each call returns a single i32 errno. Only mmap's offset is i64.
+const wasiExtParams = new Map<string, number>([
+  ['pipe', 1], ['dup2', 2], ['posix_spawn', 7], ['waitpid', 3], ['mmap', 7],
+  ['munmap', 2], ['mprotect', 3], ['msync', 3], ['sock_open', 3], ['sock_bind', 3],
+  ['sock_listen', 2], ['sock_accept', 2], ['sock_connect', 3], ['sock_poll', 3],
+])
 export const PROC_IMPORT_MODULE = 'chronolog_proc'
 export const ALLOWED_PROC_IMPORTS = new Set([
   'log_query', 'sql_query', 'sql_exec', 'source_query', 'source_push', 'user_lookup', 'topic_write',
@@ -644,7 +651,7 @@ export interface InstrumentWasmOptions {
   readonly allowWasiImports?: boolean
   /** Allow `chronolog_pages` Merkle-paged file host imports. */
   readonly allowPagesImports?: boolean
-  /** Allow `chronolog_proc` direct log/VFS/CAS/crypto/compress/spawn host imports (`wasi-proc-v3`). */
+  /** Allow `wasi_ext` and `chronolog_proc` direct log/VFS/CAS/crypto/compress/spawn host imports (`wasi-proc-v3`). */
   readonly allowProcImports?: boolean
   /** Only an Asyncify continuation can suspend for an external observation. */
   readonly allowHttpWait?: boolean
@@ -719,6 +726,7 @@ function rewriteWasm(bytes: Uint8Array, options: InstrumentWasmOptions, policy: 
     sections.push({ id, body: bytes.subarray(start, start + size) })
   }
 
+  const typeParams: Uint8Array[] = []
   const typeParamCounts: number[] = []
   const typeParamWeights: number[] = []
   const typeResults: number[][] = []
@@ -758,8 +766,10 @@ function rewriteWasm(bytes: Uint8Array, options: InstrumentWasmOptions, policy: 
       for (let i = 0; i < n; i++) {
         if (s.byte() !== 0x60) throw new WasmModuleRejectedError('non_func_type')
         const params = s.u32()
+        const paramsStart = s.pos
         let parameterWeight = 0
         for (let j = 0; j < params; j++) parameterWeight += readValType(s, policy) === 0x7b ? 4 : 1
+        if (allowProcImports) typeParams.push(body.subarray(paramsStart, s.pos))
         const results = s.u32()
         const resultTypes: number[] = []
         for (let j = 0; j < results; j++) resultTypes.push(readValType(s, policy))
@@ -780,6 +790,7 @@ function rewriteWasm(bytes: Uint8Array, options: InstrumentWasmOptions, policy: 
         const allowedChronolog = mod === ALLOWED_IMPORT_MODULE && kind === 0x00 && ALLOWED_CHRONOLOG_IMPORTS.has(field)
         const allowedWasi = allowWasiImports && mod === 'wasi_snapshot_preview1' && kind === 0x00
         const allowedPages = allowPagesImports && mod === PAGES_IMPORT_MODULE && kind === 0x00 && ALLOWED_PAGES_IMPORTS.has(field)
+        const allowedExt = allowProcImports && mod === WASI_EXT_IMPORT_MODULE && kind === 0
         const allowedProc = allowProcImports && mod === PROC_IMPORT_MODULE && kind === 0x00 &&
           (ALLOWED_PROC_IMPORTS.has(field) || (options.allowHttpWait === true && field === 'await_http'))
         if (policy.native && kind === 0x02) {
@@ -787,10 +798,19 @@ function rewriteWasm(bytes: Uint8Array, options: InstrumentWasmOptions, policy: 
           rewritten?.push(body.subarray(importStart, headerEnd), limits)
           continue
         }
-        if (!allowedChronolog && !allowedWasi && !allowedPages && !allowedProc && !(policy.native && kind === 0x00)) {
+        if (!allowedChronolog && !allowedWasi && !allowedPages && !allowedProc && !allowedExt && !(policy.native && kind === 0x00)) {
           throw new WasmModuleRejectedError(`import_forbidden:${mod}.${field}`)
         }
-        funcTypes.push(s.u32())
+        const type = s.u32()
+        if (allowedExt) {
+          const params = typeParams[type], results = typeResults[type]
+          if (!params || !results || params.length !== wasiExtParams.get(field) ||
+              params.some((t, i) => t !== (field === 'mmap' && i === 5 ? 0x7e : 0x7f)) ||
+              results.length !== 1 || results[0] !== 0x7f) {
+            throw new WasmModuleRejectedError(`import_signature:${mod}.${field}`)
+          }
+        }
+        funcTypes.push(type)
         importedFuncs++
         rewritten?.push(body.subarray(importStart, s.pos))
       }

@@ -58,7 +58,7 @@ export interface WasmContinuationQuantumOptions {
   /** Optional host imports (e.g. `wasi_snapshot_preview1` / `chronolog_proc`) for WASI continuations. */
   readonly extraImports?: WebAssembly.Imports
   /** Optional callback receiving the live guest linear memory right after instantiation. */
-  readonly onMemory?: (memory: WebAssembly.Memory) => void
+  readonly onMemory?: (memory: WebAssembly.Memory, fuel: WebAssembly.Global) => void
   /** Optional cooperative yield predicate checked at poll sites (e.g. `chronolog_proc.await_input`). */
   readonly shouldYield?: () => boolean
 }
@@ -274,7 +274,7 @@ export async function runWasmContinuationQuantum(
     [WASM_CONTINUATION_IMPORT_MODULE]: { [WASM_CONTINUATION_IMPORT_NAME]: poll },
   })
   const memory = memoryExport(instance, WASM_CONTINUATION_MEMORY)
-  options.onMemory?.(memory)
+  options.onMemory?.(memory, globalExport(instance, WASM_FUEL_GLOBAL_EXPORT))
   const stack = memoryExport(instance, WASM_CONTINUATION_STACK)
   if (previous !== undefined) {
     if (previous.memory.length < memory.buffer.byteLength) return fail('CHECKPOINT_MEMORY')

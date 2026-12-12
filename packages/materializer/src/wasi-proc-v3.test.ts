@@ -673,3 +673,40 @@ it('stages only declared WASI topic writes and refuses malformed request envelop
   expect(await run('not JSON', ['mail'])).toMatchObject({ exitCode: -2, writes: {} })
   expect(await run(JSON.stringify(cmd), ['mail'], 8)).toMatchObject({ rejected: 'wasi:fuel_exhausted' })
 })
+
+it('admits only exact wasi_ext signatures, including every unused duplicate, in v3 only', () => {
+  const imports = (name: string, params: number[], result = 0x7f) => Uint8Array.from([
+    0, 97, 115, 109, 1, 0, 0, 0,
+    ...section(1, [2, 0x60, 1, 0x7f, 1, 0x7f, 0x60, params.length, ...params, 1, result]),
+    ...section(2, [2, ...str('wasi_ext'), ...str('pipe'), 0, 0, ...str('wasi_ext'), ...str(name), 0, 1]),
+  ])
+  const valid = imports('pipe', [0x7f])
+  expect(() => instrumentWasmModule(valid, { allowWasiImports: true })).toThrow(/import_forbidden/)
+  for (const allowExceptions of [false, true]) {
+    const options = { allowProcImports: true, allowExceptions }
+    expect(WebAssembly.validate(instrumentWasmModule(valid, options).bytes)).toBe(true)
+    for (const invalid of [imports('unknown', [0x7f]), imports('pipe', [0x7e]), imports('pipe', []),
+      imports('pipe', [0x7f], 0x7e), imports('mmap', Array<number>(7).fill(0x7f))]) {
+      expect(WebAssembly.validate(invalid)).toBe(true)
+      expect(() => instrumentWasmModule(invalid, options)).toThrow(/wasi_ext/)
+    }
+  }
+})
+
+it('bounds pipe slots and refuses bad pointers and invalid dup2 without leaking descriptors', async () => {
+  const check = (args: number[], fn: number, errno: number) => [
+    ...args.flatMap(i32Const), 0x10, fn, ...i32Const(errno), 0x47, 0x04, 0x40, 0x00, 0x0b,
+  ]
+  const body = [0, ...check([65532], 0, 21), ...check([1, 1024], 1, 8), ...check([4, 1], 1, 8),
+    ...Array.from({ length: 64 }, () => check([0], 0, 0)).flat(), ...check([0], 0, 33), 0x0b]
+  const module = Uint8Array.from([
+    0, 97, 115, 109, 1, 0, 0, 0,
+    ...section(1, [3, 0x60, 1, 0x7f, 1, 0x7f, 0x60, 2, 0x7f, 0x7f, 1, 0x7f, 0x60, 0, 0]),
+    ...section(2, [2, ...str('wasi_ext'), ...str('pipe'), 0, 0, ...str('wasi_ext'), ...str('dup2'), 0, 1]),
+    ...section(3, [1, 2]), ...section(5, [1, 1, 1, 1]),
+    ...section(7, [2, ...str('memory'), 2, 0, ...str('_start'), 0, 2]),
+    ...section(10, [1, ...uleb(body.length), ...body]),
+  ])
+  expect((await runEhWasi(module, 10_000)).output).toMatchObject({ exitCode: 0 })
+  expect((await runEhWasi(module, 16)).output).toEqual({ rejected: 'wasi:fuel_exhausted' })
+})

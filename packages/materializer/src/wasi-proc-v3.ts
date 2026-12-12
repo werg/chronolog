@@ -21,6 +21,7 @@ import {
 import { MissingDependencyError } from './sandbox-errors.js'
 import { digestStr, getCommittedVfsChildren, getCommittedVfsEntry, openCommittedVfsFile, vfsEntryDigest, wasiDriveRoot, type VfsEntry } from './wasi-proc-v3-vfs.js'
 import { userLookupDigest, userLookupKey, wasiProcUsers } from './wasi-proc-v3-users.js'
+import { ExtDescriptors, WasiExt } from './wasi-ext.js'
 import { executeWasiProcV3Quantum } from './wasi-proc-v3-quantum.js'
 import {
   FuelExhaustedError,
@@ -944,6 +945,8 @@ function runSingleWasmInstance(
     readonly env: Readonly<Record<string, string>>
     readonly cwd: string
     readonly stdin: Uint8Array
+    readonly inherited?: ExtDescriptors<OpenFd>
+    readonly output?: (kind: 'stdout' | 'stderr', chunk: Uint8Array) => void
   },
   depth: number,
 ): { readonly exitCode: number; readonly stdout: Uint8Array; readonly stderr: Uint8Array } {
@@ -954,12 +957,22 @@ function runSingleWasmInstance(
   let rngCounter = 0
   let lastOut: Uint8Array = new Uint8Array(0)
 
-  const fds = new Map<number, OpenFd>([
+  const output = invocation.output ?? ((kind: 'stdout' | 'stderr', chunk: Uint8Array) => {
+    if (kind === 'stdout') {
+      if (stdoutTotal + chunk.byteLength <= MAX_STDIO_BYTES) stdoutChunks.push(chunk.slice())
+      stdoutTotal += chunk.byteLength
+    } else {
+      if (stderrTotal + chunk.byteLength <= MAX_STDIO_BYTES) stderrChunks.push(chunk.slice())
+      stderrTotal += chunk.byteLength
+    }
+  })
+  const fds = invocation.inherited?.files ?? new Map<number, OpenFd>([
     [0, { kind: 'stdin', path: '/dev/stdin', writable: false, append: false, offset: 0, data: invocation.stdin }],
     [1, { kind: 'stdout', path: '/dev/stdout', writable: true, append: true, offset: 0, data: new Uint8Array(0) }],
     [2, { kind: 'stderr', path: '/dev/stderr', writable: true, append: true, offset: 0, data: new Uint8Array(0) }],
     [3, { kind: 'preopen', path: '/', writable: true, append: false, offset: 0, data: new Uint8Array(0) }],
   ])
+  const table = invocation.inherited ?? new ExtDescriptors(fds)
   let nextFd = 4
 
   const runtime: { memory?: WebAssembly.Memory; fuelGlobal?: WebAssembly.Global; depthGlobal?: WebAssembly.Global } = {}
@@ -1032,6 +1045,29 @@ function runSingleWasmInstance(
     .map(([k, v]) => `${k}=${v}`)
   const argBytes = invocation.args.map(a => utf8(a))
   const envBytes = envList.map(e => utf8(e))
+
+  const ext = new WasiExt(table, {
+    memory: u8, charge: chargeHost,
+    write(file, offset, bytes) {
+      if (fdSize(file) > shared.descriptor.maxMemoryBytes) return ERRNO_FBIG
+      if (file.reader) chargeHost(fdSize(file))
+      prepareWrite(file, offset + bytes.length)
+      file.data.set(bytes, offset)
+      return shared.vfs.writeFile(file.path, file.data)
+    },
+    spawn(name, args, inherited) {
+      if (depth >= MAX_SPAWN_DEPTH || shared.spawnCount >= MAX_SPAWN_COUNT) return 6
+      if (!Object.hasOwn(shared.packages, name)) return ERRNO_NOENT
+      const child = shared.resolveProgram(shared.packages[name]!, name)
+      shared.spawnCount++
+      const result = runSingleWasmInstance(shared, child.mod, {
+        args, env: { ...child.defaults, ...invocation.env }, cwd: invocation.cwd,
+        stdin: new Uint8Array(0), inherited, output,
+      }, depth + 1)
+      syncFuelToWasm()
+      return result
+    },
+  })
 
   const wasi: Record<string, (...a: never[]) => unknown> = {
     args_sizes_get: (argcPtr: number, bufSizePtr: number) => {
@@ -1168,6 +1204,7 @@ function runSingleWasmInstance(
       return shared.vfs.writeFile(entry.path, entry.data)
     },
     fd_read: (fd: number, iovsPtr: number, iovsLen: number, nreadPtr: number) => {
+      if (table.handles.has(fd)) return ext.transfer(fd, iovsPtr, iovsLen, nreadPtr, false)
       const entry = fds.get(fd)
       if (entry === undefined || (entry.kind !== 'stdin' && entry.kind !== 'file' && entry.kind !== 'device')) return ERRNO_BADF
       const view = dv()
@@ -1202,6 +1239,7 @@ function runSingleWasmInstance(
       return rc
     },
     fd_write: (fd: number, iovsPtr: number, iovsLen: number, nwrittenPtr: number) => {
+      if (table.handles.has(fd)) return ext.transfer(fd, iovsPtr, iovsLen, nwrittenPtr, true)
       const entry = fds.get(fd)
       if (entry === undefined || !entry.writable) return ERRNO_BADF
       const view = dv()
@@ -1217,12 +1255,8 @@ function runSingleWasmInstance(
           return ERRNO_NOSPC
         }
         const chunk = mem.subarray(base, base + len)
-        if (entry.kind === 'stdout') {
-          if (stdoutTotal + chunk.byteLength <= MAX_STDIO_BYTES) stdoutChunks.push(chunk.slice())
-          stdoutTotal += chunk.byteLength
-        } else if (entry.kind === 'stderr') {
-          if (stderrTotal + chunk.byteLength <= MAX_STDIO_BYTES) stderrChunks.push(chunk.slice())
-          stderrTotal += chunk.byteLength
+        if (entry.kind === 'stdout' || entry.kind === 'stderr') {
+          output(entry.kind, chunk)
         } else if (entry.kind === 'file') {
           const pos = entry.append ? fdSize(entry) : entry.offset
           const end = pos + chunk.byteLength
@@ -1311,10 +1345,7 @@ function runSingleWasmInstance(
     },
     fd_close: (fd: number) => {
       chargeHost()
-      const entry = fds.get(fd)
-      if (entry === undefined) return ERRNO_BADF
-      if (fd > 3) fds.delete(fd)
-      return ERRNO_SUCCESS
+      return table.close(fd)
     },
     fd_sync: () => ERRNO_SUCCESS,
     fd_datasync: () => ERRNO_SUCCESS,
@@ -1323,6 +1354,8 @@ function runSingleWasmInstance(
       chargeHost(pathLen >>> 0)
       const full = resolveRel(dirFd, pathPtr, pathLen)
       if (full === null) return ERRNO_INVAL
+      const fd = table.openSlot(nextFd)
+      if (fd < 0) return 33
       const creat = (oflags & 1) !== 0
       const wantDir = (oflags & 2) !== 0
       const excl = (oflags & 4) !== 0
@@ -1339,7 +1372,7 @@ function runSingleWasmInstance(
       if (st === null) return ERRNO_NOENT
       if (wantDir && st.kind !== 'dir') return ERRNO_NOTDIR
       if (st.kind === 'dir') {
-        const fd = nextFd++
+        nextFd = fd + 1
         fds.set(fd, { kind: 'dir', path: full, writable: !st.readOnly, append: false, offset: 0, data: new Uint8Array(0) })
         dv().setUint32(outFdPtr >>> 0, fd, true)
         return ERRNO_SUCCESS
@@ -1350,7 +1383,7 @@ function runSingleWasmInstance(
           ? { kind: 'device', path: full, writable: true, append: false, offset: 0, data: new Uint8Array(0) }
           : fds.get(target)
         if (device === undefined) return ERRNO_BADF
-        const fd = nextFd++
+        nextFd = fd + 1
         fds.set(fd, device)
         dv().setUint32(outFdPtr >>> 0, fd, true)
         return ERRNO_SUCCESS
@@ -1362,7 +1395,7 @@ function runSingleWasmInstance(
         const rc = shared.vfs.writeFile(full, data)
         if (rc !== ERRNO_SUCCESS) return rc
       }
-      const fd = nextFd++
+      nextFd = fd + 1
       fds.set(fd, { kind: 'file', path: full, writable: !st.readOnly, append, offset: 0, data, ...(reader === undefined ? {} : { reader }) })
       dv().setUint32(outFdPtr >>> 0, fd, true)
       return ERRNO_SUCCESS
@@ -1626,6 +1659,7 @@ function runSingleWasmInstance(
   const imports: WebAssembly.Imports = {
     wasi_snapshot_preview1: protectImports(wasi),
     chronolog_proc: protectImports(chronologProc),
+    wasi_ext: protectImports(ext.imports),
   }
   // Hash the actual metered module, including the memory cap. Only give the
   // local engine a copy so it cannot modify the canonical audit's input.
@@ -1687,6 +1721,13 @@ export async function executeWasiProcV3(options: ExecuteWasiProcV3Options): Prom
   if (!isRecord(inputs)) {
     return { output: { rejected: 'wasi:invalid_input' }, reads: { entries: {}, dirs: {}, log: [], pure: false } }
   }
+  const effectivePackages: Record<string, string> = { ...(descriptor.packages ?? {}) }
+  if (isRecord(inputs.packages)) {
+    for (const [k, v] of Object.entries(inputs.packages)) {
+      if (PKG_NAME_RE.test(k) && typeof v === 'string' && CAS_REF_RE.test(v)) effectivePackages[k] = v
+    }
+  }
+
   if (isRecord(inputs.quantum)) {
     if (descriptor.exceptions === WASI_PROC_V3_EXCEPTIONS_V1) {
       return { output: { rejected: 'wasi:module_rejected' }, reads: { entries: {}, dirs: {}, log: [], pure: false } }
@@ -1695,6 +1736,14 @@ export async function executeWasiProcV3(options: ExecuteWasiProcV3Options): Prom
       cas,
       programRef: descriptor.program,
       descriptorMaxFuel: descriptor.maxFuel,
+      resolveChild(name) {
+        if (!Object.hasOwn(effectivePackages, name)) return undefined
+        const exec = resolveExecutableWasm(cas, effectivePackages[name]!, partition, (hash, parent) => {
+          throw new MissingDependencyError(hash, 'cas', parent)
+        }, name)
+        const mod = compileV3Module(exec.wasmHash, exec.bytes, descriptor.maxMemoryBytes, false)
+        return { module: mod.module ??= new WebAssembly.Module(mod.bytes.slice()), defaults: exec.toolEnv ?? {} }
+      },
       quantum: inputs.quantum,
       context,
       ...(typeof inputs.timeMs === 'number' ? { timeMs: inputs.timeMs } : {}),
@@ -1718,13 +1767,6 @@ export async function executeWasiProcV3(options: ExecuteWasiProcV3Options): Prom
   const maxFuel = typeof inputs.maxFuel === 'number' && Number.isSafeInteger(inputs.maxFuel) && inputs.maxFuel > 0
     ? Math.min(inputs.maxFuel, descriptor.maxFuel)
     : descriptor.maxFuel
-  const effectivePackages: Record<string, string> = { ...(descriptor.packages ?? {}) }
-  if (isRecord(inputs.packages)) {
-    for (const [k, v] of Object.entries(inputs.packages)) {
-      if (PKG_NAME_RE.test(k) && typeof v === 'string' && CAS_REF_RE.test(v)) effectivePackages[k] = v
-    }
-  }
-
   const programHash = parseCasRef(descriptor.program)
   const runCanonical = async (instantiate?: WasiProcV3Instantiate): Promise<{ readonly output: JsonValue; readonly reads: WasiProcV3Reads }> => {
     const queryCache = new Map<string, { readonly value?: JsonValue; readonly error?: string }>()
