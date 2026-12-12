@@ -1,13 +1,5 @@
-/**
- * Authority as sequenced, signed facts (REDESIGN.md §2, §5).
- *
- * Every change to who may do what is a signed fact in the log's `authority` domain. The sequencer
- * applies authority facts in arrival order; each one is checked against the authority state that
- * held just before it, so revocations and admissions are registers made final by the authority
- * clock. The registers below are exactly the base relations of the log's admission rules, and
- * `replayAuthority` rebuilds them from the settled facts, so anyone holding the authority domain
- * reaches the same `can` answers as the service that sequenced it.
- */
+import { verifyNotaryExportedView, type NotaryExportedViewSignature } from './log-notary-signatures.js'
+/** Authority changes are signed facts with notary receipts. Replay in receipt-time and fact-id order derives the registers used by admission. */
 import { bytesToHex, hexToBytes, sha256Sync, utf8 } from '@chronolog/canonical'
 import { signMLDSA65Sync, verifyMLDSA65Sync } from '@chronolog/crypto'
 import {
@@ -21,15 +13,8 @@ import {
   vString,
 } from '@chronolog/datalog'
 import type { AnalyzedProgram, DatalogTuple, DatalogValue, EvaluatorHooks, ReferenceResult } from '@chronolog/datalog'
-import {
-  computeStatementHash,
-  decodeKernelCbor,
-  encodeKernelCbor,
-  signFact,
-  verifySignedFact,
-  verifyStatementSignature,
-} from '@chronolog/kernel'
-import type { DomainSettlementStatement, FactPart, SignedFact } from '@chronolog/kernel'
+import { decodeKernelCbor, encodeKernelCbor, signFact, verifySignedFact } from '@chronolog/kernel'
+import type { FactPart, SignedFact } from '@chronolog/kernel'
 import { ProllyMemoryTree, prollyTreeRoot } from '@chronolog/prolly'
 
 export const AUTHORITY_DOMAIN = 'authority' as const
@@ -329,7 +314,7 @@ function credentialVerifies(genesis: Pick<AuthorityGenesis, 'logId' | 'trustedIs
 /**
  * Whether `fact`'s author may write a command to `topic` as a guest under `regs` (`guest_writes`),
  * at authority time `timeMs`: the account its credential names, `null` for anyone's write, or
- * `undefined` when it may not. Replicas decide this from the fact itself; the sequencer only checks first.
+ * `undefined` when it may not. Replicas decide this from the fact itself; the service only checks first.
  */
 export function guestStanding(
   genesis: Pick<AuthorityGenesis, 'logId' | 'trustedIssuers'>,
@@ -531,11 +516,9 @@ export type AuthorityAssertion =
       readonly alias: string
       readonly sourceLogId: string
       readonly viewName: string
-      /** The source log's genesis (`{ logId, sequencerPublicKeyHex, ... }`); required to declare. */
+      /** The source log's genesis (`{ logId, notaryPublicKeyHex, ... }`); required to declare. */
       readonly sourceGenesis?: SourceGenesis
-      readonly statement: DomainSettlementStatement
-      /** The source log's sequencer takeovers since the import's sequencer, oldest first. */
-      readonly takeovers?: readonly SequencerTakeover[]
+      readonly cut: NotaryExportedViewSignature
       /**
        * What changed in a `chronolog-delegation-view/v1` view since the cut the import holds (since
        * an empty view when it holds none, or is declared afresh): applied to the held grants they
@@ -1223,8 +1206,7 @@ function assertionToPart(a: AuthorityAssertion): FactPart {
           a.sourceLogId,
           a.viewName,
           a.sourceGenesis === undefined ? '' : bytesToHex(encodeKernelCbor(a.sourceGenesis)),
-          bytesToHex(encodeKernelCbor(a.statement)),
-          a.takeovers === undefined || a.takeovers.length === 0 ? '' : bytesToHex(encodeKernelCbor(a.takeovers)),
+          bytesToHex(encodeKernelCbor(a.cut)),
           ...(a.grants !== undefined ? [bytesToHex(encodeKernelCbor(changesToCbor(canonicalChanges(a.grants))))] : []),
         ],
       }
@@ -1443,14 +1425,12 @@ export function partToAssertion(part: FactPart): AuthorityAssertion | null {
       if (t.length !== 3 || !isStr(t[0]) || !isInt(t[1]) || !isStr(t[2])) return null
       return { relation: 'group_pseudonyms', group: t[0], epoch: t[1], pseudonyms: splitPseudonyms(t[2]) }
     case 'import':
-      if ((t.length !== 6 && t.length !== 7) || !isStr(t[0]) || !isStr(t[1]) || !isStr(t[2]) || typeof t[3] !== 'string' || !isStr(t[4]) || typeof t[5] !== 'string') return null
-      if (t.length === 7 && typeof t[6] !== 'string') return null
+      if ((t.length !== 5 && t.length !== 6) || !isStr(t[0]) || !isStr(t[1]) || !isStr(t[2]) || typeof t[3] !== 'string' || !isStr(t[4])) return null
+      if (t.length === 6 && typeof t[5] !== 'string') return null
       try {
-        const statement = decodeKernelCbor(hexToBytes(t[4])) as DomainSettlementStatement
+        const cut = decodeKernelCbor(hexToBytes(t[4])) as NotaryExportedViewSignature
         const sourceGenesis = t[3] === '' ? undefined : (decodeKernelCbor(hexToBytes(t[3])) as SourceGenesis)
-        const takeovers = t[5] === '' ? undefined : (decodeKernelCbor(hexToBytes(t[5])) as SequencerTakeover[])
-        if (takeovers !== undefined && !Array.isArray(takeovers)) return null
-        const grants = t.length === 7 ? changesFromCbor(decodeKernelCbor(hexToBytes(t[6] as string))) : undefined
+        const grants = t.length === 6 ? changesFromCbor(decodeKernelCbor(hexToBytes(t[5] as string))) : undefined
         if (grants === null) return null
         return {
           relation: 'import',
@@ -1458,8 +1438,7 @@ export function partToAssertion(part: FactPart): AuthorityAssertion | null {
           sourceLogId: t[1],
           viewName: t[2],
           ...(sourceGenesis !== undefined ? { sourceGenesis } : {}),
-          statement,
-          ...(takeovers !== undefined ? { takeovers } : {}),
+          cut,
           ...(grants !== undefined ? { grants } : {}),
         }
       } catch {
@@ -1679,7 +1658,7 @@ export interface GroupEpochRegister {
 /** The fields of a log genesis the authority reads; the whole record hashes to the log id. */
 export interface SourceGenesis {
   readonly logId: string
-  readonly sequencerPublicKeyHex: string
+  readonly notaryPublicKeyHex: string
   readonly [field: string]: unknown
 }
 
@@ -1700,13 +1679,8 @@ function concatGenesis(body: Uint8Array): Uint8Array {
 export interface ImportRegister {
   readonly sourceLogId: string
   readonly viewName: string
-  /** The source sequencer as of the latest cut, and its epoch (1 is the genesis sequencer). */
-  readonly sequencerHex: string
-  readonly sequencerEpoch: number
-  /** The source genesis's takeover clause, fixed when the import was declared. */
-  readonly takeoverClause?: SequencerTakeoverClause
-  readonly height: number
-  readonly statementHash: string
+  readonly notaryPublicKeyHex: string
+  readonly cutTimeMs: number
   readonly root: string
   /** A delegation view's grants that hold, by view key (imported with its `grants`): the cut's, less those lapsed. */
   readonly grants?: ReadonlyMap<string, DelegationGrant>
@@ -1714,13 +1688,12 @@ export interface ImportRegister {
   readonly cut?: ReadonlyMap<string, DelegationGrant>
   /** The earliest `expiresAtMs` of `grants` (none: no grant expires), so a fact that lapses none looks at none. */
   readonly nextExpiryMs?: number
-  /** The cut statement's source time, for a delegation's `maxStalenessMs` (with `grants`). */
-  readonly cutTimeMs?: number
+
   /**
-   * Changes `author` staged by `partial` imports of the cut `statementHash` (a removal is `null`).
+   * Changes `author` staged by `partial` imports of the signed export cut (a removal is `null`).
    * Another author's staging, or another cut's, replaces them: one relayer cannot spoil another's.
    */
-  readonly staged?: { readonly statementHash: string; readonly author: string; readonly changes: ReadonlyMap<string, DelegationGrant | null> }
+  readonly staged?: { readonly viewRoot: string; readonly author: string; readonly changes: ReadonlyMap<string, DelegationGrant | null> }
 }
 
 // ---------------------------------------------------------------------------
@@ -1739,7 +1712,7 @@ const isDelegableRole = (v: unknown): v is DelegableRole => isRole(v) && v !== '
  * canonical CBOR map `{ role, expiresAtMs? }`. `delegationViewEntries` builds them. A target imports
  * what changed since the cut it holds (`import` with `grants`, `delegationViewChanges`) and keeps
  * the view's prolly tree, so it recomputes the new root in O(changed) and its roles never rest on
- * anything but the source sequencer's signature.
+ * anything but the source notary's signature.
  */
 export const DELEGATION_VIEW_FORMAT = 'chronolog-delegation-view/v1' as const
 /** Entries one delegation view holds at most, and changes one import stages at most: a memory bound. */
@@ -2048,252 +2021,8 @@ function lapsedImports(regs: AuthorityRegistersRecord, nowMs: number): [string, 
   return out
 }
 
-/**
- * Check that `statement` is a cut of view `viewName` of `sourceLogId` signed by the sequencer of
- * its epoch in `chain` (`followTakeovers`); return the cut it names. Pure: the service and every
- * replica run it.
- */
-export function verifyImportCut(params: {
-  readonly sourceLogId: string
-  readonly viewName: string
-  readonly chain: SequencerChain
-  readonly statement: DomainSettlementStatement
-}):
-  | { readonly ok: true; readonly height: number; readonly statementHash: string; readonly root: string }
-  | { readonly ok: false; readonly reason: string } {
-  const st = params.statement
-  if (typeof st !== 'object' || st === null || !Array.isArray(st.signatures)) return { ok: false, reason: 'import cut is not a statement' }
-  if (st.log !== params.sourceLogId) return { ok: false, reason: 'import cut is not a statement of the source log' }
-  const view = st.links?.localViews?.[params.viewName]
-  if (view === undefined || view.height !== st.height) return { ok: false, reason: `import cut does not settle view ${params.viewName}` }
-  if (!statementInChain(params.chain, st)) return { ok: false, reason: 'import cut is not signed by the source sequencer of its epoch' }
-  return { ok: true, height: st.height, statementHash: computeStatementHash(st), root: view.viewRoot }
-}
-
-// ---------------------------------------------------------------------------
-// Sequencer takeover
-// ---------------------------------------------------------------------------
-
-/**
- * Who may hand a log to a new sequencer, named in its genesis (so the log id fixes it). A governed
- * takeover is signed by `governedThreshold` of `governedSigners`; a timed one by a standby that
- * takes over itself, at least `timedDelayMs` after the last statement it goes on from.
- */
-export interface SequencerTakeoverClause {
-  readonly governedSigners: readonly string[]
-  readonly governedThreshold: number
-  readonly timedStandbys?: readonly string[]
-  readonly timedDelayMs?: number
-}
-
-/**
- * One sequencer handing a log to the next: `statement` is the authority statement at
- * `anchor.height + 1`, one epoch on, with `takeover` metadata, naming the new sequencer's key
- * (`context.successorKey`, committed by `successor`), signed under the takeover clause. `anchor` is the outgoing sequencer's statement it
- * goes on from; the successor carries on with the anchor's authority state (`context.authorityRoot`)
- * and with each domain's tip (`context.domainTips`), so whatever the outgoing sequencer signs past
- * them is void.
- */
-export interface SequencerTakeover {
-  readonly anchor: DomainSettlementStatement
-  readonly statement: DomainSettlementStatement
-}
-
-/** Who sequenced each epoch of a log, after checking its takeovers (`followTakeovers`). */
-export interface SequencerChain {
-  readonly logId: string
-  /** The current epoch and its sequencer. */
-  readonly epoch: number
-  readonly sequencerHex: string
-  readonly sequencers: ReadonlyMap<number, string>
-  /** The last height each superseded epoch settled in each domain: its sequencer's later statements are void. */
-  readonly lastHeights: ReadonlyMap<number, ReadonlyMap<string, number>>
-  /** Hashes of the takeover statements themselves (signed under the clause, not by a sequencer). */
-  readonly takeoverHashes: ReadonlySet<string>
-}
-
-const HEX_KEY = /^[0-9a-f]+$/u
-
-/** The takeover clause of a genesis, checked; `null` if it names none, throws if malformed. */
-export function takeoverClauseOf(genesis: object): SequencerTakeoverClause | null {
-  const c = (genesis as { readonly takeover?: unknown }).takeover
-  if (c === undefined) return null
-  const bad = (why: string): never => {
-    throw new Error(`TAKEOVER_CLAUSE_INVALID: ${why}`)
-  }
-  if (typeof c !== 'object' || c === null) return bad('not a record')
-  const { governedSigners, governedThreshold, timedStandbys, timedDelayMs } = c as Record<string, unknown>
-  const keys = (v: unknown): readonly string[] =>
-    Array.isArray(v) && v.every(k => typeof k === 'string' && HEX_KEY.test(k)) && new Set(v).size === v.length
-      ? (v as string[])
-      : bad('signers must be distinct hex keys')
-  const signers = keys(governedSigners)
-  if (!Number.isSafeInteger(governedThreshold) || (governedThreshold as number) < 1 || (governedThreshold as number) > signers.length) {
-    bad('governedThreshold must be between 1 and the number of governed signers')
-  }
-  if (timedStandbys === undefined) {
-    if (timedDelayMs !== undefined) bad('timedDelayMs needs timedStandbys')
-    return { governedSigners: signers, governedThreshold: governedThreshold as number }
-  }
-  const standbys = keys(timedStandbys)
-  if (!Number.isSafeInteger(timedDelayMs) || (timedDelayMs as number) <= 0) bad('timed standbys need a positive timedDelayMs')
-  return { governedSigners: signers, governedThreshold: governedThreshold as number, timedStandbys: standbys, timedDelayMs: timedDelayMs as number }
-}
-
-function validSigners(st: DomainSettlementStatement): Set<string> {
-  const out = new Set<string>()
-  for (const sig of st.signatures) {
-    try {
-      if (verifyStatementSignature(st, sig)) out.add(bytesToHex(sig.signer))
-    } catch {
-      // a malformed signature counts for no one
-    }
-  }
-  return out
-}
-
-/**
- * Follow a log's takeovers from `from` (the genesis sequencer at epoch 1, or a sequencer an import
- * already follows). Each takeover must go on from a statement its outgoing sequencer signed, one
- * epoch on, with the same authority root, authorised by the clause. Pure: services, replicas and
- * thin clients run it alike.
- */
-export function followTakeovers(params: {
-  readonly logId: string
-  readonly clause: SequencerTakeoverClause | null
-  readonly from: { readonly epoch: number; readonly sequencerHex: string }
-  readonly takeovers: readonly SequencerTakeover[]
-  /** Optional wall-clock reference (ms) to reject future-dated timed takeovers. */
-  readonly nowMs?: number
-  readonly maxFutureSkewMs?: number
-}): { readonly ok: true; readonly chain: SequencerChain } | { readonly ok: false; readonly reason: string } {
-  const sequencers = new Map<number, string>([[params.from.epoch, params.from.sequencerHex]])
-  const lastHeights = new Map<number, ReadonlyMap<string, number>>()
-  const takeoverHashes = new Set<string>()
-  let epoch = params.from.epoch
-  let sequencerHex = params.from.sequencerHex
-  for (const [i, t] of params.takeovers.entries()) {
-    const fail = (why: string) => ({ ok: false as const, reason: `takeover ${i}: ${why}` })
-    const clause = params.clause
-    if (clause === null) return fail('the log names no takeover clause')
-    const { anchor, statement: st } = t ?? ({} as SequencerTakeover)
-    if (typeof anchor !== 'object' || anchor === null || typeof st !== 'object' || st === null) return fail('malformed')
-    if (anchor.log !== params.logId || st.log !== params.logId || anchor.domain !== 'authority' || st.domain !== 'authority') {
-      return fail('not authority statements of this log')
-    }
-    const anchorHash = computeStatementHash(anchor)
-    if (anchor.epoch !== epoch || (!validSigners(anchor).has(sequencerHex) && !takeoverHashes.has(anchorHash))) {
-      return fail('the anchor is not signed by the outgoing sequencer')
-    }
-    const meta = st.takeover
-    if (meta === undefined || meta.preTakeoverEpoch !== epoch || st.epoch !== epoch + 1) return fail('not a takeover from this epoch')
-    if (meta.anchorHeight !== anchor.height || st.height !== anchor.height + 1 || st.predecessor !== anchorHash) {
-      return fail('does not go on from its anchor')
-    }
-    if (st.context?.['authorityRoot'] !== anchor.context?.['authorityRoot']) return fail('changes the authority root')
-    const tips = domainTipsOf(st)
-    if (tips === null || tips.has(AUTHORITY_DOMAIN)) return fail('names no domain tips')
-    // `successor` commits to the new sequencer's key (`sequencerKeyHash`); the key is in the context
-    const successor = st.context?.['successorKey']
-    if (
-      typeof successor !== 'string' ||
-      successor.length % 2 !== 0 ||
-      !HEX_KEY.test(successor) ||
-      st.successor !== sequencerKeyHash(successor)
-    ) {
-      return fail('names no successor')
-    }
-    const signers = validSigners(st)
-    if (meta.kind === 'governed') {
-      const count = clause.governedSigners.filter(k => signers.has(k)).length
-      if (count < clause.governedThreshold) return fail('too few governed signers')
-    } else if (meta.kind === 'timed') {
-      if (clause.timedStandbys === undefined || !clause.timedStandbys.includes(successor) || !signers.has(successor)) {
-        return fail('a timed takeover is signed by the standby that takes over')
-      }
-      if (!Number.isFinite(st.time) || !Number.isFinite(anchor.time)) {
-        return fail('non-finite takeover timestamp')
-      }
-      if (params.nowMs !== undefined && st.time > params.nowMs + (params.maxFutureSkewMs ?? 60_000)) {
-        return fail('timed takeover timestamp exceeds current clock')
-      }
-      if (st.time - anchor.time < clause.timedDelayMs!) return fail('the timed delay has not passed since the anchor')
-      // The standby dates its own takeover: the delay must also have passed on the verifier's clock
-      if (params.nowMs === undefined) return fail('a timed takeover is checked against the verifier clock (nowMs)')
-      if (params.nowMs - anchor.time < clause.timedDelayMs!) return fail('the timed delay has not passed on the verifier clock')
-    } else {
-      return fail('unknown takeover kind')
-    }
-    lastHeights.set(epoch, new Map([...[...tips].map(([d, t]) => [d, t.height] as const), [AUTHORITY_DOMAIN, anchor.height] as const]))
-    takeoverHashes.add(computeStatementHash(st))
-    epoch += 1
-    sequencerHex = successor
-    sequencers.set(epoch, successor)
-  }
-  return { ok: true, chain: { logId: params.logId, epoch, sequencerHex, sequencers, lastHeights, takeoverHashes } }
-}
-
-/**
- * A public key's fingerprint: SHA-256 of the key's bytes, 64 lowercase hex. How the log names a key
- * compactly: a takeover's `successor`, a group policy's `principals`.
- */
 export function keyFingerprint(publicKeyHex: string): string {
   return bytesToHex(sha256Sync(hexToBytes(publicKeyHex)))
-}
-
-/** What a takeover statement's `successor` holds: the new sequencer's key fingerprint. */
-export function sequencerKeyHash(publicKeyHex: string): string {
-  return keyFingerprint(publicKeyHex)
-}
-
-/** The domain tips a takeover statement names (`context.domainTips`), or `null` if malformed. */
-export function domainTipsOf(statement: DomainSettlementStatement): ReadonlyMap<string, { readonly height: number; readonly statementHash: string }> | null {
-  const raw = statement.context?.['domainTips']
-  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return null
-  const out = new Map<string, { readonly height: number; readonly statementHash: string }>()
-  for (const [domain, tip] of Object.entries(raw as Record<string, unknown>)) {
-    const t = tip as { height?: unknown; statementHash?: unknown } | null
-    if (t === null || typeof t !== 'object' || !Number.isSafeInteger(t.height) || (t.height as number) < 0) return null
-    if (typeof t.statementHash !== 'string' || !/^[0-9a-f]{64}$/u.test(t.statementHash)) return null
-    out.set(domain, { height: t.height as number, statementHash: t.statementHash })
-  }
-  return out
-}
-
-/** The chain of a log from its genesis through `takeovers`; throws if a takeover does not hold. */
-export function sequencerChainOf(
-  genesis: { readonly logId: string; readonly sequencerPublicKeyHex: string },
-  takeovers: readonly SequencerTakeover[] = [],
-  /** `nowMs`: the verifier's clock; a timed takeover is refused without it, or before its delay passed on it. */
-  options?: { readonly nowMs?: number },
-): SequencerChain {
-  const res = followTakeovers({
-    logId: genesis.logId,
-    clause: takeoverClauseOf(genesis),
-    from: { epoch: 1, sequencerHex: genesis.sequencerPublicKeyHex },
-    takeovers,
-    ...(options?.nowMs !== undefined ? { nowMs: options.nowMs } : {}),
-  })
-  if (!res.ok) throw new Error(`TAKEOVER_INVALID: ${res.reason}`)
-  return res.chain
-}
-
-/**
- * Whether `statement` belongs to the log as `chain` knows it: a takeover in the chain, or signed by
- * the sequencer of its epoch at a height its epoch still held in that domain (a superseded
- * sequencer's later statements are void).
- */
-export function statementInChain(chain: SequencerChain, statement: DomainSettlementStatement): boolean {
-  if (statement.log !== chain.logId) return false
-  if (chain.takeoverHashes.has(computeStatementHash(statement))) return true
-  const sequencerHex = chain.sequencers.get(statement.epoch)
-  if (sequencerHex === undefined) return false
-  const held = chain.lastHeights.get(statement.epoch)
-  if (held !== undefined) {
-    const last = held.get(statement.domain)
-    if (last === undefined || statement.height > last) return false
-  }
-  return validSigners(statement).has(sequencerHex)
 }
 
 export interface BadNoticeRecord {
@@ -3056,6 +2785,7 @@ export function authorityEvaluationInput(
     facts: {
       config: [
         [sv('log_id'), sv(logId)],
+        // Shared compiled rule's name for a trusted service clock, not a page-log protocol mode.
         [sv('clock_mode'), sv('sequenced')],
         [sv('authority_time'), vInt(effectiveAuthTime)],
         [sv('max_attestation_skew'), vInt(genesis.maxAttestationSkewMs)],
@@ -3415,47 +3145,21 @@ export function applyAuthorityFact(
           // Who a delegation's source is decides who holds roles here: changing it is the delegation's (admin) business
           if (delegated && !relay) return reject('AUTHORITY_MALFORMED', `import ${a.alias} gives roles (delegate): remove its delegation before pointing it elsewhere`)
           if (delegated && a.grants === undefined) return reject('AUTHORITY_MALFORMED', `import ${a.alias} gives roles (delegate): it advances only with its grants`)
-          // The sequencer comes from a genesis that hashes to the source log id, never from a claim,
-          // and moves on only through takeovers its clause authorises.
-          let from: { readonly epoch: number; readonly sequencerHex: string }
-          let clause: SequencerTakeoverClause | null
-          if (relay) {
-            from = { epoch: declared.sequencerEpoch, sequencerHex: declared.sequencerHex }
-            clause = declared.takeoverClause ?? null
-          } else {
-            const g = a.sourceGenesis
-            if (g === undefined) return reject('AUTHORITY_MALFORMED', 'declaring an import needs the source genesis')
-            if (g.logId !== a.sourceLogId || genesisLogId(g) !== a.sourceLogId || typeof g.sequencerPublicKeyHex !== 'string') {
-              return reject('AUTHORITY_MALFORMED', 'the import genesis is not the source log genesis')
-            }
-            from = { epoch: 1, sequencerHex: g.sequencerPublicKeyHex }
-            try {
-              clause = takeoverClauseOf(g)
-            } catch (err) {
-              return reject('AUTHORITY_MALFORMED', String(err))
-            }
+          const source = a.sourceGenesis
+          if (!relay && (!source || source.logId !== a.sourceLogId || genesisLogId(source) !== a.sourceLogId)) {
+            return reject('AUTHORITY_MALFORMED', 'the import genesis is not the source log genesis')
           }
-          // A caller may pass the source's whole chain: takeovers the import already follows are skipped
-          const pending = (a.takeovers ?? []).filter(t => typeof t?.statement?.epoch !== 'number' || t.statement.epoch > from.epoch)
-          const followed = followTakeovers({ logId: a.sourceLogId, clause, from, takeovers: pending, nowMs })
-          if (!followed.ok) return reject('AUTHORITY_MALFORMED', followed.reason)
-          const cut = verifyImportCut({ sourceLogId: a.sourceLogId, viewName: a.viewName, chain: followed.chain, statement: a.statement })
-          if (!cut.ok) return reject('AUTHORITY_MALFORMED', cut.reason)
-          if (relay && cut.height < declared.height) {
-            return reject('AUTHORITY_MALFORMED', `import ${a.alias} is already at height ${declared.height}`)
-          }
+          const notaryPublicKeyHex = relay ? declared.notaryPublicKeyHex : source!.notaryPublicKeyHex
+          const cut = a.cut
+          if (!verifyNotaryExportedView(cut, notaryPublicKeyHex) || cut.logId !== a.sourceLogId || cut.viewName !== a.viewName) return reject('AUTHORITY_MALFORMED', 'invalid exported view signature')
+          if (relay && (cut.cutTimeMs < declared.cutTimeMs || (cut.cutTimeMs === declared.cutTimeMs && cut.viewRoot !== declared.root))) return reject('AUTHORITY_MALFORMED', 'stale or conflicting exported view')
           if (!has(relay ? 'read' : 'bind')) {
             return reject('AUTHORITY_UNAUTHORIZED', relay ? 'relaying an import cut needs read' : 'declaring an import needs bind')
           }
           const register: ImportRegister = {
             sourceLogId: a.sourceLogId,
             viewName: a.viewName,
-            sequencerHex: followed.chain.sequencerHex,
-            sequencerEpoch: followed.chain.epoch,
-            ...(clause !== null ? { takeoverClause: clause } : {}),
-            height: cut.height,
-            statementHash: cut.statementHash,
-            root: cut.root,
+            notaryPublicKeyHex, cutTimeMs: cut.cutTimeMs, root: cut.viewRoot,
           }
           if (a.grants === undefined) {
             next.imports.set(a.alias, register)
@@ -3469,22 +3173,22 @@ export function applyAuthorityFact(
           }
           // Changes this author staged for this same cut come first; any other staging is dropped
           const held = relay ? declared : undefined
-          const own = held?.staged !== undefined && held.staged.statementHash === cut.statementHash && held.staged.author === author
+          const own = held?.staged !== undefined && held.staged.viewRoot === cut.viewRoot && held.staged.author === author
           const staged = new Map(own ? held.staged.changes : [])
           for (const g of changes.set) staged.set(delegationGrantKey(g), g)
           for (const key of changes.removed) staged.set(key, null)
           if (staged.size > MAX_DELEGATION_GRANTS) return reject('AUTHORITY_MALFORMED', `an import stages at most ${MAX_DELEGATION_GRANTS} changes`)
           if (changes.partial === true) {
             // Nothing holds until the cut is complete: the import keeps the cut it has (a new one holds none yet)
-            next.imports.set(a.alias, { ...(held ?? register), staged: { statementHash: cut.statementHash, author, changes: staged } })
+            next.imports.set(a.alias, { ...(held ?? register), staged: { viewRoot: cut.viewRoot, author, changes: staged } })
             break
           }
-          // The held cut and the changes must give the root the source sequencer signed
-          const grants = applyViewChanges(a.viewName, held?.cut ?? held?.grants ?? NO_GRANTS, staged, cut.root)
+          // The held cut and the changes must give the root the source notary signed
+          const grants = applyViewChanges(a.viewName, held?.cut ?? held?.grants ?? NO_GRANTS, staged, cut.viewRoot)
           if (grants === null) return reject('AUTHORITY_MALFORMED', `the changes of import ${a.alias} do not give the delegation view the cut commits to`)
           if (grants.size > MAX_DELEGATION_GRANTS) return reject('AUTHORITY_MALFORMED', `a delegation view holds at most ${MAX_DELEGATION_GRANTS} entries`)
           const expiry = nextExpiry(grants.values())
-          next.imports.set(a.alias, { ...register, grants, cutTimeMs: a.statement.time, ...(expiry !== undefined ? { nextExpiryMs: expiry } : {}) })
+          next.imports.set(a.alias, { ...register, grants, ...(expiry !== undefined ? { nextExpiryMs: expiry } : {}) })
           break
         }
         case 'delegate': {
@@ -3598,7 +3302,6 @@ export function applyAuthorityFact(
           // for approval) spends nothing again
           if (!inv.redeemers.includes(author) || next.revoked.has(author)) {
             if (nowMs > inv.expiresAtMs) return reject('AUTHORITY_INVITE_EXPIRED', 'the invite expired')
-            if (inv.uses >= inv.maxUses) return reject('AUTHORITY_INVITE_EXHAUSTED', 'the invite has no uses left')
             if (next.revoked.has(author)) return reject('AUTHORITY_UNAUTHORIZED', 'this device was removed; an admin re-admits it')
             let valid: boolean
             try {
@@ -3607,6 +3310,7 @@ export function applyAuthorityFact(
               valid = false
             }
             if (!valid) return reject('AUTHORITY_INVITE_INVALID', 'the invite signature does not cover this device and log')
+            if (inv.uses >= inv.maxUses) return reject('AUTHORITY_INVITE_EXHAUSTED', 'the invite has no uses left')
             next.invites.set(a.inviteId, { ...inv, uses: inv.uses + 1, redeemers: [...inv.redeemers, author] })
           }
           // A bound invite's role follows once the rules accept its join (below)
@@ -4014,8 +3718,6 @@ export type HostRequestAction =
   | 'deliver_notices'
   | 'publish_export'
   | 'delete_log'
-  | 'export_log'
-  | 'adopt_log'
   | 'restore_log'
   | 'put_content'
   | 'signal'

@@ -7,7 +7,7 @@ import {
   decryptFactFromGroup,
 } from './log-session-identity.js'
 import type { DomainSpec, StoredLogEntry, NoticeSubscription, ProcessedNoticeReport } from './log-session-types.js'
-import { entryFactId } from './log-session-history-chain.js'
+import { entryFactId } from './log-notary.js'
 import { reportBadNotice, confirmBadNotice } from './log-session-authority-commands.js'
 import { errorMessage } from './log-session-wire-limits.js'
 import type { LogSession } from './log-session.js'
@@ -82,7 +82,7 @@ export async function pollAndVerifyNotices(session: LogSessionNoticesAccess, opt
   let epochRotationsHandled = 0
   const acceptedNotices: Array<{ factHash: string; viewHash: string; matchedTags: readonly string[] }> = []
   const flaggedBadNotices: Array<{ factHash: string; senderHex: string; viewHash: string }> = []
-  const layer1Positions: number[] = []
+  const layer1ReceiptTimes: number[] = []
   const failedNotices: Array<{ id: string | null; reason: string }> = []
   const processed: string[] = []
 
@@ -108,7 +108,7 @@ export async function pollAndVerifyNotices(session: LogSessionNoticesAccess, opt
               epochRotationsHandled += 1
             }
           } else {
-            layer1Positions.push(notice.position)
+            layer1ReceiptTimes.push(notice.receivedAtMs)
           }
           return
         }
@@ -200,7 +200,7 @@ export async function pollAndVerifyNotices(session: LogSessionNoticesAccess, opt
     epochRotationsHandled,
     acceptedNotices,
     flaggedBadNotices,
-    layer1Positions,
+    layer1ReceiptTimes,
     failedNotices,
   }
 }

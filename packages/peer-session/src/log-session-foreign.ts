@@ -1,36 +1,12 @@
+import { verifyNotaryExportedView, validReceiptedEntry, type NotaryReceipt } from './log-notary.js'
+import type { ForeignImportCut } from './log-session-types.js'
 import { bytesToHex, equalBytes } from '@chronolog/canonical'
-import { extractClaimAssertions } from '@chronolog/derivations'
-import {
-  computeFactId,
-  computeStatementHash,
-  verifySignedFact,
-  type ForeignImportCutRef,
-  type DomainSettlementStatement,
-  type SignedFact,
-} from '@chronolog/kernel'
+import { computeFactId, verifySignedFact, type SignedFact } from '@chronolog/kernel'
 import { verifyProllyProof } from '@chronolog/prolly'
-import {
-  verifyImportCut,
-  sequencerChainOf,
-  delegationViewEntries,
-  type DelegationGrant,
-  type DelegationViewChanges,
-  type SequencerChain,
-  type SequencerTakeover,
-  type SourceGenesis,
-  type HostRequestAction,
-  type SignedHostRequest,
-} from './datalog-authority.js'
+import { delegationViewEntries, type DelegationGrant, type DelegationViewChanges, type SourceGenesis, type HostRequestAction, type SignedHostRequest } from './datalog-authority.js'
 import { readDelegationImport } from './delegation-import.js'
-import { familyRootOf, targetMatchesLog, computeGenesisLogId } from './log-session-genesis.js'
-import type {
-  DomainSpec,
-  DomainLogGenesis,
-  StoredLogEntry,
-  PublishedExportView,
-  ForeignExportSubscription,
-  ForeignImportActivationResult,
-} from './log-session-types.js'
+import { familyRootOf, computeGenesisLogId } from './log-session-genesis.js'
+import type { DomainSpec, DomainLogGenesis, PublishedExportView, ForeignExportSubscription, ForeignImportActivationResult } from './log-session-types.js'
 import { DEFAULT_DELEGATION_VIEW, isGrantList } from './log-session-wire-limits.js'
 import type { LogCheckpointBase } from './log-session-checkpoint-format.js'
 import type { LogServiceApi } from './log-service-runtime.js'
@@ -41,9 +17,8 @@ export interface LogSessionForeignAccess {
   request<B>(action: HostRequestAction, logId: string, body: B): SignedHostRequest<B>
   readonly foreignSubscriptions: Map<string, ForeignExportSubscription>
   readonly host: LogSession['host']
-  readonly now: () => number
   readonly verifiedForeignLookups: Map<string, boolean>
-  readonly latestForeignCut: Map<string, ForeignImportCutRef>
+  readonly latestForeignCut: Map<string, ForeignImportCut>
   readonly authority: LogSession['authority']
   readonly logId: LogSession['logId']
   readonly identity: LogSession['identity']
@@ -52,8 +27,6 @@ export interface LogSessionForeignAccess {
   readonly submitAuthority: LogSession['submitAuthority']
   readonly checkpointBases: Map<string, LogCheckpointBase>
   readonly familyFacts: LogSession['familyFacts']
-  settlingStatements(domain: string, entries: readonly StoredLogEntry[], statements: readonly DomainSettlementStatement[], takeovers: readonly SequencerTakeover[]): Promise<Map<number, DomainSettlementStatement>>
-  readonly genesis: DomainLogGenesis | null
   logGenesis(): Promise<DomainLogGenesis>
   readonly knownFacts: Map<string, Map<string, SignedFact>>
   readonly syncWithHost: LogSession['syncWithHost']
@@ -115,7 +88,7 @@ export async function processForeignExportPush(session: LogSessionForeignAccess,
   const group = `export:${sub.viewName}`
   const wakeups = (await sub.sourceHost.deliverNotices(session.request('deliver_notices', sub.sourceLogId, { consume: false })))
     .filter(n => n.layer === 1 && n.group === group && n.logId === sub.sourceLogId)
-  const latestPos = wakeups.length > 0 ? Math.max(...wakeups.map(n => n.position)) : undefined
+  const latestPos = wakeups.length > 0 ? Math.max(...wakeups.map(n => n.receivedAtMs)) : undefined
 
   const bundle = await sub.sourceHost.proveExportedViewLookup(
     sub.sourceLogId,
@@ -124,31 +97,9 @@ export async function processForeignExportPush(session: LogSessionForeignAccess,
     latestPos,
   )
 
-  const parsedClaims = extractClaimAssertions(bundle.claim)
-  if (parsedClaims.length === 0) {
-    throw new Error('FOREIGN_IMPORT_CLAIM_SIGNATURE_INVALID')
-  }
-  if (sub.trustedClaimers && !sub.trustedClaimers.has(parsedClaims[0]!.signerHex)) {
-    throw new Error('FOREIGN_IMPORT_UNTRUSTED_CLAIMER')
-  }
-  // The cut must be one the source's sequencer of its epoch signed (following any takeovers from
-  // the genesis sequencer); the proof is then checked against its root
-  let chain: SequencerChain
-  try {
-    chain = sequencerChainOf(sub.sourceGenesis, bundle.takeovers ?? [], { nowMs: session.now() })
-  } catch (err) {
-    throw new Error(`FOREIGN_IMPORT_CUT_INVALID:${String(err)}`, { cause: err })
-  }
-  const cut = verifyImportCut({
-    sourceLogId: sub.sourceLogId,
-    viewName: sub.viewName,
-    chain,
-    statement: bundle.statement,
-  })
-  if (!cut.ok) throw new Error(`FOREIGN_IMPORT_CUT_INVALID:${cut.reason}`)
-  if (cut.root !== bundle.viewRoot || cut.height !== bundle.height || cut.statementHash !== bundle.statementHash) {
-    throw new Error('FOREIGN_IMPORT_CUT_MISMATCH')
-  }
+  if (sub.trustedClaimers && !sub.trustedClaimers.has(sub.sourceGenesis.notaryPublicKeyHex)) throw new Error('FOREIGN_IMPORT_UNTRUSTED_CLAIMER')
+  const {cut} = bundle
+  if (!verifyNotaryExportedView(cut,sub.sourceGenesis.notaryPublicKeyHex) || cut.logId !== sub.sourceLogId || cut.domain !== sub.sourceDomain || cut.viewName !== sub.viewName || cut.cutTimeMs !== bundle.cutTimeMs || cut.viewRoot !== bundle.viewRoot) throw new Error('FOREIGN_IMPORT_CUT_INVALID')
   const verified = verifyProllyProof(bundle.viewRoot, bundle.proof, {
     expectedKey: lookupKey,
     expectedDomain: `export:${sub.viewName}`,
@@ -162,41 +113,38 @@ export async function processForeignExportPush(session: LogSessionForeignAccess,
     (options?.expectedValue === undefined || equalBytes(bundle.proof.value, options.expectedValue))
 
   const keyHex = bytesToHex(lookupKey)
-  session.verifiedForeignLookups.set(`${localAlias}@${bundle.height}:${keyHex}`, keyIncluded)
+  session.verifiedForeignLookups.set(`${localAlias}@${bundle.cutTimeMs}:${keyHex}`, keyIncluded)
   session.latestForeignCut.set(localAlias, {
-    height: bundle.height,
-    statementHash: bundle.statementHash,
+    cutTimeMs: bundle.cutTimeMs,
     root: bundle.viewRoot,
   })
 
   // An import a delegation gives roles through moves only with what changed in its grants
   const held = session.authority?.latest().registers.imports.get(localAlias)
   const facts = held?.grants !== undefined
-    ? (await readDelegationImport(sub.sourceHost, { sourceLogId: sub.sourceLogId, viewName: sub.viewName, atHeight: bundle.height, held })).facts
+    ? (await readDelegationImport(sub.sourceHost, { sourceLogId: sub.sourceLogId, viewName: sub.viewName, cutTimeMs: bundle.cutTimeMs, held })).facts
     : [undefined]
-  let targetStmt: DomainSettlementStatement | undefined
+  let receipt: NotaryReceipt | undefined
   for (const grants of facts) {
-    targetStmt = await activateForeignImport(session.host, session.logId, {
+    receipt = await activateForeignImport(session.host, session.logId, {
       activator: session.identity,
       alias: localAlias,
       sourceLogId: sub.sourceLogId,
       viewName: sub.viewName,
       sourceGenesis: sub.sourceGenesis,
-      statement: bundle.statement,
-      takeovers: bundle.takeovers ?? [],
+      cut: bundle.cut,
       ...(grants !== undefined ? { grants } : {}),
     })
   }
-  const acked = wakeups.flatMap(n => (n.id !== undefined && n.position <= bundle.height ? [n.id] : []))
+  const acked = wakeups.flatMap(n => (n.id !== undefined && n.receivedAtMs <= bundle.cutTimeMs ? [n.id] : []))
   if (acked.length > 0) await sub.sourceHost.ackNotices(session.request('deliver_notices', sub.sourceLogId, { ids: acked }))
 
   return {
     localAlias,
-    sourceHeight: bundle.height,
+    sourceCutTimeMs: bundle.cutTimeMs,
     sourceViewRoot: bundle.viewRoot,
     keyIncluded,
-    targetAuthorityHeight: targetStmt!.height,
-    targetStatementHash: computeStatementHash(targetStmt!),
+    targetAuthorityTimeMs: receipt!.receivedAtMs,
   }
 }
 
@@ -222,7 +170,7 @@ export async function publishDelegationView(session: LogSessionForeignAccess,
 
 /**
  * Import view `viewName` of `sourceLogId` (served by `sourceHost`) under `alias`, or move a declared
- * import to the source's latest cut (or `atHeight`). A new alias is declared (needs `bind`, the
+ * import to the source's latest cut (or `cutTimeMs`). A new alias is declared (needs `bind`, the
  * source genesis checked against its id); a declared one is relayed (needs `read`). A delegation
  * view brings what changed in its grants since the cut held (`readDelegationImport`, in as many
  * facts as that takes), so a delegation (`delegate`) can give roles from it.
@@ -232,8 +180,8 @@ export async function importExportedView(session: LogSessionForeignAccess, param
   readonly alias: string
   readonly sourceLogId?: string
   readonly viewName?: string
-  readonly atHeight?: number
-}): Promise<{ readonly height: number; readonly statementHash: string; readonly grants: number | null }> {
+  readonly cutTimeMs?: number
+}): Promise<{ readonly cutTimeMs: number; readonly viewRoot: string; readonly grants: number | null }> {
   if (!session.host) throw new Error('SESSION_NO_HOST')
   const registers = session.authority?.latest().registers
   const declared = registers?.imports.get(params.alias)
@@ -245,14 +193,14 @@ export async function importExportedView(session: LogSessionForeignAccess, param
   try {
     delegation = await readDelegationImport(params.sourceHost, {
       sourceLogId, viewName,
-      ...(params.atHeight !== undefined ? { atHeight: params.atHeight } : {}),
+      ...(params.cutTimeMs !== undefined ? { cutTimeMs: params.cutTimeMs } : {}),
       ...(relay ? { held: declared } : {}),
     })
   } catch (err) {
     // Not a delegation view: imported as an ordinary one, unless a delegation gives roles through it
     if (registers?.delegations.has(params.alias) === true || !/DELEGATION_VIEW_INVALID|AUTHORITY_MALFORMED/u.test(String(err))) throw err
   }
-  const cut = delegation?.cut ?? (await params.sourceHost.readExportedView(sourceLogId, viewName, { ...(params.atHeight !== undefined ? { atHeight: params.atHeight } : {}), limit: 1 }))
+  const cut = delegation?.cut ?? (await params.sourceHost.readExportedView(sourceLogId, viewName, { ...(params.cutTimeMs !== undefined ? { cutTimeMs: params.cutTimeMs } : {}), limit: 1 }))
   let sourceGenesis: DomainLogGenesis | undefined
   if (!relay) {
     sourceGenesis = await params.sourceHost.genesisOf(sourceLogId)
@@ -266,68 +214,57 @@ export async function importExportedView(session: LogSessionForeignAccess, param
       sourceLogId,
       viewName,
       ...(sourceGenesis !== undefined && i === 0 ? { sourceGenesis: sourceGenesis as unknown as SourceGenesis } : {}),
-      statement: cut.statement,
-      ...(cut.takeovers.length > 0 ? { takeovers: cut.takeovers } : {}),
+      cut: cut.cut,
       ...(grants !== undefined ? { grants } : {}),
     }])
     if (!res.ok) throw Object.assign(new Error(`${res.code}: ${res.reason}`), { code: res.code })
   }
   const grants = delegation === null ? null : session.authority?.latest().registers.imports.get(params.alias)?.grants?.size ?? null
-  return { height: cut.height, statementHash: cut.statementHash, grants }
+  return { cutTimeMs: cut.cutTimeMs, viewRoot: cut.viewRoot, grants }
 }
 
 /** Query whether `lookupKey` was verified included at a specific committed foreign cut! */
 export function isForeignKeyIncludedAtCut(session: LogSessionForeignAccess,
   localAlias: string,
-  foreignImports: Readonly<Record<string, ForeignImportCutRef>> | undefined,
+  foreignImports: Readonly<Record<string, ForeignImportCut>> | undefined,
   lookupKey: Uint8Array,
 ): boolean {
   const cut = foreignImports?.[localAlias]
   if (!cut) return false
-  return session.verifiedForeignLookups.get(`${localAlias}@${cut.height}:${bytesToHex(lookupKey)}`) === true
+  return session.verifiedForeignLookups.get(`${localAlias}@${cut.cutTimeMs}:${bytesToHex(lookupKey)}`) === true
 }
 
 /**
  * `familyFacts`, reaching before the domain's checkpoint when the session started from one: the
  * settled facts the checkpoint stands in for are fetched from the service (a page at a time),
- * each in a statement the sequencer signed that commits to it, each fact's signature checked. They
+ * each with its own signed notary receipt, each fact's signature checked. They
  * are returned, not folded or kept. After the checkpoint, the local history answers.
  */
 export async function fetchFamilyFacts(session: LogSessionForeignAccess,
   domain: string,
-  { after, limit = 100 }: { readonly after?: { readonly height: number; readonly position: number }; readonly limit?: number } = {},
-): Promise<readonly { readonly height: number; readonly position: number; readonly factId: string; readonly fact: SignedFact }[]> {
+  { after, limit = 100 }: { readonly after?: { readonly receivedAtMs: number; readonly factId: string }; readonly limit?: number } = {},
+): Promise<readonly { readonly receivedAtMs: number; readonly factId: string; readonly fact: SignedFact }[]> {
   const base = session.checkpointBases.get(domain)
-  const from = after?.position ?? 0
-  if (base === undefined || from >= base.position || !session.host) return session.familyFacts(domain, { ...(after !== undefined ? { after } : {}), limit })
+  if (!base || !session.host || (after && after.receivedAtMs > base.throughMs)) return session.familyFacts(domain, { ...(after ? {after} : {}), limit })
+  const genesis = await session.logGenesis()
   const spec = session.domainSpecs.get(domain)
-  if (spec?.label !== 'public') throw new Error(`FAMILY_IMPORT_PRIVATE_DOMAIN:${domain}`)
-  const out: { height: number; position: number; factId: string; fact: SignedFact }[] = []
-  let cursor = from
-  while (out.length < limit && cursor < base.position) {
-    const pulled = await session.withHostClock(() => session.host!.pullAfter(session.logId, domain, cursor))
-    const settling = await session.settlingStatements(domain, pulled.entries, pulled.statements, pulled.takeovers)
-    let reached = cursor
-    for (const e of [...pulled.entries].sort((a, b) => a.position - b.position)) {
-      if (e.position <= reached) continue
-      // In order, each in a statement that verified; anything else ends the page (never skipped)
-      if (e.position !== reached + 1 || !settling.has(e.statementHeight)) break
-      reached = e.position
-      if (e.position > base.position) break
-      const fact = e.publicFact
-      if (fact === undefined || !targetMatchesLog(fact.target, session.genesis ?? { logId: session.logId }) || !verifySignedFact(fact)) continue
-      if (fact.target.kind !== 'family') continue
-      out.push({ height: e.statementHeight, position: e.position, factId: e.factId, fact })
-      if (out.length >= limit) break
+  if (!spec || spec.label !== 'public') throw new Error('FAMILY_IMPORT_PRIVATE_DOMAIN')
+  const out: { receivedAtMs: number; factId: string; fact: SignedFact }[] = []
+  let afterMs = after?.receivedAtMs ?? 0, afterFactId = after?.factId
+  while (out.length < limit) {
+    const page = await session.host.pullAfter(session.logId,domain,afterMs,{...(afterFactId ? {afterFactId} : {})})
+    for (const e of page.entries) {
+      if (!validReceiptedEntry(genesis,spec,e)) throw new Error('FAMILY_HISTORY_INVALID')
+      if (e.receipt.receivedAtMs > base.throughMs) break
+      if (e.publicFact?.target.kind === 'family') out.push({receivedAtMs:e.receipt.receivedAtMs,factId:e.factId,fact:e.publicFact})
+      if (out.length >= limit) return out
     }
-    if (reached === cursor) throw new Error(`FAMILY_HISTORY_UNAVAILABLE:${domain}@${cursor}`)
-    cursor = reached
+    const last = page.entries.at(-1)?.receipt
+    if (!page.more || !last || last.receivedAtMs > base.throughMs) break
+    if (last.receivedAtMs < afterMs || (last.receivedAtMs === afterMs && last.factId <= (afterFactId ?? ''))) throw new Error('NOTARY_PAGE_STALLED')
+    afterMs = last.receivedAtMs; afterFactId = last.factId
   }
-  if (out.length < limit) {
-    const last = out[out.length - 1]
-    const rest = session.familyFacts(domain, { after: last !== undefined ? { height: last.height, position: last.position } : { height: base.height, position: base.position }, limit: limit - out.length })
-    out.push(...rest)
-  }
+  out.push(...session.familyFacts(domain,{after:{receivedAtMs:base.throughMs,factId:'f'.repeat(64)},limit:limit-out.length}))
   return out
 }
 

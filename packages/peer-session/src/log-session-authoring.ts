@@ -1,3 +1,4 @@
+import type { ForeignImportCut } from './log-session-types.js'
 import type { DomainFoldEngine } from '@chronolog/kernel'
 import {
   computeFactId,
@@ -15,7 +16,6 @@ import {
   type EncryptedFactEnvelope,
   type FactAssumption,
   type FactTarget,
-  type ForeignImportCutRef,
   type SignedFact,
   type FoldInterruption,
   type FactPart,
@@ -57,11 +57,11 @@ export interface LogSessionAuthoringAccess {
   ingestClaims(fact: SignedFact, timeMs?: number): void
   readonly deferredAttestFacts: Set<string>
   readonly engines: Map<string, DomainFoldEngine>
-  readonly latestForeignCut: Map<string, ForeignImportCutRef>
-  syncBindings(engine: DomainFoldEngine, domain: string, height: number): Promise<void>
+  readonly latestForeignCut: Map<string, ForeignImportCut>
+  syncBindings(engine: DomainFoldEngine, domain: string, cutTimeMs: number): Promise<void>
   readonly interrupted: Map<string, FoldInterruption>
   fold(engine: DomainFoldEngine, params: ApplyBatchParams, tried?: Set<string>, fetchMissing?: (hashes: readonly string[]) => Promise<number>): Promise<ApplyBatchResult>
-  makeAuthorityOracle(foreignImports?: Readonly<Record<string, ForeignImportCutRef>>): AuthorityOracle
+  makeAuthorityOracle(foreignImports?: Readonly<Record<string, ForeignImportCut>>): AuthorityOracle
   setInterruption(domain: string, err: FoldInterruptedError | null): void
   readonly liveFold: Map<string, Omit<FoldedCut, 'engine'>>
   readonly activeNotificationView: NotificationViewSpec | null

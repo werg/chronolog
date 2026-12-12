@@ -19,20 +19,8 @@ export const MAX_EXPORTED_VIEW_READ = 4096
 /** Bytes of keys and values one `readExportedView` page holds at most (beyond its first entry). */
 export const EXPORTED_VIEW_PAGE_BYTES = 1024 * 1024
 
-/** Statements one restore page carries at most. */
-export const RESTORE_PAGE_STATEMENTS = 1024
-
-/** Entries one restore page carries at most (a page also stays within `LOG_BATCH_BYTES` plus a statement). */
+/** Maximum entries per restore request. */
 export const RESTORE_PAGE_ENTRIES = 1024
-
-/** How long a handover export keeps a log frozen after its latest page. */
-export const HANDOVER_FREEZE_MS = 10 * 60_000
-
-/** The longest one handover keeps a log frozen, however many pages it reads: writes resume then. */
-export const HANDOVER_MAX_FREEZE_MS = 60 * 60_000
-
-/** Record bytes in one export page and node bytes in one CAS batch: well within one request body. */
-export const HANDOVER_PAGE_BYTES = 1024 * 1024
 
 /** The ingress rate window when a log names none. */
 export const DEFAULT_INGRESS_WINDOW_MS = 60_000
@@ -49,10 +37,7 @@ export const PULL_PAGE_ENTRIES = 1024
 /** Entries per domain a boot carries at most; the session pulls the rest page by page. */
 export const BOOT_DELTA_ENTRIES = 256
 
-/** Statements settling no entry (exports, link-lag authority heights) a page carries for its chain at most. */
-export const PAGE_CHAIN_STATEMENTS = 256
-
-/** Facts one `submitEntries` call sequences at most, under one statement. */
+/** Maximum facts to notarize in one submit request. */
 export const SUBMIT_BATCH_ENTRIES = 256
 
 /**

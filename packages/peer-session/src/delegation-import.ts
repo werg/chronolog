@@ -39,33 +39,33 @@ export function chunkDelegationChanges(changes: DelegationViewChanges, maxBytes 
 }
 
 /**
- * The cut of delegation view `viewName` (the latest, or `atHeight`) and the changes, in facts,
+ * The cut of delegation view `viewName` (the latest, or `cutTimeMs`) and the changes, in facts,
  * that take import `held` to it (`held` undefined: from an empty view, as a new declaration).
  * Reads only what changed when the source still serves the held cut, else the whole cut (compared
  * with the held grants here). Throws when the view is not a delegation view.
  */
 export async function readDelegationImport(
   source: Pick<LogServiceApi, 'readExportedView'>,
-  params: { readonly sourceLogId: string; readonly viewName: string; readonly atHeight?: number; readonly held?: ImportRegister },
+  params: { readonly sourceLogId: string; readonly viewName: string; readonly cutTimeMs?: number; readonly held?: ImportRegister },
 ): Promise<{ readonly cut: ExportedViewPage; readonly facts: readonly DelegationViewChanges[] }> {
   const base = params.held?.cut ?? params.held?.grants
   const read = async (since: number | undefined): Promise<{ cut: ExportedViewPage; entries: ExportedViewPage['entries'][number][] }> => {
     const entries: ExportedViewPage['entries'][number][] = []
     let page = await source.readExportedView(params.sourceLogId, params.viewName, {
-      ...(params.atHeight !== undefined ? { atHeight: params.atHeight } : {}),
+      ...(params.cutTimeMs !== undefined ? { cutTimeMs: params.cutTimeMs } : {}),
       ...(since !== undefined ? { since } : {}),
     })
     const cut = page
     for (;;) {
       entries.push(...page.entries)
       if (page.next === null) return { cut, entries }
-      page = await source.readExportedView(params.sourceLogId, params.viewName, { atHeight: cut.height, after: page.next, ...(since !== undefined ? { since } : {}) })
+      page = await source.readExportedView(params.sourceLogId, params.viewName, { cutTimeMs: cut.cutTimeMs, after: page.next, ...(since !== undefined ? { since } : {}) })
     }
   }
   if (base !== undefined && params.held !== undefined) {
     let changed: Awaited<ReturnType<typeof read>> | null = null
     try {
-      changed = await read(params.held.height)
+      changed = await read(params.held.cutTimeMs)
     } catch (err) {
       // The source no longer serves the held cut: read the whole one below
       if (!/EXPORT_VIEW_HEIGHT_NOT_FOUND/u.test(String(err))) throw err

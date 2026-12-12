@@ -1,12 +1,13 @@
 import { computeCasHash, DEFAULT_CAS_MAX_CHUNK_BYTES, encodeCasNode, MemoryBytesStore, type BytesStore } from '@chronolog/records'
 import { decodeKernelCbor, signFact, type DomainProgram } from '@chronolog/kernel'
 import { describe, expect, it, vi } from 'vitest'
-import { createAuthorityFact } from './datalog-authority.js'
 import { LogApplicationSession } from './log-application.js'
+import { encodeRecord, LogStoreKeys } from './log-session-storage.js'
 import {
   LogSession,
   admitPrincipal,
   createLog,
+  createBootAuthProof,
   createLogIdentity,
   createPseudonym,
   generateEpochKey,
@@ -24,6 +25,7 @@ import {
   decodeLogWire,
   encodeLogWire,
   openLogServiceHost,
+  publishCheckpointClaim,
   signHostRequest,
   type LogServiceHost,
 } from './log-service.js'
@@ -50,10 +52,10 @@ describe('hosted log service', () => {
     expect(back.n).toBe(-3.5)
   })
 
-  it('caches only found public statements by GET and keeps signed statements on POST', async () => {
+  it('serves receipt pages by GET and keeps signed pulls on POST', async () => {
     const host = openLogServiceHost({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity()
-    const { logId } = await createLog(host, { creator: owner })
+    const { logId } = await createLog(host, { watermarkLagMs: 0, creator: owner })
     const handler = createLogServiceHandler(host)
     const base = 'https://service.test/log'
     const requests: Request[] = []
@@ -62,18 +64,12 @@ describe('hosted log service', () => {
       requests.push(request)
       return (await handler(request))!
     } })
-    const get = async (args: unknown[]) => (await handler(new Request(`${base}/getStatement?a=${encodeURIComponent(encodeLogWire(args))}`)))!
-    const found = await get([logId, 'authority', 0])
-    expect(found.headers.get('cache-control')).toBe('public, max-age=31536000, immutable')
-    const expected = await host.getStatement(logId, 'authority', 0)
-    expect(decodeLogWire(await found.text())).toEqual({ result: expected })
-    const missing = await get([logId, 'authority', 999])
-    expect(missing.headers.get('cache-control')).toBe('no-store')
-    expect(decodeLogWire(await missing.text())).toEqual({ result: null })
-    expect((await get([logId, 'authority', 0, { reader: {} }])).status).toBe(400)
+    const get = async (args: unknown[]) => (await handler(new Request(`${base}/pullAfter?a=${encodeURIComponent(encodeLogWire(args))}`)))!
+    expect((await get([logId,'authority',0])).headers.get('cache-control')).toBe('no-store')
+    expect((await get([logId,'authority',0,{reader:{}}])).status).toBe(400)
     const reader = signHostRequest({ action: 'pull', logId, signer: owner, issuedAtMs: Date.now(), body: { domain: 'authority' } })
-    expect(await client.getStatement(logId, 'authority', 0)).toEqual(expected)
-    expect(await client.getStatement(logId, 'authority', 0, { reader })).toEqual(expected)
+    expect((await client.pullAfter(logId,'authority',0)).entries).toEqual([])
+    expect((await client.pullAfter(logId,'authority',0,{reader})).entries).toEqual([])
     expect(requests.map(r => r.method)).toEqual(['GET', 'POST'])
   })
 
@@ -166,7 +162,7 @@ describe('hosted log service', () => {
     const service = openLogServiceHost({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const { client } = overHttp(service)
     const owner = createLogIdentity({ accountId: 'artifact-owner' })
-    const { logId } = await createLog(client, { creator: owner, domains: [
+    const { logId } = await createLog(client, { watermarkLagMs: 0, creator: owner, domains: [
       { domain: 'd', label: 'public', isDefaultDomain: true, topics: ['t'], order: 'arrival' },
     ] })
     const node = (data: Uint8Array) => ({ hash: computeCasHash(data), encoded: encodeCasNode(data, []), partition: 'public' as const })
@@ -209,7 +205,7 @@ describe('hosted log service', () => {
       { domain: 'feed', label: 'public', isDefaultDomain: true, topics: ['feed'], order: 'arrival' as const },
       { domain: 'team', label: group, isDefaultDomain: true, topics: ['notes'], order: 'arrival' as const },
     ]
-    const genesis = await createLog(client, {
+    const genesis = await createLog(client, { watermarkLagMs: 0,
       creator: owner,
       domains,
       initialGroups: [groupEpoch(group, key, 1, [ownerPseudonym.publicKey, memberPseudonym.publicKey])],
@@ -251,9 +247,7 @@ describe('hosted log service', () => {
     // Restart: a new host on the same store reads what the last one committed, signatures and all
     const second = openLogServiceHost({ identity, store })
     const after = await second.boot({ logId: genesis.logId })
-    expect(after.authorityRoot).toBe(before.authorityRoot)
-    expect(after.domainStatements).toEqual(before.domainStatements)
-    expect(after.authorityClaim).toEqual(before.authorityClaim)
+    expect(after.deltaEntries).toEqual(before.deltaEntries)
     const feed = async (h: LogServiceHost) => (await h.service.pullAfter(genesis.logId, 'feed', 0)).entries.map(e => e.factId)
     expect(await feed(second)).toEqual(await feed(first))
 
@@ -273,7 +267,7 @@ describe('hosted log service', () => {
       const identity = createLogIdentity()
       const owner = createLogIdentity()
       const writer = openLogServiceHost({ identity, store })
-      const genesis = await createLog(writer, {
+      const genesis = await createLog(writer, { watermarkLagMs: 0,
         creator: owner,
         domains: [{ domain: 'feed', label: 'public', isDefaultDomain: true, topics: ['feed'], order: 'arrival' }],
       })
@@ -284,6 +278,7 @@ describe('hosted log service', () => {
       for (let i = 0; i < history; i++) await session.authorCommand({ domain: 'feed', topic: 'feed', command: 'add', input: { i }, authorTimeMs: Date.now() })
       await session.syncWithHost()
       // Reads of the domain's Negentropy index (a B+tree) grow with its height, the rest not at all
+      const tip = (await writer.pullAfter(genesis.logId,'feed',session.watermarkOf('feed')!.lastReceivedAtMs)).entries.at(-1)!
       let reads = 0
       let indexReads = 0
       const count = (key: string) => (key.includes('/n/') ? indexReads++ : reads++)
@@ -293,8 +288,8 @@ describe('hosted log service', () => {
         put: (key, value) => store.put(key, value),
         putMany: entries => store.putMany(entries),
         deleteMany: keys => store.deleteMany(keys),
-        async *iteratePrefix(prefix: string) {
-          for await (const e of store.iteratePrefix(prefix)) {
+        async *iteratePrefix(prefix, options) {
+          for await (const e of store.iteratePrefix(prefix, options)) {
             count(e.key)
             yield e
           }
@@ -315,7 +310,7 @@ describe('hosted log service', () => {
         owner.signingSeed,
       )
       expect((await reopened.submitEntry(genesis.logId, { domain: 'feed', publicFact })).ok).toBe(true)
-      expect((await reopened.pullAfter(genesis.logId, 'feed', history)).entries).toHaveLength(1)
+      expect((await reopened.pullAfter(genesis.logId, 'feed', tip.receipt.receivedAtMs, {afterFactId:tip.factId})).entries).toHaveLength(1)
       return { records: reads, index: indexReads }
     }
     const short = await coldStart(3)
@@ -335,14 +330,130 @@ describe('hosted log service', () => {
       recipientPublicKeyHex: owner.publicKeyHex, recipientWrapPublicKey: owner.wrapPublicKey,
     })
     await expect(
-      createLog(host, { creator: owner, initialGroups: [groupEpoch(group, generateEpochKey())], initialLockboxes: [stray] }),
+      createLog(host, { watermarkLagMs: 0, creator: owner, initialGroups: [groupEpoch(group, generateEpochKey())], initialLockboxes: [stray] }),
     ).rejects.toThrow(/LOCKBOX/u)
     const keys: string[] = []
     for await (const e of store.iteratePrefix('log/')) keys.push(e.key)
     expect(keys).toEqual([])
     // The service is still usable
-    const genesis = await createLog(host, { creator: owner })
+    const genesis = await createLog(host, { watermarkLagMs: 0, creator: owner })
     expect((await host.genesisOf(genesis.logId)).logId).toBe(genesis.logId)
+  })
+
+  it('routes CAS and content markers off SQLite and signed reads never touch SQLite nonces', async () => {
+    const db = new DatabaseSync(':memory:')
+    db.exec(LOG_STORAGE_SCHEMA_SQL)
+    const keys: string[] = [], sweepRows: number[] = []
+    let writes = 0
+    const store = createSqlLogStorage({
+      all(sql, params) {
+        keys.push(String(params[0]))
+        const rows = db.prepare(sql).all(...params)
+        if (params[0] === 'nonce-expiry/') sweepRows.push(rows.length)
+        return rows
+      },
+      run(sql, params) { writes++; keys.push(String(params[0])); db.prepare(sql).run(...params) },
+    })
+    const blobs = new MemoryBytesStore()
+    const casStore = { get: blobs.get.bind(blobs), put: blobs.put.bind(blobs), delete: blobs.delete.bind(blobs) }
+    const host = openLogServiceHost({ identity: createLogIdentity(), store, casStore })
+    const owner = createLogIdentity()
+    try {
+      const { logId } = await createLog(host, { watermarkLagMs: 0, creator: owner })
+      const bytes = new Uint8Array([42]), hash = computeCasHash(bytes)
+      const signed = { logId, signer: owner, issuedAtMs: Date.now() }
+      const put = () => signHostRequest({ ...signed, action: 'put_content', body: { nodes: [{ hash, encoded: encodeCasNode(bytes), partition: 'public' as const }], roots: [hash] } })
+      await host.putContent(put())
+      await host.putContent(put())
+      expect(sweepRows).toEqual([0, 0])
+      expect(await host.service.hasCasNode(hash)).toBe(true)
+      expect((await host.getContent(logId, [hash])).nodes).toHaveLength(1)
+      expect(await blobs.keys(`log/${logId}/c/`)).toEqual([`log/${logId}/c/${hash}`])
+      const publicFact = signFact({ v: 1, author: owner.publicKey, authorTime: signed.issuedAtMs, target: { kind: 'log', logId }, label: 'public',
+        parts: [{ kind: 'command', topic: 'app', command: 'add', input: { ref: `cas:sha256-${hash}` } }], content: [hash] }, owner.signingSeed)
+      expect((await host.submitEntry(logId, { domain: 'public', publicFact })).ok).toBe(true)
+      expect(await blobs.keys(`log/${logId}/cc/`)).toEqual([`log/${logId}/cc/${hash}`])
+      await publishCheckpointClaim(host, logId, { domain: 'public', throughMs: signed.issuedAtMs, authorityThroughMs:signed.issuedAtMs, stateRoot: hash, signer: owner, bundle: { refs: [hash], roots: [hash] } })
+      const readStart = keys.length
+      writes = 0
+      await host.boot({ logId, authProof: createBootAuthProof(owner, logId, 'boot', signed.issuedAtMs) })
+      const signPull = () => signHostRequest({ ...signed, action: 'pull', body: { domain: 'authority' } })
+      const reader = signPull()
+      await host.pullAfter(logId, 'authority', 0, { reader })
+      await expect(host.pullAfter(logId, 'authority', 0, { reader })).rejects.toThrow('REQUEST_REPLAYED')
+      await host.pullAfter(logId, 'authority', 0, { reader: signPull() })
+      await host.reconcileUnsequenced(logId, 'authority', { v: 1, ranges: [] }, { reader: signPull() })
+      await host.getEntriesByFactIds(logId, 'authority', [], { reader: signPull() })
+      const box = { group: 'team', epoch: 1, recipientHex: owner.publicKeyHex }
+      await host.fetchLockbox(logId, box.group, box.epoch, box.recipientHex, { reader: signHostRequest({ ...signed, action: 'fetch_lockbox', body: box }) })
+      await host.lockboxPresence(logId, signHostRequest({ ...signed, action: 'lockbox_presence', body: { epochs: [] } }))
+      await host.listLockboxes(logId, signHostRequest({ ...signed, action: 'list_lockboxes', body: { recipientHex: owner.publicKeyHex } }))
+      expect(writes).toBe(0)
+      expect(keys.slice(readStart).filter(k => k.startsWith('nonce'))).toEqual([])
+      expect(await host.service.sweepUnretainedRoots()).toMatchObject({ sweptNodes: 0 })
+      await host.deleteLog(signHostRequest({ ...signed, action: 'delete_log', body: {} }))
+      expect(keys.filter(k => k.startsWith('cas/') || /\/cc?\//u.test(k))).toEqual([])
+    } finally { db.close() }
+  })
+
+  it('rolls back external content grants when the metadata commit fails', async () => {
+    const store = new MemoryBytesStore(), casStore = new MemoryBytesStore(), owner = createLogIdentity()
+    const host = openLogServiceHost({ identity: createLogIdentity(), store, casStore })
+    const { logId } = await createLog(host, { watermarkLagMs: 0, creator: owner })
+    const node = (byte: number) => {
+      const bytes = Uint8Array.of(byte)
+      return { hash: computeCasHash(bytes), encoded: encodeCasNode(bytes), partition: 'public' as const }
+    }
+    const keep = node(1), fresh = node(2)
+    const put = (nodes: typeof keep[]) => signHostRequest({ action: 'put_content', logId, signer: owner, issuedAtMs: Date.now(), body: { nodes, roots: nodes.map(n => n.hash) } })
+    await host.putContent(put([keep]))
+    vi.spyOn(store, 'putMany').mockRejectedValueOnce(new Error('metadata unavailable'))
+    const retry = put([keep, fresh])
+    await expect(host.putContent(retry)).rejects.toThrow('metadata unavailable')
+    expect(await host.getContent(logId, [keep.hash, fresh.hash])).toMatchObject({ nodes: [keep], absent: [fresh.hash] })
+    await host.putContent(retry)
+    expect((await host.getContent(logId, [fresh.hash])).absent).toEqual([])
+    await host.deleteLog(signHostRequest({ action: 'delete_log', logId, signer: owner, issuedAtMs: Date.now(), body: {} }))
+    expect(await casStore.keys(`log/${logId}/`)).toEqual([])
+    expect(await casStore.keys('cas/pub/')).toEqual([])
+  })
+
+  it('sweeps at most 64 expired SQL nonce rows without discarding renewed nonces', async () => {
+    const db = new DatabaseSync(':memory:')
+    db.exec(LOG_STORAGE_SCHEMA_SQL)
+    const sweepRows: number[] = []
+    const store = createSqlLogStorage({
+      all(sql, params) {
+        const rows = db.prepare(sql).all(...params)
+        if (params[0] === 'nonce-expiry/') sweepRows.push(rows.length)
+        return rows
+      },
+      run(sql, params) { db.prepare(sql).run(...params) },
+    })
+    const owner = createLogIdentity(), identity = createLogIdentity()
+    const now = Date.now()
+    const open = () => openLogServiceHost({ store, identity, now: () => now })
+    const host = open()
+    try {
+      const { logId } = await createLog(host, { watermarkLagMs: 0, creator: owner })
+      const renewed = signHostRequest({ action: 'put_content', logId, signer: owner, issuedAtMs: now, body: { nodes: [], roots: [] } })
+      // Its previous, already-expired use lies beyond the first GC page.
+      const key = `request:${logId}:${owner.publicKeyHex}:${renewed.nonce}`
+      await store.put(LogStoreKeys.nonce(key), encodeRecord(now - 1))
+      await store.put(LogStoreKeys.nonceExpiry(now - 1, key), encodeRecord(1))
+      for (let i = 0; i < 80; i++) await store.put(LogStoreKeys.nonceExpiry(1, `test${i}`), encodeRecord(1))
+      await host.putContent(renewed)
+      await expect(open().putContent(renewed)).rejects.toThrow('REQUEST_REPLAYED')
+      expect(sweepRows).toEqual([64, 16])
+    } finally { db.close() }
+  })
+
+  it.each(['17', 'Thu, 01 Jan 2026 00:00:17 GMT'])('exposes HTTP 429 Retry-After %s even for a non-JSON response', async header => {
+    const now = vi.spyOn(Date, 'now').mockReturnValue(Date.parse('Thu, 01 Jan 2026 00:00:00 GMT'))
+    try {
+      const client = connectLogService('http://service.test', { fetch: async () => new Response('busy', { status: 429, headers: { 'Retry-After': header } }) })
+      await expect(client.info()).rejects.toMatchObject({ status: 429, retryAfterMs: 17_000 })
+    } finally { now.mockRestore() }
   })
 
   it('keeps its store in SQLite, committing each call in one transaction, and reopens from it', async () => {
@@ -370,7 +481,7 @@ describe('hosted log service', () => {
     const identity = createLogIdentity()
     const first = openLogServiceHost({ identity, now: fixedNow, store: createSqlLogStorage(runner) })
     const owner = createLogIdentity()
-    const genesis = await createLog(first, { creator: owner })
+    const genesis = await createLog(first, { watermarkLagMs: 0, creator: owner })
     await admitPrincipal(first, genesis.logId, { admitter: owner, principalHex: createLogIdentity().publicKeyHex, role: 'writer' })
     expect(transactions).toBeGreaterThanOrEqual(2)
     const reopened = openLogServiceHost({ identity, now: fixedNow, store: createSqlLogStorage(runner) })
@@ -413,7 +524,7 @@ describe('hosted log service', () => {
   it('requires reader auth for reconcileUnsequenced on private domains and preserves cursor on publishExportedView', async () => {
     const host = openLogServiceHost({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity()
-    const genesis = await createLog(host, {
+    const genesis = await createLog(host, { watermarkLagMs: 0,
       creator: owner,
       domains: [
         { domain: 'pub', label: 'public', isDefaultDomain: true, topics: ['app'], order: 'authored' },
@@ -436,8 +547,8 @@ describe('hosted log service', () => {
         signer: owner,
       }),
     )
-    expect(view.statement.from).toBe(0)
-    expect(view.statement.to).toBe(0)
+    expect(view.cut).toMatchObject({cutTimeMs:view.cutTimeMs,viewRoot:view.viewRoot,logId:genesis.logId})
+    expect((await host.pullAfter(genesis.logId,'pub',0)).entries).toEqual([])
   })
 
   it('fails a call the service never answers with LOG_SERVICE_TIMEOUT, so the next sync can retry', async () => {
@@ -451,7 +562,7 @@ describe('hosted log service', () => {
     const host = openLogServiceHost({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity()
     const guest = createLogIdentity()
-    const { logId } = await createLog(host, {
+    const { logId } = await createLog(host, { watermarkLagMs: 0,
       creator: owner,
       initialAuthority: [{ relation: 'guest_writes', guestWrites: { who: 'anyone', topics: ['app'] } }],
     })
@@ -472,14 +583,14 @@ describe('hosted log service', () => {
     { who: 'signed-in', privateDefault: false, suspended: false },
     { who: 'anyone', privateDefault: true, suspended: false },
     { who: 'anyone', privateDefault: false, suspended: true },
-  ] as const)('denies signal send, poll and watch: guests=$who, private default=$privateDefault, suspended=$suspended', async ({ who, privateDefault, suspended }) => {
+  ] as const)('restricts sending but permits watching a public default domain: guests=$who, private default=$privateDefault, suspended=$suspended', async ({ who, privateDefault, suspended }) => {
     const host = openLogServiceHost({
       identity: createLogIdentity(), store: new MemoryBytesStore(),
       suspendedAccount: (_logId, account) => suspended && account === 'owner',
     })
     const owner = createLogIdentity({ accountId: 'owner' })
     const signer = suspended ? owner : createLogIdentity()
-    const { logId } = await createLog(host, {
+    const { logId } = await createLog(host, { watermarkLagMs: 0,
       creator: owner,
       initialAuthority: [{ relation: 'guest_writes', guestWrites: who === null ? null : { who, topics: null } }],
       ...(privateDefault ? { domains: [
@@ -491,6 +602,12 @@ describe('hosted log service', () => {
     await expect(host.sendSignal(signHostRequest({
       action: 'signal', logId, signer, issuedAtMs: Date.now(), body: { topic: 'presence', payload: 'here' },
     }))).rejects.toThrow('SIGNAL_UNAUTHORIZED')
+    if (!privateDefault && !suspended) {
+      await expect(host.pollSignals(poll())).resolves.toMatchObject({ signals: [] })
+      await expect(host.service.authorizeSignalWatch(poll())).resolves.toMatchObject({ signerHex: signer.publicKeyHex })
+      expect(await host.service.canReadLog(logId, signer.publicKeyHex)).toBe(true)
+      return
+    }
     await expect(host.pollSignals(poll())).rejects.toThrow('SIGNAL_UNAUTHORIZED')
     await expect(host.service.authorizeSignalWatch(poll())).rejects.toThrow('SIGNAL_UNAUTHORIZED')
     expect(await host.service.canReadLog(logId, signer.publicKeyHex)).toBe(false)
@@ -500,7 +617,8 @@ describe('hosted log service', () => {
     const host = openLogServiceHost({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity()
     const guest = createLogIdentity()
-    const genesis = await createLog(host, { creator: owner })
+    const group = 'a'.repeat(64), key = generateEpochKey()
+    const genesis = await createLog(host, { watermarkLagMs: 0, creator: owner, initialGroups: [groupEpoch(group, key)], domains: [{ domain: 'private', label: group, isDefaultDomain: true, topics: ['app'], order: 'arrival' }] })
     const { logId } = genesis
     const attempts: string[] = []
     const watchSignals: LogServiceApi['watchSignals'] = async (request, onSignals, signal) => {
@@ -516,6 +634,9 @@ describe('hosted log service', () => {
         return host.pollSignals(request)
       },
     }
+    const sender = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+    sender.session.setGroupKey(group, 1, key)
+    await sender.sync()
     const app = await LogApplicationSession.open({ genesis, identity: guest, host: client, store: new MemoryBytesStore(), syncIntervalMs: 0 })
     await app.sync()
     vi.useFakeTimers()
@@ -528,24 +649,16 @@ describe('hosted log service', () => {
       expect(attempts).toEqual([mode])
       await vi.advanceTimersByTimeAsync(20_000) // One retry at 10s; the next isn't due until 30s.
       expect(attempts).toEqual([mode, mode])
-      if (mode === 'watch') {
-        await admitPrincipal(host, logId, { admitter: owner, principalHex: guest.publicKeyHex, role: 'reader' })
-      } else {
-        const result = await host.submitAuthorityFact(logId, createAuthorityFact({
-          author: owner, logId, authorTimeMs: Date.now(), assertions: [{ relation: 'guest_writes', guestWrites: { who: 'anyone', topics: null } }],
-        }))
-        expect(result.ok).toBe(true)
-      }
-      await host.sendSignal(signHostRequest({
-        action: 'signal', logId, signer: owner, issuedAtMs: Date.now(),
-        body: { topic: 'presence', payload: { v: 1, clear: { payload: 'hello', to: null } } },
-      }))
+      await admitPrincipal(host, logId, { admitter: owner, principalHex: guest.publicKeyHex, role: 'reader' })
+      app.session.setGroupKey(group, 1, key)
+      await sender.signals.send('presence', 'hello')
       await app.sync()
       await vi.advanceTimersByTimeAsync(0)
       expect(attempts[2]).toBe(mode)
       await expect(next).resolves.toMatchObject({ value: { topic: 'presence', payload: 'hello' } })
     } finally {
       await app.close()
+      await sender.close()
       await stream.return?.()
       vi.useRealTimers()
     }
@@ -553,7 +666,7 @@ describe('hosted log service', () => {
 
   it('retries a transient watch failure promptly, then polls if the socket closes before the first batch', async () => {
     const host = openLogServiceHost({ identity: createLogIdentity(), store: new MemoryBytesStore() })
-    const genesis = await createLog(host, { creator: createLogIdentity() })
+    const genesis = await createLog(host, { watermarkLagMs: 0, creator: createLogIdentity() })
     const attempts: string[] = []
     const client: LogServiceApi = {
       ...host,
@@ -590,7 +703,7 @@ describe('hosted log service', () => {
     const group = 'e'.repeat(64)
     const key = generateEpochKey()
     const pseudonym = createPseudonym()
-    const genesis = await createLog(host, {
+    const genesis = await createLog(host, { watermarkLagMs: 0,
       creator: owner,
       domains: [
         { domain: 'feed', label: 'public', isDefaultDomain: true, topics: ['feed'], order: 'arrival' as const },

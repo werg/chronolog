@@ -627,7 +627,7 @@ async function benchHistoricalSnapshots50() {
 
 async function benchBootCatchupAndNegentropy() {
   // 5a. End-to-end 1-RTT boot & catch-up on LogService + LogSession
-  //     (200 real ML-DSA-65-signed entries, checkpoint at height 100 -> 100 delta entries in RTT #1)
+  //     (200 real ML-DSA-65-signed entries, checkpoint after 100 receipts -> 100 delta entries in RTT #1)
   const host = new LogService()
   const alice = createLogIdentity({ accountId: 'acct:alice' })
   const bob = createLogIdentity({ accountId: 'acct:bob' })
@@ -644,7 +644,7 @@ async function benchBootCatchupAndNegentropy() {
   }
 
   const genesis = await createLog(host, {
-    creator: alice,
+    watermarkLagMs: 0, creator: alice,
     admissionPreset: 'attestedAdmission',
     domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['counter'], order: 'authored' }],
     initialGroups: [groupEpoch(groupId, epoch1Key)],
@@ -679,10 +679,9 @@ async function benchBootCatchupAndNegentropy() {
     initialBindings: [{ domain: 'app', topic: 'counter', programHash: counterProg.hash, initialState: 0 }],
   })
 
-  // 100 commands, a checkpoint at the height that settles them, then 100 more after it. A
-  // statement settles a whole pushed batch, so the checkpoint height is read from the entries.
+  // Checkpoint the first 100 receipts, then write another 100 beyond that cut.
   const REAL_ENTRIES = 200
-  const CP_HEIGHT = 100
+  const CHECKPOINT_COUNT = 100
   const author = async (from: number, to: number) => {
     for (let i = from; i < to; i++) {
       await aliceS.authorCommand({
@@ -695,15 +694,15 @@ async function benchBootCatchupAndNegentropy() {
     }
     return (await aliceS.syncWithHost()).pushedCount
   }
-  const firstPushed = await author(0, CP_HEIGHT)
+  const firstPushed = await author(0, CHECKPOINT_COUNT)
   const settled = await host.pullAfter(genesis.logId, 'app', 0)
-  const cpStatementHeight = Math.max(...settled.entries.map(e => e.statementHeight))
-  const cpRoot = await host.cas.put(utf8(`cp-${CP_HEIGHT}`), [], 'public')
-  await publishCheckpointClaim(host, genesis.logId, { domain: 'app', height: cpStatementHeight, stateRoot: cpRoot, signer: alice })
-  const pushed = firstPushed + (await author(CP_HEIGHT, REAL_ENTRIES))
+  const throughMs = Math.max(...settled.entries.map(e => e.receipt.receivedAtMs))
+  const cpRoot = await host.cas.put(utf8(`cp-${CHECKPOINT_COUNT}`), [], 'public')
+  await publishCheckpointClaim(host, genesis.logId, { domain: 'app', throughMs, authorityThroughMs: throughMs, stateRoot: cpRoot, signer: alice })
+  const pushed = firstPushed + (await author(CHECKPOINT_COUNT, REAL_ENTRIES))
   assert(pushed === REAL_ENTRIES, `expected ${REAL_ENTRIES} pushed, got ${pushed}`)
 
-  // Benchmark 1-RTT boot (returning authenticated principal: auth proof + Prolly principal proof + lockbox + 100 delta entries)
+  // Benchmark 1-RTT boot (returning authenticated principal: authenticated boot + lockbox + 100 delta entries)
   const bobBootS = new LogSession({
     logId: genesis.logId,
     identity: bob,
@@ -719,15 +718,15 @@ async function benchBootCatchupAndNegentropy() {
     trustedClaimers: new Set([alice.publicKeyHex]),
   })
   const oneRttBootMs = performance.now() - tBoot0
-  assert(bootRes.principalProofVerified, '1-RTT principalProof verification failed')
+  assert(bootRes.response.principalHex === bob.publicKeyHex, '1-RTT authentication failed')
   assert(bootRes.unwrappedLockboxCount === 1, '1-RTT lockbox unwrap failed')
-  assert(bootRes.response.deltaEntries['app']?.length === REAL_ENTRIES - CP_HEIGHT, '1-RTT delta count mismatch')
+  assert(bootRes.response.deltaEntries['app']?.length === REAL_ENTRIES - CHECKPOINT_COUNT, '1-RTT delta count mismatch')
   // A checkpoint claim is a candidate, not verified state: boot folds nothing past it, and the first
   // sync replays the original facts (CRDT_CONTRACT section 4), converging on the same state
   await bobBootS.syncWithHost()
   assert(bobBootS.getEngine('app').getTopicState('counter') === REAL_ENTRIES, '1-RTT converged state mismatch')
 
-  // Benchmark full sequenced pullAfter catch-up (200 entries)
+  // Benchmark full receipted pullAfter catch-up (200 entries)
   const bobCatchupS = new LogSession({
     logId: genesis.logId,
     identity: bob,

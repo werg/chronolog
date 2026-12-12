@@ -120,7 +120,7 @@ describe('delegation (Layer 3)', () => {
       const relay = (k: number, declare: boolean): AuthorityAssertion => ({
         relation: 'import', alias: 'home', sourceLogId: homeGenesis.logId, viewName: 'delegation',
         ...(declare ? { sourceGenesis: homeGenesis as unknown as SourceGenesis } : {}),
-        statement: cuts[k]!.view.statement,
+        cut: cuts[k]!.view.cut,
         // What changed since the cut the page holds (everything, the first time)
         grants: delegationViewChanges(declare ? null : regs.imports.get('home')?.cut ?? regs.imports.get('home')?.grants ?? null, grantMap(cuts[k]!.grants)),
       })

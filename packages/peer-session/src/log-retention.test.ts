@@ -19,9 +19,9 @@ const DAY = 86_400_000
 async function counterPage(clock: { ms: number }) {
   const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now: () => clock.ms })
   const owner = createLogIdentity()
-  const genesis = await createLog(service, {
+  const genesis = await createLog(service, { watermarkLagMs: 0,
     creator: owner,
-    domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['count'], order: 'authored' }],
+    domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['count'], order: 'arrival' }],
   })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
   const setup = new LogSession({ logId: genesis.logId, identity: owner, host: service, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() }, now: () => clock.ms })
@@ -40,10 +40,7 @@ async function writeMany(app: LogApplicationSession, n: number): Promise<void> {
 }
 
 const count = async (app: LogApplicationSession) => (await app.query<{ n: number }>('count', null)).n
-const bodyAt = async (service: LogService, logId: string, position: number) => {
-  const entry = (await service.pullAfter(logId, 'app', position - 1, { limit: 1 })).entries.find(e => e.position === position)!
-  return entry.publicFact !== undefined || entry.encryptedEnvelope !== undefined
-}
+const firstBody = async (service: LogService, logId: string) => (await service.pullAfter(logId,'app',0,{limit:1})).entries[0]!.publicFact
 
 describe('history retention', () => {
   it('drops old bodies behind the second-newest checkpoint; a reader behind them starts again from the newest one', async () => {
@@ -58,22 +55,23 @@ describe('history retention', () => {
     await reader.sync()
     expect(await count(reader)).toBe(5)
 
+    clock.ms++
     await writeMany(owned, 1_100)
     // Young history is kept, whatever the checkpoints
     await owned.publishCheckpoint('app')
+    clock.ms++
     await writeMany(owned, 5)
     await owned.publishCheckpoint('app')
-    expect(await bodyAt(service, genesis.logId, 10)).toBe(true)
+    expect(await firstBody(service,genesis.logId)).toBeDefined()
 
     // Two days on, the next checkpoint lets the old bodies behind the one before it go
     clock.ms += 2 * DAY
     await writeMany(owned, 5)
     const [cp] = await owned.publishCheckpoint('app')
     expect(cp).toBeDefined()
-    expect(await bodyAt(service, genesis.logId, 10)).toBe(false)
+    expect(await firstBody(service,genesis.logId)).toBeUndefined()
     // Newer than the second-newest checkpoint: kept
-    const tip = owned.session.chainTipOf('app')!.to
-    expect(await bodyAt(service, genesis.logId, tip)).toBe(true)
+    expect((await service.pullAfter(genesis.logId,'app',clock.ms,{limit:1})).entries[0]?.publicFact).toBeDefined()
 
     // The reader is behind what the service keeps: it starts again from the newest checkpoint
     await reader.sync()
@@ -81,6 +79,7 @@ describe('history retention', () => {
     expect(await count(reader)).toBe(await count(owned))
     expect(reader.session.prunedBehind()).toEqual([])
     // and goes on from there
+    clock.ms++
     await writeMany(owned, 3)
     await reader.sync()
     expect(await count(reader)).toBe(1_118)
@@ -106,10 +105,11 @@ describe('history retention', () => {
       await owned.sync()
       // Checkpoints still come (a Paranoid log's readers replay all the same)
       for (let i = 0; i < 3; i++) {
+        clock.ms++
         await writeMany(owned, 2)
         await owned.publishCheckpoint('app')
       }
-      expect(await bodyAt(service, genesis.logId, 10)).toBe(true)
+      expect(await firstBody(service,genesis.logId)).toBeDefined()
       await owned.close()
     }
   }, 600_000)

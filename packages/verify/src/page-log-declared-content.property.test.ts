@@ -43,6 +43,42 @@ const READS: readonly Read[] = ['published', 'unpublished', 'bare-published', 'b
 const utf8 = (s: string) => new TextEncoder().encode(s)
 
 describe('page-log content reads: declared, held before settlement, never waited on', () => {
+  it('a fresh writer reads the same reducer-created data as the publisher after a sparse checkpoint', async context => {
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const owner = createLogIdentity()
+    const genesis = await createLog(host, { creator: owner, watermarkLagMs: 0,
+      domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['doc'], order: 'authored' }] })
+    const open = async () => {
+      const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0, checkpoints: { publishEvery: 0 } })
+      context.onTestFinished(() => app.close())
+      await app.sync()
+      return app
+    }
+    const warm = await open()
+    const code = `import { put, get } from 'chronolog:cas';
+      export default {
+        reduce(state) {
+          if (!state?.root) return { ok: true, state: { root: 'cas:sha256-' + put('abc'.repeat(25000)) } };
+          const body = JSON.parse(get(state.root)).bytesHex;
+          return { ok: true, state: { length: body.length / 2, suffix: body.slice(-6) } };
+        },
+        query(state) { return state }
+      }`
+    const module = 'cas:sha256-' + await warm.cas.put(utf8(code), [], 'public')
+    expect((await warm.session.bindTopic({ domain: 'app', topic: 'doc', module })).ok).toBe(true)
+    await warm.sync()
+    await (await warm.write('doc', 'save', {})).finalized()
+    await warm.publishCheckpoint('app')
+    const cold = await open()
+    expect(cold.session.checkpointBaseOf('app')).toBeDefined()
+    await (await cold.write('doc', 'read', {})).finalized()
+    await warm.sync()
+    for (const app of [cold, warm]) {
+      expect(await app.query('doc', null)).toEqual({ length: 75000, suffix: '616263' })
+    }
+    expect(cold.session.getEngine('app').computeStateRoot()).toBe(warm.session.getEngine('app').computeStateRoot())
+  })
+
   it('refuses undeclared content deterministically and unpublished content at settlement, and no replica stalls, public or private', async () => {
     await fc.assert(
       fc.asyncProperty(fc.constantFrom('public', 'private'), fc.array(fc.constantFrom(...READS), { minLength: 1, maxLength: 8 }), async (visibility, reads) => {

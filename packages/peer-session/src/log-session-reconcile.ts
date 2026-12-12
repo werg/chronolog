@@ -1,4 +1,4 @@
-import { NegentropyReconciler, type NegentropyMessage, type DomainSettlementStatement } from '@chronolog/kernel'
+import { NegentropyReconciler, type NegentropyMessage } from '@chronolog/kernel'
 import type { HostRequestAction, SignedHostRequest } from './datalog-authority.js'
 import type { StoredLogEntry } from './log-session-types.js'
 import type { LogSession } from './log-session.js'
@@ -14,7 +14,7 @@ export interface LogSessionReconcileAccess {
   withHostClock<T>(call: () => Promise<T>): Promise<T>
   readonly logId: LogSession['logId']
   request<B>(action: HostRequestAction, logId: string, body: B): SignedHostRequest<B>
-  ingestStoredEntry(domain: string, entry: StoredLogEntry, statement?: DomainSettlementStatement, deferRebuild?: boolean): Promise<'new' | 'known' | 'locked' | 'invalid' | 'withdrawn'>
+  ingestNotary(domain: string, entries: readonly StoredLogEntry[]): Promise<{ added: number; locked: boolean }>
   rebuildDomainEngine(domain: string): Promise<void>
 }
 
@@ -93,10 +93,7 @@ export async function reconcileWithHost(session: LogSessionReconcileAccess,
       : await session.withHostClock(() => session.host!.getEntriesByFactIds(session.logId, domain, [...needFromHost], {
           reader: session.request('pull', session.logId, { domain }),
         }))
-  let downloaded = 0
-  for (const entry of missingEntries) {
-    if ((await session.ingestStoredEntry(domain, entry, undefined, true)) === 'new') downloaded += 1
-  }
+  const {added:downloaded} = await session.ingestNotary(domain,missingEntries)
   if (downloaded > 0) {
     await session.rebuildDomainEngine(domain)
   }

@@ -13,7 +13,6 @@ import {
   signHostRequest,
   signJoinAttestation,
   UnsupportedSuiteOnWorkerError,
-  verifyProllyProof,
   activateForeignImport,
   admitPrincipal,
   createLog,
@@ -56,9 +55,9 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
   beforeEach(() => clock.set(0))
 
   // =========================================================================
-  // 1. 1-RTT Boot (brand-new device self-admission vs. returning principal)
+  // 1. Notary boot (brand-new device self-admission vs. returning principal)
   // =========================================================================
-  it('1. 1-RTT boot: unauthenticated brand-new device self-admits in RTT #2; returning principal gets verified Prolly proof, checkpoint & deltas in RTT #1', async () => {
+  it('1. A new device self-admits after public boot; a returning principal verifies authority and gets checkpoint and private deltas', async () => {
     const host = new LogService({ now: clock.now })
     const owner = createLogIdentity({ accountId: 'acct:alice' })
     const newDevice = createLogIdentity({ accountId: 'acct:bob' })
@@ -89,6 +88,7 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
 
     clock.set(1_700_000_000_000)
     const genesis = await createLog(host, {
+      watermarkLagMs: 0,
       creator: owner,
       admissionPreset: 'attestedAdmission',
       trustedIssuers: [host.identity.publicKeyHex],
@@ -118,7 +118,7 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
     })
     expect((await host.storeLockboxes(genesis.logId, signed(owner, 'store_lockboxes', genesis.logId, { lockboxes: [ownerBox] }))).ok).toBe(true)
 
-    // Owner writes a public entry (height 1) + checkpoint, then a second public entry (delta) + private entry
+    // Owner writes a public entry + checkpoint, then a second public entry (delta) + private entry
     const ownerSession = new LogSession({
       now: clock.now,
       logId: genesis.logId,
@@ -137,14 +137,14 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
     clock.set(1_700_000_001_000)
     await ownerSession.syncWithHost()
     const pubCpRoot = await host.cas.put(utf8('public-cp-h1'), [], 'public')
-    await publishCheckpointClaim(host, genesis.logId, { domain: 'public', height: 1, stateRoot: pubCpRoot, signer: owner })
+    const publicCheckpoint = await publishCheckpointClaim(host, genesis.logId, { domain: 'public', throughMs: clock.ms, authorityThroughMs: clock.ms, stateRoot: pubCpRoot, signer: owner })
 
     await ownerSession.authorCommand({ domain: 'public', topic: 'feed', command: 'add', input: { text: 'pub-2-delta' }, authorTimeMs: 1_700_000_002_000 })
     await ownerSession.authorCommand({ domain: 'private', topic: 'notes', command: 'add', input: { text: 'priv-secret' }, authorTimeMs: 1_700_000_002_500 })
     clock.set(1_700_000_002_500)
     await ownerSession.syncWithHost()
 
-    // --- RTT #1: Unauthenticated brand-new device boot ---
+    // --- Unauthenticated brand-new device boot ---
     const bobSession = new LogSession({
       now: clock.now,
       logId: genesis.logId,
@@ -159,15 +159,15 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
     })
     const boot1 = await bobSession.bootFromHost({ authenticated: false })
     expect(boot1.response.authenticated).toBe(false)
-    expect(boot1.response.principalProof).toBeNull()
+    expect(boot1.response.principalHex).toBeNull()
     expect(boot1.response.genesis.logId).toBe(genesis.logId)
     expect(boot1.response.bestCheckpoints['public']?.stateRoot).toBe(pubCpRoot)
-    // Only public domain exposed before admission; zero private domain statements or lockboxes leaked!
-    expect(boot1.response.domainStatements['public']).toBeDefined()
-    expect(boot1.response.domainStatements['private']).toBeUndefined()
+    // Only public domain exposed before admission; zero private domain receipts or lockboxes leaked!
+    expect(boot1.response.deltaEntries['public']).toBeDefined()
+    expect(boot1.response.deltaEntries['private']).toBeUndefined()
     expect(boot1.response.lockboxes).toHaveLength(0)
 
-    // --- RTT #2: Self-admission (reject stale attestation first, then succeed with fresh attestation) ---
+    // --- Self-admission (reject stale attestation first, then succeed with fresh attestation) ---
     clock.set(1_700_000_003_000)
     const stale = await bobSession.selfAdmit({
       accountId: 'acct:bob',
@@ -212,10 +212,10 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
       lockboxes: [bobBox],
     })
     expect(admitted.ok).toBe(true)
-    expect(admitted.principalProofVerified).toBe(true)
+    expect(bobSession.authority!.can(newDevice.publicKeyHex, 'write', genesis.logId, clock.ms)).toBe(true)
     expect(admitted.unwrappedLockboxCount).toBe(1)
 
-    // --- Returning authenticated principal: single 1-RTT boot gets proof, private domains, checkpoint & deltas ---
+    // --- Returning authenticated principal: boot exposes private domains, checkpoint & deltas ---
     const bobReturning = new LogSession({
       now: clock.now,
       logId: genesis.logId,
@@ -234,29 +234,22 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
       trustedClaimers: new Set([owner.publicKeyHex]),
     })
     expect(bootReturn.response.authenticated).toBe(true)
-    expect(bootReturn.principalProofVerified).toBe(true)
-    expect(bootReturn.response.principalProof).not.toBeNull()
-    const directProofCheck = verifyProllyProof(
-      bootReturn.response.authorityRoot,
-      bootReturn.response.principalProof!,
-      { expectedKey: utf8(`can:${newDevice.publicKeyHex}:read:${genesis.logId}`) },
-    )
-    expect(directProofCheck.valid).toBe(true)
-    expect(directProofCheck.kind).toBe('inclusion')
+    expect(bootReturn.response.principalHex).toBe(newDevice.publicKeyHex)
+    expect(bobReturning.authority!.can(newDevice.publicKeyHex, 'read', genesis.logId, clock.ms)).toBe(true)
     expect(bootReturn.unwrappedLockboxCount).toBe(1)
-    expect(bootReturn.response.domainStatements['private']).toBeDefined()
-    expect(bootReturn.response.bestCheckpoints['public']?.height).toBe(1)
+    expect(bootReturn.response.deltaEntries['private']).toBeDefined()
+    expect(bootReturn.response.bestCheckpoints['public']?.throughMs).toBe(publicCheckpoint.throughMs)
     // Delta after public checkpoint contains only pub-2-delta (O(new facts) after checkpoint)
     expect(bootReturn.response.deltaEntries['public']).toHaveLength(1)
-    // Private entry was decrypted automatically from the lockbox unwrapped in RTT #1!
+    // Private entry was decrypted automatically from the lockbox unwrapped on boot!
     const privState = bobReturning.getEngine('private').getTopicState('notes') as Array<{ text: string }>
     expect(privState.map(n => n.text)).toEqual(['priv-secret'])
   })
 
   // =========================================================================
-  // 2. Multi-peer convergence over sequenced catch-up + intrinsic Negentropy
+  // 2. Multi-peer convergence over receipt-based catch-up + intrinsic Negentropy
   // =========================================================================
-  it('2. Multi-peer convergence over sequenced catch-up + content-intrinsic Negentropy after network partition', async () => {
+  it('2. Multi-peer convergence over receipt-based catch-up + content-intrinsic Negentropy after network partition', async () => {
     const host = new LogService({ now: clock.now })
     const alice = createLogIdentity({ accountId: 'acct:alice' })
     const bob = createLogIdentity({ accountId: 'acct:bob' })
@@ -264,6 +257,7 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
     const notesProg = createNotesProgram()
 
     const genesis = await createLog(host, {
+      watermarkLagMs: 0,
       creator: alice,
       domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['notes'], order: 'authored' }],
     })
@@ -286,7 +280,7 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
     const peerB = makePeer(bob)
     const peerC = makePeer(carol)
 
-    // Phase 1: Alice writes initial fact and Bob catches up via sequenced pullAfter
+    // Phase 1: Alice writes initial fact and Bob catches up via pullAfter
     await peerA.authorCommand({ domain: 'app', topic: 'notes', command: 'add', input: { text: 'a-0' }, authorTimeMs: 1000 })
     clock.set(1000)
     await peerA.syncWithHost()
@@ -303,7 +297,7 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
     clock.set(2500)
     await peerA.syncWithHost()
 
-    // Bob and Carol author concurrent interleaved offline facts (never touching sequencer positions!)
+    // Bob and Carol author concurrent interleaved offline facts (never touching receipt times!)
     for (let i = 0; i < 6; i++) {
       await peerB.authorCommand({ domain: 'app', topic: 'notes', command: 'add', input: { text: `b-${i}` }, authorTimeMs: 2000 + i * 200 })
       await peerC.authorCommand({ domain: 'app', topic: 'notes', command: 'add', input: { text: `c-${i}` }, authorTimeMs: 2100 + i * 200 })
@@ -361,6 +355,7 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
     const notesProg = createNotesProgram()
 
     const genesis = await createLog(host, {
+      watermarkLagMs: 0,
       creator: alice,
       domains: [{ domain: 'team', label: groupId, isDefaultDomain: true, topics: ['notes'], order: 'authored' }],
       initialGroups: [groupEpoch(groupId, epoch1Key)],
@@ -477,6 +472,7 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
     })
 
     const genesis = await createLog(host, {
+      watermarkLagMs: 0,
       creator: alice,
       badNoticeThreshold: 2, // K = 2 confirmed bad notices revokes `notify`
       domains: [{ domain: 'chat', label: groupId, isDefaultDomain: true, topics: ['messages'], order: 'authored' }],
@@ -611,6 +607,7 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
     await spammerS.syncWithHost()
 
     const pilotBad1 = await pilotS.pollAndVerifyNotices({ domain: 'chat' })
+    clock.ms++ // Confirmation must follow the report in receipt order.
     const captainBad1 = await captainS.pollAndVerifyNotices({ domain: 'chat', confirmExisting: true })
     expect(pilotBad1.flaggedBadNotices).toHaveLength(1)
     expect(captainBad1.flaggedBadNotices).toHaveLength(1)
@@ -632,6 +629,7 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
     await spammerS.syncWithHost()
 
     const pilotBad2 = await pilotS.pollAndVerifyNotices({ domain: 'chat' })
+    clock.ms++
     const captainBad2 = await captainS.pollAndVerifyNotices({ domain: 'chat', confirmExisting: true })
     expect(pilotBad2.flaggedBadNotices).toHaveLength(1)
     expect(captainBad2.flaggedBadNotices).toHaveLength(1)
@@ -656,6 +654,7 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
 
     // Hardened Metadata (Paranoid) disables Layer-2 opaque tags completely (Layer-1 wakeups only)
     const paranoidGenesis = await createLog(host, {
+      watermarkLagMs: 0,
       creator: alice,
       trustAxes: { admission: 'hardened', dataPath: 'hardened', metadata: 'hardened' },
       domains: [{ domain: 'chat', label: groupId, isDefaultDomain: true, topics: ['messages'], order: 'arrival' }],
@@ -683,12 +682,14 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
 
     // Source log: TeamHome exporting `members` lookup view
     const teamHomeGenesis = await createLog(host, {
+      watermarkLagMs: 0,
       creator: orgAdmin,
       domains: [{ domain: 'directory', label: 'public', isDefaultDomain: true, topics: ['members'], order: 'arrival' }],
     })
 
     // Target log: ProjectLog whose write authority depends on imported `team` view at exact committed cut
     const projectGenesis = await createLog(host, {
+      watermarkLagMs: 0,
       creator: orgAdmin,
       domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['notes'], order: 'arrival' }],
     })
@@ -704,7 +705,7 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
       initialBindings: [{ domain: 'app', topic: 'notes', programHash: guardedNotesProg.hash, initialState: [] }],
     })
 
-    // Authority predicate checks the EXACT committed foreign import cut (`links.foreignImports.team`)!
+    // Authority predicate checks the foreign import cut at the command receipt time!
     projectSession.setAuthorityChecker((principalHex, _action, _resource, foreignImports) => {
       return projectSession.isForeignKeyIncludedAtCut('team', foreignImports, utf8(principalHex))
     })
@@ -739,10 +740,10 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
       sourceLogId: teamHomeGenesis.logId,
       viewName: 'members',
       sourceGenesis: teamHomeGenesis,
-      statement: exportCut1.statement,
+      cut: exportCut1.cut,
     })
     const act1 = await projectSession.processForeignExportPush('team', utf8(alice.publicKeyHex))
-    expect(act1.sourceHeight).toBe(exportCut1.height)
+    expect(act1.sourceCutTimeMs).toBe(exportCut1.cutTimeMs)
     expect(act1.keyIncluded).toBe(true)
 
     // Alice submits cmd1 at committed dependency cut `team@1` -> ACCEPTED!
@@ -764,7 +765,7 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
       }),
     )
     const act2 = await projectSession.processForeignExportPush('team', utf8(alice.publicKeyHex))
-    expect(act2.sourceHeight).toBe(exportCut2.height)
+    expect(act2.sourceCutTimeMs).toBe(exportCut2.cutTimeMs)
     expect(act2.keyIncluded).toBe(false)
 
     // Alice submits cmd2 AFTER revocation -> settled against committed dependency `team@2` -> DENIED!
@@ -772,7 +773,7 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
     clock.set(2100)
     await projectSession.syncWithHost()
 
-    // Replay the ENTIRE settled history strictly against each height's exact committed `links.foreignImports`!
+    // Replay the ENTIRE settled history strictly against the authority imports at each receipt time!
     const replayAll = await projectSession.replaySettledPrefix('app')
     expect(replayAll.outcomes).toHaveLength(2)
     expect(replayAll.outcomes[0]?.status).toBe('accepted') // cmd1 at team@1 STILL accepted!
@@ -797,6 +798,7 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
     const notesProg = createNotesProgram()
 
     const parentGenesis = await createLog(host, {
+      watermarkLagMs: 0,
       creator: alice,
       domains: [{ domain: 'repo', label: groupId, isDefaultDomain: true, topics: ['commits'], order: 'authored' }],
       initialGroups: [groupEpoch(groupId, epoch1Key)],
@@ -819,7 +821,7 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
 
     const sharedLeaf = await host.cas.put(utf8('shared-repo-tree-blob'), [], 'public')
     const sharedCpRoot = await host.cas.put(utf8('shared-checkpoint-manifest'), [sharedLeaf], 'public')
-    await publishCheckpointClaim(host, parentGenesis.logId, { domain: 'repo', height: 1, stateRoot: sharedCpRoot, signer: alice })
+    await publishCheckpointClaim(host, parentGenesis.logId, { domain: 'repo', throughMs: clock.ms, authorityThroughMs: clock.ms, stateRoot: sharedCpRoot, signer: alice })
 
     // Also store a parent-only CAS blob that only the parent retains
     const parentOnlyBlob = await host.cas.put(utf8('parent-only-ephemeral-artifact'), [], 'public')
@@ -872,6 +874,7 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
     const sqliteDriver = await createSqliteCasDriver()
     const cleanHost = new LogService({ now: clock.now })
     const cleanParentGenesis = await createLog(cleanHost, {
+      watermarkLagMs: 0,
       creator: alice,
       domains: [{ domain: 'repo', label: 'public', isDefaultDomain: true, topics: ['commits'], order: 'authored' }],
     })
@@ -934,6 +937,7 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
 
     // Authority ingress: coarse O(1) Datalog tumbling window (5 facts per 60,000 ms bucket)
     const genesis = await createLog(host, {
+      watermarkLagMs: 0,
       creator: alice,
       ingressRateLimit: { maxPerWindow: 5 },
       domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['quotas'], order: 'arrival' }],
@@ -957,7 +961,7 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
     expect(session.getEngine('app').getOutcome(c1.factId, 0)?.status).toBe('accepted')
 
     const c2 = await session.authorCommand({ domain: 'app', topic: 'quotas', command: 'consume', input: { cost: 1 }, authorTimeMs: 1_000 })
-    clock.set(1_000)
+    clock.set(1_001)
     const s2 = await session.syncWithHost()
     expect(s2.pushedCount).toBe(1)
     expect(session.getEngine('app').getOutcome(c2.factId, 0)?.status).toBe('accepted')
@@ -965,7 +969,7 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
     // t = 1,000 ms (still bucket 0): Burst 3 passes Datalog ingress (3 <= 5)
     // but is REJECTED by chronolog/quotas continuous token bucket!
     const c3 = await session.authorCommand({ domain: 'app', topic: 'quotas', command: 'consume', input: { cost: 1 }, authorTimeMs: 1_000 })
-    clock.set(1_000)
+    clock.set(1_002)
     const s3 = await session.syncWithHost()
     expect(s3.pushedCount).toBe(1) // Ingress accepted it (coarse tumbling limit = 5)
     const o3 = session.getEngine('app').getOutcome(c3.factId, 0)
@@ -982,14 +986,14 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
 
     // t = 2,000 ms: Variable cost = 2 exceeds 0 remaining tokens -> ingress #5 passes, fold rejects!
     const c5 = await session.authorCommand({ domain: 'app', topic: 'quotas', command: 'consume', input: { cost: 2 }, authorTimeMs: 2_000 })
-    clock.set(2_000)
+    clock.set(2_001)
     const s5 = await session.syncWithHost()
     expect(s5.pushedCount).toBe(1)
     expect(session.getEngine('app').getOutcome(c5.factId, 0)?.status).toBe('rejected')
 
     // t = 2,000 ms: 6th fact in tumbling bucket 0 is REJECTED AT INGRESS by Datalog tumbling window!
     await session.authorCommand({ domain: 'app', topic: 'quotas', command: 'consume', input: { cost: 1 }, authorTimeMs: 2_000 })
-    clock.set(2_000)
+    clock.set(2_002)
     const s6 = await session.syncWithHost()
     expect(s6.pushedCount).toBe(0)
     expect(s6.rejected).toHaveLength(1)

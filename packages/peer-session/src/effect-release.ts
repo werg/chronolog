@@ -35,10 +35,7 @@ export type EffectSettlement =
       readonly kind: 'log-final'
       readonly logId: string
       readonly domain: string
-      readonly height: number
-      readonly position: number
-      /** The entry's statement time; null when the cut is the checkpoint the fold started from. */
-      readonly statementTimeMs: number | null
+      readonly throughMs: number
     }
 
 export interface VerifiedEffectRelease {
@@ -223,7 +220,7 @@ function createLogSessionEffects(app: LogApplicationSession, topic: string): Log
     if (read.kind !== 'final') return { kind: 'pending', reason: `final-${read.reason}` }
     if (read.binding.programHash !== bound.programHash) return { kind: 'pending', reason: 'effect-program-not-final' }
     return { kind: 'final', value: read.value, config,
-      settlement: { kind: 'log-final', logId: owner.logId, domain, height: read.cut.height, position: read.cut.position, statementTimeMs: read.cut.statementTimeMs } }
+      settlement: { kind: 'log-final', logId: owner.logId, domain, throughMs: read.cut.throughMs } }
   }
   const check = (value: unknown, config: EffectProgramConfig): EffectReleaseRecord => {
     const record = normalizeEffectReleaseRecord(value)

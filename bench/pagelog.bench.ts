@@ -8,8 +8,8 @@
  *
  * Sections:
  *   1. crypto: ML-DSA-65 keygen / sign / verify, ML-KEM-768 encapsulate / decapsulate, sizes.
- *   2. sequencer: service time per submit call with 1 fact (live typing) and with 256 facts
- *      (a reconnecting device's outbox), and the statements per second one service sustains.
+ *   2. notary: service time per submit call with 1 fact (live typing) and with 256 facts
+ *      (a reconnecting device's outbox), and the receipts per second one service sustains.
  *   3. cold reader: a device with no state reads a public domain of N facts (it never joins, as a
  *      signed-out visitor): time to the current state, facts per second, bytes on the wire, and
  *      signature verifications and reducer calls per fact.
@@ -103,7 +103,7 @@ async function pageLog() {
   const host = openLogServiceHost({ identity: createLogIdentity(), store })
   const owner = createLogIdentity()
   const genesis = await createLog(host, {
-    creator: owner,
+    watermarkLagMs: 0, creator: owner,
     domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['counter'], order: 'authored' }],
   })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
@@ -130,9 +130,9 @@ async function pageLog() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// 2. Sequencer
+// 2. Notary
 // ---------------------------------------------------------------------------------------------
-async function benchSequencer() {
+async function benchNotary() {
   const { writer, serviceMs } = await pageLog()
   const SINGLE = 200
   for (const k of Object.keys(serviceMs)) delete serviceMs[k]
@@ -157,7 +157,7 @@ async function benchSequencer() {
     batch256: { serviceMsPerCall: round(batchCallMs), serviceMsPerFact: round(batchCallMs / BATCH, 3), factsPerSecond: round(1000 * BATCH / batchCallMs, 0), calls: submitBatch.length },
   }
   await writer.close()
-  console.log('sequencer', JSON.stringify(out))
+  console.log('notary', JSON.stringify(out))
   return out
 }
 
@@ -218,7 +218,7 @@ async function coldRead(host: ReturnType<typeof openLogServiceHost>, genesis: Aw
   if (state?.n !== n) throw new Error(`reader state ${state?.n} != ${n}`)
   if (mode === 'checkpoint' && base === undefined) throw new Error(`no checkpoint installed: ${JSON.stringify(notes)}`)
   const out = {
-    checkpointAt: base?.position ?? null,
+    checkpointThroughMs: base?.throughMs ?? null,
     coldReadMs: round(readMs, 0),
     wireDownBytes: down,
     wireUpBytes: up,
@@ -233,7 +233,7 @@ async function coldRead(host: ReturnType<typeof openLogServiceHost>, genesis: Aw
 async function main() {
   if (!process.argv.includes('--readers-only')) {
     report['crypto'] = await benchCrypto()
-    report['sequencer'] = await benchSequencer()
+    report['notary'] = await benchNotary()
   }
   const readers = []
   for (const n of SIZES) readers.push(await benchColdReader(n))

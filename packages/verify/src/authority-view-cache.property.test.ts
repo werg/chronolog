@@ -1,11 +1,4 @@
-/**
- * Layer 3: a participant's authority view (`LogAuthorityView`) answers every height from folded
- * states it keeps (sparse checkpoints and a few recently folded states). Whatever order facts
- * arrive in (late, out of height order, in batches) and whatever heights are asked in between
- * (a command's linked height, then the latest, as a domain fold asks), every answer must equal a
- * fresh view's fold of the same settled facts.
- */
-import { describe, expect, it } from 'vitest'
+import { beforeAll, describe, expect, it } from 'vitest'
 import fc from 'fast-check'
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import {
@@ -13,23 +6,22 @@ import {
   createAuthorityFact,
   createLogIdentity,
   type AuthorityAssertion,
-  type AuthorityGenesis,
+  type DomainLogGenesis,
+  createLog,
+  LogService,
+  computeFactId,
+  signNotaryReceipt,
   type AuthorityRole,
-  type AuthorityViewEntry,
+  type StoredLogEntry,
 } from '@chronolog/peer-session'
 
 const owner = createLogIdentity({ accountId: 'acct:owner' })
 const issuer = createLogIdentity()
-const genesis: AuthorityGenesis = {
-  logId: bytesToHex(sha256Sync(utf8('authority-view-cache'))),
-  creatorPublicKeyHex: owner.publicKeyHex,
-  creatorAccountId: 'acct:owner',
-  admissionPreset: 'attestedAdmission',
-  trustedIssuers: [issuer.publicKeyHex],
-  defaultSelfAdmitRole: 'writer',
-  openRoles: ['writer', 'reader'],
-  maxAttestationSkewMs: 300_000,
-}
+const notary = createLogIdentity()
+let genesis: DomainLogGenesis
+beforeAll(async () => {
+  genesis = await createLog(new LogService({ identity: notary }), { creator: owner, trustedIssuers: [issuer.publicKeyHex] })
+})
 
 /** A device key as long as an ML-DSA-65 one (1952 bytes, 3904 hex). */
 function deviceHex(seed: number): string {
@@ -45,34 +37,34 @@ const arbChange: fc.Arbitrary<Change> = fc.oneof(
   fc.record({ kind: fc.constant('revoke' as const), device: fc.integer({ min: 0, max: DEVICES.length - 1 }) }),
 )
 
-/** Signed once per change list: the settled entries at increasing heights (some heights skipped). */
-function settledEntries(changes: readonly Change[], gaps: readonly number[]): AuthorityViewEntry[] {
-  let height = 0
+/** Authority facts with real receipts, including equal times and gaps. */
+function settledEntries(changes: readonly Change[], gaps: readonly number[]): StoredLogEntry[] {
+  let timeMs = 0
   return changes.map((change, i) => {
-    height += 1 + (gaps[i % gaps.length] ?? 0)
-    const timeMs = 1_000 + i
+    timeMs += gaps[i % gaps.length] ?? 0
     const assertion: AuthorityAssertion = change.kind === 'admit'
       ? { relation: 'admit', principalHex: DEVICES[change.device]!, role: change.role }
       : { relation: 'revoke_device', principalHex: DEVICES[change.device]! }
-    const fact = createAuthorityFact({ logId: genesis.logId, author: owner, authorTimeMs: timeMs, assertions: [assertion] })
-    return { height, epoch: 1, timeMs, fact, factId: `${String(i).padStart(4, '0')}-${height}` }
+    const fact = createAuthorityFact({ logId: genesis.logId, author: owner, authorTimeMs: i, assertions: [assertion] })
+    const factId = computeFactId(fact), domain = 'authority'
+    const receipt = signNotaryReceipt(notary, { domain, logId: genesis.logId, factId, receivedAtMs: timeMs })
+    return { publicFact: fact, domain, label: 'public', authorTime: i, factId, receipt }
   })
 }
 
-/** What a height's answer says: the height, roles, revocations, refusals and capabilities. */
-function answer(view: LogAuthorityView, height: number) {
-  const at = view.at(height)
+function answer(view: LogAuthorityView, timeMs: number) {
+  const at = view.atTime(timeMs)
   return {
-    height: at.height,
+    timeMs: at.timeMs,
     roles: [...at.registers.roles].sort(),
     revoked: [...at.registers.revoked].sort(),
-    grants: view.grants(height),
-    can: DEVICES.map(d => view.can(d, 'write', genesis.logId, height)),
+    grants: view.grants(timeMs),
+    can: DEVICES.map(d => view.can(d, 'write', genesis.logId, timeMs)),
   }
 }
 
 describe('LogAuthorityView: kept folded states never change an answer', () => {
-  it('every answer equals a fresh fold, under any arrival order and any sequence of asked heights', () => {
+  it('every answer equals a fresh fold, under any arrival order and any sequence of requested times', () => {
     fc.assert(
       fc.property(
         fc.array(arbChange, { minLength: 1, maxLength: 40 }),
@@ -83,24 +75,23 @@ describe('LogAuthorityView: kept folded states never change an answer', () => {
         ), { minLength: 1, maxLength: 60 }),
         (changes, gaps, steps) => {
           const entries = settledEntries(changes, gaps)
-          const view = new LogAuthorityView({ logId: genesis.logId, genesisAt: () => genesis })
+          const view = new LogAuthorityView(genesis)
           // Entries arrive in batches, sometimes reversed (a later page before an earlier one)
           const pending = [...entries].reverse()
-          const ingested: AuthorityViewEntry[] = []
+          const ingested: StoredLogEntry[] = []
           for (const step of [...steps, { kind: 'ingest' as const, take: entries.length, shuffle: false }, { kind: 'ask' as const, at: Number.MAX_SAFE_INTEGER }]) {
             if (step.kind === 'ingest') {
               // A later page may come before an earlier one
               const batch = 'later' in step && step.later ? pending.splice(0, step.take) : pending.splice(-step.take)
               const ordered = step.shuffle ? batch : [...batch].reverse()
-              view.ingest(ordered)
+              view.ingestReceipted(ordered)
               ingested.push(...ordered)
               continue
             }
-            const fresh = new LogAuthorityView({ logId: genesis.logId, genesisAt: () => genesis })
-            fresh.ingest(ingested)
+            const fresh = new LogAuthorityView(genesis)
+            // The cold oracle always receives the canonical order, independent of delivery.
+            fresh.ingestReceipted([...ingested].sort((a, b) => a.receipt.receivedAtMs - b.receipt.receivedAtMs || a.factId.localeCompare(b.factId)))
             expect(answer(view, step.at)).toEqual(answer(fresh, step.at))
-            // Refusals are recorded as heights are folded: after the latest, both folded everything
-            if (step.at === Number.MAX_SAFE_INTEGER) expect(view.diverged.map(d => d.factId).sort()).toEqual(fresh.diverged.map(d => d.factId).sort())
           }
         },
       ),

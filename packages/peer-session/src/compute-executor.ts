@@ -4,7 +4,7 @@ import type { DerivationEvidence } from './log-session.js'
 
 /** Provision these locally. A log command never selects an endpoint or signing identity. */
 export type ComputeTarget = Pick<OpenLogApplicationOptions, 'genesis' | 'identity' | 'host'> &
-  Partial<Pick<OpenLogApplicationOptions, 'store' | 'resolveService'>>
+  Partial<Pick<OpenLogApplicationOptions, 'store'>>
 
 export interface ComputeExecutorOptions {
   /** One worker slot per public log. Each principal needs permission to publish claims. */
@@ -50,10 +50,9 @@ export async function createComputeExecutor(options: ComputeExecutorOptions): Pr
     if (genesis.domains.some(domain => domain.label !== 'public')) throw new Error('COMPUTE_PRIVATE_DOMAIN_UNSUPPORTED')
     logs.add(genesis.logId)
   }
-  const opened = await Promise.allSettled(targets.map(({ genesis, identity, host, store, resolveService }) =>
+  const opened = await Promise.allSettled(targets.map(({ genesis, identity, host, store }) =>
     LogApplicationSession.open({
       genesis, identity, host, store: store ?? new MemoryBytesStore(),
-      ...(resolveService === undefined ? {} : { resolveService }),
       ...(jetRegistry === undefined ? {} : { jetRegistry }),
       auditMode, syncIntervalMs, prefetch: false,
       checkpoints: { trust: checkpointTrust, publishEvery: 0 },

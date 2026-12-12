@@ -1,19 +1,10 @@
+import { DEFAULT_NOTARY_WATERMARK_LAG_MS, signNotaryCheckpoint, type NotaryReceipt, type NotaryExportedViewSignature } from './log-notary.js'
 import { bytesToHex } from '@chronolog/canonical'
-import type { LadderCheckpoint } from '@chronolog/derivations'
-import type { DomainSettlementStatement, SignedFact } from '@chronolog/kernel'
-import {
-  createAuthorityFact,
-  signHostRequest,
-  type DelegationViewChanges,
-  type SequencerTakeover,
-  type SourceGenesis,
-  type AuthorityAssertion,
-  type AuthorityRole,
-} from './datalog-authority.js'
+import type { SignedFact } from '@chronolog/kernel'
+import { createAuthorityFact, type DelegationViewChanges, type SourceGenesis, type AuthorityAssertion, type AuthorityRole } from './datalog-authority.js'
 import { type GroupLockbox, pseudonymHash } from './log-session-identity.js'
-import type { DomainLogGenesis, CreateDomainLogOptions, AuthorityFactResult } from './log-session-types.js'
+import type { BootCheckpoint, DomainLogGenesis, CreateDomainLogOptions, AuthorityFactResult } from './log-session-types.js'
 import { type GroupEpochSpec, computeGenesisLogId } from './log-session-genesis.js'
-import { signCheckpointClaim } from './log-session-checkpoint-format.js'
 import { type LogServiceApi, authorTimeOf } from './log-service-runtime.js'
 
 async function settleAuthorityFact(
@@ -28,7 +19,7 @@ async function settleAuthorityFact(
 }
 
 /**
- * Create a log on `service`: build its genesis here (the service's sequencer key, a fresh nonce,
+ * Create a log on `service`: build its genesis here (the service's notary key, a fresh nonce,
  * the log id hashing it all), sign the creator's facts for its first key groups, and open it.
  */
 export async function createLog(
@@ -42,8 +33,9 @@ export async function createLog(
   const createdAtMs = options.createdAtMs ?? info.nowMs
   const body: Omit<DomainLogGenesis, 'logId'> = {
     v: 1,
+    watermarkLagMs: options.watermarkLagMs ?? DEFAULT_NOTARY_WATERMARK_LAG_MS,
     nonce: bytesToHex(globalThis.crypto.getRandomValues(new Uint8Array(16))),
-    sequencerPublicKeyHex: info.sequencerPublicKeyHex,
+    notaryPublicKeyHex: info.notaryPublicKeyHex,
     creatorPublicKeyHex: options.creator.publicKeyHex,
     createdAtMs,
     admissionPreset: options.admissionPreset ?? 'attestedAdmission',
@@ -56,7 +48,7 @@ export async function createLog(
       { domain: 'public', label: 'public', isDefaultDomain: true, topics: ['app'], order: 'authored' },
     ],
     badNoticeThreshold: options.badNoticeThreshold ?? 2,
-    trustedIssuers: options.trustedIssuers ? [...options.trustedIssuers] : [info.sequencerPublicKeyHex],
+    trustedIssuers: options.trustedIssuers ? [...options.trustedIssuers] : [info.notaryPublicKeyHex],
     ...(options.creator.accountId !== undefined ? { creatorAccountId: options.creator.accountId } : {}),
     defaultSelfAdmitRole: options.defaultSelfAdmitRole ?? 'writer',
     // Only an open-admission log starts open to anyone; an attested log opens roles explicitly (`open_roles`)
@@ -64,7 +56,6 @@ export async function createLog(
     maxAttestationSkewMs: options.maxAttestationSkewMs ?? 300_000,
     ...(options.ingressRateLimit !== undefined ? { ingressRateLimit: options.ingressRateLimit } : {}),
     ...(options.origin !== undefined ? { origin: options.origin } : {}),
-    ...(options.takeover !== undefined ? { takeover: options.takeover } : {}),
   }
   const genesis: DomainLogGenesis = { ...body, logId: computeGenesisLogId(body) }
   const initial: AuthorityAssertion[] = [
@@ -82,39 +73,27 @@ export async function createLog(
   })
 }
 
-/**
- * Claim that `stateRoot` is a domain's state at statement `height`, signed by `signer` (a writer of
- * the log), and publish it as a checkpoint readers may choose to trust.
- */
+/** Sign and publish a checkpoint of the settled state at the given receipt and authority cut. */
 export async function publishCheckpointClaim(
   service: LogServiceApi,
   logId: string,
   params: {
     readonly domain: string
-    readonly height: number
+    readonly lastAuthorKey?: { readonly authorTime: number; readonly factId: string }
+    readonly throughMs: number
+    readonly authorityThroughMs: number
     readonly stateRoot: string
     readonly signer: { readonly publicKey: Uint8Array; readonly signingSeed: Uint8Array }
     /** Where readers fetch the state (`LogSession.exportCheckpoint`'s bundle, put as content in parts). */
     readonly bundle?: { readonly roots: readonly string[]; readonly refs: readonly unknown[] }
   },
-): Promise<LadderCheckpoint> {
+): Promise<BootCheckpoint> {
   const genesis = await service.genesisOf(logId)
   const spec = genesis.domains.find(d => d.domain === params.domain)
   if (spec === undefined) throw new Error(`UNKNOWN_DOMAIN:${params.domain}`)
-  const reader =
-    spec.label === 'public'
-      ? undefined
-      : signHostRequest({
-          action: 'pull',
-          logId,
-          body: { domain: params.domain },
-          issuedAtMs: (await service.info()).nowMs,
-          signer: params.signer,
-        })
-  const statement = await service.getStatement(logId, params.domain, params.height, reader !== undefined ? { reader } : undefined)
-  if (statement === null) throw new Error(`UNKNOWN_HEIGHT:${params.height}`)
-  const claim = signCheckpointClaim({ logId, domain: params.domain, statement, stateRoot: params.stateRoot, signer: params.signer })
-  return service.publishCheckpoint(logId, { domain: params.domain, height: params.height, stateRoot: params.stateRoot, claim, ...(params.bundle !== undefined ? { bundle: params.bundle } : {}) })
+  const { domain, stateRoot, throughMs, authorityThroughMs, lastAuthorKey, bundle } = params
+  const notaryClaim = signNotaryCheckpoint(params.signer, { logId, domain, stateRoot, throughMs, authorityThroughMs, ...(lastAuthorKey ? { lastAuthorKey } : {}) })
+  return service.publishCheckpoint(logId, { domain, stateRoot, throughMs, authorityThroughMs, notaryClaim, ...(bundle ? { bundle } : {}) })
 }
 
 /** `admitter` signs an `admit` fact for `principalHex`; the service sequences it with any lockboxes. */
@@ -130,7 +109,7 @@ export async function admitPrincipal(
     /** The admitter's author time; defaults to the service clock. */
     readonly authorTimeMs?: number
   },
-): Promise<{ readonly authorityHeight: number; readonly authorityRoot: string }> {
+): Promise<{ readonly authorityTimeMs: number; readonly authorityRoot: string }> {
   const fact = createAuthorityFact({
     logId,
     author: params.admitter,
@@ -145,7 +124,7 @@ export async function admitPrincipal(
     ],
   })
   const res = await settleAuthorityFact(service, logId, fact, params.lockboxes)
-  return { authorityHeight: res.authorityHeight, authorityRoot: res.authorityRoot }
+  return { authorityTimeMs: res.entry.receipt.receivedAtMs, authorityRoot: res.authorityRoot }
 }
 
 async function rotate(
@@ -158,7 +137,7 @@ async function rotate(
     readonly removedPrincipalHex?: string
     readonly authorTimeMs?: number
   },
-): Promise<{ readonly authorityHeight: number; readonly minWriteEpoch: number; readonly layer1WakeupsEmitted: number }> {
+): Promise<{ readonly authorityTimeMs: number; readonly minWriteEpoch: number; readonly layer1WakeupsEmitted: number }> {
   const { next } = params
   const lockboxes = params.newLockboxes.filter(lb => lb.group === next.group && lb.epoch === next.epoch)
   if (lockboxes.length === 0 || lockboxes.length !== params.newLockboxes.length) {
@@ -178,7 +157,7 @@ async function rotate(
   })
   const res = await settleAuthorityFact(service, logId, fact, lockboxes)
   const epochs = await service.getGroupEpochInfo(logId, next.group)
-  return { authorityHeight: res.authorityHeight, minWriteEpoch: epochs.minWriteEpoch, layer1WakeupsEmitted: res.epochWakeups }
+  return { authorityTimeMs: res.entry.receipt.receivedAtMs, minWriteEpoch: epochs.minWriteEpoch, layer1WakeupsEmitted: res.epochWakeups }
 }
 
 /** Start a group's next epoch with a signed `group_epoch` fact (needs `admit`), storing its lockboxes with it. */
@@ -192,7 +171,7 @@ export async function rotateGroupEpoch(
     readonly newLockboxes: readonly GroupLockbox[]
     readonly authorTimeMs?: number
   },
-): Promise<{ readonly authorityHeight: number; readonly minWriteEpoch: number; readonly layer1WakeupsEmitted: number }> {
+): Promise<{ readonly authorityTimeMs: number; readonly minWriteEpoch: number; readonly layer1WakeupsEmitted: number }> {
   return rotate(service, logId, {
     signer: params.rotator,
     next: params.next,
@@ -216,7 +195,7 @@ export async function removeMemberAndRotateGroup(
     readonly newLockboxes: readonly GroupLockbox[]
     readonly authorTimeMs?: number
   },
-): Promise<{ readonly authorityHeight: number; readonly minWriteEpoch: number; readonly layer1WakeupsEmitted: number }> {
+): Promise<{ readonly authorityTimeMs: number; readonly minWriteEpoch: number; readonly layer1WakeupsEmitted: number }> {
   return rotate(service, logId, {
     signer: params.remover,
     next: params.next,
@@ -298,7 +277,7 @@ export async function addGroupPseudonyms(
     readonly lockboxes?: readonly GroupLockbox[]
     readonly authorTimeMs?: number
   },
-): Promise<{ readonly authorityHeight: number }> {
+): Promise<{ readonly authorityTimeMs: number }> {
   const fact = createAuthorityFact({
     logId,
     author: params.admitter,
@@ -313,7 +292,7 @@ export async function addGroupPseudonyms(
     ],
   })
   const res = await settleAuthorityFact(service, logId, fact, params.lockboxes)
-  return { authorityHeight: res.authorityHeight }
+  return { authorityTimeMs: res.entry.receipt.receivedAtMs }
 }
 
 /**
@@ -330,15 +309,12 @@ export async function activateForeignImport(
     readonly viewName: string
     /** The source log's genesis (`genesisOf(sourceLogId)`); required to declare the import. */
     readonly sourceGenesis?: DomainLogGenesis
-    /** The source statement settling the cut (`PublishedExportView.statement`). */
-    readonly statement: DomainSettlementStatement
-    /** The source log's takeovers since the sequencer the import follows (`takeoversOf(sourceLogId)`). */
-    readonly takeovers?: readonly SequencerTakeover[]
+    readonly cut: NotaryExportedViewSignature
     /** A delegation view's changes since the cut the import holds (`readDelegationImport`); a delegated import needs them. */
     readonly grants?: DelegationViewChanges
     readonly authorTimeMs?: number
   },
-): Promise<DomainSettlementStatement> {
+): Promise<NotaryReceipt> {
   const fact = createAuthorityFact({
     logId: targetLogId,
     author: params.activator,
@@ -350,11 +326,11 @@ export async function activateForeignImport(
         sourceLogId: params.sourceLogId,
         viewName: params.viewName,
         ...(params.sourceGenesis !== undefined ? { sourceGenesis: params.sourceGenesis as unknown as SourceGenesis } : {}),
-        statement: params.statement,
-        ...(params.takeovers !== undefined && params.takeovers.length > 0 ? { takeovers: params.takeovers } : {}),
+        cut: params.cut,
         ...(params.grants !== undefined ? { grants: params.grants } : {}),
       },
     ],
   })
-  return (await settleAuthorityFact(service, targetLogId, fact)).authorityStatement
+  const res = await settleAuthorityFact(service, targetLogId, fact)
+  return res.entry.receipt
 }

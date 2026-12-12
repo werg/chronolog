@@ -527,7 +527,7 @@ async function measureDelegationImport(size: number): Promise<{
         assertions: [{
           relation: 'import', alias: 'home', sourceLogId: home.logId, viewName: 'delegation',
           ...(held === undefined && i === 0 ? { sourceGenesis: home as unknown as SourceGenesis } : {}),
-          statement: cut.statement, grants,
+          cut: cut.cut, grants,
         }],
       })
       bytes += encodeKernelCbor(fact).length
@@ -739,7 +739,7 @@ async function checkLogSessionBatchedCatchup(): Promise<Record<string, number>> 
     },
   }
   const genesis = await createLog(host, {
-    creator: alice,
+    creator: alice, watermarkLagMs: 0,
     domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['counter'], order: 'authored' }],
   })
   await admitPrincipal(host, genesis.logId, { admitter: alice, principalHex: bob.publicKeyHex, role: 'writer' })
@@ -763,9 +763,9 @@ async function checkLogSessionBatchedCatchup(): Promise<Record<string, number>> 
   await author(0, 15)
   await aliceS.syncWithHost()
   const settled = await host.pullAfter(genesis.logId, 'app', 0)
-  const cpHeight = Math.max(...settled.entries.map(e => e.statementHeight))
+  const throughMs = Math.max(...settled.entries.map(e => e.receipt.receivedAtMs))
   const cpRoot = await host.cas.put(utf8('reg-cp-15'), [], 'public')
-  await publishCheckpointClaim(host, genesis.logId, { domain: 'app', height: cpHeight, stateRoot: cpRoot, signer: alice })
+  await publishCheckpointClaim(host, genesis.logId, { domain: 'app', throughMs, authorityThroughMs: throughMs, stateRoot: cpRoot, signer: alice })
   await author(15, N)
   await aliceS.syncWithHost()
 

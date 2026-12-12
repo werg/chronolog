@@ -1,36 +1,13 @@
-import type { CleanForkReconstructionResult, LadderCheckpoint } from '@chronolog/derivations'
+import type { NotaryReceipt, NotaryCheckpointClaim, NotaryExportedViewSignature } from './log-notary.js'
+import type { CleanForkReconstructionResult } from '@chronolog/derivations'
 import type { DomainFoldEngine } from '@chronolog/kernel'
-import type {
-  CommandOutcomeRecord,
-  CommittedDependencyLinks,
-  DomainOrderMode,
-  DomainProgram,
-  EncryptedFactEnvelope,
-  FactAssumption,
-  FactLabel,
-  FactTarget,
-  ForkBaseCut,
-  ForkDescriptor,
-  ForkLifetime,
-  ForkScope,
-  OuterNoticeHeader,
-  DomainSettlementStatement,
-  DomainFoldHeads,
-  SignedFact,
-} from '@chronolog/kernel'
+import type { CommandOutcomeRecord, DomainOrderMode, DomainProgram, EncryptedFactEnvelope, FactAssumption, FactLabel, FactTarget, ForkBaseCut, ForkDescriptor, ForkLifetime, ForkScope, OuterNoticeHeader, DomainFoldHeads, SignedFact } from '@chronolog/kernel'
 import type { SqliteBuiltinDriver, ReducerSandbox } from '@chronolog/materializer'
 import type { ProllyKeyMode, ProllyProof } from '@chronolog/prolly'
 import type { ContentAddressedStore } from '@chronolog/records'
-import type { BytesStore, BytesStoreEntry } from '@chronolog/records'
+import type { BytesStore } from '@chronolog/records'
 import type { AuthorityRegisters } from './datalog-authority.js'
-import type {
-  BindRegister,
-  SequencerTakeover,
-  SequencerTakeoverClause,
-  AuthorityAssertion,
-  AuthorityRejection,
-  AuthorityRole,
-} from './datalog-authority.js'
+import type { BindRegister, AuthorityAssertion, AuthorityRejection, AuthorityRole } from './datalog-authority.js'
 import type { ModuleProgram } from './log-programs.js'
 import type { DerivationTableOptions, DerivePolicy } from '@chronolog/materializer/derivation-table'
 import type {
@@ -47,7 +24,7 @@ export interface AuthorityChange {
   readonly before: AuthorityRegisters
   readonly after: AuthorityRegisters
   readonly factId: string
-  readonly height: number
+  readonly receivedAtMs: number
 }
 
 export interface TrustAxesConfig {
@@ -62,14 +39,13 @@ export interface DomainSpec {
   readonly isDefaultDomain: boolean
   readonly topics: readonly string[]
   readonly order: DomainOrderMode
-  readonly watermarkLagMs?: number
 }
 
 export interface ForkOriginMetadata {
   readonly parentLogId: string
   /** The root of the fork family (`familyRootOf` of the parent); absent when the parent is the root. */
   readonly familyRootLogId?: string
-  readonly parentHeight: number
+  readonly parentThroughMs: number
   readonly bootstrapDerivationHash: string
   readonly forkMode: 'full-history' | 'clean-fork'
   readonly inheritedGroups?: readonly string[]
@@ -79,12 +55,13 @@ export interface ForkOriginMetadata {
 export type LogChangeSource = 'local' | 'store'
 
 export interface DomainLogGenesis {
+  readonly watermarkLagMs: number
   readonly v: 1
   /** Hash of every other genesis field (`computeGenesisLogId`): the log id commits to them all. */
   readonly logId: string
   readonly nonce: string
-  /** Sequencer of the authority domain's first contract; its statements carry the can root. */
-  readonly sequencerPublicKeyHex: string
+  /** Verification key for all timestamp receipts and exported-view cuts of this log. */
+  readonly notaryPublicKeyHex: string
   readonly creatorPublicKeyHex: string
   readonly createdAtMs: number
   readonly admissionPreset: 'attestedAdmission' | 'openAdmission'
@@ -99,11 +76,10 @@ export interface DomainLogGenesis {
   /** Most writes per principal per tumbling window of `windowMs` (default `DEFAULT_INGRESS_WINDOW_MS`). */
   readonly ingressRateLimit?: { readonly maxPerWindow: number; readonly windowMs?: number }
   readonly origin?: ForkOriginMetadata
-  /** Who may hand the log to another sequencer (`createTakeover`); without one, no one can. */
-  readonly takeover?: SequencerTakeoverClause
 }
 
 export interface CreateDomainLogOptions {
+  readonly watermarkLagMs?: number
   readonly creator: LogPrincipalIdentity
   readonly createdAtMs?: number
   readonly admissionPreset?: 'attestedAdmission' | 'openAdmission'
@@ -118,8 +94,6 @@ export interface CreateDomainLogOptions {
   /** Most writes per principal per tumbling window of `windowMs` (default `DEFAULT_INGRESS_WINDOW_MS`). */
   readonly ingressRateLimit?: { readonly maxPerWindow: number; readonly windowMs?: number }
   readonly origin?: ForkOriginMetadata
-  /** Who may hand the log to another sequencer (`createTakeover`); without one, no one can. */
-  readonly takeover?: SequencerTakeoverClause
   /** Key groups the creator starts, each at its first epoch (`groupEpoch`). */
   readonly initialGroups?: readonly GroupEpochSpec[]
   readonly initialLockboxes?: readonly GroupLockbox[]
@@ -131,17 +105,12 @@ export interface CreateDomainLogOptions {
 }
 
 export interface StoredLogEntry {
-  readonly position: number
+  readonly pruned?: true
+  readonly receipt: NotaryReceipt
   readonly domain: string
   readonly label: FactLabel
   readonly factId: string
-  /** Content-intrinsic authorTime (or 0 when hidden under Hardened Metadata). */
   readonly authorTime: number
-  readonly statementHeight: number
-  /**
-   * The fact, public or sealed. Neither: the log withdrew it (`withdraw`) and the service dropped
-   * its body; its position, id, label and author time stay, so its statement's delta still verifies.
-   */
   readonly publicFact?: SignedFact
   readonly encryptedEnvelope?: EncryptedFactEnvelope
 }
@@ -150,33 +119,27 @@ export interface BootRequest {
   readonly logId: string
   readonly authProof?: BootAuthProof
   readonly trustedClaimers?: ReadonlySet<string>
-  readonly knownPositions?: Readonly<Record<string, number>>
+  readonly knownTimes?: Readonly<Record<string, number>>
   /** `false`: the reader replays from the genesis, so the answer offers no checkpoints (and its delta starts where the reader stands). */
   readonly checkpoints?: boolean
 }
 
-/** Optional signed evidence saves two lookups; older boot answers supply just the ladder entry. */
-export interface BootCheckpoint extends LadderCheckpoint {
-  readonly statement?: DomainSettlementStatement
-  readonly authorityStatement?: DomainSettlementStatement
+/** A checkpoint signed by its publisher at an explicit receipt and authority cut. */
+export interface NotaryCheckpoint {
+  readonly throughMs: number
+  readonly authorityThroughMs: number
+  readonly stateRoot: string
+  readonly notaryClaim: NotaryCheckpointClaim
+  readonly bundle?: { readonly roots: readonly string[]; readonly refs: readonly unknown[] }
 }
-
+export type BootCheckpoint = NotaryCheckpoint
 export interface BootResponse {
+  readonly throughMs: number
+  readonly deltaEntries: Readonly<Record<string, readonly StoredLogEntry[]>>
+  readonly bestCheckpoints: Readonly<Record<string, NotaryCheckpoint | null>>
   readonly authenticated: boolean
   readonly principalHex: string | null
   readonly genesis: DomainLogGenesis
-  /** The log's sequencer takeovers: with the genesis, who signs each epoch's statements. */
-  readonly takeovers: readonly SequencerTakeover[]
-  readonly authorityStatement: DomainSettlementStatement
-  readonly authorityRoot: string
-  readonly authorityClaim: SignedFact
-  readonly principalProof: ProllyProof | null
-  readonly domainStatements: Readonly<Record<string, DomainSettlementStatement>>
-  readonly bestCheckpoints: Readonly<Record<string, BootCheckpoint | null>>
-  readonly deltaEntries: Readonly<Record<string, readonly StoredLogEntry[]>>
-  /** The statements that settle each domain's `deltaEntries`. */
-  readonly deltaStatements: Readonly<Record<string, readonly DomainSettlementStatement[]>>
-  /** The position each domain's `deltaEntries` follow (a checkpoint's end, or the caller's known position). */
   readonly deltaAfter: Readonly<Record<string, number>>
   /** The service's clock when it answered, so a device with a wrong clock signs requests it accepts. */
   readonly nowMs: number
@@ -202,10 +165,10 @@ export interface NoticeSubscription {
 export type DeliveredNotice =
   | {
       readonly layer: 1
-      readonly kind: 'position' | 'epoch_rotation'
+      readonly kind: 'receipt' | 'epoch_rotation'
       readonly logId: string
       readonly group: string
-      readonly position: number
+      readonly receivedAtMs: number
       readonly newEpoch?: number
       /** Set on delivery: acknowledge it by this (`LogService.ackNotices`). */
       readonly id?: string
@@ -220,7 +183,7 @@ export type DeliveredNotice =
       readonly viewHash: string
       readonly senderHex: string
       readonly matchedTags: readonly string[]
-      readonly position: number
+      readonly receivedAtMs: number
       /** Set on delivery: acknowledge it by this (`LogService.ackNotices`). */
       readonly id?: string
     }
@@ -229,49 +192,19 @@ export interface PublishedExportView {
   readonly logId: string
   readonly domain: string
   readonly viewName: string
-  readonly height: number
-  readonly statementHash: string
+  readonly cutTimeMs: number
   readonly viewRoot: string
   readonly keyMode: ProllyKeyMode
-  readonly claim: SignedFact
-  /** The source statement that settles this cut, signed by the source sequencer. */
-  readonly statement: DomainSettlementStatement
+  readonly cut: NotaryExportedViewSignature
 }
-
-/**
- * A page of an `order-keyed` exported view at a cut (`LogService.readExportedView`): its entries,
- * or with `since` the entries that changed since the cut at that height (`value` null: removed).
- */
 export interface ExportedViewPage extends PublishedExportView {
-  /** In key order, after the page's `after` key. */
   readonly entries: readonly { readonly key: Uint8Array; readonly value: Uint8Array | null }[]
-  /** The key the next page starts after (pass it as `after`, with `atHeight` this cut's height); null on the last page. */
   readonly next: Uint8Array | null
-  /** The source log's sequencer takeovers, for checking who signed `statement`. */
-  readonly takeovers: readonly SequencerTakeover[]
 }
-
-export interface ExportedViewLookupBundle {
-  readonly logId: string
-  readonly domain: string
-  readonly viewName: string
-  readonly height: number
-  readonly statementHash: string
-  readonly viewRoot: string
-  readonly claim: SignedFact
-  readonly proof: ProllyProof
-  /** The source statement that settles this cut, signed by the source sequencer. */
-  readonly statement: DomainSettlementStatement
-  /** The source log's sequencer takeovers, for checking who signed `statement`. */
-  readonly takeovers: readonly SequencerTakeover[]
-}
+export interface ExportedViewLookupBundle extends PublishedExportView { readonly proof: ProllyProof }
 
 export type SubmitEntryResult =
-  | {
-      readonly ok: true
-      readonly entry: StoredLogEntry
-      readonly statement: DomainSettlementStatement
-    }
+  | { readonly ok: true; readonly entry: StoredLogEntry }
   | {
       readonly ok: false
       readonly code: 'EPOCH_ROTATION_REQUIRED'
@@ -292,48 +225,14 @@ export type SubmitEntryResult =
       readonly reason: string
     }
 
-/** The step of a handover an `adopt_log` request authorizes (so one step's request cannot run another). */
-export type AdoptionStep = 'begin' | 'records' | 'cas' | 'complete' | 'abort'
-
 /** The step of a restore a `restore_log` request authorizes (so one step's request cannot run another). */
 export type RestoreStep = 'begin' | 'records' | 'complete' | 'abort'
 
-/**
- * How far a restore has staged each domain (the authority's under `authority`): the height of its
- * last staged statement (-1 before any) and the last position that statement settled.
- */
-export type RestoreProgress = Readonly<Record<string, { readonly height: number; readonly to: number }>>
-
-/**
- * One page of a domain's history for `LogService.restoreRecords`: consecutive statements going on
- * from the staged ones, and every entry they settle, exactly as `pullAfter` served them.
- */
+/** Number of distinct receipted entries staged per domain. */
+export type RestoreProgress = Readonly<Record<string, number>>
 export interface RestorePage {
   readonly domain: string
-  readonly statements: readonly DomainSettlementStatement[]
   readonly entries: readonly StoredLogEntry[]
-}
-
-/**
- * One page of a log being handed to a successor (`LogService.exportLog`). Every page names the
- * same anchor: the first page freezes the log there, so the pages together are the log as of it.
- */
-export interface LogExportPage {
-  readonly genesis: DomainLogGenesis
-  /** Takeovers the log has been through so far. */
-  readonly takeovers: readonly SequencerTakeover[]
-  /** The outgoing sequencer's latest authority statement, which a new takeover goes on from. */
-  readonly anchor: DomainSettlementStatement
-  /** Each domain's latest statement, which a new takeover names (`context.domainTips`). */
-  readonly domainTips: Readonly<Record<string, { readonly height: number; readonly statementHash: string }>>
-  /** Roots the log retains: the successor fetches the CAS nodes under them (`exportCasNodes`). */
-  readonly roots: readonly string[]
-  /** This page's records, keyed relative to the log, in key order. */
-  readonly records: readonly BytesStoreEntry[]
-  /** The key to ask for the next page after, or `null` on the last page. */
-  readonly next: string | null
-  /** On the last page: notices queued for subscribers and not yet delivered, oldest first. */
-  readonly notices: readonly { readonly subscriberHex: string; readonly notice: DeliveredNotice }[]
 }
 
 /** A CAS node in transit between services. */
@@ -343,7 +242,7 @@ export interface TransferredCasNode {
   readonly partition: 'public' | 'private'
 }
 
-/** A fact admitted to a batch, waiting for its position and the batch's statement. */
+/** An admitted fact waiting for its timestamp receipt. */
 export interface PendingEntry {
   readonly pendingIndex: number
   readonly factId: string
@@ -366,9 +265,9 @@ export interface RelayedSignal {
   readonly sentAtMs: number
 }
 
-/** What a client needs from a service to build a genesis: its sequencer key and its clock. */
+/** What a client needs from a service to build a genesis: its notary key and clock. */
 export interface LogServiceInfo {
-  readonly sequencerPublicKeyHex: string
+  readonly notaryPublicKeyHex: string
   readonly nowMs: number
 }
 
@@ -384,16 +283,7 @@ export interface OpenLogParams {
 }
 
 export type AuthorityFactResult =
-  | {
-      readonly ok: true
-      readonly authorityHeight: number
-      readonly authorityRoot: string
-      /** The authority statement that settled the fact. */
-      readonly authorityStatement: DomainSettlementStatement
-      readonly factId: string
-      /** Layer-1 `epoch_rotation` wakeups sent to subscribers of groups the fact rotated. */
-      readonly epochWakeups: number
-    }
+  | { readonly ok: true; readonly entry: StoredLogEntry; readonly epochWakeups: number; readonly authorityRoot: string; readonly factId: string }
   | { readonly ok: false; readonly code: AuthorityRejection | 'DUPLICATE_FACT' | 'LOCKBOX_REJECTED' | 'CONTENT_UNAVAILABLE'; readonly reason: string }
 
 export interface LogSessionSnapshot {
@@ -424,6 +314,7 @@ export interface FoldedCut {
   /** The settled records; the state folded the first `settledCount`. */
   readonly settled: readonly SettledCommandRecord[]
   readonly settledCount: number
+  readonly interleavedSettlements?: ReadonlyMap<string, number>
   /** The provisional facts folded after them, in fold order. */
   readonly provisional: readonly SignedFact[]
   /** The engine holding their outcomes (outcomes of folded facts never change in it). */
@@ -468,7 +359,7 @@ export interface FoldedCommand {
   /** The request it carries: the fact's signed command id, else its fact id. */
   readonly operationId: string
   /** Where the service settled it; absent while provisional. */
-  readonly settlement?: { readonly height: number; readonly position: number; readonly statementTimeMs: number }
+  readonly settlement?: { readonly receivedAtMs: number }
   readonly parts: SettledCommand['parts']
 }
 
@@ -482,12 +373,6 @@ export interface LogSessionOptions {
   readonly logId: string
   readonly identity: LogPrincipalIdentity
   readonly host?: LogServiceApi
-  /**
-   * Connect to a service by the endpoint a takeover names (say, `url => connectLogService(url)`).
-   * With it the session follows a handed-over log to its new sequencer by itself; without it, the
-   * session keeps reading from the old service, which serves the chain but takes no writes.
-   */
-  readonly resolveService?: (endpoint: string) => LogServiceApi
   readonly domains: readonly DomainSpec[]
   readonly programs?: readonly DomainProgram[]
   readonly initialBindings?: readonly { readonly domain: string; readonly topic: string; readonly programHash: string; readonly initialState?: unknown }[]
@@ -545,59 +430,11 @@ export interface SessionSyncResult {
   readonly rejected: readonly { readonly factId: string; readonly code: string; readonly reason?: string }[]
 }
 
-/**
- * A domain's settlement chain as a session checked it: the last statement it linked (each
- * statement names its predecessor's hash, and positions follow on without a gap).
- */
-export interface ChainTip {
-  readonly height: number
-  readonly hash: string
-  /** The last position the statement (or one before it) settled. */
-  readonly to: number
-  readonly statement: DomainSettlementStatement
-}
-
-/**
- * Evidence that the log's sequencer signed two histories of one domain: a statement that conflicts
- * with one this session verified. Only signed statements in the log's sequencer chain count, so a
- * missing or garbled answer never makes one.
- */
-export interface StatementDivergence {
-  readonly domain: string
-  readonly height: number
-  /**
-   * `conflict`: two statements at one height; `predecessor`: the next statement names another
-   * predecessor; `positions`: it settles positions that do not follow on; `orphaned`: a takeover
-   * voided the statement this session verified last.
-   */
-  readonly kind: 'conflict' | 'predecessor' | 'positions' | 'orphaned'
-  /** The hash of the statement this session verified at (or just below) `height`. */
-  readonly verifiedHash: string
-  /** The hash of the conflicting statement (the voided one's own for `orphaned`). */
-  readonly conflictingHash: string
-}
-
-/** What `LogSession.divergence` reports: signed statement conflicts, and authority facts this session's replay refused. */
-export interface LogDivergence {
-  readonly statements: readonly StatementDivergence[]
-  readonly authority: readonly { readonly factId: string; readonly height: number; readonly code: string }[]
-}
-
-/** How a page's statements extend a domain's verified chain. */
-export interface ChainWalk {
-  /** Statements that extend the chain, in height order. */
-  readonly linked: readonly DomainSettlementStatement[]
-  /** Those among them that settle entries of the page, by height. */
-  readonly settling: ReadonlyMap<number, DomainSettlementStatement>
-  /** Why the walk stopped before the page's last entry, if it did. */
-  readonly stop: null | { readonly kind: 'gap' | 'invalid' | 'diverged'; readonly reason: string }
-}
-
 export interface ProcessedNoticeReport {
   readonly epochRotationsHandled: number
   readonly acceptedNotices: readonly { readonly factHash: string; readonly viewHash: string; readonly matchedTags: readonly string[] }[]
   readonly flaggedBadNotices: readonly { readonly factHash: string; readonly senderHex: string; readonly viewHash: string }[]
-  readonly layer1Positions: readonly number[]
+  readonly layer1ReceiptTimes: readonly number[]
   /** Notices whose processing failed: they stay queued on the service and come again next poll. */
   readonly failedNotices: readonly { readonly id: string | null; readonly reason: string }[]
 }
@@ -610,17 +447,16 @@ export interface ForeignExportSubscription {
   readonly localAlias: string
   readonly trustedClaimers?: ReadonlySet<string>
   readonly subscriptionId: string
-  /** The source genesis, checked against the source log id; its sequencer signs every cut. */
+  /** The source genesis, checked against the source log id; its notary signs every cut. */
   readonly sourceGenesis: DomainLogGenesis
 }
 
 export interface ForeignImportActivationResult {
   readonly localAlias: string
-  readonly sourceHeight: number
+  readonly sourceCutTimeMs: number
   readonly sourceViewRoot: string
   readonly keyIncluded: boolean
-  readonly targetAuthorityHeight: number
-  readonly targetStatementHash: string
+  readonly targetAuthorityTimeMs: number
 }
 
 export interface SessionForkOptions {
@@ -643,7 +479,7 @@ export interface SessionForkOptions {
 }
 
 export interface SessionForkResult {
-  readonly descriptor: ForkDescriptor
+  readonly descriptor: Omit<ForkDescriptor, 'parentHeight'> & { readonly parentThroughMs: number }
   readonly engine: DomainFoldEngine
   readonly childLogId?: string
   readonly childGenesis?: DomainLogGenesis
@@ -669,12 +505,10 @@ export interface PendingOutboxItem {
 
 export interface SettledCommand {
   readonly domain: string
-  readonly height: number
-  readonly position: number
   readonly factId: string
   readonly authorHex: string
   readonly authorTimeMs: number | null
-  readonly statementTimeMs: number
+  readonly receivedAtMs: number
   /**
    * The account a guest write's sign-in credential names, as the fact carries it (whether it held is
    * the fold's call: see the parts' outcomes). Absent on a fact without one.
@@ -695,25 +529,28 @@ export interface SettledCommand {
 
 /** A domain's final prefix (`LogSession.queryFinal`): its last folded entry, or the checkpoint the fold started from (no time). */
 export interface FinalCut {
-  readonly height: number
-  readonly position: number
-  readonly statementTimeMs: number | null
+  readonly throughMs: number
 }
 
 export interface SettledCommandRecord {
-  readonly height: number
-  /** The entry's position: a statement settles a batch, in position order. */
-  readonly position: number
   readonly factId: string
   readonly fact: SignedFact
-  readonly statementTimeMs: number
-  readonly links: CommittedDependencyLinks
+  readonly receivedAtMs: number
 }
 
 /** A settled entry a session skipped because it could not be read (bad ciphertext, forged inner fact). */
 export interface InvalidLogEntry {
   readonly domain: string
-  readonly position: number
-  readonly statementHeight: number
+  readonly factId: string
+  readonly receivedAtMs: number
   readonly reason: string
 }
+
+export interface PullAfterResponse {
+  readonly entries: readonly StoredLogEntry[]
+  readonly more: boolean
+  readonly nextAfterFactId?: string | undefined
+  readonly throughMs: number
+}
+
+export interface ForeignImportCut { readonly cutTimeMs: number; readonly root: string }

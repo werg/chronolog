@@ -1,54 +1,17 @@
+import { PULL_PAGE_ENTRIES } from './log-session-wire-limits.js'
+import type { ForeignImportCut } from './log-session-types.js'
+import { AUTHORITY_SPEC } from './log-session-genesis.js'
+import { validReceiptedEntry, type NotaryReceipt } from './log-notary.js'
+import type { StoredLogEntry } from './log-session-types.js'
+import type { NotaryCursor } from './log-session-store.js'
 import { bytesToHex, sha256Sync } from '@chronolog/canonical'
 import { epochKeyCommitment } from '@chronolog/crypto'
-import type { IncrementalDatalogViews, ReferenceResult, RelationDeltaListener } from '@chronolog/datalog'
-import {
-  computeFactId,
-  DomainFoldEngine,
-  FoldInterruptedError,
-  encodeKernelCbor,
-  isEvidenceAssertionPart,
-  verifySignedFact,
-  type ApplyBatchParams,
-  type ApplyBatchResult,
-  type AuthorityOracle,
-  type CommandOutcomeRecord,
-  type CrossLogLink,
-  type DomainProgram,
-  type EncryptedFactEnvelope,
-  type FactAssumption,
-  type FactTarget,
-  type ForeignImportCutRef,
-  type NegentropyItem,
-  type DomainSettlementStatement,
-  type DomainFoldHeads,
-  type SignedFact,
-  type FoldInterruption,
-  type FactPart,
-  type UnsignedFact,
-} from '@chronolog/kernel'
+import type { IncrementalDatalogViews, RelationDeltaListener } from '@chronolog/datalog'
+import { computeFactId, DomainFoldEngine, FoldInterruptedError, encodeKernelCbor, isEvidenceAssertionPart, verifySignedFact, type ApplyBatchParams, type ApplyBatchResult, type AuthorityOracle, type CommandOutcomeRecord, type CrossLogLink, type DomainProgram, type EncryptedFactEnvelope, type FactAssumption, type FactTarget, type NegentropyItem, type DomainFoldHeads, type SignedFact, type FoldInterruption, type FactPart, type UnsignedFact } from '@chronolog/kernel'
 import type { ContentAddressedStore } from '@chronolog/records'
 import { contentResourceHashes, decodeCasNode, plainCasTransferBody } from '@chronolog/records'
-import type { AuthorityRegisters } from './datalog-authority.js'
-import {
-  AUTHORITY_DOMAIN,
-  type BindRegister,
-  createAuthorityFact,
-  signHostRequest,
-  type JoinAttestation,
-  isBindConfig,
-  credentialOf,
-  credentialPart,
-  guestNamePart,
-  type DelegationGrant,
-  type DelegationViewChanges,
-  type SequencerChain,
-  type SequencerTakeover,
-  type AuthorityAssertion,
-  type AuthorityRole,
-  type HostRequestAction,
-  type SignedHostRequest,
-} from './datalog-authority.js'
-import type { LogAuthorityView } from './log-authority-view.js'
+import { AUTHORITY_DOMAIN, type BindRegister, createAuthorityFact, signHostRequest, type JoinAttestation, isBindConfig, credentialOf, credentialPart, guestNamePart, type DelegationGrant, type DelegationViewChanges, type AuthorityAssertion, type AuthorityRole, type HostRequestAction, type SignedHostRequest } from './datalog-authority.js'
+import { LogAuthorityView } from './log-authority-view.js'
 import { bindingDerivations, isDeterministicSandboxCode, ModulePrograms, type ModuleProgram } from './log-programs.js'
 import { LogSessionStore } from './log-session-store.js'
 import type {
@@ -80,23 +43,8 @@ import {
   verifyForRelease,
   type DerivationModule,
 } from './log-session-derivations.js'
-import {
-  type LogSessionSyncAccess,
-  walkChain,
-  ingestChainedPage,
-  linkEmptyTail,
-  tipAt,
-  followSuccessor,
-  syncWithHostOnce,
-  settlingStatements,
-} from './log-session-sync.js'
-import {
-  type LogSessionAuthorityAccess,
-  pullAuthorityNow,
-  newAuthorityView,
-  bootFromHost,
-  selfAdmit,
-} from './log-session-authority.js'
+import { type LogSessionSyncAccess, syncWithHostOnce } from './log-session-sync.js'
+import { type LogSessionAuthorityAccess, pullAuthorityNow, bootFromHost, selfAdmit } from './log-session-authority.js'
 import { type LogSessionRecoveryAccess, exportHistory, restoreHost } from './log-session-recovery.js'
 import {
   type LogSessionForeignAccess,
@@ -129,13 +77,12 @@ import {
   type NotificationViewSpec,
   decryptFactFromGroup,
 } from './log-session-identity.js'
-import { familyRootOf, targetMatchesLog, computeGenesisLogId, verifyGroupEpochProof } from './log-session-genesis.js'
+import { familyRootOf, targetMatchesLog, computeGenesisLogId } from './log-session-genesis.js'
 import type {
   TrustAxesConfig,
   DomainSpec,
   LogChangeSource,
   DomainLogGenesis,
-  StoredLogEntry,
   BootCheckpoint,
   BootResponse,
   NoticeSubscription,
@@ -152,10 +99,6 @@ import type {
   DerivationEvidence,
   LogSessionOptions,
   SessionSyncResult,
-  ChainTip,
-  StatementDivergence,
-  LogDivergence,
-  ChainWalk,
   ProcessedNoticeReport,
   ForeignExportSubscription,
   ForeignImportActivationResult,
@@ -176,7 +119,7 @@ import {
   LOG_SERVICE_CONTENT_BATCH_PLAIN_BYTES,
   errorMessage,
 } from './log-session-wire-limits.js'
-import type { LogCheckpointBundle, LogCheckpointBase } from './log-session-checkpoint-format.js'
+import type { NotaryCheckpointBase, LogCheckpointBundle } from './log-session-checkpoint-format.js'
 import type { LogServiceApi } from './log-service-runtime.js'
 import type { LogHistoryRequest, LogHistoryExport } from './log-session-history.js'
 
@@ -198,11 +141,9 @@ export {
   type ExportedViewPage,
   type ExportedViewLookupBundle,
   type SubmitEntryResult,
-  type AdoptionStep,
   type RestoreStep,
   type RestoreProgress,
   type RestorePage,
-  type LogExportPage,
   type TransferredCasNode,
   type RelayedSignal,
   type LogServiceInfo,
@@ -217,9 +158,6 @@ export {
   type DerivationEvidence,
   type LogSessionOptions,
   type SessionSyncResult,
-  type ChainTip,
-  type StatementDivergence,
-  type LogDivergence,
   type ProcessedNoticeReport,
   type ForeignExportSubscription,
   type ForeignImportActivationResult,
@@ -255,8 +193,6 @@ export {
   type GroupEpochSpec,
   groupEpoch,
   computeGenesisLogId,
-  verifyGroupEpochProof,
-  verifyAuthorityBinding,
 } from './log-session-genesis.js'
 export {
   type TokenBucketQuotaState,
@@ -268,11 +204,7 @@ export {
   lockboxRecipientDigest,
   MAX_EXPORTED_VIEW_READ,
   EXPORTED_VIEW_PAGE_BYTES,
-  RESTORE_PAGE_STATEMENTS,
   RESTORE_PAGE_ENTRIES,
-  HANDOVER_FREEZE_MS,
-  HANDOVER_MAX_FREEZE_MS,
-  HANDOVER_PAGE_BYTES,
   DEFAULT_INGRESS_WINDOW_MS,
   MAX_FORK_RETAINED_ROOTS,
   REQUEST_FRESHNESS_MS,
@@ -285,7 +217,6 @@ export {
   LOG_CHANGED_SIGNAL,
 } from './log-session-wire-limits.js'
 export {
-  checkpointDerivation,
   LOG_CHECKPOINT_FORMAT,
   type LogCheckpointHeader,
   type LogCheckpointBundle,
@@ -294,7 +225,6 @@ export {
   checkpointStateRoot,
   encodeCheckpointBundle,
   decodeCheckpointBundle,
-  signCheckpointClaim,
 } from './log-session-checkpoint-format.js'
 export {
   LogService,
@@ -320,13 +250,10 @@ export {
 export {
   type LogHistorySource,
   restoreLog,
-  transferLog,
-  createTakeover,
-  signTakeover,
-} from './log-session-transfer.js'
+} from './log-session-recovery.js'
 export {
+  LOG_HISTORY_MAX_ENTRIES,
   LOG_HISTORY_FORMAT,
-  LOG_HISTORY_MAX_STATEMENTS,
   LOG_HISTORY_MAX_FACTS,
   type LogHistoryRequest,
   type LogHistoryRun,
@@ -339,30 +266,17 @@ export {
 } from './log-session-history.js'
 export type { ContentFetchLimits } from './content-fetch.js'
 
-function compareFactOrder(a: SignedFact, b: SignedFact): number {
-  const ta = a.authorTime ?? 0
-  const tb = b.authorTime ?? 0
-  if (ta !== tb) return ta - tb
-  const aa = bytesToHex(a.author)
-  const ab = bytesToHex(b.author)
-  if (aa !== ab) return aa < ab ? -1 : 1
-  const ia = computeFactId(a)
-  const ib = computeFactId(b)
-  return ia < ib ? -1 : ia > ib ? 1 : 0
-}
-
 const MAX_INVALID_ENTRY_DIAGNOSTICS = 64
 
 export class LogSession {
   readonly logId: string
   readonly identity: LogPrincipalIdentity
-  /** The service this session syncs with; after a handover, the successor it followed. */
+  /** The service this session syncs with. */
   get host(): LogServiceApi | null {
     return this.#host
   }
 
-  #host: LogServiceApi | null
-  readonly #resolveService: ((endpoint: string) => LogServiceApi) | null
+  readonly #host: LogServiceApi | null
   readonly #now: () => number
   /**
    * The trust axes this session acts under: each is the stronger of what the log's genesis sets
@@ -394,11 +308,6 @@ export class LogSession {
   readonly #programs = new Map<string, DomainProgram>()
   readonly #groupKeys = new Map<string, Map<number, Uint8Array>>() // group -> epoch -> key
   readonly #pseudonymSeeds = new Map<string, Uint8Array>() // `${group}@${epoch}` -> this member's pseudonym seed
-  readonly #cursors = new Map<string, number>() // domain -> last sequenced position
-  /** Per domain (the authority under `AUTHORITY_DOMAIN`), the last statement whose chain this session checked. */
-  readonly #chainTips = new Map<string, ChainTip>()
-  /** Signed conflicts with a verified chain: the domains they name stop advancing. */
-  readonly #divergence = new Map<string, StatementDivergence>()
   readonly #knownFacts = new Map<string, Map<string, SignedFact>>() // domain -> factId -> SignedFact
   /** Execution claims in the facts this session knows, by derivation (`chronolog:derive`). */
   #derivationClaims: DerivationClaimIndex | null = null
@@ -461,16 +370,15 @@ export class LogSession {
   #activeNotificationView: NotificationViewSpec | null = null
   readonly #subscriptionsByGroup = new Map<string, { subscriptionId: string; selectors: readonly string[]; layer1Wakeups: boolean }>()
   readonly #foreignSubscriptions = new Map<string, ForeignExportSubscription>()
-  /** Verified foreign lookup results indexed by `${alias}@${sourceHeight}:${keyHex}` -> boolean. */
+  /** Verified foreign lookup results indexed by `${alias}@${cutTimeMs}:${keyHex}` -> boolean. */
   readonly #verifiedForeignLookups = new Map<string, boolean>()
-  readonly #latestForeignCut = new Map<string, ForeignImportCutRef>()
+  readonly #latestForeignCut = new Map<string, ForeignImportCut>()
   #rewrappedTotal = 0
   #online = true
   #lastBootResponse: BootResponse | null = null
-  #authorityChecker: ((principalHex: string, action: string, resource: string, foreignImports?: Readonly<Record<string, ForeignImportCutRef>>) => boolean) | null = null
+  #authorityChecker: ((principalHex: string, action: string, resource: string, foreignImports?: Readonly<Record<string, ForeignImportCut>>) => boolean) | null = null
   /** This session's own fold of the log's authority domain (from the host), once it has the genesis. */
   #authorityView: LogAuthorityView | null = null
-  #takeovers: readonly SequencerTakeover[] = []
   readonly #modulePrograms: ModulePrograms | null
   readonly #deriveOptions: NonNullable<LogSessionOptions['modules']>['derive']
   readonly #store: LogSessionStore | null
@@ -480,7 +388,6 @@ export class LogSession {
     this.logId = options.logId
     this.identity = options.identity
     this.#host = options.host ?? null
-    this.#resolveService = options.resolveService ?? null
     this.#onBindings = options.onBindings
     this.#now = options.now ?? Date.now
     this.#store = options.store === undefined ? null : new LogSessionStore(options.store, options.logId)
@@ -565,7 +472,6 @@ export class LogSession {
         engine.registerProgram(prog)
       }
       this.#engines.set(spec.domain, engine)
-      this.#cursors.set(spec.domain, 0)
       this.#knownFacts.set(spec.domain, new Map())
       this.#settledHistory.set(spec.domain, [])
       this.#settledFactIds.set(spec.domain, new Set())
@@ -645,14 +551,15 @@ export class LogSession {
    */
   settledCommands(
     domain: string,
-    { after, limit = 100 }: { readonly after?: { readonly height: number; readonly position: number }; readonly limit?: number } = {},
+    { after, limit = 100 }: { readonly after?: { readonly receivedAtMs: number; readonly factId: string }; readonly limit?: number } = {},
   ): readonly SettledCommand[] {
     const history = this.#settledHistory.get(domain)
     if (history === undefined) return []
     const out: SettledCommand[] = []
-    for (let i = 0; i < history.length && out.length < limit; i++) {
-      const rec = history[i]!
-      if (after !== undefined && (rec.height < after.height || (rec.height === after.height && rec.position <= after.position))) continue
+    const ordered = history.map((rec,i) => ({rec,i})).sort((a,b) => a.rec.receivedAtMs - b.rec.receivedAtMs || (a.rec.factId < b.rec.factId ? -1 : 1))
+    for (const {rec,i} of ordered) {
+      if (out.length >= limit) break
+      if (after !== undefined && (rec.receivedAtMs < after.receivedAtMs || (rec.receivedAtMs === after.receivedAtMs && rec.factId <= after.factId))) continue
       out.push(this.#describeSettled(domain, history, i))
     }
     return out
@@ -665,18 +572,18 @@ export class LogSession {
    */
   familyFacts(
     domain: string,
-    { after, limit = 100 }: { readonly after?: { readonly height: number; readonly position: number }; readonly limit?: number } = {},
-  ): readonly { readonly height: number; readonly position: number; readonly factId: string; readonly fact: SignedFact }[] {
+    { after, limit = 100 }: { readonly after?: { readonly receivedAtMs: number; readonly factId: string }; readonly limit?: number } = {},
+  ): readonly { readonly receivedAtMs: number; readonly factId: string; readonly fact: SignedFact }[] {
     const spec = this.#domainSpecs.get(domain)
     if (spec === undefined) throw new Error(`SESSION_UNKNOWN_DOMAIN:${domain}`)
     if (spec.label !== 'public') throw new Error(`FAMILY_IMPORT_PRIVATE_DOMAIN:${domain}`)
     const history = this.#settledHistory.get(domain) ?? []
-    const out: { height: number; position: number; factId: string; fact: SignedFact }[] = []
-    for (const rec of history) {
+    const out: { receivedAtMs: number; factId: string; fact: SignedFact }[] = []
+    for (const rec of [...history].sort((a,b) => a.receivedAtMs - b.receivedAtMs || (a.factId < b.factId ? -1 : 1))) {
       if (out.length >= limit) break
-      if (after !== undefined && (rec.height < after.height || (rec.height === after.height && rec.position <= after.position))) continue
+      if (after !== undefined && (rec.receivedAtMs < after.receivedAtMs || (rec.receivedAtMs === after.receivedAtMs && rec.factId <= after.factId))) continue
       if (rec.fact.target.kind !== 'family') continue
-      out.push({ height: rec.height, position: rec.position, factId: rec.factId, fact: rec.fact })
+      out.push({ receivedAtMs: rec.receivedAtMs, factId: rec.factId, fact: rec.fact })
     }
     return out
   }
@@ -684,13 +591,13 @@ export class LogSession {
   /**
    * `familyFacts`, reaching before the domain's checkpoint when the session started from one: the
    * settled facts the checkpoint stands in for are fetched from the service (a page at a time),
-   * each in a statement the sequencer signed that commits to it, each fact's signature checked. They
+   * each with its own signed notary receipt, each fact's signature checked. They
    * are returned, not folded or kept. After the checkpoint, the local history answers.
    */
   fetchFamilyFacts(
     domain: string,
-    options: { readonly after?: { readonly height: number; readonly position: number }; readonly limit?: number } = {},
-  ): Promise<readonly { readonly height: number; readonly position: number; readonly factId: string; readonly fact: SignedFact }[]> {
+    options: { readonly after?: { readonly receivedAtMs: number; readonly factId: string }; readonly limit?: number } = {},
+  ): Promise<readonly { readonly receivedAtMs: number; readonly factId: string; readonly fact: SignedFact }[]> {
     return fetchFamilyFacts(this.#foreignAccess, domain, options)
   }
 
@@ -715,12 +622,10 @@ export class LogSession {
     const credential = credentialOf(rec.fact)
     return {
       domain,
-      height: rec.height,
-      position: rec.position,
       factId: rec.factId,
       authorHex: bytesToHex(rec.fact.author),
       authorTimeMs: rec.fact.authorTime,
-      statementTimeMs: rec.statementTimeMs,
+      receivedAtMs: rec.receivedAtMs,
       ...(credential !== null ? { credentialAccount: credential.accountId } : {}),
       ...(this.#authorityView?.withdrawn(rec.factId, Number.MAX_SAFE_INTEGER) === true ? { withdrawn: true as const } : {}),
       // Evidence (a guest's credential) is no part of what the fact asks
@@ -770,9 +675,13 @@ export class LogSession {
     const out: FoldedCommand[] = []
     for (let i = 0; i < settledCount; i++) {
       const rec = settled[i]!
-      out.push(describe(rec.factId, rec.fact, { height: rec.height, position: rec.position, statementTimeMs: rec.statementTimeMs }))
+      out.push(describe(rec.factId, rec.fact, { receivedAtMs: rec.receivedAtMs }))
     }
-    for (const fact of provisional) out.push(describe(computeFactId(fact), fact))
+    for (const fact of provisional) {
+      const id = computeFactId(fact)
+      const ms = captured.folded.interleavedSettlements?.get(id)
+      out.push(describe(id,fact,ms === undefined ? undefined : {receivedAtMs:ms}))
+    }
     return out
   }
 
@@ -781,24 +690,13 @@ export class LogSession {
     return this.#settledFactIds.get(domain)?.has(factId) ?? false
   }
 
-  /**
-   * Whether a fact's settled outcome is final: it is settled, every fact the service settled before
-   * it has been pulled (its position is inside the contiguous prefix the domain's cursor covers), and
-   * the settled fold has applied it. A fact can be settled before that (its own settlement arrives
-   * with the submit response while an earlier peer write has not been pulled yet); its outcome in the
-   * settled fold can then still change when the earlier write lands and the fold re-sorts.
-   */
+  /** The settled fold has applied this fact at or before both pulled watermarks. */
   isFinal(domain: string, factId: string): boolean {
-    if (!this.isSettled(domain, factId)) return false
-    const cursor = this.#cursors.get(domain) ?? 0
-    const history = this.#settledHistory.get(domain) ?? []
-    const applied = this.#settledEngines.get(domain)?.applied ?? 0
-    // Recent writes sit at the end of the settled history: search backwards
-    for (let i = Math.min(applied, history.length) - 1; i >= 0; i--) {
-      const rec = history[i]!
-      if (rec.factId === factId) return rec.position <= cursor
-    }
-    return false
+    return this.isSettled(domain,factId)
+  }
+
+  settledOutcome(domain: string, factId: string, part: number): CommandOutcomeRecord | undefined {
+    return this.#settledEngines.get(domain)?.engine.getOutcome(factId,part)
   }
 
   /** Under the domain lock, independently execute every claim before releasing a result.
@@ -829,25 +727,21 @@ export class LogSession {
         base = { engine: await this.#baseEngine(domain), applied: 0 }
         this.#settledEngines.set(domain, base)
       }
-      const last = base.applied > 0 ? this.#settledHistory.get(domain)![base.applied - 1]! : undefined
-      if (last !== undefined && last.position > (this.#cursors.get(domain) ?? 0)) return { kind: 'pending', reason: 'prefix-incomplete' } as const
       const hash = base.engine.getBinding(topic)
       // A topic bound since the fold's last fact has no fact of its program yet: its initial state
-      const latest = this.#authorityView?.latest().registers.bindings.get(topic)
+      const throughMs = Math.min(this.watermarkOf(domain)?.throughMs ?? 0,this.watermarkOf(AUTHORITY_DOMAIN)?.throughMs ?? 0)
+      const latest = this.#authorityView?.atTime(throughMs).registers.bindings.get(topic)
       const program = hash !== undefined ? this.#modulePrograms?.get(hash, domain)
         : latest !== undefined && latest.domain === domain && this.#modulePrograms !== null ? await this.#programFor(latest) : undefined
       if (program === undefined) return { kind: 'pending', reason: 'topic-not-bound' } as const
-      const read = this.#programReadContext(base.engine)
+      const read = this.#programReadContext(base.engine, throughMs)
       const state = hash !== undefined ? base.engine.getTopicState(topic) : structuredClone(latest!.initialState)
       if (hash === undefined) {
         read.topics[topic] = state
         read.topicPrograms.set(topic, program.hash)
       }
       const value = await program.query(state, input, read)
-      const cp = this.#checkpointBases.get(domain)
-      const cut: FinalCut = last !== undefined
-        ? { height: last.height, position: last.position, statementTimeMs: last.statementTimeMs }
-        : { height: cp?.height ?? 0, position: cp?.position ?? 0, statementTimeMs: null }
+      const cut: FinalCut = { throughMs }
       return { kind: 'final', value, binding: program.binding, cut } as const
     })
   }
@@ -857,124 +751,10 @@ export class LogSession {
     await this.#store?.flush()
   }
 
-  /** Move a domain's cursor (the authority's included) and the chain tip it reached, together. */
-  #setCursor(domain: string, position: number, tip: ChainTip | null = this.#chainTips.get(domain) ?? null): void {
-    // Both only move on: a pull that ran alongside a later one never takes either back
-    const current = domain === AUTHORITY_DOMAIN ? this.#authorityCursor : (this.#cursors.get(domain) ?? 0)
-    if (position < current) return
-    const held = this.#chainTips.get(domain) ?? null
-    if (held !== null && (tip === null || tip.height < held.height)) tip = held
-    if (tip !== null) this.#chainTips.set(domain, tip)
-    if (domain === AUTHORITY_DOMAIN) {
-      this.#authorityCursor = position
-      this.#store?.putAuthorityCursor(position, tip)
-      return
-    }
-    this.#cursors.set(domain, position)
-    this.#store?.putCursor(domain, position, tip)
-  }
-
-  /**
-   * Where this session's reading of the log stands against the sequencer's word: signed statements
-   * that conflict with ones it verified (those domains stop advancing), and settled authority facts
-   * its own replay refused. Empty while the log is consistent; a missing or late answer never adds
-   * to it (a gap is re-pulled, and reported in a sync's `rejected` while it lasts).
-   */
-  get divergence(): LogDivergence {
-    return {
-      statements: [...this.#divergence.values()],
-      authority: this.#authorityView === null ? [] : [...this.#authorityView.diverged],
-    }
-  }
-
-  /** The last statement of a domain's chain this session verified (`authority` for the authority domain). */
-  chainTipOf(domain: string): ChainTip | undefined {
-    return this.#chainTips.get(domain)
-  }
-
-  #noteDivergence(d: StatementDivergence): void {
-    if (this.#divergence.has(d.domain)) return
-    this.#divergence.set(d.domain, d)
-    this.#notifyChange(d.domain === AUTHORITY_DOMAIN ? [...this.#domainSpecs.keys()] : [d.domain])
-  }
-
-  #divergedRejection(domain: string): { factId: string; code: string; reason: string } {
-    const d = this.#divergence.get(domain)!
-    return { factId: `domain:${domain}`, code: 'DOMAIN_DIVERGED', reason: `${d.kind} at height ${d.height}: ${d.verifiedHash} vs ${d.conflictingHash}` }
-  }
-
-  /**
-   * Check a page's statements against `domain`'s verified chain: from the last statement verified,
-   * each next height must name its predecessor's hash and settle the positions that follow on (or
-   * none). Statements the page leaves out between are fetched by height (with `fill`). Entries of a
-   * statement that does not link are not taken; a signed conflict marks the domain diverged.
-   */
-  #walkChain(
-    domain: string,
-    cursor: number,
-    entries: readonly StoredLogEntry[],
-    statements: readonly DomainSettlementStatement[],
-    takeovers: readonly SequencerTakeover[],
-    fill: boolean,
-  ): Promise<ChainWalk> {
-    return walkChain(this.#syncAccess, domain, cursor, entries, statements, takeovers, fill)
-  }
-
-  /**
-   * Take a page's entries past `cursor` that the walk settled, in position order and without a
-   * gap, up to the first one this device holds no key for yet; then move the cursor, and the chain
-   * tip with it, to where it got. Entries past the verified chain wait for the next pull.
-   */
-  #ingestChainedPage(
-    domain: string,
-    cursor: number,
-    entries: readonly StoredLogEntry[],
-    walk: ChainWalk,
-  ): Promise<{ readonly reached: number; readonly lockedAt?: number; readonly newCount: number; readonly touched: boolean }> {
-    return ingestChainedPage(this.#syncAccess, domain, cursor, entries, walk)
-  }
-
-  /** Domains (`authority` included) whose kept history starts at height 0 (`LogSessionStore`). */
-  readonly #historyComplete = new Set<string>()
-
-  /**
-   * Keep the verified history a cursor move takes in: the linked statements up to `reached` past
-   * the current tip, and the entries taken. Call before the tip moves.
-   */
-  #keepHistory(
-    domain: string,
-    linked: readonly DomainSettlementStatement[],
-    reached: number,
-    entries: readonly { readonly entry: StoredLogEntry; readonly byReference: boolean }[],
-  ): void {
-    const store = this.#store
-    if (store === null) return
-    for (const { entry, byReference } of entries) store.putHistoryEntry(domain, entry, byReference)
-    const from = this.#chainTips.get(domain)?.height ?? -1
-    for (const st of linked) {
-      if (st.to > reached) break
-      if (st.height <= from) continue
-      store.putHistoryStatement(domain, st)
-      if (st.height === 0 && !this.#historyComplete.has(domain)) {
-        this.#historyComplete.add(domain)
-        store.markHistoryComplete(domain)
-      }
-    }
-  }
-
-  /**
-   * Link statements past a domain's verified tip that settle no entry (a domain's height 0 before
-   * its first write, an exported view, an authority link height), up to `tipHeight`: fetched by
-   * height, each in the sequencer chain, naming its predecessor and settling nothing. A pull never
-   * carries them (it pages entries), and a replica that restores its service needs them.
-   */
-  #linkEmptyTail(domain: string, tipHeight: number, takeovers: readonly SequencerTakeover[]): Promise<void> {
-    return linkEmptyTail(this.#syncAccess, domain, tipHeight, takeovers)
-  }
-
-  /** The chain tip a cursor at `reached` stands on: the last linked statement that settles nothing past it. */
-  #tipAt(domain: string, linked: readonly DomainSettlementStatement[], reached: number): ChainTip | null {
-    return tipAt(this.#syncAccess, domain, linked, reached)
+  watermarkOf(domain: string): { throughMs: number; count: number; lastReceivedAtMs: number } | undefined {
+    const cursor = this.#notaryCursors.get(domain)
+    if (!cursor) return undefined
+    return { throughMs: cursor.throughMs, lastReceivedAtMs: cursor.afterMs, count: domain === AUTHORITY_DOMAIN ? this.#authorityView?.size ?? 0 : (this.#notaryBases.get(domain)?.entryCount ?? 0) + (this.#settledFactIds.get(domain)?.size ?? 0) }
   }
 
   setOnline(online: boolean): void {
@@ -993,13 +773,13 @@ export class LogSession {
     return this.#lastBootResponse
   }
 
-  /** Optional custom authority predicate (e.g., gating commands on imported foreign cuts at exact committed height). */
+  /** Optional custom authority predicate (e.g., gating commands on imported foreign cuts at a verified receipt cut). */
   setAuthorityChecker(
     checker: (
       principalHex: string,
       action: string,
       resource: string,
-      foreignImports?: Readonly<Record<string, ForeignImportCutRef>>,
+      foreignImports?: Readonly<Record<string, ForeignImportCut>>,
     ) => boolean,
   ): void {
     this.#authorityChecker = checker
@@ -1017,33 +797,13 @@ export class LogSession {
     return this.#authorityView
   }
 
-  /**
-   * The authority height this device has verified: its verified chain tip, which counts heights
-   * that settled no fact (a write after a quiet spell links a fresh one), so never below the view's
-   * last fact. A domain fact linking a height at or below it folds settled.
-   */
-  #authorityReached(): number {
-    return Math.max(this.#authorityView?.height ?? 0, this.#chainTips.get(AUTHORITY_DOMAIN)?.height ?? 0)
-  }
-
-  #authorityCursor = 0
-  #chainFor: { readonly takeovers: readonly SequencerTakeover[]; readonly chain: SequencerChain } | null = null
-
   #ensureAuthorityView(genesis: DomainLogGenesis): LogAuthorityView {
     if (this.#authorityView === null) {
-      this.#authorityView = this.#newAuthorityView(genesis)
+      this.#authorityView = new LogAuthorityView(genesis)
       // Folds made without the log's authority are redone under it
       this.#settledEngines.clear()
     }
     return this.#authorityView
-  }
-
-  /** An authority view of this log: from the genesis, or from a verified `base` (a checkpoint's). */
-  #newAuthorityView(
-    genesis: DomainLogGenesis,
-    base?: { readonly height: number; readonly registers: AuthorityRegisters; readonly evaluation: ReferenceResult },
-  ): LogAuthorityView {
-    return newAuthorityView(this.#authorityAccess, genesis, base)
   }
 
   /** Pull the authority domain's new facts and fold them; returns how many were new. One pull at a time. */
@@ -1091,10 +851,13 @@ export class LogSession {
    * Bring an engine's bindings to the log's on-log bindings at authority height `height`: each
    * topic bound in this domain runs its pinned module (fetched from the host when absent).
    */
-  async #syncBindings(engine: DomainFoldEngine, domain: string, height: number): Promise<void> {
+  async #syncBindings(engine: DomainFoldEngine, domain: string, cutTimeMs: number): Promise<void> {
     if (this.#authorityView === null || this.#modulePrograms === null) return
-    for (const b of this.#authorityView.bindings(height).values()) {
-      if (b.domain !== domain || engine.getBinding(b.topic) === b.programHash) continue
+    for (const b of this.#authorityView.bindings(cutTimeMs).values()) {
+      // A checkpoint restores binding hashes independently of the local
+      // program registry. A matching hash alone does not make it executable.
+      if (b.domain !== domain) continue
+      if (engine.getBinding(b.topic) === b.programHash && engine.hasProgram(b.programHash)) continue
       const program = await this.#programFor(b)
       if (!engine.hasProgram(program.hash)) engine.registerProgram(program)
       engine.rebind(b.topic, program.hash, b.initialState)
@@ -1191,38 +954,21 @@ export class LogSession {
     }
   }
 
-  // ── Checkpoints: a domain's settled state as data, so a reader starts from it, not from height 0 ──
+  // ── Checkpoints: a domain's settled state as data, so a reader starts from it, not from genesis ──
 
-  /** Domains whose settled fold starts from a checkpoint instead of the genesis (`installCheckpoints`). */
-  readonly #checkpointBases = new Map<string, LogCheckpointBase>()
 
   /** Where a domain's settled fold starts: its checkpoint, if it booted from one. */
-  checkpointBaseOf(domain: string): { readonly height: number; readonly position: number; readonly withdrawn: number } | undefined {
-    const b = this.#checkpointBases.get(domain)
-    return b === undefined ? undefined : { height: b.height, position: b.position, withdrawn: b.withdrawn ?? 0 }
+  checkpointBaseOf(domain: string) {
+    const notary = this.#notaryBases.get(domain)
+    if (notary) return { throughMs: notary.throughMs, authorityThroughMs: notary.authorityThroughMs, entryCount: notary.entryCount, withdrawn: notary.withdrawn ?? 0 }
   }
 
-  /**
-   * The domain's settled state at its verified chain tip, as a checkpoint bundle: the state, the
-   * content it references (SQLite pages and the like), and the authority registers at the height
-   * the tip links, so a reader needs no history before it. `null` while settled facts wait to be
-   * folded or the tip is not yet reached. `stateRoot` is what a claim signs.
-   */
+  /** Export the settled fold and referenced content at the minimum of the verified authority and domain watermarks. */
   exportCheckpoint(domain: string): Promise<LogCheckpointBundle | null> {
     return exportCheckpoint(this.#checkpointsAccess, domain)
   }
 
-  /**
-   * Start empty domains from checkpoints instead of their history. Each bundle must hash to its
-   * claim's output root, the claim must name the domain's statement the bundle stands at, that
-   * statement and the authority statement it links must be signed in the sequencer chain, and the
-   * bundle's authority registers must rebuild the authority root that statement signs: so the
-   * reader takes only the sequencer's word (as it does for order) plus the claimer's for the fold.
-   * `trust` decides whose claims count; the default takes a claimer that held one of
-   * `trustedRoles` (owner or admin) in those verified registers. The authority starts from the
-   * lowest checkpoint's height, so every domain's later facts fold under heights it can answer.
-   * Returns the domains installed and why others were not (they replay from the genesis instead).
-   */
+  /** Verify the signed fold commitment and publisher role at the authority cut before installing the base. Refused domains replay instead. */
   installCheckpoints(
     candidates: readonly { readonly checkpoint: BootCheckpoint; readonly bundle: Uint8Array }[],
     options?: {
@@ -1586,11 +1332,7 @@ export class LogSession {
     if (!res.ok) throw new Error(`LOCKBOXES_REJECTED:${res.reason}`)
   }
 
-  /**
-   * Whether this device holds the log's whole verified history (every domain's chain from height
-   * 0, the authority's included, none diverged or waiting for a key), so it can give a service that
-   * lost the log its history back (`restoreHost`). Needs a device store, which keeps the history.
-   */
+  /** Whether this device can offer its locally held history from genesis for restoration. Receipts do not prove completeness. */
   get canRestoreHost(): boolean {
     return this.#unrestorable() === null
   }
@@ -1599,40 +1341,19 @@ export class LogSession {
     if (this.#store === null) return 'no device store keeps the history'
     if (this.#genesis === null) return 'the genesis is not held'
     for (const domain of [AUTHORITY_DOMAIN, ...this.#domainSpecs.keys()]) {
-      if (!this.#historyComplete.has(domain) || !this.#chainTips.has(domain)) return `${domain}: the history is not held from height 0`
-      if (this.#divergence.has(domain)) return `${domain}: diverged`
+      if (!this.#notaryCursors.has(domain) || this.#notaryBases.has(domain)) return `${domain}: no history from genesis`
       if (this.#locked.has(domain)) return `${domain}: waiting for a key`
     }
     return null
   }
 
-  /**
-   * The history this device verified and keeps (`LogSessionStore`), for anyone to check against
-   * the log's sequencer without it (`verifyLogHistory`). `{ domain, fromHeight, toHeight }`: the
-   * domain's statements in that range (from height 0, at most `LOG_HISTORY_MAX_STATEMENTS`) with
-   * every entry they settle; `{ factIds }`: those facts (at most `LOG_HISTORY_MAX_FACTS`), each
-   * signed by its author (the plaintext of a sealed one, as this device reads it: the export
-   * discloses it), with the statement that settles it and that statement's entries once this
-   * device holds it, or none while the write is on its way. The authority's chain from height 0
-   * through the height those statements link (through its tip when an entry's body was withdrawn)
-   * comes with them when this device holds it from height 0, so a verifier replays who held which
-   * role. Fails with `LOG_HISTORY_NOT_HELD` for history this device does not keep.
-   */
+  /** Export the locally held signed facts and notary receipts, by time range or fact id. Sealed facts named by id disclose their plaintext. */
   exportHistory(request: LogHistoryRequest): Promise<LogHistoryExport> {
     return exportHistory(this.#recoveryAccess, request)
   }
 
-  /**
-   * Give the log back to its service when the service lost it (answers `LOG_NOT_FOUND`: its store
-   * was lost or the log deleted) but kept its sequencer identity: push the history this device
-   * verified (`restoreLog`; this device must hold it whole, `canRestoreHost`, and be an admin of
-   * the log), then store this device's own lockboxes again (for every group epoch key it holds).
-   * The service does not get back what the history does not carry: other members' lockboxes (an
-   * admitter seals them again), subscriptions, exported views, checkpoint claims and content.
-   * Statements the service signed after this device's last sync are lost with it, so restore from
-   * the replica that synced last. A service that holds the log answers `restored: false`.
-   */
-  restoreHost(): Promise<{ readonly restored: boolean; readonly statements: number; readonly entries: number; readonly lockboxes: number }> {
+  /** Restore the locally held verified entries onto a service with the genesis notary key. Checkpoints, other recipients’ lockboxes and exported views are not reconstructed. */
+  restoreHost(): Promise<{ readonly restored: boolean; readonly entries: number; readonly lockboxes: number }> {
     return restoreHost(this.#recoveryAccess)
   }
 
@@ -1651,12 +1372,15 @@ export class LogSession {
   }
 
 
-  /** A group epoch's on-log entry, proven against an authority root the log's sequencer signed. */
+  /** Read the group commitment from replayed authority, bound to the pinned genesis. */
   async #onLogGroupEpoch(group: string, epoch: number): Promise<{ readonly keyCommitment: string; readonly pseudonyms: readonly string[] }> {
     if (!this.host) throw new Error('SESSION_NO_HOST')
     const genesis = await this.host.genesisOf(this.logId)
     if (genesis.logId !== this.logId || computeGenesisLogId(genesis) !== this.logId) throw new Error('GROUP_EPOCH_PROOF_UNBOUND')
-    return verifyGroupEpochProof(genesis, group, epoch, await this.host.proveGroupEpoch(this.logId, group, epoch))
+      const g = this.#authorityView?.latest().registers.groups.get(group)
+      const keyCommitment = g?.commitments.get(epoch)
+      if (keyCommitment === undefined) throw new Error(`GROUP_EPOCH_NOT_ON_LOG:${group}@${epoch}`)
+      return { keyCommitment, pseudonyms: [...(g?.pseudonyms.get(epoch) ?? [])] }
   }
 
   /**
@@ -1670,6 +1394,11 @@ export class LogSession {
     if (!this.host) return null
     const lb = await this.fetchLockbox(group, epoch, this.identity.publicKeyHex)
     if (lb === null) return null
+    // A rotation notice or a stale-epoch write can arrive before this replica has pulled
+    // the authority receipt that commits the new key. Verify that cut before opening the box.
+    if (!this.#authorityView?.latest().registers.groups.get(group)?.commitments.has(epoch)) {
+      await this.#pullAuthority()
+    }
     try {
       return await this.#openLockbox(lb, group, epoch)
     } catch (err) {
@@ -1745,6 +1474,32 @@ export class LogSession {
     })
   }
 
+  // Read only a window around the fault. The enclosing tree can span a
+  // whole filesystem. Its cached bytes and unrelated branches do not count
+  // towards the window or make a small scan fall back to serial faults.
+  #readAheadWindow(engine: DomainFoldEngine, missing: string): string[] {
+    const cas = this.#modulePrograms?.options.cas
+    if (!cas || engine.label !== 'public') return []
+    const queue = new Set<string>()
+    const add = (hash: string) => { if (queue.size < 4096) queue.add(hash) }
+    for (const hash of contentResourceHashes([...engine.topicStates().values()])) add(hash)
+    for (const hash of queue) {
+      const node = cas.getSyncView(hash, 'public')
+      if (!node) continue
+      const start = node.links.indexOf(missing)
+      if (start >= 0) {
+        const batch = [missing]
+        for (let i = 1; i < node.links.length && batch.length < 24; i++) {
+          const child = node.links[(start + i) % node.links.length]!
+          if (!cas.getSyncView(child, 'public')) batch.push(child)
+        }
+        return batch
+      }
+      for (const child of node.links) add(child)
+    }
+    return []
+  }
+
   /**
    * `engine.applyBatch`, fetching from the log's content what a fact's program needs as the fold
    * asks for it (an interruption naming `missing` content) and going on from that fact. Rejects
@@ -1752,7 +1507,9 @@ export class LogSession {
    * when the content cannot be fetched: a hash in `tried` (already fetched for in this pass) is not
    * asked for again.
    */
-  async #fold(engine: DomainFoldEngine, params: ApplyBatchParams, tried = new Set<string>(), fetchMissing = (hashes: readonly string[]) => this.fetchContent(hashes)): Promise<ApplyBatchResult> {
+  async #fold(engine: DomainFoldEngine, params: ApplyBatchParams, tried = new Set<string>(), fetchMissing?: (hashes: readonly string[]) => Promise<number>): Promise<ApplyBatchResult> {
+    const fetch = fetchMissing ?? ((hashes: readonly string[]) => this.fetchContent(hashes))
+    let windows = fetchMissing === undefined && engine.label === 'public' ? 16 : 0
     const outcomes: CommandOutcomeRecord[] = []
     let done = 0
     let fuel = params.statementFuelUsed ?? 0
@@ -1769,7 +1526,20 @@ export class LogSession {
         const fresh = err.reason === 'missing-content' ? err.missing.filter(h => !tried.has(h)) : []
         if (fresh.length > 0) {
           for (const h of fresh) tried.add(h)
-          if (await fetchMissing(fresh).then(() => true, () => false)) continue
+          if (windows > 0 && fresh.length === 1) {
+            windows--
+            const batch = this.#readAheadWindow(engine, fresh[0]!)
+            const cas = this.#modulePrograms?.options.cas
+            const host = this.host
+            if (batch.length > 1 && cas && host) {
+              const limits = { maxRoots: 24, maxNodes: 24, maxEdges: 2048, maxBytes: 512 * 1024 }
+              const loaded = await fetchBoundedContent(cas, batch, limits,
+                hashes => host.getContent(this.logId, hashes, { encodings: ['deflate-raw'] }), 'nodes').then(() => true, () => false)
+              if (loaded) continue
+              windows = 0 // Never let an unavailable neighbour block a required read.
+            }
+          }
+          if (await fetch(fresh).then(() => true, () => false)) continue
         }
         throw new FoldInterruptedError({
           reason: err.reason,
@@ -1892,20 +1662,6 @@ export class LogSession {
     return genesis
   }
 
-  /**
-   * The statements of a page that settle its entries: each signed by the sequencer of its epoch
-   * (following the log's takeovers), and its delta root recomputed from the page's entries in its
-   * range. Entries without such a statement are not taken as settled.
-   */
-  #settlingStatements(
-    domain: string,
-    entries: readonly StoredLogEntry[],
-    statements: readonly DomainSettlementStatement[],
-    takeovers: readonly SequencerTakeover[],
-  ): Promise<Map<number, DomainSettlementStatement>> {
-    return settlingStatements(this.#syncAccess, domain, entries, statements, takeovers)
-  }
-
   /** How far the service's clock is ahead of this device's: requests are signed in its time. */
   #skewMs = 0
 
@@ -2023,7 +1779,7 @@ export class LogSession {
     this.#guestCredential = credential
   }
 
-  #makeAuthorityOracle(foreignImports?: Readonly<Record<string, ForeignImportCutRef>>): AuthorityOracle {
+  #makeAuthorityOracle(foreignImports?: Readonly<Record<string, ForeignImportCut>>): AuthorityOracle {
     return {
       can: (principalHex, action, resource, position) => {
         if (this.#authorityChecker) {
@@ -2174,14 +1930,14 @@ export class LogSession {
    * topic runs and the latest grants, the surfaces a write's fold context hands it
    * (`ProgramReadContext`), so nested reads and SQL `chronolog_*` functions answer alike.
    */
-  #programReadContext(engine: DomainFoldEngine): { label: string; topics: Record<string, unknown>; topicPrograms: Map<string, string>; authorityGrants: Readonly<Record<string, readonly string[]>> | undefined; foldHeads: DomainFoldHeads } {
+  #programReadContext(engine: DomainFoldEngine, authorityTimeMs = Number.MAX_SAFE_INTEGER): { label: string; topics: Record<string, unknown>; topicPrograms: Map<string, string>; authorityGrants: Readonly<Record<string, readonly string[]>> | undefined; foldHeads: DomainFoldHeads } {
     const topics: Record<string, unknown> = {}
     for (const [t, v] of engine.topicStates()) topics[t] = v
     return {
       label: engine.label,
       topics,
       topicPrograms: new Map(engine.topicPrograms()),
-      authorityGrants: this.#authorityView?.grants(Number.MAX_SAFE_INTEGER),
+      authorityGrants: this.#authorityView?.grants(authorityTimeMs),
       foldHeads: copyFoldHeads(engine.foldHeads()),
     }
   }
@@ -2200,9 +1956,7 @@ export class LogSession {
    * Pass `afterBoot` only when continuing the same sync immediately after `bootFromHost`.
    */
   async syncWithHost(afterBoot?: BootResponse): Promise<SessionSyncResult> {
-    let first = await this.#syncWithHostOnce(afterBoot === this.#lastBootResponse ? afterBoot : undefined)
-    // Handed over: follow the log to its new sequencer and sync there
-    if (first.rejected.some(r => r.code === 'LOG_HANDED_OVER') && (await this.followSuccessor())) first = await this.#syncWithHostOnce()
+    const first = await this.#syncWithHostOnce(afterBoot === this.#lastBootResponse ? afterBoot : undefined)
     // What the fold ran for others, attested and sent in the same sync
     if (this.#pendingAttestations.size > 0 && (await this.publishAttestations()) > 0) {
       const next = await this.#syncWithHostOnce()
@@ -2220,14 +1974,6 @@ export class LogSession {
     return publishAttestations(this.#derivationAccess)
   }
 
-  /**
-   * Move to the service a handover named, when the log's takeover chain (checked from its genesis)
-   * moved past the current service and its latest takeover names an endpoint whose service is that
-   * sequencer. Needs `resolveService`. Returns whether the session moved.
-   */
-  followSuccessor(): Promise<boolean> {
-    return followSuccessor(this.#syncAccess)
-  }
 
   #syncWithHostOnce(afterBoot?: BootResponse): Promise<SessionSyncResult> {
     return syncWithHostOnce(this.#syncAccess, afterBoot)
@@ -2286,15 +2032,91 @@ export class LogSession {
   }
 
   #noteInvalidEntry(domain: string, entry: StoredLogEntry, reason: string): void {
-    this.#invalidEntries.push({ domain, position: entry.position, statementHeight: entry.statementHeight, reason })
+    this.#invalidEntries.push({domain, factId:entry.factId, receivedAtMs:entry.receipt.receivedAtMs, reason})
     if (this.#invalidEntries.length > MAX_INVALID_ENTRY_DIAGNOSTICS) this.#invalidEntries.shift()
+  }
+
+  readonly #notaryFacts = new Map<string, Map<string, NotaryReceipt>>()
+  readonly #notaryCursors = new Map<string, NotaryCursor>()
+  readonly #notaryBases = new Map<string, NotaryCheckpointBase>()
+
+  async #ingestNotary(domain: string, entries: readonly StoredLogEntry[]): Promise<{ added: number; locked: boolean }> {
+    const genesis = await this.#logGenesis()
+    const spec = domain === AUTHORITY_DOMAIN ? AUTHORITY_SPEC : this.#domainSpecs.get(domain)
+    if (!spec) throw new Error('NOTARY_DOMAIN_UNKNOWN')
+    let added = 0
+    for (const e of entries) {
+      if (!validReceiptedEntry(genesis,spec,e)) throw new Error('NOTARY_RECEIPT_INVALID')
+      if (domain === AUTHORITY_DOMAIN) continue
+      const base = this.#notaryBases.get(domain)
+      if (base && e.receipt.receivedAtMs <= base.throughMs) continue
+      if (e.pruned && !e.publicFact && !e.encryptedEnvelope && spec.order === 'arrival') {
+        if (this.#notaryFacts.get(domain)?.has(e.factId)) continue
+        this.#prunedBehind.add(domain)
+        return {added, locked:true}
+      }
+      const result = await this.#ingestStoredEntry(domain,e)
+      if (result === 'locked') {
+        this.#locked.set(domain, { group: e.label, epoch: e.encryptedEnvelope!.epoch })
+        return { added, locked: true }
+      }
+      if (result === 'invalid') throw new Error('NOTARY_FACT_INVALID')
+      if (result === 'new') added++
+      this.#store?.putReceived(e)
+    }
+    if (domain === AUTHORITY_DOMAIN) {
+      const view = this.#ensureAuthorityView(genesis)
+      const oldest = entries.reduce((t,e) => view.has(e.factId) ? t : Math.min(t,e.receipt.receivedAtMs),Infinity)
+      if (oldest <= (this.#notaryCursors.get(domain)?.throughMs ?? -1)) this.#settledEngines.clear()
+      added = view.ingestReceipted(entries)
+      for (const e of entries) this.#store?.putReceived(e)
+      if (added) { this.#onBindings?.(); await this.#applyNewBindings() }
+    }
+    return { added, locked: false }
+  }
+
+  async #pullNotary(domain: string): Promise<number> {
+    const genesis = await this.#logGenesis()
+    const cursor = this.#notaryCursors.get(domain)
+    const base = this.#notaryBases.get(domain)
+    let lastReceivedAtMs = cursor?.afterMs ?? 0
+    let afterMs = Math.max(0, lastReceivedAtMs - (genesis.watermarkLagMs), base ? base.throughMs + 1 : 0)
+    let afterFactId: string | undefined, added = 0
+    for (;;) {
+      const response = await this.#withHostClock(() => this.host!.pullAfter(this.logId, domain, afterMs, { limit: PULL_PAGE_ENTRIES, ...(afterFactId ? { afterFactId } : {}),
+        ...(domain === AUTHORITY_DOMAIN || this.#domainSpecs.get(domain)?.label === 'public' ? {} : { reader: this.#request('pull', this.logId, { domain }) }) }))
+      if (!Number.isSafeInteger(response.throughMs) || response.throughMs < 0) throw new Error('NOTARY_PULL_INVALID')
+      const page = await this.#ingestNotary(domain, response.entries)
+      added += page.added
+      if (page.locked) break
+      for (const e of response.entries) lastReceivedAtMs = Math.max(lastReceivedAtMs, e.receipt.receivedAtMs)
+      if (!response.more) {
+        const next = { afterMs: lastReceivedAtMs, afterFactId: response.entries.at(-1)?.factId ?? cursor?.afterFactId ?? '', throughMs: Math.max(cursor?.throughMs ?? 0, response.throughMs) }
+        this.#notaryCursors.set(domain, next)
+        this.#store?.putNotaryCursor(domain, next)
+        this.#locked.delete(domain)
+        break
+      }
+      const last = response.entries.at(-1)?.receipt
+      if (!last || last.receivedAtMs < afterMs || (last.receivedAtMs === afterMs && last.factId <= (afterFactId ?? ''))) throw new Error('NOTARY_PAGE_STALLED')
+      afterMs = last.receivedAtMs; afterFactId = last.factId
+    }
+    if (domain !== AUTHORITY_DOMAIN) {
+      if (base?.lastAuthorKey && [...(this.#notaryFacts.get(domain) ?? [])].some(([id, receipt]) => {
+        const t = this.#knownFacts.get(domain)!.get(id)!.authorTime ?? 0
+        return receipt.receivedAtMs > base.throughMs && (t < base.lastAuthorKey!.authorTime || (t === base.lastAuthorKey!.authorTime && id <= base.lastAuthorKey!.factId))
+      })) {
+        this.#notaryBases.delete(domain); this.#notaryCursors.delete(domain); this.#settledEngines.delete(domain); this.#store?.dropNotaryBase(domain)
+        return added + await this.#pullNotary(domain)
+      }
+      await this.#rebuildDomainEngine(domain)
+    }
+    return added
   }
 
   async #ingestStoredEntry(
     domain: string,
     entry: StoredLogEntry,
-    statement?: DomainSettlementStatement,
-    deferRebuild = false,
   ): Promise<'new' | 'known' | 'locked' | 'invalid' | 'withdrawn'> {
     const known = this.#knownFacts.get(domain)!
     let fact: SignedFact | null = null
@@ -2305,7 +2127,7 @@ export class LogSession {
       return 'invalid'
     }
     if (entry.publicFact !== undefined) {
-      if (!targetMatchesLog(entry.publicFact.target, this.#genesis ?? { logId: this.logId }) || !verifySignedFact(entry.publicFact)) return 'invalid'
+      // Receipt, body hash, author signature and target were checked together before ingestion.
       fact = entry.publicFact
     } else if (entry.encryptedEnvelope !== undefined) {
       const env = entry.encryptedEnvelope
@@ -2325,67 +2147,21 @@ export class LogSession {
     if (!fact) return 'invalid'
     // Always the id this device computes: a host-supplied id could overwrite another known fact
     const factId = computeFactId(fact)
+    if (entry.receipt) {
+      if (entry.encryptedEnvelope?.outerNoticeHeader && entry.factId !== factId) throw new Error('NOTARY_FACT_MISMATCH')
+      let receipts = this.#notaryFacts.get(domain)
+      if (!receipts) {
+        receipts = new Map()
+        this.#notaryFacts.set(domain, receipts)
+      }
+      const prior = receipts.get(factId)
+      if (!prior || entry.receipt.receivedAtMs < prior.receivedAtMs || (entry.receipt.receivedAtMs === prior.receivedAtMs && entry.factId < prior.factId)) receipts.set(factId, entry.receipt)
+    }
     const isNew = !known.has(factId)
     known.set(factId, fact)
-    this.#ingestClaims(fact, statement?.time)
+    this.#ingestClaims(fact,entry.receipt.receivedAtMs)
     if (isNew) this.#store?.putFact(domain, factId, fact)
-    if (statement !== undefined) {
-      this.#recordSettledCommand(domain, fact, statement, factId, entry.position)
-    }
-    if (!deferRebuild) {
-      await this.#rebuildDomainEngine(domain)
-    }
     return isNew ? 'new' : 'known'
-  }
-
-  #recordSettledCommand(
-    domain: string,
-    fact: SignedFact,
-    statement: DomainSettlementStatement,
-    knownFactId?: string,
-    position?: number,
-  ): void {
-    const history = this.#settledHistory.get(domain)!
-    const idSet = this.#settledFactIds.get(domain)!
-    const factId = knownFactId ?? computeFactId(fact)
-    if (idSet.has(factId)) return
-    idSet.add(factId)
-    this.#store?.putSettlement(domain, factId, {
-      height: statement.height,
-      position: position ?? statement.to,
-      statementTimeMs: statement.time,
-      links: statement.links,
-    })
-    // A fact the domain's checkpoint already holds the effect of: settled, never folded again
-    const cp = this.#checkpointBases.get(domain)
-    if (cp !== undefined && statement.height <= cp.height) return
-    // A statement settles a batch: within it, entries go in position order. A record arriving out
-    // of order is inserted in place; only one landing before what the settled engine already folded
-    // makes it fold again from the start
-    const at = position ?? statement.to
-    const rec = { height: statement.height, position: at, factId, fact, statementTimeMs: statement.time, links: statement.links }
-    const before = (r: SettledCommandRecord) => r.height < rec.height || (r.height === rec.height && r.position < at)
-    let lo = history.length
-    if (lo > 0 && !before(history[lo - 1]!)) {
-      lo = 0
-      let hi = history.length
-      while (lo < hi) {
-        const mid = (lo + hi) >>> 1
-        if (before(history[mid]!)) lo = mid + 1
-        else hi = mid
-      }
-    }
-    const live = this.#liveFold.get(domain)
-    if (live !== undefined && live.settled === history && lo < live.settledCount) {
-      // The live fold (and snapshots of it) hold this array: they keep the order they folded
-      const copy = history.slice()
-      copy.splice(lo, 0, rec)
-      this.#settledHistory.set(domain, copy)
-    } else {
-      history.splice(lo, 0, rec)
-    }
-    const base = this.#settledEngines.get(domain)
-    if (base !== undefined && lo < base.applied) this.#settledEngines.delete(domain)
   }
 
   /**
@@ -2394,16 +2170,16 @@ export class LogSession {
    */
   async #baseEngine(domain: string): Promise<DomainFoldEngine> {
     const engine = this.#freshEngine(domain)
-    const cp = this.#checkpointBases.get(domain)
+    const cp = this.#notaryBases.get(domain)
     if (cp === undefined) return engine
     if (this.#authorityView !== null && this.#modulePrograms !== null) {
-      for (const b of this.#authorityView.bindings(cp.authorityHeight).values()) {
+      for (const b of this.#authorityView.bindings(cp.authorityThroughMs).values()) {
         if (b.domain !== domain) continue
         const program = await this.#programFor(b)
         if (!engine.hasProgram(program.hash)) engine.registerProgram(program)
       }
     }
-    engine.importState(cp.state)
+    engine.importState({...cp.state,settledHeight:-1})
     return engine
   }
 
@@ -2454,74 +2230,58 @@ export class LogSession {
   }
 
   async #rebuildDomainEngineNow(domain: string): Promise<void> {
-    let base = this.#settledEngines.get(domain)
-    if (base === undefined) {
-      base = { engine: await this.#baseEngine(domain), applied: 0 }
-      this.#settledEngines.set(domain, base)
+    const view = this.#authorityView
+    const receipts = this.#notaryFacts.get(domain)
+    const watermark = Math.min(this.#notaryCursors.get(domain)?.throughMs ?? -1, this.#notaryCursors.get(AUTHORITY_DOMAIN)?.throughMs ?? -1)
+    const rows = [...this.#knownFacts.get(domain)!].map(([id, fact]) => ({ id, fact, receipt: receipts?.get(id) }))
+    const arrival = this.#domainSpecs.get(domain)!.order === 'arrival'
+    const time = (r: typeof rows[number]) => arrival ? r.receipt?.receivedAtMs ?? Infinity : r.fact.authorTime ?? 0
+    const pending = new Map(this.#pendingOutbox.map((e,i) => [e.factId,i]))
+    rows.sort((a,b) => {
+      if (arrival && !a.receipt && !b.receipt) return (pending.get(a.id) ?? Infinity) - (pending.get(b.id) ?? Infinity)
+      const left = arrival ? a.receipt?.factId ?? a.id : a.id
+      const right = arrival ? b.receipt?.factId ?? b.id : b.id
+      return time(a) - time(b) || (left < right ? -1 : left > right ? 1 : 0)
+    })
+    const final = rows.filter(r => r.receipt && r.receipt.receivedAtMs <= watermark)
+    const base = this.#notaryBases.get(domain)
+    const fresh = async () => {
+      const engine = this.#freshEngine(domain)
+      if (base) { await this.#syncBindings(engine, domain, base.authorityThroughMs); engine.importState({...base.state,settledHeight:-1}) }
+      return engine
     }
-    const settled = this.#settledHistory.get(domain) ?? []
-    const settledIds = this.#settledFactIds.get(domain) ?? new Set<string>()
-    // Content fetched for in this pass (asked for once, whichever fold needs it)
     const tried = new Set<string>()
-    // Where the fold stopped on a fault of this device: the settled fold goes no further than the
-    // fact before it, and stays there until a later pass gets past it
     let interruption: FoldInterruptedError | null = null
-    let applied = base.applied
-    for (let i = base.applied; i < settled.length; i++) {
-      const rec = settled[i]!
-      // A command folds under the authority its statement links: wait for the authority to get there
-      if (this.#authorityView !== null && rec.links.authorityHeight > this.#authorityReached()) break
-      await this.#syncBindings(base.engine, domain, rec.links.authorityHeight)
-      // Replay each settled command strictly against its exact committed `links.foreignImports` cut!
-      try {
-        await this.#fold(base.engine, {
-          facts: [rec.fact],
-          authorityPosition: rec.links.authorityHeight,
-          authority: this.#makeAuthorityOracle(rec.links.foreignImports),
-          statementTimeMs: rec.statementTimeMs,
-          isSettled: true,
-          height: rec.height,
-        }, tried)
-      } catch (err) {
-        if (!(err instanceof FoldInterruptedError)) throw err
-        interruption = err
-        break
+    const apply = async (engine: DomainFoldEngine, items: typeof rows) => {
+      let applied = 0
+      for (const r of items) {
+        const at = r.receipt?.receivedAtMs ?? Number.MAX_SAFE_INTEGER
+        await this.#syncBindings(engine, domain, at)
+        try {
+          await this.#fold(engine, { facts: [r.fact], authorityPosition: at, authority: this.#makeAuthorityOracle(view ? Object.fromEntries(view.atTime(at).registers.imports) : undefined), statementTimeMs: r.receipt?.receivedAtMs ?? r.fact.authorTime ?? 0, isSettled: !!r.receipt && at <= watermark }, tried)
+        } catch (err) { if (!(err instanceof FoldInterruptedError)) throw err; interruption = err; break }
+        applied++
       }
-      applied = i + 1
+      return applied
     }
-    base.applied = applied
-    const engine = base.engine.clone()
-    await this.#syncBindings(engine, domain, Number.MAX_SAFE_INTEGER)
-
-    // Apply any remaining provisional (unsequenced / P2P) facts in canonical authored order
-    const known = this.#knownFacts.get(domain)!
-    const provisional: SignedFact[] = []
-    for (const [id, f] of known.entries()) {
-      if (!settledIds.has(id)) provisional.push(f)
-    }
-    // Settled commands still waiting for their authority height go on as provisional
-    for (let i = applied; i < settled.length; i++) provisional.push(settled[i]!.fact)
-    if (provisional.length > 0) {
-      provisional.sort(compareFactOrder)
-      const latestForeign = Object.fromEntries(this.#latestForeignCut.entries())
-      try {
-        await this.#fold(engine, {
-          facts: provisional,
-          authorityPosition: Number.MAX_SAFE_INTEGER,
-          authority: this.#makeAuthorityOracle(latestForeign),
-          statementTimeMs: provisional[provisional.length - 1]!.authorTime ?? 0,
-          isSettled: false,
-        }, tried)
-      } catch (err) {
-        if (!(err instanceof FoldInterruptedError)) throw err
-        // The facts after it wait with it (no outcome), in the order they fold in
-        interruption ??= err
-      }
-    }
+    const cached = this.#settledEngines.get(domain)
+    const previous = this.#settledHistory.get(domain) ?? []
+    const startAt = cached && cached.applied <= final.length && previous.slice(0,cached.applied).every((e,i) => e.factId === final[i]?.id && e.receivedAtMs === final[i]?.receipt?.receivedAtMs) ? cached.applied : 0
+    const settled = startAt ? cached!.engine : await fresh()
+    const applied = startAt + await apply(settled, final.slice(startAt))
+    this.#settledEngines.set(domain, { engine: settled, applied })
+    this.#settledFactIds.set(domain, new Set(final.slice(0, applied).map(r => r.id)))
+    const records = final.map(r => ({ factId:r.id, fact:r.fact, receivedAtMs:r.receipt!.receivedAtMs }))
+    this.#settledHistory.set(domain, records)
+    const prefix = final.every((r, i) => rows[i] === r)
+    const live = prefix ? settled.clone() : await fresh()
+    const start = prefix ? applied : 0
+    const count = interruption ? start : start + await apply(live, rows.slice(start))
+    if (view) await this.#syncBindings(live, domain, Number.MAX_SAFE_INTEGER)
     this.#setInterruption(domain, interruption)
-    this.#engines.set(domain, engine)
-    this.#liveFold.set(domain, { settled, settledCount: applied, provisional })
-    this.#notifyChange([domain])
+    this.#engines.set(domain, live)
+    this.#liveFold.set(domain, { settled: prefix ? records : [], settledCount: prefix ? applied : 0, ...(!prefix ? {interleavedSettlements:new Map(final.slice(0,applied).map(r=>[r.id,r.receipt!.receivedAtMs]))} : {}), provisional: rows.slice(prefix ? applied : 0, count).map(r => r.fact) })
+    if (!cached || applied !== startAt || count !== applied || previous.length !== records.length) this.#notifyChange([domain])
   }
 
   // --- Content-Intrinsic P2P Negentropy Reconciliation (§11.1) ---
@@ -2646,7 +2406,7 @@ export class LogSession {
 
   /**
    * Import view `viewName` of `sourceLogId` (served by `sourceHost`) under `alias`, or move a declared
-   * import to the source's latest cut (or `atHeight`). A new alias is declared (needs `bind`, the
+   * import to the source's latest cut (or `cutTimeMs`). A new alias is declared (needs `bind`, the
    * source genesis checked against its id); a declared one is relayed (needs `read`). A delegation
    * view brings what changed in its grants since the cut held (`readDelegationImport`, in as many
    * facts as that takes), so a delegation (`delegate`) can give roles from it.
@@ -2656,34 +2416,30 @@ export class LogSession {
     readonly alias: string
     readonly sourceLogId?: string
     readonly viewName?: string
-    readonly atHeight?: number
-  }): Promise<{ readonly height: number; readonly statementHash: string; readonly grants: number | null }> {
+    readonly cutTimeMs?: number
+  }): Promise<{ readonly cutTimeMs: number; readonly viewRoot: string; readonly grants: number | null }> {
     return importExportedView(this.#foreignAccess, params)
   }
 
   /** Query whether `lookupKey` was verified included at a specific committed foreign cut! */
   isForeignKeyIncludedAtCut(
     localAlias: string,
-    foreignImports: Readonly<Record<string, ForeignImportCutRef>> | undefined,
+    foreignImports: Readonly<Record<string, ForeignImportCut>> | undefined,
     lookupKey: Uint8Array,
   ): boolean {
     return isForeignKeyIncludedAtCut(this.#foreignAccess, localAlias, foreignImports, lookupKey)
   }
 
-  /**
-   * Replay the settled prefix up to `maxHeight` strictly against each settled height's
-   * exact committed `links.foreignImports` cut (§4.4, §8.2).
-   * Guarantees a later source revocation NEVER retroactively rewrites an earlier settled prefix!
-   */
+  /** Replay the settled fold at a receipt-time cut, looking up authority and foreign roots at each receipt time. */
   replaySettledPrefix(
     domain: string,
-    maxHeight?: number,
+    throughMs?: number,
   ): Promise<{
     readonly outcomes: readonly CommandOutcomeRecord[]
     readonly stateRoot: string
     readonly topicStates: Readonly<Record<string, unknown>>
   }> {
-    return replaySettledPrefix(this.#branchesAccess, domain, maxHeight)
+    return replaySettledPrefix(this.#branchesAccess, domain, throughMs)
   }
 
   // --- Unified Fork Primitive (§8.4): `local` provisional cut AND `settled` full-history / clean-fork ---
@@ -2729,7 +2485,9 @@ export class LogSession {
       programs: this.#programs,
       initialBindings: this.#initialBindings,
       settledHistory: this.#settledHistory,
-      authorityReached: (...args) => this.#authorityReached(...args),
+      baseEngine: domain => this.#baseEngine(domain),
+      checkpointBaseOf: domain => this.checkpointBaseOf(domain),
+      watermarkOf: domain => this.watermarkOf(domain),
       replaySettledPrefix: (...args) => this.replaySettledPrefix(...args),
       groupKeys: this.#groupKeys,
       onLogGroupEpoch: (...args) => this.#onLogGroupEpoch(...args),
@@ -2779,33 +2537,16 @@ export class LogSession {
     if (this.#syncAccessView !== undefined) return this.#syncAccessView
     const session = this
     return this.#syncAccessView = {
-      divergences: this.#divergence,
-      logGenesis: (...args) => this.#logGenesis(...args),
-      now: this.#now,
-      chainTips: this.#chainTips,
-      noteDivergence: (...args) => this.#noteDivergence(...args),
+      ingestNotary: (...args) => this.#ingestNotary(...args),
+      pullNotary: domain => this.#pullNotary(domain),
       logId: this.logId,
       get host() { return session.host },
       domainSpecs: this.#domainSpecs,
-      request: (...args) => this.#request(...args),
-      ingestStoredEntry: (...args) => this.#ingestStoredEntry(...args),
-      locked: this.#locked,
-      get authorityCursor() { return session.#authorityCursor },
-      cursors: this.#cursors,
-      keepHistory: (...args) => this.#keepHistory(...args),
-      setCursor: (...args) => this.#setCursor(...args),
-      get service() { return session.#host },
-      set service(value) { session.#host = value },
-      resolveService: this.#resolveService,
-      hostNow: (...args) => this.#hostNow(...args),
-      get skewMs() { return session.#skewMs },
-      set skewMs(value) { session.#skewMs = value },
       get online() { return session.#online },
       pendingOutbox: this.#pendingOutbox,
       refusedWrites: this.#refusedWrites,
       knownFacts: this.#knownFacts,
       store: this.#store,
-      recordSettledCommand: (...args) => this.#recordSettledCommand(...args),
       getGroupKey: (...args) => this.getGroupKey(...args),
       wrapFactForEpoch: (...args) => this.#wrapFactForEpoch(...args),
       publishDeclaredContent: (...args) => this.#publishDeclaredContent(...args),
@@ -2816,11 +2557,6 @@ export class LogSession {
       get rewrappedTotal() { return session.#rewrappedTotal },
       set rewrappedTotal(value) { session.#rewrappedTotal = value },
       rebuildDomainEngine: (...args) => this.#rebuildDomainEngine(...args),
-      divergedRejection: (...args) => this.#divergedRejection(...args),
-      withHostClock: (...args) => this.#withHostClock(...args),
-      prunedDomains: this.#prunedBehind,
-      authorityReached: (...args) => this.#authorityReached(...args),
-      interrupted: this.#interrupted,
     }
   }
 
@@ -2830,35 +2566,22 @@ export class LogSession {
     if (this.#authorityAccessView !== undefined) return this.#authorityAccessView
     const session = this
     return this.#authorityAccessView = {
+      ingestNotary: (...args) => this.#ingestNotary(...args),
+      pullNotary: domain => this.#pullNotary(domain),
       get host() { return session.host },
       ensureAuthorityView: (...args) => this.#ensureAuthorityView(...args),
       logGenesis: (...args) => this.#logGenesis(...args),
-      divergences: this.#divergence,
-      get authorityCursor() { return session.#authorityCursor },
-      chainTips: this.#chainTips,
       logId: this.logId,
-      get takeovers() { return session.#takeovers },
-      set takeovers(value) { session.#takeovers = value },
-      store: this.#store,
-      walkChain: (...args) => this.#walkChain(...args),
-      tipAt: (...args) => this.#tipAt(...args),
-      keepHistory: (...args) => this.#keepHistory(...args),
-      setCursor: (...args) => this.#setCursor(...args),
-      linkEmptyTail: (...args) => this.#linkEmptyTail(...args),
-      onBindings: this.#onBindings,
-      applyNewBindings: (...args) => this.#applyNewBindings(...args),
       get authorityView() { return session.#authorityView },
       domainSpecs: this.#domainSpecs,
       settledHistory: this.#settledHistory,
       knownFacts: this.#knownFacts,
-      checkpointBases: this.#checkpointBases,
+      checkpointBases: this.#notaryBases,
       staleCheckpoints: this.#checkpointStale,
       settledEngines: this.#settledEngines,
       rebuildDomainEngine: (...args) => this.#rebuildDomainEngine(...args),
-      get chainFor() { return session.#chainFor },
-      set chainFor(value) { session.#chainFor = value },
       now: this.#now,
-      cursors: this.#cursors,
+      notaryCursors: this.#notaryCursors,
       identity: this.identity,
       hostNow: (...args) => this.#hostNow(...args),
       withHostClock: (...args) => this.#withHostClock(...args),
@@ -2870,7 +2593,6 @@ export class LogSession {
       set skewMs(value) { session.#skewMs = value },
       openLockbox: (...args) => this.#openLockbox(...args),
       pullAuthority: (...args) => this.#pullAuthority(...args),
-      ingestChainedPage: (...args) => this.#ingestChainedPage(...args),
     }
   }
 
@@ -2881,22 +2603,21 @@ export class LogSession {
     const session = this
     return this.#recoveryAccessView = {
       store: this.#store,
+      cas: this.#modulePrograms?.options.cas,
+      hostHolds: this.#hostHolds,
+      publishContent: roots => this.publishContent(roots),
       get genesis() { return session.#genesis },
       get host() { return session.host },
       logGenesis: (...args) => this.#logGenesis(...args),
       domainSpecs: this.#domainSpecs,
-      settledHistory: this.#settledHistory,
       knownFacts: this.#knownFacts,
-      chainTips: this.#chainTips,
-      historyComplete: this.#historyComplete,
-      get takeovers() { return session.#takeovers },
       logId: this.logId,
+      notaryFacts: this.#notaryFacts,
       unrestorable: (...args) => this.#unrestorable(...args),
       syncClock: (...args) => this.#syncClock(...args),
       withHostClock: (...args) => this.#withHostClock(...args),
       identity: this.identity,
       hostNow: (...args) => this.#hostNow(...args),
-      get authorityView() { return session.#authorityView },
       groupKeys: this.#groupKeys,
       pseudonymSeeds: this.#pseudonymSeeds,
       storeLockboxes: (...args) => this.storeLockboxes(...args),
@@ -2912,7 +2633,6 @@ export class LogSession {
       request: (...args) => this.#request(...args),
       foreignSubscriptions: this.#foreignSubscriptions,
       get host() { return session.host },
-      now: this.#now,
       verifiedForeignLookups: this.#verifiedForeignLookups,
       latestForeignCut: this.#latestForeignCut,
       get authority() { return session.authority },
@@ -2921,10 +2641,8 @@ export class LogSession {
       domainSpecs: this.#domainSpecs,
       withHostClock: (...args) => this.#withHostClock(...args),
       submitAuthority: (...args) => this.submitAuthority(...args),
-      checkpointBases: this.#checkpointBases,
+      checkpointBases: this.#notaryBases,
       familyFacts: (...args) => this.familyFacts(...args),
-      settlingStatements: (...args) => this.#settlingStatements(...args),
-      get genesis() { return session.#genesis },
       logGenesis: (...args) => this.#logGenesis(...args),
       knownFacts: this.#knownFacts,
       syncWithHost: (...args) => this.syncWithHost(...args),
@@ -2937,6 +2655,7 @@ export class LogSession {
     if (this.#checkpointsAccessView !== undefined) return this.#checkpointsAccessView
     const session = this
     return this.#checkpointsAccessView = {
+      prunedBehind: this.#prunedBehind, notaryFacts: this.#notaryFacts, notaryBases: this.#notaryBases, notaryCursors: this.#notaryCursors, knownFacts: this.#knownFacts,
       domainSpecs: this.#domainSpecs,
       get authorityView() { return session.#authorityView },
       set authorityView(value) { session.#authorityView = value },
@@ -2944,27 +2663,12 @@ export class LogSession {
       withDomainLock: (...args) => this.#withDomainLock(...args),
       verifyForRelease: (...args) => this.#verifyForRelease(...args),
       settledEngines: this.#settledEngines,
-      settledHistory: this.#settledHistory,
-      chainTips: this.#chainTips,
-      cursors: this.#cursors,
-      authorityReached: (...args) => this.#authorityReached(...args),
       staleCheckpoints: this.#checkpointStale,
       logId: this.logId,
       modulePrograms: this.#modulePrograms,
       get host() { return session.host },
       logGenesis: (...args) => this.#logGenesis(...args),
-      get takeovers() { return session.#takeovers },
-      now: this.#now,
-      request: (...args) => this.#request(...args),
-      get authorityCursor() { return session.#authorityCursor },
-      newAuthorityView: (...args) => this.#newAuthorityView(...args),
-      onBindings: this.#onBindings,
       store: this.#store,
-      setCursor: (...args) => this.#setCursor(...args),
-      checkpointBases: this.#checkpointBases,
-      historyComplete: this.#historyComplete,
-      prunedDomains: this.#prunedBehind,
-      notifyChange: (...args) => this.#notifyChange(...args),
     }
   }
 
@@ -3045,7 +2749,7 @@ export class LogSession {
       withHostClock: (...args) => this.#withHostClock(...args),
       logId: this.logId,
       request: (...args) => this.#request(...args),
-      ingestStoredEntry: (...args) => this.#ingestStoredEntry(...args),
+      ingestNotary: (...args) => this.#ingestNotary(...args),
       rebuildDomainEngine: (...args) => this.#rebuildDomainEngine(...args),
     }
   }
@@ -3056,31 +2760,16 @@ export class LogSession {
     if (this.#persistenceAccessView !== undefined) return this.#persistenceAccessView
     const session = this
     return this.#persistenceAccessView = {
+      notaryBases: this.#notaryBases, notaryCursors: this.#notaryCursors, ingestNotary: (...args) => this.#ingestNotary(...args),
       store: this.#store,
       logId: this.logId,
       get genesis() { return session.#genesis },
       set genesis(value) { session.#genesis = value },
-      get takeovers() { return session.#takeovers },
-      set takeovers(value) { session.#takeovers = value },
       pseudonymSeeds: this.#pseudonymSeeds,
       groupKeys: this.#groupKeys,
-      now: this.#now,
-      get authorityView() { return session.#authorityView },
-      set authorityView(value) { session.#authorityView = value },
-      newAuthorityView: (...args) => this.#newAuthorityView(...args),
       domainSpecs: this.#domainSpecs,
-      checkpointBases: this.#checkpointBases,
-      ensureAuthorityView: (...args) => this.#ensureAuthorityView(...args),
-      get authorityCursor() { return session.#authorityCursor },
-      set authorityCursor(value) { session.#authorityCursor = value },
-      staleCheckpoints: this.#checkpointStale,
       knownFacts: this.#knownFacts,
-      settledHistory: this.#settledHistory,
-      settledFactIds: this.#settledFactIds,
       ingestClaims: (...args) => this.#ingestClaims(...args),
-      cursors: this.#cursors,
-      chainTips: this.#chainTips,
-      historyComplete: this.#historyComplete,
       pendingOutbox: this.#pendingOutbox,
       rebuildDomainEngine: (...args) => this.#rebuildDomainEngine(...args),
       setGroupKey: (...args) => this.setGroupKey(...args),

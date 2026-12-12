@@ -63,9 +63,10 @@ export interface BytesStore {
   iterateEntries?(): AsyncIterable<BytesStoreEntry>
   /**
    * Optional prefix-scoped scan in key order (uses IDBKeyRange in IndexedDB). With `after`, it
-   * starts past that key; a store may ignore it, so a reader that needs it skips earlier keys too.
+   * starts past that key. `before` is exclusive; `limit` bounds the row count. Stores may
+   * ignore these hints, so consumers must also enforce any bounds they depend on.
    */
-  iteratePrefix?(prefix: string, options?: { readonly after?: string }): AsyncIterable<BytesStoreEntry>
+  iteratePrefix?(prefix: string, options?: { readonly after?: string; readonly before?: string; readonly limit?: number }): AsyncIterable<BytesStoreEntry>
   /**
    * Optional keys-only listing, sorted, of every key starting with `prefix` (all keys when omitted),
    * without reading values: what a warm open scans before reading only the values it needs.

@@ -1,3 +1,4 @@
+import type { ForeignImportCut } from './log-session-types.js'
 import { bytesToHex } from '@chronolog/canonical'
 import type { DomainFoldEngine } from '@chronolog/kernel'
 import {
@@ -6,7 +7,6 @@ import {
   type ApplyBatchResult,
   type AuthorityOracle,
   type CommandOutcomeRecord,
-  type ForeignImportCutRef,
   type SignedFact,
   type FactPart,
   type UnsignedFact,
@@ -46,11 +46,11 @@ export interface LogSessionDerivationsAccess {
   readonly identity: LogSession['identity']
   derivations: DerivationModule | null
   readonly engines: Map<string, DomainFoldEngine>
-  syncBindings(engine: DomainFoldEngine, domain: string, height: number): Promise<void>
+  syncBindings(engine: DomainFoldEngine, domain: string, cutTimeMs: number): Promise<void>
   readonly derivationUses: Map<string, { factId: string; answers: Map<string, DerivationAnswer> }>
   fold(engine: DomainFoldEngine, params: ApplyBatchParams, tried?: Set<string>, fetchMissing?: (hashes: readonly string[]) => Promise<number>): Promise<ApplyBatchResult>
-  makeAuthorityOracle(foreignImports?: Readonly<Record<string, ForeignImportCutRef>>): AuthorityOracle
-  readonly latestForeignCut: Map<string, ForeignImportCutRef>
+  makeAuthorityOracle(foreignImports?: Readonly<Record<string, ForeignImportCut>>): AuthorityOracle
+  readonly latestForeignCut: Map<string, ForeignImportCut>
   readonly pendingAttestations: Map<string, { readonly domain: string; readonly answer: DerivationAnswer; readonly intentId?: string }>
   readonly domainSpecs: Map<string, DomainSpec>
   readonly getGroupKey: LogSession['getGroupKey']

@@ -32,6 +32,7 @@ export async function fetchBoundedContent(
   roots: readonly string[],
   limits: ContentFetchLimits,
   fetch?: (hashes: readonly string[]) => Promise<ContentResponse>,
+  traversal: 'tree' | 'nodes' = 'tree',
 ): Promise<number> {
   // Capture limits and roots before the first await: a mutable caller cannot expand the budget.
   const { maxRoots, maxNodes, maxBytes, maxEdges } = limits
@@ -63,7 +64,7 @@ export async function fetchBoundedContent(
     }
     if (node.links.length > maxEdges - edges) throw new Error('CONTENT_FETCH_LIMIT_EXCEEDED:edges')
     edges += node.links.length
-    return node.links
+    return traversal === 'tree' ? node.links : []
   }
   while (cursor < pending.length) {
     // A byte-capped host can answer one requested node at a time. Discard processed queue

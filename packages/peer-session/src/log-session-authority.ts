@@ -1,56 +1,22 @@
+import type { StoredLogEntry } from './log-session-types.js'
 import { bytesToHex } from '@chronolog/canonical'
-import type { ReferenceResult } from '@chronolog/datalog'
-import type { DomainFoldEngine } from '@chronolog/kernel'
-import { computeFactId, type DomainSettlementStatement, type SignedFact } from '@chronolog/kernel'
-import { verifyProllyProof } from '@chronolog/prolly'
-import type { AuthorityRegisters } from './datalog-authority.js'
-import {
-  AUTHORITY_DOMAIN,
-  createAuthorityFact,
-  type JoinAttestation,
-  sequencerChainOf,
-  type SequencerChain,
-  type SequencerTakeover,
-  type AuthorityAssertion,
-  type AuthorityRole,
-} from './datalog-authority.js'
-import { canLookupKey } from './authority-index.js'
-import { LogAuthorityView, authorityGenesisAtEpoch, authorityViewEntries } from './log-authority-view.js'
-import type { LogSessionStore } from './log-session-store.js'
+import type { DomainFoldEngine, SignedFact } from '@chronolog/kernel'
+import { AUTHORITY_DOMAIN, createAuthorityFact, type JoinAttestation, type AuthorityAssertion, type AuthorityRole } from './datalog-authority.js'
+import type { LogAuthorityView } from './log-authority-view.js'
+import type { NotaryCursor } from './log-session-store.js'
 import { createBootAuthProof, type GroupLockbox } from './log-session-identity.js'
-import type {
-  TrustAxesConfig,
-  DomainSpec,
-  DomainLogGenesis,
-  StoredLogEntry,
-  BootResponse,
-  ChainTip,
-  StatementDivergence,
-  ChainWalk,
-  SettledCommandRecord,
-} from './log-session-types.js'
-import { computeGenesisLogId, verifyAuthorityBinding, authorityGenesisOf } from './log-session-genesis.js'
+import type { TrustAxesConfig, DomainSpec, DomainLogGenesis, BootResponse, SettledCommandRecord } from './log-session-types.js'
+import { computeGenesisLogId } from './log-session-genesis.js'
 import type { LogCheckpointBase } from './log-session-checkpoint-format.js'
 import type { LogSession } from './log-session.js'
-import { atBootTip } from './log-session-sync.js'
 
 export interface LogSessionAuthorityAccess {
+  ingestNotary(domain: string, entries: readonly StoredLogEntry[]): Promise<{ added: number; locked: boolean }>
+  pullNotary(domain: string): Promise<number>
   readonly host: LogSession['host']
   ensureAuthorityView(genesis: DomainLogGenesis): LogAuthorityView
   logGenesis(): Promise<DomainLogGenesis>
-  readonly divergences: Map<string, StatementDivergence>
-  readonly authorityCursor: number
-  readonly chainTips: Map<string, ChainTip>
   readonly logId: LogSession['logId']
-  takeovers: readonly SequencerTakeover[]
-  readonly store: LogSessionStore | null
-  walkChain(domain: string, cursor: number, entries: readonly StoredLogEntry[], statements: readonly DomainSettlementStatement[], takeovers: readonly SequencerTakeover[], fill: boolean): Promise<ChainWalk>
-  tipAt(domain: string, linked: readonly DomainSettlementStatement[], reached: number): ChainTip | null
-  keepHistory(domain: string, linked: readonly DomainSettlementStatement[], reached: number, entries: readonly { readonly entry: StoredLogEntry; readonly byReference: boolean }[]): void
-  setCursor(domain: string, position: number, tip?: ChainTip | null): void
-  linkEmptyTail(domain: string, tipHeight: number, takeovers: readonly SequencerTakeover[]): Promise<void>
-  readonly onBindings: (() => void) | undefined
-  applyNewBindings(): Promise<void>
   readonly authorityView: LogAuthorityView | null
   readonly domainSpecs: Map<string, DomainSpec>
   readonly settledHistory: Map<string, SettledCommandRecord[]>
@@ -59,9 +25,8 @@ export interface LogSessionAuthorityAccess {
   readonly staleCheckpoints: Set<string>
   readonly settledEngines: Map<string, { readonly engine: DomainFoldEngine; applied: number }>
   rebuildDomainEngine(domain: string): Promise<void>
-  chainFor: { readonly takeovers: readonly SequencerTakeover[]; readonly chain: SequencerChain } | null
   readonly now: () => number
-  readonly cursors: Map<string, number>
+  readonly notaryCursors: Map<string, NotaryCursor>
   readonly identity: LogSession['identity']
   hostNow(): number
   withHostClock<T>(call: () => Promise<T>): Promise<T>
@@ -70,60 +35,14 @@ export interface LogSessionAuthorityAccess {
   skewMs: number
   openLockbox(lb: GroupLockbox, group: string, epoch: number): Promise<Uint8Array>
   pullAuthority(): Promise<number>
-  ingestChainedPage(domain: string, cursor: number, entries: readonly StoredLogEntry[], walk: ChainWalk): Promise<{ readonly reached: number; readonly lockedAt?: number; readonly newCount: number; readonly touched: boolean }>
 }
 
 export async function pullAuthorityNow(session: LogSessionAuthorityAccess): Promise<number> {
   if (!session.host) return 0
-  const view = session.ensureAuthorityView(await session.logGenesis())
-  const withdrawnBefore = view.latest().registers.withdrawn.size
-  let added = 0
-  let retried = false
-  // Along the authority's verified statement chain, as every domain's (`#walkChain`)
-  while (!session.divergences.has(AUTHORITY_DOMAIN)) {
-    const cursor = session.authorityCursor
-    const tipBefore = session.chainTips.get(AUTHORITY_DOMAIN)?.hash
-    const pulled = await session.host.pullAfter(session.logId, AUTHORITY_DOMAIN, cursor)
-    if (pulled.takeovers.length !== session.takeovers.length) session.store?.putTakeovers(pulled.takeovers)
-    session.takeovers = pulled.takeovers
-    const walk = await session.walkChain(AUTHORITY_DOMAIN, cursor, pulled.entries, pulled.statements, pulled.takeovers, true)
-    // The entries that go on from the cursor without a gap, each settled by a linked statement
-    const taken: StoredLogEntry[] = []
-    let reached = cursor
-    for (const e of [...pulled.entries].sort((a, b) => a.position - b.position)) {
-      if (e.position <= reached) continue
-      if (e.position !== reached + 1 || !walk.settling.has(e.statementHeight)) break
-      taken.push(e)
-      reached = e.position
-    }
-    const entries = authorityViewEntries(taken, walk.settling, computeFactId)
-    for (const e of entries) if (!view.has(e.factId)) session.store?.putAuthorityEntry(e)
-    added += view.ingest(entries)
-    const tip = session.tipAt(AUTHORITY_DOMAIN, walk.linked, reached)
-    if (reached !== cursor || tip?.hash !== tipBefore) {
-      session.keepHistory(AUTHORITY_DOMAIN, walk.linked, reached, taken.map(entry => ({ entry, byReference: true })))
-      session.setCursor(AUTHORITY_DOMAIN, reached, tip)
-    }
-    if (walk.stop !== null) {
-      if (walk.stop.kind === 'diverged') break
-      // Pull again from the last verified position; a gap that persists fails the pull
-      const progressed = reached > cursor || tip?.hash !== tipBefore
-      if (!progressed && retried) {
-        throw new Error(`${walk.stop.kind === 'gap' ? 'PULL_GAP' : 'PULL_STATEMENT_INVALID'}:${AUTHORITY_DOMAIN}: ${walk.stop.reason}`)
-      }
-      retried = !progressed
-      continue
-    }
-    if (pulled.more !== true || reached === cursor) {
-      if (pulled.more !== true) await session.linkEmptyTail(AUTHORITY_DOMAIN, pulled.tipHeight, pulled.takeovers)
-      break
-    }
-  }
-  if (added > 0) {
-    // Before the domains fold under them: a heavy builtin their programs use starts loading now
-    session.onBindings?.()
-    await session.applyNewBindings()
-  }
+  const genesis = await session.logGenesis()
+  const view = session.ensureAuthorityView(genesis)
+    const withdrawnBefore = view.latest().registers.withdrawn.size
+    const added = await session.pullNotary(AUTHORITY_DOMAIN)
   if (view.latest().registers.withdrawn.size > withdrawnBefore) await foldWithoutWithdrawn(session)
   return added
 }
@@ -147,25 +66,6 @@ async function foldWithoutWithdrawn(session: LogSessionAuthorityAccess): Promise
     await session.rebuildDomainEngine(domain)
   }
 }
-
-/** An authority view of this log: from the genesis, or from a verified `base` (a checkpoint's). */
-export function newAuthorityView(session: LogSessionAuthorityAccess,
-  genesis: DomainLogGenesis,
-  base?: { readonly height: number; readonly registers: AuthorityRegisters; readonly evaluation: ReferenceResult },
-): LogAuthorityView {
-  const authorityGenesis = authorityGenesisOf(genesis)
-  return new LogAuthorityView({
-    logId: session.logId,
-    genesisAt: epoch => {
-      if (session.chainFor?.takeovers !== session.takeovers) {
-        session.chainFor = { takeovers: session.takeovers, chain: sequencerChainOf(genesis, session.takeovers, { nowMs: session.now() }) }
-      }
-      return authorityGenesisAtEpoch(authorityGenesis, session.chainFor.chain, epoch)
-    },
-    ...(base !== undefined ? { base } : {}),
-  })
-}
-
 /** 1-RTT Boot against the host service (unauthenticated brand-new device OR returning authenticated principal). */
 export async function bootFromHost(session: LogSessionAuthorityAccess, options?: {
   readonly authenticated?: boolean
@@ -185,8 +85,8 @@ export async function bootFromHost(session: LogSessionAuthorityAccess, options?:
 }> {
   if (!session.host) throw new Error('SESSION_NO_HOST')
   const wantAuth = options?.authenticated ?? true
-  const knownPositions: Record<string, number> = {}
-  for (const [d, pos] of session.cursors.entries()) knownPositions[d] = pos
+  const knownTimes: Record<string, number> = {}
+  for (const [d,cursor] of session.notaryCursors) knownTimes[d] = cursor.afterMs
 
   const bootOnce = (): Promise<BootResponse> => {
     const authProof = wantAuth
@@ -202,7 +102,7 @@ export async function bootFromHost(session: LogSessionAuthorityAccess, options?:
       ...(authProof !== undefined ? { authProof } : {}),
       ...(options?.trustedClaimers !== undefined ? { trustedClaimers: options.trustedClaimers } : {}),
       ...(options?.checkpoints === false ? { checkpoints: false } : {}),
-      knownPositions,
+      knownTimes,
     })
   }
   const response = await session.withHostClock(bootOnce)
@@ -210,56 +110,16 @@ export async function bootFromHost(session: LogSessionAuthorityAccess, options?:
   if (response.genesis.logId === session.logId && computeGenesisLogId(response.genesis) === session.logId) session.genesisAxes = response.genesis.trustAxes
   if (Number.isFinite(response.nowMs)) session.skewMs = response.nowMs - session.now()
 
-  let principalProofVerified = false
-  const rootBound =
-    response.genesis.logId === session.logId &&
-    verifyAuthorityBinding(response.genesis, response.authorityStatement, response.authorityRoot, response.takeovers)
-  if (rootBound && response.authenticated && response.principalProof !== null) {
-    const verified = verifyProllyProof(response.authorityRoot, response.principalProof, {
-      expectedKey: canLookupKey(session.identity.publicKeyHex, 'read', session.logId),
-      expectedKeyMode: 'hash-keyed',
-      expectedDomain: 'authority:can',
-    })
-    principalProofVerified = verified.valid && verified.kind === 'inclusion'
-  }
-
-  let unwrappedLockboxCount = 0
-  for (const lb of response.lockboxes) {
-    try {
-      await session.openLockbox(lb, lb.group, lb.epoch)
-      unwrappedLockboxCount += 1
-    } catch {
-      // Ignore lockboxes not meant for us
-    }
-  }
-
-  if (options?.beforeCatchUp !== undefined) await options.beforeCatchUp(response)
-
-  // The log's authority (public) comes first: domain commands fold under the heights they link
-  if (!rootBound || session.authorityView === null || session.takeovers.length !== response.takeovers.length ||
-    !atBootTip(session.chainTips.get(AUTHORITY_DOMAIN), session.authorityCursor, response.authorityStatement)) {
+    if (computeGenesisLogId(response.genesis) !== session.logId || response.genesis.logId !== session.logId) throw new Error('SESSION_GENESIS_MISMATCH')
     await session.pullAuthority()
-  }
-
-  // Ingest delta entries returned directly in RTT #1, rebuilding each domain engine ONCE!
-  for (const [dName, entries] of Object.entries(response.deltaEntries)) {
-    if (!session.domainSpecs.has(dName)) continue
-    if (entries.length === 0) continue
-    // Only entries that go on from this session's verified chain are taken (a delta after a
-    // checkpoint, or one leaving statements out, waits for the sync); each moves the cursor on
-    const cursor = session.cursors.get(dName) ?? 0
-    const walk = await session.walkChain(dName, cursor, entries, response.deltaStatements?.[dName] ?? [], response.takeovers, false)
-    const page = await session.ingestChainedPage(dName, cursor, entries, walk)
-    if (page.touched) await session.rebuildDomainEngine(dName)
-  }
-
-  return { response, principalProofVerified, unwrappedLockboxCount }
+    let unwrappedLockboxCount = 0
+    for (const lb of response.lockboxes) {
+      try { await session.openLockbox(lb, lb.group, lb.epoch); unwrappedLockboxCount++ } catch { /* not our lockbox */ }
+    }
+    await options?.beforeCatchUp?.(response)
+    await Promise.all(Object.keys(response.deltaEntries).filter(domain=>session.domainSpecs.has(domain)).map(domain=>session.pullNotary(domain)))
+    return { response, principalProofVerified: false, unwrappedLockboxCount }
 }
-
-/**
- * RTT #2 self-admission for a brand-new device after unauthenticated RTT #1 boot: the device
- * signs a `join` fact carrying the issuer's attestation; the log decides its role.
- */
 export async function selfAdmit(session: LogSessionAuthorityAccess, params: (
   | {
       readonly accountId: string
@@ -328,23 +188,8 @@ export async function selfAdmit(session: LogSessionAuthorityAccess, params: (
   if (!res.ok) {
     return { ok: false, principalProofVerified: false, unwrappedLockboxCount: 0, reason: res.reason }
   }
-  // The root counts only when a statement signed by the genesis sequencer names it.
-  const genesis = session.lastBootResponse?.genesis
-  const rootBound =
-    genesis !== undefined &&
-    genesis.logId === session.logId &&
-    verifyAuthorityBinding(genesis, res.authorityStatement, res.authorityRoot, res.takeovers)
-  const verified = verifyProllyProof(res.authorityRoot, res.principalProof, {
-    expectedKey: canLookupKey(session.identity.publicKeyHex, 'read', session.logId),
-  })
-  let unwrapped = 0
-  for (const lb of res.lockboxes) {
-    await session.openLockbox(lb, lb.group, lb.epoch)
-    unwrapped += 1
-  }
-  return {
-    ok: true,
-    principalProofVerified: rootBound && verified.valid && verified.kind === 'inclusion',
-    unwrappedLockboxCount: unwrapped,
-  }
+    await session.ingestNotary(AUTHORITY_DOMAIN, [res.entry]); await session.pullAuthority()
+    let unwrappedLockboxCount = 0
+    for (const lb of res.lockboxes) { await session.openLockbox(lb, lb.group, lb.epoch); unwrappedLockboxCount++ }
+    return { ok: true, principalProofVerified: false, unwrappedLockboxCount }
 }

@@ -4,7 +4,6 @@ import { computeFactId, signFact } from '@chronolog/kernel'
 import { describe, expect, it } from 'vitest'
 import { LogApplicationSession } from './log-application.js'
 import { LogService, LogSession, createLog, createLogIdentity, restoreLog, type DomainLogGenesis, type StoredLogEntry } from './log-session.js'
-import type { DomainSettlementStatement } from '@chronolog/kernel'
 import { accountBanSubject, credentialPart, guestNamePart, guestStanding } from './datalog-authority.js'
 
 // Counts writes and remembers who the last one was: a member, or a guest (and its account)
@@ -21,7 +20,7 @@ async function guestbookPage() {
   const sequencer = createLogIdentity()
   const host = new LogService({ identity: sequencer, store: new MemoryBytesStore() })
   const owner = createLogIdentity()
-  const genesis = await createLog(host, {
+  const genesis = await createLog(host, { watermarkLagMs: 0,
     creator: owner,
     domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['book', 'admin'], order: 'authored' }],
   })
@@ -37,32 +36,23 @@ async function guestbookPage() {
 
 /** A public log's whole history as its service serves it (`restoreLog`'s source). */
 async function historyOf(service: LogService, genesis: DomainLogGenesis) {
-  const out = new Map<string, { statements: DomainSettlementStatement[]; entries: StoredLogEntry[] }>()
+  const out = new Map<string,{entries: StoredLogEntry[]}>()
   for (const domain of ['authority', ...genesis.domains.map(d => d.domain)]) {
     const entries: StoredLogEntry[] = []
-    let after = 0
-    let tipHeight: number
+    let afterMs = 0, afterFactId = ''
     for (;;) {
-      const page = await service.pullAfter(genesis.logId, domain, after)
-      tipHeight = page.tipHeight
-      for (const e of page.entries) if (e.position > after) entries.push(e)
+      const page = await service.pullAfter(genesis.logId, domain, afterMs, { afterFactId })
+      entries.push(...page.entries)
       if (!page.more) break
-      after = page.nextPosition
+      const last = page.entries.at(-1)!
+      afterMs = last.receipt.receivedAtMs
+      afterFactId = last.factId
     }
-    const statements: DomainSettlementStatement[] = []
-    for (let h = 0; h <= tipHeight; h++) statements.push((await service.getStatement(genesis.logId, domain, h))!)
-    out.set(domain, { statements, entries })
+    out.set(domain,{entries})
   }
   return out
 }
-
-const sourceOf = (genesis: DomainLogGenesis, history: Awaited<ReturnType<typeof historyOf>>) => ({
-  genesis,
-  takeovers: [],
-  tipHeight: (domain: string) => history.get(domain)!.statements.length - 1,
-  statements: (domain: string, from: number, to: number) => Promise.resolve(history.get(domain)!.statements.slice(from, to + 1)),
-  entries: (domain: string, from: number, to: number) => Promise.resolve(history.get(domain)!.entries.filter(e => e.position >= from && e.position <= to)),
-})
+const sourceOf = (genesis: DomainLogGenesis, history: Awaited<ReturnType<typeof historyOf>>) => ({genesis, entries:[...history.values()].flatMap(r => r.entries)})
 
 const book = async (app: LogApplicationSession) => app.query<{ n: number; last?: string }>('book', null)
 
@@ -78,7 +68,7 @@ describe('guest names', () => {
   it('a signed-in guest writes under the name it keeps, or anonymously; anyone\'s write carries no name', async () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity()
-    const genesis = await createLog(host, { creator: owner, domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['book'], order: 'authored' }] })
+    const genesis = await createLog(host, { watermarkLagMs: 0, creator: owner, domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['book'], order: 'authored' }] })
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() } })
     await setup.bootFromHost()
@@ -235,7 +225,7 @@ describe('guest writes: writing to a public log without joining it', () => {
     expect((await book(replaying)).n).toBe(0)
     await Promise.all([reader.close(), replaying.close()])
     // The service dropped its body and keeps its place; it never sequences it again
-    const pulled = await host.pullAfter(genesis.logId, 'app', -1, { limit: 100 })
+    const pulled = await host.pullAfter(genesis.logId, 'app', 0, { limit: 100 })
     const entry = pulled.entries.find(e => e.factId === settled.factId)!
     expect(entry.publicFact).toBeUndefined()
     expect(entry.encryptedEnvelope).toBeUndefined()
@@ -255,7 +245,7 @@ describe('guest writes: writing to a public log without joining it', () => {
       const entries = withBody ? app.entries.map(e => (e.factId === settled.factId ? { ...e, publicFact: body } : e)) : app.entries
       await restoreLog({ service: restored, history: sourceOf(genesis, new Map([...history, ['app', { ...app, entries }]])), signer: owner })
       const back = (await restored.pullAfter(genesis.logId, 'app', 0)).entries.find(e => e.factId === settled.factId)!
-      expect(back.position).toBe(entry.position)
+      expect(back.receipt).toEqual(entry.receipt)
       expect(back.publicFact).toBeUndefined()
     }
     const other = history.get('app')!.entries.find(e => e.factId !== settled.factId && e.publicFact !== undefined)
@@ -457,7 +447,7 @@ describe('guest writes: writing to a public log without joining it', () => {
 it('runs admitted guests on native VFS, SQL, and proc-tree commands without granting writer standing', async context => {
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const owner = createLogIdentity()
-  const genesis = await createLog(host, {
+  const genesis = await createLog(host, { watermarkLagMs: 0,
     creator: owner,
     domains: [{ domain: 'os', label: 'public', isDefaultDomain: true, topics: ['vfs', 'db', 'proc'], order: 'arrival' }],
   })

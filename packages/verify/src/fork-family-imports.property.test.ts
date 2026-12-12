@@ -27,7 +27,7 @@ describe('fork-family command imports (Layer 3)', () => {
     const copyOf = (parent: DomainLogGenesis) => ({
       parentLogId: parent.logId,
       ...(familyRootOf(parent) !== parent.logId ? { familyRootLogId: familyRootOf(parent) } : {}),
-      parentHeight: 0,
+      parentThroughMs: 0,
       bootstrapDerivationHash: '00'.repeat(32),
       forkMode: 'clean-fork' as const,
     })
@@ -72,8 +72,8 @@ describe('fork-family command imports (Layer 3)', () => {
           expect(computeFactId(res!.entry.publicFact!)).toBe(factId)
           if (again) {
             const [second] = await host.submitEntries(log.logId, { domain: 'app', items: [{ publicFact: fact }] })
-            // Delivered twice: the one entry already sequenced, never a second
-            if (second!.ok) expect(second!.entry.position).toBe(res!.entry.position)
+            // A retry returns the original receipt, not a fresh timestamp.
+            expect(second).toEqual(res)
           }
         }
       },

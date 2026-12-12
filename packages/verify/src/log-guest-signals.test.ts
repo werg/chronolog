@@ -5,7 +5,7 @@ import {
   connectLogService, createLog, createLogIdentity, createLogServiceHandler, openLogServiceHost, signHostRequest,
 } from '@chronolog/peer-session/log-service'
 
-it('public guest signal access follows policy changes over HTTP and on a cold relay without granting membership', async () => {
+it('public guest signal writes, but not watches, follow policy changes over HTTP and on a cold relay without granting membership', async () => {
   const options = { identity: createLogIdentity(), store: new MemoryBytesStore() }
   const host = openLogServiceHost(options)
   const handler = createLogServiceHandler(host)
@@ -23,14 +23,12 @@ it('public guest signal access follows policy changes over HTTP and on a cold re
     expect(result.ok).toBe(true)
     const poll = () => signHostRequest({ action: 'signal_poll', logId, signer: guest, issuedAtMs: Date.now(), body: {} })
     const cold = openLogServiceHost(options).service
-    expect(await host.service.canReadLog(logId, guest.publicKeyHex)).toBe(allowed)
+    expect(await host.service.canReadLog(logId, guest.publicKeyHex)).toBe(true)
     expect(await cold.canReadLog(logId, owner.publicKeyHex)).toBe(true)
-    if (allowed) {
-      await expect(client.pollSignals(poll())).resolves.toMatchObject({ signals: [] })
-      await expect(cold.authorizeSignalWatch(poll())).resolves.toMatchObject({ signerHex: guest.publicKeyHex })
-    } else {
-      await expect(client.pollSignals(poll())).rejects.toThrow('SIGNAL_UNAUTHORIZED')
-      await expect(cold.authorizeSignalWatch(poll())).rejects.toThrow('SIGNAL_UNAUTHORIZED')
-    }
+    await expect(client.pollSignals(poll())).resolves.toMatchObject({ signals: [] })
+    await expect(cold.authorizeSignalWatch(poll())).resolves.toMatchObject({ signerHex: guest.publicKeyHex })
+    const send = client.sendSignal(signHostRequest({ action: 'signal', logId, signer: guest, issuedAtMs: Date.now(), body: { topic: 'ping', payload: 0 } }))
+    if (allowed) await expect(send).resolves.toHaveProperty('seq')
+    else await expect(send).rejects.toThrow('SIGNAL_UNAUTHORIZED')
   }
 })

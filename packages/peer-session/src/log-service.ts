@@ -50,20 +50,11 @@ export {
   generateEpochKey,
   groupEpoch,
   sealGroupLockbox,
-  verifyAuthorityBinding,
-  verifyGroupEpochProof,
   // Topics bound on-log to pinned modules, and the authority a participant folds itself
   LOG_SERVICE_CONTENT_BATCH_BYTES,
-  // Handing a log to another sequencer
-  createTakeover,
-  signTakeover,
-  transferLog,
-  HANDOVER_FREEZE_MS,
-  HANDOVER_PAGE_BYTES,
   // Giving a service that lost a log its history back
   restoreLog,
   RESTORE_PAGE_ENTRIES,
-  RESTORE_PAGE_STATEMENTS,
   type LogHistorySource,
   type RestorePage,
   type RestoreProgress,
@@ -74,13 +65,12 @@ export {
   type LogServiceMethod,
   type RelayedSignal,
   LOG_CHANGED_SIGNAL,
-  type LogExportPage,
   type TransferredCasNode,
   type SettledCommand,
 } from './log-session.js'
 export { ModulePrograms, createModuleProgram, DEFAULT_PROGRAM_BUILTINS, isDeterministicSandboxCode, type ModuleProgram } from './log-programs.js'
 export { FoldInterruptedError, ProgramRejectedError, type FoldInterruption, type FoldInterruptionReason } from '@chronolog/kernel'
-export { LogAuthorityView, authorityGenesisAtEpoch, type AuthorityAt } from './log-authority-view.js'
+export { LogAuthorityView, type AuthorityAt } from './log-authority-view.js'
 export { LogSessionStore } from './log-session-store.js'
 export { deriveRecoveryKeyring, recoveryMatchCode, RECOVERY_KEYRING_INFO, type RecoveryGuardianSpec } from './log-recovery.js'
 export { LogApplicationSession, DEFAULT_CHECKPOINT_EVERY, DEFAULT_RECOVERY_DELAY_MS, type LogGuardians, type LogGuardiansSetup, type LogRecoveryRequest, type LogApplicationStatus, type LogHistoryPage, type LogSimulation, type LogContent, type LogInvitation, type LogJoin, type LogMember, type KeyringEnrollment, type LogOperation, type LogSubmission, type OpenLogApplicationOptions } from './log-application.js'
@@ -124,12 +114,7 @@ export {
   historyRetentionOf,
   parseHistoryRetention,
   type HistoryRetention,
-  sequencerChainOf,
   signHostRequest,
-  statementInChain,
-  type SequencerChain,
-  type SequencerTakeover,
-  type SequencerTakeoverClause,
   type SignedHostRequest,
 } from './datalog-authority.js'
 export { decodeLogWire, encodeLogWire } from './log-wire.js'
@@ -148,17 +133,19 @@ export interface LogServiceHost extends LogServiceApi {
 }
 
 /**
- * Host a log service over `store`. Everything the service knows is in the store, written as each
- * call commits, so a host opened again over the same store (a Durable Object woken from storage, a
+ * Host a log service over `store`, optionally keeping CAS content in `casStore`. A host
+ * opened again over the same stores (a Durable Object woken from storage or a
  * restarted process) goes on at once: each log's head records load when it is first used.
  */
 export function openLogServiceHost(options: {
   readonly identity: LogPrincipalIdentity
   readonly store: BytesStore
+  /** CAS bodies and per-log content markers (defaults to store). Must support deletion when separate. */
+  readonly casStore?: BytesStore
   readonly now?: () => number
   /** Accounts the service no longer serves on a log (see `LogService`'s `suspendedAccount`). */
   readonly suspendedAccount?: (logId: string, accountId: string) => boolean
-  /** At most one statement per domain per this many milliseconds under load (see `LogService`). */
+  /** Storage batch window; does not change receipt identity or ordering. */
   readonly batchWindowMs?: number
   /** The heavy builtins a log's page uses, sent in its boot answer (see `LogService`'s `prefetch`). */
   readonly prefetch?: (logId: string) => readonly string[] | undefined
@@ -166,6 +153,7 @@ export function openLogServiceHost(options: {
   const service = new LogService({
     identity: options.identity,
     store: options.store,
+    ...(options.casStore !== undefined ? { casStore: options.casStore } : {}),
     ...(options.now ? { now: options.now } : {}),
     ...(options.batchWindowMs !== undefined ? { batchWindowMs: options.batchWindowMs } : {}),
     ...(options.suspendedAccount ? { suspendedAccount: options.suspendedAccount } : {}),
@@ -330,16 +318,20 @@ export function createSqlLogStorage(sql: LogSqlRunner): BytesStore {
       yield* scan('')
     },
     // A page of rows at a time, so a reader that stops early (the nonce sweep) reads only what it uses
-    async *iteratePrefix(prefix: string, options?: { readonly after?: string }) {
-      const end = prefix === '' ? null : prefixEnd(prefix)
+    async *iteratePrefix(prefix, options) {
+      let end = prefix === '' ? null : prefixEnd(prefix)
+      if (options?.before !== undefined && (end === null || options.before < end)) end = options.before
+      let remaining = Math.floor(options?.limit ?? Infinity)
       let after: string | null = options?.after ?? null
-      for (;;) {
+      while (remaining > 0) {
+        const limit = Math.min(ITERATE_PAGE, remaining)
         const rows = sql.all(
-          `SELECT k, v FROM log_store WHERE k >= ?${after === null ? '' : ' AND k > ?'}${end === null ? '' : ' AND k < ?'} ORDER BY k LIMIT ${ITERATE_PAGE}`,
-          [prefix, ...(after === null ? [] : [after]), ...(end === null ? [] : [end])],
+          `SELECT k, v FROM log_store WHERE k >= ?${after === null ? '' : ' AND k > ?'}${end === null ? '' : ' AND k < ?'} ORDER BY k LIMIT ?`,
+          [prefix, ...(after === null ? [] : [after]), ...(end === null ? [] : [end]), limit],
         )
         for (const row of rows) yield { key: String(row['k']), value: sqlBytes(row['v']) }
-        if (rows.length < ITERATE_PAGE) return
+        if (rows.length < limit) return
+        remaining -= rows.length
         after = String(rows[rows.length - 1]!['k'])
       }
     },
@@ -394,7 +386,7 @@ function reply(status: number, body: unknown, cache = 'no-store'): Response {
 
 /**
  * Serve `POST {prefix}/{method}` for each allowed method: the body is the argument list in wire
- * JSON, the answer `{ result }` or `{ error }`. Public pulls, statements and content also accept GET.
+ * JSON, the answer `{ result }` or `{ error }`. Public pulls and content also accept GET.
  * `getContent` serves binary results to clients accepting CBOR. Unmatched paths return `null`.
  */
 export function createLogServiceHandler(
@@ -414,7 +406,6 @@ export function createLogServiceHandler(
     const method = path.slice(prefix.length + 1)
     if (!allowed.has(method)) return reply(404, { error: `LOG_METHOD_UNKNOWN: ${method}` })
     if (request.method === 'GET' && method === 'pullAfter') return pullByGet(host, new URL(request.url))
-    if (request.method === 'GET' && method === 'getStatement') return statementByGet(host, new URL(request.url))
     if (request.method === 'GET' && method === 'getContent') return contentByGet(host, request)
     if (request.method !== 'POST') return reply(405, { error: 'LOG_METHOD_NOT_ALLOWED: use POST' })
     // Allow one 4 MiB node, its link envelope, base64 expansion and the signed root list.
@@ -470,25 +461,6 @@ function publicContentArgs(args: unknown): args is readonly unknown[] {
     (Array.isArray(options.encodings) && options.encodings.every(encoding => typeof encoding === 'string')))
 }
 
-async function statementByGet(host: Pick<LogServiceHost, 'call'>, url: URL): Promise<Response> {
-  const args = getArguments(url)
-  if (!Array.isArray(args) || args.length < 3 || args.length > 4 || typeof args[0] !== 'string' ||
-    typeof args[1] !== 'string' || !Number.isSafeInteger(args[2]) || args[2] < 0) {
-    return reply(400, { error: 'LOG_WIRE_MALFORMED: a GET statement request carries logId, domain and height in a' })
-  }
-  const options = args[3] as { reader?: unknown } | undefined
-  if (options !== undefined && (options === null || typeof options !== 'object' || Object.getPrototypeOf(options) !== Object.prototype ||
-    options.reader !== undefined || Object.keys(options).length > 0)) {
-    return reply(400, { error: 'LOG_WIRE_MALFORMED: a signed statement request is a POST' })
-  }
-  try {
-    const result = await host.call('getStatement', args)
-    return reply(200, { result }, result === null ? 'no-store' : IMMUTABLE_CACHE)
-  } catch (err) {
-    return reply(400, { error: err instanceof Error ? err.message : String(err) })
-  }
-}
-
 function contentReply(request: Request, result: unknown, cache = 'no-store'): Response {
   const binary = request.headers.get('accept')?.includes('application/cbor')
   return new Response(binary ? encodeKernelCbor({ result }) as BodyInit : encodeLogWire({ result }), {
@@ -523,7 +495,7 @@ async function pullByGet(host: { call(method: LogServiceMethod, args: readonly u
   const args = getArguments(url)
   if (!Array.isArray(args) || args.length < 3 || args.length > 4) return reply(400, { error: 'LOG_WIRE_MALFORMED: a GET pull carries its arguments in a' })
   const options = args[3] as { reader?: unknown; limit?: unknown } | undefined
-  if (options !== undefined && (options === null || typeof options !== 'object' || options.reader !== undefined || Object.keys(options).some(k => k !== 'limit'))) {
+  if (options !== undefined && (options === null || typeof options !== 'object' || options.reader !== undefined || Object.keys(options).some(k => k !== 'limit' && k !== 'afterFactId'))) {
     return reply(400, { error: 'LOG_WIRE_MALFORMED: a signed pull is a POST' })
   }
   try {
@@ -574,7 +546,7 @@ export function connectLogService(
     if (Array.isArray(frame?.signals)) {
       for (const s of frame.signals as readonly { readonly topic?: unknown; readonly payload?: { readonly mark?: unknown } | null }[]) {
         const m = s?.topic === LOG_CHANGED_SIGNAL ? s.payload?.mark : undefined
-        if (typeof m === 'string' && /^[0-9]{1,15}-[0-9]{1,15}$/u.test(m)) mark = m
+        if (typeof m === 'string' && /^[0-9a-f]{24}$/u.test(m)) mark = m
       }
     }
     if (typeof frame?.ring === 'string' && typeof frame.cursor === 'number') notice = `${frame.ring}.${frame.cursor}.${mark}`
@@ -586,7 +558,6 @@ export function connectLogService(
     const options3 = args[3] as { reader?: unknown } | undefined
     const unsigned = options3 === undefined || (options3 !== null && typeof options3 === 'object' && options3.reader === undefined)
     const publicPull = method === 'pullAfter' && unsigned
-    const publicStatement = method === 'getStatement' && unsigned
     const waitMs = method === 'pollSignals' ? Number((args[0] as { body?: { waitMs?: unknown } } | undefined)?.body?.waitMs ?? 0) : 0
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(), timeoutMs + (Number.isFinite(waitMs) && waitMs > 0 ? waitMs : 0))
@@ -598,7 +569,7 @@ export function connectLogService(
       const publicContent = method === 'getContent' && publicContentArgs(wireArgs)
       const headers: Record<string, string> = {}
       if (method === 'getContent') headers.accept = 'application/cbor, application/json'
-      response = options?.pullByGet === true && (publicPull || publicStatement || publicContent) && encoded.length <= 2048
+      response = options?.pullByGet === true && (publicPull || publicContent) && encoded.length <= 2048
         ? await doFetch(`${base}/${method}?a=${encodeURIComponent(encoded)}${publicPull && notice !== null ? `&s=${encodeURIComponent(`${notice}.${writes}`)}` : ''}`, { method: 'GET', headers, signal: controller.signal })
         : await doFetch(`${base}/${method}`, {
           method: 'POST',
@@ -613,6 +584,11 @@ export function connectLogService(
       throw err
     } finally {
       clearTimeout(timer)
+    }
+    if (response.status === 429) {
+      const header = response.headers.get('retry-after')?.trim() ?? ''
+      const ms = /^\d+$/u.test(header) ? Number(header) * 1_000 : Date.parse(header) - Date.now()
+      throw Object.assign(new Error('LOG_SERVICE_RATE_LIMITED: 429'), { status: 429, retryAfterMs: Number.isFinite(ms) ? Math.max(0, ms) : 0 })
     }
     let body: { readonly result?: unknown; readonly error?: string }
     try {
@@ -683,3 +659,5 @@ export { IndexedDbBytesStore } from '@chronolog/records/indexeddb-browser'
 export { createBuiltinRuntime, fetchWasmModule, sqliteProvider, SQLITE_PROVIDER_ID, type CreateBuiltinRuntimeOptions, type SqliteProviderSource } from './builtin-providers.js'
 export { machineProvider, machineImageContent, type MachineProviderOptions } from './machine-provider.js'
 export { BuiltinRuntime, PROVIDED_BUILTINS, isProvidedBuiltin, type BuiltinProvider, type BuiltinProgress, type BuiltinLoadContext, type BuiltinContent, type BuiltinUse, type BuiltinTopicUse, type RuntimeLoadState, type RuntimeLoadPhase, type RuntimeLoadReason, type ProvidedBuiltin, type MachineBuiltinDriver } from '@chronolog/materializer/builtin-runtime'
+
+export { DEFAULT_NOTARY_WATERMARK_LAG_MS, notaryTimeKey, type NotaryExportedViewSignature, signNotaryReceipt, verifyNotaryReceipt, signNotaryCheckpoint, verifyNotaryCheckpoint, evaluateNotaryAuthority, type NotaryReceipt, type NotaryCheckpointClaim } from './log-notary.js'

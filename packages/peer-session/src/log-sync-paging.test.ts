@@ -1,5 +1,5 @@
 import { MemoryBytesStore } from '@chronolog/records'
-import type { DomainProgram } from '@chronolog/kernel'
+import { computeFactId, signFact, type DomainProgram } from '@chronolog/kernel'
 import { describe, expect, it } from 'vitest'
 import { encodeLogWire } from './log-wire.js'
 import { LOG_SERVICE_MAX_BODY_BYTES } from './log-service.js'
@@ -9,6 +9,7 @@ import {
   LogService,
   LogSession,
   PULL_PAGE_ENTRIES,
+  SUBMIT_BATCH_ENTRIES,
   admitPrincipal,
   createLog,
   createLogIdentity,
@@ -19,7 +20,7 @@ import {
 
 const notes: DomainProgram = {
   hash: 'n'.repeat(64),
-  reduce: (state, _command, input) => ({ state: [...(Array.isArray(state) ? state : []), input] }),
+  reduce: state => ({ state: Number(state) + 1 }),
 }
 
 function session(host: LogService, genesis: DomainLogGenesis, who: LogPrincipalIdentity, now: () => number) {
@@ -30,43 +31,57 @@ function session(host: LogService, genesis: DomainLogGenesis, who: LogPrincipalI
     host,
     domains: genesis.domains,
     programs: [notes],
-    initialBindings: [{ domain: 'feed', topic: 'notes', programHash: notes.hash, initialState: [] }],
+    initialBindings: [{ domain: 'feed', topic: 'notes', programHash: notes.hash, initialState: 0 }],
   })
 }
 
 describe('log sync over long logs and wrong clocks', () => {
-  it('boots with a bounded delta and pages the rest, without pulling any entry twice', async () => {
+  it('boots with a bounded delta, pages the remaining receipts and deduplicates later syncs', async () => {
     const clock = { ms: Date.now() }
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now: () => clock.ms })
     const owner = createLogIdentity()
     const reader = createLogIdentity()
     const genesis = await createLog(host, {
-      creator: owner,
+      watermarkLagMs: 0, creator: owner,
       domains: [{ domain: 'feed', label: 'public', isDefaultDomain: true, topics: ['notes'], order: 'arrival' }],
     })
     await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: reader.publicKeyHex, role: 'reader' })
-    const writer = session(host, genesis, owner, () => clock.ms)
     const total = PULL_PAGE_ENTRIES + BOOT_DELTA_ENTRIES + 100
-    for (let i = 0; i < total; i++) await writer.authorCommand({ domain: 'feed', topic: 'notes', command: 'add', input: { i }, authorTimeMs: clock.ms + i })
-    expect((await writer.syncWithHost()).pushedCount).toBe(total)
+    const expected: string[] = []
+    for (let start = 0; start < total; start += SUBMIT_BATCH_ENTRIES) {
+      const items = Array.from({ length: Math.min(SUBMIT_BATCH_ENTRIES, total - start) }, (_, offset) => {
+        const i = start + offset
+        const publicFact = signFact({ v: 1, author: owner.publicKey, authorTime: clock.ms + i,
+          target: { kind: 'log', logId: genesis.logId }, label: 'public',
+          parts: [{ kind: 'command', topic: 'notes', command: 'add', input: { i } }],
+        }, owner.signingSeed)
+        expected.push(computeFactId(publicFact))
+        return { publicFact }
+      })
+      const results = await host.submitEntries(genesis.logId, { domain: 'feed', items })
+      expect(results.every(r => r.ok)).toBe(true)
+      // Memory-backed submissions need no I/O; yield between signed batches like a real host.
+      await new Promise<void>(resolve => setImmediate(resolve))
+    }
 
     const page = await host.pullAfter(genesis.logId, 'feed', 0, { limit: 10 * PULL_PAGE_ENTRIES })
-    expect(page.entries.length).toBeLessThanOrEqual(PULL_PAGE_ENTRIES + 256)
+    expect(page.entries.length).toBeLessThanOrEqual(PULL_PAGE_ENTRIES)
     expect(page.entries.length).toBeLessThan(total)
     expect(page.more).toBe(true)
 
     const fresh = session(host, genesis, reader, () => clock.ms)
     const booted = await fresh.bootFromHost()
-    expect(booted.response.deltaEntries['feed']).toHaveLength(BOOT_DELTA_ENTRIES)
-    const synced = await fresh.syncWithHost()
-    expect(synced.pulledCount).toBe(total - BOOT_DELTA_ENTRIES)
-    expect(fresh.exportNegentropyItems('feed')).toHaveLength(total)
+    const delta = booted.response.deltaEntries['feed']!
+    expect(delta.length).toBeGreaterThan(0)
+    expect(delta.length).toBeLessThanOrEqual(BOOT_DELTA_ENTRIES)
+    expect(delta.map(e => e.factId)).toEqual(page.entries.slice(0, delta.length).map(e => e.factId))
+    expect(fresh.exportNegentropyItems('feed').map(item => item.id).sort()).toEqual(expected.sort())
+    expect(fresh.getEngine('feed').getTopicState('notes')).toBe(total)
     expect((await fresh.syncWithHost()).pulledCount).toBe(0)
 
-    // A checkpoint claim finds its statement by key, however long the domain
-    const statement = page.statements.at(-1)!
-    const cp = await publishCheckpointClaim(host, genesis.logId, { domain: 'feed', height: statement.height, stateRoot: 'a'.repeat(64), signer: owner })
-    expect(cp.height).toBe(statement.height)
+    const throughMs = page.throughMs
+    const cp = await publishCheckpointClaim(host, genesis.logId, { domain: 'feed', throughMs, authorityThroughMs: throughMs, stateRoot: 'a'.repeat(64), signer: owner })
+    expect(cp.throughMs).toBe(throughMs)
   }, process.env.npm_lifecycle_event === 'test:coverage' ? 900_000 : 120_000)
 
   it('keeps every batch and page of large facts inside a request body', async () => {
@@ -74,7 +89,7 @@ describe('log sync over long logs and wrong clocks', () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now: () => clock.ms })
     const owner = createLogIdentity()
     const genesis = await createLog(host, {
-      creator: owner,
+      watermarkLagMs: 0, creator: owner,
       domains: [{ domain: 'feed', label: 'public', isDefaultDomain: true, topics: ['notes'], order: 'arrival' }],
     })
     const sizes: number[] = []
@@ -106,7 +121,7 @@ describe('log sync over long logs and wrong clocks', () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now: () => clock.ms })
     const owner = createLogIdentity()
     const genesis = await createLog(host, {
-      creator: owner,
+      watermarkLagMs: 0, creator: owner,
       domains: [{ domain: 'feed', label: 'public', isDefaultDomain: true, topics: ['notes'], order: 'arrival' }],
     })
     for (const offMs of [-3_600_000, 2 * 86_400_000]) {

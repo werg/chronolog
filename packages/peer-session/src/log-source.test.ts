@@ -32,7 +32,7 @@ describe('chronolog/source on the page log', () => {
     const owner = createLogIdentity()
     const admin = createLogIdentity()
     const writer = createLogIdentity()
-    const genesis = await createLog(host, { creator: owner, domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['source'], order: 'authored' }] })
+    const genesis = await createLog(host, { watermarkLagMs: 0, creator: owner, domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['source'], order: 'authored' }] })
     await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: admin.publicKeyHex, role: 'admin' })
     await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.publicKeyHex, role: 'writer' })
     const setupStore = new MemoryBytesStore()
@@ -109,7 +109,7 @@ describe('chronolog/source on the page log', () => {
   it('applyFrom applies staged source pushes from another topic in the same fact, all or none', async () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity()
-    const genesis = await createLog(host, {
+    const genesis = await createLog(host, { watermarkLagMs: 0,
       creator: owner,
       domains: [{ domain: 'os', label: 'public', isDefaultDomain: true, topics: ['stage', 'source'], order: 'arrival' }],
     })

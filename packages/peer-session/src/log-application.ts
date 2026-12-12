@@ -65,7 +65,6 @@ import {
   encodeCheckpointBundle,
   publishCheckpointClaim,
 } from './log-session.js'
-import type { LadderCheckpoint } from '@chronolog/derivations'
 import type { SignedFact } from '@chronolog/kernel'
 
 export interface LogMember {
@@ -124,7 +123,6 @@ export interface LogDelegation {
   readonly sourceLogId: string
   readonly viewName: string
   /** The source cut the roles come from now, and its source time. */
-  readonly height: number
   readonly cutTimeMs: number
   /** The accounts and device keys the cut lists (lapsed grants left out). */
   readonly grants: readonly DelegationGrant[]
@@ -386,7 +384,7 @@ export interface LogEvent {
   readonly outcome: 'accepted' | 'rejected' | 'fuel_exhausted' | 'yielded'
   readonly reason: string | null
   /** Where the log service settled it; `null` while provisional (its outcome can still change). */
-  readonly settlement: { readonly height: number; readonly position: number; readonly statementTimeMs: number } | null
+  readonly settlement: { readonly receivedAtMs: number } | null
 }
 
 export interface LogReadEventsOptions {
@@ -446,10 +444,10 @@ export interface LogHistoryPage {
   readonly more: boolean
 }
 
-type HistoryPlaces = Record<string, { readonly height: number; readonly position: number }>
+type HistoryPlaces = Record<string, { readonly receivedAtMs: number; readonly factId: string }>
 
 function encodeHistoryCursor(places: HistoryPlaces): string {
-  return btoa(JSON.stringify(Object.fromEntries(Object.entries(places).map(([d, p]) => [d, [p.height, p.position]]))))
+  return btoa(JSON.stringify(Object.fromEntries(Object.entries(places).map(([d, p]) => [d, [p.receivedAtMs, p.factId]]))))
     .replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
 }
 
@@ -461,12 +459,12 @@ function decodeHistoryCursor(cursor: string | undefined): HistoryPlaces {
   const places: HistoryPlaces = {}
   for (const [domain, place] of Object.entries(raw as Record<string, unknown>)) {
     const pair: unknown[] = Array.isArray(place) ? (place as unknown[]) : []
-    const [height, position] = pair
-    if (pair.length !== 2 || typeof height !== 'number' || typeof position !== 'number'
-      || !Number.isSafeInteger(height) || !Number.isSafeInteger(position) || height < 0 || position < 0) {
+    const [receivedAtMs, factId] = pair
+    if (pair.length !== 2 || typeof receivedAtMs !== 'number' || typeof factId !== 'string'
+      || !Number.isSafeInteger(receivedAtMs) || receivedAtMs < 0 || !/^[0-9a-f]{64}$/u.test(factId)) {
       throw Object.assign(new Error('HISTORY_CURSOR_INVALID'), { code: 'HISTORY_CURSOR_INVALID' })
     }
-    places[domain] = { height, position }
+    places[domain] = { receivedAtMs, factId }
   }
   return places
 }
@@ -493,12 +491,7 @@ export interface LogApplicationStatus {
    * while nothing waits.
    */
   readonly interruptedFolds: readonly (FoldInterruption & { readonly domain: string })[]
-  /**
-   * The service signed statements that conflict with ones this device verified, or settled
-   * authority this device's replay refuses (`LogSession.divergence`): the affected domains stop
-   * advancing here, and the state shows what was verified before.
-   */
-  readonly diverged: boolean
+
   /**
    * The service answered that it does not hold the log (`LOG_NOT_FOUND`: its store was lost, or the
    * log deleted). A device that holds the whole history (`canRestoreHost`) gives it back with
@@ -544,8 +537,6 @@ export interface OpenLogApplicationOptions {
   /** Background sync period while online (default 2 s); 0 syncs only on writes and `sync()`. */
   readonly syncIntervalMs?: number
   readonly now?: () => number
-  /** Follow a handed-over log to its new service (see `LogSessionOptions.resolveService`). */
-  readonly resolveService?: (endpoint: string) => LogServiceApi
   /**
    * Where writes go by default (`LogSubmission.target`): `family` writes every public-domain
    * command so the log's copies can follow it and merge back (private domains stay `log`).
@@ -556,9 +547,10 @@ export interface OpenLogApplicationOptions {
    * claimed by an owner or admin of the log and fetches only what came after it (`trust:
    * 'admins'`, the default); `'none'` replays every domain from the genesis (Paranoid pages).
    * `publishEvery`: an owner or admin device publishes a checkpoint of a domain once that many
-   * facts settled past the last one (default 256; 0 never).
+   * facts settled past the last one (default 256; 0 never). `minIntervalMs` also spaces
+   * publications by elapsed time (default 0); a withdrawal does not wait.
    */
-  readonly checkpoints?: { readonly trust?: 'admins' | 'none'; readonly publishEvery?: number }
+  readonly checkpoints?: { readonly trust?: 'admins' | 'none'; readonly publishEvery?: number; readonly minIntervalMs?: number }
 }
 
 const outcomeOf = (opId: string, revision: LogRevision, outcomes: readonly CommandOutcomeRecord[]): LogMaterialized => {
@@ -577,7 +569,7 @@ const outcomeOf = (opId: string, revision: LogRevision, outcomes: readonly Comma
  */
 function foldedEvents(commands: readonly FoldedCommand[]): readonly LogEvent[] {
   const order = (c: FoldedCommand): readonly [number, number, number, number] => c.settlement !== undefined
-    ? [0, c.settlement.statementTimeMs, c.settlement.height, c.settlement.position]
+    ? [0, c.settlement.receivedAtMs, 0, 0]
     : [1, c.authorTimeMs ?? 0, 0, 0]
   const sorted = commands.map((c, i) => ({ c, i, k: order(c) })).sort((a, b) =>
     a.k[0] - b.k[0] || a.k[1] - b.k[1] || (a.c.domain < b.c.domain ? -1 : a.c.domain > b.c.domain ? 1 : 0) || a.k[2] - b.k[2] || a.k[3] - b.k[3] || a.i - b.i)
@@ -734,11 +726,16 @@ export class LogApplicationSession {
   #lastSyncAtMs: number | null = null
   #syncError: string | null = null
   #closed = false
+  readonly #visibilityDocument = typeof globalThis.document?.addEventListener === 'function' ? globalThis.document : null
+  #idleStreak = 0
+  #retryAt = 0
   readonly #intervalMs: number
   readonly #writeTarget: 'log' | 'family'
   readonly #checkpointTrust: 'admins' | 'none'
   readonly #checkpointEvery: number
-  /** Each domain's position at the last checkpoint this device published or started from. */
+  readonly #checkpointMinIntervalMs: number
+  readonly #checkpointTime = new Map<string, number>()
+  /** Each domain's settled entry count at the last checkpoint this device published or started from. */
   readonly #checkpointedAt = new Map<string, number>()
   /** Why the last checkpoint install or publish did not happen, by domain (diagnostics). */
   readonly checkpointNotes = new Map<string, string>()
@@ -832,10 +829,12 @@ export class LogApplicationSession {
     this.#writeTarget = options.writeTarget ?? 'log'
     this.#checkpointTrust = options.checkpoints?.trust ?? 'admins'
     this.#checkpointEvery = Math.max(0, Math.floor(options.checkpoints?.publishEvery ?? DEFAULT_CHECKPOINT_EVERY))
+    this.#checkpointMinIntervalMs = options.checkpoints?.minIntervalMs ?? 0
     this.#store = options.store
     this.#unsubscribe = session.onChange((domains, source) => {
       const topics = new Set<string>()
       for (const d of domains) for (const t of session.getEngine(d).topics) topics.add(t)
+      this.#idleStreak = 0
       this.#revision += 1
       const change: LogChange = { kind: 'materialized', changedTopics: [...topics], source, revision: this.revision }
       for (const l of this.#changeListeners) {
@@ -878,7 +877,6 @@ export class LogApplicationSession {
       modules: { cas, sandbox, ...(derive !== undefined ? { derive } : {}) },
       store: options.store,
       ...(options.now !== undefined ? { now: options.now } : {}),
-      ...(options.resolveService !== undefined ? { resolveService: options.resolveService } : {}),
     })
     const app = new LogApplicationSession(session, derive?.attest ?? false, options, cas, sandbox, await importSigningPrivateKey(options.identity.signingSeed, false), {
       ApplicationContent: Content,
@@ -892,6 +890,7 @@ export class LogApplicationSession {
     })
     await hints.open()
     // Restored state is readable at once; the host catches it up in the background
+    if (app.#intervalMs > 0) app.#visibilityDocument?.addEventListener('visibilitychange', app.#visibilityChanged)
     app.#kick(0)
     // A host that pushes keeps a stream open: notices of new facts replace the sync timer
     if (app.session.canWatchSignals && app.#intervalMs > 0) {
@@ -1227,7 +1226,7 @@ export class LogApplicationSession {
     const wanted = topics === undefined || topics.length === 0 ? null : new Set(topics)
     const merged: SettledCommand[] = []
     /** Per domain, the last command scanned: matched or skipped, everything up to it was considered. */
-    const scanned: Record<string, { height: number; position: number }> = {}
+    const scanned: Record<string, { receivedAtMs: number; factId: string }> = {}
     for (const { domain } of this.genesis.domains) {
       let after = places[domain]
       let taken = 0
@@ -1235,33 +1234,28 @@ export class LogApplicationSession {
       for (;;) {
         const page = this.session.settledCommands(domain, { ...(after !== undefined ? { after } : {}), limit: 256 })
         for (const command of page) {
-          scanned[domain] = { height: command.height, position: command.position }
+          scanned[domain] = { receivedAtMs: command.receivedAtMs, factId: command.factId }
           if (wanted === null || command.parts.some(part => wanted.has(part.topic))) { merged.push(command); taken += 1 }
           // One past the page: whether there is more
           if (taken > max) break
         }
         if (page.length < 256 || taken > max) break
         const last = page[page.length - 1]!
-        after = { height: last.height, position: last.position }
+        after = { receivedAtMs: last.receivedAtMs, factId: last.factId }
       }
     }
-    merged.sort((a, b) => a.statementTimeMs - b.statementTimeMs || (a.domain < b.domain ? -1 : a.domain > b.domain ? 1 : 0) || a.height - b.height || a.position - b.position)
+    merged.sort((a, b) => a.receivedAtMs - b.receivedAtMs || (a.domain < b.domain ? -1 : a.domain > b.domain ? 1 : 0) || (a.factId < b.factId ? -1 : a.factId > b.factId ? 1 : 0))
     const commands = merged.slice(0, max)
     // A domain moves to the last command it returned when some of its matches did not fit, else
     // past everything it scanned: the next page never rescans commands the filter skipped
     const cut = new Set(merged.slice(max).map(c => c.domain))
     const next = { ...places }
     for (const [domain, place] of Object.entries(scanned)) if (!cut.has(domain)) next[domain] = place
-    for (const c of commands) if (cut.has(c.domain)) next[c.domain] = { height: c.height, position: c.position }
+    for (const c of commands) if (cut.has(c.domain)) next[c.domain] = { receivedAtMs: c.receivedAtMs, factId: c.factId }
     return { commands, next: encodeHistoryCursor(next), more: merged.length > max }
   }
 
-  /**
-   * The log's signed facts and the statements its sequencer settled them in, as this device
-   * verified and keeps them, for an observer to check without this device (`verifyLogHistory`):
-   * a domain's statements by height, or facts by id (a sealed one disclosed as this device reads
-   * it), with the authority's chain from height 0 when this device holds it (`LogSession.exportHistory`).
-   */
+  /** Export the locally held receipts and signed facts. A sealed fact requested by id is disclosed as plaintext. */
   exportHistory(request: LogHistoryRequest): Promise<LogHistoryExport> {
     return this.session.exportHistory(request)
   }
@@ -1299,7 +1293,8 @@ export class LogApplicationSession {
     const engine = this.session.getEngine(record.domain)
     const outcomes: CommandOutcomeRecord[] = []
     for (let i = 0; i < record.parts; i++) {
-      const o = engine.getOutcome(record.factId, i)
+      const o = this.session.isFinal(record.domain,record.factId)
+        ? this.session.settledOutcome(record.domain,record.factId,i) : engine.getOutcome(record.factId, i)
       if (o === undefined) return null
       outcomes.push(o)
     }
@@ -1490,8 +1485,24 @@ export class LogApplicationSession {
 
   /** Members entitled to `group`'s keys who published a wrap key, other than this device. */
   #recipients(group: string, except: string | null = null): LogMember[] {
-    return this.members().filter(m => m.principalHex !== this.publicKeyHex && m.principalHex !== except &&
-      m.capabilities.includes('read') && m.wrapKey && this.holdsGroup(group, m.principalHex))
+    const authority = this.session.authority
+    if (!authority) return []
+    const latest = authority.latest()
+    const through = this.session.watermarkOf('authority')?.throughMs ?? -1
+    const settled = authority.atTime(through)
+    return this.members().filter(m => {
+      if (m.principalHex === this.publicKeyHex || m.principalHex === except || !m.wrapKey ||
+          !m.capabilities.includes('read') || !this.holdsGroup(group,m.principalHex)) return false
+      // Rotation and ordinary delivery share this gate. A provisional role or wrap key
+      // may disappear on replay; do not make that reversible change disclose an epoch key.
+      if (authority.can(m.principalHex,'read',this.logId,through) && groupAdmits(settled.registers,this.genesis,group,m.principalHex) &&
+          settled.registers.wrapKeys.get(m.principalHex) === latest.registers.wrapKeys.get(m.principalHex)) return true
+      if (latest.timeMs > through && this.#keySettlementTimer === null) this.#keySettlementTimer = setTimeout(() => {
+        this.#keySettlementTimer = null
+        this.#kick(0)
+      }, Math.max(1,latest.timeMs + this.genesis.watermarkLagMs - this.session.serviceNowMs()))
+      return false
+    })
   }
 
   /**
@@ -1661,7 +1672,7 @@ export class LogApplicationSession {
     if (account === null && !/^[0-9a-f]{64,}$/u.test(subject)) throw new Error('WITHDRAW_SUBJECT_INVALID: a key (hex) or account:<id>')
     const ids: string[] = []
     for (const { domain } of this.genesis.domains) {
-      let after: { height: number; position: number } | undefined
+      let after: { receivedAtMs: number; factId: string } | undefined
       for (;;) {
         const page = this.session.settledCommands(domain, { ...(after !== undefined ? { after } : {}), limit: 256 })
         for (const c of page) {
@@ -1669,7 +1680,7 @@ export class LogApplicationSession {
           if (account !== null ? c.credentialAccount === account : c.authorHex === subject) ids.push(c.factId)
         }
         if (page.length < 256) break
-        after = { height: page[page.length - 1]!.height, position: page[page.length - 1]!.position }
+        after = { receivedAtMs: page[page.length - 1]!.receivedAtMs, factId: page[page.length - 1]!.factId }
       }
     }
     if (ids.length > 0) await this.withdraw(ids)
@@ -1770,7 +1781,7 @@ export class LogApplicationSession {
    * Bind `topic` to a pinned module on-log (needs `bind`): a topic of the log gets another program
    * (keeping its state), a new topic joins `domain` and starts from `initialState`. `domain`
    * defaults to the topic's own, else to the log's only domain. Every device folds the binding
-   * from the authority height it settled at: the topic then shows in read views and takes writes.
+   * from its receipt time: the topic then shows in read views and takes writes.
    */
   async bindTopic(params: Omit<Parameters<LogSession['bindTopic']>[0], 'domain'> & { readonly domain?: string }): Promise<void> {
     const domains = this.genesis.domains
@@ -1795,7 +1806,7 @@ export class LogApplicationSession {
       if (imp === undefined) return []
       return [{
         alias, maxRole: d.maxRole, ...(d.maxStalenessMs !== undefined ? { maxStalenessMs: d.maxStalenessMs } : {}),
-        sourceLogId: imp.sourceLogId, viewName: imp.viewName, height: imp.height, cutTimeMs: imp.cutTimeMs ?? 0,
+        sourceLogId: imp.sourceLogId, viewName: imp.viewName, cutTimeMs: imp.cutTimeMs ?? 0,
         grants: [...(imp.grants?.values() ?? [])],
       }]
     })
@@ -1815,21 +1826,21 @@ export class LogApplicationSession {
 
   /**
    * Import view `viewName` of `sourceLogId` from its log service under `alias` (needs `bind`), or move
-   * a declared import to the source's latest cut (or `atHeight`; needs `read`). A delegation view
+   * a declared import to the source's latest cut (or `cutTimeMs`; needs `read`). A delegation view
    * brings its grants (what changed since the cut held, in as many facts as that takes), so a
    * delegation can give roles from it.
    */
-  async importView(params: { readonly alias: string; readonly sourceHost: LogServiceApi; readonly sourceLogId?: string; readonly viewName?: string; readonly atHeight?: number }): Promise<{ readonly height: number; readonly grants: number | null }> {
+  async importView(params: { readonly alias: string; readonly sourceHost: LogServiceApi; readonly sourceLogId?: string; readonly viewName?: string; readonly cutTimeMs?: number }): Promise<{ readonly cutTimeMs: number; readonly grants: number | null }> {
     const res = await this.session.importExportedView(params)
     this.#emitStatus()
     // Devices the new cut dropped leave their key groups stale; devices it added need keys
     await this.#rotateStale()
     await this.#deliverKeys()
-    return { height: res.height, grants: res.grants }
+    return { cutTimeMs: res.cutTimeMs, grants: res.grants }
   }
 
   /** Move delegation `alias` to its source's latest cut (any member may: it only relays what the source signed). */
-  followDelegation(alias: string, sourceHost: LogServiceApi): Promise<{ readonly height: number; readonly grants: number | null }> {
+  followDelegation(alias: string, sourceHost: LogServiceApi): Promise<{ readonly cutTimeMs: number; readonly grants: number | null }> {
     return this.importView({ alias, sourceHost })
   }
 
@@ -2301,6 +2312,7 @@ export class LogApplicationSession {
     return run
   }
 
+  #keySettlementTimer: ReturnType<typeof setTimeout> | null = null
   async #deliverKeysNow(): Promise<void> {
     const at = this.session.authority?.latest()
     if (at === undefined || (!this.can('admit') && !this.can('deliver_keys'))) return
@@ -2367,7 +2379,7 @@ export class LogApplicationSession {
       canAuthor: this.session.authority === null || this.isWriter(),
       awaitingKeys: this.#awaitingKeys(),
       interruptedFolds: [...this.session.interruptedFolds].map(([domain, i]) => ({ domain, ...i })),
-      diverged: (({ statements, authority }) => statements.length > 0 || authority.length > 0)(this.session.divergence),
+
       hostMissing: this.#syncError?.startsWith('LOG_NOT_FOUND') === true,
       canRestoreHost: this.session.canRestoreHost,
     }
@@ -2378,7 +2390,7 @@ export class LogApplicationSession {
    * must hold the whole history and be an admin), then sync: keys are sealed again for members
    * whose lockboxes went with the service, and reading and writing go on from the restored log.
    */
-  async restoreHost(): Promise<{ readonly restored: boolean; readonly statements: number; readonly entries: number; readonly lockboxes: number }> {
+  async restoreHost(): Promise<{ readonly restored: boolean; readonly entries: number; readonly lockboxes: number }> {
     const res = await this.session.restoreHost()
     // Lockboxes this device delivered went with the service: deliver them again
     this.#delivered.clear()
@@ -2413,18 +2425,18 @@ export class LogApplicationSession {
    * signed: what a copy following this log, or a parent merging from it, imports. `after` is the
    * per-domain place a previous call returned (`next`).
    */
-  familyFacts(after: Readonly<Record<string, { readonly height: number; readonly position: number }>> = {}, limit = 256): {
+  familyFacts(after: Readonly<Record<string, { readonly receivedAtMs: number; readonly factId: string }>> = {}, limit = 256): {
     readonly facts: readonly { readonly domain: string; readonly factId: string; readonly fact: SignedFact }[]
-    readonly next: Readonly<Record<string, { readonly height: number; readonly position: number }>>
+    readonly next: Readonly<Record<string, { readonly receivedAtMs: number; readonly factId: string }>>
   } {
     const facts: { domain: string; factId: string; fact: SignedFact }[] = []
-    const next: Record<string, { height: number; position: number }> = { ...after }
+    const next: Record<string, { receivedAtMs: number; factId: string }> = { ...after }
     for (const { domain, label } of this.genesis.domains) {
       if (label !== 'public') continue
       const page = this.session.familyFacts(domain, { ...(after[domain] !== undefined ? { after: after[domain] } : {}), limit })
       for (const f of page) {
         facts.push({ domain, factId: f.factId, fact: f.fact })
-        next[domain] = { height: f.height, position: f.position }
+        next[domain] = { receivedAtMs: f.receivedAtMs, factId: f.factId }
       }
     }
     return { facts, next }
@@ -2435,18 +2447,18 @@ export class LogApplicationSession {
    * service (`LogSession.fetchFamilyFacts`): what following and merging use, since a device that
    * started from a checkpoint holds only the facts after it.
    */
-  async fetchFamilyFacts(after: Readonly<Record<string, { readonly height: number; readonly position: number }>> = {}, limit = 256): Promise<{
+  async fetchFamilyFacts(after: Readonly<Record<string, { readonly receivedAtMs: number; readonly factId: string }>> = {}, limit = 256): Promise<{
     readonly facts: readonly { readonly domain: string; readonly factId: string; readonly fact: SignedFact }[]
-    readonly next: Readonly<Record<string, { readonly height: number; readonly position: number }>>
+    readonly next: Readonly<Record<string, { readonly receivedAtMs: number; readonly factId: string }>>
   }> {
     const facts: { domain: string; factId: string; fact: SignedFact }[] = []
-    const next: Record<string, { height: number; position: number }> = { ...after }
+    const next: Record<string, { receivedAtMs: number; factId: string }> = { ...after }
     for (const { domain, label } of this.genesis.domains) {
       if (label !== 'public') continue
       const page = await this.session.fetchFamilyFacts(domain, { ...(after[domain] !== undefined ? { after: after[domain] } : {}), limit })
       for (const f of page) {
         facts.push({ domain, factId: f.factId, fact: f.fact })
-        next[domain] = { height: f.height, position: f.position }
+        next[domain] = { receivedAtMs: f.receivedAtMs, factId: f.factId }
       }
     }
     return { facts, next }
@@ -2505,7 +2517,7 @@ export class LogApplicationSession {
         void this.#cycle()
       } else if (this.#intervalMs > 0 && !this.#pushed) {
         this.#waitStreak = 0
-        this.#kick(this.#intervalMs)
+        this.#kick(this.#fallbackDelay())
       } else if (this.#intervalMs > 0 && this.#waiting()) {
         // While the service pushes notices of new facts, a notice (or the stream's reconnect) syncs.
         // A session still waiting (unsent writes, a key it lacks, a failed sync) keeps a timer, since
@@ -2536,9 +2548,30 @@ export class LogApplicationSession {
   /** Consecutive waiting syncs while pushed: the timer backs off (to a minute) until nothing waits. */
   #waitStreak = 0
 
+  #fallbackDelay(): number {
+    if (this.#waiting()) { this.#idleStreak = 0; return this.#intervalMs }
+    if (this.#visibilityDocument?.visibilityState === 'hidden') return 300_000
+    return Math.min(60_000, this.#intervalMs * 2 ** Math.min(this.#idleStreak++, 30))
+  }
+
+  readonly #visibilityChanged = (): void => {
+    if (this.#visibilityDocument?.visibilityState === 'visible') this.#kick(0)
+    else if (!this.#pushed && !this.#waiting() && this.#timer !== null) {
+      clearTimeout(this.#timer)
+      this.#timer = null
+      this.#kick(this.#fallbackDelay())
+    }
+  }
+
+  #noteRetryAfter(err: unknown): void {
+    const ms = (err as { retryAfterMs?: unknown } | null)?.retryAfterMs
+    if (typeof ms === 'number' && Number.isFinite(ms) && ms > 0) this.#retryAt = Math.max(this.#retryAt, Date.now() + ms)
+  }
+
   /** Sync after `delayMs` (sooner if one is already due sooner). */
   #kick(delayMs: number): void {
     if (this.#closed) return
+    if (delayMs === 0) this.#idleStreak = 0
     if (this.#syncing !== null) {
       if (delayMs === 0) this.#syncAgain = true
       return
@@ -2550,11 +2583,19 @@ export class LogApplicationSession {
     this.#timer = setTimeout(() => {
       this.#timer = null
       void this.#cycle()
-    }, delayMs)
+    }, Math.min(2_147_483_647, Math.max(delayMs, this.#retryAt - Date.now())))
   }
 
   async #runSync(boot: boolean): Promise<void> {
-    if (!this.session.online) return
+    // Manual syncs, queued writes and reconnect kicks must respect the same deadline as timers.
+    while (!this.#closed && this.#retryAt > Date.now()) {
+      await new Promise<void>(resolve => {
+        const done = () => { clearTimeout(timer); this.signal.removeEventListener('abort', done); resolve() }
+        const timer = setTimeout(done, Math.min(2_147_483_647, this.#retryAt - Date.now()))
+        this.signal.addEventListener('abort', done, { once: true })
+      })
+    }
+    if (this.#closed || !this.session.online) return
     try {
       // Only this pass can reuse the boot answer. Notices during it schedule a fresh pass;
       // explicit syncs and timer polls must still discover writes without a notice.
@@ -2588,6 +2629,7 @@ export class LogApplicationSession {
       this.#hints?.afterSync()
       this.#syncError = res.rejected.length > 0 ? `${res.rejected[0]!.code}${res.rejected[0]!.reason !== undefined ? `: ${res.rejected[0]!.reason}` : ''}` : null
     } catch (err) {
+      this.#noteRetryAfter(err)
       this.#syncError = err instanceof Error ? err.message : String(err)
     }
     for (const w of [...this.#settleWaiters]) w()
@@ -2615,7 +2657,7 @@ export class LogApplicationSession {
     const partConcurrency = 6
     const results = await Promise.all(Object.entries(response.bestCheckpoints).map(async ([domain, cp]) => {
       if (cp === null || cp.bundle === undefined) return
-      if (rebase !== undefined ? !rebase.has(domain) : (this.session.chainTipOf(domain) !== undefined || this.session.checkpointBaseOf(domain) !== undefined)) return
+      if (rebase !== undefined ? !rebase.has(domain) : (this.session.watermarkOf(domain) !== undefined || this.session.checkpointBaseOf(domain) !== undefined)) return
       try {
         const parts: Uint8Array[] = []
         const { refs } = cp.bundle
@@ -2631,6 +2673,7 @@ export class LogApplicationSession {
         }
         return { checkpoint: cp, bundle: concatParts(parts) }
       } catch (err) {
+        this.#noteRetryAfter(err)
         return { domain, error: err instanceof Error ? err.message : String(err) }
       }
     }))
@@ -2646,7 +2689,10 @@ export class LogApplicationSession {
     for (const d of res.installed) {
       this.checkpointNotes.delete(d)
       const base = this.session.checkpointBaseOf(d)
-      if (base !== undefined) this.#checkpointedAt.set(d, base.position)
+      if (base !== undefined) {
+        this.#checkpointedAt.set(d, base.entryCount)
+        this.#checkpointTime.set(d, (this.#openOptions.now ?? Date.now)())
+      }
     }
   }
 
@@ -2655,16 +2701,33 @@ export class LogApplicationSession {
    * content on the log (encrypted under the domain's group on a private domain), and a claim this
    * device signs. Needs an owner or admin device. Returns the checkpoints published.
    */
-  async publishCheckpoint(domain?: string): Promise<readonly LadderCheckpoint[]> {
+  async publishCheckpoint(domain?: string): Promise<readonly BootCheckpoint[]> {
     const host = this.session.host
     if (host === null) throw new Error('SESSION_NO_HOST')
-    const out: LadderCheckpoint[] = []
+    const out: BootCheckpoint[] = []
     const domains = domain !== undefined ? [domain] : this.session.domains.map(d => d.domain)
     for (const d of domains) {
       const spec = this.session.domains.find(x => x.domain === d)
       if (spec === undefined) throw new Error(`SESSION_UNKNOWN_DOMAIN:${d}`)
       const bundle = await this.session.exportCheckpoint(d)
       if (bundle === null) continue
+      // A reducer can create new CAS nodes without a corresponding input
+      // declaration. Readers must be able to fetch every omitted subtree
+      // before a lean public checkpoint becomes a boot candidate.
+      if (spec.label === 'public' && bundle.externalPublicRoots.length) {
+        for (let i = 0; i < bundle.externalPublicRoots.length; i += 4096) {
+          const batch = bundle.externalPublicRoots.slice(i, i + 4096)
+          try {
+            await this.session.publishContent(batch)
+          } catch (error) {
+            // Recover absent public descendants from an earlier publication.
+            // Never substitute private bytes or swallow a failed transfer.
+            if (!(error instanceof Error && error.message.startsWith('CONTENT_NOT_PUBLIC:'))) throw error
+            await this.session.fetchContent(batch)
+            await this.session.publishContent(batch)
+          }
+        }
+      }
       const bytes = encodeCheckpointBundle(bundle)
       const roots: string[] = []
       const refs: BlobReference[] = []
@@ -2684,12 +2747,14 @@ export class LogApplicationSession {
       }
       out.push(await publishCheckpointClaim(host, this.logId, {
         domain: d,
-        height: bundle.header.height,
+        throughMs: bundle.header.throughMs, authorityThroughMs: bundle.header.authorityThroughMs,
+        ...(bundle.header.lastAuthorKey ? {lastAuthorKey:bundle.header.lastAuthorKey} : {}),
         stateRoot: bundle.stateRoot,
         signer: this.identity,
         bundle: { roots, refs },
       }))
-      this.#checkpointedAt.set(d, bundle.header.position)
+      this.#checkpointedAt.set(d, bundle.header.entryCount)
+      this.#checkpointTime.set(d, (this.#openOptions.now ?? Date.now)())
     }
     return out
   }
@@ -2702,22 +2767,26 @@ export class LogApplicationSession {
     // A Paranoid log's readers replay: nothing to publish for them
     if (this.#checkpointEvery === 0 || !this.isAdministrator() || this.approvalScope === 'every') return
     for (const spec of this.session.domains) {
-      const tip = this.session.chainTipOf(spec.domain)
+      const tip = this.session.watermarkOf(spec.domain)
       if (tip === undefined) continue
-      const last = this.#checkpointedAt.get(spec.domain) ?? this.session.checkpointBaseOf(spec.domain)?.position ?? 0
+      const last = this.#checkpointedAt.get(spec.domain) ?? this.session.checkpointBaseOf(spec.domain)?.entryCount ?? 0
       // After a withdrawal at once: readers that started from a checkpoint wait for one without it
       const withdrawn = this.session.authority?.latest().registers.withdrawn.size ?? 0
       const withdrawnSince = withdrawn > (this.#checkpointedWithdrawn.get(spec.domain) ?? this.session.checkpointBaseOf(spec.domain)?.withdrawn ?? 0)
-      if (tip.to - last < this.#checkpointEvery && !withdrawnSince) continue
+      if (tip.count - last < this.#checkpointEvery && !withdrawnSince) continue
       if (withdrawnSince && this.session.checkpointStale(spec.domain)) continue
+      const lastTime = this.#checkpointTime.get(spec.domain)
+      if (!withdrawnSince && this.#checkpointMinIntervalMs > 0 && lastTime !== undefined &&
+        (this.#openOptions.now ?? Date.now)() - lastTime < this.#checkpointMinIntervalMs) continue
       try {
         await this.publishCheckpoint(spec.domain)
         this.#checkpointedWithdrawn.set(spec.domain, withdrawn)
         this.checkpointNotes.delete(spec.domain)
       } catch (err) {
         // A checkpoint is an optimization for readers: a failed one never fails the sync
+        this.#noteRetryAfter(err)
         this.checkpointNotes.set(spec.domain, err instanceof Error ? err.message : String(err))
-        this.#checkpointedAt.set(spec.domain, tip.to)
+        this.#checkpointedAt.set(spec.domain, tip.count)
       }
     }
   }
@@ -2787,7 +2856,8 @@ export class LogApplicationSession {
     if (this.#pushed === pushed) return
     this.#pushed = pushed
     // Connected: catch up on what settled before the stream opened. Dropped: resume the timer.
-    this.#kick(0)
+    if (pushed) this.#kick(0)
+    else if (this.#intervalMs > 0 && this.#syncing === null && this.#timer === null) this.#kick(this.#fallbackDelay())
   }
 
   /** A grant can wake a denied listener early. Keep a timer: the host can lift a suspension without an authority fact. */
@@ -2803,7 +2873,7 @@ export class LogApplicationSession {
       }
       const timer = setTimeout(done, delayMs)
       const check = () => {
-        if ((this.session.authority?.height ?? 0) !== deniedAt) done()
+        if ((this.session.authority?.size ?? 0) !== deniedAt) done()
       }
       const unsubscribe = deniedAt === undefined ? null : this.onStatus(check)
       stop.signal.addEventListener('abort', done, { once: true })
@@ -2841,7 +2911,11 @@ export class LogApplicationSession {
       })
     }
     while (!this.#closed && (this.#signalSubscribers.size > 0 || (watch && this.#changeWatch))) {
-      const authorityHeight = this.session.authority?.height ?? 0
+      if (this.#retryAt > Date.now()) {
+        await this.#waitForSignalRetry(Math.min(2_147_483_647, this.#retryAt - Date.now()))
+        continue
+      }
+      const authorityCount = this.session.authority?.size ?? 0
       try {
         if (watch && Date.now() >= pollUntil) {
           // Pushed by the service until the stream ends; then reconnect from the cursor
@@ -2874,6 +2948,7 @@ export class LogApplicationSession {
       } catch (err) {
         this.#signalWatchStop = null
         if (this.#closed) break
+        this.#noteRetryAfter(err)
         const message = (err as Error | null)?.message
         if (message === 'SIGNAL_WATCH_UNAVAILABLE') {
           // No pushed stream now: long-poll, and try the stream again later.
@@ -2881,7 +2956,7 @@ export class LogApplicationSession {
         } else {
           const denied = message === 'SIGNAL_UNAUTHORIZED'
           const delay = Math.min(60_000, (denied ? 10_000 : 2_000) * 2 ** Math.min(failures++, 5))
-          await this.#waitForSignalRetry(delay, denied ? authorityHeight : undefined)
+          await this.#waitForSignalRetry(delay, denied ? authorityCount : undefined)
         }
       }
     }
@@ -2890,9 +2965,9 @@ export class LogApplicationSession {
   }
 
   /**
-   * Live signals: ephemeral messages between readers and, on public logs open to anyone's guest
-   * writes, guests. Never stored. On a private log they are sealed under its key group, so the service relays
-   * ciphertext. `send` resolves once the service took the signal; `subscribe` yields signals from
+   * Live signals: ephemeral messages between readers. On a public log guests may listen, and may
+   * send when anyone can write as a guest. Never stored. On a private log they are sealed under
+   * its key group, so the service relays ciphertext. `send` resolves once the service took the signal; `subscribe` yields signals from
    * other devices until its `signal` aborts or the session closes.
    */
   readonly signals = {
@@ -3302,8 +3377,10 @@ export class LogApplicationSession {
   }
 
   async close(): Promise<void> {
+    if (this.#keySettlementTimer !== null) clearTimeout(this.#keySettlementTimer)
     if (this.#closed) return
     this.#closed = true
+    this.#visibilityDocument?.removeEventListener('visibilitychange', this.#visibilityChanged)
     this.#hints?.close()
     this.#lifetime.abort(new Error('SESSION_CLOSED'))
     await Promise.all([...this.#scratchpads].map(branch => branch.close()))

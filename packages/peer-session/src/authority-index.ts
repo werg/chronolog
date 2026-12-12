@@ -120,7 +120,7 @@ const NO_ENTRIES: ReadonlyMap<string, never> = new Map<string, never>()
 
 function importHeader(imp: ImportRegister): ImportHeader {
   const { grants, cut: _, staged, ...rest } = imp
-  return { ...rest, ...(grants !== undefined ? { hasGrants: true as const } : {}), ...(staged !== undefined ? { stagedCut: staged.statementHash, stagedBy: staged.author } : {}) }
+  return { ...rest, ...(grants !== undefined ? { hasGrants: true as const } : {}), ...(staged !== undefined ? { stagedCut: staged.viewRoot, stagedBy: staged.author } : {}) }
 }
 
 const grantRow = (g: DelegationGrant, lapsed: boolean): Record<string, unknown> =>
@@ -396,7 +396,7 @@ function importsFromRows(headers: ReadonlyMap<string, ImportHeader>, entries: re
     out.set(alias, {
       ...rest,
       ...(hasGrants === true ? { grants, ...(gone !== undefined ? { cut } : {}) } : {}),
-      ...(stagedCut !== undefined ? { staged: { statementHash: stagedCut, author: stagedBy!, changes: staged.get(alias) ?? new Map() } } : {}),
+      ...(stagedCut !== undefined ? { staged: { viewRoot: stagedCut, author: stagedBy!, changes: staged.get(alias) ?? new Map() } } : {}),
     })
   }
   return out

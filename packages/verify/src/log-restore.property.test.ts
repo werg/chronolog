@@ -1,8 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import fc from 'fast-check'
 import { bytesToHex } from '@chronolog/canonical'
-import { computeStatementHash, encodeKernelCbor } from '@chronolog/kernel'
-import type { DomainSettlementStatement } from '@chronolog/kernel'
+import { encodeKernelCbor } from '@chronolog/kernel'
 import { MemoryBytesStore } from '@chronolog/records'
 import {
   LOG_SERVICE_METHODS,
@@ -17,14 +16,12 @@ import {
   sealGroupLockbox,
   signHostRequest,
 } from '@chronolog/peer-session'
-import type { DomainLogGenesis, LogPrincipalIdentity, LogServiceApi, StoredLogEntry } from '@chronolog/peer-session'
+import type { DomainLogGenesis, LogPrincipalIdentity, LogServiceApi } from '@chronolog/peer-session'
 
 /**
  * Layer 3: a service that lost a log's store gets it back from a replica. Whatever history a log
- * went through (public and encrypted writes, admissions, key rotations, exported views, authority
- * link heights) and wherever a full replica last synced, restoring the service from that replica
- * reproduces the original service as of that sync: the same statements and entries in every
- * domain (so the same tips), the same authority root, and the same pull answers.
+ * went through, restoring from its last sync reproduces the signed public, encrypted and
+ * authority entries and their pagination, not the current wall-clock watermark.
  */
 type Op =
   | { readonly kind: 'write'; readonly domain: 'feed' | 'team' }
@@ -52,31 +49,27 @@ function swappable(initial: LogService): { api: LogServiceApi; use(service: LogS
   return { api, use: service => { current = service } }
 }
 
-/** What readers get from a service: every domain's statements and entries, and the authority root. */
+/** Capture signed entries and page boundaries; the watermark advances with the clock. */
 async function served(service: LogService, genesis: DomainLogGenesis, reader: LogPrincipalIdentity, now: () => number) {
-  const domains: Record<string, { statements: string[]; entries: string[]; tip: string; pages: string[] }> = {}
-  let authorityRoot = ''
+  const pages: Record<string, string[]> = {}
   for (const domain of ['authority', ...genesis.domains.map(d => d.domain)]) {
-    const label = domain === 'authority' ? 'public' : genesis.domains.find(d => d.domain === domain)!.label
-    const opts = () => (label === 'public' ? undefined : { reader: signHostRequest({ action: 'pull', logId: genesis.logId, body: { domain }, issuedAtMs: now(), signer: reader }) })
-    const entries: StoredLogEntry[] = []
-    const pages: string[] = []
-    let after = 0
-    let tipHeight: number
+    const privateDomain = genesis.domains.some(d => d.domain === domain && d.label !== 'public')
+    const result: string[] = []
+    let afterMs = 0, afterFactId: string | undefined
     for (;;) {
-      const page = await service.pullAfter(genesis.logId, domain, after, opts())
-      tipHeight = page.tipHeight
-      authorityRoot = page.authorityRoot
-      pages.push(canon({ entries: page.entries, statements: page.statements, nextPosition: page.nextPosition, more: page.more, authorityStatement: page.authorityStatement }))
-      for (const e of page.entries) if (e.position > after) entries.push(e)
+      const page = await service.pullAfter(genesis.logId, domain, afterMs, {
+        limit: 2, ...(afterFactId ? { afterFactId } : {}),
+        ...(privateDomain ? { reader: signHostRequest({ action: 'pull', logId: genesis.logId, body: { domain }, issuedAtMs: now(), signer: reader }) } : {}),
+      })
+      result.push(canon([page.entries, page.nextAfterFactId ?? null, page.more]))
       if (!page.more) break
-      after = page.nextPosition
+      const last = page.entries.at(-1)!
+      afterMs = last.receipt.receivedAtMs
+      afterFactId = last.factId
     }
-    const statements: DomainSettlementStatement[] = []
-    for (let h = 0; h <= tipHeight; h++) statements.push((await service.getStatement(genesis.logId, domain, h, opts()))!)
-    domains[domain] = { statements: statements.map(canon), entries: entries.map(canon), tip: computeStatementHash(statements.at(-1)!), pages }
+    pages[domain] = result
   }
-  return { domains, authorityRoot }
+  return pages
 }
 
 describe('restoring a log from a replica (Layer 3)', () => {
@@ -85,10 +78,10 @@ describe('restoring a log from a replica (Layer 3)', () => {
       fc.asyncProperty(fc.array(fc.tuple(opArb, fc.boolean()), { minLength: 1, maxLength: 8 }), async steps => {
         const clock = { ms: Date.now() }
         const now = () => clock.ms
-        const sequencer = createLogIdentity({ accountId: 'svc' })
+        const notary = createLogIdentity({ accountId: 'svc' })
         const owner = createLogIdentity({ accountId: 'acct:owner' })
         const member = createLogIdentity({ accountId: 'acct:member' })
-        const original = new LogService({ identity: sequencer, store: new MemoryBytesStore(), now })
+        const original = new LogService({ identity: notary, store: new MemoryBytesStore(), now })
         const host = swappable(original)
         const keys = [generateEpochKey()]
         const genesis = await createLog(original, {
@@ -100,6 +93,7 @@ describe('restoring a log from a replica (Layer 3)', () => {
           initialGroups: [groupEpoch(group, keys[0]!)],
         })
         const logId = genesis.logId
+        clock.ms++
         await admitPrincipal(original, logId, { admitter: owner, principalHex: member.publicKeyHex, role: 'writer' })
         const open = (who: LogPrincipalIdentity, store?: MemoryBytesStore) =>
           LogSession.open({ logId, identity: who, host: host.api, now, domains: genesis.domains, ...(store !== undefined ? { store } : {}) })
@@ -140,22 +134,14 @@ describe('restoring a log from a replica (Layer 3)', () => {
         expect(replica.canRestoreHost).toBe(true)
 
         // The service loses the log; the replica (reopened from its store) gives it back
-        const restored = new LogService({ identity: sequencer, store: new MemoryBytesStore(), now })
+        const restored = new LogService({ identity: notary, store: new MemoryBytesStore(), now })
         host.use(restored)
         const device = await open(owner, replicaStore)
         expect((await device.restoreHost()).restored).toBe(true)
         const got = await served(restored, genesis, owner, now)
-        expect(got.authorityRoot).toBe(expected!.authorityRoot)
-        for (const [domain, want] of Object.entries(expected!.domains)) {
-          const have = got.domains[domain]!
-          expect(have.tip).toBe(want.tip)
-          expect(have.statements).toEqual(want.statements)
-          expect(have.entries).toEqual(want.entries)
-          expect(have.pages).toEqual(want.pages)
-        }
+        expect(got).toEqual(expected)
         // And the replica reads on from the restored service without a conflict
         expect((await device.syncWithHost()).rejected).toEqual([])
-        expect(device.divergence.statements).toEqual([])
       }),
       { numRuns: 10 },
     )

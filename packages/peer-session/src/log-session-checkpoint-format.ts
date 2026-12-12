@@ -1,80 +1,42 @@
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
-import { signClaimFact } from '@chronolog/derivations'
-import {
-  computeDerivationHash,
-  computeStatementHash,
-  decodeKernelCbor,
-  encodeKernelCbor,
-  type DerivationRecord,
-  type DomainSettlementStatement,
-  type DomainFoldState,
-  type SignedFact,
-} from '@chronolog/kernel'
-import type { AuthorityRegistersRecord } from './datalog-authority.js'
+import { decodeKernelCbor, encodeKernelCbor, type DomainFoldState } from '@chronolog/kernel'
 import { decodeLogWire, encodeLogWire } from './log-wire.js'
 import type { TransferredCasNode } from './log-session-types.js'
-
-/** The derivation a checkpoint claim of `domain` at `statement` names. */
-export function checkpointDerivation(logId: string, domain: string, statement: DomainSettlementStatement): DerivationRecord {
-  return {
-    v: 1,
-    format: 'chronolog-drv/v1',
-    kind: 'checkpoint',
-    fnHash: bytesToHex(sha256Sync(utf8('chronolog/checkpoint/v3'))),
-    inputs: { logId, domain, statementHash: computeStatementHash(statement) },
-    params: { height: statement.height },
-    limits: { maxFuel: 5_000_000 },
-  }
-}
 
 /**
  * The format of a checkpoint bundle's header (`LogSession.exportCheckpoint`) and of the base a
  * device stores from it. A bundle or stored base of any other format is unreadable: a reader
  * refuses the bundle, and a device drops the base and folds the domain again from the start.
  */
-export const LOG_CHECKPOINT_FORMAT = 'chronolog-checkpoint/v2'
+export const LOG_CHECKPOINT_FORMAT = 'chronolog-notary-checkpoint/v1'
 
-/**
- * What a checkpoint states: a domain's settled fold at one of its statements, with the authority
- * registers at the height that statement links, and the content nodes the state references.
- */
-export interface LogCheckpointHeader {
+/** A settled domain fold, receipt-time cut, authority cut and its referenced content. */
+export interface NotaryCheckpointHeader {
   readonly format: typeof LOG_CHECKPOINT_FORMAT
   readonly logId: string
   readonly domain: string
-  /** The domain statement the state stands at, its last position and its hash. */
-  readonly height: number
-  readonly position: number
-  readonly statementHash: string
-  readonly authority: { readonly height: number; readonly registers: AuthorityRegistersRecord }
-  readonly state: DomainFoldState
-  /** Hashes of the content nodes the bundle carries (the state's `cas:` references and their links). */
+  readonly throughMs: number
+  readonly authorityThroughMs: number
+  readonly entryCount: number
+  readonly lastAuthorKey?: { readonly authorTime: number; readonly factId: string }
+  readonly state: Omit<DomainFoldState, 'settledHeight'>
   readonly nodes: readonly string[]
-  /**
-   * How many facts the log had withdrawn (`withdraw`) when this state was folded without them: a
-   * reader whose log withdrew more since takes a later checkpoint. Absent: none.
-   */
   readonly withdrawn?: number
 }
+export interface NotaryCheckpointBase extends NotaryCheckpointHeader { readonly stateRoot: string }
+export type LogCheckpointHeader = NotaryCheckpointHeader
 
 /** A checkpoint ready to publish: the header, its root (what a claim signs) and the content it names. */
 export interface LogCheckpointBundle {
+  /** Publication work only. The signed state already commits to these subtrees. */
+  readonly externalPublicRoots: readonly string[]
   readonly header: LogCheckpointHeader
   readonly stateRoot: string
   readonly nodes: readonly TransferredCasNode[]
 }
 
 /** Where a domain's settled fold starts when it booted from a checkpoint. */
-export interface LogCheckpointBase {
-  /** The checkpoint's format (`LOG_CHECKPOINT_FORMAT`). */
-  readonly format: typeof LOG_CHECKPOINT_FORMAT
-  readonly height: number
-  readonly position: number
-  readonly authorityHeight: number
-  readonly state: DomainFoldState
-  /** The header's `withdrawn`: how many withdrawn facts the state leaves out. */
-  readonly withdrawn?: number
-}
+export type LogCheckpointBase = NotaryCheckpointBase
 
 /**
  * A checkpoint header's encoding: the log service's wire JSON, which keeps the registers' maps
@@ -90,7 +52,7 @@ export function checkpointStateRoot(header: LogCheckpointHeader | string): strin
 }
 
 /** A checkpoint bundle's bytes (what is stored as content and fetched by readers). */
-export function encodeCheckpointBundle(bundle: LogCheckpointBundle): Uint8Array {
+export function encodeCheckpointBundle(bundle: Omit<LogCheckpointBundle, 'externalPublicRoots'>): Uint8Array {
   return encodeKernelCbor({ header: encodeCheckpointHeader(bundle.header), nodes: bundle.nodes })
 }
 
@@ -105,27 +67,4 @@ export function decodeCheckpointBundle(bytes: Uint8Array): { readonly headerText
   const decoded = decodeKernelCbor(bytes, CHECKPOINT_CBOR_LIMITS) as { header?: unknown; nodes?: unknown }
   if (typeof decoded?.header !== 'string' || !Array.isArray(decoded.nodes)) throw new Error('CHECKPOINT_BUNDLE_MALFORMED')
   return { headerText: decoded.header, header: decodeLogWire(decoded.header) as LogCheckpointHeader, nodes: decoded.nodes as TransferredCasNode[] }
-}
-
-/** Sign a checkpoint claim for a domain statement as a single-signed `SignedFact` (`publishCheckpoint`). */
-export function signCheckpointClaim(params: {
-  readonly logId: string
-  readonly domain: string
-  readonly statement: DomainSettlementStatement
-  readonly stateRoot: string
-  readonly signer: { readonly publicKey: Uint8Array; readonly signingSeed: Uint8Array }
-}): SignedFact {
-  const derivationHash = computeDerivationHash(checkpointDerivation(params.logId, params.domain, params.statement))
-  return signClaimFact({
-    target: { kind: 'log', logId: params.logId },
-    label: 'public',
-    authorPublicKey: params.signer.publicKey,
-    signingSeed: params.signer.signingSeed,
-    claim: {
-      kind: 'checkpoint',
-      derivationHash,
-      outputRoot: params.stateRoot,
-      height: params.statement.height,
-    },
-  })
 }

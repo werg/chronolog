@@ -31,11 +31,6 @@ const step: fc.Arbitrary<Step> = fc.oneof(
   fc.record({ kind: fc.constant('pull' as const), domain: fc.constantFrom<Domain>('app', 'authority'), from: fc.integer({ min: 0, max: 8 }) }),
 )
 
-/** What a pull answers that a reader acts on: each entry with whether it still has its body, and the tips. */
-function answer(page: { readonly entries: readonly { readonly factId: string; readonly publicFact?: unknown }[]; readonly nextPosition: number; readonly tipHeight: number; readonly authorityRoot: string }) {
-  return { entries: page.entries.map(e => [e.factId, e.publicFact !== undefined]), nextPosition: page.nextPosition, tipHeight: page.tipHeight, authorityRoot: page.authorityRoot }
-}
-
 /** A pushed signal stream as a page host relays it: each frame the service's `signalListener` reports. */
 function pushedStreams(): { readonly Socket: new (url: string) => WebSocket; push(frame: unknown): void } {
   const sockets = new Set<{ push(frame: unknown): void }>()
@@ -103,7 +98,9 @@ describe('Layer 3: cached public pulls after notices', () => {
   it('a pull through a URL-keyed cache answers what the service answers after every notice the client heard', async () => {
     await fc.assert(
       fc.asyncProperty(fc.array(step, { minLength: 1, maxLength: 14 }), async steps => {
-        const host = openLogServiceHost({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+        const start = Date.now()
+        let ms = start
+        const host = openLogServiceHost({ identity: createLogIdentity(), store: new MemoryBytesStore(), now: () => ms })
         const service = host.service
         const owner = createLogIdentity()
         const genesis = await createLog(service, {
@@ -145,6 +142,7 @@ describe('Layer 3: cached public pulls after notices', () => {
           // The stream is open (its first frame heard) before anything settles
           await new Promise(resolve => setTimeout(resolve, 0))
           for (const s of steps) {
+            if (s.kind === 'settle' || s.kind === 'admit' || s.kind === 'withdraw' && settled.length) ms++
             if (s.kind === 'settle') {
               for (let i = 0; i < s.n; i++) {
                 const res = await service.submitEntry(logId, { domain: 'app', publicFact: fact() })
@@ -154,16 +152,16 @@ describe('Layer 3: cached public pulls after notices', () => {
             } else if (s.kind === 'admit') {
               await authority({ relation: 'admit', principalHex: createLogIdentity().publicKeyHex, role: 'reader' })
             } else if (s.kind === 'withdraw') {
-              // The service drops the withdrawn body: a pull's answer changes with the authority statement
+              // The service drops the withdrawn body: a pull's answer changes with the authority withdrawal receipt
               if (settled.length > 0) await authority({ relation: 'withdraw', factIds: [settled[s.pick % settled.length]!] })
             } else if (s.kind === 'signal') {
               // A participant's signal moves the ring's cursor
               ringSeq += 1
               streams.push({ ring: 'ring', cursor: ringSeq, signals: [] })
             } else {
-              const cached = await api.pullAfter(logId, s.domain, s.from)
-              const fresh = await service.pullAfter(logId, s.domain, s.from)
-              expect(answer(cached)).toEqual(answer(fresh))
+              const cached = await api.pullAfter(logId, s.domain, start + s.from)
+              const fresh = await service.pullAfter(logId, s.domain, start + s.from)
+              expect(cached).toEqual(fresh)
             }
           }
           // Every notice names a mark no earlier notice named

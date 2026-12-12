@@ -68,12 +68,14 @@ describe('edge checks', () => {
     const page = await api.pullAfter(logId, 'app', 0, { limit: 2 })
     expect(page.more).toBe(true)
     expect(seen.at(-1)).toMatchObject({ method: 'GET', cache: `public, max-age=${PULL_CACHE_SETTLED_SECONDS}` })
-    const last = await api.pullAfter(logId, 'app', page.nextPosition)
+    const tail = page.entries.at(-1)!
+    const cursor = { afterFactId: tail.factId }
+    const last = await api.pullAfter(logId, 'app', tail.receipt.receivedAtMs, cursor)
     expect(last.more).toBe(false)
     expect(last.entries.length).toBeGreaterThan(0)
     // No notice heard yet: the last page is not kept
     expect(seen.at(-1)).toMatchObject({ method: 'GET', cache: 'no-store' })
-    const a = encodeURIComponent(encodeLogWire([logId, 'app', page.nextPosition]))
+    const a = encodeURIComponent(encodeLogWire([logId, 'app', tail.receipt.receivedAtMs, cursor]))
     const withNotice = (await handler(new Request(`https://svc.test/log/pullAfter?a=${a}&s=ring.3.0`)))!
     expect(withNotice.headers.get('cache-control')).toBe(`public, max-age=${PULL_CACHE_TAIL_SECONDS}`)
     // Without pullByGet, a pull is a POST
@@ -86,7 +88,8 @@ describe('edge checks', () => {
 
   it('a pull after a notice of newly settled facts misses a cache that kept the page before it', async () => {
     const { host, service, logId, fact } = await openLog()
-    expect((await service.submitEntry(logId, { domain: 'app', publicFact: fact() })).ok).toBe(true)
+    const initial = await service.submitEntry(logId, { domain: 'app', publicFact: fact() })
+    if (!initial.ok) throw new Error(initial.code)
     const handler = createLogServiceHandler(host, { prefix: '/log' })
     // A cache in front of the service, as a page's router keeps public pulls: by URL, while public
     const cache = new Map<string, Response>()
@@ -134,12 +137,12 @@ describe('edge checks', () => {
     const watching = api.watchSignals!({} as never, () => {}, stop.signal)
     // A fact settles: the stream hears the notice, and the pull after it is kept
     expect((await service.submitEntry(logId, { domain: 'app', publicFact: fact() })).ok).toBe(true)
-    const first = await api.pullAfter(logId, 'app', 1)
+    const first = await api.pullAfter(logId, 'app', initial.entry.receipt.receivedAtMs, { afterFactId: initial.entry.factId })
     expect(first.entries).toHaveLength(1)
     expect(cache.size).toBe(1)
     // Another settles: its notice leaves the ring's cursor where it was, and names a new mark
     expect((await service.submitEntry(logId, { domain: 'app', publicFact: fact() })).ok).toBe(true)
-    const after = await api.pullAfter(logId, 'app', 1)
+    const after = await api.pullAfter(logId, 'app', initial.entry.receipt.receivedAtMs, { afterFactId: initial.entry.factId })
     expect(after.entries).toHaveLength(2)
     expect(cache.size).toBe(2)
     stop.abort()

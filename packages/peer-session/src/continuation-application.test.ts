@@ -13,7 +13,7 @@ describe('a signed reducer command with a locally installed continuation adapter
   it('uses the same executed step as independent replay and never advances from a received claim alone', async () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity()
-    const genesis = await createLog(host, { creator: owner, domains: [
+    const genesis = await createLog(host, { watermarkLagMs: 0, creator: owner, domains: [
       { domain: 'public', label: 'public', isDefaultDomain: true, topics: ['counter'], order: 'arrival' },
     ] })
     const e = await pinnedFixture(genesis.logId)
@@ -98,7 +98,7 @@ describe('a signed reducer command with a locally installed continuation adapter
         const resumed = await opening
         try {
           if (!reopen) await resumed.sync()
-          expect(resumed.session.checkpointBaseOf('public')?.height).toBe(checkpoint!.height)
+          expect(resumed.session.checkpointBaseOf('public')?.throughMs).toBe(checkpoint!.throughMs)
           expect([...resumed.session.interruptedFolds]).toEqual([])
           expect(await resumed.query('counter', null)).toEqual(second)
           expect(resume.mock.calls.map(call => call[2])).toEqual([e.request.inputs, next.inputs])
@@ -123,7 +123,7 @@ describe('a signed reducer command with a locally installed continuation adapter
   it('keeps private bindings and ungranted descriptor calls away from the installed runner', async () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity(), key = generateEpochKey(), group = 'a1'.repeat(32)
-    const genesis = await createLog(host, { creator: owner, domains: [
+    const genesis = await createLog(host, { watermarkLagMs: 0, creator: owner, domains: [
       { domain: 'public', label: 'public', isDefaultDomain: true, topics: ['counter'], order: 'arrival' },
       { domain: 'private', label: group, isDefaultDomain: false, topics: ['secret'], order: 'arrival' },
     ], initialGroups: [groupEpoch(group, key)] })
