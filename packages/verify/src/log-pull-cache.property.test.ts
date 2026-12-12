@@ -10,10 +10,10 @@
  */
 import { describe, expect, it } from 'vitest'
 import fc from 'fast-check'
-import { MemoryBytesStore } from '@chronolog/records'
+import { encodeCasNode, hashCasNode, MemoryBytesStore } from '@chronolog/records'
 import { signFact } from '@chronolog/kernel'
 import { createAuthorityFact, createLog, createLogIdentity } from '@chronolog/peer-session'
-import { connectLogService, createLogServiceHandler, encodeLogWire, LOG_CHANGED_SIGNAL, openLogServiceHost, type RelayedSignal } from '@chronolog/peer-session/log-service'
+import { connectLogService, createLogServiceHandler, encodeLogWire, LOG_CHANGED_SIGNAL, openLogServiceHost, signHostRequest, type RelayedSignal } from '@chronolog/peer-session/log-service'
 
 type Domain = 'app' | 'authority'
 type Step =
@@ -66,6 +66,40 @@ function pushedStreams(): { readonly Socket: new (url: string) => WebSocket; pus
 }
 
 describe('Layer 3: cached public pulls after notices', () => {
+  it('cached content matches direct reads across a partial miss, later publication and repeated reads', async () => {
+    const host = openLogServiceHost({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const owner = createLogIdentity()
+    const { logId } = await createLog(host, { creator: owner })
+    const handler = createLogServiceHandler(host)
+    const cache = new Map<string, Response>()
+    let hits = 0
+    const api = connectLogService('https://svc.test/log', {
+      pullByGet: true,
+      fetch: async (url, init) => {
+        expect(init.method).toBe('GET')
+        const kept = cache.get(url)
+        if (kept !== undefined) { hits++; return kept.clone() }
+        const response = (await handler(new Request(url, init)))!
+        if (response.headers.get('cache-control')?.includes('immutable')) cache.set(url, response.clone())
+        return response
+      },
+    })
+    const nodes = [1, 2].map(n => {
+      const encoded = encodeCasNode(new Uint8Array(4096).fill(n))
+      return { hash: hashCasNode(encoded), encoded, partition: 'public' as const }
+    })
+    const hashes = nodes.map(node => node.hash)
+    for (const node of nodes) {
+      await host.putContent(signHostRequest({ action: 'put_content', logId, signer: owner, issuedAtMs: Date.now(), body: { nodes: [node], roots: [node.hash] } }))
+      for (const options of [undefined, { encodings: ['deflate-raw'] }]) {
+        const fresh = await host.getContent(logId, hashes, options)
+        expect(await api.getContent(logId, hashes, options)).toEqual(fresh)
+        expect(await api.getContent(logId, hashes, options)).toEqual(fresh)
+      }
+    }
+    expect(hits).toBe(2)
+  })
+
   it('a pull through a URL-keyed cache answers what the service answers after every notice the client heard', async () => {
     await fc.assert(
       fc.asyncProperty(fc.array(step, { minLength: 1, maxLength: 14 }), async steps => {

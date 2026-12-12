@@ -2,7 +2,7 @@ import { perfCounters, resetPerfCounters } from '@chronolog/canonical'
 import { clearMLDSA65Memo } from '@chronolog/protocol/primitives'
 import { QuickJsSandbox, seedStandardModules } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { LogApplicationSession } from './log-application.js'
 import { LogService, LogSession, admitPrincipal, createLog, createLogIdentity, groupEpoch, generateEpochKey, publishCheckpointClaim } from './log-session.js'
 
@@ -33,6 +33,42 @@ const verifies = () => perfCounters()['mldsa65.verify'] ?? 0
 const reduces = () => perfCounters()['vm.reduce'] ?? 0
 
 describe('checkpoints: a reader starts from the newest trusted checkpoint, not from the genesis', () => {
+  it('hydrates checkpoint parts six at a time and installs them in claim order despite a slow first part', async context => {
+    const { host, owner, genesis } = await publicPage()
+    const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+    context.onTestFinished(() => app.close())
+    await app.write('counter', 'inc', { i: 1 })
+    await app.sync()
+    const bundle = (await app.session.exportCheckpoint('app'))!
+    const { encodeCheckpointBundle } = await import('./log-session.js')
+    const bytes = encodeCheckpointBundle(bundle)
+    const size = Math.ceil(bytes.length / 7)
+    const refs = []
+    for (let at = 0; at < bytes.length; at += size) refs.push(await app.content.put(bytes.subarray(at, at + size), { visibility: 'public' }))
+    const roots = refs.map(ref => 'hash' in ref ? ref.hash : ref.id)
+    await publishCheckpointClaim(host, genesis.logId, { domain: 'app', height: bundle.header.height, stateRoot: bundle.stateRoot, signer: owner, bundle: { roots, refs } })
+    const reader = await LogApplicationSession.open({ genesis, identity: createLogIdentity(), host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+    context.onTestFinished(() => reader.close())
+    const get = reader.content.get.bind(reader.content)
+    let active = 0, peak = 0, started = 0
+    const finished: number[] = []
+    vi.spyOn(reader.content, 'get').mockImplementation(async (...args) => {
+      const index = started++
+      peak = Math.max(peak, ++active)
+      if (index === 0) await new Promise(resolve => setTimeout(resolve, 0))
+      const part = await get(...args)
+      active--
+      finished.push(index)
+      return part
+    })
+    await reader.sync()
+    expect(peak).toBe(6)
+    expect(finished[0]).not.toBe(0)
+    expect([...reader.checkpointNotes]).toEqual([])
+    expect(reader.session.checkpointBaseOf('app')).toBeDefined()
+    expect(await reader.query('counter', null)).toMatchObject({ n: 1 })
+  })
+
   it('an admin device publishes checkpoints as facts settle; a signed-out reader folds only what came after', async () => {
     const { host, owner, genesis } = await publicPage({ sql: true })
     const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0, checkpoints: { publishEvery: 100 } })

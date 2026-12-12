@@ -1,9 +1,11 @@
 import { utf8 } from '@chronolog/canonical'
 import { QuickJsSandbox } from '@chronolog/materializer'
-import { computeCasHash, ContentAddressedStore, encodeCasNode, MemoryBytesStore } from '@chronolog/records'
+import { computeCasHash, ContentAddressedStore, encodeCasNode, hashCasNode, MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it, vi } from 'vitest'
+import * as contentMirror from './content-mirror.js'
+import { LogApplicationSession } from './log-application.js'
 import { fetchBoundedContent, type ContentFetchLimits } from './content-fetch.js'
-import { createLog, createLogIdentity, LogService, LogSession } from './log-session.js'
+import { createLog, createLogIdentity, LOG_SERVICE_CONTENT_BATCH_BYTES, LogService, LogSession } from './log-session.js'
 
 const fresh = () => new ContentAddressedStore({ store: new MemoryBytesStore(), maxCacheBytes: 1 })
 const limits = (overrides: Partial<ContentFetchLimits> = {}): ContentFetchLimits => ({
@@ -25,6 +27,44 @@ async function graph() {
 }
 
 describe('bounded public content retrieval', () => {
+  it('batches sorted log mirror reads, shares in-flight requests and retries only byte-truncated hashes', async context => {
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const identity = createLogIdentity()
+    const genesis = await createLog(host, { creator: identity })
+    const attach = vi.spyOn(contentMirror, 'casMirrorContentSource')
+    context.onTestFinished(() => attach.mockRestore())
+    const app = await LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+    context.onTestFinished(() => app.close())
+    const mirror = attach.mock.calls[0]![0][0]!
+    await app.sync()
+    // Two canonical bodies are just over the real byte cap. Ask the host for plain transfer
+    // bodies to exercise that cap even though these test nodes compress well at rest.
+    const sorted = (await Promise.all([1, 2, 3].map(n =>
+      app.cas.put(new Uint8Array(LOG_SERVICE_CONTENT_BATCH_BYTES / 2).fill(n), [], 'public')))).sort()
+    await app.session.publishContent(sorted)
+    const missing = '0'.repeat(64)
+    const getContent = host.getContent.bind(host)
+    const requests = vi.spyOn(host, 'getContent').mockImplementation((logId, hashes) => getContent(logId, hashes))
+    const reads = [...sorted].reverse().map(hash => mirror.fetchNode(hash))
+    const miss = mirror.fetchNode(missing)
+    const duplicate = mirror.fetchNode(sorted[0]!)
+    await Promise.resolve() // the first batch is in flight
+    expect(mirror.fetchNode(sorted[0]!)).toBe(duplicate)
+    expect((await Promise.all(reads)).map(node => hashCasNode(node!.bytes))).toEqual([...sorted].reverse())
+    expect(await miss).toBeNull()
+    expect(requests.mock.calls.map(([, hashes]) => hashes)).toEqual([[missing, ...sorted], sorted.slice(1), sorted.slice(2)])
+
+    requests.mockClear().mockImplementation(getContent)
+    const many = Array.from({ length: 19 }, (_, i) => i.toString(16).padStart(64, '0')).reverse()
+    await Promise.all(many.map(hash => mirror.fetchNode(hash)))
+    expect(requests.mock.calls.map(([, hashes]) => hashes.length)).toEqual([8, 8, 3])
+    expect(requests.mock.calls.flatMap(([, hashes]) => hashes)).toEqual(many.sort())
+    requests.mockResolvedValueOnce({ nodes: [], absent: [] })
+    await expect(mirror.fetchNode(sorted[0]!)).rejects.toThrow('CONTENT_FETCH_NO_PROGRESS')
+    const retry = await mirror.fetchNode(sorted[0]!)
+    expect(hashCasNode(retry!.bytes)).toBe(sorted[0])
+  })
+
   it('hydrates a partial cached graph and honors an explicit root-only fetch', async () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const identity = createLogIdentity()

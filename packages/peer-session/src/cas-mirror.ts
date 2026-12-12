@@ -786,6 +786,33 @@ export function createCasMirrorClient(baseUrl: string, options: CasMirrorClientO
     return verified === null ? null : { hash: clean, bytes: verified }
   }
 
+  // Static mirrors serve one node at a time. Reserve only the remaining slots, and expand
+  // verified children in queue order regardless of which request completed first.
+  const fetchStaticSubgraph = async (root: MirrorCasNode, limit: number): Promise<MirrorCasNode[]> => {
+    if (limit <= 0) return []
+    const out = [root]
+    const seen = new Set([root.hash])
+    const queue: string[] = []
+    const enqueue = (node: MirrorCasNode) => {
+      for (const link of decodeCasNode(node.bytes).links) {
+        if (seen.has(link)) continue
+        seen.add(link)
+        queue.push(link)
+      }
+    }
+    enqueue(root)
+    for (let i = 0; i < queue.length && out.length < limit;) {
+      const batch = queue.slice(i, i + Math.min(6, Math.ceil(limit - out.length)))
+      i += batch.length
+      for (const child of await Promise.all(batch.map(fetchNode))) {
+        if (child === null) continue
+        out.push(child)
+        enqueue(child)
+      }
+    }
+    return out
+  }
+
   const fetchSubgraph = async (
     hash: string,
     opts: { readonly maxNodes?: number; readonly maxBytes?: number } = {},
@@ -812,46 +839,13 @@ export function createCasMirrorClient(baseUrl: string, options: CasMirrorClientO
         } else {
           // Plain static HTTP mirror that ignored ?subgraph=1 and returned the single node
           const norm = normalizeVerifiedCasNode(clean, buf)
-          if (norm !== null) {
-            const out: MirrorCasNode[] = [{ hash: clean, bytes: norm }]
-            const seen = new Set<string>([clean])
-            const queue = [...decodeCasNode(norm).links]
-            const limit = opts.maxNodes ?? 128
-            while (queue.length > 0 && out.length < limit) {
-              const next = queue.shift()!
-              if (seen.has(next)) continue
-              seen.add(next)
-              const child = await fetchNode(next)
-              if (child === null) continue
-              out.push(child)
-              for (const link of decodeCasNode(child.bytes).links) {
-                if (!seen.has(link)) queue.push(link)
-              }
-            }
-            return out
-          }
+          if (norm !== null) return await fetchStaticSubgraph({ hash: clean, bytes: norm }, opts.maxNodes ?? 128)
         }
       }
     } catch { /* fall through to single-node BFS */ }
     // Fallback for static mirrors / path-exact servers that reject ?subgraph=1 query strings
     const root = await fetchNode(clean)
-    if (root === null) return []
-    const out: MirrorCasNode[] = [root]
-    const seen = new Set<string>([clean])
-    const queue = [...decodeCasNode(root.bytes).links]
-    const limit = opts.maxNodes ?? 128
-    while (queue.length > 0 && out.length < limit) {
-      const next = queue.shift()!
-      if (seen.has(next)) continue
-      seen.add(next)
-      const child = await fetchNode(next)
-      if (child === null) continue
-      out.push(child)
-      for (const link of decodeCasNode(child.bytes).links) {
-        if (!seen.has(link)) queue.push(link)
-      }
-    }
-    return out
+    return root === null ? [] : fetchStaticSubgraph(root, opts.maxNodes ?? 128)
   }
 
   return {

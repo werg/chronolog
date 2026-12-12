@@ -6,5 +6,13 @@
     "replace": "if (false)",
     "suite": "packages/verify/src/operation-plan.test.ts",
     "test": "a recorded conflict cannot release an effect, even at finality"
+  },
+  {
+    "id": "operations-observer",
+    "source": "packages/peer-session/src/operation-observer.ts",
+    "find": "for (const stop of stops.splice(0)) stop?.()",
+    "replace": "stops.splice(0)",
+    "suite": "packages/verify/src/operation-plan.test.ts",
+    "test": "a parked observer releases subscriptions and reads the settled outcome on resume"
   }
 ]

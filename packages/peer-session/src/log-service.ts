@@ -388,9 +388,13 @@ async function readBoundedText(request: Request, maxBytes: number): Promise<stri
   return new TextDecoder().decode(merged)
 }
 
+function reply(status: number, body: unknown, cache = 'no-store'): Response {
+  return new Response(encodeLogWire(body), { status, headers: { 'content-type': 'application/json', 'cache-control': cache } })
+}
+
 /**
  * Serve `POST {prefix}/{method}` for each allowed method: the body is the argument list in wire
- * JSON, the answer `{ result }` or `{ error }`. Anything else under the prefix answers 404; a
+ * JSON, the answer `{ result }` or `{ error }`. Public pulls and content also accept GET. A
  * request outside it answers `null`, for the caller to route.
  */
 export function createLogServiceHandler(
@@ -404,14 +408,13 @@ export function createLogServiceHandler(
 ): (request: Request) => Promise<Response | null> {
   const prefix = (options?.prefix ?? '/log').replace(/\/$/u, '')
   const allowed = new Set<string>(options?.methods ?? LOG_SERVICE_METHODS)
-  const reply = (status: number, body: unknown): Response =>
-    new Response(encodeLogWire(body), { status, headers: { 'content-type': 'application/json', 'cache-control': 'no-store' } })
   return async request => {
     const path = new URL(request.url).pathname
     if (path !== prefix && !path.startsWith(`${prefix}/`)) return null
     const method = path.slice(prefix.length + 1)
     if (!allowed.has(method)) return reply(404, { error: `LOG_METHOD_UNKNOWN: ${method}` })
     if (request.method === 'GET' && method === 'pullAfter') return pullByGet(host, new URL(request.url))
+    if (request.method === 'GET' && method === 'getContent') return contentByGet(host, new URL(request.url))
     if (request.method !== 'POST') return reply(405, { error: 'LOG_METHOD_NOT_ALLOWED: use POST' })
     // Allow one 4 MiB node, its link envelope, base64 expansion and the signed root list.
     // Explicit deployment limits still take precedence for every method.
@@ -442,6 +445,41 @@ export function createLogServiceHandler(
 export const PULL_CACHE_SETTLED_SECONDS = 300
 /** How long a cache may keep a public pull's last page, when the pull names the notice it follows. */
 export const PULL_CACHE_TAIL_SECONDS = 30
+/** Public content is addressed by hash; a missing node can still be published later. */
+export const CONTENT_CACHE_IMMUTABLE_SECONDS = 31_536_000
+
+function getArguments(url: URL): unknown {
+  try {
+    const a = url.searchParams.get('a')
+    return a === null || a.length > 4096 ? null : decodeLogWire(a)
+  } catch {
+    return null
+  }
+}
+
+function publicContentArgs(args: unknown): args is readonly unknown[] {
+  if (!Array.isArray(args) || (args.length !== 2 && args.length !== 3) || typeof args[0] !== 'string' || !Array.isArray(args[1])) return false
+  if (!args[1].every(hash => typeof hash === 'string')) return false
+  if (args.length === 2) return true
+  const options = args[2] as { encodings?: unknown } | null
+  if (options === null || typeof options !== 'object' || Object.getPrototypeOf(options) !== Object.prototype) return false
+  return Object.keys(options).every(k => k === 'encodings') && (options.encodings === undefined ||
+    (Array.isArray(options.encodings) && options.encodings.every(encoding => typeof encoding === 'string')))
+}
+
+async function contentByGet(host: Pick<LogServiceHost, 'call'>, url: URL): Promise<Response> {
+  const args = getArguments(url)
+  if (!publicContentArgs(args)) return reply(400, { error: 'LOG_WIRE_MALFORMED: a GET content request carries only logId, hashes and optional encodings in a' })
+  try {
+    const result = await host.call('getContent', args) as Awaited<ReturnType<LogServiceApi['getContent']>>
+    // A byte-limited prefix is immutable too: omitted hashes are requested separately, not absent.
+    const cache = Array.isArray(result.absent) && result.absent.length === 0 && Array.isArray(result.nodes) && result.nodes.length > 0
+      ? `public, max-age=${CONTENT_CACHE_IMMUTABLE_SECONDS}, immutable` : 'no-store'
+    return reply(200, { result }, cache)
+  } catch (err) {
+    return reply(400, { error: err instanceof Error ? err.message : String(err) })
+  }
+}
 
 /**
  * A public domain's pull as a GET (`<prefix>/pullAfter?a=<wire args>&s=<notice>`), which caches in
@@ -453,15 +491,7 @@ export const PULL_CACHE_TAIL_SECONDS = 30
  * A signed (non-public) pull is a POST.
  */
 async function pullByGet(host: { call(method: LogServiceMethod, args: readonly unknown[]): Promise<unknown> }, url: URL): Promise<Response> {
-  const reply = (status: number, body: unknown, cache = 'no-store'): Response =>
-    new Response(encodeLogWire(body), { status, headers: { 'content-type': 'application/json', 'cache-control': cache } })
-  let args: unknown
-  try {
-    const a = url.searchParams.get('a')
-    args = a === null || a.length > 4096 ? null : decodeLogWire(a)
-  } catch {
-    args = null
-  }
+  const args = getArguments(url)
   if (!Array.isArray(args) || args.length < 3 || args.length > 4) return reply(400, { error: 'LOG_WIRE_MALFORMED: a GET pull carries its arguments in a' })
   const options = args[3] as { reader?: unknown; limit?: unknown } | undefined
   if (options !== undefined && (options === null || typeof options !== 'object' || options.reader !== undefined || Object.keys(options).some(k => k !== 'limit'))) {
@@ -495,7 +525,8 @@ export function connectLogService(
     readonly timeoutMs?: number
     /**
      * Send an unsigned (public domain) `pullAfter` as a cacheable `GET <base>/pullAfter?a=…&s=…`
-     * (`createLogServiceHandler` serves it). Only for a base that serves GET pulls: a proxy in front
+     * and short `getContent` requests as `GET <base>/getContent?a=…`. Only for a base serving
+     * these GETs (`createLogServiceHandler` does): a proxy in front
      * of another service may take POSTs only.
      */
     readonly pullByGet?: boolean
@@ -531,9 +562,11 @@ export function connectLogService(
     let response: Response
     let text: string
     try {
-      const encoded = encodeLogWire(args.slice(0, trimmed))
-      response = publicPull && encoded.length <= 2048
-        ? await doFetch(`${base}/pullAfter?a=${encodeURIComponent(encoded)}${notice !== null ? `&s=${encodeURIComponent(`${notice}.${writes}`)}` : ''}`, { method: 'GET', signal: controller.signal })
+      const wireArgs = args.slice(0, trimmed)
+      const encoded = encodeLogWire(wireArgs)
+      const publicContent = options?.pullByGet === true && method === 'getContent' && publicContentArgs(wireArgs)
+      response = (publicPull || publicContent) && encoded.length <= 2048
+        ? await doFetch(`${base}/${method}?a=${encodeURIComponent(encoded)}${publicPull && notice !== null ? `&s=${encodeURIComponent(`${notice}.${writes}`)}` : ''}`, { method: 'GET', signal: controller.signal })
         : await doFetch(`${base}/${method}`, {
           method: 'POST',
           headers: { 'content-type': 'application/json' },

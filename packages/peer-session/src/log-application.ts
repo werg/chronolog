@@ -21,7 +21,7 @@ import { decryptEpochPayload, encryptEpochPayload } from '@chronolog/crypto'
 import type { ApplicationContent, ContentGetOptions } from './content.js'
 import type { casMirrorContentSource as casMirrorContentSourceFn } from './content-mirror.js'
 import { isPrivateContentReference, type BlobReference, type ContentPutInput, type ContentPutOptions } from './content-bytes.js'
-import { normalizeVerifiedCasNode, type CasMirrorClient } from './cas-mirror.js'
+import { normalizeVerifiedCasNode, type CasMirrorClient, type MirrorCasNode } from './cas-mirror.js'
 import { DEFAULT_DERIVATION_DECIDERS, DEFAULT_HISTORY_RETENTION, MAX_WITHDRAW_FACTS, derivationDecidersOf, historyRetentionOf, type DerivationDecidersInput, type DerivationDecidersRegister, type GuestWritesRegister, type HistoryRetention, defaultJoinRoleOf, displayNameKey, effectiveRole, validDisplayName, recoveryShareCount, groupAdmits, inviteAccountDigest, inviteIdOf, isProposable, proposalEndorsements, proposalIdOf, quorumApproverAccounts, signInviteRedeem, type DelegableRole, type DelegationGrant, type DelegationViewChanges, type QuorumConfig, type ProposalRegister, type GroupPolicy, type BranchPolicy, type AdmissionMode, type ApprovalScope, type AuthorityAssertion, type AuthorityRole, type InviteRegister, type JoinAttestation, type JoinRequest, type ReleaseFile, type ReleaseRegister } from './datalog-authority.js'
 import { createSessionEffects, type LogSessionEffects } from './effect-release.js'
 import { openLogSqlBranch, type LogSqlBranch } from './log-sql-branch.js'
@@ -623,16 +623,51 @@ const FACT_ID = /^[0-9a-f]{64}$/u
 
 /** A content mirror over the log service's public content (`getContent`): ciphertext for private content. */
 function logContentMirror(hostOf: () => LogServiceApi, logId: string): CasMirrorClient {
+  const MAX_BATCH = 8
+  type Read = { hash: string; resolve(node: MirrorCasNode | null): void; reject(error: unknown): void }
+  const inFlight = new Map<string, Promise<MirrorCasNode | null>>()
+  let pending: Read[] = []
+
+  const fetchBatch = async (batch: Read[]) => {
+    try {
+      while (batch.length > 0) {
+        const { nodes, absent } = await hostOf().getContent(logId, batch.map(r => r.hash), { encodings: ['deflate-raw'] })
+        const budget = { inflated: 0 }
+        const remaining: Read[] = []
+        for (const read of batch) {
+          const node = nodes.find(n => n.hash === read.hash)
+          if (node !== undefined) {
+            const bytes = normalizeVerifiedCasNode(read.hash, node.encoded, undefined, budget)
+            read.resolve(bytes === null ? null : { hash: read.hash, bytes })
+          } else if (absent.includes(read.hash)) read.resolve(null)
+          else remaining.push(read) // The byte cap stopped this answer before this hash.
+        }
+        if (remaining.length === batch.length) throw new Error('CONTENT_FETCH_NO_PROGRESS')
+        batch = remaining
+      }
+    } catch (error) {
+      for (const read of batch) read.reject(error)
+    }
+  }
+  const flush = () => {
+    const reads = pending
+    pending = []
+    // Sort before splitting so the same set of reads gives the same cache keys in any arrival order.
+    reads.sort((a, b) => a.hash < b.hash ? -1 : a.hash > b.hash ? 1 : 0)
+    for (let i = 0; i < reads.length; i += MAX_BATCH) void fetchBatch(reads.slice(i, i + MAX_BATCH))
+  }
   const unsupported = () => Promise.reject(new Error('LOG_CONTENT_MIRROR_READ_ONLY'))
   return {
     baseUrl: `log:${logId}`,
-    // Every node is checked against its hash here, after a compressed body is inflated: a mirror
-    // client returns canonical bytes only.
-    async fetchNode(hash) {
-      const got = await hostOf().getContent(logId, [hash], { encodings: ['deflate-raw'] })
-      const node = got.nodes.find(n => n.hash === hash)
-      const bytes = node === undefined ? null : normalizeVerifiedCasNode(hash, node.encoded)
-      return bytes === null ? null : { hash, bytes }
+    fetchNode(hash) {
+      const existing = inFlight.get(hash)
+      if (existing !== undefined) return existing
+      const read = new Promise<MirrorCasNode | null>((resolve, reject) => {
+        pending.push({ hash, resolve, reject })
+        if (pending.length === 1) queueMicrotask(flush)
+      }).finally(() => inFlight.delete(hash))
+      inFlight.set(hash, read)
+      return read
     },
     async fetchSubgraph(hash) {
       const got = await hostOf().getContent(logId, [hash], { encodings: ['deflate-raw'] })
@@ -2572,21 +2607,33 @@ export class LogApplicationSession {
   }
 
   async #startFromCheckpointsNow(response: BootResponse, rebase?: ReadonlySet<string>): Promise<void> {
-    const candidates: { checkpoint: LadderCheckpoint; bundle: Uint8Array }[] = []
-    for (const [domain, cp] of Object.entries(response.bestCheckpoints)) {
-      if (cp === null || cp.bundle === undefined) continue
-      if (rebase !== undefined ? !rebase.has(domain) : (this.session.chainTipOf(domain) !== undefined || this.session.checkpointBaseOf(domain) !== undefined)) continue
+    const partConcurrency = 6
+    const results = await Promise.all(Object.entries(response.bestCheckpoints).map(async ([domain, cp]) => {
+      if (cp === null || cp.bundle === undefined) return
+      if (rebase !== undefined ? !rebase.has(domain) : (this.session.chainTipOf(domain) !== undefined || this.session.checkpointBaseOf(domain) !== undefined)) return
       try {
         const parts: Uint8Array[] = []
-        for (const ref of cp.bundle.refs) {
-          const bytes = await this.content.get(ref as BlobReference)
-          if (bytes === null) throw new Error('CHECKPOINT_BUNDLE_UNAVAILABLE')
-          parts.push(bytes)
+        const { refs } = cp.bundle
+        for (let i = 0; i < refs.length; i += partConcurrency) {
+          // Drain the wave before leaving checkpoint read scope, even on failure. Inspect in claim
+          // order so the bundle and the first diagnostic are independent of network timing.
+          const wave = await Promise.allSettled(refs.slice(i, i + partConcurrency).map(ref => this.content.get(ref as BlobReference)))
+          for (const part of wave) {
+            if (part.status === 'rejected') throw part.reason
+            if (part.value === null) throw new Error('CHECKPOINT_BUNDLE_UNAVAILABLE')
+            parts.push(part.value)
+          }
         }
-        candidates.push({ checkpoint: cp, bundle: concatParts(parts) })
+        return { checkpoint: cp, bundle: concatParts(parts) }
       } catch (err) {
-        this.checkpointNotes.set(domain, err instanceof Error ? err.message : String(err))
+        return { domain, error: err instanceof Error ? err.message : String(err) }
       }
+    }))
+    const candidates: { checkpoint: LadderCheckpoint; bundle: Uint8Array }[] = []
+    for (const result of results) {
+      if (result === undefined) continue
+      if (result.error !== undefined) this.checkpointNotes.set(result.domain, result.error)
+      else candidates.push(result)
     }
     if (candidates.length === 0) return
     const res = await this.session.installCheckpoints(candidates, rebase !== undefined ? { rebase } : undefined)

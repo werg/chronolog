@@ -41,3 +41,29 @@ it('a recorded conflict cannot release an effect, even at finality', () => {
   expect(operationStatus(identity,{...receipt,author:'bob'})).toEqual('unknown')
   expect(operationStatus(identity,{...receipt,opId:'other'})).toEqual('unknown')
 })
+
+it('a parked observer releases subscriptions and reads the settled outcome on resume', async () => {
+  const { observeOperation } = await import('../../peer-session/src/operation-observer.js')
+  const listeners = new Set<() => void>()
+  const listen = (change: () => void) => { listeners.add(change); return () => { listeners.delete(change) } }
+  const controller = new AbortController()
+  let settled = false
+  const source = {
+    signal: controller.signal, onChange: listen, onStatus: listen,
+    operations: { get: async () => ({ inspect: async () => ({ settled }) }) },
+  }
+  const iterator = observeOperation(source, {operationId:'save'}, {
+    key: v => String(v.settled), terminal: v => v.settled,
+  })[Symbol.asyncIterator]()
+  expect((await iterator.next()).value).toEqual({ settled:false })
+  settled = true
+  for (const listener of listeners) listener()
+  expect((await iterator.next()).value).toEqual({ settled:true })
+  expect(listeners.size).toEqual(0)
+  expect((await iterator.next()).done).toEqual(true)
+  const idle = observeOperation(source, {operationId:'save'})[Symbol.asyncIterator]()
+  await idle.next()
+  controller.abort()
+  expect(listeners.size).toEqual(0)
+  expect((await idle.next()).done).toEqual(true)
+})

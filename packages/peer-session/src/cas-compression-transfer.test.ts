@@ -40,6 +40,32 @@ async function source(compression: CasCompression = 'deflate-raw') {
 }
 
 describe('compressed CAS transfer over the mirror', () => {
+  it.each(['ignore', 'reject'])('bounds static mirror BFS when servers %s subgraph queries', async behavior => {
+    const { cas, leaves } = await source()
+    const child = await cas.put(page(88), [leaves[0]!, leaves[1]!], 'public')
+    const siblings = [child, ...leaves.slice(1)].sort()
+    const root = await cas.put(page(99), siblings, 'public')
+    const reads: string[] = []
+    let active = 0, peak = 0
+    const mirror = createCasMirrorClient('https://m.test', { fetch: async input => {
+      const url = new URL(new Request(input).url)
+      if (url.search && behavior === 'reject') return new Response(null, { status: 404 })
+      const hash = url.pathname.split('sha256-')[1]!
+      reads.push(hash)
+      peak = Math.max(peak, ++active)
+      const bytes = await cas.getRaw(hash, 'public')
+      if (hash === siblings[0]) await new Promise(resolve => setTimeout(resolve, 0))
+      active--
+      return new Response(bytes!.slice())
+    } })
+    const result = await mirror.fetchSubgraph(root, { maxNodes: 10 })
+    expect(result.map(n => n.hash)).toEqual([root, ...siblings, leaves[0]])
+    expect(peak).toBe(6)
+    reads.length = 0
+    expect((await mirror.fetchSubgraph(root, { maxNodes: 3 })).map(n => n.hash)).toEqual([root, ...siblings.slice(0, 2)])
+    expect(reads).toEqual([root, ...siblings.slice(0, 2)])
+  })
+
   it('serves compressed bodies only to clients that read them, and interoperates in every mix', async () => {
     const { cas, root, leaves } = await source()
     for (const server of ['deflate-raw', 'none'] as const) {

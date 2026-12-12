@@ -50,6 +50,58 @@ describe('hosted log service', () => {
     expect(back.n).toBe(-3.5)
   })
 
+  it('serves immutable content GETs without caching absent, empty or refused answers', async () => {
+    const hash = computeCasHash(new Uint8Array([42]))
+    const node = { hash, encoded: encodeCasNode(new Uint8Array([42])), partition: 'public' }
+    const call = vi.fn(async (_method: string, args: readonly unknown[]) => {
+      const hashes = args[1] as string[]
+      return { nodes: hashes.includes(hash) ? [node] : [], absent: hashes.filter(h => h !== hash) }
+    })
+    const handler = createLogServiceHandler({ call })
+    const get = async (args: unknown) => (await handler(new Request(`https://host/log/getContent?a=${encodeURIComponent(encodeLogWire(args))}`)))!
+    const options = { encodings: ['deflate-raw'] }
+    const ok = await get(['log', [hash], options])
+    expect(call).toHaveBeenCalledWith('getContent', ['log', [hash], options])
+    expect(ok.headers.get('cache-control')).toBe('public, max-age=31536000, immutable')
+    expect(decodeLogWire(await ok.text())).toEqual({ result: { nodes: [node], absent: [] } })
+    for (const hashes of [[hash, 'f'.repeat(64)], []]) {
+      const response = await get(['log', hashes])
+      expect(response.status).toBe(200)
+      expect(response.headers.get('cache-control')).toBe('no-store')
+    }
+    call.mockClear()
+    for (const args of [null, ['log'], [1, []], ['log', hash], ['log', [], {}, {}], ['x'.repeat(4096), []],
+      ...[null, undefined, [], new Map(), { reader: {} }, { unknown: true }, { encodings: [42] }].map(o => ['log', [], o])]) {
+      const refused = await get(args)
+      expect(refused.status).toBe(400)
+      expect(refused.headers.get('cache-control')).toBe('no-store')
+    }
+    expect(call).not.toHaveBeenCalled()
+  })
+
+  it('uses GET for short unsigned getContent requests only on GET-capable connections', async () => {
+    const requests: Request[] = []
+    const fetch = async (url: string, init: RequestInit) => {
+      requests.push(new Request(url, init))
+      return new Response(encodeLogWire({ result: { nodes: [], absent: [] } }))
+    }
+    const base = 'https://service.test/log'
+    const client = connectLogService(base, { fetch, pullByGet: true })
+    const hash = 'a'.repeat(64)
+    const options = { encodings: ['deflate-raw'] }
+    await client.getContent('log', [hash], options)
+    await client.getContent('log', [hash])
+    const large = Array<string>(32).fill(hash)
+    await client.getContent('log', large)
+    const signed = { ...options, reader: { signature: 'private' } }
+    await client.getContent('log', [hash], signed)
+    await connectLogService(base, { fetch }).getContent('log', [hash])
+    expect(requests.map(r => r.method)).toEqual(['GET', 'GET', 'POST', 'POST', 'POST'])
+    expect(requests[0]!.url).toBe(`${base}/getContent?a=${encodeURIComponent(encodeLogWire(['log', [hash], options]))}`)
+    expect(decodeLogWire(await requests[2]!.text())).toEqual(['log', large])
+    expect(requests[3]!.url).toBe(`${base}/getContent`)
+  })
+
   it('transports one full-sized artifact intact, keeps the batch cap and honors explicit HTTP limits', async () => {
     const service = openLogServiceHost({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const { client } = overHttp(service)
