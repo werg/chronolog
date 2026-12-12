@@ -1370,18 +1370,41 @@ export class LogSession {
         else if (progress?.links !== false) for (const link of node.links) if (!seen.has(link)) want.push(link)
       }
       if (todo.length === 0) continue
-      const got = await host.getContent(this.logId, todo, { encodings: ['deflate-raw'] })
-      if (got.absent.length > 0) throw new Error(`CONTENT_MISSING:${got.absent[0]}`)
-      // Compressed bodies inflate to the plain bytes `putManyVerified` checks, and links are read from those.
-      const inflate = { inflated: 0 }
-      const nodes = got.nodes.map(n => ({ hash: n.hash, bytes: plainCasTransferBody(n.hash, n.encoded, cas.maxChunkBytes + 65_536, inflate), partition: 'public' as const }))
+      // Split large missing-hash sets into deterministic 24-hash slices (~1.7 KiB wire JSON,
+      // well under the 2048-byte GET /getContent limit) and fetch up to 6 slices in parallel
+      // so every chunk hits edge/CDN immutable caches with zero Durable Object reads.
+      todo.sort()
+      const FETCH_SLICE_HASHES = 24
+      const FETCH_CONCURRENCY = 6
+      const slices: string[][] = []
+      for (let i = 0; i < todo.length; i += FETCH_SLICE_HASHES) slices.push(todo.slice(i, i + FETCH_SLICE_HASHES))
+      const results = new Array<Awaited<ReturnType<typeof host.getContent>>>(slices.length)
+      let cursor = 0
+      const workers = Array.from({ length: Math.min(FETCH_CONCURRENCY, slices.length) }, async () => {
+        while (cursor < slices.length) {
+          progress?.signal?.throwIfAborted()
+          const index = cursor++
+          results[index] = await host.getContent(this.logId, slices[index]!, { encodings: ['deflate-raw'] })
+        }
+      })
+      await Promise.all(workers)
+      const nodes: { hash: string; bytes: Uint8Array; partition: 'public' }[] = []
+      const answered = new Set<string>()
+      for (const got of results) {
+        if (got.absent.length > 0) throw new Error(`CONTENT_MISSING:${got.absent[0]}`)
+        const inflate = { inflated: 0 }
+        for (const n of got.nodes) {
+          if (answered.has(n.hash)) continue
+          answered.add(n.hash)
+          nodes.push({ hash: n.hash, bytes: plainCasTransferBody(n.hash, n.encoded, cas.maxChunkBytes + 65_536, inflate), partition: 'public' as const })
+        }
+      }
       if (nodes.length > 0) {
         await cas.putManyVerified(nodes)
         // Plain bytes, as a builtin's expected size counts them
         progress?.onBytes?.(nodes.reduce((n, node) => n + node.bytes.byteLength, 0))
       }
       fetched += nodes.length
-      const answered = new Set(nodes.map(n => n.hash))
       if (progress?.links !== false) for (const n of nodes) for (const link of decodeCasNode(n.bytes).links) if (!seen.has(link)) want.push(link)
       // An answer stops at its byte budget: ask again for the rest
       for (const h of todo) if (!answered.has(h)) { seen.delete(h); want.push(h) }
