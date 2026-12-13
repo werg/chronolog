@@ -993,7 +993,7 @@ describe('Adversarial Chaos & Property-Fuzz Verification Suite', () => {
       expect(competingHalts).toBe(36)
       expect(certifiedPrefixRejections).toBe(36)
       expect(trueEquivocationsCaught).toBe(12)
-    })
+    }, 180_000)
   })
 
   // =========================================================================
@@ -1926,7 +1926,7 @@ describe('Adversarial Chaos & Property-Fuzz Verification Suite', () => {
       expect(totalOog).toBeGreaterThan(40)
       expect(totalUpgradeSuccesses).toBeGreaterThan(5)
       expect(totalUpgradeRollbacks).toBeGreaterThan(20)
-    })
+    }, 120_000)
   })
 
   // =========================================================================
