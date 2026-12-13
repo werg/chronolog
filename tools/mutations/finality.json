@@ -38,5 +38,13 @@
     "replace": ".filter(r => !(base && r.t <= base.throughMs))",
     "suite": "packages/peer-session/src/log-finality.test.ts",
     "test": "refuses a fact backdated behind a closed window, the same way on every replica"
+  },
+  {
+    "id": "finality-returning-signer-vetoes",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "if (!book.listedBy(me, entryIds) && (tip === undefined || tip.atMs < t + policy.slackMs)) held.push({ id, entryId: id, t })",
+    "replace": "if (!book.listedBy(me, entryIds) && t + policy.slackMs > atMs) held.push({ id, entryId: id, t })",
+    "suite": "packages/peer-session/src/log-finality.test.ts",
+    "test": "a signer back from offline accepts what reached it meanwhile, but not what came after its statement"
   }
 ]

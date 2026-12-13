@@ -12,6 +12,7 @@ import {
   createPseudonym,
   generateEpochKey,
   groupEpoch,
+  publishExportedView,
   sealGroupLockbox,
   type LogPrincipalIdentity,
   type LogServiceApi,
@@ -52,7 +53,7 @@ describe('hosted log service', () => {
     expect(back.n).toBe(-3.5)
   })
 
-  it('serves receipt pages by GET and keeps signed pulls on POST', async () => {
+  it('serves public pages by GET and keeps signed pulls on POST', async () => {
     const host = openLogServiceHost({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity()
     const { logId } = await createLog(host, { creator: owner })
@@ -65,11 +66,11 @@ describe('hosted log service', () => {
       return (await handler(request))!
     } })
     const get = async (args: unknown[]) => (await handler(new Request(`${base}/pullAfter?a=${encodeURIComponent(encodeLogWire(args))}`)))!
-    expect((await get([logId,'authority',0])).headers.get('cache-control')).toBe('no-store')
-    expect((await get([logId,'authority',0,{reader:{}}])).status).toBe(400)
+    expect((await get([logId,'authority',''])).headers.get('cache-control')).toBe('no-store')
+    expect((await get([logId,'authority','',{reader:{}}])).status).toBe(400)
     const reader = signHostRequest({ action: 'pull', logId, signer: owner, issuedAtMs: Date.now(), body: { domain: 'authority' } })
-    expect((await client.pullAfter(logId,'authority',0)).entries).toEqual([])
-    expect((await client.pullAfter(logId,'authority',0,{reader})).entries).toEqual([])
+    expect((await client.pullAfter(logId,'authority','')).entries).toEqual([])
+    expect((await client.pullAfter(logId,'authority','',{reader})).entries).toEqual([])
     expect(requests.map(r => r.method)).toEqual(['GET', 'POST'])
   })
 
@@ -248,7 +249,7 @@ describe('hosted log service', () => {
     const second = openLogServiceHost({ identity, store })
     const after = await second.boot({ logId: genesis.logId })
     expect(after.deltaEntries).toEqual(before.deltaEntries)
-    const feed = async (h: LogServiceHost) => (await h.service.pullAfter(genesis.logId, 'feed', 0)).entries.map(e => e.factId)
+    const feed = async (h: LogServiceHost) => (await h.service.pullAfter(genesis.logId, 'feed', '')).entries.map(e => e.factId)
     expect(await feed(second)).toEqual(await feed(first))
 
     // The restarted host keeps serving: a new device boots, and writes continue the positions
@@ -278,7 +279,13 @@ describe('hosted log service', () => {
       for (let i = 0; i < history; i++) await session.authorCommand({ domain: 'feed', topic: 'feed', command: 'add', input: { i }, authorTimeMs: Date.now() })
       await session.syncWithHost()
       // Reads of the domain's Negentropy index (a B+tree) grow with its height, the rest not at all
-      const tip = (await writer.pullAfter(genesis.logId,'feed',session.watermarkOf('feed')!.lastReceivedAtMs)).entries.at(-1)!
+      // The service's cursor at the end of what it holds
+      let tip = ''
+      for (;;) {
+        const page = await writer.pullAfter(genesis.logId, 'feed', tip)
+        tip = page.next
+        if (!page.more) break
+      }
       let reads = 0
       let indexReads = 0
       const count = (key: string) => (key.includes('/n/') ? indexReads++ : reads++)
@@ -310,7 +317,7 @@ describe('hosted log service', () => {
         owner.signingSeed,
       )
       expect((await reopened.submitEntry(genesis.logId, { domain: 'feed', publicFact })).ok).toBe(true)
-      expect((await reopened.pullAfter(genesis.logId, 'feed', tip.receipt.receivedAtMs, {afterFactId:tip.factId})).entries).toHaveLength(1)
+      expect((await reopened.pullAfter(genesis.logId, 'feed', tip)).entries).toHaveLength(1)
       return { records: reads, index: indexReads }
     }
     const short = await coldStart(3)
@@ -373,15 +380,15 @@ describe('hosted log service', () => {
         parts: [{ kind: 'command', topic: 'app', command: 'add', input: { ref: `cas:sha256-${hash}` } }], content: [hash] }, owner.signingSeed)
       expect((await host.submitEntry(logId, { domain: 'public', publicFact })).ok).toBe(true)
       expect(await blobs.keys(`log/${logId}/cc/`)).toEqual([`log/${logId}/cc/${hash}`])
-      await publishCheckpointClaim(host, logId, { domain: 'public', throughMs: signed.issuedAtMs, authorityThroughMs:signed.issuedAtMs, stateRoot: hash, signer: owner, bundle: { refs: [hash], roots: [hash] } })
+      await publishCheckpointClaim(host, logId, { domain: 'public', throughMs: signed.issuedAtMs, stateRoot: hash, signer: owner, bundle: { refs: [hash], roots: [hash] } })
       const readStart = keys.length
       writes = 0
       await host.boot({ logId, authProof: createBootAuthProof(owner, logId, 'boot', signed.issuedAtMs) })
       const signPull = () => signHostRequest({ ...signed, action: 'pull', body: { domain: 'authority' } })
       const reader = signPull()
-      await host.pullAfter(logId, 'authority', 0, { reader })
-      await expect(host.pullAfter(logId, 'authority', 0, { reader })).rejects.toThrow('REQUEST_REPLAYED')
-      await host.pullAfter(logId, 'authority', 0, { reader: signPull() })
+      await host.pullAfter(logId, 'authority', '', { reader })
+      await expect(host.pullAfter(logId, 'authority', '', { reader })).rejects.toThrow('REQUEST_REPLAYED')
+      await host.pullAfter(logId, 'authority', '', { reader: signPull() })
       await host.reconcileUnsequenced(logId, 'authority', { v: 1, ranges: [] }, { reader: signPull() })
       await host.getEntriesByFactIds(logId, 'authority', [], { reader: signPull() })
       const box = { group: 'team', epoch: 1, recipientHex: owner.publicKeyHex }
@@ -537,18 +544,10 @@ describe('hosted log service', () => {
     const rec = await host.reconcileUnsequenced(genesis.logId, 'priv', emptyMsg, { reader })
     expect(rec.haveIds).toEqual([])
 
-    const view = await host.publishExportedView(
-      genesis.logId,
-      signHostRequest({
-        action: 'publish_export',
-        logId: genesis.logId,
-        body: { domain: 'pub', viewName: 'items', entries: [['k1', new Uint8Array([1])]] },
-        issuedAtMs: Date.now(),
-        signer: owner,
-      }),
-    )
+    // The cut is signed by the log's creator, not the service
+    const view = await publishExportedView(host, genesis.logId, owner, { domain: 'pub', viewName: 'items', entries: [['k1', new Uint8Array([1])]] })
     expect(view.cut).toMatchObject({cutTimeMs:view.cutTimeMs,viewRoot:view.viewRoot,logId:genesis.logId})
-    expect((await host.pullAfter(genesis.logId,'pub',0)).entries).toEqual([])
+    expect((await host.pullAfter(genesis.logId,'pub','')).entries).toEqual([])
   })
 
   it('fails a call the service never answers with LOG_SERVICE_TIMEOUT, so the next sync can retry', async () => {
@@ -712,7 +711,7 @@ describe('hosted log service', () => {
       initialGroups: [groupEpoch(group, key, 1, [pseudonym.publicKey])],
     })
     const pull = () =>
-      host.service.pullAfter(genesis.logId, 'team', 0, {
+      host.service.pullAfter(genesis.logId, 'team', '', {
         reader: signHostRequest({ action: 'pull', logId: genesis.logId, body: { domain: 'team' }, issuedAtMs: Date.now(), signer: owner }),
       })
     await expect(pull()).resolves.toBeDefined()

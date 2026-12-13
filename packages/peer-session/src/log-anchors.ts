@@ -399,6 +399,8 @@ export function decideDomain(input: {
   readonly signersKnownThrough: number
   readonly selfDetermined?: boolean
   readonly ceiling?: number
+  /** Facts at or before this time are covered by a checkpoint and not held: their listings don't block */
+  readonly floor?: number
 }): DomainDecisions {
   const { book, policy, segments } = input
   const slack = policy.slackMs
@@ -456,7 +458,10 @@ export function decideDomain(input: {
   const held = new Set(facts.flatMap(f => f.aliases))
   for (const [id, times] of book.listed()) {
     if (held.has(id)) continue
-    for (const t of times) cut = Math.min(cut, t === null ? Number.NEGATIVE_INFINITY : t - 1)
+    for (const t of times) {
+      if (t !== null && input.floor !== undefined && t <= input.floor) continue
+      cut = Math.min(cut, t === null ? Number.NEGATIVE_INFINITY : t - 1)
+    }
   }
   const finalThroughMs = Number.isFinite(cut) ? cut : null
   // Who would move the cut: signers of the segment at the cut whose windows lag

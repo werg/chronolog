@@ -90,9 +90,10 @@ export async function restoreLog(params:{service:LogServiceApi; history:LogHisto
     const rows = history.entries.filter(e=>e.domain===domain)
     for(let i=0;i<rows.length;i+=RESTORE_PAGE_ENTRIES) await service.restoreRecords(logId,{domain,entries:rows.slice(i,i+RESTORE_PAGE_ENTRIES)},await req('records'))
   }
+  await service.completeRestore(logId,await req('complete'))
+  // Anchors are stored once the log is open again
   const anchors = history.anchors ?? []
   for (let i = 0; i < anchors.length; i += 64) await service.putAnchors(logId, anchors.slice(i, i + 64))
-  await service.completeRestore(logId,await req('complete'))
   return {entries:history.entries.length}
 }
 

@@ -118,14 +118,19 @@ keeps both as evidence and ignores that signer's statements from the fork on.
 
 **When a signer signs.** A signer signs a statement for a domain only when the log changed:
 
-- it holds valid facts it hasn't listed whose covering window is still open, or
+- it holds valid facts it hasn't listed and it has no statement yet past their windows (dated at
+  or after `t + slackMs`), or
 - a fact it holds is dated `t`, with `t + slackMs <= now`, and its latest statement is dated before
   `t + slackMs`. One statement then closes that window.
 
 It never signs twice within `intervalMs`. An idle log gets no statements. A log that stops changing
 gets one last statement `slackMs` later, which closes the window behind the last fact. A signer
 lists every valid fact it holds and hasn't listed, including facts the log will refuse as
-unauthorized, since the fold decides those. It doesn't list facts it holds for future dates.
+unauthorized, since the fold decides those. It doesn't list facts it holds for future dates. The
+statement that first passes a fact's window may still list it: that statement is the deadline, so
+a signer that was offline accepts what reached the log while it was away, and only a fact that turns
+up after the signer already passed its window is vetoed. When one statement can't hold everything,
+the facts whose deadline it is go into the first chunk.
 
 ### Votes and decisions
 
@@ -224,8 +229,9 @@ and a log creator who wants it puts that key in the policy.
 ### Offline signers, writers, joins and clocks
 
 - **An offline writer** that isn't a signer goes on authoring. Its facts are held locally and fold
-  provisionally on its own device. If they reach a quorum of signers while their windows are open
-  (within `slackMs` of their author times), they are accepted. Otherwise they are refused as `late`.
+  provisionally on its own device. If they reach a quorum of signers before those signers sign past
+  their windows (their first statements dated `slackMs` or more after the author times), they are
+  accepted. Otherwise they are refused as `late`.
   The author sees `refusal.code === 'late'` and can sign the same request again under a new author
   time (`operations.retry`, same `commandId`). A late fact is never folded anywhere, so nothing it
   did is lost silently.
@@ -485,8 +491,8 @@ Chronolog OS and Tendriller migrate as follows.
   `log-anchors.test.ts` unit-tests chains, votes, quorums and cuts. `log-peer-facts.test.ts` rejects
   forged facts and statements from a peer.
 - **Mutations.** The `finality` group (`tools/mutations/finality.json`) covers the deadline
-  comparison, the refusal quorum, the final cut's undecided check, statement signature checks, and a
-  refused fact being folded.
+  comparison, the refusal quorum, the final cut's undecided check, statement signature checks, a
+  refused fact being folded, and a signer back from offline vetoing what reached it meanwhile.
 
 ## Input settlement in ApplicationSession
 

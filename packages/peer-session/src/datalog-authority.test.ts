@@ -1,4 +1,5 @@
-import { evaluateNotaryAuthority, signNotaryCheckpoint, verifyNotaryReceipt } from './log-notary.js'
+import { evaluateLogAuthority } from './log-entries.js'
+import { signCheckpointClaim, verifyCheckpointClaim } from './log-signatures.js'
 import { describe, expect, it } from 'vitest'
 import { vString } from '@chronolog/datalog'
 import {
@@ -32,6 +33,7 @@ import {
   addGroupPseudonyms,
   admitPrincipal,
   createLog,
+  publishExportedView,
   reportBadNotice,
   rotateGroupEpoch,
 } from './log-session.js'
@@ -270,8 +272,8 @@ describe('authority as signed facts', () => {
   })
 })
 
-describe('notarized authority facts', () => {
-  it('settles authority facts on the authority domain, and derives roles from receipted facts', async () => {
+describe('authority facts on the service', () => {
+  it('stores authority facts on the authority domain, and derives roles from the signed facts alone', async () => {
     const host = new LogService()
     const owner = createLogIdentity({ accountId: 'acct:owner' })
     const writer = createLogIdentity()
@@ -293,11 +295,11 @@ describe('notarized authority facts', () => {
     })
     const boot = await host.boot({ logId: genesis.logId })
     const entries = boot.deltaEntries['authority']!
-    const receipt = entries.at(-1)!.receipt
-    expect(receipt.receivedAtMs).toBe(admitted.authorityTimeMs)
-    expect(verifyNotaryReceipt(receipt, genesis.notaryPublicKeyHex)).toBe(true)
-    expect(verifyNotaryReceipt(receipt, writer.publicKeyHex)).toBe(false)
-    expect(evaluateNotaryAuthority(genesis, entries).registers.roles.get(writer.publicKeyHex)).toBe('writer')
+    // The admission is placed at the time its author signed; no service receipt places it
+    const last = entries.at(-1)!
+    expect(last.authorTime).toBe(admitted.authorityTimeMs)
+    expect(last).not.toHaveProperty('receipt')
+    expect(evaluateLogAuthority(genesis, entries.map(e => e.publicFact!)).registers.roles.get(writer.publicKeyHex)).toBe('writer')
   })
 })
 
@@ -323,7 +325,8 @@ describe('host intake of encrypted envelopes', () => {
         {
           v: 1,
           author: author.publicKey,
-          authorTime: 5,
+          // After the writer's admission: authority is read at the fact's author time
+          authorTime: Date.now() + 1,
           target: { kind: 'log', logId: genesis.logId },
           label: group,
           parts: [{ kind: 'command', topic: 'notes', command: 'add', input: { text: 'x' } }],
@@ -466,6 +469,8 @@ describe('host actions need signed facts or signed requests', () => {
       initialGroups: [groupEpoch(group, key1)],
     })
     await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.publicKeyHex, role: 'writer' })
+    // The writer acts after its admission, in authored order
+    clock.ms++
     const box = (recipient: LogPrincipalIdentity, epochKey = key1, epoch = 1) =>
       sealGroupLockbox({
         logId: genesis.logId,
@@ -616,31 +621,33 @@ describe('host actions need signed facts or signed requests', () => {
   it('needs bind to publish exports or declare imports, read to relay an import, admin to delete', async () => {
     const { host, clock, owner, writer, genesis, req } = await teamLog()
     const body = { domain: 'team', viewName: 'v', entries: [['k', new Uint8Array([1])]] as const }
-    await expect(host.publishExportedView(genesis.logId, req(writer, 'publish_export', body))).rejects.toThrow(/bind/u)
-    const cut = await host.publishExportedView(genesis.logId, req(owner, 'publish_export', body))
+    const publish = (signer: LogPrincipalIdentity) => publishExportedView(host, genesis.logId, signer, body, { nowMs: () => clock.ms })
+    await expect(publish(writer)).rejects.toThrow(/bind/u)
+    const cut = await publish(owner)
 
     clock.ms++
-    const later = await host.publishExportedView(genesis.logId, req(owner, 'publish_export', body))
+    const later = await publish(owner)
 
     const imp = { alias: 'self', sourceLogId: genesis.logId, viewName: 'v' }
     const declare = { ...imp, sourceGenesis: genesis }
     await expect(activateForeignImport(host, genesis.logId, { activator: writer, ...declare, cut: cut.cut })).rejects.toThrow(/bind/u)
     await activateForeignImport(host, genesis.logId, { activator: owner, ...declare, cut: cut.cut })
-    clock.ms++ // The relay depends on the declaration at the preceding receipt time.
+    clock.ms++ // The relay depends on the declaration at an earlier author time.
     await activateForeignImport(host, genesis.logId, { activator: writer, ...imp, cut: later.cut })
+    clock.ms++ // Authored after the relay of the later cut
     await expect(activateForeignImport(host, genesis.logId, { activator: writer, ...imp, cut: cut.cut })).rejects.toThrow(
       /stale or conflicting exported view/u,
     )
   })
 
-  it('takes an import source notary only from a genesis that hashes to the source log id', async () => {
-    const { host, owner, genesis, req } = await teamLog()
+  it('takes an import source\'s exporter only from a genesis that hashes to the source log id', async () => {
+    const { host, clock, owner, outsider, genesis } = await teamLog()
     const body = { domain: 'team', viewName: 'v', entries: [['k', new Uint8Array([1])]] as const }
-    const cut = await host.publishExportedView(genesis.logId, req(owner, 'publish_export', body))
+    const cut = await publishExportedView(host, genesis.logId, owner, body, { nowMs: () => clock.ms })
     const imp = { activator: owner, alias: 'self', sourceLogId: genesis.logId, viewName: 'v', cut: cut.cut }
     await expect(activateForeignImport(host, genesis.logId, imp)).rejects.toThrow(/not the source log genesis/u)
-    // A genesis naming another notary no longer hashes to the source log id
-    const swapped = { ...genesis, notaryPublicKeyHex: owner.publicKeyHex }
+    // A genesis naming another creator (who signs the cuts) no longer hashes to the source log id
+    const swapped = { ...genesis, creatorPublicKeyHex: outsider.publicKeyHex }
     await expect(activateForeignImport(host, genesis.logId, { ...imp, sourceGenesis: swapped })).rejects.toThrow(
       /not the source log genesis/u,
     )
@@ -674,22 +681,23 @@ describe('host actions need signed facts or signed requests', () => {
     expect(status.notifyRevoked).toBe(false)
   })
 
-  it('accepts checkpoint claims from owners and admins at their signed receipt cut', async () => {
+  it('accepts checkpoint claims from owners and admins at their signed cut', async () => {
     const host = new LogService()
     const owner = createLogIdentity()
     const writer = createLogIdentity()
     const outsider = createLogIdentity()
     const genesis = await createLog(host, { creator: owner })
     await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.publicKeyHex, role: 'writer' })
-    const { throughMs } = await host.boot({ logId: genesis.logId })
-    const cut = { logId: genesis.logId, domain: 'public', throughMs, authorityThroughMs: throughMs, stateRoot: 'e'.repeat(64) }
-    const checkpoint = (signer: LogPrincipalIdentity) => ({ ...cut, notaryClaim: signNotaryCheckpoint(signer, cut) })
+    const { nowMs: throughMs } = await host.info()
+    const cut = { logId: genesis.logId, domain: 'public', throughMs, stateRoot: 'e'.repeat(64) }
+    const checkpoint = (signer: LogPrincipalIdentity) => ({ domain: cut.domain, throughMs, stateRoot: cut.stateRoot, claim: signCheckpointClaim(signer, cut) })
     for (const signer of [writer, outsider]) {
       await expect(host.publishCheckpoint(genesis.logId, checkpoint(signer))).rejects.toThrow(/UNAUTHORIZED/u)
     }
     await expect(host.publishCheckpoint(genesis.logId, { ...checkpoint(owner), stateRoot: 'f'.repeat(64) })).rejects.toThrow(/CLAIM_INVALID/u)
     const cp = await host.publishCheckpoint(genesis.logId, checkpoint(owner))
-    expect(cp.notaryClaim.signer).toEqual(owner.publicKey)
+    expect(cp.claim.signer).toEqual(owner.publicKey)
+    expect(verifyCheckpointClaim(cp.claim)).toBe(true)
   })
 })
 
@@ -1138,16 +1146,13 @@ describe('quorum governance', () => {
 })
 
 describe('delegation: roles a source log (a Home) lists', () => {
-  /** A Home log on its own service, publishing delegation views (each a new cut its notary signs). */
+  /** A Home log on its own service, publishing delegation views (each a new cut its creator signs). */
   async function home() {
     const host = new LogService()
     const owner = createLogIdentity({ accountId: 'acct:home' })
     const genesis = await createLog(host, { creator: owner })
     const publish = (grants: DelegationGrant[], viewName = 'delegation') =>
-      host.publishExportedView(genesis.logId, signHostRequest({
-        action: 'publish_export', logId: genesis.logId, issuedAtMs: Date.now(), signer: owner,
-        body: { domain: 'public', viewName, entries: delegationViewEntries(grants), keyMode: 'order-keyed' as const },
-      }))
+      publishExportedView(host, genesis.logId, owner, { domain: 'public', viewName, entries: delegationViewEntries(grants), keyMode: 'order-keyed' as const })
     return { host, owner, genesis, publish }
   }
   type Cut = Awaited<ReturnType<Awaited<ReturnType<typeof home>>['publish']>>
@@ -1327,8 +1332,8 @@ describe('delegation: roles a source log (a Home) lists', () => {
     expect(s.submit(s.owner, [importOf(s, h, cut, [...grants, { accountId: 'acct:x', role: 'reader' }])])).toMatchObject({ ok: false, code: 'AUTHORITY_MALFORMED' })
     // Owner is never delegated
     expect(() => delegationViewEntries([{ deviceHex: device.publicKeyHex, role: 'owner' as never }])).toThrow(/role other than owner/u)
-    // A genesis that does not hash to the source log id, a cut the source notary did not sign
-    expect(s.submit(s.owner, [{ ...importOf(s, h, cut, grants), sourceGenesis: { ...h.genesis, notaryPublicKeyHex: s.owner.publicKeyHex } as unknown as SourceGenesis }]))
+    // A genesis that does not hash to the source log id, a cut the source creator did not sign
+    expect(s.submit(s.owner, [{ ...importOf(s, h, cut, grants), sourceGenesis: { ...h.genesis, creatorPublicKeyHex: s.owner.publicKeyHex } as unknown as SourceGenesis }]))
       .toMatchObject({ ok: false, code: 'AUTHORITY_MALFORMED' })
     const forged = { ...cut.cut, viewRoot: delegationViewRoot('delegation', [{ deviceHex: device.publicKeyHex, role: 'admin' }]) }
     expect(s.submit(s.owner, [{ ...importOf(s, h, cut, [{ deviceHex: device.publicKeyHex, role: 'admin' }]), cut: forged }]))

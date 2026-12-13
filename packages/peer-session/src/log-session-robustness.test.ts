@@ -226,12 +226,19 @@ describe('log session robustness', () => {
     let offset = 60 * 60_000
     await skewed.bootFromHost()
     // The device clock jumps after boot (sleep, manual change): requests go stale until resynced
+    offset = 0
+    await skewed.authorCommand({ domain: 'team', topic: 'notes', command: 'add', input: { text: 'on time' } })
     offset = -2 * 60 * 60_000
-    await skewed.authorCommand({ domain: 'team', topic: 'notes', command: 'add', input: { text: 'from the future' } })
     await skewed.sendSignal('presence', { here: true })
     offset = 3 * 60 * 60_000
     const res = await skewed.syncWithHost()
     expect(res.rejected).toEqual([])
+    expect(res.pushedCount).toBe(1)
+    // A later write is dated after the device's last one, wherever its clock went
+    offset = -2 * 60 * 60_000
+    await skewed.authorCommand({ domain: 'team', topic: 'notes', command: 'add', input: { text: 'after a jump back' } })
+    offset = 0
+    expect((await skewed.syncWithHost()).rejected).toEqual([])
     offset = -60 * 60_000
     expect((await skewed.reconcileWithHost('team')).complete).toBe(true)
     offset = 60 * 60_000

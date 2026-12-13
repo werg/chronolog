@@ -150,6 +150,34 @@ describe('finality with no service', () => {
     expect(finalTexts(w)).toEqual(['early', 'timely'])
   }, 120_000)
 
+  it('a signer back from offline accepts what reached it meanwhile, but not what came after its statement', async () => {
+    const clock = { t: 60_000 }
+    const owner = createLogIdentity({ accountId: 'owner' })
+    const writer = createLogIdentity({ accountId: 'writer' })
+    const { genesis, facts } = buildLogGenesis({
+      creator: owner, createdAtMs: clock.t, settlement: POLICY, domains: [DOMAIN],
+      initialAuthority: [{ relation: 'admit', principalHex: writer.publicKeyHex, role: 'writer' }],
+    })
+    const a = open(genesis, owner, clock)
+    const w = open(genesis, writer, clock)
+    await a.ingestPeerFacts('authority', facts)
+    await gossip(a, w)
+    // The only signer is away for longer than the window
+    clock.t += 10
+    const meanwhile = await write(w, 'meanwhile')
+    clock.t += SLACK * 5
+    await gossip(a, w)
+    await settle(clock, 0, a, w)
+    await settle(clock, SLACK + 10, a, w)
+    for (const s of [a, w]) expect(s.factStatus('notes', meanwhile)).toBe('final')
+    // Dated as long ago, but reaching the signer after it signed past that time: vetoed
+    const behind = await write(w, 'behind', clock.t - SLACK * 3)
+    await gossip(a, w)
+    await settle(clock, 10, a, w)
+    for (const s of [a, w]) expect(s.refusalOf(behind)?.code).toBe('late')
+    expect(finalTexts(a)).toEqual(['meanwhile'])
+  }, 120_000)
+
   it('admits a new member over peers and lets its writes finalize', async () => {
     const clock = { t: 70_000 }
     const owner = createLogIdentity({ accountId: 'owner' })

@@ -3,7 +3,7 @@ import type { ForeignImportCut } from './log-session-types.js'
 import { AUTHORITY_SPEC, authorityGenesisOf, settlementOf } from './log-session-genesis.js'
 import { compareAuthored, entryFactId, validLogEntry } from './log-entries.js'
 import { AnchorBook, anchorStatementHash, verifyAnchorStatement, decideDomain, DEFAULT_SETTLEMENT, MAX_ANCHOR_COVERS, signAnchorStatement, type AnchorStatement, type DomainDecisions, type HeldFact, type ResolvedSettlement } from './log-anchors.js'
-import type { DomainFinality, FactStatus, StoredLogEntry } from './log-session-types.js'
+import type { DomainFinality, FactStatus, LogCheckpoint, StoredLogEntry } from './log-session-types.js'
 import type { LogCheckpointBase } from './log-session-store.js'
 import { bytesToHex, sha256Sync } from '@chronolog/canonical'
 import { epochKeyCommitment } from '@chronolog/crypto'
@@ -2146,7 +2146,8 @@ export class LogSession {
         this.#locked.set(domain, { group: e.label, epoch: e.encryptedEnvelope!.epoch })
         return { added, locked: true }
       }
-      if (result === 'invalid') throw new Error('LOG_FACT_INVALID')
+      // Recorded in invalidEntries and skipped: one writer's junk cannot stop every reader here
+      if (result === 'invalid') continue
       if (result === 'new') added++
       if (result !== 'future') this.#store?.putReceived(e)
     }
@@ -2207,6 +2208,15 @@ export class LogSession {
     return added
   }
 
+  /** The entries a boot answer carried for `domain` and where they end: the pull goes on from there. */
+  async #takeBootDelta(domain: string, entries: readonly StoredLogEntry[], cursor: string, from: 'cursor' | LogCheckpoint | null): Promise<void> {
+    if (from !== 'cursor' && from !== null && this.#checkpointBases.get(domain)?.throughMs !== from.throughMs) return
+    const page = await this.#ingestEntries(domain, entries)
+    if (page.locked || typeof cursor !== 'string') return
+    this.#serviceCursors.set(domain, cursor)
+    this.#store?.putServiceCursor(domain, { entries: cursor, anchors: this.#anchorCursors.get(domain) ?? '' })
+  }
+
   async #ingestStoredEntry(
     domain: string,
     entry: StoredLogEntry,
@@ -2224,7 +2234,10 @@ export class LogSession {
       fact = entry.publicFact
     } else if (entry.encryptedEnvelope !== undefined) {
       const env = entry.encryptedEnvelope
-      if (!targetMatchesLog(env.target, this.#genesis ?? { logId: this.logId })) return { state: 'invalid', factId: entry.factId }
+      if (!targetMatchesLog(env.target, this.#genesis ?? { logId: this.logId })) {
+        this.#noteInvalidEntry(domain, entry, 'LOG_TARGET_MISMATCH')
+        return { state: 'invalid', factId: entry.factId }
+      }
       const key = await this.#obtainGroupKey(env.label, env.epoch)
       // No key for it yet: the caller keeps its place and reads it again once a key arrives
       if (key === null) return { state: 'locked', factId: entry.factId }
@@ -2355,6 +2368,7 @@ export class LogSession {
       book: this.#anchorBook(domain), policy, facts, segments,
       signersKnownThrough: policy.roles.length > 0 ? authorityFinal : Number.POSITIVE_INFINITY,
       ceiling: authorityFinal,
+      ...(this.#checkpointBases.get(domain) ? { floor: this.#checkpointBases.get(domain)!.throughMs } : {}),
     })
     const base = this.#checkpointBases.get(domain)
     const finalThroughMs = base !== undefined && (result.finalThroughMs === null || result.finalThroughMs < base.throughMs) ? base.throughMs : result.finalThroughMs
@@ -2566,7 +2580,10 @@ export class LogSession {
       let needsClose = false
       const consider = (id: string, entryIds: readonly string[], t: number) => {
         if (this.#isFuture(domain, t)) return
-        if (!book.listedBy(me, entryIds) && t + policy.slackMs > atMs) held.push({ id, entryId: id, t })
+        // Listable until this signer has a statement past its window: the statement that passes it is
+        // its deadline, and listing there is still acceptance (a signer back from offline accepts
+        // what reached the log meanwhile; a fact backdated behind its earlier statements is vetoed)
+        if (!book.listedBy(me, entryIds) && (tip === undefined || tip.atMs < t + policy.slackMs)) held.push({ id, entryId: id, t })
         if (t + policy.slackMs <= now && (tip === undefined || tip.atMs < t + policy.slackMs)) needsClose = true
       }
       if (domain === AUTHORITY_DOMAIN) {
@@ -2581,7 +2598,9 @@ export class LogSession {
       }
       if (Number.isFinite(closeThrough) && closeThrough + policy.slackMs <= now && (tip === undefined || tip.atMs < closeThrough + policy.slackMs)) needsClose = true
       if (held.length === 0 && !needsClose) continue
-      held.sort((a, b) => (a.entryId < b.entryId ? -1 : 1))
+      // Facts whose deadline this statement is go first: a later chunk would list them past it
+      const due = (h: { t: number | null }) => h.t !== null && h.t + policy.slackMs <= atMs ? 0 : 1
+      held.sort((a, b) => due(a) - due(b) || (a.entryId < b.entryId ? -1 : 1))
       let prev = tip
       for (let i = 0; i === 0 || i < held.length; i += MAX_ANCHOR_COVERS) {
         const covers = held.slice(i, i + MAX_ANCHOR_COVERS).map(h => [h.entryId, h.t] as const)
@@ -2608,12 +2627,26 @@ export class LogSession {
   /** The author time this device signs a new fact of `domain` with: its clock, kept above the newest anchor and its last write. */
   #authorNow(domain: string): number {
     const newest = this.#anchors.get(domain)?.newestAtMs() ?? Number.NEGATIVE_INFINITY
-    const t = Math.max(this.#now(), Number.isFinite(newest) ? newest + 1 : 0, this.#lastAuthored + 1)
+    // After every authority fact this device holds too: a write right after its author's admission
+    // (or a key rotation) sorts after it, whatever the clocks
+    const t = Math.max(this.#now(), Number.isFinite(newest) ? newest + 1 : 0, this.#lastAuthored + 1, this.#newestAuthorityTime() + 1)
     this.#lastAuthored = t
     return t
   }
 
   #lastAuthored = 0
+  #newestAuthority = { version: -1, t: 0 }
+
+  #newestAuthorityTime(): number {
+    const view = this.#authorityView
+    if (view === null) return 0
+    if (this.#newestAuthority.version !== view.version) {
+      let t = 0
+      for (const f of view.facts().values()) if ((f.authorTime ?? 0) > t) t = f.authorTime ?? 0
+      this.#newestAuthority = { version: view.version, t }
+    }
+    return this.#newestAuthority.t
+  }
 
   async #rebuildDomainEngineNow(domain: string): Promise<void> {
     const view = this.#authorityView
@@ -3101,6 +3134,7 @@ export class LogSession {
     return this.#authorityAccessView = {
       ingestEntries: (domain, entries) => this.#ingestEntries(domain, entries),
       pullDomain: domain => this.#pullDomain(domain),
+      takeBootDelta: (domain, entries, cursor, from) => this.#takeBootDelta(domain, entries, cursor, from),
       takeAnchors: statements => this.#takeAnchors(statements),
       authorNow: domain => this.#authorNow(domain),
       serviceCursors: this.#serviceCursors,

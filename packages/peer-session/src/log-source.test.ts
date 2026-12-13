@@ -3,9 +3,19 @@ import { ContentAddressedStore, encodeGitCommitPayload, MemoryBytesStore, sha1He
 import { describe, expect, it } from 'vitest'
 import { LogApplicationSession } from './log-application.js'
 import { LogService, LogSession, admitPrincipal, createLog, createLogIdentity } from './log-session.js'
+import { notaryPolicy } from './log-anchors.js'
 
 const b64 = (bytes: Uint8Array): string => Buffer.from(bytes).toString('base64')
 const hex64 = (n: number): string => n.toString(16).padStart(64, '0')
+
+/** A service that anchors its logs with a short window, so writes turn final within a second (docs/FINALITY.md). */
+function anchoringService() {
+  const identity = createLogIdentity()
+  return {
+    host: new LogService({ identity, store: new MemoryBytesStore() }),
+    settlement: notaryPolicy(identity.publicKeyHex, { slackMs: 500, intervalMs: 0 }),
+  }
+}
 
 /**
  * A raw Git commit and the push item naming its tree blob, put in `cas`: a write declares the
@@ -28,11 +38,11 @@ async function commit(cas: ContentAddressedStore, parents: readonly string[], ti
 
 describe('chronolog/source on the page log', () => {
   it('writers push, binders administer, and a request keeps its caller-chosen id across retries signed anywhere', async () => {
-    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const { host, settlement } = anchoringService()
     const owner = createLogIdentity()
     const admin = createLogIdentity()
     const writer = createLogIdentity()
-    const genesis = await createLog(host, { creator: owner, domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['source'] }] })
+    const genesis = await createLog(host, { creator: owner, settlement, domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['source'] }] })
     await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: admin.publicKeyHex, role: 'admin' })
     await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.publicKeyHex, role: 'writer' })
     const setupStore = new MemoryBytesStore()
@@ -107,10 +117,11 @@ describe('chronolog/source on the page log', () => {
   }, 120_000)
 
   it('applyFrom applies staged source pushes from another topic in the same fact, all or none', async () => {
-    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const { host, settlement } = anchoringService()
     const owner = createLogIdentity()
     const genesis = await createLog(host, {
       creator: owner,
+      settlement,
       domains: [{ domain: 'os', label: 'public', isDefaultDomain: true, topics: ['stage', 'source'] }],
     })
     const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })

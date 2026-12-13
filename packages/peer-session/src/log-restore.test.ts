@@ -15,6 +15,7 @@ import {
   createLogIdentity,
   generateEpochKey,
   groupEpoch,
+  publishExportedView,
   restoreLog,
   rotateGroupEpoch,
   sealGroupLockbox,
@@ -27,9 +28,9 @@ import {
 } from './log-session.js'
 
 /**
- * A service that lost a log's store (or deleted the log) but kept its sequencer identity gets the
- * log back from a device that holds its whole history: the same statements and entries, the same
- * authority, and the log goes on from there.
+ * A service that lost a log's store (or deleted the log) gets the log back from a device that holds
+ * its whole history: the same entries, the same authority, and the log goes on from there. The
+ * service is only a store, so any service may take a log back for its owners.
  */
 const notes: DomainProgram = {
   hash: 'n'.repeat(64),
@@ -38,7 +39,7 @@ const notes: DomainProgram = {
 
 const clock = { ms: Date.now() }
 const now = () => clock.ms
-/** Past the authority link lag: the next domain write settles an empty authority height first. */
+/** A gap between rounds of writes. */
 const LINK_LAG_MS = 11 * 60_000
 
 const sequencer = createLogIdentity({ accountId: 'svc' })
@@ -79,20 +80,20 @@ const pullRequest = (logId: string, domain: string, signer: LogPrincipalIdentity
 const restoreRequest = (logId: string, step: RestoreStep, signer: LogPrincipalIdentity = owner) =>
   signHostRequest({ action: 'restore_log', logId, body: { step }, issuedAtMs: now(), signer })
 
-/** Every statement and entry of every domain a service holds, as its readers get them. */
+/** Every entry of every domain a service holds, as its readers get them, in authored order. */
 async function historyOf(service: Pick<LogServiceApi,'pullAfter'>, genesis: DomainLogGenesis) {
   const out = new Map<string,{entries: StoredLogEntry[]}>()
   for (const domain of ['authority', ...genesis.domains.map(d => d.domain)]) {
     const entries: StoredLogEntry[] = []
-    let afterMs = 0, afterFactId = ''
+    let cursor = ''
     for (;;) {
-      const page = await service.pullAfter(genesis.logId, domain, afterMs, { afterFactId, ...(domain === 'team' ? { reader: pullRequest(genesis.logId,domain) } : {}) })
+      const page = await service.pullAfter(genesis.logId, domain, cursor, domain === 'team' ? { reader: pullRequest(genesis.logId,domain) } : {})
       entries.push(...page.entries)
       if (!page.more) break
-      const last = page.entries.at(-1)!
-      afterMs = last.receipt.receivedAtMs
-      afterFactId = last.factId
+      cursor = page.next
     }
+    // The service's own cursor is no order of the log: compare in authored order
+    entries.sort((a, b) => a.authorTime - b.authorTime || (a.factId < b.factId ? -1 : a.factId > b.factId ? 1 : 0))
     out.set(domain,{entries})
   }
   return out
@@ -125,6 +126,8 @@ beforeAll(async () => {
   // Several authority changes: two admissions and a rotation
   await admitPrincipal(original, logId, { admitter: owner, principalHex: member.publicKeyHex, role: 'writer', lockboxes: [await seal(member, 1, key1)] })
   await admitPrincipal(original, logId, { admitter: owner, principalHex: reader.publicKeyHex, role: 'reader' })
+  // Members write after their admission
+  clock.ms += 1
 
   ownerStore = new MemoryBytesStore()
   memberStore = new MemoryBytesStore()
@@ -142,11 +145,8 @@ beforeAll(async () => {
   await rotateGroupEpoch(original, logId, { rotator: owner, next: groupEpoch(group, key2, 2), newLockboxes: [await seal(member, 2, key2), await seal(owner, 2, key2)] })
   ownerSession.setGroupKey(group, 2, key2)
   memberSession.setGroupKey(group, 2, key2)
-  // An exported view settles a statement with no entries, mid-chain
-  await original.publishExportedView(
-    logId,
-    signHostRequest({ action: 'publish_export', logId, body: { domain: 'feed', viewName: 'v', entries: [['k', new Uint8Array([1])]] }, issuedAtMs: now(), signer: owner }),
-  )
+  // An exported view, mid-history
+  await publishExportedView(original, logId, owner, { domain: 'feed', viewName: 'v', entries: [['k', new Uint8Array([1])]] }, { nowMs: now })
   clock.ms += LINK_LAG_MS
   await memberSession.authorCommand({ domain: 'team', topic: 'notes', command: 'add', input: { text: 'team-3' } })
   await ownerSession.authorCommand({ domain: 'feed', topic: 'feed', command: 'add', input: { text: 'feed-3' } })
@@ -191,8 +191,9 @@ describe('restoring a log onto its service', () => {
     clock.ms += 1_000
     await memberSession.authorCommand({ domain: 'team', topic: 'notes', command: 'add', input: { text: 'after' } })
     expect((await memberSession.syncWithHost()).rejected).toEqual([])
-    const next = await restored.pullAfter(genesis.logId, 'team', teamTip.receipt.receivedAtMs, { afterFactId: teamTip.factId, reader: pullRequest(genesis.logId, 'team') })
-    expect(next.entries).toHaveLength(1)
+    const team = (await historyOf(restored, genesis)).get('team')!.entries
+    expect(team).toHaveLength(before.get('team')!.entries.length + 1)
+    expect(team.at(-2)!.factId).toBe(teamTip.factId)
     expect((await ownerSession.syncWithHost()).rejected).toEqual([])
     const texts = (s: LogSession, domain: string, topic: string) => (s.getEngine(domain).getTopicState(topic) as { text: string }[]).map(n => n.text)
     expect(texts(ownerSession, 'team', 'notes')).toEqual(['team-0', 'team-1', 'team-2', 'team-3', 'after'])
@@ -209,7 +210,8 @@ describe('restoring a log onto its service', () => {
   it('a fresh reader can execute a restored binding using only the replacement service', async () => {
     const first = new LogService({ identity: sequencer, now })
     const host = swappable(first)
-    const g = await createLog(first, { creator: owner, domains: [
+    // The owner's device anchors the log with a short window (docs/FINALITY.md)
+    const g = await createLog(first, { creator: owner, settlement: { signers: { roles: ['owner'] }, slackMs: 1_000, intervalMs: 0 }, domains: [
       { domain: 'public', label: 'public', isDefaultDomain: true, topics: ['notes'] },
     ] })
     const open = (identity: LogPrincipalIdentity) => LogApplicationSession.open({
@@ -236,6 +238,9 @@ describe('restoring a log onto its service', () => {
 
       clock.ms++
       const write = await app.write('notes', 'add', { resource: ref(withdrawn) })
+      await app.sync()
+      clock.ms += 1_001
+      await app.sync()
       await app.sync()
       expect((await write.finalized()).outcome).toBe('accepted')
       clock.ms++
@@ -302,6 +307,7 @@ describe('restoring a log onto its service', () => {
     const host = swappable(first)
     const g = await createLog(first, { creator: owner, domains: [{ domain: 'feed', label: 'public', isDefaultDomain: true, topics: ['feed'] }] })
     await admitPrincipal(first, g.logId, { admitter: owner, principalHex: member.publicKeyHex, role: 'writer' })
+    clock.ms += 1
     const writer = await LogSession.open({ logId: g.logId, identity: member, host: host.api, now, domains: g.domains })
     await writer.authorCommand({ domain: 'feed', topic: 'feed', command: 'add', input: { text: 'one' } })
     expect((await writer.syncWithHost()).rejected).toEqual([])
@@ -344,14 +350,15 @@ describe('restoring a log onto its service', () => {
       )
       await expect(records(service, { domain: 'feed', entries })).rejects.toThrow(/RESTORE_ENTRY_INVALID/u)
       const entry = feed().entries[0]!
-      await expect(records(service, {domain: 'feed', entries: [{...entry, receipt: {...entry.receipt, receivedAtMs: entry.receipt.receivedAtMs + 1}}]})).rejects.toThrow(/RESTORE_ENTRY_INVALID/u)
+      // An author time other than the one its author signed
+      await expect(records(service, {domain: 'feed', entries: [{...entry, authorTime: entry.authorTime + 1}]})).rejects.toThrow(/RESTORE_ENTRY_INVALID/u)
     })
 
     it('restores a presented subset without claiming completeness', async () => {
       const service = await begun()
       await records(service,{domain:'feed',entries:feed().entries.slice(1)})
       await service.completeRestore(logId(), restoreRequest(logId(), 'complete'))
-      expect((await service.pullAfter(logId(),'feed',0)).entries).toEqual(feed().entries.slice(1))
+      expect((await historyOf(service, genesis)).get('feed')!.entries).toEqual(feed().entries.slice(1))
     })
 
     it('a requester who is not an admin of the restored log', async () => {
@@ -362,10 +369,12 @@ describe('restoring a log onto its service', () => {
       expect((await service.genesisOf(logId())).logId).toBe(logId())
     }, 300_000)
 
-    it('a log the service holds, and a service that is not its sequencer', async () => {
+    it('a log the service holds; a service with another identity takes it back', async () => {
       await expect(original.beginRestore({ genesis, request: restoreRequest(logId(), 'begin') })).rejects.toThrow(/LOG_EXISTS/u)
-      const stranger = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now })
-      await expect(stranger.beginRestore({ genesis, request: restoreRequest(logId(), 'begin') })).rejects.toThrow(/RESTORE_NOT_NOTARY/u)
+      // No service key is pinned in the genesis: any service may store the log for its owners
+      const other = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now })
+      await restoreLog({ service: other, history: sourceOf(genesis, before), signer: owner, now })
+      expect((await historyOf(other, genesis)).get('feed')!.entries.map(wire)).toEqual(before.get('feed')!.entries.map(wire))
     }, 120_000)
 
     it('an incomplete restore, and drops it on abort', async () => {

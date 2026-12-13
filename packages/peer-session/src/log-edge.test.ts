@@ -47,11 +47,11 @@ describe('edge checks', () => {
     const two = [logId, { domain: 'app', items: [{ publicFact: fact() }, { publicFact: fact() }] }]
     expect(edgeCheckLogCall('submitEntries', two)).toEqual([])
     expect(edgeCheckLogCall('submitEntries', two, { maxSignatures: 2 })).toHaveLength(2)
-    expect(edgeCheckLogCall('pullAfter', [logId, 'app', 0])).toEqual([])
+    expect(edgeCheckLogCall('pullAfter', [logId, 'app', ''])).toEqual([])
     expect(acceptLogCallReceipts(['not a receipt'])).toBe(0)
   })
 
-  it('a public pull is a GET that caches may keep: settled pages long, the last page only after a notice', async () => {
+  it('a public pull is a GET that caches may keep: full pages long, the last page only after a notice', async () => {
     const { host, service, logId, fact } = await openLog()
     for (let i = 0; i < 4; i++) expect((await service.submitEntry(logId, { domain: 'app', publicFact: fact() })).ok).toBe(true)
     const handler = createLogServiceHandler(host, { prefix: '/log' })
@@ -65,31 +65,31 @@ describe('edge checks', () => {
         return res
       },
     })
-    const page = await api.pullAfter(logId, 'app', 0, { limit: 2 })
+    const page = await api.pullAfter(logId, 'app', '', { limit: 2 })
     expect(page.more).toBe(true)
     expect(seen.at(-1)).toMatchObject({ method: 'GET', cache: `public, max-age=${PULL_CACHE_SETTLED_SECONDS}` })
-    const tail = page.entries.at(-1)!
-    const cursor = { afterFactId: tail.factId }
-    const last = await api.pullAfter(logId, 'app', tail.receipt.receivedAtMs, cursor)
+    const last = await api.pullAfter(logId, 'app', page.next)
     expect(last.more).toBe(false)
     expect(last.entries.length).toBeGreaterThan(0)
     // No notice heard yet: the last page is not kept
     expect(seen.at(-1)).toMatchObject({ method: 'GET', cache: 'no-store' })
-    const a = encodeURIComponent(encodeLogWire([logId, 'app', tail.receipt.receivedAtMs, cursor]))
+    const a = encodeURIComponent(encodeLogWire([logId, 'app', page.next]))
     const withNotice = (await handler(new Request(`https://svc.test/log/pullAfter?a=${a}&s=ring.3.0`)))!
     expect(withNotice.headers.get('cache-control')).toBe(`public, max-age=${PULL_CACHE_TAIL_SECONDS}`)
     // Without pullByGet, a pull is a POST
-    await connectLogService('https://svc.test/log', { webSocket: false, fetch: async (url, init) => { seen.push({ method: init.method ?? 'GET', url, cache: null }); return (await handler(new Request(url, init)))! } }).pullAfter(logId, 'app', 0)
+    await connectLogService('https://svc.test/log', { webSocket: false, fetch: async (url, init) => { seen.push({ method: init.method ?? 'GET', url, cache: null }); return (await handler(new Request(url, init)))! } }).pullAfter(logId, 'app', '')
     expect(seen.at(-1)!.method).toBe('POST')
     // A signed pull never goes by GET
-    const signed = encodeURIComponent(encodeLogWire([logId, 'app', 0, { reader: { body: {} } }]))
+    const signed = encodeURIComponent(encodeLogWire([logId, 'app', '', { reader: { body: {} } }]))
     expect((await handler(new Request(`https://svc.test/log/pullAfter?a=${signed}`)))!.status).toBe(400)
   })
 
-  it('a pull after a notice of newly settled facts misses a cache that kept the page before it', async () => {
+  it('a pull after a notice of newly stored facts misses a cache that kept the page before it', async () => {
     const { host, service, logId, fact } = await openLog()
     const initial = await service.submitEntry(logId, { domain: 'app', publicFact: fact() })
     if (!initial.ok) throw new Error(initial.code)
+    // The service's cursor just past the first fact
+    const start = (await service.pullAfter(logId, 'app', '', { limit: 1 })).next
     const handler = createLogServiceHandler(host, { prefix: '/log' })
     // A cache in front of the service, as a page's router keeps public pulls: by URL, while public
     const cache = new Map<string, Response>()
@@ -135,14 +135,14 @@ describe('edge checks', () => {
     })
     const stop = new AbortController()
     const watching = api.watchSignals!({} as never, () => {}, stop.signal)
-    // A fact settles: the stream hears the notice, and the pull after it is kept
+    // A fact is stored: the stream hears the notice, and the pull after it is kept
     expect((await service.submitEntry(logId, { domain: 'app', publicFact: fact() })).ok).toBe(true)
-    const first = await api.pullAfter(logId, 'app', initial.entry.receipt.receivedAtMs, { afterFactId: initial.entry.factId })
+    const first = await api.pullAfter(logId, 'app', start)
     expect(first.entries).toHaveLength(1)
     expect(cache.size).toBe(1)
-    // Another settles: its notice leaves the ring's cursor where it was, and names a new mark
+    // Another is stored: its notice leaves the ring's cursor where it was, and names a new mark
     expect((await service.submitEntry(logId, { domain: 'app', publicFact: fact() })).ok).toBe(true)
-    const after = await api.pullAfter(logId, 'app', initial.entry.receipt.receivedAtMs, { afterFactId: initial.entry.factId })
+    const after = await api.pullAfter(logId, 'app', start)
     expect(after.entries).toHaveLength(2)
     expect(cache.size).toBe(2)
     stop.abort()

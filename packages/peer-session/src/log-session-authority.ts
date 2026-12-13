@@ -1,4 +1,4 @@
-import type { StoredLogEntry } from './log-session-types.js'
+import type { LogCheckpoint, StoredLogEntry } from './log-session-types.js'
 import { bytesToHex } from '@chronolog/canonical'
 import type { DomainFoldEngine, SignedFact } from '@chronolog/kernel'
 import { AUTHORITY_DOMAIN, createAuthorityFact, type JoinAttestation, type AuthorityAssertion, type AuthorityRole } from './datalog-authority.js'
@@ -13,6 +13,7 @@ import type { LogSession } from './log-session.js'
 export interface LogSessionAuthorityAccess {
   ingestEntries(domain: string, entries: readonly StoredLogEntry[]): Promise<{ added: number; locked: boolean }>
   pullDomain(domain: string): Promise<number>
+  takeBootDelta(domain: string, entries: readonly StoredLogEntry[], cursor: string, from: 'cursor' | LogCheckpoint | null): Promise<void>
   /** Take statements into their books without folding; returns the domains that took any. */
   takeAnchors(statements: readonly AnchorStatement[]): Set<string>
   /** The author time for a new fact of `domain` (clock clamped above the newest anchor and the last write). */
@@ -123,7 +124,14 @@ export async function bootFromHost(session: LogSessionAuthorityAccess, options?:
       try { await session.openLockbox(lb, lb.group, lb.epoch); unwrappedLockboxCount++ } catch { /* not our lockbox */ }
     }
     await options?.beforeCatchUp?.(response)
-    await Promise.all(Object.keys(response.deltaEntries).filter(domain=>session.domainSpecs.has(domain)).map(domain=>session.pullDomain(domain)))
+    await Promise.all(Object.keys(response.deltaEntries).filter(domain=>session.domainSpecs.has(domain)).map(async domain => {
+      const cursor = response.cursors?.[domain]
+      // The delta starts at this device's cursor, or past the checkpoint the answer offered: only
+      // usable if this device installed that checkpoint (otherwise it replays from the start)
+      const from = cursors[domain] !== undefined ? 'cursor' : response.bestCheckpoints[domain] ?? null
+      if (cursor !== undefined) await session.takeBootDelta(domain, response.deltaEntries[domain] ?? [], cursor, from)
+      await session.pullDomain(domain)
+    }))
     return { response, principalProofVerified: false, unwrappedLockboxCount }
 }
 export async function selfAdmit(session: LogSessionAuthorityAccess, params: (
