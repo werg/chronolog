@@ -14,7 +14,8 @@
 - [Log templates](TEMPLATES.md): creating many logs of one kind from one set of reducers, and upgrading them later.
 - [Forking and merging](FORKS.md): forking a log, deciding whether the fork keeps accepting parent operations, and cherry-picking or merging operations back.
 - [Verified sharing between logs](SHARING.md): letting one log use a result from another without trusting whoever relays it.
-- [Peer-to-peer page logs](PAGE_PEERS.md): linking a page log's members directly over WebRTC to carry facts, signed signals and presence, with the service as notary and fallback relay.
+- [Peer-to-peer page logs](PAGE_PEERS.md): linking a page log's members directly over WebRTC to carry facts, signed signals and presence, with the service as an untrusted store and fallback relay.
+- [Order and finality without a trusted clock](FINALITY.md): authored order, anchor statements from the log's own signers (admins, a committee or an optional notary), bounded backdating and the final cut.
 - [Replication over Iroh](IROH.md): connecting two devices directly over QUIC.
 - [Hostless logs](HOSTLESS.md): running a public or private log between devices with the `chronolog-peer` tool and no hosted service.
 - [Browser storage](browser-storage.md): how a browser profile keeps its data in IndexedDB, shared safely across tabs.
@@ -37,7 +38,6 @@ These describe intended changes. Parts may not be implemented yet; each document
 
 - [Verified sharing: one protocol, several verification costs](VERIFIED_SHARING.md) (in progress): a breaking redesign of cross-log sharing in which every shared result is checked against the exact signed operations it came from, by replay or by proof.
 - [Sequence-based private proofs](SEQUENCE_PROOFS.md) (in progress): proofs that a result was computed correctly from an exact set of signed operations, checked without replaying them.
-- [Temporal closure](FINALITY_DESIGN.md) (proposal): one rule for deciding when a result can no longer change, whether a receipt authority, external consensus or the log's own committee closes history.
 - [Partition consensus](PARTITION_CONSENSUS.md) (proposal): closing the history of some topics while others keep accepting offline edits.
 
 ## Package guides

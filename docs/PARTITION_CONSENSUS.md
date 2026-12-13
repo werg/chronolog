@@ -4,7 +4,7 @@ Settlement is scoped to one authenticated log or a disjoint partition inside tha
 `'log'`, `{ kind: 'group', group }` (on private logs), or `{ kind: 'topics', topics }` (on public
 logs). This is the contract used by `ApplicationSession.admission`, optional consensus drivers,
 `session.settledReadView({ partition })`, and `createSessionEffects(session, { partition })`. [Input
-settlement](FINALITY_DESIGN.md) describes the certificate and execution rules.
+settlement](FINALITY.md#input-settlement-in-applicationsession) describes the certificate and execution rules.
 
 One log can keep ordinary collaborative topics (`notes`, `chat`) open and eventually consistent
 while settling specific topic partitions (`ledger`, `escrow`) or encrypted key groups under one or
