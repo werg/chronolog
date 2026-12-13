@@ -1,12 +1,12 @@
 import { authorityGenesisOf } from './log-session-genesis.js'
-import { evaluateLogAuthority } from './log-entries.js'
+import { compareAuthored, evaluateLogAuthority } from './log-entries.js'
 import type { DomainLogGenesis } from './log-session-types.js'
 import type { SettlementSignerRole, SignerSegment } from './log-anchors.js'
 /** Replay verified authority facts in authored order (authorTime, factId); index registers by author time. */
 import { vString, type ReferenceResult } from '@chronolog/datalog'
 import { computeFactId, type SignedFact } from '@chronolog/kernel'
 import { LOG_AUTHORITY_ACTIONS, logCapabilitiesOf } from '@chronolog/protocol'
-import { AuthorityRegisters, authorityPrincipals, effectiveRole, canDecideDerivation, derivationDecidersOf, evaluateAuthority, guestStanding, type BindRegister, type DerivationDecidersRegister } from './datalog-authority.js'
+import { AuthorityRegisters, applyAuthorityFact, authorityPrincipals, effectiveRole, canDecideDerivation, derivationDecidersOf, evaluateAuthority, guestStanding, type BindRegister, type DerivationDecidersRegister } from './datalog-authority.js'
 
 export interface AuthorityAt {
   readonly timeMs: number
@@ -49,15 +49,41 @@ export class LogAuthorityView {
 
   /** Take authority facts whose signatures the caller verified (they are not checked again on any refold); returns how many were new. */
   ingest(facts: readonly SignedFact[]): number {
-    let added = 0
+    const fresh: { readonly fact: SignedFact; readonly id: string; readonly t: number }[] = []
     for (const fact of facts) {
       const id = computeFactId(fact)
       if (this.#facts.has(id)) continue
       this.#facts.set(id, fact)
-      added++
+      fresh.push({ fact, id, t: fact.authorTime ?? 0 })
     }
-    if (added > 0) this.#refold()
-    return added
+    if (fresh.length > 0 && !this.#extend(fresh)) this.#refold()
+    return fresh.length
+  }
+
+  /**
+   * Fold facts dated after every folded one onto the end of the timeline: the same fold a replay
+   * makes, without checking and evaluating every earlier authority fact again. False (nothing
+   * changed) when one of them sorts inside the timeline: the caller folds from the start.
+   */
+  #extend(fresh: readonly { readonly fact: SignedFact; readonly id: string; readonly t: number }[]): boolean {
+    const timeline = this.#timeline
+    if (timeline === undefined) return false
+    const rows = fresh.filter(r => !this.#excluded.has(r.id)).sort(compareAuthored)
+    if (rows.length > 0 && rows[0]!.t <= timeline.latestTimeMs) return false
+    const rules = authorityGenesisOf(this.#genesis)
+    let registers = timeline.registers
+    let latestTimeMs = timeline.latestTimeMs
+    const snapshots = new Map(timeline.snapshots)
+    for (const { fact, t } of rows) {
+      latestTimeMs = Math.max(latestTimeMs, t)
+      const result = applyAuthorityFact(rules, registers, evaluateAuthority(rules, registers, t), fact, t)
+      if (result.ok) registers = result.registers
+      snapshots.set(t, registers)
+    }
+    this.#timeline = { registers, evaluation: evaluateAuthority(rules, registers, latestTimeMs), latestTimeMs, snapshots }
+    this.#times.clear()
+    this.#version++
+    return true
   }
 
   /** Leave out facts refused as late; returns whether the fold changed. */
