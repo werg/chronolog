@@ -1021,15 +1021,25 @@ export class LogService {
     const res = applyAuthorityFact(genesis, prior, evaluateAuthority(genesis, prior, authorTime), fact, authorTime)
     if (!res.ok) return res
     const before = log.authority
-    // The held facts were checked when admitted, and this one just now
-    const facts = [...(await this.#authorityFacts(logId)), fact]
-    const state = evaluateLogAuthority(log.genesis, facts, undefined, true)
-    const checked = await this.#checkLockboxes(log, state.registers, options?.lockboxes ?? [])
+    // A fact dated after every held one (the usual case) ends the authored order: the fold through
+    // it is the fold before it plus this fact, so nothing is replayed. One sorting inside the held
+    // facts is folded again from the start, taking the held facts on the store's word (they were
+    // checked when admitted, and this one just now)
+    const fold = await this.#authorityFold(log)
+    const atTip = authorTime > fold.latestTimeMs
+    const registers = atTip ? res.registers : evaluateLogAuthority(log.genesis, [...(await this.#authorityFacts(logId)), fact], undefined, true).registers
+    const checked = await this.#checkLockboxes(log, registers, options?.lockboxes ?? [])
     if (!checked.ok) return { ok: false, code: 'LOCKBOX_REJECTED', reason: checked.reason }
     const entry = await this.#storeEntry(logId, { domain: AUTHORITY_DOMAIN, label: 'public', factId, authorTime, publicFact: fact }, skew)
-    log.authority = state.registers
-    log.authorityEval = evaluateAuthority(genesis, state.registers, this.#now())
-    log.fold = null
+    log.authority = registers
+    log.authorityEval = evaluateAuthority(genesis, registers, this.#now())
+    if (atTip) {
+      // A role a key never held may now be held: only the positive answers stay known
+      const signers = new Map([...fold.signers].filter(([, holds]) => holds))
+      log.fold = { times: [...fold.times, authorTime], registers: [...fold.registers, registers], latestTimeMs: authorTime, signers }
+    } else {
+      log.fold = null
+    }
     this.#saveAuthorityRoot(log)
     await this.#negentropy(logId,AUTHORITY_DOMAIN).insert({timestamp:entry.authorTime,id:entry.factId})
     for (const lb of checked.fresh) this.#putLockbox(log, lb)

@@ -3,9 +3,9 @@ import { decodeKernelCbor, signFact, type DomainProgram } from '@chronolog/kerne
 import { perfCounters } from '@chronolog/canonical'
 import { clearMLDSA65Memo } from '@chronolog/protocol'
 import { describe, expect, it, vi } from 'vitest'
+import { createAuthorityFact } from './datalog-authority.js'
 import { LogApplicationSession } from './log-application.js'
 import { signalRecipientDigest, signLogSignalFrame } from './log-signal-frame.js'
-import { createAuthorityFact } from './datalog-authority.js'
 import { decodeRecord, encodeRecord, LogStoreKeys } from './log-session-storage.js'
 import {
   LogSession,
@@ -82,11 +82,11 @@ describe('hosted log service', () => {
   })
 
   it('folds a stored authority fact only under the id it is stored at: a corrupted record admits no one', async () => {
-    const store = new MemoryBytesStore()
-    const host = openLogServiceHost({ identity: createLogIdentity(), store })
+    const store = new MemoryBytesStore(), identity = createLogIdentity()
+    const first = openLogServiceHost({ identity, store })
     const owner = createLogIdentity(), corrupted = createLogIdentity(), intact = createLogIdentity()
-    const { logId } = await createLog(host, { creator: owner, domains: [{ domain: 'feed', label: 'public', isDefaultDomain: true, topics: ['feed'] }] })
-    await admitPrincipal(host, logId, { admitter: owner, principalHex: corrupted.publicKeyHex, role: 'writer' })
+    const { logId } = await createLog(first, { creator: owner, domains: [{ domain: 'feed', label: 'public', isDefaultDomain: true, topics: ['feed'] }] })
+    await admitPrincipal(first, logId, { admitter: owner, principalHex: corrupted.publicKeyHex, role: 'writer' })
     // The admission's record is altered in storage (one signature byte): it no longer hashes to its id
     const prefix = `${LogStoreKeys.domain(logId, 'authority')}/e/`
     const records: { key: string, value: Uint8Array }[] = []
@@ -95,7 +95,9 @@ describe('hosted log service', () => {
     const entry = decodeRecord<{ publicFact: { signature: Uint8Array } }>(last.value)
     entry.publicFact.signature[200]! ^= 1
     await store.put(last.key, encodeRecord(entry))
-    // The next authority fact folds the stored ones again
+    // A service opened over the store folds the stored facts (a running one extends the fold it
+    // holds for a fact at the tip, so it reads none of them back)
+    const host = openLogServiceHost({ identity, store })
     await admitPrincipal(host, logId, { admitter: owner, principalHex: intact.publicKeyHex, role: 'writer' })
     const write = (author: LogPrincipalIdentity) => host.submitEntries(logId, { domain: 'feed', items: [{ publicFact: signFact(
       { v: 1, author: author.publicKey, authorTime: Date.now(), target: { kind: 'log', logId }, label: 'public', parts: [{ kind: 'command', topic: 'feed', command: 'add', input: {} }] },
@@ -376,6 +378,41 @@ describe('hosted log service', () => {
     const long = await coldStart(120)
     expect(long.records).toBe(short.records)
     expect(long.index).toBeLessThanOrEqual(short.index + 1)
+  })
+
+  it('takes an authority fact at the tip without folding the authority again: the same registers, the same work at 5 and 45 members', async () => {
+    const store = new MemoryBytesStore()
+    const owner = createLogIdentity()
+    const service = openLogServiceHost({ identity: createLogIdentity(), store })
+    const genesis = await createLog(service, { creator: owner, domains: [{ domain: 'feed', label: 'public', isDefaultDomain: true, topics: ['feed'] }] })
+    let t = Date.now()
+    const admission = (authorTimeMs: number) => createAuthorityFact({
+      logId: genesis.logId, author: owner, authorTimeMs,
+      assertions: [{ relation: 'admit', principalHex: createLogIdentity().publicKeyHex, role: 'reader' }],
+    })
+    // Signature checks (memo hits included) the service makes for one admission at the tip
+    const checksFor = async (): Promise<number> => {
+      const count = () => { const c = perfCounters(); return (c['mldsa65.verify'] ?? 0) + (c['mldsa65.memo'] ?? 0) }
+      const before = count()
+      expect((await service.submitAuthorityFact(genesis.logId, admission(++t))).ok).toBe(true)
+      return count() - before
+    }
+    for (let i = 0; i < 4; i++) expect((await service.submitAuthorityFact(genesis.logId, admission(++t))).ok).toBe(true)
+    const at5 = await checksFor()
+    for (let i = 0; i < 40; i++) expect((await service.submitAuthorityFact(genesis.logId, admission(++t))).ok).toBe(true)
+    const at45 = await checksFor()
+    expect(at45).toBe(at5)
+    // The incrementally kept registers equal a fold from the store: a fresh service over a copy of
+    // the store takes the same facts (one at the tip, then one dated inside the history) to the same root
+    const copy = new MemoryBytesStore()
+    await copy.putMany(await store.entries())
+    const cold = openLogServiceHost({ identity: createLogIdentity(), store: copy })
+    for (const fact of [admission(++t), admission(t - 20)]) {
+      const warmRes = await service.submitAuthorityFact(genesis.logId, fact)
+      const coldRes = await cold.submitAuthorityFact(genesis.logId, fact)
+      expect(warmRes.ok && coldRes.ok).toBe(true)
+      expect(warmRes.ok && warmRes.authorityRoot).toBe(coldRes.ok && coldRes.authorityRoot)
+    }
   })
 
   it('writes nothing for a call that fails', async () => {
