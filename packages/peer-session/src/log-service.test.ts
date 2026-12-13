@@ -1,9 +1,12 @@
 import { computeCasHash, DEFAULT_CAS_MAX_CHUNK_BYTES, encodeCasNode, MemoryBytesStore, type BytesStore } from '@chronolog/records'
 import { decodeKernelCbor, signFact, type DomainProgram } from '@chronolog/kernel'
+import { perfCounters } from '@chronolog/canonical'
+import { clearMLDSA65Memo } from '@chronolog/protocol'
 import { describe, expect, it, vi } from 'vitest'
 import { LogApplicationSession } from './log-application.js'
 import { signalRecipientDigest, signLogSignalFrame } from './log-signal-frame.js'
-import { encodeRecord, LogStoreKeys } from './log-session-storage.js'
+import { createAuthorityFact } from './datalog-authority.js'
+import { decodeRecord, encodeRecord, LogStoreKeys } from './log-session-storage.js'
 import {
   LogSession,
   admitPrincipal,
@@ -52,6 +55,54 @@ describe('hosted log service', () => {
     expect(back.s.has('x')).toBe(true)
     expect(back.u).toEqual([undefined, null])
     expect(back.n).toBe(-3.5)
+  })
+
+  it('checks an authority fact\'s signature once, when it arrives, not again on each later fold', async () => {
+    const host = openLogServiceHost({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const owner = createLogIdentity()
+    const { logId } = await createLog(host, { creator: owner })
+    for (let i = 0; i < 6; i++) await admitPrincipal(host, logId, { admitter: owner, principalHex: createLogIdentity().publicKeyHex, role: 'writer' })
+    const checks = () => { const c = perfCounters(); return (c['mldsa65.verify:chronolog/fact/v1'] ?? 0) + (c['mldsa65.memo:chronolog/fact/v1'] ?? 0) }
+    const authorityFacts = async () => Object.values((await host.boot({ logId })).deltaEntries).flat().filter(e => e.publicFact !== undefined).length
+    const held = await authorityFacts()
+    clearMLDSA65Memo()
+    const before = checks()
+    const late = createLogIdentity().publicKeyHex
+    await admitPrincipal(host, logId, { admitter: owner, principalHex: late, role: 'writer' })
+    // The new admission is checked once; the seven facts already held are folded on their stored word
+    expect(checks() - before).toBe(1)
+    expect(await authorityFacts()).toBe(held + 1)
+    // A forged admission is still checked, and refused
+    const genuine = createAuthorityFact({ logId, author: owner, authorTimeMs: Date.now(), assertions: [{ relation: 'admit', principalHex: createLogIdentity().publicKeyHex, role: 'writer' }] })
+    const signature = genuine.signature.slice(); signature[100]! ^= 1
+    const sent = checks()
+    expect(await host.submitAuthorityFact(logId, { ...genuine, signature })).toMatchObject({ ok: false, code: 'AUTHORITY_INVALID_SIGNATURE' })
+    expect(checks() - sent).toBe(1)
+    expect(await authorityFacts()).toBe(held + 1)
+  })
+
+  it('folds a stored authority fact only under the id it is stored at: a corrupted record admits no one', async () => {
+    const store = new MemoryBytesStore()
+    const host = openLogServiceHost({ identity: createLogIdentity(), store })
+    const owner = createLogIdentity(), corrupted = createLogIdentity(), intact = createLogIdentity()
+    const { logId } = await createLog(host, { creator: owner, domains: [{ domain: 'feed', label: 'public', isDefaultDomain: true, topics: ['feed'] }] })
+    await admitPrincipal(host, logId, { admitter: owner, principalHex: corrupted.publicKeyHex, role: 'writer' })
+    // The admission's record is altered in storage (one signature byte): it no longer hashes to its id
+    const prefix = `${LogStoreKeys.domain(logId, 'authority')}/e/`
+    const records: { key: string, value: Uint8Array }[] = []
+    for await (const e of store.iteratePrefix(prefix)) records.push(e)
+    const last = records.sort((a, b) => a.key < b.key ? -1 : 1).at(-1)!
+    const entry = decodeRecord<{ publicFact: { signature: Uint8Array } }>(last.value)
+    entry.publicFact.signature[200]! ^= 1
+    await store.put(last.key, encodeRecord(entry))
+    // The next authority fact folds the stored ones again
+    await admitPrincipal(host, logId, { admitter: owner, principalHex: intact.publicKeyHex, role: 'writer' })
+    const write = (author: LogPrincipalIdentity) => host.submitEntries(logId, { domain: 'feed', items: [{ publicFact: signFact(
+      { v: 1, author: author.publicKey, authorTime: Date.now(), target: { kind: 'log', logId }, label: 'public', parts: [{ kind: 'command', topic: 'feed', command: 'add', input: {} }] },
+      author.signingSeed,
+    ) }] })
+    expect((await write(intact))[0]).toMatchObject({ ok: true })
+    expect((await write(corrupted))[0]).toMatchObject({ ok: false })
   })
 
   it('serves public pages by GET and keeps signed pulls on POST', async () => {

@@ -20,8 +20,8 @@
 import { bytesToHex } from '@chronolog/canonical'
 import { decodeLogWire, encodeLogWire } from './log-wire.js'
 import {
-  LOG_SIGNAL_MAX_SKEW_MS, LOG_SIGNAL_MAX_TTL_MS, LogSignalFrameError, signLogSignalFrame, signalRecipientDigest, verifyLogSignalFrame,
-  type LogSignalBody, type LogSignalFrame,
+  LOG_SIGNAL_MAX_SKEW_MS, LOG_SIGNAL_MAX_TTL_MS, LogSignalFrameError, checkLogSignalFrame, decodeLogSignalFrame, signLogSignalFrame, signalRecipientDigest,
+  type DecodedLogSignalFrame, type LogSignalBody, type LogSignalFrame,
 } from './log-signal-frame.js'
 
 /** The live-signal topic page-log WebRTC signalling uses (the rendezvous: always through the relay). */
@@ -370,20 +370,34 @@ export class LogSignals {
     for (const [id, expires] of this.#seen) if (expires <= now - LOG_SIGNAL_MAX_SKEW_MS) this.#seen.delete(id)
   }
 
+  /**
+   * Take a frame: what this device would drop anyway (its own echo, a replay of a frame it took, an
+   * expired one, one addressed to another device) is dropped before its signature is checked; a
+   * frame is remembered as seen only once its signature holds, so a forged copy cannot shadow the
+   * genuine frame.
+   */
   async #receive(bytes: Uint8Array, peer: string | null): Promise<boolean> {
-    let frame: LogSignalFrame
+    let decoded: DecodedLogSignalFrame
     try {
-      frame = verifyLogSignalFrame(bytes, this.#host.logId)
-    } catch (error) {
-      if ((error as LogSignalFrameError).code === 'SIGNAL_SIGNATURE_INVALID') this.#diag.dropped.forged += 1
-      else this.#diag.dropped.invalid += 1
+      decoded = decodeLogSignalFrame(bytes, this.#host.logId)
+    } catch {
+      this.#diag.dropped.invalid += 1
       return false
     }
-    if (frame.author === this.#host.publicKeyHex && frame.session === this.#session) { this.#diag.dropped.duplicate += 1; return false }
+    const unchecked = decoded.frame
+    if (unchecked.author === this.#host.publicKeyHex && unchecked.session === this.#session) { this.#diag.dropped.duplicate += 1; return false }
     const now = this.#host.now()
-    if (frame.expiresAtMs <= now || frame.issuedAtMs > now + LOG_SIGNAL_MAX_SKEW_MS) { this.#diag.dropped.expired += 1; return false }
+    if (unchecked.expiresAtMs <= now || unchecked.issuedAtMs > now + LOG_SIGNAL_MAX_SKEW_MS) { this.#diag.dropped.expired += 1; return false }
+    if (this.#seen.has(unchecked.id)) { this.#diag.dropped.duplicate += 1; return false }
+    if (unchecked.to !== null && unchecked.to !== this.#selfDigest) { this.#diag.dropped.notForMe += 1; return false }
+    let frame: LogSignalFrame
+    try {
+      frame = checkLogSignalFrame(decoded)
+    } catch {
+      this.#diag.dropped.forged += 1
+      return false
+    }
     if (!this.#remember(frame)) { this.#diag.dropped.duplicate += 1; return false }
-    if (frame.to !== null && frame.to !== this.#selfDigest) { this.#diag.dropped.notForMe += 1; return false }
     if (!this.#host.mayUseSignals(frame.author)) {
       // The authority this device folded may lag the sender's admission (or not be pulled yet):
       // hold the frame until it expires, and look again when the authority changes

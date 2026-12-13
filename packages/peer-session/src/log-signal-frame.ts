@@ -13,7 +13,7 @@
  * [1, group, epoch, nonce, ciphertext] (sealed under the log's signal key group). The signature
  * covers every field before it.
  */
-import { assertCanonicalCbor, bytesToHex, encodeCanonicalCbor, hexToBytes, sha256Sync, type CborValue } from '@chronolog/canonical'
+import { assertCanonicalCbor, bytesToHex, encodeCanonicalCbor, hexToBytes, perfCount, sha256Sync, type CborValue } from '@chronolog/canonical'
 import { MLDSA65_PUBLIC_KEY_BYTES, MLDSA65_SIGNATURE_BYTES, signMLDSA65Sync, verifyMLDSA65Sync } from '@chronolog/protocol'
 
 export const LOG_SIGNAL_FRAME_DOMAIN = 'chronolog/log-signal/v1'
@@ -74,6 +74,8 @@ export function signLogSignalFrame(signingSeed: Uint8Array, fields: Omit<LogSign
   const signature = signMLDSA65Sync(signingSeed, encodeCanonicalCbor(unsigned))
   const bytes = encodeCanonicalCbor([...unsigned, signature])
   if (bytes.byteLength > LOG_SIGNAL_MAX_FRAME_BYTES) throw new LogSignalFrameError('SIGNAL_TOO_LARGE')
+  perfCount(`signal.sign:${fields.topic}`)
+  perfCount(`signal.bytes:${fields.topic}`, bytes.byteLength)
   return { ...fields, bytes, id: frameId(fields.author, fields.session, fields.seq) }
 }
 
@@ -88,12 +90,22 @@ const safe = (value: CborValue | undefined): number => {
   return Number(value)
 }
 
+/** A decoded frame whose signature is not checked yet (`checkLogSignalFrame`). */
+export interface DecodedLogSignalFrame {
+  readonly frame: LogSignalFrame
+  /** The signed bytes and the signature over them. */
+  readonly signed: Uint8Array
+  readonly signature: Uint8Array
+  readonly authorKey: Uint8Array
+}
+
 /**
- * Decode a frame and verify its signature and log binding. Throws `LogSignalFrameError` for a
- * malformed, foreign or forged frame. Freshness, replay and authorization are the receiver's
- * (`LogSignals`), against its own clock and the log's authority.
+ * Decode a frame and check its log binding, without its signature: a receiver drops what it
+ * would drop anyway (a replay, an expired frame, one for another device) before paying for the
+ * signature (`checkLogSignalFrame`). Throws `LogSignalFrameError` for a malformed or foreign frame.
+ * Nothing in the result may be acted on before the signature holds.
  */
-export function verifyLogSignalFrame(bytes: Uint8Array, logId: string): LogSignalFrame {
+export function decodeLogSignalFrame(bytes: Uint8Array, logId: string): DecodedLogSignalFrame {
   if (!(bytes instanceof Uint8Array) || bytes.byteLength > LOG_SIGNAL_MAX_FRAME_BYTES) throw new LogSignalFrameError('SIGNAL_FRAME_INVALID')
   let value: CborValue
   try { value = assertCanonicalCbor(bytes, LIMITS) } catch { throw new LogSignalFrameError('SIGNAL_FRAME_INVALID') }
@@ -113,12 +125,28 @@ export function verifyLogSignalFrame(bytes: Uint8Array, logId: string): LogSigna
   else if (b.length === 5 && b[0] === 1n && typeof b[1] === 'string' && b[1].length > 0 && b[1].length <= GROUP_MAX && b[3] instanceof Uint8Array && b[4] instanceof Uint8Array) {
     decoded = { kind: 'sealed', group: b[1], epoch: safe(b[2]), nonce: b[3], ciphertext: b[4] }
   } else throw new LogSignalFrameError('SIGNAL_FRAME_INVALID')
-  let ok: boolean
-  try { ok = verifyMLDSA65Sync(author, encodeCanonicalCbor(f.slice(0, 11)), signature) } catch { ok = false }
-  if (!ok) throw new LogSignalFrameError('SIGNAL_SIGNATURE_INVALID')
   const authorHex = bytesToHex(author), sessionHex = bytesToHex(session)
-  return {
+  const frame: LogSignalFrame = {
     logId, author: authorHex, session: sessionHex, seq, issuedAtMs, expiresAtMs, topic: f[8], to: to === null ? null : bytesToHex(to),
     body: decoded, bytes: bytes.slice(), id: frameId(authorHex, sessionHex, seq),
   }
+  return { frame, signed: encodeCanonicalCbor(f.slice(0, 11)), signature, authorKey: author }
+}
+
+/** Check a decoded frame's signature: the frame, or `LogSignalFrameError('SIGNAL_SIGNATURE_INVALID')`. */
+export function checkLogSignalFrame(decoded: DecodedLogSignalFrame): LogSignalFrame {
+  perfCount(`signal.verify:${decoded.frame.topic}`)
+  let ok: boolean
+  try { ok = verifyMLDSA65Sync(decoded.authorKey, decoded.signed, decoded.signature) } catch { ok = false }
+  if (!ok) throw new LogSignalFrameError('SIGNAL_SIGNATURE_INVALID')
+  return decoded.frame
+}
+
+/**
+ * Decode a frame and verify its signature and log binding. Throws `LogSignalFrameError` for a
+ * malformed, foreign or forged frame. Freshness, replay and authorization are the receiver's
+ * (`LogSignals`), against its own clock and the log's authority.
+ */
+export function verifyLogSignalFrame(bytes: Uint8Array, logId: string): LogSignalFrame {
+  return checkLogSignalFrame(decodeLogSignalFrame(bytes, logId))
 }

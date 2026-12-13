@@ -1,0 +1,98 @@
+{
+  "node": "v22.22.1",
+  "openssl": "3.5.5",
+  "cpu": "13th Gen Intel(R) Core(TM) i7-1360P",
+  "loadavg": [
+    39.87,
+    41.01,
+    39.97
+  ],
+  "rounds": 7,
+  "minMs": 1500,
+  "rows": [
+    {
+      "name": "noble keygen (from seed)",
+      "medianUs": 8881,
+      "minUs": 7685,
+      "maxUs": 14547,
+      "opsPerSec": 113
+    },
+    {
+      "name": "noble signMLDSA65Sync (expanded key held)",
+      "medianUs": 62528,
+      "minUs": 39343,
+      "maxUs": 109951,
+      "opsPerSec": 16
+    },
+    {
+      "name": "noble ml_dsa65.verify (no cache)",
+      "medianUs": 28097,
+      "minUs": 8097,
+      "maxUs": 54574,
+      "opsPerSec": 36
+    },
+    {
+      "name": "cached verifier, warm key (verifyMLDSA65Cached)",
+      "medianUs": 3872,
+      "minUs": 2517,
+      "maxUs": 8221,
+      "opsPerSec": 258
+    },
+    {
+      "name": "cached verifier, cold key (cache cleared each call)",
+      "medianUs": 8554,
+      "minUs": 7228,
+      "maxUs": 17140,
+      "opsPerSec": 117
+    },
+    {
+      "name": "verifyMLDSA65Sync memo hit (sha256 of key+sig+msg)",
+      "medianUs": 59.22,
+      "minUs": 36.16,
+      "maxUs": 83.85,
+      "opsPerSec": 16885
+    },
+    {
+      "name": "SHA-256 of 512 B (node:crypto)",
+      "medianUs": 6.46,
+      "minUs": 4.34,
+      "maxUs": 16.75,
+      "opsPerSec": 154815
+    },
+    {
+      "name": "HMAC-SHA256 of 1 KiB (node:crypto)",
+      "medianUs": 9.67,
+      "minUs": 6.95,
+      "maxUs": 15.68,
+      "opsPerSec": 103457
+    },
+    {
+      "name": "AES-256-GCM seal 1 KiB (node:crypto)",
+      "medianUs": 34.96,
+      "minUs": 17.36,
+      "maxUs": 59.72,
+      "opsPerSec": 28605
+    },
+    {
+      "name": "noble ML-KEM-768 keygen",
+      "medianUs": 1576,
+      "minUs": 1391,
+      "maxUs": 3106,
+      "opsPerSec": 635
+    },
+    {
+      "name": "noble ML-KEM-768 encapsulate",
+      "medianUs": 1730,
+      "minUs": 1661,
+      "maxUs": 2224,
+      "opsPerSec": 578
+    },
+    {
+      "name": "noble ML-KEM-768 decapsulate",
+      "medianUs": 2779,
+      "minUs": 2074,
+      "maxUs": 7124,
+      "opsPerSec": 360
+    }
+  ]
+}

@@ -8,7 +8,7 @@
  * signers and refused (`late`) with `n - q + 1` vetoing ones; the quorums intersect, so no fact is
  * both, and every replica holding the same statements decides the same. Nothing here reads a clock.
  */
-import { bytesToHex, concatBytes, hexToBytes, sha256Sync, utf8 } from '@chronolog/canonical'
+import { bytesToHex, concatBytes, equalBytes, hexToBytes, sha256Sync, utf8 } from '@chronolog/canonical'
 import { signMLDSA65Sync, verifyMLDSA65Sync } from '@chronolog/crypto'
 import { encodeKernelCbor } from '@chronolog/kernel'
 
@@ -217,18 +217,27 @@ export class AnchorBook {
     return c
   }
 
-  /** Take a statement: verified, linked to its predecessor (held until it arrives), equivocation recorded. */
-  add(s: AnchorStatement): AnchorAddResult {
-    if (s.logId !== this.logId || s.domain !== this.domain || !verifyAnchorStatement(s)) return 'invalid'
-    const c = this.#chain(s.signer)
+  /**
+   * Take a statement: verified, linked to its predecessor (held until it arrives), equivocation
+   * recorded. A copy of a statement held (same body, same signature bytes) is 'known' without
+   * checking its signature again; anything that changes the book is verified first, unless
+   * `signatureChecked` (this device's own store, which holds only statements it verified).
+   */
+  add(s: AnchorStatement, signatureChecked = false): AnchorAddResult {
+    if (s === null || typeof s !== 'object' || s.logId !== this.logId || s.domain !== this.domain || anchorStatementProblem(s) !== null) return 'invalid'
     const hash = anchorStatementHash(s)
+    const known = this.#chains.get(s.signer)
+    const copy = known === undefined ? undefined : s.seq < known.statements.length ? known.statements[s.seq] : known.waiting.get(s.seq)
+    if (copy !== undefined && equalBytes(copy.signature, s.signature) && anchorStatementHash(copy) === hash) return 'known'
+    if (!signatureChecked && !verifyAnchorStatement(s)) return 'invalid'
+    const c = this.#chain(s.signer)
+    const held = c.waiting.get(s.seq)
     if (s.seq < c.statements.length) {
       if (c.hashes[s.seq] === hash) return 'known'
       this.#fork(c, s.seq, c.statements[s.seq]!, s)
       return 'equivocation'
     }
     if (s.seq > c.statements.length) {
-      const held = c.waiting.get(s.seq)
       if (held !== undefined) {
         if (anchorStatementHash(held) === hash) return 'known'
         this.#fork(c, s.seq, held, s)

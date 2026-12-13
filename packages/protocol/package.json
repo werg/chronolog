@@ -4,11 +4,14 @@
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
-    "./primitives": "./src/primitives.ts"
+    "./primitives": "./src/primitives.ts",
+    "./mldsa65.wasm": "./wasm/mldsa65.wasm"
   },
   "dependencies": {
     "@chronolog/canonical": "workspace:*",
-    "@noble/hashes": "1.8.0",
+    "@noble/hashes": "1.8.0"
+  },
+  "devDependencies": {
     "@noble/post-quantum": "0.7.1"
   }
 }

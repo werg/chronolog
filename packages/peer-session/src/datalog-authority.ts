@@ -2876,8 +2876,10 @@ export function applyAuthorityFact(
   current: ReferenceResult,
   fact: SignedFact,
   nowMs: number,
+  /** The caller verified the fact's signature when it took the fact (a replica folding the facts it holds again). */
+  signatureChecked = false,
 ): AuthorityApplyResult {
-  if (!verifySignedFact(fact)) return reject('AUTHORITY_INVALID_SIGNATURE', 'fact signature does not verify')
+  if (!signatureChecked && !verifySignedFact(fact)) return reject('AUTHORITY_INVALID_SIGNATURE', 'fact signature does not verify')
   if (fact.target.kind !== 'log' || fact.target.logId !== genesis.logId || fact.label !== 'public') {
     return reject('AUTHORITY_WRONG_TARGET', 'authority facts target exactly this log, in the public label')
   }

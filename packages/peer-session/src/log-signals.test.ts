@@ -1,3 +1,4 @@
+import { perfCounters } from '@chronolog/canonical'
 import { describe, expect, it, vi } from 'vitest'
 import { MemoryBytesStore } from '@chronolog/records'
 import { LogApplicationSession } from './log-application.js'
@@ -40,6 +41,35 @@ describe('signals on the mesh and the relay', () => {
     await a.signals.send('chat', 'genuine')
     await expect.poll(() => got, { timeout: 10_000 }).toEqual(['genuine'])
     expect(b.signals.diagnostics().delivered).toBe(1)
+    stop.abort()
+  }, 60_000)
+
+  it('a forged copy ahead of the genuine frame does not shadow it, and a replay is dropped before its signature is checked', async () => {
+    const page = await meshPage(2, { mesh: false })
+    const [a, b] = page.apps as [LogApplicationSession, LogApplicationSession]
+    // The relay sends each chat frame three times: a forged copy (same id, altered bytes), the genuine frame, the genuine frame again
+    page.gates[1]!.relay = signals => signals.flatMap(s => {
+      if (s.topic !== 'chat') return [s]
+      const f = (s.payload as { f: Uint8Array }).f.slice()
+      f[f.length - 100]! ^= 1
+      return [{ ...s, payload: { f } }, s, s]
+    })
+    const got: unknown[] = []
+    const stop = new AbortController()
+    void (async () => { for await (const s of b.signals.subscribe({ topics: ['chat'], signal: stop.signal })) got.push(s.payload) })()
+    await new Promise(resolve => setTimeout(resolve, 200))
+    const checks = () => perfCounters()['signal.verify:chat'] ?? 0
+    const before = checks()
+    await a.signals.send('chat', 'genuine')
+    // Wait for all three copies to be handled, then judge (an assertion, not a timeout, when they were handled wrongly)
+    const handled = () => { const d = b.signals.diagnostics(); return d.delivered + d.dropped.forged + d.dropped.duplicate }
+    for (const end = Date.now() + 10_000; handled() < 3 && Date.now() < end;) await new Promise(resolve => setTimeout(resolve, 20))
+    await new Promise(resolve => setTimeout(resolve, 50))
+    expect(got).toEqual(['genuine'])
+    expect(b.signals.diagnostics().dropped.duplicate).toBe(1)
+    expect(b.signals.diagnostics().dropped.forged).toBe(1)
+    // The service checked the frame it relayed once; b checked the forged copy and the genuine frame, not the replay
+    expect(checks() - before).toBe(3)
     stop.abort()
   }, 60_000)
 

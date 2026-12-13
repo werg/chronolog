@@ -340,9 +340,15 @@ export async function encryptFactForGroup(params: {
   return { ...unsigned, authorSignature: signMLDSA65Sync(params.authorSigningSeed, outer) }
 }
 
+/**
+ * Open an envelope with its group's epoch key and check the fact inside: its signature, label,
+ * author and target. `signatureChecked`: the envelope comes from this device's own store, which
+ * holds only envelopes whose inner fact it verified (the other checks still run).
+ */
 export async function decryptFactFromGroup(
   envelope: EncryptedFactEnvelope,
   groupKey: Uint8Array,
+  options: { readonly signatureChecked?: boolean } = {},
 ): Promise<SignedFact> {
   const decoded = decodeKernelCbor(envelope.ciphertext) as Record<string, unknown>
   const nonce = decoded['nonce']
@@ -361,7 +367,7 @@ export async function decryptFactFromGroup(
     aad,
   )
   const fact = decodeSignedFact(plaintext)
-  if (!verifySignedFact(fact)) {
+  if (options.signatureChecked !== true && !verifySignedFact(fact)) {
     throw new Error('DECRYPTED_FACT_INVALID_SIGNATURE')
   }
   if (fact.label !== envelope.label) {

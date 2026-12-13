@@ -9,11 +9,12 @@ describe('standalone signal package boundary', () => {
     })
     const inputs = Object.keys(result.metafile.inputs)
     expect(inputs).toContain('packages/signals/src/index.ts')
-    // Signature checks use the protocol's single strict ML-DSA-65 verifier (pure, no storage or session code).
+    // Signature checks use the protocol's single ML-DSA-65 implementation (the embedded wasm; no storage or session code).
     expect(inputs.filter(path => path.startsWith('packages/protocol/')).sort()).toEqual([
       'packages/protocol/src/bytes.ts',
       'packages/protocol/src/errors.ts',
-      'packages/protocol/src/mldsa65-verify.ts',
+      'packages/protocol/src/mldsa65-wasm.ts',
+      'packages/protocol/src/mldsa65.ts',
       'packages/protocol/src/primitives.ts',
       'packages/protocol/src/standard-constants.ts',
     ])

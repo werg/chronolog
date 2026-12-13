@@ -1,0 +1,13 @@
+{
+  "format": "chronolog-mldsa-wasm/v1",
+  "implementation": "RustCrypto ml-dsa 0.1.2 (FIPS 204 ML-DSA-65)",
+  "toolchain": "1.94.1",
+  "target": "wasm32-unknown-unknown",
+  "sources": [
+    "rust/mldsa-wasm/Cargo.lock",
+    "rust/mldsa-wasm/Cargo.toml",
+    "rust/mldsa-wasm/src/lib.rs"
+  ],
+  "sourceSha256": "6679f8a71629ac178f0ed3fc4900f0549d61a159756decd68ff718cc916e2bd1",
+  "wasmSha256": "2fdd593e0d74891ab09cbbd759dd752e5314a41350197fbc63999a702468bea2"
+}

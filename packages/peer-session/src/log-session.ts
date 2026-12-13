@@ -1,8 +1,8 @@
 import { PULL_PAGE_ENTRIES } from './log-session-wire-limits.js'
 import type { ForeignImportCut } from './log-session-types.js'
 import { AUTHORITY_SPEC, authorityGenesisOf, settlementOf } from './log-session-genesis.js'
-import { compareAuthored, entryFactId, validLogEntry } from './log-entries.js'
-import { AnchorBook, anchorStatementHash, verifyAnchorStatement, decideDomain, DEFAULT_SETTLEMENT, MAX_ANCHOR_COVERS, signAnchorStatement, type AnchorStatement, type DomainDecisions, type HeldFact, type ResolvedSettlement } from './log-anchors.js'
+import { compareAuthored, entryFactId, logEntrySignatureHolds, wellFormedLogEntry } from './log-entries.js'
+import { AnchorBook, anchorStatementHash, anchorStatementProblem, verifyAnchorStatement, type AnchorAddResult, decideDomain, DEFAULT_SETTLEMENT, MAX_ANCHOR_COVERS, signAnchorStatement, type AnchorStatement, type DomainDecisions, type HeldFact, type ResolvedSettlement } from './log-anchors.js'
 import type { DomainFinality, FactStatus, LogCheckpoint, StoredLogEntry } from './log-session-types.js'
 import type { LogCheckpointBase } from './log-session-store.js'
 import { bytesToHex, sha256Sync } from '@chronolog/canonical'
@@ -1450,7 +1450,8 @@ export class LogSession {
     if (!applied.ok) return { ok: false, code: applied.code, reason: applied.reason }
     const factId = computeFactId(fact)
     const entry: StoredLogEntry = { domain: AUTHORITY_DOMAIN, label: 'public', factId, authorTime: t, publicFact: fact }
-    await this.#ingestEntriesNow(AUTHORITY_DOMAIN, [entry], [])
+    // applyAuthorityFact checked its signature
+    await this.#ingestEntriesNow(AUTHORITY_DOMAIN, [entry], [], true)
     await this.#refold([AUTHORITY_DOMAIN])
     this.#emitPeerFacts({ domain: AUTHORITY_DOMAIN, factIds: [factId], source: 'author' })
     return { ok: true, entry, epochWakeups: 0, authorityRoot: '', factId }
@@ -2166,24 +2167,36 @@ export class LogSession {
     return t > this.#now() + skew
   }
 
-  /** Take entries the service (or the store) gave, each checked as from any peer. */
+  /**
+   * Take entries the service gave, each checked as from any peer, or entries of this device's own
+   * store (`source` 'store'). The store holds only what this device (or a sibling session over the
+   * same store) verified before writing it, so its entries are checked for shape and for their body
+   * hashing to their id, not for signatures again: whoever can write the store can already replace
+   * the keys, cursors and facts in it, so a second signature check there protects nothing.
+   */
   async #ingestEntries(domain: string, entries: readonly StoredLogEntry[], source: 'service' | 'store' = 'service'): Promise<{ added: number; locked: boolean }> {
     const ingested: string[] = []
     try {
-      return await this.#ingestEntriesNow(domain, entries, ingested)
+      return await this.#ingestEntriesNow(domain, entries, ingested, source === 'store')
     } finally {
       this.#emitPeerFacts({ domain, factIds: ingested, source })
     }
   }
 
-  async #ingestEntriesNow(domain: string, entries: readonly StoredLogEntry[], ingested: string[]): Promise<{ added: number; locked: boolean }> {
+  /**
+   * `signaturesChecked`: the caller verified the entries' signatures (a peer's facts, this device's
+   * own authority fact) or they come from this device's store. Otherwise an entry's signature is
+   * checked unless this device already holds the entry's id as a verified fact (the id hashes the
+   * signed fact, signature included, so it is that same fact).
+   */
+  async #ingestEntriesNow(domain: string, entries: readonly StoredLogEntry[], ingested: string[], signaturesChecked = false): Promise<{ added: number; locked: boolean }> {
     const genesis = await this.#logGenesis()
     const spec = this.#specOf(domain)
     if (!spec) throw new Error('LOG_DOMAIN_UNKNOWN')
     let added = 0
     const authorityFacts: SignedFact[] = []
     for (const e of entries) {
-      if (!validLogEntry(genesis, spec, e)) throw new Error('LOG_ENTRY_INVALID')
+      if (!wellFormedLogEntry(genesis, spec, e) || (!signaturesChecked && !this.#holdsVerified(domain, e) && !logEntrySignatureHolds(e))) throw new Error('LOG_ENTRY_INVALID')
       if (e.publicFact === undefined && e.encryptedEnvelope === undefined) {
         // A body the service dropped: withdrawn, or behind a checkpoint this device has not started from
         const base = this.#checkpointBases.get(domain)
@@ -2201,7 +2214,7 @@ export class LogSession {
       }
       const base = this.#checkpointBases.get(domain)
       if (base && e.authorTime <= base.throughMs) continue
-      const { state: result, factId: innerId } = await this.#ingestStoredEntry(domain, e)
+      const { state: result, factId: innerId } = await this.#ingestStoredEntry(domain, e, signaturesChecked)
       if (result !== 'invalid' && result !== 'locked' && result !== 'withdrawn' && result !== 'future') ingested.push(innerId)
       if (result === 'locked') {
         this.#locked.set(domain, { group: e.label, epoch: e.encryptedEnvelope!.epoch })
@@ -2223,6 +2236,13 @@ export class LogSession {
       if (added) { this.#onBindings?.(); await this.#applyNewBindings() }
     }
     return { added, locked: false }
+  }
+
+  /** Whether this device holds a public entry's fact as verified already (its id hashes the fact with its signature). */
+  #holdsVerified(domain: string, e: StoredLogEntry): boolean {
+    if (e.publicFact === undefined) return false
+    if (domain === AUTHORITY_DOMAIN) return this.#authorityView?.has(e.factId) === true
+    return this.#knownFacts.get(domain)?.has(e.factId) === true
   }
 
   #holdFuture(domain: string, e: StoredLogEntry): void {
@@ -2282,6 +2302,7 @@ export class LogSession {
   async #ingestStoredEntry(
     domain: string,
     entry: StoredLogEntry,
+    signaturesChecked = false,
   ): Promise<{ readonly state: 'new' | 'known' | 'locked' | 'invalid' | 'withdrawn' | 'future'; readonly factId: string }> {
     const known = this.#knownFacts.get(domain)!
     let fact: SignedFact | null = null
@@ -2304,8 +2325,9 @@ export class LogSession {
       // No key for it yet: the caller keeps its place and reads it again once a key arrives
       if (key === null) return { state: 'locked', factId: entry.factId }
       try {
-        fact = await decryptFactFromGroup(env, key)
-        if (fact.label !== env.label || (env.authorTime !== null && fact.authorTime !== env.authorTime) || !verifySignedFact(fact)) throw new Error('LOG_INNER_FACT_INVALID')
+        // Checks the inner fact's signature (unless it comes from this device's store)
+        fact = await decryptFactFromGroup(env, key, { signatureChecked: signaturesChecked })
+        if (fact.label !== env.label || (env.authorTime !== null && fact.authorTime !== env.authorTime)) throw new Error('LOG_INNER_FACT_INVALID')
       } catch (err) {
         // Holding the epoch key and still failing means the entry itself is bad (junk ciphertext, a
         // forged inner fact): skip it, so one writer cannot stop every reader at this position
@@ -2527,28 +2549,41 @@ export class LogSession {
     return (this.#anchors.get(domain)?.statements() ?? []).filter(s => wanted.has(anchorStatementHash(s)))
   }
 
-  /** Take a peer's statements for `domain`: `accepted` are the hashes now held, `rejected` counts invalid ones. */
+  /**
+   * Take a peer's statements for `domain`: `accepted` are the hashes now held, `rejected` counts
+   * malformed and forged ones. A copy of a statement held is not checked again (`AnchorBook.add`).
+   */
   async ingestPeerAnchors(domain: string, statements: readonly AnchorStatement[]): Promise<{ readonly accepted: string[]; readonly rejected: number }> {
     const accepted: string[] = []
     let rejected = 0
     const ok: AnchorStatement[] = []
     for (const s of statements) {
-      if (s === null || typeof s !== 'object' || s.domain !== domain || s.logId !== this.logId || !verifyAnchorStatement(s)) { rejected++; continue }
+      if (s === null || typeof s !== 'object' || s.domain !== domain || s.logId !== this.logId || anchorStatementProblem(s) !== null) { rejected++; continue }
       ok.push(s)
-      accepted.push(anchorStatementHash(s))
     }
-    if (ok.length > 0 && await this.ingestAnchors(ok) > 0) this.#linkNewsAt = Date.now()
+    if (ok.length === 0) return { accepted, rejected }
+    const changed = this.#takeAnchors(ok, false, (s, result) => {
+      // A statement not taken for its signature (the check just made is remembered) is the peer's forgery
+      if ((result === 'invalid' || result === 'future') && !verifyAnchorStatement(s)) rejected++
+      else accepted.push(anchorStatementHash(s))
+    })
+    await this.#refold(changed)
+    if (changed.size > 0) this.#linkNewsAt = Date.now()
     return { accepted, rejected }
   }
 
-  /** Take statements into their books (no fold); returns the domains that took any. */
-  #takeAnchors(statements: readonly AnchorStatement[]): Set<string> {
+  /**
+   * Take statements into their books (no fold); returns the domains that took any.
+   * `signatureChecked`: they come from this device's own store, which holds only statements it verified.
+   */
+  #takeAnchors(statements: readonly AnchorStatement[], signatureChecked = false, report?: (s: AnchorStatement, result: AnchorAddResult | 'future') => void): Set<string> {
     const changed = new Set<string>()
     for (const s of statements) {
       if (s === null || typeof s !== 'object' || s.logId !== this.logId || this.#specOf(s.domain) === undefined) continue
       // A statement dated past this device's clock is taken once it is due
-      if (this.#isFuture(s.domain, s.atMs)) { this.#futureAnchors.push(s); continue }
-      const result = this.#anchorBook(s.domain).add(s)
+      if (this.#isFuture(s.domain, s.atMs)) { this.#futureAnchors.push(s); report?.(s, 'future'); continue }
+      const result = this.#anchorBook(s.domain).add(s, signatureChecked)
+      report?.(s, result)
       if (result === 'added' || result === 'equivocation') {
         changed.add(s.domain)
         this.#store?.putAnchor(s)
@@ -2949,7 +2984,9 @@ export class LogSession {
   /**
    * Take public facts a peer sent (the authority domain's included): each must carry its author's
    * valid signature and target this log under the domain's label. They fold provisionally until
-   * the domain's signers decide them.
+   * the domain's signers decide them. A fact this device already holds (its id hashes the fact with
+   * its signature) is accepted as held without checking its signature again; several neighbours
+   * pass on each new fact.
    */
   async ingestPeerFacts(domain: string, facts: readonly SignedFact[]): Promise<PeerIngestResult> {
     const spec = this.peerDomain(domain)
@@ -2959,27 +2996,32 @@ export class LogSession {
     const added: string[] = []
     let rejected = 0
     const entries: StoredLogEntry[] = []
+    const known = this.#knownFacts.get(domain)
     for (const f of facts) {
       let id: string
       try {
-        if (spec.label !== 'public' || f.label !== spec.label || !targetMatchesLog(f.target, genesis) || !verifySignedFact(f)) { rejected += 1; continue }
+        if (spec.label !== 'public' || f.label !== spec.label || !targetMatchesLog(f.target, genesis)) { rejected += 1; continue }
         id = computeFactId(f)
+        const held = domain === AUTHORITY_DOMAIN ? this.#authorityView?.has(id) === true : known!.has(id)
+        if (held) { accepted.push(id); continue }
+        if (!verifySignedFact(f)) { rejected += 1; continue }
       } catch { rejected += 1; continue }
       accepted.push(id)
       if (domain === AUTHORITY_DOMAIN) {
-        if (this.#authorityView?.has(id) !== true) { entries.push({ domain, label: 'public', factId: id, authorTime: f.authorTime ?? 0, publicFact: f }); added.push(id) }
+        entries.push({ domain, label: 'public', factId: id, authorTime: f.authorTime ?? 0, publicFact: f })
+        added.push(id)
         continue
       }
-      const known = this.#knownFacts.get(domain)!
-      if (known.has(id) || this.#refusedWrites.has(id)) continue
+      if (this.#refusedWrites.has(id)) continue
       if (this.#isFuture(domain, f.authorTime ?? 0)) { this.#holdFuture(domain, { domain, label: spec.label, factId: id, authorTime: f.authorTime ?? 0, publicFact: f }); continue }
-      known.set(id, f)
+      known!.set(id, f)
       this.#ingestClaims(f, f.authorTime ?? 0)
       this.#store?.putFact(domain, id, f)
       added.push(id)
     }
     if (domain === AUTHORITY_DOMAIN && entries.length > 0) {
-      await this.#ingestEntriesNow(domain, entries, [])
+      // Their signatures were checked above
+      await this.#ingestEntriesNow(domain, entries, [], true)
       await this.#refold([AUTHORITY_DOMAIN])
       this.#emitPeerFacts({ domain, factIds: added, source: 'peer' })
     } else if (added.length > 0) {
@@ -2992,7 +3034,8 @@ export class LogSession {
   /**
    * Take envelopes of a private domain a peer sent: each is opened with the group's epoch key (an
    * envelope of an epoch this device holds no key for is skipped), and the inner fact must carry
-   * its author's signature and target this log under the domain's label.
+   * its author's signature and target this log under the domain's label. An envelope whose outer
+   * header names a fact this device holds, with an envelope for it, is accepted as held unopened.
    */
   async ingestPeerEnvelopes(domain: string, envelopes: readonly EncryptedFactEnvelope[]): Promise<PeerIngestResult> {
     const spec = this.peerDomain(domain)
@@ -3005,11 +3048,15 @@ export class LogSession {
     for (const env of envelopes) {
       let fact: SignedFact
       try {
-        if (spec.label === 'public' || env.label !== spec.label || !targetMatchesLog(env.target, genesis) || !verifyEnvelopeOuter(env, () => true).ok) { rejected += 1; continue }
+        if (spec.label === 'public' || env.label !== spec.label || !targetMatchesLog(env.target, genesis)) { rejected += 1; continue }
+        const named = env.outerNoticeHeader?.factHash
+        if (named !== undefined && known.has(named) && (this.#peerEnvelopes.get(domain)?.has(named) === true || this.#receivedEnvelopes.get(domain)?.has(named) === true)) { accepted.push(named); continue }
+        if (!verifyEnvelopeOuter(env, () => true).ok) { rejected += 1; continue }
         const key = await this.#obtainGroupKey(env.label, env.epoch)
         if (key === null) continue
+        // Checks the inner fact's signature
         fact = await decryptFactFromGroup(env, key)
-        if (fact.label !== spec.label || !targetMatchesLog(fact.target, genesis) || (env.authorTime !== null && fact.authorTime !== env.authorTime) || !verifySignedFact(fact)) { rejected += 1; continue }
+        if (fact.label !== spec.label || !targetMatchesLog(fact.target, genesis) || (env.authorTime !== null && fact.authorTime !== env.authorTime)) { rejected += 1; continue }
       } catch { rejected += 1; continue }
       const id = computeFactId(fact)
       accepted.push(id)
@@ -3477,7 +3524,8 @@ export class LogSession {
     return this.#persistenceAccessView = {
       checkpointBases: this.#checkpointBases, serviceCursors: this.#serviceCursors, anchorCursors: this.#anchorCursors,
       ingestEntries: (domain, entries, source) => this.#ingestEntries(domain, entries, source),
-      takeAnchors: statements => this.#takeAnchors(statements),
+      // The store holds only statements this device verified (`restore`)
+      takeStoredAnchors: statements => this.#takeAnchors(statements, true),
       store: this.#store,
       logId: this.logId,
       get genesis() { return session.#genesis },

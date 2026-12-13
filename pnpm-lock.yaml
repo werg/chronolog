@@ -284,6 +284,7 @@ importers:
       '@noble/hashes':
         specifier: 1.8.0
         version: 1.8.0
+    devDependencies:
       '@noble/post-quantum':
         specifier: 0.7.1
         version: 0.7.1

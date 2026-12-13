@@ -2,8 +2,8 @@
   {
     "id": "peers-entry-unchecked",
     "source": "packages/peer-session/src/log-session.ts",
-    "find": "if (spec.label !== 'public' || f.label !== spec.label || !targetMatchesLog(f.target, genesis) || !verifySignedFact(f)) { rejected += 1; continue }",
-    "replace": "if (spec.label !== 'public' || f.label !== spec.label || !targetMatchesLog(f.target, genesis)) { rejected += 1; continue }",
+    "find": "        if (!verifySignedFact(f)) { rejected += 1; continue }",
+    "replace": "        if (f === null) { rejected += 1; continue }",
     "suite": "packages/peer-session/src/log-peer-facts.test.ts",
     "test": "rejects a forged fact and a forged anchor statement from a peer, and reports the violation"
   },
@@ -144,11 +144,83 @@
     "test": "presence: a member republishes a burst of opening links as one frame, and no member forwards a frame to a neighbour linked to its author"
   },
   {
-    "id": "peers-presence-overpruned",
+    "id": "peers-signal-forged-remembered",
     "source": "packages/peer-session/src/log-signals.ts",
-    "find": "(this.presence.get(peer)?.links ?? []).some(d => covered.has(d))",
-    "replace": "(this.presence.get(peer)?.links ?? []).length > 0",
+    "find": "    } catch {\n      this.#diag.dropped.forged += 1\n      return false\n    }\n    if (!this.#remember(frame))",
+    "replace": "    } catch {\n      this.#remember(unchecked)\n      this.#diag.dropped.forged += 1\n      return false\n    }\n    if (!this.#remember(frame))",
     "suite": "packages/peer-session/src/log-signals.test.ts",
-    "test": "presence reaches every member over the links of a partial mesh, though forwarders skip neighbours linked to the author"
+    "test": "a forged copy ahead of the genuine frame does not shadow it, and a replay is dropped before its signature is checked"
+  },
+  {
+    "id": "peers-signal-replay-checked",
+    "source": "packages/peer-session/src/log-signals.ts",
+    "find": "    if (this.#seen.has(unchecked.id)) { this.#diag.dropped.duplicate += 1; return false }\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-signals.test.ts",
+    "test": "a forged copy ahead of the genuine frame does not shadow it, and a replay is dropped before its signature is checked"
+  },
+  {
+    "id": "peers-anchor-copy-signature-ignored",
+    "source": "packages/peer-session/src/log-anchors.ts",
+    "find": "if (copy !== undefined && equalBytes(copy.signature, s.signature) && anchorStatementHash(copy) === hash) return 'known'",
+    "replace": "if (copy !== undefined && anchorStatementHash(copy) === hash) return 'known'",
+    "suite": "packages/peer-session/src/log-anchors.test.ts",
+    "test": "a copy of a held statement is known without a signature check; a copy with other signature bytes, or a stranger's forgery, changes nothing"
+  },
+  {
+    "id": "peers-anchor-chain-before-check",
+    "source": "packages/peer-session/src/log-anchors.ts",
+    "find": "const known = this.#chains.get(s.signer)",
+    "replace": "const known = this.#chain(s.signer)",
+    "suite": "packages/peer-session/src/log-anchors.test.ts",
+    "test": "a copy of a held statement is known without a signature check; a copy with other signature bytes, or a stranger's forgery, changes nothing"
+  },
+  {
+    "id": "peers-anchor-peer-trusted-as-store",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "const changed = this.#takeAnchors(ok, false, (s, result) => {",
+    "replace": "const changed = this.#takeAnchors(ok, true, (s, result) => {",
+    "suite": "packages/peer-session/src/log-peer-facts.test.ts",
+    "test": "rejects a forged fact and a forged anchor statement from a peer, and reports the violation"
+  },
+  {
+    "id": "peers-store-fact-unbound",
+    "source": "packages/peer-session/src/log-session-persistence.ts",
+    "find": "  try { return computeFactId(fact) === id } catch { return false }",
+    "replace": "  try { return computeFactId(fact) !== '' || id === '' } catch { return false }",
+    "suite": "packages/peer-session/src/log-session-robustness.test.ts",
+    "test": "reopens from its own store without checking a signature again, and drops a stored fact not bound to its key"
+  },
+  {
+    "id": "peers-store-signatures-checked-again",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "return await this.#ingestEntriesNow(domain, entries, ingested, source === 'store')",
+    "replace": "return await this.#ingestEntriesNow(domain, entries, ingested, false)",
+    "suite": "packages/peer-session/src/log-session-robustness.test.ts",
+    "test": "reopens from its own store without checking a signature again, and drops a stored fact not bound to its key"
+  },
+  {
+    "id": "peers-service-fold-checks-again",
+    "source": "packages/peer-session/src/log-service-runtime.ts",
+    "find": "return evaluateLogAuthority(log.genesis, await this.#authorityFacts(log.genesis.logId), time, true)",
+    "replace": "return evaluateLogAuthority(log.genesis, await this.#authorityFacts(log.genesis.logId), time, false)",
+    "suite": "packages/peer-session/src/log-service.test.ts",
+    "test": "checks an authority fact's signature once, when it arrives, not again on each later fold"
+  },
+  {
+    "id": "peers-service-submit-fold-checks-again",
+    "source": "packages/peer-session/src/log-service-runtime.ts",
+    "find": "const state = evaluateLogAuthority(log.genesis, facts, undefined, true)",
+    "replace": "const state = evaluateLogAuthority(log.genesis, facts, undefined, false)",
+    "suite": "packages/peer-session/src/log-service.test.ts",
+    "test": "checks an authority fact's signature once, when it arrives, not again on each later fold"
+  },
+  {
+    "id": "peers-service-stored-authority-unbound",
+    "source": "packages/peer-session/src/log-service-runtime.ts",
+    "find": "return entry.publicFact !== undefined && computeFactId(entry.publicFact) === entry.factId ? [entry.publicFact] : []",
+    "replace": "return entry.publicFact !== undefined ? [entry.publicFact] : []",
+    "suite": "packages/peer-session/src/log-service.test.ts",
+    "test": "folds a stored authority fact only under the id it is stored at: a corrupted record admits no one"
   }
 ]

@@ -893,15 +893,21 @@ export class LogService {
     return key === null ? null : this.#get<StoredLogEntry>(key)
   }
 
-  /** A log's authority facts as stored (any order). */
+  /**
+   * A log's authority facts as stored (any order). Each was verified once, when it was admitted
+   * (`#submitAuthorityFact`, `restoreRecords`): folds take them on the store's word, bound to the
+   * id they are stored under (a record whose fact does not hash to its id is left out).
+   */
   async #authorityFacts(logId: string): Promise<SignedFact[]> {
-    return (await this.#scan(EntryKeys.entries(logId, AUTHORITY_DOMAIN)))
-      .flatMap(e => decodeRecord<StoredLogEntry>(e.value).publicFact ?? [])
+    return (await this.#scan(EntryKeys.entries(logId, AUTHORITY_DOMAIN))).flatMap(e => {
+      const entry = decodeRecord<StoredLogEntry>(e.value)
+      return entry.publicFact !== undefined && computeFactId(entry.publicFact) === entry.factId ? [entry.publicFact] : []
+    })
   }
 
   /** The authored-order fold of a log's authority facts (`evaluateLogAuthority`), at `time` if given. */
   async #authorityAt(log: Pick<HostLogState, 'genesis'>, time?: number) {
-    return evaluateLogAuthority(log.genesis, await this.#authorityFacts(log.genesis.logId), time)
+    return evaluateLogAuthority(log.genesis, await this.#authorityFacts(log.genesis.logId), time, true)
   }
 
   /** The fold behind `log.authority`, rebuilt after an authority fact arrives. */
@@ -1015,8 +1021,9 @@ export class LogService {
     const res = applyAuthorityFact(genesis, prior, evaluateAuthority(genesis, prior, authorTime), fact, authorTime)
     if (!res.ok) return res
     const before = log.authority
+    // The held facts were checked when admitted, and this one just now
     const facts = [...(await this.#authorityFacts(logId)), fact]
-    const state = evaluateLogAuthority(log.genesis, facts)
+    const state = evaluateLogAuthority(log.genesis, facts, undefined, true)
     const checked = await this.#checkLockboxes(log, state.registers, options?.lockboxes ?? [])
     if (!checked.ok) return { ok: false, code: 'LOCKBOX_REJECTED', reason: checked.reason }
     const entry = await this.#storeEntry(logId, { domain: AUTHORITY_DOMAIN, label: 'public', factId, authorTime, publicFact: fact }, skew)
