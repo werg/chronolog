@@ -127,6 +127,7 @@ const MAX_PURE_MEMO = 256
 const ERRNO_SUCCESS = 0
 const ERRNO_ACCES = 2
 const ERRNO_BADF = 8
+const ERRNO_DEADLK = 16
 const ERRNO_EXIST = 20
 const ERRNO_FBIG = 22
 const ERRNO_INVAL = 28
@@ -1055,13 +1056,13 @@ function runSingleWasmInstance(
       file.data.set(bytes, offset)
       return shared.vfs.writeFile(file.path, file.data)
     },
-    spawn(name, args, inherited) {
+    spawn(name, args, inherited, options) {
       if (depth >= MAX_SPAWN_DEPTH || shared.spawnCount >= MAX_SPAWN_COUNT) return 6
       if (!Object.hasOwn(shared.packages, name)) return ERRNO_NOENT
       const child = shared.resolveProgram(shared.packages[name]!, name)
       shared.spawnCount++
       const result = runSingleWasmInstance(shared, child.mod, {
-        args, env: { ...child.defaults, ...invocation.env }, cwd: invocation.cwd,
+        args, env: { ...child.defaults, ...(options.env ?? invocation.env) }, cwd: options.cwd ?? invocation.cwd,
         stdin: new Uint8Array(0), inherited, output,
       }, depth + 1)
       syncFuelToWasm()
@@ -1146,6 +1147,7 @@ function runSingleWasmInstance(
     },
     fd_fdstat_get: (fd: number, outPtr: number) => {
       chargeHost()
+      if (table.handles.has(fd)) return ext.fdstat(fd, outPtr)
       const entry = fds.get(fd)
       if (entry === undefined) return ERRNO_BADF
       const view = dv()
@@ -1181,6 +1183,7 @@ function runSingleWasmInstance(
     },
     fd_filestat_get: (fd: number, outPtr: number) => {
       chargeHost()
+      if (table.handles.has(fd)) return ext.filestat(fd, outPtr)
       const entry = fds.get(fd)
       if (entry === undefined) return ERRNO_BADF
       if (entry.kind === 'file') {
@@ -1447,7 +1450,20 @@ function runSingleWasmInstance(
     path_link: () => ERRNO_NOSYS,
     path_filestat_set_times: () => ERRNO_SUCCESS,
     fd_filestat_set_times: () => ERRNO_SUCCESS,
-    poll_oneoff: () => ERRNO_NOSYS,
+    // A run-to-completion process can observe no later event. When nothing is ready the earliest
+    // timeout elapses at once; with no timeout the wait could never end (EDEADLK).
+    poll_oneoff: (inPtr: number, outPtr: number, count: number, neventsPtr: number) => {
+      const ready = (fd: number) => {
+        const entry = fds.get(fd)
+        if (entry === undefined) return ERRNO_BADF
+        return { nbytes: entry.kind === 'stdin' || entry.kind === 'file' ? Math.max(0, fdSize(entry) - entry.offset) : 0 }
+      }
+      const now = (clock: number) => clock === 0 ? BigInt(shared.timeMs) * 1_000_000n : BigInt(shared.fuel.used) * 1_000n
+      const first = ext.poll(inPtr, outPtr, count, neventsPtr, ready, now)
+      if (first.block === undefined) return first.rc
+      if (first.block === null) return ERRNO_DEADLK
+      return ext.poll(inPtr, outPtr, count, neventsPtr, ready, now, first.block).rc
+    },
     sched_yield: () => ERRNO_SUCCESS,
     sock_accept: () => ERRNO_NOSYS,
     sock_recv: () => ERRNO_NOSYS,

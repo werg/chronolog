@@ -1,13 +1,19 @@
 import { base64ToBytes, bytesToBase64, decodeUtf8 } from '@chronolog/canonical'
+import { readTtyRecord, TTY_RECORD_BYTES, writeTtyRecord, type Termios } from './wasi-tty.js'
 
 // WASI preview1 errno values. All operations are synchronous and non-blocking.
 const ACCES = 2, ADDRINUSE = 3, AGAIN = 6, BADF = 8, CHILD = 12, CONNREFUSED = 14
 const FAULT = 21, INVAL = 28, ISCONN = 30, MFILE = 33, MSGSIZE = 35, NOENT = 44
-const NOMEM = 48, NOTCONN = 53, NOTSOCK = 57, PIPE = 64
-const MAX_FDS = 1024, MAX_ENDPOINTS = 128, CAPACITY = 65536, MAX_DATAGRAMS = 256
+const NOMEM = 48, NOTCONN = 53, NOTSOCK = 57, NOTTY = 59, PIPE = 64
+// Children run to completion inside posix_spawn, so a pipe holds a child's whole output.
+const MAX_FDS = 1024, MAX_ENDPOINTS = 128, CAPACITY = 65536, PIPE_CAPACITY = 4 * 1024 * 1024, MAX_DATAGRAMS = 256
 const PAGE = 4096, MAX_MAPPINGS = 128, MAX_MAPPING_BYTES = 16 * 1024 * 1024
 const POLLIN = 1, POLLOUT = 4, POLLERR = 8, POLLHUP = 16, POLLNVAL = 32
 const STREAM = 1, DGRAM = 2
+const FILETYPE_UNKNOWN = 0, FILETYPE_SOCKET_DGRAM = 5, FILETYPE_SOCKET_STREAM = 6
+const RIGHTS_FD_READ = 2n, RIGHTS_FD_WRITE = 64n, RIGHTS_POLL = 1n << 27n
+const FDFLAGS_NONBLOCK = 4
+const MAX_ENV_BYTES = 65536, MAX_CWD_BYTES = 4096
 
 interface FileDescription {
   readonly kind: string
@@ -53,7 +59,8 @@ export interface StoredWasiExt {
 class LocalNetwork {
   readonly endpoints = new Map<number, Endpoint>()
   nextId = 1
-  nextPid = 1
+  // PID 1 is the process that owns the namespace; spawned children start at 2.
+  nextPid = 2
 
   create(kind: Endpoint['kind'], domain = 0, type = STREAM): Endpoint {
     const ep: Endpoint = { kind, domain, type, id: this.nextId++, refs: 1, pending: [], packets: [],
@@ -73,7 +80,7 @@ class LocalNetwork {
 /** An inherited table copies the slots, not the underlying open file descriptions or endpoints. */
 export class ExtDescriptors<F extends FileDescription> {
   readonly handles = new Map<number, number>()
-  constructor(readonly files: Map<number, F>, readonly net = new LocalNetwork()) {}
+  constructor(readonly files: Map<number, F>, readonly net = new LocalNetwork(), readonly pid = 1, readonly ppid = 0) {}
 
   free(start = 4): number {
     for (let fd = start; fd < MAX_FDS; fd++) if (!this.files.has(fd) && !this.handles.has(fd)) return fd
@@ -106,8 +113,8 @@ export class ExtDescriptors<F extends FileDescription> {
     return 0
   }
 
-  inherit(): ExtDescriptors<F> {
-    const child = new ExtDescriptors(new Map(this.files), this.net)
+  inherit(pid = 0): ExtDescriptors<F> {
+    const child = new ExtDescriptors(new Map(this.files), this.net, pid, this.pid)
     for (const [fd, id] of this.handles) {
       this.net.endpoints.get(id)!.refs++
       child.handles.set(fd, id)
@@ -116,26 +123,61 @@ export class ExtDescriptors<F extends FileDescription> {
   }
 }
 
+/** Launch options a spawn's file actions may set: replaced environment and working directory. */
+export interface ExtSpawnOptions {
+  readonly env?: Readonly<Record<string, string>>
+  readonly cwd?: string
+}
+
+/** The terminal behind one open description: the host owns its size, mode and pending input. */
+export interface ExtTerminal {
+  readonly cols: number
+  readonly rows: number
+  readonly termios: Termios
+  /** Store a mode set by the guest. `flush` discards unread input (TCSAFLUSH). */
+  set(termios: Termios, flush: boolean): void
+}
+
 interface ExtHost<F extends FileDescription> {
   readonly memory: () => Uint8Array
   readonly charge: (bytes?: number) => void
-  readonly spawn: (name: string, args: string[], child: ExtDescriptors<F>) => { exitCode: number } | number
+  readonly spawn: (name: string, args: string[], child: ExtDescriptors<F>, options: ExtSpawnOptions) => { exitCode: number } | number
   readonly write: (file: F, offset: number, bytes: Uint8Array) => number
   readonly flush?: (file: F) => void
+  /** The terminal an open description refers to, if any. Without it every descriptor answers ENOTTY. */
+  readonly terminal?: (file: F) => ExtTerminal | undefined
+  /** Remove and return the oldest pending catchable signal, or 0. */
+  readonly nextSignal?: () => number
 }
 
+const capacity = (ep: Endpoint): number => ep.kind === 'socket' ? CAPACITY : PIPE_CAPACITY
+
 function ringCopy(ep: Endpoint, bytes: Uint8Array, write: boolean): void {
-  const pos = (ep.start + (write ? ep.used : 0)) % CAPACITY
-  const first = Math.min(bytes.length, CAPACITY - pos)
+  if (!bytes.length) return
+  if (write && ep.used + bytes.length > ep.buffer.length) {
+    // Sockets keep one fixed ring. Pipes grow, linearizing the queued bytes, up to their capacity.
+    const size = ep.kind === 'socket' ? CAPACITY
+      : Math.min(PIPE_CAPACITY, Math.max(4096, 2 ** Math.ceil(Math.log2(ep.used + bytes.length))))
+    const next = new Uint8Array(size)
+    if (ep.used) {
+      const head = Math.min(ep.used, ep.buffer.length - ep.start)
+      next.set(ep.buffer.subarray(ep.start, ep.start + head))
+      next.set(ep.buffer.subarray(0, ep.used - head), head)
+    }
+    ep.buffer = next
+    ep.start = 0
+  }
+  const size = ep.buffer.length
+  const pos = (ep.start + (write ? ep.used : 0)) % size
+  const first = Math.min(bytes.length, size - pos)
   if (write) {
-    if (!ep.buffer.length) ep.buffer = new Uint8Array(CAPACITY)
     ep.buffer.set(bytes.subarray(0, first), pos)
     ep.buffer.set(bytes.subarray(first), 0)
     ep.used += bytes.length
   } else {
     bytes.set(ep.buffer.subarray(pos, pos + first))
     bytes.set(ep.buffer.subarray(0, bytes.length - first), first)
-    ep.start = (pos + bytes.length) % CAPACITY
+    ep.start = (pos + bytes.length) % size
     ep.used -= bytes.length
   }
 }
@@ -166,10 +208,10 @@ export class WasiExt<F extends FileDescription> {
     if (state.endpoints.length > MAX_ENDPOINTS || state.handles.length > MAX_FDS || state.mappings.length > MAX_MAPPINGS ||
         state.children.length > 128) throw new Error('WASI_EXT_CHECKPOINT_LIMIT')
     this.net.nextId = state.nextId
-    this.net.nextPid = state.nextPid
+    this.net.nextPid = Math.max(2, state.nextPid)
     for (const { bytes, ...saved } of state.endpoints) {
       const ep = { ...saved, start: 0, used: 0, buffer: new Uint8Array(0) }
-      if (bytes.length > 4 * Math.ceil(CAPACITY / 3) || ep.packets.length > MAX_DATAGRAMS || ep.pending.length > MAX_ENDPOINTS) {
+      if (bytes.length > 4 * Math.ceil(capacity(ep) / 3) || ep.packets.length > MAX_DATAGRAMS || ep.pending.length > MAX_ENDPOINTS) {
         throw new Error('WASI_EXT_CHECKPOINT_LIMIT')
       }
       if (bytes.length) ringCopy(ep, base64ToBytes(bytes), true)
@@ -220,7 +262,7 @@ export class WasiExt<F extends FileDescription> {
     if (write && !peer) return PIPE
     if (write && packet && total > CAPACITY) return MSGSIZE
     const target = write ? peer! : ep
-    let size = Math.min(total, write ? CAPACITY - target.used : packet ? target.packets[0] ?? 0 : target.used)
+    let size = Math.min(total, write ? capacity(target) - target.used : packet ? target.packets[0] ?? 0 : target.used)
     if (packet && (write ? size < total || target.packets.length >= MAX_DATAGRAMS : !target.packets.length)) return AGAIN
     if (!packet && !size && total && peer) return AGAIN
     this.host.charge(size + count * 8)
@@ -233,7 +275,7 @@ export class WasiExt<F extends FileDescription> {
       ringCopy(target, part, write)
       size -= part.length
     }
-    target.start = (target.start + discard) % CAPACITY
+    if (discard) target.start = (target.start + discard) % target.buffer.length
     target.used -= discard
     this.put(out, transferred)
     return 0
@@ -247,7 +289,7 @@ export class WasiExt<F extends FileDescription> {
     const peer = this.peer(ep)
     let mask = ep.used || ep.packets.length ? POLLIN : 0
     if (ep.peer !== undefined && !peer) mask |= ep.kind === 'write' ? POLLERR : POLLHUP
-    if (peer && ep.kind !== 'read' && peer.used < CAPACITY && peer.packets.length < MAX_DATAGRAMS) mask |= POLLOUT
+    if (peer && ep.kind !== 'read' && peer.used < capacity(peer) && peer.packets.length < MAX_DATAGRAMS) mask |= POLLOUT
     return mask
   }
 
@@ -290,7 +332,7 @@ export class WasiExt<F extends FileDescription> {
     this.host.charge()
     if (pathLen < 1 || pathLen > 69 || len < 0 || len > 65536 || count < 0 || count > 256) return INVAL
     if (!this.valid(pathPtr, pathLen) || !this.valid(argv, len) || !this.valid(actions, count * 12) || !this.valid(out, 4)) return FAULT
-    if (this.net.nextPid > 128) return AGAIN
+    if (this.net.nextPid > 129) return AGAIN
     this.host.charge(pathLen + len + count * 12)
     const path = this.text(pathPtr, pathLen)
     if (path === undefined) return INVAL
@@ -300,17 +342,25 @@ export class WasiExt<F extends FileDescription> {
     const args = len ? argText.split('\0') : [path]
     if (args.at(-1) === '') args.pop()
     if (args.length > 1024) return INVAL
-    const child = this.table.inherit(), view = this.view()
+    const pid = this.net.nextPid
+    const child = this.table.inherit(pid), view = this.view()
+    const options: { env?: Record<string, string>; cwd?: string } = {}
     try {
-      // LE triples: (1, oldfd, newfd) for dup2, (2, fd, 0) for close, in caller order.
+      // LE triples in caller order: (1, oldfd, newfd) dup2, (2, fd, 0) close,
+      // (3, ptr, len) replace the environment with NUL-terminated KEY=VALUE entries,
+      // (4, ptr, len) start in an absolute working directory.
       for (let i = 0; i < count; i++) {
         const at = (actions >>> 0) + i * 12, op = view.getInt32(at, true)
         const from = view.getInt32(at + 4, true), to = view.getInt32(at + 8, true)
-        const rc = op === 1 ? child.dup2(from, to) : op === 2 && !to ? child.close(from) : INVAL
+        let rc: number
+        if (op === 1) rc = child.dup2(from, to)
+        else if (op === 2 && !to) rc = child.close(from)
+        else if (op === 3 || op === 4) rc = this.launchOption(op, from, to, options)
+        else rc = INVAL
         if (rc) return rc
       }
-      const pid = this.net.nextPid++
-      const result = this.host.spawn(path.slice(5), args, child)
+      this.net.nextPid++
+      const result = this.host.spawn(path.slice(5), args, child, options)
       if (typeof result === 'number') { this.net.nextPid--; return result }
       this.children.set(pid, (result.exitCode & 255) << 8)
       this.put(out, pid)
@@ -318,6 +368,27 @@ export class WasiExt<F extends FileDescription> {
     } finally {
       for (const id of child.handles.values()) this.net.release(id)
     }
+  }
+
+  private launchOption(op: number, ptr: number, len: number, options: { env?: Record<string, string>; cwd?: string }): number {
+    if (len < 0 || len > (op === 3 ? MAX_ENV_BYTES : MAX_CWD_BYTES) || (op === 4 && len < 1)) return INVAL
+    if (!this.valid(ptr, len)) return FAULT
+    this.host.charge(len)
+    const text = this.text(ptr, len)
+    if (text === undefined || (op === 3 && len && !text.endsWith('\0'))) return INVAL
+    if (op === 4) {
+      if (!text.startsWith('/') || text.includes('\0')) return INVAL
+      options.cwd = text
+      return 0
+    }
+    const env = new Map<string, string>()
+    for (const entry of len ? text.slice(0, -1).split('\0') : []) {
+      const eq = entry.indexOf('=')
+      if (eq < 1) return INVAL
+      env.set(entry.slice(0, eq), entry.slice(eq + 1))
+    }
+    options.env = Object.fromEntries(env)
+    return 0
   }
 
   private map(len: number, prot: number, flags: number, fd: number, offset: bigint, out: number): number {
@@ -350,6 +421,102 @@ export class WasiExt<F extends FileDescription> {
     this.mappings.set(addr, { addr, len, prot, offset: pos, ...(flags === 1 ? { shared: file! } : {}) })
     this.put(out, addr)
     return 0
+  }
+
+  /**
+   * Preview 1 `fdstat` for a pipe or socket descriptor: pipes have no Preview 1 type, and both
+   * kinds never block (an empty read or a full write answers EAGAIN). Returns BADF otherwise.
+   */
+  fdstat(fd: number, ptr: number): number {
+    const ep = this.endpoint(fd)
+    if (!ep) return BADF
+    if (!this.valid(ptr, 24)) return FAULT
+    const view = this.view(), p = ptr >>> 0
+    this.host.memory().fill(0, p, p + 24)
+    view.setUint8(p, ep.kind !== 'socket' ? FILETYPE_UNKNOWN : ep.type === DGRAM ? FILETYPE_SOCKET_DGRAM : FILETYPE_SOCKET_STREAM)
+    view.setUint16(p + 2, FDFLAGS_NONBLOCK, true)
+    const rights = RIGHTS_POLL | (ep.kind !== 'write' ? RIGHTS_FD_READ : 0n) | (ep.kind !== 'read' ? RIGHTS_FD_WRITE : 0n)
+    view.setBigUint64(p + 8, rights, true)
+    return 0
+  }
+
+  /** Preview 1 `filestat` for a pipe or socket: its type and the bytes queued for reading. */
+  filestat(fd: number, ptr: number): number {
+    const ep = this.endpoint(fd)
+    if (!ep) return BADF
+    if (!this.valid(ptr, 64)) return FAULT
+    const view = this.view(), p = ptr >>> 0
+    this.host.memory().fill(0, p, p + 64)
+    view.setBigUint64(p + 8, BigInt(ep.id), true)
+    view.setUint8(p + 16, ep.kind !== 'socket' ? FILETYPE_UNKNOWN : ep.type === DGRAM ? FILETYPE_SOCKET_DGRAM : FILETYPE_SOCKET_STREAM)
+    view.setBigUint64(p + 24, 1n, true)
+    view.setBigUint64(p + 32, BigInt(ep.used), true)
+    return 0
+  }
+
+  /**
+   * Preview 1 `poll_oneoff` over ext endpoints and host descriptors. `ready(fd, write)` answers a
+   * non-ext descriptor's readiness (bytes readable) or an errno. Answers the events when any
+   * subscription is ready or a clock has expired; otherwise `block` holds the earliest clock
+   * deadline in nanoseconds from `now` (null when only descriptors could wake the caller), and
+   * the caller decides whether and how to wait. `elapse` lets that much time pass first.
+   */
+  poll(inPtr: number, outPtr: number, count: number, neventsPtr: number,
+    ready: (fd: number, write: boolean) => { readonly nbytes: number } | number | null,
+    now: (clock: number) => bigint, elapse = 0n): { readonly rc: number; readonly block?: bigint | null } {
+    this.host.charge()
+    if (count <= 0 || count > MAX_FDS) return { rc: INVAL }
+    if (!this.valid(inPtr, count * 48) || !this.valid(outPtr, count * 32) || !this.valid(neventsPtr, 4)) return { rc: FAULT }
+    this.host.charge(count * 48)
+    const view = this.view()
+    const events: { userdata: bigint; error: number; type: number; nbytes: bigint; hangup: boolean }[] = []
+    let deadline: bigint | null = null
+    const expired: { userdata: bigint }[] = []
+    for (let i = 0; i < count; i++) {
+      const at = (inPtr >>> 0) + i * 48, userdata = view.getBigUint64(at, true), type = view.getUint8(at + 8)
+      if (type === 0) {
+        const clock = view.getUint32(at + 16, true), timeout = view.getBigUint64(at + 24, true)
+        if (clock > 3) { events.push({ userdata, error: INVAL, type, nbytes: 0n, hangup: false }); continue }
+        const left = (view.getUint16(at + 40, true) & 1 ? timeout - now(clock) : timeout) - elapse
+        if (left <= 0n) expired.push({ userdata })
+        else if (deadline === null || left < deadline) deadline = left
+        continue
+      }
+      if (type !== 1 && type !== 2) { events.push({ userdata, error: INVAL, type, nbytes: 0n, hangup: false }); continue }
+      const fd = view.getInt32(at + 16, true), write = type === 2
+      const ep = this.endpoint(fd)
+      if (ep) {
+        const mask = this.events(fd)
+        if (mask & (write ? POLLOUT | POLLERR : POLLIN | POLLHUP)) {
+          const nbytes = write ? BigInt(capacity(this.peer(ep) ?? ep) - (this.peer(ep)?.used ?? 0)) : BigInt(ep.used)
+          events.push({ userdata, error: mask & POLLERR ? PIPE : 0, type, nbytes, hangup: (mask & (POLLHUP | POLLERR)) !== 0 })
+        }
+        continue
+      }
+      const state = ready(fd, write)
+      if (typeof state === 'number') events.push({ userdata, error: state, type, nbytes: 0n, hangup: false })
+      else if (state !== null) events.push({ userdata, error: 0, type, nbytes: BigInt(state.nbytes), hangup: false })
+    }
+    if (!events.length) for (const { userdata } of expired) events.push({ userdata, error: 0, type: 0, nbytes: 0n, hangup: false })
+    if (!events.length) return { rc: 0, block: deadline }
+    const memory = this.host.memory()
+    memory.fill(0, outPtr >>> 0, (outPtr >>> 0) + events.length * 32)
+    events.forEach((event, i) => {
+      const at = (outPtr >>> 0) + i * 32
+      view.setBigUint64(at, event.userdata, true)
+      view.setUint16(at + 8, event.error, true)
+      view.setUint8(at + 10, event.type)
+      view.setBigUint64(at + 16, event.nbytes, true)
+      view.setUint16(at + 24, event.hangup ? 1 : 0, true)
+    })
+    this.put(neventsPtr, events.length)
+    return { rc: 0 }
+  }
+
+  private terminal(fd: number) {
+    const file = this.table.files.get(fd)
+    if (!file) return this.table.handles.has(fd) ? NOTTY : BADF
+    return this.host.terminal?.(file) ?? NOTTY
   }
 
   readonly imports = {
@@ -415,6 +582,41 @@ export class WasiExt<F extends FileDescription> {
       const length = Math.min(size - m.offset, len)
       this.host.charge(length)
       return this.host.write(m.shared, m.offset, this.host.memory().subarray(m.addr, m.addr + length))
+    },
+    /** Read the terminal's mode and size as a `chronolog-tty/v1` record. ENOTTY for any other file. */
+    tty_get: (fd: number, ptr: number) => {
+      this.host.charge()
+      const term = this.terminal(fd)
+      if (typeof term === 'number') return term
+      if (!this.valid(ptr, TTY_RECORD_BYTES)) return FAULT
+      writeTtyRecord(this.view(), ptr, term.termios, term.cols, term.rows)
+      return 0
+    },
+    /** Set the mode: action 0 now, 1 after output drains (always drained), 2 also discarding unread input. */
+    tty_set: (fd: number, action: number, ptr: number) => {
+      this.host.charge()
+      const term = this.terminal(fd)
+      if (typeof term === 'number') return term
+      if (action < 0 || action > 2) return INVAL
+      if (!this.valid(ptr, TTY_RECORD_BYTES)) return FAULT
+      const next: Termios = readTtyRecord(this.view(), ptr)
+      term.set(next, action === 2)
+      return 0
+    },
+    /** Take the oldest pending catchable signal number (0 when none). */
+    sig_next: (out: number) => {
+      this.host.charge()
+      if (!this.valid(out, 4)) return FAULT
+      this.put(out, this.host.nextSignal?.() ?? 0)
+      return 0
+    },
+    /** This process's PID and its parent's (0 for the namespace's first process). */
+    proc_ids: (out: number) => {
+      this.host.charge()
+      if (!this.valid(out, 8)) return FAULT
+      this.put(out, this.table.pid)
+      this.put(out + 4, this.table.ppid)
+      return 0
     },
     sock_open: (domain: number, type: number, out: number) => {
       this.host.charge()

@@ -1,4 +1,5 @@
 import { ExtDescriptors, WasiExt, type StoredWasiExt } from './wasi-ext.js'
+import { cookedTermios, discipline, ICANON, ECHO, postOutput, rawTermios, validTermios, VEOL, VEOL2, VMIN, type Termios } from './wasi-tty.js'
 import { HOST_CALL_FUEL, hostBytesFuel, WASM_FUEL_GLOBAL_EXPORT, WASM_DEPTH_GLOBAL_EXPORT, WASM_MAX_CALL_DEPTH } from './wasm-sandbox.js'
 import { userLookupDigest, userLookupKey, wasiProcUsers } from './wasi-proc-v3-users.js'
 import {
@@ -131,7 +132,18 @@ interface StoredWasiHostState {
   readonly aliases?: readonly [number, number][]
   readonly nextFd?: number
   readonly tty?: ProcTtySpec
+  /** The guest's terminal mode, its unfinished canonical line and end-of-file marks in `stdinBase64`. */
+  readonly terminal?: StoredTerminal
+  /** O_NONBLOCK set on standard input: an empty read answers EAGAIN instead of waiting. */
+  readonly stdinNonblock?: true
   readonly frame?: JsonValue | null
+}
+
+interface StoredTerminal {
+  readonly termios: Termios
+  readonly lineBase64: string
+  readonly eofs: readonly number[]
+  readonly breaks: readonly number[]
 }
 
 interface StoredMerkleCheckpoint {
@@ -171,6 +183,8 @@ export interface WasiProcV3QuantumOutput {
   readonly cumulativeFuelUsed: string
   readonly quantumFuelUsed: number
   readonly remainingInbox?: number
+  /** The terminal mode as the terminal shows it: `raw` without ICANON, `echo` with ECHO. */
+  readonly tty?: { readonly raw?: true; readonly echo?: true }
   readonly usage: UsageVector
 }
 
@@ -386,6 +400,8 @@ function mountPath(sub: string): string {
 function buildQuantumWasiHost(init: {
   readonly resolveChild: ExecuteWasiProcV3QuantumOptions['resolveChild']
   readonly state: StoredWasiHostState
+  /** Terminal input delivered since the checkpoint, processed by the line discipline on arrival. */
+  readonly input: Uint8Array
   readonly context: JsonValue
   readonly vfs: QuantumVfs
   readonly vfsAllow: readonly string[] | undefined
@@ -409,6 +425,7 @@ function buildQuantumWasiHost(init: {
   readonly stderrText: () => string
   readonly latestFrame: () => JsonValue | null
   readonly remainingInbox: () => number
+  readonly ttyMode: () => { readonly raw?: true; readonly echo?: true } | undefined
 } {
   let memory: WebAssembly.Memory | null = null
   const dv = () => new DataView(memory!.buffer)
@@ -416,7 +433,7 @@ function buildQuantumWasiHost(init: {
   const readMem = (ptr: number, len: number): Uint8Array => u8().subarray(ptr >>> 0, (ptr >>> 0) + (len >>> 0))
   const readStr = (ptr: number, len: number): string => decodeUtf8(readMem(ptr, len))
 
-  const stdinBuf = base64ToBytes(init.state.stdinBase64)
+  let stdinBuf = base64ToBytes(init.state.stdinBase64)
   let stdinOff = init.state.stdinOffset
   const stdoutChunks: Uint8Array[] = [base64ToBytes(init.state.stdoutBase64)]
   let stdoutTotal = stdoutChunks[0]!.byteLength
@@ -484,6 +501,99 @@ function buildQuantumWasiHost(init: {
   let waitTimeout: number | null = null
   let latestFrame: JsonValue | null = init.state.frame ?? null
   const tty = init.state.tty
+  let stdinNonblock = init.state.stdinNonblock === true
+
+  // The terminal's line discipline. A tty without a stored mode starts in the mode the spawner
+  // chose (`raw`), and input arrives through the mode in force when it is delivered.
+  const stored = init.state.terminal
+  let termios: Termios = stored !== undefined && validTermios(stored.termios) ? stored.termios
+    : tty?.raw === true ? rawTermios() : cookedTermios()
+  let line = base64ToBytes(stored?.lineBase64 ?? '')
+  let eofs = (stored?.eofs ?? []).map(at => at + stdinOff)
+  let breaks = (stored?.breaks ?? []).map(at => at + stdinOff)
+  const emit = (kind: 'stdout' | 'stderr', chunk: Uint8Array): void => {
+    if (tty !== undefined) chunk = postOutput(termios, chunk)
+    if (kind === 'stdout') {
+      if (stdoutTotal + chunk.byteLength <= MAX_STDIO_BYTES) stdoutChunks.push(chunk)
+      stdoutTotal += chunk.byteLength
+    } else {
+      if (stderrTotal + chunk.byteLength <= MAX_STDIO_BYTES) stderrChunks.push(chunk)
+      stderrTotal += chunk.byteLength
+    }
+  }
+  const appendInput = (bytes: Uint8Array): void => {
+    if (!bytes.length) return
+    stdinBuf = concatBytes(stdinBuf.subarray(stdinOff), bytes)
+    eofs = eofs.map(at => at - stdinOff)
+    breaks = breaks.filter(at => at > stdinOff).map(at => at - stdinOff)
+    stdinOff = 0
+  }
+  if (tty === undefined) appendInput(init.input)
+  else if (init.input.length) {
+    const result = discipline(termios, line, init.input)
+    if (result.flush) {
+      stdinBuf = new Uint8Array(0)
+      stdinOff = 0
+      eofs = []
+      breaks = []
+    }
+    const base = stdinBuf.length - stdinOff
+    appendInput(result.readable)
+    eofs.push(...result.eofs.map(at => at + base))
+    breaks.push(...result.breaks.map(at => at + base))
+    line = result.line
+    if (result.echo.length) {
+      if (stdoutTotal + result.echo.byteLength <= MAX_STDIO_BYTES) stdoutChunks.push(result.echo)
+      stdoutTotal += result.echo.byteLength
+    }
+    // Terminal-generated signals are interrupts, ahead of queued events like proc-tree signals.
+    inbox.unshift(...result.signals.map(signo => ({ kind: 'signal' as const, signo })))
+  }
+  // Bytes a terminal read may return now: a canonical read ends at a line end or an EOF mark.
+  const terminalReadable = (): { readonly count: number; readonly eof: boolean } => {
+    const end = eofs.find(at => at >= stdinOff)
+    if (end === stdinOff) return { count: 0, eof: true }
+    const limit = end ?? stdinBuf.byteLength
+    if (!(termios.lflag & ICANON)) return { count: limit - stdinOff, eof: false }
+    const brk = breaks.find(at => at > stdinOff && at <= limit)
+    for (let i = stdinOff; i < (brk ?? limit); i++) {
+      const c = stdinBuf[i]!
+      if (c === 10 || (termios.cc[VEOL] !== 0 && c === termios.cc[VEOL]) || (termios.cc[VEOL2] !== 0 && c === termios.cc[VEOL2])) {
+        return { count: i + 1 - stdinOff, eof: false }
+      }
+    }
+    return { count: brk !== undefined ? brk - stdinOff : end === undefined ? 0 : limit - stdinOff, eof: false }
+  }
+  const terminal = {
+    get cols() { return tty!.cols },
+    get rows() { return tty!.rows },
+    get termios() { return termios },
+    set(next: Termios, flush: boolean) {
+      if (termios.lflag & ICANON && !(next.lflag & ICANON) && line.length) {
+        // Leaving canonical mode makes the unfinished line readable.
+        appendInput(line)
+        line = new Uint8Array(0)
+      }
+      termios = next
+      if (flush) {
+        stdinOff = stdinBuf.byteLength
+        eofs = []
+        breaks = []
+        line = new Uint8Array(0)
+      }
+    },
+  }
+  const SIGNAL_NUMBERS: Readonly<Record<string, number>> = { SIGHUP: 1, SIGINT: 2, SIGQUIT: 3, SIGUSR1: 10, SIGUSR2: 12, SIGTERM: 15, SIGWINCH: 28 }
+  const nextSignal = (): number => {
+    const i = inbox.findIndex(d => d.kind === 'signal')
+    if (i < 0) return 0
+    const [d] = inbox.splice(i, 1)
+    const signo = Number.isSafeInteger(d!.signo) ? d!.signo! : SIGNAL_NUMBERS[d!.signal ?? ''] ?? 0
+    if (!(signo > 0 && signo < 65)) return nextSignal()
+    // A taken signal interrupts the read or poll that asked to wait: the guest handles it first.
+    wantInputYield = false
+    return signo
+  }
 
   let extUsed = init.state.ext !== undefined
   let fds = new Map<number, QuantumFd>([
@@ -521,10 +631,11 @@ function buildQuantumWasiHost(init: {
     nextFd = init.state.nextFd
   }
 
-  const ttyEnv: Record<string, string> = tty !== undefined
-    ? { TERM: 'xterm-256color', COLUMNS: String(tty.cols), LINES: String(tty.rows) }
-    : {}
-  const environment = (defaults: Readonly<Record<string, string>>) => Object.entries({ ...defaults, PWD: init.state.cwd, ...ttyEnv, ...init.state.env })
+  // The size is the terminal's (TIOCGWINSZ via tty_get, or tty_size) and changes on resize; a
+  // COLUMNS/LINES pair fixed at startup would override it in curses.
+  const ttyEnv: Record<string, string> = tty !== undefined ? { TERM: 'xterm-256color' } : {}
+  const environment = (defaults: Readonly<Record<string, string>>, env: Readonly<Record<string, string>> = init.state.env,
+    cwd = init.state.cwd) => Object.entries({ ...defaults, PWD: cwd, ...ttyEnv, ...env })
     .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
     .map(([k, v]) => `${k}=${v}`)
   let argBytes = init.state.args.map(a => utf8(a))
@@ -578,7 +689,8 @@ function buildQuantumWasiHost(init: {
   }
   function makeExt(table: ExtDescriptors<QuantumFd>): WasiExt<QuantumFd> {
     return new WasiExt(table, {
-      memory: u8, charge, flush,
+      memory: u8, charge, flush, nextSignal,
+      terminal: file => tty !== undefined && isStdio(file) ? terminal : undefined,
       write(file, offset, bytes) {
         if (!allowed(file.path)) return ERRNO_NOTCAPABLE
         file.data.set(bytes, offset)
@@ -586,7 +698,7 @@ function buildQuantumWasiHost(init: {
         flush(file)
         return 0
       },
-      spawn(name, args, child) {
+      spawn(name, args, child, options) {
         if (depth >= 16) return 6
         const program = init.resolveChild(name)
         if (!program) return 44
@@ -606,7 +718,7 @@ function buildQuantumWasiHost(init: {
         nextFd = 4
         ext = childExt
         argBytes = args.map(a => utf8(a))
-        envBytes = environment(program.defaults).map(e => utf8(e))
+        envBytes = environment(program.defaults, options.env, options.cwd).map(e => utf8(e))
         lastOut = new Uint8Array(0)
         keepResult = false
         try {
@@ -701,19 +813,34 @@ function buildQuantumWasiHost(init: {
       return 0
     },
     fd_fdstat_get: (fd: number, outPtr: number) => {
+      if (ext.table.handles.has(fd)) return ext.fdstat(fd, outPtr)
       const p = outPtr >>> 0
       const view = dv()
-      if (isStdio(fds.get(fd))) {
+      const entry = fds.get(fd)
+      if (isStdio(entry)) {
         view.setUint8(p, 2)
-        view.setBigUint64(p + 8, 0x1fff_ffffn, true)
-        view.setBigUint64(p + 16, 0x1fff_ffffn, true)
+        view.setUint16(p + 2, entry!.kind === 'stdin' && stdinNonblock ? 4 : entry!.append ? 1 : 0, true)
+        // A terminal cannot seek or tell, which is how Preview 1 guests recognize one (isatty).
+        const rights = tty !== undefined ? 0x1fff_ffffn & ~0x24n : 0x1fff_ffffn
+        view.setBigUint64(p + 8, rights, true)
+        view.setBigUint64(p + 16, rights, true)
         return 0
       }
-      const entry = fds.get(fd)
       if (entry === undefined) return 8
       view.setUint8(p, entry.kind === 'file' ? 4 : 3)
+      view.setUint16(p + 2, entry.append ? 1 : 0, true)
       view.setBigUint64(p + 8, 0x1fff_ffffn, true)
       view.setBigUint64(p + 16, 0x1fff_ffffn, true)
+      return 0
+    },
+    fd_fdstat_set_flags: (fd: number, flags: number) => {
+      if (ext.table.handles.has(fd)) return (flags & ~4) ? 58 : 0
+      const entry = fds.get(fd)
+      if (entry === undefined) return 8
+      // Only standard input can wait; APPEND is fixed at open. Other flags are not supported.
+      if (flags & ~5 || (flags & 1) !== (entry.append ? 1 : 0)) return 58
+      if (flags & 4 && entry.kind !== 'stdin') return 58
+      if (entry.kind === 'stdin') stdinNonblock = (flags & 4) !== 0
       return 0
     },
     fd_read: (fd: number, iovsPtr: number, iovsLen: number, nreadPtr: number) => {
@@ -722,19 +849,33 @@ function buildQuantumWasiHost(init: {
       const mem = u8()
       let total = 0
       if (fds.get(fd)?.kind === 'stdin') {
+        // A terminal read returns at most what the discipline has made readable (one line in
+        // canonical mode); an EOF mark answers 0 once. Without a tty stdin is a fixed buffer.
+        const ready = tty !== undefined ? terminalReadable() : { count: stdinBuf.byteLength - stdinOff, eof: false }
+        if (ready.eof) {
+          eofs = eofs.filter(at => at !== stdinOff)
+          view.setUint32(nreadPtr >>> 0, 0, true)
+          return 0
+        }
+        let avail = ready.count
+        let wanted = 0
         for (let i = 0; i < (iovsLen >>> 0); i++) {
           const base = view.getUint32((iovsPtr >>> 0) + i * 8, true)
           const len = view.getUint32((iovsPtr >>> 0) + i * 8 + 4, true)
-          const avail = Math.max(0, stdinBuf.byteLength - stdinOff)
+          wanted += len
           const take = Math.min(len, avail)
           if (take > 0) {
             mem.set(stdinBuf.subarray(stdinOff, stdinOff + take), base)
             stdinOff += take
             total += take
+            avail -= take
           }
         }
         view.setUint32(nreadPtr >>> 0, total, true)
-        if (total === 0 && tty !== undefined && tty.blockingStdin !== false) {
+        // Raw mode with VMIN 0 never waits. Otherwise an empty terminal read suspends the guest.
+        const waits = tty !== undefined && tty.blockingStdin !== false && (termios.lflag & ICANON || termios.cc[VMIN] !== 0)
+        if (total === 0 && wanted > 0 && waits) {
+          if (stdinNonblock) return 6
           wantInputYield = true
           wantYieldReason = 'stdin'
           return 6 // WASI EAGAIN: Asyncify unwinds cleanly waiting for stdin delivery
@@ -766,13 +907,10 @@ function buildQuantumWasiHost(init: {
         const base = view.getUint32((iovsPtr >>> 0) + i * 8, true)
         const len = view.getUint32((iovsPtr >>> 0) + i * 8 + 4, true)
         const chunk = mem.slice(base, base + len)
-        if (fds.get(fd)?.kind === 'stdout') {
-          if (stdoutTotal + chunk.byteLength <= MAX_STDIO_BYTES) stdoutChunks.push(chunk)
-          stdoutTotal += chunk.byteLength
-        } else if (fds.get(fd)?.kind === 'stderr') {
-          if (stderrTotal + chunk.byteLength <= MAX_STDIO_BYTES) stderrChunks.push(chunk)
-          stderrTotal += chunk.byteLength
-        } else {
+        const kind = fds.get(fd)?.kind
+        if (kind === 'stdout' || kind === 'stderr') emit(kind, chunk)
+        else if (kind === 'stdin' && fds.get(fd)!.writable) emit('stdout', chunk) // /dev/tty
+        else {
           const entry = fds.get(fd)
           if (entry === undefined || entry.kind !== 'file' || !entry.writable) return 8
           const pos = entry.append ? entry.data.byteLength : entry.offset
@@ -819,6 +957,7 @@ function buildQuantumWasiHost(init: {
       return 0
     },
     fd_filestat_get: (fd: number, outPtr: number) => {
+      if (ext.table.handles.has(fd)) return ext.filestat(fd, outPtr)
       if (isStdio(fds.get(fd))) {
         const p = outPtr >>> 0
         u8().fill(0, p, p + 64)
@@ -837,6 +976,16 @@ function buildQuantumWasiHost(init: {
     path_open: (dirFd: number, _dirFlags: number, pathPtr: number, pathLen: number, oflags: number, _rb: bigint, _ri: bigint, fdflags: number, outFdPtr: number) => {
       const full = resolveRel(dirFd, pathPtr, pathLen)
       if (full === null) return 28
+      if (full === '/dev/tty') {
+        // The controlling terminal: another read/write description of the process's terminal.
+        if (tty === undefined) return 60 // ENXIO
+        const fd = ext.table.openSlot(nextFd)
+        if (fd < 0) return 33
+        fds.set(fd, { kind: 'stdin', path: full, data: new Uint8Array(0), offset: 0, writable: true, append: false, dirty: false })
+        nextFd = fd + 1
+        dv().setUint32(outFdPtr >>> 0, fd, true)
+        return 0
+      }
       if (!allowed(full)) return ERRNO_NOTCAPABLE
       const sub = stripMnt(full)
       if (sub === null) return 69
@@ -973,6 +1122,30 @@ function buildQuantumWasiHost(init: {
     },
     fd_sync: syncFd,
     fd_datasync: syncFd,
+    // Readiness, or a cooperative wait: when nothing is ready the guest gets EAGAIN and suspends at
+    // its next poll point until input arrives or the earliest absolute clock deadline passes
+    // (relative timeouts restart on every call). Waiting on descriptors alone that no delivery can
+    // satisfy would never end (EDEADLK).
+    poll_oneoff: (inPtr: number, outPtr: number, count: number, neventsPtr: number) => {
+      const ready = (fd: number, write: boolean) => {
+        const entry = fds.get(fd)
+        if (entry === undefined) return 8
+        if (write || entry.kind !== 'stdin') return { nbytes: Math.max(0, entry.data.byteLength - entry.offset) }
+        if (tty === undefined) return { nbytes: stdinBuf.byteLength - stdinOff }
+        const state = terminalReadable()
+        return state.eof || state.count || tty.blockingStdin === false || !(termios.lflag & ICANON || termios.cc[VMIN] !== 0)
+          ? { nbytes: state.count } : null
+      }
+      const result = ext.poll(inPtr, outPtr, count, neventsPtr, ready, () => BigInt(init.timeMs) * 1_000_000n)
+      if (result.block === undefined) return result.rc
+      const terminalWait = tty !== undefined && Array.from({ length: count }, (_, i) => (inPtr >>> 0) + i * 48)
+        .some(at => dv().getUint8(at + 8) === 1 && fds.get(dv().getInt32(at + 16, true))?.kind === 'stdin')
+      if (result.block === null && !terminalWait) return 16
+      wantInputYield = true
+      wantYieldReason = result.block === null ? 'stdin' : 'input'
+      waitTimeout = result.block === null ? null : Math.max(1, Number((result.block + 999_999n) / 1_000_000n))
+      return 6
+    },
     sched_yield: () => 0,
     proc_exit: (code: number) => {
       throw new WasmContinuationExitSignal(code | 0)
@@ -1140,6 +1313,12 @@ function buildQuantumWasiHost(init: {
         ...(openFds.length > 0 || snapshot ? { openFds, nextFd } : {}),
         ...(snapshot ? { ext: snapshot, aliases } : {}),
         ...(tty !== undefined ? { tty } : {}),
+        ...(tty !== undefined ? { terminal: {
+          termios, lineBase64: bytesToBase64(line),
+          eofs: eofs.filter(at => at >= stdinOff).map(at => at - stdinOff),
+          breaks: breaks.filter(at => at > stdinOff).map(at => at - stdinOff),
+        } } : {}),
+        ...(stdinNonblock ? { stdinNonblock: true as const } : {}),
         ...(latestFrame !== null ? { frame: latestFrame } : {}),
       }
     },
@@ -1158,6 +1337,8 @@ function buildQuantumWasiHost(init: {
     stderrText: () => decodeUtf8(concatBytes(...stderrChunks)),
     latestFrame: () => latestFrame,
     remainingInbox: () => inbox.length,
+    ttyMode: () => tty === undefined ? undefined
+      : { ...(termios.lflag & ICANON ? {} : { raw: true as const }), ...(termios.lflag & ECHO ? { echo: true as const } : {}) },
   }
 }
 
@@ -1265,9 +1446,7 @@ async function runQuantum(options: ExecuteWasiProcV3QuantumOptions, vfs: Quantum
         ? Object.fromEntries(Object.entries(quantum.env as Record<string, unknown>).map(([k, v]) => [k, String(v)]))
         : {},
       cwd: typeof quantum.cwd === 'string' && quantum.cwd.startsWith('/') ? quantum.cwd : '/mnt',
-      stdinBase64: typeof quantum.stdinBase64 === 'string'
-        ? quantum.stdinBase64
-        : typeof quantum.stdin === 'string' ? bytesToBase64(utf8(quantum.stdin)) : '',
+      stdinBase64: '',
       stdinOffset: 0,
       stdoutBase64: '',
       stderrBase64: '',
@@ -1277,7 +1456,9 @@ async function runQuantum(options: ExecuteWasiProcV3QuantumOptions, vfs: Quantum
       deletedPaths: [],
     }
     const deliveries = Array.isArray(quantum.deliveries) ? (quantum.deliveries as ProcInboxDelivery[]) : []
-    const extraStdin: Uint8Array[] = [base64ToBytes(baseState.stdinBase64).subarray(baseState.stdinOffset)]
+    // Input typed before the first quantum arrives through the terminal like later deliveries.
+    const extraStdin: Uint8Array[] = prevWasiState !== undefined ? [] : [typeof quantum.stdinBase64 === 'string'
+      ? base64ToBytes(quantum.stdinBase64) : typeof quantum.stdin === 'string' ? utf8(quantum.stdin) : new Uint8Array(0)]
     const nextInbox: ProcInboxDelivery[] = [...baseState.inbox]
     for (const d of deliveries) {
       if (d.kind === 'stdin' && typeof d.data === 'string') {
@@ -1306,11 +1487,10 @@ async function runQuantum(options: ExecuteWasiProcV3QuantumOptions, vfs: Quantum
       topicWrites: Array.isArray(quantum.topicWrites) ? quantum.topicWrites as string[] : [],
       state: {
         ...baseState,
-        stdinBase64: bytesToBase64(concatBytes(...extraStdin)),
-        stdinOffset: 0,
         inbox: nextInbox,
         ...(nextTty !== undefined ? { tty: nextTty } : {}),
       },
+      input: concatBytes(...extraStdin),
       timeMs,
       intentId,
     })
@@ -1397,6 +1577,7 @@ async function runQuantum(options: ExecuteWasiProcV3QuantumOptions, vfs: Quantum
         stderr: wasiHost.stderrText(),
         ...(wasiHost.latestFrame() !== null ? { frame: wasiHost.latestFrame() } : {}),
         remainingInbox: wasiHost.remainingInbox(),
+        ...(wasiHost.ttyMode() !== undefined ? { tty: wasiHost.ttyMode()! } : {}),
       } : {}),
       usage,
     }
@@ -1424,6 +1605,7 @@ async function runQuantum(options: ExecuteWasiProcV3QuantumOptions, vfs: Quantum
       commands: wasiHost.stagedCommands(),
       ...(Object.keys(wasiHost.writes).length > 0 ? { writes: wasiHost.writes } : {}),
       remainingInbox: wasiHost.remainingInbox(),
+      ...(wasiHost.ttyMode() !== undefined ? { tty: wasiHost.ttyMode()! } : {}),
     } : {}),
     usage,
   }
