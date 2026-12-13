@@ -309,10 +309,8 @@ jobs:
           npm init -y
           npm install --registry=https://registry.npmjs.org \
             "@chronolog/peer-session@$PEER_SESSION_VERSION" \
-            "@chronolog/pack@$PACK_VERSION" \
-            @number0/iroh@1.2.0
+            "@chronolog/pack@$PACK_VERSION"
           node node_modules/@chronolog/peer-session/examples/reducer.mjs
-          node node_modules/@chronolog/peer-session/examples/reservations.mjs
           node node_modules/@chronolog/peer-session/examples/admission-trace.mjs
           npx chronolog --help >/dev/null
 

@@ -154,9 +154,6 @@
       "@chronolog/peer-session/websocket": [
         "packages/peer-session/src/websocket.ts"
       ],
-      "@chronolog/peer-session/iroh": [
-        "packages/peer-session/src/iroh.ts"
-      ],
       "@chronolog/peer-session/kernel": [
         "packages/peer-session/src/kernel.ts"
       ],

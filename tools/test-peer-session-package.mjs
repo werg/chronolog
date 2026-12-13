@@ -126,15 +126,6 @@ assert.match(reducer.stdout, /Counter: 3/u);
 const trace = await runProbe(join(packageRoot, 'examples/admission-trace.mjs'));
 assert.equal(trace.code, 0, trace.stderr || trace.stdout);
 assert.match(trace.stdout, /frontier .*"excluded":true/u);
-execNpmSync(['install', '--ignore-scripts', '--no-audit', '--no-fund', '@number0/iroh@1.2.0'], {
-  cwd: consumer, timeout: 120_000, stdio: ['ignore', 'pipe', 'pipe'],
-});
-for (const args of [[], ['--bob-first', '--bob-dials']]) {
-  const reservation = await runProbe(join(packageRoot, 'examples/reservations.mjs'), args);
-  assert.equal(reservation.code, 0, reservation.stderr || reservation.stdout);
-  assert.match(reservation.stdout, /Bob reopened offline: same signed reservation/u);
-  assert.match(reservation.stdout, /Matching partition roots/u);
-}
 
 let nativeRtcOut = null;
 if (proof.nativeRtc) {
@@ -155,7 +146,6 @@ const report = {
   artifact: { path: artifact, sha256: hash(await readFile(artifact)) },
   v2OfflineSqliteCas: v2Out,
   standaloneReducer: true,
-  irohReservations: true,
   nativeRtc: nativeRtcOut,
 };
 await writeFile(join(output, 'report.json'), JSON.stringify(report, null, 2) + '\n');

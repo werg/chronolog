@@ -29,7 +29,7 @@ if (values.release && (!nativeRtc || values['allow-dirty'])) throw new Error('Re
 const source = git(['rev-parse', 'HEAD']).trim(), sourceTree = git(['rev-parse', 'HEAD^{tree}']).trim();
 
 const portableEntries = Object.fromEntries([
-  'index', 'native', 'browser', 'worker', 'webrtc', 'websocket', 'iroh', 'kernel', 'mirror', 'workerd-plugin', 'testing', 'reducer-worker', 'effects', 'space', 'consensus', 'proofs', 'settlement', 'reducer-types', 'log-service',
+  'index', 'native', 'browser', 'worker', 'webrtc', 'websocket', 'kernel', 'mirror', 'workerd-plugin', 'testing', 'reducer-worker', 'effects', 'space', 'consensus', 'proofs', 'settlement', 'reducer-types', 'log-service',
 ].map(name => [name, join(root, 'packages/peer-session/src', `${name}.ts`)]));
 
 const entries = {
@@ -204,7 +204,7 @@ const sqliteManifestBytes = await readFile(sqliteManifestPath);
 const sqliteManifest = JSON.parse(sqliteManifestBytes.toString('utf8'));
 assert.equal(hash(sqliteWasmBytes), sqliteManifest.wasmSha256, 'sqlite-cas.wasm digest mismatch against manifest.json');
 
-const exampleFiles = ['local-log', 'iroh-pair', 'seat-log', 'reducer', 'reservations', 'inspect-reservation', 'admission-trace'].map(name => `examples/${name}.mjs`);
+const exampleFiles = ['local-log', 'seat-log', 'reducer', 'admission-trace'].map(name => `examples/${name}.mjs`);
 exampleFiles.push('examples/admission-trace.json.gz');
 const declaration = declarations(Object.values(entries));
 const inputs = [...new Set([
@@ -271,10 +271,8 @@ files.set('package.json', JSON.stringify({
   version,
   license: 'MIT',
   repository: { type: 'git', url: 'git+https://github.com/werg/chronolog.git', directory: 'packages/peer-session' },
-  keywords: ['crdt', 'local-first', 'sqlite', 'iroh', 'replication'],
+  keywords: ['crdt', 'local-first', 'sqlite', 'replication'],
   publishConfig: { access: 'public' },
-  peerDependencies: { '@number0/iroh': '1.2.0' },
-  peerDependenciesMeta: { '@number0/iroh': { optional: true } },
   type: 'module',
   description: 'Chronolog Merkle-DAG CRDT peer sessions with hash-pinned QuickJS-NG reducers, deterministic SQLite-CAS WASM, bundled pure-JS WebRTC, and zero native builds',
   exports: exportsMap,
@@ -346,7 +344,7 @@ function declarations(entryPoints) {
       return `${quote}${local}${quote}`;
     });
     const imports = ts.preProcessFile(rewritten, true).importedFiles.map(value => value.fileName);
-    assert(imports.every(name => name.startsWith('.') || name === 'quickjs-emscripten-core' || name === '@number0/iroh'),
+    assert(imports.every(name => name.startsWith('.') || name === 'quickjs-emscripten-core'),
       `Declarations must be self-contained: ${relative(root, path)} -> ${imports}`);
     files.set(relative(packageRoot, path).replaceAll('\\', '/'), rewritten);
   });

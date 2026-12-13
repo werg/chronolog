@@ -37,12 +37,9 @@ jobs:
         run: pnpm exec playwright install --with-deps chromium
       - if: matrix.os == 'ubuntu-latest'
         run: pnpm demo:test
-      - name: Check durable Iroh reservations and the signed admission fixture
+      - name: Check the signed admission fixture
         if: matrix.os == 'ubuntu-latest'
-        run: |
-          pnpm tsx examples/reservations.mjs --json
-          pnpm tsx examples/reservations.mjs --bob-first --bob-dials
-          pnpm tsx examples/admission-trace.mjs
+        run: pnpm tsx examples/admission-trace.mjs
       - name: Package relay-only portable session archive
         run: node tools/package-peer-session.mjs --no-native-rtc --output artifacts/session-relay
       - uses: actions/upload-artifact@v6

@@ -15,7 +15,6 @@
     "./mirror": "./src/mirror.ts",
     "./workerd-plugin": "./src/workerd-plugin.ts",
     "./reducer-worker": "./src/reducer-worker.ts",
-    "./iroh": "./src/iroh.ts",
     "./effects": "./src/effects.ts",
     "./space": "./src/space.ts",
     "./consensus": "./src/consensus.ts",
@@ -41,13 +40,5 @@
     "@chronolog/transport-webrtc": "workspace:*",
     "@chronolog/transport-websocket": "workspace:*"
   },
-  "license": "MIT",
-  "peerDependencies": {
-    "@number0/iroh": "1.2.0"
-  },
-  "peerDependenciesMeta": {
-    "@number0/iroh": {
-      "optional": true
-    }
-  }
+  "license": "MIT"
 }

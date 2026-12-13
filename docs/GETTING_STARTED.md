@@ -8,7 +8,7 @@ npm install @chronolog/peer-session
 node node_modules/@chronolog/peer-session/examples/reducer.mjs
 ```
 
-Expect `Counter: 3`. For the two-process reservation example, also install `@number0/iroh@1.2.0` and run `node node_modules/@chronolog/peer-session/examples/reservations.mjs`. [Browser playground](https://werg.github.io/chronolog/) · [Write your own reducer](https://werg.github.io/chronolog/tutorial.html)
+Expect `Counter: 3`. [Browser playground](https://werg.github.io/chronolog/) · [Write your own reducer](https://werg.github.io/chronolog/tutorial.html)
 
 The remaining commands run from a source checkout after `pnpm install --frozen-lockfile`.
 
@@ -30,18 +30,6 @@ export default {
 ```
 
 This code executes in the deterministic sandbox on each replica. The host chooses how to store bytes and when to submit or transmit an operation. To keep writes across restarts in Node, open a device with `openNativeDevice({ path, create: true })` from the native entrypoint. [Complete reducer example](../examples/reducer.mjs) · [Device and genesis setup](../examples/local-log.mjs)
-
-## Reserve a seat offline
-
-Run `pnpm tsx examples/reservations.mjs --interactive`. Alice and Bob run in separate Node processes with independent signing keys and stores. Alice creates the schema and sends its signed facts to Bob. The peers then work independently. Each checks that the seat is free and updates its holder in a single transaction. Both queries succeed against their local histories.
-
-Press Enter. The peers connect over QUIC and exchange missing operations. Alice authored her reservation at time 10 and Bob at time 20. Both replicas now accept Alice’s operation and reject Bob’s with `already_reserved`. His signature and operation ID still identify the original attempt. The demo asserts that both peers return the same SQL row and partition roots. Repeat with `--bob-dials` to change which writer initiates the connection. Pass `--bob-first` to give Bob the earlier signed timestamp and see the winner change. [Reservation source](../examples/reservations.mjs) · [Iroh guide](IROH.md)
-
-## Restart and inspect a reservation
-
-The source example gives each peer a SQLite device file in a temporary directory. Bob writes offline and exits. A new Node process reopens his device by path and his session by log ID. Alice sends only the identifiers before reconnection. Bob checks his identity, the SQL row and his original accepted receipt before either peer opens its replication link. The temporary directory is removed at exit by default. Pass `--keep` to retain it and print Bob’s database path, log ID and operation ID. After the demo exits, use those three arguments with `pnpm tsx examples/inspect-reservation.mjs DEVICE LOG_ID OP_ID` to inspect his receipt offline. The diagnostic reads the receipt and winning row from that database each time.
-
-Run `pnpm tsx examples/reservations.mjs --json` for the diagnostic. Each JSON record contains the original receipt’s order tuple (signed millisecond timestamp, full author key, operation ID), its outcome before and after sync, and the winning tuple. The application stores `op_id()` beside the seat holder inside the successful SQL transaction. Looking up that ID with `inspectOperation` identifies the winner even when the caller has only the losing reservation ID and seat number. This causal explanation depends on the application's schema. Generic receipts report an outcome and rejection code.
 
 ## Compare history admission
 

@@ -2,7 +2,7 @@
 
 ## npm handoff
 
-The tutorial needs only `@chronolog/peer-session`. The optional Iroh example installs the upstream `@number0/iroh` binding. The session archive bundles the Chronolog code it needs. The packer, portable authority verifier and signals-only package can have their own releases when people need those entry points.
+The tutorial needs only `@chronolog/peer-session`. The session archive bundles the Chronolog code it needs. The packer, portable authority verifier and signals-only package can have their own releases when people need those entry points.
 
 The published Pages archive has SHA-256 `85f18aa9fcf906474c7196a4da17800ac67edaebbfa630eada98a9533add3482`. Download and verify the bytes before publishing:
 
@@ -29,7 +29,7 @@ git commit -m "Release peer-session patch"
 git push origin main
 ```
 
-The workflow compares the package version before and after the entire push. On a change, it builds the universal archive with the manifest version, runs the platform and installed-package checks, and publishes the tested Linux archive with GitHub OIDC. A separate job installs that exact version from npm, checks its integrity and runs the counter, durable Iroh demo and admission trace. Tag pushes and manual runs can still build release evidence. Ordinary development archives retain their Git suffix.
+The workflow compares the package version before and after the entire push. On a change, it builds the universal archive with the manifest version, runs the platform and installed-package checks, and publishes the tested Linux archive with GitHub OIDC. A separate job installs that exact version from npm, checks its integrity and runs the counter and admission trace. Tag pushes and manual runs can still build release evidence. Ordinary development archives retain their Git suffix.
 
 ## Maintaining the Pages deployment
 

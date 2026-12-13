@@ -26,20 +26,6 @@ node node_modules/@chronolog/peer-session/examples/reducer.mjs
 
 Continue with [Getting started](docs/GETTING_STARTED.md) or [Building on Chronolog (External DX)](docs/EXTERNAL_DX.md) for the `chronolog` CLI, TypeScript reducer types, npm package catalog (umbrella vs à la carte), and testing harness.
 
-**Run a log with no server.** From a checkout, `pnpm peer` creates a public or private log, admits members, and syncs devices directly over Iroh. There is no hosted service to run: a device that stays online serves the log to the others, and peers can find each other from the log ID alone through the BitTorrent mainline DHT.
-
-```sh
-pnpm install --frozen-lockfile
-pnpm peer init ./alice && pnpm peer init ./bob
-pnpm peer create ./alice --member ./bob/member.json   # add --private for a private log
-pnpm peer join ./bob ./alice/join.json
-pnpm peer serve ./alice                                # prints a ticket; leave it running
-pnpm peer sync ./bob <ticket>                          # in a second terminal
-pnpm peer read ./bob
-```
-
-[Hostless logs](docs/HOSTLESS.md) covers admitting and removing members, key rotation, live follow, DHT discovery and the limits: the tool carries a built-in notes application, and a log is available only while some peer that holds it is online.
-
 ## Transactional eventual consistency
 
 **[Try it in your browser](https://werg.github.io/chronolog/)** · [Write a two-peer reducer](https://werg.github.io/chronolog/tutorial.html)
@@ -48,7 +34,7 @@ In the browser demo, Alice and Bob both book the last seat while offline, and ea
 
 ![The browser demo after both replicas exchanged operations: each lists the requests in its own arrival order, and both agree that Bob holds the seat](docs/images/reservations.png)
 
-To run it from a checkout, use Node.js 22.15+ and pnpm 10.12.4: `pnpm install --frozen-lockfile`, then `pnpm demo` serves the same page locally. `pnpm tsx examples/reservations.mjs --interactive` runs Alice and Bob as separate Node processes. Bob's process exits after his offline write, reopens his SQLite device, and then synchronizes with Alice over Iroh. A receipt inspector shows which signed transaction ended up holding the seat. [Restart and inspect a reservation](docs/GETTING_STARTED.md#restart-and-inspect-a-reservation)
+To run it from a checkout, use Node.js 22.15+ and pnpm 10.12.4: `pnpm install --frozen-lockfile`, then `pnpm demo` serves the same page locally.
 
 ## Design overview
 
@@ -74,7 +60,7 @@ Applications can instead pin a public interpretation that selects a proposal's c
 
 A log's signed genesis pins its initial code and rules. Application bindings, permissions, membership, key groups, seals, branches, build trust, mounts and publications can evolve through signed operations under the log's governance. Seals can make selected rules permanent. The default chronological interpreter also has a native incremental index tied to its exact source identity; custom interpreters execute in the deterministic sandbox.
 
-The surrounding infrastructure can be untrusted. Private application data is encrypted per key group, while public control state is committed separately. A blind host can replay the public control plane without application decryption keys. Mirrors serve content by hash, and deterministic outputs can be recomputed by a receiver. Iroh, WebRTC, WebSocket and HTTP carry the same facts and referenced content.
+The surrounding infrastructure can be untrusted. Private application data is encrypted per key group, while public control state is committed separately. A blind host can replay the public control plane without application decryption keys. Mirrors serve content by hash, and deterministic outputs can be recomputed by a receiver. WebRTC, WebSocket and HTTP carry the same facts and referenced content.
 
 Logs can fork, import reviewed operations, mount verified snapshots and exchange verified observations. Independent logs provide independent mutable owners; component topics within a log share one atomic application boundary.
 
@@ -105,7 +91,7 @@ Peers merge their sets by union. Under the default chronological interpretation,
 (author timestamp, author public key, operation id)
 ```
 
-This default does not require an ordering service. A different pinned interpretation can select an explicit proposed sequence; consensus acceptance then requires the corresponding agreement and execution evidence. Replication remains set reconciliation over Iroh, WebRTC, WebSocket or HTTP, with referenced content fetched on demand by hash.
+This default does not require an ordering service. A different pinned interpretation can select an explicit proposed sequence; consensus acceptance then requires the corresponding agreement and execution evidence. Replication remains set reconciliation over WebRTC, WebSocket or HTTP, with referenced content fetched on demand by hash.
 
 Because every replica executes in the same order, transitions need not commute: a reducer may depend on what came before it. In the reservation example, SQLite checks that the seat is free inside the same transaction that claims it. See the [CRDT contract](docs/CRDT_CONTRACT.md).
 
@@ -261,7 +247,7 @@ Chronolog ships pinned standard reducer modules that a log pins at genesis. They
 | Interpretation and application | Exact pinned chronological index or metered custom interpretation; shared QuickJS-NG, SQLite and pure WebAssembly executor. |
 | Application storage | Memory, browser IndexedDB, or Node SQLite behind one content-addressed graph. |
 | Native agreement | Rust raft-rs and Malachite processes; bounded IPC, authenticated transport, durable safety journals and verified revision adoption. |
-| Replication | Iroh, WebRTC, WebSocket, HTTP and untrusted content mirrors. |
+| Replication | WebRTC, WebSocket, HTTP and untrusted content mirrors. |
 
 The [architecture reference](docs/ARCHITECTURE.md#runtime-architecture-and-portability) documents module and format names. Native agreement hosts require their separately built, hash-pinned Rust engine binaries. The application runtime remains available independently in Node, browsers and edge environments.
 
@@ -271,7 +257,7 @@ The application runtime requires **Node.js >= 22.15** outside the browser and ha
 - **Browsers:** each tab's dedicated Worker owns keys, storage and reducer execution over shared multi-tab IndexedDB; the page itself stays light ([browser storage](docs/browser-storage.md)).
 - **Edge runtimes such as Cloudflare Workers:** the sandboxes accept pre-compiled WebAssembly modules, and the blind-host kernel and content mirror do not depend on Node.
 
-Replicate with [Iroh](docs/IROH.md), WebRTC, WebSocket, or HTTP. Devices can also sync with no server at all: see [Hostless logs](docs/HOSTLESS.md). The [session API](packages/peer-session/README.md) documents every entry point.
+Replicate with WebRTC, WebSocket, or HTTP. The [session API](packages/peer-session/README.md) documents every entry point.
 
 ---
 
@@ -290,7 +276,6 @@ pnpm package:session     # standalone @chronolog/peer-session tarball (zero nati
 ## Documentation
 
 - [Getting started](docs/GETTING_STARTED.md): the counter, the reservation demo, restart and inspection, and the admission trace.
-- [Hostless logs](docs/HOSTLESS.md): running a public or private log between your own devices over Iroh with no hosted service, including admission and removal, live follow and DHT discovery.
 - [Chronolog architecture](docs/ARCHITECTURE.md): the full reference this README summarizes, including [Core Architecture](docs/ARCHITECTURE.md#core-architecture).
 - [Datalog formal specification](docs/DATALOG_SPEC.md): normative value universe, Biscuit-style syntax, stratification, prolly-tree proof keys and evaluator parity law for `@chronolog/datalog`.
 - [Post-quantum cryptography](docs/POST_QUANTUM_CRYPTOGRAPHY.md): ML-DSA-65, pure ML-KEM-768, and Key-Tagged TreeKEM.

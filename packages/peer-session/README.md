@@ -1,6 +1,6 @@
 # `@chronolog/peer-session`
 
-The local-first Chronolog session runtime: signed authoring, deterministic replay, key groups, admission, CAS content, replication over Iroh, WebRTC, WebSocket and HTTP, browser tab owners, a blind-host kernel, and a WinterCG CAS mirror. It has no native C/C++ build step and needs Node.js 22.15 or newer outside the browser.
+The local-first Chronolog session runtime: signed authoring, deterministic replay, key groups, admission, CAS content, replication over WebRTC, WebSocket and HTTP, browser tab owners, a blind-host kernel, and a WinterCG CAS mirror. It has no native C/C++ build step and needs Node.js 22.15 or newer outside the browser.
 
 ## Try the installed package
 
@@ -11,7 +11,7 @@ npm install @chronolog/peer-session
 node node_modules/@chronolog/peer-session/examples/reducer.mjs
 ```
 
-The counter prints `Counter: 3`. Install `@number0/iroh@1.2.0` and run the bundled `examples/reservations.mjs` to connect two Node processes. In releases with the durable example, pass `--keep` to retain the SQLite devices and use `examples/inspect-reservation.mjs` to look up the operation again after exit. The bundled `examples/admission-trace.mjs` replays fixed signed inputs and checks the expected roots for open and signed-frontier admission.
+The counter prints `Counter: 3`.
 
 ## Entrypoints
 
@@ -26,7 +26,6 @@ The counter prints `Counter: 3`. Install `@number0/iroh@1.2.0` and run the bundl
 | `@chronolog/peer-session/worker` | Browser Worker | `openBrowserDevice`, `requestPersistentStorage`, `persistentStorageState`, `wipeBrowserProfile`, `browserProfileDatabases`, `createApplicationSession`, `createApplicationOwner`, `serveTabWorkerOwner`, `probeBrowserCapabilities`, `openWorkerWebRtcConnection`, `connectHttpSync`, `FACTS_SOURCE_STORE`. |
 | `@chronolog/peer-session/webrtc` | Universal | `openWebRtcConnection`, `connectApplicationWebRtc`, `serveWorkerWebRtcConnections`, `openWorkerWebRtcConnection`. |
 | `@chronolog/peer-session/webrtc-native` | Node.js | Pure-JS WebRTC via `werift` (`createNativePeerConnection`, `createNativeAudioTrack`, `connectNativeApplicationWebRtc`). |
-| `@chronolog/peer-session/iroh` | Node.js | `dialIrohPeer`, `acceptIrohPeer` and `frameIrohConnection` over two QUIC streams. |
 | `@chronolog/peer-session/websocket` | Universal | `openWebSocketConnection`, `frameWebSocketPeerConnection`. |
 | `@chronolog/peer-session/testing` | Universal | Consumer reducer & convergence test harness (`createReducerTest`, `createTestLog`, `testReplayDeterminism`) plus snapshot-bundle codecs (`encodeSnapshotBundle`, `openSnapshotBundle`, `snapshotCoverage`). |
 | `@chronolog/peer-session/reducer-types` | TypeScript / Universal | Portable reducer TypeScript interfaces (`ReducerModule`, `ReducerContext`, `ReducerTx`, `ChronologSqliteDb`, etc.) and `typedReducer()`. |

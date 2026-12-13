@@ -1,5 +1,3 @@
-import { Endpoint, EndpointAddr } from '@number0/iroh'
-import { acceptIrohPeer, dialIrohPeer, IROH_ALPN } from './iroh.js'
 import { createHash } from 'node:crypto'
 import { createServer } from 'node:http'
 import { syncBuiltinESMExports } from 'node:module'
@@ -38,20 +36,6 @@ function signaling(): readonly [PeerSignaling, PeerSignaling] {
     { messages: right.messages(), send: async value => { left.push(structuredClone(value)) }, close: () => right.close() },
   ]
 }
-async function iroh(): Promise<readonly [FramedPeerConnection, FramedPeerConnection]> {
-  async function bind() {
-    const builder = Endpoint.builder()
-    builder.applyMinimal()
-    builder.bindAddr('127.0.0.1:0')
-    builder.alpns([Array.from(new TextEncoder().encode(IROH_ALPN))])
-    const endpoint = await builder.bind()
-    cleanup.push(() => endpoint.close())
-    return endpoint
-  }
-  const [a, b] = await Promise.all([bind(), bind()])
-  return Promise.all([dialIrohPeer(a, new EndpointAddr(b.id(), null, b.boundSockets())), acceptIrohPeer(b)])
-}
-
 async function rtc(): Promise<readonly [FramedPeerConnection, FramedPeerConnection]> {
   const [a, b] = signaling()
   const factory = () => createNativePeerConnection({}, { iceInterfaceAddresses: { udp4: '127.0.0.1' }, iceAdditionalHostAddresses: ['127.0.0.1'], iceUseIpv6: false, iceUseTcp: false })
@@ -131,13 +115,13 @@ async function relay() {
 }
 
 describe('actual encrypted content transport qualification', () => {
-  for (const transport of ['rtc', 'websocket-relay', 'iroh'] as const) it(`${transport}: interrupts an in-flight chunk, reopens cached bytes, reconnects and resumes with authenticated retention`, async () => {
+  for (const transport of ['rtc', 'websocket-relay'] as const) it(`${transport}: interrupts an in-flight chunk, reopens cached bytes, reconnects and resumes with authenticated retention`, async () => {
     const f = await sessionFixture(), a = await f.open(0)
     let b = await f.open(1)
     cleanup.push(async () => { await Promise.all([a.close(), b.close()]) })
     const ws = transport === 'websocket-relay' ? await relay() : undefined
     if (ws !== undefined) cleanup.push(() => ws.close())
-    const connection = () => transport === 'iroh' ? iroh() : ws === undefined ? rtc() : ws.pair()
+    const connection = () => ws === undefined ? rtc() : ws.pair()
     const bytes = payload(CONTENT_CHUNK_BYTES * 3 + 37), reference = await a.content.put(bytes), manifest = (await a.content.source().manifest(reference))!
     const hashes = manifest.chunks.map(chunk => chunk.hash), counts = new Map<string, number>(), casGet = a.cas.get.bind(a.cas)
     const entered = deferred<void>(), gate = deferred<void>()
@@ -158,7 +142,7 @@ describe('actual encrypted content transport qualification', () => {
     expect(a.diagnostics()).toEqual([])
     let links = await connect()
     const firstDiagnostics = a.diagnostics()
-    expect(firstDiagnostics).toHaveLength(1); expect(firstDiagnostics[0]).toMatchObject({ peerId: b.identity.publicKey, kind: transport === 'iroh' ? 'direct' : 'unknown' })
+    expect(firstDiagnostics).toHaveLength(1); expect(firstDiagnostics[0]).toMatchObject({ peerId: b.identity.publicKey, kind: 'unknown' })
     expect(firstDiagnostics[0]!.sentReliableBytes).toBeGreaterThan(0); expect(firstDiagnostics[0]!.receivedReliableBytes).toBeGreaterThan(0)
     expect('sentBytes' in firstDiagnostics[0]!).toBe(false); expect(a.status.connectionRevision).toBe(physicalRevision + 1)
     Reflect.set(firstDiagnostics[0]!, 'peerId', 'forged-copy'); expect(a.diagnostics()[0]!.peerId).toBe(b.identity.publicKey)
