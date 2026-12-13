@@ -1,0 +1,902 @@
+//! Port of `instrumentWasmModule` (`packages/materializer/src/wasm-instrumentation.ts`) for the
+//! `wasi-proc-v3` admission: production policy, WASI + `chronolog_proc` + `wasi_ext` +
+//! `chronolog_pages` imports, no exception handling, memory clamped to `maxMemoryBytes`.
+//!
+//! The output must be byte-identical to the TypeScript rewriter: the metered module, not the
+//! source, is what every engine runs, so fuel, call depth, `memory.grow` refusal and NaN
+//! canonicalization come from these bytes. `proofs/wasi/host` checks the two rewriters agree on
+//! every fixture and on a generated corpus.
+
+use alloc::collections::BTreeMap;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+use alloc::format;
+
+pub const WASM_MAX_CALL_DEPTH: i64 = 1024;
+pub const WASM_LOCALS_PER_DEPTH_UNIT: u64 = 16;
+const WASM_BULK_BYTES_SHIFT: u8 = 6;
+pub const WASM_FUEL_GLOBAL_EXPORT: &str = "__chronolog_fuel";
+pub const WASM_DEPTH_GLOBAL_EXPORT: &str = "__chronolog_depth";
+pub const WASM_GROW_REFUSED_GLOBAL_EXPORT: &str = "__chronolog_grow_refused";
+
+/// `WasmModuleRejectedError(reason)`; the runtime maps every reason to `wasi:module_rejected`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rejected(pub String);
+
+type R<T> = Result<T, Rejected>;
+
+fn rej<T>(reason: &str) -> R<T> {
+    Err(Rejected(reason.to_string()))
+}
+
+const ALLOWED_CHRONOLOG_IMPORTS: &[&str] = &["sha256", "cas_put", "cas_get"];
+const ALLOWED_PAGES_IMPORTS: &[&str] = &["open", "size", "read", "write", "truncate", "commit", "close"];
+const ALLOWED_PROC_IMPORTS: &[&str] = &[
+    "log_query", "sql_query", "sql_exec", "source_query", "source_push", "user_lookup", "topic_write",
+    "cas_get", "cas_put", "sha256", "sha1", "deflate_raw", "inflate_raw",
+    "spawn", "last_out_len", "read_last_out", "poll_event", "await_input",
+    "tty_size", "present_frame",
+];
+const WASI_EXT_PARAMS: &[(&str, usize)] = &[
+    ("pipe", 1), ("dup2", 2), ("posix_spawn", 7), ("waitpid", 3), ("mmap", 7),
+    ("munmap", 2), ("mprotect", 3), ("msync", 3), ("sock_open", 3), ("sock_bind", 3),
+    ("sock_listen", 2), ("sock_accept", 2), ("sock_connect", 3), ("sock_poll", 3),
+    ("tty_get", 2), ("tty_set", 3), ("sig_next", 1), ("proc_ids", 1),
+];
+
+const FLOAT32_NAN_OPS: &[u8] = &[0x8d, 0x8e, 0x8f, 0x90, 0x91, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0xb6];
+const FLOAT64_NAN_OPS: &[u8] = &[0x9b, 0x9c, 0x9d, 0x9e, 0x9f, 0xa0, 0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0xbb];
+
+fn is_num(t: u8) -> bool {
+    matches!(t, 0x7f | 0x7e | 0x7d | 0x7c)
+}
+fn is_ref(t: u8) -> bool {
+    matches!(t, 0x70 | 0x6f)
+}
+
+struct Reader<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Reader { bytes, pos: 0 }
+    }
+    fn done(&self) -> bool {
+        self.pos >= self.bytes.len()
+    }
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+    fn byte(&mut self) -> R<u8> {
+        let Some(b) = self.bytes.get(self.pos).copied() else { return rej("unexpected_end") };
+        self.pos += 1;
+        Ok(b)
+    }
+    fn u32(&mut self) -> R<u32> {
+        let mut result: u64 = 0;
+        for i in 0..5 {
+            let b = self.byte()?;
+            result += u64::from(b & 0x7f) << (7 * i);
+            if b & 0x80 == 0 {
+                if result > 0xffff_ffff {
+                    return rej("leb_overflow");
+                }
+                return Ok(result as u32);
+            }
+        }
+        rej("leb_too_long")
+    }
+    fn skip_sleb(&mut self, max: usize) -> R<()> {
+        for _ in 0..max {
+            if self.byte()? & 0x80 == 0 {
+                return Ok(());
+            }
+        }
+        rej("leb_too_long")
+    }
+    fn s33(&mut self) -> R<u32> {
+        let mut result: u64 = 0;
+        for i in 0..5 {
+            let b = self.byte()?;
+            result += u64::from(b & 0x7f) << (7 * i);
+            if b & 0x80 == 0 {
+                if b & 0x40 != 0 {
+                    return rej("blocktype_negative");
+                }
+                return Ok(result as u32);
+            }
+        }
+        rej("leb_too_long")
+    }
+    fn skip(&mut self, n: usize) -> R<()> {
+        if self.pos + n > self.bytes.len() {
+            return rej("unexpected_end");
+        }
+        self.pos += n;
+        Ok(())
+    }
+    fn name(&mut self) -> R<&'a str> {
+        let len = self.u32()? as usize;
+        let start = self.pos;
+        self.skip(len)?;
+        // decodeUtf8 is fatal; a validated module always has UTF-8 names.
+        core::str::from_utf8(&self.bytes[start..start + len]).map_err(|_| Rejected("invalid_utf8".into()))
+    }
+}
+
+pub fn encode_u32(out: &mut Vec<u8>, n: u32) {
+    let mut v = n;
+    loop {
+        let mut b = (v & 0x7f) as u8;
+        v >>= 7;
+        if v != 0 {
+            b |= 0x80;
+        }
+        out.push(b);
+        if v == 0 {
+            break;
+        }
+    }
+}
+
+pub fn encode_s64(out: &mut Vec<u8>, n: i64) {
+    let mut v = n;
+    loop {
+        let b = (v & 0x7f) as u8;
+        v >>= 7;
+        if (v == 0 && b & 0x40 == 0) || (v == -1 && b & 0x40 != 0) {
+            out.push(b);
+            return;
+        }
+        out.push(b | 0x80);
+    }
+}
+
+fn read_val_type(r: &mut Reader) -> R<u8> {
+    let t = r.byte()?;
+    if !is_num(t) && !is_ref(t) {
+        return if t == 0x7b { rej("simd") } else { Err(Rejected(format!("valtype_0x{t:x}"))) };
+    }
+    Ok(t)
+}
+
+struct Limits {
+    min: u32,
+    max: Option<u32>,
+    shared: bool,
+}
+
+fn read_limits(r: &mut Reader, table: bool) -> R<Limits> {
+    let flags = r.byte()?;
+    if flags > 1 {
+        return rej(if table { "table_limits" } else if flags & 2 != 0 { "shared_memory" } else { "memory64" });
+    }
+    let min = r.u32()?;
+    let max = if flags & 1 != 0 { Some(r.u32()?) } else { None };
+    Ok(Limits { min, max, shared: flags & 2 != 0 })
+}
+
+fn skip_const_expr(r: &mut Reader) -> R<()> {
+    loop {
+        let op = r.byte()?;
+        match op {
+            0x0b => return Ok(()),
+            0x41 => r.skip_sleb(5)?,
+            0x42 => r.skip_sleb(10)?,
+            0x43 => r.skip(4)?,
+            0x44 => r.skip(8)?,
+            0x23 => {
+                r.u32()?;
+            }
+            0xd2 => {
+                r.u32()?;
+            }
+            0xd0 => {
+                r.byte()?;
+            }
+            _ => return Err(Rejected(format!("const_expr_0x{op:x}"))),
+        }
+    }
+}
+
+/// Skip the immediates of `op`; returns the 0xFC sub-opcode, else -1.
+fn skip_immediates(r: &mut Reader, op: u8) -> R<i64> {
+    match op {
+        0x02 | 0x03 | 0x04 => {
+            match r.peek() {
+                Some(b) if b == 0x40 || is_num(b) || is_ref(b) => r.pos += 1,
+                Some(0x7b) => return rej("simd"),
+                _ => {
+                    r.s33()?;
+                }
+            }
+            Ok(-1)
+        }
+        0x0c | 0x0d | 0x10 => {
+            r.u32()?;
+            Ok(-1)
+        }
+        0x0e => {
+            let n = r.u32()?;
+            for _ in 0..=n {
+                r.u32()?;
+            }
+            Ok(-1)
+        }
+        0x11 => {
+            r.u32()?;
+            r.u32()?;
+            Ok(-1)
+        }
+        0x1c => {
+            let n = r.u32()?;
+            for _ in 0..n {
+                read_val_type(r)?;
+            }
+            Ok(-1)
+        }
+        0x20..=0x26 => {
+            r.u32()?;
+            Ok(-1)
+        }
+        0x28..=0x3e => {
+            let align = r.u32()?;
+            if align & 0x40 != 0 {
+                return rej("multi_memory");
+            }
+            r.u32()?;
+            Ok(-1)
+        }
+        0x3f | 0x40 => {
+            if r.byte()? != 0 {
+                return rej("multi_memory");
+            }
+            Ok(-1)
+        }
+        0x41 => r.skip_sleb(5).map(|_| -1),
+        0x42 => r.skip_sleb(10).map(|_| -1),
+        0x43 => r.skip(4).map(|_| -1),
+        0x44 => r.skip(8).map(|_| -1),
+        0x45..=0xc4 => Ok(-1),
+        0xd0 => {
+            if !is_ref(r.byte()?) {
+                return rej("ref_null_type");
+            }
+            Ok(-1)
+        }
+        0xd1 => Ok(-1),
+        0xd2 => {
+            r.u32()?;
+            Ok(-1)
+        }
+        0xfc => {
+            let sub = r.u32()?;
+            match sub {
+                0..=7 => {}
+                8 => {
+                    r.u32()?;
+                    if r.byte()? != 0 {
+                        return rej("multi_memory");
+                    }
+                }
+                9 => {
+                    r.u32()?;
+                }
+                10 => {
+                    if r.byte()? != 0 || r.byte()? != 0 {
+                        return rej("multi_memory");
+                    }
+                }
+                11 => {
+                    if r.byte()? != 0 {
+                        return rej("multi_memory");
+                    }
+                }
+                _ => return Err(Rejected(format!("table_bulk_0xfc_{sub}"))),
+            }
+            Ok(i64::from(sub))
+        }
+        0x00 | 0x01 | 0x05 | 0x0b | 0x0f | 0x1a | 0x1b => Ok(-1),
+        _ => {
+            let feature = match op {
+                0xfd => "simd".to_string(),
+                0xfe => "threads".to_string(),
+                0xfb => "gc".to_string(),
+                0x12 | 0x13 => "tail_call".to_string(),
+                0x06..=0x0a | 0x18 | 0x19 | 0x1f => "exceptions".to_string(),
+                _ => format!("opcode_0x{op:x}"),
+            };
+            Err(Rejected(feature))
+        }
+    }
+}
+
+fn charge_sequence(out: &mut Vec<u8>, fuel_global: u32, cost: i64) {
+    if cost <= 0 {
+        return;
+    }
+    out.push(0x23);
+    encode_u32(out, fuel_global);
+    out.push(0x42);
+    encode_s64(out, cost);
+    out.extend_from_slice(&[0x7d, 0x24]);
+    encode_u32(out, fuel_global);
+    out.push(0x23);
+    encode_u32(out, fuel_global);
+    out.extend_from_slice(&[0x42, 0x00, 0x53, 0x04, 0x40, 0x00, 0x0b]);
+}
+
+fn bulk_charge_sequence(out: &mut Vec<u8>, fuel_global: u32, scratch: u32) {
+    out.push(0x22);
+    encode_u32(out, scratch);
+    out.push(0x23);
+    encode_u32(out, fuel_global);
+    out.push(0x20);
+    encode_u32(out, scratch);
+    out.extend_from_slice(&[0xad, 0x42, WASM_BULK_BYTES_SHIFT, 0x88, 0x7d, 0x24]);
+    encode_u32(out, fuel_global);
+    out.push(0x23);
+    encode_u32(out, fuel_global);
+    out.extend_from_slice(&[0x42, 0x00, 0x53, 0x04, 0x40, 0x00, 0x0b]);
+}
+
+fn canonicalize_f32(out: &mut Vec<u8>, s: u32) {
+    out.push(0x22);
+    encode_u32(out, s);
+    out.extend_from_slice(&[0x43, 0x00, 0x00, 0xc0, 0x7f, 0x20]);
+    encode_u32(out, s);
+    out.push(0x20);
+    encode_u32(out, s);
+    out.extend_from_slice(&[0x5b, 0x1b]);
+}
+
+fn canonicalize_f64(out: &mut Vec<u8>, s: u32) {
+    out.push(0x22);
+    encode_u32(out, s);
+    out.extend_from_slice(&[0x44, 0, 0, 0, 0, 0, 0, 0xf8, 0x7f, 0x20]);
+    encode_u32(out, s);
+    out.push(0x20);
+    encode_u32(out, s);
+    out.extend_from_slice(&[0x61, 0x1b]);
+}
+
+fn depth_enter_sequence(out: &mut Vec<u8>, g: u32, weight: i64) {
+    out.push(0x23);
+    encode_u32(out, g);
+    out.push(0x41);
+    encode_s64(out, weight);
+    out.extend_from_slice(&[0x6a, 0x24]);
+    encode_u32(out, g);
+    out.push(0x23);
+    encode_u32(out, g);
+    out.push(0x41);
+    encode_s64(out, WASM_MAX_CALL_DEPTH);
+    out.extend_from_slice(&[0x4b, 0x04, 0x40, 0x00, 0x0b]);
+}
+
+fn depth_exit_sequence(g: u32, weight: i64) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.push(0x23);
+    encode_u32(&mut out, g);
+    out.push(0x41);
+    encode_s64(&mut out, weight);
+    out.push(0x6b);
+    out.push(0x24);
+    encode_u32(&mut out, g);
+    out
+}
+
+fn grow_check_sequence(out: &mut Vec<u8>, grow_global: u32, delta: u32, result: u32, max_pages: i64) {
+    out.push(0x22);
+    encode_u32(out, result);
+    out.extend_from_slice(&[0x41, 0x7f, 0x46, 0x04, 0x40, 0x3f, 0x00, 0xad, 0x20]);
+    encode_u32(out, delta);
+    out.extend_from_slice(&[0xad, 0x7c, 0x42]);
+    encode_s64(out, max_pages);
+    out.extend_from_slice(&[0x58, 0x04, 0x40, 0x41, 0x01, 0x24]);
+    encode_u32(out, grow_global);
+    out.extend_from_slice(&[0x00, 0x0b, 0x0b, 0x20]);
+    encode_u32(out, result);
+}
+
+struct FunctionMetering<'a> {
+    fuel_global: u32,
+    depth_global: u32,
+    grow_global: u32,
+    memory_max_pages: i64,
+    result_block_type: &'a [u8],
+    parameter_weight: u64,
+}
+
+#[allow(unused_assignments)]
+fn instrument_function_body(body: &[u8], type_param_count: u32, m: &FunctionMetering) -> R<Vec<u8>> {
+    let mut r = Reader::new(body);
+    let local_groups = r.u32()?;
+    let mut locals = Vec::new();
+    let mut local_count: u64 = u64::from(type_param_count);
+    let mut local_weight: u64 = m.parameter_weight;
+    for _ in 0..local_groups {
+        let n = r.u32()?;
+        let t = read_val_type(&mut r)?;
+        local_count += u64::from(n);
+        local_weight += u64::from(n) * if t == 0x7b { 4 } else { 1 };
+        if local_count > 50_000 {
+            return rej("too_many_locals");
+        }
+        encode_u32(&mut locals, n);
+        locals.push(t);
+    }
+    let scratch_i32 = local_count as u32;
+    let scratch_f32 = scratch_i32 + 1;
+    let scratch_f64 = scratch_i32 + 2;
+    let scratch_grow = scratch_i32 + 3;
+    let mut out = Vec::with_capacity(body.len() * 2 + 64);
+    encode_u32(&mut out, local_groups + 4);
+    out.extend_from_slice(&locals);
+    out.extend_from_slice(&[0x01, 0x7f, 0x01, 0x7d, 0x01, 0x7c, 0x01, 0x7f]);
+    let weight = 1 + ((local_weight + 3) / WASM_LOCALS_PER_DEPTH_UNIT) as i64;
+    let exit = depth_exit_sequence(m.depth_global, weight);
+    depth_enter_sequence(&mut out, m.depth_global, weight);
+    out.push(0x02);
+    out.extend_from_slice(m.result_block_type);
+
+    let mut segment: Vec<u8> = Vec::new();
+    let mut cost: i64 = 0;
+    let mut depth: i64 = 1;
+    let mut finished = false;
+    macro_rules! close_segment {
+        () => {{
+            charge_sequence(&mut out, m.fuel_global, cost);
+            out.extend_from_slice(&segment);
+            segment.clear();
+            cost = 0;
+        }};
+    }
+    while !r.done() {
+        if finished {
+            return rej("code_after_function_end");
+        }
+        let start = r.pos;
+        let op = r.byte()?;
+        let sub = skip_immediates(&mut r, op)?;
+        cost += 1;
+        if op == 0xfc && (sub == 8 || sub == 10 || sub == 11) {
+            bulk_charge_sequence(&mut segment, m.fuel_global, scratch_i32);
+        }
+        if op == 0x0f {
+            segment.extend_from_slice(&exit);
+        }
+        if op == 0x40 {
+            segment.push(0x22);
+            encode_u32(&mut segment, scratch_i32);
+        }
+        segment.extend_from_slice(&body[start..r.pos]);
+        if op == 0x40 {
+            grow_check_sequence(&mut segment, m.grow_global, scratch_i32, scratch_grow, m.memory_max_pages);
+        }
+        if FLOAT32_NAN_OPS.contains(&op) {
+            canonicalize_f32(&mut segment, scratch_f32);
+        } else if FLOAT64_NAN_OPS.contains(&op) {
+            canonicalize_f64(&mut segment, scratch_f64);
+        }
+        match op {
+            0x02 | 0x04 => depth += 1,
+            0x03 => {
+                depth += 1;
+                close_segment!();
+            }
+            0x05 => close_segment!(),
+            0x0b => {
+                depth -= 1;
+                if depth == 0 {
+                    finished = true;
+                } else {
+                    close_segment!();
+                }
+            }
+            _ => {}
+        }
+    }
+    if !finished {
+        return rej("function_body_unterminated");
+    }
+    close_segment!();
+    out.extend_from_slice(&exit);
+    out.push(0x0b);
+    Ok(out)
+}
+
+/// The result of metering one module.
+pub struct Metered {
+    pub bytes: Vec<u8>,
+    /// Declared memory maximum after clamping, in bytes (0 without a memory).
+    pub max_memory_bytes: u64,
+}
+
+/// `instrumentWasmModule(bytes, { allowWasiImports, allowPagesImports, allowProcImports,
+/// allowExceptions: false, memoryMaxBytes })`. `validate` stands in for `WebAssembly.validate`.
+pub fn instrument(bytes: &[u8], memory_max_bytes: u64, validate: impl Fn(&[u8]) -> bool) -> R<Metered> {
+    let clamp_pages: u64 = memory_max_bytes / 65_536;
+    if bytes.len() < 8 || bytes[0..4] != [0x00, 0x61, 0x73, 0x6d] {
+        return rej("bad_magic");
+    }
+    if bytes[4..8] != [1, 0, 0, 0] {
+        return rej("bad_version");
+    }
+    if !validate(bytes) {
+        return rej("invalid_module");
+    }
+    let mut sections: Vec<(u8, &[u8])> = Vec::new();
+    let mut top = Reader::new(bytes);
+    top.pos = 8;
+    while !top.done() {
+        let id = top.byte()?;
+        let size = top.u32()? as usize;
+        let start = top.pos;
+        top.skip(size)?;
+        sections.push((id, &bytes[start..start + size]));
+    }
+
+    let mut type_param_counts: Vec<u32> = Vec::new();
+    let mut type_param_bytes: Vec<&[u8]> = Vec::new();
+    let mut type_param_weights: Vec<u64> = Vec::new();
+    let mut type_results: Vec<Vec<u8>> = Vec::new();
+    let mut imported_funcs: u32 = 0;
+    let mut func_types: Vec<u32> = Vec::new();
+    let mut defined_globals: u32 = 0;
+    let mut has_tag_section = false;
+    let mut memory_max_bytes_out: u64 = 0;
+    let mut memories = 0u32;
+    let mut export_names: Vec<&str> = Vec::new();
+    let mut code_bodies: Option<Vec<&[u8]>> = None;
+    let mut memory_section: Option<Vec<u8>> = None;
+
+    let memory_limits = |reader: &mut Reader, memories: &mut u32, max_out: &mut u64| -> R<Vec<u8>> {
+        *memories += 1;
+        if *memories > 1 {
+            return rej("multi_memory");
+        }
+        let lim = read_limits(reader, false)?;
+        if u64::from(lim.min) > clamp_pages {
+            return rej("memory_limit");
+        }
+        let max_pages = match lim.max {
+            None => clamp_pages,
+            Some(m) => u64::from(m).min(clamp_pages),
+        };
+        *max_out = max_pages * 65_536;
+        let mut out = Vec::new();
+        out.push(if lim.shared { 3 } else { 1 });
+        encode_u32(&mut out, lim.min);
+        encode_u32(&mut out, max_pages as u32);
+        Ok(out)
+    };
+
+    for &(id, body) in &sections {
+        let mut s = Reader::new(body);
+        match id {
+            0 => continue,
+            1 => {
+                let n = s.u32()?;
+                for _ in 0..n {
+                    if s.byte()? != 0x60 {
+                        return rej("non_func_type");
+                    }
+                    let params = s.u32()?;
+                    let start = s.pos;
+                    let mut weight = 0u64;
+                    for _ in 0..params {
+                        weight += if read_val_type(&mut s)? == 0x7b { 4 } else { 1 };
+                    }
+                    type_param_bytes.push(&body[start..s.pos]);
+                    let results = s.u32()?;
+                    let mut rt = Vec::new();
+                    for _ in 0..results {
+                        rt.push(read_val_type(&mut s)?);
+                    }
+                    type_param_counts.push(params);
+                    type_param_weights.push(weight);
+                    type_results.push(rt);
+                }
+            }
+            2 => {
+                let n = s.u32()?;
+                for _ in 0..n {
+                    let module = s.name()?;
+                    let field = s.name()?;
+                    let kind = s.byte()?;
+                    if kind == 4 {
+                        return rej("tag_import_forbidden");
+                    }
+                    let allowed_chronolog = module == "chronolog" && kind == 0 && ALLOWED_CHRONOLOG_IMPORTS.contains(&field);
+                    let allowed_wasi = module == "wasi_snapshot_preview1" && kind == 0;
+                    let allowed_pages = module == "chronolog_pages" && kind == 0 && ALLOWED_PAGES_IMPORTS.contains(&field);
+                    let allowed_ext = module == "wasi_ext" && kind == 0;
+                    let allowed_proc = module == "chronolog_proc" && kind == 0 && ALLOWED_PROC_IMPORTS.contains(&field);
+                    if !allowed_chronolog && !allowed_wasi && !allowed_pages && !allowed_proc && !allowed_ext {
+                        return Err(Rejected(format!("import_forbidden:{module}.{field}")));
+                    }
+                    let ty = s.u32()? as usize;
+                    if allowed_ext {
+                        let expected = WASI_EXT_PARAMS.iter().find(|(name, _)| *name == field).map(|(_, n)| *n);
+                        let ok = match (type_param_bytes.get(ty), type_results.get(ty), expected) {
+                            (Some(params), Some(results), Some(count)) => {
+                                params.len() == count
+                                    && params.iter().enumerate().all(|(i, &t)| t == if field == "mmap" && i == 5 { 0x7e } else { 0x7f })
+                                    && results.len() == 1
+                                    && results[0] == 0x7f
+                            }
+                            _ => false,
+                        };
+                        if !ok {
+                            return Err(Rejected(format!("import_signature:{module}.{field}")));
+                        }
+                    }
+                    func_types.push(ty as u32);
+                    imported_funcs += 1;
+                }
+            }
+            3 => {
+                let n = s.u32()?;
+                for _ in 0..n {
+                    func_types.push(s.u32()?);
+                }
+            }
+            4 => {
+                let n = s.u32()?;
+                for _ in 0..n {
+                    if !is_ref(s.byte()?) {
+                        return rej("table_type");
+                    }
+                    read_limits(&mut s, true)?;
+                }
+            }
+            5 => {
+                let n = s.u32()?;
+                if memories + n > 1 {
+                    return rej("multi_memory");
+                }
+                for _ in 0..n {
+                    let limits = memory_limits(&mut s, &mut memories, &mut memory_max_bytes_out)?;
+                    let mut sec = Vec::new();
+                    encode_u32(&mut sec, 1);
+                    sec.extend_from_slice(&limits);
+                    memory_section = Some(sec);
+                }
+            }
+            6 => {
+                let n = s.u32()?;
+                for _ in 0..n {
+                    read_val_type(&mut s)?;
+                    s.byte()?;
+                    skip_const_expr(&mut s)?;
+                }
+                defined_globals = n;
+            }
+            7 => {
+                let n = s.u32()?;
+                for _ in 0..n {
+                    export_names.push(s.name()?);
+                    let kind = s.byte()?;
+                    if kind == 4 {
+                        return rej("tag_export_forbidden");
+                    }
+                    s.u32()?;
+                }
+            }
+            8 => return rej("start_function"),
+            10 => {
+                let n = s.u32()?;
+                let mut bodies = Vec::new();
+                for _ in 0..n {
+                    let size = s.u32()? as usize;
+                    let start = s.pos;
+                    s.skip(size)?;
+                    bodies.push(&body[start..start + size]);
+                }
+                code_bodies = Some(bodies);
+            }
+            13 => {
+                has_tag_section = true;
+                continue;
+            }
+            9 | 11 | 12 => {}
+            _ => return Err(Rejected(format!("section_{id}"))),
+        }
+    }
+    if has_tag_section {
+        return rej("exceptions");
+    }
+    if export_names
+        .iter()
+        .any(|n| *n == WASM_FUEL_GLOBAL_EXPORT || *n == WASM_DEPTH_GLOBAL_EXPORT || *n == WASM_GROW_REFUSED_GLOBAL_EXPORT)
+    {
+        return rej("reserved_export");
+    }
+    let body_count = code_bodies.as_ref().map_or(0, |b| b.len());
+    if body_count as u64 != func_types.len() as u64 - u64::from(imported_funcs) {
+        return rej("function_code_mismatch");
+    }
+
+    let fuel_global = defined_globals;
+    let depth_global = defined_globals + 1;
+    let grow_global = defined_globals + 2;
+    let new_globals: [[u8; 5]; 3] = [[0x7e, 0x01, 0x42, 0x00, 0x0b], [0x7f, 0x01, 0x41, 0x00, 0x0b], [0x7f, 0x01, 0x41, 0x00, 0x0b]];
+    let export_entry = |name: &str, index: u32| -> Vec<u8> {
+        let mut e = Vec::new();
+        encode_u32(&mut e, name.len() as u32);
+        e.extend_from_slice(name.as_bytes());
+        e.push(0x03);
+        encode_u32(&mut e, index);
+        e
+    };
+    let new_exports = [
+        export_entry(WASM_FUEL_GLOBAL_EXPORT, fuel_global),
+        export_entry(WASM_DEPTH_GLOBAL_EXPORT, depth_global),
+        export_entry(WASM_GROW_REFUSED_GLOBAL_EXPORT, grow_global),
+    ];
+
+    let mut extra_types: Vec<Vec<u8>> = Vec::new();
+    let mut extra_type_index: BTreeMap<Vec<u8>, u32> = BTreeMap::new();
+    let mut block_types: Vec<Vec<u8>> = Vec::with_capacity(body_count);
+    for i in 0..body_count {
+        let type_index = func_types[imported_funcs as usize + i] as usize;
+        let Some(results) = type_results.get(type_index) else { return rej("type_index") };
+        let mut bt = Vec::new();
+        if results.is_empty() {
+            bt.push(0x40);
+        } else if results.len() == 1 {
+            bt.push(results[0]);
+        } else if type_param_counts[type_index] == 0 {
+            encode_s64(&mut bt, type_index as i64);
+        } else {
+            let index = match extra_type_index.get(results) {
+                Some(&i) => i,
+                None => {
+                    let index = (type_results.len() + extra_types.len()) as u32;
+                    let mut t = alloc::vec![0x60, 0x00];
+                    encode_u32(&mut t, results.len() as u32);
+                    t.extend_from_slice(results);
+                    extra_types.push(t);
+                    extra_type_index.insert(results.clone(), index);
+                    index
+                }
+            };
+            encode_s64(&mut bt, i64::from(index));
+        }
+        block_types.push(bt);
+    }
+
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len() * 2);
+    out.extend_from_slice(&bytes[0..8]);
+    fn emit(out: &mut Vec<u8>, id: u8, parts: &[&[u8]]) {
+        let len: usize = parts.iter().map(|p| p.len()).sum();
+        out.push(id);
+        encode_u32(out, len as u32);
+        for p in parts {
+            out.extend_from_slice(p);
+        }
+    }
+    fn append_entries(body: &[u8], entries: &[&[u8]]) -> R<Vec<u8>> {
+        let mut s = Reader::new(body);
+        let n = s.u32()?;
+        let mut v = Vec::new();
+        encode_u32(&mut v, n + entries.len() as u32);
+        v.extend_from_slice(&body[s.pos..]);
+        for e in entries {
+            v.extend_from_slice(e);
+        }
+        Ok(v)
+    }
+    let rank = |id: u8| -> u32 {
+        match id {
+            13 => 55,
+            12 => 95,
+            _ => u32::from(id) * 10,
+        }
+    };
+    let mut global_done = false;
+    let mut export_done = false;
+    let globals_only: Vec<u8> = {
+        let mut v = alloc::vec![3u8];
+        for g in &new_globals {
+            v.extend_from_slice(g);
+        }
+        v
+    };
+    let exports_only: Vec<u8> = {
+        let mut v = alloc::vec![3u8];
+        for e in &new_exports {
+            v.extend_from_slice(e);
+        }
+        v
+    };
+    let emit_missing_before = |out: &mut Vec<u8>, id: u8, global_done: &mut bool, export_done: &mut bool| {
+        if !*global_done && rank(id) > 60 {
+            emit(out, 6, &[&globals_only]);
+            *global_done = true;
+        }
+        if !*export_done && rank(id) > 70 {
+            emit(out, 7, &[&exports_only]);
+            *export_done = true;
+        }
+    };
+    let global_entries: Vec<&[u8]> = new_globals.iter().map(|g| g.as_slice()).collect();
+    let export_entries: Vec<&[u8]> = new_exports.iter().map(|e| e.as_slice()).collect();
+    for &(id, body) in &sections {
+        if id == 0 {
+            continue;
+        }
+        emit_missing_before(&mut out, id, &mut global_done, &mut export_done);
+        if id == 1 && !extra_types.is_empty() {
+            let entries: Vec<&[u8]> = extra_types.iter().map(|t| t.as_slice()).collect();
+            let v = append_entries(body, &entries)?;
+            emit(&mut out, 1, &[&v]);
+            continue;
+        }
+        if id == 6 {
+            let v = append_entries(body, &global_entries)?;
+            emit(&mut out, 6, &[&v]);
+            global_done = true;
+            continue;
+        }
+        if id == 7 {
+            let v = append_entries(body, &export_entries)?;
+            emit(&mut out, 7, &[&v]);
+            export_done = true;
+            continue;
+        }
+        if id == 5 {
+            if let Some(sec) = &memory_section {
+                emit(&mut out, 5, &[sec]);
+                continue;
+            }
+        }
+        if id == 10 {
+            if let Some(bodies) = &code_bodies {
+                let mut content = Vec::with_capacity(body.len() * 2);
+                encode_u32(&mut content, bodies.len() as u32);
+                for (i, fn_body) in bodies.iter().enumerate() {
+                    let ty = func_types[imported_funcs as usize + i] as usize;
+                    let Some(&params) = type_param_counts.get(ty) else { return rej("type_index") };
+                    let instrumented = instrument_function_body(
+                        fn_body,
+                        params,
+                        &FunctionMetering {
+                            fuel_global,
+                            depth_global,
+                            grow_global,
+                            memory_max_pages: (memory_max_bytes_out / 65_536) as i64,
+                            result_block_type: &block_types[i],
+                            parameter_weight: type_param_weights[ty],
+                        },
+                    )?;
+                    encode_u32(&mut content, instrumented.len() as u32);
+                    content.extend_from_slice(&instrumented);
+                }
+                emit(&mut out, 10, &[&content]);
+                continue;
+            }
+        }
+        emit(&mut out, id, &[body]);
+    }
+    emit_missing_before(&mut out, 11, &mut global_done, &mut export_done);
+    Ok(Metered { bytes: out, max_memory_bytes: memory_max_bytes_out })
+}
+
+/// `WebAssembly.validate` restricted to the features the rewriter admits. Modules that use any
+/// other feature are rejected by the rewriter on every engine, so the verdict is the same.
+pub fn validate(bytes: &[u8]) -> bool {
+    use wasmparser::{Validator, WasmFeatures};
+    let features = WasmFeatures::MUTABLE_GLOBAL
+        | WasmFeatures::SATURATING_FLOAT_TO_INT
+        | WasmFeatures::SIGN_EXTENSION
+        | WasmFeatures::MULTI_VALUE
+        | WasmFeatures::BULK_MEMORY
+        | WasmFeatures::REFERENCE_TYPES
+        | WasmFeatures::FLOATS
+        | WasmFeatures::GC_TYPES;
+    Validator::new_with_features(features).validate_all(bytes).is_ok()
+}

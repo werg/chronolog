@@ -1,0 +1,25 @@
+[package]
+name = "chronolog-wasi-prover"
+version = "0.1.0"
+edition = "2021"
+description = "Run, prove and jet-build wasi-proc-v3 process statements"
+
+[[bin]]
+name = "chronolog-wasi-prover"
+path = "src/main.rs"
+
+[dependencies]
+chronolog-wasi-proof-core = { path = "../core", features = ["reference"] }
+serde_json = "1"
+sha2 = "0.10.9"
+wasmparser = { version = "0.228.0", default-features = false, features = ["validate", "features", "std"] }
+risc0-zkvm = { version = "=3.1.0", default-features = false, features = ["std", "client", "prove", "disable-dev-mode"], optional = true }
+risc0-binfmt = { version = "=3.0.6", optional = true }
+risc0-build = { version = "=3.0.7", features = ["unstable"], optional = true }
+chronolog-wasi-methods = { path = "../methods", optional = true }
+bincode = { version = "=1.3.3", optional = true }
+risc0-zkos-v1compat = { version = "=2.2.3", optional = true }
+
+[features]
+default = []
+zkvm = ["dep:risc0-zkvm", "dep:risc0-binfmt", "dep:risc0-build", "dep:chronolog-wasi-methods", "dep:bincode", "dep:risc0-zkos-v1compat"]

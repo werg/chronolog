@@ -1,0 +1,18 @@
+[package]
+name = "chronolog-wasi-fixture-sum"
+version = "0.1.0"
+edition = "2021"
+description = "Differential fixture: a small Rust coreutil (wc + sha256sum via chronolog_proc)"
+
+[workspace]
+
+[[bin]]
+name = "sum"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

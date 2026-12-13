@@ -1,0 +1,18 @@
+[package]
+name = "chronolog-wasi-verifier"
+version = "0.1.0"
+edition = "2021"
+description = "Portable verifier for wasi-proc-v3 process receipts (library ABI and WASI command)"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "zk"
+path = "src/bin/zk.rs"
+
+[dependencies]
+risc0-zkvm = { version = "=3.1.0", default-features = false, features = ["std", "disable-dev-mode"] }
+bincode = "=1.3.3"
+serde_json = "1"
+sha2 = "0.10.9"

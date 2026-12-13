@@ -1,0 +1,248 @@
+[
+ {
+  "name": "filter-count",
+  "request": {
+   "cwd": "/mnt",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxMemoryBytes": 16777216,
+   "module": "filter.wasm",
+   "args": [
+    "chronolog-filter",
+    "--count"
+   ],
+   "maxFuel": 20000000,
+   "stdin": "hello world\nthis is a test\n"
+  },
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v1\",\"profile\":\"wasi-proc-v3\",\"io\":\"stdio/v1\",\"module\":\"cas:sha256-2bd6bf1b45bf5e92e79893379f9a46e6b020c1f4b38636fdee72049c4c2954f3\",\"metered\":\"f003e11b765024c6e6084f24a04628f2205ba836a136eafa6f7b744404238cb3\",\"maxMemoryBytes\":16777216,\"preState\":\"2600693bc3127b87d45d590e56f51c8050167e3946a26e2a5f0a4810a2ec2cc0\",\"input\":\"5444fa25a87d6f25dc782c797b24515e88cb9e309c4c7d90d2a0b391e39f232c\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"3711b443ab1650bcf9fca77c6e69c3f9e743899e8913d06448bb5ba84b5ae1f4\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":20000000,\"used\":5910}}"
+ },
+ {
+  "name": "filter-upper",
+  "request": {
+   "cwd": "/mnt",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxMemoryBytes": 16777216,
+   "module": "filter.wasm",
+   "args": [
+    "chronolog-filter",
+    "--upper"
+   ],
+   "maxFuel": 20000000,
+   "stdin": "Mixed Case\nlines\n",
+   "env": {
+    "LANG": "C.UTF-8"
+   }
+  },
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v1\",\"profile\":\"wasi-proc-v3\",\"io\":\"stdio/v1\",\"module\":\"cas:sha256-2bd6bf1b45bf5e92e79893379f9a46e6b020c1f4b38636fdee72049c4c2954f3\",\"metered\":\"f003e11b765024c6e6084f24a04628f2205ba836a136eafa6f7b744404238cb3\",\"maxMemoryBytes\":16777216,\"preState\":\"06a5ae73e39089c4fa1fd8beac441e5e0d33ea8a5cae0be1ad3acc047a2ea89f\",\"input\":\"517e00ccaf3f631ad84b3993df0531b4b8f023a25519224bbdd71a8c86e7c705\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"d30c8c4e9432bbfa411adb0924a993edad9110c4efe517bc52bc62ea70e36f6f\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":20000000,\"used\":2730}}"
+ },
+ {
+  "name": "filter-help",
+  "request": {
+   "cwd": "/mnt",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxMemoryBytes": 16777216,
+   "module": "filter.wasm",
+   "args": [
+    "chronolog-filter",
+    "--help"
+   ],
+   "maxFuel": 20000000
+  },
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v1\",\"profile\":\"wasi-proc-v3\",\"io\":\"stdio/v1\",\"module\":\"cas:sha256-2bd6bf1b45bf5e92e79893379f9a46e6b020c1f4b38636fdee72049c4c2954f3\",\"metered\":\"f003e11b765024c6e6084f24a04628f2205ba836a136eafa6f7b744404238cb3\",\"maxMemoryBytes\":16777216,\"preState\":\"827771e3e25220c18521c0528abd8cf10392716753be2ad05b769cc1e11818cf\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"fdc58dfda92449ed6aaecce59c0e525193ad9a82e6261c6934a98504929fa9b2\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":20000000,\"used\":1662}}"
+ },
+ {
+  "name": "filter-fuel",
+  "request": {
+   "cwd": "/mnt",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxMemoryBytes": 16777216,
+   "module": "filter.wasm",
+   "args": [
+    "chronolog-filter",
+    "--lower"
+   ],
+   "maxFuel": 3000,
+   "stdin": "ABC\nABC\nABC\nABC\nABC\nABC\nABC\nABC\nABC\nABC\nABC\nABC\nABC\nABC\nABC\nABC\nABC\nABC\nABC\nABC\nABC\nABC\nABC\nABC\nABC\nABC\nABC\nABC\nABC\nABC\nABC\nABC\nABC\nABC\nABC\nABC\nABC\nABC\nABC\nABC\nABC\nABC\nABC\nABC\nABC\nABC\nABC\nABC\nABC\nABC\n"
+  },
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v1\",\"profile\":\"wasi-proc-v3\",\"io\":\"stdio/v1\",\"module\":\"cas:sha256-2bd6bf1b45bf5e92e79893379f9a46e6b020c1f4b38636fdee72049c4c2954f3\",\"metered\":\"f003e11b765024c6e6084f24a04628f2205ba836a136eafa6f7b744404238cb3\",\"maxMemoryBytes\":16777216,\"preState\":\"35cd1614ca084f694013f57e66e399389c25563089e0a24c763a99bca66070f8\",\"input\":\"57717dbc3d77e4f0a58c4d3fe55f08597ed6674eabfa424b256d56e0c65465a6\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"0f4356ae1f04a16f606a83020a6d6589fa26ea4feab7332169aed736b4d93458\",\"outcome\":\"fuel_exhausted\",\"exitCode\":null,\"fuel\":{\"limit\":3000,\"used\":3000}}"
+ },
+ {
+  "name": "sum-sort",
+  "request": {
+   "cwd": "/mnt",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxMemoryBytes": 16777216,
+   "module": "sum.wasm",
+   "args": [
+    "sum",
+    "--sort"
+   ],
+   "maxFuel": 20000000,
+   "stdin": "pear\napple\nfig banana\n",
+   "env": {
+    "GREETING": "hi there",
+    "Z": "1"
+   }
+  },
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v1\",\"profile\":\"wasi-proc-v3\",\"io\":\"stdio/v1\",\"module\":\"cas:sha256-1886302f9a115ec457a7e8b279781062476bc0eb01bc31ba26acfceb442a674e\",\"metered\":\"c60087c28905e2a52165af806a54881380b659aea03a731aba4e5a00f61f17c1\",\"maxMemoryBytes\":16777216,\"preState\":\"13dfdc8d3d3084597485cd188dc9aa1a47a08f7a8995c3d922b0c6415b68c376\",\"input\":\"6621b1733bffdfc3ffae8ec7a68345a8711faf265e8ff206960c84bd7ec63ff0\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"b093aed8112b51c430b0cb118e81f1b83518ae55ff2e18412805c0cb2441cf96\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":20000000,\"used\":41352}}"
+ },
+ {
+  "name": "sum-fail",
+  "request": {
+   "cwd": "/mnt",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxMemoryBytes": 16777216,
+   "module": "sum.wasm",
+   "args": [
+    "sum",
+    "--fail",
+    "7"
+   ],
+   "maxFuel": 20000000,
+   "stdinBase64": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0+P0BBQkNERUZHSElKS0xNTk9QUVJTVFVWV1hZWltcXV5fYGFiY2RlZmdoaWprbG1ub3BxcnN0dXZ3eHl6e3x9fn+AgYKDhIWGh4iJiouMjY6PkJGSk5SVlpeYmZqbnJ2en6ChoqOkpaanqKmqq6ytrq+wsbKztLW2t7i5uru8vb6/wMHCw8TFxsfIycrLzM3Oz9DR0tPU1dbX2Nna29zd3t/g4eLj5OXm5+jp6uvs7e7v8PHy8/T19vf4+fr7/P3+/w==",
+   "saltHex": "1111111111111111111111111111111111111111111111111111111111111111"
+  },
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v1\",\"profile\":\"wasi-proc-v3\",\"io\":\"stdio/v1\",\"module\":\"cas:sha256-1886302f9a115ec457a7e8b279781062476bc0eb01bc31ba26acfceb442a674e\",\"metered\":\"c60087c28905e2a52165af806a54881380b659aea03a731aba4e5a00f61f17c1\",\"maxMemoryBytes\":16777216,\"preState\":\"fd636fc39e3a1637e032792abd80e3169f8c2a18e54e7ba68545b8dd1d8bd58c\",\"input\":\"d9b4af09dc27770d51aa5d67c198cb733df5b837797bf30a205e3881ae2b50a7\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"f40ab151d8e2e2bc71c43fac27dfc620211485abada57b2285717f2e124f1b9c\",\"outcome\":\"exit\",\"exitCode\":7,\"fuel\":{\"limit\":20000000,\"used\":93548}}"
+ },
+ {
+  "name": "sum-fuel",
+  "request": {
+   "cwd": "/mnt",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxMemoryBytes": 16777216,
+   "module": "sum.wasm",
+   "args": [
+    "sum"
+   ],
+   "maxFuel": 40000,
+   "stdin": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+  },
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v1\",\"profile\":\"wasi-proc-v3\",\"io\":\"stdio/v1\",\"module\":\"cas:sha256-1886302f9a115ec457a7e8b279781062476bc0eb01bc31ba26acfceb442a674e\",\"metered\":\"c60087c28905e2a52165af806a54881380b659aea03a731aba4e5a00f61f17c1\",\"maxMemoryBytes\":16777216,\"preState\":\"dfb25d22d1dde00c3c0c16fed1b90f5c11874d00b34fc719f087073d3ef2116e\",\"input\":\"51895f6f762c16c54d9b4a20b66a07fa05333bba42b29dd66fbbc32b7727426a\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"0f4356ae1f04a16f606a83020a6d6589fa26ea4feab7332169aed736b4d93458\",\"outcome\":\"fuel_exhausted\",\"exitCode\":null,\"fuel\":{\"limit\":40000,\"used\":40000}}"
+ },
+ {
+  "name": "loop",
+  "request": {
+   "cwd": "/mnt",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxMemoryBytes": 16777216,
+   "module": "wat/loop.wasm",
+   "args": [
+    "loop"
+   ],
+   "maxFuel": 100000
+  },
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v1\",\"profile\":\"wasi-proc-v3\",\"io\":\"stdio/v1\",\"module\":\"cas:sha256-543bb8e3b8daf34cb910f9e64c40beb350f92a28a8f2ecde2acde490423552ba\",\"metered\":\"192293685161de9ce9de5921e62ebd0cf29197b860d0a4a1835520bc8c69e3cd\",\"maxMemoryBytes\":16777216,\"preState\":\"8483a4e07f560e75d82737f470526cad58d6db6ee20828d07cf8660610cc3f3d\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"0f4356ae1f04a16f606a83020a6d6589fa26ea4feab7332169aed736b4d93458\",\"outcome\":\"fuel_exhausted\",\"exitCode\":null,\"fuel\":{\"limit\":100000,\"used\":100000}}"
+ },
+ {
+  "name": "recurse",
+  "request": {
+   "cwd": "/mnt",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxMemoryBytes": 16777216,
+   "module": "wat/recurse.wasm",
+   "args": [
+    "recurse"
+   ],
+   "maxFuel": 20000000
+  },
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v1\",\"profile\":\"wasi-proc-v3\",\"io\":\"stdio/v1\",\"module\":\"cas:sha256-7156801d5f6cc17b457d0b3c3f1459b04b25b228a1187cf70423960cbf305cce\",\"metered\":\"f021587cf92bee24aadaffe2adb0318f00aa49bacd5a54ec39c01bcd8a2d7118\",\"maxMemoryBytes\":16777216,\"preState\":\"40559026a7acaaa3b814706f01584848eff1204f88f43e15ea942d1cfec3738b\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"f103310d0f615add265df882be83c15780b33bc0e649bf11eb4042295c7d4af7\",\"outcome\":\"stack_exhausted\",\"exitCode\":null,\"fuel\":{\"limit\":20000000,\"used\":5119}}"
+ },
+ {
+  "name": "trap",
+  "request": {
+   "cwd": "/mnt",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxMemoryBytes": 16777216,
+   "module": "wat/trap.wasm",
+   "args": [
+    "trap"
+   ],
+   "maxFuel": 20000000
+  },
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v1\",\"profile\":\"wasi-proc-v3\",\"io\":\"stdio/v1\",\"module\":\"cas:sha256-7bc08fbb9ebf0d4910ed0f908e8d7a9d35bd9819b67ccdf6597ea6caf3f51479\",\"metered\":\"8ca71ef8fab79f314f5c8e41dcec8c8e6aef878e7076df7433d9b257e022829d\",\"maxMemoryBytes\":16777216,\"preState\":\"b0453c0e93e12bc5fcdb3d49d6af6582b85dfff9a6b802ef8871bfc4b3541168\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"6f5ad42d0a1024599b2c558d838996a650e1d0534448c3a64f69b1337fc8afac\",\"outcome\":\"trapped\",\"exitCode\":null,\"fuel\":{\"limit\":20000000,\"used\":19}}"
+ },
+ {
+  "name": "exit",
+  "request": {
+   "cwd": "/mnt",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxMemoryBytes": 16777216,
+   "module": "wat/exit.wasm",
+   "args": [
+    "exit"
+   ],
+   "maxFuel": 20000000
+  },
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v1\",\"profile\":\"wasi-proc-v3\",\"io\":\"stdio/v1\",\"module\":\"cas:sha256-bf7b91734b30c5f8d8bbf72497678a97ec55f76dbdd1fb940177e274795f37df\",\"metered\":\"31cc07911357f65cabc81a66cd1e6767564ec9c9dbafd72b50722f473113cb5f\",\"maxMemoryBytes\":16777216,\"preState\":\"847c433a2ca935073ffe545c844b10bdb7a21ebce734bb811dc10fe148b7e2c6\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"84b064c9117d51519ae3fc2a653419c0fa09fca5164936df68789b0060e02c47\",\"outcome\":\"exit\",\"exitCode\":3,\"fuel\":{\"limit\":20000000,\"used\":34}}"
+ },
+ {
+  "name": "float",
+  "request": {
+   "cwd": "/mnt",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxMemoryBytes": 16777216,
+   "module": "wat/float.wasm",
+   "args": [
+    "float"
+   ],
+   "maxFuel": 20000000
+  },
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v1\",\"profile\":\"wasi-proc-v3\",\"io\":\"stdio/v1\",\"module\":\"cas:sha256-92f5d6054820ff18e30c44da62b08bd1b055dbf10ddfc76726daab8fff83fc9b\",\"metered\":\"95ef2695bfc79109f250b3711df76d9d876d879458ca6b73328e2416dd0256ef\",\"maxMemoryBytes\":16777216,\"preState\":\"ecbf953a56301a3e0c2847d1ccad51172e7a248e129e636c75898e60b11e3e39\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"4b6e733804ab33ab05db60b16418cb7739063394d8e1b1f5ef62f75fd605fcb6\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":20000000,\"used\":5028}}"
+ },
+ {
+  "name": "grow",
+  "request": {
+   "cwd": "/mnt",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxMemoryBytes": 16777216,
+   "module": "wat/grow.wasm",
+   "args": [
+    "grow"
+   ],
+   "maxFuel": 20000000
+  },
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v1\",\"profile\":\"wasi-proc-v3\",\"io\":\"stdio/v1\",\"module\":\"cas:sha256-46b0ffd8a73095440fa31536ade79337d4bda059baf75944e64c7d89e1660b7e\",\"metered\":\"11244219a6b1960e1e0060b061a58d3e36a27f1bbbf3f4bb9e8fd43e6349b2ec\",\"maxMemoryBytes\":16777216,\"preState\":\"998cf74488f4f31fc7325af7d7889810a1d6d95521df464fcb1e7c26b4129fce\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"65a9c3327cdf84e38fa652c65fee942ac39ee7afdd2360ecdcafd3d60f679f43\",\"outcome\":\"exit\",\"exitCode\":4,\"fuel\":{\"limit\":20000000,\"used\":20}}"
+ },
+ {
+  "name": "rejected",
+  "request": {
+   "cwd": "/mnt",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxMemoryBytes": 16777216,
+   "module": "wat/rejected.wasm",
+   "args": [
+    "rejected"
+   ],
+   "maxFuel": 20000000
+  },
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v1\",\"profile\":\"wasi-proc-v3\",\"io\":\"stdio/v1\",\"module\":\"cas:sha256-dfefaef7d38bbf179adc616e7d531524c02129f15c9059c8d2f07dd636631dba\",\"metered\":null,\"maxMemoryBytes\":16777216,\"preState\":\"41cdd85c46889b4696c536c057d717f40d780d18ffc7061fe219b30191132ba5\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"9ef23d9654a455cc7fa4b036e3b6665218ca27acd958389d5cec8f8dc130372e\",\"outcome\":\"module_rejected\",\"exitCode\":null,\"fuel\":{\"limit\":20000000,\"used\":0}}"
+ },
+ {
+  "name": "unsupported",
+  "request": {
+   "cwd": "/mnt",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxMemoryBytes": 16777216,
+   "module": "wat/unsupported.wasm",
+   "args": [
+    "unsupported"
+   ],
+   "maxFuel": 20000000
+  },
+  "unprovable": "UNSUPPORTED_IMPORT"
+ }
+]
