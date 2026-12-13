@@ -296,12 +296,12 @@ describe('a proved run on a jet', () => {
     // The jet image does not verify as the reference, and a record naming another module is refused.
     const asReference = await putWasiProcessProof(st.cas, {
       engine: 'reference', image: WASI_PROCESS_REFERENCE_IMAGE_ID, receipt: jetFile('receipt.bin'), journal: new TextDecoder().decode(jetFile('journal.json')),
-      executables: proof.executables, output: verdict.output, reads: verdict.reads!,
+      executables: proof.executables, output: verdict.output!, reads: verdict.reads!,
     })
     await expect(verifyWasiProcessProof(st.cas, asReference, { verifierWasm })).rejects.toThrow('WASI_PROCESS_PROOF_INVALID')
     const otherModule = await putWasiProcessProof(st.cas, {
       engine: 'jet', image: built.image, jet: { ...built.jet, modules: [proof.executables[0]!.module.replace(/.$/u, c => (c === '0' ? '1' : '0'))] },
-      receipt: jetFile('receipt.bin'), journal: new TextDecoder().decode(jetFile('journal.json')), executables: proof.executables, output: verdict.output, reads: verdict.reads!,
+      receipt: jetFile('receipt.bin'), journal: new TextDecoder().decode(jetFile('journal.json')), executables: proof.executables, output: verdict.output!, reads: verdict.reads!,
     })
     await expect(verifyWasiProcessProof(st.cas, otherModule, { verifierWasm, trustedJetImages })).rejects.toThrow('WASI_PROCESS_JET_MISMATCH')
     const request = { fn: st.fn, inputs: st.inputs, context: st.context }
