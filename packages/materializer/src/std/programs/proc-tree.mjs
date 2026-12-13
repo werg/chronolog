@@ -44,8 +44,16 @@ function parseTty(raw) {
     cols,
     rows,
     ...(raw.raw === true ? { raw: true } : {}),
+    ...(raw.echo === true ? { echo: true } : {}),
     ...(raw.blockingStdin === false ? { blockingStdin: false } : {}),
   };
+}
+
+// The guest owns its terminal mode: publish what the last quantum left so terminals can follow it.
+function withMode(tty, mode) {
+  if (!tty || !mode || typeof mode !== 'object') return tty;
+  return parseTty({ cols: tty.cols, rows: tty.rows, raw: mode.raw === true, echo: mode.echo === true,
+    ...(tty.blockingStdin === false ? { blockingStdin: false } : {}) });
 }
 
 function normalizeState(state) {
@@ -322,6 +330,7 @@ function runOneQuantum(cur, proc, tx, ctx, opts) {
     stdoutDelta: typeof out.stdoutDelta === 'string' ? out.stdoutDelta : '',
     stderr: typeof out.stderr === 'string' ? out.stderr : proc.stderr,
     frame: out.frame !== undefined ? out.frame : (proc.frame ?? null),
+    tty: withMode(proc.tty, out.tty),
   };
   const driveCommands = out.commands ?? [];
   // Check even trusted claim outputs and unrestricted processes before staging them.
