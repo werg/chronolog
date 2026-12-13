@@ -231,3 +231,79 @@ it('protects generated VFS conflict targets and permits authorized administrator
   const unlocked = await vfsHarness({ policy, topics: { ...vfsTopics, wm: { demoLock: false } } })
   expect(await unlocked.run('writeFile', { path: '/demo/p', text: 'yes' })).toMatchObject({ ok: true })
 })
+
+describe('files stored by reference keep their bytes when changed in place', () => {
+  /** Deterministic bytes, over two copy chunks. */
+  const body = new Uint8Array(2_500_000).map((_, i) => (i * 31 + (i >> 9)) & 0xff)
+  const run = async () => {
+    const h = await vfsHarness({ maxFuel: 2_000_000 })
+    const big = casRef((await putBlobDag(h.cas, body, 'public')).hash)
+    const small = casRef((await putBlobDag(h.cas, utf8('elephant'), 'public')).hash)
+    const usage = []
+    for (const [command, args] of [
+      ['writeFile', { path: '/big', casRef: big }], ['append', { path: '/big', text: '!' }],
+      ['writeFile', { path: '/mid', casRef: small }], ['writeRange', { path: '/mid', offset: 2, text: 'EP' }],
+      ['writeFile', { path: '/cut', casRef: small }], ['truncate', { path: '/cut', size: 3 }],
+    ] as const) {
+      const out = await h.run(command, args)
+      expect(out, `${command} ${args.path}`).toMatchObject({ ok: true })
+      usage.push(out.usage)
+    }
+    return { h, usage }
+  }
+
+  it('starts an append, an offset write or a truncate from the blob, the same on every replica', async () => {
+    const { h, usage } = await run()
+    const expected = new Uint8Array(body.length + 1)
+    expected.set(body)
+    expected[body.length] = '!'.charCodeAt(0)
+    expect(equalBytes((await h.readFile('/big'))!, expected)).toBe(true)
+    expect(new TextDecoder().decode((await h.readFile('/mid'))!)).toBe('elEPhant')
+    expect(new TextDecoder().decode((await h.readFile('/cut'))!)).toBe('ele')
+    // The changed file now lives in pages.
+    expect(await h.query('stat', { path: '/big' })).toMatchObject({ size: body.length + 1, pageRoot: expect.stringMatching(/^cas:sha256-/u) })
+    expect(await h.query('stat', { path: '/big' })).not.toHaveProperty('ref')
+    const again = await run()
+    expect(again.h.state()).toEqual(h.state())
+    expect(again.usage).toEqual(usage)
+  }, 120_000)
+
+  it('refuses a change to a file whose blob is another size, unreadable or missing, leaving it as it was', async () => {
+    const h = await vfsHarness()
+    const elephant = casRef((await putBlobDag(h.cas, utf8('elephant'), 'public')).hash)
+    expect(await h.run('writeFile', { path: '/liar', ref: elephant, size: 5 })).toMatchObject({ ok: true })
+    expect(await h.run('append', { path: '/liar', text: '!' })).toMatchObject({ ok: false, code: 'vfs:ref_size_mismatch' })
+    expect(await h.query('stat', { path: '/liar' })).toMatchObject({ ref: elephant, size: 5, pageRoot: null })
+    expect(await h.run('writeFile', { path: '/far', ref: 'https://example.invalid/far', size: 3 })).toMatchObject({ ok: true })
+    expect(await h.run('truncate', { path: '/far', size: 1 })).toMatchObject({ ok: false, code: 'vfs:ref_unreadable' })
+    // A blob this replica lacks interrupts the change until it is fetched; nothing is written.
+    const absent = casRef('ab'.repeat(32))
+    expect(await h.run('writeFile', { path: '/absent', ref: absent, size: 4 })).toMatchObject({ ok: true })
+    const before = h.state()
+    await expect(h.run('append', { path: '/absent', text: '!' })).rejects.toThrow(`MISSING_DEPENDENCY:cas/${'ab'.repeat(32)}`)
+    expect(h.state()).toEqual(before)
+    expect(await h.query('stat', { path: '/absent' })).toMatchObject({ ref: absent, size: 4, pageRoot: null })
+  })
+})
+
+it('serves chronolog:blob blob@2 with read, and blob-stat@1 with size only', async () => {
+  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+  const source = "import * as blob from 'chronolog:blob';\nexport default { reduce(state, tx) { const ref = tx.payload.ref; return { ok: true, state: { size: blob.size(ref), read: typeof blob.read === 'function' ? Array.from(blob.read(ref, 2, 3)) : null } }; } };"
+  const module = casRef(await cas.put(utf8(source), [], 'public'))
+  const ref = casRef((await putBlobDag(cas, utf8('elephant'), 'public')).hash)
+  const sandbox = new QuickJsSandbox()
+  const reduce = async (builtins: Record<string, string>) => {
+    const res = await sandbox.invoke({
+      imports: { 'test/blob': module }, builtins, moduleSpecifier: 'test/blob', exportName: 'default', logId: LOG, topics: {}, config: {},
+      executionState: null, publicOnly: false, cas, casPartition: 'public', maxMemoryBytes: 64 * 1024 * 1024, maxFuel: 10_000,
+      method: 'reduce', state: null, payload: { ref }, readOnly: false,
+      tx: { logId: LOG, opId: '1'.padStart(64, '0'), author: 'c'.repeat(64), authorTimestampMs: 1, operationId: '1'.padStart(64, '0') },
+    })
+    return res.ok ? (res.value as { state: unknown }).state : res
+  }
+  expect(DEFAULT_RUNTIME_MANIFEST.builtins['chronolog:blob']).toBe('blob@2')
+  expect(await reduce(DEFAULT_RUNTIME_MANIFEST.builtins)).toEqual({ size: 8, read: [...utf8('eph')] })
+  expect(await reduce({ ...DEFAULT_RUNTIME_MANIFEST.builtins, 'chronolog:blob': 'blob-stat@1' })).toEqual({ size: 8, read: null })
+  expect(await reduce({ ...DEFAULT_RUNTIME_MANIFEST.builtins, 'chronolog:blob': 'blob@0' })).toMatchObject({ ok: false })
+  sandbox.dispose()
+})

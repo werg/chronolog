@@ -45,6 +45,11 @@ declare module 'chronolog:cas' {
 declare module 'chronolog:blob' {
   /** Logical bytes of a raw CAS leaf or canonical blob-DAG root; null for other linked nodes. */
   export function size(ref: string): number | null
+  /**
+   * `blob@2`: up to `length` (at most 16 MiB) bytes of a canonical blob DAG from `offset`, charged
+   * per byte; fewer at its end. A missing node interrupts the call until it is fetched.
+   */
+  export function read(ref: string, offset: number, length: number): Uint8Array
 }
 
 declare module 'chronolog:wasm' {

@@ -1,4 +1,4 @@
-import { size as blobSize } from 'chronolog:blob';
+import { read as blobRead, size as blobSize } from 'chronolog:blob';
 import { open as openPageFile } from 'chronolog:pages';
 import {
   createEmpty as prollyEmpty,
@@ -13,6 +13,8 @@ const VFS_FORMAT = 'chronolog-vfs/v2';
 const VFS_PROLLY_DOMAIN = 'chronolog/vfs/dentry/v1';
 const VALID_CONCURRENCY = new Set(['conflict-fork', 'strict-cas', 'append-only', 'lww']);
 const TREE_ROOT_REF = /^cas:sha256-[0-9a-f]{64}$/;
+/** Bytes copied per read when a file stored by reference moves into pages. */
+const REF_COPY_BYTES = 1024 * 1024;
 
 function canWrite(ctx, tx) {
   if (tx.guest !== undefined) return true;
@@ -343,9 +345,23 @@ export const vfsComponent = {
         if (size < 0) return { ok: false, code: 'vfs:invalid_size' };
         if (policy.max !== undefined && size > policy.max) return { ok: false, code: 'vfs:file_too_large' };
       } else {
+        // A file stored by reference keeps its bytes: an append, an offset write or a truncate
+        // starts from its blob, which moves into pages. The blob must be the size the entry records.
+        const fromRef = baseRoot === null && !!baseEntry && !baseEntry.pageRoot && typeof baseEntry.ref === 'string' &&
+          !(action === 'writeFile' && input.replace !== false) && (baseEntry.size ?? 0) > 0;
+        if (fromRef) {
+          const have = TREE_ROOT_REF.test(baseEntry.ref) ? blobSize(baseEntry.ref) : null;
+          if (typeof have !== 'number') return { ok: false, code: 'vfs:ref_unreadable', detail: path };
+          if (have !== baseEntry.size) return { ok: false, code: 'vfs:ref_size_mismatch', detail: path };
+        }
         // An existing file keeps the page size its root records.
         const pf = openPageFile(baseRoot, baseRoot === null ? { pageSize } : {});
         try {
+          if (fromRef) {
+            for (let at = 0; at < baseEntry.size; at += REF_COPY_BYTES) {
+              pf.write(at, blobRead(baseEntry.ref, at, Math.min(REF_COPY_BYTES, baseEntry.size - at)));
+            }
+          }
           if (baseRoot !== null) {
             if (Number.isSafeInteger(input.pageSize) && input.pageSize !== pf.pageSize()) {
               return { ok: false, code: 'vfs:page_size_mismatch', detail: path };
