@@ -313,7 +313,7 @@ describe('host intake of encrypted envelopes', () => {
     const writerPseudonym = createPseudonym()
     const genesis = await createLog(host, {
       creator: owner,
-      domains: [{ domain: 'private', label: group, isDefaultDomain: true, topics: ['notes'], order: 'arrival' }],
+      domains: [{ domain: 'private', label: group, isDefaultDomain: true, topics: ['notes'] }],
       initialGroups: [groupEpoch(group, groupKey, 1, [ownerPseudonym.publicKey, writerPseudonym.publicKey])],
       ...extra,
     })
@@ -402,7 +402,7 @@ describe('host intake of encrypted envelopes', () => {
     const owner = createLogIdentity({ accountId: 'acct:owner' })
     const genesis = await createLog(host, {
       creator: owner,
-      domains: [{ domain: 'pub', label: 'public', isDefaultDomain: true, topics: ['notes'], order: 'arrival' }],
+      domains: [{ domain: 'pub', label: 'public', isDefaultDomain: true, topics: ['notes'] }],
       ingressRateLimit: { maxPerWindow: 2, windowMs: 10_000 },
     })
     const post = () =>
@@ -462,7 +462,7 @@ describe('host actions need signed facts or signed requests', () => {
     const key1 = generateEpochKey()
     const genesis = await createLog(host, {
       creator: owner,
-      domains: [{ domain: 'team', label: group, isDefaultDomain: true, topics: ['notes'], order: 'arrival' }],
+      domains: [{ domain: 'team', label: group, isDefaultDomain: true, topics: ['notes'] }],
       initialGroups: [groupEpoch(group, key1)],
     })
     await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.publicKeyHex, role: 'writer' })
@@ -538,7 +538,7 @@ describe('host actions need signed facts or signed requests', () => {
     const pseudonym = createPseudonym()
     const genesis = await createLog(host, {
       creator: owner,
-      domains: [{ domain: 'team', label: group, isDefaultDomain: true, topics: ['notes'], order: 'arrival' }],
+      domains: [{ domain: 'team', label: group, isDefaultDomain: true, topics: ['notes'] }],
       initialGroups: [groupEpoch(group, key1, 1, [pseudonym.publicKey])],
     })
     const seal = (epochKey: Uint8Array, pseudonymSeed: Uint8Array) =>

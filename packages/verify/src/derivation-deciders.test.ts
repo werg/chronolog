@@ -54,7 +54,7 @@ async function setup(context: TestContext) {
     creator: owner,
     trustedIssuers: [issuer.publicKeyHex],
     domains: [
-      { domain: 'os', label: 'public', isDefaultDomain: true, topics: ['process'], order: 'arrival' },
+      { domain: 'os', label: 'public', isDefaultDomain: true, topics: ['process'] },
     ],
   })
   const app = await LogApplicationSession.open({

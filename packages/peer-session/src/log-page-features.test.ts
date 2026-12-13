@@ -13,7 +13,7 @@ async function notesLog(topics: readonly string[] = ['notes']) {
   const peer = createLogIdentity()
   const genesis = await createLog(host, {
     creator: owner,
-    domains: [{ domain: 'notes', label: 'public', isDefaultDomain: true, topics: [...topics], order: 'arrival' }],
+    domains: [{ domain: 'notes', label: 'public', isDefaultDomain: true, topics: [...topics] }],
   })
   await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: peer.publicKeyHex, role: 'writer' })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
@@ -183,7 +183,7 @@ describe('members name themselves', () => {
     const phone = createLogIdentity({ accountId: 'user:ada' })
     const genesis = await createLog(host, {
       creator: laptop,
-      domains: [{ domain: 'notes', label: 'public', isDefaultDomain: true, topics: ['notes'], order: 'arrival' }],
+      domains: [{ domain: 'notes', label: 'public', isDefaultDomain: true, topics: ['notes'] }],
     })
     await admitPrincipal(host, genesis.logId, { admitter: laptop, principalHex: phone.publicKeyHex, role: 'writer', accountId: 'user:ada' })
     const a = await LogApplicationSession.open({ genesis, identity: laptop, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
@@ -198,7 +198,7 @@ describe('members name themselves', () => {
     const owner = createLogIdentity()
     const genesis = await createLog(host, {
       creator: owner,
-      domains: [{ domain: 'notes', label: 'public', isDefaultDomain: true, topics: ['notes'], order: 'arrival' }],
+      domains: [{ domain: 'notes', label: 'public', isDefaultDomain: true, topics: ['notes'] }],
       admissionPreset: 'attestedAdmission',
       trustedIssuers: [host.identity.publicKeyHex],
       defaultSelfAdmitRole: 'writer',
@@ -235,7 +235,7 @@ export async function sqlLog() {
   const peer = createLogIdentity()
   const genesis = await createLog(host, {
     creator: owner,
-    domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['db'], order: 'arrival' }],
+    domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['db'] }],
   })
   await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: peer.publicKeyHex, role: 'writer' })
   const store = new MemoryBytesStore()

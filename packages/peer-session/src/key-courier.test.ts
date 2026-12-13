@@ -30,7 +30,7 @@ describe('Milestone 3: narrow key-courier role', () => {
     const genesis = await createLog(host, {
       creator: owner,
       trustedIssuers: [issuer.publicKeyHex],
-      domains: [{ domain: 'notes', label: 'default', isDefaultDomain: true, topics: ['notes'], order: 'arrival' }],
+      domains: [{ domain: 'notes', label: 'default', isDefaultDomain: true, topics: ['notes'] }],
     })
 
     const setupCas = new ContentAddressedStore({ store: new MemoryBytesStore() })
@@ -143,7 +143,7 @@ describe('Milestone 3: narrow key-courier role', () => {
     const genesis = await createLog(host, {
       creator: owner,
       trustedIssuers: [issuer.publicKeyHex],
-      domains: [{ domain: 'notes', label: 'default', isDefaultDomain: true, topics: ['notes'], order: 'arrival' }],
+      domains: [{ domain: 'notes', label: 'default', isDefaultDomain: true, topics: ['notes'] }],
     })
     const setupCas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const sandbox = new QuickJsSandbox()

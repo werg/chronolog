@@ -63,12 +63,10 @@ describe('kernel security & consensus regressions', () => {
       kind: 'committee-tendermint',
       domain: 'app',
       epoch: 1,
-      order: 'arrival',
       committee: new Set([seq.hex]),
       threshold: 1,
       authorityMode: 'linked',
       maxLinkLagMs: 60_000,
-      watermarkLagMs: 0,
       faultModel: { kind: 'tendermint-bft', byzantineThreshold: 1 },
       closedEnvironment: false,
       takeoverClause: {

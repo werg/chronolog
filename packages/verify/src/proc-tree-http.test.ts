@@ -35,7 +35,7 @@ async function fixture(context: TestContext, wat: string, limits: Record<string,
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const identity = createLogIdentity({ accountId: 'observer' })
   const genesis = await createLog(host, {
-    creator: identity, domains: [{ domain: 'os', label: 'public', isDefaultDomain: true, topics: ['procs', 'vfs', 'other'], order: 'arrival' }],
+    creator: identity, domains: [{ domain: 'os', label: 'public', isDefaultDomain: true, topics: ['procs', 'vfs', 'other'] }],
   })
   const app = await LogApplicationSession.open({
     genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0,

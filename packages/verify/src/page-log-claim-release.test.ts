@@ -34,7 +34,7 @@ it.each(['read', 'checkpoint'])('rebuilds the settled prefix after interrupted c
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const identity = createLogIdentity({ accountId: 'writer' })
     const { logId, domains } = await createLog(host, { creator: identity, domains: [
-      { domain: 'd', label: 'public', isDefaultDomain: true, topics: ['calc'], order: 'arrival' },
+      { domain: 'd', label: 'public', isDefaultDomain: true, topics: ['calc'] },
     ] })
     const run = writer.invoke.bind(writer)
     let written = 0

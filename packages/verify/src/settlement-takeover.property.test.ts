@@ -47,10 +47,8 @@ const contractFor = (epoch: number): SettlementContract => ({
   kind: 'sequencer',
   committee: new Set([SEQUENCERS[(epoch - 1) % SEQUENCERS.length]!.hex]),
   threshold: 1,
-  order: 'authored',
   authorityMode: 'linked',
   maxLinkLagMs: 60_000,
-  watermarkLagMs: 0,
   closedEnvironment: false,
   faultModel: { kind: 'single-sequencer', conditionalOnNonTakeover: true },
   takeoverClause: {

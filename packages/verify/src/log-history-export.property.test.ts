@@ -33,11 +33,10 @@ beforeAll(async () => {
   const owner = createLogIdentity({ accountId: 'acct:owner' })
   const member = createLogIdentity({ accountId: 'acct:member' })
   const key = generateEpochKey()
-  genesis = await createLog(service, {
-    watermarkLagMs: 0, creator: owner,
+  genesis = await createLog(service, { creator: owner,
     domains: [
-      { domain: 'feed', label: 'public', isDefaultDomain: true, topics: ['feed'], order: 'arrival' },
-      { domain: 'team', label: group, isDefaultDomain: true, topics: ['notes'], order: 'arrival' },
+      { domain: 'feed', label: 'public', isDefaultDomain: true, topics: ['feed'] },
+      { domain: 'team', label: group, isDefaultDomain: true, topics: ['notes'] },
     ],
     initialGroups: [groupEpoch(group, key)],
   })

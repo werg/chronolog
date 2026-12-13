@@ -66,11 +66,11 @@ const codeOf = async (p: Promise<unknown>) => p.then(() => 'verified', (err: { c
 
 beforeAll(async () => {
   service = new LogService({ identity: sequencer, store: new MemoryBytesStore(), now })
-  genesis = await createLog(service, { watermarkLagMs: 0,
+  genesis = await createLog(service, {
     creator: owner,
     domains: [
-      { domain: 'feed', label: 'public', isDefaultDomain: true, topics: ['feed'], order: 'arrival' },
-      { domain: 'team', label: group, isDefaultDomain: true, topics: ['notes'], order: 'arrival' },
+      { domain: 'feed', label: 'public', isDefaultDomain: true, topics: ['feed'] },
+      { domain: 'team', label: group, isDefaultDomain: true, topics: ['notes'] },
     ],
     initialGroups: [groupEpoch(group, key1)],
   })

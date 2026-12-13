@@ -32,7 +32,7 @@ async function setup() {
   const writer = createLogIdentity()
   const genesis = await createLog(host, {
     creator: owner,
-    domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['payments'], order: 'arrival' }],
+    domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['payments'] }],
   })
   await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.publicKeyHex, role: 'writer' })
   const device = new MemoryBytesStore()
@@ -65,7 +65,7 @@ describe('effects on the page log', () => {
     const group = 'a1'.repeat(32), key = generateEpochKey()
     const genesis = await createLog(host, {
       creator: owner, initialGroups: [groupEpoch(group, key)],
-      domains: [{ domain: 'app', label: group, isDefaultDomain: true, topics: ['payments', 'responses', 'effects'], order: 'arrival' }],
+      domains: [{ domain: 'app', label: group, isDefaultDomain: true, topics: ['payments', 'responses', 'effects'] }],
     })
     const open = async () => {
       const app = await LogApplicationSession.open({ genesis, host, identity: owner, store: new MemoryBytesStore(), syncIntervalMs: 0 })

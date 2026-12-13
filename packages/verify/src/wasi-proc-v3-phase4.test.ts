@@ -160,7 +160,7 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
       const alice = createLogIdentity({ accountId: 'alice' })
       const genesis = await createLog(host, {
         creator: alice,
-        domains: [{ domain: 'd', label: 'public', isDefaultDomain: true, topics: ['tool'], order: 'arrival' }],
+        domains: [{ domain: 'd', label: 'public', isDefaultDomain: true, topics: ['tool'] }],
       })
       const app = await LogApplicationSession.open({
         genesis,
@@ -210,7 +210,7 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
     const bob = createLogIdentity({ accountId: 'bob' })
     const genesis = await createLog(host, {
       creator: alice,
-      domains: [{ domain: 'os', label: 'public', isDefaultDomain: true, topics: ['proc/p1', 'proc/p2'], order: 'arrival' }],
+      domains: [{ domain: 'os', label: 'public', isDefaultDomain: true, topics: ['proc/p1', 'proc/p2'] }],
     })
     await admitPrincipal(host, genesis.logId, { admitter: alice, principalHex: bob.publicKeyHex, role: 'writer', accountId: 'bob' })
 
@@ -404,7 +404,7 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
     const bob = createLogIdentity({ accountId: 'bob' })
     const genesis = await createLog(host, {
       creator: alice,
-      domains: [{ domain: 'os', label: 'public', isDefaultDomain: true, topics: ['vfs', 'procs'], order: 'arrival' }],
+      domains: [{ domain: 'os', label: 'public', isDefaultDomain: true, topics: ['vfs', 'procs'] }],
     })
     await admitPrincipal(host, genesis.logId, { admitter: alice, principalHex: bob.publicKeyHex, role: 'writer', accountId: 'bob' })
 
@@ -585,7 +585,7 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
     const alice = createLogIdentity({ accountId: 'alice' })
     const genesis = await createLog(host, {
       creator: alice,
-      domains: [{ domain: 'os', label: 'public', isDefaultDomain: true, topics: ['procs', 'vfs'], order: 'arrival' }],
+      domains: [{ domain: 'os', label: 'public', isDefaultDomain: true, topics: ['procs', 'vfs'] }],
     })
     const app = await LogApplicationSession.open({
       genesis, identity: alice, host, store: new MemoryBytesStore(), syncIntervalMs: 0,
@@ -671,7 +671,7 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const genesis = await createLog(host, {
       creator: identity,
-      domains: [{ domain: 'os', label: 'public', isDefaultDomain: true, topics: ['vfs'], order: 'arrival' }],
+      domains: [{ domain: 'os', label: 'public', isDefaultDomain: true, topics: ['vfs'] }],
     })
     const app = await LogApplicationSession.open({
       genesis,
@@ -762,7 +762,7 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const genesis = await createLog(host, {
       creator: alice,
-      domains: [{ domain: 'os', label: 'public', isDefaultDomain: true, topics: ['vfs', 'procs'], order: 'arrival' }],
+      domains: [{ domain: 'os', label: 'public', isDefaultDomain: true, topics: ['vfs', 'procs'] }],
     })
     const app = await LogApplicationSession.open({
       genesis,

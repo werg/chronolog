@@ -25,7 +25,7 @@ async function privatePage(bind: (setup: LogSession, cas: ContentAddressedStore)
   const key = generateEpochKey()
   const genesis = await createLog(host, {
     creator: owner,
-    domains: [{ domain: 'app', label: group, isDefaultDomain: true, topics: ['t'], order: 'authored' }],
+    domains: [{ domain: 'app', label: group, isDefaultDomain: true, topics: ['t'] }],
     initialGroups: [groupEpoch(group, key)],
   })
   const setupCas = new ContentAddressedStore({ store: new MemoryBytesStore() })

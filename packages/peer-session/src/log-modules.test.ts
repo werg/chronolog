@@ -43,7 +43,7 @@ describe('topics bound on-log to pinned modules', () => {
     const writer = createLogIdentity()
     const genesis = await createLog(host, {
       creator: owner,
-      domains: [{ domain: 'tasks', label: 'public', isDefaultDomain: true, topics: ['tasks'], order: 'arrival' }],
+      domains: [{ domain: 'tasks', label: 'public', isDefaultDomain: true, topics: ['tasks'] }],
     })
     await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.publicKeyHex, role: 'writer' })
 
@@ -106,7 +106,7 @@ describe('topics bound on-log to pinned modules', () => {
     const reader = createLogIdentity()
     const genesis = await createLog(host, {
       creator: owner,
-      domains: [{ domain: 'board', label: 'public', isDefaultDomain: true, topics: ['board'], order: 'arrival' }],
+      domains: [{ domain: 'board', label: 'public', isDefaultDomain: true, topics: ['board'] }],
     })
     await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: reader.publicKeyHex, role: 'writer' })
     const a = await device(host, genesis, owner)
@@ -153,7 +153,7 @@ describe('topics bound on-log to pinned modules', () => {
     const owner = createLogIdentity()
     const genesis = await createLog(host, {
       creator: owner,
-      domains: [{ domain: 'board', label: 'public', isDefaultDomain: true, topics: ['board'], order: 'arrival' }],
+      domains: [{ domain: 'board', label: 'public', isDefaultDomain: true, topics: ['board'] }],
     })
     const a = await device(host, genesis, owner)
     await a.session.bootFromHost()
@@ -205,7 +205,7 @@ describe('topics bound on-log to pinned modules', () => {
     const owner = createLogIdentity()
     const genesis = await createLog(host, {
       creator: owner,
-      domains: [{ domain: 'feed', label: 'public', isDefaultDomain: true, topics: ['feed', 'other'], order: 'arrival' }],
+      domains: [{ domain: 'feed', label: 'public', isDefaultDomain: true, topics: ['feed', 'other'] }],
     })
     const a = await device(host, genesis, owner)
     await a.session.bootFromHost()
@@ -238,7 +238,7 @@ describe('topics bound on-log to pinned modules', () => {
     const owner = createLogIdentity()
     const genesis = await createLog(host, {
       creator: owner,
-      domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['counter', 'probe'], order: 'arrival' }],
+      domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['counter', 'probe'] }],
     })
     const a = await device(host, genesis, owner)
     await a.session.bootFromHost()
@@ -277,7 +277,7 @@ describe('topics bound on-log to pinned modules', () => {
     const stranger = createLogIdentity()
     const genesis = await createLog(host, {
       creator: owner,
-      domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['counter', 'probe'], order: 'arrival' }],
+      domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['counter', 'probe'] }],
     })
     const a = await device(host, genesis, owner)
     await a.session.bootFromHost()
@@ -325,7 +325,7 @@ describe('topics bound on-log to pinned modules', () => {
     const owner = createLogIdentity()
     const genesis = await createLog(host, {
       creator: owner,
-      domains: [{ domain: 'tasks', label: 'public', isDefaultDomain: true, topics: ['tasks'], order: 'arrival' }],
+      domains: [{ domain: 'tasks', label: 'public', isDefaultDomain: true, topics: ['tasks'] }],
     })
     const disk = new MemoryBytesStore()
     const local = new MemoryBytesStore()

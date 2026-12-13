@@ -37,7 +37,7 @@ async function setup(context: TestContext, publish = false) {
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const owner = createLogIdentity({ accountId: 'owner' })
   const genesis = await createLog(host, { creator: owner, domains: [
-    { domain: 'os', label: 'public', isDefaultDomain: true, topics: ['process', 'publication'], order: 'arrival' },
+    { domain: 'os', label: 'public', isDefaultDomain: true, topics: ['process', 'publication'] },
   ] })
   const store = new MemoryBytesStore()
   const app = await LogApplicationSession.open({ genesis, identity: owner, host, store, syncIntervalMs: 0, derive: { policy: { mode: 'execute' }, attest: publish } })

@@ -16,7 +16,7 @@ describe('tx.account: the account a write was signed in as', () => {
     const owner = createLogIdentity()
     const genesis = await createLog(host, {
       creator: owner,
-      domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['who'], order: 'authored' }],
+      domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['who'] }],
       admissionPreset: 'attestedAdmission',
       trustedIssuers: [host.identity.publicKeyHex],
       defaultSelfAdmitRole: 'writer',

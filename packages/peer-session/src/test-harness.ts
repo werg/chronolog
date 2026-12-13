@@ -673,12 +673,12 @@ export async function createLogSessionTest(options: CreateLogSessionTestOptions)
   const publicTopics = [...new Set(options.bindings.filter(b => b.domain === 'public').map(b => b.topic))]
   const privateTopics = [...new Set(options.bindings.filter(b => b.domain === 'private').map(b => b.topic))]
 
-  const domains: { readonly domain: string; readonly label: string; readonly isDefaultDomain: boolean; readonly topics: readonly string[]; readonly order: 'authored' }[] = []
+  const domains: { readonly domain: string; readonly label: string; readonly isDefaultDomain: boolean; readonly topics: readonly string[] }[] = []
   if (publicTopics.length > 0 || !hasPrivate) {
-    domains.push({ domain: 'public', label: 'public', isDefaultDomain: true, topics: publicTopics.length > 0 ? publicTopics : ['default'], order: 'authored' })
+    domains.push({ domain: 'public', label: 'public', isDefaultDomain: true, topics: publicTopics.length > 0 ? publicTopics : ['default'] })
   }
   if (hasPrivate && privateGroupId !== null) {
-    domains.push({ domain: 'private', label: privateGroupId, isDefaultDomain: true, topics: privateTopics.length > 0 ? privateTopics : ['private'], order: 'authored' })
+    domains.push({ domain: 'private', label: privateGroupId, isDefaultDomain: true, topics: privateTopics.length > 0 ? privateTopics : ['private'] })
   }
 
   const genesis = await createLog(host, {

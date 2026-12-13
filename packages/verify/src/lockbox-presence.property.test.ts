@@ -54,7 +54,7 @@ async function teamLog() {
   const host = new LogService()
   const genesis = await createLog(host, {
     creator: owner,
-    domains: GROUPS.map((label, i) => ({ domain: `d${i}`, label, isDefaultDomain: i === 0, topics: [`t${i}`], order: 'arrival' as const })),
+    domains: GROUPS.map((label, i) => ({ domain: `d${i}`, label, isDefaultDomain: i === 0, topics: [`t${i}`] })),
     initialGroups: [groupEpoch(GROUPS[0], keys.a1), groupEpoch(GROUPS[1], keys.b1)],
   })
   const rotate = createAuthorityFact({

@@ -98,7 +98,7 @@ describe('page-log fold: host faults on one replica never decide a fact', () => 
         const owner = createLogIdentity()
         const genesis = await createLog(host, {
           creator: owner,
-          domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['doc'], order: 'authored' }],
+          domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['doc'] }],
         })
         const setupCas = new ContentAddressedStore({ store: new MemoryBytesStore() })
         const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas: setupCas, sandbox: new QuickJsSandbox() } })

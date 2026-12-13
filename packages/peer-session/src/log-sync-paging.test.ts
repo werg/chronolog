@@ -41,9 +41,8 @@ describe('log sync over long logs and wrong clocks', () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now: () => clock.ms })
     const owner = createLogIdentity()
     const reader = createLogIdentity()
-    const genesis = await createLog(host, {
-      watermarkLagMs: 0, creator: owner,
-      domains: [{ domain: 'feed', label: 'public', isDefaultDomain: true, topics: ['notes'], order: 'arrival' }],
+    const genesis = await createLog(host, { creator: owner,
+      domains: [{ domain: 'feed', label: 'public', isDefaultDomain: true, topics: ['notes'] }],
     })
     await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: reader.publicKeyHex, role: 'reader' })
     const total = PULL_PAGE_ENTRIES + BOOT_DELTA_ENTRIES + 100
@@ -88,9 +87,8 @@ describe('log sync over long logs and wrong clocks', () => {
     const clock = { ms: Date.now() }
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now: () => clock.ms })
     const owner = createLogIdentity()
-    const genesis = await createLog(host, {
-      watermarkLagMs: 0, creator: owner,
-      domains: [{ domain: 'feed', label: 'public', isDefaultDomain: true, topics: ['notes'], order: 'arrival' }],
+    const genesis = await createLog(host, { creator: owner,
+      domains: [{ domain: 'feed', label: 'public', isDefaultDomain: true, topics: ['notes'] }],
     })
     const sizes: number[] = []
     const watched = new Proxy(host, {
@@ -120,9 +118,8 @@ describe('log sync over long logs and wrong clocks', () => {
     const clock = { ms: Date.now() }
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now: () => clock.ms })
     const owner = createLogIdentity()
-    const genesis = await createLog(host, {
-      watermarkLagMs: 0, creator: owner,
-      domains: [{ domain: 'feed', label: 'public', isDefaultDomain: true, topics: ['notes'], order: 'arrival' }],
+    const genesis = await createLog(host, { creator: owner,
+      domains: [{ domain: 'feed', label: 'public', isDefaultDomain: true, topics: ['notes'] }],
     })
     for (const offMs of [-3_600_000, 2 * 86_400_000]) {
       const device = session(host, genesis, owner, () => clock.ms + offMs)

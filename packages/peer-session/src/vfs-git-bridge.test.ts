@@ -12,7 +12,7 @@ describe('Milestone 2: Prolly-backed chronolog/vfs + zero-Linux Git bridge', () 
     const owner = createLogIdentity({ accountId: 'ada' })
     const genesis = await createLog(host, {
       creator: owner,
-      domains: [{ domain: 'fs', label: 'public', isDefaultDomain: true, topics: ['vfs'], order: 'arrival' }],
+      domains: [{ domain: 'fs', label: 'public', isDefaultDomain: true, topics: ['vfs'] }],
     })
 
     const appStore = new MemoryBytesStore()

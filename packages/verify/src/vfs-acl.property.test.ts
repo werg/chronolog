@@ -10,7 +10,7 @@ it('public VFS writes agree with a segment-based ACL oracle for members and gues
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const owner = createLogIdentity()
   const genesis = await createLog(host, { creator: owner, domains: [
-    { domain: 'fs', label: 'public', isDefaultDomain: true, topics: ['vfs', 'accounts', 'flags'], order: 'arrival' },
+    { domain: 'fs', label: 'public', isDefaultDomain: true, topics: ['vfs', 'accounts', 'flags'] },
   ] })
   const open = async (identity: typeof owner) => {
     const app = await LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })

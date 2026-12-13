@@ -48,7 +48,7 @@ async function setupCounter(context: TestContext) {
   const owner = createLogIdentity({ accountId: 'owner' })
   const genesis = await createLog(host, {
     creator: owner,
-    domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['counter'], order: 'arrival' }],
+    domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['counter'] }],
   })
   const app = await LogApplicationSession.open({
     genesis,
@@ -129,7 +129,7 @@ describe('LogApplicationSession.branch', () => {
     const owner = createLogIdentity({ accountId: 'owner' })
     const genesis = await createLog(host, {
       creator: owner,
-      domains: [{ domain: 'os', label: 'public', isDefaultDomain: true, topics: ['proc'], order: 'arrival' }],
+      domains: [{ domain: 'os', label: 'public', isDefaultDomain: true, topics: ['proc'] }],
     })
     const app = await LogApplicationSession.open({
       genesis,

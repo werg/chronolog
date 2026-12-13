@@ -13,11 +13,11 @@ async function publicPage(options: { readonly sql?: boolean; readonly extraDomai
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const owner = createLogIdentity()
   const writer = createLogIdentity()
-  const genesis = await createLog(host, { watermarkLagMs: 0,
+  const genesis = await createLog(host, {
     creator: owner,
     domains: [
-      { domain: 'app', label: 'public', isDefaultDomain: true, topics: ['counter', 'tasks'], order: 'authored' },
-      ...(options.extraDomains ?? []).map(domain => ({ domain, label: 'public', isDefaultDomain: false, topics: [domain], order: 'arrival' as const })),
+      { domain: 'app', label: 'public', isDefaultDomain: true, topics: ['counter', 'tasks'] },
+      ...(options.extraDomains ?? []).map(domain => ({ domain, label: 'public', isDefaultDomain: false, topics: [domain] })),
     ],
   })
   await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.publicKeyHex, role: 'writer' })
@@ -525,9 +525,9 @@ describe('checkpoints: a reader starts from the newest trusted checkpoint, not f
     const member = createLogIdentity()
     const groupId = 'a1'.repeat(32)
     const key = generateEpochKey()
-    const genesis = await createLog(host, { watermarkLagMs: 0,
+    const genesis = await createLog(host, {
       creator: owner,
-      domains: [{ domain: 'app', label: groupId, isDefaultDomain: true, topics: ['counter'], order: 'authored' }],
+      domains: [{ domain: 'app', label: groupId, isDefaultDomain: true, topics: ['counter'] }],
       initialGroups: [groupEpoch(groupId, key)],
     })
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })

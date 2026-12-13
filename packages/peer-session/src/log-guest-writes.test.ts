@@ -20,9 +20,9 @@ async function guestbookPage() {
   const sequencer = createLogIdentity()
   const host = new LogService({ identity: sequencer, store: new MemoryBytesStore() })
   const owner = createLogIdentity()
-  const genesis = await createLog(host, { watermarkLagMs: 0,
+  const genesis = await createLog(host, {
     creator: owner,
-    domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['book', 'admin'], order: 'authored' }],
+    domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['book', 'admin'] }],
   })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
   const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() } })
@@ -68,7 +68,7 @@ describe('guest names', () => {
   it('a signed-in guest writes under the name it keeps, or anonymously; anyone\'s write carries no name', async () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity()
-    const genesis = await createLog(host, { watermarkLagMs: 0, creator: owner, domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['book'], order: 'authored' }] })
+    const genesis = await createLog(host, { creator: owner, domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['book'] }] })
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() } })
     await setup.bootFromHost()
@@ -447,9 +447,9 @@ describe('guest writes: writing to a public log without joining it', () => {
 it('runs admitted guests on native VFS, SQL, and proc-tree commands without granting writer standing', async context => {
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const owner = createLogIdentity()
-  const genesis = await createLog(host, { watermarkLagMs: 0,
+  const genesis = await createLog(host, {
     creator: owner,
-    domains: [{ domain: 'os', label: 'public', isDefaultDomain: true, topics: ['vfs', 'db', 'proc'], order: 'arrival' }],
+    domains: [{ domain: 'os', label: 'public', isDefaultDomain: true, topics: ['vfs', 'db', 'proc'] }],
   })
   const open = async (identity: typeof owner) => {
     const app = await LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })

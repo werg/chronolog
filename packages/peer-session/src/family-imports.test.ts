@@ -24,7 +24,7 @@ const BOARD = `export default {
   },
   query(state) { return Array.isArray(state) ? state : []; },
 };`
-const DOMAINS = [{ domain: 'board', label: 'public', isDefaultDomain: true, topics: ['board'], order: 'authored' as const }]
+const DOMAINS = [{ domain: 'board', label: 'public', isDefaultDomain: true, topics: ['board'] }]
 const copyOf = (parent: DomainLogGenesis) => ({
   parentLogId: parent.logId,
   ...(familyRootOf(parent) !== parent.logId ? { familyRootLogId: familyRootOf(parent) } : {}),
@@ -59,14 +59,14 @@ describe('fork families: following and merging with the original facts', () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity()
     const writer = createLogIdentity()
-    const parentGenesis = await createLog(host, { watermarkLagMs: 0, creator: owner, domains: DOMAINS })
+    const parentGenesis = await createLog(host, { creator: owner, domains: DOMAINS })
     await admitPrincipal(host, parentGenesis.logId, { admitter: owner, principalHex: writer.publicKeyHex, role: 'writer' })
     const parent = await bound(host, parentGenesis, owner)
     const root = await parent.session.familyRootLogId()
     expect(root).toBe(parentGenesis.logId)
 
     // The copy names its parent; its family is the parent's
-    const childGenesis = await createLog(host, { watermarkLagMs: 0, creator: owner, domains: DOMAINS, origin: copyOf(parentGenesis) })
+    const childGenesis = await createLog(host, { creator: owner, domains: DOMAINS, origin: copyOf(parentGenesis) })
     const child = await bound(host, childGenesis, owner)
     expect(await child.session.familyRootLogId()).toBe(root)
 
@@ -109,13 +109,13 @@ describe('fork families: following and merging with the original facts', () => {
     expect(await board(parent.session)).toContain(`${owner.publicKeyHex.slice(0, 8)}:made on the copy`)
 
     // A copy of the copy is still in the family: it follows the root's facts too
-    const grandGenesis = await createLog(host, { watermarkLagMs: 0, creator: owner, domains: DOMAINS, origin: copyOf(childGenesis) })
+    const grandGenesis = await createLog(host, { creator: owner, domains: DOMAINS, origin: copyOf(childGenesis) })
     expect(grandGenesis.origin?.familyRootLogId).toBe(root)
     const grand = await bound(host, grandGenesis, owner)
     expect((await grand.session.importFamilyFacts('board', [family[0]!.fact]))[0]).toMatchObject({ ok: true, known: false })
 
     // A log outside the family refuses the facts, in the session and at the service
-    const strangerGenesis = await createLog(host, { watermarkLagMs: 0, creator: owner, domains: DOMAINS })
+    const strangerGenesis = await createLog(host, { creator: owner, domains: DOMAINS })
     const stranger = await bound(host, strangerGenesis, owner)
     expect((await stranger.session.importFamilyFacts('board', [family[0]!.fact]))[0]).toMatchObject({ ok: false, code: 'FAMILY_IMPORT_TARGET' })
     const [atService] = await host.submitEntries(strangerGenesis.logId, { domain: 'board', items: [{ publicFact: family[0]!.fact }] })
@@ -125,8 +125,8 @@ describe('fork families: following and merging with the original facts', () => {
   it('an application session writes to its family by default and imports another family log\'s facts', async () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity()
-    const parentGenesis = await createLog(host, { watermarkLagMs: 0, creator: owner, domains: DOMAINS })
-    const childGenesis = await createLog(host, { watermarkLagMs: 0, creator: owner, domains: DOMAINS, origin: copyOf(parentGenesis) })
+    const parentGenesis = await createLog(host, { creator: owner, domains: DOMAINS })
+    const childGenesis = await createLog(host, { creator: owner, domains: DOMAINS, origin: copyOf(parentGenesis) })
     const open = async (genesis: DomainLogGenesis, writeTarget?: 'family') => {
       const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0, ...(writeTarget ? { writeTarget } : {}) })
       await app.sync()

@@ -23,7 +23,7 @@ describe('fork-family command imports (Layer 3)', () => {
   it('admit a fact in exactly the logs its target covers, with its original id, once', async () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity()
-    const domains = [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['app'], order: 'authored' as const }]
+    const domains = [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['app'] }]
     const copyOf = (parent: DomainLogGenesis) => ({
       parentLogId: parent.logId,
       ...(familyRootOf(parent) !== parent.logId ? { familyRootLogId: familyRootOf(parent) } : {}),

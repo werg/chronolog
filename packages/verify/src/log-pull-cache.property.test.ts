@@ -105,7 +105,7 @@ describe('Layer 3: cached public pulls after notices', () => {
         const owner = createLogIdentity()
         const genesis = await createLog(service, {
           creator: owner,
-          domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['t'], order: 'arrival' }],
+          domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['t'] }],
         })
         const logId = genesis.logId
         let n = 0

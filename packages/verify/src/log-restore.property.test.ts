@@ -87,8 +87,8 @@ describe('restoring a log from a replica (Layer 3)', () => {
         const genesis = await createLog(original, {
           creator: owner,
           domains: [
-            { domain: 'feed', label: 'public', isDefaultDomain: true, topics: ['feed'], order: 'arrival' },
-            { domain: 'team', label: group, isDefaultDomain: true, topics: ['notes'], order: 'arrival' },
+            { domain: 'feed', label: 'public', isDefaultDomain: true, topics: ['feed'] },
+            { domain: 'team', label: group, isDefaultDomain: true, topics: ['notes'] },
           ],
           initialGroups: [groupEpoch(group, keys[0]!)],
         })

@@ -19,9 +19,9 @@ const DAY = 86_400_000
 async function counterPage(clock: { ms: number }) {
   const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now: () => clock.ms })
   const owner = createLogIdentity()
-  const genesis = await createLog(service, { watermarkLagMs: 0,
+  const genesis = await createLog(service, {
     creator: owner,
-    domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['count'], order: 'arrival' }],
+    domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['count'] }],
   })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
   const setup = new LogSession({ logId: genesis.logId, identity: owner, host: service, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() }, now: () => clock.ms })

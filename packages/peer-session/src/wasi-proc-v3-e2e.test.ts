@@ -132,7 +132,7 @@ describe('wasi-proc-v3 end-to-end on LogApplicationSession', () => {
     const bob = createLogIdentity({ accountId: 'bob' })
     const genesis = await createLog(host, {
       creator: alice,
-      domains: [{ domain: 'os', label: 'public', isDefaultDomain: true, topics: ['vfs', 'tool'], order: 'arrival' }],
+      domains: [{ domain: 'os', label: 'public', isDefaultDomain: true, topics: ['vfs', 'tool'] }],
     })
     await admitPrincipal(host, genesis.logId, { admitter: alice, principalHex: bob.publicKeyHex, role: 'writer', accountId: 'bob' })
 

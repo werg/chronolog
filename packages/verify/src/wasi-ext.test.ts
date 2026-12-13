@@ -202,7 +202,7 @@ it('replicates identical wasi_ext outputs, fuel and state roots on independent e
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const alice = createLogIdentity({ accountId: 'alice' }), bob = createLogIdentity({ accountId: 'bob' })
   const genesis = await createLog(host, { creator: alice, domains: [
-    { domain: 'd', label: 'public', isDefaultDomain: true, topics: ['tool'], order: 'arrival' },
+    { domain: 'd', label: 'public', isDefaultDomain: true, topics: ['tool'] },
   ] })
   await admitPrincipal(host, genesis.logId, { admitter: alice, principalHex: bob.publicKeyHex, accountId: 'bob', role: 'writer' })
   const open = async (identity: typeof alice) => {

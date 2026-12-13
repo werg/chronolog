@@ -53,7 +53,7 @@ describe('Phase 2B: immutable SnapshotHandle isolation in LogApplicationSession 
     const owner = createLogIdentity({ accountId: 'alice' })
     const genesis = await createLog(host, {
       creator: owner,
-      domains: [{ domain: 'counter', label: 'public', isDefaultDomain: true, topics: ['counter'], order: 'arrival' }],
+      domains: [{ domain: 'counter', label: 'public', isDefaultDomain: true, topics: ['counter'] }],
     })
 
     const setupStore = new MemoryBytesStore()
