@@ -50,10 +50,10 @@ const owner = createLogIdentity({ signingSeed: seed('owner') })
 const voters = ['a'].map(n => createLogIdentity({ signingSeed: seed(`voter-${n}`) }))
 const key = generateEpochKey()
 const genesis = await createLog(service, {
-  watermarkLagMs: 0, creator: owner,
+  creator: owner,
   domains: [
-    { domain: 'app', label: 'public', isDefaultDomain: true, topics: [], order: 'authored' },
-    { domain: 'ballots', label: GROUP, isDefaultDomain: false, topics: ['ballots'], order: 'authored' },
+    { domain: 'app', label: 'public', isDefaultDomain: true, topics: [] },
+    { domain: 'ballots', label: GROUP, isDefaultDomain: false, topics: ['ballots'] },
   ],
   initialAuthority: [{ relation: 'group_policy', group: GROUP, policy: { roles: ['writer'] } }],
   initialGroups: [groupEpoch(GROUP, key)],

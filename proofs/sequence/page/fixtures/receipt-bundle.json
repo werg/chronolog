@@ -25,13 +25,13 @@
   },
   "verifierSha256": "07079702928659969ab3d943c9fce44c2e28787c7278758ec1db88daabbf000e",
   "files": {
-    "page-authenticate.json": "97e716830f0cb53cb97a86a363ae7e327e2f343c3220922ac25907a23918ef13",
-    "page-authenticate.receipt": "e54ae8de28150b05f83030bf784a447df0581326b34717a9419feb093c3f8df5",
-    "page-authenticate.journal": "cfff26bd7b6b520d3ba488b70aad86b476570dae23313240d2ed6884caf09a5b",
-    "page-tally.json": "15ec15cb67e324c5a18097f4139298fb98d5c64db4c2e089e7f6cac1292d93f5",
-    "page-tally.receipt": "0913b8725db61c18431d91e62b7dab2aff3f0710f5ddce13e451e3e75ee10356",
-    "page-tally.journal": "f0ee2d977596388308a8dd05bebce4c68dd9c7fde63ba72c4cf8ec4cce83998e",
+    "page-authenticate.json": "370fd125e4f9197369df8a593192a4b27f8b2cf8350e927ff89030d87a27be43",
+    "page-authenticate.receipt": "c04a7be17b1f8790d384d6c5441e8191422ad56c112816afd16c4e4b680233c0",
+    "page-authenticate.journal": "9fd40f9902d6765fde356feb7bad72f96502aaae03912a0836e260ebba99d88b",
+    "page-tally.json": "e1f6c562d4e349316be7b1b4bc93db11ad892f445b47bcce18b045422356ca96",
+    "page-tally.receipt": "7c2884ceeb5a7f5497c6381f7d87bfc6b5eb4a11b59f36a62a4a464f816e3191",
+    "page-tally.journal": "57e731d300cf67d4db8955645b5418688ef5998efe0246e89e9fe58d5c4720b1",
     "page-tally.expected.json": "8cb48c2f1b13566b29a5a2f4204a1e7ce0d686abcc4cad9af1eed7a03b3c7091",
-    "page-source.json": "05c38ccc9c02a2fa4813cda5903ba7220f5bfbb5181ed2e3e3474d0f8274909e"
+    "page-source.json": "249391fd2419113ae0b18ab566d7d19dda3c7d6114d0c0c18820db982391aa39"
   }
 }
