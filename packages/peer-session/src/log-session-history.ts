@@ -1,4 +1,5 @@
-import {validReceiptedEntry} from './log-notary.js'
+import { validLogEntry } from './log-entries.js'
+import { verifyAnchorStatement, type AnchorStatement } from './log-anchors.js'
 import { bytesToHex, equalBytes } from '@chronolog/canonical'
 import { computeFactId, encodeKernelCbor, verifySignedFact, type SignedFact } from '@chronolog/kernel'
 import { AUTHORITY_DOMAIN } from './datalog-authority.js'
@@ -7,7 +8,7 @@ import { targetMatchesLog, computeGenesisLogId, AUTHORITY_SPEC } from './log-ses
 import type { DomainLogGenesis, StoredLogEntry } from './log-session-types.js'
 import { errorMessage } from './log-session-wire-limits.js'
 
-export const LOG_HISTORY_FORMAT = 'chronolog-notary-history/v1' as const
+export const LOG_HISTORY_FORMAT = 'chronolog-log-history/v2' as const
 
 /** Maximum entries in a domain-range export. */
 export const LOG_HISTORY_MAX_ENTRIES = 256
@@ -15,7 +16,7 @@ export const LOG_HISTORY_MAX_ENTRIES = 256
 /** Most fact ids one export names. */
 export const LOG_HISTORY_MAX_FACTS = 64
 
-/** What `LogSession.exportHistory` exports: a domain's receipts by time, or facts by id. */
+/** What `LogSession.exportHistory` exports: a domain's entries by author time, or facts by id. */
 export type LogHistoryRequest =
   | { readonly domain: string; readonly fromMs?: number; readonly throughMs?: number }
   | { readonly factIds: readonly string[] }
@@ -28,8 +29,8 @@ export interface LogHistoryRun {
 
 /**
  * A fact a `factIds` export names, signed by its author: a public fact, or the plaintext of a sealed
- * one as the exporting device reads it. `settled` names the entry of the export that settles it
- * (`null`: none yet, a write still on its way or not yet pulled here).
+ * one as the exporting device reads it. `settled` names the entry of the export that carries it
+ * (`null`: none, a write this device holds only as its author or from a peer).
  */
 export interface LogHistoryFact {
   readonly domain: string
@@ -44,13 +45,14 @@ export interface LogHistoryExport {
   /** One run per domain (the authority's under `authority`). */
   readonly runs: readonly LogHistoryRun[]
   readonly facts: readonly LogHistoryFact[]
+  /** The anchor statements the device holds for the exported domains, so a reader can decide finality itself. */
+  readonly anchors?: readonly AnchorStatement[]
 }
 
-/** An entry with a verified notary receipt. */
+/** An entry whose body and signature check. */
 export interface VerifiedLogEntry {
   readonly domain: string
-  readonly receivedAtMs: number
-  /** The receipted id: a public fact id, notice-header fact hash, or envelope hash. */
+  /** The entry id: a public fact id, notice-header fact hash, or envelope hash. */
   readonly entryId: string
   /** `withdrawn`: the log withdrew it (`withdraw`) and the service dropped its body. */
   readonly body: 'public' | 'encrypted' | 'withdrawn'
@@ -72,7 +74,7 @@ export interface VerifiedLogFact {
   /** The request it carries: its command id, else its fact id. */
   readonly operationId: string
   /**
-   * The entry that carries its receipt (`null`: the export names none). `binding` is `fact` when the
+   * The entry that carries it (`null`: the export names none). `binding` is `fact` when the
    * entry commits to this very fact (its id, its notice header, or opened with a key), `envelope`
    * when it is a sealed envelope its author signed for the same log, label, epoch and author time
    * that the verifier holds no key to open.
@@ -86,6 +88,8 @@ export interface VerifiedLogHistory {
   readonly genesis: DomainLogGenesis
   readonly entries: readonly VerifiedLogEntry[]
   readonly facts: readonly VerifiedLogFact[]
+  /** The export's anchor statements whose signatures check, for this log. */
+  readonly anchors: readonly AnchorStatement[]
 }
 
 /** The codes `exportHistory` and `verifyLogHistory` fail with (`error.code`). */
@@ -145,7 +149,7 @@ export async function verifyLogHistory(
     runs.set(domain,run)
     for (const e of run.entries) {
       const at = `${domain}@${e.factId}`
-      if (entryAt.has(at) || !validReceiptedEntry(genesis,spec,e)) throw historyFailure('entries',at)
+      if (entryAt.has(at) || !validLogEntry(genesis,spec,e)) throw historyFailure('entries',at)
       let body: VerifiedLogEntry['body']
       let author: string | null = null
       let authorTimeMs: number | null = null
@@ -168,7 +172,7 @@ export async function verifyLogHistory(
           if (!targetMatchesLog(fact.target, genesis)) throw historyFailure('entries', `${at}: the sealed fact is not for this log`)
         }
       } else {
-        throw historyFailure('entries', `${at}: cannot establish reason for missing body from receipts`)
+        throw historyFailure('entries', `${at}: the entry has no body`)
       }
       if (fact !== null) {
         author = bytesToHex(fact.author)
@@ -176,7 +180,6 @@ export async function verifyLogHistory(
       }
       const out: VerifiedLogEntry = {
         domain,
-        receivedAtMs: e.receipt.receivedAtMs,
         entryId: e.factId,
         body,
         author,
@@ -236,10 +239,12 @@ export async function verifyLogHistory(
     })
   }
 
+  const anchors = (isList(h.anchors) ? h.anchors : []).filter(a => a !== null && typeof a === 'object' && a.logId === logId && verifyAnchorStatement(a))
   return {
     logId,
     genesis,
     entries: verified,
     facts,
+    anchors,
   }
 }

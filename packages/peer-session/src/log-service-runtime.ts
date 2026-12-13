@@ -1,4 +1,5 @@
-import { evaluateNotaryAuthority, notaryTimeKey, signNotaryReceipt, verifyNotaryCheckpoint, validReceiptedEntry, signNotaryExportedView } from './log-notary.js'
+import { evaluateLogAuthority, logTimeKey, validLogEntry, verifyCheckpointClaim, verifyExportedViewCut, type ExportedViewCut } from './log-entries.js'
+import { anchorStatementHash, DEFAULT_SETTLEMENT, MAX_ANCHOR_COVERS, signAnchorStatement, verifyAnchorStatement, settlementPolicyProblem, type AnchorCover, type AnchorStatement, type ResolvedSettlement } from './log-anchors.js'
 import { bytesToHex, compareBytes, equalBytes, sha256Sync, utf8 } from '@chronolog/canonical'
 import { vInt, vString, type ReferenceResult } from '@chronolog/datalog'
 import { computeFactId, encodeKernelCbor, verifyEnvelopeOuter, validateDeclaredContent, encodeSignedFact, flowRulePermitsRead, verifyOuterNoticeHeader, verifySignedFact, type EncryptedFactEnvelope, type FactLabel, type NegentropyMessage, type OuterNoticeHeader, type SignedFact } from '@chronolog/kernel'
@@ -19,7 +20,7 @@ import { authorityAllows } from './log-authority-view.js'
 import { declaredContent } from './log-programs.js'
 import { encodeLogWire } from './log-wire.js'
 import { NegentropyIndex } from './negentropy-index.js'
-import type { AuthorityChange, DomainSpec, DomainLogGenesis, StoredLogEntry, NotaryCheckpoint, PullAfterResponse, BootRequest, BootCheckpoint, BootResponse, NoticeSubscription, DeliveredNotice, PublishedExportView, ExportedViewPage, ExportedViewLookupBundle, SubmitEntryResult, RestoreStep, RestoreProgress, RestorePage, TransferredCasNode, PendingEntry, RelayedSignal, LogServiceInfo, OpenLogParams, AuthorityFactResult } from './log-session-types.js'
+import type { AuthorityChange, DomainSpec, DomainLogGenesis, StoredLogEntry, LogCheckpoint, PullAfterResponse, BootRequest, BootCheckpoint, BootResponse, NoticeSubscription, DeliveredNotice, PublishedExportView, ExportedViewPage, ExportedViewLookupBundle, SubmitEntryResult, RestoreStep, RestoreProgress, RestorePage, TransferredCasNode, PendingEntry, RelayedSignal, LogServiceInfo, OpenLogParams, AuthorityFactResult } from './log-session-types.js'
 import {
   type LogPrincipalIdentity,
   createLogIdentity,
@@ -27,19 +28,85 @@ import {
   type GroupLockbox,
   pseudonymHash,
 } from './log-session-identity.js'
-import { targetMatchesLog, computeGenesisLogId, authorityGenesisOf, AUTHORITY_SPEC } from './log-session-genesis.js'
+import { targetMatchesLog, computeGenesisLogId, authorityGenesisOf, AUTHORITY_SPEC, settlementOf } from './log-session-genesis.js'
 import { MAX_LOCKBOX_PRESENCE, lockboxRecipientDigest, MAX_EXPORTED_VIEW_READ, EXPORTED_VIEW_PAGE_BYTES, RESTORE_PAGE_ENTRIES, DEFAULT_INGRESS_WINDOW_MS, MAX_FORK_RETAINED_ROOTS, REQUEST_FRESHNESS_MS, PULL_PAGE_ENTRIES, BOOT_DELTA_ENTRIES, SUBMIT_BATCH_ENTRIES, LOG_BATCH_BYTES, acceptsDeflate, LOG_SERVICE_CONTENT_BATCH_BYTES, LOG_SERVICE_CONTENT_BATCH_PLAIN_BYTES, LOG_CHANGED_SIGNAL } from './log-session-wire-limits.js'
 import { LogStoreKeys, type StoredRestore, encodeRecord, decodeRecord, type StoredAuthority, type StoredRegisterRecord, type StoredRegisters, type StoredLogMeta } from './log-session-storage.js'
 interface HostLogState {
   readonly genesis: DomainLogGenesis
+  /** The authority registers folded in authored order from every authority fact held (provisional: replicas decide finality). */
   authority: AuthorityRegisters
   authorityEval: ReferenceResult
+  /** The authored-order fold behind `authority`, built on first use and dropped when an authority fact arrives. */
+  fold: AuthorityFold | null
   /** The can-index root and the service's claim for it, at the latest authority statement. */
   authorityRoot: string
   /** Ingress events of the current rate window only. */
   ingressEvents: Array<{ readonly principal: string; readonly eventId: string; readonly time: number }>
   readonly subscriptions: Map<string, NoticeSubscription>
   deleted: boolean
+}
+
+/** The authority domain folded in authored order: the registers after each author time. */
+interface AuthorityFold {
+  /** Ascending author times, each with the registers after every fact at or before it. */
+  readonly times: readonly number[]
+  readonly registers: readonly AuthorityRegisters[]
+  readonly latestTimeMs: number
+  /** Keys known to hold (or not) an anchoring role at some authority state (`#maySign`). */
+  readonly signers: Map<string, boolean>
+}
+
+/** What this service, as a policy signer, has anchored of one domain (`anchor`). */
+interface AnchorDuty {
+  readonly seq: number
+  readonly prev: string | null
+  readonly lastAtMs: number | null
+  /** The entry cursor (storage order) through which entries were listed or deferred. */
+  readonly cursor: string
+  /** Entries dated ahead of the clock when reached: listed once due. */
+  readonly deferred: readonly AnchorCover[]
+  /** When a statement next closes a window behind a listed entry (null: none open). */
+  readonly closeAtMs: number | null
+  /** The latest window this signer listed an entry into (its author time, or the listing time if hidden), plus the slack. */
+  readonly windowEndMs?: number
+}
+
+/** Where entries, their author-time index, anchors and anchoring duties live, beside `LogStoreKeys`. */
+const EntryKeys = {
+  /** Entries in storage order (the service's own sequence, an unsigned paging cursor). */
+  entries: (logId: string, domain: string) => `${LogStoreKeys.domain(logId, domain)}/e/`,
+  /** Entries by the author time they show (hidden ones by when they could at latest be dated). */
+  byTime: (logId: string, domain: string) => `${LogStoreKeys.domain(logId, domain)}/t/`,
+  anchors: (logId: string, domain: string) => `${LogStoreKeys.domain(logId, domain)}/a/`,
+  anchorHash: (logId: string, domain: string, hash: string) => `${LogStoreKeys.domain(logId, domain)}/ah/${hash}`,
+  /** How many distinct statements one signer's chain holds at one position (two prove equivocation). */
+  anchorSlot: (logId: string, domain: string, signer: string, seq: number) =>
+    `${LogStoreKeys.domain(logId, domain)}/as/${bytesToHex(sha256Sync(utf8(signer))).slice(0, 32)}/${logTimeKey(seq)}`,
+  duty: (logId: string, domain: string) => `${LogStoreKeys.domain(logId, domain)}/duty`,
+  checkpoint: (logId: string, domain: string) => `${LogStoreKeys.log(logId)}cp/${encodeURIComponent(domain)}`,
+  pruned: (logId: string, domain: string) => `${LogStoreKeys.log(logId)}pruned/${encodeURIComponent(domain)}`,
+} as const
+
+/** What a `publish_export` request describes: the whole view, or `changes` to its latest cut (O(changed) for the service). */
+export interface ExportedViewBody {
+  readonly domain: string
+  readonly viewName: string
+  readonly entries?: readonly (readonly [string, Uint8Array])[]
+  readonly changes?: { readonly set: readonly (readonly [string, Uint8Array])[]; readonly removed: readonly string[] }
+  readonly keyMode?: ProllyKeyMode
+}
+
+/** Most statements one `putAnchors` call takes. */
+export const PUT_ANCHORS_BATCH = 256
+
+const SEQ_CURSOR = /^s(\d{15})$/u
+const TIME_CURSOR = /^t(\d{15})\.(\d{15}-(?:[0-9a-f]{64}|~))$/u
+const ANCHOR_CURSOR = /^\d{15}$/u
+
+/** The author time an entry shows, or null when its envelope hides it. */
+function shownAuthorTime(entry: Pick<StoredLogEntry, 'publicFact' | 'encryptedEnvelope'>): number | null {
+  const t = entry.publicFact?.authorTime ?? entry.encryptedEnvelope?.authorTime
+  return typeof t === 'number' && Number.isSafeInteger(t) && t >= 0 ? t : null
 }
 
 /** A `submitEntries` call waiting in its domain's queue. */
@@ -49,7 +116,12 @@ interface SubmitWaiter {
   readonly reject: (err: unknown) => void
 }
 
-/** The service timestamps signed facts, stores their receipts, and serves content, checkpoints, views and notices. Domain order is derived by readers; it is not assigned by a chain of commits. */
+/**
+ * The service stores and relays signed facts and serves content, checkpoints, views and notices. It
+ * orders nothing and finalizes nothing: readers fold facts in authored order and decide finality from
+ * the anchor statements of the log's settlement policy (docs/FINALITY.md). The service signs those
+ * statements only when the policy names its key; its storage sequence is an unsigned paging cursor.
+ */
 export class LogService {
   /** Zero `blindHostMode`: the service is simply a participant holding only `'public'`! */
   readonly heldLabels: ReadonlySet<FactLabel> = new Set<FactLabel>(['public'])
@@ -83,6 +155,9 @@ export class LogService {
   readonly #lastBatchAt = new Map<string, number>()
   readonly #suspendedAccount: ((logId: string, accountId: string) => boolean) | null
   readonly #prefetch: ((logId: string) => readonly string[] | undefined) | null
+  readonly #autoAnchor: boolean
+  /** The next anchoring pass scheduled per log (`#scheduleAnchor`). */
+  readonly #anchorTimers = new Map<string, { readonly at: number; readonly timer: ReturnType<typeof setTimeout> }>()
 
   constructor(options?: {
     readonly identity?: LogPrincipalIdentity
@@ -96,15 +171,21 @@ export class LogService {
      * (`PRINCIPAL_SUSPENDED`), before an administrator removes them on the log itself.
      */
     readonly suspendedAccount?: (logId: string, accountId: string) => boolean
-    /** Group submits into storage batches under load (0: no delay). Each entry still has an independent receipt. */
+    /** Group submits into storage batches under load (0: no delay). */
     readonly batchWindowMs?: number
     /**
      * The heavy builtins a log's page uses, as the hosting service knows it (a SQL page, a VM page):
      * sent in the boot answer (`BootResponse.prefetch`) so clients start loading them with the boot.
      */
     readonly prefetch?: (logId: string) => readonly string[] | undefined
+    /**
+     * Sign anchor statements for logs whose settlement policy names this service's key, after they
+     * change and when a window closes (default true). `false`: only when `anchor` is called.
+     */
+    readonly autoAnchor?: boolean
   }) {
     this.#now = options?.now ?? Date.now
+    this.#autoAnchor = options?.autoAnchor ?? true
     this.#prefetch = options?.prefetch ?? null
     this.#batchWindowMs = Math.max(0, Math.min(10_000, Math.floor(options?.batchWindowMs ?? 0)))
     this.#suspendedAccount = options?.suspendedAccount ?? null
@@ -299,18 +380,19 @@ export class LogService {
   readonly #appended = new Set<string>()
 
   /**
-   * Tell a host's pushed listeners (`signalListener`) that these logs settled new facts (or hold
-   * new key lockboxes): a `$log`
+   * Tell a host's pushed listeners (`signalListener`) that these logs hold new facts, anchors or
+   * key lockboxes (and run this service's anchoring duty for them): a `$log`
    * signal from the service, which no participant can send (their topics start with a letter or
    * digit). It is not kept in the ring, so it never displaces participants' signals; a listener
-   * that misses one syncs when its stream reconnects. It carries the log's settlement mark
-   * (`logSettlementMark`): the ring's cursor does not move for it, so a public pull names the mark
+   * that misses one syncs when its stream reconnects. It carries a fresh mark: the ring's cursor
+   * does not move for it, so a public pull names the mark
    * to get a page made after the notice from a cache in front of the service.
    */
   #noticeAppended(): void {
     if (this.#appended.size === 0) return
     const logs = [...this.#appended]
     this.#appended.clear()
+    for (const logId of logs) this.#scheduleAnchor(logId, 0)
     if (this.signalListener === null) return
     for (const logId of logs) {
       const ring = this.#ring(logId)
@@ -355,6 +437,7 @@ export class LogService {
       authority,
       // The evaluation the latest authority statement settled, at its time
       authorityEval: evaluateAuthority(authorityGenesisOf(genesis), authority, this.#now()),
+      fold: null,
       authorityRoot: auth.root,
       ingressEvents: ingress ?? [],
       subscriptions,
@@ -384,14 +467,19 @@ export class LogService {
     return flowRulePermitsRead('public', label) && this.heldLabels.has(label)
   }
 
-  /** The notary key pinned by genesis and the service clock. */
+  /**
+   * The service clock (a hint: nothing is judged by it), the key it signs anchors with when a log's
+   * settlement policy names it (`notaryPolicy(anchorKeyHex)`), and the key it signs guest join
+   * attestations with (a log's default `trustedIssuers`).
+   */
   info(): LogServiceInfo {
-    return { notaryPublicKeyHex: this.identity.publicKeyHex, nowMs: this.#now() }
+    return { nowMs: this.#now(), anchorKeyHex: this.identity.publicKeyHex, issuerPublicKeyHex: this.identity.publicKeyHex }
   }
 
   /**
    * Open a log from a genesis the creator built (`createLog`): its id must hash the genesis, its
-   * sequencer must be this service, and it must not be dated ahead of the service clock. The creator's signed authority facts and
+   * settlement policies must be well formed (any policy: the service need not be named in it), and
+   * it must not be dated ahead of the service clock. The creator's signed authority facts and
    * their lockboxes settle with it, or the log is not opened. A fork may retain up to
    * `MAX_FORK_RETAINED_ROOTS` roots (its parent's state, or a clean fork's rebuilt state), so they
    * outlive the parent; naming a root that is not stored keeps nothing.
@@ -405,11 +493,12 @@ export class LogService {
     if (genesis.v !== 1 || computeGenesisLogId(genesis) !== genesis.logId) {
       throw new Error('GENESIS_INVALID: the log id does not hash the genesis')
     }
-    if (genesis.notaryPublicKeyHex !== this.identity.publicKeyHex) {
-      throw new Error('GENESIS_NOTARY_MISMATCH: the genesis names another notary')
+    for (const policy of [genesis.settlement, ...genesis.domains.flatMap(d => d.settlement === undefined ? [] : [d.settlement])]) {
+      const problem = settlementPolicyProblem(policy)
+      if (problem !== null) throw new Error(`GENESIS_SETTLEMENT_INVALID: ${problem}`)
     }
     // A genesis may be built long before it is opened (offline, or a retried upload): its age
-    // grants nothing, since the creator's facts are judged at the service's time when they settle.
+    // grants nothing, since the creator's facts are judged at their author times.
     // Only a genesis dated ahead of this clock is refused, so the log's clock never starts there.
     if (!Number.isSafeInteger(genesis.createdAtMs) || genesis.createdAtMs < 0 || genesis.createdAtMs > this.#now() + REQUEST_FRESHNESS_MS) {
       throw new Error('GENESIS_FROM_FUTURE: the genesis is dated ahead of the service clock')
@@ -441,14 +530,13 @@ export class LogService {
 
     const registers = AuthorityRegisters.initial(authorityGenesisOf(genesis))
     const log: HostLogState = {
-      genesis, authority: registers, authorityEval: evaluateAuthority(authorityGenesisOf(genesis), registers, createdAtMs),
+      genesis, authority: registers, authorityEval: evaluateAuthority(authorityGenesisOf(genesis), registers, createdAtMs), fold: null,
       authorityRoot: '', subscriptions: new Map(), ingressEvents: [], deleted: false,
     }
     this.#touched.add(logId)
     this.#logs.set(logId, log)
     this.#saveMeta(log)
-    notaryTimeKey(genesis.watermarkLagMs)
-    this.#saveNotaryAuthority(log)
+    this.#saveAuthorityRoot(log)
     // The creator's facts (say, starting its key groups) settle with the log, or it is not opened
     const facts = params.facts ?? []
     for (let i = 0; i < facts.length; i++) {
@@ -743,26 +831,21 @@ export class LogService {
     return this.#run(() => this.#submitAuthorityFact(logId, fact, options))
   }
 
-  #saveNotaryAuthority(log: HostLogState): void {
+  #saveAuthorityRoot(log: HostLogState): void {
     log.authorityRoot = bytesToHex(sha256Sync(utf8(encodeLogWire(log.authority.toRecord()))))
     this.#saveAuthority(log)
   }
 
-  #throughMs(genesis: DomainLogGenesis): number {
-    return Math.max(0, this.#now() - (genesis.watermarkLagMs))
-  }
-
-  #receiptPrefix(logId: string, domain: string): string {
-    return `${LogStoreKeys.log(logId)}r/${encodeURIComponent(domain)}/`
-  }
-
-  #receive(log: HostLogState, body: Omit<StoredLogEntry, 'receipt'>, receivedAtMs: number): StoredLogEntry {
-    const logId = log.genesis.logId
-    const receipt = signNotaryReceipt(this.identity, { logId, domain: body.domain, factId: body.factId, receivedAtMs })
-    const entry = { ...body, receipt }
-    const key = this.#receiptPrefix(logId, body.domain) + notaryTimeKey(receipt.receivedAtMs) + '-' + body.factId
+  /** Store an entry at the next storage position, indexed by fact id and by author time. */
+  async #storeEntry(logId: string, entry: StoredLogEntry, maxFutureSkewMs: number): Promise<StoredLogEntry> {
+    const seq = await this.#nextSeq()
+    const key = EntryKeys.entries(logId, entry.domain) + logTimeKey(seq)
     this.#put(key, entry)
-    this.#put(LogStoreKeys.fact(logId, body.domain, body.factId), key)
+    this.#put(LogStoreKeys.fact(logId, entry.domain, entry.factId), key)
+    // A hidden author time is at most what this clock allows ahead: index it there, so a reader
+    // starting after a checkpoint's cut still gets it
+    const indexMs = shownAuthorTime(entry) ?? this.#now() + maxFutureSkewMs
+    this.#put(EntryKeys.byTime(logId, entry.domain) + logTimeKey(indexMs) + '-' + entry.factId, key)
     this.#appended.add(logId)
     return entry
   }
@@ -772,54 +855,135 @@ export class LogService {
     this.#put(key, pruned ? {...stub, pruned: true} : stub)
   }
 
-  /** Authored order may invert a checkpoint, so only arrival domains may discard a replay body. */
-  async #pruneBehindCheckpoint(log: HostLogState, domain: string, previous: NotaryCheckpoint): Promise<void> {
+  /**
+   * Drop replay bodies of a domain's entries dated at or before an earlier checkpoint's final cut
+   * (every one of them is decided there) and older than the log's retention, a batch per call.
+   */
+  async #pruneBehindCheckpoint(log: HostLogState, domain: string, previous: LogCheckpoint): Promise<void> {
     const retention = historyRetentionOf(log.authority)
-    if (retention.keep === 'all' || log.genesis.domains.find(d => d.domain === domain)?.order !== 'arrival') return
-    const prefix = this.#receiptPrefix(log.genesis.logId, domain)
+    if (retention.keep === 'all' || domain === AUTHORITY_DOMAIN) return
+    const logId = log.genesis.logId
     const cutoff = Math.min(previous.throughMs, this.#now() - retention.minAgeMs)
     if (cutoff < 0) return
     const scan = this.store.iteratePrefix!.bind(this.store)
     let count = 0
-    for await (const _ of scan(prefix, {limit: retention.minEntries})) if (++count >= retention.minEntries) break
+    for await (const _ of scan(EntryKeys.entries(logId, domain), {limit: retention.minEntries})) if (++count >= retention.minEntries) break
     if (count < retention.minEntries) return
-    const cursor = `${LogStoreKeys.log(log.genesis.logId)}pruned/${encodeURIComponent(domain)}`
+    const prefix = EntryKeys.byTime(logId, domain)
+    const cursor = EntryKeys.pruned(logId, domain)
     const after = await this.#get<string>(cursor)
+    const end = prefix + logTimeKey(cutoff) + '-~'
     let last: string | undefined, visited = 0
     for await (const row of scan(prefix, after ? {after} : {})) {
       if (after && row.key <= after) continue
-      const entry = decodeRecord<StoredLogEntry>(row.value)
-      if (entry.receipt.receivedAtMs > cutoff) break
-      const body = entry.publicFact ?? entry.encryptedEnvelope
-      if (body && body.target.kind !== 'family') this.#stripBody(row.key,entry,true)
+      if (row.key > end) break
+      const key = decodeRecord<string>(row.value)
+      const entry = await this.#get<StoredLogEntry>(key)
+      const body = entry?.publicFact ?? entry?.encryptedEnvelope
+      if (entry && body && body.target.kind !== 'family') this.#stripBody(key, entry, true)
       last = row.key
       if (++visited === 256) break
     }
     if (last) this.#put(cursor,last)
   }
 
-  async #received(logId: string, domain: string, factId: string): Promise<StoredLogEntry | null> {
+  async #stored(logId: string, domain: string, factId: string): Promise<StoredLogEntry | null> {
     const key = await this.#get<string>(LogStoreKeys.fact(logId, domain, factId))
     return key === null ? null : this.#get<StoredLogEntry>(key)
   }
 
-  async #notaryAuthority(log: Pick<HostLogState, 'genesis'>, time?: number) {
-    const rows = await this.#scan(this.#receiptPrefix(log.genesis.logId, AUTHORITY_DOMAIN))
-    return evaluateNotaryAuthority(log.genesis, rows.map(e => decodeRecord<StoredLogEntry>(e.value)), time)
+  /** A log's authority facts as stored (any order). */
+  async #authorityFacts(logId: string): Promise<SignedFact[]> {
+    return (await this.#scan(EntryKeys.entries(logId, AUTHORITY_DOMAIN)))
+      .flatMap(e => decodeRecord<StoredLogEntry>(e.value).publicFact ?? [])
   }
 
-  async #notaryPage(log: HostLogState, domain: string, afterMs: number, afterFactId: string | undefined, limit: number) {
-    const prefix = this.#receiptPrefix(log.genesis.logId, domain)
-    const after = prefix + notaryTimeKey(afterMs) + '-' + (afterFactId ?? '')
+  /** The authored-order fold of a log's authority facts (`evaluateLogAuthority`), at `time` if given. */
+  async #authorityAt(log: Pick<HostLogState, 'genesis'>, time?: number) {
+    return evaluateLogAuthority(log.genesis, await this.#authorityFacts(log.genesis.logId), time)
+  }
+
+  /** The fold behind `log.authority`, rebuilt after an authority fact arrives. */
+  async #authorityFold(log: HostLogState): Promise<AuthorityFold> {
+    if (log.fold !== null) return log.fold
+    const state = await this.#authorityAt(log)
+    const times = [...state.snapshots.keys()].sort((a, b) => a - b)
+    log.fold = { times, registers: times.map(t => state.snapshots.get(t)!), latestTimeMs: state.latestTimeMs, signers: new Map() }
+    return log.fold
+  }
+
+  /** The registers after every authority fact dated before `t` (the genesis's before the first). */
+  async #registersBefore(log: HostLogState, t: number): Promise<AuthorityRegisters> {
+    const fold = await this.#authorityFold(log)
+    let lo = 0, hi = fold.times.length
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1
+      if (fold.times[mid]! < t) lo = mid + 1
+      else hi = mid
+    }
+    return lo === 0 ? AuthorityRegisters.initial(authorityGenesisOf(log.genesis)) : fold.registers[lo - 1]!
+  }
+
+  /**
+   * The authority a fact dated `t` is admitted under: the fold before `t`, evaluated at `t`. A fact
+   * dated after every authority fact reads the current evaluation. The service's check only keeps
+   * out what no replica would take; replicas decide by their own fold.
+   */
+  async #authorityEvalAt(log: HostLogState, t: number, cache: Map<number, ReferenceResult>): Promise<ReferenceResult> {
+    const fold = await this.#authorityFold(log)
+    if (t > fold.latestTimeMs) return log.authorityEval
+    const cached = cache.get(t)
+    if (cached !== undefined) return cached
+    const evaluation = evaluateAuthority(authorityGenesisOf(log.genesis), await this.#registersBefore(log, t), t)
+    cache.set(t, evaluation)
+    return evaluation
+  }
+
+  /**
+   * A page of a domain's entries after `cursor`: storage order (`s…`, or '' from the start), or, from
+   * a boot after a checkpoint, author-time order past its cut (`t<seq>.<time>`) and then storage
+   * order from where the service stood when that boot answered (entries repeat, never go missing).
+   */
+  async #entryPage(logId: string, domain: string, cursor: string, limit: number): Promise<{ entries: StoredLogEntry[]; more: boolean; next: string }> {
     const entries: StoredLogEntry[] = []
-    let more = false, size = 0
+    let size = 0
+    const full = (bytes: number) => entries.length >= limit || (entries.length > 0 && size + bytes > LOG_BATCH_BYTES)
+    let seqCursor = cursor
+    const time = TIME_CURSOR.exec(cursor)
+    if (time !== null) {
+      const prefix = EntryKeys.byTime(logId, domain)
+      const after = prefix + time[2]!
+      let last = time[2]!
+      for await (const row of this.store.iteratePrefix!(prefix, { after })) {
+        if (row.key <= after) continue
+        const entry = await this.#get<StoredLogEntry>(decodeRecord<string>(row.value))
+        if (entry === null) continue
+        const bytes = encodeRecord(entry).length
+        if (full(bytes)) return { entries, more: true, next: `t${time[1]}.${last}` }
+        entries.push(entry)
+        size += bytes
+        last = row.key.slice(prefix.length)
+      }
+      seqCursor = `s${time[1]}`
+    } else if (cursor !== '' && !SEQ_CURSOR.test(cursor)) {
+      throw new Error('PULL_CURSOR_INVALID')
+    }
+    const prefix = EntryKeys.entries(logId, domain)
+    const after = prefix + seqCursor.slice(1)
+    let next = seqCursor
     for await (const row of this.store.iteratePrefix!(prefix, { after })) {
       if (row.key <= after) continue // A BytesStore may ignore the range hint.
-      if (entries.length >= limit || (entries.length && size + row.value.length > LOG_BATCH_BYTES)) { more = true; break }
+      if (full(row.value.length)) return { entries, more: true, next }
       entries.push(decodeRecord<StoredLogEntry>(row.value))
       size += row.value.length
+      next = `s${row.key.slice(prefix.length)}`
     }
-    return { entries, more, nextAfterFactId: entries.at(-1)?.factId, throughMs: this.#throughMs(log.genesis) }
+    return { entries, more: false, next }
+  }
+
+  /** How far ahead of this clock a domain's facts may be dated (the policy's, or the default's with no policy). */
+  #maxFutureSkewMs(genesis: DomainLogGenesis, domain: string): number {
+    return settlementOf(genesis, domain)?.maxFutureSkewMs ?? DEFAULT_SETTLEMENT.maxFutureSkewMs
   }
 
   async #submitAuthorityFact(
@@ -829,37 +993,44 @@ export class LogService {
   ): Promise<AuthorityFactResult> {
     const log = await this.#getLog(logId)
     const factId = computeFactId(fact)
-    if (await this.#received(logId, AUTHORITY_DOMAIN, factId) !== null) {
-      return { ok: false, code: 'DUPLICATE_FACT', reason: 'this authority fact is already settled' }
+    if (await this.#stored(logId, AUTHORITY_DOMAIN, factId) !== null) {
+      return { ok: false, code: 'DUPLICATE_FACT', reason: 'this authority fact is already held' }
     }
     // A binding declares its module, imports, config and initial state: folds read them from here
     const absent = await this.#absentContent(logId, declaredContent(fact))
     if (absent !== null) {
       return { ok: false, code: 'CONTENT_UNAVAILABLE', reason: `CONTENT_UNAVAILABLE: the fact declares content ${absent} the log does not hold; put it first (putContent)` }
     }
-    const nowMs = this.#now()
+    const authorTime = fact.authorTime ?? 0
+    const skew = this.#maxFutureSkewMs(log.genesis, AUTHORITY_DOMAIN)
+    if (authorTime > this.#now() + skew) {
+      // Held by replicas until due: the author retries then (nothing about it is wrong)
+      return { ok: false, code: 'AUTHORITY_UNAUTHORIZED', reason: `FACT_FROM_FUTURE: dated more than ${skew} ms ahead; retry at ${authorTime - skew}` }
+    }
     const genesis = authorityGenesisOf(log.genesis)
-    // Time-dependent rules (attestation freshness, grant windows) read the authority clock now.
-    const current = evaluateAuthority(genesis, log.authority, nowMs)
-    const res = applyAuthorityFact(genesis, log.authority, current, fact, nowMs)
+    // Judged where it falls in authored order: under the authority before its author time, at that time
+    const prior = await this.#registersBefore(log, authorTime)
+    const res = applyAuthorityFact(genesis, prior, evaluateAuthority(genesis, prior, authorTime), fact, authorTime)
     if (!res.ok) return res
     const before = log.authority
-      const checked = await this.#checkLockboxes(log, res.ok ? res.registers : log.authority, options?.lockboxes ?? [])
-      if (!checked.ok) return { ok: false, code: 'LOCKBOX_REJECTED', reason: checked.reason }
-      const entry = this.#receive(log, { domain: AUTHORITY_DOMAIN, label: 'public', factId, authorTime: fact.authorTime ?? 0, publicFact: fact }, nowMs)
-      const state = await this.#notaryAuthority(log)
-      log.authority = state.registers
-      log.authorityEval = state.evaluation
-      this.#saveNotaryAuthority(log)
-      await this.#negentropy(logId,AUTHORITY_DOMAIN).insert({timestamp:entry.authorTime,id:entry.factId})
-      for (const lb of checked.fresh) this.#putLockbox(log, lb)
+    const facts = [...(await this.#authorityFacts(logId)), fact]
+    const state = evaluateLogAuthority(log.genesis, facts)
+    const checked = await this.#checkLockboxes(log, state.registers, options?.lockboxes ?? [])
+    if (!checked.ok) return { ok: false, code: 'LOCKBOX_REJECTED', reason: checked.reason }
+    const entry = await this.#storeEntry(logId, { domain: AUTHORITY_DOMAIN, label: 'public', factId, authorTime, publicFact: fact }, skew)
+    log.authority = state.registers
+    log.authorityEval = evaluateAuthority(genesis, state.registers, this.#now())
+    log.fold = null
+    this.#saveAuthorityRoot(log)
+    await this.#negentropy(logId,AUTHORITY_DOMAIN).insert({timestamp:entry.authorTime,id:entry.factId})
+    for (const lb of checked.fresh) this.#putLockbox(log, lb)
     for (const id of log.authority.withdrawn) {
       if (before.withdrawn.has(id)) continue
       for (const { domain } of log.genesis.domains) {
         const key = await this.#get<string>(LogStoreKeys.fact(logId, domain, id))
         if (!key) continue
-        const entry = await this.#get<StoredLogEntry>(key)
-        if (entry) this.#stripBody(key, entry)
+        const stored = await this.#get<StoredLogEntry>(key)
+        if (stored) this.#stripBody(key, stored)
       }
     }
     let wakeups = 0
@@ -868,9 +1039,9 @@ export class LogService {
       if (g.currentEpoch > prior && prior > 0) wakeups += await this.#emitEpochRotation(log, group, g.currentEpoch)
     }
     try {
-      this.authorityListener?.(logId, { before, after: log.authority, factId, receivedAtMs: entry.receipt.receivedAtMs })
+      this.authorityListener?.(logId, { before, after: log.authority, factId, authorTimeMs: authorTime })
     } catch {
-      // The operator's listener never undoes a settled fact
+      // The operator's listener never undoes a stored fact
     }
     return { ok: true, entry, authorityRoot: log.authorityRoot, factId, epochWakeups: wakeups }
   }
@@ -884,7 +1055,7 @@ export class LogService {
         kind: 'epoch_rotation',
         logId: log.genesis.logId,
         group,
-        receivedAtMs: this.#now(),
+        atMs: this.#now(),
         newEpoch,
       })
       emitted += 1
@@ -946,7 +1117,11 @@ export class LogService {
     })
   }
 
-  /** Serve genesis, eligible checkpoints, receipt deltas and, for authenticated members, their epoch lockboxes. */
+  /**
+   * Serve genesis, eligible checkpoints, each readable domain's first page of entries (after the
+   * device's cursor, else past the checkpoint's cut) and of anchor statements, and, for authenticated
+   * members, their epoch lockboxes.
+   */
   boot(request: BootRequest): Promise<BootResponse> {
     return this.#run(async () => {
       const log = await this.#getLog(request.logId)
@@ -977,21 +1152,31 @@ export class LogService {
         }
       }
 
-        const bestCheckpoints: Record<string, NotaryCheckpoint | null> = {}
-        const deltaEntries: Record<string, readonly StoredLogEntry[]> = {}
-        const deltaAfter: Record<string, number> = {}
-        for (const spec of [AUTHORITY_SPEC, ...log.genesis.domains]) {
-          if (spec.label !== 'public' && !authenticated) continue
-          const domain = spec.domain
-          const cp = request.checkpoints === false || log.authority.approvalScope === 'every' ? null : await this.#get<NotaryCheckpoint>(this.#notaryCheckpointKey(request.logId, domain))
-          const best = cp && (!request.trustedClaimers || request.trustedClaimers.has(bytesToHex(cp.notaryClaim.signer))) ? cp : null
-          bestCheckpoints[domain] = best
-          deltaAfter[domain] = Math.max(0, (request.knownTimes?.[domain] ?? 0) - (log.genesis.watermarkLagMs), best ? best.throughMs + 1 : 0)
-          deltaEntries[domain] = (await this.#notaryPage(log, domain, deltaAfter[domain], undefined, BOOT_DELTA_ENTRIES)).entries
-        }
-        return { throughMs: this.#throughMs(log.genesis), authenticated, principalHex, genesis: log.genesis,
-          bestCheckpoints, deltaEntries, deltaAfter, nowMs: this.#now(), groupEpochs, ...(prefetch ? { prefetch } : {}),
-          lockboxes: principalHex ? await this.#lockboxesFor(log, principalHex) : [] }
+      const bestCheckpoints: Record<string, LogCheckpoint | null> = {}
+      const deltaEntries: Record<string, readonly StoredLogEntry[]> = {}
+      const cursors: Record<string, string> = {}
+      const anchors: Record<string, readonly AnchorStatement[]> = {}
+      const logId = request.logId
+      const seqNow = this.#seq ?? (await this.#get<number>(LogStoreKeys.seq)) ?? 0
+      for (const spec of [AUTHORITY_SPEC, ...log.genesis.domains]) {
+        if (spec.label !== 'public' && !authenticated) continue
+        const domain = spec.domain
+        const cp = request.checkpoints === false || domain === AUTHORITY_DOMAIN || log.authority.approvalScope === 'every'
+          ? null : await this.#get<LogCheckpoint>(EntryKeys.checkpoint(logId, domain))
+        const best = cp && (!request.trustedClaimers || request.trustedClaimers.has(bytesToHex(cp.claim.signer))) ? cp : null
+        bestCheckpoints[domain] = best
+        // A device that holds a cursor goes on from it; one starting from a checkpoint gets the entries
+        // dated past its cut, then everything stored since this answer; any other replays from the start
+        const known = request.cursors?.[domain]
+        const cursor = known ?? (best !== null ? `t${logTimeKey(seqNow)}.${logTimeKey(best.throughMs)}-~` : '')
+        const page = await this.#entryPage(logId, domain, cursor, BOOT_DELTA_ENTRIES)
+        deltaEntries[domain] = page.entries
+        cursors[domain] = page.next
+        anchors[domain] = settlementOf(log.genesis, domain) === null ? [] : (await this.#anchorPage(logId, domain, '', PULL_PAGE_ENTRIES)).anchors
+      }
+      return { authenticated, principalHex, genesis: log.genesis,
+        bestCheckpoints, deltaEntries, cursors, anchors, nowMs: this.#now(), groupEpochs, ...(prefetch ? { prefetch } : {}),
+        lockboxes: principalHex ? await this.#lockboxesFor(log, principalHex) : [] }
     })
   }
 
@@ -1021,7 +1206,7 @@ export class LogService {
     return this.submitEntries(logId, { domain: params.domain, items: [params] }).then(r => r[0]!)
   }
 
-  /** Notarize up to `SUBMIT_BATCH_ENTRIES` facts of one domain; a result per item. */
+  /** Store up to `SUBMIT_BATCH_ENTRIES` facts of one domain; a result per item. */
   submitEntries(
     logId: string,
     params: {
@@ -1031,7 +1216,7 @@ export class LogService {
   ): Promise<readonly SubmitEntryResult[]> {
     if (params.items.length > SUBMIT_BATCH_ENTRIES) return Promise.reject(new Error(`SUBMIT_BATCH_TOO_LARGE: at most ${SUBMIT_BATCH_ENTRIES} entries`))
     if (params.items.length === 0) return Promise.resolve([])
-    // Coalesce durable writes while still signing a distinct receipt for each entry.
+    // Coalesce durable writes; each entry still gets its own result.
     const key = `${logId}\0${params.domain}`
     return new Promise<readonly SubmitEntryResult[]>((resolve, reject) => {
       let q = this.#submitQueues.get(key)
@@ -1082,7 +1267,7 @@ export class LogService {
     }
   }
 
-  /** Check each item independently; retries reuse the stored receipt. */
+  /** Check each item independently; a retry answers with the entry already stored. */
   async #submitEntries(
     logId: string,
     domain: string,
@@ -1095,19 +1280,24 @@ export class LogService {
     if (!spec || domain === AUTHORITY_DOMAIN) return items.map(() => ({ ok: false, code: 'UNKNOWN_DOMAIN', reason: `Domain ${domain} not found` }))
     if (items.length > SUBMIT_BATCH_ENTRIES) throw new Error(`SUBMIT_BATCH_TOO_LARGE: at most ${SUBMIT_BATCH_ENTRIES} entries`)
     const batch = new Map<string, PendingEntry>()
-    const receivedAtMs = this.#now()
-    log.authorityEval = evaluateAuthority(authorityGenesisOf(log.genesis),log.authority,receivedAtMs)
+    const nowMs = this.#now()
+    log.authorityEval = evaluateAuthority(authorityGenesisOf(log.genesis),log.authority,nowMs)
+    const evaluations = new Map<number, ReferenceResult>()
     const admitted: (SubmitEntryResult | PendingEntry)[] = []
-    for (const item of items) admitted.push(await this.#admitEntry(log, logId, spec, { domain, ...item }, batch))
+    for (const item of items) admitted.push(await this.#admitEntry(log, logId, spec, { domain, ...item }, batch, evaluations))
     const pending = [...batch.values()]
     if (pending.length === 0) return admitted as SubmitEntryResult[]
-      const entries = pending.map(p => this.#receive(log, { domain, label: p.label, factId: p.factId, authorTime: p.authorTime,
-        ...(p.publicFact ? { publicFact: p.publicFact } : {}), ...(p.encryptedEnvelope ? { encryptedEnvelope: p.encryptedEnvelope } : {}) },receivedAtMs))
-      for (const [i, entry] of entries.entries()) {
-        await this.#negentropy(logId, domain).insert({timestamp:entry.authorTime, id:entry.factId})
-        await this.#dispatchNoticesForEntry(log, entry, pending[i]!.outerNoticeHeader, pending[i]!.senderHex, entry.receipt.receivedAtMs)
-      }
-      return admitted.map(a => 'pendingIndex' in a ? { ok: true, entry: entries[a.pendingIndex]! } : a)
+    const skew = this.#maxFutureSkewMs(log.genesis, domain)
+    const entries: StoredLogEntry[] = []
+    for (const p of pending) {
+      entries.push(await this.#storeEntry(logId, { domain, label: p.label, factId: p.factId, authorTime: p.authorTime,
+        ...(p.publicFact ? { publicFact: p.publicFact } : {}), ...(p.encryptedEnvelope ? { encryptedEnvelope: p.encryptedEnvelope } : {}) }, skew))
+    }
+    for (const [i, entry] of entries.entries()) {
+      await this.#negentropy(logId, domain).insert({timestamp:entry.authorTime, id:entry.factId})
+      await this.#dispatchNoticesForEntry(log, entry, pending[i]!.outerNoticeHeader, pending[i]!.senderHex, nowMs)
+    }
+    return admitted.map(a => 'pendingIndex' in a ? { ok: true, entry: entries[a.pendingIndex]! } : a)
   }
 
   /**
@@ -1140,7 +1330,7 @@ export class LogService {
       // ONLY accepted when EVERY claim names a settled command fact authored by THIS SAME guest!
       const senderHex = bytesToHex(fact.author)
       for (const intentId of claimIntentIds) {
-        const prior = await this.#received(log.genesis.logId, domain, intentId)
+        const prior = await this.#stored(log.genesis.logId, domain, intentId)
         if (prior?.publicFact === undefined || bytesToHex(prior.publicFact.author) !== senderHex) return undefined
       }
       const c = credentialOf(fact)
@@ -1196,6 +1386,7 @@ export class LogService {
       readonly encryptedEnvelope?: EncryptedFactEnvelope
     },
     batch: Map<string, PendingEntry>,
+    evaluations: Map<number, ReferenceResult>,
   ): Promise<SubmitEntryResult | PendingEntry> {
 
     let factId: string
@@ -1283,13 +1474,22 @@ export class LogService {
       return { ok: false, code: 'UNAUTHORIZED', reason: 'FACT_WITHDRAWN: a moderator withdrew this fact' }
     }
 
-    // Named senders need write; a hidden sender proved key-holding with the epoch mailbox tag. A
-    // sender without write may write as a guest (`guest_writes`): replicas decide that from the fact
-    // itself, the service checks first and counts guests against the log's guest limits.
+    // A fact dated further ahead than the domain's policy allows is held by replicas until due: the
+    // author retries then. A hidden author time cannot be checked here; replicas hold it all the same.
+    const shown = shownAuthorTime(params)
+    const skew = this.#maxFutureSkewMs(log.genesis, params.domain)
+    if (shown !== null && shown > this.#now() + skew) {
+      return { ok: false, code: 'UNAUTHORIZED', reason: `FACT_FROM_FUTURE: dated more than ${skew} ms ahead; retry at ${shown - skew}` }
+    }
+
+    // Named senders need write at the fact's author time (the authored-order authority fold before
+    // it); a hidden sender proved key-holding with the epoch mailbox tag. A sender without write may
+    // write as a guest (`guest_writes`): replicas decide that from the fact itself, the service checks
+    // first and counts guests against the log's guest limits.
     let guest: { readonly account: string | null } | undefined
     if (senderHex !== 'anonymous') {
       if (this.#isSuspended(log, senderHex)) return { ok: false, code: 'PRINCIPAL_SUSPENDED', reason: `Principal ${senderHex.slice(0, 12)} is suspended on this service` }
-      if (!authorityAllows(log.authorityEval, senderHex, 'write', logId)) {
+      if (!authorityAllows(await this.#authorityEvalAt(log, shown ?? Number.MAX_SAFE_INTEGER, evaluations), senderHex, 'write', logId)) {
         guest = params.publicFact !== undefined ? await this.#guestOf(log, params.domain, params.publicFact) : undefined
         if (guest === undefined) return { ok: false, code: 'UNAUTHORIZED', reason: `Principal ${senderHex.slice(0, 12)} lacks write capability` }
       }
@@ -1298,8 +1498,8 @@ export class LogService {
     // Deduplicate idempotent retries BEFORE charging the ingress rate limit!
     const inBatch = batch.get(factId)
     if (inBatch !== undefined) return inBatch
-      const entry = await this.#received(logId, params.domain, factId)
-      if (entry !== null) return { ok: true, entry }
+    const entry = await this.#stored(logId, params.domain, factId)
+    if (entry !== null) return { ok: true, entry }
 
     // A fold may read the content a fact declares, and every reader fetches it from here: so a fact
     // declaring content the log does not hold in full is refused, never settled (`declaredContent`;
@@ -1356,19 +1556,21 @@ export class LogService {
     return pendingEntry
   }
 
-  #notaryCheckpointKey(logId: string, domain: string): string { return `${LogStoreKeys.log(logId)}cp/${encodeURIComponent(domain)}` }
-
   getLatestCheckpoint(logId: string, domain: string): Promise<BootCheckpoint | null> {
     return this.#run(async () => {
       await this.#getLog(logId)
-      return this.#get<NotaryCheckpoint>(this.#notaryCheckpointKey(logId, domain))
+      return this.#get<LogCheckpoint>(EntryKeys.checkpoint(logId, domain))
     })
   }
 
-  /** Publish a signed checkpoint if its publisher is authorized at the cut and on the current log. */
+  /**
+   * Keep a checkpoint of a domain's final state through `throughMs`, signed by an owner or admin as
+   * of that time and now. The service cannot tell whether the cut is final: readers trust a
+   * checkpoint by its signer (`BootRequest.trustedClaimers`) and check it against their own anchors.
+   */
   publishCheckpoint(
     logId: string,
-    params: NotaryCheckpoint & { readonly domain: string },
+    params: LogCheckpoint & { readonly domain: string },
   ): Promise<BootCheckpoint> {
     return this.#run(async () => {
       const log = await this.#getLog(logId)
@@ -1384,49 +1586,306 @@ export class LogService {
           if ((await this.#get<number>(LogStoreKeys.content(logId, r), this.#casStore)) === null) throw new Error('CHECKPOINT_BUNDLE_UNKNOWN: put the bundle as content first')
         }
       }
-        const claim = params.notaryClaim
-        if (!log.genesis.domains.some(d => d.domain === params.domain) || !verifyNotaryCheckpoint(claim) || claim.domain !== params.domain || claim.logId !== logId || claim.stateRoot !== params.stateRoot || claim.throughMs !== params.throughMs || claim.authorityThroughMs !== params.authorityThroughMs || claim.throughMs !== claim.authorityThroughMs || claim.throughMs > this.#throughMs(log.genesis)) throw new Error('CHECKPOINT_CLAIM_INVALID')
-        const signer = bytesToHex(claim.signer)
-        const at = await this.#notaryAuthority(log, claim.authorityThroughMs)
-        if (![at.registers, log.authority].every(r => ['owner', 'admin'].includes(effectiveRole(r, log.genesis, signer) ?? ''))) throw new Error('CHECKPOINT_CLAIM_UNAUTHORIZED')
-        const cp: NotaryCheckpoint = { throughMs: claim.throughMs, authorityThroughMs: claim.authorityThroughMs, stateRoot: claim.stateRoot, notaryClaim: claim, ...(bundle ? { bundle } : {}) }
-        const key = this.#notaryCheckpointKey(logId, params.domain)
-        const prev = await this.#get<NotaryCheckpoint>(key)
-        if (!prev || cp.throughMs >= prev.throughMs) {
-          this.#put(key, cp)
-          if (prev && cp.throughMs > prev.throughMs) await this.#pruneBehindCheckpoint(log,params.domain,prev)
-        }
-        await this.#retain(logId, [cp.stateRoot, ...(bundle?.roots ?? [])])
-        return cp
+      const claim = params.claim
+      if (!log.genesis.domains.some(d => d.domain === params.domain) || !verifyCheckpointClaim(claim) || claim.domain !== params.domain
+        || claim.logId !== logId || claim.stateRoot !== params.stateRoot || claim.throughMs !== params.throughMs
+        || claim.throughMs > this.#now() + this.#maxFutureSkewMs(log.genesis, params.domain)) throw new Error('CHECKPOINT_CLAIM_INVALID')
+      const signer = bytesToHex(claim.signer)
+      const at = await this.#authorityAt(log, claim.throughMs)
+      if (![at.registers, log.authority].every(r => ['owner', 'admin'].includes(effectiveRole(r, log.genesis, signer) ?? ''))) throw new Error('CHECKPOINT_CLAIM_UNAUTHORIZED')
+      const cp: LogCheckpoint = { throughMs: claim.throughMs, stateRoot: claim.stateRoot, claim, ...(bundle ? { bundle } : {}) }
+      const key = EntryKeys.checkpoint(logId, params.domain)
+      const prev = await this.#get<LogCheckpoint>(key)
+      if (!prev || cp.throughMs >= prev.throughMs) {
+        this.#put(key, cp)
+        if (prev && cp.throughMs > prev.throughMs) await this.#pruneBehindCheckpoint(log,params.domain,prev)
+      }
+      await this.#retain(logId, [cp.stateRoot, ...(bundle?.roots ?? [])])
+      return cp
     })
   }
 
+  /** Check a read of `domain`: public, or a signed `pull` request by a reader of the log. */
+  async #checkDomainRead(log: HostLogState, domain: string, reader: SignedHostRequest<{ readonly domain: string }> | undefined): Promise<DomainSpec> {
+    const spec = [AUTHORITY_SPEC, ...log.genesis.domains].find(d => d.domain === domain)
+    if (!spec) throw new Error(`UNKNOWN_DOMAIN:${domain}`)
+    if (spec.label !== 'public' || reader !== undefined) {
+      if (reader === undefined || reader.body.domain !== domain) throw new Error('PULL_UNAUTHORIZED')
+      const checked = await this.#checkRequest(log, reader, 'pull', 'read')
+      if (!checked.ok) throw new Error(`PULL_UNAUTHORIZED:${checked.reason}`)
+    }
+    return spec
+  }
+
+  /**
+   * A page of a domain's entries after `cursor` ('' from the start; `next` of the last page or of
+   * `boot`), with the anchor statements held after `anchorsAfter`. Cursors are the service's own:
+   * they page, they order nothing.
+   */
   pullAfter(
     logId: string,
     domain: string,
-    afterMs: number,
+    cursor: string,
     options?: {
       /** Required for a non-public domain: a signed `pull` request by a reader of the log. */
       readonly reader?: SignedHostRequest<{ readonly domain: string }>
-      readonly afterFactId?: string
+      /** The statement cursor (`nextAnchors` of the last page); '' or absent from the first. */
+      readonly anchorsAfter?: string
       readonly limit?: number
     },
   ): Promise<PullAfterResponse> {
     return this.#run(async () => {
       const log = await this.#getLog(logId)
-      const dom = [AUTHORITY_SPEC,...log.genesis.domains].find(d=>d.domain===domain)
-      const spec = dom
-      if (!spec) throw new Error(`UNKNOWN_DOMAIN:${domain}`)
-
-      if (spec.label !== 'public' || options?.reader !== undefined) {
-        if (options?.reader === undefined || options.reader.body.domain !== domain) throw new Error('PULL_UNAUTHORIZED')
-        const checked = await this.#checkRequest(log, options.reader, 'pull', 'read')
-        if (!checked.ok) throw new Error(`PULL_UNAUTHORIZED:${checked.reason}`)
-      }
-
+      await this.#checkDomainRead(log, domain, options?.reader)
+      if (typeof cursor !== 'string') throw new Error('PULL_CURSOR_INVALID')
       const limit = Math.max(1, Math.min(PULL_PAGE_ENTRIES, Math.floor(options?.limit ?? PULL_PAGE_ENTRIES)))
-      return this.#notaryPage(log, domain, afterMs, options?.afterFactId, limit)
+      const page = await this.#entryPage(logId, domain, cursor, limit)
+      const anchors = await this.#anchorPage(logId, domain, options?.anchorsAfter ?? '', limit)
+      return { entries: page.entries, anchors: anchors.anchors, more: page.more || anchors.more, next: page.next, nextAnchors: anchors.next }
     })
+  }
+
+  // --- Anchors (docs/FINALITY.md): statements by the log's settlement signers, stored and relayed ---
+
+  async #anchorPage(logId: string, domain: string, cursor: string, limit: number): Promise<{ anchors: AnchorStatement[]; more: boolean; next: string }> {
+    if (cursor !== '' && !ANCHOR_CURSOR.test(cursor)) throw new Error('ANCHOR_CURSOR_INVALID')
+    const prefix = EntryKeys.anchors(logId, domain)
+    const after = prefix + cursor
+    const anchors: AnchorStatement[] = []
+    let size = 0, next = cursor
+    for await (const row of this.store.iteratePrefix!(prefix, { after })) {
+      if (row.key <= after) continue
+      if (anchors.length >= limit || (anchors.length > 0 && size + row.value.length > LOG_BATCH_BYTES)) return { anchors, more: true, next }
+      anchors.push(decodeRecord<AnchorStatement>(row.value))
+      size += row.value.length
+      next = row.key.slice(prefix.length)
+    }
+    return { anchors, more: false, next }
+  }
+
+  /**
+   * Anchor statements held for a domain after `cursor`, in the order this service took them (any
+   * order is fine: replicas chain each signer's statements themselves).
+   */
+  anchorsAfter(
+    logId: string,
+    domain: string,
+    cursor: string,
+    options?: {
+      readonly limit?: number
+      /** Required for a non-public domain: a signed `pull` request by a reader of the log. */
+      readonly reader?: SignedHostRequest<{ readonly domain: string }>
+    },
+  ): Promise<{ readonly anchors: readonly AnchorStatement[]; readonly next: string; readonly more: boolean }> {
+    return this.#run(async () => {
+      const log = await this.#getLog(logId)
+      await this.#checkDomainRead(log, domain, options?.reader)
+      const limit = Math.max(1, Math.min(PULL_PAGE_ENTRIES, Math.floor(options?.limit ?? PULL_PAGE_ENTRIES)))
+      return this.#anchorPage(logId, domain, cursor, limit)
+    })
+  }
+
+  /**
+   * Keep and relay anchor statements (from any signer, relayed by anyone): each must verify, name
+   * this log and a domain with a settlement policy, be signed by a key that policy names or by a
+   * holder of one of its roles at some authority state, and not be dated beyond the policy's
+   * future skew. Statements already held count as accepted. Two different statements at one chain
+   * position are both kept (equivocation evidence); a third is refused.
+   */
+  putAnchors(
+    logId: string,
+    statements: readonly AnchorStatement[],
+  ): Promise<{ readonly accepted: number; readonly rejected: readonly { readonly index: number; readonly reason: string }[] }> {
+    return this.#run(async () => {
+      if (!Array.isArray(statements) || statements.length > PUT_ANCHORS_BATCH) throw new Error(`ANCHORS_BATCH_INVALID: at most ${PUT_ANCHORS_BATCH} statements`)
+      const log = await this.#getLog(logId)
+      let accepted = 0
+      const rejected: { index: number; reason: string }[] = []
+      for (const [index, s] of (statements as readonly AnchorStatement[]).entries()) {
+        const reason = await this.#putAnchor(log, s, false)
+        if (reason === null) accepted += 1
+        else rejected.push({ index, reason })
+      }
+      return { accepted, rejected }
+    })
+  }
+
+  /** Keep one statement; why not, or null when kept or already held. `own`: this service signed it. */
+  async #putAnchor(log: HostLogState, s: AnchorStatement, own: boolean): Promise<string | null> {
+    const logId = log.genesis.logId
+    if (!own && !verifyAnchorStatement(s)) return 'ANCHOR_INVALID'
+    if (s.logId !== logId) return 'ANCHOR_WRONG_LOG'
+    if (s.domain !== AUTHORITY_DOMAIN && !log.genesis.domains.some(d => d.domain === s.domain)) return 'ANCHOR_UNKNOWN_DOMAIN'
+    const policy = settlementOf(log.genesis, s.domain)
+    if (policy === null) return 'ANCHOR_NO_POLICY'
+    if (s.atMs > this.#now() + policy.maxFutureSkewMs) return 'ANCHOR_FROM_FUTURE'
+    if (!own && !(await this.#maySign(log, policy, s.signer))) return 'ANCHOR_SIGNER_UNKNOWN'
+    const hashKey = EntryKeys.anchorHash(logId, s.domain, anchorStatementHash(s))
+    if ((await this.#getBytes(hashKey)) !== null) return null
+    const slotKey = EntryKeys.anchorSlot(logId, s.domain, s.signer, s.seq)
+    const held = (await this.#get<number>(slotKey)) ?? 0
+    if (held >= 2) return 'ANCHOR_SLOT_FULL'
+    const v: AnchorStatement = { v: 1, logId: s.logId, domain: s.domain, signer: s.signer, seq: s.seq, prev: s.prev, atMs: s.atMs, covers: s.covers, signature: s.signature }
+    this.#put(EntryKeys.anchors(logId, s.domain) + logTimeKey(await this.#nextSeq()), v)
+    this.#put(hashKey, 1)
+    this.#put(slotKey, held + 1)
+    this.#appended.add(logId)
+    return null
+  }
+
+  /**
+   * Whether `signer` may sign a domain's statements under `policy`: a key it names, or a holder of
+   * one of its roles at some authority state of the log (replicas decide for which times it counts).
+   */
+  async #maySign(log: HostLogState, policy: ResolvedSettlement, signer: string): Promise<boolean> {
+    if (policy.keys.includes(signer)) return true
+    if (policy.roles.length === 0) return false
+    const fold = await this.#authorityFold(log)
+    const known = fold.signers.get(signer)
+    if (known !== undefined) return known
+    const holds = (r: AuthorityRegisters) => (policy.roles as readonly string[]).includes(effectiveRole(r, log.genesis, signer) ?? '')
+    const result = holds(AuthorityRegisters.initial(authorityGenesisOf(log.genesis))) || fold.registers.some(holds)
+    if (fold.signers.size < 4096) fold.signers.set(signer, result)
+    return result
+  }
+
+  /** Whether this service's key signs any of the log's domains. */
+  #signsFor(genesis: DomainLogGenesis): boolean {
+    return [AUTHORITY_DOMAIN, ...genesis.domains.map(d => d.domain)].some(d => settlementOf(genesis, d)?.keys.includes(this.identity.publicKeyHex) === true)
+  }
+
+  /** Run the anchoring duty of a log this service signs for, after `delayMs` (an earlier run wins). */
+  #scheduleAnchor(logId: string, delayMs: number): void {
+    if (!this.#autoAnchor) return
+    const log = this.#logs.get(logId)
+    if (log === undefined || log.deleted || !this.#signsFor(log.genesis)) return
+    const at = this.#now() + Math.max(0, delayMs)
+    const pending = this.#anchorTimers.get(logId)
+    if (pending !== undefined && pending.at <= at) return
+    if (pending !== undefined) clearTimeout(pending.timer)
+    const timer = setTimeout(() => {
+      this.#anchorTimers.delete(logId)
+      void this.anchor(logId).catch(() => undefined)
+    }, Math.max(0, delayMs))
+    ;(timer as { unref?: () => void }).unref?.()
+    this.#anchorTimers.set(logId, { at, timer })
+  }
+
+  /**
+   * This service's duty as a settlement signer (only for domains whose policy names its key): list
+   * the entries it holds and has not listed, at most once per `intervalMs` and only when something
+   * changed, and sign one closing statement `slackMs` after the last entry it listed. Entries dated
+   * ahead of its clock wait until due. Runs by itself after writes unless `autoAnchor` is off; given
+   * no log, it runs for every log loaded. Returns the statements it signed.
+   */
+  anchor(logId?: string): Promise<readonly AnchorStatement[]> {
+    return this.#run(async () => {
+      const signed: AnchorStatement[] = []
+      const logs = logId !== undefined ? [logId] : [...this.#logs.keys()]
+      for (const id of logs) {
+        const log = await this.#getLog(id)
+        let nextAt: number | null = null
+        for (const domain of [AUTHORITY_DOMAIN, ...log.genesis.domains.map(d => d.domain)]) {
+          const policy = settlementOf(log.genesis, domain)
+          if (policy === null || !policy.keys.includes(this.identity.publicKeyHex)) continue
+          const due = await this.#anchorDomain(log, domain, policy, signed)
+          if (due !== null) nextAt = nextAt === null ? due : Math.min(nextAt, due)
+        }
+        // Every domain it signs is sealed past the latest closed window of any of them: an
+        // application domain's cut is bounded by the authority domain's, which may be quiet
+        await this.#sealDomains(log, signed)
+        if (nextAt !== null) {
+          const delay = nextAt - this.#now()
+          queueMicrotask(() => this.#scheduleAnchor(id, delay))
+        }
+      }
+      return signed
+    })
+  }
+
+  async #sealDomains(log: HostLogState, signed: AnchorStatement[]): Promise<void> {
+    const logId = log.genesis.logId
+    const now = this.#now()
+    const domains: { domain: string; policy: ResolvedSettlement; duty: AnchorDuty | null }[] = []
+    for (const domain of [AUTHORITY_DOMAIN, ...log.genesis.domains.map(d => d.domain)]) {
+      const policy = settlementOf(log.genesis, domain)
+      if (policy === null || !policy.keys.includes(this.identity.publicKeyHex)) continue
+      domains.push({ domain, policy, duty: await this.#get<AnchorDuty>(EntryKeys.duty(logId, domain)) })
+    }
+    let target = Number.NEGATIVE_INFINITY
+    for (const d of domains) if (d.duty?.windowEndMs !== undefined && d.duty.windowEndMs <= now) target = Math.max(target, d.duty.windowEndMs)
+    if (!Number.isFinite(target)) return
+    for (const { domain, duty } of domains) {
+      if (duty !== null && duty.lastAtMs !== null && duty.lastAtMs >= target) continue
+      const base = duty ?? { seq: 0, prev: null, lastAtMs: null, cursor: '', deferred: [], closeAtMs: null }
+      const atMs = Math.max(now, base.lastAtMs ?? 0)
+      const statement = signAnchorStatement(this.identity, { logId, domain, seq: base.seq, prev: base.prev, atMs, covers: [] })
+      const reason = await this.#putAnchor(log, statement, true)
+      if (reason !== null) throw new Error(`ANCHOR_SELF_REJECTED: ${reason}`)
+      signed.push(statement)
+      this.#put(EntryKeys.duty(logId, domain), { ...base, seq: base.seq + 1, prev: anchorStatementHash(statement), lastAtMs: atMs } satisfies AnchorDuty)
+    }
+  }
+
+  /** Sign what this service owes for one domain now; when it next owes something (null: nothing pending). */
+  async #anchorDomain(log: HostLogState, domain: string, policy: ResolvedSettlement, signed: AnchorStatement[]): Promise<number | null> {
+    const logId = log.genesis.logId
+    const now = this.#now()
+    const dutyKey = EntryKeys.duty(logId, domain)
+    const duty = (await this.#get<AnchorDuty>(dutyKey)) ?? { seq: 0, prev: null, lastAtMs: null, cursor: '', deferred: [], closeAtMs: null }
+    const nextFree = duty.lastAtMs === null ? now : duty.lastAtMs + policy.intervalMs
+    const covers: AnchorCover[] = []
+    const deferred: AnchorCover[] = []
+    for (const c of duty.deferred) (c[1] !== null && c[1] > now ? deferred : covers).push(c)
+    let cursor = duty.cursor
+    const prefix = EntryKeys.entries(logId, domain)
+    const after = prefix + cursor.slice(1)
+    let pendingNew = false
+    for await (const row of this.store.iteratePrefix!(prefix, { after })) {
+      if (row.key <= after) continue
+      if (now < nextFree) { pendingNew = true; break }
+      const entry = decodeRecord<StoredLogEntry>(row.value)
+      const shown = shownAuthorTime(entry)
+      const cover: AnchorCover = [entry.factId, shown]
+      if (shown !== null && shown > now) deferred.push(cover)
+      else covers.push(cover)
+      cursor = `s${row.key.slice(prefix.length)}`
+      if (covers.length >= 16 * MAX_ANCHOR_COVERS) { pendingNew = true; break }
+    }
+    // When this signer next owes a statement, from `from` on (null: nothing pending)
+    const nextDue = (from: number, more: boolean, closeAt: number | null, held: readonly AnchorCover[]): number | null => {
+      const wants = [...(more ? [from] : []), ...(closeAt !== null ? [Math.max(from, closeAt)] : []),
+        ...held.flatMap(c => c[1] === null ? [] : [Math.max(from, c[1])])]
+      return wants.length === 0 ? null : Math.min(...wants)
+    }
+    // Too soon after its last statement: nothing changes until `nextFree`
+    if (now < nextFree) return nextDue(nextFree, pendingNew || covers.length > 0, duty.closeAtMs, duty.deferred)
+    const closing = duty.closeAtMs !== null && now >= duty.closeAtMs
+    if (covers.length === 0 && !closing) {
+      if (cursor !== duty.cursor) this.#put(dutyKey, { ...duty, cursor, deferred } satisfies AnchorDuty)
+      return nextDue(nextFree, pendingNew, duty.closeAtMs, deferred)
+    }
+    const atMs = Math.max(now, duty.lastAtMs ?? 0)
+    let { seq, prev } = duty
+    let closeAtMs = duty.closeAtMs
+    for (const c of covers) closeAtMs = Math.max(closeAtMs ?? 0, (c[1] ?? atMs) + policy.slackMs)
+    const chunks: AnchorCover[][] = []
+    const unique = [...new Map(covers.map(c => [c[0], c])).values()]
+    for (let i = 0; i < unique.length; i += MAX_ANCHOR_COVERS) chunks.push(unique.slice(i, i + MAX_ANCHOR_COVERS))
+    if (chunks.length === 0) chunks.push([])
+    for (const chunk of chunks) {
+      const statement = signAnchorStatement(this.identity, { logId, domain, seq, prev, atMs, covers: chunk })
+      const reason = await this.#putAnchor(log, statement, true)
+      if (reason !== null) throw new Error(`ANCHOR_SELF_REJECTED: ${reason}`)
+      signed.push(statement)
+      prev = anchorStatementHash(statement)
+      seq += 1
+    }
+    let windowEndMs = duty.windowEndMs
+    for (const c of covers) windowEndMs = Math.max(windowEndMs ?? Number.NEGATIVE_INFINITY, (c[1] ?? atMs) + policy.slackMs)
+    if (closeAtMs !== null && closeAtMs <= atMs) closeAtMs = null
+    this.#put(dutyKey, { seq, prev, lastAtMs: atMs, cursor, deferred, closeAtMs, ...(windowEndMs !== undefined ? { windowEndMs } : {}) } satisfies AnchorDuty)
+    return nextDue(atMs + policy.intervalMs, pendingNew, closeAtMs, deferred)
   }
 
   /**
@@ -1480,7 +1939,7 @@ export class LogService {
       }
       const out: StoredLogEntry[] = []
       for (const id of factIds) {
-        const e = await this.#received(logId, domain, id)
+        const e = await this.#stored(logId, domain, id)
         if (e !== null) out.push(e)
       }
       return out
@@ -1590,7 +2049,7 @@ export class LogService {
             viewHash: outerNoticeHeader.viewHash,
             senderHex: bytesToHex(outerNoticeHeader.signer),
             matchedTags: matched,
-            receivedAtMs: entry.receipt.receivedAtMs,
+            atMs: nowMs,
           })
           deliveredLayer2 = true
         }
@@ -1602,7 +2061,7 @@ export class LogService {
           kind: 'receipt',
           logId: log.genesis.logId,
           group: entry.label,
-          receivedAtMs: entry.receipt.receivedAtMs,
+          atMs: nowMs,
         })
       }
     }
@@ -1672,19 +2131,51 @@ export class LogService {
 
   // --- Cross-Log Exported Lookup Views & Push Delivery (§8.2) ---
 
+  /** The root of the view a `publish_export` body describes (the whole view, or changes to its latest cut). */
+  async #exportedViewRoot(logId: string, body: ExportedViewBody, keyMode: ProllyKeyMode): Promise<string> {
+    const { domain, viewName, entries, changes } = body
+    if ((entries === undefined) === (changes === undefined)) throw new Error('EXPORT_VIEW_BODY: publish entries or changes')
+    if (entries !== undefined) {
+      const prollyEntries = [...new Map(entries).entries()].map(([k, v]) => ({ key: utf8(k), value: v }))
+      return buildProllyTree(this.cas, prollyEntries, { keyMode, domain: `export:${viewName}` })
+    }
+    const latest = await this.#get<number>(LogStoreKeys.latestView(logId, viewName))
+    const base = latest === null ? null : await this.#get<PublishedExportView>(LogStoreKeys.view(logId, viewName, latest))
+    if (!base || base.domain !== domain || base.keyMode !== keyMode) throw new Error(`EXPORT_VIEW_NO_BASE:${viewName} has no ${keyMode} cut in ${domain} to change`)
+    return mutateProllyTree(this.cas, base.viewRoot, [
+      ...changes!.removed.map(k => ({ type: 'delete' as const, key: utf8(k) })),
+      ...changes!.set.map(([k, v]) => ({ type: 'set' as const, key: utf8(k), value: v })),
+    ])
+  }
+
+  /**
+   * The root a `publish_export` body would publish, for its publisher to sign (`signExportedViewCut`)
+   * before `publishExportedView`. Checked like a publication; nothing is published.
+   */
+  draftExportedView(logId: string, request: SignedHostRequest<ExportedViewBody>): Promise<{ readonly viewRoot: string; readonly keyMode: ProllyKeyMode }> {
+    return this.#run(async () => {
+      const log = await this.#getLog(logId)
+      const checked = await this.#checkRequest(log, request, 'publish_export', 'bind')
+      if (!checked.ok) throw new Error(checked.reason)
+      const { domain } = request.body
+      if (domain === AUTHORITY_DOMAIN || !log.genesis.domains.some(d => d.domain === domain)) throw new Error(`UNKNOWN_DOMAIN:${domain}`)
+      const keyMode: ProllyKeyMode = request.body.keyMode ?? 'hash-keyed'
+      return { viewRoot: await this.#exportedViewRoot(logId, request.body, keyMode), keyMode }
+    })
+  }
+
   /**
    * Publish an exported lookup view of a domain (signed `publish_export` request by a principal
-   * holding `bind`; the source log's index principals in the default trust of §8.2).
+   * holding `bind`), at the cut its publisher signed. The service only checks and stores it.
    */
   publishExportedView(
     logId: string,
-    request: SignedHostRequest<{
-      readonly domain: string
-      readonly viewName: string
-      /** The whole view; or `changes` to the view's latest cut (O(changed) for the service). */
-      readonly entries?: readonly (readonly [string, Uint8Array])[]
-      readonly changes?: { readonly set: readonly (readonly [string, Uint8Array])[]; readonly removed: readonly string[] }
-      readonly keyMode?: ProllyKeyMode
+    request: SignedHostRequest<ExportedViewBody & {
+      /**
+       * The cut, signed by the log's creator (who signs the request) over the root the service
+       * computes from the body: importers trust only cuts by the source creator (`verifyExportedViewCut`).
+       */
+      readonly cut: ExportedViewCut
     }>,
   ): Promise<PublishedExportView> {
     return this.#run(async () => {
@@ -1694,34 +2185,27 @@ export class LogService {
       const { domain, viewName } = request.body
       const dom = [AUTHORITY_SPEC,...log.genesis.domains].find(d=>d.domain===domain)
       if (!dom || domain === AUTHORITY_DOMAIN) throw new Error(`UNKNOWN_DOMAIN:${domain}`)
-      const nowMs = this.#now()
       const keyMode: ProllyKeyMode = request.body.keyMode ?? 'hash-keyed'
+      const signed = request.body.cut
 
-      const { entries, changes } = request.body
-      if ((entries === undefined) === (changes === undefined)) throw new Error('EXPORT_VIEW_BODY: publish entries or changes')
-      let viewRoot: string
-      if (entries !== undefined) {
-        const prollyEntries = [...new Map(entries).entries()].map(([k, v]) => ({ key: utf8(k), value: v }))
-        viewRoot = await buildProllyTree(this.cas, prollyEntries, { keyMode, domain: `export:${viewName}` })
-      } else {
-        const latest = await this.#get<number>(LogStoreKeys.latestView(logId, viewName))
-        const base = latest === null ? null : await this.#get<PublishedExportView>(LogStoreKeys.view(logId, viewName, latest))
-        if (!base || base.domain !== domain || base.keyMode !== keyMode) throw new Error(`EXPORT_VIEW_NO_BASE:${viewName} has no ${keyMode} cut in ${domain} to change`)
-        viewRoot = await mutateProllyTree(this.cas, base.viewRoot, [
-          ...changes!.removed.map(k => ({ type: 'delete' as const, key: utf8(k) })),
-          ...changes!.set.map(([k, v]) => ({ type: 'set' as const, key: utf8(k), value: v })),
-        ])
+      const viewRoot = await this.#exportedViewRoot(logId, request.body, keyMode)
+      if (signed === null || typeof signed !== 'object' || signed.logId !== logId || signed.domain !== domain || signed.viewName !== viewName
+        || signed.viewRoot !== viewRoot || checked.signerHex !== log.genesis.creatorPublicKeyHex || !verifyExportedViewCut(signed, log.genesis.creatorPublicKeyHex)) {
+        throw new Error('EXPORT_CUT_INVALID: the cut must be signed by the log creator, who signs the request, over the view root')
       }
+      const cutTimeMs = signed.cutTimeMs
+      if (cutTimeMs > this.#now() + REQUEST_FRESHNESS_MS) throw new Error('EXPORT_CUT_INVALID: dated ahead of the service clock')
       await this.#retain(logId, [viewRoot])
 
-      const cutTimeMs = nowMs
       const key = LogStoreKeys.view(logId, viewName, cutTimeMs)
       const existing = await this.#get<PublishedExportView>(key)
       if (existing) {
         if (existing.viewRoot === viewRoot && existing.domain === domain) return existing
         throw Object.assign(new Error('EXPORT_CUT_CONFLICT: retry after this millisecond'), { retryable: true })
       }
-      const cut = signNotaryExportedView(this.identity, {logId, domain, viewName, cutTimeMs, viewRoot})
+      const latestTime = await this.#get<number>(LogStoreKeys.latestView(logId, viewName))
+      if (latestTime !== null && cutTimeMs < latestTime) throw new Error('EXPORT_CUT_STALE: a later cut of this view is published')
+      const cut: ExportedViewCut = { v: 1, logId, domain, viewName, cutTimeMs, viewRoot, signer: signed.signer, signature: signed.signature }
       const published: PublishedExportView = {logId, domain, viewName, cutTimeMs, viewRoot, keyMode, cut}
       this.#put(key, published)
       this.#put(LogStoreKeys.latestView(logId, viewName), cutTimeMs)
@@ -1729,7 +2213,7 @@ export class LogService {
       const exportGroup = `export:${viewName}`
       for (const sub of log.subscriptions.values()) {
         if (sub.group === exportGroup) {
-          await this.#enqueueNotice(sub.subscriberHex, { layer: 1, kind: 'receipt', logId, group: exportGroup, receivedAtMs: cutTimeMs })
+          await this.#enqueueNotice(sub.subscriberHex, { layer: 1, kind: 'receipt', logId, group: exportGroup, atMs: cutTimeMs })
         }
       }
       return published
@@ -1824,7 +2308,7 @@ export class LogService {
 
   async #restoreProgress(genesis: DomainLogGenesis): Promise<RestoreProgress> {
     const counts: Record<string,number> = {}
-    for (const {domain} of [AUTHORITY_SPEC, ...genesis.domains]) counts[domain] = (await this.#scan(this.#receiptPrefix(genesis.logId,domain))).length
+    for (const {domain} of [AUTHORITY_SPEC, ...genesis.domains]) counts[domain] = (await this.#scan(EntryKeys.entries(genesis.logId,domain))).length
     return counts
   }
 
@@ -1836,7 +2320,8 @@ export class LogService {
       const { genesis } = params
       const logId = genesis.logId
       if (genesis.v !== 1 || computeGenesisLogId(genesis) !== logId) throw new Error('GENESIS_INVALID: the log id does not hash the genesis')
-      if (genesis.notaryPublicKeyHex !== this.identity.publicKeyHex) throw new Error('RESTORE_NOT_NOTARY')
+      const problem = settlementPolicyProblem(genesis.settlement)
+      if (problem !== null) throw new Error(`GENESIS_SETTLEMENT_INVALID: ${problem}`)
       await this.#checkRestoreRequest(logId, params.request, 'begin')
       const existing = await this.#get<StoredRestore>(LogStoreKeys.restoring(logId))
       if (existing !== null) {
@@ -1856,7 +2341,10 @@ export class LogService {
     })
   }
 
-  /** Verify every presented receipt and body before staging; repeating a page is idempotent. */
+  /**
+   * Verify every presented entry (`validLogEntry`) before staging it at a fresh storage position;
+   * repeating a page is idempotent. Anchor statements go back with `putAnchors` once the log opens.
+   */
   restoreRecords(logId: string, page: RestorePage, request: SignedHostRequest<{ readonly step: RestoreStep }>): Promise<RestoreProgress> {
     return this.#run(async () => {
       await this.#checkRestoreRequest(logId,request,'records')
@@ -1865,15 +2353,9 @@ export class LogService {
       const spec = [AUTHORITY_SPEC,...staged.genesis.domains].find(d=>d.domain===page.domain)
       if (!spec || page.entries.length > RESTORE_PAGE_ENTRIES) throw new Error('RESTORE_PAGE_INVALID')
       for (const entry of page.entries) {
-        if (!validReceiptedEntry(staged.genesis,spec,entry)) throw new Error('RESTORE_ENTRY_INVALID')
-        const existing = await this.#received(logId,page.domain,entry.factId)
-        if (existing) {
-          if (existing.receipt.receivedAtMs !== entry.receipt.receivedAtMs) throw new Error('RESTORE_RECEIPT_CONFLICT')
-          continue
-        }
-        const key = this.#receiptPrefix(logId,page.domain) + notaryTimeKey(entry.receipt.receivedAtMs) + '-' + entry.factId
-        this.#put(key,entry)
-        this.#put(LogStoreKeys.fact(logId,page.domain,entry.factId),key)
+        if (entry?.domain !== page.domain || !validLogEntry(staged.genesis,spec,entry)) throw new Error('RESTORE_ENTRY_INVALID')
+        if (await this.#stored(logId,page.domain,entry.factId)) continue
+        await this.#storeEntry(logId, entry, this.#maxFutureSkewMs(staged.genesis, page.domain))
         await this.#negentropy(logId,page.domain).insert({timestamp:entry.authorTime,id:entry.factId})
       }
       return this.#restoreProgress(staged.genesis)
@@ -1886,15 +2368,16 @@ export class LogService {
       if (staged === null) throw new Error('RESTORE_NOT_BEGUN: call beginRestore first')
       const signerHex = await this.#checkRestoreRequest(logId, request, 'complete')
       const { genesis } = staged
-      const state = await this.#notaryAuthority({genesis})
-      if (!authorityAllows(state.evaluation, signerHex, 'admin', logId)) {
-        throw new Error('RESTORE_UNAUTHORIZED: only an admin of the restored log opens it')
+      const state = await this.#authorityAt({genesis})
+      const evaluation = evaluateAuthority(authorityGenesisOf(genesis), state.registers, this.#now())
+      if (signerHex !== genesis.creatorPublicKeyHex && !authorityAllows(evaluation, signerHex, 'admin', logId)) {
+        throw new Error('RESTORE_UNAUTHORIZED: only the creator or an admin of the restored log opens it')
       }
       for (const {domain} of genesis.domains) {
-        for (const row of await this.#scan(this.#receiptPrefix(logId,domain))) {
+        for (const row of await this.#scan(EntryKeys.entries(logId,domain))) {
           const entry = decodeRecord<StoredLogEntry>(row.value)
           if (state.registers.withdrawn.has(entry.factId)) this.#stripBody(row.key,entry)
-          else if (!entry.publicFact && !entry.encryptedEnvelope) throw new Error('RESTORE_ENTRY_INVALID')
+          else if (!entry.publicFact && !entry.encryptedEnvelope && entry.pruned !== true) throw new Error('RESTORE_ENTRY_INVALID')
         }
       }
       this.#put(LogStoreKeys.meta(logId),{genesis,deleted:false} satisfies StoredLogMeta)
@@ -1917,8 +2400,8 @@ export class LogService {
       if (staged === null) throw new Error('RESTORE_NOT_BEGUN: no restore of this log is staged')
       const signerHex = await this.#checkRestoreRequest(logId, request, 'abort')
       if (signerHex !== this.identity.publicKeyHex) {
-        const state = await this.#notaryAuthority(staged)
-        if (!authorityAllows(state.evaluation,signerHex,'admin',logId)) {
+        const state = await this.#authorityAt(staged)
+        if (signerHex !== staged.genesis.creatorPublicKeyHex && !authorityAllows(evaluateAuthority(authorityGenesisOf(staged.genesis), state.registers, this.#now()),signerHex,'admin',logId)) {
           throw new Error('RESTORE_UNAUTHORIZED')
         }
       }
@@ -2323,6 +2806,8 @@ export const LOG_SERVICE_METHODS = [
   'getLatestCheckpoint',
   'publishCheckpoint',
   'pullAfter',
+  'anchorsAfter',
+  'putAnchors',
   'submitEntries',
   'reconcileUnsequenced',
   'getEntriesByFactIds',
@@ -2333,6 +2818,7 @@ export const LOG_SERVICE_METHODS = [
   'canNotify',
   'badNoticeStatus',
   'publishExportedView',
+  'draftExportedView',
   'proveExportedViewLookup',
   'readExportedView',
   'genesisOf',

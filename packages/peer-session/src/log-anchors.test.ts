@@ -53,6 +53,9 @@ describe('anchor statements', () => {
     expect(book.latestAtMs(alice.publicKeyHex)).toBe(10)
     expect(book.listedBy(alice.publicKeyHex, [id(2)])).toBe(false)
     expect(book.add({ ...s0, logId: 'b'.repeat(64) })).toBe('invalid')
+    // Well formed but signed by someone else: not taken
+    const bobs = signAnchorStatement(bob, { logId, domain, seq: 0, prev: null, atMs: 10, covers: [] })
+    expect(book.add({ ...bobs, signature: s0.signature })).toBe('invalid')
   })
 
   it('a vote is acceptance when listed by the first statement past the window, a veto otherwise', () => {
@@ -68,6 +71,9 @@ describe('anchor statements', () => {
     expect(book.vote(alice.publicKeyHex, [id(1)], 41, 100)).toBe('veto')
     // No deadline yet for t=200 and not listed
     expect(book.vote(alice.publicKeyHex, [id(4)], 200, 100)).toBe(null)
+    // Listed after its deadline: still a veto
+    book.add(a.next(300, [[id(3), 30]]))
+    expect(book.vote(alice.publicKeyHex, [id(3)], 30, 100)).toBe('veto')
   })
 })
 
@@ -96,6 +102,15 @@ describe('decisions and the final cut', () => {
     // Two of three (alice 310, carol 220) closed windows through 220 - 100; fact 3 is later
     expect(result.finalThroughMs).toBe(120)
     expect([...result.waitingOn].sort()).toEqual([bob.publicKeyHex, carol.publicKeyHex].sort())
+
+    // One accept and one veto of three, the third silent: undecided, and the cut stops before it
+    const split = new AnchorBook(logId, domain)
+    const [a2, b2] = [chain(alice), chain(bob)]
+    for (const s of [a2.next(50, [[id(5), 10]]), a2.next(400)]) split.add(s)
+    for (const s of [b2.next(60), b2.next(210)]) split.add(s)
+    const r2 = decideDomain({ book: split, policy: policy('majority'), facts: [fact(5, 10)], segments: one(signers), signersKnownThrough: Number.POSITIVE_INFINITY })
+    expect(r2.decisions.get(id(5))).toBe('undecided')
+    expect(r2.finalThroughMs).toBe(9)
   })
 
   it('an entry listed but not held blocks the cut at its time; a hidden time blocks it entirely', () => {

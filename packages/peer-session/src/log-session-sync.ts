@@ -1,4 +1,5 @@
-import { entryFactId } from './log-notary.js'
+import { entryFactId } from './log-entries.js'
+import type { AnchorStatement } from './log-anchors.js'
 import type { StoredLogEntry } from './log-session-types.js'
 import type { EncryptedFactEnvelope, SignedFact } from '@chronolog/kernel'
 import type { LogAuthorityView } from './log-authority-view.js'
@@ -19,8 +20,11 @@ function submitErrorCode(err: unknown): string {
 }
 
 export interface LogSessionSyncAccess {
-  ingestNotary(domain: string, entries: readonly StoredLogEntry[]): Promise<{ added: number; locked: boolean }>
-  pullNotary(domain: string): Promise<number>
+  ingestEntries(domain: string, entries: readonly StoredLogEntry[]): Promise<{ added: number; locked: boolean }>
+  pullDomain(domain: string): Promise<number>
+  publishAnchors(): Promise<readonly AnchorStatement[]>
+  /** Statements signed here the service has not taken yet. */
+  readonly pendingAnchors: AnchorStatement[]
   readonly logId: LogSession['logId']
   readonly host: LogSession['host']
   readonly domainSpecs: Map<string, DomainSpec>
@@ -75,9 +79,9 @@ export async function syncWithHostOnce(session: LogSessionSyncAccess, afterBoot?
   let authorityRefreshed = false
   const settle = async (domain: string, item: PendingOutboxItem, res: SubmitEntryResult & { ok: true }, envelope?: EncryptedFactEnvelope) => {
       const expected = envelope ? entryFactId({encryptedEnvelope:envelope}) : item.factId
-      if (res.entry.factId !== expected || !res.entry.publicFact && !res.entry.encryptedEnvelope) throw new Error('NOTARY_ACK_MISMATCH')
-      const page = await session.ingestNotary(domain, [res.entry])
-      if (page.locked) throw new Error('NOTARY_ACK_LOCKED')
+      if (res.entry.factId !== expected || !res.entry.publicFact && !res.entry.encryptedEnvelope) throw new Error('SUBMIT_ACK_MISMATCH')
+      const page = await session.ingestEntries(domain, [res.entry])
+      if (page.locked) throw new Error('SUBMIT_ACK_LOCKED')
     pushedCount += 1
     done.add(item)
   }
@@ -178,17 +182,33 @@ export async function syncWithHostOnce(session: LogSessionSyncAccess, afterBoot?
   for (const domain of refusedDomains) await session.rebuildDomainEngine(domain)
 
     if (afterBoot && !taken.length) {
+      await pushAnchors(session)
       await session.store?.flush()
       return {pulledCount:0, pushedCount, rewrappedCount, rejected}
     }
     await session.pullAuthority()
     let pulledCount = 0
     await Promise.all([...session.domainSpecs.keys()].map(async domain => {
-      try { const added = await session.pullNotary(domain); pulledCount += added } catch (err) {
+      try { const added = await session.pullDomain(domain); pulledCount += added } catch (err) {
         if (!errorMessage(err).startsWith('PULL_UNAUTHORIZED')) throw err
         rejected.push({ factId: `domain:${domain}`, code: 'PULL_UNAUTHORIZED', reason: errorMessage(err) })
       }
     }))
+    await pushAnchors(session)
     await session.store?.flush()
     return { pulledCount, pushedCount, rewrappedCount, rejected }
+}
+
+/** Sign what this device owes as a signer and hand the service every statement it has not taken (it only stores and relays them). */
+async function pushAnchors(session: LogSessionSyncAccess): Promise<void> {
+  await session.publishAnchors()
+  const pending = session.pendingAnchors.splice(0)
+  if (pending.length === 0 || !session.host) return
+  try {
+    for (let at = 0; at < pending.length; at += 64) await session.host.putAnchors(session.logId, pending.slice(at, at + 64))
+  } catch (err) {
+    session.pendingAnchors.unshift(...pending)
+    if ((err as { status?: unknown } | null)?.status === 429) return
+    throw err
+  }
 }

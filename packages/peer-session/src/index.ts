@@ -326,4 +326,5 @@ export * from './notification-rules.js'
 export * from './negentropy-index.js'
 export * from '@chronolog/derivations'
 
-export { DEFAULT_NOTARY_WATERMARK_LAG_MS, notaryTimeKey, type NotaryExportedViewSignature, signNotaryReceipt, verifyNotaryReceipt, signNotaryCheckpoint, verifyNotaryCheckpoint, evaluateNotaryAuthority, type NotaryReceipt, type NotaryCheckpointClaim } from './log-notary.js'
+export { logTimeKey, type LogCheckpointClaim, signCheckpointClaim, verifyCheckpointClaim, type ExportedViewCut, signExportedViewCut, verifyExportedViewCut, validLogEntry, entryFactId, evaluateLogAuthority, compareAuthored } from './log-entries.js'
+export * from './log-anchors.js'

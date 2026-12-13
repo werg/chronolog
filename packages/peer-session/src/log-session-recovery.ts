@@ -3,7 +3,8 @@ import type { ContentAddressedStore } from '@chronolog/records'
 import { declaredContent } from './log-programs.js'
 import type { SignedFact } from '@chronolog/kernel'
 import { AUTHORITY_DOMAIN } from './datalog-authority.js'
-import { evaluateNotaryAuthority, type NotaryReceipt } from './log-notary.js'
+import { evaluateLogAuthority } from './log-entries.js'
+import type { AnchorStatement } from './log-anchors.js'
 import type { LogSessionStore } from './log-session-store.js'
 import { type GroupLockbox, sealGroupLockbox } from './log-session-identity.js'
 import type { DomainSpec, DomainLogGenesis } from './log-session-types.js'
@@ -16,7 +17,8 @@ import { errorMessage } from './log-session-wire-limits.js'
 import type { LogSession } from './log-session.js'
 
 export interface LogSessionRecoveryAccess {
-  readonly notaryFacts: Map<string, Map<string, NotaryReceipt>>
+  /** The envelope ids each private fact is known by. */
+  aliases(domain: string, factId: string): readonly string[]
   readonly store: LogSessionStore | null
   readonly genesis: DomainLogGenesis | null
   readonly host: LogSession['host']
@@ -37,7 +39,7 @@ export interface LogSessionRecoveryAccess {
   readonly publishContent: LogSession['publishContent']
 }
 
-/** Export the locally held signed facts and notary receipts, by time range or fact id. Sealed facts named by id disclose their plaintext. */
+/** Export the locally held entries and anchor statements, by author-time range or fact id. Sealed facts named by id disclose their plaintext. */
 export async function exportHistory(session: LogSessionRecoveryAccess, request: LogHistoryRequest): Promise<LogHistoryExport> {
   const store = session.store
   if (store === null) throw historyFailure('notHeld', 'no device store keeps this log\'s history')
@@ -48,7 +50,7 @@ export async function exportHistory(session: LogSessionRecoveryAccess, request: 
   await store.flush()
   const loaded = await store.load()
   if (!loaded) throw historyFailure('notHeld','no local history')
-  const {received} = loaded
+  const {received, anchors: heldAnchors} = loaded
   const facts: LogHistoryFact[] = []
   let entries: readonly StoredLogEntry[]
   if ('factIds' in request) {
@@ -59,9 +61,9 @@ export async function exportHistory(session: LogSessionRecoveryAccess, request: 
       for (const [domain,known] of session.knownFacts) {
         const fact = known.get(id)
         if (!fact) continue
-        const receipt = session.notaryFacts.get(domain)?.get(id)
-        facts.push({domain, fact, settled: receipt ? {entryId:receipt.factId} : null})
-        if (receipt) wanted.add(`${domain}:${receipt.factId}`)
+        const entryId = session.aliases(domain, id).find(alias => received.some(e => e.domain === domain && e.factId === alias)) ?? (received.some(e => e.domain === domain && e.factId === id) ? id : undefined)
+        facts.push({domain, fact, settled: entryId !== undefined ? {entryId} : null})
+        if (entryId !== undefined) wanted.add(`${domain}:${entryId}`)
         found = true; break
       }
       if (!found) throw historyFailure('notHeld',id)
@@ -69,14 +71,16 @@ export async function exportHistory(session: LogSessionRecoveryAccess, request: 
     entries = received.filter(e=>wanted.has(`${e.domain}:${e.factId}`))
   } else {
     const {domain,fromMs=0,throughMs=Number.MAX_SAFE_INTEGER} = request
-    if (!Number.isSafeInteger(fromMs) || !Number.isSafeInteger(throughMs) || fromMs < 0 || fromMs > throughMs || ![AUTHORITY_DOMAIN,...session.domainSpecs.keys()].includes(domain)) throw historyFailure('request','invalid receipt range')
-    entries = received.filter(e=>e.domain===domain && e.receipt.receivedAtMs>=fromMs && e.receipt.receivedAtMs<=throughMs)
-    if (entries.length > LOG_HISTORY_MAX_ENTRIES) throw historyFailure('request','select a narrower receipt range')
+    if (!Number.isSafeInteger(fromMs) || !Number.isSafeInteger(throughMs) || fromMs < 0 || fromMs > throughMs || ![AUTHORITY_DOMAIN,...session.domainSpecs.keys()].includes(domain)) throw historyFailure('request','invalid time range')
+    entries = received.filter(e=>e.domain===domain && e.authorTime>=fromMs && e.authorTime<=throughMs)
+    if (entries.length > LOG_HISTORY_MAX_ENTRIES) throw historyFailure('request','select a narrower time range')
   }
-  return {format:LOG_HISTORY_FORMAT,genesis,facts,runs:[...new Set(entries.map(e=>e.domain))].map(domain=>({domain,entries:entries.filter(e=>e.domain===domain)}))}
+  const domains = new Set(entries.map(e=>e.domain))
+  const anchors = heldAnchors.filter(a => domains.has(a.domain) || a.domain === AUTHORITY_DOMAIN)
+  return {format:LOG_HISTORY_FORMAT,genesis,facts,runs:[...domains].map(domain=>({domain,entries:entries.filter(e=>e.domain===domain)})),...(anchors.length > 0 ? {anchors} : {})}
 }
 
-export interface LogHistorySource { readonly genesis: DomainLogGenesis; readonly entries: readonly StoredLogEntry[] }
+export interface LogHistorySource { readonly genesis: DomainLogGenesis; readonly entries: readonly StoredLogEntry[]; readonly anchors?: readonly AnchorStatement[] }
 export async function restoreLog(params:{service:LogServiceApi; history:LogHistorySource; signer:LogSession['identity']; now?:()=>number}) {
   const {service,history,signer} = params
   const {logId} = history.genesis
@@ -86,6 +90,8 @@ export async function restoreLog(params:{service:LogServiceApi; history:LogHisto
     const rows = history.entries.filter(e=>e.domain===domain)
     for(let i=0;i<rows.length;i+=RESTORE_PAGE_ENTRIES) await service.restoreRecords(logId,{domain,entries:rows.slice(i,i+RESTORE_PAGE_ENTRIES)},await req('records'))
   }
+  const anchors = history.anchors ?? []
+  for (let i = 0; i < anchors.length; i += 64) await service.putAnchors(logId, anchors.slice(i, i + 64))
   await service.completeRestore(logId,await req('complete'))
   return {entries:history.entries.length}
 }
@@ -115,7 +121,7 @@ async function restoreDeclaredContent(session: LogSessionRecoveryAccess, entries
   }
 }
 
-/** Restore the locally held verified entries onto a service with the genesis notary key. Checkpoints, other recipients’ lockboxes and exported views are not reconstructed. */
+/** Restore the locally held entries and anchor statements onto a service, as an owner or admin of the log. Checkpoints, other recipients’ lockboxes and exported views are not reconstructed. */
 export async function restoreHost(session: LogSessionRecoveryAccess): Promise<{ readonly restored: boolean; readonly entries: number; readonly lockboxes: number }> {
   const host = session.host
   if (host === null) throw new Error('SESSION_NO_HOST')
@@ -129,11 +135,12 @@ export async function restoreHost(session: LogSessionRecoveryAccess): Promise<{ 
   if (why !== null) throw new Error(`RESTORE_HISTORY_INCOMPLETE: ${why}`)
   const store = session.store!
   await store.flush()
-  const history: LogHistorySource = {genesis:session.genesis!,entries:(await store.load())!.received}
+  const loaded = (await store.load())!
+  const history: LogHistorySource = {genesis:session.genesis!,entries:loaded.received,anchors:loaded.anchors}
   await session.syncClock()
   const res = await session.withHostClock(() => restoreLog({ service: host, history, signer: session.identity, now: () => session.hostNow() }))
   // A sibling may have persisted a withdrawal this session has not polled yet. Use the cut we restored.
-  const { registers } = evaluateNotaryAuthority(history.genesis, history.entries.filter(e => e.domain === AUTHORITY_DOMAIN))
+  const { registers } = evaluateLogAuthority(history.genesis, history.entries.flatMap(e => e.domain === AUTHORITY_DOMAIN && e.publicFact ? [e.publicFact] : []))
   await restoreDeclaredContent(session, history.entries, registers.withdrawn)
   // This device's own lockboxes, for every epoch key it holds that the log lists
   const lockboxes: GroupLockbox[] = []

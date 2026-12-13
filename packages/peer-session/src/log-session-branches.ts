@@ -86,7 +86,8 @@ export interface LogSessionBranchesAccess {
   readonly initialBindings: Array<{ domain: string; topic: string; programHash: string; initialState: unknown }>
   baseEngine(domain: string): Promise<DomainFoldEngine>
   readonly checkpointBaseOf: LogSession['checkpointBaseOf']
-  readonly watermarkOf: LogSession['watermarkOf']
+  /** The domain's final cut (null: nothing final). */
+  finalThroughMs(domain: string): number | null
   readonly settledHistory: Map<string, SettledCommandRecord[]>
   readonly replaySettledPrefix: LogSession['replaySettledPrefix']
   readonly groupKeys: Map<string, Map<number, Uint8Array>>
@@ -409,7 +410,7 @@ export async function simulateCommand(session: LogSessionBranchesAccess, params:
   return { outcomes: run.outcomes, topicStates }
 }
 
-/** Replay the settled fold at a receipt-time cut, looking up authority and foreign roots at each receipt time. */
+/** Replay the final fold through an author-time cut, looking up authority and foreign roots at each fact's author time. */
 export async function replaySettledPrefix(session: LogSessionBranchesAccess,
   domain: string,
   throughMs?: number,
@@ -425,13 +426,14 @@ export async function replaySettledPrefix(session: LogSessionBranchesAccess,
   const allOutcomes: CommandOutcomeRecord[] = []
   const settled = session.settledHistory.get(domain) ?? []
   for (const rec of settled) {
-    if (throughMs !== undefined && rec.receivedAtMs > throughMs) continue
-    await session.syncBindings(engine, domain, rec.receivedAtMs)
+    const at = rec.fact.authorTime ?? 0
+    if (throughMs !== undefined && at > throughMs) continue
+    await session.syncBindings(engine, domain, at)
     const { outcomes } = await session.fold(engine, {
       facts: [rec.fact],
-      authorityPosition: rec.receivedAtMs,
-      authority: session.makeAuthorityOracle(session.authorityView?.atTime(rec.receivedAtMs).registers.imports ? Object.fromEntries(session.authorityView.atTime(rec.receivedAtMs).registers.imports) : undefined),
-      statementTimeMs: rec.receivedAtMs,
+      authorityPosition: at,
+      authority: session.makeAuthorityOracle(session.authorityView?.atTime(at).registers.imports ? Object.fromEntries(session.authorityView.atTime(at).registers.imports) : undefined),
+      statementTimeMs: at,
       isSettled: true,
     })
     allOutcomes.push(...outcomes)
@@ -465,13 +467,13 @@ export async function fork(session: LogSessionBranchesAccess, options: SessionFo
       following: options.following,
     })
     const {parentHeight:_parentHeight, ...rest} = descriptor
-    return {engine,descriptor:{...rest,parentThroughMs:session.watermarkOf(domainName)?.throughMs ?? 0}}
+    return {engine,descriptor:{...rest,parentThroughMs:session.finalThroughMs(domainName) ?? 0}}
   }
 
   // 2. Settled cut fork (`full-history` O(1) inherited-epoch OR `clean-fork` disclosure-scoped reconstruction)
   const forkMode = options.forkMode ?? 'full-history'
   const settledPrefix = await session.replaySettledPrefix(domainName)
-  const parentThroughMs = Math.min(session.watermarkOf(domainName)?.throughMs ?? 0, session.watermarkOf('authority')?.throughMs ?? 0)
+  const parentThroughMs = session.finalThroughMs(domainName) ?? 0
 
   // Rebuild an isolated settled engine for the fork
   const settledEngine = new DomainFoldEngine({

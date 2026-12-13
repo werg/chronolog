@@ -1,0 +1,42 @@
+[
+  {
+    "id": "finality-listing-after-deadline",
+    "source": "packages/peer-session/src/log-anchors.ts",
+    "find": "return cover <= deadline ? 'accept' : 'veto'",
+    "replace": "return cover < Number.POSITIVE_INFINITY ? 'accept' : 'veto'",
+    "suite": "packages/peer-session/src/log-anchors.test.ts",
+    "test": "a vote is acceptance when listed by the first statement past the window, a veto otherwise"
+  },
+  {
+    "id": "finality-refusal-without-quorum",
+    "source": "packages/peer-session/src/log-anchors.ts",
+    "find": "else if (n > 0 && vetoes >= n - q + 1) decision = 'refused'",
+    "replace": "else if (n > 0 && vetoes >= 1) decision = 'refused'",
+    "suite": "packages/peer-session/src/log-anchors.test.ts",
+    "test": "a majority accepts, a majority refuses, and the cut stops before an undecided fact"
+  },
+  {
+    "id": "finality-cut-past-undecided",
+    "source": "packages/peer-session/src/log-anchors.ts",
+    "find": "if (prefixDecided) cut = Math.min(cut, f.t - 1)",
+    "replace": "if (prefixDecided) cut = Math.min(cut, cut)",
+    "suite": "packages/peer-session/src/log-anchors.test.ts",
+    "test": "a majority accepts, a majority refuses, and the cut stops before an undecided fact"
+  },
+  {
+    "id": "finality-unsigned-statement-taken",
+    "source": "packages/peer-session/src/log-anchors.ts",
+    "find": "if (s.logId !== this.logId || s.domain !== this.domain || !verifyAnchorStatement(s)) return 'invalid'",
+    "replace": "if (s.logId !== this.logId || s.domain !== this.domain || anchorStatementProblem(s) !== null) return 'invalid'",
+    "suite": "packages/peer-session/src/log-anchors.test.ts",
+    "test": "chain per signer: link, hold past a gap, record equivocation and ignore the fork"
+  },
+  {
+    "id": "finality-late-write-folded",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": ".filter(r => decisions?.get(r.id) !== 'refused' && !(base && r.t <= base.throughMs))",
+    "replace": ".filter(r => !(base && r.t <= base.throughMs))",
+    "suite": "packages/peer-session/src/log-finality.test.ts",
+    "test": "refuses a fact backdated behind a closed window, the same way on every replica"
+  }
+]

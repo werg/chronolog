@@ -2,36 +2,33 @@
  * The peer fabric's fact protocol: what two members of a page log exchange over a link's reliable
  * `facts` lane (`log-peer-mesh.ts` runs one per link).
  *
- * On open, for each application domain both sides may read, the two reconcile two sets with
- * Negentropy: the receipted facts, keyed `(receivedAtMs, inner fact id)` of the earliest notary
- * receipt each holds, and the facts each knows without a receipt, keyed `(authorTime, fact id)`.
- * Negentropy, not a receipt cursor: links push facts as they happen, so what a member holds is not
- * a prefix of the service's order (it can hold later entries and miss earlier ones), and a
- * checkpoint start leaves no prefix at all; Negentropy finds the exact difference in
- * O(difference · log n) rounds whatever the holdings look like. Each side then sends what the
- * other lacks (`entries`, `facts`, `envelopes`) and asks for what it lacks (`want`).
+ * On open, for each domain both sides may read (the authority domain included), the two reconcile
+ * two sets with Negentropy: the facts each holds, keyed `(authorTime, fact id)`, and the anchor
+ * statements each holds, keyed `(atMs, statement hash)`. Negentropy finds the exact difference in
+ * O(difference · log n) rounds whatever the holdings look like. Each side then sends what the other
+ * lacks (`facts`, `envelopes`, `anchors`) and asks for what it lacks (`want`).
  *
- * After that, each side pushes new facts as they arrive (its own writes, its own receipts, and what
- * other links gave it), at most once per link and fact.
+ * After that, each side pushes new facts and statements as they arrive (its own writes and
+ * statements, and what other links gave it), at most once per link and item.
  *
- * Nothing from a peer is trusted: receipted entries go through the same check as a service pull
- * (`validReceiptedEntry` against the genesis-pinned notary key), unreceipted public facts need
- * their author's signature, private facts travel only as envelopes (ciphertext) and are opened
- * with the group's key. A member sends a domain only to a peer the log lets read it (a private
- * domain only to holders of its key group). Finality still comes from the service's watermark.
+ * Nothing from a peer is trusted: public facts need their author's signature, private facts travel
+ * only as envelopes (ciphertext) and are opened with the group's key, statements need their
+ * signer's signature and chain. A member sends a domain only to a peer the log lets read it (a
+ * private domain only to holders of its key group). Finality comes from the statements of the
+ * domain's signers (docs/FINALITY.md), wherever they travel.
  *
- * Wire: each message is `encodeLogWire` JSON, `{ v: 1, t, ... }`, at most `PEER_FACT_MAX_MESSAGE_BYTES`.
+ * Wire: each message is `encodeLogWire` JSON, `{ v: 2, t, ... }`, at most `PEER_FACT_MAX_MESSAGE_BYTES`.
  */
 import { NegentropyReconciler, type EncryptedFactEnvelope, type NegentropyMessage, type SignedFact } from '@chronolog/kernel'
 import type { PeerFrameLane } from '@chronolog/records'
 import { decodeLogWire, encodeLogWire } from './log-wire.js'
 import type { LogSession } from './log-session.js'
-import type { StoredLogEntry } from './log-session-types.js'
+import type { AnchorStatement } from './log-anchors.js'
 
-export const PEER_FACT_PROTOCOL_VERSION = 1
+export const PEER_FACT_PROTOCOL_VERSION = 2
 /** Largest message on the lane (below the framed lane's 1 MiB + 64 KiB frame bound). */
 export const PEER_FACT_MAX_MESSAGE_BYTES = 1_048_576
-/** Batch bounds for one `entries` / `facts` / `envelopes` message. */
+/** Batch bounds for one `facts` / `envelopes` / `anchors` message. */
 const BATCH_ITEMS = 256
 const BATCH_BYTES = 512 * 1024
 const MAX_WANT_IDS = 4096
@@ -41,15 +38,16 @@ const MAX_DOMAIN_CHARS = 128
 const MAX_ROUNDS = 64
 const FACT_ID = /^[0-9a-f]{64}$/u
 
-type FactSet = 'r' | 'u'
+/** `f`: facts; `a`: anchor statements. */
+type ItemSet = 'f' | 'a'
 export type PeerFactMessage =
   /** A Negentropy round; `m: null` ends the reconciliation (the sender found nothing more to compare). */
-  | { readonly v: 1; readonly t: 'neg'; readonly d: string; readonly s: FactSet; readonly m: NegentropyMessage | null; readonly round: number }
-  | { readonly v: 1; readonly t: 'want'; readonly d: string; readonly s: FactSet; readonly ids: readonly string[] }
-  | { readonly v: 1; readonly t: 'entries'; readonly d: string; readonly entries: readonly StoredLogEntry[] }
-  | { readonly v: 1; readonly t: 'facts'; readonly d: string; readonly facts: readonly SignedFact[] }
-  | { readonly v: 1; readonly t: 'envelopes'; readonly d: string; readonly envelopes: readonly EncryptedFactEnvelope[] }
-  | { readonly v: 1; readonly t: 'presence'; readonly frames: readonly Uint8Array[] }
+  | { readonly v: 2; readonly t: 'neg'; readonly d: string; readonly s: ItemSet; readonly m: NegentropyMessage | null; readonly round: number }
+  | { readonly v: 2; readonly t: 'want'; readonly d: string; readonly s: ItemSet; readonly ids: readonly string[] }
+  | { readonly v: 2; readonly t: 'facts'; readonly d: string; readonly facts: readonly SignedFact[] }
+  | { readonly v: 2; readonly t: 'envelopes'; readonly d: string; readonly envelopes: readonly EncryptedFactEnvelope[] }
+  | { readonly v: 2; readonly t: 'anchors'; readonly d: string; readonly statements: readonly AnchorStatement[] }
+  | { readonly v: 2; readonly t: 'presence'; readonly frames: readonly Uint8Array[] }
 
 /** Thrown for a message that breaks the protocol: the link is closed. */
 export class PeerFactProtocolError extends Error {
@@ -80,38 +78,38 @@ export function decodePeerFactMessage(bytes: Uint8Array): PeerFactMessage {
   switch (value.t) {
     case 'neg': {
       const d = domain()
-      if ((value.s !== 'r' && value.s !== 'u') || !(value.m === null || isRecord(value.m)) || !Number.isSafeInteger(value.round) || (value.round as number) < 0) fail('PEER_FACT_NEG_INVALID')
-      return { v: 1, t: 'neg', d, s: value.s, m: value.m as unknown as NegentropyMessage | null, round: value.round as number }
+      if ((value.s !== 'f' && value.s !== 'a') || !(value.m === null || isRecord(value.m)) || !Number.isSafeInteger(value.round) || (value.round as number) < 0) fail('PEER_FACT_NEG_INVALID')
+      return { v: 2, t: 'neg', d, s: value.s, m: value.m as unknown as NegentropyMessage | null, round: value.round as number }
     }
     case 'want': {
       const d = domain()
-      if (value.s !== 'r' && value.s !== 'u') fail('PEER_FACT_WANT_INVALID')
+      if (value.s !== 'f' && value.s !== 'a') fail('PEER_FACT_WANT_INVALID')
       const ids = list('ids', MAX_WANT_IDS)
       if (!ids.every(id => typeof id === 'string' && FACT_ID.test(id))) fail('PEER_FACT_WANT_INVALID')
-      return { v: 1, t: 'want', d, s: value.s, ids: ids as string[] }
+      return { v: 2, t: 'want', d, s: value.s, ids: ids as string[] }
     }
-    case 'entries': {
+    case 'anchors': {
       const d = domain()
-      const entries = list('entries', BATCH_ITEMS)
-      if (!entries.every(isRecord)) fail('PEER_FACT_ENTRY_INVALID')
-      return { v: 1, t: 'entries', d, entries: entries as unknown as StoredLogEntry[] }
+      const statements = list('statements', BATCH_ITEMS)
+      if (!statements.every(isRecord)) fail('PEER_FACT_ANCHOR_INVALID')
+      return { v: 2, t: 'anchors', d, statements: statements as unknown as AnchorStatement[] }
     }
     case 'facts': {
       const d = domain()
       const facts = list('facts', BATCH_ITEMS)
       if (!facts.every(isRecord)) fail('PEER_FACT_FACT_INVALID')
-      return { v: 1, t: 'facts', d, facts: facts as unknown as SignedFact[] }
+      return { v: 2, t: 'facts', d, facts: facts as unknown as SignedFact[] }
     }
     case 'envelopes': {
       const d = domain()
       const envelopes = list('envelopes', BATCH_ITEMS)
       if (!envelopes.every(isRecord)) fail('PEER_FACT_ENVELOPE_INVALID')
-      return { v: 1, t: 'envelopes', d, envelopes: envelopes as unknown as EncryptedFactEnvelope[] }
+      return { v: 2, t: 'envelopes', d, envelopes: envelopes as unknown as EncryptedFactEnvelope[] }
     }
     case 'presence': {
       const frames = list('frames', MAX_PRESENCE_FRAMES)
       if (!frames.every(f => f instanceof Uint8Array)) fail('PEER_FACT_PRESENCE_INVALID')
-      return { v: 1, t: 'presence', frames }
+      return { v: 2, t: 'presence', frames }
     }
     default:
       return fail('PEER_FACT_MESSAGE_UNKNOWN')
@@ -128,11 +126,11 @@ export function encodePeerFactMessage(message: PeerFactMessage): Uint8Array {
 export interface PeerFactStats {
   readonly sentMessages: number
   readonly receivedMessages: number
-  /** Facts (receipted or not) the peer gave this device that were new to it. */
+  /** Facts the peer gave this device that were new to it. */
   readonly factsReceived: number
   /** Facts this device sent the peer. */
   readonly factsSent: number
-  /** Entries or facts the peer sent that failed validation. */
+  /** Facts or statements the peer sent that failed validation. */
   readonly rejected: number
 }
 
@@ -158,7 +156,7 @@ export interface PeerFactLinkOptions {
  */
 export class PeerFactLink {
   readonly #o: PeerFactLinkOptions
-  /** What the peer holds as far as this device knows: `r:<id>` receipted, `u:<id>` any. */
+  /** What the peer holds as far as this device knows: `f:<fact id>`, `a:<statement hash>`. */
   readonly #peerHas = new Set<string>()
   readonly #reconcilers = new Map<string, NegentropyReconciler>()
   #sendTail: Promise<void> = Promise.resolve()
@@ -198,24 +196,36 @@ export class PeerFactLink {
   /** Start reconciling `domain` (the initiator calls it on open; either side may call it again). */
   reconcile(domain: string): void {
     if (!this.#o.selfReads(domain) || !this.#o.peerMayRead(domain)) return
-    for (const set of ['r', 'u'] as const) {
-      const rec = new NegentropyReconciler(set === 'r' ? this.#o.session.peerReceiptedItems(domain) : this.#o.session.peerUnreceiptedItems(domain))
+    for (const set of ['f', 'a'] as const) {
+      const rec = new NegentropyReconciler(this.#items(domain, set))
       this.#reconcilers.set(`${set}:${domain}`, rec)
-      this.#send({ v: 1, t: 'neg', d: domain, s: set, m: rec.initiate(), round: 0 })
+      this.#send({ v: 2, t: 'neg', d: domain, s: set, m: rec.initiate(), round: 0 })
     }
   }
 
-  /** Send the peer facts it is not known to hold (receipted entries, or unreceipted facts / envelopes). */
-  push(domain: string, factIds: readonly string[], receipted: boolean): void {
+  #items(domain: string, set: ItemSet) {
+    return set === 'f' ? this.#o.session.peerItems(domain) : this.#o.session.peerAnchorItems(domain)
+  }
+
+  /** Send the peer facts it is not known to hold (facts or envelopes). */
+  push(domain: string, factIds: readonly string[]): void {
     if (this.#closed || !this.#o.selfReads(domain) || !this.#o.peerMayRead(domain)) return
-    const ids = factIds.filter(id => !this.#peerHas.has(`r:${id}`) && (receipted || !this.#peerHas.has(`u:${id}`)))
+    const ids = factIds.filter(id => !this.#peerHas.has(`f:${id}`))
     if (ids.length === 0) return
-    void this.#sendFacts(domain, receipted ? 'r' : 'u', ids)
+    void this.#sendItems(domain, 'f', ids)
+  }
+
+  /** Send the peer the domain's anchor statements it is not known to hold. */
+  pushAnchors(domain: string): void {
+    if (this.#closed || !this.#o.selfReads(domain) || !this.#o.peerMayRead(domain)) return
+    const ids = this.#o.session.peerAnchorItems(domain).map(i => i.id).filter(id => !this.#peerHas.has(`a:${id}`))
+    if (ids.length === 0) return
+    void this.#sendItems(domain, 'a', ids)
   }
 
   /** Send signed presence frames (on open: the current set). */
   sendPresence(frames: readonly Uint8Array[]): void {
-    for (let at = 0; at < frames.length; at += MAX_PRESENCE_FRAMES) this.#send({ v: 1, t: 'presence', frames: frames.slice(at, at + MAX_PRESENCE_FRAMES) })
+    for (let at = 0; at < frames.length; at += MAX_PRESENCE_FRAMES) this.#send({ v: 2, t: 'presence', frames: frames.slice(at, at + MAX_PRESENCE_FRAMES) })
   }
 
   /** Whether a reconciliation, ingest or send is outstanding. */
@@ -251,22 +261,20 @@ export class PeerFactLink {
     })).catch(() => undefined)
   }
 
-  async #sendFacts(domain: string, set: FactSet, ids: readonly string[]): Promise<void> {
+  async #sendItems(domain: string, set: ItemSet, ids: readonly string[]): Promise<void> {
     await this.#track((async () => {
       const session = this.#o.session
-      if (set === 'r') {
-        const held = session.peerReceiptedEntries(domain, ids)
-        for (const { factId } of held) { this.#peerHas.add(`r:${factId}`); this.#peerHas.add(`u:${factId}`) }
-        const entries = held.map(h => h.entry)
-        this.#factsSent += entries.length
-        for (const batch of batches(entries)) this.#send({ v: 1, t: 'entries', d: domain, entries: batch })
+      if (set === 'a') {
+        const statements = session.peerAnchors(domain, ids)
+        for (const id of ids) this.#peerHas.add(`a:${id}`)
+        for (const batch of batches(statements)) this.#send({ v: 2, t: 'anchors', d: domain, statements: batch })
         return
       }
-      const { facts, envelopes } = await session.peerUnreceiptedFacts(domain, ids)
-      for (const id of ids) this.#peerHas.add(`u:${id}`)
+      const { facts, envelopes } = await session.peerFacts(domain, ids)
+      for (const id of ids) this.#peerHas.add(`f:${id}`)
       this.#factsSent += facts.length + envelopes.length
-      for (const batch of batches(facts)) this.#send({ v: 1, t: 'facts', d: domain, facts: batch })
-      for (const batch of batches(envelopes)) this.#send({ v: 1, t: 'envelopes', d: domain, envelopes: batch })
+      for (const batch of batches(facts)) this.#send({ v: 2, t: 'facts', d: domain, facts: batch })
+      for (const batch of batches(envelopes)) this.#send({ v: 2, t: 'envelopes', d: domain, envelopes: batch })
     })())
   }
 
@@ -307,41 +315,40 @@ export class PeerFactLink {
         let rec = this.#reconcilers.get(key)
         if (rec === undefined || message.round === 0) {
           // The peer started this reconciliation: answer from this device's set as it is now
-          rec = new NegentropyReconciler(message.s === 'r' ? session.peerReceiptedItems(message.d) : session.peerUnreceiptedItems(message.d))
+          rec = new NegentropyReconciler(this.#items(message.d, message.s))
           this.#reconcilers.set(key, rec)
         }
         let result: ReturnType<NegentropyReconciler['reconcile']>
         try { result = rec.reconcile(message.m) } catch { fail('PEER_FACT_NEG_INVALID') }
-        if (result.haveIds.length > 0) await this.#sendFacts(message.d, message.s, result.haveIds)
+        if (result.haveIds.length > 0) await this.#sendItems(message.d, message.s, result.haveIds)
         for (let at = 0; at < result.needIds.length; at += MAX_WANT_IDS) {
-          this.#send({ v: 1, t: 'want', d: message.d, s: message.s, ids: result.needIds.slice(at, at + MAX_WANT_IDS) })
+          this.#send({ v: 2, t: 'want', d: message.d, s: message.s, ids: result.needIds.slice(at, at + MAX_WANT_IDS) })
         }
         if (result.nextMessage === null || message.round + 1 >= MAX_ROUNDS) {
           // Done (or out of rounds: the next link open continues): tell the peer, which holds its side open
           this.#reconcilers.delete(key)
-          this.#send({ v: 1, t: 'neg', d: message.d, s: message.s, m: null, round: message.round + 1 })
+          this.#send({ v: 2, t: 'neg', d: message.d, s: message.s, m: null, round: message.round + 1 })
         } else {
-          this.#send({ v: 1, t: 'neg', d: message.d, s: message.s, m: result.nextMessage, round: message.round + 1 })
+          this.#send({ v: 2, t: 'neg', d: message.d, s: message.s, m: result.nextMessage, round: message.round + 1 })
         }
         return
       }
       case 'want':
         if (!this.#accepts(message.d)) return
-        for (const id of message.ids) this.#peerHas.delete(message.s === 'r' ? `r:${id}` : `u:${id}`)
-        await this.#sendFacts(message.d, message.s, message.ids)
+        for (const id of message.ids) this.#peerHas.delete(`${message.s}:${id}`)
+        await this.#sendItems(message.d, message.s, message.ids)
         return
-      case 'entries': {
+      case 'anchors': {
         if (!this.#accepts(message.d)) return
-        const result = await session.ingestPeerEntries(message.d, message.entries)
-        for (const id of result.accepted) { this.#peerHas.add(`r:${id}`); this.#peerHas.add(`u:${id}`) }
-        this.#factsReceived += result.added.length
+        const result = await session.ingestPeerAnchors(message.d, message.statements)
+        for (const id of result.accepted) this.#peerHas.add(`a:${id}`)
         this.#reject(result.rejected)
         return
       }
       case 'facts': {
         if (!this.#accepts(message.d)) return
         const result = await session.ingestPeerFacts(message.d, message.facts)
-        for (const id of result.accepted) this.#peerHas.add(`u:${id}`)
+        for (const id of result.accepted) this.#peerHas.add(`f:${id}`)
         this.#factsReceived += result.added.length
         this.#reject(result.rejected)
         return
@@ -349,7 +356,7 @@ export class PeerFactLink {
       case 'envelopes': {
         if (!this.#accepts(message.d)) return
         const result = await session.ingestPeerEnvelopes(message.d, message.envelopes)
-        for (const id of result.accepted) this.#peerHas.add(`u:${id}`)
+        for (const id of result.accepted) this.#peerHas.add(`f:${id}`)
         this.#factsReceived += result.added.length
         this.#reject(result.rejected)
         return

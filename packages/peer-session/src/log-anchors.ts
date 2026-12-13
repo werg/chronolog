@@ -463,7 +463,7 @@ export function decideDomain(input: {
   const waitingOn: string[] = []
   const next = segmentAt(finalThroughMs === null ? Number.NEGATIVE_INFINITY : finalThroughMs + 1) ?? segments.at(-1)
   if (next !== undefined) {
-    const target = (finalThroughMs ?? Number.NEGATIVE_INFINITY) + 1 + slack
+    const target = (finalThroughMs ?? (facts[0]?.t ?? 0) - 1) + 1 + slack
     for (const s of next.signers) if (!(book.latestAtMs(s) >= target)) waitingOn.push(s)
   }
   return { decisions, finalThroughMs: finalThroughMs === null ? null : finalThroughMs, waitingOn }

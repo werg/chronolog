@@ -191,7 +191,10 @@ export class LogPeerMesh {
       const ids = event.source === 'service' ? event.factIds.filter(id => host.session.isOwnFact(event.domain, id))
         : event.source === 'store' ? [] : event.factIds
       if (ids.length === 0) return
-      for (const link of this.#links.values()) link.facts.push(event.domain, ids, event.receipted)
+      for (const link of this.#links.values()) link.facts.push(event.domain, ids)
+    }))
+    this.#unsubscribe.push(host.session.onAnchors(domains => {
+      for (const link of this.#links.values()) for (const d of domains) link.facts.pushAnchors(d)
     }))
     this.#listenForDials()
     host.signals.presence.start()

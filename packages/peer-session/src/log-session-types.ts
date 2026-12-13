@@ -1,7 +1,8 @@
-import type { NotaryReceipt, NotaryCheckpointClaim, NotaryExportedViewSignature } from './log-notary.js'
+import type { LogCheckpointClaim, ExportedViewCut } from './log-signatures.js'
+import type { AnchorStatement, SettlementPolicy } from './log-anchors.js'
 import type { CleanForkReconstructionResult } from '@chronolog/derivations'
 import type { DomainFoldEngine } from '@chronolog/kernel'
-import type { CommandOutcomeRecord, DomainOrderMode, DomainProgram, EncryptedFactEnvelope, FactAssumption, FactLabel, FactTarget, ForkBaseCut, ForkDescriptor, ForkLifetime, ForkScope, OuterNoticeHeader, DomainFoldHeads, SignedFact } from '@chronolog/kernel'
+import type { CommandOutcomeRecord, DomainProgram, EncryptedFactEnvelope, FactAssumption, FactLabel, FactTarget, ForkBaseCut, ForkDescriptor, ForkLifetime, ForkScope, OuterNoticeHeader, DomainFoldHeads, SignedFact } from '@chronolog/kernel'
 import type { SqliteBuiltinDriver, ReducerSandbox } from '@chronolog/materializer'
 import type { ProllyKeyMode, ProllyProof } from '@chronolog/prolly'
 import type { ContentAddressedStore } from '@chronolog/records'
@@ -19,12 +20,12 @@ import type {
 import type { GroupEpochSpec } from './log-session-genesis.js'
 import type { LogServiceApi } from './log-service-runtime.js'
 
-/** One settled authority fact, as `LogService.authorityListener` sees it. */
+/** One authority fact a service took, as `LogService.authorityListener` sees it. */
 export interface AuthorityChange {
   readonly before: AuthorityRegisters
   readonly after: AuthorityRegisters
   readonly factId: string
-  readonly receivedAtMs: number
+  readonly authorTimeMs: number
 }
 
 export interface TrustAxesConfig {
@@ -38,7 +39,8 @@ export interface DomainSpec {
   readonly label: FactLabel
   readonly isDefaultDomain: boolean
   readonly topics: readonly string[]
-  readonly order: DomainOrderMode
+  /** Who anchors this domain, overriding the genesis `settlement` (docs/FINALITY.md). */
+  readonly settlement?: SettlementPolicy
 }
 
 export interface ForkOriginMetadata {
@@ -55,13 +57,12 @@ export interface ForkOriginMetadata {
 export type LogChangeSource = 'local' | 'store'
 
 export interface DomainLogGenesis {
-  readonly watermarkLagMs: number
   readonly v: 1
   /** Hash of every other genesis field (`computeGenesisLogId`): the log id commits to them all. */
   readonly logId: string
   readonly nonce: string
-  /** Verification key for all timestamp receipts and exported-view cuts of this log. */
-  readonly notaryPublicKeyHex: string
+  /** Who anchors the log's domains (the authority domain included) and how windows close. */
+  readonly settlement: SettlementPolicy
   readonly creatorPublicKeyHex: string
   readonly createdAtMs: number
   readonly admissionPreset: 'attestedAdmission' | 'openAdmission'
@@ -79,7 +80,8 @@ export interface DomainLogGenesis {
 }
 
 export interface CreateDomainLogOptions {
-  readonly watermarkLagMs?: number
+  /** Who anchors the log (default `DEFAULT_SETTLEMENT`: its owners and admins, a majority). */
+  readonly settlement?: SettlementPolicy
   readonly creator: LogPrincipalIdentity
   readonly createdAtMs?: number
   readonly admissionPreset?: 'attestedAdmission' | 'openAdmission'
@@ -106,7 +108,6 @@ export interface CreateDomainLogOptions {
 
 export interface StoredLogEntry {
   readonly pruned?: true
-  readonly receipt: NotaryReceipt
   readonly domain: string
   readonly label: FactLabel
   readonly factId: string
@@ -121,8 +122,6 @@ export interface PeerFactEvent {
   readonly factIds: readonly string[]
   /** `author`: this device's new writes; `service`: pulled or acknowledged; `peer`: from a link; `store`: reopened. */
   readonly source: 'author' | 'service' | 'peer' | 'store'
-  /** Whether the facts came with notary receipts. */
-  readonly receipted: boolean
 }
 
 /** What a session took of a peer's facts: inner ids it holds now (`accepted`), those new to it (`added`), and those it refused as invalid. */
@@ -136,28 +135,30 @@ export interface BootRequest {
   readonly logId: string
   readonly authProof?: BootAuthProof
   readonly trustedClaimers?: ReadonlySet<string>
-  readonly knownTimes?: Readonly<Record<string, number>>
+  /** The service cursor this device holds per domain: the answer's delta starts after it. */
+  readonly cursors?: Readonly<Record<string, string>>
   /** `false`: the reader replays from the genesis, so the answer offers no checkpoints (and its delta starts where the reader stands). */
   readonly checkpoints?: boolean
 }
 
-/** A checkpoint signed by its publisher at an explicit receipt and authority cut. */
-export interface NotaryCheckpoint {
+/** A checkpoint of a domain's final state through `throughMs`, signed by its publisher. */
+export interface LogCheckpoint {
   readonly throughMs: number
-  readonly authorityThroughMs: number
   readonly stateRoot: string
-  readonly notaryClaim: NotaryCheckpointClaim
+  readonly claim: LogCheckpointClaim
   readonly bundle?: { readonly roots: readonly string[]; readonly refs: readonly unknown[] }
 }
-export type BootCheckpoint = NotaryCheckpoint
+export type BootCheckpoint = LogCheckpoint
 export interface BootResponse {
-  readonly throughMs: number
   readonly deltaEntries: Readonly<Record<string, readonly StoredLogEntry[]>>
-  readonly bestCheckpoints: Readonly<Record<string, NotaryCheckpoint | null>>
+  /** Where each domain's delta ended (pass back as `BootRequest.cursors` or to `pullAfter`). */
+  readonly cursors: Readonly<Record<string, string>>
+  /** Anchor statements the service holds, per domain (the authority domain included). */
+  readonly anchors: Readonly<Record<string, readonly AnchorStatement[]>>
+  readonly bestCheckpoints: Readonly<Record<string, LogCheckpoint | null>>
   readonly authenticated: boolean
   readonly principalHex: string | null
   readonly genesis: DomainLogGenesis
-  readonly deltaAfter: Readonly<Record<string, number>>
   /** The service's clock when it answered, so a device with a wrong clock signs requests it accepts. */
   readonly nowMs: number
   readonly groupEpochs: Readonly<Record<string, { readonly currentEpoch: number; readonly minWriteEpoch: number }>>
@@ -185,7 +186,8 @@ export type DeliveredNotice =
       readonly kind: 'receipt' | 'epoch_rotation'
       readonly logId: string
       readonly group: string
-      readonly receivedAtMs: number
+      /** The service's clock when it took the fact: an unsigned wake-up hint. */
+      readonly atMs: number
       readonly newEpoch?: number
       /** Set on delivery: acknowledge it by this (`LogService.ackNotices`). */
       readonly id?: string
@@ -200,7 +202,8 @@ export type DeliveredNotice =
       readonly viewHash: string
       readonly senderHex: string
       readonly matchedTags: readonly string[]
-      readonly receivedAtMs: number
+      /** The service's clock when it took the fact: an unsigned wake-up hint. */
+      readonly atMs: number
       /** Set on delivery: acknowledge it by this (`LogService.ackNotices`). */
       readonly id?: string
     }
@@ -212,7 +215,7 @@ export interface PublishedExportView {
   readonly cutTimeMs: number
   readonly viewRoot: string
   readonly keyMode: ProllyKeyMode
-  readonly cut: NotaryExportedViewSignature
+  readonly cut: ExportedViewCut
 }
 export interface ExportedViewPage extends PublishedExportView {
   readonly entries: readonly { readonly key: Uint8Array; readonly value: Uint8Array | null }[]
@@ -245,7 +248,7 @@ export type SubmitEntryResult =
 /** The step of a restore a `restore_log` request authorizes (so one step's request cannot run another). */
 export type RestoreStep = 'begin' | 'records' | 'complete' | 'abort'
 
-/** Number of distinct receipted entries staged per domain. */
+/** Number of distinct entries staged per domain. */
 export type RestoreProgress = Readonly<Record<string, number>>
 export interface RestorePage {
   readonly domain: string
@@ -259,7 +262,7 @@ export interface TransferredCasNode {
   readonly partition: 'public' | 'private'
 }
 
-/** An admitted fact waiting for its timestamp receipt. */
+/** An admitted fact waiting to be stored. */
 export interface PendingEntry {
   readonly pendingIndex: number
   readonly factId: string
@@ -282,10 +285,13 @@ export interface RelayedSignal {
   readonly sentAtMs: number
 }
 
-/** What a client needs from a service to build a genesis: its notary key and clock. */
+/** What a service offers a log creator: its clock, its anchoring key and its guest-attestation issuer key, when it has them. */
 export interface LogServiceInfo {
-  readonly notaryPublicKeyHex: string
   readonly nowMs: number
+  /** The key the service signs anchors with, for logs whose settlement policy lists it (`notaryPolicy`). */
+  readonly anchorKeyHex?: string
+  /** The key the service signs guest join attestations with (a log's default `trustedIssuers`). */
+  readonly issuerPublicKeyHex?: string
 }
 
 /** A genesis the creator built (`createLog`), with the signed authority facts that settle with it. */
@@ -328,10 +334,11 @@ export interface LogSessionSnapshot {
 
 /** What one domain's captured state folded: immutable references, read lazily. */
 export interface FoldedCut {
-  /** The settled records; the state folded the first `settledCount`. */
+  /** The final records; the state folded the first `settledCount`. */
   readonly settled: readonly SettledCommandRecord[]
   readonly settledCount: number
-  readonly interleavedSettlements?: ReadonlyMap<string, number>
+  /** Final facts folded among the provisional ones (when the final prefix was not a prefix of the fold). */
+  readonly interleavedSettlements?: ReadonlySet<string>
   /** The provisional facts folded after them, in fold order. */
   readonly provisional: readonly SignedFact[]
   /** The engine holding their outcomes (outcomes of folded facts never change in it). */
@@ -367,7 +374,7 @@ export interface DomainCandidate extends CandidateState {
   ): Promise<CandidateState & { readonly factId: string; readonly outcomes: readonly CommandOutcomeRecord[] }>
 }
 
-/** A command a state folded (`LogSession.foldedCommands`): settled, or provisional (no `settlement`). */
+/** A command a state folded (`LogSession.foldedCommands`): final or provisional. */
 export interface FoldedCommand {
   readonly domain: string
   readonly factId: string
@@ -375,8 +382,8 @@ export interface FoldedCommand {
   readonly authorTimeMs: number | null
   /** The request it carries: the fact's signed command id, else its fact id. */
   readonly operationId: string
-  /** Where the service settled it; absent while provisional. */
-  readonly settlement?: { readonly receivedAtMs: number }
+  /** Whether it is final (`LogSession.factStatus`). */
+  readonly final: boolean
   readonly parts: SettledCommand['parts']
 }
 
@@ -390,6 +397,11 @@ export interface LogSessionOptions {
   readonly logId: string
   readonly identity: LogPrincipalIdentity
   readonly host?: LogServiceApi
+  /**
+   * The log's genesis (checked against `logId`). Without a service the session needs it here; with
+   * one it is otherwise read from the service's boot answer.
+   */
+  readonly genesis?: DomainLogGenesis
   readonly domains: readonly DomainSpec[]
   readonly programs?: readonly DomainProgram[]
   readonly initialBindings?: readonly { readonly domain: string; readonly topic: string; readonly programHash: string; readonly initialState?: unknown }[]
@@ -464,7 +476,7 @@ export interface ForeignExportSubscription {
   readonly localAlias: string
   readonly trustedClaimers?: ReadonlySet<string>
   readonly subscriptionId: string
-  /** The source genesis, checked against the source log id; its notary signs every cut. */
+  /** The source genesis, checked against the source log id. */
   readonly sourceGenesis: DomainLogGenesis
 }
 
@@ -525,7 +537,6 @@ export interface SettledCommand {
   readonly factId: string
   readonly authorHex: string
   readonly authorTimeMs: number | null
-  readonly receivedAtMs: number
   /**
    * The account a guest write's sign-in credential names, as the fact carries it (whether it held is
    * the fold's call: see the parts' outcomes). Absent on a fact without one.
@@ -552,22 +563,46 @@ export interface FinalCut {
 export interface SettledCommandRecord {
   readonly factId: string
   readonly fact: SignedFact
-  readonly receivedAtMs: number
 }
 
-/** A settled entry a session skipped because it could not be read (bad ciphertext, forged inner fact). */
+/** An entry a session skipped because it could not be read (bad ciphertext, forged inner fact). */
 export interface InvalidLogEntry {
   readonly domain: string
   readonly factId: string
-  readonly receivedAtMs: number
+  readonly authorTimeMs: number
   readonly reason: string
 }
 
+/** A page of a domain's entries after a service cursor (the cursor only pages: it is the service's own, unsigned). */
 export interface PullAfterResponse {
   readonly entries: readonly StoredLogEntry[]
+  /** Anchor statements the service holds for the domain past the statement cursor (`anchorsAfter`). */
+  readonly anchors: readonly AnchorStatement[]
   readonly more: boolean
-  readonly nextAfterFactId?: string | undefined
-  readonly throughMs: number
+  /** Pass back to continue after this page. */
+  readonly next: string
+  /** Pass back as `anchorsAfter`. */
+  readonly nextAnchors: string
 }
+
+/** A domain's finality as this replica sees it (`LogSession.finality`). */
+export interface DomainFinality {
+  readonly domain: string
+  /** The resolved policy (null: `'none'`, nothing is ever final). */
+  readonly policy: import('./log-anchors.js').ResolvedSettlement | null
+  /** Final through this author time; null while nothing is. */
+  readonly finalThroughMs: number | null
+  /** Facts final so far (those behind a checkpoint included). */
+  readonly finalCount: number
+  /** The signers for the next time to finalize. */
+  readonly signers: readonly string[]
+  /** Signers whose statements would move the cut. */
+  readonly waitingOn: readonly string[]
+  /** Facts refused as late. */
+  readonly refused: number
+  readonly equivocations: readonly import('./log-anchors.js').AnchorEquivocation[]
+}
+
+export type FactStatus = 'provisional' | 'accepted' | 'final' | 'refused' | 'unknown'
 
 export interface ForeignImportCut { readonly cutTimeMs: number; readonly root: string }

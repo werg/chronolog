@@ -32,6 +32,8 @@ export {
   deriveLogPrincipal,
   familyRootOf,
   publishCheckpointClaim,
+  publishExportedView,
+  buildLogGenesis,
   // Checkpoints: a domain's settled state, so readers start from it instead of the genesis
   checkpointStateRoot,
   encodeCheckpointBundle,
@@ -145,10 +147,12 @@ export function openLogServiceHost(options: {
   readonly now?: () => number
   /** Accounts the service no longer serves on a log (see `LogService`'s `suspendedAccount`). */
   readonly suspendedAccount?: (logId: string, accountId: string) => boolean
-  /** Storage batch window; does not change receipt identity or ordering. */
+  /** Storage batch window; does not change what is stored or its order. */
   readonly batchWindowMs?: number
   /** The heavy builtins a log's page uses, sent in its boot answer (see `LogService`'s `prefetch`). */
   readonly prefetch?: (logId: string) => readonly string[] | undefined
+  /** Sign anchors for logs whose settlement policy names this service's key, as they change (default true). */
+  readonly autoAnchor?: boolean
 }): LogServiceHost {
   const service = new LogService({
     identity: options.identity,
@@ -158,6 +162,7 @@ export function openLogServiceHost(options: {
     ...(options.batchWindowMs !== undefined ? { batchWindowMs: options.batchWindowMs } : {}),
     ...(options.suspendedAccount ? { suspendedAccount: options.suspendedAccount } : {}),
     ...(options.prefetch ? { prefetch: options.prefetch } : {}),
+    ...(options.autoAnchor !== undefined ? { autoAnchor: options.autoAnchor } : {}),
   })
   const call = async (method: LogServiceMethod, args: readonly unknown[]): Promise<unknown> => {
     if (!LOG_SERVICE_METHODS.includes(method)) throw new Error(`LOG_METHOD_UNKNOWN: ${String(method)}`)
@@ -484,8 +489,8 @@ async function contentByGet(host: Pick<LogServiceHost, 'call'>, request: Request
 
 /**
  * A public domain's pull as a GET (`<prefix>/pullAfter?a=<wire args>&s=<notice>`), which caches in
- * front of the service (an edge cache, the browser's) may keep: a page with more after it holds only
- * settled entries, kept `PULL_CACHE_SETTLED_SECONDS`; the last page is kept `PULL_CACHE_TAIL_SECONDS`
+ * front of the service (an edge cache, the browser's) may keep: a page with more after it never
+ * changes (the service appends after it), kept `PULL_CACHE_SETTLED_SECONDS`; the last page is kept `PULL_CACHE_TAIL_SECONDS`
  * only when the pull names the notice it follows (`s`: the client's last signal and the settlement
  * mark of the last `$log` notice it heard), so a pull after a notice gets a page made after it. A
  * withdrawn entry's body may stay in such a cache that long.
@@ -495,7 +500,7 @@ async function pullByGet(host: { call(method: LogServiceMethod, args: readonly u
   const args = getArguments(url)
   if (!Array.isArray(args) || args.length < 3 || args.length > 4) return reply(400, { error: 'LOG_WIRE_MALFORMED: a GET pull carries its arguments in a' })
   const options = args[3] as { reader?: unknown; limit?: unknown } | undefined
-  if (options !== undefined && (options === null || typeof options !== 'object' || options.reader !== undefined || Object.keys(options).some(k => k !== 'limit' && k !== 'afterFactId'))) {
+  if (options !== undefined && (options === null || typeof options !== 'object' || options.reader !== undefined || Object.keys(options).some(k => k !== 'limit' && k !== 'anchorsAfter'))) {
     return reply(400, { error: 'LOG_WIRE_MALFORMED: a signed pull is a POST' })
   }
   try {
@@ -660,4 +665,5 @@ export { createBuiltinRuntime, fetchWasmModule, sqliteProvider, SQLITE_PROVIDER_
 export { machineProvider, machineImageContent, type MachineProviderOptions } from './machine-provider.js'
 export { BuiltinRuntime, PROVIDED_BUILTINS, isProvidedBuiltin, type BuiltinProvider, type BuiltinProgress, type BuiltinLoadContext, type BuiltinContent, type BuiltinUse, type BuiltinTopicUse, type RuntimeLoadState, type RuntimeLoadPhase, type RuntimeLoadReason, type ProvidedBuiltin, type MachineBuiltinDriver } from '@chronolog/materializer/builtin-runtime'
 
-export { DEFAULT_NOTARY_WATERMARK_LAG_MS, notaryTimeKey, type NotaryExportedViewSignature, signNotaryReceipt, verifyNotaryReceipt, signNotaryCheckpoint, verifyNotaryCheckpoint, evaluateNotaryAuthority, type NotaryReceipt, type NotaryCheckpointClaim } from './log-notary.js'
+export { logTimeKey, type LogCheckpointClaim, signCheckpointClaim, verifyCheckpointClaim, type ExportedViewCut, signExportedViewCut, verifyExportedViewCut, validLogEntry, entryFactId, evaluateLogAuthority } from './log-entries.js'
+export { type AnchorStatement, signAnchorStatement, verifyAnchorStatement, DEFAULT_SETTLEMENT, notaryPolicy, committeePolicy, type SettlementPolicy } from './log-anchors.js'

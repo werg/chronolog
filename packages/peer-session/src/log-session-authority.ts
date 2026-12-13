@@ -3,7 +3,7 @@ import { bytesToHex } from '@chronolog/canonical'
 import type { DomainFoldEngine, SignedFact } from '@chronolog/kernel'
 import { AUTHORITY_DOMAIN, createAuthorityFact, type JoinAttestation, type AuthorityAssertion, type AuthorityRole } from './datalog-authority.js'
 import type { LogAuthorityView } from './log-authority-view.js'
-import type { NotaryCursor } from './log-session-store.js'
+import type { AnchorStatement } from './log-anchors.js'
 import { createBootAuthProof, type GroupLockbox } from './log-session-identity.js'
 import type { TrustAxesConfig, DomainSpec, DomainLogGenesis, BootResponse, SettledCommandRecord } from './log-session-types.js'
 import { computeGenesisLogId } from './log-session-genesis.js'
@@ -11,8 +11,13 @@ import type { LogCheckpointBase } from './log-session-checkpoint-format.js'
 import type { LogSession } from './log-session.js'
 
 export interface LogSessionAuthorityAccess {
-  ingestNotary(domain: string, entries: readonly StoredLogEntry[]): Promise<{ added: number; locked: boolean }>
-  pullNotary(domain: string): Promise<number>
+  ingestEntries(domain: string, entries: readonly StoredLogEntry[]): Promise<{ added: number; locked: boolean }>
+  pullDomain(domain: string): Promise<number>
+  /** Take statements into their books without folding; returns the domains that took any. */
+  takeAnchors(statements: readonly AnchorStatement[]): Set<string>
+  /** The author time for a new fact of `domain` (clock clamped above the newest anchor and the last write). */
+  authorNow(domain: string): number
+  readonly serviceCursors: Map<string, string>
   readonly host: LogSession['host']
   ensureAuthorityView(genesis: DomainLogGenesis): LogAuthorityView
   logGenesis(): Promise<DomainLogGenesis>
@@ -26,7 +31,6 @@ export interface LogSessionAuthorityAccess {
   readonly settledEngines: Map<string, { readonly engine: DomainFoldEngine; applied: number }>
   rebuildDomainEngine(domain: string): Promise<void>
   readonly now: () => number
-  readonly notaryCursors: Map<string, NotaryCursor>
   readonly identity: LogSession['identity']
   hostNow(): number
   withHostClock<T>(call: () => Promise<T>): Promise<T>
@@ -42,7 +46,7 @@ export async function pullAuthorityNow(session: LogSessionAuthorityAccess): Prom
   const genesis = await session.logGenesis()
   const view = session.ensureAuthorityView(genesis)
     const withdrawnBefore = view.latest().registers.withdrawn.size
-    const added = await session.pullNotary(AUTHORITY_DOMAIN)
+    const added = await session.pullDomain(AUTHORITY_DOMAIN)
   if (view.latest().registers.withdrawn.size > withdrawnBefore) await foldWithoutWithdrawn(session)
   return added
 }
@@ -85,8 +89,8 @@ export async function bootFromHost(session: LogSessionAuthorityAccess, options?:
 }> {
   if (!session.host) throw new Error('SESSION_NO_HOST')
   const wantAuth = options?.authenticated ?? true
-  const knownTimes: Record<string, number> = {}
-  for (const [d,cursor] of session.notaryCursors) knownTimes[d] = cursor.afterMs
+  const cursors: Record<string, string> = {}
+  for (const [d, cursor] of session.serviceCursors) cursors[d] = cursor
 
   const bootOnce = (): Promise<BootResponse> => {
     const authProof = wantAuth
@@ -102,7 +106,7 @@ export async function bootFromHost(session: LogSessionAuthorityAccess, options?:
       ...(authProof !== undefined ? { authProof } : {}),
       ...(options?.trustedClaimers !== undefined ? { trustedClaimers: options.trustedClaimers } : {}),
       ...(options?.checkpoints === false ? { checkpoints: false } : {}),
-      knownTimes,
+      cursors,
     })
   }
   const response = await session.withHostClock(bootOnce)
@@ -111,13 +115,15 @@ export async function bootFromHost(session: LogSessionAuthorityAccess, options?:
   if (Number.isFinite(response.nowMs)) session.skewMs = response.nowMs - session.now()
 
     if (computeGenesisLogId(response.genesis) !== session.logId || response.genesis.logId !== session.logId) throw new Error('SESSION_GENESIS_MISMATCH')
+    // Statements first (no fold yet): the entries below are decided against them
+    for (const statements of Object.values(response.anchors ?? {})) session.takeAnchors(statements)
     await session.pullAuthority()
     let unwrappedLockboxCount = 0
     for (const lb of response.lockboxes) {
       try { await session.openLockbox(lb, lb.group, lb.epoch); unwrappedLockboxCount++ } catch { /* not our lockbox */ }
     }
     await options?.beforeCatchUp?.(response)
-    await Promise.all(Object.keys(response.deltaEntries).filter(domain=>session.domainSpecs.has(domain)).map(domain=>session.pullNotary(domain)))
+    await Promise.all(Object.keys(response.deltaEntries).filter(domain=>session.domainSpecs.has(domain)).map(domain=>session.pullDomain(domain)))
     return { response, principalProofVerified: false, unwrappedLockboxCount }
 }
 export async function selfAdmit(session: LogSessionAuthorityAccess, params: (
@@ -155,7 +161,7 @@ export async function selfAdmit(session: LogSessionAuthorityAccess, params: (
   const joinFact = createAuthorityFact({
     logId: session.logId,
     author: session.identity,
-    authorTimeMs: session.now(),
+    authorTimeMs: session.authorNow(AUTHORITY_DOMAIN),
     assertions: (() => {
       const join = (accountId: string, attestation: JoinAttestation): AuthorityAssertion => ({
         relation: 'join',
@@ -188,7 +194,7 @@ export async function selfAdmit(session: LogSessionAuthorityAccess, params: (
   if (!res.ok) {
     return { ok: false, principalProofVerified: false, unwrappedLockboxCount: 0, reason: res.reason }
   }
-    await session.ingestNotary(AUTHORITY_DOMAIN, [res.entry]); await session.pullAuthority()
+    await session.ingestEntries(AUTHORITY_DOMAIN, [res.entry]); await session.pullAuthority()
     let unwrappedLockboxCount = 0
     for (const lb of res.lockboxes) { await session.openLockbox(lb, lb.group, lb.epoch); unwrappedLockboxCount++ }
     return { ok: true, principalProofVerified: false, unwrappedLockboxCount }

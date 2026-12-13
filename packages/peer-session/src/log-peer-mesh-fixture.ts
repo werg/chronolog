@@ -102,11 +102,10 @@ export async function meshPage(n: number, options: { readonly writers?: number; 
   const owner = identities[0]!
   const secretKey = generateEpochKey()
   const genesis = await createLog(service, {
-    watermarkLagMs: 0,
     creator: owner,
     domains: [
-      { domain: 'feed', label: 'public', isDefaultDomain: true, topics: ['feed'], order: 'arrival' },
-      { domain: 'secret', label: SECRET, isDefaultDomain: false, topics: ['notes'], order: 'arrival' },
+      { domain: 'feed', label: 'public', isDefaultDomain: true, topics: ['feed'] },
+      { domain: 'secret', label: SECRET, isDefaultDomain: false, topics: ['notes'] },
     ],
     initialAuthority: [{ relation: 'group_policy', group: SECRET, policy: { roles: ['writer'] } }],
     initialGroups: [groupEpoch(SECRET, secretKey)],
@@ -182,6 +181,7 @@ export function expectedLinks(page: Page, members: readonly number[], max = 8): 
   return [...out].sort()
 }
 
-export const receipted = (app: LogApplicationSession, domain: string) => new Set(app.session.peerReceiptedItems(domain).map(i => i.id))
+/** The facts of `domain` final at `app`. */
+export const finalized = (app: LogApplicationSession, domain: string) => new Set(app.session.peerItems(domain).map(i => i.id).filter(id => app.session.factStatus(domain, id) === 'final'))
 export const query = (app: LogApplicationSession, topic: string) => app.query<unknown[]>(topic, null)
 
