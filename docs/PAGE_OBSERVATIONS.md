@@ -69,18 +69,21 @@ produce the same node and the same coverage digest.
 
 **No notary.** Coverage, order and the authority position of every fact come from what the authors
 signed: the author time and the fact id. No notary receipt, service watermark or service cursor
-enters a certificate or its verification. This matches the optional-notary design
-([FINALITY.md](FINALITY.md) on the `optional-notary` branch): every domain folds in authored order
-`(authorTime, factId)`, and each fact is checked against the authority state folded from the
-authority facts dated at or before it. A certificate is therefore correct for its covered set
+enters a certificate or its verification. This is the log's own model ([FINALITY.md](FINALITY.md),
+"Observation coverage and anchors"): every domain folds in authored order `(authorTime, factId)`
+(`compareAuthored`), and each fact is checked against the authority state folded from the authority
+facts dated at or before it (`evaluateLogAuthority`). A certificate is therefore correct for its covered set
 whatever any service says, and a receiver can check it with no service at all.
 
 **Anchors are optional evidence of completeness, not of correctness.** A certificate says "these
 facts give this result". It does not say "these are all the facts". Under the optional-notary design
 a receiver that also holds a domain's anchor statements can check that a covered set equals the
 domain's accepted facts through a final cut `F`. The planned certificate field `cut: { throughMs,
-anchors: [{ signer, seq, hash }] }` cites the statements that make `F` final; it will be added when
-anchors land on main, and it stays optional. Without it, the receiver uses the knowledge rule below.
+anchors }` will carry each settlement signer's statement chain for the domain up to the statement
+that seals `F` (a statement lists only newly covered entries, so a citation needs the chain, not one
+hash), checked against the genesis's settlement policy as `decideDomain` does. It is not implemented
+yet and stays optional: leaving it out changes nothing about what a certificate covers. Without it,
+the receiver uses the knowledge rule below.
 
 **Knowledge, not freshness.** As in the v2 protocol, a receiver joins the coverage of every
 certificate it has verified from a source (per source and domain) into its required coverage `K`. A
@@ -207,6 +210,25 @@ ballots need a GPU prover. Steps:
    carry a fresh proof certificate (with the current consent).
 
 The session never proves on its own.
+
+### Process proofs and the receipt encoding
+
+Chronolog OS proves `wasi-proc-v3` runs (`chronolog-wasi-process-proof/v1`, docs/WASI_PROCESS_PROOFS.md
+on the zk-os track) with the same receipt profile (`proofs/common`: one succinct STARK under the
+pinned recursion root). The plan for both:
+
+- **One receipt encoding: content references.** A certificate links each receipt and journal as a
+  public blob DAG (`receiptRef`, `journalRef`) and the packet carries the nodes, as page proofs do.
+  The outbox fact then stays small, receipts deduplicate across certificates and are fetched from
+  the source log's content like any packet node, and the certificate id commits to them through
+  the links. A self-contained process certificate (inline base64) converts losslessly: put the
+  receipt as a blob, replace `receipt` by `receiptRef`, keep the journal text as a node.
+- **Evidence `process-proof`** beside `page-proof`: a page certificate (`page.profile:
+  'process-proof/v1'`, `proof.profile: 'risc0-wasi/v1'`) whose projection names a `wasi-proc-v3`
+  derivation binding and whose result is the disclosed output, verified with the WASI verifier for
+  the pinned reference image (or a named jet image), and checked against the derivation's module,
+  invocation and inputs. Its coverage is the facts the derivation consumed, so the knowledge rule
+  applies unchanged. Consent is the same outbox consent.
 
 ## Delivery
 
