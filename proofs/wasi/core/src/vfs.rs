@@ -1,0 +1,737 @@
+//! The `wasi-proc-v3` file namespace (`DemandVfs` in `packages/materializer/src/wasi-proc-v3.ts`)
+//! over a witnessed drive.
+//!
+//! `/mnt` is the committed drive plus an in-run overlay, `/tmp` lives only for the run, `/dev`
+//! holds the per-invocation devices and `/pkg` lists the descriptor's packages. The committed
+//! drive is not trusted: the prover supplies the entries, listings and page-file nodes the run
+//! looks at, and every lookup is recorded in the read set exactly as the runtime records it. The
+//! journal commits that read set; a replica checks it against its own drive (prolly lookups, no
+//! Wasm). File contents are opened inside the guest: every page-file node is hashed, so content
+//! is bound by the `pageRoot` the recorded entry names.
+
+use crate::cas::{cas_node_hash, hex};
+use crate::host::Stop;
+use crate::json::{js_cmp, Json};
+use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::rc::Rc;
+use alloc::string::String;
+use alloc::vec::Vec;
+use sha2::Digest;
+
+pub const ERRNO_SUCCESS: u32 = 0;
+pub const ERRNO_ACCES: u32 = 2;
+pub const ERRNO_EXIST: u32 = 20;
+pub const ERRNO_INVAL: u32 = 28;
+pub const ERRNO_ISDIR: u32 = 31;
+pub const ERRNO_NOENT: u32 = 44;
+pub const ERRNO_NOSYS: u32 = 52;
+pub const ERRNO_NOTDIR: u32 = 54;
+pub const ERRNO_NOTEMPTY: u32 = 55;
+pub const ERRNO_ROFS: u32 = 69;
+
+pub const DEVICE_NAMES: [&str; 6] = ["full", "null", "stderr", "stdin", "stdout", "zero"];
+
+/// A committed drive entry (`VfsEntry`), field for field; `None` is an absent JSON member.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct VfsEntry {
+    pub kind: String,
+    pub ino: Option<i64>,
+    pub version: Option<i64>,
+    pub mode: Option<i64>,
+    pub size: Option<i64>,
+    pub page_root: Option<String>,
+    pub page_size: Option<i64>,
+    pub target: Option<String>,
+    pub updated_at_ms: Option<i64>,
+}
+
+impl VfsEntry {
+    fn default_mode(&self) -> i64 {
+        if self.kind == "dir" {
+            0o755
+        } else {
+            0o644
+        }
+    }
+}
+
+/// `digestStr(s)`: hex SHA-256 of the UTF-8 text.
+pub fn digest_str(s: &str) -> String {
+    hex(&sha2::Sha256::digest(s.as_bytes()))
+}
+
+/// `vfsEntryDigest`: every field a guest can observe through `stat`, with the defaults `stat` uses.
+pub fn vfs_entry_digest(e: Option<&VfsEntry>) -> Option<String> {
+    let e = e?;
+    let opt_str = |v: &Option<String>| v.as_ref().map(|s| Json::Str(s.clone())).unwrap_or(Json::Null);
+    let doc = Json::Object(alloc::vec![
+        (String::from("kind"), Json::Str(e.kind.clone())),
+        (String::from("ino"), Json::Int(e.ino.unwrap_or(10))),
+        (String::from("version"), Json::Int(e.version.unwrap_or(1))),
+        (String::from("mode"), Json::Int(e.mode.unwrap_or(e.default_mode()))),
+        (String::from("size"), Json::Int(e.size.unwrap_or(0))),
+        (String::from("pageRoot"), opt_str(&e.page_root)),
+        (String::from("target"), opt_str(&e.target)),
+        (String::from("updatedAtMs"), Json::Int(e.updated_at_ms.unwrap_or(0))),
+    ]);
+    Some(digest_str(&doc.canonical_string()))
+}
+
+/// A CAS node supplied by the prover.
+pub struct CasNode {
+    pub bytes: Vec<u8>,
+    pub links: Vec<[u8; 32]>,
+}
+
+/// What the prover claims about the committed drive. Nothing here is trusted: entries and
+/// listings enter the read set, and page-file nodes are checked against their hashes.
+#[derive(Default)]
+pub struct DriveWitness {
+    /// `context.drive.treeRoot` is set. Without it the drive is an empty root directory.
+    pub mounted: bool,
+    pub entries: BTreeMap<String, Option<VfsEntry>>,
+    pub dirs: BTreeMap<String, Vec<String>>,
+    pub nodes: BTreeMap<[u8; 32], CasNode>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NodeKind {
+    File,
+    Dir,
+    Symlink,
+    Device,
+}
+
+impl NodeKind {
+    fn from_entry(kind: &str) -> NodeKind {
+        match kind {
+            "dir" => NodeKind::Dir,
+            "symlink" => NodeKind::Symlink,
+            // `stat` passes the stored kind through; every non-dir, non-symlink kind reads as a file.
+            _ => NodeKind::File,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct OverlayNode {
+    pub kind: NodeKind,
+    pub ino: i64,
+    pub mode: i64,
+    pub bytes: Rc<Vec<u8>>,
+    pub target: Option<String>,
+    pub updated_at_ms: i64,
+}
+
+/// `DemandVfs.stat`'s result.
+#[derive(Clone)]
+pub struct Stat {
+    pub kind: NodeKind,
+    pub ino: i64,
+    pub size: i64,
+    pub mode: i64,
+    pub updated_at_ms: i64,
+    pub target: Option<String>,
+    pub read_only: bool,
+    /// A committed file with content: the page file to open (`openCommitted`).
+    pub committed: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct DirItem {
+    pub name: String,
+    pub kind: NodeKind,
+    pub ino: i64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Ns {
+    Root,
+    Mnt,
+    Pkg,
+    Tmp,
+    Dev,
+}
+
+/// `normPath`.
+pub fn norm_path(raw: &str) -> Option<String> {
+    if raw.contains('\0') {
+        return None;
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in raw.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            parts.pop();
+            continue;
+        }
+        if seg.encode_utf16().count() > 255 {
+            return None;
+        }
+        parts.push(seg);
+    }
+    let mut out = String::from("/");
+    out.push_str(&parts.join("/"));
+    Some(out)
+}
+
+/// `parentOf`.
+pub fn parent_of(p: &str) -> String {
+    if p == "/" {
+        return String::from("/");
+    }
+    match p.rfind('/') {
+        Some(idx) if idx > 0 => String::from(&p[..idx]),
+        _ => String::from("/"),
+    }
+}
+
+fn split(raw: &str) -> Option<(Ns, String)> {
+    let p = norm_path(raw)?;
+    let pick = |prefix: &str, ns: Ns| -> Option<(Ns, String)> {
+        if p == prefix {
+            Some((ns, String::from("/")))
+        } else if p.starts_with(prefix) && p.as_bytes().get(prefix.len()) == Some(&b'/') {
+            Some((ns, String::from(&p[prefix.len()..])))
+        } else {
+            None
+        }
+    };
+    if p == "/" {
+        return Some((Ns::Root, String::from("/")));
+    }
+    pick("/mnt", Ns::Mnt).or_else(|| pick("/pkg", Ns::Pkg)).or_else(|| pick("/dev", Ns::Dev)).or_else(|| pick("/tmp", Ns::Tmp))
+}
+
+fn missing(what: &str, key: &str) -> Stop {
+    Stop::Fault(alloc::format!("WITNESS_MISSING: {what} {key}"))
+}
+
+/// The run's namespace state.
+pub struct Vfs {
+    pub drive: DriveWitness,
+    /// Package names (`/pkg/<name>`), in any order.
+    pub packages: Vec<String>,
+    pub path_inodes: bool,
+    pub time_ms: i64,
+    pub mnt_overlay: BTreeMap<String, OverlayNode>,
+    pub mnt_deleted: BTreeSet<String>,
+    pub tmp_nodes: BTreeMap<String, OverlayNode>,
+    pub read_entries: BTreeMap<String, Option<String>>,
+    pub read_dirs: BTreeMap<String, String>,
+    next_ino: i64,
+}
+
+impl Default for Vfs {
+    fn default() -> Self {
+        Vfs::new(DriveWitness::default(), Vec::new(), false, 0)
+    }
+}
+
+impl Vfs {
+    pub fn new(drive: DriveWitness, packages: Vec<String>, path_inodes: bool, time_ms: i64) -> Vfs {
+        let mut tmp_nodes = BTreeMap::new();
+        tmp_nodes.insert(String::from("/"), OverlayNode { kind: NodeKind::Dir, ino: 2, mode: 0o777, bytes: Rc::new(Vec::new()), target: None, updated_at_ms: time_ms });
+        Vfs {
+            drive,
+            packages,
+            path_inodes,
+            time_ms,
+            mnt_overlay: BTreeMap::new(),
+            mnt_deleted: BTreeSet::new(),
+            tmp_nodes,
+            read_entries: BTreeMap::new(),
+            read_dirs: BTreeMap::new(),
+            next_ino: 1_000_000,
+        }
+    }
+
+    fn package_inode(&self, path: &str, legacy: i64) -> i64 {
+        if !self.path_inodes {
+            return legacy;
+        }
+        let mut full = String::from("/pkg");
+        full.push_str(path);
+        let d = digest_str(&full);
+        (1i64 << 48) + i64::from_str_radix(&d[..12], 16).unwrap_or(0)
+    }
+
+    fn prolly_get(&self, sub: &str) -> Result<Option<VfsEntry>, Stop> {
+        if !self.drive.mounted {
+            return Ok(if sub == "/" {
+                Some(VfsEntry { kind: String::from("dir"), ino: Some(1), mode: Some(0o755), version: Some(1), updated_at_ms: Some(0), ..Default::default() })
+            } else {
+                None
+            });
+        }
+        self.drive.entries.get(sub).cloned().ok_or_else(|| missing("entry", sub))
+    }
+
+    fn prolly_children(&self, dir: &str) -> Result<Vec<String>, Stop> {
+        if !self.drive.mounted {
+            return Ok(Vec::new());
+        }
+        self.drive.dirs.get(dir).cloned().ok_or_else(|| missing("listing", dir))
+    }
+
+    pub fn record_mnt_read(&mut self, sub: &str) -> Result<Option<VfsEntry>, Stop> {
+        let entry = self.prolly_get(sub)?;
+        if !self.read_entries.contains_key(sub) {
+            self.read_entries.insert(String::from(sub), vfs_entry_digest(entry.as_ref()));
+        }
+        Ok(entry)
+    }
+
+    fn mnt_deleted_anc(&self, sub: &str) -> bool {
+        if self.mnt_deleted.contains(sub) {
+            return true;
+        }
+        let mut anc = parent_of(sub);
+        while anc != "/" {
+            if self.mnt_deleted.contains(&anc) && !self.mnt_overlay.contains_key(&anc) {
+                return true;
+            }
+            anc = parent_of(&anc);
+        }
+        false
+    }
+
+    /// `openCommitted`: the content of a committed drive file, opened inside the guest.
+    pub fn open_committed(&mut self, raw: &str) -> Result<Option<Vec<u8>>, Stop> {
+        let Some((ns, sub)) = split(raw) else { return Ok(None) };
+        if ns != Ns::Mnt || self.mnt_overlay.contains_key(&sub) || self.mnt_deleted_anc(&sub) {
+            return Ok(None);
+        }
+        let entry = self.record_mnt_read(&sub)?;
+        let Some(e) = entry else { return Ok(None) };
+        let (Some(root), Some(size)) = (e.page_root.as_ref(), e.size) else { return Ok(None) };
+        if e.kind != "file" || root.is_empty() || size == 0 {
+            return Ok(None);
+        }
+        let bytes = self.read_page_file(root, e.page_size)?;
+        if bytes.len() as i64 != size {
+            return Err(Stop::Fault(String::from("WASI_PROC_V3_PAGE_FILE_SIZE_MISMATCH")));
+        }
+        Ok(Some(bytes))
+    }
+
+    fn node(&self, hash: &[u8; 32]) -> Result<&CasNode, Stop> {
+        let node = self.drive.nodes.get(hash).ok_or_else(|| missing("page node", &hex(hash)))?;
+        if cas_node_hash(&node.bytes, &node.links) != *hash {
+            return Err(Stop::Fault(alloc::format!("WITNESS_FORGED: page node {}", hex(hash))));
+        }
+        Ok(node)
+    }
+
+    /// Read a `MerklePageFile` whole: manifest, 64-way interior nodes and pages, each hashed.
+    fn read_page_file(&self, page_root: &str, expected_page_size: Option<i64>) -> Result<Vec<u8>, Stop> {
+        let corrupt = |what: &str| Stop::Fault(alloc::format!("{what}"));
+        let root = parse_cas_ref(page_root).ok_or_else(|| corrupt("CAS_REF_INVALID"))?;
+        let manifest = self.node(&root)?;
+        let text = core::str::from_utf8(&manifest.bytes).map_err(|_| corrupt("MERKLE_PAGE_MANIFEST_INVALID"))?;
+        let m = crate::json::parse(text).map_err(|_| corrupt("MERKLE_PAGE_MANIFEST_INVALID"))?;
+        let page_size = m.get("pageSize").and_then(Json::as_int).filter(|p| matches!(p, 4096 | 16384 | 65536));
+        let (Some(1), Some(page_size)) = (m.get("v").and_then(Json::as_int), page_size) else {
+            return Err(corrupt("MERKLE_PAGE_MANIFEST_INVALID"));
+        };
+        if expected_page_size.is_some_and(|p| p != page_size) {
+            return Err(corrupt("MERKLE_PAGE_SIZE_MISMATCH"));
+        }
+        let byte_length = m.get("byteLength").and_then(Json::as_int).filter(|n| *n >= 0).ok_or_else(|| corrupt("MERKLE_PAGE_MANIFEST_INVALID"))?;
+        let depth = m.get("depth").and_then(Json::as_int).filter(|d| (0..=6).contains(d)).ok_or_else(|| corrupt("MERKLE_PAGE_MANIFEST_INVALID"))?;
+        let tree_root = match m.get("treeRoot") {
+            Some(Json::Null) => None,
+            Some(Json::Str(s)) if s.len() == 64 => Some(parse_hex32(s).ok_or_else(|| corrupt("MERKLE_PAGE_MANIFEST_INVALID"))?),
+            _ => return Err(corrupt("MERKLE_PAGE_MANIFEST_INVALID")),
+        };
+        let page_count = (byte_length as u64).div_ceil(page_size as u64);
+        let required = {
+            let (mut cap, mut d) = (1u64, 0i64);
+            while cap < page_count {
+                cap *= 64;
+                d += 1;
+            }
+            d
+        };
+        if page_count > 64u64.pow(6) || depth != required || (page_count == 0 && tree_root.is_some()) {
+            return Err(corrupt("MERKLE_PAGE_MANIFEST_INVALID"));
+        }
+        let mut out = alloc::vec![0u8; byte_length as usize];
+        let Some(tree_root) = tree_root else { return Ok(out) };
+        for index in 0..page_count {
+            let mut current = Some(tree_root);
+            let mut d = depth;
+            while d > 0 {
+                let Some(hash) = current else { break };
+                let stride = 64u64.pow((d - 1) as u32);
+                let slot = ((index / stride) % 64) as usize;
+                let interior = self.node(&hash)?;
+                if interior.bytes.len() != 64 * 32 {
+                    return Err(corrupt("MERKLE_PAGE_INTERIOR_CORRUPT"));
+                }
+                let mut child = [0u8; 32];
+                child.copy_from_slice(&interior.bytes[slot * 32..slot * 32 + 32]);
+                current = if child == [0u8; 32] { None } else { Some(child) };
+                d -= 1;
+            }
+            let Some(leaf) = current else { continue };
+            let page = self.node(&leaf)?;
+            if page.bytes.len() as i64 != page_size {
+                return Err(corrupt("MERKLE_PAGE_LEAF_CORRUPT"));
+            }
+            let start = (index * page_size as u64) as usize;
+            let end = (start + page_size as usize).min(out.len());
+            out[start..end].copy_from_slice(&page.bytes[..end - start]);
+        }
+        Ok(out)
+    }
+
+    pub fn stat(&mut self, raw: &str) -> Result<Option<Stat>, Stop> {
+        let Some((ns, sub)) = split(raw) else { return Ok(None) };
+        let dir = |ino: i64, mode: i64| Stat { kind: NodeKind::Dir, ino, size: 0, mode, updated_at_ms: 0, target: None, read_only: true, committed: false };
+        Ok(match ns {
+            Ns::Root => Some(dir(1, 0o555)),
+            Ns::Dev => {
+                if sub == "/" {
+                    Some(dir(20, 0o555))
+                } else {
+                    DEVICE_NAMES.iter().position(|n| *n == &sub[1..]).map(|i| Stat {
+                        kind: NodeKind::Device,
+                        ino: 21 + i as i64,
+                        size: 0,
+                        mode: 0o666,
+                        updated_at_ms: 0,
+                        target: None,
+                        read_only: false,
+                        committed: false,
+                    })
+                }
+            }
+            Ns::Tmp => self.tmp_nodes.get(&sub).map(|n| overlay_stat(n)),
+            Ns::Pkg => {
+                if sub == "/" {
+                    Some(dir(3, 0o555))
+                } else {
+                    let rest = &sub[1..];
+                    let (name, rel) = match rest.find('/') {
+                        Some(i) => (&rest[..i], &rest[i..]),
+                        None => (rest, "/"),
+                    };
+                    if !self.packages.iter().any(|p| p == name) {
+                        None
+                    } else if rel == "/" {
+                        // A package index always contains its own root directory.
+                        Some(dir(self.package_inode(&sub, 4), 0o555))
+                    } else {
+                        return Err(Stop::Unsupported(alloc::format!("package file {raw}")));
+                    }
+                }
+            }
+            Ns::Mnt => {
+                if let Some(o) = self.mnt_overlay.get(&sub) {
+                    return Ok(Some(overlay_stat(o)));
+                }
+                if self.mnt_deleted_anc(&sub) {
+                    return Ok(None);
+                }
+                self.record_mnt_read(&sub)?.map(|e| entry_stat(&e))
+            }
+        })
+    }
+
+    pub fn read_overlay(&self, raw: &str) -> Vec<u8> {
+        match split(raw) {
+            Some((Ns::Tmp, sub)) => self.tmp_nodes.get(&sub).map(|n| (*n.bytes).clone()).unwrap_or_default(),
+            Some((Ns::Mnt, sub)) => self.mnt_overlay.get(&sub).map(|n| (*n.bytes).clone()).unwrap_or_default(),
+            _ => Vec::new(),
+        }
+    }
+
+    pub fn readdir(&mut self, raw: &str) -> Result<Option<Vec<DirItem>>, Stop> {
+        let Some((ns, sub)) = split(raw) else { return Ok(None) };
+        let item = |name: &str, kind: NodeKind, ino: i64| DirItem { name: String::from(name), kind, ino };
+        Ok(match ns {
+            Ns::Root => Some(alloc::vec![
+                item("dev", NodeKind::Dir, 20),
+                item("mnt", NodeKind::Dir, 1),
+                item("pkg", NodeKind::Dir, 3),
+                item("tmp", NodeKind::Dir, 2),
+            ]),
+            Ns::Dev => (sub == "/").then(|| DEVICE_NAMES.iter().enumerate().map(|(i, n)| item(n, NodeKind::Device, 21 + i as i64)).collect()),
+            Ns::Tmp => match self.tmp_nodes.get(&sub) {
+                Some(d) if d.kind == NodeKind::Dir => {
+                    let prefix = if sub == "/" { String::from("/") } else { alloc::format!("{sub}/") };
+                    let mut out: Vec<DirItem> = self
+                        .tmp_nodes
+                        .iter()
+                        .filter(|(p, _)| **p != sub && p.starts_with(&prefix) && !p[prefix.len()..].contains('/'))
+                        .map(|(p, n)| item(&p[prefix.len()..], n.kind, n.ino))
+                        .collect();
+                    out.sort_by(|a, b| js_cmp(&a.name, &b.name));
+                    Some(out)
+                }
+                _ => None,
+            },
+            Ns::Pkg => {
+                if sub == "/" {
+                    let mut names = self.packages.clone();
+                    names.sort_by(|a, b| js_cmp(a, b));
+                    let items = names.iter().enumerate().map(|(i, n)| {
+                        let mut p = String::from("/");
+                        p.push_str(n);
+                        item(n, NodeKind::Dir, self.package_inode(&p, 100 + i as i64))
+                    });
+                    Some(items.collect())
+                } else {
+                    let name = sub[1..].split('/').next().unwrap_or("");
+                    if !self.packages.iter().any(|p| p == name) {
+                        None
+                    } else {
+                        return Err(Stop::Unsupported(alloc::format!("package listing {raw}")));
+                    }
+                }
+            }
+            Ns::Mnt => {
+                let Some(st) = self.stat(raw)? else { return Ok(None) };
+                if st.kind != NodeKind::Dir {
+                    return Ok(None);
+                }
+                let mut by_name: BTreeMap<String, (NodeKind, i64)> = BTreeMap::new();
+                if !self.mnt_deleted_anc(&sub) {
+                    let names = self.prolly_children(&sub)?;
+                    if !self.read_dirs.contains_key(&sub) {
+                        let list = Json::Array(names.iter().map(|n| Json::Str(n.clone())).collect());
+                        self.read_dirs.insert(sub.clone(), digest_str(&list.canonical_string()));
+                    }
+                    for name in &names {
+                        let child = if sub == "/" { alloc::format!("/{name}") } else { alloc::format!("{sub}/{name}") };
+                        if self.mnt_deleted.contains(&child) && !self.mnt_overlay.contains_key(&child) {
+                            continue;
+                        }
+                        if let Some(ce) = self.record_mnt_read(&child)? {
+                            by_name.insert(name.clone(), (NodeKind::from_entry(&ce.kind), ce.ino.unwrap_or(10)));
+                        }
+                    }
+                }
+                let prefix = if sub == "/" { String::from("/") } else { alloc::format!("{sub}/") };
+                for (p, o) in &self.mnt_overlay {
+                    if *p != sub && p.starts_with(&prefix) && !p[prefix.len()..].contains('/') {
+                        by_name.insert(String::from(&p[prefix.len()..]), (o.kind, o.ino));
+                    }
+                }
+                let mut out: Vec<DirItem> = by_name.into_iter().map(|(name, (kind, ino))| DirItem { name, kind, ino }).collect();
+                out.sort_by(|a, b| js_cmp(&a.name, &b.name));
+                Some(out)
+            }
+        })
+    }
+
+    pub fn write_file(&mut self, raw: &str, bytes: Vec<u8>, mode: i64) -> Result<u32, Stop> {
+        self.write_file_shared(raw, Rc::new(bytes), mode)
+    }
+
+    /// `writeFile`, keeping a reference to the writer's buffer (the overlay stores the view).
+    pub fn write_file_shared(&mut self, raw: &str, bytes: Rc<Vec<u8>>, mode: i64) -> Result<u32, Stop> {
+        let Some((ns, sub)) = split(raw) else { return Ok(ERRNO_INVAL) };
+        if ns != Ns::Tmp && ns != Ns::Mnt {
+            return Ok(ERRNO_ROFS);
+        }
+        let parent = parent_of(&sub);
+        let parent_full = alloc::format!("/{}{}", ns_name(ns), if parent == "/" { "" } else { &parent });
+        match self.stat(&parent_full)? {
+            None => return Ok(ERRNO_NOENT),
+            Some(p) if p.kind != NodeKind::Dir => return Ok(crate::vfs::ERRNO_NOTDIR),
+            _ => {}
+        }
+        let cur = self.stat(raw)?;
+        if matches!(&cur, Some(c) if c.kind == NodeKind::Dir) {
+            return Ok(ERRNO_ISDIR);
+        }
+        let ino = match &cur {
+            Some(c) => c.ino,
+            None => {
+                self.next_ino += 1;
+                self.next_ino - 1
+            }
+        };
+        let node = OverlayNode { kind: NodeKind::File, ino, mode: cur.as_ref().map(|c| c.mode).unwrap_or(mode), bytes, target: None, updated_at_ms: self.time_ms };
+        if ns == Ns::Tmp {
+            self.tmp_nodes.insert(sub, node);
+        } else {
+            self.mnt_deleted.remove(&sub);
+            self.mnt_overlay.insert(sub, node);
+        }
+        Ok(ERRNO_SUCCESS)
+    }
+
+    pub fn mkdir(&mut self, raw: &str, mode: i64) -> Result<u32, Stop> {
+        let Some((ns, sub)) = split(raw) else { return Ok(ERRNO_INVAL) };
+        if ns != Ns::Tmp && ns != Ns::Mnt {
+            return Ok(ERRNO_ROFS);
+        }
+        if sub == "/" {
+            return Ok(ERRNO_EXIST);
+        }
+        if self.stat(raw)?.is_some() {
+            return Ok(ERRNO_EXIST);
+        }
+        let parent = parent_of(&sub);
+        let parent_full = alloc::format!("/{}{}", ns_name(ns), if parent == "/" { "" } else { &parent });
+        match self.stat(&parent_full)? {
+            None => return Ok(ERRNO_NOENT),
+            Some(p) if p.kind != NodeKind::Dir => return Ok(ERRNO_NOTDIR),
+            _ => {}
+        }
+        self.next_ino += 1;
+        let node = OverlayNode { kind: NodeKind::Dir, ino: self.next_ino - 1, mode, bytes: Rc::new(Vec::new()), target: None, updated_at_ms: self.time_ms };
+        if ns == Ns::Tmp {
+            self.tmp_nodes.insert(sub, node);
+        } else {
+            self.mnt_deleted.remove(&sub);
+            self.mnt_overlay.insert(sub, node);
+        }
+        Ok(ERRNO_SUCCESS)
+    }
+
+    pub fn unlink(&mut self, raw: &str, require_dir: bool) -> Result<u32, Stop> {
+        let Some((ns, sub)) = split(raw) else { return Ok(ERRNO_INVAL) };
+        if ns != Ns::Tmp && ns != Ns::Mnt {
+            return Ok(ERRNO_ROFS);
+        }
+        if sub == "/" {
+            return Ok(ERRNO_ACCES);
+        }
+        let Some(cur) = self.stat(raw)? else { return Ok(ERRNO_NOENT) };
+        if require_dir && cur.kind != NodeKind::Dir {
+            return Ok(ERRNO_NOTDIR);
+        }
+        if !require_dir && cur.kind == NodeKind::Dir {
+            return Ok(ERRNO_ISDIR);
+        }
+        if require_dir {
+            if let Some(children) = self.readdir(raw)? {
+                if !children.is_empty() {
+                    return Ok(ERRNO_NOTEMPTY);
+                }
+            }
+        }
+        if ns == Ns::Tmp {
+            self.tmp_nodes.remove(&sub);
+        } else {
+            self.mnt_overlay.remove(&sub);
+            self.mnt_deleted.insert(sub);
+        }
+        Ok(ERRNO_SUCCESS)
+    }
+
+    pub fn rename(&mut self, from_raw: &str, to_raw: &str) -> Result<u32, Stop> {
+        let (Some((from_ns, _)), Some((to_ns, _))) = (split(from_raw), split(to_raw)) else { return Ok(ERRNO_INVAL) };
+        if from_ns != to_ns || (from_ns != Ns::Tmp && from_ns != Ns::Mnt) {
+            return Ok(ERRNO_ROFS);
+        }
+        let Some(st) = self.stat(from_raw)? else { return Ok(ERRNO_NOENT) };
+        if st.kind == NodeKind::File {
+            let bytes = match self.open_committed(from_raw)? {
+                // `readRange(0, st.size)`: zero-padded or cut to the stat size.
+                Some(mut b) => {
+                    b.resize(st.size.max(0) as usize, 0);
+                    b
+                }
+                None => self.read_overlay(from_raw),
+            };
+            let rc = self.write_file(to_raw, bytes, st.mode)?;
+            if rc != ERRNO_SUCCESS {
+                return Ok(rc);
+            }
+            return self.unlink(from_raw, false);
+        }
+        Ok(ERRNO_NOSYS)
+    }
+
+    /// `stagedVfsCommands`: the drive commands a replica applies. A deleted path counts only if it
+    /// is committed, which the run observes (and records) here.
+    pub fn staged_commands(&mut self) -> Result<Vec<Json>, Stop> {
+        let mut cmds = Vec::new();
+        let cmd = |command: &str, args: Vec<(&str, Json)>| {
+            Json::Object(alloc::vec![
+                (String::from("command"), Json::Str(String::from(command))),
+                (String::from("arguments"), Json::Object(args.into_iter().map(|(k, v)| (String::from(k), v)).collect())),
+            ])
+        };
+        let len16 = |s: &str| s.encode_utf16().count();
+        let mut deleted: Vec<String> = self.mnt_deleted.iter().cloned().collect();
+        deleted.sort_by(|a, b| len16(b).cmp(&len16(a)).then_with(|| if js_cmp(a, b) == core::cmp::Ordering::Less { core::cmp::Ordering::Less } else { core::cmp::Ordering::Greater }));
+        for p in deleted {
+            if self.mnt_overlay.contains_key(&p) {
+                continue;
+            }
+            if self.record_mnt_read(&p)?.is_none() {
+                continue;
+            }
+            cmds.push(cmd("delete", alloc::vec![("path", Json::Str(p))]));
+        }
+        let mut entries: Vec<(&String, &OverlayNode)> = self.mnt_overlay.iter().collect();
+        entries.sort_by(|a, b| js_cmp(a.0, b.0));
+        let mut dirs: Vec<&(&String, &OverlayNode)> = entries.iter().filter(|(_, n)| n.kind == NodeKind::Dir).collect();
+        dirs.sort_by(|a, b| len16(a.0).cmp(&len16(b.0)).then_with(|| js_cmp(a.0, b.0)));
+        for (p, e) in dirs {
+            cmds.push(cmd("mkdir", alloc::vec![("path", Json::Str((*p).clone())), ("mode", Json::Int(e.mode))]));
+        }
+        for (p, e) in entries.iter().filter(|(_, n)| n.kind == NodeKind::Symlink) {
+            cmds.push(cmd("symlink", alloc::vec![("path", Json::Str((*p).clone())), ("target", Json::Str(e.target.clone().unwrap_or_default()))]));
+        }
+        for (p, e) in entries.iter().filter(|(_, n)| n.kind == NodeKind::File) {
+            cmds.push(cmd(
+                "writeFile",
+                alloc::vec![("path", Json::Str((*p).clone())), ("base64", Json::Str(crate::json::base64(&e.bytes))), ("mode", Json::Int(e.mode))],
+            ));
+        }
+        Ok(cmds)
+    }
+}
+
+fn ns_name(ns: Ns) -> &'static str {
+    match ns {
+        Ns::Tmp => "tmp",
+        _ => "mnt",
+    }
+}
+
+fn overlay_stat(n: &OverlayNode) -> Stat {
+    Stat { kind: n.kind, ino: n.ino, size: n.bytes.len() as i64, mode: n.mode, updated_at_ms: n.updated_at_ms, target: n.target.clone(), read_only: false, committed: false }
+}
+
+fn entry_stat(e: &VfsEntry) -> Stat {
+    Stat {
+        kind: NodeKind::from_entry(&e.kind),
+        ino: e.ino.unwrap_or(10),
+        size: e.size.unwrap_or(0),
+        mode: e.mode.unwrap_or(e.default_mode()),
+        updated_at_ms: e.updated_at_ms.unwrap_or(0),
+        target: e.target.clone(),
+        read_only: false,
+        committed: e.kind == "file",
+    }
+}
+
+pub fn parse_hex32(s: &str) -> Option<[u8; 32]> {
+    if s.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, chunk) in s.as_bytes().chunks(2).enumerate() {
+        let hi = (chunk[0] as char).to_digit(16)?;
+        let lo = (chunk[1] as char).to_digit(16)?;
+        if chunk.iter().any(|c| c.is_ascii_uppercase()) {
+            return None;
+        }
+        out[i] = (hi * 16 + lo) as u8;
+    }
+    Some(out)
+}
+
+pub fn parse_cas_ref(s: &str) -> Option<[u8; 32]> {
+    parse_hex32(s.strip_prefix("cas:sha256-")?)
+}

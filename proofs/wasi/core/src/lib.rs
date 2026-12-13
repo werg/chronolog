@@ -1,13 +1,14 @@
 //! Shared core of the `wasi-proc-v3` process proofs.
 //!
-//! - [`cas`]: Chronolog content addresses (blob DAG roots) for the module identity.
+//! - [`cas`]: Chronolog content addresses (blob DAG roots, CAS node hashes).
 //! - [`meter`]: the deterministic metering rewriter every engine runs.
-//! - [`host`]: the provable host imports (`stdio/v1` profile).
+//! - [`host`]: the provable host imports (`posix/v1` profile) and the process tree.
+//! - [`vfs`]: the file namespace over a witnessed drive.
 //! - [`statement`]: the journal both guests commit and the TypeScript builder recomputes.
 //!
-//! The reference guest interprets the metered module with wasmi; the jet guest runs the same
-//! metered module translated ahead of time to RV32IM. Both call [`finish`] with the same host
-//! state, so equal executions produce byte-identical journals.
+//! The reference guest interprets metered modules with wasmi; the jet guest runs the same
+//! metered modules translated ahead of time to RV32IM. Both drive the same [`host`] state and call
+//! [`conclude`], so equal executions produce byte-identical journals.
 
 #![no_std]
 extern crate alloc;
@@ -17,23 +18,24 @@ pub mod host;
 pub mod json;
 pub mod meter;
 pub mod statement;
+pub mod vfs;
 #[cfg(feature = "reference")]
 pub mod reference;
 
 use alloc::string::String;
 use alloc::vec::Vec;
-use host::{Instance, Process, Stop};
-use statement::{Invocation, ModuleIdentity, Outcome, RunResult};
+use host::{Instance, Launch, Process, Shared, Stop};
+use statement::{Header, Invocation, ModuleIdentity, Outcome, RunResult};
 
-/// How execution of `_start` ended, as seen by the engine.
+/// How execution of one instance's `_start` ended, as seen by the engine.
 pub enum End {
     /// `_start` returned.
     Returned,
-    /// A host import stopped the guest.
+    /// A host import stopped the guest (including a child's ending that propagates).
     Stopped(Stop),
     /// The guest trapped. `depth` and `grow_refused` are the injected globals' values.
     Trap { depth: i64, grow_refused: bool },
-    /// The rewriter rejected the module, or it has no `_start` export.
+    /// No `_start` export (`WasmModuleRejectedError('missing_start_export')`).
     Rejected,
 }
 
@@ -43,56 +45,118 @@ pub struct Finished {
     pub journal: Vec<u8>,
     /// The runtime's output JSON (stable form), whose digest is the journal's `outputs`.
     pub output: String,
+    /// The observed read set (stable JSON), whose salted digest is the journal's `reads`.
+    pub reads: String,
 }
 
-/// Map the engine's ending onto the runtime's outcome, then build the journal. An `Err` means
-/// the runtime would raise a host error rather than report an outcome: nothing is proved.
-pub fn finish(inv: &Invocation, id: &ModuleIdentity, process: &mut Process, inst: Option<&mut dyn Instance>, end: End) -> Result<Finished, String> {
-    let outcome = match (end, inst) {
-        (End::Rejected, _) => Outcome::ModuleRejected,
-        (End::Stopped(Stop::Exit(code)), _) => Outcome::Exit(code),
-        (End::Stopped(Stop::FuelExhausted), _) => Outcome::FuelExhausted,
-        (End::Stopped(Stop::Unsupported(what)), _) => {
-            return Err(alloc::format!("UNSUPPORTED_IMPORT: {what} is outside the provable stdio/v1 profile"))
+/// Move an invocation into a run: its statement header, the shared state and the root launch.
+pub fn setup(mut inv: Invocation) -> (Header, Shared, Launch, Vec<u8>) {
+    let header = inv.header();
+    let names = inv.packages.iter().map(|(n, _)| n.clone()).collect();
+    let mut sh = Shared {
+        time_ms: inv.time_ms,
+        intent_id: core::mem::take(&mut inv.intent_id),
+        max_memory_bytes: inv.max_memory_bytes,
+        vfs: vfs::Vfs::new(core::mem::take(&mut inv.drive), names, inv.package_inodes, inv.time_ms),
+        packages: core::mem::take(&mut inv.packages),
+        executables: core::mem::take(&mut inv.executables),
+        writes_allowed: core::mem::take(&mut inv.writes),
+        queries_log: inv.queries_log,
+        answers: core::mem::take(&mut inv.answers).into_iter().collect(),
+        users: core::mem::take(&mut inv.users).into_iter().collect(),
+        ..Default::default()
+    };
+    sh.set_limit(inv.max_fuel);
+    let launch = Launch { args: core::mem::take(&mut inv.args), env: core::mem::take(&mut inv.env), cwd: core::mem::take(&mut inv.cwd) };
+    (header, sh, launch, core::mem::take(&mut inv.stdin))
+}
+
+/// The runtime's handling of one instance's ending (`runSingleWasmInstance`'s `catch`): an exit
+/// code, or how the whole run ends. A trap is classified with this instance's own globals.
+pub fn classify(sh: &mut Shared, inst: &mut dyn Instance, end: End) -> Result<i32, Stop> {
+    match end {
+        End::Returned => {
+            sh.sync_from(inst)?;
+            Ok(0)
         }
-        (End::Stopped(Stop::Fault(what)), _) => return Err(alloc::format!("HOST_FAULT: {what}")),
-        (End::Returned, Some(inst)) => match process.sync_from(inst) {
-            Ok(()) => Outcome::Exit(0),
-            Err(Stop::FuelExhausted) => Outcome::FuelExhausted,
-            Err(other) => return Err(alloc::format!("HOST_FAULT: {other:?}")),
-        },
-        (End::Trap { depth, grow_refused }, Some(inst)) => {
+        End::Rejected => Err(Stop::ModuleRejected),
+        End::Stopped(Stop::Exit(code)) => Ok(code),
+        End::Stopped(Stop::Trapped) => Err(Stop::Fault(String::from("ENGINE: a propagated trap needs the instance's depth"))),
+        End::Stopped(other) => Err(other),
+        End::Trap { depth, grow_refused } => {
             if grow_refused {
-                return Err(String::from("HOST_FAULT: the engine refused memory.grow below the declared maximum"));
+                return Err(Stop::Fault(String::from("the engine refused memory.grow below the declared maximum")));
             }
-            match process.sync_from(inst) {
-                Err(Stop::FuelExhausted) => Outcome::FuelExhausted,
-                Err(other) => return Err(alloc::format!("HOST_FAULT: {other:?}")),
-                Ok(()) => {
-                    if inst.fuel() <= 0 {
-                        Outcome::FuelExhausted
-                    } else if depth > meter::WASM_MAX_CALL_DEPTH {
-                        Outcome::StackExhausted
-                    } else {
-                        Outcome::Trapped
-                    }
+            sh.sync_from(inst)?;
+            if inst.fuel() <= 0 {
+                Err(Stop::FuelExhausted)
+            } else if depth > meter::WASM_MAX_CALL_DEPTH {
+                Err(Stop::StackExhausted)
+            } else {
+                Err(Stop::Trapped)
+            }
+        }
+    }
+}
+
+/// JavaScript's `String.prototype.trim` (WhiteSpace and LineTerminator, including U+FEFF).
+pub fn js_trim(s: &str) -> &str {
+    let ws = |c: char| {
+        matches!(c, '\u{9}' | '\u{a}' | '\u{b}' | '\u{c}' | '\u{d}' | ' ' | '\u{a0}' | '\u{1680}' | '\u{2000}'..='\u{200a}' | '\u{2028}' | '\u{2029}' | '\u{202f}' | '\u{205f}' | '\u{3000}' | '\u{feff}')
+    };
+    s.trim_matches(ws)
+}
+
+/// Map the root's ending onto the runtime's outcome and build the journal. `root_fuel` is the
+/// root instance's fuel global at the end (`None` when no instance ran). An `Err` means the
+/// runtime would raise a host error rather than report an outcome: nothing is proved.
+pub fn conclude(header: &Header, id: &ModuleIdentity, sh: &mut Shared, root_sink: Option<usize>, root_fuel: Option<i64>, result: Result<i32, Stop>) -> Result<Finished, String> {
+    let outcome = match result {
+        Ok(code) => Outcome::Exit(code),
+        Err(Stop::Exit(code)) => Outcome::Exit(code),
+        Err(Stop::FuelExhausted) => Outcome::FuelExhausted,
+        Err(Stop::StackExhausted) => Outcome::StackExhausted,
+        Err(Stop::Trapped) => Outcome::Trapped,
+        Err(Stop::ModuleRejected) => Outcome::ModuleRejected,
+        Err(Stop::Unsupported(what)) => return Err(alloc::format!("UNSUPPORTED_IMPORT: {what} is outside the provable posix/v1 profile")),
+        Err(Stop::Fault(what)) => return Err(alloc::format!("HOST_FAULT: {what}")),
+    };
+    let mut r = RunResult {
+        outcome: outcome.clone(),
+        stdout: String::new(),
+        stderr: String::new(),
+        cwd: None,
+        commands: Vec::new(),
+        writes: Vec::new(),
+        wasm_ops: sh.wasm_ops,
+        fuel_used: match outcome {
+            Outcome::FuelExhausted => header.max_fuel,
+            Outcome::ModuleRejected => 0,
+            _ => (header.max_fuel as i128 - i128::from(root_fuel.unwrap_or(header.max_fuel as i64))) as u64,
+        },
+        reads: json::Json::Null,
+    };
+    if let (Outcome::Exit(_), Some(sink)) = (&outcome, root_sink) {
+        let (out, err) = sh.sink_output(sink);
+        r.stdout = String::from(json::decode_utf8(out).ok_or_else(|| String::from("INVALID_UTF8: stdout is not UTF-8; the runtime raises"))?);
+        r.stderr = String::from(json::decode_utf8(err).ok_or_else(|| String::from("INVALID_UTF8: stderr is not UTF-8; the runtime raises"))?);
+        if let Some(node) = sh.vfs.tmp_nodes.get("/.chronolog_cwd") {
+            if node.kind == vfs::NodeKind::File {
+                let text = json::decode_utf8(&node.bytes).ok_or_else(|| String::from("INVALID_UTF8: /tmp/.chronolog_cwd; the runtime raises"))?;
+                let raw = js_trim(text);
+                if raw.starts_with('/') {
+                    r.cwd = vfs::norm_path(raw);
                 }
             }
         }
-        (_, None) => return Err(String::from("ENGINE: no instance")),
-    };
-    let (stdout, stderr) = match outcome {
-        Outcome::Exit(_) => (
-            process.stdout_text().ok_or_else(|| String::from("INVALID_UTF8: stdout is not UTF-8; the runtime raises"))?,
-            process.stderr_text().ok_or_else(|| String::from("INVALID_UTF8: stderr is not UTF-8; the runtime raises"))?,
-        ),
-        _ => ("", ""),
-    };
-    let fuel_used = match outcome {
-        Outcome::FuelExhausted => process.limit,
-        Outcome::ModuleRejected => 0,
-        _ => process.used(),
-    };
-    let result = RunResult { outcome, stdout, stderr, wasm_ops: process.wasm_ops, fuel_used };
-    Ok(Finished { journal: statement::journal(inv, id, &result), output: statement::output_json(&result) })
+        r.commands = sh.vfs.staged_commands().map_err(|e| alloc::format!("HOST_FAULT: {e:?}"))?;
+        r.writes = core::mem::take(&mut sh.staged);
+    }
+    r.reads = statement::reads_json(&sh.vfs.read_entries, &sh.vfs.read_dirs, &sh.log_reads, &sh.user_reads);
+    Ok(Finished { journal: statement::journal(header, id, &r), output: statement::output_json(&r), reads: r.reads.canonical_string() })
+}
+
+/// The root process of a run.
+pub fn root_process(sh: &mut Shared, launch: Launch, stdin: Vec<u8>) -> Process {
+    Process::root(sh, launch, stdin)
 }

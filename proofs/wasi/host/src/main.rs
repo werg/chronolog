@@ -11,10 +11,14 @@
 //! chronolog-wasi-prover verify <receipt> <journal> [--jet <dir>]          check a receipt natively   [zkvm]
 //! ```
 //!
-//! A request is the normalized invocation: `{ "module": path, "args": [], "env": {}, "cwd",
-//! "stdinBase64", "timeMs", "intentId", "maxFuel", "maxMemoryBytes", "saltHex" }`.
+//! A request is a `chronolog-wasi-proof-input/v2` witness, as `runWasiProcessForProof` writes it:
+//! the normalized invocation, the package programs children may run, the committed drive
+//! entries, listings and page-file nodes the run opened, and the recorded log/SQL answers and
+//! account lookups. Modules are paths (relative to the request) or `base64:` inline bytes.
 
+use chronolog_wasi_proof_core::host::{Executable, UserAnswer};
 use chronolog_wasi_proof_core::statement::Invocation;
+use chronolog_wasi_proof_core::vfs::{CasNode, VfsEntry};
 use std::process::ExitCode;
 
 #[cfg(feature = "zkvm")]
@@ -62,29 +66,114 @@ pub fn read_request(path: &str) -> Result<(Invocation, Vec<u8>, serde_json::Valu
     Ok((inv, module, v))
 }
 
-/// Decode a request object; `module` is resolved against `base`.
-pub fn request_value(v: &serde_json::Value, base: &std::path::Path) -> Result<(Invocation, Vec<u8>), String> {
-    let module_path = v["module"].as_str().ok_or("request.module")?;
-    let module = std::fs::read(base.join(module_path)).map_err(|e| format!("{module_path}: {e}"))?;
-    let mut inv = Invocation::default();
-    if let Some(args) = v["args"].as_array() {
-        inv.args = args.iter().map(|a| a.as_str().map(str::to_string).unwrap_or_else(|| a.to_string())).collect();
+/// A module named by a path (resolved against `base`) or inline as `base64:<bytes>`.
+fn module_bytes(name: &str, base: &std::path::Path) -> Result<Vec<u8>, String> {
+    match name.strip_prefix("base64:") {
+        Some(b) => base64_decode(b),
+        None => std::fs::read(base.join(name)).map_err(|e| format!("{name}: {e}")),
     }
-    if let Some(env) = v["env"].as_object() {
-        inv.env = env.iter().map(|(k, val)| (k.clone(), val.as_str().map(str::to_string).unwrap_or_else(|| val.to_string()))).collect();
+}
+
+fn string_map(v: &serde_json::Value) -> Vec<(String, String)> {
+    v.as_object()
+        .map(|m| m.iter().map(|(k, val)| (k.clone(), val.as_str().map(str::to_string).unwrap_or_else(|| val.to_string()))).collect())
+        .unwrap_or_default()
+}
+
+fn opt_int(v: &serde_json::Value, key: &str) -> Result<Option<i64>, String> {
+    match &v[key] {
+        serde_json::Value::Null => Ok(None),
+        n => n.as_i64().map(Some).ok_or_else(|| format!("drive entry {key}")),
     }
-    inv.cwd = v["cwd"].as_str().unwrap_or("/mnt").to_string();
-    inv.stdin = match (v["stdinBase64"].as_str(), v["stdin"].as_str()) {
-        (Some(b), _) => base64_decode(b)?,
-        (None, Some(s)) => s.as_bytes().to_vec(),
-        _ => Vec::new(),
+}
+
+fn opt_str(v: &serde_json::Value, key: &str) -> Result<Option<String>, String> {
+    match &v[key] {
+        serde_json::Value::Null => Ok(None),
+        s => s.as_str().map(|s| Some(s.to_string())).ok_or_else(|| format!("drive entry {key}")),
+    }
+}
+
+fn user_answer(v: &serde_json::Value) -> Result<UserAnswer, String> {
+    let one = |u: &serde_json::Value| -> Result<(String, i64), String> {
+        Ok((u["user"].as_str().ok_or("user.user")?.to_string(), u["uid"].as_i64().ok_or("user.uid")?))
     };
-    inv.time_ms = v["timeMs"].as_i64().unwrap_or(0);
-    inv.intent_id = v["intentId"].as_str().map(str::to_string).unwrap_or_else(|| "0".repeat(64));
+    Ok(match v {
+        serde_json::Value::Null => UserAnswer::None,
+        serde_json::Value::Array(items) => UserAnswer::All(items.iter().map(one).collect::<Result<_, _>>()?),
+        u => {
+            let (name, uid) = one(u)?;
+            UserAnswer::One(name, uid)
+        }
+    })
+}
+
+/// Decode a `chronolog-wasi-proof-input/v2` object (written by `runWasiProcessForProof`).
+pub fn request_value(v: &serde_json::Value, base: &std::path::Path) -> Result<(Invocation, Vec<u8>), String> {
+    if v["format"].as_str() != Some("chronolog-wasi-proof-input/v2") {
+        return Err("request.format must be chronolog-wasi-proof-input/v2".into());
+    }
+    let module = module_bytes(v["module"].as_str().ok_or("request.module")?, base)?;
+    let mut inv = Invocation::default();
+    inv.args = v["args"].as_array().ok_or("request.args")?.iter().map(|a| a.as_str().map(str::to_string).ok_or("request.args")).collect::<Result<_, _>>()?;
+    inv.env = string_map(&v["env"]);
+    inv.cwd = v["cwd"].as_str().ok_or("request.cwd")?.to_string();
+    inv.stdin = base64_decode(v["stdinBase64"].as_str().unwrap_or(""))?;
+    inv.time_ms = v["timeMs"].as_i64().ok_or("request.timeMs")?;
+    inv.intent_id = v["intentId"].as_str().ok_or("request.intentId")?.to_string();
     inv.max_fuel = v["maxFuel"].as_u64().ok_or("request.maxFuel")?;
     inv.max_memory_bytes = v["maxMemoryBytes"].as_u64().ok_or("request.maxMemoryBytes")?;
-    if let Some(salt) = v["saltHex"].as_str() {
-        inv.salt = hex_decode(salt)?.try_into().map_err(|_| "saltHex must be 32 bytes")?;
+    inv.salt = hex_decode(v["saltHex"].as_str().ok_or("request.saltHex")?)?.try_into().map_err(|_| "saltHex must be 32 bytes")?;
+    inv.package_inodes = v["packageInodes"].as_bool().unwrap_or(false);
+    inv.queries_log = v["queriesLog"].as_bool().unwrap_or(false);
+    inv.packages = string_map(&v["packages"]);
+    for e in v["executables"].as_array().map(Vec::as_slice).unwrap_or(&[]) {
+        inv.executables.push(Executable {
+            package: e["package"].as_str().ok_or("executable.package")?.to_string(),
+            bin: e["bin"].as_str().ok_or("executable.bin")?.to_string(),
+            module: module_bytes(e["module"].as_str().ok_or("executable.module")?, base)?,
+            env: string_map(&e["env"]),
+        });
+    }
+    inv.writes = v["writes"].as_array().map(|w| w.iter().filter_map(|s| s.as_str().map(str::to_string)).collect()).unwrap_or_default();
+    let drive = &v["drive"];
+    inv.drive.mounted = drive["mounted"].as_bool().unwrap_or(false);
+    for (path, e) in drive["entries"].as_object().into_iter().flatten() {
+        let entry = if e.is_null() {
+            None
+        } else {
+            Some(VfsEntry {
+                kind: e["kind"].as_str().ok_or("drive entry kind")?.to_string(),
+                ino: opt_int(e, "ino")?,
+                version: opt_int(e, "version")?,
+                mode: opt_int(e, "mode")?,
+                size: opt_int(e, "size")?,
+                page_root: opt_str(e, "pageRoot")?,
+                page_size: opt_int(e, "pageSize")?,
+                target: opt_str(e, "target")?,
+                updated_at_ms: opt_int(e, "updatedAtMs")?,
+            })
+        };
+        inv.drive.entries.insert(path.clone(), entry);
+    }
+    for (dir, names) in drive["dirs"].as_object().into_iter().flatten() {
+        let names = names.as_array().ok_or("drive dir")?.iter().map(|n| n.as_str().map(str::to_string).ok_or("drive dir")).collect::<Result<_, _>>()?;
+        inv.drive.dirs.insert(dir.clone(), names);
+    }
+    for n in drive["nodes"].as_array().map(Vec::as_slice).unwrap_or(&[]) {
+        let bytes = base64_decode(n["bytesBase64"].as_str().ok_or("drive node")?)?;
+        let links = n["links"].as_array().ok_or("drive node links")?.iter()
+            .map(|l| hex_decode(l.as_str().ok_or("drive node link")?)?.try_into().map_err(|_| String::from("drive node link")))
+            .collect::<Result<Vec<[u8; 32]>, String>>()?;
+        let hash = chronolog_wasi_proof_core::cas::cas_node_hash(&bytes, &links);
+        inv.drive.nodes.insert(hash, CasNode { bytes, links });
+    }
+    for a in v["answers"].as_array().map(Vec::as_slice).unwrap_or(&[]) {
+        let answer = chronolog_wasi_proof_core::json::parse(a["answerJson"].as_str().ok_or("answer.answerJson")?).map_err(|e| format!("answer: {e:?}"))?;
+        inv.answers.push((a["key"].as_str().ok_or("answer.key")?.to_string(), answer));
+    }
+    for u in v["users"].as_array().map(Vec::as_slice).unwrap_or(&[]) {
+        inv.users.push((u["key"].as_str().ok_or("user.key")?.to_string(), user_answer(&u["value"])?));
     }
     Ok((inv, module))
 }
@@ -109,13 +198,13 @@ fn run(args: &[String]) -> Result<(), String> {
         }
         Some("run") if args.len() == 3 && args[2] == "--output" => {
             let (inv, module, _) = read_request(&args[1])?;
-            let finished = chronolog_wasi_proof_core::reference::run(&inv, &module)?;
+            let finished = chronolog_wasi_proof_core::reference::run(inv, &module)?;
             println!("{}", finished.output);
             Ok(())
         }
         Some("run") if args.len() == 2 => {
             let (inv, module, _) = read_request(&args[1])?;
-            let finished = chronolog_wasi_proof_core::reference::run(&inv, &module)?;
+            let finished = chronolog_wasi_proof_core::reference::run(inv, &module)?;
             println!("{}", String::from_utf8_lossy(&finished.journal));
             Ok(())
         }
@@ -145,19 +234,37 @@ mod tests {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../fixtures");
         let cases: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("cases.json")).unwrap()).unwrap();
         let cases = cases.as_array().unwrap();
-        assert!(cases.len() >= 14, "fixture list shrank");
+        assert!(cases.len() >= 32, "fixture list shrank");
+        let mut failures = Vec::new();
         for case in cases {
             let name = case["name"].as_str().unwrap();
-            let (inv, module) = super::request_value(&case["request"], &dir).unwrap();
-            let result = chronolog_wasi_proof_core::reference::run(&inv, &module);
-            match (case["journal"].as_str(), case["unprovable"].as_str()) {
-                (Some(journal), None) => assert_eq!(String::from_utf8(result.unwrap_or_else(|e| panic!("{name}: {e}")).journal).unwrap(), journal, "{name}"),
-                (None, Some(prefix)) => {
-                    let err = result.expect_err(name);
-                    assert!(err.starts_with(prefix), "{name}: {err}");
+            // An unprovable run has no witness: run the bare invocation, which must refuse too.
+            let input = if case["input"].is_object() {
+                case["input"].clone()
+            } else {
+                let s = &case["scenario"];
+                serde_json::json!({
+                    "format": "chronolog-wasi-proof-input/v2", "module": s["module"], "args": s["args"], "env": {}, "cwd": "/mnt",
+                    "timeMs": s["timeMs"], "intentId": s["intentId"], "maxFuel": s["maxFuel"], "maxMemoryBytes": s["maxMemoryBytes"],
+                    "saltHex": "0".repeat(64),
+                })
+            };
+            let (inv, module) = super::request_value(&input, &dir).unwrap();
+            let result = chronolog_wasi_proof_core::reference::run(inv, &module);
+            match (case["journal"].as_str(), case["unprovable"].as_str(), result) {
+                (Some(journal), None, Ok(f)) if f.journal == journal.as_bytes() => {}
+                (Some(journal), None, Ok(f)) => failures.push(format!("{name}:\n  runtime   {journal}\n  reference {}", String::from_utf8_lossy(&f.journal))),
+                (Some(_), None, Err(e)) => failures.push(format!("{name}: reference failed: {e}")),
+                (None, Some(reason), Err(e)) => {
+                    let import = reason.rsplit(':').next().unwrap();
+                    if !e.contains(import) {
+                        failures.push(format!("{name}: expected a refusal naming {import}, got {e}"));
+                    }
                 }
-                _ => panic!("{name}: fixture needs journal or unprovable"),
+                (None, Some(_), Ok(_)) => failures.push(format!("{name}: reference proved an unprovable run")),
+                _ => failures.push(format!("{name}: fixture needs journal or unprovable")),
             }
         }
+        assert!(failures.is_empty(), "{} of {} cases differ:\n{}", failures.len(), cases.len(), failures.join("\n"));
     }
 }

@@ -614,7 +614,8 @@ class DemandVfs {
       for (const name of names) {
         const childSub = s.sub === '/' ? `/${name}` : `${s.sub}/${name}`
         if (this.mntDeleted.has(childSub) && !this.mntOverlay.has(childSub)) continue
-        const ce = this.#prollyGet(childSub)
+        // A listing shows each child's kind and inode: both are observations of the child.
+        const ce = this.#recordMntRead(childSub)
         if (ce !== null) byName.set(name, { kind: ce.kind, ino: ce.ino ?? 10 })
       }
     }
@@ -704,7 +705,8 @@ class DemandVfs {
     const cmds: { command: string; arguments: Record<string, JsonValue> }[] = []
     for (const p of [...this.mntDeleted].sort((a, b) => b.length - a.length || (a < b ? -1 : 1))) {
       if (this.mntOverlay.has(p)) continue
-      if (this.#prollyGet(p) === null) continue
+      // Whether the run deletes a committed path depends on the drive: record the lookup.
+      if (this.#recordMntRead(p) === null) continue
       cmds.push({ command: 'delete', arguments: { path: p } })
     }
     const entries = [...this.mntOverlay.entries()]
@@ -872,6 +874,22 @@ function resizeFd(entry: OpenFd, length: number, capacity = length): void {
   entry.data = next
 }
 
+/** Observes a run without changing it (process proofs record their witness this way). */
+export interface WasiProcV3Observer {
+  /** The read set the attempt observed, for every outcome (a rejection reports none of its own). */
+  readonly reads?: (reads: WasiProcV3Reads) => void
+  /** A program resolved for the run or a child (`resolveProgram(ref, bin)`). */
+  readonly program?: (program: { readonly ref: string; readonly bin: string; readonly wasmHash: string; readonly bytes: Uint8Array; readonly toolEnv: Readonly<Record<string, string>> }) => void
+}
+
+function observeReads(observer: WasiProcV3Observer | undefined, vfs: DemandVfs, shared: SharedProcState): void {
+  if (observer?.reads === undefined) return
+  const snap = vfs.snapshotReads()
+  const pure = Object.keys(snap.entries).length === 0 && Object.keys(snap.dirs).length === 0 && shared.logReads.length === 0 && shared.userReads.size === 0
+  observer.reads({ entries: snap.entries, dirs: snap.dirs, log: shared.logReads, pure,
+    ...(shared.userReads.size === 0 ? {} : { users: Object.fromEntries(shared.userReads) }) })
+}
+
 export interface ExecuteWasiProcV3Options {
   readonly cas: ContentAddressedStore
   readonly descriptor: WasiProcV3Descriptor
@@ -882,6 +900,7 @@ export interface ExecuteWasiProcV3Options {
   readonly jetRegistry?: JetRegistry
   readonly auditMode?: boolean
   readonly drvHash?: string
+  readonly observer?: WasiProcV3Observer
 }
 
 // Geometric growth avoids recopying the full prefix on each successive write(2).
@@ -1798,6 +1817,7 @@ export async function executeWasiProcV3(options: ExecuteWasiProcV3Options): Prom
       const cached = programs.get(key)
       if (cached !== undefined) return cached
       const exec = resolveExecutableWasm(cas, ref, partition, onMissing, bin)
+      options.observer?.program?.({ ref, bin: bin ?? '', wasmHash: exec.wasmHash, bytes: exec.bytes, toolEnv: exec.toolEnv ?? {} })
       const resolved = {
         mod: compileV3Module(
           exec.wasmHash, exec.bytes, descriptor.maxMemoryBytes, descriptor.exceptions === WASI_PROC_V3_EXCEPTIONS_V1,
@@ -1846,7 +1866,14 @@ export async function executeWasiProcV3(options: ExecuteWasiProcV3Options): Prom
         }
         try {
           const exec = resolveProgram(descriptor.program, args[0])
-          const res = runSingleWasmInstance(shared, exec.mod, { args, env: { ...exec.defaults, ...env }, cwd, stdin }, 0)
+          let res: ReturnType<typeof runSingleWasmInstance>
+          try {
+            res = runSingleWasmInstance(shared, exec.mod, { args, env: { ...exec.defaults, ...env }, cwd, stdin }, 0)
+          } catch (error) {
+            if (!(error instanceof MissingDependencyError) && !(error instanceof PendingProcQueryError)) observeReads(options.observer, vfs, shared)
+            throw error
+          }
+          const commands = vfs.stagedVfsCommands()
           const snap = vfs.snapshotReads()
           const pure = Object.keys(snap.entries).length === 0 && Object.keys(snap.dirs).length === 0 && shared.logReads.length === 0 && shared.userReads.size === 0
           const reads: WasiProcV3Reads = { entries: snap.entries, dirs: snap.dirs, log: shared.logReads, pure,
@@ -1860,10 +1887,11 @@ export async function executeWasiProcV3(options: ExecuteWasiProcV3Options): Prom
             stdout: decodeUtf8(res.stdout),
             stderr: decodeUtf8(res.stderr),
             ...(finalCwd !== undefined ? { cwd: finalCwd } : {}),
-            commands: vfs.stagedVfsCommands(),
+            commands,
             writes: shared.stagedWrites,
             usage: fuel.usage(),
           }
+          options.observer?.reads?.(reads)
           const result = { output: output as unknown as JsonValue, reads }
           // A candidate must never enter the shared cache before audit.
           if (instantiate === undefined && drvHash !== undefined && pure) storePureWasiProcV3Memo(drvHash, result)

@@ -1,43 +1,25 @@
 /**
- * Run a `proofs/wasi` request through the ordinary `wasi-proc-v3` runtime and print the
- * statement a process proof of that run must commit.
+ * Differential fixtures for `wasi-proc-v3` process proofs (`proofs/wasi`, docs/WASI_PROCESS_PROOFS.md).
  *
- *   node --import tsx tools/wasi-process-proof.ts run <request.json>
- *
- * The request format is the one `chronolog-wasi-prover` reads (see proofs/wasi/README.md).
+ *   node --import tsx tools/wasi-process-proof.ts fixtures          regenerate proofs/wasi/fixtures/cases.json
+ *   node --import tsx tools/wasi-process-proof.ts run <scenario.json> print the journal, output and witness
  */
-import { readFile } from 'node:fs/promises'
-import { dirname, resolve } from 'node:path'
+import { readFile, writeFile } from 'node:fs/promises'
+import { relative, resolve } from 'node:path'
 import process from 'node:process'
 import console from 'node:console'
-import { casRef, ContentAddressedStore, MemoryBytesStore, putBlobDag } from '@chronolog/records'
-import type { JsonValue } from '@chronolog/protocol'
-import { WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE, type WasiProcV3Descriptor } from '../packages/materializer/src/wasi-proc-v3.js'
-import { runWasiProcessForProof, wasiProcessSaltFromHex } from '../packages/materializer/src/wasi-process-proof.js'
+import { FIXTURES, generateCases, runScenario, type Case, type Scenario } from '../packages/materializer/src/wasi-process-proof-fixture.js'
 
-export async function runRequest(path: string) {
-  const request = JSON.parse(await readFile(path, 'utf8')) as Record<string, JsonValue>
-  const module = new Uint8Array(await readFile(resolve(dirname(path), request.module as string)))
-  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const { hash } = await putBlobDag(cas, module, 'public')
-  const descriptor: WasiProcV3Descriptor = {
-    format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program: casRef(hash),
-    maxMemoryBytes: Number(request.maxMemoryBytes), maxFuel: Number(request.maxFuel),
-  }
-  const inputs: Record<string, JsonValue> = {}
-  for (const key of ['args', 'env', 'cwd', 'stdinBase64', 'stdin', 'timeMs', 'intentId'] as const) {
-    if (request[key] !== undefined) inputs[key] = request[key]!
-  }
-  return runWasiProcessForProof({
-    cas, descriptor, inputs, context: {}, partition: 'public',
-    ...(typeof request.saltHex === 'string' ? { salt: wasiProcessSaltFromHex(request.saltHex) } : {}),
-  })
-}
-
-if (process.argv[2] === 'run' && process.argv[3] !== undefined) {
-  const run = await runRequest(process.argv[3])
-  console.log(JSON.stringify({ journal: run.journal, output: run.output }))
+if (process.argv[2] === 'fixtures') {
+  const path = resolve(FIXTURES, 'cases.json')
+  const cases = JSON.parse(await readFile(path, 'utf8')) as Case[]
+  const next = await generateCases(cases)
+  await writeFile(path, `${JSON.stringify(next, null, 1)}\n`)
+  console.log(`${next.length} cases written to ${relative(process.cwd(), path)}`)
+} else if (process.argv[2] === 'run' && process.argv[3] !== undefined) {
+  const run = await runScenario(JSON.parse(await readFile(process.argv[3], 'utf8')) as Scenario)
+  console.log(JSON.stringify({ journal: run.journal, output: run.output, input: run.input }))
 } else if (import.meta.url === `file://${process.argv[1]}`) {
-  console.error('usage: wasi-process-proof.ts run <request.json>')
+  console.error('usage: wasi-process-proof.ts fixtures | run <scenario.json>')
   process.exitCode = 2
 }

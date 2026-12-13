@@ -1,39 +1,45 @@
 //! The process statement: what a receipt proves about one `wasi-proc-v3` run.
 //!
-//! Journal (`chronolog-wasi-process-run/v1`), JSON with this exact field order:
+//! Journal (`chronolog-wasi-process-run/v2`), JSON with this exact field order:
 //!
 //! ```text
-//! {"format":"chronolog-wasi-process-run/v1","profile":"wasi-proc-v3","io":"stdio/v1",
+//! {"format":"chronolog-wasi-process-run/v2","profile":"wasi-proc-v3","io":"posix/v1",
 //!  "module":"cas:sha256-<blob DAG root of the executed .wasm>",
 //!  "metered":"<sha256 of the metered module>"|null,"maxMemoryBytes":N,
-//!  "preState":"<hex>","input":"<hex>","postState":"<hex>","outputs":"<hex>",
+//!  "preState":"<hex>","input":"<hex>","reads":"<hex>","postState":"<hex>","outputs":"<hex>",
 //!  "outcome":"exit"|"fuel_exhausted"|"stack_exhausted"|"trapped"|"module_rejected",
 //!  "exitCode":N|null,"fuel":{"limit":N,"used":N}}
 //! ```
 //!
-//! - `preState` = H(`chronolog-wasi-pre-state/v1`, salt || stableJson({args, cwd, env, fds,
-//!   intentId, maxFuel, maxMemoryBytes, timeMs})), with `env` the sorted `K=V` list the guest sees.
+//! - `preState` = H(`chronolog-wasi-pre-state/v2`, salt || stableJson({args, cwd, env, executables,
+//!   intentId, io, maxFuel, maxMemoryBytes, packageInodes, packages, queriesLog, timeMs, writes})):
+//!   the invocation, the descriptor's package map, every package program a child may run (its
+//!   module root and tool environment) and the topics the run may write.
 //! - `input` = H(`chronolog-wasi-input/v1`, salt || stdin).
-//! - `postState` = H(`chronolog-wasi-post-state/v1`, stableJson({commands, writes})): the durable
-//!   effects a replica would apply.
+//! - `reads` = H(`chronolog-wasi-reads/v1`, salt || stableJson(reads)): the read set the run
+//!   observed (`{entries, dirs, log, pure, users?}` as `executeWasiProcV3` records it), for every
+//!   outcome. A replica checks it against its own drive, log and accounts.
+//! - `postState` = H(`chronolog-wasi-post-state/v1`, stableJson({commands, writes})).
 //! - `outputs` = H(`chronolog-wasi-outputs/v1`, stableJson(output)) where `output` is exactly the
-//!   `executeWasiProcV3` output JSON (`{exitCode, stdout, stderr, commands, writes, usage}` or
-//!   `{rejected}`).
+//!   `executeWasiProcV3` output JSON (`{exitCode, stdout, stderr, cwd?, commands, writes, usage}`
+//!   or `{rejected}`).
 //!
-//! H is Chronolog's domain-separated SHA-256. The salt hides low-entropy private inputs; with a
-//! zero salt anyone holding the invocation can recompute both digests.
+//! H is Chronolog's domain-separated SHA-256.
 
-use crate::cas::{cas_ref, domain_hasher, hex};
-use crate::json::{obj, s, Value};
+use crate::cas::{blob_dag_hash, cas_ref, domain_hasher, hex};
+use crate::host::{Executable, UserAnswer};
+use crate::json::Json;
+use crate::vfs::{CasNode, DriveWitness, VfsEntry};
+use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 use sha2::Digest;
 
-pub const JOURNAL_FORMAT: &str = "chronolog-wasi-process-run/v1";
-pub const IO_PROFILE: &str = "stdio/v1";
+pub const JOURNAL_FORMAT: &str = "chronolog-wasi-process-run/v2";
+pub const IO_PROFILE: &str = "posix/v1";
 
-/// One process invocation, after the runtime's input normalization.
-#[derive(Clone, Debug, Default)]
+/// One process invocation, after the runtime's input normalization, with its witness.
+#[derive(Default)]
 pub struct Invocation {
     pub args: Vec<String>,
     /// The effective environment (`{ ...toolDefaults, ...inputs.env }`), any order.
@@ -45,39 +51,73 @@ pub struct Invocation {
     pub max_fuel: u64,
     pub max_memory_bytes: u64,
     pub salt: [u8; 32],
+    pub package_inodes: bool,
+    pub queries_log: bool,
+    pub packages: Vec<(String, String)>,
+    pub executables: Vec<Executable>,
+    pub writes: Vec<String>,
+    pub drive: DriveWitness,
+    /// Recorded answers by `canonicalJson([topic, query])`.
+    pub answers: Vec<(String, Json)>,
+    pub users: Vec<(String, UserAnswer)>,
+}
+
+fn str_list(items: &[String]) -> Json {
+    Json::Array(items.iter().map(|s| Json::Str(s.clone())).collect())
+}
+
+fn obj(entries: Vec<(&str, Json)>) -> Json {
+    Json::Object(entries.into_iter().map(|(k, v)| (String::from(k), v)).collect())
 }
 
 impl Invocation {
-    /// `Object.entries({ PWD: cwd, ...env }).sort().map(([k, v]) => `${k}=${v}`)`.
     pub fn env_list(&self) -> Vec<String> {
-        let mut entries: Vec<(String, String)> = Vec::with_capacity(self.env.len() + 1);
-        entries.push((String::from("PWD"), self.cwd.clone()));
-        for (k, v) in &self.env {
-            if let Some(e) = entries.iter_mut().find(|(ek, _)| ek == k) {
-                e.1 = v.clone();
-            } else {
-                entries.push((k.clone(), v.clone()));
-            }
-        }
-        entries.sort_by(|a, b| crate::json::js_cmp(&a.0, &b.0));
-        entries.into_iter().map(|(k, v)| alloc::format!("{k}={v}")).collect()
+        crate::host::env_list(&self.cwd, &self.env)
+    }
+
+    pub fn pre_state_doc(&self) -> String {
+        let mut executables: Vec<&Executable> = self.executables.iter().collect();
+        executables.sort_by(|a, b| crate::json::js_cmp(&a.package, &b.package).then_with(|| crate::json::js_cmp(&a.bin, &b.bin)));
+        let mut writes = self.writes.clone();
+        writes.sort_by(|a, b| crate::json::js_cmp(a, b));
+        writes.dedup();
+        obj(alloc::vec![
+            ("args", str_list(&self.args)),
+            ("cwd", Json::Str(self.cwd.clone())),
+            ("env", str_list(&self.env_list())),
+            (
+                "executables",
+                Json::Array(
+                    executables
+                        .iter()
+                        .map(|e| {
+                            obj(alloc::vec![
+                                ("bin", Json::Str(e.bin.clone())),
+                                ("env", Json::Object(e.env.iter().map(|(k, v)| (k.clone(), Json::Str(v.clone()))).collect())),
+                                ("module", Json::Str(cas_ref(&blob_dag_hash(&e.module)))),
+                                ("package", Json::Str(e.package.clone())),
+                            ])
+                        })
+                        .collect(),
+                ),
+            ),
+            ("intentId", Json::Str(self.intent_id.clone())),
+            ("io", Json::Str(String::from(IO_PROFILE))),
+            ("maxFuel", Json::Int(self.max_fuel as i64)),
+            ("maxMemoryBytes", Json::Int(self.max_memory_bytes as i64)),
+            ("packageInodes", Json::Bool(self.package_inodes)),
+            ("packages", Json::Object(self.packages.iter().map(|(k, v)| (k.clone(), Json::Str(v.clone()))).collect())),
+            ("queriesLog", Json::Bool(self.queries_log)),
+            ("timeMs", Json::Int(self.time_ms)),
+            ("writes", str_list(&writes)),
+        ])
+        .canonical_string()
     }
 
     pub fn pre_state_digest(&self) -> [u8; 32] {
-        let doc = obj(alloc::vec![
-            ("args", Value::Array(self.args.iter().map(|a| s(a)).collect())),
-            ("cwd", s(&self.cwd)),
-            ("env", Value::Array(self.env_list().iter().map(|e| s(e)).collect())),
-            ("fds", s(IO_PROFILE)),
-            ("intentId", s(&self.intent_id)),
-            ("maxFuel", Value::UInt(self.max_fuel)),
-            ("maxMemoryBytes", Value::UInt(self.max_memory_bytes)),
-            ("timeMs", Value::Int(self.time_ms)),
-        ])
-        .to_string();
-        let mut h = domain_hasher("chronolog-wasi-pre-state/v1");
+        let mut h = domain_hasher("chronolog-wasi-pre-state/v2");
         h.update(self.salt);
-        h.update(doc.as_bytes());
+        h.update(self.pre_state_doc().as_bytes());
         h.finalize().into()
     }
 
@@ -88,53 +128,166 @@ impl Invocation {
         h.finalize().into()
     }
 
-    /// Wire encoding of the private guest input: `CWPI1`, then length-prefixed fields.
+    /// Wire encoding of the private guest input: `CWPI2`, then length-prefixed fields.
     pub fn encode(&self, module: &[u8]) -> Vec<u8> {
-        let mut w = Vec::with_capacity(64 + module.len() + self.stdin.len());
-        w.extend_from_slice(b"CWPI1");
-        put_bytes(&mut w, module);
-        put_u32(&mut w, self.args.len() as u32);
-        for a in &self.args {
-            put_bytes(&mut w, a.as_bytes());
+        let mut w = Wire(Vec::with_capacity(256 + module.len() + self.stdin.len()));
+        w.raw(b"CWPI2");
+        w.bytes(module);
+        w.strs(&self.args);
+        w.pairs(&self.env);
+        w.str(&self.cwd);
+        w.bytes(&self.stdin);
+        w.raw(&self.time_ms.to_le_bytes());
+        w.str(&self.intent_id);
+        w.raw(&self.max_fuel.to_le_bytes());
+        w.raw(&self.max_memory_bytes.to_le_bytes());
+        w.raw(&self.salt);
+        w.raw(&[u8::from(self.package_inodes), u8::from(self.queries_log)]);
+        w.pairs(&self.packages);
+        w.u32(self.executables.len() as u32);
+        for e in &self.executables {
+            w.str(&e.package);
+            w.str(&e.bin);
+            w.bytes(&e.module);
+            w.pairs(&e.env);
         }
-        put_u32(&mut w, self.env.len() as u32);
-        for (k, v) in &self.env {
-            put_bytes(&mut w, k.as_bytes());
-            put_bytes(&mut w, v.as_bytes());
+        w.strs(&self.writes);
+        w.raw(&[u8::from(self.drive.mounted)]);
+        w.u32(self.drive.entries.len() as u32);
+        for (path, entry) in &self.drive.entries {
+            w.str(path);
+            match entry {
+                None => w.raw(&[0]),
+                Some(e) => {
+                    w.raw(&[1]);
+                    w.str(&e.kind);
+                    for n in [e.ino, e.version, e.mode, e.size] {
+                        w.opt_int(n);
+                    }
+                    w.opt_str(&e.page_root);
+                    w.opt_int(e.page_size);
+                    w.opt_str(&e.target);
+                    w.opt_int(e.updated_at_ms);
+                }
+            }
         }
-        put_bytes(&mut w, self.cwd.as_bytes());
-        put_bytes(&mut w, &self.stdin);
-        w.extend_from_slice(&self.time_ms.to_le_bytes());
-        put_bytes(&mut w, self.intent_id.as_bytes());
-        w.extend_from_slice(&self.max_fuel.to_le_bytes());
-        w.extend_from_slice(&self.max_memory_bytes.to_le_bytes());
-        w.extend_from_slice(&self.salt);
-        w
+        w.u32(self.drive.dirs.len() as u32);
+        for (dir, names) in &self.drive.dirs {
+            w.str(dir);
+            w.strs(names);
+        }
+        w.u32(self.drive.nodes.len() as u32);
+        for node in self.drive.nodes.values() {
+            w.bytes(&node.bytes);
+            w.u32(node.links.len() as u32);
+            for l in &node.links {
+                w.raw(l);
+            }
+        }
+        w.u32(self.answers.len() as u32);
+        for (key, answer) in &self.answers {
+            w.str(key);
+            w.str(&answer.stringify_string());
+        }
+        w.u32(self.users.len() as u32);
+        for (key, answer) in &self.users {
+            w.str(key);
+            let list: Vec<(String, i64)> = match answer {
+                UserAnswer::None => {
+                    w.raw(&[0]);
+                    Vec::new()
+                }
+                UserAnswer::One(u, id) => {
+                    w.raw(&[1]);
+                    alloc::vec![(u.clone(), *id)]
+                }
+                UserAnswer::All(l) => {
+                    w.raw(&[2]);
+                    l.clone()
+                }
+            };
+            w.u32(list.len() as u32);
+            for (u, id) in list {
+                w.str(&u);
+                w.raw(&id.to_le_bytes());
+            }
+        }
+        w.0
     }
 
-    /// Decode [`Invocation::encode`]; returns the invocation and the module bytes.
+    /// Decode [`Invocation::encode`]; returns the invocation and the root module bytes.
     pub fn decode(bytes: &[u8]) -> Option<(Invocation, Vec<u8>)> {
         let mut r = WireReader { b: bytes, p: 0 };
-        if r.take(5)? != b"CWPI1" {
+        if r.take(5)? != b"CWPI2" {
             return None;
         }
         let module = r.bytes()?.to_vec();
-        let mut inv = Invocation::default();
-        for _ in 0..r.u32()? {
-            inv.args.push(r.string()?);
-        }
-        for _ in 0..r.u32()? {
-            let k = r.string()?;
-            let v = r.string()?;
-            inv.env.push((k, v));
-        }
-        inv.cwd = r.string()?;
-        inv.stdin = r.bytes()?.to_vec();
-        inv.time_ms = i64::from_le_bytes(r.take(8)?.try_into().ok()?);
+        let mut inv = Invocation { args: r.strs()?, env: r.pairs()?, cwd: r.string()?, stdin: r.bytes()?.to_vec(), ..Default::default() };
+        inv.time_ms = r.i64()?;
         inv.intent_id = r.string()?;
-        inv.max_fuel = u64::from_le_bytes(r.take(8)?.try_into().ok()?);
-        inv.max_memory_bytes = u64::from_le_bytes(r.take(8)?.try_into().ok()?);
+        inv.max_fuel = r.i64()? as u64;
+        inv.max_memory_bytes = r.i64()? as u64;
         inv.salt = r.take(32)?.try_into().ok()?;
+        inv.package_inodes = r.flag()?;
+        inv.queries_log = r.flag()?;
+        inv.packages = r.pairs()?;
+        for _ in 0..r.u32()? {
+            inv.executables.push(Executable { package: r.string()?, bin: r.string()?, module: r.bytes()?.to_vec(), env: r.pairs()? });
+        }
+        inv.writes = r.strs()?;
+        inv.drive.mounted = r.flag()?;
+        for _ in 0..r.u32()? {
+            let path = r.string()?;
+            let entry = if r.flag()? {
+                Some(VfsEntry {
+                    kind: r.string()?,
+                    ino: r.opt_int()?,
+                    version: r.opt_int()?,
+                    mode: r.opt_int()?,
+                    size: r.opt_int()?,
+                    page_root: r.opt_str()?,
+                    page_size: r.opt_int()?,
+                    target: r.opt_str()?,
+                    updated_at_ms: r.opt_int()?,
+                })
+            } else {
+                None
+            };
+            inv.drive.entries.insert(path, entry);
+        }
+        for _ in 0..r.u32()? {
+            let dir = r.string()?;
+            inv.drive.dirs.insert(dir, r.strs()?);
+        }
+        for _ in 0..r.u32()? {
+            let bytes = r.bytes()?.to_vec();
+            let mut links = Vec::new();
+            for _ in 0..r.u32()? {
+                links.push(r.take(32)?.try_into().ok()?);
+            }
+            let hash = crate::cas::cas_node_hash(&bytes, &links);
+            inv.drive.nodes.insert(hash, CasNode { bytes, links });
+        }
+        for _ in 0..r.u32()? {
+            let key = r.string()?;
+            let answer = crate::json::parse(&r.string()?).ok()?;
+            inv.answers.push((key, answer));
+        }
+        for _ in 0..r.u32()? {
+            let key = r.string()?;
+            let kind = r.take(1)?[0];
+            let mut list = Vec::new();
+            for _ in 0..r.u32()? {
+                list.push((r.string()?, r.i64()?));
+            }
+            let answer = match (kind, list.len()) {
+                (0, 0) => UserAnswer::None,
+                (1, 1) => UserAnswer::One(list[0].0.clone(), list[0].1),
+                (2, _) => UserAnswer::All(list),
+                _ => return None,
+            };
+            inv.users.push((key, answer));
+        }
         if r.p != bytes.len() || inv.max_fuel == 0 || inv.max_fuel > (1 << 53) - 1 {
             return None;
         }
@@ -142,12 +295,52 @@ impl Invocation {
     }
 }
 
-fn put_u32(w: &mut Vec<u8>, n: u32) {
-    w.extend_from_slice(&n.to_le_bytes());
-}
-fn put_bytes(w: &mut Vec<u8>, b: &[u8]) {
-    put_u32(w, b.len() as u32);
-    w.extend_from_slice(b);
+struct Wire(Vec<u8>);
+impl Wire {
+    fn raw(&mut self, b: &[u8]) {
+        self.0.extend_from_slice(b);
+    }
+    fn u32(&mut self, n: u32) {
+        self.raw(&n.to_le_bytes());
+    }
+    fn bytes(&mut self, b: &[u8]) {
+        self.u32(b.len() as u32);
+        self.raw(b);
+    }
+    fn str(&mut self, s: &str) {
+        self.bytes(s.as_bytes());
+    }
+    fn strs(&mut self, items: &[String]) {
+        self.u32(items.len() as u32);
+        for s in items {
+            self.str(s);
+        }
+    }
+    fn pairs(&mut self, items: &[(String, String)]) {
+        self.u32(items.len() as u32);
+        for (k, v) in items {
+            self.str(k);
+            self.str(v);
+        }
+    }
+    fn opt_int(&mut self, n: Option<i64>) {
+        match n {
+            None => self.raw(&[0]),
+            Some(n) => {
+                self.raw(&[1]);
+                self.raw(&n.to_le_bytes());
+            }
+        }
+    }
+    fn opt_str(&mut self, s: &Option<String>) {
+        match s {
+            None => self.raw(&[0]),
+            Some(s) => {
+                self.raw(&[1]);
+                self.str(s);
+            }
+        }
+    }
 }
 
 struct WireReader<'a> {
@@ -163,12 +356,34 @@ impl<'a> WireReader<'a> {
     fn u32(&mut self) -> Option<u32> {
         Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
     }
+    fn i64(&mut self) -> Option<i64> {
+        Some(i64::from_le_bytes(self.take(8)?.try_into().ok()?))
+    }
+    fn flag(&mut self) -> Option<bool> {
+        match self.take(1)?[0] {
+            0 => Some(false),
+            1 => Some(true),
+            _ => None,
+        }
+    }
     fn bytes(&mut self) -> Option<&'a [u8]> {
         let n = self.u32()? as usize;
         self.take(n)
     }
     fn string(&mut self) -> Option<String> {
         String::from_utf8(self.bytes()?.to_vec()).ok()
+    }
+    fn strs(&mut self) -> Option<Vec<String>> {
+        (0..self.u32()?).map(|_| self.string()).collect()
+    }
+    fn pairs(&mut self) -> Option<Vec<(String, String)>> {
+        (0..self.u32()?).map(|_| Some((self.string()?, self.string()?))).collect()
+    }
+    fn opt_int(&mut self) -> Option<Option<i64>> {
+        Some(if self.flag()? { Some(self.i64()?) } else { None })
+    }
+    fn opt_str(&mut self) -> Option<Option<String>> {
+        Some(if self.flag()? { Some(self.string()?) } else { None })
     }
 }
 
@@ -203,56 +418,103 @@ pub struct ModuleIdentity {
     pub metered: Option<[u8; 32]>,
 }
 
-pub struct RunResult<'a> {
+/// Everything the run produced, in runtime terms.
+pub struct RunResult {
     pub outcome: Outcome,
-    pub stdout: &'a str,
-    pub stderr: &'a str,
+    pub stdout: String,
+    pub stderr: String,
+    pub cwd: Option<String>,
+    pub commands: Vec<Json>,
+    pub writes: Vec<(String, Vec<Json>)>,
     pub wasm_ops: u64,
     pub fuel_used: u64,
+    /// The observed read set (`{entries, dirs, log, pure, users?}`).
+    pub reads: Json,
 }
 
-fn usage(wasm_ops: u64) -> Value {
-    obj(alloc::vec![
-        ("wasmOps", Value::UInt(wasm_ops)),
-        ("jsTicks", Value::UInt(0)),
-        ("sqlSteps", Value::UInt(0)),
-        ("pageReads", Value::UInt(0)),
-        ("pageWrites", Value::UInt(0)),
-        ("casBytes", Value::UInt(0)),
-        ("bytesHashed", Value::UInt(0)),
-        ("sigVerifies", Value::UInt(0)),
-    ])
+fn usage(wasm_ops: u64) -> Json {
+    let mut fields = alloc::vec![("wasmOps", Json::Int(wasm_ops as i64))];
+    for k in ["jsTicks", "sqlSteps", "pageReads", "pageWrites", "casBytes", "bytesHashed", "sigVerifies"] {
+        fields.push((k, Json::Int(0)));
+    }
+    obj(fields)
 }
 
-/// The runtime's output JSON for this run.
+fn writes_json(writes: &[(String, Vec<Json>)]) -> Json {
+    Json::Object(writes.iter().map(|(t, l)| (t.clone(), Json::Array(l.clone()))).collect())
+}
+
+/// The runtime's output JSON for this run (stable form).
 pub fn output_json(r: &RunResult) -> String {
     match &r.outcome {
-        Outcome::Exit(code) => obj(alloc::vec![
-            ("exitCode", Value::Int(i64::from(*code))),
-            ("stdout", s(r.stdout)),
-            ("stderr", s(r.stderr)),
-            ("commands", Value::Array(Vec::new())),
-            ("writes", Value::Object(Vec::new())),
-            ("usage", usage(r.wasm_ops)),
-        ])
-        .to_string(),
-        other => obj(alloc::vec![("rejected", Value::Str(alloc::format!("wasi:{}", other.name())))]).to_string(),
+        Outcome::Exit(code) => {
+            let mut fields = alloc::vec![
+                ("exitCode", Json::Int(i64::from(*code))),
+                ("stdout", Json::Str(r.stdout.clone())),
+                ("stderr", Json::Str(r.stderr.clone())),
+            ];
+            if let Some(cwd) = &r.cwd {
+                fields.push(("cwd", Json::Str(cwd.clone())));
+            }
+            fields.push(("commands", Json::Array(r.commands.clone())));
+            fields.push(("writes", writes_json(&r.writes)));
+            fields.push(("usage", usage(r.wasm_ops)));
+            obj(fields).canonical_string()
+        }
+        other => obj(alloc::vec![("rejected", Json::Str(alloc::format!("wasi:{}", other.name())))]).canonical_string(),
     }
 }
 
-pub fn post_state_json() -> String {
-    obj(alloc::vec![("commands", Value::Array(Vec::new())), ("writes", Value::Object(Vec::new()))]).to_string()
+pub fn post_state_json(r: &RunResult) -> String {
+    let (commands, writes) = match r.outcome {
+        Outcome::Exit(_) => (Json::Array(r.commands.clone()), writes_json(&r.writes)),
+        _ => (Json::Array(Vec::new()), Json::Object(Vec::new())),
+    };
+    obj(alloc::vec![("commands", commands), ("writes", writes)]).canonical_string()
 }
 
-fn digest(domain: &str, text: &str) -> [u8; 32] {
+/// The observed read set as `executeWasiProcV3` shapes it.
+pub fn reads_json(entries: &BTreeMap<String, Option<String>>, dirs: &BTreeMap<String, String>, log: &[Json], users: &BTreeMap<String, String>) -> Json {
+    let pure = entries.is_empty() && dirs.is_empty() && log.is_empty() && users.is_empty();
+    let mut fields = alloc::vec![
+        ("entries", Json::Object(entries.iter().map(|(k, v)| (k.clone(), v.clone().map(Json::Str).unwrap_or(Json::Null))).collect())),
+        ("dirs", Json::Object(dirs.iter().map(|(k, v)| (k.clone(), Json::Str(v.clone()))).collect())),
+        ("log", Json::Array(log.to_vec())),
+        ("pure", Json::Bool(pure)),
+    ];
+    if !users.is_empty() {
+        fields.push(("users", Json::Object(users.iter().map(|(k, v)| (k.clone(), Json::Str(v.clone()))).collect())));
+    }
+    obj(fields)
+}
+
+fn digest(domain: &str, salt: Option<&[u8; 32]>, text: &str) -> [u8; 32] {
     let mut h = domain_hasher(domain);
+    if let Some(s) = salt {
+        h.update(s);
+    }
     h.update(text.as_bytes());
     h.finalize().into()
 }
 
+/// The invocation's part of the statement, computed before the witness moves into the run.
+pub struct Header {
+    pub pre_state: [u8; 32],
+    pub input: [u8; 32],
+    pub salt: [u8; 32],
+    pub max_fuel: u64,
+    pub max_memory_bytes: u64,
+}
+
+impl Invocation {
+    pub fn header(&self) -> Header {
+        Header { pre_state: self.pre_state_digest(), input: self.input_digest(), salt: self.salt, max_fuel: self.max_fuel, max_memory_bytes: self.max_memory_bytes }
+    }
+}
+
 /// Build the journal bytes. Both guests and the TypeScript statement builder must agree on them.
-pub fn journal(inv: &Invocation, id: &ModuleIdentity, r: &RunResult) -> Vec<u8> {
-    let mut j = String::with_capacity(640);
+pub fn journal(inv: &Header, id: &ModuleIdentity, r: &RunResult) -> Vec<u8> {
+    let mut j = String::with_capacity(720);
     j.push_str("{\"format\":\"");
     j.push_str(JOURNAL_FORMAT);
     j.push_str("\",\"profile\":\"wasi-proc-v3\",\"io\":\"");
@@ -270,10 +532,11 @@ pub fn journal(inv: &Invocation, id: &ModuleIdentity, r: &RunResult) -> Vec<u8> 
     }
     j.push_str(&alloc::format!(",\"maxMemoryBytes\":{}", inv.max_memory_bytes));
     for (key, value) in [
-        ("preState", inv.pre_state_digest()),
-        ("input", inv.input_digest()),
-        ("postState", digest("chronolog-wasi-post-state/v1", &post_state_json())),
-        ("outputs", digest("chronolog-wasi-outputs/v1", &output_json(r))),
+        ("preState", inv.pre_state),
+        ("input", inv.input),
+        ("reads", digest("chronolog-wasi-reads/v1", Some(&inv.salt), &r.reads.canonical_string())),
+        ("postState", digest("chronolog-wasi-post-state/v1", None, &post_state_json(r))),
+        ("outputs", digest("chronolog-wasi-outputs/v1", None, &output_json(r))),
     ] {
         j.push_str(&alloc::format!(",\"{key}\":\"{}\"", hex(&value)));
     }

@@ -2,7 +2,12 @@ import { bytesToHex, sha256Sync } from '@chronolog/canonical'
 import { DEFAULT_RUNTIME_MANIFEST } from '@chronolog/protocol'
 import { HostFaultError, UnsupportedReducerRuntimeError } from './sandbox-errors.js'
 import { FuelMeter, FuelExhaustedError, hostBytesFuel, instrumentWasmModule, WASM_DEPTH_GLOBAL_EXPORT, WASM_FUEL_GLOBAL_EXPORT, WASM_GROW_REFUSED_GLOBAL_EXPORT, WASM_INSTRUCTIONS_PER_FUEL, WASM_MAX_CALL_DEPTH, WasmStackExhaustedError } from './wasm-sandbox.js'
-export interface ReceiptProof { readonly receipt: Uint8Array; readonly journal: Uint8Array }
+export interface ReceiptProof {
+  readonly receipt: Uint8Array
+  readonly journal: Uint8Array
+  /** An explicit image (32 bytes, RISC Zero digest order) for verifiers that export `chronolog_zk_verify_image`. */
+  readonly image?: Uint8Array
+}
 export interface ReceiptLimits { readonly fuel?: FuelMeter; readonly maxMemoryBytes?: number }
 export interface ReceiptVerifierProfile {
   readonly verifierSha256: string
@@ -16,6 +21,7 @@ interface VerifierExports extends WebAssembly.Exports {
   readonly chronolog_zk_alloc: (size: number) => number
   readonly chronolog_zk_free: (ptr: number, size: number) => void
   readonly chronolog_zk_verify: (receipt: number, receiptLength: number, journal: number, journalLength: number) => number
+  readonly chronolog_zk_verify_image?: (receipt: number, receiptLength: number, journal: number, journalLength: number, image: number) => number
 }
 
 /** Internal receipt verifier; callers must additionally bind source/program/coverage and every batch. */
@@ -66,7 +72,16 @@ export async function createPinnedReceiptVerifier(wasm: Uint8Array | undefined, 
         if (receipt === 0 || journal === 0) throw new Error(`${profile.errorPrefix}_ALLOCATION_FAILED`)
         new Uint8Array(exports.memory.buffer, receipt, proof.receipt.length).set(proof.receipt)
         new Uint8Array(exports.memory.buffer, journal, proof.journal.length).set(proof.journal)
-        if (exports.chronolog_zk_verify(receipt, proof.receipt.length, journal, proof.journal.length) !== 1) throw new Error(`${profile.errorPrefix}_INVALID`)
+        let verdict: number
+        if (input.image === undefined) verdict = exports.chronolog_zk_verify(receipt, proof.receipt.length, journal, proof.journal.length)
+        else {
+          if (!(input.image instanceof Uint8Array) || input.image.length !== 32 || typeof exports.chronolog_zk_verify_image !== 'function') throw new Error(`${profile.errorPrefix}_IMAGE_INVALID`)
+          const image = exports.chronolog_zk_alloc(32)
+          if (image === 0) throw new Error(`${profile.errorPrefix}_ALLOCATION_FAILED`)
+          new Uint8Array(exports.memory.buffer, image, 32).set(input.image)
+          verdict = exports.chronolog_zk_verify_image(receipt, proof.receipt.length, journal, proof.journal.length, image)
+        }
+        if (verdict !== 1) throw new Error(`${profile.errorPrefix}_INVALID`)
       } catch (error) { failure = error }
       {
         // The entire fresh instance is discarded, including allocations after a trap.

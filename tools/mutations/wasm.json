@@ -69,14 +69,38 @@
     "find": "      : invocation.maxFuel - Number(captured.fuel!.value as bigint)",
     "replace": "      : invocation.maxFuel - Number(captured.fuel!.value as bigint) + 1",
     "suite": "packages/materializer/src/wasi-process-proof.test.ts",
-    "test": "charges the exact fuel the runtime meter consumed"
+    "test": "charges the exact fuel the runtime meter consumed, across query restarts"
+  },
+  {
+    "id": "wasm-process-proof-first-attempt-meter",
+    "source": "packages/materializer/src/wasi-process-proof.ts",
+    "find": "        const root = captured.active === 0",
+    "replace": "        const root = captured.fuel === undefined",
+    "suite": "packages/materializer/src/wasi-process-proof.test.ts",
+    "test": "charges the exact fuel the runtime meter consumed, across query restarts"
   },
   {
     "id": "wasm-process-proof-unguarded-import",
     "source": "packages/materializer/src/wasi-process-proof.ts",
-    "find": "        if (!allowed) violations.push(`${module}.${field}`)",
+    "find": "        if (refused) watch.violations.push(`${module}.${field}`)",
     "replace": "        // Missing provable-profile check.",
     "suite": "packages/materializer/src/wasi-process-proof.test.ts",
-    "test": "commits the reference journal for unsupported"
+    "test": "commits the reference journal and witness for unsupported"
+  },
+  {
+    "id": "wasm-vfs-readdir-children-unrecorded",
+    "source": "packages/materializer/src/wasi-proc-v3.ts",
+    "find": "        const ce = this.#recordMntRead(childSub)",
+    "replace": "        const ce = this.#prollyGet(childSub)",
+    "suite": "packages/materializer/src/wasi-process-proof.test.ts",
+    "test": "commits drive metadata, listings and delete lookups in the read set"
+  },
+  {
+    "id": "wasm-vfs-digest-ignores-mtime",
+    "source": "packages/materializer/src/wasi-proc-v3-vfs.ts",
+    "find": "    updatedAtMs: e.updatedAtMs ?? 0,",
+    "replace": "",
+    "suite": "packages/materializer/src/wasi-process-proof.test.ts",
+    "test": "commits drive metadata, listings and delete lookups in the read set"
   }
 ]

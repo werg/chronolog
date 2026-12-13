@@ -1,0 +1,18 @@
+[package]
+name = "chronolog-wasi-fixture-tool"
+version = "0.1.0"
+edition = "2021"
+description = "Differential fixture: drive, pipes, children and recorded reads under the posix/v1 profile"
+
+[workspace]
+
+[[bin]]
+name = "tool"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

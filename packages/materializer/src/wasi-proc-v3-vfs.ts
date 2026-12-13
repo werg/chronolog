@@ -28,16 +28,22 @@ export function digestStr(s: string): string {
   return bytesToHex(sha256Sync(utf8(s)))
 }
 
+/**
+ * The digest a read set records for a committed entry: every field a guest can observe through
+ * `stat` (kind, inode, mode, size, target, modification time), with the defaults `stat` uses, and
+ * the page root that binds the content.
+ */
 export function vfsEntryDigest(e: VfsEntry | null): string | null {
   if (e === null) return null
   return digestStr(canonicalJson({
     kind: e.kind,
-    ino: e.ino ?? 0,
+    ino: e.ino ?? 10,
     version: e.version ?? 1,
     mode: e.mode ?? (e.kind === 'dir' ? 0o755 : 0o644),
     size: e.size ?? 0,
     pageRoot: e.pageRoot ?? null,
     target: e.target ?? null,
+    updatedAtMs: e.updatedAtMs ?? 0,
   }))
 }
 
