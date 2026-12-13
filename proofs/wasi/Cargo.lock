@@ -580,6 +580,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "chronolog-wasi-verifier"
+version = "0.1.0"
+dependencies = [
+ "bincode",
+ "risc0-zkvm",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
 name = "cobs"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

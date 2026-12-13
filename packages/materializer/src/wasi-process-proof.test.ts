@@ -5,7 +5,7 @@ import { describe, expect, it } from 'vitest'
 import type { JsonValue } from '@chronolog/protocol'
 import { casRef, ContentAddressedStore, MemoryBytesStore, putBlobDag } from '@chronolog/records'
 import { WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from './wasi-proc-v3.js'
-import { parseWasiProcessJournal, runWasiProcessForProof, wasiProcessSaltFromHex } from './wasi-process-proof.js'
+import { parseWasiProcessJournal, runWasiProcessForProof, stableJson, verifyWasiProcessProof, wasiProcessSaltFromHex, WASI_PROCESS_PROOF_FORMAT } from './wasi-process-proof.js'
 
 /**
  * Differential fixtures shared with `proofs/wasi` (the reference engine's
@@ -18,7 +18,7 @@ const cases = JSON.parse(readFileSync(resolve(fixtures, 'cases.json'), 'utf8')) 
 
 async function run(request: Record<string, JsonValue>) {
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const { hash } = await putBlobDag(cas, new Uint8Array(readFileSync(resolve(fixtures, String(request.module)))), 'public')
+  const { hash } = await putBlobDag(cas, new Uint8Array(readFileSync(resolve(fixtures, request.module as string))), 'public')
   const inputs: Record<string, JsonValue> = {}
   for (const key of ['args', 'env', 'cwd', 'stdin', 'stdinBase64', 'timeMs', 'intentId'] as const) {
     if (request[key] !== undefined) inputs[key] = request[key]!
@@ -70,4 +70,23 @@ describe('wasi-proc-v3 process proof statements', () => {
     expect(() => parseWasiProcessJournal(journal.replace('"exitCode":0', '"exitCode":null'))).toThrow('WASI_PROCESS_JOURNAL_INVALID')
     expect(() => parseWasiProcessJournal(journal.replace(/"used":\d+/u, '"used":1.5'))).toThrow('WASI_PROCESS_JOURNAL_INVALID')
   })
+
+  it('binds a certificate to the receipt check, the disclosed output and the expected invocation', async () => {
+    const count = cases.find(c => c.name === 'filter-count')!
+    const run1 = await run(count.request)
+    const outputJson = stableJson(run1.output)
+    const checked: string[] = []
+    const verifyReference = (input: { readonly journal: Uint8Array }) => { checked.push(new TextDecoder().decode(input.journal)) }
+    const proof = {
+      format: WASI_PROCESS_PROOF_FORMAT, journal: run1.journal, outputJson,
+      proof: { profile: 'risc0-wasi/v1', engine: 'reference', image: '00'.repeat(32), receipt: 'AQAAAA==' },
+    } as const
+    const statement = verifyWasiProcessProof(proof, { verifyReference, expect: { module: run1.statement.module, invocation: run1.invocation } })
+    expect(statement).toEqual(run1.statement)
+    expect(checked).toEqual([run1.journal])
+    expect(() => verifyWasiProcessProof({ ...proof, outputJson: outputJson.replace('\\"words\\":6', '\\"words\\":7') }, { verifyReference })).toThrow('WASI_PROCESS_OUTPUT_MISMATCH')
+    expect(() => verifyWasiProcessProof(proof, { verifyReference, expect: { invocation: { ...run1.invocation, args: ['chronolog-filter', '--upper'] } } })).toThrow('WASI_PROCESS_INVOCATION_MISMATCH')
+    expect(() => verifyWasiProcessProof(proof, { verifyReference: () => { throw new Error('SEQUENCE_PROOF_INVALID') } })).toThrow('SEQUENCE_PROOF_INVALID')
+    expect(() => verifyWasiProcessProof({ ...proof, proof: { ...proof.proof, engine: 'jet' } }, { verifyReference })).toThrow('WASI_PROCESS_JET_UNTRUSTED')
+  }, 60_000)
 })

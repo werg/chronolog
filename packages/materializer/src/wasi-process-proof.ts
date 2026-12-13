@@ -232,7 +232,7 @@ export function parseWasiProcessJournal(bytes: Uint8Array | string): WasiProcess
     typeof raw.module === 'string' && /^cas:sha256-[0-9a-f]{64}$/u.test(raw.module) &&
     (raw.metered === null || (typeof raw.metered === 'string' && HEX64.test(raw.metered))) &&
     Number.isSafeInteger(raw.maxMemoryBytes) &&
-    ['preState', 'input', 'postState', 'outputs'].every(k => typeof raw[k] === 'string' && HEX64.test(raw[k] as string)) &&
+    ['preState', 'input', 'postState', 'outputs'].every(k => typeof raw[k] === 'string' && HEX64.test(raw[k])) &&
     ['exit', 'fuel_exhausted', 'stack_exhausted', 'trapped', 'module_rejected'].includes(raw.outcome as string) &&
     (raw.outcome === 'exit' ? Number.isSafeInteger(raw.exitCode) : raw.exitCode === null) &&
     isRecord(fuel) && Number.isSafeInteger(fuel.limit) && Number.isSafeInteger(fuel.used)

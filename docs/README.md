@@ -35,6 +35,7 @@
 These describe intended changes. Parts may not be implemented yet; each document states its own status.
 
 - [Verified sharing: one protocol, several verification costs](VERIFIED_SHARING.md) (in progress): a breaking redesign of cross-log sharing in which every shared result is checked against the exact signed operations it came from, by replay or by proof.
+- [WASI process proofs](WASI_PROCESS_PROOFS.md) (in progress): RISC Zero receipts that one `wasi-proc-v3` command run produced its output, with a reference interpreter guest and an ahead-of-time translated jet.
 - [Sequence-based private proofs](SEQUENCE_PROOFS.md) (in progress): proofs that a result was computed correctly from an exact set of signed operations, checked without replaying them.
 - [Partition consensus](PARTITION_CONSENSUS.md) (proposal): closing the history of some topics while others keep accepting offline edits.
 

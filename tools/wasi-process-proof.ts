@@ -17,7 +17,7 @@ import { runWasiProcessForProof, wasiProcessSaltFromHex } from '../packages/mate
 
 export async function runRequest(path: string) {
   const request = JSON.parse(await readFile(path, 'utf8')) as Record<string, JsonValue>
-  const module = new Uint8Array(await readFile(resolve(dirname(path), String(request.module))))
+  const module = new Uint8Array(await readFile(resolve(dirname(path), request.module as string)))
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
   const { hash } = await putBlobDag(cas, module, 'public')
   const descriptor: WasiProcV3Descriptor = {
