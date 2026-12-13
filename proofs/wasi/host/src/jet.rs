@@ -314,7 +314,7 @@ pub fn build(module: &[u8], max_memory_bytes: u64, dir: &Path) -> Result<JetBuil
         .env("CHRONOLOG_WASI_JET_AR", &tools.ar);
     // The reproducible compiler wrapper normalizes paths and crate metadata, as for every
     // pinned Chronolog guest.
-    let wrapper = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../common/scripts/rustc-reproducible.sh");
+    let wrapper = Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts/rustc-reproducible.sh");
     cmd.env("RUSTC_WRAPPER", std::fs::canonicalize(&wrapper).map_err(|e| format!("{}: {e}", wrapper.display()))?);
     let status = cmd.status().map_err(|e| format!("cargo: {e}"))?;
     if !status.success() {

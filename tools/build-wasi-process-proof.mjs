@@ -17,7 +17,7 @@ const root = fileURLToPath(new URL('../', import.meta.url))
 const base = `${root}proofs/wasi`
 const target = process.env.CHRONOLOG_PROOF_TARGET ?? `${base}/target/reproducible`
 const cargo = process.env.CHRONOLOG_PROOF_CARGO ?? 'cargo'
-const env = { ...process.env, CARGO_TARGET_DIR: target, RUSTC_WRAPPER: `${root}proofs/common/scripts/rustc-reproducible.sh`, RISC0_BUILD_LOCKED: '1' }
+const env = { ...process.env, CARGO_TARGET_DIR: target, RUSTC_WRAPPER: `${root}proofs/wasi/scripts/rustc-reproducible.sh`, RISC0_BUILD_LOCKED: '1' }
 function run(command, args, extra = {}) {
   const r = spawnSync(command, args, { cwd: root, env, encoding: 'utf8', stdio: 'inherit', ...extra })
   if (r.status !== 0) throw new Error(`WASI proof build failed: ${command} ${args.join(' ')}`)
