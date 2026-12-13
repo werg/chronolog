@@ -75,6 +75,7 @@ export { createSequenceRecordsGenesis } from './std/sequence-records.js'
 
 export * from './sequence-proof-cas.js'
 export * from './sequence-program.js'
+export * from './page-sequence-proof.js'
 export { createOutboxObservation } from './observation-outbox-verifier.js'
 export { readProofBlob as readSharingBlob } from './proof-blobs.js'
 

@@ -1,0 +1,202 @@
+/**
+ * Page-fact sequence proofs (docs/PAGE_OBSERVATIONS.md, `proofs/sequence/page`): the public program
+ * schema and the statement checks around the pinned verifier WASM. The verifier picks the pinned
+ * page image by journal format; this module binds source, label, program, coverage and every
+ * authentication batch, as `sequence-proof.ts` does for v2 operation sequences.
+ */
+import { bytesToHex, sha256Sync } from '@chronolog/canonical'
+import { canonicalJson, normalizeJsonValue, type JsonValue } from '@chronolog/protocol'
+import { casRef, putBlobDag, type ContentAddressedStore } from '@chronolog/records'
+import { readProofBlob } from './proof-blobs.js'
+import { createSequenceReceiptVerifier } from './sequence-proof-runtime.js'
+import type { SequenceExpression, SequenceProof, SequenceProofLimits, SequenceScalar } from './sequence-proof.js'
+import type { SequenceReceiptRefs } from './sequence-proof-cas.js'
+import { FuelMeter } from './wasm-sandbox.js'
+
+/** The public program of a page-fact proof (the page guest's `PageProgram`). */
+export interface PageSequenceProgram {
+  /** `signed-updates`: command parts of signed facts, no claim the page's programs accepted them. `records`: the bounded records fold of one topic. */
+  readonly profile: { readonly kind: 'signed-updates' } | { readonly kind: 'records'; readonly topic: string }
+  /** Only facts by these authors (SHA-256 of the key, 64 hex, ascending) make rows. */
+  readonly authors?: readonly string[]
+  readonly filter: SequenceExpression
+  /** Keep the last selected row (authored order) per value of this expression. */
+  readonly distinct?: SequenceExpression
+  readonly output: { readonly kind: 'count' | 'any' | 'all' | 'snapshot' } |
+    { readonly kind: 'sum' | 'min' | 'max' | 'last'; readonly value: SequenceExpression } |
+    { readonly kind: 'tally'; readonly key: SequenceExpression }
+  readonly result?: SequenceExpression
+}
+export type PageSequenceOutput = SequenceScalar | { readonly commitment: string } | Readonly<Record<string, number>>
+export interface PageSequenceAuthentication {
+  readonly format: 'chronolog-page-auth/v1'
+  readonly source: string
+  readonly label: string
+  readonly commitment: string
+  readonly coverage: readonly string[]
+}
+export interface PageSequenceProjection {
+  readonly format: 'chronolog-page-projection/v1'
+  readonly source: string
+  readonly label: string
+  readonly authentication: readonly PageSequenceAuthentication[]
+  readonly coverage: readonly string[]
+  readonly program: PageSequenceProgram
+  readonly output: PageSequenceOutput
+}
+export interface PageSequenceProofBundle { readonly projection: SequenceProof; readonly authentication: readonly SequenceProof[] }
+export interface PageSequenceProofRefs { readonly projection: SequenceReceiptRefs; readonly authentication: readonly SequenceReceiptRefs[] }
+
+const HEX = /^[0-9a-f]{64}$/u
+const LABEL = (label: unknown): boolean => label === 'public' || label === 'default' || (typeof label === 'string' && HEX.test(label))
+
+/** The page program schema, matching the pinned page guest. Anything else throws `PAGE_SEQUENCE_PROGRAM_INVALID`. */
+export function normalizePageSequenceProgram(raw: unknown): PageSequenceProgram {
+  const invalid = (): never => { throw new Error('PAGE_SEQUENCE_PROGRAM_INVALID') }
+  const obj = (value: unknown): Record<string, unknown> => {
+    if (value === null || typeof value !== 'object' || Array.isArray(value)) return invalid()
+    return value as Record<string, unknown>
+  }
+  const keys = (value: Record<string, unknown>, required: readonly string[], optional: readonly string[] = []) => {
+    if (required.some(k => !Object.hasOwn(value, k)) || Object.keys(value).some(k => !required.includes(k) && !optional.includes(k))) invalid()
+  }
+  const scalar = (v: unknown) => v === null || typeof v === 'boolean' || (typeof v === 'number' && Number.isSafeInteger(v)) ||
+    (typeof v === 'string' && v.length <= 8192 && /^[\x20-\x7e]*$/u.test(v))
+  const p = obj(normalizeJsonValue(raw))
+  if (new TextEncoder().encode(canonicalJson(p as JsonValue)).length > 16384) invalid()
+  keys(p, ['profile', 'filter', 'output'], ['authors', 'distinct', 'result'])
+  const profile = obj(p.profile)
+  if (profile.kind === 'signed-updates') keys(profile, ['kind'])
+  else if (profile.kind === 'records') {
+    keys(profile, ['kind', 'topic'])
+    if (typeof profile.topic !== 'string' || profile.topic.length === 0 || new TextEncoder().encode(profile.topic).length > 256) invalid()
+  } else invalid()
+  if (p.authors !== undefined) {
+    const a = p.authors
+    if (!Array.isArray(a) || a.length > 128 || a.some((x, i) => typeof x !== 'string' || !HEX.test(x) || (i > 0 && (a[i - 1] as string) >= x))) invalid()
+  }
+  let budget = 128
+  const expr = (raw: unknown, depth = 0): void => {
+    if (depth > 16 || --budget < 0) invalid()
+    const e = obj(raw)
+    if (e.op === 'literal') { keys(e, ['op', 'value']); if (!scalar(e.value)) invalid() }
+    else if (e.op === 'field' || e.op === 'exists') {
+      keys(e, ['op', 'path'])
+      if (!Array.isArray(e.path) || e.path.length > 16 || e.path.some(x => typeof x !== 'string' || new TextEncoder().encode(x).length > 256)) invalid()
+    } else if (e.op === 'and' || e.op === 'or') {
+      keys(e, ['op', 'args'])
+      if (!Array.isArray(e.args) || e.args.length > 32) invalid()
+      for (const arg of e.args as unknown[]) expr(arg, depth + 1)
+    } else if (e.op === 'not') { keys(e, ['op', 'arg']); expr(e.arg, depth + 1) }
+    else if (e.op === 'contains') { keys(e, ['op', 'text', 'part']); expr(e.text, depth + 1); expr(e.part, depth + 1) }
+    else if (['eq', 'lt', 'le', 'add', 'sub', 'mul'].includes(e.op as string)) { keys(e, ['op', 'left', 'right']); expr(e.left, depth + 1); expr(e.right, depth + 1) }
+    else invalid()
+  }
+  // Same order and shared node budget as the guest's validation
+  expr(p.filter)
+  if (p.distinct !== undefined) expr(p.distinct)
+  const output = obj(p.output)
+  if (['count', 'any', 'all', 'snapshot'].includes(output.kind as string)) keys(output, ['kind'])
+  else if (['sum', 'min', 'max', 'last'].includes(output.kind as string)) { keys(output, ['kind', 'value']); expr(output.value) }
+  else if (output.kind === 'tally') { keys(output, ['kind', 'key']); expr(output.key) }
+  else invalid()
+  if (p.result !== undefined) expr(p.result)
+  if (output.kind === 'snapshot' && (profile.kind !== 'records' || p.distinct !== undefined || p.result !== undefined ||
+      canonicalJson(p.filter as JsonValue) !== canonicalJson({ op: 'literal', value: true }))) invalid()
+  return p as unknown as PageSequenceProgram
+}
+
+const ids = (values: unknown): values is string[] =>
+  Array.isArray(values) && values.length <= 256 && values.every((v, i) => typeof v === 'string' && HEX.test(v) && (i === 0 || (values[i - 1] as string) < v))
+
+function journal(bytes: Uint8Array): Record<string, unknown> {
+  if (!(bytes instanceof Uint8Array) || bytes.length > 32768) throw new Error('PAGE_SEQUENCE_JOURNAL_LIMIT')
+  const value: unknown = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes))
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) throw new Error('PAGE_SEQUENCE_JOURNAL_INVALID')
+  return value as Record<string, unknown>
+}
+
+/** The statement a projection journal makes, parsed without verifying its receipt (for building a certificate). */
+export function readPageSequenceJournal(bytes: Uint8Array): PageSequenceProjection {
+  const p = journal(bytes)
+  if (p.format !== 'chronolog-page-projection/v1' || typeof p.source !== 'string' || !HEX.test(p.source) || !LABEL(p.label) ||
+      !ids(p.coverage) || !Array.isArray(p.authentication)) throw new Error('PAGE_SEQUENCE_JOURNAL_INVALID')
+  return { ...p, program: normalizePageSequenceProgram(p.program) } as unknown as PageSequenceProjection
+}
+
+/**
+ * Verify a page-fact proof against an independently chosen source, label and program: the
+ * projection receipt and every authentication receipt it names, under one fuel meter. Returns the
+ * statement (coverage and output). A projection receipt alone is never enough.
+ */
+export async function verifyPageSequenceProof(bundle: PageSequenceProofBundle, requirement: {
+  readonly source: string
+  readonly label: string
+  readonly program: PageSequenceProgram
+}, options: SequenceProofLimits & {
+  readonly wasm?: Uint8Array
+  readonly precompiledModules?: Readonly<Record<string, WebAssembly.Module>>
+} = {}): Promise<PageSequenceProjection> {
+  if (!HEX.test(requirement.source) || !LABEL(requirement.label)) throw new Error('PAGE_SEQUENCE_REQUIREMENT_INVALID')
+  const program = normalizePageSequenceProgram(requirement.program)
+  if (!Array.isArray(bundle.authentication) || bundle.authentication.length < 1 || bundle.authentication.length > 16) throw new Error('PAGE_SEQUENCE_BATCH_LIMIT')
+  const verifier = await createSequenceReceiptVerifier(options.wasm, options.precompiledModules === undefined ? {} : { precompiledModules: options.precompiledModules })
+  const fuel = options.fuel ?? new FuelMeter(2_000_000)
+  const limits = { fuel, ...(options.maxMemoryBytes === undefined ? {} : { maxMemoryBytes: options.maxMemoryBytes }) }
+  const owned = (proof: SequenceProof) => {
+    if (!(proof.receipt instanceof Uint8Array) || !(proof.journal instanceof Uint8Array) || proof.receipt.length > 1024 * 1024 || proof.journal.length > 32768) throw new Error('PAGE_SEQUENCE_PROOF_BYTES_INVALID')
+    // Verify and parse the same copied bytes
+    return { receipt: Uint8Array.from(proof.receipt), journal: Uint8Array.from(proof.journal) }
+  }
+  const projection = owned(bundle.projection)
+  verifier.verify(projection, limits)
+  const p = readPageSequenceJournal(projection.journal)
+  if (p.source !== requirement.source || p.label !== requirement.label ||
+      canonicalJson(p.program as unknown as JsonValue) !== canonicalJson(program as unknown as JsonValue)) throw new Error('PAGE_SEQUENCE_STATEMENT_MISMATCH')
+  if (p.authentication.length !== bundle.authentication.length) throw new Error('PAGE_SEQUENCE_AUTHENTICATION_MISSING')
+  const supplied = new Set<string>()
+  const proofs: readonly SequenceProof[] = bundle.authentication
+  for (const proof of proofs) {
+    const a = owned(proof)
+    verifier.verify(a, limits)
+    const statement = journal(a.journal)
+    if (statement.format !== 'chronolog-page-auth/v1' || statement.source !== requirement.source || statement.label !== requirement.label ||
+        typeof statement.commitment !== 'string' || !HEX.test(statement.commitment) || !ids(statement.coverage)) throw new Error('PAGE_SEQUENCE_AUTHENTICATION_INVALID')
+    const encoded = canonicalJson(statement as JsonValue)
+    if (supplied.has(encoded)) throw new Error('PAGE_SEQUENCE_AUTHENTICATION_DUPLICATE')
+    supplied.add(encoded)
+  }
+  if (p.authentication.some(a => !supplied.has(canonicalJson(a as unknown as JsonValue)))) throw new Error('PAGE_SEQUENCE_AUTHENTICATION_MISMATCH')
+  return p
+}
+
+/** Put a bundle's receipts and journals as public blobs (never witnesses). */
+export async function putPageSequenceProof(cas: ContentAddressedStore, bundle: PageSequenceProofBundle): Promise<PageSequenceProofRefs> {
+  if (!Array.isArray(bundle.authentication) || bundle.authentication.length < 1 || bundle.authentication.length > 16) throw new Error('PAGE_SEQUENCE_BATCH_LIMIT')
+  const put = async (proof: SequenceProof): Promise<SequenceReceiptRefs> => {
+    if (!(proof.receipt instanceof Uint8Array) || proof.receipt.length === 0 || proof.receipt.length > 1048576 ||
+        !(proof.journal instanceof Uint8Array) || proof.journal.length > 32768) throw new Error('PAGE_SEQUENCE_PROOF_BYTES_INVALID')
+    return { receiptRef: casRef((await putBlobDag(cas, proof.receipt, 'public')).hash), journalRef: casRef((await putBlobDag(cas, proof.journal, 'public')).hash) }
+  }
+  const projection = await put(bundle.projection)
+  const authentication: SequenceReceiptRefs[] = []
+  const proofs: readonly SequenceProof[] = bundle.authentication
+  for (const proof of proofs) authentication.push(await put(proof))
+  return { projection, authentication }
+}
+
+/** Read a bundle back from content, bounded by `fuel`. */
+export async function readPageSequenceProof(cas: ContentAddressedStore, refs: PageSequenceProofRefs, fuel: FuelMeter): Promise<PageSequenceProofBundle> {
+  const read = async (r: SequenceReceiptRefs): Promise<SequenceProof> => ({
+    journal: await readProofBlob(cas, r.journalRef, 32768, fuel),
+    receipt: await readProofBlob(cas, r.receiptRef, 1048576, fuel),
+  })
+  const authentication: SequenceProof[] = []
+  for (const r of refs.authentication) authentication.push(await read(r))
+  return { projection: await read(refs.projection), authentication }
+}
+
+/** SHA-256 of a page author's key, as page programs name authors (`authors`, the rows' `author`). */
+export function pageAuthorId(publicKey: Uint8Array): string {
+  return bytesToHex(sha256Sync(publicKey))
+}
