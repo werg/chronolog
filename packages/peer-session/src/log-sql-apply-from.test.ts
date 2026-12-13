@@ -3,6 +3,10 @@ import { QuickJsSandbox, seedStandardModules } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore, putPackageDag } from '@chronolog/records'
 import { LogApplicationSession } from './log-application.js'
 import { LogService, LogSession, createLog, createLogIdentity } from './log-session.js'
+import { notaryPolicy } from './log-anchors.js'
+
+/** The service anchors alone with a short window, so writes become final within a test. */
+const quickFinality = (service: { info(): { readonly anchorKeyHex: string } }) => notaryPolicy(service.info().anchorKeyHex, { slackMs: 1_000, intervalMs: 0 })
 
 /** A topic that stages writes for others in the same operation (as a machine command does). */
 const STAGER = `export default {
@@ -14,7 +18,7 @@ describe('chronolog/sql applyFrom', () => {
   it("applies the writes another topic staged for this operation, all or none, as the author's", async () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity()
-    const genesis = await createLog(host, { creator: owner, domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['db', 'stage'], order: 'arrival' }] })
+    const genesis = await createLog(host, { settlement: quickFinality(host), creator: owner, domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['db', 'stage'] }] })
     const store = new MemoryBytesStore()
     const cas = new ContentAddressedStore({ store })
     const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() } })

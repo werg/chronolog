@@ -9,18 +9,15 @@ import {
   type DomainLogGenesis,
   createLog,
   LogService,
-  computeFactId,
-  signNotaryReceipt,
   type AuthorityRole,
-  type StoredLogEntry,
+  type SignedFact,
 } from '@chronolog/peer-session'
 
 const owner = createLogIdentity({ accountId: 'acct:owner' })
 const issuer = createLogIdentity()
-const notary = createLogIdentity()
 let genesis: DomainLogGenesis
 beforeAll(async () => {
-  genesis = await createLog(new LogService({ identity: notary }), { creator: owner, trustedIssuers: [issuer.publicKeyHex] })
+  genesis = await createLog(new LogService({ identity: issuer }), { creator: owner, trustedIssuers: [issuer.publicKeyHex] })
 })
 
 /** A device key as long as an ML-DSA-65 one (1952 bytes, 3904 hex). */
@@ -37,18 +34,15 @@ const arbChange: fc.Arbitrary<Change> = fc.oneof(
   fc.record({ kind: fc.constant('revoke' as const), device: fc.integer({ min: 0, max: DEVICES.length - 1 }) }),
 )
 
-/** Authority facts with real receipts, including equal times and gaps. */
-function settledEntries(changes: readonly Change[], gaps: readonly number[]): StoredLogEntry[] {
+/** Signed authority facts, authored at times with ties and gaps. */
+function authoredFacts(changes: readonly Change[], gaps: readonly number[]): SignedFact[] {
   let timeMs = 0
   return changes.map((change, i) => {
     timeMs += gaps[i % gaps.length] ?? 0
     const assertion: AuthorityAssertion = change.kind === 'admit'
       ? { relation: 'admit', principalHex: DEVICES[change.device]!, role: change.role }
       : { relation: 'revoke_device', principalHex: DEVICES[change.device]! }
-    const fact = createAuthorityFact({ logId: genesis.logId, author: owner, authorTimeMs: i, assertions: [assertion] })
-    const factId = computeFactId(fact), domain = 'authority'
-    const receipt = signNotaryReceipt(notary, { domain, logId: genesis.logId, factId, receivedAtMs: timeMs })
-    return { publicFact: fact, domain, label: 'public', authorTime: i, factId, receipt }
+    return createAuthorityFact({ logId: genesis.logId, author: owner, authorTimeMs: timeMs, assertions: [assertion] })
   })
 }
 
@@ -74,23 +68,23 @@ describe('LogAuthorityView: kept folded states never change an answer', () => {
           fc.record({ kind: fc.constant('ask' as const), at: fc.oneof(fc.integer({ min: 0, max: 200 }), fc.constant(Number.MAX_SAFE_INTEGER)) }),
         ), { minLength: 1, maxLength: 60 }),
         (changes, gaps, steps) => {
-          const entries = settledEntries(changes, gaps)
+          const entries = authoredFacts(changes, gaps)
           const view = new LogAuthorityView(genesis)
           // Entries arrive in batches, sometimes reversed (a later page before an earlier one)
           const pending = [...entries].reverse()
-          const ingested: StoredLogEntry[] = []
+          const ingested: SignedFact[] = []
           for (const step of [...steps, { kind: 'ingest' as const, take: entries.length, shuffle: false }, { kind: 'ask' as const, at: Number.MAX_SAFE_INTEGER }]) {
             if (step.kind === 'ingest') {
               // A later page may come before an earlier one
               const batch = 'later' in step && step.later ? pending.splice(0, step.take) : pending.splice(-step.take)
               const ordered = step.shuffle ? batch : [...batch].reverse()
-              view.ingestReceipted(ordered)
+              view.ingest(ordered)
               ingested.push(...ordered)
               continue
             }
             const fresh = new LogAuthorityView(genesis)
-            // The cold oracle always receives the canonical order, independent of delivery.
-            fresh.ingestReceipted([...ingested].sort((a, b) => a.receipt.receivedAtMs - b.receipt.receivedAtMs || a.factId.localeCompare(b.factId)))
+            // The cold oracle receives everything held so far in one batch.
+            fresh.ingest([...ingested])
             expect(answer(view, step.at)).toEqual(answer(fresh, step.at))
           }
         },

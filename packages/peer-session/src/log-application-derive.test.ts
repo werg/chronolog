@@ -8,6 +8,10 @@ import * as processRunner from '../../materializer/src/wasi-process-derive-runne
 import { buildInvocationWasiProcWasm } from '../../materializer/src/wasi-process-test-fixture.js'
 import { LogApplicationSession } from './log-application.js'
 import { admitPrincipal, createLog, createLogIdentity, LogService } from './log-session.js'
+import { notaryPolicy } from './log-anchors.js'
+
+/** The service anchors alone with a short window, so writes become final within a test. */
+const quickFinality = (service: { info(): { readonly anchorKeyHex: string } }) => notaryPolicy(service.info().anchorKeyHex, { slackMs: 1_000, intervalMs: 0 })
 
 const REDUCER = `
 import { derive } from 'chronolog:derive';
@@ -35,8 +39,8 @@ export default {
 async function setup(context: TestContext, publish = false) {
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const owner = createLogIdentity({ accountId: 'owner' })
-  const genesis = await createLog(host, { creator: owner, domains: [
-    { domain: 'os', label: 'public', isDefaultDomain: true, topics: ['process', 'publication'], order: 'arrival' },
+  const genesis = await createLog(host, { settlement: quickFinality(host), creator: owner, domains: [
+    { domain: 'os', label: 'public', isDefaultDomain: true, topics: ['process', 'publication'] },
   ] })
   const store = new MemoryBytesStore()
   const app = await LogApplicationSession.open({ genesis, identity: owner, host, store, syncIntervalMs: 0, derive: { policy: { mode: 'execute' }, attest: publish } })
@@ -108,13 +112,14 @@ describe('application submissions with same-fact derivation claims', () => {
     expect(extractClaimAssertions(fact)).toHaveLength(1)
     expect(run).toHaveBeenCalledTimes(1)
 
-    const other = { ...submission, operationId: 'another-write' }
+    // Each write gets a fresh author time: one dated before a closed window is refused as late
+    const other = { ...submission, operationId: 'another-write', authorTimeMs: Date.now() }
     await app.simulate(other)
     const changed = await app.submit({ ...other, updates: updates('changed') })
     expect(await changed.finalized()).toMatchObject({ outcome: 'accepted' })
     expect(run).toHaveBeenCalledTimes(3)
 
-    const refused = { ...submission, operationId: 'refused-write', updates: updates('once before refusal', true) }
+    const refused = { ...submission, operationId: 'refused-write', authorTimeMs: Date.now(), updates: updates('once before refusal', true) }
     expect((await app.simulate(refused)).outcomes.some(outcome => outcome.reason === 'test:publication_refused')).toBe(true)
     expect(await (await app.submit(refused)).finalized()).toMatchObject({ outcome: 'rejected', rejectionCode: 'test:publication_refused' })
     expect(run).toHaveBeenCalledTimes(4)
@@ -224,7 +229,7 @@ describe('application submissions with same-fact derivation claims', () => {
     await app.sync()
     expect(await first.finalized()).toMatchObject({ opId: first.id, outcome: 'accepted', rejectionCode: null })
     expect(await concurrent.finalized()).toMatchObject({ opId: first.id, outcome: 'accepted', rejectionCode: null })
-    expect(app.session.settledCommand('os', first.id)?.parts.map(part => part.outcome)).toEqual(['accepted', 'accepted'])
+    expect(app.session.finalCommand('os', first.id)?.parts.map(part => part.outcome)).toEqual(['accepted', 'accepted'])
     const original = (await app.exportHistory({ factIds: [first.id] })).facts[0]!.fact
     expect(original.parts.filter(part => part.kind === 'command')).toHaveLength(2)
     expect(extractClaimAssertions(original)).toMatchObject([{ kind: 'execution', runtime: 'wasi-proc-v2' }])
@@ -279,7 +284,7 @@ describe('application submissions with same-fact derivation claims', () => {
     expect(await refused.finalized()).toMatchObject({
       opId: refused.id, outcome: 'rejected', rejectionCode: 'test:publication_refused',
     })
-    expect(app.session.settledCommand('os', refused.id)?.parts).toMatchObject([
+    expect(app.session.finalCommand('os', refused.id)?.parts).toMatchObject([
       { outcome: 'rejected', reason: 'ATOMIC_FACT_ROLLED_BACK' },
       { outcome: 'rejected', reason: 'test:publication_refused' },
     ])
@@ -604,7 +609,7 @@ describe('per-log derivation_deciders authority controls', () => {
     expect((await op!.finalized()).outcome).toBe('accepted')
     expect(await familyApp.query('process', null)).toMatchObject({ count: 1, text: 'echo\0from family target' })
 
-    const pulled = await host.pullAfter(genesis.logId, 'os', 0)
+    const pulled = await host.pullAfter(genesis.logId, 'os', '')
     const facts = pulled.entries.map(e => e.publicFact).filter((f): f is NonNullable<typeof f> => f !== undefined)
     const cmdFact = facts.find(f => f.parts.some(p => p.kind === 'command' && p.topic === 'process'))
     const claimFact = facts.find(f => f.parts.some(p => p.kind === 'assertion' && p.relation === 'claim'))

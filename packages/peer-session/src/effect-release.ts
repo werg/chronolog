@@ -202,8 +202,9 @@ function createLogSessionEffects(app: LogApplicationSession, topic: string): Log
   const readFinal = async (input: JsonValue): Promise<Read> => {
     const domain = app.session.domainOfTopic(topic)
     if (domain === undefined) return { kind: 'unsupported', reason: 'effect-topic-unknown' }
-    if (app.genesis.domains.find(d => d.domain === domain)?.order !== 'arrival') {
-      return { kind: 'unsupported', reason: 'effect-meaning-not-prefix-stable' }
+    // The final prefix of a domain with signers is stable (no fact enters at or before its cut); one with none is never final
+    if (app.session.finality(domain).policy === null) {
+      return { kind: 'unsupported', reason: 'effect-domain-never-final' }
     }
     const authority = app.session.authority?.latest().registers
     const bound = authority?.bindings.get(topic)

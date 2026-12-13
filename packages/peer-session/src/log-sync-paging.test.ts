@@ -36,14 +36,13 @@ function session(host: LogService, genesis: DomainLogGenesis, who: LogPrincipalI
 }
 
 describe('log sync over long logs and wrong clocks', () => {
-  it('boots with a bounded delta, pages the remaining receipts and deduplicates later syncs', async () => {
+  it('boots with a bounded delta, pages the remaining entries and deduplicates later syncs', async () => {
     const clock = { ms: Date.now() }
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now: () => clock.ms })
     const owner = createLogIdentity()
     const reader = createLogIdentity()
-    const genesis = await createLog(host, {
-      watermarkLagMs: 0, creator: owner,
-      domains: [{ domain: 'feed', label: 'public', isDefaultDomain: true, topics: ['notes'], order: 'arrival' }],
+    const genesis = await createLog(host, { creator: owner,
+      domains: [{ domain: 'feed', label: 'public', isDefaultDomain: true, topics: ['notes'] }],
     })
     await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: reader.publicKeyHex, role: 'reader' })
     const total = PULL_PAGE_ENTRIES + BOOT_DELTA_ENTRIES + 100
@@ -64,7 +63,7 @@ describe('log sync over long logs and wrong clocks', () => {
       await new Promise<void>(resolve => setImmediate(resolve))
     }
 
-    const page = await host.pullAfter(genesis.logId, 'feed', 0, { limit: 10 * PULL_PAGE_ENTRIES })
+    const page = await host.pullAfter(genesis.logId, 'feed', '', { limit: 10 * PULL_PAGE_ENTRIES })
     expect(page.entries.length).toBeLessThanOrEqual(PULL_PAGE_ENTRIES)
     expect(page.entries.length).toBeLessThan(total)
     expect(page.more).toBe(true)
@@ -79,8 +78,10 @@ describe('log sync over long logs and wrong clocks', () => {
     expect(fresh.getEngine('feed').getTopicState('notes')).toBe(total)
     expect((await fresh.syncWithHost()).pulledCount).toBe(0)
 
-    const throughMs = page.throughMs
-    const cp = await publishCheckpointClaim(host, genesis.logId, { domain: 'feed', throughMs, authorityThroughMs: throughMs, stateRoot: 'a'.repeat(64), signer: owner })
+    // A checkpoint through the last fact's author time, claimed once the service's clock has passed it
+    const throughMs = clock.ms + total - 1
+    clock.ms += total
+    const cp = await publishCheckpointClaim(host, genesis.logId, { domain: 'feed', throughMs, stateRoot: 'a'.repeat(64), signer: owner })
     expect(cp.throughMs).toBe(throughMs)
   }, process.env.npm_lifecycle_event === 'test:coverage' ? 900_000 : 120_000)
 
@@ -88,9 +89,8 @@ describe('log sync over long logs and wrong clocks', () => {
     const clock = { ms: Date.now() }
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now: () => clock.ms })
     const owner = createLogIdentity()
-    const genesis = await createLog(host, {
-      watermarkLagMs: 0, creator: owner,
-      domains: [{ domain: 'feed', label: 'public', isDefaultDomain: true, topics: ['notes'], order: 'arrival' }],
+    const genesis = await createLog(host, { creator: owner,
+      domains: [{ domain: 'feed', label: 'public', isDefaultDomain: true, topics: ['notes'] }],
     })
     const sizes: number[] = []
     const watched = new Proxy(host, {
@@ -111,18 +111,17 @@ describe('log sync over long logs and wrong clocks', () => {
     expect((await writer.syncWithHost()).pushedCount).toBe(40)
     expect(sizes.length).toBeGreaterThan(1)
     for (const size of sizes) expect(size).toBeLessThan(LOG_SERVICE_MAX_BODY_BYTES)
-    const page = await host.pullAfter(genesis.logId, 'feed', 0)
+    const page = await host.pullAfter(genesis.logId, 'feed', '')
     expect(page.more).toBe(true)
     expect(encodeLogWire(page.entries).length).toBeLessThan(2 * LOG_BATCH_BYTES + 300_000)
   })
 
-  it('serves a device whose clock is far off: it takes the service time and goes on', async () => {
+  it('serves a device whose clock is far off: a slow one writes in the past, a fast one is refused', async () => {
     const clock = { ms: Date.now() }
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now: () => clock.ms })
     const owner = createLogIdentity()
-    const genesis = await createLog(host, {
-      watermarkLagMs: 0, creator: owner,
-      domains: [{ domain: 'feed', label: 'public', isDefaultDomain: true, topics: ['notes'], order: 'arrival' }],
+    const genesis = await createLog(host, { creator: owner,
+      domains: [{ domain: 'feed', label: 'public', isDefaultDomain: true, topics: ['notes'] }],
     })
     for (const offMs of [-3_600_000, 2 * 86_400_000]) {
       const device = session(host, genesis, owner, () => clock.ms + offMs)
@@ -130,8 +129,17 @@ describe('log sync over long logs and wrong clocks', () => {
       expect(booted.response.authenticated).toBe(true)
       await device.authorCommand({ domain: 'feed', topic: 'notes', command: 'add', input: { offMs }, authorTimeMs: clock.ms + offMs })
       const synced = await device.syncWithHost()
-      expect(synced.rejected).toEqual([])
-      expect(synced.pushedCount).toBe(1)
+      if (offMs < 0) {
+        // No service clock is trusted: a backdated fact is stored, and the log's signers decide it
+        expect(synced.rejected).toEqual([])
+        expect(synced.pushedCount).toBe(1)
+      } else {
+        // Dated beyond the service's clock and its skew allowance: refused, never stored
+        expect(synced.pushedCount).toBe(0)
+        expect(synced.rejected).toHaveLength(1)
+        expect(synced.rejected[0]).toMatchObject({ code: 'UNAUTHORIZED', reason: expect.stringMatching(/^FACT_FROM_FUTURE/) })
+        expect((await host.pullAfter(genesis.logId, 'feed', '')).entries.some(e => e.authorTime === clock.ms + offMs)).toBe(false)
+      }
     }
   })
 })

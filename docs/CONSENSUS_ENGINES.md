@@ -67,7 +67,7 @@ successor remains an ordinary on-log settlement transition.
 Fresh Raft reads use ReadIndex and the applied settlement watermark. Fresh BFT reads use an
 ordered invocation-bound challenge. Both return a retained session prefix capture; unavailable
 inputs, unsupported prefix semantics or absent quorum stay explicit. `session.readView()` remains
-the independent local read API. See [settlement semantics](FINALITY_DESIGN.md).
+the independent local read API. See [settlement semantics](FINALITY.md#input-settlement-in-applicationsession).
 
 ## Build and qualification
 

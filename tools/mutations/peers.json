@@ -2,10 +2,10 @@
   {
     "id": "peers-entry-unchecked",
     "source": "packages/peer-session/src/log-session.ts",
-    "find": "valid = e.pruned !== true && validReceiptedEntry(genesis, spec, e) && (",
-    "replace": "valid = e.pruned !== true && (",
+    "find": "if (spec.label !== 'public' || f.label !== spec.label || !targetMatchesLog(f.target, genesis) || !verifySignedFact(f)) { rejected += 1; continue }",
+    "replace": "if (spec.label !== 'public' || f.label !== spec.label || !targetMatchesLog(f.target, genesis)) { rejected += 1; continue }",
     "suite": "packages/peer-session/src/log-peer-facts.test.ts",
-    "test": "rejects a forged receipted entry and an unsigned fact from a peer, and reports the violation"
+    "test": "rejects a forged fact and a forged anchor statement from a peer, and reports the violation"
   },
   {
     "id": "peers-private-to-non-reader",

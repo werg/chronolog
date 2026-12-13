@@ -17,6 +17,13 @@ type Mutation = [description: string, guard: string, replacement: string, violat
 // Every model needs a positive run and at least one deliberately wrong transition.
 // Require the expected invariant to fail, so syntax errors and budget limits cannot pass.
 const mutations: Record<string, readonly [Mutation, ...Mutation[]]> = {
+  AnchorFinality: [
+    // A signer's listing counted after its window closed: a backdated fact injected late is accepted
+    ['coverage counted after the deadline', 'ELSE IF f \\in L THEN (IF Last(s) >= AT[f] + Slack THEN "veto" ELSE "accept")\n       ELSE IF now >= AT[f] + Slack THEN "veto"', 'ELSE IF f \\in L THEN "accept"', 'BoundedBackdating'],
+    ['refusal with fewer than V vetoes', 'Refused(f) == Cardinality({s \\in Signers : VoteSeen(s, f) = "veto"}) >= V', 'Refused(f) == Cardinality({s \\in Signers : VoteSeen(s, f) = "veto"}) >= 1', 'DecisionAgreement'],
+    ['a final cut past an undecided fact', '/\\ (Accepted(f) \\/ Refused(f) \\/ (~Listed(f) /\\ f \\notin held))', '/\\ TRUE', 'FinalStable'],
+    ['a final cut sealed by fewer than V signers', 'Sealed(t) == Cardinality({s \\in Signers : LastSeen(s) >= t + Slack}) >= V', 'Sealed(t) == Cardinality({s \\in Signers : LastSeen(s) >= t + Slack}) >= 1', 'FinalStable'],
+  ],
   AuthorityAndTakeover: [
     [
       'weakening monotonic recovery fence (revoked standby self-resurrection)',
@@ -187,12 +194,17 @@ const mutations: Record<string, readonly [Mutation, ...Mutation[]]> = {
     ['an undeclared read decided by what the device holds', "/\\ outB' = [outB EXCEPT ![cursorB + 1] = Verdict(cursorB + 1)]", "/\\ outB' = [outB EXCEPT ![cursorB + 1] = IF kind[cursorB + 1] = \"undeclared\" /\\ heldB THEN \"accepted\" ELSE Verdict(cursorB + 1)]", 'NoFaultDecides'],
   ],
   PeerFactDelivery: [
-    // Facts from peers settling on arrival: a member settles past the service's watermark
-    ['a peer-delivered fact advancing the watermark', "/\\ held' = [held EXCEPT ![n] = held[n] \\cup {i}]\n  /\\ UNCHANGED <<notarized, wm, forged, pcur, mwm>>", "/\\ held' = [held EXCEPT ![n] = held[n] \\cup {i}]\n  /\\ mwm' = [mwm EXCEPT ![n] = Max(mwm[n], i)]\n  /\\ UNCHANGED <<notarized, wm, forged, pcur>>", 'SettledBelowServiceWatermark'],
+    // Peers carrying finality: a member final past the statements it holds, through the facts it holds
+    ['a member final past the cut of the statements it holds', 'FinalCut(m) == CHOOSE c \\in 0..CutAt(seen[m]) : ~Blocked(m, c) /\\ \\A d \\in c + 1..CutAt(seen[m]) : Blocked(m, d)', 'FinalCut(m) == CHOOSE c \\in 0..N : ~Blocked(m, c) /\\ \\A d \\in c + 1..N : Blocked(m, d)', 'FinalFromStatements'],
+    // The deadline rule: a listing after the deadline statement counted as an accept (a member holding
+    // the chain up to the deadline then misses a fact the whole chain accepts)
+    ['a late listing counting as an accept', 'Accepted(i, k) == Decided(i, k) /\\ \\E j \\in 1..Deadline(i, k) : i \\in lst[j]', 'Accepted(i, k) == Decided(i, k) /\\ \\E j \\in 1..k : i \\in lst[j]', 'FinalHeld'],
+    // The holding rule: a final cut not held back by an accepted fact the member lacks
+    ['a final cut past an accepted fact the member does not hold', 'Blocked(m, c) == \\E i \\in 1..c : Reads(m, i) /\\ Accepted(i, seen[m]) /\\ i \\notin held[m]', 'Blocked(m, c) == FALSE', 'FinalHeld'],
     // Peer ingest moving the pull cursor: the next pull skips facts no peer gave
-    ['a peer-delivered fact advancing the pull cursor', "/\\ held' = [held EXCEPT ![n] = held[n] \\cup {i}]\n  /\\ UNCHANGED <<notarized, wm, forged, pcur, mwm>>", "/\\ held' = [held EXCEPT ![n] = held[n] \\cup {i}]\n  /\\ pcur' = [pcur EXCEPT ![n] = Max(pcur[n], i)]\n  /\\ UNCHANGED <<notarized, wm, forged, mwm>>", 'SettledComplete'],
-    ['sending a private fact to a member outside its key group', "/\\ i \\in held[m]\n  /\\ Reads(n, i)\n", "/\\ i \\in held[m]\n", 'PrivateOnlyToReaders'],
-    ['accepting an entry without checking its receipt', "/\\ forged' = forged\n", "/\\ forged' = [forged EXCEPT ![n] = TRUE]\n", 'OnlyReceipted'],
+    ['a peer-delivered fact advancing the pull cursor', '/\\ held\' = [held EXCEPT ![n] = held[n] \\cup {i}]\n  /\\ UNCHANGED <<authored, stored, nst, lst, cut, seen, forged, pcur>>', '/\\ held\' = [held EXCEPT ![n] = held[n] \\cup {i}]\n  /\\ pcur\' = [pcur EXCEPT ![n] = Len(stored)]\n  /\\ UNCHANGED <<authored, stored, nst, lst, cut, seen, forged>>', 'PullComplete'],
+    ['sending a private fact to a member outside its key group', '/\\ i \\in held[m]\n  /\\ Reads(n, i)\n', '/\\ i \\in held[m]\n', 'PrivateOnlyToReaders'],
+    ['accepting a fact or statement without checking its signature', '/\\ forged\' = forged\n', '/\\ forged\' = [forged EXCEPT ![n] = TRUE]\n', 'OnlySigned'],
   ],
   PartitionConsensusAndFastInterpreters: [
     ['open partition P2 write mutating P1 settled prefix', '/\\ p2OpenWrites\' = p2OpenWrites + 1\n  /\\ UNCHANGED <<p1SettledCount, p1ClosedMs, p1PrefixHash, smrHeight, smrPrefix, crossWriteBlocked>>', '/\\ p2OpenWrites\' = p2OpenWrites + 1\n  /\\ p1PrefixHash\' = 0\n  /\\ UNCHANGED <<p1SettledCount, p1ClosedMs, smrHeight, smrPrefix, crossWriteBlocked>>', 'DisjointPartitionIsolation'],
@@ -263,12 +275,14 @@ const mutations: Record<string, readonly [Mutation, ...Mutation[]]> = {
 
 // Preserve the tighter search budgets and reachability floors of the focused suites.
 const bounds: Readonly<Record<string, { maxStates: number; maxDepth: number; minStates: number }>> = {
+  AnchorFinality: { maxStates: 600_000, maxDepth: 48, minStates: 10_000 },
   BridgeExposureClosure: { maxStates: 100_000, maxDepth: 32, minStates: 101 },
   ContinuationConsent: { maxStates: 10_000, maxDepth: 32, minStates: 21 },
   ContinuationPrefixes: { maxStates: 50_000, maxDepth: 48, minStates: 31 },
   ContinuationWork: { maxStates: 100_000, maxDepth: 48, minStates: 101 },
   InterruptWork: { maxStates: 100_000, maxDepth: 48, minStates: 31 },
   PageLogCheckpoint: { maxStates: 100_000, maxDepth: 48, minStates: 600 },
+  PeerFactDelivery: { maxStates: 100_000, maxDepth: 48, minStates: 10_000 },
   // A conjunction parsed as an action guard used to hide false predicates and stale approval.
   PrivateProjectionCoverage: { maxStates: 100_000, maxDepth: 48, minStates: 100 },
   SequenceProofComposition: { maxStates: 100_000, maxDepth: 48, minStates: 500 },

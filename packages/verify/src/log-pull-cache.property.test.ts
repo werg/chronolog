@@ -105,11 +105,12 @@ describe('Layer 3: cached public pulls after notices', () => {
         const owner = createLogIdentity()
         const genesis = await createLog(service, {
           creator: owner,
-          domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['t'], order: 'arrival' }],
+          domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['t'] }],
         })
         const logId = genesis.logId
         let n = 0
         const settled: string[] = []
+        const cursors: Record<Domain, string[]> = { app: [''], authority: [''] }
         const authority = async (assertion: Parameters<typeof createAuthorityFact>[0]['assertions'][number]) => {
           const res = await service.submitAuthorityFact(logId, createAuthorityFact({ logId, author: owner, authorTimeMs: 1_000_000 + n++, assertions: [assertion] }))
           expect(res.ok).toBe(true)
@@ -148,20 +149,24 @@ describe('Layer 3: cached public pulls after notices', () => {
                 const res = await service.submitEntry(logId, { domain: 'app', publicFact: fact() })
                 expect(res.ok).toBe(true)
               }
-              settled.splice(0, settled.length, ...(await service.pullAfter(logId, 'app', 0)).entries.map(e => e.factId))
+              settled.splice(0, settled.length, ...(await service.pullAfter(logId, 'app', '')).entries.map(e => e.factId))
             } else if (s.kind === 'admit') {
               await authority({ relation: 'admit', principalHex: createLogIdentity().publicKeyHex, role: 'reader' })
             } else if (s.kind === 'withdraw') {
-              // The service drops the withdrawn body: a pull's answer changes with the authority withdrawal receipt
+              // The service drops the withdrawn body: a pull's answer changes once the withdrawal is stored
               if (settled.length > 0) await authority({ relation: 'withdraw', factIds: [settled[s.pick % settled.length]!] })
             } else if (s.kind === 'signal') {
               // A participant's signal moves the ring's cursor
               ringSeq += 1
               streams.push({ ring: 'ring', cursor: ringSeq, signals: [] })
             } else {
-              const cached = await api.pullAfter(logId, s.domain, start + s.from)
-              const fresh = await service.pullAfter(logId, s.domain, start + s.from)
+              // From the start or from a cursor an earlier pull handed out (cursors are opaque)
+              const known = cursors[s.domain]
+              const cursor = known[s.from % known.length]!
+              const cached = await api.pullAfter(logId, s.domain, cursor)
+              const fresh = await service.pullAfter(logId, s.domain, cursor)
               expect(cached).toEqual(fresh)
+              if (!known.includes(fresh.next)) known.push(fresh.next)
             }
           }
           // Every notice names a mark no earlier notice named

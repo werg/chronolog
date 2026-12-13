@@ -66,16 +66,18 @@ const codeOf = async (p: Promise<unknown>) => p.then(() => 'verified', (err: { c
 
 beforeAll(async () => {
   service = new LogService({ identity: sequencer, store: new MemoryBytesStore(), now })
-  genesis = await createLog(service, { watermarkLagMs: 0,
+  genesis = await createLog(service, {
     creator: owner,
     domains: [
-      { domain: 'feed', label: 'public', isDefaultDomain: true, topics: ['feed'], order: 'arrival' },
-      { domain: 'team', label: group, isDefaultDomain: true, topics: ['notes'], order: 'arrival' },
+      { domain: 'feed', label: 'public', isDefaultDomain: true, topics: ['feed'] },
+      { domain: 'team', label: group, isDefaultDomain: true, topics: ['notes'] },
     ],
     initialGroups: [groupEpoch(group, key1)],
   })
   const lockbox = await sealGroupLockbox({ logId: genesis.logId, group, epoch: 1, epochKey: key1, recipientPublicKeyHex: member.publicKeyHex, recipientWrapPublicKey: member.wrapPublicKey })
   await admitPrincipal(service, genesis.logId, { admitter: owner, principalHex: member.publicKeyHex, role: 'writer', lockboxes: [lockbox] })
+  // The member's writes are dated after its admission
+  clock.ms += 1
   ownerSession = await open(owner)
   memberSession = await open(member)
   ownerSession.setGroupKey(group, 1, key1)
@@ -152,7 +154,7 @@ describe('exporting and verifying a log history', () => {
     expect(await tamper(() => {})).toBe('verified')
     expect(await tamper(() => {}, 'ab'.repeat(32))).toBe('LOG_HISTORY_GENESIS')
     expect(await tamper(h => { (h.genesis as { createdAtMs: number }).createdAtMs += 1 })).toBe('LOG_HISTORY_GENESIS')
-    expect(await tamper(h => { feed(h).entries[1]!.receipt.signature[5]! ^= 1 })).toBe('LOG_HISTORY_ENTRIES')
+    expect(await tamper(h => { feed(h).entries[1]!.publicFact!.signature[5]! ^= 1 })).toBe('LOG_HISTORY_ENTRIES')
     expect(await tamper(h => { feed(h).entries.pop() })).toBe('verified')
     expect(await tamper(h => { (feed(h).entries[0]!.publicFact!.parts[0] as { input: unknown }).input = { text: 'forged' } })).toBe('LOG_HISTORY_ENTRIES')
     expect(await tamper(h => { (h as { format: string }).format = 'other' })).toBe('LOG_HISTORY_FORMAT')

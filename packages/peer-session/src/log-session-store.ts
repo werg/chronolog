@@ -1,13 +1,15 @@
-import type { NotaryCheckpointBase } from './log-session-checkpoint-format.js'
+import type { LogCheckpointBase } from './log-session-checkpoint-format.js'
 import type { StoredLogEntry } from './log-session-types.js'
-import { notaryTimeKey } from './log-notary.js'
-/** Durable device state: genesis, verified receipts and bodies, checkpoints, cursors, unsent facts and private keys. */
+import type { AnchorStatement } from './log-anchors.js'
+/** Durable device state: genesis, entries as received and bodies, anchor statements, checkpoints, service cursors, unsent facts and private keys. */
 import type { SignedFact } from '@chronolog/kernel'
 import { decodeKernelCbor, decodeSignedFact, encodeKernelCbor, encodeSignedFact } from '@chronolog/kernel'
 import type { BytesStore } from '@chronolog/records'
 
 const seg = (s: string): string => encodeURIComponent(s)
 const pad = (n: number): string => String(n).padStart(15, '0')
+/** A short key part distinguishing two statements at one place of a chain (an equivocation keeps both). */
+const bytesKey = (b: Uint8Array): string => Array.from(b.subarray(0, 8), x => x.toString(16).padStart(2, '0')).join('')
 export interface StoredOutboxItem {
   readonly seq: number
   readonly domain: string
@@ -16,11 +18,14 @@ export interface StoredOutboxItem {
   readonly authoredEpoch?: number
 }
 
-export interface NotaryCursor { readonly afterMs: number; readonly afterFactId: string; readonly throughMs: number }
+export type { LogCheckpointBase }
+/** Where this device's pulls from the service got to in a domain (the service's own opaque cursors). */
+export interface ServiceCursor { readonly entries: string; readonly anchors: string }
 export interface LoadedSessionState {
   readonly received: readonly StoredLogEntry[]
-  readonly notaryBases: ReadonlyMap<string, NotaryCheckpointBase>
-  readonly notaryCursors: ReadonlyMap<string, NotaryCursor>
+  readonly anchors: readonly AnchorStatement[]
+  readonly checkpointBases: ReadonlyMap<string, LogCheckpointBase>
+  readonly serviceCursors: ReadonlyMap<string, ServiceCursor>
   readonly genesis: unknown
   readonly facts: ReadonlyMap<string, ReadonlyMap<string, SignedFact>>
   readonly outbox: readonly StoredOutboxItem[]
@@ -90,15 +95,20 @@ export class LogSessionStore {
     this.#del(`f/${seg(domain)}/${factId}`)
   }
 
-  putNotaryBase(domain: string, base: NotaryCheckpointBase): void { this.#put(`rb/${seg(domain)}`, base) }
-  dropNotaryBase(domain: string): void { this.#del(`rc/${seg(domain)}`); this.#del(`rb/${seg(domain)}`) }
+  putCheckpointBase(domain: string, base: LogCheckpointBase): void { this.#put(`cb/${seg(domain)}`, base) }
+  dropCheckpointBase(domain: string): void { this.#del(`sc/${seg(domain)}`); this.#del(`cb/${seg(domain)}`) }
 
+  /** An entry as received (a private domain's envelope, an authority fact), keyed by its id. */
   putReceived(entry: StoredLogEntry): void {
-    this.#put(`r/${seg(entry.domain)}/${notaryTimeKey(entry.receipt.receivedAtMs)}-${entry.factId}`, entry)
+    this.#put(`r/${seg(entry.domain)}/${entry.factId}`, entry)
   }
 
-  putNotaryCursor(domain: string, cursor: NotaryCursor): void {
-    this.#put(`rc/${seg(domain)}`, cursor)
+  putAnchor(statement: AnchorStatement): void {
+    this.#put(`a/${seg(statement.domain)}/${statement.signer.slice(0, 64)}/${pad(statement.seq)}-${bytesKey(statement.signature)}`, statement)
+  }
+
+  putServiceCursor(domain: string, cursor: ServiceCursor): void {
+    this.#put(`sc/${seg(domain)}`, cursor)
   }
 
   /**
@@ -125,8 +135,9 @@ export class LogSessionStore {
     if (genesisBytes === null) return null
     const facts = new Map<string, Map<string, SignedFact>>()
     const received: StoredLogEntry[] = []
-    const notaryBases = new Map<string, NotaryCheckpointBase>()
-    const notaryCursors = new Map<string, NotaryCursor>()
+    const anchors: AnchorStatement[] = []
+    const checkpointBases = new Map<string, LogCheckpointBase>()
+    const serviceCursors = new Map<string, ServiceCursor>()
     const outbox: StoredOutboxItem[] = []
     const groupKeys: LoadedSessionState['groupKeys'][number][] = []
     for await (const e of this.#store.iteratePrefix!(this.#prefix)) {
@@ -135,8 +146,9 @@ export class LogSessionStore {
       const parts = rest.split('/')
       switch (parts[0]) {
         case 'r': received.push(value as StoredLogEntry); break
-        case 'rb': notaryBases.set(decodeURIComponent(parts[1]!), value as NotaryCheckpointBase); break
-        case 'rc': notaryCursors.set(decodeURIComponent(parts[1]!), value as NotaryCursor); break
+        case 'a': anchors.push(value as AnchorStatement); break
+        case 'cb': checkpointBases.set(decodeURIComponent(parts[1]!), value as LogCheckpointBase); break
+        case 'sc': serviceCursors.set(decodeURIComponent(parts[1]!), value as ServiceCursor); break
         case 'f': {
           const domain = decodeURIComponent(parts[1]!)
           let m = facts.get(domain)
@@ -157,7 +169,7 @@ export class LogSessionStore {
     outbox.sort((a, b) => a.seq - b.seq)
     this.#outboxSeq = Math.max(this.#outboxSeq, outbox.at(-1)?.seq ?? 0)
     return {
-      received, notaryCursors, notaryBases,
+      received, anchors, checkpointBases, serviceCursors,
       genesis: decodeKernelCbor(genesisBytes),
       facts,
       outbox,

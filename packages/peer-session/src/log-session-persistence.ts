@@ -1,6 +1,6 @@
-import { LOG_CHECKPOINT_FORMAT, type NotaryCheckpointBase } from './log-session-checkpoint-format.js'
+import { LOG_CHECKPOINT_FORMAT, type LogCheckpointBase } from './log-session-checkpoint-format.js'
 import type { StoredLogEntry } from './log-session-types.js'
-import type { NotaryCursor } from './log-session-store.js'
+import type { AnchorStatement } from './log-anchors.js'
 import { verifySignedFact, type SignedFact } from '@chronolog/kernel'
 import { AUTHORITY_DOMAIN } from './datalog-authority.js'
 import type { LogSessionStore } from './log-session-store.js'
@@ -9,9 +9,12 @@ import { computeGenesisLogId } from './log-session-genesis.js'
 import type { LogSession } from './log-session.js'
 
 export interface LogSessionPersistenceAccess {
-  readonly notaryCursors: Map<string, NotaryCursor>
-  readonly notaryBases: Map<string, NotaryCheckpointBase>
-  ingestNotary(domain: string, entries: readonly StoredLogEntry[], source?: 'service' | 'store'): Promise<{ added: number; locked: boolean }>
+  readonly serviceCursors: Map<string, string>
+  readonly anchorCursors: Map<string, string>
+  readonly checkpointBases: Map<string, LogCheckpointBase>
+  ingestEntries(domain: string, entries: readonly StoredLogEntry[], source?: 'service' | 'store'): Promise<{ added: number; locked: boolean }>
+  /** Take statements into their books without folding; returns the domains that took any. */
+  takeAnchors(statements: readonly AnchorStatement[]): Set<string>
   readonly store: LogSessionStore | null
   readonly logId: LogSession['logId']
   genesis: DomainLogGenesis | null
@@ -39,12 +42,13 @@ export async function restore(session: LogSessionPersistenceAccess): Promise<voi
     if (!byEpoch) session.groupKeys.set(k.group, (byEpoch = new Map<number, Uint8Array>()))
     byEpoch.set(k.epoch, k.key)
   }
-  for (const [d, c] of loaded.notaryCursors) session.notaryCursors.set(d, c)
-    for (const [d, b] of loaded.notaryBases) {
-      if (b.format === LOG_CHECKPOINT_FORMAT && b.logId === session.logId && b.domain === d) session.notaryBases.set(d,b)
-      else { session.notaryCursors.delete(d); session.store?.dropNotaryBase(d) }
+  for (const [d, c] of loaded.serviceCursors) { session.serviceCursors.set(d, c.entries); session.anchorCursors.set(d, c.anchors) }
+    for (const [d, b] of loaded.checkpointBases) {
+      if (b.format === LOG_CHECKPOINT_FORMAT && b.logId === session.logId && b.domain === d) session.checkpointBases.set(d,b)
+      else { session.serviceCursors.delete(d); session.anchorCursors.delete(d); session.store?.dropCheckpointBase(d) }
     }
-    for (const domain of [AUTHORITY_DOMAIN, ...session.domainSpecs.keys()]) await session.ingestNotary(domain, loaded.received.filter(e => e.domain === domain), 'store')
+    session.takeAnchors(loaded.anchors)
+    for (const domain of [AUTHORITY_DOMAIN, ...session.domainSpecs.keys()]) await session.ingestEntries(domain, loaded.received.filter(e => e.domain === domain), 'store')
   for (const [domain,facts] of loaded.facts) {
     const known = session.knownFacts.get(domain)
     if (!known) continue
@@ -64,7 +68,7 @@ export async function restore(session: LogSessionPersistenceAccess): Promise<voi
 
 /**
  * Take what other sessions over the same store wrote (a browser profile's sibling tabs): their
- * facts, group keys and settlements. Their outbox stays theirs to send. Returns the domains that
+ * facts, group keys and anchor statements. Their outbox stays theirs to send. Returns the domains that
  * changed, and notifies change listeners about them.
  */
 export async function syncFromStore(session: LogSessionPersistenceAccess): Promise<readonly string[]> {
@@ -81,17 +85,20 @@ export async function syncFromStore(session: LogSessionPersistenceAccess): Promi
   try {
     session.genesis ??= loaded.genesis as DomainLogGenesis
     if (session.genesis.logId !== session.logId || computeGenesisLogId(session.genesis) !== session.logId) throw new Error('SESSION_STORE_GENESIS_MISMATCH')
-    const authority = await session.ingestNotary(AUTHORITY_DOMAIN,loaded.received.filter(e => e.domain === AUTHORITY_DOMAIN), 'store')
+    const anchored = session.takeAnchors(loaded.anchors)
+    const authority = await session.ingestEntries(AUTHORITY_DOMAIN,loaded.received.filter(e => e.domain === AUTHORITY_DOMAIN), 'store')
+    // A sibling's cursors only page the service: take the further one's place (pulling again is harmless)
     const advance = (domain:string) => {
-      const next = loaded.notaryCursors.get(domain), prior = session.notaryCursors.get(domain)
-      if (!next || prior && next.throughMs <= prior.throughMs && next.afterMs <= prior.afterMs) return false
-      session.notaryCursors.set(domain,next)
+      const next = loaded.serviceCursors.get(domain)
+      if (!next || session.serviceCursors.has(domain)) return false
+      session.serviceCursors.set(domain, next.entries)
+      session.anchorCursors.set(domain, next.anchors)
       return true
     }
-    const authorityAdvanced = advance(AUTHORITY_DOMAIN)
+    const authorityAdvanced = advance(AUTHORITY_DOMAIN) || anchored.has(AUTHORITY_DOMAIN)
     for (const domain of session.domainSpecs.keys()) {
       const known = session.knownFacts.get(domain)!
-      const received = await session.ingestNotary(domain, loaded.received.filter(e => e.domain === domain), 'store')
+      const received = await session.ingestEntries(domain, loaded.received.filter(e => e.domain === domain), 'store')
       let added = received.added
       for (const [id,f] of loaded.facts.get(domain) ?? []) {
         if (known.has(id) || !verifySignedFact(f)) continue
@@ -99,7 +106,7 @@ export async function syncFromStore(session: LogSessionPersistenceAccess): Promi
         session.ingestClaims(f)
         added++
       }
-      if (!received.locked && advance(domain) || added || authority.added || authorityAdvanced) {
+      if (!received.locked && advance(domain) || added || authority.added || authorityAdvanced || anchored.has(domain)) {
         await session.rebuildDomainEngine(domain)
         changed.push(domain)
       }

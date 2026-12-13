@@ -1,3 +1,4 @@
+import { resolveSettlement, type ResolvedSettlement } from './log-anchors.js'
 import { epochKeyCommitment } from '@chronolog/crypto'
 import type { FactTarget } from '@chronolog/kernel'
 import { AUTHORITY_DOMAIN, genesisLogId, type AuthorityGenesis } from './datalog-authority.js'
@@ -74,5 +75,10 @@ export const AUTHORITY_SPEC: DomainSpec = {
   label: 'public',
   isDefaultDomain: true,
   topics: ['authority'],
-  order: 'arrival',
+}
+
+/** The settlement policy of `domain` (the authority domain follows the genesis's). */
+export function settlementOf(genesis: Pick<DomainLogGenesis, 'settlement' | 'domains'>, domain: string): ResolvedSettlement | null {
+  const spec = genesis.domains.find(d => d.domain === domain)
+  return resolveSettlement(spec?.settlement ?? genesis.settlement)
 }

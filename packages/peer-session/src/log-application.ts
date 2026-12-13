@@ -25,7 +25,7 @@ import type { ApplicationContent, ContentGetOptions } from './content.js'
 import type { casMirrorContentSource as casMirrorContentSourceFn } from './content-mirror.js'
 import { isPrivateContentReference, type BlobReference, type ContentPutInput, type ContentPutOptions } from './content-bytes.js'
 import { normalizeVerifiedCasNode, type CasMirrorClient, type MirrorCasNode } from './cas-mirror.js'
-import { DEFAULT_DERIVATION_DECIDERS, DEFAULT_HISTORY_RETENTION, MAX_WITHDRAW_FACTS, derivationDecidersOf, historyRetentionOf, type DerivationDecidersInput, type DerivationDecidersRegister, type GuestWritesRegister, type HistoryRetention, defaultJoinRoleOf, displayNameKey, effectiveRole, validDisplayName, recoveryShareCount, groupAdmits, inviteAccountDigest, inviteIdOf, isProposable, proposalEndorsements, proposalIdOf, quorumApproverAccounts, signInviteRedeem, type DelegableRole, type DelegationGrant, type DelegationViewChanges, type QuorumConfig, type ProposalRegister, type GroupPolicy, type BranchPolicy, type AdmissionMode, type ApprovalScope, type AuthorityAssertion, type AuthorityRole, type InviteRegister, type JoinAttestation, type JoinRequest, type ReleaseFile, type ReleaseRegister } from './datalog-authority.js'
+import { AUTHORITY_DOMAIN, DEFAULT_DERIVATION_DECIDERS, DEFAULT_HISTORY_RETENTION, MAX_WITHDRAW_FACTS, derivationDecidersOf, historyRetentionOf, type DerivationDecidersInput, type DerivationDecidersRegister, type GuestWritesRegister, type HistoryRetention, defaultJoinRoleOf, displayNameKey, effectiveRole, validDisplayName, recoveryShareCount, groupAdmits, inviteAccountDigest, inviteIdOf, isProposable, proposalEndorsements, proposalIdOf, quorumApproverAccounts, signInviteRedeem, type DelegableRole, type DelegationGrant, type DelegationViewChanges, type QuorumConfig, type ProposalRegister, type GroupPolicy, type BranchPolicy, type AdmissionMode, type ApprovalScope, type AuthorityAssertion, type AuthorityRole, type InviteRegister, type JoinAttestation, type JoinRequest, type ReleaseFile, type ReleaseRegister } from './datalog-authority.js'
 import { createSessionEffects, type LogSessionEffects } from './effect-release.js'
 import { openLogSqlBranch, type LogSqlBranch } from './log-sql-branch.js'
 import {
@@ -69,6 +69,7 @@ import {
   publishCheckpointClaim,
 } from './log-session.js'
 import type { SignedFact } from '@chronolog/kernel'
+import type { DomainFinality } from './log-session-types.js'
 
 export interface LogMember {
   readonly principalHex: string
@@ -316,22 +317,24 @@ export interface LogOperationInspection {
   /** Its outcome as folded here (provisional until finalized). */
   readonly materialized: LogMaterialized | null
   readonly retained: readonly never[]
-  /** Settled by the log service and folded in settled order. */
+  /** Inside its domain's final cut and folded in the final prefix. */
   readonly finalized: boolean
+  /** `accepted`: its signers accepted it but the cut has not passed it yet; `refused`: refused by the service or as late. */
+  readonly status: 'provisional' | 'accepted' | 'final' | 'refused'
   readonly excluded: boolean
 }
 
-/** A submitted write: durable here, folded provisionally, settled by the service later. */
+/** A submitted write: durable here, folded provisionally, final once its domain's signers decide it (docs/FINALITY.md). */
 export interface LogOperation {
   readonly id: string
   readonly operationId: string
   readonly stored: true
   inspect(): Promise<LogOperationInspection>
-  /** The outcome of folding it here (local first; the settled outcome can differ). */
+  /** The outcome of folding it here (local first; the final outcome can differ). */
   materialized(): Promise<LogMaterialized>
-  /** Retention receipts from peers: the log service's settlement is what makes a write durable here. */
+  /** Retention receipts from peers (none: anchor statements, not retention, make a write final). */
   retained(): Promise<readonly never[]>
-  /** The outcome once the log service settled it and the fold applied it in settled order. */
+  /** The outcome once it is final (or `rejected` with `late` or the service's code if refused). */
   finalized(options?: { readonly signal?: AbortSignal }): Promise<LogMaterialized>
 }
 
@@ -386,8 +389,8 @@ export interface LogEvent {
   /** Its outcome in this revision's fold. */
   readonly outcome: 'accepted' | 'rejected' | 'fuel_exhausted' | 'yielded'
   readonly reason: string | null
-  /** Where the log service settled it; `null` while provisional (its outcome can still change). */
-  readonly settlement: { readonly receivedAtMs: number } | null
+  /** Whether it is final (inside its domain's final cut; its outcome can no longer change). */
+  readonly final: boolean
 }
 
 export interface LogReadEventsOptions {
@@ -499,10 +502,10 @@ export interface LogHistoryPage {
   readonly more: boolean
 }
 
-type HistoryPlaces = Record<string, { readonly receivedAtMs: number; readonly factId: string }>
+type HistoryPlaces = Record<string, { readonly authorTimeMs: number; readonly factId: string }>
 
 function encodeHistoryCursor(places: HistoryPlaces): string {
-  return btoa(JSON.stringify(Object.fromEntries(Object.entries(places).map(([d, p]) => [d, [p.receivedAtMs, p.factId]]))))
+  return btoa(JSON.stringify(Object.fromEntries(Object.entries(places).map(([d, p]) => [d, [p.authorTimeMs, p.factId]]))))
     .replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
 }
 
@@ -514,12 +517,12 @@ function decodeHistoryCursor(cursor: string | undefined): HistoryPlaces {
   const places: HistoryPlaces = {}
   for (const [domain, place] of Object.entries(raw as Record<string, unknown>)) {
     const pair: unknown[] = Array.isArray(place) ? (place as unknown[]) : []
-    const [receivedAtMs, factId] = pair
-    if (pair.length !== 2 || typeof receivedAtMs !== 'number' || typeof factId !== 'string'
-      || !Number.isSafeInteger(receivedAtMs) || receivedAtMs < 0 || !/^[0-9a-f]{64}$/u.test(factId)) {
+    const [authorTimeMs, factId] = pair
+    if (pair.length !== 2 || typeof authorTimeMs !== 'number' || typeof factId !== 'string'
+      || !Number.isSafeInteger(authorTimeMs) || authorTimeMs < 0 || !/^[0-9a-f]{64}$/u.test(factId)) {
       throw Object.assign(new Error('HISTORY_CURSOR_INVALID'), { code: 'HISTORY_CURSOR_INVALID' })
     }
-    places[domain] = { receivedAtMs, factId }
+    places[domain] = { authorTimeMs, factId }
   }
   return places
 }
@@ -627,14 +630,11 @@ const outcomeOf = (opId: string, revision: LogRevision, outcomes: readonly Comma
 }
 
 /**
- * The events of folded commands across domains: settled writes in the order the service settled
- * them (statement time, then domain, height and position, as `history` pages them), then
- * provisional ones by author time; one event per update.
+ * The events of folded commands across domains: final writes in authored order (author time, then
+ * domain, as `history` pages them), then provisional ones by author time; one event per update.
  */
 function foldedEvents(commands: readonly FoldedCommand[]): readonly LogEvent[] {
-  const order = (c: FoldedCommand): readonly [number, number, number, number] => c.settlement !== undefined
-    ? [0, c.settlement.receivedAtMs, 0, 0]
-    : [1, c.authorTimeMs ?? 0, 0, 0]
+  const order = (c: FoldedCommand): readonly [number, number, number, number] => [c.final ? 0 : 1, c.authorTimeMs ?? 0, 0, 0]
   const sorted = commands.map((c, i) => ({ c, i, k: order(c) })).sort((a, b) =>
     a.k[0] - b.k[0] || a.k[1] - b.k[1] || (a.c.domain < b.c.domain ? -1 : a.c.domain > b.c.domain ? 1 : 0) || a.k[2] - b.k[2] || a.k[3] - b.k[3] || a.i - b.i)
   const out: LogEvent[] = []
@@ -653,7 +653,7 @@ function foldedEvents(commands: readonly FoldedCommand[]): readonly LogEvent[] {
         payload: part.input === undefined ? null : structuredClone(part.input),
         outcome: part.outcome,
         reason: part.reason ?? null,
-        settlement: c.settlement ?? null,
+        final: c.final,
       }))
     })
   }
@@ -1212,8 +1212,8 @@ export class LogApplicationSession {
       await this.#rotateStale().catch(() => undefined)
     }
     const commandOf = commandOfUpdate
-    // In the service's time, so writes from devices with wrong clocks still order as they happened
-    const authorTimeMs = submission.authorTimeMs ?? this.session.serviceNowMs()
+    // This device's clock, kept above the newest anchor statement (no service clock is trusted)
+    const authorTimeMs = submission.authorTimeMs ?? this.session.nextAuthorTime(domain)
     let target: { readonly kind: 'family'; readonly rootLogId: string } | undefined
     const publicDomain = this.genesis.domains.find(d => d.domain === domain)?.label === 'public'
     if (submission.target === 'family' && !publicDomain) {
@@ -1361,36 +1361,71 @@ export class LogApplicationSession {
     const wanted = topics === undefined || topics.length === 0 ? null : new Set(topics)
     const merged: SettledCommand[] = []
     /** Per domain, the last command scanned: matched or skipped, everything up to it was considered. */
-    const scanned: Record<string, { receivedAtMs: number; factId: string }> = {}
+    const scanned: Record<string, { authorTimeMs: number; factId: string }> = {}
     for (const { domain } of this.genesis.domains) {
       let after = places[domain]
       let taken = 0
       // Scan in pages: commands of other topics are skipped but still move the place on
       for (;;) {
-        const page = this.session.settledCommands(domain, { ...(after !== undefined ? { after } : {}), limit: 256 })
+        const page = this.session.finalCommands(domain, { ...(after !== undefined ? { after } : {}), limit: 256 })
         for (const command of page) {
-          scanned[domain] = { receivedAtMs: command.receivedAtMs, factId: command.factId }
+          scanned[domain] = { authorTimeMs: command.authorTimeMs ?? 0, factId: command.factId }
           if (wanted === null || command.parts.some(part => wanted.has(part.topic))) { merged.push(command); taken += 1 }
           // One past the page: whether there is more
           if (taken > max) break
         }
         if (page.length < 256 || taken > max) break
         const last = page[page.length - 1]!
-        after = { receivedAtMs: last.receivedAtMs, factId: last.factId }
+        after = { authorTimeMs: last.authorTimeMs ?? 0, factId: last.factId }
       }
     }
-    merged.sort((a, b) => a.receivedAtMs - b.receivedAtMs || (a.domain < b.domain ? -1 : a.domain > b.domain ? 1 : 0) || (a.factId < b.factId ? -1 : a.factId > b.factId ? 1 : 0))
+    merged.sort((a, b) => (a.authorTimeMs ?? 0) - (b.authorTimeMs ?? 0) || (a.domain < b.domain ? -1 : a.domain > b.domain ? 1 : 0) || (a.factId < b.factId ? -1 : a.factId > b.factId ? 1 : 0))
     const commands = merged.slice(0, max)
     // A domain moves to the last command it returned when some of its matches did not fit, else
     // past everything it scanned: the next page never rescans commands the filter skipped
     const cut = new Set(merged.slice(max).map(c => c.domain))
     const next = { ...places }
     for (const [domain, place] of Object.entries(scanned)) if (!cut.has(domain)) next[domain] = place
-    for (const c of commands) if (cut.has(c.domain)) next[c.domain] = { receivedAtMs: c.receivedAtMs, factId: c.factId }
+    for (const c of commands) if (cut.has(c.domain)) next[c.domain] = { authorTimeMs: c.authorTimeMs ?? 0, factId: c.factId }
     return { commands, next: encodeHistoryCursor(next), more: merged.length > max }
   }
 
-  /** Export the locally held receipts and signed facts. A sealed fact requested by id is disclosed as plaintext. */
+  /** A domain's finality here (docs/FINALITY.md); by default the default domain's. */
+  finality(domain?: string): DomainFinality {
+    return this.session.finality(domain ?? this.#defaultDomain())
+  }
+
+  #defaultDomain(): string {
+    return (this.genesis.domains.find(d => d.isDefaultDomain) ?? this.genesis.domains[0]!).domain
+  }
+
+  /**
+   * Resolve once every fact this device holds in the domain is final or refused (syncing, and
+   * signing as a signer, meanwhile). Never resolves for a domain whose policy is `'none'`.
+   */
+  async whenFinal(domain?: string, options: { readonly signal?: AbortSignal } = {}): Promise<DomainFinality> {
+    const d = domain ?? this.#defaultDomain()
+    const done = (): boolean => {
+      if (this.session.host !== null && this.session.pendingCount > 0) return false
+      return this.session.unfinalFacts(d) === 0
+    }
+    if (done()) return this.session.finality(d)
+    await new Promise<void>((resolve, reject) => {
+      const check = () => {
+        if (done()) { this.#settleWaiters.delete(check); resolve() }
+        else if (this.#closed || options.signal?.aborted === true) {
+          this.#settleWaiters.delete(check)
+          reject(new Error(this.#closed ? 'SESSION_CLOSED' : 'ABORTED'))
+        }
+      }
+      this.#settleWaiters.add(check)
+      options.signal?.addEventListener('abort', check, { once: true })
+      this.#kick(0)
+    })
+    return this.session.finality(d)
+  }
+
+  /** Export the locally held entries, anchor statements and signed facts. A sealed fact requested by id is disclosed as plaintext. */
   exportHistory(request: LogHistoryRequest): Promise<LogHistoryExport> {
     return this.session.exportHistory(request)
   }
@@ -1428,7 +1463,7 @@ export class LogApplicationSession {
     const engine = this.session.getEngine(record.domain)
     const outcomes: CommandOutcomeRecord[] = []
     for (let i = 0; i < record.parts; i++) {
-      const o = this.session.isFinal(record.domain,record.factId)
+      const o = this.session.factStatus(record.domain,record.factId) === 'final'
         ? this.session.settledOutcome(record.domain,record.factId,i) : engine.getOutcome(record.factId, i)
       if (o === undefined) return null
       outcomes.push(o)
@@ -1450,7 +1485,8 @@ export class LogApplicationSession {
         pending: materialized === null ? 'key' : null,
         materialized,
         retained: [],
-        finalized: this.session.isFinal(record.domain, record.factId) && materialized !== null,
+        finalized: this.session.factStatus(record.domain, record.factId) === 'final' && materialized !== null,
+        status: this.#status(record),
         excluded: false,
       }
     }
@@ -1469,13 +1505,20 @@ export class LogApplicationSession {
     }
   }
 
+  /** Where a write of this device stands (`refused`: the service refused it for good, or its signers refused it as late). */
+  #status(record: StoredOperation): 'provisional' | 'accepted' | 'final' | 'refused' {
+    if (this.session.refusalOf(record.factId) !== undefined) return 'refused'
+    const status = this.session.factStatus(record.domain, record.factId)
+    return status === 'unknown' ? 'provisional' : status
+  }
+
   #settled(record: StoredOperation, signal?: AbortSignal): Promise<LogMaterialized> {
     // Final, not merely settled: an earlier peer write still to be pulled could change the outcome.
     // A write the service refused for good is final too: it never reaches the log
     const read = (): LogMaterialized | null => {
       const refused = this.session.refusalOf(record.factId)
       if (refused !== undefined) return { opId: record.factId, revision: this.revision, outcome: 'rejected', rejectionCode: refused.code }
-      return this.session.isFinal(record.domain, record.factId) ? this.#outcomes(record) : null
+      return this.session.factStatus(record.domain, record.factId) === 'final' ? this.#outcomes(record) : null
     }
     const now = read()
     if (now !== null) return Promise.resolve(now)
@@ -1623,7 +1666,10 @@ export class LogApplicationSession {
     const authority = this.session.authority
     if (!authority) return []
     const latest = authority.latest()
-    const through = this.session.watermarkOf('authority')?.throughMs ?? -1
+    // Keys go out on the final authority: a provisional role could still be refused as late. A log
+    // whose authority has no signers ('none') is never final, so its latest state decides
+    const finality = this.session.finality(AUTHORITY_DOMAIN)
+    const through = finality.policy === null ? Number.MAX_SAFE_INTEGER : finality.finalThroughMs ?? -1
     const settled = authority.atTime(through)
     return this.members().filter(m => {
       if (m.principalHex === this.publicKeyHex || m.principalHex === except || !m.wrapKey ||
@@ -1637,7 +1683,7 @@ export class LogApplicationSession {
       if (latest.timeMs > through && this.#keySettlementTimer === null) this.#keySettlementTimer = setTimeout(() => {
         this.#keySettlementTimer = null
         this.#kick(0)
-      }, Math.max(1,latest.timeMs + this.genesis.watermarkLagMs - this.session.serviceNowMs()))
+      }, Math.min(60_000, Math.max(1, latest.timeMs + (finality.policy?.slackMs ?? 0) - this.session.nowMs())))
       return false
     })
   }
@@ -1809,15 +1855,15 @@ export class LogApplicationSession {
     if (account === null && !/^[0-9a-f]{64,}$/u.test(subject)) throw new Error('WITHDRAW_SUBJECT_INVALID: a key (hex) or account:<id>')
     const ids: string[] = []
     for (const { domain } of this.genesis.domains) {
-      let after: { receivedAtMs: number; factId: string } | undefined
+      let after: { authorTimeMs: number; factId: string } | undefined
       for (;;) {
-        const page = this.session.settledCommands(domain, { ...(after !== undefined ? { after } : {}), limit: 256 })
+        const page = this.session.finalCommands(domain, { ...(after !== undefined ? { after } : {}), limit: 256 })
         for (const c of page) {
           if (c.withdrawn === true) continue
           if (account !== null ? c.credentialAccount === account : c.authorHex === subject) ids.push(c.factId)
         }
         if (page.length < 256) break
-        after = { receivedAtMs: page[page.length - 1]!.receivedAtMs, factId: page[page.length - 1]!.factId }
+        after = { authorTimeMs: page[page.length - 1]!.authorTimeMs ?? 0, factId: page[page.length - 1]!.factId }
       }
     }
     if (ids.length > 0) await this.withdraw(ids)
@@ -2027,11 +2073,11 @@ export class LogApplicationSession {
   /**
    * Propose governance assertions (an approver; as `QuorumRequiredError.assertions` carries them).
    * This device endorses it; it applies as soon as the threshold is reached, here if this device's
-   * account is enough. Lapses after `expiresAtMs` (a week by the service's clock by default).
+   * account is enough. Lapses after `expiresAtMs` (a week by this device's clock by default).
    */
   async propose(assertions: readonly AuthorityAssertion[], options: { readonly expiresAtMs?: number } = {}): Promise<LogProposalResult> {
     const nonce = bytesToHex(crypto.getRandomValues(new Uint8Array(16)))
-    const expiresAtMs = options.expiresAtMs ?? this.session.serviceNowMs() + PROPOSAL_TTL_MS
+    const expiresAtMs = options.expiresAtMs ?? this.session.nowMs() + PROPOSAL_TTL_MS
     await this.#authority([{ relation: 'propose', nonce, expiresAtMs, assertions }])
     const proposalId = proposalIdOf(this.logId, nonce, assertions)
     return this.#proposalOutcome(proposalId)
@@ -2326,7 +2372,7 @@ export class LogApplicationSession {
     key.destroy()
     const maxUses = params.maxUses ?? 1
     // The service judges expiry by its clock: a week by that clock, whatever this device's says
-    const expiresAtMs = params.expiresAtMs ?? this.session.serviceNowMs() + 7 * 24 * 60 * 60 * 1000
+    const expiresAtMs = params.expiresAtMs ?? this.session.nowMs() + 7 * 24 * 60 * 60 * 1000
     await this.#authority([{
       relation: 'invite', publicKeyHex, role: params.role, maxUses, expiresAtMs,
       ...(params.accountId !== undefined ? { accountDigest: inviteAccountDigest(this.logId, params.accountId) } : {}),
@@ -2567,22 +2613,22 @@ export class LogApplicationSession {
   }
 
   /**
-   * Family-targeted command facts this device holds settled, across the public domains, exactly as
+   * Family-targeted command facts this device holds final, across the public domains, exactly as
    * signed: what a copy following this log, or a parent merging from it, imports. `after` is the
    * per-domain place a previous call returned (`next`).
    */
-  familyFacts(after: Readonly<Record<string, { readonly receivedAtMs: number; readonly factId: string }>> = {}, limit = 256): {
+  familyFacts(after: Readonly<Record<string, { readonly authorTimeMs: number; readonly factId: string }>> = {}, limit = 256): {
     readonly facts: readonly { readonly domain: string; readonly factId: string; readonly fact: SignedFact }[]
-    readonly next: Readonly<Record<string, { readonly receivedAtMs: number; readonly factId: string }>>
+    readonly next: Readonly<Record<string, { readonly authorTimeMs: number; readonly factId: string }>>
   } {
     const facts: { domain: string; factId: string; fact: SignedFact }[] = []
-    const next: Record<string, { receivedAtMs: number; factId: string }> = { ...after }
+    const next: Record<string, { authorTimeMs: number; factId: string }> = { ...after }
     for (const { domain, label } of this.genesis.domains) {
       if (label !== 'public') continue
       const page = this.session.familyFacts(domain, { ...(after[domain] !== undefined ? { after: after[domain] } : {}), limit })
       for (const f of page) {
         facts.push({ domain, factId: f.factId, fact: f.fact })
-        next[domain] = { receivedAtMs: f.receivedAtMs, factId: f.factId }
+        next[domain] = { authorTimeMs: f.authorTimeMs, factId: f.factId }
       }
     }
     return { facts, next }
@@ -2593,18 +2639,18 @@ export class LogApplicationSession {
    * service (`LogSession.fetchFamilyFacts`): what following and merging use, since a device that
    * started from a checkpoint holds only the facts after it.
    */
-  async fetchFamilyFacts(after: Readonly<Record<string, { readonly receivedAtMs: number; readonly factId: string }>> = {}, limit = 256): Promise<{
+  async fetchFamilyFacts(after: Readonly<Record<string, { readonly authorTimeMs: number; readonly factId: string }>> = {}, limit = 256): Promise<{
     readonly facts: readonly { readonly domain: string; readonly factId: string; readonly fact: SignedFact }[]
-    readonly next: Readonly<Record<string, { readonly receivedAtMs: number; readonly factId: string }>>
+    readonly next: Readonly<Record<string, { readonly authorTimeMs: number; readonly factId: string }>>
   }> {
     const facts: { domain: string; factId: string; fact: SignedFact }[] = []
-    const next: Record<string, { receivedAtMs: number; factId: string }> = { ...after }
+    const next: Record<string, { authorTimeMs: number; factId: string }> = { ...after }
     for (const { domain, label } of this.genesis.domains) {
       if (label !== 'public') continue
       const page = await this.session.fetchFamilyFacts(domain, { ...(after[domain] !== undefined ? { after: after[domain] } : {}), limit })
       for (const f of page) {
         facts.push({ domain, factId: f.factId, fact: f.fact })
-        next[domain] = { receivedAtMs: f.receivedAtMs, factId: f.factId }
+        next[domain] = { authorTimeMs: f.authorTimeMs, factId: f.factId }
       }
     }
     return { facts, next }
@@ -2661,11 +2707,11 @@ export class LogApplicationSession {
       if (this.#syncAgain) {
         this.#syncAgain = false
         void this.#cycle()
-      } else if (this.#settleWaiters.size > 0 && this.session.online && this.genesis.watermarkLagMs > 0) {
-        // A receipt can precede its watermark. The passage of time sends no
-        // push notice, even though a final outcome is now available to pull.
-        // Share one timer across callers and stop when the last one settles.
-        const delay = Math.min(5_000, this.genesis.watermarkLagMs + 50)
+      } else if (this.#settleWaiters.size > 0 && this.session.online && this.#settlementSlackMs() !== null) {
+        // Finality comes with signers' statements, some of which only the passage of time brings
+        // (a closing statement once a window passes): no push notice says so. Share one timer
+        // across callers and stop when the last one settles.
+        const delay = Math.min(5_000, this.#settlementSlackMs()! + 50)
         this.#kick(this.#intervalMs > 0 && !this.#pushed ? Math.min(delay, this.#intervalMs) : delay)
       } else if (this.#intervalMs > 0 && !this.#pushed) {
         this.#waitStreak = 0
@@ -2684,6 +2730,16 @@ export class LogApplicationSession {
       }
     })
     return this.#syncing
+  }
+
+  /** The shortest window of the log's settlement policies (null: nothing here is ever final). */
+  #settlementSlackMs(): number | null {
+    let out: number | null = null
+    for (const d of [AUTHORITY_DOMAIN, ...this.genesis.domains.map(x => x.domain)]) {
+      const slack = this.session.finality(d).policy?.slackMs
+      if (slack !== undefined) out = Math.min(out ?? slack, slack)
+    }
+    return out
   }
 
   /** Whether the last sync left work undone: writes not yet settled, an error, a missing key or a fold waiting for content. */
@@ -2810,7 +2866,7 @@ export class LogApplicationSession {
     const partConcurrency = 6
     const results = await Promise.all(Object.entries(response.bestCheckpoints).map(async ([domain, cp]) => {
       if (cp === null || cp.bundle === undefined) return
-      if (rebase !== undefined ? !rebase.has(domain) : (this.session.watermarkOf(domain) !== undefined || this.session.checkpointBaseOf(domain) !== undefined)) return
+      if (rebase !== undefined ? !rebase.has(domain) : (this.session.holdsFacts(domain) || this.session.checkpointBaseOf(domain) !== undefined)) return
       try {
         const parts: Uint8Array[] = []
         const { refs } = cp.bundle
@@ -2900,8 +2956,7 @@ export class LogApplicationSession {
       }
       out.push(await publishCheckpointClaim(host, this.logId, {
         domain: d,
-        throughMs: bundle.header.throughMs, authorityThroughMs: bundle.header.authorityThroughMs,
-        ...(bundle.header.lastAuthorKey ? {lastAuthorKey:bundle.header.lastAuthorKey} : {}),
+        throughMs: bundle.header.throughMs,
         stateRoot: bundle.stateRoot,
         signer: this.identity,
         bundle: { roots, refs },
@@ -2920,13 +2975,13 @@ export class LogApplicationSession {
     // A Paranoid log's readers replay: nothing to publish for them
     if (this.#checkpointEvery === 0 || !this.isAdministrator() || this.approvalScope === 'every') return
     for (const spec of this.session.domains) {
-      const tip = this.session.watermarkOf(spec.domain)
-      if (tip === undefined) continue
+      const tip = this.session.finality(spec.domain)
+      if (tip.finalThroughMs === null) continue
       const last = this.#checkpointedAt.get(spec.domain) ?? this.session.checkpointBaseOf(spec.domain)?.entryCount ?? 0
       // After a withdrawal at once: readers that started from a checkpoint wait for one without it
       const withdrawn = this.session.authority?.latest().registers.withdrawn.size ?? 0
       const withdrawnSince = withdrawn > (this.#checkpointedWithdrawn.get(spec.domain) ?? this.session.checkpointBaseOf(spec.domain)?.withdrawn ?? 0)
-      if (tip.count - last < this.#checkpointEvery && !withdrawnSince) continue
+      if (tip.finalCount - last < this.#checkpointEvery && !withdrawnSince) continue
       if (withdrawnSince && this.session.checkpointStale(spec.domain)) continue
       const lastTime = this.#checkpointTime.get(spec.domain)
       if (!withdrawnSince && this.#checkpointMinIntervalMs > 0 && lastTime !== undefined &&
@@ -2939,7 +2994,7 @@ export class LogApplicationSession {
         // A checkpoint is an optimization for readers: a failed one never fails the sync
         this.#noteRetryAfter(err)
         this.checkpointNotes.set(spec.domain, err instanceof Error ? err.message : String(err))
-        this.#checkpointedAt.set(spec.domain, tip.count)
+        this.#checkpointedAt.set(spec.domain, tip.finalCount)
       }
     }
   }
@@ -3484,7 +3539,7 @@ export class LogApplicationSession {
         await child.sync()
         const fin = await op.finalized()
         const parts = submission.updates.map(u => ({ topic: u.topic, command: branchCommandOfUpdate(u) }))
-        const settled = child.session.settledCommand(domain, op.id)
+        const settled = child.session.finalCommand(domain, op.id)
         const outcomes: LogBranchOutcome[] = parts.map((p, i) => {
           const sp = settled?.parts[i]
           return {

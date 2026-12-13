@@ -32,6 +32,7 @@ import {
   delegationViewEntries,
   evaluateAuthority,
   LogService,
+  publishExportedView,
   registerRowAt,
   registerRowChanges,
   registerRowPath,
@@ -85,10 +86,7 @@ beforeAll(async () => {
   homeGenesis = await createLog(host, { creator: homeOwner })
   for (let k = 0; k < CUTS; k++) {
     const grants = listing(k)
-    const view = await host.publishExportedView(homeGenesis.logId, signHostRequest({
-      action: 'publish_export', logId: homeGenesis.logId, issuedAtMs: Date.now(), signer: homeOwner,
-      body: { domain: 'public', viewName: 'delegation', entries: delegationViewEntries(grants), keyMode: 'order-keyed' as const },
-    }))
+    const view = await publishExportedView(host, homeGenesis.logId, homeOwner, { domain: 'public', viewName: 'delegation', entries: delegationViewEntries(grants), keyMode: 'order-keyed' as const })
     cuts.push({ view, grants })
   }
 }, 120_000)

@@ -7,6 +7,10 @@ import { createTransactionalEffectSink, type EffectSink } from './effect-deliver
 import { LogApplicationSession } from './log-application.js'
 import { LogService, admitPrincipal, createLog, createLogIdentity, generateEpochKey, groupEpoch } from './log-session.js'
 import { EFFECTS_PROGRAM_REF } from './effect-release.js'
+import { notaryPolicy } from './log-anchors.js'
+
+/** The service anchors alone with a short window, so writes become final within a test. */
+const quickFinality = (service: { info(): { readonly anchorKeyHex: string } }) => notaryPolicy(service.info().anchorKeyHex, { slackMs: 1_000, intervalMs: 0 })
 
 /** A payments program: each request names its effect by `ctx.effectId`, so a retry names the same one. */
 const PAYMENTS = `export default {
@@ -30,9 +34,9 @@ async function setup() {
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const owner = createLogIdentity()
   const writer = createLogIdentity()
-  const genesis = await createLog(host, {
+  const genesis = await createLog(host, { settlement: quickFinality(host),
     creator: owner,
-    domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['payments'], order: 'arrival' }],
+    domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['payments'] }],
   })
   await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.publicKeyHex, role: 'writer' })
   const device = new MemoryBytesStore()
@@ -63,9 +67,9 @@ describe('effects on the page log', () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity()
     const group = 'a1'.repeat(32), key = generateEpochKey()
-    const genesis = await createLog(host, {
+    const genesis = await createLog(host, { settlement: quickFinality(host),
       creator: owner, initialGroups: [groupEpoch(group, key)],
-      domains: [{ domain: 'app', label: group, isDefaultDomain: true, topics: ['payments', 'responses', 'effects'], order: 'arrival' }],
+      domains: [{ domain: 'app', label: group, isDefaultDomain: true, topics: ['payments', 'responses', 'effects'] }],
     })
     const open = async () => {
       const app = await LogApplicationSession.open({ genesis, host, identity: owner, store: new MemoryBytesStore(), syncIntervalMs: 0 })
@@ -117,7 +121,7 @@ describe('effects on the page log', () => {
     const releaseOp = await effects.request(request, { operationId: 'release-1' })
     expect(await releaseOp.materialized()).toMatchObject({ outcome: 'accepted' })
     expect(await effects.release(intention!.id)).toMatchObject({ kind: 'pending' })
-    await app.sync()
+    await releaseOp.finalized()
     const released = await effects.release(intention!.id)
     if (released.kind !== 'released') throw new Error(JSON.stringify(released))
     expect(released.release.record).toMatchObject({ effectId: intention!.id, destination: 'ledger', payload: { amount: 5, to: 'bob' } })
@@ -133,8 +137,7 @@ describe('effects on the page log', () => {
     const retried = await app.session.authorCommand({ domain: 'app', topic: 'payments', command: 'pay', input: { amount: 5, to: 'bob' }, commandId: 'pay-1' })
     expect(retried.provisionalOutcome?.status).toBe('accepted')
     expect(await intentions(app)).toHaveLength(1)
-    await effects.request(request, { operationId: 'release-2' })
-    await app.sync()
+    await (await effects.request(request, { operationId: 'release-2' })).finalized()
     const page = await effects.releases()
     expect(page).toMatchObject({ kind: 'final', more: false })
     expect(page.kind === 'final' && page.releases.map(r => r.record.effectId)).toEqual([intention!.id])
@@ -150,8 +153,7 @@ describe('effects on the page log', () => {
     // A second payment, the sink's reply lost after it committed, the device restarted
     await app.write('payments', 'pay', { amount: 7, to: 'carol' }, { operationId: 'pay-2' })
     const second = (await intentions(app)).find(i => i.payload.amount === 7)!
-    await effects.request({ effectId: second.id, payloadDigest: effectPayloadDigest(second.payload), destination: 'ledger' })
-    await app.sync()
+    await (await effects.request({ effectId: second.id, payloadDigest: effectPayloadDigest(second.payload), destination: 'ledger' })).finalized()
     let lose = true
     const lossy: EffectSink = { contract: sink.contract, lookup: r => sink.lookup(r),
       dispatch: async r => { const receipt = await sink.dispatch(r); if (lose) { lose = false; throw new Error('connection reset') } return receipt } }

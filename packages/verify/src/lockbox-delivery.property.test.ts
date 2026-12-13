@@ -24,6 +24,7 @@ import {
   groupEpoch,
   LogApplicationSession,
   LogService,
+  notaryPolicy,
   LogSession,
   type GroupLockbox,
   type LogPrincipalIdentity,
@@ -94,7 +95,9 @@ async function teamLog() {
   const key = generateEpochKey()
   const genesis = await createLog(host, {
     creator: owner,
-    domains: [{ domain: 'notes', label: GROUP, isDefaultDomain: true, topics: ['notes'], order: 'arrival' }],
+    // The service anchors alone with a short window: keys go out once admissions are final
+    settlement: notaryPolicy(host.info().anchorKeyHex!, { slackMs: 300, intervalMs: 0 }),
+    domains: [{ domain: 'notes', label: GROUP, isDefaultDomain: true, topics: ['notes'] }],
     initialGroups: [groupEpoch(GROUP, key)],
   })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
@@ -155,7 +158,11 @@ describe('concurrent key delivery (Layer 3)', () => {
             removed.add(leaving)
           }
         }
-        // Both devices catch up and deliver what is left
+        // Both devices catch up, wait for the admissions to be final and deliver what is left
+        await a.sync()
+        await b.sync()
+        await a.whenFinal('authority')
+        await b.whenFinal('authority')
         await a.sync()
         await b.sync()
         await a.sync()

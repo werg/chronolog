@@ -5,6 +5,10 @@ import { describe, expect, it } from 'vitest'
 import { LogApplicationSession } from './log-application.js'
 import { LogService, LogSession, createLog, createLogIdentity, restoreLog, type DomainLogGenesis, type StoredLogEntry } from './log-session.js'
 import { accountBanSubject, credentialPart, guestNamePart, guestStanding } from './datalog-authority.js'
+import { notaryPolicy } from './log-anchors.js'
+
+/** The service anchors alone with a short window, so writes become final within a test. */
+const quickFinality = (service: { info(): { readonly anchorKeyHex: string } }) => notaryPolicy(service.info().anchorKeyHex, { slackMs: 1_000, intervalMs: 0 })
 
 // Counts writes and remembers who the last one was: a member, or a guest (and its account)
 const GUESTBOOK = `export default {
@@ -20,9 +24,9 @@ async function guestbookPage() {
   const sequencer = createLogIdentity()
   const host = new LogService({ identity: sequencer, store: new MemoryBytesStore() })
   const owner = createLogIdentity()
-  const genesis = await createLog(host, { watermarkLagMs: 0,
+  const genesis = await createLog(host, { settlement: quickFinality(host),
     creator: owner,
-    domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['book', 'admin'], order: 'authored' }],
+    domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['book', 'admin'] }],
   })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
   const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() } })
@@ -39,14 +43,13 @@ async function historyOf(service: LogService, genesis: DomainLogGenesis) {
   const out = new Map<string,{entries: StoredLogEntry[]}>()
   for (const domain of ['authority', ...genesis.domains.map(d => d.domain)]) {
     const entries: StoredLogEntry[] = []
-    let afterMs = 0, afterFactId = ''
+    let cursor = '', anchorsAfter = ''
     for (;;) {
-      const page = await service.pullAfter(genesis.logId, domain, afterMs, { afterFactId })
+      const page = await service.pullAfter(genesis.logId, domain, cursor, { anchorsAfter })
       entries.push(...page.entries)
       if (!page.more) break
-      const last = page.entries.at(-1)!
-      afterMs = last.receipt.receivedAtMs
-      afterFactId = last.factId
+      cursor = page.next
+      anchorsAfter = page.nextAnchors
     }
     out.set(domain,{entries})
   }
@@ -68,7 +71,7 @@ describe('guest names', () => {
   it('a signed-in guest writes under the name it keeps, or anonymously; anyone\'s write carries no name', async () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity()
-    const genesis = await createLog(host, { watermarkLagMs: 0, creator: owner, domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['book'], order: 'authored' }] })
+    const genesis = await createLog(host, { settlement: quickFinality(host), creator: owner, domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['book'] }] })
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() } })
     await setup.bootFromHost()
@@ -225,11 +228,11 @@ describe('guest writes: writing to a public log without joining it', () => {
     expect((await book(replaying)).n).toBe(0)
     await Promise.all([reader.close(), replaying.close()])
     // The service dropped its body and keeps its place; it never sequences it again
-    const pulled = await host.pullAfter(genesis.logId, 'app', 0, { limit: 100 })
+    const pulled = await host.pullAfter(genesis.logId, 'app', '', { limit: 100 })
     const entry = pulled.entries.find(e => e.factId === settled.factId)!
     expect(entry.publicFact).toBeUndefined()
     expect(entry.encryptedEnvelope).toBeUndefined()
-    const body = owned.session.peerReceiptedEntries('app', [settled.factId])[0]!.entry.publicFact!
+    const body = (await owned.session.peerFacts('app', [settled.factId])).facts[0]!
     const again = await host.submitEntry(genesis.logId, { domain: 'app', publicFact: body })
     expect(again).toMatchObject({ ok: false, code: 'UNAUTHORIZED' })
     expect((again as { reason: string }).reason).toMatch(/FACT_WITHDRAWN/u)
@@ -244,8 +247,8 @@ describe('guest writes: writing to a public log without joining it', () => {
       const app = history.get('app')!
       const entries = withBody ? app.entries.map(e => (e.factId === settled.factId ? { ...e, publicFact: body } : e)) : app.entries
       await restoreLog({ service: restored, history: sourceOf(genesis, new Map([...history, ['app', { ...app, entries }]])), signer: owner })
-      const back = (await restored.pullAfter(genesis.logId, 'app', 0)).entries.find(e => e.factId === settled.factId)!
-      expect(back.receipt).toEqual(entry.receipt)
+      const back = (await restored.pullAfter(genesis.logId, 'app', '')).entries.find(e => e.factId === settled.factId)!
+      expect(back).toMatchObject({ factId: entry.factId, authorTime: entry.authorTime })
       expect(back.publicFact).toBeUndefined()
     }
     const other = history.get('app')!.entries.find(e => e.factId !== settled.factId && e.publicFact !== undefined)
@@ -447,9 +450,9 @@ describe('guest writes: writing to a public log without joining it', () => {
 it('runs admitted guests on native VFS, SQL, and proc-tree commands without granting writer standing', async context => {
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const owner = createLogIdentity()
-  const genesis = await createLog(host, { watermarkLagMs: 0,
+  const genesis = await createLog(host, { settlement: quickFinality(host),
     creator: owner,
-    domains: [{ domain: 'os', label: 'public', isDefaultDomain: true, topics: ['vfs', 'db', 'proc'], order: 'arrival' }],
+    domains: [{ domain: 'os', label: 'public', isDefaultDomain: true, topics: ['vfs', 'db', 'proc'] }],
   })
   const open = async (identity: typeof owner) => {
     const app = await LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })

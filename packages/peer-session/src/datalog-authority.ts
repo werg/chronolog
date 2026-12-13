@@ -1,4 +1,4 @@
-import { verifyNotaryExportedView, type NotaryExportedViewSignature } from './log-notary-signatures.js'
+import { verifyExportedViewCut, type ExportedViewCut } from './log-signatures.js'
 /** Authority changes are signed facts with notary receipts. Replay in receipt-time and fact-id order derives the registers used by admission. */
 import { bytesToHex, hexToBytes, sha256Sync, utf8 } from '@chronolog/canonical'
 import { signMLDSA65Sync, verifyMLDSA65Sync } from '@chronolog/crypto'
@@ -524,9 +524,9 @@ export type AuthorityAssertion =
       readonly alias: string
       readonly sourceLogId: string
       readonly viewName: string
-      /** The source log's genesis (`{ logId, notaryPublicKeyHex, ... }`); required to declare. */
+      /** The source log's genesis (`{ logId, creatorPublicKeyHex, ... }`); required to declare. Its creator signs every cut. */
       readonly sourceGenesis?: SourceGenesis
-      readonly cut: NotaryExportedViewSignature
+      readonly cut: ExportedViewCut
       /**
        * What changed in a `chronolog-delegation-view/v1` view since the cut the import holds (since
        * an empty view when it holds none, or is declared afresh): applied to the held grants they
@@ -1436,7 +1436,7 @@ export function partToAssertion(part: FactPart): AuthorityAssertion | null {
       if ((t.length !== 5 && t.length !== 6) || !isStr(t[0]) || !isStr(t[1]) || !isStr(t[2]) || typeof t[3] !== 'string' || !isStr(t[4])) return null
       if (t.length === 6 && typeof t[5] !== 'string') return null
       try {
-        const cut = decodeKernelCbor(hexToBytes(t[4])) as NotaryExportedViewSignature
+        const cut = decodeKernelCbor(hexToBytes(t[4])) as ExportedViewCut
         const sourceGenesis = t[3] === '' ? undefined : (decodeKernelCbor(hexToBytes(t[3])) as SourceGenesis)
         const grants = t.length === 6 ? changesFromCbor(decodeKernelCbor(hexToBytes(t[5] as string))) : undefined
         if (grants === null) return null
@@ -1666,7 +1666,7 @@ export interface GroupEpochRegister {
 /** The fields of a log genesis the authority reads; the whole record hashes to the log id. */
 export interface SourceGenesis {
   readonly logId: string
-  readonly notaryPublicKeyHex: string
+  readonly creatorPublicKeyHex: string
   readonly [field: string]: unknown
 }
 
@@ -1687,7 +1687,8 @@ function concatGenesis(body: Uint8Array): Uint8Array {
 export interface ImportRegister {
   readonly sourceLogId: string
   readonly viewName: string
-  readonly notaryPublicKeyHex: string
+  /** The key every cut must be signed by: the source log's creator. */
+  readonly exporterHex: string
   readonly cutTimeMs: number
   readonly root: string
   /** A delegation view's grants that hold, by view key (imported with its `grants`): the cut's, less those lapsed. */
@@ -3157,9 +3158,9 @@ export function applyAuthorityFact(
           if (!relay && (!source || source.logId !== a.sourceLogId || genesisLogId(source) !== a.sourceLogId)) {
             return reject('AUTHORITY_MALFORMED', 'the import genesis is not the source log genesis')
           }
-          const notaryPublicKeyHex = relay ? declared.notaryPublicKeyHex : source!.notaryPublicKeyHex
+          const exporterHex = relay ? declared.exporterHex : source!.creatorPublicKeyHex
           const cut = a.cut
-          if (!verifyNotaryExportedView(cut, notaryPublicKeyHex) || cut.logId !== a.sourceLogId || cut.viewName !== a.viewName) return reject('AUTHORITY_MALFORMED', 'invalid exported view signature')
+          if (!verifyExportedViewCut(cut, exporterHex) || cut.logId !== a.sourceLogId || cut.viewName !== a.viewName) return reject('AUTHORITY_MALFORMED', 'invalid exported view signature')
           if (relay && (cut.cutTimeMs < declared.cutTimeMs || (cut.cutTimeMs === declared.cutTimeMs && cut.viewRoot !== declared.root))) return reject('AUTHORITY_MALFORMED', 'stale or conflicting exported view')
           if (!has(relay ? 'read' : 'bind')) {
             return reject('AUTHORITY_UNAUTHORIZED', relay ? 'relaying an import cut needs read' : 'declaring an import needs bind')
@@ -3167,7 +3168,7 @@ export function applyAuthorityFact(
           const register: ImportRegister = {
             sourceLogId: a.sourceLogId,
             viewName: a.viewName,
-            notaryPublicKeyHex, cutTimeMs: cut.cutTimeMs, root: cut.viewRoot,
+            exporterHex, cutTimeMs: cut.cutTimeMs, root: cut.viewRoot,
           }
           if (a.grants === undefined) {
             next.imports.set(a.alias, register)

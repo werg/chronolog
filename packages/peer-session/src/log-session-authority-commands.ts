@@ -1,11 +1,12 @@
-import { DEFAULT_NOTARY_WATERMARK_LAG_MS, signNotaryCheckpoint, type NotaryReceipt, type NotaryExportedViewSignature } from './log-notary.js'
+import { signCheckpointClaim, signExportedViewCut, type ExportedViewCut } from './log-signatures.js'
+import { DEFAULT_SETTLEMENT } from './log-anchors.js'
 import { bytesToHex } from '@chronolog/canonical'
 import type { SignedFact } from '@chronolog/kernel'
-import { createAuthorityFact, type DelegationViewChanges, type SourceGenesis, type AuthorityAssertion, type AuthorityRole } from './datalog-authority.js'
+import { createAuthorityFact, signHostRequest, type DelegationViewChanges, type SourceGenesis, type AuthorityAssertion, type AuthorityRole } from './datalog-authority.js'
 import { type GroupLockbox, pseudonymHash } from './log-session-identity.js'
-import type { BootCheckpoint, DomainLogGenesis, CreateDomainLogOptions, AuthorityFactResult } from './log-session-types.js'
+import type { PublishedExportView, LogCheckpoint, DomainLogGenesis, CreateDomainLogOptions, AuthorityFactResult, StoredLogEntry } from './log-session-types.js'
 import { type GroupEpochSpec, computeGenesisLogId } from './log-session-genesis.js'
-import { type LogServiceApi, authorTimeOf } from './log-service-runtime.js'
+import { type LogServiceApi, type ExportedViewBody, authorTimeOf } from './log-service-runtime.js'
 
 async function settleAuthorityFact(
   service: LogServiceApi,
@@ -19,23 +20,20 @@ async function settleAuthorityFact(
 }
 
 /**
- * Create a log on `service`: build its genesis here (the service's notary key, a fresh nonce,
- * the log id hashing it all), sign the creator's facts for its first key groups, and open it.
+ * Build a log's genesis and the creator's first authority facts, with no service: its settlement
+ * policy, a fresh nonce and the log id hashing it all. `issuerPublicKeyHex` is the default trusted
+ * guest-attestation issuer. Members pass the genesis to `LogSession` (`genesis`) and exchange the
+ * facts over the peer fabric (`ingestPeerFacts`), or open it on a service (`openLog`).
  */
-export async function createLog(
-  service: LogServiceApi,
-  options: CreateDomainLogOptions & {
-    /** For a fork: roots of the parent log the child keeps (`OpenLogParams.retain`). */
-    readonly retain?: readonly string[]
-  },
-): Promise<DomainLogGenesis> {
-  const info = await service.info()
-  const createdAtMs = options.createdAtMs ?? info.nowMs
+export function buildLogGenesis(
+  options: CreateDomainLogOptions,
+  info: { readonly issuerPublicKeyHex?: string } = {},
+): { readonly genesis: DomainLogGenesis; readonly facts: readonly SignedFact[] } {
+  const createdAtMs = options.createdAtMs ?? Date.now()
   const body: Omit<DomainLogGenesis, 'logId'> = {
     v: 1,
-    watermarkLagMs: options.watermarkLagMs ?? DEFAULT_NOTARY_WATERMARK_LAG_MS,
     nonce: bytesToHex(globalThis.crypto.getRandomValues(new Uint8Array(16))),
-    notaryPublicKeyHex: info.notaryPublicKeyHex,
+    settlement: options.settlement ?? DEFAULT_SETTLEMENT,
     creatorPublicKeyHex: options.creator.publicKeyHex,
     createdAtMs,
     admissionPreset: options.admissionPreset ?? 'attestedAdmission',
@@ -45,10 +43,10 @@ export async function createLog(
       metadata: options.trustAxes?.metadata ?? 'default',
     },
     domains: options.domains ?? [
-      { domain: 'public', label: 'public', isDefaultDomain: true, topics: ['app'], order: 'authored' },
+      { domain: 'public', label: 'public', isDefaultDomain: true, topics: ['app'] },
     ],
     badNoticeThreshold: options.badNoticeThreshold ?? 2,
-    trustedIssuers: options.trustedIssuers ? [...options.trustedIssuers] : [info.notaryPublicKeyHex],
+    trustedIssuers: options.trustedIssuers ? [...options.trustedIssuers] : info.issuerPublicKeyHex !== undefined ? [info.issuerPublicKeyHex] : [],
     ...(options.creator.accountId !== undefined ? { creatorAccountId: options.creator.accountId } : {}),
     defaultSelfAdmitRole: options.defaultSelfAdmitRole ?? 'writer',
     // Only an open-admission log starts open to anyone; an attested log opens roles explicitly (`open_roles`)
@@ -65,6 +63,23 @@ export async function createLog(
   const facts = initial.length > 0
     ? [createAuthorityFact({ logId: genesis.logId, author: options.creator, authorTimeMs: createdAtMs, assertions: initial })]
     : []
+  return { genesis, facts }
+}
+
+/**
+ * Create a log on `service`: build its genesis here (its settlement policy, a fresh nonce, the log
+ * id hashing it all), sign the creator's facts for its first key groups, and open it. The service is
+ * only a store: it signs anchors only if the policy names its key (`notaryPolicy(info.anchorKeyHex)`).
+ */
+export async function createLog(
+  service: LogServiceApi,
+  options: CreateDomainLogOptions & {
+    /** For a fork: roots of the parent log the child keeps (`OpenLogParams.retain`). */
+    readonly retain?: readonly string[]
+  },
+): Promise<DomainLogGenesis> {
+  const info = await service.info()
+  const { genesis, facts } = buildLogGenesis({ ...options, createdAtMs: options.createdAtMs ?? info.nowMs }, info)
   return service.openLog({
     genesis,
     facts,
@@ -73,27 +88,28 @@ export async function createLog(
   })
 }
 
-/** Sign and publish a checkpoint of the settled state at the given receipt and authority cut. */
+/**
+ * Sign and publish a checkpoint of a domain's final state through `throughMs` (its final cut, as
+ * `LogSession.finality` reports it). The service keeps it only if `signer` is an owner or admin.
+ */
 export async function publishCheckpointClaim(
   service: LogServiceApi,
   logId: string,
   params: {
     readonly domain: string
-    readonly lastAuthorKey?: { readonly authorTime: number; readonly factId: string }
     readonly throughMs: number
-    readonly authorityThroughMs: number
     readonly stateRoot: string
     readonly signer: { readonly publicKey: Uint8Array; readonly signingSeed: Uint8Array }
     /** Where readers fetch the state (`LogSession.exportCheckpoint`'s bundle, put as content in parts). */
     readonly bundle?: { readonly roots: readonly string[]; readonly refs: readonly unknown[] }
   },
-): Promise<BootCheckpoint> {
+): Promise<LogCheckpoint> {
   const genesis = await service.genesisOf(logId)
   const spec = genesis.domains.find(d => d.domain === params.domain)
   if (spec === undefined) throw new Error(`UNKNOWN_DOMAIN:${params.domain}`)
-  const { domain, stateRoot, throughMs, authorityThroughMs, lastAuthorKey, bundle } = params
-  const notaryClaim = signNotaryCheckpoint(params.signer, { logId, domain, stateRoot, throughMs, authorityThroughMs, ...(lastAuthorKey ? { lastAuthorKey } : {}) })
-  return service.publishCheckpoint(logId, { domain, stateRoot, throughMs, authorityThroughMs, notaryClaim, ...(bundle ? { bundle } : {}) })
+  const { domain, stateRoot, throughMs, bundle } = params
+  const claim = signCheckpointClaim(params.signer, { logId, domain, stateRoot, throughMs })
+  return service.publishCheckpoint(logId, { domain, stateRoot, throughMs, claim, ...(bundle ? { bundle } : {}) })
 }
 
 /** `admitter` signs an `admit` fact for `principalHex`; the service sequences it with any lockboxes. */
@@ -124,7 +140,7 @@ export async function admitPrincipal(
     ],
   })
   const res = await settleAuthorityFact(service, logId, fact, params.lockboxes)
-  return { authorityTimeMs: res.entry.receipt.receivedAtMs, authorityRoot: res.authorityRoot }
+  return { authorityTimeMs: res.entry.authorTime, authorityRoot: res.authorityRoot }
 }
 
 async function rotate(
@@ -157,7 +173,7 @@ async function rotate(
   })
   const res = await settleAuthorityFact(service, logId, fact, lockboxes)
   const epochs = await service.getGroupEpochInfo(logId, next.group)
-  return { authorityTimeMs: res.entry.receipt.receivedAtMs, minWriteEpoch: epochs.minWriteEpoch, layer1WakeupsEmitted: res.epochWakeups }
+  return { authorityTimeMs: res.entry.authorTime, minWriteEpoch: epochs.minWriteEpoch, layer1WakeupsEmitted: res.epochWakeups }
 }
 
 /** Start a group's next epoch with a signed `group_epoch` fact (needs `admit`), storing its lockboxes with it. */
@@ -292,7 +308,7 @@ export async function addGroupPseudonyms(
     ],
   })
   const res = await settleAuthorityFact(service, logId, fact, params.lockboxes)
-  return { authorityTimeMs: res.entry.receipt.receivedAtMs }
+  return { authorityTimeMs: res.entry.authorTime }
 }
 
 /**
@@ -309,12 +325,12 @@ export async function activateForeignImport(
     readonly viewName: string
     /** The source log's genesis (`genesisOf(sourceLogId)`); required to declare the import. */
     readonly sourceGenesis?: DomainLogGenesis
-    readonly cut: NotaryExportedViewSignature
+    readonly cut: ExportedViewCut
     /** A delegation view's changes since the cut the import holds (`readDelegationImport`); a delegated import needs them. */
     readonly grants?: DelegationViewChanges
     readonly authorTimeMs?: number
   },
-): Promise<NotaryReceipt> {
+): Promise<StoredLogEntry> {
   const fact = createAuthorityFact({
     logId: targetLogId,
     author: params.activator,
@@ -332,5 +348,24 @@ export async function activateForeignImport(
     ],
   })
   const res = await settleAuthorityFact(service, targetLogId, fact)
-  return res.entry.receipt
+  return res.entry
+}
+
+/**
+ * Publish an exported view as the log's creator: the service computes the root the body describes
+ * (`draftExportedView`), the creator signs the cut over it, and the service stores the signed cut.
+ * Importers trust only cuts the source's creator signed.
+ */
+export async function publishExportedView(
+  service: LogServiceApi,
+  logId: string,
+  creator: { readonly publicKey: Uint8Array; readonly publicKeyHex: string; readonly signingSeed: Uint8Array },
+  body: ExportedViewBody,
+  options: { readonly nowMs?: () => number } = {},
+): Promise<PublishedExportView> {
+  const now = async () => options.nowMs?.() ?? (await service.info()).nowMs
+  const draft = await service.draftExportedView(logId, signHostRequest({ logId, action: 'publish_export', body, signer: creator, issuedAtMs: await now() }))
+  const cutTimeMs = await now()
+  const cut = signExportedViewCut(creator, { logId, domain: body.domain, viewName: body.viewName, cutTimeMs, viewRoot: draft.viewRoot })
+  return service.publishExportedView(logId, signHostRequest({ logId, action: 'publish_export', body: { ...body, cut }, signer: creator, issuedAtMs: await now() }))
 }

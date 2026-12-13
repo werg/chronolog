@@ -5,7 +5,7 @@ import {
   clearPureWasiProcV3Memo, executeWasiProcV3, putWasiProcV3Descriptor, putWasmContinuationProgram,
   WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE,
 } from '@chronolog/materializer'
-import { admitPrincipal, createLog, createLogIdentity, LogApplicationSession, LogService } from '@chronolog/peer-session'
+import { admitPrincipal, createLog, createLogIdentity, LogApplicationSession, LogService, notaryPolicy } from '@chronolog/peer-session'
 import { casRef, ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { compileWasmContinuationPrototype } from '../../../tools/prototypes/compile-wasm-continuation.js'
 
@@ -201,8 +201,9 @@ it('restores open endpoints, aliases, wait status and mappings in fresh quantum 
 it('replicates identical wasi_ext outputs, fuel and state roots on independent executing peers', async context => {
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const alice = createLogIdentity({ accountId: 'alice' }), bob = createLogIdentity({ accountId: 'bob' })
-  const genesis = await createLog(host, { creator: alice, domains: [
-    { domain: 'd', label: 'public', isDefaultDomain: true, topics: ['tool'], order: 'arrival' },
+  // The service signs the anchors: writes are final a second after their author time
+  const genesis = await createLog(host, { settlement: notaryPolicy(host.identity.publicKeyHex, { slackMs: 1_000, intervalMs: 0 }), creator: alice, domains: [
+    { domain: 'd', label: 'public', isDefaultDomain: true, topics: ['tool'] },
   ] })
   await admitPrincipal(host, genesis.logId, { admitter: alice, principalHex: bob.publicKeyHex, accountId: 'bob', role: 'writer' })
   const open = async (identity: typeof alice) => {

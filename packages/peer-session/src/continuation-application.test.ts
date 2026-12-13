@@ -6,6 +6,10 @@ import { MemoryBytesStore, putPackageDag } from '@chronolog/records'
 import { pinnedFixture } from '../../materializer/src/pinned-continuation-fixture.js'
 import { LogApplicationSession } from './log-application.js'
 import { createLog, createLogIdentity, generateEpochKey, groupEpoch, LogService } from './log-session.js'
+import { notaryPolicy } from './log-anchors.js'
+
+/** The service anchors alone with a short window, so writes become final within a test. */
+const quickFinality = (service: { info(): { readonly anchorKeyHex: string } }) => notaryPolicy(service.info().anchorKeyHex, { slackMs: 1_000, intervalMs: 0 })
 
 const reducer = readFileSync(new URL('../../materializer/src/fixtures/pinned-continuation-reducer.mjs', import.meta.url), 'utf8')
 
@@ -13,8 +17,8 @@ describe('a signed reducer command with a locally installed continuation adapter
   it('uses the same executed step as independent replay and never advances from a received claim alone', async () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity()
-    const genesis = await createLog(host, { watermarkLagMs: 0, creator: owner, domains: [
-      { domain: 'public', label: 'public', isDefaultDomain: true, topics: ['counter'], order: 'arrival' },
+    const genesis = await createLog(host, { settlement: quickFinality(host), creator: owner, domains: [
+      { domain: 'public', label: 'public', isDefaultDomain: true, topics: ['counter'] },
     ] })
     const e = await pinnedFixture(genesis.logId)
     const pkg = await putPackageDag(e.cas, { name: 'test/continuation', version: '1.0.0', runtime: 'esm-quickjs',
@@ -113,7 +117,7 @@ describe('a signed reducer command with a locally installed continuation adapter
         expect(app.session.interruptedFolds.get('public')).toMatchObject({
           reason: 'host-fault', factId: op.id, message: expect.stringContaining(code),
         })
-        expect(app.session.isFinal('public', op.id)).toBe(false)
+        expect(app.session.factStatus('public', op.id)).not.toBe('final')
         expect(await app.query('counter', null)).toBeNull()
       }
       expect(execute).toHaveBeenCalledOnce()
@@ -123,9 +127,9 @@ describe('a signed reducer command with a locally installed continuation adapter
   it('keeps private bindings and ungranted descriptor calls away from the installed runner', async () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity(), key = generateEpochKey(), group = 'a1'.repeat(32)
-    const genesis = await createLog(host, { watermarkLagMs: 0, creator: owner, domains: [
-      { domain: 'public', label: 'public', isDefaultDomain: true, topics: ['counter'], order: 'arrival' },
-      { domain: 'private', label: group, isDefaultDomain: false, topics: ['secret'], order: 'arrival' },
+    const genesis = await createLog(host, { settlement: quickFinality(host), creator: owner, domains: [
+      { domain: 'public', label: 'public', isDefaultDomain: true, topics: ['counter'] },
+      { domain: 'private', label: group, isDefaultDomain: false, topics: ['secret'] },
     ], initialGroups: [groupEpoch(group, key)] })
     const e = await pinnedFixture(genesis.logId)
     const pkg = await putPackageDag(e.cas, { name: 'test/continuation', version: '1.0.0', runtime: 'esm-quickjs',

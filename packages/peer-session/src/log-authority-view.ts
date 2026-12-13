@@ -1,11 +1,12 @@
 import { authorityGenesisOf } from './log-session-genesis.js'
-import { evaluateNotaryAuthority } from './log-notary.js'
-import type { DomainLogGenesis, StoredLogEntry } from './log-session-types.js'
-/** Replay verified authority receipts in (receivedAtMs, factId) order; index registers by receipt time. */
+import { evaluateLogAuthority } from './log-entries.js'
+import type { DomainLogGenesis } from './log-session-types.js'
+import type { SettlementSignerRole, SignerSegment } from './log-anchors.js'
+/** Replay verified authority facts in authored order (authorTime, factId); index registers by author time. */
 import { vString, type ReferenceResult } from '@chronolog/datalog'
-import type { SignedFact } from '@chronolog/kernel'
+import { computeFactId, type SignedFact } from '@chronolog/kernel'
 import { LOG_AUTHORITY_ACTIONS, logCapabilitiesOf } from '@chronolog/protocol'
-import { AuthorityRegisters, authorityPrincipals, canDecideDerivation, derivationDecidersOf, evaluateAuthority, guestStanding, type BindRegister, type DerivationDecidersRegister } from './datalog-authority.js'
+import { AuthorityRegisters, authorityPrincipals, effectiveRole, canDecideDerivation, derivationDecidersOf, evaluateAuthority, guestStanding, type BindRegister, type DerivationDecidersRegister } from './datalog-authority.js'
 
 export interface AuthorityAt {
   readonly timeMs: number
@@ -26,26 +27,80 @@ export function authorityAllows(evaluation: ReferenceResult, principalHex: strin
 export class LogAuthorityView {
   readonly #genesis: DomainLogGenesis
   readonly #initial: AuthorityRegisters
-  readonly #receipted = new Map<string, StoredLogEntry>()
-  #timeline: ReturnType<typeof evaluateNotaryAuthority> | undefined
+  /** Every authority fact this replica holds, by fact id. */
+  readonly #facts = new Map<string, SignedFact>()
+  /** Facts refused as late (`decideDomain`): never folded. */
+  #excluded: ReadonlySet<string> = new Set()
+  #timeline: ReturnType<typeof evaluateLogAuthority> | undefined
   readonly #times = new Map<number, AuthorityAt>()
+  #version = 0
 
   constructor(genesis: DomainLogGenesis) {
     this.#genesis = genesis
     this.#initial = AuthorityRegisters.initial(authorityGenesisOf(genesis))
   }
-  get size(): number { return this.#receipted.size }
-  has(factId: string): boolean { return this.#receipted.has(factId) }
+  get size(): number { return this.#facts.size }
+  /** Changes whenever the fold changes. */
+  get version(): number { return this.#version }
+  has(factId: string): boolean { return this.#facts.has(factId) }
   latest(): AuthorityAt { return this.atTime(this.latestTimeMs) }
+  /** The authority facts held (refused ones included). */
+  facts(): ReadonlyMap<string, SignedFact> { return this.#facts }
 
-  ingestReceipted(entries: readonly StoredLogEntry[]): number {
-    const added = entries.filter(e => !this.#receipted.has(e.factId))
-    if (!added.length) return 0
-    const timeline = evaluateNotaryAuthority(this.#genesis, [...this.#receipted.values(), ...added])
-    for (const e of added) this.#receipted.set(e.factId, e)
-    this.#timeline = timeline
+  /** Take authority facts (already checked); returns how many were new. */
+  ingest(facts: readonly SignedFact[]): number {
+    let added = 0
+    for (const fact of facts) {
+      const id = computeFactId(fact)
+      if (this.#facts.has(id)) continue
+      this.#facts.set(id, fact)
+      added++
+    }
+    if (added > 0) this.#refold()
+    return added
+  }
+
+  /** Leave out facts refused as late; returns whether the fold changed. */
+  exclude(refused: ReadonlySet<string>): boolean {
+    if (refused.size === this.#excluded.size && [...refused].every(id => this.#excluded.has(id))) return false
+    this.#excluded = new Set(refused)
+    this.#refold()
+    return true
+  }
+
+  #refold(): void {
+    this.#timeline = evaluateLogAuthority(this.#genesis, [...this.#facts].filter(([id]) => !this.#excluded.has(id)).map(([, f]) => f))
     this.#times.clear()
-    return added.length
+    this.#version++
+  }
+
+  /**
+   * The signers of a settlement policy per author time: its keys and every principal holding one of
+   * `roles` in the state before that time. Segments start where the set changes.
+   */
+  signerSegments(roles: readonly SettlementSignerRole[], keys: readonly string[]): SignerSegment[] {
+    const rules = authorityGenesisOf(this.#genesis)
+    const setOf = (regs: AuthorityRegisters): string[] => {
+      const out = new Set(keys)
+      if (roles.length > 0) {
+        for (const p of authorityPrincipals(regs)) {
+          const role = effectiveRole(regs, rules, p)
+          if (role !== null && (roles as readonly string[]).includes(role)) out.add(p)
+        }
+      }
+      return [...out].sort()
+    }
+    const segments: SignerSegment[] = [{ from: Number.NEGATIVE_INFINITY, signers: setOf(this.#initial) }]
+    if (roles.length === 0) return segments
+    for (const [ms, regs] of this.#timeline?.snapshots ?? []) {
+      const signers = setOf(regs)
+      const last = segments.at(-1)!
+      if (signers.length === last.signers.length && signers.every((s, i) => s === last.signers[i])) continue
+      // The state after the facts at `ms` holds for author times after it
+      if (last.from === ms + 1) segments[segments.length - 1] = { from: ms + 1, signers }
+      else segments.push({ from: ms + 1, signers })
+    }
+    return segments
   }
 
   get latestTimeMs(): number { return this.#timeline?.latestTimeMs ?? 0 }

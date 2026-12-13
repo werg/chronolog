@@ -96,7 +96,7 @@ async function runScenario(transport: 'direct' | 'http', s: Scenario, steps: rea
   const clock = { ms: BASE_MS + s.startOffset }
   const { api, service } = serviceOver(transport, () => clock.ms)
   const owner = createLogIdentity()
-  const genesis = await createLog(api, { creator: owner, domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['book'], order: 'authored' }] })
+  const genesis = await createLog(api, { creator: owner, domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['book'] }] })
   const logId = genesis.logId
   const limits = { windowMs: s.windowMs, perKey: s.perKey, perAccount: s.perAccount, perLog: s.perLog }
   const opened = await api.submitAuthorityFact(logId, createAuthorityFact({ logId, author: owner, authorTimeMs: clock.ms,

@@ -4,6 +4,10 @@ import { describe, expect, it } from 'vitest'
 import { LogApplicationSession } from './log-application.js'
 import { isDeterministicSandboxCode } from './log-programs.js'
 import { LogService, LogSession, createLog, createLogIdentity, type LogServiceApi } from './log-session.js'
+import { notaryPolicy } from './log-anchors.js'
+
+/** The service anchors alone with a short window, so writes become final within a test. */
+const quickFinality = (service: { info(): { readonly anchorKeyHex: string } }) => notaryPolicy(service.info().anchorKeyHex, { slackMs: 1_000, intervalMs: 0 })
 
 /**
  * A device that lacks something a fact's program needs (a content node it cannot fetch yet, a
@@ -26,9 +30,9 @@ const utf8 = (s: string) => new TextEncoder().encode(s)
 async function page() {
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const owner = createLogIdentity()
-  const genesis = await createLog(host, {
+  const genesis = await createLog(host, { settlement: quickFinality(host),
     creator: owner,
-    domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['doc'], order: 'authored' }],
+    domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['doc'] }],
   })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
   const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() } })
@@ -83,7 +87,7 @@ describe('a fold interrupted by a fault of this device', () => {
       domain: 'app', reason: 'missing-content', missing: [yes], factId: first.id,
       message: `FOLD_INTERRUPTED: waiting for content ${yes} (before fact ${first.id})`,
     }])
-    expect(reader.session.isFinal('app', first.id)).toBe(false)
+    expect(reader.session.factStatus('app', first.id)).not.toBe('final')
     // Still waiting after another sync while the content stays out of reach
     await reader.sync()
     expect(reader.status.interruptedFolds.map(i => i.factId)).toEqual([first.id])

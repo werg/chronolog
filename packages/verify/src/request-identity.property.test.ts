@@ -55,7 +55,7 @@ export default {
 async function pageLog(roles: readonly AuthorityRole[]) {
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const owner = createLogIdentity()
-  const genesis = await createLog(host, { creator: owner, domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['source', 'probe'], order: 'arrival' }] })
+  const genesis = await createLog(host, { creator: owner, domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['source', 'probe'] }] })
   const members: [AuthorityRole, LogPrincipalIdentity][] = [['owner', owner]]
   for (const role of roles) {
     const who = createLogIdentity()

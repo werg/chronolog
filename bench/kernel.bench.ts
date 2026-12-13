@@ -644,9 +644,9 @@ async function benchBootCatchupAndNegentropy() {
   }
 
   const genesis = await createLog(host, {
-    watermarkLagMs: 0, creator: alice,
+    creator: alice,
     admissionPreset: 'attestedAdmission',
-    domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['counter'], order: 'authored' }],
+    domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['counter'] }],
     initialGroups: [groupEpoch(groupId, epoch1Key)],
   })
   await admitPrincipal(host, genesis.logId, { admitter: alice, principalHex: bob.publicKeyHex, role: 'writer' })
@@ -695,10 +695,10 @@ async function benchBootCatchupAndNegentropy() {
     return (await aliceS.syncWithHost()).pushedCount
   }
   const firstPushed = await author(0, CHECKPOINT_COUNT)
-  const settled = await host.pullAfter(genesis.logId, 'app', 0)
-  const throughMs = Math.max(...settled.entries.map(e => e.receipt.receivedAtMs))
+  const settled = await host.pullAfter(genesis.logId, 'app', '')
+  const throughMs = Math.max(...settled.entries.map(e => e.authorTime))
   const cpRoot = await host.cas.put(utf8(`cp-${CHECKPOINT_COUNT}`), [], 'public')
-  await publishCheckpointClaim(host, genesis.logId, { domain: 'app', throughMs, authorityThroughMs: throughMs, stateRoot: cpRoot, signer: alice })
+  await publishCheckpointClaim(host, genesis.logId, { domain: 'app', throughMs, stateRoot: cpRoot, signer: alice })
   const pushed = firstPushed + (await author(CHECKPOINT_COUNT, REAL_ENTRIES))
   assert(pushed === REAL_ENTRIES, `expected ${REAL_ENTRIES} pushed, got ${pushed}`)
 

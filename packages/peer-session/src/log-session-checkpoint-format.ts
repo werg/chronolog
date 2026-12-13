@@ -8,23 +8,20 @@ import type { TransferredCasNode } from './log-session-types.js'
  * device stores from it. A bundle or stored base of any other format is unreadable: a reader
  * refuses the bundle, and a device drops the base and folds the domain again from the start.
  */
-export const LOG_CHECKPOINT_FORMAT = 'chronolog-notary-checkpoint/v1'
+export const LOG_CHECKPOINT_FORMAT = 'chronolog-log-checkpoint/v2'
 
-/** A settled domain fold, receipt-time cut, authority cut and its referenced content. */
-export interface NotaryCheckpointHeader {
+/** A domain's final fold through the final cut `throughMs` (author time) and its referenced content. */
+export interface LogCheckpointHeader {
   readonly format: typeof LOG_CHECKPOINT_FORMAT
   readonly logId: string
   readonly domain: string
   readonly throughMs: number
-  readonly authorityThroughMs: number
+  /** Facts the fold applied (those of an earlier checkpoint included). */
   readonly entryCount: number
-  readonly lastAuthorKey?: { readonly authorTime: number; readonly factId: string }
   readonly state: Omit<DomainFoldState, 'settledHeight'>
   readonly nodes: readonly string[]
   readonly withdrawn?: number
 }
-export interface NotaryCheckpointBase extends NotaryCheckpointHeader { readonly stateRoot: string }
-export type LogCheckpointHeader = NotaryCheckpointHeader
 
 /** A checkpoint ready to publish: the header, its root (what a claim signs) and the content it names. */
 export interface LogCheckpointBundle {
@@ -35,8 +32,8 @@ export interface LogCheckpointBundle {
   readonly nodes: readonly TransferredCasNode[]
 }
 
-/** Where a domain's settled fold starts when it booted from a checkpoint. */
-export type LogCheckpointBase = NotaryCheckpointBase
+/** Where a domain's final fold starts when it booted from a checkpoint. */
+export interface LogCheckpointBase extends LogCheckpointHeader { readonly stateRoot: string }
 
 /**
  * A checkpoint header's encoding: the log service's wire JSON, which keeps the registers' maps

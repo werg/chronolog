@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import fc from 'fast-check'
 import { QuickJsSandbox, seedStandardModules } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
-import { LogApplicationSession, LogService, LogSession, createLog, createLogIdentity } from '@chronolog/peer-session'
+import { LogApplicationSession, LogService, LogSession, createLog, createLogIdentity, notaryPolicy } from '@chronolog/peer-session'
 
 /**
  * Layer 3: merge equivalence of page-log SQL branches. Whatever statements a branch runs (some
@@ -36,9 +36,12 @@ const toSql = (s: Stmt): [string, (string | number)[]] => {
 async function sqlLog() {
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const owner = createLogIdentity()
+  // The service signs the anchors (both devices are the owner's): writes are final a second after
+  // their author time
   const genesis = await createLog(host, {
     creator: owner,
-    domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['db'], order: 'arrival' }],
+    settlement: notaryPolicy(host.identity.publicKeyHex, { slackMs: 1_000, intervalMs: 0 }),
+    domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['db'] }],
   })
   const store = new MemoryBytesStore()
   const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains,

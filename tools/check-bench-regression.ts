@@ -55,6 +55,7 @@ import {
   createLog,
   evaluateAuthority,
   publishCheckpointClaim,
+  publishExportedView,
   evaluateNotificationRules,
   readDelegationImport,
   replayAuthority,
@@ -489,13 +490,10 @@ async function measureDelegationImport(size: number): Promise<{
 }> {
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const homeOwner = createLogIdentity({ accountId: 'acct:home' })
-  const domains = [{ domain: 'notes', label: 'public', isDefaultDomain: true, topics: ['notes'], order: 'arrival' as const }]
+  const domains = [{ domain: 'notes', label: 'public', isDefaultDomain: true, topics: ['notes'] }]
   const home = await createLog(host, { creator: homeOwner, domains })
   const publish = (body: { entries: [string, Uint8Array][] } | { changes: { set: [string, Uint8Array][]; removed: string[] } }) =>
-    host.publishExportedView(home.logId, signHostRequest({
-      action: 'publish_export', logId: home.logId, issuedAtMs: Date.now(), signer: homeOwner,
-      body: { domain: 'notes', viewName: 'delegation', keyMode: 'order-keyed' as const, ...body },
-    }))
+    publishExportedView(host, home.logId, homeOwner, { domain: 'notes', viewName: 'delegation', keyMode: 'order-keyed' as const, ...body })
   const roster: DelegationGrant[] = Array.from({ length: size }, (_, i) => ({ accountId: `acct:member-${i}`, role: i % 10 === 0 ? 'admin' : 'writer' }))
   await publish({ entries: delegationViewEntries(roster) })
 
@@ -579,7 +577,7 @@ async function measureKeyDelivery(members: number): Promise<{ readonly deliver: 
   const owner = createLogIdentity()
   const group = 'd'.repeat(64)
   const key = generateEpochKey()
-  const genesis = await createLog(service, { creator: owner, domains: [{ domain: 'notes', label: group, isDefaultDomain: true, topics: ['notes'], order: 'arrival' }], initialGroups: [groupEpoch(group, key)] })
+  const genesis = await createLog(service, { creator: owner, domains: [{ domain: 'notes', label: group, isDefaultDomain: true, topics: ['notes'] }], initialGroups: [groupEpoch(group, key)] })
   const open = () => LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
   const admin = await open()
   admin.session.setGroupKey(group, 1, key)
@@ -739,8 +737,8 @@ async function checkLogSessionBatchedCatchup(): Promise<Record<string, number>> 
     },
   }
   const genesis = await createLog(host, {
-    creator: alice, watermarkLagMs: 0,
-    domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['counter'], order: 'authored' }],
+    creator: alice,
+    domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['counter'] }],
   })
   await admitPrincipal(host, genesis.logId, { admitter: alice, principalHex: bob.publicKeyHex, role: 'writer' })
 
@@ -762,10 +760,10 @@ async function checkLogSessionBatchedCatchup(): Promise<Record<string, number>> 
   }
   await author(0, 15)
   await aliceS.syncWithHost()
-  const settled = await host.pullAfter(genesis.logId, 'app', 0)
-  const throughMs = Math.max(...settled.entries.map(e => e.receipt.receivedAtMs))
+  const settled = await host.pullAfter(genesis.logId, 'app', '')
+  const throughMs = Math.max(...settled.entries.map(e => e.authorTime))
   const cpRoot = await host.cas.put(utf8('reg-cp-15'), [], 'public')
-  await publishCheckpointClaim(host, genesis.logId, { domain: 'app', throughMs, authorityThroughMs: throughMs, stateRoot: cpRoot, signer: alice })
+  await publishCheckpointClaim(host, genesis.logId, { domain: 'app', throughMs, stateRoot: cpRoot, signer: alice })
   await author(15, N)
   await aliceS.syncWithHost()
 

@@ -45,10 +45,8 @@ describe('@chronolog/kernel consensus takeover fences, fold upgrades, fuel hooks
       kind: 'sequencer',
       committee: new Set([primary.hex]),
       threshold: 1,
-      order: 'authored',
       authorityMode: 'linked',
       maxLinkLagMs: 60_000,
-      watermarkLagMs: 5_000,
       closedEnvironment: true,
       faultModel: { kind: 'single-sequencer', conditionalOnNonTakeover: true },
       takeoverClause: {

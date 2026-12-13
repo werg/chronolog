@@ -5,6 +5,10 @@ import { createSqliteCasDriver } from 'chronolog-db'
 import { SQLITE_PROVIDER_ID } from './builtin-providers.js'
 import { LogApplicationSession } from './log-application.js'
 import { LogService, LogSession, createLog, createLogIdentity } from './log-session.js'
+import { notaryPolicy } from './log-anchors.js'
+
+/** The service anchors alone with a short window, so writes become final within a test. */
+const quickFinality = (service: { info(): { readonly anchorKeyHex: string } }) => notaryPolicy(service.info().anchorKeyHex, { slackMs: 1_000, intervalMs: 0 })
 
 function countingSqlite(): { provider: BuiltinProvider<'chronolog:sqlite'>; loads: () => number } {
   let loads = 0
@@ -18,7 +22,7 @@ function countingSqlite(): { provider: BuiltinProvider<'chronolog:sqlite'>; load
 async function page(module: 'chronolog/sql' | 'chronolog/crdt', service?: ConstructorParameters<typeof LogService>[0]) {
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), ...service })
   const owner = createLogIdentity()
-  const genesis = await createLog(host, { creator: owner, domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['t'], order: 'arrival' }] })
+  const genesis = await createLog(host, { settlement: quickFinality(host), creator: owner, domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['t'] }] })
   const store = new MemoryBytesStore()
   const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas: new ContentAddressedStore({ store }), sandbox: new QuickJsSandbox() } })
   await setup.bootFromHost()

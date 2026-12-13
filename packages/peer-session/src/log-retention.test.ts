@@ -15,13 +15,16 @@ const COUNTER = `export default {
 }`
 
 const DAY = 86_400_000
+/** A short covering window: the owner's device anchors the log, and its writes are final a few seconds on. */
+const SLACK = 1_000
 
 async function counterPage(clock: { ms: number }) {
   const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now: () => clock.ms })
   const owner = createLogIdentity()
-  const genesis = await createLog(service, { watermarkLagMs: 0,
+  const genesis = await createLog(service, {
     creator: owner,
-    domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['count'], order: 'arrival' }],
+    domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['count'] }],
+    settlement: { signers: { roles: ['owner', 'admin'] }, slackMs: SLACK, intervalMs: 0 },
   })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
   const setup = new LogSession({ logId: genesis.logId, identity: owner, host: service, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() }, now: () => clock.ms })
@@ -39,8 +42,24 @@ async function writeMany(app: LogApplicationSession, n: number): Promise<void> {
   await app.sync()
 }
 
+/** Let every write's window pass (a burst is dated 1 ms apart) and have the owner's device close it: what it wrote is final. */
+async function settle(app: LogApplicationSession, clock: { ms: number }): Promise<void> {
+  clock.ms += 2_000 + SLACK
+  await app.sync()
+  await app.sync()
+}
+
 const count = async (app: LogApplicationSession) => (await app.query<{ n: number }>('count', null)).n
-const firstBody = async (service: LogService, logId: string) => (await service.pullAfter(logId,'app',0,{limit:1})).entries[0]!.publicFact
+const firstBody = async (service: LogService, logId: string) => (await service.pullAfter(logId, 'app', '', { limit: 1 })).entries[0]!.publicFact
+/** The body of the newest entry the service holds for the domain. */
+const lastBody = async (service: LogService, logId: string) => {
+  let cursor = ''
+  for (;;) {
+    const page = await service.pullAfter(logId, 'app', cursor)
+    if (!page.more) return page.entries.at(-1)?.publicFact
+    cursor = page.next
+  }
+}
 
 describe('history retention', () => {
   it('drops old bodies behind the second-newest checkpoint; a reader behind them starts again from the newest one', async () => {
@@ -58,20 +77,22 @@ describe('history retention', () => {
     clock.ms++
     await writeMany(owned, 1_100)
     // Young history is kept, whatever the checkpoints
-    await owned.publishCheckpoint('app')
-    clock.ms++
+    await settle(owned, clock)
+    expect(await owned.publishCheckpoint('app')).toHaveLength(1)
     await writeMany(owned, 5)
-    await owned.publishCheckpoint('app')
+    await settle(owned, clock)
+    expect(await owned.publishCheckpoint('app')).toHaveLength(1)
     expect(await firstBody(service,genesis.logId)).toBeDefined()
 
     // Two days on, the next checkpoint lets the old bodies behind the one before it go
     clock.ms += 2 * DAY
     await writeMany(owned, 5)
+    await settle(owned, clock)
     const [cp] = await owned.publishCheckpoint('app')
     expect(cp).toBeDefined()
     expect(await firstBody(service,genesis.logId)).toBeUndefined()
     // Newer than the second-newest checkpoint: kept
-    expect((await service.pullAfter(genesis.logId,'app',clock.ms,{limit:1})).entries[0]?.publicFact).toBeDefined()
+    expect(await lastBody(service, genesis.logId)).toBeDefined()
 
     // The reader is behind what the service keeps: it starts again from the newest checkpoint
     await reader.sync()
@@ -105,9 +126,9 @@ describe('history retention', () => {
       await owned.sync()
       // Checkpoints still come (a Paranoid log's readers replay all the same)
       for (let i = 0; i < 3; i++) {
-        clock.ms++
         await writeMany(owned, 2)
-        await owned.publishCheckpoint('app')
+        await settle(owned, clock)
+        expect(await owned.publishCheckpoint('app')).toHaveLength(1)
       }
       expect(await firstBody(service,genesis.logId)).toBeDefined()
       await owned.close()

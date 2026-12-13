@@ -20,6 +20,7 @@ import {
   LogApplicationSession,
   LogService,
   setDefaultJetRegistry,
+  notaryPolicy,
 } from '@chronolog/peer-session'
 import { connectLogApplication, serveLogApplication } from '@chronolog/peer-session/log-service'
 import { casRef, ContentAddressedStore, MemoryBytesStore, putTreeDag } from '@chronolog/records'
@@ -158,9 +159,10 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
     const runInFreshLog = async () => {
       const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
       const alice = createLogIdentity({ accountId: 'alice' })
-      const genesis = await createLog(host, {
+      // The service signs the anchors: writes are final a second after their author time
+      const genesis = await createLog(host, { settlement: notaryPolicy(host.identity.publicKeyHex, { slackMs: 1_000, intervalMs: 0 }),
         creator: alice,
-        domains: [{ domain: 'd', label: 'public', isDefaultDomain: true, topics: ['tool'], order: 'arrival' }],
+        domains: [{ domain: 'd', label: 'public', isDefaultDomain: true, topics: ['tool'] }],
       })
       const app = await LogApplicationSession.open({
         genesis,
@@ -208,9 +210,10 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const alice = createLogIdentity({ accountId: 'alice' })
     const bob = createLogIdentity({ accountId: 'bob' })
-    const genesis = await createLog(host, {
+    // The service signs the anchors: writes are final a second after their author time
+    const genesis = await createLog(host, { settlement: notaryPolicy(host.identity.publicKeyHex, { slackMs: 1_000, intervalMs: 0 }),
       creator: alice,
-      domains: [{ domain: 'os', label: 'public', isDefaultDomain: true, topics: ['proc/p1', 'proc/p2'], order: 'arrival' }],
+      domains: [{ domain: 'os', label: 'public', isDefaultDomain: true, topics: ['proc/p1', 'proc/p2'] }],
     })
     await admitPrincipal(host, genesis.logId, { admitter: alice, principalHex: bob.publicKeyHex, role: 'writer', accountId: 'bob' })
 
@@ -402,9 +405,10 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const alice = createLogIdentity({ accountId: 'alice' })
     const bob = createLogIdentity({ accountId: 'bob' })
-    const genesis = await createLog(host, {
+    // The service signs the anchors: writes are final a second after their author time
+    const genesis = await createLog(host, { settlement: notaryPolicy(host.identity.publicKeyHex, { slackMs: 1_000, intervalMs: 0 }),
       creator: alice,
-      domains: [{ domain: 'os', label: 'public', isDefaultDomain: true, topics: ['vfs', 'procs'], order: 'arrival' }],
+      domains: [{ domain: 'os', label: 'public', isDefaultDomain: true, topics: ['vfs', 'procs'] }],
     })
     await admitPrincipal(host, genesis.logId, { admitter: alice, principalHex: bob.publicKeyHex, role: 'writer', accountId: 'bob' })
 
@@ -583,9 +587,10 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
     const prog = await compileWasmContinuationPrototype(rawWasm, { maxMemoryBytes: 256 * 1024, stackMemoryBytes: 64 * 1024, allowWasi: true })
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const alice = createLogIdentity({ accountId: 'alice' })
-    const genesis = await createLog(host, {
+    // The service signs the anchors: writes are final a second after their author time
+    const genesis = await createLog(host, { settlement: notaryPolicy(host.identity.publicKeyHex, { slackMs: 1_000, intervalMs: 0 }),
       creator: alice,
-      domains: [{ domain: 'os', label: 'public', isDefaultDomain: true, topics: ['procs', 'vfs'], order: 'arrival' }],
+      domains: [{ domain: 'os', label: 'public', isDefaultDomain: true, topics: ['procs', 'vfs'] }],
     })
     const app = await LogApplicationSession.open({
       genesis, identity: alice, host, store: new MemoryBytesStore(), syncIntervalMs: 0,
@@ -669,9 +674,10 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
 
     const identity = createLogIdentity({ accountId: 'jet-user' })
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
-    const genesis = await createLog(host, {
+    // The service signs the anchors: writes are final a second after their author time
+    const genesis = await createLog(host, { settlement: notaryPolicy(host.identity.publicKeyHex, { slackMs: 1_000, intervalMs: 0 }),
       creator: identity,
-      domains: [{ domain: 'os', label: 'public', isDefaultDomain: true, topics: ['vfs'], order: 'arrival' }],
+      domains: [{ domain: 'os', label: 'public', isDefaultDomain: true, topics: ['vfs'] }],
     })
     const app = await LogApplicationSession.open({
       genesis,
@@ -760,9 +766,10 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
 
     const alice = createLogIdentity({ accountId: 'alice-tty' })
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
-    const genesis = await createLog(host, {
+    // The service signs the anchors: writes are final a second after their author time
+    const genesis = await createLog(host, { settlement: notaryPolicy(host.identity.publicKeyHex, { slackMs: 1_000, intervalMs: 0 }),
       creator: alice,
-      domains: [{ domain: 'os', label: 'public', isDefaultDomain: true, topics: ['vfs', 'procs'], order: 'arrival' }],
+      domains: [{ domain: 'os', label: 'public', isDefaultDomain: true, topics: ['vfs', 'procs'] }],
     })
     const app = await LogApplicationSession.open({
       genesis,

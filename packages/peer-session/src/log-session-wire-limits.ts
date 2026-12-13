@@ -89,6 +89,6 @@ export function lockboxRecipientDigest(recipientHex: string): string {
 
 export const isGrantList = (g: readonly DelegationGrant[] | Pick<DelegationViewChanges, 'set' | 'removed'>): g is readonly DelegationGrant[] => Array.isArray(g)
 
-/** A settled command as `LogSession.settledCommands` reads it. */
+/** A final command as `LogSession.finalCommands` reads it. */
 /** The topic of the service's notice that a log settled new facts (see `LogService.signalListener`). */
 export const LOG_CHANGED_SIGNAL = '$log'

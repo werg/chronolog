@@ -3,6 +3,7 @@ import { QuickJsSandbox, seedStandardModules } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { createSqliteCasDriver } from 'chronolog-db'
 import { describe, expect, it } from 'vitest'
+import { notaryPolicy } from './log-anchors.js'
 import {
   LogService,
   LogSession,
@@ -43,7 +44,7 @@ describe('topics bound on-log to pinned modules', () => {
     const writer = createLogIdentity()
     const genesis = await createLog(host, {
       creator: owner,
-      domains: [{ domain: 'tasks', label: 'public', isDefaultDomain: true, topics: ['tasks'], order: 'arrival' }],
+      domains: [{ domain: 'tasks', label: 'public', isDefaultDomain: true, topics: ['tasks'] }],
     })
     await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.publicKeyHex, role: 'writer' })
 
@@ -106,7 +107,7 @@ describe('topics bound on-log to pinned modules', () => {
     const reader = createLogIdentity()
     const genesis = await createLog(host, {
       creator: owner,
-      domains: [{ domain: 'board', label: 'public', isDefaultDomain: true, topics: ['board'], order: 'arrival' }],
+      domains: [{ domain: 'board', label: 'public', isDefaultDomain: true, topics: ['board'] }],
     })
     await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: reader.publicKeyHex, role: 'writer' })
     const a = await device(host, genesis, owner)
@@ -153,7 +154,7 @@ describe('topics bound on-log to pinned modules', () => {
     const owner = createLogIdentity()
     const genesis = await createLog(host, {
       creator: owner,
-      domains: [{ domain: 'board', label: 'public', isDefaultDomain: true, topics: ['board'], order: 'arrival' }],
+      domains: [{ domain: 'board', label: 'public', isDefaultDomain: true, topics: ['board'] }],
     })
     const a = await device(host, genesis, owner)
     await a.session.bootFromHost()
@@ -205,7 +206,7 @@ describe('topics bound on-log to pinned modules', () => {
     const owner = createLogIdentity()
     const genesis = await createLog(host, {
       creator: owner,
-      domains: [{ domain: 'feed', label: 'public', isDefaultDomain: true, topics: ['feed', 'other'], order: 'arrival' }],
+      domains: [{ domain: 'feed', label: 'public', isDefaultDomain: true, topics: ['feed', 'other'] }],
     })
     const a = await device(host, genesis, owner)
     await a.session.bootFromHost()
@@ -237,8 +238,10 @@ describe('topics bound on-log to pinned modules', () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity()
     const genesis = await createLog(host, {
+      // The service anchors alone with a short window: the final read below comes within the test
+      settlement: notaryPolicy(host.info().anchorKeyHex, { slackMs: 300, intervalMs: 0 }),
       creator: owner,
-      domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['counter', 'probe'], order: 'arrival' }],
+      domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['counter', 'probe'] }],
     })
     const a = await device(host, genesis, owner)
     await a.session.bootFromHost()
@@ -267,7 +270,7 @@ describe('topics bound on-log to pinned modules', () => {
     expect(a.session.getEngine('app').getTopicState('probe')).toEqual(expected)
     expect(await a.session.query('app', 'probe', input)).toEqual({ stored: expected, now: expected })
     expect(await a.session.queryAtSnapshot(a.session.captureSnapshot(), 'app', 'probe', input)).toEqual({ stored: expected, now: expected })
-    await a.session.syncWithHost()
+    await expect.poll(async () => { await a.session.syncWithHost(); return a.session.unfinalFacts('app') }, { timeout: 10_000, interval: 100 }).toBe(0)
     expect(await a.session.queryFinal('app', 'probe', input)).toMatchObject({ kind: 'final', value: { stored: expected, now: expected } })
   }, 120_000)
 
@@ -277,7 +280,7 @@ describe('topics bound on-log to pinned modules', () => {
     const stranger = createLogIdentity()
     const genesis = await createLog(host, {
       creator: owner,
-      domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['counter', 'probe'], order: 'arrival' }],
+      domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['counter', 'probe'] }],
     })
     const a = await device(host, genesis, owner)
     await a.session.bootFromHost()
@@ -325,7 +328,7 @@ describe('topics bound on-log to pinned modules', () => {
     const owner = createLogIdentity()
     const genesis = await createLog(host, {
       creator: owner,
-      domains: [{ domain: 'tasks', label: 'public', isDefaultDomain: true, topics: ['tasks'], order: 'arrival' }],
+      domains: [{ domain: 'tasks', label: 'public', isDefaultDomain: true, topics: ['tasks'] }],
     })
     const disk = new MemoryBytesStore()
     const local = new MemoryBytesStore()

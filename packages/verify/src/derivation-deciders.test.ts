@@ -15,7 +15,7 @@ import {
   WASI_PROCESS_DESCRIPTOR_FORMAT, WASI_PROCESS_PROFILE, putWasiProcessDescriptor,
 } from '@chronolog/materializer'
 import { MemoryBytesStore, casRef, putBlobDag, putPackageDag } from '@chronolog/records'
-import { LogApplicationSession } from '@chronolog/peer-session'
+import { LogApplicationSession, notaryPolicy } from '@chronolog/peer-session'
 import {
   accountBanSubject,
   admitPrincipal,
@@ -50,11 +50,12 @@ async function setup(context: TestContext) {
   const issuer = createLogIdentity()
   const host = new LogService({ identity: issuer, store: new MemoryBytesStore() })
   const owner = createLogIdentity({ accountId: 'owner' })
-  const genesis = await createLog(host, {
+  // The service signs the anchors: writes are final a second after their author time
+  const genesis = await createLog(host, { settlement: notaryPolicy(host.identity.publicKeyHex, { slackMs: 1_000, intervalMs: 0 }),
     creator: owner,
     trustedIssuers: [issuer.publicKeyHex],
     domains: [
-      { domain: 'os', label: 'public', isDefaultDomain: true, topics: ['process'], order: 'arrival' },
+      { domain: 'os', label: 'public', isDefaultDomain: true, topics: ['process'] },
     ],
   })
   const app = await LogApplicationSession.open({

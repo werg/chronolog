@@ -1,7 +1,7 @@
 import { bytesToHex } from '@chronolog/canonical'
-import { verifyNotaryCheckpoint, type NotaryReceipt } from './log-notary.js'
-import type { NotaryCursor } from './log-session-store.js'
-import type { NotaryCheckpointBase, NotaryCheckpointHeader } from './log-session-checkpoint-format.js'
+import { verifyCheckpointClaim } from './log-signatures.js'
+import type { DomainDecisions } from './log-anchors.js'
+import type { LogCheckpointBase, LogCheckpointHeader } from './log-session-checkpoint-format.js'
 import type { DomainFoldEngine, SignedFact } from '@chronolog/kernel'
 import { decodeCasNode } from '@chronolog/records'
 import { AUTHORITY_DOMAIN, effectiveRole, type AuthorityRole } from './datalog-authority.js'
@@ -14,9 +14,12 @@ import type { LogSession } from './log-session.js'
 
 export interface LogSessionCheckpointsAccess {
   readonly prunedBehind: Set<string>
-  readonly notaryBases: Map<string, NotaryCheckpointBase>
-  readonly notaryCursors: Map<string, NotaryCursor>
-  readonly notaryFacts: Map<string, Map<string, NotaryReceipt>>
+  readonly checkpointBases: Map<string, LogCheckpointBase>
+  readonly serviceCursors: Map<string, string>
+  readonly settledHistory: Map<string, readonly { readonly factId: string }[]>
+  finality: LogSession['finality']
+  /** Decide a domain's facts against the statements held (the authority's first). */
+  decide(domain: string): DomainDecisions | null
   readonly knownFacts: Map<string, Map<string, SignedFact>>
   readonly domainSpecs: Map<string, DomainSpec>
   authorityView: LogAuthorityView | null
@@ -32,7 +35,7 @@ export interface LogSessionCheckpointsAccess {
   readonly store: LogSessionStore | null
 }
 
-/** Export the settled fold and referenced content at the minimum of the verified authority and domain watermarks. */
+/** Export the final fold and referenced content at the domain's final cut. */
 export async function exportCheckpoint(session: LogSessionCheckpointsAccess, domain: string): Promise<LogCheckpointBundle | null> {
   if (!session.domainSpecs.has(domain)) throw new Error(`SESSION_UNKNOWN_DOMAIN:${domain}`)
   if (session.authorityView === null) return null
@@ -41,21 +44,17 @@ export async function exportCheckpoint(session: LogSessionCheckpointsAccess, dom
     if (!await session.verifyForRelease(domain)) return null
     const base = session.settledEngines.get(domain)
       const spec = session.domainSpecs.get(domain)!
-      const throughMs = Math.min(session.notaryCursors.get(domain)?.throughMs ?? -1, session.notaryCursors.get(AUTHORITY_DOMAIN)?.throughMs ?? -1)
-      if (throughMs < 0 || !base || session.staleCheckpoints.has(domain)) return null
-      const rows = [...(session.notaryFacts.get(domain) ?? [])].filter(([, r]) => r.receivedAtMs <= throughMs)
+      const throughMs = session.finality(domain).finalThroughMs
+      if (throughMs === null || !base || session.staleCheckpoints.has(domain)) return null
+      const rows = session.settledHistory.get(domain) ?? []
       if (rows.length !== base.applied) return null
-      const previous = session.notaryBases.get(domain)
-      let lastAuthorKey = previous?.lastAuthorKey
-      if (spec.order === 'authored') for (const [factId] of rows) {
-        const authorTime = session.knownFacts.get(domain)!.get(factId)!.authorTime ?? 0
-        if (!lastAuthorKey || authorTime > lastAuthorKey.authorTime || (authorTime === lastAuthorKey.authorTime && factId > lastAuthorKey.factId)) lastAuthorKey = { authorTime, factId }
-      }
+      const previous = session.checkpointBases.get(domain)
+      if (previous !== undefined && previous.throughMs >= throughMs && rows.length === 0) return null
       const { settledHeight: _kernelHeight, ...state } = base.engine.exportState()
       const { nodes, externalPublicRoots } = await contentClosure(session, state, spec.label === 'public')
-      const header: NotaryCheckpointHeader = { format: LOG_CHECKPOINT_FORMAT, domain, logId: session.logId,
-        state, nodes: nodes.map(n => n.hash), throughMs, authorityThroughMs: throughMs, entryCount: rows.length + (previous?.entryCount ?? 0),
-        withdrawn: session.authorityView!.latest().registers.withdrawn.size, ...(lastAuthorKey ? { lastAuthorKey } : {}) }
+      const header: LogCheckpointHeader = { format: LOG_CHECKPOINT_FORMAT, domain, logId: session.logId,
+        state, nodes: nodes.map(n => n.hash), throughMs, entryCount: rows.length + (previous?.entryCount ?? 0),
+        withdrawn: session.authorityView!.latest().registers.withdrawn.size }
       return { header, nodes, externalPublicRoots, stateRoot: checkpointStateRoot(header) }
   })
 }
@@ -69,7 +68,7 @@ const PAYLOAD_BUDGET = 2 * 1024 * 1024
 const MAX_PUBLIC_CHECKPOINT_INLINE_BYTES = 4 * 1024 * 1024
 
 /** Every content node the state references (`cas:sha256-…` values) and everything they link. */
-async function contentClosure(session: LogSessionCheckpointsAccess, state: NotaryCheckpointHeader['state'], isPublic: boolean): Promise<Pick<LogCheckpointBundle, 'nodes' | 'externalPublicRoots'>> {
+async function contentClosure(session: LogSessionCheckpointsAccess, state: LogCheckpointHeader['state'], isPublic: boolean): Promise<Pick<LogCheckpointBundle, 'nodes' | 'externalPublicRoots'>> {
   const cas = session.modulePrograms?.options.cas
   const externalPublicRoots: string[] = []
   if (cas === undefined) return { nodes: [], externalPublicRoots }
@@ -134,7 +133,11 @@ async function contentClosure(session: LogSessionCheckpointsAccess, state: Notar
   return { nodes: out, externalPublicRoots }
 }
 
-/** Verify the signed fold commitment and publisher role at the authority cut before installing the base. Refused domains replay instead. */
+/**
+ * Verify the signed fold commitment, and the publisher's role in the final authority at the cut,
+ * before installing the base. The cut must be inside the authority's final prefix here (so no later
+ * authority fact can change who could sign it). Refused domains replay instead.
+ */
 export async function installCheckpoints(session: LogSessionCheckpointsAccess,
   candidates: readonly { readonly checkpoint: BootCheckpoint; readonly bundle: Uint8Array }[],
   options?: {
@@ -160,33 +163,33 @@ export async function installCheckpoints(session: LogSessionCheckpointsAccess,
         const { header, nodes, headerText } = decodeCheckpointBundle(bundle)
         domain = header.domain
         if (header.format !== LOG_CHECKPOINT_FORMAT || header.logId !== session.logId || !session.domainSpecs.has(domain)) throw new Error('CHECKPOINT_NOT_THIS_LOG')
-        const claim = checkpoint.notaryClaim
-        if (!verifyNotaryCheckpoint(claim) || claim.logId !== session.logId || claim.domain !== domain || claim.throughMs !== header.throughMs || claim.authorityThroughMs !== header.authorityThroughMs || claim.lastAuthorKey?.authorTime !== header.lastAuthorKey?.authorTime || claim.lastAuthorKey?.factId !== header.lastAuthorKey?.factId || claim.stateRoot !== checkpointStateRoot(headerText) || claim.stateRoot !== checkpoint.stateRoot || checkpoint.throughMs !== claim.throughMs || checkpoint.authorityThroughMs !== claim.authorityThroughMs) throw new Error('CHECKPOINT_CLAIM_INVALID')
-        if (claim.authorityThroughMs !== claim.throughMs || claim.authorityThroughMs > (session.notaryCursors.get(AUTHORITY_DOMAIN)?.throughMs ?? -1)) throw new Error('CHECKPOINT_AUTHORITY_AHEAD')
-        const regs = session.authorityView!.atTime(claim.authorityThroughMs).registers
+        const claim = checkpoint.claim
+        if (!verifyCheckpointClaim(claim) || claim.logId !== session.logId || claim.domain !== domain || claim.throughMs !== header.throughMs || claim.stateRoot !== checkpointStateRoot(headerText) || claim.stateRoot !== checkpoint.stateRoot || checkpoint.throughMs !== claim.throughMs) throw new Error('CHECKPOINT_CLAIM_INVALID')
+        const authorityFinal = session.decide(AUTHORITY_DOMAIN)?.finalThroughMs ?? null
+        if (authorityFinal === null || claim.throughMs > authorityFinal) throw new Error('CHECKPOINT_AUTHORITY_AHEAD')
+        const regs = session.authorityView!.atTime(claim.throughMs).registers
         const role = effectiveRole(regs, genesis, bytesToHex(claim.signer))
         if (!role || !trustedRoles.has(role) || (role !== 'admin' && role !== 'owner')) throw new Error('CHECKPOINT_CLAIMER_UNTRUSTED')
         if (regs.approvalScope === 'every' || session.authorityView!.latest().registers.approvalScope === 'every') throw new Error('CHECKPOINT_PARANOID_LOG')
         if ((header.withdrawn ?? 0) < session.authorityView!.latest().registers.withdrawn.size) throw new Error('CHECKPOINT_WITHDRAWN')
         if (rebase.has(domain)) {
-          if (!session.prunedBehind.has(domain) || claim.throughMs <= (session.notaryCursors.get(domain)?.throughMs ?? -1)) throw new Error('CHECKPOINT_NOT_AHEAD')
-        } else if (session.notaryBases.has(domain) || session.notaryFacts.get(domain)?.size) throw new Error('CHECKPOINT_DOMAIN_NOT_EMPTY')
-        if (!Number.isSafeInteger(header.entryCount) || header.entryCount < 0 || (session.domainSpecs.get(domain)?.order === 'authored' && header.entryCount > 0 && !header.lastAuthorKey)) throw new Error('CHECKPOINT_ORDER_INVALID')
+          if (!session.prunedBehind.has(domain) || claim.throughMs <= (session.checkpointBases.get(domain)?.throughMs ?? -1)) throw new Error('CHECKPOINT_NOT_AHEAD')
+        } else if (session.checkpointBases.has(domain) || session.knownFacts.get(domain)?.size) throw new Error('CHECKPOINT_DOMAIN_NOT_EMPTY')
+        if (!Number.isSafeInteger(header.entryCount) || header.entryCount < 0) throw new Error('CHECKPOINT_COUNT_INVALID')
         const hashes = new Set(nodes.map(n => n.hash))
         if (nodes.length !== header.nodes.length || header.nodes.some(h => !hashes.has(h))) throw new Error('CHECKPOINT_CONTENT_INCOMPLETE')
         await session.modulePrograms?.options.cas.putManyVerified(nodes.map(n => ({ hash: n.hash, bytes: n.encoded, partition: n.partition })))
         const base = { ...header, stateRoot: claim.stateRoot }
         if (rebase.has(domain)) {
-          for (const [id,r] of session.notaryFacts.get(domain) ?? []) if (r.receivedAtMs <= claim.throughMs) {
+          for (const [id, fact] of session.knownFacts.get(domain) ?? []) if ((fact.authorTime ?? 0) <= claim.throughMs) {
             session.knownFacts.get(domain)?.delete(id)
             session.store?.deleteFact(domain,id)
-            session.notaryFacts.get(domain)?.delete(id)
           }
           session.prunedBehind.delete(domain)
         }
         session.settledEngines.delete(domain)
-        session.notaryBases.set(domain, base)
-        session.store?.putNotaryBase(domain, base)
+        session.checkpointBases.set(domain, base)
+        session.store?.putCheckpointBase(domain, base)
         await session.rebuildDomainEngine(domain)
         installed.push(domain)
       } catch (err) { refused.push({ domain, reason: err instanceof Error ? err.message : String(err) }) }

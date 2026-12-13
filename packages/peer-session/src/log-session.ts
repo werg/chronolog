@@ -1,16 +1,17 @@
 import { PULL_PAGE_ENTRIES } from './log-session-wire-limits.js'
 import type { ForeignImportCut } from './log-session-types.js'
-import { AUTHORITY_SPEC } from './log-session-genesis.js'
-import { validReceiptedEntry, type NotaryReceipt } from './log-notary.js'
-import type { StoredLogEntry } from './log-session-types.js'
-import type { NotaryCursor } from './log-session-store.js'
+import { AUTHORITY_SPEC, authorityGenesisOf, settlementOf } from './log-session-genesis.js'
+import { compareAuthored, entryFactId, validLogEntry } from './log-entries.js'
+import { AnchorBook, anchorStatementHash, verifyAnchorStatement, decideDomain, DEFAULT_SETTLEMENT, MAX_ANCHOR_COVERS, signAnchorStatement, type AnchorStatement, type DomainDecisions, type HeldFact, type ResolvedSettlement } from './log-anchors.js'
+import type { DomainFinality, FactStatus, LogCheckpoint, StoredLogEntry } from './log-session-types.js'
+import type { LogCheckpointBase } from './log-session-store.js'
 import { bytesToHex, sha256Sync } from '@chronolog/canonical'
 import { epochKeyCommitment } from '@chronolog/crypto'
 import type { IncrementalDatalogViews, RelationDeltaListener } from '@chronolog/datalog'
 import { computeFactId, verifyEnvelopeOuter, DomainFoldEngine, FoldInterruptedError, encodeKernelCbor, isEvidenceAssertionPart, verifySignedFact, type ApplyBatchParams, type ApplyBatchResult, type AuthorityOracle, type CommandOutcomeRecord, type CrossLogLink, type DomainProgram, type EncryptedFactEnvelope, type FactAssumption, type FactTarget, type NegentropyItem, type DomainFoldHeads, type SignedFact, type FoldInterruption, type FactPart, type UnsignedFact } from '@chronolog/kernel'
 import type { ContentAddressedStore } from '@chronolog/records'
 import { contentResourceHashes, decodeCasNode, plainCasTransferBody } from '@chronolog/records'
-import { AUTHORITY_DOMAIN, type BindRegister, createAuthorityFact, signHostRequest, type JoinAttestation, isBindConfig, credentialOf, credentialPart, guestNamePart, type DelegationGrant, type DelegationViewChanges, type AuthorityAssertion, type AuthorityRole, type HostRequestAction, type SignedHostRequest } from './datalog-authority.js'
+import { AUTHORITY_DOMAIN, applyAuthorityFact, evaluateAuthority, type BindRegister, createAuthorityFact, signHostRequest, type JoinAttestation, isBindConfig, credentialOf, credentialPart, guestNamePart, type DelegationGrant, type DelegationViewChanges, type AuthorityAssertion, type AuthorityRole, type HostRequestAction, type SignedHostRequest } from './datalog-authority.js'
 import { LogAuthorityView } from './log-authority-view.js'
 import { bindingDerivations, isDeterministicSandboxCode, ModulePrograms, type ModuleProgram } from './log-programs.js'
 import { LogSessionStore } from './log-session-store.js'
@@ -121,7 +122,7 @@ import {
   LOG_SERVICE_CONTENT_BATCH_PLAIN_BYTES,
   errorMessage,
 } from './log-session-wire-limits.js'
-import type { NotaryCheckpointBase, LogCheckpointBundle } from './log-session-checkpoint-format.js'
+import type { LogCheckpointBundle } from './log-session-checkpoint-format.js'
 import type { LogServiceApi } from './log-service-runtime.js'
 import type { LogHistoryRequest, LogHistoryExport } from './log-session-history.js'
 
@@ -239,6 +240,8 @@ export {
 export {
   createLog,
   publishCheckpointClaim,
+  publishExportedView,
+  buildLogGenesis,
   admitPrincipal,
   rotateGroupEpoch,
   removeMemberAndRotateGroup,
@@ -388,9 +391,17 @@ export class LogSession {
     this.logId = options.logId
     this.identity = options.identity
     this.#host = options.host ?? null
+    if (options.genesis !== undefined) {
+      if (options.genesis.logId !== options.logId || computeGenesisLogId(options.genesis) !== options.logId) throw new Error('SESSION_GENESIS_MISMATCH')
+      this.#genesis = options.genesis
+    }
     this.#onBindings = options.onBindings
     this.#now = options.now ?? Date.now
     this.#store = options.store === undefined ? null : new LogSessionStore(options.store, options.logId)
+    if (this.#genesis !== null) {
+      this.#store?.putGenesis(this.#genesis)
+      this.#ensureAuthorityView(this.#genesis)
+    }
     const modules = options.modules === undefined ? undefined : { ...options.modules }
     const derive = this.#deriveOptions = captureLogDeriveOptions(modules?.derive)
     if (modules !== undefined) this.#claimBacklog = []
@@ -545,59 +556,59 @@ export class LogSession {
   }
 
   /**
-   * A domain's settled commands in settled order, after `after` (a `(height, position)` place),
+   * A domain's final commands in authored order, after `after` (an `(authorTimeMs, factId)` place),
    * at most `limit`: who wrote each, when, its command parts (decrypted, for a private domain this
-   * session holds the key of) and each part's outcome in the settled fold (absent until folded).
+   * session holds the key of) and each part's outcome in the final fold (absent until folded).
    */
-  settledCommands(
+  finalCommands(
     domain: string,
-    { after, limit = 100 }: { readonly after?: { readonly receivedAtMs: number; readonly factId: string }; readonly limit?: number } = {},
+    { after, limit = 100 }: { readonly after?: { readonly authorTimeMs: number; readonly factId: string }; readonly limit?: number } = {},
   ): readonly SettledCommand[] {
     const history = this.#settledHistory.get(domain)
     if (history === undefined) return []
     const out: SettledCommand[] = []
-    const ordered = history.map((rec,i) => ({rec,i})).sort((a,b) => a.rec.receivedAtMs - b.rec.receivedAtMs || (a.rec.factId < b.rec.factId ? -1 : 1))
-    for (const {rec,i} of ordered) {
-      if (out.length >= limit) break
-      if (after !== undefined && (rec.receivedAtMs < after.receivedAtMs || (rec.receivedAtMs === after.receivedAtMs && rec.factId <= after.factId))) continue
+    for (let i = 0; i < history.length && out.length < limit; i++) {
+      const rec = history[i]!
+      if (after !== undefined && compareAuthored({ t: rec.fact.authorTime ?? 0, id: rec.factId }, { t: after.authorTimeMs, id: after.factId }) <= 0) continue
       out.push(this.#describeSettled(domain, history, i))
     }
     return out
   }
 
   /**
-   * The settled command facts of a public domain that target this log's fork family (REDESIGN §8.5),
-   * in settled order and exactly as their authors signed them: what another log of the family imports
+   * The final command facts of a public domain that target this log's fork family (REDESIGN §8.5),
+   * in authored order and exactly as their authors signed them: what another log of the family imports
    * (`importFamilyFacts`) to follow this log or to merge from it. Facts this device verified on pull.
    */
   familyFacts(
     domain: string,
-    { after, limit = 100 }: { readonly after?: { readonly receivedAtMs: number; readonly factId: string }; readonly limit?: number } = {},
-  ): readonly { readonly receivedAtMs: number; readonly factId: string; readonly fact: SignedFact }[] {
+    { after, limit = 100 }: { readonly after?: { readonly authorTimeMs: number; readonly factId: string }; readonly limit?: number } = {},
+  ): readonly { readonly authorTimeMs: number; readonly factId: string; readonly fact: SignedFact }[] {
     const spec = this.#domainSpecs.get(domain)
     if (spec === undefined) throw new Error(`SESSION_UNKNOWN_DOMAIN:${domain}`)
     if (spec.label !== 'public') throw new Error(`FAMILY_IMPORT_PRIVATE_DOMAIN:${domain}`)
     const history = this.#settledHistory.get(domain) ?? []
-    const out: { receivedAtMs: number; factId: string; fact: SignedFact }[] = []
-    for (const rec of [...history].sort((a,b) => a.receivedAtMs - b.receivedAtMs || (a.factId < b.factId ? -1 : 1))) {
+    const out: { authorTimeMs: number; factId: string; fact: SignedFact }[] = []
+    for (const rec of history) {
       if (out.length >= limit) break
-      if (after !== undefined && (rec.receivedAtMs < after.receivedAtMs || (rec.receivedAtMs === after.receivedAtMs && rec.factId <= after.factId))) continue
+      const t = rec.fact.authorTime ?? 0
+      if (after !== undefined && compareAuthored({ t, id: rec.factId }, { t: after.authorTimeMs, id: after.factId }) <= 0) continue
       if (rec.fact.target.kind !== 'family') continue
-      out.push({ receivedAtMs: rec.receivedAtMs, factId: rec.factId, fact: rec.fact })
+      out.push({ authorTimeMs: t, factId: rec.factId, fact: rec.fact })
     }
     return out
   }
 
   /**
    * `familyFacts`, reaching before the domain's checkpoint when the session started from one: the
-   * settled facts the checkpoint stands in for are fetched from the service (a page at a time),
-   * each with its own signed notary receipt, each fact's signature checked. They
-   * are returned, not folded or kept. After the checkpoint, the local history answers.
+   * facts the checkpoint stands in for are fetched from the service (a page at a time), each fact's
+   * signature checked. They are returned, not folded or kept. After the checkpoint, the local
+   * history answers.
    */
   fetchFamilyFacts(
     domain: string,
-    options: { readonly after?: { readonly receivedAtMs: number; readonly factId: string }; readonly limit?: number } = {},
-  ): Promise<readonly { readonly receivedAtMs: number; readonly factId: string; readonly fact: SignedFact }[]> {
+    options: { readonly after?: { readonly authorTimeMs: number; readonly factId: string }; readonly limit?: number } = {},
+  ): Promise<readonly { readonly authorTimeMs: number; readonly factId: string; readonly fact: SignedFact }[]> {
     return fetchFamilyFacts(this.#foreignAccess, domain, options)
   }
 
@@ -625,7 +636,6 @@ export class LogSession {
       factId: rec.factId,
       authorHex: bytesToHex(rec.fact.author),
       authorTimeMs: rec.fact.authorTime,
-      receivedAtMs: rec.receivedAtMs,
       ...(credential !== null ? { credentialAccount: credential.accountId } : {}),
       ...(this.#authorityView?.withdrawn(rec.factId, Number.MAX_SAFE_INTEGER) === true ? { withdrawn: true as const } : {}),
       // Evidence (a guest's credential) is no part of what the fact asks
@@ -640,8 +650,8 @@ export class LogSession {
     }
   }
 
-  /** One settled fact as `settledCommands` describes it, or undefined if it is not settled here. */
-  settledCommand(domain: string, factId: string): SettledCommand | undefined {
+  /** One final fact as `finalCommands` describes it, or undefined if it is not final here. */
+  finalCommand(domain: string, factId: string): SettledCommand | undefined {
     const history = this.#settledHistory.get(domain)
     if (history === undefined || this.#settledFactIds.get(domain)?.has(factId) !== true) return undefined
     const index = history.findIndex(rec => rec.factId === factId)
@@ -649,7 +659,7 @@ export class LogSession {
   }
 
   /**
-   * The commands a snapshot's domain state folded, in fold order: its settled prefix (from the
+   * The commands a snapshot's domain state folded, in fold order: its final prefix (from the
    * domain's checkpoint, when it started from one), then the provisional facts on top. Each part
    * carries its outcome in that state. Facts this device cannot read are not folded, so not listed.
    */
@@ -657,13 +667,13 @@ export class LogSession {
     const captured = snapshot.domains.get(domain)
     if (captured === undefined) throw new Error(`SESSION_UNKNOWN_DOMAIN:${domain}`)
     const { settled, settledCount, provisional, engine } = captured.folded
-    const describe = (factId: string, fact: SignedFact, settlement?: FoldedCommand['settlement']): FoldedCommand => ({
+    const describe = (factId: string, fact: SignedFact, final: boolean): FoldedCommand => ({
       domain,
       factId,
       authorHex: bytesToHex(fact.author),
       authorTimeMs: fact.authorTime,
       operationId: fact.commandId ?? factId,
-      ...(settlement !== undefined ? { settlement } : {}),
+      final,
       parts: fact.parts.map((part, partIndex) => {
         const outcome = engine.getOutcome(factId, partIndex)
         const folded = outcome === undefined ? {} : { outcome: outcome.status, ...(outcome.reason !== undefined ? { reason: outcome.reason } : {}) }
@@ -675,26 +685,16 @@ export class LogSession {
     const out: FoldedCommand[] = []
     for (let i = 0; i < settledCount; i++) {
       const rec = settled[i]!
-      out.push(describe(rec.factId, rec.fact, { receivedAtMs: rec.receivedAtMs }))
+      out.push(describe(rec.factId, rec.fact, true))
     }
     for (const fact of provisional) {
       const id = computeFactId(fact)
-      const ms = captured.folded.interleavedSettlements?.get(id)
-      out.push(describe(id,fact,ms === undefined ? undefined : {receivedAtMs:ms}))
+      out.push(describe(id, fact, captured.folded.interleavedSettlements?.has(id) === true))
     }
     return out
   }
 
-  /** Whether a fact is settled (sequenced by the host and verified here). */
-  isSettled(domain: string, factId: string): boolean {
-    return this.#settledFactIds.get(domain)?.has(factId) ?? false
-  }
-
-  /** The settled fold has applied this fact at or before both pulled watermarks. */
-  isFinal(domain: string, factId: string): boolean {
-    return this.isSettled(domain,factId)
-  }
-
+  /** The outcome of part `part` of fact `factId` in the domain's final fold. */
   settledOutcome(domain: string, factId: string, part: number): CommandOutcomeRecord | undefined {
     return this.#settledEngines.get(domain)?.engine.getOutcome(factId,part)
   }
@@ -706,11 +706,11 @@ export class LogSession {
   }
 
   /**
-   * Ask a topic's program against the domain's final state: the settled fold, when every fact it
-   * folded is final (`isFinal`), so every replica holding that prefix answers alike and no later
-   * fact can change the answer's cut. `cut` is the last folded entry (else the checkpoint the fold
-   * started from); `binding` is the program that answered. `pending` while the fold holds a fact
-   * past the pulled prefix, or the topic has no program there.
+   * Ask a topic's program against the domain's final state: the fold of every fact at or before the
+   * domain's final cut (docs/FINALITY.md), so every replica holding that prefix answers alike and no
+   * later fact can change the answer. `cut.throughMs` is the cut; `binding` is the program that
+   * answered. `pending` while nothing is final, the final prefix is not folded whole, or the topic
+   * has no program there.
    */
   async queryFinal(domain: string, topic: string, input: unknown): Promise<
     | { readonly kind: 'final'; readonly value: unknown; readonly binding: BindRegister; readonly cut: FinalCut }
@@ -720,16 +720,18 @@ export class LogSession {
       // A final read is what leaves the replica (effects are released from it): nothing in it may
       // rest on a claim this replica has not run. Run them; a contradicted one is folded again.
       if (!await this.#verifyForRelease(domain)) return { kind: 'pending', reason: 'unverified-claims' } as const
+      const throughMs = this.#decisions.get(domain)?.finalThroughMs ?? null
+      if (throughMs === null) return { kind: 'pending', reason: 'prefix-incomplete' } as const
       let base = this.#settledEngines.get(domain)
       if (base === undefined) {
         if (!this.#domainSpecs.has(domain) || (this.#settledHistory.get(domain)?.length ?? 0) > 0) return { kind: 'pending', reason: 'not-folded' } as const
-        // A domain with no settled fact yet: its final prefix is empty (or its checkpoint)
+        // A domain with no final fact yet: its final prefix is empty (or its checkpoint)
         base = { engine: await this.#baseEngine(domain), applied: 0 }
         this.#settledEngines.set(domain, base)
       }
+      if (base.applied < (this.#settledHistory.get(domain)?.length ?? 0)) return { kind: 'pending', reason: 'not-folded' } as const
       const hash = base.engine.getBinding(topic)
       // A topic bound since the fold's last fact has no fact of its program yet: its initial state
-      const throughMs = Math.min(this.watermarkOf(domain)?.throughMs ?? 0,this.watermarkOf(AUTHORITY_DOMAIN)?.throughMs ?? 0)
       const latest = this.#authorityView?.atTime(throughMs).registers.bindings.get(topic)
       const program = hash !== undefined ? this.#modulePrograms?.get(hash, domain)
         : latest !== undefined && latest.domain === domain && this.#modulePrograms !== null ? await this.#programFor(latest) : undefined
@@ -749,12 +751,6 @@ export class LogSession {
   /** Resolve once the session's local writes are durable. */
   async flush(): Promise<void> {
     await this.#store?.flush()
-  }
-
-  watermarkOf(domain: string): { throughMs: number; count: number; lastReceivedAtMs: number } | undefined {
-    const cursor = this.#notaryCursors.get(domain)
-    if (!cursor) return undefined
-    return { throughMs: cursor.throughMs, lastReceivedAtMs: cursor.afterMs, count: domain === AUTHORITY_DOMAIN ? this.#authorityView?.size ?? 0 : (this.#notaryBases.get(domain)?.entryCount ?? 0) + (this.#settledFactIds.get(domain)?.size ?? 0) }
   }
 
   setOnline(online: boolean): void {
@@ -959,11 +955,11 @@ export class LogSession {
 
   /** Where a domain's settled fold starts: its checkpoint, if it booted from one. */
   checkpointBaseOf(domain: string) {
-    const notary = this.#notaryBases.get(domain)
-    if (notary) return { throughMs: notary.throughMs, authorityThroughMs: notary.authorityThroughMs, entryCount: notary.entryCount, withdrawn: notary.withdrawn ?? 0 }
+    const base = this.#checkpointBases.get(domain)
+    if (base) return { throughMs: base.throughMs, entryCount: base.entryCount, withdrawn: base.withdrawn ?? 0 }
   }
 
-  /** Export the settled fold and referenced content at the minimum of the verified authority and domain watermarks. */
+  /** Export the final fold and referenced content at the domain's final cut. */
   exportCheckpoint(domain: string): Promise<LogCheckpointBundle | null> {
     return exportCheckpoint(this.#checkpointsAccess, domain)
   }
@@ -1314,7 +1310,7 @@ export class LogSession {
   /** Settle authority assertions signed by another principal whose keys this device holds (a keyring publishing its wrap key). */
   async submitAuthorityAs(author: LogPrincipalIdentity, assertions: readonly AuthorityAssertion[]): Promise<AuthorityFactResult> {
     if (!this.host) throw new Error('SESSION_NO_HOST')
-    const fact = createAuthorityFact({ logId: this.logId, author, authorTimeMs: this.#hostNow(), assertions })
+    const fact = createAuthorityFact({ logId: this.logId, author, authorTimeMs: this.#authorNow(AUTHORITY_DOMAIN), assertions })
     const res = await this.host.submitAuthorityFact(this.logId, fact)
     if (res.ok) await this.#pullAuthority()
     return res
@@ -1332,7 +1328,7 @@ export class LogSession {
     if (!res.ok) throw new Error(`LOCKBOXES_REJECTED:${res.reason}`)
   }
 
-  /** Whether this device can offer its locally held history from genesis for restoration. Receipts do not prove completeness. */
+  /** Whether this device can offer its locally held history from genesis for restoration. Nothing proves completeness. */
   get canRestoreHost(): boolean {
     return this.#unrestorable() === null
   }
@@ -1341,7 +1337,7 @@ export class LogSession {
     if (this.#store === null) return 'no device store keeps the history'
     if (this.#genesis === null) return 'the genesis is not held'
     for (const domain of [AUTHORITY_DOMAIN, ...this.#domainSpecs.keys()]) {
-      if (!this.#notaryCursors.has(domain) || this.#notaryBases.has(domain)) return `${domain}: no history from genesis`
+      if (this.#checkpointBases.has(domain) || this.#prunedBehind.has(domain)) return `${domain}: no history from genesis`
       if (this.#locked.has(domain)) return `${domain}: waiting for a key`
     }
     return null
@@ -1359,8 +1355,11 @@ export class LogSession {
 
   /** Settle authority assertions signed by this session's identity, then fold them in. */
   async submitAuthority(assertions: readonly AuthorityAssertion[], options?: { readonly lockboxes?: readonly GroupLockbox[] }): Promise<AuthorityFactResult> {
-    if (!this.host) throw new Error('SESSION_NO_HOST')
-    const fact = createAuthorityFact({ logId: this.logId, author: this.identity, authorTimeMs: this.#hostNow(), assertions })
+    const fact = createAuthorityFact({ logId: this.logId, author: this.identity, authorTimeMs: this.#authorNow(AUTHORITY_DOMAIN), assertions })
+    if (!this.host) {
+      if (options?.lockboxes !== undefined && options.lockboxes.length > 0) throw new Error('SESSION_NO_HOST: lockboxes are stored on a service')
+      return this.#authorAuthorityLocally(fact)
+    }
     // A request stays within LOG_BATCH_BYTES: the fact takes the lockboxes that fit, the rest follow it
     const [first = [], ...rest] = lockboxChunks(options?.lockboxes ?? [], LOG_BATCH_BYTES - encodeLogWire(fact).length)
     const res = await this.host.submitAuthorityFact(this.logId, fact, first.length > 0 ? { lockboxes: first } : undefined)
@@ -1372,10 +1371,29 @@ export class LogSession {
   }
 
 
+  /**
+   * With no service: check an authority fact against this device's authority at its author time,
+   * take it, and pass it to linked peers. It folds provisionally until the authority's signers decide it.
+   */
+  async #authorAuthorityLocally(fact: SignedFact): Promise<AuthorityFactResult> {
+    const genesis = await this.#logGenesis()
+    const view = this.#ensureAuthorityView(genesis)
+    const rules = authorityGenesisOf(genesis)
+    const t = fact.authorTime ?? 0
+    const before = view.atTime(t - 1).registers
+    const applied = applyAuthorityFact(rules, before, evaluateAuthority(rules, before, t), fact, t)
+    if (!applied.ok) return { ok: false, code: applied.code, reason: applied.reason }
+    const factId = computeFactId(fact)
+    const entry: StoredLogEntry = { domain: AUTHORITY_DOMAIN, label: 'public', factId, authorTime: t, publicFact: fact }
+    await this.#ingestEntriesNow(AUTHORITY_DOMAIN, [entry], [])
+    await this.#refold([AUTHORITY_DOMAIN])
+    this.#emitPeerFacts({ domain: AUTHORITY_DOMAIN, factIds: [factId], source: 'author' })
+    return { ok: true, entry, epochWakeups: 0, authorityRoot: '', factId }
+  }
+
   /** Read the group commitment from replayed authority, bound to the pinned genesis. */
   async #onLogGroupEpoch(group: string, epoch: number): Promise<{ readonly keyCommitment: string; readonly pseudonyms: readonly string[] }> {
-    if (!this.host) throw new Error('SESSION_NO_HOST')
-    const genesis = await this.host.genesisOf(this.logId)
+    const genesis = await this.#logGenesis()
     if (genesis.logId !== this.logId || computeGenesisLogId(genesis) !== this.logId) throw new Error('GROUP_EPOCH_PROOF_UNBOUND')
       const g = this.#authorityView?.latest().registers.groups.get(group)
       const keyCommitment = g?.commitments.get(epoch)
@@ -1669,9 +1687,14 @@ export class LogSession {
     return this.#now() + this.#skewMs
   }
 
-  /** This device's clock corrected to the service's (learned at boot and on stale requests). */
-  serviceNowMs(): number {
-    return this.#hostNow()
+  /** This device's clock (what it authors with and dates expiries by; no service clock is trusted). */
+  nowMs(): number {
+    return this.#now()
+  }
+
+  /** The author time for a new fact of `domain`: this device's clock, kept above the newest anchor statement and its last write. */
+  nextAuthorTime(domain: string): number {
+    return this.#authorNow(domain)
   }
 
   /**
@@ -2021,7 +2044,13 @@ export class LogSession {
 
   /** Why the service refused this device's write `factId` for good, if it did. */
   refusalOf(factId: string): { readonly domain: string; readonly code: string; readonly reason?: string } | undefined {
-    return this.#refusedWrites.get(factId)
+    const refused = this.#refusedWrites.get(factId)
+    if (refused !== undefined) return refused
+    // Refused as late by its domain's signers (docs/FINALITY.md): it never enters the log
+    for (const [domain, decided] of this.#decisions) {
+      if (decided.decisions.get(factId) === 'refused') return { domain, code: 'late', reason: 'authored before a closed window' }
+    }
+    return undefined
   }
 
   readonly #refusedWrites = new Map<string, { readonly domain: string; readonly code: string; readonly reason?: string }>()
@@ -2032,121 +2061,185 @@ export class LogSession {
   }
 
   #noteInvalidEntry(domain: string, entry: StoredLogEntry, reason: string): void {
-    this.#invalidEntries.push({domain, factId:entry.factId, receivedAtMs:entry.receipt.receivedAtMs, reason})
+    this.#invalidEntries.push({ domain, factId: entry.factId, authorTimeMs: entry.authorTime, reason })
     if (this.#invalidEntries.length > MAX_INVALID_ENTRY_DIAGNOSTICS) this.#invalidEntries.shift()
   }
 
-  readonly #notaryFacts = new Map<string, Map<string, NotaryReceipt>>()
-  readonly #notaryCursors = new Map<string, NotaryCursor>()
-  readonly #notaryBases = new Map<string, NotaryCheckpointBase>()
+  /** Per domain, the envelope ids each inner fact is known by (a private domain's entries). */
+  readonly #entryIds = new Map<string, Map<string, Set<string>>>()
+  /** Per domain, the service's own page cursor (it only pages: nothing rests on it). */
+  readonly #serviceCursors = new Map<string, string>()
+  /** Per domain, the service's cursor over its anchor statements. */
+  readonly #anchorCursors = new Map<string, string>()
+  readonly #checkpointBases = new Map<string, LogCheckpointBase>()
+  /** Per domain (the authority domain included), the anchor statements held. */
+  readonly #anchors = new Map<string, AnchorBook>()
+  /** Per domain, the last decisions (`decideDomain`): decided facts never change. */
+  readonly #decisions = new Map<string, DomainDecisions>()
+  /** Facts dated past this device's clock (plus the policy's skew), held until due: per domain, by id. */
+  readonly #heldFuture = new Map<string, Map<string, StoredLogEntry>>()
 
-  async #ingestNotary(domain: string, entries: readonly StoredLogEntry[], source: 'service' | 'store' = 'service'): Promise<{ added: number; locked: boolean }> {
+  #anchorBook(domain: string): AnchorBook {
+    let book = this.#anchors.get(domain)
+    if (book === undefined) this.#anchors.set(domain, book = new AnchorBook(this.logId, domain))
+    return book
+  }
+
+  #settlement(domain: string): ResolvedSettlement | null {
+    const genesis = this.#genesis
+    if (genesis === null) return null
+    return settlementOf(genesis, domain)
+  }
+
+  #specOf(domain: string): DomainSpec | undefined {
+    return domain === AUTHORITY_DOMAIN ? AUTHORITY_SPEC : this.#domainSpecs.get(domain)
+  }
+
+  /** Whether an entry dated `t` is past this device's clock plus the domain's skew (held until due). */
+  #isFuture(domain: string, t: number): boolean {
+    const skew = this.#settlement(domain)?.maxFutureSkewMs ?? DEFAULT_SETTLEMENT.maxFutureSkewMs
+    return t > this.#now() + skew
+  }
+
+  /** Take entries the service (or the store) gave, each checked as from any peer. */
+  async #ingestEntries(domain: string, entries: readonly StoredLogEntry[], source: 'service' | 'store' = 'service'): Promise<{ added: number; locked: boolean }> {
     const ingested: string[] = []
     try {
-      return await this.#ingestNotaryEntries(domain, entries, ingested)
+      return await this.#ingestEntriesNow(domain, entries, ingested)
     } finally {
-      this.#emitPeerFacts({ domain, factIds: ingested, source, receipted: true })
+      this.#emitPeerFacts({ domain, factIds: ingested, source })
     }
   }
 
-  async #ingestNotaryEntries(domain: string, entries: readonly StoredLogEntry[], ingested: string[]): Promise<{ added: number; locked: boolean }> {
+  async #ingestEntriesNow(domain: string, entries: readonly StoredLogEntry[], ingested: string[]): Promise<{ added: number; locked: boolean }> {
     const genesis = await this.#logGenesis()
-    const spec = domain === AUTHORITY_DOMAIN ? AUTHORITY_SPEC : this.#domainSpecs.get(domain)
-    if (!spec) throw new Error('NOTARY_DOMAIN_UNKNOWN')
+    const spec = this.#specOf(domain)
+    if (!spec) throw new Error('LOG_DOMAIN_UNKNOWN')
     let added = 0
+    const authorityFacts: SignedFact[] = []
     for (const e of entries) {
-      if (!validReceiptedEntry(genesis,spec,e)) throw new Error('NOTARY_RECEIPT_INVALID')
-      if (domain === AUTHORITY_DOMAIN) continue
-      const base = this.#notaryBases.get(domain)
-      if (base && e.receipt.receivedAtMs <= base.throughMs) continue
-      if (e.pruned && !e.publicFact && !e.encryptedEnvelope && spec.order === 'arrival') {
-        if (this.#notaryFacts.get(domain)?.has(e.factId)) continue
+      if (!validLogEntry(genesis, spec, e)) throw new Error('LOG_ENTRY_INVALID')
+      if (e.publicFact === undefined && e.encryptedEnvelope === undefined) {
+        // A body the service dropped: withdrawn, or behind a checkpoint this device has not started from
+        const base = this.#checkpointBases.get(domain)
+        if (base && e.authorTime <= base.throughMs) continue
+        if (this.#authorityView?.withdrawn(e.factId, Number.MAX_SAFE_INTEGER) === true) continue
+        if (this.#knownFacts.get(domain)?.has(e.factId) === true) continue
         this.#prunedBehind.add(domain)
-        return {added, locked:true}
+        return { added, locked: true }
       }
-      const { state: result, factId: innerId } = await this.#ingestStoredEntry(domain,e)
-      if (result !== 'invalid' && result !== 'locked' && result !== 'withdrawn') ingested.push(innerId)
+      if (domain === AUTHORITY_DOMAIN) {
+        if (this.#isFuture(domain, e.authorTime)) { this.#holdFuture(domain, e); continue }
+        authorityFacts.push(e.publicFact!)
+        this.#store?.putReceived(e)
+        continue
+      }
+      const base = this.#checkpointBases.get(domain)
+      if (base && e.authorTime <= base.throughMs) continue
+      const { state: result, factId: innerId } = await this.#ingestStoredEntry(domain, e)
+      if (result !== 'invalid' && result !== 'locked' && result !== 'withdrawn' && result !== 'future') ingested.push(innerId)
       if (result === 'locked') {
         this.#locked.set(domain, { group: e.label, epoch: e.encryptedEnvelope!.epoch })
         return { added, locked: true }
       }
-      if (result === 'invalid') throw new Error('NOTARY_FACT_INVALID')
+      // Recorded in invalidEntries and skipped: one writer's junk cannot stop every reader here
+      if (result === 'invalid') continue
       if (result === 'new') added++
-      this.#store?.putReceived(e)
+      if (result !== 'future') this.#store?.putReceived(e)
     }
-    if (domain === AUTHORITY_DOMAIN) {
+    if (domain === AUTHORITY_DOMAIN && authorityFacts.length > 0) {
       const view = this.#ensureAuthorityView(genesis)
-      const oldest = entries.reduce((t,e) => view.has(e.factId) ? t : Math.min(t,e.receipt.receivedAtMs),Infinity)
-      if (oldest <= (this.#notaryCursors.get(domain)?.throughMs ?? -1)) this.#settledEngines.clear()
-      added = view.ingestReceipted(entries)
-      for (const e of entries) this.#store?.putReceived(e)
+      const oldest = authorityFacts.reduce((t, f) => view.has(computeFactId(f)) ? t : Math.min(t, f.authorTime ?? 0), Infinity)
+      const finalThrough = this.#decisions.get(AUTHORITY_DOMAIN)?.finalThroughMs ?? null
+      added = view.ingest(authorityFacts)
+      for (const f of authorityFacts) ingested.push(computeFactId(f))
+      // A fact sorting inside what the settled folds used: they are folded again
+      if (added > 0 && (finalThrough === null || oldest <= finalThrough)) this.#settledEngines.clear()
       if (added) { this.#onBindings?.(); await this.#applyNewBindings() }
     }
     return { added, locked: false }
   }
 
-  async #pullNotary(domain: string): Promise<number> {
-    const genesis = await this.#logGenesis()
-    const cursor = this.#notaryCursors.get(domain)
-    const base = this.#notaryBases.get(domain)
-    let lastReceivedAtMs = cursor?.afterMs ?? 0
-    let afterMs = Math.max(0, lastReceivedAtMs - (genesis.watermarkLagMs), base ? base.throughMs + 1 : 0)
-    let afterFactId: string | undefined, added = 0
+  #holdFuture(domain: string, e: StoredLogEntry): void {
+    let held = this.#heldFuture.get(domain)
+    if (held === undefined) this.#heldFuture.set(domain, held = new Map())
+    if (held.size < 4096) held.set(e.factId, e)
+  }
+
+  /** Take up held facts whose time has come; returns the domains that took any. */
+  async #releaseDue(): Promise<string[]> {
+    const changed: string[] = []
+    for (const [domain, held] of this.#heldFuture) {
+      const due = [...held.values()].filter(e => !this.#isFuture(domain, e.authorTime))
+      if (due.length === 0) continue
+      for (const e of due) held.delete(e.factId)
+      const { added } = await this.#ingestEntries(domain, due, 'service')
+      if (added > 0 || domain === AUTHORITY_DOMAIN) changed.push(domain)
+    }
+    return changed
+  }
+
+  /** Pull one domain's new entries and statements from the service, then fold. */
+  async #pullDomain(domain: string): Promise<number> {
+    let cursor: string = this.#serviceCursors.get(domain) ?? ''
+    let anchorsAfter = this.#anchorCursors.get(domain) ?? ''
+    let added = 0
     for (;;) {
-      const response = await this.#withHostClock(() => this.host!.pullAfter(this.logId, domain, afterMs, { limit: PULL_PAGE_ENTRIES, ...(afterFactId ? { afterFactId } : {}),
+      const response = await this.#withHostClock(() => this.host!.pullAfter(this.logId, domain, cursor, { limit: PULL_PAGE_ENTRIES, anchorsAfter,
         ...(domain === AUTHORITY_DOMAIN || this.#domainSpecs.get(domain)?.label === 'public' ? {} : { reader: this.#request('pull', this.logId, { domain }) }) }))
-      if (!Number.isSafeInteger(response.throughMs) || response.throughMs < 0) throw new Error('NOTARY_PULL_INVALID')
-      const page = await this.#ingestNotary(domain, response.entries)
+      if (typeof response.next !== 'string' || typeof response.nextAnchors !== 'string') throw new Error('LOG_PULL_INVALID')
+      if (response.anchors.length > 0) this.#takeAnchors(response.anchors)
+      anchorsAfter = response.nextAnchors
+      this.#anchorCursors.set(domain, anchorsAfter)
+      const page = await this.#ingestEntries(domain, response.entries)
       added += page.added
       if (page.locked) break
-      for (const e of response.entries) lastReceivedAtMs = Math.max(lastReceivedAtMs, e.receipt.receivedAtMs)
-      if (!response.more) {
-        const next = { afterMs: lastReceivedAtMs, afterFactId: response.entries.at(-1)?.factId ?? cursor?.afterFactId ?? '', throughMs: Math.max(cursor?.throughMs ?? 0, response.throughMs) }
-        this.#notaryCursors.set(domain, next)
-        this.#store?.putNotaryCursor(domain, next)
-        this.#locked.delete(domain)
-        break
-      }
-      const last = response.entries.at(-1)?.receipt
-      if (!last || last.receivedAtMs < afterMs || (last.receivedAtMs === afterMs && last.factId <= (afterFactId ?? ''))) throw new Error('NOTARY_PAGE_STALLED')
-      afterMs = last.receivedAtMs; afterFactId = last.factId
+      if (response.more && response.next === cursor) throw new Error('LOG_PAGE_STALLED')
+      cursor = response.next
+      this.#serviceCursors.set(domain, cursor)
+      this.#store?.putServiceCursor(domain, { entries: cursor, anchors: anchorsAfter })
+      if (!response.more) { this.#locked.delete(domain); break }
     }
-    if (domain !== AUTHORITY_DOMAIN) {
-      if (base?.lastAuthorKey && [...(this.#notaryFacts.get(domain) ?? [])].some(([id, receipt]) => {
-        const t = this.#knownFacts.get(domain)!.get(id)!.authorTime ?? 0
-        return receipt.receivedAtMs > base.throughMs && (t < base.lastAuthorKey!.authorTime || (t === base.lastAuthorKey!.authorTime && id <= base.lastAuthorKey!.factId))
-      })) {
-        this.#notaryBases.delete(domain); this.#notaryCursors.delete(domain); this.#settledEngines.delete(domain); this.#store?.dropNotaryBase(domain)
-        return added + await this.#pullNotary(domain)
-      }
-      await this.#rebuildDomainEngine(domain)
-    }
+    if (domain !== AUTHORITY_DOMAIN) await this.#rebuildDomainEngine(domain)
     return added
+  }
+
+  /** The entries a boot answer carried for `domain` and where they end: the pull goes on from there. */
+  async #takeBootDelta(domain: string, entries: readonly StoredLogEntry[], cursor: string, from: 'cursor' | LogCheckpoint | null): Promise<void> {
+    if (from !== 'cursor' && from !== null && this.#checkpointBases.get(domain)?.throughMs !== from.throughMs) return
+    const page = await this.#ingestEntries(domain, entries)
+    if (page.locked || typeof cursor !== 'string') return
+    this.#serviceCursors.set(domain, cursor)
+    this.#store?.putServiceCursor(domain, { entries: cursor, anchors: this.#anchorCursors.get(domain) ?? '' })
   }
 
   async #ingestStoredEntry(
     domain: string,
     entry: StoredLogEntry,
-  ): Promise<{ readonly state: 'new' | 'known' | 'locked' | 'invalid' | 'withdrawn'; readonly factId: string }> {
+  ): Promise<{ readonly state: 'new' | 'known' | 'locked' | 'invalid' | 'withdrawn' | 'future'; readonly factId: string }> {
     const known = this.#knownFacts.get(domain)!
     let fact: SignedFact | null = null
+    if (this.#isFuture(domain, entry.authorTime)) { this.#holdFuture(domain, entry); return { state: 'future', factId: entry.factId } }
     if (entry.publicFact === undefined && entry.encryptedEnvelope === undefined) {
-      // A withdrawn fact's entry, its body dropped: nothing to fold. A body missing otherwise is the service's fault
       if (this.#authorityView?.withdrawn(entry.factId, Number.MAX_SAFE_INTEGER) === true) return { state: 'withdrawn', factId: entry.factId }
       this.#noteInvalidEntry(domain, entry, 'ENTRY_BODY_MISSING: the log did not withdraw this fact')
       return { state: 'invalid', factId: entry.factId }
     }
     if (entry.publicFact !== undefined) {
-      // Receipt, body hash, author signature and target were checked together before ingestion.
+      // Body hash, author signature and target were checked together before ingestion.
       fact = entry.publicFact
     } else if (entry.encryptedEnvelope !== undefined) {
       const env = entry.encryptedEnvelope
-      if (!targetMatchesLog(env.target, this.#genesis ?? { logId: this.logId })) return { state: 'invalid', factId: entry.factId }
+      if (!targetMatchesLog(env.target, this.#genesis ?? { logId: this.logId })) {
+        this.#noteInvalidEntry(domain, entry, 'LOG_TARGET_MISMATCH')
+        return { state: 'invalid', factId: entry.factId }
+      }
       const key = await this.#obtainGroupKey(env.label, env.epoch)
       // No key for it yet: the caller keeps its place and reads it again once a key arrives
       if (key === null) return { state: 'locked', factId: entry.factId }
       try {
         fact = await decryptFactFromGroup(env, key)
+        if (fact.label !== env.label || (env.authorTime !== null && fact.authorTime !== env.authorTime) || !verifySignedFact(fact)) throw new Error('LOG_INNER_FACT_INVALID')
       } catch (err) {
         // Holding the epoch key and still failing means the entry itself is bad (junk ciphertext, a
         // forged inner fact): skip it, so one writer cannot stop every reader at this position
@@ -2155,29 +2248,35 @@ export class LogSession {
       }
     }
     if (!fact) return { state: 'invalid', factId: entry.factId }
-    // Always the id this device computes: a host-supplied id could overwrite another known fact
+    // Always the id this device computes: a sender-supplied id could overwrite another known fact
     const factId = computeFactId(fact)
-    if (entry.receipt) {
-      if (entry.encryptedEnvelope?.outerNoticeHeader && entry.factId !== factId) throw new Error('NOTARY_FACT_MISMATCH')
-      let receipts = this.#notaryFacts.get(domain)
-      if (!receipts) {
-        receipts = new Map()
-        this.#notaryFacts.set(domain, receipts)
-      }
-      const prior = receipts.get(factId)
-      if (!prior || entry.receipt.receivedAtMs < prior.receivedAtMs || (entry.receipt.receivedAtMs === prior.receivedAtMs && entry.factId < prior.factId)) receipts.set(factId, entry.receipt)
-    }
     const isNew = !known.has(factId)
     known.set(factId, fact)
-    this.#ingestClaims(fact,entry.receipt.receivedAtMs)
+    this.#ingestClaims(fact, fact.authorTime ?? 0)
     if (isNew) this.#store?.putFact(domain, factId, fact)
     if (entry.encryptedEnvelope !== undefined) {
-      // The ciphertext as received, for a peer that may read the label (under the receipt kept above)
+      // The ciphertext as received, for a peer that may read the label, and its id for anchor listings
       let envelopes = this.#receivedEnvelopes.get(domain)
       if (envelopes === undefined) this.#receivedEnvelopes.set(domain, envelopes = new Map<string, StoredLogEntry>())
-      if (this.#notaryFacts.get(domain)?.get(factId)?.factId === entry.factId) envelopes.set(factId, entry)
+      if (!envelopes.has(factId)) envelopes.set(factId, entry)
+      this.#noteEntryId(domain, factId, entry.factId)
     }
     return { state: isNew ? 'new' : 'known', factId }
+  }
+
+  #noteEntryId(domain: string, innerId: string, entryId: string): void {
+    if (innerId === entryId) return
+    let ids = this.#entryIds.get(domain)
+    if (ids === undefined) this.#entryIds.set(domain, ids = new Map())
+    let set = ids.get(innerId)
+    if (set === undefined) ids.set(innerId, set = new Set())
+    set.add(entryId)
+  }
+
+  /** Every id a held fact is known by: its own and its envelopes'. */
+  #aliases(domain: string, id: string): string[] {
+    const more = this.#entryIds.get(domain)?.get(id)
+    return more === undefined ? [id] : [id, ...more]
   }
 
   /**
@@ -2186,16 +2285,16 @@ export class LogSession {
    */
   async #baseEngine(domain: string): Promise<DomainFoldEngine> {
     const engine = this.#freshEngine(domain)
-    const cp = this.#notaryBases.get(domain)
+    const cp = this.#checkpointBases.get(domain)
     if (cp === undefined) return engine
     if (this.#authorityView !== null && this.#modulePrograms !== null) {
-      for (const b of this.#authorityView.bindings(cp.authorityThroughMs).values()) {
+      for (const b of this.#authorityView.bindings(cp.throughMs).values()) {
         if (b.domain !== domain) continue
         const program = await this.#programFor(b)
         if (!engine.hasProgram(program.hash)) engine.registerProgram(program)
       }
     }
-    engine.importState({...cp.state,settledHeight:-1})
+    engine.importState({ ...cp.state, settledHeight: -1 })
     return engine
   }
 
@@ -2217,11 +2316,6 @@ export class LogSession {
     return engine
   }
 
-  /**
-   * The domain's state: its settled commands in order, then its provisional facts. The settled
-   * prefix is kept and only extended (from scratch only when a record lands before its end, or the
-   * authority checker changed); provisional facts go on a copy of it.
-   */
   /**
    * Run `fn` alone among this domain's engine changes. A rebuild reads how far the settled engine
    * got, awaits, then records how far it got: two at once (a sibling tab's notice during a host
@@ -2245,36 +2339,345 @@ export class LogSession {
     return this.#withDomainLock(domain, () => this.#rebuildDomainEngineNow(domain))
   }
 
+  // --- Finality (docs/FINALITY.md) ---
+
+  /**
+   * Decide the authority domain's facts (to a fixpoint: a refused authority fact leaves the fold,
+   * which can change later signer sets), then `domain`'s. Decided facts keep their decision.
+   */
+  #decide(domain: string): DomainDecisions | null {
+    const authority = this.#decideAuthority()
+    if (domain === AUTHORITY_DOMAIN) return authority
+    const policy = this.#settlement(domain)
+    if (policy === null) return null
+    const view = this.#authorityView
+    const segments = view?.signerSegments(policy.roles, policy.keys) ?? [{ from: Number.NEGATIVE_INFINITY, signers: [...policy.keys] }]
+    const authorityFinal = authority?.finalThroughMs ?? Number.NEGATIVE_INFINITY
+    const facts: HeldFact[] = []
+    for (const [id, fact] of this.#knownFacts.get(domain) ?? []) {
+      const t = fact.authorTime ?? 0
+      const base = this.#checkpointBases.get(domain)
+      if (base && t <= base.throughMs) continue
+      facts.push({ id, aliases: this.#aliases(domain, id), t })
+    }
+    const result = decideDomain({
+      book: this.#anchorBook(domain), policy, facts, segments,
+      signersKnownThrough: policy.roles.length > 0 ? authorityFinal : Number.POSITIVE_INFINITY,
+      ceiling: authorityFinal,
+      ...(this.#checkpointBases.get(domain) ? { floor: this.#checkpointBases.get(domain)!.throughMs } : {}),
+    })
+    const base = this.#checkpointBases.get(domain)
+    const finalThroughMs = base !== undefined && (result.finalThroughMs === null || result.finalThroughMs < base.throughMs) ? base.throughMs : result.finalThroughMs
+    const out = { ...result, finalThroughMs }
+    this.#decisions.set(domain, out)
+    return out
+  }
+
+  #decideAuthority(): DomainDecisions | null {
+    const policy = this.#settlement(AUTHORITY_DOMAIN)
+    const view = this.#authorityView
+    if (policy === null || view === null) return null
+    const book = this.#anchorBook(AUTHORITY_DOMAIN)
+    let result: DomainDecisions | undefined
+    for (let round = 0; round < 8; round++) {
+      const facts: HeldFact[] = [...view.facts()].map(([id, fact]) => ({ id, aliases: [id], t: fact.authorTime ?? 0 }))
+      result = decideDomain({
+        book, policy, facts, segments: view.signerSegments(policy.roles, policy.keys),
+        signersKnownThrough: Number.POSITIVE_INFINITY, selfDetermined: policy.roles.length > 0,
+      })
+      this.#decisions.set(AUTHORITY_DOMAIN, result)
+      const refused = new Set([...result.decisions].filter(([, d]) => d === 'refused').map(([id]) => id))
+      if (!view.exclude(refused)) break
+      this.#settledEngines.clear()
+    }
+    return result ?? null
+  }
+
+  /** A fact's standing here: final, accepted (inclusion certain), provisional, refused (late) or unknown. */
+  factStatus(domain: string, factId: string): FactStatus {
+    if (this.#settledFactIds.get(domain)?.has(factId) === true) return 'final'
+    const known = domain === AUTHORITY_DOMAIN ? this.#authorityView?.has(factId) === true : this.#knownFacts.get(domain)?.has(factId) === true
+    const decision = this.#decisions.get(domain)?.decisions.get(factId)
+    if (decision === 'refused') return 'refused'
+    if (!known) return 'unknown'
+    if (domain === AUTHORITY_DOMAIN) {
+      const fact = this.#authorityView!.facts().get(factId)!
+      const through = this.#decisions.get(domain)?.finalThroughMs ?? null
+      if (decision === 'accepted' && through !== null && (fact.authorTime ?? 0) <= through) return 'final'
+    }
+    return decision === 'accepted' ? 'accepted' : 'provisional'
+  }
+
+  /** How many facts this device holds in `domain` that are neither final nor refused. */
+  unfinalFacts(domain: string): number {
+    let n = 0
+    const ids = domain === AUTHORITY_DOMAIN ? this.#authorityView?.facts().keys() ?? [] : this.#knownFacts.get(domain)?.keys() ?? []
+    for (const id of ids) {
+      const status = this.factStatus(domain, id)
+      if (status !== 'final' && status !== 'refused') n++
+    }
+    return n
+  }
+
+  /** Whether this device holds any fact of `domain` (the authority domain included). */
+  holdsFacts(domain: string): boolean {
+    return domain === AUTHORITY_DOMAIN ? (this.#authorityView?.size ?? 0) > 0 : (this.#knownFacts.get(domain)?.size ?? 0) > 0
+  }
+
+  /** A domain's finality as this replica sees it. */
+  finality(domain: string): DomainFinality {
+    const policy = this.#settlement(domain)
+    const decided = this.#decisions.get(domain)
+    const view = this.#authorityView
+    const segments = policy === null ? [] : view?.signerSegments(policy.roles, policy.keys) ?? [{ from: Number.NEGATIVE_INFINITY, signers: [...policy.keys] }]
+    const at = (decided?.finalThroughMs ?? Number.NEGATIVE_INFINITY) + 1
+    let signers: readonly string[] = []
+    for (const s of segments) if (s.from <= at) signers = s.signers
+    return {
+      domain,
+      policy,
+      finalThroughMs: decided?.finalThroughMs ?? null,
+      finalCount: domain === AUTHORITY_DOMAIN ? [...(decided?.decisions ?? [])].filter(([, d]) => d === 'accepted').length : (this.#checkpointBases.get(domain)?.entryCount ?? 0) + (this.#settledFactIds.get(domain)?.size ?? 0),
+      signers,
+      waitingOn: decided?.waitingOn ?? signers,
+      refused: [...(decided?.decisions ?? [])].filter(([, d]) => d === 'refused').length,
+      equivocations: this.#anchors.get(domain)?.equivocations ?? [],
+    }
+  }
+
+  /** The anchor statements this device holds for `domain`. */
+  anchorStatements(domain: string): readonly AnchorStatement[] {
+    return this.#anchors.get(domain)?.statements() ?? []
+  }
+
+  /** Negentropy items over the domain's anchor statements: `(atMs, statement hash)`. */
+  peerAnchorItems(domain: string): NegentropyItem[] {
+    return (this.#anchors.get(domain)?.statements() ?? []).map(s => ({ timestamp: s.atMs, id: anchorStatementHash(s) }))
+  }
+
+  /** The domain's anchor statements with these hashes. */
+  peerAnchors(domain: string, hashes: readonly string[]): AnchorStatement[] {
+    const wanted = new Set(hashes)
+    return (this.#anchors.get(domain)?.statements() ?? []).filter(s => wanted.has(anchorStatementHash(s)))
+  }
+
+  /** Take a peer's statements for `domain`: `accepted` are the hashes now held, `rejected` counts invalid ones. */
+  async ingestPeerAnchors(domain: string, statements: readonly AnchorStatement[]): Promise<{ readonly accepted: string[]; readonly rejected: number }> {
+    const accepted: string[] = []
+    let rejected = 0
+    const ok: AnchorStatement[] = []
+    for (const s of statements) {
+      if (s === null || typeof s !== 'object' || s.domain !== domain || s.logId !== this.logId || !verifyAnchorStatement(s)) { rejected++; continue }
+      ok.push(s)
+      accepted.push(anchorStatementHash(s))
+    }
+    if (ok.length > 0) await this.ingestAnchors(ok)
+    return { accepted, rejected }
+  }
+
+  /** Take statements into their books (no fold); returns the domains that took any. */
+  #takeAnchors(statements: readonly AnchorStatement[]): Set<string> {
+    const changed = new Set<string>()
+    for (const s of statements) {
+      if (s === null || typeof s !== 'object' || s.logId !== this.logId || this.#specOf(s.domain) === undefined) continue
+      // A statement dated past this device's clock is taken once it is due
+      if (this.#isFuture(s.domain, s.atMs)) { this.#futureAnchors.push(s); continue }
+      const result = this.#anchorBook(s.domain).add(s)
+      if (result === 'added' || result === 'equivocation') {
+        changed.add(s.domain)
+        this.#store?.putAnchor(s)
+      } else if (result === 'waiting') this.#store?.putAnchor(s)
+    }
+    if (changed.size > 0) this.#emitAnchors([...changed])
+    return changed
+  }
+
+  readonly #futureAnchors: AnchorStatement[] = []
+
+  /**
+   * Take anchor statements from any source (a peer, a file, the service): each is verified and
+   * chained per signer; the domains they speak for are decided and folded again. Returns how many
+   * statements were new.
+   */
+  async ingestAnchors(statements: readonly AnchorStatement[]): Promise<number> {
+    const before = [...this.#anchors.values()].reduce((n, b) => n + b.version, 0)
+    const changed = this.#takeAnchors(statements)
+    await this.#refold(changed)
+    return [...this.#anchors.values()].reduce((n, b) => n + b.version, 0) - before
+  }
+
+  /** Fold again the domains whose decisions may have moved (all application domains when the authority's did). */
+  async #refold(changed: Iterable<string>): Promise<void> {
+    const set = new Set(changed)
+    if (set.size === 0) return
+    const domains = set.has(AUTHORITY_DOMAIN) ? [...this.#domainSpecs.keys()] : [...set].filter(d => d !== AUTHORITY_DOMAIN)
+    if (set.has(AUTHORITY_DOMAIN)) {
+      const before = this.#decisions.get(AUTHORITY_DOMAIN)?.finalThroughMs
+      this.#decideAuthority()
+      if (this.#decisions.get(AUTHORITY_DOMAIN)?.finalThroughMs !== before) this.#notifyChange([AUTHORITY_DOMAIN])
+    }
+    for (const d of domains) if (this.#domainSpecs.has(d)) await this.#rebuildDomainEngine(d)
+  }
+
+  readonly #anchorListeners = new Set<(domains: readonly string[]) => void>()
+
+  /** Call `listener` when this device takes or signs anchor statements (the peer fabric passes them on). */
+  onAnchors(listener: (domains: readonly string[]) => void): () => void {
+    this.#anchorListeners.add(listener)
+    return () => this.#anchorListeners.delete(listener)
+  }
+
+  #emitAnchors(domains: readonly string[]): void {
+    for (const l of this.#anchorListeners) {
+      try { l(domains) } catch { /* A listener's failure is its own */ }
+    }
+  }
+
+  /** Whether this device signs statements for `domain` now (a listed key, or a signer role in the latest authority). */
+  #signsFor(domain: string, policy: ResolvedSettlement): boolean {
+    const me = this.identity.publicKeyHex
+    if (policy.keys.includes(me)) return true
+    if (policy.roles.length === 0 || this.#authorityView === null) return false
+    const segments = this.#authorityView.signerSegments(policy.roles, policy.keys)
+    return segments.at(-1)!.signers.includes(me)
+  }
+
+  /**
+   * Sign the anchor statements this device owes as a signer of each domain's policy, when due: it
+   * holds facts it has not listed whose windows are open, or a held fact's window has passed and its
+   * last statement is older (one closing statement). Never twice within the policy's `intervalMs`.
+   * Returns the statements signed (they are kept, stored and passed on; a sync sends them).
+   */
+  async publishAnchors(): Promise<readonly AnchorStatement[]> {
+    for (const s of this.#futureAnchors.splice(0)) this.#takeAnchors([s])
+    const due = await this.#releaseDue()
+    const signed: AnchorStatement[] = []
+    const domains = [AUTHORITY_DOMAIN, ...this.#domainSpecs.keys()]
+    // The latest held fact (any domain) whose window has passed: every domain this device signs is
+    // sealed past it, so an application domain's cut is not held back by a quiet authority domain
+    const nowMs = this.#now()
+    let closeThrough = Number.NEGATIVE_INFINITY
+    for (const domain of domains) {
+      const slack = this.#settlement(domain)?.slackMs
+      if (slack === undefined) continue
+      const facts = domain === AUTHORITY_DOMAIN ? this.#authorityView?.facts().values() ?? [] : this.#knownFacts.get(domain)?.values() ?? []
+      for (const f of facts) { const t = f.authorTime ?? 0; if (t + slack <= nowMs && t > closeThrough) closeThrough = t }
+    }
+    for (const domain of domains) {
+      const policy = this.#settlement(domain)
+      if (policy === null || !this.#signsFor(domain, policy)) continue
+      const book = this.#anchorBook(domain)
+      const me = this.identity.publicKeyHex
+      const tip = book.tip(me)
+      const now = this.#now()
+      const atMs = Math.max(now, tip?.atMs ?? 0)
+      if (tip !== undefined && now < tip.atMs + policy.intervalMs) continue
+      const held: { id: string; entryId: string; t: number | null }[] = []
+      let needsClose = false
+      const consider = (id: string, entryIds: readonly string[], t: number) => {
+        if (this.#isFuture(domain, t)) return
+        // Listable until this signer has a statement past its window: the statement that passes it is
+        // its deadline, and listing there is still acceptance (a signer back from offline accepts
+        // what reached the log meanwhile; a fact backdated behind its earlier statements is vetoed)
+        if (!book.listedBy(me, entryIds) && (tip === undefined || tip.atMs < t + policy.slackMs)) held.push({ id, entryId: id, t })
+        if (t + policy.slackMs <= now && (tip === undefined || tip.atMs < t + policy.slackMs)) needsClose = true
+      }
+      if (domain === AUTHORITY_DOMAIN) {
+        for (const [id, fact] of this.#authorityView?.facts() ?? []) consider(id, [id], fact.authorTime ?? 0)
+      } else {
+        const base = this.#checkpointBases.get(domain)
+        for (const [id, fact] of this.#knownFacts.get(domain) ?? []) {
+          const t = fact.authorTime ?? 0
+          if (base && t <= base.throughMs) continue
+          consider(id, this.#aliases(domain, id), t)
+        }
+      }
+      if (Number.isFinite(closeThrough) && closeThrough + policy.slackMs <= now && (tip === undefined || tip.atMs < closeThrough + policy.slackMs)) needsClose = true
+      if (held.length === 0 && !needsClose) continue
+      // Facts whose deadline this statement is go first: a later chunk would list them past it
+      const due = (h: { t: number | null }) => h.t !== null && h.t + policy.slackMs <= atMs ? 0 : 1
+      held.sort((a, b) => due(a) - due(b) || (a.entryId < b.entryId ? -1 : 1))
+      let prev = tip
+      for (let i = 0; i === 0 || i < held.length; i += MAX_ANCHOR_COVERS) {
+        const covers = held.slice(i, i + MAX_ANCHOR_COVERS).map(h => [h.entryId, h.t] as const)
+        const statement = signAnchorStatement(this.identity, { logId: this.logId, domain, seq: prev === undefined ? 0 : prev.seq + 1, prev: prev?.hash ?? null, atMs, covers })
+        book.add(statement)
+        this.#store?.putAnchor(statement)
+        signed.push(statement)
+        prev = book.tip(me)
+      }
+    }
+    if (signed.length > 0) {
+      const changed = new Set(signed.map(s => s.domain))
+      this.#emitAnchors([...changed])
+      this.#pendingAnchors.push(...signed)
+      await this.#refold(changed)
+    }
+    if (due.length > 0) await this.#refold(due)
+    return signed
+  }
+
+  /** Statements signed here the service has not taken yet (a sync sends them). */
+  readonly #pendingAnchors: AnchorStatement[] = []
+
+  /** The author time this device signs a new fact of `domain` with: its clock, kept above the newest anchor and its last write. */
+  #authorNow(domain: string): number {
+    const newest = this.#anchors.get(domain)?.newestAtMs() ?? Number.NEGATIVE_INFINITY
+    // After every authority fact this device holds too: a write right after its author's admission
+    // (or a key rotation) sorts after it, whatever the clocks
+    const t = Math.max(this.#now(), Number.isFinite(newest) ? newest + 1 : 0, this.#lastAuthored + 1, this.#newestAuthorityTime() + 1, this.#newestHeldTime(domain) + 1)
+    this.#lastAuthored = t
+    return t
+  }
+
+  #lastAuthored = 0
+  #newestAuthority = { version: -1, t: 0 }
+
+  /** The newest author time among the domain's facts this device holds: its writes sort after what it saw. */
+  #newestHeldTime(domain: string): number {
+    if (domain === AUTHORITY_DOMAIN) return 0
+    let t = 0
+    for (const f of this.#knownFacts.get(domain)?.values() ?? []) if ((f.authorTime ?? 0) > t) t = f.authorTime ?? 0
+    return t
+  }
+
+  #newestAuthorityTime(): number {
+    const view = this.#authorityView
+    if (view === null) return 0
+    if (this.#newestAuthority.version !== view.version) {
+      let t = 0
+      for (const f of view.facts().values()) if ((f.authorTime ?? 0) > t) t = f.authorTime ?? 0
+      this.#newestAuthority = { version: view.version, t }
+    }
+    return this.#newestAuthority.t
+  }
+
   async #rebuildDomainEngineNow(domain: string): Promise<void> {
     const view = this.#authorityView
-    const receipts = this.#notaryFacts.get(domain)
-    const watermark = Math.min(this.#notaryCursors.get(domain)?.throughMs ?? -1, this.#notaryCursors.get(AUTHORITY_DOMAIN)?.throughMs ?? -1)
-    const rows = [...this.#knownFacts.get(domain)!].map(([id, fact]) => ({ id, fact, receipt: receipts?.get(id) }))
-    const arrival = this.#domainSpecs.get(domain)!.order === 'arrival'
-    const time = (r: typeof rows[number]) => arrival ? r.receipt?.receivedAtMs ?? Infinity : r.fact.authorTime ?? 0
-    const pending = new Map(this.#pendingOutbox.map((e,i) => [e.factId,i]))
-    rows.sort((a,b) => {
-      if (arrival && !a.receipt && !b.receipt) return (pending.get(a.id) ?? Infinity) - (pending.get(b.id) ?? Infinity)
-      const left = arrival ? a.receipt?.factId ?? a.id : a.id
-      const right = arrival ? b.receipt?.factId ?? b.id : b.id
-      return time(a) - time(b) || (left < right ? -1 : left > right ? 1 : 0)
-    })
-    const final = rows.filter(r => r.receipt && r.receipt.receivedAtMs <= watermark)
-    const base = this.#notaryBases.get(domain)
+    const decided = this.#decide(domain)
+    const decisions = decided?.decisions
+    const through = decided?.finalThroughMs ?? null
+    const base = this.#checkpointBases.get(domain)
+    const rows = [...this.#knownFacts.get(domain)!]
+      .map(([id, fact]) => ({ id, fact, t: fact.authorTime ?? 0 }))
+      .filter(r => decisions?.get(r.id) !== 'refused' && !(base && r.t <= base.throughMs))
+    rows.sort((a, b) => compareAuthored(a, b))
+    // The final prefix: every fact at or before the cut is decided (refused ones are out) and held
+    const final = through === null ? [] : rows.filter(r => r.t <= through)
     const fresh = async () => {
       const engine = this.#freshEngine(domain)
-      if (base) { await this.#syncBindings(engine, domain, base.authorityThroughMs); engine.importState({...base.state,settledHeight:-1}) }
+      if (base) { await this.#syncBindings(engine, domain, base.throughMs); engine.importState({ ...base.state, settledHeight: -1 }) }
       return engine
     }
     const tried = new Set<string>()
     let interruption: FoldInterruptedError | null = null
-    const apply = async (engine: DomainFoldEngine, items: typeof rows) => {
+    const apply = async (engine: DomainFoldEngine, items: typeof rows, settled: boolean) => {
       let applied = 0
       for (const r of items) {
-        const at = r.receipt?.receivedAtMs ?? Number.MAX_SAFE_INTEGER
+        const at = r.t
         await this.#syncBindings(engine, domain, at)
         try {
-          await this.#fold(engine, { facts: [r.fact], authorityPosition: at, authority: this.#makeAuthorityOracle(view ? Object.fromEntries(view.atTime(at).registers.imports) : undefined), statementTimeMs: r.receipt?.receivedAtMs ?? r.fact.authorTime ?? 0, isSettled: !!r.receipt && at <= watermark }, tried)
+          await this.#fold(engine, { facts: [r.fact], authorityPosition: at, authority: this.#makeAuthorityOracle(view ? Object.fromEntries(view.atTime(at).registers.imports) : undefined), statementTimeMs: at, isSettled: settled }, tried)
         } catch (err) { if (!(err instanceof FoldInterruptedError)) throw err; interruption = err; break }
         applied++
       }
@@ -2282,21 +2685,19 @@ export class LogSession {
     }
     const cached = this.#settledEngines.get(domain)
     const previous = this.#settledHistory.get(domain) ?? []
-    const startAt = cached && cached.applied <= final.length && previous.slice(0,cached.applied).every((e,i) => e.factId === final[i]?.id && e.receivedAtMs === final[i]?.receipt?.receivedAtMs) ? cached.applied : 0
+    const startAt = cached && cached.applied <= final.length && previous.slice(0, cached.applied).every((e, i) => e.factId === final[i]?.id) ? cached.applied : 0
     const settled = startAt ? cached!.engine : await fresh()
-    const applied = startAt + await apply(settled, final.slice(startAt))
+    const applied = startAt + await apply(settled, final.slice(startAt), true)
     this.#settledEngines.set(domain, { engine: settled, applied })
     this.#settledFactIds.set(domain, new Set(final.slice(0, applied).map(r => r.id)))
-    const records = final.map(r => ({ factId:r.id, fact:r.fact, receivedAtMs:r.receipt!.receivedAtMs }))
+    const records = final.map(r => ({ factId: r.id, fact: r.fact }))
     this.#settledHistory.set(domain, records)
-    const prefix = final.every((r, i) => rows[i] === r)
-    const live = prefix ? settled.clone() : await fresh()
-    const start = prefix ? applied : 0
-    const count = interruption ? start : start + await apply(live, rows.slice(start))
+    const live = settled.clone()
+    const count = interruption ? applied : applied + await apply(live, rows.slice(final.length), false)
     if (view) await this.#syncBindings(live, domain, Number.MAX_SAFE_INTEGER)
     this.#setInterruption(domain, interruption)
     this.#engines.set(domain, live)
-    this.#liveFold.set(domain, { settled: prefix ? records : [], settledCount: prefix ? applied : 0, ...(!prefix ? {interleavedSettlements:new Map(final.slice(0,applied).map(r=>[r.id,r.receipt!.receivedAtMs]))} : {}), provisional: rows.slice(prefix ? applied : 0, count).map(r => r.fact) })
+    this.#liveFold.set(domain, { settled: records, settledCount: applied, provisional: rows.slice(final.length, final.length + count - applied).map(r => r.fact) })
     if (!cached || applied !== startAt || count !== applied || previous.length !== records.length) this.#notifyChange([domain])
   }
 
@@ -2313,16 +2714,16 @@ export class LogSession {
     }))
   }
 
-  /** Receipted entries of private domains as received (their envelopes), by inner fact id, so a peer can be sent the ciphertext. */
+  /** Entries of private domains as received (their envelopes), by inner fact id, so a peer can be sent the ciphertext. */
   readonly #receivedEnvelopes = new Map<string, Map<string, StoredLogEntry>>()
-  /** Unreceipted envelopes peers sent, by inner fact id, so they can be passed on as received. */
+  /** Envelopes peers sent, by inner fact id, so they can be passed on as received. */
   readonly #peerEnvelopes = new Map<string, Map<string, EncryptedFactEnvelope>>()
   readonly #peerFactListeners = new Set<(event: PeerFactEvent) => void>()
 
   /**
    * Call `listener` when this device learns facts of a domain: `author` (its own new writes),
-   * `service` (pulled or acknowledged with a receipt), `peer` (from a link) or `store` (reopened).
-   * The peer fabric pushes `author` facts, its own receipts and what links gave it to its other links.
+   * `service` (pulled or acknowledged), `peer` (from a link) or `store` (reopened). The peer fabric
+   * pushes them to its links.
    */
   onPeerFacts(listener: (event: PeerFactEvent) => void): () => void {
     this.#peerFactListeners.add(listener)
@@ -2336,92 +2737,69 @@ export class LogSession {
     }
   }
 
-  /** The application domains (peers exchange these, never the authority domain). */
+  /** The domains peers exchange: the application domains and the authority domain. */
   peerDomains(): DomainSpec[] {
-    return [...this.#domainSpecs.values()].filter(spec => spec.domain !== AUTHORITY_DOMAIN)
+    return [AUTHORITY_SPEC, ...[...this.#domainSpecs.values()].filter(spec => spec.domain !== AUTHORITY_DOMAIN)]
   }
 
-  /** The domain's spec, or undefined for the authority domain and unknown domains (peers exchange application domains only). */
+  /** The domain's spec (the authority domain included), or undefined for an unknown domain. */
   peerDomain(domain: string): DomainSpec | undefined {
-    return domain === AUTHORITY_DOMAIN ? undefined : this.#domainSpecs.get(domain)
+    return this.#specOf(domain)
   }
 
-  /**
-   * Negentropy items of the domain's receipted facts this device can pass on: `(receivedAtMs, inner
-   * fact id)` of the earliest receipt it holds for each.
-   */
-  peerReceiptedItems(domain: string): NegentropyItem[] {
+  /** Negentropy items of the domain's facts this device can pass on: `(authorTime, fact id)` (time 0 under hardened metadata). */
+  peerItems(domain: string): NegentropyItem[] {
     const spec = this.peerDomain(domain)
-    const receipts = this.#notaryFacts.get(domain)
-    const known = this.#knownFacts.get(domain)
-    if (spec === undefined || receipts === undefined || known === undefined) return []
-    const envelopes = this.#receivedEnvelopes.get(domain)
+    if (spec === undefined) return []
+    const hideTime = this.trustAxes.metadata === 'hardened'
     const out: NegentropyItem[] = []
-    for (const [id, receipt] of receipts) {
-      if (!known.has(id)) continue
-      if (spec.label !== 'public' && envelopes?.get(id)?.receipt.factId !== receipt.factId) continue
-      out.push({ timestamp: receipt.receivedAtMs, id })
+    if (domain === AUTHORITY_DOMAIN) {
+      for (const [id, fact] of this.#authorityView?.facts() ?? []) out.push({ timestamp: fact.authorTime ?? 0, id })
+      return out
+    }
+    const known = this.#knownFacts.get(domain)
+    if (known === undefined) return out
+    for (const [id, fact] of known) {
+      if (spec.label !== 'public' && !this.#canPassOn(domain, id)) continue
+      out.push({ timestamp: hideTime ? 0 : (fact.authorTime ?? 0), id })
     }
     return out
   }
 
-  /** Negentropy items of the domain's facts this device knows without a receipt: `(authorTime, fact id)`. */
-  peerUnreceiptedItems(domain: string): NegentropyItem[] {
-    const spec = this.peerDomain(domain)
-    const known = this.#knownFacts.get(domain)
-    if (spec === undefined || known === undefined) return []
-    const receipts = this.#notaryFacts.get(domain)
-    const hideTime = this.trustAxes.metadata === 'hardened'
-    const out: NegentropyItem[] = []
-    for (const [id, fact] of known) if (!receipts?.has(id)) out.push({ timestamp: hideTime ? 0 : (fact.authorTime ?? 0), id })
-    return out
+  /** Whether this device holds (or can make) ciphertext for a private fact. */
+  #canPassOn(domain: string, id: string): boolean {
+    return this.#receivedEnvelopes.get(domain)?.has(id) === true || this.#peerEnvelopes.get(domain)?.has(id) === true ||
+      this.#pendingOutbox.some(i => i.domain === domain && i.factId === id)
   }
 
   /** Whether this device wrote the domain's fact `factId`. */
   isOwnFact(domain: string, factId: string): boolean {
-    const fact = this.#knownFacts.get(domain)?.get(factId)
+    const fact = domain === AUTHORITY_DOMAIN ? this.#authorityView?.facts().get(factId) : this.#knownFacts.get(domain)?.get(factId)
     return fact !== undefined && bytesToHex(fact.author) === this.identity.publicKeyHex
   }
 
-  /** The receipted entries this device holds for `factIds` (inner ids) in `domain`, as a peer validates them. */
-  peerReceiptedEntries(domain: string, factIds: readonly string[]): { readonly factId: string; readonly entry: StoredLogEntry }[] {
-    const spec = this.peerDomain(domain)
-    const receipts = this.#notaryFacts.get(domain)
-    const known = this.#knownFacts.get(domain)
-    if (spec === undefined || receipts === undefined || known === undefined) return []
-    const out: { readonly factId: string; readonly entry: StoredLogEntry }[] = []
-    for (const id of factIds) {
-      const receipt = receipts.get(id)
-      const fact = known.get(id)
-      if (receipt === undefined || fact === undefined) continue
-      if (spec.label === 'public') {
-        out.push({ factId: id, entry: { receipt, domain, label: spec.label, factId: receipt.factId, authorTime: fact.authorTime ?? 0, publicFact: fact } })
-        continue
-      }
-      const entry = this.#receivedEnvelopes.get(domain)?.get(id)
-      if (entry !== undefined && entry.receipt.factId === receipt.factId) out.push({ factId: id, entry })
-    }
-    return out
-  }
-
   /**
-   * The unreceipted facts this device holds for `factIds` in `domain`: the signed facts of a public
-   * domain, the envelopes of a private one (its own writes sealed under the newest epoch key it
-   * holds, a peer's as that peer sent them). A peer is never sent a plaintext private fact.
+   * The facts this device holds for `factIds` in `domain`: the signed facts of a public domain, the
+   * envelopes of a private one (as received, else its own writes sealed under the newest epoch key
+   * it holds). A peer is never sent a plaintext private fact.
    */
-  async peerUnreceiptedFacts(domain: string, factIds: readonly string[]): Promise<{ readonly facts: SignedFact[]; readonly envelopes: EncryptedFactEnvelope[] }> {
+  async peerFacts(domain: string, factIds: readonly string[]): Promise<{ readonly facts: SignedFact[]; readonly envelopes: EncryptedFactEnvelope[] }> {
     const spec = this.peerDomain(domain)
-    const known = this.#knownFacts.get(domain)
     const facts: SignedFact[] = []
     const envelopes: EncryptedFactEnvelope[] = []
-    if (spec === undefined || known === undefined) return { facts, envelopes }
-    const receipts = this.#notaryFacts.get(domain)
+    if (spec === undefined) return { facts, envelopes }
+    if (domain === AUTHORITY_DOMAIN) {
+      for (const id of factIds) { const f = this.#authorityView?.facts().get(id); if (f !== undefined) facts.push(f) }
+      return { facts, envelopes }
+    }
+    const known = this.#knownFacts.get(domain)
+    if (known === undefined) return { facts, envelopes }
     for (const id of factIds) {
       const fact = known.get(id)
-      if (fact === undefined || receipts?.has(id)) continue
+      if (fact === undefined) continue
       if (spec.label === 'public') { facts.push(fact); continue }
-      const held = this.#peerEnvelopes.get(domain)?.get(id)
-      if (held !== undefined) { envelopes.push(held); continue }
+      const received = this.#receivedEnvelopes.get(domain)?.get(id)?.encryptedEnvelope ?? this.#peerEnvelopes.get(domain)?.get(id)
+      if (received !== undefined) { envelopes.push(received); continue }
       const item = this.#pendingOutbox.find(i => i.domain === domain && i.factId === id)
       if (item === undefined) continue
       const newest = this.getGroupKey(spec.label)
@@ -2432,59 +2810,25 @@ export class LogSession {
       let map = this.#peerEnvelopes.get(domain)
       if (map === undefined) this.#peerEnvelopes.set(domain, map = new Map<string, EncryptedFactEnvelope>())
       map.set(id, envelope)
+      this.#noteEntryId(domain, id, entryFactId({ encryptedEnvelope: envelope })!)
       envelopes.push(envelope)
     }
     return { facts, envelopes }
   }
 
   /**
-   * Take receipted entries a peer sent. Each is checked as a pulled entry is (`validReceiptedEntry`:
-   * the genesis-pinned notary's receipt, the body hash, the author's signature, the target and
-   * label) and nothing of the peer is trusted; an entry this device cannot read yet (no key for its
-   * epoch) is skipped. Settlement still waits for the service's watermark. Returns the inner ids
-   * of the entries taken and how many were refused.
+   * Take public facts a peer sent (the authority domain's included): each must carry its author's
+   * valid signature and target this log under the domain's label. They fold provisionally until
+   * the domain's signers decide them.
    */
-  async ingestPeerEntries(domain: string, entries: readonly StoredLogEntry[]): Promise<PeerIngestResult> {
+  async ingestPeerFacts(domain: string, facts: readonly SignedFact[]): Promise<PeerIngestResult> {
     const spec = this.peerDomain(domain)
     if (spec === undefined) throw new Error(`SESSION_UNKNOWN_DOMAIN:${domain}`)
     const genesis = await this.#logGenesis()
     const accepted: string[] = []
     const added: string[] = []
     let rejected = 0
-    for (const e of entries) {
-      let valid: boolean
-      try { valid = e.pruned !== true && validReceiptedEntry(genesis, spec, e) && (e.publicFact !== undefined || e.encryptedEnvelope !== undefined) } catch { valid = false }
-      if (!valid) { rejected += 1; continue }
-      const base = this.#notaryBases.get(domain)
-      if (base && e.receipt.receivedAtMs <= base.throughMs) continue
-      const before = this.#notaryFacts.get(domain)?.size ?? 0
-      let result: { readonly state: string; readonly factId: string }
-      try { result = await this.#ingestStoredEntry(domain, e) } catch { rejected += 1; continue }
-      if (result.state === 'invalid') { rejected += 1; continue }
-      if (result.state === 'locked' || result.state === 'withdrawn') continue
-      accepted.push(result.factId)
-      if (result.state === 'new' || (this.#notaryFacts.get(domain)?.size ?? 0) > before) added.push(result.factId)
-      this.#store?.putReceived(e)
-    }
-    if (added.length > 0) {
-      await this.#rebuildDomainEngine(domain)
-      this.#emitPeerFacts({ domain, factIds: added, source: 'peer', receipted: true })
-    }
-    return { accepted, added, rejected }
-  }
-
-  /**
-   * Take unreceipted public facts a peer sent: each must carry its author's valid signature and
-   * target this log under the domain's label. They fold provisionally until a receipt arrives.
-   */
-  async ingestPeerFacts(domain: string, facts: readonly SignedFact[]): Promise<PeerIngestResult> {
-    const spec = this.peerDomain(domain)
-    const known = this.#knownFacts.get(domain)
-    if (spec === undefined || known === undefined) throw new Error(`SESSION_UNKNOWN_DOMAIN:${domain}`)
-    const genesis = await this.#logGenesis()
-    const accepted: string[] = []
-    const added: string[] = []
-    let rejected = 0
+    const entries: StoredLogEntry[] = []
     for (const f of facts) {
       let id: string
       try {
@@ -2492,23 +2836,33 @@ export class LogSession {
         id = computeFactId(f)
       } catch { rejected += 1; continue }
       accepted.push(id)
+      if (domain === AUTHORITY_DOMAIN) {
+        if (this.#authorityView?.has(id) !== true) { entries.push({ domain, label: 'public', factId: id, authorTime: f.authorTime ?? 0, publicFact: f }); added.push(id) }
+        continue
+      }
+      const known = this.#knownFacts.get(domain)!
       if (known.has(id) || this.#refusedWrites.has(id)) continue
+      if (this.#isFuture(domain, f.authorTime ?? 0)) { this.#holdFuture(domain, { domain, label: spec.label, factId: id, authorTime: f.authorTime ?? 0, publicFact: f }); continue }
       known.set(id, f)
-      this.#ingestClaims(f)
+      this.#ingestClaims(f, f.authorTime ?? 0)
       this.#store?.putFact(domain, id, f)
       added.push(id)
     }
-    if (added.length > 0) {
+    if (domain === AUTHORITY_DOMAIN && entries.length > 0) {
+      await this.#ingestEntriesNow(domain, entries, [])
+      await this.#refold([AUTHORITY_DOMAIN])
+      this.#emitPeerFacts({ domain, factIds: added, source: 'peer' })
+    } else if (added.length > 0) {
       await this.#rebuildDomainEngine(domain)
-      this.#emitPeerFacts({ domain, factIds: added, source: 'peer', receipted: false })
+      this.#emitPeerFacts({ domain, factIds: added, source: 'peer' })
     }
     return { accepted, added, rejected }
   }
 
   /**
-   * Take unreceipted envelopes of a private domain a peer sent: each is opened with the group's
-   * epoch key (an envelope of an epoch this device holds no key for is skipped), and the inner fact
-   * must carry its author's signature and target this log under the domain's label.
+   * Take envelopes of a private domain a peer sent: each is opened with the group's epoch key (an
+   * envelope of an epoch this device holds no key for is skipped), and the inner fact must carry
+   * its author's signature and target this log under the domain's label.
    */
   async ingestPeerEnvelopes(domain: string, envelopes: readonly EncryptedFactEnvelope[]): Promise<PeerIngestResult> {
     const spec = this.peerDomain(domain)
@@ -2525,22 +2879,24 @@ export class LogSession {
         const key = await this.#obtainGroupKey(env.label, env.epoch)
         if (key === null) continue
         fact = await decryptFactFromGroup(env, key)
-        if (fact.label !== spec.label || !targetMatchesLog(fact.target, genesis) || !verifySignedFact(fact)) { rejected += 1; continue }
+        if (fact.label !== spec.label || !targetMatchesLog(fact.target, genesis) || (env.authorTime !== null && fact.authorTime !== env.authorTime) || !verifySignedFact(fact)) { rejected += 1; continue }
       } catch { rejected += 1; continue }
       const id = computeFactId(fact)
       accepted.push(id)
       let map = this.#peerEnvelopes.get(domain)
       if (map === undefined) this.#peerEnvelopes.set(domain, map = new Map<string, EncryptedFactEnvelope>())
       if (!map.has(id)) map.set(id, env)
+      this.#noteEntryId(domain, id, entryFactId({ encryptedEnvelope: env })!)
       if (known.has(id) || this.#refusedWrites.has(id)) continue
+      if (this.#isFuture(domain, fact.authorTime ?? 0)) continue
       known.set(id, fact)
-      this.#ingestClaims(fact)
+      this.#ingestClaims(fact, fact.authorTime ?? 0)
       this.#store?.putFact(domain, id, fact)
       added.push(id)
     }
     if (added.length > 0) {
       await this.#rebuildDomainEngine(domain)
-      this.#emitPeerFacts({ domain, factIds: added, source: 'peer', receipted: false })
+      this.#emitPeerFacts({ domain, factIds: added, source: 'peer' })
     }
     return { accepted, added, rejected }
   }
@@ -2699,13 +3055,14 @@ export class LogSession {
       settledHistory: this.#settledHistory,
       baseEngine: domain => this.#baseEngine(domain),
       checkpointBaseOf: domain => this.checkpointBaseOf(domain),
-      watermarkOf: domain => this.watermarkOf(domain),
+      finalThroughMs: domain => this.#decisions.get(domain)?.finalThroughMs ?? null,
       replaySettledPrefix: (...args) => this.replaySettledPrefix(...args),
       groupKeys: this.#groupKeys,
       onLogGroupEpoch: (...args) => this.#onLogGroupEpoch(...args),
       pseudonymSeeds: this.#pseudonymSeeds,
       get host() { return session.host },
       familyRootIfCopy: (...args) => this.#familyRootIfCopy(...args),
+      logGenesis: () => this.#logGenesis(),
     }
   }
 
@@ -2749,8 +3106,10 @@ export class LogSession {
     if (this.#syncAccessView !== undefined) return this.#syncAccessView
     const session = this
     return this.#syncAccessView = {
-      ingestNotary: (...args) => this.#ingestNotary(...args),
-      pullNotary: domain => this.#pullNotary(domain),
+      ingestEntries: (domain, entries) => this.#ingestEntries(domain, entries),
+      pullDomain: domain => this.#pullDomain(domain),
+      publishAnchors: () => this.publishAnchors(),
+      pendingAnchors: this.#pendingAnchors,
       logId: this.logId,
       get host() { return session.host },
       domainSpecs: this.#domainSpecs,
@@ -2778,8 +3137,12 @@ export class LogSession {
     if (this.#authorityAccessView !== undefined) return this.#authorityAccessView
     const session = this
     return this.#authorityAccessView = {
-      ingestNotary: (...args) => this.#ingestNotary(...args),
-      pullNotary: domain => this.#pullNotary(domain),
+      ingestEntries: (domain, entries) => this.#ingestEntries(domain, entries),
+      pullDomain: domain => this.#pullDomain(domain),
+      takeBootDelta: (domain, entries, cursor, from) => this.#takeBootDelta(domain, entries, cursor, from),
+      takeAnchors: statements => this.#takeAnchors(statements),
+      authorNow: domain => this.#authorNow(domain),
+      serviceCursors: this.#serviceCursors,
       get host() { return session.host },
       ensureAuthorityView: (...args) => this.#ensureAuthorityView(...args),
       logGenesis: (...args) => this.#logGenesis(...args),
@@ -2788,12 +3151,11 @@ export class LogSession {
       domainSpecs: this.#domainSpecs,
       settledHistory: this.#settledHistory,
       knownFacts: this.#knownFacts,
-      checkpointBases: this.#notaryBases,
+      checkpointBases: this.#checkpointBases,
       staleCheckpoints: this.#checkpointStale,
       settledEngines: this.#settledEngines,
       rebuildDomainEngine: (...args) => this.#rebuildDomainEngine(...args),
       now: this.#now,
-      notaryCursors: this.#notaryCursors,
       identity: this.identity,
       hostNow: (...args) => this.#hostNow(...args),
       withHostClock: (...args) => this.#withHostClock(...args),
@@ -2824,7 +3186,7 @@ export class LogSession {
       domainSpecs: this.#domainSpecs,
       knownFacts: this.#knownFacts,
       logId: this.logId,
-      notaryFacts: this.#notaryFacts,
+      aliases: (domain, id) => this.#aliases(domain, id),
       unrestorable: (...args) => this.#unrestorable(...args),
       syncClock: (...args) => this.#syncClock(...args),
       withHostClock: (...args) => this.#withHostClock(...args),
@@ -2853,7 +3215,9 @@ export class LogSession {
       domainSpecs: this.#domainSpecs,
       withHostClock: (...args) => this.#withHostClock(...args),
       submitAuthority: (...args) => this.submitAuthority(...args),
-      checkpointBases: this.#notaryBases,
+      authorNow: domain => this.#authorNow(domain),
+      hostNow: () => this.#hostNow(),
+      checkpointBases: this.#checkpointBases,
       familyFacts: (...args) => this.familyFacts(...args),
       logGenesis: (...args) => this.#logGenesis(...args),
       knownFacts: this.#knownFacts,
@@ -2867,7 +3231,10 @@ export class LogSession {
     if (this.#checkpointsAccessView !== undefined) return this.#checkpointsAccessView
     const session = this
     return this.#checkpointsAccessView = {
-      prunedBehind: this.#prunedBehind, notaryFacts: this.#notaryFacts, notaryBases: this.#notaryBases, notaryCursors: this.#notaryCursors, knownFacts: this.#knownFacts,
+      prunedBehind: this.#prunedBehind, checkpointBases: this.#checkpointBases, serviceCursors: this.#serviceCursors, knownFacts: this.#knownFacts,
+      finality: domain => this.finality(domain),
+      decide: domain => this.#decide(domain),
+      settledHistory: this.#settledHistory,
       domainSpecs: this.#domainSpecs,
       get authorityView() { return session.#authorityView },
       set authorityView(value) { session.#authorityView = value },
@@ -2920,7 +3287,12 @@ export class LogSession {
       rebuildDomainEngine: (...args) => this.#rebuildDomainEngine(...args),
       pendingOutbox: this.#pendingOutbox,
       notifyChange: (...args) => this.#notifyChange(...args),
-      notifyAuthored: (domain, factId) => this.#emitPeerFacts({ domain, factIds: [factId], source: 'author', receipted: false }),
+      notifyAuthored: (domain, factId) => {
+        // A write dated behind a closed window is refused at once (it never folds), as every replica will
+        if (this.#decide(domain)?.decisions.get(factId) === 'refused') void this.#rebuildDomainEngine(domain)
+        this.#emitPeerFacts({ domain, factIds: [factId], source: 'author' })
+      },
+      authorNow: domain => this.#authorNow(domain),
       get trustAxes() { return session.trustAxes },
       pseudonymFor: (...args) => this.#pseudonymFor(...args),
       modulePrograms: this.#modulePrograms,
@@ -2960,7 +3332,7 @@ export class LogSession {
       withHostClock: (...args) => this.#withHostClock(...args),
       logId: this.logId,
       request: (...args) => this.#request(...args),
-      ingestNotary: (...args) => this.#ingestNotary(...args),
+      ingestEntries: (domain, entries) => this.#ingestEntries(domain, entries),
       rebuildDomainEngine: (...args) => this.#rebuildDomainEngine(...args),
     }
   }
@@ -2971,7 +3343,9 @@ export class LogSession {
     if (this.#persistenceAccessView !== undefined) return this.#persistenceAccessView
     const session = this
     return this.#persistenceAccessView = {
-      notaryBases: this.#notaryBases, notaryCursors: this.#notaryCursors, ingestNotary: (...args) => this.#ingestNotary(...args),
+      checkpointBases: this.#checkpointBases, serviceCursors: this.#serviceCursors, anchorCursors: this.#anchorCursors,
+      ingestEntries: (domain, entries, source) => this.#ingestEntries(domain, entries, source),
+      takeAnchors: statements => this.#takeAnchors(statements),
       store: this.#store,
       logId: this.logId,
       get genesis() { return session.#genesis },

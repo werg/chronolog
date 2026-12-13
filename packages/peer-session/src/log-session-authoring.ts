@@ -39,6 +39,8 @@ import type { LogServiceApi } from './log-service-runtime.js'
 import type { LogSession } from './log-session.js'
 
 export interface LogSessionAuthoringAccess {
+  /** The author time for a new fact of `domain`: the clock, kept above the newest anchor and the last write. */
+  authorNow(domain: string): number
   readonly domainSpecs: Map<string, DomainSpec>
   readonly now: () => number
   readonly getGroupKey: LogSession['getGroupKey']
@@ -127,7 +129,7 @@ export async function authorCommand(session: LogSessionAuthoringAccess, params: 
   const spec = session.domainSpecs.get(params.domain)
   if (!spec) throw new Error(`SESSION_UNKNOWN_DOMAIN:${params.domain}`)
 
-  const nowMs = params.authorTimeMs ?? session.now()
+  const nowMs = params.authorTimeMs ?? session.authorNow(params.domain)
   const currentEpoch =
     spec.label === 'public'
       ? undefined

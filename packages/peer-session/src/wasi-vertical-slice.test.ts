@@ -6,6 +6,10 @@ import { QuickJsSandbox, runWasiProcess, STANDARD_MODULE_SOURCES } from '@chrono
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { LogApplicationSession } from './log-application.js'
 import { createLog, createLogIdentity, LogService, LogSession } from './log-session.js'
+import { notaryPolicy } from './log-anchors.js'
+
+/** The service anchors alone with a short window, so writes become final within a test. */
+const quickFinality = (service: { info(): { readonly anchorKeyHex: string } }) => notaryPolicy(service.info().anchorKeyHex, { slackMs: 1_000, intervalMs: 0 })
 
 function leb(n: number): number[] {
   const out: number[] = []
@@ -106,9 +110,9 @@ describe('Phase 6: End-to-End WASI Vertical Slice (vfs + proc + SnapshotHandle +
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity({ accountId: 'alice' })
     const peer = createLogIdentity({ accountId: 'bob' })
-    const genesis = await createLog(host, {
+    const genesis = await createLog(host, { settlement: quickFinality(host),
       creator: owner,
-      domains: [{ domain: 'os', label: 'public', isDefaultDomain: true, topics: ['vfs', 'proc/1'], order: 'arrival' }],
+      domains: [{ domain: 'os', label: 'public', isDefaultDomain: true, topics: ['vfs', 'proc/1'] }],
     })
 
     // Seed standard `chronolog/schema`, `chronolog/reducer`, `chronolog/vfs`, and `chronolog/proc` into CAS
@@ -250,7 +254,7 @@ describe('Phase 6: End-to-End WASI Vertical Slice (vfs + proc + SnapshotHandle +
     await branch.close()
     await app.sync()
     expect((await promoteOp!.finalized()).outcome).toBe('accepted')
-    expect(app.session.isSettled('os', promoteOp!.id)).toBe(true)
+    expect(app.session.factStatus('os', promoteOp!.id)).toBe('final')
 
     // Mutate `/work/input.txt` -> now an op based on `inputStat.pageRoot` MUST reject with `vfs:stale_read`!
     await app.submit({ updates: [{ topic: 'vfs', input: { command: 'writeFile', arguments: { path: '/work/input.txt', text: 'CONCURRENT_CHANGE' } } }] })

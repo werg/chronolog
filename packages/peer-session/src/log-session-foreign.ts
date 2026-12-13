@@ -1,9 +1,10 @@
-import { verifyNotaryExportedView, validReceiptedEntry, type NotaryReceipt } from './log-notary.js'
+import { compareAuthored, signExportedViewCut, verifyExportedViewCut, validLogEntry } from './log-entries.js'
+import type { StoredLogEntry } from './log-session-types.js'
 import type { ForeignImportCut } from './log-session-types.js'
 import { bytesToHex, equalBytes } from '@chronolog/canonical'
 import { computeFactId, verifySignedFact, type SignedFact } from '@chronolog/kernel'
 import { verifyProllyProof } from '@chronolog/prolly'
-import { delegationViewEntries, type DelegationGrant, type DelegationViewChanges, type SourceGenesis, type HostRequestAction, type SignedHostRequest } from './datalog-authority.js'
+import { AUTHORITY_DOMAIN, delegationViewEntries, type DelegationGrant, type DelegationViewChanges, type SourceGenesis, type HostRequestAction, type SignedHostRequest } from './datalog-authority.js'
 import { readDelegationImport } from './delegation-import.js'
 import { familyRootOf, computeGenesisLogId } from './log-session-genesis.js'
 import type { DomainSpec, DomainLogGenesis, PublishedExportView, ForeignExportSubscription, ForeignImportActivationResult } from './log-session-types.js'
@@ -22,6 +23,8 @@ export interface LogSessionForeignAccess {
   readonly authority: LogSession['authority']
   readonly logId: LogSession['logId']
   readonly identity: LogSession['identity']
+  hostNow(): number
+  authorNow(domain: string): number
   readonly domainSpecs: Map<string, DomainSpec>
   withHostClock<T>(call: () => Promise<T>): Promise<T>
   readonly submitAuthority: LogSession['submitAuthority']
@@ -88,7 +91,7 @@ export async function processForeignExportPush(session: LogSessionForeignAccess,
   const group = `export:${sub.viewName}`
   const wakeups = (await sub.sourceHost.deliverNotices(session.request('deliver_notices', sub.sourceLogId, { consume: false })))
     .filter(n => n.layer === 1 && n.group === group && n.logId === sub.sourceLogId)
-  const latestPos = wakeups.length > 0 ? Math.max(...wakeups.map(n => n.receivedAtMs)) : undefined
+  const latestPos = wakeups.length > 0 ? Math.max(...wakeups.map(n => n.atMs)) : undefined
 
   const bundle = await sub.sourceHost.proveExportedViewLookup(
     sub.sourceLogId,
@@ -97,9 +100,11 @@ export async function processForeignExportPush(session: LogSessionForeignAccess,
     latestPos,
   )
 
-  if (sub.trustedClaimers && !sub.trustedClaimers.has(sub.sourceGenesis.notaryPublicKeyHex)) throw new Error('FOREIGN_IMPORT_UNTRUSTED_CLAIMER')
+  // The source's creator signs its exported view cuts
+  const exporterHex = sub.sourceGenesis.creatorPublicKeyHex
+  if (sub.trustedClaimers && !sub.trustedClaimers.has(exporterHex)) throw new Error('FOREIGN_IMPORT_UNTRUSTED_CLAIMER')
   const {cut} = bundle
-  if (!verifyNotaryExportedView(cut,sub.sourceGenesis.notaryPublicKeyHex) || cut.logId !== sub.sourceLogId || cut.domain !== sub.sourceDomain || cut.viewName !== sub.viewName || cut.cutTimeMs !== bundle.cutTimeMs || cut.viewRoot !== bundle.viewRoot) throw new Error('FOREIGN_IMPORT_CUT_INVALID')
+  if (!verifyExportedViewCut(cut, exporterHex) || cut.logId !== sub.sourceLogId || cut.domain !== sub.sourceDomain || cut.viewName !== sub.viewName || cut.cutTimeMs !== bundle.cutTimeMs || cut.viewRoot !== bundle.viewRoot) throw new Error('FOREIGN_IMPORT_CUT_INVALID')
   const verified = verifyProllyProof(bundle.viewRoot, bundle.proof, {
     expectedKey: lookupKey,
     expectedDomain: `export:${sub.viewName}`,
@@ -124,9 +129,9 @@ export async function processForeignExportPush(session: LogSessionForeignAccess,
   const facts = held?.grants !== undefined
     ? (await readDelegationImport(sub.sourceHost, { sourceLogId: sub.sourceLogId, viewName: sub.viewName, cutTimeMs: bundle.cutTimeMs, held })).facts
     : [undefined]
-  let receipt: NotaryReceipt | undefined
+  let activated: StoredLogEntry | undefined
   for (const grants of facts) {
-    receipt = await activateForeignImport(session.host, session.logId, {
+    activated = await activateForeignImport(session.host, session.logId, {
       activator: session.identity,
       alias: localAlias,
       sourceLogId: sub.sourceLogId,
@@ -134,9 +139,11 @@ export async function processForeignExportPush(session: LogSessionForeignAccess,
       sourceGenesis: sub.sourceGenesis,
       cut: bundle.cut,
       ...(grants !== undefined ? { grants } : {}),
+      // This device's author clock: after every authority fact it holds (the declaration included)
+      authorTimeMs: session.authorNow(AUTHORITY_DOMAIN),
     })
   }
-  const acked = wakeups.flatMap(n => (n.id !== undefined && n.receivedAtMs <= bundle.cutTimeMs ? [n.id] : []))
+  const acked = wakeups.flatMap(n => (n.id !== undefined && n.atMs <= bundle.cutTimeMs ? [n.id] : []))
   if (acked.length > 0) await sub.sourceHost.ackNotices(session.request('deliver_notices', sub.sourceLogId, { ids: acked }))
 
   return {
@@ -144,7 +151,7 @@ export async function processForeignExportPush(session: LogSessionForeignAccess,
     sourceCutTimeMs: bundle.cutTimeMs,
     sourceViewRoot: bundle.viewRoot,
     keyIncluded,
-    targetAuthorityTimeMs: receipt!.receivedAtMs,
+    targetAuthorityTimeMs: activated!.authorTime,
   }
 }
 
@@ -165,7 +172,12 @@ export async function publishDelegationView(session: LogSessionForeignAccess,
   const body = isGrantList(grants)
     ? { domain, viewName, entries: delegationViewEntries(grants), keyMode: 'order-keyed' as const }
     : { domain, viewName, changes: { set: delegationViewEntries(grants.set), removed: [...grants.removed] }, keyMode: 'order-keyed' as const }
-  return session.withHostClock(() => session.host!.publishExportedView(session.logId, session.request('publish_export', session.logId, body)))
+  // The service computes the root; this device (the log's creator) signs the cut over it
+  return session.withHostClock(async () => {
+    const draft = await session.host!.draftExportedView(session.logId, session.request('publish_export', session.logId, body))
+    const cut = signExportedViewCut(session.identity, { logId: session.logId, domain, viewName, cutTimeMs: session.hostNow(), viewRoot: draft.viewRoot })
+    return session.host!.publishExportedView(session.logId, session.request('publish_export', session.logId, { ...body, cut }))
+  })
 }
 
 /**
@@ -236,35 +248,37 @@ export function isForeignKeyIncludedAtCut(session: LogSessionForeignAccess,
 
 /**
  * `familyFacts`, reaching before the domain's checkpoint when the session started from one: the
- * settled facts the checkpoint stands in for are fetched from the service (a page at a time),
- * each with its own signed notary receipt, each fact's signature checked. They
- * are returned, not folded or kept. After the checkpoint, the local history answers.
+ * facts the checkpoint stands in for are fetched from the service (a page at a time), each fact's
+ * signature checked, then put in authored order. They are returned, not folded or kept. After the
+ * checkpoint, the local history answers.
  */
 export async function fetchFamilyFacts(session: LogSessionForeignAccess,
   domain: string,
-  { after, limit = 100 }: { readonly after?: { readonly receivedAtMs: number; readonly factId: string }; readonly limit?: number } = {},
-): Promise<readonly { readonly receivedAtMs: number; readonly factId: string; readonly fact: SignedFact }[]> {
+  { after, limit = 100 }: { readonly after?: { readonly authorTimeMs: number; readonly factId: string }; readonly limit?: number } = {},
+): Promise<readonly { readonly authorTimeMs: number; readonly factId: string; readonly fact: SignedFact }[]> {
   const base = session.checkpointBases.get(domain)
-  if (!base || !session.host || (after && after.receivedAtMs > base.throughMs)) return session.familyFacts(domain, { ...(after ? {after} : {}), limit })
+  if (!base || !session.host || (after && after.authorTimeMs > base.throughMs)) return session.familyFacts(domain, { ...(after ? {after} : {}), limit })
   const genesis = await session.logGenesis()
   const spec = session.domainSpecs.get(domain)
   if (!spec || spec.label !== 'public') throw new Error('FAMILY_IMPORT_PRIVATE_DOMAIN')
-  const out: { receivedAtMs: number; factId: string; fact: SignedFact }[] = []
-  let afterMs = after?.receivedAtMs ?? 0, afterFactId = after?.factId
-  while (out.length < limit) {
-    const page = await session.host.pullAfter(session.logId,domain,afterMs,{...(afterFactId ? {afterFactId} : {})})
+  // The service pages in its own order: gather everything behind the checkpoint, then sort
+  const behind: { authorTimeMs: number; factId: string; fact: SignedFact }[] = []
+  let cursor = ''
+  for (let pages = 0; pages < 10_000; pages++) {
+    const page = await session.host.pullAfter(session.logId, domain, cursor)
     for (const e of page.entries) {
-      if (!validReceiptedEntry(genesis,spec,e)) throw new Error('FAMILY_HISTORY_INVALID')
-      if (e.receipt.receivedAtMs > base.throughMs) break
-      if (e.publicFact?.target.kind === 'family') out.push({receivedAtMs:e.receipt.receivedAtMs,factId:e.factId,fact:e.publicFact})
-      if (out.length >= limit) return out
+      if (!validLogEntry(genesis, spec, e)) throw new Error('FAMILY_HISTORY_INVALID')
+      if (e.authorTime > base.throughMs || e.publicFact?.target.kind !== 'family') continue
+      if (after && compareAuthored({ t: e.authorTime, id: e.factId }, { t: after.authorTimeMs, id: after.factId }) <= 0) continue
+      behind.push({ authorTimeMs: e.authorTime, factId: e.factId, fact: e.publicFact })
     }
-    const last = page.entries.at(-1)?.receipt
-    if (!page.more || !last || last.receivedAtMs > base.throughMs) break
-    if (last.receivedAtMs < afterMs || (last.receivedAtMs === afterMs && last.factId <= (afterFactId ?? ''))) throw new Error('NOTARY_PAGE_STALLED')
-    afterMs = last.receivedAtMs; afterFactId = last.factId
+    if (!page.more) break
+    if (page.next === cursor) throw new Error('LOG_PAGE_STALLED')
+    cursor = page.next
   }
-  out.push(...session.familyFacts(domain,{after:{receivedAtMs:base.throughMs,factId:'f'.repeat(64)},limit:limit-out.length}))
+  behind.sort((a, b) => compareAuthored({ t: a.authorTimeMs, id: a.factId }, { t: b.authorTimeMs, id: b.factId }))
+  const out = behind.slice(0, limit)
+  if (out.length < limit) out.push(...session.familyFacts(domain, { after: { authorTimeMs: base.throughMs, factId: 'f'.repeat(64) }, limit: limit - out.length }))
   return out
 }
 

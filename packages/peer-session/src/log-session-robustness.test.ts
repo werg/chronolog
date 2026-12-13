@@ -40,7 +40,7 @@ async function teamLog(program: DomainProgram = notes) {
     sealGroupLockbox({ logId, group, epoch: 1, epochKey: key, recipientPublicKeyHex: who.publicKeyHex, recipientWrapPublicKey: who.wrapPublicKey })
   const genesis = await createLog(host, {
     creator: owner,
-    domains: [{ domain: 'team', label: group, isDefaultDomain: true, topics: ['notes'], order: 'arrival' as const }],
+    domains: [{ domain: 'team', label: group, isDefaultDomain: true, topics: ['notes'] }],
     initialGroups: [groupEpoch(group, key, 1)],
   })
   await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: member.publicKeyHex, role: 'writer', lockboxes: [await box(genesis.logId, member)] })
@@ -141,7 +141,7 @@ describe('log session robustness', () => {
     const readerPseudonym = createPseudonym()
     const genesis = await createLog(host, {
       creator: owner,
-      domains: [{ domain: 'team', label: group, isDefaultDomain: true, topics: ['notes'], order: 'arrival' as const }],
+      domains: [{ domain: 'team', label: group, isDefaultDomain: true, topics: ['notes'] }],
       initialGroups: [groupEpoch(group, key, 1, [ownerPseudonym.publicKey, readerPseudonym.publicKey])],
     })
     await admitPrincipal(host, genesis.logId, {
@@ -202,7 +202,7 @@ describe('log session robustness', () => {
   it('opens a log whose genesis was built a day before (offline), but not one dated ahead', async () => {
     const host = new LogService({ identity: createLogIdentity({ accountId: 'svc' }), store: new MemoryBytesStore() })
     const owner = createLogIdentity({ accountId: 'acct:owner' })
-    const domains = [{ domain: 'team', label: 'public', isDefaultDomain: true, topics: ['notes'], order: 'arrival' as const }]
+    const domains = [{ domain: 'team', label: 'public', isDefaultDomain: true, topics: ['notes'] }]
     const day = 24 * 60 * 60 * 1000
     const genesis = await createLog(host, { creator: owner, domains, createdAtMs: Date.now() - day })
     const writer = new LogSession({
@@ -226,12 +226,19 @@ describe('log session robustness', () => {
     let offset = 60 * 60_000
     await skewed.bootFromHost()
     // The device clock jumps after boot (sleep, manual change): requests go stale until resynced
+    offset = 0
+    await skewed.authorCommand({ domain: 'team', topic: 'notes', command: 'add', input: { text: 'on time' } })
     offset = -2 * 60 * 60_000
-    await skewed.authorCommand({ domain: 'team', topic: 'notes', command: 'add', input: { text: 'from the future' } })
     await skewed.sendSignal('presence', { here: true })
     offset = 3 * 60 * 60_000
     const res = await skewed.syncWithHost()
     expect(res.rejected).toEqual([])
+    expect(res.pushedCount).toBe(1)
+    // A later write is dated after the device's last one, wherever its clock went
+    offset = -2 * 60 * 60_000
+    await skewed.authorCommand({ domain: 'team', topic: 'notes', command: 'add', input: { text: 'after a jump back' } })
+    offset = 0
+    expect((await skewed.syncWithHost()).rejected).toEqual([])
     offset = -60 * 60_000
     expect((await skewed.reconcileWithHost('team')).complete).toBe(true)
     offset = 60 * 60_000
@@ -247,7 +254,7 @@ describe('log session robustness', () => {
     const key = generateEpochKey()
     const genesis = await createLog(host, {
       creator: owner,
-      domains: [{ domain: 'team', label: group, isDefaultDomain: true, topics: ['notes'], order: 'arrival' as const }],
+      domains: [{ domain: 'team', label: group, isDefaultDomain: true, topics: ['notes'] }],
       initialGroups: [groupEpoch(group, key, 1)],
       trustAxes: { metadata: 'hardened' },
     })

@@ -7,7 +7,7 @@ import {
   decryptFactFromGroup,
 } from './log-session-identity.js'
 import type { DomainSpec, StoredLogEntry, NoticeSubscription, ProcessedNoticeReport } from './log-session-types.js'
-import { entryFactId } from './log-notary.js'
+import { entryFactId } from './log-entries.js'
 import { reportBadNotice, confirmBadNotice } from './log-session-authority-commands.js'
 import { errorMessage } from './log-session-wire-limits.js'
 import type { LogSession } from './log-session.js'
@@ -108,7 +108,7 @@ export async function pollAndVerifyNotices(session: LogSessionNoticesAccess, opt
               epochRotationsHandled += 1
             }
           } else {
-            layer1ReceiptTimes.push(notice.receivedAtMs)
+            layer1ReceiptTimes.push(notice.atMs)
           }
           return
         }
