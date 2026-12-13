@@ -619,7 +619,7 @@ describe('host actions need signed facts or signed requests', () => {
   })
 
   it('needs bind to publish exports or declare imports, read to relay an import, admin to delete', async () => {
-    const { host, clock, owner, writer, genesis, req } = await teamLog()
+    const { host, clock, owner, writer, genesis } = await teamLog()
     const body = { domain: 'team', viewName: 'v', entries: [['k', new Uint8Array([1])]] as const }
     const publish = (signer: LogPrincipalIdentity) => publishExportedView(host, genesis.logId, signer, body, { nowMs: () => clock.ms })
     await expect(publish(writer)).rejects.toThrow(/bind/u)
@@ -688,7 +688,7 @@ describe('host actions need signed facts or signed requests', () => {
     const outsider = createLogIdentity()
     const genesis = await createLog(host, { creator: owner })
     await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.publicKeyHex, role: 'writer' })
-    const { nowMs: throughMs } = await host.info()
+    const { nowMs: throughMs } = host.info()
     const cut = { logId: genesis.logId, domain: 'public', throughMs, stateRoot: 'e'.repeat(64) }
     const checkpoint = (signer: LogPrincipalIdentity) => ({ domain: cut.domain, throughMs, stateRoot: cut.stateRoot, claim: signCheckpointClaim(signer, cut) })
     for (const signer of [writer, outsider]) {
