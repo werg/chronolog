@@ -161,8 +161,8 @@ an ordinary topic in a public domain of the source, bound to a small pinned prog
 (`PAGE_OUTBOX_PROGRAM`) by an administrator (`outbox.install(domain)`). A private page needs one
 public domain for its outbox.
 
-**Following.** `observations.follow({ genesis, host, name })` on the receiving page reads the source
-log as any reader can (its public domains, from its service or its peers), takes the outbox entries
+**Following.** `observations.follow({ genesis, host, intervalMs? })` on the receiving page reads the
+source log as any reader can (an ephemeral reader identity, its own memory store) (its public domains, from its service or its peers), takes the outbox entries
 addressed to the receiving log, fetches each certificate's nodes from the source log's content,
 verifies them locally and records the result. The source's service is an untrusted store: it can
 withhold or delay a delivery, never change a result.
@@ -170,7 +170,16 @@ withhold or delay a delivery, never change a result.
 **Receiving.** `observations.receive(packet)` verifies and records evidence in the receiving
 device's store: the certificate id, its coverage and the joined knowledge per source and domain.
 Every device of the receiving page verifies for itself. Evidence is local: no device writes another
-device's verdict into the log as a fact for others to trust.
+device's verdict into the log as a fact for others to trust. Stored packets are verified again when
+a session first reads its evidence after opening.
+
+`observations.get(name)` reports a connection's state: `pending` (nothing received), `verified`
+(a certificate covers every fact of the source domain this device learned from any verified
+certificate), `behind` or `incomparable` (no certificate does: the best one covers a subset of that
+knowledge, or different facts) or `conflict` (two certificates over the same coverage disagree, which a correct
+fold never produces). It carries the result, the certificate, the evidence kind and the coverage.
+Proof certificates verify only on a page that holds the pinned verifier (`observations.useVerifier(wasm)`,
+which refuses other bytes); `@chronolog/peer-session/sequence-verifier.wasm` ships it.
 
 ## Exports
 
