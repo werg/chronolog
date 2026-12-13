@@ -82,8 +82,8 @@
   {
     "id": "guests-decider-ingress-unfiltered",
     "source": "packages/peer-session/src/log-service-runtime.ts",
-    "find": "if (claimIntentIds.length > 0 && !canDecideDerivation(genesis, log.authority, bytesToHex(fact.author), { fact, timeMs: this.#tick(log) })) {",
-    "replace": "if (false && claimIntentIds.length > 0 && !canDecideDerivation(genesis, log.authority, bytesToHex(fact.author), { fact, timeMs: this.#tick(log) })) {",
+    "find": "if (claimIntentIds.length > 0 && !canDecideDerivation(genesis, log.authority, bytesToHex(fact.author), { fact, timeMs: this.#now() })) {",
+    "replace": "if (false && claimIntentIds.length > 0 && !canDecideDerivation(genesis, log.authority, bytesToHex(fact.author), { fact, timeMs: this.#now() })) {",
     "suite": "packages/verify/src/derivation-deciders.test.ts",
     "test": "blocks unauthorized guest claims at ingress and on claims-only replicas, while honoring role tightening and bans"
   },
