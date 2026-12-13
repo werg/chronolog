@@ -5,6 +5,7 @@ import { encodeKernelCbor, type DomainProgram } from '@chronolog/kernel'
 import { beforeAll, describe, expect, it } from 'vitest'
 import { signHostRequest } from './datalog-authority.js'
 import { LogApplicationSession } from './log-application.js'
+import { notaryPolicy } from './log-anchors.js'
 import { LOG_STORAGE_SCHEMA_SQL, connectLogService, createLogServiceHandler, createSqlLogStorage, openLogServiceHost } from './log-service.js'
 import {
   LOG_SERVICE_METHODS,
@@ -206,6 +207,121 @@ describe('restoring a log onto its service', () => {
     expect(texts(fresh, 'team', 'notes')).toEqual(['team-0', 'team-1', 'team-2', 'team-3', 'after'])
     client.use(original)
   }, 300_000)
+
+  it('a restored service that signs anchors goes on with its own chain, never equivocating', async () => {
+    const first = new LogService({ identity: sequencer, now, autoAnchor: false })
+    const host = swappable(first)
+    // The service is the log's only settlement signer (docs/FINALITY.md)
+    const g = await createLog(first, { creator: owner, settlement: notaryPolicy(sequencer.publicKeyHex, { slackMs: 1_000, intervalMs: 0 }), domains: [
+      { domain: 'feed', label: 'public', isDefaultDomain: true, topics: ['feed'] },
+    ] })
+    const device = await deviceSession(host.api, g, owner, new MemoryBytesStore())
+    const write = async (text: string) => {
+      clock.ms += 10
+      await device.authorCommand({ domain: 'feed', topic: 'feed', command: 'add', input: text })
+      await device.syncWithHost()
+      await first.anchor(g.logId)
+      clock.ms += 1_001
+      await first.anchor(g.logId)
+      await device.syncWithHost()
+    }
+    for (const text of ['one', 'two']) await write(text)
+    const held = device.anchorStatements('feed').filter(a => a.signer === sequencer.publicKeyHex)
+    const head = Math.max(...held.map(a => a.seq))
+    expect(head).toBeGreaterThan(1)
+    expect(device.finality('feed').finalCount).toBe(2)
+
+    // The service loses its store and is given the log back by the device
+    const replacement = new LogService({ identity: sequencer, now, autoAnchor: false })
+    host.use(replacement)
+    expect((await device.restoreHost()).restored).toBe(true)
+    clock.ms += 10
+    await device.authorCommand({ domain: 'feed', topic: 'feed', command: 'add', input: 'three' })
+    await device.syncWithHost()
+    const signed = await replacement.anchor(g.logId)
+    // Its next statement follows its last one: no position is signed twice
+    expect(signed.find(a => a.domain === 'feed')!.seq).toBe(head + 1)
+    clock.ms += 1_001
+    await replacement.anchor(g.logId)
+    await device.syncWithHost()
+    expect(device.finality('feed').equivocations).toEqual([])
+    expect(device.finality('feed').finalCount).toBe(3)
+  })
+
+  it('a device holding later statements than the restoring one hands the service its chain head back', async () => {
+    const first = new LogService({ identity: sequencer, now, autoAnchor: false })
+    const host = swappable(first)
+    const g = await createLog(first, { creator: owner, settlement: notaryPolicy(sequencer.publicKeyHex, { slackMs: 1_000, intervalMs: 0 }), domains: [
+      { domain: 'feed', label: 'public', isDefaultDomain: true, topics: ['feed'] },
+    ] })
+    const stale = await deviceSession(host.api, g, owner, new MemoryBytesStore())
+    const laterStore = new MemoryBytesStore()
+    let later = await deviceSession(host.api, g, owner, laterStore)
+    clock.ms += 10
+    await stale.authorCommand({ domain: 'feed', topic: 'feed', command: 'add', input: 'one' })
+    await stale.syncWithHost()
+    await first.anchor(g.logId)
+    clock.ms += 1_001
+    await first.anchor(g.logId)
+    await stale.syncWithHost()
+    // Statements the restoring device never saw
+    clock.ms += 10
+    await later.authorCommand({ domain: 'feed', topic: 'feed', command: 'add', input: 'two' })
+    await later.syncWithHost()
+    await first.anchor(g.logId)
+    clock.ms += 1_001
+    await first.anchor(g.logId)
+    await later.syncWithHost()
+    await later.flush()
+    const ownHead = (s: LogSession) => Math.max(...s.anchorStatements('feed').filter(a => a.signer === sequencer.publicKeyHex).map(a => a.seq))
+    expect(ownHead(later)).toBeGreaterThan(ownHead(stale))
+
+    const replacement = new LogService({ identity: sequencer, now, autoAnchor: false })
+    host.use(replacement)
+    expect((await stale.restoreHost()).restored).toBe(true)
+    // The device with the later statements comes back and boots
+    later = await deviceSession(host.api, g, owner, laterStore)
+    await later.bootFromHost()
+    await later.syncWithHost()
+    clock.ms += 10
+    await later.authorCommand({ domain: 'feed', topic: 'feed', command: 'add', input: 'three' })
+    await later.syncWithHost()
+    const signed = await replacement.anchor(g.logId)
+    expect(signed.find(a => a.domain === 'feed')!.seq).toBe(ownHead(later) + 1)
+    clock.ms += 1_001
+    await replacement.anchor(g.logId)
+    await later.syncWithHost()
+    expect(later.finality('feed').equivocations).toEqual([])
+  })
+
+  it('a signing device that lost its store signs nothing before it read its statements back', async () => {
+    const service = new LogService({ identity: sequencer, now, autoAnchor: false })
+    const g = await createLog(service, { creator: owner, settlement: { signers: { roles: ['owner'] }, slackMs: 1_000, intervalMs: 0 }, domains: [
+      { domain: 'feed', label: 'public', isDefaultDomain: true, topics: ['feed'] },
+    ] })
+    const device = await deviceSession(service, g, owner, new MemoryBytesStore())
+    await device.bootFromHost()
+    clock.ms += 10
+    await device.authorCommand({ domain: 'feed', topic: 'feed', command: 'add', input: 'one' })
+    await device.syncWithHost()
+    clock.ms += 1_001
+    await device.syncWithHost()
+    const head = Math.max(...device.anchorStatements('feed').filter(a => a.signer === owner.publicKeyHex).map(a => a.seq))
+    expect(head).toBeGreaterThanOrEqual(1)
+
+    // The same key on a device with an empty store: nothing to sign from yet
+    // (opened with the genesis, so it knows itself a signer before any boot)
+    const again = await LogSession.open({ logId: g.logId, genesis: g, identity: owner, host: service, now, domains: g.domains, programs: [notes],
+      initialBindings: [{ domain: 'feed', topic: 'feed', programHash: notes.hash, initialState: [] }], store: new MemoryBytesStore() })
+    clock.ms += 10
+    await again.authorCommand({ domain: 'feed', topic: 'feed', command: 'add', input: 'two' })
+    expect(await again.publishAnchors()).toEqual([])
+    await again.syncWithHost()
+    const mine = again.anchorStatements('feed').filter(a => a.signer === owner.publicKeyHex).map(a => a.seq)
+    expect(new Set(mine).size).toBe(mine.length)
+    expect(Math.max(...mine)).toBe(head + 1)
+    expect(again.finality('feed').equivocations).toEqual([])
+  })
 
   it('a fresh reader can execute a restored binding using only the replacement service', async () => {
     const first = new LogService({ identity: sequencer, now })

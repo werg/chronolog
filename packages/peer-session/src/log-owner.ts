@@ -492,7 +492,7 @@ export interface RemoteLogApplication {
   invites(): Promise<readonly (InviteRegister & { readonly inviteId: string })[]>
   releases(): Promise<Readonly<Record<string, ReleaseRegister>>>
   /** The log's settled commands, a page at a time (`LogApplicationSession.history`). */
-  history(params?: { readonly topics?: readonly string[]; readonly cursor?: string; readonly limit?: number }): Promise<LogHistoryPage>
+  history(params?: { readonly topics?: readonly string[]; readonly cursor?: string; readonly limit?: number; readonly final?: boolean }): Promise<LogHistoryPage>
   /** The log's signed facts with the statements that settled them, for `verifyLogHistory` (`LogApplicationSession.exportHistory`). */
   exportHistory(request: LogHistoryRequest): Promise<LogHistoryExport>
   /** What a submission would do, without making it (`LogApplicationSession.simulate`). */

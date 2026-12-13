@@ -620,8 +620,17 @@ export class LogSession {
   importFamilyFacts(
     domain: string,
     facts: readonly SignedFact[],
+    options?: {
+      /**
+       * Admit, as this role, each author this log refuses as unauthorized (a copy following its
+       * parent's writers; needs `admit`): the admission is authored just before that author's
+       * earliest refused fact, so it holds where the facts are folded (authored order), then the
+       * facts are submitted again. Behind a closed window the admission is refused as late.
+       */
+      readonly admitAuthors?: AuthorityRole
+    },
   ): Promise<readonly ({ readonly factId: string; readonly ok: true; readonly known: boolean } | { readonly factId: string; readonly ok: false; readonly code: string; readonly reason: string })[]> {
-    return importFamilyFacts(this.#foreignAccess, domain, facts)
+    return importFamilyFacts(this.#foreignAccess, domain, facts, options)
   }
 
   #describeSettled(domain: string, history: readonly SettledCommandRecord[], i: number): SettledCommand {
@@ -646,6 +655,45 @@ export class LogSession {
           : { kind: part.kind, topic: (part as { topic?: string }).topic ?? '', ...settled }]
       }),
     }
+  }
+
+  /**
+   * The provisional commands of a domain's current fold (not final yet; what it shows on top of
+   * the final prefix), in authored order after `after`. Each part carries its outcome in the
+   * current fold, which a later-arriving earlier-authored fact can still change.
+   */
+  provisionalCommands(
+    domain: string,
+    { after }: { readonly after?: { readonly authorTimeMs: number; readonly factId: string } } = {},
+  ): readonly SettledCommand[] {
+    const live = this.#liveFold.get(domain)
+    const engine = this.#engines.get(domain)
+    if (live === undefined || engine === undefined) return []
+    const finals = this.#settledFactIds.get(domain)
+    const out: SettledCommand[] = []
+    for (const fact of live.provisional) {
+      const factId = computeFactId(fact)
+      if (finals?.has(factId) === true) continue
+      if (after !== undefined && compareAuthored({ t: fact.authorTime ?? 0, id: factId }, { t: after.authorTimeMs, id: after.factId }) <= 0) continue
+      const credential = credentialOf(fact)
+      out.push({
+        domain,
+        factId,
+        authorHex: bytesToHex(fact.author),
+        authorTimeMs: fact.authorTime,
+        ...(credential !== null ? { credentialAccount: credential.accountId } : {}),
+        ...(this.#authorityView?.withdrawn(factId, Number.MAX_SAFE_INTEGER) === true ? { withdrawn: true as const } : {}),
+        parts: fact.parts.flatMap((part, partIndex) => {
+          if (isEvidenceAssertionPart(part)) return []
+          const outcome = engine.getOutcome(factId, partIndex)
+          const folded = outcome === undefined ? {} : { outcome: outcome.status, ...(outcome.reason !== undefined ? { reason: outcome.reason } : {}) }
+          return [part.kind === 'command'
+            ? { kind: 'command' as const, topic: part.topic, command: part.command, input: part.input, ...folded }
+            : { kind: part.kind, topic: (part as { topic?: string }).topic ?? '', ...folded }]
+        }),
+      })
+    }
+    return out.sort((a, b) => compareAuthored({ t: a.authorTimeMs ?? 0, id: a.factId }, { t: b.authorTimeMs ?? 0, id: b.factId }))
   }
 
   /** One final fact as `finalCommands` describes it, or undefined if it is not final here. */
@@ -1352,8 +1400,12 @@ export class LogSession {
   }
 
   /** Settle authority assertions signed by this session's identity, then fold them in. */
-  async submitAuthority(assertions: readonly AuthorityAssertion[], options?: { readonly lockboxes?: readonly GroupLockbox[] }): Promise<AuthorityFactResult> {
-    const fact = createAuthorityFact({ logId: this.logId, author: this.identity, authorTimeMs: this.#authorNow(AUTHORITY_DOMAIN), assertions })
+  async submitAuthority(assertions: readonly AuthorityAssertion[], options?: {
+    readonly lockboxes?: readonly GroupLockbox[]
+    /** Author it at this time instead of now (an admission that must hold from a time on); behind a closed window it is refused as late. */
+    readonly authorTimeMs?: number
+  }): Promise<AuthorityFactResult> {
+    const fact = createAuthorityFact({ logId: this.logId, author: this.identity, authorTimeMs: options?.authorTimeMs ?? this.#authorNow(AUTHORITY_DOMAIN), assertions })
     if (!this.host) {
       if (options?.lockboxes !== undefined && options.lockboxes.length > 0) throw new Error('SESSION_NO_HOST: lockboxes are stored on a service')
       return this.#authorAuthorityLocally(fact)
@@ -2198,6 +2250,7 @@ export class LogSession {
       this.#store?.putServiceCursor(domain, { entries: cursor, anchors: anchorsAfter })
       if (!response.more) { this.#locked.delete(domain); break }
     }
+    this.#pulledStatements = true
     if (domain !== AUTHORITY_DOMAIN) await this.#rebuildDomainEngine(domain)
     return added
   }
@@ -2559,6 +2612,12 @@ export class LogSession {
     for (const s of this.#futureAnchors.splice(0)) this.#takeAnchors([s])
     const due = await this.#releaseDue()
     const signed: AnchorStatement[] = []
+    // With a service, sign nothing before its statements were read once (a boot or a pull): a
+    // device whose store was lost would otherwise start its chain at position 0 again
+    if (this.host !== null && this.#lastBootResponse === null && !this.#pulledStatements) {
+      if (due.length > 0) await this.#refold(due)
+      return signed
+    }
     const domains = [AUTHORITY_DOMAIN, ...this.#domainSpecs.keys()]
     // The latest held fact (any domain) whose window has passed: every domain this device signs is
     // sealed past it, so an application domain's cut is not held back by a quiet authority domain
@@ -2663,6 +2722,9 @@ export class LogSession {
     }
     return Number.isFinite(next) ? next : null
   }
+
+  /** Whether a pull from the service has read its statements (signing waits for it, or a boot). */
+  #pulledStatements = false
 
   /** Statements signed here the service has not taken yet (a sync sends them). */
   readonly #pendingAnchors: AnchorStatement[] = []
@@ -3194,6 +3256,7 @@ export class LogSession {
       pullDomain: domain => this.#pullDomain(domain),
       takeBootDelta: (domain, entries, cursor, from) => this.#takeBootDelta(domain, entries, cursor, from),
       takeAnchors: statements => this.#takeAnchors(statements),
+      anchorStatements: domain => this.anchorStatements(domain),
       authorNow: domain => this.#authorNow(domain),
       serviceCursors: this.#serviceCursors,
       get host() { return session.host },
@@ -3324,6 +3387,7 @@ export class LogSession {
       withDomainLock: (...args) => this.#withDomainLock(...args),
       canIAttest: (...args) => this.#canIAttest(...args),
       attestDerivations: (...args) => this.#attestDerivations(...args),
+      rebuildDomainEngineNow: domain => this.#rebuildDomainEngineNow(domain),
       knownFacts: this.#knownFacts,
       ingestClaims: (...args) => this.#ingestClaims(...args),
       deferredAttestFacts: this.#deferredAttestFacts,

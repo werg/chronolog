@@ -7,6 +7,7 @@ import type { AnchorStatement } from './log-anchors.js'
 import { createBootAuthProof, type GroupLockbox } from './log-session-identity.js'
 import type { TrustAxesConfig, DomainSpec, DomainLogGenesis, BootResponse, SettledCommandRecord } from './log-session-types.js'
 import { computeGenesisLogId } from './log-session-genesis.js'
+import { PULL_PAGE_ENTRIES } from './log-session-wire-limits.js'
 import type { LogCheckpointBase } from './log-session-checkpoint-format.js'
 import type { LogSession } from './log-session.js'
 
@@ -16,6 +17,7 @@ export interface LogSessionAuthorityAccess {
   takeBootDelta(domain: string, entries: readonly StoredLogEntry[], cursor: string, from: 'cursor' | LogCheckpoint | null): Promise<void>
   /** Take statements into their books without folding; returns the domains that took any. */
   takeAnchors(statements: readonly AnchorStatement[]): Set<string>
+  anchorStatements(domain: string): readonly AnchorStatement[]
   /** The author time for a new fact of `domain` (clock clamped above the newest anchor and the last write). */
   authorNow(domain: string): number
   readonly serviceCursors: Map<string, string>
@@ -71,6 +73,30 @@ async function foldWithoutWithdrawn(session: LogSessionAuthorityAccess): Promise
     await session.rebuildDomainEngine(domain)
   }
 }
+/**
+ * Hand the service back each signer's latest statement it does not hold (it may have lost
+ * statements, say restored from an older copy): a service that signs for the log then resumes its
+ * own chain after its latest statement instead of signing a position again. Only domains whose
+ * statements the boot answer carried in full are compared.
+ */
+async function repairServiceAnchors(session: LogSessionAuthorityAccess, response: BootResponse): Promise<void> {
+  const repair: AnchorStatement[] = []
+  for (const [domain, given] of Object.entries(response.anchors ?? {})) {
+    if (given.length >= PULL_PAGE_ENTRIES) continue
+    const known = new Map<string, number>()
+    for (const a of given) known.set(a.signer, Math.max(known.get(a.signer) ?? -1, a.seq))
+    const heads = new Map<string, AnchorStatement>()
+    for (const a of session.anchorStatements(domain)) {
+      const head = heads.get(a.signer)
+      if (head === undefined || a.seq > head.seq) heads.set(a.signer, a)
+    }
+    for (const [signer, head] of heads) if (head.seq > (known.get(signer) ?? -1)) repair.push(head)
+  }
+  if (repair.length === 0 || !session.host) return
+  // Best effort: the statements also reach the service from other devices
+  await session.host.putAnchors(session.logId, repair.slice(0, 256)).catch(() => undefined)
+}
+
 /** 1-RTT Boot against the host service (unauthenticated brand-new device OR returning authenticated principal). */
 export async function bootFromHost(session: LogSessionAuthorityAccess, options?: {
   readonly authenticated?: boolean
@@ -118,6 +144,7 @@ export async function bootFromHost(session: LogSessionAuthorityAccess, options?:
     if (computeGenesisLogId(response.genesis) !== session.logId || response.genesis.logId !== session.logId) throw new Error('SESSION_GENESIS_MISMATCH')
     // Statements first (no fold yet): the entries below are decided against them
     for (const statements of Object.values(response.anchors ?? {})) session.takeAnchors(statements)
+    await repairServiceAnchors(session, response)
     await session.pullAuthority()
     let unwrappedLockboxCount = 0
     for (const lb of response.lockboxes) {

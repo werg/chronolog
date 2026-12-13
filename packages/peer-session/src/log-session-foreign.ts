@@ -4,7 +4,7 @@ import type { ForeignImportCut } from './log-session-types.js'
 import { bytesToHex, equalBytes } from '@chronolog/canonical'
 import { computeFactId, verifySignedFact, type SignedFact } from '@chronolog/kernel'
 import { verifyProllyProof } from '@chronolog/prolly'
-import { AUTHORITY_DOMAIN, delegationViewEntries, type DelegationGrant, type DelegationViewChanges, type SourceGenesis, type HostRequestAction, type SignedHostRequest } from './datalog-authority.js'
+import { AUTHORITY_DOMAIN, delegationViewEntries, type DelegationGrant, type DelegationViewChanges, type SourceGenesis, type AuthorityRole, type HostRequestAction, type SignedHostRequest } from './datalog-authority.js'
 import { readDelegationImport } from './delegation-import.js'
 import { familyRootOf, computeGenesisLogId } from './log-session-genesis.js'
 import type { DomainSpec, DomainLogGenesis, PublishedExportView, ForeignExportSubscription, ForeignImportActivationResult } from './log-session-types.js'
@@ -292,6 +292,7 @@ export async function fetchFamilyFacts(session: LogSessionForeignAccess,
 export async function importFamilyFacts(session: LogSessionForeignAccess,
   domain: string,
   facts: readonly SignedFact[],
+  options?: { readonly admitAuthors?: AuthorityRole },
 ): Promise<readonly ({ readonly factId: string; readonly ok: true; readonly known: boolean } | { readonly factId: string; readonly ok: false; readonly code: string; readonly reason: string })[]> {
   if (!session.host) throw new Error('SESSION_NO_HOST')
   const spec = session.domainSpecs.get(domain)
@@ -311,13 +312,36 @@ export async function importFamilyFacts(session: LogSessionForeignAccess,
     else if (known?.has(factId)) results.push({ factId, ok: true, known: true })
     else { submit.push({ index: results.length, fact }); results.push({ factId, ok: true, known: false }) }
   }
-  if (submit.length > 0) {
-    const settled = await session.host.submitEntries(session.logId, { domain, items: submit.map(s => ({ publicFact: s.fact })) })
+  const send = async (batch: readonly { index: number; fact: SignedFact }[]) => {
+    const settled = await session.host!.submitEntries(session.logId, { domain, items: batch.map(s => ({ publicFact: s.fact })) })
     settled.forEach((res, i) => {
-      if (res.ok) return
-      const at = submit[i]!.index
-      results[at] = { factId: results[at]!.factId, ok: false, code: res.code, reason: 'reason' in res ? res.reason : res.code }
+      const at = batch[i]!.index
+      results[at] = res.ok ? { factId: results[at]!.factId, ok: true, known: false } : { factId: results[at]!.factId, ok: false, code: res.code, reason: 'reason' in res ? res.reason : res.code }
     })
+  }
+  if (submit.length > 0) {
+    await send(submit)
+    const role = options?.admitAuthors
+    const refused = role === undefined ? [] : submit.filter(s => { const r = results[s.index]!; return !r.ok && r.code === 'UNAUTHORIZED' })
+    if (role !== undefined && refused.length > 0) {
+      // Each refused author is admitted from just before its earliest refused fact: in authored
+      // order, an admission authored now would not hold where its facts are folded
+      const earliest = new Map<string, number>()
+      for (const { fact } of refused) {
+        const author = bytesToHex(fact.author)
+        earliest.set(author, Math.min(earliest.get(author) ?? Number.POSITIVE_INFINITY, fact.authorTime ?? 0))
+      }
+      const admitted = new Set<string>()
+      for (const [principalHex, t] of earliest) {
+        const res = await session.submitAuthority([{ relation: 'admit', principalHex, role }], { authorTimeMs: Math.max(0, t - 1) })
+        if (res.ok) admitted.add(principalHex)
+        else for (const { index, fact } of refused) {
+          if (bytesToHex(fact.author) === principalHex) results[index] = { factId: results[index]!.factId, ok: false, code: res.code, reason: res.reason }
+        }
+      }
+      const again = refused.filter(s => admitted.has(bytesToHex(s.fact.author)))
+      if (again.length > 0) await send(again)
+    }
     await session.syncWithHost()
   }
   return results

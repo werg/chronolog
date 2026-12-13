@@ -54,5 +54,37 @@
     "replace": "'EPOCH_ROTATION_REQUIRED'])",
     "suite": "packages/peer-session/src/log-sync-paging.test.ts",
     "test": "serves a device whose clock is far off: a slow one writes in the past, a fast one waits until due"
+  },
+  {
+    "id": "finality-restored-signer-restarts-chain",
+    "source": "packages/peer-session/src/log-service-runtime.ts",
+    "find": "    if (!own && s.signer === this.identity.publicKeyHex) await this.#adoptOwnStatement(logId, s)",
+    "replace": "    if (false && !own) await this.#adoptOwnStatement(logId, s)",
+    "suite": "packages/peer-session/src/log-restore.test.ts",
+    "test": "a restored service that signs anchors goes on with its own chain, never equivocating"
+  },
+  {
+    "id": "finality-boot-no-anchor-repair",
+    "source": "packages/peer-session/src/log-session-authority.ts",
+    "find": "    await repairServiceAnchors(session, response)\n",
+    "replace": "\n",
+    "suite": "packages/peer-session/src/log-restore.test.ts",
+    "test": "a device holding later statements than the restoring one hands the service its chain head back"
+  },
+  {
+    "id": "finality-signs-before-reading-chain",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "    if (this.host !== null && this.#lastBootResponse === null && !this.#pulledStatements) {",
+    "replace": "    if (false) {",
+    "suite": "packages/peer-session/src/log-restore.test.ts",
+    "test": "a signing device that lost its store signs nothing before it read its statements back"
+  },
+  {
+    "id": "finality-family-admission-authored-now",
+    "source": "packages/peer-session/src/log-session-foreign.ts",
+    "find": "[{ relation: 'admit', principalHex, role }], { authorTimeMs: Math.max(0, t - 1) })",
+    "replace": "[{ relation: 'admit', principalHex, role }], {})",
+    "suite": "packages/peer-session/src/family-imports.test.ts",
+    "test": "a copy keeping its parent's writers admits each refused author where its facts are authored"
   }
 ]

@@ -3,6 +3,7 @@
 // with their authors and author times, under the destination's own rules.
 import { utf8 } from '@chronolog/canonical'
 import { QuickJsSandbox } from '@chronolog/materializer'
+import { computeFactId } from '@chronolog/kernel'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
 import {
@@ -146,6 +147,42 @@ describe('fork families: following and merging with the original facts', () => {
     expect((await stranger.session.importFamilyFacts('board', [family[0]!.fact]))[0]).toMatchObject({ ok: false, code: 'FAMILY_IMPORT_TARGET' })
     const [atService] = await host.submitEntries(strangerGenesis.logId, { domain: 'board', items: [{ publicFact: family[0]!.fact }] })
     expect(atService).toMatchObject({ ok: false, code: 'UNAUTHORIZED' })
+  }, 120_000)
+
+  it('a copy keeping its parent\'s writers admits each refused author where its facts are authored', async () => {
+    const { host, now, settlement, finalize } = anchoringHost()
+    const owner = createLogIdentity()
+    const writer = createLogIdentity()
+    const parentGenesis = await createLog(host, { creator: owner, domains: DOMAINS, settlement })
+    await admitPrincipal(host, parentGenesis.logId, { admitter: owner, principalHex: writer.publicKeyHex, role: 'writer' })
+    const parent = await bound(host, parentGenesis, owner, now)
+    const root = await parent.session.familyRootLogId()
+    const childGenesis = await createLog(host, { creator: owner, domains: DOMAINS, settlement, origin: copyOf(parentGenesis) })
+    const child = await bound(host, childGenesis, owner, now)
+    const w = await device(host, parentGenesis, writer, now)
+    await post(w.session, 'first by the writer', root)
+    await post(w.session, 'second by the writer', root)
+    await w.session.syncWithHost()
+    await finalize(parentGenesis.logId)
+    await parent.session.syncWithHost()
+    const family = parent.session.familyFacts('board').map(f => f.fact)
+    expect(family).toHaveLength(2)
+    // The writer is no member of the copy: refused, until the copy's owner keeps it
+    expect((await child.session.importFamilyFacts('board', family)).map(r => r.ok ? 'ok' : r.code)).toEqual(['UNAUTHORIZED', 'UNAUTHORIZED'])
+    // A device of the copy that may not admit gets nowhere: the refusal stands
+    const reader = createLogIdentity()
+    await admitPrincipal(host, childGenesis.logId, { admitter: owner, principalHex: reader.publicKeyHex, role: 'reader' })
+    const r = await device(host, childGenesis, reader, now)
+    expect((await r.session.importFamilyFacts('board', family, { admitAuthors: 'writer' })).every(x => !x.ok)).toBe(true)
+    const kept = await child.session.importFamilyFacts('board', family, { admitAuthors: 'writer' })
+    expect(kept).toEqual(family.map(f => ({ factId: computeFactId(f), ok: true, known: false })))
+    const by = writer.publicKeyHex.slice(0, 8)
+    expect(await board(child.session)).toEqual([`${by}:first by the writer`, `${by}:second by the writer`])
+    // Final on the copy, with the parent's fact ids and author times
+    await finalize(childGenesis.logId)
+    await child.session.syncWithHost()
+    expect(child.session.finalCommands('board').map(c => [c.factId, c.authorTimeMs])).toEqual(family.map(f => [computeFactId(f), f.authorTime]))
+    expect(child.session.finality('board').equivocations).toEqual([])
   }, 120_000)
 
   it('an application session writes to its family by default and imports another family log\'s facts', async () => {

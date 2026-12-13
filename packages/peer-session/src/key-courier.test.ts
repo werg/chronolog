@@ -148,7 +148,7 @@ describe('Milestone 3: narrow key-courier role', () => {
     await agentApp.close()
     await bobApp.close()
   })
-  it('admits a keyring that is not online with its wrap key: members seal it keys once its admission is final, and it later opens them and seals them to a new device with nobody else online', async () => {
+  it('admits a keyring that is not online with its wrap key: members seal it keys once its admission is seen, and it later opens them and seals them to a new device with nobody else online', async () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const issuer = createLogIdentity({ accountId: 'issuer' })
     const owner = createLogIdentity({ accountId: 'owner' })
@@ -168,11 +168,9 @@ describe('Milestone 3: narrow key-courier role', () => {
     const ownerApp = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
     await ownerApp.sync()
     await (await ownerApp.write('notes', 'add', { text: 'before the keyring' })).finalized()
-    // The keyring is not online: its admitter states its wrap key, and seals it the keys once that is final
+    // The keyring is not online: its admitter states its wrap key and seals it the keys at once
     const wrapKeyHex = bytesToHex(keyring.wrapPublicKey)
     await ownerApp.admitMember({ principalHex: keyring.publicKeyHex, role: 'key-courier', accountId: 'keyring:home', wrapKeyHex })
-    expect(await host.fetchLockbox(genesis.logId, 'default', 1, keyring.publicKeyHex)).toBeNull()
-    await keysOut(ownerApp)
     expect(await host.fetchLockbox(genesis.logId, 'default', 1, keyring.publicKeyHex)).not.toBeNull()
     // A wrap key the member published itself is never replaced
     const stated = await ownerApp.session.submitAuthority([{ relation: 'member_wrap_key', principalHex: owner.publicKeyHex, wrapKeyHex }])
@@ -192,7 +190,7 @@ describe('Milestone 3: narrow key-courier role', () => {
     expect(deviceApp.status.awaitingKeys).toBeTruthy()
     // The keyring opens the log (its secret kept elsewhere, e.g. in Home), reads the keys and seals them to the device
     const keyringApp = await LogApplicationSession.open({ genesis, identity: keyring, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
-    await keysOut(keyringApp) // once the device's join is final
+    await keysOut(keyringApp)
     await deviceApp.sync()
     const view = await deviceApp.readView()
     expect(view.topic('notes')).toEqual({ items: ['before the keyring'] })

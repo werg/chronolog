@@ -296,9 +296,13 @@ Admission, roles, key epochs and bindings live in the authority domain. It has n
 - **Signer sets** come from the accepted facts before each `t` (see [Policies](#policies)).
 - **Key rotation.** A `group_epoch` fact at `t` sets `minWriteEpoch` from `t` on. A write sealed under
   an older epoch and dated after `t` is rejected by the fold. A write dated before the rotation stays
-  valid only while its window is open. Key delivery to a new member waits until the admission is final
-  in the authority domain (it used to wait for the watermark). A private log's members deliver keys
-  among themselves, with no service.
+  valid only while its window is open. Key delivery to a new member never waits for finality: a
+  device that may deliver keys seals them as soon as it folds the admission and wrap key, and keeps
+  a list of the keys it sealed on admissions not final yet (in its store). Once such an admission is
+  final the entry is dropped. Should the log refuse the admission (late), the recipient is no member
+  in that device's authority, and the device starts a new epoch of the group without it, so the
+  recipient reads nothing written after. A private log's members deliver keys among themselves,
+  with no service.
 - **Expiries** (invites, proposals, delegation grants, join attestations) compare against author
   time. A backdated redemption can stretch an expiry by at most the open window, `slackMs`. Not-before
   checks (recovery delays) can only be stretched by future dating, which the hold rule bounds by
@@ -309,12 +313,13 @@ Admission, roles, key epochs and bindings live in the authority domain. It has n
 | Area | Before | Now |
 | --- | --- | --- |
 | Pull cursor | `(receivedAtMs, factId)`, signed by the notary | The service's opaque, unsigned `cursor`. It only pages |
-| Settled history (`settledCommands`, `familyFacts`, `history()`) | Ordered by receipt time | Final facts in authored order. Cursor `{ authorTimeMs, factId }` |
+| Settled history (`settledCommands`, `familyFacts`, `history()`) | Ordered by receipt time | Final facts in authored order. Cursor `{ authorTimeMs, factId }`. `history()` also lists the provisional commands of the current fold, each with `final: false` and its current outcome (`final: true` lists final commands only) |
 | Settled fold | Receipted and at or before the watermark | Accepted and at or before the final cut |
 | `isSettled`, `isFinal`, `queryFinal` | Watermark | `factStatus` and `queryFinal` at the final cut (`FinalCut.throughMs = F`) |
 | Checkpoints | `NotaryCheckpoint` at a receipt cut, plus `lastAuthorKey` to detect reinsertion | `LogCheckpoint` at the final cut `F`, signed by an owner or admin device. Facts dated `<= F` can't appear later, so reinsertion can't happen and `lastAuthorKey` is gone |
 | Persistence | Receipted entries, notary cursors and bases | Facts, anchor statements, service cursors and checkpoint bases |
-| Recovery (`restoreHost`) | Notary identity required, receipts replayed | An owner or admin pushes the facts and statements it holds to an empty service. Any member can restore a service |
+| Recovery (`restoreHost`) | Notary identity required, receipts replayed | An owner or admin pushes the facts and statements it holds to an empty service, each signer's latest statement with the opening (`completeRestore`), so a service that signs for the log resumes its own chain after it and never signs a position twice. A device that boots hands the service each signer's latest statement it lacks, which a restored service also resumes after. A device with a service signs nothing before it has read the service's statements once (a boot or a pull), so the same key on an emptied store resumes its chain too |
+| Family imports (`importFamilyFacts`) | Folded at receipt time, so an author admitted before the import could write | Folded at the fact's own author time, under the copy's authority at that time. `admitAuthors: role` admits each refused author from just before its earliest refused fact. A fact behind the copy's closed window is refused as late, so a copy follows its parent within the window |
 | Peer fact protocol | Two Negentropy sets (receipted, unreceipted) | One set of facts per domain, items `(authorTime, id)`, plus anchor statements |
 | Guest attestation clock | Authority fold at receipt time, data fold at author time | Author time in both. Expiry is bounded by the open window |
 | Exported views and foreign imports | Cut signed by the source's notary at service time | Cut `(logId, domain, viewName, cutTimeMs, viewRoot)` signed by the source log's creator (the key its genesis names, so an importer checks it without the source's authority). The service computes the root (`draftExportedView`), the creator signs it, and the service stores the signed cut |

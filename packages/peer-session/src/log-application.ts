@@ -515,9 +515,15 @@ interface StoredOperation {
   readonly visibility: 'public' | 'encrypted'
 }
 
+/** A command `LogApplicationSession.history()` lists: final, or provisional in the current fold. */
+export interface LogHistoryCommand extends SettledCommand {
+  /** Whether it is final (its place and outcome never change); otherwise provisional. */
+  readonly final: boolean
+}
+
 /** One page of `LogApplicationSession.history()`. */
 export interface LogHistoryPage {
-  readonly commands: readonly SettledCommand[]
+  readonly commands: readonly LogHistoryCommand[]
   /** Where the next page starts (pass it as `cursor`). */
   readonly next: string
   /** More commands were found past this page. */
@@ -1355,10 +1361,11 @@ export class LogApplicationSession {
   }
 
   /** A single-topic write: the reducer gets `input` as `tx.payload`, `command` as `tx.intent`. */
-  write(topic: string, command: string, input: unknown, options: { readonly operationId?: string; readonly target?: 'log' | 'family' } = {}): Promise<LogOperation> {
+  write(topic: string, command: string, input: unknown, options: { readonly operationId?: string; readonly authorTimeMs?: number; readonly target?: 'log' | 'family' } = {}): Promise<LogOperation> {
     return this.submit({
       updates: [{ topic, command, input }],
       ...(options.operationId !== undefined ? { operationId: options.operationId } : {}),
+      ...(options.authorTimeMs !== undefined ? { authorTimeMs: options.authorTimeMs } : {}),
       ...(options.target !== undefined ? { target: options.target } : {}),
     })
   }
@@ -1372,37 +1379,52 @@ export class LogApplicationSession {
   }
 
   /**
-   * The log's settled commands in settled order, read a page at a time: `cursor` is the previous
-   * page's `next` (omit it to start at the beginning), `topics` keeps commands that touch one of
-   * them. Each command carries its author, times, parts (decrypted where this device holds the
-   * key) and each part's outcome in the settled fold. Facts this device cannot read yet are not
-   * listed until it can.
+   * The log's commands in authored order, read a page at a time: `cursor` is the previous page's
+   * `next` (omit it to start at the beginning), `topics` keeps commands that touch one of them.
+   * Each command carries its author, times, parts (decrypted where this device holds the key),
+   * each part's outcome in the fold, and `final`. By default the page shows what the app shows:
+   * final commands and, after them in authored order, the provisional ones with their current
+   * outcomes (which a later-arriving earlier-authored write can still change; a command that
+   * arrives behind a cursor is not on later pages, so a UI rereads from its last final place).
+   * `final: true` lists final commands only, whose outcomes never change. Facts this device cannot
+   * read yet are not listed until it can.
    */
-  history({ topics, cursor, limit = 50 }: { readonly topics?: readonly string[]; readonly cursor?: string; readonly limit?: number } = {}): LogHistoryPage {
+  history({ topics, cursor, limit = 50, final: finalOnly = false }: { readonly topics?: readonly string[]; readonly cursor?: string; readonly limit?: number; readonly final?: boolean } = {}): LogHistoryPage {
     const max = Math.max(1, Math.min(256, Math.floor(limit)))
     const places = decodeHistoryCursor(cursor)
     const wanted = topics === undefined || topics.length === 0 ? null : new Set(topics)
-    const merged: SettledCommand[] = []
+    const merged: LogHistoryCommand[] = []
     /** Per domain, the last command scanned: matched or skipped, everything up to it was considered. */
     const scanned: Record<string, { authorTimeMs: number; factId: string }> = {}
+    const byPlace = (a: { readonly authorTimeMs: number | null; readonly factId: string }, b: { readonly authorTimeMs: number | null; readonly factId: string }) =>
+      (a.authorTimeMs ?? 0) - (b.authorTimeMs ?? 0) || (a.factId < b.factId ? -1 : a.factId > b.factId ? 1 : 0)
     for (const { domain } of this.genesis.domains) {
       let after = places[domain]
       let taken = 0
       // Scan in pages: commands of other topics are skipped but still move the place on
+      const take = (command: SettledCommand, final: boolean): boolean => {
+        scanned[domain] = { authorTimeMs: command.authorTimeMs ?? 0, factId: command.factId }
+        if (wanted === null || command.parts.some(part => wanted.has(part.topic))) { merged.push({ ...command, final }); taken += 1 }
+        // One past the page: whether there is more
+        return taken > max
+      }
+      let full = false
       for (;;) {
         const page = this.session.finalCommands(domain, { ...(after !== undefined ? { after } : {}), limit: 256 })
-        for (const command of page) {
-          scanned[domain] = { authorTimeMs: command.authorTimeMs ?? 0, factId: command.factId }
-          if (wanted === null || command.parts.some(part => wanted.has(part.topic))) { merged.push(command); taken += 1 }
-          // One past the page: whether there is more
-          if (taken > max) break
-        }
-        if (page.length < 256 || taken > max) break
+        for (const command of page) if ((full = take(command, true))) break
+        if (page.length < 256 || full) break
         const last = page[page.length - 1]!
         after = { authorTimeMs: last.authorTimeMs ?? 0, factId: last.factId }
       }
+      if (finalOnly || full) continue
+      // Provisional commands go after the final ones of their domain (any behind the final cut
+      // are about to be refused late; they still show where they were authored)
+      const start = places[domain]
+      for (const command of this.session.provisionalCommands(domain, start !== undefined ? { after: start } : {})) {
+        if (take(command, false)) break
+      }
     }
-    merged.sort((a, b) => (a.authorTimeMs ?? 0) - (b.authorTimeMs ?? 0) || (a.domain < b.domain ? -1 : a.domain > b.domain ? 1 : 0) || (a.factId < b.factId ? -1 : a.factId > b.factId ? 1 : 0))
+    merged.sort((a, b) => byPlace(a, b) || (a.domain < b.domain ? -1 : a.domain > b.domain ? 1 : 0))
     const commands = merged.slice(0, max)
     // A domain moves to the last command it returned when some of its matches did not fit, else
     // past everything it scanned: the next page never rescans commands the filter skipped
@@ -1689,26 +1711,100 @@ export class LogApplicationSession {
     const authority = this.session.authority
     if (!authority) return []
     const latest = authority.latest()
-    // Keys go out on the final authority: a provisional role could still be refused as late. A log
-    // whose authority has no signers ('none') is never final, so its latest state decides
-    const finality = this.session.finality(AUTHORITY_DOMAIN)
-    const through = finality.policy === null ? Number.MAX_SAFE_INTEGER : finality.finalThroughMs ?? -1
-    const settled = authority.atTime(through)
+    // Keys go out on the authority as this device folds it, provisional admissions included: a new
+    // member never waits for finality. Should the log refuse an admission later (late), the
+    // device that keyed it rotates the group (`#keysToProvisional`)
     return this.members().filter(m => {
       if (m.principalHex === this.publicKeyHex || m.principalHex === except || !m.wrapKey ||
           !m.capabilities.includes('read') || !this.holdsGroup(group,m.principalHex)) return false
       // An administrator explicitly admitting or enrolling/repairing a keyring chooses that recipient directly.
       if (explicitRecipient !== null && m.principalHex === explicitRecipient) return true
-      // Rotation and ordinary delivery share this gate. A provisional role or wrap key
-      // may disappear on replay; do not make that reversible change disclose an epoch key.
-      if (authority.can(m.principalHex,'read',this.logId,through) && groupAdmits(settled.registers,this.genesis,group,m.principalHex) &&
-          settled.registers.wrapKeys.get(m.principalHex) === latest.registers.wrapKeys.get(m.principalHex)) return true
-      if (latest.timeMs > through && this.#keySettlementTimer === null) this.#keySettlementTimer = setTimeout(() => {
-        this.#keySettlementTimer = null
-        this.#kick(0)
-      }, Math.min(60_000, Math.max(1, latest.timeMs + (finality.policy?.slackMs ?? 0) - this.session.nowMs())))
-      return false
+      return groupAdmits(latest.registers, this.genesis, group, m.principalHex)
     })
+  }
+
+  /** Whether the final authority admits `principalHex` to `group` with the wrap key it has now. */
+  #finallyAdmitted(group: string, principalHex: string): boolean {
+    const authority = this.session.authority
+    if (!authority) return false
+    const finality = this.session.finality(AUTHORITY_DOMAIN)
+    // A log whose authority has no signers ('none') is never final: its latest state decides
+    if (finality.policy === null) return true
+    const through = finality.finalThroughMs ?? -1
+    const settled = authority.atTime(through)
+    return authority.can(principalHex, 'read', this.logId, through) && groupAdmits(settled.registers, this.genesis, group, principalHex) &&
+      settled.registers.wrapKeys.get(principalHex) === authority.latest().registers.wrapKeys.get(principalHex)
+  }
+
+  #provisionalKeysKey(): string {
+    return `la/${this.logId}/provisional-keys`
+  }
+
+  /** Keys this device sealed to members whose admission was not final yet: `group` → recipient → newest epoch sealed. */
+  async #provisionalKeys(): Promise<Map<string, Map<string, number>>> {
+    const raw = await this.#store.get(this.#provisionalKeysKey())
+    const out = new Map<string, Map<string, number>>()
+    if (raw === null) return out
+    try {
+      for (const [group, recipients] of Object.entries(JSON.parse(new TextDecoder().decode(raw)) as Record<string, Record<string, number>>)) {
+        out.set(group, new Map(Object.entries(recipients).filter(([, e]) => Number.isSafeInteger(e))))
+      }
+    } catch { /* unreadable: nothing to watch */ }
+    return out
+  }
+
+  async #keepProvisionalKeys(watch: ReadonlyMap<string, ReadonlyMap<string, number>>): Promise<void> {
+    const record = Object.fromEntries([...watch].filter(([, r]) => r.size > 0).map(([g, r]) => [g, Object.fromEntries([...r].sort(([a], [b]) => (a < b ? -1 : 1)))]))
+    const key = this.#provisionalKeysKey()
+    if (Object.keys(record).length > 0) await this.#store.put(key, utf8(JSON.stringify(record)))
+    else if (this.#store.delete !== undefined) await this.#store.delete(key)
+    else if ((await this.#store.get(key)) !== null) await this.#store.put(key, utf8('{}'))
+  }
+
+  /** Follow keys sealed now to members whose admission is not final yet (`#keysToProvisional`). */
+  async #watchProvisional(sealed: readonly { readonly group: string; readonly epoch: number; readonly recipientHex: string }[]): Promise<void> {
+    const provisional = sealed.filter(t => !this.#finallyAdmitted(t.group, t.recipientHex))
+    if (provisional.length === 0) return
+    const watch = await this.#provisionalKeys()
+    for (const t of provisional) {
+      const recipients = watch.get(t.group) ?? new Map<string, number>()
+      recipients.set(t.recipientHex, Math.max(recipients.get(t.recipientHex) ?? 0, t.epoch))
+      watch.set(t.group, recipients)
+    }
+    await this.#keepProvisionalKeys(watch)
+  }
+
+  /**
+   * Follow the keys this device sealed on provisional admissions: one the final authority admits is
+   * done with; one whose recipient this device's authority no longer admits (the log refused the
+   * admission as late) while it still holds the group's newest epoch gets the group rotated, so it
+   * reads nothing written after. A group already marked stale is left to `#rotateStale`, one
+   * already rotated past the recipient's epoch needs nothing, and one whose newest epoch this
+   * device cannot key stays on the list. Returns the groups rotated.
+   */
+  async #keysToProvisional(): Promise<readonly string[]> {
+    const watch = await this.#provisionalKeys()
+    if (watch.size === 0) return []
+    const latest = this.session.authority?.latest()
+    if (latest === undefined) return []
+    const readers = new Set(this.members().filter(m => m.capabilities.includes('read')).map(m => m.principalHex))
+    const rotate: string[] = []
+    for (const [group, recipients] of watch) {
+      const g = latest.registers.groups.get(group)
+      for (const [r, epoch] of [...recipients]) {
+        if (this.#finallyAdmitted(group, r)) { recipients.delete(r); continue }
+        if (readers.has(r) && groupAdmits(latest.registers, this.genesis, group, r)) continue
+        if (g === undefined || g.currentEpoch > epoch || latest.registers.staleGroups.has(group)) recipients.delete(r)
+        else if (this.session.getGroupKey(group, g.currentEpoch) !== null) {
+          recipients.delete(r)
+          if (!rotate.includes(group)) rotate.push(group)
+        }
+      }
+    }
+    // Kept first: the rotation follows its own provisional recipients on top
+    await this.#keepProvisionalKeys(watch)
+    if (rotate.length > 0) await this.#startEpochs(rotate, null)
+    return rotate
   }
 
   /**
@@ -1764,6 +1860,7 @@ export class LogApplicationSession {
     }
     await this.#authority(assertions, lockboxes)
     for (const s of started) this.session.setGroupKey(s.group, s.epoch, s.key, s.pseudonymSeed)
+    await this.#watchProvisional(lockboxes.map(l => ({ group: l.group, epoch: l.epoch, recipientHex: l.recipientHex })))
   }
 
   /** How signed-in devices join: on their host attestation, or as requests an admitter approves. */
@@ -2518,10 +2615,11 @@ export class LogApplicationSession {
     return run
   }
 
-  #keySettlementTimer: ReturnType<typeof setTimeout> | null = null
   async #deliverKeysNow(explicitRecipient: string | null = null): Promise<void> {
+    if (this.session.authority?.latest() === undefined || (!this.can('admit') && !this.can('deliver_keys'))) return
+    await this.#keysToProvisional()
     const at = this.session.authority?.latest()
-    if (at === undefined || (!this.can('admit') && !this.can('deliver_keys'))) return
+    if (at === undefined) return
     // Every (group, epoch, member) this device can key and has not checked yet; the host is asked a
     // few at a time rather than one request after another
     const todo: { group: string; epoch: number; key: Uint8Array; member: LogMember; id: string; hidden: boolean }[] = []
@@ -2569,6 +2667,8 @@ export class LogApplicationSession {
     } else if (lockboxes.length > 0) {
       await this.session.storeLockboxes(lockboxes)
     }
+    // Keys sealed to a member whose admission is not final yet are followed until it is
+    await this.#watchProvisional(todo.map(t => ({ group: t.group, epoch: t.epoch, recipientHex: t.member.principalHex })))
     for (const t of todo) this.#delivered.add(t.id)
   }
 
@@ -2682,9 +2782,11 @@ export class LogApplicationSession {
   /**
    * Admit another family log's command facts with their original signatures (following a parent,
    * merging from a copy): each under this log's own rules, so an author it does not let write is
-   * refused. Facts are grouped by the domain of their topic here.
+   * refused. Facts are grouped by the domain of their topic here. `admitAuthors` (an admin's
+   * choice, a copy keeping its parent's writers) admits each refused author as that role from
+   * just before its earliest refused fact, then submits those facts again (`LogSession.importFamilyFacts`).
    */
-  async importFamilyFacts(facts: readonly SignedFact[]): Promise<readonly { readonly factId: string; readonly ok: boolean; readonly known?: boolean; readonly code?: string; readonly reason?: string }[]> {
+  async importFamilyFacts(facts: readonly SignedFact[], options?: { readonly admitAuthors?: AuthorityRole }): Promise<readonly { readonly factId: string; readonly ok: boolean; readonly known?: boolean; readonly code?: string; readonly reason?: string }[]> {
     if (this.#closed) throw new Error('SESSION_CLOSED')
     const byDomain = new Map<string, { index: number; fact: SignedFact }[]>()
     const results = Array.from<unknown, { factId: string; ok: boolean; known?: boolean; code?: string; reason?: string }>(facts, () => ({ factId: '', ok: false }))
@@ -2697,7 +2799,7 @@ export class LogApplicationSession {
       byDomain.set(domain, list)
     })
     for (const [domain, list] of byDomain) {
-      const out = await this.session.importFamilyFacts(domain, list.map(l => l.fact))
+      const out = await this.session.importFamilyFacts(domain, list.map(l => l.fact), options)
       out.forEach((res, i) => { results[list[i]!.index] = { ...res } })
     }
     await this.sync()
@@ -3731,7 +3833,6 @@ export class LogApplicationSession {
   }
 
   async close(): Promise<void> {
-    if (this.#keySettlementTimer !== null) clearTimeout(this.#keySettlementTimer)
     if (this.#closed) return
     this.#closed = true
     this.#visibilityDocument?.removeEventListener('visibilitychange', this.#visibilityChanged)

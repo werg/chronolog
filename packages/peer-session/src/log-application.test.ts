@@ -11,7 +11,7 @@ import { signLogSignalFrame } from './log-signal-frame.js'
 /** The service anchors alone with a short window, so writes become final within a test. */
 const quickFinality = (service: { info(): { readonly anchorKeyHex: string } }) => notaryPolicy(service.info().anchorKeyHex, { slackMs: 1_000, intervalMs: 0 })
 
-/** Keys go out on the final authority: learn what the others published, wait until it is final, then deliver. */
+/** Learn what the others published (wrap keys, joins), let the authority settle, then deliver. */
 async function keysOut(app: LogApplicationSession): Promise<void> {
   await app.sync()
   await app.whenFinal(AUTHORITY_DOMAIN)
@@ -140,6 +140,51 @@ describe('the application session over a log service', () => {
     expect([...(await app.query<string[]>('notes', null))].sort()).toEqual(['four', 'one', 'three', 'two'])
     await app.sync()
     expect([...(await app.query<string[]>('notes', null))].sort()).toEqual(['four', 'one', 'three', 'two'])
+    await app.close()
+  }, 60_000)
+
+  it('writes at the author time asked for, and history lists provisional commands before they are final', async () => {
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const owner = createLogIdentity()
+    const genesis = await createLog(host, { settlement: quickFinality(host),
+      creator: owner,
+      domains: [{ domain: 'notes', label: 'public', isDefaultDomain: true, topics: ['notes'] }],
+    })
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains,
+      modules: { cas, sandbox: new (await import('@chronolog/materializer')).QuickJsSandbox() } })
+    await setup.bootFromHost()
+    const program = 'export default { reduce(state, tx) { return { ok: true, state: [...(state ?? []), tx.payload] } }, query(state) { return state ?? [] } }'
+    const module = `cas:sha256-${await cas.put(new TextEncoder().encode(program), [], 'public')}`
+    expect((await setup.bindTopic({ domain: 'notes', topic: 'notes', module, initialState: [] })).ok).toBe(true)
+    const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+    await app.sync()
+    await (await app.write('notes', 'add', 'settled')).finalized()
+    app.setOnline(false)
+    // Written second, authored first: folded (and listed) at the time asked for
+    const at = Date.now() + 200
+    const second = await app.write('notes', 'add', 'second', { authorTimeMs: at + 50 })
+    const first = await app.write('notes', 'add', 'first', { authorTimeMs: at })
+    expect(await app.query('notes', null)).toEqual(['settled', 'first', 'second'])
+    const shown = app.history()
+    expect(shown.commands.map(c => [c.parts[0]!.input, c.authorTimeMs, c.final, c.parts[0]!.outcome])).toEqual([
+      ['settled', expect.any(Number), true, 'accepted'], ['first', at, false, 'accepted'], ['second', at + 50, false, 'accepted'],
+    ])
+    expect(app.history({ final: true }).commands.map(c => c.parts[0]!.input)).toEqual(['settled'])
+    // Paged: the provisional commands follow the final ones
+    const page = app.history({ limit: 2 })
+    expect(page.commands.map(c => c.parts[0]!.input)).toEqual(['settled', 'first'])
+    expect(app.history({ cursor: page.next }).commands.map(c => c.parts[0]!.input)).toEqual(['second'])
+    app.setOnline(true)
+    await app.sync()
+    expect((await first.finalized()).outcome).toBe('accepted')
+    expect((await second.finalized()).outcome).toBe('accepted')
+    expect(app.history().commands.map(c => [c.parts[0]!.input, c.final])).toEqual([['settled', true], ['first', true], ['second', true]])
+    // A time behind a window the signer closed: refused as late (the time was signed as asked)
+    const old = await app.write('notes', 'add', 'old', { authorTimeMs: Date.now() - 60_000 })
+    await app.sync()
+    expect(await old.finalized()).toMatchObject({ outcome: 'rejected', rejectionCode: 'late' })
+    expect(app.history().commands.map(c => c.parts[0]!.input)).toEqual(['settled', 'first', 'second'])
     await app.close()
   }, 60_000)
 
@@ -597,7 +642,7 @@ describe('a waiting session keeps its timer while pushed', () => {
   }, 60_000)
 })
 
-it('does not deliver an epoch key until the admission and wrap key are final in the authority domain', async context => {
+it('delivers an epoch key as soon as the admission and wrap key are seen, before they are final', async context => {
   const {generateEpochKey,groupEpoch} = await import('./log-session.js')
   let ms = Date.now()
   const now = () => ms, owner = createLogIdentity(), member = createLogIdentity()
@@ -610,10 +655,7 @@ it('does not deliver an epoch key until the admission and wrap key are final in 
   await app.sync()
   ms += 51
   await app.admitMember({principalHex:member.publicKeyHex,role:'reader',wrapKeyHex:bytesToHex(member.wrapPublicKey)})
-  await app.sync()
-  expect(await host.fetchLockbox(genesis.logId,group,1,member.publicKeyHex)).toBeNull()
-  ms += 50
-  await app.sync()
+  expect(app.session.finality(AUTHORITY_DOMAIN).finalThroughMs ?? 0).toBeLessThan(app.session.authority!.latest().timeMs)
   expect(await host.fetchLockbox(genesis.logId,group,1,member.publicKeyHex)).not.toBeNull()
 })
 
@@ -900,6 +942,94 @@ describe('guardian recovery', () => {
 })
 
 describe('members and keys over a log service', () => {
+  it('seals keys to a member as soon as its admission is seen, and rotates the group when the log refuses the admission as late', async () => {
+    const { QuickJsSandbox } = await import('@chronolog/materializer')
+    const { utf8 } = await import('@chronolog/canonical')
+    const { generateEpochKey, groupEpoch } = await import('./log-session.js')
+    const clock = { t: 1_000_000 }
+    const now = () => clock.t
+    const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now, autoAnchor: false })
+    // The owner's link can hide statements for a while (they reach it later): it sees an
+    // admission before the signer's verdict on it
+    let hideStatements = false
+    const link: Record<string, unknown> = {}
+    for (const method of LOG_SERVICE_METHODS) {
+      const fn = (service as unknown as Record<string, (...args: unknown[]) => unknown>)[method]
+      if (typeof fn !== 'function') continue
+      link[method] = async (...args: unknown[]) => {
+        const answer = await fn.apply(service, args) as Record<string, unknown>
+        if (!hideStatements) return answer
+        const after = (args[3] as { anchorsAfter?: string } | undefined)?.anchorsAfter ?? ''
+        if (method === 'pullAfter') return { ...answer, anchors: [], nextAnchors: after }
+        if (method === 'anchorsAfter') return { anchors: [], next: args[2], more: false }
+        return answer
+      }
+    }
+    const host = link as unknown as LogServiceApi
+    const owner = createLogIdentity()
+    const bob = createLogIdentity()
+    const carol = createLogIdentity()
+    const group = 'a'.repeat(64)
+    const key = generateEpochKey()
+    const genesis = await createLog(service, { settlement: notaryPolicy(service.info().anchorKeyHex, { slackMs: 1_000, intervalMs: 0 }),
+      creator: owner,
+      domains: [{ domain: 'notes', label: group, isDefaultDomain: true, topics: ['notes'] }],
+      initialGroups: [groupEpoch(group, key)],
+    })
+    const setupCas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const setup = new LogSession({ logId: genesis.logId, identity: owner, host: service, now, domains: genesis.domains, modules: { cas: setupCas, sandbox: new QuickJsSandbox() } })
+    await setup.bootFromHost()
+    const source = `export default { reduce(state, tx) { return { ok: true, state: [...(Array.isArray(state) ? state : []), tx.payload] }; } };`
+    const module = `cas:sha256-${await setupCas.put(utf8(source), [], 'public')}`
+    expect((await setup.bindTopic({ domain: 'notes', topic: 'notes', module, initialState: [] })).ok).toBe(true)
+    const open = (identity: typeof owner) => LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), now, syncIntervalMs: 0 })
+    const a = await open(owner)
+    a.session.setGroupKey(group, 1, key)
+    await a.sync()
+    const lockboxes = async (epoch: number) => {
+      const held = await a.session.lockboxPresence([bob, carol].map(m => ({ group, epoch, recipientHex: m.publicKeyHex })))
+      return [bob, carol].filter(m => held.has(`${group}@${epoch}:${m.publicKeyHex}`)).map(m => m === bob ? 'bob' : 'carol')
+    }
+
+    // Bob is admitted and keyed at once: nothing is final yet, and nobody waits for it
+    clock.t += 10
+    await a.admitMember({ principalHex: bob.publicKeyHex, role: 'writer', wrapKeyHex: bytesToHex(bob.wrapPublicKey) })
+    expect(a.session.finality(AUTHORITY_DOMAIN).finalThroughMs ?? 0).toBeLessThan(clock.t - 10)
+    expect(await lockboxes(1)).toEqual(['bob'])
+    const b = await open(bob)
+    await b.sync()
+    expect(b.holdsGroup(group)).toBe(true)
+
+    // The signer closes a window (a statement past it) before Carol's admission, authored inside
+    // that window, reaches it: it never lists the admission, which every replica refuses as late
+    clock.t += 10
+    const windowAt = clock.t
+    await service.anchor(genesis.logId)
+    clock.t += 1_500
+    await service.anchor(genesis.logId)
+    hideStatements = true
+    expect((await a.session.submitAuthority([
+      { relation: 'admit', principalHex: carol.publicKeyHex, role: 'reader' },
+      { relation: 'member_wrap_key', principalHex: carol.publicKeyHex, wrapKeyHex: bytesToHex(carol.wrapPublicKey) },
+    ], { authorTimeMs: windowAt + 1 })).ok).toBe(true)
+    await a.sync()
+    // Seen and valid here: Carol is keyed straight away
+    expect(a.members().some(m => m.principalHex === carol.publicKeyHex)).toBe(true)
+    expect(await lockboxes(1)).toEqual(['bob', 'carol'])
+
+    // The verdict arrives: the owner's device rotates the group past the epoch Carol holds
+    hideStatements = false
+    await a.sync()
+    expect(a.members().some(m => m.principalHex === carol.publicKeyHex)).toBe(false)
+    expect(a.session.authority!.latest().registers.groups.get(group)!.currentEpoch).toBe(2)
+    expect(await lockboxes(2)).toEqual(['bob'])
+    // Once is enough: the next pass rotates nothing more
+    await a.sync()
+    expect(a.session.authority!.latest().registers.groups.get(group)!.currentEpoch).toBe(2)
+    await b.close()
+    await a.close()
+  }, 60_000)
+
   it('admits, delivers keys to new members, and locks a removed member out of later writes', async () => {
     const { QuickJsSandbox } = await import('@chronolog/materializer')
     const { utf8 } = await import('@chronolog/canonical')
