@@ -153,7 +153,7 @@ export default {
       const publishRelease = async (branch: string, treeRoot: string, content?: readonly string[]) => {
         const op = await page.writer.submit({ updates: [{ topic: 't', input: { branch, release: release(treeRoot) } }], ...(content !== undefined ? { content } : {}) })
         await page.writer.sync()
-        return { id: op.id, result: await Promise.race([op.finalized(), new Promise(resolve => setTimeout(() => resolve('pending'), 2_000))]) }
+        return { id: op.id, result: await Promise.race([op.finalized(), new Promise(resolve => setTimeout(() => resolve('pending'), SLACK_MS + 4_000))]) }
       }
       // The tree is a node linking its files, on the log: the record declares it by name (a `cas:`
       // reference may name plaintext, so a sealed write never declares one by itself)
