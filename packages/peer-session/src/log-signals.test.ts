@@ -105,6 +105,54 @@ describe('signals on the mesh and the relay', () => {
     stop.abort()
   }, 120_000)
 
+  it('forwards nothing in a full mesh: each member gets each frame once, from its author', async () => {
+    const page = await meshPage(4)
+    await expect.poll(() => page.network.links(), { timeout: 30_000, interval: 100 }).toEqual(['0|1', '0|2', '0|3', '1|2', '1|3', '2|3'])
+    const apps = page.apps
+    for (const app of apps) app.presence.start()
+    // Every member's presence lists its three links
+    for (const app of apps) for (const other of apps) if (other !== app) await expect.poll(() => app.presence.get(other.publicKeyHex)?.links.length ?? 0, { timeout: 15_000 }).toBe(3)
+    const got = apps.map(() => 0)
+    const stop = new AbortController()
+    for (const [i, app] of apps.entries()) if (i > 0) void (async () => { for await (const _ of app.signals.subscribe({ topics: ['room'], signal: stop.signal })) got[i]! += 1 })()
+    for (const app of apps) await expect.poll(() => apps[0]!.presence.get(app.publicKeyHex)?.topics ?? ['room'], { timeout: 10_000 }).toContain('room')
+    const before = apps.map(app => ({ ...app.signals.diagnostics(), dropped: { ...app.signals.diagnostics().dropped } }))
+    for (let k = 0; k < 3; k++) await apps[0]!.signals.send('room', k)
+    await expect.poll(() => got.slice(1), { timeout: 10_000 }).toEqual([3, 3, 3])
+    await new Promise(resolve => setTimeout(resolve, 300))
+    // Each member got each frame once, straight from its author: nobody forwarded, nothing came twice
+    for (const [i, app] of apps.entries()) {
+      expect(app.signals.diagnostics().forwarded - before[i]!.forwarded).toBe(0)
+      expect(app.signals.diagnostics().dropped.duplicate - before[i]!.dropped.duplicate).toBe(0)
+    }
+    expect(got.slice(1)).toEqual([3, 3, 3])
+    stop.abort()
+  }, 120_000)
+
+  it('forwards along a chain to the member its author does not link', async () => {
+    const page = await meshPage(3)
+    page.network.block('0', '2')
+    await expect.poll(() => page.network.links(), { timeout: 30_000, interval: 100 }).toEqual(['0|1', '1|2'])
+    const [a, b, c] = page.apps as [LogApplicationSession, LogApplicationSession, LogApplicationSession]
+    for (const app of page.apps) app.presence.start()
+    // b is in the group too: frames travel between group members
+    b.signals.join('room')
+    await expect.poll(() => a.presence.get(c.publicKeyHex)?.links.length ?? 0, { timeout: 15_000 }).toBe(1)
+    await expect.poll(() => b.presence.get(a.publicKeyHex)?.links.length ?? 0, { timeout: 15_000 }).toBe(1)
+    await expect.poll(() => a.presence.get(b.publicKeyHex)?.links.length ?? 0, { timeout: 15_000 }).toBe(2)
+    await expect.poll(() => c.presence.get(b.publicKeyHex)?.links.length ?? 0, { timeout: 15_000 }).toBe(2)
+    const got: [unknown, string][] = []
+    const stop = new AbortController()
+    void (async () => { for await (const s of c.signals.subscribe({ topics: ['room'], signal: stop.signal })) got.push([s.payload, s.via]) })()
+    await expect.poll(() => a.presence.get(c.publicKeyHex)?.topics ?? [], { timeout: 10_000 }).toContain('room')
+    await expect.poll(() => a.presence.get(b.publicKeyHex)?.topics ?? [], { timeout: 10_000 }).toContain('room')
+    const forwarded = b.signals.diagnostics().forwarded
+    await a.signals.send('room', 'over b')
+    await expect.poll(() => got, { timeout: 10_000 }).toEqual([['over b', 'peer']])
+    expect(b.signals.diagnostics().forwarded - forwarded).toBe(1)
+    stop.abort()
+  }, 120_000)
+
   it('presence: joins and state reach the others, a silent device expires, a closing one leaves', async () => {
     const page = await meshPage(3, { mesh: false, presenceTtlMs: 1_500 })
     const [a, b, c] = page.apps as [LogApplicationSession, LogApplicationSession, LogApplicationSession]
