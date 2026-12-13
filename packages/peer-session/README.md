@@ -1,6 +1,6 @@
 # `@chronolog/peer-session`
 
-The local-first Chronolog session runtime: signed authoring, deterministic replay, key groups, admission, CAS content, replication over WebRTC, WebSocket and HTTP, browser tab owners, a blind-host kernel, and a WinterCG CAS mirror. It has no native C/C++ build step and needs Node.js 22.15 or newer outside the browser.
+The local-first Chronolog session runtime: signed authoring, deterministic replay, key groups, admission, CAS content, replication over WebRTC and HTTP, browser tab owners, a blind-host kernel, and a WinterCG CAS mirror. It has no native C/C++ build step and needs Node.js 22.15 or newer outside the browser.
 
 ## Try the installed package
 
@@ -24,9 +24,8 @@ The counter prints `Counter: 3`.
 | `@chronolog/peer-session/native` | Node.js >= 22.15 | `openNativeDevice`, `openDisposableNativeDevice`, `NativeBytesStore`, `openExclusiveSqliteFence`, `startNativeIpcServer`, `connectNativeIpc`, `ensurePrivateDirectory` (built-in `node:sqlite`). |
 | `@chronolog/peer-session/browser` | Browser main thread | `connectApplicationOwner` / `WorkerApplicationSession` (passive RPC facade), `connectTabWorkerOwner`, `createTabWorkerIdentity`, `requestPersistentStorage`, `persistentStorageState`, `wipeBrowserProfile`, `browserProfileDatabases`, `createIndexedDbSnapshotStorage`, `createLiveView`, `createViewStore`, `createScopedApplicationTools`, `createApplicationBackend`. No storage, QuickJS or SQLite imports. |
 | `@chronolog/peer-session/worker` | Browser Worker | `openBrowserDevice`, `requestPersistentStorage`, `persistentStorageState`, `wipeBrowserProfile`, `browserProfileDatabases`, `createApplicationSession`, `createApplicationOwner`, `serveTabWorkerOwner`, `probeBrowserCapabilities`, `openWorkerWebRtcConnection`, `connectHttpSync`, `FACTS_SOURCE_STORE`. |
-| `@chronolog/peer-session/webrtc` | Universal | `openWebRtcConnection`, `connectApplicationWebRtc`, `serveWorkerWebRtcConnections`, `openWorkerWebRtcConnection`. |
-| `@chronolog/peer-session/webrtc-native` | Node.js | Pure-JS WebRTC via `werift` (`createNativePeerConnection`, `createNativeAudioTrack`, `connectNativeApplicationWebRtc`). |
-| `@chronolog/peer-session/websocket` | Universal | `openWebSocketConnection`, `frameWebSocketPeerConnection`. |
+| `@chronolog/peer-session/webrtc` | Universal | `openWebRtcConnection`, `connectLogPeer`, `connectWorkerLogPeer`, `serveWorkerWebRtcConnections`, `openWorkerWebRtcConnection`. |
+| `@chronolog/peer-session/webrtc-native` | Node.js | Pure-JS WebRTC via `werift` (`createNativePeerConnection`, `createNativeAudioTrack`, `connectNativeLogPeer`). |
 | `@chronolog/peer-session/testing` | Universal | Consumer reducer & convergence test harness (`createReducerTest`, `createTestLog`, `testReplayDeterminism`) plus snapshot-bundle codecs (`encodeSnapshotBundle`, `openSnapshotBundle`, `snapshotCoverage`). |
 | `@chronolog/peer-session/reducer-types` | TypeScript / Universal | Portable reducer TypeScript interfaces (`ReducerModule`, `ReducerContext`, `ReducerTx`, `ChronologSqliteDb`, etc.) and `typedReducer()`. |
 | `@chronolog/peer-session/reducer-env` | TypeScript ambient | Ambient `declare module` definitions for `chronolog:sqlite`, `chronolog:crypto`, `chronolog:cas`, `chronolog:wasm`, and `chronolog/*` standard modules. |

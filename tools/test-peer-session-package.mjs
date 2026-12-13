@@ -44,7 +44,7 @@ for (const [file, digest] of Object.entries(proof.sha256)) {
 // Verify browser bundling of passive browser/worker/index entrypoints
 const bundle = await build({
   absWorkingDir: consumer,
-  entryPoints: ['index', 'browser', 'worker', 'webrtc', 'websocket', 'kernel', 'mirror', 'testing', 'reducer-types'].map(name => join(packageRoot, name + '.mjs')),
+  entryPoints: ['index', 'browser', 'worker', 'webrtc', 'kernel', 'mirror', 'testing', 'reducer-types'].map(name => join(packageRoot, name + '.mjs')),
   outdir: join(output, 'browser'),
   platform: 'browser',
   bundle: true,

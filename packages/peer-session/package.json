@@ -9,7 +9,6 @@
     "./worker": "./src/worker.ts",
     "./webrtc": "./src/webrtc.ts",
     "./webrtc-native": "./src/webrtc-native.ts",
-    "./websocket": "./src/websocket.ts",
     "./kernel": "./src/kernel.ts",
     "./testing": "./src/testing.ts",
     "./mirror": "./src/mirror.ts",
@@ -37,8 +36,7 @@
     "@chronolog/records": "workspace:*",
     "@chronolog/signals": "workspace:*",
     "chronolog-db": "workspace:*",
-    "@chronolog/transport-webrtc": "workspace:*",
-    "@chronolog/transport-websocket": "workspace:*"
+    "@chronolog/transport-webrtc": "workspace:*"
   },
   "license": "MIT"
 }

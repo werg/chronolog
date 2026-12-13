@@ -109,9 +109,6 @@
       "@chronolog/transport-webrtc/native": [
         "packages/transport-webrtc/src/native.ts"
       ],
-      "@chronolog/transport-websocket": [
-        "packages/transport-websocket/src/index.ts"
-      ],
       "@chronolog/authority": [
         "packages/authority/src/index.ts"
       ],
@@ -147,9 +144,6 @@
       ],
       "@chronolog/peer-session/webrtc-native": [
         "packages/peer-session/src/webrtc-native.ts"
-      ],
-      "@chronolog/peer-session/websocket": [
-        "packages/peer-session/src/websocket.ts"
       ],
       "@chronolog/peer-session/kernel": [
         "packages/peer-session/src/kernel.ts"

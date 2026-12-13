@@ -60,7 +60,7 @@ Applications can instead pin a public interpretation that selects a proposal's c
 
 A log's signed genesis pins its initial code and rules. Application bindings, permissions, membership, key groups, seals, branches, build trust, mounts and publications can evolve through signed operations under the log's governance. Seals can make selected rules permanent. The default chronological interpreter also has a native incremental index tied to its exact source identity; custom interpreters execute in the deterministic sandbox.
 
-The surrounding infrastructure can be untrusted. Private application data is encrypted per key group, while public control state is committed separately. A blind host can replay the public control plane without application decryption keys. Mirrors serve content by hash, and deterministic outputs can be recomputed by a receiver. WebRTC, WebSocket and HTTP carry the same facts and referenced content.
+The surrounding infrastructure can be untrusted. Private application data is encrypted per key group, while public control state is committed separately. A blind host can replay the public control plane without application decryption keys. Mirrors serve content by hash, and deterministic outputs can be recomputed by a receiver. WebRTC, and HTTP carry the same facts and referenced content.
 
 Logs can fork, import reviewed operations, mount verified snapshots and exchange verified observations. Independent logs provide independent mutable owners; component topics within a log share one atomic application boundary.
 
@@ -91,7 +91,7 @@ Peers merge their sets by union. Under the default chronological interpretation,
 (author timestamp, author public key, operation id)
 ```
 
-This default does not require an ordering service. A different pinned interpretation can select an explicit proposed sequence; consensus acceptance then requires the corresponding agreement and execution evidence. Replication remains set reconciliation over WebRTC, WebSocket or HTTP, with referenced content fetched on demand by hash.
+This default does not require an ordering service. A different pinned interpretation can select an explicit proposed sequence; consensus acceptance then requires the corresponding agreement and execution evidence. Replication remains set reconciliation over WebRTC or HTTP, with referenced content fetched on demand by hash.
 
 Because every replica executes in the same order, transitions need not commute: a reducer may depend on what came before it. In the reservation example, SQLite checks that the seat is free inside the same transaction that claims it. See the [CRDT contract](docs/CRDT_CONTRACT.md).
 
@@ -247,7 +247,7 @@ Chronolog ships pinned standard reducer modules that a log pins at genesis. They
 | Interpretation and application | Exact pinned chronological index or metered custom interpretation; shared QuickJS-NG, SQLite and pure WebAssembly executor. |
 | Application storage | Memory, browser IndexedDB, or Node SQLite behind one content-addressed graph. |
 | Native agreement | Rust raft-rs and Malachite processes; bounded IPC, authenticated transport, durable safety journals and verified revision adoption. |
-| Replication | WebRTC, WebSocket, HTTP and untrusted content mirrors. |
+| Replication | WebRTC, HTTP and untrusted content mirrors. |
 
 The [architecture reference](docs/ARCHITECTURE.md#runtime-architecture-and-portability) documents module and format names. Native agreement hosts require their separately built, hash-pinned Rust engine binaries. The application runtime remains available independently in Node, browsers and edge environments.
 
@@ -257,7 +257,7 @@ The application runtime requires **Node.js >= 22.15** outside the browser and ha
 - **Browsers:** each tab's dedicated Worker owns keys, storage and reducer execution over shared multi-tab IndexedDB; the page itself stays light ([browser storage](docs/browser-storage.md)).
 - **Edge runtimes such as Cloudflare Workers:** the sandboxes accept pre-compiled WebAssembly modules, and the blind-host kernel and content mirror do not depend on Node.
 
-Replicate with WebRTC, WebSocket, or HTTP. The [session API](packages/peer-session/README.md) documents every entry point.
+Replicate with WebRTC or HTTP. The [session API](packages/peer-session/README.md) documents every entry point.
 
 ---
 

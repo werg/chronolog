@@ -145,7 +145,7 @@ Every package below is built as a standalone, zero-native-build ESM package with
 
 | Package | Portable (Browser / Edge) | Role |
 | --- | --- | --- |
-| `@chronolog/peer-session` | Yes (subpaths split Node vs Browser/Workers) | Full session runtime, key groups, HTTP/WebRTC/WebSocket sync, browser tab owners, blind-host kernel (`./kernel`), CAS mirror (`./mirror`), consumer test harness (`./testing`), reducer types (`./reducer-types`, `./reducer-env`). |
+| `@chronolog/peer-session` | Yes (subpaths split Node vs Browser/Workers) | Full session runtime, key groups, HTTP/WebRTC sync, browser tab owners, blind-host kernel (`./kernel`), CAS mirror (`./mirror`), consumer test harness (`./testing`), reducer types (`./reducer-types`, `./reducer-env`). |
 | `@chronolog/pack` | Node >= 22.15 | `chronolog` CLI, deterministic `esbuild-wasm` reducer packer, determinism linter, npm/JSR tarball ingester, bundle emitters, ambient reducer TS types (`./reducer-env`). |
 | `@chronolog/authority` | Yes | Signed records, application descriptions, admission-evidence verification, Datalog authority, Prolly trees, and kernel codecs without QuickJS or SQLite. |
 | `@chronolog/signals` | Yes | Standalone signed, expiring live messages with zero database or finality coupling. |

@@ -29,7 +29,7 @@ if (values.release && (!nativeRtc || values['allow-dirty'])) throw new Error('Re
 const source = git(['rev-parse', 'HEAD']).trim(), sourceTree = git(['rev-parse', 'HEAD^{tree}']).trim();
 
 const portableEntries = Object.fromEntries([
-  'index', 'native', 'browser', 'worker', 'webrtc', 'websocket', 'kernel', 'mirror', 'workerd-plugin', 'testing', 'reducer-worker', 'effects', 'space', 'consensus', 'proofs', 'settlement', 'reducer-types', 'log-service',
+  'index', 'native', 'browser', 'worker', 'webrtc', 'kernel', 'mirror', 'workerd-plugin', 'testing', 'reducer-worker', 'effects', 'space', 'consensus', 'proofs', 'settlement', 'reducer-types', 'log-service',
 ].map(name => [name, join(root, 'packages/peer-session/src', `${name}.ts`)]));
 
 const entries = {
@@ -120,7 +120,7 @@ assert(
 );
 
 // Verify browser/worker entrypoints never statically pull Node APIs or werift.
-for (const entry of ['index', 'browser', 'worker', 'webrtc', 'websocket', 'kernel', 'mirror', 'testing', 'effects', 'space', 'consensus', 'proofs', 'settlement', 'reducer-types', 'log-service']) {
+for (const entry of ['index', 'browser', 'worker', 'webrtc', 'kernel', 'mirror', 'testing', 'effects', 'space', 'consensus', 'proofs', 'settlement', 'reducer-types', 'log-service']) {
   const entryOut = Object.entries(bundled.metafile.outputs).find(([, value]) =>
     value.entryPoint === relative(root, entries[entry]).replaceAll('\\', '/'));
   assert(entryOut, `Missing bundled entry: ${entry}`);
@@ -178,7 +178,7 @@ for (const entry of ['index', 'browser', 'worker']) {
 
 // The entries a page and its worker load (`log-service` opens the page's session) reach SQLite-CAS
 // only through a dynamic import: the `chronolog:sqlite` provider's load.
-for (const entry of ['index', 'browser', 'worker', 'log-service', 'webrtc', 'websocket']) {
+for (const entry of ['index', 'browser', 'worker', 'log-service', 'webrtc']) {
   const entryOut = Object.entries(bundled.metafile.outputs).find(([, value]) =>
     value.entryPoint === relative(root, entries[entry]).replaceAll('\\', '/'));
   if (!entryOut) continue;

@@ -47,9 +47,6 @@ importers:
       '@chronolog/transport-webrtc':
         specifier: workspace:*
         version: link:packages/transport-webrtc
-      '@chronolog/transport-websocket':
-        specifier: workspace:*
-        version: link:packages/transport-websocket
       '@chronolog/verify':
         specifier: workspace:*
         version: link:packages/verify
@@ -266,9 +263,6 @@ importers:
       '@chronolog/transport-webrtc':
         specifier: workspace:*
         version: link:../transport-webrtc
-      '@chronolog/transport-websocket':
-        specifier: workspace:*
-        version: link:../transport-websocket
       chronolog-db:
         specifier: workspace:*
         version: link:../sqlite-cas
@@ -336,12 +330,6 @@ importers:
       werift:
         specifier: 0.27.0
         version: 0.27.0
-
-  packages/transport-websocket:
-    dependencies:
-      '@chronolog/records':
-        specifier: workspace:*
-        version: link:../records
 
   packages/verify:
     dependencies:
