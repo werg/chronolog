@@ -1,7 +1,7 @@
 import { bytesToHex, decodeUtf8, sha256Sync, utf8 } from '@chronolog/canonical'
 import { getProllyEntrySync, rangeProllyEntriesSync } from '@chronolog/prolly'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
-import { MerklePageFile, parseCasRef, type CasPartition, type ContentAddressedStore, type MerklePageSize } from '@chronolog/records'
+import { MerklePageFile, openBlobDagSync, parseCasRef, type BlobDagReader, type CasPartition, type ContentAddressedStore, type MerklePageSize } from '@chronolog/records'
 
 const CAS_REF_RE = /^cas:sha256-[0-9a-f]{64}$/u
 
@@ -20,6 +20,8 @@ export interface VfsEntry {
   readonly size?: number
   readonly pageRoot?: string
   readonly pageSize?: number
+  /** A file stored by reference (vfs `writeFile { casRef }`): a `chronolog-blob/v1` root, read when it has no `pageRoot`. */
+  readonly ref?: string
   readonly target?: string
   readonly updatedAtMs?: number
 }
@@ -28,14 +30,21 @@ export function digestStr(s: string): string {
   return bytesToHex(sha256Sync(utf8(s)))
 }
 
+/** The blob a file without pages is read from, if it names one. */
+function contentRef(e: VfsEntry): string | null {
+  return !e.pageRoot && typeof e.ref === 'string' ? e.ref : null
+}
+
 /**
  * The digest a read set records for a committed entry: every field a guest can observe through
  * `stat` (kind, inode, mode, size, target, modification time), with the defaults `stat` uses, and
- * the page root that binds the content.
+ * the page root, or for a file stored by reference its blob, that binds the content.
  */
 export function vfsEntryDigest(e: VfsEntry | null): string | null {
   if (e === null) return null
+  const ref = contentRef(e)
   return digestStr(canonicalJson({
+    ...(ref === null ? {} : { ref }),
     kind: e.kind,
     ino: e.ino ?? 10,
     version: e.version ?? 1,
@@ -90,11 +99,29 @@ export function getCommittedVfsChildren(
   return [...names].sort()
 }
 
+/** A committed file's content: its pages, or the blob it is stored by. */
+export type CommittedVfsFile = MerklePageFile | BlobDagReader
+
+/** The whole content of a committed file. */
+export function readCommittedVfsFile(file: CommittedVfsFile): Uint8Array {
+  const out = new Uint8Array(file.byteLength)
+  file.readInto(0, out)
+  return out
+}
+
 export function openCommittedVfsFile(
   cas: ContentAddressedStore, entry: VfsEntry | null,
   partition: CasPartition | 'any', onMissingCas: (hash: string) => never,
-): MerklePageFile | undefined {
-  if (entry?.kind !== 'file' || !entry.pageRoot || !entry.size) return undefined
+): CommittedVfsFile | undefined {
+  if (entry?.kind !== 'file' || !entry.size) return undefined
+  const ref = contentRef(entry)
+  if (ref !== null) {
+    if (!CAS_REF_RE.test(ref)) throw new Error('WASI_PROC_V3_REF_FILE_INVALID')
+    const blob = openBlobDagSync(cas, parseCasRef(ref), partition, onMissingCas)
+    if (blob.byteLength !== entry.size) throw new Error('WASI_PROC_V3_REF_FILE_SIZE_MISMATCH')
+    return blob
+  }
+  if (!entry.pageRoot) return undefined
   const file = new MerklePageFile({
     dbRoot: parseCasRef(entry.pageRoot),
     cas,

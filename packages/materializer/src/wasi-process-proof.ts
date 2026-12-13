@@ -12,6 +12,7 @@ import { SEQUENCE_VERIFIER_CAS_REF } from './sequence-proof-artifact.js'
 import { MissingDependencyError } from './sandbox-errors.js'
 import {
   executeWasiProcV3,
+  isInlineWasiProcV3Output,
   resolveExecutableWasm,
   WASI_PROC_V3_PROFILE,
   type ExecuteWasiProcV3Options,
@@ -432,6 +433,12 @@ export async function runWasiProcessForProof(
     result = { output: { rejected: 'wasi:trapped' }, reads: { entries: {}, dirs: {}, log: [], pure: false } }
   }
   if (captured.violations.length > 0) throw new Error(`WASI_PROCESS_NOT_PROVABLE:${captured.violations[0]!}`)
+  // posix/v1 records every write inline: a run whose output the runtime records otherwise
+  // (files by reference, or refused as too large) is not provable under it.
+  if ((result.output as { rejected?: string }).rejected === 'wasi:output_too_large' ||
+      ((result.output as { rejected?: string }).rejected === undefined && !isInlineWasiProcV3Output(result.output))) {
+    throw new Error('WASI_PROCESS_NOT_PROVABLE:large_output')
+  }
   for (const [key, ans] of answers) {
     if (JSON.stringify(ans) !== canonicalJson(ans)) throw new Error(`WASI_PROCESS_NOT_PROVABLE:answer_order:${key}`)
   }
@@ -725,6 +732,8 @@ export async function adoptWasiProcessProof(
   const verdict = await verifyWasiProcessProof(cas, proof, {
     ...options, expect: { module: root.module, invocation },
   })
+  // A proven output must be the one this runtime records for the run: posix/v1 writes inline.
+  if (verdict.statement.outcome === 'exit' && !isInlineWasiProcV3Output(verdict.output!)) throw new Error('WASI_PROCESS_PROOF_OUTPUT_NOT_INLINE')
   const observed = verdict.reads!
   if (!isRecord(observed) || !isRecord(observed.entries) || !isRecord(observed.dirs) || !Array.isArray(observed.log) || typeof observed.pure !== 'boolean') throw new Error('WASI_PROCESS_READS_INVALID')
   const reads: WasiProcV3Reads = verdict.statement.outcome === 'exit' ? observed : { entries: {}, dirs: {}, log: [], pure: false }

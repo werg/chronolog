@@ -3,7 +3,9 @@ import type { ExecutionProfileId, JetRegistry, UsageVector } from '@chronolog/ke
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import {
   casRef,
+  computeBlobDagHash,
   contentResourceHashes,
+  putBlobDag,
   tryDecodePackageNode,
   decodeTreeNode,
   deflateRawDeterministic,
@@ -20,7 +22,7 @@ import {
 } from '@chronolog/records'
 import { HostFaultError, MissingDependencyError } from './sandbox-errors.js'
 import { wasiProcessReceiptVerifier, WASI_PROCESS_VERIFIER_MEMORY, ZK_VERIFY_BUDGET, ZK_VERIFY_FUEL, type WasiProcessReceiptVerifier, type WasiProcessVerifierSource } from './wasi-process-verifier.js'
-import { digestStr, getCommittedVfsChildren, getCommittedVfsEntry, openCommittedVfsFile, vfsEntryDigest, wasiDriveRoot, type VfsEntry } from './wasi-proc-v3-vfs.js'
+import { digestStr, getCommittedVfsChildren, getCommittedVfsEntry, openCommittedVfsFile, readCommittedVfsFile, vfsEntryDigest, wasiDriveRoot, type CommittedVfsFile, type VfsEntry } from './wasi-proc-v3-vfs.js'
 import { userLookupDigest, userLookupKey, wasiProcUsers } from './wasi-proc-v3-users.js'
 import { ExtDescriptors, WasiExt } from './wasi-ext.js'
 import { executeWasiProcV3Quantum } from './wasi-proc-v3-quantum.js'
@@ -59,6 +61,19 @@ import {
 export const WASI_PROC_V3_DESCRIPTOR_FORMAT = 'chronolog-wasi-process-descriptor/v2' as const
 export const WASI_PROC_V3_PROFILE = 'wasi-proc-v3' as const
 export const WASI_PROC_V3_EXCEPTIONS_V1 = 'wasm-eh-v1' as const
+/**
+ * Drive files a run writes are recorded in its output inline (`writeFile { base64 }`), in path
+ * order, while each fits in what remains of this many bytes; any other file is stored as a blob
+ * and recorded by reference (`writeFile { casRef }`), so an output stays small whatever a run
+ * writes.
+ */
+export const WASI_PROC_V3_INLINE_WRITE_BYTES = 16 * 1024
+/**
+ * The largest output a run may have (canonical JSON), the bound a derivation answer is stored
+ * under. A larger one (stdout and stderr, or very many writes) refuses the run:
+ * `{ rejected: 'wasi:output_too_large' }`.
+ */
+export const WASI_PROC_V3_OUTPUT_LIMITS = Object.freeze({ maxBytes: 65_536, maxNodes: 8192, maxDepth: 32 })
 
 export interface WasiProcV3Descriptor {
   readonly format: typeof WASI_PROC_V3_DESCRIPTOR_FORMAT
@@ -450,7 +465,7 @@ class DemandVfs {
     return entry
   }
 
-  openCommitted(rawPath: string): MerklePageFile | undefined {
+  openCommitted(rawPath: string): CommittedVfsFile | undefined {
     const path = this.#split(rawPath)
     if (path?.ns !== 'mnt' || this.mntOverlay.has(path.sub) || this.#mntDeletedAnc(path.sub)) return undefined
     const entry = this.#recordMntRead(path.sub)
@@ -694,7 +709,8 @@ class DemandVfs {
     const st = this.stat(fromRaw)
     if (st === null) return ERRNO_NOENT
     if (st.kind === 'file') {
-      const bytes = this.openCommitted(fromRaw)?.readRange(0, st.size) ?? this.readOverlay(fromRaw)
+      const committed = this.openCommitted(fromRaw)
+      const bytes = committed === undefined ? this.readOverlay(fromRaw) : readCommittedVfsFile(committed)
       const rc = this.writeFile(toRaw, bytes, st.mode)
       if (rc !== ERRNO_SUCCESS) return rc
       return this.unlink(fromRaw, false)
@@ -702,7 +718,8 @@ class DemandVfs {
     return ERRNO_NOSYS
   }
 
-  stagedVfsCommands(): readonly { readonly command: string; readonly arguments: Readonly<Record<string, JsonValue>> }[] {
+  /** The drive commands this run stages; `blobs` receives the files recorded by reference. */
+  stagedVfsCommands(blobs: Uint8Array[]): readonly { readonly command: string; readonly arguments: Readonly<Record<string, JsonValue>> }[] {
     const cmds: { command: string; arguments: Record<string, JsonValue> }[] = []
     for (const p of [...this.mntDeleted].sort((a, b) => b.length - a.length || (a < b ? -1 : 1))) {
       if (this.mntOverlay.has(p)) continue
@@ -718,8 +735,16 @@ class DemandVfs {
     for (const [p, e] of entries.filter(([, n]) => n.kind === 'symlink').sort(byPath)) {
       cmds.push({ command: 'symlink', arguments: { path: p, target: e.target ?? '' } })
     }
+    let inline = 0
     for (const [p, e] of entries.filter(([, n]) => n.kind === 'file').sort(byPath)) {
-      cmds.push({ command: 'writeFile', arguments: { path: p, base64: bytesToBase64(e.bytes), mode: e.mode } })
+      if (inline + e.bytes.byteLength <= WASI_PROC_V3_INLINE_WRITE_BYTES) {
+        inline += e.bytes.byteLength
+        cmds.push({ command: 'writeFile', arguments: { path: p, base64: bytesToBase64(e.bytes), mode: e.mode } })
+        continue
+      }
+      // A file over the remaining budget goes by reference: its blob is stored with the answer.
+      blobs.push(e.bytes)
+      cmds.push({ command: 'writeFile', arguments: { path: p, casRef: casRef(computeBlobDagHash(e.bytes)), mode: e.mode } })
     }
     return cmds
   }
@@ -732,6 +757,34 @@ class DemandVfs {
     for (const [k, v] of [...this.readDirs.entries()].sort(([a], [b]) => (a < b ? -1 : 1))) dirs[k] = v
     return { entries, dirs }
   }
+}
+
+/** Whether an output is within `WASI_PROC_V3_OUTPUT_LIMITS`. */
+export function fitsWasiProcV3Output(output: JsonValue): boolean {
+  try {
+    canonicalJson(output, WASI_PROC_V3_OUTPUT_LIMITS)
+    return true
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Whether a run's output is what this runtime records for it: within the output limits, and every
+ * file write inline under `WASI_PROC_V3_INLINE_WRITE_BYTES` (a `posix/v1` proof records writes
+ * inline, so only such a proven output equals the executed one).
+ */
+export function isInlineWasiProcV3Output(output: JsonValue): boolean {
+  if (!fitsWasiProcV3Output(output)) return false
+  if (!isRecord(output) || !Array.isArray(output.commands)) return true
+  let inline = 0
+  for (const c of output.commands) {
+    if (!isRecord(c) || c.command !== 'writeFile' || !isRecord(c.arguments)) continue
+    if (typeof c.arguments.base64 !== 'string') return false
+    inline += base64ToBytes(c.arguments.base64).byteLength
+    if (inline > WASI_PROC_V3_INLINE_WRITE_BYTES) return false
+  }
+  return true
 }
 
 // --- Read-set validation for trusting replicas (zero Wasm execution!) ----------------------------
@@ -1074,7 +1127,7 @@ function runSingleWasmInstance(
   const ext = new WasiExt(table, {
     memory: u8, charge: chargeHost,
     write(file, offset, bytes) {
-      if (fdSize(file) > shared.descriptor.maxMemoryBytes) return ERRNO_FBIG
+      if (Math.max(fdSize(file), offset + bytes.length) > shared.descriptor.maxMemoryBytes) return ERRNO_FBIG
       if (file.reader) chargeHost(fdSize(file))
       prepareWrite(file, offset + bytes.length)
       file.data.set(bytes, offset)
@@ -1271,6 +1324,15 @@ function runSingleWasmInstance(
       if (entry === undefined || !entry.writable) return ERRNO_BADF
       const view = dv()
       const mem = u8()
+      if (entry.kind === 'file') {
+        // A drive or scratch file is held whole: none may grow past the run's memory ceiling.
+        let want = 0
+        for (let i = 0; i < (iovsLen >>> 0); i++) want += view.getUint32((iovsPtr >>> 0) + i * 8 + 4, true)
+        if ((entry.append ? fdSize(entry) : entry.offset) + want > shared.descriptor.maxMemoryBytes) {
+          chargeHost()
+          return ERRNO_FBIG
+        }
+      }
       let total = 0
       for (let i = 0; i < (iovsLen >>> 0); i++) {
         const base = view.getUint32((iovsPtr >>> 0) + i * 8, true)
@@ -1905,7 +1967,8 @@ export async function executeWasiProcV3(options: ExecuteWasiProcV3Options): Prom
             if (!(error instanceof MissingDependencyError) && !(error instanceof PendingProcQueryError)) observeReads(options.observer, vfs, shared)
             throw error
           }
-          const commands = vfs.stagedVfsCommands()
+          const blobs: Uint8Array[] = []
+          const commands = vfs.stagedVfsCommands(blobs)
           const snap = vfs.snapshotReads()
           const pure = Object.keys(snap.entries).length === 0 && Object.keys(snap.dirs).length === 0 && shared.logReads.length === 0 && shared.userReads.size === 0
           const reads: WasiProcV3Reads = { entries: snap.entries, dirs: snap.dirs, log: shared.logReads, pure,
@@ -1924,6 +1987,8 @@ export async function executeWasiProcV3(options: ExecuteWasiProcV3Options): Prom
             usage: fuel.usage(),
           }
           options.observer?.reads?.(reads)
+          if (!fitsWasiProcV3Output(output as unknown as JsonValue)) return { output: { rejected: 'wasi:output_too_large' }, reads }
+          for (const blob of blobs) await putBlobDag(cas, blob, partition)
           const result = { output: output as unknown as JsonValue, reads }
           // A candidate must never enter the shared cache before audit.
           if (instantiate === undefined && drvHash !== undefined && pure) storePureWasiProcV3Memo(drvHash, result)

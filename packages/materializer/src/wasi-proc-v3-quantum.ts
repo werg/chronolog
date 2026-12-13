@@ -29,7 +29,7 @@ import {
   type ContentAddressedStore,
 } from '@chronolog/records'
 import {
-  digestStr, getCommittedVfsChildren, getCommittedVfsEntry, openCommittedVfsFile, vfsEntryDigest,
+  digestStr, getCommittedVfsChildren, getCommittedVfsEntry, openCommittedVfsFile, readCommittedVfsFile, vfsEntryDigest,
   wasiDriveRoot, type VfsEntry,
 } from './wasi-proc-v3-vfs.js'
 import { MissingDependencyError } from './sandbox-errors.js'
@@ -1036,7 +1036,7 @@ function buildQuantumWasiHost(init: {
       } else if (kind === 'file') {
         const local = overlay.get(sub)
         const file = local === undefined ? openCommittedVfsFile(cas, existing, partition, onMissingCas) : undefined
-        data = local?.slice() ?? file?.readRange(0, file.byteLength) ?? data
+        data = local?.slice() ?? (file === undefined ? undefined : readCommittedVfsFile(file)) ?? data
       }
       nextFd = fd + 1
       fds.set(fd, { kind, path: full, data, offset: 0, writable: kind === 'file', append, dirty })

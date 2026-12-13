@@ -150,5 +150,77 @@
     "replace": "",
     "suite": "packages/peer-session/src/log-zk-verify.test.ts",
     "test": "folds the verdict identically on every replica that holds the pinned verifier, and nothing on one without it"
+  },
+  {
+    "id": "wasm-v3-large-write-inline",
+    "source": "packages/materializer/src/wasi-proc-v3.ts",
+    "find": "      if (inline + e.bytes.byteLength <= WASI_PROC_V3_INLINE_WRITE_BYTES) {",
+    "replace": "      if (true) {",
+    "suite": "packages/materializer/src/wasi-proc-v3-large-files.test.ts",
+    "test": "records a 307200 byte write by reference, a small one inline, and stores the blob with the answer"
+  },
+  {
+    "id": "wasm-v3-large-write-blob-not-stored",
+    "source": "packages/materializer/src/wasi-proc-v3.ts",
+    "find": "          for (const blob of blobs) await putBlobDag(cas, blob, partition)\n",
+    "replace": "",
+    "suite": "packages/materializer/src/wasi-proc-v3-large-files.test.ts",
+    "test": "records a 307200 byte write by reference, a small one inline, and stores the blob with the answer"
+  },
+  {
+    "id": "wasm-v3-output-limit-unchecked",
+    "source": "packages/materializer/src/wasi-proc-v3.ts",
+    "find": "          if (!fitsWasiProcV3Output(output as unknown as JsonValue)) return { output: { rejected: 'wasi:output_too_large' }, reads }\n",
+    "replace": "",
+    "suite": "packages/materializer/src/wasi-proc-v3-large-files.test.ts",
+    "test": "refuses a run whose output is over the limit, and a write over the memory ceiling"
+  },
+  {
+    "id": "wasm-v3-file-write-ceiling-unchecked",
+    "source": "packages/materializer/src/wasi-proc-v3.ts",
+    "find": "        if ((entry.append ? fdSize(entry) : entry.offset) + want > shared.descriptor.maxMemoryBytes) {",
+    "replace": "        if (false) {",
+    "suite": "packages/materializer/src/wasi-proc-v3-large-files.test.ts",
+    "test": "refuses a run whose output is over the limit, and a write over the memory ceiling"
+  },
+  {
+    "id": "wasm-v3-ref-file-unread",
+    "source": "packages/materializer/src/wasi-proc-v3-vfs.ts",
+    "find": "  if (ref !== null) {",
+    "replace": "  if (false) {",
+    "suite": "packages/materializer/src/wasi-proc-v3-large-files.test.ts",
+    "test": "reads a file stored by reference, and binds its blob in the read set"
+  },
+  {
+    "id": "wasm-v3-ref-file-digest-unbound",
+    "source": "packages/materializer/src/wasi-proc-v3-vfs.ts",
+    "find": "    ...(ref === null ? {} : { ref }),\n",
+    "replace": "",
+    "suite": "packages/materializer/src/wasi-proc-v3-large-files.test.ts",
+    "test": "reads a file stored by reference, and binds its blob in the read set"
+  },
+  {
+    "id": "wasm-v3-ref-file-size-unchecked",
+    "source": "packages/materializer/src/wasi-proc-v3-vfs.ts",
+    "find": "    if (blob.byteLength !== entry.size) throw new Error('WASI_PROC_V3_REF_FILE_SIZE_MISMATCH')\n",
+    "replace": "",
+    "suite": "packages/materializer/src/wasi-proc-v3-large-files.test.ts",
+    "test": "refuses a file whose entry records another size than its blob"
+  },
+  {
+    "id": "wasm-v3-inline-output-budget-unchecked",
+    "source": "packages/materializer/src/wasi-proc-v3.ts",
+    "find": "    if (inline > WASI_PROC_V3_INLINE_WRITE_BYTES) return false\n",
+    "replace": "",
+    "suite": "packages/materializer/src/wasi-proc-v3-large-files.test.ts",
+    "test": "is not provable under posix/v1 when a write goes by reference"
+  },
+  {
+    "id": "wasm-process-proof-large-output-provable",
+    "source": "packages/materializer/src/wasi-process-proof.ts",
+    "find": "    throw new Error('WASI_PROCESS_NOT_PROVABLE:large_output')",
+    "replace": "    void 0",
+    "suite": "packages/materializer/src/wasi-proc-v3-large-files.test.ts",
+    "test": "is not provable under posix/v1 when a write goes by reference"
   }
 ]

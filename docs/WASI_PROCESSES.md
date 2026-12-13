@@ -309,6 +309,31 @@ The v3 process host and its WASI continuations provide `wasi_ext` by default. Ea
 
 The local namespace is bounded to 128 endpoints with 64 KiB socket receive rings, pipes that grow to 4 MiB (a child that runs to completion inside `posix_spawn` leaves its whole output in the pipe) and at most 256 queued datagrams per endpoint. Pipes and sockets report Preview 1 `fdstat` (`O_NONBLOCK` always set) and `filestat` (bytes queued), and take part in `poll_oneoff`. Descriptor numbers are below 1024. A process can hold 128 mappings of up to 16 MiB each, subject to its linear memory limit.
 
+## Drive files in wasi-proc-v3
+
+A `wasi-proc-v3` run sees the drive (`chronolog-vfs/v2`) under `/mnt` and stages what it changes
+there as drive commands in its output. A file it writes is recorded inline
+(`writeFile { path, base64, mode }`) while, in path order, it fits in what remains of
+`WASI_PROC_V3_INLINE_WRITE_BYTES` (16 KiB); any other file is stored as a `chronolog-blob/v1`
+blob and recorded by reference (`writeFile { path, casRef, mode }`). The output links the blob,
+so it travels with the answer to trusting replicas, and the drive applies it as a file stored by
+reference. A run reads such a file (an entry with a `ref` and no `pageRoot`) through the blob,
+exactly as it reads one stored in pages; its read set binds the blob, so a trusting replica
+refuses the answer on a drive where the same path and size name other bytes. An entry whose size
+differs from its blob faults the run (`WASI_PROC_V3_REF_FILE_SIZE_MISMATCH`).
+
+Each file, on the drive or in `/tmp`, is held whole and may not grow past the descriptor's
+`maxMemoryBytes`: a write beyond it fails with `FBIG` and writes nothing. A run's output must fit
+`WASI_PROC_V3_OUTPUT_LIMITS` (64 KiB of canonical JSON, the bound its answer is stored under):
+stdout and stderr, which a run can still make larger, refuse the run as
+`{ rejected: 'wasi:output_too_large' }`, a deterministic answer that keeps its read set, instead
+of a host fault on every replica. Storing a blob costs no fuel beyond the writes that made the
+file, so usage is the same however the file is recorded.
+
+A `posix/v1` process proof records every write inline, so a run that writes by reference is not
+provable (`WASI_PROCESS_NOT_PROVABLE:large_output`), and a proof whose output the runtime would
+record otherwise is not adopted (`WASI_PROCESS_PROOF_OUTPUT_NOT_INLINE`).
+
 ## Optional execution engines for wasi-proc-v3
 
 An explicitly registered program jet can call `await input.runWithEngine(instantiate)`. Its synchronous `instantiate(meteredBytes, imports, wasmHash)` returns an object with WebAssembly-compatible exports for memory, the mutable fuel and depth globals, and `_start`. The hash is SHA-256 over the *instrumented* bytes. Changes to the memory cap or instrumentation therefore select a new artifact. The engine must also segregate machine code by engine version, target and compiler flags.

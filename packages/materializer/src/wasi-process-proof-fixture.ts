@@ -35,7 +35,13 @@ export interface Scenario {
   readonly queriesLog?: boolean
   readonly writes?: readonly string[]
   /** Committed drive files (tree paths, `/mnt` stripped); parent directories are added. */
-  readonly drive?: { readonly files: Readonly<Record<string, string>>; readonly dirs?: readonly string[]; readonly updatedAtMs?: number }
+  readonly drive?: {
+    readonly files: Readonly<Record<string, string>>
+    /** Files stored by reference (vfs `writeFile { casRef }`): text, or text and the size the entry records. */
+    readonly refs?: Readonly<Record<string, string | { readonly text: string; readonly size: number }>>
+    readonly dirs?: readonly string[]
+    readonly updatedAtMs?: number
+  }
   /** Package name → `{ module, env }` (single-entry `wasi-proc-v3` packages). */
   readonly packages?: Readonly<Record<string, { readonly module: string; readonly env?: Readonly<Record<string, string>> }>>
   readonly accounts?: Readonly<Record<string, { readonly user: string; readonly uid: number }>>
@@ -56,7 +62,7 @@ export async function seedDrive(cas: ContentAddressedStore, drive: NonNullable<S
   const at = drive.updatedAtMs ?? 0
   let root = createEmptyProllyTreeSync(cas, { keyMode: 'order-keyed', domain: 'chronolog/vfs/dentry/v1', partition: 'public' })
   const dirs = new Set<string>(['/', ...(drive.dirs ?? [])])
-  for (const path of Object.keys(drive.files)) {
+  for (const path of [...Object.keys(drive.files), ...Object.keys(drive.refs ?? {})]) {
     for (let i = path.indexOf('/', 1); i > 0; i = path.indexOf('/', i + 1)) dirs.add(path.slice(0, i))
   }
   let ino = 2
@@ -72,6 +78,15 @@ export async function seedDrive(cas: ContentAddressedStore, drive: NonNullable<S
     ops.push({
       type: 'set', key: utf8(path),
       value: utf8(JSON.stringify({ kind: 'file', ino: ino++, path, mode: 0o644, version: 1, size: bytes.byteLength, pageRoot, pageSize: 4096, updatedAtMs: at + 1 })),
+    })
+  }
+  for (const [path, spec] of Object.entries(drive.refs ?? {}).sort(([a], [b]) => (a < b ? -1 : 1))) {
+    const { text, size } = typeof spec === 'string' ? { text: spec, size: undefined } : spec
+    const bytes = utf8(text)
+    const ref = casRef((await putBlobDag(cas, bytes, 'public')).hash)
+    ops.push({
+      type: 'set', key: utf8(path),
+      value: utf8(JSON.stringify({ kind: 'file', ino: ino++, path, mode: 0o644, version: 1, ref, pageRoot: null, size: size ?? bytes.byteLength, pageSize: 4096, updatedAtMs: at + 1 })),
     })
   }
   root = mutateProllyTreeSync(cas, root, ops, { partition: 'public', readPartition: 'public', onMissingCas: onMissing })
