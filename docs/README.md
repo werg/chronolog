@@ -27,6 +27,7 @@
 - [Packages and the content store](PACKAGES_AND_DERIVATIONS.md): the content-addressed storage formats, reducer packages and their dependencies, cross-log mounts, content mirrors and the package registry.
 - [Sub-linear group key rotation](SUBLINEAR_GROUP_ROTATION.md): how tree key groups remove a member with O(log N) work instead of re-encrypting for everyone.
 - [Post-quantum cryptography](POST_QUANTUM_CRYPTOGRAPHY.md): the signature and encryption schemes, the threat assessment and the remaining deployment work.
+- [Post-quantum signing at scale](PQC_AT_SCALE.md): measured ML-DSA-65 costs, the signature census of a page, and the design for pages of tens of members.
 - [Performance](PERFORMANCE.md): the sync protocol, the cost of replay, and the benchmark harness. Its measurements predate the post-quantum cutover.
 - [Verification architecture](VERIFICATION.md): how Chronolog and its applications are checked, from model checking and property tests to machine-checked proofs.
 

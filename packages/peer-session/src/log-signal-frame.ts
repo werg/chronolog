@@ -13,7 +13,7 @@
  * [1, group, epoch, nonce, ciphertext] (sealed under the log's signal key group). The signature
  * covers every field before it.
  */
-import { assertCanonicalCbor, bytesToHex, encodeCanonicalCbor, hexToBytes, sha256Sync, type CborValue } from '@chronolog/canonical'
+import { assertCanonicalCbor, bytesToHex, encodeCanonicalCbor, hexToBytes, perfCount, sha256Sync, type CborValue } from '@chronolog/canonical'
 import { MLDSA65_PUBLIC_KEY_BYTES, MLDSA65_SIGNATURE_BYTES, signMLDSA65Sync, verifyMLDSA65Sync } from '@chronolog/protocol'
 
 export const LOG_SIGNAL_FRAME_DOMAIN = 'chronolog/log-signal/v1'
@@ -74,6 +74,8 @@ export function signLogSignalFrame(signingSeed: Uint8Array, fields: Omit<LogSign
   const signature = signMLDSA65Sync(signingSeed, encodeCanonicalCbor(unsigned))
   const bytes = encodeCanonicalCbor([...unsigned, signature])
   if (bytes.byteLength > LOG_SIGNAL_MAX_FRAME_BYTES) throw new LogSignalFrameError('SIGNAL_TOO_LARGE')
+  perfCount(`signal.sign:${fields.topic}`)
+  perfCount(`signal.bytes:${fields.topic}`, bytes.byteLength)
   return { ...fields, bytes, id: frameId(fields.author, fields.session, fields.seq) }
 }
 
@@ -113,6 +115,7 @@ export function verifyLogSignalFrame(bytes: Uint8Array, logId: string): LogSigna
   else if (b.length === 5 && b[0] === 1n && typeof b[1] === 'string' && b[1].length > 0 && b[1].length <= GROUP_MAX && b[3] instanceof Uint8Array && b[4] instanceof Uint8Array) {
     decoded = { kind: 'sealed', group: b[1], epoch: safe(b[2]), nonce: b[3], ciphertext: b[4] }
   } else throw new LogSignalFrameError('SIGNAL_FRAME_INVALID')
+  perfCount(`signal.verify:${f[8]}`)
   let ok: boolean
   try { ok = verifyMLDSA65Sync(author, encodeCanonicalCbor(f.slice(0, 11)), signature) } catch { ok = false }
   if (!ok) throw new LogSignalFrameError('SIGNAL_SIGNATURE_INVALID')

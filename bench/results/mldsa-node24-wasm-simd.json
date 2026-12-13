@@ -1,0 +1,175 @@
+{
+  "node": "v24.22.2",
+  "openssl": "3.5.9",
+  "cpu": "13th Gen Intel(R) Core(TM) i7-1360P",
+  "loadavg": [
+    42.18,
+    39.95,
+    39.4
+  ],
+  "rounds": 7,
+  "minMs": 1500,
+  "rows": [
+    {
+      "name": "noble keygen (from seed)",
+      "medianUs": 8094,
+      "minUs": 6867,
+      "maxUs": 22256,
+      "opsPerSec": 124
+    },
+    {
+      "name": "noble signMLDSA65Sync (expanded key held)",
+      "medianUs": 38816,
+      "minUs": 31097,
+      "maxUs": 75748,
+      "opsPerSec": 26
+    },
+    {
+      "name": "noble ml_dsa65.verify (no cache)",
+      "medianUs": 7832,
+      "minUs": 5771,
+      "maxUs": 14518,
+      "opsPerSec": 128
+    },
+    {
+      "name": "cached verifier, warm key (verifyMLDSA65Cached)",
+      "medianUs": 5102,
+      "minUs": 3306,
+      "maxUs": 12933,
+      "opsPerSec": 196
+    },
+    {
+      "name": "cached verifier, cold key (cache cleared each call)",
+      "medianUs": 8331,
+      "minUs": 7732,
+      "maxUs": 11127,
+      "opsPerSec": 120
+    },
+    {
+      "name": "verifyMLDSA65Sync memo hit (sha256 of key+sig+msg)",
+      "medianUs": 51.93,
+      "minUs": 40.29,
+      "maxUs": 75.18,
+      "opsPerSec": 19258
+    },
+    {
+      "name": "node:crypto keygen (generateKeyPairSync)",
+      "medianUs": 702,
+      "minUs": 573,
+      "maxUs": 883,
+      "opsPerSec": 1423
+    },
+    {
+      "name": "node:crypto keygen from seed (createPrivateKey raw-seed)",
+      "medianUs": 692,
+      "minUs": 607,
+      "maxUs": 801,
+      "opsPerSec": 1446
+    },
+    {
+      "name": "node:crypto sign (KeyObject held)",
+      "medianUs": 2715,
+      "minUs": 2488,
+      "maxUs": 7262,
+      "opsPerSec": 368
+    },
+    {
+      "name": "node:crypto verify (KeyObject held)",
+      "medianUs": 567,
+      "minUs": 535,
+      "maxUs": 777,
+      "opsPerSec": 1763
+    },
+    {
+      "name": "node:crypto verify (key imported each call)",
+      "medianUs": 675,
+      "minUs": 590,
+      "maxUs": 769,
+      "opsPerSec": 1481
+    },
+    {
+      "name": "WebCrypto (Node) sign, awaited",
+      "medianUs": 3410,
+      "minUs": 2414,
+      "maxUs": 4946,
+      "opsPerSec": 293
+    },
+    {
+      "name": "WebCrypto (Node) verify, awaited",
+      "medianUs": 1421,
+      "minUs": 895,
+      "maxUs": 1846,
+      "opsPerSec": 704
+    },
+    {
+      "name": "wasm (RustCrypto ml-dsa) sign, key expanded per call",
+      "medianUs": 17327,
+      "minUs": 12967,
+      "maxUs": 19869,
+      "opsPerSec": 58
+    },
+    {
+      "name": "wasm (RustCrypto ml-dsa) sign, key held",
+      "medianUs": 11747,
+      "minUs": 9193,
+      "maxUs": 15481,
+      "opsPerSec": 85
+    },
+    {
+      "name": "wasm (RustCrypto ml-dsa) verify, key decoded per call",
+      "medianUs": 1657,
+      "minUs": 1374,
+      "maxUs": 1813,
+      "opsPerSec": 603
+    },
+    {
+      "name": "wasm (RustCrypto ml-dsa) verify, key held",
+      "medianUs": 1295,
+      "minUs": 871,
+      "maxUs": 2196,
+      "opsPerSec": 772
+    },
+    {
+      "name": "SHA-256 of 512 B (node:crypto)",
+      "medianUs": 8.73,
+      "minUs": 6.82,
+      "maxUs": 21.6,
+      "opsPerSec": 114501
+    },
+    {
+      "name": "HMAC-SHA256 of 1 KiB (node:crypto)",
+      "medianUs": 12.66,
+      "minUs": 12.12,
+      "maxUs": 34.01,
+      "opsPerSec": 78995
+    },
+    {
+      "name": "AES-256-GCM seal 1 KiB (node:crypto)",
+      "medianUs": 17.93,
+      "minUs": 13.49,
+      "maxUs": 24.74,
+      "opsPerSec": 55786
+    },
+    {
+      "name": "noble ML-KEM-768 keygen",
+      "medianUs": 1483,
+      "minUs": 1354,
+      "maxUs": 1764,
+      "opsPerSec": 674
+    },
+    {
+      "name": "noble ML-KEM-768 encapsulate",
+      "medianUs": 2087,
+      "minUs": 1598,
+      "maxUs": 2726,
+      "opsPerSec": 479
+    },
+    {
+      "name": "noble ML-KEM-768 decapsulate",
+      "medianUs": 2826,
+      "minUs": 2174,
+      "maxUs": 9737,
+      "opsPerSec": 354
+    }
+  ]
+}

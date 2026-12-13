@@ -136,10 +136,43 @@ export function destroySigningPrivateKey(privateKey: SigningPrivateKey): void {
 
 /** Hedged FIPS 204 signing: fresh randomness for every signature, using the external API. */
 export async function signMLDSA65(privateKey: SigningPrivateKey, message: Uint8Array): Promise<Uint8Array> {
-  perfCount('mldsa65.sign')
   assertPrivateKey(privateKey)
+  const start = perfNow()
   try { return privateKey.sign(message) }
   catch { throw new ProtocolError('INVALID_KEY', 'Unable to sign with ML-DSA-65 key') }
+  finally { countMLDSA65('sign', message, start) }
+}
+const perfNow: () => number = typeof globalThis.performance?.now === 'function' ? () => globalThis.performance.now() : () => Date.now()
+/**
+ * The protocol purpose of a signed message, for the `mldsa65.*` perf counters: the first
+ * `chronolog/...` domain string within its first 64 bytes (every Chronolog signed message starts with
+ * its domain, raw or as the first CBOR string), else `other`.
+ */
+function signedPurpose(message: Uint8Array): string {
+  const end = Math.min(message.length, 64)
+  for (let i = 0; i + 10 <= end; i++) {
+    if (message[i] !== 0x63 || message[i + 1] !== 0x68 || message[i + 9] !== 0x2f) continue // 'ch' ... '/'
+    let j = i
+    while (j < message.length && j - i < 48) {
+      const c = message[j]!
+      if (!((c >= 0x61 && c <= 0x7a) || (c >= 0x30 && c <= 0x39) || c === 0x2f || c === 0x2d || c === 0x5f || c === 0x2e)) break
+      j++
+    }
+    let out = ''
+    for (let k = i; k < j; k++) out += String.fromCharCode(message[k]!)
+    // A CBOR-embedded domain runs into the next item's header byte: end it at its version
+    const versioned = /^chronolog\/[a-z0-9/_.-]*?\/v\d+/u.exec(out)
+    if (versioned !== null) return versioned[0]
+    if (out.startsWith('chronolog/')) return out
+  }
+  return 'other'
+}
+/** Count an ML-DSA-65 operation and its time, in total and by purpose (`mldsa65.sign`, `mldsa65.sign:chronolog/fact/v1`, `.ms`). */
+function countMLDSA65(op: 'sign' | 'verify' | 'memo', message: Uint8Array, start: number): void {
+  const name = `mldsa65.${op}`
+  const purpose = `${name}:${signedPurpose(message)}`
+  perfCount(name); perfCount(purpose)
+  if (op !== 'memo') { const ms = perfNow() - start; perfCount(`${name}.ms`, ms); perfCount(`${purpose}.ms`, ms) }
 }
 /**
  * Expanded secret keys of the seeds this process signs with, held as long as the seed object is
@@ -152,16 +185,20 @@ function expandedSecretKey(seed: Uint8Array): Uint8Array {
   const held = expandedKeys.get(seed)
   if (held !== undefined && held.seedDigest === seedDigest) return held.secretKey
   held?.secretKey.fill(0)
+  perfCount('mldsa65.keygen')
   const { secretKey } = ml_dsa65.keygen(seed)
   expandedKeys.set(seed, { seedDigest, secretKey })
   return secretKey
 }
 export function signMLDSA65Sync(seed: Uint8Array, message: Uint8Array): Uint8Array {
   protocolInvariant(seed.length === MLDSA65_SEED_BYTES, 'INVALID_KEY', 'ML-DSA-65 private seed must contain 32 bytes')
-  return Uint8Array.from(ml_dsa65.sign(message, expandedSecretKey(seed), { context: signingContext }))
+  const start = perfNow()
+  try { return Uint8Array.from(ml_dsa65.sign(message, expandedSecretKey(seed), { context: signingContext })) }
+  finally { countMLDSA65('sign', message, start) }
 }
 export function mldsa65PublicKeyFromSeedSync(seed: Uint8Array): Uint8Array {
   protocolInvariant(seed.length === MLDSA65_SEED_BYTES, 'INVALID_KEY', 'ML-DSA-65 private seed must contain 32 bytes')
+  perfCount('mldsa65.keygen')
   const { secretKey, publicKey } = ml_dsa65.keygen(seed)
   secretKey.fill(0)
   return Uint8Array.from(publicKey)
@@ -223,15 +260,16 @@ export function verifyMLDSA65Sync(publicKey: Uint8Array, message: Uint8Array, si
   const known = verifyMemo.get(key)
   if (known !== undefined) {
     verifyMemo.delete(key); verifyMemo.set(key, known)
-    perfCount('mldsa65.memo')
+    countMLDSA65('memo', message, 0)
     if (known) receipts?.push(key)
     return known
   }
   let ok = false
+  const start = perfNow()
   // noble's verify with the per-key work cached (mldsa65-verify.ts): the same answers, faster
   try { ok = verifyMLDSA65Cached(signature, message, publicKey, signingContext) }
   catch { /* Invalid encodings fail closed on every runtime. */ }
-  perfCount('mldsa65.verify')
+  countMLDSA65('verify', message, start)
   if (ok) receipts?.push(key)
   verifyMemo.set(key, ok)
   if (verifyMemo.size > VERIFY_MEMO_ENTRIES) verifyMemo.delete(verifyMemo.keys().next().value!)
