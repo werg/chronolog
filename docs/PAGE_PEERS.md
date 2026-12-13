@@ -85,40 +85,40 @@ The signature is ML-DSA-65 over the array without its last element. A frame is a
 
 **Rendezvous** (`log-rtc.ts`). Inside an addressed `rtc` frame: `{ v: 2, from, to, nonce, peerNonce, seq, body }`. A hello exchange fixes both sides' fresh nonces. Every later message names both nonces and a sequence, so the SDP, and the DTLS fingerprints it carries, comes from the named member and from this attempt. A first hello from the peer that is newer than everything the current attempt took from it ends that attempt (`LOG_RTC_PEER_RESTARTED`), so two members whose attempts drifted apart meet in the next one.
 
-**Fact protocol** (`log-peer-facts.ts`, `PEER_FACT_PROTOCOL_VERSION = 1`). Each message is `encodeLogWire` JSON `{ v: 1, t, ... }` of at most 1 MiB, validated field by field on receipt:
+**Fact protocol** (`log-peer-facts.ts`, `PEER_FACT_PROTOCOL_VERSION = 2`). Each message is `encodeLogWire` JSON `{ v: 2, t, ... }` of at most 1 MiB, validated field by field on receipt:
 
 | `t` | Fields | Meaning |
 | --- | --- | --- |
-| `neg` | `d`, `s: 'r' \| 'u'`, `m`, `round` | A Negentropy round over the domain's receipted (`r`) or unreceipted (`u`) facts. `m: null` ends it. At most 64 rounds |
-| `want` | `d`, `s`, `ids` | Fact ids to send (at most 4096) |
-| `entries` | `d`, `entries` | Receipted entries (`StoredLogEntry`, at most 256 or 512 KiB per message) |
-| `facts` | `d`, `facts` | Unreceipted signed public facts |
-| `envelopes` | `d`, `envelopes` | Unreceipted encrypted envelopes of a private domain |
+| `neg` | `d`, `s: 'f' \| 'a'`, `m`, `round` | A Negentropy round over the domain's facts (`f`) or anchor statements (`a`). `m: null` ends it. At most 64 rounds |
+| `want` | `d`, `s`, `ids` | Fact ids or statement hashes to send (at most 4096) |
+| `facts` | `d`, `facts` | Signed public facts (at most 256 or 512 KiB per message) |
+| `envelopes` | `d`, `envelopes` | Encrypted envelopes of a private domain |
+| `anchors` | `d`, `statements` | Signed anchor statements ([order and finality](FINALITY.md)) |
 | `presence` | `frames` | Signed presence frames, on link open |
 
-When a link opens, the lower key starts a reconciliation of every domain both ends read: one over receipted facts (items `(receivedAtMs, fact id)`) and one over unreceipted facts (`(authorTime, fact id)`; time 0 under hardened metadata). Negentropy is used rather than a cursor because what a device holds is not a prefix of the log: facts arrive by live push, from several links and from checkpoint starts, so "everything after position n" names nothing. Negentropy finds the symmetric difference in a few rounds whatever the holes.
+When a link opens, the lower key starts two reconciliations of every domain both ends read, the authority domain included: one over facts (items `(authorTime, fact id)`; time 0 under hardened metadata) and one over anchor statements (`(atMs, statement hash)`). Negentropy is used rather than a cursor because what a device holds is not a prefix of the log: facts arrive by live push, from several links and from checkpoint starts, so "everything after position n" names nothing. Negentropy finds the symmetric difference in a few rounds whatever the holes.
 
-Then each new fact is pushed as it appears, in parallel with the service: this device's own write when authored (unreceipted), and again with its receipt once the service returned it; every fact a peer gave this device, to every other link, once (deduplicated by fact id per link). A link never sends a fact to a peer that is known to hold it.
+Then each new fact and statement is pushed as it appears, in parallel with the service: this device's own writes and statements when made, and every fact or statement a peer gave this device, to every other link, once (deduplicated per link). A link never sends an item to a peer that is known to hold it.
 
 ## Trust
 
 | From | Trusted with | Checked by the receiver |
 | --- | --- | --- |
-| A linked peer | Nothing | Each receipted entry with `validReceiptedEntry` against the notary key pinned in the genesis. Each unreceipted public fact by its author's signature, label, target and write policy. Each envelope by its outer signature and, after decryption with the group key, the inner fact. Anything invalid closes the link |
+| A linked peer | Nothing | Each public fact by its author's signature, label, target and write policy. Each anchor statement by its signature, chain link and whether the domain's settlement policy names its signer. Each envelope by its outer signature and, after decryption with the group key, the inner fact. Anything invalid closes the link |
 | The service relay | Delivery only | Every signal frame's signature, log id, recipient digest, expiry and skew, and the sender's right to signal. The rendezvous binds both nonces and the sequence inside signed frames |
-| The service notary | Receipts and watermarks, as before | Receipt signatures, through `validReceiptedEntry` |
+| The service as storage | Nothing; at most availability | Everything it returns is checked like a peer's. Its cursors are opaque positions in its own storage. If the log's policy names the service's key, its anchor statements count as one signer's |
 | A signal's author | Its own frames | The signature binds the author, session, sequence and time |
 
 **Private domains.** A private domain's facts travel as ciphertext envelopes. They are sent only to a peer the log lets read that key group (`holdsGroup`: a reader admitted by the group policy), and only by a device that reads the group itself. A device without the group neither sends nor accepts the domain.
 
-**Finality.** A fact received from a peer is folded provisionally, as a write is before it settles. Settlement order and finality still come from the service: a domain settles through the service's watermark (`throughMs`), and a peer cannot advance it. A notary-signed watermark or frontier, which would let a member pass on finality as well, is a follow-up: it needs a signed `(domain, throughMs, count or root)` statement from the notary, and a bare watermark is not enough to show that a member holds every fact below it.
+**Finality.** A fact received from a peer is folded provisionally, as a write is before it is final. Finality comes from the anchor statements of the domain's settlement signers ([order and finality](FINALITY.md)), and statements travel over links like facts. A member that holds the facts and statements finalizes the same cut as every other member, whether it got them from peers or from the service; nobody can advance it without the signers.
 
-## What still needs the service
+## What the service still does
 
-- Notarizing facts: timestamp receipts and the domain watermarks that settle them.
 - The rendezvous: `rtc` frames go through the relay until two members are linked.
 - Relaying signals and presence to members no link reaches.
-- Admission, lockboxes and keys, checkpoints and content storage, as before.
+- Storage: facts, statements, lockboxes and keys, checkpoints and content, for members that are offline at the same time.
+- Signing anchor statements, only when the log's settlement policy names its key.
 - Anything a member could not get from its links. Its periodic or pushed sync still pulls from the service.
 
 ## What a page calls
@@ -146,7 +146,7 @@ The ICE configuration is the page's input. Chronolog does not choose STUN or TUR
 | File | What it covers |
 | --- | --- |
 | [log-peer-mesh.test.ts](../packages/peer-session/src/log-peer-mesh.test.ts) | Five members get facts over links while the service pull is paused, then agree with the service and after reopening; a Worker member; a member no link reaches gets facts from the service; a private domain never reaches a non-reader; redial after a dropped link with a stable operation id; a removed member's link closes at once |
-| [log-peer-facts.test.ts](../packages/peer-session/src/log-peer-facts.test.ts) | A forged receipted entry and an unsigned fact from a peer are rejected; a private domain is sent only to a peer that may read it |
+| [log-peer-facts.test.ts](../packages/peer-session/src/log-peer-facts.test.ts) | A forged fact and a forged anchor statement from a peer are rejected; a private domain is sent only to a peer that may read it |
 | [log-signals.test.ts](../packages/peer-session/src/log-signals.test.ts) | Relay-forged and altered frames are rejected; group frames reach only group members, over links and over the relay; presence join, expiry and leave |
 | [log-peer-mesh-scale.test.ts](../packages/verify/src/log-peer-mesh-scale.test.ts) | Twelve members, at most eight links each, and a fact crossing the ring in several hops |
 | [log-rtc-signaling.property.test.ts](../packages/verify/src/log-rtc-signaling.property.test.ts) | The rendezvous over a relay that drops, duplicates, delays, rewrites, impersonates and replays signed frames |
