@@ -78,5 +78,13 @@
     "replace": "    if (false) {",
     "suite": "packages/peer-session/src/log-restore.test.ts",
     "test": "a signing device that lost its store signs nothing before it read its statements back"
+  },
+  {
+    "id": "finality-family-admission-authored-now",
+    "source": "packages/peer-session/src/log-session-foreign.ts",
+    "find": "[{ relation: 'admit', principalHex, role }], { authorTimeMs: Math.max(0, t - 1) })",
+    "replace": "[{ relation: 'admit', principalHex, role }], {})",
+    "suite": "packages/peer-session/src/family-imports.test.ts",
+    "test": "a copy keeping its parent's writers admits each refused author where its facts are authored"
   }
 ]

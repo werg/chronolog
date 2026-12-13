@@ -2681,9 +2681,11 @@ export class LogApplicationSession {
   /**
    * Admit another family log's command facts with their original signatures (following a parent,
    * merging from a copy): each under this log's own rules, so an author it does not let write is
-   * refused. Facts are grouped by the domain of their topic here.
+   * refused. Facts are grouped by the domain of their topic here. `admitAuthors` (an admin's
+   * choice, a copy keeping its parent's writers) admits each refused author as that role from
+   * just before its earliest refused fact, then submits those facts again (`LogSession.importFamilyFacts`).
    */
-  async importFamilyFacts(facts: readonly SignedFact[]): Promise<readonly { readonly factId: string; readonly ok: boolean; readonly known?: boolean; readonly code?: string; readonly reason?: string }[]> {
+  async importFamilyFacts(facts: readonly SignedFact[], options?: { readonly admitAuthors?: AuthorityRole }): Promise<readonly { readonly factId: string; readonly ok: boolean; readonly known?: boolean; readonly code?: string; readonly reason?: string }[]> {
     if (this.#closed) throw new Error('SESSION_CLOSED')
     const byDomain = new Map<string, { index: number; fact: SignedFact }[]>()
     const results = Array.from<unknown, { factId: string; ok: boolean; known?: boolean; code?: string; reason?: string }>(facts, () => ({ factId: '', ok: false }))
@@ -2696,7 +2698,7 @@ export class LogApplicationSession {
       byDomain.set(domain, list)
     })
     for (const [domain, list] of byDomain) {
-      const out = await this.session.importFamilyFacts(domain, list.map(l => l.fact))
+      const out = await this.session.importFamilyFacts(domain, list.map(l => l.fact), options)
       out.forEach((res, i) => { results[list[i]!.index] = { ...res } })
     }
     await this.sync()

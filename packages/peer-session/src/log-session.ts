@@ -622,8 +622,17 @@ export class LogSession {
   importFamilyFacts(
     domain: string,
     facts: readonly SignedFact[],
+    options?: {
+      /**
+       * Admit, as this role, each author this log refuses as unauthorized (a copy following its
+       * parent's writers; needs `admit`): the admission is authored just before that author's
+       * earliest refused fact, so it holds where the facts are folded (authored order), then the
+       * facts are submitted again. Behind a closed window the admission is refused as late.
+       */
+      readonly admitAuthors?: AuthorityRole
+    },
   ): Promise<readonly ({ readonly factId: string; readonly ok: true; readonly known: boolean } | { readonly factId: string; readonly ok: false; readonly code: string; readonly reason: string })[]> {
-    return importFamilyFacts(this.#foreignAccess, domain, facts)
+    return importFamilyFacts(this.#foreignAccess, domain, facts, options)
   }
 
   #describeSettled(domain: string, history: readonly SettledCommandRecord[], i: number): SettledCommand {
@@ -1399,8 +1408,12 @@ export class LogSession {
   }
 
   /** Settle authority assertions signed by this session's identity, then fold them in. */
-  async submitAuthority(assertions: readonly AuthorityAssertion[], options?: { readonly lockboxes?: readonly GroupLockbox[] }): Promise<AuthorityFactResult> {
-    const fact = createAuthorityFact({ logId: this.logId, author: this.identity, authorTimeMs: this.#authorNow(AUTHORITY_DOMAIN), assertions })
+  async submitAuthority(assertions: readonly AuthorityAssertion[], options?: {
+    readonly lockboxes?: readonly GroupLockbox[]
+    /** Author it at this time instead of now (an admission that must hold from a time on); behind a closed window it is refused as late. */
+    readonly authorTimeMs?: number
+  }): Promise<AuthorityFactResult> {
+    const fact = createAuthorityFact({ logId: this.logId, author: this.identity, authorTimeMs: options?.authorTimeMs ?? this.#authorNow(AUTHORITY_DOMAIN), assertions })
     if (!this.host) {
       if (options?.lockboxes !== undefined && options.lockboxes.length > 0) throw new Error('SESSION_NO_HOST: lockboxes are stored on a service')
       return this.#authorAuthorityLocally(fact)
