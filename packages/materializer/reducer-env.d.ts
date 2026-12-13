@@ -573,6 +573,10 @@ declare module 'chronolog/proc-tree' {
   import type { BuiltReducer } from 'chronolog/reducer'
   export const PROC_TREE_FORMAT: string
   export const PROC_SPEC_FORMAT: string
+  /** `chronolog-http-response/v2`: the owner's recorded decision and response for an HTTP wait. */
+  export const HTTP_RECEIPT_FORMAT: string
+  /** The lower-cased `https://host[:port]` prefix of a request URL, or null. */
+  export function httpRequestOrigin(url: unknown): string | null
   export const procTreeComponent: BuiltReducer
   export default procTreeComponent
 }

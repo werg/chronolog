@@ -120,7 +120,7 @@ The strict commands reject incomplete Vitest reports. Keep the [verification bas
 
 ### Implementation and proof mutations
 
-`pnpm test:mutations` runs 66 deliberate defects in addition to the TLA+ and symbolic controls. It runs each original suite or Lean file first. A **killed** mutant means the named test detected the defect. A **survivor** means the tests passed despite the edit. An **invalid** result means the run did not demonstrate the intended failure. Survivors and invalid results both fail CI. These counts describe the selected defects only.
+`pnpm test:mutations` runs 67 deliberate defects in addition to the TLA+ and symbolic controls. It runs each original suite or Lean file first. A **killed** mutant means the named test detected the defect. A **survivor** means the tests passed despite the edit. An **invalid** result means the run did not demonstrate the intended failure. Survivors and invalid results both fail CI. These counts describe the selected defects only.
 
 | Group | Edits | Behavior the tests must catch |
 | --- | ---: | --- |
@@ -132,7 +132,7 @@ The strict commands reject incomplete Vitest reports. Keep the [verification bas
 | [wasm](../tools/mutations/wasm.json) | 8 | Duplicate WASI child reaping, exception landing depth, `inflate_raw` bounds/backend, ignored user-read changes, and undeclared or unmetered `topic_write` |
 | [guests](../tools/mutations/guests.json) | 14 | Guest budget accounting, admission to native commands, decider policy/bans, and stale warm claim reuse |
 | [peers](../tools/mutations/peers.json) | 5 | Unchecked peer receipts, a private domain sent to a non-reader, ignored signal signatures, group frames sent to non-members and links kept to removed members |
-| [ecosystem](../tools/mutations/ecosystem.json) | 12 | VFS path/size bypasses, unchecked process paths, missing or unbounded historical snapshots, replenished fork fuel, parent CAS pollution and lost simulate-to-submit identity |
+| [ecosystem](../tools/mutations/ecosystem.json) | 13 | VFS path/size bypasses, unchecked process paths, HTTP observations from non-owners, missing or unbounded historical snapshots, replenished fork fuel, parent CAS pollution and lost simulate-to-submit identity |
 
 For a focused run, use `pnpm test:mutations --group recovery`. The selected group can pass but its JSON has `complete: false`. Only the `proofs` group needs the pinned native Lean compiler. The `lean` group exercises the host certificate verifier and the bundled WASI checker.
 

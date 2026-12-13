@@ -1,4 +1,4 @@
-import { canonicalJson, sha256, verifyMLDSA65 } from 'chronolog:crypto';
+import { canonicalJson, sha256 } from 'chronolog:crypto';
 import { derive } from 'chronolog:derive';
 import { componentProgram } from 'chronolog/reducer';
 
@@ -216,23 +216,54 @@ function matchesFence(proc, fence) {
     proc.consumedSteps[fence.consumedStepId] !== true;
 }
 
+// Only the process owner releases its HTTP request: their own tab asks them,
+// fetches, and records the decision and the observation in one receipt. The
+// receipt is signed by the fact that delivers it and names that device as its
+// `signer`. Administrators get no special standing here, so no device runs
+// requests on behalf of other members.
+export const HTTP_RECEIPT_FORMAT = 'chronolog-http-response/v2';
+const HTTP_RECEIPT_KEYS = ['format', 'id', 'requestDigest', 'origin', 'approval', 'via', 'fetchedAtMs', 'signer', 'logId',
+  'status', 'sha256', 'headers', 'base64', 'bodyRef', 'content', 'error'];
+// A refusal is the owner's `denied` or the gateway's `invalid` (a request it
+// would not show); fetch errors follow an approval.
+const HTTP_REFUSALS = ['denied', 'invalid'];
+const HTTP_FETCH_ERRORS = ['blocked', 'network', 'timeout', 'redirect', 'too_large', 'rate_limited', 'uncertain'];
+
+/** The lower-cased scheme and authority of an `https:` request URL, as the gateway shows it in its prompt. */
+export function httpRequestOrigin(url) {
+  const m = typeof url === 'string' ? /^https:\/\/([^/?#\\]+)/u.exec(url) : null;
+  return m ? 'https://' + m[1].toLowerCase() : null;
+}
+
 function receiptData(input, request, tx, ctx) {
   try {
     const receipt = typeof input.data === 'string' ? JSON.parse(input.data) : input.data;
-    if (receipt?.format !== 'chronolog-http-response/v1' || receipt.id !== input.requestId ||
+    if (!receipt || typeof receipt !== 'object' || Array.isArray(receipt) ||
+        Object.keys(receipt).some(k => !HTTP_RECEIPT_KEYS.includes(k)) ||
+        receipt.format !== HTTP_RECEIPT_FORMAT || receipt.id !== input.requestId ||
         receipt.signer !== tx.author || receipt.logId !== ctx.logId || typeof ctx.logId !== 'string' ||
-        receipt.requestDigest !== sha256('chronolog/effects/v1/payload:' + canonicalJson(request)) ||
-        !Number.isSafeInteger(receipt.status) || receipt.status < 100 || receipt.status > 599 ||
-        !Number.isSafeInteger(receipt.fetchedAtMs) || receipt.fetchedAtMs < 0 ||
-        !/^[a-f0-9]{64}$/u.test(receipt.sha256) || !/^[a-f0-9]{64}$/u.test(receipt.effectId) ||
-        typeof receipt.signature !== 'string') return null;
-    if (receipt.bodyRef !== undefined) {
-      if (receipt.base64 !== undefined || !/^cas:sha256-[0-9a-f]{64}$/u.test(receipt.bodyRef) ||
-          receipt.bodyRef !== 'cas:sha256-' + (receipt.content?.hash ?? receipt.content?.id)) return null;
-    } else if (typeof receipt.base64 !== 'string' || receipt.base64.length > 5464 || receipt.content !== undefined) return null;
-    const data = canonicalJson(receipt, { maxBytes: 16384, maxNodes: 65536, maxDepth: 32 });
-    const { signature, ...signed } = receipt;
-    return verifyMLDSA65(tx.author, 'chronolog/http/witness/v1:' + canonicalJson(signed), signature) ? data : null;
+        receipt.requestDigest !== sha256('chronolog/http/request/v2:' + canonicalJson(request)) ||
+        receipt.origin === null || receipt.origin !== httpRequestOrigin(request.url) ||
+        !Number.isSafeInteger(receipt.fetchedAtMs) || receipt.fetchedAtMs < 0) return null;
+    const observed = ['status', 'sha256', 'headers', 'base64', 'bodyRef', 'content'].filter(k => receipt[k] !== undefined);
+    if (receipt.approval === 'denied') {
+      if (!HTTP_REFUSALS.includes(receipt.error) || receipt.via !== undefined || observed.length > 0) return null;
+    } else if (receipt.approval === 'once' || receipt.approval === 'origin') {
+      if (receipt.via !== 'direct' && receipt.via !== 'tendriller-relay') return null;
+      if (receipt.error !== undefined) {
+        if (!HTTP_FETCH_ERRORS.includes(receipt.error) || observed.length > 0) return null;
+      } else {
+        if (!Number.isSafeInteger(receipt.status) || receipt.status < 100 || receipt.status > 599 ||
+            !/^[a-f0-9]{64}$/u.test(receipt.sha256) ||
+            (receipt.headers !== undefined && (!receipt.headers || typeof receipt.headers !== 'object' || Array.isArray(receipt.headers) ||
+              Object.values(receipt.headers).some(v => typeof v !== 'string')))) return null;
+        if (receipt.bodyRef !== undefined) {
+          if (receipt.base64 !== undefined || !/^cas:sha256-[0-9a-f]{64}$/u.test(receipt.bodyRef) ||
+              receipt.bodyRef !== 'cas:sha256-' + (receipt.content?.hash ?? receipt.content?.id)) return null;
+        } else if (typeof receipt.base64 !== 'string' || receipt.base64.length > 5464 || receipt.content !== undefined) return null;
+      }
+    } else return null;
+    return canonicalJson(receipt, { maxBytes: 16384, maxNodes: 65536, maxDepth: 32 });
   } catch { return null; }
 }
 
@@ -525,15 +556,16 @@ export const procTreeComponent = {
     }
 
     if (action === 'deliver') {
-      if (!checkPermission(existing.permissions.deliver, existing, tx, ctx)) {
-        return { ok: false, code: 'proc:deliver_denied' };
+      const kind = input.kind === 'http' ? 'http' : input.kind === 'message' ? 'message' : 'stdin';
+      // The deliver rule governs stdin and messages. An HTTP observation comes
+      // only from the account that owns the process, whatever its role.
+      if (kind === 'http' ? principalOf(tx) !== existing.owner : !checkPermission(existing.permissions.deliver, existing, tx, ctx)) {
+        return { ok: false, code: kind === 'http' ? 'proc:http_owner_required' : 'proc:deliver_denied' };
       }
       if (existing.status === 'exited' || existing.status === 'killed') {
         return { ok: false, code: 'proc:terminated' };
       }
-      const kind = input.kind === 'http' ? 'http' : input.kind === 'message' ? 'message' : 'stdin';
       if (kind === 'http') {
-        if (!ctx.can('administrator', tx.author)) return { ok: false, code: 'proc:gateway_required' };
         if (!matchesFence(existing, input.fence) || !existing.httpRequest ||
             input.requestId !== existing.httpRequest.id || input.step !== true) {
           return { ok: false, code: 'proc:continuation_fenced' };

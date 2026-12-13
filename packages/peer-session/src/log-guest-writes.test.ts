@@ -476,5 +476,8 @@ it('runs admitted guests on native VFS, SQL, and proc-tree commands without gran
   expect(await (await write(guest, 'db', 'exec', { sql: "INSERT INTO entries VALUES ('guest')" })).finalized()).toMatchObject({ outcome: 'accepted' })
   expect(await (await write(guest, 'proc', 'spawn', { pid: 'guest', runFirstQuantum: false })).finalized()).toMatchObject({ outcome: 'accepted' })
   expect(await (await write(guest, 'db', 'exec', { mode: 'admin', sql: 'DROP TABLE entries' })).finalized()).toMatchObject({ outcome: 'rejected', rejectionCode: 'admin_required' })
-  expect(await (await write(guest, 'proc', 'deliver', { pid: 'guest', kind: 'http' })).finalized()).toMatchObject({ outcome: 'rejected', rejectionCode: 'proc:gateway_required' })
+  // A guest may complete only its own process's HTTP wait; this one has none, so the fence refuses it.
+  expect(await (await write(admin, 'proc', 'spawn', { pid: 'admin', runFirstQuantum: false })).finalized()).toMatchObject({ outcome: 'accepted' })
+  expect(await (await write(guest, 'proc', 'deliver', { pid: 'admin', kind: 'http' })).finalized()).toMatchObject({ outcome: 'rejected', rejectionCode: 'proc:http_owner_required' })
+  expect(await (await write(guest, 'proc', 'deliver', { pid: 'guest', kind: 'http' })).finalized()).toMatchObject({ outcome: 'rejected', rejectionCode: 'proc:continuation_fenced' })
 })

@@ -94,5 +94,13 @@
     "replace": "const fuelUsed = actual;",
     "suite": "packages/materializer/src/proc-tree-history.test.ts",
     "test": "cannot replenish a narrowed fuelBudget by resuming an old process checkpoint"
+  },
+  {
+    "id": "ecosystem-proc-http-any-deliverer",
+    "source": "packages/materializer/src/std-programs.generated.ts",
+    "find": "if (kind === 'http' ? principalOf(tx) !== existing.owner : ",
+    "replace": "if (kind === 'http' ? !ctx.can('writer', tx.author) : ",
+    "suite": "packages/verify/src/proc-tree-http.test.ts",
+    "test": "accepts an HTTP observation only from a device of the owning account, never from an administrator"
   }
 ]

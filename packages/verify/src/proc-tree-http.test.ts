@@ -5,8 +5,8 @@ import {
   clearPureWasiProcV3Memo, putWasiProcV3Descriptor, putWasmContinuationProgram,
   seedStandardModules, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE,
 } from '@chronolog/materializer'
-import { createLog, createLogIdentity, LogApplicationSession, LogService } from '@chronolog/peer-session'
-import { canonicalJson, signMLDSA65Sync, type JsonValue } from '@chronolog/protocol'
+import { admitPrincipal, createLog, createLogIdentity, LogApplicationSession, LogService } from '@chronolog/peer-session'
+import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import { MemoryBytesStore } from '@chronolog/records'
 import { compileWasmContinuationPrototype } from '../../../tools/prototypes/compile-wasm-continuation.js'
 
@@ -62,17 +62,48 @@ async function fixture(context: TestContext, wat: string, limits: Record<string,
     await app.sync()
     return op.finalized()
   }
-  function witness(payload: JsonValue) {
-    const signed = {
-      format: 'chronolog-http-response/v1', id: request.id, status: 200, base64: 'b2s=', fetchedAtMs: 10,
-      effectId: 'a'.repeat(64), sha256: bytesToHex(sha256Sync(utf8('ok'))),
-      logId: genesis.logId, signer: identity.publicKeyHex,
-      requestDigest: bytesToHex(sha256Sync(utf8('chronolog/effects/v1/payload:' + canonicalJson(payload)))),
-    }
-    const signature = signMLDSA65Sync(identity.signingSeed, utf8('chronolog/http/witness/v1:' + canonicalJson(signed)))
-    return { ...signed, signature: bytesToHex(signature) }
+  type Signer = { readonly publicKeyHex: string }
+  /** The delivering fact signs the receipt, which names that device as `signer`. */
+  const sign = (fields: Record<string, JsonValue>, signer: Signer = identity) =>
+    ({ format: 'chronolog-http-response/v2', logId: genesis.logId, signer: signer.publicKeyHex, ...fields })
+  const requestDigest = (payload: JsonValue) =>
+    bytesToHex(sha256Sync(utf8('chronolog/http/request/v2:' + canonicalJson(payload))))
+  function witness(payload: JsonValue, signer: Signer = identity, extra: Record<string, JsonValue> = {}) {
+    return sign({
+      id: request.id, requestDigest: requestDigest(payload), origin: 'https://example.org', approval: 'origin', via: 'direct',
+      status: 200, base64: 'b2s=', fetchedAtMs: 10, sha256: bytesToHex(sha256Sync(utf8('ok'))), ...extra,
+    }, signer)
   }
-  return { app, get, send, witness }
+  function denial(payload: JsonValue, signer: Signer = identity) {
+    return sign({ id: request.id, requestDigest: requestDigest(payload), origin: 'https://example.org', approval: 'denied', error: 'denied', fetchedAtMs: 10 }, signer)
+  }
+  /** Admit another device as a writer and open its replica of the same log. */
+  async function member(accountId: string, who = createLogIdentity({ accountId })) {
+    await admitPrincipal(host, genesis.logId, { admitter: identity, principalHex: who.publicKeyHex, role: 'writer', accountId })
+    const replica = await LogApplicationSession.open({
+      genesis, identity: who, host, store: new MemoryBytesStore(), syncIntervalMs: 0,
+      derive: { policy: { mode: 'execute' }, attest: true },
+    })
+    context.onTestFinished(() => replica.close())
+    await replica.sync()
+    async function submit(command: string, args: Record<string, JsonValue> = {}) {
+      const op = await replica.submit({ updates: [{ topic: 'procs', input: { command, arguments: { pid: 'a', ...args } } }] })
+      await replica.sync()
+      return op.finalized()
+    }
+    return { who, replica, submit }
+  }
+  async function reopen(mode: 'execute' | 'trust') {
+    const replica = await LogApplicationSession.open({
+      genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0,
+      derive: { policy: mode === 'execute' ? { mode } : { mode, trustedSigners: '*', threshold: 1 }, attest: false },
+    })
+    context.onTestFinished(() => replica.close())
+    await replica.sync()
+    expect(replica.session.interruptedFolds.size).toBe(0)
+    return replica
+  }
+  return { app, get, send, witness, denial, sign, requestDigest, member, reopen }
 }
 
 const request = { format: 'chronolog-http/v2', id: 'weather', url: 'https://example.org/', method: 'GET' }
@@ -108,8 +139,8 @@ describe('settled proc-tree observations', () => {
     const deliver = { kind: 'http', requestId: request.id, data: receipt, step: true, fence: fence(waiting) }
     for (const payload of [
       { ...deliver, pid: 'b' }, { ...deliver, step: false }, { ...deliver, requestId: 'stale' },
-      { ...deliver, data: { ...receipt, id: 'other' } }, { ...deliver, data: { ...receipt, body: 'ab'.repeat(8192) } },
-      { ...deliver, data: { ...receipt, status: 404 } }, { ...deliver, data: witness({ ...request, method: 'POST' }) },
+      { ...deliver, data: { ...receipt, id: 'other' } }, { ...deliver, data: { ...receipt, base64: 'ab'.repeat(8192) } },
+      { ...deliver, data: witness({ ...request, method: 'POST' }) },
       { ...deliver, fence: {} }, { kind: 'message', data: 'other', step: true },
     ]) expect(await send('deliver', payload)).toMatchObject({ outcome: 'rejected' })
     expect(await send('step')).toMatchObject({ outcome: 'rejected' })
@@ -129,6 +160,78 @@ describe('settled proc-tree observations', () => {
     expect(await get('b')).toMatchObject({ status: 'waiting', waitReason: 'http:weather', tty: { cols: 90, rows: 40 } })
     expect(await send('deliver', { ...deliver, pid: 'b', fence: fence(clone) })).toMatchObject({ outcome: 'accepted' })
     expect((await get('b')).stdout).toBe(done.stdout)
+  })
+
+  it('accepts an HTTP observation only from a device of the owning account, never from an administrator', async context => {
+    const { app, get, send, witness, member, reopen } = await fixture(context, httpGuest(JSON.stringify(request)))
+    const owner = await member('owner')
+    const laptop = await member('owner', createLogIdentity({ accountId: 'owner' }))
+    const stranger = await member('stranger')
+    expect(await owner.submit('spawn')).toMatchObject({ outcome: 'accepted' })
+    await app.sync()
+    const waiting = await get()
+    expect(waiting).toMatchObject({ status: 'waiting', owner: 'owner', waitReason: 'http:weather' })
+    const deliver = (receipt: JsonValue) => ({ kind: 'http', requestId: request.id, data: receipt, step: true, fence: fence(waiting) })
+    // The page administrator and another member each sign a valid receipt for themselves.
+    expect(await stranger.submit('deliver', deliver(witness(request, stranger.who)))).toMatchObject({
+      outcome: 'rejected', rejectionCode: 'proc:http_owner_required' })
+    expect(await send('deliver', deliver(witness(request)))).toMatchObject({ outcome: 'rejected', rejectionCode: 'proc:http_owner_required' })
+    // The owner's other device cannot relay a receipt that its first device signed.
+    expect(await laptop.submit('deliver', deliver(witness(request, owner.who)))).toMatchObject({
+      outcome: 'rejected', rejectionCode: 'proc:invalid_receipt' })
+    await app.sync()
+    expect(await get()).toEqual(waiting)
+    const receipt = witness(request, laptop.who, { via: 'tendriller-relay', approval: 'once' })
+    expect(await laptop.submit('deliver', deliver(receipt))).toMatchObject({ outcome: 'accepted' })
+    await app.sync()
+    const done = await get()
+    expect(done).toMatchObject({ status: 'exited', httpRequest: null })
+    expect(JSON.parse(done.stdout)).toEqual(receipt)
+    // Executing and trusting replicas that start from nothing replay the same observation.
+    for (const mode of ['execute', 'trust'] as const) {
+      const cold = await reopen(mode)
+      expect(await cold.query('procs', { query: 'get', arguments: { pid: 'a' } })).toEqual(done)
+    }
+  })
+
+  it('completes a refused or failed request with a signed error receipt and rejects inconsistent ones', async context => {
+    const { app, get, send, witness, denial, sign, requestDigest, reopen } = await fixture(context, httpGuest(JSON.stringify(request)))
+    expect(await send('spawn')).toMatchObject({ outcome: 'accepted' })
+    expect(await send('fork', { childPid: 'b' })).toMatchObject({ outcome: 'accepted' })
+    const waiting = await get()
+    const deliver = (receipt: JsonValue, row = waiting, pid = 'a') =>
+      ({ pid, kind: 'http', requestId: request.id, data: receipt, step: true, fence: fence(row) })
+    const base = { id: request.id, requestDigest: requestDigest(request), origin: 'https://example.org', fetchedAtMs: 10 }
+    for (const data of [
+      sign({ ...base, approval: 'denied', error: 'denied', status: 200 }),
+      sign({ ...base, approval: 'denied', error: 'denied', via: 'direct' }),
+      sign({ ...base, approval: 'once', error: 'denied' }),
+      sign({ ...base, approval: 'once', via: 'direct', error: 'invalid' }),
+      sign({ ...base, approval: 'denied', error: 'network' }),
+      sign({ ...base, approval: 'once', via: 'direct', error: 'teapot' }),
+      sign({ ...base, approval: 'once', via: 'carrier-pigeon', error: 'network' }),
+      sign({ ...base, approval: 'always', via: 'direct', error: 'network' }),
+      sign({ ...base, approval: 'once', via: 'direct', error: 'network', status: 502 }),
+      sign({ ...base, origin: 'https://example.org.evil', approval: 'denied', error: 'denied' }),
+      sign({ ...base, approval: 'denied', error: 'denied', note: 'extra' }),
+      witness(request, undefined, { origin: 'https://EXAMPLE.org' }),
+      witness(request, undefined, { headers: { 'content-type': 7 } }),
+      { ...denial(request), signature: 'ab'.repeat(32) },
+      { ...witness(request), signer: createLogIdentity().publicKeyHex },
+      { ...witness(request), format: 'chronolog-http-response/v1' },
+    ]) expect(await send('deliver', deliver(data))).toMatchObject({ outcome: 'rejected', rejectionCode: 'proc:invalid_receipt' })
+    expect(await get()).toEqual({ ...waiting })
+    const refused = denial(request)
+    expect(await send('deliver', deliver(refused))).toMatchObject({ outcome: 'accepted' })
+    const done = await get()
+    expect(done).toMatchObject({ status: 'exited', httpRequest: null })
+    expect(JSON.parse(done.stdout)).toEqual(refused)
+    const clone = await get('b')
+    const failed = sign({ ...base, approval: 'once', via: 'tendriller-relay', error: 'blocked' })
+    expect(await send('deliver', deliver(failed, clone, 'b'))).toMatchObject({ outcome: 'accepted' })
+    expect(JSON.parse((await get('b')).stdout)).toEqual(failed)
+    const cold = await reopen('execute')
+    expect(await cold.query('procs', { query: 'list', arguments: {} })).toEqual(await app.query('procs', { query: 'list', arguments: {} }))
   })
 
   it('rejects oversized requests in the guest without creating a wait', async context => {
