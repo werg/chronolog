@@ -102,5 +102,21 @@
     "replace": "",
     "suite": "packages/materializer/src/wasi-process-proof.test.ts",
     "test": "commits drive metadata, listings and delete lookups in the read set"
+  },
+  {
+    "id": "wasm-zk-verify-uncharged",
+    "source": "packages/materializer/src/wasi-proc-v3.ts",
+    "find": "      shared.fuel.charge(ZK_VERIFY_FUEL)\n",
+    "replace": "",
+    "suite": "packages/materializer/src/wasi-process-proof.test.ts",
+    "test": "verifies inside a process within the default fuel through chronolog_proc.zk_verify"
+  },
+  {
+    "id": "wasm-process-proof-adopt-unbound-executables",
+    "source": "packages/materializer/src/wasi-process-proof.ts",
+    "find": "    if (casRef(exec.wasmHash) !== e.module || stableJson({ ...(exec.toolEnv ?? {}) }) !== stableJson({ ...e.env })) throw new Error('WASI_PROCESS_EXECUTABLE_MISMATCH')",
+    "replace": "    if (casRef(exec.wasmHash) !== e.module) throw new Error('WASI_PROCESS_EXECUTABLE_MISMATCH')",
+    "suite": "packages/materializer/src/wasi-process-proof.test.ts",
+    "test": "runs instead when a proof does not bind or verify, and a claims-only replica waits"
   }
 ]

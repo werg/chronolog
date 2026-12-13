@@ -1,11 +1,17 @@
 import { readFileSync } from 'node:fs'
+import { HostFaultError } from './sandbox-errors.js'
+import { ZK_VERIFY_FUEL } from './wasi-process-verifier.js'
+import { executeWasiProcV3, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from './wasi-proc-v3.js'
+import { casRef, putBlobDag } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
-import { utf8 } from '@chronolog/canonical'
+import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
-import { type Case, runScenario, type Scenario } from './wasi-process-proof-fixture.js'
-import { WASI_PROCESS_REFERENCE_IMAGE_ID } from './wasi-process-proof-artifact.js'
+import { FoldInterruptedError } from '@chronolog/kernel'
+import { DerivationTable, type DerivationTableOptions } from './derivation-table.js'
+import { type Case, runScenario, type Scenario, scenarioStore, type ScenarioStore } from './wasi-process-proof-fixture.js'
+import { WASI_PROCESS_REFERENCE_IMAGE_ID, WASI_PROCESS_ZK_COMMAND_SHA256 } from './wasi-process-proof-artifact.js'
 import {
-  parseWasiProcessJournal, putWasiProcessProof, verifyWasiProcessProof, wasiProcessReadsDigest,
+  parseWasiProcessJournal, putWasiProcessProof, runWasiProcessForProof, verifyWasiProcessProof, wasiProcessProofBundle, wasiProcessReadsDigest,
   type WasiProcessProof,
 } from './wasi-process-proof.js'
 
@@ -117,4 +123,146 @@ describe('wasi-proc-v3 process proof statements', () => {
     const jet = { format: 'chronolog-wasi-jet-build/v2', modules: [run.statement.module], maxMemoryBytes: run.statement.maxMemoryBytes, translator: 'sha256:other', imageId: '22'.repeat(32) } as const
     await reject({ ...proof, proof: { ...proof.proof, engine: 'jet', image: jet.imageId, jet } }, { trustedJetImages: new Set([jet.imageId]) }, 'WASI_PROCESS_JET_MISMATCH')
   }, 60_000)
+})
+
+/** A certificate for a scenario's run, in the scenario's own store (receipt bytes supplied). */
+async function certify(st: ScenarioStore, receipt: Uint8Array): Promise<WasiProcessProof> {
+  const run = await runWasiProcessForProof({ cas: st.cas, descriptor: st.descriptor, inputs: st.inputs, context: st.context, partition: 'public', queryTopic: st.queryTopic })
+  return putWasiProcessProof(st.cas, {
+    engine: 'reference', image: WASI_PROCESS_REFERENCE_IMAGE_ID, receipt, journal: run.journal,
+    executables: run.invocation.executables, output: run.output, reads: run.observed,
+  })
+}
+
+function table(st: ScenarioStore, proofs: readonly WasiProcessProof[], options: Partial<DerivationTableOptions> = {}) {
+  const rejected: string[] = []
+  const t = new DerivationTable({
+    cas: st.cas, sandbox: { invoke: () => Promise.reject(new Error('no reducer sandbox')) }, allowed: new Set([st.fn]),
+    policy: { mode: 'execute' }, proofs: () => proofs, onProofRejected: (_drv, error) => { rejected.push((error as Error).message) },
+    ...options,
+  })
+  return { t, rejected }
+}
+
+describe('process proofs as derivation answers', () => {
+  it('runs instead when a proof does not bind or verify, and a claims-only replica waits', async () => {
+    const st = await scenarioStore(scenario('drive-cat'))
+    const request = { fn: st.fn, inputs: st.inputs, context: st.context }
+    const unverified = await certify(st, new Uint8Array([1, 0, 0, 0]))
+    const other = await certify(await scenarioStore(scenario('drive-ls-stat'), st.cas), new Uint8Array([1, 0, 0, 0]))
+    const forged = { ...unverified, executables: unverified.executables.map(e => ({ ...e, env: { INJECTED: '1' } })) }
+    const { t, rejected } = table(st, [other, forged, unverified])
+    await t.resolve(request)
+    expect(t.known(request)).toMatchObject({ basis: 'executed' })
+    // Another invocation, a program this CAS resolves differently, then the receipt check
+    // (no pinned verifier here): none is taken.
+    expect(rejected).toEqual(['WASI_PROCESS_INVOCATION_MISMATCH', 'WASI_PROCESS_EXECUTABLE_MISMATCH', 'WASI_PROCESS_PROOF_VERIFIER_MISMATCH'])
+    const executed = t.known(request)!
+    const waiting = table(st, [unverified], { policy: { mode: 'claims-only', trustedSigners: new Set(), threshold: 1 } })
+    await expect(waiting.t.resolve(request)).rejects.toThrow(FoldInterruptedError)
+    expect(executed.output).toMatchObject({ exitCode: 0, stdout: 'alpha\nbeta\n' })
+  }, 60_000)
+})
+
+/**
+ * A real receipt (`proofs/wasi/fixtures/proofs/pipeline`, proved by the pinned reference image):
+ * the `pipeline` case reads a drive file, pipes it through a `/pkg` child and writes a drive file.
+ */
+const proved = new URL('../../../proofs/wasi/fixtures/proofs/pipeline/', import.meta.url)
+const read = (name: string) => new Uint8Array(readFileSync(new URL(name, proved)))
+const verifierWasm = new Uint8Array(readFileSync(new URL('../assets/wasi-process-verifier.wasm', import.meta.url)))
+
+async function provedCertificate(st: ScenarioStore, receipt = read('receipt.bin')): Promise<WasiProcessProof> {
+  const run = await runWasiProcessForProof({ cas: st.cas, descriptor: st.descriptor, inputs: st.inputs, context: st.context, partition: 'public' })
+  expect(new TextDecoder().decode(read('journal.json'))).toBe(run.journal)
+  return putWasiProcessProof(st.cas, {
+    engine: 'reference', image: WASI_PROCESS_REFERENCE_IMAGE_ID, receipt, journal: run.journal,
+    executables: run.invocation.executables, output: run.output, reads: run.observed,
+  })
+}
+
+describe('a proved drive, pipe and child-process run', () => {
+  it('verifies with the pinned verifier and rejects a changed receipt', async () => {
+    const st = await scenarioStore(scenario('pipeline'))
+    const proof = await provedCertificate(st)
+    const verdict = await verifyWasiProcessProof(st.cas, proof, { verifierWasm })
+    expect(verdict.statement).toEqual(parseWasiProcessJournal(cases.find(c => c.name === 'pipeline')!.journal!))
+    expect(verdict.output).toMatchObject({ exitCode: 0, stdout: 'ALPHA\nBETA GAMMA\nchild status 0\n', commands: [{ command: 'writeFile', arguments: { path: '/notes/log.txt' } }] })
+    const receipt = read('receipt.bin')
+    receipt[receipt.length - 9]! ^= 1
+    await expect(verifyWasiProcessProof(st.cas, await provedCertificate(st, receipt), { verifierWasm })).rejects.toThrow('WASI_PROCESS_PROOF_INVALID')
+  }, 120_000)
+
+  it('is adopted as a derivation answer while its reads hold, and run again when they do not', async () => {
+    const s = scenario('pipeline')
+    const st = await scenarioStore(s)
+    const proof = await provedCertificate(st)
+    const request = { fn: st.fn, inputs: st.inputs, context: st.context }
+    const claimsOnly = { policy: { mode: 'claims-only' as const, trustedSigners: new Set<string>(), threshold: 1 }, processProofs: { verifierWasm } }
+    const proven = table(st, [proof], claimsOnly)
+    await proven.t.resolve(request)
+    expect(proven.rejected).toEqual([])
+    const answer = proven.t.known(request)!
+    expect(answer.basis).toBe('proven')
+    // The same answer, output and read-set roots as running it.
+    const executed = table(st, [])
+    await executed.t.resolve(request)
+    expect(answer).toMatchObject({ outputRoot: executed.t.known(request)!.outputRoot, readsRoot: executed.t.known(request)!.readsRoot })
+    // An unread file changed: the proof still holds. The input changed: it no longer does.
+    for (const [file, holds] of [['/notes/b.txt', true], ['/notes/a.txt', false]] as const) {
+      const changed = await scenarioStore({ ...s, drive: { ...s.drive!, files: { ...s.drive!.files, [file]: 'changed\n' } } }, st.cas)
+      const other = { fn: st.fn, inputs: st.inputs, context: changed.context }
+      const replica = table(st, [proof], claimsOnly)
+      if (holds) {
+        await replica.t.resolve(other)
+        expect(replica.t.known(other)).toMatchObject({ basis: 'proven', outputRoot: answer.outputRoot })
+      } else {
+        await expect(replica.t.resolve(other)).rejects.toThrow(FoldInterruptedError)
+        expect(replica.rejected).toEqual(['WASI_PROCESS_READS_STALE'])
+      }
+    }
+  }, 120_000)
+
+  it('verifies inside a process within the default fuel through chronolog_proc.zk_verify', async () => {
+    const st = await scenarioStore(scenario('pipeline'))
+    const bundle = JSON.stringify(await wasiProcessProofBundle(st.cas, await provedCertificate(st)))
+    const zk = new Uint8Array(readFileSync(new URL('../assets/wasi-process-zk.wasm', import.meta.url)))
+    expect(bytesToHex(sha256Sync(zk))).toBe(WASI_PROCESS_ZK_COMMAND_SHA256)
+    const program = casRef((await putBlobDag(st.cas, zk, 'public')).hash)
+    const descriptor = { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program, maxMemoryBytes: 64 * 1024 * 1024, maxFuel: 500_000_000 } as const
+    const zkRun = (args: string[], options: { zkVerifier?: { verifierWasm: Uint8Array } } = {}) => executeWasiProcV3({
+      cas: st.cas, descriptor, inputs: { args: ['zk', 'verify', '-', ...args], stdin: bundle }, context: {}, partition: 'public', ...options,
+    })
+    const native = await zkRun(['--print'], { zkVerifier: { verifierWasm } })
+    expect(native.output).toMatchObject({ exitCode: 0 })
+    const out = native.output as { exitCode: number; stdout: string }
+    expect(out.exitCode).toBe(0)
+    expect(out.stdout).toContain('verified {"format":"chronolog-wasi-process-run/v2"')
+    expect(out.stdout).toContain('ALPHA\nBETA GAMMA\n')
+    // About 70 M in all (the fixed 20 M charge, the rest decoding and hashing the bundle).
+    const lean = await executeWasiProcV3({
+      cas: st.cas, descriptor: { ...descriptor, maxFuel: 100_000_000 }, inputs: { args: ['zk', 'verify', '-'], stdin: bundle }, context: {}, partition: 'public', zkVerifier: { verifierWasm },
+    })
+    expect(lean.output).toMatchObject({ exitCode: 0 })
+    // A changed receipt is a deterministic "no", not a fault.
+    const receipt = read('receipt.bin')
+    receipt[receipt.length - 9]! ^= 1
+    const forged = JSON.stringify(await wasiProcessProofBundle(st.cas, await provedCertificate(st, receipt)))
+    const rejected = await executeWasiProcV3({
+      cas: st.cas, descriptor, inputs: { args: ['zk', 'verify', '-'], stdin: forged }, context: {}, partition: 'public', zkVerifier: { verifierWasm },
+    })
+    expect(rejected.output).toMatchObject({ exitCode: 1, stderr: 'zk: receipt does not verify\n' })
+    // Without the pinned verifier the runtime faults rather than answering.
+    await expect(zkRun([])).rejects.toThrow(HostFaultError)
+    // One call costs the fixed charge (fuel, not a usage counter): a module that only calls it
+    // (with a 1-byte "receipt", invalid) needs just over ZK_VERIFY_FUEL.
+    const caller = casRef((await putBlobDag(st.cas, new Uint8Array(readFileSync(new URL('../../../proofs/wasi/fixtures/wat/verify.wasm', import.meta.url))), 'public')).hash)
+    const call = (maxFuel: number) => executeWasiProcV3({
+      cas: st.cas, descriptor: { ...descriptor, program: caller, maxFuel }, inputs: { args: ['verify'] }, context: {}, partition: 'public', zkVerifier: { verifierWasm },
+    })
+    expect((await call(ZK_VERIFY_FUEL)).output).toEqual({ rejected: 'wasi:fuel_exhausted' })
+    expect((await call(ZK_VERIFY_FUEL + 1000)).output).toMatchObject({ exitCode: 0 })
+    // Interpreting the verifier in the process exceeds the default budget.
+    expect((await zkRun(['--portable'])).output).toEqual({ rejected: 'wasi:fuel_exhausted' })
+  }, 300_000)
 })

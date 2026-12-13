@@ -18,6 +18,7 @@ import type { createWasiProcessDescriptorRunner } from './wasi-process-derive-ru
 import { DEFAULT_RUNTIME_MANIFEST } from '@chronolog/protocol'
 import type { ReducerInvocationInput, ReducerInvocationResult } from './quickjs-sandbox.js'
 import { wasiDriveRoot } from './wasi-proc-v3-vfs.js'
+import { adoptWasiProcessProof, type WasiProcessProof, type WasiProcessProofOptions } from './wasi-process-proof.js'
 import { MissingDependencyError } from './sandbox-errors.js'
 
 function isWasiQuantum(inputs: JsonValue): boolean {
@@ -78,8 +79,13 @@ export interface DerivationOverturn {
   readonly claimers: readonly string[]
 }
 
-/** How this replica knows an answer: it ran it, or it took a valid eligible claim (provisional until challenge-free). */
-export type DerivationBasis = 'executed' | 'claimed'
+/**
+ * How this replica knows an answer: it ran it, it took a valid eligible claim (provisional until
+ * challenge-free), or it checked a process proof of the run (as final as running it: the receipt
+ * proves the pinned engine's execution, and the replica bound it to its own descriptor, inputs,
+ * package programs and context).
+ */
+export type DerivationBasis = 'executed' | 'claimed' | 'proven'
 
 export interface DerivationAnswer {
   /** The executed descriptor's profile, carried unchanged by publication and verification. */
@@ -120,6 +126,16 @@ export interface DerivationTableOptions {
   readonly maxContinuationReplaySteps?: number
   /** The claims this replica has seen for a derivation (see `DerivationClaimIndex`). */
   readonly claims?: (drvHash: string) => readonly DerivationClaim[]
+  /**
+   * Process proofs this replica has seen for a `wasi-proc-v3` derivation (certificates whose
+   * blobs are in `cas`). A proof that binds to the request and whose read set is valid in its
+   * context is taken instead of running it, under every policy: no signer is trusted.
+   */
+  readonly proofs?: (drvHash: string) => readonly WasiProcessProof[]
+  /** The pinned process-proof verifier and the jet images this replica trusts. */
+  readonly processProofs?: WasiProcessProofOptions
+  /** A proof that did not bind or verify (diagnostics; the derivation resolves another way). */
+  readonly onProofRejected?: (drvHash: string, error: unknown) => void
   /**
    * Fetch missing claimed-answer JSON nodes (`readsRoot` / `outputRoot` alone, without walking
    * their linked page trees) from the log host before giving up on eligible claims in `trust` mode.
@@ -353,6 +369,13 @@ export class DerivationTable implements DeriveHost {
       break
     }
     const policy = this.#options.policy
+    if (d.profile === WASI_PROC_V3_PROFILE && this.#options.proofs !== undefined) {
+      const proven = await this.#fromProofs(d, request, keys, view)
+      if (proven !== null) {
+        this.#learn(proven)
+        return
+      }
+    }
     if (d.profile === CONTINUATION_PROFILE) {
       if (policy.mode === 'claims-only') throw new FoldInterruptedError({
         reason: 'host-fault', detail: `CONTINUATION_EXECUTION_REQUIRED:${keys.drvHash}`,
@@ -379,6 +402,30 @@ export class DerivationTable implements DeriveHost {
       }
     }
     this.#learn(await this.#executed(d, request, keys, view))
+  }
+
+  /** The first proof of this run that binds to the request and reads validly in its context. */
+  async #fromProofs(d: WasiProcV3Descriptor, request: DeriveRequest, keys: DeriveKeys, view?: DeriveView): Promise<DerivationAnswer | null> {
+    if (isWasiQuantum(request.inputs)) return null
+    const partition = this.#options.partition ?? 'public'
+    for (const proof of this.#options.proofs!(keys.drvHash)) {
+      try {
+        const adopted = await adoptWasiProcessProof(this.#options.cas, partition, d, request.inputs, proof, this.#options.processProofs)
+        if (!(await this.#valid(d, request, adopted.observed as unknown as JsonValue, view))) throw new Error('WASI_PROCESS_READS_STALE')
+        const store = (v: JsonValue, reads = false) => this.#options.cas.put(utf8(canonicalJson(v, reads ? READ_SET_LIMITS : undefined)), contentResourceHashes([v]), partition)
+        const reads = adopted.reads as unknown as JsonValue
+        return {
+          profile: d.profile, request, keys, output: adopted.output,
+          outputRoot: `cas:sha256-${await store(adopted.output)}`,
+          readsRoot: `cas:sha256-${await store(reads, true)}`,
+          basis: 'proven', claimers: [], reads,
+          ...(doesQueryLog(d) ? { view } : {}),
+        }
+      } catch (error) {
+        this.#options.onProofRejected?.(keys.drvHash, error)
+      }
+    }
+    return null
   }
 
   async #executed(d: DerivationDescriptor, request: DeriveRequest, keys: DeriveKeys,

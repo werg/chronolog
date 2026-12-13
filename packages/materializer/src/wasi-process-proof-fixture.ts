@@ -14,7 +14,7 @@ import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import { createEmptyProllyTreeSync, mutateProllyTreeSync } from '@chronolog/prolly'
 import { casRef, ContentAddressedStore, MemoryBytesStore, MerklePageFile, putBlobDag, putPackageDag } from '@chronolog/records'
-import { WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE, type WasiProcV3Descriptor } from './wasi-proc-v3.js'
+import { putWasiProcV3Descriptor, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE, type WasiProcV3Descriptor } from './wasi-proc-v3.js'
 import { runWasiProcessForProof, wasiProcessSaltFromHex, type WasiProcessRun } from './wasi-process-proof.js'
 
 export const FIXTURES = resolve(dirname(fileURLToPath(import.meta.url)), '../../../proofs/wasi/fixtures')
@@ -78,9 +78,19 @@ async function seedDrive(cas: ContentAddressedStore, drive: NonNullable<Scenario
   return casRef(root)
 }
 
-/** Run a scenario; the witness names modules by their fixture-relative paths. */
-export async function runScenario(s: Scenario): Promise<WasiProcessRun> {
-  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+export interface ScenarioStore {
+  readonly cas: ContentAddressedStore
+  readonly descriptor: WasiProcV3Descriptor
+  /** The descriptor stored in `cas` (`cas:sha256-…`), for derivation requests. */
+  readonly fn: string
+  readonly inputs: Record<string, JsonValue>
+  readonly context: Record<string, JsonValue>
+  readonly queryTopic: (topic: string, query: JsonValue) => Promise<{ readonly value?: JsonValue; readonly error?: string }>
+  readonly moduleName: (ref: string, bytes: Uint8Array) => string
+}
+
+/** Seed a scenario's CAS (module, packages, drive) and build its descriptor, inputs and context. */
+export async function scenarioStore(s: Scenario, cas = new ContentAddressedStore({ store: new MemoryBytesStore() })): Promise<ScenarioStore> {
   const paths = new Map<string, string>()
   const load = async (path: string) => {
     const bytes = new Uint8Array(await readFile(resolve(FIXTURES, path)))
@@ -113,13 +123,23 @@ export async function runScenario(s: Scenario): Promise<WasiProcessRun> {
   if (s.drive !== undefined) context.drive = { format: 'chronolog-vfs/v2', treeRoot: await seedDrive(cas, s.drive) }
   if (s.accounts !== undefined) context.accounts = s.accounts
   const answers = new Map((s.answers ?? []).map(a => [canonicalJson([a.topic, a.query]), a.value]))
-  return runWasiProcessForProof({
-    cas, descriptor, inputs, context, partition: 'public',
+  return {
+    cas, descriptor, inputs, context,
+    fn: await putWasiProcV3Descriptor(cas, descriptor, 'public'),
     queryTopic: async (topic, query) => {
       const value = answers.get(canonicalJson([topic, query]))
       return value === undefined ? { error: 'not_found' } : { value }
     },
     moduleName: (_ref, bytes) => paths.get(bytesToHex(sha256Sync(bytes))) ?? 'missing.wasm',
+  }
+}
+
+/** Run a scenario; the witness names modules by their fixture-relative paths. */
+export async function runScenario(s: Scenario): Promise<WasiProcessRun> {
+  const st = await scenarioStore(s)
+  return runWasiProcessForProof({
+    cas: st.cas, descriptor: st.descriptor, inputs: st.inputs, context: st.context, partition: 'public',
+    queryTopic: st.queryTopic, moduleName: st.moduleName,
     ...(s.saltHex === undefined ? {} : { salt: wasiProcessSaltFromHex(s.saltHex) }),
   })
 }
