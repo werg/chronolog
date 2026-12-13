@@ -1688,26 +1688,100 @@ export class LogApplicationSession {
     const authority = this.session.authority
     if (!authority) return []
     const latest = authority.latest()
-    // Keys go out on the final authority: a provisional role could still be refused as late. A log
-    // whose authority has no signers ('none') is never final, so its latest state decides
-    const finality = this.session.finality(AUTHORITY_DOMAIN)
-    const through = finality.policy === null ? Number.MAX_SAFE_INTEGER : finality.finalThroughMs ?? -1
-    const settled = authority.atTime(through)
+    // Keys go out on the authority as this device folds it, provisional admissions included: a new
+    // member never waits for finality. Should the log refuse an admission later (late), the
+    // device that keyed it rotates the group (`#keysToProvisional`)
     return this.members().filter(m => {
       if (m.principalHex === this.publicKeyHex || m.principalHex === except || !m.wrapKey ||
           !m.capabilities.includes('read') || !this.holdsGroup(group,m.principalHex)) return false
       // An administrator explicitly admitting or enrolling/repairing a keyring chooses that recipient directly.
       if (explicitRecipient !== null && m.principalHex === explicitRecipient) return true
-      // Rotation and ordinary delivery share this gate. A provisional role or wrap key
-      // may disappear on replay; do not make that reversible change disclose an epoch key.
-      if (authority.can(m.principalHex,'read',this.logId,through) && groupAdmits(settled.registers,this.genesis,group,m.principalHex) &&
-          settled.registers.wrapKeys.get(m.principalHex) === latest.registers.wrapKeys.get(m.principalHex)) return true
-      if (latest.timeMs > through && this.#keySettlementTimer === null) this.#keySettlementTimer = setTimeout(() => {
-        this.#keySettlementTimer = null
-        this.#kick(0)
-      }, Math.min(60_000, Math.max(1, latest.timeMs + (finality.policy?.slackMs ?? 0) - this.session.nowMs())))
-      return false
+      return groupAdmits(latest.registers, this.genesis, group, m.principalHex)
     })
+  }
+
+  /** Whether the final authority admits `principalHex` to `group` with the wrap key it has now. */
+  #finallyAdmitted(group: string, principalHex: string): boolean {
+    const authority = this.session.authority
+    if (!authority) return false
+    const finality = this.session.finality(AUTHORITY_DOMAIN)
+    // A log whose authority has no signers ('none') is never final: its latest state decides
+    if (finality.policy === null) return true
+    const through = finality.finalThroughMs ?? -1
+    const settled = authority.atTime(through)
+    return authority.can(principalHex, 'read', this.logId, through) && groupAdmits(settled.registers, this.genesis, group, principalHex) &&
+      settled.registers.wrapKeys.get(principalHex) === authority.latest().registers.wrapKeys.get(principalHex)
+  }
+
+  #provisionalKeysKey(): string {
+    return `la/${this.logId}/provisional-keys`
+  }
+
+  /** Keys this device sealed to members whose admission was not final yet: `group` → recipient → newest epoch sealed. */
+  async #provisionalKeys(): Promise<Map<string, Map<string, number>>> {
+    const raw = await this.#store.get(this.#provisionalKeysKey())
+    const out = new Map<string, Map<string, number>>()
+    if (raw === null) return out
+    try {
+      for (const [group, recipients] of Object.entries(JSON.parse(new TextDecoder().decode(raw)) as Record<string, Record<string, number>>)) {
+        out.set(group, new Map(Object.entries(recipients).filter(([, e]) => Number.isSafeInteger(e))))
+      }
+    } catch { /* unreadable: nothing to watch */ }
+    return out
+  }
+
+  async #keepProvisionalKeys(watch: ReadonlyMap<string, ReadonlyMap<string, number>>): Promise<void> {
+    const record = Object.fromEntries([...watch].filter(([, r]) => r.size > 0).map(([g, r]) => [g, Object.fromEntries([...r].sort(([a], [b]) => (a < b ? -1 : 1)))]))
+    const key = this.#provisionalKeysKey()
+    if (Object.keys(record).length > 0) await this.#store.put(key, utf8(JSON.stringify(record)))
+    else if (this.#store.delete !== undefined) await this.#store.delete(key)
+    else if ((await this.#store.get(key)) !== null) await this.#store.put(key, utf8('{}'))
+  }
+
+  /** Follow keys sealed now to members whose admission is not final yet (`#keysToProvisional`). */
+  async #watchProvisional(sealed: readonly { readonly group: string; readonly epoch: number; readonly recipientHex: string }[]): Promise<void> {
+    const provisional = sealed.filter(t => !this.#finallyAdmitted(t.group, t.recipientHex))
+    if (provisional.length === 0) return
+    const watch = await this.#provisionalKeys()
+    for (const t of provisional) {
+      const recipients = watch.get(t.group) ?? new Map<string, number>()
+      recipients.set(t.recipientHex, Math.max(recipients.get(t.recipientHex) ?? 0, t.epoch))
+      watch.set(t.group, recipients)
+    }
+    await this.#keepProvisionalKeys(watch)
+  }
+
+  /**
+   * Follow the keys this device sealed on provisional admissions: one the final authority admits is
+   * done with; one whose recipient this device's authority no longer admits (the log refused the
+   * admission as late) while it still holds the group's newest epoch gets the group rotated, so it
+   * reads nothing written after. A group already marked stale is left to `#rotateStale`, one
+   * already rotated past the recipient's epoch needs nothing, and one whose newest epoch this
+   * device cannot key stays on the list. Returns the groups rotated.
+   */
+  async #keysToProvisional(): Promise<readonly string[]> {
+    const watch = await this.#provisionalKeys()
+    if (watch.size === 0) return []
+    const latest = this.session.authority?.latest()
+    if (latest === undefined) return []
+    const readers = new Set(this.members().filter(m => m.capabilities.includes('read')).map(m => m.principalHex))
+    const rotate: string[] = []
+    for (const [group, recipients] of watch) {
+      const g = latest.registers.groups.get(group)
+      for (const [r, epoch] of [...recipients]) {
+        if (this.#finallyAdmitted(group, r)) { recipients.delete(r); continue }
+        if (readers.has(r) && groupAdmits(latest.registers, this.genesis, group, r)) continue
+        if (g === undefined || g.currentEpoch > epoch || latest.registers.staleGroups.has(group)) recipients.delete(r)
+        else if (this.session.getGroupKey(group, g.currentEpoch) !== null) {
+          recipients.delete(r)
+          if (!rotate.includes(group)) rotate.push(group)
+        }
+      }
+    }
+    // Kept first: the rotation follows its own provisional recipients on top
+    await this.#keepProvisionalKeys(watch)
+    if (rotate.length > 0) await this.#startEpochs(rotate, null)
+    return rotate
   }
 
   /**
@@ -1763,6 +1837,7 @@ export class LogApplicationSession {
     }
     await this.#authority(assertions, lockboxes)
     for (const s of started) this.session.setGroupKey(s.group, s.epoch, s.key, s.pseudonymSeed)
+    await this.#watchProvisional(lockboxes.map(l => ({ group: l.group, epoch: l.epoch, recipientHex: l.recipientHex })))
   }
 
   /** How signed-in devices join: on their host attestation, or as requests an admitter approves. */
@@ -2517,10 +2592,10 @@ export class LogApplicationSession {
     return run
   }
 
-  #keySettlementTimer: ReturnType<typeof setTimeout> | null = null
   async #deliverKeysNow(explicitRecipient: string | null = null): Promise<void> {
-    const at = this.session.authority?.latest()
-    if (at === undefined || (!this.can('admit') && !this.can('deliver_keys'))) return
+    if (this.session.authority?.latest() === undefined || (!this.can('admit') && !this.can('deliver_keys'))) return
+    await this.#keysToProvisional()
+    const at = this.session.authority!.latest()
     // Every (group, epoch, member) this device can key and has not checked yet; the host is asked a
     // few at a time rather than one request after another
     const todo: { group: string; epoch: number; key: Uint8Array; member: LogMember; id: string; hidden: boolean }[] = []
@@ -2568,6 +2643,8 @@ export class LogApplicationSession {
     } else if (lockboxes.length > 0) {
       await this.session.storeLockboxes(lockboxes)
     }
+    // Keys sealed to a member whose admission is not final yet are followed until it is
+    await this.#watchProvisional(todo.map(t => ({ group: t.group, epoch: t.epoch, recipientHex: t.member.principalHex })))
     for (const t of todo) this.#delivered.add(t.id)
   }
 
@@ -3639,7 +3716,6 @@ export class LogApplicationSession {
   }
 
   async close(): Promise<void> {
-    if (this.#keySettlementTimer !== null) clearTimeout(this.#keySettlementTimer)
     if (this.#closed) return
     this.#closed = true
     this.#visibilityDocument?.removeEventListener('visibilitychange', this.#visibilityChanged)

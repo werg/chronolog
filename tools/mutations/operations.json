@@ -38,5 +38,29 @@
     "replace": "    if (false && compareAuthored(",
     "suite": "packages/peer-session/src/log-application.test.ts",
     "test": "writes at the author time asked for, and history lists provisional commands before they are final"
+  },
+  {
+    "id": "operations-keys-wait-for-final-admission",
+    "source": "packages/peer-session/src/log-application.ts",
+    "find": "      return groupAdmits(latest.registers, this.genesis, group, m.principalHex)\n",
+    "replace": "      return this.#finallyAdmitted(group, m.principalHex)\n",
+    "suite": "packages/peer-session/src/log-application.test.ts",
+    "test": "seals keys to a member as soon as its admission is seen, and rotates the group when the log refuses the admission as late"
+  },
+  {
+    "id": "operations-refused-admission-not-rotated",
+    "source": "packages/peer-session/src/log-application.ts",
+    "find": "    if (rotate.length > 0) await this.#startEpochs(rotate, null)",
+    "replace": "    if (false) await this.#startEpochs(rotate, null)",
+    "suite": "packages/peer-session/src/log-application.test.ts",
+    "test": "seals keys to a member as soon as its admission is seen, and rotates the group when the log refuses the admission as late"
+  },
+  {
+    "id": "operations-provisional-keys-not-followed",
+    "source": "packages/peer-session/src/log-application.ts",
+    "find": "    if (provisional.length === 0) return\n",
+    "replace": "    if (true) return\n",
+    "suite": "packages/peer-session/src/log-application.test.ts",
+    "test": "seals keys to a member as soon as its admission is seen, and rotates the group when the log refuses the admission as late"
   }
 ]
