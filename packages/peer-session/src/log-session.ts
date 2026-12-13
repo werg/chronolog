@@ -1530,6 +1530,8 @@ export class LogSession {
   }
 
   readonly #locked = new Map<string, { readonly group: string; readonly epoch: number }>()
+  /** The authority's size when each domain stopped at a missing key (`#pullDomain`). */
+  readonly #lockedAtAuthority = new Map<string, number>()
 
   readonly #interrupted = new Map<string, FoldInterruption>()
 
@@ -2218,6 +2220,7 @@ export class LogSession {
       if (result !== 'invalid' && result !== 'locked' && result !== 'withdrawn' && result !== 'future') ingested.push(innerId)
       if (result === 'locked') {
         this.#locked.set(domain, { group: e.label, epoch: e.encryptedEnvelope!.epoch })
+        this.#lockedAtAuthority.set(domain, this.#authorityView?.size ?? 0)
         return { added, locked: true }
       }
       // Recorded in invalidEntries and skipped: one writer's junk cannot stop every reader here
@@ -2266,6 +2269,12 @@ export class LogSession {
 
   /** Pull one domain's new entries and statements from the service, then fold. */
   async #pullDomain(domain: string): Promise<number> {
+    // Stopped at a fact whose key this device lacks: ask for that key alone (its lockbox). The page
+    // from the stuck cursor would end at the same fact again, so it is pulled again only once the
+    // key comes, or the authority changed (a withdrawal can take that fact's body away)
+    const waiting = this.#locked.get(domain)
+    if (waiting !== undefined && this.#lockedAtAuthority.get(domain) === (this.#authorityView?.size ?? 0) &&
+      await this.#obtainGroupKey(waiting.group, waiting.epoch) === null) return 0
     let cursor: string = this.#serviceCursors.get(domain) ?? ''
     let anchorsAfter = this.#anchorCursors.get(domain) ?? ''
     let added = 0

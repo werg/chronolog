@@ -98,6 +98,45 @@ describe('log session robustness', () => {
     expect(reader.invalidEntries()).toHaveLength(1)
   })
 
+  it('does not pull a domain again while it waits for the key the domain stopped at, and reads it once the key comes', async () => {
+    const { host, owner, member, group, key, genesis, session } = await teamLog()
+    const writer = session(member)
+    await writer.bootFromHost()
+    for (let i = 0; i < 20; i++) await writer.authorCommand({ domain: 'team', topic: 'notes', command: 'add', input: { text: `note ${i} ${'x'.repeat(400)}` } })
+    await writer.syncWithHost()
+    // A member admitted without a lockbox: it holds no key for the domain yet
+    const late = createLogIdentity()
+    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: late.publicKeyHex, role: 'reader' })
+    const pulls: string[] = []
+    const counted = new Proxy(host, {
+      get(target, prop) {
+        const value = Reflect.get(target, prop, target) as unknown
+        if (prop !== 'pullAfter' || typeof value !== 'function') return typeof value === 'function' ? (value as (...a: unknown[]) => unknown).bind(target) : value
+        return (...args: unknown[]) => { pulls.push(String(args[1])); return (value as (...a: unknown[]) => unknown).apply(target, args) }
+      },
+    })
+    const reader = new LogSession({
+      logId: genesis.logId, identity: late, host: counted, domains: genesis.domains, programs: [notes],
+      initialBindings: [{ domain: 'team', topic: 'notes', programHash: notes.hash, initialState: [] }],
+    })
+    await reader.bootFromHost()
+    await reader.syncWithHost()
+    expect(reader.awaitingKeys.has('team')).toBe(true)
+    // Each later sync asks the service for the domain's page again only once the key it waits for is held
+    pulls.length = 0
+    for (let i = 0; i < 5; i++) await reader.syncWithHost()
+    expect(pulls.filter(d => d === 'team')).toEqual([])
+    expect(texts(reader)).toEqual([])
+    // The key comes (a lockbox an administrator delivers): the next sync reads the whole domain
+    const admin = session(owner)
+    admin.setGroupKey(group, 1, key)
+    await admin.bootFromHost()
+    await admin.storeLockboxes([await sealGroupLockbox({ logId: genesis.logId, group, epoch: 1, epochKey: key, recipientPublicKeyHex: late.publicKeyHex, recipientWrapPublicKey: late.wrapPublicKey })])
+    await reader.syncWithHost()
+    expect(texts(reader)).toHaveLength(20)
+    expect(reader.awaitingKeys.has('team')).toBe(false)
+  })
+
   it('refuses a write too large for one request when it is authored, not on every later sync', async () => {
     const { member, session } = await teamLog()
     const writer = session(member)
