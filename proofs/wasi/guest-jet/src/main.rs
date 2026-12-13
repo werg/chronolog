@@ -4,12 +4,13 @@
 //! memory limit and the translator pin are constants of this binary and the translated code is
 //! its text. It shares the host, the outcome mapping and the journal with the reference guest
 //! (`chronolog-wasi-proof-core`), so an equivalent execution commits a byte-identical journal.
+//! A jet runs one module: a run that spawns a child is outside it (the reference image proves it).
 #![no_main]
 risc0_zkvm::guest::entry!(main);
 
-use chronolog_wasi_proof_core::host::{Instance, Process};
-use chronolog_wasi_proof_core::statement::{Invocation, ModuleIdentity};
-use chronolog_wasi_proof_core::{finish, End};
+use chronolog_wasi_proof_core::host::{Instance, Process, Shared, Spawner, Stop};
+use chronolog_wasi_proof_core::statement::{Header, Invocation, ModuleIdentity};
+use chronolog_wasi_proof_core::{classify, conclude as finish, root_process, setup, End};
 use risc0_zkvm::guest::env;
 
 include!(concat!(env!("OUT_DIR"), "/jet_meta.rs"));
@@ -30,10 +31,20 @@ extern "C" {
 }
 
 struct State {
-    inv: Invocation,
+    header: Header,
     id: ModuleIdentity,
+    shared: Shared,
     process: Process,
     instantiating: bool,
+}
+
+/// Children run other modules, which this image does not contain.
+struct NoChildren;
+
+impl Spawner for NoChildren {
+    fn spawn(&mut self, _: &mut Shared, _: usize, _: Process) -> Result<(i32, Process), Stop> {
+        Err(Stop::Unsupported("a child process in a jet (the reference image proves runs with children)".into()))
+    }
 }
 
 static mut STATE: Option<State> = None;
@@ -66,7 +77,9 @@ impl Instance for JetInstance {
 
 fn conclude(end: End) -> ! {
     let st = state();
-    let finished = finish(&st.inv, &st.id, &mut st.process, Some(&mut JetInstance), end).unwrap_or_else(|e| panic!("{e}"));
+    let result = classify(&mut st.shared, &mut JetInstance, end);
+    let fuel = JetInstance.fuel();
+    let finished = finish(&st.header, &st.id, &mut st.shared, Some(st.process.sink), Some(fuel), result).unwrap_or_else(|e| panic!("{e}"));
     env::commit_slice(&finished.journal);
     env::exit(0)
 }
@@ -80,7 +93,8 @@ pub extern "C" fn chronolog_jet_host_call(module: *const u8, module_len: u32, fi
             core::slice::from_raw_parts(args, nargs as usize),
         )
     };
-    match state().process.call(&mut JetInstance, module, field, args) {
+    let st = state();
+    match st.process.call(&mut st.shared, &mut NoChildren, &mut JetInstance, module, field, args) {
         Ok(v) => u64::from(v),
         Err(stop) => conclude(End::Stopped(stop)),
     }
@@ -120,9 +134,10 @@ fn main() {
     let (inv, module) = Invocation::decode(&input).expect("WASI_PROCESS_INPUT_INVALID");
     assert!(module.is_empty(), "the jet carries its module");
     assert_eq!(inv.max_memory_bytes, MAX_MEMORY_BYTES, "JET_MEMORY_LIMIT: this jet was built for another maxMemoryBytes");
-    let process = Process::new(&inv);
+    let (header, mut shared, launch, stdin) = setup(inv);
+    let process = root_process(&mut shared, launch, stdin);
     unsafe {
-        STATE = Some(State { inv, id: ModuleIdentity { module: MODULE, metered: Some(METERED) }, process, instantiating: true });
+        STATE = Some(State { header, id: ModuleIdentity { module: MODULE, metered: Some(METERED) }, shared, process, instantiating: true });
         chronolog_jet_instantiate();
     }
     let st = state();
@@ -130,7 +145,7 @@ fn main() {
     if unsafe { chronolog_jet_has_start } == 0 {
         conclude(End::Rejected);
     }
-    st.process.sync_to(&mut JetInstance);
+    st.shared.sync_to(&mut JetInstance);
     unsafe {
         *chronolog_jet_depth() = 0;
         chronolog_jet_start();

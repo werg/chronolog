@@ -18,7 +18,8 @@ import {
   type CasPartition,
   type ContentAddressedStore,
 } from '@chronolog/records'
-import { MissingDependencyError } from './sandbox-errors.js'
+import { HostFaultError, MissingDependencyError } from './sandbox-errors.js'
+import { wasiProcessReceiptVerifier, WASI_PROCESS_VERIFIER_MEMORY, ZK_VERIFY_BUDGET, ZK_VERIFY_FUEL, type WasiProcessReceiptVerifier, type WasiProcessVerifierSource } from './wasi-process-verifier.js'
 import { digestStr, getCommittedVfsChildren, getCommittedVfsEntry, openCommittedVfsFile, vfsEntryDigest, wasiDriveRoot, type VfsEntry } from './wasi-proc-v3-vfs.js'
 import { userLookupDigest, userLookupKey, wasiProcUsers } from './wasi-proc-v3-users.js'
 import { ExtDescriptors, WasiExt } from './wasi-ext.js'
@@ -302,7 +303,7 @@ function missingPackageIndex(hash: string): never {
   throw new MissingDependencyError(hash, 'cas', undefined, 'wasi-package-index')
 }
 
-function resolveExecutableWasm(
+export function resolveExecutableWasm(
   cas: ContentAddressedStore,
   refOrHash: string,
   partition: CasPartition | 'any',
@@ -901,6 +902,8 @@ export interface ExecuteWasiProcV3Options {
   readonly auditMode?: boolean
   readonly drvHash?: string
   readonly observer?: WasiProcV3Observer
+  /** Load the pinned process-proof verifier for `chronolog_proc.zk_verify` (otherwise a call faults). */
+  readonly zkVerifier?: WasiProcessVerifierSource
 }
 
 // Geometric growth avoids recopying the full prefix on each successive write(2).
@@ -942,6 +945,8 @@ interface SharedProcState {
   readonly intentId: string
   spawnCount: number
   readonly onMissing: (hash: string) => never
+  /** The pinned process-proof verifier behind `chronolog_proc.zk_verify`, when loaded. */
+  readonly zkVerifier: WasiProcessReceiptVerifier | undefined
 }
 
 function deterministicRandomBytes(intentId: string, counter: number, len: number): Uint8Array {
@@ -1504,6 +1509,31 @@ function runSingleWasmInstance(
       if (n > 0) u8().set(lastOut.subarray(0, n), outPtr >>> 0)
       return n
     },
+    // zk_verify(receipt, receiptLen, journal, journalLen, image) -> 1 valid, 0 invalid, -2 bad
+    // arguments, -3 over the fixed verifier budget. `image` is 0 (the pinned reference image) or
+    // 32 bytes naming a jet image the caller has already decided to trust. The pinned verifier
+    // runs natively for a fixed charge: the verdict depends on the bytes alone.
+    zk_verify: (receiptPtr: number, receiptLen: number, journalPtr: number, journalLen: number, imagePtr: number) => {
+      const rl = receiptLen >>> 0, jl = journalLen >>> 0, size = u8().byteLength
+      if (rl === 0 || rl > 1024 * 1024 || jl > 32768 || (receiptPtr >>> 0) + rl > size || (journalPtr >>> 0) + jl > size ||
+        (imagePtr !== 0 && (imagePtr >>> 0) + 32 > size)) return -2
+      chargeHost(rl + jl)
+      syncFuelFromWasm()
+      shared.fuel.charge(ZK_VERIFY_FUEL)
+      syncFuelToWasm()
+      if (shared.zkVerifier === undefined) throw new HostFaultError('chronolog_proc.zk_verify: the pinned process-proof verifier is not loaded')
+      const input = {
+        receipt: readMem(receiptPtr, rl).slice(), journal: readMem(journalPtr, jl).slice(),
+        ...(imagePtr === 0 ? {} : { image: readMem(imagePtr, 32).slice() }),
+      }
+      try {
+        shared.zkVerifier.verify(input, { fuel: new FuelMeter(ZK_VERIFY_BUDGET), maxMemoryBytes: WASI_PROCESS_VERIFIER_MEMORY })
+        return 1
+      } catch (error) {
+        if (error instanceof HostFaultError) throw error
+        return error instanceof FuelExhaustedError ? -3 : 0
+      }
+    },
     sha256: (ptr: number, len: number, outHexPtr: number) => {
       const data = readMem(ptr, len)
       chargeHost(data.byteLength)
@@ -1827,6 +1857,7 @@ export async function executeWasiProcV3(options: ExecuteWasiProcV3Options): Prom
       if (programs.size < MAX_COMPILED_CACHE) programs.set(key, resolved)
       return resolved
     }
+    const zkVerifier = options.zkVerifier === undefined ? undefined : await wasiProcessReceiptVerifier(options.zkVerifier)
     try {
       for (let attempt = 0; attempt < 256; attempt++) {
         const fuel = new FuelMeter(maxFuel)
@@ -1863,6 +1894,7 @@ export async function executeWasiProcV3(options: ExecuteWasiProcV3Options): Prom
           intentId,
           spawnCount: 0,
           onMissing,
+          zkVerifier,
         }
         try {
           const exec = resolveProgram(descriptor.program, args[0])

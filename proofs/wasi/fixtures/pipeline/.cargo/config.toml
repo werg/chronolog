@@ -1,0 +1,4 @@
+[target.wasm32-wasip1]
+# No crt1: the module defines `_start` itself and links no libc. A small stack keeps the
+# declared memory (and the proving cost) small.
+rustflags = ["-C", "link-self-contained=no", "-C", "link-arg=-zstack-size=65536"]

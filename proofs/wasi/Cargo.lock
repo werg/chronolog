@@ -584,6 +584,7 @@ name = "chronolog-wasi-verifier"
 version = "0.1.0"
 dependencies = [
  "bincode",
+ "chronolog-wasi-proof-core",
  "risc0-zkvm",
  "serde_json",
  "sha2",

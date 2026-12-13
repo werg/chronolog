@@ -533,7 +533,7 @@ pub fn runtime_defines(module: &str, field: &str) -> bool {
         "chronolog_proc" => matches!(field,
             "last_out_len" | "read_last_out" | "sha256" | "sha1" | "deflate_raw" | "inflate_raw" | "cas_get"
             | "cas_put" | "user_lookup" | "topic_write" | "log_query" | "sql_query" | "sql_exec" | "source_query"
-            | "source_push" | "spawn"),
+            | "source_push" | "spawn" | "zk_verify"),
         "wasi_ext" => matches!(field,
             "pipe" | "dup2" | "posix_spawn" | "waitpid" | "mmap" | "munmap" | "mprotect" | "msync" | "tty_get"
             | "tty_set" | "sig_next" | "proc_ids" | "sock_open" | "sock_bind" | "sock_connect" | "sock_listen"
@@ -584,6 +584,7 @@ pub fn implemented_signature(module: &str, field: &str) -> Option<(&'static str,
             "read_last_out" => ("ii", "i"),
             "user_lookup" => ("iiiii", "i"),
             "topic_write" | "sql_exec" | "source_push" | "spawn" => ("iiii", "i"),
+            "zk_verify" => ("iiiii", "i"),
             "log_query" | "sql_query" | "source_query" => ("iiiiii", "i"),
             _ => return None,
         },
@@ -1278,7 +1279,8 @@ impl Process {
                 Ok(0)
             }
             ("chronolog_proc", "spawn") => self.proc_spawn(sh, sp, inst, u(0), u(1), u(2), u(3)),
-            ("chronolog_proc", "deflate_raw") | ("chronolog_proc", "inflate_raw") | ("chronolog_proc", "cas_get") | ("chronolog_proc", "cas_put") => {
+            // Verifying a receipt inside a proof would need recursion: outside the profile.
+            ("chronolog_proc", "deflate_raw") | ("chronolog_proc", "inflate_raw") | ("chronolog_proc", "cas_get") | ("chronolog_proc", "cas_put") | ("chronolog_proc", "zk_verify") => {
                 Err(Stop::Unsupported(alloc::format!("chronolog_proc.{field}")))
             }
             ("wasi_ext", "pipe") => {

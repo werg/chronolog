@@ -5,9 +5,11 @@
 //! chronolog-wasi-prover ref <module.wasm>                                 blob DAG program reference
 //! chronolog-wasi-prover run <request.json>                                journal from the native reference
 //! chronolog-wasi-prover image                                             reference guest image id   [zkvm]
+//! chronolog-wasi-prover translator                                        jet translator pin         [zkvm]
 //! chronolog-wasi-prover jet-build <module.wasm> <maxMemoryBytes> <dir>    translate + build a jet    [zkvm]
 //! chronolog-wasi-prover execute <request.json> [--jet <dir>]              zkVM execution, no proof   [zkvm]
 //! chronolog-wasi-prover prove <request.json> <out-dir> [--jet <dir>] [--po2 N]                      [zkvm]
+//!     writes receipt.bin, journal.json, output.json, reads.json, proof.json and stats.json
 //! chronolog-wasi-prover verify <receipt> <journal> [--jet <dir>]          check a receipt natively   [zkvm]
 //! ```
 //!

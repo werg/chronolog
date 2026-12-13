@@ -1,0 +1,18 @@
+[package]
+name = "chronolog-wasi-fixture-pipeline"
+version = "0.1.0"
+edition = "2021"
+description = "Differential and proving fixture: drive read, pipe, posix_spawn child, waitpid, drive write (no_std, small)"
+
+[workspace]
+
+[[bin]]
+name = "pipeline"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

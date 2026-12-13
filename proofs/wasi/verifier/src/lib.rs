@@ -1,4 +1,4 @@
-//! Verifier for `chronolog-wasi-process-run/v1` receipts.
+//! Verifier for `chronolog-wasi-process-run/v2` receipts.
 //!
 //! The reference image is compiled in: it proves any module, binding the module identity it
 //! hashes in-guest. A jet image proves one module and is accepted only when the caller names
@@ -12,7 +12,7 @@ pub use implementation::*;
 #[path = "../../../common/profile.rs"]
 mod profile;
 
-const JOURNAL_PREFIX: &[u8] = b"{\"format\":\"chronolog-wasi-process-run/v1\",";
+const JOURNAL_PREFIX: &[u8] = b"{\"format\":\"chronolog-wasi-process-run/v2\",";
 
 fn expected_image(journal: &[u8]) -> Option<[u32; 8]> {
     journal.starts_with(JOURNAL_PREFIX).then_some(IMAGE_ID)

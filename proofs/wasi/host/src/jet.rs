@@ -14,7 +14,7 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-pub const JET_BUILD_FORMAT: &str = "chronolog-wasi-jet-build/v1";
+pub const JET_BUILD_FORMAT: &str = "chronolog-wasi-jet-build/v2";
 
 /// The tools of the translator pin. Override paths with CHRONOLOG_WASI_JET_{WASM2C,CC,AR}.
 pub struct Toolchain {
@@ -326,8 +326,10 @@ pub fn build(module: &[u8], max_memory_bytes: u64, dir: &Path) -> Result<JetBuil
     let manifest = serde_json::json!({
         "format": JET_BUILD_FORMAT,
         "profile": "wasi-proc-v3",
-        "io": "stdio/v1",
+        "io": "posix/v1",
         "module": cas_ref(&module_hash),
+        // A jet runs one module: runs that spawn children are proved by the reference image.
+        "modules": [cas_ref(&module_hash)],
         "metered": hex(&metered_hash),
         "maxMemoryBytes": max_memory_bytes,
         "translator": pin,

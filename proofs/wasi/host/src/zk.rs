@@ -77,27 +77,11 @@ pub fn verify_receipt(receipt: &Receipt, image: Digest, journal: &[u8]) -> Resul
     receipt.verify_with_context(&profile::context(profile::RECURSION_ROOT), image).map_err(|e| format!("RECEIPT_INVALID: {e}"))
 }
 
-fn base64(bytes: &[u8]) -> String {
-    const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let n = (u32::from(chunk[0]) << 16) | (u32::from(*chunk.get(1).unwrap_or(&0)) << 8) | u32::from(*chunk.get(2).unwrap_or(&0));
-        for i in 0..4 {
-            if i <= chunk.len() {
-                out.push(A[((n >> (18 - 6 * i)) & 63) as usize] as char);
-            } else {
-                out.push('=');
-            }
-        }
-    }
-    out
-}
-
 /// The native reference run of the same request: the output to disclose, and a cross-check
 /// that the zkVM committed exactly the journal the reference engine computes natively.
-fn native_reference(request: &str, journal: &[u8]) -> Result<String, String> {
+fn native_reference(request: &str, journal: &[u8]) -> Result<chronolog_wasi_proof_core::Finished, String> {
     let (inv, module, _) = read_request(request)?;
-    let native = chronolog_wasi_proof_core::reference::run(&inv, &module)?;
+    let native = chronolog_wasi_proof_core::reference::run(inv, &module)?;
     if native.journal != journal {
         return Err(format!(
             "ENGINE_DIVERGENCE: the zkVM journal differs from the native reference\n zkvm:   {}\n native: {}",
@@ -105,7 +89,7 @@ fn native_reference(request: &str, journal: &[u8]) -> Result<String, String> {
             String::from_utf8_lossy(&native.journal)
         ));
     }
-    Ok(native.output)
+    Ok(native)
 }
 
 pub fn command(cmd: &str, args: &[String]) -> Result<(), String> {
@@ -114,6 +98,11 @@ pub fn command(cmd: &str, args: &[String]) -> Result<(), String> {
             let words: Vec<String> = WASI_REFERENCE_ID.iter().map(u32::to_string).collect();
             println!("pub const IMAGE_ID: [u32; 8] = [{}];", words.join(", "));
             println!("// {}", Digest::from(WASI_REFERENCE_ID));
+            Ok(())
+        }
+        "translator" => {
+            let (pin, _) = jet::translator_pin(&jet::Toolchain::locate())?;
+            println!("{pin}");
             Ok(())
         }
         "jet-build" if args.len() == 3 => {
@@ -162,26 +151,23 @@ pub fn command(cmd: &str, args: &[String]) -> Result<(), String> {
             let receipt = bincode::serialize(&info.receipt).map_err(|e| e.to_string())?;
             std::fs::write(out.join("receipt.bin"), &receipt).map_err(|e| e.to_string())?;
             std::fs::write(out.join("journal.json"), &journal).map_err(|e| e.to_string())?;
-            let output = native_reference(&args[0], &journal)?;
+            let native = native_reference(&args[0], &journal)?;
+            // The disclosed output and read set; `tools/wasi-process-proof.ts certify <dir>` puts
+            // the blobs and builds the certificate (receiptRef/journalRef, as page observations).
+            std::fs::write(out.join("output.json"), &native.output).map_err(|e| e.to_string())?;
+            std::fs::write(out.join("reads.json"), &native.reads).map_err(|e| e.to_string())?;
             let mut proof = serde_json::json!({
                 "profile": "risc0-wasi/v1",
                 "engine": if target.jet.is_some() { "jet" } else { "reference" },
                 "image": target.image.to_string(),
-                "receipt": base64(&receipt),
             });
             if let Some(jet) = &target.jet {
                 proof["jet"] = serde_json::json!({
-                    "format": jet["format"], "module": jet["module"], "metered": jet["metered"],
-                    "maxMemoryBytes": jet["maxMemoryBytes"], "translator": jet["translator"], "imageId": jet["imageId"],
+                    "format": jet["format"], "modules": jet["modules"], "maxMemoryBytes": jet["maxMemoryBytes"],
+                    "translator": jet["translator"], "imageId": jet["imageId"],
                 });
             }
-            let certificate = serde_json::json!({
-                "format": "chronolog-wasi-process-proof/v1",
-                "journal": String::from_utf8(journal.clone()).map_err(|e| e.to_string())?,
-                "outputJson": output,
-                "proof": proof,
-            });
-            std::fs::write(out.join("proof.json"), serde_json::to_string(&certificate).unwrap() + "\n").map_err(|e| e.to_string())?;
+            std::fs::write(out.join("proof.json"), serde_json::to_string(&proof).unwrap() + "\n").map_err(|e| e.to_string())?;
             let stats = serde_json::json!({
                 "engine": if target.jet.is_some() { "jet" } else { "reference" },
                 "imageId": target.image.to_string(),

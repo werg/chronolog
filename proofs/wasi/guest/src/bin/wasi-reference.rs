@@ -1,5 +1,6 @@
 //! Reference guest: hash the module, meter it, interpret it with wasmi, commit the statement.
-//! One pinned image proves any `stdio/v1` module; the module identity is computed in-guest.
+//! One pinned image proves any `posix/v1` run (children included); module identities are
+//! computed in-guest and drive page files are checked against their hashes.
 #![no_main]
 risc0_zkvm::guest::entry!(main);
 
@@ -9,7 +10,7 @@ use risc0_zkvm::guest::env;
 fn main() {
     let input = read_input();
     let (inv, module) = Invocation::decode(&input).expect("WASI_PROCESS_INPUT_INVALID");
-    let finished = chronolog_wasi_proof_core::reference::run(&inv, &module).unwrap_or_else(|e| panic!("{e}"));
+    let finished = chronolog_wasi_proof_core::reference::run(inv, &module).unwrap_or_else(|e| panic!("{e}"));
     env::commit_slice(&finished.journal);
 }
 
