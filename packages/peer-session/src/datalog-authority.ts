@@ -51,7 +51,7 @@ export function bindingProgramHash(b: Pick<BindRegister, 'module' | 'exportName'
 }
 
 /** Largest binding `config`, in canonical JSON bytes. */
-export const MAX_BIND_CONFIG_BYTES = 64 * 1024
+const MAX_BIND_CONFIG_BYTES = 64 * 1024
 
 /** A binding config is plain JSON (no bytes, no non-finite or unsafe numbers), at most 32 deep and `MAX_BIND_CONFIG_BYTES`. */
 export function isBindConfig(value: unknown): boolean {
@@ -73,7 +73,7 @@ const STRONG_ROLES: ReadonlySet<string> = new Set(['owner', 'admin'])
 /** Roles a log may open to anyone (`open_roles`). */
 const OPEN_ROLES: ReadonlySet<string> = new Set(['reader', 'writer'])
 /** Organization group rules a log keeps at most (`org_group_role`). */
-export const MAX_ORG_GROUP_RULES = 256
+const MAX_ORG_GROUP_RULES = 256
 
 export type AdmissionPreset = 'attestedAdmission' | 'openAdmission'
 
@@ -213,7 +213,7 @@ export function historyRetentionOf(regs: Pick<AuthorityRegisters, 'historyRetent
 /** Most fact ids one `withdraw` names. */
 export const MAX_WITHDRAW_FACTS = 256
 /** Most topics a `guest_writes` names. */
-export const MAX_GUEST_TOPICS = 256
+const MAX_GUEST_TOPICS = 256
 
 /** The ban subject of an account. */
 export const accountBanSubject = (accountId: string): string => `account:${accountId}`
@@ -278,7 +278,7 @@ export function guestNamePart(displayName: string): FactPart {
 }
 
 /** The name a fact's guest writes under (`guestNamePart`); null when it carries none, two, or an invalid one. */
-export function guestNameOf(fact: Pick<SignedFact, 'parts'>): string | null {
+function guestNameOf(fact: Pick<SignedFact, 'parts'>): string | null {
   const parts = fact.parts.filter(p => p.kind === 'assertion' && p.relation === 'guest_name')
   if (parts.length !== 1) return null
   const t = (parts[0] as { readonly tuple: readonly unknown[] }).tuple
@@ -388,7 +388,7 @@ export function guestContentStanding(
 const INVITE_REDEEM_DOMAIN = new TextEncoder().encode('chronolog/invite-redeem/v1\0')
 
 /** What an invite key signs to admit one device: the log, the invite and the device. */
-export function inviteRedeemMessage(body: { readonly logId: string; readonly inviteId: string; readonly deviceHex: string }): Uint8Array {
+function inviteRedeemMessage(body: { readonly logId: string; readonly inviteId: string; readonly deviceHex: string }): Uint8Array {
   const encoded = encodeKernelCbor({ logId: body.logId, invite: body.inviteId, device: body.deviceHex })
   const out = new Uint8Array(INVITE_REDEEM_DOMAIN.length + encoded.length)
   out.set(INVITE_REDEEM_DOMAIN, 0)
@@ -411,7 +411,7 @@ export function signJoinAttestation(issuerSigningSeed: Uint8Array, body: JoinAtt
   return bytesToHex(signMLDSA65Sync(issuerSigningSeed, joinAttestationMessage(body)))
 }
 
-export function verifyJoinAttestation(issuerHex: string, body: JoinAttestationBody, signatureHex: string): boolean {
+function verifyJoinAttestation(issuerHex: string, body: JoinAttestationBody, signatureHex: string): boolean {
   try {
     return verifyMLDSA65Sync(hexToBytes(issuerHex), joinAttestationMessage(body), hexToBytes(signatureHex))
   } catch {
@@ -693,7 +693,7 @@ export type AuthorityAssertion =
   | { readonly relation: 'display_name'; readonly displayName: string | null }
 
 /** The longest display name, in UTF-16 code units. */
-export const MAX_DISPLAY_NAME = 64
+const MAX_DISPLAY_NAME = 64
 /** A display name: 1 to `MAX_DISPLAY_NAME` characters, not only spaces, no control characters. */
 export function validDisplayName(name: string): boolean {
   // eslint-disable-next-line no-control-regex
@@ -770,16 +770,16 @@ export interface ProposalRegister {
 }
 
 /** The roles a quorum may name as approvers: those only governance grants. */
-export const QUORUM_APPROVER_ROLES: readonly AuthorityRole[] = ['admin', 'owner']
+const QUORUM_APPROVER_ROLES: readonly AuthorityRole[] = ['admin', 'owner']
 
 /** The largest quorum threshold, and the most assertions one proposal carries. */
-export const MAX_QUORUM_THRESHOLD = 64
-export const MAX_PROPOSAL_ASSERTIONS = 32
+const MAX_QUORUM_THRESHOLD = 64
+const MAX_PROPOSAL_ASSERTIONS = 32
 /** Pending proposals a log keeps at most, and one account at most (its oldest give way). */
-export const MAX_PROPOSALS = 64
+const MAX_PROPOSALS = 64
 export const MAX_PROPOSALS_PER_ACCOUNT = 8
 /** How far ahead (authority time) a proposal may lapse. */
-export const MAX_PROPOSAL_TTL_MS = 30 * 24 * 60 * 60 * 1000
+const MAX_PROPOSAL_TTL_MS = 30 * 24 * 60 * 60 * 1000
 
 /** Assertions a device makes for itself, or that carry what a proposal cannot (lockboxes): never proposed. */
 const NOT_PROPOSABLE: ReadonlySet<string> = new Set([
@@ -897,9 +897,9 @@ export interface RecoveryRequestRegister {
   readonly shares: Readonly<Record<string, SealedRecoveryShare>>
 }
 
-export const MAX_GUARDIANS = 16
+const MAX_GUARDIANS = 16
 /** The longest delay a guardian set may impose before shares are accepted. */
-export const MAX_RECOVERY_DELAY_MS = 30 * 24 * 60 * 60 * 1000
+const MAX_RECOVERY_DELAY_MS = 30 * 24 * 60 * 60 * 1000
 /**
  * Pending recovery requests a log keeps at most, one per requesting device. A full queue refuses new
  * requests; only a request holding no share past `RECOVERY_REQUEST_TTL_MS` after its ready time gives way.
@@ -920,7 +920,7 @@ const validSealedShare = (v: unknown): v is SealedRecoveryShare => {
 }
 
 /** A guardian set in canonical form (ordered by share index), or null when malformed. */
-export function parseGuardians(raw: unknown): LogGuardiansConfig | null {
+function parseGuardians(raw: unknown): LogGuardiansConfig | null {
   if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return null
   const v = raw as Record<string, unknown>
   const keys = ['threshold', 'keyringHex', 'keyringWrapKeyHex', 'role', 'delayMs', 'guardians']
@@ -1135,7 +1135,7 @@ export interface JoinRequest {
  * an invite, or every open join together) gives up its oldest, so a flood from one never pushes
  * out another's.
  */
-export const MAX_JOIN_REQUESTS = 256
+const MAX_JOIN_REQUESTS = 256
 /** Pending requests one account keeps at most (its oldest give way): one person signing in on several devices. */
 export const MAX_JOIN_REQUESTS_PER_ACCOUNT = 8
 
@@ -1318,7 +1318,7 @@ const RELEASE_PATH = {
 const ROUTE_KEY = /^(?:default|(?:account|pk|invite|link):[^\s]{1,4096})$/u
 const MEDIA_TYPE = /^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+(?:;[ -~]{0,200})?$/iu
 /** At most this many files in one release. */
-export const MAX_RELEASE_FILES = 10_000
+const MAX_RELEASE_FILES = 10_000
 
 function sortedFiles(files: Readonly<Record<string, ReleaseFile>>): Record<string, ReleaseFile> {
   const out: Record<string, ReleaseFile> = {}
@@ -1712,7 +1712,7 @@ export interface ImportRegister {
 export type DelegableRole = Exclude<AuthorityRole, 'owner'>
 const isDelegableRole = (v: unknown): v is DelegableRole => isRole(v) && v !== 'owner'
 
-/**
+/*
  * `chronolog-delegation-view/v1`: an exported lookup view (`publishExportedView`, `order-keyed`)
  * listing who holds a role. An entry is keyed `account:<accountId>` (an account: its devices that
  * joined the target with the host's sign-in attestation for it) or by a device public key in
@@ -1722,11 +1722,11 @@ const isDelegableRole = (v: unknown): v is DelegableRole => isRole(v) && v !== '
  * the view's prolly tree, so it recomputes the new root in O(changed) and its roles never rest on
  * anything but the source notary's signature.
  */
-export const DELEGATION_VIEW_FORMAT = 'chronolog-delegation-view/v1' as const
+
 /** Entries one delegation view holds at most, and changes one import stages at most: a memory bound. */
-export const MAX_DELEGATION_GRANTS = 100_000
+const MAX_DELEGATION_GRANTS = 100_000
 /** Delegations (`delegate` rules) a log keeps at most. */
-export const MAX_DELEGATIONS = 16
+const MAX_DELEGATIONS = 16
 const ACCOUNT_KEY = 'account:'
 
 /**
@@ -2270,13 +2270,13 @@ function strongerRole(a: AuthorityRole | null, b: AuthorityRole | null): Authori
 }
 
 /** The role a device joined openly with, while that role stays open. */
-export function openJoinRole(regs: AuthorityRegistersRecord, principalHex: string): AuthorityRole | null {
+function openJoinRole(regs: AuthorityRegistersRecord, principalHex: string): AuthorityRole | null {
   const role = regs.openJoins.get(principalHex)
   return role !== undefined && (regs.openRoles ?? []).includes(role) ? role : null
 }
 
 /** The strongest role the log's organization group rules give a self-admitted device for the groups it joined with. */
-export function orgGroupRole(regs: AuthorityRegistersRecord, principalHex: string): AuthorityRole | null {
+function orgGroupRole(regs: AuthorityRegistersRecord, principalHex: string): AuthorityRole | null {
   let best: AuthorityRole | null = null
   for (const group of regs.joinGroups?.get(principalHex) ?? []) best = strongerRole(best, regs.orgGroupRoles?.get(group) ?? null)
   return best
@@ -2343,7 +2343,7 @@ export function groupAdmits(
 }
 
 /** The account a device counts for under a quorum: `account:<id>`, or `pk:<device>` for a device without one. */
-export function approverKey(regs: AuthorityRegistersRecord, principalHex: string): string {
+function approverKey(regs: AuthorityRegistersRecord, principalHex: string): string {
   const account = regs.accounts.get(principalHex) ?? regs.settledJoins.get(principalHex)
   return account !== undefined ? `account:${account}` : `pk:${principalHex}`
 }
