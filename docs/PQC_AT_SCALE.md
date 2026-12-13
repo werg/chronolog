@@ -278,6 +278,11 @@ reopen 61 verifications → 0; at 2 members the two link in 1.25 s simulated. Si
 item 2 removes checks, not signatures. The idle checks are now one per device per frame (192
 presence frames × 29 receivers ≈ 5,600).
 
+Track R's `log-server-load.test.ts` on the same trees (2 minutes, Node 24, load ≈ 12–18): server
+requests do not change (30 members: 2,771 → 2,792 while the mesh forms, 28 in the steady two
+minutes; 6 members: 240 → 240), formation stays at 3.0 s and 2.0–2.25 s simulated, and the
+30-member run's wall time drops from 156 s to 92 s.
+
 Per real device at 30 members after both items: about 60 signed frames (~0.4 s) and about 620
 verifications (~0.5 s) while the mesh forms, and about 7 signatures plus 190 verifications a minute
 when idle (≈ 0.3 % of a core). Target 2 is met. Target 1 is not: 0.9 s against 0.4 s after item 1
