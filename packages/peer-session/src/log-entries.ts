@@ -14,9 +14,10 @@ export function compareAuthored(a: { readonly t: number; readonly id: string }, 
 /**
  * Fold authority facts in authored order (`(authorTime, factId)`), each checked against the state
  * before it at its author time; rejected facts change nothing. Snapshots are keyed by author time
- * (the state after every fact at that millisecond).
+ * (the state after every fact at that millisecond). `signaturesChecked`: every fact's signature was
+ * verified when it was taken (a replica's own authority view), so the fold does not check them again.
  */
-export function evaluateLogAuthority(genesis: DomainLogGenesis, facts: readonly SignedFact[], atTimeMs?: number) {
+export function evaluateLogAuthority(genesis: DomainLogGenesis, facts: readonly SignedFact[], atTimeMs?: number, signaturesChecked = false) {
   const rules = authorityGenesisOf(genesis)
   let registers = AuthorityRegisters.initial(rules)
   let latestTimeMs = 0
@@ -28,7 +29,7 @@ export function evaluateLogAuthority(genesis: DomainLogGenesis, facts: readonly 
     if (seen.has(id)) continue
     seen.add(id)
     latestTimeMs = Math.max(latestTimeMs, t)
-    const result = applyAuthorityFact(rules, registers, evaluateAuthority(rules, registers, t), fact, t)
+    const result = applyAuthorityFact(rules, registers, evaluateAuthority(rules, registers, t), fact, t, signaturesChecked)
     if (result.ok) registers = result.registers
     snapshots.set(t, registers)
   }
@@ -48,10 +49,26 @@ export function entryFactId(e: Pick<StoredLogEntry, 'publicFact' | 'encryptedEnv
  * author's (or the envelope's outer) signature holds. A body withdrawn by the log may be absent.
  */
 export function validLogEntry(genesis: DomainLogGenesis, spec: DomainSpec, e: StoredLogEntry): boolean {
+  return wellFormedLogEntry(genesis, spec, e) && logEntrySignatureHolds(e)
+}
+
+/**
+ * `validLogEntry` without the signature: the entry's shape, target, label and time, and its body
+ * hashing to its id. A public entry's id is the SHA-256 of its fact with the signature, so an entry
+ * whose id a device already holds as verified is that verified fact, byte for byte.
+ */
+export function wellFormedLogEntry(genesis: DomainLogGenesis, spec: DomainSpec, e: StoredLogEntry): boolean {
   if (e.domain !== spec.domain || e.label !== spec.label) return false
   const body = e.publicFact ?? e.encryptedEnvelope
   // Withdrawn or pruned: the caller checks which (the withdrawn register, a checkpoint)
   if (!body) return spec.domain !== AUTHORITY_DOMAIN
-  if ((e.publicFact !== undefined) !== (spec.label === 'public') || (!!e.publicFact === !!e.encryptedEnvelope) || !targetMatchesLog(body.target, genesis) || body.label !== spec.label || e.authorTime !== (body.authorTime ?? 0) || entryFactId(e) !== e.factId) return false
-  return e.publicFact ? verifySignedFact(e.publicFact) : verifyEnvelopeOuter(e.encryptedEnvelope!, () => true).ok
+  return (e.publicFact !== undefined) === (spec.label === 'public') && !!e.publicFact !== !!e.encryptedEnvelope && targetMatchesLog(body.target, genesis) &&
+    body.label === spec.label && e.authorTime === (body.authorTime ?? 0) && entryFactId(e) === e.factId
+}
+
+/** The author's signature of a public entry, or the outer signature of an envelope (a withdrawn body has none to check). */
+export function logEntrySignatureHolds(e: StoredLogEntry): boolean {
+  if (e.publicFact !== undefined) return verifySignedFact(e.publicFact)
+  if (e.encryptedEnvelope !== undefined) return verifyEnvelopeOuter(e.encryptedEnvelope, () => true).ok
+  return true
 }

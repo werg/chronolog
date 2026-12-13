@@ -1,5 +1,7 @@
 import { MemoryBytesStore } from '@chronolog/records'
-import { signFact, type DomainProgram } from '@chronolog/kernel'
+import { decodeKernelCbor, decodeSignedFact, encodeKernelCbor, encodeSignedFact, signFact, type DomainProgram } from '@chronolog/kernel'
+import { clearMLDSA65Memo } from '@chronolog/protocol'
+import { perfCounters } from '@chronolog/canonical'
 import { describe, expect, it } from 'vitest'
 import {
   LOG_BATCH_BYTES,
@@ -127,6 +129,40 @@ describe('log session robustness', () => {
     const reloaded = session(member, store)
     await reloaded.bootFromHost()
     expect(texts(reloaded)).toEqual([])
+  })
+
+  it('reopens from its own store without checking a signature again, and drops a stored fact not bound to its key', async () => {
+    const { member, owner, group, key, genesis, session } = await teamLog()
+    const store = new MemoryBytesStore()
+    const reader = session(owner, store)
+    reader.setGroupKey(group, 1, key)
+    await reader.bootFromHost()
+    const writer = session(member)
+    await writer.bootFromHost()
+    for (let i = 0; i < 3; i++) await writer.authorCommand({ domain: 'team', topic: 'notes', command: 'add', input: { text: `n${i}` } })
+    await writer.syncWithHost()
+    await reader.syncWithHost()
+    expect(texts(reader)).toEqual(['n0', 'n1', 'n2'])
+    await reader.flush()
+    // A stored fact misfiled under another id (one signature byte changed): its record no longer hashes to its key
+    const prefix = `ls/${genesis.logId}/f/team/`
+    let filed: string | undefined
+    for await (const e of store.iteratePrefix(prefix)) { filed = e.key; break }
+    const record = decodeKernelCbor((await store.get(filed!))!) as Uint8Array
+    const fact = decodeSignedFact(record)
+    const signature = fact.signature.slice(); signature[9]! ^= 1
+    await store.put(`${prefix}${'0'.repeat(64)}`, encodeKernelCbor(encodeSignedFact({ ...fact, signature })))
+    clearMLDSA65Memo()
+    const before = perfCounters()
+    const reopened = await LogSession.open({
+      logId: genesis.logId, identity: owner, host: reader.host!, domains: genesis.domains, programs: [notes],
+      initialBindings: [{ domain: 'team', topic: 'notes', programHash: notes.hash, initialState: [] }], store,
+    })
+    const after = perfCounters()
+    expect(texts(reopened)).toEqual(['n0', 'n1', 'n2'])
+    // Every record was verified when it was taken: reopening checks none again
+    expect((after['mldsa65.verify'] ?? 0) - (before['mldsa65.verify'] ?? 0)).toBe(0)
+    expect((after['mldsa65.memo'] ?? 0) - (before['mldsa65.memo'] ?? 0)).toBe(0)
   })
 
   it('folds no write by a principal the log does not let write, even when the sender is hidden', async () => {

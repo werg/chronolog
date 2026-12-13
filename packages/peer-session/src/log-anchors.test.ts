@@ -1,3 +1,4 @@
+import { perfCounters } from '@chronolog/canonical'
 import { describe, expect, it } from 'vitest'
 import { AnchorBook, anchorStatementHash, decideDomain, quorumOf, resolveSettlement, settlementPolicyProblem, signAnchorStatement, verifyAnchorStatement, type AnchorCover, type AnchorStatement, type HeldFact } from './log-anchors.js'
 import { createLogIdentity } from './log-session-identity.js'
@@ -56,6 +57,31 @@ describe('anchor statements', () => {
     // Well formed but signed by someone else: not taken
     const bobs = signAnchorStatement(bob, { logId, domain, seq: 0, prev: null, atMs: 10, covers: [] })
     expect(book.add({ ...bobs, signature: s0.signature })).toBe('invalid')
+  })
+
+  it('a copy of a held statement is known without a signature check; a copy with other signature bytes, or a stranger\'s forgery, changes nothing', () => {
+    const book = new AnchorBook(logId, domain)
+    const a = chain(alice)
+    const [s0, s1] = [a.next(10, [[id(1), 1]]), a.next(20)]
+    const waiting = a.next(40)
+    expect(book.add(s0)).toBe('added')
+    expect(book.add(waiting)).toBe('waiting')
+    const checks = () => perfCounters()['mldsa65.verify:chronolog/anchor/v1'] ?? 0
+    const memo = () => perfCounters()['mldsa65.memo:chronolog/anchor/v1'] ?? 0
+    const before = checks() + memo()
+    expect(book.add({ ...s0 })).toBe('known')
+    expect(book.add({ ...waiting })).toBe('known')
+    expect(checks() + memo()).toBe(before)
+    // The same body with altered signature bytes is checked, and refused
+    const forged = s0.signature.slice(); forged[7]! ^= 1
+    expect(book.add({ ...s0, signature: forged })).toBe('invalid')
+    expect(book.equivocations).toHaveLength(0)
+    // A forged statement of a signer the book does not know leaves no trace of that signer
+    const bobs = signAnchorStatement(bob, { logId, domain, seq: 0, prev: null, atMs: 10, covers: [] })
+    expect(book.add({ ...bobs, atMs: 11 })).toBe('invalid')
+    expect(book.signers()).toEqual([alice.publicKeyHex])
+    expect(book.add(s1)).toBe('added')
+    expect(book.latestAtMs(alice.publicKeyHex)).toBe(40)
   })
 
   it('a vote is acceptance when listed by the first statement past the window, a veto otherwise', () => {

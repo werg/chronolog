@@ -1,7 +1,7 @@
 import { LOG_CHECKPOINT_FORMAT, type LogCheckpointBase } from './log-session-checkpoint-format.js'
 import type { StoredLogEntry } from './log-session-types.js'
 import type { AnchorStatement } from './log-anchors.js'
-import { verifySignedFact, type SignedFact } from '@chronolog/kernel'
+import { computeFactId, type SignedFact } from '@chronolog/kernel'
 import { AUTHORITY_DOMAIN } from './datalog-authority.js'
 import type { LogSessionStore } from './log-session-store.js'
 import type { DomainSpec, LogChangeSource, DomainLogGenesis, PendingOutboxItem } from './log-session-types.js'
@@ -13,8 +13,8 @@ export interface LogSessionPersistenceAccess {
   readonly anchorCursors: Map<string, string>
   readonly checkpointBases: Map<string, LogCheckpointBase>
   ingestEntries(domain: string, entries: readonly StoredLogEntry[], source?: 'service' | 'store'): Promise<{ added: number; locked: boolean }>
-  /** Take statements into their books without folding; returns the domains that took any. */
-  takeAnchors(statements: readonly AnchorStatement[]): Set<string>
+  /** Take statements from the store into their books without folding (signatures not checked again); returns the domains that took any. */
+  takeStoredAnchors(statements: readonly AnchorStatement[]): Set<string>
   readonly store: LogSessionStore | null
   readonly logId: LogSession['logId']
   genesis: DomainLogGenesis | null
@@ -28,6 +28,19 @@ export interface LogSessionPersistenceAccess {
   readonly setGroupKey: LogSession['setGroupKey']
   changeSource: LogChangeSource
   notifyChange(domains: readonly string[]): void
+}
+
+/**
+ * Whether a fact read back from the store is the one stored under its key: its id (the SHA-256 of
+ * the signed fact, signature included) is the key. The store's integrity rule: what this device
+ * (or a sibling session over the same store) wrote, it verified before writing, so on reading it
+ * back nothing is verified again; a record must still be bound to its key (a torn, truncated or
+ * misfiled record is dropped, and the service or a peer supplies the fact again). Whoever can write
+ * the store can replace its keys, cursors and facts anyway: a signature check there would protect
+ * nothing that this check does not.
+ */
+function storedFactIntact(id: string, fact: SignedFact): boolean {
+  try { return computeFactId(fact) === id } catch { return false }
 }
 
 export async function restore(session: LogSessionPersistenceAccess): Promise<void> {
@@ -47,12 +60,12 @@ export async function restore(session: LogSessionPersistenceAccess): Promise<voi
       if (b.format === LOG_CHECKPOINT_FORMAT && b.logId === session.logId && b.domain === d) session.checkpointBases.set(d,b)
       else { session.serviceCursors.delete(d); session.anchorCursors.delete(d); session.store?.dropCheckpointBase(d) }
     }
-    session.takeAnchors(loaded.anchors)
+    session.takeStoredAnchors(loaded.anchors)
     for (const domain of [AUTHORITY_DOMAIN, ...session.domainSpecs.keys()]) await session.ingestEntries(domain, loaded.received.filter(e => e.domain === domain), 'store')
   for (const [domain,facts] of loaded.facts) {
     const known = session.knownFacts.get(domain)
     if (!known) continue
-    for (const [id,fact] of facts) if (!known.has(id) && verifySignedFact(fact)) { known.set(id,fact); session.ingestClaims(fact) }
+    for (const [id,fact] of facts) if (!known.has(id) && storedFactIntact(id, fact)) { known.set(id,fact); session.ingestClaims(fact) }
   }
   for (const item of loaded.outbox) {
     session.pendingOutbox.push({
@@ -85,7 +98,7 @@ export async function syncFromStore(session: LogSessionPersistenceAccess): Promi
   try {
     session.genesis ??= loaded.genesis as DomainLogGenesis
     if (session.genesis.logId !== session.logId || computeGenesisLogId(session.genesis) !== session.logId) throw new Error('SESSION_STORE_GENESIS_MISMATCH')
-    const anchored = session.takeAnchors(loaded.anchors)
+    const anchored = session.takeStoredAnchors(loaded.anchors)
     const authority = await session.ingestEntries(AUTHORITY_DOMAIN,loaded.received.filter(e => e.domain === AUTHORITY_DOMAIN), 'store')
     // A sibling's cursors only page the service: take the further one's place (pulling again is harmless)
     const advance = (domain:string) => {
@@ -101,7 +114,7 @@ export async function syncFromStore(session: LogSessionPersistenceAccess): Promi
       const received = await session.ingestEntries(domain, loaded.received.filter(e => e.domain === domain), 'store')
       let added = received.added
       for (const [id,f] of loaded.facts.get(domain) ?? []) {
-        if (known.has(id) || !verifySignedFact(f)) continue
+        if (known.has(id) || !storedFactIntact(id, f)) continue
         known.set(id,f)
         session.ingestClaims(f)
         added++

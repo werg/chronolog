@@ -113,7 +113,7 @@ copying the keyed maps an op extends (`{ ...members, [pk]: record }`, a group ep
 the VM copies N references and the host hashes one N-entry node (≈ 100 B per entry). Bucketed maps
 removed most of that term (below).
 
-**Signature verification after the PQ cutover.** The current verifier is the portable FIPS 204 ML-DSA-65 implementation, with a bounded digest-keyed memo shared by asynchronous entrypoints and synchronous reducers. `pnpm test:mldsa65-differential` checks it against native OpenSSL; the old curve-specific benchmark and differential harness have been removed. Re-measure signing, verification, cold merge and large-group costs with full-size PQ keys.
+**Signature verification after the PQ cutover.** Every runtime signs and verifies ML-DSA-65 with one module, `packages/protocol/wasm/mldsa65.wasm` (RustCrypto `ml-dsa` 0.1.2, built by `tools/build-mldsa-wasm.mjs`), synchronously, with a bounded digest-keyed memo shared by asynchronous entrypoints and synchronous reducers. It holds expanded signing keys and verifying keys (the matrix Â) in bounded caches. `mldsa65-noble.test.ts` checks it against noble and `pnpm test:mldsa65-differential` against native OpenSSL. Costs and the signature census of a page are in [PQC at scale](PQC_AT_SCALE.md); `bench/mldsa.bench.ts` re-measures them.
 
 **Bucketed keyed maps.** `$admission.members` and each flat epoch's `boxes` are stored as
 `{ [pk.slice(0, 2)]: { [pk]: record } }` (CRDT contract, "Member and lockbox maps"; one
@@ -393,6 +393,13 @@ established in the same execution context.
   device authored, is bound to that id by hashing its core bytes but not ML-DSA-65-verified again;
   own pending ops reuse the plaintext kept in their `local-pending` record and are not decrypted.
   Envelopes received from peers are always decrypted and fully verified.
+- *Own-store records of a `LogSession`.* Entries, facts and anchor statements are written to the
+  session store only after they verified, so `LogSession.open` and `syncFromStore` (sibling tabs
+  over one store) check their shape and their binding to their key (an entry's body hashes to its
+  id; a fact record's id is `computeFactId` of the fact, signature included), never a signature:
+  a reopen makes no ML-DSA-65 verification (`log-session-robustness.test.ts`). The authority view
+  folds facts it took as verified without checking them again on each refold. Whoever can write
+  the store can replace its keys, cursors and facts anyway.
 - *CAS preload* indexes nodes by key and decodes them on first read (hash = key).
 - *IndexedDB record envelope v2* is `u8 2 | u16 keyLen | key | u32 CRC-32 | value`: key binding
   plus a corruption check, no SHA-256 or canonical CBOR per record.

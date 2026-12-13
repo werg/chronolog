@@ -26,8 +26,8 @@
   {
     "id": "finality-unsigned-statement-taken",
     "source": "packages/peer-session/src/log-anchors.ts",
-    "find": "if (s.logId !== this.logId || s.domain !== this.domain || !verifyAnchorStatement(s)) return 'invalid'",
-    "replace": "if (s.logId !== this.logId || s.domain !== this.domain || anchorStatementProblem(s) !== null) return 'invalid'",
+    "find": "if (!signatureChecked && !verifyAnchorStatement(s)) return 'invalid'",
+    "replace": "if (!signatureChecked && s === null) return 'invalid'",
     "suite": "packages/peer-session/src/log-anchors.test.ts",
     "test": "chain per signer: link, hold past a gap, record equivocation and ignore the fork"
   },

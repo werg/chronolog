@@ -47,7 +47,7 @@ export class LogAuthorityView {
   /** The authority facts held (refused ones included). */
   facts(): ReadonlyMap<string, SignedFact> { return this.#facts }
 
-  /** Take authority facts (already checked); returns how many were new. */
+  /** Take authority facts whose signatures the caller verified (they are not checked again on any refold); returns how many were new. */
   ingest(facts: readonly SignedFact[]): number {
     let added = 0
     for (const fact of facts) {
@@ -69,7 +69,7 @@ export class LogAuthorityView {
   }
 
   #refold(): void {
-    this.#timeline = evaluateLogAuthority(this.#genesis, [...this.#facts].filter(([id]) => !this.#excluded.has(id)).map(([, f]) => f))
+    this.#timeline = evaluateLogAuthority(this.#genesis, [...this.#facts].filter(([id]) => !this.#excluded.has(id)).map(([, f]) => f), undefined, true)
     this.#times.clear()
     this.#version++
   }

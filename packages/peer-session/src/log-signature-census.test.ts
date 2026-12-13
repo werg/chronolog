@@ -22,6 +22,8 @@ import { clearMLDSA65Memo } from '@chronolog/protocol'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { LogApplicationSession } from './log-application.js'
+// Loaded now: the mesh imports it lazily, and that import resolves in real time while the fake clock runs on
+import './log-rtc.js'
 import { wantedNeighbours } from './log-peer-mesh.js'
 import { LOG_SERVICE_METHODS, LogService, LogSession, admitPrincipal, createLog, createLogIdentity, type LogPrincipalIdentity, type LogServiceApi, type RelayedSignal } from './log-session.js'
 import { createMemoryRtcNetwork } from './memory-rtc.js'
@@ -114,7 +116,8 @@ async function census(members: number) {
   }
   const keys = identities.map(id => id.publicKeyHex)
   const wantedPairs = new Set<string>()
-  keys.forEach((k, i) => { for (const n of wantedNeighbours(k, keys)) { const j = keys.indexOf(n); wantedPairs.add(i < j ? `${i}|${j}` : `${j}|${i}`) } })
+  // The memory network keys a pair by its member indices in string order
+  keys.forEach((k, i) => { for (const n of wantedNeighbours(k, keys)) { const j = keys.indexOf(n); wantedPairs.add(String(i) < String(j) ? `${i}|${j}` : `${j}|${i}`) } })
   const missing = (i?: number) => { const held = new Set(network.links()); return [...wantedPairs].filter(p => !held.has(p) && (i === undefined || p.split('|').includes(String(i)))).length }
   const phases: Record<string, unknown> = {}
   let wall = 0, sim = 0
