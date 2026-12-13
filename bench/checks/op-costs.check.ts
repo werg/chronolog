@@ -1,0 +1,271 @@
+/**
+ * Signatures, verifications and bytes per page-log operation (Track Q, 2026-12-13).
+ *
+ * A page of three members over a metered service in process (`page-harness.ts`): the owner (0), a
+ * writer (1) and a reader (2); a public `feed` domain and a private `secret` domain held by writers.
+ * For each operation it records, per operation and averaged over `REPS` repetitions:
+ *  - ML-DSA-65 signatures and their bytes, verification requests, arithmetic verifications in this
+ *    process, the verifications a deployment does (one per actor and signature) and same-actor
+ *    repeats, by call site (`sig-trace.ts`),
+ *  - service requests and their HTTP-wire bytes, pushed-stream batches, link frames and bytes,
+ *  - device and service store writes (bytes) and reads, SHA-256 bytes, QuickJS calls.
+ * Operations: author a public / private fact (local), its upload (`sync`), its receipt by another
+ * member through the service, a presence update, a signal frame, an admission; with the peer mesh,
+ * the receipt of a fact over a link while the receiver cannot pull from the service.
+ *
+ * Every number gated is a counter (`BUDGET` below); wall times are printed only. Prints one
+ * `OP_COSTS` JSON line and a Markdown call-site table per operation (`BENCH_TABLES=1`).
+ */
+import { perfCounters, utf8 } from '../../packages/canonical/src/index.js'
+import { QuickJsSandbox } from '../../packages/materializer/src/index.js'
+import { ContentAddressedStore, MemoryBytesStore } from '../../packages/records/src/index.js'
+import { afterAll, describe, expect, it } from 'vitest'
+import { LogApplicationSession } from '../../packages/peer-session/src/log-application.js'
+import { LogService, LogSession, admitPrincipal, createLog, createLogIdentity, generateEpochKey, groupEpoch } from '../../packages/peer-session/src/log-session.js'
+import { CountingBytesStore, meteredHost, meteredRtcNetwork, meterTotals, newMeter, pushHub, resetLinks, resetMeter, type Meter } from './page-harness.js'
+import { SigTrace, siteTable, type SigSummary } from './sig-trace.js'
+import { BUDGET } from './budgets.js'
+
+const REPS = Number(process.env.BENCH_OP_REPS ?? 4)
+const SECRET = 'c3'.repeat(32)
+const PROGRAM = 'export default { reduce(state, tx) { return { ok: true, state: [...(state ?? []), tx.payload] } }, query(state) { return state ?? [] } }'
+const trace = new SigTrace()
+afterAll(() => trace.stop())
+
+interface Costs {
+  readonly sig: SigSummary
+  readonly requests: number
+  readonly wireSent: number
+  readonly wireReceived: number
+  readonly pushedBytes: number
+  readonly linkFrames: number
+  readonly linkBytes: number
+  readonly deviceStoreWriteBytes: number
+  readonly deviceStoreWrites: number
+  readonly serviceStoreWriteBytes: number
+  readonly serviceStoreReads: number
+  readonly shaBytes: number
+  readonly vmCalls: number
+  readonly ms: number
+  readonly byMethod: Record<string, number>
+}
+
+async function makePage(n: number, options: { readonly mesh?: boolean } = {}) {
+  const serviceStore = new CountingBytesStore()
+  const service = new LogService({ identity: createLogIdentity(), store: serviceStore })
+  const identities = Array.from({ length: n }, () => createLogIdentity())
+  const owner = identities[0]!
+  const secretKey = generateEpochKey()
+  const genesis = await createLog(service, {
+    creator: owner,
+    domains: [
+      { domain: 'feed', label: 'public', isDefaultDomain: true, topics: ['feed'] },
+      { domain: 'secret', label: SECRET, isDefaultDomain: false, topics: ['notes'] },
+    ],
+    initialAuthority: [{ relation: 'group_policy', group: SECRET, policy: { roles: ['writer'] } }],
+    initialGroups: [groupEpoch(SECRET, secretKey)],
+  })
+  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+  const setup = new LogSession({ logId: genesis.logId, identity: owner, host: service, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() } })
+  setup.setGroupKey(SECRET, 1, secretKey)
+  await setup.bootFromHost()
+  const module = `cas:sha256-${await cas.put(utf8(PROGRAM), [], 'public')}`
+  for (const [domain, topic] of [['feed', 'feed'], ['secret', 'notes']] as const) {
+    expect((await setup.bindTopic({ domain, topic, module, initialState: [] })).ok).toBe(true)
+  }
+  // 0 owner, 1 writer (holds the secret group), the rest readers
+  for (let i = 1; i < n; i++) await admitPrincipal(service, genesis.logId, { admitter: owner, principalHex: identities[i]!.publicKeyHex, role: i === 1 ? 'writer' : 'reader' })
+  const watchers = pushHub(service)
+  const meters: Meter[] = identities.map(() => newMeter())
+  const gates = identities.map(() => ({ paused: false }))
+  const stores = identities.map(() => new CountingBytesStore())
+  const rtc = meteredRtcNetwork()
+  const apps: LogApplicationSession[] = []
+  for (let i = 0; i < n; i++) {
+    const app = await LogApplicationSession.open({
+      genesis, identity: identities[i]!, host: meteredHost(service, watchers, meters[i]!, { gate: gates[i]! }), store: stores[i]!, syncIntervalMs: 0,
+      ...(options.mesh === true ? { peers: { createPeerConnection: rtc.network.createPeerConnection(String(i)), ice: { iceServers: [{ urls: 'stun:stun.example.test' }] }, retry: { baseMs: 1_000, maxMs: 8_000 }, lingerMs: 500, timeoutMs: 30_000 } } : {}),
+    })
+    if (i <= 1) app.session.setGroupKey(SECRET, 1, secretKey)
+    await app.sync()
+    apps.push(app)
+  }
+  for (const app of apps) await app.sync()
+
+  /** Measure `fn` (run `reps` times, each its own operation): counters per operation. */
+  const measure = async (reps: number, fn: (rep: number) => Promise<void>): Promise<Costs> => {
+    for (const m of meters) resetMeter(m)
+    for (const s of [serviceStore, ...stores]) s.resetCounts()
+    resetLinks(rtc.links)
+    const c0 = perfCounters()
+    const t0 = performance.now()
+    const { sig } = await trace.measure(async () => { for (let r = 0; r < reps; r++) await fn(r) })
+    const ms = performance.now() - t0
+    const c1 = perfCounters()
+    const d = (k: string) => ((c1[k] ?? 0) - (c0[k] ?? 0))
+    const vmCalls = Object.keys(c1).filter(k => /^vm\.[a-zA-Z]+$/u.test(k) && !k.startsWith('vm.newContext') && !k.startsWith('vm.image')).reduce((n, k) => n + d(k), 0)
+    const t = meterTotals(meters)
+    const per = (x: number) => Math.round((x / reps) * 100) / 100
+    const scale = (s: SigSummary): SigSummary => ({
+      ...s,
+      signs: per(s.signs), signedBytes: per(s.signedBytes), verifyRequests: per(s.verifyRequests), verifiesFull: per(s.verifiesFull),
+      verifiesMemo: per(s.verifiesMemo), verifiesDeployed: per(s.verifiesDeployed), redundant: per(s.redundant),
+      byActor: Object.fromEntries(Object.entries(s.byActor).map(([k, v]) => [k, { signs: per(v.signs), verifiesDeployed: per(v.verifiesDeployed), redundant: per(v.redundant) }])) as SigSummary['byActor'],
+      sites: s.sites.map(r => ({ ...r, calls: per(r.calls), full: per(r.full), memo: per(r.memo), redundant: per(r.redundant), bytes: per(r.bytes) })),
+    })
+    return {
+      sig: scale(sig),
+      requests: per(t.requests), wireSent: per(t.sentBytes), wireReceived: per(t.receivedBytes), pushedBytes: per(t.pushedBytes),
+      linkFrames: per(rtc.links.frames), linkBytes: per(rtc.links.bytes),
+      deviceStoreWrites: per(stores.reduce((n, s) => n + s.writes, 0)), deviceStoreWriteBytes: per(stores.reduce((n, s) => n + s.writeBytes, 0)),
+      serviceStoreWriteBytes: per(serviceStore.writeBytes), serviceStoreReads: per(serviceStore.reads),
+      shaBytes: per(d('sha256Sync.bytes')), vmCalls: per(vmCalls), ms: Math.round(ms / reps),
+      byMethod: Object.fromEntries(Object.entries(t.byMethod).map(([k, v]) => [k, per(v)])),
+    }
+  }
+  return { service, identities, apps, meters, gates, stores, rtc, measure, secretKey, genesis, close: async () => { for (const a of apps) await a.close().catch(() => undefined) } }
+}
+
+const results: Record<string, Costs> = {}
+const record = (name: string, c: Costs) => {
+  results[name] = c
+  const { sig, byMethod, ...rest } = c
+  console.log(`OP_COST ${name} ${JSON.stringify({ ...rest, signs: sig.signs, signedBytes: sig.signedBytes, verifyRequests: sig.verifyRequests, verifiesFull: sig.verifiesFull, verifiesDeployed: sig.verifiesDeployed, redundant: sig.redundant, byActor: sig.byActor, byMethod })}`)
+  if (process.env.BENCH_TABLES === '1') console.log(`\n#### ${name}\n\n${siteTable(sig)}\n`)
+}
+
+/** Gate a measured operation against its budget: every listed counter at most its ceiling. */
+function gate(name: string): void {
+  const budget = BUDGET.opCosts[name]
+  if (budget === undefined) throw new Error(`no budget for ${name} in bench/checks/budgets.ts`)
+  const c = results[name]!
+  const value = (k: string): number => {
+    if (k in c.sig) return (c.sig as unknown as Record<string, number>)[k]!
+    return (c as unknown as Record<string, number>)[k]!
+  }
+  const over = Object.entries(budget).filter(([k, max]) => value(k) > max).map(([k, max]) => `${k}=${value(k)} > ${max}`)
+  expect(over, `${name} over budget (bench/checks/budgets.ts)`).toEqual([])
+}
+
+describe('signatures and bytes per page-log operation', () => {
+  it('service path: author, upload, receive, presence, signal, admission', async () => {
+    const page = await makePage(3)
+    const [owner, writer, reader] = page.apps as [LogApplicationSession, LogApplicationSession, LogApplicationSession]
+    try {
+      // Warm up the write path (module loads, first anchors) before measuring
+      await owner.write('feed', 'add', 'warm')
+      await owner.sync()
+      await writer.sync()
+      await reader.sync()
+
+      const ids: string[] = []
+      record('authorPublic', await page.measure(REPS, async r => { ids.push((await writer.write('feed', 'add', `public ${r}`)).id) }))
+      // Per fact: one upload and one receipt carry the REPS facts
+      record('uploadPublic', perFact(await page.measure(1, async () => { await writer.sync() }), REPS))
+      record('receivePublicViaService', perFact(await page.measure(1, async () => { await reader.sync() }), REPS))
+      expect((await reader.query<unknown[]>('feed', null)).length).toBe(1 + REPS)
+
+      record('authorPrivate', await page.measure(REPS, async r => { await writer.write('notes', 'add', { text: `private ${r}` }) }))
+      record('uploadPrivate', perFact(await page.measure(1, async () => { await writer.sync() }), REPS))
+      record('receivePrivateViaService', perFact(await page.measure(1, async () => { await owner.sync() }), REPS))
+      expect((await owner.query<unknown[]>('notes', null)).length).toBe(REPS)
+
+      // Presence: one update seen by both other members (relay only: no mesh here)
+      for (const app of page.apps) app.presence.start()
+      await new Promise(resolve => setTimeout(resolve, 500))
+      let seen = 0
+      const off = [owner, reader].map(app => app.presence.onChange(() => { seen += 1 }))
+      record('presenceUpdate', await page.measure(REPS, async r => {
+        const before = seen
+        await writer.presence.set({ cursor: r })
+        await waitFor(() => owner.presence.get(writer.publicKeyHex) !== undefined && reader.presence.get(writer.publicKeyHex) !== undefined && seen >= before + 2)
+      }))
+      for (const o of off) o()
+
+      // A signal frame to a topic both other members joined
+      const got: number[] = [0, 0]
+      const stop = new AbortController()
+      for (const [i, app] of [owner, reader].entries()) void (async () => { for await (const _ of app.signals.subscribe({ topics: ['feed'], signal: stop.signal })) got[i]! += 1 })()
+      await new Promise(resolve => setTimeout(resolve, 200))
+      record('signalFrame', await page.measure(REPS, async r => {
+        const target = r + 1
+        await writer.signals.send('feed', { r })
+        await waitFor(() => got[0]! >= target && got[1]! >= target)
+      }))
+      stop.abort()
+
+      // Admission of a new reader (the owner's authority fact; lockboxes go out once final)
+      record('admitMember', await page.measure(REPS, async () => {
+        await owner.admitMember({ principalHex: createLogIdentity().publicKeyHex, role: 'reader' })
+      }))
+      // The same admission on a log of 40 more members: an O(1) admission costs the same
+      for (let i = 0; i < 40; i++) await admitPrincipal(page.service, page.genesis.logId, { admitter: page.identities[0]!, principalHex: createLogIdentity().publicKeyHex, role: 'reader' })
+      await owner.sync()
+      record('admitMemberAt50', await page.measure(REPS, async () => {
+        await owner.admitMember({ principalHex: createLogIdentity().publicKeyHex, role: 'reader' })
+      }))
+      for (const name of ['admitMemberAt50', 'authorPublic', 'uploadPublic', 'receivePublicViaService', 'authorPrivate', 'uploadPrivate', 'receivePrivateViaService', 'presenceUpdate', 'signalFrame', 'admitMember']) gate(name)
+    } finally {
+      await page.close()
+    }
+  })
+
+  it('peer path: a fact received over a link while the receiver cannot pull', async () => {
+    const page = await makePage(2, { mesh: true })
+    const [owner, writer] = page.apps as [LogApplicationSession, LogApplicationSession]
+    try {
+      await waitFor(() => page.rtc.network.links().length === 1 && owner.peers.list().length === 1 && writer.peers.list().length === 1, 30_000)
+      await writer.write('feed', 'add', 'warm')
+      await waitFor(() => owner.session.peerItems('feed').length === 1, 20_000)
+      // As deployed: the link carries the fact and the service's change notice still reaches the owner
+      record('receivePublicViaPeer', await page.measure(REPS, async r => {
+        await writer.write('feed', 'add', `peer ${r}`)
+        await waitFor(() => owner.session.peerItems('feed').length === 2 + r, 20_000)
+      }))
+      // The owner reads only what the link carries: its pulls are refused meanwhile
+      page.gates[0]!.paused = true
+      record('receivePublicViaPeerOnly', await page.measure(REPS, async r => {
+        await writer.write('feed', 'add', `peer only ${r}`)
+        await waitFor(() => owner.session.peerItems('feed').length === 2 + REPS + r, 20_000)
+      }))
+      page.gates[0]!.paused = false
+      gate('receivePublicViaPeer')
+      gate('receivePublicViaPeerOnly')
+    } finally {
+      await page.close()
+    }
+  })
+
+  afterAll(() => {
+    if (process.env.BENCH_JSON !== undefined) {
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      void import('node:fs').then(fs => fs.writeFileSync(process.env.BENCH_JSON!, JSON.stringify(results, null, 2)))
+    }
+  })
+})
+
+function perFact(c: Costs, n: number): Costs {
+  const per = (x: number) => Math.round((x / n) * 100) / 100
+  const s = c.sig
+  return {
+    ...c,
+    sig: {
+      ...s, signs: per(s.signs), signedBytes: per(s.signedBytes), verifyRequests: per(s.verifyRequests), verifiesFull: per(s.verifiesFull),
+      verifiesMemo: per(s.verifiesMemo), verifiesDeployed: per(s.verifiesDeployed), redundant: per(s.redundant),
+      byActor: Object.fromEntries(Object.entries(s.byActor).map(([k, v]) => [k, { signs: per(v.signs), verifiesDeployed: per(v.verifiesDeployed), redundant: per(v.redundant) }])) as SigSummary['byActor'],
+      sites: s.sites.map(r => ({ ...r, calls: per(r.calls), full: per(r.full), memo: per(r.memo), redundant: per(r.redundant), bytes: per(r.bytes) })),
+    },
+    byMethod: Object.fromEntries(Object.entries(c.byMethod).map(([k, v]) => [k, per(v)])),
+    requests: per(c.requests), wireSent: per(c.wireSent), wireReceived: per(c.wireReceived), pushedBytes: per(c.pushedBytes),
+    linkFrames: per(c.linkFrames), linkBytes: per(c.linkBytes), deviceStoreWrites: per(c.deviceStoreWrites), deviceStoreWriteBytes: per(c.deviceStoreWriteBytes),
+    serviceStoreWriteBytes: per(c.serviceStoreWriteBytes), serviceStoreReads: per(c.serviceStoreReads), shaBytes: per(c.shaBytes), vmCalls: per(c.vmCalls), ms: Math.round(c.ms / n),
+  }
+}
+
+async function waitFor(cond: () => boolean, timeoutMs = 10_000): Promise<void> {
+  const until = Date.now() + timeoutMs
+  while (!cond()) {
+    if (Date.now() > until) throw new Error('WAIT_TIMEOUT')
+    await new Promise(resolve => setTimeout(resolve, 5))
+  }
+}

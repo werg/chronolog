@@ -32,6 +32,7 @@ import {
   createLogIdentity,
   createLogServiceHandler,
   createSqlLogStorage,
+  notaryPolicy,
   openLogServiceHost,
 } from '@chronolog/peer-session/log-service'
 
@@ -104,6 +105,10 @@ async function pageLog() {
   const owner = createLogIdentity()
   const genesis = await createLog(host, {
     creator: owner,
+    // The host notary anchors alone (Tendriller's default): checkpoints are published from the final
+    // prefix, so the cold reader's checkpoint needs the writes final. The window outlasts a 256-write
+    // batch under load: a fact uploaded after an anchor past its time is refused as late
+    settlement: notaryPolicy((await host.info()).anchorKeyHex, { slackMs: 120_000, intervalMs: 0 }),
     domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['counter'] }],
   })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
@@ -173,6 +178,9 @@ async function benchColdReader(n: number) {
   }
   await writer.sync()
   const authorMs = performance.now() - tw
+  // Final, then the owner device publishes the checkpoint on its next sync
+  await writer.whenFinal('app')
+  await writer.sync()
   await writer.close()
 
   const modes: Record<string, unknown> = {}

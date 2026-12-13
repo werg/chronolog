@@ -61,6 +61,7 @@ import {
   replayAuthority,
   delegationViewEntries,
 } from '@chronolog/peer-session'
+import { notaryPolicy } from '@chronolog/peer-session/log-service'
 import type { AuthorityAssertion, AuthorityGenesis, DelegationGrant, SourceGenesis } from '@chronolog/peer-session'
 import {
   buildProllyTree,
@@ -576,7 +577,12 @@ async function measureKeyDelivery(members: number): Promise<{ readonly deliver: 
   const owner = createLogIdentity()
   const group = 'd'.repeat(64)
   const key = generateEpochKey()
-  const genesis = await createLog(service, { creator: owner, domains: [{ domain: 'notes', label: group, isDefaultDomain: true, topics: ['notes'] }], initialGroups: [groupEpoch(group, key)] })
+  // Keys go out on the final authority only (log-application.ts #recipients): the service anchors
+  // alone with a short window, so the admissions become final within the check
+  const genesis = await createLog(service, {
+    creator: owner, settlement: notaryPolicy(service.info().anchorKeyHex, { slackMs: 1_000, intervalMs: 0 }),
+    domains: [{ domain: 'notes', label: group, isDefaultDomain: true, topics: ['notes'] }], initialGroups: [groupEpoch(group, key)],
+  })
   const open = () => LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
   const admin = await open()
   admin.session.setGroupKey(group, 1, key)
@@ -593,7 +599,10 @@ async function measureKeyDelivery(members: number): Promise<{ readonly deliver: 
     assert(res.ok, `bench admission at ${members} rejected`)
   }
   take()
+  // Delivery waits for the admissions to be final, then goes out in the sync after (counted together)
   const start = performance.now()
+  await admin.sync()
+  await admin.whenFinal('authority')
   await admin.sync()
   const deliverMs = performance.now() - start
   const deliver = take()
@@ -602,6 +611,7 @@ async function measureKeyDelivery(members: number): Promise<{ readonly deliver: 
   again.session.setGroupKey(group, 1, key)
   await again.sync()
   const fresh = take()
+  // The removal's rotation seals to every remaining member once their admissions are final (they are)
   await again.removeMember(device(0))
   const rotate = take()
   await again.close()
@@ -621,7 +631,7 @@ async function checkKeyDeliveryRequests(): Promise<Record<string, number>> {
   assert(n(at1000.deliver, 'storeLockboxes') <= 6, `delivering 1,000 lockboxes took ${n(at1000.deliver, 'storeLockboxes')} uploads`)
   assert(n(at1000.deliver, 'storeLockboxes') >= 2, 'delivering 1,000 lockboxes must split its upload within LOG_BATCH_BYTES')
   assert(n(at1000.rotate, 'storeLockboxes') >= 1, 'a rotation at 1,000 members must split its lockboxes within LOG_BATCH_BYTES')
-  // Wall time, generous: sealing 1,000 ML-KEM lockboxes dominates
+  // Wall time, generous: sealing 1,000 ML-KEM lockboxes dominates (with the 1 s settlement window)
   assert(at1000.deliverMs <= 15_000, `delivering keys to 1,000 members took ${Math.round(at1000.deliverMs)} ms (> 15 s)`)
   return {
     deliverRequests100: Object.values(at100.deliver).reduce((a, b) => a + b, 0),
@@ -751,10 +761,13 @@ async function checkLogSessionBatchedCatchup(): Promise<Record<string, number>> 
   })
   // 15 commands, a checkpoint at the height that settles them, then 15 more after it. A statement
   // settles a whole submitted batch, so the checkpoint height is read from the settled entries.
+  // Author times are current: once a device has published anchors, a fact dated before them is
+  // refused as late, so backdated commands would leave the second batch out of every fold
   const N = 30
+  const T0 = Date.now()
   const author = async (from: number, to: number) => {
     for (let i = from; i < to; i++) {
-      await aliceS.authorCommand({ domain: 'app', topic: 'counter', command: 'inc', input: {}, authorTimeMs: 1_700_000_001_000 + i })
+      await aliceS.authorCommand({ domain: 'app', topic: 'counter', command: 'inc', input: {}, authorTimeMs: T0 + i })
     }
   }
   await author(0, 15)
@@ -767,8 +780,10 @@ async function checkLogSessionBatchedCatchup(): Promise<Record<string, number>> 
   await aliceS.syncWithHost()
 
   // A boot takes only delta entries that continue the session's verified chain: these 15 follow a
-  // checkpoint it has not verified, so the boot folds none of them and the next sync folds the whole
-  // chain from the session's cursor ONCE per entry (30), NEVER O(k^2)
+  // checkpoint it has not installed, so it skips that delta and catches up with its own pull from
+  // the session's cursor (a boot pulls every domain), folding the chain ONCE per entry (30), NEVER
+  // O(k^2). The sync after it brings nothing new, yet folds the provisional suffix again: at most N
+  // (docs/PERFORMANCE.md, Track Q finding on idle syncs); the target is 0
   const bobBoot = new LogSession({
     logId: genesis.logId,
     identity: bob,
@@ -780,10 +795,11 @@ async function checkLogSessionBatchedCatchup(): Promise<Record<string, number>> 
   reduceCalls = 0
   await bobBoot.bootFromHost({ authenticated: true, trustedClaimers: new Set([alice.publicKeyHex]) })
   const bootReduceCalls = reduceCalls
-  assert(bootReduceCalls === 0, `a boot must not fold a delta that does not continue its verified chain, got reduceCalls=${bootReduceCalls}`)
+  assert(bootReduceCalls === N, `a boot must fold its catch-up once per entry, expected reduceCalls=${N}, got ${bootReduceCalls}`)
+  reduceCalls = 0
   await bobBoot.syncWithHost()
   const bootSyncReduceCalls = reduceCalls
-  assert(bootSyncReduceCalls === N, `the sync after a boot expected reduceCalls=${N} (once per entry), got ${bootSyncReduceCalls}`)
+  assert(bootSyncReduceCalls <= N, `the sync after a boot brings nothing new: expected reduceCalls<=${N}, got ${bootSyncReduceCalls}`)
 
   // Full sequenced pullAfter of 30 entries must run reduce ONCE per entry (30), NEVER O(N^2) = 465!
   const bobPull = new LogSession({

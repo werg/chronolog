@@ -59,7 +59,7 @@
     "demo:build": "node examples/playground/build.mjs",
     "demo:test": "playwright test --config examples/playground/playwright.config.mjs",
     "bench": "tsx bench/sync.bench.ts",
-    "bench:check": "tsx tools/check-bench-regression.ts",
+    "bench:check": "tsx tools/check-bench-regression.ts && vitest run --config vitest.bench.config.ts",
     "bench:kernel": "tsx bench/kernel.bench.ts",
     "bench:kernel:check": "tsx bench/kernel.bench.ts --check",
     "test:mldsa65-differential": "vitest run packages/protocol/src/mldsa65-differential.test.ts",

@@ -1,0 +1,41 @@
+/**
+ * Counter budgets of `bench/checks` (`pnpm bench:check`). Each entry is a ceiling a measured
+ * counter must not exceed; a regression fails the check. Set on 2026-12-13 from the measured values
+ * (docs/PERFORMANCE.md, "2026-12-13 Track Q findings") with headroom for background timers: counts
+ * at 1.25x + 1, bytes at 1.2x. A zero means the operation must not do that at all (a local write
+ * makes no request and verifies nothing). Lower a budget when an improvement lands.
+ */
+export const BUDGET = {
+  /** Per operation (`op-costs.check.ts`); upload and receipt counters are per fact carried. */
+  opCosts: {
+    authorPublic: { signs: 2.25, verifiesDeployed: 0, verifyRequests: 0, requests: 0, serviceStoreReads: 0, signedBytes: 2700, wireSent: 0, wireReceived: 0, linkBytes: 0 },
+    uploadPublic: { signs: 1.31, verifiesDeployed: 3.81, verifyRequests: 5.06, requests: 2.25, serviceStoreReads: 4.12, signedBytes: 700, wireSent: 8800, wireReceived: 13400, linkBytes: 0 },
+    receivePublicViaService: { signs: 1.62, verifiesDeployed: 2.88, verifyRequests: 2.88, requests: 2.25, serviceStoreReads: 2.56, signedBytes: 2500, wireSent: 6900, wireReceived: 6800, linkBytes: 0 },
+    authorPrivate: { signs: 2.25, verifiesDeployed: 0, verifyRequests: 0, requests: 0, serviceStoreReads: 0, signedBytes: 2800, wireSent: 0, wireReceived: 0, linkBytes: 0 },
+    uploadPrivate: { signs: 2.56, verifiesDeployed: 5.06, verifyRequests: 10.06, requests: 2.25, serviceStoreReads: 3.81, signedBytes: 3400, wireSent: 17900, wireReceived: 31600, linkBytes: 0 },
+    receivePrivateViaService: { signs: 1.62, verifiesDeployed: 6, verifyRequests: 7.25, requests: 2.25, serviceStoreReads: 4.44, signedBytes: 2000, wireSent: 5000, wireReceived: 25100, linkBytes: 0 },
+    presenceUpdate: { signs: 2.25, verifiesDeployed: 3.5, verifyRequests: 4.75, requests: 2.25, serviceStoreReads: 0, signedBytes: 2700, wireSent: 8900, wireReceived: 100, linkBytes: 0 },
+    signalFrame: { signs: 2.25, verifiesDeployed: 3.5, verifyRequests: 4.75, requests: 2.25, serviceStoreReads: 0, signedBytes: 2600, wireSent: 8800, wireReceived: 100, linkBytes: 0 },
+    // An admission costs the same at 5 and at 50 members (was 30.5 and 164.5 verification requests)
+    admitMember: { signs: 2.25, verifiesDeployed: 3.5, verifyRequests: 4.75, requests: 3.5, serviceStoreReads: 6, signedBytes: 7400, wireSent: 13800, wireReceived: 27800, linkBytes: 0 },
+    admitMemberAt50: { signs: 2.25, verifiesDeployed: 3.5, verifyRequests: 4.75, requests: 3.5, serviceStoreReads: 6, signedBytes: 7400, wireSent: 13800, wireReceived: 27800, linkBytes: 0 },
+    receivePublicViaPeer: { signs: 5.06, verifiesDeployed: 6.94, verifyRequests: 13.5, requests: 10.06, serviceStoreReads: 8.5, signedBytes: 9100, wireSent: 29900, wireReceived: 32900, linkBytes: 23000 },
+    receivePublicViaPeerOnly: { signs: 3.5, verifiesDeployed: 5.06, verifyRequests: 8.5, requests: 7.25, serviceStoreReads: 6, signedBytes: 5300, wireSent: 18200, wireReceived: 18400, linkBytes: 17800 },
+  } as Record<string, Record<string, number>>,
+  /** Per page size: per member-minute ceilings, idle and active (`server-load.check.ts`, mesh on). */
+  serverLoad: {
+    '2': {
+      idle: { requestsPerMemberMinute: 0, storeReadsPerMemberMinute: 0, linkFramesPerMemberMinute: 8 },
+      active: { requestsPerMemberMinute: 7, storeReadsPerMemberMinute: 6.5, wireBytesPerMemberMinute: 51_000, linkFramesPerMemberMinute: 15 },
+    },
+    // Idle link frames were 150 a member-minute before frames stopped being forwarded inside a full mesh
+    '6': {
+      idle: { requestsPerMemberMinute: 0, storeReadsPerMemberMinute: 0, linkFramesPerMemberMinute: 40 },
+      active: { requestsPerMemberMinute: 5.5, storeReadsPerMemberMinute: 4.5, wireBytesPerMemberMinute: 40_000, linkFramesPerMemberMinute: 75 },
+    },
+    '12': {
+      idle: { requestsPerMemberMinute: 0, storeReadsPerMemberMinute: 0, linkFramesPerMemberMinute: 260 },
+      active: { requestsPerMemberMinute: 5, storeReadsPerMemberMinute: 3.5, wireBytesPerMemberMinute: 35_000, linkFramesPerMemberMinute: 340 },
+    },
+  } as Record<string, { readonly idle: Record<string, number>; readonly active: Record<string, number> }>,
+} as const
