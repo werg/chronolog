@@ -471,6 +471,8 @@ export interface LogPeersApi {
   connect(peer: string, options?: { readonly signal?: AbortSignal }): Promise<LogPeerLinkConnection>
   /** Resolves once every link's fact exchange is idle. */
   settled(): Promise<void>
+  /** Dials this device started, dials it made in answer to a peer's hello, and dials that failed. */
+  diagnostics(): { readonly dials: number; readonly answered: number; readonly failed: number }
   /**
    * Replace the ICE input (`peers.ice`) for the dials from now on, for example when the host's
    * TURN credentials were renewed. Open links keep theirs.
@@ -484,11 +486,18 @@ export { wantedNeighbours, DEFAULT_MAX_NEIGHBOURS } from './log-peer-mesh.js'
 /**
  * While the pushed stream will not open, the session reads the relay by plain request (no call held
  * open): every 10 s while it listens with no peer link (signals and rendezvous reach it only through
- * the relay), every 30 s otherwise, at least a minute in a hidden tab.
+ * the relay), every 30 s otherwise, at least a minute in a hidden tab; every second for a while
+ * after it relays a frame or a read brings signals.
  */
 const SIGNAL_READ_RELAY_MS = 10_000
 const SIGNAL_READ_MS = 30_000
 const SIGNAL_READ_HIDDEN_MS = 60_000
+/**
+ * For this long after the session relays a frame or a read brings signals (a rendezvous takes
+ * several round trips through the relay), it reads every `SIGNAL_READ_ACTIVE_MS`.
+ */
+const SIGNAL_READ_ACTIVE_WINDOW_MS = 30_000
+const SIGNAL_READ_ACTIVE_MS = 1_000
 /**
  * A member with links (signing no anchor statements) that hears the log's change notice waits this
  * long, then syncs only if no link brought facts or anchor statements around the notice (a writer
@@ -1041,6 +1050,7 @@ export class LogApplicationSession {
       connection: peer => app.#mesh?.connection(peer),
       connect: (peer, options) => app.#mesh === null ? Promise.reject(Object.assign(new Error('LOG_PEERS_DISABLED'), { code: 'LOG_PEERS_DISABLED' })) : app.#mesh.connect(peer, options),
       settled: () => app.#mesh?.settled() ?? Promise.resolve(),
+      diagnostics: () => app.#mesh?.diagnostics() ?? { dials: 0, answered: 0, failed: 0 },
       setIce: ice => {
         if (app.#mesh === null) throw Object.assign(new Error('LOG_PEERS_DISABLED'), { code: 'LOG_PEERS_DISABLED' })
         app.#ice = ice
@@ -2717,6 +2727,7 @@ export class LogApplicationSession {
     this.#syncing = this.#runSync(boot).finally(() => {
       this.#syncing = null
       if (this.#closed) return
+      this.#scheduleAnchorDue()
       if (this.#syncAgain) {
         this.#syncAgain = false
         void this.#cycle()
@@ -2743,6 +2754,42 @@ export class LogApplicationSession {
       }
     })
     return this.#syncing
+  }
+
+  #anchorTimer: ReturnType<typeof setTimeout> | null = null
+  #anchorTimerAt = Number.POSITIVE_INFINITY
+  /** Consecutive anchor wakes that found the statement already overdue (backs the timer off). */
+  #anchorOverdue = 0
+
+  /**
+   * A signer's statements fall due with time alone (its closing statement once a window passes),
+   * and no write or notice need come then: one debounced timer syncs when the next is due
+   * (`LogSession.nextAnchorDueAt`). One already overdue retries backing off, so a statement that
+   * cannot be signed never spins syncs.
+   */
+  #scheduleAnchorDue(): void {
+    const due = this.session.signsAnchors ? this.session.nextAnchorDueAt() : null
+    if (due === null) {
+      if (this.#anchorTimer !== null) clearTimeout(this.#anchorTimer)
+      this.#anchorTimer = null
+      this.#anchorTimerAt = Number.POSITIVE_INFINITY
+      this.#anchorOverdue = 0
+      return
+    }
+    const wait = due - this.session.nowMs()
+    const delay = wait > 0
+      ? (this.#anchorOverdue = 0, wait + 50)
+      : Math.min(60_000, 1_000 * 2 ** Math.min(this.#anchorOverdue++, 6))
+    const at = Date.now() + delay
+    if (this.#anchorTimer !== null && this.#anchorTimerAt <= at) return
+    if (this.#anchorTimer !== null) clearTimeout(this.#anchorTimer)
+    this.#anchorTimerAt = at
+    this.#anchorTimer = setTimeout(() => {
+      this.#anchorTimer = null
+      this.#anchorTimerAt = Number.POSITIVE_INFINITY
+      this.#kick(0)
+    }, Math.min(2_147_483_647, delay))
+    ;(this.#anchorTimer as { unref?: () => void }).unref?.()
   }
 
   /** The shortest window of the log's settlement policies (null: nothing here is ever final). */
@@ -3038,11 +3085,26 @@ export class LogApplicationSession {
       isReader: device => app.isReader(device),
       seal: (topic, text) => app.#sealSignal(topic, text),
       open: (topic, body) => app.#openSignal(topic, body),
-      relay: async (_topic, frame, to) => { await app.session.relaySignalFrame(frame, to) },
+      // One relay send at a time: a burst (rendezvous, presence) never takes the connections a
+      // sync needs (a browser opens about six per host over HTTP/1.1)
+      relay: (_topic, frame, to) => {
+        app.#relayActiveUntil = Date.now() + SIGNAL_READ_ACTIVE_WINDOW_MS
+        const sent = app.#relayChain.then(() => app.session.relaySignalFrame(frame, to))
+        app.#relayChain = sent.then(() => undefined, () => undefined)
+        // Reading by plain request: read soon for the answer rather than at the idle pace
+        void sent.then(() => app.#signalReadWait?.abort(), () => undefined)
+        return sent.then(() => undefined)
+      },
       wakeRelay: () => app.#startSignalLoop(),
     }, this.#openOptions.presence?.ttlMs !== undefined ? { presenceTtlMs: this.#openOptions.presence.ttlMs } : {})
     return this.#signalEngine
   }
+
+  #relayChain: Promise<void> = Promise.resolve()
+  /** Until when plain relay reads run fast (a rendezvous or a conversation under way). */
+  #relayActiveUntil = 0
+  /** The wait between two plain relay reads, while one is pending. */
+  #signalReadWait: AbortController | null = null
 
   /** Who may send signals here: a reader, or anyone on a log whose signal domain is public and open to guest writes (as the relay admits). */
   #mayUseSignals(author: string): boolean {
@@ -3136,16 +3198,18 @@ export class LogApplicationSession {
 
   /** The next plain read of the relay while no pushed stream is open (`SIGNAL_READ_*`). */
   #signalReadDelay(): number {
+    if (Date.now() < this.#relayActiveUntil) return SIGNAL_READ_ACTIVE_MS
     const alone = (this.#signalEngine?.listening ?? false) && (this.#mesh?.list().length ?? 0) === 0
     const base = alone ? SIGNAL_READ_RELAY_MS : SIGNAL_READ_MS
     return this.#visibilityDocument?.visibilityState === 'hidden' ? Math.max(base, SIGNAL_READ_HIDDEN_MS) : base
   }
 
   /** A grant can wake a denied listener early. Keep a timer: the host can lift a suspension without an authority fact. */
-  async #waitForSignalRetry(delayMs: number, deniedAt?: number): Promise<void> {
+  async #waitForSignalRetry(delayMs: number, deniedAt?: number, read = false): Promise<void> {
     if (this.#closed || !this.#relayWanted()) return
     const stop = new AbortController()
     this.#signalWatchStop = stop
+    if (read) this.#signalReadWait = stop
     await new Promise<void>(resolve => {
       const done = () => {
         clearTimeout(timer)
@@ -3161,6 +3225,7 @@ export class LogApplicationSession {
       if (unsubscribe !== null) check() // Authority may have advanced during the failed request.
     })
     this.#signalWatchStop = null
+    if (this.#signalReadWait === stop) this.#signalReadWait = null
   }
 
   async #runSignalLoop(): Promise<void> {
@@ -3223,13 +3288,14 @@ export class LogApplicationSession {
           continue
         }
         const res = await this.session.readSignals({ ring, after })
+        if (res.signals.some(s => s.topic !== LOG_CHANGED_SIGNAL)) this.#relayActiveUntil = Date.now() + SIGNAL_READ_ACTIVE_WINDOW_MS
         if (failures > 0) this.#signalEngine?.presence.announce()
         reached = true
         failures = 0
         ring = res.ring
         after = res.cursor
         deliver(res.signals)
-        await this.#waitForSignalRetry(this.#signalReadDelay())
+        await this.#waitForSignalRetry(this.#signalReadDelay(), undefined, true)
       } catch (err) {
         this.#signalWatchStop = null
         if (this.#closed) break
@@ -3678,6 +3744,7 @@ export class LogApplicationSession {
     await Promise.all([...this.#scratchpads].map(branch => branch.close()))
     this.#signalWatchStop?.abort()
     if (this.#timer !== null) clearTimeout(this.#timer)
+    if (this.#anchorTimer !== null) clearTimeout(this.#anchorTimer)
     while (this.#syncing !== null) await this.#syncing.catch(() => undefined)
     this.#unsubscribe()
     for (const w of [...this.#settleWaiters]) w()

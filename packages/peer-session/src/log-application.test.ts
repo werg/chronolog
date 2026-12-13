@@ -1715,36 +1715,6 @@ describe('live signals pushed by the host', () => {
     await b.close()
     expect(watchers.size).toBe(0)
   }, 60_000)
-
-  it('announces its presence again through the relay when the stream comes back after a drop, and not while it stays up', async () => {
-    const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
-    let relayed = 0
-    let streams = 0
-    let drop: (() => void) | null = null
-    const host = {
-      ...Object.fromEntries(LOG_SERVICE_METHODS.map(m => [m, (...args: unknown[]) => (service[m] as (...a: unknown[]) => unknown)(...args)])),
-      relaySignalFrame: (...args: unknown[]) => { relayed += 1; return (service.relaySignalFrame as (...a: unknown[]) => unknown)(...args) },
-      watchSignals: async (request: Parameters<LogService['authorizeSignalWatch']>[0], onSignals: (b: { ring: string; cursor: number; signals: readonly RelayedSignal[] }) => void, signal: AbortSignal) => {
-        streams += 1
-        onSignals(await service.authorizeSignalWatch(request))
-        await new Promise<void>(resolve => { drop = resolve; signal.addEventListener('abort', () => resolve(), { once: true }) })
-      },
-    } as unknown as LogServiceApi
-    const owner = createLogIdentity()
-    const genesis = await createLog(host, { creator: owner })
-    const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0, presence: { ttlMs: 1_500 } })
-    try {
-      app.presence.start()
-      await vi.waitFor(() => expect(relayed).toBe(1))
-      await vi.waitFor(() => expect(streams).toBe(1))
-      // Alone with the stream up: refreshes (every 500 ms) stay off the relay
-      await new Promise(resolve => setTimeout(resolve, 1_200))
-      expect(relayed).toBe(1)
-      drop!()
-      await vi.waitFor(() => expect(streams).toBe(2), { timeout: 5_000 })
-      await vi.waitFor(() => expect(relayed).toBe(2), { timeout: 5_000 })
-    } finally { await app.close() }
-  }, 30_000)
 })
 
 describe('history on the log', () => {

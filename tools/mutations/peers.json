@@ -10,8 +10,8 @@
   {
     "id": "peers-private-to-non-reader",
     "source": "packages/peer-session/src/log-peer-facts.ts",
-    "find": "if (this.#closed || !this.#o.selfReads(domain) || !this.#o.peerMayRead(domain)) return",
-    "replace": "if (this.#closed || !this.#o.selfReads(domain)) return",
+    "find": "if (this.#closed || !this.#o.selfReads(domain) || !this.#o.peerMayRead(domain)) return\n    const ids = factIds.filter(id => !this.#peerHas.has(`f:${id}`))",
+    "replace": "if (this.#closed || !this.#o.selfReads(domain)) return\n    const ids = factIds.filter(id => !this.#peerHas.has(`f:${id}`))",
     "suite": "packages/peer-session/src/log-peer-facts.test.ts",
     "test": "sends a private domain only to a peer that may read it"
   },
@@ -76,7 +76,7 @@
     "source": "packages/peer-session/src/log-application.ts",
     "find": "              if (!this.#pushed && (reached || failures > 0)) this.#signalEngine?.presence.announce()",
     "replace": "",
-    "suite": "packages/peer-session/src/log-application.test.ts",
+    "suite": "packages/peer-session/src/log-signals.test.ts",
     "test": "announces its presence again through the relay when the stream comes back after a drop, and not while it stays up"
   },
   {
@@ -86,5 +86,45 @@
     "replace": "    this.#kick(0); return",
     "suite": "packages/peer-session/src/log-signals.test.ts",
     "test": "a linked member skips the sync a change notice asks for when links carried the change, not when the writer is outside the mesh"
+  },
+  {
+    "id": "peers-rtc-unaddressed-accepted",
+    "source": "packages/peer-session/src/log-signals.ts",
+    "find": "    if (frame.topic === LOG_RTC_SIGNAL_TOPIC && frame.to === null) { this.#diag.dropped.invalid += 1; return false }\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-rtc.test.ts",
+    "test": "rendezvous over signed log signals, then app streams flow peer to peer"
+  },
+  {
+    "id": "peers-relay-sends-in-parallel",
+    "source": "packages/peer-session/src/log-application.ts",
+    "find": "        const sent = app.#relayChain.then(() => app.session.relaySignalFrame(frame, to))",
+    "replace": "        const sent = app.session.relaySignalFrame(frame, to)",
+    "suite": "packages/peer-session/src/log-signals.test.ts",
+    "test": "sends a burst through the relay one request at a time, so it never takes the connections a sync needs"
+  },
+  {
+    "id": "peers-dial-without-backoff",
+    "source": "packages/peer-session/src/log-peer-mesh.ts",
+    "find": "    const delay = Math.max(minimumMs, Math.min(this.#retryMax, this.#retryBase * 2 ** Math.min(failures - 1, 20)) * (1 + Math.random() / 4))",
+    "replace": "    const delay = Math.max(minimumMs, this.#retryBase)",
+    "suite": "packages/peer-session/src/log-peer-mesh.test.ts",
+    "test": "backs off dialing a peer it can never reach: dial attempts grow with the log of the time, and so do relayed bytes"
+  },
+  {
+    "id": "peers-no-closing-statement",
+    "source": "packages/peer-session/src/log-application.ts",
+    "find": "    const due = this.session.signsAnchors ? this.session.nextAnchorDueAt() : null",
+    "replace": "    const due = null as number | null",
+    "suite": "packages/peer-session/src/log-signals.test.ts",
+    "test": "a signer closes a window once it passes, though nothing is written after it"
+  },
+  {
+    "id": "peers-slow-reads-during-rendezvous",
+    "source": "packages/peer-session/src/log-application.ts",
+    "find": "    if (Date.now() < this.#relayActiveUntil) return SIGNAL_READ_ACTIVE_MS\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-signals.test.ts",
+    "test": "reads the relay every second for a while after it relays a frame, when no pushed stream opens"
   }
 ]

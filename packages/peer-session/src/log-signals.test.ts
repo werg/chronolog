@@ -1,10 +1,17 @@
 import { describe, expect, it, vi } from 'vitest'
-import type { LogApplicationSession } from './log-application.js'
+import { MemoryBytesStore } from '@chronolog/records'
+import { LogApplicationSession } from './log-application.js'
 import { closePagesAfterEach, meshPage } from './log-peer-mesh-fixture.js'
-import type { RelayedSignal } from './log-session.js'
+import { LOG_SERVICE_METHODS, LogService, createLog, createLogIdentity, type LogServiceApi, type RelayedSignal } from './log-session.js'
 
 /** Signed signals and presence (`log-signals.ts`) over peer links and the service relay. */
 closePagesAfterEach()
+
+/** Wait until `check` holds or `timeoutMs` passes (the caller then asserts, so a miss fails as an assertion). */
+async function until(check: () => boolean | Promise<boolean>, timeoutMs: number): Promise<void> {
+  const end = Date.now() + timeoutMs
+  while (Date.now() < end && !(await check())) await new Promise(resolve => setTimeout(resolve, 50))
+}
 
 describe('signals on the mesh and the relay', () => {
   it('rejects frames a relay forged or altered, and delivers the genuine ones', async () => {
@@ -122,7 +129,41 @@ describe('signals on the mesh and the relay', () => {
     page.gates[1]!.relay = signals => signals.filter(s => s.sentAtMs >= since)
     const c = await page.open(1, false)
     c.presence.start()
-    await expect.poll(() => c.presence.get(a.publicKeyHex)?.online ?? false, { timeout: 5_000 }).toBe(true)
+    await until(() => c.presence.get(a.publicKeyHex)?.online ?? false, 5_000)
+    expect(c.presence.get(a.publicKeyHex)?.online ?? false).toBe(true)
+  }, 60_000)
+
+  it('a signer closes a window once it passes, though nothing is written after it', async () => {
+    const page = await meshPage(2, { mesh: false, settlement: () => ({ signers: { roles: ['owner'] }, quorum: 'majority', slackMs: 1_500, intervalMs: 0 }) })
+    const [signer, writer] = page.apps as [LogApplicationSession, LogApplicationSession]
+    const before = Date.now()
+    void writer.write('feed', 'add', 'the last write')
+    await writer.sync()
+    // The signer's last sync comes before the window has passed (it signs no closing statement)
+    await signer.sync()
+    expect(await signer.query<string[]>('feed', null)).toHaveLength(1)
+    // No write, notice or sync follows: the signer's own timer brings the closing statement, and
+    // the service holds it for anyone who pulls
+    await until(() => (signer.finality('feed').finalThroughMs ?? 0) >= before, 10_000)
+    expect(signer.finality('feed').finalThroughMs ?? 0).toBeGreaterThanOrEqual(before)
+    await writer.sync()
+    expect(writer.finality('feed').finalThroughMs ?? 0).toBeGreaterThanOrEqual(before)
+  }, 60_000)
+
+  it('sends a burst through the relay one request at a time, so it never takes the connections a sync needs', async () => {
+    const page = await meshPage(2, { mesh: false })
+    const [a, b] = page.apps as [LogApplicationSession, LogApplicationSession]
+    const got: unknown[] = []
+    const stop = new AbortController()
+    void (async () => { for await (const s of b.signals.subscribe({ topics: ['burst'], signal: stop.signal })) got.push(s.payload) })()
+    await new Promise(resolve => setTimeout(resolve, 300))
+    page.gates[0]!.relayDelayMs = 100
+    const sent = page.gates[0]!.relayed.frames
+    await Promise.all(Array.from({ length: 8 }, (_, i) => a.signals.send('burst', i)))
+    expect(page.gates[0]!.relayed.frames - sent).toBe(8)
+    expect(page.gates[0]!.relayed.maxInFlight).toBe(1)
+    await expect.poll(() => got.length, { timeout: 10_000 }).toBe(8)
+    stop.abort()
   }, 60_000)
 
   it('a linked member skips the sync a change notice asks for when links carried the change, not when the writer is outside the mesh', async () => {
@@ -146,4 +187,57 @@ describe('signals on the mesh and the relay', () => {
     await expect.poll(feed, { timeout: 10_000 }).toBe(2)
     expect(syncs).toHaveBeenCalled()
   }, 120_000)
+
+  it('announces its presence again through the relay when the stream comes back after a drop, and not while it stays up', async () => {
+    const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    let relayed = 0
+    let streams = 0
+    let drop: (() => void) | null = null
+    const host = {
+      ...Object.fromEntries(LOG_SERVICE_METHODS.map(m => [m, (...args: unknown[]) => (service[m] as (...a: unknown[]) => unknown)(...args)])),
+      relaySignalFrame: (...args: unknown[]) => { relayed += 1; return (service.relaySignalFrame as (...a: unknown[]) => unknown)(...args) },
+      watchSignals: async (request: Parameters<LogService['authorizeSignalWatch']>[0], onSignals: (b: { ring: string; cursor: number; signals: readonly RelayedSignal[] }) => void, signal: AbortSignal) => {
+        streams += 1
+        onSignals(await service.authorizeSignalWatch(request))
+        await new Promise<void>(resolve => { drop = resolve; signal.addEventListener('abort', () => resolve(), { once: true }) })
+      },
+    } as unknown as LogServiceApi
+    const owner = createLogIdentity()
+    const genesis = await createLog(host, { creator: owner })
+    const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0, presence: { ttlMs: 1_500 } })
+    try {
+      app.presence.start()
+      await vi.waitFor(() => expect(relayed).toBe(1))
+      await vi.waitFor(() => expect(streams).toBe(1))
+      // Alone with the stream up: refreshes (every 500 ms) stay off the relay
+      await new Promise(resolve => setTimeout(resolve, 1_200))
+      expect(relayed).toBe(1)
+      drop!()
+      await vi.waitFor(() => expect(streams).toBe(2), { timeout: 5_000 })
+      await vi.waitFor(() => expect(relayed).toBe(2), { timeout: 5_000 })
+    } finally { await app.close() }
+  }, 30_000)
+
+  it('reads the relay every second for a while after it relays a frame, when no pushed stream opens', async () => {
+    const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    let reads = 0
+    // No watchSignals: the session reads by plain request
+    const host = {
+      ...Object.fromEntries(LOG_SERVICE_METHODS.map(m => [m, (...args: unknown[]) => (service[m] as (...a: unknown[]) => unknown)(...args)])),
+      readSignals: (...args: unknown[]) => { reads += 1; return (service.readSignals as (...a: unknown[]) => unknown)(...args) },
+    } as unknown as LogServiceApi
+    const owner = createLogIdentity()
+    const genesis = await createLog(host, { creator: owner })
+    const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+    try {
+      app.signals.join('chat')
+      await until(() => reads >= 1, 5_000)
+      // Alone and idle: the next read is 10 s off
+      await new Promise(resolve => setTimeout(resolve, 1_500))
+      const idle = reads
+      await app.signals.send('chat', 'hello')
+      await new Promise(resolve => setTimeout(resolve, 3_500))
+      expect(reads - idle).toBeGreaterThanOrEqual(2)
+    } finally { await app.close() }
+  }, 30_000)
 })

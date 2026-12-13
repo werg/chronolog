@@ -2624,6 +2624,46 @@ export class LogSession {
     return signed
   }
 
+  /**
+   * When `publishAnchors` next owes a statement (device clock), or null while it owes none: a held
+   * fact it has not listed (at its next interval), or a fact whose window will pass and that its
+   * statements do not yet seal (its closing statement, once the window passed). Nothing else
+   * wakes a quiet signer once the writes stop, so a session schedules a sync then.
+   */
+  nextAnchorDueAt(): number | null {
+    const domains = [AUTHORITY_DOMAIN, ...this.#domainSpecs.keys()]
+    const me = this.identity.publicKeyHex
+    const now = this.#now()
+    // Held fact times by domain, with that domain's window (a closing statement seals every signed domain past them)
+    const times: { readonly t: number; readonly slack: number; readonly domain: string; readonly ids: readonly string[] }[] = []
+    for (const domain of domains) {
+      const slack = this.#settlement(domain)?.slackMs
+      if (slack === undefined) continue
+      const base = domain === AUTHORITY_DOMAIN ? undefined : this.#checkpointBases.get(domain)
+      const facts = domain === AUTHORITY_DOMAIN ? this.#authorityView?.facts() ?? new Map() : this.#knownFacts.get(domain) ?? new Map()
+      for (const [id, f] of facts as Map<string, { readonly authorTime?: number | null }>) {
+        const t = f.authorTime ?? 0
+        if ((base && t <= base.throughMs) || this.#isFuture(domain, t)) continue
+        times.push({ t, slack, domain, ids: domain === AUTHORITY_DOMAIN ? [id] : this.#aliases(domain, id) })
+      }
+    }
+    let next = Number.POSITIVE_INFINITY
+    for (const domain of domains) {
+      const policy = this.#settlement(domain)
+      if (policy === null || !this.#signsFor(domain, policy)) continue
+      const book = this.#anchorBook(domain)
+      const tip = book.tip(me)
+      const earliest = tip === undefined ? now : tip.atMs + policy.intervalMs
+      for (const { t, slack, domain: of, ids } of times) {
+        if (tip !== undefined && tip.atMs >= t + policy.slackMs) continue
+        // Unlisted here: list it at the next interval. Unsealed: close past it once its window passed
+        if (of === domain && !book.listedBy(me, ids)) next = Math.min(next, earliest)
+        next = Math.min(next, Math.max(earliest, t + slack, t + policy.slackMs))
+      }
+    }
+    return Number.isFinite(next) ? next : null
+  }
+
   /** Statements signed here the service has not taken yet (a sync sends them). */
   readonly #pendingAnchors: AnchorStatement[] = []
 

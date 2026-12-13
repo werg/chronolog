@@ -47,14 +47,16 @@ describe('direct WebRTC between page-log members', () => {
     // Not a member of the log: no rendezvous at all
     await expect(connectLogPeer(a, { peer: createLogIdentity().publicKeyHex, createPeerConnection: loopback })).rejects.toThrow('LOG_RTC_NOT_A_MEMBER')
 
-    // A message naming the writer in a frame another member signed is ignored: the rendezvous still completes with the real one
-    await a.signals.send(LOG_RTC_SIGNAL_TOPIC, { v: 2, from: writer.publicKeyHex, to: b.publicKeyHex, nonce: '0'.repeat(32), peerNonce: null, seq: 0, body: { kind: 'hello' } }, { to: b.publicKeyHex })
+    // A rendezvous message in a frame addressed to nobody in particular is ignored: the rendezvous still completes
+    const dropped = b.signals.diagnostics().dropped.invalid
+    await a.signals.send(LOG_RTC_SIGNAL_TOPIC, { v: 3, nonce: '0'.repeat(32), peerNonce: null, seq: 0, body: { kind: 'hello' } })
 
     const [left, right] = await onLoopback(() => Promise.all([
       connectLogPeer(a, { peer: writer.publicKeyHex, createPeerConnection: loopback }),
       connectLogPeer(b, { peer: owner.publicKeyHex, createPeerConnection: loopback }),
     ]))
     try {
+      expect(b.signals.diagnostics().dropped.invalid).toBe(dropped + 1)
       expect(left.peer).toBe(writer.publicKeyHex)
       expect(right.peer).toBe(owner.publicKeyHex)
       expect(await left.session.getRoute()).toMatchObject({ route: 'direct' })

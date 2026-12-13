@@ -413,6 +413,8 @@ export class LogSignals {
       return this.presence.ingest(frame, text, peer === null)
     }
     if (frame.topic !== LOG_RTC_SIGNAL_TOPIC && frame.to === null && !this.isJoined(frame.topic)) { this.#diag.dropped.notJoined += 1; return false }
+    // A rendezvous message is always addressed: the frame's recipient is the message's
+    if (frame.topic === LOG_RTC_SIGNAL_TOPIC && frame.to === null) { this.#diag.dropped.invalid += 1; return false }
     const text = await this.#host.open(frame.topic, frame.body)
     if (text === null) { this.#diag.dropped.undecryptable += 1; return false }
     let payload: unknown

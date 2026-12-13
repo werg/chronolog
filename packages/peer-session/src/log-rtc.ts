@@ -30,11 +30,13 @@ const HELLO_REPLY_GAP_MS = 250
 const NONCE = /^[0-9a-f]{32}$/u
 
 type RtcBody = { readonly kind: 'hello' } | { readonly kind: 'rtc'; readonly message: PeerSignalingMessage }
-/** A rendezvous message, carried in a signal frame its sender signed. */
+/**
+ * A rendezvous message, carried in a signal frame its sender signed and addressed to its recipient:
+ * the frame names both (its author, and the recipient's key digest), so the message repeats neither
+ * (two ML-DSA keys in hex were most of a rendezvous frame's bytes).
+ */
 interface RtcWire {
-  readonly v: 2
-  readonly from: string
-  readonly to: string
+  readonly v: 3
   readonly nonce: string
   /** The nonce of the receiver's attempt this message answers; null in a first hello. */
   readonly peerNonce: string | null
@@ -76,7 +78,6 @@ export interface ConnectLogPeerOptions extends Pick<WebRtcOptions, 'configuratio
 export function logPeerSignaling(app: LogApplicationSession, peer: string, signal: AbortSignal): PeerSignaling {
   if (peer === app.publicKeyHex) throw new Error('LOG_RTC_SELF')
   if (!app.isReader(peer)) throw Object.assign(new Error('LOG_RTC_NOT_A_MEMBER'), { code: 'LOG_RTC_NOT_A_MEMBER' })
-  const me = app.publicKeyHex
   const nonce = randomNonce()
   const stop = new AbortController()
   const done = AbortSignal.any([signal, stop.signal, app.signal])
@@ -91,7 +92,7 @@ export function logPeerSignaling(app: LogApplicationSession, peer: string, signa
   let wake: (() => void) | null = null
   const notify = (): void => { const w = wake; wake = null; w?.() }
   const send = async (body: RtcBody): Promise<void> => {
-    const wire: RtcWire = { v: 2, from: me, to: peer, nonce, peerNonce, seq: sent++, body }
+    const wire: RtcWire = { v: 3, nonce, peerNonce, seq: sent++, body }
     await app.signals.send(LOG_RTC_SIGNAL_TOPIC, wire, { to: peer, signal: done })
   }
   /** When the peer signed the latest message this attempt took from it. */
@@ -99,7 +100,7 @@ export function logPeerSignaling(app: LogApplicationSession, peer: string, signa
   // `authorId` is the verified signer of the frame that carried the message, `sentAtMs` its signed time
   const accept = (authorId: string, payload: unknown, sentAtMs: number): void => {
     const w = payload as Partial<RtcWire> | null
-    if (authorId !== peer || w === null || typeof w !== 'object' || w.v !== 2 || w.from !== peer || w.to !== me ||
+    if (authorId !== peer || w === null || typeof w !== 'object' || w.v !== 3 ||
       typeof w.nonce !== 'string' || !NONCE.test(w.nonce) || !(w.peerNonce === null || (typeof w.peerNonce === 'string' && NONCE.test(w.peerNonce))) ||
       typeof w.seq !== 'number' || !Number.isSafeInteger(w.seq) || w.body === null || typeof w.body !== 'object') return
     if (fixed && w.nonce !== peerNonce) {
@@ -205,12 +206,20 @@ function serveInBand(connection: { frames(): AsyncIterable<Uint8Array> }, inBand
   })()
 }
 
+/**
+ * Each rendezvous message is a signed frame through the relay (about 5 KB of key and signature
+ * before its body): an offer and an answer carry their candidates, gathered for up to
+ * `LOG_RTC_GATHERING_MS`, rather than one frame per trickled candidate.
+ */
+export const LOG_RTC_GATHERING_MS = 2_000
+
 function negotiation(options: ConnectLogPeerOptions | ConnectWorkerLogPeerOptions) {
+  const timeoutMs = options.timeoutMs ?? 30_000
   return {
-    timeoutMs: options.timeoutMs ?? 30_000,
+    timeoutMs,
     ...(options.configuration !== undefined ? { configuration: options.configuration } : {}),
-    ...(options.gatheringTimeoutMs !== undefined ? { gatheringTimeoutMs: options.gatheringTimeoutMs } : {}),
-    ...(options.trickle !== undefined ? { trickle: options.trickle } : {}),
+    gatheringTimeoutMs: options.gatheringTimeoutMs ?? Math.min(LOG_RTC_GATHERING_MS, timeoutMs),
+    trickle: options.trickle ?? false,
   }
 }
 

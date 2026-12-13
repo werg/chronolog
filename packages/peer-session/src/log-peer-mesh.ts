@@ -399,7 +399,16 @@ export class LogPeerMesh {
     void this.#dial(peer, true)
   }
 
+  /** Dials started (this device's own, and in answer to a peer's hello) and dials that failed. */
+  readonly #diag = { dials: 0, answered: 0, failed: 0 }
+
+  diagnostics(): { readonly dials: number; readonly answered: number; readonly failed: number } {
+    return { ...this.#diag }
+  }
+
   async #dial(peer: string, answering = false): Promise<void> {
+    if (answering) this.#diag.answered += 1
+    else this.#diag.dials += 1
     this.#dialing.add(peer)
     if (!answering) this.#inFlight += 1
     const stop = new AbortController()
@@ -411,6 +420,7 @@ export class LogPeerMesh {
       this.#open(peer, connection, answering)
     } catch (error) {
       if (this.#stop.signal.aborted) return
+      this.#diag.failed += 1
       // The peer restarted its side: its next hello starts a fresh attempt here (`#heardDial`)
       if ((error as { code?: unknown } | null)?.code !== 'LOG_RTC_PEER_RESTARTED') this.#hold(peer)
       else this.#reconcileSoon()

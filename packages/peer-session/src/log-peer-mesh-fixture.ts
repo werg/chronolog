@@ -28,6 +28,10 @@ export interface Gate {
   relay?: (signals: readonly RelayedSignal[]) => readonly RelayedSignal[]
   /** Fail this device's relay sends (it dropped off the network). */
   muted?: boolean
+  /** Hold each relay send this long before the service takes it (a slow connection). */
+  relayDelayMs?: number
+  /** This device's relay sends: frames, their bytes, and the most in flight at once. */
+  relayed: { frames: number; bytes: number; inFlight: number; maxInFlight: number }
 }
 
 /** A host's pushed signal streams (`watchSignals`), as a deployed service serves them over a socket. */
@@ -45,7 +49,18 @@ function gatedHost(service: LogService, watchers: ReturnType<typeof pushHub>, ga
       gate.refused += 1
       return Promise.reject(new Error('PULL_PAUSED'))
     }
-    if (m === 'relaySignalFrame' && gate.muted === true) return Promise.reject(new Error('OFFLINE'))
+    if (m === 'relaySignalFrame') {
+      if (gate.muted === true) return Promise.reject(new Error('OFFLINE'))
+      const r = gate.relayed
+      r.frames += 1
+      r.bytes += (args[1] as Uint8Array).byteLength
+      r.inFlight += 1
+      r.maxInFlight = Math.max(r.maxInFlight, r.inFlight)
+      const delay = gate.relayDelayMs ?? 0
+      return (delay > 0 ? new Promise(resolve => setTimeout(resolve, delay)) : Promise.resolve())
+        .then(() => (service[m] as (...a: unknown[]) => unknown)(...args))
+        .finally(() => { r.inFlight -= 1 })
+    }
     return (service[m] as (...a: unknown[]) => unknown)(...args)
   }]))
   const relayed = (signals: readonly RelayedSignal[]) => gate.relay === undefined ? signals : gate.relay(signals)
@@ -97,7 +112,7 @@ export function closePagesAfterEach(): void {
  * A page of `n` devices: the owner (0) and `writers` writers hold the private `secret` domain's key
  * (policy: writers and up); the rest are readers. Every device runs the mesh unless `mesh` is false.
  */
-export async function meshPage(n: number, options: { readonly writers?: number; readonly mesh?: boolean; readonly presenceTtlMs?: number; readonly lingerMs?: number; readonly workers?: readonly number[]; readonly iceProvider?: boolean; readonly settlement?: (service: LogService) => SettlementPolicy } = {}): Promise<Page> {
+export async function meshPage(n: number, options: { readonly writers?: number; readonly mesh?: boolean; readonly presenceTtlMs?: number; readonly lingerMs?: number; readonly workers?: readonly number[]; readonly iceProvider?: boolean; readonly settlement?: (service: LogService) => SettlementPolicy; readonly retry?: { readonly baseMs: number; readonly maxMs: number }; readonly timeoutMs?: number } = {}): Promise<Page> {
   const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const identities = Array.from({ length: n }, () => createLogIdentity())
   const owner = identities[0]!
@@ -126,7 +141,7 @@ export async function meshPage(n: number, options: { readonly writers?: number; 
   }
   const network = createMemoryRtcNetwork()
   const watchers = pushHub(service)
-  const gates = identities.map((): Gate => ({ paused: false, refused: 0 }))
+  const gates = identities.map((): Gate => ({ paused: false, refused: 0, relayed: { frames: 0, bytes: 0, inFlight: 0, maxInFlight: 0 } }))
   const stores = identities.map(() => new MemoryBytesStore())
   const apps: LogApplicationSession[] = []
   const iceCalls = identities.map(() => 0)
@@ -154,7 +169,7 @@ export async function meshPage(n: number, options: { readonly writers?: number; 
       const app = await LogApplicationSession.open({
         genesis, identity: identities[i]!, host: gatedHost(service, watchers, gates[i]!), store: stores[i]!, syncIntervalMs: 0,
         ...(options.presenceTtlMs !== undefined ? { presence: { ttlMs: options.presenceTtlMs } } : {}),
-        ...(peers ? { peers: { ...connector(i), ice: iceFor(i), retry: { baseMs: 1_000, maxMs: 8_000 }, lingerMs: options.lingerMs ?? 500, timeoutMs: 30_000 } } : {}),
+        ...(peers ? { peers: { ...connector(i), ice: iceFor(i), retry: options.retry ?? { baseMs: 1_000, maxMs: 8_000 }, lingerMs: options.lingerMs ?? 500, timeoutMs: options.timeoutMs ?? 30_000 } } : {}),
       })
       if (i <= writers) app.session.setGroupKey(SECRET, 1, secretKey)
       await app.sync()

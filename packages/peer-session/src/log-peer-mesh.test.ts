@@ -160,5 +160,38 @@ describe('the peer mesh of a page log', () => {
     expect(page.network.links()).toEqual(['0|1'])
     expect(page.apps[0]!.peers.list().map(p => p.peer)).toEqual([page.identities[1]!.publicKeyHex])
   }, 120_000)
-})
 
+  it('backs off dialing a peer it can never reach: dial attempts grow with the log of the time, and so do relayed bytes', async () => {
+    const baseMs = 500
+    const page = await meshPage(2, { retry: { baseMs, maxMs: 600_000 }, timeoutMs: 3_000, presenceTtlMs: 60_000 })
+    const [a, b] = page.apps as [LogApplicationSession, LogApplicationSession]
+    await expect.poll(() => page.network.links(), { timeout: 10_000 }).toEqual(['0|1'])
+    // From now on their connections never come up (no route between them); the relay still works
+    page.network.block('0', '1')
+    const start = Date.now()
+    const before = [a, b].map(app => app.peers.diagnostics())
+    const bytesBefore = page.gates.map(g => g.relayed.bytes)
+    page.network.cut('0', '1')
+    const windowMs = 45_000
+    await new Promise(resolve => setTimeout(resolve, windowMs))
+    expect(page.network.links()).toEqual([])
+    const elapsed = Date.now() - start
+    // Each side's own dials: one per doubling of the wait (plus the first redial and one in flight)
+    const bound = Math.ceil(Math.log2(elapsed / baseMs)) + 2
+    const attempts = [a, b].map((app, i) => {
+      const d = app.peers.diagnostics()
+      return { dials: d.dials - before[i]!.dials, answered: d.answered - before[i]!.answered }
+    })
+    for (const { dials, answered } of attempts) {
+      expect(dials).toBeGreaterThan(1)
+      expect(dials).toBeLessThanOrEqual(bound)
+      // It answers only the peer's attempts
+      expect(answered).toBeLessThanOrEqual(bound)
+    }
+    // Relayed bytes follow the attempts: a few signed frames each (hellos, an offer, an answer), no flood
+    const relayedBytes = page.gates.reduce((n, g, i) => n + g.relayed.bytes - bytesBefore[i]!, 0)
+    const totalAttempts = attempts.reduce((n, x) => n + x.dials + x.answered, 0)
+    console.log(`MESH_BACKOFF ${JSON.stringify({ elapsed, bound, attempts, relayedBytes, frames: page.gates.map(g => g.relayed.frames) })}`)
+    expect(relayedBytes).toBeLessThanOrEqual(totalAttempts * 8 * 8_192)
+  }, 120_000)
+})

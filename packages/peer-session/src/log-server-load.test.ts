@@ -254,6 +254,8 @@ async function scenario(members: number) {
   expect(missing()).toBe(0)
   const opened = totals(meters, now, started)
 
+  // The idle page: once the windows of the facts that made it pass (and the signer closed them), nothing is owed
+  if (idle) await advance(11 * 60_000)
   // Steady state: count from here
   for (const m of meters) { m.requests.clear(); m.upgrades = 0; m.pushed = 0; m.heldMs = 0; m.since = now(); m.maxHeld = m.held }
   const from = now()
