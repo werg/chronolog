@@ -1,0 +1,154 @@
+# Peer-to-peer page logs
+
+A page log (`LogApplicationSession`) can carry its facts and signals directly between members. Each member device links a bounded set of other members over WebRTC and runs three things over each link: the fact protocol, signed signals, and presence. The log service still notarizes facts, decides finality and relays what no link reaches. It is never trusted with anything a member can check.
+
+This page describes the API, the wire formats, what each party is trusted with, and what a page must call.
+
+## Turning it on
+
+```ts
+const app = await LogApplicationSession.open({
+  genesis, identity, host, store,
+  peers: {
+    ice: () => fetchIce(),           // the page's ICE input: an RTCConfiguration, or a function returning one per dial
+    // createPeerConnection,         // Node (werift) or a test network; default: globalThis.RTCPeerConnection
+    // endpoint,                     // a session in a Worker: the Worker's end of the page channel
+    // maxNeighbours: 8, maxGroupNeighbours: 8, maxLinks: 16, dialConcurrency: 3,
+    // timeoutMs: 30_000, retry: { baseMs: 1_000, maxMs: 60_000 }, lingerMs: 10_000,
+  },
+  presence: { ttlMs: 30_000 },       // optional
+})
+```
+
+**ICE is the page's input.** Chronolog chooses no STUN or TURN server. `peers.ice` is an `RTCConfiguration` (ICE servers and transport policy) or a function that returns one, possibly asynchronously. A function is called before every dial, so it can fetch short-lived TURN credentials from the host and cache them until they expire. `app.peers.setIce(ice)` replaces the input for later dials; open links keep theirs. Without `ice`, a link gathers host candidates only and connects only devices that reach each other directly. Calls opened with `app.peers.connect` use the same input, so their media links get the same STUN and TURN servers.
+
+Without `peers` the session runs as before: facts come from the service, signals go through its relay. `app.signals` and `app.presence` work either way.
+
+A session in a browser Worker has no `RTCPeerConnection`. Pass `peers: { endpoint, ice }`, with the Worker's end of a `MessageChannel` (or another `ApplicationWorkerEndpoint`). The page serves the other end with `serveWorkerWebRtcConnections(port)`. Links are then opened with `connectWorkerLogPeer`: the Worker signs and signals, and the page holds the connection, its tracks and its data channels. The configuration the Worker's `ice` gives reaches the page with each connection. The signing key never leaves the Worker.
+
+## `app.peers`
+
+| Member | Meaning |
+| --- | --- |
+| `enabled` | Whether the session runs the mesh (`peers` option) |
+| `list()` | Linked peers: `{ peer, since, reasons, facts }`. `reasons` holds `neighbour`, `group:<topic>`, `requested` or `accepted`; `facts` holds the link's fact-protocol counters |
+| `onChange(listener)` | Called with the list whenever a link opens or closes or its reasons change |
+| `connection(peer)` | The open link: a `LogPeerConnection` (its `session` carries `app:*` streams and media) or, in a Worker, a `WorkerLogPeerConnection` |
+| `connect(peer, { signal })` | Link `peer` beside the neighbourhood until `signal` aborts, for example the members of a call. Both members ask for each other. Resolves once the link is open |
+| `settled()` | Resolves once every link's fact exchange is idle |
+| `setIce(ice)` | Replace the ICE input for the dials from now on (renewed TURN credentials) |
+
+**Who is linked.** Discovery comes from presence. Each device links its ring neighbourhood among the online readers, ordered by key (`wantedNeighbours`). It takes ring neighbours at geometric distances in both directions, at most `maxNeighbours`. While there are at most `maxNeighbours + 1` online readers, every pair is linked. For each topic the device joined it adds the same neighbourhood among that topic's members (at most `maxGroupNeighbours`), then the peers asked for with `connect`. At most `maxLinks` links are held. The relation is symmetric for a shared view of presence, so both ends dial each other.
+
+**Dialing.** Up to `dialConcurrency` dials run at once, nearest ring neighbours first. A failed dial waits a jittered, doubling delay before it is retried. A closed link is redialled while it is still wanted. A link to a peer that is no longer a reader closes at once. A link the neighbourhood no longer wants closes after `lingerMs`. A link the peer dialed waits three times as long, since the peer normally closes it first. A device answers a peer's rendezvous hello when the peer is a reader and it has room. A peer that sends invalid facts, or breaks the protocol, loses its link and is held back.
+
+## `app.signals`
+
+| Member | Meaning |
+| --- | --- |
+| `send(topic, payload, { to?, ttlMs?, signal? })` | Sign and send. `to` addresses one device. Without it the frame goes to the topic's group |
+| `subscribe({ topics?, signal? })` | Signals of the topics (every application topic when omitted). Subscribing joins the topics |
+| `join(topic)` | Join a topic's group (counted). Returns the leave |
+| `leave(topic)` | Leave once |
+| `joined()` | Topics joined |
+| `delivery` | `peers` with the mesh, else `relay` |
+| `diagnostics()` | Counters: sent, delivered (`viaPeer`, `viaRelay`), rendezvous, forwarded, relayed, and drops by reason |
+
+Topics are groups. A frame without `to` goes only to the members that joined its topic. It is sent over links to the members that are linked, forwarded once by each linked member to its own linked members of the group, and relayed by the service, addressed, to the members no link reaches (at most 16; otherwise one broadcast). Before presence is known, or with no links, a frame goes through the relay. An addressed frame goes over the link to its recipient, else through the relay, and is never forwarded. The `rtc` rendezvous always goes through the relay. Topics starting with `chronolog:` are reserved.
+
+## `app.presence`
+
+| Member | Meaning |
+| --- | --- |
+| `set(state)` | Publish this device's state: JSON of at most 1 KiB (`MAX_PRESENCE_STATE_BYTES`), or null |
+| `state` | This device's state as last set |
+| `start()` | Publish without a state |
+| `list()` / `online()` / `get(device)` | The latest unexpired entry per other device: `{ device, online, state, topics, links, issuedAtMs, expiresAtMs }` |
+| `onChange(listener)` | Called when an entry arrives, changes or expires |
+| `ttlMs` | Lifetime of a published entry |
+
+Presence is one signed frame per device on the reserved topic `chronolog:presence`: online, the state, the topics joined and digests of the device's links. It lives `ttlMs` and is republished every third of it, and at once when the joins, links or state change. The latest entry per device wins, by issue time and sequence. A link sends its current set of frames when it opens. Entries expire by TTL. A closing session publishes a short-lived offline entry. The mesh uses presence to find online readers. The signal router uses the declared links to find members no link reaches. There are no other heartbeats.
+
+## Wire formats
+
+**Lanes.** Each WebRTC link has three negotiated data channels. Id 0 `chronolog.reliable` carries in-band renegotiation only. Id 1 `chronolog.live` is unordered with no retransmits and carries signal frames (at most 16 KiB each). Id 2 `chronolog.data` is reliable and ordered and carries the fact protocol (frames up to 1 MiB). In a Worker, each lane is relayed to the page separately (`workerRtcLanes`).
+
+**Signal frame** (`log-signal-frame.ts`). Canonical CBOR:
+
+```
+[1, 'chronolog/log-signal/v1', logId, author (ML-DSA-65 key, 1952 B), session (16 B), seq,
+ issuedAtMs, expiresAtMs, topic, to (SHA-256 of the recipient key) | null, body, signature]
+body = [0, text] | [1, group, epoch, nonce, ciphertext]
+```
+
+The signature is ML-DSA-65 over the array without its last element. A frame is at most 60 KiB and lives at most 120 s. A receiver accepts at most 30 s of clock skew. On a private log the body is sealed under the log key group. The frame id `authorDigest:session:seq` is the replay key. Every path carries the same bytes: a link's live lane, forwarding, and the relay (`{ f: frame }` as the relayed payload).
+
+**Rendezvous** (`log-rtc.ts`). Inside an addressed `rtc` frame: `{ v: 2, from, to, nonce, peerNonce, seq, body }`. A hello exchange fixes both sides' fresh nonces. Every later message names both nonces and a sequence, so the SDP, and the DTLS fingerprints it carries, comes from the named member and from this attempt. A first hello from the peer that is newer than everything the current attempt took from it ends that attempt (`LOG_RTC_PEER_RESTARTED`), so two members whose attempts drifted apart meet in the next one.
+
+**Fact protocol** (`log-peer-facts.ts`, `PEER_FACT_PROTOCOL_VERSION = 1`). Each message is `encodeLogWire` JSON `{ v: 1, t, ... }` of at most 1 MiB, validated field by field on receipt:
+
+| `t` | Fields | Meaning |
+| --- | --- | --- |
+| `neg` | `d`, `s: 'r' \| 'u'`, `m`, `round` | A Negentropy round over the domain's receipted (`r`) or unreceipted (`u`) facts. `m: null` ends it. At most 64 rounds |
+| `want` | `d`, `s`, `ids` | Fact ids to send (at most 4096) |
+| `entries` | `d`, `entries` | Receipted entries (`StoredLogEntry`, at most 256 or 512 KiB per message) |
+| `facts` | `d`, `facts` | Unreceipted signed public facts |
+| `envelopes` | `d`, `envelopes` | Unreceipted encrypted envelopes of a private domain |
+| `presence` | `frames` | Signed presence frames, on link open |
+
+When a link opens, the lower key starts a reconciliation of every domain both ends read: one over receipted facts (items `(receivedAtMs, fact id)`) and one over unreceipted facts (`(authorTime, fact id)`; time 0 under hardened metadata). Negentropy is used rather than a cursor because what a device holds is not a prefix of the log: facts arrive by live push, from several links and from checkpoint starts, so "everything after position n" names nothing. Negentropy finds the symmetric difference in a few rounds whatever the holes.
+
+Then each new fact is pushed as it appears, in parallel with the service: this device's own write when authored (unreceipted), and again with its receipt once the service returned it; every fact a peer gave this device, to every other link, once (deduplicated by fact id per link). A link never sends a fact to a peer that is known to hold it.
+
+## Trust
+
+| From | Trusted with | Checked by the receiver |
+| --- | --- | --- |
+| A linked peer | Nothing | Each receipted entry with `validReceiptedEntry` against the notary key pinned in the genesis. Each unreceipted public fact by its author's signature, label, target and write policy. Each envelope by its outer signature and, after decryption with the group key, the inner fact. Anything invalid closes the link |
+| The service relay | Delivery only | Every signal frame's signature, log id, recipient digest, expiry and skew, and the sender's right to signal. The rendezvous binds both nonces and the sequence inside signed frames |
+| The service notary | Receipts and watermarks, as before | Receipt signatures, through `validReceiptedEntry` |
+| A signal's author | Its own frames | The signature binds the author, session, sequence and time |
+
+**Private domains.** A private domain's facts travel as ciphertext envelopes. They are sent only to a peer the log lets read that key group (`holdsGroup`: a reader admitted by the group policy), and only by a device that reads the group itself. A device without the group neither sends nor accepts the domain.
+
+**Finality.** A fact received from a peer is folded provisionally, as a write is before it settles. Settlement order and finality still come from the service: a domain settles through the service's watermark (`throughMs`), and a peer cannot advance it. A notary-signed watermark or frontier, which would let a member pass on finality as well, is a follow-up: it needs a signed `(domain, throughMs, count or root)` statement from the notary, and a bare watermark is not enough to show that a member holds every fact below it.
+
+## What still needs the service
+
+- Notarizing facts: timestamp receipts and the domain watermarks that settle them.
+- The rendezvous: `rtc` frames go through the relay until two members are linked.
+- Relaying signals and presence to members no link reaches.
+- Admission, lockboxes and keys, checkpoints and content storage, as before.
+- Anything a member could not get from its links. Its periodic or pushed sync still pulls from the service.
+
+## What a page calls
+
+A page on the Tendriller kit or desktop opens its session with `peers`:
+
+```ts
+const app = await LogApplicationSession.open({
+  ...sessionOptions,
+  // The host's ICE answer (Tendriller: GET _tendril/peers/ice), fetched again once its credentials expire
+  peers: { ice: cachedIce(() => fetch('/_tendril/peers/ice').then(r => r.json())) },
+})
+app.peers.onChange(peers => render(peers))
+const leave = app.signals.join('cursor')
+for await (const s of app.signals.subscribe({ topics: ['cursor'], signal })) draw(s.authorId, s.payload)
+await app.presence.set({ name, colour })
+```
+
+Here `cachedIce` stands for the page's own cache: it returns `{ iceServers, iceTransportPolicy }` from the last answer until its credentials expire. In a Worker, the Worker opens the session with `peers: { endpoint: port1, ice }` and the page calls `serveWorkerWebRtcConnections(port2)`; the page lists the links (`onPeer`, `getPeer`) with their streams and media. A page connected to a session served over a port (`connectLogApplication`) gets the owner's `signals.join`, `presence` and `peers`, kept current by events.
+
+The ICE configuration is the page's input. Chronolog does not choose STUN or TURN servers: the page passes the `RTCConfiguration` its host provides, through `peers.ice` (and `app.peers.setIce`). A page that opens a direct connection itself (`connectLogPeer`, `connectWorkerLogPeer`) passes the same configuration as their `configuration` option.
+
+## Tests
+
+| File | What it covers |
+| --- | --- |
+| [log-peer-mesh.test.ts](../packages/peer-session/src/log-peer-mesh.test.ts) | Five members get facts over links while the service pull is paused, then agree with the service and after reopening; a Worker member; a member no link reaches gets facts from the service; a private domain never reaches a non-reader; redial after a dropped link with a stable operation id; a removed member's link closes at once |
+| [log-peer-facts.test.ts](../packages/peer-session/src/log-peer-facts.test.ts) | A forged receipted entry and an unsigned fact from a peer are rejected; a private domain is sent only to a peer that may read it |
+| [log-signals.test.ts](../packages/peer-session/src/log-signals.test.ts) | Relay-forged and altered frames are rejected; group frames reach only group members, over links and over the relay; presence join, expiry and leave |
+| [log-peer-mesh-scale.test.ts](../packages/verify/src/log-peer-mesh-scale.test.ts) | Twelve members, at most eight links each, and a fact crossing the ring in several hops |
+| [log-rtc-signaling.property.test.ts](../packages/verify/src/log-rtc-signaling.property.test.ts) | The rendezvous over a relay that drops, duplicates, delays, rewrites, impersonates and replays signed frames |
+
+`createMemoryRtcNetwork` (`@chronolog/peer-session/testing`) runs the real negotiation, rendezvous, lanes and fact protocol in process. It can block pairs and cut links.
