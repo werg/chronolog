@@ -130,14 +130,6 @@ Raft uses ReadIndex plus an applied settlement watermark; BFT orders an invocati
 challenge. Both return the session's captured prefix view only after the actual barrier has been
 satisfied. Losing quorum leaves the fresh read pending and does not change local read semantics.
 
-## Shared-authority transactions and effects
-
-[ApplicationSpace](OWNER_SPACES.md) hosts independent ordinary sessions. Its optional shared
-transaction domain signs one joint settlement intent and atomically publishes ordinary admission
-evidence for every participating owner. A fenced multi-owner read captures those exact session
-frontiers. Independent committees need a separate distributed commit protocol before claiming
-this guarantee.
-
 An irreversible effect requires an accepted release command from an exact sealed on-log release
 program within a qualified prefix capture. Delivery uses the existing stable effect identity and
 one durable supervisor. A cooperating destination commits its business mutation and deduplication

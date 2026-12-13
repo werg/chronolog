@@ -11,9 +11,8 @@ while settling specific topic partitions (`ledger`, `escrow`) or encrypted key g
 more disjoint committees—configured at genesis or introduced post-genesis via
 `$admission.activateConsensus`.
 
-Independent logs are independent owners. `ApplicationSpace` shares their physical storage and
-device while retaining separate sessions, authority, execution queues and private CAS grants.
-[Owner spaces](OWNER_SPACES.md) gives the hosting and scoped-interpretation boundary.
+Independent logs are independent owners with separate sessions, authority, execution queues and
+private CAS grants. [Scoped interpretation](OWNER_SPACES.md) gives the scoped-interpretation boundary.
 
 ## What the partitions mean
 

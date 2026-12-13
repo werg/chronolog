@@ -20,11 +20,6 @@ import {
   effectReleaseProgram,
   type EffectSink,
 } from '@chronolog/peer-session/effects'
-import {
-  createApplicationSpace,
-  defineApplicationSpace,
-  openDefinedApplicationSpace,
-} from '@chronolog/peer-session/space'
 
 const COUNTER_SOURCE = `
 import { defineReducer } from 'chronolog/reducer';
@@ -81,7 +76,7 @@ class FaultyBatchStore extends MemoryBytesStore {
   }
 }
 
-describe('post-genesis on-log consensus activation, WorkerApplicationSession forwarding, and declarative ApplicationSpace', () => {
+describe('post-genesis on-log consensus activation and WorkerApplicationSession forwarding', () => {
   it('monotonically activates consensus post-genesis in $admission, rejects re-activation, and unlocks settledReadView + effects', async () => {
     const store = new MemoryBytesStore()
     const device = await openApplicationDevice({ store, create: true })
@@ -353,109 +348,6 @@ describe('post-genesis on-log consensus activation, WorkerApplicationSession for
       await full.detach()
       await restricted.detach()
       await owner.close()
-      await device.close()
-    }
-  })
-
-  it('composes mixed open, consensus, and sealed-effects owners in defineApplicationSpace with sovereign on-log directory & dynamic addOwner', async () => {
-    const store = new MemoryBytesStore()
-    const device = await openApplicationDevice({ store, create: true })
-    const def = defineApplicationSpace({
-      owners: {
-        documents: {
-          privateLog: true,
-          consensus: 'open',
-          imports: { 'app/counter': COUNTER_SOURCE },
-          topics: { counter: { module: 'app/counter' } },
-        },
-        payouts: {
-          privateLog: false,
-          consensus: { partition: 'log', members: [device.identity.publicKey], threshold: 1 },
-          imports: { 'app/payment': PAYMENT_SOURCE },
-          topics: { payment: { module: 'app/payment' } },
-          effects: {
-            config: {
-              format: 'chronolog-effect-program/v1',
-              source: { topic: 'payment', query: 'intention' },
-              capability: 'administrator',
-              destinations: ['bank'],
-            },
-          },
-        },
-      },
-    })
-    const created = await createApplicationSpace(def, {
-      creator: { publicKey: device.identity.publicKey, wrapKey: device.wrapKey.publicKey, administrator: true, writer: true },
-    })
-    const managed = await openDefinedApplicationSpace({
-      store,
-      device,
-      directory: created.directory,
-      owners: created.owners,
-    })
-    try {
-      const list = await managed.owners()
-      expect(list.map(o => [o.name, o.consensusPartition])).toEqual([
-        ['documents', 'open'],
-        ['payouts', 'log'],
-      ])
-
-      const docs = await managed.owner('documents')
-      const payouts = await managed.owner('payouts')
-      try {
-        expect(docs.session.admission.consensus()).toBeNull()
-        expect(payouts.session.admission.consensus()?.contract.partition).toBe('log')
-        expect(payouts.session.genesis.executionEnvironment).toBe('on-log')
-
-        await (await docs.session.command('counter:add', 3)).materialized()
-        expect((await docs.session.query('counter:total', null)).value).toBe(3)
-
-        // Dynamically introduce a brand-new consensus-backed owner on-log post-genesis!
-        const added = await managed.addOwner('bookings', {
-          privateLog: false,
-          executionEnvironment: 'on-log',
-          consensus: { partition: 'log', members: [device.identity.publicKey], threshold: 1 },
-          imports: { 'app/counter': COUNTER_SOURCE },
-          topics: { counter: { module: 'app/counter' } },
-        })
-        try {
-          expect(added.lease.session.admission.consensus()?.contract.epoch).toBe(0)
-          expect((await managed.owners()).map(o => o.name)).toEqual(['bookings', 'documents', 'payouts'])
-        } finally {
-          await added.lease.release()
-        }
-
-        // Another peer syncing ONLY the directory log discovers all 3 owners automatically.
-        const peerStore = new MemoryBytesStore()
-        const peerDevice = await openApplicationDevice({ store: peerStore, create: true })
-        const peerDir = await createApplicationSession({
-          device: peerDevice,
-          genesis: created.directory.genesisBytes,
-          casNodes: created.directory.casNodes,
-        })
-        try {
-          await peerDir.mergeFacts(await managed.directory.exportFacts())
-          const discovered = (await peerDir.query('space', { kind: 'owners' })).value as readonly { name: string; logId: string }[]
-          expect(discovered.map(o => o.name)).toEqual(['bookings', 'documents', 'payouts'])
-        } finally {
-          await peerDir.close()
-          await peerDevice.close()
-        }
-
-        // Retiring an owner hides it from active listings while retaining provenance.
-        await managed.retireOwner('bookings')
-        expect((await managed.owners()).map(o => o.name)).toEqual(['documents', 'payouts'])
-        expect((await managed.owners({ includeRetired: true })).map(o => [o.name, o.retired])).toEqual([
-          ['bookings', true],
-          ['documents', false],
-          ['payouts', false],
-        ])
-      } finally {
-        await docs.release()
-        await payouts.release()
-      }
-    } finally {
-      await managed.close()
       await device.close()
     }
   })

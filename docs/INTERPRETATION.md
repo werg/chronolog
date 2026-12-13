@@ -166,8 +166,8 @@ journals are independent of rewindable application state. See [the protocol inte
 
 - Private custom interpreters use explicit public and group inputs, closed CAS views and per-domain
   contexts. Every group preserves the independently computed public subsequence, including nested
-  public control queries. See [scoped interpretation and owner spaces](OWNER_SPACES.md).
-- Independent logs can share a host and physical storage through `ApplicationSpace`, while
+  public control queries. See [scoped interpretation](OWNER_SPACES.md).
+- Independent logs are independent owners, and
   disjoint committees inside one log can settle individual topic or encrypted key-group partitions
   (`{ kind: 'topics', topics }` or `{ kind: 'group', group }`) with kernel-enforced isolation. See
   [partition consensus and independent owners](PARTITION_CONSENSUS.md).

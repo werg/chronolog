@@ -11,20 +11,12 @@ application can keep collaborative topics open and eventually consistent while s
 or governance partitions under one or more disjoint committees without splitting into multiple logs.
 See [partition consensus and independent owners](PARTITION_CONSENSUS.md).
 
-## Shared hosting
+## Separate owners
 
-`ApplicationSpace` from `@chronolog/peer-session/space` manages several independent logs over one
-physical store and device. `acquire(logId, options)` returns a lease containing the ordinary
-`ApplicationSession` and an idempotent `release()`. Concurrent acquisitions of one owner share its
-opening and session. Different owners retain independent work queues. Releasing the last lease
-closes that owner; reacquiring waits for its close before opening it again. `space.close()` closes
-all managed sessions without taking ownership of the supplied device.
-
-The verified genesis determines the owner identity. An application alias is not an authority or
-storage grant. Conflicting aliases or runtime options for an already hosted owner are rejected.
-Existing CAS log grants apply even when private bodies are physically deduplicated: knowing a hash
-or holding another owner's linked object never grants that owner's private bytes. Reusing the same
-signed request handle in two logs gives two independent requests.
+The verified genesis determines the owner identity. Each log has its own session, queue,
+authority and CAS grants. Existing CAS log grants apply even when private bodies are physically
+deduplicated: knowing a hash or holding another owner's linked object never grants that owner's
+private bytes. Reusing the same signed request handle in two logs gives two independent requests.
 
 ## Explicit private interpretation
 
@@ -65,7 +57,7 @@ their separate queues.
 
 ## Default-path cost
 
-Owner hosting, private custom derivation, partition-scoped consensus, witnesses and effect delivery
+Private custom derivation, partition-scoped consensus, witnesses and effect delivery
 are explicit capabilities. The scoped evaluator is loaded only for private custom interpretation.
 The ordinary chronological materializer performs no consensus witness collection, release-journal
 scan or quorum read. Correct query-cache separation can add legitimate local cache misses after
@@ -77,8 +69,6 @@ detect regressions and do not justify workload-specific production shortcuts.
 
 `scoped-owner-interpretation.test.ts` checks private-fact permutation independence, blind-host parity,
 private dependency visibility, ambient-CAS isolation and nested public-query context.
-`application-space.test.ts` exercises two real private sessions sharing a store and signer,
-independent request identities, private grants and cold reopen.
 `partition-consensus-and-interpreters.test.ts` and `PartitionConsensusAndFastInterpreters.tla` verify
 partition-scoped consensus isolation, disjoint multi-committee scopes, private key-group scopes, and
 the `order-key` / `append-only` fast-path interpreters. The Lean model (`ChronologCore.lean`) proves

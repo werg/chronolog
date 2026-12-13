@@ -157,9 +157,6 @@
       "@chronolog/peer-session/effects": [
         "packages/peer-session/src/effects.ts"
       ],
-      "@chronolog/peer-session/space": [
-        "packages/peer-session/src/space.ts"
-      ],
       "@chronolog/peer-session/consensus": [
         "packages/peer-session/src/consensus.ts"
       ],

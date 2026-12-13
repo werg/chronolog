@@ -15,7 +15,6 @@
     "./workerd-plugin": "./src/workerd-plugin.ts",
     "./reducer-worker": "./src/reducer-worker.ts",
     "./effects": "./src/effects.ts",
-    "./space": "./src/space.ts",
     "./consensus": "./src/consensus.ts",
     "./proofs": "./src/proofs.ts",
     "./settlement": "./src/settlement.ts",
