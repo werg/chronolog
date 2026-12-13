@@ -8,17 +8,17 @@
 import { utf8 } from '@chronolog/canonical'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import { casRef, computeCasHash, ContentAddressedStore, MemoryBytesStore, parseCasRef, type BytesStore } from '@chronolog/records'
-import { putSequenceProof, SEQUENCE_VERIFIER_CAS_REF, type ProofObservationCertificate, type ReducerSandbox, type SequenceProofBundle } from '@chronolog/materializer'
+import type { ProofObservationCertificate, ReducerSandbox, SequenceProofBundle } from '@chronolog/materializer'
+import { SEQUENCE_VERIFIER_CAS_REF } from '../../materializer/src/sequence-proof-artifact.js'
 import { AUTHORITY_DOMAIN } from './datalog-authority.js'
 import type { LogSession } from './log-session.js'
 import type { DomainLogGenesis } from './log-session-types.js'
 import type { LogPrincipalIdentity } from './log-session-identity.js'
 import type { LogServiceApi } from './log-service.js'
-import {
-  createPageObservation, decodePageObservationPacket, encodePageObservationPacket, normalizePageCertificate, normalizePageProjection,
-  pageCoverageStatus, pageKnowledgeKey, pageObservationId, proofPacket, verifyPageObservation,
-  type PageObservationPacket, type PageObservationProjection, type PageObservationVerdict,
-} from './page-observation.js'
+import type { PageObservationPacket, PageObservationProjection, PageObservationVerdict } from './page-observation.js'
+
+/** Replay, the verifiers and QuickJS load when a page first uses observations, not with the session. */
+const observationLib = () => import('./page-observation.js')
 
 /** The outbox topic a page binds (`outbox.install`) in one of its public domains. */
 export const PAGE_OUTBOX_TOPIC = 'chronolog.outbox'
@@ -124,13 +124,14 @@ export class PageObservations {
   /** Re-verify every stored packet once per process: stored evidence is input, never a verdict. */
   #load(): Promise<void> {
     this.#loaded ??= (async () => {
+      const lib = await observationLib()
       const ids = await this.#readJson<string[]>('evidence', [])
       for (const id of ids) {
         const raw = await this.#host.store.get(keyOf(this.#host.logId, `packet/${parseCasRef(id)}`))
         if (raw === null) continue
         try {
-          const verdict = await this.#verifyPacket(decodePageObservationPacket(new TextDecoder().decode(raw)))
-          this.#verified.set(verdict.id, { id: verdict.id, key: pageKnowledgeKey(decodePageObservationPacket(new TextDecoder().decode(raw)).certificate), verdict })
+          const verdict = await this.#verifyPacket(lib.decodePageObservationPacket(new TextDecoder().decode(raw)))
+          this.#verified.set(verdict.id, { id: verdict.id, key: lib.pageKnowledgeKey(lib.decodePageObservationPacket(new TextDecoder().decode(raw)).certificate), verdict })
         } catch {
           // A packet that no longer verifies (a changed verifier, a corrupt store) contributes nothing
         }
@@ -151,9 +152,10 @@ export class PageObservations {
 
   /** Name a projection of one of this page's domains to share. */
   async defineExport(input: PageExport): Promise<PageExport> {
+    const lib = await observationLib()
     if (!NAME.test(input.name)) throw new Error('PAGE_OBSERVATION_NAME_INVALID')
     if (input.domain === AUTHORITY_DOMAIN || !this.#host.genesis.domains.some(d => d.domain === input.domain)) throw new Error(`PAGE_OBSERVATION_UNKNOWN_DOMAIN:${input.domain}`)
-    const entry: PageExport = { name: input.name, domain: input.domain, projection: normalizePageProjection(input.projection) }
+    const entry: PageExport = { name: input.name, domain: input.domain, projection: lib.normalizePageProjection(input.projection) }
     const all = (await this.exports()).filter(e => e.name !== entry.name)
     await this.#writeJson('exports', [...all, entry].sort((a, b) => a.name < b.name ? -1 : 1))
     return entry
@@ -178,10 +180,11 @@ export class PageObservations {
    * started the domain from a checkpoint (it lacks the earlier facts).
    */
   async prepare(input: { readonly domain: string; readonly projection: PageObservationProjection }): Promise<PageObservationPacket> {
+    const lib = await observationLib()
     await this.#host.flush()
     const facts = this.#host.session.heldFacts(input.domain), authority = this.#host.session.heldFacts(AUTHORITY_DOMAIN)
     if (facts === null || authority === null) throw new Error('PAGE_OBSERVATION_HISTORY_UNAVAILABLE')
-    return createPageObservation({ genesis: this.#host.genesis, domain: input.domain, projection: input.projection, authority, facts,
+    return lib.createPageObservation({ genesis: this.#host.genesis, domain: input.domain, projection: input.projection, authority, facts,
       programCas: this.#host.cas, sandbox: this.#host.sandbox })
   }
 
@@ -191,11 +194,12 @@ export class PageObservations {
    * gets the packet: hand it to the recipient only.
    */
   async share(name: string, options: { readonly evidence?: 'replay' | 'proof' } = {}): Promise<PageObservationPacket> {
+    const lib = await observationLib()
     const entry = await this.#export(name)
     if (options.evidence === 'proof') {
       const raw = await this.#host.store.get(keyOf(this.#host.logId, `proof/${name}`))
       if (raw === null || raw.byteLength === 0) throw new Error('PAGE_OBSERVATION_PROOF_UNAVAILABLE')
-      return decodePageObservationPacket(new TextDecoder().decode(raw))
+      return lib.decodePageObservationPacket(new TextDecoder().decode(raw))
     }
     return this.prepare(entry)
   }
@@ -206,22 +210,24 @@ export class PageObservations {
    * before they can be shared; the certificate's source must be this log.
    */
   async attachProof(name: string, input: { readonly certificate: Omit<ProofObservationCertificate, 'proof'> & { readonly proof?: unknown }; readonly bundle: SequenceProofBundle; readonly verifierWasm?: Uint8Array }): Promise<PageObservationVerdict> {
+    const lib = await observationLib()
     await this.#export(name)
     const scratch = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const refs = await putSequenceProof(scratch, input.bundle)
-    const certificate = normalizePageCertificate({ ...input.certificate, proof: { profile: 'risc0-sequence/v1', verifierRef: SEQUENCE_VERIFIER_CAS_REF, ...refs } })
+    const refs = await (await import('@chronolog/materializer')).putSequenceProof(scratch, input.bundle)
+    const certificate = lib.normalizePageCertificate({ ...input.certificate, proof: { profile: 'risc0-sequence/v1', verifierRef: SEQUENCE_VERIFIER_CAS_REF, ...refs } })
     if (certificate.source !== this.#host.logId) throw new Error('PAGE_OBSERVATION_SOURCE_MISMATCH')
-    const packet = await proofPacket(certificate as ProofObservationCertificate, scratch)
+    const packet = await lib.proofPacket(certificate as ProofObservationCertificate, scratch)
     const verdict = await this.#verifyPacket(packet, input.verifierWasm)
-    await this.#host.store.put(keyOf(this.#host.logId, `proof/${name}`), utf8(encodePageObservationPacket(packet)))
+    await this.#host.store.put(keyOf(this.#host.logId, `proof/${name}`), utf8(lib.encodePageObservationPacket(packet)))
     return verdict
   }
 
   // ── Receiving side ──
 
   async #verifyPacket(packet: PageObservationPacket, verifierWasm?: Uint8Array): Promise<PageObservationVerdict> {
+    const lib = await observationLib()
     const wasm = verifierWasm ?? (await this.#host.cas.get(parseCasRef(SEQUENCE_VERIFIER_CAS_REF), 'public'))?.bytes
-    return verifyPageObservation(packet, { sandbox: this.#host.sandbox, ...(wasm === undefined ? {} : { verifierWasm: wasm }) })
+    return lib.verifyPageObservation(packet, { sandbox: this.#host.sandbox, ...(wasm === undefined ? {} : { verifierWasm: wasm }) })
   }
 
   /**
@@ -242,13 +248,14 @@ export class PageObservations {
    * and change nothing.
    */
   async receive(packet: PageObservationPacket): Promise<PageObservationVerdict> {
+    const lib = await observationLib()
     await this.#load()
     const verdict = await this.#verifyPacket(packet)
     if (!this.#verified.has(verdict.id)) {
-      await this.#host.store.put(keyOf(this.#host.logId, `packet/${parseCasRef(verdict.id)}`), utf8(encodePageObservationPacket(packet)))
+      await this.#host.store.put(keyOf(this.#host.logId, `packet/${parseCasRef(verdict.id)}`), utf8(lib.encodePageObservationPacket(packet)))
       const ids = await this.#readJson<string[]>('evidence', [])
       if (!ids.includes(verdict.id)) await this.#writeJson('evidence', [...ids, verdict.id].sort())
-      this.#verified.set(verdict.id, { id: verdict.id, key: pageKnowledgeKey(packet.certificate), verdict })
+      this.#verified.set(verdict.id, { id: verdict.id, key: lib.pageKnowledgeKey(packet.certificate), verdict })
       this.#changed()
     }
     return verdict
@@ -278,6 +285,7 @@ export class PageObservations {
 
   /** A connection's state, from this device's own verified evidence. */
   async get(name: string): Promise<PageObservationState> {
+    const lib = await observationLib()
     await this.#load()
     const connection = (await this.connections()).find(c => c.name === name)
     if (connection === undefined) throw new Error(`PAGE_OBSERVATION_CONNECTION_UNKNOWN:${name}`)
@@ -289,7 +297,7 @@ export class PageObservations {
     const known = (key: string) => [...new Set([...this.#verified.values()].filter(e => e.key === key).flatMap(e => e.verdict.coverage.ids))]
     const ranked = matching.map(e => {
       const k = known(e.key)
-      return { e, k, status: pageCoverageStatus(e.verdict.coverage.ids, k) }
+      return { e, k, status: lib.pageCoverageStatus(e.verdict.coverage.ids, k) }
     })
     const sufficient = ranked.filter(r => r.status === 'sufficient').sort((a, b) => a.e.id < b.e.id ? -1 : 1)
     if (sufficient.length > 1 && sufficient.some(r => canonicalJson(r.e.verdict.result) !== canonicalJson(sufficient[0]!.e.verdict.result)))
@@ -368,6 +376,7 @@ export class PageFollower {
 
   /** Read the source's outbox once and receive every new delivery to this page. Returns how many were taken. */
   async poll(): Promise<number> {
+    const lib = await observationLib()
     if (this.#stopped) return 0
     const { session: reader, cas } = await this.#open()
     await reader.syncWithHost()
@@ -383,8 +392,8 @@ export class PageFollower {
         await reader.fetchContent([root])
         const node = await cas.get(root, 'public')
         if (node === null) throw new Error('PAGE_OBSERVATION_DELIVERY_UNAVAILABLE')
-        const certificate = normalizePageCertificate(JSON.parse(new TextDecoder().decode(node.bytes)))
-        if (pageObservationId(certificate) !== d.certificate) throw new Error('PAGE_OBSERVATION_ENCODING_INVALID')
+        const certificate = lib.normalizePageCertificate(JSON.parse(new TextDecoder().decode(node.bytes)))
+        if (lib.pageObservationId(certificate) !== d.certificate) throw new Error('PAGE_OBSERVATION_ENCODING_INVALID')
         const nodes = await cas.collectSubgraph([root], { allowedPartition: 'public', maxNodes: 32_768, maxBytes: 64 * 1024 * 1024 })
         const verdict = await this.#observations.receive({ certificate, nodes: nodes.map(n => ({ hash: n.hash, bytes: n.bytes })) })
         if (verdict.source !== this.source) throw new Error('PAGE_OBSERVATION_SOURCE_MISMATCH')
@@ -439,6 +448,7 @@ export class PageOutbox {
    * publish the domain's inner facts. Share those packets directly, or attach a proof.
    */
   async send(name: string, target: string, options: { readonly evidence?: 'replay' | 'proof' } = {}): Promise<{ readonly certificate: string }> {
+    const lib = await observationLib()
     if (!/^[0-9a-f]{64}$/u.test(target)) throw new Error('PAGE_OUTBOX_TARGET_INVALID')
     const entry = (await this.#observations.exports()).find(e => e.name === name)
     if (entry === undefined) throw new Error(`PAGE_OBSERVATION_EXPORT_UNKNOWN:${name}`)
@@ -447,7 +457,7 @@ export class PageOutbox {
     if (this.#host.session.domainOfTopic(PAGE_OUTBOX_TOPIC) === undefined) throw new Error('PAGE_OUTBOX_NOT_INSTALLED')
     const packet = await this.#observations.share(name, options)
     await this.#host.cas.putManyVerified(packet.nodes.map(n => ({ hash: n.hash, bytes: n.bytes, partition: 'public' as const })))
-    const certificate = pageObservationId(packet.certificate)
+    const certificate = lib.pageObservationId(packet.certificate)
     const root = parseCasRef(certificate)
     await this.#host.session.publishContent([root])
     const op = await this.#host.submit({ updates: [{ topic: PAGE_OUTBOX_TOPIC, command: 'deliver', input: { to: target, name, certificate } }], content: [root] })

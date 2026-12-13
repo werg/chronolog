@@ -316,5 +316,4 @@ export * from '@chronolog/derivations'
 
 export { logTimeKey, type LogCheckpointClaim, signCheckpointClaim, verifyCheckpointClaim, type ExportedViewCut, signExportedViewCut, verifyExportedViewCut, validLogEntry, entryFactId, evaluateLogAuthority, compareAuthored } from './log-entries.js'
 export * from './log-anchors.js'
-export * from './page-observation.js'
 export { PageObservations, PageOutbox, PageFollower, PAGE_OUTBOX_TOPIC, PAGE_OUTBOX_PROGRAM, type PageExport, type PageConnection, type PageObservationState } from './log-observations.js'
