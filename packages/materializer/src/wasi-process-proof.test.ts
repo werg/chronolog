@@ -170,7 +170,7 @@ describe('process proofs as derivation answers', () => {
  */
 const proved = new URL('../../../proofs/wasi/fixtures/proofs/pipeline/', import.meta.url)
 const read = (name: string) => new Uint8Array(readFileSync(new URL(name, proved)))
-const verifierWasm = new Uint8Array(readFileSync(new URL('../assets/wasi-process-verifier.wasm', import.meta.url)))
+const verifierWasm = new Uint8Array(readFileSync(new URL('../assets/sequence-verifier.wasm', import.meta.url)))
 
 async function provedCertificate(st: ScenarioStore, receipt = read('receipt.bin')): Promise<WasiProcessProof> {
   const run = await runWasiProcessForProof({ cas: st.cas, descriptor: st.descriptor, inputs: st.inputs, context: st.context, partition: 'public' })

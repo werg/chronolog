@@ -38,8 +38,12 @@ pnpm exec vitest run packages/verify/src/authority-profile-differential.test.ts 
 node tools/test-sequence-proof.mjs
 ```
 
-The build pins three guest images and the raw/metered verifier WASM. Publishers
-cannot select an image or substitute another verifier. The standalone verifier
+The build pins the guest images and the raw/metered verifier WASM. It is Chronolog's one
+receipt verifier: it compiles in the three sequence images, the two page-fact images
+(`page/`) and the WASI process reference image (`proofs/wasi/verifier/src/image-id.rs`), and
+selects one by journal format; `chronolog_zk_verify_image` takes an explicitly named WASI jet
+image for WASI process journals only. Publishers cannot select an image or substitute another
+verifier. The standalone verifier
 rejects unlinked authentication, wrong source/program/coverage/output, unresolved
 assumptions and non-STARK receipt formats. Qualification includes Node, static WASM,
 Chromium and real workerd, cold and cached verification, and adversarial mutations.

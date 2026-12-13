@@ -1,14 +1,15 @@
 import { createPinnedReceiptVerifier, type ReceiptProof } from './receipt-runtime.js'
-import { WASI_PROCESS_METERED_VERIFIER_SHA256, WASI_PROCESS_VERIFIER_SHA256 } from './wasi-process-proof-artifact.js'
+import { SEQUENCE_METERED_VERIFIER_SHA256, SEQUENCE_VERIFIER_SHA256 } from './sequence-proof-artifact.js'
 import type { FuelMeter } from './wasm-sandbox.js'
 
 /**
- * The pinned process-proof receipt verifier (`chronolog:wasi-process-proof`, built by
- * tools/build-wasi-process-proof.mjs): the compiled-in reference image, or an explicit jet image
- * the caller already trusts. Only the pinned bytes compile; nothing here is caller code.
+ * The pinned receipt verifier for process proofs: Chronolog's one verifier (`chronolog:sequence-proof`,
+ * built by tools/build-sequence-proof.mjs) with the WASI reference image compiled in, or an
+ * explicit jet image the caller already trusts. Only the pinned bytes compile; nothing here is
+ * caller code.
  */
 export interface WasiProcessVerifierSource {
-  /** `assets/wasi-process-verifier.wasm`; refused unless it hashes to the pinned digest. */
+  /** `assets/sequence-verifier.wasm`; refused unless it hashes to the pinned digest. */
   readonly verifierWasm?: Uint8Array
   readonly precompiledModules?: Readonly<Record<string, WebAssembly.Module>>
 }
@@ -21,8 +22,8 @@ let cached: Promise<WasiProcessReceiptVerifier> | undefined
 export function wasiProcessReceiptVerifier(source: WasiProcessVerifierSource = {}): Promise<WasiProcessReceiptVerifier> {
   if (source.precompiledModules === undefined && cached !== undefined) return cached
   const pending = createPinnedReceiptVerifier(source.verifierWasm, {
-    verifierSha256: WASI_PROCESS_VERIFIER_SHA256, meteredSha256: WASI_PROCESS_METERED_VERIFIER_SHA256,
-    builtin: 'chronolog:wasi-process-proof', errorPrefix: 'WASI_PROCESS_PROOF',
+    verifierSha256: SEQUENCE_VERIFIER_SHA256, meteredSha256: SEQUENCE_METERED_VERIFIER_SHA256,
+    builtin: 'chronolog:sequence-proof', errorPrefix: 'WASI_PROCESS_PROOF',
   }, source.precompiledModules === undefined ? {} : { precompiledModules: source.precompiledModules })
   if (source.precompiledModules === undefined) {
     cached = pending

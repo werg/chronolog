@@ -155,7 +155,7 @@ certificates, so a certificate is small and its blobs travel as CAS nodes:
   format: 'chronolog-wasi-process-proof/v2',
   proof: {
     profile: 'risc0-wasi/v1', engine: 'reference' | 'jet',
-    verifierRef: string,             // the pinned verifier (WASI_PROCESS_VERIFIER_CAS_REF)
+    verifierRef: string,             // the pinned verifier (SEQUENCE_VERIFIER_CAS_REF)
     image: string,                   // RISC Zero image id (claim)
     receiptRef: string, journalRef: string,
     jet?: { format: 'chronolog-wasi-jet-build/v2', modules, maxMemoryBytes, translator, imageId },
@@ -203,12 +203,16 @@ executing replica runs it, and a claims-only replica waits.
 
 ## Verifier
 
-`proofs/wasi/verifier` builds the portable verifier:
-- the import-free library the TypeScript runtime meters (`assets/wasi-process-verifier.wasm`, its
-  metered form and their digests pinned in `wasi-process-proof-artifact.ts`), with
-  `chronolog_zk_verify` for the pinned reference image and `chronolog_zk_verify_image` for an
-  explicitly named jet image;
-- the `zk` WASI command Chronolog OS installs as `/pkg/zk`.
+Process receipts verify with Chronolog's one receipt verifier, the import-free library the
+TypeScript runtime meters (`assets/sequence-verifier.wasm`, built by `tools/build-sequence-proof.mjs`,
+its metered form and digests pinned in `sequence-proof-artifact.ts`). It compiles in the WASI
+reference image (`proofs/wasi/verifier/src/image-id.rs`) beside the sequence and page-fact images,
+selects it by the `chronolog-wasi-process-run/v2` journal prefix in `chronolog_zk_verify`, and takes
+an explicitly named jet image in `chronolog_zk_verify_image` (WASI process journals only). A new
+reference image therefore needs `tools/build-wasi-process-proof.mjs` and then
+`tools/build-sequence-proof.mjs`.
+
+`proofs/wasi/verifier` builds the `zk` WASI command Chronolog OS installs as `/pkg/zk`.
 
 **In-OS verification.** Interpreting the verifier inside a process costs about 522 M fuel,
 above the default 500 M budget. The runtime therefore provides `chronolog_proc.zk_verify`

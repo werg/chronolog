@@ -7,9 +7,8 @@ import {
 } from '@chronolog/records'
 import { readProofBlob } from './proof-blobs.js'
 import { wasiProcessReceiptVerifier, WASI_PROCESS_VERIFIER_MEMORY, type WasiProcessVerifierSource } from './wasi-process-verifier.js'
-import {
-  WASI_PROCESS_JET_TRANSLATOR, WASI_PROCESS_REFERENCE_IMAGE_ID, WASI_PROCESS_VERIFIER_CAS_REF,
-} from './wasi-process-proof-artifact.js'
+import { WASI_PROCESS_JET_TRANSLATOR, WASI_PROCESS_REFERENCE_IMAGE_ID } from './wasi-process-proof-artifact.js'
+import { SEQUENCE_VERIFIER_CAS_REF } from './sequence-proof-artifact.js'
 import { MissingDependencyError } from './sandbox-errors.js'
 import {
   executeWasiProcV3,
@@ -566,7 +565,7 @@ export async function putWasiProcessProof(cas: ContentAddressedStore, input: {
   return {
     format: WASI_PROCESS_PROOF_FORMAT,
     proof: {
-      profile: 'risc0-wasi/v1', engine: input.engine, verifierRef: WASI_PROCESS_VERIFIER_CAS_REF, image: input.image,
+      profile: 'risc0-wasi/v1', engine: input.engine, verifierRef: SEQUENCE_VERIFIER_CAS_REF, image: input.image,
       receiptRef: await blob(input.receipt), journalRef: await blob(utf8(input.journal)), ...(input.jet === undefined ? {} : { jet: input.jet }),
     },
     executables: input.executables,
@@ -607,7 +606,7 @@ export async function verifyWasiProcessProof(
     readonly fuel?: FuelMeter
   } = {},
 ): Promise<WasiProcessVerdict> {
-  if (proof.format !== WASI_PROCESS_PROOF_FORMAT || proof.proof?.profile !== 'risc0-wasi/v1' || proof.proof.verifierRef !== WASI_PROCESS_VERIFIER_CAS_REF) throw new Error('WASI_PROCESS_PROOF_FORMAT')
+  if (proof.format !== WASI_PROCESS_PROOF_FORMAT || proof.proof?.profile !== 'risc0-wasi/v1' || proof.proof.verifierRef !== SEQUENCE_VERIFIER_CAS_REF) throw new Error('WASI_PROCESS_PROOF_FORMAT')
   const fuel = options.fuel ?? new FuelMeter(8_000_000)
   const journalBytes = await readProofBlob(cas, proof.proof.journalRef, 32768, fuel)
   const receipt = await readProofBlob(cas, proof.proof.receiptRef, 1048576, fuel)
@@ -652,7 +651,7 @@ export async function verifyWasiProcessProof(
 }
 
 /**
- * Check a receipt with the pinned verifier (`chronolog:wasi-process-proof`), metered by `fuel`:
+ * Check a receipt with the pinned verifier (`chronolog:sequence-proof`, the one receipt verifier), metered by `fuel`:
  * against the compiled-in reference image, or against an explicit (already trusted) jet image.
  */
 export async function verifyWasiProcessReceipt(
@@ -669,7 +668,7 @@ export function wasiProcessVerifierRef(wasm: Uint8Array): string {
 }
 
 export interface WasiProcessProofOptions {
-  /** The pinned verifier (`assets/wasi-process-verifier.wasm`); checked against its pinned digest. */
+  /** The pinned verifier (`assets/sequence-verifier.wasm`); checked against its pinned digest. */
   readonly verifierWasm?: Uint8Array
   readonly precompiledModules?: Readonly<Record<string, WebAssembly.Module>>
   /** Jet images this replica reproduced or otherwise trusts (data, never a callback). */

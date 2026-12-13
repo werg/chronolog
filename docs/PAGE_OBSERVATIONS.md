@@ -213,22 +213,21 @@ The session never proves on its own.
 
 ### Process proofs and the receipt encoding
 
-Chronolog OS proves `wasi-proc-v3` runs (`chronolog-wasi-process-proof/v1`, docs/WASI_PROCESS_PROOFS.md
-on the zk-os track) with the same receipt profile (`proofs/common`: one succinct STARK under the
-pinned recursion root). The plan for both:
+Chronolog OS proves `wasi-proc-v3` runs (`chronolog-wasi-process-proof/v2`,
+[WASI_PROCESS_PROOFS.md](WASI_PROCESS_PROOFS.md)) with the same receipt profile (`proofs/common`:
+one succinct STARK under the pinned recursion root) and the same verifier: Chronolog's one receipt
+verifier (`assets/sequence-verifier.wasm`) compiles in the sequence, page-fact and WASI reference
+images and selects one by journal format.
 
-- **One receipt encoding: content references.** A certificate links each receipt and journal as a
-  public blob DAG (`receiptRef`, `journalRef`) and the packet carries the nodes, as page proofs do.
-  The outbox fact then stays small, receipts deduplicate across certificates and are fetched from
-  the source log's content like any packet node, and the certificate id commits to them through
-  the links. A self-contained process certificate (inline base64) converts losslessly: put the
-  receipt as a blob, replace `receipt` by `receiptRef`, keep the journal text as a node.
-- **Evidence `process-proof`** beside `page-proof`: a page certificate (`page.profile:
-  'process-proof/v1'`, `proof.profile: 'risc0-wasi/v1'`) whose projection names a `wasi-proc-v3`
-  derivation binding and whose result is the disclosed output, verified with the WASI verifier for
-  the pinned reference image (or a named jet image), and checked against the derivation's module,
-  invocation and inputs. Its coverage is the facts the derivation consumed, so the knowledge rule
-  applies unchanged. Consent is the same outbox consent.
+- **One receipt encoding: content references.** Page-proof and process-proof certificates link each
+  receipt and journal as a public blob DAG (`receiptRef`, `journalRef`) and name the verifier by
+  `SEQUENCE_VERIFIER_CAS_REF`; a packet carries the nodes. Outbox facts stay small, receipts
+  deduplicate across certificates, and the certificate id commits to them through the links.
+- **Evidence `process-proof`** (planned) beside `page-proof`: a page certificate whose projection
+  names a `wasi-proc-v3` derivation binding and whose result is the disclosed output, verified with
+  `verifyWasiProcessProof` and checked against the derivation's module, invocation and inputs. Its
+  coverage is the facts the derivation consumed, so the knowledge rule applies unchanged. Consent is
+  the same outbox consent.
 
 ## Delivery
 

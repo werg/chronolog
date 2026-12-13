@@ -11,6 +11,8 @@ import { fileURLToPath } from 'node:url'
 
 const ROOTS = ['proofs/common', 'proofs/sequence']
 const TEMPLATE = 'proofs/sequence/fixtures/template-genesis.cbor'
+/** The WASI process reference image the one verifier compiles in (tools/build-wasi-process-proof.mjs). */
+const WASI_IMAGE = 'proofs/wasi/verifier/src/image-id.rs'
 const EXCLUDED = [
   /\.md$/u,
   /(^|\/)\.gitignore$/u,
@@ -28,6 +30,7 @@ export function sequenceProofInputFiles(root: string): string[] {
   const listed = execFileSync('git', ['ls-files', '-z', '--cached', '--others', '--exclude-standard', '--', ...ROOTS], { cwd: root, encoding: 'utf8' })
   const files = new Set(listed.split('\0').filter(path => path !== '' && !EXCLUDED.some(pattern => pattern.test(path))))
   files.add(TEMPLATE)
+  files.add(WASI_IMAGE)
   return [...files].sort()
 }
 
