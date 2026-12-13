@@ -58,6 +58,7 @@ import {
   admitPrincipal,
   createLog,
   removeMemberAndRotateGroup,
+  reconcilePeerSessions,
 } from '@chronolog/peer-session'
 import type {
   AuthorityOracle,
@@ -2132,17 +2133,17 @@ describe('Adversarial Chaos & Property-Fuzz Verification Suite', () => {
       }
 
       // Partition phase: {0, 1} reconcile internally, {2, 3, 4} reconcile internally
-      await sessions[0]!.reconcileWithPeer(sessions[1]!, 'mesh')
-      await sessions[2]!.reconcileWithPeer(sessions[3]!, 'mesh')
-      await sessions[3]!.reconcileWithPeer(sessions[4]!, 'mesh')
-      await sessions[2]!.reconcileWithPeer(sessions[4]!, 'mesh')
+      await reconcilePeerSessions(sessions[0]!, sessions[1]!)
+      await reconcilePeerSessions(sessions[2]!, sessions[3]!)
+      await reconcilePeerSessions(sessions[3]!, sessions[4]!)
+      await reconcilePeerSessions(sessions[2]!, sessions[4]!)
 
       // Healing phase: bridge across the ring so every peer converges P2P with ZERO host contact!
       const healEdges: Array<[number, number]> = [
         [1, 2], [4, 0], [0, 1], [2, 3], [3, 4], [1, 3],
       ]
       for (const [u, v] of healEdges) {
-        await sessions[u]!.reconcileWithPeer(sessions[v]!, 'mesh')
+        await reconcilePeerSessions(sessions[u]!, sessions[v]!)
       }
 
       // Assert bit-identical state roots & exact union of facts across all 5 peers!

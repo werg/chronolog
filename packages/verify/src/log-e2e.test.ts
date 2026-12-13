@@ -20,6 +20,7 @@ import {
   rotateGroupEpoch,
   publishCheckpointClaim,
   ProgramRejectedError,
+  reconcilePeerSessions,
 } from '@chronolog/peer-session'
 import type { DomainProgram, HostRequestAction, LogPrincipalIdentity } from '@chronolog/peer-session'
 
@@ -307,11 +308,11 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
     const bItems = peerB.exportNegentropyItems('app')
     expect(bItems.some(it => it.timestamp === 2000)).toBe(true)
 
-    // Direct P2P Negentropy reconciliation between partitioned Bob & Carol (zero host contact!)
-    const p2p = await peerB.reconcileWithPeer(peerC, 'app')
-    expect(p2p.rounds).toBeGreaterThanOrEqual(1)
-    expect(p2p.sentToPeer).toBeGreaterThanOrEqual(6)
-    expect(p2p.receivedFromPeer).toBe(6)
+    // Partitioned Bob & Carol reconcile over the peer fabric's fact protocol (zero host contact)
+    const p2p = await reconcilePeerSessions(peerB, peerC)
+    expect(p2p.a.factsSent).toBeGreaterThanOrEqual(6)
+    expect(p2p.a.factsReceived).toBe(6)
+    expect(p2p.b.factsReceived).toBe(p2p.a.factsSent)
     expect(peerB.getEngine('app').computeStateRoot()).toBe(peerC.getEngine('app').computeStateRoot())
 
     // Verify Hardened Metadata Negentropy strictly keys by (0, factId)

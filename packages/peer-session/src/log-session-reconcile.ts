@@ -8,54 +8,12 @@ const MAX_NEGENTROPY_ROUNDS = 64
 
 export interface LogSessionReconcileAccess {
   readonly exportNegentropyItems: LogSession['exportNegentropyItems']
-  readonly getKnownFactsByIds: LogSession['getKnownFactsByIds']
-  readonly ingestPeerFacts: LogSession['ingestPeerFacts']
   readonly host: LogSession['host']
   withHostClock<T>(call: () => Promise<T>): Promise<T>
   readonly logId: LogSession['logId']
   request<B>(action: HostRequestAction, logId: string, body: B): SignedHostRequest<B>
   ingestNotary(domain: string, entries: readonly StoredLogEntry[]): Promise<{ added: number; locked: boolean }>
   rebuildDomainEngine(domain: string): Promise<void>
-}
-
-/** Multi-round content-intrinsic Negentropy reconciliation directly between two peers (§11.1). */
-export async function reconcileWithPeer(session: LogSessionReconcileAccess,
-  peer: LogSession,
-  domain: string,
-): Promise<{ readonly rounds: number; readonly sentToPeer: number; readonly receivedFromPeer: number; readonly complete: boolean }> {
-  const localRec = new NegentropyReconciler(session.exportNegentropyItems(domain))
-  const peerRec = new NegentropyReconciler(peer.exportNegentropyItems(domain))
-
-  const localNeeds = new Set<string>()
-  const peerNeeds = new Set<string>()
-  let msg: NegentropyMessage | null = localRec.initiate()
-  let rounds = 0
-  let turn: 'peer' | 'local' = 'peer'
-
-  while (msg !== null && rounds < MAX_NEGENTROPY_ROUNDS) {
-    rounds += 1
-    if (turn === 'peer') {
-      const res = peerRec.reconcile(msg)
-      for (const id of res.haveIds) localNeeds.add(id)
-      for (const id of res.needIds) peerNeeds.add(id)
-      msg = res.nextMessage
-      turn = 'local'
-    } else {
-      const res = localRec.reconcile(msg)
-      for (const id of res.haveIds) peerNeeds.add(id)
-      for (const id of res.needIds) localNeeds.add(id)
-      msg = res.nextMessage
-      turn = 'peer'
-    }
-  }
-
-  const toSend = session.getKnownFactsByIds(domain, [...peerNeeds])
-  const toReceive = peer.getKnownFactsByIds(domain, [...localNeeds])
-  const sentToPeer = await peer.ingestPeerFacts(domain, toSend)
-  const receivedFromPeer = await session.ingestPeerFacts(domain, toReceive)
-  // Past the round limit what was found so far is exchanged, and `complete: false` says another
-  // reconciliation finds the rest
-  return { rounds, sentToPeer, receivedFromPeer, complete: msg === null }
 }
 
 /** Reconcile unsequenced set with `LogService.reconcileUnsequenced` using content-intrinsic keys. */

@@ -11,7 +11,7 @@ import type { LogSession } from './log-session.js'
 export interface LogSessionPersistenceAccess {
   readonly notaryCursors: Map<string, NotaryCursor>
   readonly notaryBases: Map<string, NotaryCheckpointBase>
-  ingestNotary(domain: string, entries: readonly StoredLogEntry[]): Promise<{ added: number; locked: boolean }>
+  ingestNotary(domain: string, entries: readonly StoredLogEntry[], source?: 'service' | 'store'): Promise<{ added: number; locked: boolean }>
   readonly store: LogSessionStore | null
   readonly logId: LogSession['logId']
   genesis: DomainLogGenesis | null
@@ -44,7 +44,7 @@ export async function restore(session: LogSessionPersistenceAccess): Promise<voi
       if (b.format === LOG_CHECKPOINT_FORMAT && b.logId === session.logId && b.domain === d) session.notaryBases.set(d,b)
       else { session.notaryCursors.delete(d); session.store?.dropNotaryBase(d) }
     }
-    for (const domain of [AUTHORITY_DOMAIN, ...session.domainSpecs.keys()]) await session.ingestNotary(domain, loaded.received.filter(e => e.domain === domain))
+    for (const domain of [AUTHORITY_DOMAIN, ...session.domainSpecs.keys()]) await session.ingestNotary(domain, loaded.received.filter(e => e.domain === domain), 'store')
   for (const [domain,facts] of loaded.facts) {
     const known = session.knownFacts.get(domain)
     if (!known) continue
@@ -81,7 +81,7 @@ export async function syncFromStore(session: LogSessionPersistenceAccess): Promi
   try {
     session.genesis ??= loaded.genesis as DomainLogGenesis
     if (session.genesis.logId !== session.logId || computeGenesisLogId(session.genesis) !== session.logId) throw new Error('SESSION_STORE_GENESIS_MISMATCH')
-    const authority = await session.ingestNotary(AUTHORITY_DOMAIN,loaded.received.filter(e => e.domain === AUTHORITY_DOMAIN))
+    const authority = await session.ingestNotary(AUTHORITY_DOMAIN,loaded.received.filter(e => e.domain === AUTHORITY_DOMAIN), 'store')
     const advance = (domain:string) => {
       const next = loaded.notaryCursors.get(domain), prior = session.notaryCursors.get(domain)
       if (!next || prior && next.throughMs <= prior.throughMs && next.afterMs <= prior.afterMs) return false
@@ -91,7 +91,7 @@ export async function syncFromStore(session: LogSessionPersistenceAccess): Promi
     const authorityAdvanced = advance(AUTHORITY_DOMAIN)
     for (const domain of session.domainSpecs.keys()) {
       const known = session.knownFacts.get(domain)!
-      const received = await session.ingestNotary(domain, loaded.received.filter(e => e.domain === domain))
+      const received = await session.ingestNotary(domain, loaded.received.filter(e => e.domain === domain), 'store')
       let added = received.added
       for (const [id,f] of loaded.facts.get(domain) ?? []) {
         if (known.has(id) || !verifySignedFact(f)) continue

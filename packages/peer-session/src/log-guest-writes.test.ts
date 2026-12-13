@@ -229,7 +229,7 @@ describe('guest writes: writing to a public log without joining it', () => {
     const entry = pulled.entries.find(e => e.factId === settled.factId)!
     expect(entry.publicFact).toBeUndefined()
     expect(entry.encryptedEnvelope).toBeUndefined()
-    const body = owned.session.getKnownFactsByIds('app', [settled.factId])[0]!
+    const body = owned.session.peerReceiptedEntries('app', [settled.factId])[0]!.entry.publicFact!
     const again = await host.submitEntry(genesis.logId, { domain: 'app', publicFact: body })
     expect(again).toMatchObject({ ok: false, code: 'UNAUTHORIZED' })
     expect((again as { reason: string }).reason).toMatch(/FACT_WITHDRAWN/u)

@@ -7,7 +7,7 @@ import type { NotaryCursor } from './log-session-store.js'
 import { bytesToHex, sha256Sync } from '@chronolog/canonical'
 import { epochKeyCommitment } from '@chronolog/crypto'
 import type { IncrementalDatalogViews, RelationDeltaListener } from '@chronolog/datalog'
-import { computeFactId, DomainFoldEngine, FoldInterruptedError, encodeKernelCbor, isEvidenceAssertionPart, verifySignedFact, type ApplyBatchParams, type ApplyBatchResult, type AuthorityOracle, type CommandOutcomeRecord, type CrossLogLink, type DomainProgram, type EncryptedFactEnvelope, type FactAssumption, type FactTarget, type NegentropyItem, type DomainFoldHeads, type SignedFact, type FoldInterruption, type FactPart, type UnsignedFact } from '@chronolog/kernel'
+import { computeFactId, verifyEnvelopeOuter, DomainFoldEngine, FoldInterruptedError, encodeKernelCbor, isEvidenceAssertionPart, verifySignedFact, type ApplyBatchParams, type ApplyBatchResult, type AuthorityOracle, type CommandOutcomeRecord, type CrossLogLink, type DomainProgram, type EncryptedFactEnvelope, type FactAssumption, type FactTarget, type NegentropyItem, type DomainFoldHeads, type SignedFact, type FoldInterruption, type FactPart, type UnsignedFact } from '@chronolog/kernel'
 import type { ContentAddressedStore } from '@chronolog/records'
 import { contentResourceHashes, decodeCasNode, plainCasTransferBody } from '@chronolog/records'
 import { AUTHORITY_DOMAIN, type BindRegister, createAuthorityFact, signHostRequest, type JoinAttestation, isBindConfig, credentialOf, credentialPart, guestNamePart, type DelegationGrant, type DelegationViewChanges, type AuthorityAssertion, type AuthorityRole, type HostRequestAction, type SignedHostRequest } from './datalog-authority.js'
@@ -66,7 +66,7 @@ import {
   declarations,
 } from './log-session-authoring.js'
 import { type LogSessionNoticesAccess, subscribeNotices, pollAndVerifyNotices } from './log-session-notices.js'
-import { type LogSessionReconcileAccess, reconcileWithPeer, reconcileWithHost } from './log-session-reconcile.js'
+import { type LogSessionReconcileAccess, reconcileWithHost } from './log-session-reconcile.js'
 import { type LogSessionPersistenceAccess, restore, syncFromStore } from './log-session-persistence.js'
 import {
   type LogPrincipalIdentity,
@@ -109,6 +109,8 @@ import type {
   FinalCut,
   SettledCommandRecord,
   InvalidLogEntry,
+  PeerFactEvent,
+  PeerIngestResult,
 } from './log-session-types.js'
 import {
   lockboxChunks,
@@ -132,6 +134,8 @@ export {
   type DomainLogGenesis,
   type CreateDomainLogOptions,
   type StoredLogEntry,
+  type PeerFactEvent,
+  type PeerIngestResult,
   type BootRequest,
   type BootCheckpoint,
   type BootResponse,
@@ -2040,7 +2044,16 @@ export class LogSession {
   readonly #notaryCursors = new Map<string, NotaryCursor>()
   readonly #notaryBases = new Map<string, NotaryCheckpointBase>()
 
-  async #ingestNotary(domain: string, entries: readonly StoredLogEntry[]): Promise<{ added: number; locked: boolean }> {
+  async #ingestNotary(domain: string, entries: readonly StoredLogEntry[], source: 'service' | 'store' = 'service'): Promise<{ added: number; locked: boolean }> {
+    const ingested: string[] = []
+    try {
+      return await this.#ingestNotaryEntries(domain, entries, ingested)
+    } finally {
+      this.#emitPeerFacts({ domain, factIds: ingested, source, receipted: true })
+    }
+  }
+
+  async #ingestNotaryEntries(domain: string, entries: readonly StoredLogEntry[], ingested: string[]): Promise<{ added: number; locked: boolean }> {
     const genesis = await this.#logGenesis()
     const spec = domain === AUTHORITY_DOMAIN ? AUTHORITY_SPEC : this.#domainSpecs.get(domain)
     if (!spec) throw new Error('NOTARY_DOMAIN_UNKNOWN')
@@ -2055,7 +2068,8 @@ export class LogSession {
         this.#prunedBehind.add(domain)
         return {added, locked:true}
       }
-      const result = await this.#ingestStoredEntry(domain,e)
+      const { state: result, factId: innerId } = await this.#ingestStoredEntry(domain,e)
+      if (result !== 'invalid' && result !== 'locked' && result !== 'withdrawn') ingested.push(innerId)
       if (result === 'locked') {
         this.#locked.set(domain, { group: e.label, epoch: e.encryptedEnvelope!.epoch })
         return { added, locked: true }
@@ -2117,34 +2131,34 @@ export class LogSession {
   async #ingestStoredEntry(
     domain: string,
     entry: StoredLogEntry,
-  ): Promise<'new' | 'known' | 'locked' | 'invalid' | 'withdrawn'> {
+  ): Promise<{ readonly state: 'new' | 'known' | 'locked' | 'invalid' | 'withdrawn'; readonly factId: string }> {
     const known = this.#knownFacts.get(domain)!
     let fact: SignedFact | null = null
     if (entry.publicFact === undefined && entry.encryptedEnvelope === undefined) {
       // A withdrawn fact's entry, its body dropped: nothing to fold. A body missing otherwise is the service's fault
-      if (this.#authorityView?.withdrawn(entry.factId, Number.MAX_SAFE_INTEGER) === true) return 'withdrawn'
+      if (this.#authorityView?.withdrawn(entry.factId, Number.MAX_SAFE_INTEGER) === true) return { state: 'withdrawn', factId: entry.factId }
       this.#noteInvalidEntry(domain, entry, 'ENTRY_BODY_MISSING: the log did not withdraw this fact')
-      return 'invalid'
+      return { state: 'invalid', factId: entry.factId }
     }
     if (entry.publicFact !== undefined) {
       // Receipt, body hash, author signature and target were checked together before ingestion.
       fact = entry.publicFact
     } else if (entry.encryptedEnvelope !== undefined) {
       const env = entry.encryptedEnvelope
-      if (!targetMatchesLog(env.target, this.#genesis ?? { logId: this.logId })) return 'invalid'
+      if (!targetMatchesLog(env.target, this.#genesis ?? { logId: this.logId })) return { state: 'invalid', factId: entry.factId }
       const key = await this.#obtainGroupKey(env.label, env.epoch)
       // No key for it yet: the caller keeps its place and reads it again once a key arrives
-      if (key === null) return 'locked'
+      if (key === null) return { state: 'locked', factId: entry.factId }
       try {
         fact = await decryptFactFromGroup(env, key)
       } catch (err) {
         // Holding the epoch key and still failing means the entry itself is bad (junk ciphertext, a
         // forged inner fact): skip it, so one writer cannot stop every reader at this position
         this.#noteInvalidEntry(domain, entry, errorMessage(err))
-        return 'invalid'
+        return { state: 'invalid', factId: entry.factId }
       }
     }
-    if (!fact) return 'invalid'
+    if (!fact) return { state: 'invalid', factId: entry.factId }
     // Always the id this device computes: a host-supplied id could overwrite another known fact
     const factId = computeFactId(fact)
     if (entry.receipt) {
@@ -2161,7 +2175,13 @@ export class LogSession {
     known.set(factId, fact)
     this.#ingestClaims(fact,entry.receipt.receivedAtMs)
     if (isNew) this.#store?.putFact(domain, factId, fact)
-    return isNew ? 'new' : 'known'
+    if (entry.encryptedEnvelope !== undefined) {
+      // The ciphertext as received, for a peer that may read the label (under the receipt kept above)
+      let envelopes = this.#receivedEnvelopes.get(domain)
+      if (envelopes === undefined) this.#receivedEnvelopes.set(domain, envelopes = new Map<string, StoredLogEntry>())
+      if (this.#notaryFacts.get(domain)?.get(factId)?.factId === entry.factId) envelopes.set(factId, entry)
+    }
+    return { state: isNew ? 'new' : 'known', factId }
   }
 
   /**
@@ -2284,8 +2304,9 @@ export class LogSession {
     if (!cached || applied !== startAt || count !== applied || previous.length !== records.length) this.#notifyChange([domain])
   }
 
-  // --- Content-Intrinsic P2P Negentropy Reconciliation (§11.1) ---
+  // --- The peer fabric's fact access (log-peer-facts.ts carries these over links) ---
 
+  /** Negentropy items over every fact this device knows in `domain` (used with the service's reconciler). */
   exportNegentropyItems(domain: string): readonly NegentropyItem[] {
     const known = this.#knownFacts.get(domain)
     if (!known) return []
@@ -2296,33 +2317,236 @@ export class LogSession {
     }))
   }
 
-  getKnownFactsByIds(domain: string, factIds: readonly string[]): readonly SignedFact[] {
+  /** Receipted entries of private domains as received (their envelopes), by inner fact id, so a peer can be sent the ciphertext. */
+  readonly #receivedEnvelopes = new Map<string, Map<string, StoredLogEntry>>()
+  /** Unreceipted envelopes peers sent, by inner fact id, so they can be passed on as received. */
+  readonly #peerEnvelopes = new Map<string, Map<string, EncryptedFactEnvelope>>()
+  readonly #peerFactListeners = new Set<(event: PeerFactEvent) => void>()
+
+  /**
+   * Call `listener` when this device learns facts of a domain: `author` (its own new writes),
+   * `service` (pulled or acknowledged with a receipt), `peer` (from a link) or `store` (reopened).
+   * The peer fabric pushes `author` facts, its own receipts and what links gave it to its other links.
+   */
+  onPeerFacts(listener: (event: PeerFactEvent) => void): () => void {
+    this.#peerFactListeners.add(listener)
+    return () => this.#peerFactListeners.delete(listener)
+  }
+
+  #emitPeerFacts(event: PeerFactEvent): void {
+    if (event.factIds.length === 0) return
+    for (const l of this.#peerFactListeners) {
+      try { l(event) } catch { /* A listener's failure is its own */ }
+    }
+  }
+
+  /** The application domains (peers exchange these, never the authority domain). */
+  peerDomains(): DomainSpec[] {
+    return [...this.#domainSpecs.values()].filter(spec => spec.domain !== AUTHORITY_DOMAIN)
+  }
+
+  /** The domain's spec, or undefined for the authority domain and unknown domains (peers exchange application domains only). */
+  peerDomain(domain: string): DomainSpec | undefined {
+    return domain === AUTHORITY_DOMAIN ? undefined : this.#domainSpecs.get(domain)
+  }
+
+  /**
+   * Negentropy items of the domain's receipted facts this device can pass on: `(receivedAtMs, inner
+   * fact id)` of the earliest receipt it holds for each.
+   */
+  peerReceiptedItems(domain: string): NegentropyItem[] {
+    const spec = this.peerDomain(domain)
+    const receipts = this.#notaryFacts.get(domain)
     const known = this.#knownFacts.get(domain)
-    if (!known) return []
-    const out: SignedFact[] = []
-    for (const id of factIds) {
-      const f = known.get(id)
-      if (f) out.push(f)
+    if (spec === undefined || receipts === undefined || known === undefined) return []
+    const envelopes = this.#receivedEnvelopes.get(domain)
+    const out: NegentropyItem[] = []
+    for (const [id, receipt] of receipts) {
+      if (!known.has(id)) continue
+      if (spec.label !== 'public' && envelopes?.get(id)?.receipt.factId !== receipt.factId) continue
+      out.push({ timestamp: receipt.receivedAtMs, id })
     }
     return out
   }
 
-  async ingestPeerFacts(domain: string, facts: readonly SignedFact[]): Promise<number> {
+  /** Negentropy items of the domain's facts this device knows without a receipt: `(authorTime, fact id)`. */
+  peerUnreceiptedItems(domain: string): NegentropyItem[] {
+    const spec = this.peerDomain(domain)
     const known = this.#knownFacts.get(domain)
-    if (!known) throw new Error(`SESSION_UNKNOWN_DOMAIN:${domain}`)
-    let added = 0
-    for (const f of facts) {
-      if (!verifySignedFact(f)) continue
-      const id = computeFactId(f)
-      if (!known.has(id)) {
-        known.set(id, f)
-        this.#ingestClaims(f)
-        this.#store?.putFact(domain, id, f)
-        added += 1
+    if (spec === undefined || known === undefined) return []
+    const receipts = this.#notaryFacts.get(domain)
+    const hideTime = this.trustAxes.metadata === 'hardened'
+    const out: NegentropyItem[] = []
+    for (const [id, fact] of known) if (!receipts?.has(id)) out.push({ timestamp: hideTime ? 0 : (fact.authorTime ?? 0), id })
+    return out
+  }
+
+  /** Whether this device wrote the domain's fact `factId`. */
+  isOwnFact(domain: string, factId: string): boolean {
+    const fact = this.#knownFacts.get(domain)?.get(factId)
+    return fact !== undefined && bytesToHex(fact.author) === this.identity.publicKeyHex
+  }
+
+  /** The receipted entries this device holds for `factIds` (inner ids) in `domain`, as a peer validates them. */
+  peerReceiptedEntries(domain: string, factIds: readonly string[]): { readonly factId: string; readonly entry: StoredLogEntry }[] {
+    const spec = this.peerDomain(domain)
+    const receipts = this.#notaryFacts.get(domain)
+    const known = this.#knownFacts.get(domain)
+    if (spec === undefined || receipts === undefined || known === undefined) return []
+    const out: { readonly factId: string; readonly entry: StoredLogEntry }[] = []
+    for (const id of factIds) {
+      const receipt = receipts.get(id)
+      const fact = known.get(id)
+      if (receipt === undefined || fact === undefined) continue
+      if (spec.label === 'public') {
+        out.push({ factId: id, entry: { receipt, domain, label: spec.label, factId: receipt.factId, authorTime: fact.authorTime ?? 0, publicFact: fact } })
+        continue
       }
+      const entry = this.#receivedEnvelopes.get(domain)?.get(id)
+      if (entry !== undefined && entry.receipt.factId === receipt.factId) out.push({ factId: id, entry })
     }
-    if (added > 0) await this.#rebuildDomainEngine(domain)
-    return added
+    return out
+  }
+
+  /**
+   * The unreceipted facts this device holds for `factIds` in `domain`: the signed facts of a public
+   * domain, the envelopes of a private one (its own writes sealed under the newest epoch key it
+   * holds, a peer's as that peer sent them). A peer is never sent a plaintext private fact.
+   */
+  async peerUnreceiptedFacts(domain: string, factIds: readonly string[]): Promise<{ readonly facts: SignedFact[]; readonly envelopes: EncryptedFactEnvelope[] }> {
+    const spec = this.peerDomain(domain)
+    const known = this.#knownFacts.get(domain)
+    const facts: SignedFact[] = []
+    const envelopes: EncryptedFactEnvelope[] = []
+    if (spec === undefined || known === undefined) return { facts, envelopes }
+    const receipts = this.#notaryFacts.get(domain)
+    for (const id of factIds) {
+      const fact = known.get(id)
+      if (fact === undefined || receipts?.has(id)) continue
+      if (spec.label === 'public') { facts.push(fact); continue }
+      const held = this.#peerEnvelopes.get(domain)?.get(id)
+      if (held !== undefined) { envelopes.push(held); continue }
+      const item = this.#pendingOutbox.find(i => i.domain === domain && i.factId === id)
+      if (item === undefined) continue
+      const newest = this.getGroupKey(spec.label)
+      const epoch = Math.max(item.authoredEpoch ?? 1, newest?.epoch ?? 1)
+      const key = this.getGroupKey(spec.label, epoch)?.key
+      if (key === undefined) continue
+      const envelope = await this.#wrapFactForEpoch(item, spec.label, epoch, key)
+      let map = this.#peerEnvelopes.get(domain)
+      if (map === undefined) this.#peerEnvelopes.set(domain, map = new Map<string, EncryptedFactEnvelope>())
+      map.set(id, envelope)
+      envelopes.push(envelope)
+    }
+    return { facts, envelopes }
+  }
+
+  /**
+   * Take receipted entries a peer sent. Each is checked as a pulled entry is (`validReceiptedEntry`:
+   * the genesis-pinned notary's receipt, the body hash, the author's signature, the target and
+   * label) and nothing of the peer is trusted; an entry this device cannot read yet (no key for its
+   * epoch) is skipped. Settlement still waits for the service's watermark. Returns the inner ids
+   * of the entries taken and how many were refused.
+   */
+  async ingestPeerEntries(domain: string, entries: readonly StoredLogEntry[]): Promise<PeerIngestResult> {
+    const spec = this.peerDomain(domain)
+    if (spec === undefined) throw new Error(`SESSION_UNKNOWN_DOMAIN:${domain}`)
+    const genesis = await this.#logGenesis()
+    const accepted: string[] = []
+    const added: string[] = []
+    let rejected = 0
+    for (const e of entries) {
+      let valid: boolean
+      try { valid = e.pruned !== true && validReceiptedEntry(genesis, spec, e) && (e.publicFact !== undefined || e.encryptedEnvelope !== undefined) } catch { valid = false }
+      if (!valid) { rejected += 1; continue }
+      const base = this.#notaryBases.get(domain)
+      if (base && e.receipt.receivedAtMs <= base.throughMs) continue
+      const before = this.#notaryFacts.get(domain)?.size ?? 0
+      let result: { readonly state: string; readonly factId: string }
+      try { result = await this.#ingestStoredEntry(domain, e) } catch { rejected += 1; continue }
+      if (result.state === 'invalid') { rejected += 1; continue }
+      if (result.state === 'locked' || result.state === 'withdrawn') continue
+      accepted.push(result.factId)
+      if (result.state === 'new' || (this.#notaryFacts.get(domain)?.size ?? 0) > before) added.push(result.factId)
+      this.#store?.putReceived(e)
+    }
+    if (added.length > 0) {
+      await this.#rebuildDomainEngine(domain)
+      this.#emitPeerFacts({ domain, factIds: added, source: 'peer', receipted: true })
+    }
+    return { accepted, added, rejected }
+  }
+
+  /**
+   * Take unreceipted public facts a peer sent: each must carry its author's valid signature and
+   * target this log under the domain's label. They fold provisionally until a receipt arrives.
+   */
+  async ingestPeerFacts(domain: string, facts: readonly SignedFact[]): Promise<PeerIngestResult> {
+    const spec = this.peerDomain(domain)
+    const known = this.#knownFacts.get(domain)
+    if (spec === undefined || known === undefined) throw new Error(`SESSION_UNKNOWN_DOMAIN:${domain}`)
+    const genesis = await this.#logGenesis()
+    const accepted: string[] = []
+    const added: string[] = []
+    let rejected = 0
+    for (const f of facts) {
+      let id: string
+      try {
+        if (spec.label !== 'public' || f.label !== spec.label || !targetMatchesLog(f.target, genesis) || !verifySignedFact(f)) { rejected += 1; continue }
+        id = computeFactId(f)
+      } catch { rejected += 1; continue }
+      accepted.push(id)
+      if (known.has(id) || this.#refusedWrites.has(id)) continue
+      known.set(id, f)
+      this.#ingestClaims(f)
+      this.#store?.putFact(domain, id, f)
+      added.push(id)
+    }
+    if (added.length > 0) {
+      await this.#rebuildDomainEngine(domain)
+      this.#emitPeerFacts({ domain, factIds: added, source: 'peer', receipted: false })
+    }
+    return { accepted, added, rejected }
+  }
+
+  /**
+   * Take unreceipted envelopes of a private domain a peer sent: each is opened with the group's
+   * epoch key (an envelope of an epoch this device holds no key for is skipped), and the inner fact
+   * must carry its author's signature and target this log under the domain's label.
+   */
+  async ingestPeerEnvelopes(domain: string, envelopes: readonly EncryptedFactEnvelope[]): Promise<PeerIngestResult> {
+    const spec = this.peerDomain(domain)
+    const known = this.#knownFacts.get(domain)
+    if (spec === undefined || known === undefined) throw new Error(`SESSION_UNKNOWN_DOMAIN:${domain}`)
+    const genesis = await this.#logGenesis()
+    const accepted: string[] = []
+    const added: string[] = []
+    let rejected = 0
+    for (const env of envelopes) {
+      let fact: SignedFact
+      try {
+        if (spec.label === 'public' || env.label !== spec.label || !targetMatchesLog(env.target, genesis) || !verifyEnvelopeOuter(env, () => true).ok) { rejected += 1; continue }
+        const key = await this.#obtainGroupKey(env.label, env.epoch)
+        if (key === null) continue
+        fact = await decryptFactFromGroup(env, key)
+        if (fact.label !== spec.label || !targetMatchesLog(fact.target, genesis) || !verifySignedFact(fact)) { rejected += 1; continue }
+      } catch { rejected += 1; continue }
+      const id = computeFactId(fact)
+      accepted.push(id)
+      let map = this.#peerEnvelopes.get(domain)
+      if (map === undefined) this.#peerEnvelopes.set(domain, map = new Map<string, EncryptedFactEnvelope>())
+      if (!map.has(id)) map.set(id, env)
+      if (known.has(id) || this.#refusedWrites.has(id)) continue
+      known.set(id, fact)
+      this.#ingestClaims(fact)
+      this.#store?.putFact(domain, id, fact)
+      added.push(id)
+    }
+    if (added.length > 0) {
+      await this.#rebuildDomainEngine(domain)
+      this.#emitPeerFacts({ domain, factIds: added, source: 'peer', receipted: false })
+    }
+    return { accepted, added, rejected }
   }
 
   /**
@@ -2332,14 +2556,6 @@ export class LogSession {
    */
   syncFromStore(): Promise<readonly string[]> {
     return syncFromStore(this.#persistenceAccess)
-  }
-
-  /** Multi-round content-intrinsic Negentropy reconciliation directly between two peers (§11.1). */
-  reconcileWithPeer(
-    peer: LogSession,
-    domain: string,
-  ): Promise<{ readonly rounds: number; readonly sentToPeer: number; readonly receivedFromPeer: number; readonly complete: boolean }> {
-    return reconcileWithPeer(this.#reconcileAccess, peer, domain)
   }
 
   /** Reconcile unsequenced set with `LogService.reconcileUnsequenced` using content-intrinsic keys. */
@@ -2708,6 +2924,7 @@ export class LogSession {
       rebuildDomainEngine: (...args) => this.#rebuildDomainEngine(...args),
       pendingOutbox: this.#pendingOutbox,
       notifyChange: (...args) => this.#notifyChange(...args),
+      notifyAuthored: (domain, factId) => this.#emitPeerFacts({ domain, factIds: [factId], source: 'author', receipted: false }),
       get trustAxes() { return session.trustAxes },
       pseudonymFor: (...args) => this.#pseudonymFor(...args),
       modulePrograms: this.#modulePrograms,
@@ -2743,8 +2960,6 @@ export class LogSession {
     const session = this
     return this.#reconcileAccessView = {
       exportNegentropyItems: (...args) => this.exportNegentropyItems(...args),
-      getKnownFactsByIds: (...args) => this.getKnownFactsByIds(...args),
-      ingestPeerFacts: (...args) => this.ingestPeerFacts(...args),
       get host() { return session.host },
       withHostClock: (...args) => this.#withHostClock(...args),
       logId: this.logId,

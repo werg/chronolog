@@ -69,6 +69,8 @@ export interface LogSessionAuthoringAccess {
   rebuildDomainEngine(domain: string): Promise<void>
   readonly pendingOutbox: PendingOutboxItem[]
   notifyChange(domains: readonly string[]): void
+  /** Tell the peer fabric of this device's new write. */
+  notifyAuthored(domain: string, factId: string): void
   readonly trustAxes: LogSession['trustAxes']
   pseudonymFor(group: string, epoch: number): Uint8Array
   readonly modulePrograms: ModulePrograms | null
@@ -304,6 +306,7 @@ export async function commitAuthored(session: LogSessionAuthoringAccess, domain:
     ...(viewToUse !== undefined ? { authoredView: viewToUse } : {}),
     ...(options.overrideNoticeTags !== undefined ? { overrideNoticeTags: options.overrideNoticeTags } : {}),
   })
+  session.notifyAuthored(domain, factId)
 
   if (separateClaims !== null && separateClaims.length > 0) {
     const spec = session.domainSpecs.get(domain)

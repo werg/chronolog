@@ -115,6 +115,23 @@ export interface StoredLogEntry {
   readonly encryptedEnvelope?: EncryptedFactEnvelope
 }
 
+/** Facts a session learned (`LogSession.onPeerFacts`): inner fact ids of one domain, and where they came from. */
+export interface PeerFactEvent {
+  readonly domain: string
+  readonly factIds: readonly string[]
+  /** `author`: this device's new writes; `service`: pulled or acknowledged; `peer`: from a link; `store`: reopened. */
+  readonly source: 'author' | 'service' | 'peer' | 'store'
+  /** Whether the facts came with notary receipts. */
+  readonly receipted: boolean
+}
+
+/** What a session took of a peer's facts: inner ids it holds now (`accepted`), those new to it (`added`), and those it refused as invalid. */
+export interface PeerIngestResult {
+  readonly accepted: readonly string[]
+  readonly added: readonly string[]
+  readonly rejected: number
+}
+
 export interface BootRequest {
   readonly logId: string
   readonly authProof?: BootAuthProof
