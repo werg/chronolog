@@ -165,6 +165,8 @@ export class LogPeerMesh {
   readonly #queue: string[] = []
   readonly #failures = new Map<string, number>()
   readonly #holds = new Map<string, ReturnType<typeof setTimeout>>()
+  /** Peers held after a failure whose hello was already answered in this hold (one answer per hold). */
+  readonly #answeredInHold = new Set<string>()
   readonly #requested = new Map<string, number>()
   /** Peers that dialed this device and were answered (kept while there is room). */
   readonly #accepted = new Set<string>()
@@ -395,6 +397,13 @@ export class LogPeerMesh {
     if (!this.#wanted.has(peer) && this.#links.size + this.#dialing.size >= this.#maxLinks) return
     // Negotiations in flight are bounded too (the peer's hellos keep coming: it is answered later)
     if (this.#dialing.size >= this.#concurrency * 2) return
+    // A peer held after a failure is answered once per hold: an answer is itself a dial, whose
+    // hello the peer answers in turn, so answering every hello of a pair whose links always fail
+    // (no WebRTC, ICE that never connects) would ping-pong rendezvous through the relay unthrottled
+    if (this.#holds.has(peer)) {
+      if (this.#answeredInHold.has(peer)) return
+      this.#answeredInHold.add(peer)
+    }
     this.#accepted.add(peer)
     void this.#dial(peer, true)
   }
@@ -439,6 +448,7 @@ export class LogPeerMesh {
     const delay = Math.max(minimumMs, Math.min(this.#retryMax, this.#retryBase * 2 ** Math.min(failures - 1, 20)) * (1 + Math.random() / 4))
     const timer = setTimeout(() => {
       this.#holds.delete(peer)
+      this.#answeredInHold.delete(peer)
       this.#reconcileSoon()
     }, delay)
     ;(timer as { unref?: () => void }).unref?.()
@@ -512,6 +522,7 @@ export class LogPeerMesh {
     if (this.#recheck !== null) clearTimeout(this.#recheck)
     for (const timer of this.#holds.values()) clearTimeout(timer)
     this.#holds.clear()
+    this.#answeredInHold.clear()
     const links = [...this.#links]
     this.#links.clear()
     for (const [, link] of links) { link.detach(); link.stop.abort() }

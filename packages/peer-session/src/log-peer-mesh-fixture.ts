@@ -112,7 +112,7 @@ export function closePagesAfterEach(): void {
  * A page of `n` devices: the owner (0) and `writers` writers hold the private `secret` domain's key
  * (policy: writers and up); the rest are readers. Every device runs the mesh unless `mesh` is false.
  */
-export async function meshPage(n: number, options: { readonly writers?: number; readonly mesh?: boolean; readonly presenceTtlMs?: number; readonly lingerMs?: number; readonly workers?: readonly number[]; readonly iceProvider?: boolean; readonly settlement?: (service: LogService) => SettlementPolicy; readonly retry?: { readonly baseMs: number; readonly maxMs: number }; readonly timeoutMs?: number } = {}): Promise<Page> {
+export async function meshPage(n: number, options: { readonly writers?: number; readonly mesh?: boolean; readonly presenceTtlMs?: number; readonly lingerMs?: number; readonly workers?: readonly number[]; readonly iceProvider?: boolean; readonly settlement?: (service: LogService) => SettlementPolicy; readonly retry?: { readonly baseMs: number; readonly maxMs: number }; readonly timeoutMs?: number; readonly unlinkable?: readonly number[] } = {}): Promise<Page> {
   const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const identities = Array.from({ length: n }, () => createLogIdentity())
   const owner = identities[0]!
@@ -156,7 +156,11 @@ export async function meshPage(n: number, options: { readonly writers?: number; 
     const channel = new MessageChannel()
     channel.port1.start()
     channel.port2.start()
-    const served = serveWorkerWebRtcConnections(channel.port2, { createPeerConnection: network.createPeerConnection(String(i)) })
+    // `unlinkable`: a page with no WebRTC (disabled by policy or an extension): every connection it is asked for fails at once
+    const createPeerConnection = options.unlinkable?.includes(i) === true
+      ? () => { throw Object.assign(new Error('RTCPeerConnection is not defined'), { name: 'ReferenceError' }) }
+      : network.createPeerConnection(String(i))
+    const served = serveWorkerWebRtcConnections(channel.port2, { createPeerConnection })
     cleanups.push(async () => { await served.close(); channel.port1.close(); channel.port2.close() })
     return { endpoint: channel.port1 }
   }

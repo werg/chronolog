@@ -222,5 +222,13 @@
     "replace": "return entry.publicFact !== undefined ? [entry.publicFact] : []",
     "suite": "packages/peer-session/src/log-service.test.ts",
     "test": "folds a stored authority fact only under the id it is stored at: a corrupted record admits no one"
+  },
+  {
+    "id": "peers-held-peer-answered-every-hello",
+    "source": "packages/peer-session/src/log-peer-mesh.ts",
+    "find": "      if (this.#answeredInHold.has(peer)) return\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-peer-mesh-unlinkable.test.ts",
+    "test": "keeps rendezvous signals bounded by the redial backoff, and facts still arrive from the service"
   }
 ]
