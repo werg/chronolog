@@ -1,9 +1,8 @@
 import { shake256 } from '@noble/hashes/sha3'
-import { ml_dsa65 } from '@noble/post-quantum/ml-dsa.js'
 import { hkdf } from '@noble/hashes/hkdf'
 import { hmac } from '@noble/hashes/hmac'
 import { sha256 } from '@noble/hashes/sha256'
-import { mldsa65PublicKeyFromSeedSync, protocolInvariant, utf8, SIGNING_CONTEXT, concatBytes } from '@chronolog/protocol'
+import { mldsa65PublicKeyFromSeedSync, verifyMLDSA65MuSync, protocolInvariant, utf8, SIGNING_CONTEXT, concatBytes } from '@chronolog/protocol'
 
 /** One signature implementation for protocol, sessions and deterministic reducers. */
 export { verifyMLDSA65Sync, signMLDSA65Sync, mldsa65PublicKeyFromSeedSync } from '@chronolog/protocol'
@@ -51,6 +50,5 @@ export function mldsa65PublicKeyBinding(publicKey: Uint8Array): Uint8Array {
 export function verifyMLDSA65Representative(publicKey: Uint8Array, mu: Uint8Array, signature: Uint8Array): boolean {
   if (!(publicKey instanceof Uint8Array) || publicKey.length !== 1952 || !(mu instanceof Uint8Array) || mu.length !== 64 ||
       !(signature instanceof Uint8Array) || signature.length !== 3309) return false
-  try { return ml_dsa65.internal.verify(Uint8Array.from(signature), Uint8Array.from(mu), Uint8Array.from(publicKey), { externalMu: true }) }
-  catch { return false }
+  return verifyMLDSA65MuSync(publicKey, mu, signature)
 }

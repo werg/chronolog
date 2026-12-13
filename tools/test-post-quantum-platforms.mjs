@@ -5,7 +5,7 @@ import { Buffer } from 'node:buffer'
 import { execFileSync, spawn } from 'node:child_process'
 import console from 'node:console'
 import { createHash } from 'node:crypto'
-import { mkdir, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { dirname, join, resolve } from 'node:path'
 import process from 'node:process'
@@ -26,8 +26,13 @@ const probeEntry = join(root, 'test/post-quantum-platforms/probe.ts')
 const req = createRequire(join(root, 'package.json'))
 class RuntimeUnavailable extends Error {}
 
+// workerd compiles no wasm at run time: the worker imports mldsa65.wasm as a static `CompiledWasm` module
+const mldsaWasm = join(root, 'packages/protocol/wasm/mldsa65.wasm')
+const staticWasm = { name: 'static-mldsa65-wasm', setup(b) {
+  b.onResolve({ filter: /^@chronolog\/protocol\/mldsa65\.wasm$/ }, () => ({ path: './mldsa65.wasm', external: true }))
+} }
 async function bundle(entry, platform, filename) {
-  const result = await build({ entryPoints: [entry], bundle: true, write: false, format: 'esm', platform, target: 'es2022', logLevel: 'error' })
+  const result = await build({ entryPoints: [entry], bundle: true, write: false, format: 'esm', platform, target: 'es2022', logLevel: 'error', plugins: [staticWasm] })
   assert.equal(result.outputFiles.length, 1)
   const bytes = result.outputFiles[0].contents
   await writeFile(join(output, filename), bytes)
@@ -81,8 +86,9 @@ async function workerdProbe() {
   catch (error) { throw new RuntimeUnavailable(`workerd could not start: ${error.message}`) }
   const config = 'using Workerd = import "/workerd/workerd.capnp";\n' +
     'const config :Workerd.Config = (\n' +
-    '  services = [(name = "probe", worker = (compatibilityDate = "2026-11-10", modules = [(name = "worker-probe.mjs", esModule = embed "worker-probe.mjs")]))],\n' +
+    '  services = [(name = "probe", worker = (compatibilityDate = "2026-11-10", modules = [(name = "worker-probe.mjs", esModule = embed "worker-probe.mjs"), (name = "./mldsa65.wasm", wasm = embed "mldsa65.wasm")]))],\n' +
     '  sockets = [(name = "http", address = "127.0.0.1:0", http = (), service = "probe")]\n);\n'
+  await writeFile(join(output, 'mldsa65.wasm'), await readFile(mldsaWasm))
   const configPath = join(output, 'workerd.capnp')
   await writeFile(configPath, config)
   const child = spawn(executable, ['serve', configPath, '--control-fd=3'], { stdio: ['ignore', 'pipe', 'pipe', 'pipe'] })

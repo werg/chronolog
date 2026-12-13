@@ -1,12 +1,12 @@
 /** Browser half of `bench/mldsa-browser.mjs`: ML-DSA-65 availability and cost in a real page. */
 import { ml_dsa65 } from '../packages/protocol/node_modules/@noble/post-quantum/ml-dsa.js'
 import { SIGNING_CONTEXT, signMLDSA65Sync, verifyMLDSA65Sync, mldsa65PublicKeyFromSeedSync } from '../packages/protocol/src/primitives.js'
-import { verifyMLDSA65Cached } from '../packages/protocol/src/mldsa65-verify.js'
+import { mldsa65ForgetKeys, mldsa65Verify } from '../packages/protocol/src/mldsa65.js'
 
 type Row = { name: string; medianUs: number; minUs: number; maxUs: number }
-declare global { interface Window { runBench(opts: { rounds: number; ms: number; wasm: ArrayBuffer | null }): Promise<unknown> } }
+declare global { interface Window { runBench(opts: { rounds: number; ms: number }): Promise<unknown> } }
 
-window.runBench = async ({ rounds, ms, wasm }) => {
+window.runBench = async ({ rounds, ms }) => {
   const rows: Row[] = []
   const notes: string[] = []
   const measure = async (name: string, op: () => unknown, isAsync = false) => {
@@ -36,7 +36,7 @@ window.runBench = async ({ rounds, ms, wasm }) => {
     const alg = { name: 'ML-DSA-65', context: ctx } as never
     const ok = await crypto.subtle.verify(alg, pk, sig as Uint8Array<ArrayBuffer>, message as Uint8Array<ArrayBuffer>)
     const wsig = new Uint8Array(await crypto.subtle.sign(alg, sk, message as Uint8Array<ArrayBuffer>))
-    webcrypto = `available; verifies noble: ${ok}; noble verifies it: ${verifyMLDSA65Sync(publicKey, message, wsig)}`
+    webcrypto = `available; verifies chronolog: ${ok}; chronolog verifies it: ${verifyMLDSA65Sync(publicKey, message, wsig)}`
     await measure('WebCrypto sign, awaited', () => crypto.subtle.sign(alg, sk, message as Uint8Array<ArrayBuffer>), true)
     await measure('WebCrypto verify, awaited', () => crypto.subtle.verify(alg, pk, sig as Uint8Array<ArrayBuffer>, message as Uint8Array<ArrayBuffer>), true)
   } catch (e) {
@@ -44,24 +44,12 @@ window.runBench = async ({ rounds, ms, wasm }) => {
     catch (e2) { webcrypto = `unavailable: ${(e2 as Error).name}: ${(e2 as Error).message}` }
   }
 
-  await measure('noble signMLDSA65Sync (expanded key held)', () => signMLDSA65Sync(seed, message))
-  await measure('noble ml_dsa65.verify (no cache)', () => ml_dsa65.verify(sig, message, publicKey, { context: ctx }))
-  await measure('cached verifier, warm key', () => verifyMLDSA65Cached(sig, message, publicKey, ctx))
-
-  if (wasm !== null) {
-    const { instance } = await WebAssembly.instantiate(wasm, {})
-    const w = instance.exports as any
-    const put = (b: Uint8Array) => { const p = w.alloc(b.length); new Uint8Array(w.memory.buffer, p, b.length).set(b); return p }
-    const pSeed = put(seed), pMsg = put(message), pCtx = put(ctx), pPub = put(publicKey), pSig = put(sig), pOut = w.alloc(3309)
-    crypto.getRandomValues(new Uint8Array(w.memory.buffer, w.rnd_ptr(), 32))
-    if (w.verify(pPub, pMsg, message.length, pCtx, ctx.length, pSig) !== 1) throw new Error('wasm refused noble')
-    w.prepare_signer(pSeed); w.prepare_verifier(pPub)
-    w.sign_prepared(pMsg, message.length, pCtx, ctx.length, pOut)
-    if (!verifyMLDSA65Sync(publicKey, message, new Uint8Array(w.memory.buffer, pOut, 3309).slice())) throw new Error('noble refused wasm')
-    notes.push('wasm interoperates with noble')
-    await measure('wasm sign, key held', () => w.sign_prepared(pMsg, message.length, pCtx, ctx.length, pOut))
-    await measure('wasm verify, key held', () => w.verify_prepared(pMsg, message.length, pCtx, ctx.length, pSig))
-    await measure('wasm verify, key decoded per call', () => w.verify(pPub, pMsg, message.length, pCtx, ctx.length, pSig))
-  }
+  const nobleKeys = ml_dsa65.keygen(seed)
+  if (!ml_dsa65.verify(sig, message, publicKey, { context: ctx })) throw new Error('noble refused a Chronolog signature')
+  await measure('chronolog signMLDSA65Sync (wasm, key held)', () => signMLDSA65Sync(seed, message))
+  await measure('chronolog verify (wasm, key held)', () => mldsa65Verify(publicKey, message, sig, ctx))
+  await measure('chronolog verify (wasm, key expanded every call)', () => { mldsa65ForgetKeys(); return mldsa65Verify(publicKey, message, sig, ctx) })
+  await measure('noble sign (expanded key held)', () => ml_dsa65.sign(message, nobleKeys.secretKey, { context: ctx }))
+  await measure('noble ml_dsa65.verify', () => ml_dsa65.verify(sig, message, publicKey, { context: ctx }))
   return { userAgent: navigator.userAgent, hardwareConcurrency: navigator.hardwareConcurrency, webcrypto, notes, rows }
 }

@@ -6,24 +6,24 @@
  * Each row runs `--rounds` rounds of at least `--ms` milliseconds and reports the median
  * microseconds per operation (and the spread of the rounds). Rows:
  *
- * - noble (as Chronolog uses it): keygen from a seed, `signMLDSA65Sync` (expanded key held per
- *   seed), noble's own `ml_dsa65.verify`, the per-key cached verifier warm (one author) and cold
- *   (a new key every call), and a `verifyMLDSA65Sync` memo hit.
+ * - Chronolog's implementation (`mldsa65.ts`, the RustCrypto ml-dsa wasm module): public key from a
+ *   seed, `signMLDSA65Sync` (expanded key held), verification with the key held and with a new key
+ *   every call, and a `verifyMLDSA65Sync` memo hit.
+ * - noble post-quantum 0.7.1 (the implementation Chronolog used before, now its differential
+ *   reference): keygen, sign with the expanded key held, verify.
  * - `node:crypto` ML-DSA-65 (OpenSSL 3.5; Node >= 24.7), with the FIPS 204 context Chronolog uses,
- *   checked to interoperate with noble both ways. WebCrypto `ML-DSA-65` when the runtime has it.
- * - WASM: when `--wasm <dir>` names a build of `rust/mldsa-wasm-bench` (see its README), its
- *   sign/verify through the same message and context.
+ *   checked to interoperate both ways. WebCrypto `ML-DSA-65` when the runtime has it.
  * - What the alternatives cost instead: SHA-256 of a fact-sized message, HMAC-SHA256 and
  *   AES-256-GCM of a frame, ML-KEM-768 keygen/encapsulate/decapsulate (a link handshake).
  */
 import { createHash, createHmac, createCipheriv, randomBytes } from 'node:crypto'
 import { performance } from 'node:perf_hooks'
-import { writeFile, readFile } from 'node:fs/promises'
+import { writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import { ml_dsa65 } from '../packages/protocol/node_modules/@noble/post-quantum/ml-dsa.js'
 import { ml_kem768 } from '../packages/protocol/node_modules/@noble/post-quantum/ml-kem.js'
 import { SIGNING_CONTEXT, signMLDSA65Sync, verifyMLDSA65Sync, mldsa65PublicKeyFromSeedSync } from '../packages/protocol/src/primitives.js'
-import { verifyMLDSA65Cached, clearMLDSA65KeyCache } from '../packages/protocol/src/mldsa65-verify.js'
+import { mldsa65ForgetKeys, mldsa65Verify } from '../packages/protocol/src/mldsa65.js'
 
 function arg(name: string, fallback: string): string {
   const i = process.argv.indexOf(`--${name}`)
@@ -32,7 +32,6 @@ function arg(name: string, fallback: string): string {
 const ROUNDS = Number(arg('rounds', '7'))
 const MIN_MS = Number(arg('ms', '1500'))
 const jsonOut = process.argv.includes('--json') ? arg('json', 'mldsa-results.json') : undefined
-const wasmDir = process.argv.includes('--wasm') ? arg('wasm', '') : undefined
 
 const ctx = new TextEncoder().encode(SIGNING_CONTEXT)
 /** A fact-sized message (an operation core is a few hundred bytes). */
@@ -75,14 +74,18 @@ console.log(`rounds ${ROUNDS} x >= ${MIN_MS} ms; median us/op (min..max of round
 const seed = randomBytes(32)
 const publicKey = mldsa65PublicKeyFromSeedSync(seed)
 const sig = signMLDSA65Sync(seed, message)
-if (!verifyMLDSA65Sync(publicKey, message, sig)) throw new Error('noble round trip failed')
+if (!verifyMLDSA65Sync(publicKey, message, sig)) throw new Error('round trip failed')
+const nobleKeys = ml_dsa65.keygen(seed)
+if (!ml_dsa65.verify(sig, message, publicKey, { context: ctx })) throw new Error('noble refused a Chronolog signature')
 
-await measure('noble keygen (from seed)', () => ml_dsa65.keygen(seed))
-await measure('noble signMLDSA65Sync (expanded key held)', () => signMLDSA65Sync(seed, message))
-await measure('noble ml_dsa65.verify (no cache)', () => ml_dsa65.verify(sig, message, publicKey, { context: ctx }))
-await measure('cached verifier, warm key (verifyMLDSA65Cached)', () => verifyMLDSA65Cached(sig, message, publicKey, ctx))
-await measure('cached verifier, cold key (cache cleared each call)', () => { clearMLDSA65KeyCache(); return verifyMLDSA65Cached(sig, message, publicKey, ctx) })
+await measure('chronolog public key from seed (wasm)', () => mldsa65PublicKeyFromSeedSync(seed))
+await measure('chronolog signMLDSA65Sync (wasm, expanded key held)', () => signMLDSA65Sync(seed, message))
+await measure('chronolog verify (wasm, key held)', () => mldsa65Verify(publicKey, message, sig, ctx))
+await measure('chronolog verify (wasm, key expanded every call)', () => { mldsa65ForgetKeys(); return mldsa65Verify(publicKey, message, sig, ctx) })
 await measure('verifyMLDSA65Sync memo hit (sha256 of key+sig+msg)', () => verifyMLDSA65Sync(publicKey, message, sig))
+await measure('noble keygen (from seed)', () => ml_dsa65.keygen(seed))
+await measure('noble sign (expanded key held)', () => ml_dsa65.sign(message, nobleKeys.secretKey, { context: ctx }))
+await measure('noble ml_dsa65.verify', () => ml_dsa65.verify(sig, message, publicKey, { context: ctx }))
 
 // --- node:crypto
 const nodeCrypto = await import('node:crypto')
@@ -97,11 +100,11 @@ if (nativeOk) {
   const pub = nodeCrypto.createPublicKey({ key: Buffer.from(publicKey), format: 'raw-public', asymmetricKeyType: 'ml-dsa-65' } as never)
   const nsig = nodeCrypto.sign(null, message, { key: priv, context: ctx } as never)
   // Interoperability: native-signed verifies under noble, noble-signed under native
-  if (!verifyMLDSA65Sync(publicKey, message, Uint8Array.from(nsig))) throw new Error('native signature refused by noble')
-  if (!nodeCrypto.verify(null, message, { key: pub, context: ctx } as never, sig)) throw new Error('noble signature refused by native')
+  if (!verifyMLDSA65Sync(publicKey, message, Uint8Array.from(nsig))) throw new Error('native signature refused by chronolog')
+  if (!nodeCrypto.verify(null, message, { key: pub, context: ctx } as never, sig)) throw new Error('chronolog signature refused by native')
   const bad = Uint8Array.from(sig); bad[100] = bad[100]! ^ 1
   if (nodeCrypto.verify(null, message, { key: pub, context: ctx } as never, bad)) throw new Error('native accepted an altered signature')
-  console.log('node:crypto ML-DSA-65 interoperates with noble (context, raw seed, raw public key)')
+  console.log('node:crypto ML-DSA-65 interoperates with chronolog (context, raw seed, raw public key)')
   await measure('node:crypto keygen (generateKeyPairSync)', () => nodeCrypto.generateKeyPairSync('ml-dsa-65' as never))
   await measure('node:crypto keygen from seed (createPrivateKey raw-seed)', () => nodeCrypto.createPrivateKey({ key: seed, format: 'raw-seed', asymmetricKeyType: 'ml-dsa-65' } as never))
   await measure('node:crypto sign (KeyObject held)', () => nodeCrypto.sign(null, message, { key: priv, context: ctx } as never))
@@ -112,37 +115,10 @@ if (nativeOk) {
     const sk = await subtle.importKey('raw-seed' as never, seed as Uint8Array<ArrayBuffer>, { name: 'ML-DSA-65' } as never, false, ['sign'])
     const pk = await subtle.importKey('raw-public' as never, publicKey as Uint8Array<ArrayBuffer>, { name: 'ML-DSA-65' } as never, false, ['verify'])
     const alg = { name: 'ML-DSA-65', context: ctx } as never
-    if (!await subtle.verify(alg, pk, sig as Uint8Array<ArrayBuffer>, message as Uint8Array<ArrayBuffer>)) throw new Error('WebCrypto refused a noble signature')
+    if (!await subtle.verify(alg, pk, sig as Uint8Array<ArrayBuffer>, message as Uint8Array<ArrayBuffer>)) throw new Error('WebCrypto refused a chronolog signature')
     await measure('WebCrypto (Node) sign, awaited', () => subtle.sign(alg, sk, message as Uint8Array<ArrayBuffer>), true)
     await measure('WebCrypto (Node) verify, awaited', () => subtle.verify(alg, pk, sig as Uint8Array<ArrayBuffer>, message as Uint8Array<ArrayBuffer>), true)
   } catch (e) { console.log(`WebCrypto ML-DSA-65: ${(e as Error).message}`) }
-}
-
-// --- WASM build of RustCrypto ml-dsa (rust/mldsa-wasm-bench)
-if (wasmDir !== undefined) {
-  const bytes = await readFile(`${wasmDir}/mldsa_wasm_bench.wasm`)
-  const { instance } = await WebAssembly.instantiate(bytes, {})
-  const w = instance.exports as Record<string, unknown> & { memory: WebAssembly.Memory }
-  const alloc = w.alloc as (n: number) => number
-  const put = (b: Uint8Array) => { const p = alloc(b.length); new Uint8Array(w.memory.buffer, p, b.length).set(b); return p }
-  const pSeed = put(seed), pMsg = put(message), pCtx = put(ctx), pPub = put(publicKey), pSig = put(sig)
-  const pOut = alloc(3309)
-  const verify = w.verify as (pub: number, msg: number, msgLen: number, ctx: number, ctxLen: number, sig: number) => number
-  const sign = w.sign as (seed: number, msg: number, msgLen: number, ctx: number, ctxLen: number, out: number) => number
-  const prepare = w.prepare_signer as (seed: number) => number
-  const signPrepared = w.sign_prepared as (msg: number, msgLen: number, ctx: number, ctxLen: number, out: number) => number
-  const prepareVerifier = w.prepare_verifier as (pub: number) => number
-  const verifyPrepared = w.verify_prepared as (msg: number, msgLen: number, ctx: number, ctxLen: number, sig: number) => number
-  if (verify(pPub, pMsg, message.length, pCtx, ctx.length, pSig) !== 1) throw new Error('wasm refused a noble signature')
-  if (sign(pSeed, pMsg, message.length, pCtx, ctx.length, pOut) !== 1) throw new Error('wasm sign failed')
-  const wsig = new Uint8Array(w.memory.buffer, pOut, 3309).slice()
-  if (!verifyMLDSA65Sync(publicKey, message, wsig)) throw new Error('noble refused a wasm signature')
-  console.log('wasm ML-DSA-65 interoperates with noble')
-  prepare(pSeed); prepareVerifier(pPub)
-  await measure('wasm (RustCrypto ml-dsa) sign, key expanded per call', () => sign(pSeed, pMsg, message.length, pCtx, ctx.length, pOut))
-  await measure('wasm (RustCrypto ml-dsa) sign, key held', () => signPrepared(pMsg, message.length, pCtx, ctx.length, pOut))
-  await measure('wasm (RustCrypto ml-dsa) verify, key decoded per call', () => verify(pPub, pMsg, message.length, pCtx, ctx.length, pSig))
-  await measure('wasm (RustCrypto ml-dsa) verify, key held', () => verifyPrepared(pMsg, message.length, pCtx, ctx.length, pSig))
 }
 
 // --- what the alternatives cost

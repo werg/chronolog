@@ -1,0 +1,42 @@
+[
+  {
+    "id": "signatures-wasm-verify-accepts-altered",
+    "source": "packages/protocol/src/mldsa65.ts",
+    "find": "return m.exports.verify_end() === 1",
+    "replace": "return m.exports.verify_end() !== 2",
+    "suite": "packages/protocol/src/mldsa65-noble.test.ts",
+    "test": "agrees on 600 altered signatures (any bit, hint bytes, hint counters, z high bits)"
+  },
+  {
+    "id": "signatures-wasm-mu-accepts-any",
+    "source": "packages/protocol/src/mldsa65.ts",
+    "find": "return m.exports.verify_mu() === 1",
+    "replace": "return m.exports.verify_mu() !== 2",
+    "suite": "packages/protocol/src/mldsa65-noble.test.ts",
+    "test": "verifies an external µ as noble does"
+  },
+  {
+    "id": "signatures-wasm-sign-context-dropped",
+    "source": "packages/protocol/src/mldsa65.ts",
+    "find": "m.exports.sign_begin(context.length)",
+    "replace": "m.exports.sign_begin(0)",
+    "suite": "packages/protocol/src/mldsa65-noble.test.ts",
+    "test": "derives the same keys and the same signatures from the same randomness, both ways verifiable"
+  },
+  {
+    "id": "signatures-wasm-message-first-chunk-only",
+    "source": "packages/protocol/src/mldsa65.ts",
+    "find": "for (let at = 0; at < message.length; at += CHUNK_BYTES) {",
+    "replace": "for (let at = 0; at < Math.min(message.length, CHUNK_BYTES); at += CHUNK_BYTES) {",
+    "suite": "packages/protocol/src/mldsa65-noble.test.ts",
+    "test": "streams messages larger than one chunk"
+  },
+  {
+    "id": "signatures-destroyed-key-kept-expanded",
+    "source": "packages/protocol/src/primitives.ts",
+    "find": "      mldsa65ForgetSeed(captured)\n",
+    "replace": "",
+    "suite": "packages/protocol/src/mldsa65-noble.test.ts",
+    "test": "destroying a key handle drops its expanded key from the module; signing again with the seed expands it anew"
+  }
+]

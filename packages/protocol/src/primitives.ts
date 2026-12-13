@@ -1,6 +1,6 @@
-import { bytesToHex, perfCount, sha256, sha256Sync } from '@chronolog/canonical'
-import { ml_dsa65 } from '@noble/post-quantum/ml-dsa.js'
-import { verifyMLDSA65Cached } from './mldsa65-verify.js'
+import { perfCount, sha256, sha256Sync } from '@chronolog/canonical'
+import { mldsa65ForgetSeed, mldsa65KeyExpansions, mldsa65PublicKey, mldsa65Sign, mldsa65Verify, mldsa65VerifyMu } from './mldsa65.js'
+export { installMLDSA65Module, mldsa65ForgetKeys } from './mldsa65.js'
 
 import { concatBytes, utf8 } from './bytes.js'
 import { ProtocolError, protocolInvariant } from './errors.js'
@@ -96,7 +96,7 @@ export async function importSigningPublicKey(raw: Uint8Array): Promise<Uint8Arra
 export async function importSigningPrivateKey(seed: Uint8Array, extractable = true): Promise<SigningPrivateKey> {
   protocolInvariant(seed.length === MLDSA65_SEED_BYTES, 'INVALID_KEY', 'ML-DSA-65 private seed must contain 32 bytes')
   const captured = Uint8Array.from(seed)
-  const pair = ml_dsa65.keygen(captured)
+  const publicKey = mldsa65PublicKey(captured)
   let alive = true
   const requireAlive = () => protocolInvariant(alive, 'INVALID_KEY', 'Invalid ML-DSA-65 private key')
   return Object.freeze({
@@ -105,9 +105,9 @@ export async function importSigningPrivateKey(seed: Uint8Array, extractable = tr
     extractable,
     sign(message: Uint8Array): Uint8Array {
       requireAlive()
-      return Uint8Array.from(ml_dsa65.sign(message, pair.secretKey, { context: signingContext }))
+      return hedgedSign(captured, message)
     },
-    publicKey(): Uint8Array { requireAlive(); return pair.publicKey.slice() },
+    publicKey(): Uint8Array { requireAlive(); return publicKey.slice() },
     exportSeed(): Uint8Array {
       requireAlive()
       protocolInvariant(extractable, 'INVALID_KEY', 'ML-DSA-65 private key is not extractable')
@@ -115,8 +115,8 @@ export async function importSigningPrivateKey(seed: Uint8Array, extractable = tr
     },
     destroy(): void {
       alive = false
+      mldsa65ForgetSeed(captured)
       captured.fill(0)
-      pair.secretKey.fill(0)
     },
   })
 }
@@ -175,33 +175,33 @@ function countMLDSA65(op: 'sign' | 'verify' | 'memo', message: Uint8Array, start
   if (op !== 'memo') { const ms = perfNow() - start; perfCount(`${name}.ms`, ms); perfCount(`${purpose}.ms`, ms) }
 }
 /**
- * Expanded secret keys of the seeds this process signs with, held as long as the seed object is
- * (a long-lived identity signs many times; expanding its key costs about a third of a signature).
- * The digest notices a seed its owner wiped or rewrote: the stale expansion is wiped, never used.
+ * Hedged FIPS 204 signing with fresh randomness. The module keeps the expanded keys of the seeds it
+ * signs with (a long-lived identity signs many times; expanding a key costs about a third of a
+ * signature) and counts each expansion, reported here as `mldsa65.keygen`.
  */
-const expandedKeys = new WeakMap<Uint8Array, { readonly seedDigest: string; readonly secretKey: Uint8Array }>()
-function expandedSecretKey(seed: Uint8Array): Uint8Array {
-  const seedDigest = bytesToHex(sha256Sync(seed))
-  const held = expandedKeys.get(seed)
-  if (held !== undefined && held.seedDigest === seedDigest) return held.secretKey
-  held?.secretKey.fill(0)
-  perfCount('mldsa65.keygen')
-  const { secretKey } = ml_dsa65.keygen(seed)
-  expandedKeys.set(seed, { seedDigest, secretKey })
-  return secretKey
+function hedgedSign(seed: Uint8Array, message: Uint8Array): Uint8Array {
+  const before = mldsa65KeyExpansions()
+  const rnd = globalThis.crypto.getRandomValues(new Uint8Array(32))
+  try { return mldsa65Sign(seed, message, signingContext, rnd) }
+  finally {
+    rnd.fill(0)
+    countExpansions(before)
+  }
+}
+function countExpansions(before: number): void {
+  const expanded = (mldsa65KeyExpansions() - before) >>> 0
+  if (expanded > 0) perfCount('mldsa65.keygen', expanded)
 }
 export function signMLDSA65Sync(seed: Uint8Array, message: Uint8Array): Uint8Array {
   protocolInvariant(seed.length === MLDSA65_SEED_BYTES, 'INVALID_KEY', 'ML-DSA-65 private seed must contain 32 bytes')
   const start = perfNow()
-  try { return Uint8Array.from(ml_dsa65.sign(message, expandedSecretKey(seed), { context: signingContext })) }
+  try { return hedgedSign(seed, message) }
   finally { countMLDSA65('sign', message, start) }
 }
 export function mldsa65PublicKeyFromSeedSync(seed: Uint8Array): Uint8Array {
   protocolInvariant(seed.length === MLDSA65_SEED_BYTES, 'INVALID_KEY', 'ML-DSA-65 private seed must contain 32 bytes')
   perfCount('mldsa65.keygen')
-  const { secretKey, publicKey } = ml_dsa65.keygen(seed)
-  secretKey.fill(0)
-  return Uint8Array.from(publicKey)
+  return mldsa65PublicKey(seed)
 }
 export async function signDomain(domain: ProtocolDomain, payload: Uint8Array, privateKey: SigningPrivateKey): Promise<Uint8Array> {
   return signMLDSA65(privateKey, domainSeparatedBytes(domain, payload))
@@ -264,16 +264,27 @@ export function verifyMLDSA65Sync(publicKey: Uint8Array, message: Uint8Array, si
     if (known) receipts?.push(key)
     return known
   }
-  let ok = false
   const start = perfNow()
-  // noble's verify with the per-key work cached (mldsa65-verify.ts): the same answers, faster
-  try { ok = verifyMLDSA65Cached(signature, message, publicKey, signingContext) }
-  catch { /* Invalid encodings fail closed on every runtime. */ }
+  const before = mldsa65KeyExpansions()
+  const ok = mldsa65Verify(publicKey, message, signature, signingContext)
+  countExpansions(before)
   countMLDSA65('verify', message, start)
   if (ok) receipts?.push(key)
   verifyMemo.set(key, ok)
   if (verifyMemo.size > VERIFY_MEMO_ENTRIES) verifyMemo.delete(verifyMemo.keys().next().value!)
   return ok
+}
+/**
+ * FIPS 204 verification of a 64-byte message representative µ (no context or message applied here):
+ * only `verifyMLDSA65Representative` of `@chronolog/crypto` uses it, alongside a preimage binding.
+ */
+export function verifyMLDSA65MuSync(publicKey: Uint8Array, mu: Uint8Array, signature: Uint8Array): boolean {
+  const start = perfNow()
+  try { return mldsa65VerifyMu(publicKey, mu, signature) }
+  finally {
+    perfCount('mldsa65.verify'); perfCount('mldsa65.verify:mu')
+    perfCount('mldsa65.verify.ms', perfNow() - start)
+  }
 }
 export async function verifyMLDSA65(publicKey: Uint8Array, message: Uint8Array, signature: Uint8Array): Promise<boolean> {
   return verifyMLDSA65Sync(publicKey, message, signature)
