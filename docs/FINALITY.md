@@ -339,22 +339,16 @@ had sent it. A service that reorders, drops, delays or duplicates facts can dela
 another path delivers them. It can't change the order (authored) or finality (signed statements),
 unless it is a signer, and then only within its votes.
 
-### Target: no standing connection
+### Service connection: one hibernating socket
 
-The target for a page in the normal case is no WebSocket and no long poll to the service. The
-rendezvous and no-long-poll work is a separate track (R). The finality design fits it:
-
-1. **Mailbox rendezvous.** An online member periodically `PUT`s a few signed, pre-gathered,
-   non-trickle WebRTC offers, with STUN and TURN candidates, into the log's mailbox on the service. A
-   newcomer `GET`s them and posts a signed answer. The offerer polls its mailbox at a low rate. Offers
-   and answers are signed frames (`log-signal-frame.ts`), so the mailbox is trusted with delivery
-   only.
-2. **Mesh rendezvous.** Once a page has any link, further rendezvous frames travel over the mesh as
-   signed frames relayed peer to peer. Today the `rtc` rendezvous always goes through the service
-   relay, and pages long-poll the service for signals and change notices.
-3. **On-demand storage.** Members fetch from the service over plain HTTP when they need something
-   no link gave them: on boot, after being offline, or when they have no links. The service also
-   keeps the mailbox, debounced anchors (only as a policy signer) and TURN.
+A page holds one socket to the service, used only to be woken: relayed signal frames for members
+no link reaches, announcements, rendezvous until a first link, and the log's change notices. The
+socket hibernates between messages, so an idle page costs the service nothing but the held socket.
+Facts, anchor statements, presence and further rendezvous travel over links. A member with links
+skips the sync a change notice asks for when its links carried the change, so the service sees
+the writer's pulls and the signers' syncs, not every member's. When the socket cannot open, the page
+reads the relay by plain request now and then (`readSignals`). See
+[the service connection](PAGE_PEERS.md#the-service-connection).
 
 Nothing in finality needs a push channel. Statements are small, immutable and content-addressed by
 `(signer, seq)`. They travel with facts over links and come back in any fact pull. A page that needs

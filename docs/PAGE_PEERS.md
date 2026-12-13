@@ -54,7 +54,7 @@ A session in a browser Worker has no `RTCPeerConnection`. Pass `peers: { endpoin
 | `delivery` | `peers` with the mesh, else `relay` |
 | `diagnostics()` | Counters: sent, delivered (`viaPeer`, `viaRelay`), rendezvous, forwarded, relayed, and drops by reason |
 
-Topics are groups. A frame without `to` goes only to the members that joined its topic. It is sent over links to the members that are linked, forwarded once by each linked member to its own linked members of the group, and relayed by the service, addressed, to the members no link reaches (at most 16; otherwise one broadcast). Before presence is known, or with no links, a frame goes through the relay. An addressed frame goes over the link to its recipient, else through the relay, and is never forwarded. The `rtc` rendezvous always goes through the relay. Topics starting with `chronolog:` are reserved.
+Topics are groups. A frame without `to` goes only to the members that joined its topic. It is sent over links to the members that are linked, forwarded once by each linked member to its own linked members of the group, and relayed by the service, addressed, to the members no link reaches (at most 16; otherwise one broadcast). Before presence is known, or with no links, an application frame goes through the relay. An addressed frame goes over the link to its recipient, else through the relay, and is never forwarded. The `rtc` rendezvous always goes through the relay. Topics starting with `chronolog:` are reserved.
 
 ## `app.presence`
 
@@ -68,6 +68,8 @@ Topics are groups. A frame without `to` goes only to the members that joined its
 | `ttlMs` | Lifetime of a published entry |
 
 Presence is one signed frame per device on the reserved topic `chronolog:presence`: online, the state, the topics joined and digests of the device's links. It lives `ttlMs` and is republished every third of it, and at once when the joins, links or state change. The latest entry per device wins, by issue time and sequence. A link sends its current set of frames when it opens. Entries expire by TTL. A closing session publishes a short-lived offline entry. The mesh uses presence to find online readers. The signal router uses the declared links to find members no link reaches. There are no other heartbeats.
+
+A device's own presence frame goes through the relay only when it announces itself (its first frame in a session, and again when its relay stream comes back after a drop) or while an online member is out of every link's reach. A member that hears, through the relay, a device new to it (or newly online, or in a new session) answers with its own presence at once. So a newcomer learns of the members at once, and a member alone, or one linked to everyone online, sends the relay nothing between.
 
 ## Wire formats
 
@@ -116,10 +118,28 @@ Then each new fact and statement is pushed as it appears, in parallel with the s
 ## What the service still does
 
 - The rendezvous: `rtc` frames go through the relay until two members are linked.
-- Relaying signals and presence to members no link reaches.
+- Relaying signals and presence to members no link reaches, and announcements (see presence).
+- Telling the members that the log changed (`$log`, a change notice per stored commit).
 - Storage: facts, statements, lockboxes and keys, checkpoints and content, for members that are offline at the same time.
 - Signing anchor statements, only when the log's settlement policy names its key.
 - Anything a member could not get from its links. Its periodic or pushed sync still pulls from the service.
+
+## The service connection
+
+Each session holds one pushed stream to the service (`watchSignals`; a hibernating WebSocket in Tendriller) and uses it only to be woken: relayed signal frames addressed to it or its groups (offers, answers, signals for members no link reaches, announcements) and the log's change notices. Facts, statements, presence and further rendezvous go over links. The stream reconnects with backoff (1 s after a clean end; 5 s doubling to 5 min when it will not open). Meanwhile the session reads the relay with `readSignals`, a plain request answered at once: every 10 s while it listens with no link, every 30 s otherwise, at least every minute in a hidden tab. Nothing polls in the normal case.
+
+A change notice syncs a session with no link at once. A linked member waits 2 s (`CHANGE_LINK_GRACE_MS`). If a link brought facts or anchor statements around the notice, or the member wrote, the links carried the change and it syncs at most every 10 min (`CHANGE_SYNC_LINKED_MS`). Otherwise the writer is outside the mesh, and it syncs at once. A signer of the log's anchor statements syncs on every notice, since its sync signs and hands in what it owes.
+
+**Load and cost.** `log-server-load.test.ts` runs pages of `CHRONOLOG_LOAD_SIZES` members (default 1 and 6) for 10 simulated minutes, with a write a minute and a signal per member a minute. It counts requests, held sockets and pushed batches, and prints a Cloudflare cost model (Workers $0.30/M requests, Durable Objects $0.15/M requests and $12.50/M GB-s at 128 MB; outgoing WebSocket messages and pings free; a hibernated object bills no duration; one reconnect per member-hour assumed). December 2026:
+
+| Page | Requests/member/min (background) | Sockets/member | Mesh formed / returning member's first link | $/page-month |
+| --- | --- | --- | --- | --- |
+| Idle, one member | 0 (0) | 1, hibernated | – | 0.0003 |
+| 6 members | 1.47 (0.27–0.43) | 1 | 2.0–2.3 s / 1.3 s | 0.13 |
+| Mailbox polling, round 2 (6 members) | 1.37 (0.87) | 0 | 5 s / 13 s | 0.25 |
+| First socket design (6 members) | 4.47 (2.73) | 1 | 2 s / 1.3 s | 0.37 |
+
+At 6 members the rest is the writer's own pulls and the anchor signer's syncs (`pullAfter(write)`). A member's background is its share of pulls for writers outside the mesh and the 10-minute linked sync.
 
 ## What a page calls
 
@@ -147,7 +167,8 @@ The ICE configuration is the page's input. Chronolog does not choose STUN or TUR
 | --- | --- |
 | [log-peer-mesh.test.ts](../packages/peer-session/src/log-peer-mesh.test.ts) | Five members get facts over links while the service pull is paused, then agree with the service and after reopening; a Worker member; a member no link reaches gets facts from the service; a private domain never reaches a non-reader; redial after a dropped link with a stable operation id; a removed member's link closes at once |
 | [log-peer-facts.test.ts](../packages/peer-session/src/log-peer-facts.test.ts) | A forged fact and a forged anchor statement from a peer are rejected; a private domain is sent only to a peer that may read it |
-| [log-signals.test.ts](../packages/peer-session/src/log-signals.test.ts) | Relay-forged and altered frames are rejected; group frames reach only group members, over links and over the relay; presence join, expiry and leave |
+| [log-signals.test.ts](../packages/peer-session/src/log-signals.test.ts) | Relay-forged and altered frames are rejected; group frames reach only group members, over links and over the relay; presence join, expiry and leave; a member alone sends the relay nothing after announcing and answers a newcomer at once; a linked member skips the sync a change notice asks for when links carried the change, not when the writer is outside the mesh |
+| [log-server-load.test.ts](../packages/peer-session/src/log-server-load.test.ts) | Requests, sockets, mesh formation, a returning member's first link (at most 2 s) and the cost model for an idle page and a page of six |
 | [log-peer-mesh-scale.test.ts](../packages/verify/src/log-peer-mesh-scale.test.ts) | Twelve members, at most eight links each, and a fact crossing the ring in several hops |
 | [log-rtc-signaling.property.test.ts](../packages/verify/src/log-rtc-signaling.property.test.ts) | The rendezvous over a relay that drops, duplicates, delays, rewrites, impersonates and replays signed frames |
 
