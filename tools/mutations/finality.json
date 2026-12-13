@@ -54,5 +54,21 @@
     "replace": "'EPOCH_ROTATION_REQUIRED'])",
     "suite": "packages/peer-session/src/log-sync-paging.test.ts",
     "test": "serves a device whose clock is far off: a slow one writes in the past, a fast one waits until due"
+  },
+  {
+    "id": "finality-restored-signer-restarts-chain",
+    "source": "packages/peer-session/src/log-service-runtime.ts",
+    "find": "    if (!own && s.signer === this.identity.publicKeyHex) await this.#adoptOwnStatement(logId, s)",
+    "replace": "    if (false && !own) await this.#adoptOwnStatement(logId, s)",
+    "suite": "packages/peer-session/src/log-restore.test.ts",
+    "test": "a restored service that signs anchors goes on with its own chain, never equivocating"
+  },
+  {
+    "id": "finality-boot-no-anchor-repair",
+    "source": "packages/peer-session/src/log-session-authority.ts",
+    "find": "    await repairServiceAnchors(session, response)\n",
+    "replace": "\n",
+    "suite": "packages/peer-session/src/log-restore.test.ts",
+    "test": "a device holding later statements than the restoring one hands the service its chain head back"
   }
 ]

@@ -1732,7 +1732,18 @@ export class LogService {
     this.#put(hashKey, 1)
     this.#put(slotKey, held + 1)
     this.#appended.add(logId)
+    // One of this service's own statements it does not remember signing (its store was lost and
+    // restored): its chain goes on after it, never again at a position it used
+    if (!own && s.signer === this.identity.publicKeyHex) await this.#adoptOwnStatement(logId, s)
     return null
+  }
+
+  /** Move this service's chain head for `s.domain` past `s`, its own statement, unless it is already past it. */
+  async #adoptOwnStatement(logId: string, s: AnchorStatement): Promise<void> {
+    const dutyKey = EntryKeys.duty(logId, s.domain)
+    const duty = (await this.#get<AnchorDuty>(dutyKey)) ?? { seq: 0, prev: null, lastAtMs: null, cursor: '', deferred: [], closeAtMs: null }
+    if (s.seq < duty.seq) return
+    this.#put(dutyKey, { ...duty, seq: s.seq + 1, prev: anchorStatementHash(s), lastAtMs: Math.max(duty.lastAtMs ?? s.atMs, s.atMs) } satisfies AnchorDuty)
   }
 
   /**
@@ -2364,7 +2375,14 @@ export class LogService {
     })
   }
 
-  completeRestore(logId: string, request: SignedHostRequest<{ readonly step: RestoreStep }>): Promise<DomainLogGenesis> {
+  /**
+   * Open the staged log. `anchors` are statements the restoring device holds (at most
+   * `PUT_ANCHORS_BATCH`; the rest go to `putAnchors` after): they are kept as the log opens, before
+   * this service signs anything for it, so its own chain goes on from its last statement there
+   * rather than from position 0 (which replicas would take as equivocation).
+   */
+  completeRestore(logId: string, request: SignedHostRequest<{ readonly step: RestoreStep }>, anchors: readonly AnchorStatement[] = []): Promise<DomainLogGenesis> {
+    if (!Array.isArray(anchors) || anchors.length > PUT_ANCHORS_BATCH) return Promise.reject(new Error(`ANCHORS_BATCH_INVALID: at most ${PUT_ANCHORS_BATCH} statements`))
     return this.#run(async () => {
       const staged = await this.#get<StoredRestore>(LogStoreKeys.restoring(logId))
       if (staged === null) throw new Error('RESTORE_NOT_BEGUN: call beginRestore first')
@@ -2388,6 +2406,10 @@ export class LogService {
       this.#logs.delete(logId)
       this.#del(LogStoreKeys.restoring(logId))
       this.#appended.add(logId)
+      if (anchors.length > 0) {
+        const log = await this.#getLog(logId)
+        for (const statement of anchors) await this.#putAnchor(log, statement, false)
+      }
       return genesis
     })
   }

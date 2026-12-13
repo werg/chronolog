@@ -90,10 +90,20 @@ export async function restoreLog(params:{service:LogServiceApi; history:LogHisto
     const rows = history.entries.filter(e=>e.domain===domain)
     for(let i=0;i<rows.length;i+=RESTORE_PAGE_ENTRIES) await service.restoreRecords(logId,{domain,entries:rows.slice(i,i+RESTORE_PAGE_ENTRIES)},await req('records'))
   }
-  await service.completeRestore(logId,await req('complete'))
-  // Anchors are stored once the log is open again
+  // Each signer's latest statement per domain goes with the opening, before the service signs
+  // anything: a service that signs for the log resumes its own chain after it (never at a position
+  // it used before it lost its store). The rest follow once the log is open.
   const anchors = history.anchors ?? []
-  for (let i = 0; i < anchors.length; i += 64) await service.putAnchors(logId, anchors.slice(i, i + 64))
+  const heads = new Map<string, AnchorStatement>()
+  for (const a of anchors) {
+    const key = `${a.domain}\u0000${a.signer}`
+    const held = heads.get(key)
+    if (held === undefined || a.seq > held.seq) heads.set(key, a)
+  }
+  const opening = [...heads.values()].slice(0, 256) // PUT_ANCHORS_BATCH
+  await service.completeRestore(logId, await req('complete'), opening)
+  const rest = anchors.filter(a => !opening.includes(a))
+  for (let i = 0; i < rest.length; i += 64) await service.putAnchors(logId, rest.slice(i, i + 64))
   return {entries:history.entries.length}
 }
 

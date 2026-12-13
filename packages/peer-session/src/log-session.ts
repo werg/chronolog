@@ -3147,6 +3147,7 @@ export class LogSession {
       pullDomain: domain => this.#pullDomain(domain),
       takeBootDelta: (domain, entries, cursor, from) => this.#takeBootDelta(domain, entries, cursor, from),
       takeAnchors: statements => this.#takeAnchors(statements),
+      anchorStatements: domain => this.anchorStatements(domain),
       authorNow: domain => this.#authorNow(domain),
       serviceCursors: this.#serviceCursors,
       get host() { return session.host },
