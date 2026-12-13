@@ -2206,6 +2206,7 @@ export class LogSession {
       this.#store?.putServiceCursor(domain, { entries: cursor, anchors: anchorsAfter })
       if (!response.more) { this.#locked.delete(domain); break }
     }
+    this.#pulledStatements = true
     if (domain !== AUTHORITY_DOMAIN) await this.#rebuildDomainEngine(domain)
     return added
   }
@@ -2558,6 +2559,12 @@ export class LogSession {
     for (const s of this.#futureAnchors.splice(0)) this.#takeAnchors([s])
     const due = await this.#releaseDue()
     const signed: AnchorStatement[] = []
+    // With a service, sign nothing before its statements were read once (a boot or a pull): a
+    // device whose store was lost would otherwise start its chain at position 0 again
+    if (this.host !== null && this.#lastBootResponse === null && !this.#pulledStatements) {
+      if (due.length > 0) await this.#refold(due)
+      return signed
+    }
     const domains = [AUTHORITY_DOMAIN, ...this.#domainSpecs.keys()]
     // The latest held fact (any domain) whose window has passed: every domain this device signs is
     // sealed past it, so an application domain's cut is not held back by a quiet authority domain
@@ -2622,6 +2629,9 @@ export class LogSession {
     if (due.length > 0) await this.#refold(due)
     return signed
   }
+
+  /** Whether a pull from the service has read its statements (signing waits for it, or a boot). */
+  #pulledStatements = false
 
   /** Statements signed here the service has not taken yet (a sync sends them). */
   readonly #pendingAnchors: AnchorStatement[] = []

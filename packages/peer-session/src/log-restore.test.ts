@@ -294,6 +294,35 @@ describe('restoring a log onto its service', () => {
     expect(later.finality('feed').equivocations).toEqual([])
   })
 
+  it('a signing device that lost its store signs nothing before it read its statements back', async () => {
+    const service = new LogService({ identity: sequencer, now, autoAnchor: false })
+    const g = await createLog(service, { creator: owner, settlement: { signers: { roles: ['owner'] }, slackMs: 1_000, intervalMs: 0 }, domains: [
+      { domain: 'feed', label: 'public', isDefaultDomain: true, topics: ['feed'] },
+    ] })
+    const device = await deviceSession(service, g, owner, new MemoryBytesStore())
+    await device.bootFromHost()
+    clock.ms += 10
+    await device.authorCommand({ domain: 'feed', topic: 'feed', command: 'add', input: 'one' })
+    await device.syncWithHost()
+    clock.ms += 1_001
+    await device.syncWithHost()
+    const head = Math.max(...device.anchorStatements('feed').filter(a => a.signer === owner.publicKeyHex).map(a => a.seq))
+    expect(head).toBeGreaterThanOrEqual(1)
+
+    // The same key on a device with an empty store: nothing to sign from yet
+    // (opened with the genesis, so it knows itself a signer before any boot)
+    const again = await LogSession.open({ logId: g.logId, genesis: g, identity: owner, host: service, now, domains: g.domains, programs: [notes],
+      initialBindings: [{ domain: 'feed', topic: 'feed', programHash: notes.hash, initialState: [] }], store: new MemoryBytesStore() })
+    clock.ms += 10
+    await again.authorCommand({ domain: 'feed', topic: 'feed', command: 'add', input: 'two' })
+    expect(await again.publishAnchors()).toEqual([])
+    await again.syncWithHost()
+    const mine = again.anchorStatements('feed').filter(a => a.signer === owner.publicKeyHex).map(a => a.seq)
+    expect(new Set(mine).size).toBe(mine.length)
+    expect(Math.max(...mine)).toBe(head + 1)
+    expect(again.finality('feed').equivocations).toEqual([])
+  })
+
   it('a fresh reader can execute a restored binding using only the replacement service', async () => {
     const first = new LogService({ identity: sequencer, now })
     const host = swappable(first)

@@ -70,5 +70,13 @@
     "replace": "\n",
     "suite": "packages/peer-session/src/log-restore.test.ts",
     "test": "a device holding later statements than the restoring one hands the service its chain head back"
+  },
+  {
+    "id": "finality-signs-before-reading-chain",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "    if (this.host !== null && this.#lastBootResponse === null && !this.#pulledStatements) {",
+    "replace": "    if (false) {",
+    "suite": "packages/peer-session/src/log-restore.test.ts",
+    "test": "a signing device that lost its store signs nothing before it read its statements back"
   }
 ]
