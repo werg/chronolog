@@ -9,8 +9,8 @@ import process from 'node:process'
 import console from 'node:console'
 
 const [stage, ...args] = process.argv.slice(2)
-if (process.platform !== 'linux' || !['authenticate', 'project', 'external'].includes(stage) || args.length !== 4) {
-  throw new Error('Usage (Linux with systemd user scopes): node tools/prove-sequence.mjs authenticate|project|external <witness.json> <receipt> <journal> <checkpoint-directory>')
+if (process.platform !== 'linux' || !['authenticate', 'project', 'external', 'page-authenticate', 'page-project'].includes(stage) || args.length !== 4) {
+  throw new Error('Usage (Linux with systemd user scopes): node tools/prove-sequence.mjs authenticate|project|external|page-authenticate|page-project <witness.json> <receipt> <journal> <checkpoint-directory>')
 }
 const segmentPo2 = Number(process.env.CHRONOLOG_SEGMENT_PO2 ?? 20)
 if (!Number.isInteger(segmentPo2) || segmentPo2 < 16 || segmentPo2 > 20) throw new Error('CHRONOLOG_SEGMENT_PO2 must be an integer from 16 through 20')

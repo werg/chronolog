@@ -16,6 +16,7 @@ const EXCLUDED = [
   /(^|\/)\.gitignore$/u,
   /^proofs\/common\/keccak-qualification\//u,
   /^proofs\/sequence\/fixtures\//u,
+  /^proofs\/sequence\/page\/fixtures\//u,
   /^proofs\/sequence\/verifier\/tests\//u,
   /^proofs\/sequence\/verifier\/src\/image-id\.rs$/u,
   /^proofs\/sequence\/(build-inputs|qualification)\.json$/u,
