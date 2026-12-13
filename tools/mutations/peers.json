@@ -126,5 +126,29 @@
     "replace": "",
     "suite": "packages/peer-session/src/log-signals.test.ts",
     "test": "reads the relay every second for a while after it relays a frame, when no pushed stream opens"
+  },
+  {
+    "id": "peers-presence-links-uncoalesced",
+    "source": "packages/peer-session/src/log-signals.ts",
+    "find": "    this.#routeDigests.set(linkDigest(route.peer), route.peer)\n    this.presence.linksChanged()",
+    "replace": "    this.#routeDigests.set(linkDigest(route.peer), route.peer)\n    this.presence.changed()",
+    "suite": "packages/peer-session/src/log-signals.test.ts",
+    "test": "presence: a member republishes a burst of opening links as one frame, and no member forwards a frame to a neighbour linked to its author"
+  },
+  {
+    "id": "peers-presence-forward-unpruned",
+    "source": "packages/peer-session/src/log-signals.ts",
+    "find": "      if (covered !== null && (this.presence.get(peer)?.links ?? []).some(d => covered.has(d))) continue\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-signals.test.ts",
+    "test": "presence: a member republishes a burst of opening links as one frame, and no member forwards a frame to a neighbour linked to its author"
+  },
+  {
+    "id": "peers-presence-overpruned",
+    "source": "packages/peer-session/src/log-signals.ts",
+    "find": "(this.presence.get(peer)?.links ?? []).some(d => covered.has(d))",
+    "replace": "(this.presence.get(peer)?.links ?? []).length > 0",
+    "suite": "packages/peer-session/src/log-signals.test.ts",
+    "test": "presence reaches every member over the links of a partial mesh, though forwarders skip neighbours linked to the author"
   }
 ]

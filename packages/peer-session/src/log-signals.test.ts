@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import { MemoryBytesStore } from '@chronolog/records'
 import { LogApplicationSession } from './log-application.js'
-import { closePagesAfterEach, meshPage } from './log-peer-mesh-fixture.js'
+import { closePagesAfterEach, expectedLinks, meshPage } from './log-peer-mesh-fixture.js'
 import { LOG_SERVICE_METHODS, LogService, createLog, createLogIdentity, type LogServiceApi, type RelayedSignal } from './log-session.js'
 
 /** Signed signals and presence (`log-signals.ts`) over peer links and the service relay. */
@@ -240,4 +240,55 @@ describe('signals on the mesh and the relay', () => {
       expect(reads - idle).toBeGreaterThanOrEqual(2)
     } finally { await app.close() }
   }, 30_000)
+
+  it('presence: a member republishes a burst of opening links as one frame, and no member forwards a frame to a neighbour linked to its author', async () => {
+    const page = await meshPage(5, { presenceTtlMs: 60_000 })
+    const apps = page.apps
+    const keys = page.identities.map(id => id.publicKeyHex)
+    // Distinct presence frames member 0 hears from each other member
+    const heard = new Map<string, Set<number>>()
+    apps[0]!.presence.onChange(entries => {
+      for (const e of entries) if (e.device !== keys[0]) { const s = heard.get(e.device) ?? new Set(); s.add(e.issuedAtMs); heard.set(e.device, s) }
+    })
+    const want = expectedLinks(page, [0, 1, 2, 3, 4])
+    await until(() => JSON.stringify(page.network.links()) === JSON.stringify(want), 30_000)
+    expect(page.network.links()).toEqual(want)
+    // The links settle, and their republish goes out
+    await new Promise(resolve => setTimeout(resolve, 3_000))
+    // Member 1 loses its four links at once and redials them: the closes and the reopens (within
+    // about a second of each other) are one or two frames, not one per link
+    const heardBefore = heard.get(keys[1]!)?.size ?? 0
+    for (const i of [0, 2, 3, 4]) page.network.cut('1', String(i))
+    await until(() => JSON.stringify(page.network.links()) === JSON.stringify(want), 30_000)
+    expect(page.network.links()).toEqual(want)
+    await new Promise(resolve => setTimeout(resolve, 3_000))
+    expect((heard.get(keys[1]!)?.size ?? 0) - heardBefore).toBeLessThanOrEqual(2)
+    // A full mesh: every neighbour hears each frame from its author, so nobody forwards
+    const forwarded = () => apps.reduce((n, a) => n + a.signals.diagnostics().forwarded, 0)
+    const before = forwarded()
+    await apps[1]!.presence.set({ status: 'away' })
+    await until(() => apps.every((a, i) => i === 1 || (a.presence.get(keys[1]!)?.state as { status?: string } | null)?.status === 'away'), 10_000)
+    for (const [i, a] of apps.entries()) if (i !== 1) expect((a.presence.get(keys[1]!)?.state as { status?: string } | null)?.status).toBe('away')
+    expect(forwarded() - before).toBe(0)
+  }, 60_000)
+
+  it('presence reaches every member over the links of a partial mesh, though forwarders skip neighbours linked to the author', async () => {
+    const members = [...Array(10).keys()]
+    const page = await meshPage(10, { presenceTtlMs: 60_000 })
+    const keys = page.identities.map(id => id.publicKeyHex)
+    const want = expectedLinks(page, members)
+    await until(() => JSON.stringify(page.network.links()) === JSON.stringify(want), 60_000)
+    expect(page.network.links()).toEqual(want)
+    await new Promise(resolve => setTimeout(resolve, 3_000))
+    // Links only from now on
+    for (const gate of page.gates) gate.muted = true
+    const forwarded = () => page.apps.reduce((n, a) => n + a.signals.diagnostics().forwarded, 0)
+    const before = forwarded()
+    await page.apps[0]!.presence.set({ status: 'away' })
+    const away = (i: number) => (page.apps[i]!.presence.get(keys[0]!)?.state as { status?: string } | null)?.status === 'away'
+    await until(() => members.slice(1).every(away), 15_000)
+    expect(members.slice(1).filter(i => !away(i))).toEqual([])
+    // Not every member is the author's neighbour: some heard it forwarded
+    expect(forwarded() - before).toBeGreaterThan(0)
+  }, 120_000)
 })

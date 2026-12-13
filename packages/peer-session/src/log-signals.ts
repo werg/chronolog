@@ -34,6 +34,9 @@ export const LOG_RESERVED_TOPIC_PREFIX = 'chronolog:'
 export const LOG_ALL_TOPICS = '*'
 export const DEFAULT_SIGNAL_TTL_MS = 30_000
 export const DEFAULT_PRESENCE_TTL_MS = 30_000
+
+/** How long presence waits for a burst of link changes to settle before it republishes them. */
+export const PRESENCE_LINKS_COALESCE_MS = 2_000
 export const MAX_PRESENCE_STATE_BYTES = 1024
 const MAX_PRESENCE_TOPICS = 64
 const MAX_PRESENCE_LINKS = 64
@@ -200,12 +203,12 @@ export class LogSignals {
   attachRoute(route: LogSignalRoute): () => void {
     this.#routes.set(route.peer, route)
     this.#routeDigests.set(linkDigest(route.peer), route.peer)
-    this.presence.changed()
+    this.presence.linksChanged()
     return () => {
       if (this.#routes.get(route.peer) !== route) return
       this.#routes.delete(route.peer)
       this.#routeDigests.delete(linkDigest(route.peer))
-      this.presence.changed()
+      this.presence.linksChanged()
     }
   }
 
@@ -270,8 +273,13 @@ export class LogSignals {
     }
     const recipients = this.#recipients(frame.topic)
     const presence = frame.topic === LOG_PRESENCE_TOPIC
+    // A frame from a link skips a neighbour linked to its author or to the link it came over (per
+    // that neighbour's presence): the author sends its own frame to every link, and a forwarder to
+    // every link this rule leaves it, so the neighbour hears it from them instead
+    const covered = from === null ? null : new Set([linkDigest(frame.author), linkDigest(from)])
     for (const [peer, route] of this.#routes) {
       if (peer === from || peer === frame.author || (!presence && !recipients.has(peer))) continue
+      if (covered !== null && (this.presence.get(peer)?.links ?? []).some(d => covered.has(d))) continue
       if (from !== null) this.#diag.forwarded += 1
       void route.trySend(frame.bytes).catch(() => false)
     }
@@ -505,6 +513,8 @@ export class LogPresence {
   #last: LogSignalFrame | null = null
   /** Whether this session's first presence went out (through the relay to every reader). */
   #announced = false
+  /** A pending republish for links that opened or closed (`PRESENCE_LINKS_COALESCE_MS`). */
+  #linksTimer: ReturnType<typeof setTimeout> | null = null
 
   constructor(signals: LogSignals, host: LogSignalsHost, ttlMs: number) {
     if (!Number.isSafeInteger(ttlMs) || ttlMs < 1_000 || ttlMs > LOG_SIGNAL_MAX_TTL_MS) throw new Error('PRESENCE_TTL_INVALID')
@@ -514,6 +524,7 @@ export class LogPresence {
     host.lifetime.addEventListener('abort', () => {
       if (this.#refresh !== null) clearTimeout(this.#refresh)
       if (this.#expiry !== null) clearTimeout(this.#expiry)
+      if (this.#linksTimer !== null) clearTimeout(this.#linksTimer)
     }, { once: true })
   }
 
@@ -553,6 +564,16 @@ export class LogPresence {
     void this.#publish().catch(() => undefined)
   }
 
+  /**
+   * This device's links opened or closed: republish once they settle (a forming mesh opens several
+   * links within seconds, and each presence frame goes to every member).
+   */
+  linksChanged(): void {
+    if (!this.#active || this.#linksTimer !== null || this.#host.lifetime.aborted) return
+    this.#linksTimer = setTimeout(() => { this.#linksTimer = null; this.changed() }, PRESENCE_LINKS_COALESCE_MS)
+    ;(this.#linksTimer as { unref?: () => void }).unref?.()
+  }
+
   #publish(): Promise<void> {
     if (this.#publishing !== null) { this.#again = true; return this.#publishing }
     this.#publishing = (async () => {
@@ -561,6 +582,8 @@ export class LogPresence {
         // Coalesce a burst of changes (link churn) into one frame
         await new Promise(resolve => setTimeout(resolve, 0))
         if (this.#host.lifetime.aborted) return
+        // This frame carries the links as they are now
+        if (this.#linksTimer !== null) { clearTimeout(this.#linksTimer); this.#linksTimer = null }
         try {
           this.#last = await this.#signals.sendReserved(LOG_PRESENCE_TOPIC, this.#payload(true), this.#ttlMs, { announce: !this.#announced })
           this.#announced = true
@@ -589,6 +612,7 @@ export class LogPresence {
     if (!this.#active) return
     this.#active = false
     if (this.#refresh !== null) clearTimeout(this.#refresh)
+    if (this.#linksTimer !== null) { clearTimeout(this.#linksTimer); this.#linksTimer = null }
     try { await this.#signals.sendReserved(LOG_PRESENCE_TOPIC, this.#payload(false), Math.min(5_000, this.#ttlMs)) } catch { /* Best effort */ }
   }
 

@@ -237,7 +237,7 @@ async function scenario(members: number) {
   // The links the mesh wants: each member's ring neighbourhood (every pair up to nine members)
   const keys = identities.map(id => id.publicKeyHex)
   const wantedPairs = new Set<string>()
-  keys.forEach((k, i) => { for (const n of wantedNeighbours(k, keys)) { const j = keys.indexOf(n); wantedPairs.add(i < j ? `${i}|${j}` : `${j}|${i}`) } })
+  keys.forEach((k, i) => { for (const n of wantedNeighbours(k, keys)) { const j = keys.indexOf(n); wantedPairs.add(String(i) < String(j) ? `${i}|${j}` : `${j}|${i}`) } })
   // Links beyond these may open too (a topic's neighbourhood, a peer asked for): the mesh is formed when every wanted pair is linked
   const missing = (i?: number) => { const held = new Set(network.links()); return [...wantedPairs].filter(p => !held.has(p) && (i === undefined || p.split('|').includes(String(i)))).length }
   const linksOf = (i: number) => network.links().filter(l => l.split('|').includes(String(i))).length
