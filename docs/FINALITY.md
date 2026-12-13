@@ -436,7 +436,7 @@ Chronolog OS and Tendriller migrate as follows.
 
 ## Verification
 
-- **Model.** `specs/tla/AnchorFinality.tla` is a bounded model of signers'
+- **Model.** [`AnchorFinality.tla`](../specs/tla/AnchorFinality.tla) is a bounded model of signers'
   chains, facts with author times, delivery in any order to two replicas, and late injection. Its
   invariants: decisions agree across replicas and never change, final prefixes agree, a fact injected
   after `v` signers passed its window is never accepted, and no fact is both accepted and refused. Its

@@ -17,6 +17,13 @@ type Mutation = [description: string, guard: string, replacement: string, violat
 // Every model needs a positive run and at least one deliberately wrong transition.
 // Require the expected invariant to fail, so syntax errors and budget limits cannot pass.
 const mutations: Record<string, readonly [Mutation, ...Mutation[]]> = {
+  AnchorFinality: [
+    // A signer's listing counted after its window closed: a backdated fact injected late is accepted
+    ['coverage counted after the deadline', 'ELSE IF f \\in L THEN (IF Last(s) >= AT[f] + Slack THEN "veto" ELSE "accept")\n       ELSE IF now >= AT[f] + Slack THEN "veto"', 'ELSE IF f \\in L THEN "accept"', 'BoundedBackdating'],
+    ['refusal with fewer than V vetoes', 'Refused(f) == Cardinality({s \\in Signers : VoteSeen(s, f) = "veto"}) >= V', 'Refused(f) == Cardinality({s \\in Signers : VoteSeen(s, f) = "veto"}) >= 1', 'DecisionAgreement'],
+    ['a final cut past an undecided fact', '/\\ (Accepted(f) \\/ Refused(f) \\/ (~Listed(f) /\\ f \\notin held))', '/\\ TRUE', 'FinalStable'],
+    ['a final cut sealed by fewer than V signers', 'Sealed(t) == Cardinality({s \\in Signers : LastSeen(s) >= t + Slack}) >= V', 'Sealed(t) == Cardinality({s \\in Signers : LastSeen(s) >= t + Slack}) >= 1', 'FinalStable'],
+  ],
   AuthorityAndTakeover: [
     [
       'weakening monotonic recovery fence (revoked standby self-resurrection)',
@@ -263,6 +270,7 @@ const mutations: Record<string, readonly [Mutation, ...Mutation[]]> = {
 
 // Preserve the tighter search budgets and reachability floors of the focused suites.
 const bounds: Readonly<Record<string, { maxStates: number; maxDepth: number; minStates: number }>> = {
+  AnchorFinality: { maxStates: 600_000, maxDepth: 48, minStates: 10_000 },
   BridgeExposureClosure: { maxStates: 100_000, maxDepth: 32, minStates: 101 },
   ContinuationConsent: { maxStates: 10_000, maxDepth: 32, minStates: 21 },
   ContinuationPrefixes: { maxStates: 50_000, maxDepth: 48, minStates: 31 },
