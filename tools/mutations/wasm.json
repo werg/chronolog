@@ -62,5 +62,21 @@
     "replace": "this.children.set(pid, status)",
     "suite": "packages/verify/src/wasi-ext.test.ts",
     "test": "executes a child pipeline, shared file writeback and local-only stream/datagram sockets"
+  },
+  {
+    "id": "wasm-process-proof-fuel-off-by-one",
+    "source": "packages/materializer/src/wasi-process-proof.ts",
+    "find": "      : invocation.maxFuel - Number(captured.fuel!.value as bigint)",
+    "replace": "      : invocation.maxFuel - Number(captured.fuel!.value as bigint) + 1",
+    "suite": "packages/materializer/src/wasi-process-proof.test.ts",
+    "test": "charges the exact fuel the runtime meter consumed"
+  },
+  {
+    "id": "wasm-process-proof-unguarded-import",
+    "source": "packages/materializer/src/wasi-process-proof.ts",
+    "find": "        if (!allowed) violations.push(`${module}.${field}`)",
+    "replace": "        // Missing provable-profile check.",
+    "suite": "packages/materializer/src/wasi-process-proof.test.ts",
+    "test": "commits the reference journal for unsupported"
   }
 ]
