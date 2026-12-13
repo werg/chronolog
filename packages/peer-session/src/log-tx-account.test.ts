@@ -3,6 +3,10 @@ import { QuickJsSandbox } from '@chronolog/materializer'
 import { describe, expect, it } from 'vitest'
 import { LogApplicationSession } from './log-application.js'
 import { LogService, LogSession, createLog, createLogIdentity } from './log-session.js'
+import { notaryPolicy } from './log-anchors.js'
+
+/** The service anchors alone with a short window, so writes become final within a test. */
+const quickFinality = (service: { info(): { readonly anchorKeyHex: string } }) => notaryPolicy(service.info().anchorKeyHex, { slackMs: 1_000, intervalMs: 0 })
 
 // Remembers the account of the last write (null: none)
 const LAST_ACCOUNT = `export default {
@@ -14,7 +18,7 @@ describe('tx.account: the account a write was signed in as', () => {
   it('every device of one account writes as it; a device without one, and anyone\'s write, as none; a signed-in guest as its own', async () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity()
-    const genesis = await createLog(host, {
+    const genesis = await createLog(host, { settlement: quickFinality(host),
       creator: owner,
       domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['who'] }],
       admissionPreset: 'attestedAdmission',

@@ -11,6 +11,7 @@ import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { afterEach, expect } from 'vitest'
 import { LogApplicationSession } from './log-application.js'
 import { wantedNeighbours } from './log-peer-mesh.js'
+import type { SettlementPolicy } from './log-anchors.js'
 import { LOG_SERVICE_METHODS, LogService, LogSession, admitPrincipal, createLog, createLogIdentity, generateEpochKey, groupEpoch, type LogServiceApi, type RelayedSignal } from './log-session.js'
 import { createMemoryRtcNetwork } from './memory-rtc.js'
 import { serveWorkerWebRtcConnections } from './worker-transport.js'
@@ -96,13 +97,14 @@ export function closePagesAfterEach(): void {
  * A page of `n` devices: the owner (0) and `writers` writers hold the private `secret` domain's key
  * (policy: writers and up); the rest are readers. Every device runs the mesh unless `mesh` is false.
  */
-export async function meshPage(n: number, options: { readonly writers?: number; readonly mesh?: boolean; readonly presenceTtlMs?: number; readonly lingerMs?: number; readonly workers?: readonly number[]; readonly iceProvider?: boolean } = {}): Promise<Page> {
+export async function meshPage(n: number, options: { readonly writers?: number; readonly mesh?: boolean; readonly presenceTtlMs?: number; readonly lingerMs?: number; readonly workers?: readonly number[]; readonly iceProvider?: boolean; readonly settlement?: (service: LogService) => SettlementPolicy } = {}): Promise<Page> {
   const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const identities = Array.from({ length: n }, () => createLogIdentity())
   const owner = identities[0]!
   const secretKey = generateEpochKey()
   const genesis = await createLog(service, {
     creator: owner,
+    ...(options.settlement !== undefined ? { settlement: options.settlement(service) } : {}),
     domains: [
       { domain: 'feed', label: 'public', isDefaultDomain: true, topics: ['feed'] },
       { domain: 'secret', label: SECRET, isDefaultDomain: false, topics: ['notes'] },
@@ -182,6 +184,7 @@ export function expectedLinks(page: Page, members: readonly number[], max = 8): 
 }
 
 /** The facts of `domain` final at `app`. */
-export const finalized = (app: LogApplicationSession, domain: string) => new Set(app.session.peerItems(domain).map(i => i.id).filter(id => app.session.factStatus(domain, id) === 'final'))
+/** The domain's facts the device holds and can pass on (a private domain's only with their ciphertext). */
+export const held = (app: LogApplicationSession, domain: string) => new Set(app.session.peerItems(domain).map(i => i.id))
 export const query = (app: LogApplicationSession, topic: string) => app.query<unknown[]>(topic, null)
 

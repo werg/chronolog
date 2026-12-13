@@ -5,12 +5,16 @@ import { ContentAddressedStore, gitBlobHash, gitTreeHashFromFiles, MemoryBytesSt
 import { LogApplicationSession } from './log-application.js'
 import { createLog, createLogIdentity, LogService, LogSession } from './log-session.js'
 import { checkoutGitTreeToVfs, exportVfsToGitTree } from './vfs-git-bridge.js'
+import { notaryPolicy } from './log-anchors.js'
+
+/** The service anchors alone with a short window, so writes become final within a test. */
+const quickFinality = (service: { info(): { readonly anchorKeyHex: string } }) => notaryPolicy(service.info().anchorKeyHex, { slackMs: 1_000, intervalMs: 0 })
 
 describe('Milestone 2: Prolly-backed chronolog/vfs + zero-Linux Git bridge', () => {
   it('stores VFS directory metadata in an O(1)-state Prolly tree and round-trips bit-exact Git trees without Linux', async () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity({ accountId: 'ada' })
-    const genesis = await createLog(host, {
+    const genesis = await createLog(host, { settlement: quickFinality(host),
       creator: owner,
       domains: [{ domain: 'fs', label: 'public', isDefaultDomain: true, topics: ['vfs'] }],
     })

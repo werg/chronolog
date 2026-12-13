@@ -3,6 +3,10 @@ import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
 import { LogApplicationSession } from './log-application.js'
 import { LogService, LogSession, admitPrincipal, createLog, createLogIdentity } from './log-session.js'
+import { notaryPolicy } from './log-anchors.js'
+
+/** The service anchors alone with a short window, so writes become final within a test. */
+const quickFinality = (service: { info(): { readonly anchorKeyHex: string } }) => notaryPolicy(service.info().anchorKeyHex, { slackMs: 1_000, intervalMs: 0 })
 
 const NOTES = 'export default { reduce(state, tx) { return tx.payload === "refuse" ? { ok: false, code: "refused" } : { ok: true, state: [...(state ?? []), tx.payload] } }, query(state) { return state ?? [] } }'
 
@@ -11,7 +15,7 @@ async function notesLog(topics: readonly string[] = ['notes']) {
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const owner = createLogIdentity()
   const peer = createLogIdentity()
-  const genesis = await createLog(host, {
+  const genesis = await createLog(host, { settlement: quickFinality(host),
     creator: owner,
     domains: [{ domain: 'notes', label: 'public', isDefaultDomain: true, topics: [...topics] }],
   })
@@ -107,7 +111,7 @@ describe('read views list the writes their revision folded', () => {
     expect(all.hasMore).toBe(false)
     expect(all.cursor).toBeNull()
     expect(all.revision).toEqual(view.revision)
-    expect(all.events.map(e => [e.opId, e.topic, e.payload, e.outcome, e.settlement === null])).toEqual([
+    expect(all.events.map(e => [e.opId, e.topic, e.payload, e.outcome, !e.final])).toEqual([
       [one.id, 'notes', 'one', 'accepted', false],
       [two.id, 'other', 'two', 'accepted', false],
       [pending.id, 'notes', 'three', 'accepted', true],
@@ -131,7 +135,7 @@ describe('read views list the writes their revision folded', () => {
     view.release()
     await expect(view.readEvents()).rejects.toThrow('READ_VIEW_RELEASED')
     const later = await a.readView()
-    expect((await later.readEvents({ topics: ['notes'] })).events.map(e => [e.payload, e.settlement === null])).toEqual([
+    expect((await later.readEvents({ topics: ['notes'] })).events.map(e => [e.payload, !e.final])).toEqual([
       ['one', false], ['three', false], ['four', false],
     ])
     later.release()
@@ -181,7 +185,7 @@ describe('members name themselves', () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const laptop = createLogIdentity({ accountId: 'user:ada' })
     const phone = createLogIdentity({ accountId: 'user:ada' })
-    const genesis = await createLog(host, {
+    const genesis = await createLog(host, { settlement: quickFinality(host),
       creator: laptop,
       domains: [{ domain: 'notes', label: 'public', isDefaultDomain: true, topics: ['notes'] }],
     })
@@ -196,7 +200,7 @@ describe('members name themselves', () => {
   it('carries the name its person confirmed in the join, and shows it with a join request until approved', async () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity()
-    const genesis = await createLog(host, {
+    const genesis = await createLog(host, { settlement: quickFinality(host),
       creator: owner,
       domains: [{ domain: 'notes', label: 'public', isDefaultDomain: true, topics: ['notes'] }],
       admissionPreset: 'attestedAdmission',
@@ -233,7 +237,7 @@ export async function sqlLog() {
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const owner = createLogIdentity()
   const peer = createLogIdentity()
-  const genesis = await createLog(host, {
+  const genesis = await createLog(host, { settlement: quickFinality(host),
     creator: owner,
     domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['db'] }],
   })
@@ -251,7 +255,7 @@ export async function sqlLog() {
   const migrate = await a.write('db', 'migrate', { command: 'migrate', arguments: {
     statements: ['CREATE TABLE stock (id TEXT PRIMARY KEY, qty INTEGER NOT NULL, _last_op_id TEXT)'], stampTables: ['stock'],
   } })
-  expect(await migrate.finalized()).toMatchObject({ outcome: 'accepted' })
+  expect(await migrate.finalized()).toMatchObject({ outcome: 'accepted', rejectionCode: null })
   const exec = (app: LogApplicationSession, sql: string, params: unknown[] = []) =>
     app.write('db', 'exec', { command: 'exec', arguments: { statements: [{ sql, params }] } })
   expect(await (await exec(a, "INSERT INTO stock(id, qty) VALUES ('one', 1), ('two', 2)")).finalized()).toMatchObject({ outcome: 'accepted' })

@@ -50,7 +50,8 @@ export function entryFactId(e: Pick<StoredLogEntry, 'publicFact' | 'encryptedEnv
 export function validLogEntry(genesis: DomainLogGenesis, spec: DomainSpec, e: StoredLogEntry): boolean {
   if (e.domain !== spec.domain || e.label !== spec.label) return false
   const body = e.publicFact ?? e.encryptedEnvelope
-  if (!body) return spec.domain !== AUTHORITY_DOMAIN && e.pruned === true
+  // Withdrawn or pruned: the caller checks which (the withdrawn register, a checkpoint)
+  if (!body) return spec.domain !== AUTHORITY_DOMAIN
   if ((e.publicFact !== undefined) !== (spec.label === 'public') || (!!e.publicFact === !!e.encryptedEnvelope) || !targetMatchesLog(body.target, genesis) || body.label !== spec.label || e.authorTime !== (body.authorTime ?? 0) || entryFactId(e) !== e.factId) return false
   return e.publicFact ? verifySignedFact(e.publicFact) : verifyEnvelopeOuter(e.encryptedEnvelope!, () => true).ok
 }

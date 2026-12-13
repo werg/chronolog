@@ -2629,13 +2629,21 @@ export class LogSession {
     const newest = this.#anchors.get(domain)?.newestAtMs() ?? Number.NEGATIVE_INFINITY
     // After every authority fact this device holds too: a write right after its author's admission
     // (or a key rotation) sorts after it, whatever the clocks
-    const t = Math.max(this.#now(), Number.isFinite(newest) ? newest + 1 : 0, this.#lastAuthored + 1, this.#newestAuthorityTime() + 1)
+    const t = Math.max(this.#now(), Number.isFinite(newest) ? newest + 1 : 0, this.#lastAuthored + 1, this.#newestAuthorityTime() + 1, this.#newestHeldTime(domain) + 1)
     this.#lastAuthored = t
     return t
   }
 
   #lastAuthored = 0
   #newestAuthority = { version: -1, t: 0 }
+
+  /** The newest author time among the domain's facts this device holds: its writes sort after what it saw. */
+  #newestHeldTime(domain: string): number {
+    if (domain === AUTHORITY_DOMAIN) return 0
+    let t = 0
+    for (const f of this.#knownFacts.get(domain)?.values() ?? []) if ((f.authorTime ?? 0) > t) t = f.authorTime ?? 0
+    return t
+  }
 
   #newestAuthorityTime(): number {
     const view = this.#authorityView
@@ -3058,6 +3066,7 @@ export class LogSession {
       pseudonymSeeds: this.#pseudonymSeeds,
       get host() { return session.host },
       familyRootIfCopy: (...args) => this.#familyRootIfCopy(...args),
+      logGenesis: () => this.#logGenesis(),
     }
   }
 

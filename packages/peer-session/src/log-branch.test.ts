@@ -5,6 +5,10 @@ import { buildInvocationWasiProcWasm } from '../../materializer/src/wasi-process
 import { LogApplicationSession } from './log-application.js'
 import { connectLogApplication, serveLogApplication } from './log-owner.js'
 import { admitPrincipal, createLog, createLogIdentity, LogService } from './log-session.js'
+import { notaryPolicy } from './log-anchors.js'
+
+/** The service anchors alone with a short window, so writes become final within a test. */
+const quickFinality = (service: { info(): { readonly anchorKeyHex: string } }) => notaryPolicy(service.info().anchorKeyHex, { slackMs: 1_000, intervalMs: 0 })
 
 const COUNTER_MODULE = `
 export default {
@@ -46,7 +50,7 @@ export default {
 async function setupCounter(context: TestContext) {
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const owner = createLogIdentity({ accountId: 'owner' })
-  const genesis = await createLog(host, {
+  const genesis = await createLog(host, { settlement: quickFinality(host),
     creator: owner,
     domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['counter'] }],
   })
@@ -127,7 +131,7 @@ describe('LogApplicationSession.branch', () => {
   it('runs real chronolog:derive on a local branch without leaking attestations onto the parent log', async context => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity({ accountId: 'owner' })
-    const genesis = await createLog(host, {
+    const genesis = await createLog(host, { settlement: quickFinality(host),
       creator: owner,
       domains: [{ domain: 'os', label: 'public', isDefaultDomain: true, topics: ['proc'] }],
     })

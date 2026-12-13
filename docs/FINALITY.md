@@ -64,9 +64,11 @@ author time in clear unless metadata is hardened. With hardened metadata a repli
 decrypting the envelope, and a blind signer doesn't learn it.
 
 **The author's clock.** An author signs `authorTime = max(now, last own authorTime + 1, newest
-anchor time it holds for the domain + 1)`. The anchor term keeps an honest author with a slow clock
-from writing into a window that is already closed. It also makes every fact sort after the facts
-covered by the anchors its author saw.
+anchor time it holds for the domain + 1, newest fact time it holds in the domain or the authority
+domain + 1)`. The anchor term keeps an honest author with a slow clock from writing into a window
+that is already closed. The fact terms make it a Lamport clock: a write sorts after every fact its
+author had seen (a binding, its own admission, a key rotation), whatever the clocks. Facts held for
+future dates don't count, so a fast clock can push others forward by at most `maxFutureSkewMs`.
 
 **One writer's program order is kept.** Because each fact a device authors is dated at least 1 ms
 after its previous one, a batch of offline writes (adds and deletes alike) made in one millisecond

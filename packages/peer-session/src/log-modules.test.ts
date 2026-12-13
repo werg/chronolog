@@ -3,6 +3,7 @@ import { QuickJsSandbox, seedStandardModules } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { createSqliteCasDriver } from 'chronolog-db'
 import { describe, expect, it } from 'vitest'
+import { notaryPolicy } from './log-anchors.js'
 import {
   LogService,
   LogSession,
@@ -237,6 +238,8 @@ describe('topics bound on-log to pinned modules', () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity()
     const genesis = await createLog(host, {
+      // The service anchors alone with a short window: the final read below comes within the test
+      settlement: notaryPolicy(host.info().anchorKeyHex, { slackMs: 300, intervalMs: 0 }),
       creator: owner,
       domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['counter', 'probe'] }],
     })
@@ -267,7 +270,7 @@ describe('topics bound on-log to pinned modules', () => {
     expect(a.session.getEngine('app').getTopicState('probe')).toEqual(expected)
     expect(await a.session.query('app', 'probe', input)).toEqual({ stored: expected, now: expected })
     expect(await a.session.queryAtSnapshot(a.session.captureSnapshot(), 'app', 'probe', input)).toEqual({ stored: expected, now: expected })
-    await a.session.syncWithHost()
+    await expect.poll(async () => { await a.session.syncWithHost(); return a.session.unfinalFacts('app') }, { timeout: 10_000, interval: 100 }).toBe(0)
     expect(await a.session.queryFinal('app', 'probe', input)).toMatchObject({ kind: 'final', value: { stored: expected, now: expected } })
   }, 120_000)
 

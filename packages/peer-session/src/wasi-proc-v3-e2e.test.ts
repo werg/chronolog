@@ -10,6 +10,10 @@ import {
 import { casRef, ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { LogApplicationSession } from './log-application.js'
 import { admitPrincipal, createLog, createLogIdentity, LogService } from './log-session.js'
+import { notaryPolicy } from './log-anchors.js'
+
+/** The service anchors alone with a short window, so writes become final within a test. */
+const quickFinality = (service: { info(): { readonly anchorKeyHex: string } }) => notaryPolicy(service.info().anchorKeyHex, { slackMs: 1_000, intervalMs: 0 })
 
 function uleb(n: number): number[] {
   const out: number[] = []
@@ -130,7 +134,7 @@ describe('wasi-proc-v3 end-to-end on LogApplicationSession', () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const alice = createLogIdentity({ accountId: 'alice' })
     const bob = createLogIdentity({ accountId: 'bob' })
-    const genesis = await createLog(host, {
+    const genesis = await createLog(host, { settlement: quickFinality(host),
       creator: alice,
       domains: [{ domain: 'os', label: 'public', isDefaultDomain: true, topics: ['vfs', 'tool'] }],
     })

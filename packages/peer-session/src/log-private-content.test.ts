@@ -5,6 +5,10 @@ import { LogApplicationSession } from './log-application.js'
 import { computeIntentId, encodeEnvelopeOuterPayload, signFact, verifyEnvelopeOuter, type UnsignedFact } from '@chronolog/kernel'
 import { signMLDSA65Sync } from '@chronolog/protocol/primitives'
 import { LogService, LogSession, createLog, createLogIdentity, decryptFactFromGroup, encryptFactForGroup, generateEpochKey, groupEpoch } from './log-session.js'
+import { notaryPolicy } from './log-anchors.js'
+
+/** The service anchors alone with a short window, so writes become final within a test. */
+const quickFinality = (service: { info(): { readonly anchorKeyHex: string } }) => notaryPolicy(service.info().anchorKeyHex, { slackMs: 1_000, intervalMs: 0 })
 
 /**
  * Content a write brings in on a private page: the sealed fact declares, in clear on its envelope,
@@ -23,7 +27,7 @@ async function privatePage(bind: (setup: LogSession, cas: ContentAddressedStore)
   const owner = createLogIdentity()
   const group = 'a1'.repeat(32)
   const key = generateEpochKey()
-  const genesis = await createLog(host, {
+  const genesis = await createLog(host, { settlement: quickFinality(host),
     creator: owner,
     domains: [{ domain: 'app', label: group, isDefaultDomain: true, topics: ['t'] }],
     initialGroups: [groupEpoch(group, key)],

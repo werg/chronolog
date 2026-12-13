@@ -4,8 +4,19 @@ import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { LogApplicationSession } from './log-application.js'
 import { createLog, createLogIdentity, LogService, LogSession } from './log-session.js'
-import { signJoinAttestation } from './datalog-authority.js'
+import { AUTHORITY_DOMAIN, signJoinAttestation } from './datalog-authority.js'
 import { bytesToHex } from '@chronolog/canonical'
+import { notaryPolicy } from './log-anchors.js'
+
+/** The service anchors alone with a short window, so writes become final within a test. */
+const quickFinality = (service: { info(): { readonly anchorKeyHex: string } }) => notaryPolicy(service.info().anchorKeyHex, { slackMs: 1_000, intervalMs: 0 })
+
+/** Keys go out on the final authority: learn what the others published, wait until it is final, then deliver. */
+async function keysOut(app: LogApplicationSession): Promise<void> {
+  await app.sync()
+  await app.whenFinal(AUTHORITY_DOMAIN)
+  await app.sync()
+}
 
 const NOTES_MOD = `
 export default {
@@ -27,7 +38,7 @@ describe('Milestone 3: narrow key-courier role', () => {
     const agent = createLogIdentity({ accountId: 'agent:helper' })
     const newcomer = createLogIdentity({ accountId: 'bob' })
 
-    const genesis = await createLog(host, {
+    const genesis = await createLog(host, { settlement: quickFinality(host),
       creator: owner,
       trustedIssuers: [issuer.publicKeyHex],
       domains: [{ domain: 'notes', label: 'default', isDefaultDomain: true, topics: ['notes'] }],
@@ -83,7 +94,7 @@ describe('Milestone 3: narrow key-courier role', () => {
       }),
     }
     await agentApp.join({ accountId: 'agent:helper', attestation: agentAttest })
-    await ownerApp.sync() // Owner delivers current epoch key to the agent
+    await keysOut(ownerApp) // Owner delivers current epoch key to the agent once its join is final
     await agentApp.sync()
 
     // Verify capability boundary: agent CAN deliver_keys/write/read, CANNOT admin/bind/admit!
@@ -124,7 +135,7 @@ describe('Milestone 3: narrow key-courier role', () => {
       }),
     }
     await bobApp.join({ accountId: 'bob', attestation: bobAttest })
-    await agentApp.sync() // Courier sees Bob's wrap key and seals Bob's lockbox!
+    await keysOut(agentApp) // Courier sees Bob's wrap key and seals Bob's lockbox once final!
     await bobApp.sync()   // Bob unseals lockbox and decrypts the encrypted topic!
 
     const view = await bobApp.readView()
@@ -134,13 +145,13 @@ describe('Milestone 3: narrow key-courier role', () => {
     await agentApp.close()
     await bobApp.close()
   })
-  it('admits a keyring that is not online with its wrap key: members seal it keys at once, and it later opens them and seals them to a new device with nobody else online', async () => {
+  it('admits a keyring that is not online with its wrap key: members seal it keys once its admission is final, and it later opens them and seals them to a new device with nobody else online', async () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const issuer = createLogIdentity({ accountId: 'issuer' })
     const owner = createLogIdentity({ accountId: 'owner' })
     const keyring = createLogIdentity({ accountId: 'keyring:home' })
     const newcomer = createLogIdentity({ accountId: 'owner' })
-    const genesis = await createLog(host, {
+    const genesis = await createLog(host, { settlement: quickFinality(host),
       creator: owner,
       trustedIssuers: [issuer.publicKeyHex],
       domains: [{ domain: 'notes', label: 'default', isDefaultDomain: true, topics: ['notes'] }],
@@ -153,10 +164,13 @@ describe('Milestone 3: narrow key-courier role', () => {
     expect((await setup.bindTopic({ domain: 'notes', topic: 'notes', module: modRef, imports: { 'app/notes': modRef } })).ok).toBe(true)
     const ownerApp = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
     await ownerApp.sync()
-    await (await ownerApp.write('notes', 'add', { text: 'before the keyring' })).materialized()
-    // The keyring is not online: its admitter states its wrap key, and seals it the keys in the same step
+    await (await ownerApp.write('notes', 'add', { text: 'before the keyring' })).finalized()
+    // The keyring is not online: its admitter states its wrap key, and seals it the keys once that is final
     const wrapKeyHex = bytesToHex(keyring.wrapPublicKey)
     await ownerApp.admitMember({ principalHex: keyring.publicKeyHex, role: 'key-courier', accountId: 'keyring:home', wrapKeyHex })
+    expect(await host.fetchLockbox(genesis.logId, 'default', 1, keyring.publicKeyHex)).toBeNull()
+    await keysOut(ownerApp)
+    expect(await host.fetchLockbox(genesis.logId, 'default', 1, keyring.publicKeyHex)).not.toBeNull()
     // A wrap key the member published itself is never replaced
     const stated = await ownerApp.session.submitAuthority([{ relation: 'member_wrap_key', principalHex: owner.publicKeyHex, wrapKeyHex }])
     expect(stated.ok).toBe(true)
@@ -175,7 +189,7 @@ describe('Milestone 3: narrow key-courier role', () => {
     expect(deviceApp.status.awaitingKeys).toBeTruthy()
     // The keyring opens the log (its secret kept elsewhere, e.g. in Home), reads the keys and seals them to the device
     const keyringApp = await LogApplicationSession.open({ genesis, identity: keyring, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
-    await keyringApp.sync()
+    await keysOut(keyringApp) // once the device's join is final
     await deviceApp.sync()
     const view = await deviceApp.readView()
     expect(view.topic('notes')).toEqual({ items: ['before the keyring'] })

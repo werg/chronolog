@@ -95,6 +95,7 @@ export interface LogSessionBranchesAccess {
   readonly pseudonymSeeds: Map<string, Uint8Array>
   readonly host: LogSession['host']
   familyRootIfCopy(): Promise<{ readonly familyRootLogId?: string }>
+  logGenesis(): Promise<DomainLogGenesis>
 }
 
 /**
@@ -555,8 +556,11 @@ export async function fork(session: LogSessionBranchesAccess, options: SessionFo
 
   let childGenesis: DomainLogGenesis | undefined
   if (session.host && (options.lifetime === 'persistent' || options.lifetime === 'ephemeral')) {
+    const parentSettlement = (await session.logGenesis()).settlement
     childGenesis = await createLog(session.host, {
       creator: session.identity,
+      // The child settles as its parent does (the same signers, window and quorum)
+      ...(parentSettlement !== undefined ? { settlement: parentSettlement } : {}),
       domains: [...session.domainSpecs.values()],
       origin: {
         parentLogId: session.logId,
