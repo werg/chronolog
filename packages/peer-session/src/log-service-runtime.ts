@@ -2408,7 +2408,7 @@ export class LogService {
       this.#appended.add(logId)
       if (anchors.length > 0) {
         const log = await this.#getLog(logId)
-        for (const statement of anchors) await this.#putAnchor(log, statement, false)
+        for (const statement of anchors as readonly AnchorStatement[]) await this.#putAnchor(log, statement, false)
       }
       return genesis
     })

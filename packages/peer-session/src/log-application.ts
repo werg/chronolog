@@ -2595,7 +2595,8 @@ export class LogApplicationSession {
   async #deliverKeysNow(explicitRecipient: string | null = null): Promise<void> {
     if (this.session.authority?.latest() === undefined || (!this.can('admit') && !this.can('deliver_keys'))) return
     await this.#keysToProvisional()
-    const at = this.session.authority!.latest()
+    const at = this.session.authority?.latest()
+    if (at === undefined) return
     // Every (group, epoch, member) this device can key and has not checked yet; the host is asked a
     // few at a time rather than one request after another
     const todo: { group: string; epoch: number; key: Uint8Array; member: LogMember; id: string; hidden: boolean }[] = []
