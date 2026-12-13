@@ -1,17 +1,17 @@
 import { PEER_LIVE_MESSAGE_LIMITS, PEER_MESSAGE_LIMITS } from '@chronolog/records'
 import { awaitOwnedTask } from './lifetime.js'
 
-export type Lane = 'reliable' | 'live'
+export type Lane = 'reliable' | 'live' | 'data'
 type Wire = Record<string, unknown>
 interface Entry { readonly sequence: number; readonly bytes: Uint8Array }
-const bounds = (lane: Lane) => lane === 'reliable'
+const bounds = (lane: Lane) => lane !== 'live'
   ? { frame: PEER_MESSAGE_LIMITS.frameBytes, bytes: PEER_MESSAGE_LIMITS.queueBytes, count: PEER_MESSAGE_LIMITS.queueFrames }
   : { frame: PEER_LIVE_MESSAGE_LIMITS.frameBytes, bytes: PEER_LIVE_MESSAGE_LIMITS.bufferedBytes, count: PEER_LIVE_MESSAGE_LIMITS.queueFrames }
 
 /** Bounded opaque-frame bridge. It never interprets a peer record or owns its keys. */
 export function workerRtcLanes(post: (value: Wire) => void, lifetime: AbortSignal, fail: (error: unknown) => void,
   timeoutMs: number, consume?: (lane: Lane, bytes: Uint8Array) => Promise<boolean>) {
-  const lanes = (['reliable', 'live'] as const).map(lane => {
+  const lanes = (['reliable', 'live', 'data'] as const).map(lane => {
     const limit = bounds(lane), queue: Entry[] = []
     const pending = new Map<number, { bytes: number; resolve: (accepted: boolean) => void; reject: (error: unknown) => void;
       timer: ReturnType<typeof setTimeout> }>()
@@ -91,7 +91,7 @@ export function workerRtcLanes(post: (value: Wire) => void, lifetime: AbortSigna
       if (!Number.isSafeInteger(value.sequence) || Number(value.sequence) < 1) throw new Error('APPLICATION_WORKER_SEQUENCE_INVALID')
       if (value.action === 'ack') {
         const first = pending.entries().next().value
-        if (first === undefined || first[0] !== value.sequence || typeof value.accepted !== 'boolean' || lane === 'reliable' && !value.accepted)
+        if (first === undefined || first[0] !== value.sequence || typeof value.accepted !== 'boolean' || lane !== 'live' && !value.accepted)
           throw new Error('APPLICATION_WORKER_CREDIT_INVALID')
         pending.delete(first[0]); clearTimeout(first[1].timer); outgoingBytes -= first[1].bytes; first[1].resolve(value.accepted)
       } else {
@@ -104,11 +104,12 @@ export function workerRtcLanes(post: (value: Wire) => void, lifetime: AbortSigna
       }
     } }
   })
-  return { reliable: lanes[0]!, live: lanes[1]!, receive(value: Wire) {
-    if (value.lane !== 'reliable' && value.lane !== 'live') throw new Error('APPLICATION_WORKER_LANE_INVALID')
+  return { reliable: lanes[0]!, live: lanes[1]!, data: lanes[2]!, receive(value: Wire) {
+    const index = value.lane === 'reliable' ? 0 : value.lane === 'live' ? 1 : value.lane === 'data' ? 2 : -1
+    if (index < 0) throw new Error('APPLICATION_WORKER_LANE_INVALID')
     if (value.action !== 'frame' && value.action !== 'ack') throw new Error('APPLICATION_WORKER_MESSAGE_INVALID')
     const expected = value.action === 'frame' ? ['action', 'lane', 'sequence', 'bytes'] : ['action', 'lane', 'sequence', 'accepted']
     if (Object.keys(value).some(key => !expected.includes(key))) throw new Error('APPLICATION_WORKER_MESSAGE_INVALID')
-    lanes[value.lane === 'reliable' ? 0 : 1]!.receive(value)
+    lanes[index]!.receive(value)
   } }
 }

@@ -70,6 +70,11 @@ describe('native WebRTC interoperability', () => {
       expect((await liveRead.next()).value).toEqual(new Uint8Array([4, 5, 6]))
       expect(right.live.stats.receivedBytes).toBe(3)
       expect(left.stats.sentBytes).toBe(body.length + 3)
+      // The application's reliable lane is separate from the renegotiation lane
+      const dataRead = right.data.frames()[Symbol.asyncIterator]()
+      await left.data.send(new Uint8Array([1, 2]))
+      expect((await dataRead.next()).value).toEqual(new Uint8Array([1, 2]))
+      expect(left.stats.sentBytes).toBe(body.length + 3)
       await leftRead.return?.()
       expect(left.signal.aborted).toBe(true)
       expect(left.session.signal.aborted).toBe(true)

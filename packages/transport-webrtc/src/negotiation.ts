@@ -1,4 +1,4 @@
-import { frameRtcPeerChannels, WEBRTC_LIMITS } from './channel.js'
+import { frameRtcDataChannel, frameRtcPeerChannels, WEBRTC_LIMITS, type DataChannelConnection } from './channel.js'
 import { guarded } from './types.js'
 import type { PeerDataChannelConnection } from './channel.js'
 import {
@@ -167,6 +167,7 @@ export async function negotiateWebRtc(options: WebRtcOptions & {
     const channels: WebRtcChannels = {
       reliable: connection.createDataChannel('chronolog.reliable', { negotiated: true, id: 0, ordered: true, protocol: PROTOCOL }),
       live: connection.createDataChannel('chronolog.live', { negotiated: true, id: 1, ordered: false, maxRetransmits: 0, protocol: PROTOCOL }),
+      data: connection.createDataChannel('chronolog.data', { negotiated: true, id: 2, ordered: true, protocol: PROTOCOL }),
     }
     const returned: unknown = options.onDataChannels(channels)
     if (typeof returned === 'object' && returned !== null && 'then' in returned) {
@@ -236,26 +237,43 @@ export async function negotiateWebRtc(options: WebRtcOptions & {
   return outcome
 }
 
-export async function openWebRtcConnection(options: WebRtcOptions): Promise<PeerDataChannelConnection & { readonly session: WebRtcSession }> {
+/**
+ * A negotiated connection: the framed `reliable` lane (`send` / `frames`, for in-band
+ * renegotiation), the application's reliable `data` lane and the disposable `live` lane, with one
+ * lifetime: any lane failing closes them all.
+ */
+export interface WebRtcConnection extends PeerDataChannelConnection {
+  readonly session: WebRtcSession
+  readonly data: DataChannelConnection
+}
+
+export async function openWebRtcConnection(options: WebRtcOptions): Promise<WebRtcConnection> {
   const deadline = Date.now() + (options.timeoutMs ?? 30_000)
-  let framed: PeerDataChannelConnection | undefined
-  const session = await negotiateWebRtc({ ...options, onDataChannels(channels) { framed = frameRtcPeerChannels(channels) } })
-  if (framed === undefined) { await session.close(); throw new Error('WEBRTC_CHANNEL_MISSING') }
-  const selected = framed
-  const retire = (): void => { void session.close().catch(() => undefined) }
-  selected.signal.addEventListener('abort', retire, { once: true })
-  if (selected.signal.aborted) retire()
+  let framed: PeerDataChannelConnection | undefined, data: DataChannelConnection | undefined
+  const session = await negotiateWebRtc({ ...options, onDataChannels(channels) {
+    framed = frameRtcPeerChannels(channels)
+    data = frameRtcDataChannel(channels.data)
+  } })
+  if (framed === undefined || data === undefined) { await session.close(); throw new Error('WEBRTC_CHANNEL_MISSING') }
+  const selected = framed, lane = data
+  const signal = AbortSignal.any([selected.signal, lane.signal])
+  const closeAll = async (): Promise<void> => { await Promise.all([session.close(), selected.close(), lane.close()]) }
+  const retire = (): void => { void closeAll().catch(() => undefined) }
+  signal.addEventListener('abort', retire, { once: true })
+  if (signal.aborted) retire()
   const handshake = new AbortController()
   const timer = setTimeout(() => handshake.abort(new Error('WEBRTC_HANDSHAKE_TIMEOUT')), Math.max(1, deadline - Date.now()))
-  try { await interruptible(selected.ready, AbortSignal.any([handshake.signal, session.signal])) }
-  catch (error) { await selected.close(); await session.close(); throw error }
+  const ready = Promise.all([selected.ready, lane.ready]).then(() => undefined)
+  void ready.catch(() => undefined)
+  try { await interruptible(ready, AbortSignal.any([handshake.signal, session.signal])) }
+  catch (error) { await closeAll(); throw error }
   finally { clearTimeout(timer) }
   return {
-    ready: selected.ready, signal: selected.signal, session, live: selected.live,
+    ready, signal, session, live: selected.live, data: lane,
     get stats() { return selected.stats },
     send: (bytes, sendOptions) => selected.send(bytes, sendOptions),
-    frames: signal => selected.frames(signal),
-    async close() { await selected.close(); await session.close() },
+    frames: frameSignal => selected.frames(frameSignal),
+    close: closeAll,
   }
 }
 

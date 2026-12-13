@@ -16,7 +16,7 @@ function requireReliable(channel: RtcDataChannel): void {
 }
 
 /** RTC supplies ordered history and disposable SCTP lanes to the shared framing owner. */
-export function frameRtcPeerChannels(channels: WebRtcChannels,
+export function frameRtcPeerChannels(channels: Pick<WebRtcChannels, 'reliable' | 'live'>,
   options: Parameters<typeof frameMessageChannel>[1] = {}): PeerDataChannelConnection {
   requireReliable(channels.reliable); requireRtcLiveChannel(channels.live)
   return framePeerMessageChannels(channels, options)

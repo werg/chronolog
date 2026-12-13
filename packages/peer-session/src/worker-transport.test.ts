@@ -39,14 +39,15 @@ function stream(signal: AbortSignal) {
   } }
 }
 function rtc() {
-  const lifetime = new AbortController(), reliable = stream(lifetime.signal), live = stream(lifetime.signal)
+  const lifetime = new AbortController(), reliable = stream(lifetime.signal), live = stream(lifetime.signal), data = stream(lifetime.signal)
   const close = vi.fn(async () => { lifetime.abort(new Error('RTC closed')) })
   const result = { signal: lifetime.signal, ready: Promise.resolve(), close,
     send: vi.fn(async () => {}), frames: () => reliable.frames(),
     live: { signal: lifetime.signal, close, trySend: vi.fn(async () => true), frames: () => live.frames() },
+    data: { signal: lifetime.signal, close, send: vi.fn(async () => {}), frames: () => data.frames() },
     session: { signal: lifetime.signal, close, getRoute: vi.fn(async () => ({ route: 'direct', localCandidateType: 'host', remoteCandidateType: 'host' })) },
   } as unknown as Awaited<ReturnType<typeof openWebRtcConnection>>
-  return { result, close, reliable, live }
+  return { result, close, reliable, live, data }
 }
 function signaling(remote: PeerDescription = { type: 'answer', sdp: 'remote SDP' }) {
   return { messages: { async *[Symbol.asyncIterator]() { yield remote } }, send: vi.fn(async () => {}), close: vi.fn(async () => {}) }
@@ -101,6 +102,16 @@ describe('portable Worker RTC endpoint', () => {
     expect(pair.worker.sent.some(value => value.action === 'ack' && value.lane === 'reliable')).toBe(false)
     const next = reader.next(); void next.catch(() => undefined)
     await vi.waitFor(() => expect(pair.worker.sent.some(value => value.action === 'ack' && value.lane === 'reliable')).toBe(true))
+    // The reliable data lane (the peer fabric's facts) is relayed separately, both ways
+    await opened.data.send(new Uint8Array([6]))
+    // eslint-disable-next-line @typescript-eslint/unbound-method -- Raw boundary test spy.
+    expect(connection.result.data.send).toHaveBeenCalledWith(new Uint8Array([6]), { signal: expect.any(AbortSignal) })
+    // eslint-disable-next-line @typescript-eslint/unbound-method -- Raw boundary test spy.
+    expect(vi.mocked(connection.result.send).mock.calls.some(call => call[0]?.[0] === 6)).toBe(false)
+    const dataReader = opened.data.frames()[Symbol.asyncIterator](), dataIncoming = dataReader.next()
+    connection.data.push(new Uint8Array([5, 4]))
+    expect(await dataIncoming).toEqual({ done: false, value: new Uint8Array([5, 4]) })
+    void dataReader.next().catch(() => undefined)
     expect(await opened.getRoute()).toEqual({ route: 'direct', localCandidateType: 'host', remoteCandidateType: 'host' })
     await opened.close(); await expect(next).rejects.toThrow('APPLICATION_RTC_CLOSED')
     await vi.waitFor(() => expect(connection.close).toHaveBeenCalledOnce())

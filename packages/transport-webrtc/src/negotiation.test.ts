@@ -17,19 +17,20 @@ class Channel extends EventTarget implements RtcDataChannel {
 class Peer extends EventTarget implements RtcPeerConnection {
   readonly channel = new Channel()
   readonly liveChannel = new Channel('chronolog.live', false, 0)
+  readonly dataChannel = new Channel('chronolog.data')
   readonly created: Array<{ label: string; options: Parameters<RtcPeerConnection['createDataChannel']>[1] }> = []
   localDescription: { type: string; sdp: string } | null = null
   iceGatheringState = 'complete'
   connectionState = 'connected'
   closed = false
   createDataChannel(label: string, options: Parameters<RtcPeerConnection['createDataChannel']>[1]): RtcDataChannel {
-    this.created.push({ label, options }); return options.id === 0 ? this.channel : this.liveChannel
+    this.created.push({ label, options }); return options.id === 0 ? this.channel : options.id === 1 ? this.liveChannel : this.dataChannel
   }
   createOffer(): Promise<RTCSessionDescriptionInit> { return Promise.resolve({ type: 'offer', sdp: 'fixture-offer' }) }
   createAnswer(): Promise<RTCSessionDescriptionInit> { return Promise.resolve({ type: 'answer', sdp: 'fixture-answer' }) }
   setLocalDescription(value: RTCSessionDescriptionInit): Promise<void> { this.localDescription = { type: value.type, sdp: value.sdp! }; return Promise.resolve() }
   setRemoteDescription(): Promise<void> { return Promise.resolve() }
-  close(): void { this.closed = true; this.channel.close(); this.liveChannel.close() }
+  close(): void { this.closed = true; this.channel.close(); this.liveChannel.close(); this.dataChannel.close() }
 }
 function fixture() {
   const peer = new Peer()
@@ -42,12 +43,12 @@ function fixture() {
 afterEach(() => { vi.useRealTimers() })
 
 describe('WebRTC session lifecycle', () => {
-  it('hands off both independently configured lanes together before SDP negotiation', async () => {
+  it('hands off all three independently configured lanes together before SDP negotiation', async () => {
     const value = fixture()
     let handed = false
     const session = await negotiateWebRtc({ ...value.options, onDataChannels(channels) {
       expect(value.peer.localDescription).toBeNull()
-      expect(channels).toEqual({ reliable: value.peer.channel, live: value.peer.liveChannel })
+      expect(channels).toEqual({ reliable: value.peer.channel, live: value.peer.liveChannel, data: value.peer.dataChannel })
       handed = true
     } })
     try {
@@ -55,6 +56,7 @@ describe('WebRTC session lifecycle', () => {
       expect(value.peer.created).toEqual([
         { label: 'chronolog.reliable', options: { negotiated: true, id: 0, ordered: true, protocol: 'chronolog.peer.v2' } },
         { label: 'chronolog.live', options: { negotiated: true, id: 1, ordered: false, maxRetransmits: 0, protocol: 'chronolog.peer.v2' } },
+        { label: 'chronolog.data', options: { negotiated: true, id: 2, ordered: true, protocol: 'chronolog.peer.v2' } },
       ])
     } finally { await session.close() }
   })

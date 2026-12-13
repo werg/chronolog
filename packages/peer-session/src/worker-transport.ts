@@ -4,7 +4,7 @@ import {
   type PeerMediaController, type PeerSignalingMessage, type PeerStreamsController,
   type RtcPeerConnection, type RtcSignalMessage, type WebRtcOptions, type WebRtcRoute,
 } from '@chronolog/transport-webrtc'
-import type { FramedPeerConnection, PeerLiveLane } from '@chronolog/records'
+import type { FramedPeerConnection, PeerFrameLane, PeerLiveLane } from '@chronolog/records'
 import { isSigningPublicKeyHex } from '@chronolog/protocol'
 import { awaitOwnedTask } from './lifetime.js'
 import { workerRtcLanes, type Lane } from './worker-transport-lanes.js'
@@ -24,6 +24,8 @@ export interface ApplicationWorkerEndpoint {
 export interface WorkerWebRtcConnection extends FramedPeerConnection {
   /** The connection's unordered live lane, relayed from the page. */
   readonly live: PeerLiveLane
+  /** The connection's reliable application lane (`chronolog.data`), relayed from the page. */
+  readonly data: PeerFrameLane
   getRoute(): Promise<WebRtcRoute>
   attachInBandSignaling(options: InBandSignalingOptions & { readonly peerId: string }): InBandSignalingHandle
 }
@@ -137,6 +139,7 @@ export function serveWorkerWebRtcConnections(endpoint: ApplicationWorkerEndpoint
       async (lane, bytes) => {
         if (rtc === undefined) throw new Error('APPLICATION_WORKER_NOT_READY')
         if (lane === 'live') return rtc.live.trySend(bytes, { signal: lifetime.signal })
+        if (lane === 'data') { await rtc.data.send(bytes, { signal: lifetime.signal }); return true }
         await rtc.send(bytes, { signal: lifetime.signal }); return true
       })
     const request = (input: Wire) => {
@@ -229,7 +232,7 @@ export function serveWorkerWebRtcConnections(endpoint: ApplicationWorkerEndpoint
         if (candidate.signal.aborted || candidate.session.signal.aborted) { await end(candidate.signal.reason ?? candidate.session.signal.reason); return }
         post(id, { action: 'ready' })
         const forward = async (lane: Lane) => {
-          const source = lane === 'reliable' ? candidate : candidate.live
+          const source = lane === 'reliable' ? candidate : lane === 'data' ? candidate.data : candidate.live
           for await (const bytes of source.frames(lifetime.signal)) {
             lifetime.signal.throwIfAborted()
             await lanes[lane].send(bytes, lifetime.signal)
@@ -238,6 +241,7 @@ export function serveWorkerWebRtcConnections(endpoint: ApplicationWorkerEndpoint
         }
         void forward('reliable').catch(error => { void end(error) })
         void forward('live').catch(error => { void end(error) })
+        void forward('data').catch(error => { void end(error) })
       } catch (error) { await end(error) }
     })().catch(() => undefined)
   }
@@ -390,6 +394,11 @@ export async function openWorkerWebRtcConnection(endpoint: ApplicationWorkerEndp
         signal: lifetime.signal,
         trySend: (bytes, sendOptions) => lanes.live.send(bytes, sendOptions?.signal),
         frames: signal => lanes.live.frames(signal),
+        close: () => close(),
+      },
+      data: {
+        send: async (bytes, sendOptions) => { await lanes.data.send(bytes, sendOptions?.signal) },
+        frames: signal => lanes.data.frames(signal),
         close: () => close(),
       },
       attachInBandSignaling(binding) {

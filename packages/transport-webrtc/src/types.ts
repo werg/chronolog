@@ -84,9 +84,14 @@ export interface WebRtcOptions {
   readonly trickle?: boolean
 }
 
-/** Two independent SCTP streams belonging to one authenticated peer session. */
+/**
+ * Three independent SCTP streams belonging to one authenticated peer session: `reliable` carries
+ * in-band renegotiation only, `data` is the application's reliable ordered lane, and `live` is
+ * unordered and disposable.
+ */
 export interface WebRtcChannels {
   readonly reliable: RtcDataChannel
+  readonly data: RtcDataChannel
   readonly live: RtcDataChannel
 }
 

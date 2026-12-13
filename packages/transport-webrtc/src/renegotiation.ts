@@ -235,7 +235,7 @@ export interface PeerMediaAndStreamsRuntime {
 /**
  * Manages W3C Perfect Negotiation, ICE restart, RTP tracks, and dynamic `app:*`
  * DataChannels on an authenticated Chronolog WebRTC connection without disrupting
- * the pre-negotiated `chronolog.reliable` (id:0) and `chronolog.live` (id:1) lanes.
+ * the pre-negotiated `chronolog.reliable` (id:0), `chronolog.live` (id:1) and `chronolog.data` (id:2) lanes.
  */
 export function createPeerMediaAndStreams(
   connection: RtcPeerConnection,
