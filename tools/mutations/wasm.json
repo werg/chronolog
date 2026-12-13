@@ -136,7 +136,7 @@
     "test": "answers a derivation that verifies a proof in-process with the same verdict on every replica"
   },
   {
-    "id": "peer-derive-options-drop-process-proofs",
+    "id": "wasm-peer-derive-options-drop-process-proofs",
     "source": "packages/peer-session/src/log-derive-options.ts",
     "find": "    ...(proofs === undefined ? {} : { processProofs: proofs }),",
     "replace": "",
@@ -144,7 +144,7 @@
     "test": "carry the process-proof verifier and trusted jet images as copies the caller cannot change"
   },
   {
-    "id": "peer-session-process-proofs-not-passed",
+    "id": "wasm-peer-session-process-proofs-not-passed",
     "source": "packages/peer-session/src/log-session.ts",
     "find": "          ...(derive?.processProofs === undefined ? {} : { processProofs: derive.processProofs }),\n",
     "replace": "",

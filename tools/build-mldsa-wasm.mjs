@@ -44,7 +44,8 @@ function embedded(bytes) {
     `/** SHA-256 of mldsa65.wasm, the module below. */\n` +
     `export const MLDSA65_WASM_SHA256 = '${sha256(bytes)}'\n` +
     `/** mldsa65.wasm (${bytes.length} bytes), base64. */\n` +
-    `export const MLDSA65_WASM_BASE64 =\n${lines.map(l => `  '${l}'`).join(' +\n')}\n`
+    // An array join, not a + chain: a chain of ~1,000 operands nests the AST so deep that ESLint's parser overflows its stack.
+    `export const MLDSA65_WASM_BASE64 = [\n${lines.map(l => `  '${l}',`).join('\n')}\n].join('')\n`
 }
 
 if (process.argv.includes('--check')) {
