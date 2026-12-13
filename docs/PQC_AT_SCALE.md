@@ -248,14 +248,20 @@ expanded per call (noble 4.4 ms), public key from a seed 1.7 ms, memo hit 30 µs
   statements are well formed. The authority view folds the facts it took as verified without
   re-checking them on every refold. Threat model: whoever can write the store can already replace
   its keys, cursors and facts, so a signature check there protects nothing this check does not.
+- **The service checks an authority fact once.** `submitAuthorityFact` (and `restoreRecords`)
+  verify a fact when it arrives; the folds over the stored authority facts (after each new fact,
+  for `#registersBefore` and checkpoint claims) take them bound to their storage ids, under the same
+  rule. Admitting the eighth member made 14 fact checks before, 1 now; the folds made one check
+  per held fact on every authority fact, quadratic in the authority history.
 - **Presence flooding** (coalesced link-change republishing, skipping neighbours a frame already
   reached, not forwarding older presence) is track R's (1bcd451a), not this branch's.
 - **Memo by object id** (2.3) was not needed: the seen set, the held facts and the anchor books
   are the id checks; the digest memo stays for reducers and cross-path repeats.
 - Mutations: 7 new in `tools/mutations/peers.json` (forged frame remembered, replay checked, copy
   with other signature bytes known, chain created before the check, peer statements trusted as
-  stored, stored fact not bound to its key, store signatures checked again); peers 14/14 and
-  finality 7/7 killed.
+  stored, stored fact not bound to its key, store signatures checked again) and 3 for the service's authority folds;
+  on Chronolog main 33017f98 with track R's mutations, peers 28/28, finality 11/11 and signatures
+  5/5 killed.
 
 ### Census after items 1 and 2
 
