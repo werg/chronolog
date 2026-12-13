@@ -1,6 +1,6 @@
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import { seedStandardModules } from '@chronolog/materializer'
-import { LogApplicationSession } from '@chronolog/peer-session'
+import { LogApplicationSession, notaryPolicy } from '@chronolog/peer-session'
 import { createLog, createLogIdentity, LogService } from '@chronolog/peer-session/log-service'
 import { MemoryBytesStore, casRef } from '@chronolog/records'
 import fc from 'fast-check'
@@ -9,7 +9,8 @@ import { expect, it } from 'vitest'
 it('public VFS writes agree with a segment-based ACL oracle for members and guests', async context => {
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const owner = createLogIdentity()
-  const genesis = await createLog(host, { creator: owner, domains: [
+  // The service signs the anchors: writes are final a second after their author time
+  const genesis = await createLog(host, { settlement: notaryPolicy(host.identity.publicKeyHex, { slackMs: 1_000, intervalMs: 0 }), creator: owner, domains: [
     { domain: 'fs', label: 'public', isDefaultDomain: true, topics: ['vfs', 'accounts', 'flags'] },
   ] })
   const open = async (identity: typeof owner) => {
@@ -52,4 +53,5 @@ it('public VFS writes agree with a segment-based ACL oracle for members and gues
       if (refusal === null) expect(await app.query('vfs', { query: 'readRange', arguments: { path, encoding: 'utf8' } })).toMatchObject({ text })
     },
   ), { seed: 78255183, numRuns: 32 })
-}, 30_000)
+  // Each of the 32 writes waits about a second for its window to close
+}, 120_000)

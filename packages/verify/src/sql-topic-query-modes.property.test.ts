@@ -129,7 +129,8 @@ describe('SQL chronolog_* functions answer a read as they answer a write', () =>
     await other.bootFromHost()
     await other.syncWithHost()
     const actors = [owner.publicKeyHex, writer.publicKeyHex, createLogIdentity().publicKeyHex]
-    let at = 1_000
+    // Dated after the bindings (authored order): explicit times past the setup's clock
+    let at = Date.now() + 1
 
     await fc.assert(fc.asyncProperty(jsonArb, fc.nat(2), fc.constantFrom('none', 'owner', 'writer'), fc.boolean(), async (q, who, tick, twoParts) => {
       if (tick === 'owner') await session.authorCommand({ domain: 'app', topic: 'counter', command: 'tick', input: null, authorTimeMs: at++ })

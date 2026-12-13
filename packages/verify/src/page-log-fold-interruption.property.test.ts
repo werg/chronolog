@@ -8,6 +8,7 @@ import {
   LogApplicationSession,
   LogService,
   LogSession,
+  notaryPolicy,
   type LogServiceApi,
 } from '@chronolog/peer-session'
 
@@ -98,6 +99,8 @@ describe('page-log fold: host faults on one replica never decide a fact', () => 
         const owner = createLogIdentity()
         const genesis = await createLog(host, {
           creator: owner,
+          // The service signs the anchors: writes are final a second after their author time
+          settlement: notaryPolicy(host.identity.publicKeyHex, { slackMs: 1_000, intervalMs: 0 }),
           domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['doc'] }],
         })
         const setupCas = new ContentAddressedStore({ store: new MemoryBytesStore() })

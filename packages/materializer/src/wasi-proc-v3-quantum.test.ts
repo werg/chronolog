@@ -1,6 +1,6 @@
 import binaryen from 'binaryen'
 import { expect, it } from 'vitest'
-import { createLog, createLogIdentity, LogApplicationSession, LogService } from '@chronolog/peer-session'
+import { createLog, createLogIdentity, LogApplicationSession, LogService, notaryPolicy } from '@chronolog/peer-session'
 import type { JsonValue, TopicUpdate } from '@chronolog/protocol'
 import { utf8 } from '@chronolog/canonical'
 import { createEmptyProllyTreeSync, mutateProllyTreeSync } from '@chronolog/prolly'
@@ -171,7 +171,8 @@ for (const initial of ['initialized', 'empty']) {
   it(`commits a suspended save on an ${initial} drive and reopens the externally edited file`, async context => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const identity = createLogIdentity({ accountId: 'editor' })
-    const genesis = await createLog(host, {
+    // The service signs the anchors: writes are final a second after their author time
+    const genesis = await createLog(host, { settlement: notaryPolicy(host.identity.publicKeyHex, { slackMs: 1_000, intervalMs: 0 }),
       creator: identity, domains: [{ domain: 'os', label: 'public', isDefaultDomain: true, topics: ['procs', 'vfs'] }],
     })
     const app = await LogApplicationSession.open({

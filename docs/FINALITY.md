@@ -481,9 +481,8 @@ Chronolog OS and Tendriller migrate as follows.
   named mutations cover coverage counted after the deadline, refusal with fewer than `v` vetoes, a
   final cut past an undecided fact, and a cut sealed by fewer than `v` signers. The model checks one
   replica against the signers' global chains (2 facts would exceed the checker's state bound, so the
-  registered bound uses 1 fact, 3 signers, quorum 2). `PeerFactDelivery.tla` still models the notary
-  and watermark and is to be rewritten so peers carry facts and statements and finality comes from
-  the statements a member holds (not done yet).
+  registered bound uses 1 fact, 3 signers, quorum 2). `PeerFactDelivery.tla` has no notary or watermark:
+  peers carry facts and statements, and a member's final cut comes from the statements it holds.
 - **Tests.** `log-finality.test.ts`: logs with no `LogService`, members linked by the peer fact
   protocol in memory: writes, convergence after a partition, provisional to accepted to final, `late`
   refusal on every replica, admission over peers, key rotation on a private log, one writer's offline

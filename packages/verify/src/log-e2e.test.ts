@@ -19,6 +19,8 @@ import {
   removeMemberAndRotateGroup,
   rotateGroupEpoch,
   publishCheckpointClaim,
+  publishExportedView,
+  notaryPolicy,
   ProgramRejectedError,
   reconcilePeerSessions,
 } from '@chronolog/peer-session'
@@ -56,7 +58,7 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
   beforeEach(() => clock.set(0))
 
   // =========================================================================
-  // 1. Notary boot (brand-new device self-admission vs. returning principal)
+  // 1. Public boot (brand-new device self-admission vs. returning principal)
   // =========================================================================
   it('1. A new device self-admits after public boot; a returning principal verifies authority and gets checkpoint and private deltas', async () => {
     const host = new LogService({ now: clock.now })
@@ -137,7 +139,7 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
     clock.set(1_700_000_001_000)
     await ownerSession.syncWithHost()
     const pubCpRoot = await host.cas.put(utf8('public-cp-h1'), [], 'public')
-    const publicCheckpoint = await publishCheckpointClaim(host, genesis.logId, { domain: 'public', throughMs: clock.ms, authorityThroughMs: clock.ms, stateRoot: pubCpRoot, signer: owner })
+    const publicCheckpoint = await publishCheckpointClaim(host, genesis.logId, { domain: 'public', throughMs: clock.ms, stateRoot: pubCpRoot, signer: owner })
 
     await ownerSession.authorCommand({ domain: 'public', topic: 'feed', command: 'add', input: { text: 'pub-2-delta' }, authorTimeMs: 1_700_000_002_000 })
     await ownerSession.authorCommand({ domain: 'private', topic: 'notes', command: 'add', input: { text: 'priv-secret' }, authorTimeMs: 1_700_000_002_500 })
@@ -162,7 +164,7 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
     expect(boot1.response.principalHex).toBeNull()
     expect(boot1.response.genesis.logId).toBe(genesis.logId)
     expect(boot1.response.bestCheckpoints['public']?.stateRoot).toBe(pubCpRoot)
-    // Only public domain exposed before admission; zero private domain receipts or lockboxes leaked!
+    // Only public domain exposed before admission; zero private domain entries or lockboxes leaked!
     expect(boot1.response.deltaEntries['public']).toBeDefined()
     expect(boot1.response.deltaEntries['private']).toBeUndefined()
     expect(boot1.response.lockboxes).toHaveLength(0)
@@ -212,7 +214,10 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
       lockboxes: [bobBox],
     })
     expect(admitted.ok).toBe(true)
-    expect(bobSession.authority!.can(newDevice.publicKeyHex, 'write', genesis.logId, clock.ms)).toBe(true)
+    // The two refused joins used author times 3_000 and 3_001 (one device's facts never share a
+    // time), so this join is authored at 3_002: the device can write from then on, not before.
+    expect(bobSession.authority!.can(newDevice.publicKeyHex, 'write', genesis.logId, clock.ms + 1)).toBe(false)
+    expect(bobSession.authority!.can(newDevice.publicKeyHex, 'write', genesis.logId, clock.ms + 2)).toBe(true)
     expect(admitted.unwrappedLockboxCount).toBe(1)
 
     // --- Returning authenticated principal: boot exposes private domains, checkpoint & deltas ---
@@ -247,9 +252,9 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
   })
 
   // =========================================================================
-  // 2. Multi-peer convergence over receipt-based catch-up + intrinsic Negentropy
+  // 2. Multi-peer convergence over cursor-based catch-up + intrinsic Negentropy
   // =========================================================================
-  it('2. Multi-peer convergence over receipt-based catch-up + content-intrinsic Negentropy after network partition', async () => {
+  it('2. Multi-peer convergence over cursor-based catch-up + content-intrinsic Negentropy after network partition', async () => {
     const host = new LogService({ now: clock.now })
     const alice = createLogIdentity({ accountId: 'acct:alice' })
     const bob = createLogIdentity({ accountId: 'acct:bob' })
@@ -296,7 +301,7 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
     clock.set(2500)
     await peerA.syncWithHost()
 
-    // Bob and Carol author concurrent interleaved offline facts (never touching receipt times!)
+    // Bob and Carol author concurrent interleaved offline facts (ordered by their own author times)
     for (let i = 0; i < 6; i++) {
       await peerB.authorCommand({ domain: 'app', topic: 'notes', command: 'add', input: { text: `b-${i}` }, authorTimeMs: 2000 + i * 200 })
       await peerC.authorCommand({ domain: 'app', topic: 'notes', command: 'add', input: { text: `c-${i}` }, authorTimeMs: 2100 + i * 200 })
@@ -604,7 +609,7 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
     await spammerS.syncWithHost()
 
     const pilotBad1 = await pilotS.pollAndVerifyNotices({ domain: 'chat' })
-    clock.ms++ // Confirmation must follow the report in receipt order.
+    clock.ms++ // Confirmation must follow the report in authored order.
     const captainBad1 = await captainS.pollAndVerifyNotices({ domain: 'chat', confirmExisting: true })
     expect(pilotBad1.flaggedBadNotices).toHaveLength(1)
     expect(captainBad1.flaggedBadNotices).toHaveLength(1)
@@ -671,7 +676,8 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
   // 5. Cross-log export/import push delivery with exact committed dependency cuts
   // =========================================================================
   it('5. Cross-log export/import push delivery: later source revocation denies future commands WITHOUT rewriting earlier settled prefix', async () => {
-    const host = new LogService({ now: clock.now })
+    // The service signs the project's anchors: it finalizes the commands once their window closes
+    const host = new LogService({ now: clock.now, autoAnchor: false })
     const orgAdmin = createLogIdentity({ accountId: 'acct:org-admin' })
     const alice = createLogIdentity({ accountId: 'acct:alice' })
     const guardedNotesProg = createNotesProgram({ requireCanWrite: true })
@@ -685,6 +691,7 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
     // Target log: ProjectLog whose write authority depends on imported `team` view at exact committed cut
     const projectGenesis = await createLog(host, {
       creator: orgAdmin,
+      settlement: notaryPolicy(host.identity.publicKeyHex, { slackMs: 100, intervalMs: 0 }),
       domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['notes'] }],
     })
     await admitPrincipal(host, projectGenesis.logId, { admitter: orgAdmin, principalHex: alice.publicKeyHex, role: 'writer' })
@@ -699,7 +706,7 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
       initialBindings: [{ domain: 'app', topic: 'notes', programHash: guardedNotesProg.hash, initialState: [] }],
     })
 
-    // Authority predicate checks the foreign import cut at the command receipt time!
+    // Authority predicate checks the foreign import cut at the command author time
     projectSession.setAuthorityChecker((principalHex, _action, _resource, foreignImports) => {
       return projectSession.isForeignKeyIncludedAtCut('team', foreignImports, utf8(principalHex))
     })
@@ -711,22 +718,19 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
       sourceDomain: 'directory',
       viewName: 'members',
       localAlias: 'team',
-      trustedClaimers: new Set([host.identity.publicKeyHex]),
+      trustedClaimers: new Set([orgAdmin.publicKeyHex]),
     })
 
     // Cut #1: TeamHome includes Alice -> push wakes ProjectLog -> verified inclusion proof activated!
     clock.set(1000)
-    const exportCut1 = await host.publishExportedView(
-      teamHomeGenesis.logId,
-      signed(orgAdmin, 'publish_export', teamHomeGenesis.logId, {
-        domain: 'directory',
-        viewName: 'members',
-        entries: [
-          [alice.publicKeyHex, utf8('role:member')],
-          [orgAdmin.publicKeyHex, utf8('role:admin')],
-        ] as const,
-      }),
-    )
+    const exportCut1 = await publishExportedView(host, teamHomeGenesis.logId, orgAdmin, {
+      domain: 'directory',
+      viewName: 'members',
+      entries: [
+        [alice.publicKeyHex, utf8('role:member')],
+        [orgAdmin.publicKeyHex, utf8('role:admin')],
+      ] as const,
+    })
     // The project's owner declares the import; members then relay newer cuts of it
     await activateForeignImport(host, projectGenesis.logId, {
       activator: orgAdmin,
@@ -750,14 +754,11 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
 
     // Cut #2: TeamHome REVOKES Alice (only orgAdmin remains) -> push wakes ProjectLog -> absence proof activated!
     clock.set(2000)
-    const exportCut2 = await host.publishExportedView(
-      teamHomeGenesis.logId,
-      signed(orgAdmin, 'publish_export', teamHomeGenesis.logId, {
-        domain: 'directory',
-        viewName: 'members',
-        entries: [[orgAdmin.publicKeyHex, utf8('role:admin')]] as const,
-      }),
-    )
+    const exportCut2 = await publishExportedView(host, teamHomeGenesis.logId, orgAdmin, {
+      domain: 'directory',
+      viewName: 'members',
+      entries: [[orgAdmin.publicKeyHex, utf8('role:admin')]] as const,
+    })
     const act2 = await projectSession.processForeignExportPush('team', utf8(alice.publicKeyHex))
     expect(act2.sourceCutTimeMs).toBe(exportCut2.cutTimeMs)
     expect(act2.keyIncluded).toBe(false)
@@ -766,8 +767,13 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
     await projectSession.authorCommand({ domain: 'app', topic: 'notes', command: 'add', input: { text: 'unauthorized-prod-push' }, authorTimeMs: 2100 })
     clock.set(2100)
     await projectSession.syncWithHost()
+    // Past both commands' windows the service closes them; the session folds them as final
+    clock.set(2300)
+    await host.anchor(projectGenesis.logId)
+    await projectSession.syncWithHost()
+    expect(projectSession.finality('app').finalThroughMs).toBeGreaterThanOrEqual(2100)
 
-    // Replay the ENTIRE settled history strictly against the authority imports at each receipt time!
+    // Replay the ENTIRE settled history strictly against the authority imports at each author time
     const replayAll = await projectSession.replaySettledPrefix('app')
     expect(replayAll.outcomes).toHaveLength(2)
     expect(replayAll.outcomes[0]?.status).toBe('accepted') // cmd1 at team@1 STILL accepted!
@@ -814,7 +820,7 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
 
     const sharedLeaf = await host.cas.put(utf8('shared-repo-tree-blob'), [], 'public')
     const sharedCpRoot = await host.cas.put(utf8('shared-checkpoint-manifest'), [sharedLeaf], 'public')
-    await publishCheckpointClaim(host, parentGenesis.logId, { domain: 'repo', throughMs: clock.ms, authorityThroughMs: clock.ms, stateRoot: sharedCpRoot, signer: alice })
+    await publishCheckpointClaim(host, parentGenesis.logId, { domain: 'repo', throughMs: clock.ms, stateRoot: sharedCpRoot, signer: alice })
 
     // Also store a parent-only CAS blob that only the parent retains
     const parentOnlyBlob = await host.cas.put(utf8('parent-only-ephemeral-artifact'), [], 'public')
@@ -944,6 +950,8 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
       initialBindings: [{ domain: 'app', topic: 'quotas', programHash: quotaProg.hash, initialState: { buckets: {}, usage: {} } }],
     })
 
+    // Commands fold in authored order, so the burst is dated 1 ms apart: equal author times would
+    // break by fact id, not by the order they were written in
     // t = 1,000 ms (bucket 0): Burst 1 & 2 succeed (capacity = 2 consumed down to 0)
     const c1 = await session.authorCommand({ domain: 'app', topic: 'quotas', command: 'consume', input: { cost: 1 }, authorTimeMs: 1_000 })
     clock.set(1_000)
@@ -951,15 +959,15 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
     expect(s1.pushedCount).toBe(1)
     expect(session.getEngine('app').getOutcome(c1.factId, 0)?.status).toBe('accepted')
 
-    const c2 = await session.authorCommand({ domain: 'app', topic: 'quotas', command: 'consume', input: { cost: 1 }, authorTimeMs: 1_000 })
+    const c2 = await session.authorCommand({ domain: 'app', topic: 'quotas', command: 'consume', input: { cost: 1 }, authorTimeMs: 1_001 })
     clock.set(1_001)
     const s2 = await session.syncWithHost()
     expect(s2.pushedCount).toBe(1)
     expect(session.getEngine('app').getOutcome(c2.factId, 0)?.status).toBe('accepted')
 
-    // t = 1,000 ms (still bucket 0): Burst 3 passes Datalog ingress (3 <= 5)
+    // t = 1,002 ms (still bucket 0): Burst 3 passes Datalog ingress (3 <= 5)
     // but is REJECTED by chronolog/quotas continuous token bucket!
-    const c3 = await session.authorCommand({ domain: 'app', topic: 'quotas', command: 'consume', input: { cost: 1 }, authorTimeMs: 1_000 })
+    const c3 = await session.authorCommand({ domain: 'app', topic: 'quotas', command: 'consume', input: { cost: 1 }, authorTimeMs: 1_002 })
     clock.set(1_002)
     const s3 = await session.syncWithHost()
     expect(s3.pushedCount).toBe(1) // Ingress accepted it (coarse tumbling limit = 5)
@@ -967,24 +975,24 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
     expect(o3?.status).toBe('rejected')
     expect(o3?.reason).toContain('quota:rate_limited')
 
-    // t = 2,000 ms (1 sec later, STILL inside the same 60s tumbling bucket 0!):
+    // t = 2,100 ms (1.1 s later, STILL inside the same 60s tumbling bucket 0!):
     // Continuous refill replenished 1.0 token -> cost:1 ACCEPTED!
-    const c4 = await session.authorCommand({ domain: 'app', topic: 'quotas', command: 'consume', input: { cost: 1 }, authorTimeMs: 2_000 })
-    clock.set(2_000)
+    const c4 = await session.authorCommand({ domain: 'app', topic: 'quotas', command: 'consume', input: { cost: 1 }, authorTimeMs: 2_100 })
+    clock.set(2_100)
     const s4 = await session.syncWithHost()
     expect(s4.pushedCount).toBe(1)
     expect(session.getEngine('app').getOutcome(c4.factId, 0)?.status).toBe('accepted')
 
-    // t = 2,000 ms: Variable cost = 2 exceeds 0 remaining tokens -> ingress #5 passes, fold rejects!
-    const c5 = await session.authorCommand({ domain: 'app', topic: 'quotas', command: 'consume', input: { cost: 2 }, authorTimeMs: 2_000 })
-    clock.set(2_001)
+    // t = 2,101 ms: Variable cost = 2 exceeds 0 remaining tokens -> ingress #5 passes, fold rejects!
+    const c5 = await session.authorCommand({ domain: 'app', topic: 'quotas', command: 'consume', input: { cost: 2 }, authorTimeMs: 2_101 })
+    clock.set(2_101)
     const s5 = await session.syncWithHost()
     expect(s5.pushedCount).toBe(1)
     expect(session.getEngine('app').getOutcome(c5.factId, 0)?.status).toBe('rejected')
 
-    // t = 2,000 ms: 6th fact in tumbling bucket 0 is REJECTED AT INGRESS by Datalog tumbling window!
-    await session.authorCommand({ domain: 'app', topic: 'quotas', command: 'consume', input: { cost: 1 }, authorTimeMs: 2_000 })
-    clock.set(2_002)
+    // t = 2,102 ms: 6th fact in tumbling bucket 0 is REJECTED AT INGRESS by Datalog tumbling window!
+    await session.authorCommand({ domain: 'app', topic: 'quotas', command: 'consume', input: { cost: 1 }, authorTimeMs: 2_102 })
+    clock.set(2_102)
     const s6 = await session.syncWithHost()
     expect(s6.pushedCount).toBe(0)
     expect(s6.rejected).toHaveLength(1)

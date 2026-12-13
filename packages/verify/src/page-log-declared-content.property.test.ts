@@ -7,7 +7,7 @@ import {
 } from '@chronolog/materializer'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import { ContentAddressedStore, contentResourceHashes, MemoryBytesStore } from '@chronolog/records'
-import { createLog, createLogIdentity, generateEpochKey, groupEpoch, LogApplicationSession, LogService, LogSession } from '@chronolog/peer-session'
+import { createLog, createLogIdentity, generateEpochKey, groupEpoch, LogApplicationSession, LogService, LogSession, notaryPolicy } from '@chronolog/peer-session'
 
 /**
  * Layer 3: what a page-log write may read is a function of the facts, never of what a device or the
@@ -44,9 +44,11 @@ const utf8 = (s: string) => new TextEncoder().encode(s)
 
 describe('page-log content reads: declared, held before settlement, never waited on', () => {
   it('a fresh writer reads the same reducer-created data as the publisher after a sparse checkpoint', async context => {
+    // The service signs the anchors (both devices are the owner's, so the owner's key cannot): writes
+    // are final a second after their author time
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity()
-    const genesis = await createLog(host, { creator: owner,
+    const genesis = await createLog(host, { creator: owner, settlement: notaryPolicy(host.identity.publicKeyHex, { slackMs: 1_000, intervalMs: 0 }),
       domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['doc'] }] })
     const open = async () => {
       const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0, checkpoints: { publishEvery: 0 } })

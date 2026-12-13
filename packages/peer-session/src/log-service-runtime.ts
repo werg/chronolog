@@ -918,14 +918,15 @@ export class LogService {
     let lo = 0, hi = fold.times.length
     while (lo < hi) {
       const mid = (lo + hi) >> 1
-      if (fold.times[mid]! < t) lo = mid + 1
+      if (fold.times[mid]! <= t) lo = mid + 1
       else hi = mid
     }
     return lo === 0 ? AuthorityRegisters.initial(authorityGenesisOf(log.genesis)) : fold.registers[lo - 1]!
   }
 
   /**
-   * The authority a fact dated `t` is admitted under: the fold before `t`, evaluated at `t`. A fact
+   * The authority a fact dated `t` is admitted under: the fold through `t` (as replicas'
+   * `LogAuthorityView.atTime` reads it), evaluated at `t`. A fact
    * dated after every authority fact reads the current evaluation. The service's check only keeps
    * out what no replica would take; replicas decide by their own fold.
    */

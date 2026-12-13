@@ -45,11 +45,15 @@ const step = fc.oneof(
 describe('page-log effects and binding configs (Layer 3)', () => {
   it('delivers each released request exactly once across lost replies, crashes, retries and replicas', async () => {
     await fc.assert(fc.asyncProperty(fc.array(step, { minLength: 4, maxLength: 12 }), async steps => {
-      const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+      // The owner anchors the log: its syncs list what it holds, and a write is final once a sync
+      // signs past its window (a minute; a whole run advances the clock by far less)
+      let ms = Date.now()
+      const now = () => ms
+      const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now })
       const owner = createLogIdentity()
-      const genesis = await createLog(host, { creator: owner, domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['payments'] }] })
+      const genesis = await createLog(host, { creator: owner, settlement: { signers: { roles: ['owner'] }, slackMs: 60_000, intervalMs: 0 }, domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['payments'] }] })
       const device = new MemoryBytesStore()
-      const open = () => LogApplicationSession.open({ genesis, identity: owner, host, store: device, syncIntervalMs: 0 })
+      const open = () => LogApplicationSession.open({ genesis, identity: owner, host, store: device, now, syncIntervalMs: 0 })
       let app = await open()
       await app.sync()
       const module = `cas:sha256-${await app.cas.put(utf8(PAYMENTS), [], 'public')}`
@@ -70,10 +74,11 @@ describe('page-log effects and binding configs (Layer 3)', () => {
       const released = new Set<number>()
       let at = 0
       for (const s of steps) {
+        ms += 20
         if (s.kind === 'pay') {
           if (s.resign && paid.has(s.request)) {
             // Signed again: a new write of the same request
-            await app.session.authorCommand({ domain: 'app', topic: 'payments', command: 'pay', input: { amount: s.request + 1 }, commandId: `pay-${s.request}`, authorTimeMs: app.session.serviceNowMs() + ++at })
+            await app.session.authorCommand({ domain: 'app', topic: 'payments', command: 'pay', input: { amount: s.request + 1 }, commandId: `pay-${s.request}`, authorTimeMs: app.session.nowMs() + ++at })
           } else {
             await app.write('payments', 'pay', { amount: s.request + 1 }, { operationId: `pay-${s.request}` })
           }
@@ -100,7 +105,10 @@ describe('page-log effects and binding configs (Layer 3)', () => {
           }
         }
       }
-      // Quiescence: everything final, delivery passes until nothing is left
+      // Quiescence: the owner lists every write inside its window, then signs past the windows, so
+      // everything is final; delivery passes until nothing is left
+      await app.sync()
+      ms += 61_000
       await app.sync()
       for (let i = 0; i < 4; i++) await app.deliverEffects({ sink: ledger(app) })
       const all = await intentions()
@@ -112,7 +120,7 @@ describe('page-log effects and binding configs (Layer 3)', () => {
       expect(await ledger(app).readState()).toBe([...released].reduce((sum, r) => sum + r + 1, 0))
 
       // A replica from the service releases the same records
-      const replica = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+      const replica = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), now, syncIntervalMs: 0 })
       await replica.sync()
       const mine = await app.effects().releases({ limit: 256 })
       const theirs = await replica.effects().releases({ limit: 256 })

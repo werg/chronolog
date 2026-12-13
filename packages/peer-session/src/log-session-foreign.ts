@@ -4,7 +4,7 @@ import type { ForeignImportCut } from './log-session-types.js'
 import { bytesToHex, equalBytes } from '@chronolog/canonical'
 import { computeFactId, verifySignedFact, type SignedFact } from '@chronolog/kernel'
 import { verifyProllyProof } from '@chronolog/prolly'
-import { delegationViewEntries, type DelegationGrant, type DelegationViewChanges, type SourceGenesis, type HostRequestAction, type SignedHostRequest } from './datalog-authority.js'
+import { AUTHORITY_DOMAIN, delegationViewEntries, type DelegationGrant, type DelegationViewChanges, type SourceGenesis, type HostRequestAction, type SignedHostRequest } from './datalog-authority.js'
 import { readDelegationImport } from './delegation-import.js'
 import { familyRootOf, computeGenesisLogId } from './log-session-genesis.js'
 import type { DomainSpec, DomainLogGenesis, PublishedExportView, ForeignExportSubscription, ForeignImportActivationResult } from './log-session-types.js'
@@ -24,6 +24,7 @@ export interface LogSessionForeignAccess {
   readonly logId: LogSession['logId']
   readonly identity: LogSession['identity']
   hostNow(): number
+  authorNow(domain: string): number
   readonly domainSpecs: Map<string, DomainSpec>
   withHostClock<T>(call: () => Promise<T>): Promise<T>
   readonly submitAuthority: LogSession['submitAuthority']
@@ -138,6 +139,8 @@ export async function processForeignExportPush(session: LogSessionForeignAccess,
       sourceGenesis: sub.sourceGenesis,
       cut: bundle.cut,
       ...(grants !== undefined ? { grants } : {}),
+      // This device's author clock: after every authority fact it holds (the declaration included)
+      authorTimeMs: session.authorNow(AUTHORITY_DOMAIN),
     })
   }
   const acked = wakeups.flatMap(n => (n.id !== undefined && n.atMs <= bundle.cutTimeMs ? [n.id] : []))

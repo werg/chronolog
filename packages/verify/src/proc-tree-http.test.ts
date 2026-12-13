@@ -5,7 +5,7 @@ import {
   clearPureWasiProcV3Memo, putWasiProcV3Descriptor, putWasmContinuationProgram,
   seedStandardModules, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE,
 } from '@chronolog/materializer'
-import { admitPrincipal, createLog, createLogIdentity, LogApplicationSession, LogService } from '@chronolog/peer-session'
+import { admitPrincipal, createLog, createLogIdentity, LogApplicationSession, LogService, notaryPolicy } from '@chronolog/peer-session'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import { MemoryBytesStore } from '@chronolog/records'
 import { compileWasmContinuationPrototype } from '../../../tools/prototypes/compile-wasm-continuation.js'
@@ -34,7 +34,8 @@ async function fixture(context: TestContext, wat: string, limits: Record<string,
   })
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const identity = createLogIdentity({ accountId: 'observer' })
-  const genesis = await createLog(host, {
+  // The service signs the anchors: writes are final a second after their author time
+  const genesis = await createLog(host, { settlement: notaryPolicy(host.identity.publicKeyHex, { slackMs: 1_000, intervalMs: 0 }),
     creator: identity, domains: [{ domain: 'os', label: 'public', isDefaultDomain: true, topics: ['procs', 'vfs', 'other'] }],
   })
   const app = await LogApplicationSession.open({
@@ -54,11 +55,13 @@ async function fixture(context: TestContext, wat: string, limits: Record<string,
   })).ok).toBe(true)
   await app.sync()
   const get = (pid = 'a') => app.query<ProcessRow>('procs', { query: 'get', arguments: { pid } })
+  const submitOnly = (command: string, args: Record<string, JsonValue> = {}, authorTimeMs?: number) => app.submit({
+    updates: [{ topic: 'procs', input: { command, arguments: { pid: 'a', ...args } } }],
+    ...(authorTimeMs !== undefined ? { authorTimeMs } : {}),
+  })
+  const sync = () => app.sync()
   async function send(command: string, args: Record<string, JsonValue> = {}, authorTimeMs?: number) {
-    const op = await app.submit({
-      updates: [{ topic: 'procs', input: { command, arguments: { pid: 'a', ...args } } }],
-      ...(authorTimeMs !== undefined ? { authorTimeMs } : {}),
-    })
+    const op = await submitOnly(command, args, authorTimeMs)
     await app.sync()
     return op.finalized()
   }
@@ -103,7 +106,7 @@ async function fixture(context: TestContext, wat: string, limits: Record<string,
     expect(replica.session.interruptedFolds.size).toBe(0)
     return replica
   }
-  return { app, get, send, witness, denial, sign, requestDigest, member, reopen }
+  return { app, get, send, submitOnly, sync, witness, denial, sign, requestDigest, member, reopen }
 }
 
 const request = { format: 'chronolog-http/v2', id: 'weather', url: 'https://example.org/', method: 'GET' }
@@ -232,7 +235,8 @@ describe('settled proc-tree observations', () => {
     expect(JSON.parse((await get('b')).stdout)).toEqual(failed)
     const cold = await reopen('execute')
     expect(await cold.query('procs', { query: 'list', arguments: {} })).toEqual(await app.query('procs', { query: 'list', arguments: {} }))
-  })
+    // About twenty writes, each waiting a second for its window to close
+  }, 120_000)
 
   it('rejects oversized requests in the guest without creating a wait', async context => {
     const { send, get } = await fixture(context, httpGuest(' '.repeat(8193)))
@@ -241,16 +245,24 @@ describe('settled proc-tree observations', () => {
   })
 
   it('uses an exact fence and logical fact time to wake await_input with a timer event', async context => {
-    const { send, get } = await fixture(context, '(module ' +
+    const { send, get, submitOnly, sync } = await fixture(context, '(module ' +
       '(import "chronolog_proc" "await_input" (func $await (param i32) (result i32))) ' +
       '(memory (export "memory") 1 4) (func (export "_start") ' +
-      '(loop $wait (br_if $wait (i32.eqz (call $await (i32.const 100)))))))')
+      '(loop $wait (br_if $wait (i32.eqz (call $await (i32.const 5000)))))))')
+    // The timer is 5 s out: the steps are dated at its deadline, ahead of the clock (held until due),
+    // not backdated past the 1 s window, where the signer would refuse them as late
     expect(await send('spawn')).toMatchObject({ outcome: 'accepted' })
     const row = await get(), deadlineMs = row.nextDeadlineMs
     const args = { deadlineMs, fence: fence(row) }
-    expect(await send('step', args, deadlineMs - 1)).toMatchObject({ outcome: 'rejected' })
-    expect(await send('step', { deadlineMs }, deadlineMs)).toMatchObject({ outcome: 'rejected' })
-    expect(await send('step', args, deadlineMs)).toMatchObject({ outcome: 'accepted' })
+    // All three are written before any is final: waiting for one to be final would close the window
+    // behind the next (dated at the same deadline), and that one would be refused as late
+    const early = await submitOnly('step', args, deadlineMs - 1)
+    const unfenced = await submitOnly('step', { deadlineMs }, deadlineMs)
+    const due = await submitOnly('step', args, deadlineMs + 1)
+    await sync()
+    expect(await early.finalized()).toMatchObject({ outcome: 'rejected' })
+    expect(await unfenced.finalized()).toMatchObject({ outcome: 'rejected' })
+    expect(await due.finalized()).toMatchObject({ outcome: 'accepted' })
     expect(await get()).toMatchObject({ status: 'exited', nextDeadlineMs: null })
   })
 })

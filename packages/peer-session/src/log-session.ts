@@ -3219,6 +3219,7 @@ export class LogSession {
       domainSpecs: this.#domainSpecs,
       withHostClock: (...args) => this.#withHostClock(...args),
       submitAuthority: (...args) => this.submitAuthority(...args),
+      authorNow: domain => this.#authorNow(domain),
       hostNow: () => this.#hostNow(),
       checkpointBases: this.#checkpointBases,
       familyFacts: (...args) => this.familyFacts(...args),

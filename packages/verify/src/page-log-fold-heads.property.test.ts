@@ -14,6 +14,7 @@ import {
   LogApplicationSession,
   LogService,
   LogSession,
+  notaryPolicy,
   signFact,
   type AuthorityOracle,
   type DomainFoldContext,
@@ -177,6 +178,8 @@ describe('page-log fold heads: what the fold keeps of its history, from a checkp
           const stranger = createLogIdentity()
           const genesis = await createLog(host, {
             creator: owner,
+            // The service signs the anchors: writes are final a second after their author time
+            settlement: notaryPolicy(host.identity.publicKeyHex, { slackMs: 1_000, intervalMs: 0 }),
             domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['counter', 'probe'] }],
           })
           await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.publicKeyHex, role: 'writer' })

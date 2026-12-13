@@ -15,7 +15,7 @@ import {
 } from '@chronolog/peer-session'
 import type { DomainProgram, LogHistoryExport, LogPrincipalIdentity, StoredLogEntry } from '@chronolog/peer-session'
 
-/** Receipt signatures authenticate each presented entry, not the completeness of a time range. */
+/** Author signatures authenticate each presented entry, not the completeness of an author-time range. */
 const notes: DomainProgram = {
   hash: 'n'.repeat(64),
   reduce: (state, _command, input) => ({ state: [...(Array.isArray(state) ? state : []), input] }),
@@ -59,36 +59,41 @@ beforeAll(async () => {
   const writer = await open(member)
   replica = await open(owner)
   for (const s of [writer, replica]) s.setGroupKey(group, 1, key)
-  // Multiple receipts can share a timestamp.
+  // Each device holds its admission before it writes (it authors after the authority facts it holds)
+  for (const s of [writer, replica]) await s.syncWithHost()
+  // The two sessions' facts can share an author time; one session's never do.
   for (let i = 0; i < 5; i++) {
     for (let j = 0; j <= i % 3; j++) {
       await writer.authorCommand({ domain: 'team', topic: 'notes', command: 'add', input: { i, j } })
       await replica.authorCommand({ domain: 'feed', topic: 'feed', command: 'add', input: { i, j } })
     }
-    await writer.syncWithHost()
+    expect((await writer.syncWithHost()).rejected).toEqual([])
     await replica.syncWithHost()
     clock.ms += 1_000
   }
   await replica.syncWithHost()
   for (const domain of ['feed', 'team', 'authority']) {
-    const page = await service.pullAfter(genesis.logId, domain, 0, domain !== 'team' ? {} : {
+    const page = await service.pullAfter(genesis.logId, domain, '', domain !== 'team' ? {} : {
       reader: signHostRequest({ action: 'pull', logId: genesis.logId, body: { domain }, issuedAtMs: now(), signer: owner }),
     })
     expect(page.entries).toHaveLength(domain === 'authority' ? 2 : 9)
-    expected.set(domain, page.entries.map(e => ({ id: e.factId, ms: e.receipt.receivedAtMs })))
+    expected.set(domain, page.entries.map(e => ({ id: e.factId, ms: e.authorTime })))
   }
 }, 180_000)
 
-const mutations = ['signature', 'time', 'domain', 'fact-id', 'duplicate', 'author-time', 'body', 'genesis'] as const
+const mutations = ['signature', 'label', 'domain', 'fact-id', 'duplicate', 'author-time', 'body', 'genesis'] as const
 
 function tamper(history: LogHistoryExport, domain: string, index: number, kind: typeof mutations[number]) {
   const entries = history.runs.find(run => run.domain === domain)!.entries as StoredLogEntry[]
   const e = entries[index % entries.length]!
   switch (kind) {
-    case 'signature': e.receipt.signature[0]! ^= 1; break
-    case 'time': (e.receipt as { receivedAtMs: number }).receivedAtMs++; break
-    case 'domain': (e.receipt as { domain: string }).domain = 'other'; break
-    case 'fact-id': (e.receipt as { factId: string }).factId = '0'.repeat(64); break
+    case 'signature':
+      if (e.publicFact) e.publicFact.signature[e.publicFact.signature.length - 1]! ^= 1
+      else (e.encryptedEnvelope!.authorSignature ?? e.encryptedEnvelope!.mailboxTag)![0]! ^= 1
+      break
+    case 'label': (e as { label: string }).label = e.label === 'public' ? group : 'public'; break
+    case 'domain': (e as { domain: string }).domain = 'other'; break
+    case 'fact-id': (e as { factId: string }).factId = '0'.repeat(64); break
     case 'duplicate': entries.push(e); break
     case 'author-time': (e as { authorTime: number }).authorTime++; break
     case 'body':
@@ -100,7 +105,7 @@ function tamper(history: LogHistoryExport, domain: string, index: number, kind: 
 }
 
 describe('exported log history (Layer 3)', () => {
-  it('exports exactly the requested receipt times, rejecting mutations to the presented entries', async () => {
+  it('exports exactly the requested author times, rejecting mutations to the presented entries', async () => {
     for (const domain of ['feed', 'team', 'authority']) {
       const rows = expected.get(domain)!
       await fc.assert(fc.asyncProperty(fc.nat(), fc.nat(), fc.nat(), async (a, b, pick) => {

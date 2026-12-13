@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { closePagesAfterEach, expectedLinks, meshPage, receipted } from '../../peer-session/src/log-peer-mesh-fixture.js'
+import { closePagesAfterEach, expectedLinks, meshPage, held } from '../../peer-session/src/log-peer-mesh-fixture.js'
 
 /**
  * The peer mesh at a size where it is not a full mesh: twelve members, each linked to its ring
@@ -23,8 +23,8 @@ describe('the peer mesh of twelve members', () => {
     for (let i = 1; i < n; i++) page.gates[i]!.paused = true
     await page.apps[0]!.write('feed', 'add', 'ring')
     await page.apps[0]!.sync()
-    const ids = receipted(page.apps[0]!, 'feed')
-    for (let i = 1; i < n; i++) await expect.poll(() => [...ids].every(id => receipted(page.apps[i]!, 'feed').has(id)), { timeout: 30_000 }).toBe(true)
+    const ids = held(page.apps[0]!, 'feed')
+    for (let i = 1; i < n; i++) await expect.poll(() => [...ids].every(id => held(page.apps[i]!, 'feed').has(id)), { timeout: 30_000 }).toBe(true)
   }, 240_000)
 
 })
