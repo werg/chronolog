@@ -1,4 +1,4 @@
-import { concatBytes, utf8 } from './bytes.js'
+import { bytesToHex, concatBytes, utf8 } from './bytes.js'
 import { sha256TwoSync } from './sync-hash.js'
 
 export const HASH_DOMAINS = Object.freeze({
@@ -17,6 +17,9 @@ export const HASH_DOMAINS = Object.freeze({
   envelope: 'chronolog/envelope/v1',
   state: 'chronolog/state/v4',
   partitionState: 'chronolog/partition-state/v1',
+  domainHeader: 'chronolog/domain-header/v1',
+  executionFrontier: 'chronolog/execution-frontier/v1',
+  inputFrontier: 'chronolog/input-frontier/v1',
   topic: 'chronolog/topic/v2',
   cas: 'chronolog/cas/v1',
   history: 'chronolog/history/v2',
@@ -64,4 +67,15 @@ export async function hashDomain(domain: HashDomainKey, payload: Uint8Array): Pr
 
 export function hashDomainSync(domain: HashDomainKey, payload: Uint8Array): Uint8Array {
   return sha256TwoSync(DOMAIN_PREFIXES[domain], payload)
+}
+
+// Principal IDs use a raw ASCII prefix, without hashDomain's length and separator.
+const PRINCIPAL_PREFIX = utf8('chronolog/principal/v1')
+
+export function principalIdSync(pubKeyBytes: Uint8Array): Uint8Array {
+  return sha256TwoSync(PRINCIPAL_PREFIX, pubKeyBytes)
+}
+
+export function principalIdHexSync(pubKeyBytes: Uint8Array): string {
+  return bytesToHex(principalIdSync(pubKeyBytes))
 }

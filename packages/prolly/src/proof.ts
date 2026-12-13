@@ -10,6 +10,7 @@ import {
 } from '@chronolog/canonical'
 import type { CborMapKey, CborValue } from '@chronolog/canonical'
 import type { CasNode, CasPartition } from '@chronolog/records'
+import { ProllyMissingNodeError } from './errors.js'
 import {
   buildBinaryMerkleSteps,
   computeCasHashPure,
@@ -115,7 +116,7 @@ async function loadRootHeader(
 ): Promise<ProllyRootHeader> {
   if (!isHex32(root)) throw new Error(`PROLLY_ROOT_HASH_INVALID: ${root}`)
   const casNode = await store.get(root, partition)
-  if (casNode === null) throw new Error(`PROLLY_NODE_MISSING: ${root}`)
+  if (casNode === null) throw new ProllyMissingNodeError(root, 'node')
   const decoded = decodeProllyNodeCached(store, root, casNode.bytes)
   if (decoded.kind !== 'root') throw new Error(`PROLLY_ROOT_INVALID: ${root}`)
   return {
@@ -135,7 +136,7 @@ async function loadLeafOrBranch(
   partition: CasPartition | 'any',
 ): Promise<ProllyLeafNode | ProllyBranchNode> {
   const casNode = await store.get(hash, partition)
-  if (casNode === null) throw new Error(`PROLLY_NODE_MISSING: ${hash}`)
+  if (casNode === null) throw new ProllyMissingNodeError(hash, 'node')
   const decoded = decodeProllyNodeCached(store, hash, casNode.bytes)
   if (decoded.kind === 'root') throw new Error(`PROLLY_UNEXPECTED_ROOT_NODE: ${hash}`)
   return decoded
@@ -320,7 +321,7 @@ export async function proveInclusion(
   if (!located.found || located.entryProof === undefined) return null
   const valueNode = await store.get(located.entryProof.valueHash, partition)
   if (valueNode === null) {
-    throw new Error(`PROLLY_VALUE_MISSING: ${located.entryProof.valueHash}`)
+    throw new ProllyMissingNodeError(located.entryProof.valueHash, 'value')
   }
   return {
     kind: 'inclusion',

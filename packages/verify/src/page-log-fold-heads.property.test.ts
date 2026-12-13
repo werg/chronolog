@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import fc from 'fast-check'
-import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
+import { bytesToHex, hexToBytes, principalIdHexSync, sha256Sync, utf8 } from '@chronolog/canonical'
+import { authorHeadKey } from '@chronolog/kernel'
 import { createSqliteCasDriver } from 'chronolog-db'
 import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
@@ -64,7 +65,7 @@ const program: DomainProgram = {
     const seen: Seen = {
       topics: Object.fromEntries(TOPICS.map(t => [t, heads.topics.get(t) ?? null])),
       authors: Object.fromEntries(AUTHOR_HEX.map(a => {
-        const h = heads.authors.get(a)
+        const h = heads.authors.get(authorHeadKey(a)!)
         return [a.slice(0, 8), h === undefined ? null : [h.opId, h.authorTimestampMs] as const]
       })),
     }
@@ -110,7 +111,7 @@ describe('page-log fold heads: what the fold keeps of its history, from a checkp
           const before: Seen = {
             topics: Object.fromEntries(TOPICS.map(t => [t, topicHeads.get(t) ?? null])),
             authors: Object.fromEntries(AUTHOR_HEX.map(a => {
-              const h = authorHeads.get(a)
+              const h = authorHeads.get(principalIdHexSync(hexToBytes(a)))
               return [a.slice(0, 8), h === undefined ? null : [h.opId, h.authorTimestampMs] as const]
             })),
           }
@@ -122,7 +123,8 @@ describe('page-log fold heads: what the fold keeps of its history, from a checkp
               // Inside the write, every part read the heads as they stood before the whole fact
               expect((full.getTopicState(t) as Seen[]).at(-1)).toEqual(before)
             }
-            authorHeads.set(by.publicKeyHex, { opId: factId, authorTimestampMs: timeMs })
+            // The fold keeps an author's head by principal id
+            authorHeads.set(principalIdHexSync(by.publicKey), { opId: factId, authorTimestampMs: timeMs })
           }
           expect(headsOf(full)).toEqual({ topics: Object.fromEntries(topicHeads), authors: Object.fromEntries(authorHeads), known: true })
           if (resumed !== null) await apply(resumed, fact)
@@ -223,7 +225,7 @@ describe('page-log fold heads: what the fold keeps of its history, from a checkp
           const answer = await replayed.query<{ author: string | null; vmAuthor: string | null }[]>('probe', { who })
           expect(await fromCheckpoint.query('probe', { who })).toEqual(answer)
           // Each author's last write as the fold keeps it; one that never wrote has none
-          expect(answer.map(a => a.author)).toEqual(who.map(w => engines[0]!.foldHeads().authors.get(w)?.opId ?? null))
+          expect(answer.map(a => a.author)).toEqual(who.map(w => engines[0]!.foldHeads().authors.get(authorHeadKey(w) ?? '')?.opId ?? null))
           expect(answer.map(a => a.vmAuthor)).toEqual(answer.map(a => a.author))
           for (const r of [...devices, fromCheckpoint, replayed]) await r.close()
         },

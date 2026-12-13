@@ -1,4 +1,5 @@
-import { perfCounters, resetPerfCounters } from '@chronolog/canonical'
+import { hexToBytes, perfCounters, principalIdHexSync, resetPerfCounters } from '@chronolog/canonical'
+import { authorHeadKey } from '@chronolog/kernel'
 import { clearMLDSA65Memo } from '@chronolog/protocol/primitives'
 import { QuickJsSandbox, seedStandardModules } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
@@ -451,7 +452,7 @@ describe('checkpoints: a reader starts from the newest trusted checkpoint, not f
     for (let i = 0; i < 6; i++) await app.write('counter', 'inc', { i })
     await settle(app)
     const bundle = (await app.session.exportCheckpoint('app'))!
-    expect(bundle.header.state.authorLastOps).toEqual([[owner.publicKeyHex, app.session.topicLastOp('counter'), expect.any(Number)]])
+    expect(bundle.header.state.authorLastOps).toEqual([[principalIdHexSync(hexToBytes(owner.publicKeyHex)), app.session.topicLastOp('counter'), expect.any(Number)]])
     // An honest state, honestly claimed, in a format this reader does not read
     const other = { ...bundle.header, format: 'chronolog-checkpoint/v1' } as unknown as typeof bundle.header
     const { checkpointStateRoot, encodeCheckpointBundle } = await import('./log-session.js')
@@ -464,7 +465,7 @@ describe('checkpoints: a reader starts from the newest trusted checkpoint, not f
     expect(reader.checkpointNotes.get('app')).toBe('CHECKPOINT_NOT_THIS_LOG')
     expect(reader.session.checkpointBaseOf('app')).toBeUndefined()
     expect((await reader.query<{ n: number }>('counter', null)).n).toBe(6)
-    expect(reader.session.getEngine('app').foldHeads().authors.get(owner.publicKeyHex)?.opId).toBe(app.session.topicLastOp('counter'))
+    expect(reader.session.getEngine('app').foldHeads().authors.get(authorHeadKey(owner.publicKeyHex)!)?.opId).toBe(app.session.topicLastOp('counter'))
     await reader.close()
     await app.close()
   }, 120_000)

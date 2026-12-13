@@ -1,0 +1,26 @@
+[
+  {
+    "id": "checkpoint-raw-key-author-register",
+    "source": "packages/kernel/src/domain-fold.ts",
+    "find": "      if (!HEX64.test(principal)) throw new Error('FOLD_STATE_INVALID: authorLastOps is keyed by principal id')",
+    "replace": "      if (principal.length === 0) throw new Error('FOLD_STATE_INVALID: authorLastOps is keyed by principal id')",
+    "suite": "packages/kernel/src/domain-commitments.test.ts",
+    "test": "refuses a state whose author register is keyed by public key"
+  },
+  {
+    "id": "checkpoint-head-kept-by-public-key",
+    "source": "packages/kernel/src/domain-fold.ts",
+    "find": "if (wrote) this.#authorLastOps.set(authorPrincipalIdHex,",
+    "replace": "if (wrote) this.#authorLastOps.set(authorHex,",
+    "suite": "packages/kernel/src/domain-commitments.test.ts",
+    "test": "keeps one head per principal through commit, export, import, clone and fork"
+  },
+  {
+    "id": "checkpoint-prolly-miss-as-host-fault",
+    "source": "packages/kernel/src/domain-fold.ts",
+    "find": " || rec.code === 'PROLLY_NODE_MISSING') && typeof",
+    "replace": ") && typeof",
+    "suite": "packages/kernel/src/domain-fold-interruption.test.ts",
+    "test": "a missing prolly node (ProllyMissingNodeError) stops the batch before the fact, commits nothing of it, and a retry ends where a fault-free fold does"
+  }
+]

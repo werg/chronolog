@@ -72,6 +72,7 @@ import {
   WasmSandbox,
 } from './wasm-sandbox.js'
 import type { CostSchedule, JetRegistry, UsageCounterKind, UsageVector } from '@chronolog/kernel'
+import { authorHeadKey } from '@chronolog/kernel'
 import { JsonBridge, VIEW_PRELUDE } from './vm-json-bridge.js'
 import { contentResourceHashes } from '@chronolog/records'
 import { meteredCasOf, PAGES_MODULE_SHIM, PROLLY_MODULE_SHIM, type CasNodeMeter } from './pages-bridge.js'
@@ -370,6 +371,7 @@ export interface QuickJsSandboxOptions {
 /** A domain fold's topic and author heads (structurally `DomainFoldHeads` of `@chronolog/kernel`). */
 export interface InvocationFoldHeads {
   readonly topics: ReadonlyMap<string, string>
+  /** By principal id hex (`authorHeadKey`); programs may still ask by public key. */
   readonly authors: ReadonlyMap<string, { readonly opId: string; readonly authorTimestampMs: number }>
   /** False for a fold that keeps no history (an ephemeral topic): every lookup fails. */
   readonly known: boolean
@@ -1579,7 +1581,9 @@ export class QuickJsSandbox {
     // One lookup per question for SQL and `ctx` alike: a page-log fold's heads, else the execution state
     const foldHeads = input.foldHeads
     const foldAuthorHead = (heads: InvocationFoldHeads, author: string): { readonly opId: string; readonly authorTimestampMs: number } | null => {
-      const head = heads.authors.get(author)
+      const key = authorHeadKey(author)
+      if (key === null) return null
+      const head = heads.authors.get(key)
       if (head !== undefined) return head
       if (!heads.known) throw new FoldHistoryUnavailableError(unknownFoldHead('author', author))
       return null

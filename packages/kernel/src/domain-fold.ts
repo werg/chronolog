@@ -1,4 +1,4 @@
-import { bytesToHex, sha256Sync } from '@chronolog/canonical'
+import { bytesToHex, encodeCanonicalCbor, hashDomainSync, hexToBytes, principalIdHexSync, sha256Sync } from '@chronolog/canonical'
 import { encodeKernelCbor } from './cbor-helper.js'
 import { computeFactId, computeIntentId, type FactLabel, type SignedFact } from './codec.js'
 import type { DurableContinuation } from './contracts.js'
@@ -10,6 +10,57 @@ import {
   type CostSchedule,
   type UsageVector,
 } from './fuel.js'
+
+/**
+ * One domain's execution commitment, the nine-slot array of chronolog-ledger spec 02 §2.3. Each
+ * root is 32 bytes, or null for an empty register.
+ */
+export interface DomainHeader {
+  readonly logId: Uint8Array
+  readonly domainId: string
+  readonly paramsRoot: Uint8Array | null
+  readonly topicsRoot: Uint8Array | null
+  readonly prefixBindingsRoot: Uint8Array | null
+  readonly headsRoot: Uint8Array | null
+  readonly sealsRoot: Uint8Array | null
+  readonly requestRoot: Uint8Array | null
+  readonly receiptsRoot: Uint8Array | null
+}
+
+const MAX_DOMAIN_ID_BYTES = 256
+const DOMAIN_HEADER_ROOTS = ['paramsRoot', 'topicsRoot', 'prefixBindingsRoot', 'headsRoot', 'sealsRoot', 'requestRoot', 'receiptsRoot'] as const
+
+/** A header's canonical bytes: `[logId, domainId, params, topics, prefixBindings, heads, seals, request, receipts]`. */
+export function encodeDomainHeader(header: DomainHeader): Uint8Array {
+  if (!(header.logId instanceof Uint8Array) || header.logId.length !== 32) throw new RangeError('DOMAIN_HEADER_INVALID:logId')
+  if (typeof header.domainId !== 'string' || header.domainId.length === 0 ||
+      new TextEncoder().encode(header.domainId).length > MAX_DOMAIN_ID_BYTES) throw new RangeError('DOMAIN_HEADER_INVALID:domainId')
+  const roots = DOMAIN_HEADER_ROOTS.map(field => {
+    const root = header[field]
+    if (root !== null && (!(root instanceof Uint8Array) || root.length !== 32)) throw new RangeError(`DOMAIN_HEADER_INVALID:${field}`)
+    return root
+  })
+  return encodeCanonicalCbor([header.logId, header.domainId, ...roots])
+}
+
+/** `hashDomain('domainHeader', encodeDomainHeader(header))`: what a checkpoint commits a domain's state as. */
+export function computeDomainStateRoot(header: DomainHeader): Uint8Array {
+  return hashDomainSync('domainHeader', encodeDomainHeader(header))
+}
+
+const HEX64 = /^[0-9a-f]{64}$/u
+const HEX_KEY = /^[0-9a-f]{3904}$/u
+
+/**
+ * The key an author's head is kept under: its 32-byte principal id (`principalIdHexSync`), as
+ * lowercase hex. A program may ask by ML-DSA-65 public key (hex) or by principal id; anything else
+ * names no author.
+ */
+export function authorHeadKey(author: string): string | null {
+  if (HEX64.test(author)) return author
+  if (HEX_KEY.test(author)) return principalIdHexSync(hexToBytes(author))
+  return null
+}
 
 export interface PathSealRule {
   readonly topic: string
@@ -58,7 +109,7 @@ export interface DomainEffect {
   readonly payload: unknown
 }
 
-/** An author's last accepted write in a domain fold: its fact id and effective time. */
+/** An author's last accepted write in a domain fold: its fact id and effective time. Kept by principal id (`authorHeadKey`). */
 export interface DomainAuthorHead {
   readonly opId: string
   readonly authorTimestampMs: number
@@ -74,6 +125,7 @@ export interface DomainAuthorHead {
  */
 export interface DomainFoldHeads {
   readonly topics: ReadonlyMap<string, string>
+  /** By principal id (lowercase hex); look up with `authorHeadKey`. */
   readonly authors: ReadonlyMap<string, DomainAuthorHead>
   readonly known: boolean
 }
@@ -88,6 +140,8 @@ export const UNKNOWN_FOLD_HEADS: DomainFoldHeads = Object.freeze({
 export interface DomainFoldContext {
   readonly author: Uint8Array
   readonly authorHex: string
+  /** `principalIdHexSync(author)`: the key of the author's head. */
+  readonly authorPrincipalIdHex: string
   readonly factId: string
   /** Semantic invocation identity independent of hedged signatures and optional evidence parts. */
   readonly intentId: string
@@ -244,7 +298,6 @@ export interface FoldInterruption {
   readonly message: string
 }
 
-const HEX64 = /^[0-9a-f]{64}$/u
 
 /** The part of a batch `applyBatch` folded before an interruption. */
 export interface FoldedPrefix {
@@ -315,7 +368,8 @@ function isDeterministicOutcome(err: unknown): boolean {
 /**
  * The interruption an error that is not a deterministic outcome stands for. A missing content
  * node is recognized by its code (`MISSING_DEPENDENCY` from the reducer sandbox, `CAS_MISSING_NODE`
- * from a content store) and hash, since the kernel depends on neither package.
+ * from a content store, `PROLLY_NODE_MISSING` from a prolly tree) and hash, since the kernel
+ * depends on none of those packages.
  */
 function interruptionOf(err: unknown, factId: string, folded: FoldInterruptedError['folded']): FoldInterruptedError {
   const at = { factId, ...(folded !== undefined ? { folded } : {}), cause: err }
@@ -323,7 +377,7 @@ function interruptionOf(err: unknown, factId: string, folded: FoldInterruptedErr
     return new FoldInterruptedError({ reason: err.reason, missing: err.missing, ...(err.detail !== undefined ? { detail: err.detail } : {}), ...at })
   }
   const rec = err !== null && typeof err === 'object' ? err as { readonly code?: unknown; readonly hash?: unknown } : {}
-  if ((rec.code === 'MISSING_DEPENDENCY' || rec.code === 'CAS_MISSING_NODE') && typeof rec.hash === 'string' && HEX64.test(rec.hash)) {
+  if ((rec.code === 'MISSING_DEPENDENCY' || rec.code === 'CAS_MISSING_NODE' || rec.code === 'PROLLY_NODE_MISSING') && typeof rec.hash === 'string' && HEX64.test(rec.hash)) {
     return new FoldInterruptedError({ reason: 'missing-content', missing: [rec.hash], ...at })
   }
   return new FoldInterruptedError({ reason: 'host-fault', detail: err instanceof Error ? err.message : String(err), ...at })
@@ -439,7 +493,7 @@ export interface DomainFoldState {
   readonly settledHeight: number
   /** `[topic, factId]`: each written topic's last accepted write (what `UnsignedFact.assumes` names), by topic. */
   readonly lastOps: readonly (readonly [string, string])[]
-  /** `[author, factId, effectiveTimeMs]`: each author's last accepted write, by author. */
+  /** `[principalId, factId, effectiveTimeMs]`: each author's last accepted write, by principal id. */
   readonly authorLastOps: readonly (readonly [string, string, number])[]
 }
 
@@ -454,7 +508,7 @@ export class DomainFoldEngine {
   readonly #state = new Map<string, unknown>()   // topic -> current topic state
   readonly #outcomes = new Map<string, CommandOutcomeRecord>() // `${factId}:${partIdx}` -> outcome
   readonly #lastOps = new Map<string, string>() // topic -> fact id of its last accepted write
-  readonly #authorLastOps = new Map<string, DomainAuthorHead>() // author hex -> its last accepted write
+  readonly #authorLastOps = new Map<string, DomainAuthorHead>() // principal id hex -> its last accepted write
   readonly #heads: DomainFoldHeads = { topics: this.#lastOps, authors: this.#authorLastOps, known: true }
   readonly #effects: DomainEffect[] = []
   readonly #pathSeals: PathSealRule[] = []
@@ -613,7 +667,10 @@ export class DomainFoldEngine {
     this.#authorLastOps.clear()
     this.#effects.length = 0
     for (const [topic, factId] of state.lastOps) this.#lastOps.set(topic, factId)
-    for (const [author, opId, authorTimestampMs] of state.authorLastOps) this.#authorLastOps.set(author, { opId, authorTimestampMs })
+    for (const [principal, opId, authorTimestampMs] of state.authorLastOps) {
+      if (!HEX64.test(principal)) throw new Error('FOLD_STATE_INVALID: authorLastOps is keyed by principal id')
+      this.#authorLastOps.set(principal, { opId, authorTimestampMs })
+    }
     for (const [topic, binding, value] of state.topics) {
       if (!this.topics.has(topic)) (this.topics as Set<string>).add(topic)
       if (binding !== null) this.#bindings.set(topic, binding)
@@ -668,6 +725,7 @@ export class DomainFoldEngine {
     let statementFuelUsed = params.statementFuelUsed ?? 0
     let lastAuthor: Uint8Array | null = null
     let lastAuthorHex = ''
+    let lastPrincipalHex = ''
     const hasPathSeals = this.#pathSeals.length > 0
 
     for (let factIndex = 0; factIndex < params.facts.length; factIndex++) {
@@ -710,14 +768,13 @@ export class DomainFoldEngine {
         // A withdrawn fact folds as if it was never sent: no outcome, no state
         if (params.authority.withdrawn?.(factId, params.authorityPosition) === true) continue
         const intentId = computeIntentId(fact)
-        let authorHex: string
-        if (fact.author === lastAuthor) {
-          authorHex = lastAuthorHex
-        } else {
-          authorHex = bytesToHex(fact.author)
+        if (fact.author !== lastAuthor) {
+          lastAuthorHex = bytesToHex(fact.author)
+          lastPrincipalHex = principalIdHexSync(fact.author)
           lastAuthor = fact.author
-          lastAuthorHex = authorHex
         }
+        const authorHex = lastAuthorHex
+        const authorPrincipalIdHex = lastPrincipalHex
         const effectiveTimeMs = fact.authorTime ?? params.statementTimeMs
 
         // Optimistic concurrency: a fact assuming a topic's last write is refused whole once it moved
@@ -854,6 +911,7 @@ export class DomainFoldEngine {
           const ctx: DomainFoldContext = {
             author: fact.author,
             authorHex,
+            authorPrincipalIdHex,
             factId,
             intentId,
             commandId: fact.commandId ?? intentId,
@@ -1009,7 +1067,7 @@ export class DomainFoldEngine {
           for (const eff of stagedEffects) this.#effects.push(eff)
           let wrote = false
           for (const part of fact.parts) if (part.kind !== 'assertion') { this.#lastOps.set(part.topic, factId); wrote = true }
-          if (wrote) this.#authorLastOps.set(authorHex, { opId: factId, authorTimestampMs: effectiveTimeMs })
+          if (wrote) this.#authorLastOps.set(authorPrincipalIdHex, { opId: factId, authorTimestampMs: effectiveTimeMs })
         }
 
         for (const rec of stagedOutcomes) {

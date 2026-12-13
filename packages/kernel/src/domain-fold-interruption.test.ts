@@ -17,7 +17,7 @@ const author = mldsa65PublicKeyFromSeedSync(seed)
 const oracle: AuthorityOracle = { can: () => true, isSealed: () => false, fuelBudget: () => ({ mode: 'metered', max: 10_000 }) }
 
 /** Faults the next calls of `fault`'s kind raise; `null` folds normally. */
-let fault: 'crash' | 'missing' | 'interrupt' | null = null
+let fault: 'crash' | 'missing' | 'prolly' | 'interrupt' | null = null
 
 const program: DomainProgram = {
   hash: PROG_HASH,
@@ -27,6 +27,7 @@ const program: DomainProgram = {
     if (command === 'refuse') throw new ProgramRejectedError('app:refused', `n=${n}`)
     if (command === 'faulty' && fault === 'crash') throw new TypeError('host bug')
     if (command === 'faulty' && fault === 'missing') throw Object.assign(new Error(`MISSING_DEPENDENCY:cas/${NODE}`), { code: 'MISSING_DEPENDENCY', hash: NODE })
+    if (command === 'faulty' && fault === 'prolly') throw Object.assign(new Error(`PROLLY_NODE_MISSING: ${NODE}`), { code: 'PROLLY_NODE_MISSING', hash: NODE, kind: 'node' })
     if (command === 'faulty' && fault === 'interrupt') throw new FoldInterruptedError({ reason: 'missing-content', missing: [NODE] })
     return { state: [...list, n] }
   },
@@ -60,6 +61,7 @@ describe('DomainFoldEngine: only deterministic outcomes are committed', () => {
   it.each([
     ['a thrown host error', 'crash', 'host-fault', []],
     ['a missing content node (sandbox code)', 'missing', 'missing-content', [NODE]],
+    ['a missing prolly node (ProllyMissingNodeError)', 'prolly', 'missing-content', [NODE]],
     ['an interruption the program raises', 'interrupt', 'missing-content', [NODE]],
   ] as const)('%s stops the batch before the fact, commits nothing of it, and a retry ends where a fault-free fold does', async (_name, kind, reason, missing) => {
     const clean = engine()

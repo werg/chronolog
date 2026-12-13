@@ -121,7 +121,7 @@ The strict commands reject incomplete Vitest reports. Keep the [verification bas
 
 ### Implementation and proof mutations
 
-`pnpm test:mutations` runs 67 deliberate defects in addition to the TLA+ and symbolic controls. It runs each original suite or Lean file first. A **killed** mutant means the named test detected the defect. A **survivor** means the tests passed despite the edit. An **invalid** result means the run did not demonstrate the intended failure. Survivors and invalid results both fail CI. These counts describe the selected defects only.
+`pnpm test:mutations` runs 144 deliberate defects in addition to the TLA+ and symbolic controls. It runs each original suite or Lean file first. A **killed** mutant means the named test detected the defect. A **survivor** means the tests passed despite the edit. An **invalid** result means the run did not demonstrate the intended failure. Survivors and invalid results both fail CI. These counts describe the selected defects only.
 
 | Group | Edits | Behavior the tests must catch |
 | --- | ---: | --- |
@@ -134,6 +134,7 @@ The strict commands reject incomplete Vitest reports. Keep the [verification bas
 | [guests](../tools/mutations/guests.json) | 14 | Guest budget accounting, admission to native commands, decider policy/bans, and stale warm claim reuse |
 | [peers](../tools/mutations/peers.json) | 7 | Unchecked peer fact signatures, a private domain sent to a non-reader, ignored signal signatures, group frames sent to non-members and links kept to removed members, and frames relayed for outsiders or handed to another recipient than they name |
 | [finality](../tools/mutations/finality.json) | 11 | A listing counted after its deadline, refusal without a veto quorum, a final cut past an undecided fact, statements taken without a valid signature, a `late` fact folded, , a signer back from offline vetoing what reached it meanwhile, a write dated ahead of the service dropped instead of kept queued, a restored service signer restarting its chain, a device not handing a restored service its chain head, a device signing before it read its own statements back, and a family import admitting a refused author after its facts |
+| [checkpoint](../tools/mutations/checkpoint.json) | 3 | A fold state whose author register is keyed by public key accepted, a head kept under the public key instead of the principal id, and a missing prolly node folded as a host fault instead of missing content |
 | [ecosystem](../tools/mutations/ecosystem.json) | 13 | VFS path/size bypasses, unchecked process paths, HTTP observations from non-owners, missing or unbounded historical snapshots, replenished fork fuel, parent CAS pollution and lost simulate-to-submit identity |
 
 For a focused run, use `pnpm test:mutations --group recovery`. The selected group can pass but its JSON has `complete: false`. Only the `proofs` group needs the pinned native Lean compiler. The `lean` group exercises the host certificate verifier and the bundled WASI checker.
