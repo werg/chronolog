@@ -423,12 +423,6 @@ declare module 'chronolog/workflow' {
   export const stateMachine: BuiltReducer
 }
 
-declare module 'chronolog/fs' {
-  import type { BuiltReducer } from 'chronolog/reducer'
-  export const virtualFsComponent: BuiltReducer
-  export const virtualFs: BuiltReducer
-}
-
 declare module 'chronolog/source' {
   import type { BuiltReducer } from 'chronolog/reducer'
   export const sourceRepo: BuiltReducer
@@ -463,31 +457,6 @@ declare module 'chronolog/registry' {
   export const packageRegistry: BuiltReducer
 }
 
-declare module 'chronolog/guards' {
-  import type { BuiltReducer, ReducerContext, ReducerTx } from 'chronolog/reducer'
-  export function requireAuthorChain(tx: ReducerTx, ctx: ReducerContext, expectedLastOpId: string | null): void
-  export function requireOpsAccepted(ctx: ReducerContext, opIds: readonly string[]): void
-  export function requireTopicVersion(ctx: ReducerContext, topic: string, expectedLastOpId: string | null): void
-  export function checkPostInvariant(condition: boolean, code?: string, detail?: string): void
-  export function guardReducer(reducer: BuiltReducer, options?: Record<string, unknown>): BuiltReducer
-  export function sqlBasedOnRow(table: string, where: Record<string, unknown>, lastOpId: string | null, code?: string): Record<string, unknown>
-  export function sqlRowMatches(table: string, where: Record<string, unknown>, expect: Record<string, unknown>, code?: string): Record<string, unknown>
-  export function sqlRequireAuthorLastOp(expectedOpId: string | null, code?: string): Record<string, unknown>
-  export function sqlPostInvariant(sql: string, params?: readonly unknown[], code?: string): Record<string, unknown>
-  const guardsDefault: {
-    readonly requireAuthorChain: typeof requireAuthorChain
-    readonly requireOpsAccepted: typeof requireOpsAccepted
-    readonly requireTopicVersion: typeof requireTopicVersion
-    readonly checkPostInvariant: typeof checkPostInvariant
-    readonly guardReducer: typeof guardReducer
-    readonly sqlBasedOnRow: typeof sqlBasedOnRow
-    readonly sqlRowMatches: typeof sqlRowMatches
-    readonly sqlRequireAuthorLastOp: typeof sqlRequireAuthorLastOp
-    readonly sqlPostInvariant: typeof sqlPostInvariant
-  }
-  export default guardsDefault
-}
-
 declare module 'chronolog/quotas' {
   import type { BuiltReducer } from 'chronolog/reducer'
   export function consumeTokenBucket(bucket: Record<string, unknown>, nowMs: number, cost?: number, config?: Record<string, unknown>): { readonly ok: boolean; readonly bucket: Record<string, unknown>; readonly code?: string }
@@ -495,24 +464,6 @@ declare module 'chronolog/quotas' {
   export function moderateItem(hidden: unknown, itemId: string, hide: boolean, tx: unknown, ctx: unknown, reason?: string, options?: { readonly moderator?: string | null }): unknown
   export const tokenBucketQuotas: BuiltReducer
   export default tokenBucketQuotas
-}
-
-declare module 'chronolog/queue' {
-  import type { BuiltReducer } from 'chronolog/reducer'
-  export const jobQueue: BuiltReducer
-  export default jobQueue
-}
-
-declare module 'chronolog/votes' {
-  import type { BuiltReducer } from 'chronolog/reducer'
-  export const weightedVotes: BuiltReducer
-  export default weightedVotes
-}
-
-declare module 'chronolog/audit' {
-  import type { BuiltReducer } from 'chronolog/reducer'
-  export const auditLog: BuiltReducer
-  export default auditLog
 }
 
 declare module 'chronolog/authority' {

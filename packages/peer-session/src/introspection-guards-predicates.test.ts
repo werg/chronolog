@@ -793,12 +793,11 @@ describe('SQLite-CAS Read-Only Chronolog Introspection, Guarded OCC, Unified $ad
     expect(sess.topic('escrow')).toEqual({ locked: 50 })
   })
 
-  it('runs the expanded standard library modules (guards, quotas, queue, votes, schema, audit)', async () => {
+  it('runs the expanded standard library modules (schema, quotas)', async () => {
     const devA = await openApplicationDevice({ store: new MemoryBytesStore(), create: true })
     const devB = await openApplicationDevice({ store: new MemoryBytesStore(), create: true })
 
     const customGuardedReducer = `
-      import { guardReducer, requireAuthorChain } from 'chronolog/guards';
       import { validate, migrateState } from 'chronolog/schema';
 
       const ITEM_SCHEMA = {
@@ -807,28 +806,17 @@ describe('SQLite-CAS Read-Only Chronolog Introspection, Guarded OCC, Unified $ad
         properties: { amount: { type: 'integer', minimum: 1 }, expectedLastOp: { type: 'string' } },
       };
 
-      const base = {
+      export default {
         reduce(state, tx) {
           const cur = migrateState(state, { 1: s => ({ ...s, total: Number(s.total || 0) }) }, 1);
           const v = validate(ITEM_SCHEMA, tx.payload);
           if (!v.ok) return v;
-          return { ok: true, state: { ...cur, total: cur.total + tx.payload.amount } };
+          const total = cur.total + tx.payload.amount;
+          if (total > 100) return { ok: false, code: 'cap_exceeded' };
+          return { ok: true, state: { ...cur, total } };
         },
         query(state) { return state; },
       };
-
-      export default guardReducer(base, {
-        pre: [
-          (state, tx, ctx) => tx.payload && tx.payload.expectedLastOp !== undefined
-            ? requireAuthorChain(ctx, tx, tx.payload.expectedLastOp)
-            : { ok: true },
-        ],
-        post: [
-          (nextState) => nextState.total <= 100
-            ? { ok: true }
-            : { ok: false, code: 'cap_exceeded' },
-        ],
-      });
     `
 
     const created = await createLogGenesis({
@@ -847,9 +835,6 @@ describe('SQLite-CAS Read-Only Chronolog Introspection, Guarded OCC, Unified $ad
       topics: {
         guarded: { module: 'app/guarded' },
         quotas: { module: 'chronolog/quotas', config: { capacity: 2, refillPerSec: 1 } },
-        jobs: { module: 'chronolog/queue', config: { defaultLeaseMs: 1000, maxAttempts: 2 } },
-        votes: { module: 'chronolog/votes' },
-        audit: { module: 'chronolog/audit' },
       },
     })
 
@@ -868,7 +853,7 @@ describe('SQLite-CAS Read-Only Chronolog Introspection, Guarded OCC, Unified $ad
     })
     closes.push(() => sessA.close(), () => sessB.close())
 
-    // 1. chronolog/guards + chronolog/schema
+    // 1. chronolog/schema
     const gBadSchema = await sessA.submit({ awaitMaterialized: true, updates: [{ topic: 'guarded', input: { amount: -5 } }] })
     expect((await gBadSchema.materialized()).rejectionCode).toBe('schema:minimum')
 
@@ -878,7 +863,7 @@ describe('SQLite-CAS Read-Only Chronolog Introspection, Guarded OCC, Unified $ad
     const gBadPost = await sessA.submit({ awaitMaterialized: true, updates: [{ topic: 'guarded', input: { amount: 50 } }] })
     expect((await gBadPost.materialized()).rejectionCode).toBe('cap_exceeded')
 
-    const gChain = await sessA.submit({ awaitMaterialized: true, updates: [{ topic: 'guarded', input: { amount: 10, expectedLastOp: gOk.id } }] })
+    const gChain = await sessA.submit({ awaitMaterialized: true, updates: [{ topic: 'guarded', input: { amount: 10 } }] })
     expect((await gChain.materialized()).outcome).toBe('accepted')
     expect((await sessA.query('guarded')).value).toEqual({ schemaVersion: 1, total: 70 })
 
@@ -888,53 +873,5 @@ describe('SQLite-CAS Read-Only Chronolog Introspection, Guarded OCC, Unified $ad
     expect((await (await sessA.submit({ awaitMaterialized: true, authorTimestampMs: t0 + 100n, updates: [{ topic: 'quotas', input: { cost: 1 } }] })).materialized()).outcome).toBe('accepted')
     expect((await (await sessA.submit({ awaitMaterialized: true, authorTimestampMs: t0 + 200n, updates: [{ topic: 'quotas', input: { cost: 1 } }] })).materialized()).rejectionCode).toBe('quota:rate_limited')
     expect((await (await sessA.submit({ awaitMaterialized: true, authorTimestampMs: t0 + 1500n, updates: [{ topic: 'quotas', input: { cost: 1 } }] })).materialized()).outcome).toBe('accepted')
-
-    // 3. chronolog/queue (enqueue -> claim -> lease expiry reclaim -> complete)
-    await (await sessA.submit({ awaitMaterialized: true, authorTimestampMs: t0, updates: [{ topic: 'jobs', input: { action: 'enqueue', id: 'j1', kind: 'index', payload: { doc: 1 } } }] })).materialized()
-    await (await sessA.submit({ awaitMaterialized: true, authorTimestampMs: t0 + 10n, updates: [{ topic: 'jobs', input: { action: 'claim', id: 'j1', leaseMs: 1000 } }] })).materialized()
-    await sessB.mergeFacts(await sessA.exportFacts({ includePrivateCas: true }))
-    // B cannot steal active lease before expiry
-    const earlySteal = await sessB.submit({ awaitMaterialized: true, authorTimestampMs: t0 + 500n, updates: [{ topic: 'jobs', input: { action: 'claim', id: 'j1' } }] })
-    expect((await earlySteal.materialized()).rejectionCode).toBe('queue:already_claimed')
-    // B CAN reclaim after lease expires (t0 + 1500 >= t0 + 1010) and complete
-    const reclaim = await sessB.submit({ awaitMaterialized: true, authorTimestampMs: t0 + 1500n, updates: [{ topic: 'jobs', input: { action: 'claim', id: 'j1' } }] })
-    expect((await reclaim.materialized()).outcome).toBe('accepted')
-    const complete = await sessB.submit({ awaitMaterialized: true, authorTimestampMs: t0 + 1600n, updates: [{ topic: 'jobs', input: { action: 'complete', id: 'j1', result: { indexed: true } } }] })
-    expect((await complete.materialized()).outcome).toBe('accepted')
-    const jobState = (await sessB.query('jobs', { id: 'j1' })).value as { status: string; attempts: number; claimedBy: string }
-    expect(jobState.status).toBe('completed')
-    expect(jobState.attempts).toBe(2)
-    expect(jobState.claimedBy).toBe(devB.identity.publicKey)
-
-    // 4. chronolog/votes (weighted tally + quorum)
-    await (await sessA.submit({
-      awaitMaterialized: true,
-      authorTimestampMs: t0,
-      updates: [{
-        topic: 'votes',
-        input: {
-          action: 'create',
-          id: 'p1',
-          title: 'Adopt predicates',
-          options: ['yes', 'no'],
-          quorum: 3,
-          weights: { [devA.identity.publicKey]: 2, [devB.identity.publicKey]: 1 },
-        },
-      }],
-    })).materialized()
-    await (await sessA.submit({ awaitMaterialized: true, authorTimestampMs: t0 + 10n, updates: [{ topic: 'votes', input: { action: 'cast', id: 'p1', choice: 'yes' } }] })).materialized()
-    await sessB.mergeFacts(await sessA.exportFacts({ includePrivateCas: true }))
-    await (await sessB.submit({ awaitMaterialized: true, authorTimestampMs: t0 + 20n, updates: [{ topic: 'votes', input: { action: 'cast', id: 'p1', choice: 'no' } }] })).materialized()
-    const tally = (await sessB.query('votes', { id: 'p1' })).value as { quorumMet: boolean; winner: string; counts: Record<string, number> }
-    expect(tally.quorumMet).toBe(true)
-    expect(tally.winner).toBe('yes')
-    expect(tally.counts).toEqual({ yes: 2, no: 1 })
-
-    // 5. chronolog/audit (hash-chained tamper-evident log)
-    await (await sessA.submit({ awaitMaterialized: true, updates: [{ topic: 'audit', input: { category: 'auth', subject: 'alice', detail: { ok: true } } }] })).materialized()
-    await (await sessA.submit({ awaitMaterialized: true, updates: [{ topic: 'audit', input: { category: 'billing', subject: 'inv-1', detail: { cents: 500 } } }] })).materialized()
-    const verified = (await sessA.query('audit', { verify: true })).value as { valid: boolean; count: number }
-    expect(verified.valid).toBe(true)
-    expect(verified.count).toBe(2)
   })
 })

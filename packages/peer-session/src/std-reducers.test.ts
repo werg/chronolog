@@ -192,7 +192,7 @@ describe('Phase 2 standard reducers: crdt, text, ledger, workflow, fs', () => {
     }
   })
 
-  it('supports chronolog/workflow separation of duties + M-of-N approvals and chronolog/fs auto-conflict forks', async () => {
+  it('supports chronolog/workflow separation of duties + M-of-N approvals', async () => {
     const admin1 = await openApplicationDevice({ store: new MemoryBytesStore(), create: true })
     const admin2 = await openApplicationDevice({ store: new MemoryBytesStore(), create: true })
     const agent = await openApplicationDevice({ store: new MemoryBytesStore(), create: true })
@@ -233,7 +233,6 @@ describe('Phase 2 standard reducers: crdt, text, ledger, workflow, fs', () => {
             },
           },
         },
-        files: { module: 'chronolog/fs', export: 'virtualFs' },
       },
     })
 
@@ -265,30 +264,6 @@ describe('Phase 2 standard reducers: crdt, text, ledger, workflow, fs', () => {
       const exp = await s1.command('proposals:expire', { id: 'pr-self' }, { authorTimestampMs: 7000n })
       expect((await exp.materialized()).outcome).toBe('accepted')
       expect(((await s1.query('proposals:item', { id: 'pr-self' })).value as { state: string }).state).toBe('expired')
-
-      // Virtual FS: write v1, then two concurrent edits referencing v1 -> second auto-forks into conflict sibling!
-      const w1 = await s1.command('files:writeFile', { path: '/docs/plan.md', ref: { id: 'hash-v1' }, bytes: 100, mediaType: 'text/markdown' }, { authorTimestampMs: 1000n })
-      expect((await w1.materialized()).outcome).toBe('accepted')
-      await s2.mergeFacts(await s1.exportFacts())
-
-      const w2a = await s1.command('files:writeFile', { path: '/docs/plan.md', ref: { id: 'hash-v2a' }, bytes: 120, expectedOpId: w1.id }, { authorTimestampMs: 2000n })
-      const w2b = await s2.command('files:writeFile', { path: '/docs/plan.md', ref: { id: 'hash-v2b' }, bytes: 130, expectedOpId: w1.id }, { authorTimestampMs: 2100n })
-      expect(await w2a.materialized()).toMatchObject({ outcome: 'accepted', rejectionCode: null })
-      expect(await w2b.materialized()).toMatchObject({ outcome: 'accepted', rejectionCode: null })
-
-      await s1.mergeFacts(await s2.exportFacts())
-      const conflicts = (await s1.query('files:conflicts', {})).value as { conflicts: Array<{ path: string; conflictOf: string }> }
-      expect(conflicts.conflicts).toHaveLength(1)
-      expect(conflicts.conflicts[0]?.conflictOf).toBe('/docs/plan.md')
-
-      // Resolve conflict by replacing original
-      const resolve = await s1.command('files:resolveConflict', {
-        conflictPath: conflicts.conflicts[0]!.path,
-        strategy: 'replace_original',
-      }, { authorTimestampMs: 3000n })
-      expect((await resolve.materialized()).outcome).toBe('accepted')
-      const finalStat = (await s1.query('files:stat', { path: '/docs/plan.md' })).value as { ref: { id: string } }
-      expect(finalStat.ref.id).toBe('hash-v2b')
     } finally {
       await s1.close()
       await s2.close()

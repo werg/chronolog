@@ -325,17 +325,12 @@ Chronolog pins 24 ES modules into public CAS at genesis. They are defaults, not 
 | **Relational SQL** | `chronolog/sql` | SQLite-CAS topic reducer with migrations, pre/postconditions, write RLS and user-owned DDL. |
 | | `chronolog/rls` | `applyRls`, `stampRowOp`, `enableAuditLog`, `getOwnedTables`, `recordTableOwners`, `sealRecipientsPolicy`, `groupBoxPolicy`. |
 | | `chronolog/sqlite-helpers` | `defineSqlReducer`, `withDb`, `rowsToObjects` for custom SQLite reducers. |
-| **Guards & patterns** | `chronolog/guards` | `guardReducer`, `requireAuthorChain`, `requireOpsAccepted`, `requireTopicVersion`, `sqlBasedOnRow`, `sqlRowMatches`, `sqlRequireAuthorLastOp`. |
-| | `chronolog/quotas` | Deterministic per-author token buckets driven by `tx.authorTimestampMs`. |
-| | `chronolog/queue` | Job queue with time-based leases, retries and dead letters. |
-| | `chronolog/votes` | Weighted voting, quorum polls and timelocked tallies. |
+| **Patterns** | `chronolog/quotas` | Deterministic per-author token buckets driven by `tx.authorTimestampMs`. |
 | | `chronolog/schema` | JSON schema validation (`validate`) and versioned `migrateState`. |
-| | `chronolog/audit` | Hash-chained tamper-evident audit log. |
 | **Data structures** | `chronolog/crdt` | Out-of-order-safe LWW maps, OR-sets, PN-counters and ordered lists. |
 | | `chronolog/text` | RGA collaborative text with stable character ids. |
 | | `chronolog/ledger` | Double-entry accounts, holds and allowances. |
 | | `chronolog/workflow` | Role-gated state machines with multi-approval transitions. |
-| | `chronolog/fs` | Hierarchical path tree with deterministic conflict naming. |
 | **Registry** | `chronolog/registry` | SQLite + FTS5 package registry with releases and signed attestations. |
 
 ---

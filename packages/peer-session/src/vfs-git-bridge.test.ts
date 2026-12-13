@@ -78,7 +78,7 @@ describe('Milestone 2: Prolly-backed chronolog/vfs + zero-Linux Git bridge', () 
     expect(rawState.treeRoot).toMatch(/^cas:sha256-[0-9a-f]{64}$/u)
     expect(JSON.stringify(rawState).length).toBeLessThan(200)
 
-    // 3. Verify both POSIX queries (`readdir`, `readRange`, `treeRoot`) and `chronolog/fs` compat (`list`, `tree`, `conflicts`)
+    // 3. Verify both POSIX queries (`readdir`, `readRange`, `treeRoot`) and the path-tree queries (`list`, `tree`, `conflicts`)
     const rootList = await app.query<Array<{ path: string; kind: string }>>('vfs', { query: 'readdir', arguments: { path: '/' } })
     expect(rootList.map(e => e.path)).toEqual(['/README.md', '/docs', '/scripts', '/src'])
 
