@@ -12,7 +12,7 @@ import { openApplicationDevice } from './device.js'
 import { createApplicationSession } from './runtime.js'
 import { createWrapKeyPair, importWrapPrivateKey } from './wrap-keys.js'
 import { createFramedPeerConnectionPair } from './network-wire.js'
-import { createNodeReducerHost } from './native.js'
+import { createSourceReducerHost } from './test-reducer-host.js'
 import { nodeReducerEndpoint } from './reducer-host-node.js'
 import type { ApplicationSession } from './session.js'
 
@@ -69,7 +69,7 @@ const closes: (() => Promise<void>)[] = []
 afterEach(async () => { for (const close of closes.splice(0).reverse()) await close().catch(() => undefined) })
 
 const hosts: WorkerReducerHost[] = []
-const newHost = (): WorkerReducerHost => { const created = createNodeReducerHost(); hosts.push(created); return created }
+const newHost = (): WorkerReducerHost => { const created = createSourceReducerHost(); hosts.push(created); return created }
 /** Calls before a worker listens run in process: wait for the workers where a test needs them. */
 async function workersReady(target: WorkerReducerHost): Promise<WorkerReducerHost> {
   for (let i = 0; i < 2_000 && !target.workersReady; i++) await new Promise(resolve => setTimeout(resolve, 10))
@@ -287,17 +287,6 @@ describe('reducer worker host', () => {
     expect(done).toBeGreaterThanOrEqual(2)
   })
 
-  it('createNodeReducerHost forwards deferStart: no worker thread before start()', async () => {
-    const host = createNodeReducerHost({ deferStart: true })
-    hosts.push(host)
-    expect(host.started).toBe(false)
-    await new Promise(resolve => setTimeout(resolve, 50))
-    expect(host.workersReady).toBe(false)
-    host.start()
-    expect(host.started).toBe(true)
-    await workersReady(host)
-    expect(host.workersReady).toBe(true)
-  }, 30_000)
 
   it('keeps reads, durable writes and peer delivery live while real consensus workers are blocked', async () => {
     const [a, b] = await Promise.all([member(), member()])
@@ -408,7 +397,7 @@ describe('reducer worker host', () => {
       import { openApplicationDevice } from ${JSON.stringify(url('./device.ts'))};
       import { createApplicationSession } from ${JSON.stringify(url('./runtime.ts'))};
       import { createWrapKeyPair, importWrapPrivateKey } from ${JSON.stringify(url('./wrap-keys.ts'))};
-      import { createNodeReducerHost } from ${JSON.stringify(url('./native.ts'))};
+      import { createSourceReducerHost } from ${JSON.stringify(url('./test-reducer-host.ts'))};
       const identity = await createSigningIdentity(), pair = await createWrapKeyPair();
       const wrap = { publicKey: pair.publicKey, privateKey: await importWrapPrivateKey(pair.privateKey) };
       const created = await createLogGenesis({
@@ -416,7 +405,7 @@ describe('reducer worker host', () => {
         privateLog: false, fuel: 'trusted', imports: { 'app/slow': ${JSON.stringify(SLOW)} },
         topics: { slow: { module: 'app/slow', initialState: null } },
       });
-      const host = createNodeReducerHost();
+      const host = createSourceReducerHost();
       for (let i = 0; i < 2000 && !host.workersReady; i++) await new Promise(resolve => setTimeout(resolve, 10));
       if (!host.workersReady) throw Error('workers never ready');
       const session = await createApplicationSession({

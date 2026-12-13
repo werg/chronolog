@@ -1,6 +1,6 @@
 /**
  * Entry of a reducer worker thread (`@chronolog/peer-session/reducer-worker`): `worker_threads`
- * in Node (`createNodeReducerHost`), or a browser dedicated Worker started with this module.
+ * in Node (`createNodeReducerHostAt`), or a browser dedicated Worker started with this module.
  */
 import { serveReducerWorkerPort, serveReducerWorkerScope, type ReducerWorkerScope } from './reducer-worker-serve.js'
 

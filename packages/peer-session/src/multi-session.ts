@@ -1,7 +1,6 @@
-import { forwardSessionEvents, type EventForwarderOptions, type EventForwarderSession, type EventProjection } from './event-forwarder.js'
 import type { ApplicationChange } from './session-types.js'
 
-/** The part of an application session that merged change feeds and forwarders read. */
+/** The part of an application session that merged change feeds read. */
 export interface MergeableSession {
   readonly applicationId: string
   readonly signal?: AbortSignal
@@ -106,76 +105,6 @@ export function mergeSessionChanges(source: SessionSource<MergeableSession> = []
           return { done: true, value: undefined }
         },
       }
-    },
-  }
-}
-
-export interface SessionCheckpointScope {
-  readonly applicationId: string
-  /** Stable storage key `applicationId`. */
-  readonly key: string
-}
-export interface SessionCheckpoints {
-  load(scope: SessionCheckpointScope): string | undefined | Promise<string | undefined>
-  save(scope: SessionCheckpointScope, state: string): void | Promise<void>
-}
-export type ForwardableSession = EventForwarderSession & MergeableSession & { readonly signal: AbortSignal }
-export interface SessionForwarders {
-  add(session: ForwardableSession): void
-  remove(session: ForwardableSession): void
-  readonly size: number
-  /** Stop every forwarder and wait for them to settle; rejects if the session registry failed. */
-  close(): Promise<void>
-}
-
-export function sessionCheckpointKey(applicationId: string): string { return applicationId }
-
-/**
- * Run `forwardSessionEvents` for each owned application, with its own durable snapshot/outbox
- * checkpoint. A forwarder that stops with an error is removed and reported to `onError`;
- * the other applications continue. Checkpoint adapters must be private to this owner.
- * A forwarder whose session closes simply ends.
- */
-export function forwardManySessionEvents<Projected extends EventProjection>(options: Omit<EventForwarderOptions<Projected>, 'session' | 'checkpoint'> & {
-  readonly sessions?: SessionSource<ForwardableSession>
-  readonly checkpoints: SessionCheckpoints
-  readonly onError: (error: unknown, session: ForwardableSession) => void
-}): SessionForwarders {
-  const { sessions = [], checkpoints, onError, signal, ...forwarder } = options
-  const owner = new AbortController()
-  const lifetime = signal === undefined ? owner.signal : AbortSignal.any([owner.signal, signal])
-  let sourceFailure: { readonly error: unknown } | undefined
-  const running = new Map<ForwardableSession, { readonly stop: AbortController; readonly done: Promise<void> }>()
-  function add(session: ForwardableSession): void {
-    if (lifetime.aborted || running.has(session)) return
-    const stop = new AbortController()
-    const scope = Object.freeze({ applicationId: session.applicationId, key: sessionCheckpointKey(session.applicationId) })
-    const done = forwardSessionEvents({ ...forwarder, session, signal: AbortSignal.any([lifetime, stop.signal]),
-      checkpoint: { load: () => checkpoints.load(scope), save: state => checkpoints.save(scope, state) } })
-      .catch(error => { if (!stop.signal.aborted && !lifetime.aborted && !session.signal.aborted) onError(error, session) })
-      .finally(() => { if (running.get(session)?.stop === stop) running.delete(session) })
-    running.set(session, { stop, done })
-  }
-  function remove(session: ForwardableSession): void {
-    const entry = running.get(session)
-    if (entry === undefined) return
-    running.delete(session)
-    entry.stop.abort()
-  }
-  if (Symbol.asyncIterator in sessions) {
-    void (async () => {
-      try { for await (const session of sessions) { if (lifetime.aborted) return; add(session) } }
-      catch (error) { sourceFailure = { error }; owner.abort(error) }
-    })()
-  } else for (const session of sessions) add(session)
-  return {
-    add, remove,
-    get size() { return running.size },
-    async close() {
-      const settled = [...running.values()].map(entry => entry.done)
-      owner.abort()
-      await Promise.all(settled)
-      if (sourceFailure !== undefined) throw sourceFailure.error
     },
   }
 }

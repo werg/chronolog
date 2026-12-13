@@ -7,7 +7,7 @@ import { PreparedInterpretation } from '../../materializer/src/interpretation-ho
 import { MissingDependencyError, UnsupportedReducerRuntimeError } from '../../materializer/src/sandbox-errors.js'
 import { fromWireError, toWireError } from '../../materializer/src/reducer-host.js'
 import { createLogGenesis } from '../../peer-session/src/genesis.js'
-import { createNodeReducerHost } from '../../peer-session/src/native.js'
+import { createSourceReducerHost } from '../../peer-session/src/test-reducer-host.js'
 import { createSqliteCasDriver } from '../../sqlite-cas/src/driver.js'
 
 const SQL_PROGRAM = `import { openDb } from 'chronolog:sqlite';
@@ -40,7 +40,7 @@ async function fixture(declared: boolean) {
 
 async function workerHost(enabled: boolean) {
   if (!enabled) return undefined
-  const host = createNodeReducerHost()
+  const host = createSourceReducerHost()
   await expect.poll(() => host.workersReady, { timeout: 20000, interval: 10 }).toBe(true)
   return host
 }

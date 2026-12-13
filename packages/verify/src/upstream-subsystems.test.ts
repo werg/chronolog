@@ -54,7 +54,7 @@ import {
   type AdmissionEvidence,
   type ApplicationSession,
 } from '@chronolog/peer-session'
-import { createNodeReducerHost } from '@chronolog/peer-session/native'
+import { createSourceReducerHost } from '../../peer-session/src/test-reducer-host.js'
 
 const closes: Array<() => Promise<void>> = []
 const hosts: WorkerReducerHost[] = []
@@ -201,7 +201,7 @@ describe('Upstream Verification 1 — WorkerReducerHost parity, closedImports, C
       ...(await cas.collectSubgraph([ambientLeakerPkg.hash, closedPkg.hash])),
     ]
 
-    const workerHost = createNodeReducerHost()
+    const workerHost = createSourceReducerHost()
     hosts.push(workerHost)
 
     const openRep = async (rh?: WorkerReducerHost): Promise<ApplicationSession> => {
@@ -329,7 +329,7 @@ describe('Upstream Verification 1 — WorkerReducerHost parity, closedImports, C
     })
     hosts.push(flakyWorkerHost)
 
-    const nodeHost = createNodeReducerHost()
+    const nodeHost = createSourceReducerHost()
     hosts.push(nodeHost)
 
     const openRep = async (rh?: WorkerReducerHost): Promise<ApplicationSession> => {

@@ -134,9 +134,9 @@ log through the in-process and the worker host and compares state roots and dige
   script (`self.location.href`, type `module`, a reserved `name`); `serveTabWorkerOwner` serves the
   reducer protocol when it finds itself started under that name. Nested dedicated workers work in
   Chrome, Firefox and Safari (15.5+); no extra asset or bundle entry is needed.
-- Node: `createNodeReducerHost()` (`@chronolog/peer-session/native`) runs
-  `@chronolog/peer-session/reducer-worker` in `worker_threads` (idle workers are unref'd). One host
-  may serve many sessions (an agent's pages share its two lanes).
+- Node: `createNodeReducerHostAt({ workerUrl })` (`@chronolog/peer-session/native`) runs a
+  worker entry that serves `@chronolog/peer-session/reducer-worker` in `worker_threads` (idle
+  workers are unref'd).
 - Cloudflare Workers (blind host, hosted MCP): no host option, so reducer calls stay in process
   (`hosted_cpu_budget` still bounds them).
 

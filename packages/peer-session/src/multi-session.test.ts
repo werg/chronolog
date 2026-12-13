@@ -9,7 +9,7 @@ import { defineApplication, defineCommand } from './definition.js'
 import type { ApplicationDevice } from './device.js'
 import { exitCleanupCount } from './exit-cleanup.js'
 import { createLogGenesis } from './genesis.js'
-import { forwardManySessionEvents, mergeSessionChanges, type MergeableSession, type MergedSessionChange } from './multi-session.js'
+import { mergeSessionChanges, type MergeableSession, type MergedSessionChange } from './multi-session.js'
 import { openDisposableNativeDevice, openNativeDevice } from './native.js'
 import { createApplicationSession } from './runtime.js'
 import type { ApplicationChange } from './session-types.js'
@@ -129,22 +129,6 @@ describe('many sessions in one process', () => {
       expect([...seen].sort()).toEqual(sessions.slice(0, 21).map(session => session.applicationId).sort())
       merged.close()
 
-      const checkpoints = new Map<string, string>()
-      const delivered: string[] = []
-      const forwarders = forwardManySessionEvents({
-        sessions, topics: ['note'],
-        checkpoints: { load: scope => checkpoints.get(scope.key), save: (scope, cursor) => { checkpoints.set(scope.key, cursor) } },
-        project: event => ({ name: event.topic, payload: event.payload }),
-        deliver: projected => { delivered.push((projected.payload as { text: string }).text) },
-        onError: error => { throw error },
-      })
-      expect(forwarders.size).toBe(24)
-      await expect.poll(() => checkpoints.size, { timeout: 10_000 }).toBe(24)
-      await expect.poll(() => delivered.length, { timeout: 10_000 }).toBe(24)
-      await expect.poll(() => [...checkpoints.values()].every(state => Object.values((JSON.parse(state) as { entries: Record<string, { acknowledged: boolean }> }).entries).every(entry => entry.acknowledged))).toBe(true)
-      expect(new Set(checkpoints.keys())).toEqual(new Set(sessions.map(session => session.applicationId)))
-      expect(delivered.sort()).toEqual(sessions.map((_, index) => `page ${index}`).sort())
-      await forwarders.close()
       expect(warnings.filter(warning => warning.name === 'MaxListenersExceededWarning')).toEqual([])
     } finally {
       process.removeListener('warning', onWarning)
