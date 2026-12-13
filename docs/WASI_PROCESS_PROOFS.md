@@ -1,11 +1,14 @@
 # WASI process proofs
 
-Status: implemented for the `stdio/v1` profile of `wasi-proc-v3`; see [What is not covered](#what-is-not-covered).
+Status: implemented for the `posix/v1` profile of `wasi-proc-v3`: drive, pipes, child processes
+and recorded reads. See [What is not covered](#what-is-not-covered).
 
-A process proof is a RISC Zero receipt that one `wasi-proc-v3` run happened: this module, started
-from this invocation, read this input, and produced this output with this much fuel. A
-verifier checks the receipt instead of re-running the command. The code is in
-[`proofs/wasi`](../proofs/wasi/README.md). The statement builder and certificate checks are in
+A process proof is a RISC Zero receipt that one `wasi-proc-v3` run happened. The receipt says
+that this module ran from this invocation over this input, observed exactly this read set of the
+drive, log and accounts, and produced this output and these durable effects with this much fuel.
+A verifier checks the receipt instead of re-running the command, and a replica adopts the result
+as a derivation answer. The code is in [`proofs/wasi`](../proofs/wasi/README.md). The statement,
+witness and certificate code is in
 [`wasi-process-proof.ts`](../packages/materializer/src/wasi-process-proof.ts).
 
 ## The statement
@@ -13,141 +16,241 @@ verifier checks the receipt instead of re-running the command. The code is in
 Both proving engines commit the same journal, a fixed-order JSON object:
 
 ```json
-{"format":"chronolog-wasi-process-run/v1","profile":"wasi-proc-v3","io":"stdio/v1",
+{"format":"chronolog-wasi-process-run/v2","profile":"wasi-proc-v3","io":"posix/v1",
  "module":"cas:sha256-…","metered":"<sha256 of the metered module>"|null,"maxMemoryBytes":N,
- "preState":"…","input":"…","postState":"…","outputs":"…",
+ "preState":"…","input":"…","reads":"…","postState":"…","outputs":"…",
  "outcome":"exit|fuel_exhausted|stack_exhausted|trapped|module_rejected","exitCode":N|null,
  "fuel":{"limit":N,"used":N}}
 ```
 
 | Field | Meaning |
 | --- | --- |
-| `module` | Blob DAG root of the module bytes, as in a descriptor's `program` (`cas:sha256-…`) |
+| `module` | Blob DAG root of the root module's bytes (`cas:sha256-…`), also when the descriptor names a package |
 | `metered` | SHA-256 of the bytes the metering rewriter produced (`instrumentWasmModule`); `null` when it rejected the module |
-| `preState` | `H("chronolog-wasi-pre-state/v1", salt ‖ stableJson{args, cwd, env, fds:"stdio/v1", intentId, maxFuel, maxMemoryBytes, timeMs})`. `env` is the sorted `K=V` list the guest sees, `PWD` included |
+| `preState` | `H("chronolog-wasi-pre-state/v2", salt ‖ stableJson{args, cwd, env, executables, intentId, io, maxFuel, maxMemoryBytes, packageInodes, packages, queriesLog, timeMs, writes})` |
 | `input` | `H("chronolog-wasi-input/v1", salt ‖ stdin)` |
-| `outputs` | `H("chronolog-wasi-outputs/v1", stableJson(output))`, where `output` is exactly the runtime's result: `{exitCode, stdout, stderr, commands, writes, usage}` or `{rejected:"wasi:<outcome>"}` |
-| `postState` | `H("chronolog-wasi-post-state/v1", stableJson{commands, writes})`: the durable effects. Empty in `stdio/v1` |
-| `fuel` | `limit` is the effective `maxFuel`; `used` is the runtime meter's consumption (the limit when exhausted, 0 when rejected) |
+| `reads` | `H("chronolog-wasi-reads/v1", salt ‖ stableJson{entries, dirs, log, pure, users?})`: the read set the run observed, for every outcome |
+| `outputs` | `H("chronolog-wasi-outputs/v1", stableJson(output))`, where `output` is exactly the runtime's result: `{exitCode, stdout, stderr, cwd?, commands, writes, usage}` or `{rejected:"wasi:<outcome>"}` |
+| `postState` | `H("chronolog-wasi-post-state/v1", stableJson{commands, writes})`: the staged drive commands and topic writes a replica applies |
+| `fuel` | `limit` is the effective `maxFuel`; `used` is the root meter's consumption (the limit when exhausted, 0 when rejected) |
 
 `H(d, x)` is `SHA-256(u32be(len d) ‖ d ‖ 0x00 ‖ x)`. The salt is 32 bytes, zero for public
-inputs; a private salt hides low-entropy arguments and input from the receipt. `stableJson` sorts
-keys in UTF-16 order and writes strings as `JSON.stringify` does.
+inputs (derivations); a private salt hides low-entropy arguments, input and reads from the
+receipt. `stableJson` sorts keys in UTF-16 order and writes strings as `JSON.stringify` does.
+
+The pre-state names everything a run may depend on besides the drive:
+- `env`: the sorted `K=V` list the guest sees, `PWD` included, after the root package's tool
+  defaults;
+- `packages`: the descriptor's package map with valid `inputs.packages` overrides;
+- `executables`: every program the run resolved (`{package, bin, module, env}`: the package
+  reference, the binary name, the wasm blob root and the tool environment), the root included;
+- `writes`: the topics the run may write.
+
+The drive is a committed prolly tree. Its pre-state is bound through the read set: each entry
+the run opened, stat'ed, listed or deleted, with the digest of what it saw (`vfsEntryDigest`:
+kind, inode, version, mode, size, page root, target and mtime), and each listing with the digest
+of its child names. A replica checks the read set against its own drive the same way it checks
+a replayed run's (`validateWasiProcV3Reads`, prolly lookups without Wasm). The post-state is the
+staged commands and writes, which the reducer applies as it does for an executed run.
 
 `runWasiProcessForProof()` runs a process with the ordinary runtime and returns the journal its
-proof must commit. It refuses (`WASI_PROCESS_NOT_PROVABLE`) a run that used anything outside the
-profile: drive paths, CAS, topics, SQL, `spawn`, exception handling or any import the provable
-host does not implement.
+proof must commit, the observed read set and the witness the guest opens
+(`chronolog-wasi-proof-input/v2`):
+- the committed drive entries and listings the run observed;
+- every Merkle page-file node of the files it opened;
+- the recorded log and SQL answers;
+- the account lookups.
 
-## The provable host (`stdio/v1`)
+It refuses (`WASI_PROCESS_NOT_PROVABLE`) a run that called an import outside the profile, used
+exception handling, or got a topic answer whose key order is not canonical. It meters the root
+instance of the last attempt, so fuel stays exact when the runtime restarts a run to fetch a
+topic answer.
 
-`chronolog-wasi-proof-core` ports the runtime's host to Rust, bit for bit: argument and
-environment calls, clocks (fixed at `timeMs`), the deterministic random stream, standard
-streams (stdin, stdout and stderr, the 4 MiB cap), the `/` preopen, `chronolog_proc.sha256`,
-`sha1`, `last_out_len`, `read_last_out`, and `wasi_ext` `dup2`, `proc_ids`, `sig_next`, `tty_get`
-and `tty_set`. Host fuel charges, the fuel global synchronization, the order of range faults and
-the trap classification (`fuel_exhausted` when the fuel global is at or below zero, then
-`stack_exhausted` above the weighted depth 1024, else `trapped`) follow `wasi-proc-v3.ts`. A call
-the profile does not cover stops the guest: nothing is proved rather than something different.
+## The provable host (`posix/v1`)
 
-The metering rewriter is also ported (`meter.rs`). For a module and memory limit it produces
-the same bytes as `instrumentWasmModule`. That makes fuel engine-independent: every engine runs
-the same metered program, so `fuel.used` is the same number in the runtime, in the reference
-interpreter and in the translated jet.
+`chronolog-wasi-proof-core` ports the runtime's host to Rust, bit for bit:
+- **Process calls:** argument, environment, clock and random calls.
+- **Files:** standard streams; the `/` preopen; `/dev` (`null`, `zero`, `full`, `stdin`,
+  `stdout`, `stderr`); `/tmp`; `/pkg/<name>`.
+- **The `/mnt` drive** (`vfs.rs`, the `DemandVfs` port): open, read, write, seek, truncate,
+  stat, readdir, mkdir, unlink, rmdir and rename over the committed entries, with the overlay
+  and staged commands. Page files are read from the witness and every node is checked against
+  its CAS hash, so a forged witness stops the guest (`WITNESS_FORGED`).
+- **`chronolog_proc`:** `sha256`, `sha1`, `last_out_len`, `read_last_out`, `user_lookup`,
+  `topic_write`, `log_query`, `sql_query`, `source_query`, `sql_exec`, `source_push` and
+  `spawn`. Answers come from the witness and are recorded in the read set exactly as the
+  runtime records them.
+- **`wasi_ext`:** `pipe`, `dup2`, `posix_spawn` (file actions dup2, close, env, cwd), `waitpid`,
+  `proc_ids`, `sig_next`, `tty_get` and `tty_set`. Pipe ends are reference-counted endpoints of
+  one local network per process tree, as in `wasi-ext.ts`; a child runs to completion inside
+  `posix_spawn` on the inherited descriptor table, which is released when it finishes.
+
+Host fuel charges, the fuel global synchronization, the order of range faults and the trap
+classification follow `wasi-proc-v3.ts`. A child's trap ends the whole run, and each level
+classifies it with its own globals: `fuel_exhausted` when the fuel global is at or below zero,
+then `stack_exhausted` above the weighted depth 1024, else `trapped`. A call the profile does not
+cover stops the guest (`UNSUPPORTED_IMPORT`): nothing is proved rather than something different.
+The metering rewriter is also ported (`meter.rs`), so every engine runs the same metered program
+and `fuel.used` is the same number everywhere.
 
 ## Two engines, one journal
 
-**Reference** (`guest/src/bin/wasi-reference.rs`). One pinned image proves any module. The guest
-receives the module bytes, hashes them into the blob DAG root, meters them, validates them and
-interprets the metered module with wasmi (2.0.6, portable dispatch). The image id never changes
-with the module, so verifiers pin a single image, like the sequence guests.
+**Reference** (`guest/src/bin/wasi-reference.rs`). One pinned image proves any `posix/v1` run,
+children included: the guest receives the root module and every executable, hashes each into its
+blob DAG root, meters and validates it, and interprets it with wasmi (2.0.6, portable dispatch).
+The image id never changes with the module, so verifiers pin a single image.
 
 **Jet** (`guest-jet`). The metered module is translated ahead of time to C with wasm2c and
 compiled for RV32IM with clang, then linked into a guest that shares the host, outcome mapping
-and journal code with the reference. Each module gets its own image. The image id is bound to
-the translation:
-
-- the module's blob DAG root, the metered digest and `maxMemoryBytes` are constants in the
-  binary, and the guest commits them in the journal;
-- the translator pin (`chronolog-wasi-jet-translator/v1`) is a digest over the wasm2c binary
-  and version, the clang and llvm-ar binaries, the wasm2c flags, the vendored `wasm-rt.h`, the
-  freestanding headers, the jet runtime, the guest source and its lockfile. It is stored in the
-  ELF (`.rodata.chronolog_jet_translator`) and in the build record;
-- the jet build record (`chronolog-wasi-jet-build/v1`) names module, metered digest, memory limit,
-  translator pin and image id. Anyone holding the module rebuilds the jet with
+and journal code with the reference. A jet runs one module: a run that spawns a child is
+refused in a jet and proved by the reference image. The image id is bound to the translation:
+- the module's blob DAG root, the metered digest and `maxMemoryBytes` are constants in the binary;
+- the translator pin (`chronolog-wasi-jet-translator/v1`) is a digest over the wasm2c binary and
+  version, the clang and llvm-ar binaries, the wasm2c flags, the vendored headers, the jet
+  runtime, the guest source and its lockfile (`chronolog-wasi-prover translator` prints it; the
+  build pins it as `WASI_PROCESS_JET_TRANSLATOR`);
+- the jet build record (`chronolog-wasi-jet-build/v2`) names the modules it runs, the memory
+  limit, the translator pin and the image id. Anyone holding the module rebuilds the jet with
   `chronolog-wasi-prover jet-build` and gets the same image id.
 
 A verifier accepts the reference image always and a jet image only when it trusts the build
-record, by rebuilding it or by trusting whoever did. The certificate's `image` field is a claim
-and is never trusted by itself.
+record, by rebuilding it or by trusting whoever did (`trustedJetImages`, data). The certificate's
+`image` field is a claim and is never trusted by itself.
 
-**Equivalence.** The jet runs the same metered bytes, so fuel is identical by construction; the
-fuel global, depth global and grow flag are read through wasm2c's exported globals. A trap ends
-the guest through the shared outcome mapping (wasm2c's trap handler never returns). Linear
-memory is reserved at its declared maximum, so `memory.grow` fails exactly when the runtime's
-does. Floating point is soft float in the zkVM: IEEE-exact for the operations Wasm defines
-(`nearbyint` is `rint`, round half to even). NaN payloads are canonicalized by the rewriter.
-`-ffp-contract=off` forbids fused operations. The evidence is differential, not a proof of the
-translator:
+**Equivalence.** The evidence is differential:
+- `proofs/wasi/fixtures/cases.json` pins 37 runs. Each case is a scenario (module, drive files,
+  packages, accounts, topic answers, invocation) with the witness and the journal the runtime
+  produces. The scenarios include:
+  - every outcome, an unprovable import and a `zk_verify` call;
+  - drive reads, listings with mtimes, writes, appends, mkdir, rename, unlink, a missing path,
+    an unmounted drive and `/tmp` with a working-directory change;
+  - two-stage `posix_spawn` pipelines, a failing child, a missing package and nested pipelines
+    inside a `chronolog_proc.spawn` child;
+  - spawn environments;
+  - log, SQL and account reads, staged writes, a salted run and fuel exhaustion mid-listing;
+  - a small `no_std` pipeline (`fixtures/pipeline`: drive read, pipe, child, waitpid, drive
+    write).
 
-- `proofs/wasi/fixtures/cases.json` pins the journal of 15 runs (a C command built with WASI SDK,
-  a Rust coreutil using `chronolog_proc.sha256` and floats, and WAT cases for every outcome:
-  fuel exhaustion in a loop and in a host call, recursion, a trap after output, `proc_exit`,
-  memory growth past the maximum, float edge cases, a rejected module and an unprovable import).
-  `wasi-process-proof.test.ts` checks the TypeScript runtime produces each journal;
-  `reference_matches_the_runtime_journals` checks the native reference engine does;
-- `chronolog-wasi-prover execute` and `prove` recompute the native reference journal for every zkVM
-  run and refuse to report a diverging one (`ENGINE_DIVERGENCE`). Every case was executed in the
-  zkVM on both guests and committed the pinned journal;
-- implementation mutations are detected by those checks: reading the jet's fuel global off by
-  one, ignoring the depth global when classifying a trap, letting `memory.grow` pass the
-  declared maximum, and rounding `nearest` by truncation each made the jet's zkVM journal
-  diverge (`ENGINE_DIVERGENCE` on `filter-count`, `recurse`, `grow` and `float`); dropping the
-  base host-call charge made `reference_matches_the_runtime_journals` fail; on the TypeScript
-  side the fuel and profile-guard mutations in `tools/mutations/wasm.json` fail
-  `wasi-process-proof.test.ts`;
-- the metering port produces byte-identical output to `instrumentWasmModule` on
-  chronolog-filter, jq, wcc, the Chronolog OS shell and sqlite3.
+  `wasi-process-proof.test.ts` checks the TypeScript runtime produces each journal and witness;
+  `reference_matches_the_runtime_journals` checks the native reference engine commits the same
+  journal from the witness alone;
+- `chronolog-wasi-prover execute` and `prove` recompute the native reference journal for every
+  zkVM run and refuse to report a diverging one (`ENGINE_DIVERGENCE`);
+- implementation mutations in `tools/mutations/wasm.json` are killed by their designated tests:
+  - an off-by-one fuel reading, and metering the first attempt instead of the last;
+  - a missing profile guard;
+  - listings that do not record their children, and an entry digest without mtime;
+  - a `zk_verify` call without its fixed charge;
+  - adoption that does not bind the executables' tool environments.
 
 ## Certificates
 
+Receipts and journals are public blob DAGs named by reference, as in page-observation
+certificates, so a certificate is small and its blobs travel as CAS nodes:
+
 ```ts
 {
-  format: 'chronolog-wasi-process-proof/v1',
-  journal: string,                 // the journal text, byte for byte
-  outputJson?: string,             // the disclosed output; must hash to `outputs`
+  format: 'chronolog-wasi-process-proof/v2',
   proof: {
     profile: 'risc0-wasi/v1', engine: 'reference' | 'jet',
-    image: string,                 // RISC Zero image id (claim)
-    receipt: string,               // base64 bincode succinct receipt
-    jet?: { format: 'chronolog-wasi-jet-build/v1', module, metered, maxMemoryBytes, translator, imageId },
+    verifierRef: string,             // the pinned verifier (WASI_PROCESS_VERIFIER_CAS_REF)
+    image: string,                   // RISC Zero image id (claim)
+    receiptRef: string, journalRef: string,
+    jet?: { format: 'chronolog-wasi-jet-build/v2', modules, maxMemoryBytes, translator, imageId },
   },
+  executables: [{ package, bin, module, env }],   // what the pre-state commits
+  outputRef?: string,                // disclosed output (stable JSON); must hash to `outputs`
+  readsRef?: string,                 // disclosed read set (stable JSON); must hash to `reads`
 }
 ```
 
+A packet is `{ certificate, nodes }`; as page-observation evidence it is kind `process-proof`.
+`putWasiProcessProof()` puts the blobs, and `wasiProcessProofBundle()` gives the self-contained
+form `{ certificate, blobs }` that `zk verify` reads. `chronolog-wasi-prover prove` writes
+`receipt.bin`, `journal.json`, `output.json`, `reads.json` and `proof.json`;
+`tools/wasi-process-proof.ts certify` turns them into a certificate and a bundle.
+
 The receipt profile is the one every Chronolog receipt uses (`proofs/common`): one succinct
 STARK under the pinned recursion root, Poseidon2 only, no fake, composite or Groth16 receipts.
-`verifyWasiProcessProof()` checks the receipt through a caller-supplied verifier (the pinned
-verifier WASM for the reference image), the jet record against the statement, the disclosed
-output against `outputs` and `postState`, and optionally the expected module and invocation.
+`verifyWasiProcessProof()` checks, in this order:
+1. the certificate format and pinned verifier reference;
+2. the engine: the pinned reference image, or a trusted jet whose build record names the
+   statement's module, memory limit and the pinned translator;
+3. the expected module and invocation;
+4. the disclosed output against `outputs` and `postState`;
+5. the disclosed read set against `reads`;
+6. last, the receipt, with the pinned verifier Wasm under the caller's fuel meter.
 
-A certificate is self-contained, so it travels in a page-observation packet as
-`{ certificate, nodes: [] }`. For a page-observation certificate it is the evidence that a
-`wasi-proc-v3` derivation produced its output; a receiver checks it instead of replaying the
-command. Evidence kind `process-proof` is not yet registered in the page-observation verifier.
+No step takes a caller callback.
+
+## Adoption
+
+A `DerivationTable` with `proofs` takes a proven answer for a `wasi-proc-v3` derivation
+instead of running it, under every policy (no signer is trusted; basis `proven`).
+`adoptWasiProcessProof()` binds the proof to the request on this replica:
+- every committed executable must resolve to the same module and tool environment in this CAS;
+- the root executable must be the descriptor's program;
+- the statement must name the invocation the descriptor and inputs give (zero salt);
+- output and read set must be disclosed.
+
+The table then validates the observed read set against the request's context, as it validates a
+claimed one. The answer's read set is what executing it reports (the observed set for an exit,
+none for a rejection), so executing and adopting replicas store the same roots. A proof that does
+not bind or verify is reported (`onProofRejected`) and the derivation resolves as before: an
+executing replica runs it, and a claims-only replica waits.
 
 ## Verifier
 
-`proofs/wasi/verifier` builds the portable verifier: the library ABI of the other Chronolog
-verifiers (`chronolog_zk_verify` for the pinned reference image, `chronolog_zk_verify_image` for
-an explicitly named jet image) and the `zk` WASI command Chronolog OS installs as `/pkg/zk`.
+`proofs/wasi/verifier` builds the portable verifier:
+- the import-free library the TypeScript runtime meters (`assets/wasi-process-verifier.wasm`, its
+  metered form and their digests pinned in `wasi-process-proof-artifact.ts`), with
+  `chronolog_zk_verify` for the pinned reference image and `chronolog_zk_verify_image` for an
+  explicitly named jet image;
+- the `zk` WASI command Chronolog OS installs as `/pkg/zk`.
+
+**In-OS verification.** Interpreting the verifier inside a process costs about 522 M fuel,
+above the default 500 M budget. The runtime therefore provides `chronolog_proc.zk_verify`
+(`ZK_VERIFY_FUEL`, a fixed 20 M charge plus the per-byte host charge), and `zk verify` costs
+about 70 M in all:
+- it runs the pinned verifier natively on a fixed verifier budget (`ZK_VERIFY_BUDGET`, 4 M
+  sandbox units; one receipt uses 51,403), so the verdict is a function of the bytes;
+- it returns 1 (valid), 0 (invalid), -2 (bad arguments) or -3 (over the fixed budget);
+- a runtime started without the pinned verifier (`zkVerifier` option) faults rather than
+  answering.
+
+`zk verify` uses it by default; `--portable` runs the verifier compiled into the command. Both
+metering rewriters admit the import, so the reference cannot prove a false `module_rejected`
+for a module that imports it; the `posix/v1` host refuses the call, so a run that calls
+`zk_verify` is not itself provable (that would need recursion).
 
 ## Measurements
 
 One machine (16 threads, 30 GB, CPU prover through `r0vm` 3.1.0, `RISC0_PROVER=ipc`), shared
-with other jobs at a load average of about 45 during the proofs, so wall times are upper bounds;
-cycle counts are exact. User cycles from `chronolog-wasi-prover execute`; every run committed
-the same journal on both guests.
+with other jobs, so wall times are upper bounds; cycle counts are exact.
+
+**posix/v1 runs** (statement v2, from `chronolog-wasi-prover execute` and `prove`):
+
+| Run | Fuel used | Reference user / total cycles | Segments | Proving |
+| --- | ---: | ---: | ---: | --- |
+| `pipeline` (1.9 KB `no_std` module): drive read, pipe, `/pkg` child, waitpid, drive write | 1,474 | 2,364,979 / 3,735,552 | 8 at po2 19 | 23 min 10 s, 4.8 GB peak RSS, 224,672-byte receipt |
+| `drive-cat` (121 KB Rust `tool` module) | 18,159 | 41,506,608 / 47,710,208 | 46 at po2 20 | not proved |
+
+The reference's fixed per-module cost dominates small runs: a child program is hashed, metered
+and validated in the guest like the root. Keep provable programs small (`no_std`, raw imports, a
+small stack), or use a jet for a single-module run.
+
+Verifying the `pipeline` receipt:
+- `verifyWasiProcessProof` (TypeScript, pinned verifier Wasm): 51,403 sandbox fuel units and about
+  100 ms, against the fixed `ZK_VERIFY_BUDGET` of 4,000,000;
+- `zk verify` in a `wasi-proc-v3` process through `chronolog_proc.zk_verify`: about 69.9 M fuel
+  (between 69,843,750 and 70,000,000), 14% of the default 500 M budget. 20,000,000 is the fixed
+  charge; the rest (49.9 M metered instructions) is the guest decoding the 302 KB bundle and
+  hashing its blob DAGs;
+- `zk verify --portable` (the verifier interpreted in the process): over the default 500 M
+  (stage 1 measured about 522 M, 0.3–0.7 s).
+
+**stdio runs** (stage 1, statement v1 image; the engines' per-module and per-instruction costs
+are unchanged):
 
 | Run | Fuel used | Reference cycles | Jet cycles | Ratio |
 | --- | ---: | ---: | ---: | ---: |
@@ -171,9 +274,6 @@ Proving `chronolog-filter --count` (succinct receipt, 224,526 bytes either way):
 | Reference, po2 20 | 8 | 8,388,608 | 50 min 28 s | 9.6 GB |
 | Jet, po2 18 | 1 | 262,144 | 2 min 11 s | 2.4 GB |
 
-Verifying either receipt with the `zk` command (1.5 MB WASI) under the runtime's fuel meter
-costs about 522 M metered instructions, 0.3–0.7 s.
-
 That is 23x faster wall time (32x fewer total cycles; the jet's time is dominated by the fixed
 recursion to a succinct receipt). Building the jet took 23 s for the first module after the
 guest's dependencies were compiled, and rebuilding it in another directory or target produced
@@ -182,10 +282,15 @@ the same image id. Proving time grows with segments, so for the 49 KB runs the c
 
 ## What is not covered
 
-- Runs that touch the drive, CAS, topics, SQL, sockets, `spawn`/`posix_spawn`, the log, or
-  exception handling. These need the read set in the statement and are refused today.
-- `wasi-proc-v3` quanta (Asyncify continuations) and multi-instance process trees.
-- The translator is not verified; jet equivalence rests on the differential cases and on
-  determinism of the pinned toolchain. Reproducibility of the jet image across machines was not
-  checked (one machine built every jet).
-- The TypeScript verifier has no jet path built in; callers pass `verifyJet`.
+- **Imports outside the profile:** CAS reads (`cas_get`, `cas_put`), `deflate_raw` and
+  `inflate_raw`, sockets, `mmap`, `poll_oneoff`, spawning a program by CAS reference,
+  non-integer JSON numbers in topic answers, and exception handling.
+- **Quanta.** `wasi-proc-v3` quanta (Asyncify continuations: one quantum from a pre-snapshot
+  commitment to a post-snapshot commitment) are refused. The quantum runtime is a separate
+  1,655-line path whose snapshot format would need its own port.
+- **Children in a jet.** A jet runs one module; proving a pipeline with jets needs one
+  translation per module and unwinding a child's `proc_exit` back to its parent's `posix_spawn`.
+- **The translator is not verified.** Jet equivalence rests on the differential cases and on
+  determinism of the pinned toolchain.
+- **Disclosed output size.** Disclosed outputs and read sets are limited to one blob tree level
+  (1 MiB).
