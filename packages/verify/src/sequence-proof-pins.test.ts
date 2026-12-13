@@ -15,15 +15,23 @@ import { createSequenceRecordsGenesis } from '../../materializer/src/std/sequenc
 import { instrumentWasmModule } from '../../materializer/src/wasm-sandbox.js'
 import {
   SEQUENCE_AUTH_IMAGE_ID, SEQUENCE_EXTERNAL_AUTH_IMAGE_ID, SEQUENCE_IMAGE_ID, SEQUENCE_METERED_VERIFIER_SHA256,
-  SEQUENCE_VERIFIER_CAS_REF, SEQUENCE_VERIFIER_SHA256,
+  SEQUENCE_PAGE_AUTH_IMAGE_ID, SEQUENCE_PAGE_IMAGE_ID, SEQUENCE_VERIFIER_CAS_REF, SEQUENCE_VERIFIER_SHA256,
 } from '../../materializer/src/sequence-proof-artifact.js'
 import { SEQUENCE_BUILD_INPUTS_FILE, sequenceProofInputsDigest } from '../../../tools/sequence-proof-inputs.js'
 
 const root = fileURLToPath(new URL('../../../', import.meta.url))
 const fixtures = `${root}proofs/sequence/fixtures/`
+const pageFixtures = `${root}proofs/sequence/page/fixtures/`
 const assets = `${root}packages/materializer/assets/`
 const REPAIR = 'stale sequence-proof artifacts: run node tools/regenerate-sequence-proof.mjs'
 const sha256 = (bytes: Uint8Array) => createHash('sha256').update(bytes).digest('hex')
+
+/** A top-level Rust function's text (rustfmt layout: it ends at the first `}` in column 0), without `pub`. */
+function rustFunction(source: string, name: string): string | null {
+  const start = new RegExp(`^(?:pub )?fn ${name}\\b`, 'mu').exec(source)
+  if (start === null) return null
+  return source.slice(start.index, source.indexOf('\n}\n', start.index) + 2).replace(/^pub /u, '')
+}
 
 /** The records genesis the current standard program produces for the same writers and salt. */
 async function currentGenesis(bytes: Uint8Array): Promise<Uint8Array> {
@@ -69,5 +77,25 @@ describe('Committed sequence-proof artifacts match their sources', () => {
     })
     expect(bundle.verifierSha256, REPAIR).toBe(SEQUENCE_VERIFIER_SHA256)
     for (const [name, digest] of Object.entries(bundle.files)) expect(sha256(await readFile(`${fixtures}${name}`)), name).toBe(digest)
+  })
+
+  it('the page guests\' copy of the v2 CBOR and expression rules equals the v2 core', async () => {
+    const copy = await readFile(`${root}proofs/sequence/page/core/src/shared.rs`, 'utf8')
+    const core = await readFile(`${root}proofs/sequence/core/src/lib.rs`, 'utf8')
+    const names = [...copy.matchAll(/^(?:pub )?fn (\w+)/gmu)].map(m => m[1]!)
+    expect(names.length).toBeGreaterThan(10)
+    for (const name of names) expect(rustFunction(copy, name), `page/core/src/shared.rs fn ${name} differs from core/src/lib.rs`).toBe(rustFunction(core, name))
+  })
+
+  it('every committed page receipt was proven by the current page images', async () => {
+    const bundle = JSON.parse(await readFile(`${pageFixtures}receipt-bundle.json`, 'utf8')) as {
+      images: { project: number[]; authenticate: number[] }
+      verifierSha256: string
+      files: Record<string, string>
+    }
+    const repair = 'stale page proof fixtures: run node tools/regenerate-page-proof.mjs'
+    expect(bundle.images, repair).toEqual({ project: SEQUENCE_PAGE_IMAGE_ID, authenticate: SEQUENCE_PAGE_AUTH_IMAGE_ID })
+    expect(bundle.verifierSha256, repair).toBe(SEQUENCE_VERIFIER_SHA256)
+    for (const [name, digest] of Object.entries(bundle.files)) expect(sha256(await readFile(`${pageFixtures}${name}`)), name).toBe(digest)
   })
 })

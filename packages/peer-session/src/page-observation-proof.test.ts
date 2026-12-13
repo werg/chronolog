@@ -1,75 +1,145 @@
 import { readFile } from 'node:fs/promises'
-import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
-import { putSequenceProof, SEQUENCE_VERIFIER_CAS_REF, type ProofObservationCertificate, type SequenceProjection } from '@chronolog/materializer'
-import { describe, expect, it } from 'vitest'
+import { base64ToBytes, hexToBytes } from '@chronolog/canonical'
+import { decodeKernelCbor } from '@chronolog/kernel'
+import { SEQUENCE_VERIFIER_CAS_REF, type PageSequenceProgram, type PageSequenceProofBundle } from '@chronolog/materializer'
+import { MemoryBytesStore } from '@chronolog/records'
+import { afterEach, describe, expect, it } from 'vitest'
 import { LogApplicationSession } from './log-application.js'
 import { LogService, createLog, createLogIdentity } from './log-session.js'
-import { decodePageObservationPacket, encodePageObservationPacket, proofPacket, verifyPageObservation } from './page-observation.js'
+import type { DomainLogGenesis } from './log-session-types.js'
+import {
+  createPageProofObservation, decodePageObservationPacket, encodePageObservationPacket, verifyPageObservation,
+  type PageProofCertificate,
+} from './page-observation.js'
 
-const fixtures = new URL('../../../proofs/sequence/fixtures/', import.meta.url)
+/**
+ * Page-fact proofs end to end, from the checked-in receipts (no proving here): a real page's private
+ * ballots (tools/page-sequence-fixture.ts), proven by the pinned page guests
+ * (tools/regenerate-page-proof.mjs). The expected tally is the page's own reducer fold.
+ */
+const fixtures = new URL('../../../proofs/sequence/page/fixtures/', import.meta.url)
 const verifierWasm = () => readFile(new URL('../../materializer/assets/sequence-verifier.wasm', import.meta.url))
+const text = async (name: string) => readFile(new URL(name, fixtures), 'utf8')
+const bytes = async (name: string) => new Uint8Array(await readFile(new URL(name, fixtures)))
 
-/** The checked-in receipts (no proving here): an authenticated batch and the `authorization` projection over it. */
-async function fixturePacket() {
-  const get = async (name: string) => ({ receipt: await readFile(new URL(`${name}.receipt`, fixtures)), journal: await readFile(new URL(`${name}.journal`, fixtures)) })
-  const bundle = { projection: await get('authorization'), authentication: [await get('authenticate')] }
-  const statement = JSON.parse(new TextDecoder().decode(bundle.projection.journal)) as SequenceProjection
-  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const refs = await putSequenceProof(cas, bundle)
-  const certificate: ProofObservationCertificate = {
-    format: 'chronolog-observation/v1', source: statement.source,
-    proof: { profile: 'risc0-sequence/v1', verifierRef: SEQUENCE_VERIFIER_CAS_REF, ...refs },
-    projection: { kind: 'sequence', program: { ...statement.program, profile: statement.program.profile } },
-    coverage: statement.coverage, result: { present: true, value: statement.output },
+interface Source { readonly genesis: DomainLogGenesis; readonly logId: string; readonly domain: string; readonly label: string; readonly seeds: { readonly service: string; readonly owner: string }; readonly program: PageSequenceProgram }
+async function fixture() {
+  const raw = JSON.parse(await text('page-source.json')) as Omit<Source, 'genesis'> & { genesis: string }
+  const source: Source = { ...raw, genesis: decodeKernelCbor(base64ToBytes(raw.genesis)) as DomainLogGenesis }
+  const bundle: PageSequenceProofBundle = {
+    projection: { receipt: await bytes('page-tally.receipt'), journal: await bytes('page-tally.journal') },
+    authentication: [{ receipt: await bytes('page-authenticate.receipt'), journal: await bytes('page-authenticate.journal') }],
   }
-  return { packet: await proofPacket(certificate, cas), statement, bundle, certificate }
+  const expected = JSON.parse(await text('page-tally.expected.json')) as Record<string, number>
+  const witness = JSON.parse(await text('page-tally.json')) as { batches: { facts: { payload: number[] }[] }[] }
+  return { source, bundle, expected, payloads: witness.batches[0]!.facts.map(f => Uint8Array.from(f.payload)) }
 }
 
-describe('sequence-proof evidence on page logs', () => {
-  it('verifies the checked-in receipts as an outsider, with only the packet and the pinned verifier', async () => {
-    const { packet, statement } = await fixturePacket()
-    // The packet never carries the verifier: the receiver brings its own pinned bytes
+const contains = (haystack: Uint8Array, needle: Uint8Array): boolean => {
+  outer: for (let i = 0; i + needle.length <= haystack.length; i++) {
+    for (let j = 0; j < needle.length; j++) if (haystack[i + j] !== needle[j]) continue outer
+    return true
+  }
+  return false
+}
+
+const opened: { close(): Promise<void> }[] = []
+afterEach(async () => { for (const s of opened.splice(0).reverse()) await s.close().catch(() => undefined) })
+
+describe('page-fact proofs', () => {
+  it('lets an outsider verify a secret tally from the packet and the pinned verifier alone, never seeing a ballot', async () => {
+    const { source, bundle, expected, payloads } = await fixture()
+    const packet = await createPageProofObservation({ genesis: source.genesis, domain: source.domain, program: source.program, bundle })
+    const certificate = packet.certificate as PageProofCertificate
+    expect(certificate).toMatchObject({ source: source.logId, page: { profile: 'page-proof/v1', domain: 'ballots' }, proof: { profile: 'risc0-page/v1' }, result: { present: true, value: expected } })
+    // Neither a fact nor the verifier travels: only the genesis, receipts and journals
+    expect(packet.nodes.some(n => payloads.some(p => contains(n.bytes, p.subarray(0, 256))))).toBe(false)
     expect(packet.nodes.some(n => `cas:sha256-${n.hash}` === SEQUENCE_VERIFIER_CAS_REF)).toBe(false)
-    const verdict = await verifyPageObservation(decodePageObservationPacket(encodePageObservationPacket(packet)), { verifierWasm: await verifierWasm() })
-    expect(verdict).toMatchObject({ source: statement.source, domain: null, evidence: 'sequence-proof', result: { present: true, value: statement.output } })
-    expect(verdict.coverage.ids).toEqual(statement.coverage)
-    // Without the verifier there is no verdict, and other bytes are not the verifier
-    await expect(verifyPageObservation(packet)).rejects.toThrow()
+    const verdict = await verifyPageObservation(decodePageObservationPacket(encodePageObservationPacket(packet)), { verifierWasm: await verifierWasm(), source: source.logId })
+    expect(verdict).toMatchObject({ source: source.logId, domain: 'ballots', evidence: 'page-proof', result: { present: true, value: expected }, consent: null })
+    expect(verdict.coverage.count).toBe(payloads.length)
+    // No verifier, other bytes, or a recipient check without consent: no verdict
+    await expect(verifyPageObservation(packet)).rejects.toThrow('PAGE_OBSERVATION_VERIFIER_REQUIRED')
     await expect(verifyPageObservation(packet, { verifierWasm: new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]) })).rejects.toThrow('PAGE_OBSERVATION_VERIFIER_MISMATCH')
+    await expect(verifyPageObservation(packet, { verifierWasm: await verifierWasm(), recipient: 'ab'.repeat(32) })).rejects.toThrow('PAGE_OBSERVATION_NOT_CONSENTED')
   }, 120_000)
 
-  it('rejects a genuine receipt bound to another source, output, coverage or program', async () => {
-    const { packet, certificate } = await fixturePacket()
+  it('rejects a changed result, program, domain, source or receipt', async () => {
+    const { source, bundle, expected } = await fixture()
     const wasm = await verifierWasm()
-    const program = certificate.projection.program
-    for (const changed of [
-      { ...certificate, source: 'ff'.repeat(32) },
-      { ...certificate, result: { present: true as const, value: !certificate.result.value } },
-      { ...certificate, coverage: certificate.coverage.slice(1) },
-      { ...certificate, projection: { kind: 'sequence' as const, program: { ...program, filter: { op: 'literal' as const, value: false } } } },
-    ]) await expect(verifyPageObservation({ ...packet, certificate: changed }, { verifierWasm: wasm })).rejects.toThrow()
-    // A page that expects another source refuses it before verifying
-    await expect(verifyPageObservation(packet, { verifierWasm: wasm, source: 'ee'.repeat(32) })).rejects.toThrow('PAGE_OBSERVATION_SOURCE_MISMATCH')
+    const packet = await createPageProofObservation({ genesis: source.genesis, domain: source.domain, program: source.program, bundle })
+    const certificate = packet.certificate as PageProofCertificate
+    const verify = (c: PageProofCertificate, nodes = packet.nodes) => verifyPageObservation({ certificate: c, nodes }, { verifierWasm: wasm })
+    await expect(verify({ ...certificate, result: { present: true, value: { ...expected, yes: (expected.yes ?? 0) + 1 } } })).rejects.toThrow('PAGE_OBSERVATION_STATEMENT_MISMATCH')
+    await expect(verify({ ...certificate, coverage: { ...certificate.coverage, count: certificate.coverage.count + 1 } })).rejects.toThrow('PAGE_OBSERVATION_STATEMENT_MISMATCH')
+    // Another program (every ballot, not each voter's last) is not what the receipts prove
+    const { distinct: _distinct, ...everyBallot } = source.program
+    await expect(verify({ ...certificate, projection: { kind: 'page-sequence', program: everyBallot } })).rejects.toThrow('PAGE_SEQUENCE_STATEMENT_MISMATCH')
+    // The public domain has another label than the ballots' key group
+    await expect(verify({ ...certificate, page: { ...certificate.page, domain: 'app' } })).rejects.toThrow('PAGE_SEQUENCE_STATEMENT_MISMATCH')
+    // An authentication receipt in the projection's place, or a projection without its authentication
+    await expect(verify({ ...certificate, proof: { ...certificate.proof, projection: certificate.proof.authentication[0]! } })).rejects.toThrow()
+    await expect(createPageProofObservation({ genesis: source.genesis, domain: source.domain, program: source.program, bundle: { ...bundle, authentication: [bundle.projection] } })
+      .then(p => verifyPageObservation(p, { verifierWasm: wasm }))).rejects.toThrow()
+    // The proof names its source: another page's genesis is not it
+    const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const other = await createLog(service, { watermarkLagMs: 0, creator: createLogIdentity(), domains: source.genesis.domains })
+    await expect(createPageProofObservation({ genesis: other, domain: source.domain, program: source.program, bundle })).rejects.toThrow('PAGE_OBSERVATION_SOURCE_MISMATCH')
   }, 120_000)
 
-  it('receives proof evidence on a page log, and attaches only receipts about that page', async () => {
-    const { packet, statement, bundle, certificate } = await fixturePacket()
-    const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
-    const owner = createLogIdentity()
-    const genesis = await createLog(service, { watermarkLagMs: 0, creator: owner, domains: [{ domain: 'poll', label: 'public', isDefaultDomain: true, topics: ['votes'], order: 'arrival' }] })
-    const app = await LogApplicationSession.open({ genesis, identity: owner, host: service, store: new MemoryBytesStore(), syncIntervalMs: 0 })
-    try {
-      await expect(app.observations.receive(packet)).rejects.toThrow()
-      await expect(app.observations.useVerifier(new Uint8Array([1, 2, 3]))).rejects.toThrow('PAGE_OBSERVATION_VERIFIER_MISMATCH')
-      await app.observations.useVerifier(await verifierWasm())
-      await app.observations.connect({ name: 'authorized', source: statement.source, domain: null, projection: certificate.projection })
-      await app.observations.receive(packet)
-      expect(await app.observations.get('authorized')).toMatchObject({ status: 'verified', evidence: 'sequence-proof', result: { present: true, value: statement.output } })
-      // The fixture proves a statement about another source: it can't be attached as this page's proof
-      await app.observations.defineExport({ name: 'tally', domain: 'poll', projection: { kind: 'query', topic: 'votes', input: null } })
-      const { proof: _proof, ...unproved } = certificate
-      await expect(app.observations.attachProof('tally', { certificate: unproved, bundle })).rejects.toThrow('PAGE_OBSERVATION_SOURCE_MISMATCH')
-      await expect(app.observations.share('tally', { evidence: 'proof' })).rejects.toThrow('PAGE_OBSERVATION_PROOF_UNAVAILABLE')
-    } finally { await app.close() }
-  }, 120_000)
+  it('attaches an owner-run proof to a page export, delivers it through the outbox with on-log consent, and the receiver verifies it', async () => {
+    const { source, bundle, expected } = await fixture()
+    const wasm = await verifierWasm()
+    // Reopen the fixture's page (its test-only keys): same genesis, same log id, a fresh service store
+    const service = new LogService({ identity: createLogIdentity({ signingSeed: hexToBytes(source.seeds.service) }), store: new MemoryBytesStore() })
+    await service.openLog({ genesis: source.genesis, facts: [] })
+    const ownerIdentity = createLogIdentity({ signingSeed: hexToBytes(source.seeds.owner) })
+    const open = async (genesis: DomainLogGenesis, identity = createLogIdentity()) => {
+      const app = await LogApplicationSession.open({ genesis, identity, host: service, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+      await app.sync()
+      opened.push(app)
+      return app
+    }
+    const owner = await open(source.genesis, ownerIdentity)
+    expect(owner.logId).toBe(source.logId)
+    const receiverIdentity = createLogIdentity()
+    const receiver = await open(await createLog(service, { watermarkLagMs: 0, creator: receiverIdentity }), receiverIdentity)
+    const strangerIdentity = createLogIdentity()
+    const stranger = await open(await createLog(service, { watermarkLagMs: 0, creator: strangerIdentity }), strangerIdentity)
+
+    await owner.observations.defineExport({ name: 'secret-tally', domain: source.domain, projection: { kind: 'page-sequence', program: source.program } })
+    await expect(owner.observations.share('secret-tally')).rejects.toThrow('PAGE_OBSERVATION_PROOF_UNAVAILABLE')
+    // A proof of another program is refused for this export
+    await owner.observations.defineExport({ name: 'every-ballot', domain: source.domain, projection: { kind: 'page-sequence', program: { ...source.program, distinct: { op: 'field', path: ['id'] } } } })
+    await expect(owner.observations.attachProof('every-ballot', { bundle, verifierWasm: wasm })).rejects.toThrow('PAGE_OBSERVATION_STATEMENT_MISMATCH')
+    const attached = await owner.observations.attachProof('secret-tally', { bundle, verifierWasm: wasm })
+    expect(attached).toMatchObject({ evidence: 'page-proof', result: { value: expected } })
+
+    // Delivery needs the outbox and the source's signed consent naming the receiver
+    await owner.outbox.install('app')
+    await expect(owner.outbox.send('secret-tally', receiver.logId)).rejects.toThrow('PAGE_OUTBOX_NOT_CONSENTED')
+    await owner.observations.consent('secret-tally', [receiver.logId])
+    const sent = await owner.outbox.send('secret-tally', receiver.logId)
+
+    await receiver.observations.useVerifier(wasm)
+    await receiver.observations.connect({ name: 'tally', source: source.logId, domain: source.domain, projection: { kind: 'page-sequence', program: source.program } })
+    const follower = await receiver.observations.follow({ genesis: source.genesis, host: service })
+    expect(follower.rejected.size).toBe(0)
+    expect(await receiver.observations.get('tally')).toMatchObject({
+      status: 'verified', evidence: 'page-proof', certificate: sent.certificate, result: { present: true, value: expected },
+      consent: { name: 'secret-tally', to: [receiver.logId] },
+    })
+    await follower.stop()
+
+    // The same packet, handed to a page the source did not name, is refused there
+    const packet = await owner.observations.share('secret-tally')
+    await stranger.observations.useVerifier(wasm)
+    await expect(stranger.observations.receive(packet)).rejects.toThrow('PAGE_OBSERVATION_NOT_CONSENTED')
+    // An outsider still verifies it and sees whom it was consented to
+    expect(await verifyPageObservation(packet, { verifierWasm: wasm })).toMatchObject({ consent: { to: [receiver.logId] }, result: { value: expected } })
+    // Withdrawn consent: the outbox refuses new deliveries and new packets carry no consent
+    await owner.observations.withdrawConsent('secret-tally')
+    await expect(owner.outbox.send('secret-tally', receiver.logId)).rejects.toThrow('PAGE_OUTBOX_NOT_CONSENTED')
+    expect((await owner.observations.share('secret-tally')).certificate.consent).toBeUndefined()
+  }, 240_000)
 })

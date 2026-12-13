@@ -1,6 +1,7 @@
 /**
  * Fresh page-fact proof fixtures (`proofs/sequence/page/fixtures`): a real page log with a private
- * ballots domain (a key group), three voters, one of whom changes their ballot, and the owner's
+ * ballots domain (a key group), a voter who changes their ballot (two signed ballots: each costs
+ * about 2.8M guest cycles of ML-DSA verification to prove), and the owner's
  * `observations.proofWitnesses` for a secret-tally export. The expected output is the page's own
  * reducer tally (an independent fold of the same facts). Never run from ordinary builds: every run
  * mints a new log, so every page receipt must be proven again (tools/regenerate-page-proof.mjs).
@@ -46,7 +47,7 @@ const dir = new URL('../proofs/sequence/page/fixtures/', import.meta.url)
 await mkdir(dir, { recursive: true })
 const service = new LogService({ identity: createLogIdentity({ signingSeed: seed('service') }), store: new MemoryBytesStore() })
 const owner = createLogIdentity({ signingSeed: seed('owner') })
-const voters = ['a', 'b', 'c'].map(n => createLogIdentity({ signingSeed: seed(`voter-${n}`) }))
+const voters = ['a'].map(n => createLogIdentity({ signingSeed: seed(`voter-${n}`) }))
 const key = generateEpochKey()
 const genesis = await createLog(service, {
   watermarkLagMs: 0, creator: owner,
@@ -79,11 +80,10 @@ const vote = async (app: LogApplicationSession, choice: string) => {
   await app.sync()
   await new Promise(resolve => setTimeout(resolve, 5))
 }
-const [a, b, c] = await Promise.all(voters.map(open))
+const [a] = await Promise.all(voters.map(open))
+// The last ballot counts: the proved tally is { no: 1 } over both signed ballots
 await vote(a!, 'yes')
-await vote(b!, 'no')
 await vote(a!, 'no')
-await vote(c!, 'yes')
 const ownerApp = await open(owner)
 await ownerApp.observations.defineExport({ name: 'secret-tally', domain: 'ballots', projection: { kind: 'page-sequence', program: SECRET_TALLY_PROGRAM } })
 const witnesses = await ownerApp.observations.proofWitnesses('secret-tally', { salt: new Uint8Array(32).fill(7) })
@@ -97,6 +97,6 @@ await writeFile(new URL('page-source.json', dir), `${JSON.stringify({
   seeds: { service: bytesToHex(seed('service')), owner: bytesToHex(seed('owner')) },
   program: SECRET_TALLY_PROGRAM,
 }, null, 2)}\n`)
-for (const app of [a, b, c, ownerApp]) await app!.close()
+for (const app of [a, ownerApp]) await app!.close()
 await setup.flush()
 console.log(`Page ${genesis.logId}: ${(witnesses.project as { batches: { facts: unknown[] }[] }).batches[0]!.facts.length} ballots, tally ${JSON.stringify(expected)}`)

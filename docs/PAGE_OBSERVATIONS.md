@@ -190,7 +190,12 @@ program from the certificate and the label from the genesis node for the certifi
 the statement's coverage commitment and count and its output must equal the certificate's.
 
 **Proving is optional and owner-run.** Replay stays the default evidence for public domains. A
-device that holds the facts (decrypted) proves, natively, for minutes:
+device that holds the facts (decrypted) proves, natively. The cost is the authentication guest's
+ML-DSA-65 verification, about 2.8M cycles per signed fact: the checked-in fixture's two ballots are
+5.6M cycles, 29 segments at `CHRONOLOG_SEGMENT_PO2=18`, at about five minutes per segment with
+lift and join on a loaded 4-thread CPU prover. Cost is linear in facts: the 256-fact limit
+(`PAGE_PROOF_MAX_FACTS`) is about 720M cycles, days of such a CPU, so tallies beyond a few dozen
+ballots need a GPU prover. Steps:
 
 1. `observations.defineExport({ name, domain, projection: { kind: 'page-sequence', program } })`;
 2. `observations.proofWitnesses(name)` returns the two witnesses (every held fact of the domain, a
