@@ -423,6 +423,7 @@ export class LogSession {
           policy: derive?.policy ?? { mode: 'execute' },
           ...(derive?.continuationRunners === undefined ? {} : { continuationRunners: derive.continuationRunners }),
           ...(derive?.maxContinuationReplaySteps === undefined ? {} : { maxContinuationReplaySteps: derive.maxContinuationReplaySteps }),
+          ...(derive?.processProofs === undefined ? {} : { processProofs: derive.processProofs }),
           claims: drvHash => claims.claims(drvHash).filter(c => this.#claimAllowed(c)),
           fetchClaimNodes: async hashes => { await this.fetchContent(hashes, undefined, { links: false }) },
           logId: this.logId,

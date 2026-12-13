@@ -444,6 +444,14 @@ export interface LogSessionOptions {
        *   `publishAttestations()` once settled and folded in global order.
        */
       readonly attest?: boolean | 'deferred'
+      /**
+       * Chronolog's pinned receipt verifier (`assets/sequence-verifier.wasm`, refused
+       * unless it hashes to the pinned digest) and the jet images this replica trusts. With it, a
+       * `wasi-proc-v3` derivation can verify a process proof in-process (`chronolog_proc.zk_verify`,
+       * a fixed charge: `zk verify` in a shell); without it such a run faults and this replica
+       * waits for others' answers instead of answering differently.
+       */
+      readonly processProofs?: NonNullable<DerivationTableOptions['processProofs']>
     }
   }
   /**

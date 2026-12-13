@@ -19,6 +19,7 @@ import { DEFAULT_RUNTIME_MANIFEST } from '@chronolog/protocol'
 import type { ReducerInvocationInput, ReducerInvocationResult } from './quickjs-sandbox.js'
 import { wasiDriveRoot } from './wasi-proc-v3-vfs.js'
 import { adoptWasiProcessProof, type WasiProcessProof, type WasiProcessProofOptions } from './wasi-process-proof.js'
+import type { WasiProcessVerifierSource } from './wasi-process-verifier.js'
 import { MissingDependencyError } from './sandbox-errors.js'
 
 function isWasiQuantum(inputs: JsonValue): boolean {
@@ -132,7 +133,10 @@ export interface DerivationTableOptions {
    * context is taken instead of running it, under every policy: no signer is trusted.
    */
   readonly proofs?: (drvHash: string) => readonly WasiProcessProof[]
-  /** The pinned process-proof verifier and the jet images this replica trusts. */
+  /**
+   * The pinned process-proof verifier and the jet images this replica trusts: for adopting
+   * `proofs`, and behind `chronolog_proc.zk_verify` in the `wasi-proc-v3` runs this table executes.
+   */
   readonly processProofs?: WasiProcessProofOptions
   /** A proof that did not bind or verify (diagnostics; the derivation resolves another way). */
   readonly onProofRejected?: (drvHash: string, error: unknown) => void
@@ -205,6 +209,12 @@ export class DerivationTable implements DeriveHost {
   /** A newer view may displace a claim that already contributed to a provisional fold. */
   readonly #displaced = new Set<DerivationAnswer>()
   readonly #disproved = new Set<string>()
+  /**
+   * The pinned process-proof verifier behind `chronolog_proc.zk_verify` in the `wasi-proc-v3`
+   * runs this table executes (`processProofs`). Without it a run that calls `zk_verify` faults:
+   * this replica cannot answer it, rather than answering differently.
+   */
+  readonly #zkVerifier: WasiProcessVerifierSource | undefined
 
   constructor(options: DerivationTableOptions) {
     if (options.policy.mode !== 'execute' && !(Number.isSafeInteger(options.policy.threshold) && options.policy.threshold >= 1)) {
@@ -228,6 +238,11 @@ export class DerivationTable implements DeriveHost {
       }
     }
     this.#options = { ...rest, allowed: new Set(options.allowed), policy, partition: options.partition ?? 'public' }
+    const { verifierWasm, precompiledModules } = options.processProofs ?? {}
+    this.#zkVerifier = verifierWasm === undefined && precompiledModules === undefined ? undefined : {
+      ...(verifierWasm === undefined ? {} : { verifierWasm }),
+      ...(precompiledModules === undefined ? {} : { precompiledModules }),
+    }
   }
 
   /** Actual content store and partition used for every descriptor, execution and claimed read. */
@@ -755,6 +770,7 @@ export class DerivationTable implements DeriveHost {
         ...(queryTopic !== undefined ? { queryTopic } : {}),
         ...(sb.jetRegistry !== undefined ? { jetRegistry: sb.jetRegistry } : {}),
         ...(sb.auditMode !== undefined ? { auditMode: sb.auditMode } : {}),
+        ...(this.#zkVerifier === undefined ? {} : { zkVerifier: this.#zkVerifier }),
         drvHash: keys.drvHash,
       })
       const reads = isWasiQuantum(request.inputs) && wasiDriveRoot(request.context) !== null

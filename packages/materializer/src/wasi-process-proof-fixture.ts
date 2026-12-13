@@ -51,7 +51,7 @@ export interface Case {
   readonly unprovable?: string
 }
 
-async function seedDrive(cas: ContentAddressedStore, drive: NonNullable<Scenario['drive']>): Promise<string> {
+export async function seedDrive(cas: ContentAddressedStore, drive: NonNullable<Scenario['drive']>): Promise<string> {
   const onMissing = (h: string): never => { throw new Error(`missing:${h}`) }
   const at = drive.updatedAtMs ?? 0
   let root = createEmptyProllyTreeSync(cas, { keyMode: 'order-keyed', domain: 'chronolog/vfs/dentry/v1', partition: 'public' })

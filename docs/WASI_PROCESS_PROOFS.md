@@ -143,7 +143,9 @@ record, by rebuilding it or by trusting whoever did (`trustedJetImages`, data). 
   - listings that do not record their children, and an entry digest without mtime;
   - a `zk_verify` call without its fixed charge;
   - adoption that does not bind the executables' tool environments;
-  - a jet build record accepted for a module it does not name.
+  - a jet build record accepted for a module it does not name;
+  - a derivation table or log session that does not hand the verifier to `zk_verify`, and
+    derive options that drop it.
 
 ## Certificates
 
@@ -223,6 +225,13 @@ about 70 M in all:
 - it returns 1 (valid), 0 (invalid), -2 (bad arguments) or -3 (over the fixed budget);
 - a runtime started without the pinned verifier (`zkVerifier` option) faults rather than
   answering.
+
+Derivations get the verifier from `DerivationTable`'s `processProofs` (its `verifierWasm`),
+which a log session takes from `modules.derive.processProofs`; the embedder supplies the pinned
+bytes (`assets/sequence-verifier.wasm`). A reducer can then run `zk verify` on a proof file
+in its drive, as a shell does. Every replica holding the verifier folds the same verdict; a
+replica without it stops the fold with a host fault before that fact
+(`log-zk-verify.test.ts`), so none folds a different one.
 
 `zk verify` uses it by default; `--portable` runs the verifier compiled into the command. Both
 metering rewriters admit the import, so the reference cannot prove a false `module_rejected`

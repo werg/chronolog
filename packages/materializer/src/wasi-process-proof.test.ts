@@ -1,14 +1,14 @@
 import { readFileSync } from 'node:fs'
 import { HostFaultError } from './sandbox-errors.js'
 import { ZK_VERIFY_FUEL } from './wasi-process-verifier.js'
-import { executeWasiProcV3, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from './wasi-proc-v3.js'
+import { executeWasiProcV3, putWasiProcV3Descriptor, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from './wasi-proc-v3.js'
 import { casRef, putBlobDag } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { FoldInterruptedError } from '@chronolog/kernel'
 import { DerivationTable, type DerivationTableOptions } from './derivation-table.js'
-import { type Case, runScenario, type Scenario, scenarioStore, type ScenarioStore } from './wasi-process-proof-fixture.js'
+import { type Case, runScenario, type Scenario, scenarioStore, type ScenarioStore, seedDrive } from './wasi-process-proof-fixture.js'
 import { WASI_PROCESS_JET_TRANSLATOR, WASI_PROCESS_REFERENCE_IMAGE_ID, WASI_PROCESS_ZK_COMMAND_SHA256 } from './wasi-process-proof-artifact.js'
 import {
   parseWasiProcessJournal, putWasiProcessProof, runWasiProcessForProof, verifyWasiProcessProof, wasiProcessProofBundle, wasiProcessReadsDigest,
@@ -222,6 +222,43 @@ describe('a proved drive, pipe and child-process run', () => {
       }
     }
   }, 120_000)
+
+  it('answers a derivation that verifies a proof in-process with the same verdict on every replica', async () => {
+    const st = await scenarioStore(scenario('pipeline'))
+    const bundle = JSON.stringify(await wasiProcessProofBundle(st.cas, await provedCertificate(st)))
+    const zk = new Uint8Array(readFileSync(new URL('../assets/wasi-process-zk.wasm', import.meta.url)))
+    // Each replica has its own store holding the `zk` command and its descriptor.
+    const replica = async (processProofs?: DerivationTableOptions['processProofs']) => {
+      const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+      const program = casRef((await putBlobDag(cas, zk, 'public')).hash)
+      const fn = await putWasiProcV3Descriptor(cas, {
+        format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program, maxMemoryBytes: 64 * 1024 * 1024, maxFuel: 500_000_000,
+      }, 'public')
+      const t = new DerivationTable({
+        cas, sandbox: { invoke: () => Promise.reject(new Error('no reducer sandbox')) }, allowed: new Set([fn]), policy: { mode: 'execute' },
+        ...(processProofs === undefined ? {} : { processProofs }),
+      })
+      // The bundle is a drive file, as a shell user keeps it (too large for a request's inputs).
+      const context = { drive: { format: 'chronolog-vfs/v2', treeRoot: await seedDrive(cas, { files: { '/proof.json': bundle } }) } }
+      const request = { fn, inputs: { args: ['zk', 'verify', '/mnt/proof.json', '--print'] }, context }
+      return { t, request }
+    }
+    const answers = []
+    for (const r of [await replica({ verifierWasm }), await replica({ verifierWasm: verifierWasm.slice() })]) {
+      await r.t.resolve(r.request)
+      answers.push(r.t.known(r.request)!)
+    }
+    expect(answers[0]!.basis).toBe('executed')
+    expect(answers[0]!.output).toMatchObject({ exitCode: 0 })
+    const stdout = (answers[0]!.output as { stdout: string }).stdout
+    expect(stdout).toContain('verified {"format":"chronolog-wasi-process-run/v2"')
+    expect(stdout).toContain('ALPHA\nBETA GAMMA\nchild status 0\n')
+    expect(answers[1]).toMatchObject({ outputRoot: answers[0]!.outputRoot, readsRoot: answers[0]!.readsRoot })
+    // A replica without the pinned verifier cannot answer; it never answers differently.
+    const bare = await replica()
+    await expect(bare.t.resolve(bare.request)).rejects.toThrow(HostFaultError)
+    expect(bare.t.known(bare.request)).toBeUndefined()
+  }, 300_000)
 
   it('verifies inside a process within the default fuel through chronolog_proc.zk_verify', async () => {
     const st = await scenarioStore(scenario('pipeline'))

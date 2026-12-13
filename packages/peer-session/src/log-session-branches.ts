@@ -208,6 +208,7 @@ export async function openBranch(session: LogSessionBranchesAccess, domain: stri
           ...(spec.label !== 'public' ? { refuse: 'DERIVE_PRIVATE_DOMAIN_UNSUPPORTED' } : {}),
           ...(derive?.continuationRunners === undefined ? {} : { continuationRunners: derive.continuationRunners }),
           ...(derive?.maxContinuationReplaySteps === undefined ? {} : { maxContinuationReplaySteps: derive.maxContinuationReplaySteps }),
+          ...(derive?.processProofs === undefined ? {} : { processProofs: derive.processProofs }),
           isDeterministicCode: isDeterministicSandboxCode,
         })
       },

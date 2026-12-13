@@ -126,5 +126,29 @@
     "replace": "jet.translator !== WASI_PROCESS_JET_TRANSLATOR ||",
     "suite": "packages/materializer/src/wasi-process-proof.test.ts",
     "test": "verifies only for a trusted jet build that names the module, and is adopted like a reference proof"
+  },
+  {
+    "id": "wasm-derivation-zk-verifier-not-forwarded",
+    "source": "packages/materializer/src/derivation-table.ts",
+    "find": "        ...(this.#zkVerifier === undefined ? {} : { zkVerifier: this.#zkVerifier }),\n",
+    "replace": "",
+    "suite": "packages/materializer/src/wasi-process-proof.test.ts",
+    "test": "answers a derivation that verifies a proof in-process with the same verdict on every replica"
+  },
+  {
+    "id": "peer-derive-options-drop-process-proofs",
+    "source": "packages/peer-session/src/log-derive-options.ts",
+    "find": "    ...(proofs === undefined ? {} : { processProofs: proofs }),",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-derive-options.test.ts",
+    "test": "carry the process-proof verifier and trusted jet images as copies the caller cannot change"
+  },
+  {
+    "id": "peer-session-process-proofs-not-passed",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "          ...(derive?.processProofs === undefined ? {} : { processProofs: derive.processProofs }),\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-zk-verify.test.ts",
+    "test": "folds the verdict identically on every replica that holds the pinned verifier, and nothing on one without it"
   }
 ]
