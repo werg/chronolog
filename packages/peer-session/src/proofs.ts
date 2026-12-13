@@ -6,3 +6,7 @@ export type { ExecutionWitness, ExecutionWitnessStatement, ExecutionWitnessQuery
 export { createSequenceProofVerifier } from '../../materializer/src/sequence-proof.js'
 export type { SequenceProof, SequenceProofBundle, SequenceProgram, SequenceRequirement } from '../../materializer/src/sequence-proof.js'
 export type { ReceiptProof, ReceiptLimits } from '../../materializer/src/receipt-runtime.js'
+/** The outsider verifier of page observations: a packet, the pinned sequence verifier, nothing else (docs/PAGE_OBSERVATIONS.md). */
+export { verifyPageObservation, decodePageObservationPacket, encodePageObservationPacket, normalizePageCertificate, pageObservationId,
+  type PageObservationPacket, type PageObservationVerdict, type PageObservationCertificate, type PageReplayCertificate, type VerifyPageObservationOptions } from './page-observation.js'
+export { SEQUENCE_VERIFIER_CAS_REF, SEQUENCE_VERIFIER_SHA256 } from '../../materializer/src/sequence-proof-artifact.js'

@@ -9,6 +9,7 @@ import { observeOperation } from './operation-observer.js'
 import type { ReducerSandbox } from '@chronolog/materializer'
 import type { BuiltinRuntime } from '@chronolog/materializer/builtin-runtime'
 import { createBuiltinRuntime, sqliteProvider } from './builtin-providers.js'
+import { PageObservations, PageOutbox } from './log-observations.js'
 import { LogBuiltinHints } from './log-builtin-hints.js'
 import { logSignalDomain } from './log-service-runtime.js'
 import { LogSignals, type LogPresenceEntry, type LogSignal, type LogSignalDiagnostics, type LogSignalSendOptions } from './log-signals.js'
@@ -1046,6 +1047,34 @@ export class LogApplicationSession {
    * themselves (`connection(peer)` for `app:*` streams and media; `connect(peer)` asks for a link
    * beside the neighbourhood, as a call does). Facts and signals ride the links on their own.
    */
+  #observations: PageObservations | null = null
+  #outbox: PageOutbox | null = null
+
+  /**
+   * Verified observations (docs/PAGE_OBSERVATIONS.md): exports this page shares, packets it prepares
+   * and receives, evidence it verified itself, and other pages it follows.
+   */
+  get observations(): PageObservations {
+    this.#observations ??= new PageObservations(this.#observationsHost())
+    return this.#observations
+  }
+
+  /** Deliveries of this page's exports to other pages, as facts on this log (`outbox.install` first). */
+  get outbox(): PageOutbox {
+    this.#outbox ??= new PageOutbox(this.#observationsHost(), this.observations)
+    return this.#outbox
+  }
+
+  #observationsHost(): ConstructorParameters<typeof PageObservations>[0] {
+    return {
+      logId: this.logId, genesis: this.genesis, session: this.session, cas: this.cas, store: this.#store, sandbox: this.#sandbox, identity: this.identity,
+      flush: () => this.sync(),
+      submit: submission => this.submit(submission),
+      query: (topic, input) => this.query(topic, input),
+      isAdministrator: () => this.isAdministrator(),
+    }
+  }
+
   get peers(): LogPeersApi {
     if (this.#peersApi !== null) return this.#peersApi
     const app = this
@@ -3837,6 +3866,7 @@ export class LogApplicationSession {
     this.#closed = true
     this.#visibilityDocument?.removeEventListener('visibilitychange', this.#visibilityChanged)
     this.#hints?.close()
+    await this.#observations?.close()
     // Tell the others this device left (bounded: a closing page does not wait on the network)
     const leaving = this.#signalEngine?.presence.leave()
     if (leaving !== undefined) await Promise.race([leaving, new Promise(resolve => setTimeout(resolve, 500))])

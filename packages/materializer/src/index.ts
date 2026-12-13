@@ -58,6 +58,7 @@ export { VerifiedObservationContext, ObservationContextTracker, observationConte
 export * from './observation-disclosure.js'
 
 export { verifyPublicObservation } from './observation-verifier.js'
+export { verifyProofObservation } from './observation-proof-verifier.js'
 
 export { reconcileReplayObservations } from './observation-reconcile.js'
 

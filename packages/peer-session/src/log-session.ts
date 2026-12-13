@@ -869,6 +869,20 @@ export class LogSession {
     return [...this.#prunedBehind]
   }
 
+  /**
+   * Every signed fact this device holds for `domain` (the inner facts of a private domain; the
+   * authority domain's facts too), or `null` when the device lacks the domain's earlier history:
+   * it started the domain from a checkpoint or fell behind pruned history. Observations
+   * (`log-observations.ts`) cover these facts.
+   */
+  heldFacts(domain: string): readonly SignedFact[] | null {
+    if (domain === AUTHORITY_DOMAIN) return this.#authorityView === null ? [] : [...this.#authorityView.facts().values()]
+    const known = this.#knownFacts.get(domain)
+    if (known === undefined) throw new Error(`SESSION_UNKNOWN_DOMAIN:${domain}`)
+    if (this.#checkpointBases.has(domain) || this.#prunedBehind.has(domain)) return null
+    return [...known.values()]
+  }
+
   /** Domains whose checkpoint base was made before the log's latest withdrawal (`#foldWithoutWithdrawn`). */
   readonly #checkpointStale = new Set<string>()
 

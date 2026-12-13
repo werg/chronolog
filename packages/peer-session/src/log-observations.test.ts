@@ -1,0 +1,185 @@
+import { utf8 } from '@chronolog/canonical'
+import { decodeKernelCbor, encodeKernelCbor } from '@chronolog/kernel'
+import { QuickJsSandbox } from '@chronolog/materializer'
+import { ContentAddressedStore, MemoryBytesStore, computeCasHash, encodeCasNode } from '@chronolog/records'
+import { afterEach, describe, expect, it } from 'vitest'
+import { LogApplicationSession } from './log-application.js'
+import { LogService, LogSession, admitPrincipal, createLog, createLogIdentity, generateEpochKey, groupEpoch } from './log-session.js'
+import { PAGE_OUTBOX_TOPIC } from './log-observations.js'
+import { createPageObservation, decodePageObservationPacket, encodePageObservationPacket, verifyPageObservation, type PageObservationPacket } from './page-observation.js'
+
+const SECRET = 'ab'.repeat(32)
+const POLL = `export default {
+  reduce(state, tx) {
+    const v = tx.payload
+    if (v === null || typeof v !== 'object' || typeof v.choice !== 'string') return { ok: false, code: 'poll:invalid' }
+    const votes = { ...((state && state.votes) || {}) }
+    votes[tx.author.slice(0, 16)] = v.choice
+    return { ok: true, state: { votes } }
+  },
+  query(state, input) {
+    const tally = {}
+    for (const c of Object.values((state && state.votes) || {})) tally[c] = (tally[c] || 0) + 1
+    return input && input.kind === 'tally' ? tally : state
+  },
+}`
+const TALLY = { kind: 'query', topic: 'votes', input: { kind: 'tally' } } as const
+
+const opened: { close(): Promise<void> }[] = []
+afterEach(async () => { for (const s of opened.splice(0).reverse()) await s.close().catch(() => undefined) })
+
+/** A page whose `poll` domain (public, or private under SECRET) runs POLL on `votes`, plus a public `outbox` domain. */
+async function page(service: LogService, options: { readonly private?: boolean } = {}) {
+  const owner = createLogIdentity(), voter = createLogIdentity()
+  const key = generateEpochKey()
+  const label = options.private === true ? SECRET : 'public'
+  const genesis = await createLog(service, {
+    watermarkLagMs: 0, creator: owner,
+    domains: [
+      { domain: 'outbox', label: 'public', isDefaultDomain: true, topics: [], order: 'arrival' },
+      { domain: 'poll', label, isDefaultDomain: false, topics: ['votes'], order: 'arrival' },
+    ],
+    ...(options.private === true ? {
+      initialAuthority: [{ relation: 'group_policy', group: SECRET, policy: { roles: ['writer'] } }],
+      initialGroups: [groupEpoch(SECRET, key)],
+    } : {}),
+  })
+  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+  const setup = new LogSession({ logId: genesis.logId, identity: owner, host: service, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() } })
+  if (options.private === true) setup.setGroupKey(SECRET, 1, key)
+  await setup.bootFromHost()
+  const module = `cas:sha256-${await cas.put(utf8(POLL), [], 'public')}`
+  expect((await setup.bindTopic({ domain: 'poll', topic: 'votes', module, initialState: {} })).ok).toBe(true)
+  await admitPrincipal(service, genesis.logId, { admitter: owner, principalHex: voter.publicKeyHex, role: 'writer' })
+  const open = async (identity: typeof owner, store = new MemoryBytesStore()) => {
+    const app = await LogApplicationSession.open({ genesis, identity, host: service, store, syncIntervalMs: 0 })
+    if (options.private === true) app.session.setGroupKey(SECRET, 1, key)
+    await app.sync()
+    opened.push(app)
+    return app
+  }
+  const ownerStore = new MemoryBytesStore()
+  return { genesis, ownerIdentity: owner, ownerStore, open, owner: await open(owner, ownerStore), voter: await open(voter) }
+}
+
+async function vote(app: LogApplicationSession, choice: string) {
+  const op = await app.submit({ updates: [{ topic: 'votes', command: 'vote', input: { choice } }] })
+  expect((await op.materialized()).outcome).toBe('accepted')
+  await app.sync()
+}
+
+const replaceNode = (packet: PageObservationPacket, hash: string, bytes: Uint8Array): PageObservationPacket =>
+  ({ ...packet, nodes: packet.nodes.map(n => n.hash === hash ? { hash, bytes } : n) })
+
+describe('verified observations between page logs', () => {
+  it('shares a verified result from a public page, rejects tampering and coverage mismatches, and orders knowledge', async () => {
+    const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const source = await page(service)
+    const target = await page(service)
+    await vote(source.owner, 'yes')
+    await vote(source.voter, 'no')
+    await vote(source.owner, 'no')
+    await source.owner.sync()
+
+    await source.owner.observations.defineExport({ name: 'tally', domain: 'poll', projection: TALLY })
+    const packet = await source.owner.observations.share('tally')
+    expect(packet.certificate).toMatchObject({ format: 'chronolog-page-observation/v1', source: source.genesis.logId, result: { present: true, value: { no: 2 } } })
+
+    // An outsider: nothing but the packet (through its text form), no session, no service
+    const outsider = await verifyPageObservation(decodePageObservationPacket(encodePageObservationPacket(packet)))
+    expect(outsider).toMatchObject({ source: source.genesis.logId, domain: 'poll', evidence: 'replay', result: { present: true, value: { no: 2 } } })
+    // Coverage: every authority fact and every vote, accepted or not
+    expect(outsider.coverage.count).toBe(packet.certificate.coverage && 'count' in packet.certificate.coverage ? packet.certificate.coverage.count : -1)
+    expect(outsider.coverage.ids.length).toBeGreaterThanOrEqual(3 + 2)
+
+    // The receiving page keeps it as evidence of the source, under a connection naming what it expects
+    await target.owner.observations.connect({ name: 'poll', source: source.genesis.logId, domain: 'poll', projection: TALLY })
+    expect((await target.owner.observations.get('poll')).status).toBe('pending')
+    await target.owner.observations.receive(packet)
+    expect(await target.owner.observations.get('poll')).toMatchObject({ status: 'verified', result: { present: true, value: { no: 2 } }, evidence: 'replay' })
+
+    // Tampering: a changed result, a changed count, a changed fact byte, a swapped genesis
+    const certificate = packet.certificate as Extract<PageObservationPacket['certificate'], { page: unknown }>
+    await expect(verifyPageObservation({ ...packet, certificate: { ...certificate, result: { present: true, value: { yes: 2 } } } })).rejects.toThrow('PAGE_OBSERVATION_STATEMENT_MISMATCH')
+    await expect(verifyPageObservation({ ...packet, certificate: { ...certificate, coverage: { ...certificate.coverage, count: certificate.coverage.count - 1 } } })).rejects.toThrow('PAGE_OBSERVATION_STATEMENT_MISMATCH')
+    const factNode = packet.nodes.find(n => n.bytes.byteLength > 5000)!
+    const flipped = factNode.bytes.slice()
+    flipped[flipped.length - 10]! ^= 1
+    await expect(verifyPageObservation(replaceNode(packet, factNode.hash, flipped))).rejects.toThrow(/CAS_NODE_HASH_MISMATCH/u)
+    const other = target.genesis
+    const otherGenesis = encodeCasNode(encodeKernelCbor(other), [])
+    const swapped = { ...packet, nodes: [...packet.nodes, { hash: computeCasHash(encodeKernelCbor(other), []), bytes: otherGenesis }],
+      certificate: { ...certificate, page: { ...certificate.page, genesisRef: `cas:sha256-${computeCasHash(encodeKernelCbor(other), [])}` } } }
+    await expect(verifyPageObservation(swapped)).rejects.toThrow('PAGE_OBSERVATION_SOURCE_MISMATCH')
+    expect((decodeKernelCbor(encodeKernelCbor(source.genesis)) as { logId: string }).logId).toBe(source.genesis.logId)
+
+    // A certificate over fewer facts: verified, but behind what the target knows, and its result
+    // can't be passed off as the full set's
+    const authority = source.owner.session.heldFacts('authority')!, facts = source.owner.session.heldFacts('poll')!
+    const older = await createPageObservation({ genesis: source.genesis, domain: 'poll', projection: TALLY, authority, facts: facts.slice(0, -1),
+      programCas: source.owner.cas, sandbox: new QuickJsSandbox() })
+    expect(older.certificate.result.value).not.toEqual({ no: 2 })
+    const olderCertificate = older.certificate as typeof certificate
+    await expect(verifyPageObservation({ ...older, certificate: { ...olderCertificate, result: certificate.result } })).rejects.toThrow('PAGE_OBSERVATION_STATEMENT_MISMATCH')
+    await target.owner.observations.receive(older)
+    expect(await target.owner.observations.get('poll')).toMatchObject({ status: 'verified', result: { value: { no: 2 } } })
+    // A device that only has the older certificate sees it as verified; once it learns the newer one, the older is behind
+    const fresh = await page(service)
+    await fresh.owner.observations.connect({ name: 'poll', source: source.genesis.logId, domain: 'poll', projection: TALLY })
+    await fresh.owner.observations.receive(older)
+    expect((await fresh.owner.observations.get('poll')).result?.value).toEqual(older.certificate.result.value)
+    await fresh.owner.observations.receive(packet)
+    expect(await fresh.owner.observations.get('poll')).toMatchObject({ status: 'verified', result: { value: { no: 2 } } })
+    // A connection expecting another projection or domain ignores it
+    await fresh.owner.observations.connect({ name: 'raw', source: source.genesis.logId, domain: 'poll', projection: { kind: 'json-path', topic: 'votes', path: [] } })
+    expect((await fresh.owner.observations.get('raw')).status).toBe('pending')
+  }, 180_000)
+
+  it('delivers through the source log\'s outbox and follows it incrementally, peer to peer over page logs', async () => {
+    const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const source = await page(service)
+    const target = await page(service)
+    await vote(source.voter, 'yes')
+    await source.owner.outbox.install('outbox')
+    await source.owner.observations.defineExport({ name: 'tally', domain: 'poll', projection: TALLY })
+    const sent = await source.owner.outbox.send('tally', target.genesis.logId)
+    expect((await source.owner.outbox.deliveries(target.genesis.logId)).map(d => d.certificate)).toEqual([sent.certificate])
+
+    await target.owner.observations.connect({ name: 'poll', source: source.genesis.logId, domain: 'poll', projection: TALLY })
+    // The follower reads the source log (any reader can) and verifies locally; nothing comes from the service but bytes
+    const follower = await target.owner.observations.follow({ genesis: source.genesis, host: service })
+    expect(follower.rejected.size).toBe(0)
+    expect(await target.owner.observations.get('poll')).toMatchObject({ status: 'verified', result: { value: { yes: 1 } } })
+
+    await vote(source.owner, 'yes')
+    await source.owner.outbox.send('tally', target.genesis.logId)
+    expect(await follower.poll()).toBe(1)
+    expect(await target.owner.observations.get('poll')).toMatchObject({ status: 'verified', result: { value: { yes: 2 } } })
+    await follower.stop()
+    expect(target.owner.session.domainOfTopic(PAGE_OUTBOX_TOPIC)).toBeUndefined()
+
+    // Evidence survives a restart and is verified again from the stored packets
+    await target.owner.close()
+    const reopened = await target.open(target.ownerIdentity, target.ownerStore)
+    expect((await reopened.observations.evidence()).length).toBe(2)
+    expect(await reopened.observations.get('poll')).toMatchObject({ status: 'verified', result: { value: { yes: 2 } } })
+  }, 180_000)
+
+  it('shares from a private domain by disclosing its inner facts to the recipient only', async () => {
+    const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const source = await page(service, { private: true })
+    const target = await page(service)
+    await vote(source.owner, 'red')
+    await vote(source.voter, 'blue')
+    await vote(source.voter, 'red')
+    await source.owner.observations.defineExport({ name: 'tally', domain: 'poll', projection: TALLY })
+    const packet = await source.owner.observations.share('tally')
+    expect(packet.certificate.result.value).toEqual({ red: 2 })
+    await target.owner.observations.connect({ name: 'poll', source: source.genesis.logId, domain: 'poll', projection: TALLY })
+    await target.owner.observations.receive(packet)
+    expect(await target.owner.observations.get('poll')).toMatchObject({ status: 'verified', result: { value: { red: 2 } } })
+    // The outbox would publish the inner facts as public content: refused
+    await source.owner.outbox.install('outbox')
+    await expect(source.owner.outbox.send('tally', target.genesis.logId)).rejects.toThrow('PAGE_OUTBOX_PRIVATE_REPLAY')
+  }, 180_000)
+})
