@@ -4,7 +4,6 @@ import { createSqliteCasDriver } from 'chronolog-db'
 import {
   createNotificationView,
   createLogIdentity,
-  createTokenBucketQuotaProgram,
   generateEpochKey,
   LogService,
   LogSession,
@@ -27,6 +26,8 @@ import type { DomainProgram, HostRequestAction, LogPrincipalIdentity } from '@ch
 const signed = <B>(signer: LogPrincipalIdentity, action: HostRequestAction, logId: string, body: B) =>
   signHostRequest({ action, logId, body, issuedAtMs: clock.ms, signer })
 import { createWorkerCryptoSuiteRegistry, SUITE_MLDSA65_HASH } from '../../authority/src/index.js'
+import { QuickJsSandbox, seedStandardModules } from '@chronolog/materializer'
+import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 
 /** Manual clock for the service and devices: tests set the time rather than pass it to each call. */
 const clock = { ms: 0, now: (): number => clock.ms, set(ms: number): void { clock.ms = ms } }
@@ -926,15 +927,12 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
   })
 
   // =========================================================================
-  // 7. `chronolog/quotas` continuous token-bucket burst rejection preserved
-  //    alongside Datalog tumbling ingress rate windows!
+  // 7. The standard `chronolog/quotas` token bucket rejects bursts in the fold
+  //    alongside the Datalog tumbling ingress rate window.
   // =========================================================================
   it('7. chronolog/quotas continuous token-bucket burst rejection works alongside Datalog tumbling ingress rate windows', async () => {
     const host = new LogService({ now: clock.now })
     const alice = createLogIdentity({ accountId: 'acct:alice' })
-
-    // Application fold: continuous token bucket (capacity = 2, refill = 1 token/sec)
-    const quotaProg = createTokenBucketQuotaProgram({ capacity: 2, refillPerSec: 1 })
 
     // Authority ingress: coarse O(1) Datalog tumbling window (5 facts per 60,000 ms bucket)
     const genesis = await createLog(host, {
@@ -944,65 +942,72 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
       domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['quotas'], order: 'arrival' }],
     })
 
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const session = new LogSession({
       now: clock.now,
       logId: genesis.logId,
       identity: alice,
       host,
       domains: genesis.domains,
-      programs: [quotaProg],
-      initialBindings: [{ domain: 'app', topic: 'quotas', programHash: quotaProg.hash, initialState: { buckets: {}, usage: {} } }],
+      modules: { cas, sandbox: new QuickJsSandbox() },
     })
+    await session.bootFromHost()
+    // Application fold: the standard program's continuous token bucket (capacity = 2, refill = 1 token/sec),
+    // bound in tumbling bucket 0 so the commands below have bucket 1 to themselves
+    const imports = await seedStandardModules(cas)
+    expect((await session.bindTopic({ domain: 'app', topic: 'quotas', module: imports['chronolog/quotas']!, exportName: 'tokenBucketQuotas',
+      imports, config: { capacity: 2, refillPerSec: 1 }, initialState: { buckets: {}, usage: {} } })).ok).toBe(true)
+    await session.syncWithHost()
+    const consume = (cost: number, authorTimeMs: number) =>
+      session.authorCommand({ domain: 'app', topic: 'quotas', command: 'consume', input: { action: 'consume', cost }, authorTimeMs })
 
-    // t = 1,000 ms (bucket 0): Burst 1 & 2 succeed (capacity = 2 consumed down to 0)
-    const c1 = await session.authorCommand({ domain: 'app', topic: 'quotas', command: 'consume', input: { cost: 1 }, authorTimeMs: 1_000 })
-    clock.set(1_000)
+    // t = 61,000 ms (bucket 1): Burst 1 & 2 succeed (capacity = 2 consumed down to 0)
+    const c1 = await consume(1, 61_000)
+    clock.set(61_000)
     const s1 = await session.syncWithHost()
     expect(s1.pushedCount).toBe(1)
     expect(session.getEngine('app').getOutcome(c1.factId, 0)?.status).toBe('accepted')
 
-    const c2 = await session.authorCommand({ domain: 'app', topic: 'quotas', command: 'consume', input: { cost: 1 }, authorTimeMs: 1_000 })
-    clock.set(1_001)
+    const c2 = await consume(1, 61_000)
+    clock.set(61_001)
     const s2 = await session.syncWithHost()
     expect(s2.pushedCount).toBe(1)
     expect(session.getEngine('app').getOutcome(c2.factId, 0)?.status).toBe('accepted')
 
-    // t = 1,000 ms (still bucket 0): Burst 3 passes Datalog ingress (3 <= 5)
-    // but is REJECTED by chronolog/quotas continuous token bucket!
-    const c3 = await session.authorCommand({ domain: 'app', topic: 'quotas', command: 'consume', input: { cost: 1 }, authorTimeMs: 1_000 })
-    clock.set(1_002)
+    // Burst 3 passes Datalog ingress (3 <= 5) but the token bucket rejects it
+    const c3 = await consume(1, 61_000)
+    clock.set(61_002)
     const s3 = await session.syncWithHost()
     expect(s3.pushedCount).toBe(1) // Ingress accepted it (coarse tumbling limit = 5)
     const o3 = session.getEngine('app').getOutcome(c3.factId, 0)
     expect(o3?.status).toBe('rejected')
     expect(o3?.reason).toContain('quota:rate_limited')
 
-    // t = 2,000 ms (1 sec later, STILL inside the same 60s tumbling bucket 0!):
-    // Continuous refill replenished 1.0 token -> cost:1 ACCEPTED!
-    const c4 = await session.authorCommand({ domain: 'app', topic: 'quotas', command: 'consume', input: { cost: 1 }, authorTimeMs: 2_000 })
-    clock.set(2_000)
+    // t = 62,000 ms (1 sec later, still inside tumbling bucket 1): continuous refill replenished 1.0 token
+    const c4 = await consume(1, 62_000)
+    clock.set(62_000)
     const s4 = await session.syncWithHost()
     expect(s4.pushedCount).toBe(1)
     expect(session.getEngine('app').getOutcome(c4.factId, 0)?.status).toBe('accepted')
 
-    // t = 2,000 ms: Variable cost = 2 exceeds 0 remaining tokens -> ingress #5 passes, fold rejects!
-    const c5 = await session.authorCommand({ domain: 'app', topic: 'quotas', command: 'consume', input: { cost: 2 }, authorTimeMs: 2_000 })
-    clock.set(2_001)
+    // Variable cost = 2 exceeds the 0 remaining tokens: ingress #5 passes, the fold rejects it
+    const c5 = await consume(2, 62_000)
+    clock.set(62_001)
     const s5 = await session.syncWithHost()
     expect(s5.pushedCount).toBe(1)
     expect(session.getEngine('app').getOutcome(c5.factId, 0)?.status).toBe('rejected')
 
-    // t = 2,000 ms: 6th fact in tumbling bucket 0 is REJECTED AT INGRESS by Datalog tumbling window!
-    await session.authorCommand({ domain: 'app', topic: 'quotas', command: 'consume', input: { cost: 1 }, authorTimeMs: 2_000 })
-    clock.set(2_002)
+    // The 6th fact in tumbling bucket 1 is refused at ingress by the Datalog window
+    await consume(1, 62_000)
+    clock.set(62_002)
     const s6 = await session.syncWithHost()
     expect(s6.pushedCount).toBe(0)
     expect(s6.rejected).toHaveLength(1)
     expect(s6.rejected[0]?.code).toBe('INGRESS_RATE_LIMITED')
 
-    // t = 61,000 ms (tumbling bucket 1): Datalog GCs expired bucket 0 & refills token bucket back to capacity = 2!
-    const c7 = await session.authorCommand({ domain: 'app', topic: 'quotas', command: 'consume', input: { cost: 2 }, authorTimeMs: 61_000 })
-    clock.set(61_000)
+    // t = 121,000 ms (tumbling bucket 2): the window resets and the token bucket is back at capacity = 2
+    const c7 = await consume(2, 121_000)
+    clock.set(121_000)
     const s7 = await session.syncWithHost()
     // The write the window refused stayed queued and goes out now too (the fold refuses it: the
     // token bucket at its author time is empty)

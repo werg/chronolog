@@ -199,10 +199,6 @@ export {
   computeGenesisLogId,
 } from './log-session-genesis.js'
 export {
-  type TokenBucketQuotaState,
-  createTokenBucketQuotaProgram,
-} from './log-session-quota.js'
-export {
   DEFAULT_DELEGATION_VIEW,
   MAX_LOCKBOX_PRESENCE,
   lockboxRecipientDigest,
