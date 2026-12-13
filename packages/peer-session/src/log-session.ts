@@ -2162,7 +2162,7 @@ export class LogSession {
 
   #holdFuture(domain: string, e: StoredLogEntry): void {
     let held = this.#heldFuture.get(domain)
-    if (held === undefined) this.#heldFuture.set(domain, held = new Map())
+    if (held === undefined) this.#heldFuture.set(domain, held = new Map<string, StoredLogEntry>())
     if (held.size < 4096) held.set(e.factId, e)
   }
 
@@ -2267,7 +2267,7 @@ export class LogSession {
   #noteEntryId(domain: string, innerId: string, entryId: string): void {
     if (innerId === entryId) return
     let ids = this.#entryIds.get(domain)
-    if (ids === undefined) this.#entryIds.set(domain, ids = new Map())
+    if (ids === undefined) this.#entryIds.set(domain, ids = new Map<string, Set<string>>())
     let set = ids.get(innerId)
     if (set === undefined) ids.set(innerId, set = new Set())
     set.add(entryId)

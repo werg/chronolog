@@ -116,7 +116,7 @@ describe('log sync over long logs and wrong clocks', () => {
     expect(encodeLogWire(page.entries).length).toBeLessThan(2 * LOG_BATCH_BYTES + 300_000)
   })
 
-  it('serves a device whose clock is far off: a slow one writes in the past, a fast one is refused', async () => {
+  it('serves a device whose clock is far off: a slow one writes in the past, a fast one waits until due', async () => {
     const clock = { ms: Date.now() }
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now: () => clock.ms })
     const owner = createLogIdentity()
@@ -134,11 +134,19 @@ describe('log sync over long logs and wrong clocks', () => {
         expect(synced.rejected).toEqual([])
         expect(synced.pushedCount).toBe(1)
       } else {
-        // Dated beyond the service's clock and its skew allowance: refused, never stored
+        // Dated beyond the service's clock and its skew allowance: not stored yet, and kept queued
         expect(synced.pushedCount).toBe(0)
         expect(synced.rejected).toHaveLength(1)
-        expect(synced.rejected[0]).toMatchObject({ code: 'UNAUTHORIZED', reason: expect.stringMatching(/^FACT_FROM_FUTURE/) })
+        expect(synced.rejected[0]).toMatchObject({ code: 'FACT_FROM_FUTURE', reason: expect.stringMatching(/^FACT_FROM_FUTURE/) })
         expect((await host.pullAfter(genesis.logId, 'feed', '')).entries.some(e => e.authorTime === clock.ms + offMs)).toBe(false)
+        expect(device.pendingCount).toBe(1)
+        expect(device.refusalOf(synced.rejected[0]!.factId)).toBeUndefined()
+        // Once the service's clock gets there, the next sync sends it
+        clock.ms += offMs
+        const later = await device.syncWithHost()
+        expect(later.rejected).toEqual([])
+        expect(later.pushedCount).toBe(1)
+        expect(device.pendingCount).toBe(0)
       }
     }
   })

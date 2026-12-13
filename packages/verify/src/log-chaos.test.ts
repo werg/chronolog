@@ -606,8 +606,10 @@ describe('Adversarial Chaos & Property-Fuzz Verification Suite', () => {
           kind: 'sequencer',
           committee: new Set([ID_POOL.primary1.hex]),
           threshold: 1,
+          order: 'authored',
           authorityMode: 'linked',
           maxLinkLagMs,
+          watermarkLagMs: 5_000,
           closedEnvironment: true,
           faultModel: { kind: 'single-sequencer', conditionalOnNonTakeover: true },
           takeoverClause: {
@@ -842,8 +844,10 @@ describe('Adversarial Chaos & Property-Fuzz Verification Suite', () => {
           kind: trace % 2 === 0 ? 'committee-tendermint' : 'committee-raft',
           committee: new Set([ID_POOL.comm1.hex, ID_POOL.comm2.hex, ID_POOL.comm3.hex]),
           threshold: trace % 2 === 0 ? 3 : 2,
+          order: 'arrival',
           authorityMode: 'co-settled',
           maxLinkLagMs: 60_000,
+          watermarkLagMs: 0,
           closedEnvironment: true,
           faultModel:
             trace % 2 === 0

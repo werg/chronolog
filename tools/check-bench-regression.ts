@@ -59,7 +59,6 @@ import {
   evaluateNotificationRules,
   readDelegationImport,
   replayAuthority,
-  signHostRequest,
   delegationViewEntries,
 } from '@chronolog/peer-session'
 import type { AuthorityAssertion, AuthorityGenesis, DelegationGrant, SourceGenesis } from '@chronolog/peer-session'

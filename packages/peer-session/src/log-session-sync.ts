@@ -10,7 +10,8 @@ import { SUBMIT_BATCH_ENTRIES, LOG_BATCH_BYTES, errorMessage } from './log-sessi
 import type { LogSession } from './log-session.js'
 
 /** Refusals a later sync may get past: the item stays in the outbox. */
-const RETRYABLE_SUBMIT_CODES: ReadonlySet<string> = new Set(['RATE_LIMITED', 'INGRESS_RATE_LIMITED', 'EPOCH_ROTATION_REQUIRED'])
+// A write dated ahead of the service's clock (FACT_FROM_FUTURE) stays queued: it goes out once due
+const RETRYABLE_SUBMIT_CODES: ReadonlySet<string> = new Set(['RATE_LIMITED', 'INGRESS_RATE_LIMITED', 'EPOCH_ROTATION_REQUIRED', 'FACT_FROM_FUTURE'])
 
 /** The code of a failed service request (`CODE:detail` messages), for the sync result. */
 function submitErrorCode(err: unknown): string {

@@ -81,7 +81,9 @@ their own counter, so only facts from different sessions can tie.
 fact dated more than `maxFutureSkewMs` (default 60 s) after its own clock. It keeps the fact and takes
 it up once its clock gets there. Refusing such facts outright would let replicas with different
 clocks disagree. Holding them only delays them. The same rule holds for anchor statements dated in
-the future.
+the future. A service doesn't store a fact dated past its own clock plus that allowance: it answers
+`FACT_FROM_FUTURE` with `retryAtMs`, and the author's session keeps the write queued and sends it
+again on a later sync.
 
 **Arrival order is removed.** `order: 'arrival'` made the notary's receipt times the order, so it
 needed a trusted clock by definition. Anchors already bound backdating, which is what arrival order
@@ -493,7 +495,8 @@ Chronolog OS and Tendriller migrate as follows.
   forged facts and statements from a peer.
 - **Mutations.** The `finality` group (`tools/mutations/finality.json`) covers the deadline
   comparison, the refusal quorum, the final cut's undecided check, statement signature checks, a
-  refused fact being folded, and a signer back from offline vetoing what reached it meanwhile.
+  refused fact being folded, a signer back from offline vetoing what reached it meanwhile, and a
+  write dated ahead of the service dropped instead of kept queued.
 
 ## Input settlement in ApplicationSession
 

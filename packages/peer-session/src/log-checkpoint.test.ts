@@ -65,7 +65,7 @@ const reduces = () => perfCounters()['vm.reduce'] ?? 0
 
 describe('checkpoints: a reader starts from the newest trusted checkpoint, not from the genesis', () => {
   it('batches a scan of a partially cached index and retries only the required node on failed read-ahead', async context => {
-    const { host, owner, writer, genesis, now, settle } = await publicPage()
+    const { host, owner, writer, genesis, now } = await publicPage()
     const open = async (identity: typeof owner) => {
       const session = await LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0, now })
       context.onTestFinished(() => session.close())
@@ -219,7 +219,7 @@ describe('checkpoints: a reader starts from the newest trusted checkpoint, not f
   })
 
   it('skips only verified boot tips, pulls incomplete domains together and checks again on the next sync', async context => {
-    const { host, owner, genesis, now, settle } = await publicPage({ extraDomains: ['a', 'b'] })
+    const { host, owner, genesis, now } = await publicPage({ extraDomains: ['a', 'b'] })
     const writer = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0, now })
     context.onTestFinished(() => writer.close())
     await writer.sync()
@@ -339,7 +339,7 @@ describe('checkpoints: a reader starts from the newest trusted checkpoint, not f
   }, 300_000)
 
   it('a fold below the checkpoint interval checks each fact once, however many authority facts came after it', async () => {
-    const { host, owner, genesis, now, settle } = await publicPage()
+    const { host, owner, genesis, now } = await publicPage()
     const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0, now, checkpoints: { publishEvery: 0 } })
     for (let i = 0; i < 60; i++) await app.write('counter', 'inc', { i })
     await app.sync()

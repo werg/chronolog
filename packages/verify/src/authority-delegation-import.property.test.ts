@@ -37,7 +37,6 @@ import {
   registerRowChanges,
   registerRowPath,
   registersFromRows,
-  signHostRequest,
   type AuthorityAssertion,
   type AuthorityGenesis,
   type AuthorityIndexState,

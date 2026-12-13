@@ -13,7 +13,7 @@ import { admitPrincipal, createLog, createLogIdentity, LogService } from './log-
 import { notaryPolicy } from './log-anchors.js'
 
 /** The service anchors alone with a short window, so writes become final within a test. */
-const quickFinality = (service: { info(): { readonly anchorKeyHex: string } }) => notaryPolicy(service.info().anchorKeyHex, { slackMs: 1_000, intervalMs: 0 })
+const quickFinality = (service: { info(): { readonly anchorKeyHex?: string } }) => notaryPolicy(service.info().anchorKeyHex!, { slackMs: 1_000, intervalMs: 0 })
 
 function uleb(n: number): number[] {
   const out: number[] = []

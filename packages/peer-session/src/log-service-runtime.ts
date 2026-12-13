@@ -472,7 +472,7 @@ export class LogService {
    * settlement policy names it (`notaryPolicy(anchorKeyHex)`), and the key it signs guest join
    * attestations with (a log's default `trustedIssuers`).
    */
-  info(): LogServiceInfo {
+  info(): LogServiceInfo & { readonly anchorKeyHex: string; readonly issuerPublicKeyHex: string } {
     return { nowMs: this.#now(), anchorKeyHex: this.identity.publicKeyHex, issuerPublicKeyHex: this.identity.publicKeyHex }
   }
 
@@ -1006,7 +1006,7 @@ export class LogService {
     const skew = this.#maxFutureSkewMs(log.genesis, AUTHORITY_DOMAIN)
     if (authorTime > this.#now() + skew) {
       // Held by replicas until due: the author retries then (nothing about it is wrong)
-      return { ok: false, code: 'AUTHORITY_UNAUTHORIZED', reason: `FACT_FROM_FUTURE: dated more than ${skew} ms ahead; retry at ${authorTime - skew}` }
+      return { ok: false, code: 'FACT_FROM_FUTURE', retryAtMs: authorTime - skew, reason: `FACT_FROM_FUTURE: dated more than ${skew} ms ahead; retry at ${authorTime - skew}` }
     }
     const genesis = authorityGenesisOf(log.genesis)
     // Judged where it falls in authored order: under the authority before its author time, at that time
@@ -1480,7 +1480,7 @@ export class LogService {
     const shown = shownAuthorTime(params)
     const skew = this.#maxFutureSkewMs(log.genesis, params.domain)
     if (shown !== null && shown > this.#now() + skew) {
-      return { ok: false, code: 'UNAUTHORIZED', reason: `FACT_FROM_FUTURE: dated more than ${skew} ms ahead; retry at ${shown - skew}` }
+      return { ok: false, code: 'FACT_FROM_FUTURE', retryAtMs: shown - skew, reason: `FACT_FROM_FUTURE: dated more than ${skew} ms ahead; retry at ${shown - skew}` }
     }
 
     // Named senders need write at the fact's author time (the authored-order authority fold before

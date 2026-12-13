@@ -42,8 +42,10 @@ function contract(over: Partial<SettlementContract> = {}): SettlementContract {
     kind: 'sequencer',
     committee: new Set([primary.hex]),
     threshold: 1,
+    order: 'authored',
     authorityMode: 'linked',
     maxLinkLagMs: 1_000,
+    watermarkLagMs: 0,
     closedEnvironment: false,
     faultModel: { kind: 'single-sequencer', conditionalOnNonTakeover: true },
     takeoverClause: {

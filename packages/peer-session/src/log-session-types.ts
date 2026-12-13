@@ -1,5 +1,5 @@
 import type { LogCheckpointClaim, ExportedViewCut } from './log-signatures.js'
-import type { AnchorStatement, SettlementPolicy } from './log-anchors.js'
+import type { AnchorEquivocation, AnchorStatement, ResolvedSettlement, SettlementPolicy } from './log-anchors.js'
 import type { CleanForkReconstructionResult } from '@chronolog/derivations'
 import type { DomainFoldEngine } from '@chronolog/kernel'
 import type { CommandOutcomeRecord, DomainProgram, EncryptedFactEnvelope, FactAssumption, FactLabel, FactTarget, ForkBaseCut, ForkDescriptor, ForkLifetime, ForkScope, OuterNoticeHeader, DomainFoldHeads, SignedFact } from '@chronolog/kernel'
@@ -244,6 +244,11 @@ export type SubmitEntryResult =
       readonly code: 'UNAUTHORIZED' | 'PRINCIPAL_SUSPENDED' | 'INVALID_SIGNATURE' | 'UNKNOWN_DOMAIN' | 'UNKNOWN_LOG' | 'CONTENT_UNAVAILABLE'
       readonly reason: string
     }
+  /**
+   * Dated further ahead of the service's clock than the domain allows. Nothing is wrong with the
+   * fact: replicas hold it until due, and the author's session keeps it queued and sends it again.
+   */
+  | { readonly ok: false; readonly code: 'FACT_FROM_FUTURE'; readonly retryAtMs: number; readonly reason: string }
 
 /** The step of a restore a `restore_log` request authorizes (so one step's request cannot run another). */
 export type RestoreStep = 'begin' | 'records' | 'complete' | 'abort'
@@ -308,6 +313,7 @@ export interface OpenLogParams {
 export type AuthorityFactResult =
   | { readonly ok: true; readonly entry: StoredLogEntry; readonly epochWakeups: number; readonly authorityRoot: string; readonly factId: string }
   | { readonly ok: false; readonly code: AuthorityRejection | 'DUPLICATE_FACT' | 'LOCKBOX_REJECTED' | 'CONTENT_UNAVAILABLE'; readonly reason: string }
+  | { readonly ok: false; readonly code: 'FACT_FROM_FUTURE'; readonly retryAtMs: number; readonly reason: string }
 
 export interface LogSessionSnapshot {
   readonly pinId: number
@@ -589,7 +595,7 @@ export interface PullAfterResponse {
 export interface DomainFinality {
   readonly domain: string
   /** The resolved policy (null: `'none'`, nothing is ever final). */
-  readonly policy: import('./log-anchors.js').ResolvedSettlement | null
+  readonly policy: ResolvedSettlement | null
   /** Final through this author time; null while nothing is. */
   readonly finalThroughMs: number | null
   /** Facts final so far (those behind a checkpoint included). */
@@ -600,7 +606,7 @@ export interface DomainFinality {
   readonly waitingOn: readonly string[]
   /** Facts refused as late. */
   readonly refused: number
-  readonly equivocations: readonly import('./log-anchors.js').AnchorEquivocation[]
+  readonly equivocations: readonly AnchorEquivocation[]
 }
 
 export type FactStatus = 'provisional' | 'accepted' | 'final' | 'refused' | 'unknown'

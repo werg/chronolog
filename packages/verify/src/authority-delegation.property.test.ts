@@ -16,7 +16,6 @@ import {
   LogService,
   publishExportedView,
   replayAuthority,
-  signHostRequest,
   signJoinAttestation,
   type AuthorityAssertion,
   type AuthorityGenesis,

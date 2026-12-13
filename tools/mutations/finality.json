@@ -46,5 +46,13 @@
     "replace": "if (!book.listedBy(me, entryIds) && t + policy.slackMs > atMs) held.push({ id, entryId: id, t })",
     "suite": "packages/peer-session/src/log-finality.test.ts",
     "test": "a signer back from offline accepts what reached it meanwhile, but not what came after its statement"
+  },
+  {
+    "id": "finality-future-write-dropped",
+    "source": "packages/peer-session/src/log-session-sync.ts",
+    "find": "'EPOCH_ROTATION_REQUIRED', 'FACT_FROM_FUTURE'])",
+    "replace": "'EPOCH_ROTATION_REQUIRED'])",
+    "suite": "packages/peer-session/src/log-sync-paging.test.ts",
+    "test": "serves a device whose clock is far off: a slow one writes in the past, a fast one waits until due"
   }
 ]
