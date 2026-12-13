@@ -12,7 +12,7 @@ the engines and the trust model are in [WASI_PROCESS_PROOFS.md](../../docs/WASI_
 | `methods` | Embeds the reference guest |
 | `host` | `chronolog-wasi-prover`: native runs, jet builds, zkVM execution, proving, verification |
 | `verifier` | Portable verifier library and the `zk` WASI command |
-| `fixtures` | Differential cases shared with `wasi-process-proof.test.ts`, their programs (`posix`, `pipeline`, `coreutil`, `wat`) and a proved run (`proofs/pipeline`) |
+| `fixtures` | Differential cases shared with `wasi-process-proof.test.ts`, their programs (`posix`, `pipeline` with `notes`, `coreutil`, `wat`) and proved runs (`proofs/pipeline` on the reference, `proofs/notes-jet` on a jet) |
 
 ## Use
 
@@ -55,7 +55,9 @@ its scenarios.
 
 - `cargo test -p chronolog-wasi-prover`: the reference engine commits every pinned fixture journal.
 - `vitest run packages/materializer/src/wasi-process-proof.test.ts`: the runtime produces them.
-- zkVM: `execute` every fixture on both guests (each compares against the native reference).
+- zkVM: `node --import tsx tools/wasi-process-proof.ts jet-differential <prover> <work-dir>`
+  builds a jet per module and executes every proven case on it (each compares against the native
+  reference and the runtime's journal); cases that start a child must be refused.
 
 ## Measurements
 

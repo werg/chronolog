@@ -118,7 +118,7 @@ record, by rebuilding it or by trusting whoever did (`trustedJetImages`, data). 
 `image` field is a claim and is never trusted by itself.
 
 **Equivalence.** The evidence is differential:
-- `proofs/wasi/fixtures/cases.json` pins 37 runs. Each case is a scenario (module, drive files,
+- `proofs/wasi/fixtures/cases.json` pins 38 runs. Each case is a scenario (module, drive files,
   packages, accounts, topic answers, invocation) with the witness and the journal the runtime
   produces. The scenarios include:
   - every outcome, an unprovable import and a `zk_verify` call;
@@ -128,8 +128,9 @@ record, by rebuilding it or by trusting whoever did (`trustedJetImages`, data). 
     inside a `chronolog_proc.spawn` child;
   - spawn environments;
   - log, SQL and account reads, staged writes, a salted run and fuel exhaustion mid-listing;
-  - a small `no_std` pipeline (`fixtures/pipeline`: drive read, pipe, child, waitpid, drive
-    write).
+  - small `no_std` programs (`fixtures/pipeline`): `pipeline` (drive read, pipe, child,
+    waitpid, drive write) and `notes` (drive read and write in one module, proved on both
+    engines).
 
   `wasi-process-proof.test.ts` checks the TypeScript runtime produces each journal and witness;
   `reference_matches_the_runtime_journals` checks the native reference engine commits the same
@@ -141,7 +142,8 @@ record, by rebuilding it or by trusting whoever did (`trustedJetImages`, data). 
   - a missing profile guard;
   - listings that do not record their children, and an entry digest without mtime;
   - a `zk_verify` call without its fixed charge;
-  - adoption that does not bind the executables' tool environments.
+  - adoption that does not bind the executables' tool environments;
+  - a jet build record accepted for a module it does not name.
 
 ## Certificates
 
@@ -228,16 +230,43 @@ for a module that imports it; the `posix/v1` host refuses the call, so a run tha
 One machine (16 threads, 30 GB, CPU prover through `r0vm` 3.1.0, `RISC0_PROVER=ipc`), shared
 with other jobs, so wall times are upper bounds; cycle counts are exact.
 
-**posix/v1 runs** (statement v2, from `chronolog-wasi-prover execute` and `prove`):
+**posix/v1 runs** (statement v2, from `chronolog-wasi-prover execute` and `prove`; proofs at
+`nice -n 15` beside other jobs):
 
-| Run | Fuel used | Reference user / total cycles | Segments | Proving |
-| --- | ---: | ---: | ---: | --- |
-| `pipeline` (1.9 KB `no_std` module): drive read, pipe, `/pkg` child, waitpid, drive write | 1,474 | 2,364,979 / 3,735,552 | 8 at po2 19 | 23 min 10 s, 4.8 GB peak RSS, 224,672-byte receipt |
-| `drive-cat` (121 KB Rust `tool` module) | 18,159 | 41,506,608 / 47,710,208 | 46 at po2 20 | not proved |
+| Run | Fuel used | Engine | User / total cycles | Segments (po2 19) | Proving |
+| --- | ---: | --- | ---: | ---: | --- |
+| `notes` (1.4 KB `no_std` module): drive read, drive write | 1,104 | reference | 1,096,648 / 1,835,008 | 4 | 25 min 57 s |
+| | | jet | 281,333 / 524,288 | 1 | 6 min 59 s |
+| `drive-cat` (121 KB Rust `tool` module) | 18,159 | reference | 41,506,608 / 47,710,208 | 46 at po2 20 | not proved (about 30 times the jet's cycles) |
+| | | jet | 872,459 / 1,572,864 | 3 | 21 min 01 s |
+| `pipeline` (1.9 KB module): drive read, pipe, `/pkg` child, waitpid, drive write | 1,474 | reference | 2,364,979 / 3,735,552 | 8 | 23 min 10 s |
 
-The reference's fixed per-module cost dominates small runs: a child program is hashed, metered
-and validated in the guest like the root. Keep provable programs small (`no_std`, raw imports, a
-small stack), or use a jet for a single-module run.
+Peak RSS was 4.8 GB for every proof at po2 19, and every receipt is about 225 KB. Wall times
+vary with the machine's load more than with segment count. Both `notes`
+proofs commit the same journal. The committed receipts are `proofs/wasi/fixtures/proofs/notes-jet`
+(jet) and `proofs/wasi/fixtures/proofs/pipeline` (reference).
+
+The reference pays a fixed cost per module in the guest (hashing, metering, validating and
+compiling every executable with wasmi), which dominates small runs: about 1 M cycles for the
+1.4 KB `notes` and 40 M for the 121 KB `tool`. The jet's fixed cost is about 0.27 M cycles in
+posix/v1 (decoding the witness, hashing the executables and the drive pages, the statement).
+For a large program the jet needs 48 times fewer user cycles (30 times fewer in total, with
+paging) on `drive-cat`; for a tiny `no_std` one, 4 times. Building a jet takes 26 s once the guest's dependencies are compiled, and an
+independent rebuild of the `notes` jet reproduced its image id
+(`66d4ab37…`). A run with children still needs the reference image.
+
+**Jet differential.** `tools/wasi-process-proof.ts jet-differential` builds one jet per
+(module, memory limit) and executes every proven case on it in the zkVM:
+- 28 cases commit the runtime's journal byte for byte, including drive reads, listings, writes,
+  `/tmp`, an unmounted drive, recorded log/SQL/account reads, staged writes, a salted run, fuel
+  exhaustion, a stack overflow and a trap;
+- the 7 cases that start a child (`pipe*`, `spawn*`, `pipeline*`) are refused as a child process
+  in a jet;
+- `rejected` has no jet, since metering refuses the module (the reference proves
+  `module_rejected`).
+
+A mutation of the jet guest (trap depth read as 0) turns `recurse` from `stack_exhausted` into
+`trapped`, and the prover refuses it (`ENGINE_DIVERGENCE`).
 
 Verifying the `pipeline` receipt:
 - `verifyWasiProcessProof` (TypeScript, pinned verifier Wasm): 51,403 sandbox fuel units and about
@@ -290,7 +319,8 @@ the same image id. Proving time grows with segments, so for the 49 KB runs the c
   1,655-line path whose snapshot format would need its own port.
 - **Children in a jet.** A jet runs one module; proving a pipeline with jets needs one
   translation per module and unwinding a child's `proc_exit` back to its parent's `posix_spawn`.
-- **The translator is not verified.** Jet equivalence rests on the differential cases and on
-  determinism of the pinned toolchain.
+- **The translator is not verified.** Jet equivalence rests on the differential cases (the
+  runtime, the native reference and every jet the cases can run) and on determinism of the
+  pinned toolchain.
 - **Disclosed output size.** Disclosed outputs and read sets are limited to one blob tree level
   (1 MiB).

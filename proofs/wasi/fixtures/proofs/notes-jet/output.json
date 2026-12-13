@@ -1,0 +1,1 @@
+{"commands":[{"arguments":{"base64":"QUxQSEEKQkVUQSBHQU1NQQo=","mode":420,"path":"/notes/upper.txt"},"command":"writeFile"}],"exitCode":0,"stderr":"","stdout":"ALPHA\nBETA GAMMA\nnotes: 017 bytes\n","usage":{"bytesHashed":0,"casBytes":0,"jsTicks":0,"pageReads":0,"pageWrites":0,"sigVerifies":0,"sqlSteps":0,"wasmOps":1083},"writes":{}}

@@ -6,8 +6,15 @@
  *   node --import tsx tools/wasi-process-proof.ts input <case> <out.json>  write a case's witness (absolute module paths)
  *   node --import tsx tools/wasi-process-proof.ts certify <input.json> <prove-dir> <bundle.json>
  *       certificate and `zk verify` bundle from `chronolog-wasi-prover prove` output
+ *   node --import tsx tools/wasi-process-proof.ts jet-differential <prover> <work-dir> [case...]
+ *       build a jet per module and execute every proven case on it in the zkVM (at nice 15): each
+ *       commits the runtime's journal, or the jet refuses because the run starts a child process
  */
-import { readFile, writeFile } from 'node:fs/promises'
+import { execFile } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import { existsSync } from 'node:fs'
+import { mkdir, readFile, writeFile } from 'node:fs/promises'
+import { promisify } from 'node:util'
 import { dirname, relative, resolve } from 'node:path'
 import { Buffer } from 'node:buffer'
 import process from 'node:process'
@@ -54,7 +61,58 @@ if (process.argv[2] === 'fixtures') {
   })
   await writeFile(out, `${JSON.stringify(await wasiProcessProofBundle(cas, certificate))}\n`)
   console.log(JSON.stringify(certificate))
+} else if (process.argv[2] === 'jet-differential' && process.argv[4] !== undefined) {
+  const [prover, work, ...only] = process.argv.slice(3) as [string, string, ...string[]]
+  const run = promisify(execFile)
+  const nice = (args: string[]) => run('nice', ['-n', '15', resolve(prover), ...args], { maxBuffer: 64 * 1024 * 1024, env: { RISC0_PROVER: 'ipc', ...process.env } })
+  const cases = (JSON.parse(await readFile(resolve(FIXTURES, 'cases.json'), 'utf8')) as Case[])
+    .filter(c => c.journal !== undefined && (only.length === 0 || only.includes(c.name)))
+  await mkdir(resolve(work, 'inputs'), { recursive: true })
+  const failures: string[] = [], refused: string[] = [], matched: string[] = [], unbuilt: string[] = []
+  const jets = new Map<string, string | null>()
+  for (const c of cases) {
+    const input = structuredClone(c.input) as Record<string, unknown> & { module: string; maxMemoryBytes: number; executables: { module: string }[] }
+    const abs = (m: string) => (m.startsWith('base64:') ? m : resolve(FIXTURES, m))
+    input.module = abs(input.module)
+    for (const e of input.executables) e.module = abs(e.module)
+    const inputPath = resolve(work, 'inputs', `${c.name}.json`)
+    await writeFile(inputPath, JSON.stringify(input))
+    const bytes = input.module.startsWith('base64:') ? Buffer.from(input.module.slice(7), 'base64') : await readFile(input.module)
+    const key = `${createHash('sha256').update(bytes).digest('hex').slice(0, 16)}-${input.maxMemoryBytes}`
+    if (!jets.has(key)) {
+      const dir = resolve(work, 'jets', key)
+      const modulePath = resolve(work, 'jets', `${key}.wasm`)
+      await mkdir(dirname(modulePath), { recursive: true })
+      await writeFile(modulePath, bytes)
+      try {
+        if (!existsSync(resolve(dir, 'jet.json'))) await nice(['jet-build', modulePath, String(input.maxMemoryBytes), dir])
+        jets.set(key, dir)
+      } catch (error) {
+        // A module the metering rewriter rejects has no translation; the reference proves that.
+        jets.set(key, null)
+        console.log(`jet-build ${c.scenario.module}: ${(error as { stderr?: string }).stderr?.trim().split('\n').at(-1) ?? String(error)}`)
+      }
+    }
+    const dir = jets.get(key)
+    if (dir === null || dir === undefined) {
+      if (!c.journal!.includes('"outcome":"module_rejected"')) failures.push(`${c.name}: no jet for an accepted module`)
+      unbuilt.push(c.name)
+      continue
+    }
+    try {
+      const { stdout } = await nice(['execute', inputPath, '--jet', dir])
+      const out = JSON.parse(stdout.trim().split('\n').at(-1)!) as { journal: string; userCycles: number }
+      if (out.journal === c.journal) matched.push(`${c.name} (${out.userCycles} cycles)`)
+      else failures.push(`${c.name}:\n  runtime ${c.journal!}\n  jet     ${out.journal}`)
+    } catch (error) {
+      const message = (error as { stderr?: string }).stderr ?? String(error)
+      if (message.includes('a child process in a jet')) refused.push(c.name)
+      else failures.push(`${c.name}: ${message.trim().split('\n').slice(-3).join(' | ')}`)
+    }
+  }
+  console.log(JSON.stringify({ matched, refusedChildren: refused, noJet: unbuilt, failures }, null, 1))
+  if (failures.length > 0) process.exitCode = 1
 } else if (import.meta.url === `file://${process.argv[1]}`) {
-  console.error('usage: wasi-process-proof.ts fixtures | run <scenario.json> | input <case> <out.json> | certify <input.json> <prove-dir> <bundle.json>')
+  console.error('usage: wasi-process-proof.ts fixtures | run <scenario.json> | input <case> <out.json> | certify <input.json> <prove-dir> <bundle.json> | jet-differential <prover> <work-dir> [case...]')
   process.exitCode = 2
 }

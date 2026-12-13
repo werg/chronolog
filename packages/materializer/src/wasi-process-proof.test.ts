@@ -9,10 +9,10 @@ import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { FoldInterruptedError } from '@chronolog/kernel'
 import { DerivationTable, type DerivationTableOptions } from './derivation-table.js'
 import { type Case, runScenario, type Scenario, scenarioStore, type ScenarioStore } from './wasi-process-proof-fixture.js'
-import { WASI_PROCESS_REFERENCE_IMAGE_ID, WASI_PROCESS_ZK_COMMAND_SHA256 } from './wasi-process-proof-artifact.js'
+import { WASI_PROCESS_JET_TRANSLATOR, WASI_PROCESS_REFERENCE_IMAGE_ID, WASI_PROCESS_ZK_COMMAND_SHA256 } from './wasi-process-proof-artifact.js'
 import {
   parseWasiProcessJournal, putWasiProcessProof, runWasiProcessForProof, verifyWasiProcessProof, wasiProcessProofBundle, wasiProcessReadsDigest,
-  type WasiProcessProof,
+  type WasiProcessJetBuild, type WasiProcessProof,
 } from './wasi-process-proof.js'
 
 /**
@@ -265,4 +265,49 @@ describe('a proved drive, pipe and child-process run', () => {
     // Interpreting the verifier in the process exceeds the default budget.
     expect((await zkRun(['--portable'])).output).toEqual({ rejected: 'wasi:fuel_exhausted' })
   }, 300_000)
+})
+
+/**
+ * A jet receipt (`proofs/wasi/fixtures/proofs/notes-jet`): the single-module `notes` case (drive
+ * read and write) proved on the jet built from `notes.wasm`, which commits the reference journal.
+ */
+describe('a proved run on a jet', () => {
+  const jetDir = new URL('../../../proofs/wasi/fixtures/proofs/notes-jet/', import.meta.url)
+  const jetFile = (name: string) => new Uint8Array(readFileSync(new URL(name, jetDir)))
+  const built = JSON.parse(new TextDecoder().decode(jetFile('proof.json'))) as { image: string; jet: WasiProcessJetBuild }
+
+  async function jetCertificate(st: ScenarioStore): Promise<WasiProcessProof> {
+    const run = await runWasiProcessForProof({ cas: st.cas, descriptor: st.descriptor, inputs: st.inputs, context: st.context, partition: 'public' })
+    expect(new TextDecoder().decode(jetFile('journal.json'))).toBe(run.journal)
+    return putWasiProcessProof(st.cas, {
+      engine: 'jet', image: built.image, jet: built.jet, receipt: jetFile('receipt.bin'), journal: run.journal,
+      executables: run.invocation.executables, output: run.output, reads: run.observed,
+    })
+  }
+
+  it('verifies only for a trusted jet build that names the module, and is adopted like a reference proof', async () => {
+    const st = await scenarioStore(scenario('notes'))
+    const proof = await jetCertificate(st)
+    expect(built.jet).toMatchObject({ translator: WASI_PROCESS_JET_TRANSLATOR, maxMemoryBytes: 1048576, imageId: built.image })
+    await expect(verifyWasiProcessProof(st.cas, proof, { verifierWasm })).rejects.toThrow('WASI_PROCESS_JET_UNTRUSTED')
+    const trustedJetImages = new Set([built.image])
+    const verdict = await verifyWasiProcessProof(st.cas, proof, { verifierWasm, trustedJetImages })
+    expect(verdict.output).toMatchObject({ exitCode: 0, stdout: 'ALPHA\nBETA GAMMA\nnotes: 017 bytes\n' })
+    // The jet image does not verify as the reference, and a record naming another module is refused.
+    const asReference = await putWasiProcessProof(st.cas, {
+      engine: 'reference', image: WASI_PROCESS_REFERENCE_IMAGE_ID, receipt: jetFile('receipt.bin'), journal: new TextDecoder().decode(jetFile('journal.json')),
+      executables: proof.executables, output: verdict.output, reads: verdict.reads!,
+    })
+    await expect(verifyWasiProcessProof(st.cas, asReference, { verifierWasm })).rejects.toThrow('WASI_PROCESS_PROOF_INVALID')
+    const otherModule = await putWasiProcessProof(st.cas, {
+      engine: 'jet', image: built.image, jet: { ...built.jet, modules: [proof.executables[0]!.module.replace(/.$/u, c => (c === '0' ? '1' : '0'))] },
+      receipt: jetFile('receipt.bin'), journal: new TextDecoder().decode(jetFile('journal.json')), executables: proof.executables, output: verdict.output, reads: verdict.reads!,
+    })
+    await expect(verifyWasiProcessProof(st.cas, otherModule, { verifierWasm, trustedJetImages })).rejects.toThrow('WASI_PROCESS_JET_MISMATCH')
+    const request = { fn: st.fn, inputs: st.inputs, context: st.context }
+    const replica = table(st, [proof], { policy: { mode: 'claims-only', trustedSigners: new Set<string>(), threshold: 1 }, processProofs: { verifierWasm, trustedJetImages } })
+    await replica.t.resolve(request)
+    expect(replica.rejected).toEqual([])
+    expect(replica.t.known(request)?.basis).toBe('proven')
+  }, 120_000)
 })

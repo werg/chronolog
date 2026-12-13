@@ -118,5 +118,13 @@
     "replace": "    if (casRef(exec.wasmHash) !== e.module) throw new Error('WASI_PROCESS_EXECUTABLE_MISMATCH')",
     "suite": "packages/materializer/src/wasi-process-proof.test.ts",
     "test": "runs instead when a proof does not bind or verify, and a claims-only replica waits"
+  },
+  {
+    "id": "wasm-process-proof-jet-any-module",
+    "source": "packages/materializer/src/wasi-process-proof.ts",
+    "find": "jet.translator !== WASI_PROCESS_JET_TRANSLATOR || !jet.modules.includes(statement.module) ||",
+    "replace": "jet.translator !== WASI_PROCESS_JET_TRANSLATOR ||",
+    "suite": "packages/materializer/src/wasi-process-proof.test.ts",
+    "test": "verifies only for a trusted jet build that names the module, and is adopted like a reference proof"
   }
 ]
