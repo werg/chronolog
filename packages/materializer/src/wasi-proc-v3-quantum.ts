@@ -950,6 +950,30 @@ function buildQuantumWasiHost(init: {
       dv().setBigUint64(outPtr >>> 0, BigInt(next), true)
       return 0
     },
+    // Read at an offset without moving the file position. Pipes, sockets and stdio cannot seek.
+    fd_pread: (fd: number, iovsPtr: number, iovsLen: number, offset: bigint, nreadPtr: number) => {
+      if (ext.table.handles.has(fd) || isStdio(fds.get(fd))) return 70 // ESPIPE
+      const entry = fds.get(fd)
+      if (entry === undefined || entry.kind !== 'file') return 8
+      if (offset < 0n) return 28
+      const view = dv()
+      const mem = u8()
+      let at = Number(offset)
+      let total = 0
+      for (let i = 0; i < (iovsLen >>> 0); i++) {
+        const base = view.getUint32((iovsPtr >>> 0) + i * 8, true)
+        const len = view.getUint32((iovsPtr >>> 0) + i * 8 + 4, true)
+        const take = Math.min(len, Math.max(0, entry.data.byteLength - at))
+        if (take > 0) mem.set(entry.data.subarray(at, at + take), base)
+        at += take
+        total += take
+      }
+      view.setUint32(nreadPtr >>> 0, total, true)
+      return 0
+    },
+    // The drive keeps no times a process can set.
+    fd_filestat_set_times: () => 58, // ENOTSUP
+    path_filestat_set_times: () => 58,
     fd_tell: (fd: number, outPtr: number) => {
       const entry = fds.get(fd)
       if (entry === undefined || entry.kind !== 'file') return 8
@@ -1028,6 +1052,21 @@ function buildQuantumWasiHost(init: {
       const entry = stat(sub)
       if (entry === null) return 44
       writeFilestat(outPtr, entry)
+      return 0
+    },
+    path_readlink: (dirFd: number, pathPtr: number, pathLen: number, bufPtr: number, bufLen: number, outPtr: number) => {
+      const full = resolveRel(dirFd, pathPtr, pathLen)
+      if (full === null) return 28
+      if (!allowed(full)) return ERRNO_NOTCAPABLE
+      const sub = stripMnt(full)
+      if (sub === null) return 69
+      const entry = stat(sub)
+      if (entry === null) return 44
+      if (entry.kind !== 'symlink' || entry.target === undefined) return 28 // EINVAL: not a link
+      const target = new TextEncoder().encode(entry.target)
+      const n = Math.min(target.byteLength, bufLen >>> 0)
+      u8().set(target.subarray(0, n), bufPtr >>> 0)
+      dv().setUint32(outPtr >>> 0, n, true)
       return 0
     },
     path_create_directory: (dirFd: number, pathPtr: number, pathLen: number) => {

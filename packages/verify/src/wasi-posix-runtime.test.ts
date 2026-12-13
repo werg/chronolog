@@ -123,7 +123,40 @@ async function session(cas: ContentAddressedStore, descriptor: Awaited<ReturnTyp
   throw new Error('session did not finish')
 }
 
+// Memory: 0 iov, 8 count, 16 pipe, 24 fd, 32 nread, 200 buffer, 300 "hello", 512 "dev/tty", 520 "mnt/n", 540 "mnt/missing".
+const fileCalls = `(module
+  (import "wasi_snapshot_preview1" "fd_pread" (func $pread (param i32 i32 i32 i64 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "fd_filestat_set_times" (func $times (param i32 i64 i64 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "path_readlink" (func $readlink (param i32 i32 i32 i32 i32 i32) (result i32)))
+  ${common}
+  (data (i32.const 520) "mnt/n")
+  (data (i32.const 540) "mnt/missing")
+  (data (i32.const 300) "hello")
+  (func (export "_start")
+    (call $ok (call $open (i32.const 3) (i32.const 0) (i32.const 520) (i32.const 5) (i32.const 1)
+      (i64.const -1) (i64.const -1) (i32.const 0) (i32.const 24)))
+    (i32.store (i32.const 0) (i32.const 300)) (i32.store (i32.const 4) (i32.const 5))
+    (call $ok (call $write (i32.load (i32.const 24)) (i32.const 0) (i32.const 1) (i32.const 8)))
+    ;; pread at offset 1 reads "ell" and leaves the position at the end.
+    (i32.store (i32.const 0) (i32.const 200)) (i32.store (i32.const 4) (i32.const 3))
+    (call $ok (call $pread (i32.load (i32.const 24)) (i32.const 0) (i32.const 1) (i64.const 1) (i32.const 32)))
+    (call $eq (i32.load (i32.const 32)) (i32.const 3))
+    (call $out (i32.const 200) (i32.const 3))
+    ;; Rejected: stdin and pipes cannot seek, times cannot be set, a regular file is not a link.
+    (call $eq (call $pread (i32.const 0) (i32.const 0) (i32.const 1) (i64.const 0) (i32.const 32)) (i32.const 70))
+    (call $ok (call $pipe (i32.const 16)))
+    (call $eq (call $pread (i32.load (i32.const 16)) (i32.const 0) (i32.const 1) (i64.const 0) (i32.const 32)) (i32.const 70))
+    (call $eq (call $times (i32.load (i32.const 24)) (i64.const 0) (i64.const 0) (i32.const 0)) (i32.const 58))
+    (call $eq (call $readlink (i32.const 3) (i32.const 520) (i32.const 5) (i32.const 200) (i32.const 64) (i32.const 32)) (i32.const 28))
+    (call $eq (call $readlink (i32.const 3) (i32.const 540) (i32.const 11) (i32.const 200) (i32.const 64) (i32.const 32)) (i32.const 44))))`
+
 describe('terminal, signals and process identity (quantum)', () => {
+  it('reads files at an offset and rejects seeks, time changes and links it cannot honor', async () => {
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const run = await session(cas, await quantumProgram(cas, fileCalls), [], 5_000_000, undefined)
+    expect(run).toMatchObject({ transcript: 'ell', exitCode: 0 })
+  })
+
   const keys = ['ab\x7fc\r', '\x03', 'x']
   const transcript = 'ab\b \bc\r\nac\r\n^CINT\r\nx\n'
 
