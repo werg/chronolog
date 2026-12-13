@@ -231,8 +231,6 @@ export {
   LogService,
   SIGNAL_RING_SIZE,
   SIGNAL_TTL_MS,
-  SIGNAL_MAX_BYTES,
-  SIGNAL_MAX_WAIT_MS,
   LOG_SERVICE_METHODS,
   type LogServiceMethod,
   type LogServiceApi,
@@ -1232,17 +1230,10 @@ export class LogSession {
     }])
   }
 
-  /** Fetch and open this device's lockbox for each key group's current epoch it lacks; returns how many opened. */
   /** Relay a signed signal frame through the log service (the frame authenticates it: no request signature). */
   async relaySignalFrame(frame: Uint8Array, to: string | null = null): Promise<{ readonly ring: string; readonly seq: number }> {
     if (!this.host) throw new Error('SESSION_NO_HOST')
     return this.#withHostClock(() => this.host!.relaySignalFrame(this.logId, frame, to))
-  }
-
-  /** Relay a live signal through the log service to the log's other readers (or one, `to`). */
-  async sendSignal(topic: string, payload: unknown, options: { readonly to?: string | null } = {}): Promise<{ readonly ring: string; readonly seq: number }> {
-    if (!this.host) throw new Error('SESSION_NO_HOST')
-    return this.#withHostClock(() => this.host!.sendSignal(this.#request('signal', this.logId, { topic, payload, to: options.to ?? null })))
   }
 
   /** A pushed signal stream when the service connection has one (see `LogServiceApi.watchSignals`). */
@@ -1259,12 +1250,13 @@ export class LogSession {
     return this.#withHostClock(() => this.host!.watchSignals!(this.#request('signal_poll', this.logId, { ring: params.ring ?? null, after: params.after ?? 0 }), onSignals, signal))
   }
 
-  /** Signals relayed since `after` in `ring` (waiting up to `waitMs` for one). */
-  async pollSignals(params: { readonly ring?: string | null; readonly after?: number; readonly waitMs?: number } = {}) {
+  /** Signals relayed since `after` in `ring`, answered at once (the slow path while no pushed stream opens). */
+  async readSignals(params: { readonly ring?: string | null; readonly after?: number } = {}) {
     if (!this.host) throw new Error('SESSION_NO_HOST')
-    return this.#withHostClock(() => this.host!.pollSignals(this.#request('signal_poll', this.logId, { ring: params.ring ?? null, after: params.after ?? 0, waitMs: params.waitMs ?? 0 })))
+    return this.#withHostClock(() => this.host!.readSignals(this.#request('signal_poll', this.logId, { ring: params.ring ?? null, after: params.after ?? 0 })))
   }
 
+  /** Fetch and open this device's lockbox for each key group's current epoch it lacks; returns how many opened. */
   async fetchGroupKeys(): Promise<number> {
     const at = this.#authorityView?.latest()
     if (at === undefined || !this.host) return 0
@@ -2477,7 +2469,7 @@ export class LogSession {
       ok.push(s)
       accepted.push(anchorStatementHash(s))
     }
-    if (ok.length > 0) await this.ingestAnchors(ok)
+    if (ok.length > 0 && await this.ingestAnchors(ok) > 0) this.#linkNewsAt = Date.now()
     return { accepted, rejected }
   }
 
@@ -2537,6 +2529,15 @@ export class LogSession {
     for (const l of this.#anchorListeners) {
       try { l(domains) } catch { /* A listener's failure is its own */ }
     }
+  }
+
+  /** Whether this device signs anchor statements for any domain of the log now. */
+  get signsAnchors(): boolean {
+    for (const domain of [AUTHORITY_DOMAIN, ...this.#domainSpecs.keys()]) {
+      const policy = this.#settlement(domain)
+      if (policy !== null && this.#signsFor(domain, policy)) return true
+    }
+    return false
   }
 
   /** Whether this device signs statements for `domain` now (a listed key, or a signer role in the latest authority). */
@@ -2738,10 +2739,16 @@ export class LogSession {
 
   #emitPeerFacts(event: PeerFactEvent): void {
     if (event.factIds.length === 0) return
+    if (event.source === 'peer' || event.source === 'author') this.#linkNewsAt = Date.now()
     for (const l of this.#peerFactListeners) {
       try { l(event) } catch { /* A listener's failure is its own */ }
     }
   }
+
+  #linkNewsAt = -Infinity
+
+  /** When this device last wrote a fact or took new facts or anchor statements from a link (`Date.now()`). */
+  get linkNewsAt(): number { return this.#linkNewsAt }
 
   /** The domains peers exchange: the application domains and the authority domain. */
   peerDomains(): DomainSpec[] {

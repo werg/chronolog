@@ -3729,7 +3729,6 @@ export type HostRequestAction =
   | 'delete_log'
   | 'restore_log'
   | 'put_content'
-  | 'signal'
   | 'signal_poll'
   | 'fetch_lockbox'
   | 'list_lockboxes'

@@ -2657,7 +2657,7 @@ export class LogService {
   #ring(logId: string): SignalRing {
     let ring = this.#signalRings.get(logId)
     if (ring === undefined) {
-      ring = { id: bytesToHex(globalThis.crypto.getRandomValues(new Uint8Array(8))), seq: 0, items: [], waiters: new Set(), nonces: new Map() }
+      ring = { id: bytesToHex(globalThis.crypto.getRandomValues(new Uint8Array(8))), seq: 0, items: [], nonces: new Map() }
       this.#signalRings.set(logId, ring)
     }
     const cutoff = this.#now() - SIGNAL_TTL_MS
@@ -2673,7 +2673,7 @@ export class LogService {
   }
 
   /** A signed request to the relay: fresh, not replayed (nonces kept in memory only), and the signer may use signals. */
-  async #checkSignalRequest(request: SignedHostRequest, action: 'signal' | 'signal_poll'): Promise<{ readonly signerHex: string; readonly ring: SignalRing }> {
+  async #checkSignalRequest(request: SignedHostRequest, action: 'signal_poll'): Promise<{ readonly signerHex: string; readonly ring: SignalRing }> {
     if (request === null || typeof request !== 'object' || request.action !== action) throw new Error('SIGNAL_REQUEST_INVALID')
     const log = await this.#getLog(request.logId)
     if (request.logId !== log.genesis.logId || !verifyHostRequestSignature(request)) throw new Error('SIGNAL_REQUEST_INVALID')
@@ -2685,33 +2685,6 @@ export class LogService {
     if (ring.nonces.has(nonceKey)) throw new Error('SIGNAL_REQUEST_REPLAYED')
     ring.nonces.set(nonceKey, request.issuedAtMs)
     return { signerHex, ring }
-  }
-
-  /**
-   * Relay a signal to the log's other readers (or to one of them, `to`). Signals are ephemeral: kept
-   * in memory for at most `SIGNAL_TTL_MS`, never stored, lost on restart. A private log's
-   * participants send them sealed under a key group (the service sees only ciphertext).
-   */
-  async sendSignal(
-    request: SignedHostRequest<{ readonly topic: string; readonly payload: unknown; readonly to?: string | null }>,
-  ): Promise<{ readonly ring: string; readonly seq: number }> {
-    const { signerHex, ring } = await this.#run(() => this.#checkSignalRequest(request, 'signal'))
-    const body = request.body as { topic?: unknown; payload?: unknown; to?: unknown } | null
-    const topic = body?.topic
-    const to = body?.to ?? null
-    if (typeof topic !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,159}$/u.test(topic)) throw new Error('SIGNAL_TOPIC_INVALID')
-    if (to !== null && (typeof to !== 'string' || !/^[0-9a-f]{64,4000}$/u.test(to))) throw new Error('SIGNAL_RECIPIENT_INVALID')
-    if (encodeKernelCbor(body?.payload ?? null).byteLength > SIGNAL_MAX_BYTES) throw new Error('SIGNAL_TOO_LARGE')
-    ring.seq += 1
-    ring.items.push({ seq: ring.seq, from: signerHex, to: to, topic, payload: body?.payload ?? null, sentAtMs: this.#now() })
-    if (ring.items.length > SIGNAL_RING_SIZE) ring.items.shift()
-    for (const wake of ring.waiters) wake()
-    try {
-      this.signalListener?.(request.logId, ring.items[ring.items.length - 1]!)
-    } catch {
-      // A host's push failure is its own
-    }
-    return { ring: ring.id, seq: ring.seq }
   }
 
   /**
@@ -2740,7 +2713,6 @@ export class LogService {
     ring.seq += 1
     ring.items.push({ seq: ring.seq, from: author, to, topic, payload: { f: frame }, sentAtMs: this.#now() })
     if (ring.items.length > SIGNAL_RING_SIZE) ring.items.shift()
-    for (const wake of ring.waiters) wake()
     try {
       this.signalListener?.(logId, ring.items[ring.items.length - 1]!)
     } catch {
@@ -2771,30 +2743,16 @@ export class LogService {
 
   /**
    * Signals after `after` in ring `ring` (a different or absent ring: everything held), addressed
-   * to everyone or to the caller, not sent by it. With `waitMs`, waits up to that long (at most
-   * `SIGNAL_MAX_WAIT_MS`) for one to arrive.
+   * to everyone or to the caller, not sent by it, answered at once. A session reads this way only
+   * while it cannot keep the pushed stream (`watchSignals`) open: slowly, never holding a call.
    */
-  async pollSignals(
-    request: SignedHostRequest<{ readonly ring?: string | null; readonly after?: number; readonly waitMs?: number }>,
+  async readSignals(
+    request: SignedHostRequest<{ readonly ring?: string | null; readonly after?: number }>,
   ): Promise<{ readonly ring: string; readonly cursor: number; readonly signals: readonly RelayedSignal[] }> {
     const { signerHex, ring } = await this.#run(() => this.#checkSignalRequest(request, 'signal_poll'))
-    const body = (request.body ?? {}) as { ring?: unknown; after?: unknown; waitMs?: unknown }
+    const body = (request.body ?? {}) as { ring?: unknown; after?: unknown }
     const after = body.ring === ring.id && typeof body.after === 'number' && Number.isSafeInteger(body.after) ? body.after : 0
-    const waitMs = typeof body.waitMs === 'number' && body.waitMs > 0 ? Math.min(body.waitMs, SIGNAL_MAX_WAIT_MS) : 0
-    const pick = () => this.#ring(request.logId).items.filter(i => i.seq > after && i.from !== signerHex && (i.to === null || i.to === signerHex))
-    let got = pick()
-    if (got.length === 0 && waitMs > 0) {
-      await new Promise<void>(resolve => {
-        const done = () => {
-          clearTimeout(timer)
-          ring.waiters.delete(done)
-          resolve()
-        }
-        const timer = setTimeout(done, waitMs)
-        ring.waiters.add(done)
-      })
-      got = pick()
-    }
+    const got = ring.items.filter(i => i.seq > after && i.from !== signerHex && (i.to === null || i.to === signerHex))
     return { ring: ring.id, cursor: Math.max(after, ring.seq), signals: got.map(({ seq, from, to, topic, payload, sentAtMs }) => ({ seq, from, to, topic, payload, sentAtMs })) }
   }
 }
@@ -2808,7 +2766,6 @@ interface SignalRing {
   readonly id: string
   seq: number
   readonly items: RelayedSignal[]
-  readonly waiters: Set<() => void>
   readonly nonces: Map<string, number>
 }
 
@@ -2816,12 +2773,6 @@ interface SignalRing {
 export const SIGNAL_RING_SIZE = 512
 
 export const SIGNAL_TTL_MS = 120_000
-
-/** Most bytes in one signal's payload (CBOR). */
-export const SIGNAL_MAX_BYTES = 64 * 1024
-
-/** The longest a poll waits for a signal. */
-export const SIGNAL_MAX_WAIT_MS = 25_000
 
 /**
  * The service methods a remote caller may use: each takes only public data and the caller's own
@@ -2868,8 +2819,7 @@ export const LOG_SERVICE_METHODS = [
   'hasCasNode',
   'putContent',
   'getContent',
-  'sendSignal',
-  'pollSignals',
+  'readSignals',
 ] as const satisfies readonly (keyof LogService)[]
 
 export type LogServiceMethod = (typeof LOG_SERVICE_METHODS)[number]
@@ -2885,7 +2835,8 @@ export type LogServiceApi = {
   /**
    * A pushed signal stream (a WebSocket to the service), when the connection offers one: sends the
    * signed `signal_poll` request, then calls `onSignals` for each batch until `signal` aborts or the
-   * stream ends (resolving) or fails (rejecting). Without it, sessions long-poll `pollSignals`.
+   * stream ends (resolving) or fails (rejecting). Without it, or while it will not open, sessions
+   * read `readSignals` now and then.
    */
   readonly watchSignals?: (
     request: SignedHostRequest<{ readonly ring?: string | null; readonly after?: number }>,

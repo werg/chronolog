@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import type { LogApplicationSession } from './log-application.js'
 import { closePagesAfterEach, meshPage } from './log-peer-mesh-fixture.js'
 import type { RelayedSignal } from './log-session.js'
@@ -89,4 +89,61 @@ describe('signals on the mesh and the relay', () => {
     expect(a.presence.online()).toEqual([])
     expect(changes.length).toBeGreaterThan(2)
   }, 60_000)
+
+  it('presence through the relay: a member alone sends nothing after announcing, and answers a newcomer\'s announcement', async () => {
+    const page = await meshPage(2, { mesh: false, presenceTtlMs: 1_500 })
+    const [a, b] = page.apps as [LogApplicationSession, LogApplicationSession]
+    a.presence.start()
+    b.presence.start()
+    await expect.poll(() => a.presence.get(b.publicKeyHex)?.online ?? false, { timeout: 10_000 }).toBe(true)
+    await b.close()
+    await expect.poll(() => a.presence.list().filter(e => e.device !== a.publicKeyHex), { timeout: 10_000 }).toEqual([])
+    // Alone: refreshes (every 500 ms here) go nowhere, the relay included
+    const alone = a.signals.diagnostics().relayed
+    await new Promise(resolve => setTimeout(resolve, 3_000))
+    expect(a.signals.diagnostics().relayed).toBe(alone)
+    // A newcomer announces itself through the relay and hears the member answer
+    const c = await page.open(1, false)
+    c.presence.start()
+    await expect.poll(() => c.presence.get(a.publicKeyHex)?.online ?? false, { timeout: 5_000 }).toBe(true)
+    await expect.poll(() => a.presence.get(c.publicKeyHex)?.online ?? false, { timeout: 5_000 }).toBe(true)
+    expect(a.signals.diagnostics().relayed).toBeGreaterThan(alone)
+  }, 60_000)
+
+  it('presence through the relay: a newcomer hears of a member at once, long before the member\'s next refresh', async () => {
+    const page = await meshPage(2, { mesh: false, presenceTtlMs: 60_000 })
+    const [a, b] = page.apps as [LogApplicationSession, LogApplicationSession]
+    await b.close()
+    a.presence.start()
+    await expect.poll(() => a.signals.diagnostics().relayed, { timeout: 5_000 }).toBe(1)
+    // The member refreshes every 20 s, and its announcement left the relay's ring long ago (here:
+    // the newcomer is handed nothing sent before it came); the newcomer's announcement brings its answer now
+    const since = Date.now()
+    page.gates[1]!.relay = signals => signals.filter(s => s.sentAtMs >= since)
+    const c = await page.open(1, false)
+    c.presence.start()
+    await expect.poll(() => c.presence.get(a.publicKeyHex)?.online ?? false, { timeout: 5_000 }).toBe(true)
+  }, 60_000)
+
+  it('a linked member skips the sync a change notice asks for when links carried the change, not when the writer is outside the mesh', async () => {
+    const page = await meshPage(4)
+    await expect.poll(() => page.network.links().length, { timeout: 30_000, interval: 100 }).toBe(6)
+    const reader = page.apps[2]!
+    const feed = async () => (await reader.query<string[]>('feed', null)).length
+    // The reader cannot pull: each sync it tries is counted as refused
+    page.gates[2]!.paused = true
+    await page.apps[1]!.write('feed', 'add', 'over the links')
+    await expect.poll(feed, { timeout: 10_000 }).toBe(1)
+    await new Promise(resolve => setTimeout(resolve, 4_000))
+    expect(page.gates[2]!.refused).toBe(0)
+    // A writer with no links: only the service has its write, and the notice is the reader's one news of it
+    page.gates[2]!.paused = false
+    await page.apps[3]!.close()
+    const outside = await page.open(3, false)
+    const syncs = vi.spyOn(reader.session, 'syncWithHost')
+    await outside.write('feed', 'add', 'from outside the mesh')
+    await outside.sync()
+    await expect.poll(feed, { timeout: 10_000 }).toBe(2)
+    expect(syncs).toHaveBeenCalled()
+  }, 120_000)
 })

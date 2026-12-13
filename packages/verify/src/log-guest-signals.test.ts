@@ -1,6 +1,6 @@
 import { expect, it } from 'vitest'
 import { MemoryBytesStore } from '@chronolog/records'
-import { createAuthorityFact } from '@chronolog/peer-session'
+import { createAuthorityFact, signLogSignalFrame } from '@chronolog/peer-session'
 import {
   connectLogService, createLog, createLogIdentity, createLogServiceHandler, openLogServiceHost, signHostRequest,
 } from '@chronolog/peer-session/log-service'
@@ -15,6 +15,7 @@ it('public guest signal writes, but not watches, follow policy changes over HTTP
   const owner = createLogIdentity()
   const guest = createLogIdentity()
   const { logId } = await createLog(client, { creator: owner })
+  let seq = 0
   for (const [who, allowed] of [['anyone', true], ['signed-in', false], ['anyone', true], [null, false]] as const) {
     const result = await client.submitAuthorityFact(logId, createAuthorityFact({
       logId, author: owner, authorTimeMs: Date.now(),
@@ -25,9 +26,13 @@ it('public guest signal writes, but not watches, follow policy changes over HTTP
     const cold = openLogServiceHost(options).service
     expect(await host.service.canReadLog(logId, guest.publicKeyHex)).toBe(true)
     expect(await cold.canReadLog(logId, owner.publicKeyHex)).toBe(true)
-    await expect(client.pollSignals(poll())).resolves.toMatchObject({ signals: [] })
+    await expect(client.readSignals(poll())).resolves.toMatchObject({ signals: [] })
     await expect(cold.authorizeSignalWatch(poll())).resolves.toMatchObject({ signerHex: guest.publicKeyHex })
-    const send = client.sendSignal(signHostRequest({ action: 'signal', logId, signer: guest, issuedAtMs: Date.now(), body: { topic: 'ping', payload: 0 } }))
+    const issuedAtMs = Date.now()
+    const send = client.relaySignalFrame(logId, signLogSignalFrame(guest.signingSeed, {
+      logId, author: guest.publicKeyHex, session: 'ab'.repeat(16), seq: ++seq, issuedAtMs, expiresAtMs: issuedAtMs + 30_000,
+      topic: 'ping', to: null, body: { kind: 'clear', text: '0' },
+    }).bytes, null)
     if (allowed) await expect(send).resolves.toHaveProperty('seq')
     else await expect(send).rejects.toThrow('SIGNAL_UNAUTHORIZED')
   }

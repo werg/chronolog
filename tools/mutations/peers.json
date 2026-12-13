@@ -54,5 +54,37 @@
     "replace": "if (f.to !== null && to === null) throw new Error('SIGNAL_RECIPIENT_INVALID')",
     "suite": "packages/peer-session/src/log-service.test.ts",
     "test": "relays a signed signal frame on the frame's own signature, and refuses a forged, misaddressed, replayed or outsider's frame"
+  },
+  {
+    "id": "peers-presence-refresh-to-relay",
+    "source": "packages/peer-session/src/log-signals.ts",
+    "find": "      if (announce || this.#unreachable(recipients).length > 0) await this.#relay(frame, null)",
+    "replace": "      await this.#relay(frame, null)",
+    "suite": "packages/peer-session/src/log-signals.test.ts",
+    "test": "presence through the relay: a member alone sends nothing after announcing, and answers a newcomer's announcement"
+  },
+  {
+    "id": "peers-newcomer-unanswered",
+    "source": "packages/peer-session/src/log-signals.ts",
+    "find": "    if (viaRelay && fresh && entry.online && frame.author !== this.#host.publicKeyHex) this.changed()",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-signals.test.ts",
+    "test": "presence through the relay: a newcomer hears of a member at once, long before the member's next refresh"
+  },
+  {
+    "id": "peers-no-reannounce-after-drop",
+    "source": "packages/peer-session/src/log-application.ts",
+    "find": "              if (!this.#pushed && (reached || failures > 0)) this.#signalEngine?.presence.announce()",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-application.test.ts",
+    "test": "announces its presence again through the relay when the stream comes back after a drop, and not while it stays up"
+  },
+  {
+    "id": "peers-linked-pulls-on-every-notice",
+    "source": "packages/peer-session/src/log-application.ts",
+    "find": "    if ((this.#mesh?.list().length ?? 0) === 0 || this.session.signsAnchors) { this.#kick(0); return }",
+    "replace": "    this.#kick(0); return",
+    "suite": "packages/peer-session/src/log-signals.test.ts",
+    "test": "a linked member skips the sync a change notice asks for when links carried the change, not when the writer is outside the mesh"
   }
 ]

@@ -558,7 +558,7 @@ describe('hosted log service', () => {
     await expect(client.info()).rejects.toThrow('LOG_SERVICE_TIMEOUT')
   })
 
-  it('lets an anonymous guest send, poll and watch signals when anyone can write', async () => {
+  it('lets an anonymous guest send, read and watch signals when anyone can write', async () => {
     const host = openLogServiceHost({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity()
     const guest = createLogIdentity()
@@ -566,14 +566,20 @@ describe('hosted log service', () => {
       creator: owner,
       initialAuthority: [{ relation: 'guest_writes', guestWrites: { who: 'anyone', topics: ['app'] } }],
     })
-    const send = (signer: LogPrincipalIdentity, payload: string) => signHostRequest({
-      action: 'signal', logId, signer, issuedAtMs: Date.now(), body: { topic: 'presence', payload },
-    })
+    let seq = 0
+    const send = (signer: LogPrincipalIdentity, text: string) => {
+      const issuedAtMs = Date.now()
+      return signLogSignalFrame(signer.signingSeed, {
+        logId, author: signer.publicKeyHex, session: 'cd'.repeat(16), seq: ++seq, issuedAtMs, expiresAtMs: issuedAtMs + 30_000,
+        topic: 'presence', to: null, body: { kind: 'clear', text: JSON.stringify(text) },
+      }).bytes
+    }
     const poll = () => signHostRequest({ action: 'signal_poll', logId, signer: guest, issuedAtMs: Date.now(), body: {} })
-    await host.sendSignal(send(owner, 'hello'))
-    await expect(host.sendSignal(send(guest, 'here'))).resolves.toMatchObject({ seq: 2 })
-    const signals = [{ from: owner.publicKeyHex, payload: 'hello' }]
-    await expect(host.pollSignals(poll())).resolves.toMatchObject({ cursor: 2, signals })
+    const hello = send(owner, 'hello')
+    await host.relaySignalFrame(logId, hello, null)
+    await expect(host.relaySignalFrame(logId, send(guest, 'here'), null)).resolves.toMatchObject({ seq: 2 })
+    const signals = [{ from: owner.publicKeyHex, payload: { f: hello } }]
+    await expect(host.readSignals(poll())).resolves.toMatchObject({ cursor: 2, signals })
     await expect(host.service.authorizeSignalWatch(poll())).resolves.toMatchObject({ signerHex: guest.publicKeyHex, cursor: 2, signals })
     expect(await host.service.canReadLog(logId, guest.publicKeyHex)).toBe(true)
   })
@@ -596,7 +602,7 @@ describe('hosted log service', () => {
     // Addressed to the member: relayed to it, as the frame itself
     const addressed = frame(owner, member.publicKeyHex)
     await expect(host.relaySignalFrame(logId, addressed, member.publicKeyHex)).resolves.toMatchObject({ seq: 1 })
-    await expect(host.pollSignals(poll())).resolves.toMatchObject({ signals: [{ from: owner.publicKeyHex, to: member.publicKeyHex, topic: 'chat', payload: { f: addressed } }] })
+    await expect(host.readSignals(poll())).resolves.toMatchObject({ signals: [{ from: owner.publicKeyHex, to: member.publicKeyHex, topic: 'chat', payload: { f: addressed } }] })
     // The same frame again is a replay
     await expect(host.relaySignalFrame(logId, addressed, member.publicKeyHex)).rejects.toThrow('SIGNAL_REQUEST_REPLAYED')
     // Handed to another recipient than the one it names
@@ -633,21 +639,24 @@ describe('hosted log service', () => {
       ] } : {}),
     })
     const poll = () => signHostRequest({ action: 'signal_poll', logId, signer, issuedAtMs: Date.now(), body: {} })
-    await expect(host.sendSignal(signHostRequest({
-      action: 'signal', logId, signer, issuedAtMs: Date.now(), body: { topic: 'presence', payload: 'here' },
-    }))).rejects.toThrow('SIGNAL_UNAUTHORIZED')
+    const issuedAtMs = Date.now()
+    const frame = signLogSignalFrame(signer.signingSeed, {
+      logId, author: signer.publicKeyHex, session: 'ef'.repeat(16), seq: 1, issuedAtMs, expiresAtMs: issuedAtMs + 30_000,
+      topic: 'presence', to: null, body: { kind: 'clear', text: '"here"' },
+    }).bytes
+    await expect(host.relaySignalFrame(logId, frame, null)).rejects.toThrow('SIGNAL_UNAUTHORIZED')
     if (!privateDefault && !suspended) {
-      await expect(host.pollSignals(poll())).resolves.toMatchObject({ signals: [] })
+      await expect(host.readSignals(poll())).resolves.toMatchObject({ signals: [] })
       await expect(host.service.authorizeSignalWatch(poll())).resolves.toMatchObject({ signerHex: signer.publicKeyHex })
       expect(await host.service.canReadLog(logId, signer.publicKeyHex)).toBe(true)
       return
     }
-    await expect(host.pollSignals(poll())).rejects.toThrow('SIGNAL_UNAUTHORIZED')
+    await expect(host.readSignals(poll())).rejects.toThrow('SIGNAL_UNAUTHORIZED')
     await expect(host.service.authorizeSignalWatch(poll())).rejects.toThrow('SIGNAL_UNAUTHORIZED')
     expect(await host.service.canReadLog(logId, signer.publicKeyHex)).toBe(false)
   })
 
-  it.each(['watch', 'poll'] as const)('backs off unauthorized signal %s requests and resumes on an authority grant', async mode => {
+  it.each(['watch', 'read'] as const)('backs off unauthorized signal %s requests and resumes on an authority grant', async mode => {
     const host = openLogServiceHost({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity()
     const guest = createLogIdentity()
@@ -663,9 +672,9 @@ describe('hosted log service', () => {
     const client: LogServiceApi = {
       ...host,
       ...(mode === 'watch' ? { watchSignals } : {}),
-      pollSignals: request => {
-        attempts.push('poll')
-        return host.pollSignals(request)
+      readSignals: request => {
+        attempts.push('read')
+        return host.readSignals(request)
       },
     }
     const sender = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
@@ -698,7 +707,7 @@ describe('hosted log service', () => {
     }
   })
 
-  it('retries a transient watch failure promptly, then polls if the socket closes before the first batch', async () => {
+  it('retries a transient watch failure promptly, then reads if the socket closes before the first batch', async () => {
     const host = openLogServiceHost({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const genesis = await createLog(host, { creator: createLogIdentity() })
     const attempts: string[] = []
@@ -708,9 +717,9 @@ describe('hosted log service', () => {
         attempts.push('watch')
         if (attempts.length === 1) throw new Error('offline')
       },
-      pollSignals: request => {
-        attempts.push('poll')
-        return host.pollSignals(request)
+      readSignals: request => {
+        attempts.push('read')
+        return host.readSignals(request)
       },
     }
     vi.useFakeTimers()
@@ -719,7 +728,7 @@ describe('hosted log service', () => {
       await app.sync()
       await vi.waitFor(() => expect(attempts).toEqual(['watch']))
       await vi.advanceTimersByTimeAsync(5_000)
-      expect(attempts).toEqual(['watch', 'watch', 'poll'])
+      expect(attempts).toEqual(['watch', 'watch', 'read'])
     } finally {
       await app.close()
       vi.useRealTimers()

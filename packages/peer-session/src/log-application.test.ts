@@ -6,6 +6,7 @@ import { isQuorumRequired, LogApplicationSession, type QuorumRequiredError } fro
 import { AUTHORITY_DOMAIN, keyFingerprint, type DelegationGrant } from './datalog-authority.js'
 import { LOG_SERVICE_METHODS, LogService, LogSession, admitPrincipal, createLog, createLogIdentity, type LogServiceApi, type RelayedSignal } from './log-session.js'
 import { notaryPolicy } from './log-anchors.js'
+import { signLogSignalFrame } from './log-signal-frame.js'
 
 /** The service anchors alone with a short window, so writes become final within a test. */
 const quickFinality = (service: { info(): { readonly anchorKeyHex: string } }) => notaryPolicy(service.info().anchorKeyHex, { slackMs: 1_000, intervalMs: 0 })
@@ -330,14 +331,14 @@ describe('background sync scheduling', () => {
     } finally { await app.close(); vi.useRealTimers(); vi.unstubAllGlobals() }
   })
 
-  it('waits out a signal rate limit before either retrying the poll or syncing', async () => {
+  it('waits out a signal rate limit before either retrying the read or syncing', async () => {
     const host = new LogService(), owner = createLogIdentity()
     const genesis = await createLog(host, { creator: owner })
     const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
     await app.sync()
     vi.useFakeTimers()
     const times: number[] = []
-    vi.spyOn(app.session, 'pollSignals').mockImplementation(async () => {
+    vi.spyOn(app.session, 'readSignals').mockImplementation(async () => {
       times.push(Date.now())
       throw Object.assign(new Error('rate limited'), { status: 429, retryAfterMs: 20_000 })
     })
@@ -1647,14 +1648,19 @@ describe('live signals over the log service', () => {
     expect(await atC).toEqual([{ topic: 'ping', payload: { hello: 'everyone' }, authorId: owner.publicKeyHex }])
 
     // The relay holds only ciphertext on a private log
-    const relayed = await b.session.pollSignals({})
+    const relayed = await b.session.readSignals({})
     expect(relayed.signals.length).toBeGreaterThanOrEqual(3)
     for (const s of relayed.signals) expect(JSON.stringify(s.payload)).not.toContain('everyone')
 
     // Someone who is not a reader cannot send or listen
     const o = await open(outsider)
-    await expect(o.session.sendSignal('ping', { v: 1, clear: { payload: 'x', to: null } })).rejects.toThrow(/SIGNAL_UNAUTHORIZED/u)
-    await expect(o.session.pollSignals({})).rejects.toThrow(/SIGNAL_UNAUTHORIZED/u)
+    const issuedAtMs = Date.now()
+    const forged = signLogSignalFrame(outsider.signingSeed, {
+      logId: genesis.logId, author: outsider.publicKeyHex, session: 'ab'.repeat(16), seq: 1, issuedAtMs, expiresAtMs: issuedAtMs + 30_000,
+      topic: 'ping', to: null, body: { kind: 'clear', text: '"x"' },
+    }).bytes
+    await expect(o.session.relaySignalFrame(forged)).rejects.toThrow(/SIGNAL_UNAUTHORIZED/u)
+    await expect(o.session.readSignals({})).rejects.toThrow(/SIGNAL_UNAUTHORIZED/u)
     stop.abort()
     for (const s of [a, b, c, o]) await s.close()
   }, 60_000)
@@ -1668,10 +1674,10 @@ describe('live signals pushed by the host', () => {
     service.signalListener = (logId, signal) => {
       for (const w of watchers) if (w.logId === logId && signal.from !== w.signerHex && (signal.to === null || signal.to === w.signerHex)) w.push([signal])
     }
-    let polls = 0
+    let reads = 0
     const host = {
       ...Object.fromEntries(LOG_SERVICE_METHODS.map(m => [m, (...args: unknown[]) => (service[m] as (...a: unknown[]) => unknown)(...args)])),
-      pollSignals: (...args: unknown[]) => { polls += 1; return (service.pollSignals as (...a: unknown[]) => unknown)(...args) },
+      readSignals: (...args: unknown[]) => { reads += 1; return (service.readSignals as (...a: unknown[]) => unknown)(...args) },
       watchSignals: async (request: Parameters<LogService['authorizeSignalWatch']>[0], onSignals: (b: { ring: string; cursor: number; signals: readonly RelayedSignal[] }) => void, signal: AbortSignal) => {
         const first = await service.authorizeSignalWatch(request)
         onSignals(first)
@@ -1703,12 +1709,42 @@ describe('live signals pushed by the host', () => {
     await a.signals.send('feed', 'first')
     await a.signals.send('feed', 'second')
     expect(await got).toEqual(['first', 'second'])
-    expect(polls).toBe(0)
+    expect(reads).toBe(0)
     stop.abort()
     await a.close()
     await b.close()
     expect(watchers.size).toBe(0)
   }, 60_000)
+
+  it('announces its presence again through the relay when the stream comes back after a drop, and not while it stays up', async () => {
+    const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    let relayed = 0
+    let streams = 0
+    let drop: (() => void) | null = null
+    const host = {
+      ...Object.fromEntries(LOG_SERVICE_METHODS.map(m => [m, (...args: unknown[]) => (service[m] as (...a: unknown[]) => unknown)(...args)])),
+      relaySignalFrame: (...args: unknown[]) => { relayed += 1; return (service.relaySignalFrame as (...a: unknown[]) => unknown)(...args) },
+      watchSignals: async (request: Parameters<LogService['authorizeSignalWatch']>[0], onSignals: (b: { ring: string; cursor: number; signals: readonly RelayedSignal[] }) => void, signal: AbortSignal) => {
+        streams += 1
+        onSignals(await service.authorizeSignalWatch(request))
+        await new Promise<void>(resolve => { drop = resolve; signal.addEventListener('abort', () => resolve(), { once: true }) })
+      },
+    } as unknown as LogServiceApi
+    const owner = createLogIdentity()
+    const genesis = await createLog(host, { creator: owner })
+    const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0, presence: { ttlMs: 1_500 } })
+    try {
+      app.presence.start()
+      await vi.waitFor(() => expect(relayed).toBe(1))
+      await vi.waitFor(() => expect(streams).toBe(1))
+      // Alone with the stream up: refreshes (every 500 ms) stay off the relay
+      await new Promise(resolve => setTimeout(resolve, 1_200))
+      expect(relayed).toBe(1)
+      drop!()
+      await vi.waitFor(() => expect(streams).toBe(2), { timeout: 5_000 })
+      await vi.waitFor(() => expect(relayed).toBe(2), { timeout: 5_000 })
+    } finally { await app.close() }
+  }, 30_000)
 })
 
 describe('history on the log', () => {

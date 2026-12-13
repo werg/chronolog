@@ -45,7 +45,7 @@ function gatedHost(service: LogService, watchers: ReturnType<typeof pushHub>, ga
       gate.refused += 1
       return Promise.reject(new Error('PULL_PAUSED'))
     }
-    if ((m === 'sendSignal' || m === 'relaySignalFrame') && gate.muted === true) return Promise.reject(new Error('OFFLINE'))
+    if (m === 'relaySignalFrame' && gate.muted === true) return Promise.reject(new Error('OFFLINE'))
     return (service[m] as (...a: unknown[]) => unknown)(...args)
   }]))
   const relayed = (signals: readonly RelayedSignal[]) => gate.relay === undefined ? signals : gate.relay(signals)

@@ -225,12 +225,15 @@ export class LogSignals {
     return { seq: frame.seq }
   }
 
-  /** Sign and route a frame on a reserved topic (presence). */
-  async sendReserved(topic: string, payload: unknown, ttlMs: number): Promise<LogSignalFrame> {
+  /**
+   * Sign and route a frame on a reserved topic (presence). `announce`: the relay carries it to every
+   * reader even if no member is known online (this device's first presence in the session).
+   */
+  async sendReserved(topic: string, payload: unknown, ttlMs: number, options: { readonly announce?: boolean } = {}): Promise<LogSignalFrame> {
     const frame = await this.#sign(topic, payload, null, ttlMs)
     // Remembered as seen: an echo from a neighbour is a duplicate
     this.#remember(frame)
-    await this.#route(frame, null, null)
+    await this.#route(frame, null, null, options.announce === true)
     return frame
   }
 
@@ -251,7 +254,7 @@ export class LogSignals {
    * Route a frame: this device's own (`from` null) or one a link gave it (`from`: that peer).
    * `toKey` is the recipient's full key when this device sends an addressed frame.
    */
-  async #route(frame: LogSignalFrame, from: string | null, toKey: string | null): Promise<void> {
+  async #route(frame: LogSignalFrame, from: string | null, toKey: string | null, announce = false): Promise<void> {
     // The rendezvous bootstraps links: always the relay, always addressed
     if (frame.topic === LOG_RTC_SIGNAL_TOPIC) {
       if (from === null) await this.#relay(frame, toKey)
@@ -273,6 +276,13 @@ export class LogSignals {
       void route.trySend(frame.bytes).catch(() => false)
     }
     if (from !== null) return
+    // This device's own presence: the relay carries it when it announces this session, and while
+    // an online member is out of the links' reach (a newcomer hears the others answer its
+    // announcement; a member alone sends nothing between)
+    if (presence) {
+      if (announce || this.#unreachable(recipients).length > 0) await this.#relay(frame, null)
+      return
+    }
     // This device's own frame: the relay carries it to the members no link reaches
     if (this.#routes.size === 0 || !this.presence.active) {
       await this.#relay(frame, null)
@@ -280,7 +290,7 @@ export class LogSignals {
     }
     const unreachable = this.#unreachable(recipients)
     if (unreachable.length === 0) return
-    if (presence || unreachable.length > MAX_ADDRESSED_RELAY_COPIES) {
+    if (unreachable.length > MAX_ADDRESSED_RELAY_COPIES) {
       await this.#relay(frame, null)
       return
     }
@@ -400,7 +410,7 @@ export class LogSignals {
     if (frame.topic === LOG_PRESENCE_TOPIC) {
       const text = await this.#host.open(frame.topic, frame.body)
       if (text === null) { this.#diag.dropped.undecryptable += 1; return false }
-      return this.presence.ingest(frame, text)
+      return this.presence.ingest(frame, text, peer === null)
     }
     if (frame.topic !== LOG_RTC_SIGNAL_TOPIC && frame.to === null && !this.isJoined(frame.topic)) { this.#diag.dropped.notJoined += 1; return false }
     const text = await this.#host.open(frame.topic, frame.body)
@@ -491,6 +501,8 @@ export class LogPresence {
   #publishing: Promise<void> | null = null
   #again = false
   #last: LogSignalFrame | null = null
+  /** Whether this session's first presence went out (through the relay to every reader). */
+  #announced = false
 
   constructor(signals: LogSignals, host: LogSignalsHost, ttlMs: number) {
     if (!Number.isSafeInteger(ttlMs) || ttlMs < 1_000 || ttlMs > LOG_SIGNAL_MAX_TTL_MS) throw new Error('PRESENCE_TTL_INVALID')
@@ -511,6 +523,13 @@ export class LogPresence {
     if (this.#active || this.#host.lifetime.aborted) return
     this.#active = true
     this.#host.wakeRelay()
+    this.changed()
+  }
+
+  /** Announce this device again through the relay (back after an outage the others may have lapsed it in). */
+  announce(): void {
+    if (!this.#active || !this.#announced) return
+    this.#announced = false
     this.changed()
   }
 
@@ -541,7 +560,8 @@ export class LogPresence {
         await new Promise(resolve => setTimeout(resolve, 0))
         if (this.#host.lifetime.aborted) return
         try {
-          this.#last = await this.#signals.sendReserved(LOG_PRESENCE_TOPIC, this.#payload(true), this.#ttlMs)
+          this.#last = await this.#signals.sendReserved(LOG_PRESENCE_TOPIC, this.#payload(true), this.#ttlMs, { announce: !this.#announced })
+          this.#announced = true
         } catch { /* Offline or no key yet: the refresh tries again */ }
       } while (this.#again)
     })().finally(() => {
@@ -570,17 +590,23 @@ export class LogPresence {
     try { await this.#signals.sendReserved(LOG_PRESENCE_TOPIC, this.#payload(false), Math.min(5_000, this.#ttlMs)) } catch { /* Best effort */ }
   }
 
-  /** A verified presence frame and its opened text. */
-  ingest(frame: LogSignalFrame, text: string): boolean {
+  /**
+   * A verified presence frame and its opened text. One the relay brought from a device new to this
+   * one (or newly online, or in a new session) is answered with this device's presence, so a
+   * newcomer learns of the members it cannot link yet without anyone refreshing through the relay.
+   */
+  ingest(frame: LogSignalFrame, text: string, viaRelay = false): boolean {
     let value: unknown
     try { value = decodeLogWire(text) } catch { return false }
     const entry = presenceEntry(frame, value)
     if (entry === null) return false
     const held = this.#held.get(frame.author)
     if (held !== undefined && (held.entry.issuedAtMs > entry.issuedAtMs || (held.entry.issuedAtMs === entry.issuedAtMs && held.frame.seq >= frame.seq && held.frame.session === frame.session))) return false
+    const fresh = held === undefined || held.frame.session !== frame.session || (!held.entry.online && entry.online) || held.entry.expiresAtMs <= this.#host.now()
     this.#held.set(frame.author, { entry, frame })
     this.#scheduleExpiry()
     this.#emit()
+    if (viaRelay && fresh && entry.online && frame.author !== this.#host.publicKeyHex) this.changed()
     return true
   }
 

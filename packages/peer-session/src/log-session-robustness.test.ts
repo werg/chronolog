@@ -228,8 +228,6 @@ describe('log session robustness', () => {
     // The device clock jumps after boot (sleep, manual change): requests go stale until resynced
     offset = 0
     await skewed.authorCommand({ domain: 'team', topic: 'notes', command: 'add', input: { text: 'on time' } })
-    offset = -2 * 60 * 60_000
-    await skewed.sendSignal('presence', { here: true })
     offset = 3 * 60 * 60_000
     const res = await skewed.syncWithHost()
     expect(res.rejected).toEqual([])
@@ -242,7 +240,7 @@ describe('log session robustness', () => {
     offset = -60 * 60_000
     expect((await skewed.reconcileWithHost('team')).complete).toBe(true)
     offset = 60 * 60_000
-    expect((await skewed.pollSignals({})).signals.length).toBeGreaterThanOrEqual(0)
+    expect((await skewed.readSignals({})).signals.length).toBeGreaterThanOrEqual(0)
   })
 
   it('in a log that hides metadata, answers lockbox requests only for the recipient or a key courier, and its sessions hide metadata unasked', async () => {

@@ -520,13 +520,13 @@ export function connectLogService(
     readonly fetch?: (input: string, init: RequestInit) => Promise<Response>
     /**
      * Open pushed signal streams at `<base>/signals` (a WebSocket; the default when the realm has
-     * one). `false`: sessions long-poll `pollSignals` instead.
+     * one). `false`: sessions read `readSignals` now and then instead (a request answered at once).
      */
     readonly webSocket?: false | (new (url: string, protocols?: string | string[]) => WebSocket)
     /**
-     * How long one call may take before it fails with `LOG_SERVICE_TIMEOUT` (default 60 s; a
-     * long poll gets its wait on top). A dropped connection then fails the sync that made it,
-     * and the next sync tries again, instead of stalling every later one behind it.
+     * How long one call may take before it fails with `LOG_SERVICE_TIMEOUT` (default 60 s). A
+     * dropped connection then fails the sync that made it, and the next sync tries again, instead
+     * of stalling every later one behind it.
      */
     readonly timeoutMs?: number
     /**
@@ -563,9 +563,8 @@ export function connectLogService(
     const options3 = args[3] as { reader?: unknown } | undefined
     const unsigned = options3 === undefined || (options3 !== null && typeof options3 === 'object' && options3.reader === undefined)
     const publicPull = method === 'pullAfter' && unsigned
-    const waitMs = method === 'pollSignals' ? Number((args[0] as { body?: { waitMs?: unknown } } | undefined)?.body?.waitMs ?? 0) : 0
     const controller = new AbortController()
-    const timer = setTimeout(() => controller.abort(), timeoutMs + (Number.isFinite(waitMs) && waitMs > 0 ? waitMs : 0))
+    const timer = setTimeout(() => controller.abort(), timeoutMs)
     let response: Response
     let payload: string | Uint8Array
     try {
@@ -603,7 +602,7 @@ export function connectLogService(
       throw new Error(`LOG_SERVICE_UNREACHABLE: ${response.status} ${typeof payload === 'string' ? payload.slice(0, 200) : 'invalid CBOR'}`)
     }
     if (!response.ok || body.error !== undefined) throw new Error(body.error ?? `LOG_SERVICE_ERROR: ${response.status}`)
-    if (method === 'pollSignals') heard(body.result as { ring?: unknown; cursor?: unknown } | undefined)
+    if (method === 'readSignals') heard(body.result as { ring?: unknown; cursor?: unknown } | undefined)
     return body.result
   }
   const methods = Object.fromEntries(LOG_SERVICE_METHODS.map(method => [method, (...args: unknown[]) => call(method, args)]))
