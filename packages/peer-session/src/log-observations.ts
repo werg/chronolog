@@ -5,51 +5,30 @@
  * page's outbox from that page's log and verifies each delivery. No host computes or vouches for a
  * result: services only store and relay content.
  */
-import { utf8 } from '@chronolog/canonical'
+import { base64ToBytes, bytesToBase64, utf8 } from '@chronolog/canonical'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import { casRef, computeCasHash, ContentAddressedStore, MemoryBytesStore, parseCasRef, type BytesStore } from '@chronolog/records'
-import type { ProofObservationCertificate, ReducerSandbox, SequenceProofBundle } from '@chronolog/materializer'
+import type { PageSequenceProofBundle, ReducerSandbox } from '@chronolog/materializer'
 import { SEQUENCE_VERIFIER_CAS_REF } from '../../materializer/src/sequence-proof-artifact.js'
 import { AUTHORITY_DOMAIN } from './datalog-authority.js'
 import type { LogSession } from './log-session.js'
 import type { DomainLogGenesis } from './log-session-types.js'
 import type { LogPrincipalIdentity } from './log-session-identity.js'
 import type { LogServiceApi } from './log-service.js'
-import type { PageObservationPacket, PageObservationProjection, PageObservationVerdict } from './page-observation.js'
+import type { PageConsent, PageExportProjection, PageObservationPacket, PageObservationProjection, PageObservationVerdict, PageProofWitnesses } from './page-observation.js'
+import { pageConsentProjection, PAGE_OUTBOX_PROGRAM, PAGE_OUTBOX_TOPIC } from './page-outbox-program.js'
+
+export { PAGE_OUTBOX_PROGRAM, PAGE_OUTBOX_TOPIC, pageConsentProjection }
 
 /** Replay, the verifiers and QuickJS load when a page first uses observations, not with the session. */
 const observationLib = () => import('./page-observation.js')
-
-/** The outbox topic a page binds (`outbox.install`) in one of its public domains. */
-export const PAGE_OUTBOX_TOPIC = 'chronolog.outbox'
-
-/**
- * The outbox program: the latest delivery per (recipient log, export name). A delivery names a
- * certificate; it vouches for nothing (receivers verify the certificate itself).
- */
-export const PAGE_OUTBOX_PROGRAM = `const HEX = /^[0-9a-f]{64}$/
-const REF = /^cas:sha256-[0-9a-f]{64}$/
-export default {
-  reduce(state, tx) {
-    const p = tx.payload
-    if (p === null || typeof p !== 'object' || typeof p.to !== 'string' || !HEX.test(p.to) || typeof p.name !== 'string' ||
-        p.name.length === 0 || p.name.length > 128 || typeof p.certificate !== 'string' || !REF.test(p.certificate)) return { ok: false, code: 'outbox:invalid' }
-    const deliveries = { ...((state && state.deliveries) || {}) }
-    deliveries[p.to + '/' + p.name] = { to: p.to, name: p.name, certificate: p.certificate, author: tx.author, at: tx.authorTimestampMs }
-    return { ok: true, state: { deliveries } }
-  },
-  query(state, input) {
-    const all = Object.keys((state && state.deliveries) || {}).sort().map(k => state.deliveries[k])
-    return input && typeof input.to === 'string' ? all.filter(d => d.to === input.to) : all
-  },
-}
-`
 
 /** A named projection this page shares (local to the sharing device; see docs/PAGE_OBSERVATIONS.md, Exports). */
 export interface PageExport {
   readonly name: string
   readonly domain: string
-  readonly projection: PageObservationProjection
+  /** A replayed projection, or a proved page program (`{ kind: 'page-sequence', program }`: shared with proofs only). */
+  readonly projection: PageExportProjection
 }
 
 /** What a receiving page expects of a source: a received certificate counts for it only when all of it matches. */
@@ -72,8 +51,10 @@ export interface PageObservationState {
   readonly status: 'verified' | 'behind' | 'incomparable' | 'pending' | 'conflict'
   readonly result: { readonly present: boolean; readonly value: JsonValue } | null
   readonly certificate: string | null
-  readonly evidence: 'replay' | 'sequence-proof' | null
+  readonly evidence: 'replay' | 'page-proof' | null
   readonly coverage: { readonly count: number; readonly known: number } | null
+  /** The source's consent the certificate carries (always one naming this page, or `'*'`). */
+  readonly consent: PageConsent | null
 }
 
 /** One verified certificate this device keeps. */
@@ -99,6 +80,21 @@ export interface PageObservationsHost {
 
 const NAME = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/u
 const keyOf = (logId: string, part: string) => `v1/${logId}/page-observations/${part}`
+
+/** An attached proof as the sharing device keeps it: receipts and journals (base64), never witnesses. */
+interface StoredProof {
+  readonly domain: string
+  readonly program: unknown
+  readonly bundle: { readonly projection: readonly [string, string]; readonly authentication: readonly (readonly [string, string])[] }
+}
+const encodeBundle = (b: PageSequenceProofBundle): StoredProof['bundle'] => ({
+  projection: [bytesToBase64(b.projection.receipt), bytesToBase64(b.projection.journal)],
+  authentication: b.authentication.map(a => [bytesToBase64(a.receipt), bytesToBase64(a.journal)] as const),
+})
+const decodeBundle = (b: StoredProof['bundle']): PageSequenceProofBundle => ({
+  projection: { receipt: base64ToBytes(b.projection[0]), journal: base64ToBytes(b.projection[1]) },
+  authentication: b.authentication.map(a => ({ receipt: base64ToBytes(a[0]), journal: base64ToBytes(a[1]) })),
+})
 
 /** Verified observations of this page and of others. */
 export class PageObservations {
@@ -130,8 +126,9 @@ export class PageObservations {
         const raw = await this.#host.store.get(keyOf(this.#host.logId, `packet/${parseCasRef(id)}`))
         if (raw === null) continue
         try {
-          const verdict = await this.#verifyPacket(lib.decodePageObservationPacket(new TextDecoder().decode(raw)))
-          this.#verified.set(verdict.id, { id: verdict.id, key: lib.pageKnowledgeKey(lib.decodePageObservationPacket(new TextDecoder().decode(raw)).certificate), verdict })
+          const packet = lib.decodePageObservationPacket(new TextDecoder().decode(raw))
+          const verdict = await this.#verifyPacket(packet, { recipient: this.#host.logId })
+          this.#verified.set(verdict.id, { id: verdict.id, key: lib.pageKnowledgeKey(packet.certificate), verdict })
         } catch {
           // A packet that no longer verifies (a changed verifier, a corrupt store) contributes nothing
         }
@@ -146,16 +143,20 @@ export class PageObservations {
   }
   #changed(): void { for (const l of [...this.#listeners]) try { l() } catch { /* a listener's failure is its own */ } }
 
-  // ── Exports (sharing side) ──
+  // ── Exports and consent (sharing side) ──
 
   async exports(): Promise<readonly PageExport[]> { return this.#readJson<PageExport[]>('exports', []) }
 
-  /** Name a projection of one of this page's domains to share. */
+  /**
+   * Name a projection of one of this page's domains to share: a replayed projection (`json-path`,
+   * `query`) or a proved page program (`{ kind: 'page-sequence', program }`), shared only with an
+   * attached proof. Exports are local to this device; consent to share one is on the log (`consent`).
+   */
   async defineExport(input: PageExport): Promise<PageExport> {
     const lib = await observationLib()
     if (!NAME.test(input.name)) throw new Error('PAGE_OBSERVATION_NAME_INVALID')
     if (input.domain === AUTHORITY_DOMAIN || !this.#host.genesis.domains.some(d => d.domain === input.domain)) throw new Error(`PAGE_OBSERVATION_UNKNOWN_DOMAIN:${input.domain}`)
-    const entry: PageExport = { name: input.name, domain: input.domain, projection: lib.normalizePageProjection(input.projection) }
+    const entry: PageExport = { name: input.name, domain: input.domain, projection: lib.normalizeExportProjection(input.projection) }
     const all = (await this.exports()).filter(e => e.name !== entry.name)
     await this.#writeJson('exports', [...all, entry].sort((a, b) => a.name < b.name ? -1 : 1))
     return entry
@@ -174,60 +175,131 @@ export class PageObservations {
     return found
   }
 
+  #outboxDomain(): string {
+    const domain = this.#host.session.domainOfTopic(PAGE_OUTBOX_TOPIC)
+    if (domain === undefined) throw new Error('PAGE_OUTBOX_NOT_INSTALLED')
+    return domain
+  }
+
+  /**
+   * Declare on this page's log, signed, that export `name` (its current domain and projection) may
+   * go to these page logs (`'*'`: anyone). Administrators only; it goes in the outbox topic
+   * (`outbox.install` first). Every certificate this page shares for the export then carries a
+   * replay of this declaration, which receivers check (`PAGE_OBSERVATION_NOT_CONSENTED`).
+   */
+  async consent(name: string, to: readonly string[] | '*'): Promise<PageConsent> {
+    const lib = await observationLib()
+    const entry = await this.#export(name)
+    this.#outboxDomain()
+    if (to !== '*' && (!Array.isArray(to) || to.length === 0 || to.length > 64 || to.some(t => typeof t !== 'string' || !/^[0-9a-f]{64}$/u.test(t)))) throw new Error('PAGE_OBSERVATION_CONSENT_INVALID')
+    const recipients = to === '*' ? '*' : [...new Set(to)].sort()
+    await this.#write('consent', { name, export: lib.pageExportDigest(entry.domain, entry.projection), to: recipients })
+    const declared = await this.consentOf(name)
+    if (declared === null) throw new Error('PAGE_OBSERVATION_CONSENT_REFUSED')
+    return declared
+  }
+
+  /** Withdraw export `name`'s consent: certificates shared from now on carry none, and the outbox refuses its deliveries. */
+  async withdrawConsent(name: string): Promise<void> {
+    this.#outboxDomain()
+    await this.#write('withdraw', { name })
+  }
+
+  /** The consent this page's log declares for export `name`, or `null`. */
+  async consentOf(name: string): Promise<PageConsent | null> {
+    if (this.#host.session.domainOfTopic(PAGE_OUTBOX_TOPIC) === undefined) return null
+    const c = await this.#host.query<{ name: string; export: string; to: readonly string[] | '*'; at: number } | null>(PAGE_OUTBOX_TOPIC, { consent: name })
+    return c === null || c === undefined ? null : { name: c.name, export: c.export, to: c.to, at: c.at }
+  }
+
+  async #write(command: string, input: unknown): Promise<void> {
+    const op = await this.#host.submit({ updates: [{ topic: PAGE_OUTBOX_TOPIC, command, input }] })
+    const outcome = await op.materialized()
+    if (outcome.outcome !== 'accepted') throw new Error(`PAGE_OUTBOX_REJECTED:${outcome.rejectionCode ?? 'unknown'}`)
+    await this.#host.flush()
+  }
+
+  /** The replay of export `name`'s consent on this log (`undefined` when none is declared). */
+  async #consentPacket(name: string): Promise<PageObservationPacket | undefined> {
+    if ((await this.consentOf(name)) === null) return undefined
+    return this.prepare({ domain: this.#outboxDomain(), projection: pageConsentProjection(name) })
+  }
+
   /**
    * A replay packet for `projection` over `domain`, covering every fact this device holds of the
    * domain and of the authority domain. Throws `PAGE_OBSERVATION_HISTORY_UNAVAILABLE` when the device
    * started the domain from a checkpoint (it lacks the earlier facts).
    */
-  async prepare(input: { readonly domain: string; readonly projection: PageObservationProjection }): Promise<PageObservationPacket> {
+  async prepare(input: { readonly domain: string; readonly projection: PageObservationProjection; readonly consent?: PageObservationPacket }): Promise<PageObservationPacket> {
     const lib = await observationLib()
     await this.#host.flush()
     const facts = this.#host.session.heldFacts(input.domain), authority = this.#host.session.heldFacts(AUTHORITY_DOMAIN)
     if (facts === null || authority === null) throw new Error('PAGE_OBSERVATION_HISTORY_UNAVAILABLE')
     return lib.createPageObservation({ genesis: this.#host.genesis, domain: input.domain, projection: input.projection, authority, facts,
-      programCas: this.#host.cas, sandbox: this.#host.sandbox })
+      programCas: this.#host.cas, sandbox: this.#host.sandbox, ...(input.consent === undefined ? {} : { consent: input.consent }) })
   }
 
   /**
-   * A packet for export `name`: its attached proof when `evidence: 'proof'` (see `attachProof`), else
-   * a fresh replay certificate. A replay over a private domain discloses its inner facts to whoever
-   * gets the packet: hand it to the recipient only.
+   * A packet for export `name`, carrying the log's consent for it when declared: a fresh replay
+   * certificate, or for a `page-sequence` export the attached proof (`attachProof`). A replay over a
+   * private domain discloses its inner facts to whoever gets the packet: hand it to the recipient only.
    */
   async share(name: string, options: { readonly evidence?: 'replay' | 'proof' } = {}): Promise<PageObservationPacket> {
     const lib = await observationLib()
     const entry = await this.#export(name)
-    if (options.evidence === 'proof') {
+    const consent = await this.#consentPacket(name)
+    if (entry.projection.kind === 'page-sequence') {
+      if (options.evidence === 'replay') throw new Error('PAGE_OBSERVATION_REPLAY_UNAVAILABLE')
       const raw = await this.#host.store.get(keyOf(this.#host.logId, `proof/${name}`))
       if (raw === null || raw.byteLength === 0) throw new Error('PAGE_OBSERVATION_PROOF_UNAVAILABLE')
-      return lib.decodePageObservationPacket(new TextDecoder().decode(raw))
+      const stored = JSON.parse(new TextDecoder().decode(raw)) as StoredProof
+      if (canonicalJson(stored.program as JsonValue) !== canonicalJson(entry.projection.program as unknown as JsonValue) || stored.domain !== entry.domain) throw new Error('PAGE_OBSERVATION_PROOF_UNAVAILABLE')
+      return lib.createPageProofObservation({ genesis: this.#host.genesis, domain: entry.domain, program: entry.projection.program, bundle: decodeBundle(stored.bundle),
+        ...(consent === undefined ? {} : { consent }) })
     }
-    return this.prepare(entry)
+    if (options.evidence === 'proof') throw new Error('PAGE_OBSERVATION_PROOF_UNAVAILABLE')
+    return this.prepare({ domain: entry.domain, projection: entry.projection, ...(consent === undefined ? {} : { consent }) })
   }
 
   /**
-   * Attach the receipts of an owner-run proving job (`tools/prove-sequence.mjs`) to export `name`.
-   * The session never proves by itself. The receipts are verified here, with the pinned verifier,
-   * before they can be shared; the certificate's source must be this log.
+   * The witnesses to prove `page-sequence` export `name` from: every fact this device holds of the
+   * export's domain (decrypted), one batch under a fresh salt. They contain the facts: keep them on
+   * the proving device (`tools/prove-page-observation.mjs` proves them; then `attachProof`).
    */
-  async attachProof(name: string, input: { readonly certificate: Omit<ProofObservationCertificate, 'proof'> & { readonly proof?: unknown }; readonly bundle: SequenceProofBundle; readonly verifierWasm?: Uint8Array }): Promise<PageObservationVerdict> {
+  async proofWitnesses(name: string, options: { readonly salt?: Uint8Array } = {}): Promise<PageProofWitnesses> {
     const lib = await observationLib()
-    await this.#export(name)
-    const scratch = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const refs = await (await import('@chronolog/materializer')).putSequenceProof(scratch, input.bundle)
-    const certificate = lib.normalizePageCertificate({ ...input.certificate, proof: { profile: 'risc0-sequence/v1', verifierRef: SEQUENCE_VERIFIER_CAS_REF, ...refs } })
-    if (certificate.source !== this.#host.logId) throw new Error('PAGE_OBSERVATION_SOURCE_MISMATCH')
-    const packet = await lib.proofPacket(certificate as ProofObservationCertificate, scratch)
-    const verdict = await this.#verifyPacket(packet, input.verifierWasm)
-    await this.#host.store.put(keyOf(this.#host.logId, `proof/${name}`), utf8(lib.encodePageObservationPacket(packet)))
+    const entry = await this.#export(name)
+    if (entry.projection.kind !== 'page-sequence') throw new Error('PAGE_OBSERVATION_NOT_PROVABLE')
+    await this.#host.flush()
+    const facts = this.#host.session.heldFacts(entry.domain)
+    if (facts === null) throw new Error('PAGE_OBSERVATION_HISTORY_UNAVAILABLE')
+    return lib.pageProofWitnesses({ genesis: this.#host.genesis, domain: entry.domain, program: entry.projection.program, facts,
+      ...(options.salt === undefined ? {} : { salt: options.salt }) })
+  }
+
+  /**
+   * Attach the receipts of an owner-run proving job to `page-sequence` export `name`. The session
+   * never proves by itself. The proof is verified here, with the pinned verifier, before it is kept;
+   * its statement must be the export's program over the export's domain of this log.
+   */
+  async attachProof(name: string, input: { readonly bundle: PageSequenceProofBundle; readonly verifierWasm?: Uint8Array }): Promise<PageObservationVerdict> {
+    const lib = await observationLib()
+    const entry = await this.#export(name)
+    if (entry.projection.kind !== 'page-sequence') throw new Error('PAGE_OBSERVATION_NOT_PROVABLE')
+    const packet = await lib.createPageProofObservation({ genesis: this.#host.genesis, domain: entry.domain, program: entry.projection.program, bundle: input.bundle })
+    const verdict = await this.#verifyPacket(packet, input.verifierWasm === undefined ? {} : { verifierWasm: input.verifierWasm })
+    const stored: StoredProof = { domain: entry.domain, program: entry.projection.program, bundle: encodeBundle(input.bundle) }
+    await this.#host.store.put(keyOf(this.#host.logId, `proof/${name}`), utf8(JSON.stringify(stored)))
     return verdict
   }
 
   // ── Receiving side ──
 
-  async #verifyPacket(packet: PageObservationPacket, verifierWasm?: Uint8Array): Promise<PageObservationVerdict> {
+  async #verifyPacket(packet: PageObservationPacket, options: { readonly verifierWasm?: Uint8Array; readonly recipient?: string } = {}): Promise<PageObservationVerdict> {
     const lib = await observationLib()
-    const wasm = verifierWasm ?? (await this.#host.cas.get(parseCasRef(SEQUENCE_VERIFIER_CAS_REF), 'public'))?.bytes
-    return lib.verifyPageObservation(packet, { sandbox: this.#host.sandbox, ...(wasm === undefined ? {} : { verifierWasm: wasm }) })
+    const wasm = options.verifierWasm ?? (await this.#host.cas.get(parseCasRef(SEQUENCE_VERIFIER_CAS_REF), 'public'))?.bytes
+    return lib.verifyPageObservation(packet, { sandbox: this.#host.sandbox, ...(wasm === undefined ? {} : { verifierWasm: wasm }),
+      ...(options.recipient === undefined ? {} : { recipient: options.recipient }) })
   }
 
   /**
@@ -239,18 +311,19 @@ export class PageObservations {
     await this.#host.cas.put(wasm, [], 'public')
   }
 
-  /** Verify a packet without keeping anything. */
+  /** Verify a packet without keeping anything (consent is reported, not required). */
   verify(packet: PageObservationPacket): Promise<PageObservationVerdict> { return this.#verifyPacket(packet) }
 
   /**
    * Verify a packet and keep it as evidence of its source: its coverage joins what this device knows
-   * of that source, so an older certificate can never stand in for a newer one. Invalid packets throw
-   * and change nothing.
+   * of that source, so an older certificate can never stand in for a newer one. The source must have
+   * consented, on its log, to share the export with this page (`PAGE_OBSERVATION_NOT_CONSENTED`).
+   * Invalid packets throw and change nothing.
    */
   async receive(packet: PageObservationPacket): Promise<PageObservationVerdict> {
     const lib = await observationLib()
     await this.#load()
-    const verdict = await this.#verifyPacket(packet)
+    const verdict = await this.#verifyPacket(packet, { recipient: this.#host.logId })
     if (!this.#verified.has(verdict.id)) {
       await this.#host.store.put(keyOf(this.#host.logId, `packet/${parseCasRef(verdict.id)}`), utf8(lib.encodePageObservationPacket(packet)))
       const ids = await this.#readJson<string[]>('evidence', [])
@@ -291,8 +364,8 @@ export class PageObservations {
     if (connection === undefined) throw new Error(`PAGE_OBSERVATION_CONNECTION_UNKNOWN:${name}`)
     const projection = canonicalJson(connection.projection as JsonValue)
     const matching = [...this.#verified.values()].filter(e => e.verdict.source === connection.source &&
-      e.verdict.domain === connection.domain && canonicalJson(e.verdict.projection as unknown as JsonValue) === projection)
-    const empty = { name, source: connection.source, result: null, certificate: null, evidence: null, coverage: null }
+      (connection.domain === null || e.verdict.domain === connection.domain) && canonicalJson(e.verdict.projection as unknown as JsonValue) === projection)
+    const empty = { name, source: connection.source, result: null, certificate: null, evidence: null, coverage: null, consent: null }
     if (matching.length === 0) return { ...empty, status: 'pending' }
     const known = (key: string) => [...new Set([...this.#verified.values()].filter(e => e.key === key).flatMap(e => e.verdict.coverage.ids))]
     const ranked = matching.map(e => {
@@ -308,6 +381,7 @@ export class PageObservations {
       status: best.status === 'sufficient' ? 'verified' : best.status,
       result: best.e.verdict.result, certificate: best.e.id, evidence: best.e.verdict.evidence,
       coverage: { count: best.e.verdict.coverage.count, known: best.k.length },
+      consent: best.e.verdict.consent,
     }
   }
 
@@ -436,16 +510,17 @@ export class PageOutbox {
     const bound = this.#host.session.domainOfTopic(PAGE_OUTBOX_TOPIC)
     if (bound !== undefined && this.#host.session.programOf(bound, PAGE_OUTBOX_TOPIC) !== undefined) return
     const module = casRef(await this.#host.cas.put(utf8(PAGE_OUTBOX_PROGRAM), [], 'public'))
-    const result = await this.#host.session.bindTopic({ domain, topic: PAGE_OUTBOX_TOPIC, module, initialState: { deliveries: {} } })
+    const result = await this.#host.session.bindTopic({ domain, topic: PAGE_OUTBOX_TOPIC, module, initialState: { deliveries: {}, consents: {} } })
     if (!result.ok) throw new Error(`PAGE_OUTBOX_BIND_REFUSED:${(result as { code?: string }).code ?? 'unknown'}`)
     await this.#host.flush()
   }
 
   /**
-   * Deliver export `name` to the page log `target`: prepare its certificate, publish the packet as
-   * public content of this log, and write a delivery fact declaring that content (a service settles
-   * it only once it holds the packet). Replay evidence over a private domain is refused: it would
-   * publish the domain's inner facts. Share those packets directly, or attach a proof.
+   * Deliver export `name` to the page log `target`: prepare its certificate (with the log's consent
+   * for it), publish the packet as public content of this log, and write a delivery fact declaring
+   * that content (a service settles it only once it holds the packet). The export must be consented
+   * to `target` (`observations.consent`). Replay evidence over a private domain is refused: it would
+   * publish the domain's inner facts. Share those packets directly, or export a proved program.
    */
   async send(name: string, target: string, options: { readonly evidence?: 'replay' | 'proof' } = {}): Promise<{ readonly certificate: string }> {
     const lib = await observationLib()
@@ -453,8 +528,10 @@ export class PageOutbox {
     const entry = (await this.#observations.exports()).find(e => e.name === name)
     if (entry === undefined) throw new Error(`PAGE_OBSERVATION_EXPORT_UNKNOWN:${name}`)
     const label = this.#host.genesis.domains.find(d => d.domain === entry.domain)?.label
-    if (options.evidence !== 'proof' && label !== 'public') throw new Error('PAGE_OUTBOX_PRIVATE_REPLAY')
+    if (entry.projection.kind !== 'page-sequence' && label !== 'public') throw new Error('PAGE_OUTBOX_PRIVATE_REPLAY')
     if (this.#host.session.domainOfTopic(PAGE_OUTBOX_TOPIC) === undefined) throw new Error('PAGE_OUTBOX_NOT_INSTALLED')
+    const consent = await this.#observations.consentOf(name)
+    if (consent === null || (consent.to !== '*' && !consent.to.includes(target))) throw new Error('PAGE_OUTBOX_NOT_CONSENTED')
     const packet = await this.#observations.share(name, options)
     await this.#host.cas.putManyVerified(packet.nodes.map(n => ({ hash: n.hash, bytes: n.bytes, partition: 'public' as const })))
     const certificate = lib.pageObservationId(packet.certificate)

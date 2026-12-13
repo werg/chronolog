@@ -1,11 +1,10 @@
 # Verified observations on page logs
 
-Status: design and first implementation for page logs (`LogSession`, `LogApplicationSession`,
-`LogService`). It brings the observation protocol of the standalone `ApplicationSession`
-([verified sharing](VERIFIED_SHARING.md), [sequence proofs](SEQUENCE_PROOFS.md)) to the log every
-Tendriller page runs on. Replay evidence, the outbox, following and the outsider verifier are
-implemented. Sequence-proof evidence is verified through the pinned verifier, but proving page facts
-needs a page-fact guest image that does not exist yet (see [Proofs](#proof-evidence)).
+Status: implemented for page logs (`LogSession`, `LogApplicationSession`, `LogService`). It brings
+the observation protocol of the standalone `ApplicationSession` ([verified sharing](VERIFIED_SHARING.md),
+[sequence proofs](SEQUENCE_PROOFS.md)) to the log every Tendriller page runs on: replay evidence,
+page-fact proofs (the pinned page guests in `proofs/sequence/page`), on-log consent, the outbox,
+following and the outsider verifier.
 
 A page can share a result with another page, or with anyone, without anyone trusting the page's
 owner, its service or a notary to have computed it. The receiver checks the result against the exact
@@ -18,7 +17,8 @@ signed facts it came from, by replaying them or by checking a proof.
 | Genesis node | kernel CBOR of the `DomainLogGenesis` | The source's public genesis. Its hash rule (`genesisLogId`) gives the log id, so the node pins the source |
 | Fact set | `chronolog-page-facts/v1` | The covered signed facts, per domain, in authored order. Each fact is its own content node (`encodeSignedFact`) |
 | Replay certificate | `chronolog-page-observation/v1` | Source, genesis node, observed domain, fact set, projection, result |
-| Proof certificate | `chronolog-observation/v1` with `proof` (the existing proof certificate) | Source, sequence-proof receipts, program, coverage ids, result |
+| Proof certificate | `chronolog-page-observation/v1` with `page.profile: 'page-proof/v1'` | Source, genesis node, observed domain, page-fact receipts and journals, program, coverage commitment, result |
+| Consent | a replay certificate of the outbox's consent query, linked as `consent` | The source's signed declaration of who may receive an export |
 | Packet | `{ certificate, nodes }` | A certificate and the content nodes needed to verify it. Transport-independent |
 
 A replay certificate:
@@ -30,7 +30,23 @@ A replay certificate:
   page: { profile: 'page-replay/v1', genesisRef, domain, factsRef },
   projection,                          // { kind: 'json-path', topic, path } | { kind: 'query', topic, input }
   coverage: { facts: factsRef, count },
+  consent?: consentRef,                // a replay certificate (see Consent)
   result: { present, value },
+}
+```
+
+A proof certificate:
+
+```ts
+{
+  format: 'chronolog-page-observation/v1',
+  source: logId,
+  page: { profile: 'page-proof/v1', genesisRef, domain },
+  proof: { profile: 'risc0-page/v1', verifierRef, projection: { receiptRef, journalRef }, authentication: [{ receiptRef, journalRef }] },
+  projection: { kind: 'page-sequence', program },
+  coverage: { facts: coverageCommitment, count },   // chronolog-coverage/v1 over the proved fact ids
+  consent?: consentRef,
+  result: { present: true, value },
 }
 ```
 
@@ -106,56 +122,97 @@ receiver, decided by the source when it shares. The receiver cannot check that t
 facts are exactly the envelopes stored on the log (it lacks the key), so coverage there is "these
 signed facts", not "the domain's envelopes".
 
-Proofs are what avoid that disclosure. A sequence-proof certificate lets a receiver check a narrow
-result (a count, a sum, a threshold, a record snapshot commitment) over private facts while seeing
-only their ids, their count, the program and the output. This is the zero-knowledge value: a private
-poll can publish a verified tally without publishing the ballots.
+Proofs avoid that disclosure. A page-fact proof lets a receiver check a narrow result (a count, a
+sum, a tally, a threshold, a record snapshot commitment) over private facts while seeing only their
+ids, their count, the program and the output. This is the zero-knowledge value: a private poll
+publishes a verified tally without publishing the ballots.
 
 ## Proof evidence
 
-A proof certificate is the existing `chronolog-observation/v1` proof certificate. Its fields are
-source-generic: `source`, linked authentication and projection receipts, a public sequence program
-(`signed-updates` or `records` profile), coverage ids and the output. Verification reads the
-receipts from content and runs the hash-pinned verifier WASM (`SEQUENCE_VERIFIER_CAS_REF`) under a
-fuel meter, then requires the statement's source, program, coverage and output to equal the
-certificate's (`verifyProofObservation`). It runs the same in Node, browsers and Workers.
+**The guests.** `proofs/sequence/page` holds a pair of RISC Zero guests over v3 page facts, built
+and pinned with the v2 sequence guests (`tools/build-sequence-proof.mjs`) in their own workspace, so
+the v2 images and receipts stay as they are. The pinned verifier WASM accepts both; it picks the
+image by the journal's format.
 
-**What exists.** Verification, packets, receiving, knowledge joining and the outsider verifier accept
-proof certificates on page logs. The checked-in fixtures (`proofs/sequence/fixtures`) verify through
-this path.
-
-**What a page-fact proof needs.** The pinned guest images authenticate and order v2 operations:
-they parse v2 operation cores, check signatures under the `chronolog/op/v1` domain, take the source
-as the hash of a v2 genesis and order by `(time, author, id)`. A page fact differs in all four:
-
-| | v2 guest | Page-fact guest (required) |
+| | v2 guests | Page-fact guests |
 | --- | --- | --- |
-| Input | `SignedOperation` core (8-key CBOR) | `SignedFact` (kernel CBOR, `encodeUnsignedFactPayload` signed) |
-| Source | `hash("chronolog/genesis/v1", genesis)` | `genesisLogId(DomainLogGenesis)` (`chronolog/genesis/v3:` domain) |
-| Coverage id | `hash("chronolog/op/v1", core)` | `computeFactId(fact)` |
+| Input | `SignedOperation` core (8-key CBOR) | each fact's signed payload (`encodeUnsignedFactPayload`, canonical kernel CBOR) and signature |
+| Signature | ML-DSA-65 over `chronolog/op/v1\0` + core | ML-DSA-65 over `chronolog/fact/v1` + payload, context `chronolog/ML-DSA-65/v1` |
+| Source | `hash("chronolog/genesis/v1", genesis)` | the log id every fact targets (`target: { kind: 'log', logId }`) |
+| Domain | none | the label every fact carries (`public`, `default` or a key group) |
+| Coverage id | `hash("chronolog/op/v1", core)` | `computeFactId(fact)`: SHA-256 of payload and signature |
 | Order | `(time, author, id)` | `(authorTime, factId)`, the authored order |
-| Rows (`signed-updates`) | updates of each operation | command parts of each fact (`topic`, `command`, `input`) |
+| Journals | `chronolog-sequence-auth/v1`, `-projection/v1` | `chronolog-page-auth/v1`, `chronolog-page-projection/v1` (with `label`) |
 
-So page proofs need a page-fact authentication image and a page-fact projection image (reusing the
-expression evaluator and the `records` profile), a rebuilt and re-pinned verifier WASM, and fresh
-receipts. None of that is built yet; building and proving are heavy native jobs that the owner runs
-explicitly. Until then a page cannot produce a proof of its own facts, and proof certificates on page
-logs are verified only for sources the pinned guests cover.
+The **authentication** guest checks every signature of one batch (up to 256 facts) and commits to
+the batch: `{ source, label, commitment, coverage }`, the commitment hashing the source, label, a
+private 32-byte salt and the ordered fact ids. The **projection** guest takes the same bytes without
+checking signatures, recomputes the same ids and commitment (so it links only to that authentication
+receipt), orders the facts as authored and evaluates the program. A projection receipt is never
+accepted without every authentication receipt it names.
 
-**Proving is optional and owner-run.** Replay stays the default evidence. Proving runs natively for
-minutes (`tools/prove-sequence.mjs`), on a device that holds the private facts, since ZK hides the
-witness from the receiver, not from the prover. The session never proves on its own: an owner proves
-explicitly and attaches the receipts (`observations.attachProof`), which the session verifies before
-it will share them.
+**The program** (`PageSequenceProgram`, `normalizePageSequenceProgram`) is public and part of the
+statement:
+
+```ts
+{
+  profile: { kind: 'signed-updates' } | { kind: 'records', topic },
+  authors?: string[],      // SHA-256 of author keys (64 hex, ascending): only their facts make rows
+  filter: Expression,       // the v2 expression grammar (field, literal, eq, lt, le, add, sub, mul, and, or, not, contains, exists)
+  distinct?: Expression,    // keep the last selected row, in authored order, per value
+  output: { kind: 'count' | 'any' | 'all' | 'snapshot' } | { kind: 'sum' | 'min' | 'max' | 'last', value } | { kind: 'tally', key },
+  result?: Expression,      // a final predicate over { value, count, total }: only its value is disclosed
+}
+```
+
+`signed-updates` rows are the command parts of the covered facts: `{ id, author, time, commandId,
+part, topic, command, input }`, `author` being the SHA-256 of the key. `records` folds one topic's
+`put { key, value }` and `remove { key }` commands with the v2 records rules (a retried request,
+same author and `commandId`, applies once); rows are `{ key, value }` and `snapshot` commits to the
+whole state. `tally` counts selected rows per string value of `key` (at most 64 values). Inputs must
+be JSON with integers (a non-integer number or bytes in a covered fact rejects the witness).
+
+A secret tally is `signed-updates`, filtered to the ballot command, `distinct` by `author` and a
+`tally` of the choice: each voter key's last ballot, counted per choice. The fixture
+(`tools/page-sequence-fixture.ts`) proves exactly that over a real page's private ballots, and its
+expected output is the page's own reducer fold of the same facts.
+
+**What a proof claims.** "These signed facts, by these keys, targeting this log with this label,
+give this output under this program." `signed-updates` does not claim the page's programs accepted
+the facts, and the guests do not fold the authority domain: a fact by a key that was never admitted
+counts unless the program's `authors` excludes it. A receiver that must rule out ballot stuffing by
+the prover (minting keys) checks `authors` against the source's public authority domain; binding
+that check into verification is a follow-up.
+
+**Verification** reads the receipts and journals from content and runs the hash-pinned verifier WASM
+(`SEQUENCE_VERIFIER_CAS_REF`) under a fuel meter (`verifyPageSequenceProof`), with the source and
+program from the certificate and the label from the genesis node for the certificate's domain. Then
+the statement's coverage commitment and count and its output must equal the certificate's.
+
+**Proving is optional and owner-run.** Replay stays the default evidence for public domains. A
+device that holds the facts (decrypted) proves, natively, for minutes:
+
+1. `observations.defineExport({ name, domain, projection: { kind: 'page-sequence', program } })`;
+2. `observations.proofWitnesses(name)` returns the two witnesses (every held fact of the domain, a
+   fresh salt). They contain the facts: they stay on the proving device;
+3. `node tools/prove-page-observation.mjs witnesses.json bundle.json` proves both receipts one
+   bounded job at a time (`tools/prove-sequence.mjs`, `CHRONOLOG_SEGMENT_PO2` 16 to 20);
+4. `observations.attachProof(name, { bundle: decodePageProofBundle(json) })` verifies the proof with
+   the pinned verifier and keeps the receipts; `share(name)` and `outbox.send(name, target)` then
+   carry a fresh proof certificate (with the current consent).
+
+The session never proves on its own.
 
 ## Delivery
 
 A packet is plain content: certificates and the nodes they link. Any transport may carry it, and a
 receiver trusts none of them.
 
-**Outbox on the source log.** `outbox.send(name, target)` prepares the export's certificate,
-publishes the packet's nodes as public content of the source log, and writes one outbox fact to the
-source log's outbox topic: `{ to, name, certificate }`. The fact declares the certificate's content
+**Outbox on the source log.** `outbox.send(name, target)` requires consent covering `target`,
+prepares the export's certificate (with its consent), publishes the packet's nodes as public content
+of the source log, and writes one outbox fact to the source log's outbox topic: `{ to, name,
+certificate }`. Replay evidence over a private domain is refused (it would publish the inner facts);
+a proved export of a private domain is delivered like any other. The fact declares the certificate's content
 (`UnsignedFact.content`), so a service settles it only once it holds the packet. The outbox topic is
 an ordinary topic in a public domain of the source, bound to a small pinned program
 (`PAGE_OUTBOX_PROGRAM`) by an administrator (`outbox.install(domain)`). A private page needs one
@@ -179,26 +236,40 @@ certificate), `behind` or `incomparable` (no certificate does: the best one cove
 knowledge, or different facts) or `conflict` (two certificates over the same coverage disagree, which a correct
 fold never produces). It carries the result, the certificate, the evidence kind and the coverage.
 Proof certificates verify only on a page that holds the pinned verifier (`observations.useVerifier(wasm)`,
-which refuses other bytes); `@chronolog/peer-session/sequence-verifier.wasm` ships it.
+which refuses other bytes); `@chronolog/peer-session/sequence-verifier.wasm` ships it. Every stored
+packet must still carry consent for the page when it is verified again after opening.
 
-## Exports
+## Exports and consent
 
-`observations.defineExport({ name, domain, projection })` names a projection the page shares, on
-the device that shares it. `share(name)` and `outbox.send(name, target)` prepare certificates for
-it. A receiver states what it expects (`connect({ name, source, domain, projection })`), and a
-received certificate counts for that connection only when its source, domain and projection equal
-it. The v2 protocol also binds a source-side disclosure policy (`$exports`) into each delivery, so
-a receiver can check the source consented to it. Page exports do not do that yet: an export is local
-configuration of the sharing device. Binding it on-log (an exports topic whose state the same replay
-proves) is a follow-up.
+`observations.defineExport({ name, domain, projection })` names what a page shares, on the device
+that shares it: a replayed projection, or a proved `page-sequence` program. A receiver states what it
+expects (`connect({ name, source, domain, projection })`), and a received certificate counts for that
+connection only when its source, domain and projection equal it.
+
+**Consent is on the source log, signed.** `observations.consent(name, to)` (administrators only)
+writes a `consent` command to the outbox topic: `{ name, export, to }`, where `export` is
+`pageExportDigest(domain, projection)` and `to` lists the page log ids that may receive it, or `'*'`.
+`withdrawConsent(name)` removes it. The outbox program refuses both from anyone but an
+administrator, and refuses a delivery the consent does not cover.
+
+Every certificate a page shares for a consented export links a `consent` certificate: a replay of
+the outbox domain whose projection is the outbox program's consent query for that name
+(`pageConsentProjection(name)`). Verification replays it like any replay certificate (so the
+declaration's signature, its author's administrator rights at its author time and the program that
+judged it are all checked), and requires its result to name this export's domain and projection.
+The verdict reports the consent (`{ name, to, at }`). `receive` (and following) require it to cover
+the receiving page (`PAGE_OBSERVATION_NOT_CONSENTED`); `verifyPageObservation(packet, { recipient })`
+does the same for anyone. Consent coverage follows the knowledge rule like any replay: a certificate
+proves the consent held over its covered outbox facts, and a withdrawal the producer did not cover is
+not visible in it.
 
 ## Outsider verification
 
 `verifyPageObservation(packet, { verifierWasm? })` from `@chronolog/peer-session/proofs` verifies a
 packet with nothing but the packet: a fresh in-memory content store, the genesis it carries, a
 QuickJS sandbox for replay, and the pinned verifier WASM for proofs. It returns what was proved:
-the source log id, the domain, the projection, the result, the coverage count and digest, and the
-evidence kind (`replay` or `sequence-proof`). It needs no service, no account and no membership. A
+the source log id, the domain, the projection, the result, the coverage count and digest, the
+evidence kind (`replay` or `page-proof`) and the consent it carries. It needs no service, no account and no membership. A
 browser that knows a page's genesis (or only its log id) can check that a result came from that log's
 signed facts.
 
@@ -206,11 +277,11 @@ signed facts.
 
 - That a certificate covers every fact of its source. Coverage is exact; completeness needs anchors
   (optional) or the receiver's accumulated knowledge.
-- That the source consented to a particular recipient (no on-log disclosure policy yet).
+- That consent was not withdrawn after the covered outbox facts.
 - Facts about a private domain's envelopes from replay evidence: it covers the disclosed inner facts.
-- Anything about derivations, foreign imports or private content reads (unsupported profile).
-- Page-fact proofs (no page-fact guest yet). Proof certificates verify for sources the pinned guests
-  cover.
+- Anything about derivations, foreign imports or private content reads (unsupported replay profile).
+- For proofs: that the page's programs accepted the facts, or that their authors were admitted
+  (`authors` is the program's own list; checking it against the authority domain is a follow-up).
 
 ## Device-registry proofs
 

@@ -5,8 +5,8 @@ import { ContentAddressedStore, MemoryBytesStore, computeCasHash, encodeCasNode 
 import { afterEach, describe, expect, it } from 'vitest'
 import { LogApplicationSession } from './log-application.js'
 import { LogService, LogSession, admitPrincipal, createLog, createLogIdentity, generateEpochKey, groupEpoch } from './log-session.js'
-import { PAGE_OUTBOX_TOPIC } from './log-observations.js'
-import { createPageObservation, decodePageObservationPacket, encodePageObservationPacket, verifyPageObservation, type PageObservationPacket } from './page-observation.js'
+import { PAGE_OUTBOX_TOPIC, pageConsentProjection } from './log-observations.js'
+import { createPageObservation, decodePageObservationPacket, encodePageObservationPacket, verifyPageObservation, type PageObservationPacket, type PageReplayCertificate } from './page-observation.js'
 
 const SECRET = 'ab'.repeat(32)
 const POLL = `export default {
@@ -82,12 +82,31 @@ describe('verified observations between page logs', () => {
     await source.owner.sync()
 
     await source.owner.observations.defineExport({ name: 'tally', domain: 'poll', projection: TALLY })
+    // Without the source's signed consent a receiver refuses the result
+    const unconsented = await source.owner.observations.share('tally')
+    expect(unconsented.certificate.consent).toBeUndefined()
+    await expect(target.owner.observations.receive(unconsented)).rejects.toThrow('PAGE_OBSERVATION_NOT_CONSENTED')
+    await source.owner.outbox.install('outbox')
+    // Consent names recipients: another page's consent does not cover this one
+    await source.owner.observations.consent('tally', ['ab'.repeat(32)])
+    await expect(target.owner.observations.receive(await source.owner.observations.share('tally'))).rejects.toThrow('PAGE_OBSERVATION_NOT_CONSENTED')
+    // Only an administrator declares consent (the outbox program checks it on the log)
+    await source.voter.sync()
+    await source.voter.observations.defineExport({ name: 'tally', domain: 'poll', projection: TALLY })
+    await expect(source.voter.observations.consent('tally', '*')).rejects.toThrow(/PAGE_OUTBOX_REJECTED:.*administrator_only/u)
+    expect(await source.owner.observations.consent('tally', '*')).toMatchObject({ name: 'tally', to: '*' })
     const packet = await source.owner.observations.share('tally')
     expect(packet.certificate).toMatchObject({ format: 'chronolog-page-observation/v1', source: source.genesis.logId, result: { present: true, value: { no: 2 } } })
+    expect(packet.certificate.consent).toMatch(/^cas:sha256-/u)
 
     // An outsider: nothing but the packet (through its text form), no session, no service
     const outsider = await verifyPageObservation(decodePageObservationPacket(encodePageObservationPacket(packet)))
-    expect(outsider).toMatchObject({ source: source.genesis.logId, domain: 'poll', evidence: 'replay', result: { present: true, value: { no: 2 } } })
+    expect(outsider).toMatchObject({ source: source.genesis.logId, domain: 'poll', evidence: 'replay', result: { present: true, value: { no: 2 } }, consent: { name: 'tally', to: '*' } })
+    // A consent replay for another export, or a forged consent value, is refused
+    const otherConsent = await source.owner.observations.prepare({ domain: 'outbox', projection: pageConsentProjection('other') })
+    const forged = await createPageObservation({ genesis: source.genesis, domain: 'poll', projection: TALLY, authority: source.owner.session.heldFacts('authority')!,
+      facts: source.owner.session.heldFacts('poll')!, programCas: source.owner.cas, sandbox: new QuickJsSandbox(), consent: otherConsent })
+    await expect(verifyPageObservation(forged)).rejects.toThrow(/PAGE_OBSERVATION_CONSENT_(WITHDRAWN|MISMATCH)/u)
     // Coverage: every authority fact and every vote, accepted or not
     expect(outsider.coverage.count).toBe(packet.certificate.coverage && 'count' in packet.certificate.coverage ? packet.certificate.coverage.count : -1)
     expect(outsider.coverage.ids.length).toBeGreaterThanOrEqual(3 + 2)
@@ -99,7 +118,7 @@ describe('verified observations between page logs', () => {
     expect(await target.owner.observations.get('poll')).toMatchObject({ status: 'verified', result: { present: true, value: { no: 2 } }, evidence: 'replay' })
 
     // Tampering: a changed result, a changed count, a changed fact byte, a swapped genesis
-    const certificate = packet.certificate as Extract<PageObservationPacket['certificate'], { page: unknown }>
+    const certificate = packet.certificate as PageReplayCertificate
     await expect(verifyPageObservation({ ...packet, certificate: { ...certificate, result: { present: true, value: { yes: 2 } } } })).rejects.toThrow('PAGE_OBSERVATION_STATEMENT_MISMATCH')
     await expect(verifyPageObservation({ ...packet, certificate: { ...certificate, coverage: { ...certificate.coverage, count: certificate.coverage.count - 1 } } })).rejects.toThrow('PAGE_OBSERVATION_STATEMENT_MISMATCH')
     const factNode = packet.nodes.find(n => n.bytes.byteLength > 5000)!
@@ -116,8 +135,9 @@ describe('verified observations between page logs', () => {
     // A certificate over fewer facts: verified, but behind what the target knows, and its result
     // can't be passed off as the full set's
     const authority = source.owner.session.heldFacts('authority')!, facts = source.owner.session.heldFacts('poll')!
+    const consent = await source.owner.observations.prepare({ domain: 'outbox', projection: pageConsentProjection('tally') })
     const older = await createPageObservation({ genesis: source.genesis, domain: 'poll', projection: TALLY, authority, facts: facts.slice(0, -1),
-      programCas: source.owner.cas, sandbox: new QuickJsSandbox() })
+      programCas: source.owner.cas, sandbox: new QuickJsSandbox(), consent })
     expect(older.certificate.result.value).not.toEqual({ no: 2 })
     const olderCertificate = older.certificate as typeof certificate
     await expect(verifyPageObservation({ ...older, certificate: { ...olderCertificate, result: certificate.result } })).rejects.toThrow('PAGE_OBSERVATION_STATEMENT_MISMATCH')
@@ -142,6 +162,8 @@ describe('verified observations between page logs', () => {
     await vote(source.voter, 'yes')
     await source.owner.outbox.install('outbox')
     await source.owner.observations.defineExport({ name: 'tally', domain: 'poll', projection: TALLY })
+    await expect(source.owner.outbox.send('tally', target.genesis.logId)).rejects.toThrow('PAGE_OUTBOX_NOT_CONSENTED')
+    await source.owner.observations.consent('tally', [target.genesis.logId])
     const sent = await source.owner.outbox.send('tally', target.genesis.logId)
     expect((await source.owner.outbox.deliveries(target.genesis.logId)).map(d => d.certificate)).toEqual([sent.certificate])
 
@@ -173,13 +195,14 @@ describe('verified observations between page logs', () => {
     await vote(source.voter, 'blue')
     await vote(source.voter, 'red')
     await source.owner.observations.defineExport({ name: 'tally', domain: 'poll', projection: TALLY })
+    await source.owner.outbox.install('outbox')
+    await source.owner.observations.consent('tally', [target.genesis.logId])
     const packet = await source.owner.observations.share('tally')
     expect(packet.certificate.result.value).toEqual({ red: 2 })
     await target.owner.observations.connect({ name: 'poll', source: source.genesis.logId, domain: 'poll', projection: TALLY })
     await target.owner.observations.receive(packet)
     expect(await target.owner.observations.get('poll')).toMatchObject({ status: 'verified', result: { value: { red: 2 } } })
     // The outbox would publish the inner facts as public content: refused
-    await source.owner.outbox.install('outbox')
     await expect(source.owner.outbox.send('tally', target.genesis.logId)).rejects.toThrow('PAGE_OUTBOX_PRIVATE_REPLAY')
   }, 180_000)
 })
