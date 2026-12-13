@@ -102,5 +102,21 @@
     "replace": "if (kind === 'http' ? !ctx.can('writer', tx.author) : ",
     "suite": "packages/verify/src/proc-tree-http.test.ts",
     "test": "accepts an HTTP observation only from a device of the owning account, never from an administrator"
+  },
+  {
+    "id": "ecosystem-vfs-ref-change-from-empty",
+    "source": "packages/materializer/src/std-programs.generated.ts",
+    "find": "          if (fromRef) {\\n            for (let at = 0;",
+    "replace": "          if (false) {\\n            for (let at = 0;",
+    "suite": "packages/materializer/src/vfs-prolly.test.ts",
+    "test": "starts an append, an offset write or a truncate from the blob, the same on every replica"
+  },
+  {
+    "id": "ecosystem-vfs-ref-size-unchecked",
+    "source": "packages/materializer/src/std-programs.generated.ts",
+    "find": "          if (have !== baseEntry.size) return { ok: false, code: 'vfs:ref_size_mismatch', detail: path };\\n",
+    "replace": "",
+    "suite": "packages/materializer/src/vfs-prolly.test.ts",
+    "test": "refuses a change to a file whose blob is another size, unreadable or missing, leaving it as it was"
   }
 ]

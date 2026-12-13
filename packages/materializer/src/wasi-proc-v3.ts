@@ -70,8 +70,9 @@ export const WASI_PROC_V3_EXCEPTIONS_V1 = 'wasm-eh-v1' as const
 export const WASI_PROC_V3_INLINE_WRITE_BYTES = 16 * 1024
 /**
  * The largest output a run may have (canonical JSON), the bound a derivation answer is stored
- * under. A larger one (stdout and stderr, or very many writes) refuses the run:
- * `{ rejected: 'wasi:output_too_large' }`.
+ * under. An output over it records stdout, then stderr, as a blob (`stdoutRef`, `stderrRef`)
+ * until it fits; one that still does not (very many writes), or a stream over the 4 MiB capture
+ * ceiling, refuses the run: `{ rejected: 'wasi:output_too_large' }`.
  */
 export const WASI_PROC_V3_OUTPUT_LIMITS = Object.freeze({ maxBytes: 65_536, maxNodes: 8192, maxDepth: 32 })
 
@@ -102,6 +103,9 @@ export interface WasiProcV3Output {
   readonly exitCode: number
   readonly stdout: string
   readonly stderr: string
+  /** A stream too large to fit the output inline: its bytes as a blob (`stdout`/`stderr` is then empty). */
+  readonly stdoutRef?: string
+  readonly stderrRef?: string
   /** Optional final working directory reported by a shell via `/tmp/.chronolog_cwd`. */
   readonly cwd?: string
   readonly commands: readonly { readonly command: string; readonly arguments: Readonly<Record<string, JsonValue>> }[]
@@ -135,7 +139,9 @@ const SQL_TOPIC_RE = /^db(\/[A-Za-z0-9_.-]+)?$/u
 const SOURCE_TOPIC_RE = /^source(\/[A-Za-z0-9_.-]+)?$/u
 const MAX_SPAWN_DEPTH = 16
 const MAX_SPAWN_COUNT = 128
-const MAX_STDIO_BYTES = 4 * 1024 * 1024
+/** A run's stdout or stderr past this refuses it (`wasi:output_too_large`). */
+export const WASI_PROC_V3_MAX_STDIO_BYTES = 4 * 1024 * 1024
+const MAX_STDIO_BYTES = WASI_PROC_V3_MAX_STDIO_BYTES
 const MAX_COMPRESS_BYTES = 16 * 1024 * 1024
 const MAX_COMPILED_CACHE = 64
 const MAX_PURE_MEMO = 256
@@ -776,6 +782,7 @@ export function fitsWasiProcV3Output(output: JsonValue): boolean {
  */
 export function isInlineWasiProcV3Output(output: JsonValue): boolean {
   if (!fitsWasiProcV3Output(output)) return false
+  if (isRecord(output) && (output.stdoutRef !== undefined || output.stderrRef !== undefined)) return false
   if (!isRecord(output) || !Array.isArray(output.commands)) return true
   let inline = 0
   for (const c of output.commands) {
@@ -1027,7 +1034,7 @@ function runSingleWasmInstance(
     readonly output?: (kind: 'stdout' | 'stderr', chunk: Uint8Array) => void
   },
   depth: number,
-): { readonly exitCode: number; readonly stdout: Uint8Array; readonly stderr: Uint8Array } {
+): { readonly exitCode: number; readonly stdout: Uint8Array; readonly stderr: Uint8Array; readonly overflow: boolean } {
   const stdoutChunks: Uint8Array[] = []
   let stdoutTotal = 0
   const stderrChunks: Uint8Array[] = []
@@ -1828,7 +1835,7 @@ function runSingleWasmInstance(
       throw err
     }
   }
-  return { exitCode, stdout: concatBytes(...stdoutChunks), stderr: concatBytes(...stderrChunks) }
+  return { exitCode, stdout: concatBytes(...stdoutChunks), stderr: concatBytes(...stderrChunks), overflow: stdoutTotal > MAX_STDIO_BYTES || stderrTotal > MAX_STDIO_BYTES }
 }
 
 export async function executeWasiProcV3(options: ExecuteWasiProcV3Options): Promise<{ readonly output: JsonValue; readonly reads: WasiProcV3Reads }> {
@@ -1977,7 +1984,7 @@ export async function executeWasiProcV3(options: ExecuteWasiProcV3Options): Prom
           const cwdNode = vfs.tmpNodes.get('/.chronolog_cwd')
           const rawCwd = cwdNode !== undefined && cwdNode.kind === 'file' ? decodeUtf8(cwdNode.bytes).trim() : ''
           const finalCwd = rawCwd.startsWith('/') ? (normPath(rawCwd) ?? undefined) : undefined
-          const output: WasiProcV3Output = {
+          let output: WasiProcV3Output = {
             exitCode: res.exitCode,
             stdout: decodeUtf8(res.stdout),
             stderr: decodeUtf8(res.stderr),
@@ -1987,7 +1994,14 @@ export async function executeWasiProcV3(options: ExecuteWasiProcV3Options): Prom
             usage: fuel.usage(),
           }
           options.observer?.reads?.(reads)
-          if (!fitsWasiProcV3Output(output as unknown as JsonValue)) return { output: { rejected: 'wasi:output_too_large' }, reads }
+          // An output over the limit records stdout, then stderr, as a blob, until it fits. A
+          // stream past the capture ceiling, or an output that still does not fit, refuses the run.
+          for (const stream of ['stdout', 'stderr'] as const) {
+            if (fitsWasiProcV3Output(output as unknown as JsonValue) || res[stream].byteLength === 0) continue
+            blobs.push(res[stream])
+            output = { ...output, [stream]: '', [`${stream}Ref`]: casRef(computeBlobDagHash(res[stream])) }
+          }
+          if (res.overflow || !fitsWasiProcV3Output(output as unknown as JsonValue)) return { output: { rejected: 'wasi:output_too_large' }, reads }
           for (const blob of blobs) await putBlobDag(cas, blob, partition)
           const result = { output: output as unknown as JsonValue, reads }
           // A candidate must never enter the shared cache before audit.

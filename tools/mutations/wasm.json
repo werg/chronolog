@@ -222,5 +222,29 @@
     "replace": "    void 0",
     "suite": "packages/materializer/src/wasi-proc-v3-large-files.test.ts",
     "test": "is not provable under posix/v1 when a write goes by reference"
+  },
+  {
+    "id": "wasm-v3-large-stdout-inline",
+    "source": "packages/materializer/src/wasi-proc-v3.ts",
+    "find": "            if (fitsWasiProcV3Output(output as unknown as JsonValue) || res[stream].byteLength === 0) continue",
+    "replace": "            continue",
+    "suite": "packages/materializer/src/wasi-proc-v3-large-files.test.ts",
+    "test": "records a large stdout as a blob, keeps a small one inline, and stores it with the answer"
+  },
+  {
+    "id": "wasm-v3-stdio-ceiling-truncates",
+    "source": "packages/materializer/src/wasi-proc-v3.ts",
+    "find": "          if (res.overflow || !fitsWasiProcV3Output(output as unknown as JsonValue)) return",
+    "replace": "          if (!fitsWasiProcV3Output(output as unknown as JsonValue)) return",
+    "suite": "packages/materializer/src/wasi-proc-v3-large-files.test.ts",
+    "test": "refuses a run whose stdout is over the capture ceiling, and a write over the memory ceiling"
+  },
+  {
+    "id": "wasm-v3-stdio-ref-provable",
+    "source": "packages/materializer/src/wasi-proc-v3.ts",
+    "find": "  if (isRecord(output) && (output.stdoutRef !== undefined || output.stderrRef !== undefined)) return false\n",
+    "replace": "",
+    "suite": "packages/materializer/src/wasi-proc-v3-large-files.test.ts",
+    "test": "is not provable under posix/v1 when stdout goes by reference"
   }
 ]

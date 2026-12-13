@@ -324,15 +324,17 @@ differs from its blob faults the run (`WASI_PROC_V3_REF_FILE_SIZE_MISMATCH`).
 
 Each file, on the drive or in `/tmp`, is held whole and may not grow past the descriptor's
 `maxMemoryBytes`: a write beyond it fails with `FBIG` and writes nothing. A run's output must fit
-`WASI_PROC_V3_OUTPUT_LIMITS` (64 KiB of canonical JSON, the bound its answer is stored under):
-stdout and stderr, which a run can still make larger, refuse the run as
-`{ rejected: 'wasi:output_too_large' }`, a deterministic answer that keeps its read set, instead
-of a host fault on every replica. Storing a blob costs no fuel beyond the writes that made the
-file, so usage is the same however the file is recorded.
+`WASI_PROC_V3_OUTPUT_LIMITS` (64 KiB of canonical JSON, the bound its answer is stored under). An
+output that fits is recorded as it is. One that does not records stdout, then stderr, as a blob
+(`stdoutRef`, `stderrRef`, the stream itself then empty) until it fits, so a 300 KB `cat` works.
+A stream past `WASI_PROC_V3_MAX_STDIO_BYTES` (4 MiB), or an output that still does not fit, refuses
+the run as `{ rejected: 'wasi:output_too_large' }`, a deterministic answer that keeps its read
+set, instead of a host fault on every replica. Storing a blob costs no fuel: usage is fixed before
+the output is recorded, so it is the same however a file or stream is recorded.
 
-A `posix/v1` process proof records every write inline, so a run that writes by reference is not
-provable (`WASI_PROCESS_NOT_PROVABLE:large_output`), and a proof whose output the runtime would
-record otherwise is not adopted (`WASI_PROCESS_PROOF_OUTPUT_NOT_INLINE`).
+A `posix/v1` process proof records every write and stream inline, so a run whose output names a
+blob is not provable (`WASI_PROCESS_NOT_PROVABLE:large_output`), and a proof whose output the
+runtime would record otherwise is not adopted (`WASI_PROCESS_PROOF_OUTPUT_NOT_INLINE`).
 
 ## Optional execution engines for wasi-proc-v3
 

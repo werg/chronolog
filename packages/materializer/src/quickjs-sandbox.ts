@@ -574,11 +574,22 @@ export function put(bytes, links = []) { return _casPut(bytes instanceof Uint8Ar
 export function get(hash) { return _casGet(hash); }
 `
 
-const BLOB_MODULE_SHIM = `
+/** `blob-stat@1`: a blob's size. */
+const BLOB_STAT_V1_ID = 'blob-stat@1'
+const BLOB_STAT_V1_SHIM = `
 const _h = globalThis.__chronologHost;
 const _size = _h.blobSize;
-delete _h.blobSize;
+delete _h.blobSize; delete _h.blobRead;
 export function size(ref) { return _size(ref); }
+`
+
+/** `blob@2`: a blob's size, and a range of its bytes. */
+const BLOB_MODULE_SHIM = `
+const _h = globalThis.__chronologHost;
+const _size = _h.blobSize, _read = _h.blobRead, _U8 = Uint8Array, _Num = Number;
+delete _h.blobSize; delete _h.blobRead;
+export function size(ref) { return _size(ref); }
+export function read(ref, offset, length) { return new _U8(_read(ref, _Num(offset), _Num(length))); }
 `
 
 const WASM_MODULE_SHIM = `
@@ -807,7 +818,7 @@ function vmImageKey(input: ReducerInvocationInput, depth: number, sqliteBuiltinI
 const HOST_BUILTIN_FUNCTIONS: Readonly<Record<HostBuiltin, readonly string[]>> = {
   'chronolog:crypto': ['sha256', 'hmacSha256', 'verifyMLDSA65', 'verifyP256', 'canonicalJson', 'applicationEffectId', 'commandRequestKey'],
   'chronolog:cas': ['casPut', 'casGet'],
-  'chronolog:blob': ['blobSize'],
+  'chronolog:blob': ['blobSize', 'blobRead'],
   'chronolog:wasm': ['wasmInvoke', 'wasmInvokeJson'],
   'chronolog:sqlite': ['sqlOpen', 'sqlExec', 'sqlQuery', 'sqlValidateExpr', 'sqlCommit', 'sqlClose'],
   'chronolog:pages': ['pagesOpen', 'pagesSize', 'pagesPageSize', 'pagesRead', 'pagesWrite', 'pagesTruncate', 'pagesCommit', 'pagesClose', 'pagesDiff'],
@@ -1683,9 +1694,10 @@ export class QuickJsSandbox {
             return CAS_MODULE_SHIM
           }
           if (moduleName === 'chronolog:blob') {
-            if (input.builtins['chronolog:blob'] !== DEFAULT_RUNTIME_MANIFEST.builtins['chronolog:blob']) return { error: new Error('BUILTIN_NOT_ENABLED:chronolog:blob') }
+            const blobId = input.builtins['chronolog:blob']
+            if (blobId !== DEFAULT_RUNTIME_MANIFEST.builtins['chronolog:blob'] && blobId !== BLOB_STAT_V1_ID) return { error: new Error('BUILTIN_NOT_ENABLED:chronolog:blob') }
             installHost('chronolog:blob')
-            return BLOB_MODULE_SHIM
+            return blobId === BLOB_STAT_V1_ID ? BLOB_STAT_V1_SHIM : BLOB_MODULE_SHIM
           }
           if (moduleName === 'chronolog:wasm') {
             if (!Object.hasOwn(input.builtins, 'chronolog:wasm')) return { error: new Error('BUILTIN_NOT_ENABLED:chronolog:wasm') }
@@ -2174,6 +2186,23 @@ export class QuickJsSandbox {
                 if (error instanceof Error && error.message === 'CAS_BLOB_CANONICAL_INVALID') return ctx.null
                 throw error
               }
+            })
+            bindFn('blobRead', (refH, offsetH, lengthH) => {
+              const hash = parseCasRef(exactString(refH))
+              const offset = ctx.getNumber(offsetH)
+              const length = ctx.getNumber(lengthH)
+              if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(length) || length < 0 || length > 16 * 1024 * 1024) {
+                throw new Error('BLOB_READ_RANGE_INVALID')
+              }
+              admitContent(hash)
+              // A missing node interrupts the fold until it is fetched, as for every CAS read.
+              const reader = openBlobDagSync(cas, hash, readPartition, h => tripMissing(h, 'cas', hash))
+              input.onCasRead?.(hash)
+              const start = Math.min(offset, reader.byteLength)
+              const out = new Uint8Array(Math.min(length, reader.byteLength - start))
+              chargeBytes(out.byteLength)
+              reader.readInto(start, out)
+              return ctx.newArrayBuffer(out.buffer)
             })
             return
           }

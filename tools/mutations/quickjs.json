@@ -38,5 +38,13 @@
     "replace": "deepCloneJson(res1)) !== false;",
     "suite": "packages/verify/src/quickjs-mutation.test.ts",
     "test": "requires a literal true verdict for an invariant to pass"
+  },
+  {
+    "id": "quickjs-blob-stat-v1-gets-read",
+    "source": "packages/materializer/src/quickjs-sandbox.ts",
+    "find": "            return blobId === BLOB_STAT_V1_ID ? BLOB_STAT_V1_SHIM : BLOB_MODULE_SHIM",
+    "replace": "            return BLOB_MODULE_SHIM",
+    "suite": "packages/materializer/src/vfs-prolly.test.ts",
+    "test": "serves chronolog:blob blob@2 with read, and blob-stat@1 with size only"
   }
 ]
