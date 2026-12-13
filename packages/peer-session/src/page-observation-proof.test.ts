@@ -83,7 +83,7 @@ describe('page-fact proofs', () => {
       .then(p => verifyPageObservation(p, { verifierWasm: wasm }))).rejects.toThrow()
     // The proof names its source: another page's genesis is not it
     const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
-    const other = await createLog(service, { watermarkLagMs: 0, creator: createLogIdentity(), domains: source.genesis.domains })
+    const other = await createLog(service, { creator: createLogIdentity(), domains: source.genesis.domains })
     await expect(createPageProofObservation({ genesis: other, domain: source.domain, program: source.program, bundle })).rejects.toThrow('PAGE_OBSERVATION_SOURCE_MISMATCH')
   }, 120_000)
 
@@ -103,9 +103,9 @@ describe('page-fact proofs', () => {
     const owner = await open(source.genesis, ownerIdentity)
     expect(owner.logId).toBe(source.logId)
     const receiverIdentity = createLogIdentity()
-    const receiver = await open(await createLog(service, { watermarkLagMs: 0, creator: receiverIdentity }), receiverIdentity)
+    const receiver = await open(await createLog(service, { creator: receiverIdentity }), receiverIdentity)
     const strangerIdentity = createLogIdentity()
-    const stranger = await open(await createLog(service, { watermarkLagMs: 0, creator: strangerIdentity }), strangerIdentity)
+    const stranger = await open(await createLog(service, { creator: strangerIdentity }), strangerIdentity)
 
     await owner.observations.defineExport({ name: 'secret-tally', domain: source.domain, projection: { kind: 'page-sequence', program: source.program } })
     await expect(owner.observations.share('secret-tally')).rejects.toThrow('PAGE_OBSERVATION_PROOF_UNAVAILABLE')

@@ -34,10 +34,10 @@ async function page(service: LogService, options: { readonly private?: boolean }
   const key = generateEpochKey()
   const label = options.private === true ? SECRET : 'public'
   const genesis = await createLog(service, {
-    watermarkLagMs: 0, creator: owner,
+    creator: owner,
     domains: [
-      { domain: 'outbox', label: 'public', isDefaultDomain: true, topics: [], order: 'arrival' },
-      { domain: 'poll', label, isDefaultDomain: false, topics: ['votes'], order: 'arrival' },
+      { domain: 'outbox', label: 'public', isDefaultDomain: true, topics: [] },
+      { domain: 'poll', label, isDefaultDomain: false, topics: ['votes'] },
     ],
     ...(options.private === true ? {
       initialAuthority: [{ relation: 'group_policy', group: SECRET, policy: { roles: ['writer'] } }],
