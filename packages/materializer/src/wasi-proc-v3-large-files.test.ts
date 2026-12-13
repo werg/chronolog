@@ -5,7 +5,7 @@ import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import { casRef, computeBlobDagHash, ContentAddressedStore, MemoryBytesStore, parseCasRef, putBlobDag, readBlobDag } from '@chronolog/records'
 import {
   executeWasiProcV3, fitsWasiProcV3Output, isInlineWasiProcV3Output, putWasiProcV3Descriptor, validateWasiProcV3Reads,
-  WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_INLINE_WRITE_BYTES, WASI_PROC_V3_PROFILE, type WasiProcV3Descriptor,
+  WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_INLINE_WRITE_BYTES, WASI_PROC_V3_MAX_STDIO_BYTES, WASI_PROC_V3_PROFILE, type WasiProcV3Descriptor,
 } from './wasi-proc-v3.js'
 import { runWasiProcessForProof } from './wasi-process-proof.js'
 import { seedDrive, type Scenario } from './wasi-process-proof-fixture.js'
@@ -24,7 +24,7 @@ function text(n: number, seed = 1): string {
 }
 
 interface Command { readonly command: string; readonly arguments: Record<string, JsonValue> }
-interface Output { readonly exitCode: number; readonly stdout: string; readonly stderr: string; readonly commands: readonly Command[]; readonly rejected?: string }
+interface Output { readonly exitCode: number; readonly stdout: string; readonly stderr: string; readonly stdoutRef?: string; readonly stderrRef?: string; readonly commands: readonly Command[]; readonly rejected?: string }
 
 async function machine(drive: NonNullable<Scenario['drive']>, maxMemoryBytes = 16 * 1024 * 1024) {
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
@@ -91,11 +91,25 @@ describe('large drive files in wasi-proc-v3 runs', () => {
     await expect(m.run('cat', '/mnt/ref.txt')).rejects.toThrow('WASI_PROC_V3_REF_FILE_SIZE_MISMATCH')
   })
 
-  it('refuses a run whose output is over the limit, and a write over the memory ceiling', async () => {
-    const m = await machine({ files: { '/big.txt': text(300 * 1024) } })
-    const { output, reads } = await m.run('cat', '/mnt/big.txt')
+  it('records a large stdout as a blob, keeps a small one inline, and stores it with the answer', async () => {
+    const big = text(300 * 1024)
+    const m = await machine({ files: { '/big.txt': big, '/small.txt': 'hello' } })
+    const { output, raw } = await m.run('cat', '/mnt/big.txt')
+    expect(output).toMatchObject({ exitCode: 0, stdout: '', stderr: '', stdoutRef: casRef(computeBlobDagHash(utf8(big))) })
+    expect(output).not.toHaveProperty('stderrRef')
+    expect(decodeUtf8((await readBlobDag(m.cas, parseCasRef(output.stdoutRef!), 'public'))!)).toBe(big)
+    expect(fitsWasiProcV3Output(raw)).toBe(true)
+    expect(isInlineWasiProcV3Output(raw)).toBe(false)
+    const small = await m.run('cat', '/mnt/small.txt')
+    expect(small.output).toMatchObject({ exitCode: 0, stdout: 'hello' })
+    expect(small.output).not.toHaveProperty('stdoutRef')
+  })
+
+  it('refuses a run whose stdout is over the capture ceiling, and a write over the memory ceiling', async () => {
+    const m = await machine({ files: { '/huge.txt': text(WASI_PROC_V3_MAX_STDIO_BYTES + 1) } })
+    const { output, reads } = await m.run('cat', '/mnt/huge.txt')
     expect(output).toEqual({ rejected: 'wasi:output_too_large' })
-    expect(Object.keys(reads.entries)).toContain('/big.txt')
+    expect(Object.keys(reads.entries)).toContain('/huge.txt')
     expect(fitsWasiProcV3Output({ stdout: text(70_000) })).toBe(false)
 
     const ceiling = await machine({ files: { '/full.txt': text(4 * 1024 * 1024) } }, 4 * 1024 * 1024)
@@ -103,6 +117,13 @@ describe('large drive files in wasi-proc-v3 runs', () => {
     expect(grown.output.exitCode).not.toBe(0)
     expect(grown.output.stderr).toMatch(/too large/iu)
     expect(grown.output.commands).toEqual([])
+  })
+
+  it('is not provable under posix/v1 when stdout goes by reference', async () => {
+    const m = await machine({ files: { '/big.txt': text(100 * 1024) } })
+    await expect(runWasiProcessForProof({ cas: m.cas, descriptor: m.descriptor, inputs: { args: ['tool', 'cat', '/mnt/big.txt'] }, context: m.context, partition: 'public' }))
+      .rejects.toThrow('WASI_PROCESS_NOT_PROVABLE:large_output')
+    expect(isInlineWasiProcV3Output({ exitCode: 0, stdout: '', stderr: '', stderrRef: casRef('0'.repeat(64)), commands: [] })).toBe(false)
   })
 
   it('is not provable under posix/v1 when a write goes by reference', async () => {
