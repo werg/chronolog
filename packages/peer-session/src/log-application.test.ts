@@ -142,6 +142,51 @@ describe('the application session over a log service', () => {
     await app.close()
   }, 60_000)
 
+  it('writes at the author time asked for, and history lists provisional commands before they are final', async () => {
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const owner = createLogIdentity()
+    const genesis = await createLog(host, { settlement: quickFinality(host),
+      creator: owner,
+      domains: [{ domain: 'notes', label: 'public', isDefaultDomain: true, topics: ['notes'] }],
+    })
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains,
+      modules: { cas, sandbox: new (await import('@chronolog/materializer')).QuickJsSandbox() } })
+    await setup.bootFromHost()
+    const program = 'export default { reduce(state, tx) { return { ok: true, state: [...(state ?? []), tx.payload] } }, query(state) { return state ?? [] } }'
+    const module = `cas:sha256-${await cas.put(new TextEncoder().encode(program), [], 'public')}`
+    expect((await setup.bindTopic({ domain: 'notes', topic: 'notes', module, initialState: [] })).ok).toBe(true)
+    const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+    await app.sync()
+    await (await app.write('notes', 'add', 'settled')).finalized()
+    app.setOnline(false)
+    // Written second, authored first: folded (and listed) at the time asked for
+    const at = Date.now() + 200
+    const second = await app.write('notes', 'add', 'second', { authorTimeMs: at + 50 })
+    const first = await app.write('notes', 'add', 'first', { authorTimeMs: at })
+    expect(await app.query('notes', null)).toEqual(['settled', 'first', 'second'])
+    const shown = app.history()
+    expect(shown.commands.map(c => [c.parts[0]!.input, c.authorTimeMs, c.final, c.parts[0]!.outcome])).toEqual([
+      ['settled', expect.any(Number), true, 'accepted'], ['first', at, false, 'accepted'], ['second', at + 50, false, 'accepted'],
+    ])
+    expect(app.history({ final: true }).commands.map(c => c.parts[0]!.input)).toEqual(['settled'])
+    // Paged: the provisional commands follow the final ones
+    const page = app.history({ limit: 2 })
+    expect(page.commands.map(c => c.parts[0]!.input)).toEqual(['settled', 'first'])
+    expect(app.history({ cursor: page.next }).commands.map(c => c.parts[0]!.input)).toEqual(['second'])
+    app.setOnline(true)
+    await app.sync()
+    expect((await first.finalized()).outcome).toBe('accepted')
+    expect((await second.finalized()).outcome).toBe('accepted')
+    expect(app.history().commands.map(c => [c.parts[0]!.input, c.final])).toEqual([['settled', true], ['first', true], ['second', true]])
+    // A time behind a window the signer closed: refused as late (the time was signed as asked)
+    const old = await app.write('notes', 'add', 'old', { authorTimeMs: Date.now() - 60_000 })
+    await app.sync()
+    expect(await old.finalized()).toMatchObject({ outcome: 'rejected', rejectionCode: 'late' })
+    expect(app.history().commands.map(c => c.parts[0]!.input)).toEqual(['settled', 'first', 'second'])
+    await app.close()
+  }, 60_000)
+
   it('finalizes a write the service refused for good as rejected, with the service\'s code, instead of waiting forever', async () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity()

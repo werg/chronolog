@@ -493,9 +493,15 @@ interface StoredOperation {
   readonly visibility: 'public' | 'encrypted'
 }
 
+/** A command `LogApplicationSession.history()` lists: final, or provisional in the current fold. */
+export interface LogHistoryCommand extends SettledCommand {
+  /** Whether it is final (its place and outcome never change); otherwise provisional. */
+  readonly final: boolean
+}
+
 /** One page of `LogApplicationSession.history()`. */
 export interface LogHistoryPage {
-  readonly commands: readonly SettledCommand[]
+  readonly commands: readonly LogHistoryCommand[]
   /** Where the next page starts (pass it as `cursor`). */
   readonly next: string
   /** More commands were found past this page. */
@@ -1332,10 +1338,11 @@ export class LogApplicationSession {
   }
 
   /** A single-topic write: the reducer gets `input` as `tx.payload`, `command` as `tx.intent`. */
-  write(topic: string, command: string, input: unknown, options: { readonly operationId?: string; readonly target?: 'log' | 'family' } = {}): Promise<LogOperation> {
+  write(topic: string, command: string, input: unknown, options: { readonly operationId?: string; readonly authorTimeMs?: number; readonly target?: 'log' | 'family' } = {}): Promise<LogOperation> {
     return this.submit({
       updates: [{ topic, command, input }],
       ...(options.operationId !== undefined ? { operationId: options.operationId } : {}),
+      ...(options.authorTimeMs !== undefined ? { authorTimeMs: options.authorTimeMs } : {}),
       ...(options.target !== undefined ? { target: options.target } : {}),
     })
   }
@@ -1349,37 +1356,52 @@ export class LogApplicationSession {
   }
 
   /**
-   * The log's settled commands in settled order, read a page at a time: `cursor` is the previous
-   * page's `next` (omit it to start at the beginning), `topics` keeps commands that touch one of
-   * them. Each command carries its author, times, parts (decrypted where this device holds the
-   * key) and each part's outcome in the settled fold. Facts this device cannot read yet are not
-   * listed until it can.
+   * The log's commands in authored order, read a page at a time: `cursor` is the previous page's
+   * `next` (omit it to start at the beginning), `topics` keeps commands that touch one of them.
+   * Each command carries its author, times, parts (decrypted where this device holds the key),
+   * each part's outcome in the fold, and `final`. By default the page shows what the app shows:
+   * final commands and, after them in authored order, the provisional ones with their current
+   * outcomes (which a later-arriving earlier-authored write can still change; a command that
+   * arrives behind a cursor is not on later pages, so a UI rereads from its last final place).
+   * `final: true` lists final commands only, whose outcomes never change. Facts this device cannot
+   * read yet are not listed until it can.
    */
-  history({ topics, cursor, limit = 50 }: { readonly topics?: readonly string[]; readonly cursor?: string; readonly limit?: number } = {}): LogHistoryPage {
+  history({ topics, cursor, limit = 50, final: finalOnly = false }: { readonly topics?: readonly string[]; readonly cursor?: string; readonly limit?: number; readonly final?: boolean } = {}): LogHistoryPage {
     const max = Math.max(1, Math.min(256, Math.floor(limit)))
     const places = decodeHistoryCursor(cursor)
     const wanted = topics === undefined || topics.length === 0 ? null : new Set(topics)
-    const merged: SettledCommand[] = []
+    const merged: LogHistoryCommand[] = []
     /** Per domain, the last command scanned: matched or skipped, everything up to it was considered. */
     const scanned: Record<string, { authorTimeMs: number; factId: string }> = {}
+    const byPlace = (a: { readonly authorTimeMs: number | null; readonly factId: string }, b: { readonly authorTimeMs: number | null; readonly factId: string }) =>
+      (a.authorTimeMs ?? 0) - (b.authorTimeMs ?? 0) || (a.factId < b.factId ? -1 : a.factId > b.factId ? 1 : 0)
     for (const { domain } of this.genesis.domains) {
       let after = places[domain]
       let taken = 0
       // Scan in pages: commands of other topics are skipped but still move the place on
+      const take = (command: SettledCommand, final: boolean): boolean => {
+        scanned[domain] = { authorTimeMs: command.authorTimeMs ?? 0, factId: command.factId }
+        if (wanted === null || command.parts.some(part => wanted.has(part.topic))) { merged.push({ ...command, final }); taken += 1 }
+        // One past the page: whether there is more
+        return taken > max
+      }
+      let full = false
       for (;;) {
         const page = this.session.finalCommands(domain, { ...(after !== undefined ? { after } : {}), limit: 256 })
-        for (const command of page) {
-          scanned[domain] = { authorTimeMs: command.authorTimeMs ?? 0, factId: command.factId }
-          if (wanted === null || command.parts.some(part => wanted.has(part.topic))) { merged.push(command); taken += 1 }
-          // One past the page: whether there is more
-          if (taken > max) break
-        }
-        if (page.length < 256 || taken > max) break
+        for (const command of page) if ((full = take(command, true))) break
+        if (page.length < 256 || full) break
         const last = page[page.length - 1]!
         after = { authorTimeMs: last.authorTimeMs ?? 0, factId: last.factId }
       }
+      if (finalOnly || full) continue
+      // Provisional commands go after the final ones of their domain (any behind the final cut
+      // are about to be refused late; they still show where they were authored)
+      const start = places[domain]
+      for (const command of this.session.provisionalCommands(domain, start !== undefined ? { after: start } : {})) {
+        if (take(command, false)) break
+      }
     }
-    merged.sort((a, b) => (a.authorTimeMs ?? 0) - (b.authorTimeMs ?? 0) || (a.domain < b.domain ? -1 : a.domain > b.domain ? 1 : 0) || (a.factId < b.factId ? -1 : a.factId > b.factId ? 1 : 0))
+    merged.sort((a, b) => byPlace(a, b) || (a.domain < b.domain ? -1 : a.domain > b.domain ? 1 : 0))
     const commands = merged.slice(0, max)
     // A domain moves to the last command it returned when some of its matches did not fit, else
     // past everything it scanned: the next page never rescans commands the filter skipped

@@ -309,7 +309,7 @@ Admission, roles, key epochs and bindings live in the authority domain. It has n
 | Area | Before | Now |
 | --- | --- | --- |
 | Pull cursor | `(receivedAtMs, factId)`, signed by the notary | The service's opaque, unsigned `cursor`. It only pages |
-| Settled history (`settledCommands`, `familyFacts`, `history()`) | Ordered by receipt time | Final facts in authored order. Cursor `{ authorTimeMs, factId }` |
+| Settled history (`settledCommands`, `familyFacts`, `history()`) | Ordered by receipt time | Final facts in authored order. Cursor `{ authorTimeMs, factId }`. `history()` also lists the provisional commands of the current fold, each with `final: false` and its current outcome (`final: true` lists final commands only) |
 | Settled fold | Receipted and at or before the watermark | Accepted and at or before the final cut |
 | `isSettled`, `isFinal`, `queryFinal` | Watermark | `factStatus` and `queryFinal` at the final cut (`FinalCut.throughMs = F`) |
 | Checkpoints | `NotaryCheckpoint` at a receipt cut, plus `lastAuthorKey` to detect reinsertion | `LogCheckpoint` at the final cut `F`, signed by an owner or admin device. Facts dated `<= F` can't appear later, so reinsertion can't happen and `lastAuthorKey` is gone |

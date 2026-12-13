@@ -650,6 +650,45 @@ export class LogSession {
     }
   }
 
+  /**
+   * The provisional commands of a domain's current fold (not final yet; what it shows on top of
+   * the final prefix), in authored order after `after`. Each part carries its outcome in the
+   * current fold, which a later-arriving earlier-authored fact can still change.
+   */
+  provisionalCommands(
+    domain: string,
+    { after }: { readonly after?: { readonly authorTimeMs: number; readonly factId: string } } = {},
+  ): readonly SettledCommand[] {
+    const live = this.#liveFold.get(domain)
+    const engine = this.#engines.get(domain)
+    if (live === undefined || engine === undefined) return []
+    const finals = this.#settledFactIds.get(domain)
+    const out: SettledCommand[] = []
+    for (const fact of live.provisional) {
+      const factId = computeFactId(fact)
+      if (finals?.has(factId) === true) continue
+      if (after !== undefined && compareAuthored({ t: fact.authorTime ?? 0, id: factId }, { t: after.authorTimeMs, id: after.factId }) <= 0) continue
+      const credential = credentialOf(fact)
+      out.push({
+        domain,
+        factId,
+        authorHex: bytesToHex(fact.author),
+        authorTimeMs: fact.authorTime,
+        ...(credential !== null ? { credentialAccount: credential.accountId } : {}),
+        ...(this.#authorityView?.withdrawn(factId, Number.MAX_SAFE_INTEGER) === true ? { withdrawn: true as const } : {}),
+        parts: fact.parts.flatMap((part, partIndex) => {
+          if (isEvidenceAssertionPart(part)) return []
+          const outcome = engine.getOutcome(factId, partIndex)
+          const folded = outcome === undefined ? {} : { outcome: outcome.status, ...(outcome.reason !== undefined ? { reason: outcome.reason } : {}) }
+          return [part.kind === 'command'
+            ? { kind: 'command' as const, topic: part.topic, command: part.command, input: part.input, ...folded }
+            : { kind: part.kind, topic: (part as { topic?: string }).topic ?? '', ...folded }]
+        }),
+      })
+    }
+    return out.sort((a, b) => compareAuthored({ t: a.authorTimeMs ?? 0, id: a.factId }, { t: b.authorTimeMs ?? 0, id: b.factId }))
+  }
+
   /** One final fact as `finalCommands` describes it, or undefined if it is not final here. */
   finalCommand(domain: string, factId: string): SettledCommand | undefined {
     const history = this.#settledHistory.get(domain)
@@ -3288,6 +3327,7 @@ export class LogSession {
       withDomainLock: (...args) => this.#withDomainLock(...args),
       canIAttest: (...args) => this.#canIAttest(...args),
       attestDerivations: (...args) => this.#attestDerivations(...args),
+      rebuildDomainEngineNow: domain => this.#rebuildDomainEngineNow(domain),
       knownFacts: this.#knownFacts,
       ingestClaims: (...args) => this.#ingestClaims(...args),
       deferredAttestFacts: this.#deferredAttestFacts,

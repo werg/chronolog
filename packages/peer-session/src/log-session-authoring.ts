@@ -1,5 +1,6 @@
 import type { ForeignImportCut } from './log-session-types.js'
 import type { DomainFoldEngine } from '@chronolog/kernel'
+import { compareAuthored } from './log-entries.js'
 import {
   computeFactId,
   computeIntentId,
@@ -69,6 +70,8 @@ export interface LogSessionAuthoringAccess {
   readonly activeNotificationView: NotificationViewSpec | null
   readonly store: LogSessionStore | null
   rebuildDomainEngine(domain: string): Promise<void>
+  /** Refold a domain from what it holds; under its lock. */
+  rebuildDomainEngineNow(domain: string): Promise<void>
   readonly pendingOutbox: PendingOutboxItem[]
   notifyChange(domains: readonly string[]): void
   /** Tell the peer fabric of this device's new write. */
@@ -257,6 +260,16 @@ export async function commitAuthored(session: LogSessionAuthoringAccess, domain:
       // once against true settled state (or adopts a faster peer's claim) and publishes the claim.
       session.deferredAttestFacts.add(factId)
       return { outcomes: [] as CommandOutcomeRecord[], statementFuelUsed: 0, factId, separateClaims }
+    }
+    // Authored behind a fact the fold already holds (an explicit `authorTimeMs`): it goes in at its
+    // authored place, as every replica folds it, not on top
+    const held = session.liveFold.get(domain)
+    const last = held === undefined ? undefined : held.provisional.at(-1) ?? held.settled[held.settledCount - 1]?.fact
+    if (last !== undefined && compareAuthored({ t: fact.authorTime ?? 0, id: factId }, { t: last.authorTime ?? 0, id: computeFactId(last) }) < 0) {
+      await session.rebuildDomainEngineNow(domain)
+      const refolded = session.engines.get(domain)!
+      const outcomes = fact.parts.flatMap((_, i) => { const o = refolded.getOutcome(factId, i); return o === undefined ? [] : [o] })
+      return { outcomes, statementFuelUsed: 0, factId, separateClaims }
     }
     const engine = session.engines.get(domain)!
     const foreignSnapshot = Object.fromEntries(session.latestForeignCut.entries())
