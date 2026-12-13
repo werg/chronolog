@@ -127,9 +127,6 @@
       "@chronolog/authority/interpretation": [
         "packages/authority/src/interpretation.ts"
       ],
-      "@chronolog/authority/effects": [
-        "packages/authority/src/effects.ts"
-      ],
       "@chronolog/authority/settlement": [
         "packages/authority/src/settlement.ts"
       ],

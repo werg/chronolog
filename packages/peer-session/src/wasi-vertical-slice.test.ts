@@ -4,7 +4,6 @@ import { evaluateClaimFacts, signClaimFact } from '@chronolog/derivations'
 import { computeDerivationHash, type DerivationRecordV2 } from '@chronolog/kernel'
 import { QuickJsSandbox, runWasiProcess, STANDARD_MODULE_SOURCES } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
-import { createCloudflareDoAlarmScheduler, createWakeScheduler } from './wake-scheduler.js'
 import { LogApplicationSession } from './log-application.js'
 import { createLog, createLogIdentity, LogService, LogSession } from './log-session.js'
 
@@ -224,22 +223,6 @@ describe('Phase 6: End-to-End WASI Vertical Slice (vfs + proc + SnapshotHandle +
     await app.sync()
     expect((await yieldSub.finalized()).outcome).toBe('accepted')
 
-    // Multiplexed wake scheduler fires deterministically
-    const scheduler = createWakeScheduler()
-    let woken = false
-    scheduler.schedule({
-      id: 'wake-p1-step-1',
-      logId: app.logId,
-      topic: 'proc/1',
-      wakeAtMs: 1_700_000_005_000,
-      onWake: () => { woken = true },
-    })
-    expect(await scheduler.tick(1_700_000_004_999)).toBe(0)
-    expect(woken).toBe(false)
-    expect(await scheduler.tick(1_700_000_005_000)).toBe(1)
-    expect(woken).toBe(true)
-    expect(scheduler.pendingCount).toBe(0)
-
     const fence = { incarnation: 1, branchId: 'main', expectedCheckpointRoot: checkpointRoot, consumedStepId: 'step-1' }
     const outputRoot = bytesToHex(sha256Sync(procRun.stdout))
     const resume1 = await app.submit({
@@ -320,34 +303,5 @@ describe('Phase 6: End-to-End WASI Vertical Slice (vfs + proc + SnapshotHandle +
     snap.release()
     await app.close()
     sandbox.dispose()
-  })
-
-  it('multiplexes $schedules and $hooks onto Cloudflare Durable Object single alarm slot across hibernation', async () => {
-    const kv = new Map<string, unknown>()
-    let armedAt: number | null = null
-    const storage = {
-      get: <T>(k: string) => Promise.resolve(kv.get(k) as T | undefined),
-      put: <T>(k: string, v: T) => { kv.set(k, structuredClone(v)); return Promise.resolve() },
-      setAlarm: (t: number | Date) => { armedAt = typeof t === 'number' ? t : t.getTime(); return Promise.resolve() },
-      deleteAlarm: () => { armedAt = null; return Promise.resolve() },
-    }
-    const sched1 = createCloudflareDoAlarmScheduler({ storage })
-    await sched1.schedule({ id: 'hook:b', kind: 'hook', logId: 'log1', topic: '$hooks', wakeAtMs: 5_000, payload: { url: 'https://a' } })
-    await sched1.schedule({ id: 'sched:a', kind: 'schedule', logId: 'log1', topic: '$schedules', wakeAtMs: 2_000 })
-    await sched1.schedule({ id: 'hook:c', kind: 'hook', logId: 'log2', topic: '$hooks', wakeAtMs: 8_000 })
-    expect(armedAt).toBe(2_000)
-
-    // Simulate Durable Object hibernation & fresh instance restore from `storage`
-    const sched2 = createCloudflareDoAlarmScheduler({ storage })
-    const fired: string[] = []
-    const count1 = await sched2.onAlarm(e => { fired.push(`${e.kind}:${e.id}`) }, 5_500)
-    expect(count1).toBe(2)
-    expect(fired).toEqual(['schedule:sched:a', 'hook:hook:b'])
-    expect(armedAt).toBe(8_000)
-
-    // Cancel remaining alarm -> clears DO alarm slot cleanly
-    expect(await sched2.cancel('hook:c')).toBe(true)
-    expect(armedAt).toBeNull()
-    expect(await sched2.list()).toHaveLength(0)
   })
 })

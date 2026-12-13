@@ -206,14 +206,6 @@ export {
   type SealsStateLike,
 } from './reducer-sync.js'
 export {
-  collectCasRefsFromValue,
-  exportLogBlueprint,
-  validateLogBlueprint,
-  attachCasPinner,
-  type BlueprintSqlSchema,
-  type LogBlueprintV1,
-} from './utilities.js'
-export {
   readSnapshotBundleHeader,
   snapshotEvidence,
   SNAPSHOT_BUNDLE_VERSION,
@@ -251,13 +243,6 @@ export {
   UnsupportedReducerRuntimeError,
   type ReducerModuleImports,
 } from '@chronolog/materializer'
-export {
-  runEphemeralHostedSession,
-  type HostedEncryptedEnvelopeExport,
-  type HostedSealedCasItem,
-  type RunEphemeralHostedSessionOptions,
-  type EphemeralHostedSessionDelta,
-} from './hosted-runner.js'
 
 /** Load a replay-capable SQLite driver through the existing platform loader, or use a supplied static WASM module. */
 export async function createReplaySqliteDriver(wasmModule?: WebAssembly.Module) {

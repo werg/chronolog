@@ -3,7 +3,6 @@ export { connectApplicationOwner, WorkerApplicationSession, WorkerApplicationOpe
 export type * from './owner-types.js'
 export type * from './session-types.js'
 export * from './live-view.js'
-export * from './projection.js'
 export * from './view-store.js'
 export * from './event-forwarder.js'
 export * from './ergonomics.js'

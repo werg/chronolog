@@ -14,8 +14,6 @@ import {
   createApplicationSession,
   createLogGenesis,
   dryRunReducerUpgrade,
-  exportLogBlueprint,
-  validateLogBlueprint,
 } from './index.js'
 import { openApplicationDevice } from './device.js'
 import {
@@ -239,7 +237,7 @@ describe('Reusable WinterCG CAS Mirror, Authenticated Provenance & Blind-Host En
     }
   })
 
-  it('runs replayBlindHostControl, dryRunReducerUpgrade, exportLogBlueprint, and native genesis admission', async () => {
+  it('runs replayBlindHostControl, dryRunReducerUpgrade, and native genesis admission', async () => {
     const owner = await makeDevice()
     const genesis = await createLogGenesis({
       creator: {
@@ -307,13 +305,6 @@ describe('Reusable WinterCG CAS Mirror, Authenticated Provenance & Blind-Host En
       expect(dry.ok).toBe(true)
       expect(dry.sampleOutcomes[0]?.ok).toBe(true)
       expect(dry.sampleQueryResult).toBe(5)
-
-      // Export and validate portable log blueprint (includes transitive chronolog-pkg/v1 subgraph!)
-      const bp = await exportLogBlueprint(session)
-      const validated = validateLogBlueprint(bp)
-      expect(validated.blueprint.imports['app/counter']).toMatch(/^cas:sha256-/u)
-      // manifest + index.js + math.js = 3 nodes for app/counter
-      expect(validated.casNodes.length).toBeGreaterThanOrEqual(3)
 
       // Replay through upstream replayBlindHostControl
       const facts = await session.exportPublicControlFacts()

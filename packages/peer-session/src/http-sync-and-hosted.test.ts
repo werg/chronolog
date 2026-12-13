@@ -3,8 +3,8 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
-import { bytesToHex, hexToBytes, sha256Sync, utf8 } from '@chronolog/canonical'
-import { computeCasHash, ContentAddressedStore, decodeDerivationNode, derivationInput, MemoryBytesStore, parseCasRef } from '@chronolog/records'
+import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
+import { computeCasHash, MemoryBytesStore } from '@chronolog/records'
 import {
   createApplicationSession,
   createLogGenesis,
@@ -16,9 +16,6 @@ import {
   type BlindSyncStore,
   type HttpSyncFactItem,
 } from './mirror.js'
-import { createReplayCheckpoint, putCoverage, runEphemeralHostedSession } from './kernel.js'
-import { computeIncludedSetDigest, encodeRecord, signAdmissionCheckpoint, type AdmissionCheckpointPayload, type AdmissionEvidence } from '@chronolog/authority'
-import { encodeSignedOperation, genesisLogId, MLDSA65_PUBLIC_KEY_BYTES, MLDSA65_SIGNATURE_BYTES, operationIdDigest, signOperationCore } from '@chronolog/protocol'
 import { connectHttpSync, httpSyncFactId } from './http-sync-link.js'
 import { retryAfterMs } from './http-sync.js'
 import {
@@ -773,158 +770,6 @@ describe('Binary CBOR HTTP sync-v3, Ephemeral Hosted Runner & Native Supervisor'
     } finally {
       linkA.close(); linkB.close()
       await Promise.all([a.close(), b.close(), srv.close()])
-    }
-  })
-
-  it('verifies compact public coverage and requires original signed history for hosted reads and writes', async () => {
-    const device = await openApplicationDevice({ store: new MemoryBytesStore(), create: true })
-    const created = await createLogGenesis({
-      creator: { publicKey: device.identity.publicKey, wrapKey: device.wrapKey.publicKey, reader: true, writer: true, administrator: true },
-      privateLog: false,
-      admissionSchedule: [{ effectiveAfterMs: 0, policy: { kind: 'signed-frontier', signer: device.identity.publicKey } }],
-      imports: { counter: `export default { reduce(state, tx) { return { ok: true, state: state + tx.payload }; } };` },
-      topics: { counter: { module: 'counter', initialState: 0 } },
-    })
-    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    await cas.putManyVerified(created.casNodes)
-    const logId = genesisLogId(created.genesisBytes)
-    async function operation(amount: number, timestamp: bigint) {
-      const core = {
-        version: 1 as const, logId, author: hexToBytes(device.identity.publicKey), operationId: `count-${timestamp}-${amount}`,
-        authorTimestampMs: timestamp, nonce: new Uint8Array(16), visibility: 'public' as const,
-        updates: [{ topic: 'counter', input: amount }],
-      }
-      const signed = await signOperationCore(core, device.identity.privateKey)
-      return { core, signed, opId: operationIdDigest(signed.coreBytes) }
-    }
-    const first = await operation(2, 10n)
-    const next = await operation(3, 21n)
-    const backdated = await operation(100, 15n)
-    const compiled = await createReplayCheckpoint({
-      genesis: created.genesisBytes, cas, inputs: [first], signedOperation: async () => first.signed,
-    })
-    const payload: AdmissionCheckpointPayload = {
-      logId: bytesToHex(logId), closedThroughMs: 20n, derivation: compiled.derivation,
-      stateRoot: compiled.cache.stateRoot, historyDigest: compiled.cache.historyDigest,
-      includedSetDigest: computeIncludedSetDigest(compiled.opIds), coverageRef: await putCoverage(cas, compiled.opIds, 'public'),
-    }
-    const evidence: AdmissionEvidence = {
-      kind: 'checkpoint', payload, data: { signatures: [await signAdmissionCheckpoint(payload, device.identity)] },
-    }
-    // Coverage stays a CAS reference; the fixed cost is one hex-encoded signer
-    // and signature plus the checkpoint's compact metadata.
-    expect(encodeRecord(evidence).byteLength).toBeLessThan(1024 + 2 * (MLDSA65_PUBLIC_KEY_BYTES + MLDSA65_SIGNATURE_BYTES))
-    const hashes = new Set([...cas.listKnownHashes('public')])
-    const publicCasNodes = await Promise.all([...hashes].map(async hash => ({ hash, bytes: (await cas.getRaw(hash, 'public'))! })))
-    const rawFirst = encodeSignedOperation(first.signed)
-    const rawTail = encodeSignedOperation(next.signed)
-    const rawLate = encodeSignedOperation(backdated.signed)
-    const opts = {
-      genesisBytes: created.genesisBytes, signer: device.identity, encryptedEnvelopes: [],
-      publicCasNodes, evidence: [evidence], maxSnapshotBytes: 0,
-    }
-    const withoutCoverage = publicCasNodes.filter(node => node.hash !== parseCasRef(payload.coverageRef))
-    await expect(runEphemeralHostedSession({ ...opts, publicCasNodes: withoutCoverage, publicOps: [rawFirst] },
-      async () => { throw new Error('must not execute') })).rejects.toThrow('HOSTED_PUBLIC_REPLAY_INCOMPLETE')
-
-    const cold = await runEphemeralHostedSession({ ...opts, publicOps: [rawLate, rawTail, rawFirst] },
-      async session => session.topic('counter'))
-    expect(cold.value).toBe(5)
-    // A signed checkpoint and output CAS do not authorize a missing execution prefix.
-    await expect(runEphemeralHostedSession({ ...opts, publicOps:[rawTail], admittedCheckpoint:{evidence} },
-      async()=>{throw new Error('must not execute an unverified prefix')})).rejects.toThrow('CHECKPOINT_SNAPSHOT_INVALID')
-    const loaded = new Set<string>()
-    const warm = await runEphemeralHostedSession({
-      ...opts, publicOps: [rawFirst,rawTail], publicCasNodes: [],
-      loadPublicCas: async hash => { loaded.add(hash); return cas.getRaw(hash, 'public') },
-    }, async session => {
-      expect(session.topic('counter')).toBe(5)
-      expect((await session.exportFacts()).publicOps.map(bytesToHex).sort()).toEqual([rawFirst,rawTail].map(bytesToHex).sort())
-      const op = await session.submit({ authorTimestampMs: 22n, updates: [{ topic: 'counter', input: 4 }] })
-      await op.materialized()
-      return session.topic('counter')
-    })
-    expect(warm.value).toBe(9)
-    expect(warm.delta.newPublicOps).toHaveLength(1)
-    const derivation = decodeDerivationNode((await cas.get(parseCasRef(payload.derivation.drvRef), 'public'))!.bytes)
-    // Originals arrived as signed facts; no state-only derivation prefix was imported.
-    expect(derivationInput(derivation,'state')).toBeUndefined()
-    expect(derivationInput(derivation,'base')).toBeUndefined()
-    expect(loaded.has(parseCasRef(payload.coverageRef))).toBe(true)
-  })
-
-  it('runs zero-plaintext runEphemeralHostedSession, exports encrypted delta + snapshot, and wipes RAM keys', async () => {
-    const dev = await openApplicationDevice({ store: new MemoryBytesStore(), create: true })
-    const created = await createLogGenesis({
-      creator: {
-        publicKey: dev.identity.publicKey,
-        wrapKey: dev.wrapKey.publicKey,
-        reader: true,
-        writer: true,
-        administrator: true,
-      },
-      privateLog: true,
-      imports: {
-        'app/notes': `export default {
-          reduce(state, tx) {
-            const list = Array.isArray(state) ? state : [];
-            return { ok: true, state: list.concat([tx.payload.text]) };
-          },
-          query(state) { return Array.isArray(state) ? state : []; },
-        };`,
-      },
-      topics: { notes: { module: 'app/notes' } },
-    })
-
-    const epochKeys = new Map<number, Uint8Array>([[0, created.epoch0Key!]])
-    const { value, delta } = await runEphemeralHostedSession({
-      genesisBytes: created.genesisBytes,
-      signer: dev.identity,
-      epochKeys,
-      publicOps: [],
-      encryptedEnvelopes: [],
-      publicCasNodes: created.casNodes.filter(n => n.partition === 'public').map(n => ({ hash: n.hash, bytes: n.bytes })),
-    }, async session => {
-      await (await session.submit({
-        updates: [{ topic: 'notes', input: { text: 'hello from ephemeral worker' } }],
-      })).materialized()
-      return (await session.query('notes', {})).value
-    })
-
-    expect(value).toEqual(['hello from ephemeral worker'])
-    expect(delta.newEnvelopes).toHaveLength(1)
-    expect(delta.snapshot).not.toBeNull()
-
-    // Re-open with exported encrypted envelope + snapshot on a brand-new ephemeral session!
-    const { value: secondRead } = await runEphemeralHostedSession({
-      genesisBytes: created.genesisBytes,
-      signer: dev.identity,
-      epochKeys,
-      publicOps: [],
-      encryptedEnvelopes: delta.newEnvelopes.map(e => e.raw),
-      publicCasNodes: created.casNodes.filter(n => n.partition === 'public').map(n => ({ hash: n.hash, bytes: n.bytes })),
-      ...(delta.snapshot === null ? {} : { materializedSnapshot: delta.snapshot }),
-    }, async session => (await session.query('notes', {})).value)
-    expect(secondRead).toEqual(['hello from ephemeral worker'])
-
-    // Verify original session in a normal device can decrypt the envelope authored by hosted runner
-    const normal = await createApplicationSession({
-      device: dev,
-      genesis: created.genesisBytes,
-      casNodes: created.casNodes,
-      epochKeys,
-    })
-    try {
-      await normal.mergeFacts({
-        publicOps: [],
-        encryptedEnvelopes: delta.newEnvelopes.map(e => e.raw),
-        casNodes: [],
-        retentions: [],
-        evidence: [],
-      })
-      expect(normal.topic('notes')).toEqual(['hello from ephemeral worker'])
-    } finally {
-      await normal.close()
     }
   })
 

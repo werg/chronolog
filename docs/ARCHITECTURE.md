@@ -466,7 +466,7 @@ Chronolog requires **Node.js >= 22.15** and has **no native C/C++ build dependen
 
 - **Node.js:** durable storage on the built-in `node:sqlite`. One process owns a device directory: `openExclusiveSqliteFence()` holds an OS-level exclusive SQLite lock, and `startNativeIpcServer({ fence })` serves other local processes only while that fence is held.
 - **Browsers:** each tab's dedicated Worker owns keys, storage and reducer execution over shared multi-tab IndexedDB; the page imports a passive RPC facade (`@chronolog/peer-session/browser`) that never loads storage, QuickJS or SQLite. `connectTabWorkerOwner` / `serveTabWorkerOwner` wire up the Worker, its services and network leader election ([browser storage](browser-storage.md)).
-- **Edge runtimes (Cloudflare Workers):** QuickJS-NG and `sqlite-cas.wasm` accept pre-compiled `WebAssembly.Module`s, and `createWorkerdWasmPlugin` bundles them with content-hashed names. `@chronolog/peer-session/kernel` and `/mirror` have no `node:*` imports. `runEphemeralHostedSession()` runs RAM-only sessions for hosted gateways and zeroes every key when done.
+- **Edge runtimes (Cloudflare Workers):** QuickJS-NG and `sqlite-cas.wasm` accept pre-compiled `WebAssembly.Module`s, and `createWorkerdWasmPlugin` bundles them with content-hashed names. `@chronolog/peer-session/kernel` and `/mirror` have no `node:*` imports.
 
 ### Repository Packages
 

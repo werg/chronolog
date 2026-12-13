@@ -8,7 +8,6 @@ import { createApplicationSession } from './runtime.js'
 import { createWrapKeyPair, importWrapPrivateKey } from './wrap-keys.js'
 import { encodeSnapshotBundle, openSnapshotBundle, snapshotCoverage } from './snapshot-codec.js'
 import { replayBlindHostControl } from './kernel.js'
-import { runEphemeralHostedSession } from './hosted-runner.js'
 import type { ApplicationSession } from './session.js'
 
 const KV = `
@@ -251,33 +250,6 @@ describe('commitment-bound keys', () => {
     await sessA.wipeSecrets()
     expect(sessA.hasEpochKey(0)).toBe(false)
     expect(sessA.exportEpochKeys().size).toBe(0)
-  })
-})
-
-describe('hosted runner (B4)', () => {
-  it('does not report hydrated private CAS as pruned for a non-reader runner', async () => {
-    const { a, open, created } = await fixture(true)
-    const sessA = await open(new MemoryBytesStore(), a)
-    await set(sessA, 'k', 1, 1_000)
-    const outsider = await createSigningIdentity()
-    const plain = new TextEncoder().encode('private node')
-    const hash = await sessA.cas.put(plain, [], 'private')
-    const raw = (await sessA.cas.getRaw(hash, 'private'))!
-    const facts = await sessA.exportFacts()
-    const { delta } = await runEphemeralHostedSession({
-      genesisBytes: created.genesisBytes,
-      signer: outsider,
-      epochKeys: new Map(),
-      publicOps: facts.publicOps,
-      encryptedEnvelopes: facts.encryptedEnvelopes,
-      publicCasNodes: [],
-      sealedPrivateCas: [{ hash, sealed: raw }],
-      unsealPrivateCas: async (_h, sealed) => sealed,
-      sealPrivateCas: async (_h, bytes) => bytes,
-    }, async () => null)
-    expect(delta.prunedPrivateCasHashes).toEqual([])
-    expect(delta.newEnvelopes).toEqual([])
-    expect(delta.newPublicOps).toEqual([])
   })
 })
 

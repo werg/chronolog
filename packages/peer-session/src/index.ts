@@ -153,7 +153,6 @@ export { createWorkerReducerHost, WorkerReducerHost, type ReducerHost, type Redu
 export type { ApplicationPeerLink, ApplicationPeerConnectOptions, ApplicationPeerDiagnostics, ApplicationPeerLinkStats, ApplicationPeerLiveDiagnostics } from './network.js'
 export type { FramedPeerConnection, PeerLiveLane } from '@chronolog/records'
 export * from './live-view.js'
-export * from './projection.js'
 export * from './view-store.js'
 export * from './event-forwarder.js'
 export * from './checkpoint.js'
@@ -223,14 +222,6 @@ export {
   type GitIdentity,
   type GitCommitHashInput,
 } from '@chronolog/records'
-export {
-  collectCasRefsFromValue,
-  exportLogBlueprint,
-  validateLogBlueprint,
-  attachCasPinner,
-  type BlueprintSqlSchema,
-  type LogBlueprintV1,
-} from './utilities.js'
 export type {
   DryRunReducerUpgradeOptions,
   DryRunReducerUpgradeResult,
@@ -291,12 +282,9 @@ export { LogSignals, LogPresence, linkDigestOf, type LogSignalsHost, type LogSig
 export { signLogSignalFrame, verifyLogSignalFrame, signalRecipientDigest, LogSignalFrameError, LOG_SIGNAL_FRAME_DOMAIN, LOG_SIGNAL_MAX_FRAME_BYTES, LOG_SIGNAL_MAX_TTL_MS, type LogSignalFrame, type LogSignalBody } from './log-signal-frame.js'
 export { LogPeerMesh, overlayDistances, DEFAULT_MAX_GROUP_NEIGHBOURS, DEFAULT_MAX_LINKS, DEFAULT_DIAL_CONCURRENCY, type LogPeerMeshHost } from './log-peer-mesh.js'
 export { reconcilePeerSessions, PeerFactLink, PEER_FACT_PROTOCOL_VERSION, decodePeerFactMessage, encodePeerFactMessage, type PeerFactMessage, type PeerFactStats, type PeerFactLinkOptions } from './log-peer-facts.js'
-export * from './compute-executor.js'
 export * from './log-branch.js'
 export * from './log-sql-branch.js'
 export * from './log-recovery.js'
-export * from './wake-scheduler.js'
-export * from './vfs-git-bridge.js'
 export {
   createSessionEffects,
   isVerifiedEffectRelease,
