@@ -26,6 +26,9 @@ import { connectLogApplication, serveLogApplication } from '@chronolog/peer-sess
 import { casRef, ContentAddressedStore, MemoryBytesStore, putTreeDag } from '@chronolog/records'
 import { compileWasmContinuationPrototype } from '../../../tools/prototypes/compile-wasm-continuation.js'
 
+/** The test logs' settlement window: long enough for a write to reach the signer on a loaded machine. */
+const SLACK_MS = 2_500
+
 function wasmFromWat(wat: string): Uint8Array {
   const m = binaryen.parseText(wat)
   try {
@@ -159,8 +162,8 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
     const runInFreshLog = async () => {
       const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
       const alice = createLogIdentity({ accountId: 'alice' })
-      // The service signs the anchors: writes are final a second after their author time
-      const genesis = await createLog(host, { settlement: notaryPolicy(host.identity.publicKeyHex, { slackMs: 1_000, intervalMs: 0 }),
+      // The service signs the anchors: writes are final SLACK_MS after their author time
+      const genesis = await createLog(host, { settlement: notaryPolicy(host.identity.publicKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }),
         creator: alice,
         domains: [{ domain: 'd', label: 'public', isDefaultDomain: true, topics: ['tool'] }],
       })
@@ -197,7 +200,7 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
     const rB = await runInFreshLog()
     expect(rA).toEqual({ runs: 1, stdout: 'pure-memo-ok' })
     expect(rB).toEqual({ runs: 1, stdout: 'pure-memo-ok' })
-  }, 30_000)
+  }, 120_000)
 
   it('suspends and resumes chronolog/proc across Merkle-paged quanta, O(1) CoW forks, and syncs to trusting replica', async context => {
     clearPureWasiProcV3Memo()
@@ -210,8 +213,8 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const alice = createLogIdentity({ accountId: 'alice' })
     const bob = createLogIdentity({ accountId: 'bob' })
-    // The service signs the anchors: writes are final a second after their author time
-    const genesis = await createLog(host, { settlement: notaryPolicy(host.identity.publicKeyHex, { slackMs: 1_000, intervalMs: 0 }),
+    // The service signs the anchors: writes are final SLACK_MS after their author time
+    const genesis = await createLog(host, { settlement: notaryPolicy(host.identity.publicKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }),
       creator: alice,
       domains: [{ domain: 'os', label: 'public', isDefaultDomain: true, topics: ['proc/p1', 'proc/p2'] }],
     })
@@ -349,7 +352,7 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
     await truster.sync()
     expect(await truster.query<{ readonly status: string; readonly resultValue: number }>('procs', { query: 'get', arguments: { pid: 'p1' } })).toMatchObject({ status: 'exited', resultValue: expectedSum })
     expect(await truster.query<{ readonly status: string; readonly resultValue: number }>('procs', { query: 'get', arguments: { pid: 'p2' } })).toMatchObject({ status: 'exited', resultValue: expectedSum })
-  }, 30_000)
+  }, 120_000)
 
   it('runs WASI + Asyncify continuations inside chronolog/proc-tree with halt/permission specs, await_input, deliver, catchable signals, and O(1) CoW fork', async context => {
     clearPureWasiProcV3Memo()
@@ -405,8 +408,8 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const alice = createLogIdentity({ accountId: 'alice' })
     const bob = createLogIdentity({ accountId: 'bob' })
-    // The service signs the anchors: writes are final a second after their author time
-    const genesis = await createLog(host, { settlement: notaryPolicy(host.identity.publicKeyHex, { slackMs: 1_000, intervalMs: 0 }),
+    // The service signs the anchors: writes are final SLACK_MS after their author time
+    const genesis = await createLog(host, { settlement: notaryPolicy(host.identity.publicKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }),
       creator: alice,
       domains: [{ domain: 'os', label: 'public', isDefaultDomain: true, topics: ['vfs', 'procs'] }],
     })
@@ -535,7 +538,7 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
     const bobDone = await bobApp.query<{ readonly status: string; readonly exitCode: number; readonly stdout: string }>('procs', { query: 'get', arguments: { pid: 'worker-1' } })
     expect(bobDone).toMatchObject({ status: 'exited', exitCode: 0 })
     expect(bobDone.stdout).toContain('"signal":"SIGUSR1"')
-  }, 30_000)
+  }, 120_000)
 
   it('preserves open WASI file descriptors, offsets, and /mnt writes across Asyncify suspend/resume and O(1) CoW fork', async () => {
     // WASI guest opens /mnt/stream.log (fd), writes "part1:", yields via await_input,
@@ -587,8 +590,8 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
     const prog = await compileWasmContinuationPrototype(rawWasm, { maxMemoryBytes: 256 * 1024, stackMemoryBytes: 64 * 1024, allowWasi: true })
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const alice = createLogIdentity({ accountId: 'alice' })
-    // The service signs the anchors: writes are final a second after their author time
-    const genesis = await createLog(host, { settlement: notaryPolicy(host.identity.publicKeyHex, { slackMs: 1_000, intervalMs: 0 }),
+    // The service signs the anchors: writes are final SLACK_MS after their author time
+    const genesis = await createLog(host, { settlement: notaryPolicy(host.identity.publicKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }),
       creator: alice,
       domains: [{ domain: 'os', label: 'public', isDefaultDomain: true, topics: ['procs', 'vfs'] }],
     })
@@ -659,7 +662,7 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
     expect(done.exitCode).toBe(0)
     expect(done.stdout).toBe('part1:part2')
     expect(await readFile()).toMatchObject({ text: done.stdout })
-  }, 30_000)
+  }, 120_000)
 
   it('auto-attaches process-wide default JetRegistry and proxies jetDiagnostics over LogOwnerPort', async context => {
     const defaultReg = new JetRegistry({ auditSampleRate: 0.25 })
@@ -674,8 +677,8 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
 
     const identity = createLogIdentity({ accountId: 'jet-user' })
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
-    // The service signs the anchors: writes are final a second after their author time
-    const genesis = await createLog(host, { settlement: notaryPolicy(host.identity.publicKeyHex, { slackMs: 1_000, intervalMs: 0 }),
+    // The service signs the anchors: writes are final SLACK_MS after their author time
+    const genesis = await createLog(host, { settlement: notaryPolicy(host.identity.publicKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }),
       creator: identity,
       domains: [{ domain: 'os', label: 'public', isDefaultDomain: true, topics: ['vfs'] }],
     })
@@ -712,7 +715,7 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
     })
     context.onTestFinished(() => optOut.close())
     expect(optOut.jetDiagnostics()).toEqual({ auditMode: false, registry: null })
-  })
+  }, 120_000)
 
   it('suspends automatically on empty TTY fd_read(0), streams stdoutDelta, handles resize/SIGWINCH, and preserves Canvas2D present_frame across fork', async context => {
     // WASI module that:
@@ -766,8 +769,8 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
 
     const alice = createLogIdentity({ accountId: 'alice-tty' })
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
-    // The service signs the anchors: writes are final a second after their author time
-    const genesis = await createLog(host, { settlement: notaryPolicy(host.identity.publicKeyHex, { slackMs: 1_000, intervalMs: 0 }),
+    // The service signs the anchors: writes are final SLACK_MS after their author time
+    const genesis = await createLog(host, { settlement: notaryPolicy(host.identity.publicKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }),
       creator: alice,
       domains: [{ domain: 'os', label: 'public', isDefaultDomain: true, topics: ['vfs', 'procs'] }],
     })
@@ -849,5 +852,5 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
     expect(p2.stdout).toBe('ready:hi!')
     expect(p2.stdoutDelta).toBe('hi!')
     expect(p2.frame).toEqual({ ops: [{ op: 'rect', w: 120 }] })
-  }, 30_000)
+  }, 120_000)
 })

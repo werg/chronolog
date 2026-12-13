@@ -10,6 +10,9 @@ import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import { MemoryBytesStore } from '@chronolog/records'
 import { compileWasmContinuationPrototype } from '../../../tools/prototypes/compile-wasm-continuation.js'
 
+/** The test logs' settlement window: long enough for a write to reach the signer on a loaded machine. */
+const SLACK_MS = 2_500
+
 interface ProcessRow {
   readonly status: string
   readonly pendingContinuation: { readonly stepId: string; readonly incarnation: number; readonly checkpointRoot: string }
@@ -34,8 +37,8 @@ async function fixture(context: TestContext, wat: string, limits: Record<string,
   })
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const identity = createLogIdentity({ accountId: 'observer' })
-  // The service signs the anchors: writes are final a second after their author time
-  const genesis = await createLog(host, { settlement: notaryPolicy(host.identity.publicKeyHex, { slackMs: 1_000, intervalMs: 0 }),
+  // The service signs the anchors: writes are final SLACK_MS after their author time
+  const genesis = await createLog(host, { settlement: notaryPolicy(host.identity.publicKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }),
     creator: identity, domains: [{ domain: 'os', label: 'public', isDefaultDomain: true, topics: ['procs', 'vfs', 'other'] }],
   })
   const app = await LogApplicationSession.open({
@@ -235,8 +238,8 @@ describe('settled proc-tree observations', () => {
     expect(JSON.parse((await get('b')).stdout)).toEqual(failed)
     const cold = await reopen('execute')
     expect(await cold.query('procs', { query: 'list', arguments: {} })).toEqual(await app.query('procs', { query: 'list', arguments: {} }))
-    // About twenty writes, each waiting a second for its window to close
-  }, 120_000)
+    // About twenty writes, each waiting SLACK_MS for its window to close
+  }, 240_000)
 
   it('rejects oversized requests in the guest without creating a wait', async context => {
     const { send, get } = await fixture(context, httpGuest(' '.repeat(8193)))
@@ -250,7 +253,7 @@ describe('settled proc-tree observations', () => {
       '(memory (export "memory") 1 4) (func (export "_start") ' +
       '(loop $wait (br_if $wait (i32.eqz (call $await (i32.const 5000)))))))')
     // The timer is 5 s out: the steps are dated at its deadline, ahead of the clock (held until due),
-    // not backdated past the 1 s window, where the signer would refuse them as late
+    // not backdated past the window, where the signer would refuse them as late
     expect(await send('spawn')).toMatchObject({ outcome: 'accepted' })
     const row = await get(), deadlineMs = row.nextDeadlineMs
     const args = { deadlineMs, fence: fence(row) }

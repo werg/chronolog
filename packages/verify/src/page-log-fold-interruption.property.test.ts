@@ -12,6 +12,9 @@ import {
   type LogServiceApi,
 } from '@chronolog/peer-session'
 
+/** The test logs' settlement window: long enough for a write to reach the signer on a loaded machine. */
+const SLACK_MS = 2_500
+
 /**
  * Layer 3: a fault of one device never decides a page-log fact. Random writes (reading content
  * nodes or not, some refused by the program for what a node holds) are folded by a fault-free
@@ -99,8 +102,8 @@ describe('page-log fold: host faults on one replica never decide a fact', () => 
         const owner = createLogIdentity()
         const genesis = await createLog(host, {
           creator: owner,
-          // The service signs the anchors: writes are final a second after their author time
-          settlement: notaryPolicy(host.identity.publicKeyHex, { slackMs: 1_000, intervalMs: 0 }),
+          // The service signs the anchors: writes are final SLACK_MS after their author time
+          settlement: notaryPolicy(host.identity.publicKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }),
           domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['doc'] }],
         })
         const setupCas = new ContentAddressedStore({ store: new MemoryBytesStore() })

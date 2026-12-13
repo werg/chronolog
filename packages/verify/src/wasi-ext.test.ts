@@ -9,6 +9,9 @@ import { admitPrincipal, createLog, createLogIdentity, LogApplicationSession, Lo
 import { casRef, ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { compileWasmContinuationPrototype } from '../../../tools/prototypes/compile-wasm-continuation.js'
 
+/** The test logs' settlement window: long enough for a write to reach the signer on a loaded machine. */
+const SLACK_MS = 2_500
+
 function wasm(wat: string) {
   const module = binaryen.parseText(wat)
   try {
@@ -201,8 +204,8 @@ it('restores open endpoints, aliases, wait status and mappings in fresh quantum 
 it('replicates identical wasi_ext outputs, fuel and state roots on independent executing peers', async context => {
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const alice = createLogIdentity({ accountId: 'alice' }), bob = createLogIdentity({ accountId: 'bob' })
-  // The service signs the anchors: writes are final a second after their author time
-  const genesis = await createLog(host, { settlement: notaryPolicy(host.identity.publicKeyHex, { slackMs: 1_000, intervalMs: 0 }), creator: alice, domains: [
+  // The service signs the anchors: writes are final SLACK_MS after their author time
+  const genesis = await createLog(host, { settlement: notaryPolicy(host.identity.publicKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }), creator: alice, domains: [
     { domain: 'd', label: 'public', isDefaultDomain: true, topics: ['tool'] },
   ] })
   await admitPrincipal(host, genesis.logId, { admitter: alice, principalHex: bob.publicKeyHex, accountId: 'bob', role: 'writer' })

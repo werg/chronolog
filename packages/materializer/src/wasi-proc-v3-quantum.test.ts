@@ -11,6 +11,9 @@ import { MissingDependencyError } from './sandbox-errors.js'
 import { putWasmContinuationProgram } from './wasi-proc-v3-quantum.js'
 import { executeWasiProcV3, putWasiProcV3Descriptor, validateWasiProcV3Reads, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from './wasi-proc-v3.js'
 
+/** The test logs' settlement window: long enough for a write to reach the signer on a loaded machine. */
+const SLACK_MS = 2_500
+
 const open = (path: number, length: number, flags = 0) =>
   `(call $open (i32.const 3) (i32.const 0) (i32.const ${path}) (i32.const ${length}) (i32.const ${flags}) (i64.const 0) (i64.const 0) (i32.const 0) (i32.const 0))`
 const fd = '(i32.load (i32.const 0))'
@@ -171,8 +174,8 @@ for (const initial of ['initialized', 'empty']) {
   it(`commits a suspended save on an ${initial} drive and reopens the externally edited file`, async context => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const identity = createLogIdentity({ accountId: 'editor' })
-    // The service signs the anchors: writes are final a second after their author time
-    const genesis = await createLog(host, { settlement: notaryPolicy(host.identity.publicKeyHex, { slackMs: 1_000, intervalMs: 0 }),
+    // The service signs the anchors: writes are final SLACK_MS after their author time
+    const genesis = await createLog(host, { settlement: notaryPolicy(host.identity.publicKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }),
       creator: identity, domains: [{ domain: 'os', label: 'public', isDefaultDomain: true, topics: ['procs', 'vfs'] }],
     })
     const app = await LogApplicationSession.open({

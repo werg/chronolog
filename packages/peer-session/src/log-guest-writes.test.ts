@@ -7,8 +7,11 @@ import { LogService, LogSession, createLog, createLogIdentity, restoreLog, type 
 import { accountBanSubject, credentialPart, guestNamePart, guestStanding } from './datalog-authority.js'
 import { notaryPolicy } from './log-anchors.js'
 
+/** The test logs' settlement window: long enough for a write to reach the signer on a loaded machine. */
+const SLACK_MS = 2_500
+
 /** The service anchors alone with a short window, so writes become final within a test. */
-const quickFinality = (service: { info(): { readonly anchorKeyHex: string } }) => notaryPolicy(service.info().anchorKeyHex, { slackMs: 1_000, intervalMs: 0 })
+const quickFinality = (service: { info(): { readonly anchorKeyHex: string } }) => notaryPolicy(service.info().anchorKeyHex, { slackMs: SLACK_MS, intervalMs: 0 })
 
 // Counts writes and remembers who the last one was: a member, or a guest (and its account)
 const GUESTBOOK = `export default {

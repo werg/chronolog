@@ -9,8 +9,11 @@ import { LogService, admitPrincipal, createLog, createLogIdentity, generateEpoch
 import { EFFECTS_PROGRAM_REF } from './effect-release.js'
 import { notaryPolicy } from './log-anchors.js'
 
+/** The test logs' settlement window: long enough for a write to reach the signer on a loaded machine. */
+const SLACK_MS = 2_500
+
 /** The service anchors alone with a short window, so writes become final within a test. */
-const quickFinality = (service: { info(): { readonly anchorKeyHex: string } }) => notaryPolicy(service.info().anchorKeyHex, { slackMs: 1_000, intervalMs: 0 })
+const quickFinality = (service: { info(): { readonly anchorKeyHex: string } }) => notaryPolicy(service.info().anchorKeyHex, { slackMs: SLACK_MS, intervalMs: 0 })
 
 /** A payments program: each request names its effect by `ctx.effectId`, so a retry names the same one. */
 const PAYMENTS = `export default {

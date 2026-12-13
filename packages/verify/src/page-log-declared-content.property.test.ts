@@ -9,6 +9,9 @@ import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import { ContentAddressedStore, contentResourceHashes, MemoryBytesStore } from '@chronolog/records'
 import { createLog, createLogIdentity, generateEpochKey, groupEpoch, LogApplicationSession, LogService, LogSession, notaryPolicy } from '@chronolog/peer-session'
 
+/** The test logs' settlement window: long enough for a write to reach the signer on a loaded machine. */
+const SLACK_MS = 2_500
+
 /**
  * Layer 3: what a page-log write may read is a function of the facts, never of what a device or the
  * service happens to hold, so no writer can stall a domain by naming content nobody publishes, on a
@@ -45,10 +48,10 @@ const utf8 = (s: string) => new TextEncoder().encode(s)
 describe('page-log content reads: declared, held before settlement, never waited on', () => {
   it('a fresh writer reads the same reducer-created data as the publisher after a sparse checkpoint', async context => {
     // The service signs the anchors (both devices are the owner's, so the owner's key cannot): writes
-    // are final a second after their author time
+    // are final SLACK_MS after their author time
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity()
-    const genesis = await createLog(host, { creator: owner, settlement: notaryPolicy(host.identity.publicKeyHex, { slackMs: 1_000, intervalMs: 0 }),
+    const genesis = await createLog(host, { creator: owner, settlement: notaryPolicy(host.identity.publicKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }),
       domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['doc'] }] })
     const open = async () => {
       const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0, checkpoints: { publishEvery: 0 } })

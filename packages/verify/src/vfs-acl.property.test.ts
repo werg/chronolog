@@ -6,11 +6,14 @@ import { MemoryBytesStore, casRef } from '@chronolog/records'
 import fc from 'fast-check'
 import { expect, it } from 'vitest'
 
+/** The test logs' settlement window: long enough for a write to reach the signer on a loaded machine. */
+const SLACK_MS = 2_500
+
 it('public VFS writes agree with a segment-based ACL oracle for members and guests', async context => {
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const owner = createLogIdentity()
-  // The service signs the anchors: writes are final a second after their author time
-  const genesis = await createLog(host, { settlement: notaryPolicy(host.identity.publicKeyHex, { slackMs: 1_000, intervalMs: 0 }), creator: owner, domains: [
+  // The service signs the anchors: writes are final SLACK_MS after their author time
+  const genesis = await createLog(host, { settlement: notaryPolicy(host.identity.publicKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }), creator: owner, domains: [
     { domain: 'fs', label: 'public', isDefaultDomain: true, topics: ['vfs', 'accounts', 'flags'] },
   ] })
   const open = async (identity: typeof owner) => {

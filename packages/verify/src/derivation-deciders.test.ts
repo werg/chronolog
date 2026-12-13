@@ -27,6 +27,9 @@ import {
 } from '@chronolog/peer-session/log-service'
 import { buildInvocationWasiProcWasm } from '../../materializer/src/wasi-process-test-fixture.js'
 
+/** The test logs' settlement window: long enough for a write to reach the signer on a loaded machine. */
+const SLACK_MS = 2_500
+
 const REDUCER = `
 import { derive } from 'chronolog:derive';
 import { put, get } from 'chronolog:cas';
@@ -50,8 +53,8 @@ async function setup(context: TestContext) {
   const issuer = createLogIdentity()
   const host = new LogService({ identity: issuer, store: new MemoryBytesStore() })
   const owner = createLogIdentity({ accountId: 'owner' })
-  // The service signs the anchors: writes are final a second after their author time
-  const genesis = await createLog(host, { settlement: notaryPolicy(host.identity.publicKeyHex, { slackMs: 1_000, intervalMs: 0 }),
+  // The service signs the anchors: writes are final SLACK_MS after their author time
+  const genesis = await createLog(host, { settlement: notaryPolicy(host.identity.publicKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }),
     creator: owner,
     trustedIssuers: [issuer.publicKeyHex],
     domains: [

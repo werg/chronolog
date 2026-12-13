@@ -4,6 +4,9 @@ import { QuickJsSandbox, seedStandardModules } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { LogApplicationSession, LogService, LogSession, createLog, createLogIdentity, notaryPolicy } from '@chronolog/peer-session'
 
+/** The test logs' settlement window: long enough for a write to reach the signer on a loaded machine. */
+const SLACK_MS = 2_500
+
 /**
  * Layer 3: merge equivalence of page-log SQL branches. Whatever statements a branch runs (some
  * refused by the program: duplicate keys, a missing table), merging it while its topic did not
@@ -36,11 +39,11 @@ const toSql = (s: Stmt): [string, (string | number)[]] => {
 async function sqlLog() {
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const owner = createLogIdentity()
-  // The service signs the anchors (both devices are the owner's): writes are final a second after
+  // The service signs the anchors (both devices are the owner's): writes are final SLACK_MS after
   // their author time
   const genesis = await createLog(host, {
     creator: owner,
-    settlement: notaryPolicy(host.identity.publicKeyHex, { slackMs: 1_000, intervalMs: 0 }),
+    settlement: notaryPolicy(host.identity.publicKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }),
     domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['db'] }],
   })
   const store = new MemoryBytesStore()

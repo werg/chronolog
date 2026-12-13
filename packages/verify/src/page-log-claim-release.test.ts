@@ -6,6 +6,9 @@ import {
 import { createLog, createLogIdentity, LogService, LogSession, notaryPolicy } from '@chronolog/peer-session'
 import { ContentAddressedStore, MemoryBytesStore, casRef, putPackageDag } from '@chronolog/records'
 
+/** The settlement window; the test moves the service's clock past it by hand. */
+const SLACK_MS = 1_000
+
 // The first writer answer disagrees with independent execution. The verifier
 // stops on the second answer, after the table has already corrected the first.
 it.each(['read', 'checkpoint'])('rebuilds the settled prefix after interrupted claim verification before releasing a %s', async gate => {
@@ -36,7 +39,7 @@ it.each(['read', 'checkpoint'])('rebuilds the settled prefix after interrupted c
     const now = () => ms
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now, autoAnchor: false })
     const identity = createLogIdentity({ accountId: 'writer' })
-    const { logId, domains } = await createLog(host, { creator: identity, settlement: notaryPolicy(host.identity.publicKeyHex, { slackMs: 1_000, intervalMs: 0 }), domains: [
+    const { logId, domains } = await createLog(host, { creator: identity, settlement: notaryPolicy(host.identity.publicKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }), domains: [
       { domain: 'd', label: 'public', isDefaultDomain: true, topics: ['calc'] },
     ] })
     const run = writer.invoke.bind(writer)

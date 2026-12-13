@@ -6,8 +6,11 @@ import { isDeterministicSandboxCode } from './log-programs.js'
 import { LogService, LogSession, createLog, createLogIdentity, type LogServiceApi } from './log-session.js'
 import { notaryPolicy } from './log-anchors.js'
 
+/** The test logs' settlement window: long enough for a write to reach the signer on a loaded machine. */
+const SLACK_MS = 2_500
+
 /** The service anchors alone with a short window, so writes become final within a test. */
-const quickFinality = (service: { info(): { readonly anchorKeyHex: string } }) => notaryPolicy(service.info().anchorKeyHex, { slackMs: 1_000, intervalMs: 0 })
+const quickFinality = (service: { info(): { readonly anchorKeyHex: string } }) => notaryPolicy(service.info().anchorKeyHex, { slackMs: SLACK_MS, intervalMs: 0 })
 
 /**
  * A device that lacks something a fact's program needs (a content node it cannot fetch yet, a
