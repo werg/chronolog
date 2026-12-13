@@ -2,10 +2,11 @@
 
 Chronolog signs every fact, every peer frame and every anchor statement with ML-DSA-65
 ([post-quantum cryptography](POST_QUANTUM_CRYPTOGRAPHY.md)). A signature is 3,309 bytes and a
-public key 1,952 bytes, and the signing code is pure JavaScript (`@noble/post-quantum`). This
-page measures what that costs and where the signatures are made, and proposes changes that keep
-post-quantum authenticity while making pages of tens of members cheap. It is a design (phase 1 of
-track P); nothing here is implemented yet except the measurement code.
+public key 1,952 bytes. This page measures what that costs and where the signatures are made, and
+proposes changes that keep post-quantum authenticity while making pages of tens of members cheap.
+Phase 1 of track P measured and designed; phase 2 implemented items 1 and 2 (see
+[Implementation status](#implementation-status)). The measurements below are phase 1's, made
+with the pure-JavaScript `@noble/post-quantum` that Chronolog used then.
 
 Rules the design keeps:
 
@@ -58,7 +59,7 @@ Findings:
 - **noble is the bottleneck, not ML-DSA.** OpenSSL and BoringSSL verify 10–30× faster and sign
   10–40× faster than the noble code Chronolog runs. The RustCrypto `ml-dsa` crate (0.1.2, the
   version `proofs/sequence/core` already pins) compiled to a 110 KB `wasm32` module
-  (`rust/mldsa-wasm-bench`) verifies in 0.5–0.8 ms and signs in 1.5–5 ms (best rounds) in every
+  (`rust/mldsa-wasm`) verifies in 0.5–0.8 ms and signs in 1.5–5 ms (best rounds) in every
   engine, synchronously: 5–10× noble's verification and 8–15× its signing. It interoperates with
   noble in both directions (`bench/mldsa.bench.ts` checks it), and on 600 altered signatures (bit
   flips, hint bytes and counters, z coefficients past the norm bound) it accepted and refused
@@ -156,13 +157,20 @@ What the census shows:
   tail since the last checkpoint (default 256 facts per domain) plus the authority domain, so each
   page load re-verifies up to a few hundred signatures: about 2 s with noble, 0.3 s with WASM,
   nothing if trusted.
-- **Two members take 40–60 s to link** in this harness on both main and `mailbox-rendezvous`
-  (six link in 2 s). That is a rendezvous timing problem, not signing; it is reported to track R.
+- **Two members took 40–60 s to link** in this harness: a harness artifact (track R's diagnosis).
+  The mesh loads `log-rtc.js` with a dynamic import that resolves in real time while the fake
+  clock runs on; the census now imports it up front, and two members link in 1.25 s.
 
 ### Thirty members
 
-The 30-member census reproduces track R's failure on its newest tree: 44 of the 105 wanted links
-never formed within 300 simulated seconds. What the census adds:
+**Correction (phase 2).** The 44 "missing" links below were a census artifact found by track R: the
+census keyed member pairs in numeric order (`2|10`) where the in-memory network keys them in string
+order (`10|2`), so about 35 pairs of a one-digit and a two-digit member looked missing. With pairs
+keyed as the network keys them, 30 members form in about 3 s simulated; the re-measured costs are in
+[Implementation status](#implementation-status). The phase 1 analysis is kept as measured:
+
+The 30-member census reproduced what looked like track R's failure: 44 of the 105 wanted links
+"never formed" within 300 simulated seconds. What the census added:
 
 - **The presence storm dominates.** 1,781 presence frames were signed while the mesh formed (59
   per member: 30 periodic refreshes over the 300 s, the rest republished on link and join
@@ -187,10 +195,112 @@ never formed within 300 simulated seconds. What the census adds:
   | OpenSSL, no `cursor` group joined (no group neighbourhoods) | 33 | 281 s |
 
   **Faster signing halves the bench's wall time but does not form the mesh.** The 30-member
-  failure in the simulation is in the mesh protocol (presence churn, dialing and its back-off, or
-  asymmetric neighbourhood views), not in signature cost; it is reported to track R. Signature cost
+  failure in the simulation was not signature cost; track R traced it to the harness and to
+  presence flooding, which it has since cut (1bcd451a). Signature cost
   does matter on real devices (the ~10 s per device above, all in real time), and the presence storm
   multiplies it, so items 1 and 2 below are still the first to do.
+
+## Implementation status
+
+Phase 2 implemented items 1 and 2 on `pqc-scale`. Items 3–6 change the security model (link frames
+stop being transferable, facts gain batch signatures) and wait for the owner's decision; they are
+designed below and ready to start, nothing of them is implemented.
+
+### Item 1: one wasm ML-DSA-65 implementation (done)
+
+- `rust/mldsa-wasm`: RustCrypto `ml-dsa` 0.1.2 behind a synchronous, zero-import ABI (streamed
+  message, external µ, bounded caches of expanded signing keys and of verifying keys with their
+  matrix Â, signing keys zeroized when dropped). `tools/build-mldsa-wasm.mjs` builds it with the
+  pinned toolchain (byte-identical on rebuild), records source and artifact hashes in
+  `packages/protocol/wasm/mldsa65.manifest.json` and embeds the bytes in `mldsa65-wasm.ts`;
+  `mldsa65-artifact.test.ts` runs its `--check`.
+- `packages/protocol/src/mldsa65.ts` loads it on first use. workerd compiles no wasm at run time:
+  a Worker imports `@chronolog/protocol/mldsa65.wasm` statically and calls `installMLDSA65Module`
+  (as `test/post-quantum-platforms/worker.ts` does; `pnpm test:pq-platforms` passes in Node,
+  Chromium and workerd). Tendriller's Worker bundles need the same two lines.
+- Every signature goes through it: `primitives.ts` (sign, keygen, verify and the memo),
+  `verifyMLDSA65Representative` (external µ), and with them the kernel codec, the reducers'
+  `chronolog:crypto` and the service. `mldsa65-verify.ts` and every use of noble's ML-DSA are
+  deleted; `@noble/post-quantum` remains for ML-KEM-768 and as the test reference.
+- `mldsa65-noble.test.ts` is the permanent differential against noble: equal public keys, byte-equal
+  signatures for equal randomness, 600 altered signatures, every hint-byte class, other keys,
+  messages and contexts, malformed input, external µ and messages past one chunk, from a seeded
+  generator. The OpenSSL differential (`mldsa65-differential.test.ts`) passes unchanged.
+- Mutations: `tools/mutations/signatures.json`, 5/5 killed.
+
+Node 24 (`bench/results/mldsa-node24-production-wasm.json`, load ≈ 18 on 16 threads, medians):
+sign 7.4 ms (noble 16.8 ms in the same run), verify 0.70 ms with the key held, 1.39 ms with the key
+expanded per call (noble 4.4 ms), public key from a seed 1.7 ms, memo hit 30 µs.
+
+### Item 2: verification economy (done, except presence flooding)
+
+- **Duplicates before signatures.** `LogSignals` decodes a frame and drops its own echo, a replay,
+  an expired frame and one for another device before checking its signature, and remembers a frame
+  as seen only after the signature holds (a forged copy cannot shadow the genuine frame).
+  `ingestPeerFacts`, entries from the service and `ingestPeerEnvelopes` skip the check for a fact
+  already held (its id hashes the fact with its signature); `AnchorBook.add` answers `known` for a
+  byte-identical copy and verifies before anything changes; double checks on one path
+  (`ingestPeerAnchors`, `decryptFactFromGroup` and its callers) are gone.
+- **The own store is not verified again.** The store holds only what the device verified before
+  writing it. On `LogSession.open` and `syncFromStore` the integrity check is structural: entries
+  are well formed and their bodies hash to their ids, a fact record's `computeFactId` equals its
+  key (a torn or misfiled record is dropped and comes back from the service or a peer), and anchor
+  statements are well formed. The authority view folds the facts it took as verified without
+  re-checking them on every refold. Threat model: whoever can write the store can already replace
+  its keys, cursors and facts, so a signature check there protects nothing this check does not.
+- **Presence flooding** (coalesced link-change republishing, skipping neighbours a frame already
+  reached, not forwarding older presence) is track R's (1bcd451a), not this branch's.
+- **Memo by object id** (2.3) was not needed: the seen set, the held facts and the anchor books
+  are the id checks; the digest memo stays for reducers and cross-path repeats.
+- Mutations: 7 new in `tools/mutations/peers.json` (forged frame remembered, replay checked, copy
+  with other signature bytes known, chain created before the check, peer statements trusted as
+  stored, stored fact not bound to its key, store signatures checked again); peers 14/14 and
+  finality 7/7 killed.
+
+### Census after items 1 and 2
+
+Track R's head 1bcd451a (presence floods less), with the census fixed as above; process-wide
+signs / verifies / checks, then ML-DSA ms of wall ms (`bench/results/signature-census-1bcd451a-*.jsonl`,
+load ≈ 20, so the ms are noisy; the counts are exact):
+
+| Phase, 30 members | Phase 1 (noble, 85353064) | Item 1 | Items 1 and 2 |
+| --- | --- | --- | --- |
+| Open + mesh forms | 3,067 / 3,066 / 268,521, 157,657 of 608,581 (not formed) | 1,803 / 1,802 / 60,598, 12,617 of 117,007 (formed in 3.0 s) | 1,805 / 1,804 / 23,666, 10,123 of 78,858 (formed in 3.25 s) |
+| Idle minute | 180 / 180 / 32,580, 5,919 of 26,470 | 193 / 193 / 29,550, 1,425 of 27,203 | 212 / 212 / 5,698, 1,720 of 23,773 |
+| One write | 2 / 2 / 644 | 2 / 2 / 645 | 2 / 2 / 61 |
+| One group signal | 3 / 3 / 543 | 5 / 5 / 757 | 1 / 1 / 29 |
+| One member rejoins | 1,084 / 1,084 / 174,758 | 172 / 172 / 5,994 | 172 / 172 / 1,767 |
+| Cold load of 40 facts | 3 / 113 / 371 | 3 / 109 / 363 | 3 / 109 / 173 |
+| Reopen from the store | 2 / 113 / 184 | 2 / 109 / 176 | **2 / 2 / 2** (no verification; the 2 are its own requests) |
+
+At 6 members (same trees): open 1,109 → 655 checks, idle minute 315 → 199, one write 98 → 13,
+reopen 61 verifications → 0; at 2 members the two link in 1.25 s simulated. Signs do not change:
+item 2 removes checks, not signatures. The idle checks are now one per device per frame (192
+presence frames × 29 receivers ≈ 5,600).
+
+Per real device at 30 members after both items: about 60 signed frames (~0.4 s) and about 620
+verifications (~0.5 s) while the mesh forms, and about 7 signatures plus 190 verifications a minute
+when idle (≈ 0.3 % of a core). Target 2 is met. Target 1 is not: 0.9 s against 0.4 s after item 1
+(over half of it verification of distinct presence frames, which only fewer frames or item 4
+reduce), and target 4's "a reopen verifies nothing it stored" holds.
+
+### Ready to start: items 3–6
+
+Nothing here is started. What phase 2 settled for them:
+
+- **Item 3 (link session keys).** The session hello is one more `signMLDSA65Sync` call; ML-KEM
+  stays on noble (≈ 1.5–2 ms per operation) unless the wasm module gains ML-KEM from the same
+  RustCrypto family, which would make the four KEM operations per link ≈ 0.5 ms. Code paths:
+  `log-rtc.ts`, `log-signal-frame.ts` (a MAC'd frame variant beside `decodeLogSignalFrame`),
+  `log-service-runtime.ts` (`relaySignalFrame`), `secure-channel.ts`. Coordinate with track R,
+  which owns presence and the mesh's frame routing.
+- **Item 4 (MAC vectors, presence hash chain).** Builds on item 3's pair keys; presence routing is
+  track R's code, so it is a joint change.
+- **Item 5 (keys by reference).** Independent of the implementation; it touches every signed
+  object's encoding, so it lands with items 3 and 6.
+- **Item 6 (batch signatures).** The wasm ABI already streams messages of any length and exposes
+  external-µ verification, so a batch root is one signature over a Merkle root; the sequence-proof
+  guests and the zk tracks are the coordination cost.
 
 ## Design
 
@@ -503,9 +613,9 @@ Targets (on this laptop; a mid-range laptop gets 1.5–2× the time):
 ## Reproducing
 
 ```
-nice -n 5 pnpm tsx bench/mldsa.bench.ts [--wasm <dir>] [--json out.json]   # Node 24 for node:crypto rows
-nice -n 5 node bench/mldsa-browser.mjs --wasm <dir> --chrome-channel chrome
-(cd rust/mldsa-wasm-bench && cargo build --release --target wasm32-unknown-unknown)
+nice -n 5 pnpm tsx bench/mldsa.bench.ts [--json out.json]   # Node 24 for node:crypto rows
+nice -n 5 node bench/mldsa-browser.mjs --chrome-channel chrome
+node tools/build-mldsa-wasm.mjs [--check]                     # rebuild (or check) the pinned module
 pnpm tsx bench/pqc-bytes.bench.ts
 CHRONOLOG_CENSUS_SIZES=2,6,30 pnpm vitest run packages/peer-session/src/log-signature-census.test.ts
 ```
