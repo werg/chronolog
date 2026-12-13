@@ -38,5 +38,21 @@
     "replace": "if (!this.#host.isReader(peer)) { continue }",
     "suite": "packages/peer-session/src/log-peer-mesh.test.ts",
     "test": "drops the link to a member removed from the log at once"
+  },
+  {
+    "id": "peers-relay-frame-unauthorized",
+    "source": "packages/peer-session/src/log-service-runtime.ts",
+    "find": "      if (!this.#canUseSignals(log, f.author, 'signal')) throw new Error('SIGNAL_UNAUTHORIZED')\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-service.test.ts",
+    "test": "relays a signed signal frame on the frame's own signature, and refuses a forged, misaddressed, replayed or outsider's frame"
+  },
+  {
+    "id": "peers-relay-frame-misaddressed",
+    "source": "packages/peer-session/src/log-service-runtime.ts",
+    "find": "if (f.to !== null && (to === null || f.to !== signalRecipientDigest(to))) throw new Error('SIGNAL_RECIPIENT_INVALID')",
+    "replace": "if (f.to !== null && to === null) throw new Error('SIGNAL_RECIPIENT_INVALID')",
+    "suite": "packages/peer-session/src/log-service.test.ts",
+    "test": "relays a signed signal frame on the frame's own signature, and refuses a forged, misaddressed, replayed or outsider's frame"
   }
 ]

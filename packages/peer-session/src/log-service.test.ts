@@ -2,6 +2,7 @@ import { computeCasHash, DEFAULT_CAS_MAX_CHUNK_BYTES, encodeCasNode, MemoryBytes
 import { decodeKernelCbor, signFact, type DomainProgram } from '@chronolog/kernel'
 import { describe, expect, it, vi } from 'vitest'
 import { LogApplicationSession } from './log-application.js'
+import { signalRecipientDigest, signLogSignalFrame } from './log-signal-frame.js'
 import { encodeRecord, LogStoreKeys } from './log-session-storage.js'
 import {
   LogSession,
@@ -575,6 +576,40 @@ describe('hosted log service', () => {
     await expect(host.pollSignals(poll())).resolves.toMatchObject({ cursor: 2, signals })
     await expect(host.service.authorizeSignalWatch(poll())).resolves.toMatchObject({ signerHex: guest.publicKeyHex, cursor: 2, signals })
     expect(await host.service.canReadLog(logId, guest.publicKeyHex)).toBe(true)
+  })
+
+  it('relays a signed signal frame on the frame\'s own signature, and refuses a forged, misaddressed, replayed or outsider\'s frame', async () => {
+    const host = openLogServiceHost({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const owner = createLogIdentity()
+    const member = createLogIdentity()
+    const outsider = createLogIdentity()
+    const { logId } = await createLog(host, { creator: owner, initialAuthority: [{ relation: 'admit', principalHex: member.publicKeyHex, role: 'reader' }] })
+    let seq = 0
+    const frame = (signer: LogPrincipalIdentity, to: string | null, signedLogId = logId) => {
+      const issuedAtMs = Date.now()
+      return signLogSignalFrame(signer.signingSeed, {
+        logId: signedLogId, author: signer.publicKeyHex, session: 'ab'.repeat(16), seq: ++seq, issuedAtMs, expiresAtMs: issuedAtMs + 30_000,
+        topic: 'chat', to: to === null ? null : signalRecipientDigest(to), body: { kind: 'clear', text: '"hi"' },
+      }).bytes
+    }
+    const poll = () => signHostRequest({ action: 'signal_poll', logId, signer: member, issuedAtMs: Date.now(), body: {} })
+    // Addressed to the member: relayed to it, as the frame itself
+    const addressed = frame(owner, member.publicKeyHex)
+    await expect(host.relaySignalFrame(logId, addressed, member.publicKeyHex)).resolves.toMatchObject({ seq: 1 })
+    await expect(host.pollSignals(poll())).resolves.toMatchObject({ signals: [{ from: owner.publicKeyHex, to: member.publicKeyHex, topic: 'chat', payload: { f: addressed } }] })
+    // The same frame again is a replay
+    await expect(host.relaySignalFrame(logId, addressed, member.publicKeyHex)).rejects.toThrow('SIGNAL_REQUEST_REPLAYED')
+    // Handed to another recipient than the one it names
+    await expect(host.relaySignalFrame(logId, frame(owner, member.publicKeyHex), owner.publicKeyHex)).rejects.toThrow('SIGNAL_RECIPIENT_INVALID')
+    await expect(host.relaySignalFrame(logId, frame(owner, member.publicKeyHex), null)).rejects.toThrow('SIGNAL_RECIPIENT_INVALID')
+    // A group frame may go to any one member
+    await expect(host.relaySignalFrame(logId, frame(owner, null), member.publicKeyHex)).resolves.toMatchObject({ seq: 2 })
+    // A forged signature, a frame of another log, and an outsider's frame
+    const forged = frame(owner, null)
+    forged[forged.length - 10]! ^= 1
+    await expect(host.relaySignalFrame(logId, forged, null)).rejects.toThrow('SIGNAL_REQUEST_INVALID')
+    await expect(host.relaySignalFrame(logId, frame(owner, null, 'f'.repeat(64)), null)).rejects.toThrow('SIGNAL_REQUEST_INVALID')
+    await expect(host.relaySignalFrame(logId, frame(outsider, null), null)).rejects.toThrow('SIGNAL_UNAUTHORIZED')
   })
 
   it.each([

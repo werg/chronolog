@@ -23,6 +23,10 @@ import { LOG_RTC_SIGNAL_TOPIC } from './log-signals.js'
 
 export { LOG_RTC_SIGNAL_TOPIC }
 const HELLO_INTERVAL_MS = 1_000
+/** Unanswered hellos back off to this interval: every attempt of every device sends them, signed. */
+const HELLO_MAX_INTERVAL_MS = 4_000
+/** Least time between two hellos sent in answer to the peer's. */
+const HELLO_REPLY_GAP_MS = 250
 const NONCE = /^[0-9a-f]{32}$/u
 
 type RtcBody = { readonly kind: 'hello' } | { readonly kind: 'rtc'; readonly message: PeerSignalingMessage }
@@ -116,13 +120,25 @@ export function logPeerSignaling(app: LogApplicationSession, peer: string, signa
     lastHeardAt = Math.max(lastHeardAt, sentAtMs)
     peerNonce = w.nonce
     if (w.peerNonce === nonce) fixed = true
+    // The peer still says hello, so it has not heard this attempt name its nonce: say it once more
+    // (an attempt fixed on the peer sends no hellos of its own; see below)
+    if (w.body.kind === 'hello' && fixed && !heardBack) replyHello()
     if (w.body.kind === 'rtc' && fixed) {
       heardBack = true
       inbox.push(w.body.message)
       notify()
     }
   }
-  // Listen first, then say hello until the peer answers this attempt
+  let lastReplyAt = -Infinity
+  const replyHello = (): void => {
+    const now = Date.now()
+    if (now - lastReplyAt < HELLO_REPLY_GAP_MS || done.aborted) return
+    lastReplyAt = now
+    void send({ kind: 'hello' }).catch(() => undefined)
+  }
+  // Listen first, then say hello until the peer names this attempt's nonce, more slowly while it
+  // stays silent. After that this side only answers the peer's hellos: signed hellos from every
+  // attempt of every member otherwise swamp the relay and the members once a mesh has a few peers
   void (async () => {
     try {
       for await (const s of app.signals.subscribe({ topics: [LOG_RTC_SIGNAL_TOPIC], signal: done })) {
@@ -133,12 +149,14 @@ export function logPeerSignaling(app: LogApplicationSession, peer: string, signa
     notify()
   })()
   void (async () => {
-    while (!done.aborted && !heardBack) {
+    let interval = HELLO_INTERVAL_MS
+    while (!done.aborted && !heardBack && !fixed) {
       await send({ kind: 'hello' }).catch(() => undefined)
       await new Promise<void>(resolve => {
-        const t = setTimeout(resolve, HELLO_INTERVAL_MS)
+        const t = setTimeout(resolve, interval)
         done.addEventListener('abort', () => { clearTimeout(t); resolve() }, { once: true })
       })
+      interval = Math.min(interval * 2, HELLO_MAX_INTERVAL_MS)
     }
   })()
   let ready: Promise<void> | null = null

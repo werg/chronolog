@@ -1233,6 +1233,12 @@ export class LogSession {
   }
 
   /** Fetch and open this device's lockbox for each key group's current epoch it lacks; returns how many opened. */
+  /** Relay a signed signal frame through the log service (the frame authenticates it: no request signature). */
+  async relaySignalFrame(frame: Uint8Array, to: string | null = null): Promise<{ readonly ring: string; readonly seq: number }> {
+    if (!this.host) throw new Error('SESSION_NO_HOST')
+    return this.#withHostClock(() => this.host!.relaySignalFrame(this.logId, frame, to))
+  }
+
   /** Relay a live signal through the log service to the log's other readers (or one, `to`). */
   async sendSignal(topic: string, payload: unknown, options: { readonly to?: string | null } = {}): Promise<{ readonly ring: string; readonly seq: number }> {
     if (!this.host) throw new Error('SESSION_NO_HOST')

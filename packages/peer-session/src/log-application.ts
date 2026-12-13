@@ -3025,7 +3025,7 @@ export class LogApplicationSession {
       isReader: device => app.isReader(device),
       seal: (topic, text) => app.#sealSignal(topic, text),
       open: (topic, body) => app.#openSignal(topic, body),
-      relay: async (topic, frame, to) => { await app.session.sendSignal(topic, { f: frame }, { to }) },
+      relay: async (_topic, frame, to) => { await app.session.relaySignalFrame(frame, to) },
       wakeRelay: () => app.#startSignalLoop(),
     }, this.#openOptions.presence?.ttlMs !== undefined ? { presenceTtlMs: this.#openOptions.presence.ttlMs } : {})
     return this.#signalEngine

@@ -45,7 +45,7 @@ function gatedHost(service: LogService, watchers: ReturnType<typeof pushHub>, ga
       gate.refused += 1
       return Promise.reject(new Error('PULL_PAUSED'))
     }
-    if (m === 'sendSignal' && gate.muted === true) return Promise.reject(new Error('OFFLINE'))
+    if ((m === 'sendSignal' || m === 'relaySignalFrame') && gate.muted === true) return Promise.reject(new Error('OFFLINE'))
     return (service[m] as (...a: unknown[]) => unknown)(...args)
   }]))
   const relayed = (signals: readonly RelayedSignal[]) => gate.relay === undefined ? signals : gate.relay(signals)
@@ -145,13 +145,16 @@ export async function meshPage(n: number, options: { readonly writers?: number; 
     cleanups.push(async () => { await served.close(); channel.port1.close(); channel.port2.close() })
     return { endpoint: channel.port1 }
   }
+  // Dials retry and time out as a deployed page's do (on the order of seconds): every member runs in
+  // this one process, so a rendezvous signal can take seconds under load, and retrying within
+  // milliseconds restarts the peer's attempt (LOG_RTC_PEER_RESTARTED) before any can finish
   const page: Page = {
     service, identities, apps, gates, stores, network, secretKey, iceCalls,
     async open(i, peers = options.mesh !== false) {
       const app = await LogApplicationSession.open({
         genesis, identity: identities[i]!, host: gatedHost(service, watchers, gates[i]!), store: stores[i]!, syncIntervalMs: 0,
         ...(options.presenceTtlMs !== undefined ? { presence: { ttlMs: options.presenceTtlMs } } : {}),
-        ...(peers ? { peers: { ...connector(i), ice: iceFor(i), retry: { baseMs: 50, maxMs: 400 }, lingerMs: options.lingerMs ?? 500, timeoutMs: 10_000 } } : {}),
+        ...(peers ? { peers: { ...connector(i), ice: iceFor(i), retry: { baseMs: 1_000, maxMs: 8_000 }, lingerMs: options.lingerMs ?? 500, timeoutMs: 30_000 } } : {}),
       })
       if (i <= writers) app.session.setGroupKey(SECRET, 1, secretKey)
       await app.sync()
