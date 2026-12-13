@@ -23,6 +23,8 @@ import type {
   LogOperationInspection,
   LogReadView,
   LogRevision,
+  LogPeerInfo,
+  LogPresenceEntry,
   LogSignal,
   LogSignalSendOptions,
   LogOperation,
@@ -92,6 +94,8 @@ type OwnerMessage =
     }
   | { readonly protocol: typeof LOG_OWNER_PROTOCOL; readonly event: 'extension'; readonly message: unknown }
   | { readonly protocol: typeof LOG_OWNER_PROTOCOL; readonly event: 'signal'; readonly subscription: number; readonly signal: LogSignal }
+  | { readonly protocol: typeof LOG_OWNER_PROTOCOL; readonly event: 'presence'; readonly entries: readonly LogPresenceEntry[] }
+  | { readonly protocol: typeof LOG_OWNER_PROTOCOL; readonly event: 'peers'; readonly enabled: boolean; readonly peers: readonly LogPeerInfo[] }
 
 /**
  * Methods an application adds to its owner (called as `extensions.call(name, args)`), with the
@@ -110,6 +114,7 @@ const READ_METHODS = new Set([
   'snapshot', 'query', 'readView.open', 'readView.query', 'readView.readEvents', 'readView.release', 'members', 'invites',
   'operation.get', 'operation.inspect', 'operation.materialized', 'operation.finalized',
   'content.get', 'content.has', 'content.isPinned', 'sync', 'signals.send', 'signals.subscribe', 'signals.unsubscribe',
+  'signals.join', 'signals.leave', 'presence.set', 'presence.list', 'peers.list',
   'releases', 'routes', 'history', 'exportHistory', 'simulate',
   'sqlBranch.open', 'sqlBranch.exec', 'sqlBranch.query', 'sqlBranch.diff', 'sqlBranch.toProposal', 'sqlBranch.close',
   'branch.open', 'branch.submit', 'branch.query', 'branch.topicState', 'branch.simulate', 'branch.rebase', 'branch.close',
@@ -161,6 +166,8 @@ export function serveLogApplication(
   }
   const wire = (op: { readonly id: string; readonly operationId: string } | null): WireOperation | null => (op === null ? null : { id: op.id, operationId: op.operationId })
   const subscriptions = new Map<number, AbortController>()
+  /** Topics this attachment joined (released when it detaches). */
+  const joins = new Map<string, number>()
   const openViews = new Map<number, LogReadView>()
   let nextViewId = 1
   const branches = new Map<number, LogSqlBranch<LogOperation>>()
@@ -362,6 +369,22 @@ export function serveLogApplication(
       subscriptions.get(subscription)?.abort()
       return true
     },
+    'signals.join': (topic: string) => {
+      session.signals.join(topic)
+      joins.set(topic, (joins.get(topic) ?? 0) + 1)
+      return true
+    },
+    'signals.leave': (topic: string) => {
+      const count = joins.get(topic) ?? 0
+      if (count === 0) return false
+      session.signals.leave(topic)
+      if (count === 1) joins.delete(topic)
+      else joins.set(topic, count - 1)
+      return true
+    },
+    'presence.set': (state: unknown) => session.presence.set(state),
+    'presence.list': () => session.presence.list(),
+    'peers.list': () => ({ enabled: session.peers.enabled, peers: session.peers.list() }),
   }
   const onMessage = (event: MessageEvent) => {
     const req = event.data as Request | null
@@ -389,11 +412,17 @@ export function serveLogApplication(
     post({ protocol: LOG_OWNER_PROTOCOL, event: 'change', change, topics: topicsOf(session, change.changedTopics), lastOps: lastOpsOf(session, change.changedTopics), grants: grantsOf(session) }))
   const stopStatus = session.onStatus(status => post({ protocol: LOG_OWNER_PROTOCOL, event: 'status', status, grants: grantsOf(session) }))
   const stopExtension = extensions?.subscribe?.(message => post({ protocol: LOG_OWNER_PROTOCOL, event: 'extension', message }))
+  const stopPresence = session.presence.onChange(entries => post({ protocol: LOG_OWNER_PROTOCOL, event: 'presence', entries }))
+  const stopPeers = session.peers.onChange(peers => post({ protocol: LOG_OWNER_PROTOCOL, event: 'peers', enabled: session.peers.enabled, peers }))
   return () => {
     port.removeEventListener('message', onMessage)
     stopChange()
     stopStatus()
     stopExtension?.()
+    stopPresence()
+    stopPeers()
+    for (const [topic, count] of joins) for (let i = 0; i < count; i++) session.signals.leave(topic)
+    joins.clear()
     for (const stop of subscriptions.values()) stop.abort()
     subscriptions.clear()
     for (const view of openViews.values()) view.release()
@@ -498,9 +527,26 @@ export interface RemoteLogApplication {
   /** Live signals through the owner's session (see `LogApplicationSession.signals`). */
   readonly signals: {
     readonly available: boolean
-    readonly delivery: 'relay'
+    /** `peers` when the owner's session runs the peer mesh. */
+    readonly delivery: 'relay' | 'peers'
     send(topic: string, payload: unknown, options?: LogSignalSendOptions): Promise<{ readonly seq: number }>
     subscribe(options?: { readonly topics?: readonly string[]; readonly signal?: AbortSignal; readonly mode?: string }): AsyncIterable<LogSignal>
+    /** Join a topic's group through the owner's session; returns the leave. */
+    join(topic: string): Promise<() => void>
+  }
+  /** The owner's presence (`LogApplicationSession.presence`), kept current here. */
+  readonly presence: {
+    set(state: unknown): Promise<void>
+    list(): readonly LogPresenceEntry[]
+    online(): readonly LogPresenceEntry[]
+    get(device: string): LogPresenceEntry | undefined
+    onChange(listener: (entries: readonly LogPresenceEntry[]) => void): () => void
+  }
+  /** The owner's peer links (`LogApplicationSession.peers`), kept current here. */
+  readonly peers: {
+    readonly enabled: boolean
+    list(): readonly LogPeerInfo[]
+    onChange(listener: (peers: readonly LogPeerInfo[]) => void): () => void
   }
   /** The owner's application-defined methods and pushed messages (`LogOwnerExtensions`). */
   readonly extensions: {
@@ -549,6 +595,11 @@ export async function connectLogApplication(port: LogOwnerPort, options: { reado
   const extensionListeners = new Set<(message: unknown) => void>()
   const signalListeners = new Map<number, (signal: LogSignal) => void>()
   let nextSubscription = 1
+  let presenceEntries: readonly LogPresenceEntry[] = []
+  let peerList: readonly LogPeerInfo[] = []
+  let peersEnabled = false
+  const presenceListeners = new Set<(entries: readonly LogPresenceEntry[]) => void>()
+  const peerListeners = new Set<(peers: readonly LogPeerInfo[]) => void>()
   const each = <T>(listeners: Set<(v: T) => void>, value: T) => {
     for (const l of listeners) {
       try {
@@ -573,6 +624,13 @@ export async function connectLogApplication(port: LogOwnerPort, options: { reado
         each(extensionListeners, m.message)
       } else if (m.event === 'signal') {
         signalListeners.get(m.subscription)?.(m.signal)
+      } else if (m.event === 'presence') {
+        presenceEntries = m.entries
+        each(presenceListeners, presenceEntries)
+      } else if (m.event === 'peers') {
+        peersEnabled = m.enabled
+        peerList = m.peers
+        each(peerListeners, peerList)
       } else {
         // Membership changes (a join, a removal) arrive with the status that follows them
         grants = m.grants
@@ -612,6 +670,14 @@ export async function connectLogApplication(port: LogOwnerPort, options: { reado
   grants = first.grants
   revision = first.revision
   status = first.status
+  // Presence and links as they are now; events keep them current
+  const [presenceNow, peersNow] = await Promise.all([
+    call<readonly LogPresenceEntry[]>('presence.list'),
+    call<{ enabled: boolean; peers: readonly LogPeerInfo[] }>('peers.list'),
+  ])
+  presenceEntries = presenceNow
+  peersEnabled = peersNow.enabled
+  peerList = peersNow.peers
 
   const operation = (w: WireOperation | null): RemoteLogOperation | null =>
     w === null
@@ -867,9 +933,36 @@ export async function connectLogApplication(port: LogOwnerPort, options: { reado
       unpin: target => call('content.unpin', target),
       isPinned: target => call('content.isPinned', target),
     },
+    presence: {
+      set: state => call('presence.set', state),
+      list: () => presenceEntries,
+      online: () => presenceEntries.filter(e => e.online && e.device !== first.publicKeyHex),
+      get: device => presenceEntries.find(e => e.device === device),
+      onChange(listener) {
+        presenceListeners.add(listener)
+        return () => { presenceListeners.delete(listener) }
+      },
+    },
+    peers: {
+      get enabled() { return peersEnabled },
+      list: () => peerList,
+      onChange(listener) {
+        peerListeners.add(listener)
+        return () => { peerListeners.delete(listener) }
+      },
+    },
     signals: {
       available: true,
-      delivery: 'relay',
+      get delivery() { return peersEnabled ? 'peers' : 'relay' },
+      join: async topic => {
+        await call('signals.join', topic)
+        let left = false
+        return () => {
+          if (left) return
+          left = true
+          void call('signals.leave', topic).catch(() => {})
+        }
+      },
       send: (topic, payload, sendOptions) => {
         sendOptions?.signal?.throwIfAborted()
         const { signal: _ignored, ...rest } = sendOptions ?? {}

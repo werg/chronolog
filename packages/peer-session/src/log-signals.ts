@@ -1,0 +1,654 @@
+/**
+ * Live signals and presence of a page log on the peer fabric.
+ *
+ * Every signal is one signed frame (`log-signal-frame.ts`). A frame goes over the `live` lanes of
+ * linked members first; members a sender cannot reach over links get it from the log service's
+ * relay, which carries the same signed frame and is trusted with nothing (a receiver verifies the
+ * frame whatever path it came by, and ignores who relayed it).
+ *
+ * Topics are groups: a member joins a topic (`join`, or by subscribing to it; subscribing to every
+ * topic joins `*`) and its presence says so. A frame of a topic goes only to the members that
+ * joined it: over links among them (a member forwards a frame it got from a link to its other
+ * links in the group, once), and through the relay, addressed to each one no link reaches. The
+ * mesh also links a group's members directly, so the group's traffic stays among them.
+ *
+ * Presence is one signed, latest-value-per-device state with a TTL on the reserved topic
+ * `chronolog:presence`: online, an optional user-defined JSON value (at most 1 KiB), the topics
+ * joined, and the links held. A newly linked neighbour gets the current set when the link opens.
+ * The mesh discovers online readers from it; there is no other heartbeat.
+ */
+import { bytesToHex } from '@chronolog/canonical'
+import { decodeLogWire, encodeLogWire } from './log-wire.js'
+import {
+  LOG_SIGNAL_MAX_SKEW_MS, LOG_SIGNAL_MAX_TTL_MS, LogSignalFrameError, signLogSignalFrame, signalRecipientDigest, verifyLogSignalFrame,
+  type LogSignalBody, type LogSignalFrame,
+} from './log-signal-frame.js'
+
+/** The live-signal topic page-log WebRTC signalling uses (the rendezvous: always through the relay). */
+export const LOG_RTC_SIGNAL_TOPIC = 'rtc'
+/** The reserved presence topic. */
+export const LOG_PRESENCE_TOPIC = 'chronolog:presence'
+/** Topics under this prefix are the fabric's own: applications cannot send on them. */
+export const LOG_RESERVED_TOPIC_PREFIX = 'chronolog:'
+/** Joining this topic receives every topic. */
+export const LOG_ALL_TOPICS = '*'
+export const DEFAULT_SIGNAL_TTL_MS = 30_000
+export const DEFAULT_PRESENCE_TTL_MS = 30_000
+export const MAX_PRESENCE_STATE_BYTES = 1024
+const MAX_PRESENCE_TOPICS = 64
+const MAX_PRESENCE_LINKS = 64
+/** Above this many unreachable group members, a sender's relay copy is one broadcast instead of one per member. */
+const MAX_ADDRESSED_RELAY_COPIES = 16
+const MAX_REMEMBERED_FRAMES = 100_000
+const LINK_DIGEST_CHARS = 16
+const MAX_PARKED_FRAMES = 256
+
+export interface LogSignal {
+  readonly topic: string
+  readonly payload: unknown
+  /** The sending device's key: the frame's verified signer. */
+  readonly authorId: string
+  readonly sentAtMs: number
+  /** How the frame reached this device: a link (`peer`) or the service relay. */
+  readonly via: 'peer' | 'relay'
+}
+
+export interface LogSignalSendOptions {
+  /** One recipient's device key: the frame goes to it alone (over a link to it, else the relay). */
+  readonly to?: string | null
+  readonly stream?: { readonly target?: string }
+  readonly signal?: AbortSignal
+  /** How long the frame lives (default 30 s, at most 120 s). */
+  readonly ttlMs?: number
+}
+
+export interface LogSignalDiagnostics {
+  readonly sent: number
+  /** Application signals delivered to this device's subscribers (`viaPeer` + `viaRelay`). */
+  readonly delivered: number
+  /** WebRTC rendezvous messages received (`rtc`). */
+  readonly rendezvous: number
+  readonly viaPeer: number
+  readonly viaRelay: number
+  readonly forwarded: number
+  readonly relayed: number
+  readonly dropped: {
+    readonly invalid: number
+    readonly forged: number
+    readonly duplicate: number
+    readonly expired: number
+    readonly unauthorized: number
+    readonly undecryptable: number
+    readonly notJoined: number
+    readonly notForMe: number
+  }
+}
+
+/** One device's presence as last published. */
+export interface LogPresenceEntry {
+  readonly device: string
+  readonly online: boolean
+  /** The device's user-defined state (JSON, at most 1 KiB), or null. */
+  readonly state: unknown
+  /** Signal topics the device joined (`*`: every topic). */
+  readonly topics: readonly string[]
+  /** First 16 hex characters of the SHA-256 of each linked peer's key. */
+  readonly links: readonly string[]
+  readonly issuedAtMs: number
+  readonly expiresAtMs: number
+}
+
+/** What the fabric needs from its session. */
+export interface LogSignalsHost {
+  readonly logId: string
+  readonly publicKeyHex: string
+  readonly signingSeed: Uint8Array
+  readonly lifetime: AbortSignal
+  now(): number
+  /** Whether `author` may send signals on this log (a reader, or a guest where guests write). */
+  mayUseSignals(author: string): boolean
+  /** Whether `device` reads the log (the mesh links readers). */
+  isReader(device: string): boolean
+  seal(topic: string, text: string): Promise<LogSignalBody>
+  open(topic: string, body: LogSignalBody): Promise<string | null>
+  /** Hand a frame to the service relay (`to`: one recipient's key, or null for every reader). */
+  relay(topic: string, frame: Uint8Array, to: string | null): Promise<void>
+  /** The relay loop must run (someone listens). */
+  wakeRelay(): void
+}
+
+/** A link's live lane as signals see it. */
+export interface LogSignalRoute {
+  readonly peer: string
+  trySend(frame: Uint8Array): Promise<boolean>
+}
+
+interface Subscriber {
+  readonly topics: ReadonlySet<string> | null
+  push(signal: LogSignal): void
+}
+
+type Mutable<T> = { -readonly [K in keyof T]: T[K] extends object ? Mutable<T[K]> : T[K] }
+
+/** The signal and presence engine behind `app.signals` and `app.presence`. */
+export class LogSignals {
+  readonly #host: LogSignalsHost
+  readonly #session = bytesToHex(crypto.getRandomValues(new Uint8Array(16)))
+  readonly #selfDigest: string
+  #seq = 0
+  readonly #seen = new Map<string, number>()
+  readonly #subscribers = new Set<Subscriber>()
+  readonly #joins = new Map<string, number>()
+  readonly #routes = new Map<string, LogSignalRoute>()
+  readonly #routeDigests = new Map<string, string>()
+  readonly #diag: Mutable<LogSignalDiagnostics> = {
+    sent: 0, delivered: 0, rendezvous: 0, viaPeer: 0, viaRelay: 0, forwarded: 0, relayed: 0,
+    dropped: { invalid: 0, forged: 0, duplicate: 0, expired: 0, unauthorized: 0, undecryptable: 0, notJoined: 0, notForMe: 0 },
+  }
+  readonly presence: LogPresence
+
+  constructor(host: LogSignalsHost, options: { readonly presenceTtlMs?: number } = {}) {
+    this.#host = host
+    this.#selfDigest = signalRecipientDigest(host.publicKeyHex)
+    this.presence = new LogPresence(this, host, options.presenceTtlMs ?? DEFAULT_PRESENCE_TTL_MS)
+  }
+
+  get session(): string { return this.#session }
+
+  /** Whether anything listens (subscribers, joins or presence): the relay loop runs while so. */
+  get listening(): boolean {
+    return this.#subscribers.size > 0 || this.#joins.size > 0 || this.presence.active
+  }
+
+  diagnostics(): LogSignalDiagnostics {
+    return structuredClone(this.#diag)
+  }
+
+  /** Topics this device joined (reserved topics excluded). */
+  joined(): string[] {
+    return [...this.#joins.keys()].sort()
+  }
+
+  isJoined(topic: string): boolean {
+    return this.#joins.has(topic) || (this.#joins.has(LOG_ALL_TOPICS) && !topic.startsWith(LOG_RESERVED_TOPIC_PREFIX) && topic !== LOG_RTC_SIGNAL_TOPIC)
+  }
+
+  /** Join a topic's group (counted: each join needs its own leave). Returns the leave. */
+  join(topic: string): () => void {
+    if (topic !== LOG_ALL_TOPICS) assertAppTopic(topic)
+    const before = this.#joins.size
+    this.#joins.set(topic, (this.#joins.get(topic) ?? 0) + 1)
+    if (this.#joins.size !== before) this.presence.changed()
+    this.#host.wakeRelay()
+    let left = false
+    return () => {
+      if (left) return
+      left = true
+      this.leave(topic)
+    }
+  }
+
+  /** Leave a topic's group once. */
+  leave(topic: string): void {
+    const count = this.#joins.get(topic)
+    if (count === undefined) return
+    if (count > 1) this.#joins.set(topic, count - 1)
+    else { this.#joins.delete(topic); this.presence.changed() }
+  }
+
+  /** The mesh attaches a link's live lane; returns the detach. */
+  attachRoute(route: LogSignalRoute): () => void {
+    this.#routes.set(route.peer, route)
+    this.#routeDigests.set(linkDigest(route.peer), route.peer)
+    this.presence.changed()
+    return () => {
+      if (this.#routes.get(route.peer) !== route) return
+      this.#routes.delete(route.peer)
+      this.#routeDigests.delete(linkDigest(route.peer))
+      this.presence.changed()
+    }
+  }
+
+  /** Digests of the linked peers, as presence publishes them. */
+  linkDigests(): string[] {
+    return [...this.#routeDigests.keys()].sort()
+  }
+
+  // ── sending ──
+
+  async send(topic: string, payload: unknown, options: LogSignalSendOptions = {}): Promise<{ readonly seq: number }> {
+    options.signal?.throwIfAborted()
+    if (topic !== LOG_RTC_SIGNAL_TOPIC) assertAppTopic(topic)
+    const to = options.to ?? options.stream?.target ?? null
+    const frame = await this.#sign(topic, payload, to, options.ttlMs ?? DEFAULT_SIGNAL_TTL_MS)
+    await this.#route(frame, null, to)
+    return { seq: frame.seq }
+  }
+
+  /** Sign and route a frame on a reserved topic (presence). */
+  async sendReserved(topic: string, payload: unknown, ttlMs: number): Promise<LogSignalFrame> {
+    const frame = await this.#sign(topic, payload, null, ttlMs)
+    // Remembered as seen: an echo from a neighbour is a duplicate
+    this.#remember(frame)
+    await this.#route(frame, null, null)
+    return frame
+  }
+
+  async #sign(topic: string, payload: unknown, to: string | null, ttlMs: number): Promise<LogSignalFrame> {
+    if (!Number.isSafeInteger(ttlMs) || ttlMs < 1 || ttlMs > LOG_SIGNAL_MAX_TTL_MS) throw new LogSignalFrameError('SIGNAL_TTL_INVALID')
+    if (to !== null && !/^[0-9a-f]{64,4000}$/u.test(to)) throw new LogSignalFrameError('SIGNAL_RECIPIENT_INVALID')
+    const body = await this.#host.seal(topic, encodeLogWire(payload ?? null))
+    const issuedAtMs = this.#host.now()
+    const frame = signLogSignalFrame(this.#host.signingSeed, {
+      logId: this.#host.logId, author: this.#host.publicKeyHex, session: this.#session, seq: ++this.#seq,
+      issuedAtMs, expiresAtMs: issuedAtMs + ttlMs, topic, to: to === null ? null : signalRecipientDigest(to), body,
+    })
+    this.#diag.sent += 1
+    return frame
+  }
+
+  /**
+   * Route a frame: this device's own (`from` null) or one a link gave it (`from`: that peer).
+   * `toKey` is the recipient's full key when this device sends an addressed frame.
+   */
+  async #route(frame: LogSignalFrame, from: string | null, toKey: string | null): Promise<void> {
+    // The rendezvous bootstraps links: always the relay, always addressed
+    if (frame.topic === LOG_RTC_SIGNAL_TOPIC) {
+      if (from === null) await this.#relay(frame, toKey)
+      return
+    }
+    if (frame.to !== null) {
+      // Addressed frames are not forwarded: over a link to the recipient, else the relay
+      if (from !== null || toKey === null) return
+      const route = this.#routes.get(toKey)
+      if (route !== undefined && await route.trySend(frame.bytes).catch(() => false)) return
+      await this.#relay(frame, toKey)
+      return
+    }
+    const recipients = this.#recipients(frame.topic)
+    const presence = frame.topic === LOG_PRESENCE_TOPIC
+    for (const [peer, route] of this.#routes) {
+      if (peer === from || peer === frame.author || (!presence && !recipients.has(peer))) continue
+      if (from !== null) this.#diag.forwarded += 1
+      void route.trySend(frame.bytes).catch(() => false)
+    }
+    if (from !== null) return
+    // This device's own frame: the relay carries it to the members no link reaches
+    if (this.#routes.size === 0 || !this.presence.active) {
+      await this.#relay(frame, null)
+      return
+    }
+    const unreachable = this.#unreachable(recipients)
+    if (unreachable.length === 0) return
+    if (presence || unreachable.length > MAX_ADDRESSED_RELAY_COPIES) {
+      await this.#relay(frame, null)
+      return
+    }
+    await Promise.all(unreachable.map(peer => this.#relay(frame, peer)))
+  }
+
+  async #relay(frame: LogSignalFrame, to: string | null): Promise<void> {
+    this.#diag.relayed += 1
+    await this.#host.relay(frame.topic, frame.bytes, to)
+  }
+
+  /** Online readers (per presence) in a topic's group, other than this device. */
+  #recipients(topic: string): Set<string> {
+    const out = new Set<string>()
+    const all = topic === LOG_PRESENCE_TOPIC
+    for (const entry of this.presence.entries()) {
+      if (entry.device === this.#host.publicKeyHex || !entry.online) continue
+      if (all || entry.topics.includes(topic) || entry.topics.includes(LOG_ALL_TOPICS)) out.add(entry.device)
+    }
+    return out
+  }
+
+  /**
+   * Recipients no chain of links among the group reaches from this device: each member forwards a
+   * frame from a link to its own links in the group, so the reach is a walk over the links each
+   * member's presence declares (this device's own links as they are now).
+   */
+  #unreachable(recipients: ReadonlySet<string>): string[] {
+    const byDigest = new Map<string, string>()
+    for (const device of recipients) byDigest.set(linkDigest(device), device)
+    const reached = new Set<string>()
+    const queue: string[] = []
+    for (const peer of this.#routes.keys()) if (recipients.has(peer)) { reached.add(peer); queue.push(peer) }
+    while (queue.length > 0) {
+      const device = queue.shift()!
+      for (const digest of this.presence.get(device)?.links ?? []) {
+        const next = byDigest.get(digest)
+        if (next !== undefined && !reached.has(next)) { reached.add(next); queue.push(next) }
+      }
+    }
+    return [...recipients].filter(device => !reached.has(device))
+  }
+
+  // ── receiving ──
+
+  /** A frame from a link's live lane (or a presence snapshot): `peer` is the link's. */
+  receiveFromLink(bytes: Uint8Array, peer: string): Promise<boolean> {
+    return this.#receive(bytes, peer)
+  }
+
+  /** A signal the service relayed: its payload must carry a frame; who relayed it is ignored. */
+  receiveRelayed(payload: unknown): Promise<boolean> {
+    const bytes = (payload as { f?: unknown } | null)?.f
+    if (!(bytes instanceof Uint8Array)) { this.#diag.dropped.invalid += 1; return Promise.resolve(false) }
+    return this.#receive(bytes, null)
+  }
+
+  #remember(frame: LogSignalFrame): boolean {
+    if (this.#seen.has(frame.id)) return false
+    if (this.#seen.size >= MAX_REMEMBERED_FRAMES) this.#prune()
+    if (this.#seen.size >= MAX_REMEMBERED_FRAMES) return false
+    this.#seen.set(frame.id, frame.expiresAtMs)
+    if (this.#seen.size % 1024 === 0) this.#prune()
+    return true
+  }
+
+  #prune(): void {
+    const now = this.#host.now()
+    for (const [id, expires] of this.#seen) if (expires <= now - LOG_SIGNAL_MAX_SKEW_MS) this.#seen.delete(id)
+  }
+
+  async #receive(bytes: Uint8Array, peer: string | null): Promise<boolean> {
+    let frame: LogSignalFrame
+    try {
+      frame = verifyLogSignalFrame(bytes, this.#host.logId)
+    } catch (error) {
+      if ((error as LogSignalFrameError).code === 'SIGNAL_SIGNATURE_INVALID') this.#diag.dropped.forged += 1
+      else this.#diag.dropped.invalid += 1
+      return false
+    }
+    if (frame.author === this.#host.publicKeyHex && frame.session === this.#session) { this.#diag.dropped.duplicate += 1; return false }
+    const now = this.#host.now()
+    if (frame.expiresAtMs <= now || frame.issuedAtMs > now + LOG_SIGNAL_MAX_SKEW_MS) { this.#diag.dropped.expired += 1; return false }
+    if (!this.#remember(frame)) { this.#diag.dropped.duplicate += 1; return false }
+    if (frame.to !== null && frame.to !== this.#selfDigest) { this.#diag.dropped.notForMe += 1; return false }
+    if (!this.#host.mayUseSignals(frame.author)) {
+      // The authority this device folded may lag the sender's admission (or not be pulled yet):
+      // hold the frame until it expires, and look again when the authority changes
+      this.#diag.dropped.unauthorized += 1
+      if (this.#parked.length >= MAX_PARKED_FRAMES) this.#parked.shift()
+      this.#parked.push({ frame, peer })
+      return false
+    }
+    return this.#accept(frame, peer)
+  }
+
+  /** Frames from senders this device did not yet know as allowed, waiting for an authority change. */
+  readonly #parked: { readonly frame: LogSignalFrame; readonly peer: string | null }[] = []
+
+  /** The log's authority changed: frames held for an unknown sender are looked at again. */
+  authorityChanged(): void {
+    if (this.#parked.length === 0) return
+    const now = this.#host.now()
+    const parked = this.#parked.splice(0)
+    for (const { frame, peer } of parked) {
+      if (frame.expiresAtMs <= now) continue
+      if (this.#host.mayUseSignals(frame.author)) {
+        this.#diag.dropped.unauthorized -= 1
+        void this.#accept(frame, peer).catch(() => undefined)
+      }
+      else this.#parked.push({ frame, peer })
+    }
+  }
+
+  async #accept(frame: LogSignalFrame, peer: string | null): Promise<boolean> {
+    if (peer !== null) void this.#route(frame, peer, null).catch(() => undefined)
+    if (frame.topic === LOG_PRESENCE_TOPIC) {
+      const text = await this.#host.open(frame.topic, frame.body)
+      if (text === null) { this.#diag.dropped.undecryptable += 1; return false }
+      return this.presence.ingest(frame, text)
+    }
+    if (frame.topic !== LOG_RTC_SIGNAL_TOPIC && frame.to === null && !this.isJoined(frame.topic)) { this.#diag.dropped.notJoined += 1; return false }
+    const text = await this.#host.open(frame.topic, frame.body)
+    if (text === null) { this.#diag.dropped.undecryptable += 1; return false }
+    let payload: unknown
+    try { payload = decodeLogWire(text) } catch { this.#diag.dropped.invalid += 1; return false }
+    const signal: LogSignal = { topic: frame.topic, payload, authorId: frame.author, sentAtMs: frame.issuedAtMs, via: peer === null ? 'relay' : 'peer' }
+    // Rendezvous messages are the mesh's own business: counted apart from application signals
+    if (frame.topic === LOG_RTC_SIGNAL_TOPIC) this.#diag.rendezvous += 1
+    else {
+      this.#diag.delivered += 1
+      if (peer === null) this.#diag.viaRelay += 1
+      else this.#diag.viaPeer += 1
+    }
+    for (const sub of this.#subscribers) if (sub.topics === null ? frame.topic !== LOG_RTC_SIGNAL_TOPIC : sub.topics.has(frame.topic)) sub.push(signal)
+    return true
+  }
+
+  /**
+   * Signals of `topics` (every application topic when omitted) from other devices, until `signal`
+   * aborts or the session closes. Subscribing joins the topics' groups for its lifetime.
+   */
+  subscribe(options: { readonly topics?: readonly string[]; readonly signal?: AbortSignal } = {}): AsyncIterable<LogSignal> {
+    const self = this
+    const host = this.#host
+    return {
+      async *[Symbol.asyncIterator]() {
+        const queue: LogSignal[] = []
+        let wake: (() => void) | null = null
+        const sub: Subscriber = { topics: options.topics === undefined ? null : new Set(options.topics), push(s: LogSignal) { queue.push(s); wake?.() } }
+        const end = () => wake?.()
+        const leaves = (options.topics ?? [LOG_ALL_TOPICS]).filter(t => t !== LOG_RTC_SIGNAL_TOPIC && !t.startsWith(LOG_RESERVED_TOPIC_PREFIX)).map(t => self.join(t))
+        self.#subscribers.add(sub)
+        options.signal?.addEventListener('abort', end, { once: true })
+        host.lifetime.addEventListener('abort', end, { once: true })
+        host.wakeRelay()
+        try {
+          for (;;) {
+            while (queue.length > 0) yield queue.shift()!
+            if (options.signal?.aborted === true || host.lifetime.aborted) return
+            await new Promise<void>(resolve => { wake = resolve })
+            wake = null
+          }
+        } finally {
+          self.#subscribers.delete(sub)
+          for (const leave of leaves) leave()
+          options.signal?.removeEventListener('abort', end)
+          host.lifetime.removeEventListener('abort', end)
+        }
+      },
+    }
+  }
+}
+
+function assertAppTopic(topic: string): void {
+  if (typeof topic !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,159}$/u.test(topic)) throw Object.assign(new Error('SIGNAL_TOPIC_INVALID'), { code: 'SIGNAL_TOPIC_INVALID' })
+  if (topic.startsWith(LOG_RESERVED_TOPIC_PREFIX) || topic === LOG_RTC_SIGNAL_TOPIC) throw Object.assign(new Error('SIGNAL_TOPIC_RESERVED'), { code: 'SIGNAL_TOPIC_RESERVED' })
+}
+
+function linkDigest(publicKeyHex: string): string {
+  return signalRecipientDigest(publicKeyHex).slice(0, LINK_DIGEST_CHARS)
+}
+
+/** Whether a link digest names `publicKeyHex`. */
+export function linkDigestOf(publicKeyHex: string): string {
+  return linkDigest(publicKeyHex)
+}
+
+interface HeldPresence {
+  readonly entry: LogPresenceEntry
+  readonly frame: LogSignalFrame
+}
+
+/**
+ * One presence for the log (`app.presence`): this device's signed state, republished before its TTL
+ * runs out and when it changes, and the latest unexpired state of every other device.
+ */
+export class LogPresence {
+  readonly #signals: LogSignals
+  readonly #host: LogSignalsHost
+  readonly #ttlMs: number
+  readonly #held = new Map<string, HeldPresence>()
+  readonly #listeners = new Set<(entries: readonly LogPresenceEntry[]) => void>()
+  #state: unknown = null
+  #active = false
+  #refresh: ReturnType<typeof setTimeout> | null = null
+  #expiry: ReturnType<typeof setTimeout> | null = null
+  #publishing: Promise<void> | null = null
+  #again = false
+  #last: LogSignalFrame | null = null
+
+  constructor(signals: LogSignals, host: LogSignalsHost, ttlMs: number) {
+    if (!Number.isSafeInteger(ttlMs) || ttlMs < 1_000 || ttlMs > LOG_SIGNAL_MAX_TTL_MS) throw new Error('PRESENCE_TTL_INVALID')
+    this.#signals = signals
+    this.#host = host
+    this.#ttlMs = ttlMs
+    host.lifetime.addEventListener('abort', () => {
+      if (this.#refresh !== null) clearTimeout(this.#refresh)
+      if (this.#expiry !== null) clearTimeout(this.#expiry)
+    }, { once: true })
+  }
+
+  get active(): boolean { return this.#active }
+  get ttlMs(): number { return this.#ttlMs }
+
+  /** Publish this device's presence from now on (the mesh, `set`, `join` and `subscribe` start it). */
+  start(): void {
+    if (this.#active || this.#host.lifetime.aborted) return
+    this.#active = true
+    this.#host.wakeRelay()
+    this.changed()
+  }
+
+  /** Set this device's user-defined state (JSON, at most 1 KiB; null clears it) and publish. */
+  set(state: unknown): Promise<void> {
+    const bytes = new TextEncoder().encode(encodeLogWire(state ?? null)).byteLength
+    if (bytes > MAX_PRESENCE_STATE_BYTES) return Promise.reject(Object.assign(new Error('PRESENCE_STATE_TOO_LARGE'), { code: 'PRESENCE_STATE_TOO_LARGE' }))
+    this.#state = state ?? null
+    if (!this.#active) { this.start(); return this.#publishing ?? Promise.resolve() }
+    return this.#publish()
+  }
+
+  /** This device's state as last set. */
+  get state(): unknown { return this.#state }
+
+  /** Something this device publishes changed (joins, links, state): republish soon. */
+  changed(): void {
+    if (!this.#active) return
+    void this.#publish().catch(() => undefined)
+  }
+
+  #publish(): Promise<void> {
+    if (this.#publishing !== null) { this.#again = true; return this.#publishing }
+    this.#publishing = (async () => {
+      do {
+        this.#again = false
+        // Coalesce a burst of changes (link churn) into one frame
+        await new Promise(resolve => setTimeout(resolve, 0))
+        if (this.#host.lifetime.aborted) return
+        try {
+          this.#last = await this.#signals.sendReserved(LOG_PRESENCE_TOPIC, this.#payload(true), this.#ttlMs)
+        } catch { /* Offline or no key yet: the refresh tries again */ }
+      } while (this.#again)
+    })().finally(() => {
+      this.#publishing = null
+      this.#schedule()
+    })
+    return this.#publishing
+  }
+
+  #payload(online: boolean): unknown {
+    return { v: 1, online, state: this.#state, topics: this.#signals.joined(), links: this.#signals.linkDigests() }
+  }
+
+  #schedule(): void {
+    if (this.#refresh !== null) clearTimeout(this.#refresh)
+    if (!this.#active || this.#host.lifetime.aborted) return
+    this.#refresh = setTimeout(() => { this.#refresh = null; this.changed() }, Math.max(500, Math.floor(this.#ttlMs / 3)))
+    ;(this.#refresh as { unref?: () => void }).unref?.()
+  }
+
+  /** Tell the others this device left (short-lived offline state); the session is closing. */
+  async leave(): Promise<void> {
+    if (!this.#active) return
+    this.#active = false
+    if (this.#refresh !== null) clearTimeout(this.#refresh)
+    try { await this.#signals.sendReserved(LOG_PRESENCE_TOPIC, this.#payload(false), Math.min(5_000, this.#ttlMs)) } catch { /* Best effort */ }
+  }
+
+  /** A verified presence frame and its opened text. */
+  ingest(frame: LogSignalFrame, text: string): boolean {
+    let value: unknown
+    try { value = decodeLogWire(text) } catch { return false }
+    const entry = presenceEntry(frame, value)
+    if (entry === null) return false
+    const held = this.#held.get(frame.author)
+    if (held !== undefined && (held.entry.issuedAtMs > entry.issuedAtMs || (held.entry.issuedAtMs === entry.issuedAtMs && held.frame.seq >= frame.seq && held.frame.session === frame.session))) return false
+    this.#held.set(frame.author, { entry, frame })
+    this.#scheduleExpiry()
+    this.#emit()
+    return true
+  }
+
+  #scheduleExpiry(): void {
+    if (this.#expiry !== null) clearTimeout(this.#expiry)
+    this.#expiry = null
+    let next = Infinity
+    for (const { entry } of this.#held.values()) next = Math.min(next, entry.expiresAtMs)
+    if (next === Infinity || this.#host.lifetime.aborted) return
+    this.#expiry = setTimeout(() => {
+      this.#expiry = null
+      const now = this.#host.now()
+      let removed = false
+      for (const [device, { entry }] of this.#held) if (entry.expiresAtMs <= now) { this.#held.delete(device); removed = true }
+      this.#scheduleExpiry()
+      if (removed) this.#emit()
+    }, Math.max(0, next - this.#host.now()) + 1)
+    ;(this.#expiry as { unref?: () => void }).unref?.()
+  }
+
+  #emit(): void {
+    const entries = this.entries()
+    for (const l of this.#listeners) {
+      try { l(entries) } catch { /* A listener's failure is its own */ }
+    }
+  }
+
+  /** The latest unexpired presence of every other device (offline ones included until they expire), and this device's own once published. */
+  entries(): LogPresenceEntry[] {
+    const now = this.#host.now()
+    const out: LogPresenceEntry[] = []
+    for (const { entry } of this.#held.values()) if (entry.expiresAtMs > now && this.#host.mayUseSignals(entry.device)) out.push(entry)
+    return out.sort((a, b) => (a.device < b.device ? -1 : a.device > b.device ? 1 : 0))
+  }
+
+  /** Online devices other than this one. */
+  online(): LogPresenceEntry[] {
+    return this.entries().filter(e => e.online && e.device !== this.#host.publicKeyHex)
+  }
+
+  get(device: string): LogPresenceEntry | undefined {
+    const held = this.#held.get(device)
+    return held !== undefined && held.entry.expiresAtMs > this.#host.now() ? held.entry : undefined
+  }
+
+  /** Signed frames of the current set (this device's own included), for a neighbour whose link just opened. */
+  frames(): Uint8Array[] {
+    const now = this.#host.now()
+    const out: Uint8Array[] = []
+    if (this.#last !== null && this.#last.expiresAtMs > now) out.push(this.#last.bytes)
+    for (const { entry, frame } of this.#held.values()) if (entry.expiresAtMs > now) out.push(frame.bytes)
+    return out
+  }
+
+  onChange(listener: (entries: readonly LogPresenceEntry[]) => void): () => void {
+    this.#listeners.add(listener)
+    return () => { this.#listeners.delete(listener) }
+  }
+}
+
+function presenceEntry(frame: LogSignalFrame, value: unknown): LogPresenceEntry | null {
+  const v = value as { v?: unknown; online?: unknown; state?: unknown; topics?: unknown; links?: unknown } | null
+  if (v === null || typeof v !== 'object' || v.v !== 1 || typeof v.online !== 'boolean') return null
+  if (!Array.isArray(v.topics) || v.topics.length > MAX_PRESENCE_TOPICS || !v.topics.every(t => typeof t === 'string' && t.length <= 160)) return null
+  if (!Array.isArray(v.links) || v.links.length > MAX_PRESENCE_LINKS || !v.links.every(l => typeof l === 'string' && /^[0-9a-f]{16}$/u.test(l))) return null
+  if (new TextEncoder().encode(encodeLogWire(v.state ?? null)).byteLength > MAX_PRESENCE_STATE_BYTES) return null
+  return {
+    device: frame.author, online: v.online, state: v.state ?? null, topics: v.topics as string[], links: v.links as string[],
+    issuedAtMs: frame.issuedAtMs, expiresAtMs: frame.expiresAtMs,
+  }
+}

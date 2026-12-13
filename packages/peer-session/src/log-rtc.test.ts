@@ -47,8 +47,8 @@ describe('direct WebRTC between page-log members', () => {
     // Not a member of the log: no rendezvous at all
     await expect(connectLogPeer(a, { peer: createLogIdentity().publicKeyHex, createPeerConnection: loopback })).rejects.toThrow('LOG_RTC_NOT_A_MEMBER')
 
-    // An unsigned (or forged) signal naming the writer is ignored: the rendezvous still completes with the real one
-    await a.signals.send(LOG_RTC_SIGNAL_TOPIC, { v: 1, from: writer.publicKeyHex, to: b.publicKeyHex, nonce: '0'.repeat(32), peerNonce: null, seq: 0, body: { kind: 'hello' }, sig: '00' }, { to: b.publicKeyHex })
+    // A message naming the writer in a frame another member signed is ignored: the rendezvous still completes with the real one
+    await a.signals.send(LOG_RTC_SIGNAL_TOPIC, { v: 2, from: writer.publicKeyHex, to: b.publicKeyHex, nonce: '0'.repeat(32), peerNonce: null, seq: 0, body: { kind: 'hello' } }, { to: b.publicKeyHex })
 
     const [left, right] = await onLoopback(() => Promise.all([
       connectLogPeer(a, { peer: writer.publicKeyHex, createPeerConnection: loopback }),
@@ -68,6 +68,13 @@ describe('direct WebRTC between page-log members', () => {
       const liveRead = right.live.frames()[Symbol.asyncIterator]()
       await left.live.trySend(new Uint8Array([1, 2, 3]))
       expect((await liveRead.next()).value).toEqual(new Uint8Array([1, 2, 3]))
+      // The reliable facts lane (id 2), separate from the in-band renegotiation lane
+      const factsRead = right.facts.frames()[Symbol.asyncIterator]()
+      const big = new Uint8Array(200_000).map((_, i) => i % 251)
+      await left.facts.send(new Uint8Array([7, 8]))
+      await left.facts.send(big)
+      expect((await factsRead.next()).value).toEqual(new Uint8Array([7, 8]))
+      expect((await factsRead.next()).value).toEqual(big)
     } finally {
       await Promise.all([left.close(), right.close()])
       await Promise.all([a.close(), b.close()])

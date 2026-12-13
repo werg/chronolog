@@ -2,28 +2,33 @@
  * Direct WebRTC between two members of a page log, signalled through the log's own live signals.
  *
  * The log service relays signals and never stores them (on a private log it relays ciphertext), so
- * it is the rendezvous; it is not trusted with the connection. Every signalling message is signed
- * by the sending device's ML-DSA-65 key and bound to the log, both devices and both sides' fresh
- * nonces, so the SDP (and with it the DTLS fingerprints the connection authenticates against)
- * comes from the named member and from this attempt only: a service that drops, replays or
- * rewrites signals can stop a connection, never splice itself into one. Each side takes a peer
+ * it is the rendezvous; it is not trusted with the connection. Every signalling message is a signal
+ * frame signed by the sending device's ML-DSA-65 key and bound to the log and the recipient
+ * (`log-signal-frame.ts`); inside it, each message names both devices and both sides' fresh nonces
+ * and a sequence, so the SDP (and with it the DTLS fingerprints the connection authenticates
+ * against) comes from the named member and from this attempt only: a service that drops, replays
+ * or rewrites signals can stop a connection, never splice itself into one. Each side takes a peer
  * only while the log lets it read.
+ *
+ * With the `peers` option the session's mesh (`app.peers`) dials links itself; use
+ * `app.peers.connect(peer)` there rather than a second `connectLogPeer` to the same peer.
  */
-import { bytesToHex, hexToBytes, utf8 } from '@chronolog/canonical'
-import { canonicalJson, signMLDSA65Sync, verifyMLDSA65Sync, type JsonValue } from '@chronolog/protocol'
+import { bytesToHex, utf8 } from '@chronolog/canonical'
 import { openWebRtcConnection, validateRtcSignalMessage, type InBandSignalingHandle, type PeerSignaling, type PeerSignalingMessage, type WebRtcOptions, type WebRtcRoute, type WebRtcSession } from '@chronolog/transport-webrtc'
-import type { LiveMessageConnection, PeerLiveLane } from '@chronolog/records'
+import type { LiveMessageConnection, PeerFrameLane, PeerLiveLane } from '@chronolog/records'
 import type { LogApplicationSession } from './log-application.js'
 import { openWorkerWebRtcConnection, type ApplicationWorkerEndpoint, type WorkerWebRtcConnection } from './worker-transport.js'
 
-/** The live-signal topic page-log WebRTC signalling uses. */
-export const LOG_RTC_SIGNAL_TOPIC = 'rtc'
+import { LOG_RTC_SIGNAL_TOPIC } from './log-signals.js'
+
+export { LOG_RTC_SIGNAL_TOPIC }
 const HELLO_INTERVAL_MS = 1_000
 const NONCE = /^[0-9a-f]{32}$/u
 
 type RtcBody = { readonly kind: 'hello' } | { readonly kind: 'rtc'; readonly message: PeerSignalingMessage }
+/** A rendezvous message, carried in a signal frame its sender signed. */
 interface RtcWire {
-  readonly v: 1
+  readonly v: 2
   readonly from: string
   readonly to: string
   readonly nonce: string
@@ -31,11 +36,6 @@ interface RtcWire {
   readonly peerNonce: string | null
   readonly seq: number
   readonly body: RtcBody
-  readonly sig: string
-}
-
-function signedBytes(logId: string, w: Omit<RtcWire, 'sig' | 'v'>): Uint8Array {
-  return utf8('chronolog/log-rtc/v1\u0000' + canonicalJson([logId, w.from, w.to, w.nonce, w.peerNonce, w.seq, w.body as unknown as JsonValue]))
 }
 
 function randomNonce(): string {
@@ -50,6 +50,8 @@ function randomNonce(): string {
 export interface LogPeerConnection {
   readonly peer: string
   readonly session: WebRtcSession
+  /** The reliable ordered lane the peer fabric's fact protocol runs on (`chronolog.data`). */
+  readonly facts: PeerFrameLane
   readonly live: LiveMessageConnection
   readonly signal: AbortSignal
   close(): Promise<void>
@@ -85,26 +87,33 @@ export function logPeerSignaling(app: LogApplicationSession, peer: string, signa
   let wake: (() => void) | null = null
   const notify = (): void => { const w = wake; wake = null; w?.() }
   const send = async (body: RtcBody): Promise<void> => {
-    const unsigned = { from: me, to: peer, nonce, peerNonce, seq: sent++, body }
-    const sig = bytesToHex(signMLDSA65Sync(app.identity.signingSeed, signedBytes(app.logId, unsigned)))
-    await app.signals.send(LOG_RTC_SIGNAL_TOPIC, { v: 1, ...unsigned, sig } satisfies RtcWire, { to: peer, signal: done })
+    const wire: RtcWire = { v: 2, from: me, to: peer, nonce, peerNonce, seq: sent++, body }
+    await app.signals.send(LOG_RTC_SIGNAL_TOPIC, wire, { to: peer, signal: done })
   }
-  const accept = (authorId: string, payload: unknown): void => {
+  /** When the peer signed the latest message this attempt took from it. */
+  let lastHeardAt = -Infinity
+  // `authorId` is the verified signer of the frame that carried the message, `sentAtMs` its signed time
+  const accept = (authorId: string, payload: unknown, sentAtMs: number): void => {
     const w = payload as Partial<RtcWire> | null
-    if (authorId !== peer || w === null || typeof w !== 'object' || w.v !== 1 || w.from !== peer || w.to !== me ||
+    if (authorId !== peer || w === null || typeof w !== 'object' || w.v !== 2 || w.from !== peer || w.to !== me ||
       typeof w.nonce !== 'string' || !NONCE.test(w.nonce) || !(w.peerNonce === null || (typeof w.peerNonce === 'string' && NONCE.test(w.peerNonce))) ||
-      typeof w.seq !== 'number' || !Number.isSafeInteger(w.seq) || typeof w.sig !== 'string' || w.body === null || typeof w.body !== 'object') return
-    // Another attempt of the peer's (one it abandoned, or one this attempt never named)
-    if (fixed && w.nonce !== peerNonce) return
+      typeof w.seq !== 'number' || !Number.isSafeInteger(w.seq) || w.body === null || typeof w.body !== 'object') return
+    if (fixed && w.nonce !== peerNonce) {
+      // The peer gave up the attempt this one is fixed on and started afresh (a first hello, signed
+      // after everything this attempt took from it): end this one, so both meet in the next
+      if (w.peerNonce === null && w.body.kind === 'hello' && sentAtMs > lastHeardAt && app.isReader(peer)) {
+        stop.abort(Object.assign(new Error('LOG_RTC_PEER_RESTARTED'), { code: 'LOG_RTC_PEER_RESTARTED' }))
+        notify()
+      }
+      // Otherwise another attempt of the peer's (one it abandoned, or one this attempt never named)
+      return
+    }
     if (w.peerNonce !== null && w.peerNonce !== nonce) return
     if (w.seq <= received && w.nonce === peerNonce) return
-    let ok: boolean
-    try {
-      ok = verifyMLDSA65Sync(hexToBytes(peer), signedBytes(app.logId, { from: peer, to: me, nonce: w.nonce, peerNonce: w.peerNonce, seq: w.seq, body: w.body }), hexToBytes(w.sig))
-    } catch { ok = false }
-    if (!ok || !app.isReader(peer)) return
+    if (!app.isReader(peer)) return
     if (w.nonce !== peerNonce) received = -1
     received = w.seq
+    lastHeardAt = Math.max(lastHeardAt, sentAtMs)
     peerNonce = w.nonce
     if (w.peerNonce === nonce) fixed = true
     if (w.body.kind === 'rtc' && fixed) {
@@ -117,7 +126,7 @@ export function logPeerSignaling(app: LogApplicationSession, peer: string, signa
   void (async () => {
     try {
       for await (const s of app.signals.subscribe({ topics: [LOG_RTC_SIGNAL_TOPIC], signal: done })) {
-        accept(s.authorId, s.payload)
+        accept(s.authorId, s.payload, s.sentAtMs)
         if (done.aborted) break
       }
     } catch { /* the session closed */ }
@@ -216,6 +225,7 @@ export async function connectLogPeer(app: LogApplicationSession, options: Connec
   return {
     peer: options.peer,
     session: connection.session,
+    facts: connection.data,
     live: connection.live,
     signal: connection.signal,
     close: () => connection.close(),
@@ -230,6 +240,8 @@ export async function connectLogPeer(app: LogApplicationSession, options: Connec
  */
 export interface WorkerLogPeerConnection {
   readonly peer: string
+  /** The reliable fact lane, relayed through the page. */
+  readonly facts: PeerFrameLane
   /** Disposable frames over the connection, relayed through the page. */
   readonly live: PeerLiveLane
   readonly signal: AbortSignal
@@ -265,6 +277,7 @@ export async function connectWorkerLogPeer(app: LogApplicationSession, endpoint:
   }))
   return {
     peer: options.peer,
+    facts: connection.data,
     live: connection.live,
     signal: connection.signal,
     getRoute: () => connection.getRoute(),

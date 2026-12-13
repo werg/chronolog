@@ -11,6 +11,9 @@ import type { BuiltinRuntime } from '@chronolog/materializer/builtin-runtime'
 import { createBuiltinRuntime, sqliteProvider } from './builtin-providers.js'
 import { LogBuiltinHints } from './log-builtin-hints.js'
 import { logSignalDomain } from './log-service-runtime.js'
+import { LogSignals, type LogPresenceEntry, type LogSignal, type LogSignalDiagnostics, type LogSignalSendOptions } from './log-signals.js'
+import type { LogSignalBody } from './log-signal-frame.js'
+import { LogPeerMesh, type LogPeerInfo, type LogPeerLinkConnection, type LogPeersIce, type LogPeersOptions } from './log-peer-mesh.js'
 import { captureLogDeriveOptions } from './log-derive-options.js'
 import { ContentAddressedStore, MemoryBytesStore, type BytesStore } from '@chronolog/records'
 import type { CommandOutcomeRecord, FactAssumption, FoldInterruption, JetRegistry } from '@chronolog/kernel'
@@ -407,25 +410,77 @@ export interface LogEvents {
 /** Alias naming the immutable captured-revision contract. */
 export type SnapshotHandle = LogReadView
 
-/** A live signal as a subscriber receives it. */
-export interface LogSignal {
-  readonly topic: string
-  readonly payload: unknown
-  /** The sender's device key (hex). */
-  readonly authorId: string
-  readonly sentAtMs: number
+export type { LogSignal, LogSignalSendOptions, LogSignalDiagnostics, LogPresenceEntry } from './log-signals.js'
+export { LOG_PRESENCE_TOPIC, LOG_RTC_SIGNAL_TOPIC, LOG_ALL_TOPICS, MAX_PRESENCE_STATE_BYTES } from './log-signals.js'
+
+/**
+ * `app.signals`: live signals, each a frame signed by the sending device (`log-signal-frame.ts`)
+ * and verified on receipt whatever path it took; on a private log the payload is sealed under its
+ * key group. Topics are groups: subscribing to a topic (or `join`) joins it, and a frame goes only
+ * to the members that joined its topic, over links among them first and the service relay for
+ * members no link reaches. On a public log guests may listen, and may send when anyone can write
+ * as a guest. Never stored.
+ */
+export interface LogSignalsApi {
+  readonly available: true
+  /** `peers` while the session runs the peer mesh (`peers` option), else `relay`. */
+  readonly delivery: 'peers' | 'relay'
+  /** Sign and send; resolves once handed to links and the relay (no receipt). */
+  send(topic: string, payload: unknown, options?: LogSignalSendOptions): Promise<{ readonly seq: number }>
+  /** Signals of `topics` (every application topic when omitted) until `signal` aborts; joins their groups meanwhile. */
+  subscribe(options?: { readonly topics?: readonly string[]; readonly signal?: AbortSignal }): AsyncIterable<LogSignal>
+  /** Join a topic's group without subscribing (presence says so; the mesh links group members). Returns the leave. */
+  join(topic: string): () => void
+  /** Leave a topic's group once (each `join` counts). */
+  leave(topic: string): void
+  /** Topics this device joined. */
+  joined(): readonly string[]
+  /** Counters of sent, delivered, forwarded and dropped frames (by reason). */
+  diagnostics(): LogSignalDiagnostics
 }
 
-export interface LogSignalSendOptions {
-  /** Deliver only to this device (its key hex, or the SHA-256 hex of it). */
-  readonly to?: string | null
-  readonly stream?: { readonly target?: string }
-  readonly signal?: AbortSignal
-  readonly ttlMs?: number
+/** `app.presence`: one signed, latest-value-per-device presence with a TTL. */
+export interface LogPresenceApi {
+  /** Publish this device's state (JSON, at most 1 KiB; null clears it). */
+  set(state: unknown): Promise<void>
+  /** This device's state as last set. */
+  readonly state: unknown
+  /** Start publishing this device's presence without a state. */
+  start(): void
+  /** The latest unexpired presence of every other device (offline ones until they expire). */
+  list(): readonly LogPresenceEntry[]
+  /** Other devices online now. */
+  online(): readonly LogPresenceEntry[]
+  get(device: string): LogPresenceEntry | undefined
+  onChange(listener: (entries: readonly LogPresenceEntry[]) => void): () => void
+  readonly ttlMs: number
 }
+
+/** `app.peers`: the peer mesh's links (empty, and `connect` refused, without the `peers` option). */
+export interface LogPeersApi {
+  readonly enabled: boolean
+  /** Linked peers now. */
+  list(): readonly LogPeerInfo[]
+  onChange(listener: (peers: readonly LogPeerInfo[]) => void): () => void
+  /** The open link to `peer`: a `LogPeerConnection` (its `session` has `app:*` streams and media) or, in a Worker, a `WorkerLogPeerConnection`. */
+  connection(peer: string): LogPeerLinkConnection | undefined
+  /** Link `peer` beside the neighbourhood until `signal` aborts (the peer must ask too, or have room); resolves once open. */
+  connect(peer: string, options?: { readonly signal?: AbortSignal }): Promise<LogPeerLinkConnection>
+  /** Resolves once every link's fact exchange is idle. */
+  settled(): Promise<void>
+  /**
+   * Replace the ICE input (`peers.ice`) for the dials from now on, for example when the host's
+   * TURN credentials were renewed. Open links keep theirs.
+   */
+  setIce(ice: LogPeersIce | undefined): void
+}
+
+export type { LogPeerInfo, LogPeerLinkConnection, LogPeersIce, LogPeersOptions } from './log-peer-mesh.js'
+export { wantedNeighbours, DEFAULT_MAX_NEIGHBOURS } from './log-peer-mesh.js'
 
 const SIGNAL_POLL_WAIT_MS = 20_000
-const sha256Hex = async (text: string) => bytesToHex(new Uint8Array(await globalThis.crypto.subtle.digest('SHA-256', Uint8Array.from(utf8(text)))))
+/** After a long poll that returned signals, the next one waits this long (each poll is signed). */
+const SIGNAL_POLL_GATHER_MS = 200
 
 interface StoredOperation {
   readonly domain: string
@@ -551,6 +606,15 @@ export interface OpenLogApplicationOptions {
    * publications by elapsed time (default 0); a withdrawal does not wait.
    */
   readonly checkpoints?: { readonly trust?: 'admins' | 'none'; readonly publishEvery?: number; readonly minIntervalMs?: number }
+  /**
+   * Run the peer mesh: link online readers directly (WebRTC) and carry facts and signals over the
+   * links (`log-peer-mesh.ts`). `ice` is the page's ICE input (an `RTCConfiguration`, or a function
+   * returning one per dial, e.g. from the host's ICE endpoint); a session in a Worker passes the
+   * page's `endpoint`. Off by default. See docs/PAGE_PEERS.md.
+   */
+  readonly peers?: LogPeersOptions
+  /** Presence (`app.presence`): how long a published state lives (default 30 s; refreshed every third of it). */
+  readonly presence?: { readonly ttlMs?: number }
 }
 
 const outcomeOf = (opId: string, revision: LogRevision, outcomes: readonly CommandOutcomeRecord[]): LogMaterialized => {
@@ -897,7 +961,78 @@ export class LogApplicationSession {
       app.#changeWatch = true
       app.#startSignalLoop()
     }
+    if (options.peers !== undefined) app.#startMesh(options.peers)
     return app
+  }
+
+  // ── The peer mesh (`peers` option) ──
+
+  #mesh: LogPeerMesh | null = null
+  #peersApi: LogPeersApi | null = null
+  #ice: LogPeersIce | undefined
+
+  /** The ICE configuration for the next dial (a provider is asked each time). */
+  async #iceConfiguration(): Promise<RTCConfiguration | undefined> {
+    const ice = this.#ice
+    if (ice === undefined) return undefined
+    const configuration = typeof ice === 'function' ? await ice() : ice
+    if (configuration === null || typeof configuration !== 'object') throw Object.assign(new Error('LOG_PEERS_ICE_INVALID'), { code: 'LOG_PEERS_ICE_INVALID' })
+    return configuration
+  }
+
+  #startMesh(options: LogPeersOptions): void {
+    const app = this
+    this.#ice = options.ice
+    this.#mesh = new LogPeerMesh({
+      publicKeyHex: this.publicKeyHex,
+      session: this.session,
+      signals: this.#signalsEngine,
+      lifetime: this.signal,
+      now: this.#openOptions.now ?? Date.now,
+      isReader: device => app.isReader(device),
+      peerMayRead: (device, domain) => {
+        const spec = app.session.peerDomain(domain)
+        if (spec === undefined || !app.isReader(device)) return false
+        return spec.label === 'public' || app.holdsGroup(spec.label, device)
+      },
+      selfReads: domain => {
+        const spec = app.session.peerDomain(domain)
+        return spec !== undefined && (spec.label === 'public' || app.session.getGroupKey(spec.label) !== null)
+      },
+      connect: async (peer, signal) => {
+        const { connectLogPeer, connectWorkerLogPeer } = await import('./log-rtc.js')
+        const configuration = await app.#iceConfiguration()
+        const common = {
+          peer, signal,
+          ...(configuration !== undefined ? { configuration } : {}),
+          ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+        }
+        if (options.endpoint !== undefined) return connectWorkerLogPeer(app, options.endpoint, common)
+        return connectLogPeer(app, { ...common, ...(options.createPeerConnection !== undefined ? { createPeerConnection: options.createPeerConnection } : {}) })
+      },
+    }, options)
+  }
+
+  /**
+   * The peer mesh (`peers` option): the members this device links directly, and the links
+   * themselves (`connection(peer)` for `app:*` streams and media; `connect(peer)` asks for a link
+   * beside the neighbourhood, as a call does). Facts and signals ride the links on their own.
+   */
+  get peers(): LogPeersApi {
+    if (this.#peersApi !== null) return this.#peersApi
+    const app = this
+    return this.#peersApi = {
+      get enabled() { return app.#mesh !== null },
+      list: () => app.#mesh?.list() ?? [],
+      onChange: listener => app.#mesh?.onChange(listener) ?? (() => undefined),
+      connection: peer => app.#mesh?.connection(peer),
+      connect: (peer, options) => app.#mesh === null ? Promise.reject(Object.assign(new Error('LOG_PEERS_DISABLED'), { code: 'LOG_PEERS_DISABLED' })) : app.#mesh.connect(peer, options),
+      settled: () => app.#mesh?.settled() ?? Promise.resolve(),
+      setIce: ice => {
+        if (app.#mesh === null) throw Object.assign(new Error('LOG_PEERS_DISABLED'), { code: 'LOG_PEERS_DISABLED' })
+        app.#ice = ice
+      },
+    }
   }
 
   /** Diagnostics for any `JetRegistry` attached to this session (`null` when no jets are registered). */
@@ -2409,7 +2544,16 @@ export class LogApplicationSession {
   #emitStatus(): void {
     const status = this.status
     for (const l of this.#statusListeners) l(status)
+    // Who may signal and who is a reader follow the authority this sync may have advanced
+    const authority = this.session.authority?.size ?? 0
+    if (authority !== this.#authoritySeen) {
+      this.#authoritySeen = authority
+      this.#signalEngine?.authorityChanged()
+      this.#mesh?.refresh()
+    }
   }
+
+  #authoritySeen = -1
 
   setOnline(online: boolean): void {
     this.session.setOnline(online)
@@ -2571,9 +2715,10 @@ export class LogApplicationSession {
     }
   }
 
-  #noteRetryAfter(err: unknown): void {
+  /** Hold requests until a refusal's Retry-After has passed, counted from when the refused request was sent (`from`). */
+  #noteRetryAfter(err: unknown, from = Date.now()): void {
     const ms = (err as { retryAfterMs?: unknown } | null)?.retryAfterMs
-    if (typeof ms === 'number' && Number.isFinite(ms) && ms > 0) this.#retryAt = Math.max(this.#retryAt, Date.now() + ms)
+    if (typeof ms === 'number' && Number.isFinite(ms) && ms > 0) this.#retryAt = Math.max(this.#retryAt, from + ms)
   }
 
   /** Sync after `delayMs` (sooner if one is already due sooner). */
@@ -2804,12 +2949,38 @@ export class LogApplicationSession {
     await this.session.syncFromStore()
   }
 
-  // ── Live signals over the log service's relay ──
+  // ── Live signals and presence: signed frames over links first, the service relay for the rest ──
 
-  readonly #signalSubscribers = new Set<{ readonly topics: ReadonlySet<string> | null; push(s: LogSignal): void }>()
+  #signalEngine: LogSignals | null = null
   #signalLoopRunning = false
   #signalWatchStop: AbortController | null = null
-  #selfDigest: Promise<string> | null = null
+
+  /** The signal and presence engine (`log-signals.ts`), made on first use. */
+  get #signalsEngine(): LogSignals {
+    if (this.#signalEngine !== null) return this.#signalEngine
+    const app = this
+    const now = this.#openOptions.now ?? Date.now
+    this.#signalEngine = new LogSignals({
+      logId: this.logId,
+      publicKeyHex: this.publicKeyHex,
+      signingSeed: this.identity.signingSeed,
+      lifetime: this.signal,
+      now,
+      mayUseSignals: author => app.#mayUseSignals(author),
+      isReader: device => app.isReader(device),
+      seal: (topic, text) => app.#sealSignal(topic, text),
+      open: (topic, body) => app.#openSignal(topic, body),
+      relay: async (topic, frame, to) => { await app.session.sendSignal(topic, { f: frame }, { to }) },
+      wakeRelay: () => app.#startSignalLoop(),
+    }, this.#openOptions.presence?.ttlMs !== undefined ? { presenceTtlMs: this.#openOptions.presence.ttlMs } : {})
+    return this.#signalEngine
+  }
+
+  /** Who may send signals here: a reader, or anyone on a log whose signal domain is public and open to guest writes (as the relay admits). */
+  #mayUseSignals(author: string): boolean {
+    if (this.isReader(author)) return true
+    return logSignalDomain(this.genesis)?.label === 'public' && this.guestWrites()?.who === 'anyone'
+  }
 
   /** The group a private log's signals are sealed under (its default domain's), or null when public. */
   #signalGroup(): string | null {
@@ -2821,29 +2992,32 @@ export class LogApplicationSession {
     return utf8(`chronolog/signal/v1:${this.logId}:${topic}`)
   }
 
-  async #sealSignal(topic: string, body: { readonly payload: unknown; readonly to: string | null }): Promise<unknown> {
+  async #sealSignal(topic: string, text: string): Promise<LogSignalBody> {
     const group = this.#signalGroup()
-    if (group === null) return { v: 1, clear: body }
+    if (group === null) return { kind: 'clear', text }
     const held = this.session.getGroupKey(group)
     if (held === null) throw Object.assign(new Error('SIGNAL_KEY_MISSING'), { code: 'SIGNAL_KEY_MISSING' })
-    const sealed = await encryptEpochPayload(held.key, BigInt(held.epoch), utf8(JSON.stringify(body)), this.#signalAad(topic))
-    return { v: 1, group, epoch: held.epoch, nonce: bytesToHex(sealed.nonce), ciphertext: bytesToHex(sealed.ciphertext) }
+    const sealed = await encryptEpochPayload(held.key, BigInt(held.epoch), utf8(text), this.#signalAad(topic))
+    return { kind: 'sealed', group, epoch: held.epoch, nonce: sealed.nonce, ciphertext: sealed.ciphertext }
   }
 
-  async #openSignal(topic: string, wire: unknown): Promise<{ readonly payload: unknown; readonly to: string | null } | null> {
-    const w = wire as { v?: unknown; clear?: { payload: unknown; to: string | null }; group?: unknown; epoch?: unknown; nonce?: unknown; ciphertext?: unknown } | null
-    if (w === null || typeof w !== 'object' || w.v !== 1) return null
+  async #openSignal(topic: string, body: LogSignalBody): Promise<string | null> {
     const group = this.#signalGroup()
-    if (group === null) return w.clear !== undefined && w.clear !== null && typeof w.clear === 'object' ? w.clear : null
-    if (w.group !== group || typeof w.epoch !== 'number' || typeof w.nonce !== 'string' || typeof w.ciphertext !== 'string') return null
-    const held = this.session.getGroupKey(group, w.epoch)
+    if (group === null) return body.kind === 'clear' ? body.text : null
+    if (body.kind !== 'sealed' || body.group !== group) return null
+    const held = this.session.getGroupKey(group, body.epoch)
     if (held === null) return null
     try {
-      const plain = await decryptEpochPayload(held.key, { epoch: BigInt(w.epoch), nonce: hexToBytes(w.nonce), ciphertext: hexToBytes(w.ciphertext) }, this.#signalAad(topic))
-      return JSON.parse(new TextDecoder().decode(plain)) as { payload: unknown; to: string | null }
+      const plain = await decryptEpochPayload(held.key, { epoch: BigInt(body.epoch), nonce: body.nonce, ciphertext: body.ciphertext }, this.#signalAad(topic))
+      return new TextDecoder().decode(plain)
     } catch {
       return null
     }
+  }
+
+  /** Whether the relay loop has something to deliver to: signals, presence or change notices. */
+  #relayWanted(): boolean {
+    return (this.#signalEngine?.listening ?? false) || (this.session.canWatchSignals && this.#changeWatch)
   }
 
   /**
@@ -2870,7 +3044,7 @@ export class LogApplicationSession {
 
   /** A grant can wake a denied listener early. Keep a timer: the host can lift a suspension without an authority fact. */
   async #waitForSignalRetry(delayMs: number, deniedAt?: number): Promise<void> {
-    if (this.#closed || (this.#signalSubscribers.size === 0 && !this.#changeWatch)) return
+    if (this.#closed || !this.#relayWanted()) return
     const stop = new AbortController()
     this.#signalWatchStop = stop
     await new Promise<void>(resolve => {
@@ -2899,8 +3073,6 @@ export class LogApplicationSession {
     let pollUntil = 0
     let streamFailures = 0
     let failures = 0
-    this.#selfDigest ??= sha256Hex(this.publicKeyHex)
-    const self = await this.#selfDigest
     let delivering: Promise<void> = Promise.resolve()
     const deliver = (signals: readonly RelayedSignal[]) => {
       delivering = delivering.then(async () => {
@@ -2910,20 +3082,18 @@ export class LogApplicationSession {
             this.#kick(0)
             continue
           }
-          const opened = await this.#openSignal(relayed.topic, relayed.payload)
-          if (opened === null) continue
-          if (opened.to !== null && opened.to !== this.publicKeyHex && opened.to !== self) continue
-          const signal: LogSignal = { topic: relayed.topic, payload: opened.payload, authorId: relayed.from, sentAtMs: relayed.sentAtMs }
-          for (const sub of this.#signalSubscribers) if (sub.topics === null || sub.topics.has(signal.topic)) sub.push(signal)
+          // A signed frame: verified whoever relayed it (`relayed.from` is not trusted)
+          await this.#signalEngine?.receiveRelayed(relayed.payload)
         }
       })
     }
-    while (!this.#closed && (this.#signalSubscribers.size > 0 || (watch && this.#changeWatch))) {
+    while (!this.#closed && this.#relayWanted()) {
       if (this.#retryAt > Date.now()) {
         await this.#waitForSignalRetry(Math.min(2_147_483_647, this.#retryAt - Date.now()))
         continue
       }
       const authorityCount = this.session.authority?.size ?? 0
+      const requestedAt = Date.now()
       try {
         if (watch && Date.now() >= pollUntil) {
           // Pushed by the service until the stream ends; then reconnect from the cursor
@@ -2953,10 +3123,12 @@ export class LogApplicationSession {
         ring = res.ring
         after = res.cursor
         deliver(res.signals)
+        // Each poll is a signed request: on a busy log, gather what arrives for a moment first
+        if (res.signals.length > 0) await this.#waitForSignalRetry(SIGNAL_POLL_GATHER_MS)
       } catch (err) {
         this.#signalWatchStop = null
         if (this.#closed) break
-        this.#noteRetryAfter(err)
+        this.#noteRetryAfter(err, requestedAt)
         const message = (err as Error | null)?.message
         if (message === 'SIGNAL_WATCH_UNAVAILABLE') {
           // No pushed stream now: long-poll, and try the stream again later.
@@ -2973,51 +3145,54 @@ export class LogApplicationSession {
   }
 
   /**
-   * Live signals: ephemeral messages between readers. On a public log guests may listen, and may
-   * send when anyone can write as a guest. Never stored. On a private log they are sealed under
-   * its key group, so the service relays ciphertext. `send` resolves once the service took the signal; `subscribe` yields signals from
-   * other devices until its `signal` aborts or the session closes.
+   * Live signals: ephemeral messages between readers, each a frame signed by the sending device
+   * (`log-signal-frame.ts`) and verified on receipt whatever path it took. On a private log the
+   * payload is sealed under its key group. Topics are groups: subscribing to a topic (or `join`)
+   * joins it, and a frame goes only to the members that joined its topic, over links among them
+   * first and the service relay for members no link reaches. On a public log guests may listen,
+   * and may send when anyone can write as a guest. Never stored.
    */
-  readonly signals = {
-    available: true,
-    delivery: 'relay' as const,
-    send: async (topic: string, payload: unknown, options: LogSignalSendOptions = {}): Promise<{ readonly seq: number }> => {
-      options.signal?.throwIfAborted()
-      const to = options.to ?? options.stream?.target ?? null
-      const res = await this.session.sendSignal(topic, await this.#sealSignal(topic, { payload: payload ?? null, to }))
-      return { seq: res.seq }
-    },
-    subscribe: (options: { readonly topics?: readonly string[]; readonly signal?: AbortSignal; readonly mode?: string } = {}): AsyncIterable<LogSignal> => {
-      const self = this
-      return {
-        async *[Symbol.asyncIterator]() {
-          const queue: LogSignal[] = []
-          let wake: (() => void) | null = null
-          const sub = { topics: options.topics === undefined ? null : new Set(options.topics), push(s: LogSignal) { queue.push(s); wake?.() } }
-          const end = () => wake?.()
-          self.#signalSubscribers.add(sub)
-          options.signal?.addEventListener('abort', end, { once: true })
-          self.signal.addEventListener('abort', end, { once: true })
-          self.#startSignalLoop()
-          try {
-            for (;;) {
-              while (queue.length > 0) yield queue.shift()!
-              if (options.signal?.aborted === true || self.#closed) return
-              await new Promise<void>(resolve => {
-                wake = resolve
-              })
-              wake = null
-            }
-          } finally {
-            self.#signalSubscribers.delete(sub)
-            // The last subscriber left: stop the stream unless it also carries change notices
-            if (self.#signalSubscribers.size === 0 && !self.#changeWatch) self.#signalWatchStop?.abort()
-            options.signal?.removeEventListener('abort', end)
-            self.signal.removeEventListener('abort', end)
-          }
-        },
-      }
-    },
+  #signalsApi: LogSignalsApi | null = null
+  #presenceApi: LogPresenceApi | null = null
+
+  get signals(): LogSignalsApi {
+    if (this.#signalsApi !== null) return this.#signalsApi
+    const app = this
+    return this.#signalsApi = {
+      available: true,
+      get delivery() { return app.#mesh === null ? 'relay' : 'peers' },
+      send: (topic, payload, options = {}) => app.#signalsEngine.send(topic, payload, options),
+      subscribe: (options = {}) => app.#signalsEngine.subscribe(options),
+      join: topic => {
+        const leave = app.#signalsEngine.join(topic)
+        app.#signalsEngine.presence.start()
+        return leave
+      },
+      leave: topic => { app.#signalsEngine.leave(topic) },
+      joined: () => app.#signalsEngine.joined(),
+      diagnostics: () => app.#signalsEngine.diagnostics(),
+    }
+  }
+
+  /**
+   * One presence for the log: each member's signed state (online, an optional user-defined JSON
+   * value of at most 1 KiB, the topics it joined, its links) with a TTL, latest value per device.
+   * Publishing starts with `set`, a `join`, a subscription or the peer mesh, and is refreshed before
+   * the TTL runs out; a newly linked neighbour receives the current set when the link opens.
+   */
+  get presence(): LogPresenceApi {
+    if (this.#presenceApi !== null) return this.#presenceApi
+    const app = this
+    return this.#presenceApi = {
+      set: state => app.#signalsEngine.presence.set(state),
+      get state() { return app.#signalsEngine.presence.state },
+      start: () => { app.#signalsEngine.presence.start() },
+      list: () => app.#signalsEngine.presence.entries(),
+      online: () => app.#signalsEngine.presence.online(),
+      get: device => app.#signalsEngine.presence.get(device),
+      onChange: listener => app.#signalsEngine.presence.onChange(listener),
+      get ttlMs() { return app.#signalsEngine.presence.ttlMs },
+    }
   }
 
   /**
@@ -3390,6 +3565,10 @@ export class LogApplicationSession {
     this.#closed = true
     this.#visibilityDocument?.removeEventListener('visibilitychange', this.#visibilityChanged)
     this.#hints?.close()
+    // Tell the others this device left (bounded: a closing page does not wait on the network)
+    const leaving = this.#signalEngine?.presence.leave()
+    if (leaving !== undefined) await Promise.race([leaving, new Promise(resolve => setTimeout(resolve, 500))])
+    await this.#mesh?.close()
     this.#lifetime.abort(new Error('SESSION_CLOSED'))
     await Promise.all([...this.#scratchpads].map(branch => branch.close()))
     this.#signalWatchStop?.abort()

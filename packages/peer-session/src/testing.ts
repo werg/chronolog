@@ -26,4 +26,5 @@ export {
 } from './test-harness.js'
 export { encodeSnapshotBundle, openSnapshotBundle, snapshotCoverage } from './snapshot-codec.js'
 export type { OpenedSnapshotBundle, SnapshotBundleHeader, SnapshotCasNode, SnapshotCoverage } from './snapshot-codec.js'
+export { createMemoryRtcNetwork, type MemoryRtcNetwork } from './memory-rtc.js'
 export { memoryFrameLanePair } from './log-peer-facts.js'

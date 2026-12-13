@@ -186,6 +186,14 @@ const mutations: Record<string, readonly [Mutation, ...Mutation[]]> = {
     ['a fold reading content its fact does not declare', 'CanFoldB(i) == ~fault /\\ (status[i] = "refused" \\/ ~Reads(i) \\/ heldB)', 'CanFoldB(i) == ~fault /\\ (status[i] = "refused" \\/ kind[i] = "plain" \\/ heldB)', 'NoWaitOnUnpublished'],
     ['an undeclared read decided by what the device holds', "/\\ outB' = [outB EXCEPT ![cursorB + 1] = Verdict(cursorB + 1)]", "/\\ outB' = [outB EXCEPT ![cursorB + 1] = IF kind[cursorB + 1] = \"undeclared\" /\\ heldB THEN \"accepted\" ELSE Verdict(cursorB + 1)]", 'NoFaultDecides'],
   ],
+  PeerFactDelivery: [
+    // Facts from peers settling on arrival: a member settles past the service's watermark
+    ['a peer-delivered fact advancing the watermark', "/\\ held' = [held EXCEPT ![n] = held[n] \\cup {i}]\n  /\\ UNCHANGED <<notarized, wm, forged, pcur, mwm>>", "/\\ held' = [held EXCEPT ![n] = held[n] \\cup {i}]\n  /\\ mwm' = [mwm EXCEPT ![n] = Max(mwm[n], i)]\n  /\\ UNCHANGED <<notarized, wm, forged, pcur>>", 'SettledBelowServiceWatermark'],
+    // Peer ingest moving the pull cursor: the next pull skips facts no peer gave
+    ['a peer-delivered fact advancing the pull cursor', "/\\ held' = [held EXCEPT ![n] = held[n] \\cup {i}]\n  /\\ UNCHANGED <<notarized, wm, forged, pcur, mwm>>", "/\\ held' = [held EXCEPT ![n] = held[n] \\cup {i}]\n  /\\ pcur' = [pcur EXCEPT ![n] = Max(pcur[n], i)]\n  /\\ UNCHANGED <<notarized, wm, forged, mwm>>", 'SettledComplete'],
+    ['sending a private fact to a member outside its key group', "/\\ i \\in held[m]\n  /\\ Reads(n, i)\n", "/\\ i \\in held[m]\n", 'PrivateOnlyToReaders'],
+    ['accepting an entry without checking its receipt', "/\\ forged' = forged\n", "/\\ forged' = [forged EXCEPT ![n] = TRUE]\n", 'OnlyReceipted'],
+  ],
   PartitionConsensusAndFastInterpreters: [
     ['open partition P2 write mutating P1 settled prefix', '/\\ p2OpenWrites\' = p2OpenWrites + 1\n  /\\ UNCHANGED <<p1SettledCount, p1ClosedMs, p1PrefixHash, smrHeight, smrPrefix, crossWriteBlocked>>', '/\\ p2OpenWrites\' = p2OpenWrites + 1\n  /\\ p1PrefixHash\' = 0\n  /\\ UNCHANGED <<p1SettledCount, p1ClosedMs, smrHeight, smrPrefix, crossWriteBlocked>>', 'DisjointPartitionIsolation'],
     ['allowing cross-scope write across P1 and P2', '/\\ crossWriteBlocked = TRUE\n  /\\ UNCHANGED vars', '/\\ crossWriteBlocked\' = FALSE\n  /\\ UNCHANGED <<p1SettledCount, p1ClosedMs, p1PrefixHash, p2OpenWrites, smrHeight, smrPrefix>>', 'NoCrossScopeWrite'],

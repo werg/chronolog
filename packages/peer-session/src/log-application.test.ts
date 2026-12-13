@@ -1420,6 +1420,16 @@ describe('a session served over a message port', () => {
     await expect(remote.extensions.call('missing')).rejects.toMatchObject({ code: 'LOG_OWNER_METHOD_REFUSED' })
     // Signals go through the owner's session
     expect((await remote.signals.send('ping', { over: 'the port' })).seq).toBeGreaterThan(0)
+    // Joins and presence go through the owner's session too; a detached attachment's joins end
+    expect(remote.signals.delivery).toBe('relay')
+    expect(remote.peers.enabled).toBe(false)
+    const leaveRoom = await remote.signals.join('room')
+    expect(app.signals.joined()).toContain('room')
+    await remote.presence.set({ name: 'port' })
+    expect(app.presence.state).toEqual({ name: 'port' })
+    expect(remote.presence.list()).toEqual(app.presence.list())
+    leaveRoom()
+    await vi.waitFor(() => expect(app.signals.joined()).not.toContain('room'))
     // Content calls take an AbortSignal (honored on this side; it cannot cross the port)
     const bytes = new TextEncoder().encode('a photo')
     const photo = await remote.content.put(bytes, { mediaType: 'image/png', visibility: 'public', signal: new AbortController().signal })

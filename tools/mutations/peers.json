@@ -1,0 +1,42 @@
+[
+  {
+    "id": "peers-entry-unchecked",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "valid = e.pruned !== true && validReceiptedEntry(genesis, spec, e) && (",
+    "replace": "valid = e.pruned !== true && (",
+    "suite": "packages/peer-session/src/log-peer-facts.test.ts",
+    "test": "rejects a forged receipted entry and an unsigned fact from a peer, and reports the violation"
+  },
+  {
+    "id": "peers-private-to-non-reader",
+    "source": "packages/peer-session/src/log-peer-facts.ts",
+    "find": "if (this.#closed || !this.#o.selfReads(domain) || !this.#o.peerMayRead(domain)) return",
+    "replace": "if (this.#closed || !this.#o.selfReads(domain)) return",
+    "suite": "packages/peer-session/src/log-peer-facts.test.ts",
+    "test": "sends a private domain only to a peer that may read it"
+  },
+  {
+    "id": "peers-signal-signature-ignored",
+    "source": "packages/peer-session/src/log-signal-frame.ts",
+    "find": "if (!ok) throw new LogSignalFrameError('SIGNAL_SIGNATURE_INVALID')",
+    "replace": "if (!ok && ok) throw new LogSignalFrameError('SIGNAL_SIGNATURE_INVALID')",
+    "suite": "packages/peer-session/src/log-signals.test.ts",
+    "test": "rejects frames a relay forged or altered, and delivers the genuine ones"
+  },
+  {
+    "id": "peers-group-frame-to-everyone",
+    "source": "packages/peer-session/src/log-signals.ts",
+    "find": "if (peer === from || peer === frame.author || (!presence && !recipients.has(peer))) continue",
+    "replace": "if (peer === from || peer === frame.author) continue",
+    "suite": "packages/peer-session/src/log-signals.test.ts",
+    "test": "delivers group frames over the links to the group members only, and over the relay to a member no link reaches"
+  },
+  {
+    "id": "peers-keeps-removed-member",
+    "source": "packages/peer-session/src/log-peer-mesh.ts",
+    "find": "if (!this.#host.isReader(peer)) { this.#retire(peer, link); continue }",
+    "replace": "if (!this.#host.isReader(peer)) { continue }",
+    "suite": "packages/peer-session/src/log-peer-mesh.test.ts",
+    "test": "drops the link to a member removed from the log at once"
+  }
+]

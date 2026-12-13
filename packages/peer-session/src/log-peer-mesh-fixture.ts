@@ -1,0 +1,187 @@
+/**
+ * A page log for peer-mesh tests: a log service in process, `n` member devices on an in-memory
+ * WebRTC network (`createMemoryRtcNetwork`), and per-device gates on the service (pause fact pulls,
+ * mute relay sends, rewrite what the relay hands a device). The real rendezvous (signed frames
+ * through the relay, pushed as a deployed service pushes them), negotiation, lanes and fact
+ * protocol run on it.
+ */
+import { utf8 } from '@chronolog/canonical'
+import { QuickJsSandbox } from '@chronolog/materializer'
+import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
+import { afterEach, expect } from 'vitest'
+import { LogApplicationSession } from './log-application.js'
+import { wantedNeighbours } from './log-peer-mesh.js'
+import { LOG_SERVICE_METHODS, LogService, LogSession, admitPrincipal, createLog, createLogIdentity, generateEpochKey, groupEpoch, type LogServiceApi, type RelayedSignal } from './log-session.js'
+import { createMemoryRtcNetwork } from './memory-rtc.js'
+import { serveWorkerWebRtcConnections } from './worker-transport.js'
+
+export type Identity = ReturnType<typeof createLogIdentity>
+
+/** Service calls that pull facts: a paused device's are refused, so whatever it gets came over links. */
+const PULLS = new Set<string>(['pullAfter', 'getEntriesByFactIds', 'reconcileUnsequenced', 'boot'])
+
+export interface Gate {
+  paused: boolean
+  refused: number
+  /** Rewrite what the relay hands this device (a forging relay). */
+  relay?: (signals: readonly RelayedSignal[]) => readonly RelayedSignal[]
+  /** Fail this device's relay sends (it dropped off the network). */
+  muted?: boolean
+}
+
+/** A host's pushed signal streams (`watchSignals`), as a deployed service serves them over a socket. */
+function pushHub(service: LogService) {
+  const watchers = new Set<{ logId: string; signerHex: string; push: (signals: readonly RelayedSignal[]) => void }>()
+  service.signalListener = (logId, signal) => {
+    for (const w of watchers) if (w.logId === logId && signal.from !== w.signerHex && (signal.to === null || signal.to === w.signerHex)) w.push([signal])
+  }
+  return watchers
+}
+
+function gatedHost(service: LogService, watchers: ReturnType<typeof pushHub>, gate: Gate): LogServiceApi {
+  const methods: Record<string, unknown> = Object.fromEntries(LOG_SERVICE_METHODS.map(m => [m, (...args: unknown[]) => {
+    if (gate.paused && PULLS.has(m)) {
+      gate.refused += 1
+      return Promise.reject(new Error('PULL_PAUSED'))
+    }
+    if (m === 'sendSignal' && gate.muted === true) return Promise.reject(new Error('OFFLINE'))
+    return (service[m] as (...a: unknown[]) => unknown)(...args)
+  }]))
+  const relayed = (signals: readonly RelayedSignal[]) => gate.relay === undefined ? signals : gate.relay(signals)
+  methods.watchSignals = async (request: Parameters<LogService['authorizeSignalWatch']>[0], onSignals: (b: { ring: string; cursor: number; signals: readonly RelayedSignal[] }) => void, signal: AbortSignal) => {
+    const first = await service.authorizeSignalWatch(request)
+    onSignals({ ...first, signals: relayed(first.signals) })
+    let cursor = first.cursor
+    const w = {
+      logId: request.logId, signerHex: first.signerHex,
+      push: (signals: readonly RelayedSignal[]) => {
+        cursor = Math.max(cursor, ...signals.map(x => x.seq))
+        // Pushed after the send returns, as over a socket
+        setTimeout(() => onSignals({ ring: first.ring, cursor, signals: relayed(signals) }), 0)
+      },
+    }
+    watchers.add(w)
+    await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }))
+    watchers.delete(w)
+  }
+  return methods as unknown as LogServiceApi
+}
+
+export const SECRET = 'c3'.repeat(32)
+const PROGRAM = 'export default { reduce(state, tx) { return { ok: true, state: [...(state ?? []), tx.payload] } }, query(state) { return state ?? [] } }'
+
+export interface Page {
+  readonly service: LogService
+  readonly identities: readonly Identity[]
+  readonly apps: LogApplicationSession[]
+  readonly gates: Gate[]
+  readonly stores: MemoryBytesStore[]
+  readonly network: ReturnType<typeof createMemoryRtcNetwork>
+  readonly secretKey: Uint8Array
+  /** Times each device's ICE provider was asked (`iceProvider`). */
+  readonly iceCalls: readonly number[]
+  open(i: number, peers?: boolean): Promise<LogApplicationSession>
+  close(): Promise<void>
+}
+
+const opened: Page[] = []
+/** Close every page a test opened (call once per test file). */
+export function closePagesAfterEach(): void {
+  afterEach(async () => {
+    for (const page of opened.splice(0)) await page.close()
+  })
+}
+
+/**
+ * A page of `n` devices: the owner (0) and `writers` writers hold the private `secret` domain's key
+ * (policy: writers and up); the rest are readers. Every device runs the mesh unless `mesh` is false.
+ */
+export async function meshPage(n: number, options: { readonly writers?: number; readonly mesh?: boolean; readonly presenceTtlMs?: number; readonly lingerMs?: number; readonly workers?: readonly number[]; readonly iceProvider?: boolean } = {}): Promise<Page> {
+  const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+  const identities = Array.from({ length: n }, () => createLogIdentity())
+  const owner = identities[0]!
+  const secretKey = generateEpochKey()
+  const genesis = await createLog(service, {
+    watermarkLagMs: 0,
+    creator: owner,
+    domains: [
+      { domain: 'feed', label: 'public', isDefaultDomain: true, topics: ['feed'], order: 'arrival' },
+      { domain: 'secret', label: SECRET, isDefaultDomain: false, topics: ['notes'], order: 'arrival' },
+    ],
+    initialAuthority: [{ relation: 'group_policy', group: SECRET, policy: { roles: ['writer'] } }],
+    initialGroups: [groupEpoch(SECRET, secretKey)],
+  })
+  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+  const setup = new LogSession({ logId: genesis.logId, identity: owner, host: service, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() } })
+  setup.setGroupKey(SECRET, 1, secretKey)
+  await setup.bootFromHost()
+  const module = `cas:sha256-${await cas.put(utf8(PROGRAM), [], 'public')}`
+  for (const [domain, topic] of [['feed', 'feed'], ['secret', 'notes']] as const) {
+    expect((await setup.bindTopic({ domain, topic, module, initialState: [] })).ok).toBe(true)
+  }
+  const writers = options.writers ?? n - 1
+  for (let i = 1; i < n; i++) {
+    await admitPrincipal(service, genesis.logId, { admitter: owner, principalHex: identities[i]!.publicKeyHex, role: i <= writers ? 'writer' : 'reader' })
+  }
+  const network = createMemoryRtcNetwork()
+  const watchers = pushHub(service)
+  const gates = identities.map((): Gate => ({ paused: false, refused: 0 }))
+  const stores = identities.map(() => new MemoryBytesStore())
+  const apps: LogApplicationSession[] = []
+  const iceCalls = identities.map(() => 0)
+  /** The page's ICE input: a fixed configuration, or (`iceProvider`) one fetched per dial with a fresh TURN credential. */
+  const iceFor = (i: number) => options.iceProvider !== true
+    ? { iceServers: [{ urls: 'stun:stun.example.test' }] }
+    : () => Promise.resolve({ iceServers: [{ urls: 'turn:turn.example.test', username: `device-${i}`, credential: `call-${++iceCalls[i]!}` }], iceTransportPolicy: 'relay' as const })
+  const cleanups: (() => Promise<void> | void)[] = []
+  /** How device `i` opens links: natively, or (`workers`) from a Worker through the page that holds the connections. */
+  const connector = (i: number) => {
+    if (options.workers?.includes(i) !== true) return { createPeerConnection: network.createPeerConnection(String(i)) }
+    const channel = new MessageChannel()
+    channel.port1.start()
+    channel.port2.start()
+    const served = serveWorkerWebRtcConnections(channel.port2, { createPeerConnection: network.createPeerConnection(String(i)) })
+    cleanups.push(async () => { await served.close(); channel.port1.close(); channel.port2.close() })
+    return { endpoint: channel.port1 }
+  }
+  const page: Page = {
+    service, identities, apps, gates, stores, network, secretKey, iceCalls,
+    async open(i, peers = options.mesh !== false) {
+      const app = await LogApplicationSession.open({
+        genesis, identity: identities[i]!, host: gatedHost(service, watchers, gates[i]!), store: stores[i]!, syncIntervalMs: 0,
+        ...(options.presenceTtlMs !== undefined ? { presence: { ttlMs: options.presenceTtlMs } } : {}),
+        ...(peers ? { peers: { ...connector(i), ice: iceFor(i), retry: { baseMs: 50, maxMs: 400 }, lingerMs: options.lingerMs ?? 500, timeoutMs: 10_000 } } : {}),
+      })
+      if (i <= writers) app.session.setGroupKey(SECRET, 1, secretKey)
+      await app.sync()
+      apps[i] = app
+      return app
+    },
+    async close() {
+      await Promise.all(apps.map(app => app?.close().catch(() => undefined)))
+      for (const cleanup of cleanups.splice(0)) await cleanup()
+    },
+  }
+  opened.push(page)
+  for (let i = 0; i < n; i++) await page.open(i)
+  return page
+}
+
+/** The network's links as index pairs, and what the ring overlay wants among `members`. */
+export function expectedLinks(page: Page, members: readonly number[], max = 8): string[] {
+  const keys = members.map(i => page.identities[i]!.publicKeyHex)
+  const index = new Map(members.map(i => [page.identities[i]!.publicKeyHex, i]))
+  const out = new Set<string>()
+  for (const key of keys) {
+    for (const peer of wantedNeighbours(key, keys, max)) {
+      // As the network names them: owner strings, the lower first
+      const [a, b] = [String(index.get(key)!), String(index.get(peer)!)].sort()
+      out.add(`${a}|${b}`)
+    }
+  }
+  return [...out].sort()
+}
+
+export const receipted = (app: LogApplicationSession, domain: string) => new Set(app.session.peerReceiptedItems(domain).map(i => i.id))
+export const query = (app: LogApplicationSession, topic: string) => app.query<unknown[]>(topic, null)
+
