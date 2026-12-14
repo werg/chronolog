@@ -796,9 +796,10 @@ export class LogPresence {
     return this.entries().filter(e => e.online && e.device !== this.#host.publicKeyHex)
   }
 
-  /** A device's presence, its sessions merged. */
+  /** A device's presence, its sessions merged; none for a device that may not use signals now (a ban). */
   get(device: string): LogPresenceEntry | undefined {
     const now = this.#host.now()
+    if (!this.#host.mayUseSignals(device)) return undefined
     const sessions = [...this.#held.values()].filter(({ entry }) => entry.device === device && entry.expiresAtMs > now).map(({ entry }) => entry)
     return sessions.length === 0 ? undefined : mergePresence(sessions)
   }
@@ -806,7 +807,7 @@ export class LogPresence {
   /** One session's presence. */
   member(device: string, session: string): LogPresenceMember | undefined {
     const held = this.#held.get(signalMember(device, session))
-    return held !== undefined && held.entry.expiresAtMs > this.#host.now() ? held.entry : undefined
+    return held !== undefined && held.entry.expiresAtMs > this.#host.now() && this.#host.mayUseSignals(device) ? held.entry : undefined
   }
 
   /** Signed frames of the current set (this device's own included), for a neighbour whose link just opened. */
@@ -814,7 +815,7 @@ export class LogPresence {
     const now = this.#host.now()
     const out: Uint8Array[] = []
     if (this.#last !== null && this.#last.expiresAtMs > now) out.push(this.#last.bytes)
-    for (const { entry, frame } of this.#held.values()) if (entry.expiresAtMs > now) out.push(frame.bytes)
+    for (const { entry, frame } of this.#held.values()) if (entry.expiresAtMs > now && this.#host.mayUseSignals(entry.device)) out.push(frame.bytes)
     return out
   }
 

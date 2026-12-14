@@ -442,15 +442,15 @@
   {
     "id": "peers-relay-signals-for-unsigned-guest",
     "source": "packages/peer-session/src/log-service-runtime.ts",
-    "find": "    if (action === 'signal_poll' || log.authority.guestWrites?.who === 'anyone') return true",
-    "replace": "    if (action === 'signal_poll' || log.authority.guestWrites !== null) return true",
+    "find": "    return guestMaySignal(log.authority, principalHex, held, this.#now())",
+    "replace": "    return log.authority.guestWrites !== null",
     "suite": "packages/verify/src/log-guest-signals.test.ts",
     "test": "a signed-in guest whose accepted fact carried a valid sign-in uses signals for that sign-in's window, on the relay and on a member's device"
   },
   {
     "id": "peers-relay-signals-after-sign-in-expiry",
     "source": "packages/peer-session/src/log-service-runtime.ts",
-    "find": "    return signedInGuestMaySignal(log.authority, principalHex, held, this.#now())",
+    "find": "    return guestMaySignal(log.authority, principalHex, held, this.#now())",
     "replace": "    return held !== null",
     "suite": "packages/verify/src/log-guest-signals.test.ts",
     "test": "a signed-in guest whose accepted fact carried a valid sign-in uses signals for that sign-in's window, on the relay and on a member's device"
@@ -466,8 +466,8 @@
   {
     "id": "peers-device-signals-for-unsigned-guest",
     "source": "packages/peer-session/src/log-application.ts",
-    "find": "    if (regs.guestWrites.who === 'anyone') return true",
-    "replace": "    if (regs.guestWrites !== null) return true",
+    "find": "    return guestMaySignal(regs, author, this.session.signedInGuest(author), (this.#openOptions.now ?? Date.now)())",
+    "replace": "    return regs.guestWrites !== null",
     "suite": "packages/verify/src/log-guest-signals.test.ts",
     "test": "a signed-in guest whose accepted fact carried a valid sign-in uses signals for that sign-in's window, on the relay and on a member's device"
   },
@@ -790,5 +790,29 @@
     "replace": "    if (at.pending !== null && at.pending.factId === '') {\n      throw Object.assign(new Error(`BRANCH_AT_PENDING",
     "suite": "packages/peer-session/src/log-time-travel.test.ts",
     "test": "shows each moment as the live view showed it, before and after an rm -rf, without running a step"
+  },
+  {
+    "id": "peers-relay-signal-ban-unchecked",
+    "source": "packages/peer-session/src/log-service-runtime.ts",
+    "find": "    if (log.authority.banned.has(principalHex)) return false\n",
+    "replace": "",
+    "suite": "packages/verify/src/log-guest-signals.test.ts",
+    "test": "a banned key sends no signals on a page anyone may write: the relay refuses it, its own device stops, and a member's device drops its presence"
+  },
+  {
+    "id": "peers-guest-signal-anyone-before-ban",
+    "source": "packages/peer-session/src/datalog-authority.ts",
+    "find": "  if (regs.banned.has(signerHex) || (known != null && regs.banned.has(accountBanSubject(known.account)))) return false\n  if (regs.guestWrites.who === 'anyone') return true\n",
+    "replace": "  if (regs.guestWrites.who === 'anyone') return true\n  if (regs.banned.has(signerHex) || (known != null && regs.banned.has(accountBanSubject(known.account)))) return false\n",
+    "suite": "packages/verify/src/log-guest-signals.test.ts",
+    "test": "a banned key sends no signals on a page anyone may write: the relay refuses it, its own device stops, and a member's device drops its presence"
+  },
+  {
+    "id": "peers-presence-of-banned-kept",
+    "source": "packages/peer-session/src/log-signals.ts",
+    "find": "    if (!this.#host.mayUseSignals(device)) return undefined\n",
+    "replace": "",
+    "suite": "packages/verify/src/log-guest-signals.test.ts",
+    "test": "a banned key sends no signals on a page anyone may write: the relay refuses it, its own device stops, and a member's device drops its presence"
   }
 ]

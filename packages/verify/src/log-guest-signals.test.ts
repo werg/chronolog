@@ -113,3 +113,46 @@ it('a signed-in guest whose accepted fact carried a valid sign-in uses signals f
   expect(guest.signals.canSend).toBe(false)
   await expect(relay(visitor)).rejects.toThrow('SIGNAL_UNAUTHORIZED')
 }, 60_000)
+
+it('a banned key sends no signals on a page anyone may write: the relay refuses it, its own device stops, and a member\'s device drops its presence', async context => {
+  const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), autoAnchor: false })
+  const owner = createLogIdentity(), visitor = createLogIdentity(), other = createLogIdentity()
+  const genesis = await createLog(host, { creator: owner, domains: [{ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['book'] }] })
+  const logId = genesis.logId
+  const open = async (identity: LogPrincipalIdentity) => {
+    const app = await LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+    context.onTestFinished(() => app.close())
+    await app.sync()
+    return app
+  }
+  const owned = await open(owner)
+  await owned.setGuestWrites({ who: 'anyone', topics: ['book'] })
+  const guest = await open(visitor)
+  let seq = 0
+  const relay = (who: LogPrincipalIdentity) => host.relaySignalFrame(logId, signLogSignalFrame(who.signingSeed, {
+    logId, author: who.publicKeyHex, session: 'ef'.repeat(16), seq: ++seq, issuedAtMs: Date.now(), expiresAtMs: Date.now() + 30_000,
+    topic: 'probe', to: null, body: { kind: 'clear', text: '0' },
+  }).bytes, null)
+  const poll = (who: LogPrincipalIdentity) => host.authorizeSignalWatch(signHostRequest({ action: 'signal_poll', logId, signer: who, issuedAtMs: Date.now(), body: {} }))
+
+  // Anyone may write, so an anonymous key signals, and a member's device holds its presence
+  expect(guest.signals.canSend).toBe(true)
+  await expect(relay(visitor)).resolves.toHaveProperty('seq')
+  owned.presence.start()
+  await guest.presence.set({ name: 'vandal' })
+  await expect.poll(() => owned.presence.get(visitor.publicKeyHex)?.state, { timeout: 10_000 }).toEqual({ name: 'vandal' })
+
+  // Banned: refused by the relay (sending and listening), on its own device, and dropped by the member's device
+  await owned.ban(visitor.publicKeyHex)
+  await guest.sync()
+  expect(guest.signals.canSend).toBe(false)
+  await expect(relay(visitor)).rejects.toThrow('SIGNAL_UNAUTHORIZED')
+  await expect(poll(visitor)).rejects.toThrow('SIGNAL_UNAUTHORIZED')
+  expect(owned.presence.get(visitor.publicKeyHex)).toBeUndefined()
+  // Nearest allowed: another anonymous key still signals, and the ban lifted lets the first back
+  await expect(relay(other)).resolves.toHaveProperty('seq')
+  await owned.ban(visitor.publicKeyHex, false)
+  await guest.sync()
+  expect(guest.signals.canSend).toBe(true)
+  await expect(relay(visitor)).resolves.toHaveProperty('seq')
+}, 60_000)

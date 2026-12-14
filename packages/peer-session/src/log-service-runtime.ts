@@ -13,9 +13,9 @@ import {
   type BytesStore,
   type BytesStoreEntry,
 } from '@chronolog/records'
-import { guestQuotaExcluded, guestQuotaItem, guestQuotaWindow, type GuestQuotaItem } from './log-guest-quota.js'
+import { guestQuotaExcluded, guestQuotaItem, guestQuotaLookBackMs, guestQuotaNewKey, guestQuotaWindow, type GuestQuotaItem } from './log-guest-quota.js'
 import type { GuestQuotaCarried } from './log-session-checkpoint-format.js'
-import { historyRetentionOf, applyAuthorityFact, AUTHORITY_DOMAIN, AuthorityRegisters, evaluateAuthority, signJoinAttestation, canonicalOrgGroups, validOrgGroups, MAX_ATTESTED_GROUPS, type JoinAttestation, verifyHostRequestSignature, effectiveRole, guestStanding, guestContentStanding, guestLimitsOf, canDecideDerivation, credentialOf, laterSignedInGuest, signedInGuestMaySignal, signedInGuestOf, type SignedInGuest, type HostRequestAction, type SignedHostRequest } from './datalog-authority.js'
+import { historyRetentionOf, applyAuthorityFact, AUTHORITY_DOMAIN, AuthorityRegisters, evaluateAuthority, signJoinAttestation, canonicalOrgGroups, validOrgGroups, MAX_ATTESTED_GROUPS, type JoinAttestation, verifyHostRequestSignature, effectiveRole, guestStanding, guestContentStanding, guestLimitsOf, canDecideDerivation, credentialOf, laterSignedInGuest, guestMaySignal, signedInGuestOf, type SignedInGuest, type HostRequestAction, type SignedHostRequest } from './datalog-authority.js'
 import { RegisterRowOrder, registerRowAt, registerRowChanges, registerRowPath, registersFromRows } from './authority-index.js'
 import { evaluateNotificationRules } from './notification-rules.js'
 import { authorityAllows } from './log-authority-view.js'
@@ -1403,15 +1403,18 @@ export class LogService {
     const withdrawn = log.authority.withdrawn
     const held: GuestQuotaItem[] = []
     const prefix = EntryKeys.guests(logId)
-    for (const row of await this.#scanRange(prefix, logTimeKey(from), logTimeKey(to))) {
+    // The window, and before it the look back that says whether a key is new (counted as they stand)
+    const since = Math.max(0, Math.min(from, t - guestQuotaLookBackMs(item.limits)))
+    for (const row of await this.#scanRange(prefix, logTimeKey(since), logTimeKey(to))) {
       const c = decodeRecord<GuestQuotaCarried>(row.value)
       if (c.id === factId || withdrawn.has(c.id)) continue
       const g = (await this.#registersBefore(log, c.t)).guestWrites
-      if (g !== null) held.push({ ...c, limits: guestLimitsOf(g) })
+      if (g !== null) held.push({ ...c, limits: guestLimitsOf(g), ...(c.t < from ? { decided: true as const } : {}) })
     }
     const l = item.limits
-    const crowded = held.length >= 2 * l.perLog || held.filter(h => h.key === item.key).length >= 2 * l.perKey ||
-      (item.account !== null && held.filter(h => h.account === item.account).length >= 2 * l.perAccount)
+    const inWindow = held.filter(h => h.t >= from)
+    const crowded = inWindow.length >= 2 * l.perLog || inWindow.filter(h => h.key === item.key).length >= 2 * l.perKey ||
+      (item.account !== null && inWindow.filter(h => h.account === item.account).length >= 2 * l.perAccount)
     if (crowded || guestQuotaExcluded([...held, item]).has(factId)) {
       return { ok: false, code: 'quota', reason: `past the log's guest limits in the window ${from}..${to} of its author time` }
     }
@@ -1467,11 +1470,17 @@ export class LogService {
     }
     const facts = new Map<string, number>()
     const from = bucket * limits.windowMs
-    for (const row of await this.#scanRange(EntryKeys.guests(log.genesis.logId), logTimeKey(from), logTimeKey(from + limits.windowMs))) {
+    const own: number[] = []
+    const since = Math.max(0, Math.min(from, nowMs - guestQuotaLookBackMs(limits)))
+    for (const row of await this.#scanRange(EntryKeys.guests(log.genesis.logId), logTimeKey(since), logTimeKey(from + limits.windowMs))) {
       const c = decodeRecord<GuestQuotaCarried>(row.value)
+      if (c.key === keyHex) own.push(c.t)
+      if (c.t < from) continue
       for (const who of ['log', `key:${c.key}`, ...(c.account !== null ? [`account:${c.account}`] : [])]) facts.set(who, (facts.get(who) ?? 0) + 1)
     }
-    const counted: [string, number][] = [['log', limits.perLog], [`key:${keyHex}`, limits.perKey]]
+    // A new key uploads at its newcomer rate too
+    const perKey = guestQuotaNewKey(own, nowMs, limits) ? Math.min(limits.perKey, limits.perNewKey) : limits.perKey
+    const counted: [string, number][] = [['log', limits.perLog], [`key:${keyHex}`, perKey]]
     if (guest.account !== null) counted.push([`account:${guest.account}`, limits.perAccount])
     for (const [who, max] of counted) {
       if ((w.counts.get(who) ?? 0) + (facts.get(who) ?? 0) >= max) {
@@ -2845,17 +2854,20 @@ export class LogService {
   }
 
   /**
-   * Readers use signals. On a log whose signal domain is public, anyone may listen, and a guest may
-   * send where guests may write: anyone where anyone may, or a signed-in guest within the window of
-   * the sign-in its accepted facts carried (`signedInGuestMaySignal`).
+   * Readers use signals. On a log whose signal domain is public, anyone but a banned key may
+   * listen, and a guest may send where guests may write unless its key or its sign-in's account is
+   * banned: anyone where anyone may, or a signed-in guest within the window of the sign-in its
+   * accepted facts carried (`guestMaySignal`).
    */
   async #canUseSignals(log: HostLogState, principalHex: string, action: 'signal' | 'signal_poll'): Promise<boolean> {
     if (this.#isSuspended(log, principalHex)) return false
     if (authorityAllows(log.authorityEval, principalHex, 'read', log.genesis.logId)) return true
     if (logSignalDomain(log.genesis)?.label !== 'public') return false
-    if (action === 'signal_poll' || log.authority.guestWrites?.who === 'anyone') return true
+    // A banned key is refused before any guest rule, `anyone` included
+    if (log.authority.banned.has(principalHex)) return false
+    if (action === 'signal_poll') return true
     const held = await this.#get<SignedInGuest>(EntryKeys.signedInGuest(log.genesis.logId, principalHex))
-    return signedInGuestMaySignal(log.authority, principalHex, held, this.#now())
+    return guestMaySignal(log.authority, principalHex, held, this.#now())
   }
 
   /** A signed request to the relay: fresh, not replayed (nonces kept in memory only), and the signer may use signals. */

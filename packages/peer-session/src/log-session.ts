@@ -2,7 +2,7 @@ import { PULL_PAGE_ENTRIES } from './log-session-wire-limits.js'
 import type { ForeignImportCut } from './log-session-types.js'
 import { AUTHORITY_SPEC, authorityGenesisOf, settlementOf } from './log-session-genesis.js'
 import { compareAuthored, entryFactId, logEntrySignatureHolds, wellFormedLogEntry } from './log-entries.js'
-import { GUEST_QUOTA_CODE, guestQuotaExcluded, guestQuotaItem, guestQuotaWindow, type GuestQuotaItem } from './log-guest-quota.js'
+import { GUEST_QUOTA_CODE, guestQuotaExcluded, guestQuotaItem, guestQuotaLookBackMs, guestQuotaWindow, type GuestQuotaItem } from './log-guest-quota.js'
 import type { GuestQuotaCarried } from './log-session-checkpoint-format.js'
 import { AnchorBook, anchorStatementHash, anchorStatementProblem, verifyAnchorStatement, type AnchorAddResult, decideDomain, DEFAULT_SETTLEMENT, MAX_ANCHOR_COVERS, signAnchorStatement, type AnchorStatement, type DomainDecisions, type HeldFact, type ResolvedSettlement } from './log-anchors.js'
 import type { DomainFinality, FactStatus, LogCheckpoint, StoredLogEntry } from './log-session-types.js'
@@ -3134,7 +3134,7 @@ export class LogSession {
       // The guest facts a checkpoint stands in for that its window still counts
       for (const c of base?.guestQuota ?? []) {
         const regs = view.registersAt(c.t)
-        if (regs.guestWrites !== null) items.push({ ...c, limits: guestLimitsOf(regs.guestWrites) })
+        if (regs.guestWrites !== null) items.push({ ...c, limits: guestLimitsOf(regs.guestWrites), decided: true })
       }
     }
     const excluded = guestQuotaExcluded(items)
@@ -3163,7 +3163,10 @@ export class LogSession {
     const out: GuestQuotaCarried[] = []
     const reaches = (t: number) => {
       const g = view.registersAt(t).guestWrites
-      return g !== null && guestQuotaWindow(t, guestLimitsOf(g)).to > throughMs
+      if (g === null) return false
+      // Its window, or a later fact's look back for a new key, reaches past the checkpoint
+      const limits = guestLimitsOf(g)
+      return guestQuotaWindow(t, limits).to > throughMs || t + guestQuotaLookBackMs(limits) >= throughMs
     }
     for (const c of base?.guestQuota ?? []) if (c.t <= throughMs && reaches(c.t)) out.push(c)
     for (const [id, fact] of this.#knownFacts.get(domain) ?? []) {

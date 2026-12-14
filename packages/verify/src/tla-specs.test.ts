@@ -181,7 +181,9 @@ const mutations: Record<string, readonly [Mutation, ...Mutation[]]> = {
     ['a sign-in that signals past its expiry', '/\\ now <= Expires[kept[o]]', '', 'NoSignalPastExpiry'],
     // Keeping the sign-in folded last: the relay and a device that folded in other orders disagree
     ['the last sign-in folded kept instead of the longest', 'Later(a, b) == IF a = None \\/ Expires[b] > Expires[a] THEN b ELSE a', 'Later(a, b) == b', 'ObserversAgree'],
-    ['a banned signer that signals', '/\\ ~banned /\\ Issued[kept[o]] <= now', '/\\ Issued[kept[o]] <= now', 'OnlyAcceptedSignIns'],
+    ['a banned signed-in signer that signals', 'MaySignal(o) == open /\\ ~banned /\\ (mode = "anyone" \\/ SignedInHolds(o))', 'MaySignal(o) == open /\\ ((~banned /\\ mode = "anyone") \\/ SignedInHolds(o))', 'OnlyAcceptedSignIns'],
+    // The anyone rule checked before the ban (U-M1): a banned anonymous key still signals
+    ['a banned anonymous signer that signals where anyone writes', 'MaySignal(o) == open /\\ ~banned /\\ (mode = "anyone" \\/ SignedInHolds(o))', 'MaySignal(o) == open /\\ (mode = "anyone" \\/ (~banned /\\ SignedInHolds(o)))', 'NoBannedSignal'],
   ],
   InterruptWork: [
     ['lost callback work', "debt' = debt\n", "debt' = 0\n", 'NoLostCallbackWork'],

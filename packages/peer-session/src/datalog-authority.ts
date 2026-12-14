@@ -168,6 +168,14 @@ export interface GuestLimits {
   readonly perLog?: number
   /** Largest guest fact, in encoded bytes (a larger one is refused as `quota`). */
   readonly maxFactBytes?: number
+  /**
+   * Facts per window for a key new to the log: one with no counted guest fact dated between
+   * `2 * newKeyMs` and `newKeyMs` before the fact (at most `perKey`). A banned guest that comes
+   * back under a fresh key starts here. Off while `newKeyMs` is 0 (the default).
+   */
+  readonly perNewKey?: number
+  /** How long a key counts as new (at most ten windows; 0, the default: no newcomer limit). */
+  readonly newKeyMs?: number
 }
 
 export const DEFAULT_GUEST_LIMITS: Required<GuestLimits> = Object.freeze({
@@ -176,6 +184,8 @@ export const DEFAULT_GUEST_LIMITS: Required<GuestLimits> = Object.freeze({
   perAccount: 60,
   perLog: 600,
   maxFactBytes: 64 * 1024,
+  perNewKey: 5,
+  newKeyMs: 0,
 })
 
 /**
@@ -388,6 +398,24 @@ export function signedInGuestMaySignal(
   if (regs.guestWrites === null || known == null) return false
   if (regs.banned.has(signerHex) || regs.banned.has(accountBanSubject(known.account))) return false
   return nowMs + GUEST_ATTESTATION_CLOCK_SKEW_MS >= known.issuedAtMs && nowMs <= known.expiresAtMs
+}
+
+/**
+ * Whether a guest `signerHex` may send signals under `regs`: never with guest writes closed or
+ * once its key, or the account of the sign-in it holds, is banned; then anyone where anyone may
+ * write, else a signed-in guest within its sign-in's window (`signedInGuestMaySignal`). The ban
+ * comes first: an anyone-writes page refuses a banned key's presence, drafts and live input too.
+ */
+export function guestMaySignal(
+  regs: Pick<AuthorityRegisters, 'guestWrites' | 'banned'>,
+  signerHex: string,
+  known: SignedInGuest | null | undefined,
+  nowMs: number,
+): boolean {
+  if (regs.guestWrites === null) return false
+  if (regs.banned.has(signerHex) || (known != null && regs.banned.has(accountBanSubject(known.account)))) return false
+  if (regs.guestWrites.who === 'anyone') return true
+  return signedInGuestMaySignal(regs, signerHex, known, nowMs)
 }
 
 /**
@@ -1110,6 +1138,8 @@ export function parseGuestWrites(raw: unknown): GuestWritesRegister | null {
       if (k === 'maxFactBytes' && value > 4 * 1024 * 1024) return null
       out[k] = value
     }
+    // A new key is judged by its facts of the last `2 * newKeyMs`: at most ten windows, so a checkpoint carries few
+    if ((out.newKeyMs ?? DEFAULT_GUEST_LIMITS.newKeyMs) > 10 * (out.windowMs ?? DEFAULT_GUEST_LIMITS.windowMs)) return null
     if (Object.keys(out).length > 0) limits = Object.fromEntries(Object.entries(out).sort(([a], [b]) => (a < b ? -1 : 1)))
   }
   return { who: v.who, topics, ...(limits !== undefined ? { limits } : {}) }

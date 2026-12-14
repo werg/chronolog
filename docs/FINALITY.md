@@ -240,7 +240,12 @@ log that doesn't want that names its admins, or its admins and the notary.
 
 A log that takes guest writes (`guest_writes`) limits them per window of `limits.windowMs`: each
 guest key (`perKey`), each signed-in account over all its keys (`perAccount`) and all guests together
-(`perLog`), and each fact's size (`maxFactBytes`). Every replica and the service count the same way
+(`perLog`), and each fact's size (`maxFactBytes`). A key new to the log writes at most `perNewKey`
+per window (default 5, never more than `perKey`) while `newKeyMs` is set (default 0, off; at most
+ten windows): a key is new at a fact's time `t` unless one of its counted facts is dated in
+`[t - 2·newKeyMs, t - newKeyMs]`. So a key is new until it has written for `newKeyMs`, and new again
+after a pause longer than that; a banned guest who comes back under a fresh key starts slow. Every
+replica and the service count the same way
 ([`log-guest-quota.ts`](../packages/peer-session/src/log-guest-quota.ts)):
 
 - the guest facts of the log's public domains are counted in windows of their **author time**, in
@@ -263,9 +268,10 @@ at most 64 facts back (a late, earlier-authored guest fact that displaces a late
 facts from its place on), and a fold kept across reopen (restored only while the facts held begin
 with exactly those it folded).
 
-A checkpoint carries the counted guest facts at or before its cut whose window reaches past it
-(`LogCheckpointHeader.guestQuota`, covered by the state root), so a device booted from the
-checkpoint counts them too.
+A checkpoint carries the counted guest facts at or before its cut whose window reaches past it, and,
+while `newKeyMs` is set, those dated within `2·newKeyMs` of the cut, which say whether a later
+fact's key is new (`LogCheckpointHeader.guestQuota`, covered by the state root). A device booted from
+the checkpoint counts them as they stand: they were decided, so they are not judged again.
 
 The service applies the rule before it stores a fact, over an index of the guest facts it holds by
 author time (`gq/`, rebuilt by `completeRestore`), so a restart or a restore does not reset it. It
@@ -273,7 +279,8 @@ stores at most twice each limit of a window. A guest's fact authored earlier but
 still displace one the service already stored: the replicas then refuse the later-authored one as
 `quota`. Content uploads (`putContent`) are no part of the log: the service counts a guest's uploads
 together with the guest facts of the current window, but uploads never count against facts. A
-guest's deferred claims-only fact is not counted (each claim names one of the guest's commands).
+guest's deferred claims-only fact is not counted (each claim names one of the guest's commands). A
+new key's uploads count against `perNewKey` too, judged by the key's guest facts the service holds.
 
 A device whose write is refused as `quota`, by the service or by the fold, writes it again as a new
 fact with the same command id, dated at the start of the next window (or now, if later), and the
@@ -284,6 +291,19 @@ write leaves the outbox (`StoredQuotaRefusal`), so a restart before the new fact
 back and signs it then, once, under the same operation and command id (it reuses the write's own
 sign-in credential if the device has not signed in again). A fold refusal needs no record: the
 refused fact stays in the store.
+
+### Bans and withdrawal
+
+A ban (`app.ban(subject)`, a key or `account:<id>`) judges a guest fact at the fact's own date, like
+every authority rule: a fact dated before the ban is decided as if the ban did not exist, and one
+dated at or after it is refused. The service judges by the ban it holds when a fact arrives, so it
+refuses a banned key's fact whatever its date. A peer link can still deliver a fact the key signed
+after its ban but dated before it, while that date is within the slack (`slackMs`); every replica
+then folds it alike. Withdrawal repairs that: `app.withdrawBy(subject, { sinceMs, provisional: true })`
+withdraws the subject's facts dated from `sinceMs`, final and provisional, at once (no finality
+wait). A sweep from `banTime - slackMs` run once the slack has passed after the ban catches every such
+fact, since no fact dated before the ban is taken after that (it is `late`). A withdrawn fact never
+happened: it does not fold when delivered again, and the service never sequences it.
 
 ## Policies
 

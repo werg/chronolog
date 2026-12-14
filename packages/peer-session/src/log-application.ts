@@ -27,7 +27,7 @@ import type { casMirrorContentSource as casMirrorContentSourceFn } from './conte
 import { PREVIEW_MAX_BYTES, type LogPreview, type PreviewAttachment } from './log-previews.js'
 import { isPrivateContentReference, type BlobReference, type ContentPutInput, type ContentPutOptions } from './content-bytes.js'
 import { normalizeVerifiedCasNode, type CasMirrorClient, type MirrorCasNode } from './cas-mirror.js'
-import { AUTHORITY_DOMAIN, DEFAULT_DERIVATION_DECIDERS, DEFAULT_HISTORY_RETENTION, MAX_WITHDRAW_FACTS, derivationDecidersOf, historyRetentionOf, type DerivationDecidersInput, type DerivationDecidersRegister, type GuestWritesRegister, type HistoryRetention, defaultJoinRoleOf, signedInGuestMaySignal, displayNameKey, effectiveRole, validDisplayName, recoveryShareCount, groupAdmits, inviteAccountDigest, inviteIdOf, isProposable, proposalEndorsements, proposalIdOf, quorumApproverAccounts, signInviteRedeem, type DelegableRole, type DelegationGrant, type DelegationViewChanges, type QuorumConfig, type ProposalRegister, type GroupPolicy, type BranchPolicy, type AdmissionMode, type ApprovalScope, type AuthorityAssertion, type AuthorityRole, type InviteRegister, type JoinAttestation, type JoinRequest, type ReleaseFile, type ReleaseRegister } from './datalog-authority.js'
+import { AUTHORITY_DOMAIN, DEFAULT_DERIVATION_DECIDERS, DEFAULT_HISTORY_RETENTION, MAX_WITHDRAW_FACTS, derivationDecidersOf, historyRetentionOf, type DerivationDecidersInput, type DerivationDecidersRegister, type GuestWritesRegister, type HistoryRetention, defaultJoinRoleOf, guestMaySignal, displayNameKey, effectiveRole, validDisplayName, recoveryShareCount, groupAdmits, inviteAccountDigest, inviteIdOf, isProposable, proposalEndorsements, proposalIdOf, quorumApproverAccounts, signInviteRedeem, type DelegableRole, type DelegationGrant, type DelegationViewChanges, type QuorumConfig, type ProposalRegister, type GroupPolicy, type BranchPolicy, type AdmissionMode, type ApprovalScope, type AuthorityAssertion, type AuthorityRole, type InviteRegister, type JoinAttestation, type JoinRequest, type ReleaseFile, type ReleaseRegister } from './datalog-authority.js'
 import { createSessionEffects, type LogSessionEffects } from './effect-release.js'
 import { openLogSqlBranch, type LogSqlBranch } from './log-sql-branch.js'
 import {
@@ -2274,27 +2274,37 @@ export class LogApplicationSession {
   }
 
   /**
-   * Withdraw every settled fact this device holds by `subject`: a key (hex) or `account:<id>` (the
-   * account a guest's credential names). Returns the ids withdrawn. Pair with `ban` to stop more.
+   * Withdraw the facts this device holds by `subject`: a key (hex) or `account:<id>` (the account a
+   * guest's credential names). Final facts always; with `provisional`, also those not final yet
+   * (its current fold's), so an administrator undoes a vandal at once instead of after finality.
+   * With `sinceMs`, only facts dated at or after it ("undo this guest's changes since T"). Returns
+   * the ids withdrawn. Pair with `ban` to stop more: a ban judges a fact at its own date, so a key
+   * may still deliver facts dated before its ban over a peer link while they are within the slack;
+   * a sweep from `banTime - slackMs` with `provisional` catches them, and once the slack has passed
+   * no fact dated before the ban is taken any more (docs/FINALITY.md#bans-and-withdrawal).
    */
-  async withdrawBy(subject: string): Promise<readonly string[]> {
+  async withdrawBy(subject: string, options: { readonly sinceMs?: number; readonly provisional?: boolean } = {}): Promise<readonly string[]> {
     const account = subject.startsWith('account:') ? subject.slice('account:'.length) : null
     if (account === null && !/^[0-9a-f]{64,}$/u.test(subject)) throw new Error('WITHDRAW_SUBJECT_INVALID: a key (hex) or account:<id>')
-    const ids: string[] = []
+    const since = options.sinceMs ?? Number.NEGATIVE_INFINITY
+    const ids = new Set<string>()
+    const take = (c: SettledCommand) => {
+      if (c.withdrawn === true || (c.authorTimeMs ?? 0) < since) return
+      if (account !== null ? c.credentialAccount === account : c.authorHex === subject) ids.add(c.factId)
+    }
     for (const { domain } of this.genesis.domains) {
       let after: { authorTimeMs: number; factId: string } | undefined
       for (;;) {
         const page = this.session.finalCommands(domain, { ...(after !== undefined ? { after } : {}), limit: 256 })
-        for (const c of page) {
-          if (c.withdrawn === true) continue
-          if (account !== null ? c.credentialAccount === account : c.authorHex === subject) ids.push(c.factId)
-        }
+        for (const c of page) take(c)
         if (page.length < 256) break
         after = { authorTimeMs: page[page.length - 1]!.authorTimeMs ?? 0, factId: page[page.length - 1]!.factId }
       }
+      if (options.provisional === true) for (const c of this.session.provisionalCommands(domain)) take(c)
     }
-    if (ids.length > 0) await this.withdraw(ids)
-    return ids
+    const out = [...ids].sort()
+    if (out.length > 0) await this.withdraw(out)
+    return out
   }
 
   /** The log's organization group rules: the role devices of a group's members get when they sign in. */
@@ -3556,18 +3566,18 @@ export class LogApplicationSession {
   #relayChain: Promise<void> = Promise.resolve()
 
   /**
-   * Who may send signals here, as the relay admits them: a reader; on a log whose signal domain is
-   * public, anyone where anyone may write, or a signed-in guest within the window of the sign-in its
-   * guest facts folded here carried (`signedInGuestMaySignal`). This device too, when it writes as
-   * a signed-in guest.
+   * Who may send signals here, as the relay admits them, judged by the latest authority: a reader;
+   * on a log whose signal domain is public and a guest key or account not banned, anyone where
+   * anyone may write, or a signed-in guest within the window of the sign-in its guest facts folded
+   * here carried (`guestMaySignal`). Frames and presence from anyone else are dropped. This device
+   * too, when it writes as a guest.
    */
   #mayUseSignals(author: string): boolean {
     if (this.isReader(author)) return true
     if (logSignalDomain(this.genesis)?.label !== 'public') return false
     const regs = this.session.authority?.latest().registers
-    if (regs === undefined || regs.guestWrites === null) return false
-    if (regs.guestWrites.who === 'anyone') return true
-    return signedInGuestMaySignal(regs, author, this.session.signedInGuest(author), (this.#openOptions.now ?? Date.now)())
+    if (regs === undefined) return false
+    return guestMaySignal(regs, author, this.session.signedInGuest(author), (this.#openOptions.now ?? Date.now)())
   }
 
   /** The group a private log's signals are sealed under (its default domain's), or null when public. */
