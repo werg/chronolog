@@ -663,7 +663,7 @@ export type AuthorityAssertion =
     }
   /**
    * Seal a capability on a resource for good (needs `seal` on its target, and dominance over the role
-   * or grants it freezes): `bind` on a topic freezes its program, so no later `bind` or `upgrade` of
+   * or grants it freezes): `bind` on a topic freezes its program, so no later `bind` or `rebind` of
    * it is accepted. Seals are never lifted (`SealableAction`).
    */
   | { readonly relation: 'seal'; readonly action: SealableAction; readonly resource: string }
