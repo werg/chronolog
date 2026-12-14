@@ -1,11 +1,9 @@
 import type { ForeignImportCut } from './log-session-types.js'
-import type { DomainFoldEngine } from '@chronolog/kernel'
-import { compareAuthored } from './log-entries.js'
+import type { DomainFoldEngine, FoldInterruptedError } from '@chronolog/kernel'
 import {
   computeFactId,
   computeIntentId,
   decodeSignedFact,
-  FoldInterruptedError,
   MAX_FACT_CONTENT,
   encodeSignedFact,
   signFact,
@@ -72,6 +70,8 @@ export interface LogSessionAuthoringAccess {
   rebuildDomainEngine(domain: string): Promise<void>
   /** Refold a domain from what it holds; under its lock. */
   rebuildDomainEngineNow(domain: string): Promise<void>
+  /** Fold an authored fact onto the live fold when it sorts after it, else rebuild (null). */
+  appendLive(domain: string, fact: SignedFact, factId: string): Promise<ApplyBatchResult | null>
   readonly pendingOutbox: PendingOutboxItem[]
   notifyChange(domains: readonly string[]): void
   /** Tell the peer fabric of this device's new write. */
@@ -261,39 +261,21 @@ export async function commitAuthored(session: LogSessionAuthoringAccess, domain:
       session.deferredAttestFacts.add(factId)
       return { outcomes: [] as CommandOutcomeRecord[], statementFuelUsed: 0, factId, separateClaims }
     }
-    // Authored behind a fact the fold already holds (an explicit `authorTimeMs`): it goes in at its
-    // authored place, as every replica folds it, not on top
-    const held = session.liveFold.get(domain)
-    const last = held === undefined ? undefined : held.provisional.at(-1) ?? held.settled[held.settledCount - 1]?.fact
-    if (last !== undefined && compareAuthored({ t: fact.authorTime ?? 0, id: factId }, { t: last.authorTime ?? 0, id: computeFactId(last) }) < 0) {
-      await session.rebuildDomainEngineNow(domain)
-      const refolded = session.engines.get(domain)!
-      const outcomes = fact.parts.flatMap((_, i) => { const o = refolded.getOutcome(factId, i); return o === undefined ? [] : [o] })
-      return { outcomes, statementFuelUsed: 0, factId, separateClaims }
-    }
-    const engine = session.engines.get(domain)!
-    const foreignSnapshot = Object.fromEntries(session.latestForeignCut.entries())
-    await session.syncBindings(engine, domain, Number.MAX_SAFE_INTEGER)
     // A domain stopped before an earlier fact folds nothing after it: the write waits too, and has
     // no outcome until the fold gets to it (a write the fold is interrupted at waits the same way)
-    let applied: ApplyBatchResult = { outcomes: [], statementFuelUsed: 0 }
-    if (!session.interrupted.has(domain)) {
-      try {
-        applied = await session.fold(engine, {
-          facts: [fact],
-          authorityPosition: Number.MAX_SAFE_INTEGER,
-          authority: session.makeAuthorityOracle(foreignSnapshot),
-          statementTimeMs: options.nowMs,
-          isSettled: false,
-        })
-      } catch (err) {
-        if (!(err instanceof FoldInterruptedError)) throw err
-        if (session.engines.get(domain) === engine) session.setInterruption(domain, err)
-      }
+    if (session.interrupted.has(domain)) {
+      const live = session.liveFold.get(domain) ?? { settled: [], settledCount: 0, provisional: [] }
+      session.liveFold.set(domain, { ...live, provisional: [...live.provisional, fact] })
+      return { outcomes: [] as CommandOutcomeRecord[], statementFuelUsed: 0, factId, separateClaims }
     }
-    const live = session.liveFold.get(domain) ?? { settled: [], settledCount: 0, provisional: [] }
-    if (session.engines.get(domain) === engine) session.liveFold.set(domain, { ...live, provisional: [...live.provisional, fact] })
-    return { ...applied, factId, separateClaims }
+    // After everything the live fold holds, it folds onto it as a rebuild would fold it there. Behind
+    // a fact the fold holds (an explicit `authorTimeMs`) it goes in at its authored place, as every
+    // replica folds it: the fold goes again from the furthest kept engine before that place
+    const applied = await session.appendLive(domain, fact, factId)
+    if (applied !== null) return { ...applied, factId, separateClaims }
+    const refolded = session.engines.get(domain)!
+    const outcomes = fact.parts.flatMap((_, i) => { const o = refolded.getOutcome(factId, i); return o === undefined ? [] : [o] })
+    return { outcomes, statementFuelUsed: 0, factId, separateClaims }
   })
 
   const viewToUse = options.authoredView ?? session.activeNotificationView ?? undefined

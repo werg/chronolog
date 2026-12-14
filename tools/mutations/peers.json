@@ -278,5 +278,53 @@
     "replace": "    if (session.domainSpecs.has(domain) && readableFoldSnapshot(snapshot, session.logId, domain)) void snapshot",
     "suite": "packages/peer-session/src/log-fold-snapshot.test.ts",
     "test": "reopens final facts without folding them again: the same state, outcomes and history as a refold"
+  },
+  {
+    "id": "peers-live-fold-append-rebuilds",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "    if (resumed === null || !resumed.whole) { await this.#rebuildDomainEngineNow(domain); return null }",
+    "replace": "    if (resumed === null || resumed.whole) { await this.#rebuildDomainEngineNow(domain); return null }",
+    "suite": "packages/peer-session/src/log-live-fold.test.ts",
+    "test": "folds a write after its tip once, on a long page as on a short one; syncing and finality fold nothing again; incremental, refolded and restored folds are the same, provisional and final"
+  },
+  {
+    "id": "peers-live-fold-resume-ignored",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "      const resumed = this.#resumeLive(domain, rows, applied)",
+    "replace": "      const resumed = null as ReturnType<typeof this.#resumeLive>",
+    "suite": "packages/peer-session/src/log-live-fold.test.ts",
+    "test": "folds a write after its tip once, on a long page as on a short one; syncing and finality fold nothing again; incremental, refolded and restored folds are the same, provisional and final"
+  },
+  {
+    "id": "peers-live-fold-kept-copies-unused",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "    const copy = standing.findLast(k => k.count >= atLeast)",
+    "replace": "    const copy = standing.findLast(k => k.count >= atLeast && false)",
+    "suite": "packages/peer-session/src/log-live-fold.test.ts",
+    "test": "folds a fact authored inside the live fold again from the nearest kept engine before it, as a refold folds it; one arriving after the tip folds onto it"
+  },
+  {
+    "id": "peers-live-fold-prefix-unchecked",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "    while (same < held.items.length && same < rows.length && held.items[same]!.id === rows[same]!.id) same++",
+    "replace": "    while (same < held.items.length && same < rows.length) same++",
+    "suite": "packages/peer-session/src/log-live-fold.test.ts",
+    "test": "folds a fact authored inside the live fold again from the nearest kept engine before it, as a refold folds it; one arriving after the tip folds onto it"
+  },
+  {
+    "id": "peers-live-fold-authority-unchecked",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "    while (valid > 0 && held.items[valid - 1]!.t >= earliest) valid--",
+    "replace": "    while (valid > 0 && held.items[valid - 1]!.t >= earliest && false) valid--",
+    "suite": "packages/peer-session/src/log-live-fold.test.ts",
+    "test": "folds again from before an authority fact dated inside the live fold, and from before a binding dated after a write behind it"
+  },
+  {
+    "id": "peers-live-fold-bindings-unchecked",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "    for (const [key, b] of view.bindings(Number.MAX_SAFE_INTEGER)) if (b.domain === domain && then.get(key) !== b) return false",
+    "replace": "    for (const [key, b] of view.bindings(Number.MAX_SAFE_INTEGER)) if (b.domain === domain && then.get(key) !== b) return true",
+    "suite": "packages/peer-session/src/log-live-fold.test.ts",
+    "test": "folds again from before an authority fact dated inside the live fold, and from before a binding dated after a write behind it"
   }
 ]

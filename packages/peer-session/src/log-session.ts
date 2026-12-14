@@ -127,6 +127,10 @@ import type { LogCheckpointBundle } from './log-session-checkpoint-format.js'
 import type { LogServiceApi } from './log-service-runtime.js'
 import type { LogHistoryRequest, LogHistoryExport } from './log-session-history.js'
 
+/** The live fold keeps a copy of its engine every this many facts, and the last LIVE_KEPT_COPIES copies. */
+const LIVE_KEEP_EVERY = 64
+const LIVE_KEPT_COPIES = 8
+
 export {
   type AuthorityChange,
   type TrustAxesConfig,
@@ -454,6 +458,7 @@ export class LogSession {
           onOverturn: o => {
             // Verification can stop on the next answer. Invalidate now, before that await.
             this.#settledEngines.delete(binding.domain)
+            this.#liveFolds.delete(binding.domain)
             this.#overturnedDomains.add(binding.domain)
             evidence({ kind: 'overturn', domain: binding.domain, topic: binding.topic, drvHash: o.drvHash, claimedOutputRoot: o.claimedOutputRoot, executedOutputRoot: o.executedOutputRoot, claimers: o.claimers })
           },
@@ -830,6 +835,7 @@ export class LogSession {
     this.#authorityChecker = checker
     // Settled commands were decided by the old checker: replay them under the new one
     this.#settledEngines.clear()
+    this.#liveFolds.clear()
   }
 
   getEngine(domain: string): DomainFoldEngine {
@@ -847,6 +853,7 @@ export class LogSession {
       this.#authorityView = new LogAuthorityView(genesis)
       // Folds made without the log's authority are redone under it
       this.#settledEngines.clear()
+      this.#liveFolds.clear()
     }
     return this.#authorityView
   }
@@ -2488,6 +2495,7 @@ export class LogSession {
       const refused = new Set([...result.decisions].filter(([, d]) => d === 'refused').map(([id]) => id))
       if (!view.exclude(refused)) break
       this.#settledEngines.clear()
+      this.#liveFolds.clear()
     }
     return result ?? null
   }
@@ -2826,15 +2834,8 @@ export class LogSession {
 
   /** Folds reopened from the store, each tried once by its domain's first fold. */
   readonly #foldSnapshots = new Map<string, LogFoldSnapshot>()
-  /** Each domain's latest fold, as the last rebuild left it, until it is saved. */
-  readonly #foldCaptures = new Map<string, {
-    readonly base: LogCheckpointBase | undefined
-    readonly authorityVersion: number
-    readonly settledItems: readonly FoldItem[]
-    readonly settled: Omit<FoldSnapshotPart, 'count' | 'digest' | 'stateDigest'>
-    readonly provisionalItems: readonly FoldItem[]
-    readonly live: Omit<FoldSnapshotPart, 'count' | 'digest' | 'stateDigest'> | null
-  }>()
+  /** Domains whose fold changed since it was last saved. */
+  readonly #foldCaptures = new Set<string>()
   /** The digests last saved for each domain (`settled live`), so an unchanged fold is not written again. */
   readonly #foldSaved = new Map<string, string>()
   #foldSaveTimer: ReturnType<typeof setTimeout> | null = null
@@ -2883,33 +2884,45 @@ export class LogSession {
     return { settled, applied: s.count, ...(live !== undefined ? { live } : {}) }
   }
 
-  /** Keep a rebuild's result to save as this device's own fold (`#saveFolds`, shortly after). */
-  #captureFold(domain: string, base: LogCheckpointBase | undefined, settledItems: readonly FoldItem[], settled: DomainFoldEngine, provisionalItems: readonly FoldItem[], live: DomainFoldEngine): void {
-    if (this.#store === null || this.#authorityView === null || settledItems.length + provisionalItems.length < FOLD_SNAPSHOT_MIN_FACTS) return
-    const of = (engine: DomainFoldEngine) => ({ state: engine.exportState(), outcomes: engine.listOutcomes(), effects: engine.listEffects() })
-    this.#foldCaptures.set(domain, {
-      base, authorityVersion: this.#authorityView.version,
-      settledItems: settledItems.map(r => ({ id: r.id, t: r.t })), settled: of(settled),
-      provisionalItems: provisionalItems.map(r => ({ id: r.id, t: r.t })), live: provisionalItems.length > 0 ? of(live) : null,
-    })
+  /** Save this domain's fold shortly (`#saveFolds`): a rebuild or a write changed it. */
+  #captureFold(domain: string): void {
+    if (this.#store === null || this.#authorityView === null) return
+    this.#foldCaptures.add(domain)
     if (this.#foldSaveTimer === null) {
       this.#foldSaveTimer = setTimeout(() => { this.#foldSaveTimer = null; this.#saveFolds() }, 1_000)
       ;(this.#foldSaveTimer as { unref?: () => void }).unref?.()
     }
   }
 
-  /** Write each captured fold whose authority is still the one it was folded under. */
+  /**
+   * Write each changed domain's fold as it stands: its settled engine with the final facts it holds,
+   * and the live fold over them when it holds every final fact and still stands under the authority
+   * (a rebuild after an authority change captures again).
+   */
   #saveFolds(): void {
     if (this.#foldSaveTimer !== null) { clearTimeout(this.#foldSaveTimer); this.#foldSaveTimer = null }
     const authority = this.#foldAuthority()
-    for (const [domain, c] of this.#foldCaptures) {
-      this.#foldCaptures.delete(domain)
-      // Folded under an authority since changed: the rebuild that change caused captures again
-      if (authority === null || this.#authorityView!.version !== c.authorityVersion) continue
-      const part = (items: readonly FoldItem[], split: number, fold: NonNullable<typeof c.live>, count: number): FoldSnapshotPart =>
-        ({ count, digest: foldDigest(this.logId, domain, c.base, items, split, authority), stateDigest: stateDigest(fold.state), ...fold })
-      const settled = part(c.settledItems, c.settledItems.length, c.settled, c.settledItems.length)
-      const live = c.live === null ? undefined : part([...c.settledItems, ...c.provisionalItems], c.settledItems.length, c.live, c.provisionalItems.length)
+    for (const domain of this.#foldCaptures) {
+        this.#foldCaptures.delete(domain)
+      // Folding right now: the fold's end captures it again
+      if (this.#folding.has(domain)) continue
+      const held = this.#liveFolds.get(domain)
+      const cached = held?.settled
+      // Folded under an authority since changed for its facts: the rebuild that change causes captures again
+      if (authority === null || held === undefined || cached === undefined || this.#liveStanding(held) !== held.items.length) continue
+      const settledItems = (this.#settledHistory.get(domain) ?? []).slice(0, cached.applied).map(r => ({ id: r.factId, t: r.fact.authorTime ?? 0 }))
+      if (settledItems.length !== cached.applied) continue
+        const standing = !this.#interrupted.has(domain)
+        && cached.applied === (this.#settledHistory.get(domain)?.length ?? 0) && held.items.length > cached.applied
+        && settledItems.every((r, i) => held.items[i]!.id === r.id) && this.#bindingsStand(domain, held.items[held.items.length - 1]!.t)
+      if (settledItems.length + (standing ? held.items.length - cached.applied : 0) < FOLD_SNAPSHOT_MIN_FACTS) continue
+      const base = this.#checkpointBases.get(domain)
+      const part = (items: readonly FoldItem[], split: number, engine: DomainFoldEngine, count: number): FoldSnapshotPart => {
+        const state = engine.exportState()
+        return { count, digest: foldDigest(this.logId, domain, base, items, split, authority), stateDigest: stateDigest(state), state, outcomes: engine.listOutcomes(), effects: engine.listEffects() }
+      }
+      const settled = part(settledItems, settledItems.length, cached.engine, settledItems.length)
+      const live = standing ? part(held.items, settledItems.length, held.engine, held.items.length - settledItems.length) : undefined
       const key = `${settled.digest} ${live?.digest ?? ''}`
       if (this.#foldSaved.get(domain) === key) continue
       this.#foldSaved.set(domain, key)
@@ -2920,7 +2933,142 @@ export class LogSession {
     }
   }
 
+  // --- The live fold, kept from one rebuild or write to the next ---
+
+  /**
+   * Per domain, what the live engine folded (every fact, in authored order, final or not), under
+   * which authority (its facts and withdrawals), and copies of it every LIVE_KEEP_EVERY facts.
+   * A rebuild goes on from it while what it folded is still the start of what is held; a write
+   * after its last fact folds onto it directly.
+   */
+  readonly #liveFolds = new Map<string, {
+    readonly engine: DomainFoldEngine
+    readonly items: FoldItem[]
+    readonly authorityVersion: number
+    readonly authorityIds: ReadonlySet<string>
+    readonly withdrawn: ReadonlySet<string>
+    readonly kept: { count: number; engine: DomainFoldEngine }[]
+    /** The settled engine the live fold went on from, and how many final facts it holds. */
+    readonly settled: { readonly engine: DomainFoldEngine; readonly applied: number }
+  }>()
+  /** Domains folding right now (between awaits of a rebuild or a write): not saved until done. */
+  readonly #folding = new Set<string>()
+
+  /**
+   * How many of the kept live fold's facts still fold as they did under the authority as it is now:
+   * those before the first authority fact added since (a fact folds under the authority as of its
+   * author time). -1 when none do: the latest withdrawals (they apply to every fact) changed, or
+   * an authority checker decides instead.
+   */
+  #liveStanding(held: { readonly items: readonly FoldItem[]; readonly authorityVersion: number; readonly authorityIds: ReadonlySet<string>; readonly withdrawn: ReadonlySet<string> }): number {
+    const view = this.#authorityView
+    if (this.#authorityChecker !== null) return -1
+    if ((view?.version ?? -1) === held.authorityVersion) return held.items.length
+    if (view === null) return -1
+    const withdrawn = view.latest().registers.withdrawn
+    if (withdrawn.size !== held.withdrawn.size || [...withdrawn].some(id => !held.withdrawn.has(id))) return -1
+    let earliest = Infinity
+    for (const [id, fact] of view.facts()) if (!held.authorityIds.has(id)) earliest = Math.min(earliest, fact.authorTime ?? 0)
+    let valid = held.items.length
+    while (valid > 0 && held.items[valid - 1]!.t >= earliest) valid--
+    return valid
+  }
+
+  /**
+   * Whether the live engine's bindings in `domain` (brought to the latest after each rebuild) are
+   * those as of `t`, its last fact's time: no binding in the domain came after it.
+   */
+  #bindingsStand(domain: string, t: number): boolean {
+    const view = this.#authorityView
+    if (view === null) return true
+    const then = view.bindings(t)
+    for (const [key, b] of view.bindings(Number.MAX_SAFE_INTEGER)) if (b.domain === domain && then.get(key) !== b) return false
+    return true
+  }
+
+  /** One fact onto an engine as every fold applies it: bindings and authority as of its author time. */
+  async #foldRow(engine: DomainFoldEngine, domain: string, r: { readonly fact: SignedFact; readonly t: number }, settled: boolean, tried: Set<string>): Promise<ApplyBatchResult> {
+    const view = this.#authorityView
+    const at = r.t
+    await this.#syncBindings(engine, domain, at)
+    return this.#fold(engine, { facts: [r.fact], authorityPosition: at, authority: this.#makeAuthorityOracle(view ? Object.fromEntries(view.atTime(at).registers.imports) : undefined), statementTimeMs: at, isSettled: settled }, tried)
+  }
+
+  #keepLive(domain: string, engine: DomainFoldEngine, rows: readonly FoldItem[], kept: { count: number; engine: DomainFoldEngine }[], settled: { readonly engine: DomainFoldEngine; readonly applied: number }): void {
+    const view = this.#authorityView
+    this.#liveFolds.set(domain, {
+      engine, items: rows.map(r => ({ id: r.id, t: r.t })), kept: kept.slice(-LIVE_KEPT_COPIES), settled,
+      authorityVersion: view?.version ?? -1,
+      authorityIds: new Set(view?.facts().keys() ?? []), withdrawn: new Set(view?.latest().registers.withdrawn ?? []),
+    })
+  }
+
+  /**
+   * Where the kept live fold of `domain` can go on for `rows`. Its facts stay folded as far as they
+   * are still the start of `rows` and no authority fact was added at or before them (a fact folds
+   * under the authority as of its author time); the latest withdrawals apply to every fact, so a
+   * change there keeps nothing. The live engine itself goes on when all of it stands and its
+   * bindings (brought to the latest after each rebuild) are still those as of its last fact; else
+   * its kept copy furthest along that stands.
+   */
+  #resumeLive(domain: string, rows: readonly FoldItem[], atLeast: number): { readonly count: number; readonly whole: boolean; engine(): DomainFoldEngine; readonly kept: readonly { count: number; engine: DomainFoldEngine }[] } | null {
+    const held = this.#liveFolds.get(domain)
+    if (held === undefined) return null
+    let same = 0
+    while (same < held.items.length && same < rows.length && held.items[same]!.id === rows[same]!.id) same++
+    const valid = Math.min(same, this.#liveStanding(held))
+    if (valid < 0) return null
+    const last = held.items[held.items.length - 1]
+    if (valid === held.items.length && valid >= atLeast && this.#engines.get(domain) === held.engine && (last === undefined || this.#bindingsStand(domain, last.t))) {
+      return { count: valid, whole: true, engine: () => held.engine, kept: held.kept }
+    }
+    // Only copies of what still stands go on being kept
+    const standing = held.kept.filter(k => k.count <= valid)
+    const copy = standing.findLast(k => k.count >= atLeast)
+    if (copy === undefined) return null
+    return { count: copy.count, whole: false, engine: () => copy.engine.clone(), kept: standing }
+  }
+
+  /**
+   * Fold a fact this device authored onto the live engine when it sorts after everything the live
+   * fold holds and that fold still stands: the same as a rebuild would fold it, without one.
+   * Otherwise rebuild (from the furthest kept engine), returning null.
+   */
+  async #appendLive(domain: string, fact: SignedFact, factId: string): Promise<ApplyBatchResult | null> {
+    const held = this.#liveFolds.get(domain)
+    const t = fact.authorTime ?? 0
+    const last = held?.items[held.items.length - 1]
+    const after = held !== undefined && (last === undefined || compareAuthored({ t, id: factId }, last) > 0)
+    const resumed = after && !this.#interrupted.has(domain) ? this.#resumeLive(domain, [...held.items, { id: factId, t }], held.items.length) : null
+    if (resumed === null || !resumed.whole) { await this.#rebuildDomainEngineNow(domain); return null }
+    const engine = held!.engine
+    let result: ApplyBatchResult
+    this.#folding.add(domain)
+    try { result = await this.#foldRow(engine, domain, { fact, t }, false, new Set()) }
+    catch (err) {
+      if (!(err instanceof FoldInterruptedError)) { this.#liveFolds.delete(domain); throw err }
+      this.#setInterruption(domain, err)
+      result = { outcomes: [], statementFuelUsed: 0 }
+    } finally { this.#folding.delete(domain) }
+    const items = [...held!.items, { id: factId, t }]
+    const kept = items.length % LIVE_KEEP_EVERY === 0 ? [...held!.kept, { count: items.length, engine: engine.clone() }] : held!.kept
+    if (!this.#interrupted.has(domain)) { this.#keepLive(domain, engine, items, kept, held!.settled); this.#captureFold(domain) }
+    else this.#liveFolds.delete(domain)
+    const liveFold = this.#liveFold.get(domain) ?? { settled: [], settledCount: 0, provisional: [] }
+    this.#liveFold.set(domain, { ...liveFold, provisional: [...liveFold.provisional, fact] })
+    perfCount('session.live-fold.appended')
+    return result
+  }
+
   async #rebuildDomainEngineNow(domain: string): Promise<void> {
+    this.#folding.add(domain)
+    // A fold that stops part way leaves the live engine part way: nothing goes on from it
+    let done = false
+    try { await this.#foldDomainEngine(domain); done = true }
+    finally { this.#folding.delete(domain); if (!done) this.#liveFolds.delete(domain) }
+  }
+
+  async #foldDomainEngine(domain: string): Promise<void> {
     const view = this.#authorityView
     const decided = this.#decide(domain)
     const decisions = decided?.decisions
@@ -2939,15 +3087,12 @@ export class LogSession {
     }
     const tried = new Set<string>()
     let interruption: FoldInterruptedError | null = null
-    const apply = async (engine: DomainFoldEngine, items: typeof rows, settled: boolean) => {
+    const apply = async (engine: DomainFoldEngine, items: typeof rows, settled: boolean, onApplied?: (n: number) => void) => {
       let applied = 0
       for (const r of items) {
-        const at = r.t
-        await this.#syncBindings(engine, domain, at)
-        try {
-          await this.#fold(engine, { facts: [r.fact], authorityPosition: at, authority: this.#makeAuthorityOracle(view ? Object.fromEntries(view.atTime(at).registers.imports) : undefined), statementTimeMs: at, isSettled: settled }, tried)
-        } catch (err) { if (!(err instanceof FoldInterruptedError)) throw err; interruption = err; break }
+        try { await this.#foldRow(engine, domain, r, settled, tried) } catch (err) { if (!(err instanceof FoldInterruptedError)) throw err; interruption = err; break }
         applied++
+        onApplied?.(applied)
       }
       return applied
     }
@@ -2963,16 +3108,29 @@ export class LogSession {
     this.#settledFactIds.set(domain, new Set(final.slice(0, applied).map(r => r.id)))
     const records = final.map(r => ({ factId: r.id, fact: r.fact }))
     this.#settledHistory.set(domain, records)
-    // A kept live fold holds the same final facts (restored only then): fold the provisional ones after it
-    const keptLive = kept?.live !== undefined && applied === final.length ? kept.live : null
-    const live = keptLive?.engine ?? settled.clone()
-    const skip = keptLive?.count ?? 0
-    const count = interruption ? applied : applied + skip + await apply(live, rows.slice(final.length + skip), false)
-    this.#captureFold(domain, base, final.slice(0, applied), settled, rows.slice(final.length, final.length + count - applied), live)
+    // The live engine goes on from the furthest engine that folded exactly these facts so far: the
+    // live fold kept from the last rebuild or write, one of its kept copies, the fold kept across
+    // reopen, or a copy of the settled engine. Whether a fact is final does not change what it
+    // folds to (no program reads `settled`), so a fact folded live stays folded when it turns final.
+    let live: DomainFoldEngine, count: number
+    const kept64: { count: number; engine: DomainFoldEngine }[] = []
+    if (interruption) { live = settled.clone(); count = applied }
+    else {
+      const keptLive = kept?.live !== undefined ? { count: final.length + kept.live.count, engine: () => kept.live!.engine } : null
+      const resumed = this.#resumeLive(domain, rows, applied)
+      const start = [keptLive, resumed].filter(c => c !== null && c.count >= applied).sort((a, b) => b!.count - a!.count)[0] ?? null
+      live = start === null ? settled.clone() : start.engine()
+      const from = start === null ? applied : start.count
+      kept64.push(...(resumed?.kept ?? []).filter(k => k.count <= from))
+      count = from + await apply(live, rows.slice(from), false, n => { if ((from + n) % LIVE_KEEP_EVERY === 0) kept64.push({ count: from + n, engine: live.clone() }) })
+      if (start === null || from < count) perfCount(start === null || start !== resumed ? 'session.live-fold.refolded' : 'session.live-fold.extended', count - from)
+    }
     if (view) await this.#syncBindings(live, domain, Number.MAX_SAFE_INTEGER)
     this.#setInterruption(domain, interruption)
     this.#engines.set(domain, live)
-    this.#liveFold.set(domain, { settled: records, settledCount: applied, provisional: rows.slice(final.length, final.length + count - applied).map(r => r.fact) })
+    this.#keepLive(domain, live, rows.slice(0, count), kept64, { engine: settled, applied })
+    this.#captureFold(domain)
+    this.#liveFold.set(domain, { settled: records, settledCount: applied, provisional: rows.slice(final.length, count).map(r => r.fact) })
     if (!cached || applied !== startAt || count !== applied || previous.length !== records.length) this.#notifyChange([domain])
   }
 
@@ -3566,6 +3724,7 @@ export class LogSession {
       canIAttest: (...args) => this.#canIAttest(...args),
       attestDerivations: (...args) => this.#attestDerivations(...args),
       rebuildDomainEngineNow: domain => this.#rebuildDomainEngineNow(domain),
+      appendLive: (domain, fact, factId) => this.#appendLive(domain, fact, factId),
       knownFacts: this.#knownFacts,
       ingestClaims: (...args) => this.#ingestClaims(...args),
       deferredAttestFacts: this.#deferredAttestFacts,

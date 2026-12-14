@@ -70,13 +70,8 @@ describe('a device keeps its own fold across reopen', () => {
       if (settled) await settle(app)
       else await app.sync()
       if (settled) expect(app.session.finality('app').finalThroughMs).not.toBeNull()
+      // (This device's own writes go onto its live fold as it authors them, and are kept with it)
       await app.close()
-      if (!settled) {
-        // This device's own writes went onto its live fold as it authored them, with no fold of the
-        // domain since: the first reopen folds them (as before) and keeps that fold
-        const first = await open(store)
-        await first.close()
-      }
 
       const reducesBefore = reduces(), restoredBefore = counter('restored')
       const reopened = await open(store)
@@ -97,8 +92,8 @@ describe('a device keeps its own fold across reopen', () => {
       await reopened.close()
       const again = reduces()
       const third = await open(store)
-      // Settling folded the three into the kept fold; authored only, they fold after it (and only they)
-      expect(reduces() - again).toBe(settled ? 0 : 3)
+      // Settled or only authored, the three were kept with the fold
+      expect(reduces() - again).toBe(0)
       expect((await third.query<{ n: number }>('counter', null)).n).toBe(FACTS + 3)
       for (const s of [third, refolded]) await s.close()
     }, 120_000)
