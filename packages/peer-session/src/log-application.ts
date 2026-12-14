@@ -608,9 +608,10 @@ export interface LogApplicationStatus {
   readonly awaitingKeys: boolean
   /**
    * Domains whose fold stopped before a fact on a fault of this device (`LogSession.interruptedFolds`):
-   * waiting for content it could not fetch (`reason: 'missing-content'`, `missing` names it), or
-   * after a host fault. The state shows what came before that fact; every sync tries again. Empty
-   * while nothing waits.
+   * waiting for content it could not fetch (`reason: 'missing-content'`, `missing` names it), after
+   * a host fault, or on a step of another device nobody has claimed yet (`derivation-pending`,
+   * `derivation` names it: show it as pending). The state shows what came before that fact; every
+   * sync tries again. Empty while nothing waits.
    */
   readonly interruptedFolds: readonly (FoldInterruption & { readonly domain: string })[]
 
@@ -742,8 +743,11 @@ function concatParts(parts: readonly Uint8Array[]): Uint8Array {
 
 const FACT_ID = /^[0-9a-f]{64}$/u
 
-/** A content mirror over the log service's public content (`getContent`): ciphertext for private content. */
-function logContentMirror(hostOf: () => LogServiceApi, logId: string): CasMirrorClient {
+/**
+ * A content mirror over the log service's public content (`getContent`, asked through `request`:
+ * the session's shared requests): ciphertext for private content.
+ */
+function logContentMirror(request: (hashes: readonly string[]) => ReturnType<LogServiceApi['getContent']>, logId: string): CasMirrorClient {
   const MAX_BATCH = 8
   type Read = { hash: string; resolve(node: MirrorCasNode | null): void; reject(error: unknown): void }
   const inFlight = new Map<string, Promise<MirrorCasNode | null>>()
@@ -752,7 +756,7 @@ function logContentMirror(hostOf: () => LogServiceApi, logId: string): CasMirror
   const fetchBatch = async (batch: Read[]) => {
     try {
       while (batch.length > 0) {
-        const { nodes, absent } = await hostOf().getContent(logId, batch.map(r => r.hash), { encodings: ['deflate-raw'] })
+        const { nodes, absent } = await request(batch.map(r => r.hash))
         const budget = { inflated: 0 }
         const remaining: Read[] = []
         for (const read of batch) {
@@ -791,7 +795,7 @@ function logContentMirror(hostOf: () => LogServiceApi, logId: string): CasMirror
       return read
     },
     async fetchSubgraph(hash) {
-      const got = await hostOf().getContent(logId, [hash], { encodings: ['deflate-raw'] })
+      const got = await request([hash])
       const budget = { inflated: 0 }
       return got.nodes.flatMap(n => {
         const bytes = normalizeVerifiedCasNode(n.hash, n.encoded, undefined, budget)
@@ -916,7 +920,10 @@ export class LogApplicationSession {
         },
       },
     })
-    this.#contentStore.attachSource('log', casMirrorContentSource([logContentMirror(() => this.session.host ?? options.host, options.genesis.logId)]))
+    const logId = options.genesis.logId
+    this.#contentStore.attachSource('log', casMirrorContentSource([logContentMirror(hashes => this.session.host !== null
+      ? this.session.requestContent(hashes)
+      : options.host.getContent(logId, hashes, { encodings: ['deflate-raw'] }), logId)]))
     const store = this.#contentStore
     const publish = async (root: string): Promise<void> => {
       this.#unpublished.add(root)
@@ -3084,9 +3091,11 @@ export class LogApplicationSession {
     return out
   }
 
-  /** Whether the last sync left work undone: writes not yet settled, an error, a missing key or a fold waiting for content. */
+  /** Whether the last sync left work undone: writes not yet settled, an error, a missing key or a fold waiting for content or a fault. */
   #waiting(): boolean {
-    return this.#syncError !== null || this.session.pendingCount > 0 || this.#awaitingKeys() || this.session.interruptedFolds.size > 0
+    return this.#syncError !== null || this.session.pendingCount > 0 || this.#awaitingKeys() ||
+      // A step left pending for a late claim is no work undone: the claim, or the user, moves it
+      [...this.session.interruptedFolds.values()].some(i => i.reason !== 'derivation-pending')
   }
 
   /** Whether this device stopped at a fact of a group it is entitled to and has no key for yet. */

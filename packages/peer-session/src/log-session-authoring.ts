@@ -58,6 +58,8 @@ export interface LogSessionAuthoringAccess {
   attestDerivations(domain: string, fact: SignedFact, nowMs: number): Promise<Map<string, DerivationAnswer>>
   readonly knownFacts: Map<string, Map<string, SignedFact>>
   ingestClaims(fact: SignedFact, timeMs?: number): void
+  /** Run the steps left pending that the domain's fold waits on (this device acts on it), folding on. */
+  actOnPending(domain: string): Promise<void>
   readonly deferredAttestFacts: Set<string>
   readonly engines: Map<string, DomainFoldEngine>
   readonly latestForeignCut: Map<string, ForeignImportCut>
@@ -228,6 +230,9 @@ export async function commitAuthored(session: LogSessionAuthoringAccess, domain:
   }
   let fact = decodeSignedFact(encodeSignedFact(signFact(candidate, session.identity.signingSeed)))
   const { outcomes, factId, separateClaims } = await session.withDomainLock(domain, async () => {
+    // A command folds on the state every replica reaches: the steps this replica left pending
+    // before it run now (the user acts on the domain). Claims and other assertions act on nothing.
+    if (fact.parts.some(p => p.kind === 'command')) await session.actOnPending(domain)
     let separateClaims: FactPart[] | null = null
     if (options.attest === true && session.canIAttest(fact, options.nowMs)) {
       const executions = await session.attestDerivations(domain, fact, options.nowMs)

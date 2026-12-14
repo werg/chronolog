@@ -164,6 +164,14 @@ const mutations: Record<string, readonly [Mutation, ...Mutation[]]> = {
     // The service storing a fact past the limit (an in-memory meter that restarted)
     ['a service that stores past the limit', '/\\ f \\in Counted(svc \\cup {f})', '/\\ TRUE', 'ServiceCounts'],
   ],
+  GuestSignals: [
+    // The relay or a device learning a sign-in from a fact the fold refused (or one only held)
+    ['a sign-in no accepted fact carried', '/\\ f \\in accepted \\ seen[o]', '/\\ f \\in Facts \\ seen[o]', 'OnlyAcceptedSignIns'],
+    ['a sign-in that signals past its expiry', '/\\ now <= Expires[kept[o]]', '', 'NoSignalPastExpiry'],
+    // Keeping the sign-in folded last: the relay and a device that folded in other orders disagree
+    ['the last sign-in folded kept instead of the longest', 'Later(a, b) == IF a = None \\/ Expires[b] > Expires[a] THEN b ELSE a', 'Later(a, b) == b', 'ObserversAgree'],
+    ['a banned signer that signals', '/\\ ~banned /\\ Issued[kept[o]] <= now', '/\\ Issued[kept[o]] <= now', 'OnlyAcceptedSignIns'],
+  ],
   InterruptWork: [
     ['lost callback work', "debt' = debt\n", "debt' = 0\n", 'NoLostCallbackWork'],
     ['spurious callback return', "stack' = stack\n", "stack' = <<>>\n", 'RealReturnsOnly'],
@@ -209,6 +217,14 @@ const mutations: Record<string, readonly [Mutation, ...Mutation[]]> = {
     ['a reader admitting only the requested root of a closure answer', 'm == S \\cap UNION {Links(n) : n \\in r}', 'm == {}', 'HonestAnswerAdmitted'],
     // A fold interruption that names only the missing node: one restart per node of the tree
     ['an interruption that does not name the tree its missing node belongs to', 'named\' = IF fault THEN "fault" ELSE "tree"', 'named\' = IF fault THEN "fault" ELSE "node"', 'WaitNamesTree'],
+  ],
+  PendingFold: [
+    // A late claim that folds the domain again from its start (every fact before it runs again)
+    ['a late claim folding from the start', "  /\\ UNCHANGED <<basis, pos, folds, ran, claimAtRun, act, grace, attested, released>>", "  /\\ pos' = 0 /\\ UNCHANGED <<basis, folds, ran, claimAtRun, act, grace, attested, released>>", 'FoldsOnce'],
+    ['folding on past a pending step', "        /\\ act \\/ grace\n        /\\ basis' = [basis EXCEPT ![f] = \"executed\"]", "        /\\ basis' = IF act \\/ grace THEN [basis EXCEPT ![f] = \"executed\"] ELSE basis", 'FoldedPrefixAnswered'],
+    ['running a step a claim answers', "     \\/ /\\ basis[f] = \"none\" /\\ ~claimed[f]", "     \\/ /\\ basis[f] = \"none\"", 'UnclaimedRunsOnNeed'],
+    ['a write claiming what it computed on a pending fold', "  /\\ pos = N\n  /\\ attested' = TRUE", "  /\\ attested' = TRUE", 'AttestOnWholeFold'],
+    ['releasing a result that rests on a pending step', "  /\\ pos = N\n  /\\ released' = TRUE", "  /\\ released' = TRUE", 'ReleaseWhole'],
   ],
   PeerFactDelivery: [
     // Peers carrying finality: a member final past the statements it holds, through the facts it holds
@@ -306,8 +322,10 @@ const bounds: Readonly<Record<string, { maxStates: number; maxDepth: number; min
   ContinuationPrefixes: { maxStates: 50_000, maxDepth: 48, minStates: 31 },
   ContinuationWork: { maxStates: 100_000, maxDepth: 48, minStates: 101 },
   GuestQuota: { maxStates: 100_000, maxDepth: 48, minStates: 2_000 },
+  GuestSignals: { maxStates: 100_000, maxDepth: 16, minStates: 450 },
   InterruptWork: { maxStates: 100_000, maxDepth: 48, minStates: 31 },
   PageLogCheckpoint: { maxStates: 100_000, maxDepth: 48, minStates: 600 },
+  PendingFold: { maxStates: 100_000, maxDepth: 48, minStates: 100 },
   PeerFactDelivery: { maxStates: 100_000, maxDepth: 48, minStates: 10_000 },
   // A conjunction parsed as an action guard used to hide false predicates and stale approval.
   PrivateProjectionCoverage: { maxStates: 100_000, maxDepth: 48, minStates: 100 },

@@ -110,7 +110,7 @@ describe('checkpoints: a reader starts from the newest trusted checkpoint, not f
     }
   })
 
-  it('keeps small linked pages ready even when large blobs precede their index', async context => {
+  it('carries public content by reference: a cold reader fetches none of it until it reads it', async context => {
     const { host, owner, writer, genesis, now, settle } = await publicPage()
     const open = async (identity: typeof owner) => {
       const session = await LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0, now, checkpoints: { publishEvery: 0 } })
@@ -129,14 +129,16 @@ describe('checkpoints: a reader starts from the newest trusted checkpoint, not f
     await app.sync()
     { const op = await app.write('counter', 'inc', {}); await settle(app); await op.finalized() }
     const bundle = (await app.session.exportCheckpoint('app'))!
-    expect(bundle.header.nodes).toEqual(expect.arrayContaining([index, ...pages]))
-    expect(bundle.nodes.reduce((sum, node) => sum + node.encoded.length, 0)).toBeLessThanOrEqual(4 * 1024 * 1024)
-    expect(bundle.externalPublicRoots.some(hash => blobs.includes(hash))).toBe(true)
+    expect(bundle.header.nodes).toEqual([])
+    expect(bundle.nodes).toEqual([])
+    expect([...bundle.externalPublicRoots].sort()).toEqual([...blobs, index].sort())
     await app.publishCheckpoint('app')
     const cold = await open(writer)
     expect(cold.session.checkpointBaseOf('app')).toBeDefined()
     expect(await cold.query('tasks', null)).toEqual(initialState)
-    expect(await cold.session.fetchContent([index])).toBe(0)
+    for (const hash of [index, ...pages, ...blobs]) expect(await cold.cas.get(hash, 'public')).toBeNull()
+    // Reading it fetches it: the index and its 32 pages
+    expect(await cold.session.fetchContent([index])).toBe(33)
   })
 
   it('hydrates a matching checkpoint binding whose program is missing on this device', async context => {

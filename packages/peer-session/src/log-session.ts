@@ -46,6 +46,7 @@ import {
   attestDerivations,
   publishAttestations,
   verifyForRelease,
+  MAX_PENDING_PASSES,
   type DerivationModule,
 } from './log-session-derivations.js'
 import { type LogSessionSyncAccess, syncWithHostOnce } from './log-session-sync.js'
@@ -172,6 +173,8 @@ export {
   type FoldedCommand,
   type DerivationEvidence,
   type LogSessionOptions,
+  type VerificationPolicy,
+  type VerifySetting,
   type SessionSyncResult,
   type ProcessedNoticeReport,
   type ForeignExportSubscription,
@@ -279,6 +282,8 @@ export {
 export type { ContentFetchLimits } from './content-fetch.js'
 
 const MAX_INVALID_ENTRY_DIAGNOSTICS = 64
+/** The log's answer to a content request (`LogServiceApi.getContent`). */
+type ContentAnswer = Awaited<ReturnType<LogServiceApi['getContent']>>
 
 export class LogSession {
   readonly logId: string
@@ -332,6 +337,91 @@ export class LogSession {
   /** Index a fact's execution claims (kept until the derivation module loads). */
   #ingestClaims(fact: SignedFact, timeMs?: number): void {
     ingestClaims(this.#derivationAccess, fact, timeMs)
+    // A claim for a step left pending here: the domain folds again from the fact that waits on it
+    let drvHashes: string[] | null = null
+    for (const [domain, tables] of this.#derivationTables) {
+      for (const table of tables) {
+        if (!table.hasPending) continue
+        drvHashes ??= fact.parts.flatMap(p => p.kind === 'assertion' && p.relation === 'claim' && typeof p.tuple[1] === 'string' ? [p.tuple[1]] : [])
+        if (drvHashes.flatMap(h => table.forgetPending(h)).length > 0) {
+          void this.#rebuildDomainEngine(domain).then(() => this.#notifyChange([domain]), () => {})
+        }
+      }
+    }
+  }
+
+  /** The program each derivation table answers for (one per domain and program: topics bound alike share it). */
+  readonly #tablePrograms = new WeakMap<object, string>()
+
+  /** The topics of `domain` a derivation table answers for: those bound to its program. */
+  #tableTopics(table: object, domain: string): readonly string[] {
+    const hash = this.#tablePrograms.get(table)
+    const bound = this.#engines.get(domain)?.topicPrograms()
+    return hash === undefined || bound === undefined ? [] : [...bound].flatMap(([topic, h]) => h === hash ? [topic] : [])
+  }
+
+  /** Whether `factId` is a fact of `domain` another device signed (one this replica may leave pending). */
+  #othersFact(domain: string, factId: string): boolean {
+    const fact = this.#knownFacts.get(domain)?.get(factId)
+    return fact !== undefined && bytesToHex(fact.author) !== this.identity.publicKeyHex
+  }
+
+  /** Every derivation answer this replica's folds learned, and how it knows it (`basis`: executed, claimed or proven). */
+  derivationAnswers(): readonly DerivationAnswer[] {
+    return [...this.#derivationAnswers.values()]
+  }
+
+  /**
+   * The derivation hashes of the steps this replica left unexecuted in `domain`
+   * (`deferUnclaimedMs`): its fold waits before the first of them (`interruptedFolds`, reason
+   * `derivation-pending`).
+   */
+  pendingDerivations(domain: string): readonly string[] {
+    const out = new Set<string>()
+    for (const table of this.#derivationTables.get(domain) ?? []) for (const h of table.pending()) out.add(h)
+    return [...out].sort()
+  }
+
+  /**
+   * Resolve steps this replica left pending in `domain` (all, or those named): from a claim that
+   * arrived, else by running them here, and fold the domain on from the fact that waited. For the
+   * local user acting on what they wait on. Returns how many it resolved.
+   */
+  resolvePending(domain: string, drvHashes?: readonly string[]): Promise<number> {
+    return this.#withDomainLock(domain, () => this.#resolvePendingNow(domain, drvHashes))
+  }
+
+  async #resolvePendingNow(domain: string, drvHashes?: readonly string[]): Promise<number> {
+    let resolved = 0
+    for (const table of this.#derivationTables.get(domain) ?? []) if (table.hasPending) resolved += (await table.resolvePending(drvHashes)).length
+    if (resolved > 0 || this.#interrupted.get(domain)?.reason === 'derivation-pending') {
+      await this.#rebuildDomainEngineNow(domain)
+      this.#notifyChange([domain])
+    }
+    return resolved
+  }
+
+  /**
+   * This device acts on `domain` (its own write): run the steps its fold waits on, one after
+   * another, so the write folds on the state every replica reaches. Under the caller's domain lock.
+   * Stops after `MAX_PENDING_PASSES`, or when a pass resolves nothing twice in a row.
+   */
+  async #actOnPending(domain: string): Promise<void> {
+    let idle = 0
+    for (let pass = 0; pass < MAX_PENDING_PASSES; pass++) {
+      const at = this.#interrupted.get(domain)
+      if (at?.reason !== 'derivation-pending') return
+      if (await this.#resolvePendingNow(domain, [at.derivation!]) > 0) idle = 0
+      else if (++idle >= 2) return
+    }
+  }
+
+  /** Resolve pending steps whose time passed (`deferUnclaimedMs`), on sync. */
+  async #resolveDuePending(): Promise<void> {
+    for (const [domain, tables] of this.#derivationTables) {
+      const due = [...tables].flatMap(t => t.hasPending ? t.pending(true) : [])
+      if (due.length > 0) await this.resolvePending(domain, due)
+    }
   }
 
   /** Whether an indexed claim is authorized by the log's per-log `derivation_deciders` policy. */
@@ -436,6 +526,11 @@ export class LogSession {
           ...(derive?.maxContinuationReplaySteps === undefined ? {} : { maxContinuationReplaySteps: derive.maxContinuationReplaySteps }),
           ...(derive?.processProofs === undefined ? {} : { processProofs: derive.processProofs }),
           claims: drvHash => claims.claims(drvHash).filter(c => this.#claimAllowed(c)),
+          // Another device's step stays unexecuted until claimed or needed (`deferUnclaimedMs`)
+          ...(derive?.deferUnclaimedMs === undefined || derive.policy.mode !== 'trust' ? {} : { defer: {
+            forMs: derive.deferUnclaimedMs, now: this.#now,
+            applies: (factId: string | undefined) => factId !== undefined && this.#othersFact(binding.domain, factId),
+          } }),
           fetchClaimNodes: async hashes => { await this.fetchContent(hashes, undefined, { links: false }) },
           logId: this.logId,
           isDeterministicCode: isDeterministicSandboxCode,
@@ -472,6 +567,7 @@ export class LogSession {
         let tables = this.#derivationTables.get(binding.domain)
         if (tables === undefined) this.#derivationTables.set(binding.domain, tables = new Set())
         tables.add(table)
+        this.#tablePrograms.set(table, binding.programHash)
         return table
       },
     })
@@ -758,10 +854,9 @@ export class LogSession {
     return this.#settledEngines.get(domain)?.engine.getOutcome(factId,part)
   }
 
-  /** Under the domain lock, independently execute every claim before releasing a result.
-   * A corrected prefix can reach new requests, so check the rebuilt fold as well. */
-  #verifyForRelease(domain: string): Promise<boolean> {
-    return verifyForRelease(this.#derivationAccess, domain)
+  /** Under the domain lock, resolve pending steps and run the claimed answers the verification policy picks, before a result leaves (`verifyForRelease`). */
+  #verifyForRelease(domain: string, release: 'final' | 'checkpoint' = 'final'): Promise<boolean> {
+    return verifyForRelease(this.#derivationAccess, domain, release)
   }
 
   /**
@@ -777,7 +872,8 @@ export class LogSession {
   > {
     return this.#withDomainLock(domain, async () => {
       // A final read is what leaves the replica (effects are released from it): nothing in it may
-      // rest on a claim this replica has not run. Run them; a contradicted one is folded again.
+      // rest on a pending step, nor (by default) on a claim this replica has not run. A
+      // contradicted one is folded again.
       if (!await this.#verifyForRelease(domain)) return { kind: 'pending', reason: 'unverified-claims' } as const
       const throughMs = this.#decisions.get(domain)?.finalThroughMs ?? null
       if (throughMs === null) return { kind: 'pending', reason: 'prefix-incomplete' } as const
@@ -801,7 +897,7 @@ export class LogSession {
         read.topics[topic] = state
         read.topicPrograms.set(topic, program.hash)
       }
-      const value = await program.query(state, input, read)
+      const value = await this.#faultingIn(base.engine, () => program.query(state, input, read))
       const cut: FinalCut = { throughMs }
       return { kind: 'final', value, binding: program.binding, cut } as const
     })
@@ -1162,7 +1258,7 @@ export class LogSession {
     if (limits !== undefined) {
       if (cas === undefined) throw new Error('CONTENT_FETCH_UNAVAILABLE')
       const host = this.host
-      return fetchBoundedContent(cas, hashes, limits, host === null ? undefined : requested => host.getContent(this.logId, requested, { encodings: ['deflate-raw'] }))
+      return fetchBoundedContent(cas, hashes, limits, host === null ? undefined : requested => this.#getContentOnce(requested))
     }
     return cas === undefined ? 0 : this.#fetchContentInto(cas, hashes, progress)
   }
@@ -1206,7 +1302,7 @@ export class LogSession {
         while (cursor < slices.length) {
           progress?.signal?.throwIfAborted()
           const index = cursor++
-          results[index] = await host.getContent(this.logId, slices[index]!, { encodings: ['deflate-raw'], ...(closure ? { closure: true } : {}) })
+          results[index] = await this.#getContentOnce(slices[index]!, closure)
         }
       })
       await Promise.all(workers)
@@ -1238,6 +1334,55 @@ export class LogSession {
       for (const h of todo) if (!answered.has(h)) { seen.delete(h); want.push(h) }
     }
     return fetched
+  }
+
+  /**
+   * Ask the log for content nodes as it stores them (`getContent`), sharing the requests in flight:
+   * the one path every content read of this session takes (folds, queries, the application's
+   * content store), so each node is asked for once.
+   */
+  requestContent(hashes: readonly string[]): Promise<ContentAnswer> {
+    return this.#getContentOnce(hashes)
+  }
+
+  /** Content requests in flight, by node: a second reader of a node waits for the first one's answer. */
+  readonly #contentInFlight = new Map<string, Promise<ContentAnswer>>()
+
+  /**
+   * Ask the log for `hashes`, sharing the requests already in flight for any of them: concurrent
+   * folds and reads of one open (two domains binding one module, a fold and a query faulting one
+   * page) fetch each node once. The answer holds what the requests in flight brought.
+   */
+  #getContentOnce(hashes: readonly string[], closure = false): Promise<ContentAnswer> {
+    const host = this.host
+    if (host === null) return Promise.reject(new Error('SESSION_NO_HOST'))
+    const shared = new Set<Promise<ContentAnswer>>()
+    const fresh: string[] = []
+    for (const h of hashes) {
+      const inFlight = this.#contentInFlight.get(h)
+      if (inFlight !== undefined) shared.add(inFlight)
+      else if (!fresh.includes(h)) fresh.push(h)
+    }
+    let own: Promise<ContentAnswer> | undefined
+    if (fresh.length > 0) {
+      const asked = host.getContent(this.logId, fresh, { encodings: ['deflate-raw'], ...(closure ? { closure: true } : {}) })
+      own = asked
+      for (const h of fresh) this.#contentInFlight.set(h, asked)
+      const done = () => { for (const h of fresh) if (this.#contentInFlight.get(h) === asked) this.#contentInFlight.delete(h) }
+      asked.then(done, done)
+      shared.add(asked)
+    }
+    return Promise.all(shared).then(answers => {
+      if (shared.size === 1 && own !== undefined) return answers[0]!
+      // Another request's answer carries what that request asked for: keep only what this one
+      // asked for, as a reader checks every node of an answer against its request.
+      const wanted = new Set(hashes)
+      const seen = new Set<string>()
+      return {
+        nodes: answers.flatMap(a => a.nodes).filter(n => wanted.has(n.hash) && !seen.has(n.hash) && seen.add(n.hash) !== undefined),
+        absent: [...new Set(answers.flatMap(a => a.absent))].filter(h => wanted.has(h)),
+      }
+    })
   }
 
   /** Put public content (each root and everything it links) on the host for the log. */
@@ -1559,9 +1704,12 @@ export class LogSession {
    * Domains whose fold stopped before a fact on a fault of this device rather than of the log
    * (`FoldInterruptedError`): a content node the fact's program reads that could not be fetched
    * (`reason: 'missing-content'`, `missing` names it), or a host fault (a crashed sandbox, a failed
-   * fetch). The fact has no outcome here and nothing after it is folded; the domain shows what came
-   * before it, and every sync (and the next open) tries again. Never a refusal of the fact: a
-   * device that lacks something never decides a fact differently from one that does not.
+   * fetch), or a derivation nobody has claimed yet that this replica leaves unexecuted
+   * (`reason: 'derivation-pending'`, `derivation` names it; `modules.derive.deferUnclaimedMs`). The
+   * fact has no outcome here and nothing after it is folded; the domain shows what came before it,
+   * and every sync (and the next open) tries again, as does a claim for the pending derivation.
+   * Never a refusal of the fact: a device that lacks something never decides a fact differently
+   * from one that does not.
    */
   get interruptedFolds(): ReadonlyMap<string, FoldInterruption> {
     return this.#interrupted
@@ -1576,6 +1724,7 @@ export class LogSession {
       reason: err.reason,
       missing: err.missing,
       ...(err.factId !== undefined ? { factId: err.factId } : {}),
+      ...(err.derivation !== undefined ? { derivation: err.derivation } : {}),
       message: err.message,
     })
   }
@@ -1651,7 +1800,7 @@ export class LogSession {
             if (batch.length > 1 && cas && host) {
               const limits = { maxRoots: 24, maxNodes: 24, maxEdges: 2048, maxBytes: 512 * 1024 }
               const loaded = await fetchBoundedContent(cas, batch, limits,
-                hashes => host.getContent(this.logId, hashes, { encodings: ['deflate-raw'] }), 'nodes').then(() => true, () => false)
+                hashes => this.#getContentOnce(hashes), 'nodes').then(() => true, () => false)
               if (loaded) continue
               windows = 0 // Never let an unavailable neighbour block a required read.
             }
@@ -1663,6 +1812,7 @@ export class LogSession {
           missing: err.missing,
           trees: err.trees,
           ...(err.factId !== undefined ? { factId: err.factId } : {}),
+          ...(err.derivation !== undefined ? { derivation: err.derivation } : {}),
           ...(err.detail !== undefined ? { detail: err.detail } : {}),
           folded: { facts: done, outcomes, statementFuelUsed: fuel },
           cause: err,
@@ -2046,12 +2196,16 @@ export class LogSession {
    * What a write would do, without making it: the fact is signed as `authorCommand` signs it and
    * folded into a candidate of the domain at this device's local cut (`openCandidate`), never
    * stored, sent or shown to the live engine. Returns each part's outcome and the touched topics'
-   * state after it.
+   * state after it. Like a write, it acts on the domain: the steps this replica left pending run
+   * first.
    */
-  simulateCommand(params: CandidateSimulationOptions & {
+  async simulateCommand(params: CandidateSimulationOptions & {
     readonly domain: string
     readonly parts: readonly { readonly topic: string; readonly command: string; readonly input: unknown }[]
   }): Promise<{ readonly outcomes: readonly CommandOutcomeRecord[]; readonly topicStates: Readonly<Record<string, unknown>> }> {
+    if (this.#interrupted.get(params.domain)?.reason === 'derivation-pending') {
+      await this.#withDomainLock(params.domain, () => this.#actOnPending(params.domain))
+    }
     return simulateCommand(this.#branchesAccess, params)
   }
 
@@ -2080,7 +2234,34 @@ export class LogSession {
     const hash = engine.getBinding(topic)
     const program = hash === undefined ? undefined : programs?.get(hash, engine.domain)
     if (program === undefined) throw new Error(`SESSION_TOPIC_NOT_QUERYABLE:${topic}`)
-    return program.query(engine.getTopicState(topic), input, this.#programReadContext(engine))
+    return this.#faultingIn(engine, () => program.query(engine.getTopicState(topic), input, this.#programReadContext(engine)))
+  }
+
+  /**
+   * Run a read, fetching from the log the content it reaches for and does not hold (a checkpoint
+   * carries content by reference), then reading again: the node it missed, with a window of its
+   * siblings, never what they link. A node the log does not hold fails the read.
+   */
+  async #faultingIn<T>(engine: DomainFoldEngine, read: () => Promise<T>): Promise<T> {
+    const tried = new Set<string>()
+    for (;;) {
+      try { return await read() } catch (err) {
+        const rec = err !== null && typeof err === 'object' ? err as { readonly code?: unknown; readonly hash?: unknown } : {}
+        const hash = (rec.code === 'MISSING_DEPENDENCY' || rec.code === 'CAS_MISSING_NODE') && typeof rec.hash === 'string' ? rec.hash : null
+        const cas = this.#modulePrograms?.options.cas
+        const host = this.host
+        if (hash === null || tried.has(hash) || cas === undefined || host === null || tried.size >= 4096) throw err
+        tried.add(hash)
+        const batch = this.#readAheadWindow(engine, hash)
+        if (batch.length > 1) {
+          const limits = { maxRoots: 24, maxNodes: 24, maxEdges: 2048, maxBytes: 512 * 1024 }
+          const loaded = await fetchBoundedContent(cas, batch, limits,
+            hashes => this.#getContentOnce(hashes), 'nodes').then(() => true, () => false)
+          if (loaded) continue
+        }
+        await this.fetchContent([hash], undefined, { links: false })
+      }
+    }
   }
 
   /**
@@ -2115,6 +2296,8 @@ export class LogSession {
    */
   async syncWithHost(afterBoot?: BootResponse): Promise<SessionSyncResult> {
     const first = await this.#syncWithHostOnce(afterBoot === this.#lastBootResponse ? afterBoot : undefined)
+    // Steps left pending past `deferUnclaimedMs` run here now
+    await this.#resolveDuePending()
     // What the fold ran for others, attested and sent in the same sync
     if (this.#pendingAttestations.size > 0 && (await this.publishAttestations()) > 0) {
       const next = await this.#syncWithHostOnce()
@@ -3934,6 +4117,10 @@ export class LogSession {
       derivationTables: this.#derivationTables,
       overturnedDomains: this.#overturnedDomains,
       rebuildDomainEngineNow: (...args) => this.#rebuildDomainEngineNow(...args),
+      actOnPending: domain => this.#actOnPending(domain),
+      interrupted: this.#interrupted,
+      verifyPolicy: this.#deriveOptions?.verify,
+      topicsOf: (table, domain) => this.#tableTopics(table, domain),
     }
   }
 
@@ -4115,6 +4302,7 @@ export class LogSession {
       appendLive: (domain, fact, factId) => this.#appendLive(domain, fact, factId),
       knownFacts: this.#knownFacts,
       ingestClaims: (...args) => this.#ingestClaims(...args),
+      actOnPending: domain => this.#actOnPending(domain),
       deferredAttestFacts: this.#deferredAttestFacts,
       engines: this.#engines,
       latestForeignCut: this.#latestForeignCut,
