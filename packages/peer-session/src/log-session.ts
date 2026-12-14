@@ -21,6 +21,7 @@ import type {
   DerivationClaimIndex,
   DerivationTable,
   DerivationAnswer,
+  SideBuilds,
 } from '@chronolog/materializer/derivation-table'
 import { captureLogDeriveOptions } from './log-derive-options.js'
 import type { SessionBranchEngine } from './log-branch.js'
@@ -47,6 +48,8 @@ import {
   publishAttestations,
   verifyForRelease,
   MAX_PENDING_PASSES,
+  policyFor,
+  sampled,
   type DerivationModule,
 } from './log-session-derivations.js'
 import { type LogSessionSyncAccess, syncWithHostOnce } from './log-session-sync.js'
@@ -360,6 +363,57 @@ export class LogSession {
     return hash === undefined || bound === undefined ? [] : [...bound].flatMap(([topic, h]) => h === hash ? [topic] : [])
   }
 
+  /** Side module builds this device compiled (`sideBuildKey` to the stored program), kept in its store. */
+  readonly #ownBuilds = new Map<string, string>()
+  /** Builds compiled here that this device claims with its next attestations, by key. */
+  readonly #pendingBuildClaims = new Map<string, { readonly domain: string; readonly programRef: string }>()
+
+  /**
+   * The side module builds a `dlopen` in `domain` takes instead of compiling (`SideBuilds`): this
+   * device's own, else, under `trust`, the one enough trusted signers claimed. The verification
+   * policy (`modules.derive.verify`, lazy unless set) picks claimed builds to compile again: one
+   * that differs is reported (`derivationEvidence`, `overturn`) and the device keeps its own.
+   */
+  #sideBuildsFor(domain: string, topic: string): SideBuilds {
+    return {
+      find: key => {
+        const own = this.#ownBuilds.get(key)
+        if (own !== undefined) return own.slice('cas:sha256-'.length)
+        const claimed = this.#claimedBuild(key)
+        if (claimed === null) return undefined
+        const policy = policyFor(this.#deriveOptions?.verify, domain, topic, 'checkpoint')
+        const seed = typeof policy === 'object' ? policy.seed ?? this.identity.publicKeyHex : ''
+        if (policy === 'always' || (typeof policy === 'object' && sampled(seed, key, policy.sample))) return undefined
+        return claimed.outputRoot.slice('cas:sha256-'.length)
+      },
+      built: (key, programRef) => {
+        const claimed = this.#claimedBuild(key)
+        if (claimed !== null && claimed.outputRoot !== programRef) {
+          this.#derivationEvidence.push({ kind: 'overturn', domain, topic, drvHash: key, claimedOutputRoot: claimed.outputRoot, executedOutputRoot: programRef, claimers: claimed.claimers })
+        }
+        this.#ownBuilds.set(key, programRef)
+        this.#store?.putSideBuild(key, programRef)
+        if (this.#deriveOptions?.attest === true && this.#specOf(domain)?.label === 'public') this.#pendingBuildClaims.set(key, { domain, programRef })
+      },
+    }
+  }
+
+  /** The build `key` enough trusted signers claimed alike (`trust` only): null with none, or with claims that disagree. */
+  #claimedBuild(key: string): { readonly outputRoot: string; readonly claimers: readonly string[] } | null {
+    const policy = this.#deriveOptions?.policy
+    if (policy === undefined || policy.mode !== 'trust') return null
+    const byOutput = new Map<string, Set<string>>()
+    for (const c of this.#derivationClaims?.claims(key) ?? []) {
+      if (c.runtime !== this.#derivations?.SIDE_BUILD_FORMAT || !this.#claimAllowed(c)) continue
+      if (policy.trustedSigners !== '*' && !policy.trustedSigners.has(c.signerHex)) continue
+      let signers = byOutput.get(c.outputRoot)
+      if (signers === undefined) byOutput.set(c.outputRoot, signers = new Set())
+      signers.add(c.signerHex)
+    }
+    const only = byOutput.size === 1 ? [...byOutput][0]! : null
+    return only !== null && only[1].size >= policy.threshold ? { outputRoot: only[0], claimers: [...only[1]].sort() } : null
+  }
+
   /** Whether `factId` is a fact of `domain` another device signed (one this replica may leave pending). */
   #othersFact(domain: string, factId: string): boolean {
     const fact = this.#knownFacts.get(domain)?.get(factId)
@@ -532,6 +586,7 @@ export class LogSession {
             applies: (factId: string | undefined) => factId !== undefined && this.#othersFact(binding.domain, factId),
           } }),
           fetchClaimNodes: async hashes => { await this.fetchContent(hashes, undefined, { links: false }) },
+          sideBuilds: this.#sideBuildsFor(binding.domain, binding.topic),
           logId: this.logId,
           isDeterministicCode: isDeterministicSandboxCode,
           onAnswer: a => {
@@ -2272,7 +2327,7 @@ export class LogSession {
     // Steps left pending past `deferUnclaimedMs` run here now
     await this.#resolveDuePending()
     // What the fold ran for others, attested and sent in the same sync
-    if (this.#pendingAttestations.size > 0 && (await this.publishAttestations()) > 0) {
+    if ((this.#pendingAttestations.size > 0 || this.#pendingBuildClaims.size > 0) && (await this.publishAttestations()) > 0) {
       const next = await this.#syncWithHostOnce()
       return { ...next, pulledCount: first.pulledCount + next.pulledCount, pushedCount: first.pushedCount + next.pushedCount, rewrappedCount: first.rewrappedCount + next.rewrappedCount, rejected: [...first.rejected, ...next.rejected] }
     }
@@ -4082,6 +4137,7 @@ export class LogSession {
       makeAuthorityOracle: (...args) => this.#makeAuthorityOracle(...args),
       latestForeignCut: this.#latestForeignCut,
       pendingAttestations: this.#pendingAttestations,
+      pendingBuildClaims: this.#pendingBuildClaims,
       domainSpecs: this.#domainSpecs,
       getGroupKey: (...args) => this.getGroupKey(...args),
       guestCredentialParts: (...args) => this.#guestCredentialParts(...args),
@@ -4349,6 +4405,7 @@ export class LogSession {
     return this.#persistenceAccessView = {
       checkpointBases: this.#checkpointBases, serviceCursors: this.#serviceCursors, anchorCursors: this.#anchorCursors,
       foldSnapshots: this.#foldSnapshots,
+      ownBuilds: this.#ownBuilds,
       ingestEntries: (domain, entries, source) => this.#ingestEntries(domain, entries, source),
       // The store holds only statements this device verified (`restore`)
       takeStoredAnchors: statements => this.#takeAnchors(statements, true),

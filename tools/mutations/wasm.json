@@ -646,5 +646,45 @@
     "replace": "      if (kind === 0 && module === 'env' && name === 'dlopen') return true",
     "suite": "packages/materializer/src/wasm-dynamic-linking.test.ts",
     "test": "gives a side module the host dl calls, sharing the main's handles and dlerror slot, in a one-shot run and a resident process forked while it waits"
+  },
+  {
+    "id": "wasm-side-build-unchecked",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "      if (taken !== undefined && isSideBuildOf(taken, main, side.hash)) built = taken\n",
+    "replace": "      if (taken !== undefined) built = taken\n",
+    "suite": "packages/materializer/src/wasm-dynamic-linking.test.ts",
+    "test": "keeps a side module build beyond the run, and takes a kept build instead of compiling only when it is that build"
+  },
+  {
+    "id": "wasm-side-build-not-kept",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "      options.builds.built(key, await putWasmContinuationProgram(cas, side, partition))\n",
+    "replace": "      void side\n",
+    "suite": "packages/materializer/src/wasm-dynamic-linking.test.ts",
+    "test": "keeps a side module build beyond the run, and takes a kept build instead of compiling only when it is that build"
+  },
+  {
+    "id": "wasm-side-build-key-unbound-limits",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "    maxMemoryBytes: main.maxMemoryBytes, stackMemoryBytes: main.stackMemoryBytes, maxCounterBytes: main.maxCounterBytes,\n  }))))",
+    "replace": "    stackMemoryBytes: main.stackMemoryBytes, maxCounterBytes: main.maxCounterBytes,\n  }))))",
+    "suite": "packages/materializer/src/wasm-dynamic-linking.test.ts",
+    "test": "keeps a side module build beyond the run, and takes a kept build instead of compiling only when it is that build"
+  },
+  {
+    "id": "wasm-side-build-store-ignored",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "    const stored = builds?.find(key)\n",
+    "replace": "    const stored = undefined as string | undefined\n",
+    "suite": "packages/materializer/src/wasm-dynamic-linking.test.ts",
+    "test": "keeps a side module build beyond the run, and takes a kept build instead of compiling only when it is that build"
+  },
+  {
+    "id": "wasm-side-build-malformed-faults",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "      try { taken = storedSideBuild(cas, stored, partition) } catch (error) { if (error instanceof MissingDependencyError) throw error }\n",
+    "replace": "      taken = storedSideBuild(cas, stored, partition)\n",
+    "suite": "packages/materializer/src/wasm-dynamic-linking.test.ts",
+    "test": "keeps a side module build beyond the run, and takes a kept build instead of compiling only when it is that build"
   }
 ]

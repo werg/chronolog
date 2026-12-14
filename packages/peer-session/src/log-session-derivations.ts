@@ -52,6 +52,8 @@ export interface LogSessionDerivationsAccess {
   makeAuthorityOracle(foreignImports?: Readonly<Record<string, ForeignImportCut>>): AuthorityOracle
   readonly latestForeignCut: Map<string, ForeignImportCut>
   readonly pendingAttestations: Map<string, { readonly domain: string; readonly answer: DerivationAnswer; readonly intentId?: string }>
+  /** Side module builds compiled here to claim, by build key (`sideBuildKey`). */
+  readonly pendingBuildClaims: Map<string, { readonly domain: string; readonly programRef: string }>
   readonly domainSpecs: Map<string, DomainSpec>
   readonly getGroupKey: LogSession['getGroupKey']
   guestCredentialParts(spec: DomainSpec): readonly FactPart[]
@@ -179,6 +181,16 @@ export async function publishAttestations(session: LogSessionDerivationsAccess):
       ...(intentId !== undefined ? { intentId } : {}),
       context: { reads: a.readsRoot },
     }))
+  }
+  // A side module build is a derivation too: its key, the program it gave, the build format
+  const buildRuntime = session.derivations?.SIDE_BUILD_FORMAT
+  for (const [key, { domain, programRef }] of session.pendingBuildClaims) {
+    session.pendingBuildClaims.delete(key)
+    if (buildRuntime === undefined || !session.domainSpecs.has(domain)) continue
+    if (session.derivationClaims?.claims(key).some(c => c.signerHex === mine && c.runtime === buildRuntime && c.outputRoot === programRef) === true) continue
+    let parts = byDomain.get(domain)
+    if (parts === undefined) byDomain.set(domain, parts = [])
+    parts.push(buildClaimPart({ kind: 'execution', derivationHash: key, outputRoot: programRef, runtime: buildRuntime }))
   }
   let queued = 0
   for (const [domain, parts] of byDomain) {

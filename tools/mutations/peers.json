@@ -606,5 +606,45 @@
     "replace": "",
     "suite": "packages/peer-session/src/log-checkpoint.test.ts",
     "test": "carries public content by reference: a cold reader fetches none of it until it reads it"
+  },
+  {
+    "id": "peers-side-build-claims-ignored",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "        if (claimed === null) return undefined\n",
+    "replace": "        if (claimed === null || this.#ownBuilds.size >= 0) return undefined\n",
+    "suite": "packages/peer-session/src/log-side-builds.test.ts",
+    "test": "keeps and claims a build, and a trusting device takes it instead of compiling"
+  },
+  {
+    "id": "peers-side-build-unverified",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "        if (policy === 'always' || (typeof policy === 'object' && sampled(seed, key, policy.sample))) return undefined\n",
+    "replace": "        void seed\n",
+    "suite": "packages/peer-session/src/log-side-builds.test.ts",
+    "test": "keeps and claims a build, and a trusting device takes it instead of compiling"
+  },
+  {
+    "id": "peers-side-build-not-claimed",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "        if (this.#deriveOptions?.attest === true && this.#specOf(domain)?.label === 'public') this.#pendingBuildClaims.set(key, { domain, programRef })\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-side-builds.test.ts",
+    "test": "keeps and claims a build, and a trusting device takes it instead of compiling"
+  },
+  {
+    "id": "peers-side-build-not-persisted",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "        this.#store?.putSideBuild(key, programRef)\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-side-builds.test.ts",
+    "test": "keeps and claims a build, and a trusting device takes it instead of compiling"
+  },
+  {
+    "id": "peers-side-build-overturn-unreported",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "          this.#derivationEvidence.push({ kind: 'overturn', domain, topic, drvHash: key, claimedOutputRoot: claimed.outputRoot, executedOutputRoot: programRef, claimers: claimed.claimers })\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-side-builds.test.ts",
+    "test": "never takes a claimed build that is not the build its key names: the device compiles and reports it"
   }
 ]

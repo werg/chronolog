@@ -10,6 +10,8 @@ import type { LogSession } from './log-session.js'
 import { readableFoldSnapshot, type LogFoldSnapshot } from './log-session-fold-snapshot.js'
 
 export interface LogSessionPersistenceAccess {
+  /** Side module builds this device compiled, by build key. */
+  readonly ownBuilds: Map<string, string>
   readonly serviceCursors: Map<string, string>
   readonly anchorCursors: Map<string, string>
   readonly checkpointBases: Map<string, LogCheckpointBase>
@@ -54,6 +56,7 @@ export async function restore(session: LogSessionPersistenceAccess): Promise<voi
   const genesis = loaded.genesis as DomainLogGenesis
   if (genesis.logId !== session.logId || computeGenesisLogId(genesis) !== session.logId) throw new Error('SESSION_STORE_GENESIS_MISMATCH')
   session.genesis = genesis
+  for (const [key, programRef] of loaded.sideBuilds) session.ownBuilds.set(key, programRef)
   for (const k of loaded.groupKeys) {
     if (k.pseudonymSeed !== undefined) session.pseudonymSeeds.set(`${k.group}@${k.epoch}`, k.pseudonymSeed)
     let byEpoch = session.groupKeys.get(k.group)

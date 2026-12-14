@@ -26,7 +26,7 @@ import {
 } from './wasi-proc-v3-vfs.js'
 import { userLookupDigest, userLookupKey, wasiProcUsers } from './wasi-proc-v3-users.js'
 import { ExtDescriptors, WasiExt } from './wasi-ext.js'
-import { executeWasiProcV3Quantum } from './wasi-proc-v3-quantum.js'
+import { executeWasiProcV3Quantum, type SideBuilds } from './wasi-proc-v3-quantum.js'
 import { completeWasiImports, deferredDynamicLinkImports, DynamicLinker, isDynamicMain, type SideModule } from './wasm-dynamic-linking.js'
 import { CHRONOLOG_DEVICE, CHRONOLOG_DEVICE_UNAUTHORIZED, chronologDeviceRead, chronologDeviceWrite, PendingProcQueryError, sqlTopicQuery, type ChronologDeviceAnswer, type ChronologDeviceRequest } from './wasi-chronolog-device.js'
 import {
@@ -871,6 +871,8 @@ export interface ExecuteWasiProcV3Options {
   readonly observer?: WasiProcV3Observer
   /** Load the pinned process-proof verifier for `chronolog_proc.zk_verify` (otherwise a call faults). */
   readonly zkVerifier?: WasiProcessVerifierSource
+  /** Side module builds kept beyond one run, for a continuation's `dlopen` (`SideBuilds`). */
+  readonly builds?: SideBuilds
 }
 
 // Geometric growth avoids recopying the full prefix on each successive write(2).
@@ -1824,6 +1826,7 @@ export async function executeWasiProcV3(options: ExecuteWasiProcV3Options): Prom
       ...(typeof inputs.timeMs === 'number' ? { timeMs: inputs.timeMs } : {}),
       ...(typeof inputs.intentId === 'string' ? { intentId: inputs.intentId } : {}),
       partition,
+      ...(options.builds !== undefined ? { builds: options.builds } : {}),
     })
     if (drvHash !== undefined && qRes.reads.pure) storePureWasiProcV3Memo(drvHash, qRes)
     return qRes
