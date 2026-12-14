@@ -3114,7 +3114,80 @@
    "answers": [],
    "users": []
   },
-  "journal": "{\"format\":\"chronolog-wasi-process-run/v2\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-9f167e86fb4deaf0d93ee27e1c04bf52845cf112fa7f570a046ab1b0fd36fad4\",\"metered\":\"7f60ba88eb593729a056132c7f12df55bc62adaad1b95099d0a834fc68cdc183\",\"maxMemoryBytes\":16777216,\"preState\":\"e3a650e6b621e0c5bc175916fccd6640211a4d5083b117fac2de5b436f2cd4c6\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"6f5ad42d0a1024599b2c558d838996a650e1d0534448c3a64f69b1337fc8afac\",\"outcome\":\"trapped\",\"exitCode\":null,\"fuel\":{\"limit\":40000000,\"used\":12857}}"
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v2\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-9f167e86fb4deaf0d93ee27e1c04bf52845cf112fa7f570a046ab1b0fd36fad4\",\"metered\":\"7f60ba88eb593729a056132c7f12df55bc62adaad1b95099d0a834fc68cdc183\",\"maxMemoryBytes\":16777216,\"preState\":\"e3a650e6b621e0c5bc175916fccd6640211a4d5083b117fac2de5b436f2cd4c6\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"6f5ad42d0a1024599b2c558d838996a650e1d0534448c3a64f69b1337fc8afac\",\"outcome\":\"trapped\",\"exitCode\":null,\"fuel\":{\"limit\":40000000,\"used\":12877}}"
+ },
+ {
+  "name": "limits-child-memory-pipe",
+  "scenario": {
+   "cwd": "/mnt",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 40000000,
+   "maxMemoryBytes": 16777216,
+   "module": "tool.wasm",
+   "args": [
+    "tool",
+    "pipe",
+    "a\n"
+   ],
+   "packages": {
+    "tool": {
+     "module": "wat/grow.wasm",
+     "limits": {
+      "maxMemoryBytes": 131072
+     }
+    }
+   }
+  },
+  "input": {
+   "format": "chronolog-wasi-proof-input/v2",
+   "module": "tool.wasm",
+   "args": [
+    "tool",
+    "pipe",
+    "a\n"
+   ],
+   "env": {},
+   "cwd": "/mnt",
+   "stdinBase64": "",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 40000000,
+   "maxMemoryBytes": 16777216,
+   "saltHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "packageInodes": false,
+   "queriesLog": false,
+   "packages": {
+    "tool": "cas:sha256-3f20e5f5fe12a208364d0339aa2b3f814fc42a506df1e91212630709a38f72c7"
+   },
+   "executables": [
+    {
+     "package": "cas:sha256-9f167e86fb4deaf0d93ee27e1c04bf52845cf112fa7f570a046ab1b0fd36fad4",
+     "bin": "tool",
+     "module": "tool.wasm",
+     "env": {}
+    },
+    {
+     "package": "cas:sha256-3f20e5f5fe12a208364d0339aa2b3f814fc42a506df1e91212630709a38f72c7",
+     "bin": "tool",
+     "module": "wat/grow.wasm",
+     "env": {},
+     "limits": {
+      "maxMemoryBytes": 131072
+     }
+    }
+   ],
+   "writes": [],
+   "drive": {
+    "mounted": false,
+    "entries": {},
+    "dirs": {},
+    "nodes": []
+   },
+   "answers": [],
+   "users": []
+  },
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v2\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-9f167e86fb4deaf0d93ee27e1c04bf52845cf112fa7f570a046ab1b0fd36fad4\",\"metered\":\"7f60ba88eb593729a056132c7f12df55bc62adaad1b95099d0a834fc68cdc183\",\"maxMemoryBytes\":16777216,\"preState\":\"d70ef5bf88b0093ffa280383d60a2a60dd2132fee29577240f6e131b68b9ccd9\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"6f5ad42d0a1024599b2c558d838996a650e1d0534448c3a64f69b1337fc8afac\",\"outcome\":\"trapped\",\"exitCode\":null,\"fuel\":{\"limit\":40000000,\"used\":10067}}"
  },
  {
   "name": "limits-child-memory-unlimited",

@@ -1860,11 +1860,12 @@ impl Process {
             if let Some(finished) = finished {
                 child = finished.table;
             }
+            // The parent's counter holds what is left also when the child's ending ends the run.
+            sh.sync_to(inst);
             let status = match status? {
                 Ending::Exit(code) => (code & 255) << 8,
                 Ending::Signal(signal) => signal & 0x7f,
             };
-            sh.sync_to(inst);
             self.children.insert(pid, status);
             set_u32(inst.memory(), u64::from(out as u32), pid as u32)?;
             Ok(ERRNO_SUCCESS)

@@ -1169,12 +1169,14 @@ function runSingleWasmInstance(
       if (typeof child === 'number') return child
       shared.spawnCount++
       syncFuelFromWasm()
-      const result = runSingleWasmInstance(shared, child, {
-        args, env: { ...child.defaults, ...(options.env ?? invocation.env) }, cwd: options.cwd ?? invocation.cwd,
-        stdin: new Uint8Array(0), inherited, output,
-      }, depth + 1, childBudget(shared, budget, child.maxFuel))
-      syncFuelToWasm()
-      return result
+      // The parent's counter holds what is left also when the child's ending ends the run (a trap
+      // the parent's catch classifies, a proof reading the root's counter): it used that fuel too.
+      try {
+        return runSingleWasmInstance(shared, child, {
+          args, env: { ...child.defaults, ...(options.env ?? invocation.env) }, cwd: options.cwd ?? invocation.cwd,
+          stdin: new Uint8Array(0), inherited, output,
+        }, depth + 1, childBudget(shared, budget, child.maxFuel))
+      } finally { syncFuelToWasm() }
     },
   })
 
@@ -1790,13 +1792,16 @@ function runSingleWasmInstance(
       const baseEnv = isRecord(req.env)
         ? Object.fromEntries(Object.entries(req.env).map(([k, v]) => [k, String(v)]))
         : invocation.env
-      const childRes = runSingleWasmInstance(shared, childExec, {
-        args: childArgs,
-        env: { ...childExec.defaults, ...baseEnv },
-        cwd: typeof req.cwd === 'string' ? req.cwd : invocation.cwd,
-        stdin: childStdin,
-      }, depth + 1, childBudget(shared, budget, childExec.maxFuel))
-      syncFuelToWasm()
+      let childRes: ReturnType<typeof runSingleWasmInstance>
+      // As for posix_spawn: the parent's counter holds what is left however the child ended.
+      try {
+        childRes = runSingleWasmInstance(shared, childExec, {
+          args: childArgs,
+          env: { ...childExec.defaults, ...baseEnv },
+          cwd: typeof req.cwd === 'string' ? req.cwd : invocation.cwd,
+          stdin: childStdin,
+        }, depth + 1, childBudget(shared, budget, childExec.maxFuel))
+      } finally { syncFuelToWasm() }
       // A child stopped by a signal exits as a shell reports it: 128 plus the signal.
       const payload = utf8(JSON.stringify({
         ok: true,
