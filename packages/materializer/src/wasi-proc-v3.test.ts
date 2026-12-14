@@ -1,10 +1,11 @@
 import { describe, expect, it } from 'vitest'
-import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
+import { bytesToHex, resetWasmCompileCounters, setSyncWasmCompiles, sha256Sync, utf8, WASM_SYNC_COMPILE_LIMIT, wasmCompileCounters } from '@chronolog/canonical'
 import { JetRegistry, ZERO_USAGE } from '@chronolog/kernel'
 import type { JsonValue } from '@chronolog/protocol'
 import { createEmptyProllyTreeSync, mutateProllyTreeSync } from '@chronolog/prolly'
 import { CAS_BLOB_CHUNK_BYTES, CAS_BLOB_FANOUT, casRef, ContentAddressedStore, MemoryBytesStore, MerklePageFile, putPackageDag, putTreeDag, sha1Hex } from '@chronolog/records'
 import {
+  clearCompiledWasiProcV3Modules,
   clearPureWasiProcV3Memo,
   executeWasiProcV3,
   lookupPureWasiProcV3Memo,
@@ -19,6 +20,7 @@ import {
   type WasiProcV3Output,
 } from './wasi-proc-v3.js'
 import { instrumentWasmModule } from './wasm-instrumentation.js'
+import { clearWasiProcessProofModules, runWasiProcessForProof } from './wasi-process-proof.js'
 
 // Tiny hand-assembled WASM binary helpers (no external compiler needed for unit tests)
 function uleb(n: number): number[] {
@@ -67,10 +69,12 @@ function expectValidEhWasm(source: Uint8Array<ArrayBuffer>): void {
  * Build a minimal WASI module that writes a fixed UTF-8 string to stdout via `fd_write(1, ...)`
  * and exits 0. Used to test pure derivation memoization, `spawn`, and `JetRegistry`.
  */
-function buildHelloWasm(message: string, exceptions = false): Uint8Array<ArrayBuffer> {
+function buildHelloWasm(message: string, exceptions = false, padding = 0): Uint8Array<ArrayBuffer> {
   const msgBytes = utf8(message)
-  // Memory layout: 0..7 iov { ptr=16, len=msgBytes.length }, 8..11 nwritten, 16.. msgBytes
-  const data = new Uint8Array(16 + msgBytes.byteLength)
+  // Memory layout: 0..7 iov { ptr=16, len=msgBytes.length }, 8..11 nwritten, 16.. msgBytes, then
+  // `padding` zero bytes (a larger module that behaves the same)
+  const data = new Uint8Array(16 + msgBytes.byteLength + padding)
+  const pages = Math.max(1, Math.ceil(data.byteLength / 65536))
   const dv = new DataView(data.buffer)
   dv.setUint32(0, 16, true)
   dv.setUint32(4, msgBytes.byteLength, true)
@@ -92,8 +96,8 @@ function buildHelloWasm(message: string, exceptions = false): Uint8Array<ArrayBu
     ...section(2, [1, ...str('wasi_snapshot_preview1'), ...str('fd_write'), 0x00, 0]),
     // Function 1 (_start): type 1
     ...section(3, [1, 1]),
-    // Memory: 1..2 pages
-    ...section(5, [1, 0x01, 1, 2]),
+    // Memory: 1..2 pages (more with padding)
+    ...section(5, [1, 0x01, pages, pages + 1]),
     ...(exceptions ? section(13, [1, 0, 1]) : []),
     // Exports: memory, _start
     ...section(7, [2, ...str('memory'), 0x02, 0, ...str('_start'), 0x00, 1]),
@@ -709,4 +713,82 @@ it('bounds pipe slots and refuses bad pointers and invalid dup2 without leaking 
   ])
   expect((await runEhWasi(module, 10_000)).output).toMatchObject({ exitCode: 0 })
   expect((await runEhWasi(module, 16)).output).toEqual({ rejected: 'wasi:fuel_exhausted' })
+})
+
+describe('wasi-proc-v3: a large module compiles asynchronously, never synchronously mid-run', () => {
+  it('a large /pkg child stops the run to compile asynchronously, then runs; output, fuel and reads match the sync-only path', async () => {
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const childWasm = buildHelloWasm('hello-from-a-large-child', false, 70_000)
+    expect(childWasm.byteLength).toBeGreaterThan(WASM_SYNC_COMPILE_LIMIT)
+    const mainWasm = buildProcHostTestWasm({
+      readPath: '/mnt/hello.txt',
+      writePath: '/mnt/out.txt',
+      writeContent: 'written-from-wasm-v3',
+      queryTopic: 'meta',
+      queryJson: JSON.stringify({ key: 'version' }),
+      spawnJson: JSON.stringify({ package: 'child', args: ['child'] }),
+      hashInput: 'chronolog-native-v3',
+      exceptions: false,
+    })
+    const descriptor = await readWasiProcV3Descriptor(cas, await putWasiProcV3Descriptor(cas, {
+      format: WASI_PROC_V3_DESCRIPTOR_FORMAT,
+      profile: WASI_PROC_V3_PROFILE,
+      program: casRef(await cas.put(mainWasm, [], 'public')),
+      packages: { child: casRef(await cas.put(childWasm, [], 'public')) },
+      queriesLog: true,
+      maxMemoryBytes: 4 * 1024 * 1024,
+      maxFuel: 10_000_000,
+    }))
+    const drive = await seedVfsTree(cas, { '/hello.txt': 'from-prolly-vfs' })
+    const run = async () => {
+      clearPureWasiProcV3Memo()
+      clearCompiledWasiProcV3Modules()
+      resetWasmCompileCounters()
+      const res = await executeWasiProcV3({
+        cas, descriptor, partition: 'public', context: { drive },
+        inputs: { args: ['main'], timeMs: 1_700_000_000_000, intentId: '2'.repeat(64) },
+        queryTopic: async (topic: string, q: JsonValue) => ({ value: { topic, q } as JsonValue }),
+      })
+      return { output: res.output, reads: res.reads, counters: { ...wasmCompileCounters } }
+    }
+    const prepared = await run()
+    const out = prepared.output as unknown as WasiProcV3Output
+    const spawned = JSON.parse(out.stdout.trim().split('\n')[4]!) as { ok: boolean; stdoutBase64: string }
+    expect(Buffer.from(spawned.stdoutBase64, 'base64').toString('utf8')).toBe('hello-from-a-large-child')
+    // The small main program and the large child, both compiled asynchronously
+    expect(prepared.counters).toMatchObject({ sync: 0, syncLarge: 0 })
+    expect(prepared.counters.async).toBe(2)
+    setSyncWasmCompiles(true)
+    let syncOnly: Awaited<ReturnType<typeof run>>
+    try { syncOnly = await run() } finally { setSyncWasmCompiles(false) }
+    expect(syncOnly.counters).toMatchObject({ async: 0, sync: 2, syncLarge: 1 })
+    // Tier-1: the same output (stdout, writes, usage) and reads either way
+    expect(syncOnly.output).toEqual(prepared.output)
+    expect(syncOnly.reads).toEqual(prepared.reads)
+    expect(out.usage).toBeDefined()
+  })
+
+  it('a proof run of a large program compiles it asynchronously; the run and its witness match the sync-only path', async () => {
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const program = buildHelloWasm('hello-from-a-large-proof', false, 70_000)
+    const descriptor = {
+      format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE,
+      program: casRef(await cas.put(program, [], 'public')), maxMemoryBytes: 4 * 1024 * 1024, maxFuel: 1_000_000,
+    } as const
+    const run = async () => {
+      clearPureWasiProcV3Memo()
+      clearWasiProcessProofModules()
+      resetWasmCompileCounters()
+      const proved = await runWasiProcessForProof({ cas, descriptor, inputs: { intentId: '3'.repeat(64) }, context: {}, partition: 'public' })
+      return { proved, counters: { ...wasmCompileCounters } }
+    }
+    const prepared = await run()
+    expect(JSON.stringify(prepared.proved)).toContain('hello-from-a-large-proof')
+    expect(prepared.counters).toMatchObject({ sync: 0, syncLarge: 0, async: 1 })
+    setSyncWasmCompiles(true)
+    let syncOnly: Awaited<ReturnType<typeof run>>
+    try { syncOnly = await run() } finally { setSyncWasmCompiles(false) }
+    expect(syncOnly.counters).toMatchObject({ async: 0, syncLarge: 1 })
+    expect(syncOnly.proved).toEqual(prepared.proved)
+  })
 })

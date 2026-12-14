@@ -19,7 +19,7 @@ import {
   digestStr, getCommittedVfsChildren, getCommittedVfsEntry, openCommittedVfsFile, readCommittedVfsFile, vfsEntryDigest,
   wasiDriveRoot, type VfsEntry,
 } from './wasi-proc-v3-vfs.js'
-import { MissingDependencyError } from './sandbox-errors.js'
+import { MissingDependencyError, PendingWasmCompileError } from './sandbox-errors.js'
 import {
   runWasmContinuationQuantum,
   WASM_CONTINUATION_CHECKPOINT,
@@ -1394,6 +1394,7 @@ export async function executeWasiProcV3Quantum(options: ExecuteWasiProcV3Quantum
       try {
         return await runQuantum(options, { cas, partition, treeRoot, reads: { entries: {}, dirs: {}, log: [], pure: true } })
       } catch (error) {
+        if (error instanceof PendingWasmCompileError) { await error.compile(); continue }
         if (!(error instanceof MissingDependencyError) || !await cas.ensureLoaded(error.hash, partition)) throw error
       }
     }
@@ -1541,7 +1542,7 @@ async function runQuantum(options: ExecuteWasiProcV3QuantumOptions, vfs: Quantum
       prevCheckpointCbor,
     )
   } catch (err) {
-    if (err instanceof MissingDependencyError) throw err
+    if (err instanceof MissingDependencyError || err instanceof PendingWasmCompileError) throw err
     const msg = err instanceof Error ? err.message : 'WASM_CONTINUATION_FAILED'
     return { output: { rejected: `wasi:${msg.toLowerCase()}` }, reads }
   }

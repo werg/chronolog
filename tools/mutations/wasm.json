@@ -294,5 +294,21 @@
     "replace": "installed ?? compileWasmSync(decodeBase64(MLDSA65_WASM_BASE64), 'mldsa65')",
     "suite": "packages/protocol/src/mldsa65-load.test.ts",
     "test": "preload compiles off the first check: the first signature and verification compile nothing on this thread"
+  },
+  {
+    "id": "wasm-v3-large-module-compiled-sync",
+    "source": "packages/materializer/src/wasi-proc-v3.ts",
+    "find": "  if (compileAsyncFirst(mod.bytes)) throw new PendingWasmCompileError(() => compileV3Async(mod))\n",
+    "replace": "",
+    "suite": "packages/materializer/src/wasi-proc-v3.test.ts",
+    "test": "a large /pkg child stops the run to compile asynchronously, then runs; output, fuel and reads match the sync-only path"
+  },
+  {
+    "id": "wasm-process-proof-large-module-compiled-sync",
+    "source": "packages/materializer/src/wasi-process-proof.ts",
+    "find": "  if (compileAsyncFirst(own)) throw new PendingWasmCompileError(async () => { await PROOF_MODULES.compile(wasmHash, () => own) })\n",
+    "replace": "",
+    "suite": "packages/materializer/src/wasi-proc-v3.test.ts",
+    "test": "a proof run of a large program compiles it asynchronously; the run and its witness match the sync-only path"
   }
 ]

@@ -1,4 +1,4 @@
-import { base64ToBytes, bytesToBase64, bytesToHex, concatBytes, decodeUtf8, hexToBytes, sha256Sync, utf8, compileWasmSync, instantiateWasm } from '@chronolog/canonical'
+import { base64ToBytes, bytesToBase64, bytesToHex, concatBytes, decodeUtf8, hexToBytes, sha256Sync, utf8, compileAsyncFirst, instantiateWasm, WasmModuleCache } from '@chronolog/canonical'
 import { JetRegistry, ZERO_USAGE } from '@chronolog/kernel'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import {
@@ -9,7 +9,7 @@ import { readProofBlob } from './proof-blobs.js'
 import { wasiProcessReceiptVerifier, WASI_PROCESS_VERIFIER_MEMORY, type WasiProcessVerifierSource } from './wasi-process-verifier.js'
 import { WASI_PROCESS_JET_TRANSLATOR, WASI_PROCESS_REFERENCE_IMAGE_ID } from './wasi-process-proof-artifact.js'
 import { SEQUENCE_VERIFIER_CAS_REF } from './sequence-proof-artifact.js'
-import { MissingDependencyError } from './sandbox-errors.js'
+import { MissingDependencyError, PendingWasmCompileError } from './sandbox-errors.js'
 import {
   executeWasiProcV3,
   isInlineWasiProcV3Output,
@@ -369,6 +369,21 @@ function entryWitness(raw: Uint8Array): JsonValue {
  * commit, with the witness the guest opens. Throws `WASI_PROCESS_NOT_PROVABLE` when the run used
  * the runtime outside the `posix/v1` profile.
  */
+/** Modules the proof runs instantiate, by metered-module hash (compiled once per process). */
+const PROOF_MODULES = new WasmModuleCache('wasi-process-proof')
+
+/** Tests: forget the compiled proof modules. */
+export function clearWasiProcessProofModules(): void { PROOF_MODULES.clear() }
+
+/** A compiled module for `bytes`; a large one not compiled yet stops the run to compile it asynchronously. */
+function proofModule(bytes: Uint8Array, wasmHash: string): WebAssembly.Module {
+  const ready = PROOF_MODULES.get(wasmHash)
+  if (ready !== undefined) return ready
+  const own = bytes.slice()
+  if (compileAsyncFirst(own)) throw new PendingWasmCompileError(async () => { await PROOF_MODULES.compile(wasmHash, () => own) })
+  return PROOF_MODULES.compileSync(wasmHash, () => own)
+}
+
 export async function runWasiProcessForProof(
   options: Omit<ExecuteWasiProcV3Options, 'jetRegistry' | 'auditMode' | 'drvHash' | 'observer'> & {
     readonly salt?: Uint8Array
@@ -396,12 +411,12 @@ export async function runWasiProcessForProof(
     programHash: parseCasRef(descriptor.program),
     profileId: WASI_PROC_V3_PROFILE,
     async invoke(input) {
-      const value = await input.runWithEngine((bytes, imports) => {
+      const value = await input.runWithEngine((bytes, imports, wasmHash) => {
         // A root instance is created outside any host call. The runtime restarts the whole run
         // after fetching a missing node or topic answer; the last root's fuel global is the meter.
         const root = captured.active === 0
         if (root) captured.violations.length = 0
-        const instance = instantiateWasm(compileWasmSync(bytes, 'wasi-process-proof'), guardImports(imports, captured))
+        const instance = instantiateWasm(proofModule(bytes, wasmHash), guardImports(imports, captured))
         if (root) {
           captured.bytes = bytes
           captured.fuel = instance.exports[WASM_FUEL_GLOBAL_EXPORT] as WebAssembly.Global

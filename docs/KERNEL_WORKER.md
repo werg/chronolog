@@ -330,8 +330,15 @@ a few named fixtures and prototypes excepted):
   calls (their mutable globals are not all reachable from JavaScript, so a reused instance could
   not be reset reliably). ML-DSA's one instance is reused by design (its key caches).
 
+Where a synchronous run reaches a module it has not compiled (a `wasi-proc-v3` process spawning
+a `/pkg` child, a quantum child, a proof run's engine), a module past the limit stops the run with
+`PendingWasmCompileError`: the runner compiles it asynchronously and runs again from the start,
+with a fresh meter, exactly as after a missing CAS node. A run's root program compiles before the
+run starts. ML-DSA's module compiles at session open and worker start (`preloadMLDSA65`).
+
 The bytes decide the module's behaviour however it was compiled, so none of this changes an
-outcome, a fuel count or a receipt.
+outcome, a fuel count or a receipt: `setSyncWasmCompiles(true)` puts every compile back on the
+synchronous path, and the tests compare both paths' outputs, fuel and reads.
 
 ## Queries, writes, receiving and persistence during a long call
 

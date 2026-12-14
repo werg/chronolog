@@ -1,4 +1,4 @@
-import { base64ToBytes, bytesToBase64, bytesToHex, concatBytes, decodeUtf8, equalBytes, perfCount, sha256Sync, utf8, compileWasmSync, instantiateWasm } from '@chronolog/canonical'
+import { base64ToBytes, bytesToBase64, bytesToHex, concatBytes, decodeUtf8, equalBytes, perfCount, sha256Sync, utf8, compileAsyncFirst, compileWasm, compileWasmSync, instantiateWasm } from '@chronolog/canonical'
 import type { ExecutionProfileId, JetRegistry, UsageVector } from '@chronolog/kernel'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import {
@@ -20,7 +20,7 @@ import {
   type CasPartition,
   type ContentAddressedStore,
 } from '@chronolog/records'
-import { HostFaultError, MissingDependencyError } from './sandbox-errors.js'
+import { HostFaultError, MissingDependencyError, PendingWasmCompileError } from './sandbox-errors.js'
 import { wasiProcessReceiptVerifier, WASI_PROCESS_VERIFIER_MEMORY, ZK_VERIFY_BUDGET, ZK_VERIFY_FUEL, type WasiProcessReceiptVerifier, type WasiProcessVerifierSource } from './wasi-process-verifier.js'
 import { digestStr, getCommittedVfsChildren, getCommittedVfsEntry, openCommittedVfsFile, readCommittedVfsFile, vfsEntryDigest, wasiDriveRoot, type CommittedVfsFile, type VfsEntry } from './wasi-proc-v3-vfs.js'
 import { userLookupDigest, userLookupKey, wasiProcUsers } from './wasi-proc-v3-users.js'
@@ -276,6 +276,11 @@ export function storePureWasiProcV3Memo(drvHash: string, entry: { readonly outpu
   pureMemoCache.set(drvHash, entry)
 }
 
+/** Tests: forget every compiled module (the next run compiles its modules again). */
+export function clearCompiledWasiProcV3Modules(): void {
+  compiledV3Cache.clear()
+}
+
 export function clearPureWasiProcV3Memo(): void {
   pureMemoCache.clear()
 }
@@ -285,9 +290,27 @@ export function clearPureWasiProcV3Memo(): void {
 interface CompiledV3Module {
   readonly bytes: Uint8Array
   module?: WebAssembly.Module
+  compiling?: Promise<WebAssembly.Module> | undefined
   engineHash?: string
 }
 const compiledV3Cache = new Map<string, CompiledV3Module>()
+
+/**
+ * `mod`'s compiled module, compiling a small one here. A large one not compiled yet stops the run
+ * (`PendingWasmCompileError`): it compiles asynchronously and the run starts again.
+ */
+function v3Module(mod: CompiledV3Module): WebAssembly.Module {
+  if (mod.module !== undefined) return mod.module
+  if (compileAsyncFirst(mod.bytes)) throw new PendingWasmCompileError(() => compileV3Async(mod))
+  return mod.module = compileWasmSync(mod.bytes, 'wasi-proc-v3')
+}
+
+/** Compile `mod` asynchronously (one compile however many runs wait on it). */
+async function compileV3Async(mod: CompiledV3Module): Promise<void> {
+  if (mod.module !== undefined) return
+  mod.compiling ??= compileWasm(mod.bytes, 'wasi-proc-v3')
+  try { mod.module ??= await mod.compiling } finally { mod.compiling = undefined }
+}
 
 function compileV3Module(
   wasmHash: string, bytes: Uint8Array, maxMemoryBytes: number, allowExceptions: boolean,
@@ -1798,7 +1821,7 @@ function runSingleWasmInstance(
   // Hash the actual metered module, including the memory cap. Only give the
   // local engine a copy so it cannot modify the canonical audit's input.
   const inst = shared.instantiate === undefined
-    ? instantiateWasm(mod.module ??= compileWasmSync(mod.bytes, 'wasi-proc-v3'), imports)
+    ? instantiateWasm(v3Module(mod), imports)
     : shared.instantiate(mod.bytes.slice(), imports, mod.engineHash ??= bytesToHex(sha256Sync(mod.bytes)))
   const exports = inst.exports as Record<string, unknown>
   runtime.memory = exports.memory as WebAssembly.Memory
@@ -1818,7 +1841,7 @@ function runSingleWasmInstance(
     const err = hostInterrupt === undefined ? error : hostInterrupt.error
     if (err instanceof WasiExitSignal) {
       exitCode = err.code
-    } else if (err instanceof PendingProcQueryError || err instanceof MissingDependencyError || err instanceof FuelExhaustedError || err instanceof WasmStackExhaustedError || err instanceof WasmModuleRejectedError) {
+    } else if (err instanceof PendingProcQueryError || err instanceof MissingDependencyError || err instanceof PendingWasmCompileError || err instanceof FuelExhaustedError || err instanceof WasmStackExhaustedError || err instanceof WasmModuleRejectedError) {
       throw err
     } else {
       syncFuelFromWasm()
@@ -1876,7 +1899,7 @@ export async function executeWasiProcV3(options: ExecuteWasiProcV3Options): Prom
           throw new MissingDependencyError(hash, 'cas', parent)
         }, name)
         const mod = compileV3Module(exec.wasmHash, exec.bytes, descriptor.maxMemoryBytes, false)
-        return { module: mod.module ??= compileWasmSync(mod.bytes, 'wasi-proc-v3'), defaults: exec.toolEnv ?? {} }
+        return { module: v3Module(mod), defaults: exec.toolEnv ?? {} }
       },
       quantum: inputs.quantum,
       context,
@@ -1969,11 +1992,13 @@ export async function executeWasiProcV3(options: ExecuteWasiProcV3Options): Prom
         }
         try {
           const exec = resolveProgram(descriptor.program, args[0])
+          // The root program compiles before the run starts, not by stopping it
+          if (instantiate === undefined) await compileV3Async(exec.mod)
           let res: ReturnType<typeof runSingleWasmInstance>
           try {
             res = runSingleWasmInstance(shared, exec.mod, { args, env: { ...exec.defaults, ...env }, cwd, stdin }, 0)
           } catch (error) {
-            if (!(error instanceof MissingDependencyError) && !(error instanceof PendingProcQueryError)) observeReads(options.observer, vfs, shared)
+            if (!(error instanceof MissingDependencyError) && !(error instanceof PendingProcQueryError) && !(error instanceof PendingWasmCompileError)) observeReads(options.observer, vfs, shared)
             throw error
           }
           const blobs: Uint8Array[] = []
@@ -2016,6 +2041,10 @@ export async function executeWasiProcV3(options: ExecuteWasiProcV3Options): Prom
               ...(err.parent === undefined ? {} : { siblingsOf: err.parent }),
             })
             if (!loaded) throw err
+            continue
+          }
+          if (err instanceof PendingWasmCompileError) {
+            await err.compile()
             continue
           }
           if (err instanceof PendingProcQueryError) {

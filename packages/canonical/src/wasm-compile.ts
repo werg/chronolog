@@ -34,6 +34,23 @@ export function resetWasmCompileCounters(): void {
   for (const key of Object.keys(wasmCompileCounters) as (keyof typeof wasmCompileCounters)[]) wasmCompileCounters[key] = 0
 }
 
+let syncOnly = false
+
+/**
+ * Tests: compile every module synchronously, as before async compiles existed (`compileWasm`
+ * compiles on this thread, and no caller stops a run to compile ahead), to compare outcomes, fuel
+ * and receipts with the async path. Off by default.
+ */
+export function setSyncWasmCompiles(on: boolean): void { syncOnly = on }
+
+/**
+ * Whether a caller that can stop and compile asynchronously before going on (a run that restarts
+ * after a missing CAS node) should do so for `bytes` rather than compile them here.
+ */
+export function compileAsyncFirst(bytes: Uint8Array): boolean {
+  return !syncOnly && bytes.byteLength > WASM_SYNC_COMPILE_LIMIT
+}
+
 type WasmBytes = Uint8Array<ArrayBuffer>
 
 const own = (bytes: Uint8Array): WasmBytes =>
@@ -44,6 +61,7 @@ const own = (bytes: Uint8Array): WasmBytes =>
  * (`wasm.compile.async:<site>`).
  */
 export async function compileWasm(bytes: Uint8Array, site: string): Promise<WebAssembly.Module> {
+  if (syncOnly) return compileWasmSync(bytes, site)
   wasmCompileCounters.async++
   perfCount('wasm.compile.async')
   perfCount(`wasm.compile.async:${site}`)
