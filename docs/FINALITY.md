@@ -483,14 +483,24 @@ Chronolog OS and Tendriller migrate as follows.
 
 ## Verification
 
-- **Model.** [`AnchorFinality.tla`](../specs/tla/AnchorFinality.tla) is a bounded model of signers'
-  chains, facts with author times, delivery in any order to two replicas, and late injection. Its
-  invariants: decisions agree across replicas and never change, final prefixes agree, a fact injected
-  after `v` signers passed its window is never accepted, and no fact is both accepted and refused. Its
-  named mutations cover coverage counted after the deadline, refusal with fewer than `v` vetoes, a
-  final cut past an undecided fact, and a cut sealed by fewer than `v` signers. The model checks one
-  replica against the signers' global chains (2 facts would exceed the checker's state bound, so the
-  registered bound uses 1 fact, 3 signers, quorum 2). `PeerFactDelivery.tla` has no notary or watermark:
+- **Model.** [`VerifierFinality.tla`](../specs/tla/VerifierFinality.tla) is a bounded model of the
+  finality verifier runtime in two modes. The `abs` mode has an adversarial verifier per binding
+  segment that may propose anything, an authority cut that moves up, and a rotation that applies once
+  that cut reaches it. The guard keeps each cut monotone and behind the authority cut. A refused
+  fact stays refused, only held facts are decided, and every decision stands in the segment whose
+  binding governs its fact's time. The `aq` mode is the anchor-quorum verifier, a refinement check.
+  It models signers' chains, facts with author times, delivery in any order and late injection. A
+  replica evaluates the verifier on each delivery through the guard, and the guard never drops its
+  proposal. Decisions agree with every view of the chains and never change. A fact injected after
+  `v` signers passed its window is never accepted. No fact is both accepted and refused.
+  - Named mutations of the anchor-quorum instance: coverage counted after the deadline, refusal with
+    fewer than `v` vetoes, a final cut past an undecided fact, a cut sealed by fewer than `v` signers,
+    and a late listing of a refused fact not held moving the cut back.
+  - Named mutations of the guard: a cut moving back or passing the authority cut, an accepted fact
+    refused, a fact not held decided, the old binding deciding past a rotation not final yet, and a
+    rotation applied ahead of the authority cut.
+  - Bound: the `aq` mode checks one replica against the signers' global chains with 1 fact,
+    3 signers and quorum 2 (2 facts would exceed the checker's state bound). `PeerFactDelivery.tla` has no notary or watermark:
   peers carry facts and statements, and a member's final cut comes from the statements it holds.
 - **Tests.** `log-finality.test.ts`: logs with no `LogService`, members linked by the peer fact
   protocol in memory: writes, convergence after a partition, provisional to accepted to final, `late`

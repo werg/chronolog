@@ -17,13 +17,6 @@ type Mutation = [description: string, guard: string, replacement: string, violat
 // Every model needs a positive run and at least one deliberately wrong transition.
 // Require the expected invariant to fail, so syntax errors and budget limits cannot pass.
 const mutations: Record<string, readonly [Mutation, ...Mutation[]]> = {
-  AnchorFinality: [
-    // A signer's listing counted after its window closed: a backdated fact injected late is accepted
-    ['coverage counted after the deadline', 'ELSE IF f \\in L THEN (IF Last(s) >= AT[f] + Slack THEN "veto" ELSE "accept")\n       ELSE IF now >= AT[f] + Slack THEN "veto"', 'ELSE IF f \\in L THEN "accept"', 'BoundedBackdating'],
-    ['refusal with fewer than V vetoes', 'Refused(f) == Cardinality({s \\in Signers : VoteSeen(s, f) = "veto"}) >= V', 'Refused(f) == Cardinality({s \\in Signers : VoteSeen(s, f) = "veto"}) >= 1', 'DecisionAgreement'],
-    ['a final cut past an undecided fact', '/\\ (Accepted(f) \\/ Refused(f) \\/ (~Listed(f) /\\ f \\notin held))', '/\\ TRUE', 'FinalStable'],
-    ['a final cut sealed by fewer than V signers', 'Sealed(t) == Cardinality({s \\in Signers : LastSeen(s) >= t + Slack}) >= V', 'Sealed(t) == Cardinality({s \\in Signers : LastSeen(s) >= t + Slack}) >= 1', 'FinalStable'],
-  ],
   AuthorityAndTakeover: [
     [
       'weakening monotonic recovery fence (revoked standby self-resurrection)',
@@ -289,11 +282,26 @@ const mutations: Record<string, readonly [Mutation, ...Mutation[]]> = {
     ['loosening inherited authority after sealing', 'AdminChangeInheritedAuthority ==\n  /\\ policySeal = "open"', 'AdminChangeInheritedAuthority ==\n  /\\ TRUE', 'InvSealedPolicyNeverWeakened'],
     ['an unattested module on a protected topic', '(m \\in attestedModules /\\ ~authorityDistrusted)', 'TRUE', 'InvProtectedTopicAlwaysAttested'],
   ],
+  VerifierFinality: [
+    // The anchor-quorum instance (mode "aq"): today's safety properties, and the refinement
+    // (the guard never drops its proposal: part of FinalStable)
+    ['coverage counted after the deadline', 'ELSE IF f \\in L THEN (IF Last(s) >= AT[f] + Slack THEN "veto" ELSE "accept")\n       ELSE IF now >= AT[f] + Slack THEN "veto"', 'ELSE IF f \\in L THEN "accept"', 'BoundedBackdating'],
+    ['refusal with fewer than V vetoes', 'Refused(f, sn) == Cardinality({s \\in Signers : VoteSeen(s, f, sn) = "veto"}) >= V', 'Refused(f, sn) == Cardinality({s \\in Signers : VoteSeen(s, f, sn) = "veto"}) >= 1', 'DecisionAgreement'],
+    ['a final cut past an undecided fact', '/\\ (Accepted(f, sn) \\/ Refused(f, sn) \\/ (~Listed(f, sn) /\\ f \\notin h))', '/\\ TRUE', 'FinalStable'],
+    ['a final cut sealed by fewer than V signers', 'Sealed(t, sn) == Cardinality({s \\in Signers : LastSeen(s, sn) >= t + Slack}) >= V', 'Sealed(t, sn) == Cardinality({s \\in Signers : LastSeen(s, sn) >= t + Slack}) >= 1', 'FinalStable'],
+    ['a late listing of a refused fact not held moving the cut back', '/\\ ((Listed(f, sn) /\\ ~Refused(f, sn)) => f \\in h)', '/\\ (Listed(f, sn) => f \\in h)', 'FinalStable'],
+    // The guard against an adversarial verifier (mode "abs")
+    ['the guard letting a cut move back', '  /\\ c >= c0\n', '  /\\ TRUE\n', 'CutMonotone'],
+    ['the guard letting a cut pass the authority cut', '  /\\ c <= ceil\n', '  /\\ TRUE\n', 'BehindAuthority'],
+    ['the guard letting an accepted fact be refused', '  /\\ Rf \\cap a0 = {}\n', '  /\\ TRUE\n', 'RefusedStaysRefused'],
+    ['the guard letting a fact not held be decided', '  /\\ A \\cup Rf \\subseteq h \\cap range\n', '  /\\ A \\cup Rf \\subseteq range\n', 'DecidedHeld'],
+    ['the old binding deciding past a rotation not final yet', '  /\\ \\A f \\in A \\cup Rf : at[f] <= ceil\n', '  /\\ TRUE\n', 'DecidedInGoverningSegment'],
+    ['a rotation applied ahead of the authority cut', "  /\\ applied' = (t >= R)\n", "  /\\ applied' = (t + 1 >= R)\n", 'RotationBehindCut'],
+  ],
 }
 
 // Preserve the tighter search budgets and reachability floors of the focused suites.
 const bounds: Readonly<Record<string, { maxStates: number; maxDepth: number; minStates: number }>> = {
-  AnchorFinality: { maxStates: 600_000, maxDepth: 48, minStates: 10_000 },
   AuthorityModel: { maxStates: 100_000, maxDepth: 48, minStates: 4_000 },
   BridgeExposureClosure: { maxStates: 100_000, maxDepth: 32, minStates: 101 },
   ContinuationConsent: { maxStates: 10_000, maxDepth: 32, minStates: 21 },
@@ -305,6 +313,7 @@ const bounds: Readonly<Record<string, { maxStates: number; maxDepth: number; min
   // A conjunction parsed as an action guard used to hide false predicates and stale approval.
   PrivateProjectionCoverage: { maxStates: 100_000, maxDepth: 48, minStates: 100 },
   SequenceProofComposition: { maxStates: 100_000, maxDepth: 48, minStates: 500 },
+  VerifierFinality: { maxStates: 600_000, maxDepth: 48, minStates: 10_000 },
 }
 
 describe('Layer 1 — Chronolog TLA+ Protocol Specifications (checked via tla-ts)', () => {

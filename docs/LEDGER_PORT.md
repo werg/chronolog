@@ -121,7 +121,7 @@ The capability matrix in spec 00 §3 maps onto main as follows:
 - `application-space.ts`: already deleted.
 - `consensus-driver.ts`: deleted. `protocols/`: kept as settled-sequence drivers (owner decision 1).
 - `browser-consensus` and `native-consensus-chaos`: their qualification moves to anchor finality
-  (`log-chaos`, `AnchorFinality`). The engines are qualified as settled-sequence drivers (DST and the Stateright model).
+  (`log-chaos`, `VerifierFinality`). The engines are qualified as settled-sequence drivers (DST and the Stateright model).
 - `dst.ts` (`DstCluster`): ported onto `LogSession`.
 - `pack` registry client and scaffold: ported to emit `LogApplicationSession` apps.
 - `examples/`: ported onto `LogApplicationSession`.
