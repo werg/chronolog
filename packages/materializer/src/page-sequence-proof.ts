@@ -2,17 +2,30 @@
  * Page-fact sequence proofs (docs/PAGE_OBSERVATIONS.md, `proofs/sequence/page`): the public program
  * schema and the statement checks around the pinned verifier WASM. The verifier picks the pinned
  * page image by journal format; this module binds source, label, program, coverage and every
- * authentication batch, as `sequence-proof.ts` does for v2 operation sequences.
+ * authentication batch.
  */
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import { canonicalJson, normalizeJsonValue, type JsonValue } from '@chronolog/protocol'
 import { casRef, putBlobDag, type ContentAddressedStore } from '@chronolog/records'
 import { readProofBlob } from './proof-blobs.js'
 import { createSequenceReceiptVerifier } from './sequence-proof-runtime.js'
-import type { SequenceExpression, SequenceProof, SequenceProofLimits, SequenceScalar } from './sequence-proof.js'
-import type { SequenceReceiptRefs } from './sequence-proof-cas.js'
 import { FuelMeter } from './wasm-sandbox.js'
 import { normalizePageSignatureRows, verifyPageSignatureRows, type PageSignatureRow } from './page-signature-rows.js'
+
+export type SequenceScalar = null | boolean | number | string
+/** The page guest's expression grammar (`Expr` in proofs/sequence/page/core/src/shared.rs). */
+export type SequenceExpression =
+  | { readonly op: 'literal'; readonly value: SequenceScalar }
+  | { readonly op: 'field' | 'exists'; readonly path: readonly string[] }
+  | { readonly op: 'eq' | 'lt' | 'le' | 'add' | 'sub' | 'mul'; readonly left: SequenceExpression; readonly right: SequenceExpression }
+  | { readonly op: 'and' | 'or'; readonly args: readonly SequenceExpression[] }
+  | { readonly op: 'not'; readonly arg: SequenceExpression }
+  | { readonly op: 'contains'; readonly text: SequenceExpression; readonly part: SequenceExpression }
+/** One receipt and its public journal. */
+export interface SequenceProof { readonly receipt: Uint8Array; readonly journal: Uint8Array }
+export interface SequenceProofLimits { readonly fuel?: FuelMeter; readonly maxMemoryBytes?: number }
+/** CAS refs of one receipt and its journal. */
+export interface SequenceReceiptRefs { readonly receiptRef: string; readonly journalRef: string }
 
 /** The public program of a page-fact proof (the page guest's `PageProgram`). */
 export interface PageSequenceProgram {

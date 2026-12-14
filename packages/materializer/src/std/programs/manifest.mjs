@@ -42,5 +42,4 @@ export const STANDARD_PROGRAMS = [
   { name: 'chronolog/registry', file: 'registry.mjs', builtins: ['chronolog:sqlite', 'chronolog:crypto'] },
   { name: 'chronolog/quotas', file: 'quotas.mjs', builtins: [] },
   { name: 'chronolog/effects', file: 'effects.mjs', builtins: ['chronolog:sqlite', 'chronolog:crypto'], closed: true, ref: 'EFFECTS_PROGRAM_REF', standard: false },
-  { name: 'chronolog/sequence-records', file: 'sequence-records.mjs', builtins: [], standard: false },
 ]

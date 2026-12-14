@@ -30,7 +30,7 @@ const pkgDir = join(workspace, 'packages/sqlite-cas')
 const distDir = join(pkgDir, 'wasm')
 const manifestPath = join(distDir, 'manifest.json')
 const driverPath = join(pkgDir, 'src/driver.ts')
-const protocolPath = join(workspace, 'packages/protocol/src/v2.ts')
+const protocolPath = join(workspace, 'packages/protocol/src/reducers.ts')
 const sha256 = bytes => createHash('sha256').update(bytes).digest('hex')
 
 // Vendored upstream sources, pinned by hash: the build refuses any other bytes. Changing one is a
@@ -256,7 +256,7 @@ const protocolPin = /'chronolog:sqlite': '(sqlite-cas@1#sha256-[0-9a-f]{64})'/
 function stalePins(builtinId) {
   const problems = []
   if (driverPin.exec(readFileSync(driverPath, 'utf8'))?.[1] !== builtinId) problems.push('SQLITE_CAS_BUILTIN_ID in packages/sqlite-cas/src/driver.ts')
-  if (protocolPin.exec(readFileSync(protocolPath, 'utf8'))?.[1] !== builtinId) problems.push("DEFAULT_RUNTIME_MANIFEST 'chronolog:sqlite' in packages/protocol/src/v2.ts")
+  if (protocolPin.exec(readFileSync(protocolPath, 'utf8'))?.[1] !== builtinId) problems.push("DEFAULT_RUNTIME_MANIFEST 'chronolog:sqlite' in packages/protocol/src/reducers.ts")
   return problems
 }
 

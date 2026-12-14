@@ -1,7 +1,7 @@
 import type { SigningPrivateKey } from './primitives.js'
 import { signMLDSA65 } from './primitives.js'
 import { bytesToHex, hexToBytes, sha256Sync, utf8 } from '@chronolog/canonical'
-import { canonicalJson, type JsonValue } from './v2.js'
+import { canonicalJson, type JsonValue } from './json.js'
 import { verifyMLDSA65Sync } from './primitives.js'
 
 /**

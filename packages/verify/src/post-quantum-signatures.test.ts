@@ -3,10 +3,10 @@ import { describe, expect, it } from 'vitest'
 import { bytesToHex, hexToBytes, utf8 } from '@chronolog/canonical'
 import { casRef } from '@chronolog/records'
 import {
-  canonicalClaimMessage, DOMAINS, encodeOperationCore,
-  generateSigningKeyPair, importSigningPrivateKey, operationIdDigest, signClaim,
-  signDomain, signingPublicKey, signMLDSA65, signOperationCore, verifyClaim, verifyDomain,
-  verifyMLDSA65, verifyMLDSA65Sync, verifySignedOperation, type OperationCore,
+  canonicalClaimMessage, DOMAINS,
+  generateSigningKeyPair, importSigningPrivateKey, signClaim,
+  signDomain, signingPublicKey, signMLDSA65, verifyClaim, verifyDomain,
+  verifyMLDSA65, verifyMLDSA65Sync,
 } from '@chronolog/protocol'
 
 /** Layer 3: adversarial signature binding. */
@@ -45,22 +45,5 @@ describe('ML-DSA-65 signature and replay properties', () => {
       expect(verifyClaim({ ...claim, payload: { ...claim.payload, kind: 'control' } })).toBe(false)
       expect(verifyDomain(DOMAINS.snapshotBundle, utf8(canonicalClaimMessage(claim.payload)), hexToBytes(claim.signature), key.publicKeyBytes)).toBe(false)
     }), { seed: 20261204, numRuns: 8 })
-  })
-
-  it('binds operations to the entire author and application while preserving IDs across valid re-signing', async () => {
-    const [a, b] = await Promise.all([generateSigningKeyPair(), generateSigningKeyPair()])
-    await fc.assert(fc.asyncProperty(fc.integer({ min: -1000, max: 1000 }), fc.nat(), async (delta, position) => {
-      const core: OperationCore = { version: 1, logId: new Uint8Array(32).fill(5), author: a.publicKeyBytes, operationId: `delta-${delta}`, authorTimestampMs: 42n,
-        nonce: new Uint8Array(16).fill(7), visibility: 'public', updates: [{ topic: 'counter', input: delta }] }
-      const signed = await signOperationCore(core, a.privateKey), resigned = await signOperationCore(core, a.privateKey)
-      expect((await verifySignedOperation(signed)).opId).toEqual((await verifySignedOperation(resigned)).opId)
-      expect(operationIdDigest(core)).toEqual((await verifySignedOperation(signed)).opId)
-      for (const changed of [{ ...core, author: b.publicKeyBytes }, { ...core, logId: new Uint8Array(32).fill(6) },
-        { ...core, operationId: core.operationId + '-other' }, { ...core, updates: [{ topic: 'counter', input: delta + 1 }] }]) {
-        await expect(verifySignedOperation({ ...signed, coreBytes: encodeOperationCore(changed) })).rejects.toThrow('signature')
-      }
-      const signature = signed.signature.slice(); signature[position % signature.length]! ^= 1
-      await expect(verifySignedOperation({ ...signed, signature })).rejects.toThrow('signature')
-    }), { seed: 20261205, numRuns: 16 })
   })
 })

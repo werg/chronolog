@@ -436,12 +436,6 @@ declare module 'chronolog/effects' {
   export default effects
 }
 
-declare module 'chronolog/sequence-records' {
-  import type { BuiltReducer } from 'chronolog/reducer'
-  export const governance: BuiltReducer
-  export const records: BuiltReducer
-}
-
 declare module 'chronolog/vfs' {
   import type { BuiltReducer } from 'chronolog/reducer'
   export const vfsComponent: BuiltReducer

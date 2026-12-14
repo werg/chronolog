@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest'
 import type { JsonValue } from '@chronolog/protocol'
 import { normalizePageSequenceProgram, pageSnapshotCommitment, verifyPageSequenceProof, type PageSequenceProgram } from '../../materializer/src/page-sequence-proof.js'
 import { SEQUENCE_METERED_VERIFIER_SHA256 } from '../../materializer/src/sequence-proof-artifact.js'
-import type { SequenceProof } from '../../materializer/src/sequence-proof.js'
+import type { SequenceProof } from '../../materializer/src/page-sequence-proof.js'
 import { FuelMeter } from '../../materializer/src/wasm-sandbox.js'
 
 /**

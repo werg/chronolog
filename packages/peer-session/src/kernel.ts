@@ -149,5 +149,5 @@ export {
 export { contentResourceHashes } from '@chronolog/records'
 export { collectControlReferencedCasHashes } from './control-cas-refs.js'
 export { collectReducerModuleImports, type ReducerModuleImports } from '@chronolog/materializer'
-export { createSequenceProofVerifier, sequenceSnapshotCommitment, createSequenceRecordsGenesis, SEQUENCE_VERIFIER_SHA256, SEQUENCE_METERED_VERIFIER_SHA256, SEQUENCE_IMAGE_ID, SEQUENCE_AUTH_IMAGE_ID } from '@chronolog/materializer'
-export type { SequenceScalar, SequenceExpression, SequenceProgram, SequenceProof, SequenceProofBundle, SequenceProofLimits, SequenceAuthentication, SequenceProjection, SequenceRequirement } from '@chronolog/materializer'
+export { SEQUENCE_VERIFIER_SHA256, SEQUENCE_METERED_VERIFIER_SHA256, verifyPageSequenceProof, readPageSequenceJournal, pageSnapshotCommitment } from '@chronolog/materializer'
+export type { SequenceScalar, SequenceExpression, SequenceProof, SequenceProofLimits, PageSequenceProgram, PageSequenceProofBundle, PageBatchAuthentication } from '@chronolog/materializer'

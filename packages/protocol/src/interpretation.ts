@@ -1,6 +1,7 @@
 import { encodeCanonicalCbor, hashDomainSync } from '@chronolog/canonical'
 import { bytesToHex } from './bytes.js'
-import { canonicalJson, isKeyGroupId, jsonToCbor, type JsonValue } from './v2.js'
+import { canonicalJson, jsonToCbor, type JsonValue } from './json.js'
+import { isKeyGroupId } from './reducers.js'
 
 /**
  * Domain-bound commitments (`interpretation` hash domain) over typed semantic values: the

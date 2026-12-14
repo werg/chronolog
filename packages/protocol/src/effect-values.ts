@@ -1,4 +1,4 @@
-import type { JsonValue } from './v2.js'
+import type { JsonValue } from './json.js'
 import { effectCanonical, effectHash } from './effect-primitives.js'
 import { EffectReleaseError } from './effect-errors.js'
 export { EffectReleaseError } from './effect-errors.js'

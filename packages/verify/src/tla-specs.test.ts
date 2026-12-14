@@ -80,8 +80,10 @@ const mutations: Record<string, readonly [Mutation, ...Mutation[]]> = {
     ['a bricking rule set accepted', ' /\\ (f.act = "w" \\/ Live(Target(f.act)))', '', 'NeverBricked'],
   ],
   BranchingAndInclusion: [
-    ['an effect applied again through a historical cherry-pick', 'appliedCount[op] = 0\n  /\\ appliedCount', 'TRUE\n  /\\ appliedCount', 'InvNoDoubleApplication'],
-    ['partial rollback of an unsuccessful inclusion', "childStateCount' = childStateCount\n", "childStateCount' = childStateCount + 1\n", 'InvEffectCountExact'],
+    ['a second delivery of a fact making a second entry', '  /\\ entries[f] = 0\n', '  /\\ TRUE\n', 'InvOneEntryPerFact'],
+    ['a fact dated before the child\'s genesis admitted, re-applying its base', '  /\\ f >= G\n', '  /\\ TRUE\n', 'InvNoBaseReapplied'],
+    ['a fact whose target does not cover the child admitted', '  /\\ Covers(target[f])\n', '  /\\ TRUE\n', 'InvTargetCovers'],
+    ['an admitted entry the fold does not apply', "  /\\ count' = count + 1\n", "  /\\ count' = count\n", 'InvEntriesCounted'],
   ],
   ContinuationConsent: [
     ['a signed predecessor', 'parent <= executed', '(parent <= executed \\/ parent = claimed)', 'NoClaimedParent'],

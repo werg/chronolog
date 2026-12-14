@@ -51,7 +51,7 @@ it('rebuilds the signature statement the page core commits, at 20 fuel per row',
   expect(statement.chunks.reduce((n, c) => n + c.len, 0)).toBe(5)
   const fuel = new FuelMeter(1_000)
   verifyPageSignatureRows(statement, normalizePageSignatureRows(rows), fuel)
-  // The v2 external authentication's charge (sequence-external-auth: 20 per row)
+  // The deleted v2 external authentication charged 20 per row; the page rows charge the same
   expect(fuel.used).toBe(20 * rows.length)
   expect(() => verifyPageSignatureRows(statement, rows, new FuelMeter(20 * rows.length - 1))).toThrow()
 })
