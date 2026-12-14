@@ -31,6 +31,8 @@ export function encodePageReplayWitness(input: {
   readonly label: string
   readonly program: PageSequenceProgram
   readonly facts: readonly PageSequenceReplayFact[]
+  /** The salt of a `snapshot` output's commitment (32 bytes); none for other outputs. */
+  readonly snapshotSalt?: Uint8Array
 }): Uint8Array {
   const map = (entries: readonly (readonly [string, CborValue])[]): ReadonlyMap<string, CborValue> => new Map(entries)
   return encodeCanonicalCbor(map([
@@ -40,7 +42,7 @@ export function encodePageReplayWitness(input: {
     // The batch salt only hides fact ids in a proof's commitment; a replay discloses the facts
     ['batches', [map([['salt', new Uint8Array(32)], ['facts', input.facts.map(f => map([['payload', f.payload], ['signature', f.signature]]))]])]],
     ['program', JSON.stringify(input.program)],
-    ['snapshot_salt', new Uint8Array(0)],
+    ['snapshot_salt', input.snapshotSalt ?? new Uint8Array(0)],
   ]))
 }
 
@@ -54,6 +56,7 @@ export async function replayPageSequence(input: {
   readonly label: string
   readonly program: PageSequenceProgram
   readonly facts: readonly PageSequenceReplayFact[]
+  readonly snapshotSalt?: Uint8Array
 }, options: PageSequenceReplayOptions = {}): Promise<PageSequenceProjection> {
   const program = normalizePageSequenceProgram(input.program)
   if (input.facts.length > PAGE_SEQUENCE_REPLAY_MAX_FACTS) throw new Error('PAGE_SEQUENCE_REPLAY_REFUSED:fact_limit')
