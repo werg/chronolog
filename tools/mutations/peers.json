@@ -272,6 +272,22 @@
     "test": "discards a kept fold that no longer matches the facts held, and one damaged in storage: the domain folds again"
   },
   {
+    "id": "peers-fold-snapshot-short-history-dropped",
+    "source": "packages/peer-session/src/log-session-fold-snapshot.ts",
+    "find": "export const FOLD_SNAPSHOT_MIN_FACTS = 1",
+    "replace": "export const FOLD_SNAPSHOT_MIN_FACTS = 32",
+    "suite": "packages/peer-session/src/log-fold-snapshot.test.ts",
+    "test": "keeps the fold of a short history too: a reopen of an unchanged 5-fact domain runs no reducer"
+  },
+  {
+    "id": "peers-checkpoint-tail-unbounded",
+    "source": "packages/peer-session/src/log-application.ts",
+    "find": "      if (!withdrawnSince && !overdue && this.#checkpointMinIntervalMs > 0 && lastTime !== undefined &&",
+    "replace": "      if (!withdrawnSince && this.#checkpointMinIntervalMs > 0 && lastTime !== undefined &&",
+    "suite": "packages/peer-session/src/log-application.test.ts",
+    "test": "publishes before the interval once the tail reaches CHECKPOINT_TAIL_BOUND times publishEvery facts"
+  },
+  {
     "id": "peers-fold-snapshot-unused",
     "source": "packages/peer-session/src/log-session-persistence.ts",
     "find": "    if (session.domainSpecs.has(domain) && readableFoldSnapshot(snapshot, session.logId, domain)) session.foldSnapshots.set(domain, snapshot)",

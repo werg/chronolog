@@ -2,7 +2,7 @@ import { bytesToHex } from '@chronolog/canonical'
 import { seedStandardModules } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it, vi } from 'vitest'
-import { isQuorumRequired, LogApplicationSession, type QuorumRequiredError } from './log-application.js'
+import { CHECKPOINT_TAIL_BOUND, isQuorumRequired, LogApplicationSession, type QuorumRequiredError } from './log-application.js'
 import { AUTHORITY_DOMAIN, createAuthorityFact, keyFingerprint, type DelegationGrant } from './datalog-authority.js'
 import { epochKeyCommitment } from '@chronolog/crypto'
 import { LOG_SERVICE_METHODS, LogService, LogSession, admitPrincipal, createLog, createLogIdentity, type LogServiceApi, type RelayedSignal } from './log-session.js'
@@ -484,6 +484,34 @@ describe('background sync scheduling', () => {
       now++
       await app.sync()
       expect((await host.getLatestCheckpoint(genesis.logId, 'public'))!.throughMs).toBeGreaterThan(first!.throughMs)
+    } finally { await app.close() }
+  })
+
+  it('publishes before the interval once the tail reaches CHECKPOINT_TAIL_BOUND times publishEvery facts', async () => {
+    const SLACK = 1_000
+    const host = new LogService(), owner = createLogIdentity()
+    const genesis = await createLog(host, { settlement: { signers: { roles: ['owner'] }, slackMs: SLACK, intervalMs: 0 }, creator: owner })
+    let now = Date.now()
+    const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0,
+      now: () => now, checkpoints: { publishEvery: 2, minIntervalMs: 3_600_000 } })
+    const settle = async () => { await app.sync(); now += SLACK + 10; await app.sync(); await app.sync() }
+    try {
+      await app.sync()
+      const module = `cas:sha256-${await app.cas.put(new TextEncoder().encode('export default { reduce(s) { return { ok: true, state: s + 1 } } }'), [], 'public')}`
+      expect((await app.session.bindTopic({ domain: 'public', topic: 'app', module, initialState: 0 })).ok).toBe(true)
+      for (let i = 0; i < 2; i++) await app.write('app', 'inc', {})
+      await settle()
+      const first = await host.getLatestCheckpoint(genesis.logId, 'public')
+      expect(first).not.toBeNull()
+      // One fact short of the bound (2 x 8 = 16): the hour's interval holds
+      for (let i = 0; i < CHECKPOINT_TAIL_BOUND * 2 - 1; i++) await app.write('app', 'inc', {})
+      await settle()
+      expect((await host.getLatestCheckpoint(genesis.logId, 'public'))?.throughMs).toBe(first!.throughMs)
+      // The bound reached, well inside the hour: published, and a reader of it folds no more than the bound
+      await app.write('app', 'inc', {})
+      await settle()
+      const second = await host.getLatestCheckpoint(genesis.logId, 'public')
+      expect(second!.throughMs).toBeGreaterThan(first!.throughMs)
     } finally { await app.close() }
   })
 })

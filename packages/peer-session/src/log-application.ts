@@ -663,7 +663,9 @@ export interface OpenLogApplicationOptions {
    * 'admins'`, the default); `'none'` replays every domain from the genesis (Paranoid pages).
    * `publishEvery`: an owner or admin device publishes a checkpoint of a domain once that many
    * facts settled past the last one (default 256; 0 never). `minIntervalMs` also spaces
-   * publications by elapsed time (default 0); a withdrawal does not wait.
+   * publications by elapsed time (default 0); a withdrawal does not wait, and neither does a tail
+   * of `CHECKPOINT_TAIL_BOUND` times `publishEvery` settled facts, so a busy domain's readers never
+   * fold more than that after its last checkpoint, however long the interval.
    */
   readonly checkpoints?: { readonly trust?: 'admins' | 'none'; readonly publishEvery?: number; readonly minIntervalMs?: number }
   /**
@@ -719,6 +721,11 @@ function foldedEvents(commands: readonly FoldedCommand[]): readonly LogEvent[] {
 
 /** Facts settled past a domain's last checkpoint before an owner or admin device publishes another. */
 export const DEFAULT_CHECKPOINT_EVERY = 256
+/**
+ * A tail of this many times `publishEvery` settled facts is published without waiting for
+ * `minIntervalMs`: the interval bounds what checkpoints cost, never how much a reader folds.
+ */
+export const CHECKPOINT_TAIL_BOUND = 8
 /** A checkpoint bundle is put as content in parts of at most this size (under the blob limit). */
 const CHECKPOINT_PART_BYTES = 8 * 1024 * 1024
 
@@ -3324,10 +3331,12 @@ export class LogApplicationSession {
       // After a withdrawal at once: readers that started from a checkpoint wait for one without it
       const withdrawn = this.session.authority?.latest().registers.withdrawn.size ?? 0
       const withdrawnSince = withdrawn > (this.#checkpointedWithdrawn.get(spec.domain) ?? this.session.checkpointBaseOf(spec.domain)?.withdrawn ?? 0)
-      if (tip.finalCount - last < this.#checkpointEvery && !withdrawnSince) continue
+      const tail = tip.finalCount - last
+      if (tail < this.#checkpointEvery && !withdrawnSince) continue
       if (withdrawnSince && this.session.checkpointStale(spec.domain)) continue
       const lastTime = this.#checkpointTime.get(spec.domain)
-      if (!withdrawnSince && this.#checkpointMinIntervalMs > 0 && lastTime !== undefined &&
+      const overdue = tail >= CHECKPOINT_TAIL_BOUND * this.#checkpointEvery
+      if (!withdrawnSince && !overdue && this.#checkpointMinIntervalMs > 0 && lastTime !== undefined &&
         (this.#openOptions.now ?? Date.now)() - lastTime < this.#checkpointMinIntervalMs) continue
       try {
         await this.publishCheckpoint(spec.domain)
