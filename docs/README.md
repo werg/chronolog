@@ -10,10 +10,10 @@
 
 ## Guides
 
-- [Lifecycle of an operation](authored-operation-set.md): what happens to a write, from authoring offline to replication, replay after a late arrival, key rotation, snapshots and checkpoints.
-- [Log templates](TEMPLATES.md): creating many logs of one kind from one set of reducers, and upgrading them later.
-- [Forking and merging](FORKS.md): forking a log, deciding whether the fork keeps accepting parent operations, and cherry-picking or merging operations back.
-- [Verified sharing between logs](SHARING.md): letting one log use a result from another without trusting whoever relays it.
+- [Lifecycle of a write](authored-operation-set.md): what happens to a write on a page log, from authoring to a final outcome, with reactive views and checkpoints.
+- [Log templates](TEMPLATES.md): creating many page logs from one set of programs, and upgrading or freezing their bindings later.
+- [Forking](FORKS.md): local and settled forks of a page log, persistent child logs, and what a fork inherits.
+- [Verified observations on page logs](PAGE_OBSERVATIONS.md): sharing a page's result with another page or an outsider, checked by replay of the exact signed facts or by a zero-knowledge proof over them, with the source log's signed consent and no trusted notary.
 - [Peer-to-peer page logs](PAGE_PEERS.md): linking a page log's members directly over WebRTC to carry facts, signed signals and presence, with the service as an untrusted store and fallback relay.
 - [Order and finality without a trusted clock](FINALITY.md): authored order, anchor statements from the log's own signers (admins, a committee or an optional notary), bounded backdating and the final cut.
 - [Browser storage](browser-storage.md): how a browser profile keeps its data in IndexedDB, shared safely across tabs.
@@ -37,7 +37,6 @@ These describe intended changes. Parts may not be implemented yet; each document
 
 - [Verified sharing: one protocol, several verification costs](VERIFIED_SHARING.md) (in progress): a breaking redesign of cross-log sharing in which every shared result is checked against the exact signed operations it came from, by replay or by proof.
 - [WASI process proofs](WASI_PROCESS_PROOFS.md) (in progress): RISC Zero receipts that one `wasi-proc-v3` command run produced its output, with a reference interpreter guest and an ahead-of-time translated jet.
-- [Verified observations on page logs](PAGE_OBSERVATIONS.md): sharing a page's result with another page or an outsider, checked by replay of the exact signed facts or by a zero-knowledge proof over its signed facts (the page-fact guests), with the source log's signed consent and no trusted notary.
 - [Sequence-based private proofs](SEQUENCE_PROOFS.md) (in progress): proofs that a result was computed correctly from an exact set of signed operations, checked without replaying them.
 - [Consensus engines](CONSENSUS_ENGINES.md) (kept, not yet wired): the Raft and Malachite cores, their durable step journal and lazily loaded WASI reactor, as future producers for `settled-sequence` domains.
 

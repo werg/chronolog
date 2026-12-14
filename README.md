@@ -130,13 +130,13 @@ Deterministic execution has a useful side effect: any computed output can be che
 - **Mounts:** a log can pin a signed snapshot of another log (a package registry, a catalog, a team directory) and query it from its reducers.
 - **Packages:** package registries are ordinary SQLite logs with full-text search. `@chronolog/pack` bundles TypeScript or JavaScript and npm/JSR dependencies deterministically with esbuild, lints for non-determinism and emits installable packages. See [packages and derivations](docs/PACKAGES_AND_DERIVATIONS.md).
 
-### 5. Forks and reviewed imports
+### 5. Forks
 
-A fork is a new log whose signed origin links it to an exact parent history and that history's replayed state. The fork author may replace application state, reducers, admission, keys and seals, and later parent operations run under the child's rules. Cherry-picks and merges are new operations signed in the destination that carry the original operation as verified provenance. They run under the destination's rules and never impersonate the original author. See [Forking and merging](docs/FORKS.md).
+`session.fork()` branches a domain of a page log. A local fork is an in-memory candidate over the device's own cut, unsynced writes included. A settled fork starts from the state this device replayed from the settled history; with a service it can become a new page log whose genesis names its parent, the parent's final cut and the bootstrap derivation, and which keeps the parent's finality policy, grants and domains. A full-history fork inherits the parent's group keys; a clean fork rebuilds only the SQL tables and content it may disclose and inherits no keys. A fork never imports later parent facts and confers no authority in its parent. See [Forking](docs/FORKS.md).
 
 ### 6. Verified cross-log sharing
 
-[Observations](docs/SHARING.md) connect independently governed logs. A receiver verifies the computation behind every shared result, by strict replay or through a fixed proof-backed predicate, and what the source discloses stays separate from what the target permits. Shared evidence can later be retracted, together with the permissions and writes that depended on it. The first profiles are bounded and single-hop.
+[Observations](docs/PAGE_OBSERVATIONS.md) connect independently governed logs. A receiver verifies the computation behind every shared result, by strict replay or through a fixed proof-backed predicate, and what the source discloses stays separate from what the target permits. Shared evidence can later be retracted, together with the permissions and writes that depended on it. The first profiles are bounded and single-hop.
 
 ---
 
@@ -282,7 +282,7 @@ pnpm package:session     # standalone @chronolog/peer-session tarball (zero nati
 - [Pinned interpretation and complete revisions](docs/INTERPRETATION.md): executable composition, named commands, identity, evidence and capability boundaries.
 - [Interpretation and state contract](docs/CRDT_CONTRACT.md): exact inputs, partitioned state roots, reducers, SQLite-CAS, key groups, admission, seals and snapshot verification.
 - [Derivations, claims, challenges and sanctions](docs/DERIVATIONS.md) and [packages and derivations](docs/PACKAGES_AND_DERIVATIONS.md).
-- [Forking and merging](docs/FORKS.md), [verified cross-log sharing](docs/SHARING.md) and [log templates](docs/TEMPLATES.md).
+- [Forking](docs/FORKS.md), [verified observations](docs/PAGE_OBSERVATIONS.md) and [log templates](docs/TEMPLATES.md).
 - [Performance](docs/PERFORMANCE.md), [verification architecture](docs/VERIFICATION.md) and the [documentation index](docs/README.md).
 
 ## Ecosystem

@@ -18,23 +18,23 @@ tests and callers that pass `sandbox`.
 
 ## The boundary
 
-The boundary is the reducer invocation (`ReducerSandbox.invoke`), not the `TopicKernel`.
+The boundary is the reducer invocation (`ReducerSandbox.invoke`), not the domain fold (`DomainFoldEngine`).
 
 Measured against the code, everything that can run unboundedly long on a session thread is inside
 `QuickJsSandbox.invoke` (QuickJS, `chronolog:wasm`, the SQLite-CAS VM and every
-nested `ctx.query()`), or `verifyReplayStep` (the `$builders` `prove` verdict, a bounded replay).
-The kernel's own work per operation (ordering, assumption bookkeeping, execution-state staging,
-snapshots, commit) is small, already sliced and yields every ~20 ms.
+nested `ctx.query()`).
+The fold's own work per fact (ordering, authority checks, state staging, checkpoints, commit) is
+small, already sliced and yields every ~20 ms.
 
-Moving the kernel itself would put ~30 synchronous getters (`topic`, `outcomes`, `revision`,
-frontier sets, execution state, ...) and every consumer (`ReplicaKernels`, admission passes, key
-groups, roster, read views, snapshots, forks) behind a mirrored-state proxy. Cutting at the
+Moving the fold itself would put its synchronous getters (topic state, outcomes, cuts, ...) and
+every consumer (authority registers, key groups, read views, checkpoints, forks) behind a
+mirrored-state proxy. Cutting at the
 invocation keeps every caller unchanged and makes the worker stateless with respect to consensus:
 it holds caches only.
 
 | Thread | Owns |
 | --- | --- |
-| Session | `TopicKernel`s (main, control, probe, final), canonical order, outcomes, commit, snapshots, the CAS store and its persistence, facts and outbox, signing, sync, network, participation, queries' kernel-side caches |
+| Session | domain folds, canonical order, outcomes, commit, checkpoints, the CAS store and its persistence, facts and outbox, signing, sync, network, participation, queries' kernel-side caches |
 | Reducer worker | `QuickJsSandbox` instances (one per kernel), QuickJS images and module cache, the SQLite-CAS driver (loaded on demand), the WASM sandbox, a read-through CAS cache per session CAS, mirrors of the topic states it was last sent |
 
 ## The pool: no call waits behind a long one
@@ -77,7 +77,6 @@ Session to worker:
   as a reference to it. Live execution-state partitions are sent as a portable view (below).
 - `job { id, sid, cid, job, hostReads }`: a derivation job (below): plain data, the session
   callbacks it may ask named in `hostReads`.
-- `verify { id, cid, args }`: `verifyReplayStep`.
 - `cas { rid, values }`: the reply to a worker CAS read.
 - `read { rid, reply }`: the reply to a host read, `{ value }` or `{ error }` (a `WireError`).
 

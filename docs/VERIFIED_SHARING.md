@@ -6,8 +6,9 @@ The recipient independently chooses which source and result may confer permissio
 publisher signature, transport address or source administrator's asserted snapshot does not prove
 that the computation was performed.
 
-This document describes the common execution and evidence architecture. The [sharing API](SHARING.md)
-covers enrollment, transfer handles, disclosure, key exposure, invitations and recovery. The
+This document describes the common execution and evidence architecture. The
+[page observations guide](PAGE_OBSERVATIONS.md) covers exports, consent, sharing, receiving and
+following on page logs. The
 [interpretation contract](INTERPRETATION.md) defines exact cuts, revisions and acceptance.
 
 ## One semantic path
@@ -67,8 +68,7 @@ device sends. `open(packet, { group })` derives the receiving secret in the owne
 the recipient key; anyone who learned an older epoch can still decrypt its older ciphertext.
 
 Knowledge of an epoch is not proof that no newer epoch exists. Offline delivery is governed by known
-history. Exposure records, rotation debt, receive bridges and recipient-bound invitation capsules
-retain their separate roles described in [sharing](SHARING.md). A rolled-back grant cannot undo
+history. Exposure records and rotation debt keep their separate roles. A rolled-back grant cannot undo
 plaintext or key exposure, and a computation certificate cannot erase a retained secret.
 
 ## Bounded replay and transport

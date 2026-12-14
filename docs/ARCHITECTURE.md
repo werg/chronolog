@@ -63,7 +63,7 @@ The same kept history answers observers. `LogSession.exportHistory` (`LogApplica
 
 ### Verified cross-log sharing
 
-[Observations](SHARING.md) connect independently governed logs through exact pinned-program replay or qualified narrow sequence proofs. Every receiver verifies the computation; source disclosure and target permissions remain separate. Evidence joins by exact source coverage and can retract maintained permissions and dependent writes. Verified dependencies form a bounded, anchored DAG. Authority and outboxes use the common replay path; see the guide for disclosure, retention and proof limits.
+[Observations](PAGE_OBSERVATIONS.md) connect independently governed page logs through exact replay of the signed facts or a page-fact proof. Every receiver verifies the computation; the source's on-log consent and the target's permissions remain separate. Evidence joins by exact source coverage. See the guide for exports, consent, the outbox, following and proof limits.
 
 ### Delegated roles from another log
 
@@ -105,13 +105,7 @@ Topics are not fixed at genesis: an administrator binds a new one later (`LogApp
 
 A log receives an unordered set of standalone ML-DSA-65-signed facts. A root log's identity is its genesis hash; a fork extends that identity with signed fork origins. Every operation signs its target `logId`, and state-defined admission decides whether the destination accepts selected source logs. Ordinary facts carry no causal parent links. Replication reconciles sets and fetches referenced CAS subgraphs; arrival order has no semantic authority.
 
-The runtime gives this fact set an explicit meaning in three steps:
-
-| Object | What it commits | What does not change it |
-| --- | --- | --- |
-| `InterpretationInput` | Exact canonical fact cut, log/topic, pinned definition, imported evidence/views, baseline and proposal context. | Fact discovery order and duplicate delivery. |
-| `ExecutionPlan` | Exact command sequence, execution definition, semantic base, immutable context and limits. | Local cache layout or checkpoint frequency. |
-| `TopicRevision` | Input and plan identities, complete state, outcome and effect commitments, and visibility. | Additional equivalent evidence or where that computation is accepted. |
+The runtime gives this fact set an explicit meaning per domain: the domain's sequencer settles its facts into an order, and the domain fold (`DomainFoldEngine`) runs each bound topic's pinned program over them. The same facts and bindings give the same state, outcomes and effects whatever order they were discovered in or how often they were delivered.
 
 `genesis.interpretation` pins a CAS module and export. The production QuickJS runtime executes its `derive` method with explicit facts, imported views and proposal context. Custom programs may select and order exact available facts; unknown or duplicate command references are rejected. The chronological native index is an optimization for the pinned standard program, with equivalence coverage against that program.
 
@@ -153,9 +147,9 @@ State is a map of named **topics**. The control topic `$reducers` maps specifier
 
 - **Scoped resolution and attenuation:** QuickJS-NG resolves `pkg:<pkgHash>/<path>`, relative imports and per-package `dependencies` (two packages can depend on incompatible versions of a library). Each package receives only the builtins in its `builtins` allowlist (`chronolog:crypto`, `chronolog:cas`, `chronolog:sqlite`, `chronolog:wasm`).
 - **Reducer context:** reducers see deep-frozen inputs and a `ctx` with immutable plan `ctx.views`, `ctx.logId`, `ctx.topic()`, `ctx.query()`, `ctx.can(capability[, actor])` (on a log with Datalog authority, the grammar's words as `LOG_PROGRAM_CAPABILITIES` defines them: `reader` and `member` hold `read`, `writer` holds `write`, `publisher` holds `bind` (binds programs, publishes releases), `administrator` holds `bind` or `admin`, and `agent` is an agent account's device; `guardian`, `scope:<name>`, authority action names and any other name throw `capability:unknown`), `ctx.reject()`, `ctx.effectId(slot, generation = 0)`, `ctx.mount()` and `ctx.mountQuery()`. `Date`, `Math.random` and `Intl` are removed. `chronolog:crypto` is `crypto@5`: SHA-256, HMAC-SHA256, canonical application-effect identity, ML-DSA-65 and P-256 (`verifyP256(pub, msg, sig, 'der' | 'compact')`; the format is required).
-- **One deterministic fuel budget:** `GenesisLimits.maxFuel` is required and part of the signed genesis (genesis builders fill in a default). One `FuelMeter` per call covers QuickJS, nested `ctx.query()` calls, host bridges (charged per byte), metered WASM and SQLite (VDBE steps and page reads). QuickJS also has a deterministic stack limit. The outcome is `vm:fuel_exhausted` or `vm:stack_exhausted` at the same point on every replica. A local wall-clock watchdog bounds explicitly unmetered calls; a timeout suspends progress and never becomes a deterministic command rejection. Unmetered execution requires the module hash in the signed `$reducers.unmetered` allowlist. A missing CAS node raises an uncatchable `MissingDependencyError` until it is fetched.
+- **One deterministic fuel budget:** each fact part runs under its domain's `factFuel` ([CRDT contract](CRDT_CONTRACT.md)). One `FuelMeter` per call covers QuickJS, nested `ctx.query()` calls, host bridges (charged per byte), metered WASM and SQLite (VDBE steps and page reads). QuickJS also has a deterministic stack limit. The outcome is `vm:fuel_exhausted` or `vm:stack_exhausted` at the same point on every replica. A local wall-clock watchdog bounds explicitly unmetered calls; a timeout suspends progress and never becomes a deterministic command rejection. A missing CAS node raises an uncatchable `MissingDependencyError` until it is fetched.
 - **Instrumented pure WASM:** every module is rewritten once per hash with injected fuel metering, a call-depth cap of 1024, NaN canonicalization and a required memory maximum. SIMD, threads and other non-deterministic features are rejected (`vm:module_rejected`). Modules run from JS through `chronolog:wasm` (`invoke`, `invokeJson`) or as standalone `chronolog-wasm/v1` topic reducers without entering QuickJS.
-- **Evolving or frozen rules:** binding `$reducers` to `attestedReducers` lets schemas and logic change at exact points in history, and unwinds cleanly on suffix replay. Leaving `$reducers` unbound (`frozenReducers: true`) freezes the rules permanently. Sealing any reducer in `$seals` freezes the whole import map; unsealed topics are then upgraded with direct `cas:` references in `$reducers.topics`.
+- **Evolving or frozen rules:** a new `bind` fact changes a topic's program at an exact point in its domain's order ([templates](TEMPLATES.md#upgrade-logs-when-the-template-changes)). A `bind` seal on the topic freezes its program for good ([CRDT contract §7](CRDT_CONTRACT.md#7-authority-domains-registries-and-seals)).
 
 ### 4. Derivations, `$builders` & Trusted Mirror Caching
 
@@ -220,9 +214,9 @@ Rollback-and-replay works for any deterministic reducer over CAS, so a relationa
 
 A page log's permissions live in its `authority` domain: one rule set (`authority_rules`) derives each principal's capabilities, and one evaluator answers the fold, `ctx.can`, SQL `chronolog_can()` and the hosting service. Domains, registries and seals are authority facts as well. See [the interpretation and state contract](CRDT_CONTRACT.md#7-authority-domains-registries-and-seals) and [the authority model](AUTHORITY_MODEL.md).
 
-### `$seals`
+### Seals
 
-A plain-data ratchet (`chronolog/seals`) that the kernel checks before every commit. `reducers[topic]: true` pins a topic's reducer binding forever, and `paths[topic][path]: 'frozen' | 'append-only'` locks JSON subtrees (for example `$builders.builders` frozen while `$builders.auditors` stays mutable). Seals can never be removed or weakened, and a path seal also pins its topic's reducer unless `allowMutableReducer: true`. Because a reducer pin covers the full import map, sealing any reducer freezes the import map. On private logs, public `$seals.paths` may name only `$*` topics; application paths are sealed in the encrypted `chronolog.seals.<group>` topic of their key group and enforced inside that partition, so the blind host never sees private paths (`session.privateSeals(group)`).
+A page log's `seal` authority fact freezes one action on one resource for good, for example `bind` on a topic or `release` on a branch. Seals can never be removed or weakened. See [CRDT contract §7](CRDT_CONTRACT.md#7-authority-domains-registries-and-seals).
 
 ### Key groups (`$keys`, `chronolog/groups`)
 
@@ -264,7 +258,7 @@ On `privateLog: true`, the control topics (`$reducers`, `$seals`, `$keys`, `$pub
 
 ## Standard Modules
 
-Chronolog pins 23 ES modules into public CAS at genesis. They are defaults, not built-ins: once pinned, each is ordinary on-log code that a log may configure, replace or upgrade under its own `$reducers` governance and `$seals`.
+Chronolog pins 23 ES modules into public CAS at genesis. They are defaults, not built-ins: once pinned, each is ordinary on-log code that a log may configure, replace or upgrade by binding a new program, unless a `bind` seal freezes the topic.
 
 | Category | Module | Purpose |
 | --- | --- | --- |
@@ -465,7 +459,7 @@ pnpm package:pack        # @chronolog/pack
 - [Sub-Linear Group Key Rotation](SUBLINEAR_GROUP_ROTATION.md): Key-Tagged TreeKEM over structural-sharing CAS DAGs.
 - [Unified CAS, Packages, Derivations & Registry](PACKAGES_AND_DERIVATIONS.md): CAS formats, fuel and WASM instrumentation, mirrors, `$mounts`, `$builders`, `@chronolog/pack` and the registry log.
 - [Derivations, claims, challenges and sanctions](DERIVATIONS.md): one derivation model, salted private inputs, independent computation verification, quorum-resolved challenges and sanctions.
-- [Authored Operation-Set Guide](authored-operation-set.md): operation lifecycle, offline authoring, rewrapping, retention, views and checkpoints.
+- [Lifecycle of a write](authored-operation-set.md): authoring, the returned operation, ordering, reactive views and checkpoints on a page log.
 - [Browser Storage Architecture](browser-storage.md): multi-tab IndexedDB, tab owners and capability probing.
 - [Log templates](TEMPLATES.md): many logs from one pinned reducer set and `planReducerSync` upgrades.
 - [Forking and merging](FORKS.md): Merkle fork identities, closed/open forks, registration, reviewed cherry-picks and selective merges.

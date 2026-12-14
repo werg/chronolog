@@ -64,16 +64,11 @@ retrospective behavior retain the original inputs required by that promise.
 
 ## Identity and acceptance
 
-| Object | Identity commits |
-| --- | --- |
-| `InterpretationInput` | Definition, exact fact set, dependency commitments, semantic baseline and proposal context. |
-| `ExecutionPlan` | Input identity, execution definition, selected sequence, semantic base, context and limits. |
-| `TopicRevision` | Input and plan, complete state, outcomes, effect intentions and visibility. |
-| `DecisionStatement` | Revision plus governing configuration, profile, epoch, position, predecessor and explicit claims. |
-
-The same computation keeps its revision ID when more evidence arrives. An acceptance relation has
-its own identity, so accepting that computation at a different protocol position does not change
-the computation. Missing data, unsupported execution and deterministic application rejection have
+A command's identity is its logical request (`commandRequestKey`: log, owner topic, public or
+encrypted-group partition, author and command ID), so equivalent retries keep one identity. Effect
+IDs (`applicationEffectId`) derive from that request, a slot and a generation. Pinned engine and
+journal manifests are named by `interpretationCommitment`. More evidence for the same facts does not
+change what was computed. Missing data, unsupported execution and deterministic application rejection have
 different results. If a program imports declared SQLite but the host lacks the pinned driver, replay
 stops with an unsupported-runtime result; it cannot certify that command as rejected. This interruption
 survives nested queries, application catch blocks and worker transport. An import that the definition
