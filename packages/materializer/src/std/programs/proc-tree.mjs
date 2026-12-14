@@ -440,6 +440,8 @@ function runAndSettle(cur, proc, tx, ctx, opts, events, chain) {
 function afterQuantum(cur, ran, tx, ctx, events, chain) {
   const self = ran.proc;
   const out = ran.out;
+  // A step given up changed no pipe and started nothing.
+  if (out.rewound === true) return { ok: true };
   const pipesChanged = applyPipes(cur, self, out);
   numberPids(cur, self, out);
   const nowMs = Number(tx.authorTimestampMs || 0);
@@ -797,13 +799,13 @@ function runOneQuantum(cur, proc, tx, ctx, opts) {
         entry: proc.entry,
         args: proc.args,
         ...(proc.command ? { command: proc.command } : {}),
-        ...(proc.wasi ? { wasi: true, argv: proc.argv, env: proc.env, cwd: proc.cwd, ...(proc.tty ? { tty: proc.tty } : {}), ...(proc.step === 0 && proc.initialStdin ? { stdin: proc.initialStdin } : {}) } : {}),
+        ...(proc.wasi ? { wasi: true, argv: proc.argv, env: proc.env, cwd: proc.cwd, ...(proc.tty ? { tty: proc.tty } : {}), ...(proc.checkpointRoot === null && proc.initialStdin ? { stdin: proc.initialStdin } : {}) } : {}),
         // What names the pipes it shares with its children, the pipes it holds, and a new child's pipe streams.
         ...(proc.wasi ? { pipeScope: proc.pid } : {}),
         ...(pipes.length > 0 ? { pipes } : {}),
         // Its PID and its parent's as the job's tree numbers them, and the next PID the tree gives.
         ...(procIds !== null ? { procIds } : {}),
-        ...(proc.step === 0 && Array.isArray(proc.stdio) && proc.stdio.length > 0 ? { stdio: proc.stdio } : {}),
+        ...(proc.checkpointRoot === null && Array.isArray(proc.stdio) && proc.stdio.length > 0 ? { stdio: proc.stdio } : {}),
         fuelPolicy: proc.halt.fuelPolicy,
         maxFuel: proc.halt.maxFuel,
         quantumFuel,
@@ -857,6 +859,13 @@ function runOneQuantum(cur, proc, tx, ctx, opts) {
     if (proc.halt.mode === 'runToCompletion' || proc.halt.onSuspend === 'abort') {
       return { ok: false, code: 'proc:halt_budget_exceeded' };
     }
+    // A child inside the step would have waited on a pipe between processes: the step was given
+    // up, and the process waits as it was before it, its input kept, until the pipe changes.
+    if (out.rewound === true) {
+      if (out.waitReason !== 'pipe' || (out.checkpointRoot ?? null) !== proc.checkpointRoot) return { ok: false, code: 'proc:invalid_rewind' };
+      Object.assign(next, { inbox: proc.inbox, openFds: proc.openFds, ramRoot: proc.ramRoot, stdout: proc.stdout, stderr: proc.stderr,
+        frame: proc.frame ?? null, tty: proc.tty });
+    }
     const http = out.httpRequest && out.waitReason === 'http:' + out.httpRequest.id;
     const waitReason = http || out.waitReason === 'stdin' || out.waitReason === 'input' || out.waitReason === 'pipe' ||
       (out.waitReason === 'child' && Number.isSafeInteger(out.waitPid)) ? out.waitReason : 'quantum';
@@ -868,7 +877,7 @@ function runOneQuantum(cur, proc, tx, ctx, opts) {
     next.httpRequest = http ? out.httpRequest : null;
     next.waitReason = waitReason;
     next.waitPid = waitReason === 'child' ? out.waitPid : null;
-    next.checkpointRoot = out.checkpointRoot;
+    next.checkpointRoot = out.rewound === true ? proc.checkpointRoot : out.checkpointRoot;
     next.nextDeadlineMs = wakeAtMs;
     next.pendingContinuation = {
       stepId: tx.opId,

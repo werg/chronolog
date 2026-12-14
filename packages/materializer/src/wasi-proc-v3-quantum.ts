@@ -242,6 +242,11 @@ export interface WasiProcV3QuantumOutput {
   readonly spawned?: readonly WasiProcV3QuantumSpawn[]
   /** The pipes between processes this process held an end of. */
   readonly pipes?: readonly WasiProcV3QuantumPipe[]
+  /**
+   * A child running inside the step would have waited on a pipe between processes: the step was
+   * given up (`checkpointRoot` is the one it began from) and runs again once the pipe changes.
+   */
+  readonly rewound?: true
   /** With `quantum.procIds`, or when it started a child process: the PID its next child would get. */
   readonly nextPid?: number
   /** Signals this quantum's terminal input raised (Ctrl-C): the whole foreground group gets them. */
@@ -1277,8 +1282,13 @@ function buildQuantumWasiHost(init: {
     ext.openShared(init.pipes ?? [], init.stdio ?? [])
   }
 
-  /** A blocking end of a pipe between processes that cannot go on: the process stops until another one acts on it. */
-  const pipeWait = (fd: number, rc: number): number => {
+  /**
+   * A blocking end of a pipe between processes that cannot go on: the process stops until another
+   * one acts on it. A child running inside the step cannot stop there: the step is given up and
+   * runs again from its start once the pipe changes (`QuantumPipeRewind`), when that can help.
+   */
+  const pipeWait = (fd: number, rc: number, write: boolean): number => {
+    if (rc === 6 && depth > 0 && ext.waitCanEnd(fd, write)) throw new QuantumPipeRewind(startFuel - ((fuel.value as bigint) + fuelFloor))
     if (rc === 6 && depth === 0 && ext.waitsElsewhere(fd)) {
       wantInputYield = true
       wantYieldReason = 'pipe'
@@ -1393,7 +1403,7 @@ function buildQuantumWasiHost(init: {
       return 0
     },
     fd_read: (fd: number, iovsPtr: number, iovsLen: number, nreadPtr: number) => {
-      if (ext.table.handles.has(fd)) return pipeWait(fd, ext.transfer(fd, iovsPtr, iovsLen, nreadPtr, false))
+      if (ext.table.handles.has(fd)) return pipeWait(fd, ext.transfer(fd, iovsPtr, iovsLen, nreadPtr, false), false)
       const view = dv()
       const mem = u8()
       let total = 0
@@ -1470,7 +1480,7 @@ function buildQuantumWasiHost(init: {
       return 0
     },
     fd_write: (fd: number, iovsPtr: number, iovsLen: number, nwrittenPtr: number) => {
-      if (ext.table.handles.has(fd)) return pipeWait(fd, ext.transfer(fd, iovsPtr, iovsLen, nwrittenPtr, true))
+      if (ext.table.handles.has(fd)) return pipeWait(fd, ext.transfer(fd, iovsPtr, iovsLen, nwrittenPtr, true), true)
       const view = dv()
       const mem = u8()
       let total = 0
@@ -1824,7 +1834,12 @@ function buildQuantumWasiHost(init: {
       const terminalWait = tty !== undefined && Array.from({ length: count }, (_, i) => (inPtr >>> 0) + i * 48)
         .some(at => dv().getUint8(at + 8) === 1 && fds.get(dv().getInt32(at + 16, true))?.kind === 'stdin')
       // Another process may make an end of a pipe between processes ready.
-      const pipeWaits = depth === 0 && Array.from({ length: count }, (_, i) => (inPtr >>> 0) + i * 48)
+      const subscriptions = Array.from({ length: count }, (_, i) => (inPtr >>> 0) + i * 48)
+      if (depth > 0 && result.block === null && subscriptions.some(at => dv().getUint8(at + 8) !== 0 &&
+          ext.waitCanEnd(dv().getInt32(at + 16, true), dv().getUint8(at + 8) === 2))) {
+        throw new QuantumPipeRewind(startFuel - ((fuel.value as bigint) + fuelFloor))
+      }
+      const pipeWaits = depth === 0 && subscriptions
         .some(at => dv().getUint8(at + 8) !== 0 && ext.waitsElsewhere(dv().getInt32(at + 16, true)))
       if (result.block === null && !terminalWait && !pipeWaits) return 16
       wantInputYield = true
@@ -2163,6 +2178,16 @@ export async function executeWasiProcV3Quantum(options: ExecuteWasiProcV3Quantum
 
 const PIPE_ID_RE = /^[A-Za-z0-9._-]{1,64}:[0-9]{1,6}$/u
 
+/**
+ * A child running inside the step would wait on a pipe between processes: the step is given up,
+ * leaving the process as it was before it with the fuel it used, until the pipe changes.
+ */
+class QuantumPipeRewind extends Error {
+  constructor(readonly used: bigint) {
+    super('WASM_CONTINUATION_PIPE_REWIND')
+  }
+}
+
 /** A process of a job's tree (`quantum.procIds`): what `proc_ids` answers, and the next PID the tree gives a child. */
 interface QuantumProcIds {
   readonly pid: number
@@ -2422,6 +2447,19 @@ async function runQuantum(options: ExecuteWasiProcV3QuantumOptions, vfs: Quantum
     )
   } catch (err) {
     if (err instanceof MissingDependencyError || err instanceof PendingProcQueryError) throw err
+    if (err instanceof QuantumPipeRewind) {
+      const used = err.used < 0n ? 0n : err.used
+      const output: WasiProcV3QuantumOutput = {
+        status: 'suspended',
+        waitReason: 'pipe',
+        rewound: true,
+        ...(typeof quantum.checkpointRoot === 'string' ? { checkpointRoot: quantum.checkpointRoot } : {}),
+        waitTimeoutMs: null,
+        cumulativeFuelUsed: (prevFuelUsed + used).toString(),
+        quantumFuelUsed: Number(used),
+      }
+      return { output: output as unknown as JsonValue, reads }
+    }
     // The engine's own stack ran out below the program's metered depth limit: how deep a host
     // can go depends on the engine and the thread, so this is the device's failure, never the
     // process's recorded outcome.

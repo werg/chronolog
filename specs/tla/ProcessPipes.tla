@@ -7,7 +7,10 @@
 \* pipe waits while the reader holds its end, and fails (EPIPE, ending the writer) once it does
 \* not. A process that ends (exits or is killed) lets go of its ends. A step that changes the pipe
 \* (its bytes or who holds it) wakes the processes waiting on it in the same fact. The model's
-\* only choices are which process runs, when writer 1 forks and when one is killed.
+\* only choices are which process runs, when writer 1 forks and when one is killed. The reader
+\* may also run inside its parent's step, which cannot stop: when it needs more than the pipe
+\* holds, the step is given up (nothing read) and waits until the pipe changes, but only while a
+\* writer can still add a byte.
 EXTENDS Naturals
 CONSTANTS Cap, Total
 W == {1, 2}
@@ -60,6 +63,12 @@ Read ==
      ELSE r' = "eof" /\ UNCHANGED <<buf, got, w>>
   /\ UNCHANGED <<sent, rHolds>>
 
+\* A reader inside its parent's step needs more than the pipe holds: the step is given up.
+GiveUpRead ==
+  /\ r = "run" /\ buf > 0 /\ buf < Cap /\ AnyWriter
+  /\ r' = "wait"
+  /\ UNCHANGED <<buf, sent, got, w, rHolds>>
+
 \* After end of file the reader exits.
 ReaderExits ==
   /\ r = "eof"
@@ -71,7 +80,7 @@ KillReader ==
   /\ r' = "ended" /\ rHolds' = FALSE /\ w' = WakeW(w)
   /\ UNCHANGED <<buf, sent, got>>
 
-Next == Fork \/ Read \/ ReaderExits \/ KillReader \/
+Next == Fork \/ Read \/ GiveUpRead \/ ReaderExits \/ KillReader \/
   \E i \in W : Write(i) \/ WriterExits(i) \/ KillWriter(i)
 
 Spec == Init /\ [][Next]_vars
@@ -84,10 +93,10 @@ TypeOK ==
 \* No byte is lost or made up.
 Conserved == sent = got + buf
 WithinCap == buf <= Cap
-\* Nobody waits for what has already happened: a reader waits only on an empty pipe a writer
-\* holds, a writer only on a full pipe whose reader holds its end.
+\* Nobody waits for what cannot change: a reader waits only on a pipe a writer holds and can still
+\* add to, a writer only on a full pipe whose reader holds its end.
 NoLostWakeup ==
-  /\ (r = "wait" => buf = 0 /\ AnyWriter)
+  /\ (r = "wait" => buf < Cap /\ AnyWriter)
   /\ \A i \in W : w[i] = "wait" => buf = Cap /\ rHolds
 \* A reader that ended holds no end.
 EndedHoldsNothing == r = "ended" => ~rHolds

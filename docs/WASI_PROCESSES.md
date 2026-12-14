@@ -578,8 +578,17 @@ fact where the job spawned it.
   step holds none, and the ends its checkpoint has read end of file. A descriptor set `O_NONBLOCK`
   answers `EAGAIN` instead of waiting. Under `polls: 'io+fuel'`, `fd_write` is a wait point like
   `fd_read`.
+- **A child inside the step that would wait on a pipe.** A child running inside its parent's
+  step cannot stop there. When it would wait on a pipe between processes that was there when
+  the step began, and another process can still add bytes (a read) or make room (a write), the
+  step is given up: the process stays as it was before it, its input kept, pays the fuel the
+  step used, and waits (`waitReason: 'pipe'`); once the pipe changes the step runs again from
+  its start. A pipe made in that step, or one that cannot change in its favor (a read of a full
+  pipe, a write that filled an empty one), answers `EAGAIN` as before: such a child gets no more
+  than one pipe's 64 KiB from another process.
 - **What stays inside the step.** A command without a stoppable build, a program file, a child
-  whose descriptor 0 to 2 is a socket, a child's own children, and every child of a one-shot run.
+  whose descriptor 0 to 2 is a socket, the children of a child inside the step (it cannot wait
+  for them), and every child of a one-shot run.
   A child process gets only descriptors 0 to 2: its other descriptors close, as if close-on-exec.
 - **Proofs and replicas.** Each child step is an ordinary proc-tree step: replicas that execute,
   trust a claim or fold lazily treat it as any other. Process proofs do not cover steps.
@@ -590,8 +599,8 @@ that the reservation covers a running child and is released when it ends, that a
 waits for a child that ended, that Ctrl-C while the job waits reaches the child and that a child
 that used a shared budget ends the job. The bounded model [ProcessPipes](../specs/tla/ProcessPipes.tla)
 checks that a pipe between processes loses and makes up no byte and holds no more than its
-capacity, that no process waits on a pipe that has already changed (a reader on bytes or on its
-writer's end, a writer on room or on its reader's end), that a process that ended holds no end,
+capacity, that no process waits on a pipe that cannot change for it (a reader on a pipe no writer
+holds or none can add to, a writer on room or on its reader's end), a step given up included, that a process that ended holds no end,
 and that end of file comes only once every writer, a fork of one included, let go and every
 byte was read. Tests:
 `proc-tree-children.test.ts` and `proc-tree-pipes.test.ts`.

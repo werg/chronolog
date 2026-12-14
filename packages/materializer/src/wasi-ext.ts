@@ -98,6 +98,8 @@ class LocalNetwork {
   nextId = 1
   // PID 1 is the process that owns the namespace; spawned children start at 2.
   nextPid = 2
+  /** The bytes each pipe between processes held when the step began. */
+  readonly sharedAtStart = new Map<string, number>()
 
   create(kind: Endpoint['kind'], domain = 0, type = STREAM): Endpoint {
     const ep: Endpoint = { kind, domain, type, id: this.nextId++, refs: 1, pending: [], packets: [],
@@ -317,6 +319,18 @@ export class WasiExt<F extends FileDescription> {
   }
 
   /**
+   * Whether a step that waits on `fd` inside a child that runs in the step, and so is run again
+   * from its start, could then get further: the pipe between processes was there when the step
+   * began, and another process can still add bytes (a read) or make room (a write).
+   */
+  waitCanEnd(fd: number, write: boolean): boolean {
+    const ep = this.endpoint(fd)
+    if (ep?.shared === undefined || this.table.nonblock.has(fd)) return false
+    const start = this.net.sharedAtStart.get(ep.shared)
+    return start !== undefined && (write ? start > 0 : start < SHARED_PIPE_CAPACITY)
+  }
+
+  /**
    * Make the pipes whose ends a process child gets as its standard streams pipes between processes,
    * named `scope:n`. The child gets only fds 0-2: its other descriptors close as if close-on-exec.
    * Null when one of its streams is a socket: such a child runs inside the step.
@@ -388,6 +402,7 @@ export class WasiExt<F extends FileDescription> {
       r.start = 0
       r.used = 0
       if (pipe !== undefined && pipe.data.length > 0) ringCopy(r, pipe.data, true)
+      if (pipe !== undefined) this.net.sharedAtStart.set(id, pipe.data.length)
       for (const ep of [r, w]) if (ep.refs === 0) this.endpoints.delete(ep.id)
     }
   }

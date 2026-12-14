@@ -216,6 +216,14 @@
     "test": "lets a fork hold the pipe ends its process holds: the reader reads end of file once both writers let go"
   },
   {
+    "id": "ecosystem-pipes-given-up-step-drops-ends",
+    "source": "packages/materializer/src/std-programs.generated.ts",
+    "find": "if (out.rewound === true) return { ok: true };",
+    "replace": "",
+    "suite": "packages/verify/src/proc-tree-pipes.test.ts",
+    "test": "gives up a step whose child inside it would wait on a pipe, and runs it again once the pipe changes"
+  },
+  {
     "id": "ecosystem-scratch-write-parent",
     "source": "packages/peer-session/src/log-session-branches.ts",
     "find": "const cas = parent.cas.createOverlay({ readThrough: true })",

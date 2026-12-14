@@ -292,6 +292,7 @@ const mutations: Record<string, readonly [Mutation, ...Mutation[]]> = {
     ['end of file while a writer holds its end', 'ELSE IF AnyWriter THEN r\' = "wait"', 'ELSE IF FALSE THEN r\' = "wait"', 'EofAtEnd'],
     ['a write past the pipe\'s capacity', 'ELSE IF buf < Cap THEN', 'ELSE IF buf <= Cap THEN', 'WithinCap'],
     ['a killed reader that does not wake its writers', "/\\ r' = \"ended\" /\\ rHolds' = FALSE /\\ w' = WakeW(w)\n  /\\ UNCHANGED <<buf, sent, got>>\n\nNext", "/\\ r' = \"ended\" /\\ rHolds' = FALSE /\\ UNCHANGED w\n  /\\ UNCHANGED <<buf, sent, got>>\n\nNext", 'NoLostWakeup'],
+    ['a step given up although no writer can add a byte', '/\\ r = "run" /\\ buf > 0 /\\ buf < Cap /\\ AnyWriter', '/\\ r = "run" /\\ buf > 0 /\\ AnyWriter', 'NoLostWakeup'],
     ['a killed reader that keeps its end', "/\\ r \\notin {\"ended\"}\n  /\\ r' = \"ended\" /\\ rHolds' = FALSE", "/\\ r \\notin {\"ended\"}\n  /\\ r' = \"ended\" /\\ rHolds' = rHolds", 'EndedHoldsNothing'],
   ],
   QuantumSignals: [
