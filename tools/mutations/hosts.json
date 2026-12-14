@@ -66,7 +66,7 @@
   {
     "id": "hosts-wasi-job-on-session-thread",
     "source": "packages/materializer/src/derivation-table.ts",
-    "find": "    if (sb.runJob !== undefined) return sb.runJob(job, env)\n",
+    "find": "    if (sb.runJob !== undefined && !jetted(job, sb.jetRegistry)) return sb.runJob(job, env)\n",
     "replace": "",
     "suite": "packages/verify/src/page-log-reducer-pool.test.ts",
     "test": "a long wasi-proc-v3 derivation runs as a job on the pool: a peer fact, a query and writes complete meanwhile; in process they wait for it"
