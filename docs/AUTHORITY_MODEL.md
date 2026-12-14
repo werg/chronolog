@@ -78,6 +78,16 @@ who can read it". A role that gives more than `read` (`writer`, or one with `os.
 cut is for, so it is accepted; in a public domain its `read` is inherited anyway. A restricted
 branch (today's `branch_policy` `restricted`) therefore lives in a private domain.
 
+**Branch read policy stays host-evaluated.** Branch read rules are `branch_policy` authority facts
+(`read.mode`, `read.keys`, `read.accounts`, `read.links`, `read.groups`). The host enforces them at
+delivery with `evaluateBranchRead` and `resolveBranchForPrincipal`, over a `BranchAdmission` built
+from the log's registers (`branchAdmissionFromMembers`; Tendriller's `branch-delivery.ts`). These
+four, and `read.groups`, are supported API: Tendriller depends on them, so they are not on the
+deletion list (§13). Inside a reducer on a page log, `branchAdmissionOf(ctx)` knows administrators
+only, through `ctx.can`. It evaluates no account or group rule, because `ctx` has no key → account
+or org-group lookup. A reducer-side lookup would be a metered `ctx` API through the authority view,
+and nothing needs one today.
+
 ### 2.3 Capabilities
 
 There are ten runtime capabilities, and the kernel enforces each one. The coordinator's starting
@@ -249,7 +259,7 @@ These stop naming roles in their own fields and become grants:
 | open preset with `openRoles`, `open_roles`, `open_join` | `grant(@anyone\|@signed-in, <role>, page)`. A visitor's first write lands at once and joins the page: replicas and the service judge it a member's write under the role (no guest budget) because a grant on the page itself gives it `write`, and the visitor's session sends its `join` beside that write (never ahead of it) so it is listed and sealed keys. No approval step and no wait. |
 | `org_group_role(G, R)` | `grant(org:G, R, page)` |
 | `group_policy` (roles/owners/accounts/principals/prefixes) | `target_policy(keys:<g>, inherit:false)` plus `read` grants on `keys:<g>` (the cut limits read on a key group, §2.2). Account prefixes become an attested org group or a named group. |
-| `branch_policy` read lists | `read` grants on `branch:<b>`, in a private domain (§2.2). `hidden` stays a branch display flag. |
+| `branch_policy` read lists | Stay, evaluated by the host at delivery (§2.2). `read` grants on `branch:<b>` in a private domain are the way to also hide the content. `hidden` stays a branch display flag. |
 | `guest_writes` (`who`, `topics`, `limits`) | `grant(@signed-in\|@anyone, <role>, topic:<t>)`. A key that has not joined and holds `write` only on topics is a guest: its write lands at once as a guest's (`tx.guest`, its credential's account) and joins nothing. `guest_limits` (rate limits per key, account and log) stays host-enforced intake data, not authority. Whether a visitor's write is a member's or a guest's is read from the grants (page or topics), never from whether the key joined before; either way its execution claims need `decide`. |
 | `derivation_deciders` | `decide` |
 | `delegate(alias, maxRole)` + view `{role}` | `delegate(alias, map: {sourceRole: localRole}, max: role)`. Imported entries become grants with the source's expiry, capped by dominance under `max`. Tendriller's team roster, Home people and agents all arrive this way. |
@@ -567,7 +577,7 @@ not principals on the page and do not move into the log.
 | `team_members`, `team_invites` with owner/admin/member/billing, `requireTeamRole`, `ROSTER_PAGE_ROLE` | The team log becomes the source of truth, with the standard roles plus `member` (= `writer` label "Member") and `billing` (`tendriller.billing` only). Pages import it through `delegate` with a role map. D1 `team_members`/`team_invites` become a cache and index of the log only. Nothing decides from them that the log would not, and losing them loses nothing. |
 | `open_readers`/`open_writers`, `member_account_ids`, `onlog_group_rules` mirrors | Index lookups (`@anyone`/`@signed-in` grants, `subjects`). The mirrors go. `page_group_rules` stays as a derived fan-out index. |
 | `identity_groups` (TTL) | Stays host data: the source of attested `org:` groups in join attestations. |
-| `effectiveRole`, `defaultJoinRoleOf`, `evaluateBranchRead` imports | `can`, the admission setting, `can(p,'read',branch:b)` |
+| `effectiveRole`, `defaultJoinRoleOf` imports | `can`, the admission setting. `evaluateBranchRead` stays (§2.2) |
 
 Paranoid pages, where the authority domain is sealed from the host, get host gates only. They
 already switch off hosted MCP and central access.
@@ -767,7 +777,7 @@ authority domain).
   - `effectiveRole`, `groupAdmits`, `quorumApproves` (role branches);
   - the relations `admit.role`, `account_role`, `open_join`, `open_roles`, `owner_grant`,
     `default_join_role` (it becomes an admission setting), `org_group_role`, `group_policy`,
-    `branch_policy` read lists, `guest_writes.who/topics`;
+    `guest_writes.who/topics`;
   - the fields `derivation_deciders.roles`, `guardians.role`, `invite.role` (it becomes a role
     name), `JoinRequest.role`;
   - `MAX_ORG_GROUP_RULES`;
@@ -780,7 +790,6 @@ authority domain).
   `LOG_PROGRAM_CAPABILITIES`, `LOG_PROGRAM_CAPABILITY_NAMES`, `LOG_CAPABILITIES`,
   `logCapabilitiesOf`, `HOST_PASS_CAPABILITIES`, `HOST_PASS_SATISFIES` and the
   `HOST_PASS_*_MAX_AGE_MS` constants.
-- `packages/protocol/src/branch-policy.ts` `evaluateBranchRead`.
 - `packages/authority/src/admission.ts` (v2 host passes) and
   `packages/materializer/src/std/programs/admission.mjs` (`scope:<name>`, `guardian`,
   `SIGNAL_CAPABILITIES`, passes), with their tests and the `std-programs.generated.ts` entries.
@@ -806,7 +815,7 @@ authority domain).
 - the mirrors `member_account_ids`, `open_readers`/`open_writers` and `onlog_group_rules`;
 - `canManagePage`'s three-way check;
 - `tendrils.owner_account` as an authority (renamed `payer_account`);
-- the `effectiveRole`/`defaultJoinRoleOf`/`evaluateBranchRead` imports;
+- the `effectiveRole`/`defaultJoinRoleOf` imports;
 - `pinned-grants.ts`.
 
 **Chronolog OS:**
