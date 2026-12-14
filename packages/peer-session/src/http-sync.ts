@@ -16,6 +16,7 @@ import {
 export { FactIdSet } from './reconcile.js'
 import { encodeCasBody, hashCasNode, isCompressedCasBody, type CasCompression } from '@chronolog/records'
 import { normalizeVerifiedCasNode, type MirrorCasNode } from './cas-mirror.js'
+import { retryAfterMs } from './retry-after.js'
 
 const HEX32 = /^[0-9a-f]{64}$/u
 
@@ -1031,10 +1032,3 @@ function take(queue: Set<string>, count: number): string[] {
   return out
 }
 
-/** `Retry-After` as milliseconds (delta-seconds or an HTTP date), capped at 5 minutes. */
-export function retryAfterMs(value: string | null, nowMs = Date.now()): number | undefined {
-  if (value === null || value.trim() === '') return undefined
-  const seconds = /^\d+$/u.test(value.trim()) ? Number(value.trim()) : (Date.parse(value) - nowMs) / 1000
-  if (!Number.isFinite(seconds)) return undefined
-  return Math.min(300_000, Math.max(0, Math.round(seconds * 1000)))
-}

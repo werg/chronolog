@@ -17,7 +17,7 @@ import {
   type HttpSyncFactItem,
 } from './mirror.js'
 import { connectHttpSync, httpSyncFactId } from './http-sync-link.js'
-import { retryAfterMs } from './http-sync.js'
+import { retryAfterMs } from './retry-after.js'
 import {
   connectNativeIpc,
   openExclusiveSqliteFence,

@@ -121,6 +121,7 @@ export {
 } from './datalog-authority.js'
 export { decodeLogWire, encodeLogWire } from './log-wire.js'
 import { decodeLogWire, encodeLogWire } from './log-wire.js'
+import { retryAfterMs } from './retry-after.js'
 
 // ---------------------------------------------------------------------------
 // Host
@@ -513,6 +514,26 @@ async function pullByGet(host: { call(method: LogServiceMethod, args: readonly u
   }
 }
 
+/** A response body, calling `alive` as each part arrives (the call's deadline counts silence, not size). */
+async function readBody(response: Response, alive: () => void): Promise<Uint8Array> {
+  if (response.body === null) return new Uint8Array(await response.arrayBuffer())
+  const reader = response.body.getReader()
+  const parts: Uint8Array[] = []
+  let length = 0
+  for (;;) {
+    const { done, value } = await reader.read()
+    if (done) break
+    alive()
+    parts.push(value)
+    length += value.length
+  }
+  if (parts.length === 1) return parts[0]!
+  const out = new Uint8Array(length)
+  let at = 0
+  for (const part of parts) { out.set(part, at); at += part.length }
+  return out
+}
+
 /** A `LogServiceApi` over HTTP, against a `createLogServiceHandler` at `baseUrl` (say, `https://host/log`). */
 export function connectLogService(
   baseUrl: string,
@@ -524,9 +545,10 @@ export function connectLogService(
      */
     readonly webSocket?: false | (new (url: string, protocols?: string | string[]) => WebSocket)
     /**
-     * How long one call may take before it fails with `LOG_SERVICE_TIMEOUT` (default 60 s). A
-     * dropped connection then fails the sync that made it, and the next sync tries again, instead
-     * of stalling every later one behind it.
+     * How long one call may wait in silence (for the answer to start, then between parts of its
+     * body) before it fails with `LOG_SERVICE_TIMEOUT` (default 60 s). A dropped connection then
+     * fails the sync that made it, and the next sync tries again, instead of stalling every later
+     * one behind it; a large answer on a slow link finishes while it keeps arriving.
      */
     readonly timeoutMs?: number
     /**
@@ -564,7 +586,8 @@ export function connectLogService(
     const unsigned = options3 === undefined || (options3 !== null && typeof options3 === 'object' && options3.reader === undefined)
     const publicPull = method === 'pullAfter' && unsigned
     const controller = new AbortController()
-    const timer = setTimeout(() => controller.abort(), timeoutMs)
+    let timer = setTimeout(() => controller.abort(), timeoutMs)
+    const alive = (): void => { clearTimeout(timer); timer = setTimeout(() => controller.abort(), timeoutMs) }
     let response: Response
     let payload: string | Uint8Array
     try {
@@ -581,18 +604,18 @@ export function connectLogService(
           body: encoded,
           signal: controller.signal,
         })
-      payload = response.headers.get('content-type')?.startsWith('application/cbor')
-        ? new Uint8Array(await response.arrayBuffer()) : await response.text()
+      alive()
+      const bytes = await readBody(response, alive)
+      payload = response.headers.get('content-type')?.startsWith('application/cbor') ? bytes : new TextDecoder().decode(bytes)
     } catch (err) {
-      if (controller.signal.aborted) throw new Error(`LOG_SERVICE_TIMEOUT: ${method} took over ${timeoutMs} ms`, { cause: err })
+      if (controller.signal.aborted) throw new Error(`LOG_SERVICE_TIMEOUT: ${method} was silent for over ${timeoutMs} ms`, { cause: err })
       throw err
     } finally {
       clearTimeout(timer)
     }
     if (response.status === 429) {
-      const header = response.headers.get('retry-after')?.trim() ?? ''
-      const ms = /^\d+$/u.test(header) ? Number(header) * 1_000 : Date.parse(header) - Date.now()
-      throw Object.assign(new Error('LOG_SERVICE_RATE_LIMITED: 429'), { status: 429, retryAfterMs: Number.isFinite(ms) ? Math.max(0, ms) : 0 })
+      // Capped: the wait holds every sync and signal of the session (`#retryAt`)
+      throw Object.assign(new Error('LOG_SERVICE_RATE_LIMITED: 429'), { status: 429, retryAfterMs: retryAfterMs(response.headers.get('retry-after')) ?? 0 })
     }
     let body: { readonly result?: unknown; readonly error?: string }
     try {
