@@ -125,7 +125,7 @@ import {
   LOG_SERVICE_CONTENT_BATCH_PLAIN_BYTES,
   errorMessage,
 } from './log-session-wire-limits.js'
-import type { LogCheckpointBundle } from './log-session-checkpoint-format.js'
+import { type LogCheckpointBundle, sameCheckpointBase } from './log-session-checkpoint-format.js'
 import type { LogServiceApi } from './log-service-runtime.js'
 import type { LogHistoryRequest, LogHistoryExport } from './log-session-history.js'
 
@@ -2315,7 +2315,9 @@ export class LogSession {
 
   /** The entries a boot answer carried for `domain` and where they end: the pull goes on from there. */
   async #takeBootDelta(domain: string, entries: readonly StoredLogEntry[], cursor: string, from: 'cursor' | LogCheckpoint | null): Promise<void> {
-    if (from !== 'cursor' && from !== null && this.#checkpointBases.get(domain)?.throughMs !== from.throughMs) return
+    // Past a checkpoint only from that checkpoint's installed, verified state: a claim alone (its
+    // state not loaded, or another state at the same cut) never moves the cursor
+    if (from !== 'cursor' && from !== null && !sameCheckpointBase(this.#checkpointBases.get(domain), from)) return
     const page = await this.#ingestEntries(domain, entries)
     if (page.locked || typeof cursor !== 'string') return
     this.#serviceCursors.set(domain, cursor)

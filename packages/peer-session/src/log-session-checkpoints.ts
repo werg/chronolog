@@ -9,7 +9,7 @@ import type { LogAuthorityView } from './log-authority-view.js'
 import type { ModulePrograms } from './log-programs.js'
 import type { LogSessionStore } from './log-session-store.js'
 import type { BootCheckpoint, DomainSpec, DomainLogGenesis, TransferredCasNode } from './log-session-types.js'
-import { LOG_CHECKPOINT_FORMAT, type LogCheckpointBundle, checkpointStateRoot, decodeCheckpointBundle } from './log-session-checkpoint-format.js'
+import { LOG_CHECKPOINT_FORMAT, type LogCheckpointBundle, checkpointBaseRecord, checkpointStateRoot, decodeCheckpointBundle } from './log-session-checkpoint-format.js'
 import type { LogSession } from './log-session.js'
 
 export interface LogSessionCheckpointsAccess {
@@ -192,7 +192,7 @@ export async function installCheckpoints(session: LogSessionCheckpointsAccess,
         }
         session.settledEngines.delete(domain)
         session.checkpointBases.set(domain, base)
-        session.store?.putCheckpointBase(domain, base)
+        session.store?.putCheckpointBase(domain, checkpointBaseRecord(claim.stateRoot, headerText))
         await session.rebuildDomainEngine(domain)
         installed.push(domain)
       } catch (err) { refused.push({ domain, reason: err instanceof Error ? err.message : String(err) }) }

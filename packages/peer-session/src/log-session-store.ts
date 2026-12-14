@@ -1,4 +1,4 @@
-import type { LogCheckpointBase } from './log-session-checkpoint-format.js'
+import { type CheckpointBaseRecord, type LogCheckpointBase, readCheckpointBaseRecord } from './log-session-checkpoint-format.js'
 import type { LogFoldSnapshot } from './log-session-fold-snapshot.js'
 import type { StoredLogEntry } from './log-session-types.js'
 import type { AnchorStatement } from './log-anchors.js'
@@ -37,7 +37,8 @@ export interface ServiceCursor { readonly entries: string; readonly anchors: str
 export interface LoadedSessionState {
   readonly received: readonly StoredLogEntry[]
   readonly anchors: readonly AnchorStatement[]
-  readonly checkpointBases: ReadonlyMap<string, LogCheckpointBase>
+  /** `null`: a stored base whose header no longer hashes to its root, or of another record format. */
+  readonly checkpointBases: ReadonlyMap<string, LogCheckpointBase | null>
   /** This device's own folds, by domain (`log-session-fold-snapshot.ts`). */
   readonly foldSnapshots: ReadonlyMap<string, LogFoldSnapshot>
   readonly serviceCursors: ReadonlyMap<string, ServiceCursor>
@@ -111,7 +112,7 @@ export class LogSessionStore {
     this.#del(`f/${seg(domain)}/${factId}`)
   }
 
-  putCheckpointBase(domain: string, base: LogCheckpointBase): void { this.#put(`cb/${seg(domain)}`, base) }
+  putCheckpointBase(domain: string, record: CheckpointBaseRecord): void { this.#put(`cb/${seg(domain)}`, record) }
   dropCheckpointBase(domain: string): void { this.#del(`sc/${seg(domain)}`); this.#del(`cb/${seg(domain)}`) }
 
   /** This device's own fold of a domain, replacing the one before. */
@@ -161,7 +162,7 @@ export class LogSessionStore {
     const facts = new Map<string, Map<string, SignedFact>>()
     const received: StoredLogEntry[] = []
     const anchors: AnchorStatement[] = []
-    const checkpointBases = new Map<string, LogCheckpointBase>()
+    const checkpointBases = new Map<string, LogCheckpointBase | null>()
     const foldSnapshots = new Map<string, LogFoldSnapshot>()
     const serviceCursors = new Map<string, ServiceCursor>()
     const outbox: StoredOutboxItem[] = []
@@ -174,7 +175,7 @@ export class LogSessionStore {
       switch (parts[0]) {
         case 'r': received.push(value as StoredLogEntry); break
         case 'a': anchors.push(value as AnchorStatement); break
-        case 'cb': checkpointBases.set(decodeURIComponent(parts[1]!), value as LogCheckpointBase); break
+        case 'cb': checkpointBases.set(decodeURIComponent(parts[1]!), readCheckpointBaseRecord(value)); break
         case 'fs': foldSnapshots.set(decodeURIComponent(parts[1]!), value as LogFoldSnapshot); break
         case 'sc': serviceCursors.set(decodeURIComponent(parts[1]!), value as ServiceCursor); break
         case 'f': {

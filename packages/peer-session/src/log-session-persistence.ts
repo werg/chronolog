@@ -1,4 +1,4 @@
-import { LOG_CHECKPOINT_FORMAT, type LogCheckpointBase } from './log-session-checkpoint-format.js'
+import { LOG_CHECKPOINT_FORMAT, type LogCheckpointBase, sameCheckpointBase } from './log-session-checkpoint-format.js'
 import type { StoredLogEntry } from './log-session-types.js'
 import type { AnchorStatement } from './log-anchors.js'
 import { computeFactId, type SignedFact } from '@chronolog/kernel'
@@ -61,8 +61,10 @@ export async function restore(session: LogSessionPersistenceAccess): Promise<voi
     byEpoch.set(k.epoch, k.key)
   }
   for (const [d, c] of loaded.serviceCursors) { session.serviceCursors.set(d, c.entries); session.anchorCursors.set(d, c.anchors) }
+    // A base is the state the domain's cursor stands on: one this version cannot read, or whose
+    // state no longer hashes to its root, goes with its cursor (the domain is read from the start)
     for (const [d, b] of loaded.checkpointBases) {
-      if (b.format === LOG_CHECKPOINT_FORMAT && b.logId === session.logId && b.domain === d) session.checkpointBases.set(d,b)
+      if (b !== null && b.format === LOG_CHECKPOINT_FORMAT && b.logId === session.logId && b.domain === d) session.checkpointBases.set(d,b)
       else { session.serviceCursors.delete(d); session.anchorCursors.delete(d); session.store?.dropCheckpointBase(d) }
     }
     session.takeStoredAnchors(loaded.anchors)
@@ -111,10 +113,14 @@ export async function syncFromStore(session: LogSessionPersistenceAccess): Promi
     if (session.genesis.logId !== session.logId || computeGenesisLogId(session.genesis) !== session.logId) throw new Error('SESSION_STORE_GENESIS_MISMATCH')
     const anchored = session.takeStoredAnchors(loaded.anchors)
     const authority = await session.ingestEntries(AUTHORITY_DOMAIN,loaded.received.filter(e => e.domain === AUTHORITY_DOMAIN), 'store')
-    // A sibling's cursors only page the service: take the further one's place (pulling again is harmless)
+    // A sibling's cursors only page the service: take the further one's place (pulling again is
+    // harmless). Not past a checkpoint this session does not stand on: that cursor skips the facts
+    // the sibling's base holds, so this session would fold the tail alone
     const advance = (domain:string) => {
       const next = loaded.serviceCursors.get(domain)
       if (!next || session.serviceCursors.has(domain)) return false
+      const stored = loaded.checkpointBases.get(domain)
+      if (domain !== AUTHORITY_DOMAIN && (stored === null || !sameCheckpointBase(stored, session.checkpointBases.get(domain)))) return false
       session.serviceCursors.set(domain, next.entries)
       session.anchorCursors.set(domain, next.anchors)
       return true

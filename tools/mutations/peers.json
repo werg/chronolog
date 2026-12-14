@@ -374,5 +374,29 @@
     "replace": "    if (stream === null || stream !== null) return relayByRequest(args)\n",
     "suite": "packages/peer-session/src/log-service.test.ts",
     "test": "relays frames over an open signal stream with no request, waits for one opening, and goes by request otherwise"
+  },
+  {
+    "id": "peers-checkpoint-claim-cursor-adopted",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "    if (from !== 'cursor' && from !== null && !sameCheckpointBase(this.#checkpointBases.get(domain), from)) return",
+    "replace": "    void sameCheckpointBase",
+    "suite": "packages/peer-session/src/log-checkpoint-cursor.test.ts",
+    "test": "a trusted claim over a state this device never loads never moves its fold cursor: sync replays every fact, cold and warm"
+  },
+  {
+    "id": "peers-checkpoint-sibling-cursor-adopted",
+    "source": "packages/peer-session/src/log-session-persistence.ts",
+    "find": "      if (domain !== AUTHORITY_DOMAIN && (stored === null || !sameCheckpointBase(stored, session.checkpointBases.get(domain)))) return false",
+    "replace": "      void stored",
+    "suite": "packages/peer-session/src/log-checkpoint-cursor.test.ts",
+    "test": "a sibling tab's cursor past a checkpoint this tab does not hold is not taken: the tab replays rather than fold the tail alone"
+  },
+  {
+    "id": "peers-checkpoint-stored-base-root-unchecked",
+    "source": "packages/peer-session/src/log-session-checkpoint-format.ts",
+    "find": "    if (typeof stateRoot !== 'string' || typeof header !== 'string' || checkpointStateRoot(header) !== stateRoot) return null",
+    "replace": "    if (typeof stateRoot !== 'string' || typeof header !== 'string') return null",
+    "suite": "packages/peer-session/src/log-checkpoint-cursor.test.ts",
+    "test": "a verified checkpoint installs its state and folds only the tail, cold and warm; a stored base that no longer matches its root is dropped with its cursor"
   }
 ]
