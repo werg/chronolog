@@ -1502,5 +1502,53 @@
     "replace": "  return 16 + 0 * restarts\n",
     "suite": "packages/materializer/src/wasm-lazy-memory.test.ts",
     "test": "fetches 64 KiB around each missed page for the first four restarts of a step, then doubles"
+  },
+  {
+    "id": "wasm-derive-reads-entry-by-version",
+    "source": "packages/materializer/src/wasi-proc-v3.ts",
+    "find": "  return { kind: e.kind, contentRef, size: e.size ?? 0, ...(e.kind === 'symlink'",
+    "replace": "  return { kind: e.kind, contentRef, size: e.size ?? 0, version: e.version ?? 0, ...(e.kind === 'symlink'",
+    "suite": "packages/peer-session/src/wasi-proc-v3-e2e.test.ts",
+    "test": "answers derive({ reads: true }) with the same read set on an executing and a trusting replica, by content"
+  },
+  {
+    "id": "wasm-derive-reads-missing-path-dropped",
+    "source": "packages/materializer/src/wasi-proc-v3.ts",
+    "find": "      return { entries: describe(), pure: r.pure }",
+    "replace": "      return { entries: Object.fromEntries(Object.entries(describe()).filter(([, e]) => e !== null)), pure: r.pure }",
+    "suite": "packages/peer-session/src/wasi-proc-v3-e2e.test.ts",
+    "test": "answers derive({ reads: true }) with the same read set on an executing and a trusting replica, by content"
+  },
+  {
+    "id": "wasm-derive-reads-claimed-unreported",
+    "source": "packages/materializer/src/derivation-table.ts",
+    "find": "    const reads = d.profile === WASI_PROC_V3_PROFILE\n",
+    "replace": "    const reads = d.profile === WASI_PROC_V3_PROFILE && a.claimers.length === 0\n",
+    "suite": "packages/peer-session/src/wasi-proc-v3-e2e.test.ts",
+    "test": "answers derive({ reads: true }) with the same read set on an executing and a trusting replica, by content"
+  },
+  {
+    "id": "wasm-derive-reads-content-undeclared",
+    "source": "packages/materializer/src/quickjs-sandbox.ts",
+    "find": "contentResourceHashes([answer.output, request.reads === true ? answer.reads ?? null : null])",
+    "replace": "contentResourceHashes([answer.output])",
+    "suite": "packages/peer-session/src/wasi-proc-v3-e2e.test.ts",
+    "test": "answers derive({ reads: true }) with the same read set on an executing and a trusting replica, by content"
+  },
+  {
+    "id": "wasm-build-claims-latest-first",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "        return [...first.values()].sort((a, b) => order(a) - order(b) ||",
+    "replace": "        return [...first.values()].sort((a, b) => order(b) - order(a) ||",
+    "suite": "packages/peer-session/src/log-side-builds.test.ts",
+    "test": "takes no build from a signer it does not trust, short of its threshold, or one its trusted signers disagree on"
+  },
+  {
+    "id": "wasm-build-claims-one-per-build",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "          const id = `${c.signerHex}:${c.outputRoot}`\n",
+    "replace": "          const id = c.outputRoot\n",
+    "suite": "packages/peer-session/src/log-side-builds.test.ts",
+    "test": "takes no build from a signer it does not trust, short of its threshold, or one its trusted signers disagree on"
   }
 ]

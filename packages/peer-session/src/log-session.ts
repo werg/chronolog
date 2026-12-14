@@ -34,6 +34,7 @@ import type {
   DerivationTable,
   DerivationAnswer,
   ProgramBuilds,
+  ProgramBuildClaim,
   WasmContinuationCompileOptions,
   DerivationStep,
 } from '@chronolog/materializer/derivation-table'
@@ -552,6 +553,8 @@ export class LogSession {
    *  - `built`: keep a build made here (local store), report a claim it contradicts
    *    (`derivationEvidence`, `overturn`), and claim it with the next attestations when this
    *    device attests (`modules.derive.attest`) on a public domain.
+   *  - `claims`: who claimed which build of a key (signers allowed to claim, trusted or not), one
+   *    entry per signer and build at its earliest claim, earliest first.
    * The caller checks what it takes against the key (`isContinuationBuildOf`).
    */
   async programBuilds(at: { readonly domain: string; readonly topic: string }): Promise<ProgramBuilds> {
@@ -593,6 +596,18 @@ export class LogSession {
         this.#ownBuilds.set(key, programRef)
         this.#store?.putBuild(key, programRef)
         if (this.#deriveOptions?.attest === true && domainLabel(this.#specOf(domain)) === 'public') this.#pendingBuildClaims.set(key, { domain, programRef, format })
+      },
+      claims: key => {
+        const first = new Map<string, ProgramBuildClaim>()
+        for (const c of this.#derivationClaims?.claims(key) ?? []) {
+          if (c.runtime?.startsWith(this.#derivations?.BUILD_FORMAT_PREFIX ?? '\0') !== true || !this.#claimAllowed(c)) continue
+          const id = `${c.signerHex}:${c.outputRoot}`
+          const atMs = c.atMs ?? null
+          const held = first.get(id)
+          if (held === undefined || (atMs !== null && (held.atMs === null || atMs < held.atMs))) first.set(id, { signerHex: c.signerHex, outputRoot: c.outputRoot, atMs })
+        }
+        const order = (c: ProgramBuildClaim) => c.atMs ?? Number.MAX_SAFE_INTEGER
+        return [...first.values()].sort((a, b) => order(a) - order(b) || (a.signerHex < b.signerHex ? -1 : a.signerHex > b.signerHex ? 1 : a.outputRoot < b.outputRoot ? -1 : 1))
       },
     }
   }
@@ -1033,7 +1048,8 @@ export class LogSession {
           builds: this.#buildsFor(binding.domain, binding.topic),
           fetchProgram: async ref => {
             const node = await modules.cas.get(ref.slice('cas:sha256-'.length), 'public')
-            if (node !== null) await this.fetchContent(node.links, undefined, { links: false })
+            // The program and packages with all they link: about one answer per byte budget
+            if (node !== null) await this.fetchContent(node.links)
           },
           // What this device runs to prepare its own write can be aborted (`submit` with a signal).
           abortFor: factId => factId === undefined ? undefined : this.#abortable.get(factId),

@@ -39,6 +39,21 @@ export interface ProgramBuilds {
   find(key: string): string | undefined
   /** This device compiled the build `key` (of `format`), stored as `programRef`. */
   built(key: string, programRef: string, format: string): void
+  /**
+   * Who claimed a build of `key`, trusted or not, so a page can name whose build its own matches:
+   * each signer's first claim of each program (`outputRoot`), when its fact says (`atMs`, the
+   * author's time; null when it names none), earliest first. Claims by a banned or removed signer
+   * are left out.
+   */
+  claims(key: string): readonly ProgramBuildClaim[]
+}
+
+/** One signer's claim of a build (`ProgramBuilds.claims`). */
+export interface ProgramBuildClaim {
+  readonly signerHex: string
+  /** The claimed program (`cas:sha256-`), as `built` stores it. */
+  readonly outputRoot: string
+  readonly atMs: number | null
 }
 
 /** A Wasm continuation program (`compileWasmContinuation`): mains, jobs and side modules alike. */

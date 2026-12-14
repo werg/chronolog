@@ -12,6 +12,24 @@ export const MAX_APP_STREAM_LABEL = 128
 export const MAX_APP_STREAM_MESSAGE_BYTES = 1024 * 1024
 export const MAX_APP_STREAM_QUEUE = 256
 export const MAX_APP_STREAM_QUEUE_BYTES = 16 * 1024 * 1024
+/**
+ * An app stream sends each message as packets of at most this many bytes, so a message up to
+ * `MAX_APP_STREAM_MESSAGE_BYTES` reaches a peer whose SCTP max-message-size is smaller (256 KiB in
+ * Chromium, 64 KiB where none is signaled). 16 KiB is the size every implementation takes
+ * (RFC 8831, section 6.6), as for the reliable lane's packets.
+ */
+export const APP_STREAM_PACKET_BYTES = 16 * 1024
+/** A packet: `[flags u8][message u32][index u16][count u16]`, then its part of the message. */
+const PACKET_HEADER = 9
+const PACKET_PAYLOAD = APP_STREAM_PACKET_BYTES - PACKET_HEADER
+const MAX_PACKETS = Math.ceil(MAX_APP_STREAM_MESSAGE_BYTES / PACKET_PAYLOAD)
+/** Flag: the message is text (UTF-8). */
+const PACKET_TEXT = 1
+/**
+ * Messages being put together at once. An unordered or partially reliable stream may interleave
+ * or lose packets: beyond this many, the oldest unfinished message is dropped, as a lost message is.
+ */
+const MAX_PARTIAL_MESSAGES = 4
 export const MAX_ICE_CANDIDATE_BYTES = 2048
 /**
  * A renegotiation is given up only after this long without progress: any signaling, ICE
@@ -23,6 +41,7 @@ export const RENEGOTIATION_STALL_MS = 10_000
 export const ICE_RESTART_DEBOUNCE_MS = 2000
 
 const utf8Bytes = (value: string): number => new TextEncoder().encode(value).length
+const strictUtf8 = new TextDecoder('utf-8', { fatal: true })
 const isStall = (error: unknown): boolean => error instanceof Error && error.message === 'WEBRTC_RENEGOTIATION_STALLED'
 
 export function validatePeerDescription(value: unknown, expectedType?: PeerDescription['type']): PeerDescription {
@@ -110,6 +129,7 @@ function wrapDataStream(channel: RtcDataChannel, label: string, parentSignal: Ab
   let wake: (() => void) | undefined
   let reading = false
   let closed = false
+  let nextMessage = 0
 
   const itemBytes = (item: Uint8Array | string): number => typeof item === 'string' ? utf8Bytes(item) : item.byteLength
   const finish = (reason?: Error): void => {
@@ -129,26 +149,7 @@ function wrapDataStream(channel: RtcDataChannel, label: string, parentSignal: Ab
     finish()
   }
   const onChannelClose = (): void => { finish() }
-  const onMessage: EventListener = guarded((event: Event) => {
-    if (closed) return
-    const data: unknown = (event as MessageEvent).data
-    let item: Uint8Array | string
-    let bytes: number
-    if (typeof data === 'string') {
-      bytes = utf8Bytes(data)
-      if (bytes > MAX_APP_STREAM_MESSAGE_BYTES) return
-      item = data
-    } else if (data instanceof ArrayBuffer) {
-      bytes = data.byteLength
-      if (bytes > MAX_APP_STREAM_MESSAGE_BYTES) return
-      item = new Uint8Array(data)
-    } else if (ArrayBuffer.isView(data)) {
-      bytes = data.byteLength
-      if (bytes > MAX_APP_STREAM_MESSAGE_BYTES) return
-      item = new Uint8Array(data.buffer, data.byteOffset, data.byteLength).slice()
-    } else {
-      return
-    }
+  const deliver = (item: Uint8Array | string, bytes: number): void => {
     while (queue.length >= MAX_APP_STREAM_QUEUE || queuedBytes + bytes > MAX_APP_STREAM_QUEUE_BYTES) {
       if (!channel.ordered && queue.length > 0) {
         const dropped = queue.shift()!
@@ -162,6 +163,45 @@ function wrapDataStream(channel: RtcDataChannel, label: string, parentSignal: Ab
     queue.push(item)
     queuedBytes += bytes
     wake?.(); wake = undefined
+  }
+  /** Messages whose packets have not all arrived, oldest first (by message number). */
+  const partial = new Map<number, { readonly flags: number; readonly parts: (Uint8Array | undefined)[]; have: number }>()
+  const assemble = (flags: number, parts: readonly Uint8Array[]): void => {
+    const bytes = parts.reduce((n, part) => n + part.byteLength, 0)
+    if (bytes > MAX_APP_STREAM_MESSAGE_BYTES) return
+    const whole = new Uint8Array(bytes)
+    let at = 0
+    for (const part of parts) { whole.set(part, at); at += part.byteLength }
+    if ((flags & PACKET_TEXT) === 0) { deliver(whole, bytes); return }
+    let text: string
+    try { text = strictUtf8.decode(whole) } catch { return }
+    deliver(text, bytes)
+  }
+  const onMessage: EventListener = guarded((event: Event) => {
+    if (closed) return
+    const data: unknown = (event as MessageEvent).data
+    const packet = data instanceof ArrayBuffer ? new Uint8Array(data)
+      : ArrayBuffer.isView(data) ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength) : null
+    if (packet === null || packet.byteLength < PACKET_HEADER || packet.byteLength > APP_STREAM_PACKET_BYTES) return
+    const view = new DataView(packet.buffer, packet.byteOffset, PACKET_HEADER)
+    const flags = view.getUint8(0), message = view.getUint32(1), index = view.getUint16(5), count = view.getUint16(7)
+    const payload = packet.byteLength - PACKET_HEADER
+    // Every packet but a message's last is full, so a message's size follows from its count
+    if ((flags & ~PACKET_TEXT) !== 0 || count < 1 || count > MAX_PACKETS || index >= count || (index < count - 1 && payload !== PACKET_PAYLOAD)) return
+    const part = packet.slice(PACKET_HEADER)
+    if (count === 1) { assemble(flags, [part]); return }
+    let entry = partial.get(message)
+    if (entry !== undefined && (entry.flags !== flags || entry.parts.length !== count)) return
+    if (entry === undefined) {
+      entry = { flags, parts: new Array<Uint8Array | undefined>(count), have: 0 }
+      partial.set(message, entry)
+      if (partial.size > MAX_PARTIAL_MESSAGES) partial.delete(partial.keys().next().value!)
+    }
+    if (entry.parts[index] !== undefined) return
+    entry.parts[index] = part
+    if (++entry.have < count) return
+    partial.delete(message)
+    assemble(flags, entry.parts as Uint8Array[])
   })
 
   channel.addEventListener('message', onMessage)
@@ -178,17 +218,22 @@ function wrapDataStream(channel: RtcDataChannel, label: string, parentSignal: Ab
     signal,
     send(data: Uint8Array | string) {
       if (closed || channel.readyState !== 'open') throw new Error('WEBRTC_STREAM_NOT_OPEN')
-      if (typeof data === 'string') {
-        if (utf8Bytes(data) > MAX_APP_STREAM_MESSAGE_BYTES) throw new Error('WEBRTC_STREAM_MESSAGE_TOO_LARGE')
-        ;(channel as unknown as { send(payload: string): void }).send(data)
-      } else if (data instanceof Uint8Array) {
-        if (data.byteLength > MAX_APP_STREAM_MESSAGE_BYTES) throw new Error('WEBRTC_STREAM_MESSAGE_TOO_LARGE')
-        const copy = data.byteOffset === 0 && data.byteLength === data.buffer.byteLength && data.buffer instanceof ArrayBuffer
-          ? data.buffer
-          : data.slice().buffer
-        channel.send(copy)
-      } else {
-        throw new Error('WEBRTC_STREAM_PAYLOAD_INVALID')
+      let bytes: Uint8Array
+      if (typeof data === 'string') bytes = new TextEncoder().encode(data)
+      else if (data instanceof Uint8Array) bytes = data
+      else throw new Error('WEBRTC_STREAM_PAYLOAD_INVALID')
+      if (bytes.byteLength > MAX_APP_STREAM_MESSAGE_BYTES) throw new Error('WEBRTC_STREAM_MESSAGE_TOO_LARGE')
+      const flags = typeof data === 'string' ? PACKET_TEXT : 0
+      const message = nextMessage
+      nextMessage = (nextMessage + 1) >>> 0
+      const count = Math.max(1, Math.ceil(bytes.byteLength / PACKET_PAYLOAD))
+      for (let index = 0; index < count; index++) {
+        const part = bytes.subarray(index * PACKET_PAYLOAD, Math.min(bytes.byteLength, (index + 1) * PACKET_PAYLOAD))
+        const packet = new Uint8Array(PACKET_HEADER + part.byteLength)
+        const view = new DataView(packet.buffer)
+        view.setUint8(0, flags); view.setUint32(1, message); view.setUint16(5, index); view.setUint16(7, count)
+        packet.set(part, PACKET_HEADER)
+        channel.send(packet.buffer)
       }
     },
     messages(readSignal?: AbortSignal): AsyncIterable<Uint8Array | string> {

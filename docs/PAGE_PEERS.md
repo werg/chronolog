@@ -78,7 +78,7 @@ A device's own presence frame goes through the relay only when it announces itse
 
 ## Wire formats
 
-**Lanes.** Each WebRTC link has three negotiated data channels. Id 0 `chronolog.reliable` carries in-band renegotiation only. Id 1 `chronolog.live` is unordered with no retransmits and carries signal frames (at most 16 KiB each). Id 2 `chronolog.data` is reliable and ordered and carries the fact protocol (frames up to 1 MiB). In a Worker, each lane is relayed to the page separately (`workerRtcLanes`).
+**Lanes.** Each WebRTC link has three negotiated data channels. Id 0 `chronolog.reliable` carries in-band renegotiation only. Id 1 `chronolog.live` is unordered with no retransmits and carries signal frames (at most 16 KiB each). Id 2 `chronolog.data` is reliable and ordered and carries the fact protocol (frames up to 1 MiB). In a Worker, each lane is relayed to the page separately (`workerRtcLanes`). An application's `app:*` streams carry messages of up to 1 MiB (`MAX_APP_STREAM_MESSAGE_BYTES`), text or bytes, each sent as packets of at most 16 KiB (`APP_STREAM_PACKET_BYTES`: a 9-byte header naming the message, the packet and the packet count), so they reach a peer whose SCTP max-message-size is 256 KiB or 64 KiB. The receiver puts a message together from its packets in any order; on an unordered or partially reliable stream a message that loses a packet is dropped, never delivered in part, and at most four unfinished messages are kept.
 
 **Signal frame** (`log-signal-frame.ts`). Canonical CBOR:
 

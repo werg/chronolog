@@ -30,6 +30,7 @@ import { userLookupDigest, userLookupKey, wasiProcUsers } from './wasi-proc-v3-u
 import { ExtDescriptors, packageCommand, SIGXCPU, WASI_PACKAGE_NAME_RE, WasiExt } from './wasi-ext.js'
 import { assertContinuationProgramAdmitted, continuationProgramMemory, executeWasiProcV3Quantum, type QuantumWorkingSet } from './wasi-proc-v3-quantum.js'
 import type { ProgramBuilds } from './program-builds.js'
+import { MAX_DERIVE_READ_ENTRIES, type DeriveReadEntry, type DeriveReadSet } from './derive-bridge.js'
 import { completeWasiImports, deferredDynamicLinkImports, DynamicLinker, isDynamicMain, type SideModule } from './wasm-dynamic-linking.js'
 import { CHRONOLOG_DEVICE, CHRONOLOG_DEVICE_UNAUTHORIZED, chronologDeviceRead, chronologDeviceWrite, PendingProcQueryError, sqlTopicQuery, type ChronologDeviceAnswer, type ChronologDeviceRequest } from './wasi-chronolog-device.js'
 import {
@@ -909,6 +910,52 @@ export async function validateWasiProcV3Reads(
     if (digestStr(canonicalJson(ans)) !== item.answer) return false
   }
   return true
+}
+
+/** A looked-up drive entry as a read set reports it (`DeriveReadEntry`): what is there, by content. */
+export function deriveReadEntry(e: VfsEntry | null): DeriveReadEntry | null {
+  if (e === null) return null
+  const contentRef = e.kind !== 'file' ? null : e.pageRoot ?? (typeof e.ref === 'string' ? e.ref : null)
+  return { kind: e.kind, contentRef, size: e.size ?? 0, ...(e.kind === 'symlink' && typeof e.target === 'string' ? { target: e.target } : {}) }
+}
+
+/**
+ * The read set `derive({ ..., reads: true })` reports for a WASI run (`DeriveReadSet`): each path of
+ * `reads.entries` looked up in the request's drive. The replica checked those entries against the
+ * same drive (`validateWasiProcV3Reads`, or by running), so this depends only on the answer and the
+ * request, never on how the replica came to know it. Null for a read set of another shape.
+ */
+export async function describeWasiProcV3Reads(
+  cas: ContentAddressedStore,
+  partition: CasPartition | 'any',
+  context: JsonValue,
+  reads: JsonValue,
+): Promise<DeriveReadSet | null> {
+  if (!isRecord(reads)) return null
+  const r = reads as unknown as Partial<WasiProcV3Reads>
+  if (!isRecord(r.entries) || typeof r.pure !== 'boolean') return null
+  const paths = Object.keys(r.entries).sort()
+  if (paths.length > MAX_DERIVE_READ_ENTRIES) return null
+  const treeRoot = wasiDriveRoot(context)
+  const describe = (): Record<string, DeriveReadEntry | null> => {
+    const out: Record<string, DeriveReadEntry | null> = {}
+    const onMissing = (h: string): never => { throw new MissingDependencyError(h, 'cas') }
+    for (const vfsPath of paths) {
+      out[vfsPath] = treeRoot === null
+        ? (vfsPath === '/' ? { kind: 'dir', contentRef: null, size: 0 } : null)
+        : deriveReadEntry(getCommittedVfsEntry(cas, treeRoot, vfsPath, partition, onMissing))
+    }
+    return out
+  }
+  const hydrated = new Set<string>()
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return { entries: describe(), pure: r.pure }
+    } catch (err) {
+      if (attempt < 256 && err instanceof MissingDependencyError && await loadWasiFault(cas, err, partition, hydrated)) continue
+      throw err
+    }
+  }
 }
 
 // --- Core execution engine -----------------------------------------------------------------------
