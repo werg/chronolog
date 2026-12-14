@@ -2,6 +2,7 @@ import { bytesToHex, perfCounters, sha256Sync, utf8 } from '@chronolog/canonical
 import type { DomainProgram } from '@chronolog/kernel'
 import { describe, expect, it } from 'vitest'
 import type { SettlementPolicy } from './log-anchors.js'
+import { verifierProgramsSettled } from './finality-runtime.js'
 import { buildLogGenesis, createLogIdentity, LogSession } from './log-session.js'
 import type { DomainOptions } from './log-session-types.js'
 
@@ -46,12 +47,17 @@ async function openLog(domains: readonly DomainOptions[]) {
   clock.t += AUTHORITY_POLICY.intervalMs + 1
   await session.publishAnchors()
   expect(session.finality('authority').finalThroughMs).not.toBeNull()
+  // The anchor-quorum program compiles in the background from the first binding on (the jet answers meanwhile)
+  await verifierProgramsSettled()
   return { clock, session }
 }
 
 describe('the finality budget', () => {
   it('1,000 writes and 20 statements: no call on write, one call per statement, at most one evaluation each', async () => {
-    const { clock, session } = await openLog([{ domain: 'notes', isDefaultDomain: true, topics: ['notes'] }])
+    const opened = await delta(() => openLog([{ domain: 'notes', isDefaultDomain: true, topics: ['notes'] }]))
+    const { clock, session } = opened.value
+    // The program compiled once, in the background, while the jet answered
+    expect(opened.counts['programs.loads']).toBe(1)
 
     const writes = await delta(async () => {
       for (let i = 0; i < 1_000; i++) {

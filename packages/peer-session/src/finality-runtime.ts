@@ -20,6 +20,9 @@
  * The runtime asks the kernel `JetRegistry` for the program's jet by program hash and
  * `finality-verifier-v1`. A registered, unquarantined jet answers; otherwise the pinned program runs
  * in the strict sandbox profile (`pinned-wasm.ts`: no floats, no imports, fuel and memory bounds).
+ * The program's bytes load and its module compiles (`WebAssembly.compile`, once per process) as
+ * soon as a domain binds it. Until it is ready a jet answers alone; without a jet the evaluation
+ * waits for it (`onProgramReady`), never a write or a read.
  * The registry's deterministic audit sampling runs the program beside the jet and quarantines a jet
  * whose answer differs (state bytes or decision), taking the program's answer.
  *
@@ -33,7 +36,7 @@
  */
 import { bytesToHex, perfCount, sha256Sync } from '@chronolog/canonical'
 import { getDefaultJetRegistry, JetRegistry, ZERO_USAGE, type ChronologJet, type ExecutionProfileId, type JetOutcome } from '@chronolog/kernel'
-import { callPinnedWasm, compilePinnedWasm, type PinnedWasm } from '@chronolog/materializer/pinned-wasm'
+import { cachedPinnedWasm, callPinnedWasm, compilePinnedWasmAsync, type PinnedWasm } from '@chronolog/materializer/pinned-wasm'
 import { decodeVerifierOutput, encodeVerifierCall, encodeVerifierOutput, type VerifierDecision, type VerifierHeldFact } from './finality-call.js'
 import { programRef } from './program-bodies.js'
 
@@ -208,8 +211,29 @@ export interface FinalityRuntimeOptions {
   readonly fuelBudget?: (inputBytes: number) => number
 }
 
-const LOADED = new Map<string, Uint8Array>()
-const LOADING = new Map<string, Promise<Uint8Array>>()
+const PINNED_OPTIONS = { memoryMaxBytes: VERIFIER_MEMORY_BYTES, exports: ['verify_finality'], forbidFloats: true } as const
+/** Per program ref: its bytes loading and its module compiling (once per process). */
+const PREPARING = new Map<string, Promise<PinnedWasm>>()
+
+function prepareProgram(program: VerifierProgram, bytes: Uint8Array | undefined): Promise<PinnedWasm> {
+  let pending = PREPARING.get(program.ref)
+  if (pending === undefined) {
+    pending = (async () => {
+      const b = bytes ?? await program.load()
+      if (programRef(b) !== program.ref) throw new Error(`FINALITY_PROGRAM_MISMATCH: ${program.name}`)
+      return compilePinnedWasmAsync(program.ref, b, PINNED_OPTIONS)
+    })()
+    PREPARING.set(program.ref, pending)
+    // A failed load may be retried by a later evaluation
+    pending.catch(() => PREPARING.delete(program.ref))
+  }
+  return pending
+}
+
+/** Resolves once every verifier program being loaded or compiled in this process is ready (or failed). */
+export async function verifierProgramsSettled(): Promise<void> {
+  await Promise.allSettled([...PREPARING.values()])
+}
 const MAX_REPORTS = 64
 
 const emptyRecord = (domain: string): DomainDecisionRecord => ({ domain, segments: [], decisions: new Map(), finalThroughMs: null, waitingOn: [] })
@@ -223,7 +247,8 @@ export class FinalityRuntime {
   readonly #jets: JetRegistry | null
   readonly #options: FinalityRuntimeOptions
   readonly #reports: FinalityVerifierReport[] = []
-  readonly #compiled = new Map<string, PinnedWasm>()
+  /** Domains waiting on a program's compile, notified once when it is ready. */
+  readonly #waiting = new Set<string>()
 
   constructor(options: FinalityRuntimeOptions = {}) {
     this.#options = options
@@ -341,6 +366,8 @@ export class FinalityRuntime {
         cut: null, accepted: new Set(), refused: new Set(), quietAboveMs: Number.NEGATIVE_INFINITY, waitingOn: [],
         pending: program === null ? [] : [...input.seed()], context: null, calls: 0, trial: null,
       }
+      // The compile starts as soon as a domain binds the program; a jet answers meanwhile
+      if (program !== null) void prepareProgram(program, this.#options.programBytes?.get(program.ref)).catch(() => undefined)
       next.push(inst)
     })
     e.instances = next
@@ -357,7 +384,8 @@ export class FinalityRuntime {
     let consumed = 0
     for (const step of steps) {
       const outcome = this.#call(domain, inst, { ...call, proposal, evidence: step.evidence, decide: step.decide })
-      if (outcome === 'blocked') break
+      // The program is not compiled yet: evaluate again once it is (`onProgramReady`)
+      if (outcome === 'blocked') { inst.context = null; break }
       if (step.evidence !== null) consumed++
       if (outcome === 'dropped') continue
       if (outcome.decision === null) { inst.state = outcome.state; continue }
@@ -397,7 +425,8 @@ export class FinalityRuntime {
     let result: { state: StateCell<unknown>; decision: VerifierDecision | null; instructions: number; undo: (() => void) | null }
     if (jet !== null) {
       perfCount('finality.jetHits')
-      const audit = this.#jets!.shouldAudit(sampleKey) && this.#bytesOf(domain, program) !== null
+      // An audit needs the compiled program: until it is ready the jet answers alone
+      const audit = this.#jets!.shouldAudit(sampleKey) && cachedPinnedWasm(program.ref, PINNED_OPTIONS) !== undefined
       const before = audit ? encodeInput(stateBytes(program, inst.state)) : null
       const obj = inst.state.obj ?? program.decodeState(inst.state.bytes!)
       const out = jet.invoke({ state: obj, evidence: call.evidence, decide: call.decide, context: call.contextObj, ceiling: call.ceiling, held: call.held, proposal: call.proposal }, undefined)
@@ -492,30 +521,23 @@ export class FinalityRuntime {
     }
   }
 
-  #bytesOf(domain: string, program: VerifierProgram): Uint8Array | null {
-    const bytes = this.#options.programBytes?.get(program.ref) ?? LOADED.get(program.ref)
-    if (bytes !== undefined) return bytes
-    if (!LOADING.has(program.ref)) {
-      const loading = program.load().then(b => {
-        if (programRef(b) !== program.ref) throw new Error(`FINALITY_PROGRAM_MISMATCH: ${program.name}`)
-        LOADED.set(program.ref, b)
-        return b
-      })
-      LOADING.set(program.ref, loading)
-      loading.catch(() => LOADING.delete(program.ref))
-    }
-    void LOADING.get(program.ref)!.then(() => this.#options.onProgramReady?.(domain), () => undefined)
-    return null
-  }
-
+  /**
+   * The compiled program, or null while it loads and compiles (started here, once per process:
+   * `WebAssembly.compile`, never a synchronous compile a browser's main thread refuses). When it is
+   * ready, `onProgramReady(domain)` asks for the domain to be decided again.
+   */
   #compiledFor(domain: string, program: VerifierProgram): PinnedWasm | null {
-    const cached = this.#compiled.get(program.ref)
-    if (cached !== undefined) return cached
-    const bytes = this.#bytesOf(domain, program)
-    if (bytes === null) return null
-    const compiled = compilePinnedWasm(program.ref, bytes, { memoryMaxBytes: VERIFIER_MEMORY_BYTES, exports: ['verify_finality'], forbidFloats: true })
-    this.#compiled.set(program.ref, compiled)
-    return compiled
+    const ready = cachedPinnedWasm(program.ref, PINNED_OPTIONS)
+    if (ready !== undefined) return ready
+    const waiting = `${domain}\u0000${program.ref}`
+    if (!this.#waiting.has(waiting)) {
+      this.#waiting.add(waiting)
+      void prepareProgram(program, this.#options.programBytes?.get(program.ref)).then(
+        () => { this.#waiting.delete(waiting); this.#options.onProgramReady?.(domain) },
+        () => { this.#waiting.delete(waiting) },
+      )
+    }
+    return null
   }
 
   #apply(inst: Instance, state: StateCell<unknown>, d: VerifierDecision): void {

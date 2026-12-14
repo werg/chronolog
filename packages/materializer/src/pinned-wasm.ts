@@ -95,24 +95,22 @@ export type PinnedWasmOutcome =
 const COMPILED = new Map<string, PinnedWasm>()
 const MAX_COMPILED = 64
 
-/**
- * Instrument and compile `bytes` (named `ref`, which the caller checked with `checkInlineProgram`
- * or got from a verified store), or throw `PinnedWasmRejectedError`. Cached per ref and options.
- */
-export function compilePinnedWasm(ref: string, bytes: Uint8Array, options: PinnedWasmOptions): PinnedWasm {
-  const key = `${ref}|${options.memoryMaxBytes}|${options.forbidFloats === true ? 'nofloat' : 'float'}|${[...options.exports].sort().join(',')}`
-  const cached = COMPILED.get(key)
-  if (cached !== undefined) return cached
-  let module: WebAssembly.Module
+const pinnedKey = (ref: string, options: PinnedWasmOptions): string =>
+  `${ref}|${options.memoryMaxBytes}|${options.forbidFloats === true ? 'nofloat' : 'float'}|${[...options.exports].sort().join(',')}`
+
+function instrumentPinned(ref: string, bytes: Uint8Array, options: PinnedWasmOptions): Uint8Array<ArrayBuffer> {
   try {
-    const instrumented = instrumentWasmModule(bytes, {
+    return instrumentWasmModule(bytes, {
       memoryMaxBytes: options.memoryMaxBytes,
       ...(options.forbidFloats === true ? { forbidFloats: true } : {}),
-    })
-    module = new WebAssembly.Module(instrumented.bytes)
+    }).bytes as Uint8Array<ArrayBuffer>
   } catch (err) {
     throw new PinnedWasmRejectedError(ref, err instanceof Error ? err.message : String(err))
   }
+}
+
+/** Check a compiled module against the profile, count the load and cache it. */
+function admitPinned(key: string, ref: string, module: WebAssembly.Module, options: PinnedWasmOptions): PinnedWasm {
   if (WebAssembly.Module.imports(module).length > 0) throw new PinnedWasmRejectedError(ref, 'a pinned program imports nothing')
   const exported = new Map(WebAssembly.Module.exports(module).map(e => [e.name, e.kind]))
   if (exported.get('memory') !== 'memory') throw new PinnedWasmRejectedError(ref, 'missing memory export')
@@ -125,6 +123,58 @@ export function compilePinnedWasm(ref: string, bytes: Uint8Array, options: Pinne
   if (COMPILED.size >= MAX_COMPILED) COMPILED.delete(COMPILED.keys().next().value!)
   COMPILED.set(key, program)
   return program
+}
+
+/**
+ * Instrument and compile `bytes` (named `ref`, which the caller checked with `checkInlineProgram`
+ * or got from a verified store), or throw `PinnedWasmRejectedError`. Cached per ref and options.
+ * Synchronous: a browser's main thread refuses large modules this way (use `compilePinnedWasmAsync`).
+ */
+export function compilePinnedWasm(ref: string, bytes: Uint8Array, options: PinnedWasmOptions): PinnedWasm {
+  const key = pinnedKey(ref, options)
+  const cached = COMPILED.get(key)
+  if (cached !== undefined) return cached
+  let module: WebAssembly.Module
+  try {
+    module = new WebAssembly.Module(instrumentPinned(ref, bytes, options))
+  } catch (err) {
+    throw err instanceof PinnedWasmRejectedError ? err : new PinnedWasmRejectedError(ref, err instanceof Error ? err.message : String(err))
+  }
+  return admitPinned(key, ref, module, options)
+}
+
+const COMPILING = new Map<string, Promise<PinnedWasm>>()
+
+/**
+ * `compilePinnedWasm` with `WebAssembly.compile`: usable on any thread. One compile per ref and
+ * options per process (concurrent callers share it); the result lands in the same cache.
+ */
+export function compilePinnedWasmAsync(ref: string, bytes: Uint8Array, options: PinnedWasmOptions): Promise<PinnedWasm> {
+  const key = pinnedKey(ref, options)
+  const cached = COMPILED.get(key)
+  if (cached !== undefined) return Promise.resolve(cached)
+  let pending = COMPILING.get(key)
+  if (pending === undefined) {
+    pending = (async () => {
+      const instrumented = instrumentPinned(ref, bytes, options)
+      let module: WebAssembly.Module
+      try {
+        module = await WebAssembly.compile(instrumented)
+      } catch (err) {
+        throw new PinnedWasmRejectedError(ref, err instanceof Error ? err.message : String(err))
+      }
+      return COMPILED.get(key) ?? admitPinned(key, ref, module, options)
+    })()
+    COMPILING.set(key, pending)
+    const done = () => { COMPILING.delete(key) }
+    pending.then(done, done)
+  }
+  return pending
+}
+
+/** The compiled program for `ref` and `options`, if a compile finished (no compile started). */
+export function cachedPinnedWasm(ref: string, options: PinnedWasmOptions): PinnedWasm | undefined {
+  return COMPILED.get(pinnedKey(ref, options))
 }
 
 /** Call `entry` of `program` on `input` in a fresh instance (see the ABI above). */

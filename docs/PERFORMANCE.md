@@ -909,6 +909,37 @@ so every attestation's freshness is re-derived, and `LogAuthorityView.grants()` 
 members × capabilities table on every authority change. The authority model removes both, and asserts
 equal per-write deltas at 1k and 10k (`docs/AUTHORITY_MODEL.md` §10).
 
+## Finality verifiers: calls and the authority-cut latency
+
+The finality runtime (docs/SOVEREIGN_DOMAINS.md §3) counts `finality.verifierCalls`,
+`finality.evaluations`, `finality.jetHits`, `finality.fuel`, `finality.violations` and
+`programs.loads`. `finality-budget.test.ts` asserts exact numbers on a real session:
+
+| Workload | verifier calls | evaluations | jet hits | program loads |
+|---|---|---|---|---|
+| 1,000 local writes | 0 | 0 | 0 | 0 |
+| 20 anchor statements | 20 | ≤ 20 | 20 | 0 |
+| 10 writes and statements in a domain bound to `'none'` | 0 | 0 | 0 | 0 |
+
+A write dated above every quiet bound costs no call, because no statement can list it yet. The
+anchor-quorum program compiles once per process in the background (`WebAssembly.compile`), from
+the first binding on. Meanwhile its jet answers. A session's open costs that one load, and later
+work costs none.
+
+**The authority-cut latency.** An application domain's cut never passes the authority domain's
+final cut (§7), and its signer sets and bindings are known only that far. A fact a committee
+domain's quorum lists in time is therefore accepted only once the authority domain is final past
+it. That takes the authority signers' first statement at least a slack after the fact. The added
+latency is the authority policy's `slackMs` plus at most one authority `intervalMs`.
+
+- **Measured.** In `log-finality.test.ts` ("finalizes with a committee quorum"), slack is 1,000 ms
+  and the owner signs every 100 ms. The quorum listed the fact as it was written, and it was
+  accepted 1,000 ms later. The test bounds the added time to [slack, slack + one interval] =
+  [1,000, 1,100] ms.
+- **Defaults.** With `DEFAULT_SETTLEMENT` on the authority domain (slack 600 s, interval 60 s), the
+  added latency is 10 to 11 minutes of wall time. It affects only `factStatus` and `whenFinal`:
+  writes and reads never wait for finality.
+
 ## Ordered SQLite insertion
 
 A public in-memory log held one schema migration and either 32 or 128 signed, materialized single-row inserts. A fresh observer loaded the same history before each measurement. The timed interval covered merging one previously signed insert through local materialization. A SQL query checked the final row count after the timer stopped. The benchmark alternates measurement order and excludes key generation, signing, bootstrap, query, and networking.

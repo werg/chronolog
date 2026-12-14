@@ -317,9 +317,18 @@ describe('finality with no service', () => {
     await settle(clock, 0, s1, s2)
     await gossip(a, s1, s2)
     expect(a.factStatus('notes', id)).toBe('provisional')
-    await settle(clock, SLACK + 10, a)
-    await gossip(a, s1, s2)
-    expect(a.factStatus('notes', id)).toBe('accepted')
+    // The added latency (docs/PERFORMANCE.md): the quorum listed the fact as it was written; the
+    // owner signs every 100 ms here (its interval). Acceptance comes with the authority domain's
+    // first statement a slack past the fact: slack plus at most one authority interval
+    const quorumAt = clock.t
+    while (a.factStatus('notes', id) !== 'accepted') {
+      expect(clock.t - quorumAt).toBeLessThan(10 * SLACK)
+      await settle(clock, 100, a)
+      await gossip(a, s1, s2)
+    }
+    const added = clock.t - quorumAt
+    expect(added).toBeGreaterThanOrEqual(SLACK)
+    expect(added).toBeLessThanOrEqual(SLACK + 100)
     // One closes its window: refusing would take two, so the cut waits for a second
     await settle(clock, SLACK + 10, s1)
     await gossip(a, s1)

@@ -3,9 +3,9 @@ import { resolve } from 'node:path'
 import { bytesToHex, perfCounters, sha256Sync, utf8 } from '@chronolog/canonical'
 import { JetRegistry } from '@chronolog/kernel'
 import { describe, expect, it } from 'vitest'
-import { ANCHOR_QUORUM_PROGRAM } from './finality-anchor-quorum.js'
+import { ANCHOR_QUORUM_PROGRAM, STANDARD_FINALITY_JETS } from './finality-anchor-quorum.js'
 import type { VerifierDecision } from './finality-call.js'
-import { FinalityRuntime, MAX_EVIDENCE_BYTES, verifierJet, type BindingSegmentInput, type VerifierJetCall, type VerifierProgram } from './finality-runtime.js'
+import { FinalityRuntime, MAX_EVIDENCE_BYTES, verifierJet, verifierProgramsSettled, type BindingSegmentInput, type VerifierJetCall, type VerifierProgram } from './finality-runtime.js'
 import type { AnchorEvidence } from './log-anchors.js'
 
 /**
@@ -215,19 +215,49 @@ describe('the finality guard drops a violating decision, reports it and keeps th
   })
 })
 
-describe('the sandbox: a program out of fuel decides nothing', () => {
-  const wasm = readFileSync(resolve(import.meta.dirname, '../wasm/finality-anchor-quorum.wasm'))
-  const a = bytesToHex(sha256Sync(utf8('signer a')))
-  const binding: BindingSegmentInput = {
-    from: Number.NEGATIVE_INFINITY, bindingRef: 'b0', program: ANCHOR_QUORUM_PROGRAM as unknown as VerifierProgram,
-    context: () => ({ quorum: 1, slackMs: 10, segments: [{ from: Number.NEGATIVE_INFINITY, signers: [a] }], signersKnownThrough: Number.POSITIVE_INFINITY, selfDetermined: false }),
-  }
-  const evidence: AnchorEvidence[] = [
-    { kind: 'statement', signer: a, seq: 0, atMs: 6, covers: [[id(1), 5]] },
-    { kind: 'statement', signer: a, seq: 1, atMs: 100, covers: [] },
-  ]
+/** The anchor-quorum program: one signer, quorum 1, slack 10; fact 1 at 5 listed in time, then closed at 100. */
+const wasm = readFileSync(resolve(import.meta.dirname, '../wasm/finality-anchor-quorum.wasm'))
+const a = bytesToHex(sha256Sync(utf8('signer a')))
+const binding: BindingSegmentInput = {
+  from: Number.NEGATIVE_INFINITY, bindingRef: 'b0', program: ANCHOR_QUORUM_PROGRAM as unknown as VerifierProgram,
+  context: () => ({ quorum: 1, slackMs: 10, segments: [{ from: Number.NEGATIVE_INFINITY, signers: [a] }], signersKnownThrough: Number.POSITIVE_INFINITY, selfDetermined: false }),
+}
+const evidence: AnchorEvidence[] = [
+  { kind: 'statement', signer: a, seq: 0, atMs: 6, covers: [[id(1), 5]] },
+  { kind: 'statement', signer: a, seq: 1, atMs: 100, covers: [] },
+]
+const input = (seed: () => readonly AnchorEvidence[] = () => evidence) => ({ held: [fact(1, 5)], bindings: [binding], ceiling: Number.POSITIVE_INFINITY, seed })
 
-  it('reports no decision and keeps the record when the budget runs out; the default budget decides', () => {
+describe('the compile: asynchronous, once per process, never in the way', () => {
+  it('a first evaluation before the compile resolves decides through the jet; without a jet it waits, then the program answers the same', async () => {
+    const loads = perfCounters()['programs.loads'] ?? 0
+    const ready: string[] = []
+    const viaJet = new FinalityRuntime({ jets: new JetRegistry(), standardJets: STANDARD_FINALITY_JETS, programBytes: new Map([[ANCHOR_QUORUM_PROGRAM.ref, wasm]]), onProgramReady: d => ready.push(d) })
+    viaJet.evaluate('d', input())
+    // Binding the program started its compile; the jet did not wait for it
+    expect((perfCounters()['programs.loads'] ?? 0) - loads).toBe(0)
+    expect(viaJet.record('d').finalThroughMs).toBe(90)
+    expect([...viaJet.record('d').decisions]).toEqual([[id(1), 'accepted']])
+    // No jet: the evaluation decides nothing yet and reports nothing (it is not the program's answer)
+    const sandboxOnly = new FinalityRuntime({ jets: null, programBytes: new Map([[ANCHOR_QUORUM_PROGRAM.ref, wasm]]), onProgramReady: d => ready.push(d) })
+    sandboxOnly.evaluate('e', input())
+    expect(sandboxOnly.record('e').finalThroughMs).toBeNull()
+    expect(sandboxOnly.reports()).toEqual([])
+    await verifierProgramsSettled()
+    expect((perfCounters()['programs.loads'] ?? 0) - loads).toBe(1)
+    // Only the domain that waited is asked again
+    expect(ready).toEqual(['e'])
+    sandboxOnly.evaluate('e', input(() => []))
+    expect(sandboxOnly.record('e').finalThroughMs).toBe(90)
+    expect([...sandboxOnly.record('e').decisions]).toEqual([[id(1), 'accepted']])
+    expect(sandboxOnly.verifierState('e', 0)!.root).toBe(viaJet.verifierState('d', 0)!.root)
+    expect((perfCounters()['programs.loads'] ?? 0) - loads).toBe(1)
+  })
+})
+
+describe('the sandbox: a program out of fuel decides nothing', () => {
+  it('reports no decision and keeps the record when the budget runs out; the default budget decides', async () => {
+    await verifierProgramsSettled()
     const loads = perfCounters()['programs.loads'] ?? 0
     for (const [budget, cut] of [[() => 10_000, null], [undefined, 90]] as const) {
       const runtime = new FinalityRuntime({ jets: null, programBytes: new Map([[ANCHOR_QUORUM_PROGRAM.ref, wasm]]), ...(budget ? { fuelBudget: budget } : {}) })
@@ -236,6 +266,6 @@ describe('the sandbox: a program out of fuel decides nothing', () => {
       expect(runtime.reports().map(r => [r.code, r.rule])).toEqual(cut === null ? [['FINALITY_VERIFIER_NO_DECISION', 'fuel'], ['FINALITY_VERIFIER_NO_DECISION', 'fuel']] : [])
     }
     // Compiled once per process, whatever the runtime
-    expect((perfCounters()['programs.loads'] ?? 0) - loads).toBe(1)
+    expect((perfCounters()['programs.loads'] ?? 0) - loads).toBe(0)
   })
 })
