@@ -57,7 +57,7 @@ describe('edge checks', () => {
     const handler = createLogServiceHandler(host, { prefix: '/log' })
     const seen: { method: string; url: string; cache: string | null }[] = []
     const api = connectLogService('https://svc.test/log', {
-      webSocket: false,
+      signals: false,
       pullByGet: true,
       fetch: async (url, init) => {
         const res = (await handler(new Request(url, init)))!
@@ -77,7 +77,7 @@ describe('edge checks', () => {
     const withNotice = (await handler(new Request(`https://svc.test/log/pullAfter?a=${a}&s=ring.3.0`)))!
     expect(withNotice.headers.get('cache-control')).toBe(`public, max-age=${PULL_CACHE_TAIL_SECONDS}`)
     // Without pullByGet, a pull is a POST
-    await connectLogService('https://svc.test/log', { webSocket: false, fetch: async (url, init) => { seen.push({ method: init.method ?? 'GET', url, cache: null }); return (await handler(new Request(url, init)))! } }).pullAfter(logId, 'app', '')
+    await connectLogService('https://svc.test/log', { signals: false, fetch: async (url, init) => { seen.push({ method: init.method ?? 'GET', url, cache: null }); return (await handler(new Request(url, init)))! } }).pullAfter(logId, 'app', '')
     expect(seen.at(-1)!.method).toBe('POST')
     // A signed pull never goes by GET
     const signed = encodeURIComponent(encodeLogWire([logId, 'app', '', { reader: { body: {} } }]))
@@ -131,7 +131,7 @@ describe('edge checks', () => {
     const api = connectLogService('https://svc.test/log', {
       pullByGet: true,
       fetch: fetchThroughCache,
-      webSocket: FakeSocket as unknown as new (url: string) => WebSocket,
+      signals: FakeSocket as unknown as new (url: string) => WebSocket,
     })
     const stop = new AbortController()
     const watching = api.watchSignals!({} as never, () => {}, stop.signal)

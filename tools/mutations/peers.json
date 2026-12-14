@@ -74,7 +74,7 @@
   {
     "id": "peers-no-reannounce-after-drop",
     "source": "packages/peer-session/src/log-application.ts",
-    "find": "              if (!this.#pushed && (reached || failures > 0)) this.#signalEngine?.presence.announce()",
+    "find": "          if (!this.#pushed && reached) this.#signalEngine?.presence.announce()",
     "replace": "",
     "suite": "packages/peer-session/src/log-signals.test.ts",
     "test": "announces its presence again through the relay when the stream comes back after a drop, and not while it stays up"
@@ -118,14 +118,6 @@
     "replace": "    const due = null as number | null",
     "suite": "packages/peer-session/src/log-signals.test.ts",
     "test": "a signer closes a window once it passes, though nothing is written after it"
-  },
-  {
-    "id": "peers-slow-reads-during-rendezvous",
-    "source": "packages/peer-session/src/log-application.ts",
-    "find": "    if (Date.now() < this.#relayActiveUntil) return SIGNAL_READ_ACTIVE_MS\n",
-    "replace": "",
-    "suite": "packages/peer-session/src/log-signals.test.ts",
-    "test": "reads the relay every second for a while after it relays a frame, when no pushed stream opens"
   },
   {
     "id": "peers-presence-links-uncoalesced",
@@ -368,11 +360,27 @@
     "test": "a page holding a Worker's connections lists each session of a device, and a link can be asked for one session"
   },
   {
-    "id": "peers-relay-always-by-request",
-    "source": "packages/peer-session/src/log-service.ts",
-    "find": "    if (stream === null) return relayByRequest(args)\n",
-    "replace": "    if (stream === null || stream !== null) return relayByRequest(args)\n",
+    "id": "peers-signal-stream-backoff-uncapped",
+    "source": "packages/peer-session/src/log-application.ts",
+    "find": "    return Math.min(SIGNAL_STREAM_RETRY_MAX_MS, SIGNAL_STREAM_RETRY_MS * 2 ** Math.min(failures, 16)) * (1 + random() / 4)",
+    "replace": "    return SIGNAL_STREAM_RETRY_MS * 2 ** Math.min(failures, 16) * (1 + random() / 4)",
     "suite": "packages/peer-session/src/log-service.test.ts",
-    "test": "relays frames over an open signal stream with no request, waits for one opening, and goes by request otherwise"
+    "test": "opens another signal stream soon after each failure, waiting at most 4 s (a quarter more at random), and never reads by request"
+  },
+  {
+    "id": "peers-signal-request-fallback",
+    "source": "packages/peer-session/src/log-service.ts",
+    "find": "    if (stream === null) throw new Error('SIGNAL_STREAM_UNAVAILABLE: no signal stream is open to send the frame on')",
+    "replace": "    if (stream === null) return call('relaySignalFrame' as LogServiceMethod, args) as Promise<RelayReceipt>",
+    "suite": "packages/peer-session/src/log-service.test.ts",
+    "test": "sends frames only on an answered signal stream: it waits for one opening, takes the refusal, and never sends one by request"
+  },
+  {
+    "id": "peers-visitor-publishes-presence",
+    "source": "packages/peer-session/src/log-signals.ts",
+    "find": "    // A visitor's presence would only be refused: it publishes none (the refresh tries again once it may)\n    if (!this.canSend) throw new LogSignalFrameError('SIGNAL_UNAUTHORIZED')\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-signals.test.ts",
+    "test": "a visitor on a page it only reads hears signals and sends none: no frame, no refusal"
   }
 ]

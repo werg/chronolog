@@ -109,7 +109,7 @@ function serviceOver(transport: 'direct' | 'http', now: () => number): { readonl
   const host = openLogServiceHost({ identity: createLogIdentity(), store: new MemoryBytesStore(), now })
   if (transport === 'direct') return { api: host.service, service: host.service }
   const handler = createLogServiceHandler(host, { prefix: '/log' })
-  const api = connectLogService('https://guests.test/log', { webSocket: false, fetch: async (url, init) => (await handler(new Request(url, init)))! })
+  const api = connectLogService('https://guests.test/log', { signals: false, fetch: async (url, init) => (await handler(new Request(url, init)))! })
   return { api, service: host.service }
 }
 

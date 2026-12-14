@@ -28,6 +28,12 @@ export interface Gate {
   relay?: (signals: readonly RelayedSignal[]) => readonly RelayedSignal[]
   /** Fail this device's relay sends (it dropped off the network). */
   muted?: boolean
+  /**
+   * The device's signal stream is down: open streams end, new ones fail, and frames have nowhere
+   * to go (`streams` counts the streams it opened).
+   */
+  socketDown?: boolean
+  streams?: number
   /** Hold each relay send this long before the service takes it (a slow connection). */
   relayDelayMs?: number
   /** This device's relay sends: frames, their bytes, and the most in flight at once. */
@@ -49,22 +55,26 @@ function gatedHost(service: LogService, watchers: ReturnType<typeof pushHub>, ga
       gate.refused += 1
       return Promise.reject(new Error('PULL_PAUSED'))
     }
-    if (m === 'relaySignalFrame') {
-      if (gate.muted === true) return Promise.reject(new Error('OFFLINE'))
-      const r = gate.relayed
-      r.frames += 1
-      r.bytes += (args[1] as Uint8Array).byteLength
-      r.inFlight += 1
-      r.maxInFlight = Math.max(r.maxInFlight, r.inFlight)
-      const delay = gate.relayDelayMs ?? 0
-      return (delay > 0 ? new Promise(resolve => setTimeout(resolve, delay)) : Promise.resolve())
-        .then(() => (service[m] as (...a: unknown[]) => unknown)(...args))
-        .finally(() => { r.inFlight -= 1 })
-    }
     return (service[m] as (...a: unknown[]) => unknown)(...args)
   }]))
+  // Frames go on the device's signal stream
+  methods.relaySignalFrame = (logId: string, frame: Uint8Array, to: string | null = null) => {
+    if (gate.muted === true) return Promise.reject(new Error('OFFLINE'))
+    if (gate.socketDown === true) return Promise.reject(new Error('SIGNAL_STREAM_UNAVAILABLE'))
+    const r = gate.relayed
+    r.frames += 1
+    r.bytes += frame.byteLength
+    r.inFlight += 1
+    r.maxInFlight = Math.max(r.maxInFlight, r.inFlight)
+    const delay = gate.relayDelayMs ?? 0
+    return (delay > 0 ? new Promise(resolve => setTimeout(resolve, delay)) : Promise.resolve())
+      .then(() => service.relaySignalFrame(logId, frame, to))
+      .finally(() => { r.inFlight -= 1 })
+  }
   const relayed = (signals: readonly RelayedSignal[]) => gate.relay === undefined ? signals : gate.relay(signals)
   methods.watchSignals = async (request: Parameters<LogService['authorizeSignalWatch']>[0], onSignals: (b: { ring: string; cursor: number; signals: readonly RelayedSignal[] }) => void, signal: AbortSignal) => {
+    gate.streams = (gate.streams ?? 0) + 1
+    if (gate.socketDown === true) throw new Error('SIGNAL_WATCH_UNAVAILABLE')
     const first = await service.authorizeSignalWatch(request)
     onSignals({ ...first, signals: relayed(first.signals) })
     let cursor = first.cursor
@@ -77,7 +87,12 @@ function gatedHost(service: LogService, watchers: ReturnType<typeof pushHub>, ga
       },
     }
     watchers.add(w)
-    await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }))
+    // Open until the session stops it or the device's stream goes down
+    await new Promise<void>(resolve => {
+      const done = () => { clearInterval(down); resolve() }
+      const down = setInterval(() => { if (gate.socketDown === true) done() }, 20)
+      signal.addEventListener('abort', done, { once: true })
+    })
     watchers.delete(w)
   }
   return methods as unknown as LogServiceApi

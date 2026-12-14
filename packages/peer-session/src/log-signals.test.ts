@@ -4,6 +4,7 @@ import { MemoryBytesStore } from '@chronolog/records'
 import { LogApplicationSession } from './log-application.js'
 import { closePagesAfterEach, expectedLinks, meshPage } from './log-peer-mesh-fixture.js'
 import { LOG_SERVICE_METHODS, LogService, createLog, createLogIdentity, type LogServiceApi, type RelayedSignal } from './log-session.js'
+import { verifyLogSignalFrame } from './log-signal-frame.js'
 
 /** Signed signals and presence (`log-signals.ts`) over peer links and the service relay. */
 closePagesAfterEach()
@@ -305,28 +306,78 @@ describe('signals on the mesh and the relay', () => {
     } finally { await app.close() }
   }, 30_000)
 
-  it('reads the relay every second for a while after it relays a frame, when no pushed stream opens', async () => {
+  it('keeps exchanging presence over its links while every signal stream is down, and opens them again', async () => {
+    const page = await meshPage(2)
+    await expect.poll(() => page.network.links(), { timeout: 30_000, interval: 100 }).toEqual(['0|1'])
+    const [a, b] = page.apps as [LogApplicationSession, LogApplicationSession]
+    a.presence.start()
+    b.presence.start()
+    await until(() => b.presence.get(a.publicKeyHex)?.online === true, 15_000)
+    // The host goes away for signals: streams end, new ones fail, frames have nowhere to go
+    for (const gate of page.gates) gate.socketDown = true
+    const relayedBefore = page.gates.map(gate => gate.relayed.frames)
+    const streamsBefore = page.gates.map(gate => gate.streams ?? 0)
+    await a.presence.set({ name: 'ada' })
+    await until(() => JSON.stringify(b.presence.get(a.publicKeyHex)?.state) === '{"name":"ada"}', 10_000)
+    expect(b.presence.get(a.publicKeyHex)?.state).toEqual({ name: 'ada' })
+    expect(page.gates.map(gate => gate.relayed.frames)).toEqual(relayedBefore)
+    // Each session keeps trying its stream, soon (within the 4 s cap)
+    await until(() => page.gates.every((gate, i) => (gate.streams ?? 0) >= streamsBefore[i]! + 2), 10_000)
+    expect(page.gates.every((gate, i) => (gate.streams ?? 0) >= streamsBefore[i]! + 2)).toBe(true)
+    for (const gate of page.gates) gate.socketDown = false
+    await b.presence.set({ name: 'bea' })
+    await until(() => JSON.stringify(a.presence.get(b.publicKeyHex)?.state) === '{"name":"bea"}', 10_000)
+    expect(a.presence.get(b.publicKeyHex)?.state).toEqual({ name: 'bea' })
+  }, 120_000)
+
+  it('a visitor on a page it only reads hears signals and sends none: no frame, no refusal', async () => {
     const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
-    let reads = 0
-    // No watchSignals: the session reads by plain request
+    const sent = new Map<string, number>()
+    const refused = new Map<string, number>()
     const host = {
       ...Object.fromEntries(LOG_SERVICE_METHODS.map(m => [m, (...args: unknown[]) => (service[m] as (...a: unknown[]) => unknown)(...args)])),
-      readSignals: (...args: unknown[]) => { reads += 1; return (service.readSignals as (...a: unknown[]) => unknown)(...args) },
+      relaySignalFrame: async (logId: string, frame: Uint8Array, to: string | null = null) => {
+        const author = verifyLogSignalFrame(frame, logId).author
+        sent.set(author, (sent.get(author) ?? 0) + 1)
+        try { return await service.relaySignalFrame(logId, frame, to) } catch (err) { refused.set(author, (refused.get(author) ?? 0) + 1); throw err }
+      },
+      watchSignals: service.watchSignals.bind(service),
     } as unknown as LogServiceApi
-    const owner = createLogIdentity()
-    const genesis = await createLog(host, { creator: owner })
-    const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+    const owner = createLogIdentity(), visitor = createLogIdentity()
+    // A page anyone may read and only members write: no guest writes
+    const genesis = await createLog(host, { creator: owner, domains: [{ domain: 'feed', label: 'public', isDefaultDomain: true, topics: ['feed'] }] })
+    const open = (identity: typeof owner) => LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0, presence: { ttlMs: 1_500 }, peers: { createPeerConnection: () => { throw new Error('no WebRTC in this test') } } })
+    const member = await open(owner)
+    const guest = await open(visitor)
     try {
-      app.signals.join('chat')
-      await until(() => reads >= 1, 5_000)
-      // Alone and idle: the next read is 10 s off
-      await new Promise(resolve => setTimeout(resolve, 1_500))
-      const idle = reads
-      await app.signals.send('chat', 'hello')
-      await new Promise(resolve => setTimeout(resolve, 3_500))
-      expect(reads - idle).toBeGreaterThanOrEqual(2)
-    } finally { await app.close() }
-  }, 30_000)
+      await member.sync()
+      await guest.sync()
+      expect(guest.signals.canSend).toBe(false)
+      // The visitor's page does what a member's does: presence, a topic, the mesh
+      guest.presence.start()
+      guest.signals.join('feed')
+      const heard: unknown[] = []
+      const stop = new AbortController()
+      void (async () => { for await (const s of guest.signals.subscribe({ topics: ['feed'], signal: stop.signal })) heard.push(s.payload) })()
+      member.presence.start()
+      member.signals.join('feed')
+      await until(() => guest.presence.get(owner.publicKeyHex)?.online === true, 10_000)
+      await member.signals.send('feed', 'news')
+      await until(() => heard.length > 0, 5_000)
+      expect(heard).toEqual(['news'])
+      // Refreshes come and go (every 500 ms): the visitor still sends nothing
+      await new Promise(resolve => setTimeout(resolve, 2_000))
+      await expect(guest.signals.send('feed', 'hi')).rejects.toThrow('SIGNAL_UNAUTHORIZED')
+      expect(sent.get(visitor.publicKeyHex) ?? 0).toBe(0)
+      expect(refused.get(visitor.publicKeyHex) ?? 0).toBe(0)
+      expect([...refused.values()].reduce((x, y) => x + y, 0)).toBe(0)
+      expect(sent.get(owner.publicKeyHex) ?? 0).toBeGreaterThan(0)
+      stop.abort()
+    } finally {
+      await guest.close()
+      await member.close()
+    }
+  }, 60_000)
 
   it('presence: a member republishes a burst of opening links as one frame, and no member forwards a frame to a neighbour linked to its author', async () => {
     const page = await meshPage(5, { presenceTtlMs: 60_000 })

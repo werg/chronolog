@@ -437,6 +437,12 @@ export interface LogSignalsApi {
   readonly delivery: 'peers' | 'relay'
   /** This session's id among the device's sessions (each tab or process has its own): signed into its frames. */
   readonly session: string
+  /**
+   * Whether this device may send (a reader, or a guest where anyone may write). A visitor on a page
+   * it only reads hears signals and sends none: `send` fails with `SIGNAL_UNAUTHORIZED` at once,
+   * and its presence and mesh stay silent.
+   */
+  readonly canSend: boolean
   /** Sign and send; resolves once handed to links and the relay (no receipt). */
   send(topic: string, payload: unknown, options?: LogSignalSendOptions): Promise<{ readonly seq: number }>
   /** Signals of `topics` (every application topic when omitted) until `signal` aborts; joins their groups meanwhile. */
@@ -503,20 +509,13 @@ export type { LogPeerInfo, LogPeerLinkConnection, LogPeersIce, LogPeersOptions }
 export { wantedNeighbours, DEFAULT_MAX_NEIGHBOURS } from './log-peer-mesh.js'
 
 /**
- * While the pushed stream will not open, the session reads the relay by plain request (no call held
- * open): every 10 s while it listens with no peer link (signals and rendezvous reach it only through
- * the relay), every 30 s otherwise, at least a minute in a hidden tab; every second for a while
- * after it relays a frame or a read brings signals.
+ * The signal stream is a session's only channel to the relay. When it drops, or will not open, the
+ * session opens another after `SIGNAL_STREAM_RETRY_MS`, doubling with each failure in a row up to
+ * `SIGNAL_STREAM_RETRY_MAX_MS` (a quarter more at random, so members part from a shared outage at
+ * different times). Its links carry signals among members meanwhile.
  */
-const SIGNAL_READ_RELAY_MS = 10_000
-const SIGNAL_READ_MS = 30_000
-const SIGNAL_READ_HIDDEN_MS = 60_000
-/**
- * For this long after the session relays a frame or a read brings signals (a rendezvous takes
- * several round trips through the relay), it reads every `SIGNAL_READ_ACTIVE_MS`.
- */
-const SIGNAL_READ_ACTIVE_WINDOW_MS = 30_000
-const SIGNAL_READ_ACTIVE_MS = 1_000
+export const SIGNAL_STREAM_RETRY_MS = 250
+export const SIGNAL_STREAM_RETRY_MAX_MS = 4_000
 /**
  * A member with links (signing no anchor statements) that hears the log's change notice waits this
  * long, then syncs only if no link brought facts or anchor statements around the notice (a writer
@@ -3295,14 +3294,10 @@ export class LogApplicationSession {
       isReader: device => app.isReader(device),
       seal: (topic, text) => app.#sealSignal(topic, text),
       open: (topic, body) => app.#openSignal(topic, body),
-      // One relay send at a time: a burst (rendezvous, presence) never takes the connections a
-      // sync needs (a browser opens about six per host over HTTP/1.1)
+      // One relay send at a time, in order, on the signal stream
       relay: (_topic, frame, to) => {
-        app.#relayActiveUntil = Date.now() + SIGNAL_READ_ACTIVE_WINDOW_MS
         const sent = app.#relayChain.then(() => app.session.relaySignalFrame(frame, to))
         app.#relayChain = sent.then(() => undefined, () => undefined)
-        // Reading by plain request: read soon for the answer rather than at the idle pace
-        void sent.then(() => app.#signalReadWait?.abort(), () => undefined)
         return sent.then(() => undefined)
       },
       wakeRelay: () => app.#startSignalLoop(),
@@ -3311,10 +3306,6 @@ export class LogApplicationSession {
   }
 
   #relayChain: Promise<void> = Promise.resolve()
-  /** Until when plain relay reads run fast (a rendezvous or a conversation under way). */
-  #relayActiveUntil = 0
-  /** The wait between two plain relay reads, while one is pending. */
-  #signalReadWait: AbortController | null = null
 
   /** Who may send signals here: a reader, or anyone on a log whose signal domain is public and open to guest writes (as the relay admits). */
   #mayUseSignals(author: string): boolean {
@@ -3355,9 +3346,9 @@ export class LogApplicationSession {
     }
   }
 
-  /** Whether the relay loop has something to deliver to: signals, presence or change notices. */
+  /** Whether the relay loop has something to deliver to (signals, presence or change notices) over a connection that carries signals. */
   #relayWanted(): boolean {
-    return (this.#signalEngine?.listening ?? false) || (this.session.canWatchSignals && this.#changeWatch)
+    return this.session.canWatchSignals && ((this.#signalEngine?.listening ?? false) || this.#changeWatch)
   }
 
   /**
@@ -3406,20 +3397,16 @@ export class LogApplicationSession {
     ;(check as { unref?: () => void }).unref?.()
   }
 
-  /** The next plain read of the relay while no pushed stream is open (`SIGNAL_READ_*`). */
-  #signalReadDelay(): number {
-    if (Date.now() < this.#relayActiveUntil) return SIGNAL_READ_ACTIVE_MS
-    const alone = (this.#signalEngine?.listening ?? false) && (this.#mesh?.list().length ?? 0) === 0
-    const base = alone ? SIGNAL_READ_RELAY_MS : SIGNAL_READ_MS
-    return this.#visibilityDocument?.visibilityState === 'hidden' ? Math.max(base, SIGNAL_READ_HIDDEN_MS) : base
+  /** The wait before the next signal stream after `failures` failed or dropped ones in a row (`SIGNAL_STREAM_RETRY_*`). */
+  static signalStreamRetryMs(failures: number, random = Math.random): number {
+    return Math.min(SIGNAL_STREAM_RETRY_MAX_MS, SIGNAL_STREAM_RETRY_MS * 2 ** Math.min(failures, 16)) * (1 + random() / 4)
   }
 
   /** A grant can wake a denied listener early. Keep a timer: the host can lift a suspension without an authority fact. */
-  async #waitForSignalRetry(delayMs: number, deniedAt?: number, read = false): Promise<void> {
+  async #waitForSignalRetry(delayMs: number, deniedAt?: number): Promise<void> {
     if (this.#closed || !this.#relayWanted()) return
     const stop = new AbortController()
     this.#signalWatchStop = stop
-    if (read) this.#signalReadWait = stop
     await new Promise<void>(resolve => {
       const done = () => {
         clearTimeout(timer)
@@ -3435,19 +3422,16 @@ export class LogApplicationSession {
       if (unsubscribe !== null) check() // Authority may have advanced during the failed request.
     })
     this.#signalWatchStop = null
-    if (this.#signalReadWait === stop) this.#signalReadWait = null
   }
 
   async #runSignalLoop(): Promise<void> {
     let ring: string | null = null
     let after = 0
-    const watch = this.session.canWatchSignals
-    // A stream that would not open (offline, a proxy refusing upgrades) is retried after a while;
-    // the loop reads by plain request meanwhile, so neither signals nor change notices stop
-    let pollUntil = 0
+    // Streams that failed or dropped in a row (the next one waits `signalStreamRetryMs`), and
+    // refusals in a row (a listener the relay refused waits longer, or for an authority change)
     let streamFailures = 0
-    let failures = 0
-    /** Whether the relay answered this loop yet (a stream opened or a read returned). */
+    let refusals = 0
+    /** Whether a stream of this loop opened yet. */
     let reached = false
     let delivering: Promise<void> = Promise.resolve()
     const deliver = (signals: readonly RelayedSignal[]) => {
@@ -3470,56 +3454,35 @@ export class LogApplicationSession {
       }
       const authorityCount = this.session.authority?.size ?? 0
       const requestedAt = Date.now()
+      // Pushed by the service until the stream ends; then another, from the cursor
+      const stop = new AbortController()
+      this.#signalWatchStop = stop
+      let refused = false
       try {
-        if (watch && Date.now() >= pollUntil) {
-          // Pushed by the service until the stream ends; then reconnect from the cursor
-          const stop = new AbortController()
-          this.#signalWatchStop = stop
-          try {
-            await this.session.watchSignals({ ring, after }, batch => {
-              ring = batch.ring
-              after = batch.cursor
-              // The first batch answers the stream's signed request: it is open. Back after a drop,
-              // this device announces itself again (the others may have let its presence lapse)
-              if (!this.#pushed && (reached || failures > 0)) this.#signalEngine?.presence.announce()
-              reached = true
-              failures = 0
-              streamFailures = 0
-              this.#setPushed(true)
-              deliver(batch.signals)
-            }, stop.signal)
-            // A socket that closed before the first batch never confirmed access. Try the read path.
-            if (!stop.signal.aborted && !this.#pushed) throw new Error('SIGNAL_WATCH_UNAVAILABLE')
-          } finally {
-            this.#signalWatchStop = null
-            this.#setPushed(false)
-          }
-          await this.#waitForSignalRetry(1_000)
-          continue
-        }
-        const res = await this.session.readSignals({ ring, after })
-        if (res.signals.some(s => s.topic !== LOG_CHANGED_SIGNAL)) this.#relayActiveUntil = Date.now() + SIGNAL_READ_ACTIVE_WINDOW_MS
-        if (failures > 0) this.#signalEngine?.presence.announce()
-        reached = true
-        failures = 0
-        ring = res.ring
-        after = res.cursor
-        deliver(res.signals)
-        await this.#waitForSignalRetry(this.#signalReadDelay(), undefined, true)
+        await this.session.watchSignals({ ring, after }, batch => {
+          ring = batch.ring
+          after = batch.cursor
+          // The first batch answers the stream's signed request: it is open. Back after a drop,
+          // this device announces itself again (the others may have let its presence lapse)
+          if (!this.#pushed && reached) this.#signalEngine?.presence.announce()
+          reached = true
+          streamFailures = 0
+          refusals = 0
+          this.#setPushed(true)
+          deliver(batch.signals)
+        }, stop.signal)
       } catch (err) {
-        this.#signalWatchStop = null
-        if (this.#closed) break
         this.#noteRetryAfter(err, requestedAt)
-        const message = (err as Error | null)?.message
-        if (message === 'SIGNAL_WATCH_UNAVAILABLE') {
-          // No pushed stream now: read now and then, and try the stream again later.
-          pollUntil = Date.now() + Math.min(5 * 60_000, 5_000 * 2 ** Math.min(streamFailures++, 6))
-        } else {
-          const denied = message === 'SIGNAL_UNAUTHORIZED'
-          const delay = Math.min(60_000, (denied ? 10_000 : 2_000) * 2 ** Math.min(failures++, 5))
-          await this.#waitForSignalRetry(delay, denied ? authorityCount : undefined)
-        }
+        refused = (err as Error | null)?.message === 'SIGNAL_UNAUTHORIZED'
+      } finally {
+        this.#signalWatchStop = null
+        this.#setPushed(false)
       }
+      if (this.#closed) break
+      // Refused: later, or when the authority changes. Ended, dropped or never opened (offline, a
+      // proxy refusing upgrades): soon again, never a slower path
+      if (refused) await this.#waitForSignalRetry(Math.min(60_000, 10_000 * 2 ** Math.min(refusals++, 5)), authorityCount)
+      else await this.#waitForSignalRetry(LogApplicationSession.signalStreamRetryMs(streamFailures++))
     }
     await delivering
     this.#signalLoopRunning = false
@@ -3543,6 +3506,7 @@ export class LogApplicationSession {
       available: true,
       get delivery() { return app.#mesh === null ? 'relay' : 'peers' },
       get session() { return app.#signalsEngine.session },
+      get canSend() { return app.#signalsEngine.canSend },
       send: (topic, payload, options = {}) => app.#signalsEngine.send(topic, payload, options),
       subscribe: (options = {}) => app.#signalsEngine.subscribe(options),
       join: topic => {

@@ -398,16 +398,12 @@ export class LogService {
     const logs = [...this.#appended]
     this.#appended.clear()
     for (const logId of logs) this.#scheduleAnchor(logId, 0)
-    if (this.signalListener === null) return
+    if (this.signalListener === null && this.#watchers.size === 0) return
     for (const logId of logs) {
       const ring = this.#ring(logId)
       const log = this.#logs.get(logId)
       const payload = log === undefined ? null : { mark: bytesToHex(globalThis.crypto.getRandomValues(new Uint8Array(12))) }
-      try {
-        this.signalListener(logId, { seq: ring.seq, from: this.identity.publicKeyHex, to: null, topic: LOG_CHANGED_SIGNAL, payload, sentAtMs: this.#now() })
-      } catch {
-        // A host's push failure is its own
-      }
+      this.#emitSignal(logId, { seq: ring.seq, from: this.identity.publicKeyHex, to: null, topic: LOG_CHANGED_SIGNAL, payload, sentAtMs: this.#now() })
     }
   }
 
@@ -2829,12 +2825,53 @@ export class LogService {
     ring.seq += 1
     ring.items.push({ seq: ring.seq, from: author, to, topic, payload: { f: frame }, sentAtMs: this.#now() })
     if (ring.items.length > SIGNAL_RING_SIZE) ring.items.shift()
+    this.#emitSignal(logId, ring.items[ring.items.length - 1]!)
+    return { ring: ring.id, seq: ring.seq }
+  }
+
+  /** In-process signal streams (`watchSignals`): each hears what is relayed after its request for it. */
+  readonly #watchers = new Set<{ readonly logId: string; readonly signerHex: string; readonly push: (signal: RelayedSignal) => void }>()
+
+  #emitSignal(logId: string, signal: RelayedSignal): void {
     try {
-      this.signalListener?.(logId, ring.items[ring.items.length - 1]!)
+      this.signalListener?.(logId, signal)
     } catch {
       // A host's push failure is its own
     }
-    return { ring: ring.id, seq: ring.seq }
+    for (const w of this.#watchers) if (w.logId === logId && signal.from !== w.signerHex && (signal.to === null || signal.to === w.signerHex)) w.push(signal)
+  }
+
+  /**
+   * A signal stream in process (a host across a network serves one over a socket instead): checks
+   * the signed `signal_poll` request, answers the signals not yet heard, then pushes each signal
+   * relayed for the listener until `signal` aborts. A refusal rejects.
+   */
+  async watchSignals(
+    request: SignedHostRequest<{ readonly ring?: string | null; readonly after?: number }>,
+    onSignals: (batch: { readonly ring: string; readonly cursor: number; readonly signals: readonly RelayedSignal[] }) => void,
+    signal: AbortSignal,
+  ): Promise<void> {
+    if (signal.aborted) return
+    const first = await this.authorizeSignalWatch(request)
+    if (signal.aborted) return
+    let cursor = first.cursor
+    const watcher = {
+      logId: request.logId, signerHex: first.signerHex,
+      push: (item: RelayedSignal) => {
+        cursor = Math.max(cursor, item.seq)
+        const batch = { ring: first.ring, cursor, signals: [item] }
+        // Delivered after the relay call returns, as a socket would
+        queueMicrotask(() => { if (!signal.aborted) onSignals(batch) })
+      },
+    }
+    this.#watchers.add(watcher)
+    try {
+      onSignals({ ring: first.ring, cursor: first.cursor, signals: first.signals })
+      // The listener may stop on its first batch
+      if (!signal.aborted) await new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true }))
+    } finally {
+      this.#watchers.delete(watcher)
+    }
   }
 
   /**
@@ -2857,20 +2894,6 @@ export class LogService {
     return this.#run(async () => this.#canUseSignals(await this.#getLog(logId), principalHex, 'signal_poll'))
   }
 
-  /**
-   * Signals after `after` in ring `ring` (a different or absent ring: everything held), addressed
-   * to everyone or to the caller, not sent by it, answered at once. A session reads this way only
-   * while it cannot keep the pushed stream (`watchSignals`) open: slowly, never holding a call.
-   */
-  async readSignals(
-    request: SignedHostRequest<{ readonly ring?: string | null; readonly after?: number }>,
-  ): Promise<{ readonly ring: string; readonly cursor: number; readonly signals: readonly RelayedSignal[] }> {
-    const { signerHex, ring } = await this.#run(() => this.#checkSignalRequest(request, 'signal_poll'))
-    const body = (request.body ?? {}) as { ring?: unknown; after?: unknown }
-    const after = body.ring === ring.id && typeof body.after === 'number' && Number.isSafeInteger(body.after) ? body.after : 0
-    const got = ring.items.filter(i => i.seq > after && i.from !== signerHex && (i.to === null || i.to === signerHex))
-    return { ring: ring.id, cursor: Math.max(after, ring.seq), signals: got.map(({ seq, from, to, topic, payload, sentAtMs }) => ({ seq, from, to, topic, payload, sentAtMs })) }
-  }
 }
 
 /** Relay admission and signal sealing use the same domain, even on a mixed public/private log. */
@@ -2891,13 +2914,13 @@ export const SIGNAL_RING_SIZE = 512
 export const SIGNAL_TTL_MS = 120_000
 
 /**
- * The service methods a remote caller may use: each takes only public data and the caller's own
- * signed facts and requests. Service-internal methods (join attestations, retention, sweeping) are
- * left out; a host exposes them only to its own operator.
+ * The service methods a remote caller may use by request: each takes only public data and the
+ * caller's own signed facts and requests. Service-internal methods (join attestations, retention,
+ * sweeping) are left out; a host exposes them only to its own operator. Signals are not requests:
+ * a session sends and hears them on its signal stream (`LogServiceApi.watchSignals`).
  */
 export const LOG_SERVICE_METHODS = [
   'info',
-  'relaySignalFrame',
   'openLog',
   'boot',
   'submitAuthorityFact',
@@ -2935,7 +2958,6 @@ export const LOG_SERVICE_METHODS = [
   'hasCasNode',
   'putContent',
   'getContent',
-  'readSignals',
 ] as const satisfies readonly (keyof LogService)[]
 
 export type LogServiceMethod = (typeof LOG_SERVICE_METHODS)[number]
@@ -2949,10 +2971,16 @@ export type LogServiceApi = {
     : never
 } & {
   /**
-   * A pushed signal stream (a WebSocket to the service), when the connection offers one: sends the
-   * signed `signal_poll` request, then calls `onSignals` for each batch until `signal` aborts or the
-   * stream ends (resolving) or fails (rejecting). Without it, or while it will not open, sessions
-   * read `readSignals` now and then.
+   * Relay a signed signal frame (`LogService.relaySignalFrame`). Across a network it goes on the
+   * open signal stream, never by request. A connection without signals has neither this nor
+   * `watchSignals`: its sessions sync facts only.
+   */
+  readonly relaySignalFrame?: (logId: string, frame: Uint8Array, to?: string | null) => Promise<{ readonly ring: string; readonly seq: number }>
+  /**
+   * The signal stream (a hibernating WebSocket to the service; in process, the service's own
+   * listener): sends the signed `signal_poll` request, then calls `onSignals` for each batch until
+   * `signal` aborts or the stream ends (resolving) or fails (rejecting). A session whose stream is
+   * down waits and opens another; its links carry signals among members meanwhile.
    */
   readonly watchSignals?: (
     request: SignedHostRequest<{ readonly ring?: string | null; readonly after?: number }>,

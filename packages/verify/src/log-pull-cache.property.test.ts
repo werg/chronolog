@@ -128,7 +128,7 @@ describe('Layer 3: cached public pulls after notices', () => {
         }
         const api = connectLogService('https://svc.test/log', {
           pullByGet: true,
-          webSocket: streams.Socket,
+          signals: streams.Socket,
           fetch: async (url, init) => {
             const kept = (init.method ?? 'GET') === 'GET' ? cache.get(url) : undefined
             if (kept !== undefined) return kept.clone()

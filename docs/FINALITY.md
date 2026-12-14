@@ -393,9 +393,9 @@ no link reaches, announcements, rendezvous until a first link, and the log's cha
 socket hibernates between messages, so an idle page costs the service nothing but the held socket.
 Facts, anchor statements, presence and further rendezvous travel over links. A member with links
 skips the sync a change notice asks for when its links carried the change, so the service sees
-the writer's pulls and the signers' syncs, not every member's. When the socket cannot open, the page
-reads the relay by plain request now and then (`readSignals`). See
-[the service connection](PAGE_PEERS.md#the-service-connection).
+the writer's pulls and the signers' syncs, not every member's. The socket is the page's only signal
+channel: when it drops or cannot open, the page opens another within seconds, and its links carry
+signals meanwhile. See [the service connection](PAGE_PEERS.md#the-service-connection).
 
 Nothing in finality needs a push channel. Statements are small, immutable and content-addressed by
 `(signer, seq)`. They travel with facts over links and come back in any fact pull. A page that needs

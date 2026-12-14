@@ -130,8 +130,14 @@ import { decodeLogWire, encodeLogWire } from './log-wire.js'
 export interface LogServiceHost extends LogServiceApi {
   /** The service itself, for its operator methods (`issueJoinAttestation`, `exportLog`, `adoptLog`, retention). */
   readonly service: LogService
-  /** Run one of `LOG_SERVICE_METHODS`. */
-  call(method: LogServiceMethod, args: readonly unknown[]): Promise<unknown>
+  /**
+   * Run one of `LOG_SERVICE_METHODS`, or `relaySignalFrame` (a host serving signal streams relays
+   * the frames its streams carry).
+   */
+  call(method: LogServiceMethod | 'relaySignalFrame', args: readonly unknown[]): Promise<unknown>
+  readonly relaySignalFrame: NonNullable<LogServiceApi['relaySignalFrame']>
+  /** In process: the service's own signal stream (`LogService.watchSignals`). */
+  readonly watchSignals: NonNullable<LogServiceApi['watchSignals']>
 }
 
 /**
@@ -164,13 +170,16 @@ export function openLogServiceHost(options: {
     ...(options.prefetch ? { prefetch: options.prefetch } : {}),
     ...(options.autoAnchor !== undefined ? { autoAnchor: options.autoAnchor } : {}),
   })
-  const call = async (method: LogServiceMethod, args: readonly unknown[]): Promise<unknown> => {
-    if (!LOG_SERVICE_METHODS.includes(method)) throw new Error(`LOG_METHOD_UNKNOWN: ${String(method)}`)
+  const call = async (method: LogServiceMethod | 'relaySignalFrame', args: readonly unknown[]): Promise<unknown> => {
+    if (method !== 'relaySignalFrame' && !LOG_SERVICE_METHODS.includes(method)) throw new Error(`LOG_METHOD_UNKNOWN: ${String(method)}`)
     const fn = service[method] as (...a: unknown[]) => unknown
     return await fn.apply(service, [...args])
   }
   const api = Object.fromEntries(LOG_SERVICE_METHODS.map(method => [method, (...args: unknown[]) => call(method, args)])) as unknown as LogServiceApi
-  return Object.assign(api, { service, call })
+  // In process, the service's own stream (a host serving sockets pushes from `service.signalListener`)
+  const watchSignals: LogServiceHost['watchSignals'] = (request, onSignals, signal) => service.watchSignals(request, onSignals, signal)
+  const relaySignalFrame: LogServiceHost['relaySignalFrame'] = (logId, frame, to = null) => service.relaySignalFrame(logId, frame, to)
+  return Object.assign(api, { service, call, relaySignalFrame, watchSignals })
 }
 
 // ---------------------------------------------------------------------------
@@ -519,11 +528,11 @@ export function connectLogService(
   options?: {
     readonly fetch?: (input: string, init: RequestInit) => Promise<Response>
     /**
-     * Open pushed signal streams at `<base>/signals` (a WebSocket; the default when the realm has
-     * one), and send relayed signal frames over one while it is open. `false`: sessions read
-     * `readSignals` now and then and relay frames by request instead.
+     * Signals: a stream at `<base>/signals` (a WebSocket: the realm's, or this constructor) that a
+     * session hears its signals on and sends its frames over. `false`, or a realm without
+     * WebSockets: no signals at all, a session that syncs facts only (no stream, no relay).
      */
-    readonly webSocket?: false | (new (url: string, protocols?: string | string[]) => WebSocket)
+    readonly signals?: false | (new (url: string, protocols?: string | string[]) => WebSocket)
     /**
      * How long one call may take before it fails with `LOG_SERVICE_TIMEOUT` (default 60 s). A
      * dropped connection then fails the sync that made it, and the next sync tries again, instead
@@ -603,36 +612,38 @@ export function connectLogService(
       throw new Error(`LOG_SERVICE_UNREACHABLE: ${response.status} ${typeof payload === 'string' ? payload.slice(0, 200) : 'invalid CBOR'}`)
     }
     if (!response.ok || body.error !== undefined) throw new Error(body.error ?? `LOG_SERVICE_ERROR: ${response.status}`)
-    if (method === 'readSignals') heard(body.result as { ring?: unknown; cursor?: unknown } | undefined)
     return body.result
   }
   const methods = Object.fromEntries(LOG_SERVICE_METHODS.map(method => [method, (...args: unknown[]) => call(method, args)]))
-  const Socket = options?.webSocket === false ? undefined : (options?.webSocket ?? (globalThis as { WebSocket?: new (url: string, protocols?: string | string[]) => WebSocket }).WebSocket)
+  const Socket = options?.signals === false ? undefined : (options?.signals ?? (globalThis as { WebSocket?: new (url: string, protocols?: string | string[]) => WebSocket }).WebSocket)
   if (Socket === undefined || !/^https?:/u.test(base)) return methods as unknown as LogServiceApi
-  // The open signal streams. One the service answered (its first batch) also carries this
-  // connection's relayed frames (`{ relay, args }`, answered `{ relayed, result | error }`): a
-  // frame costs no request while a stream is open
+  // The open signal streams. One the service answered (its first batch) carries this connection's
+  // frames too (`{ relay, args }`, answered `{ relayed, result | error }`). There is no other way
+  // to send one: a frame waits briefly for a stream (opening, or reopening after a drop), else fails
   const streams = new Set<SignalStream>()
+  const answeredWaiters = new Set<() => void>()
   let relays = 0
-  const relayByRequest = (args: readonly [string, Uint8Array, string | null]) => call('relaySignalFrame', args) as Promise<RelayReceipt>
-  /** A stream of `logId` that carries frames: an answered one, or one still opening (waited for, briefly). */
-  const streamFor = async (logId: string): Promise<SignalStream | null> => {
-    const all = [...streams].filter(s => s.logId === logId && s.ws.readyState <= SOCKET_OPEN)
-    const answered = all.find(s => s.answered && s.ws.readyState === SOCKET_OPEN)
-    if (answered !== undefined || all.length === 0) return answered ?? null
-    let timer: ReturnType<typeof setTimeout> | undefined
-    const late = new Promise<false>(resolve => { timer = setTimeout(() => resolve(false), Math.min(timeoutMs, SIGNAL_STREAM_WAIT_MS)) })
-    try {
-      const opened = await Promise.race([...all.map(s => s.ready.then(ok => ok ? s : false)), late])
-      return opened === false || opened.ws.readyState !== SOCKET_OPEN ? null : opened
-    } finally {
-      clearTimeout(timer)
-    }
+  /** An answered stream of `logId`, waited for up to `SIGNAL_STREAM_WAIT_MS` (null: none came). */
+  const streamFor = (logId: string): Promise<SignalStream | null> => {
+    const find = () => [...streams].find(s => s.logId === logId && s.answered && s.ws.readyState === SOCKET_OPEN)
+    const now = find()
+    if (now !== undefined) return Promise.resolve(now)
+    return new Promise(resolve => {
+      const check = () => {
+        const got = find()
+        if (got === undefined) return
+        clearTimeout(timer)
+        answeredWaiters.delete(check)
+        resolve(got)
+      }
+      const timer = setTimeout(() => { answeredWaiters.delete(check); resolve(null) }, Math.min(timeoutMs, SIGNAL_STREAM_WAIT_MS))
+      answeredWaiters.add(check)
+    })
   }
   const relaySignalFrame = async (logId: string, frame: Uint8Array, to: string | null = null): Promise<RelayReceipt> => {
     const args = [logId, frame, to] as const
     const stream = await streamFor(logId)
-    if (stream === null) return relayByRequest(args)
+    if (stream === null) throw new Error('SIGNAL_STREAM_UNAVAILABLE: no signal stream is open to send the frame on')
     return new Promise<RelayReceipt>((resolve, reject) => {
       const id = ++relays
       const timer = setTimeout(() => {
@@ -646,8 +657,8 @@ export function connectLogService(
       }
       stream.pending.set(id, {
         answer: body => done(() => body.error !== undefined ? reject(new Error(body.error)) : resolve(body.result as RelayReceipt)),
-        // The stream closed before it answered: by request instead
-        lost: () => done(() => { relayByRequest(args).then(resolve, reject) }),
+        // The stream closed before it answered: the frame may or may not have gone
+        lost: () => done(() => reject(new Error('SIGNAL_STREAM_CLOSED: the signal stream closed before it answered the frame'))),
       })
       try {
         stream.ws.send(encodeLogWire({ relay: id, args }))
@@ -661,12 +672,10 @@ export function connectLogService(
       if (signal.aborted) return resolve()
       const ws = new Socket(`${base.replace(/^http/u, 'ws')}/signals`, LOG_SIGNAL_PROTOCOL)
       let opened = false
-      let answer: (ok: boolean) => void = () => {}
-      const stream: SignalStream = { logId: request.logId, ws, answered: false, ready: new Promise<boolean>(resolve => { answer = resolve }), pending: new Map() }
+      const stream: SignalStream = { logId: request.logId, ws, answered: false, pending: new Map() }
       streams.add(stream)
       const ended = () => {
         streams.delete(stream)
-        answer(false)
         for (const relay of [...stream.pending.values()]) relay.lost()
       }
       const stop = () => {
@@ -698,7 +707,7 @@ export function connectLogService(
             return
           }
           stream.answered = true
-          answer(true)
+          for (const waiter of [...answeredWaiters]) waiter()
           heard(frame)
           onSignals(frame)
         } catch {
@@ -724,13 +733,11 @@ interface SignalStream {
   readonly ws: WebSocket
   /** The service answered the stream's signed request: it carries frames. */
   answered: boolean
-  /** Whether the service answers the signed request (false: refused, or closed first). */
-  readonly ready: Promise<boolean>
   /** Frames sent on the stream and not answered yet, by relay id. */
   readonly pending: Map<number, { readonly answer: (body: { readonly result?: unknown; readonly error?: string }) => void; readonly lost: () => void }>
 }
 const SOCKET_OPEN = 1
-/** How long a frame waits for a stream that is opening (a reload's first frames) before it goes by request. */
+/** How long a frame waits for an answered stream (one opening, as on a reload, or reopening after a drop) before it fails. */
 const SIGNAL_STREAM_WAIT_MS = 5_000
 
 /** The WebSocket subprotocol of a log service's pushed signal stream (`<base>/signals`). */

@@ -191,6 +191,14 @@ export class LogSignals {
 
   get session(): string { return this.#session }
 
+  /**
+   * Whether this device may send signals (a reader, or a guest where anyone may write). One that may
+   * not (a visitor on a page it only reads) signs and sends nothing: it would only be refused.
+   */
+  get canSend(): boolean {
+    return this.#host.mayUseSignals(this.#host.publicKeyHex)
+  }
+
   /** Whether anything listens (subscribers, joins or presence): the relay loop runs while so. */
   get listening(): boolean {
     return this.#subscribers.size > 0 || this.#joins.size > 0 || this.presence.active
@@ -257,6 +265,7 @@ export class LogSignals {
   async send(topic: string, payload: unknown, options: LogSignalSendOptions = {}): Promise<{ readonly seq: number }> {
     options.signal?.throwIfAborted()
     if (topic !== LOG_RTC_SIGNAL_TOPIC) assertAppTopic(topic)
+    if (!this.canSend) throw new LogSignalFrameError('SIGNAL_UNAUTHORIZED')
     const to = options.to ?? options.stream?.target ?? null
     const frame = await this.#sign(topic, payload, to, options.ttlMs ?? DEFAULT_SIGNAL_TTL_MS)
     await this.#route(frame, null, to)
@@ -268,6 +277,8 @@ export class LogSignals {
    * reader even if no member is known online (this device's first presence in the session).
    */
   async sendReserved(topic: string, payload: unknown, ttlMs: number, options: { readonly announce?: boolean } = {}): Promise<LogSignalFrame> {
+    // A visitor's presence would only be refused: it publishes none (the refresh tries again once it may)
+    if (!this.canSend) throw new LogSignalFrameError('SIGNAL_UNAUTHORIZED')
     const frame = await this.#sign(topic, payload, null, ttlMs)
     // Remembered as seen: an echo from a neighbour is a duplicate
     this.#remember(frame)

@@ -200,7 +200,7 @@ async function coldRead(host: ReturnType<typeof openLogServiceHost>, genesis: Aw
     down += bytes.byteLength
     return new Response(bytes, { status: res.status, headers: res.headers })
   }
-  const wire = connectLogService('http://page.test/log', { fetch: fetchShim, webSocket: false })
+  const wire = connectLogService('http://page.test/log', { fetch: fetchShim, signals: false })
   // A fresh browser has verified nothing: drop the signature memo the in-process service filled
   clearMLDSA65Memo()
   resetPerfCounters()

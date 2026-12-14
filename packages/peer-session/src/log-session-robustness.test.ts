@@ -315,7 +315,10 @@ describe('log session robustness', () => {
     offset = -60 * 60_000
     expect((await skewed.reconcileWithHost('team')).complete).toBe(true)
     offset = 60 * 60_000
-    expect((await skewed.readSignals({})).signals.length).toBeGreaterThanOrEqual(0)
+    // A signal stream's signed request is fresh on the host's clock too
+    const heard = new AbortController()
+    await skewed.watchSignals({}, () => heard.abort(), heard.signal)
+    expect(heard.signal.aborted).toBe(true)
   })
 
   it('in a log that hides metadata, answers lockbox requests only for the recipient or a key courier, and its sessions hide metadata unasked', async () => {

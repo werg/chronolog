@@ -309,6 +309,8 @@ export class LogPeerMesh {
   // ── who to link ──
 
   #computeWanted(): Map<string, string[]> {
+    // A device that may not signal (a visitor) cannot rendezvous: it links no one
+    if (!this.#host.signals.canSend) return new Map()
     const device = this.#host.publicKeyHex
     const me = this.#self
     // Online sessions of readers, this device's other sessions included: they hold their places in
@@ -431,7 +433,7 @@ export class LogPeerMesh {
 
   #heardDial(s: LogSignal): void {
     const body = (s.payload as { body?: { kind?: unknown }; peerNonce?: unknown; peerSession?: unknown } | null)
-    if (body?.body?.kind !== 'hello' || body.peerNonce !== null) return
+    if (body?.body?.kind !== 'hello' || body.peerNonce !== null || !this.#host.signals.canSend) return
     // The hello dials another session of this device (the relay hands each of them the frame)
     if (body.peerSession !== undefined && body.peerSession !== this.#host.signals.session) return
     if (s.authorId === this.#host.publicKeyHex || !this.#host.isReader(s.authorId)) return

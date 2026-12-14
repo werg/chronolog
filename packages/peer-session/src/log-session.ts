@@ -1304,15 +1304,16 @@ export class LogSession {
     }])
   }
 
-  /** Relay a signed signal frame through the log service (the frame authenticates it: no request signature). */
+  /** Relay a signed signal frame on the signal stream (the frame authenticates it: no request signature). */
   async relaySignalFrame(frame: Uint8Array, to: string | null = null): Promise<{ readonly ring: string; readonly seq: number }> {
     if (!this.host) throw new Error('SESSION_NO_HOST')
-    return this.#withHostClock(() => this.host!.relaySignalFrame(this.logId, frame, to))
+    if (this.host.relaySignalFrame === undefined) throw new Error('SIGNALS_UNAVAILABLE: this connection carries no signals')
+    return this.#withHostClock(() => this.host!.relaySignalFrame!(this.logId, frame, to))
   }
 
-  /** A pushed signal stream when the service connection has one (see `LogServiceApi.watchSignals`). */
+  /** Whether the service connection carries signals (a stream to hear and send them on; see `LogServiceApi.watchSignals`). */
   get canWatchSignals(): boolean {
-    return typeof this.host?.watchSignals === 'function'
+    return typeof this.host?.watchSignals === 'function' && typeof this.host.relaySignalFrame === 'function'
   }
 
   watchSignals(
@@ -1322,12 +1323,6 @@ export class LogSession {
   ): Promise<void> {
     if (this.host?.watchSignals === undefined) return Promise.reject(new Error('SIGNAL_WATCH_UNAVAILABLE'))
     return this.#withHostClock(() => this.host!.watchSignals!(this.#request('signal_poll', this.logId, { ring: params.ring ?? null, after: params.after ?? 0 }), onSignals, signal))
-  }
-
-  /** Signals relayed since `after` in `ring`, answered at once (the slow path while no pushed stream opens). */
-  async readSignals(params: { readonly ring?: string | null; readonly after?: number } = {}) {
-    if (!this.host) throw new Error('SESSION_NO_HOST')
-    return this.#withHostClock(() => this.host!.readSignals(this.#request('signal_poll', this.logId, { ring: params.ring ?? null, after: params.after ?? 0 })))
   }
 
   /** Fetch and open this device's lockbox for each key group's current epoch it lacks; returns how many opened. */
