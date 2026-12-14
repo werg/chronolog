@@ -29,7 +29,7 @@ if (values.release && (!nativeRtc || values['allow-dirty'])) throw new Error('Re
 const source = git(['rev-parse', 'HEAD']).trim(), sourceTree = git(['rev-parse', 'HEAD^{tree}']).trim();
 
 const portableEntries = Object.fromEntries([
-  'index', 'native', 'browser', 'worker', 'webrtc', 'kernel', 'mirror', 'workerd-plugin', 'testing', 'reducer-worker', 'effects', 'consensus', 'proofs', 'settlement', 'reducer-types', 'log-service',
+  'index', 'native', 'browser', 'worker', 'webrtc', 'kernel', 'mirror', 'workerd-plugin', 'testing', 'reducer-worker', 'effects', 'consensus', 'proofs', 'settlement', 'reducer-types', 'log-service', 'signing',
 ].map(name => [name, join(root, 'packages/peer-session/src', `${name}.ts`)]));
 
 const entries = {
@@ -120,7 +120,7 @@ assert(
 );
 
 // Verify browser/worker entrypoints never statically pull Node APIs or werift.
-for (const entry of ['index', 'browser', 'worker', 'webrtc', 'kernel', 'mirror', 'testing', 'effects', 'consensus', 'proofs', 'settlement', 'reducer-types', 'log-service']) {
+for (const entry of ['index', 'browser', 'worker', 'webrtc', 'kernel', 'mirror', 'testing', 'effects', 'consensus', 'proofs', 'settlement', 'reducer-types', 'log-service', 'signing']) {
   const entryOut = Object.entries(bundled.metafile.outputs).find(([, value]) =>
     value.entryPoint === relative(root, entries[entry]).replaceAll('\\', '/'));
   assert(entryOut, `Missing bundled entry: ${entry}`);
@@ -195,6 +195,12 @@ for (const entry of ['index', 'browser', 'worker', 'log-service', 'webrtc']) {
   };
   inspect(outputName(entryOut[0]));
 }
+
+// One ML-DSA-65 module for every entry (shared chunks): a copy per entry would mean a page and its
+// Worker hold several wasm instances and verification memos, and a workerd host installs only one
+const mldsaCopies = Object.entries(runtimeModules)
+  .filter(([, mod]) => mod.inputs.includes('packages/protocol/src/mldsa65-wasm.ts')).map(([path]) => path);
+assert(mldsaCopies.length === 1, `The session artifact must embed ML-DSA-65 once, found ${mldsaCopies.length}: ${mldsaCopies.join(', ')}`);
 
 // Include compiled sqlite-cas.wasm + manifest for zero-node-gyp deterministic SQLite-CAS in Node, Browser & Cloudflare Workers!
 const sqliteWasmPath = join(root, 'packages/sqlite-cas/wasm/sqlite-cas.wasm');

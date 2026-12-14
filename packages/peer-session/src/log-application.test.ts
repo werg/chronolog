@@ -62,6 +62,12 @@ describe('the application session over a log service', () => {
     const facts = a.operations.subscribe({operationId:insert.operationId,signal:stop.signal})[Symbol.asyncIterator]()
     expect((await facts.next()).value).toMatchObject({finalized:false, opId:insert.id})
     expect(await insert.finalized()).toMatchObject({ outcome: 'accepted', rejectionCode: null })
+    // Opt-in final reads on the app itself
+    expect(a.factStatus(insert.id)).toBe('final')
+    expect(a.factStatus('f'.repeat(64))).toBe('unknown')
+    const finalRows = await a.queryFinal('tasks', { query: 'sql', arguments: { sql: 'SELECT id FROM tasks ORDER BY id', format: 'objects' } })
+    expect(finalRows).toMatchObject({ kind: 'final', value: { rows: [{ id: 'a1' }] } })
+    expect(await a.queryFinal('no-such-topic')).toEqual({ kind: 'pending', reason: 'topic-not-bound' })
     // The consumer was paused across settlement. No more writes or syncs are needed.
     const final = facts.next()
     const timer = setTimeout(() => stop.abort(), 200)

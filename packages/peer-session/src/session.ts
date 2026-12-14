@@ -91,7 +91,6 @@ import {
   type QuickJsSandboxOptions,
   type ReducerHost,
   type TopicKernel,
-  type WasiDerivationRunner,
   type DerivationRunnerRegistry,
 } from '@chronolog/materializer'
 import type { SignalChannel } from '@chronolog/signals'
@@ -113,7 +112,6 @@ import { FACT_PACK_OPS, FACT_PACKS_KEY } from './fact-packs.js'
 const AUTO_GC_BYTES = 32 * 1024 * 1024
 /** Delivered envelope digests `settleDelivered` notes before it settles them in one write. */
 const SETTLE_BATCH = 4096
-import { prewarmReducerSignatures } from './signature-prewarm.js'
 import { KeyGroups, opFields, type EffectiveKeysPolicy, type KeyGroupTraceEvent, type InvitationCapsule, type PrepareInvitationInput, type ReceiveBridgeCapsule, type DeviceBridgeCapsule, type ReceiveBridgeView } from './key-groups.js'
 import type { KernelSettlementBatch, KernelTraceEvent } from '@chronolog/materializer'
 import { keyedMapGet } from '@chronolog/protocol'
@@ -266,8 +264,6 @@ export interface OpenApplicationSessionOptions<D extends ApplicationDefinition =
   readonly casMirrors?: readonly (string | CasMirrorClient)[]
   /** Deterministic runners scoped by execution profile and pinned function reference. */
   readonly verificationRunners?: DerivationRunnerRegistry
-  /** Existing wasi-cas-v1 registrations; prefer the profile-scoped `verificationRunners`. */
-  readonly verificationWasiRunners?: Readonly<Record<string, WasiDerivationRunner>>
   /** Override this client's SemVer used for advisory `$admission.minClientVersion` checks (defaults to `CHRONOLOG_VERSION`). */
   readonly clientVersion?: string
   readonly release: () => void | Promise<void>
@@ -359,7 +355,6 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
   /** Background re-derivation of active `$reducers.topics[*].verifications` (`#maybeAuditVerifications`). */
   #auditingVerifications: Promise<void> | null = null
   #auditVerificationsDirty = false
-  readonly #verificationWasiRunners: Readonly<Record<string, WasiDerivationRunner>> | undefined
   readonly #verificationRunners: DerivationRunnerRegistry | undefined
   readonly #auditedVerificationKeys = new Set<string>()
   readonly #verificationAuditMismatches = new Map<string, TopicVerificationAuditMismatch>()
@@ -621,7 +616,6 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       serial: work => this.#serial(work),
       rematerialize: () => this.#rematerialize(),
     })
-    this.#verificationWasiRunners = options.verificationWasiRunners
     this.#verificationRunners = options.verificationRunners
     this.derivations = new DerivationVerification({
       buildersState: () => (this.#kernels.control ?? this.#kernel).topic('$builders'),
@@ -1852,7 +1846,6 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
    */
   async auditTopicVerifications(options: {
     readonly runners?: DerivationRunnerRegistry
-    readonly wasiRunners?: Readonly<Record<string, WasiDerivationRunner>>
     readonly saltKeys?: DerivationSaltKeys
     readonly onlyUnseen?: boolean
   } = {}): Promise<readonly TopicVerificationAuditMismatch[]> {
@@ -1862,7 +1855,6 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
     } | undefined
     const topics = reducers?.topics
     if (topics === undefined || topics === null || typeof topics !== 'object') return []
-    const wasiRunners = options.wasiRunners ?? this.#verificationWasiRunners
     const runners = options.runners ?? this.#verificationRunners
     const saltKeys: DerivationSaltKeys = options.saltKeys ?? ((group, epoch) => this.#keyGroups.groupKey(group, epoch))
     const mismatches: TopicVerificationAuditMismatch[] = []
@@ -1899,7 +1891,6 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
           const ev = await this.evaluateDerivation(vref.drvRef, {
             skipMemo: true,
             ...(runners === undefined ? {} : { runners }),
-            ...(wasiRunners === undefined ? {} : { wasiRunners }),
             saltKeys,
           })
           this.#auditedVerificationKeys.add(key)
@@ -3386,7 +3377,6 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       readonly partition?: CasPartition
       readonly skipMemo?: boolean
       readonly runners?: DerivationRunnerRegistry
-      readonly wasiRunners?: Readonly<Record<string, WasiDerivationRunner>>
       readonly saltKeys?: DerivationSaltKeys
     } = {},
   ): Promise<DerivationEvalResult> {
@@ -3444,8 +3434,6 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       const addedCas = publication === null ? 0 : await publication.cas.putManyVerified(facts.casNodes)
       const result = await this.#facts.ingest(facts, source, pk => this.isMember(pk), () => { persistenceStarted = true })
       const materialize = result.materialize || addedCas > 0
-      // The attestations and checkpoint signatures the reducers will check, verified in parallel now.
-      if (materialize) await prewarmReducerSignatures(facts.publicOps ?? [], facts.evidence ?? [], this.#hostKeys())
       const announce = result.changed || addedCas > 0
       if (announce && announceNow) this.#facts.emit()
       return { materialize, changed: result.changed, announce, retained: result.retainedOpIds, publication }
@@ -3462,13 +3450,6 @@ export class ApplicationSession<D extends ApplicationDefinition = ApplicationDef
       await ingested.publication?.finish()
     })()
     return { materialized }
-  }
-
-  /** Host attestation keys the `$admission` state names (candidates for `prewarmReducerSignatures`). */
-  #hostKeys(): string[] {
-    const state = this.#kernel.topic('$admission') as { readonly admission?: { readonly hostKey?: unknown } } | null
-    const key = state?.admission?.hostKey
-    return typeof key === 'string' ? [key] : []
   }
 
   async collectGarbage(): Promise<{ readonly kept: number; readonly deleted: number }> {

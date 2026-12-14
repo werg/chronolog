@@ -26,7 +26,7 @@ import {
   createWasiCasRunner,
   evaluateDerivation,
   QuickJsSandbox,
-  type WasiDerivationRunner,
+  type DerivationRunner,
 } from '@chronolog/materializer'
 
 export const DEFAULT_ALLOWED_LEAN_AXIOMS: readonly string[] = Object.freeze([
@@ -290,7 +290,7 @@ export async function runNanodaKernelWasi(options: {
       cas: options.cas,
       sandbox,
       partition,
-      wasiRunners: { [wasmRef]: runner },
+      runners: { 'wasi-cas-v1': { [wasmRef]: runner } },
     })
     const outNode = await options.cas.get(evaluated.outputHash, partition)
     if (outNode === null) throw new Error(`NANODA_OUTPUT_MISSING:${evaluated.outputRef}`)
@@ -552,13 +552,13 @@ export async function buildProofCertBundle(options: {
 }
 
 /**
- * Deterministic `WasiDerivationRunner` for `lean-cert` (`NANODA_VERIFIER_REF`), executing the
+ * Deterministic `DerivationRunner` for `lean-cert` (`NANODA_VERIFIER_REF`), executing the
  * real Rust `nanoda_lib` dependent-type Lean 4 kernel (`nanoda-lean4.wasm`) inside fuel-metered
  * `wasi-cas-v1` and supporting static precompiled `WebAssembly.Module` injection (`workerd`).
  */
 export function createLeanCertDerivationRunner(options: {
   readonly precompiledKernel?: WebAssembly.Module
-} = {}): WasiDerivationRunner {
+} = {}): DerivationRunner {
   return async (
     drv: ChronologDerivationNode,
     inputs: Readonly<Record<string, string>>,

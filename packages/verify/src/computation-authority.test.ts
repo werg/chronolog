@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { bytesToHex, utf8 } from '@chronolog/canonical'
 import { generateSigningKeyPair, signClaim } from '@chronolog/protocol'
 import { casRef, ContentAddressedStore, MemoryBytesStore, putDerivationNode } from '@chronolog/records'
-import { ClaimVerifier, evaluateDerivation, QuickJsSandbox, type WasiDerivationRunner } from '@chronolog/materializer'
+import { ClaimVerifier, evaluateDerivation, QuickJsSandbox, type DerivationRunner } from '@chronolog/materializer'
 
 describe('Layer 3 — provenance cannot authorize computation', () => {
   it('ignores a forged persisted memo and binds subsequent reuse to the exact runtime runner', async () => {
@@ -13,10 +13,10 @@ describe('Layer 3 — provenance cannot authorize computation', () => {
     const entries = new Map([[drv.hash, forged]])
     const memo = { get: async (hash: string) => entries.get(hash) ?? null, set: async (hash: string, value: string) => { entries.set(hash, value) } }
     let executions = 0
-    const wasiRunners: Record<string, WasiDerivationRunner> = { [fn]: async () => { executions++; return casRef(await cas.put(utf8('independent output'), [], 'public')) } }
+    const casRunners: Record<string, DerivationRunner> = { [fn]: async () => { executions++; return casRef(await cas.put(utf8('independent output'), [], 'public')) } }
     const sandbox = new QuickJsSandbox()
     try {
-      const args = { drvRefOrHash: drv.ref, cas, sandbox, memo, wasiRunners }
+      const args = { drvRefOrHash: drv.ref, cas, sandbox, memo, runners: { 'wasi-cas-v1': casRunners } }
       const first = await evaluateDerivation(args)
       expect(first.outputHash).not.toBe(forged)
       expect(first.fromCache).toBe(false)
@@ -24,7 +24,7 @@ describe('Layer 3 — provenance cannot authorize computation', () => {
       expect(executions).toBe(1)
       // A caller can replace a runtime registration without replacing the registry object.
       // A result from the prior function must not be relabeled a computation by the new one.
-      wasiRunners[fn] = async () => { executions++; return casRef(await cas.put(utf8('changed runtime output'), [], 'public')) }
+      casRunners[fn] = async () => { executions++; return casRef(await cas.put(utf8('changed runtime output'), [], 'public')) }
       const changed = await evaluateDerivation(args)
       expect(changed.fromCache).toBe(false)
       expect(changed.outputRef).not.toBe(first.outputRef)

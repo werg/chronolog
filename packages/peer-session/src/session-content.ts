@@ -27,7 +27,6 @@ import {
   type DerivationSaltKeys,
   type DerivationEvalResult,
   type ReducerSandbox,
-  type WasiDerivationRunner,
   type DerivationRunnerRegistry,
 } from '@chronolog/materializer'
 import type { CasMirrorClient } from './cas-mirror.js'
@@ -411,7 +410,6 @@ export class SessionContent {
       readonly partition?: CasPartition
       readonly skipMemo?: boolean
       readonly runners?: DerivationRunnerRegistry
-      readonly wasiRunners?: Readonly<Record<string, WasiDerivationRunner>>
       /** Epoch keys that open salted private inputs (e.g. `(group, epoch) => session.epochKey(epoch, group)`). */
       readonly saltKeys?: DerivationSaltKeys
     } = {},
@@ -440,7 +438,6 @@ export class SessionContent {
         ...(options.partition === undefined ? {} : { partition: options.partition }),
         ...(options.skipMemo ? { skipMemo: true } : {}),
         ...(options.runners === undefined ? {} : { runners: options.runners }),
-        ...(options.wasiRunners === undefined ? {} : { wasiRunners: options.wasiRunners }),
         ...(options.saltKeys === undefined ? {} : { saltKeys: options.saltKeys }),
       })
       await this.#publishDerivation(publication, drvHash, result.outputHash, held.value.raw)

@@ -33,6 +33,8 @@ import {
   simulateCommand,
   replaySettledPrefix,
   fork,
+  foldForkBase,
+  heldForkBaseTail,
   copyFoldHeads,
 } from './log-session-branches.js'
 import {
@@ -108,6 +110,7 @@ import type {
   ForeignImportActivationResult,
   SessionForkOptions,
   SessionForkResult,
+  ForkBase,
   PendingOutboxItem,
   SettledCommand,
   FinalCut,
@@ -175,6 +178,7 @@ export {
   type ForeignImportActivationResult,
   type SessionForkOptions,
   type SessionForkResult,
+  type ForkBase,
   type SettledCommand,
   type FinalCut,
   type InvalidLogEntry,
@@ -3772,10 +3776,23 @@ export class LogSession {
     return replaySettledPrefix(this.#branchesAccess, domain, throughMs)
   }
 
-  // --- Unified Fork Primitive (§8.4): `local` provisional cut AND `settled` full-history / clean-fork ---
+  // --- Unified Fork Primitive (§8.4): `local` in-memory cut AND `current` child logs (full-history / clean-fork) ---
 
   fork(options: SessionForkOptions): Promise<SessionForkResult> {
     return fork(this.#branchesAccess, options)
+  }
+
+  /**
+   * Fold a named fork base (`ForkBase`) from the facts this device holds, as a participant checks
+   * the base a child log says it forked from. `missing`: this device does not hold exactly its tail
+   * (sync, then ask again). Throws `FORK_BASE_NOT_FINAL_HERE` / `FORK_BASE_NOT_HELD` when its final
+   * prefix cannot be replayed here.
+   */
+  async foldForkBase(base: ForkBase): Promise<{ readonly kind: 'folded'; readonly engine: DomainFoldEngine } | { readonly kind: 'missing' }> {
+    if (!this.#domainSpecs.has(base.domain)) throw new Error(`SESSION_UNKNOWN_DOMAIN:${base.domain}`)
+    const tail = heldForkBaseTail(this.#branchesAccess, base)
+    if (tail === null) return { kind: 'missing' }
+    return { kind: 'folded', engine: await foldForkBase(this.#branchesAccess, base, tail) }
   }
 
   // These private views give each operation only the state and callbacks it needs.
@@ -3819,6 +3836,8 @@ export class LogSession {
       checkpointBaseOf: domain => this.checkpointBaseOf(domain),
       finalThroughMs: domain => this.#decisions.get(domain)?.finalThroughMs ?? null,
       replaySettledPrefix: (...args) => this.replaySettledPrefix(...args),
+      provisionalFacts: domain => this.#liveFold.get(domain)?.provisional ?? [],
+      heldFacts: domain => this.#knownFacts.get(domain) ?? new Map(),
       groupKeys: this.#groupKeys,
       onLogGroupEpoch: (...args) => this.#onLogGroupEpoch(...args),
       pseudonymSeeds: this.#pseudonymSeeds,

@@ -370,7 +370,7 @@ async function parseOuter(bytes: Uint8Array, logId: string, verifySeal = true): 
   if ((sealing !== 0n && sealing !== 1n) || (sealing === 0n ? epochRaw !== null : typeof epochRaw !== 'bigint' || epochRaw < 0n)) return null
   if (!(sealer instanceof Uint8Array) || sealer.length !== MLDSA65_PUBLIC_KEY_BYTES || !(signature instanceof Uint8Array) || signature.length !== MLDSA65_SIGNATURE_BYTES) return null
   if (!(headerBytes instanceof Uint8Array) || !(body instanceof Uint8Array)) return null
-  if (verifySeal && !await verifyDomain(DOMAINS.snapshotBundle, signedMessage(logIdRaw, sealing, epochRaw ?? null, headerBytes, body), signature, sealer)) return null
+  if (verifySeal && !verifyDomain(DOMAINS.snapshotBundle, signedMessage(logIdRaw, sealing, epochRaw ?? null, headerBytes, body), signature, sealer)) return null
   const decoded = decodeHeaderBody(headerBytes, verifySeal)
   if (decoded === null || !partitionsCombine(decoded) || (decoded.partition === 'public' && sealing !== 0n)) return null
   const { claimSignature, ...fields } = decoded

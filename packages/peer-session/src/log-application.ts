@@ -70,7 +70,9 @@ import {
   publishCheckpointClaim,
 } from './log-session.js'
 import type { SignedFact } from '@chronolog/kernel'
-import type { DomainFinality } from './log-session-types.js'
+import type { DomainFinality, FactStatus } from './log-session-types.js'
+import { backoffMs } from './backoff.js'
+import { forkStateDigest } from './log-session-branches.js'
 
 export interface LogMember {
   readonly principalHex: string
@@ -516,6 +518,10 @@ export { wantedNeighbours, DEFAULT_MAX_NEIGHBOURS } from './log-peer-mesh.js'
  */
 export const SIGNAL_STREAM_RETRY_MS = 250
 export const SIGNAL_STREAM_RETRY_MAX_MS = 4_000
+/** A stream open at least this long ended normally; one that closed sooner counts as a failed attempt (a server that keeps closing them). */
+export const SIGNAL_STREAM_STABLE_MS = 30_000
+/** Roots per `publishContent` when a sync sends content that waited (a service takes up to 4096). */
+const PUBLISH_ROOTS_PER_REQUEST = 1_024
 /**
  * A member with links (signing no anchor statements) that hears the log's change notice waits this
  * long, then syncs only if no link brought facts or anchor statements around the notice (a writer
@@ -1490,6 +1496,21 @@ export class LogApplicationSession {
   /** A domain's finality here (docs/FINALITY.md); by default the default domain's. */
   finality(domain?: string): DomainFinality {
     return this.session.finality(domain ?? this.#defaultDomain())
+  }
+
+  /**
+   * Ask a topic's program against its domain's final state (`LogSession.queryFinal`): every replica
+   * holding that prefix answers alike and no later fact changes the answer; `pending` until then.
+   */
+  queryFinal(topic: string, input: unknown = null): ReturnType<LogSession['queryFinal']> {
+    const domain = this.session.domainOfTopic(topic)
+    if (domain === undefined) return Promise.resolve({ kind: 'pending', reason: 'topic-not-bound' })
+    return this.session.queryFinal(domain, topic, input)
+  }
+
+  /** A fact's standing here: final, accepted (inclusion certain), provisional, refused or unknown; by default in the default domain. */
+  factStatus(factId: string, domain?: string): FactStatus {
+    return this.session.factStatus(domain ?? this.#defaultDomain(), factId)
   }
 
   #defaultDomain(): string {
@@ -2992,11 +3013,11 @@ export class LogApplicationSession {
         // While the service pushes notices of new facts, a notice (or the stream's reconnect) syncs.
         // A session still waiting (unsent writes, a key it lacks, a failed sync) keeps a timer, since
         // what unblocks it need not come with a notice; it backs off while nothing changes.
-        this.#kick(Math.min(60_000, this.#intervalMs * 2 ** Math.min(this.#waitStreak++, 5)))
+        this.#kick(backoffMs(Math.min(this.#waitStreak++, 5), { baseMs: this.#intervalMs, maxMs: 60_000, jitter: 0 }))
       } else if (this.#intervalMs === 0 && this.#settleWaiters.size > 0 && this.session.online) {
         // Without a timer, someone awaiting a final outcome would otherwise wait for an unrelated
         // write or sync after a failed pass: keep syncing, backing off, until it lands.
-        this.#kick(Math.min(5_000, 50 * 2 ** Math.min(this.#waitStreak++, 7)))
+        this.#kick(backoffMs(Math.min(this.#waitStreak++, 7), { baseMs: 50, maxMs: 5_000, jitter: 0 }))
       } else {
         this.#waitStreak = 0
       }
@@ -3027,7 +3048,7 @@ export class LogApplicationSession {
     const wait = due - this.session.nowMs()
     const delay = wait > 0
       ? (this.#anchorOverdue = 0, wait + 50)
-      : Math.min(60_000, 1_000 * 2 ** Math.min(this.#anchorOverdue++, 6))
+      : backoffMs(Math.min(this.#anchorOverdue++, 6), { baseMs: 1_000, maxMs: 60_000, jitter: 0 })
     const at = Date.now() + delay
     if (this.#anchorTimer !== null && this.#anchorTimerAt <= at) return
     if (this.#anchorTimer !== null) clearTimeout(this.#anchorTimer)
@@ -3071,7 +3092,7 @@ export class LogApplicationSession {
   #fallbackDelay(): number {
     if (this.#waiting()) { this.#idleStreak = 0; return this.#intervalMs }
     if (this.#visibilityDocument?.visibilityState === 'hidden') return 300_000
-    return Math.min(60_000, this.#intervalMs * 2 ** Math.min(this.#idleStreak++, 30))
+    return backoffMs(Math.min(this.#idleStreak++, 30), { baseMs: this.#intervalMs, maxMs: 60_000, jitter: 0 })
   }
 
   readonly #visibilityChanged = (): void => {
@@ -3138,9 +3159,12 @@ export class LogApplicationSession {
       await this.#ensureWrapKey()
       await this.#rotateStale()
       await this.#deliverKeys()
-      for (const root of [...this.#unpublished]) {
-        await this.session.publishContent([root])
-        this.#unpublished.delete(root)
+      // What waited (put offline, or refused) goes in few requests, not one per root
+      const waiting = [...this.#unpublished]
+      for (let i = 0; i < waiting.length; i += PUBLISH_ROOTS_PER_REQUEST) {
+        const roots = waiting.slice(i, i + PUBLISH_ROOTS_PER_REQUEST)
+        await this.session.publishContent(roots)
+        for (const root of roots) this.#unpublished.delete(root)
       }
       // Keys that arrived let the next pass read and send what waited for them
       if ((await this.session.fetchGroupKeys()) > 0) this.#syncAgain = true
@@ -3502,15 +3526,16 @@ export class LogApplicationSession {
       const stop = new AbortController()
       this.#signalWatchStop = stop
       let refused = false
+      let openedAt = 0
       try {
         await this.session.watchSignals({ ring, after }, batch => {
+          if (openedAt === 0) openedAt = Date.now()
           ring = batch.ring
           after = batch.cursor
           // The first batch answers the stream's signed request: it is open. Back after a drop,
           // this device announces itself again (the others may have let its presence lapse)
           if (!this.#pushed && reached) this.#signalEngine?.presence.announce()
           reached = true
-          streamFailures = 0
           refusals = 0
           this.#setPushed(true)
           deliver(batch.signals)
@@ -3523,6 +3548,8 @@ export class LogApplicationSession {
         this.#setPushed(false)
       }
       if (this.#closed) break
+      // Only a stream that lived counts as healthy: one closed right after it opened backs off like a failure
+      if (openedAt !== 0 && Date.now() - openedAt >= SIGNAL_STREAM_STABLE_MS) streamFailures = 0
       // Refused: later, or when the authority changes. Ended, dropped or never opened (offline, a
       // proxy refusing upgrades): soon again, never a slower path
       if (refused) await this.#waitForSignalRetry(Math.min(60_000, 10_000 * 2 ** Math.min(refusals++, 5)), authorityCount)
@@ -3640,11 +3667,14 @@ export class LogApplicationSession {
     const domain = options.domain ?? this.genesis.domains.find(d => d.isDefaultDomain)?.domain ?? this.genesis.domains[0]!.domain
     if (options.shared === true) {
       if (options.scratchpad === true) throw new Error('BRANCH_SCRATCHPAD_LOCAL_ONLY')
+      // The branch starts from what this device shows now, its base named in the child's genesis;
+      // send this device's writes first, so every participant can fetch the facts it names
+      await this.sync()
       const forked = await this.session.fork({
         domain,
         scope: { domain },
         lifetime: 'ephemeral',
-        baseCut: 'settled',
+        baseCut: 'current',
         following: options.follow === true ? { domain } : 'none',
       })
       if (forked.childGenesis === undefined) throw new Error('BRANCH_SHARED_REQUIRES_HOST')
@@ -3844,8 +3874,52 @@ export class LogApplicationSession {
       builtins: this.builtins,
       syncIntervalMs: this.#openOptions.syncIntervalMs ?? 0,
     })
-    await child.sync()
+    try {
+      await child.sync()
+      await this.#checkBranchBase(domain, genesis, child)
+    } catch (err) {
+      await child.close()
+      throw err
+    }
     return this.#wrapSharedBranch(domain, child, genesis)
+  }
+
+  /**
+   * A participant forks from the base the child's genesis names (`ForkBase`), never another: fold
+   * it from this log (syncing once if a fact of it is missing here), and require the child to bind
+   * every topic the base binds, at the state the base folds to. Refuses with
+   * `BRANCH_BASE_MISSING` (no base named, or not a child of this log), `BRANCH_BASE_UNAVAILABLE`
+   * (its facts are not all here after a sync), `BRANCH_BASE_INCOMPLETE` (a topic unbound in the
+   * child) or `BRANCH_BASE_MISMATCH:<topic>`.
+   */
+  async #checkBranchBase(domain: string, genesis: DomainLogGenesis, child: LogApplicationSession): Promise<void> {
+    const base = genesis.origin?.base
+    if (base === undefined || genesis.origin?.parentLogId !== this.logId || base.domain !== domain) throw new Error('BRANCH_BASE_MISSING')
+    const foldBase = async () => {
+      try { return await this.session.foldForkBase(base) } catch (err) {
+        if (err instanceof Error && err.message.startsWith('FORK_BASE_')) return { kind: 'missing' as const }
+        throw err
+      }
+    }
+    let folded = await foldBase()
+    if (folded.kind === 'missing') {
+      await this.sync()
+      folded = await foldBase()
+    }
+    if (folded.kind === 'missing') throw new Error('BRANCH_BASE_UNAVAILABLE')
+    const expected = new Map<string, string>()
+    for (const b of this.session.authority?.latest().registers.bindings.values() ?? []) {
+      if (b.domain !== domain) continue
+      const state = folded.engine.getTopicState(b.topic)
+      expected.set(b.topic, forkStateDigest(state === undefined ? b.initialState : state))
+    }
+    const bound = new Map<string, string>()
+    for (const b of child.session.authority?.latest().registers.bindings.values() ?? []) if (b.domain === domain) bound.set(b.topic, forkStateDigest(b.initialState))
+    for (const [topic, digest] of expected) {
+      const got = bound.get(topic)
+      if (got === undefined) throw new Error(`BRANCH_BASE_INCOMPLETE:${topic}`)
+      if (got !== digest) throw new Error(`BRANCH_BASE_MISMATCH:${topic}`)
+    }
   }
 
   #wrapSharedBranch(domain: string, child: LogApplicationSession, genesis: DomainLogGenesis): LogBranch {
@@ -3871,22 +3945,24 @@ export class LogApplicationSession {
       get pending() { return [...pending] },
       submit: async (submission): Promise<LogBranchSubmitResult> => {
         if (closed || this.#closed) throw new Error('BRANCH_CLOSED')
+        // The branch's fold answers, as for any write (submit pushes it on its own); finality on
+        // the child log stays the caller's opt-in
         const op = await child.submit(submission)
-        await child.sync()
-        const fin = await op.finalized()
+        const done = await op.materialized()
         const parts = submission.updates.map(u => ({ topic: u.topic, command: branchCommandOfUpdate(u) }))
-        const settled = child.session.finalCommand(domain, op.id)
+        const final = child.session.factStatus(domain, op.id) === 'final'
+        const engine = child.session.getEngine(domain)
         const outcomes: LogBranchOutcome[] = parts.map((p, i) => {
-          const sp = settled?.parts[i]
+          const o = final ? child.session.settledOutcome(domain, op.id, i) : engine.getOutcome(op.id, i)
           return {
             topic: p.topic,
             command: p.command,
-            outcome: sp?.outcome === 'accepted' || (sp === undefined && fin.outcome === 'accepted') ? 'accepted' : 'rejected',
-            reason: sp?.reason ?? fin.rejectionCode,
+            outcome: o?.status === 'accepted' || (o === undefined && done.outcome === 'accepted') ? 'accepted' : 'rejected',
+            reason: o?.reason ?? done.rejectionCode,
             fuel: 0,
           }
         })
-        const accepted = fin.outcome === 'accepted'
+        const accepted = done.outcome === 'accepted'
         if (accepted) {
           pending.push({
             factId: op.id,

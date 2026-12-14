@@ -137,8 +137,8 @@ export default {
         verifiable: true,
       })
 
-      const evA = await evaluateDerivation({ drvRefOrHash: drvA.ref, cas: casA, sandbox, wasiRunners: { [desc.ref]: runner } })
-      const evB = await evaluateDerivation({ drvRefOrHash: drvB.ref, cas: casB, sandbox, wasiRunners: { [desc.ref]: runner } })
+      const evA = await evaluateDerivation({ drvRefOrHash: drvA.ref, cas: casA, sandbox, runners: { 'wasi-cas-v1': { [desc.ref]: runner } } })
+      const evB = await evaluateDerivation({ drvRefOrHash: drvB.ref, cas: casB, sandbox, runners: { 'wasi-cas-v1': { [desc.ref]: runner } } })
       expect(evA.drvRef).toBe(evB.drvRef)
       expect(evA.outputRef).toBe(evB.outputRef)
       const resA = decodeVerifyResultNode((await casA.get(evA.outputHash, 'public'))!.bytes)
@@ -168,7 +168,7 @@ export default {
         cas: casA,
         sandbox,
         partition: 'public',
-        wasiRunners: { [desc.ref]: runner },
+        runners: { 'wasi-cas-v1': { [desc.ref]: runner } },
         saltKeys: (g, e) => g === 'default' && e === 0 ? epochKey : null,
       })
       const resPriv = decodeVerifyResultNode((await casA.get(evPriv.outputHash, 'public'))!.bytes)
@@ -225,7 +225,7 @@ export const ledger = {
         verifiable: true,
       })
 
-      const ev = await evaluateDerivation({ drvRefOrHash: drv.ref, cas, sandbox, wasiRunners: { [NANODA_VERIFIER_REF]: runner } })
+      const ev = await evaluateDerivation({ drvRefOrHash: drv.ref, cas, sandbox, runners: { 'wasi-cas-v1': { [NANODA_VERIFIER_REF]: runner } } })
       const res = decodeVerifyResultNode((await cas.get(ev.outputHash, 'public'))!.bytes)
       expect(res.verdict).toBe('proved')
       expect(res.specRef).toBe(extracted.contractRef)
@@ -251,7 +251,7 @@ export const ledger = {
         limits: { maxMemoryBytes: 64 * 1024 * 1024, maxFuel: DEFAULT_NANODA_MAX_FUEL },
         verifiable: true,
       })
-      const evTampered = await evaluateDerivation({ drvRefOrHash: drvTampered.ref, cas, sandbox, wasiRunners: { [NANODA_VERIFIER_REF]: runner } })
+      const evTampered = await evaluateDerivation({ drvRefOrHash: drvTampered.ref, cas, sandbox, runners: { 'wasi-cas-v1': { [NANODA_VERIFIER_REF]: runner } } })
       const resTampered = decodeVerifyResultNode((await cas.get(evTampered.outputHash, 'public'))!.bytes)
       expect(resTampered.verdict).toBe('refuted')
       expect(resTampered.reason).toBe('body_lean_mismatch')

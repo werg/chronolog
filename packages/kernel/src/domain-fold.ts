@@ -187,7 +187,7 @@ export interface GuestStanding {
 
 export type ForkScope = 'log' | { readonly domain: string } | { readonly topic: string }
 export type ForkLifetime = 'in-memory' | 'local' | 'ephemeral' | 'persistent'
-export type ForkBaseCut = 'local' | 'settled'
+export type ForkBaseCut = 'local' | 'current'
 
 export interface ForkDescriptor {
   readonly scope: ForkScope

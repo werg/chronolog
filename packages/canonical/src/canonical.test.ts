@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest'
 import {
   DEFAULT_DECODE_LIMITS, HASH_DOMAINS, assertCanonicalCbor, bytesToHex,
   decodeCanonicalCbor, domainSeparatedBytes, encodeCanonicalCbor,
-  hashDomain, sha256, utf8,
+  hashDomainSync, sha256, utf8,
 } from './index.js'
 
 describe('canonical primitives', () => {
@@ -56,8 +56,8 @@ describe('canonical primitives', () => {
     expect(new Set(Object.values(HASH_DOMAINS)).size).toBe(Object.keys(HASH_DOMAINS).length)
     const framed = domainSeparatedBytes('schema', Uint8Array.of(7))
     expect(new DataView(framed.buffer).getUint32(0, false)).toBe(utf8(HASH_DOMAINS.schema).length)
-    expect(await hashDomain('schema', Uint8Array.of(1))).not.toEqual(await hashDomain('schema', Uint8Array.of(2)))
-    expect(await hashDomain('schema', Uint8Array.of(1))).not.toEqual(await hashDomain('transaction', Uint8Array.of(1)))
+    expect(hashDomainSync('schema', Uint8Array.of(1))).not.toEqual(hashDomainSync('schema', Uint8Array.of(2)))
+    expect(hashDomainSync('schema', Uint8Array.of(1))).not.toEqual(hashDomainSync('transaction', Uint8Array.of(1)))
   })
 
   it('hashes only the supplied Buffer byte range, including an empty view', async () => {

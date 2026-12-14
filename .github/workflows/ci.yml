@@ -99,11 +99,10 @@ jobs:
             execFileSync(rustup, ["toolchain", "install", m[1], "--profile", "minimal", "--no-self-update"], { stdio: "inherit" });
           '
           node tools/protocol-cargo.mjs fetch --locked --manifest-path protocols/Cargo.toml
-      - name: Verify public signal, authority, pack, standalone, and session artifacts
+      - name: Verify public signal, pack, standalone, and session artifacts
         run: |
           pnpm package:signals
           pnpm test:signals-package
-          pnpm package:authority
           pnpm package:session
           node tools/package-peer-session.mjs --no-native-rtc --output artifacts/peer-session-relay
           pnpm package:pack
@@ -118,7 +117,6 @@ jobs:
             coverage/coverage-summary.json
             artifacts/signals/*.tgz
             artifacts/signals/*.consumer.json
-            artifacts/authority/*.tgz
             artifacts/peer-session/*.tgz
             artifacts/peer-session/package/provenance.json
             artifacts/peer-session-relay/*.tgz

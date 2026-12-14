@@ -106,7 +106,7 @@
   {
     "id": "peers-dial-without-backoff",
     "source": "packages/peer-session/src/log-peer-mesh.ts",
-    "find": "    const delay = Math.max(minimumMs, Math.min(this.#retryMax, this.#retryBase * 2 ** Math.min(failures - 1, 20)) * (1 + Math.random() / 4))",
+    "find": "    const delay = Math.max(minimumMs, backoffMs(failures - 1, { baseMs: this.#retryBase, maxMs: this.#retryMax, jitter: 0.25 }))",
     "replace": "    const delay = Math.max(minimumMs, this.#retryBase)",
     "suite": "packages/peer-session/src/log-peer-mesh.test.ts",
     "test": "backs off dialing a peer it can never reach: dial attempts grow with the log of the time, and so do relayed bytes"

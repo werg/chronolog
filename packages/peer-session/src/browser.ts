@@ -52,6 +52,8 @@ export {
   type AuthorityPolicy,
 } from '@chronolog/protocol'
 export { followObservation } from './sharing.js'
+// A page's settlement policies, as `createLog` takes them (docs/FINALITY.md)
+export { DEFAULT_SETTLEMENT, resolveSettlement, notaryPolicy, committeePolicy, type SettlementPolicy, type ResolvedSettlement } from './log-anchors.js'
 export {
   createCrossLogWatcher,
   type CrossLogWatchMode,
