@@ -440,7 +440,10 @@ export class PageFollower {
     this.#reader ??= (async () => {
       const [{ LogSession }, { createLogIdentity }] = await Promise.all([import('./log-session.js'), import('./log-session-identity.js')])
       const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-      const session = new LogSession({ logId: this.#genesis.logId, identity: this.#identity ?? createLogIdentity(), host: this.#sourceHost, domains: this.#genesis.domains,
+      // A follower reads what any visitor reads: the source's public domains (its outbox among them).
+      // A key-group domain is a members' read; asking for it would only be refused.
+      const domains = this.#genesis.domains.filter(d => d.label === 'public')
+      const session = new LogSession({ logId: this.#genesis.logId, identity: this.#identity ?? createLogIdentity(), host: this.#sourceHost, domains,
         modules: { cas, sandbox: this.#host.sandbox } })
       await session.bootFromHost()
       return { session, cas }

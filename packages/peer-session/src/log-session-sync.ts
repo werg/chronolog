@@ -193,7 +193,11 @@ export async function syncWithHostOnce(session: LogSessionSyncAccess, afterBoot?
     }
     await session.pullAuthority()
     let pulledCount = 0
-    await Promise.all([...session.domainSpecs.keys()].map(async domain => {
+    // A key-group domain is a read of the log's readers: a device the authority names no reader
+    // (a visitor, a device still joining) would only be refused it, on every sync.
+    const reader = session.authorityView === null || session.authorityAllowsMe('read')
+    const readable = [...session.domainSpecs].filter(([, spec]) => reader || spec.label === 'public').map(([domain]) => domain)
+    await Promise.all(readable.map(async domain => {
       try { const added = await session.pullDomain(domain); pulledCount += added } catch (err) {
         if (!errorMessage(err).startsWith('PULL_UNAUTHORIZED')) throw err
         rejected.push({ factId: `domain:${domain}`, code: 'PULL_UNAUTHORIZED', reason: errorMessage(err) })
