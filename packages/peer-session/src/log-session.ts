@@ -1706,13 +1706,14 @@ export class LogSession {
 
   /**
    * Hold the key of each epoch this device is starting that the authority now shows under the key's
-   * commitment, and forget one whose epoch shows another key; drop the key of an epoch this device
-   * started that the authority no longer shows under it (another device's epoch of that number came
-   * first, or the fact left the fold). Runs in the same synchronous step as each change of the
-   * authority's fold, so no reader ever sees this device's own epoch without its key.
+   * commitment, and forget one whose epoch shows another key. Then check every held key against the
+   * commitment the fold names for its epoch (`#dropStaleGroupKeys`), and drop the key of an epoch this
+   * device started that left the fold (its fact refused after this device folded it). Runs in the
+   * same synchronous step as each change of the authority's fold (on open too: a restore folds the
+   * stored authority after loading the stored keys), so no reader ever sees this device's own epoch
+   * without its key, or a key the log does not name.
    */
   #settleStartedKeys(): void {
-    if (this.#startingKeys.size === 0 && this.#startedKeys.size === 0) return
     const groups = this.#authorityView?.latest().registers.groups
     if (groups === undefined) return
     for (const [commitment, s] of this.#startingKeys) {
@@ -1724,17 +1725,50 @@ export class LogSession {
       this.#startedKeys.set(`${s.group}@${s.epoch}`, { group: s.group, epoch: s.epoch, commitment })
     }
     for (const [id, s] of this.#startedKeys) {
-      if (groups.get(s.group)?.commitments.get(s.epoch) === s.commitment) continue
+      const named = groups.get(s.group)?.commitments.get(s.epoch)
+      if (named === s.commitment) continue
       this.#startedKeys.delete(id)
+      // Another device's epoch of that number: the check below drops the key, as any stale key
+      if (named !== undefined) continue
+      // The epoch left the fold: no commitment names this key any more
       const held = this.#groupKeys.get(s.group)?.get(s.epoch)
-      // A key that came for the epoch since (the winner's, from its lockbox) is kept
-      if (held === undefined || epochKeyCommitment(held) !== s.commitment) continue
-      this.#groupKeys.get(s.group)!.delete(s.epoch)
-      this.#pseudonymSeeds.delete(id)
-      this.#store?.deleteGroupKey(s.group, s.epoch)
+      if (held !== undefined && this.#commitmentOf(held) === s.commitment) this.#dropGroupKey(s.group, s.epoch)
+    }
+    this.#dropStaleGroupKeys(groups)
+  }
+
+  /**
+   * Delete every held key whose epoch the fold names another commitment for: a key of an epoch
+   * another device's rotation took first (this device's own, kept across a reopen, included), or
+   * any other stale key. The device then waits for the right one (`awaitingKeys`), as for any key
+   * it lacks. A key of an epoch the fold does not name yet is kept.
+   */
+  #dropStaleGroupKeys(groups: ReadonlyMap<string, { readonly commitments: ReadonlyMap<number, string> }>): void {
+    for (const [group, byEpoch] of this.#groupKeys) {
+      const commitments = groups.get(group)?.commitments
+      if (commitments === undefined) continue
+      for (const [epoch, key] of [...byEpoch]) {
+        const named = commitments.get(epoch)
+        if (named === undefined || named === this.#commitmentOf(key)) continue
+        this.#dropGroupKey(group, epoch)
+      }
     }
   }
 
+  /** Each held key's commitment, computed once per key. */
+  readonly #keyCommitments = new WeakMap<Uint8Array, string>()
+
+  #commitmentOf(key: Uint8Array): string {
+    let c = this.#keyCommitments.get(key)
+    if (c === undefined) this.#keyCommitments.set(key, (c = epochKeyCommitment(key)))
+    return c
+  }
+
+  #dropGroupKey(group: string, epoch: number): void {
+    this.#groupKeys.get(group)?.delete(epoch)
+    this.#pseudonymSeeds.delete(`${group}@${epoch}`)
+    this.#store?.deleteGroupKey(group, epoch)
+  }
 
   /**
    * With no service: check an authority fact against this device's authority at its author time,

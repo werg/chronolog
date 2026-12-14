@@ -898,6 +898,52 @@ describe('a key epoch this device starts', () => {
     const again = await LogApplicationSession.open({ genesis: p.genesis, identity: p.owner, host: ownerHost, store, syncIntervalMs: 0 })
     expect(p.held(again, 2)).toBe(epochKeyCommitment(theirs))
   }, 60_000)
+
+  it('a key this device started for an epoch another device took first is gone after a reopen, and the winner\'s key replaces it', async () => {
+    const { sealGroupLockbox, generateEpochKey, groupEpoch } = await import('./log-session.js')
+    const p = await rotationPage()
+    let delivered: Awaited<ReturnType<typeof sealGroupLockbox>> | null = null
+    const ownerHost = new Proxy(p.host, {
+      get(target, key) {
+        const value = Reflect.get(target, key, target) as unknown
+        if (typeof value !== 'function') return value
+        const fn = (value as (...args: unknown[]) => unknown).bind(target)
+        if (key === 'fetchLockbox') return async (...args: unknown[]) => delivered !== null && args[1] === p.group && args[2] === 2 && args[3] === p.owner.publicKeyHex ? delivered : fn(...args)
+        return fn
+      },
+    }) as unknown as LogServiceApi
+    const store = new MemoryBytesStore()
+    const a = await p.open(p.owner, { host: ownerHost, store })
+    await new Promise(resolve => setTimeout(resolve, 5))
+    await a.removeMember(p.carol.publicKeyHex)
+    const mine = p.held(a, 2)
+    expect(mine).toBe(p.onLog(a, 2))
+    const rotatedAt = a.session.authority!.latest().timeMs
+    await a.close()
+    // Reopened, it holds its own key of epoch 2 from the store
+    const again = await LogApplicationSession.open({ genesis: p.genesis, identity: p.owner, host: ownerHost, store, syncIntervalMs: 0 })
+    await again.sync()
+    expect(p.held(again, 2)).toBe(mine)
+    // Only now the admin's earlier epoch 2 reaches it from a peer: the stored key is no epoch's
+    const theirs = generateEpochKey()
+    await p.fromPeer(again, p.admin, rotatedAt - 1, [
+      { relation: 'revoke_device', principalHex: p.carol.publicKeyHex },
+      { relation: 'group_epoch', ...groupEpoch(p.group, theirs, 2) },
+    ])
+    expect(p.onLog(again, 2)).toBe(epochKeyCommitment(theirs))
+    expect(p.held(again, 2)).toBeNull()
+    expect(again.status.awaitingKeys).toBe(true)
+    expect(again.status.missingKeys).toContainEqual({ group: p.group, epoch: 2 })
+    delivered = await sealGroupLockbox({ logId: again.logId, group: p.group, epoch: 2, epochKey: theirs, recipientPublicKeyHex: p.owner.publicKeyHex, recipientWrapPublicKey: p.owner.wrapPublicKey })
+    expect(await again.session.fetchGroupKeys()).toBe(1)
+    expect(p.held(again, 2)).toBe(epochKeyCommitment(theirs))
+    expect(again.status.awaitingKeys).toBe(false)
+    // The dropped key stays gone from the store: the next reopen holds the winner's
+    await again.close()
+    const third = await LogApplicationSession.open({ genesis: p.genesis, identity: p.owner, host: ownerHost, store, syncIntervalMs: 0 })
+    expect(p.held(third, 2)).toBe(epochKeyCommitment(theirs))
+    expect(third.status.awaitingKeys).toBe(false)
+  }, 60_000)
 })
 
 describe('missing keys', () => {
