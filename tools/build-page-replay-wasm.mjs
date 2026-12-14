@@ -7,7 +7,7 @@ import { buildPinnedProgram } from './lib/pinned-program-wasm.mjs'
 
 await buildPinnedProgram({
   tool: 'tools/build-page-replay-wasm.mjs', name: 'page-replay', crate: 'rust/page-replay', artifact: 'chronolog_page_replay.wasm',
-  sources: ['rust/page-replay', 'proofs/sequence/page/core', 'proofs/sequence/core'],
+  sources: ['rust/page-replay', 'proofs/sequence/page/core', 'proofs/mldsa-air/plan'],
   // 8,192 facts of about 5.5 KB each, parsed, with room to spare
   maxMemory: 512 * 1024 * 1024,
   pkg: 'packages/materializer', constPrefix: 'PAGE_REPLAY',
