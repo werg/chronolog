@@ -72,11 +72,11 @@
     "test": "reconnects later and later while the service keeps closing streams right after they open"
   },
   {
-    "id": "recovery-service-positions-restart-at-zero",
+    "id": "recovery-service-old-layout-overwritten",
     "source": "packages/peer-session/src/log-service-runtime.ts",
-    "find": "(await this.#get<number>(LogStoreKeys.seq)) ?? (await this.#highestStoredPosition())",
+    "find": "(await this.#get<number>(LogStoreKeys.seq)) ?? (await this.#firstPosition(logId))",
     "replace": "(await this.#get<number>(LogStoreKeys.seq)) ?? 0",
     "suite": "packages/peer-session/src/log-service-legacy-positions.test.ts",
-    "test": "keeps every old entry when new facts arrive: a member's write folds on every device, warm and cold, to one state"
+    "test": "refuses a store whose entries were numbered per domain, writing nothing and losing no entry"
   }
 ]
