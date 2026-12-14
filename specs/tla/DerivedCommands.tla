@@ -6,12 +6,19 @@
 \* command may or may not have read the file it wrote; the claim may be honest or not; a replica
 \* may lack a content node (a host fault) until it fetches it.
 \*
+\* Releases are of two kinds. An irreversible release (a final read, an effect, an HTTP answer used
+\* for one) follows the replica's release policy, `always` by default: only an executed answer. A
+\* replica that opts out (`never`) releases a claimed one only once its claim's window closed
+\* unchallenged. A published checkpoint follows the checkpoint policy: under `never` it may rest on
+\* an unchallenged claim, since its readers trust the publisher's fold; under `always` it may not.
+\* Display never waits on either: what a replica shows is its fold, whatever its basis.
+\*
 \* Assumptions: execution is deterministic; a run that observes the same values computes the same
 \* output (read-set completeness); a dishonest claim that holds for the drive is challenged by some
 \* executing replica before its challenge window closes.
 EXTENDS Naturals
-VARIABLES out, basis, missing, challenged, closed, released, reads, seen, at, honest, standing
-vars == <<out, basis, missing, challenged, closed, released, reads, seen, at, honest, standing>>
+VARIABLES out, basis, missing, challenged, closed, released, reads, seen, at, honest, standing, published, effectVerify, checkpointVerify
+vars == <<out, basis, missing, challenged, closed, released, reads, seen, at, honest, standing, published, effectVerify, checkpointVerify>>
 Replicas == {"paranoid", "truster"}
 Standings == [roleOrPrincipal : BOOLEAN, accountListed : BOOLEAN, verifiedGuest : BOOLEAN,
               bannedAccount : BOOLEAN, guestWrites : BOOLEAN, openDeciders : BOOLEAN]
@@ -31,49 +38,57 @@ Init ==
   /\ missing \in [Replicas -> BOOLEAN]
   /\ challenged = FALSE /\ closed = FALSE
   /\ released = [r \in Replicas |-> FALSE]
+  /\ published = [r \in Replicas |-> FALSE]
+  /\ effectVerify \in {"always", "never"} /\ checkpointVerify \in {"always", "never"}
 Execute(r) ==
   /\ basis[r] = "none" /\ ~missing[r]
   /\ (r = "paranoid" \/ ~Valid \/ ~decider)
   /\ out' = [out EXCEPT ![r] = Truth(at)]
   /\ basis' = [basis EXCEPT ![r] = "executed"]
-  /\ UNCHANGED <<missing, challenged, closed, released, reads, seen, at, honest, standing>>
+  /\ UNCHANGED <<missing, challenged, closed, released, reads, seen, at, honest, standing, published, effectVerify, checkpointVerify>>
 FoldClaim(r) ==
   /\ basis[r] = "none" /\ r = "truster" /\ Valid /\ decider
   /\ out' = [out EXCEPT ![r] = Claimed]
   /\ basis' = [basis EXCEPT ![r] = "claimed"]
-  /\ UNCHANGED <<missing, challenged, closed, released, reads, seen, at, honest, standing>>
+  /\ UNCHANGED <<missing, challenged, closed, released, reads, seen, at, honest, standing, published, effectVerify, checkpointVerify>>
 Fetch(r) ==
   /\ missing[r]
   /\ missing' = [missing EXCEPT ![r] = FALSE]
-  /\ UNCHANGED <<out, basis, challenged, closed, released, reads, seen, at, honest, standing>>
+  /\ UNCHANGED <<out, basis, challenged, closed, released, reads, seen, at, honest, standing, published, effectVerify, checkpointVerify>>
 Challenge ==
   /\ ~challenged /\ ~closed /\ Valid /\ decider /\ Claimed # Truth(at)
   /\ \E r \in Replicas : basis[r] = "executed"
   /\ challenged' = TRUE
-  /\ UNCHANGED <<out, basis, missing, closed, released, reads, seen, at, honest, standing>>
+  /\ UNCHANGED <<out, basis, missing, closed, released, reads, seen, at, honest, standing, published, effectVerify, checkpointVerify>>
 Rewind(r) ==
   /\ basis[r] = "claimed" /\ challenged
   /\ out' = [out EXCEPT ![r] = "none"]
   /\ basis' = [basis EXCEPT ![r] = "none"]
-  /\ UNCHANGED <<missing, challenged, closed, released, reads, seen, at, honest, standing>>
+  /\ UNCHANGED <<missing, challenged, closed, released, reads, seen, at, honest, standing, published, effectVerify, checkpointVerify>>
 Close ==
   /\ ~closed /\ (honest \/ challenged \/ ~Valid \/ ~decider)
   /\ closed' = TRUE
-  /\ UNCHANGED <<out, basis, missing, challenged, released, reads, seen, at, honest, standing>>
+  /\ UNCHANGED <<out, basis, missing, challenged, released, reads, seen, at, honest, standing, published, effectVerify, checkpointVerify>>
 Release(r) ==
   /\ ~released[r] /\ out[r] # "none"
-  /\ (basis[r] = "executed" \/ (basis[r] = "claimed" /\ closed /\ ~challenged))
+  /\ (basis[r] = "executed" \/ (basis[r] = "claimed" /\ effectVerify = "never" /\ closed /\ ~challenged))
   /\ released' = [released EXCEPT ![r] = TRUE]
-  /\ UNCHANGED <<out, basis, missing, challenged, closed, reads, seen, at, honest, standing>>
+  /\ UNCHANGED <<out, basis, missing, challenged, closed, reads, seen, at, honest, standing, published, effectVerify, checkpointVerify>>
+Publish(r) ==
+  /\ ~published[r] /\ out[r] # "none"
+  /\ (basis[r] = "executed" \/ (basis[r] = "claimed" /\ checkpointVerify = "never" /\ ~challenged))
+  /\ published' = [published EXCEPT ![r] = TRUE]
+  /\ UNCHANGED <<out, basis, missing, challenged, closed, released, reads, seen, at, honest, standing, effectVerify, checkpointVerify>>
 Next ==
-  \/ \E r \in Replicas : Execute(r) \/ FoldClaim(r) \/ Fetch(r) \/ Rewind(r) \/ Release(r)
+  \/ \E r \in Replicas : Execute(r) \/ FoldClaim(r) \/ Fetch(r) \/ Rewind(r) \/ Release(r) \/ Publish(r)
   \/ Challenge \/ Close
 TypeOK ==
   /\ out \in [Replicas -> {"none", "accept", "reject"}]
   /\ basis \in [Replicas -> {"none", "executed", "claimed"}]
   /\ missing \in [Replicas -> BOOLEAN]
   /\ challenged \in BOOLEAN /\ closed \in BOOLEAN
-  /\ released \in [Replicas -> BOOLEAN]
+  /\ released \in [Replicas -> BOOLEAN] /\ published \in [Replicas -> BOOLEAN]
+  /\ effectVerify \in {"always", "never"} /\ checkpointVerify \in {"always", "never"}
   /\ reads \in BOOLEAN /\ seen \in 0..1 /\ at \in 0..1 /\ honest \in BOOLEAN /\ standing \in Standings
 \* A replica's result is final when it executed, or took a claim whose window closed unchallenged.
 Final(r) == basis[r] = "executed" \/ (basis[r] = "claimed" /\ closed /\ ~challenged)
@@ -82,7 +97,11 @@ NoBannedAccountClaim == \A r \in Replicas : basis[r] = "claimed" => ~standing.ba
 AllowlistRequiresCredential == \A r \in Replicas :
   (basis[r] = "claimed" /\ ~standing.roleOrPrincipal /\ ~standing.openDeciders) => standing.verifiedGuest
 ClaimRequiresDecider == \A r \in Replicas : basis[r] = "claimed" => decider
-NoReleaseFromChallengeableClaim == \A r \in Replicas : (released[r] /\ basis[r] = "claimed") => closed
+\* An irreversible release rests on a claim only when the replica opted out of verifying it, and the
+\* claim's window closed unchallenged.
+NoReleaseFromChallengeableClaim == \A r \in Replicas : (released[r] /\ basis[r] = "claimed") => (closed /\ effectVerify = "never")
+\* Under `always`, a published checkpoint rests on executed answers only.
+CheckpointUnderAlwaysExecuted == \A r \in Replicas : (published[r] /\ checkpointVerify = "always") => basis[r] = "executed"
 ReleasedIsExecutionResult == \A r \in Replicas : released[r] => out[r] = Truth(at)
 \* No fact is accepted on one replica and rejected on another, once both are final.
 FinalResultsAgree == \A r1, r2 \in Replicas : (Final(r1) /\ Final(r2)) => out[r1] = out[r2]

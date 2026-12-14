@@ -15,7 +15,16 @@ export interface ReactiveStatus { readonly phase: string; readonly database?: st
 /** What a live view reads of a change notice (`ApplicationChange`, `LogChange`). */
 export interface ReactiveChange { readonly kind: string; readonly changedTopics?: readonly string[]; readonly changedTables?: readonly string[] }
 export interface LiveViewSnapshot<Value, Revision extends ReactiveRevision = MaterializedRevision> { readonly revision: Revision; readonly value: Value; readonly stale?: boolean }
-export interface LiveView<Value, Revision extends ReactiveRevision = MaterializedRevision, Status extends ReactiveStatus = SessionStatus> { readonly snapshot: LiveViewSnapshot<Value, Revision> | null; readonly status: Status | null; readonly error: unknown; ready(options?: { readonly signal?: AbortSignal; readonly timeoutMs?: number }): Promise<LiveViewSnapshot<Value, Revision>>; refresh(): Promise<LiveViewSnapshot<Value, Revision>>; subscribe(listener: (value: LiveViewSnapshot<Value, Revision>) => void): () => void; close(): void }
+export interface LiveView<Value, Revision extends ReactiveRevision = MaterializedRevision, Status extends ReactiveStatus = SessionStatus> { readonly snapshot: LiveViewSnapshot<Value, Revision> | null; readonly status: Status | null; readonly error: unknown; ready(options?: { readonly signal?: AbortSignal; readonly timeoutMs?: number }): Promise<LiveViewSnapshot<Value, Revision>>; refresh(): Promise<LiveViewSnapshot<Value, Revision>>; subscribe(listener: (value: LiveViewSnapshot<Value, Revision>) => void): () => void
+  /**
+   * Stop rederiving on changes while nobody looks (a hidden panel, a scrolled-away feed): changes
+   * only mark the view stale. `ready()` and `refresh()` still read. `resume()` rederives once if
+   * anything changed meanwhile.
+   */
+  pause(): void
+  resume(): void
+  readonly paused: boolean
+  close(): void }
 export interface ReactiveReadView<Revision extends ReactiveRevision = ReactiveRevision> { readonly revision: Revision; release(): void | Promise<void> }
 /** A session a live view follows: a v2 `ApplicationSession`, a page log's `LogApplicationSession`, or a client of either. */
 export interface ReactiveSession<View extends ReactiveReadView = ApplicationReadView, Status extends ReactiveStatus = SessionStatus> { readView(options?: { readonly provisional?: boolean }): Promise<View>; onChange(listener: (change: ReactiveChange) => void): () => void; onStatus(listener: (value: Status) => void): () => void }
@@ -90,7 +99,7 @@ export function createLiveView<Value, View extends ReactiveReadView = Applicatio
     // Chain writes so an older snapshot never lands after a newer one.
     writes = writes.then(() => storage.setItem(persistKey, serialized)).catch(() => { /* quota: best effort */ })
   }
-  let status: Status | null = null, error: unknown = null, closed = false, dirty = false, running = false
+  let status: Status | null = null, error: unknown = null, closed = false, dirty = false, running = false, paused = false, missed = false
   const listeners = new Set<(snapshot: Snapshot) => void>(), waiters = new Set<{ resolve(value: Snapshot): void; reject(error: unknown): void }>()
   let stopChange: () => void = () => {}, stopStatus: () => void = () => {}
   const notify = (fn: () => void): void => { try { fn() } catch { /* Observers do not control the session. */ } }
@@ -129,7 +138,9 @@ export function createLiveView<Value, View extends ReactiveReadView = Applicatio
       }
     } finally { running = false; if (dirty && !closed) void run() }
   }
-  const invalidate = (): void => { dirty = true; void run() }
+  const invalidate = (): void => { dirty = true; missed = false; void run() }
+  /** A change: rederive now, or when resumed. */
+  const changed = (): void => { if (paused) missed = true; else invalidate() }
   const close = (): void => { if (closed) return; closed = true; stopChange(); stopStatus(); options.signal?.removeEventListener('abort', close); for (const waiter of waiters) waiter.reject(new Error('LIVE_VIEW_CLOSED')); waiters.clear(); listeners.clear() }
   const ready = (input: { readonly signal?: AbortSignal; readonly timeoutMs?: number } = {}): Promise<Snapshot> => {
     if (closed) return Promise.reject(new Error('LIVE_VIEW_CLOSED')); if (input.signal?.aborted) return Promise.reject(input.signal.reason); if (snapshot !== null && snapshot.stale !== true) return Promise.resolve(snapshot)
@@ -153,9 +164,9 @@ export function createLiveView<Value, View extends ReactiveReadView = Applicatio
         if (!change.changedTables.some(t => watchTables.has(t))) return
       }
     }
-    invalidate()
+    changed()
   })
-  stopStatus = session.onStatus(value => { const prevDb = status?.database, prevPresentation = status?.presentation; status = value; notify(() => options.onStatus?.(value)); if (value.phase === 'closed') close(); else if ((value.database === 'ready' && prevDb !== 'ready') || value.presentation !== prevPresentation) invalidate() })
+  stopStatus = session.onStatus(value => { const prevDb = status?.database, prevPresentation = status?.presentation; status = value; notify(() => options.onStatus?.(value)); if (value.phase === 'closed') close(); else if ((value.database === 'ready' && prevDb !== 'ready') || value.presentation !== prevPresentation) changed() })
   options.signal?.addEventListener('abort', close, { once: true }); if (options.signal?.aborted) close(); else invalidate()
   if (persistKey !== undefined && persistStorage !== undefined && !closed) {
     const paint = (raw: string | null): void => {
@@ -171,5 +182,7 @@ export function createLiveView<Value, View extends ReactiveReadView = Applicatio
       else void Promise.resolve(pending).then(paint, () => { /* unreadable: no warm paint */ })
     } catch { /* unreadable: no warm paint */ }
   }
-  return { get snapshot() { return snapshot }, get status() { return status }, get error() { return error }, ready, refresh() { snapshot = null; return ready() }, subscribe(listener) { if (closed) throw new Error('LIVE_VIEW_CLOSED'); listeners.add(listener); if (snapshot !== null) notify(() => listener(snapshot!)); return () => { listeners.delete(listener) } }, close }
+  const pause = (): void => { paused = true }
+  const resume = (): void => { if (!paused) return; paused = false; if (missed) invalidate() }
+  return { get snapshot() { return snapshot }, get status() { return status }, get error() { return error }, get paused() { return paused }, pause, resume, ready, refresh() { snapshot = null; return ready() }, subscribe(listener) { if (closed) throw new Error('LIVE_VIEW_CLOSED'); listeners.add(listener); if (snapshot !== null) notify(() => listener(snapshot!)); return () => { listeners.delete(listener) } }, close }
 }

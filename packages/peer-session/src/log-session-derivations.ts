@@ -40,6 +40,8 @@ const loadDerivationModule = (): Promise<DerivationModule> => {
 export interface LogSessionDerivationsAccess {
   readonly claimFacts: Map<string, { readonly fact: SignedFact; readonly timeMs: number }>
   readonly now: () => number
+  /** Run work that executes derivations, fetching the content it reaches for (`LogSession.#withContent`). */
+  withContent<T>(work: () => Promise<T>): Promise<T>
   derivationClaims: DerivationClaimIndex | null
   claimBacklog: SignedFact[] | null
   readonly authorityView: LogAuthorityView | null
@@ -233,7 +235,7 @@ export async function verifyForRelease(session: LogSessionDerivationsAccess, dom
       if (policy === 'never' || !table.hasClaimed) continue
       if (!table.executes) return false
       const seed = typeof policy === 'object' ? policy.seed ?? session.identity.publicKeyHex : ''
-      await table.verifyClaimed(policy === 'always' ? undefined : answer => sampled(seed, answer.keys.drvHash, policy.sample))
+      await session.withContent(() => table.verifyClaimed(policy === 'always' ? undefined : answer => sampled(seed, answer.keys.drvHash, policy.sample)))
     }
     if (!session.overturnedDomains.has(domain)) return true
     await session.rebuildDomainEngineNow(domain)

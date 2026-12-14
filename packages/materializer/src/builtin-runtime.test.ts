@@ -1,5 +1,5 @@
-import { describe, expect, it } from 'vitest'
-import { BuiltinRuntime, type BuiltinContent, type BuiltinProvider, type MachineBuiltinDriver } from './builtin-runtime.js'
+import { describe, expect, it, vi } from 'vitest'
+import { BuiltinRuntime, defaultSaveData, type BuiltinContent, type BuiltinProvider, type MachineBuiltinDriver } from './builtin-runtime.js'
 
 const ID = 'machine@test'
 
@@ -56,6 +56,20 @@ describe('BuiltinRuntime', () => {
     expect(runtime.provides('chronolog:machine', ID)).toBe(true)
     expect(runtime.provides('chronolog:machine', 'machine@other')).toBe(false)
     expect(runtime.provides('chronolog:crypto', 'crypto@5')).toBe(false)
+  })
+
+  it('saves data by default when the device asks to, or on a 2G connection', () => {
+    try {
+      for (const [connection, saves] of [[undefined, false], [{ saveData: true }, true], [{ effectiveType: '4g' }, false], [{ effectiveType: '3g' }, false],
+        [{ effectiveType: '2g' }, true], [{ effectiveType: 'slow-2g' }, true]] as const) {
+        vi.stubGlobal('navigator', { connection })
+        expect(defaultSaveData()).toBe(saves)
+      }
+      vi.stubGlobal('navigator', { connection: { effectiveType: 'slow-2g' } })
+      const { provider: p, loads } = provider()
+      new BuiltinRuntime({ providers: [p], schedule: now }).prefetch(['chronolog:machine'], 'explicit')
+      expect(loads()).toBe(0)
+    } finally { vi.unstubAllGlobals() }
   })
 
   it('prefetches at low priority, and never under save-data or when prefetching is off', async () => {

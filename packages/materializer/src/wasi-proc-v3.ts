@@ -13,6 +13,7 @@ import {
   type BlobDagReader,
   parseCasRef,
   readBlobDagSync,
+  openBlobDagSync,
   sha1Hex,
   tryParseCasRef,
   type CasPartition,
@@ -363,30 +364,65 @@ export function resolveExecutableWasm(
   readonly toolEnv?: Readonly<Record<string, string>>
   readonly limits?: ChronologProgramLimits
 } {
+  const named = executableEntry(cas, refOrHash, partition, binName)
+  if (named.bytes !== undefined) return { wasmHash: named.wasmHash, bytes: named.bytes }
+  const bytes = readBlobDagSync(cas, named.wasmHash, partition, missingInTree(named.root))
+  if (!named.packaged && !isWasmMagic(bytes)) throw new Error('PKG_NODE_INVALID')
+  return {
+    wasmHash: named.wasmHash, bytes,
+    ...(named.toolEnv !== undefined ? { toolEnv: named.toolEnv } : {}),
+    ...(named.limits !== undefined ? { limits: named.limits } : {}),
+  }
+}
+
+/**
+ * The module hash, tool environment and limits `resolveExecutableWasm` resolves, reading the
+ * package node and never the module's bytes (a blob's first chunk at most, to see it is Wasm): what
+ * binding a proof to its programs needs (docs/LAZY_REPLICAS.md).
+ */
+export function resolveExecutableIdentity(
+  cas: ContentAddressedStore,
+  refOrHash: string,
+  partition: CasPartition | 'any',
+  binName?: string,
+): { readonly wasmHash: string; readonly toolEnv?: Readonly<Record<string, string>>; readonly limits?: ChronologProgramLimits } {
+  const named = executableEntry(cas, refOrHash, partition, binName)
+  if (named.bytes === undefined && !named.packaged) {
+    const head = new Uint8Array(4)
+    openBlobDagSync(cas, named.wasmHash, partition, missingInTree(named.root)).readInto(0, head)
+    if (!isWasmMagic(head)) throw new Error('PKG_NODE_INVALID')
+  }
+  return {
+    wasmHash: named.wasmHash,
+    ...(named.toolEnv !== undefined ? { toolEnv: named.toolEnv } : {}),
+    ...(named.limits !== undefined ? { limits: named.limits } : {}),
+  }
+}
+
+/** Which module a program reference names: a Wasm leaf (with its bytes), a blob, or a package's entry. */
+function executableEntry(
+  cas: ContentAddressedStore,
+  refOrHash: string,
+  partition: CasPartition | 'any',
+  binName?: string,
+): {
+  readonly root: string; readonly wasmHash: string; readonly packaged: boolean; readonly bytes?: Uint8Array
+  readonly toolEnv?: Readonly<Record<string, string>>; readonly limits?: ChronologProgramLimits
+} {
   const hash = tryParseCasRef(refOrHash) ?? refOrHash
   if (!HEX64_RE.test(hash)) throw new Error(`WASI_PROC_V3_INVALID_HASH:${refOrHash}`)
-  const onMissing = missingInTree(hash)
   const node = cas.getSyncView(hash, partition)
-  if (node === null) return onMissing(hash)
-  if (isWasmMagic(node.bytes)) {
-    return { wasmHash: hash, bytes: node.bytes }
-  }
+  if (node === null) return missingInTree(hash)(hash)
+  if (isWasmMagic(node.bytes)) return { root: hash, wasmHash: hash, packaged: false, bytes: node.bytes }
   const pkg = tryDecodePackageNode(node.bytes)
-  if (pkg === null) {
-    const blobBytes = readBlobDagSync(cas, hash, partition, onMissing)
-    if (!isWasmMagic(blobBytes)) throw new Error('PKG_NODE_INVALID')
-    return { wasmHash: hash, bytes: blobBytes }
-  }
+  if (pkg === null) return { root: hash, wasmHash: hash, packaged: false }
   const bin = pkg.tool?.bin
   const binEntry = binName !== undefined && bin !== undefined && Object.hasOwn(bin, binName) ? bin[binName] : undefined
   const firstBin = pkg.tool?.bin !== undefined ? Object.values(pkg.tool.bin)[0] : undefined
   const entry = binEntry ?? pkg.wasm?.entry ?? firstBin ?? pkg.exports['.']
   if (entry === undefined || pkg.files[entry] === undefined) throw new Error('WASI_PROC_V3_PKG_ENTRY_MISSING')
-  const entryHash = parseCasRef(pkg.files[entry])
-  const entryBytes = readBlobDagSync(cas, entryHash, partition, onMissing)
   return {
-    wasmHash: entryHash,
-    bytes: entryBytes,
+    root: hash, wasmHash: parseCasRef(pkg.files[entry]), packaged: true,
     ...(pkg.tool?.env !== undefined ? { toolEnv: pkg.tool.env } : {}),
     ...(pkg.tool?.limits !== undefined ? { limits: pkg.tool.limits } : {}),
   }

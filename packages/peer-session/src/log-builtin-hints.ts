@@ -8,18 +8,21 @@
  *   (`BootResponse.prefetch`);
  * - recent: a builtin programs on this log used on this device in the last `RECENT_USE_MS`;
  * - declared: a builtin the log's bound programs import (their module closure, among the builtins
- *   the binding grants), as soon as the bindings are known, before the domains fold. A binding
- *   with machine derivations (`config.derive.descriptors`, profile `riscv-linux-v1`) declares the
- *   machine: its descriptors (emulator, device-host package and imports) are fetched at high
- *   priority under `execute`, low under `trust`, never under `claims-only`. Other derivation
- *   profiles, including direct WASI commands, do not load a machine provider.
+ *   the binding grants), as soon as the bindings are known, before the domains fold. The scan
+ *   fetches each module it reaches alone, never the rest of the import map. A binding with
+ *   machine derivations (`config.derive.descriptors`, profile `riscv-linux-v1`) declares the
+ *   machine: under `execute` its descriptors (emulator, device-host package and imports) are
+ *   fetched at high priority; a trusting replica reads the descriptor nodes alone and takes
+ *   others' claims (docs/LAZY_REPLICAS.md). Other derivation profiles, including direct WASI
+ *   commands, do not load a machine provider.
  *
  * Content (machine images, `BuiltinProvider.content`), only for a vm topic (a binding that may
  * derive) this device will run soon:
  * - it authored a command on the topic in the last `RECENT_USE_MS` (the sessions those commands
- *   name select whose machine images), or
- * - its derive policy runs machines (`execute`, or `attest` on) and the boot answer's tail (facts
- *   after the checkpoints, public domains) holds a command on the topic it has not folded yet.
+ *   name select whose machine images), or its user acts on the topic (`session.demand`), or
+ * - its derive policy runs every machine step (`execute`; attesting under `trust` does not) and the
+ *   boot answer's tail (facts after the checkpoints, public domains) holds a command on the topic
+ *   it has not folded yet.
  * A topic that is merely bound, or that others ran (a claim from someone else), fetches nothing.
  */
 import type { BytesStore, ContentAddressedStore } from '@chronolog/records'
@@ -144,13 +147,17 @@ export class LogBuiltinHints {
     const provider = this.#o.builtins.provider('chronolog:machine')
     if (provider?.content === undefined) return
     const policy = this.#o.derive?.policy ?? { mode: 'execute' as const }
-    const runsHere = policy.mode === 'execute' || this.#o.derive?.attest === true || this.#o.derive?.attest === 'deferred'
+    // Attesting does not run others' steps under trust: it takes their claims, so only an executing
+    // replica fetches images for the tail; anyone fetches them for its own recent runs
+    const runsHere = policy.mode === 'execute'
     const since = this.#o.now() - RECENT_USE_MS
     const topics = []
     for (const b of this.#vmBindings()) {
       const ran = this.#memory.runs[b.topic]
       const recent = ran !== undefined && ran.at >= since
-      if (!recent && !(runsHere && this.#tailTopics.has(b.topic))) continue
+      // The user acts on the topic (`demand`): it will run here soon
+      const acting = this.#o.session.demand.actsOn(b.domain, [b.topic])
+      if (!recent && !acting && !(runsHere && this.#tailTopics.has(b.topic))) continue
       let state: unknown
       try { state = this.#o.session.getEngine(b.domain).getTopicState(b.topic) } catch { continue }
       topics.push({ domain: b.domain, topic: b.topic, state, ranSessions: recent ? ran.sessions : [] })
@@ -213,7 +220,9 @@ export class LogBuiltinHints {
       const descriptors = bindingDerivations(b)
       const machines = descriptors === null ? { refs: [], complete: true } : await this.#machineRefs(descriptors, policy.mode !== 'claims-only')
       this.#machineDescriptors.set(b.programHash, machines.refs)
-      if (machines.refs.length > 0 && builtins.provider('chronolog:machine') !== undefined && policy.mode !== 'claims-only' && builtins.prefetching) {
+      // Only a replica that executes runs machines it did not ask for: a trusting one takes their
+      // claims, and fetches images for its own recent runs (afterSync) or when asked (bootAnswer)
+      if (machines.refs.length > 0 && builtins.provider('chronolog:machine') !== undefined && policy.mode === 'execute' && builtins.prefetching) {
         found.add('chronolog:machine')
         const items = machines.refs.map(hashOf).filter((h): h is string => h !== null).map(root => ({ root, label: 'Machine emulator' }))
         builtins.prefetchContent('chronolog:machine', items, this.#fetcher, { reason: 'declared', priority: policy.mode === 'execute' ? 'high' : 'low' })
@@ -222,11 +231,11 @@ export class LogBuiltinHints {
         if (machines.complete) this.#scanned.add(b.programHash)
         continue
       }
-      // The program's code is small and the fold fetches it next anyway: fetch it now to read it
-      const refs = [b.module, ...Object.values(b.imports)].map(hashOf).filter((h): h is string => h !== null)
-      await this.#o.session.fetchContent(refs).catch(() => 0)
+      // Read the modules the program imports, each fetched alone as the walk reaches it: never the
+      // rest of its import map (a map can name every standard module)
       const granted = Object.keys(b.builtins).length > 0 ? b.builtins : DEFAULT_PROGRAM_BUILTINS
-      const need = await moduleBuiltins(this.#o.cas, b.module, b.imports, granted)
+      const need = await moduleBuiltins(this.#o.cas, b.module, b.imports, granted,
+        hash => this.#o.session.fetchContent([hash], undefined, { links: false, signal: this.#lifetime.signal }))
       for (const name of need.builtins) found.add(name)
       if (!need.incomplete && machines.complete) this.#scanned.add(b.programHash)
     }

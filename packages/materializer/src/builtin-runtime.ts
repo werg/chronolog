@@ -149,8 +149,8 @@ export interface BuiltinRuntimeOptions {
    */
   readonly prefetch?: boolean
   /**
-   * Skip prefetches (the user asked to save data). Default: `navigator.connection.saveData`, read at
-   * each prefetch.
+   * Skip prefetches (the user asked to save data). Default: `navigator.connection.saveData`, or an
+   * `effectiveType` of `2g` or `slow-2g`, read at each prefetch.
    */
   readonly saveData?: boolean | (() => boolean)
   /** Runs low-priority work (default: `requestIdleCallback` where present, else a macrotask). */
@@ -174,9 +174,10 @@ interface Entry {
   demanded: boolean
 }
 
-function defaultSaveData(): boolean {
-  const connection = (globalThis as { navigator?: { connection?: { saveData?: unknown } } }).navigator?.connection
-  return connection?.saveData === true
+/** Whether the device asks to save data: its setting, or a 2G connection where a prefetch costs minutes. */
+export function defaultSaveData(): boolean {
+  const connection = (globalThis as { navigator?: { connection?: { saveData?: unknown; effectiveType?: unknown } } }).navigator?.connection
+  return connection?.saveData === true || connection?.effectiveType === '2g' || connection?.effectiveType === 'slow-2g'
 }
 
 function defaultSchedule(work: () => void): void {

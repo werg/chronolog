@@ -25,21 +25,36 @@ function fakeSqlite(): { provider: BuiltinProvider<'chronolog:sqlite'>; loads: (
   return { loads: () => loads, provider: { builtin: 'chronolog:sqlite', id: SQLITE_PROVIDER_ID, label: 'SQLite', load: async () => { loads++; return { builtinId: SQLITE_PROVIDER_ID } as never } } }
 }
 
-/** What the hints read of a session: its bindings, topic states, and content fetches. */
-function stubSession(bindings: readonly BindRegister[], states: Readonly<Record<string, unknown>> = {}) {
+/**
+ * What the hints read of a session: its bindings, topic states, and content fetches. With `remote`,
+ * a fetch copies the named nodes (alone, or with what they link) from it into `local`.
+ */
+function stubSession(bindings: readonly BindRegister[], states: Readonly<Record<string, unknown>> = {}, remote?: { from: ContentAddressedStore; into: ContentAddressedStore }) {
   const fetched: { hashes: readonly string[]; links: boolean }[] = []
+  const acting = new Set<string>()
+  const code: { hash: string; links: boolean }[] = []
+  const copy = async (hash: string, links: boolean): Promise<void> => {
+    const node = await remote?.from.get(hash, 'any')
+    if (node == null || remote === undefined) return
+    remote.into.putSync(node.bytes, node.links, 'public')
+    if (links) for (const link of node.links) await copy(link, true)
+  }
   const session = {
     bindings: () => bindings,
+    demand: { actsOn: (_domain: string, topics: readonly string[]) => topics.some(t => acting.has(t)) },
     getEngine: () => ({ getTopicState: (topic: string) => states[topic] ?? null }),
     fetchContent: async (hashes: readonly string[], _limits?: unknown, progress?: { onBytes?: (n: number) => void; links?: false }) => {
       // A program's own code (read to see what it imports) is not a prefetch
-      if (progress === undefined) return 0
+      if (progress?.onBytes === undefined) {
+        for (const hash of hashes) { code.push({ hash, links: progress?.links !== false }); await copy(hash, progress?.links !== false) }
+        return 0
+      }
       fetched.push({ hashes, links: progress.links !== false })
       progress?.onBytes?.(1000)
       return hashes.length
     },
   }
-  return { session: session as unknown as LogSession, fetched }
+  return { session: session as unknown as LogSession, fetched, code, acting }
 }
 
 const settle = () => new Promise(resolve => setTimeout(resolve, 5))
@@ -55,11 +70,12 @@ async function hintsFor(options: {
   saveData?: boolean
   prefetch?: readonly string[] | false
   clock?: () => number
+  remote?: ContentAddressedStore
 }) {
   const sqlite = fakeSqlite()
   const builtins = new BuiltinRuntime({ providers: [sqlite.provider, machineProvider()], schedule: now, saveData: options.saveData ?? false })
-  const { session, fetched } = stubSession(options.bindings, options.states)
   const cas = options.cas ?? new ContentAddressedStore({ store: new MemoryBytesStore() })
+  const { session, fetched, code, acting } = stubSession(options.bindings, options.states, options.remote === undefined ? undefined : { from: options.remote, into: cas })
   cas.putSync(MACHINE_DESCRIPTOR, [], 'public')
   const policy = options.policy === undefined || options.policy === 'execute' ? { mode: 'execute' as const } : { mode: options.policy, trustedSigners: new Set<string>(), threshold: 1 }
   const hints = new LogBuiltinHints({
@@ -69,7 +85,7 @@ async function hintsFor(options: {
   })
   await hints.open()
   await settle()
-  return { hints, builtins, fetched, sqliteLoads: sqlite.loads }
+  return { hints, builtins, fetched, code, acting, sqliteLoads: sqlite.loads }
 }
 
 const vmBinding = binding({ topic: 'vm', domain: 'app', module: `cas:sha256-${hex(9)}`, imports: {}, config: { derive: { descriptors: [`cas:sha256-${DESCRIPTOR}`] } } })
@@ -97,6 +113,20 @@ describe('page-log builtin hints', () => {
     // A binding that names its builtins and leaves SQLite out declares none
     const denied = await hintsFor({ bindings: [binding({ ...sql, builtins: { 'chronolog:crypto': 'crypto@5' } })], cas })
     expect(denied.sqliteLoads()).toBe(0)
+  })
+
+  it('declared: the scan fetches only the modules the program imports, each alone, never the rest of its import map', async () => {
+    const remote = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const imports = await seedStandardModules(remote)
+    const sql = binding({ topic: 'db', domain: 'app', module: imports['chronolog/sql']!, imports })
+    const { code, sqliteLoads } = await hintsFor({ bindings: [sql], remote })
+    expect(sqliteLoads()).toBe(1)
+    expect(code.length).toBeGreaterThan(0)
+    expect(code.every(c => !c.links)).toBe(true)
+    expect(code[0]!.hash).toBe(imports['chronolog/sql']!.slice('cas:sha256-'.length))
+    // The map names every standard module; the program imports few of them
+    expect(code.length).toBeLessThan(Object.keys(imports).length)
+    expect(code.map(c => c.hash)).not.toContain(imports['chronolog/crdt']!.slice('cas:sha256-'.length))
   })
 
   it('explicit and the service: the option and the boot answer prefetch code; save-data and prefetch: false prefetch nothing', async () => {
@@ -154,14 +184,25 @@ describe('page-log builtin hints', () => {
     expect(fetched).toEqual([])
   })
 
-  it('a run in the boot tail fetches the images when this device executes (or attests), not under trust', async () => {
-    for (const [options, expected] of [[{}, [DESCRIPTOR, IMAGE]], [{ policy: 'trust' as const, attest: true }, [DESCRIPTOR, IMAGE]], [{ policy: 'trust' as const }, [DESCRIPTOR]]] as const) {
+  it('a run in the boot tail fetches the images when this device executes, not under trust even when it attests', async () => {
+    for (const [options, expected] of [[{}, [DESCRIPTOR, IMAGE]], [{ policy: 'trust' as const, attest: true }, []], [{ policy: 'trust' as const }, []]] as const) {
       const { hints, fetched } = await hintsFor({ bindings: [vmBinding], states: { vm: vmState }, ...options })
       hints.bootAnswer(tail('vm'))
       hints.afterSync()
       await settle()
       expect(fetchedRoots(fetched)).toEqual(expected)
     }
+  })
+
+  it('a topic the user acts on fetches its images under trust; one merely bound does not', async () => {
+    const { hints, fetched, acting } = await hintsFor({ bindings: [vmBinding], states: { vm: vmState }, policy: 'trust' })
+    hints.afterSync()
+    await settle()
+    expect(fetchedRoots(fetched)).toEqual([])
+    acting.add('vm')
+    hints.afterSync()
+    await settle()
+    expect(fetchedRoots(fetched)).toContain(IMAGE)
   })
 
   it('this device\'s recent runs fetch the image and the sessions it ran, remembered across reopen for 14 days', async () => {
@@ -184,8 +225,8 @@ describe('page-log builtin hints', () => {
     const later = await hintsFor({ bindings: [vmBinding], states: { vm: vmState }, policy: 'trust', store, clock: () => t })
     later.hints.afterSync()
     await settle()
-    // The descriptor still (a trusting replica may run it), no images
-    expect(fetchedRoots(later.fetched)).toEqual([DESCRIPTOR])
+    // Neither the emulator nor images: a trusting replica takes others' claims
+    expect(fetchedRoots(later.fetched)).toEqual([])
   })
 
   it('a working set (hotPages) comes first, page by page, and the rest is left to on-demand fetches', async () => {
