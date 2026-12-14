@@ -3,6 +3,7 @@ import { WASI_EXT_IMPORT_MODULE } from '../../packages/materializer/src/wasm-ins
 import binaryen from 'binaryen'
 import { bytesToHex, sha256Sync } from '../../packages/canonical/src/index.js'
 import { instrumentWasmModule, lowerWasmExceptions, WASM_FUEL_GLOBAL_EXPORT } from '../../packages/materializer/src/wasm-sandbox.js'
+import { DYNAMIC_LINK_FUNCTIONS, isDynamicMain, parseSideModule } from '../../packages/materializer/src/wasm-dynamic-linking.js'
 import {
   WASM_CONTINUATION_IMPORT_MODULE, WASM_CONTINUATION_IMPORT_NAME, WASM_CONTINUATION_MEMORY,
   WASM_CONTINUATION_PREFIX, WASM_CONTINUATION_STACK, WASM_CONTINUATION_TRANSFORM,
@@ -156,10 +157,19 @@ const PASS_KEYS = [
  * Prepare ordinary guest code; it contains no cooperative yield calls. Unsupported hidden
  * state is rejected before execution. Static tables are restored by instantiation of the same
  * pinned code; no supported instruction or host can mutate them.
+ *
+ * A dynamic main (it imports `env.dlopen`) and a side module (`side: true`, the `.so` bytes) are
+ * compiled to share one process (docs/WASI_DYNAMIC_LINKING.md): the main exports its Asyncify
+ * state, and a side module imports that state, the Asyncify stack, the counters and its memory
+ * and table, so an unwind saves the frames of every module into one stack. A side module and its
+ * main must use the same `stackMemoryBytes`.
  */
 export function compileWasmContinuationPrototype(
   source: Uint8Array,
-  options: { readonly maxMemoryBytes: number; readonly stackMemoryBytes?: number; readonly maxCounterBytes?: number; readonly allowWasi?: boolean },
+  options: {
+    readonly maxMemoryBytes: number; readonly stackMemoryBytes?: number; readonly maxCounterBytes?: number
+    readonly allowWasi?: boolean; readonly side?: boolean
+  },
 ): Promise<WasmContinuationProgram> {
   try {
     const raw = new Uint8Array(source)
@@ -170,10 +180,15 @@ export function compileWasmContinuationPrototype(
         !Number.isSafeInteger(maxCounterBytes) || maxCounterBytes < 8 || maxCounterBytes > 1024) {
       throw new Error('WASM_CONTINUATION_LIMIT_INVALID')
     }
+    const side = options.side === true
+    const dynamic = !side && isDynamicMain(raw)
     // Exceptions become plain control flow first: Asyncify cannot suspend inside a handler.
-    const instrumented = instrumentWasmModule(lowerWasmExceptions(raw), {
+    const lowered = side ? lowerWasmExceptions(parseSideModule(raw).prepared, 'side')
+      : lowerWasmExceptions(raw, dynamic ? 'main' : 'static')
+    const instrumented = instrumentWasmModule(lowered, {
       memoryMaxBytes: maxMemoryBytes,
-      ...(allowWasi ? { allowWasiImports: true, allowProcImports: true, allowHttpWait: true } : {}),
+      ...(allowWasi && !side ? { allowWasiImports: true, allowProcImports: true, allowHttpWait: true } : {}),
+      ...(side ? { linking: 'side' as const } : dynamic ? { linking: 'main' as const } : {}),
     })
     const module = binaryen.readBinary(instrumented.bytes)
     const settings = {
@@ -201,7 +216,8 @@ export function compileWasmContinuationPrototype(
         const info = binaryen.getFunctionInfo(fn)
         if (info.module !== '' && info.module !== null) {
           const allowedWasiMod = allowWasi && (info.module === 'wasi_snapshot_preview1' || info.module === 'chronolog_proc' || info.module === WASI_EXT_IMPORT_MODULE)
-          if (!allowedWasiMod) reject('host_import')
+          const allowedLink = info.module === 'env' && (side || (dynamic && Object.hasOwn(DYNAMIC_LINK_FUNCTIONS, info.base ?? '')))
+          if (!allowedWasiMod && !allowedLink) reject('host_import')
         }
         numericTypes(info.params); numericTypes(info.results); info.vars.forEach(numeric)
       }
@@ -218,7 +234,7 @@ export function compileWasmContinuationPrototype(
         const tableRef = module.getTableByIndex(i)
         if (get('TableGetType', tableRef) !== binaryen.funcref) reject('reference_table')
         const table = binaryen.getTableInfo(tableRef)
-        if (table.module !== '' && table.module !== null) reject('table_import')
+        if (table.module !== '' && table.module !== null && !side) reject('table_import')
         tableEntries += table.initial
       }
       for (let i = 0; i < module.getNumElementSegments(); i++) {
@@ -228,8 +244,16 @@ export function compileWasmContinuationPrototype(
       // The metering pass strips name sections. Binaryen 123 names the first memory "0".
       // If the original pure function has no memory, this new memory is unreachable by its code.
       if (!module.hasMemory()) module.setMemory(1, maxMemoryBytes / PAGE, null, null, false, false, '0')
-      module.addMemoryExport('0', WASM_CONTINUATION_MEMORY)
-      const fuelName = binaryen.getExportInfo(module.getExport(WASM_FUEL_GLOBAL_EXPORT)).value
+      // A side module's memory is the main's.
+      if (!side) module.addMemoryExport('0', WASM_CONTINUATION_MEMORY)
+      const importedGlobal = (base: string): string => {
+        for (let i = 0; i < module.getNumGlobals(); i++) {
+          const global = binaryen.getGlobalInfo(module.getGlobalByIndex(i))
+          if (global.module === 'env' && global.base === base) return global.name
+        }
+        return reject('counter_import')
+      }
+      const fuelName = side ? importedGlobal(WASM_FUEL_GLOBAL_EXPORT) : binaryen.getExportInfo(module.getExport(WASM_FUEL_GLOBAL_EXPORT)).value
       module.addFunctionImport(POLL, WASM_CONTINUATION_IMPORT_MODULE, WASM_CONTINUATION_IMPORT_NAME, binaryen.none, binaryen.none)
       const debit = { max: 0, checks: 0, bulk: false }
       for (const fn of functions) {
@@ -242,19 +266,29 @@ export function compileWasmContinuationPrototype(
       const saved = PASS_KEYS.map(key => [key, binaryen.getPassArgument(key)] as const)
       try {
         for (const key of PASS_KEYS) binaryen.setPassArgument(key, null)
-        binaryen.setPassArgument('asyncify-imports', `${WASM_CONTINUATION_IMPORT_MODULE}.${WASM_CONTINUATION_IMPORT_NAME}`)
+        // A side module's calls into the other modules may suspend, like its polls.
+        binaryen.setPassArgument('asyncify-imports', `${WASM_CONTINUATION_IMPORT_MODULE}.${WASM_CONTINUATION_IMPORT_NAME}${side ? ',env.*' : ''}`)
         binaryen.setPassArgument('asyncify-in-secondary-memory', '1')
         binaryen.setPassArgument('asyncify-secondary-memory-size', String(stackMemoryBytes / PAGE))
+        if (side) binaryen.setPassArgument('asyncify-relocatable', '1')
         module.runPasses(['asyncify'])
       } finally {
         for (const [key, value] of saved) binaryen.setPassArgument(key, value)
       }
-      module.addMemoryExport('asyncify_memory', WASM_CONTINUATION_STACK)
+      if (side) {
+        // One Asyncify stack for the process: the main's.
+        module.addMemoryImport('asyncify_memory', 'env', WASM_CONTINUATION_STACK)
+      } else {
+        module.addMemoryExport('asyncify_memory', WASM_CONTINUATION_STACK)
+        // The state a side module's Asyncify code imports.
+        if (dynamic) for (const name of ['__asyncify_state', '__asyncify_data']) module.addGlobalExport(name, name)
+      }
       const globals: ContinuationGlobal[] = []
       for (let i = 0; i < module.getNumGlobals(); i++) {
         const global = binaryen.getGlobalInfo(module.getGlobalByIndex(i))
         const type = numeric(global.type)
-        if (!global.mutable) continue
+        // An imported global belongs to the main or the host, which restore it.
+        if (!global.mutable || (global.module !== '' && global.module !== null)) continue
         const exportName = `${WASM_CONTINUATION_PREFIX}global_${i}`
         module.addGlobalExport(global.name, exportName)
         if (type === 'f32' || type === 'f64') {

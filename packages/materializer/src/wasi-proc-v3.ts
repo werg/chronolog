@@ -27,6 +27,7 @@ import {
 import { userLookupDigest, userLookupKey, wasiProcUsers } from './wasi-proc-v3-users.js'
 import { ExtDescriptors, WasiExt } from './wasi-ext.js'
 import { executeWasiProcV3Quantum } from './wasi-proc-v3-quantum.js'
+import { completeWasiImports, DynamicLinker, isDynamicMain, type SideModule } from './wasm-dynamic-linking.js'
 import { CHRONOLOG_DEVICE, CHRONOLOG_DEVICE_UNAUTHORIZED, chronologDeviceRead, chronologDeviceWrite, PendingProcQueryError, sqlTopicQuery, type ChronologDeviceAnswer, type ChronologDeviceRequest } from './wasi-chronolog-device.js'
 import {
   FuelExhaustedError,
@@ -89,6 +90,12 @@ export interface WasiProcV3Descriptor {
   /** Whether `chronolog_proc.{log_query,sql_*,source_*}` are enabled for this descriptor. */
   readonly queriesLog?: boolean
   readonly exceptions?: typeof WASI_PROC_V3_EXCEPTIONS_V1
+  /**
+   * Resident programs of the side modules a dynamic main may load in a proc-tree process
+   * (docs/WASI_DYNAMIC_LINKING.md): the SHA-256 of a module's bytes to the CAS ref of the program
+   * compiled from them. A one-shot run compiles side modules itself and ignores this.
+   */
+  readonly libraries?: Readonly<Record<string, string>>
   readonly maxMemoryBytes: number
   readonly maxFuel: number
 }
@@ -181,7 +188,7 @@ export function validateWasiProcV3Descriptor(value: unknown): WasiProcV3Descript
     throw new Error('WASI_PROC_V3_DESCRIPTOR_INVALID')
   }
   for (const k of Object.keys(value)) {
-    if (!['format', 'profile', 'program', 'packages', 'queriesLog', 'exceptions', 'maxMemoryBytes', 'maxFuel'].includes(k)) {
+    if (!['format', 'profile', 'program', 'packages', 'libraries', 'queriesLog', 'exceptions', 'maxMemoryBytes', 'maxFuel'].includes(k)) {
       throw new Error('WASI_PROC_V3_DESCRIPTOR_INVALID')
     }
   }
@@ -211,11 +218,23 @@ export function validateWasiProcV3Descriptor(value: unknown): WasiProcV3Descript
       packages[name] = ref
     }
   }
+  let libraries: Record<string, string> | undefined
+  if (value.libraries !== undefined) {
+    if (!isRecord(value.libraries)) throw new Error('WASI_PROC_V3_DESCRIPTOR_LIBRARIES_INVALID')
+    const entries = Object.entries(value.libraries)
+    if (entries.length > 4096) throw new Error('WASI_PROC_V3_DESCRIPTOR_LIBRARIES_INVALID')
+    libraries = {}
+    for (const [hash, ref] of entries.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) {
+      if (!HEX64_RE.test(hash) || typeof ref !== 'string' || !CAS_REF_RE.test(ref)) throw new Error('WASI_PROC_V3_DESCRIPTOR_LIBRARIES_INVALID')
+      libraries[hash] = ref
+    }
+  }
   return {
     format: WASI_PROC_V3_DESCRIPTOR_FORMAT,
     profile: WASI_PROC_V3_PROFILE,
     program: value.program,
     ...(packages !== undefined ? { packages } : {}),
+    ...(libraries !== undefined ? { libraries } : {}),
     ...(value.queriesLog !== undefined ? { queriesLog: value.queriesLog } : {}),
     ...(value.exceptions !== undefined ? { exceptions: value.exceptions } : {}),
     maxMemoryBytes: value.maxMemoryBytes as number,
@@ -227,6 +246,9 @@ function descriptorLinks(d: WasiProcV3Descriptor): string[] {
   const seen = new Set<string>([parseCasRef(d.program)])
   if (d.packages !== undefined) {
     for (const ref of Object.values(d.packages)) seen.add(parseCasRef(ref))
+  }
+  if (d.libraries !== undefined) {
+    for (const ref of Object.values(d.libraries)) seen.add(parseCasRef(ref))
   }
   return [...seen].sort()
 }
@@ -288,10 +310,25 @@ export function clearPureWasiProcV3Memo(): void {
 
 interface CompiledV3Module {
   readonly bytes: Uint8Array
+  /** A dynamic main: it imports the host's `dlopen` (docs/WASI_DYNAMIC_LINKING.md). */
+  readonly dynamic: boolean
   module?: WebAssembly.Module
   engineHash?: string
 }
 const compiledV3Cache = new Map<string, CompiledV3Module>()
+const compiledSideCache = new Map<string, WebAssembly.Module>()
+
+/** A side module, lowered and metered with the process's counters, compiled once per content and memory cap. */
+export function compileWasiSideModule(side: SideModule, maxMemoryBytes: number): WebAssembly.Module {
+  const key = `${side.hash}:${maxMemoryBytes}`
+  const hit = compiledSideCache.get(key)
+  if (hit !== undefined) return hit
+  const instrumented = instrumentWasmModule(lowerWasmExceptions(side.prepared, 'side'), { linking: 'side', memoryMaxBytes: maxMemoryBytes })
+  const module = new WebAssembly.Module(instrumented.bytes)
+  if (compiledSideCache.size >= MAX_COMPILED_CACHE) compiledSideCache.delete(compiledSideCache.keys().next().value!)
+  compiledSideCache.set(key, module)
+  return module
+}
 
 function compileV3Module(
   wasmHash: string, bytes: Uint8Array, maxMemoryBytes: number, allowExceptions: boolean,
@@ -304,14 +341,18 @@ function compileV3Module(
     return hit
   }
   // A program with exceptions runs lowered, as it does in a resident process: the same fuel,
-  // and no guest handler can catch a host failure.
-  const instrumented = instrumentWasmModule(allowExceptions ? lowerWasmExceptions(bytes) : bytes, {
+  // and no guest handler can catch a host failure. A dynamic main is always lowered, since its
+  // side modules share its in-flight exception.
+  const dynamic = isDynamicMain(bytes)
+  const lowered = dynamic ? lowerWasmExceptions(bytes, 'main') : allowExceptions ? lowerWasmExceptions(bytes) : bytes
+  const instrumented = instrumentWasmModule(lowered, {
     allowWasiImports: true,
     allowPagesImports: true,
     allowProcImports: true,
     memoryMaxBytes: maxMemoryBytes,
+    ...(dynamic ? { linking: 'main' as const } : {}),
   })
-  const mod: CompiledV3Module = { bytes: instrumented.bytes }
+  const mod: CompiledV3Module = { bytes: instrumented.bytes, dynamic }
   if (compiledV3Cache.size >= MAX_COMPILED_CACHE) {
     const oldest = compiledV3Cache.keys().next().value
     if (oldest !== undefined) compiledV3Cache.delete(oldest)
@@ -1686,23 +1727,53 @@ function runSingleWasmInstance(
   }
 
   // Exceptions are lowered to plain Wasm, so no guest handler can catch an import's error.
-  const allowExceptions = shared.descriptor.exceptions === WASI_PROC_V3_EXCEPTIONS_V1
+  const allowExceptions = shared.descriptor.exceptions === WASI_PROC_V3_EXCEPTIONS_V1 || mod.dynamic
+  // A dynamic main's dl calls, bound to the linker once the main exists.
+  const dl: Record<string, (...args: number[]) => number> = {}
   const imports: WebAssembly.Imports = {
     wasi_snapshot_preview1: wasi,
     chronolog_proc: chronologProc,
     wasi_ext: ext.imports,
+    ...(mod.dynamic ? {
+      env: {
+        dlopen: (path: number, flags: number) => dl.dlopen!(path, flags),
+        dlsym: (handle: number, name: number) => dl.dlsym!(handle, name),
+        dlclose: (handle: number) => dl.dlclose!(handle),
+        dlerror: () => dl.dlerror!(),
+      },
+    } : {}),
   }
   // Hash the actual metered module, including the memory cap. Only give the
   // local engine a copy so it cannot modify the canonical audit's input.
+  const linked = mod.dynamic ? completeWasiImports(mod.module ??= new WebAssembly.Module(mod.bytes.slice()), imports) : imports
   const inst = shared.instantiate === undefined
-    ? new WebAssembly.Instance(mod.module ??= new WebAssembly.Module(mod.bytes.slice()), imports)
-    : shared.instantiate(mod.bytes.slice(), imports, mod.engineHash ??= bytesToHex(sha256Sync(mod.bytes)))
+    ? new WebAssembly.Instance(mod.module ??= new WebAssembly.Module(mod.bytes.slice()), linked)
+    : shared.instantiate(mod.bytes.slice(), linked, mod.engineHash ??= bytesToHex(sha256Sync(mod.bytes)))
   const exports = inst.exports as Record<string, unknown>
   runtime.memory = exports.memory as WebAssembly.Memory
   runtime.fuelGlobal = exports[WASM_FUEL_GLOBAL_EXPORT] as WebAssembly.Global
   runtime.depthGlobal = exports[WASM_DEPTH_GLOBAL_EXPORT] as WebAssembly.Global
   syncFuelToWasm()
   runtime.depthGlobal.value = 0
+  if (mod.dynamic) {
+    const linker = new DynamicLinker({
+      readFile: path => {
+        const st = shared.vfs.stat(path)
+        if (st === null || st.kind !== 'file') return null
+        const reader = st.reader ?? shared.vfs.openCommitted(path)
+        return reader !== undefined ? readCommittedVfsFile(reader) : shared.vfs.readOverlay(path)
+      },
+      // wasi-libc keeps the working directory itself; a relative path is relative to the first one.
+      cwd: () => invocation.cwd,
+      libraryPath: () => (invocation.env.LD_LIBRARY_PATH ?? '').split(':').filter(dir => dir !== ''),
+      charge: bytes => chargeHost(bytes),
+      compile: side => compileWasiSideModule(side, shared.descriptor.maxMemoryBytes),
+      compiled: () => { throw new Error('WASI_PROC_V3_DYNAMIC_RESTORE') },
+      callGuest: call => call(),
+      maxMemoryBytes: shared.descriptor.maxMemoryBytes,
+    }, inst)
+    Object.assign(dl, linker.imports())
+  }
 
   let exitCode = 0
   try {
@@ -1772,6 +1843,7 @@ export async function executeWasiProcV3(options: ExecuteWasiProcV3Options): Prom
       },
       quantum: inputs.quantum,
       packages: effectivePackages,
+      ...(descriptor.libraries !== undefined ? { libraries: descriptor.libraries } : {}),
       context,
       ...(descriptor.queriesLog === true ? { queriesLog: true } : {}),
       ...(queryTopic !== undefined ? { queryTopic } : {}),

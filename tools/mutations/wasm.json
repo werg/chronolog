@@ -370,8 +370,8 @@
   {
     "id": "wasm-eh-lowering-indirect-callee-never-throws",
     "source": "packages/materializer/src/wasm-exception-lowering.ts",
-    "find": "if (scan.throws || scan.indirect) {",
-    "replace": "if (scan.throws) {",
+    "find": "if (scan.throws || scan.indirect || scan.callees",
+    "replace": "if (scan.throws || scan.callees",
     "suite": "packages/materializer/src/wasm-exception-lowering.test.ts",
     "test": "handles both forms as the engine does, and traps where an exception would escape"
   },
@@ -386,8 +386,8 @@
   {
     "id": "wasm-eh-lowering-catch-any-tag",
     "source": "packages/materializer/src/wasm-exception-lowering.ts",
-    "find": "...encodeS64(BigInt(tag + 1)), 0x51)",
-    "replace": "...encodeS64(BigInt(tag + 1)), 0x51, 0x1a, 0x41, 0x01)",
+    "find": "...encodeS64(BigInt(ctx.tags[tag]!.code)), 0x51)",
+    "replace": "...encodeS64(BigInt(ctx.tags[tag]!.code)), 0x51, 0x1a, 0x41, 0x01)",
     "suite": "packages/materializer/src/wasm-exception-lowering.test.ts",
     "test": "handles both forms as the engine does, and traps where an exception would escape"
   },
@@ -426,9 +426,89 @@
   {
     "id": "wasm-eh-oneshot-native-exceptions",
     "source": "packages/materializer/src/wasi-proc-v3.ts",
-    "find": "instrumentWasmModule(allowExceptions ? lowerWasmExceptions(bytes) : bytes, {",
-    "replace": "instrumentWasmModule(bytes, {\n    allowExceptions,",
+    "find": ": allowExceptions ? lowerWasmExceptions(bytes) : bytes",
+    "replace": ": bytes",
     "suite": "packages/materializer/src/wasi-proc-v3-quantum.test.ts",
     "test": "runs a C++ program that throws and catches where it waits, in one quantum or many, and as a one-shot run"
+  },
+  {
+    "id": "wasm-dl-unresolved-symbol-binds",
+    "source": "packages/materializer/src/wasm-dynamic-linking.ts",
+    "find": "if (provider === undefined || (imp.module === 'env' && provider >= index)) {",
+    "replace": "if (provider !== undefined && imp.module === 'env' && provider >= index) {",
+    "suite": "packages/materializer/src/wasm-dynamic-linking.test.ts",
+    "test": "reports a missing library and an unresolved symbol through dlerror, and keeps running"
+  },
+  {
+    "id": "wasm-dl-reserved-import-allowed",
+    "source": "packages/materializer/src/wasm-dynamic-linking.ts",
+    "find": "if (RESERVED_IMPORT.test(name)) throw new DynamicLinkError(`reserved import ${module}.${name}`)",
+    "replace": "if (RESERVED_IMPORT.test(name) && kind === 0) throw new DynamicLinkError(`reserved import ${module}.${name}`)",
+    "suite": "packages/materializer/src/wasm-dynamic-linking.test.ts",
+    "test": "refuses a side module: reserved import env.__chronolog_fuel"
+  },
+  {
+    "id": "wasm-dl-side-tag-allowed",
+    "source": "packages/materializer/src/wasm-dynamic-linking.ts",
+    "find": "    } else if (s.id === 13) {\n      throw new DynamicLinkError('side module defines an exception tag')\n",
+    "replace": "",
+    "suite": "packages/materializer/src/wasm-dynamic-linking.test.ts",
+    "test": "refuses a side module: side module defines an exception tag"
+  },
+  {
+    "id": "wasm-dl-data-not-copied",
+    "source": "packages/materializer/src/wasm-dynamic-linking.ts",
+    "find": "for (const segment of p.side.data) memory.set(segment.bytes, memoryBase + segment.offset)",
+    "replace": "for (const segment of p.side.data) void segment",
+    "suite": "packages/materializer/src/wasm-dynamic-linking.test.ts",
+    "test": "loads side modules into a one-shot run: data, constructors, function pointers, needed libraries and exceptions across modules"
+  },
+  {
+    "id": "wasm-dl-new-slot-for-main-function",
+    "source": "packages/materializer/src/wasm-dynamic-linking.ts",
+    "find": "      if (own !== undefined) { this.#slotOf.set(key, own); return own }\n",
+    "replace": "",
+    "suite": "packages/materializer/src/wasm-dynamic-linking.test.ts",
+    "test": "loads side modules into a one-shot run: data, constructors, function pointers, needed libraries and exceptions across modules"
+  },
+  {
+    "id": "wasm-dl-restore-skips-slots",
+    "source": "packages/materializer/src/wasm-dynamic-linking.ts",
+    "find": "      this.#table.set(index, this.#function(provider, name))\n",
+    "replace": "",
+    "suite": "packages/materializer/src/wasm-dynamic-linking.test.ts",
+    "test": "loads side modules into a resident process, which stops inside a side module and resumes, in steps of any size"
+  },
+  {
+    "id": "wasm-dl-resident-build-other-bytes",
+    "source": "packages/materializer/src/wasm-continuation-prototype.ts",
+    "find": "if (side.sourceHash !== hash) throw new DynamicLinkError('resident build of other bytes')",
+    "replace": "void side.sourceHash",
+    "suite": "packages/materializer/src/wasm-dynamic-linking.test.ts",
+    "test": "loads side modules into a resident process, which stops inside a side module and resumes, in steps of any size"
+  },
+  {
+    "id": "wasm-dl-side-env-call-unchecked",
+    "source": "packages/materializer/src/wasm-exception-lowering.ts",
+    "find": "mayThrow: callee => mayThrow.has(callee) || envFunctions.has(callee), globalShift,",
+    "replace": "mayThrow: callee => mayThrow.has(callee), globalShift,",
+    "suite": "packages/materializer/src/wasm-dynamic-linking.test.ts",
+    "test": "loads side modules into a one-shot run: data, constructors, function pointers, needed libraries and exceptions across modules"
+  },
+  {
+    "id": "wasm-dl-every-main-export-traps",
+    "source": "packages/materializer/src/wasm-exception-lowering.ts",
+    "find": "if (linking === 'side' || (linking === 'main' && (name === undefined || !DYNAMIC_ENTRIES.has(name)))) return f",
+    "replace": "if (linking === 'side') return f",
+    "suite": "packages/materializer/src/wasm-dynamic-linking.test.ts",
+    "test": "loads side modules into a one-shot run: data, constructors, function pointers, needed libraries and exceptions across modules"
+  },
+  {
+    "id": "wasm-dl-main-tags-by-index",
+    "source": "packages/materializer/src/wasm-exception-lowering.ts",
+    "find": "tags.push({ arity, code: exported === undefined ? index + 1 : sharedTagCode(exported) })",
+    "replace": "tags.push({ arity, code: index + 1 })",
+    "suite": "packages/materializer/src/wasm-dynamic-linking.test.ts",
+    "test": "loads side modules into a one-shot run: data, constructors, function pointers, needed libraries and exceptions across modules"
   }
 ]

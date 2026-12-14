@@ -31,25 +31,26 @@ wasi-sdk compiles with hidden visibility by default, and hidden symbols are not 
 
 The main imports `env.dlopen(path, flags) -> handle`, `env.dlsym(handle, name) -> address`, `env.dlclose(handle) -> int` and `env.dlerror() -> char*`, with musl's semantics except where noted below.
 
-- **dlopen.** The host resolves `path` in the process's file view, the same view `path_open` uses: the drive, `/pkg/<name>`, relative to the working directory. A path without `/` is looked up in each directory of the process's `LD_LIBRARY_PATH`. The host reads the file once and pins the module by the SHA-256 of its bytes. After that, the process runs those bytes, even if the file changes or disappears. A path that is already loaded returns the same handle with a higher reference count. `needed_dynlibs` load first, in order, from the requesting module's directory and then `LD_LIBRARY_PATH`. `RTLD_NOW` and `RTLD_LAZY` behave alike, because every import is bound when the module is loaded. `RTLD_GLOBAL` makes the module's exports available to modules loaded later. `RTLD_LOCAL` (the default, and Python's) does not.
-- **Symbol resolution.** A side module's `env.<name>` functions and `GOT.*` entries resolve in this order: the main's exports, then the modules loaded with `RTLD_GLOBAL` in load order, then the module's own `needed_dynlibs`. Then:
+- **dlopen.** The host resolves `path` in the process's file view, the same view `path_open` uses: the drive, `/pkg/<name>`, relative to the process's starting directory (wasi-libc keeps later `chdir`s to itself). A path without `/` is looked up in each directory of the process's `LD_LIBRARY_PATH`. The host reads the file once and pins the module by the SHA-256 of its bytes. After that, the process runs those bytes, even if the file changes or disappears. A path that is already loaded returns the same handle with a higher reference count. `needed_dynlibs` load first, in order, from the requesting module's directory and then `LD_LIBRARY_PATH`. `RTLD_NOW` and `RTLD_LAZY` behave alike, because every import is bound when the module is loaded. `RTLD_GLOBAL` makes the module's exports available to modules loaded later. `RTLD_LOCAL` (the default, and Python's) does not. `RTLD_NOLOAD` answers a handle only for a loaded module. `dlopen(NULL)` answers a handle for the main. Handles are small integers: the main is 1, side modules count up from 2.
+- **Symbol resolution.** A side module's `env.<name>` functions and globals and its `GOT.*` entries resolve in this order: the main's exports, then the modules loaded with `RTLD_GLOBAL` in load order, then the module itself and its `needed_dynlibs`, breadth first. A function import must come from a module that is instantiated before this one. No import may name the host's own globals and functions (`__chronolog_*`, `__asyncify_*`, `asyncify_*`), and `dlsym` never answers them. Then:
   - `GOT.mem.<name>` gets the symbol's address: a main export's value, or a side export's value plus that module's memory base.
-  - `GOT.func.<name>` gets a table slot. The host appends each function the first time any module asks for it, and reuses that slot afterwards.
-  - Exception tags (`env.__cpp_exception`, `env.__c_longjmp`) resolve to the main's exported tags. A side module that defines its own tags is refused.
+  - `GOT.func.<name>` gets a table slot. A function of the main that the main's own table holds keeps that slot, so its address is the same in every module. The host appends any other function the first time any module asks for it, and reuses that slot afterwards.
+  - Exception tags (`env.__cpp_exception`, `env.__c_longjmp`) are the main's tags of the same name (see below). A side module that defines its own tags is refused.
 
   If any name is unresolved, `dlopen` fails before it changes anything, and `dlerror` names the missing symbol.
-- **Memory and table.** The module's data goes at an address the host gets from the main's `aligned_alloc(2^mem_p2align, mem_size)`, a call into the guest that is metered like any other. The table grows by `table_size` at a `2^table_p2align` boundary. The host copies the data segments, zeroes the rest of `mem_size`, and runs the module's `__wasm_apply_data_relocs` and then `__wasm_call_ctors`, in that order. The module's start function (`__wasm_init_memory`) and active data segments are removed before instantiation, so they never run. A later instantiation, after a resume, therefore cannot overwrite memory.
+- **Memory and table.** The module's data goes at an address the host gets from the main's `aligned_alloc(2^mem_p2align, mem_size)`, a call into the guest that is metered like any other. The table grows by `table_size` at a `2^table_p2align` boundary. The host copies the data segments, zeroes the rest of `mem_size`, and runs the module's `__wasm_apply_data_relocs` and then `__wasm_call_ctors`, in that order, the libraries a module needs first. This code cannot stop the process: a resident process does not suspend inside it. An exception that escapes it traps, as at the entry. The module's start function (`__wasm_init_memory`) and active data segments are removed before instantiation, so they never run. A later instantiation, after a resume, therefore cannot overwrite memory.
 - **dlsym.** It answers from the handle's exports: a function becomes a table slot, allocated as for `GOT.func`, and data becomes an address. `RTLD_DEFAULT` (0) searches the main and the `RTLD_GLOBAL` modules. A missing symbol answers 0 and sets `dlerror`.
 - **dlclose.** It lowers the reference count and returns 0. As in musl, nothing is unloaded: memory, table slots and addresses stay valid.
 - **dlerror.** It returns the last error once, then `NULL`. The message lives in a 256-byte buffer that the host allocates with the main's `aligned_alloc` on first use.
 - **Fuel.** A load costs `HOST_CALL_FUEL + hostBytesFuel(module bytes)`. Relocation and constructor code is metered as it runs. Each `dlsym` costs one host call plus the bytes of its name. A refused call is charged the same.
-- **Errors.** Every failure returns `NULL` from `dlopen` and sets `dlerror`: a missing or unreadable file, bad magic, a missing `dylink.0`, a forbidden import, an unresolved symbol, an over-limit size, or a refused tag. These are deterministic results of the file view. A module the host cannot fetch (`MissingDependencyError`) is a host interruption, not a guest error.
+- **Errors.** Every failure returns `NULL` from `dlopen` and sets `dlerror`, as `<path>: <reason>`: a missing or unreadable file, bad magic, a missing `dylink.0`, a forbidden import, an unresolved symbol, an over-limit size, a refused tag, or, in a proc-tree process, a library without a resident build. These are deterministic results of the file view and the descriptor. A module the host cannot fetch (`MissingDependencyError`) is a host interruption, not a guest error.
+- **Unimplemented WASI functions.** `--export-all` links all of libc, so a dynamic main imports WASI functions that no program calls, such as `fd_renumber`. Those a host does not implement answer `ENOSYS`.
 
 ## Exceptions across modules
 
 Every module of a process is lowered as in [exceptions](WASI_PROCESSES.md#exceptions), with three differences:
 
-- **Tag identity.** A tag's number is the index of the main's tag with the same export name, so the main and every side module encode `(tag + 1) << 32 | payload` the same way.
+- **Tag identity.** A shared tag's number comes from its name: the top bit set, over the first 31 bits of `SHA-256("chronolog-wasm-tag:" + name)`. The main numbers its exported tags this way, and a side module its imported tags, so all modules encode `tag << 32 | payload` the same way, and a side module compiles without knowing the main. A tag the main does not export keeps its index plus one.
 - **Shared in-flight exception.** There is one in-flight exception global for the whole process. The main defines and exports it (`__chronolog_exn`), and side modules import it.
 - **Calls across modules.** A call to an `env` function import may throw, so it gets the same check as a call to a function that may throw. Only the process entry (`_start`) traps when an exception escapes it. Other exports are called by the other modules and let the exception through.
 
@@ -57,7 +58,7 @@ A C++ exception thrown in an extension and caught by the main, or in the reverse
 
 ## Process state
 
-The loaded set is part of the process state and its checkpoint: for each module, in load order, its path, content hash, memory base, table base, flags, reference count, and the table slots given out for `GOT.func` and `dlsym`.
+The loaded set is part of the process state and its checkpoint: for each module, in load order, its path, content hash, the commitment of its resident program, whether it is global, its reference count, memory base, table base, needed modules, how each import was bound, and its mutable globals; and for the process, the table slots given out for `GOT.func` and `dlsym`, the table size, the `dlerror` buffer and any pending message.
 
 A resume, a fork or a replay re-instantiates the main and then each module in load order, with the recorded bases and slots. It does not copy data, relocate or run constructors again: the memory image already holds their effects. The table is rebuilt from the same entries, so a function pointer saved in memory still names the same function. Two replicas that run the same operations load the same bytes at the same addresses. A trusting replica checks the step's reads as usual, which include the files that `dlopen` read.
 
@@ -65,8 +66,10 @@ A resume, a fork or a replay re-instantiates the main and then each module in lo
 
 A side module is a program like the main. It is lowered, metered and, in a proc-tree process, made resumable, once per content hash. The compiled module is cached by `(hash, compiler version)` and does not depend on the main.
 
-- **Metering.** One fuel counter, one call-depth counter and one grow-refused flag serve the whole process. The main defines them, and a side module's instrumentation imports them instead of defining its own. A side module's `memory.grow` acts on the main's memory and is metered and clamped in the same way.
-- **Suspension anywhere.** A side module can be on the stack when the process stops. An extension calls back into the main, through the Python C API or libc, and that code can wait for input or run out of a quantum. So suspension is not restricted to the main. Every module is made resumable with the same Asyncify transform. The state and data of that transform are imported from the main rather than defined per module, as Binaryen's `asyncify-relocatable` does for Emscripten. An unwind therefore saves the frames of every module into one stack, and a rewind restores them in order.
+A one-shot run compiles side modules itself. A proc-tree process does not compile while it runs: the descriptor's `libraries` maps the SHA-256 of each side module's bytes to its resident program (`compileWasmContinuationPrototype(bytes, { side: true, … })` with the main's memory and stack limits). A program built from other bytes is refused.
+
+- **Metering.** One fuel counter, one call-depth counter and one grow-refused flag serve the whole process. The main defines them, and a side module's instrumentation imports them (`env.__chronolog_fuel`, `env.__chronolog_depth`, `env.__chronolog_grow_refused`) instead of defining its own. A side module's `memory.grow` acts on the main's memory and is metered and clamped in the same way.
+- **Suspension anywhere.** A side module can be on the stack when the process stops. An extension calls back into the main, through the Python C API or libc, and that code can wait for input or run out of a quantum. So suspension is not restricted to the main. Every module is made resumable with the same Asyncify transform. A dynamic main exports the transform's state and data (`__asyncify_state`, `__asyncify_data`) and its Asyncify stack, and a side module imports all three, as Binaryen's `asyncify-relocatable` does for Emscripten. An unwind therefore saves the frames of every module into one stack, and a rewind restores them in order.
 - **Cross-module calls.** In the main, an indirect call may reach a side module, so with polls `io` it counts as a call that can stop. In a side module, a call to an `env` import is such a call. A program without `env.dlopen` keeps the existing, narrower analysis.
 - **Checkpoint contents.** The checkpoint holds the single memory image, the single Asyncify stack, the mutable globals of every module (keyed by load position) and the loaded set. Restoring re-instantiates the modules and then rewinds.
 
@@ -79,9 +82,10 @@ Two other designs were rejected:
 
 These modules are refused:
 
-- a side module that imports anything other than `env.*`, `GOT.mem.*` and `GOT.func.*`
-- one that defines exception tags
+- a side module that imports anything other than `env.*`, `GOT.mem.*` and `GOT.func.*`, or a reserved name
+- one that defines exception tags, a memory or a table
 - one that uses threads, shared memory or a second memory
+- one with a passive data segment, a data segment not at `__memory_base`, or an initializer that reads a global the module defines
 - one whose `dylink.0` asks for more memory or table space than the process limits allow
 - a main without the exports listed above
 

@@ -477,6 +477,8 @@ interface FunctionMetering {
   readonly fuelGlobal: number
   readonly depthGlobal: number
   readonly growGlobal: number
+  /** Renumbers the module's own globals when the counters are imported (a side module). */
+  readonly globalIndex: ((index: number) => number) | undefined
   /** The memory's declared maximum in pages (`memory.grow` beyond it fails on every host). */
   readonly memoryMaxPages: number
   /** Block type (encoded) of the function's results, for the depth-accounting wrapper block. */
@@ -555,7 +557,9 @@ function instrumentFunctionBody(body: Uint8Array, typeParamCount: number, meteri
     }
     if (op === 0x0f) for (const b of exit) segment.push(b)
     if (op === 0x40) segment.push(0x22, ...encodeU32(scratchI32))
-    for (let i = start; i < r.pos; i++) segment.push(body[i]!)
+    if ((op === 0x23 || op === 0x24) && metering.globalIndex !== undefined) {
+      segment.push(op, ...encodeU32(metering.globalIndex(new WasmReader(body.subarray(start + 1, r.pos)).u32())))
+    } else for (let i = start; i < r.pos; i++) segment.push(body[i]!)
     if (op === 0x40) segment.push(...growCheckSequence(metering.growGlobal, scratchI32, scratchGrow, metering.memoryMaxPages))
     if (FLOAT32_NAN_OPS.has(op)) segment.push(...canonicalizeF32(scratchF32))
     else if (FLOAT64_NAN_OPS.has(op)) segment.push(...canonicalizeF64(scratchF64))
@@ -604,7 +608,16 @@ export interface InstrumentWasmOptions {
    * size on every replica. Without it the module must declare its own maximum.
    */
   readonly memoryMaxBytes?: number
+  /**
+   * A dynamically linked process (docs/WASI_DYNAMIC_LINKING.md). A `main` may import the host's
+   * `env.dlopen`, `env.dlsym`, `env.dlclose` and `env.dlerror`. A `side` module imports its memory,
+   * table, globals and functions from the process, and its fuel, depth and grow-refused counters
+   * from the main (`env.__chronolog_fuel` …) instead of defining its own.
+   */
+  readonly linking?: 'main' | 'side'
 }
+
+const DL_FUNCTIONS: ReadonlyMap<string, number> = new Map([['dlopen', 2], ['dlsym', 2], ['dlclose', 1], ['dlerror', 0]])
 
 export function instrumentWasmModule(bytes: Uint8Array, options: InstrumentWasmOptions = {}): InstrumentedWasm {
   const result = rewriteWasm(bytes, options, PRODUCTION_ADMISSION)
@@ -638,6 +651,23 @@ export function instrumentPinnedNativeWasm(bytes: Uint8Array, options: PinnedNat
   return rewriteWasm(source, { memoryMaxBytes: options.memoryMaxBytes }, { native: true, poll: options.poll })
 }
 
+/** An export section with each global export's index renumbered. */
+function shiftExports(body: Uint8Array, globalIndex: (index: number) => number): Uint8Array {
+  const r = new WasmReader(body)
+  const out: number[] = []
+  const n = r.u32()
+  out.push(...encodeU32(n))
+  for (let i = 0; i < n; i++) {
+    const start = r.pos
+    r.name()
+    const kind = r.byte()
+    for (let j = start; j < r.pos; j++) out.push(body[j]!)
+    const index = r.u32()
+    out.push(...encodeU32(kind === 3 ? globalIndex(index) : index))
+  }
+  return new Uint8Array(out)
+}
+
 function rewriteWasm(bytes: Uint8Array, options: InstrumentWasmOptions, policy: InstrumentationPolicy): NativeInstrumentedWasm {
   const allowWasiImports = options.allowWasiImports === true
   const allowPagesImports = options.allowPagesImports === true
@@ -668,6 +698,8 @@ function rewriteWasm(bytes: Uint8Array, options: InstrumentWasmOptions, policy: 
   const typeParamWeights: number[] = []
   const typeResults: number[][] = []
   let importedFuncs = 0
+  let importedGlobals = 0
+  const side = options.linking === 'side'
   const funcTypes: number[] = []
   let definedGlobals = 0
   let memoryMaxBytes = 0
@@ -704,7 +736,7 @@ function rewriteWasm(bytes: Uint8Array, options: InstrumentWasmOptions, policy: 
         const paramsStart = s.pos
         let parameterWeight = 0
         for (let j = 0; j < params; j++) parameterWeight += readValType(s, policy) === 0x7b ? 4 : 1
-        if (allowProcImports) typeParams.push(body.subarray(paramsStart, s.pos))
+        if (allowProcImports || options.linking === 'main') typeParams.push(body.subarray(paramsStart, s.pos))
         const results = s.u32()
         const resultTypes: number[] = []
         for (let j = 0; j < results; j++) resultTypes.push(readValType(s, policy))
@@ -714,7 +746,7 @@ function rewriteWasm(bytes: Uint8Array, options: InstrumentWasmOptions, policy: 
       }
     } else if (id === 2) {
       const n = s.u32()
-      const rewritten: ByteSpan[] | null = policy.native ? [encodeU32(n)] : null
+      const rewritten: ByteSpan[] | null = policy.native ? [encodeU32(n)] : side ? [encodeU32(n + 3)] : null
       for (let i = 0; i < n; i++) {
         const importStart = s.pos
         const mod = s.name()
@@ -722,10 +754,29 @@ function rewriteWasm(bytes: Uint8Array, options: InstrumentWasmOptions, policy: 
         const kind = s.byte()
         if (kind === 4) throw new WasmModuleRejectedError('tag_import_forbidden')
         const headerEnd = s.pos
+        if (side && mod === 'env' && kind === 0x02 && field === 'memory') {
+          memoryLimits(s)
+          rewritten?.push(body.subarray(importStart, s.pos))
+          continue
+        }
+        if (side && mod === 'env' && kind === 0x01 && field === '__indirect_function_table') {
+          if (!isRefValType(s.byte())) throw new WasmModuleRejectedError('table_type')
+          readLimits(s, 'table', policy)
+          rewritten?.push(body.subarray(importStart, s.pos))
+          continue
+        }
+        if (side && (mod === 'env' || mod === 'GOT.mem' || mod === 'GOT.func') && kind === 0x03) {
+          globalTypes.push({ type: readValType(s, policy), mutable: s.byte() })
+          importedGlobals++
+          rewritten?.push(body.subarray(importStart, s.pos))
+          continue
+        }
         const allowedChronolog = mod === ALLOWED_IMPORT_MODULE && kind === 0x00 && ALLOWED_CHRONOLOG_IMPORTS.has(field)
         const allowedWasi = allowWasiImports && mod === 'wasi_snapshot_preview1' && kind === 0x00
         const allowedPages = allowPagesImports && mod === PAGES_IMPORT_MODULE && kind === 0x00 && ALLOWED_PAGES_IMPORTS.has(field)
         const allowedExt = allowProcImports && mod === WASI_EXT_IMPORT_MODULE && kind === 0
+        const allowedDl = options.linking === 'main' && mod === 'env' && kind === 0 && DL_FUNCTIONS.has(field)
+        const allowedSide = side && mod === 'env' && kind === 0
         const allowedProc = allowProcImports && mod === PROC_IMPORT_MODULE && kind === 0x00 &&
           (ALLOWED_PROC_IMPORTS.has(field) || (options.allowHttpWait === true && field === 'await_http'))
         if (policy.native && kind === 0x02) {
@@ -733,7 +784,8 @@ function rewriteWasm(bytes: Uint8Array, options: InstrumentWasmOptions, policy: 
           rewritten?.push(body.subarray(importStart, headerEnd), limits)
           continue
         }
-        if (!allowedChronolog && !allowedWasi && !allowedPages && !allowedProc && !allowedExt && !(policy.native && kind === 0x00)) {
+        if (!allowedChronolog && !allowedWasi && !allowedPages && !allowedProc && !allowedExt && !allowedDl && !allowedSide &&
+            !(policy.native && kind === 0x00)) {
           throw new WasmModuleRejectedError(`import_forbidden:${mod}.${field}`)
         }
         const type = s.u32()
@@ -745,11 +797,24 @@ function rewriteWasm(bytes: Uint8Array, options: InstrumentWasmOptions, policy: 
             throw new WasmModuleRejectedError(`import_signature:${mod}.${field}`)
           }
         }
+        if (allowedDl) {
+          const params = typeParams[type], results = typeResults[type]
+          if (params === undefined || results === undefined || params.length !== DL_FUNCTIONS.get(field) ||
+              params.some(t => t !== 0x7f) || results.length !== 1 || results[0] !== 0x7f) {
+            throw new WasmModuleRejectedError(`import_signature:${mod}.${field}`)
+          }
+        }
         funcTypes.push(type)
         importedFuncs++
         rewritten?.push(body.subarray(importStart, s.pos))
       }
-      if (policy.native) importSection = rewritten
+      if (side) {
+        // The process's counters, which the main defines, after the module's own global imports.
+        for (const [name, type] of [[WASM_FUEL_GLOBAL_EXPORT, 0x7e], [WASM_DEPTH_GLOBAL_EXPORT, 0x7f], [WASM_GROW_REFUSED_GLOBAL_EXPORT, 0x7f]] as const) {
+          rewritten!.push([3, ...utf8('env'), ...encodeU32(utf8(name).length), ...utf8(name), 0x03, type, 0x01])
+        }
+      }
+      if (policy.native || side) importSection = rewritten
     } else if (id === 3) {
       const n = s.u32()
       for (let i = 0; i < n; i++) funcTypes.push(s.u32())
@@ -816,16 +881,18 @@ function rewriteWasm(bytes: Uint8Array, options: InstrumentWasmOptions, policy: 
     }
   }
 
-  // Global imports are forbidden in both admissions, so new indices follow defined globals.
-  const fuelGlobal = definedGlobals
-  const depthGlobal = definedGlobals + 1
-  const growGlobal = definedGlobals + 2
-  const newGlobalEntries = [[0x7e, 0x01, 0x42, 0x00, 0x0b], [0x7f, 0x01, 0x41, 0x00, 0x0b], [0x7f, 0x01, 0x41, 0x00, 0x0b]]
+  // Only a side module imports globals. Elsewhere the counters follow the defined globals; in a side
+  // module they are imports after its own, which moves each defined global up by three.
+  const fuelGlobal = side ? importedGlobals : definedGlobals
+  const depthGlobal = fuelGlobal + 1
+  const growGlobal = fuelGlobal + 2
+  const globalIndex = (index: number): number => side && index >= importedGlobals ? index + 3 : index
+  const newGlobalEntries = side ? [] : [[0x7e, 0x01, 0x42, 0x00, 0x0b], [0x7f, 0x01, 0x41, 0x00, 0x0b], [0x7f, 0x01, 0x41, 0x00, 0x0b]]
   const exportEntry = (name: string, globalIndex: number): number[] => {
     const bytes = utf8(name)
     return [...encodeU32(bytes.byteLength), ...bytes, 0x03, ...encodeU32(globalIndex)]
   }
-  const newExportEntries = [
+  const newExportEntries = side ? [] : [
     exportEntry(WASM_FUEL_GLOBAL_EXPORT, fuelGlobal), exportEntry(WASM_DEPTH_GLOBAL_EXPORT, depthGlobal), exportEntry(WASM_GROW_REFUSED_GLOBAL_EXPORT, growGlobal),
   ]
 
@@ -931,7 +998,7 @@ function rewriteWasm(bytes: Uint8Array, options: InstrumentWasmOptions, policy: 
     emitMissingBefore(id)
     if (id === 1 && extraTypes.length > 0) { emitParts(1, appendEntries(body, extraTypes)); continue }
     if (id === 6) { emitParts(6, appendEntries(body, newGlobalEntries)); globalDone = true; continue }
-    if (id === 7) { emitParts(7, appendEntries(body, newExportEntries)); exportDone = true; continue }
+    if (id === 7) { emitParts(7, appendEntries(side ? shiftExports(body, globalIndex) : body, newExportEntries)); exportDone = true; continue }
     if (id === 2 && importSection !== null) { emitParts(2, importSection); continue }
     if (id === 5 && memorySection !== null) { emit(5, memorySection); continue }
     if (id === 10 && codeBodies !== null) {
@@ -941,7 +1008,8 @@ function rewriteWasm(bytes: Uint8Array, options: InstrumentWasmOptions, policy: 
         const params = typeParamCounts[funcTypes[importedFuncs + i]!]
         if (params === undefined) throw new WasmModuleRejectedError('type_index')
         const instrumented = instrumentFunctionBody(fnBody, params, {
-          fuelGlobal, depthGlobal, growGlobal, memoryMaxPages: memoryMaxBytes / 65_536, resultBlockType: blockTypes[i]!,
+          fuelGlobal, depthGlobal, growGlobal, globalIndex: side ? globalIndex : undefined,
+          memoryMaxPages: memoryMaxBytes / 65_536, resultBlockType: blockTypes[i]!,
           parameterWeight: typeParamWeights[funcTypes[importedFuncs + i]!]!,
           policy: importedFuncs + i === unpolledStartFunctionIndex ? constructorPolicy : policy, stats,
         })

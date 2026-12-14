@@ -25,6 +25,7 @@ import {
   parseCasRef,
   putBlobDag,
   readBlobDag,
+  readBlobDagSync,
   sha1Hex,
   type BlobDagReader,
   type CasPartition,
@@ -176,6 +177,8 @@ interface StoredMerkleCheckpoint {
   readonly memoryBytes: number
   readonly stackRoot: string
   readonly globalsBase64: string
+  /** A dynamic process's loaded set (docs/WASI_DYNAMIC_LINKING.md), as the runtime encodes it. */
+  readonly linkBase64?: string
   readonly wasiState?: StoredWasiHostState
 }
 
@@ -238,13 +241,32 @@ async function readContinuationProgram(
   const manifestHash = parseCasRef(programRef)
   const manifestNode = await cas.get(manifestHash, partition)
   if (manifestNode === null) throw new MissingDependencyError(manifestHash, 'cas')
-  const parsed = JSON.parse(decodeUtf8(manifestNode.bytes)) as Partial<StoredContinuationManifest>
+  const parsed = continuationManifest(manifestNode.bytes)
+  const moduleCasHash = parseCasRef(parsed.moduleRef!)
+  const modBytes = await readBlobDag(cas, moduleCasHash, partition)
+  if (modBytes === null) throw new MissingDependencyError(moduleCasHash, 'cas')
+  return continuationProgram(parsed, modBytes)
+}
+
+/** A side module's program, read while its `dlopen` runs. A missing block interrupts the step. */
+function readContinuationProgramSync(cas: ContentAddressedStore, programRef: string, partition: CasPartition): WasmContinuationProgram {
+  const onMissing = (hash: string, parent?: string): never => { throw new MissingDependencyError(hash, 'cas', parent) }
+  const manifestHash = parseCasRef(programRef)
+  const manifestNode = cas.getSync(manifestHash, partition)
+  if (manifestNode === null) return onMissing(manifestHash)
+  const parsed = continuationManifest(manifestNode.bytes)
+  return continuationProgram(parsed, readBlobDagSync(cas, parseCasRef(parsed.moduleRef!), partition, onMissing))
+}
+
+function continuationManifest(bytes: Uint8Array): Partial<StoredContinuationManifest> {
+  const parsed = JSON.parse(decodeUtf8(bytes)) as Partial<StoredContinuationManifest>
   if (parsed.format !== WASM_CONTINUATION_CAS_FORMAT || typeof parsed.moduleRef !== 'string' || !CAS_REF_RE.test(parsed.moduleRef)) {
     throw new Error('WASI_PROC_V3_CONTINUATION_PROGRAM_INVALID')
   }
-  const moduleCasHash = parseCasRef(parsed.moduleRef)
-  const modBytes = await readBlobDag(cas, moduleCasHash, partition)
-  if (modBytes === null) throw new MissingDependencyError(moduleCasHash, 'cas')
+  return parsed
+}
+
+function continuationProgram(parsed: Partial<StoredContinuationManifest>, modBytes: Uint8Array): WasmContinuationProgram {
   return {
     format: parsed.transform!,
     sourceHash: parsed.sourceHash!,
@@ -507,6 +529,9 @@ function buildQuantumWasiHost(init: {
   readonly imports: WebAssembly.Imports
   readonly bindMemory: (mem: WebAssembly.Memory, fuel: WebAssembly.Global) => void
   readonly shouldYield: () => boolean
+  readonly readFile: (path: string) => Uint8Array | null
+  readonly cwd: () => string
+  readonly libraryPath: () => readonly string[]
   readonly waitReason: () => 'quantum' | 'input' | 'stdin' | `http:${string}`
   readonly request: () => Readonly<Record<string, JsonValue>> | null
   readonly openFds: () => readonly number[]
@@ -1554,6 +1579,23 @@ function buildQuantumWasiHost(init: {
     imports: { wasi_snapshot_preview1: wasi, chronolog_proc: chronologProc, wasi_ext: ext.imports },
     bindMemory: (m, counter) => { memory = m; fuel = counter },
     shouldYield: () => wantInputYield || httpRequest !== null,
+    /** A whole file of the process's view for the loader: null when missing, not a file or out of scope. */
+    readFile: (full: string): Uint8Array | null => {
+      const pkg = pkgSub(full)
+      if (pkg !== null) {
+        const node = init.packages.stat(pkg)
+        return node?.kind === 'file' ? readCommittedVfsFile(node.reader) : null
+      }
+      const sub = allowed(full) ? stripMnt(full) : null
+      const existing = sub === null ? null : stat(sub)
+      if (sub === null || existing?.kind !== 'file') return null
+      const local = overlay.get(sub)
+      if (local !== undefined) return local.slice()
+      const file = openCommittedVfsFile(cas, existing, partition, onMissingCas)
+      return file === undefined ? new Uint8Array(0) : readCommittedVfsFile(file)
+    },
+    cwd: () => init.state.cwd,
+    libraryPath: () => (init.state.env.LD_LIBRARY_PATH ?? '').split(':').filter(dir => dir !== ''),
     waitReason: () => httpRequest !== null ? `http:${httpRequest.id}` : wantInputYield ? wantYieldReason : 'quantum',
     request: () => httpRequest,
     openFds: () => [...fds.keys(), ...ext.table.handles.keys()].sort((a, b) => a - b),
@@ -1655,6 +1697,8 @@ interface ExecuteWasiProcV3QuantumOptions {
   readonly queriesLog?: boolean
   /** Answers a topic query in the view the step runs in, as for a one-shot run. */
   readonly queryTopic?: (topic: string, query: JsonValue) => Promise<TopicAnswer>
+  /** Resident programs of side modules, by the SHA-256 of the module's bytes (the descriptor's `libraries`). */
+  readonly libraries?: Readonly<Record<string, string>>
 }
 
 interface QuantumResult {
@@ -1734,6 +1778,7 @@ async function runQuantum(options: ExecuteWasiProcV3QuantumOptions, vfs: Quantum
     }
     prevFuelUsed = BigInt(ckpt.cumulativeFuelUsed)
     prevWasiState = ckpt.wasiState
+    if (ckpt.linkBase64 !== undefined && typeof ckpt.linkBase64 !== 'string') return { output: { rejected: 'wasi:invalid_checkpoint' }, reads }
     const row: readonly CborValue[] = [
       WASM_CONTINUATION_CHECKPOINT,
       ckpt.commitment!,
@@ -1747,6 +1792,7 @@ async function runQuantum(options: ExecuteWasiProcV3QuantumOptions, vfs: Quantum
       prevMemoryBytes,
       stackNode.bytes,
       base64ToBytes(ckpt.globalsBase64!),
+      ...(ckpt.linkBase64 !== undefined ? [base64ToBytes(ckpt.linkBase64)] : []),
     ]
     prevCheckpointCbor = encodeCanonicalCbor(row)
   }
@@ -1827,6 +1873,15 @@ async function runQuantum(options: ExecuteWasiProcV3QuantumOptions, vfs: Quantum
           extraImports: wasiHost.imports,
           onMemory: wasiHost.bindMemory,
           shouldYield: wasiHost.shouldYield,
+          linking: {
+            readFile: wasiHost.readFile,
+            cwd: wasiHost.cwd,
+            libraryPath: wasiHost.libraryPath,
+            program: hash => {
+              const ref = options.libraries !== undefined && Object.hasOwn(options.libraries, hash) ? options.libraries[hash]! : null
+              return ref === null ? null : readContinuationProgramSync(cas, ref, partition)
+            },
+          },
         } : {}),
       },
       prevCheckpointCbor,
@@ -1850,7 +1905,7 @@ async function runQuantum(options: ExecuteWasiProcV3QuantumOptions, vfs: Quantum
   }
 
   if (res.status === 'suspended') {
-    const maxBytes = program.maxMemoryBytes + program.stackMemoryBytes + 65_536
+    const maxBytes = program.maxMemoryBytes + program.stackMemoryBytes + 65_536 + (1 << 22)
     const decoded = assertCanonicalCbor(res.checkpoint, {
       ...DEFAULT_DECODE_LIMITS,
       maxBytes,
@@ -1872,6 +1927,7 @@ async function runQuantum(options: ExecuteWasiProcV3QuantumOptions, vfs: Quantum
       memoryBytes: res.memory.byteLength,
       stackRoot: casRef(stackHash),
       globalsBase64: bytesToBase64(decoded[11] as Uint8Array),
+      ...(decoded[12] instanceof Uint8Array ? { linkBase64: bytesToBase64(decoded[12]) } : {}),
       ...(wasiHost !== null ? { wasiState: wasiHost.snapshotState() } : {}),
     }
     const ckptHash = await cas.put(utf8(canonicalJson(stored as unknown as JsonValue)), [parseCasRef(memoryRoot), stackHash], partition)
