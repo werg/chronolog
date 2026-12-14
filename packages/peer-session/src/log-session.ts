@@ -4450,6 +4450,7 @@ export class LogSession {
       decide: domain => this.#decide(domain),
       guestQuotaCarry: (domain, throughMs) => this.#guestQuotaCarry(domain, throughMs),
       keepPastCheckpoint: base => this.#keepPastCheckpoint(base),
+      forgetFolds: domain => { this.#liveFolds.delete(domain); this.#pastKept.delete(domain) },
       settledHistory: this.#settledHistory,
       domainSpecs: this.#domainSpecs,
       get authorityView() { return session.#authorityView },

@@ -606,5 +606,21 @@
     "replace": "      const { header, nodes, headerText } = decodeCheckpointBundle(candidate.bundle)\n      const claim = { stateRoot: checkpointStateRoot(headerText) }\n      domain = header.domain",
     "suite": "packages/peer-session/src/log-time-travel.test.ts",
     "test": "starts a read of the past from a published checkpoint, and serves a checkpoint's own cut before this device's history"
+  },
+  {
+    "id": "peers-checkpoint-rebase-keeps-stale-fold",
+    "source": "packages/peer-session/src/log-session-checkpoints.ts",
+    "find": "        session.forgetFolds(domain)\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-retention.test.ts",
+    "test": "a reader that started from a checkpoint and falls behind keeps that checkpoint to read the past from"
+  },
+  {
+    "id": "peers-time-travel-rebase-forgets-old-base",
+    "source": "packages/peer-session/src/log-session-checkpoints.ts",
+    "find": "          if (previous !== undefined) session.keepPastCheckpoint(previous)\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-retention.test.ts",
+    "test": "a reader that started from a checkpoint and falls behind keeps that checkpoint to read the past from"
   }
 ]

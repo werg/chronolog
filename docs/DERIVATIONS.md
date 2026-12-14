@@ -129,7 +129,9 @@ private domain this device could not read then or cannot now; `access` says whic
 domains it cannot read are left out and listed in `at.withheld`. The owner port serves it
 (`RemoteLogApplication.readViewAt`). `app.keepPastCheckpoints(checkpoints)` keeps published
 checkpoints (checked as a checkpoint to start from is, and outdated by a later withdrawal) as
-starting points, the newest eight per domain, across reopen: a read at or after one starts there
+starting points, the newest eight per domain, across reopen (also over the owner port; a domain
+that starts again from a newer checkpoint after the service dropped history it had not read keeps
+the base it leaves the same way): a read at or after one starts there
 rather than at the genesis, and a device that started from a newer checkpoint reads the state at an
 older one's exact cut (`{ atMs: checkpoint.throughMs }`); moments between them stay before its
 history. It is a read: it adds no transition to the fold, so the
