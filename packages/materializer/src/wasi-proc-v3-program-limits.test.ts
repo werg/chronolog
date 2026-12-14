@@ -57,6 +57,16 @@ function spawner(paths: readonly string[], exit?: number): string {
     (func (export "_start") ${calls} ${exit === undefined ? '' : `(call $exit (i32.const ${exit}))`}))`
 }
 
+/** Spawns `path` and returns from `_start` at once, without waiting or any other call. */
+function launcher(path: string): string {
+  return `(module
+    (import "wasi_ext" "posix_spawn" (func $spawn (param i32 i32 i32 i32 i32 i32 i32) (result i32)))
+    (memory (export "memory") 1)
+    (data (i32.const 1024) "${path}")
+    (func (export "_start")
+      (drop (call $spawn (i32.const 1024) (i32.const ${utf8(path).length}) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 32)))))`
+}
+
 /** Runs until its fuel is gone. */
 const spin = wasm('(module (memory (export "memory") 1) (func (export "_start") (loop (br 0))))')
 
@@ -82,6 +92,12 @@ async function tool(cas: ContentAddressedStore, name: string, bytes: Uint8Array,
   return pkg.ref
 }
 
+/** A run that must finish: one that throws fails the test through an assertion. */
+async function finished<T>(run: Promise<T>): Promise<T> {
+  await expect(run).resolves.toBeDefined()
+  return run
+}
+
 /** The parent run both ways: once, and as a resident process run to its exit. */
 async function both(cas: ContentAddressedStore, parent: Uint8Array, packages: Readonly<Record<string, string>>) {
   const oneShot = {
@@ -93,8 +109,13 @@ async function both(cas: ContentAddressedStore, parent: Uint8Array, packages: Re
   }), 'public')
   const resident = { ...oneShot, program }
   return {
-    once: () => executeWasiProcV3({ cas, descriptor: oneShot, partition: 'public', context: {}, inputs: { args: ['parent'] } }),
-    resident: () => executeWasiProcV3({ cas, descriptor: resident, partition: 'public', context: {}, inputs: { quantum: { entry: '_start' } } }),
+    once: () => finished(executeWasiProcV3({ cas, descriptor: oneShot, partition: 'public', context: {}, inputs: { args: ['parent'] } })),
+    resident: () => finished(executeWasiProcV3({ cas, descriptor: resident, partition: 'public', context: {}, inputs: { quantum: { entry: '_start' } } })),
+    /** The runs as they settle, for a test that expects one to throw. */
+    attempt: {
+      once: () => executeWasiProcV3({ cas, descriptor: oneShot, partition: 'public', context: {}, inputs: { args: ['parent'] } }),
+      resident: () => executeWasiProcV3({ cas, descriptor: resident, partition: 'public', context: {}, inputs: { quantum: { entry: '_start' } } }),
+    },
   }
 }
 
@@ -111,11 +132,13 @@ describe('per-program limits', () => {
       // A child without a budget of its own uses its parent's: the parent stops.
       hog: await tool(cas, 'hog', wasm(spawner(['/pkg/loop'])), { maxFuel: 300_000 }),
       loop: await tool(cas, 'loop', spin),
+      // The same, returning as soon as its spawn does: it stops with its child, never exits 0.
+      lone: await tool(cas, 'lone', wasm(launcher('/pkg/loop')), { maxFuel: 300_000 }),
     }
-    const run = await both(cas, wasm(spawner(['/pkg/spin', '/pkg/grow', '/pkg/big', '/pkg/nest', '/pkg/hog'])), packages)
+    const run = await both(cas, wasm(spawner(['/pkg/spin', '/pkg/grow', '/pkg/big', '/pkg/nest', '/pkg/hog', '/pkg/lone'])), packages)
     // spin: SIGXCPU (24). grow: 4 pages. big: the 64-page cap. nest: its children as at the top,
-    // then its own exit code 7. hog: SIGXCPU, its child's fuel being its own.
-    const stdout = '24 00 ok no no 00 00 ok ok no 00 00 ok no no 00 00 24 00 00 07 24 00 '
+    // then its own exit code 7. hog and lone: SIGXCPU, their child's fuel being their own.
+    const stdout = '24 00 ok no no 00 00 ok ok no 00 00 ok no no 00 00 24 00 00 07 24 00 24 00 '
     expect((await run.once()).output).toMatchObject({ exitCode: 0, stdout })
     expect((await run.resident()).output).toMatchObject({ status: 'exited', stdout })
 
@@ -230,10 +253,10 @@ describe('memory the host cannot give', () => {
     })
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const run = await both(cas, wasm(spawner(['/pkg/refused'])), { refused: await tool(cas, 'refused', refused, { maxMemoryBytes: 2 * PAGE }) })
-    await expect(run.once()).rejects.toBeInstanceOf(HostFaultError)
-    await expect(run.resident()).rejects.toBeInstanceOf(HostFaultError)
+    await expect(run.attempt.once()).rejects.toBeInstanceOf(HostFaultError)
+    await expect(run.attempt.resident()).rejects.toBeInstanceOf(HostFaultError)
     // The same trap without the host's refusal is the program's own.
     vi.restoreAllMocks()
-    await expect(run.once()).rejects.not.toBeInstanceOf(HostFaultError)
+    await expect(run.attempt.once()).rejects.not.toBeInstanceOf(HostFaultError)
   })
 })
