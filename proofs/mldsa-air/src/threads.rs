@@ -1,13 +1,13 @@
 //! The prover's thread budget.
 //!
-//! Proving on rayon's global pool takes one worker per core whatever else the machine runs. On a
-//! shared, oversubscribed machine, a zk prove has been seen to take more than 10 times its usual CPU
-//! time, with every worker at 100% for minutes. The spin locks in the hiding PCS and hiding MMCS
-//! (`spin::Mutex` around the salt RNG) are taken only from sequential code in p3-fri 0.8.0 and
-//! p3-merkle-tree 0.8.0, so they cannot be contended. The likely cause is rayon's idle spinning:
-//! workers spin and yield between fine-grained jobs while the thread holding the critical path
-//! is descheduled.
+//! A zk prove on a shared machine has been seen to take more than 10 times its usual CPU time,
+//! with every worker at 100% for minutes. The cause is in p3-fri 0.8.0: `HidingFriPcs::get_quotient_ldes`
+//! held its salt RNG's `spin::Mutex` across rayon-parallel DFTs while p3-batch-stark ran it for every
+//! instance at once. The vendored copy (`vendor/p3-fri`) releases the lock first.
 //!
+//! Oversubscription still costs: rayon takes one worker per core whatever else the machine runs,
+//! and idle workers spin between fine-grained jobs while the thread on the critical path waits for
+//! a core.
 //! [`run`] therefore proves on a dedicated pool sized to the cores that are free when it starts.
 //! The size comes from `MLDSA_THREADS`, else `RAYON_NUM_THREADS`, else the core count minus the
 //! other runnable threads (`/proc/loadavg`), and is at least 2.
