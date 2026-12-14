@@ -510,5 +510,21 @@
     "replace": "tags.push({ arity, code: index + 1 })",
     "suite": "packages/materializer/src/wasm-dynamic-linking.test.ts",
     "test": "loads side modules into a one-shot run: data, constructors, function pointers, needed libraries and exceptions across modules"
+  },
+  {
+    "id": "wasm-dl-resident-child-no-loader",
+    "source": "packages/materializer/src/wasi-proc-v3.ts",
+    "find": "          ...(mod.dynamic ? { compileSide: (side: SideModule) => compileWasiSideModule(side, descriptor.maxMemoryBytes) } : {}),\n",
+    "replace": "",
+    "suite": "packages/materializer/src/wasm-dynamic-linking.test.ts",
+    "test": "gives a dynamic child the same loader as a top-level process, in a one-shot run and in a resident process"
+  },
+  {
+    "id": "wasm-dl-resident-child-missing-wasi",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "program.compileSide !== undefined ? completeWasiImports(program.module, childImports) : childImports)",
+    "replace": "childImports)",
+    "suite": "packages/materializer/src/wasm-dynamic-linking.test.ts",
+    "test": "gives a dynamic child the same loader as a top-level process, in a one-shot run and in a resident process"
   }
 ]

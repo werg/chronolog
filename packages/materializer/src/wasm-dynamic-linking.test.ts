@@ -32,12 +32,17 @@ async function runMain(stdin: string, libraries: Record<string, Uint8Array> = Ob
   return result.output as unknown as WasiProcV3Output & { readonly rejected?: string }
 }
 
-/** A side module from text, with a `dylink.0` section of `memSize` bytes in front. */
-function sideFromText(wat: string, memSize = 16): Uint8Array {
+function wasmFromText(wat: string): Uint8Array {
   const module = binaryen.parseText(wat)
   module.setFeatures(binaryen.Features.All)
-  const body = module.emitBinary()
+  const bytes = module.emitBinary()
   module.dispose()
+  return bytes
+}
+
+/** A side module from text, with a `dylink.0` section of `memSize` bytes in front. */
+function sideFromText(wat: string, memSize = 16): Uint8Array {
+  const body = wasmFromText(wat)
   const info = [1, 4, memSize, 2, 0, 0]
   const name = [...utf8('dylink.0')]
   const content = [name.length, ...name, ...info]
@@ -162,5 +167,46 @@ describe('dynamic linking', () => {
     expect(await run({ stdin: 'tq' }, { ...descriptor, libraries: { ...withoutThrow, [bytesToHex(sha256Sync(fixture('libthrow.so')))]: liba } })).toMatchObject({
       status: 'exited', stdout: 'start\ndlopen libthrow.so: /pkg/lib/libthrow.so: resident build of other bytes\n',
     })
+  })
+
+  it('gives a dynamic child the same loader as a top-level process, in a one-shot run and in a resident process', async () => {
+    // The parent spawns /pkg/dyn, the dynamic main, waits for it and exits with its status.
+    const bytes = wasmFromText(`(module
+      (import "wasi_ext" "posix_spawn" (func $spawn (param i32 i32 i32 i32 i32 i32 i32) (result i32)))
+      (import "wasi_ext" "waitpid" (func $wait (param i32 i32 i32) (result i32)))
+      (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+      (memory (export "memory") 1 2)
+      (data (i32.const 72) "/pkg/dyn") (data (i32.const 88) "dyn\\00")
+      (func (export "_start")
+        (if (call $spawn (i32.const 72) (i32.const 8) (i32.const 88) (i32.const 4) (i32.const 0) (i32.const 0) (i32.const 16))
+          (then (unreachable)))
+        (if (call $wait (i32.load (i32.const 16)) (i32.const 20) (i32.const 0)) (then (unreachable)))
+        (call $exit (i32.shr_u (i32.load (i32.const 20)) (i32.const 8)))))`)
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const lib = (await putTreeDag(cas, Object.fromEntries(LIBRARIES.map(n => [n, fixture(n)])), 'public')).ref
+    const dyn = casRef(await cas.put(fixture('main.wasm'), [], 'public'))
+    const limits = { maxMemoryBytes: 4 * 1024 * 1024, stackMemoryBytes: 64 * 1024 }
+    const descriptor = {
+      format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, packages: { lib, dyn },
+      maxMemoryBytes: limits.maxMemoryBytes, maxFuel: 20_000_000,
+    } as const
+    const oneShot = async (env: Record<string, string>, stdin = 'abXtsq') => (await executeWasiProcV3({
+      cas, partition: 'public', context: {}, inputs: { stdin, env },
+      descriptor: { ...descriptor, program: casRef(await cas.put(bytes, [], 'public')) },
+    })).output
+    const resident = { ...descriptor, program: await putWasmContinuationProgram(cas, await compileWasmContinuationPrototype(bytes, { ...limits, allowWasi: true }), 'public') }
+    const step = async (env: Record<string, string>, stdin = 'abXtsq') => (await executeWasiProcV3({
+      cas, partition: 'public', context: {}, descriptor: resident,
+      inputs: { quantum: { entry: '_start', stdin, env } },
+    })).output
+    const done = (await runMain('abXtsq')).stdout
+    const env = { LD_LIBRARY_PATH: '/pkg/lib' }
+    expect(await oneShot(env)).toMatchObject({ exitCode: 0, stdout: done })
+    expect(await step(env)).toMatchObject({ status: 'exited', exitCode: 0, stdout: done })
+    // Nearest refusal: the child inherits its parent's environment, so without a library path
+    // it finds nothing, in both hosts alike.
+    const missing = 'dlopen liba.so: liba.so: cannot open shared object file\n'
+    expect(await oneShot({}, 'aq')).toMatchObject({ exitCode: 0, stdout: `start\n${missing}` })
+    expect(await step({}, 'aq')).toMatchObject({ status: 'exited', exitCode: 0, stdout: `start\n${missing}` })
   })
 })

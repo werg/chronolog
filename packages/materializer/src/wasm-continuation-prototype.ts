@@ -9,7 +9,8 @@ import {
 } from '@chronolog/canonical'
 import { HOST_CALL_FUEL, hostBytesFuel, WASM_DEPTH_GLOBAL_EXPORT, WASM_FUEL_GLOBAL_EXPORT, WASM_MAX_CALL_DEPTH } from './wasm-sandbox.js'
 import {
-  completeWasiImports, DynamicLinker, DynamicLinkError, emptyDynamicLinkState, type DynamicLinkState, type LinkedModule,
+  completeWasiImports, deferredDynamicLinkImports, DynamicLinker, DynamicLinkError, emptyDynamicLinkState,
+  type DynamicLinkState, type LinkedModule,
 } from './wasm-dynamic-linking.js'
 
 export const WASM_CONTINUATION_TRANSFORM = 'chronolog-asyncify-secondary-memory-prototype/v1' as const
@@ -350,18 +351,11 @@ export async function runWasmContinuationQuantum(
     functionExport(instance, 'asyncify_start_unwind')(0)
   }
   // The compiler rejects Wasm start functions, so the import cannot run during construction.
-  const dl: Record<string, (...args: number[]) => number> = {}
+  const dl = deferredDynamicLinkImports()
   const imports: WebAssembly.Imports = {
     ...(options.extraImports ?? {}),
     [WASM_CONTINUATION_IMPORT_MODULE]: { [WASM_CONTINUATION_IMPORT_NAME]: poll },
-    ...(linking === undefined ? {} : {
-      env: {
-        dlopen: (path: number, flags: number) => dl.dlopen!(path, flags),
-        dlsym: (handle: number, name: number) => dl.dlsym!(handle, name),
-        dlclose: (handle: number) => dl.dlclose!(handle),
-        dlerror: () => dl.dlerror!(),
-      },
-    }),
+    ...(linking === undefined ? {} : { env: dl.env }),
   }
   const instance = new WebAssembly.Instance(module, linking === undefined ? imports : completeWasiImports(module, imports))
   const memory = memoryExport(instance, WASM_CONTINUATION_MEMORY)
@@ -418,9 +412,8 @@ export async function runWasmContinuationQuantum(
         nested++
         try { return call() } finally { nested-- }
       },
-      maxMemoryBytes: program.maxMemoryBytes,
     }, instance, restored?.state ?? emptyDynamicLinkState())
-    Object.assign(dl, linker.imports())
+    dl.bind(linker)
     if (restored !== undefined) {
       linker.restore()
       restored.state.modules.forEach((record, i) => {

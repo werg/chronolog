@@ -56,6 +56,10 @@ Every module of a process is lowered as in [exceptions](WASI_PROCESSES.md#except
 
 A C++ exception thrown in an extension and caught by the main, or in the reverse direction, and a `longjmp` across modules, therefore behave as within one module.
 
+## Children
+
+A dynamic main that a process spawns (`posix_spawn` of `/pkg/<name>`, as CPython's `subprocess` and pip's build isolation do) gets the same `dl` calls, in a one-shot run and in a proc-tree process alike. It resolves libraries in the same file view, with the environment and working directory it was spawned with (by default its parent's, so the parent's `LD_LIBRARY_PATH`), and pins each by its hash. A child runs to completion inside its parent's step, so it never stops: it loads its side modules as a one-shot run does, compiling them itself, and needs no resident builds. Its loaded set ends with it.
+
 ## Process state
 
 The loaded set is part of the process state and its checkpoint: for each module, in load order, its path, content hash, the commitment of its resident program, whether it is global, its reference count, memory base, table base, needed modules, how each import was bound, and its mutable globals; and for the process, the table slots given out for `GOT.func` and `dlsym`, the table size, the `dlerror` buffer and any pending message.

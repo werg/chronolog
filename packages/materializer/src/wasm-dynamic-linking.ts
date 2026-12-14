@@ -329,10 +329,25 @@ export interface DynamicLinkHost {
   readonly extraImports?: WebAssembly.Imports
   /** Run guest code from inside a host call: allocation, relocations, constructors. */
   readonly callGuest: <T>(call: () => T) => T
-  readonly maxMemoryBytes: number
 }
 
 type GuestFunction = (...args: number[]) => number
+
+/**
+ * A dynamic main's `env` imports, bound to its linker once the main is instantiated: the linker
+ * needs the main's exports, and the main needs these imports to exist.
+ */
+export function deferredDynamicLinkImports(): { readonly env: Record<string, GuestFunction>; readonly bind: (linker: DynamicLinker) => void } {
+  let bound: Record<string, GuestFunction> | undefined
+  const call = (name: string) => (...args: number[]): number => {
+    if (bound === undefined) throw new Error('WASM_DYNAMIC_LINK_UNBOUND')
+    return bound[name]!(...args)
+  }
+  return {
+    env: Object.fromEntries(Object.keys(DYNAMIC_LINK_FUNCTIONS).map(name => [name, call(name)])),
+    bind: linker => { bound = linker.imports() },
+  }
+}
 const isFunction = (value: unknown): value is GuestFunction => typeof value === 'function'
 
 /** Resolves and loads side modules for one process. */

@@ -27,7 +27,7 @@ import {
 import { userLookupDigest, userLookupKey, wasiProcUsers } from './wasi-proc-v3-users.js'
 import { ExtDescriptors, WasiExt } from './wasi-ext.js'
 import { executeWasiProcV3Quantum } from './wasi-proc-v3-quantum.js'
-import { completeWasiImports, DynamicLinker, isDynamicMain, type SideModule } from './wasm-dynamic-linking.js'
+import { completeWasiImports, deferredDynamicLinkImports, DynamicLinker, isDynamicMain, type SideModule } from './wasm-dynamic-linking.js'
 import { CHRONOLOG_DEVICE, CHRONOLOG_DEVICE_UNAUTHORIZED, chronologDeviceRead, chronologDeviceWrite, PendingProcQueryError, sqlTopicQuery, type ChronologDeviceAnswer, type ChronologDeviceRequest } from './wasi-chronolog-device.js'
 import {
   FuelExhaustedError,
@@ -1728,20 +1728,12 @@ function runSingleWasmInstance(
 
   // Exceptions are lowered to plain Wasm, so no guest handler can catch an import's error.
   const allowExceptions = shared.descriptor.exceptions === WASI_PROC_V3_EXCEPTIONS_V1 || mod.dynamic
-  // A dynamic main's dl calls, bound to the linker once the main exists.
-  const dl: Record<string, (...args: number[]) => number> = {}
+  const dl = deferredDynamicLinkImports()
   const imports: WebAssembly.Imports = {
     wasi_snapshot_preview1: wasi,
     chronolog_proc: chronologProc,
     wasi_ext: ext.imports,
-    ...(mod.dynamic ? {
-      env: {
-        dlopen: (path: number, flags: number) => dl.dlopen!(path, flags),
-        dlsym: (handle: number, name: number) => dl.dlsym!(handle, name),
-        dlclose: (handle: number) => dl.dlclose!(handle),
-        dlerror: () => dl.dlerror!(),
-      },
-    } : {}),
+    ...(mod.dynamic ? { env: dl.env } : {}),
   }
   // Hash the actual metered module, including the memory cap. Only give the
   // local engine a copy so it cannot modify the canonical audit's input.
@@ -1770,9 +1762,8 @@ function runSingleWasmInstance(
       compile: side => compileWasiSideModule(side, shared.descriptor.maxMemoryBytes),
       compiled: () => { throw new Error('WASI_PROC_V3_DYNAMIC_RESTORE') },
       callGuest: call => call(),
-      maxMemoryBytes: shared.descriptor.maxMemoryBytes,
     }, inst)
-    Object.assign(dl, linker.imports())
+    dl.bind(linker)
   }
 
   let exitCode = 0
@@ -1839,7 +1830,12 @@ export async function executeWasiProcV3(options: ExecuteWasiProcV3Options): Prom
         const mod = compileV3Module(
           exec.wasmHash, exec.bytes, descriptor.maxMemoryBytes, descriptor.exceptions === WASI_PROC_V3_EXCEPTIONS_V1,
         )
-        return { module: mod.module ??= new WebAssembly.Module(mod.bytes.slice()), defaults: exec.toolEnv ?? {} }
+        return {
+          module: mod.module ??= new WebAssembly.Module(mod.bytes.slice()), defaults: exec.toolEnv ?? {},
+          // A dynamic child runs to completion inside its parent's step, so it loads side modules
+          // as a one-shot run does.
+          ...(mod.dynamic ? { compileSide: (side: SideModule) => compileWasiSideModule(side, descriptor.maxMemoryBytes) } : {}),
+        }
       },
       quantum: inputs.quantum,
       packages: effectivePackages,

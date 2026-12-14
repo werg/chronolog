@@ -49,6 +49,7 @@ import {
   type WASM_CONTINUATION_TRANSFORM,
   type WasmContinuationProgram,
 } from './wasm-continuation-prototype.js'
+import { completeWasiImports, deferredDynamicLinkImports, DynamicLinker, type SideModule } from './wasm-dynamic-linking.js'
 
 /**
  * Merkle-paged resumable Wasm & WASI continuations for `wasi-proc-v3` and `chronolog/proc-tree`
@@ -862,9 +863,14 @@ function buildQuantumWasiHost(init: {
         // open descriptions, output streams and remaining continuation fuel.
         const parent = { memory, fuel, fds, ext, nextFd, argBytes, envBytes, lastOut, keepResult }
         const childExt = makeExt(child)
-        const { exports } = new WebAssembly.Instance(program.module, {
+        const dl = deferredDynamicLinkImports()
+        const childImports: WebAssembly.Imports = {
           wasi_snapshot_preview1: wasi, chronolog_proc: chronologProc, wasi_ext: childExt.imports,
-        })
+          ...(program.compileSide !== undefined ? { env: dl.env } : {}),
+        }
+        const instance = new WebAssembly.Instance(program.module,
+          program.compileSide !== undefined ? completeWasiImports(program.module, childImports) : childImports)
+        const { exports } = instance
         if (typeof exports._start !== 'function') throw new Error('WASM_CONTINUATION_CHILD_ENTRY')
         depth++
         memory = exports.memory as WebAssembly.Memory
@@ -878,6 +884,18 @@ function buildQuantumWasiHost(init: {
         lastOut = new Uint8Array(0)
         keepResult = false
         try {
+          if (program.compileSide !== undefined) {
+            // The same loader as a top-level process: the same file view, resolution and pinning.
+            const childEnv = options.env ?? init.state.env
+            const compileSide = program.compileSide
+            dl.bind(new DynamicLinker({
+              readFile, cwd: () => options.cwd ?? init.state.cwd,
+              libraryPath: () => (childEnv.LD_LIBRARY_PATH ?? '').split(':').filter(dir => dir !== ''),
+              charge, compile: compileSide,
+              compiled: () => { throw new Error('WASM_CONTINUATION_CHILD_RESTORE') },
+              callGuest: call => call(),
+            }, instance))
+          }
           ;(exports._start as () => void)()
           return { exitCode: 0 }
         } catch (error) {
@@ -894,6 +912,21 @@ function buildQuantumWasiHost(init: {
         }
       },
     })
+  }
+  /** A whole file of the process's view for the loader: null when missing, not a file or out of scope. */
+  function readFile(full: string): Uint8Array | null {
+    const pkg = pkgSub(full)
+    if (pkg !== null) {
+      const node = init.packages.stat(pkg)
+      return node?.kind === 'file' ? readCommittedVfsFile(node.reader) : null
+    }
+    const sub = allowed(full) ? stripMnt(full) : null
+    const existing = sub === null ? null : stat(sub)
+    if (sub === null || existing?.kind !== 'file') return null
+    const local = overlay.get(sub)
+    if (local !== undefined) return local.slice()
+    const file = openCommittedVfsFile(cas, existing, partition, onMissingCas)
+    return file === undefined ? new Uint8Array(0) : readCommittedVfsFile(file)
   }
   let ext = makeExt(new ExtDescriptors(fds))
   if (init.state.ext) ext.restore(init.state.ext, id => id < 0 ? mappedFiles.get(id) : fds.get(id))
@@ -1579,21 +1612,7 @@ function buildQuantumWasiHost(init: {
     imports: { wasi_snapshot_preview1: wasi, chronolog_proc: chronologProc, wasi_ext: ext.imports },
     bindMemory: (m, counter) => { memory = m; fuel = counter },
     shouldYield: () => wantInputYield || httpRequest !== null,
-    /** A whole file of the process's view for the loader: null when missing, not a file or out of scope. */
-    readFile: (full: string): Uint8Array | null => {
-      const pkg = pkgSub(full)
-      if (pkg !== null) {
-        const node = init.packages.stat(pkg)
-        return node?.kind === 'file' ? readCommittedVfsFile(node.reader) : null
-      }
-      const sub = allowed(full) ? stripMnt(full) : null
-      const existing = sub === null ? null : stat(sub)
-      if (sub === null || existing?.kind !== 'file') return null
-      const local = overlay.get(sub)
-      if (local !== undefined) return local.slice()
-      const file = openCommittedVfsFile(cas, existing, partition, onMissingCas)
-      return file === undefined ? new Uint8Array(0) : readCommittedVfsFile(file)
-    },
+    readFile,
     cwd: () => init.state.cwd,
     libraryPath: () => (init.state.env.LD_LIBRARY_PATH ?? '').split(':').filter(dir => dir !== ''),
     waitReason: () => httpRequest !== null ? `http:${httpRequest.id}` : wantInputYield ? wantYieldReason : 'quantum',
@@ -1682,7 +1701,10 @@ function buildQuantumWasiHost(init: {
 }
 
 interface ExecuteWasiProcV3QuantumOptions {
-  readonly resolveChild: (name: string) => { module: WebAssembly.Module; defaults: Readonly<Record<string, string>> } | undefined
+  /** A child program; a dynamic main also gets the one-shot compiler of its side modules. */
+  readonly resolveChild: (name: string) => {
+    module: WebAssembly.Module; defaults: Readonly<Record<string, string>>; compileSide?: (side: SideModule) => WebAssembly.Module
+  } | undefined
   readonly cas: ContentAddressedStore
   readonly programRef: string
   readonly descriptorMaxFuel: number
