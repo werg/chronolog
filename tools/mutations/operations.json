@@ -94,5 +94,13 @@
     "replace": "",
     "suite": "packages/peer-session/src/option-keys.test.ts",
     "test": "derivations, the WASI runners, pinned programs and the proof verifiers"
+  },
+  {
+    "id": "operations-author-time-ties-own-writes",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "this.#lastAuthored + 1, this.#newestAuthorityTime() + 1, this.#newestHeldTime(domain) + 1,",
+    "replace": "this.#newestAuthorityTime() + 1,",
+    "suite": "packages/peer-session/src/log-batching.test.ts",
+    "test": "folds an offline author's writes in the order written, on the author and a cold reader, though the clock does not move (chronolog-os chaos seed 7)"
   }
 ]
